@@ -157,7 +157,13 @@ int vfs_statfs(vfs_view_t* view, const path_t* base, const char* path,
  * f 为空 → -EINVAL。 */
 int vfs_fsync(file_t* f);
 
-/* ── ioctl（M6-3，0.2.0 空桩）──
- * 0.2.0 tmpfs 没有任何 ioctl：f 为空 → -EINVAL；合法 file → -ENOTTY。
- * cmd / arg 不解释（留给 0.2.2.5 再接线）。 */
+/* ── ioctl（M6-3；0.2.2.5 S3 接通 f_op->ioctl）──
+ * vfs_ioctl_kbuf：核心分派，kbuf 是内核 staging（调用方/后端约定长度 len，
+ * 输出 out_len）；f 为空 → -EINVAL；无 f_op/ioctl 回调 → -ENOTTY；否则透传
+ * f_op->ioctl 的 0/-errno。用户内存拷贝由 syscall 层负责。
+ * vfs_ioctl：保留旧签名（tmpfs 旧测试/兼容）；f 空 -EINVAL；无回调 -ENOTTY；
+ * 有回调时用 8 B 栈 staging 调分派（arg 非 0 时把 out_len 字节拷到 arg 指向
+ * 的内核可写缓冲；不用于用户指针）。 */
+int vfs_ioctl_kbuf(file_t* f, uint32_t cmd, void* kbuf, uint32_t len,
+                   uint32_t* out_len);
 int vfs_ioctl(file_t* f, uint64_t cmd, uint64_t arg);

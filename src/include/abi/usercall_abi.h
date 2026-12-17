@@ -11,6 +11,10 @@
  * 任何调用号 / class / errno / mmap 常量 / 结构体布局的变化，都先改本文件，
  * 再同步两端；版本语义见 Docs/SparrowOS_user_call/uabi_versioning_draft.md。
  *
+ * 0.2.2.5（patch 内兼容增补，不动 major）追加：mknod(133)/msync(26)/
+ * ioctl(16) 调用号（均 class 1 SHADOW）、S_ISBLK 判定、MAP_NORESERVE、
+ * MS_* 与 BLKSSZGET/BLKGETSIZE64 常量；见 uabi_versioning_draft §5.2。
+ *
  * 0.2.0 起本文件同时承载 **VFS UABI**：sparrow_stat / sparrow_statfs /
  * sparrow_linux_dirent64 三个字节布局契约，外加 O_* / AT_* / S_IF* / DT_* 常量，
  * 布局与取值一律按 Linux x86_64 锚定（vfs_0_2_0_tmpfs_struct_draft.md §5.2）。
@@ -206,6 +210,19 @@ inline constexpr uint64_t USER_MAP_SHARED    = 0x01;
 inline constexpr uint64_t USER_MAP_PRIVATE   = 0x02;
 inline constexpr uint64_t USER_MAP_FIXED     = 0x10;
 inline constexpr uint64_t USER_MAP_ANONYMOUS = 0x20;
+/* 0.2.2.5 兼容增补（Linux 值 0x4000）：无 overcommit 记账，接受但无实际操作。 */
+inline constexpr uint64_t USER_MAP_NORESERVE = 0x4000;
+
+/* ── msync flags（Linux 值，0.2.2.5 S3）── */
+inline constexpr uint64_t MS_ASYNC      = 1;
+inline constexpr uint64_t MS_INVALIDATE = 2;
+inline constexpr uint64_t MS_SYNC       = 4;
+
+/* ── 块设备 ioctl 白名单命令（Linux x86_64 值，0.2.2.5 D0-3）──
+ * BLKSSZGET    = _IO(0x12,104)          = 0x1268 -> int lbs
+ * BLKGETSIZE64 = _IOR(0x12,114,size_t)  = 0x80081272 -> uint64 capacity_bytes */
+inline constexpr uint32_t BLKSSZGET    = 0x1268u;
+inline constexpr uint32_t BLKGETSIZE64 = 0x80081272u;
 
 /* ── 基本页大小（v0.0.0 只用 4K）── */
 inline constexpr uint64_t SPARROW_PAGE_SIZE = 4096ULL;
@@ -370,11 +387,13 @@ inline constexpr uint32_t S_IROTH = 00004;
 inline constexpr uint32_t S_IWOTH = 00002;
 inline constexpr uint32_t S_IXOTH = 00001;
 
-/* 类型判据只加 VFS 真会用到的三个（0.2.0 的 openat/getdents64/link 判定）；
- * 不做 S_ISCHR/S_ISBLK 这类「矩阵里没有调用」的接口投资。 */
+/* 类型判据只加 VFS 真会用到的几个（0.2.0 的 openat/getdents64/link 判定 +
+ * 0.2.2.5 的 S_IFBLK 打开/mmap 判定）；不做 S_ISCHR 这类无调用接口投资。 */
 inline constexpr bool SPARROW_S_ISDIR(uint32_t mode) { return (mode & S_IFMT) == S_IFDIR; }
 inline constexpr bool SPARROW_S_ISREG(uint32_t mode) { return (mode & S_IFMT) == S_IFREG; }
 inline constexpr bool SPARROW_S_ISLNK(uint32_t mode) { return (mode & S_IFMT) == S_IFLNK; }
+/* 0.2.2.5：S_IFBLK 节点/打开/mmap 判定辅助（不新增 syscall）。 */
+inline constexpr bool SPARROW_S_ISBLK(uint32_t mode) { return (mode & S_IFMT) == S_IFBLK; }
 
 /* ── openat flags（Linux x86_64 原值；白名单见 struct 草案 §5.2）──
  * 0.2.0 支持 O_RDONLY/O_WRONLY/O_RDWR/O_CREAT/O_EXCL/O_TRUNC/O_APPEND/
@@ -457,6 +476,10 @@ inline constexpr uint64_t SPARROW_NR_LSEEK  = 8;    // class 1 SHADOW
 /* openat(dirfd, path, flags, mode)：rdi=dirfd(只认 AT_FDCWD),
  * rsi=用户路径 VA（绝对路径）, rdx=flags, rcx=mode。 */
 inline constexpr uint64_t SPARROW_NR_OPENAT = 257;  // class 1 SHADOW
+/* ioctl(fd, cmd, arg)：rdi=fd(>=3), rsi=cmd(低 32 位), rdx=arg（用户指针）。
+ * 0.2.2.5 接线（S3）：class 1 SHADOW（VFS/块设备可能睡眠）。
+ * 白名单命令只由具体后端 f_op->ioctl 判定；未知/无回调 -> -ENOTTY。 */
+inline constexpr uint64_t SPARROW_NR_IOCTL  = 16;   // class 1 SHADOW
 
 inline constexpr uint64_t SPARROW_RAX_READ =
     sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_READ);
@@ -468,6 +491,8 @@ inline constexpr uint64_t SPARROW_RAX_LSEEK =
     sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_LSEEK);
 inline constexpr uint64_t SPARROW_RAX_OPENAT =
     sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_OPENAT);
+inline constexpr uint64_t SPARROW_RAX_IOCTL =
+    sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_IOCTL);
 
 /* ── 0.2.0.x D-1：进程 cwd（class 1 SHADOW；只追加、不复用）──
  * chdir(path)  ：rdi=用户路径 VA（绝对或相对 cwd）。
@@ -505,6 +530,10 @@ inline constexpr uint64_t SPARROW_NR_PREAD      = 17;   // class 1 SHADOW
 inline constexpr uint64_t SPARROW_NR_PWRITE     = 18;   // class 1 SHADOW
 /* fsync(fd)：rdi=fd(>=3)；tmpfs 恒 0。 */
 inline constexpr uint64_t SPARROW_NR_FSYNC      = 74;   // class 1 SHADOW
+/* msync(addr, length, flags)：rdi=addr, rsi=length, rdx=flags。
+ * 0.2.2.5 新增（S3）：class 1 SHADOW（回写要等块 I/O，必须 IF=1 线程态；
+ * 覆盖旧版 BLOCK 建议，见 vfs_0.2.2.5_bdev_inode_draft.md §0.4）。 */
+inline constexpr uint64_t SPARROW_NR_MSYNC      = 26;   // class 1 SHADOW
 /* truncate(path, len)：rdi=用户路径 VA, rsi=新长度。 */
 inline constexpr uint64_t SPARROW_NR_TRUNCATE   = 76;   // class 1 SHADOW
 /* ftruncate(fd, len)：rdi=fd(>=3), rsi=新长度。 */
@@ -512,7 +541,11 @@ inline constexpr uint64_t SPARROW_NR_FTRUNCATE  = 77;   // class 1 SHADOW
 /* rename(oldpath, newpath)：rdi=老路径 VA, rsi=新路径 VA。 */
 inline constexpr uint64_t SPARROW_NR_RENAME     = 82;   // class 1 SHADOW
 /* mkdir(path, mode)：rdi=用户路径 VA, rsi=mode（不判权限）。 */
+/* mknod(path, mode, dev)：rdi=用户路径 VA, rsi=mode, rdx=dev（32-bit
+ * new_encode_dev 风格；超 32 位 -EINVAL）。0.2.2.5 接线（S3），class 1
+ * SHADOW（open 时按 i_rdev 解析 bdev inode，VFS 路径可睡眠）。 */
 inline constexpr uint64_t SPARROW_NR_MKDIR      = 83;   // class 1 SHADOW
+inline constexpr uint64_t SPARROW_NR_MKNOD      = 133;  // class 1 SHADOW
 /* rmdir(path)：rdi=用户路径 VA。 */
 inline constexpr uint64_t SPARROW_NR_RMDIR      = 84;   // class 1 SHADOW
 /* link(oldpath, newpath)：rdi=老路径 VA, rsi=新路径 VA。 */
@@ -541,6 +574,8 @@ inline constexpr uint64_t SPARROW_RAX_PWRITE =
     sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_PWRITE);
 inline constexpr uint64_t SPARROW_RAX_FSYNC =
     sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_FSYNC);
+inline constexpr uint64_t SPARROW_RAX_MSYNC =
+    sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_MSYNC);
 inline constexpr uint64_t SPARROW_RAX_TRUNCATE =
     sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_TRUNCATE);
 inline constexpr uint64_t SPARROW_RAX_FTRUNCATE =
@@ -549,6 +584,8 @@ inline constexpr uint64_t SPARROW_RAX_RENAME =
     sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_RENAME);
 inline constexpr uint64_t SPARROW_RAX_MKDIR =
     sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_MKDIR);
+inline constexpr uint64_t SPARROW_RAX_MKNOD =
+    sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_MKNOD);
 inline constexpr uint64_t SPARROW_RAX_RMDIR =
     sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_RMDIR);
 inline constexpr uint64_t SPARROW_RAX_LINK =

@@ -10,7 +10,7 @@
  * 校验顺序（0.2.2 第二阶段收口，Linux 习惯 + 本内核 errno 矩阵）：
  *   1) length==0 → EINVAL；length / 页数溢出 → ENOMEM；
  *   2) prot 白名单（R/W/X，未知位 EINVAL）；
- *   3) flags 白名单（SHARED/PRIVATE/FIXED/ANONYMOUS，未知位 EINVAL）；
+ *   3) flags 白名单（SHARED/PRIVATE/FIXED/ANONYMOUS/NORESERVE，未知位 EINVAL）；
  *   4) PRIVATE / SHARED 必须恰好一个（同时有/都没有 → EINVAL）；
  *   5) offset 必须页对齐（EINVAL）；
  *   6) anon：fd 必须 -1 且 offset==0（EINVAL）；file：fd 必须落在 int 合法
@@ -20,7 +20,7 @@
  *   8) hint addr：非页对齐 → EINVAL，越用户低半区 → ENOMEM。
  * 文件 fd 表解析（坏 fd → EBADF）与 inode 类型/打开模式检查在 syscall 侧
  * 拿到 file_t 后调用 usys_mmap_check_file（本头纯函数，可宿主测）：
- *   · REG 才允许；DIR → EINVAL；其余特殊 → ENODEV；
+ *   · REG / BLK 允许（0.2.2.5 S3 放开块设备）；DIR → EINVAL；其余特殊 → ENODEV；
  *   · PROT_READ 需要 fd 可读（O_RDONLY/O_RDWR），否则 EACCES；
  *   · MAP_SHARED+PROT_WRITE 需要 fd 可写（O_WRONLY/O_RDWR），否则 EACCES；
  *     MAP_PRIVATE+PROT_WRITE 按 Linux 不要求 fd 可写（写只进私有副本）。
@@ -72,7 +72,8 @@ inline int64_t validate_args(const args& a, plan* out)
         return -EINVAL_V;
 
     const uint64_t known_flags = USER_MAP_SHARED | USER_MAP_PRIVATE |
-                                 USER_MAP_FIXED | USER_MAP_ANONYMOUS;
+                                 USER_MAP_FIXED | USER_MAP_ANONYMOUS |
+                                 USER_MAP_NORESERVE;
     if (a.flags & ~known_flags) return -EINVAL_V;
 
     const bool want_private = (a.flags & USER_MAP_PRIVATE) != 0;
@@ -117,7 +118,7 @@ inline int64_t validate_args(const args& a, plan* out)
 inline int64_t check_file(uint32_t i_mode, uint32_t f_flags,
                           uint64_t map_flags, uint64_t prot_bits)
 {
-    if (!SPARROW_S_ISREG(i_mode)) {
+    if (!SPARROW_S_ISREG(i_mode) && !SPARROW_S_ISBLK(i_mode)) {
         if (SPARROW_S_ISDIR(i_mode)) return -EINVAL_V;
         return -ENODEV_V;
     }

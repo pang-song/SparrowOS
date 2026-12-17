@@ -62,6 +62,12 @@
 #include "Scheduler/sleep_sync.h"      /* krwlock_shared_guard / krwlock_unique_guard */
 #include "util/lock.h"                 /* spinlock_interrupt_about_guard */
 
+/* S3：S_IFBLK 打开解析入口（bdev_registry.cpp 定义）。声明为 weak 是为了
+ * 让不链接 Bdev_module 的既有 VFS/tmpfs 宿主单测保持可链路；缺省按
+ * -ENODEV（无 bdev 注册表 = 任何 rdev 都未登记）处理。 */
+extern int bdev_open_node(inode_t* node_inode, uint32_t flags, file_t** out)
+    __attribute__((weak));
+
 namespace {
 
 inline int vfs_err(int64_t code) { return -static_cast<int>(code); }
@@ -173,8 +179,25 @@ int open_locked(vfs_view_t* view, const path_t* base, const char* path,
 
     if (want_dir) { path_put(p); return vfs_err(ENOTDIR_V); }
 
-    /* 设备 / FIFO / SOCK 节点（M6-3 空桩）：0.2.0 没有设备打开语义 →
-     * -ENODEV。LNK 不在此列：不开 O_NOFOLLOW 时 walk 已跟随目标展开，
+    /* 0.2.2.5 S3：S_IFBLK 节点按 i_rdev 解析共享 bdev inode；文件对象的
+     * f_inode 是 bdev inode（mode/rdev/size/blksize 与 fstat 一致），以
+     * bdev inode 的 i_fop 分派。O_TRUNC 由 bdev_open_node 拒 -EINVAL；
+     * 未登记 rdev → -ENODEV；O_DIRECTORY 已在上方 -ENOTDIR。 */
+    if (SPARROW_S_ISBLK(ino->i_mode)) {
+        if (bdev_open_node == nullptr) {
+            path_put(p);
+            return vfs_err(ENODEV_V);
+        }
+        file_t* bf = nullptr;
+        const int bret = bdev_open_node(ino, flags, &bf);
+        path_put(p);
+        if (bret < 0) return bret;
+        *out = bf;
+        return 0;
+    }
+
+    /* 设备 / FIFO / SOCK 节点（M6-3 空桩）：非 REG/LNK/BLK → -ENODEV。
+     * LNK 不在此列：不开 O_NOFOLLOW 时 walk 已跟随目标展开，
      * 带 O_NOFOLLOW 时上面的 ELOOP 先回；这里留 LNK 判断只为防御。 */
     if (!SPARROW_S_ISREG(ino->i_mode) && !SPARROW_S_ISLNK(ino->i_mode)) {
         path_put(p);
@@ -486,7 +509,7 @@ int64_t vfs_read(file_t* f, void* kbuf, uint64_t len)
     if (!f->f_op || !f->f_op->read) return vfs_err(EOPNOTSUPP_V);
 
     inode_t* ino = f->f_inode;
-    if (!SPARROW_S_ISREG(ino->i_mode)) {
+    if (!SPARROW_S_ISREG(ino->i_mode) && !SPARROW_S_ISBLK(ino->i_mode)) {
         /* 目录 / console：不取 i_rwsem；目录由 fops 返回 -EISDIR。 */
         return call_and_advance(f, false, kbuf, len);
     }
@@ -501,7 +524,7 @@ int64_t vfs_write(file_t* f, const void* kbuf, uint64_t len)
     if (!f->f_op || !f->f_op->write) return vfs_err(EOPNOTSUPP_V);
 
     inode_t* ino = f->f_inode;
-    if (!SPARROW_S_ISREG(ino->i_mode)) {
+    if (!SPARROW_S_ISREG(ino->i_mode) && !SPARROW_S_ISBLK(ino->i_mode)) {
         return call_and_advance(f, true, const_cast<void*>(kbuf), len);
     }
 
@@ -937,12 +960,35 @@ int vfs_fsync(file_t* f)
 
 /* ═══════════════════════════════════ ioctl ═══════════════════════════════ */
 
-/* 0.2.0 空桩：tmpfs 没有任何 ioctl 命令，合法 file 一律 -ENOTTY
- * （Linux 对「设备不支持该命令」的口径）。cmd / arg 不解释。 */
+/* 0.2.2.5 S3：分派 f_op->ioctl；kbuf 为内核 staging、out_len 返回后端实际
+ * 写出的字节数。无回调或后端未知 cmd（后端返回 -ENOTTY）统一 -ENOTTY。 */
+int vfs_ioctl_kbuf(file_t* f, uint32_t cmd, void* kbuf, uint32_t len,
+                   uint32_t* out_len)
+{
+    if (!f) return vfs_err(EINVAL_V);
+    if (out_len != nullptr) *out_len = 0;
+    if (!f->f_op || !f->f_op->ioctl) return vfs_err(ENOTTY_V);
+    if (kbuf == nullptr || len == 0) return vfs_err(EINVAL_V);
+    return f->f_op->ioctl(f, cmd, kbuf, len, out_len);
+}
+
+/* 兼容旧签名：8 B 栈 staging（足够本切片白名单两个命令）；arg 非 0 时按
+ * out_len 拷到调用方提供的内核缓冲（不解释为用户指针）。 */
 int vfs_ioctl(file_t* f, uint64_t cmd, uint64_t arg)
 {
-    (void)cmd;
-    (void)arg;
     if (!f) return vfs_err(EINVAL_V);
-    return vfs_err(ENOTTY_V);
+    if (!f->f_op || !f->f_op->ioctl) return vfs_err(ENOTTY_V);
+    uint8_t kbuf[8];
+    __builtin_memset(kbuf, 0, sizeof kbuf);
+    uint32_t out_len = 0;
+    const int ret = f->f_op->ioctl(f, static_cast<uint32_t>(cmd), kbuf,
+                                   static_cast<uint32_t>(sizeof kbuf),
+                                   &out_len);
+    if (ret < 0) return ret;
+    if (out_len > sizeof kbuf) out_len = sizeof kbuf;
+    if (arg != 0 && out_len > 0) {
+        __builtin_memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(arg)),
+                         kbuf, out_len);
+    }
+    return 0;
 }

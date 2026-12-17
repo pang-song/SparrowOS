@@ -99,8 +99,18 @@ int vfs_fd_close(process* p, int fd)
         if (!p->fds.remove(static_cast<uint32_t>(fd))) return fd_errno(EBADF_V);
     }
 
-    vfs_file_put(file);    /* 出锁 put：可能触达 inode 锁 */
-    return 0;
+    /* 0.2.2.5 S3：仅在 f_count 完全归 1（本表项是最后引用）时调用可选
+     * f_op->release（bdev 回写脏页 + flush）；dup/共享引用未归零不刷盘。
+     * 必须在放掉 fd_lock 之后、vfs_file_put 之前调用（file 强引用仍有效，
+     * release 可睡眠做块 I/O）；错误作为 close 返回值透传。 */
+    int release_ret = 0;
+    if (__atomic_load_n(&file->f_count, __ATOMIC_ACQUIRE) == 1u &&
+        file->f_op != nullptr && file->f_op->release != nullptr) {
+        release_ret = file->f_op->release(file);
+    }
+
+    vfs_file_put(file);    /* 出锁 put：可能触达 inode 锁；不做睡眠回写 */
+    return release_ret;
 }
 
 uint32_t vfs_fd_close_all(process* p)
@@ -121,6 +131,12 @@ uint32_t vfs_fd_close_all(process* p)
             if (!p->fds.remove(fd)) break;
         }
 
+        /* 收尸路径 best-effort：最后引用先 release（bdev 回写 + flush）；
+         * 错误不改变关闭个数（无日志设施，失败仅体现为设备未刷盘）。 */
+        if (__atomic_load_n(&file->f_count, __ATOMIC_ACQUIRE) == 1u &&
+            file->f_op != nullptr && file->f_op->release != nullptr) {
+            (void)file->f_op->release(file);
+        }
         vfs_file_put(file);   /* 出锁 put */
         ++closed;
     }

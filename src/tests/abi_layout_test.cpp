@@ -198,6 +198,19 @@ static void test_constants()
     check(!SPARROW_S_ISREG(S_IFDIR), "!SPARROW_S_ISREG(dir)");
     check(SPARROW_S_ISLNK(S_IFLNK | 0777), "SPARROW_S_ISLNK(lnk|0777)");
     check(!SPARROW_S_ISLNK(S_IFREG), "!SPARROW_S_ISLNK(reg)");
+    check(SPARROW_S_ISBLK(S_IFBLK | 0600), "SPARROW_S_ISBLK(blk|0600)");
+    check(!SPARROW_S_ISBLK(S_IFCHR | 0600), "!SPARROW_S_ISBLK(chr)");
+
+    // 0.2.2.5 常量（兼容增补，不动 major）
+    check_u64(SPARROW_NR_IOCTL, 16, "SPARROW_NR_IOCTL");
+    check_u64(SPARROW_NR_MSYNC, 26, "SPARROW_NR_MSYNC");
+    check_u64(SPARROW_NR_MKNOD, 133, "SPARROW_NR_MKNOD");
+    check_u64(USER_MAP_NORESERVE, 0x4000, "USER_MAP_NORESERVE");
+    check_u64(MS_ASYNC, 1, "MS_ASYNC");
+    check_u64(MS_INVALIDATE, 2, "MS_INVALIDATE");
+    check_u64(MS_SYNC, 4, "MS_SYNC");
+    check_u64(BLKSSZGET, 0x1268, "BLKSSZGET");
+    check_u64(BLKGETSIZE64, 0x80081272, "BLKGETSIZE64");
 
     // open flags（x86_64）
     check_u64(O_ACCMODE,   0x3,     "O_ACCMODE");
@@ -341,6 +354,10 @@ static void test_syscall_encoding()
     check_u64(SPARROW_RAX_GETDENTS64, sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_GETDENTS64), "SPARROW_RAX_GETDENTS64 == enc(SHADOW, 217)");
     check_u64(SPARROW_RAX_FALLOCATE,  sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_FALLOCATE),  "SPARROW_RAX_FALLOCATE == enc(SHADOW, 285)");
     check_u64(SPARROW_RAX_NEWFSTATAT, sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_NEWFSTATAT), "SPARROW_RAX_NEWFSTATAT == enc(SHADOW, 262)");
+    // 0.2.2.5 S3：mknod/ioctl/msync 全部 class 1 SHADOW（非旧 BLOCK 建议）
+    check_u64(SPARROW_RAX_IOCTL, sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_IOCTL), "SPARROW_RAX_IOCTL == enc(SHADOW, 16)");
+    check_u64(SPARROW_RAX_MSYNC, sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_MSYNC), "SPARROW_RAX_MSYNC == enc(SHADOW, 26)");
+    check_u64(SPARROW_RAX_MKNOD, sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_MKNOD), "SPARROW_RAX_MKNOD == enc(SHADOW, 133)");
     // class 只占高 2 位：nr 掩码不得吞掉更高位以下的任何位
     check_u64(SPARROW_SYSCALL_CLASS_SHIFT, 62, "SPARROW_SYSCALL_CLASS_SHIFT");
     check_u64(SPARROW_SYSCALL_NR_MASK, 0x3FFFFFFFFFFFFFFFull, "SPARROW_SYSCALL_NR_MASK");

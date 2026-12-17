@@ -1,0 +1,13 @@
+# ubdev_vfs_smoke.txt —— 0.2.2.5 S3 VFS/syscall 接线轻量冒烟（TCG/KVM）
+#
+# 被测程序 /tests/ubdev_vfs_smoke（userland/0.1/apps/ubdev_vfs_smoke）：
+#   · mknod 建 S_IFBLK 节点 + stat 字段 / dev>32bit -EINVAL；
+#   · open 未登记 rdev -ENODEV / O_DIRECTORY -ENOTDIR；
+#   · ioctl 普通文件 -ENOTTY / 坏 fd -EBADF；
+#   · msync anon/tmpfs shared/private no-op 成功 + 非法参数 -EINVAL / 未映射
+#     -ENOMEM / 溢出 -ENOMEM；
+#   · mmap MAP_NORESERVE 接受 / 未知 flag -EINVAL；
+#   · mprotect 普通映射 RW→R→RW。
+# 判绿：串口 UBDEV_VFS_SMOKE_OK、uexec exit=0、无 PANIC，SCRIPT_DONE
+#       status=OK failed=0。
+uexec /tests/ubdev_vfs_smoke 1000000

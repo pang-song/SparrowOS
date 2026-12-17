@@ -35,6 +35,11 @@ inline constexpr uint64_t UABI_SYS_LSEEK  = SPARROW_RAX_LSEEK;
 inline constexpr uint64_t UABI_SYS_OPENAT = SPARROW_RAX_OPENAT;
 inline constexpr uint64_t UABI_SYS_CHDIR  = SPARROW_RAX_CHDIR;
 inline constexpr uint64_t UABI_SYS_GETCWD = SPARROW_RAX_GETCWD;
+inline constexpr uint64_t UABI_SYS_IOCTL  = SPARROW_RAX_IOCTL;
+
+/* 0.2.2.5 兼容增补（S3）：mknod(133) / msync(26) 均为 class 1 SHADOW。 */
+inline constexpr uint64_t UABI_SYS_MKNOD  = SPARROW_RAX_MKNOD;
+inline constexpr uint64_t UABI_SYS_MSYNC  = SPARROW_RAX_MSYNC;
 
 /* 0.2.0.2 VFS 16 个调用（全部 class 1 SHADOW；契约见
  * Docs/SparrowOS_user_call/vfs_0.2.0.2_usercall_draft.md §3/§4）。
@@ -65,6 +70,7 @@ inline constexpr uint64_t UABI_MAP_SHARED    = USER_MAP_SHARED;
 inline constexpr uint64_t UABI_MAP_PRIVATE   = USER_MAP_PRIVATE;
 inline constexpr uint64_t UABI_MAP_FIXED     = USER_MAP_FIXED;
 inline constexpr uint64_t UABI_MAP_ANONYMOUS = USER_MAP_ANONYMOUS;
+inline constexpr uint64_t UABI_MAP_NORESERVE = USER_MAP_NORESERVE;
 
 inline constexpr uint64_t UABI_PAGE_SIZE = SPARROW_PAGE_SIZE;
 
@@ -158,6 +164,16 @@ long user_getdents64(int fd, void* buf, unsigned long count);
 int  user_fallocate(int fd, unsigned long mode, long off, unsigned long len);
 int  user_newfstatat(int dirfd, const char* path, struct sparrow_stat* st,
                      unsigned long flags);
+
+/* ── 0.2.2.5 S3 兼容增补（全部 class 1 SHADOW；成功非负、失败 -errno）──
+ * mknod(133)：path + mode + dev（32-bit；超范围 -EINVAL）；只建节点 inode。
+ * ioctl(16)：fd + cmd（低 32 位）+ arg（用户指针）；仅块设备 BLKSSZGET /
+ *             BLKGETSIZE64（输出型，见 abi/usercall_abi.h 常量）。
+ * msync(26)：addr 页对齐 + length + flags（MS_SYNC/MS_ASYNC 至少一个，
+ *             MS_INVALIDATE 可组合）；bdev shared 回写，tmpfs/private/anon no-op。 */
+int  user_mknod(const char* path, unsigned long mode, unsigned long dev);
+int  user_ioctl(int fd, unsigned long cmd, unsigned long arg);
+int  user_msync(void* addr, unsigned long length, unsigned long flags);
 
 }  /* extern "C" */
 

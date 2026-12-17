@@ -16,6 +16,7 @@
 
 #include <new>
 
+#include "abi/usercall_abi.h"           /* EINVAL_V / EIO_V */
 #include "ummu/ummu.h"                  /* ummu_mark_dirty_from_ptes / fetch err */
 #include "ummu/content_tree.h"
 #include "memory/FreePagesAllocator.h"  /* 锁外释放帧 */
@@ -274,5 +275,93 @@ KURD_t vfs_host_evict_chunk(content_host_t* host, uint64_t off)
         }
         wb_free_chunk_frame_and_record(removed);
         return ummu_fetch_page_success();
+    }
+}
+
+/* ════════════════════════════════════════════════════════════════════════
+ * 0.2.2.5 S3：bdev shared 映射 msync / mprotect 标脏 helper
+ * ════════════════════════════════════════════════════════════════════════ */
+
+int vfs_host_msync_range(content_host_t* host, uint64_t off_lo,
+                         uint64_t off_hi, bool invalidate)
+{
+    if (host == nullptr) return -static_cast<int>(EINVAL_V);
+    if (off_lo >= off_hi) return 0;
+
+    /* 路径 B：PTE D 扫描补脏（失败仍继续尝试回写已标脏页，但记录首错）。 */
+    bool failed = false;
+    KURD_t first{};
+    const KURD_t dk = ummu_mark_dirty_from_ptes(host, off_lo, off_hi);
+    if (error_kurd(dk)) {
+        failed = true;
+        first = dk;
+    }
+    const KURD_t wk = vfs_host_writeback_range(host, off_lo, off_hi);
+    if (error_kurd(wk) && !failed) {
+        failed = true;
+        first = wk;
+    }
+    if (failed) return -static_cast<int>(EIO_V);
+
+    if (!invalidate) return 0;
+
+    /* MS_INVALIDATE：同步成功后先撤该 host 区间的 PTE/TLB（避免丢帧后用户
+     * 仍持有指向已释放物理帧的 PTE），再对剩余 resident chunk 逐个 evict。
+     * evict 自身对脏页先 sync 成功再丢（失败不丢帧），这里任何失败返回 -EIO。 */
+    const KURD_t uk = ummu_host_unmap_range(host, off_lo, off_hi);
+    if (error_kurd(uk)) return -static_cast<int>(EIO_V);
+
+    constexpr uint32_t kEvictBatch = 16;
+    uint64_t cursor = off_lo;
+    for (;;) {
+        ummu_resident_snap batch[kEvictBatch];
+        KURD_t sk{};
+        const uint32_t n = ummu_host_scan_resident(host, off_lo, off_hi,
+                                                   &cursor, batch,
+                                                   kEvictBatch, &sk);
+        if (error_kurd(sk)) return -static_cast<int>(EIO_V);
+        if (n == 0) break;
+        for (uint32_t i = 0; i < n; ++i) {
+            ummu_chunk_put(host, batch[i].c, 0);
+            const KURD_t ek = vfs_host_evict_chunk(host, batch[i].off);
+            if (error_kurd(ek)) return -static_cast<int>(EIO_V);
+        }
+        if (cursor >= off_hi) break;
+    }
+    return 0;
+}
+
+void vfs_host_note_writable_range(content_host_t* host, uint64_t off_lo,
+                                  uint64_t off_hi)
+{
+    if (host == nullptr || host->ops == nullptr ||
+        host->ops->note_writable_map == nullptr) {
+        return;
+    }
+    if (off_lo >= off_hi) return;
+    const uint64_t lo = off_lo & ~kPageMask;
+    const uint64_t hi = (off_hi == UINT64_MAX) ? UINT64_MAX
+                                               : wb_align_up_sat(off_hi);
+    if (lo >= hi) return;
+
+    constexpr uint32_t kBatch = 16;
+    uint64_t cursor = lo;
+    for (;;) {
+        ummu_resident_snap batch[kBatch];
+        KURD_t sk{};
+        const uint32_t n = ummu_host_scan_resident(host, lo, hi, &cursor,
+                                                   batch, kBatch, &sk);
+        if (error_kurd(sk) || n == 0) break;
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint64_t pages =
+                (batch[i].c->order() > 18)
+                    ? 1ULL
+                    : (1ULL << batch[i].c->order());
+            host->ops->note_writable_map(host, batch[i].off, batch[i].c,
+                                         pages);
+            /* scan 返回的 pin 由调用方消费一次（不新增 PTE）。 */
+            ummu_chunk_put(host, batch[i].c, 0);
+        }
+        if (cursor >= hi) break;
     }
 }

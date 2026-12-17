@@ -643,6 +643,15 @@
     {
       "dest_path": "/scripts/usync_selftest.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/usync_selftest.txt"
+    },
+    {
+      "dest_path": "/tests/ubdev_vfs_smoke",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ubdev_vfs_smoke",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/ubdev_vfs_smoke.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/ubdev_vfs_smoke.txt"
     }
   ]
 }

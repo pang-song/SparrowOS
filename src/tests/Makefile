@@ -128,6 +128,7 @@ clean:
 	rm -f premap_resident_host_test premap_resident_host_test.o
 	rm -f s1_host_state_test s1_host_state_test.o ../vfs/writeback.o
 	rm -f bdev_host_test bdev_host_test.o ../fs/bdev/bdev_registry.o ../fs/bdev/bdev_host.o ../fs/bdev/bdev_ops.o
+	rm -f bdev_vfs_host_test bdev_vfs_host_test.o
 	rm -f inode_private_link_host_test inode_private_link_host_test.o
 	rm -f s3a_borrow_host_test s3a_borrow_host_test.o
 	rm -f s3b_cow_host_test s3b_cow_host_test.o
@@ -472,6 +473,35 @@ run_bdev_host: bdev_host_test
 	./bdev_host_test
 
 .PHONY: run_bdev_host
+
+# ────────────────────────────────────────────────────────────────
+# bdev_vfs_host_test — 0.2.2.5 S3 VFS/syscall 接线宿主验收
+#   被测：bdev 模块 + VFS（open/fd_table/writeback/...）+ tmpfs + ummu +
+#         block kblk 真实源；fake_gendisk 内存背衬。
+#   覆盖：mknod/open/fstat/read/write/ioctl/msync/close release/mmap 校验。
+# ────────────────────────────────────────────────────────────────
+bdev_vfs_host_test.o: bdev_vfs_host_test.cpp $(BDEV_HDRS) $(VFS_HDRS) $(UMMU_HDRS) $(TMPFS_HDRS) kblk_fake_disk.h
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+BDEV_VFS_TEST_OBJS = bdev_vfs_host_test.o host_inode_stubs.o \
+                 ../fs/bdev/bdev_registry.o ../fs/bdev/bdev_host.o \
+                 ../fs/bdev/bdev_ops.o $(BDEV_KBLK_OBJS) \
+                 ../fs/tmpfs/super.o ../fs/tmpfs/inode.o ../fs/tmpfs/dir.o \
+                 ../fs/tmpfs/namei.o ../fs/tmpfs/symlink.o ../fs/tmpfs/pages.o \
+                 ../vfs/object.o ../vfs/inode_host.o ../vfs/inode_read.o \
+                 ../vfs/private_file.o ../vfs/writeback.o ../vfs/dcache.o \
+                 ../vfs/namei.o ../vfs/open.o ../vfs/namespace.o \
+                 ../vfs/inode_hash.o ../vfs/view.o ../vfs/mount.o \
+                 ../vfs/readdir.o ../vfs/cwd.o ../vfs/fd_table.o \
+                 ../ummu/ummu.o ../utils/lock.o
+
+bdev_vfs_host_test: $(BDEV_VFS_TEST_OBJS) $(BDEV_HDRS) kblk_fake_disk.h
+	$(CXX) -o $@ $(BDEV_VFS_TEST_OBJS) $(LDFLAGS)
+
+run_bdev_vfs_host: bdev_vfs_host_test
+	./bdev_vfs_host_test
+
+.PHONY: run_bdev_vfs_host
 
 # ────────────────────────────────────────────────────────────────
 # inode_private_link_host_test — S2 inode→private_file_t 反指链宿主验收

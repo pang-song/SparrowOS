@@ -53,3 +53,24 @@ KURD_t vfs_host_writeback_range(content_host_t* host,
  *     erase(off) 摘树，锁外 FreePagesAllocator::free(pa, bytes, exact=true)
  *     释放帧并 delete chunk；若写回期间又被置脏/被 pin 则保留不丢。 */
 KURD_t vfs_host_evict_chunk(content_host_t* host, uint64_t off);
+
+/* ── 0.2.2.5 S3：bdev shared 映射 msync / mprotect 标脏 helper ──
+ *
+ * vfs_host_msync_range(host, off_lo, off_hi, invalidate)：
+ *   · 调用方持目标 inode 的 i_rwsem 写独占（或单线程边界）且不持 host.lock；
+ *   · 先 ummu_mark_dirty_from_ptes（PTE D 扫描）再 vfs_host_writeback_range
+ *     同步回写；失败返回负 errno（-EIO）；
+ *   · invalidate=true（MS_INVALIDATE）：回写成功后先 ummu_host_unmap_range
+ *     清该 host 区间的 PTE/TLB，再对剩余干净 resident chunk 逐个
+ *     vfs_host_evict_chunk 丢弃；写回失败/evict 失败返回错误、绝不先丢帧。
+ * 返回 0 成功或负 errno。 */
+int vfs_host_msync_range(content_host_t* host, uint64_t off_lo,
+                         uint64_t off_hi, bool invalidate);
+
+/* vfs_host_note_writable_range(host, off_lo, off_hi)：
+ *   mprotect 把 bdev shared 映射段由只读转可写时（D0-1 首次可写映射路径），
+ *   在 protect_low_half_range 成功后对范围内 resident chunk 调
+ *   host->ops->note_writable_map 置 kDirty；不分配、不整窗保守标脏。
+ *   调用方不持 host.lock/vm.lock/AS 锁；内部 scan pin 后逐块回调再 put。 */
+void vfs_host_note_writable_range(content_host_t* host, uint64_t off_lo,
+                                  uint64_t off_hi);

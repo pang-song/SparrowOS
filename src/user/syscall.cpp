@@ -48,7 +48,10 @@
 #include "vfs/file.h"                         // vfs_file_get / vfs_file_put
 #include "vfs/inode.h"                        // S1：vfs_inode_premap_resident
 #include "vfs/private_file.h"                 // 0.2.2：文件 MAP_PRIVATE 绑 private_file_t
-#include "vfs/open.h"                         // vfs_open / read / write / lseek / fstat / stat / statfs / fsync
+#include "vfs/open.h"                         // vfs_open / read / write / lseek / fstat / stat / statfs / fsync / ioctl
+#include "vfs/writeback.h"                    // S3：vfs_host_msync_range / vfs_host_note_writable_range
+#include "fs/bdev/bdev.h"                     // S3：bdev_stats_note_msync
+#include "user/msync_validate.h"              // S3：msync 参数/覆盖纯校验（宿主可测）
 #include "vfs/readdir.h"                      // vfs_getdents（0.2.0.2 J4）
 #include "vfs/cwd.h"                          // vfs_chdir / vfs_getcwd（D-1）
 #include "vfs/namespace.h"                    // vfs_mkdir / rmdir / unlink / rename / link / symlink / readlink
@@ -59,6 +62,7 @@
 #include "Scheduler/scheduler_types.h"        // INIT_DEFAULT_RFLAGS
 #include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"  // fred_support_catch_bit
 #include "util/OS_utils.h"                    // format_num_to_buffer（线程命名）
+#include "Scheduler/sleep_sync.h"             // S3：i_rwsem guard（msync 写独占）
 
 /* priv shadow 的 asm 降落地（arch/x86_64/Interrupts/user_syscall_shadow_entry.asm）。 */
 extern "C" char user_syscall_shadow_entry;
@@ -437,6 +441,15 @@ constexpr uint32_t MAX_PROTECT_RANGES = 32;
 /* S4：一次 mprotect 私有映射转可写最多涉及多少个 CONTENT_PRIVATE_FILE
  * binding 子区间（同样在改元数据之前预检）。 */
 constexpr uint32_t MAX_PROTECT_PRIV_BINDINGS = 64;
+/* S3：mprotect 将 bdev shared 只读段转可写时，最多涉及多少 CONTENT_BLOCK
+ * binding 子区间（在改元数据之前预检；与 private 同界）。 */
+constexpr uint32_t MAX_PROTECT_BLK_BINDINGS = 64;
+
+struct protect_blk_desc {
+    inode_t* ino = nullptr;
+    uint64_t host_lo = 0;
+    uint64_t host_hi = 0;
+};
 
 struct protect_range {
     uint64_t vpn;
@@ -479,6 +492,9 @@ int64_t do_mprotect(process* p, x64_standard_context_v2* frame)
     ummu_private_bind_desc priv[MAX_PROTECT_PRIV_BINDINGS];
     uint32_t npriv = 0;
     uint8_t priv_seg[MAX_PROTECT_PRIV_BINDINGS];
+    protect_blk_desc blk[MAX_PROTECT_BLK_BINDINGS];
+    uint32_t nblk = 0;
+    uint8_t blk_seg[MAX_PROTECT_BLK_BINDINGS];
     bool protect_blocked[MAX_PROTECT_RANGES];
     for (uint32_t i = 0; i < MAX_PROTECT_RANGES; ++i) protect_blocked[i] = false;
 
@@ -489,6 +505,7 @@ int64_t do_mprotect(process* p, x64_standard_context_v2* frame)
         uint64_t cur = addr;
         uint32_t seg_count = 0;
         uint32_t priv_bind_upper = 0;
+        uint32_t blk_bind_upper = 0;
         while (cur < end) {
             ummu_interval_t* iv = p->vm->find_by_vaddr(cur);
             if (iv == nullptr) {
@@ -508,6 +525,12 @@ int64_t do_mprotect(process* p, x64_standard_context_v2* frame)
                 /* 细分 split 不会让单个 binding 在本次范围内产生多于 1 段
                  * 交叉子区间，故现有 binding 总数是描述符条数的上界。 */
                 priv_bind_upper += static_cast<uint32_t>(iv->bindings.size());
+                blk_bind_upper += static_cast<uint32_t>(iv->bindings.size());
+                if (blk_bind_upper > MAX_PROTECT_BLK_BINDINGS) {
+                    pr_warn("[usys] mprotect: too many bdev bindings (>%u) -> ENOMEM\n",
+                            (unsigned)MAX_PROTECT_BLK_BINDINGS);
+                    return -ENOMEM_V;
+                }
                 if (priv_bind_upper > MAX_PROTECT_PRIV_BINDINGS) {
                     pr_warn("[usys] mprotect: too many private bindings (>%u) -> ENOMEM\n",
                             (unsigned)MAX_PROTECT_PRIV_BINDINGS);
@@ -546,6 +569,7 @@ int64_t do_mprotect(process* p, x64_standard_context_v2* frame)
                 }
                 /* mid 保持 [cur, mend)，right 是 [mend, ...)。 */
             }
+            const bool old_writable = (mid->prot.is_writeable != 0);
             mid->prot = newprot;
 
             const uint32_t seg = nout;
@@ -557,6 +581,35 @@ int64_t do_mprotect(process* p, x64_standard_context_v2* frame)
             /* S4 §2.5/§4.5：私有映射改成可写时，先快照本段私有 binding 的
              * host 子区间（vm.lock 内只取 host 临时引用，不调 AS）；放锁后
              * 撤 BORROWED alias PTE，再对剩余 owned PTE 做 protect。 */
+            /* S3 D0-1：bdev shared 只读→可写时快照 CONTENT_BLOCK binding
+             * 的 host 子区间（vm.lock 内只取 inode 引用，不调 host/AS）；
+             * protect_low_half_range 成功后由 vfs_host_note_writable_range
+             * 按 range 给 resident chunk 标脏。 */
+            if (newprot.is_writeable && !old_writable) {
+                for (auto bit = mid->bindings.begin();
+                     bit != mid->bindings.end(); ++bit) {
+                    binding_t& nb = *bit;
+                    if (nb.host == nullptr ||
+                        nb.host->klass != CONTENT_BLOCK) continue;
+                    if (nb.bytes == 0) continue;
+                    const uint64_t b_end = nb.vbase + nb.bytes;
+                    const uint64_t lo = (nb.vbase > cur) ? nb.vbase : cur;
+                    const uint64_t hi = (b_end < mend) ? b_end : mend;
+                    if (hi <= lo) continue;
+                    if (nblk >= MAX_PROTECT_BLK_BINDINGS) {
+                        protect_blocked[seg] = true;
+                        continue;
+                    }
+                    inode_t* ino = reinterpret_cast<inode_t*>(nb.host);
+                    vfs_inode_get(ino);
+                    blk[nblk].ino = ino;
+                    blk[nblk].host_lo = nb.host_off + (lo - nb.vbase);
+                    blk[nblk].host_hi = nb.host_off + (hi - nb.vbase);
+                    blk_seg[nblk] = static_cast<uint8_t>(seg);
+                    ++nblk;
+                }
+            }
+
             if (newprot.is_writeable) {
                 KURD_t sk{};
                 const uint32_t got = ummu_interval_snapshot_private_bindings(
@@ -615,7 +668,22 @@ int64_t do_mprotect(process* p, x64_standard_context_v2* frame)
                    "vpn=0x%llx npages=%llu\n",
                    (unsigned long long)out[i].vpn,
                    (unsigned long long)out[i].npages);
+            continue;
         }
+        /* S3：本段 protect 成功且是 bdev shared 只读→可写，按 host 区间给
+         * resident chunk 调 note_writable_map 标脏（D0-1 首次可写路径）。 */
+        for (uint32_t j = 0; j < nblk; ++j) {
+            if (blk_seg[j] != static_cast<uint8_t>(i)) continue;
+            if (blk[j].ino != nullptr) {
+                vfs_host_note_writable_range(&blk[j].ino->host,
+                                             blk[j].host_lo,
+                                             blk[j].host_hi);
+            }
+        }
+    }
+    /* 归还 mprotect 期间临时持有的 bdev inode 引用（含被 blocked/失败的段）。 */
+    for (uint32_t j = 0; j < nblk; ++j) {
+        if (blk[j].ino != nullptr) vfs_inode_put(blk[j].ino);
     }
 
     pr_info("[usys] mprotect addr=0x%llx len=%llu prot=0x%llx segs=%u -> 0\n",
@@ -1475,6 +1543,37 @@ int64_t do_mkdir(process* p, x64_standard_context_v2* frame)
     return ret;
 }
 
+/* ── mknod(133)：rdi=用户路径, rsi=mode, rdx=dev（0.2.2.5 S3）──
+ * 路径复制/相对 cwd/view 守卫与 mkdir 同款；dev 截/验 32-bit（超范围
+ * -EINVAL），按 new_encode_dev 风格原样落 i_rdev；vfs_mknod 只建节点
+ * inode（S_IFBLK 不 publish content_tree），真正的设备解析在 open。 */
+int64_t do_mknod(process* p, x64_standard_context_v2* frame)
+{
+    const uint64_t path_uva = frame->rdi;
+    const uint32_t mode     = (uint32_t)frame->rsi;
+    const uint64_t dev      = frame->rdx;
+
+    if (dev > 0xffffffffull) {
+        pr_warn("[usys] mknod: dev=0x%llx > 32-bit -> EINVAL\n",
+                (unsigned long long)dev);
+        return -EINVAL_V;
+    }
+
+    char path[USYS_PATH_MAX];
+    path_t cwd_snap{};
+    const path_t* base = nullptr;
+    bool have_snap = false;
+    const int ck = usys_path_base(p, path_uva, "mknod", path, sizeof path,
+                                  &cwd_snap, &base, &have_snap,
+                                  usys_view_gate::after_copy, true);
+    if (ck < 0) return ck;
+
+    const int ret = vfs_mknod(p->view, base, path, mode,
+                              (uint32_t)dev);
+    if (have_snap) path_put(cwd_snap);
+    return ret;
+}
+
 /* ── rmdir(2)：rdi=用户路径 ──
  * 非目录 → -ENOTDIR、非空 → -ENOTEMPTY、名字 "." / ".." → -EINVAL（VFS 口径）。
  * 成功 0，失败直接透传 -errno。 */
@@ -2120,6 +2219,175 @@ int64_t do_fsync(process* p, x64_standard_context_v2* frame)
     return ret;
 }
 
+/* ── ioctl(16)：rdi=fd, rsi=cmd（低 32 位）, rdx=arg（用户指针）──
+ * 0.2.2.5 S3：class 1 SHADOW；VFS 只做 f_op->ioctl 分派，用户内存拷贝在本层。
+ * 白名单命令（BLKSSZGET 4B / BLKGETSIZE64 8B）均为输出型；用 8B 内核 staging
+ * 走 vfs_ioctl_kbuf，成功按 out_len write_span 写回用户（坏指针 -EFAULT）。
+ * 无回调/未知 cmd 由 VFS/f_op 返回 -ENOTTY，不触碰用户缓冲。 */
+int64_t do_ioctl(process* p, x64_standard_context_v2* frame)
+{
+    const uint64_t fd  = frame->rdi;
+    const uint32_t cmd = (uint32_t)frame->rsi;
+    const uint64_t arg = frame->rdx;
+
+    if (!vfs_fd_arg_ok(fd)) {
+        pr_warn("[usys] ioctl: bad fd=%llu (not in fd table) -> EBADF\n",
+                (unsigned long long)fd);
+        return -EBADF_V;
+    }
+
+    file_t* f = nullptr;
+    const int gret = vfs_fd_get(p, (int)fd, &f);
+    if (gret < 0) return gret;
+
+    uint8_t kbuf[8];
+    __builtin_memset(kbuf, 0, sizeof kbuf);
+    uint32_t klen = sizeof kbuf;
+    if (cmd == BLKSSZGET) klen = 4;
+    else if (cmd == BLKGETSIZE64) klen = 8;
+
+    uint32_t out_len = 0;
+    const int ret = vfs_ioctl_kbuf(f, cmd, kbuf, klen, &out_len);
+    vfs_file_put(f);
+    if (ret < 0) return ret;
+    if (out_len > klen) out_len = klen;
+    if (out_len > 0) {
+        KURD_t k = user_mem::write_span(p, arg, kbuf, out_len);
+        if (error_kurd(k)) {
+            pr_warn("[usys] ioctl: bad user buf 0x%llx len=%u -> EFAULT\n",
+                    (unsigned long long)arg, (unsigned)out_len);
+            return -EFAULT_V;
+        }
+    }
+    return 0;
+}
+
+/* ── msync(26)：rdi=addr, rsi=length, rdx=flags（0.2.2.5 S3）──
+ * 参数：addr 页对齐、length>0、flags 白名单且必须含 MS_SYNC/MS_ASYNC
+ * （MS_INVALIDATE 可组合），否则 -EINVAL；溢出/越界 -ENOMEM；整段须被已知
+ * VMA 覆盖到页粒度（跨多个 VMA 合法），否则 -ENOMEM。
+ * 逐 binding 处理：bdev shared host（CONTENT_BLOCK）取 inode i_rwsem 写独占
+ * 后 vfs_host_msync_range（先 PTE D 扫描再回写；MS_INVALIDATE 同步成功后
+ * 清 PTE + evict 干净页）；CONTENT_INODE/CONTENT_PRIVATE_FILE/CONTENT_ANON
+ * 无回写 no-op。MS_ASYNC 本跳按同步完成返回 0；bdev 统计 note_msync。 */
+struct msync_bdev_desc {
+    inode_t* ino = nullptr;
+    uint64_t host_lo = 0;
+    uint64_t host_hi = 0;
+};
+
+int64_t do_msync(process* p, x64_standard_context_v2* frame)
+{
+    const uint64_t addr  = frame->rdi;
+    const uint64_t len   = frame->rsi;
+    const uint64_t flags = frame->rdx;
+
+    if (p == nullptr || p->vm == nullptr || p->as == nullptr) {
+        pr_err("[usys] msync: process has no vm/as\n");
+        return -EINVAL_V;
+    }
+
+    uint64_t bytes = 0;
+    const int64_t vret = usys_msync::validate_args(addr, len, flags, &bytes);
+    if (vret < 0) {
+        pr_warn("[usys] msync: bad args addr=0x%llx len=%llu flags=0x%llx -> %lld\n",
+                (unsigned long long)addr, (unsigned long long)len,
+                (unsigned long long)flags, (long long)vret);
+        return vret;
+    }
+    const uint64_t end = addr + bytes;
+
+    /* 第一遍：整段覆盖性校验 + 统计命中 bdev binding 条数（不分配/不改状态）。 */
+    uint32_t need = 0;
+    {
+        spinrwlock_interrupt_about_read_guard g(p->vm->lock);
+        if (!usys_msync::range_covered(p->vm, addr, bytes)) {
+            pr_warn("[usys] msync: range 0x%llx..0x%llx not fully mapped -> ENOMEM\n",
+                    (unsigned long long)addr, (unsigned long long)end);
+            return -ENOMEM_V;
+        }
+        uint64_t cur = addr;
+        while (cur < end) {
+            ummu_interval_t* iv = p->vm->find_by_vaddr(cur);
+            if (iv == nullptr) return -ENOMEM_V;
+            const uint64_t seg_end = (iv->vend < end) ? iv->vend : end;
+            for (auto it = iv->bindings.begin(); it != iv->bindings.end(); ++it) {
+                binding_t& b = *it;
+                if (b.host == nullptr ||
+                    b.host->klass != CONTENT_BLOCK) continue;
+                if (b.bytes == 0) continue;
+                const uint64_t b_end = b.vbase + b.bytes;
+                const uint64_t lo = (b.vbase > cur) ? b.vbase : cur;
+                const uint64_t hi = (b_end < seg_end) ? b_end : seg_end;
+                if (hi > lo) {
+                    if (need == UINT32_MAX) return -ENOMEM_V;
+                    ++need;
+                }
+            }
+            cur = seg_end;
+        }
+    }
+    if (need == 0) return 0;   /* tmpfs / private / anon：no-op 成功 */
+
+    msync_bdev_desc* descs = new msync_bdev_desc[need];
+    if (descs == nullptr) return -ENOMEM_V;
+    uint32_t nd = 0;
+
+    /* 第二遍：vm 读锁内快照 binding 几何并取 inode 引用保活；放锁后再处理。 */
+    {
+        spinrwlock_interrupt_about_read_guard g(p->vm->lock);
+        uint64_t cur = addr;
+        bool over = false;
+        while (cur < end && !over) {
+            ummu_interval_t* iv = p->vm->find_by_vaddr(cur);
+            if (iv == nullptr) { over = true; break; }
+            const uint64_t seg_end = (iv->vend < end) ? iv->vend : end;
+            for (auto it = iv->bindings.begin();
+                 it != iv->bindings.end() && !over; ++it) {
+                binding_t& b = *it;
+                if (b.host == nullptr ||
+                    b.host->klass != CONTENT_BLOCK) continue;
+                if (b.bytes == 0) continue;
+                const uint64_t b_end = b.vbase + b.bytes;
+                const uint64_t lo = (b.vbase > cur) ? b.vbase : cur;
+                const uint64_t hi = (b_end < seg_end) ? b_end : seg_end;
+                if (hi <= lo) continue;
+                if (nd >= need) { over = true; break; }
+                inode_t* ino = reinterpret_cast<inode_t*>(b.host);
+                vfs_inode_get(ino);
+                descs[nd].ino = ino;
+                descs[nd].host_lo = b.host_off + (lo - b.vbase);
+                descs[nd].host_hi = b.host_off + (hi - b.vbase);
+                ++nd;
+            }
+            cur = seg_end;
+        }
+    }
+    if (nd != need) {
+        for (uint32_t i = 0; i < nd; ++i) vfs_inode_put(descs[i].ino);
+        delete[] descs;
+        return -ENOMEM_V;
+    }
+
+    int64_t ret = 0;
+    const bool invalidate = (flags & MS_INVALIDATE) != 0;
+    for (uint32_t i = 0; i < nd; ++i) {
+        inode_t* ino = descs[i].ino;
+        if (ino != nullptr && ino->host.klass == CONTENT_BLOCK) {
+            krwlock_unique_guard wg(ino->i_rwsem);
+            const int r = vfs_host_msync_range(&ino->host,
+                                               descs[i].host_lo,
+                                               descs[i].host_hi,
+                                               invalidate);
+            bdev_stats_note_msync();
+            if (r < 0 && ret == 0) ret = r;
+        }
+    }
+    for (uint32_t i = 0; i < nd; ++i) vfs_inode_put(descs[i].ino);
+    delete[] descs;
+    return ret;
+}
+
 /* ── truncate(76)：rdi=path, rsi=len ──
  * 路径解析与 mkdir/unlink 同口径（绝对 / 相对 cwd + view 守卫）；类型与
  * 后端能力判定全在 vfs_truncate（目录 -EISDIR / 非 REG -EINVAL）。 */
@@ -2654,6 +2922,12 @@ int64_t shadow_h_newfstatat(task*, process* p, x64_standard_context_v2* uf)
 { return do_newfstatat(p, uf); }
 int64_t shadow_h_fsync(task*, process* p, x64_standard_context_v2* uf)
 { return do_fsync(p, uf); }
+int64_t shadow_h_mknod(task*, process* p, x64_standard_context_v2* uf)
+{ return do_mknod(p, uf); }
+int64_t shadow_h_ioctl(task*, process* p, x64_standard_context_v2* uf)
+{ return do_ioctl(p, uf); }
+int64_t shadow_h_msync(task*, process* p, x64_standard_context_v2* uf)
+{ return do_msync(p, uf); }
 int64_t shadow_h_truncate(task*, process* p, x64_standard_context_v2* uf)
 { return do_truncate(p, uf); }
 int64_t shadow_h_ftruncate(task*, process* p, x64_standard_context_v2* uf)
@@ -2694,6 +2968,9 @@ const shadow_entry SHADOW_TABLE[] = {
     { SPARROW_NR_GETDENTS64, shadow_h_getdents64 },
     { SPARROW_NR_NEWFSTATAT, shadow_h_newfstatat },
     { SPARROW_NR_FSYNC,      shadow_h_fsync      },
+    { SPARROW_NR_MKNOD,      shadow_h_mknod      },
+    { SPARROW_NR_IOCTL,      shadow_h_ioctl      },
+    { SPARROW_NR_MSYNC,      shadow_h_msync      },
     { SPARROW_NR_TRUNCATE,   shadow_h_truncate   },
     { SPARROW_NR_FTRUNCATE,  shadow_h_ftruncate  },
     { SPARROW_NR_FALLOCATE,  shadow_h_fallocate  },
@@ -3018,6 +3295,44 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
             break;
         }
         pr_warn("[usys] munmap: no shadow context (t=%llu) -> ENOSYS\n",
+                (unsigned long long)(t != nullptr ? t->get_tid() : 0));
+        ret = -ENOSYS_V;
+        break;
+
+    case SPARROW_NR_MKNOD:
+        if (cls != SPARROW_SC_SHADOW) {
+            pr_warn("[usys] mknod wrong class=%llu (expect 1) -> EINVAL\n",
+                    (unsigned long long)cls);
+            ret = -EINVAL_V;
+            break;
+        }
+        /* VFS 路径会拿睡眠锁，必须由 shadow 入口在 IF=1 执行。 */
+        pr_warn("[usys] mknod: no shadow context (t=%llu) -> ENOSYS\n",
+                (unsigned long long)(t != nullptr ? t->get_tid() : 0));
+        ret = -ENOSYS_V;
+        break;
+
+    case SPARROW_NR_IOCTL:
+        if (cls != SPARROW_SC_SHADOW) {
+            pr_warn("[usys] ioctl wrong class=%llu (expect 1) -> EINVAL\n",
+                    (unsigned long long)cls);
+            ret = -EINVAL_V;
+            break;
+        }
+        pr_warn("[usys] ioctl: no shadow context (t=%llu) -> ENOSYS\n",
+                (unsigned long long)(t != nullptr ? t->get_tid() : 0));
+        ret = -ENOSYS_V;
+        break;
+
+    case SPARROW_NR_MSYNC:
+        if (cls != SPARROW_SC_SHADOW) {
+            pr_warn("[usys] msync wrong class=%llu (expect 1) -> EINVAL\n",
+                    (unsigned long long)cls);
+            ret = -EINVAL_V;
+            break;
+        }
+        /* 回写等块 I/O + PTE D 扫描/TLB shootdown，必须 IF=1 线程态。 */
+        pr_warn("[usys] msync: no shadow context (t=%llu) -> ENOSYS\n",
                 (unsigned long long)(t != nullptr ? t->get_tid() : 0));
         ret = -ENOSYS_V;
         break;

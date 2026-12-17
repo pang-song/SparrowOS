@@ -172,6 +172,12 @@ extern "C" int user_mkdir(const char* path, unsigned long mode)
     return (int)syscall6(UABI_SYS_MKDIR, (u64)path, (u64)mode, 0, 0, 0, 0);
 }
 
+/* mknod(133)：rdi=path rsi=mode rdx=dev。dev 超 32-bit 由内核判 -EINVAL。 */
+extern "C" int user_mknod(const char* path, unsigned long mode, unsigned long dev)
+{
+    return (int)syscall6(UABI_SYS_MKNOD, (u64)path, (u64)mode, (u64)dev, 0, 0, 0);
+}
+
 /* rmdir(84)：rdi=path。成功 0，失败 -errno。 */
 extern "C" int user_rmdir(const char* path)
 {
@@ -247,6 +253,21 @@ extern "C" int user_newfstatat(int dirfd, const char* path,
 extern "C" int user_fsync(int fd)
 {
     return (int)syscall6(UABI_SYS_FSYNC, (u64)(long)fd, 0, 0, 0, 0, 0);
+}
+
+/* ioctl(16)：rdi=fd rsi=cmd rdx=arg（用户指针）。cmd 低 32 位进内核；
+ * 白名单外/无回调返回 -ENOTTY；坏用户缓冲 -EFAULT。 */
+extern "C" int user_ioctl(int fd, unsigned long cmd, unsigned long arg)
+{
+    return (int)syscall6(UABI_SYS_IOCTL, (u64)(long)fd, (u64)cmd, (u64)arg,
+                         0, 0, 0);
+}
+
+/* msync(26)：rdi=addr rsi=length rdx=flags（MS_SYNC/MS_ASYNC/MS_INVALIDATE）。 */
+extern "C" int user_msync(void* addr, unsigned long length, unsigned long flags)
+{
+    return (int)syscall6(UABI_SYS_MSYNC, (u64)addr, (u64)length, (u64)flags,
+                         0, 0, 0);
 }
 
 /* ------------------------------------------------------------------ */

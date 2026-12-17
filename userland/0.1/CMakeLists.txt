@@ -362,3 +362,7 @@ target_sources(ul_${GEN_TAG}_utls_runtime_selftest PRIVATE
 # 2026-12-17 W6：线程/同步封装 + __cxa_guard_* 自检（SCRIPT 入口
 # scripts/kshell/usync_selftest.txt）；-fthreadsafe-statics 已解禁。
 ul01_app(usync_selftest apps/usync_selftest/main.cpp)
+
+# 2026-12-17 S3：块设备 VFS/syscall 接线冒烟（mknod/ioctl/msync/MAP_NORESERVE/
+# mprotect；不依赖真实盘，S4 接 /dev 节点前先验 syscall 面）。
+ul01_app(ubdev_vfs_smoke apps/ubdev_vfs_smoke/main.cpp)

@@ -276,6 +276,27 @@ rsp 16 对齐；[rsp] = argc；argv[] + NULL；envp[] + NULL；auxv[] 以 {AT_NU
 >   文件背衬 `mmap` 调用号/nr 不新增，全部复用既有 `mmap`(9)/`munmap`(11)/
 >   `mprotect`(10) class 1 SHADOW。
 
+> **0.2.2.5 块设备 inode + bdev 页缓存兼容增补（2026-12-17，patch 内，无 major
+> 变更；ref `vfs_0.2.2.5_bdev_inode_draft.md` §0.4/§4）**：
+> - 新增/接线调用号（编号沿用 Linux x86_64，只追加不复用）：
+>   - `mknod(path, mode, dev)` = 133（class 1 SHADOW；dev 32-bit，超范围 -EINVAL）；
+>   - `msync(addr, length, flags)` = 26（class 1 SHADOW；**覆盖本表早先的
+>     BLOCK 建议**：回写要等块 I/O，按 D-d 会睡眠的 VFS 调用不得走 class 2
+>     IF=0 分支）；
+>   - `ioctl(fd, cmd, arg)` = 16（class 1 SHADOW；cmd 低 32 位；arg 用户指针）。
+> - 常量（`abi/usercall_abi.h`）：`SPARROW_S_ISBLK` 判定；`USER_MAP_NORESERVE`
+>   = 0x4000（接受但无 overcommit 操作，anon/file 均接受，未知位仍 -EINVAL）；
+>   `MS_ASYNC=1` / `MS_INVALIDATE=2` / `MS_SYNC=4`；`BLKSSZGET=0x1268`、
+>   `BLKGETSIZE64=0x80081272`（0.2.2.5 唯一块设备 ioctl 白名单，其余含旧
+>   `BLKGETSIZE` 一律 -ENOTTY，推迟 0.2.7）。
+> - `mmap`(9) 复用不放新 nr：文件背衬放开 `S_IFBLK`（`MAP_SHARED` 绑共享
+>   bdev inode 页缓存；`MAP_PRIVATE` 仍走 `private_file_t` 不回写源设备）。
+> - 行为兼容：`open` 未登记 rdev → -ENODEV、`O_TRUNC` 块设备 → -EINVAL；
+>   `msync` 对 tmpfs/private/anon no-op 成功，对 bdev shared 同步回写
+>   （`MS_ASYNC` 本跳按同步完成，无异步 worker；`MS_INVALIDATE` 同步成功后
+>   丢弃干净 resident 页）；`close` 仅在最后 file 引用释放时触发可选
+>   `f_op->release` 回写。旧 0.2.0/0.2.1/0.2.2 调用语义不变。
+
 ### 5.3 子系统范围
 
 1. **VFS 对象面（最小）**
