@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#include "user_runtime.h"        // 复用 0.0 ABI 头包含（不新增 UABI 调用）
+#include "user_runtime.h"        // 包含 0.1 自有 ABI 头（常量来自 abi/usercall_abi.h）
 
 /* 返回当前所在逻辑 CPU 号（0..N-1，与内核 fast_get_processor_id 同值）；
  * 不支持（既无 RDPID 又无 RDTSCP）时返回 (unsigned)-1。 */

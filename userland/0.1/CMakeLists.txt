@@ -7,9 +7,9 @@
 #   · -mavx2 是项目硬地板（Docs/SparrowOS_user_call/fpu_0_1_0_roadmap_draft.md
 #     §3）：AVX-512 不静态编译（-mno-avx512f），向量宽度锁 256
 #     （-mprefer-vector-width=256），保证跨 TCG / KVM / 裸机三档行为一致。
-#   · 仍然无 libc / TLS / 动态链接：runtime 复用 0.0 的 ABI 层
-#     （userland/0.0/runtime/runtime.cpp + userland/0.0/include），
-#     0.0 目录一个字节都不改（roadmap §3 末段、§7 开放问题 3 的结论）。
+#   · 仍然无 libc / 动态链接：0.1 自建 runtime（userland/0.1/runtime +
+#     include + link/user_std.ld）；0.0 已完全抛弃，本世代不引用
+#     userland/0.0/ 下任何文件（userland_runtime_wheels_draft.md §2/§4.3）。
 #
 # 若直接 `cmake -S userland/0.1`（不经 userland/CMakeLists.txt），下面两个
 # 变量没有定义：给出与顶层一致的默认值，让独立配置也可行。经顶层配置时
@@ -33,8 +33,8 @@ endif()
 # 统一用 ul_0_1_ 前缀，源目录/输出路径保持真实的 0.1。
 set(GEN_TAG "0_1")
 
-# 0.0 世代根：runtime / 头文件 / 链接脚本都从这里复用（只读，不改）。
-set(UL_00_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../0.0)
+# 0.1 自有的链接脚本目录（0.0 已抛弃，不再复用）。
+set(UL_LINK_DIR ${CMAKE_CURRENT_SOURCE_DIR}/link)
 
 # ── 本世代公共编译选项 ────────────────────────────────────────────
 add_library(ul_${GEN_TAG}_flags INTERFACE)
@@ -50,10 +50,8 @@ target_compile_options(ul_${GEN_TAG}_flags INTERFACE
     -Wall -Wextra
     ${SPARROW_USERLAND_OPT}
     >)
-# 头文件搜索顺序：0.0 的 runtime 接口（ABI 层共享）+ kernel 的 UABI 常量
-# + 本世代私有头（0.1 新增的 arch_prctl shim 等，不污染 0.0）。
+# 头文件搜索顺序：0.1 自有 runtime/轮子头 + kernel 的 UABI 常量。
 target_include_directories(ul_${GEN_TAG}_flags INTERFACE
-    ${UL_00_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${SPARROW_REPO_ROOT}/src/include)
 
@@ -64,11 +62,12 @@ target_compile_options(ul_${GEN_TAG}_gpr_flags INTERFACE
     $<$<COMPILE_LANGUAGE:CXX>:-mgeneral-regs-only>)
 
 # ── 公共 runtime：_start / 内存原语 / syscall shim ────────────────
-# 直接引用 0.0 的源文件（不复制、不改动），按 0.1 的 flags 另编一份
-# OBJECT 库：0.1 的 FPU 放开不应反向污染 0.0 的构建产物。
-# 0.1 自己新增的 syscall shim（arch_prctl）放在 runtime/ 下，只进 0.1。
+# 0.1 自建：crt0.cpp（入口）、syscall_abi.cpp（全部 user_* shim）、
+# string.cpp（内存/字符串原语）与 0.1 私有 shim；不再引用 0.0。
 add_library(ul_${GEN_TAG}_runtime OBJECT
-    ${UL_00_DIR}/runtime/runtime.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/crt0.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/syscall_abi.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/string.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/arch_prctl.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/thread_spawn.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/futex.cpp
@@ -80,8 +79,8 @@ set(UL_OUT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/build)
 
 # ── 一个用户程序 = 自己的 main + 公共 runtime ─────────────────────
 # ul01_app(<name> <src> [<linker-script>])
-#   第三个参数可选：自定义链接脚本；默认复用 0.0 的 link/user_std.ld
-#   （标准页对齐布局；宽松 congruence 脚本只留给 ucongruent/ucompat）。
+#   第三个参数可选：自定义链接脚本；默认复用 0.1 的 link/user_std.ld
+#   （标准页对齐布局，0.0 已抛弃）。
 function(ul01_app name src)
     set(_tgt ul_${GEN_TAG}_${name})
     if(ARGC GREATER 2)
@@ -90,7 +89,7 @@ function(ul01_app name src)
         endif()
         set(_ld_script ${ARGV2})
     else()
-        set(_ld_script ${UL_00_DIR}/link/user_std.ld)
+        set(_ld_script ${UL_LINK_DIR}/user_std.ld)
     endif()
     add_executable(${_tgt} ${src} $<TARGET_OBJECTS:ul_${GEN_TAG}_runtime>)
     target_link_libraries(${_tgt} PRIVATE ul_${GEN_TAG}_flags gcc)
@@ -142,7 +141,6 @@ target_compile_options(ul_${GEN_TAG}_avx512_flags INTERFACE
     -O3
     >)
 target_include_directories(ul_${GEN_TAG}_avx512_flags INTERFACE
-    ${UL_00_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${SPARROW_REPO_ROOT}/src/include)
 
@@ -155,11 +153,11 @@ function(ul01_app_avx512 name src)
         -Wl,--build-id=none
         -Wl,-z,max-page-size=0x1000
         -Wl,-z,noseparate-code
-        -T${UL_00_DIR}/link/user_std.ld)
+        -T${UL_LINK_DIR}/user_std.ld)
     set_target_properties(${_tgt} PROPERTIES
         OUTPUT_NAME ${name}
         RUNTIME_OUTPUT_DIRECTORY ${UL_OUT_DIR}
-        LINK_DEPENDS ${UL_00_DIR}/link/user_std.ld)
+        LINK_DEPENDS ${UL_LINK_DIR}/user_std.ld)
     add_custom_command(TARGET ${_tgt} POST_BUILD
         COMMAND ${SPARROW_REPO_ROOT}/userland/tools/check_elf.sh
                 $<TARGET_FILE:${_tgt}>
@@ -282,11 +280,11 @@ target_link_options(ul_${GEN_TAG}_mmap_mt PRIVATE
     -Wl,--build-id=none
     -Wl,-z,max-page-size=0x1000
     -Wl,-z,noseparate-code
-    -T${UL_00_DIR}/link/user_std.ld)
+    -T${UL_LINK_DIR}/user_std.ld)
 set_target_properties(ul_${GEN_TAG}_mmap_mt PROPERTIES
     OUTPUT_NAME mmap_mt
     RUNTIME_OUTPUT_DIRECTORY ${UL_OUT_DIR}
-    LINK_DEPENDS ${UL_00_DIR}/link/user_std.ld)
+    LINK_DEPENDS ${UL_LINK_DIR}/user_std.ld)
 add_custom_command(TARGET ul_${GEN_TAG}_mmap_mt POST_BUILD
     COMMAND ${SPARROW_REPO_ROOT}/userland/tools/check_elf.sh
             $<TARGET_FILE:ul_${GEN_TAG}_mmap_mt>
@@ -316,11 +314,11 @@ target_link_options(ul_${GEN_TAG}_mmap_cow_mt PRIVATE
     -Wl,--build-id=none
     -Wl,-z,max-page-size=0x1000
     -Wl,-z,noseparate-code
-    -T${UL_00_DIR}/link/user_std.ld)
+    -T${UL_LINK_DIR}/user_std.ld)
 set_target_properties(ul_${GEN_TAG}_mmap_cow_mt PROPERTIES
     OUTPUT_NAME mmap_cow_mt
     RUNTIME_OUTPUT_DIRECTORY ${UL_OUT_DIR}
-    LINK_DEPENDS ${UL_00_DIR}/link/user_std.ld)
+    LINK_DEPENDS ${UL_LINK_DIR}/user_std.ld)
 add_custom_command(TARGET ul_${GEN_TAG}_mmap_cow_mt POST_BUILD
     COMMAND ${SPARROW_REPO_ROOT}/userland/tools/check_elf.sh
             $<TARGET_FILE:ul_${GEN_TAG}_mmap_cow_mt>

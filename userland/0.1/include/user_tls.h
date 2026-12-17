@@ -11,7 +11,7 @@
  * 不在这里手抄数值。
  * ──────────────────────────────────────────────────────────────────────── */
 
-#include "user_runtime.h"        // 复用 user_exit / user_nanosleep 声明
+#include "user_runtime.h"        // 包含 0.1 自有 user_runtime.h 声明
 
 /* arch_prctl：rdi=code，rsi=arg；返回 0 / -errno。 */
 extern "C" long user_arch_prctl(unsigned long code, unsigned long arg);

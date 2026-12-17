@@ -12,7 +12,7 @@
  * 结构体布局与 reserved 必须按 ABI 头为准，本次内核侧并行实现。
  * ──────────────────────────────────────────────────────────────────────── */
 
-#include "user_runtime.h"        // 复用 user_runtime.h 里的 ABI 头包含
+#include "user_runtime.h"        // 包含 0.1 自有 user_runtime.h（常量来自 abi/usercall_abi.h）
 
 /* sparrow_thread_spawn（class 1 SHADOW，nr 0x1020）：
  *   ctx  = 指向用户态 const struct sparrow_thread_ctx（内核只读拷贝，176 B）；
