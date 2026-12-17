@@ -1,0 +1,767 @@
+# VFS 0.2.2.5 — 块设备 inode + bdev address_space 实现规划（草案）
+
+> 草案 — 2026-12-17。**这是 draft，不是契约；只是实现规划，不是施工授权。**
+> 未过编译 / 未过测试 / 未冷却；设计方一句话即可覆盖。
+>
+> 上游（只引用、不改写）：
+> - `Docs/SparrowOS_user_call/vfs_0_2_draft.md` §5 / §11（0.2.2.5 切片）、§12（ABI 约束）、§13（R14/R16/R18）、§14
+> - `Docs/SparrowOS_user_call/uabi_versioning_draft.md` §5.2 / §9（版本纪律）
+> - `Docs/SparrowOS_user_call/vfs_0.2.2_tmpfs_mmap.md`（0.2.2 已落地事实与边界）
+> - `Docs/MemoryManagement/content_tree_draft.md`（host / content_tree / chunk 定位）
+> - `Docs/MemoryManagement/chunk_layout_deself_flags_draft.md` 与 commit `794c432e`（**本跳的 chunk 新真值**）
+> - `Docs/LockDiscipline.md`（锁序；本跳任何锁改动必须同 commit 同步）
+> - `Docs/SparrowOS_user_call/vfs_stability_ledger_draft.md`（字段/算法寿命台账）
+> - 外部 audit 真值：`../ravenfs/audit/`（只读独立校验器；移植为 guest 载荷）
+>
+> 代码真值（2026-12-17，`794c432e` 之后；并已合入本文件 §1.3 的 S1 部分实现）：
+> - `src/include/ummu/{chunk.h,page_index.h,host.h,content_tree.h,ensure.h,ummu.h}`
+> - `src/include/vfs/{vfs_types.h,inode.h,file.h,open.h}`
+> - `src/vfs/{inode_host.cpp,private_file.cpp,open.cpp,fd_table.cpp}`
+> - `src/include/block_device.hpp`、`src/block/*`、`src/arch/x86_64/core_hardwares/NVMe/nvme_gendisk*.cpp`
+> - `src/include/arch/x86_64/core_hardwares/NVMe/NVMe_surface.h`、`NVMe_init_and_shutdown.cpp`
+> - `src/user/{syscall.cpp,user_mem.cpp,ummu_fault_default.cpp}`
+> - `src/include/abi/usercall_abi.h`、`src/tests/kblk_fake_disk.h`
+> - `../ravenfs/audit/audit_image.cpp`、`audit_entry.cpp`
+> - S1 部分落地文件：`src/include/memory/AddresSpace.h`、
+>   `src/memory/arch/x86_64/AddresSpace_lowhalf.cpp`、`src/include/ummu/{host.h,ummu.h}`、
+>   `src/ummu/ummu.cpp`、`src/vfs/{inode_host.cpp,private_file.cpp}`、
+>   `src/tests/writable_map_hook_host_test.cpp`、`Docs/LockDiscipline.md`
+
+---
+
+## 0. 一句话与边界
+
+> **给块设备建一个真正的页缓存宿主（class = `CONTENT_BLOCK`）与全局 bdev inode：
+> 读/写/mmap 统一走 content_tree 页缓存；写脏由「首次 writable 映射/写」立即标脏、
+> 由「PTE dirty bit 扫描」补抓所有绕过内核的后续用户写；`msync`/`fsync`/`close`
+> 回写，`evict` 提供干净丢/脏回写钩子；0.2.2.5 只建机制，不启 kswapd、不主动驱逐。**
+
+### 0.1 设计方已拍板（2026-12-17）
+
+| # | 决定 | 落实口径 |
+|---|---|---|
+| **D0-1** | **mmap 写脏可见性 = 「PTE dirty bit 扫描」+「首次 writable 映射/写」两条都做；不搞「保守写脏」落后路径** | ① 绝不因为在 `mmap()` 建 binding 就把整窗/未触页标脏；② 页第一次以可写 PTE 装进页表、或经 `write()/pwrite()` 写入时，立即在 chunk 上置 `kDirty`；③ 此后用户在已映射可写 PTE 上的 store 不再触发 #PF，由 `msync`/`fsync`/`close`/`sync`/`evict` 前扫描 PTE D 位补抓；④ 扫描清 D 后必须失效对应 TLB，保证之后的新写能重新置 D |
+| **D0-2** | 沿用 `794c432e` 的 chunk 新布局 | `chunk.raw_meta`（`order[0:5]` / `state[6:11]` / `flags[12:23]` / 保留 `[24:63]`）；`kDirty/kWriteback/kLocked/kUptodate/kAccessed/kDetached` 位已定义、`kDetached` 已使用；**chunk 不再携带窗口偏移**，所有按 chunk 操作的新接口必须显式带 page_index key（字节偏移/页号），不得从 `chunk*` 反推偏移 |
+
+### 0.2 本切片要做什么（来自 `vfs_0_2_draft.md` §11）
+
+1. 块设备 inode + bdev address_space：`fault / dirty / sync / evict / msync / fsync`；
+2. 块设备读写 `mmap`（允许 `MAP_SHARED` 读写；`MAP_PRIVATE` 继续走 `private_file_t`）；
+3. `mknod` 设备节点接线（0.2.0 空桩转真），打开 `S_IFBLK` 节点解析到 bdev inode；
+4. 移植 audit 探针为 guest 载荷，用真实块设备页缓存跑只读校验；
+5. 只建机制：脏页只在 `msync` / `fsync` / `close` / 显式 `sync` /（0.2.3 接线的）`evict` 时回写；**不启 kswapd、不主动驱逐**。
+
+### 0.3 明确不做
+
+| 不做 | 归属 | 原因 |
+|---|---|---|
+| kswapd / 水位 / 主动回收压力测试 | 0.2.3 | R18：0.2.2.5 不主动驱逐 |
+| swap-out / swap-in / `SWAPPED` 状态机 | 0.2.3 | 本跳只定义/消费 bdev 相关 flags |
+| RavenFS 挂载 / extent 寻址 | 0.2.4 / 0.2.5 | bdev 是比 RavenFS 更便宜的真后端 |
+| `/dev` 完整字符/块设备树、devtmpfs 自动发现 | 0.2.7 | 本跳只需块设备节点接线与测试路径；不提前做 `/dev` 命名空间 |
+| `/proc` 计数器 | 0.2.7 | 观测先用 kshell/宿主测试 |
+| `fork` / COW / 多进程共享页表模型 | 0.4 | 现有 binding / host 模型不变 |
+| bdev `truncate` / `fallocate` / 扩容 | — | 块设备容量固定；VFS 层继续拒绝非 REG |
+| 完整 async writeback worker / `MS_ASYNC` 真异步 | 留待后续 | 本跳 `MS_ASYNC` 处理见 §4.3 默认口径 |
+| 块设备 bar 之外的特殊设备 mmap | — | `/dev/zero` 等 0.2.7 待拍板 |
+
+### 0.4 ABI / 版本边界
+
+- 仍属 **0.2.x** 同世代兼容增补：
+  - `mknod`(133) 接线、`msync`(26) 新增、`ioctl`(16) 接线；
+  - `mmap`(9) 复用，放开 `S_IFBLK` 文件背衬并接受 `MAP_NORESERVE`（见 §4）；
+  - 新增/补齐常量必须先进 `abi/usercall_abi.h`，再改实现；
+  - 版本号触发条件按 `uabi_versioning_draft.md` §9：同 minor 兼容增补不动 major。
+- **class 注意**：`uabi_versioning_draft` 旧表把 `msync` 建议为 class 2 BLOCK；但 0.2.0.2 D-d 已定「会睡眠的 VFS 调用不能走 class 2 的 IF=0 分支」，**本跳把 `msync/mknod/ioctl` 全部按 class 1 SHADOW 接线**（`msync` 要等块 I/O，必须在线程态 IF=1）。该修正写进 UABI/文档。
+
+---
+
+## 1. 当前事实与缺口（`794c432e` 后）
+
+### 1.1 已经具备的地基
+
+- `chunk` 头部已是 `raw_meta` 元数据字：`order/state/flags` 通过 `constexpr` 访问器读写；
+  `flags` 已有 `kDirty / kWriteback / kLocked / kUptodate / kAccessed / kDetached`，
+  其中 `kDetached` 已被 BORROWED 延迟退休使用；**其余位尚无消费者**（本跳开始消费）。
+- `page_index_t` 已改为显式键 XArray：
+  - `find(off)` / `find_with_key(off,&off)` / `insert(off,chunk*)` / `erase(off)`；
+  - `for_each([&](uint64_t off, chunk& c){...})` 与 `for_each_range` 回调携带 entry 起始字节偏移；
+  - 结论：**新代码不再有 `c.in_window_off()` / `in_window_pfn`**；任何 `chunk*` 回调/快照必须同时带 `off`。
+- `content_host_ops` 现字段：`chunk_load_or_found` / `release` / `range_ok` /
+  `range_page_ok` / `chunk_lookup_resident` / `chunk_load_or_found_ro` /
+  `retire_borrowed` / `chunk_cow_break` / `borrow_map_commit`。
+  **尚无 `evict/sync`**，也没有 dirty 标记入口。
+- `inode_host.cpp` 通用慢路径已存在：
+  锁外分配帧 → 清零 → 锁外调 `i_op->readpage(ino, page_off, kva)` → `i_lock > host.lock`
+  复核 `i_size` 并插入 `tree.pages`；失败成对回收。
+  `inode_host_chunk_load_or_found` 当前要求 `host->klass == CONTENT_INODE`，且无
+  `kUptodate` 置位。
+- `kblk`：`gendisk / block_device / bio` 完整；`block_device::read/write/flush` 同步糖可用；
+  `pio` 缓冲 `pbuf_t{pbase,size}` 要求物理地址按 DMA 对齐。
+  `kblk_fake_disk.h` 支持宿主单测脚本化错误/延迟/队列满。
+- NVMe 控制器有 `try_pin_fs()/unpin_fs()` 生命周期钉住计数；`NVMe_gendisk` 由控制器持有。
+- VFS `mknod` 空桩：`tmpfs_mknod` 只建 `S_IFBLK` inode 并落 `i_rdev`，`vfs_open` 对非
+  REG/LNK/DIR 一律 `-ENODEV`；`vfs_ioctl` 恒 `-ENOTTY`；`vfs_inode_alloc` 无条件把
+  `host.klass` 设为 `CONTENT_INODE`；目录/CHR/BLK 不 publish `content_tree`。
+- `inode_t` 内联 `content_tree tree`；`fill_stat` 的 `st_blksize` 硬编码 4096，
+  `st_size` 取 `i_size`。
+- 现有 syscall 表已接 0.2.0/0.2.2 的 `openat/read/write/pread/pwrite/lseek/fstat/fsync/...`
+  和 `mmap(9)/munmap/mprotect`；**没有 `mknod(133)`、`msync(26)`、`ioctl(16)`**；
+  `usys_mmap::check_file` 只允许 `S_IFREG`；`validate_args` 拒绝 `MAP_NORESERVE`。
+- `vfs_read/vfs_write` 只在 `S_IFREG` 上取 `i_rwsem`；`vfs_ioctl` 未接 fops。
+
+### 1.2 直接挡 0.2.2.5 的缺口
+
+| # | 缺口 | 位置 | 影响 |
+|---|---|---|---|
+| G1 | 无全局块设备注册表 / dev_t 编码 | 只有 `NVMe_Controller::node_array` + `get_gendisk` | `mknod` rdev 无法解析到设备；0.2.7 `/dev` 还会再踩 |
+| G2 | 无 bdev inode（`CONTENT_BLOCK`）与独立生命周期 | `vfs_inode_alloc` 固定 `CONTENT_INODE`；`inode_host` 拒绝非 INODE | 块设备页缓存无宿主 |
+| G3 | `content_host_ops` 无 `evict/sync` | `host.h` | 回写/丢弃机制无法接 |
+| G4 | 无 dirty/writeback 状态消费 | `chunk.flags` 已定义但无消费者 | 写脏不可见、无法回写 |
+| G5 | 无 PTE D 位扫描/清除 API | `AddressSpace` 只有 `protect_low_half_range`（保留 D） | 无法补抓已映射可写 PTE 的后续写 |
+| G6 | `readpage` 只有 `kva`，没有物理 paddr | `vfs_types.h` / `inode_host.cpp` | kblk `pbuf_t` 需要物理地址；bdev 无法直接用 |
+| G7 | `S_IFBLK` 在 open/mmap/ioctl/fstat 面未放开 | `open.cpp`、`mmap_validate.h`、`vfs_ioctl`、`fill_stat` | 设备节点打不开、不能 mmap、拿不到 LBS |
+| G8 | 无 `mknod/msync/ioctl` syscall、无 `MAP_NORESERVE` | `usercall_abi.h`、`syscall.cpp` | audit 当前源码直接用 `ioctl(BLKSSZGET)` + `MAP_NORESERVE` |
+| G9 | audit 当前用 `MAP_PRIVATE` | `audit_image.cpp` | 按 0.2.2 D4 会绑 `private_file_t` 懒播种，**绕开 bdev 页缓存**（见 §6.4） |
+| G10 | 无 bdev 访问控制器的 pin/unpin 接线 | `NVMe_Controller::try_pin_fs` 仅 FS 挂载用 | 设备 offline/shutdown 可能拆掉仍有脏页/mapping 的 gendisk |
+| G11 | `close` 无回写钩子 | `file_ops` 只有 read/write/lseek/fsync | 「脏页在 close 回写」无落点 |
+| G12 | `vfs_file_put` 无释放回调 | `object.cpp` | bdev inode 全局生命周期与 fd 释放分开设计 |
+
+### 1.3 实现进度：S1 部分已落地（2026-12-17，未冷却；随本文件同批提交）
+
+已落地的只是「写脏可见性」的公共骨架，**不是 bdev 功能，也未接入 bdev host**：
+
+| 已落地项 | 代码真值 | 验证状态 |
+|---|---|---|
+| `AddressSpace::scan_clear_pte_dirty(vpn, npages, out_vpns, cap, cursor, out_count)` | `src/include/memory/AddresSpace.h`、`src/memory/arch/x86_64/AddresSpace_lowhalf.cpp` | `kernel.elf` 编译通过；**真实 4 级页表/TLB 路径尚未跑 TCG/KVM 单测**；宿主单测不链接页表实现 |
+| `content_host_ops::note_writable_map(h, off, c, pages)` 可选回调（追加在 ops 末尾） | `src/include/ummu/host.h` | 旧 ops 初始化不提供该槽 = 零行为变化 |
+| `ummu_chunk_map_req::host_off` 显式宿主偏移；`ummu_chunk_map` 可写 PTE 成功落表后、解除 pin 前调用 `note_writable_map` | `src/include/ummu/ummu.h`、`src/ummu/ummu.cpp` | `run_writable_map_hook_host` pass=18 fail=0（参数/只读不触发/旧 ops 兼容/pin 保护） |
+| `default_ummu_handler` 路径覆盖：`ummu_faultin_page` 填 `mreq.host_off = lo`，覆盖可写 VMA 读 fault 与写 fault；`inode_host` / `private_file` 预映射调用同步填 `host_off` | `src/ummu/ummu.cpp`、`src/vfs/{inode_host.cpp,private_file.cpp}` | 现有 premap/s3a/s3b/s4/tmpfs 宿主测试无回归（见下） |
+| 锁纪律登记：`AddressSpace::lock` 的扫描两阶段口径、`note_writable_map` 调用上下文（无新增锁类型/锁序边） | `Docs/LockDiscipline.md` | 与代码同批提交 |
+
+已验证命令（2026-12-17）：
+- `cmake --build build-gcc --target kernel.elf -j2`：成功；
+- `make -C src/tests -j2 run_writable_map_hook_host run_premap_resident_host run_s3a_borrow_host run_s3b_cow_host run_s4_closeout_host run_tmpfs_host`：
+  writable_map_hook 18/0、premap 184/0、s3a 223/0、s3b 215/0、s4 485/0、tmpfs 3129/0；
+- KVM 8 核基线回归（提交前已构建镜像）：`mmap_cow_mt_smoke.txt` `status=OK`、`MMAP_COW_MT_ALL_OK`、`rounds=32`、`utlb_shootdown_total=33946`、无 PANIC。
+
+**本跳尚未实现（留待 S1 后半 / S2+）**：
+- `mark_dirty_from_ptes(host, off_lo, off_hi)` 绑定快照→按 binding 调 `scan_clear_pte_dirty`→回锁置 `kDirty` 的编排 helper；
+- 回写驱动 helper（dirty 快照/`kWriteback`/pin/调用 `sync`/失败恢复 `kDirty`）；
+- `mprotect` 转可写路径的 bdev 标脏钩子；
+- bdev host 对 `note_writable_map` 的具体实现（短取 `host.lock` 置 `kDirty`）；
+- `write()/pwrite()` 的 bdev 标脏（属 S2 bdev fops）；
+- `readpage_paddr` / `kUptodate` 通用慢路径改造 / bdev inode / VFS syscall / audit 全部未动。
+
+---
+
+## 2. 总体设计
+
+### 2.1 对象模型：全局 bdev 表 + 共享 bdev inode
+
+为了避免「同一设备两个 mknod 节点各有一棵页缓存」的双真值，**规划默认**采用 Linux `bdev`
+相似的两层身份：
+
+```
+路径节点 inode（tmpfs S_IFBLK，带 i_rdev）
+        │ vfs_open → 按 i_rdev 解析
+        ▼
+全局 bdev 表（设备身份 → bdev inode，唯一）
+        └── bdev inode_t（class=CONTENT_BLOCK, 内联 content_tree = 设备页缓存）
+```
+
+- **mknod 节点 inode**：仍由所在文件系统（首版 tmpfs）创建，`S_IFBLK | perms`，只保存
+  `i_rdev`；`stat(path)` 看节点自身；unlink 节点不销毁 bdev inode。
+- **bdev inode**：由全局 bdev 表持有（表持一个 `vfs_inode_get` 引用 + `i_nlink=1`），
+  既是 `content_host_t` 宿主，也是 `file_t::f_inode`（打开设备后 `fstat(fd)` 看它的
+  `mode=S_IFBLK`、`i_rdev`、`i_size=capacity_bytes`、`st_blksize=logical_block_size`）。
+  多个路径节点、多次 `open`、多个 `MAP_SHARED` 共享同一个 bdev inode / 页缓存。
+- **bdev inode 所属 sb**：规划默认建一个不被用户 view 挂载的伪 superblock（`bdevfs`），
+  提供 `alloc_inode/destroy_inode/statfs`；`fill_stat` 的 `st_dev` 有稳定来源。
+  不入 inode 身份缓存路径解析，仅作为 inode 所有者/销毁回调宿主。
+- **bdev 表 API（建议，放 `src/include/fs/bdev/` 或 `src/include/block/bdev.h`，名字随设计方）**：
+  ```cpp
+  struct bdev_entry; // 内部：gendisk*、block_device window、bdev inode_t*、pin 状态
+  KURD_t bdev_register(kblk::gendisk* disk, const char* name,
+                       uint32_t* out_rdev);      // 启动/驱动枚举后登记，分配 unit
+  void   bdev_unregister(uint32_t rdev);         // 仅在设备拆除前；有引用/脏页需先失败或强刷
+  int    bdev_lookup_inode(uint32_t rdev, inode_t** out);  // 带引用返回 bdev inode
+  int    bdev_open_node(inode_t* node_inode, uint32_t flags, file_t** out);
+  ```
+  - **dev_t 编码（规划默认，需最终确认）**：沿用 Linux 32-bit `new_encode_dev` 风格的
+    `major/minor` 拆位；首个 block major 建议固定为 Linux 常用动态块 major（如 259）或
+    统一 `BDEV_MAJOR`，minor = bdev 表序号。`st_rdev` 与 `mknod` 的 `dev` 使用同一编码，
+    节点 inode 的 `i_rdev` 存 `uint32_t`（与现有 `vfs_mknod` 签名一致）；若设计方希望
+    0.2.2.5 先不冻结 major，可把 `major/minor` 定义集中在 `bdev.h` 一个编码函数里，
+    后续换编码只改一处——但一旦暴露 `stat.st_rdev` 就必须按 ABI 兼容处理。
+  - **发现/注册时序**：NVMe 的 gendisk 在控制器 ready 后创建；在
+    `NVMe_init_and_shutdown.cpp` 的 gendisk 初始化完成点调用 `bdev_register`（或由
+    bdev 层提供 `bdev_register_all_nvme()` 迭代现有 `node_array`，避免 bdev 直接依赖
+    驱动细节？首版需一处在 NVMe ns 就绪时注册；接口只吃 `kblk::gendisk*`）。
+  - **生命周期**：bdev inode 创建/首次打开时，对底层 gendisk 的控制器调用 `try_pin_fs()`
+    （需通过 bdev 表登记时保存的 unpin 回调/驱动类型，或由 NVMe 在 `bdev_register`
+    提供 pin/unpin 函数指针，避免 bdev 头依赖 NVMe）；bdev inode 销毁/设备 unregister
+    时 `unpin_fs()`。`bdev_unregister` 若仍有 dirty/mapped/refcount，不得直接释放
+    gendisk，返回错误（先 sync/失效/解绑）。
+
+> `CONTENT_BLOCK` 枚举已存在（`ummu/host.h`）；内容页宿主类型仍用 `inode_t`
+> （`inode_t.host` 在偏移 0），`host.klass` 例外地设为 `CONTENT_BLOCK`，不新建第二套
+> 页记录结构。相关 `inode_host` 的 class 检查改为允许 `CONTENT_INODE | CONTENT_BLOCK`，
+> 或为 bdev 提供独立的 `bdev_host_ops`（复用 inode-host 的通用页查找/插入 helper）。
+> 规划默认：**抽出通用页缓存 helper，bdev 用自己的 `content_host_ops`**，避免把
+> bdev 的 `sync/evict` 或 class 判断揉进 tmpfs/RavenFS 的 inode host。
+
+### 2.2 bdev inode 的 inode_ops / file_ops
+
+新增（或扩展）字段必须放结构体末尾保持旧初始化兼容：
+
+```cpp
+struct inode_ops {
+    ... 现有 ...
+    /* 可选：同 readpage，但把物理基址 pa 一并给出（kblk pbuf_t 需要）。
+     * 存在时通用 inode_host 慢路径优先调用它；缺省回退 readpage。 */
+    int (*readpage_paddr)(inode_t* ino, uint64_t page_off,
+                          phyaddr_t pa, void* kva);
+};
+
+struct file_ops {
+    ... 现有 read/write/lseek/fsync ...
+    /* 可选：设备 ioctl；kbuf 为内核 staging（syscall 层负责用户拷贝），
+     * len 给出可用缓冲大小；返回 0 成功或 -errno；out_len 返回写回字节数。 */
+    int  (*ioctl)(file_t* file, uint32_t cmd, void* kbuf,
+                  uint32_t len, uint32_t* out_len);
+    /* 可选：最后一个 file 引用释放时的关闭动作（bdev 回写脏页；tmpfs 空）。 */
+    int  (*release)(file_t* file);
+};
+```
+
+- bdev `i_op.readpage_paddr`（或 `readpage`）实现：把 `page_off` 页从 kblk 读入
+  `pa`/`kva`；`page_off` 必须页对齐且 `< i_size`；`i_size` 为设备字节容量。
+- bdev 页缓存填充统一走 inode host 的慢路径：
+  `chunk_load_or_found` 查 tree 快路径 → miss 时用 `page_miss_alloc` 或通用回退（分配
+  `user_file` 帧、`memset` 清零、调用 `readpage_paddr` 读盘）→ `i_lock > host.lock` 复核
+  容量并插入 chunk；**成功插入后置 `kUptodate`**，失败不插树并释放帧。
+  建议通用回退统一对 `readpage` 成功页置 `kUptodate`（tmpfs 页新建时也置，保持不变量）。
+- bdev 不实现 `truncate/fallocate`；VFS 现有对非 REG 的拒绝保持不变。
+- bdev `i_fop`：
+  - `read` / `write` 走页缓存（见 §2.3），不直接绕过缓存发 kblk；
+  - `fsync` = 全设备脏页回写 + kblk `flush`（若设备支持）；
+  - `ioctl` 至少支持 `BLKSSZGET`（返回 `logical_block_size`），可选 `BLKGETSIZE64`；
+  - `release` 在最后一个 fd 引用关闭时回写脏页 + flush（见 §4.4）；
+  - 非 bdev file 的 `ioctl` 仍由 `vfs_ioctl` 返回 `-ENOTTY`。
+- `vfs_open` 对 `S_IFBLK` 节点：
+  1. 按 `i_rdev` 查 bdev 表；未登记 → `-ENODEV`；
+  2. 取 bdev inode（`vfs_inode_get`），以 `bdev_inode->i_fop` 分派 `vfs_file_alloc`；
+  3. 忽略/拒绝 `O_TRUNC`（规划默认：块设备 `O_TRUNC` 返回 `-EINVAL`，避免误清盘）；
+     `O_DIRECTORY` 自然 `-ENOTDIR`；`O_APPEND` 允许但写不扩展设备容量；
+  4. 节点 inode 的 `i_rdev` 与 bdev inode 的 `i_mode/i_rdev` 在 `fstat(fd)` 上一致。
+- 文件类型判定：`abi/usercall_abi.h` 目前只有 `SPARROW_S_ISDIR/REG/LNK`；本跳可加
+  `SPARROW_S_ISBLK`（内部/ABI 辅助）供 VFS/mmap 使用，不新增 syscall。
+
+### 2.3 bdev 页缓存数据路径（统一抓页，不另开分支）
+
+所有入口统一落到 `content_tree`：
+
+```
+read()/pread()   ─┐
+write()/pwrite() ─┼─→ 页缓存 chunk_load_or_found（get-or-fill + pin）
+mmap #PF（shared）┘        │
+                           ├─ 命中 RESIDENT → pin 返回，不二次读盘
+                           └─ miss → FPA alloc 4K 帧 → readpage_paddr → kblk read → 插树(kUptodate, pin=1)
+```
+
+- **read**：按页取 chunk（`chunk_load_or_found`，get-or-fill+pin）→ `memcpy` 到 staging →
+  `ummu_chunk_put(host, c, 0)` 归还 pin（不涉及 PTE，`pte_new=0`）；命中不再发 kblk I/O。
+- **write / pwrite**：
+  - 必须在容量内；越过设备末尾的写规划默认按短写/拒绝（见 §2.5 边界矩阵）；
+  - **部分页写是 read-modify-write**：页不在缓存时先 `chunk_load_or_found` 读盘（不能像
+    tmpfs 那样清零新建，否则破坏盘上其余字节）；整页覆盖可优化为跳过读盘但首版可统一走
+    读盘回退，正确性优先；
+  - 拷贝到页后，在 `host.lock` 内置 `kDirty`（`kAccessed` 可同置），并令 `i_rwsem`
+    串行 write（§3.3）；不直接调 `ops->sync`，不立刻回写。
+- **mmap 写**：
+  - `MAP_SHARED` 绑 bdev inode host；`MAP_PRIVATE` 仍走既有 `private_file_t`（D4 不变），
+    私有映射不回写源设备，`msync` 对其 no-op（见 §4.3）；
+  - 首次可写 PTE 装入时立即标脏（§3.1）；后续 store 由 PTE D 扫描补抓；
+  - `mmap` 不预建 PTE/chunk（R14），整盘映射（audit）只建 VMA/binding，访问触页才分配。
+- **read_kernel**：
+  - 供 `private_file_t` 懒播种/CoW 源读；按契约不分配源页、不回填源页缓存（C9）；
+  - 因为 kblk `pbuf_t` 要物理缓冲区，规划默认用 FPA 临时页作为 bounce（逐页读，拷到
+    `kbuf`，释放 bounce），不通过 bdev 页缓存；
+  - **副作用**：`MAP_PRIVATE` 的 bdev 映射不会走 bdev 页缓存（见 §6.4），所以 audit
+    验收必须改成 `MAP_SHARED|PROT_READ`（或另加明确要求，不推荐改 D4）。
+- **逻辑块大小**：
+  - bdev inode 的 `logical_block_size = limits.logical_block_size`；
+  - 4K 页缓存要求 `lbs <= 4096` 且 `4096 % lbs == 0`（512 / 1024 / 2048 / 4096）；
+    不满足时 `bdev_register`/open 直接失败（`-EOPNOTSUPP`/`-ENODEV`），不做 4K 页跨
+    多 LBA 的 RMW 复杂路径；
+  - 一页对应的 kblk LBA 数 = `4096 / lbs`；页偏移 `page_off` 对应 `lba = page_off / lbs`；
+  - `fill_stat` 对 bdev inode 输出 `st_blksize = lbs`、`st_size = capacity_bytes`
+    （`capacity_lbas * lbs`），并保留 `st_rdev`。
+- **回写**：
+  - `sync/fsync/msync/close/evict` 均以页为粒度回写：`pbuf_t{chunk.real_address, 4096}`
+    直接给 kblk write（页缓存帧天然 4K 对齐、满足 DMA 对齐）；
+  - 需要 `kblk::op::flush` 的调用点：`fsync`（和 `close` 仿照 fsync）；`msync(MS_SYNC)`
+    是否只写页不 flush 设备缓存：规划默认 `msync` 回写页后调 `block_device::flush()`
+    （若 `flush_supported`；否则忽略），确保「mmap 写 → msync → 重读一致」；
+  - 失败语义：写回 bio 失败保留 `kDirty`、清 `kWriteback`，向上返回 `-EIO`；
+    audit/测试不得把失败当成功。
+
+### 2.4 页缓存状态位约定（消费 `794c432e` 的 flags）
+
+| flag | 本跳语义（bdev） | 置位/清位点（均在 `host.lock` 内） |
+|---|---|---|
+| `kUptodate` | 页内容已从盘完整读入（或已被完整写入） | 新页 readpage 成功且插入时置；读失败不插树；写回成功不清 |
+| `kDirty` | 页相对背衬已修改，待回写 | 首次 writable 映射、present 写 fault 的 writable PTE、`write/pwrite` 拷贝完成、PTE D 扫描发现脏；写回开始快照清位（失败回置）、写回期间的新写重新置位 |
+| `kWriteback` | 本 chunk 有一次回写在途 | 回写开始置，I/O 完成（成功或失败）清；持有期间其他 sync/evict 跳过该 chunk |
+| `kLocked` | 本 chunk 有一次 owner 操作在途（fault 慢路径 / 写回准备互斥） | 规划默认：**短临界区 owner 标记**，不用于睡眠等待；若他方看到 `kLocked` 则本轮跳过/回退重试，不忙等。可与 `kWriteback` 并用或只作 fault 互斥（实现时统一约定，见 §8） |
+| `kAccessed` | 访问/热度提示 | read/mmap 命中、write 可选置；0.2.3 LRU 消费前只是观测位 |
+| `kDetached` | 已从 page_index 摘除但存活 | 既有 BORROWED 延迟退休语义不变；bdev 释放/摘除 chunk 若需延迟释放也沿用 |
+
+- `raw_meta` 保留位 `[24:63]` 与 `flags` 保留逻辑位 6..11 必须恒 0；不得越界置位。
+- **禁止**在 chunk 上保存窗口偏移；任何按 chunk 的同步/驱逐/标脏接口都必须同时传
+  `off`（page_index key），见 §3.4。
+
+### 2.5 边界与错误矩阵（bdev 默认口径）
+
+| 场景 | 行为 |
+|---|---|
+| `read/pread` 起点 ≥ capacity | 返回 0（EOF） |
+| `read/pread` 跨 capacity 末尾 | 短读至 capacity |
+| `write/pwrite` 起点 ≥ capacity | `-ENOSPC`（不扩展设备） |
+| `write/pwrite` 跨 capacity 末尾 | 短写至 capacity（已写部分保留）；首字节越界 `-ENOSPC` |
+| `lseek(SEEK_END)` | 返回 capacity 字节（`i_size`） |
+| `mmap` 长度基于设备容量 | 允许映射；越过 capacity 页 #PF 失败按既有 kill 路径（SIGBUS 下位替代） |
+| `truncate/ftruncate` bdev | 沿用 VFS：非 REG → `-EINVAL`（不实现后端 truncate） |
+| `fallocate` bdev | 沿用 VFS：非 REG → `-ENODEV` |
+| `mmap(PROT_WRITE)` 只读 fd（非 shared 写） | `MAP_SHARED+PROT_WRITE` 需 fd 可写（沿用 `check_file`）；只读 fd 的只读映射允许 |
+| `mmap` 设备 `/dev/zero` 等 | 仍非 REG/BLK，`-ENODEV`；本跳只放开 `S_IFBLK` |
+| LBS 不支持（>4K 或不整除 4K） | 设备不注册/打开失败，明确 errno，不静默按 4K 混用 |
+| `O_TRUNC` 打开 `S_IFBLK` | `-EINVAL` |
+
+---
+
+## 3. 写脏与回写机制（核心）
+
+### 3.1 双路径脏可见性（D0-1 落地）
+
+**路径 A —— 「首次 writable 映射 / 写」即时标脏**：
+
+1. **`write()` / `pwrite()`**：bdev fops 把数据拷入页缓存 chunk 后，在 `host.lock` 内置
+   `kDirty`（同时可选 `kAccessed`）。
+2. **可写 PTE 装入**：所有把 chunk 映射进用户页表的公共出口都必须经过一个可选 host 回调
+   （建议在 `content_host_ops` 末尾追加，旧初始化兼容）：
+   ```cpp
+   /* 可选：chunk 刚以可写 PTE 映射进某 AS（或 mprotect 首次转可写）时通知宿主。
+    * 调用方不得持 host.lock；实现内部短锁置 kDirty（只对确实需要回写的宿主实现）。 */
+   void (*note_writable_map)(content_host_t* h, uint64_t off, chunk* c,
+                             uint64_t pages);
+   ```
+   - 调用点必须覆盖：`ummu_chunk_map()` 成功写入可写 PTE 时（`req->prot.is_writeable`）；
+     `vfs_inode_premap_resident()` 提前映射（同样走 `ummu_chunk_map`）；
+     present 写 fault 的 owned RO→RW 重映射；**`mprotect` 把 bdev 映射段改为可写时**
+     （`protect_low_half_range` 成功之后，按 range 找回 resident bdev chunks 标脏）。
+   - 为什么必须显式标：`enable_low_half_vm_interval` 每次重建 PTE 都把 `dirty` 位初始化为 0
+     （`PageTableEntryUnion.raw=0` 后填字段），且 `mprotect` 的 `protect_low_half_range`
+     是保留旧 D 位、不会主动置位；所以不能假设「可写 PTE 一出现 D 就为 1」。
+   - **不搞保守写脏**：`mmap()`/`mmap_install` 只建 VMA+binding，**不**给未触页/整窗标脏；
+     只有真的把某个 resident chunk 装成可写 PTE（或写入了它）才标该 chunk。
+3. **写 fault / 首次缺页**：
+   - 只读 VMA 上的 `MAP_SHARED` 页读进来时 PTE 是 RO，不标脏；
+   - 可写 VMA 上的读 fault（`write_fault=false` 但 `prot.is_writeable`）也会装可写 PTE，
+     经 `note_writable_map` 标脏（这是 D0-1 的「首次 writable 映射」）；
+   - 写 fault 同样经过统一 `ummu_chunk_map` 出口覆盖。
+   - **实现进度（2026-12-17 S1 部分）**：`content_host_ops::note_writable_map` 槽与
+     `ummu_chunk_map` 的可写 PTE 成功落表后的调用已落地；`ummu_chunk_map_req` 新增显式
+     `host_off`，`ummu_faultin_page` / `vfs_inode_premap_resident` /
+     `vfs_private_premap_resident` 已填该字段（默认 handler 的读/写 fault 经
+     `ummu_faultin_page` 覆盖）。`mprotect` 转可写回调与 bdev host 的具体实现仍待做。
+
+**路径 B —— 「PTE dirty bit 扫描」补抓后续写**：
+
+用户拿到可写 PTE 后，后续 store 不触发 #PF，内核只能在同步/回写前扫描：
+
+1. **新增 `AddressSpace` API（规划默认命名；2026-12-17 S1 部分已按此形状落地）**：
+   ```cpp
+   /* 扫描 [vpn, vpn+npages) 的 4K PTE：
+    *   · 只处理 present 的 4K 叶子 PTE（大页返回 -EOPNOTSUPP / 跳过并报错，由调用方决定）；
+    *   · 若 PTE.dirty==1：清 D 位写回 PTE，记录该 vpn 到 out_vpns（批量，满 cap 停止并
+    *     通过 cursor 续扫）；返回实际记录数；
+    *   · 写 PTE 与发布 AS TLB epoch 在 AS 写锁内；出锁后对已清 D 的范围执行
+    *     invalidate_low_half_range（本地 invlpg + 跨核 shootdown 等 ACK）；
+    *   · 不分配页表、不改 present/ppn/权限/占用账目。 */
+   KURD_t scan_clear_pte_dirty(uint64_t vpn, uint64_t npages,
+                               uint64_t* out_vpns, uint32_t cap,
+                               uint64_t* cursor, uint32_t* out_count);
+   ```
+   - **清 D 后必须失效 TLB**：x86 处理器可能把 D 位缓存进 TLB；若只改内存 PTE 不失效，
+     后续写可能不回写 PTE，脏位就丢了。`invalidate_low_half_range` 已有本地/远端定向
+     shootdown 实现，直接复用；调用方必须是线程态 IF=1（SHADOW 路径满足），不得持任何
+     IF=0 自旋锁。
+   - 批量游标避免为整盘（audit 映射可能数百 MB~GB）分配巨型位图/数组；批量大小固定栈/
+     小缓冲（例如 32/64 vpn），扫完一段继续。
+   - **实现进度（2026-12-17 S1 部分）**：接口与实现已在 `AddresSpace.h` /
+     `AddresSpace_lowhalf.cpp` 落地：AS 写锁内只扫描/清 D 并记录 vpn（不分配、不发 IPI），
+     出锁后按连续区间调 `invalidate_low_half_range`；大页返回
+     `BAD_VMENTRY_CANT_SPLIT`；已通过 `kernel.elf` 编译，真实页表/TLB 路径待 TCG/KVM 验证。
+2. **VFS/UMMU 侧 `mark_dirty_from_ptes(host, off_lo, off_hi)`**（尚未实现）：
+   - 在 `host.lock` 内快照落在 `[off_lo, off_hi)` 所有绑定的
+     `(AddressSpace*, binding vbase/host_off/bytes, interval 指针)`（只拷值，不调 AS）；
+   - 放 `host.lock`，逐个 binding 求交后调用 `AddressSpace::scan_clear_pte_dirty`；
+   - 对返回的每个脏 vpn，换算回 host offset：
+     `host_off + ((vpn << 12) - binding.vbase)`，再在 `host.lock` 内用
+     `page_index.find_with_key(off, &found_key)` 找到 chunk（要求覆盖该页且为
+     RESIDENT/非 BORROWED），置 `kDirty`（此时只对确实查到且映射到的 chunk 标）；
+   - 不持 `host.lock` 调 AS；与 `ummu_host_unmap_range` 同样采用「锁内快照、锁外 AS、
+     回锁更新」两段式，不新增 `host.lock → AddressSpace::lock` 嵌套边；
+   - 并发/竞态边界沿用 0.2.2 现有口径（单进程/单用户线程模型 + `i_rwsem`/AS 锁；
+     若 msync 与 munmap 并发，按现有 unmap 快照边界处理，见 §8 风险）。
+3. **`msync`/`fsync`/`close`/`evict` 流程必须先走路径 B**：
+   - `msync`：对 bdev `MAP_SHARED` 命中区间的 host 偏移范围先 `mark_dirty_from_ptes`；
+   - `fsync`/`close`：设备全范围（`[0, i_size)`）先扫 PTE D；
+   - `evict` 某 chunk：若 chunk 有映射（`map_count > 0` 或 host.rmap 有交集），先针对该
+     chunk 对应 host offset 扫其所有映射 PTE 的 D 位（可复用 per-chunk helper），再决定
+     clean/dirty。
+
+### 3.2 回写协议（`sync` / `evict` 钩子契约）
+
+**新增 `content_host_ops` 末尾字段**（带页偏移，因 chunk 已去自描述化）：
+
+```cpp
+/* 可选：同步回写 off 处的这一块 chunk（必须在无 host.lock、无线程自旋锁、可睡眠
+ * 上下文调用；调用方已按协议 pin 住 c 且置好 kWriteback，本回调只做块 I/O 并把
+ * 页内容写到背衬；失败返回错误 KURD/负 errno，由调用方按协议恢复 kDirty）。
+ * 不得反向重入 host.lock；不得释放 chunk/物理帧；可从回调里再次取 host.lock
+ * 做短状态查询，但不得持锁跨 I/O。 */
+KURD_t (*sync)(content_host_t* h, uint64_t off, chunk* c);
+
+/* 可选：回收 off 处的这一块 chunk（0.2.3 kswapd 调用；0.2.2.5 只提供实现与
+ * 直接宿主测试，不启动驱逐循环）。语义：
+ *   · 调用方无 host.lock；kWriteback/kLocked/pin_count>1/BORROWED 等不可回收时应拒绝；
+ *   · 干净页：摘树/释放帧；脏页：先按 sync 协议回写，成功后再丢弃；
+ *   · 失败不得先丢帧/先破坏数据（R-09 顺序）。 */
+KURD_t (*evict)(content_host_t* h, uint64_t off, chunk* c);
+```
+
+- `evict` 与 `sync` 都在 `off` 上工作；实现内部用 `off` 调用 kblk 计算 LBA，不从 chunk
+  反推偏移。若未来有单 chunk 多页 order，`off` 为 chunk 基址，页数 `1<<order`（0.2.2.5
+  bdev 一律 order=0）。
+- **回写驱动（通用辅助，放 `inode_host.cpp` 或独立 VFS 页缓存写回文件）**：
+  1. 传入 host 区间 `[off_lo, off_hi)`；
+  2. 先做 §3.1 的 PTE D 扫描标脏；
+  3. 在 `host.lock` 内收集候选 chunk：`RESIDENT && real_address!=0 && kDirty &&
+     !kWriteback && !kLocked`；对每个候选：`clear_flag(kDirty)`、`add_flag(kWriteback)`、
+     `pin_count++`，记录 `(off, chunk*)` 到锁外小批次（避免持锁做 I/O/分配）；
+  4. 放锁，逐个调用 `host->ops->sync(h, off, c)`（或 `evict` 流程中先 sync 再丢）；
+  5. 成功：回 `host.lock` 清 `kWriteback`、`pin_count--`（若在写回期间又有新写把
+     `kDirty` 置回，不动它，留待下次回写）；失败：回 `host.lock` 清 `kWriteback`、
+     **恢复 `kDirty`**（合并写回期间可能有的新脏位）、`pin_count--`，记录首错；
+  6. 循环直到区间扫描完（或失败返回 `-EIO`）；写回过程中 `chunk` 的 `pin` 防止被释放/
+     换出，`kWriteback` 防止重入同一页。
+- **写回期间并发写**：
+  - 清 `kDirty` 在 I/O 前、锁内完成；I/O 期间 `write()` 拷页并置 `kDirty`，或用户 store
+    在已清 D+TLB 失效的 PTE 上重新置 D（下次扫描发现），两者都不会丢脏；
+  - 页内存与 DMA 并发读写的撕裂：本跳不做 per-page 睡眠等待；脏位保留保证下一次同步
+    会写回最终内容；文档记录为 0.2.2.5 已知边界（若需要严格一致可后续加页锁等待，
+    但不得在锁内睡眠）。
+- **`evict` 干净/脏路径**（0.2.2.5 实现、0.2.3 施压）：
+  - 跳过 `kWriteback` / `kLocked` / `pin_count != 0` / `kDirty`（或先 sync）/ BORROWED；
+  - 干净页：`host.lock` 内从 page_index 摘除（erase(off)）、置清理后锁外回收帧；
+  - 脏页：按上述 sync 协议先写回成功转干净，再走丢弃；失败不丢；
+  - 释放帧用 `FreePagesAllocator::free(pa, 4096, exact=true)`（与 inode_host 一致）。
+
+### 3.3 锁纪律（必须与 `LockDiscipline.md` 同 commit 更新）
+
+- 不新增锁类型；沿用：
+  - `i_rwsem`（睡眠，bdev 的 read 共享 / write/fsync 独占）；
+  - `inode_t::i_lock`（自旋 IF=0，保护 `i_size/i_flags/时间/i_private_files`）；
+  - `content_host_t::lock`（即 `inode_t::host.lock`，自旋 IF=0，保护 page_index / rmap /
+    refcount / flags / pin_count / map_count）；
+  - `AddressSpace::lock`（叶锁，仅在扫描/清除 PTE 期间持；之后锁外做 TLB shootdown）；
+  - kblk bio 内部驱动锁只在 kblk 调用内部持，bdev 层不持有 kblk 锁。
+- **硬约束**：
+  1. 持 `host.lock` / `i_lock`（IF=0 自旋锁）时**禁止**调 kblk（会睡眠）、禁止
+     `FreePagesAllocator`/分配、禁止调 `AddressSpace`、禁止 shootdown/IPI；
+  2. `sync` / `evict` 回调在**无 host.lock**、可睡眠上下文运行；回调内部可再取
+     `host.lock` 做短状态读写但不得持锁跨 I/O；
+  3. `scan_clear_pte_dirty` 的 AS 锁段与 TLB shootdown 段两段式（复用
+     `invalidate_low_half_range` 既有两阶段），**不得与 host.lock 同持**；
+  4. 锁序边（沿用既有，新增路径必须遵守）：
+     `i_rwsem > host.lock`、`i_lock > host.lock`、`vm.lock > host.lock`；
+     `i_rwsem → host.lock（快照）→ 放锁 → AddressSpace::lock → 放锁 → I/O wait`；
+     禁止 `host.lock → AddressSpace::lock`、禁止 `host.lock → kblk/睡眠`；
+  5. `write()`/`fsync()` 下 `i_rwsem` 由 VFS 取（现有 `vfs_read/vfs_write` 只对 REG 取，
+     本跳扩展到 `S_IFBLK`）；`msync` 在 SHADOW（IF=1）里执行，按需取 `i_rwsem` 写/共享
+     或依赖当前单用户线程边界（实现前与设计方确认是否 `msync` 取 `i_rwsem` 写）。
+- 在 `Docs/LockDiscipline.md` §3.2 VFS/UMMU 行登记：
+  - bdev host 的 `sync/evict` 锁外可睡眠契约；
+  - `scan_clear_pte_dirty` 两段式与 TLB shootdown；
+  - bdev 表/设备 pin 锁（如新增 bdev 表锁，用短自旋锁或原子，不得与 host.lock 嵌套）。
+
+---
+
+## 4. VFS / ABI / syscall 接线
+
+### 4.1 设备号与 mknod
+
+- `abi/usercall_abi.h`：
+  - 新增 `SPARROW_NR_MKNOD = 133`（class 1 SHADOW；Linux `mknod(path, mode, dev)`，
+    rdi=path VA, rsi=mode, rdx=dev）；
+  - 现有 `vfs_mknod(..., uint32_t rdev)`：syscall 层把 `dev` 截/验为 32-bit 编码
+    （超范围 `-EINVAL`）；
+  - 新增 `SPARROW_S_ISBLK` 判定辅助。
+- `do_mknod`：路径复制（绝对/相对 cwd、view 守卫与 mkdir 同款）→ `vfs_mknod(view, base,
+  path, mode, rdev)`；错误语义沿用现有 VFS `mknod`（类型白名单/存在/父目录）。
+- `vfs_mknod` 保持“只建节点 inode，不建 bdev 页缓存”；真正的 bdev 解析发生在 open
+  （节点可先于设备存在，open 时未注册设备 `-ENODEV`）。`tmpfs_mknod` 不改存储形状；
+  `S_IFBLK` inode 不再 publish content_tree（本来目录/设备不 publish）。
+- `vfs_open` 放开 `S_IFBLK`：
+  - `O_RDONLY/O_WRONLY/O_RDWR` 均可；按 `i_rdev` 解析 bdev inode；
+  - 设备节点本身不要被 `vfs_inode_put` 误销毁 bdev inode（bdev 表持引用）；
+  - `O_EXCL` 对已有节点仍 `-EEXIST`（VFS 既有）；`O_CREAT` 对设备节点不生效；
+  - 文件打开后 `f_inode = bdev_inode`，`f_op = bdev_fops`；
+  - `fstat(fd)` 获取 bdev inode 的 `mode=S_IFBLK|perms`、`rdev`、`size=capacity_bytes`、
+    `blksize=lbs`。
+- `vfs_ioctl` 接线：
+  - 现有 `int vfs_ioctl(file_t* f, uint64_t cmd, uint64_t arg)` 签名改/扩为带内核
+    staging 的 fops 分派（或保留原函数 + 新增 `vfs_ioctl_user`；实现时选最小侵入）；
+  - `BLKSSZGET`（`_IO(0x12,104)`）：返回 `int lbs`；`BLKGETSIZE64`（可选）返回 capacity
+    字节；未知 cmd → `-ENOTTY`；tmpfs 普通文件 → `-ENOTTY`（保持 0.2.0 空桩口径）。
+  - 同时 `fill_stat` 对 bdev 输出正确 `st_blksize`；audit 两个出口都可用（audit 源码
+    仍走 `ioctl(BLKSSZGET)`，不强制它改用 st_blksize）。
+
+### 4.2 mmap 放开块设备
+
+- `usys_mmap::check_file`：允许 `SPARROW_S_ISBLK`（与 REG 同样的读写访问模式检查）；
+  目录仍 `-EINVAL`，CHR/FIFO/SOCK 仍 `-ENODEV`。
+- `do_mmap` 文件背衬分支：
+  - `MAP_SHARED`：直接绑 bdev inode host（与 tmpfs 普通文件同一路径）；
+    `host_off=offset`、`bytes=align_up(length)`；`range_page_ok` 照旧不按 `i_size`
+    截断（允许映射超过 capacity 末尾，访问越界页在 fault 时按 `off >= i_size` 拒绝 →
+    #PF kill，SIGBUS 下位替代）；
+  - `MAP_PRIVATE`：仍走 `private_file_t`；其源读经 `vfs_inode_read_kernel` 直接 kblk
+    bounce，不回填 bdev 缓存（按 C9）；写私有副本不回写设备。
+- `mmap` flags 白名单新增 `USER_MAP_NORESERVE`（Linux 值 `0x4000`）：
+  - 接受并无实际操作（0.2 没有 overcommit 记账）；可用于 anon/file；未知位仍 `-EINVAL`；
+  - 记入 `uabi_versioning_draft` 的 0.2.2.5 兼容增补记录。
+- `mprotect`：
+  - 现有文件背衬 `protect_low_half_range` 已支持；本跳对 `S_IFBLK` 同样放行；
+  - 新增：`mprotect` 把 bdev shared 映射段改为**可写**时，调用 `note_writable_map`/按
+    range 给 resident bdev chunks 标 `kDirty`（D0-1 首次可写映射路径）；改只读不需要
+    扫脏（msync 会扫 PTE D）。
+
+### 4.3 msync(26)（新增）
+
+- ABI：
+  - `SPARROW_NR_MSYNC = 26`（class 1 SHADOW；rdi=addr, rsi=length, rdx=flags）；
+  - 常量：`MS_ASYNC=1`, `MS_INVALIDATE=2`, `MS_SYNC=4`；
+  - 参数校验：`addr` 页对齐、`length > 0`、flag 白名单且 `MS_SYNC`/`MS_ASYNC` 至少一个、
+    `MS_INVALIDATE` 允许组合；否则 `-EINVAL`；长度/地址溢出 `-ENOMEM`。
+- 行为（规划默认）：
+  - 遍历当前进程 VM intervals 与 `[addr, addr+length)` 的交集；未映射区间——Linux 对
+    完全未映射返回 `-ENOMEM`（若范围内无任何 interval）/ 跨若干 VMA 合法；本跳按
+    「整段必须被已知 VMA 覆盖到页粒度，否则 `-ENOMEM`」处理（实现时以 interval 表查交集）。
+  - 对每个 binding：
+    - `host.klass == CONTENT_BLOCK` 且映射为 `MAP_SHARED`（bdev host）：计算对应的
+      host offset 区间，先 `mark_dirty_from_ptes`，再走回写驱动 sync 该范围（等价于
+      `vfs_inode_writeback_range(bdev_ino, host_lo, host_hi)`）；`MS_SYNC` 等待完成；
+    - `CONTENT_INODE`（tmpfs）无回写：no-op（返回成功）；
+    - `CONTENT_PRIVATE_FILE` / `CONTENT_ANON`：no-op（私有映射无回写）；
+  - `MS_ASYNC`：0.2.2.5 没有异步回写 worker，规划默认**同步完成回写后返回 0**（语义
+    强于异步、结果安全）；在文档/ABI 备注注明；如设计方要求严格不支持，可改
+    `-EOPNOTSUPP`，但 audit/测试不用它；
+  - `MS_INVALIDATE`：在同步回写完成后，对 bdev 范围内干净 resident 页调用 `evict` 丢弃
+    （脏页失败/未同步完成不得丢）；tmpfs/private 不做；或在 0.2.2.5 简化为 no-op，
+    如需严格 Linux 语义再拍板（见 §8）。
+- 锁/上下文：`msync` 在 SHADOW（IF=1）执行；取 `i_rwsem`（写或共享？规划默认取写独占
+  以串行同 inode 的 write/fsync；fault/mmap 不取 i_rwsem，另由 PTE 扫描/AS 锁保护），
+  锁外发 kblk I/O；禁止持 `host.lock` 调 `AddressSpace`。
+
+### 4.4 fsync(74) / close 回写
+
+- `vfs_fsync` 已透传 `f_op->fsync`；bdev 实现：
+  1. 全设备范围（或 `i_size`）先 PTE D 扫描标脏；
+  2. 走回写驱动写回所有 dirty chunks；
+  3. 调 `block_device::flush()`（设备支持时）；返回首错 `-EIO` 或 0。
+- `close` 回写：
+  - 规划默认在 `vfs_fd_close` / `vfs_fd_close_all` 放掉 `fd_lock` 后、`vfs_file_put`
+    前调用可选 `f_op->release`（`file_t` 强引用仍有效；bdev 实现 = 上述 fsync 流程，
+    无设备时 no-op）；错误作为 `close()` 返回值透传（进程收尸路径 best-effort 记录）。
+  - 只有 `f_count` 归零的最后引用才真正回写（避免 dup 时重复刷盘）；
+  - tmpfs/console 等 `release=nullptr` 无行为变化。
+- `vfs_file_put` 不承担睡眠回写（可能在 mmap 错误路径等上下文调用）；`release` 只在显式
+  close/收尸路径调，避免在任意锁内引入睡眠。
+
+### 4.5 文件类型与 VFS 数据面小改
+
+- `vfs_open.cpp`：
+  - `open_locked` 对 `S_IFBLK` 走 `bdev_open_node`；非 REG 的 `O_TRUNC` 规则见 §2.5；
+  - `vfs_read/vfs_write` 取 `i_rwsem` 的类型判定从 `SPARROW_S_ISREG` 扩为
+    `REG || BLK`；
+  - `truncate_inode` / `fallocate_inode` 维持拒绝非 REG。
+- `fill_stat`：对 `S_IFBLK` 输出 `st_size=capacity_bytes`、`st_blksize=lbs`，
+  `st_blocks` 按容量 4K 页数*8（或沿用公式，不强制变更）。
+- `vfs_ioctl`：分派 `f_op->ioctl`；无回调或未知 cmd `-ENOTTY`。
+- `inode_host` 通用慢路径：`readpage_paddr` 优先；成功后置 `kUptodate`；其余行为不变。
+
+---
+
+## 5. audit 探针移植与节点路径
+
+### 5.1 运行时形态（draft 默认，见台账与 R17）
+
+- 禁止带入 libc/libc++/STL（R17、宪法 §3.1）；**规划默认**做 `audit-rt` 垫片：
+  - 极小 `string/vector/sort/hash/printf/arena` 放 guest 用户程序目录（按现有
+    `userland/0.1` 或新 app 目录的构建约定，不并入内核 CMake），只保留 audit 实际用到的
+    接口；所有容器/字符串有界或走 arena，失败 fail-safe 输出；
+  - 若团队决定先用保留 std 源码 + 最小运行时 shim 的快路径，也必须不链系统 libc、
+    运行期只走自有 syscall shim；该选择作为 §8 待拍板项，不阻塞 bdev 机制开发。
+- 系统调用面（实际 audit 用到）：`open/openat`, `fstat`, `lseek`, `pread`,
+  `mmap`, `munmap`, `close`, `ioctl(BLKSSZGET)`；输出走 `write`/串口。
+  **注意**：现有 0.2.2.5 已接 `openat/read/fstat/lseek/pread/mmap/munmap/close/fsync`；
+  `ioctl` 与 `MAP_NORESERVE` 按 §4 补；`pread` 已是现成 syscall（draft §14 第 12 条可更新）。
+- `audit_image.cpp` 移植改动：
+  1. `open(path, O_RDONLY)` 目标为块设备节点（如 tmpfs 上测试创建的节点）；
+  2. `fstat` 判 `S_ISBLK`；逻辑块大小优先 `ioctl(BLKSSZGET)`，若失败回退
+     `st_blksize`（或直接用 `st_blksize`，两出口都在本跳实现）；
+  3. `dev_bytes`：`lseek(SEEK_END)` 或 `BLKGETSIZE64`；
+  4. **mmap 改为 `PROT_READ, MAP_SHARED`**（必要时保留 `MAP_NORESERVE`，本跳已接受）：
+     - 理由：0.2.2 的 `MAP_PRIVATE` 绑定 `private_file_t`，其源读走 `read_kernel` 且 C9
+       禁止回填源页缓存；若 audit 仍用 `MAP_PRIVATE`，验收测到的不是 bdev address_space
+       的 fault/页缓存，而是私有文件宿主。`MAP_SHARED|PROT_READ` 直接绑 bdev inode host，
+       与 `pread` 共享同一页缓存，才真正验证「fault → 块 I/O → 页框」；
+     - 只读 `MAP_SHARED` 不需要 fd 写权限，O_RDONLY 合法。
+  5. audit 输出：保持 `[AUDIT][SUM]`/verdict 摘要与 `--trace` 可裁剪；默认只输出摘要
+     + verdict 到 stdout（串口可抓取），host 侧同版本 audit 跑同一镜像比对摘要逐项一致
+     （如需落文件供 diff 再加 `write` 报告文件，见 §8）。
+- **guest 设备节点从哪来**：`/dev` 在 0.2.7 才做。0.2.2.5 验收规划默认：
+  - 测试脚本/kshell 命令用 `mknod` 在 tmpfs 根创建测试节点（例如
+    `/tmp/nvme0n1` 或 `/bdev0`），或 `tmpfs_test` 命令建节点后用户 audit 打开该路径；
+  - 节点创建命令/路径属测试夹具（非 VFS 契约），机器磁盘/镜像路径属 `real_mechain_test`
+    机器事实，不进 kernel 仓（宪法 §7.8）。具体使用哪台机器的盘/镜像由设计方实测时决定。
+
+### 5.2 验收口径（对应 `vfs_0_2_draft.md` §11）
+
+- 好盘：audit 在 guest 上 `pass`（exit 0），与 host audit 报告关键摘要（inodes/nodes/
+  leaves/recs、各 BAD 计数、verdict）逐项一致；
+- 变异盘：块位图翻位 / dentry magic 损坏 / 位图自述位损坏等变异镜像，guest audit 命中
+  对应 BAD，与 host audit 一致，不崩溃、不 PANIC；
+- 懒加载：整盘 mmap 后 `fpa_pages`/paged cache 占用量与 audit 实际触页量同阶，
+  **触页数 ≪ 设备总页数**（R14）；audit 只读不产生 dirty/回写；
+- 读写 mmap：测试程序 `mmap(MAP_SHARED, PROT_READ|PROT_WRITE)` → 写页 → `msync(MS_SYNC)` →
+  `pread`/另一映射/重开设备读回一致；文件写后 `fsync`/`close` 重读一致；
+- 无 `msync` 时不回写（脏页留在缓存，重读从缓存命中看到新值；掉电/丢弃后未同步数据
+  不保证——0.2.2.5 不做掉电恢复）。
+
+---
+
+## 6. 验证与测试规划
+
+### 6.1 宿主单测（无真实 NVMe，用 `kblk_fake_disk.h`）
+
+新增（如 `src/tests/bdev_host_test.cpp` + Makefile target `run_bdev_host`）：
+
+| 用例 | 覆盖 |
+|---|---|
+| B-H01 注册/查找/生命周期 | `bdev_register` 分配 rdev、`bdev_lookup_inode` 同一设备多次返回同一 bdev inode；两个 mknod 节点指向同一设备共享页缓存；unregister 在有引用/脏页时拒绝或要求先同步 |
+| B-H02 fault/命中 | 空缓存 `read` 触发一次 fake disk read；再次读同页不新增 `issued_cnt`；`readpage` 失败不插 chunk、不置 `kUptodate`、不泄漏帧 |
+| B-H03 读改写/边界 | 部分页 `write` 先读后改（fake disk 读到原始内容再覆盖局部，盘上其余字节保持）；跨容量短读/短写；起点越界 `-ENOSPC`；LBS 512/4K 的 LBA 换算正确；LBS=8K 注册/打开拒绝 |
+| B-H04 首次 writable 映射标脏 | 调 `note_writable_map`/模拟 `ummu_chunk_map` 可写路径后 chunk 置 `kDirty`；只读映射不置；未触页 mmap 绑定不产生 dirty |
+| B-H05 PTE D 扫描补抓 | 用可注入的假 AS/PTE 表（或内核内测）：已映射可写 PTE 上第二次写（不经过 note_writable_map）后扫描，D=1 的 vpn 被记录、D 位清 0、TLB 失效被调用；host 对应 offset 的 chunk 被置 `kDirty`；无 D 不误标；批量 cursor/多页边界 |
+| B-H06 回写状态机 | dirty chunk → 回写前 pin/kWriteback、清 dirty → fake disk `issued_cnt+1`、写入 LBA/内容正确；成功后 kWriteback 清、pin 回到 0；失败恢复 kDirty、清 kWriteback、pin 回到 0 且返回 `-EIO`；写回期间新写置 dirty 不被清掉 |
+| B-H07 evict | 干净页丢弃后帧/树/计数回收、再次 fault 重读一致；脏页 evict 先 sync 再丢；`kWriteback`/`kLocked`/`pin_count>0` 跳过；失败不丢帧 |
+| B-H08 msync 区间/标志 | msync 只扫/回写命中 bdev 区间；只读映射 dirty 扫描；非 bdev/private no-op；非法 flags/未对齐 `-EINVAL`；`MS_ASYNC` 默认同步完成 |
+| B-H09 fsync/close | fsync 回写全设备 + 调 fake disk `flush`（若支持）；`f_op->release`/close 最后引用回写，dup 引用未归零不重复刷；无 flush 支持时不报错 |
+| B-H10 ioctl/fstat | `BLKSSZGET` 返回 lbs、未知 cmd `-ENOTTY`；`st_blksize/st_size/st_rdev` 正确 |
+| B-H11 chunk flags 不变量 | 新增消费者不触碰保留位；`raw_meta` 保留 `[24:63]=0`；flags 操作不破坏 order/state；`kDetached` 现有测试仍绿 |
+
+### 6.2 内核/用户态 TCG KVM（SCRIPT 前端）
+
+- 新增 SCRIPT `bdev_smoke.txt`（或拆 `vfs_bdev_smoke.txt`）：
+  1. 创建块设备节点（mknod/测试夹具），`fstat` 检查 `S_IFBLK`、size、blksize、rdev；
+  2. `ioctl(BLKSSZGET)` 返回预期 lbs；`open` bad rdev → `-ENODEV`；未知 ioctl → `-ENOTTY`；
+  3. 用户程序读设备页（`pread`）与页缓存命中计数（若加观测）/ 写页 → `fsync`/`close` → 重开读回；
+  4. `mmap(MAP_SHARED, PROT_READ|PROT_WRITE)` 写 → `msync(MS_SYNC)` → 重读/另一映射一致；
+  5. **PTE D 扫描专项**：第一次写 → msync → 清脏后**直接写映射地址**（不再经 syscall）→
+     确认不 msync 时重读旧值/新值行为符合缓存命中（同一页缓存可见），msync 后回写落盘
+     一致；验证清 D + TLB 失效后第二次写仍能被下一次 msync 抓到；
+  6. 越容量 mmap 访问 → 预期 #PF kill（vec=14, status=142）不 PANIC；
+  7. `truncate/fallocate` bdev 拒绝；`O_TRUNC` 拒绝；
+  8. 多映射/多线程共享 bdev 页缓存读写可见（可复用 mmap_mt 风格轻量用例）；
+  9. 回归既有 `vfs_smoke/tmpfs_smoke/vfs_mmap_*`、0.2.2 CoW 矩阵、mmap_mt smoke。
+- 宿主机/启动：沿用 `scripts/build_image.sh` + `Tools/kshell-ci/run-script.sh`（stock
+  QEMU，SCRIPT frontend=4）；需要带一块测试盘/镜像时按 real_mechain_test 机器配置与
+  initramfs 配置注入（机器事实不写 kernel 仓）；若不依赖真实盘，也可用 fake gendisk
+  的 kernel 内置测试设备（若需要再立项，默认优先真实 NVMe/QEMU 盘）。
+- 每个切片过：`scripts/build_image.sh` EXIT=0、FPU vector check 0 命中、TCG/KVM SCRIPT
+  `status=OK failed=0`、无 PANIC、既有宿主单测全绿。
+
+### 6.3 audit 验收
+
+- host/guest 双跑同一 good 镜像、同一 mutated 镜像，逐项比对摘要；
+- 记录 audit 触页数与 `fpa_pages` 变化，确认远小于整盘页数；
+- audit 对写脏/回写无副作用（只读映射不产生 `kDirty`、不调 writeback）；
+- 若 audit 通过 `MAP_SHARED|PROT_READ` 绑定 bdev host，可用观测/测试确认页缓存命中后
+  不再发第二笔块 I/O（例如对同一区域二次遍历或 fake/计数观测）。
+
+---
+
+## 7. 实现切片（WBS，每跳可编译 + 过门禁）
+
+> 纪律：一次交互一个逻辑变更；重构/功能不混；每个切片独立 commit（message 记录设计
+> 方反馈与验证），不 push。以下是规划，施工前每切片再确认任务书。
+
+| 切片 | 内容 | 主要产出 | 依赖/门禁 |
+|---|---|---|---|
+| **S0 契约收口** | 本规划评审；确认 §8 待拍板项；更新 `content_tree_draft.md`/`LockDiscipline.md` 的接口漂移记录（不改历史草案正文） | 文档 + 拍板记录 | 设计方审阅 |
+| **S1 状态位与宿主接口**（**部分完成 2026-12-17**：scan API + `note_writable_map` 公共出口已落地，见 §1.3；余项待做） | 消费 `kDirty/kWriteback/kLocked/kUptodate/kAccessed` 约定；`content_host_ops` 追加 `sync(h,off,c)` / `evict(h,off,c)` / `note_writable_map(h,off,c,pages)`（末尾追加保持旧初始化）；通用 inode host 慢路径支持 `readpage_paddr`、置 `kUptodate`；`AddressSpace::scan_clear_pte_dirty`（AS 锁内清 D + 锁外 TLB 失效）；UMMU helper `mark_dirty_from_ptes` 与回写驱动 helper；宿主单测（B-H04/H05/H06/H11 的接口层） | `host.h`、`vfs_types.h`、`AddresSpace.h/.cpp`、`ummu` helper、`inode_host.cpp`、`tests` | 必须有可编译宿主测试；改锁序同步 `LockDiscipline.md`；scan 真实页表路径需后续内核/TCG 验证 |
+| **S2 bdev 核心** | 全局 bdev 表（注册/查找/dev_t/pin-unpin）；`bdev_inode_t`（`inode_t` + `CONTENT_BLOCK` + bdev 私有 I/O 字段）+ 伪 sb 生命周期；`bdev_host_ops`（load_or_found / sync / evict / range_ok / release）；`readpage_paddr` → kblk read；`read/write` 页缓存路径（部分页 RMW、边界、LBS 校验）；`ffsync` 回写+flush；`ioctl` 回调；用 `fake_gendisk` 宿主单测 B-H01..H03/H06..H10 | `src/include/fs/bdev/*`、`src/fs/bdev/*.cpp`、CMake 新 OBJECT 库（按模块化纪律）、`src/tests/bdev_host_test.cpp` + Makefile | S1；`build_image.sh` 可编；宿主单测全绿 |
+| **S3 VFS/syscall 接线** | `vfs_mknod` 节点接线（不改 tmpfs 形状）+ `do_mknod(133)`；`vfs_open` 解析 `S_IFBLK` 到 bdev inode；`vfs_read/vfs_write` 扩 `S_IFBLK` 取 `i_rwsem`；`fill_stat` LBS/size；`vfs_ioctl` + `do_ioctl(16)`（BLKSSZGET）；`usys_mmap::check_file` 放 `S_IFBLK` + `USER_MAP_NORESERVE`；`mprotect` bdev writable 标脏；`do_msync(26)` + `vfs` 区间回写；`f_op->release` close 接线；ABI 头/文档更新 | `vfs_types.h`、`open.cpp`、`file.h`、`fd_table.cpp`、`syscall.cpp`、`usercall_abi.h`、`mmap_validate.h`、文档 | S2；宿主 VFS/bdev 单测；ABI layout 测试；TCG 基础 open/read/mmap/ioctl/msync smoke |
+| **S4 NVMe 注册与节点夹具** | NVMe namespace ready 后 `bdev_register`（gendisk + pin/unpin 回调）；测试用 mknod 节点创建入口/脚本；bdev 观测计数（可选最小：readpage/sync 次数，宿主测试/kshell）；NVMe offline pin 防呆验证 | NVMe init 接线、bdev 表 glue、kshell/tmpfs_test 测试命令或脚本 | S3；TCG/KVM 能用真实盘读页/写回；无 PANIC |
+| **S5 audit-rt 移植与验收** | audit-rt 容器/printf/syscall shim；`audit_image.cpp` 改 `MAP_SHARED|PROT_READ` + `ioctl`/`st_blksize`；`audit` guest app 构建打包；SCRIPT `bdev_audit_smoke`；good/mutated 镜像比对；触页懒加载观测；mmap 写→msync→重读一致专项；全回归 + FPU 检查 | guest audit app、SCRIPT、real_mechain_test 侧机器配置/镜像（不在 kernel 仓）、验证记录 | S3/S4；验收矩阵 §5.2 全绿；draft 记录本跳结论（不升 spec，待冷却） |
+
+### 7.1 切片禁止事项
+
+- S1 不接任何 VFS syscall / 不改变 tmpfs 行为（除 flags/uptodate 不变量与既有测试兼容）；
+- S2 不接 syscall、不改 `vfs_open`；只做 bdev 宿主与 kblk 页缓存；
+- S3 不实现主动驱逐/kswapd/swap；`evict` 只在 host ops/host test 可调；
+- 不提前做 `/dev` 自动树、`/proc`、RavenFS、swap、`fork`；
+- 不把机器路径/MAC/序列号/镜像名写进 kernel 仓（§7.8 宪法）。
+
+---
+
+## 8. 风险、止损与待拍板
+
+### 8.1 风险（补充 `vfs_0_2_draft.md` §13）
+
+| # | 风险 | 止损 |
+|---|---|---|
+| B-R1 | 把「首次 writable 映射」退化成「mmap 整窗保守标脏」 | 代码审阅只允许在具体 chunk 装入可写 PTE/写入后置 `kDirty`；测试断言 mmap 后未触页 dirty=0 |
+| B-R2 | PTE D 扫描清 D 未失效 TLB → 第二次写丢脏 | `scan_clear_pte_dirty` 必须调用 `invalidate_low_half_range` 等 ACK；B-H05/B-05 专项必须覆盖「msync 后直接写映射→再次 msync」 |
+| B-R3 | 持 `host.lock`/`i_lock` 调 kblk/AS 睡眠或死锁 | 按 §3.3 两段式；代码审阅 + LockDiscipline 登记；伪磁盘 `hold` 场景单测验证不持锁等待 |
+| B-R4 | 回写 I/O 期间新写/新脏被清掉 | clear dirty 在 I/O 前、锁内快照；成功只清 writeback 不清新 dirty；B-H06 注入并发写 |
+| B-R5 | 两个 mknod 节点/两次 open 各有页缓存 | 强制全局 bdev inode 共享；B-H01 断言同 gendisk 同 `host`/tree |
+| B-R6 | audit 继续 `MAP_PRIVATE` 测不到 bdev 页缓存 | 移植时强制 `MAP_SHARED|PROT_READ`（或明确设计方另行拍板），验收用页缓存命中/触页数作证 |
+| B-R7 | `MAP_SHARED` 写裸页与 DMA 并发撕裂 | 本跳记录已知边界；脏位保留保证最终同步一致；若验收对此敏感再上页等待（不加睡眠于锁内） |
+| B-R8 | 设备 offline/shutdown 拆掉有脏页/mapping 的 gendisk | bdev inode 持控制器 `fs_pin`；offline 被拒；unregister 检查引用/脏页 |
+| B-R9 | audit-rt 偷偷带入 libc/STL 变成 1.0 前置 | 构建脚本严格检查链接符号/头文件；只许自有 runtime + syscall shim（R17） |
+| B-R10 | 0.2.2.5 顺手做 kswapd/主动驱逐，与 0.2.3 混跳 | S2 只交付 `evict` 实现与可调测试；无后台线程、无水位触发（R18） |
+| B-R11 | 4K 页缓存与设备 LBS 不对齐导致读写错页 | 注册/打开时要求 `lbs <= 4096 && 4096 % lbs == 0`，否则拒绝；测试覆盖 512/4K/8K 拒绝 |
+| B-R12 | `msync` 走 class 2 BLOCK 的 IF=0 分支时睡眠 panic/死锁 | `msync`/`mknod`/`ioctl` 统一 class 1 SHADOW；ABI 表/分发器同改 |
+
+### 8.2 待设计方确认的默认口径（不阻塞 S1 开工）
+
+1. **dev_t 编码 / bdev 表归属**：是否采用「全局 bdev 表 + 共享 bdev inode + 伪 bdevfs sb」
+   （本规划默认）；`major/minor` 是否现在按 Linux 风格编码冻结；bdev 表放 `src/fs/bdev`
+   还是块层 `src/block`（建议 VFS 侧，因宿主是 inode）。
+2. **`msync` flags**：`MS_ASYNC` 是否接受为同步完成（默认），`MS_INVALIDATE` 是否在
+   本跳做干净页丢弃还是 no-op；`msync` 是否取 `i_rwsem` 写独占（默认写独占）。
+3. **`close` 回写接入点**：`file_ops::release`（默认，最后引用归零时调用）是否符合
+   预期；进程收尸路径是否 best-effort。
+4. **audit 运行时形态**：`audit-rt` 自研容器（默认、符合 R17）还是 std 源 + 最小 shim；
+   audit 报告只走串口摘要（默认）还是额外写文件供 host diff。
+5. **guest 设备节点夹具**：测试节点路径/创建方式（kshell/tmpfs_test/SCRIPT）由哪一层
+   提供；测试镜像与盘属 `real_mechain_test` 机器配置。
+6. **`kLocked` 的具体持有者**：fault 慢路径与写回准备是否都使用；若不用也保留位定义不消费。
+7. **bdev 观测计数**：是否在本跳为验收加最小只读计数器（`bdev` host 统计 / kshell），
+   还是仅靠 `fpa_pages` 与宿主 fake disk `issued_cnt` 观测。
