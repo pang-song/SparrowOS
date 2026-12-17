@@ -1,0 +1,55 @@
+# =============================================================================
+# vm_machine.cfg.default — SparrowOS QEMU 虚拟机机器描述（默认模板）
+#
+# 部署位置：kernel/vm_resources/machine.cfg（该目录整体 gitignored）。
+# 由 scripts/mk_vm_resources.sh 在首次初始化时复制过去；每个克隆自行维护。
+# 语法：Docs/text_config_syntax_draft.md 的 `key = value`（# 起注释）。
+#
+# 消费方式（脚本不应各自硬编码 QEMU 机器参数）：
+#   scripts/vm_qemu_args.py --cfg <vm_resources/machine.cfg> --accel tcg|kvm
+# 详见 Docs/CICD/vm_resources_req.md。
+# =============================================================================
+
+# ── 固件与平台 ──────────────────────────────────────────────────
+# firmware 相对 machine.cfg 所在目录解析；也可写绝对路径。
+firmware = OVMF.fd
+machine = q35,kernel-irqchip=split
+iommu = intel-iommu,intremap=on,caching-mode=on,aw-bits=39,eim=on,device-iotlb=on
+
+# ── CPU / 内存 / 拓扑 ───────────────────────────────────────────
+cpu.tcg = max,+x2apic
+cpu.kvm = host,+invtsc,+x2apic
+smp = 6
+memory_mb = 8192
+
+# ── 通用外设 ────────────────────────────────────────────────────
+# nic.device 为空 = 不挂网卡；nic.netdev 是 -netdev 参数原文。
+nic.device = virtio-net-pci
+nic.bus = pcie.0
+nic.netdev = user,id=net0
+# 可选：网卡 MAC；run-ci 的 e1000e socket 路径需要与 spdb.tester.mac 区分。
+nic.mac =
+audio = intel-hda
+
+# ── A 盘：必经的 GPT 主盘（32 GiB qcow2，4Kn NVMe）──────────────
+# 布局：p1 EFI 1GiB(FAT32) / p2 RavenFS v2.0 日志卷 1GiB /
+#       p3 swap 8GiB / p4 RavenFS 完全体数据卷（剩余约 22GiB）。
+# A 是只读母版；任何启动脚本都应使用 overlay 或副本，不得原地改 A.qcow2。
+disk.a.file = A.qcow2
+disk.a.serial = beefdead
+disk.a.lbs = 4096
+disk.a.pbs = 4096
+
+# ── B 盘：可选 init/panic 日志或转储盘（qcow2；VM 默认不挂）──────
+# 虚拟机 panic 走宿主外部转储，因此默认不启用；需要时置 enabled=1。
+disk.b.enabled = 0
+disk.b.file = B.qcow2
+disk.b.serial = 0xdead0002
+disk.b.lbs = 4096
+disk.b.pbs = 4096
+
+# ── C 盘：可选 vfio 直通实体 NVMe（最多一块）────────────────────
+# 机器事实（PCI 地址）由各现场自行填写；默认关闭。
+disk.c.enabled = 0
+disk.c.device = vfio-pci
+disk.c.host = 0000:00:00.0

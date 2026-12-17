@@ -96,6 +96,9 @@ tags
 !/cmake/compile-options.cmake
 !/cmake/interface-flags.cmake
 
+# ── 虚拟机资源（每台机器/clone 现场生成，不进 git）──
+/vm_resources/
+
 # ── 本地 / 实机数据（不进 git）──────────────────
 # var/boot.cfg：本次机器/本次实验的启动配置（默认值见 configs/boot.cfg.default）。
 # 实机测试会改它，属于 §7.8 的“机器事实”，不应被追踪。
