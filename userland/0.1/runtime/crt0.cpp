@@ -12,6 +12,7 @@
 
 #include "user_runtime.h"
 #include "user_exit.h"
+#include "user_tls_runtime.h"
 
 /* ------------------------------------------------------------------ */
 /* 3. 入口                                                             */
@@ -23,6 +24,11 @@ extern "C" void (*__init_array_end[])();
 
 extern "C" void __user_start()
 {
+    /* W5：主线程 TLS 必须在任何 preinit/init 构造器之前就绪（§5.2）。
+     * 早期 mmap 建块 → 拷贝 .tdata / 清零 .tbss → ARCH_SET_FS(TP)；
+     * 失败由 user_tls_init_main 写 fd2 并 exit(127)，不静默继续。 */
+    user_tls_init_main();
+
     for (void (**fn)() = __preinit_array_start; fn != __preinit_array_end;
          ++fn)
         (*fn)();

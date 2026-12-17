@@ -1,0 +1,13 @@
+# utls_runtime_selftest.txt —— W5 TLS 运行时 + errno 自检（TCG/KVM 可跑）
+#
+# 被测程序 /tests/utls_runtime_selftest（userland/0.1/apps/utls_runtime_selftest）：
+#   · errno 初始 0/可写/__errno_location() 宏；strtol/strtoul/strtoull 溢出
+#     夹边界并置 ERANGE；常量名 ERANGE/EINVAL/... 来自 ABI 头；
+#   · thread_local .tdata 复制、.tbss 清零、跨 TU tpoff 校准、
+#     带构造/析构 thread_local（__tls_init / __cxa_thread_atexit）；
+#   · 主线程 + 每轮 3 裸 worker（helper 初始化 64 KiB TLS 块，ctx.fs_base=TP）
+#     同时读写 thread_local/errno/__stack_chk_guard 互不串，跨 nanosleep 保持；
+#   · 两轮结束 munmap 回收栈/TLS，无泄漏。
+# 判绿：串口出现 `[utls_runtime_selftest] UTLS_RUNTIME_SELFTEST_OK` 且
+# uexec exit=0；无 PANIC/USER-FAULT。
+uexec /tests/utls_runtime_selftest 800000

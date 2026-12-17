@@ -74,8 +74,13 @@ SECTIONS
     __fini_array_end = .;
   } :text
 
-  /* RW 段从 .text 结束后的下一个整页开始：VMA 页对齐，文件偏移同步对齐。 */
-  .data ALIGN(0x1000) :
+  /* RW 段从 .text 结束后的下一个整页开始：VMA 页对齐，文件偏移同步对齐。
+   * 显式推进 dot 而不是只靠输出段上的 ALIGN()：若 .data 为空（纯代码 app），
+   * 空输出段会被 ld 省略，后续 .tdata 会按自身对齐落在 .text 页内，导致
+   * 数据 PT_LOAD 起点不再是整页。显式 `. = ALIGN(0x1000)` 保证 .data（空时
+   * 消失也不影响 dot）/ .tdata / .tbss / .bss 中第一个落盘段从整页起。 */
+  . = ALIGN(0x1000);
+  .data :
   {
     *(.data .data.*)
     *(.got .got.*)
@@ -83,6 +88,49 @@ SECTIONS
      * 普通程序不依赖；保留以维持链接期符号接口不变。 */
     __file_data_end = .;
   } :data
+
+  /* ── TLS 模板（.tdata / .tbss）────────────────────────────────────
+   * W5（Docs/SparrowOS_user_call/userland_runtime_wheels_draft.md §5.2）：
+   *   · .tdata（非零初值）必须进 RW PT_LOAD（:data）成为文件背衬数据；
+   *     .tbss（零初值）为 NOBITS，只占 VMA，不占文件。
+   *   · 两者紧邻、中间不夹任何输出段：x86_64 Variant II 的 Local-Exec
+   *     重定位由 ld 按「.tdata 偏移 0 → .tbss 紧随其后」计算 tpoff，
+   *     运行时把模板按同样相对布局复制/清零到线程块（块首对应
+   *     __tdata_start，TP 在块末）。
+   *   · 不在这里写固定 ALIGN(0x1000)（那会把 TLS 对齐抬高到 4K，
+   *     每线程白耗 4K，且 tpoff 变成 -0x1000）；输出段对齐由输入段
+   *     最大对齐决定（如 alignas(64) __thread），__tls_align 取两者。
+   *   · 用 sizeof/边界看到的真实 GCC 产物校准（GCC 16.2.1 / ld 2.47，
+   *     -std=c++23 -ffreestanding -nostdlib -static -fno-PIC）：
+   *       __thread int a0=1 (alignas32), int a1=2, char a2 alignas64,
+   *       __thread char b0, char b1 alignas128：
+   *         __tdata_start=0x402000, __tdata_end=0x402041,
+   *         __tbss_start=0x402080,  __tbss_end=0x402101
+   *         __tls_size=0x101, __tls_align=0x80
+   *         align_up(__tls_size, __tls_align)=0x180
+   *         objdump:  mov %fs:0xfffffffffffffe80,%eax  (= -0x180)
+   *     即 tpoff(sym) = (sym tls offset) - align_up(__tls_size, __tls_align)；
+   *     运行时 TP = block_base + align_up(__tls_size, __tls_align)。
+   *   · 若程序没有任何 TLS 输入，两个输出段省略，边界符号同址
+   *     （__tls_size=0），运行时不会越界复制/清零。 */
+  .tdata :
+  {
+    __tdata_start = .;
+    *(.tdata .tdata.*)
+    __tdata_end = .;
+  } :data
+
+  .tbss :
+  {
+    __tbss_start = .;
+    *(.tbss .tbss.*)
+    __tbss_end = .;
+  } :data
+
+  /* TLS 模板跨度（含 .tdata 与 .tbss 间的对齐洞）和对齐；ABS 符号。
+   * 运行时按 (unsigned long)__tls_align / __tls_size 取地址即数值。 */
+  __tls_align = MAX(8, MAX(ALIGNOF(.tdata), ALIGNOF(.tbss)));
+  __tls_size = __tbss_end - __tdata_start;
 
   .bss :
   {

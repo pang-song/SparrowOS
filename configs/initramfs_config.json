@@ -625,6 +625,15 @@
     {
       "dest_path": "/scripts/ucrt_selftest.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/ucrt_selftest.txt"
+    },
+    {
+      "dest_path": "/tests/utls_runtime_selftest",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/utls_runtime_selftest",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/utls_runtime_selftest.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/utls_runtime_selftest.txt"
     }
   ]
 }

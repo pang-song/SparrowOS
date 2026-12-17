@@ -8,6 +8,7 @@
 
 #include "user_string.h"
 #include "user_runtime.h"
+#include "user_errno.h"
 
 using u8 = unsigned char;
 using u64 = unsigned long;
@@ -338,7 +339,8 @@ extern "C" long strtol(const char* nptr, char** endptr, int base)
     /* 正数上限 LONG_MAX，负数上限 |LONG_MIN| = LONG_MAX + 1。 */
     const u128 limit = neg ? (kLlMax + 1) : kLlMax;
     if (ov || acc > limit) {
-        /* W5 起在此置 errno=ERANGE */
+        /* W5：溢出按 POSIX 置线程私有 errno=ERANGE，返回值保持夹边界。 */
+        errno = ERANGE;
         return neg ? (-0x7fffffffffffffffL - 1) : 0x7fffffffffffffffL;
     }
     if (neg) {
@@ -359,7 +361,7 @@ extern "C" unsigned long strtoul(const char* nptr, char** endptr, int base)
     if (!any)
         return 0;
     if (ov || acc > kUllMax) {
-        /* W5 起在此置 errno=ERANGE */
+        errno = ERANGE;
         return ~0UL;
     }
     unsigned long v = (unsigned long)(unsigned long long)acc;
@@ -379,7 +381,7 @@ extern "C" unsigned long long strtoull(const char* nptr, char** endptr,
     if (!any)
         return 0;
     if (ov || acc > kUllMax) {
-        /* W5 起在此置 errno=ERANGE */
+        errno = ERANGE;
         return ~0ULL;
     }
     unsigned long long v = (unsigned long long)acc;

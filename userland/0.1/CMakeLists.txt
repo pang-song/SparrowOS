@@ -74,7 +74,8 @@ add_library(ul_${GEN_TAG}_runtime OBJECT
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/arch_prctl.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/thread_spawn.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/futex.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/cpu_id.cpp)
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/cpu_id.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/tls.cpp)
 target_link_libraries(ul_${GEN_TAG}_runtime PRIVATE ul_${GEN_TAG}_flags)
 
 # 产物固定落 <gen>/build/（与 0.0 同构）。
@@ -343,3 +344,10 @@ target_compile_definitions(ul_${GEN_TAG}_ucrt_selftest_exit7 PRIVATE UCRT_MODE=2
 ul01_app(ucrt_selftest_raw3 apps/ucrt_selftest/main.cpp)
 target_sources(ul_${GEN_TAG}_ucrt_selftest_raw3 PRIVATE apps/ucrt_selftest/globals.cpp)
 target_compile_definitions(ul_${GEN_TAG}_ucrt_selftest_raw3 PRIVATE UCRT_MODE=3)
+
+# 2026-12-17 W5：TLS 运行时 + errno 自检（SCRIPT 入口
+# scripts/kshell/utls_runtime_selftest.txt）；tls_vars.cpp 作为第二翻译单元
+# 验证跨 TU 的 .tdata/.tbss 与 thread_local 构造/析构。
+ul01_app(utls_runtime_selftest apps/utls_runtime_selftest/main.cpp)
+target_sources(ul_${GEN_TAG}_utls_runtime_selftest PRIVATE
+    apps/utls_runtime_selftest/tls_vars.cpp)

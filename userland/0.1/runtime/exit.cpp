@@ -18,6 +18,7 @@
  */
 
 #include "user_exit.h"
+#include "user_tls_runtime.h"
 
 namespace {
 
@@ -80,6 +81,10 @@ namespace {
 
 [[noreturn]] void run_exit_cleanup(int status, bool group)
 {
+    /* W5：先跑当前线程 thread_local 析构（LIFO），再跑全局 atexit 链与
+     * .fini_array；worker 线程退出由调用方/W6 trampoline 调
+     * user_tls_run_dtors()（裸 user_exit 不自动跑，保持 _exit 语义）。 */
+    user_tls_run_dtors();
     __cxa_finalize(nullptr);
     for (void (**fn)() = __fini_array_end; fn != __fini_array_start;) {
         --fn;
