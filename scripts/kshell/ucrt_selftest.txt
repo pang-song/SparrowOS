@@ -1,0 +1,15 @@
+# ucrt_selftest.txt —— W4 统一 _start / 析构/atexit 自检（TCG/KVM 可跑）
+#
+# 三个程序（userland/0.1/apps/ucrt_selftest，同一源码 UCRT_MODE=1/2/3）：
+#   ucrt_selftest        : user_main 正常返回 → u_exit(0)，跑析构，exit=0；
+#   ucrt_selftest_exit7  : u_exit(7)，跑析构，exit=7；
+#   ucrt_selftest_raw3   : 裸 user_exit(3)，不跑析构，exit=3。
+# 期望 marker 顺序（mode 1/2）：
+#   ctor MAIN, ctor A, ctor B, main enter, capacity ok, (main_return|u_exit_7_begin),
+#   callback cxa1, callback cb2, callback cb1,
+#   dtor B, dtor A, dtor MAIN, fini GLOBALS, fini MAIN, UCRT_SELFTEST_OK mode=N
+# mode 3：仅 ctor* + main enter + raw_exit_begin，之后无 dtor/callback/fini/OK。
+# 判绿需人工/脚本核对串口 exit=0/7/3 与上述顺序，且无 PANIC/USER-FAULT。
+uexec /tests/ucrt_selftest 400000
+uexec /tests/ucrt_selftest_exit7 400000
+uexec /tests/ucrt_selftest_raw3 400000

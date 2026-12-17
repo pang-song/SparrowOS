@@ -43,7 +43,7 @@ target_compile_options(ul_${GEN_TAG}_flags INTERFACE
     -std=c++23
     -ffreestanding -nostdlib -static
     -fno-exceptions -fno-rtti
-    -fno-threadsafe-statics -fno-use-cxa-atexit
+    -fno-threadsafe-statics
     -fno-stack-protector -fno-PIC
     -mavx2 -mno-avx512f -mprefer-vector-width=256
     -fno-asynchronous-unwind-tables -fno-unwind-tables
@@ -66,6 +66,7 @@ target_compile_options(ul_${GEN_TAG}_gpr_flags INTERFACE
 # string.cpp（内存/字符串原语）与 0.1 私有 shim；不再引用 0.0。
 add_library(ul_${GEN_TAG}_runtime OBJECT
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/crt0.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/exit.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/syscall_abi.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/string.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/printf.cpp
@@ -135,7 +136,7 @@ target_compile_options(ul_${GEN_TAG}_avx512_flags INTERFACE
     -std=c++23
     -ffreestanding -nostdlib -static
     -fno-exceptions -fno-rtti
-    -fno-threadsafe-statics -fno-use-cxa-atexit
+    -fno-threadsafe-statics
     -fno-stack-protector -fno-PIC
     -mavx512f -mavx512dq -mavx512vl -mprefer-vector-width=512
     -fno-asynchronous-unwind-tables -fno-unwind-tables
@@ -331,3 +332,14 @@ ul01_app(uprintf_selftest apps/uprintf_selftest/main.cpp)
 
 # 2026-12-17 W3：字符串/内存原语自检（SCRIPT 入口 scripts/kshell/ustring_selftest.txt）
 ul01_app(ustring_selftest apps/ustring_selftest/main.cpp)
+
+# 2026-12-17 W4：统一 _start / 析构自检（SCRIPT 入口 scripts/kshell/ucrt_selftest.txt）
+# 同一份 main.cpp + globals.cpp 编三变体：正常返回、u_exit(7)、裸 user_exit(3)。
+ul01_app(ucrt_selftest apps/ucrt_selftest/main.cpp)
+target_sources(ul_${GEN_TAG}_ucrt_selftest PRIVATE apps/ucrt_selftest/globals.cpp)
+ul01_app(ucrt_selftest_exit7 apps/ucrt_selftest/main.cpp)
+target_sources(ul_${GEN_TAG}_ucrt_selftest_exit7 PRIVATE apps/ucrt_selftest/globals.cpp)
+target_compile_definitions(ul_${GEN_TAG}_ucrt_selftest_exit7 PRIVATE UCRT_MODE=2)
+ul01_app(ucrt_selftest_raw3 apps/ucrt_selftest/main.cpp)
+target_sources(ul_${GEN_TAG}_ucrt_selftest_raw3 PRIVATE apps/ucrt_selftest/globals.cpp)
+target_compile_definitions(ul_${GEN_TAG}_ucrt_selftest_raw3 PRIVATE UCRT_MODE=3)

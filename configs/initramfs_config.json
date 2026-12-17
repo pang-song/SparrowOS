@@ -606,6 +606,25 @@
     {
       "dest_path": "/scripts/vfs_mmap_s4_smoke.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/vfs_mmap_s4_smoke.txt"
+    },
+    {
+      "dest_path": "/tests/ucrt_selftest",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ucrt_selftest",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ucrt_selftest_exit7",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ucrt_selftest_exit7",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ucrt_selftest_raw3",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ucrt_selftest_raw3",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/ucrt_selftest.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/ucrt_selftest.txt"
     }
   ]
 }

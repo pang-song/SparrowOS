@@ -160,3 +160,7 @@ int  user_newfstatat(int dirfd, const char* path, struct sparrow_stat* st,
                      unsigned long flags);
 
 }  /* extern "C" */
+
+/* W4：把 u_exit/u_exit_group、atexit/__cxa_atexit/__cxa_finalize 声明暴露给
+ * 所有 0.1 app（user_exit.h 只依赖本头，宏/原型见该文件）。 */
+#include "user_exit.h"
