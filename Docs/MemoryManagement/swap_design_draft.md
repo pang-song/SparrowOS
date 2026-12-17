@@ -270,7 +270,7 @@ v5 的 `order_return` 已拒「双重释放 / 还进更大的空闲块 / 还一�
 | buddy 分配 | 97.9 ns | 10.2 Mops/s |
 | buddy 释放 | 102.2 ns | 9.8 Mops/s |
 
-对比 swap I/O：4K 命令固定成本约 60 µs（`Docs/PageCache` 实测）→ QD1 约 16.7K 次/s。
+对比 swap I/O：4K 命令固定成本约 60 µs（先前实测）→ QD1 约 16.7K 次/s。
 **分配器比它喂的 I/O 快约 600 倍**，即使高碎片也不是瓶颈。
 
 > 注意：上面的 10 Mops/s 是 `BuddyControlBlock`（含 per-order cache）的数。`swap_space`

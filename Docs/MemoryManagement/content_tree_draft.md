@@ -42,7 +42,6 @@
 >   以本文件为准）
 > - `Docs/SparrowOS_user_call/user_elf_abi_v0.0.0_draft.md`、
 >   `Docs/SparrowOS_user_call/linux_static_exec_load_study_draft.md`（uelf 装载语义）
-> - `Docs/PageCache/2026-09-03_页缓存粒度调研与双桶架构构想.md`（4K 叶子 / 32K 聚合）
 > - `Docs/MemoryManagement/LRU_SWAP设计演进记录.md`（历史）
 > - `Docs/LockDiscipline.md`（锁序 / 锁分法，改动必须同步）
 
@@ -581,7 +580,6 @@ for tree in 池.存活链(每轮带游标、受总预算约束):
 - `Docs/vfs/vfs_0_2_draft.md`
 - `Docs/SparrowOS_user_call/user_elf_abi_v0.0.0_draft.md`、
   `Docs/SparrowOS_user_call/linux_static_exec_load_study_draft.md`
-- `Docs/PageCache/2026-09-03_页缓存粒度调研与双桶架构构想.md`
 - `Docs/MemoryManagement/LRU_SWAP设计演进记录.md`（历史）
 - 分配器：`Docs/MemoryManagement/kemalloc_design_draft.md`、
   `Docs/MemoryManagement/kemalloc_wbs_draft.md`、`src/include/memory/kemalloc/kemalloc.h`
