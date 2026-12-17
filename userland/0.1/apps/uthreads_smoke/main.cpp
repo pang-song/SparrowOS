@@ -19,6 +19,7 @@
 
 #include "user_runtime.h"
 #include "user_thread.h"
+#include "user_printf.h"
 
 namespace {
 
@@ -32,16 +33,10 @@ const char MSG_W1_EXIT[]    = "worker1-exit\n";
 /* 非空 .bss：既有 check_elf.sh 拒绝 memsz==0 的 PT_LOAD。 */
 volatile unsigned long g_bss[32];
 
-unsigned long slen(const char* s)
-{
-    unsigned long n = 0;
-    while (s[n] != '\0') ++n;
-    return n;
-}
-
+/* W2 首个迁移样本：输出改走 0.1 轮子 ufputs（逐字节一致）。 */
 void puts1(const char* s)
 {
-    (void)user_write(1, s, slen(s));
+    (void)ufputs(1, s);
 }
 
 void worker0_entry()

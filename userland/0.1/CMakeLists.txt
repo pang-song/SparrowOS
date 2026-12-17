@@ -68,6 +68,8 @@ add_library(ul_${GEN_TAG}_runtime OBJECT
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/crt0.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/syscall_abi.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/string.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/printf.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/assert.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/arch_prctl.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/thread_spawn.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/futex.cpp
@@ -323,3 +325,6 @@ add_custom_command(TARGET ul_${GEN_TAG}_mmap_cow_mt POST_BUILD
     COMMAND ${SPARROW_REPO_ROOT}/userland/tools/check_elf.sh
             $<TARGET_FILE:ul_${GEN_TAG}_mmap_cow_mt>
     COMMENT "strict ELF ABI check: mmap_cow_mt")
+
+# 2026-12-17 W2：格式化输出轮子自检（用户态 TCG app，SCRIPT 入口 scripts/kshell/uprintf_selftest.txt）
+ul01_app(uprintf_selftest apps/uprintf_selftest/main.cpp)

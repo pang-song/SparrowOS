@@ -1,0 +1,9 @@
+# uprintf_selftest.txt —— W2 格式化输出轮子自检（TCG/KVM 可跑）
+#
+# 被测程序 /tests/uprintf_selftest（userland/0.1/apps/uprintf_selftest）：
+#   · 整数/字符串/指针/宽度/精度/flags 与单双精度 %f/%e/%g；
+#   · NaN/Inf/-0.0、round-half-to-even、#/+ 空格/0/-/*；
+#   · C99 snprintf 截断返回值（cap=0/1/恰好/差 1）；
+# 判绿：输出 `[uprintf_selftest] UPRINTF_SELFTEST_OK` 且 exit=0；
+# 失败打印前 12 条 diff 并 exit=1。
+uexec /tests/uprintf_selftest 400000
