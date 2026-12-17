@@ -1,169 +1,293 @@
-# UEFI 内核项目
+# SparrowOS — UEFI x86_64 内核与用户态实验平台
 
-这是一个为 UEFI 环境设计的操作系统内核项目，使用 C/C++ 编写，采用 CMake 构建系统进行项目管理。
+SparrowOS 是一个面向 UEFI x86_64 的 freestanding 操作系统内核工程：从 UEFI 固件握手开始，
+自行接管内存、页表、中断、调度、块设备、网络、VFS 与用户态 UABI。
+工程按「三个 ELF 世界 + 可复现的 TCG/KVM 虚拟机资源」组织，所有设计纪律与权威契约收录在
+[`Docs/CONSTITUTION.md`](Docs/CONSTITUTION.md)，代码考古事实见
+[`Docs/KERNEL_REFERENCE.md`](Docs/KERNEL_REFERENCE.md)。
 
-## 项目概述
+> 本文是项目门面/入口地图；规则以 `Docs/CONSTITUTION.md` 为准，
+> 具体实现以源码为准。多数 `*_draft.md` 是草案，不是已冻结契约。
 
-本项目是一个用于 UEFI 环境下的内核模块，主要实现内存管理、设备驱动、文件系统等底层操作系统功能。项目目标是构建一个可在 UEFI 环境下运行的最小操作系统内核。
+---
 
-## 项目结构
+## 1. 三个 ELF 世界
+
+| 镜像 | 入口 | 链接脚本 | 职责 |
+|---|---|---|---|
+| `PlayOSloader.efi` + `init.elf` | `_init_entry` | `init.ld` | UEFI 世界：探硬件、建页表、解析 GPT/NVMe、加载 initramfs 与内核，交棒 kernel.elf |
+| `kernel.elf` | `_kernel_Init` | `kld.ld` | 运行时内核：调度器、内存管理、UMMU、VFS、驱动、网络、kshell_v2 |
+| `panic.elf` | 由 kernel panic 路径跳入 | — | 故障收尸/取证世界：串口与卷上 dump、崩溃现场冻结 |
+
+启动材料由 `scripts/build_image.sh` 统一装配成三大件：
+
+```
+out/human/
+├── PlayOSloader.efi
+├── initramfs.img          # initramfs v2（kernel.elf / panic.elf / boot.cfg.blob / 测试程序…）
+└── init.elf
+```
+
+另外在 `build-gcc/` 产出 `kernel.elf`、`panic.elf`、`ksym_kernel.ksym`（kernel 符号表 v2）。
+
+---
+
+## 2. 当前架构版图
+
+### 2.1 启动、内存与硬件底座
+
+- **boot / arch**：`src/arch/x86_64/boot/`
+  - `_kernel_Init`、AP 引导、页表切换、GS 每核状态、panic 跳板、`kthread_ymir`
+  - 早期 init 侧：`src/init/`（Phase 1b 内存收养、Phase 3a 映射、Phase 4 交接、
+    initramfs v2 溶解、boot.cfg 解包、init 日志落盘）
+- **内存管理**：`src/memory/`
+  - FreePagesAllocator / Buddy BCB、kpool、kemalloc（含 event-driven sweeper）
+  - init 侧 page allocator v2、occupied property table、MMU 临时页表/tmp-table
+- **核心硬件**：`src/arch/x86_64/core_hardwares/`
+  - NVMe（admin/IO 队列、namespace、生命周期）、GPT 只读解析与分区视图
+  - PCIe 枚举、LAPIC/IOAPIC、HPET、DMAR/IOMMU、TSC/RTC、i8042、串口
+  - e1000e 与 r8169 网卡驱动、块层 `src/block/`
+- **虚拟化/固件**：`src/firmware/`（ACPI、UEFI Runtime Services）、`src/virtualzition_about/`
+
+### 2.2 调度器、并发与错误模型
+
+- 每处理器调度器：`src/scheduler/` + `src/include/Scheduler/`
+  - 内核线程（`creat_kthread` / `kthread_sleep_hres`）、任务池、等待队列
+  - 调度交接、定时器事件队列、TLB shootdown、futex 等待队列、sleep 同步原语自测
+  - 锁纪律：先关中断再上锁，只用 RAII guard；锁分法/锁序见 `Docs/LockDiscipline.md`
+- **KURD 五层错误模型**：所有内核函数返回 `KURD_t`
+  （module_code → src_loc → event_code → result → reason），
+  拓扑与枚举见 `Docs/ModuleErrorTree.md` / `src/include/abi/os_error_definitions.h`
+
+### 2.3 内存管理单元（UMMU）与页缓存
+
+- `src/ummu/`：用户态地址空间、chunk/content_tree/host 页缓存、rmap、proxy/binding、
+  lazy fault、PTE dirty 扫描、写回/驱逐钩子
+- 配套设计/台账见 `Docs/MemoryManagement/` 与 `Docs/SparrowOS_user_call/vfs_0.2.2.5_bdev_inode_draft.md`
+
+### 2.4 VFS / 文件系统 / 块设备
+
+- `src/vfs/`：inode/dentry/file/mount/view、路径解析、fd 表、系统调用接线
+- `src/fs/`
+  - `tmpfs/`：RAM-backed 文件系统（含 file-backed mmap、限额与泄漏检查夹具）
+  - `bdev/`：块设备 inode + address_space（读/写/mmap/msync/fsync）
+  - `rfs_kshell/`：RavenFS 2.0 的库中测试/日志后端（trimmed 路径，供 init/panic/kernel 日志卷）
+- `ravenfs/` 相关真值文档在 `Docs/ravenfs/`；RavenFS 2.0 完全体驱动经 VFS 接线是 0.2 主线
+- `src/include/initramfs/`：initramfs v2 格式
+
+### 2.5 用户态与 UABI
+
+- `userland/0.0/`：freestanding 用户程序（`int 227` 调度、mmap/munmap/mprotect/brk/exit、
+  ELF loader、fault upcall）
+- `userland/0.1/`：运行能力代（FPU/xstate、TLS FS/GS、`write` 输出环、`exit_group`、
+  1:N 线程、futex、CPU 掩码）
+- 用户态 ABI 版本纪律与世代规划：`Docs/SparrowOS_user_call/uabi_versioning_draft.md`
+- VFS 0.2 世代的当前进度与切片：`Docs/SparrowOS_user_call/vfs_0_2_draft.md`
+- 用户程序配置/启动 blob：`configs/audit.cfg`、`configs/mmap_mt.cfg`、`configs/mmap_cow_mt.cfg`
+
+### 2.6 交互 Shell、网络与 CI 控制面
+
+- `kshell_v2`（`src/utils/kshell_v2*.cpp`）：核心与会话前端解耦
+  - **SCREEN**：GOP 屏幕 + 键盘（人类交互）
+  - **SPDB_NET**：以太网 kshell 流（e1000e/r8169，真机与 QEMU 同源）
+  - **SCRIPT**：initramfs 顺序脚本前端
+  - **CI_MAGICBP**：魔法断点 + gdb 调试前端（保留能力门）
+- 日志卷：RavenFS 2.0 trimmed 日志后端，按 `/boot.cfg` 的 UUID 选卷并落盘
+- SpDB 宿主工具集：`Tools/spdb/`（`spdbd` / `spdb-run` / `spdb-tail` / `spdb-status` / `spdb-emu`）
+- `.tmt` 数据依赖测试：`tests/tmpfs/0.2.0/*.tmt`，由 `Tools/kshell-ci/tmpfs_test_spdb.py` 驱动
+
+### 2.7 配置与文本键值
+
+- 启动配置源：`configs/boot.cfg.default`（入库默认）+ `var/boot.cfg`（本机覆盖，gitignored）
+- 语法：`key = value`（`Docs/text_config_syntax_draft.md`）
+- 构建期由 `boot_cfg_blob_builder` 打包成 `/boot.cfg.blob` 进 initramfs；
+  `initramfs_config.json` 描述镜像文件清单，由 `user_utils/initramfs_builder_v2` 打包
+
+---
+
+## 3. 构建
+
+### 3.1 工具链与硬约束
+
+- **唯一构建入口**：`scripts/build_image.sh`
+- 编译器：**GCC g++ 强制**（`build-gcc/` + Ninja）；`build/`（clang++）不得用于启动验证
+- 标准：C23 / C++23；汇编：NASM `-f elf64`
+- **零标准库**：禁 libc / libc++ / STL；`memcpy/memmove/memset/memcmp` 由
+  `src/arch/x86_64/wheels.asm` 提供
+- 禁 RTTI、C++ 异常、全局 C++ 构造函数、TLS（内核侧）、PIC、红区、栈保护
+- kernel.elf 与内核 OBJECT 库强制 `-mgeneral-regs-only`；FPU 状态仅用户任务持有
+- `-Werror=class-memaccess` 强制；结构体清零用 `__builtin_memset(&obj, 0, sizeof obj)`，
+  禁止「清零代替构造」
+- 同树并发锁：`.build.lock`（fail-fast）；EDK2 loader 共享锁：`../edk2/.sparrow-loader.lock`
+
+### 3.2 构建命令
+
+```bash
+# 默认 human 构建（输出到 out/human/）
+scripts/build_image.sh
+
+# 显式指定配置与输出（CI / 实验 / 实机 profile 用）
+scripts/build_image.sh \
+  --boot-cfg         "$PWD/configs/boot.cfg.default" \
+  --initramfs-config "$PWD/configs/initramfs_config.json" \
+  --out-dir          "$PWD/out/my_variant"
+
+# 常用可选参数：--mmap-mt-cfg / --mmap-cow-mt-cfg / --audit-cfg / --no-build
+```
+
+依赖：g++、cmake ≥ 3.15、ninja、nasm、make；`outsbmodules/gnu-efi` submodule；
+同级目录 `../edk2/PlayOSLoaderPkg`（loader 源码）。
+
+---
+
+## 4. 虚拟机资源与启动脚本
+
+虚拟机资源统一在 **`kernel/vm_resources/`**（gitignored；每个克隆现场生成），
+规范见 [`Docs/CICD/vm_resources_req.md`](Docs/CICD/vm_resources_req.md)。
+
+### 4.1 资源
+
+```bash
+scripts/mk_vm_resources.sh     # 生成 vm_resources/{OVMF.fd,machine.cfg,A.qcow2,A.layout.txt}
+```
+
+- **A 盘**：`A.qcow2`，32 GiB qcow2 / GPT / 4Kn NVMe
+  - p1 `sparrow_efi`：1 GiB FAT32 EFI
+  - p2 `kernel_log`：1 GiB RavenFS v2.0 日志卷
+  - p3 `sparrow_swap`：8 GiB swap
+  - p4 `rfs_full`：剩余 ~22 GiB RavenFS v2.0 完全体数据卷（VFS/RavenFS 主战场）
+- **B 盘**：可选 init/panic 卷；VM 上默认不建（panic 走宿主外部转储）
+- **C 盘**：可选至多一块 `vfio-pci` 直通实体 NVMe
+- **机器描述**：`vm_resources/machine.cfg`（纯文本 `key = value`），
+  由 `scripts/vm_qemu_args.py` 统一展开成 QEMU 参数；模板在
+  `configs/vm_machine.cfg.default`
+- A 盘始终作为**只读母版**；`scripts/vm_stage_disk.sh` 每次派生工作副本并写入 ESP
+
+### 4.2 仅有的 3 个启动脚本：`vm_launch_scripts/`
+
+三个脚本都固定走 **build_image → 装进 A 盘工作副本 → 起 QEMU**，
+各自配置硬编码在 `configs/`：
+
+```bash
+# 默认 CI：.tmt 输入，SPDB_NET + e1000e（与实体机同源），可切 tcg/kvm
+vm_launch_scripts/run-ci.sh --accel tcg tests/tmpfs/0.2.0/basic.tmt
+vm_launch_scripts/run-ci.sh --accel kvm tests/tmpfs/0.2.0/basic.tmt
+
+# TCG 时序取证：默认 kshell.frontend=0（不起 kshell），正常锚点 ##KSH_ABSENT##
+vm_launch_scripts/tcg-trace.sh --tag hunt --timeout 90 --dump-vmcore
+
+# 人类测试界面：Debug = TCG + gdb 桩，Release = KVM（无则退回 TCG）
+vm_launch_scripts/human_launch.sh Debug
+vm_launch_scripts/human_launch.sh Release
+```
+
+对应配置：
+
+| 脚本 | boot.cfg | initramfs config | 构建输出 |
+|---|---|---|---|
+| `run-ci.sh` | `configs/run-ci.boot.cfg` | `configs/run-ci.initramfs.json` | `out/run-ci/` |
+| `tcg-trace.sh` | `configs/tcg-trace.boot.cfg` | `configs/tcg-trace.initramfs.json` | `out/tcg-trace/` |
+| `human_launch.sh` | `configs/human_launch.boot.cfg` | `configs/human_launch.initramfs.json` | `out/human_launch/` |
+
+调试取证工具（QMP dump、vmcore→core、trace 符号化、postmortem）在
+`Tools/tcg-trace/`、`Tools/postmortem/`、`Tools/vmcore-inspect/`；
+权威文档：`Docs/Debug/TCG_TRACE_ARSENAL.md`。
+
+---
+
+## 5. 测试与验证入口
+
+```bash
+# 宿主单测（宿主编译器；产物在 build*/，不受内核工具链约束）
+make -C src/tests run_abi_layout run_vfs_host run_tmpfs_host
+
+# TCG/KVM CI（.tmt 数据依赖测试，SPDB 驱动）
+vm_launch_scripts/run-ci.sh --accel tcg tests/tmpfs/0.2.0/basic.tmt
+vm_launch_scripts/run-ci.sh --accel kvm tests/tmpfs/0.2.0/basic.tmt
+
+# TCG 冒烟/取证（默认无 kshell；正常 RESULT=BOOT_OK REASON=MATCH）
+vm_launch_scripts/tcg-trace.sh --timeout 60
+
+# FPU/向量指令静态检查
+Tools/fpu-vector-check/check.sh
+```
+
+判据纪律：串口锚点才有权威性——启用 shell 时看 `##KSH_READY##`，
+无 shell 的 TCG 取证看 `##KSH_ABSENT##`；`RESULT=PASS` / `RESULT=BOOT_OK`
+必须配 `REASON=MATCH`。详见 `Docs/CONSTITUTION.md` §八。
+
+---
+
+## 6. 目录速查
 
 ```
 kernel/
-├── CMakeLists.txt                 # 根项目构建配置文件
-├── kld.ld                         # 内核链接脚本
+├── README.md                      本文件（入口地图）
+├── CMakeLists.txt                 根构建：模块分发 + kernel.elf / 宿主工具
+├── kld.ld / init.ld               活跃链接脚本（kernel.elf / init.elf）
+├── scripts/
+│   ├── build_image.sh             唯一构建入口
+│   ├── mk_vm_resources.sh         现场生成 vm_resources
+│   ├── vm_stage_disk.sh           A 盘工作副本 + ESP 装载
+│   └── vm_qemu_args.py            machine.cfg → QEMU argv
+├── vm_launch_scripts/             仅 3 个启动脚本
+│   ├── run-ci.sh                  默认 CI（e1000e + SPDB + .tmt，tcg/kvm）
+│   ├── tcg-trace.sh                TCG 时序取证（默认无 kshell）
+│   └── human_launch.sh            人类测试（Debug/Release）
+├── configs/                       入库默认配置（boot.cfg / json / 机器模板）
+├── cmake/                         toolchain / compile / link / interface flags
 ├── src/
-│   ├── kinit.cpp                  # 内核初始化入口
-│   ├── kernel_entry.asm           # 内核入口汇编代码
-│   ├── KernelEntryPointDefinetion.h # 内核入口点定义
-│   ├── panic/                     # 内核恐慌处理模块
-│   ├── Processor/                 # 处理器相关管理模块
-│   ├── Interrupts/                # 中断处理模块
-│   ├── efi_about/                 # EFI 运行时服务接口
-│   ├── drivers/                   # 设备驱动模块
-│   │   ├── PortDriver.cpp         # 端口驱动实现
-│   │   ├── VideoDriver.cpp        # 视频驱动实现
-│   │   └── MemoryDisk.cpp         # 内存磁盘驱动实现
-│   ├── include/                   # 公共头文件目录
-│   ├── memory/                    # 内存管理模块
-│   ├── fs/                        # 文件系统模块
-│   ├── utils/                     # 工具函数模块
-│   ├── tests/                     # 测试模块
-│   ├── acpi_subsystems/           # ACPI 子系统模块
-│   └── virtualzition_about/       # 虚拟化相关模块
-├── outsbmodules/                  # 外部模块
-│   ├── gnu-efi                    # GNU-EFI 库
-│   └── tinySTL                    # 简化版 STL 实现
-└── README.md                      # 项目说明文档
+│   ├── arch/x86_64/               boot / 核心硬件 / 中断 / 处理器 / panic
+│   ├── init/                      init.elf 世界（含 initramfs / ravenfs- trimmed）
+│   ├── panic/                     panic.elf 世界
+│   ├── memory/                    FPA / kpool / kemalloc / 页表
+│   ├── ummu/                      UMMU、chunk/content_tree、页缓存
+│   ├── scheduler/                 调度器、kthread、同步原语
+│   ├── block/                     块层
+│   ├── fs/                        tmpfs / bdev / rfs_kshell
+│   ├── vfs/                       VFS core / 路径 / fd / dcache
+│   ├── user/                      用户态 syscall 分发与进程/线程
+│   ├── net/                       e1000e/r8169 接线、SpDB 前端
+│   ├── firmware/                  ACPI / UEFI RT
+│   ├── utils/                     日志 / printk / kshell_v2 / 通用工具
+│   ├── include/                   全局头文件根
+│   ├── kmods/                     模块框架
+│   ├── tests/                     宿主单测
+│   └── virtualzition_about/       虚拟化相关
+├── userland/{0.0,0.1}/            freestanding 用户程序与运行时
+├── Tools/                         宿主工具（spdb / tcg-trace helper / postmortem / …）
+├── build_utils/                   boot_cfg_blob_builder / ksym_producer / src_loc_dumper
+├── user_utils/initramfs_builder_v2/ initramfs v2 打包器
+├── tests/tmpfs/0.2.0/*.tmt        CI 数据依赖测试脚本
+├── configs/                       默认/脚本专用配置
+├── Docs/                          架构、纪律、草案、考古与取证文档
+├── vm_resources/                  [gitignored] OVMF / A.qcow2 / machine.cfg
+├── out/                           [gitignored] 构建产物
+└── build-gcc/                     [gitignored] 固定 Ninja 构建目录
 ```
 
-## 构建配置
+---
 
-### CMake 配置
+## 7. 文档导航
 
-项目使用 CMake 3.15 或更高版本进行构建管理，在 [CMakeLists.txt](file:///home/pangsong/PS_git/OS_pj_uefi/kernel/CMakeLists.txt) 中定义了以下配置：
+| 文档 | 用途 |
+|---|---|
+| [`Docs/CONSTITUTION.md`](Docs/CONSTITUTION.md) | 工程宪法：构建/编码/锁/Git/CI/UABI 硬约束（AI 协作必须遵守） |
+| [`Docs/KERNEL_REFERENCE.md`](Docs/KERNEL_REFERENCE.md) | 代码考古参考：源码树、头文件索引、链接布局、事故复盘 |
+| [`Docs/LockDiscipline.md`](Docs/LockDiscipline.md) | 锁分法、锁序总表、锁登记表（锁改动同步） |
+| [`Docs/ModuleErrorTree.md`](Docs/ModuleErrorTree.md) | KURD 五层错误树与模块拓扑 |
+| [`Docs/CICD/vm_resources_req.md`](Docs/CICD/vm_resources_req.md) | 虚拟机资源 / 机器描述 / 3 个启动脚本规范 |
+| [`Docs/SparrowOS_user_call/uabi_versioning_draft.md`](Docs/SparrowOS_user_call/uabi_versioning_draft.md) | 用户态 UABI 版本规划与世代表 |
+| [`Docs/SparrowOS_user_call/vfs_0_2_draft.md`](Docs/SparrowOS_user_call/vfs_0_2_draft.md) | 0.2 VFS / RavenFS 2.0 路线图 |
+| [`Docs/Debug/TCG_TRACE_ARSENAL.md`](Docs/Debug/TCG_TRACE_ARSENAL.md) | TCG+trace 取证武器库 |
+| [`Tools/spdb/README.md`](Tools/spdb/README.md) | SpDB tester 工具集与 QEMU/真机链路 |
+| `../real_mechain_test/` | 实机实验报告、机器 profile、原始采样（机器事实不进本仓） |
 
-- 项目语言：C、C++ 和 ASM_NASM
-- 默认构建类型：Debug（可选 Release）
-- C 标准：C23
-- C++ 标准：C++23
-- 汇编器：NASM（要求版本支持 elf64 格式）
+---
 
-### 编译选项
+## 8. 历史备注
 
-#### 通用编译选项
-- `-Wall -Wextra` - 启用常见警告和额外警告
-- `-ffreestanding` - 独立环境编译
-- `-fno-exceptions` - 禁用异常处理
-- ~~`-fno-builtin`~~ - 已移除（2026-11-18）：memcpy/memmove/memset/memcmp 由 wheels.asm 自备，交回编译器优化与诊断
-- `-fno-rtti` - 禁用运行时类型信息
-- `-static` - 静态链接
-- `-DKERNEL_MODE` - 内核模式宏定义
-
-#### 构建类型特定选项
-- Debug 模式：`-g -O0 -gdwarf-4`（调试信息，无优化）
-- Release 模式：`-O3`（优化级别3）
-
-#### 内核专用编译选项
-- `-mgeneral-regs-only` - 仅使用通用寄存器
-- `-fno-use-cxa-atexit` - 禁用 atexit 机制
-- `-fno-PIC` - 禁用位置无关代码
-- `-mcmodel=large` - 使用 large 内存模型
-
-### 链接选项
-
-内核链接使用自定义链接脚本 [kld.ld](file:///home/pangsong/PS_git/OS_pj_uefi/kernel/kld.ld)，并包含以下选项：
-- `-nostdlib` - 不链接标准库
-- `-ffreestanding` - 独立环境链接
-- `-fno-use-cxa-atexit` - 禁用 atexit 机制
-- `-fno-exceptions` - 禁用异常处理
-- ~~`-fno-builtin`~~ - 已移除（2026-11-18）：memcpy/memmove/memset/memcmp 由 wheels.asm 自备，交回编译器优化与诊断
-- `-static` - 静态链接
-- `-lgcc` - 链接 GCC 库
-- `-T kld.ld` - 指定链接脚本
-
-### 链接脚本内存布局
-
-[kld.ld](file:///home/pangsong/PS_git/OS_pj_uefi/kernel/kld.ld) 定义了如下内存布局：
-- `.init_text` - 初始化代码段（物理地址 0x1000 开始）
-- `.text_main` - 主代码段（虚拟地址 0xFFFF800000000000 + 0x4000000 开始）
-- `.data` - 数据段
-- `.rodata` - 只读数据段
-- `.stack` - 内核栈（64KB）
-- `.heap` - 内核堆（16MB）
-- `.pgtb_heap` - 页表堆（4MB）
-- `.klog` - 内核日志区域（2MB）
-
-## 模块说明
-
-### 内核核心模块
-
-#### 内存管理模块 (`src/memory/`)
-实现物理内存管理和内核池内存管理：
-- [Memory.cpp](file:///home/pangsong/PS_git/OS_pj_uefi/kernel/src/memory/Memory.cpp) - 内存管理基础实现
-- [kpoolmemmgr.cpp](file:///home/pangsong/PS_git/OS_pj_uefi/kernel/src/memory/kpoolmemmgr.cpp) - 内核池内存管理器
-- [phygpsmemmgr_init.cpp](file:///home/pangsong/PS_git/OS_pj_uefi/kernel/src/memory/phygpsmemmgr_init.cpp) - 物理内存管理器初始化
-- [phygpsmemmgr_print.cpp](file:///home/pangsong/PS_git/OS_pj_uefi/kernel/src/memory/phygpsmemmgr_print.cpp) - 物理内存管理器打印功能
-- [phygpsmemmgr_freememmanage.cpp](file:///home/pangsong/PS_git/OS_pj_uefi/kernel/src/memory/phygpsmemmgr_freememmanage.cpp) - 物理内存空闲管理
-- [pgtable_query.cpp](file:///home/pangsong/PS_git/OS_pj_uefi/kernel/src/memory/pgtable_query.cpp) - 页表查询功能
-- [phymemSegsSubMgr.cpp](file:///home/pangsong/PS_git/OS_pj_uefi/kernel/src/memory/phymemSegsSubMgr.cpp) - 物理内存段子管理器
-
-#### 文件系统模块 (`src/fs/`)
-实现了自定义的 INIT 文件系统：
-- [init_fs.cpp](file:///home/pangsong/PS_git/OS_pj_uefi/kernel/src/fs/init_fs.cpp) - 文件系统主模块
-- [initfs_bits_operations.cpp](file:///home/pangsong/PS_git/OS_pj_uefi/kernel/src/fs/initfs_bits_operations.cpp) - 位图操作
-- [initfs_inode_content_read.cpp](file:///home/pangsong/PS_git/OS_pj_uefi/kernel/src/fs/initfs_inode_content_read.cpp) - inode 内容读取
-- [initfs_inode_content_write.cpp](file:///home/pangsong/PS_git/OS_pj_uefi/kernel/src/fs/initfs_inode_content_write.cpp) - inode 内容写入
-- [initfs_inode_operations.cpp](file:///home/pangsong/PS_git/OS_pj_uefi/kernel/src/fs/initfs_inode_operations.cpp) - inode 操作
-- [initfs_inode_resize_about.cpp](file:///home/pangsong/PS_git/OS_pj_uefi/kernel/src/fs/initfs_inode_resize_about.cpp) - inode 大小调整相关
-
-文件系统特点：
-- 分层结构设计，支持动态分区大小调整
-- 块组管理机制
-- inode 位图和簇位图管理
-- extent 存储方式和索引表存储方式
-- 支持目录和文件操作
-
-#### 驱动模块 (`src/drivers/`)
-- [VideoDriver.cpp](file:///home/pangsong/PS_git/OS_pj_uefi/kernel/src/drivers/VideoDriver.cpp) - 视频驱动
-- [PortDriver.cpp](file:///home/pangsong/PS_git/OS_pj_uefi/kernel/src/drivers/PortDriver.cpp) - 端口驱动
-- [MemoryDisk.cpp](file:///home/pangsong/PS_git/OS_pj_uefi/kernel/src/drivers/MemoryDisk.cpp) - 内存磁盘驱动
-
-#### 工具模块 (`src/utils/`)
-- [util.cpp](file:///home/pangsong/PS_git/OS_pj_uefi/kernel/src/utils/util.cpp) - 通用工具函数
-- [kcirclebufflogMgr.cpp](file:///home/pangsong/PS_git/OS_pj_uefi/kernel/src/utils/kcirclebufflogMgr.cpp) - 环形缓冲区日志管理器
-- [kintrin.cpp](file:///home/pangsong/PS_git/OS_pj_uefi/kernel/src/utils/kintrin.cpp) - 内核内在函数实现
-
-#### 外部依赖模块 (`outsbmodules/`)
-
-##### tinySTL
-简化版的 STL 实现，包括：
-- 容器：vector, list, deque, stack, queue, priority_queue, set, map 等
-- 迭代器支持
-- 算法库
-- 类型特征
-
-##### gnu-efi
-GNU-EFI 库，提供 UEFI 环境下的运行时支持。
-
-#### 测试模块 (`src/tests/`)
-- [test_main.cpp](file:///home/pangsong/PS_git/OS_pj_uefi/kernel/src/tests/test_main.cpp) - 主测试程序
-- [test_kpoolmemmgr.cpp](file:///home/pangsong/PS_git/OS_pj_uefi/kernel/src/tests/test_kpoolmemmgr.cpp) - 内核池内存管理器测试
-- [fs_test_main.cpp](file:///home/pangsong/PS_git/OS_pj_uefi/kernel/src/tests/fs_test_main.cpp) - 文件系统测试
-
-## 构建说明
-
-```bash
-# 人类路径：固定 build-gcc/ + Ninja，产物发布到 out/human/
-scripts/build_image.sh
-
-# 输出（固定文件名）
-#   out/human/PlayOSloader.efi
-#   out/human/initramfs.img
-#   out/human/init.elf
-#
-# 中间产物在 build-gcc/（kernel.elf / init.elf / panic.elf / ksym_kernel.ksym）
-```
-
-CI / 实机通过 `--boot-cfg` / `--initramfs-config` / `--out-dir` 显式指定输入输出；
-同一棵树同一时刻只允许一个构建（`flock -n`，fail-fast）。
+早期 README 描述的 `src/kinit.cpp`、`src/fs/init_fs.cpp`、`src/drivers/VideoDriver.cpp`、
+`src/kshell.cpp` 等布局已经被三世界初始化、UMMU/content_tree、VFS/tmpfs/bdev、
+kshell_v2 与统一虚拟化资源体系取代；历史演进以 git commit message 与 `Docs/` 下
+各草案为准。**以本 README + `Docs/CONSTITUTION.md` + `Docs/KERNEL_REFERENCE.md` 为当前入口。**
