@@ -43,7 +43,6 @@ target_compile_options(ul_${GEN_TAG}_flags INTERFACE
     -std=c++23
     -ffreestanding -nostdlib -static
     -fno-exceptions -fno-rtti
-    -fno-threadsafe-statics
     -fno-stack-protector -fno-PIC
     -mavx2 -mno-avx512f -mprefer-vector-width=256
     -fno-asynchronous-unwind-tables -fno-unwind-tables
@@ -75,7 +74,10 @@ add_library(ul_${GEN_TAG}_runtime OBJECT
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/thread_spawn.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/futex.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/cpu_id.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/tls.cpp)
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/tls.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/thread_ctrl.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/sync.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/guard.cpp)
 target_link_libraries(ul_${GEN_TAG}_runtime PRIVATE ul_${GEN_TAG}_flags)
 
 # 产物固定落 <gen>/build/（与 0.0 同构）。
@@ -137,7 +139,6 @@ target_compile_options(ul_${GEN_TAG}_avx512_flags INTERFACE
     -std=c++23
     -ffreestanding -nostdlib -static
     -fno-exceptions -fno-rtti
-    -fno-threadsafe-statics
     -fno-stack-protector -fno-PIC
     -mavx512f -mavx512dq -mavx512vl -mprefer-vector-width=512
     -fno-asynchronous-unwind-tables -fno-unwind-tables
@@ -351,3 +352,7 @@ target_compile_definitions(ul_${GEN_TAG}_ucrt_selftest_raw3 PRIVATE UCRT_MODE=3)
 ul01_app(utls_runtime_selftest apps/utls_runtime_selftest/main.cpp)
 target_sources(ul_${GEN_TAG}_utls_runtime_selftest PRIVATE
     apps/utls_runtime_selftest/tls_vars.cpp)
+
+# 2026-12-17 W6：线程/同步封装 + __cxa_guard_* 自检（SCRIPT 入口
+# scripts/kshell/usync_selftest.txt）；-fthreadsafe-statics 已解禁。
+ul01_app(usync_selftest apps/usync_selftest/main.cpp)

@@ -634,6 +634,15 @@
     {
       "dest_path": "/scripts/utls_runtime_selftest.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/utls_runtime_selftest.txt"
+    },
+    {
+      "dest_path": "/tests/usync_selftest",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/usync_selftest",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/usync_selftest.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/usync_selftest.txt"
     }
   ]
 }
