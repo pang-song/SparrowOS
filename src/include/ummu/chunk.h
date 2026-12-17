@@ -52,14 +52,13 @@ enum class chunk_state : uint8_t {
 namespace chunk_flags {
 inline constexpr uint16_t kDirty     = 1u << 0; // 逻辑 bit 0 -> 字位 12
 inline constexpr uint16_t kWriteback = 1u << 1; // 逻辑 bit 1 -> 字位 13
-inline constexpr uint16_t kLocked    = 1u << 2; // 逻辑 bit 2 -> 字位 14
-inline constexpr uint16_t kUptodate  = 1u << 3; // 逻辑 bit 3 -> 字位 15
-inline constexpr uint16_t kAccessed  = 1u << 4; // 逻辑 bit 4 -> 字位 16
-inline constexpr uint16_t kDetached  = 1u << 5; // 逻辑 bit 5 -> 字位 17
+inline constexpr uint16_t kUptodate  = 1u << 2; // 逻辑 bit 2 -> 字位 14
+inline constexpr uint16_t kAccessed  = 1u << 3; // 逻辑 bit 3 -> 字位 15
+inline constexpr uint16_t kDetached  = 1u << 4; // 逻辑 bit 4 -> 字位 16
 inline constexpr uint16_t kUsedMask  =
-    kDirty | kWriteback | kLocked | kUptodate | kAccessed | kDetached;
+    kDirty | kWriteback | kUptodate | kAccessed | kDetached;
 inline constexpr uint16_t kReservedMask =
-    static_cast<uint16_t>(0x0FFFu & ~kUsedMask); // 逻辑 bit 6..11 保留，恒 0
+    static_cast<uint16_t>(0x0FFFu & ~kUsedMask); // 逻辑 bit 5..11 保留，恒 0
 } // namespace chunk_flags
 } // namespace ummu
 

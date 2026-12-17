@@ -479,7 +479,6 @@ void test_chunk_meta_layout()
     const uint16_t flags[] = {
         ummu::chunk_flags::kDirty,
         ummu::chunk_flags::kWriteback,
-        ummu::chunk_flags::kLocked,
         ummu::chunk_flags::kUptodate,
         ummu::chunk_flags::kAccessed,
         ummu::chunk_flags::kDetached,
