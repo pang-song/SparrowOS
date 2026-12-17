@@ -127,6 +127,7 @@ clean:
 	rm -f ../vfs/view.o ../vfs/mount.o ../vfs/fd_table.o ../ummu/ummu.o
 	rm -f premap_resident_host_test premap_resident_host_test.o
 	rm -f s1_host_state_test s1_host_state_test.o ../vfs/writeback.o
+	rm -f bdev_host_test bdev_host_test.o ../fs/bdev/bdev_registry.o ../fs/bdev/bdev_host.o ../fs/bdev/bdev_ops.o
 	rm -f inode_private_link_host_test inode_private_link_host_test.o
 	rm -f s3a_borrow_host_test s3a_borrow_host_test.o
 	rm -f s3b_cow_host_test s3b_cow_host_test.o
@@ -434,6 +435,43 @@ run_s1_host_state: s1_host_state_test
 	./s1_host_state_test
 
 .PHONY: run_s1_host_state
+
+# ────────────────────────────────────────────────────────────────
+# bdev_host_test — 0.2.2.5 S2 bdev 核心宿主验收
+#   被测：../fs/bdev/{bdev_registry,bdev_host,bdev_ops}.cpp
+#         + ../vfs core（object/inode_host/writeback/open/mount/...）
+#         + ../block/kblk_*.cpp 全链真实源；fake_gendisk（可选内存背衬）
+#   覆盖 B-H01..H03/H04接口层/H06..H12（见测试文件头注释）。
+# ────────────────────────────────────────────────────────────────
+BDEV_HDRS = $(wildcard ../include/fs/bdev/*.h)
+../fs/bdev/%.o: ../fs/bdev/%.cpp $(BDEV_HDRS) $(VFS_HDRS) $(UMMU_HDRS)
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+bdev_host_test.o: bdev_host_test.cpp $(BDEV_HDRS) $(VFS_HDRS) $(UMMU_HDRS) kblk_fake_disk.h
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+../block/%.o: ../block/%.cpp ../include/block_device.hpp
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+BDEV_KBLK_OBJS = ../block/kblk_status.o ../block/kblk_bio.o \
+                 ../block/kblk_block_device.o ../block/kblk_gendisk_window.o \
+                 ../block/kblk_gendisk_split.o ../block/kblk_gendisk_pump.o
+BDEV_TEST_OBJS = bdev_host_test.o host_inode_stubs.o \
+                 ../fs/bdev/bdev_registry.o ../fs/bdev/bdev_host.o \
+                 ../fs/bdev/bdev_ops.o $(BDEV_KBLK_OBJS) \
+                 ../vfs/object.o ../vfs/inode_host.o ../vfs/inode_read.o \
+                 ../vfs/private_file.o ../vfs/writeback.o ../vfs/dcache.o \
+                 ../vfs/namei.o ../vfs/open.o ../vfs/namespace.o \
+                 ../vfs/inode_hash.o ../vfs/view.o ../vfs/mount.o \
+                 ../vfs/readdir.o ../vfs/cwd.o ../ummu/ummu.o ../utils/lock.o
+
+bdev_host_test: $(BDEV_TEST_OBJS) $(BDEV_HDRS) kblk_fake_disk.h
+	$(CXX) -o $@ $(BDEV_TEST_OBJS) $(LDFLAGS)
+
+run_bdev_host: bdev_host_test
+	./bdev_host_test
+
+.PHONY: run_bdev_host
 
 # ────────────────────────────────────────────────────────────────
 # inode_private_link_host_test — S2 inode→private_file_t 反指链宿主验收

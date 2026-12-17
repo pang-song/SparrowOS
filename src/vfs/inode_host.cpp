@@ -84,15 +84,18 @@ bool inode_host_range_page_ok(content_host_t* h, uint64_t off, uint64_t len)
     return true;
 }
 
-/* ── Inode 页缓存 chunk_load_or_found（§5.4 / §5.6.1）──
- *
- * 成功返回已 pin 的 RESIDENT chunk，*out_kurd = FETCH_PAGE success；
- * 失败返回 nullptr 并写错误 KURD，不产生 pin。 */
-chunk* inode_host_chunk_load_or_found(content_host_t* h, uint64_t off,
-                                      KURD_t* out_kurd)
+/* ── 通用 inode host 页缓存慢路径（0.2.2.5 S2 从原函数原样抽出）──
+ * 调用方已完成 h/ino 非空与 klass 校验；off 由本函数做对齐检查。
+ * 行为与原 inode_host_chunk_load_or_found 完全一致（含错误 reason 映射、
+ * page_miss_alloc 优先、readpage_paddr 优先、kUptodate 置位），bdev host
+ * 以 CONTENT_BLOCK 复用同一 helper。 */
+chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
+                                         uint64_t off, KURD_t* out_kurd,
+                                         bool* out_hit)
 {
+    if (out_hit != nullptr) *out_hit = false;
     if (out_kurd == nullptr) return nullptr;
-    if (h == nullptr || h->klass != CONTENT_INODE) {
+    if (h == nullptr || ino == nullptr) {
         *out_kurd = ummu_fetch_page_error(UMMU_FETCH_INVALID_PARAM);
         return nullptr;
     }
@@ -100,8 +103,6 @@ chunk* inode_host_chunk_load_or_found(content_host_t* h, uint64_t off,
         *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_BAD_OFFSET);
         return nullptr;
     }
-
-    inode_t* ino = host_as_inode(h);
 
     /* 1) i_size 快照（忽略 window_size）。off 必须落在 [0, i_size) 内。 */
     if (off >= inode_size_snapshot(ino)) {
@@ -126,6 +127,7 @@ chunk* inode_host_chunk_load_or_found(content_host_t* h, uint64_t off,
         }
     }
     if (hit_chunk != nullptr) {
+        if (out_hit != nullptr) *out_hit = true;
         *out_kurd = ummu_fetch_page_success();
         return hit_chunk;
     }
@@ -248,6 +250,7 @@ chunk* inode_host_chunk_load_or_found(content_host_t* h, uint64_t off,
     delete nc;
     free_frame(pa);
     if (what == ins_t::present) {
+        if (out_hit != nullptr) *out_hit = true;
         *out_kurd = ummu_fetch_page_success();
         return winner;
     }
@@ -259,6 +262,22 @@ chunk* inode_host_chunk_load_or_found(content_host_t* h, uint64_t off,
         *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_ALLOC_FAILED);
     }
     return nullptr;
+}
+
+/* ── Inode 页缓存 chunk_load_or_found（§5.4 / §5.6.1）──
+ *
+ * 成功返回已 pin 的 RESIDENT chunk，*out_kurd = FETCH_PAGE success；
+ * 失败返回 nullptr 并写错误 KURD，不产生 pin。 */
+chunk* inode_host_chunk_load_or_found(content_host_t* h, uint64_t off,
+                                      KURD_t* out_kurd)
+{
+    if (out_kurd == nullptr) return nullptr;
+    if (h == nullptr || h->klass != CONTENT_INODE) {
+        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_INVALID_PARAM);
+        return nullptr;
+    }
+    inode_t* ino = host_as_inode(h);
+    return vfs_inode_host_page_load_or_found(h, ino, off, out_kurd, nullptr);
 }
 
 /* ── S1：只查现成 RESIDENT chunk 并 pin（MAP_SHARED 提前映射）──

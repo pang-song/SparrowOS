@@ -26,6 +26,19 @@ extern "C" void* memcpy(void* dst, const void* src, size_t n);
 
 /* ════════════════════════════ superblock ════════════════════════════ */
 
+/* s_dev 全局发号（0.2.2.5 S2 从 mount.cpp 提升为 VFS 公共 hook）：
+ * 伪 bdevfs sb 不挂载也需要稳定唯一的 st_dev；与 mount 共用同一单调序列
+ * 避免与真实挂载 sb 撞号。0 永不发出。 */
+uint64_t vfs_sb_dev_alloc()
+{
+    static uint64_t next = 0;
+    uint64_t dev;
+    do {
+        dev = __atomic_add_fetch(&next, 1ull, __ATOMIC_RELAXED);
+    } while (dev == 0);
+    return dev;
+}
+
 superblock_t* vfs_sb_alloc(const super_ops* op, uint64_t magic, uint32_t max_name_len)
 {
     superblock_t* sb = new superblock_t{};

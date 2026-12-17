@@ -110,6 +110,8 @@
  *   另外：piece 数组的分配发生在任何锁之外（禁止 IF=0 进堆）。
  */
 #include <cstdint>
+#include <cstddef>
+#include "lib/Ktemplats.h"
 
 namespace kblk {
 
@@ -312,7 +314,19 @@ private:
 // ══════════════════════════════════════════════════════════════════════════
 //  gendisk —— 坐标系所有者 + 驱动入口
 // ══════════════════════════════════════════════════════════════════════════
-class gendisk {
+/* ── D0-4（0.2.2.5 S2）：已导出块设备侵入链节点基类 ──
+ * 节点嵌在 gendisk 基类（经本非多态基类承载），所有驱动派生类
+ * （NVMe_gendisk / fake_gendisk …）自动携带；值初始化 `{}` 即 linked=false。
+ * 单独放在标准布局基类里，Hooks 可用 offsetof(gendisk_link_base, disk_link)
+ * 回投（避免对多态 gendisk 做 offsetof 的条件支持警告）。
+ * 节点地址必须稳定，已入链对象禁止拷贝/搬移。VFS bdev 注册表在
+ * bdev_register 成功时把整盘所属 gendisk 挂入导出链、bdev_unregister 时摘除
+ * （本跳不碰 NVMe 生命周期；offline/shutdown 前摘链由 S4 接线）。 */
+struct gendisk_link_base {
+    Ktemplats::ListIntrusiveNode disk_link{};
+};
+
+class gendisk : public gendisk_link_base {
 public:
     virtual ~gendisk() = default;
 
@@ -363,5 +377,19 @@ private:
     /// drain=false 只保证「全部投出」（submit 用）；drain=true 投完并排干（wait 用）。
     status pump(bio& b, bool drain);
 };
+
+/* gendisk 导出链的 Hooks（offsetof 标准布局基类回投，零分配；链头在 VFS
+ * bdev 注册表）。disk_link 在基类偏移 0，node 地址即基类子对象地址，
+ * 再 static_cast 回派生 gendisk。 */
+struct gendisk_export_hooks {
+    static Ktemplats::ListIntrusiveNode& node(gendisk& d) { return d.disk_link; }
+    static gendisk& owner(Ktemplats::ListIntrusiveNode& x) {
+        gendisk_link_base* base = reinterpret_cast<gendisk_link_base*>(
+            reinterpret_cast<char*>(&x) - offsetof(gendisk_link_base, disk_link));
+        return static_cast<gendisk&>(*base);
+    }
+};
+using exported_disk_list_t =
+    Ktemplats::ListIntrusive<gendisk, gendisk_export_hooks>;
 
 } // namespace kblk

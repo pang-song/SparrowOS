@@ -566,7 +566,7 @@ namespace {
  * 调用者保证 ino / out 非空（入参防御留在各自的导出函数里）。 */
 void fill_stat(inode_t* ino, sparrow_stat* out)
 {
-    uint32_t mode, nlink, uid, gid, rdev;
+    uint32_t mode, nlink, uid, gid, rdev, blksize;
     uint64_t size;
     int64_t  atime_s, mtime_s, ctime_s;
     uint32_t atime_ns, mtime_ns, ctime_ns;
@@ -578,6 +578,7 @@ void fill_stat(inode_t* ino, sparrow_stat* out)
         gid      = ino->i_gid;
         rdev     = ino->i_rdev;
         size     = ino->i_size;
+        blksize  = ino->i_blksize;
         atime_s  = ino->i_atime_s;  atime_ns  = ino->i_atime_ns;
         mtime_s  = ino->i_mtime_s;  mtime_ns  = ino->i_mtime_ns;
         ctime_s  = ino->i_ctime_s;  ctime_ns  = ino->i_ctime_ns;
@@ -595,7 +596,7 @@ void fill_stat(inode_t* ino, sparrow_stat* out)
     out->st_gid     = gid;
     out->st_rdev    = rdev;
     out->st_size    = static_cast<int64_t>(size);
-    out->st_blksize = 4096;
+    out->st_blksize = blksize ? static_cast<int64_t>(blksize) : 4096;
     /* st_blocks 以 512B 为单位：4K 页 = 8 块（目录的 i_size 是条目数，
      * 这里按同一公式给一个稳定值，测试不得把它当字节数，§5.2）。 */
     out->st_blocks  = static_cast<int64_t>(((size + 4095u) / 4096u) * 8u);

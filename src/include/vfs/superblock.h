@@ -48,3 +48,7 @@ struct superblock_t {
  * vfs_sb_free 前置：s_mount_count == 0 且 s_dentries / s_inodes 为空。 */
 superblock_t* vfs_sb_alloc(const super_ops* op, uint64_t magic, uint32_t max_name_len);
 void          vfs_sb_free(superblock_t* sb);
+
+/* 0.2.2.5 S2：从全局单调 s_dev 序列取一个非 0 编号。真实挂载在
+ * vfs_mount 内使用；伪 sb（bdevfs）不挂载也需要稳定 st_dev 来源。 */
+uint64_t      vfs_sb_dev_alloc();

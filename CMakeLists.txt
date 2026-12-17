@@ -154,6 +154,7 @@ target_include_directories(ksym_inspect PRIVATE
 # generate 阶段解析，顺序不影响。
 add_subdirectory(src/fs/rfs_kshell)
 add_subdirectory(src/fs/tmpfs)
+add_subdirectory(src/fs/bdev)   # Bdev_module：0.2.2.5 S2 块设备宿主核心（VFS 侧）
 
 add_executable(kernel.elf
     src/arch/x86_64/boot/panic_frame.cpp
@@ -214,6 +215,7 @@ add_executable(kernel.elf
     $<TARGET_OBJECTS:User_module>
     $<TARGET_OBJECTS:Vfs_module>
     $<TARGET_OBJECTS:Tmpfs_module>
+    $<TARGET_OBJECTS:Bdev_module>
 
     # kernel 底座（原 SRC_COMMON —— 名字已废：它从来只服务 kernel.elf）
     #   · src/utils/util.cpp 在 init.elf 的清单里另编一份（两边都要，但 init

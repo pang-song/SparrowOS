@@ -89,6 +89,11 @@ struct inode_t {
      * unmap/分配/睡眠（锁序见 Docs/LockDiscipline.md）。 */
     Ktemplats::ListIntrusive<private_file_t, private_file_src_hooks>
         i_private_files;
+
+    /* 0.2.2.5 S2：逻辑块大小提示（软，i_lock 护）。0 = 未设置，VFS fill_stat
+     * 按历史口径回退 4096；bdev inode 置为设备 limits.logical_block_size，
+     * 使 fstat.st_blksize 与 BLKSSZGET 一致。tmpfs/目录保持 0。 */
+    uint32_t i_blksize;
 };
 
 static_assert(offsetof(inode_t, host) == 0,
@@ -135,6 +140,19 @@ void     vfs_inode_unpublish(inode_t* ino);
 
 /* inode 作为 content_host 的 ops 表（实现：src/vfs/inode_host.cpp）。 */
 const content_host_ops* vfs_inode_host_ops();
+
+/* ── 通用 inode host 页缓存慢路径 helper（0.2.2.5 S2 抽出）──
+ * 原来只在 inode_host.cpp 内部的 get-or-fill+pin 逻辑抽成公共入口，供
+ * inode_host（CONTENT_INODE）与 bdev host（CONTENT_BLOCK）共用：
+ *   · 调用方已完成 h/ino 非空与 klass 校验；off 必须 4K 对齐；
+ *   · 快路径命中 RESIDENT → pin++ 返回并 *out_hit=true（若提供）；
+ *   · 未命中 → 优先 i_op->page_miss_alloc；否则锁外分配 user_file 4K 帧、
+ *     清零、调 readpage_paddr（优先）或 readpage，再以 `i_lock > host.lock`
+ *     复核 i_size 并插树（kUptodate）；失败成对回收帧/记录，不插树；
+ *   · 成功返回已 pin 的 chunk，*out_kurd 写成功 KURD；失败 nullptr + 错误。 */
+chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
+                                         uint64_t off, KURD_t* out_kurd,
+                                         bool* out_hit);
 
 /* ── S1：MAP_SHARED 提前映射 ──
  * 扫描 inode host 中落在 binding 窗口 [host_off, host_off+bytes) ∩ [vbase,vend)

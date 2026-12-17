@@ -164,4 +164,14 @@ struct file_ops {
     int64_t (*write)(file_t* file, const void* kbuf, uint64_t len);
     int64_t (*lseek)(file_t* file, int64_t off, int whence);
     int     (*fsync)(file_t* file);
+
+    /* ── 0.2.2.5 S2 追加（结构体末尾，保持旧初始化兼容）──
+     * 可选：设备 ioctl；kbuf 为内核 staging（syscall 层负责用户拷贝），
+     * len 给出可用缓冲大小；返回 0 成功或 -errno；out_len 返回写回字节数。
+     * 未提供或未知 cmd 由 VFS 翻成 -ENOTTY（S3 vfs_ioctl 接线）。 */
+    int     (*ioctl)(file_t* file, uint32_t cmd, void* kbuf,
+                     uint32_t len, uint32_t* out_len);
+    /* 可选：最后一个 file 引用释放时的关闭动作（bdev 回写脏页 + flush；
+     * tmpfs/console 为 nullptr 无行为变化）。S3 负责在 f_count 归零时调用。 */
+    int     (*release)(file_t* file);
 };

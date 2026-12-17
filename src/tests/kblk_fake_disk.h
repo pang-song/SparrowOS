@@ -15,6 +15,7 @@
  */
 #pragma once
 #include "block_device.hpp"
+#include <cstring>
 
 namespace kblk_test {
 
@@ -29,11 +30,23 @@ public:
     // ── 记录（按投出顺序） ────────────────────────────────────────────────
     kblk::piece snap[MAXP]{};      // 投出瞬间的片快照
     kblk::piece* ptr[MAXP]{};      // 指回 bio 片数组（reap 时定位）
+    kblk::bio* bios[MAXP]{};       // 指回所属 bio（可选 backing 拷贝用）
     bool settled[MAXP]{};          // 已结案（含被 wait_one 结案的）
     int issued_cnt = 0;            // 成功投出的片数 = 驱动收到的命令数
+    int flush_seen = 0;            // flush 投出计数（B-H09 验证用）
     int queue_calls = 0;           // try_queue_one 调用次数（含返 full 的）
     int full_seen = 0;             // 返回 full 的次数
     int wait_calls = 0;            // wait_one 调用次数
+
+    // ── 可选内存背衬（0.2.2.5 S2 bdev 宿主单测；默认 nullptr = 纯记账）──
+    // backing_bytes 必须覆盖整盘容量（capacity_lbas * logical_block_size）。
+    // 在 settle() 时按读取/写入方向在 backing 与 bio 缓冲之间拷贝，模拟真实
+    // 盘数据；未设置时行为与旧测试完全一致（只记 issued_cnt/snap）。
+    uint8_t* backing = nullptr;
+    uint64_t backing_bytes = 0;
+    /* 可选 settle 钩子（B-H06 并发新写注入：在完成瞬间回调）。 */
+    void (*settle_hook)(void* ctx, int issued_index) = nullptr;
+    void* settle_hook_ctx = nullptr;
 
     // ── 脚本 ──────────────────────────────────────────────────────────────
     bool hold = false;                    // 推迟完成（见文件头）
@@ -53,7 +66,7 @@ public:
     uint64_t capacity_lbas() const override { return cap; }
 
     // ── 驱动三原语 ────────────────────────────────────────────────────────
-    kblk::issue_result try_queue_one(kblk::bio&, kblk::piece& p) override {
+    kblk::issue_result try_queue_one(kblk::bio& b, kblk::piece& p) override {
         queue_calls++;
         for (int i = 0; i < full_n; i++)
             if (full_on[i] == queue_calls) {
@@ -66,7 +79,9 @@ public:
         p.cid = (uint32_t)issued_cnt + 1; // 1..N，绝不是 CID_INVALID
         snap[issued_cnt] = p;
         ptr[issued_cnt] = &p;
+        bios[issued_cnt] = &b;
         settled[issued_cnt] = false;
+        if (b.operation() == kblk::op::flush) flush_seen++;
         issued_cnt++;
         return kblk::issue_result::ok;
     }
@@ -84,7 +99,7 @@ public:
         wait_calls++;
         if (wait_calls <= spurious_wake) return; // 伪唤醒：什么都不结案
         for (int i = 0; i < issued_cnt; i++)
-            if (!settled[i] && ptr[i]->cid == cid) {
+            if (!settled[i] && snap[i].cid == cid) {
                 settle(i); // 阻塞到该 cid 结案
                 return;
             }
@@ -97,6 +112,12 @@ public:
 
 private:
     int index_of(const kblk::piece* p) const {
+        /* cid 在每次 try_queue_one 唯一分配（issued_cnt+1）；同一栈地址
+         * 可能被后续 bio 复用，不能优先靠 ptr 地址反查（会误命中旧槽）。 */
+        if (p != nullptr && p->cid != kblk::CID_INVALID &&
+            p->cid <= (uint32_t)issued_cnt) {
+            return static_cast<int>(p->cid) - 1;
+        }
         for (int i = 0; i < issued_cnt; i++)
             if (ptr[i] == p) return i;
         return -1;
@@ -105,6 +126,30 @@ private:
         settled[i] = true;
         ptr[i]->st = fails[i].st;
         ptr[i]->detail = fails[i].detail;
+        if (settle_hook != nullptr) settle_hook(settle_hook_ctx, i);
+        if (ptr[i]->st != kblk::status::ok) return;
+        kblk::bio* b = bios[i];
+        if (backing == nullptr || b == nullptr) return;
+        const kblk::op o = b->operation();
+        if ((o != kblk::op::read && o != kblk::op::write) ||
+            ptr[i]->count == 0) return;
+        const uint64_t lbs = get_limits().logical_block_size;
+        if (lbs == 0) return;
+        const uint64_t byte_off = ptr[i]->lba * lbs;
+        const uint64_t bytes = (uint64_t)ptr[i]->count * lbs;
+        const uint64_t buf_off =
+            (ptr[i]->lba - b->disk_lba()) * lbs;
+        if (byte_off > backing_bytes ||
+            bytes > backing_bytes - byte_off) return;
+        if (buf_off > b->buffer().size ||
+            bytes > b->buffer().size - buf_off) return;
+        void* host = reinterpret_cast<void*>(
+            static_cast<uintptr_t>(b->buffer().pbase + buf_off));
+        if (o == kblk::op::read) {
+            std::memcpy(host, backing + byte_off, bytes);
+        } else {
+            std::memcpy(backing + byte_off, host, bytes);
+        }
     }
 };
 

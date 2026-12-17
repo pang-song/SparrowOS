@@ -32,18 +32,6 @@
 
 namespace {
 
-/* s_dev：全局单调。0 = 未分配（见 superblock.h），发号时跳过 0。
- * M1 单核 mount/umount 串行；decrement 侧从不回流，故只用原子自增。 */
-uint64_t g_s_dev_next = 0;
-
-uint64_t alloc_dev()
-{
-    uint64_t dev;
-    do {
-        dev = __atomic_add_fetch(&g_s_dev_next, 1ull, __ATOMIC_RELAXED);
-    } while (dev == 0);   /* 仅回绕时会发生；仍保持「0 永不发出」 */
-    return dev;
-}
 
 /* 根挂载判据：nullptr 或恰好 "/"（空串不算——那是「当前目录」语义，
  * 归路径解析）。不用 strcmp：VFS 不链 OS_utils，且这里只比两个字节。 */
@@ -89,7 +77,7 @@ int mount_subtree(vfs_view_t* view, const char* mountpoint, superblock_t* sb,
     superblock_t* sb_mount = view->root->mnt_sb;
 
     /* dev 在挂载时分配：stat.st_dev 透传用，同一 sb 多 view 挂载时保持不变。 */
-    if (sb->s_dev == 0) sb->s_dev = alloc_dev();
+    if (sb->s_dev == 0) sb->s_dev = vfs_sb_dev_alloc();
 
     path_t      p{};
     vfsmount_t* mnt = nullptr;
@@ -195,7 +183,7 @@ int vfs_mount(vfs_view_t* view, const char* mountpoint,
     }
 
     /* dev 在挂载时分配：stat.st_dev 透传用，同一 sb 多 view 挂载时保持不变。 */
-    if (sb->s_dev == 0) sb->s_dev = alloc_dev();
+    if (sb->s_dev == 0) sb->s_dev = vfs_sb_dev_alloc();
 
     vfsmount_t* mnt = new vfsmount_t{};
     if (!mnt) return -static_cast<int>(ENOMEM_V);
