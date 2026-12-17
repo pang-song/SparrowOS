@@ -43,6 +43,7 @@
 | **D0-1** | **mmap 写脏可见性 = 「PTE dirty bit 扫描」+「首次 writable 映射/写」两条都做；不搞「保守写脏」落后路径** | ① 绝不因为在 `mmap()` 建 binding 就把整窗/未触页标脏；② 页第一次以可写 PTE 装进页表、或经 `write()/pwrite()` 写入时，立即在 chunk 上置 `kDirty`；③ 此后用户在已映射可写 PTE 上的 store 不再触发 #PF，由 `msync`/`fsync`/`close`/`sync`/`evict` 前扫描 PTE D 位补抓；④ 扫描清 D 后必须失效对应 TLB，保证之后的新写能重新置 D |
 | **D0-2** | 沿用 `794c432e` 的 chunk 新布局 | `chunk.raw_meta`（`order[0:5]` / `state[6:11]` / `flags[12:23]` / 保留 `[24:63]`）；`kDirty/kWriteback/kLocked/kUptodate/kAccessed/kDetached` 位已定义、`kDetached` 已使用；**chunk 不再携带窗口偏移**，所有按 chunk 操作的新接口必须显式带 page_index key（字节偏移/页号），不得从 `chunk*` 反推偏移 |
 | **D0-3** | **0.2.2.5 块设备查询接口只做两个 ioctl：`BLKSSZGET`（逻辑块大小）与 `BLKGETSIZE64`（64 位字节容量）；其它块设备身份/归属/生命周期体系全部推迟到 0.2.7** | 0.2.2.5 不实现：`BLKGETSIZE`（旧 32 位/扇区接口）或其它块 ioctl、`/dev` 自动设备树/devtmpfs/udev 等价物、sysfs/uevent/设备属性面、NVMe Identify 元信息导出（NGUID/UUID/EUI64/序列号/型号/固件版本等）、GPT/MBR 分区解析与 `/dev/...pN` 分区设备、PARTUUID/Type GUID/Disk GUID/`by-*` 符号链接、热插拔/namespace 增删/容量变更事件、完整设备注册表所有权与 unregister/offline 生命周期重构。0.2.2.5 只保留测试夹具所需的静态 `bdev_register` 与最小 bdev inode 生命周期 |
+| **D0-4** | **控制器 / 导出的 gendisk / bdev 表条目用侵入式双链表组织（设计方 2026-12-17 提议）** | `NVMe_Controller` 嵌链节点挂 NVMe 活动控制器链表；`kblk::gendisk` 基类嵌链节点挂导出的 gendisk 链；`bdev_entry_t` 嵌链节点挂 bdev 表链并内嵌整盘 `kblk::block_device` 值窗口（可拷贝的 `block_device` 本身不嵌节点）。dev_t 的 minor 在注册时分配并冻结在 entry 中，不用链位置/下标/指针编码。详见 §2.1 |
 
 ### 0.2 本切片要做什么（来自 `vfs_0_2_draft.md` §11）
 
@@ -186,19 +187,21 @@
   不入 inode 身份缓存路径解析，仅作为 inode 所有者/销毁回调宿主。
 - **bdev 表 API（建议，放 `src/include/fs/bdev/` 或 `src/include/block/bdev.h`，名字随设计方）**：
   ```cpp
-  struct bdev_entry; // 内部：gendisk*、block_device window、bdev inode_t*、pin 状态
+  struct bdev_entry_t; // 内部：gendisk*、block_device whole window、bdev inode_t*、rdev/minor、链节点
   KURD_t bdev_register(kblk::gendisk* disk, const char* name,
-                       uint32_t* out_rdev);      // 0.2.2.5：NVMe 就绪后静态登记，分配 unit（枚举体系 0.2.7）
-  void   bdev_unregister(uint32_t rdev);         // 仅在设备拆除前；有引用/脏页需先失败或强刷
+                       uint32_t* out_rdev);      // 0.2.2.5：NVMe 就绪后静态登记，分配 minor（枚举体系 0.2.7）
+  void   bdev_unregister(uint32_t rdev);         // 仅测试收尾/设备拆除前；有引用/脏页需先失败或强刷
   int    bdev_lookup_inode(uint32_t rdev, inode_t** out);  // 带引用返回 bdev inode
   int    bdev_open_node(inode_t* node_inode, uint32_t flags, file_t** out);
   ```
   - **dev_t 编码（规划默认，需最终确认）**：沿用 Linux 32-bit `new_encode_dev` 风格的
     `major/minor` 拆位；首个 block major 建议固定为 Linux 常用动态块 major（如 259）或
-    统一 `BDEV_MAJOR`，minor = bdev 表序号。`st_rdev` 与 `mknod` 的 `dev` 使用同一编码，
-    节点 inode 的 `i_rdev` 存 `uint32_t`（与现有 `vfs_mknod` 签名一致）；若设计方希望
-    0.2.2.5 先不冻结 major，可把 `major/minor` 定义集中在 `bdev.h` 一个编码函数里，
-    后续换编码只改一处——但一旦暴露 `stat.st_rdev` 就必须按 ABI 兼容处理。
+    统一 `BDEV_MAJOR`。**minor 在 `bdev_register` 时单调分配并保存进 `bdev_entry_t`，
+    绝不用链表下标/遍历顺序/entry 指针编码**——侵入链的位置会变化，而一旦暴露
+    `stat.st_rdev` 就必须保持稳定。0.2.2.5 只增不回收；minor 回收/复用规则与分区
+    minor 规划留 0.2.7。`st_rdev` 与 `mknod` 的 `dev` 使用同一编码，节点 inode 的
+    `i_rdev` 存 `uint32_t`（与现有 `vfs_mknod` 签名一致）；`mknod`/节点 `i_rdev`/
+    `fstat.st_rdev` 三者必须一致。
   - **发现/注册时序（0.2.2.5 最小口径）**：不做通用设备发现/udev 等价物；NVMe 的
     gendisk 在控制器 ready 后创建，在 `NVMe_init_and_shutdown.cpp` 的 gendisk 初始化
     完成点静态调用 `bdev_register` 即可。完整设备注册表、枚举、热插拔和 namespace
@@ -207,6 +210,61 @@
     创建/首次打开时对底层 gendisk 控制器调用 `try_pin_fs()`，销毁/测试收尾时
     `unpin_fs()`；注册时保存最小 pin/unpin 回调即可，不设计通用设备所有权模型。
     完整 unregister/offline/热插拔生命周期**推迟到 0.2.7**（D0-3）。
+
+#### 2.1.1 侵入式双链表组织（D0-4，2026-12-17 设计方提议收口）
+
+目的：不用固定数组/可搬家容器承载“活着的控制器 → 导出的 gendisk → bdev 表条目”，
+避免注册表扩容/搬移导致 `gendisk*`/`block_device*`/`name_` 指针失效；同时为 0.2.7 的
+设备发现/生命周期预留遍历骨架。统一复用 `Ktemplats::ListIntrusive<T, Hooks>`
+（节点嵌在元素内、零分配、`linked` 哨兵判成员、`{}` 值初始化即未入链）。
+
+1. **`NVMe_Controller` 侵入链**
+   - `NVMe_Controller` 内嵌 `Ktemplats::ListIntrusiveNode ctrl_link{};`；NVMe 侧提供
+     全局 `ListIntrusive<NVMe_Controller, CtrlListHooks> live_ctrls`，Hooks 用
+     `offsetof` 回投到 `NVMe_Controller`。
+   - 控制器构造/`device_init` 进入可用状态后 link；offline/shutdown 销毁前先 erase。
+     节点必须在构造/值初始化时清零（`linked=false`）；已入链对象禁止拷贝/搬移。
+   - 现有 `node_array` **保留**为 PCIe 扫描/唯一索引的探测数组（`my_index` 命名仍用它），
+     不作为 bdev 枚举接口；0.2.7 再评估是否把发现期结构也收敛到链上。
+   - 锁：`live_ctrls` 表头由 NVMe 控制器注册表锁保护（规划为叶自旋锁、irq-save；
+     实现 S4 时如新增锁类型/锁序必须同步 `Docs/LockDiscipline.md`）。遍历/摘链只做
+     短临界区，**不得持该锁发 I/O、等待、分配或回调 bdev/VFS**。
+
+2. **`kblk::gendisk` 导出链**
+   - 在 `kblk::gendisk` 基类增加侵入节点（规划名 `disk_link{}`，由块层/注册表通过
+     Hooks 访问）；所有驱动派生类（`NVMe_gendisk`、`fake_gendisk`）自动带节点。
+   - `NVMe_gendisk[]` 每个 namespace 元素独立 link；链接发生在 `bdev_register` 成功时。
+     offline/shutdown 在 `delete[] gendisks` **之前**必须逐个 unlink，否则链表悬垂；
+     数组元素本身不搬移，节点地址稳定。0.2.2.5 只做静态登记/测试收尾，完整热生命周期
+     仍推迟 0.2.7。
+   - 该链用于“已导出块设备”枚举与 0.2.7 发现面，不代替 VFS bdev 表（VFS 表还要挂
+     bdev inode 和 `rdev`）。
+
+3. **`block_device` 与 `bdev_entry_t` 侵入链（重要边界）**
+   - `kblk::block_device` 是**可拷贝值窗口**（`whole()` / `open_window()` 返回值语义，
+     调用方也可以放栈上），**不直接嵌侵入节点**：复制一个已入链的窗口会把
+     `prev/next/linked` 一起复制，链表立即损坏。保持它纯值、可拷贝。
+   - 在 VFS bdev 层定义 `bdev_entry_t`，由 entry 自己嵌链节点并**内嵌整盘窗口**：
+     ```cpp
+     struct bdev_entry_t {
+         Ktemplats::ListIntrusiveNode all_link{}; // 全局导出的 bdev 链
+         // 0.2.7 可再加 by_rdev_link{} 等第二链节点，实现哈希桶
+         uint32_t rdev = 0;        // 注册时按 major/minor 编码后冻结，不随链位置变
+         uint32_t minor = 0;       // dev_t 分配单元
+         kblk::gendisk* disk = nullptr;
+         kblk::block_device whole{}; // 整盘窗口；地址稳定（entry 不搬移）
+         inode_t* bdev_inode = nullptr; // 共享 bdev inode（由表持引用）
+         // pin/unpin 回调、状态位等最小字段
+     };
+     ```
+     `bdev_entry_t` 在注册时分配后地址固定（堆或静态池，不放进会 realloc 的数组/vector），
+     `whole` 的 `name_` 指向稳定存储；`bdev` 表链接目标是 `bdev_entry_t`，不是
+     `block_device` 值本身。
+   - 未来分区 bdev（0.2.7）也各自建独立 `bdev_entry_t`（不同 `rdev`、不同 `whole`
+     窗口），挂同一套链；不需要改动 `block_device` 值类型。
+   - 表头 `ListIntrusive<bdev_entry_t, BdevListHooks> bdev_list` + 锁；0.2.2.5 表项很少
+     （单机几个 namespace），`bdev_lookup_inode(rdev)` 在锁内线性扫描即可；0.2.7 再给
+     entry 加第二侵入节点挂 dev_t 哈希桶，ABI 不变。
 
 > `CONTENT_BLOCK` 枚举已存在（`ummu/host.h`）；内容页宿主类型仍用 `inode_t`
 > （`inode_t.host` 在偏移 0），`host.klass` 例外地设为 `CONTENT_BLOCK`，不新建第二套
@@ -730,9 +788,9 @@ KURD_t (*evict)(content_host_t* h, uint64_t off, chunk* c);
 |---|---|---|---|
 | **S0 契约收口** | 本规划评审；确认 §8 待拍板项；更新 `content_tree_draft.md`/`LockDiscipline.md` 的接口漂移记录（不改历史草案正文） | 文档 + 拍板记录 | 设计方审阅 |
 | **S1 状态位与宿主接口**（**部分完成 2026-12-17**：scan API + `note_writable_map` 公共出口已落地，见 §1.3；余项待做） | 消费 `kDirty/kWriteback/kLocked/kUptodate/kAccessed` 约定；`content_host_ops` 追加 `sync(h,off,c)` / `evict(h,off,c)` / `note_writable_map(h,off,c,pages)`（末尾追加保持旧初始化）；通用 inode host 慢路径支持 `readpage_paddr`、置 `kUptodate`；`AddressSpace::scan_clear_pte_dirty`（AS 锁内清 D + 锁外 TLB 失效）；UMMU helper `mark_dirty_from_ptes` 与回写驱动 helper；宿主单测（B-H04/H05/H06/H11 的接口层） | `host.h`、`vfs_types.h`、`AddresSpace.h/.cpp`、`ummu` helper、`inode_host.cpp`、`tests` | 必须有可编译宿主测试；改锁序同步 `LockDiscipline.md`；scan 真实页表路径需后续内核/TCG 验证 |
-| **S2 bdev 核心** | 全局 bdev 表（注册/查找/dev_t/pin-unpin）；`bdev_inode_t`（`inode_t` + `CONTENT_BLOCK` + bdev 私有 I/O 字段）+ 伪 sb 生命周期；`bdev_host_ops`（load_or_found / sync / evict / range_ok / release）；`readpage_paddr` → kblk read；`read/write` 页缓存路径（部分页 RMW、边界、LBS 校验）；`ffsync` 回写+flush；`ioctl` 回调（仅 `BLKSSZGET` + `BLKGETSIZE64`）；用 `fake_gendisk` 宿主单测 B-H01..H03/H06..H10 | `src/include/fs/bdev/*`、`src/fs/bdev/*.cpp`、CMake 新 OBJECT 库（按模块化纪律）、`src/tests/bdev_host_test.cpp` + Makefile | S1；`build_image.sh` 可编；宿主单测全绿 |
+| **S2 bdev 核心** | 全局 bdev 表（侵入链 `bdev_entry_t` 注册/查找/dev_t 注册时冻结/pin-unpin）；`gendisk` 基类侵入节点；`bdev_inode_t`（`inode_t` + `CONTENT_BLOCK` + bdev 私有 I/O 字段）+ 伪 sb 生命周期；`bdev_host_ops`（load_or_found / sync / evict / range_ok / release）；`readpage_paddr` → kblk read；`read/write` 页缓存路径（部分页 RMW、边界、LBS 校验）；`ffsync` 回写+flush；`ioctl` 回调（仅 `BLKSSZGET` + `BLKGETSIZE64`）；用 `fake_gendisk` 宿主单测 B-H01..H03/H06..H10 | `src/include/fs/bdev/*`、`src/fs/bdev/*.cpp`、CMake 新 OBJECT 库（按模块化纪律）、`src/tests/bdev_host_test.cpp` + Makefile | S1；`build_image.sh` 可编；宿主单测全绿 |
 | **S3 VFS/syscall 接线** | `vfs_mknod` 节点接线（不改 tmpfs 形状）+ `do_mknod(133)`；`vfs_open` 解析 `S_IFBLK` 到 bdev inode；`vfs_read/vfs_write` 扩 `S_IFBLK` 取 `i_rwsem`；`fill_stat` LBS/size；`vfs_ioctl` + `do_ioctl(16)`（仅 `BLKSSZGET` + `BLKGETSIZE64`）；`usys_mmap::check_file` 放 `S_IFBLK` + `USER_MAP_NORESERVE`；`mprotect` bdev writable 标脏；`do_msync(26)` + `vfs` 区间回写；`f_op->release` close 接线；ABI 头/文档更新 | `vfs_types.h`、`open.cpp`、`file.h`、`fd_table.cpp`、`syscall.cpp`、`usercall_abi.h`、`mmap_validate.h`、文档 | S2；宿主 VFS/bdev 单测；ABI layout 测试；TCG 基础 open/read/mmap/ioctl/msync smoke |
-| **S4 NVMe 注册与节点夹具** | NVMe namespace ready 后静态 `bdev_register`（gendisk + 最小 pin/unpin 回调）；测试用 mknod 节点创建入口/脚本；bdev 观测计数（可选最小：readpage/sync 次数，宿主测试/kshell）；NVMe offline pin 防呆验证；**不做**通用设备发现/元信息/分区/热插拔（0.2.7） | NVMe init 接线、bdev 表 glue、kshell/tmpfs_test 测试命令或脚本 | S3；TCG/KVM 能用真实盘读页/写回；无 PANIC |
+| **S4 NVMe 注册与节点夹具** | `NVMe_Controller` 侵入链节点与活动控制器链表（保留 `node_array` 探测数组）；NVMe namespace ready 后静态 `bdev_register`（gendisk 入链 + 最小 pin/unpin 回调）；测试用 mknod 节点创建入口/脚本；bdev 观测计数（可选最小：readpage/sync 次数，宿主测试/kshell）；NVMe offline pin 防呆验证；**不做**通用设备发现/元信息/分区/热插拔（0.2.7） | NVMe init 接线、bdev 表 glue、kshell/tmpfs_test 测试命令或脚本 | S3；TCG/KVM 能用真实盘读页/写回；无 PANIC |
 | **S5 audit-rt 移植与验收** | audit-rt 容器/printf/syscall shim；`audit_image.cpp` 改 `MAP_SHARED|PROT_READ` + `ioctl`/`st_blksize`；`audit` guest app 构建打包；SCRIPT `bdev_audit_smoke`；good/mutated 镜像比对；触页懒加载观测；mmap 写→msync→重读一致专项；全回归 + FPU 检查 | guest audit app、SCRIPT、real_mechain_test 侧机器配置/镜像（不在 kernel 仓）、验证记录 | S3/S4；验收矩阵 §5.2 全绿；draft 记录本跳结论（不升 spec，待冷却） |
 
 ### 7.1 切片禁止事项
@@ -772,8 +830,10 @@ KURD_t (*evict)(content_host_t* h, uint64_t off, chunk* c);
 1. **dev_t 编码 / bdev 表归属（最小口径）**：0.2.2.5 是否采用「全局 bdev 表 + 共享
    bdev inode + 伪 bdevfs sb」（本规划默认）仅作为测试夹具与数据面宿主最小载体；
    `major/minor` 是否现在按 Linux 风格编码冻结；bdev 表放 `src/fs/bdev` 还是块层
-   `src/block`（建议 VFS 侧，因宿主是 inode）。**完整设备注册表/发现/命名/生命周期
-   归属推迟 0.2.7**，本跳不为它提前冻结外部 ABI。
+   `src/block`（建议 VFS 侧，因宿主是 inode）。**D0-4 已按设计方提议加入侵入链
+   布局（§2.1.1）：NVMe_Controller / gendisk / bdev_entry_t 各挂侵入链，minor
+   注册时冻结分配，block_device 保持可拷贝值窗口不嵌节点**；完整设备注册表/发现/
+   命名/生命周期归属仍推迟 0.2.7，本跳不为它提前冻结外部 ABI。
 2. **`msync` flags**：`MS_ASYNC` 是否接受为同步完成（默认），`MS_INVALIDATE` 是否在
    本跳做干净页丢弃还是 no-op；`msync` 是否取 `i_rwsem` 写独占（默认写独占）。
 3. **`close` 回写接入点**：`file_ops::release`（默认，最后引用归零时调用）是否符合
