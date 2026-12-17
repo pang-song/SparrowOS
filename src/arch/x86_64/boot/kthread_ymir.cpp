@@ -25,6 +25,9 @@
 #include "Scheduler/sleep_sync_selftest.h"                   // TEST_SYNC 合成回归
 #include "arch/x86_64/mem_init.h"                            // logical_processor_count（panic 探针选核）
 #include "memory/kemalloc/sweeper.h"                          // kemalloc sweeper（M2b）
+#ifdef KERNEL_MODE
+#  include "arch/x86_64/core_hardwares/serial_port.h"        // polling_puts（无 shell 探针）
+#endif
 
 // ── 运行模式开关 ──────────────────────────────────────────────
 // 世界选择已上收为启动期 boot_cfg.ymir，见 boot/boot_cfg.h。
@@ -86,6 +89,13 @@ static void spawn_kshell_frontend()
     } else {
         // kshell_v1 已下线：无可用 kshell_v2 前端时不再兜底旧 shell。
         // （正常路径由 boot_cfg.kshell.frontend 选 SCREEN / CI_MAGICBP。）
+        // 直写 COM1 的启动完成锚点（与 ##KSH_READY## 同路径）：
+        // kshell.frontend=0 的 TCG 取证路径不启用 shell，但正常跑完 boot 时
+        // 仍需可判定的"非挂死"终点，供 vm_launch_scripts/tcg-trace.sh 停机。
+#ifdef KERNEL_MODE
+        static constexpr char kAbsentMagic[] = "##KSH_ABSENT##\r\n";
+        polling_puts(kAbsentMagic, sizeof(kAbsentMagic) - 1);
+#endif
         pr_warn("[KSHELL-V2] no frontend available; shell disabled\n");
     }
 }
