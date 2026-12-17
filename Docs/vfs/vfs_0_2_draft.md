@@ -11,7 +11,6 @@
 > 上位文档：`uabi_versioning_draft.md`（0.2 = VFS / RavenFS 2.0 世代）。
 > 关联：
 > - `Docs/SparrowOS_user_call/uabi_versioning_draft.md`（世代表与 ABI 面）
-> - `Docs/PageCache/2026-09-03_页缓存粒度调研与双桶架构构想.md`（页缓存粒度与元数据形态）
 > - `Docs/MemoryManagement/2026-12-04_对象化页面回收_draft.md`（对象化回收 / rmap / swap 反查）
 > - `Docs/MemoryManagement/LRU_SWAP设计演进记录.md`（旧 swap 草案，历史保留）
 > - `Docs/MemoryManagement/content_tree_draft.md`（页元数据唯一真值；ops 钩子见本仓 `ummu/host.h`）
@@ -339,7 +338,7 @@ free → allocated → (resident) → dirty → writeback → clean
 ### 5.4 粒度
 
 - 索引/脏跟踪以 **4K** 为最小叶子；
-- 抓取/回写/驱逐可用 **32K 对象单元**聚合（双桶），减少 NVMe 命令数（PageCache 实测：
+- 抓取/回写/驱逐可用 **32K 对象单元**聚合（双桶），减少 NVMe 命令数（先前实测：
   QD1 固定成本 ~60µs，数据边际 ~0.198µs/KiB，「少发命令」是主要收益）；
 - 双桶转换用「驱逐 + 缩边」，不搬数据；
 - **v1 必须埋 live 率指标**，否则无法判断 32K 桶是否值得。
@@ -913,7 +912,6 @@ RavenFS 元数据、中断/panic 路径使用的页、`mlock` 页（若实现）
 ## 15. 参考
 
 - `Docs/SparrowOS_user_call/uabi_versioning_draft.md`
-- `Docs/PageCache/2026-09-03_页缓存粒度调研与双桶架构构想.md`
 - `Docs/MemoryManagement/2026-12-04_对象化页面回收_draft.md`
 - `Docs/MemoryManagement/content_tree_draft.md`（页元数据真值；回收候选链 / kswapd 口径）
 - `Docs/MemoryManagement/swap_design_draft.md`（swap 机制独立草案：chunk 内槽编码 / 状态机 / 无反查表）
