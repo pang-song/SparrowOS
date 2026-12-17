@@ -205,7 +205,7 @@ static volatile u64 g_common;
     user_exit_group(5);
 }
 
-/* ── 配置解析（复用 blob_praser；与 mmap_mt 同一实现源） ────────── */
+/* ── 配置解析（复用 userland/0.1 自有副本 blob_praser，与 mmap_mt 同源） ── */
 enum cfg_rc_t { CFG_OK = 0, CFG_MISSING = 1, CFG_BAD = 2 };
 
 static cfg_rc_t parse_u64_dec(const char* s, uint32_t n, u64* out)

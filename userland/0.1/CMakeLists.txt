@@ -269,10 +269,16 @@ ul01_app(ummap_s4_exit apps/ummap_s4_exit/main.cpp)
 
 # 2026-12-15：单进程多线程 file-backed mmap + 跨核 TLB shootdown 验收
 # （Docs/SparrowOS_user_call/mmap_mt_smp_tlb_shootdown_test_draft.md）。
-#   mmap_mt —— 直接复用内核同一份 src/utils/boot_blob_praser.cpp 编译进用户态
-#   （不复制解析逻辑），经 VFS 读 /tests/mmap_mt.cfg.blob 取测试参数。
+#   mmap_mt —— 经 VFS 读 /tests/mmap_mt.cfg.blob 取测试参数。
+#
+# 2026-12-17：boot_blob_praser 及 boot_cfg_blob/text_cfg 头在 userland/0.1
+# 下建自有副本（include/abi/boot_cfg_blob.h、include/boot_blob_praser.hpp、
+# include/util/text_cfg.h、runtime/boot_blob_praser.cpp），不再直接编译内核
+# src/ 源；userland/0.1/include 在 include 搜索顺序中位于 src/include 之前，
+# 头解析到 0.1 副本。副本内容应与内核源保持字节一致：内核修改解析器/格式时
+# 必须同步这三份头与 .cpp（diff -q 校验）。
 add_library(ul_${GEN_TAG}_boot_blob_praser OBJECT
-    ${SPARROW_REPO_ROOT}/src/utils/boot_blob_praser.cpp)
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/boot_blob_praser.cpp)
 target_link_libraries(ul_${GEN_TAG}_boot_blob_praser PRIVATE ul_${GEN_TAG}_flags)
 
 add_executable(ul_${GEN_TAG}_mmap_mt
@@ -307,7 +313,7 @@ target_link_libraries(ul_${GEN_TAG}_ummap_mt_munmap_kill PRIVATE ul_${GEN_TAG}_g
 
 # 2026-12-15：mmap CoW（BORROWED/写时复制/失效/延迟退休）+ ELF PT_LOAD
 # private_file 只读预映射改革压测（单进程 6 worker，panic hunt 主程序）。
-# 复用同一份 boot_blob_praser 与 configs/mmap_cow_mt.cfg 管线。
+# 复用 userland/0.1 自有的 boot_blob_praser 副本与 configs/mmap_cow_mt.cfg 管线。
 add_executable(ul_${GEN_TAG}_mmap_cow_mt
     apps/mmap_cow_mt/main.cpp
     $<TARGET_OBJECTS:ul_${GEN_TAG}_runtime>
