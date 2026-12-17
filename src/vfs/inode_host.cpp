@@ -327,8 +327,11 @@ KURD_t vfs_inode_premap_resident(AddressSpace* as, ummu_interval_t* iv,
                                  content_host_t* host, uint64_t host_off,
                                  uint64_t bytes, uint64_t vend, pgaccess prot)
 {
+    /* S5：MAP_SHARED 提前映射同路径适用于 CONTENT_BLOCK（bdev 页缓存与
+     * inode 页缓存共用 inode_t/host，只是 ops/klass 不同）。 */
     if (as == nullptr || iv == nullptr || host == nullptr ||
-        host->klass != CONTENT_INODE || bytes == 0 ||
+        (host->klass != CONTENT_INODE && host->klass != CONTENT_BLOCK) ||
+        bytes == 0 ||
         (host_off & kPageMask) != 0 || (bytes & kPageMask) != 0 ||
         (vend & kPageMask) != 0) {
         return ummu_fetch_page_error(UMMU_FETCH_INVALID_PARAM);

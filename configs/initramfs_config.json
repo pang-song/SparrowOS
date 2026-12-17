@@ -661,6 +661,51 @@
     {
       "dest_path": "/scripts/ubdev_node_smoke.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/ubdev_node_smoke.txt"
+    },
+    {
+      "dest_path": "/tests/audit.cfg.blob",
+      "src": "${PROJECT_ROOT}/var/audit.cfg.blob"
+    },
+    {
+      "dest_path": "/tests/audit",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/audit",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ubdev_rw_smoke",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ubdev_rw_smoke",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ubdev_nosync_writer",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ubdev_nosync_writer",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ubdev_nosync_reader",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ubdev_nosync_reader",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ubdev_eof_kill",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ubdev_eof_kill",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/bdev_audit_smoke.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/bdev_audit_smoke.txt"
+    },
+    {
+      "dest_path": "/scripts/bdev_rw_smoke.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/bdev_rw_smoke.txt"
+    },
+    {
+      "dest_path": "/scripts/bdev_nosync_observe.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/bdev_nosync_observe.txt"
+    },
+    {
+      "dest_path": "/scripts/bdev_eof_kill.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/bdev_eof_kill.txt"
     }
   ]
 }

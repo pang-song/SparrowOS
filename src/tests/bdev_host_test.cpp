@@ -23,6 +23,7 @@
 #include "kblk_fake_disk.h"
 
 #include "ummu/ummu.h"
+#include "ummu/ensure.h"
 #include "ummu/chunk.h"
 #include "memory/FreePagesAllocator.h"
 #include "memory/main_phyaddr_access_window.h"
@@ -251,6 +252,16 @@ void test_bh01_register_lookup_lifecycle()
     inode_t* ino1 = nullptr;
     inode_t* ino2 = nullptr;
     check_i64(bdev_lookup_inode(rdev, &ino1), 0, "BH01: lookup 1");
+    /* S5 回归：bdev 共享 inode host.refcount 初始 0，MAP_SHARED binding 走
+     * host_ref 0→1 必须被接受（ummu.cpp host_ref 对 CONTENT_BLOCK 同 INODE）。 */
+    {
+        KURD_t hk{};
+        check(!error_kurd(ummu_host_get(&ino1->host, hk)),
+              "BH01: bdev host_ref 0->1 accepted for MAP_SHARED");
+        KURD_t pk{};
+        check(!error_kurd(ummu_host_put(&ino1->host, pk)),
+              "BH01: bdev host_put 1->0 ok");
+    }
     check_i64(bdev_lookup_inode(rdev, &ino2), 0, "BH01: lookup 2");
     check(ino1 != nullptr && ino1 == ino2,
           "BH01: same device returns same bdev inode");

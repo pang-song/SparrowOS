@@ -1,0 +1,18 @@
+# bdev_nosync_observe.txt —— 0.2.2.5 S5 无 msync 不回写 + 跨进程页缓存观测
+#
+# 三阶段（同一隔离测试盘 /dev/nvme1n1，bdev.test.device）：
+#   1. bdevstat reset；
+#   2. ubdev_nosync_writer：open→mmap shared RW→close(fd)（页未触、干净）→
+#      关 fd 后直接写映射地址（脏页留缓存）→ exit；无任何 bdev fd 触发 release，
+#      故脚本随后 bdevstat 必须看到 dirty_chunks>=1 且 writeback_attempts=0
+#      （证明未 msync 不回写、盘未同步）；
+#   3. ubdev_nosync_reader：另一进程 open O_RDONLY→pread 同页命中缓存读回新值
+#      （UBDEV_NOSYNC_CACHE_HIT_OK）→ close/exit release 回写；随后 bdevstat
+#      应见 dirty_chunks=0 且 writeback_attempts>0。
+# 判绿：UBDEV_NOSYNC_WRITER_DIRTY、UBDEV_NOSYNC_CACHE_HIT_OK、两次 uexec exit=0、
+#       SCRIPT_DONE status=OK failed=0，无 PANIC/USER-FAULT。
+bdevstat reset
+uexec /tests/ubdev_nosync_writer 1000000
+bdevstat
+uexec /tests/ubdev_nosync_reader 1000000
+bdevstat

@@ -19,6 +19,8 @@
 #                                 [--nic none|e1000e] [--smp N]
 #                                 [--timeout SEC] [--work DIR] [--tag NAME]
 #   --smp N          guest CPU 数（默认 4；正整数）
+#   --test-disk FILE 额外挂载一块可丢弃测试盘（raw 模板；经 qcow2 overlay，模板只读）
+#   --test-disk-lbs N 测试盘逻辑块大小（512|4096，默认 4096；NVMe logical_block_size）
 #   QEMU_BIN=/path/to/qemu-system-x86_64      # 默认 PATH 里的 stock 构建
 #   INITRAMFS=/path/to/initramfs.img          # 默认本树 out/human/initramfs.img
 #
@@ -45,6 +47,10 @@ SMP="${SMP:-4}"
 # 空 = 不挂（默认，保持冒烟脚本的「任何机器都跑得起来」）。挂载走 qcow2 overlay，
 # raw 模板不被 guest 直写（与 run-ci.sh 同一隔离纪律）。
 LOG_DEV="${RFS_KERNEL_NS:-}"
+# 可选：附加一块隔离测试盘（如 RavenFS audit 镜像 / bdev_rw_smoke 空盘）。
+# raw 模板只读，QEMU 用 qcow2 overlay 承载写；不写死任何机器路径。
+TEST_DISK="${TEST_DISK:-}"
+TEST_DISK_LBS="${TEST_DISK_LBS:-4096}"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -60,6 +66,8 @@ while [ $# -gt 0 ]; do
         --nic)       NIC="${2:?}";       shift;;
         --smp)       SMP="${2:?}";       shift;;
         --log-dev)   LOG_DEV="${2:?}";   shift;;
+        --test-disk) TEST_DISK="${2:?}"; shift;;
+        --test-disk-lbs) TEST_DISK_LBS="${2:?}"; shift;;
         -h|--help)   awk 'NR==1{next} /^set /{exit} {print}' "$0"; exit 0;;
         *) echo "未知参数: $1" >&2; exit 2;;
     esac
@@ -69,6 +77,7 @@ done
 case "$MODE" in tcg|kvm) :;; *) echo "--mode 只认 tcg / kvm" >&2; exit 2;; esac
 case "$SMP" in ''|*[!0-9]*) echo "--smp 必须是正整数: $SMP" >&2; exit 2;; esac
 [ "$SMP" -ge 1 ] || { echo "--smp 必须是正整数: $SMP" >&2; exit 2; }
+case "$TEST_DISK_LBS" in 512|4096) :;; *) echo "--test-disk-lbs 只认 512 / 4096: $TEST_DISK_LBS" >&2; exit 2;; esac
 
 for f in "$INITRAMFS" "${VM_RESOURCES}/OVMF.fd" "${VM_RESOURCES}/efi_partion.img" \
          "$MT/mcopy" "$MT/mmd"; do
@@ -77,6 +86,9 @@ done
 command -v "$QEMU_BIN" >/dev/null 2>&1 || { echo "找不到 QEMU: $QEMU_BIN" >&2; exit 2; }
 if [ -n "$LOG_DEV" ] && [ ! -f "$LOG_DEV" ]; then
     echo "缺日志卷：$LOG_DEV（生成: $BASE/mk-rfs-kernel-ns.sh）" >&2; exit 2
+fi
+if [ -n "$TEST_DISK" ] && [ ! -f "$TEST_DISK" ]; then
+    echo "缺测试盘：$TEST_DISK" >&2; exit 2
 fi
 
 mkdir -p "$WORK"
@@ -104,7 +116,7 @@ cp "${VM_RESOURCES}/efi_partion.img" "$WORK/efi.script.img" || {
 "$MT/mcopy" -i "$WORK/efi.script.img@@$ESP_OFF" -o \
     "$INIT_ELF" ::/init.elf >/dev/null || exit 2
 
-# ── 2b) 可选：日志卷 qcow2 overlay（raw 模板只读）──
+# ── 2b) 可选：日志卷 / 测试盘 qcow2 overlay（raw 模板只读）──
 LOG_ARGS=()
 if [ -n "$LOG_DEV" ]; then
     command -v qemu-img >/dev/null 2>&1 || { echo "找不到 qemu-img" >&2; exit 2; }
@@ -112,6 +124,14 @@ if [ -n "$LOG_DEV" ]; then
     qemu-img create -f qcow2 -b "$LOG_DEV" -F raw "$WORK/rfs-kernel.script.qcow2" >/dev/null || exit 2
     LOG_ARGS=(-drive file="$WORK/rfs-kernel.script.qcow2",format=qcow2,if=none,id=rfs_kernel_disk
               -device nvme,serial=0xdead0005,drive=rfs_kernel_disk,logical_block_size=4096,physical_block_size=4096)
+fi
+TEST_ARGS=()
+if [ -n "$TEST_DISK" ]; then
+    command -v qemu-img >/dev/null 2>&1 || { echo "找不到 qemu-img" >&2; exit 2; }
+    rm -f "$WORK/${TAG}.testdisk.qcow2"
+    qemu-img create -f qcow2 -b "$TEST_DISK" -F raw "$WORK/${TAG}.testdisk.qcow2" >/dev/null || exit 2
+    TEST_ARGS=(-drive file="$WORK/${TAG}.testdisk.qcow2",format=qcow2,if=none,id=test_disk
+               -device nvme,serial=0xdead0006,drive=test_disk,logical_block_size="$TEST_DISK_LBS",physical_block_size="$TEST_DISK_LBS")
 fi
 
 # ── 3) 起 stock QEMU ──
@@ -137,6 +157,7 @@ esac
     -drive file="$WORK/efi.script.img",format=raw,if=none,id=efi_disk \
     -device nvme,serial=beefdead,drive=efi_disk \
     "${LOG_ARGS[@]}" \
+    "${TEST_ARGS[@]}" \
     -m 4096 "${ACCEL[@]}" "${CPU[@]}" \
     -serial "file:$SER" -display none -monitor none \
     >"$WORK/${TAG}.qemu.log" 2>&1 </dev/null &

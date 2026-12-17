@@ -368,3 +368,73 @@ ul01_app(usync_selftest apps/usync_selftest/main.cpp)
 ul01_app(ubdev_vfs_smoke apps/ubdev_vfs_smoke/main.cpp)
 # 2026-12-17 S4：NVMe /dev 节点 + bdevstat 冒烟（依赖 bdev_create_dev_nodes）。
 ul01_app(ubdev_node_smoke apps/ubdev_node_smoke/main.cpp)
+
+# 2026-12-17 S5：guest audit app（RavenFS v2.0 独立只读校验器移植）
+#   · 复用 0.1 runtime 轮子（printf/string/TLS/errno）、自有 boot_blob_praser 副本；
+#   · 容器/堆/XXH64 自持（apps/audit/include/audit_lib.h + src/audit_lib.cpp），
+#     不链 libc/libc++/STL；盘面契约头复制在 apps/audit/deps/（来源 ../ravenfs/include，
+#     字节一致）；
+#   · 配置由 /tests/audit.cfg.blob 的 audit.device key 指定；--trace 硬禁用；
+#   · POST_BUILD 跑严格 ELF ABI 检查 + 无 libc/STL 符号与头文件检查。
+set(AUDIT_APP_DIR ${CMAKE_CURRENT_SOURCE_DIR}/apps/audit)
+add_executable(ul_${GEN_TAG}_audit
+    ${AUDIT_APP_DIR}/src/audit_main.cpp
+    ${AUDIT_APP_DIR}/src/audit_lib.cpp
+    ${AUDIT_APP_DIR}/src/audit_types.cpp
+    ${AUDIT_APP_DIR}/src/audit_image.cpp
+    ${AUDIT_APP_DIR}/src/audit_report.cpp
+    ${AUDIT_APP_DIR}/src/audit_inode_plane.cpp
+    ${AUDIT_APP_DIR}/src/audit_dfs.cpp
+    ${AUDIT_APP_DIR}/src/audit_entry.cpp
+    $<TARGET_OBJECTS:ul_${GEN_TAG}_runtime>
+    $<TARGET_OBJECTS:ul_${GEN_TAG}_boot_blob_praser>)
+target_include_directories(ul_${GEN_TAG}_audit PRIVATE
+    ${AUDIT_APP_DIR}/include
+    ${AUDIT_APP_DIR}/deps)
+target_link_libraries(ul_${GEN_TAG}_audit PRIVATE ul_${GEN_TAG}_flags gcc)
+target_link_options(ul_${GEN_TAG}_audit PRIVATE
+    -nostdlib -static -no-pie
+    -Wl,--build-id=none
+    -Wl,-z,max-page-size=0x1000
+    -Wl,-z,noseparate-code
+    -T${UL_LINK_DIR}/user_std.ld)
+set_target_properties(ul_${GEN_TAG}_audit PROPERTIES
+    OUTPUT_NAME audit
+    RUNTIME_OUTPUT_DIRECTORY ${UL_OUT_DIR}
+    LINK_DEPENDS ${UL_LINK_DIR}/user_std.ld)
+add_custom_command(TARGET ul_${GEN_TAG}_audit POST_BUILD
+    COMMAND ${SPARROW_REPO_ROOT}/userland/tools/check_elf.sh
+            $<TARGET_FILE:ul_${GEN_TAG}_audit>
+    COMMAND ${AUDIT_APP_DIR}/check_no_libc.sh
+            $<TARGET_FILE:ul_${GEN_TAG}_audit>
+    COMMENT "strict ELF ABI + no-libc check: audit")
+
+# 2026-12-17 S5：真实块设备读写 / PTE D / 无 msync 观测 / 越容量 kill app。
+# 均通过 /tests/audit.cfg.blob 读设备路径（键 bdev.test.device），因此链接自有
+# boot_blob_praser 对象副本。
+function(ul01_app_blob name src)
+    set(_tgt ul_${GEN_TAG}_${name})
+    add_executable(${_tgt} ${src}
+        $<TARGET_OBJECTS:ul_${GEN_TAG}_runtime>
+        $<TARGET_OBJECTS:ul_${GEN_TAG}_boot_blob_praser>)
+    target_link_libraries(${_tgt} PRIVATE ul_${GEN_TAG}_flags gcc)
+    target_link_options(${_tgt} PRIVATE
+        -nostdlib -static -no-pie
+        -Wl,--build-id=none
+        -Wl,-z,max-page-size=0x1000
+        -Wl,-z,noseparate-code
+        -T${UL_LINK_DIR}/user_std.ld)
+    set_target_properties(${_tgt} PROPERTIES
+        OUTPUT_NAME ${name}
+        RUNTIME_OUTPUT_DIRECTORY ${UL_OUT_DIR}
+        LINK_DEPENDS ${UL_LINK_DIR}/user_std.ld)
+    add_custom_command(TARGET ${_tgt} POST_BUILD
+        COMMAND ${SPARROW_REPO_ROOT}/userland/tools/check_elf.sh
+                $<TARGET_FILE:${_tgt}>
+        COMMENT "strict ELF ABI check: ${name}")
+endfunction()
+
+ul01_app_blob(ubdev_rw_smoke apps/bdev_rw_smoke/main.cpp)
+ul01_app_blob(ubdev_nosync_writer apps/ubdev_nosync_writer/main.cpp)
+ul01_app_blob(ubdev_nosync_reader apps/ubdev_nosync_reader/main.cpp)
+ul01_app_blob(ubdev_eof_kill apps/ubdev_eof_kill/main.cpp)

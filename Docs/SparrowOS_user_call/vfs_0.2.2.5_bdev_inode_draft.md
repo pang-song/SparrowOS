@@ -817,7 +817,7 @@ KURD_t (*evict)(content_host_t* h, uint64_t off, chunk* c);
 | **S2 bdev 核心** | 全局 bdev 表（侵入链 `bdev_entry_t` 注册/查找/dev_t 注册时冻结/pin-unpin）；`gendisk` 基类侵入节点；`bdev_inode_t`（`inode_t` + `CONTENT_BLOCK` + bdev 私有 I/O 字段）+ 伪 sb 生命周期；`bdev_host_ops`（load_or_found / sync / evict / range_ok / release）；`readpage_paddr` → kblk read；`read/write` 页缓存路径（部分页 RMW、边界、LBS 校验）；`ffsync` 回写+flush；`ioctl` 回调（仅 `BLKSSZGET` + `BLKGETSIZE64`）；最小只读 bdev 观测计数器（B-H12）；用 `fake_gendisk` 宿主单测 B-H01..H03/H06..H10/H12 | `src/include/fs/bdev/*`、`src/fs/bdev/*.cpp`、CMake 新 OBJECT 库（按模块化纪律）、`src/tests/bdev_host_test.cpp` + Makefile | S1；`build_image.sh` 可编；宿主单测全绿 |
 | **S3 VFS/syscall 接线** | `vfs_mknod` 节点接线（不改 tmpfs 形状）+ `do_mknod(133)`；`vfs_open` 解析 `S_IFBLK` 到 bdev inode；`vfs_read/vfs_write` 扩 `S_IFBLK` 取 `i_rwsem`；`fill_stat` LBS/size；`vfs_ioctl` + `do_ioctl(16)`（仅 `BLKSSZGET` + `BLKGETSIZE64`）；`usys_mmap::check_file` 放 `S_IFBLK` + `USER_MAP_NORESERVE`；`mprotect` bdev writable 标脏；`do_msync(26)` + `vfs` 区间回写；`f_op->release` close 接线；ABI 头/文档更新 | `vfs_types.h`、`open.cpp`、`file.h`、`fd_table.cpp`、`syscall.cpp`、`usercall_abi.h`、`mmap_validate.h`、文档 | S2；宿主 VFS/bdev 单测；ABI layout 测试；TCG 基础 open/read/mmap/ioctl/msync smoke |
 | **S4 NVMe 注册与 `/dev` 节点夹具** | `NVMe_Controller` 侵入链节点与活动控制器链表（保留 `node_array` 探测数组）；NVMe namespace ready 后静态 `bdev_register`（gendisk 入链 + 最小 pin/unpin 回调）；`kthread_ymir` 新增 `bdev_create_dev_nodes()`：对所有 NVMe NS 及 GPT 分区分派 rdev、通过 VFS 创建 `/dev/nvmexny` 与 `/dev/nvmexnypz` 块设备节点；bdev 观测计数器（必做：readpage/cache hit/writeback/dirty 等）及对应 kshell 观测命令（规划名 `bdevstat`）；NVMe offline pin 防呆验证；**不做**通用设备发现/元信息导出/GPT GUID 导出/热插拔/分区重扫（0.2.7） | NVMe init 接线、bdev 表 glue、`src/arch/x86_64/boot/kthread_ymir.cpp`、VFS `/dev` 节点创建、kshell 观测命令 | S3；TCG/KVM 能用真实盘读页/写回；无 PANIC；计数器可在 kshell 读取 |
-| **S5 audit 移植与验收** | 复用 master 已合并的 0.1 runtime 轮子（printf/字符串/TLS/线程同步/自有 `boot_blob_praser`），不另造 audit-rt；`audit_image.cpp` 改 `MAP_SHARED|PROT_READ` + `ioctl`/`st_blksize`，输出全走 printf；配置 blob 指定打开的设备路径；`audit` guest app 构建打包；SCRIPT `bdev_audit_smoke`；good/mutated 镜像比对；触页懒加载观测；mmap 写→msync→重读一致专项；全回归 + FPU 检查 | guest audit app、SCRIPT、real_mechain_test 侧机器配置/镜像（不在 kernel 仓）、验证记录 | S3/S4；验收矩阵 §5.2 全绿；draft 记录本跳结论（不升 spec，待冷却） |
+| **S5 audit 移植与验收**（**已完成 2026-12-17**，验证见 §9；真实机矩阵待设计方放行） | 复用 master 已合并的 0.1 runtime 轮子（printf/字符串/TLS/线程同步/自有 `boot_blob_praser`），不另造 audit-rt；`audit_image.cpp` 改 `MAP_SHARED|PROT_READ` + `ioctl`/`st_blksize`，输出全走 printf；配置 blob 指定打开的设备路径；`audit` guest app 构建打包；SCRIPT `bdev_audit_smoke`；good/mutated 镜像比对；触页懒加载观测；mmap 写→msync→重读一致专项；全回归 + FPU 检查 | guest audit app、SCRIPT、real_mechain_test 侧机器配置/镜像（不在 kernel 仓）、验证记录 | S3/S4；验收矩阵 §5.2 全绿；draft 记录本跳结论（不升 spec，待冷却） |
 
 ### 7.1 切片禁止事项
 
@@ -886,3 +886,235 @@ KURD_t (*evict)(content_host_t* h, uint64_t off, chunk* c);
 
 **仍待确认**：无（0.2.2.5 范围已收口）；完整设备注册表/发现/命名/生命周期归属等留待
 0.2.7 再拍板，不阻塞 0.2.2.5 施工。
+
+---
+
+## 9. S5 验证记录（2026-12-17；draft，未升 spec）
+
+### 9.1 切片状态
+
+| 切片 | 状态 | 证据/备注 |
+|---|---|---|
+| S1 PTE D 扫描/回写 helper + writable map 钩子 | 已完成 | `run_writable_map_hook_host` 18/0；`run_s1_host_state` 221/0；S5 真实盘 PTE D 专项通过 |
+| S2 bdev 核心 | 已完成 | `run_bdev_host` 401/0（S5 追加 bdev `host_ref` 0→1 回归 2 项）；`run_bdev_nvme_fixture_host` 118/0 |
+| S3 VFS/syscall 接线 | 已完成 | `run_bdev_vfs_host` 147/0；`ubdev_vfs_smoke` TCG OK；真实盘 `ubdev_rw_smoke` TCG OK |
+| S4 NVMe `/dev` 节点与 `bdevstat` | 已完成 | `ubdev_node_smoke` TCG OK（`nvme0n1`/`nvme0n1p1`）；S5 再次回归 OK |
+| S5 audit 移植与 guest 验收 | 已完成（本地 TCG；真实机待放行） | 见 §9.2–§9.5 |
+
+### 9.2 本轮新增/修改的工程面
+
+- **guest audit app**：`userland/0.1/apps/audit/`（`src/audit_*.cpp` 由
+  `../ravenfs/audit` 逻辑同构移植；`include/audit_lib.h` + `src/audit_lib.cpp`
+  提供自有 mmap 匿名堆/`a_vector`/`a_string`/`a_hash_set`/XXH64，不链
+  libc/libc++/STL；`deps/{disk_struct_v2.0.h,magics.h,ravenfs/rc.hpp}` 为
+  ravenfs 契约头字节副本；复用 0.1 runtime + 自有 `boot_blob_praser`）。
+  `audit_image` 改为 `openat(O_RDONLY)` 块设备 + `fstat S_ISBLK` + LBS
+  `ioctl(BLKSSZGET)`（失败回退 `st_blksize`）+ 容量 `lseek(SEEK_END)`（失败回退
+  `BLKGETSIZE64`/`st_size`）+ `mmap(PROT_READ, MAP_SHARED|MAP_NORESERVE)`。
+  输出全走 0.1 `user_printf`（stdout）；`--trace`/`-v` 不提供，`AUDIT_TRACE`
+  编译期 no-op，目标 ELF 无 `[TRACE]`/`--trace` 字符串。`check_elf.sh` +
+  `check_no_libc.sh` 作为 POST_BUILD 门禁（`check_no_libc.sh` 查无 DT_NEEDED/
+  PT_INTERP/未定义符号/禁用标准头/`std::`/trace 字符串）。
+- **配置 blob 管线**：`configs/audit.cfg`（机器无关 QEMU 模板：
+  `audit.device=/dev/nvme1n1`、`bdev.test.device=/dev/nvme1n1`）；
+  `scripts/build_image.sh --audit-cfg <abs>` 生成 `var/audit.cfg.blob`；
+  `configs/initramfs_config.json` 装到 `/tests/audit.cfg.blob`、`/tests/audit`、
+  `ubdev_rw_smoke`、`ubdev_nosync_writer/reader`、`ubdev_eof_kill` 及 4 个
+  SCRIPT；`scripts/kshell/{bdev_audit_smoke,bdev_rw_smoke,bdev_nosync_observe,
+  bdev_eof_kill}.txt`（永不含 `--trace`）。正式钥匙使用说明见
+  `Docs/SparrowOS_user_call/uelf_boot_cfg_key_value_draft.md`。
+- **QEMU 测试盘挂载**：`Tools/kshell-ci/run-script.sh` 新增通用参数
+  `--test-disk FILE --test-disk-lbs 512|4096`（环境变量 `TEST_DISK`/
+  `TEST_DISK_LBS`）：raw 模板只读，经 qcow2 overlay 挂为第二块 NVMe
+  （`/dev/nvme1n1`）；不写任何机器路径/机器事实。
+- **验收脚本**：`Tools/kshell-ci/verify_bdev_audit.py` 核对
+  `##SCRIPT_DONE## status=OK failed=0`、无 PANIC/USER-FAULT、uexec reaped exit、
+  host/guest `[AUDIT]` 行逐项一致、bdevstat 只读计数器（dirty/writeback/msync/
+  fsync=0）与 `readpage_requests` 远小于设备总页数。
+- **本轮验收必需的内核 bug 修复（非 bdev 语义扩张）**：
+  1. `src/ummu/ummu.cpp::host_ref`：bdev 共享 inode（`CONTENT_BLOCK`）与
+     `CONTENT_INODE` 一样由 VFS 表持引用、`host.refcount` 初值 0；原实现只放
+     `CONTENT_INODE`，导致 bdev 首次 `MAP_SHARED` `ummu_bind` 被拒 →
+     `mmap` 返回 `-ENOMEM`。现允许 `CONTENT_BLOCK` 0→1（宿主单测回归见
+     `bdev_host_test` BH01）。
+  2. `src/vfs/inode_host.cpp::vfs_inode_premap_resident`：同路径 pre-map 允许
+     `CONTENT_BLOCK`（bdev 页缓存与 inode 页缓存共用 inode_t/host）。
+  3. `src/user/uexec.cpp::dump_std_file`：旧实现按 511 B `vfs_read` 块直接
+     `out.print`，>511 B 用户输出（audit 摘要约 1.3 KB）在半行处被切成日志记录，
+     串口在断点插入 `[NOTICE] ` 前缀并补换行，撕开 `[AUDIT]` 行；改为按完整行
+     切记录（单行 ≤511 B），不改变短输出格式。
+  无锁序/锁类型改动；无 ABI 变更。未改 bdev 数据路径/回写/ioctl 语义。
+- **测试镜像（`/tmp` 生成，不提交）**：`../ravenfs/build_v20/mkfs/mkfs.ravenfs
+  --v2.0` 生成 64 MiB good；三类变异：块位图翻位（清 FS block 0 位 →
+  `UNPROT`/`unprotected=1`）、dentry magic 损坏（根 dentry 块首字节翻转 →
+  `BTREE magic`/`btree=1`）、位图自述位损坏（清 bitmap 自述块对应位 →
+  `BM_TAIL`/`bitmap_bad=1`）。host audit 对 good exit 0 PASS，三类变异 exit 1
+  HAS_ERROR。
+
+### 9.3 TCG（stock QEMU，`run-script.sh --mode tcg`）验收证据
+
+图像构建：`scripts/build_image.sh --initramfs-config <repo>/configs/initramfs_config.json`
+（kernel.elf 重新编译；FPU vector check 0 命中；userland 全量含 audit POST_BUILD
+ABI/no-libc 门禁全绿）。
+
+1. **good 镜像**（`--test-disk good.img --test-disk-lbs 4096
+   --script /scripts/bdev_audit_smoke.txt`）：
+   - `##SCRIPT_DONE## ... status=OK lines=16 cmds=7 failed=0 unknown=0 parse_err=0`；
+   - `[uexec] reaped tid=11 exit=0`，`termination kind=exited status=0`，无
+     PANIC/USER-FAULT；
+   - host audit（`../ravenfs/build_v20/audit/audit good.img`，默认无 trace）与
+     guest 串口 `[AUDIT]` 16 行**逐项一致**（仅路径标签归一化）：
+     `[SUM] inodes=1 nodes=1 inner=0 leaves=1 recs=0`、
+     `errors=0 warnings=0 ...`、`BLOCK owned=67 alloc=72 unprotected=0 leaked=0`、
+     `INODE owned=1 alloc=1 ... xor_available=1`、
+     `[VERDICT] PASS exit=0`；
+   - `bdevstat`（uexec 后）：`registered_devices=3, dirty_chunks=0,
+     load_requests=11, cache_hits=3, cache_misses=8, readpage_requests=8,
+     readpage_failures=0, writeback_attempts=0, writeback_pages=0,
+     writeback_bytes=0, fsync_calls=0, release_calls=1, msync_calls=0,
+     evict_attempts=0`；
+   - 懒加载：readpage_requests=8 / 设备总页数 16384（64MiB/4K，**0.05%**）；
+     FPA 观测：uexec 前 `free~=4228980736 used~=62132224`，uexec 后
+     `free~=4228882432 used~=62230528`（增量约 24 页，含页表/进程收尾与 bdev
+     页缓存 8 页）；`reaped fpa_pages=1032465->1032442 delta=-23`（与触页量同阶，
+     ≪ 16384 页）。readonly 无 dirty/writeback。
+2. **三类变异镜像**：同一脚本/同一配置，guest 与 host 摘要逐项一致（含各自
+   `[AUDIT][E]...` 与 SUM 计数），verdict 均 `HAS_ERROR exit=1`，uexec
+   reaped exit=1，无 PANIC/崩溃；bdevstat 同样 `dirty=0/writeback=0/
+   readpage_requests=8`。
+   - 块位图翻位：`UNPROT: 块 0 可达但位图暗`，`BLOCK ... unprotected=1`；
+   - dentry magic：`BTREE magic: tree=dentry inum=0 blk=0 magic 不符`，
+     `btree=1`；
+   - 位图自述位：`BM_TAIL: 块位图自述段 [...] 非全 1`，`bitmap_bad=1`
+     （SUM errors=1，`alloc=71`）。
+3. **只读 / 无 msync / 跨进程页缓存**（`--script /scripts/bdev_nosync_observe.txt`，
+   16 MiB 空盘 4K LBS）：
+   - `ubdev_nosync_writer`（open→mmap shared RW→close fd（页未触）→写映射→
+     exit，无任何 bdev fd 可触发 release）：`UBDEV_NOSYNC_WRITER_DIRTY
+     offset=65536`，uexec exit=0；随后 `bdevstat`：`dirty_chunks=1,
+     load_requests=1, cache_misses=1, readpage_requests=1,
+     writeback_attempts=0, writeback_pages=0, writeback_bytes=0,
+     msync_calls=0, fsync_calls=0, release_calls=1, msync_calls=0`。证明无 msync
+     不回写（脏页只留页缓存）。
+   - `ubdev_nosync_reader`（另一进程 open O_RDONLY→pread 同页）：命中页缓存
+     读回新值 `UBDEV_NOSYNC_CACHE_HIT_OK`，exit=0；收尸 close/release 后
+     `bdevstat`：`dirty_chunks=0, writeback_attempts=1, writeback_pages=1,
+     writeback_bytes=4096, release_calls=2`，且 `load_requests=5,
+     cache_hits=4, readpage_requests=1`（同页重复访问只 1 次 readpage，其余命中
+     页缓存）。
+4. **mmap 读写 / msync / PTE D / mprotect 专项**（`bdev_rw_smoke`，空盘 16 MiB，
+   LBS 4096 与 512 各跑一遍）：
+   - 两档均输出 `UBDEV_RW_NODE ... lbs=4096` / `lbs=512`、
+     `UBDEV_RW_OK_A mmap_msync_readback`、
+     `UBDEV_RW_OK_B write_fsync_evict_reload`、
+     `UBDEV_RW_OK_C pte_d_scan_second_write_caught`、
+     `UBDEV_RW_OK_D mprotect_writable_dirty`、`UBDEV_RW_SMOKE_OK`，
+     uexec reaped exit=0，`SCRIPT_DONE status=OK failed=0`，无 PANIC；
+   - 覆盖：`O_TRUNC` `-EINVAL`、`ftruncate` `-EINVAL`、`fallocate` `-ENODEV`；
+     MAP_SHARED RW 写→`msync(MS_SYNC)`→pread/第二只读映射/重开 fd 一致；
+     `pwrite`+`fsync`→`msync(MS_SYNC|MS_INVALIDATE)` 驱逐后 pread 从盘重读一致；
+     PTE D 专项（首次映射写→msync 清脏/清 D+TLB 失效→直接写映射地址（无
+     syscall）→pread 命中缓存见新值→下次 msync 必须靠 PTE D 扫到并回写→
+     MS_INVALIDATE 驱逐后从盘读到新值，若 D/TLB 有错会读回旧值失败）；
+     mprotect R→RW 写→msync→驱逐后盘上一致。
+   - 4096 跑 `bdevstat`：`load_requests=38, cache_hits=31, cache_misses=7,
+     readpage_requests=7, writeback_attempts=5, writeback_pages=5,
+     writeback_bytes=20480, writeback_failures=0, fsync_calls=1,
+     release_calls=2, msync_calls=7, dirty_chunks=0`（同区域多次读写 31 次命中
+     页缓存、仅 7 次 readpage）。
+5. **越容量 mmap 访问 kill 负例**（`bdev_eof_kill`，空盘 16 MiB）：
+   - `UBDEV_EOF_ARMED off=16773120 size=16777216`；
+   - `[uexec] tid=11 state=zombie exit=142`，
+     `termination tid=11 kind=fault vec=14(PF) err=0x4 addr=0x12000 status=142`，
+     `reaped tid=11 exit=142`；`SCRIPT_DONE status=OK failed=0`；无 PANIC。
+6. **回归**（同一镜像，TCG）：
+   - `ubdev_node_smoke`：`UBDEV_NODE_SCAN whole=nvme0n1 part=nvme0n1p1`、
+     `UBDEV_NODE_SMOKE_OK`、reaped exit=0、SCRIPT OK；
+   - `ubdev_vfs_smoke`：`UBDEV_VFS_SMOKE_OK`、exit=0、SCRIPT OK；
+   - `vfs_smoke`：`UVFS_OK` + `UVFS_PERSIST_OK`、exit=0、SCRIPT OK；
+   - `ucrt_selftest`：三模式 `UCRT_SELFTEST_OK mode=1/2/3`、exit=0/7/3、SCRIPT OK；
+   - 宿主单测：`run_bdev_host` 401/0、`run_bdev_vfs_host` 147/0、
+     `run_bdev_nvme_fixture_host` 118/0、`run_s1_host_state` 221/0、
+     `run_s3a_borrow_host` 223/0、`run_s3b_cow_host` 215/0、
+     `run_s4_closeout_host` 485/0、`run_tmpfs_host` 3129/0、
+     `run_vfs_host` 342/0、`run_writable_map_hook_host` 18/0；
+   - `./userland/0.1/build.sh` 全量绿（严格 ELF ABI + audit no-libc/no-trace 门禁）；
+   - `Tools/fpu-vector-check/check.sh build-gcc/kernel.elf`：命中 0 条向量指令。
+
+可复跑核对命令（good 示例；变异把 host 输出/expect-exit 换掉即可）：
+
+```sh
+mkdir -p /tmp/s5 && truncate -s 64M /tmp/s5/good.img
+../ravenfs/build_v20/mkfs/mkfs.ravenfs -f --v2.0 /tmp/s5/good.img
+../ravenfs/build_v20/audit/audit /tmp/s5/good.img > /tmp/s5/host_good.txt
+Tools/kshell-ci/run-script.sh --mode tcg --script /scripts/bdev_audit_smoke.txt   --test-disk /tmp/s5/good.img --test-disk-lbs 4096   --work var/s5work/audit_good --tag good
+python3 Tools/kshell-ci/verify_bdev_audit.py   --serial var/s5work/audit_good/good.serial   --host-out /tmp/s5/host_good.txt --expect-exit 0
+```
+
+### 9.4 遗留（本切片内明确未做/待观察）
+
+- 真实机矩阵（LpVice / PSLaptop 特别是 WD SN5000 超大盘）**本轮未执行**
+  （安全红线：不重启/不部署/不写真实盘），准备方案见 §9.5；需设计方放行。
+- 0.2.2.5 无主动驱逐：bdev 页缓存在 audit 进程退出后仍保留已触页 chunk（本测试
+  8 页常驻；`fpa_pages delta=-23`）；大盘若元数据极多，常驻页数与 FPA 会按实际
+  触页量增长，运行前后需用 `meminfo`/`bdevstat` 观测（真实机 runbook 有列出）。
+- PSLaptop SN5000 超大盘边界：映射长度走 u64、页偏移按 4K；`lseek(SEEK_END)`
+  返回有符号 `long`（实际容量远小于 2^63 B）；audit 自身 shadow 位图内存 ≈
+  `total_blocks/8 × 2`（`shadow_blk`+`shadow_name`，如 TB 级盘为百 MiB 量级），
+  且 heap 用匿名 mmap 按需增长（不依赖 brk）。真实机执行前需按机器容量评估
+  内存/时间，严禁 `--trace`。
+- 上述 `uexec::dump_std_file` 按行切记录修复与 `host_ref`/premap 修复尚无独立
+  长冷却；随 S5 一起进入 draft→spec 冷却观察。
+- `real_mechain_test/scripts/build_sparrow_image.sh` 尚未转发 `--audit-cfg`（test
+  侧待办；本轮禁止改该仓）。接口说明见
+  `Docs/SparrowOS_user_call/uelf_boot_cfg_key_value_draft.md` §4.6。
+
+### 9.5 LpVice / PSLaptop（WD SN5000）真实机只读矩阵 — 待执行 runbook（本轮仅准备）
+
+> 机器事实（设备路径、卷 UUID、容量、序列号）只在 `real_mechain_test`
+> `machines/<machine>/machine.json` / `docs/`；kernel 仓不写死任何真实路径。
+> 执行前必须拿到设计方另行放行；本轮不 ssh、不部署、不重启、不写盘。
+
+1. **配置注入**：在 `real_mechain_test/machines/<m>/` 准备机器专属
+   `audit.cfg`：
+   ```
+   audit.device = <该机 RavenFS 卷的块设备节点，取自 machine.json ravenfs.device>
+   ```
+   **不要**写 `bdev.test.device`（或不要运行任何 rw/写测试 app）；只运行
+   `/tests/audit` 只读入口。构建时把该 cfg 经 kernel
+   `scripts/build_image.sh --audit-cfg <abs>` 打入 `/tests/audit.cfg.blob`
+   （test 侧 `build_sparrow_image.sh` 需先补 `--audit-cfg` 透传；见 §4.6）。
+   LpVice 目标为 `real_mechain_test/machines/lpvice/machine.json` 的
+   `ravenfs.device`（kernel 永不挂载的 RavenFS 卷）；PSLaptop 目标为
+   `WD SN5000` 超大盘对应卷/分区（具体设备见 test 仓该机 profile/报告）。
+2. **运行形态**：SCRIPT 只放有限命令，例如：
+   ```
+   bdevstat
+   bdevstat reset
+   nvme list
+   meminfo
+   uexec /tests/audit 60000000
+   bdevstat
+   meminfo
+   ```
+   （timeout 需按真实卷目录规模放大；只抓串口默认摘要，**禁止 `--trace`**。）
+   `audit` 仅 `open(O_RDONLY)`、`fstat S_ISBLK`、`mmap(PROT_READ,
+   MAP_SHARED|MAP_NORESERVE)`，不调用 msync/fsync/写；预期 `bdevstat`
+   `dirty_chunks=0`、`writeback_attempts=0`、`writeback_pages/bytes=0`、
+   `fsync_calls=0`、`msync_calls=0`；`[AUDIT][VERDICT]` 与 host audit 对同一
+   卷（需在受控只读镜像或同卷离线副本上）核对。
+3. **大盘预期与观测**：
+   - 只触页量 ≈ 元数据实际需要的块数（SB/位图/根/ inode 面/fr/备份 SB +
+     目录/文件元数据块），应远小于总页数（QEMU 64MiB：8/16384 页）；
+   - 观测 `meminfo` 前后 FPA `free/used`、`uexec reaped fpa_pages=... delta`、
+     `bdevstat readpage_requests/cache_hits/cache_misses/dirty_chunks/writeback*`；
+   - 总页数边界：设备容量由 `lseek(SEEK_END)`/`BLKGETSIZE64` 取 u64 字节，
+     页号/长度用 u64；单次 mmap 跨度为整个设备容量，要求 ≤ 用户低半区边界的
+     可用 VA 洞（128 TiB 级），且只建 VMA/binding，不预建页表/不预分配页框（R14）；
+   - 内存/PFA：audit shadow 位图 ≈ `total_blocks/8 × 2` 字节（匿名 mmap 按需增长）；
+     bdev 页缓存无主动驱逐，退出后已触页 chunk 常驻（本 QEMU 实测 8 页）；超大
+     盘若目录树极大，触页数与常驻页会上升，需在真机先看 `meminfo`/`bdevstat`
+     趋势，若接近内存压力需停下等 0.2.3 驱逐/设计方决策，不得在真机上带
+     `--trace`（数百 MB 日志 + 巨量触页/耗时风险）。
+4. **安全红线**：不写真实盘/ESP、不部署、不重启、不改 `real_mechain_test` 仓；
+   真实机执行另行放行并由 test 仓记录实验报告/结果（§7.8）。

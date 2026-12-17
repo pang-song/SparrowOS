@@ -14,13 +14,15 @@
 #
 # 用法：
 #   scripts/build_image.sh [--boot-cfg ABS] [--mmap-mt-cfg ABS]
-#                          [--mmap-cow-mt-cfg ABS]
+#                          [--mmap-cow-mt-cfg ABS] [--audit-cfg ABS]
 #                          [--initramfs-config ABS] [--out-dir ABS] [--no-build]
 #
 # 默认（human）：
 #   boot.cfg       = var/boot.cfg            （缺失则 configs/boot.cfg.default）
 #   mmap_mt 配置   = configs/mmap_mt.cfg     （产物固定 var/mmap_mt.cfg.blob）
 #   mmap_cow_mt 配置 = configs/mmap_cow_mt.cfg（产物固定 var/mmap_cow_mt.cfg.blob）
+#   audit 配置     = configs/audit.cfg（产物固定 var/audit.cfg.blob；
+#                    键 audit.device / bdev.test.device，见 draft §5.1）
 #   initramfs 配置 = var/initramfs_config.json（缺失则 configs/initramfs_config.json）
 #   out-dir        = out/human
 #
@@ -37,6 +39,7 @@ LOADER_OUT="$EDK2_DIR/PlayOSLoaderPkg/BUILD/DEBUG_GCC5/X64/PlayOSLoaderPkg/PlayO
 BOOT_CFG=""
 MMAP_MT_CFG=""
 MMAP_COW_MT_CFG=""
+AUDIT_CFG=""
 INITRAMFS_CONFIG=""
 OUT_DIR="$OUT_DEFAULT"
 DO_BUILD=1
@@ -70,6 +73,8 @@ while [ $# -gt 0 ]; do
         --mmap-mt-cfg=*)       MMAP_MT_CFG="${1#*=}"; shift ;;
         --mmap-cow-mt-cfg)     MMAP_COW_MT_CFG="${2:?--mmap-cow-mt-cfg requires a value}"; shift 2 ;;
         --mmap-cow-mt-cfg=*)   MMAP_COW_MT_CFG="${1#*=}"; shift ;;
+        --audit-cfg)           AUDIT_CFG="${2:?--audit-cfg requires a value}"; shift 2 ;;
+        --audit-cfg=*)         AUDIT_CFG="${1#*=}"; shift ;;
         --initramfs-config)    INITRAMFS_CONFIG="${2:?--initramfs-config requires a value}"; shift 2 ;;
         --initramfs-config=*)  INITRAMFS_CONFIG="${1#*=}"; shift ;;
         --out-dir)             OUT_DIR="${2:?--out-dir requires a value}"; shift 2 ;;
@@ -94,6 +99,9 @@ fi
 if [ -z "$MMAP_COW_MT_CFG" ]; then
     MMAP_COW_MT_CFG="$REPO/configs/mmap_cow_mt.cfg"
 fi
+if [ -z "$AUDIT_CFG" ]; then
+    AUDIT_CFG="$REPO/configs/audit.cfg"
+fi
 if [ -z "$INITRAMFS_CONFIG" ]; then
     if [ -f "$REPO/var/initramfs_config.json" ]; then
         INITRAMFS_CONFIG="$REPO/var/initramfs_config.json"
@@ -105,11 +113,13 @@ fi
 need_abs --boot-cfg "$BOOT_CFG"
 need_abs --mmap-mt-cfg "$MMAP_MT_CFG"
 need_abs --mmap-cow-mt-cfg "$MMAP_COW_MT_CFG"
+need_abs --audit-cfg "$AUDIT_CFG"
 need_abs --initramfs-config "$INITRAMFS_CONFIG"
 need_abs --out-dir "$OUT_DIR"
 need_file "$BOOT_CFG"
 need_file "$MMAP_MT_CFG"
 need_file "$MMAP_COW_MT_CFG"
+need_file "$AUDIT_CFG"
 need_file "$INITRAMFS_CONFIG"
 
 # --boot-cfg 生成的 blob 固定落 var/boot.cfg.blob；config 没引用它时提醒，
@@ -122,6 +132,9 @@ if ! grep -q 'var/mmap_mt\.cfg\.blob' "$INITRAMFS_CONFIG"; then
 fi
 if ! grep -q 'var/mmap_cow_mt\.cfg\.blob' "$INITRAMFS_CONFIG"; then
     warn "initramfs config 未引用 var/mmap_cow_mt.cfg.blob；mmap_cow_mt 配置 blob 可能不会被装入"
+fi
+if ! grep -q 'var/audit\.cfg\.blob' "$INITRAMFS_CONFIG"; then
+    warn "initramfs config 未引用 var/audit.cfg.blob；audit/bdev 测试配置 blob 可能不会被装入"
 fi
 
 # ── 树锁：fail-fast，不等待 ───────────────────────────────────
@@ -229,6 +242,13 @@ TMP_MMAP_COW_MT_BLOB="$MMAP_COW_MT_BLOB.tmp.$$"
     --in "$MMAP_COW_MT_CFG" --out "$TMP_MMAP_COW_MT_BLOB"
 mv -f "$TMP_MMAP_COW_MT_BLOB" "$MMAP_COW_MT_BLOB"
 
+# ── audit / bdev 测试配置：同一 boot_cfg_blob_builder 管线，固定落 var/audit.cfg.blob ──
+AUDIT_BLOB="$REPO/var/audit.cfg.blob"
+TMP_AUDIT_BLOB="$AUDIT_BLOB.tmp.$$"
+"$BUILD_DIR/build_utils/boot_cfg_blob_builder/boot_cfg_blob_builder" \
+    --in "$AUDIT_CFG" --out "$TMP_AUDIT_BLOB"
+mv -f "$TMP_AUDIT_BLOB" "$AUDIT_BLOB"
+
 # ── 打包：先写临时名，成功后原子替换（v2 builder，输出 header.version == 1）──
 [ -x "$BUILDER_V2" ] || \
     die "缺少 $BUILDER_V2（先不带 --no-build 跑一次，或 make -C $BUILDER_V2_DIR）"
@@ -251,6 +271,7 @@ log "done"
 log "  boot.cfg        = $BOOT_CFG"
 log "  mmap_mt.cfg     = $MMAP_MT_CFG"
 log "  mmap_cow_mt.cfg = $MMAP_COW_MT_CFG"
+log "  audit.cfg       = $AUDIT_CFG"
 log "  initramfs config= $INITRAMFS_CONFIG"
 log "  PlayOSloader.efi= $OUT_DIR/PlayOSloader.efi"
 log "  initramfs.img   = $OUT_DIR/initramfs.img"

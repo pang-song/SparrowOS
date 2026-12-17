@@ -1,0 +1,13 @@
+# bdev_rw_smoke.txt —— 0.2.2.5 S5 真实测试盘 mmap 读写 / msync / PTE D 专项
+#
+# 前置：/tests/audit.cfg.blob 的 bdev.test.device 指向可丢弃隔离测试盘
+# （QEMU 第二块 NVMe /dev/nvme1n1；run-script.sh --test-disk / --test-disk-lbs
+# 512|4096 可分别跑 LBS 512 与 4K）。只用于 QEMU 隔离副本，切勿指向真实数据卷。
+# 覆盖：O_TRUNC/ftruncate/fallocate 拒绝；MAP_SHARED RW 写→msync→pread/二映射/
+# 重开一致；pwrite+fsync→MS_INVALIDATE 驱逐后盘重读；PTE D 清位+TLB 失效后
+# 第二次直接写被下次 msync 抓到；mprotect 转可写标脏。
+# 判绿：UBDEV_RW_SMOKE_OK + uexec exit=0 + SCRIPT_DONE status=OK failed=0，
+#       无 PANIC/USER-FAULT。
+bdevstat reset
+uexec /tests/ubdev_rw_smoke 3000000
+bdevstat

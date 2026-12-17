@@ -1,0 +1,16 @@
+# bdev_audit_smoke.txt —— 0.2.2.5 S5 guest audit（只读 /dev 块设备页缓存验收）
+#
+# 前置：/tests/audit.cfg.blob 的 audit.device 指向隔离测试盘（QEMU 第二块 NVMe
+# /dev/nvme1n1，镜像由 mkfs.ravenfs --v2.0 生成；run-script.sh --test-disk 经
+# qcow2 overlay 挂载，raw 模板只读）。禁止 --trace（guest app 已编译裁掉）。
+# 判绿：串口 [AUDIT][VERDICT] PASS exit=0 / [uexec] reaped exit=0，
+#       SCRIPT_DONE status=OK failed=0，无 PANIC/USER-FAULT；
+#       bdevstat writeback_attempts=0 / dirty_chunks=0（只读不写回）；
+#       meminfo FPA 增量与 audit 触页量同阶（远小于 64MiB=16384 页）。
+bdevstat
+bdevstat reset
+nvme list
+meminfo
+uexec /tests/audit 3000000
+bdevstat
+meminfo

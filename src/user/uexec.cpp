@@ -162,17 +162,34 @@ void dump_std_file(exec_log_slice& out, vfs_view_t* view, const char* label,
     }
 
     char   buf[512];
+    char   emit[512];
+    uint32_t emit_len = 0;
     bool   header = false;
+    /* 按完整行切记录（0.2.2.5 S5 发现：旧实现每次 vfs_read 最多 511B 直接
+     * out.print，长输出（如 audit 摘要 >511B）会在半行处被切成两条日志记录，
+     * sink_record_body 在断点插入 "[NOTICE] " 前缀并补换行，撕开 [AUDIT] 行）。
+     * 这里缓存到换行（或缓冲满）再發一條记录；超长单行仍按 511B 上限截段。 */
+    auto flush_emit = [&]() {
+        if (emit_len == 0) return;
+        emit[emit_len] = '\0';
+        out.print(klog::level::NOTICE, "%s", emit);
+        emit_len = 0;
+    };
     for (;;) {
         const int64_t n = vfs_read(f, buf, sizeof(buf) - 1);
         if (n <= 0) break;
-        buf[n] = '\0';
         if (!header) {
             header = true;
             out.print(klog::level::NOTICE, "[uexec] %s:\n", label);
         }
-        out.print(klog::level::NOTICE, "%s", buf);
+        for (int64_t i = 0; i < n; ++i) {
+            const char ch = buf[i];
+            emit[emit_len++] = ch;
+            if (ch == '\n' || emit_len == sizeof(emit) - 1)
+                flush_emit();
+        }
     }
+    flush_emit();
 
     vfs_file_put(f);
 }

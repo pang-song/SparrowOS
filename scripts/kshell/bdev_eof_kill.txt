@@ -1,0 +1,8 @@
+# bdev_eof_kill.txt —— 0.2.2.5 S5 块设备映射越容量页访问 → #PF kill 负例
+#
+# ubdev_eof_kill 以 offset=最后一页、len=2 页 mmap 只读共享映射，访问第 2 页
+# （offset >= capacity）由 bdev host 拒绝 → #PF(vec=14) 斩杀，status=142。
+# 判绿：UBDEV_EOF_ARMED、[uexec] termination kind=fault vec=14(PF) status=142、
+#       reaped exit=142、SCRIPT_DONE status=OK failed=0，无 PANIC（USER-FAULT 为
+#       预期故障留证，脚本核对非 PANIC）。
+uexec /tests/ubdev_eof_kill 1000000

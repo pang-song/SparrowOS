@@ -154,9 +154,12 @@ bool host_ref(content_host_t* h)
     spinlock_interrupt_about_guard g(h->lock);
     if (h->refcount == UINT64_MAX) return false;
     /* S4 refcount 0↔回升窗口：ANON/PRIVATE 宿主 refcount==0 表示已进入
-     * release 尾声，禁止重新借尸还魂；INODE 宿主 0 是正常活态（由 VFS
-     * i_count/i_nlink 决定生命周期），允许绑定/快照 0→1。 */
-    if (h->refcount == 0 && h->klass != CONTENT_INODE) return false;
+     * release 尾声，禁止重新借尸还魂；INODE/BLOCK 宿主 0 是正常活态（由
+     * VFS i_count/i_nlink 决定生命周期，bdev 共享 inode 同样由表持引用），
+     * 允许 MAP_SHARED binding / 快照 0→1（0.2.2.5 S5 真实盘 mmap 验收发现：
+     * 原实现只放 INODE，bdev host 首次 ummu_bind 被拒 → mmap ENOMEM）。 */
+    if (h->refcount == 0 && h->klass != CONTENT_INODE &&
+        h->klass != CONTENT_BLOCK) return false;
     ++h->refcount;
     return true;
 }
