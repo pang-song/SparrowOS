@@ -14,7 +14,7 @@
 > **引用**：
 > - `Docs/MemoryManagement/content_tree_draft.md`（content host / content_tree / chunk 的目标态；
 >   本文件是它迁移第 1 步的展开）
-> - `Docs/SparrowOS_user_call/vfs_0_2_draft.md`（0.2 世代路线图；H1 是 0.2.0 之前的前体）
+> - `Docs/vfs/vfs_0_2_draft.md`（0.2 世代路线图；H1 是 0.2.0 之前的前体）
 > - `Docs/SparrowOS_user_call/uabi_versioning_draft.md`（UABI 号与内部代际的分离口径）
 > - `Docs/SparrowOS_user_call/ummu_proxy_binding_draft.md`（proxy / binding 的现存模型）
 > - `Docs/LockDiscipline.md`（锁序 / 锁分法，H1 新增锁必须同步）

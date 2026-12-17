@@ -3,7 +3,7 @@
 /* ────────────────────────────────────────────────────────────────────────
  * vfs/kshell_view.h — kshell 会话级 view：根自动挂载的空 tmpfs（0.2.0.1）
  *
- * 口径（Docs/SparrowOS_user_call/vfs_0.2.0.1_vfs_usercall.md §0.2 / §1 / §4）：
+ * 口径（Docs/vfs/vfs_0.2.0.1_vfs_usercall.md §0.2 / §1 / §4）：
  *   · 0.2.0.1 立 kshell 级 view，`uexec` 把它的引用按引用传给用户进程
  *     （**不深拷贝**，挂载表只有一份）；
  *   · 根在 kshell 启动时自动挂载一个空 tmpfs，不再要求「先 mount 再 uexec」；

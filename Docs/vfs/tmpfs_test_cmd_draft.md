@@ -2,8 +2,8 @@
 
 > 草案 — 2026-12-13 初稿。
 > **这是 draft，不是契约。** 未过编译 / 未过测试 / 未冷却，设计方一句话即可覆盖。
-> 主文档：`Docs/SparrowOS_user_call/vfs_0_2_draft.md`（切片 / 验收口径以主文档为准）。
-> 形状文档：`Docs/SparrowOS_user_call/vfs_0_2_0_tmpfs_struct_draft.md`
+> 主文档：`Docs/vfs/vfs_0_2_draft.md`（切片 / 验收口径以主文档为准）。
+> 形状文档：`Docs/vfs/vfs_0_2_0_tmpfs_struct_draft.md`
 > （`vfs_view_t` / `file_t` / `inode_ops` / `dentry` 状态机以该文件为准）。
 > 本文只写 **0.2.0 的 kshell 测试命令 `tmpfs_test`**：
 > 私有命名空间、持久命令上下文、预分配测试 fd 表、命令格式与子命令矩阵。
@@ -716,10 +716,10 @@ reset
 
 ## 13. 参考
 
-- `Docs/SparrowOS_user_call/vfs_0_2_draft.md`（0.2 切片 / 契约矩阵 / 验收）
-- `Docs/SparrowOS_user_call/vfs_0_2_0_tmpfs_struct_draft.md`
+- `Docs/vfs/vfs_0_2_draft.md`（0.2 切片 / 契约矩阵 / 验收）
+- `Docs/vfs/vfs_0_2_0_tmpfs_struct_draft.md`
   （`vfs_view_t` / `file_t` / `inode_ops` / dentry 状态机）
-- `Docs/SparrowOS_user_call/vfs_stability_ledger_draft.md`
+- `Docs/vfs/vfs_stability_ledger_draft.md`
 - `Docs/kshell_v2/SCRIPT_FRONTEND_DRAFT.md`（kshell 脚本/CI 形态）
 - `Docs/kshell_v2/SPDB_TESTER_TOOLSET_DRAFT.md`（SpDB tester 侧工具集设计）
 - `Tools/spdb/README.md`（`spdbd` / `spdb-run` / `spdb-tail` 用法、退出码、TSV 输出）

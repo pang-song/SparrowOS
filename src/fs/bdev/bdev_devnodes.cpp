@@ -1,7 +1,7 @@
 /* ────────────────────────────────────────────────────────────────────────
  * fs/bdev/bdev_devnodes.cpp — 0.2.2.5 S4 启动期 /dev 块设备节点夹具
  *
- * 契约：Docs/SparrowOS_user_call/vfs_0.2.2.5_bdev_inode_draft.md §5.1 / §7 S4
+ * 契约：Docs/vfs/vfs_0.2.2.5_bdev_inode_draft.md §5.1 / §7 S4
  *   · kthread_ymir NORMAL 路径、nvme_parallel_init_all() 之后调用一次；
  *   · 从 NVMe live_ctrls 侵入链快照已就绪控制器（READY），每 NS 整盘
  *     bdev_register（pin/unpin 回调接 NVMe_Controller::try_pin_fs/unpin_fs）；

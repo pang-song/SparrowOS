@@ -63,7 +63,7 @@ out/human/
 
 - `src/ummu/`：用户态地址空间、chunk/content_tree/host 页缓存、rmap、proxy/binding、
   lazy fault、PTE dirty 扫描、写回/驱逐钩子
-- 配套设计/台账见 `Docs/MemoryManagement/` 与 `Docs/SparrowOS_user_call/vfs_0.2.2.5_bdev_inode_draft.md`
+- 配套设计/台账见 `Docs/MemoryManagement/` 与 `Docs/vfs/vfs_0.2.2.5_bdev_inode_draft.md`
 
 ### 2.4 VFS / 文件系统 / 块设备
 
@@ -82,7 +82,7 @@ out/human/
 - `userland/0.1/`：运行能力代（FPU/xstate、TLS FS/GS、`write` 输出环、`exit_group`、
   1:N 线程、futex、CPU 掩码）
 - 用户态 ABI 版本纪律与世代规划：`Docs/SparrowOS_user_call/uabi_versioning_draft.md`
-- VFS 0.2 世代的当前进度与切片：`Docs/SparrowOS_user_call/vfs_0_2_draft.md`
+- VFS 0.2 世代的当前进度与切片：`Docs/vfs/vfs_0_2_draft.md`
 - 用户程序配置/启动 blob：`configs/audit.cfg`、`configs/mmap_mt.cfg`、`configs/mmap_cow_mt.cfg`
 
 ### 2.6 交互 Shell、网络与 CI 控制面
@@ -278,7 +278,7 @@ kernel/
 | [`Docs/ModuleErrorTree.md`](Docs/ModuleErrorTree.md) | KURD 五层错误树与模块拓扑 |
 | [`Docs/CICD/vm_resources_req.md`](Docs/CICD/vm_resources_req.md) | 虚拟机资源 / 机器描述 / 3 个启动脚本规范 |
 | [`Docs/SparrowOS_user_call/uabi_versioning_draft.md`](Docs/SparrowOS_user_call/uabi_versioning_draft.md) | 用户态 UABI 版本规划与世代表 |
-| [`Docs/SparrowOS_user_call/vfs_0_2_draft.md`](Docs/SparrowOS_user_call/vfs_0_2_draft.md) | 0.2 VFS / RavenFS 2.0 路线图 |
+| [`Docs/vfs/vfs_0_2_draft.md`](Docs/vfs/vfs_0_2_draft.md) | 0.2 VFS / RavenFS 2.0 路线图 |
 | [`Docs/Debug/TCG_TRACE_ARSENAL.md`](Docs/Debug/TCG_TRACE_ARSENAL.md) | TCG+trace 取证武器库 |
 | [`Tools/spdb/README.md`](Tools/spdb/README.md) | SpDB tester 工具集与 QEMU/真机链路 |
 | `../real_mechain_test/` | 实机实验报告、机器 profile、原始采样（机器事实不进本仓） |

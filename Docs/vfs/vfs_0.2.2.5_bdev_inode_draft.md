@@ -4,13 +4,13 @@
 > 未过编译 / 未过测试 / 未冷却；设计方一句话即可覆盖。
 >
 > 上游（只引用、不改写）：
-> - `Docs/SparrowOS_user_call/vfs_0_2_draft.md` §5 / §11（0.2.2.5 切片）、§12（ABI 约束）、§13（R14/R16/R18）、§14
+> - `Docs/vfs/vfs_0_2_draft.md` §5 / §11（0.2.2.5 切片）、§12（ABI 约束）、§13（R14/R16/R18）、§14
 > - `Docs/SparrowOS_user_call/uabi_versioning_draft.md` §5.2 / §9（版本纪律）
-> - `Docs/SparrowOS_user_call/vfs_0.2.2_tmpfs_mmap.md`（0.2.2 已落地事实与边界）
+> - `Docs/vfs/vfs_0.2.2_tmpfs_mmap.md`（0.2.2 已落地事实与边界）
 > - `Docs/MemoryManagement/content_tree_draft.md`（host / content_tree / chunk 定位）
 > - `Docs/MemoryManagement/chunk_layout_deself_flags_draft.md` 与 commit `794c432e`（**本跳的 chunk 新真值**）
 > - `Docs/LockDiscipline.md`（锁序；本跳任何锁改动必须同 commit 同步）
-> - `Docs/SparrowOS_user_call/vfs_stability_ledger_draft.md`（字段/算法寿命台账）
+> - `Docs/vfs/vfs_stability_ledger_draft.md`（字段/算法寿命台账）
 > - 外部 audit 真值：`../ravenfs/audit/`（只读独立校验器；移植为 guest 载荷）
 >
 > 代码真值（2026-12-17，`794c432e` 之后；并已合入本文件 §1.3 的 S1 部分实现）：

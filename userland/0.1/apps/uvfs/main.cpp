@@ -1,7 +1,7 @@
 /* ════════════════════════════════════════════════════════════════════════
  * userland/0.1/apps/uvfs/main.cpp — 0.2.0.1 VFS 用户态闭环 · 程序 A
  *
- * 契约：Docs/SparrowOS_user_call/vfs_0.2.0.1_vfs_usercall.md §3 / §5。
+ * 契约：Docs/vfs/vfs_0.2.0.1_vfs_usercall.md §3 / §5。
  * 目标：证明 ring-3 程序真的能通过六个最小 syscall 摸到 kshell_view 的根
  * （空 tmpfs），并让文件在**进程退出后**仍然存活（由程序 B 跨进程读回）。
  *

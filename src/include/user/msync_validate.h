@@ -3,7 +3,7 @@
 /* ────────────────────────────────────────────────────────────────────────
  * user/msync_validate.h — msync 参数/范围校验 + VMA 覆盖检查（宿主可测）
  *
- * 契约：Docs/SparrowOS_user_call/vfs_0.2.2.5_bdev_inode_draft.md §4.3。
+ * 契约：Docs/vfs/vfs_0.2.2.5_bdev_inode_draft.md §4.3。
  *   · addr 页对齐、length > 0、flags 白名单且必须含 MS_SYNC 或 MS_ASYNC
  *     （MS_INVALIDATE 可组合）；否则 -EINVAL；
  *   · length 向上取整到页；长度/地址溢出或跨出用户低半区 → -ENOMEM；

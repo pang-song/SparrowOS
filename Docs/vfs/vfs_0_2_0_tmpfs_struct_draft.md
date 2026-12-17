@@ -2,9 +2,9 @@
 
 > 草案 — 2026-12-13 初稿；2026-12-14 0.2.0 全矩阵判绿（draft 仍非契约）。
 > **这是 draft，不是契约。** 编译/测试已过，冷却未满，设计方一句话即可覆盖。
-> 主文档：`Docs/SparrowOS_user_call/vfs_0_2_draft.md`（切片 / 契约矩阵 / 验收口径以主文档为准）。
-> 稳定性台账：`Docs/SparrowOS_user_call/vfs_stability_ledger_draft.md`。
-> 测试命令（独立成册）：`Docs/SparrowOS_user_call/tmpfs_test_cmd_draft.md`
+> 主文档：`Docs/vfs/vfs_0_2_draft.md`（切片 / 契约矩阵 / 验收口径以主文档为准）。
+> 稳定性台账：`Docs/vfs/vfs_stability_ledger_draft.md`。
+> 测试命令（独立成册）：`Docs/vfs/tmpfs_test_cmd_draft.md`
 > （`tmpfs_test` 私有 view、SPDB 逐条驱动、持久上下文、预分配 `file_t*[256]`
 > 测试 fd 表、命令格式）。
 > 本文只回答两个问题：**0.2.0 的 tmpfs 完全体长什么形状；由这个形状反推出要交付哪些动作。**
@@ -89,7 +89,7 @@ dcache 失效都没有真实根可测。
 > 主文档 `vfs_0_2_draft.md` §1.2 / §3.1 的「全局单挂载表」措辞已按此同步为
 > 「每个 view 一张挂载表」；§11 的 0.2.0/0.2.1 判绿也补了 view 隔离。
 > **`tmpfs_test` 的命令格式、持久上下文、预分配 `file_t*[256]` 测试 fd 表等细节
-> 独立成册：`Docs/SparrowOS_user_call/tmpfs_test_cmd_draft.md`。**
+> 独立成册：`Docs/vfs/tmpfs_test_cmd_draft.md`。**
 
 ---
 
@@ -1255,7 +1255,7 @@ fops（tmpfs）     只接收内核 staging 块；做页查找/分配/pin/拷页
   自动挂载**，第一条命令必须显式 `mount / <max_pages> <max_inodes>`。具体命令格式、
   SPDB 逐条驱动（`open` 的 fd 传给下一条命令）、持久上下文、预分配 `file_t*[256]`
   测试 fd 表、`mount/reset` 流程**独立成册**：
-  `Docs/SparrowOS_user_call/tmpfs_test_cmd_draft.md`。
+  `Docs/vfs/tmpfs_test_cmd_draft.md`。
   本文只保留「它用私有 view + 内部 mount API」这一层关系，不重复命令细节。
 - **view 隔离回归（建议专项）**：同一 sb 同时挂进 view A、view B；在 A 里把子 tmpfs
   挂到 `/mnt`，B 里 `/mnt` 还是普通目录；A 的 `..`/`getcwd` 跨挂载，B 不跨。
@@ -1656,7 +1656,7 @@ dcache_prune_unused(nr):
 
 > `tmpfs_test` 的命令格式、持久上下文、预分配 `file_t*[256]` 测试 fd 表、
 > SPDB 逐条驱动等细节**不在本文**，见
-> `Docs/SparrowOS_user_call/tmpfs_test_cmd_draft.md`。本文只裁决「它用私有 view」。
+> `Docs/vfs/tmpfs_test_cmd_draft.md`。本文只裁决「它用私有 view」。
 
 ---
 
@@ -1685,10 +1685,10 @@ dcache_prune_unused(nr):
 
 ## 12. 参考
 
-- 主文档：`Docs/SparrowOS_user_call/vfs_0_2_draft.md`
-- 测试命令：`Docs/SparrowOS_user_call/tmpfs_test_cmd_draft.md`
+- 主文档：`Docs/vfs/vfs_0_2_draft.md`
+- 测试命令：`Docs/vfs/tmpfs_test_cmd_draft.md`
   （`tmpfs_test` 私有 view / 持久上下文 / 预分配 `file_t*[256]` 测试 fd 表）
-- 台账：`Docs/SparrowOS_user_call/vfs_stability_ledger_draft.md`
+- 台账：`Docs/vfs/vfs_stability_ledger_draft.md`
 - UABI：`Docs/SparrowOS_user_call/uabi_versioning_draft.md`
 - 页元数据：`Docs/MemoryManagement/content_tree_draft.md`
 - 对象化回收：`Docs/MemoryManagement/2026-12-04_对象化页面回收_draft.md`

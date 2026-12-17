@@ -1,6 +1,6 @@
 # basic.tmt — 0.2.0 tmpfs 基本读写 / 负向 / 泄漏回归（M2-6）
 #
-# 语法（Docs/SparrowOS_user_call/tmpfs_test_cmd_draft.md §6.4）：
+# 语法（Docs/vfs/tmpfs_test_cmd_draft.md §6.4）：
 #   · 每行一条 tmpfs_test 子命令；`#` 注释、空行跳过；
 #   · `-> name` 捕获本行 marker 主值（open→fd，lseek→数值，readhex→hex 字节）；
 #   · `expect <var> == <value>` 断言变量；`hex:` 前缀按十六进制字节串比；

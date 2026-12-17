@@ -14,14 +14,14 @@
 >    + 支撑 mmap 生命周期所需的映射反查 / PTE 失效 / TLB 失效 / 映射记账**。
 >
 > 上游（只引用、不改写）：
-> - `Docs/SparrowOS_user_call/vfs_0_2_draft.md` §4/§5/§11/§12/§13（0.2 切片与风险；0.2.2 原始一行中
+> - `Docs/vfs/vfs_0_2_draft.md` §4/§5/§11/§12/§13（0.2 切片与风险；0.2.2 原始一行中
 >   「对象页模型」「msync」按上述校准暂不沿用）
 > - `Docs/MemoryManagement/uelf_three_host_lazy_load_draft.md`（H-1..H-5 三宿主与 D1–D15）
 > - `Docs/MemoryManagement/content_tree_draft.md`（当前 host/content_tree/chunk/binding 事实）
-> - `Docs/SparrowOS_user_call/vfs_0_2_0_tmpfs_struct_draft.md`（tmpfs inode/页真相口径）
+> - `Docs/vfs/vfs_0_2_0_tmpfs_struct_draft.md`（tmpfs inode/页真相口径）
 > - `Docs/SparrowOS_user_call/mmap_munmap_exit_v0.0.0_draft.md`（v0.0 匿名 mmap 契约）
 > - `Docs/SparrowOS_user_call/uabi_versioning_draft.md` §5.2 / §9（mmap 调用面与版本纪律）
-> - `Docs/SparrowOS_user_call/vfs_0.2.0.2_usercall_draft.md`（D-d：VFS 系列 class 统一 SHADOW）
+> - `Docs/vfs/vfs_0.2.0.2_usercall_draft.md`（D-d：VFS 系列 class 统一 SHADOW）
 > - `Docs/SparrowOS_user_call/linux_static_exec_load_study_draft.md` §4.13–4.15（Linux 行为对照）
 > - `Docs/LockDiscipline.md`（锁序；任何锁改动必须同 commit 同步）
 >

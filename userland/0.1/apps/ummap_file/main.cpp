@@ -2,7 +2,7 @@
  * userland/0.1/apps/ummap_file/main.cpp — 0.2.2 文件背衬验收
  *   MAP_PRIVATE（第 3 步）+ MAP_SHARED（第 4 步）
  *
- * 契约：Docs/SparrowOS_user_call/vfs_0.2.2_tmpfs_mmap.md §3/§4/§6 第 3/4 步。
+ * 契约：Docs/vfs/vfs_0.2.2_tmpfs_mmap.md §3/§4/§6 第 3/4 步。
  * 覆盖分组 A/B/C 中非 kill 项（被 kill 的负例在独立程序/Script 条目里）：
  *   T-MM-02/03 MAP_PRIVATE 只读/私有写语义
  *   T-MM-04  MAP_SHARED 只读：write(fd) 后映射可见、再写已映射页映射读到新值

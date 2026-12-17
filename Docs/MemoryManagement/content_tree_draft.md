@@ -38,7 +38,7 @@
 >   统一改称 host + content_tree / `content_host_ops`）
 > - `Docs/SparrowOS_user_call/ummu_proxy_binding_draft.md`（`proxy.pages` / `rmap` / 孤儿 sweep
 >   是前身；本文件删除 proxy）
-> - `Docs/SparrowOS_user_call/vfs_0_2_draft.md`（VFS 只持 content_tree 引用；§5 页缓存形态
+> - `Docs/vfs/vfs_0_2_draft.md`（VFS 只持 content_tree 引用；§5 页缓存形态
 >   以本文件为准）
 > - `Docs/SparrowOS_user_call/user_elf_abi_v0.0.0_draft.md`、
 >   `Docs/SparrowOS_user_call/linux_static_exec_load_study_draft.md`（uelf 装载语义）
@@ -578,7 +578,7 @@ for tree in 池.存活链(每轮带游标、受总预算约束):
 
 - `Docs/MemoryManagement/2026-12-04_对象化页面回收_draft.md`
 - `Docs/SparrowOS_user_call/ummu_proxy_binding_draft.md`
-- `Docs/SparrowOS_user_call/vfs_0_2_draft.md`
+- `Docs/vfs/vfs_0_2_draft.md`
 - `Docs/SparrowOS_user_call/user_elf_abi_v0.0.0_draft.md`、
   `Docs/SparrowOS_user_call/linux_static_exec_load_study_draft.md`
 - `Docs/PageCache/2026-09-03_页缓存粒度调研与双桶架构构想.md`

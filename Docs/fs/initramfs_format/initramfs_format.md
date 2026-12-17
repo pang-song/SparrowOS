@@ -652,5 +652,5 @@ PY
 | UEFI 装载 | `../edk2/PlayOSLoaderPkg/main.c` |
 | init 锚定 | `src/init/init_init.cpp`（`initramfs_mark_used`） |
 | tmpfs 入口 | `src/include/fs/tmpfs/tmpfs.h` |
-| 0.2.1 切片定义 | `Docs/SparrowOS_user_call/vfs_0_2_draft.md` §11 |
-| tmpfs 结构契约 | `Docs/SparrowOS_user_call/vfs_0_2_0_tmpfs_struct_draft.md` |
+| 0.2.1 切片定义 | `Docs/vfs/vfs_0_2_draft.md` §11 |
+| tmpfs 结构契约 | `Docs/vfs/vfs_0_2_0_tmpfs_struct_draft.md` |

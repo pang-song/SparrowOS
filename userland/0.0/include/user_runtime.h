@@ -26,7 +26,7 @@ inline constexpr uint64_t UABI_SYS_EXIT   = SPARROW_RAX_EXIT;
 inline constexpr uint64_t UABI_SYS_EXIT_GROUP = SPARROW_RAX_EXIT_GROUP;
 
 /* 0.2.0.1 VFS 六个最小调用（全部 class 1 SHADOW；契约见
- * Docs/SparrowOS_user_call/vfs_0.2.0.1_vfs_usercall.md §3）。 */
+ * Docs/vfs/vfs_0.2.0.1_vfs_usercall.md §3）。 */
 inline constexpr uint64_t UABI_SYS_READ   = SPARROW_RAX_READ;
 inline constexpr uint64_t UABI_SYS_CLOSE  = SPARROW_RAX_CLOSE;
 inline constexpr uint64_t UABI_SYS_FSTAT  = SPARROW_RAX_FSTAT;
@@ -36,7 +36,7 @@ inline constexpr uint64_t UABI_SYS_CHDIR  = SPARROW_RAX_CHDIR;
 inline constexpr uint64_t UABI_SYS_GETCWD = SPARROW_RAX_GETCWD;
 
 /* 0.2.0.2 VFS 16 个调用（全部 class 1 SHADOW；契约见
- * Docs/SparrowOS_user_call/vfs_0.2.0.2_usercall_draft.md §3/§4）。
+ * Docs/vfs/vfs_0.2.0.2_usercall_draft.md §3/§4）。
  * 本版一律 allow-all（D-a）：mode/uid/gid 不参与权限判定。 */
 inline constexpr uint64_t UABI_SYS_PREAD      = SPARROW_RAX_PREAD;
 inline constexpr uint64_t UABI_SYS_PWRITE     = SPARROW_RAX_PWRITE;
@@ -127,7 +127,7 @@ long user_chdir(const char* path);
 long user_getcwd(char* buf, unsigned long size);
 
 /* ── 0.2.0.2 VFS shim（全部 class 1 SHADOW；成功非负、失败 -errno）──
- * J2–J5 已实现，契约见 Docs/SparrowOS_user_call/vfs_0.2.0.2_usercall_draft.md §3。
+ * J2–J5 已实现，契约见 Docs/vfs/vfs_0.2.0.2_usercall_draft.md §3。
  * 签名按草案 §3：
  *   · 返回 long 的是字节计数（pread/pwrite/readlink/getdents64）；其余
  *     成功返回 0 的用 int。

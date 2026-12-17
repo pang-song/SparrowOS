@@ -3,7 +3,7 @@
 /* ────────────────────────────────────────────────────────────────────────
  * fs/bdev/bdev.h — VFS 全局块设备表 + 共享 bdev inode（0.2.2.5 S2）
  *
- * 契约来源：Docs/SparrowOS_user_call/vfs_0.2.2.5_bdev_inode_draft.md
+ * 契约来源：Docs/vfs/vfs_0.2.2.5_bdev_inode_draft.md
  *   §0.1 D0-3/D0-4/D0-5、§1.2、§2.1/§2.1.1/§2.2/§2.3/§2.5、§3.1/§3.2/§3.3。
  *
  * 本切片（S2）只提供「bdev 宿主 / 宿主 ops / file_ops / 注册表 / 宿主单测」：

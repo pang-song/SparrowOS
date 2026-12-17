@@ -1253,7 +1253,7 @@ int64_t do_nanosleep(task* t, x64_standard_context_v2* frame)
  * 0.2.0.1 VFS 接线（M3-3）：openat / read / close / lseek / fstat
  *                          + write 全 fd 走 VFS（0.2.0.x D-3 起）
  *
- * 契约：Docs/SparrowOS_user_call/vfs_0.2.0.1_vfs_usercall.md §3（语义与错误码）、
+ * 契约：Docs/vfs/vfs_0.2.0.1_vfs_usercall.md §3（语义与错误码）、
  *       §2（fd 表）、§6（明确不做）；WBS M3-3 / §13 D-3。
  *
  * 三条共同边界：

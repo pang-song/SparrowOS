@@ -251,7 +251,7 @@ inline constexpr uint64_t SPARROW_RAX_ARCH_PRCTL =
 /* ════════════════════════════════════════════════════════════════════════
  * VFS UABI（0.2.0 冻结）：三个结构体 + 常量表
  *
- * 冻结依据：Docs/SparrowOS_user_call/vfs_0_2_0_tmpfs_struct_draft.md §5.2
+ * 冻结依据：Docs/vfs/vfs_0_2_0_tmpfs_struct_draft.md §5.2
  *   「布局在 abi/usercall_abi.h 冻结（struct stat 按 Linux x86_64 字节布局）」。
  * 版本语义：Docs/SparrowOS_user_call/uabi_versioning_draft.md §1 ——
  *   结构体字节布局、flag 取值、errno 数值都是**用户可见契约**；改动其中之一
@@ -455,7 +455,7 @@ inline constexpr uint8_t DT_SOCK    = 12;
 /* ════════════════════════════════════════════════════════════════════════
  * 0.2.0.1 VFS syscall 号（六个最小接线；全部 class 1 SHADOW）
  *
- * 契约：Docs/SparrowOS_user_call/vfs_0.2.0.1_vfs_usercall.md §3。
+ * 契约：Docs/vfs/vfs_0.2.0.1_vfs_usercall.md §3。
  * 编号沿用 Linux x86_64（write 已在上面登记）；**只追加、不复用**。
  *
  * 参数一律走本项目 SysV 六寄存器 rdi/rsi/rdx/rcx/r8/r9 —— 不是 Linux 的
@@ -508,7 +508,7 @@ inline constexpr uint64_t SPARROW_RAX_GETCWD =
 /* ════════════════════════════════════════════════════════════════════════
  * 0.2.0.2 VFS syscall 号（16 个；**全部 class 1 SHADOW**）
  *
- * 契约：Docs/SparrowOS_user_call/vfs_0.2.0.2_usercall_draft.md §3/§4/§7 J1。
+ * 契约：Docs/vfs/vfs_0.2.0.2_usercall_draft.md §3/§4/§7 J1。
  * 编号沿用 Linux x86_64；**只追加、不复用**。
  *
  * class 统一 1 SHADOW（决议 D-d）：RavenFS 的 dir/inode 元数据操作要失效

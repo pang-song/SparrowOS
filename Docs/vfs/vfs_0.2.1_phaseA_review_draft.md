@@ -1,7 +1,7 @@
 # VFS 0.2.1 Phase A 执行复盘：计划偏离 / 技术债 / 风险点（draft，待独立审核）
 
 > 日期：2026-12-14
-> 范围：`Docs/SparrowOS_user_call/vfs_0.2.1_dissolve_prepare.md` §4 阶段 A（A0–A4）
+> 范围：`Docs/vfs/vfs_0.2.1_dissolve_prepare.md` §4 阶段 A（A0–A4）
 > 基准：`4690d11e` → `37bdac2d`
 > 性质：PM 对 Phase A 工作记录与代码的独立复盘，不是契约；由设计方独立审核后决定哪些项回流计划/代码。
 

@@ -6,7 +6,7 @@
 >
 > 关联：
 > - `Docs/SparrowOS_user_call/tls_fs_gs_0_1_draft.md` §7 / §12.6（`user_mem` 第一版边界）
-> - `Docs/SparrowOS_user_call/vfs_0.2.0.2_usercall_draft.md` §9(e)（用户缓冲纪律）
+> - `Docs/vfs/vfs_0.2.0.2_usercall_draft.md` §9(e)（用户缓冲纪律）
 > - `src/include/user/user_mem.h`、`src/user/user_mem.cpp`
 > - `src/include/ummu/ensure.h`、`src/ummu/ummu.cpp`
 > - `src/user/ummu_fault_default.cpp`（#PF 默认 handler）

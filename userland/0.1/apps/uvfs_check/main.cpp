@@ -1,7 +1,7 @@
 /* ════════════════════════════════════════════════════════════════════════
  * userland/0.1/apps/uvfs_check/main.cpp — 0.2.0.1 VFS 用户态闭环 · 程序 B
  *
- * 契约：Docs/SparrowOS_user_call/vfs_0.2.0.1_vfs_usercall.md §5。
+ * 契约：Docs/vfs/vfs_0.2.0.1_vfs_usercall.md §5。
  * 目标：**另一个进程**只读打开 /u.txt，读回程序 A 写下的 "hello"。
  * 这是「kshell_view 的根跨进程存活」的唯一硬证据——若进程释放时把
  * view / inode 一起带走，这里必然 open ENOENT 或读到空。

@@ -1,7 +1,7 @@
 /* ────────────────────────────────────────────────────────────────────────
  * fs/bdev/bdev_registry.cpp — 全局 bdev 表 / dev_t / 伪 bdevfs sb / 生命周期
  *
- * 0.2.2.5 S2 最小口径（Docs/SparrowOS_user_call/vfs_0.2.2.5_bdev_inode_draft.md
+ * 0.2.2.5 S2 最小口径（Docs/vfs/vfs_0.2.2.5_bdev_inode_draft.md
  * §0.1 D0-4/D0-5、§2.1/§2.1.1、§3.3）：
  *   · 全局 bdev 表 = ListIntrusive<bdev_entry_t, bdev_list_hooks> 侵入链；
  *     entry 堆分配后地址固定，内嵌整盘 kblk::block_device whole 值窗口；

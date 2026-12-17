@@ -75,5 +75,5 @@ int tmpfs_inode_init_dir(inode_t* ino);
  *
  * 号源（`ino_next`）与 `nr_inodes` 在 `sb->s_lock` 内改写；销毁路径由
  * `destroy_inode` 回落 `nr_inodes`，两边配平。执行模型见
- * `Docs/SparrowOS_user_call/vfs_0_2_0_tmpfs_struct_draft.md` §3.2 / §3.3。 */
+ * `Docs/vfs/vfs_0_2_0_tmpfs_struct_draft.md` §3.2 / §3.3。 */
 int tmpfs_inode_new(superblock_t* sb, uint32_t mode, inode_t** out);

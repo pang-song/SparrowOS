@@ -2,7 +2,7 @@
 # =============================================================================
 # tmpfs_test_spdb.py —— `.tmt` 测试脚本的 SpDB 逐条驱动 runner
 #
-# 设计正本：Docs/SparrowOS_user_call/tmpfs_test_cmd_draft.md §6
+# 设计正本：Docs/vfs/tmpfs_test_cmd_draft.md §6
 #   · `.tmt` 每行一条 `tmpfs_test ...`，`#` 注释、空行跳过；
 #   · `expect_err <n>` / `expect_ok` 是**下一行**的断言，不发给 SUT；
 #   · `expect_leak_zero` 是**下一行**的断言：要求 TMPFS_TEST_LEAK 的所有

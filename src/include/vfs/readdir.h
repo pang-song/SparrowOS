@@ -3,7 +3,7 @@
 /* ────────────────────────────────────────────────────────────────────────
  * vfs/readdir.h — 读目录（getdents64 的 VFS 语义层，0.2.0 / M5-2）
  *
- * 契约：Docs/SparrowOS_user_call/vfs_0_2_0_tmpfs_struct_draft.md
+ * 契约：Docs/vfs/vfs_0_2_0_tmpfs_struct_draft.md
  *   §5.2「getdents64」、§7.4「getdents 遍历」、§3.4（by_off / d_off）、
  *   §6.2（s_vfs_lock 共享 vs 目录变更的写锁）。
  *

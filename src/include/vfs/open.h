@@ -7,7 +7,7 @@
  * 锁的取放（`s_vfs_lock` 命名空间锁、`i_rwsem` 数据面锁）与 f_pos 推进。
  * 后端（tmpfs）只做目录真相与页数据，不解释 flags、不推进 f_pos（§3.9）。
  *
- * 契约：Docs/SparrowOS_user_call/vfs_0_2_0_tmpfs_struct_draft.md
+ * 契约：Docs/vfs/vfs_0_2_0_tmpfs_struct_draft.md
  *   §5.2 openat（flags 白名单 / O_EXCL / O_TRUNC / O_DIRECTORY / 尾斜杠 /
  *        目录打开）/ mkdir / unlink / rmdir 语义；
  *   §3.9 读写分层（VFS 取 i_rwsem，fops 不推进 f_pos，f_lock 只做快照/推进）；

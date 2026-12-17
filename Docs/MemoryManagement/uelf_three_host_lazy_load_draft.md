@@ -18,7 +18,7 @@
 >   `PM_IMAGE` + `PM_SEED/PM_ZERO`，本文件落地后退役）
 > - `Docs/MemoryManagement/swap_design_draft.md`（chunk 状态机、SWAPPED 编码、
 >   `page_wait`、kswapd 换出 / #PF 被动换入）
-> - `Docs/SparrowOS_user_call/vfs_0_2_0_tmpfs_struct_draft.md`（tmpfs inode 即宿主、
+> - `Docs/vfs/vfs_0_2_0_tmpfs_struct_draft.md`（tmpfs inode 即宿主、
 >   `tree.pages` 单真值、max_pages / max_inodes）
 > - `Docs/SparrowOS_user_call/linux_static_exec_load_study_draft.md` §4.13–4.15
 >   （file 页 / 边界页 / bss 页三页模型）
@@ -813,8 +813,8 @@ find(off):
 - `Docs/MemoryManagement/h1_de_proxy_draft.md`（H1 两段过渡模型，本文落地后退役）
 - `Docs/MemoryManagement/swap_design_draft.md`（状态机/换入换出/等待队列）
 - `Docs/MemoryManagement/2026-12-04_对象化页面回收_draft.md`
-- `Docs/SparrowOS_user_call/vfs_0_2_0_tmpfs_struct_draft.md`（inode 宿主/页树契约）
-- `Docs/SparrowOS_user_call/vfs_0.2.1_dissolve_prepare.md`（B3/B4/B5 顺序与冻结边界）
+- `Docs/vfs/vfs_0_2_0_tmpfs_struct_draft.md`（inode 宿主/页树契约）
+- `Docs/vfs/vfs_0.2.1_dissolve_prepare.md`（B3/B4/B5 顺序与冻结边界）
 - `Docs/SparrowOS_user_call/linux_static_exec_load_study_draft.md`（三页模型）
 - 代码：`src/include/ummu/{host.h,content_tree.h,chunk.h,ensure.h,ummu.h}`、
   `src/ummu/ummu.cpp`、`src/user/{process_map.cpp,elf_image.cpp,uexec.cpp,ummu_fault_default.cpp}`、

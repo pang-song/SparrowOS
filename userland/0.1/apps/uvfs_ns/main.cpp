@@ -1,7 +1,7 @@
 /* ════════════════════════════════════════════════════════════════════════
  * userland/0.1/apps/uvfs_ns/main.cpp — 0.2.0.2 VFS 用户态自测（唯一程序）
  *
- * 契约：Docs/SparrowOS_user_call/vfs_0.2.0.2_usercall_draft.md §7 J2 / J3 / J4 / D-h。
+ * 契约：Docs/vfs/vfs_0.2.0.2_usercall_draft.md §7 J2 / J3 / J4 / D-h。
  * 定位（D-h）：该版本 VFS 用户态面的**完整自测**，按 S1..S4 分段增量落地；
  * 当前 J4：S1（单路径命名空间）+ S2（双路径 rename/link/symlink/readlink）
  * + S3（只读与信息：getdents64 / statfs / newfstatat / fsync）。

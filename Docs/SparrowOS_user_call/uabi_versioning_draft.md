@@ -22,7 +22,7 @@
 > - `Docs/SparrowOS_user_call/console_ring_0_1_draft.md`（0.1 write / 输出环）
 > - `Docs/SparrowOS_user_call/initial_stack_auxv_study_draft.md`（初始栈，**未落地**）
 > - `Docs/SparrowOS_user_call/elf_fork_exec_survey_draft.md`（0.4 双轨制的实测依据）
-> - `Docs/SparrowOS_user_call/vfs_0_2_draft.md`（0.2 世代实现草案：VFS/页缓存/RavenFS/tmpfs/swap）
+> - `Docs/vfs/vfs_0_2_draft.md`（0.2 世代实现草案：VFS/页缓存/RavenFS/tmpfs/swap）
 > - `Docs/Strategy/2026-12-04_单进程单线程优先路线图_draft.md`（E1/E2/E3 的原始排序）
 > - `Docs/ravenfs/README.md`（RavenFS 真值在独立仓，内核侧现状）
 > - `Docs/Sched/task_v3设计.md`（执行模型）

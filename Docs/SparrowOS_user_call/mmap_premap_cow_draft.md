@@ -5,7 +5,7 @@
 > 未过编译 / 未过测试 / 未冷却；设计方一句话即可覆盖。
 >
 > 关联：
-> - `Docs/SparrowOS_user_call/vfs_0.2.2_tmpfs_mmap.md`（0.2.2 file-backed mmap 现状与 D1–D8）
+> - `Docs/vfs/vfs_0.2.2_tmpfs_mmap.md`（0.2.2 file-backed mmap 现状与 D1–D8）
 > - `Docs/MemoryManagement/content_tree_draft.md`（content_tree / chunk / order / 不拆分现状）
 > - `Docs/MemoryManagement/swap_design_draft.md`（0.2.3 chunk 换出/换入与 `pin_count` 语义）
 > - `Docs/SparrowOS_user_call/ummu_proxy_binding_draft.md`（rmap / 孤儿页 / interval split）
@@ -708,7 +708,7 @@ ummu_fault_default / ummu_ensure_page(write)
 
 - 本草案实现过程中，每完成一个切片同步更新：
   - `Docs/LockDiscipline.md`（新锁/锁序）；
-  - `Docs/SparrowOS_user_call/vfs_0.2.2_tmpfs_mmap.md` 的现状/矩阵（或新开 0.2.3 相关节）；
+  - `Docs/vfs/vfs_0.2.2_tmpfs_mmap.md` 的现状/矩阵（或新开 0.2.3 相关节）；
   - `Docs/MemoryManagement/content_tree_draft.md`（`chunk` 新状态/借用字段口径）；
   - 若涉及 0.2.3 swap：`Docs/MemoryManagement/swap_design_draft.md`（borrow_count / 失效前置）。
 - 全部切片过编译 + 测试 + 冷却后，再按 `HISTORIAN.md` 评估是否升 `_spec.md`；未冷却前保持本文为 draft。

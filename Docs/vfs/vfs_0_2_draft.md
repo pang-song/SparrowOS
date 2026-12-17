@@ -22,10 +22,10 @@
 > - 外部真值：`../ravenfs/Docs/disk_layout_v2.0.md`、`../ravenfs/include/disk_struct_v2.0.h`
 > - 外部教材：`../ravenfs/Docs/linux/ravenfs-linux-ko-defects.md`（D-1～D-18）
 > - `Docs/SparrowOS_user_call/ummu_proxy_binding_draft.md`（proxy/binding）
-> - `Docs/SparrowOS_user_call/vfs_stability_ledger_draft.md`（字段/算法稳定性台账：会过期的判断 + 复核触发；**非契约**，见本文件 §17）
-> - `Docs/SparrowOS_user_call/vfs_0_2_0_tmpfs_struct_draft.md`（0.2.0 完全体 tmpfs 的
+> - `Docs/vfs/vfs_stability_ledger_draft.md`（字段/算法稳定性台账：会过期的判断 + 复核触发；**非契约**，见本文件 §17）
+> - `Docs/vfs/vfs_0_2_0_tmpfs_struct_draft.md`（0.2.0 完全体 tmpfs 的
 >   sb / inode / dcache / fd 形状与功能矩阵；本文件决定切片，该文件决定形状）
-> - `Docs/SparrowOS_user_call/tmpfs_test_cmd_draft.md`（0.2.0 的 `tmpfs_test`
+> - `Docs/vfs/tmpfs_test_cmd_draft.md`（0.2.0 的 `tmpfs_test`
 >   隔离测试命令：私有 view、持久上下文、预分配测试 fd 表；测试夹具，非契约）
 > - `Docs/Strategy/2026-12-04_单进程单线程优先路线图_draft.md`（M2–M7）
 
@@ -971,7 +971,7 @@ RavenFS 元数据、中断/panic 路径使用的页、`mlock` 页（若实现）
 
 字段稳定性、算法稳定性、结构寿命的预言**不在本文件维护**，独立成册：
 
-- `Docs/SparrowOS_user_call/vfs_stability_ledger_draft.md`
+- `Docs/vfs/vfs_stability_ledger_draft.md`
 - 性质：**draft-only、会过期的判断**，不是契约；一句话可覆盖。
 - 用法：本文件决定「做什么、怎么切、怎么验收」；台账只回答「这条能撑多久、到期谁复核」。
 - 冲突时以本文件的切片/验收口径为准；台账作仲裁参考，不作否决依据。

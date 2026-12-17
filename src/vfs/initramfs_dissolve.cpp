@@ -1,7 +1,7 @@
 /* ────────────────────────────────────────────────────────────────────────
  * vfs/initramfs_dissolve.cpp — VFS 0.2.1 B3：initramfs v2 溶解进 tmpfs 根
  *
- * 流程（Docs/SparrowOS_user_call/vfs_0.2.1_dissolve_prepare.md §5 B3）：
+ * 流程（Docs/vfs/vfs_0.2.1_dissolve_prepare.md §5 B3）：
  *   1) 读 `initramfs movable` 资产（base_ppn + 真实 file_size），镜像 VA 用
  *      唯一一次 PHYACC_VA(base_ppn << 12) 得到（后续只在同址空间做指针
  *      算术，不再二次套 PHYACC_VA）；

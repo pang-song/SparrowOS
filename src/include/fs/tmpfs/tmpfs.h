@@ -3,7 +3,7 @@
 /* ────────────────────────────────────────────────────────────────────────
  * fs/tmpfs/tmpfs.h — tmpfs（0.2.0）公共入口：常量 / mount 参数 / 后端能力表
  *
- * 读法（契约来源 `Docs/SparrowOS_user_call/vfs_0_2_0_tmpfs_struct_draft.md`）：
+ * 读法（契约来源 `Docs/vfs/vfs_0_2_0_tmpfs_struct_draft.md`）：
  *   · 本头只放「挂载一个 tmpfs 实例」和「取后端 vtable」两件事；
  *   · 结构体形状在 tmpfs_inode.h / tmpfs_dir.h；
  *   · 目录条目（tmpfs_dir_t）是**后端真相**，与 dcache 分离（§2）；

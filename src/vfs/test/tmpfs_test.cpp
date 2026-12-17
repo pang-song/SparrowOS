@@ -5,7 +5,7 @@
 //   · 它自己持有一个私有 vfs_view_t，在私有 view 里把 tmpfs 挂成自己的 `/`，
 //     用预分配的 file_t*[256] 当下标即 fd 的测试表；
 //   · 不碰 kshell 的根视图，不依赖进程 fd 表，不暴露给用户程序。
-//   详见 Docs/SparrowOS_user_call/tmpfs_test_cmd_draft.md。
+//   详见 Docs/vfs/tmpfs_test_cmd_draft.md。
 //
 // 【0.2.0 只做内核层】syscall 接线与用户态 `vfstest` 推到 0.2.0.1 / 0.2.1，
 //   本命令只证明 VFS + file_ops + tmpfs 后端 + view 隔离的机制正确性。

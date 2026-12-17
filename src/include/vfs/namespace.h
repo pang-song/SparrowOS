@@ -8,7 +8,7 @@
  * 目录真相（tmpfs_dir），dentry 的 d_parent / d_name / 哈希重插由 VFS 的
  * `d_move` 统一完成（§3.8 的 dentry 所有权契约）。
  *
- * 契约来源：Docs/SparrowOS_user_call/vfs_0_2_0_tmpfs_struct_draft.md §5.2
+ * 契约来源：Docs/vfs/vfs_0_2_0_tmpfs_struct_draft.md §5.2
  *
  * 语义（0.2.0）：
  *   · flags 白名单 = 0 | RENAME_NOREPLACE；`RENAME_EXCHANGE` /

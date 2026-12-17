@@ -12,7 +12,7 @@
  * 具体后端（tmpfs）在 M2 填函数体。字段为 nullptr = 该操作不支持，
  * VFS 统一翻成 -EOPNOTSUPP（不额外加 capability bits）。
  *
- * 契约来源：Docs/SparrowOS_user_call/vfs_0_2_0_tmpfs_struct_draft.md
+ * 契约来源：Docs/vfs/vfs_0_2_0_tmpfs_struct_draft.md
  *   §3.2（superblock）/ §3.3（inode）/ §3.5（dentry）/ §3.6（file）/ §3.8（ops）
  * ──────────────────────────────────────────────────────────────────────── */
 

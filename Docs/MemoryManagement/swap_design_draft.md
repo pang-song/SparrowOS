@@ -8,7 +8,7 @@
 > - `Docs/MemoryManagement/content_tree_draft.md`（页元数据唯一真值；C1 / C5 / C11 / §9 遍历口径）
 > - `Docs/MemoryManagement/2026-12-04_对象化页面回收_draft.md`（rmap / 对象回收）
 > - `Docs/MemoryManagement/LRU_SWAP设计演进记录.md`（旧 32K 槽草案，历史保留）
-> - `Docs/SparrowOS_user_call/vfs_0_2_draft.md` §10（0.2.3 / 0.2.6 切片与验收）
+> - `Docs/vfs/vfs_0_2_draft.md` §10（0.2.3 / 0.2.6 切片与验收）
 > - 代码真值：`src/include/ummu/chunk.h`、`content_tree.h`、`host.h`、
 >   `src/ummu/ummu.cpp`（`pure_mem_fault` / `retire_chunk`）、
 >   `src/include/block_device.hpp` + `src/block/`（kblk 原盘窗口）、
@@ -589,7 +589,7 @@ kswapd_shrink(nr):
 - 代码：`src/include/memory/BCB_fnd_V5.h`、`src/utils/BCB_fnd_V5.cpp`、
   `src/include/memory/FreePagesAllocator.h`（`BCB_fnd_V5 fnd` 为默认底座）
 - 压测：`src/tests/BCB_16g_stress.cpp`（16 GiB / 79% 占用 / ~10 Mops/s，PASS）
-- `Docs/SparrowOS_user_call/vfs_0_2_draft.md` §10（切片与总体验收）
+- `Docs/vfs/vfs_0_2_draft.md` §10（切片与总体验收）
 - `Docs/LockDiscipline.md`（锁序）
 - 代码：`src/include/ummu/chunk.h`、`content_tree.h`、`host.h`；`src/ummu/ummu.cpp`；
   `src/include/block_device.hpp` + `src/block/`

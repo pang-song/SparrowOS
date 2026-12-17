@@ -2,10 +2,10 @@
 
 > 草案 — 2026-12-13。**给设计方审核用，不是契约。**
 > 目标文档（本文不改它们，只引用）：
-> - `Docs/SparrowOS_user_call/vfs_0_2_draft.md`（切片、契约矩阵、验收口径）
-> - `Docs/SparrowOS_user_call/vfs_0_2_0_tmpfs_struct_draft.md`（形状、功能矩阵、施工顺序 §8）
-> - `Docs/SparrowOS_user_call/tmpfs_test_cmd_draft.md`（测试夹具、SPDB 驱动）
-> - `Docs/SparrowOS_user_call/vfs_stability_ledger_draft.md`（稳定性台账）
+> - `Docs/vfs/vfs_0_2_draft.md`（切片、契约矩阵、验收口径）
+> - `Docs/vfs/vfs_0_2_0_tmpfs_struct_draft.md`（形状、功能矩阵、施工顺序 §8）
+> - `Docs/vfs/tmpfs_test_cmd_draft.md`（测试夹具、SPDB 驱动）
+> - `Docs/vfs/vfs_stability_ledger_draft.md`（稳定性台账）
 >
 > 本文只回答一件事：**把 0.2.0 拆成可派给子代理、可逐跳判绿的工作包，并规定怎么指挥。**
 
@@ -108,7 +108,7 @@ M4–M7 不以 M3 为硬前置（它们只走内核 API + `tmpfs_test`）；2026
 | M0-1 | VFS 锁族登记 | 把 `s_vfs_lock` / `vfs_view->lock` / `dcache->lock` / `inode_hash->lock` / `d_lock` / `i_lock` / `host.lock` / `i_rwsem` / `f_lock` / `cwd_lock` / `fd_table->lock` / handle 桶锁写进总表：类型、保护对象、能否睡眠、锁序位置 | `Docs/LockDiscipline.md` | 表格条目与结构草案 §6.2 一一对应；锁序图与总表不矛盾 | S |
 | M0-2 | UABI 冻结（步 0） | `struct stat` / `statfs` / `linux_dirent64`、`S_IF*`、`AT_*`、`RENAME_*`、`O_*` 补齐、errno 复用清单；只追加不改既有调用号 | `src/include/abi/usercall_abi.h`、`src/tests/abi_layout_test.cpp`（新） | 宿主单测 `static_assert` 全部过；构建绿 | M |
 | M0-3 | 模块骨架 | `Vfs_module` OBJECT 库、`add_subdirectory`、头文件根、空实现通过链接；`tmpfs_test` 的注册函数骨架（只注册空命令，不实现） | `src/vfs/CMakeLists.txt`、`CMakeLists.txt`、`src/include/vfs/*.h`、`src/vfs/*.cpp` | `scripts/build_image.sh` 绿；`help` 能看到 `tmpfs_test`；TCG KSHELL | S |
-| M0-4 | 咬合复核（设计门，无代码） | 用 `trimmed_ravenfs_driver.hpp` 语义把主文档 §4 矩阵逐行过一遍，标出「只有 tmpfs 能实现」的格子；有冲突就回到结构草案补字段/标待观察 | `Docs/SparrowOS_user_call/vfs_0_2_0_tmpfs_struct_draft.md`（§4.3 追加结论） | 矩阵无待观察格；设计方签字 | S |
+| M0-4 | 咬合复核（设计门，无代码） | 用 `trimmed_ravenfs_driver.hpp` 语义把主文档 §4 矩阵逐行过一遍，标出「只有 tmpfs 能实现」的格子；有冲突就回到结构草案补字段/标待观察 | `Docs/vfs/vfs_0_2_0_tmpfs_struct_draft.md`（§4.3 追加结论） | 矩阵无待观察格；设计方签字 | S |
 
 **M0 门禁**：`scripts/build_image.sh` + TCG `--stop-on '##KSH_READY##'`，结果必须 `RESULT=KSHELL` 且 `REASON=MATCH`（`REASON=TIMEOUT` 按未到运行时处理）。
 
@@ -141,7 +141,7 @@ M4–M7 不以 M3 为硬前置（它们只走内核 API + `tmpfs_test`）；2026
 
 ### M3 生产面：fd 树 + view 共享 + syscall（0.2.0.1）
 
-> 设计正本：`Docs/SparrowOS_user_call/vfs_0.2.0.1_vfs_usercall.md`。
+> 设计正本：`Docs/vfs/vfs_0.2.0.1_vfs_usercall.md`。
 > 与旧 M3 的差异（D9–D12）：**不做 handle 表、不做 console 泛化、不溶解 initramfs**；
 > fd 直接映射 `file_t*`；用户进程共享 `tmpfs_test` 的私有 view。
 
@@ -196,7 +196,7 @@ open/read/write 语义；M4–M7 是纯内核层补全，不阻塞 syscall 接�
 |---|---|---|---|---|---|
 | M7-1 | dcache 回收 | `dcache_prune_unused` / `prune_all`、LRU、计数上限、`d_mount_count` 保护；`tmpfs_test prune` | `src/vfs/dcache.cpp`、`src/vfs/test/tmpfs_test_cmds.cpp` | prune 前后 `getdents/stat/open` 结果完全一致（证明 dcache 只是缓存） | M |
 | M7-2 | 泄漏与计数 | churn（反复建/删/改名）+ 强制 umount；断言 sb/dentry/inode/file/chunk 全归零 | `src/vfs/test/tmpfs_test_cmds.cpp`、`tests/tmpfs/0.2.0/churn.tmt` | `leakcheck` 全 0；`status` 未初始化 | M |
-| M7-3 | 全矩阵 + 文档收尾 | 跑全部 `.tmt` + SCRIPT smoke；契约矩阵 tmpfs 列逐行填结果；结构草案/台账同步；`vfs_0_2_draft` 的 0.2.0 行改「已过」 | `Docs/SparrowOS_user_call/*`、`Docs/SparrowOS_user_call/vfs_stability_ledger_draft.md` | 文档与实测一致；没有「未验证却标绿」的行 | M |
+| M7-3 | 全矩阵 + 文档收尾 | 跑全部 `.tmt` + SCRIPT smoke；契约矩阵 tmpfs 列逐行填结果；结构草案/台账同步；`vfs_0_2_draft` 的 0.2.0 行改「已过」 | `Docs/SparrowOS_user_call/*`、`Docs/vfs/vfs_stability_ledger_draft.md` | 文档与实测一致；没有「未验证却标绿」的行 | M |
 | M7-4 | 验收证据归档 | TCG/SPDB 输出、`RESULT/REASON`、`.tmt` 结果摘要入 `../real_mechain_test/`（机器事实与日志路径不进 kernel 仓） | `../real_mechain_test/docs/` | 报告可复现；kernel 仓只留机制结论 | S |
 
 ---
@@ -357,10 +357,10 @@ WP: <编号>
 
 ## 10. 参考
 
-- `Docs/SparrowOS_user_call/vfs_0_2_draft.md` §11（切片与判绿）、§4（契约矩阵）
-- `Docs/SparrowOS_user_call/vfs_0_2_0_tmpfs_struct_draft.md` §5（功能矩阵）、§6（不变量/锁）、
+- `Docs/vfs/vfs_0_2_draft.md` §11（切片与判绿）、§4（契约矩阵）
+- `Docs/vfs/vfs_0_2_0_tmpfs_struct_draft.md` §5（功能矩阵）、§6（不变量/锁）、
   §7（关键算法）、§8（施工顺序）、§9（风险）
-- `Docs/SparrowOS_user_call/tmpfs_test_cmd_draft.md` §5（命令）、§6（SPDB）、§10（验收）
+- `Docs/vfs/tmpfs_test_cmd_draft.md` §5（命令）、§6（SPDB）、§10（验收）
 - `Docs/LockDiscipline.md`（锁分法与锁序唯一总表）
 - `Docs/CONSTITUTION.md` §1.3（构建）、§3.3（锁）、§7（史官纪律）
 - `Tools/spdb/README.md`、`Tools/kshell-ci/run-script.sh`

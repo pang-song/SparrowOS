@@ -7,7 +7,7 @@
  *   · `vfs_path_walk`   从起点（view 根 或 base）解析整条路径，返回 (mnt, dentry)；
  *   · `vfs_path_parent` 解析父目录 + 分离最后一段名字（mkdir/unlink/create 用）。
  *
- * 语义契约（`Docs/SparrowOS_user_call/vfs_0_2_0_tmpfs_struct_draft.md`）：
+ * 语义契约（`Docs/vfs/vfs_0_2_0_tmpfs_struct_draft.md`）：
  *   · §3.2 —— view/mount/`..`：绝对路径从 `view->root` 起；`..` 到某个 mount 的
  *     `mnt_root` 时，有 `mnt_parent` 就跨到 `mnt_mountpoint`，否则停在 view 根；
  *   · §3.5 —— dcache 语义：根 dentry 不入哈希；负项只是缓存，不是「不存在」证明；

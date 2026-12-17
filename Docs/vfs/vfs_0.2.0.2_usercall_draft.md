@@ -611,10 +611,10 @@ f) **零锁改动**：本版未新增、未换型、未改保护对象与锁序�
 
 ## 11. 参考
 
-- `Docs/SparrowOS_user_call/vfs_0_2_0_wbs_draft.md`（0.2.0 判绿事实，不改）
-- `Docs/SparrowOS_user_call/vfs_0.2.0.1_vfs_usercall.md`（前版契约与三条共同边界）
+- `Docs/vfs/vfs_0_2_0_wbs_draft.md`（0.2.0 判绿事实，不改）
+- `Docs/vfs/vfs_0.2.0.1_vfs_usercall.md`（前版契约与三条共同边界）
 - `Docs/SparrowOS_user_call/uabi_versioning_draft.md` §5.2 / §9
-- `Docs/SparrowOS_user_call/vfs_0_2_draft.md` §4（契约矩阵）/ §11（切片）/ §12（ABI 面）
+- `Docs/vfs/vfs_0_2_draft.md` §4（契约矩阵）/ §11（切片）/ §12（ABI 面）
 - `Docs/LockDiscipline.md`（本版预计零改动）
 - `Docs/CONSTITUTION.md` §1.2（构建入口）/ §3.3（锁）/ §7（史官纪律）
 - `src/include/abi/usercall_abi.h`、`src/user/syscall.cpp`（接线落点）

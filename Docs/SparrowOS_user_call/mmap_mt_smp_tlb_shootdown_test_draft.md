@@ -18,7 +18,7 @@
 >
 > 上游/权威（只引用、不覆盖）：
 > - `Docs/SparrowOS_user_call/thread_cpu_mask_getcpu_draft.md`（工具契约与实测）
-> - `Docs/SparrowOS_user_call/vfs_0.2.2_tmpfs_mmap.md`（0.2.2 实现事实与 R-07 边界）
+> - `Docs/vfs/vfs_0.2.2_tmpfs_mmap.md`（0.2.2 实现事实与 R-07 边界）
 > - `Docs/SparrowOS_user_call/spawn_thread_process_draft.md`、`futex_0_1_draft.md`、
 >   `futex_pc_acceptance_draft.md`、`user_terminate_signal_draft.md`
 > - `Docs/SparrowOS_user_call/uabi_versioning_draft.md`

@@ -216,7 +216,7 @@ ul01_app(upc_futex apps/upc_futex/main.cpp)
 ul01_app(upc_futex_ms apps/upc_futex/main.cpp)
 target_compile_definitions(ul_0_1_upc_futex_ms PRIVATE PC_PROFILE_MS)
 
-# 0.2.0.1 VFS 用户态闭环（Docs/SparrowOS_user_call/vfs_0.2.0.1_vfs_usercall.md §5）：
+# 0.2.0.1 VFS 用户态闭环（Docs/vfs/vfs_0.2.0.1_vfs_usercall.md §5）：
 #   uvfs       —— 程序 A：openat("/u.txt", O_CREAT|O_RDWR|O_TRUNC) → 写 hello
 #                 → lseek → read 回 → fstat size=5 → close → UVFS_OK；
 #   uvfs_check —— 程序 B：**另一个进程**只读 openat("/u.txt") → read 5 字节
@@ -238,7 +238,7 @@ ul01_app(uvfs_ns apps/uvfs_ns/main.cpp)
 ul01_app(ufaultin apps/ufaultin/main.cpp)
 
 # 0.2.2 第 3 步：文件背衬 MAP_PRIVATE + munmap/mprotect 文件背衬 + sweep 收口
-# （Docs/SparrowOS_user_call/vfs_0.2.2_tmpfs_mmap.md §4.2 分组 A/C）。
+# （Docs/vfs/vfs_0.2.2_tmpfs_mmap.md §4.2 分组 A/C）。
 #   ummap_file       —— 主通过程序（T-MM-02/03/06/07/11/12/13/14/10① + mprotect 文件背衬）；
 #   ummap_trunc_kill —— T-MM-10② 截断后访问未播种被截页 → #PF kill 独立条目；
 #   ummap_eof_kill   —— D7/R-02 越 EOF 整页访问 → #PF kill 独立条目。

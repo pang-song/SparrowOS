@@ -3,7 +3,7 @@
 /* ────────────────────────────────────────────────────────────────────────
  * vfs/initramfs_dissolve.h — VFS 0.2.1 B3：initramfs v2 → tmpfs 根溶解器
  *
- * 契约来源：Docs/SparrowOS_user_call/vfs_0.2.1_dissolve_prepare.md §5 B3 /
+ * 契约来源：Docs/vfs/vfs_0.2.1_dissolve_prepare.md §5 B3 /
  *           §6.4 / §7 / §8；镜像格式 Docs/fs/initramfs_format/format_v2_draft.md。
  *
  * 溶解语义：
