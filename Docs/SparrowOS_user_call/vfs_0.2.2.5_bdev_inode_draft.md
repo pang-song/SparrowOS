@@ -878,6 +878,3 @@ KURD_t (*evict)(content_host_t* h, uint64_t off, chunk* c);
   放 `src/fs/bdev` 还是块层 `src/block`（建议 VFS 侧，因宿主是 inode）。D0-4 已定侵入链
   布局（§2.1.1）与 minor 注册时冻结；完整设备注册表/发现/命名/生命周期归属仍推迟
   0.2.7，本跳不为它提前冻结外部 ABI。
-- **`kLocked` 删除后的 `chunk_layout_deself_flags_draft.md` 同步**：该未跟踪草案仍保留
-  旧 flags 表，Implement/提交时同步清理（不改变代码真值，以 `src/include/ummu/chunk.h`
-  为准）。
