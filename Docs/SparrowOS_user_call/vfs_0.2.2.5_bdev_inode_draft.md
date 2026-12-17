@@ -42,7 +42,7 @@
 |---|---|---|
 | **D0-1** | **mmap 写脏可见性 = 「PTE dirty bit 扫描」+「首次 writable 映射/写」两条都做；不搞「保守写脏」落后路径** | ① 绝不因为在 `mmap()` 建 binding 就把整窗/未触页标脏；② 页第一次以可写 PTE 装进页表、或经 `write()/pwrite()` 写入时，立即在 chunk 上置 `kDirty`；③ 此后用户在已映射可写 PTE 上的 store 不再触发 #PF，由 `msync`/`fsync`/`close`/`sync`/`evict` 前扫描 PTE D 位补抓；④ 扫描清 D 后必须失效对应 TLB，保证之后的新写能重新置 D |
 | **D0-2** | 沿用 `794c432e` 的 chunk 新布局 | `chunk.raw_meta`（`order[0:5]` / `state[6:11]` / `flags[12:23]` / 保留 `[24:63]`）；`kDirty/kWriteback/kLocked/kUptodate/kAccessed/kDetached` 位已定义、`kDetached` 已使用；**chunk 不再携带窗口偏移**，所有按 chunk 操作的新接口必须显式带 page_index key（字节偏移/页号），不得从 `chunk*` 反推偏移 |
-| **D0-3** | **0.2.2.5 块设备查询接口只做两个 ioctl：`BLKSSZGET`（逻辑块大小）与 `BLKGETSIZE`（512 字节扇区容量）；其它块设备身份/归属/生命周期体系全部推迟到 0.2.7** | 0.2.2.5 不实现：`BLKGETSIZE64` 或其它块 ioctl、`/dev` 自动设备树/devtmpfs/udev 等价物、sysfs/uevent/设备属性面、NVMe Identify 元信息导出（NGUID/UUID/EUI64/序列号/型号/固件版本等）、GPT/MBR 分区解析与 `/dev/...pN` 分区设备、PARTUUID/Type GUID/Disk GUID/`by-*` 符号链接、热插拔/namespace 增删/容量变更事件、完整设备注册表所有权与 unregister/offline 生命周期重构。0.2.2.5 只保留测试夹具所需的静态 `bdev_register` 与最小 bdev inode 生命周期 |
+| **D0-3** | **0.2.2.5 块设备查询接口只做两个 ioctl：`BLKSSZGET`（逻辑块大小）与 `BLKGETSIZE64`（64 位字节容量）；其它块设备身份/归属/生命周期体系全部推迟到 0.2.7** | 0.2.2.5 不实现：`BLKGETSIZE`（旧 32 位/扇区接口）或其它块 ioctl、`/dev` 自动设备树/devtmpfs/udev 等价物、sysfs/uevent/设备属性面、NVMe Identify 元信息导出（NGUID/UUID/EUI64/序列号/型号/固件版本等）、GPT/MBR 分区解析与 `/dev/...pN` 分区设备、PARTUUID/Type GUID/Disk GUID/`by-*` 符号链接、热插拔/namespace 增删/容量变更事件、完整设备注册表所有权与 unregister/offline 生命周期重构。0.2.2.5 只保留测试夹具所需的静态 `bdev_register` 与最小 bdev inode 生命周期 |
 
 ### 0.2 本切片要做什么（来自 `vfs_0_2_draft.md` §11）
 
@@ -63,7 +63,7 @@
 | 块设备身份/元信息面（sysfs/uevent 等价物、NVMe Identify 元信息、序列号/NGUID/UUID 等） | 0.2.7 | 0.2.2.5 只用 `stat/fstat` 与两个 ioctl 查询；不建设备属性面 |
 | GPT/MBR 分区解析、分区块设备、PARTUUID/Type GUID/Disk GUID、`by-*` 符号链接 | 0.2.7 | 0.2.2.5 只操作整盘 bdev，不做分区发现与身份持久化 |
 | 完整设备表所有权、热插拔/namespace 增删/容量变更、unregister/offline 全生命周期体系 | 0.2.7 | 本跳只为测试静态注册现有 NVMe gendisk + 最小 pin 防悬垂；不设计通用设备模型 |
-| `BLKGETSIZE64` 及其它块设备 ioctl（`BLKPBSZGET`/`BLKROGET`/`BLKRRPART`/NVMe passthrough 等） | 0.2.7 | D0-3：本跳 ioctl 白名单只有 `BLKSSZGET` 与 `BLKGETSIZE` |
+| `BLKGETSIZE` 及其它块设备 ioctl（`BLKPBSZGET`/`BLKROGET`/`BLKRRPART`/NVMe passthrough 等） | 0.2.7 | D0-3：本跳 ioctl 白名单只有 `BLKSSZGET` 与 `BLKGETSIZE64` |
 | `/proc` 计数器 | 0.2.7 | 观测先用 kshell/宿主测试 |
 | `fork` / COW / 多进程共享页表模型 | 0.4 | 现有 binding / host 模型不变 |
 | bdev `truncate` / `fallocate` / 扩容 | — | 块设备容量固定；VFS 层继续拒绝非 REG |
@@ -252,9 +252,9 @@ struct file_ops {
   - `fsync` = 全设备脏页回写 + kblk `flush`（若设备支持）；
   - `ioctl` 白名单只支持两个（D0-3）：
     - `BLKSSZGET`（`_IO(0x12,104)`）：返回 `int logical_block_size`；
-    - `BLKGETSIZE`（`_IO(0x12,96)`）：返回设备容量扇区数，单位固定 512 字节
-      （`capacity_bytes / 512`，x86_64 `unsigned long` 8 字节）；
-    - 其它 cmd（含 `BLKGETSIZE64`、`BLKPBSZGET`、`BLKRRPART`、NVMe passthrough 等）
+    - `BLKGETSIZE64`（`_IOR(0x12,114,size_t)`）：返回设备容量字节数
+      （`uint64_t capacity_bytes`，x86_64 8 字节）；
+    - 其它 cmd（含 `BLKGETSIZE`、`BLKPBSZGET`、`BLKRRPART`、NVMe passthrough 等）
       一律 `-ENOTTY`，全部推迟到 0.2.7；
   - `release` 在最后一个 fd 引用关闭时回写脏页 + flush（见 §4.4）；
   - 非 bdev file 的 `ioctl` 仍由 `vfs_ioctl` 返回 `-ENOTTY`。
@@ -535,10 +535,9 @@ KURD_t (*evict)(content_host_t* h, uint64_t off, chunk* c);
   - 现有 `int vfs_ioctl(file_t* f, uint64_t cmd, uint64_t arg)` 签名改/扩为带内核
     staging 的 fops 分派（或保留原函数 + 新增 `vfs_ioctl_user`；实现时选最小侵入）；
   - `BLKSSZGET`（`_IO(0x12,104)`）：向用户缓冲写 `int lbs`（out_len=4）；
-  - `BLKGETSIZE`（`_IO(0x12,96)`）：向用户缓冲写 `unsigned long` 512 字节扇区数
-    （x86_64 8 字节，out_len=8；`capacity_bytes / 512`，不是字节数；Linux 语义如此，
-    勿与 `BLKGETSIZE64` 混淆）；
-  - 其它 cmd（含 `BLKGETSIZE64`）一律 `-ENOTTY`，全部推迟到 0.2.7；tmpfs 普通文件 →
+  - `BLKGETSIZE64`（`_IOR(0x12,114,size_t)`）：向用户缓冲写 `uint64_t capacity_bytes`
+    （容量字节数；x86_64 8 字节，out_len=8）；
+  - 其它 cmd（含旧 `BLKGETSIZE`）一律 `-ENOTTY`，全部推迟到 0.2.7；tmpfs 普通文件 →
     `-ENOTTY`（保持 0.2.0 空桩口径）。
   - 同时 `fill_stat` 对 bdev 输出正确 `st_blksize`；audit 两个出口都可用（audit 源码
     仍走 `ioctl(BLKSSZGET)`，不强制它改用 st_blksize）。
@@ -631,15 +630,15 @@ KURD_t (*evict)(content_host_t* h, uint64_t off, chunk* c);
     运行期只走自有 syscall shim；该选择作为 §8 待拍板项，不阻塞 bdev 机制开发。
 - 系统调用面（实际 audit 用到）：`open/openat`, `fstat`, `lseek`, `pread`,
   `mmap`, `munmap`, `close`, `ioctl(BLKSSZGET)`（容量可用 `lseek(SEEK_END)` 或
-  `ioctl(BLKGETSIZE) * 512`）；输出走 `write`/串口。
+  `ioctl(BLKGETSIZE64)`）；输出走 `write`/串口。
   **注意**：现有 0.2.2.5 已接 `openat/read/fstat/lseek/pread/mmap/munmap/close/fsync`；
-  `ioctl`（仅 `BLKSSZGET` + `BLKGETSIZE`）与 `MAP_NORESERVE` 按 §4 补；`pread` 已是
+  `ioctl`（仅 `BLKSSZGET` + `BLKGETSIZE64`）与 `MAP_NORESERVE` 按 §4 补；`pread` 已是
   现成 syscall（draft §14 第 12 条可更新）。
 - `audit_image.cpp` 移植改动：
   1. `open(path, O_RDONLY)` 目标为块设备节点（如 tmpfs 上测试创建的节点）；
   2. `fstat` 判 `S_ISBLK`；逻辑块大小优先 `ioctl(BLKSSZGET)`，若失败回退
      `st_blksize`（或直接用 `st_blksize`，两出口都在本跳实现）；
-  3. `dev_bytes`：`lseek(SEEK_END)` 或 `ioctl(BLKGETSIZE) * 512`；
+  3. `dev_bytes`：`lseek(SEEK_END)` 或 `ioctl(BLKGETSIZE64)`；
   4. **mmap 改为 `PROT_READ, MAP_SHARED`**（必要时保留 `MAP_NORESERVE`，本跳已接受）：
      - 理由：0.2.2 的 `MAP_PRIVATE` 绑定 `private_file_t`，其源读走 `read_kernel` 且 C9
        禁止回填源页缓存；若 audit 仍用 `MAP_PRIVATE`，验收测到的不是 bdev address_space
@@ -687,15 +686,15 @@ KURD_t (*evict)(content_host_t* h, uint64_t off, chunk* c);
 | B-H07 evict | 干净页丢弃后帧/树/计数回收、再次 fault 重读一致；脏页 evict 先 sync 再丢；`kWriteback`/`kLocked`/`pin_count>0` 跳过；失败不丢帧 |
 | B-H08 msync 区间/标志 | msync 只扫/回写命中 bdev 区间；只读映射 dirty 扫描；非 bdev/private no-op；非法 flags/未对齐 `-EINVAL`；`MS_ASYNC` 默认同步完成 |
 | B-H09 fsync/close | fsync 回写全设备 + 调 fake disk `flush`（若支持）；`f_op->release`/close 最后引用回写，dup 引用未归零不重复刷；无 flush 支持时不报错 |
-| B-H10 ioctl/fstat | `BLKSSZGET` 返回 lbs；`BLKGETSIZE` 返回 512 字节扇区数（`capacity_bytes/512`）；未知 cmd（含 `BLKGETSIZE64`）`-ENOTTY`；`st_blksize/st_size/st_rdev` 正确 |
+| B-H10 ioctl/fstat | `BLKSSZGET` 返回 lbs；`BLKGETSIZE64` 返回容量字节数（`uint64_t capacity_bytes`）；未知 cmd（含旧 `BLKGETSIZE`）`-ENOTTY`；`st_blksize/st_size/st_rdev` 正确 |
 | B-H11 chunk flags 不变量 | 新增消费者不触碰保留位；`raw_meta` 保留 `[24:63]=0`；flags 操作不破坏 order/state；`kDetached` 现有测试仍绿 |
 
 ### 6.2 内核/用户态 TCG KVM（SCRIPT 前端）
 
 - 新增 SCRIPT `bdev_smoke.txt`（或拆 `vfs_bdev_smoke.txt`）：
   1. 创建块设备节点（mknod/测试夹具），`fstat` 检查 `S_IFBLK`、size、blksize、rdev；
-  2. `ioctl(BLKSSZGET)` 返回预期 lbs、`ioctl(BLKGETSIZE)` 返回预期 512 字节扇区数；
-     `open` bad rdev → `-ENODEV`；未知 ioctl（含 `BLKGETSIZE64`）→ `-ENOTTY`；
+  2. `ioctl(BLKSSZGET)` 返回预期 lbs、`ioctl(BLKGETSIZE64)` 返回预期容量字节数；
+     `open` bad rdev → `-ENODEV`；未知 ioctl（含旧 `BLKGETSIZE`）→ `-ENOTTY`；
   3. 用户程序读设备页（`pread`）与页缓存命中计数（若加观测）/ 写页 → `fsync`/`close` → 重开读回；
   4. `mmap(MAP_SHARED, PROT_READ|PROT_WRITE)` 写 → `msync(MS_SYNC)` → 重读/另一映射一致；
   5. **PTE D 扫描专项**：第一次写 → msync → 清脏后**直接写映射地址**（不再经 syscall）→
@@ -731,8 +730,8 @@ KURD_t (*evict)(content_host_t* h, uint64_t off, chunk* c);
 |---|---|---|---|
 | **S0 契约收口** | 本规划评审；确认 §8 待拍板项；更新 `content_tree_draft.md`/`LockDiscipline.md` 的接口漂移记录（不改历史草案正文） | 文档 + 拍板记录 | 设计方审阅 |
 | **S1 状态位与宿主接口**（**部分完成 2026-12-17**：scan API + `note_writable_map` 公共出口已落地，见 §1.3；余项待做） | 消费 `kDirty/kWriteback/kLocked/kUptodate/kAccessed` 约定；`content_host_ops` 追加 `sync(h,off,c)` / `evict(h,off,c)` / `note_writable_map(h,off,c,pages)`（末尾追加保持旧初始化）；通用 inode host 慢路径支持 `readpage_paddr`、置 `kUptodate`；`AddressSpace::scan_clear_pte_dirty`（AS 锁内清 D + 锁外 TLB 失效）；UMMU helper `mark_dirty_from_ptes` 与回写驱动 helper；宿主单测（B-H04/H05/H06/H11 的接口层） | `host.h`、`vfs_types.h`、`AddresSpace.h/.cpp`、`ummu` helper、`inode_host.cpp`、`tests` | 必须有可编译宿主测试；改锁序同步 `LockDiscipline.md`；scan 真实页表路径需后续内核/TCG 验证 |
-| **S2 bdev 核心** | 全局 bdev 表（注册/查找/dev_t/pin-unpin）；`bdev_inode_t`（`inode_t` + `CONTENT_BLOCK` + bdev 私有 I/O 字段）+ 伪 sb 生命周期；`bdev_host_ops`（load_or_found / sync / evict / range_ok / release）；`readpage_paddr` → kblk read；`read/write` 页缓存路径（部分页 RMW、边界、LBS 校验）；`ffsync` 回写+flush；`ioctl` 回调（仅 `BLKSSZGET` + `BLKGETSIZE`）；用 `fake_gendisk` 宿主单测 B-H01..H03/H06..H10 | `src/include/fs/bdev/*`、`src/fs/bdev/*.cpp`、CMake 新 OBJECT 库（按模块化纪律）、`src/tests/bdev_host_test.cpp` + Makefile | S1；`build_image.sh` 可编；宿主单测全绿 |
-| **S3 VFS/syscall 接线** | `vfs_mknod` 节点接线（不改 tmpfs 形状）+ `do_mknod(133)`；`vfs_open` 解析 `S_IFBLK` 到 bdev inode；`vfs_read/vfs_write` 扩 `S_IFBLK` 取 `i_rwsem`；`fill_stat` LBS/size；`vfs_ioctl` + `do_ioctl(16)`（仅 `BLKSSZGET` + `BLKGETSIZE`）；`usys_mmap::check_file` 放 `S_IFBLK` + `USER_MAP_NORESERVE`；`mprotect` bdev writable 标脏；`do_msync(26)` + `vfs` 区间回写；`f_op->release` close 接线；ABI 头/文档更新 | `vfs_types.h`、`open.cpp`、`file.h`、`fd_table.cpp`、`syscall.cpp`、`usercall_abi.h`、`mmap_validate.h`、文档 | S2；宿主 VFS/bdev 单测；ABI layout 测试；TCG 基础 open/read/mmap/ioctl/msync smoke |
+| **S2 bdev 核心** | 全局 bdev 表（注册/查找/dev_t/pin-unpin）；`bdev_inode_t`（`inode_t` + `CONTENT_BLOCK` + bdev 私有 I/O 字段）+ 伪 sb 生命周期；`bdev_host_ops`（load_or_found / sync / evict / range_ok / release）；`readpage_paddr` → kblk read；`read/write` 页缓存路径（部分页 RMW、边界、LBS 校验）；`ffsync` 回写+flush；`ioctl` 回调（仅 `BLKSSZGET` + `BLKGETSIZE64`）；用 `fake_gendisk` 宿主单测 B-H01..H03/H06..H10 | `src/include/fs/bdev/*`、`src/fs/bdev/*.cpp`、CMake 新 OBJECT 库（按模块化纪律）、`src/tests/bdev_host_test.cpp` + Makefile | S1；`build_image.sh` 可编；宿主单测全绿 |
+| **S3 VFS/syscall 接线** | `vfs_mknod` 节点接线（不改 tmpfs 形状）+ `do_mknod(133)`；`vfs_open` 解析 `S_IFBLK` 到 bdev inode；`vfs_read/vfs_write` 扩 `S_IFBLK` 取 `i_rwsem`；`fill_stat` LBS/size；`vfs_ioctl` + `do_ioctl(16)`（仅 `BLKSSZGET` + `BLKGETSIZE64`）；`usys_mmap::check_file` 放 `S_IFBLK` + `USER_MAP_NORESERVE`；`mprotect` bdev writable 标脏；`do_msync(26)` + `vfs` 区间回写；`f_op->release` close 接线；ABI 头/文档更新 | `vfs_types.h`、`open.cpp`、`file.h`、`fd_table.cpp`、`syscall.cpp`、`usercall_abi.h`、`mmap_validate.h`、文档 | S2；宿主 VFS/bdev 单测；ABI layout 测试；TCG 基础 open/read/mmap/ioctl/msync smoke |
 | **S4 NVMe 注册与节点夹具** | NVMe namespace ready 后静态 `bdev_register`（gendisk + 最小 pin/unpin 回调）；测试用 mknod 节点创建入口/脚本；bdev 观测计数（可选最小：readpage/sync 次数，宿主测试/kshell）；NVMe offline pin 防呆验证；**不做**通用设备发现/元信息/分区/热插拔（0.2.7） | NVMe init 接线、bdev 表 glue、kshell/tmpfs_test 测试命令或脚本 | S3；TCG/KVM 能用真实盘读页/写回；无 PANIC |
 | **S5 audit-rt 移植与验收** | audit-rt 容器/printf/syscall shim；`audit_image.cpp` 改 `MAP_SHARED|PROT_READ` + `ioctl`/`st_blksize`；`audit` guest app 构建打包；SCRIPT `bdev_audit_smoke`；good/mutated 镜像比对；触页懒加载观测；mmap 写→msync→重读一致专项；全回归 + FPU 检查 | guest audit app、SCRIPT、real_mechain_test 侧机器配置/镜像（不在 kernel 仓）、验证记录 | S3/S4；验收矩阵 §5.2 全绿；draft 记录本跳结论（不升 spec，待冷却） |
 
@@ -743,7 +742,7 @@ KURD_t (*evict)(content_host_t* h, uint64_t off, chunk* c);
 - S3 不实现主动驱逐/kswapd/swap；`evict` 只在 host ops/host test 可调；
 - 不提前做 `/dev` 自动树、`/proc`、RavenFS、swap、`fork`；
 - 不提前做任何 0.2.7 的块设备身份/归属/生命周期体系：sysfs/uevent、NVMe Identify 元信息导出、GPT/MBR 分区解析、PARTUUID/GUID、`by-*` 软链、热插拔/namespace 增删/容量变更事件；
-- 不实现 `BLKSSZGET`/`BLKGETSIZE` 之外的块设备 ioctl（含 `BLKGETSIZE64`）；
+- 不实现 `BLKSSZGET`/`BLKGETSIZE64` 之外的块设备 ioctl（含旧 `BLKGETSIZE`）；
 - 不把机器路径/MAC/序列号/镜像名写进 kernel 仓（§7.8 宪法）。
 
 ---
@@ -766,7 +765,7 @@ KURD_t (*evict)(content_host_t* h, uint64_t off, chunk* c);
 | B-R10 | 0.2.2.5 顺手做 kswapd/主动驱逐，与 0.2.3 混跳 | S2 只交付 `evict` 实现与可调测试；无后台线程、无水位触发（R18） |
 | B-R11 | 4K 页缓存与设备 LBS 不对齐导致读写错页 | 注册/打开时要求 `lbs <= 4096 && 4096 % lbs == 0`，否则拒绝；测试覆盖 512/4K/8K 拒绝 |
 | B-R12 | `msync` 走 class 2 BLOCK 的 IF=0 分支时睡眠 panic/死锁 | `msync`/`mknod`/`ioctl` 统一 class 1 SHADOW；ABI 表/分发器同改 |
-| B-R13 | 0.2.2.5 顺手扩成设备信息/生命周期大工程（sysfs、NVMe Identify 元信息、GPT 分区、热插拔、unregister 全生命周期），拖垮数据面主线 | D0-3 硬边界：0.2.2.5 只做 `BLKSSZGET` + `BLKGETSIZE` 两个查询 ioctl；其余全部 0.2.7；review 发现越界即拆出 |
+| B-R13 | 0.2.2.5 顺手扩成设备信息/生命周期大工程（sysfs、NVMe Identify 元信息、GPT 分区、热插拔、unregister 全生命周期），拖垮数据面主线 | D0-3 硬边界：0.2.2.5 只做 `BLKSSZGET` + `BLKGETSIZE64` 两个查询 ioctl；其余全部 0.2.7；review 发现越界即拆出 |
 
 ### 8.2 待设计方确认的默认口径（不阻塞 S1 开工）
 
