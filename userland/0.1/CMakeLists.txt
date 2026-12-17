@@ -328,3 +328,6 @@ add_custom_command(TARGET ul_${GEN_TAG}_mmap_cow_mt POST_BUILD
 
 # 2026-12-17 W2：格式化输出轮子自检（用户态 TCG app，SCRIPT 入口 scripts/kshell/uprintf_selftest.txt）
 ul01_app(uprintf_selftest apps/uprintf_selftest/main.cpp)
+
+# 2026-12-17 W3：字符串/内存原语自检（SCRIPT 入口 scripts/kshell/ustring_selftest.txt）
+ul01_app(ustring_selftest apps/ustring_selftest/main.cpp)

@@ -331,6 +331,15 @@
       "src": "${PROJECT_ROOT}/scripts/kshell/uthreads_avx512.txt"
     },
     {
+      "dest_path": "/tests/ustring_selftest",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ustring_selftest",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/ustring_selftest.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/ustring_selftest.txt"
+    },
+    {
       "dest_path": "/tests/uprintf_selftest",
       "src": "${PROJECT_ROOT}/userland/0.1/build/uprintf_selftest",
       "permission": "0755"
