@@ -256,7 +256,7 @@ const phys_window_env_t g_window_env = {nullptr, &env_ram_va};
  *
  * 做法：向 page_allocator_v2 要 32 MiB 连续页（state=dma，不再被它发放），
  * 用 init_heap_v3 的算法在其上建第二个堆；env->heap 指向它。
- * **不动 init.ld**：init 的 2 MiB 主堆继续服务其余 init 逻辑，两者互不挤占。
+ * **不动 init_v4.ld**：init 的 2 MiB 主堆继续服务其余 init 逻辑，两者互不挤占。
  *
  * 容量依据：fr 硬上限（4096 块快照 ≈ 1M 条）理论上要 ~100 MiB；32 MiB 覆盖
  * ~30 万条，远超当前真实脏卷（4.6 万条）。超限时 insert 返回 false，

@@ -14,7 +14,7 @@
 //   - 无锁（单线程），无多堆支持（每个二进制一个堆实例）
 //
 // 两个世界各自一份实例与接线（算法 TU = src/init/init_heap_v3.cpp 共用）：
-//   · init.elf  — g_init_heap，数据面 = 链接期 .heap（init.ld），
+//   · init.elf  — g_init_heap，数据面 = 链接期 .heap（init_v4.ld），
 //                 接线 TU = src/init/init_heap_new.cpp；
 //   · panic.elf — g_panic_heap，数据面 = panic_pmem 要的 128MiB 连续页，
 //                 位图紧跟其后；两者都经物理访问窗（vbase + PA）访问，

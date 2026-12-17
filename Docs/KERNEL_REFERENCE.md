@@ -14,9 +14,7 @@ kernel/
 ├── CMakeLists.txt              顶层：项目配置 + 模块分发 + kernel.elf（init/panic 见各自子档）
 ├── toolchain.cmake             编译器/汇编器/链接参数
 ├── kld.ld                      kernel.elf 链接脚本（活跃）
-├── init.ld                     init.elf 链接脚本（活跃）
-├── init_v4.ld                  MMU v4 在用/在试的 init 布局（见 init_init/ 草案）
-├── linker_for_kernel.ld        遗留，未使用
+├── init_v4.ld                  init.elf 的唯一权威链接脚本（v4 布局）
 └── src/
     ├── arch/x86_64/
     │   ├── boot/               启动入口（kinit、kernel_entry.asm、mem_init）
@@ -226,7 +224,7 @@ kld.ld 的 `/DISCARD/` 显式拒绝 `.init_array`/`.tdata`/`.gcc_except_table` �
 宪法 §3.4 禁止清单对应的段；`.ltext` 故意**不**在 DISCARD 里（clang orphan
 陷阱必须暴露，见 §1.2 事故复盘）。
 
-### init.elf（`init.ld`）
+### init.elf（`init_v4.ld`）
 
 ```
 ENTRY(_init_entry)
@@ -236,9 +234,8 @@ INIT_STACK_SIZE = 64K
 INIT_HEAP_SIZE = 2M
 ```
 
-> `init_v4.ld` 是 MMU v4 改造期的 init 布局草案，与 `Docs/init_init/` 下文档配套；
-> 当前 `cmake/link-options.cmake` 仍只引用 `init.ld` / `kld.ld`。启动验证前先确认构建
-> 实际用的是哪个脚本，不要混用。
+> `init.elf` 只认 `init_v4.ld`（5 PT_LOAD、基址 32T、栈 guard 空洞）；
+> 旧 `init.ld` / `linker_for_kernel.ld` / `pid_module.ld` 已删除。
 
 ---
 
@@ -332,7 +329,6 @@ clang++ -mcmodel=large
 1. **`-fno-use-cxa-atexit`** — 禁用全局析构，内核不优雅退出，只有 panic。
 2. **`PRINT_OUT` 宏** — 控制 kout 输出的条件编译开关，某些模块有、某些模块没有，未统一。
 3. **`#include <efi.h>`** — 某些内核模块直接引用 EFI 头，耦合了 init 世界的 ABI。
-4. **`linker_for_kernel.ld`** — 存在但未使用（`kld.ld` 是活跃的），易误改。
 5. **`src/include/init/` vs `src/include/arch/x86_64/init/`** — 边界模糊，两边都有同层头文件。
 6. **`outsbmodules/tinySTL`** — 疑似不活跃，待设计方决定是否移除。
 7. **`src/fs/` 已消失但旧文档仍引用** — initramfs 代码实际在 `include/initramfs/` 与 `src/init/`。

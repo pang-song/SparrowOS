@@ -42,7 +42,7 @@ loc_code_t phase_3b(mmu_root* kernel_root, mmu_partition* kernel_partition,
 inline bool asset_reg_add(const char* name, void* data) {
     if (!g_asset_registry) return false;
     // 浅拷贝账本铁律：registry 只存 name/data 指针值，栈上对象在作用域结束后必然悬垂。
-    // 用 init.ld .stack 段链接符号做区间检查，命中即收尸（编程错误，不该静默吞掉）。
+    // 用 init_v4.ld .stack 段链接符号做区间检查，命中即收尸（编程错误，不该静默吞掉）。
     const uintptr_t st_lo = (uintptr_t)&__init_stack_start;
     const uintptr_t st_hi = (uintptr_t)&__init_stack_end;
     const uintptr_t nm    = (uintptr_t)name;

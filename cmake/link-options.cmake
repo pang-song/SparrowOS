@@ -23,8 +23,7 @@ set(KERNEL_LINK_OPTS
 )
 
 # init.elf 用 v4 布局（5 PT_LOAD、基址 32T、guard 洞不在任何 PT_LOAD 内）。
-# 老脚本 init.ld 原样保留在盘上（v3 世界：恒等映射、基线 0x101000000），
-# 但不再被构建引用——改链接行为只认这里。
+# init.elf 只认 init_v4.ld；旧 init.ld 已删除。
 set(INIT_LINK_OPTS
     ${COMMON_ELF_LINK_OPTS}
     -T${CMAKE_SOURCE_DIR}/init_v4.ld

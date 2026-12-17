@@ -1,11 +1,9 @@
 ENTRY(_init_entry)
 
 /* ============================================================================
- * init_v4.ld — init.elf 链接脚本（v4 布局候选，与 init.ld 并存）
+ * init_v4.ld — init.elf 的唯一权威链接脚本（v4 布局，已接入 CMake）
  *
- * 老脚本 init.ld 原样保留（v3 世界：恒等映射、基线 0x101000000）。
- * 本脚本是 v4 世界的第一块落地：只改链接布局，不改代码，不进 CMake。
- * 试链接方式见文件末尾注释。
+ * 旧脚本 init.ld / linker_for_kernel.ld 已删除；kernel.elf 只认 kld.ld。
  *
  * 地址世界（见 Docs/init_init/init_v4_init_tmp_table.md / Docs/abi/ 页表切换图）：
  *
@@ -197,15 +195,3 @@ ASSERT((__init_image_end & (INIT_ALIGN - 1)) == 0,
 ASSERT(__init_image_size <= INIT_IMAGE_SIZE,
        "init_v4.ld: image exceeds INIT_IMAGE_SIZE, bump INIT_IMAGE_SIZE deliberately")
 
-/* ============================================================================
- * 试链接（不动 CMake，不覆盖 init.elf）：
- *
- *   cd build
- *   SRC=$(realpath ..)
- *   CMD=$(ninja -t commands init.elf | tail -1)
- *   CMD=${CMD/-T"$SRC/init.ld"/-T"$SRC/init_v4.ld"}
- *   CMD=${CMD/-o init.elf/-o init_v4.elf}
- *   eval "$CMD"
- *
- * （先跑一次 ninja init.elf 保证对象文件是最新的；本脚本只替换 -T 与输出名。）
- * ========================================================================== */
