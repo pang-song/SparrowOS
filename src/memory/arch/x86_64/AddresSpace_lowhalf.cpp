@@ -1089,3 +1089,146 @@ huge_page_unsupported:
     fail.reason = COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY_CANT_SPLIT;
     return fail;
 }
+
+/* ════════════════════════════════════════════════════════════════════════
+ * scan_clear_pte_dirty — 扫描并清除 4K present PTE 的 D 位（0.2.2.5 D0-1）
+ *
+ * 与 protect_low_half_range 同口径的边界校验与错误 KURD：
+ *   · 只接受 4 级页表、页对齐范围（vpn/npages 参数本身按页号给出）、
+ *     低半用户区 [ADDR_VM_BOTTOM, PAGE_LV4_USERSPACE_SIZE)；
+ *   · 上级表项缺页 = 未映射跳过（非法）；1GB/2MB 大页 = FAIL
+ *     BAD_VMENTRY_CANT_SPLIT（无法在不清掉子页表的前提下精确处理）；
+ *   · 只改 PTEEntry.dirty 位（PageTableEntryUnion.pte.dirty），保留 present/
+ *     ppn/RW/US/XD/cache/accessed/global，不动 occupied_size 与 stats。
+ *
+ * 两阶段：AS 写锁内只做页表 CRT 扫描/清位与批量记录（不分配、不发 IPI）；
+ * 出锁后对已清 D 的连续 vpn 区间调用 invalidate_low_half_range（其自身再次
+ * 持 AS 写锁发布 epoch，出锁后做本地刷新 + 跨核 shootdown 等 ACK）。
+ * 清 D 后不失效 TLB 会让处理器继续用缓存的 dirty=1 项，后续 store 不再回写
+ * D 位，因此 TLB 失效必须完成。
+ * ════════════════════════════════════════════════════════════════════════ */
+KURD_t AddressSpace::scan_clear_pte_dirty(uint64_t vpn, uint64_t npages,
+                                          uint64_t* out_vpns, uint32_t cap,
+                                          uint64_t* cursor, uint32_t* out_count)
+{
+    KURD_t success = default_success();
+    KURD_t fail = default_fail();
+    success.event_code = EVENT_CODE_INVALIDATE_TLB;
+    fail.event_code = EVENT_CODE_INVALIDATE_TLB;
+
+    if (out_count != nullptr) *out_count = 0;
+    if (pglv_4_or_5 != PAGE_TBALE_LV::LV_4) {
+        fail.reason = COMMON_FAIL_REASONS::REASON_CODE_NOT_SUPPORT_LV5_PAGING;
+        return fail;
+    }
+    if (cursor == nullptr || out_count == nullptr || out_vpns == nullptr ||
+        cap == 0) {
+        fail.reason = COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY;
+        return fail;
+    }
+    if (npages == 0) {
+        *cursor = vpn;
+        return success;
+    }
+    if (vpn > (UINT64_MAX >> 12) || npages > (UINT64_MAX >> 12) - vpn) {
+        fail.reason = COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY;
+        return fail;
+    }
+    const uint64_t start_vaddr = vpn << 12;
+    const uint64_t end_vaddr   = start_vaddr + (npages << 12);
+    if (start_vaddr < ADDR_VM_BOTTOM || end_vaddr > PAGE_LV4_USERSPACE_SIZE) {
+        fail.reason = COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY;
+        return fail;
+    }
+
+    const uint64_t end_vpn = vpn + npages;
+    uint64_t cur = *cursor;
+    if (cur < vpn) cur = vpn;
+    if (cur >= end_vpn) {
+        *cursor = end_vpn;
+        return success;
+    }
+
+    uint32_t n = 0;
+    bool huge = false;
+    {
+        spinrwlock_interrupt_about_write_guard lock_guard(lock);
+
+        while (cur < end_vpn) {
+            const uint16_t pml4_index  = (cur >> 27) & 0x1FF;
+            const uint16_t pdpte_index = (cur >> 18) & 0x1FF;
+            const uint16_t pde_index   = (cur >> 9)  & 0x1FF;
+            const uint16_t pte_index   =  cur        & 0x1FF;
+
+            const uint64_t pml4_addr =
+                pml4_phybase + pml4_index * sizeof(PageTableEntryUnion);
+            const uint64_t pml4_raw = PHYACC_READU64(pml4_addr);
+            if (!(pml4_raw & PageTableEntry::P_MASK)) { ++cur; continue; }
+            const PageTableEntryUnion pml4e = { .raw = pml4_raw };
+
+            const phyaddr_t pdpt_base = (pml4e.pml4.pdpte_addr << 12) & PHYS_ADDR_MASK;
+            const uint64_t pdpte_addr =
+                pdpt_base + pdpte_index * sizeof(PageTableEntryUnion);
+            const uint64_t pdpte_raw = PHYACC_READU64(pdpte_addr);
+            if (!(pdpte_raw & PageTableEntry::P_MASK)) { ++cur; continue; }
+            if (pdpte_raw & PDPTE::PS_MASK) { huge = true; break; }
+
+            const PageTableEntryUnion pdpte = { .raw = pdpte_raw };
+            const phyaddr_t pde_base = (pdpte.pdpte.PD_addr << 12) & PHYS_ADDR_MASK;
+            const uint64_t pde_addr = pde_base + pde_index * sizeof(PageTableEntryUnion);
+            const uint64_t pde_raw = PHYACC_READU64(pde_addr);
+            if (!(pde_raw & PageTableEntry::P_MASK)) { ++cur; continue; }
+            if (pde_raw & PDE::PS_MASK) { huge = true; break; }
+
+            const PageTableEntryUnion pde = { .raw = pde_raw };
+            const phyaddr_t pt_base = (pde.pde.pt_addr << 12) & PHYS_ADDR_MASK;
+            const uint64_t pte_addr = pt_base + pte_index * sizeof(PageTableEntryUnion);
+            const uint64_t pte_raw = PHYACC_READU64(pte_addr);
+            if (!(pte_raw & PageTableEntry::P_MASK)) { ++cur; continue; }
+
+            PageTableEntryUnion pte = { .raw = pte_raw };
+            if (!pte.pte.dirty) { ++cur; continue; }
+
+            /* cap 满：停在这条尚未清位的 dirty PTE 上，留给下一批，避免
+             * 「已清 D 但没记进 out_vpns」导致宿主漏标脏。 */
+            if (n >= cap) break;
+
+            pte.pte.dirty = 0;
+            PHYACC_WRITEU64(pte_addr, pte.raw);
+            if (out_vpns != nullptr) out_vpns[n] = cur;
+            ++n;
+            ++cur;
+        }
+    }
+
+    *out_count = n;
+    /* 若因 cap 满停在 cur<end_vpn 则 *cursor 就是那条未清 dirty vpn；若正常
+     * 扫完 cur==end_vpn；huge 时 cur 指向命中的大页 vpn。 */
+    *cursor = cur;
+
+    /* 出 AS 写锁：对本次已清 D 的连续 vpn 区间做 TLB 失效（本地精确刷新 +
+     * 定向跨核 shootdown 等 ACK）。out_vpns 按扫描升序，天然有序。 */
+    KURD_t inv_err = success;
+    bool inv_failed = false;
+    uint32_t i = 0;
+    while (i < n) {
+        const uint64_t r_start = out_vpns[i];
+        uint64_t r_len = 1;
+        while (i + r_len < n &&
+               out_vpns[i + r_len] == r_start + r_len) {
+            ++r_len;
+        }
+        KURD_t ik = invalidate_low_half_range(r_start, r_len);
+        if (!inv_failed && error_kurd(ik)) {
+            inv_err = ik;
+            inv_failed = true;
+        }
+        i += static_cast<uint32_t>(r_len);
+    }
+
+    if (huge) {
+        fail.reason = COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY_CANT_SPLIT;
+        return fail;
+    }
+    return inv_failed ? inv_err : success;
+}

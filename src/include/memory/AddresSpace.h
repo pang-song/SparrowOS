@@ -267,6 +267,24 @@ class AddressSpace//到时候进程管理器可以用这个类创建，但是内
      * PTE 改写在 AS 写锁内完成并发布 epoch，出锁后执行同上的本地精确刷新 +
      * 定向跨核 shootdown（等全部目标 ACK 才返回）；供 mprotect 权限刷新使用。 */
     KURD_t protect_low_half_range(uint64_t vpn, uint64_t npages, pgaccess access);
+
+    /* 扫描 [vpn, vpn+npages) 的 4K present 叶子 PTE 的 dirty 位（0.2.2.5 D0-1）：
+     *   · 只处理 present 的 4K 叶子 PTE；上级表项不存在 → 未映射跳过；
+     *   · 命中 1GB/2MB 大页 → 返回 FAIL（BAD_VMENTRY_CANT_SPLIT）；已清部分仍
+     *     会写回 out_vpns 并做 TLB 失效；
+     *   · PTE.dirty==1：在 AS 写锁内清 D 位写回 PTE，并记录该 vpn 到
+     *     out_vpns（最多 cap 条）；写锁内只做页表读写，不分配、不改
+     *     present/ppn/权限/占用账目；
+     *   · cap 满时停在下一条仍为 dirty 的 vpn 并写进 *cursor（不清它，留待
+     *     下一批）；扫到范围尾时 *cursor = vpn+npages。输入 *cursor 为扫描
+     *     起点（经 clamp 到 [vpn, vpn+npages]）；
+     *   · 出 AS 写锁后对已清 D 的连续区间调用 invalidate_low_half_range
+     *     （两阶段：本地刷新 + 跨核 shootdown；绝不在 AS 锁内发 IPI/等待）；
+     *   · 返回 OUT 实际记录数（*out_count），返回成功除非边界/大页/TLB 错误。
+     * 调用方必须是线程态 IF=1、不得持任何 IF=0 自旋锁（含 host.lock）。 */
+    KURD_t scan_clear_pte_dirty(uint64_t vpn, uint64_t npages,
+                                uint64_t* out_vpns, uint32_t cap,
+                                uint64_t* cursor, uint32_t* out_count);
     struct tlb_invalidate_flags{
         uint64_t hardware_addresspace_id;
         uint16_t if_not_currunt_space:1;
