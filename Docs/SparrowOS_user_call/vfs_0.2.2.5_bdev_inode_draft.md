@@ -44,6 +44,7 @@
 | **D0-2** | 沿用 `794c432e` 的 chunk 新布局 | `chunk.raw_meta`（`order[0:5]` / `state[6:11]` / `flags[12:23]` / 保留 `[24:63]`）；`kDirty/kWriteback/kUptodate/kAccessed/kDetached` 位已定义（2026-12-17 设计方：删除 `kLocked`，互斥由 `content_host_t::lock`/content_tree 锁 + `kWriteback`/pin 承担）、`kDetached` 已使用；**chunk 不再携带窗口偏移**，所有按 chunk 操作的新接口必须显式带 page_index key（字节偏移/页号），不得从 `chunk*` 反推偏移 |
 | **D0-3** | **0.2.2.5 块设备查询接口只做两个 ioctl：`BLKSSZGET`（逻辑块大小）与 `BLKGETSIZE64`（64 位字节容量）；其它块设备身份/归属/生命周期体系全部推迟到 0.2.7** | 0.2.2.5 不实现：`BLKGETSIZE`（旧 32 位/扇区接口）或其它块 ioctl、完整 `/dev` 自动设备树/devtmpfs/udev、sysfs/uevent/设备属性面、NVMe Identify 元信息导出（NGUID/UUID/EUI64/序列号/型号/固件版本等）、GPT/MBR 完整身份元信息（PARTUUID/Type GUID/Disk GUID、`by-*` 符号链接）、热插拔/namespace 增删/容量变更事件、完整设备注册表所有权与 unregister/offline 生命周期重构。**唯一纳入的静态夹具**：`kthread_ymir` 启动时把现有 NVMe NS 与现有 GPT 分区建成 `/dev/nvmexny` 与 `/dev/nvmexnypz` 块设备节点（只建节点/分区窗口，不导出 GPT/Identify 元信息、不做动态重扫，见 §5.1）；只保留最小 `bdev_register` 与 bdev inode 生命周期 |
 | **D0-4** | **控制器 / 导出的 gendisk / bdev 表条目用侵入式双链表组织（设计方 2026-12-17 提议）** | `NVMe_Controller` 嵌链节点挂 NVMe 活动控制器链表；`kblk::gendisk` 基类嵌链节点挂导出的 gendisk 链；`bdev_entry_t` 嵌链节点挂 bdev 表链并内嵌整盘 `kblk::block_device` 值窗口（可拷贝的 `block_device` 本身不嵌节点）。dev_t 的 minor 在注册时分配并冻结在 entry 中，不用链位置/下标/指针编码。详见 §2.1 |
+| **D0-5** | **dev_t 编码 / bdev 表落点采用最小口径（设计方 2026-12-17 拍板：同意作为 0.2.2.5 的临时凑合方案）** | ① 采用「全局 bdev 表 + 共享 bdev inode + 伪 bdevfs sb」；② `major/minor` 按 Linux 风格编码现在冻结，minor 在 `bdev_register` 注册时单调分配并冻结，不随链位置/下标/指针变化；③ bdev 表落点归 **VFS 模块**：`src/include/fs/bdev/` + `src/fs/bdev/`（具体文件名施工时按模块化纪律定），不放 `src/block`；④ D0-4 侵入链布局与 minor 注册时冻结不变；完整设备注册表/发现/命名/生命周期归属仍推迟到 0.2.7，本跳不为它提前冻结外部 ABI。**这是 0.2.2.5 临时凑合方案，非 0.2.7 最终生命周期体系**。详见 §2.1 / §8.2 |
 
 ### 0.2 本切片要做什么（来自 `vfs_0_2_draft.md` §11）
 
@@ -165,8 +166,9 @@
 
 ### 2.1 对象模型：全局 bdev 表 + 共享 bdev inode
 
-为了避免「同一设备两个 mknod 节点各有一棵页缓存」的双真值，**规划默认**采用 Linux `bdev`
-相似的两层身份：
+为了避免「同一设备两个 mknod 节点各有一棵页缓存」的双真值，**已确认（D0-5，2026-12-17）
+作为 0.2.2.5 最小/临时口径**采用 Linux `bdev` 相似的两层身份（「全局 bdev 表 + 共享 bdev
+inode + 伪 bdevfs sb」）；完整设备注册表/发现/命名/生命周期归属仍推迟到 0.2.7：
 
 ```
 路径节点 inode（tmpfs S_IFBLK，带 i_rdev）
@@ -182,10 +184,12 @@
   既是 `content_host_t` 宿主，也是 `file_t::f_inode`（打开设备后 `fstat(fd)` 看它的
   `mode=S_IFBLK`、`i_rdev`、`i_size=capacity_bytes`、`st_blksize=logical_block_size`）。
   多个路径节点、多次 `open`、多个 `MAP_SHARED` 共享同一个 bdev inode / 页缓存。
-- **bdev inode 所属 sb**：规划默认建一个不被用户 view 挂载的伪 superblock（`bdevfs`），
+- **bdev inode 所属 sb**：已确认（D0-5）建一个不被用户 view 挂载的伪 superblock（`bdevfs`），
   提供 `alloc_inode/destroy_inode/statfs`；`fill_stat` 的 `st_dev` 有稳定来源。
   不入 inode 身份缓存路径解析，仅作为 inode 所有者/销毁回调宿主。
-- **bdev 表 API（建议，放 `src/include/fs/bdev/` 或 `src/include/block/bdev.h`，名字随设计方）**：
+- **bdev 表 API 与目录落点（已确认，D0-5）**：归 **VFS 模块**，落点 `src/include/fs/bdev/`
+  （头）与 `src/fs/bdev/`（实现），不放 `src/block`（宿主是 inode）；具体文件名与 API
+  命名由施工时按模块化纪律确定，以下签名为 0.2.2.5 最小口径形状（非 0.2.7 外部 ABI）：
   ```cpp
   struct bdev_entry_t; // 内部：gendisk*、block_device whole window、bdev inode_t*、rdev/minor、链节点
   KURD_t bdev_register(kblk::gendisk* disk, const char* name,
@@ -194,14 +198,15 @@
   int    bdev_lookup_inode(uint32_t rdev, inode_t** out);  // 带引用返回 bdev inode
   int    bdev_open_node(inode_t* node_inode, uint32_t flags, file_t** out);
   ```
-  - **dev_t 编码（规划默认，需最终确认）**：沿用 Linux 32-bit `new_encode_dev` 风格的
-    `major/minor` 拆位；首个 block major 建议固定为 Linux 常用动态块 major（如 259）或
-    统一 `BDEV_MAJOR`。**minor 在 `bdev_register` 时单调分配并保存进 `bdev_entry_t`，
-    绝不用链表下标/遍历顺序/entry 指针编码**——侵入链的位置会变化，而一旦暴露
-    `stat.st_rdev` 就必须保持稳定。0.2.2.5 只增不回收；minor 回收/复用规则与分区
-    minor 规划留 0.2.7。`st_rdev` 与 `mknod` 的 `dev` 使用同一编码，节点 inode 的
-    `i_rdev` 存 `uint32_t`（与现有 `vfs_mknod` 签名一致）；`mknod`/节点 `i_rdev`/
-    `fstat.st_rdev` 三者必须一致。
+  - **dev_t 编码（已确认，D0-5，2026-12-17 冻结）**：沿用 Linux 32-bit `new_encode_dev`
+    风格的 `major/minor` 拆位；首个 block major 固定取 Linux 常用动态块 major（如 259）
+    或统一 `BDEV_MAJOR`（施工时按该口径定值后冻结）。**minor 在 `bdev_register` 时单调
+    分配并保存进 `bdev_entry_t`，绝不用链表下标/遍历顺序/entry 指针编码**——侵入链的
+    位置会变化，而一旦暴露 `stat.st_rdev` 就必须保持稳定。0.2.2.5 只增不回收；minor
+    回收/复用规则与分区 minor 规划留 0.2.7。`st_rdev` 与 `mknod` 的 `dev` 使用同一编码，
+    节点 inode 的 `i_rdev` 存 `uint32_t`（与现有 `vfs_mknod` 签名一致）；`mknod`/节点
+    `i_rdev`/`fstat.st_rdev` 三者必须一致。该编码是 0.2.2.5 临时凑合方案（最小口径），
+    完整设备注册表/发现/命名/生命周期归属仍推迟到 0.2.7，本跳不为它提前冻结外部 ABI。
   - **发现/注册时序（0.2.2.5 最小口径）**：不做通用设备发现/udev 等价物；NVMe 的
     gendisk 在控制器 ready 后创建；`kthread_ymir` 在 `nvme_parallel_init_all()` 之后
     调用 `bdev_create_dev_nodes()`：为每个 NVMe NS 静态 `bdev_register` 整盘，用
@@ -826,7 +831,7 @@ KURD_t (*evict)(content_host_t* h, uint64_t off, chunk* c);
 
 ---
 
-## 8. 风险、止损与待拍板
+## 8. 风险、止损与已确认口径
 
 ### 8.1 风险（补充 `vfs_0_2_draft.md` §13）
 
@@ -846,7 +851,7 @@ KURD_t (*evict)(content_host_t* h, uint64_t off, chunk* c);
 | B-R12 | `msync` 走 class 2 BLOCK 的 IF=0 分支时睡眠 panic/死锁 | `msync`/`mknod`/`ioctl` 统一 class 1 SHADOW；ABI 表/分发器同改 |
 | B-R13 | 0.2.2.5 顺手扩成设备信息/生命周期大工程（sysfs、NVMe Identify 元信息、GPT GUID/分区重扫、热插拔、unregister 全生命周期），拖垮数据面主线 | D0-3 硬边界：ioctl 只做 `BLKSSZGET` + `BLKGETSIZE64`；`/dev` 只做 kthread_ymir 启动静态建 NVMe NS/GPT 分区节点；其余身份元信息/生命周期全部 0.2.7；review 发现越界即拆出 |
 
-### 8.2 设计方已确认口径（2026-12-17 回答）与剩余待拍板
+### 8.2 设计方已确认口径（2026-12-17 回答）与仍留待 0.2.7 的边界
 
 **已确认（按设计方回答落入正文）：**
 
@@ -870,11 +875,14 @@ KURD_t (*evict)(content_host_t* h, uint64_t off, chunk* c);
 6. **bdev 观测计数与 kshell**：必须加最小只读计数器（readpage/load、cache hit/miss、
    writeback 次数/字节/错误、dirty chunk 数、msync/fsync 次数等）；必须加对应 kshell
    观测命令（规划名 `bdevstat`，或并入现有 bdev/nvme 子命令）。见 §6.1/§6.2/WBS S2/S4。
+7. **dev_t 编码 / bdev 表落点（最小口径，D0-5）**：设计方原话：「首先是尾巴的 dev_t 编码 /
+   bdev 表落点（最小口径）我同意作为0.2.2.5的临时凑合方案」。确认：① 0.2.2.5 采用「全局
+   bdev 表 + 共享 bdev inode + 伪 bdevfs sb」；② `major/minor` 现在按 Linux 风格编码冻结，
+   minor 在 `bdev_register` 注册时单调分配并冻结，不随链位置/下标/指针变化；③ bdev 表归
+   VFS 侧 `src/include/fs/bdev/` + `src/fs/bdev/`（具体文件名以施工为准，不放 `src/block`）；
+   ④ D0-4 侵入链布局（§2.1.1）与 minor 注册时冻结不变；完整设备注册表/发现/命名/生命周期
+   归属仍推迟 0.2.7，本跳不为它提前冻结外部 ABI。**此方案为 0.2.2.5 临时凑合方案，非 0.2.7
+   最终生命周期体系**。见 §2.1/§2.1.1（D0-5）。
 
-**仍待确认（不阻塞 S1 开工）：**
-
-- **dev_t 编码 / bdev 表落点（最小口径）**：0.2.2.5 是否按本规划采用「全局 bdev 表 +
-  共享 bdev inode + 伪 bdevfs sb」；`major/minor` 是否现在按 Linux 风格编码冻结；bdev 表
-  放 `src/fs/bdev` 还是块层 `src/block`（建议 VFS 侧，因宿主是 inode）。D0-4 已定侵入链
-  布局（§2.1.1）与 minor 注册时冻结；完整设备注册表/发现/命名/生命周期归属仍推迟
-  0.2.7，本跳不为它提前冻结外部 ABI。
+**仍待确认**：无（0.2.2.5 范围已收口）；完整设备注册表/发现/命名/生命周期归属等留待
+0.2.7 再拍板，不阻塞 0.2.2.5 施工。
