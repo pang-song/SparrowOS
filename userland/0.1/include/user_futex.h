@@ -14,7 +14,7 @@
  * 按 u64 全宽比较。wake_off_us 是相对微秒偏移，0 = 无限阻塞。
  * ──────────────────────────────────────────────────────────────────────── */
 
-#include "user_runtime.h"        // 复用 0.0 的 ABI 头包含（usercall_abi.h）
+#include "user_runtime.h"        // 包含 0.1 自有 ABI 头（常量来自 abi/usercall_abi.h）
 
 extern "C" {
 

@@ -1,0 +1,8 @@
+# ustring_selftest.txt —— W3 字符串/内存原语轮子自检（TCG/KVM 可跑）
+#
+# 被测程序 /tests/ustring_selftest（userland/0.1/apps/ustring_selftest）：
+#   · mem*/str* 语义与边界（n=0、重叠、未对齐、截断）；
+#   · strtol/strtoul/strtoull/atoi（base 0/x/o、endptr、溢出夹边界）；
+#   · qsort/bsearch（整数与字符串）。
+# 判绿：输出 `[ustring_selftest] USTRING_SELFTEST_OK` 且 exit=0。
+uexec /tests/ustring_selftest 400000

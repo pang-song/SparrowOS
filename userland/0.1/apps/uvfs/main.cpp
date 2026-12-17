@@ -23,6 +23,7 @@
  * ════════════════════════════════════════════════════════════════════════ */
 
 #include "user_runtime.h"
+#include "user_string.h"
 
 namespace {
 
@@ -50,15 +51,7 @@ constexpr unsigned long MODE  = 0644;
 const char kPayload[] = "hello";
 constexpr unsigned long kPayloadLen = sizeof(kPayload) - 1;  /* 5，不含 NUL */
 
-/* 逐字节比较（本程序不用 libc 的 memcmp；runtime 里那份符号是给链接用的，
- * 声明没进 user_runtime.h，这里就地 5 字节循环最省事）。 */
-bool same_bytes(const char* a, const char* b, unsigned long n)
-{
-    for (unsigned long i = 0; i < n; ++i)
-        if (a[i] != b[i])
-            return false;
-    return true;
-}
+/* W3：手写逐字节比较迁到 0.1 轮子 memcmp（user_string.h）。 */
 
 /* 读回缓冲 / fstat 结果放文件作用域（.bss，加载器零填充）：
  *   · 程序只跑一次，没必要占 152 B 栈；
@@ -95,7 +88,7 @@ void user_main()
     /* 4. read back --------------------------------------------------- */
     if (user_read((int)fd, g_buf, kPayloadLen) != (long)kPayloadLen)
         FAIL_STAGE("read");
-    if (!same_bytes(g_buf, kPayload, kPayloadLen))
+    if (memcmp(g_buf, kPayload, kPayloadLen) != 0)
         FAIL_STAGE("read_data");
 
     /* 5. fstat ------------------------------------------------------- */

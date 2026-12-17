@@ -331,6 +331,24 @@
       "src": "${PROJECT_ROOT}/scripts/kshell/uthreads_avx512.txt"
     },
     {
+      "dest_path": "/tests/ustring_selftest",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ustring_selftest",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/ustring_selftest.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/ustring_selftest.txt"
+    },
+    {
+      "dest_path": "/tests/uprintf_selftest",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/uprintf_selftest",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/uprintf_selftest.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/uprintf_selftest.txt"
+    },
+    {
       "dest_path": "/tests/uthreads_smoke",
       "src": "${PROJECT_ROOT}/userland/0.1/build/uthreads_smoke",
       "permission": "0755"
@@ -588,6 +606,43 @@
     {
       "dest_path": "/scripts/vfs_mmap_s4_smoke.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/vfs_mmap_s4_smoke.txt"
+    },
+    {
+      "dest_path": "/tests/ucrt_selftest",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ucrt_selftest",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ucrt_selftest_exit7",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ucrt_selftest_exit7",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ucrt_selftest_raw3",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ucrt_selftest_raw3",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/ucrt_selftest.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/ucrt_selftest.txt"
+    },
+    {
+      "dest_path": "/tests/utls_runtime_selftest",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/utls_runtime_selftest",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/utls_runtime_selftest.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/utls_runtime_selftest.txt"
+    },
+    {
+      "dest_path": "/tests/usync_selftest",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/usync_selftest",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/usync_selftest.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/usync_selftest.txt"
     }
   ]
 }

@@ -1,0 +1,13 @@
+# usync_selftest.txt —— W6 线程/同步封装 + __cxa_guard_* 自检（TCG/KVM 可跑）
+#
+# 被测程序 /tests/usync_selftest（userland/0.1/apps/usync_selftest）：
+#   · u_thread_create 默认 0/0（8 MiB/64 KiB）与显式 64 KiB/64 KiB；返回 tid；
+#     gs_size/stack_size 过小 -EINVAL；多轮 create/join；detach 丢弃安全 + sweep；
+#   · worker thread_local/errno 隔离；trampoline 退出前 user_tls_run_dtors()；
+#   · u_mutex 互斥计数；u_sem 计数与 timedwait 超时/唤醒；u_cond wait/signal/
+#     broadcast 与 timedwait；u_barrier 3 轮复用；
+#   · 函数内 static 并发首次进入只构造一次（含两个 static 对象）与
+#     __cxa_guard_abort 复位唤醒重试。
+# 判绿：串口出现 `[usync_selftest] USYNC_SELFTEST_OK` 且 uexec exit=0；
+# 全程无 PANIC/USER-FAULT，##SCRIPT_DONE## status=OK。
+uexec /tests/usync_selftest 3000000
