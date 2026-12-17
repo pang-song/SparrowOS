@@ -406,6 +406,7 @@ KURD_t vfs_inode_premap_resident(AddressSpace* as, ummu_interval_t* iv,
             req.phys_base = phys;
             req.npages    = (hi - lo) >> 12;
             req.prot      = prot;
+            req.host_off  = lo;
 
             /* ummu_chunk_map 进入映射阶段后无论成败都恰好消费一次 pin；
              * 单块失败不使整个 mmap 失败，由后续 #PF 兜底。 */

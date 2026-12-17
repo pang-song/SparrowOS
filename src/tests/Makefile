@@ -393,6 +393,25 @@ run_premap_resident_host: premap_resident_host_test
 .PHONY: run_premap_resident_host
 
 # ────────────────────────────────────────────────────────────────
+# writable_map_hook_host_test — 0.2.2.5 S1 note_writable_map 公共出口验收
+#   覆盖 ummu_chunk_map 可写映射通知（显式 off / chunk pin 保护）、只读不通知、
+#   旧 ops 无回调零行为变化；scan_clear_pte_dirty 由 kernel.elf 编译覆盖。
+# ────────────────────────────────────────────────────────────────
+WMH_OBJS = writable_map_hook_host_test.o host_inode_stubs.o \
+           ../ummu/ummu.o ../utils/lock.o
+
+writable_map_hook_host_test.o: writable_map_hook_host_test.cpp $(UMMU_HDRS)
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+writable_map_hook_host_test: $(WMH_OBJS)
+	$(CXX) -o $@ $(WMH_OBJS)
+
+run_writable_map_hook_host: writable_map_hook_host_test
+	./writable_map_hook_host_test
+
+.PHONY: run_writable_map_hook_host
+
+# ────────────────────────────────────────────────────────────────
 # inode_private_link_host_test — S2 inode→private_file_t 反指链宿主验收
 #   覆盖 create 多条入链/release 幂等摘链/失败不泄漏、inode try_destroy
 #   链非空防御、vfs_private_invalidate_borrowed_range 骨架 no-op（owned 页

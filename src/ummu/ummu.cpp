@@ -738,6 +738,18 @@ KURD_t ummu_chunk_map(const ummu_chunk_map_req* req,
     vm_map_stats_t st{};
     KURD_t k = req->as->enable_low_half_vm_interval(mi, &st);
 
+    /* D0-1「首次 writable 映射/写」：可写 PTE 落表成功后通知宿主标脏。
+     * enable 返回时 AS 写锁已释放；本函数此刻不持 host.lock/i_lock/vm.lock，
+     * 且 chunk 仍被调用方的 pin 钉住（紧随其后的 ummu_chunk_put 才解除），
+     * 因此回调可安全解引用 c / 短取 host.lock 置 kDirty。回调约定见 host.h；
+     * 未提供回调时零行为变化（tmpfs / private CoW 路径不受影响）。 */
+    if (!error_kurd(k) && req->prot.is_writeable &&
+        req->host->ops != nullptr &&
+        req->host->ops->note_writable_map != nullptr) {
+        req->host->ops->note_writable_map(req->host, req->host_off, req->c,
+                                          req->npages);
+    }
+
     /* 成败都消费 pin：失败也可能已经写入部分页表。 */
     ummu_chunk_put(req->host, req->c, st.pte_new);
     if (res != nullptr) res->pages_new = st.pte_new;
@@ -1410,6 +1422,8 @@ KURD_t ummu_faultin_page(const ummu_faultin_req* req,
     mreq.phys_base = ppn << 12;
     mreq.npages    = (hi - lo) >> 12;
     mreq.prot      = req->prot;
+    /* chunk 已去自描述化：宿主偏移显式传入（note_writable_map 消费）。 */
+    mreq.host_off  = lo;
     /* BORROWED 别名永远只读映射（即使调用方 prot 带写，也不把源页映射成
      * 可直接写；S3a 写 VMA 不会生成 BORROWED，这里是防御性硬约束）。 */
     if (c->state() == ummu::chunk_state::borrowed) mreq.prot.is_writeable = 0;

@@ -1308,6 +1308,7 @@ KURD_t vfs_private_premap_resident(private_file_t* pf, AddressSpace* as,
             req.phys_base = phys;
             req.npages    = 1;
             req.prot      = ro;
+            req.host_off  = pf_off;
             ummu_chunk_map_result mr{};
             /* ummu_chunk_map 进入映射阶段后无论成败恰好消费一次 pin；单页
              * 失败只跳过该页（alias 记录保留给后续 #PF/失效回收），不使

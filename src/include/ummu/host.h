@@ -170,6 +170,22 @@ struct content_host_ops {
      * 这样 punch/truncate 的 filtered unmap 之后不会再落下新的 BORROWED PTE，
      * 也不会在 alias 已被源失效摘除/归还 borrow 后继续映射旧源帧。 */
     bool (*borrow_map_commit)(content_host_t* h, chunk* c, uint64_t pte_new);
+
+    /* 可选：chunk 刚以可写 PTE 映射进某 AddressSpace 时通知宿主（0.2.2.5
+     * D0-1「首次 writable 映射/写」路径；放在末尾保持旧初始化兼容）。
+     *   · off   —— 本次映射起始页在宿主窗口内的字节偏移（4K 对齐；chunk 已
+     *               去自描述化，不能从 chunk 反推偏移，必须由调用方显式传）；
+     *   · c     —— 刚映射的 chunk 真身；调用时调用方仍持有该 chunk 的 pin，
+     *               回调期间对象不会消失；
+     *   · pages —— 本次以可写 PTE 建立/刷新的 4K 页数。
+     * 调用上下文：ummu_chunk_map 在 AddressSpace 写锁释放之后、ummu_chunk_put
+     * 解除 pin 之前调用；调用方不持 host.lock/i_lock/vm.lock/AS 锁，线程态
+     * 可睡眠上下文（#PF priv shadow / SHADOW syscall）。回调实现只允许短取
+     * host.lock 置状态位（如 kDirty），不得反向调 AddressSpace / 发 IPI /
+     * 睡眠 / 持有 host.lock 跨调用；不得释放 chunk 或物理帧。
+     * 未提供（nullptr）= 零行为变化，既有 tmpfs/private CoW 不受影响。 */
+    void (*note_writable_map)(content_host_t* h, uint64_t off, chunk* c,
+                              uint64_t pages);
 };
 
 struct content_host_t {

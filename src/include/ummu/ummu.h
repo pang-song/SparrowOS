@@ -255,6 +255,10 @@ struct ummu_chunk_map_req {
     uint64_t        phys_base = 0;         /* vbase 对应的物理基址（4K 对齐） */
     uint64_t        npages    = 0;         /* 4K 页数 */
     pgaccess        prot{};                /* 本次映射权限（interval->prot） */
+    /* 本次映射起始页在宿主窗口内的字节偏移（4K 对齐）。仅用于
+     * content_host_ops::note_writable_map 通知宿主；chunk 去自描述化后不能
+     * 从 chunk 反推偏移，调用方必须显式填。 */
+    uint64_t        host_off  = 0;
 };
 
 struct ummu_chunk_map_result {
