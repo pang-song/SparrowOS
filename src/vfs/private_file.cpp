@@ -38,7 +38,7 @@
 #include "vfs/private_file.h"
 #include "vfs/inode.h"
 #include "vfs/inode_read.h"
-#include "ummu/chunk.h"                 /* chunk / UMMU_CHUNK_RESIDENT */
+#include "ummu/chunk.h"                 /* chunk / ummu::chunk_state */
 #include "ummu/ensure.h"                /* ummu_host_get / ummu_host_put */
 #include "ummu/ummu.h"                  /* ummu_fetch_page_* / publish */
 #include "memory/FreePagesAllocator.h"  /* FPA exact 页分配/释放 */
@@ -82,13 +82,13 @@ enum class pf_hit_t { none, resident, borrowed, bad };
 pf_hit_t classify_pf_hit(const chunk* c)
 {
     if (c == nullptr) return pf_hit_t::none;
-    if (c->state == UMMU_CHUNK_RESIDENT) {
+    if (c->state() == ummu::chunk_state::resident) {
         return (c->real_address != 0) ? pf_hit_t::resident : pf_hit_t::bad;
     }
-    if (c->state == UMMU_CHUNK_BORROWED) {
+    if (c->state() == ummu::chunk_state::borrowed) {
         const chunk* src = chunk_borrow_source(*c);
-        if (src != nullptr && src->state == UMMU_CHUNK_RESIDENT &&
-            src->real_address != 0 && src->order == 0) {
+        if (src != nullptr && src->state() == ummu::chunk_state::resident &&
+            src->real_address != 0 && src->order() == 0) {
             return pf_hit_t::borrowed;
         }
         return pf_hit_t::bad;
@@ -132,15 +132,15 @@ chunk* private_file_borrow_alias(private_file_t* pf, uint64_t off,
         if (eligible) {
             const uint64_t src_off = pf->source_off + off;
             spinlock_interrupt_about_guard sg(src->host.lock);
-            chunk* sc = src->tree.pages.find(src_off);
-            if (sc != nullptr && sc->state == UMMU_CHUNK_RESIDENT &&
-                sc->real_address != 0 && sc->order == 0 &&
-                sc->in_window_off() == src_off) {
+            uint64_t found_off = 0;
+            chunk* sc = src->tree.pages.find_with_key(src_off, &found_off);
+            if (sc != nullptr && sc->state() == ummu::chunk_state::resident &&
+                sc->real_address != 0 && sc->order() == 0 &&
+                found_off == src_off) {
                 /* 源借用引用 +1：>0 期间源帧不得迁移/回收/释放。 */
                 ++sc->borrow_count;
-                alias->set_in_window_off(off);
-                alias->state        = UMMU_CHUNK_BORROWED;
-                alias->order        = 0;
+                alias->set_state(ummu::chunk_state::borrowed);
+                alias->set_order(0);
                 alias->real_address =
                     static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sc));
                 alias->map_count    = 0;
@@ -159,7 +159,7 @@ chunk* private_file_borrow_alias(private_file_t* pf, uint64_t off,
                         } else {
                             fatal = true;
                         }
-                    } else if (pf->tree.pages.insert(alias)) {
+                    } else if (pf->tree.pages.insert(off, alias)) {
                         alias->pin_count = 1;     /* 交出引用：调用方负责 put */
                         winner = alias;
                         inserted = true;
@@ -196,6 +196,7 @@ void private_file_drop_borrowed_range(private_file_t* pf, uint64_t lo,
 
     for (;;) {
         chunk* victims[kBatch];
+        uint64_t keys[kBatch];
         chunk* retired_now[kBatch];
         unsigned n = 0;
         unsigned rn = 0;
@@ -203,24 +204,26 @@ void private_file_drop_borrowed_range(private_file_t* pf, uint64_t lo,
             spinlock_interrupt_about_guard sg(src->host.lock);
             {
                 spinlock_interrupt_about_guard pg(pf->host.lock);
-                pf->tree.pages.for_each([&](chunk& c) {
-                    if (c.state != UMMU_CHUNK_BORROWED) return true;
+                pf->tree.pages.for_each([&](uint64_t c_lo, chunk& c) {
+                    if (c.state() != ummu::chunk_state::borrowed) return true;
                     const uint64_t cbytes =
-                        (c.order > 18) ? kPageSize : (kPageSize << c.order);
-                    const uint64_t c_lo = c.in_window_off();
+                        (c.order() > 18) ? kPageSize : (kPageSize << c.order());
                     const uint64_t c_hi =
                         (c_lo > UINT64_MAX - cbytes) ? UINT64_MAX
                                                      : c_lo + cbytes;
                     const uint64_t ilo = c_lo > lo ? c_lo : lo;
                     const uint64_t ihi = c_hi < hi ? c_hi : hi;
                     if (ihi <= ilo) return true;
+                    keys[n] = c_lo;
                     victims[n++] = &c;
                     return n < kBatch;
                 });
                 for (unsigned i = 0; i < n; ++i) {
                     chunk* c = victims[i];
-                    victims[i] = pf->tree.pages.erase(c->in_window_off());
+                    victims[i] = pf->tree.pages.erase(keys[i]);
                     if (victims[i] == nullptr) continue;
+                    /* erase 成功：标记离树不变量（同 host.lock 临界区）。 */
+                    c->add_flag(ummu::chunk_flags::kDetached);
                     if (c->pin_count == 0 && c->map_count == 0) {
                         /* 无在途 pin 且无残留 PTE：可在源锁内立即归还 borrow。 */
                         chunk* bsrc = chunk_borrow_source(*c);
@@ -367,10 +370,9 @@ chunk* private_file_load_impl(content_host_t* h, uint64_t off,
         *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_ALLOC_FAILED);
         return nullptr;
     }
-    nc->set_in_window_off(off);
     nc->real_address  = pa;
-    nc->order         = 0;
-    nc->state         = UMMU_CHUNK_RESIDENT;
+    nc->set_order(0);
+    nc->set_state(ummu::chunk_state::resident);
 
     /* 5) host.lock 内二次检查并插入（只查/插/pin）。 */
     enum class ins_t { inserted, present, nonresident, failed };
@@ -380,12 +382,12 @@ chunk* private_file_load_impl(content_host_t* h, uint64_t off,
         spinlock_interrupt_about_guard g(h->lock);
         chunk* again = pf->tree.pages.find(off);
         if (again != nullptr) {
-            if (again->state == UMMU_CHUNK_RESIDENT &&
+            if (again->state() == ummu::chunk_state::resident &&
                 again->real_address != 0) {
                 ++again->pin_count;
                 winner = again;
                 what = ins_t::present;
-            } else if (again->state == UMMU_CHUNK_BORROWED &&
+            } else if (again->state() == ummu::chunk_state::borrowed &&
                        classify_pf_hit(again) == pf_hit_t::borrowed) {
                 ++again->pin_count;
                 winner = again;
@@ -393,7 +395,7 @@ chunk* private_file_load_impl(content_host_t* h, uint64_t off,
             } else {
                 what = ins_t::nonresident;
             }
-        } else if (pf->tree.pages.insert(nc)) {
+        } else if (pf->tree.pages.insert(off, nc)) {
             nc->pin_count = 1;
             winner = nc;
             what = ins_t::inserted;
@@ -464,7 +466,7 @@ chunk* private_file_chunk_lookup_resident(content_host_t* h, uint64_t off,
     private_file_t* pf = host_as_private_file(h);
     spinlock_interrupt_about_guard g(h->lock);
     chunk* hit = pf->tree.pages.find(off);
-    if (hit != nullptr && hit->state == UMMU_CHUNK_RESIDENT &&
+    if (hit != nullptr && hit->state() == ummu::chunk_state::resident &&
         hit->real_address != 0) {
         ++hit->pin_count;
         *out_kurd = ummu_fetch_page_success();
@@ -520,29 +522,31 @@ void private_file_release(content_host_t* h)
     /* 分批摘除：锁内收集 + erase（for_each 期间禁止 erase），锁外 free/delete。 */
     for (;;) {
         chunk* batch[kReleaseBatch];
+        uint64_t batch_keys[kReleaseBatch];
         chunk* borrow_now[kReleaseBatch];
         chunk* free_now[kReleaseBatch];
         chunk* plain_now[kReleaseBatch];
         unsigned n = 0, bn = 0, fn = 0, pn = 0;
         {
             spinlock_interrupt_about_guard g(h->lock);
-            pf->tree.pages.for_each([&](chunk& c) {
+            pf->tree.pages.for_each([&](uint64_t key, chunk& c) {
+                batch_keys[n] = key;
                 batch[n++] = &c;
                 return n < kReleaseBatch;
             });
             for (unsigned i = 0; i < n; ++i) {
-                chunk* c =
-                    pf->tree.pages.erase(batch[i]->in_window_off());
+                chunk* c = pf->tree.pages.erase(batch_keys[i]);
                 batch[i] = c;
                 if (c == nullptr) continue;
-                if (c->state == UMMU_CHUNK_BORROWED) {
+                if (c->state() == ummu::chunk_state::borrowed) {
+                    c->add_flag(ummu::chunk_flags::kDetached);
                     if (c->pin_count == 0 && c->map_count == 0) {
                         borrow_now[bn++] = c;
                     } else {
                         /* 在途 pin / 残留 PTE：保留源 borrow_count，等归零回调。 */
                         ++pf->orphan_borrowed;
                     }
-                } else if (c->state == UMMU_CHUNK_RESIDENT &&
+                } else if (c->state() == ummu::chunk_state::resident &&
                            c->real_address != 0) {
                     free_now[fn++] = c;
                 } else {
@@ -566,7 +570,7 @@ void private_file_release(content_host_t* h)
         for (unsigned i = 0; i < fn; ++i) {
             chunk* c = free_now[i];
             (void)FreePagesAllocator::free(
-                c->real_address, kPageSize << c->order, /*exact=*/true);
+                c->real_address, kPageSize << c->order(), /*exact=*/true);
             delete c;
         }
         for (unsigned i = 0; i < pn; ++i) {
@@ -603,7 +607,7 @@ void private_file_retire_borrowed(content_host_t* h, chunk* c)
 {
     if (c == nullptr) return;
     private_file_t* pf = host_as_private_file(h);
-    if (c->state == UMMU_CHUNK_BORROWED) {
+    if (c->state() == ummu::chunk_state::borrowed) {
         chunk* bsrc = chunk_borrow_source(*c);
         if (pf != nullptr && pf->source_inode != nullptr &&
             bsrc != nullptr) {
@@ -639,9 +643,8 @@ bool private_file_borrow_map_commit(content_host_t* h, chunk* c,
     if (h == nullptr || c == nullptr) return false;
     private_file_t* pf = host_as_private_file(h);
     spinlock_interrupt_about_guard g(h->lock);
-    if (c->state != UMMU_CHUNK_BORROWED) return false;
-    chunk* live = pf->tree.pages.find(c->in_window_off());
-    if (live != c) return false;
+    if (c->state() != ummu::chunk_state::borrowed) return false;
+    if (c->has_flag(ummu::chunk_flags::kDetached)) return false;
     if (classify_pf_hit(c) != pf_hit_t::borrowed) return false;
     inode_t* src = pf->source_inode;
     if (src == nullptr ||
@@ -690,12 +693,12 @@ chunk* private_file_chunk_cow_break(content_host_t* h, uint64_t off,
         spinlock_interrupt_about_guard g(h->lock);
         chunk* cur = pf->tree.pages.find(off);
         if (cur != nullptr) {
-            if (cur->state == UMMU_CHUNK_RESIDENT && cur->real_address != 0) {
+            if (cur->state() == ummu::chunk_state::resident && cur->real_address != 0) {
                 ++cur->pin_count;
                 *out_kurd = ummu_fetch_page_success();
                 return cur;
             }
-            if (cur->state == UMMU_CHUNK_BORROWED) {
+            if (cur->state() == ummu::chunk_state::borrowed) {
                 if (classify_pf_hit(cur) == pf_hit_t::bad) {
                     *out_kurd =
                         ummu_fetch_page_error(UMMU_FETCH_PAGE_NOT_BACKED);
@@ -731,19 +734,19 @@ chunk* private_file_chunk_cow_break(content_host_t* h, uint64_t off,
         spinlock_interrupt_about_guard pg(h->lock);
         chunk* cur = pf->tree.pages.find(off);
         if (cur != nullptr) {
-            if (cur->state == UMMU_CHUNK_RESIDENT && cur->real_address != 0) {
+            if (cur->state() == ummu::chunk_state::resident && cur->real_address != 0) {
                 ++cur->pin_count;
                 *out_kurd = ummu_fetch_page_success();
                 return cur;
             }
-            if (cur->state != UMMU_CHUNK_BORROWED) {
+            if (cur->state() != ummu::chunk_state::borrowed) {
                 *out_kurd =
                     ummu_fetch_page_error(UMMU_FETCH_PAGE_NOT_BACKED);
                 return nullptr;
             }
             chunk* bsrc = chunk_borrow_source(*cur);
-            if (bsrc == nullptr || bsrc->state != UMMU_CHUNK_RESIDENT ||
-                bsrc->real_address == 0 || bsrc->order != 0) {
+            if (bsrc == nullptr || bsrc->state() != ummu::chunk_state::resident ||
+                bsrc->real_address == 0 || bsrc->order() != 0) {
                 *out_kurd =
                     ummu_fetch_page_error(UMMU_FETCH_PAGE_NOT_BACKED);
                 return nullptr;
@@ -804,10 +807,11 @@ chunk* private_file_chunk_cow_break(content_host_t* h, uint64_t off,
             const uint64_t src_off = pf->source_off + off;
             {
                 spinlock_interrupt_about_guard sg(src->host.lock);
-                chunk* sc = src->tree.pages.find(src_off);
-                if (sc != nullptr && sc->state == UMMU_CHUNK_RESIDENT &&
-                    sc->real_address != 0 && sc->order == 0 &&
-                    sc->in_window_off() == src_off) {
+                uint64_t found_off = 0;
+                chunk* sc = src->tree.pages.find_with_key(src_off, &found_off);
+                if (sc != nullptr && sc->state() == ummu::chunk_state::resident &&
+                    sc->real_address != 0 && sc->order() == 0 &&
+                    found_off == src_off) {
                     ++sc->pin_count;
                     src_chunk = sc;
                     spaddr = sc->real_address;
@@ -850,10 +854,9 @@ chunk* private_file_chunk_cow_break(content_host_t* h, uint64_t off,
         *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_ALLOC_FAILED);
         return nullptr;
     }
-    nc->set_in_window_off(off);
     nc->real_address = pa;
-    nc->order        = 0;
-    nc->state        = UMMU_CHUNK_RESIDENT;
+    nc->set_order(0);
+    nc->set_state(ummu::chunk_state::resident);
 
     /* 6) 提交：i_lock(source) > source.host.lock > private.host.lock。 */
     chunk* retired_alias = nullptr;
@@ -868,6 +871,7 @@ chunk* private_file_chunk_cow_break(content_host_t* h, uint64_t off,
         /* S4：已摘除的 BORROWED alias 若仍有在途 pin，保留源 borrow_count
          * 与记录直到 ummu_chunk_put 归零回调；pin==0 才立刻归还/锁外 delete。 */
         auto retire_detached_alias_locked = [&](chunk* c) {
+            c->add_flag(ummu::chunk_flags::kDetached);
             chunk* bsrc = chunk_borrow_source(*c);
             if (c->pin_count == 0) {
                 if (bsrc != nullptr && bsrc->borrow_count > 0) {
@@ -880,17 +884,17 @@ chunk* private_file_chunk_cow_break(content_host_t* h, uint64_t off,
         };
 
         if (cur == alias && alias != nullptr &&
-            cur->state == UMMU_CHUNK_BORROWED) {
+            cur->state() == ummu::chunk_state::borrowed) {
             /* 复核仍是同一 alias：erase → insert → pin=1 → 源 borrow--。 */
             pf->tree.pages.erase(off);
-            if (pf->tree.pages.insert(nc)) {
+            if (pf->tree.pages.insert(off, nc)) {
                 nc->pin_count = 1;
                 retire_detached_alias_locked(cur);
                 winner = nc;
                 committed = true;
             } else {
-                /* insert 失败：恢复原 alias 记录，不归还 borrow_count。 */
-                (void)pf->tree.pages.insert(cur);
+                /* insert 失败：恢复原 alias 记录（不置 kDetached），不归还 borrow_count。 */
+                (void)pf->tree.pages.insert(off, cur);
                 commit_err =
                     ummu_fetch_page_error(UMMU_FETCH_PAGE_ALLOC_FAILED);
             }
@@ -909,7 +913,7 @@ chunk* private_file_chunk_cow_break(content_host_t* h, uint64_t off,
             }
             if (!eof_ok) {
                 commit_err = ummu_fetch_page_error(UMMU_FETCH_PAGE_BAD_OFFSET);
-            } else if (pf->tree.pages.insert(nc)) {
+            } else if (pf->tree.pages.insert(off, nc)) {
                 nc->pin_count = 1;
                 winner = nc;
                 committed = true;
@@ -917,24 +921,24 @@ chunk* private_file_chunk_cow_break(content_host_t* h, uint64_t off,
                 commit_err =
                     ummu_fetch_page_error(UMMU_FETCH_PAGE_ALLOC_FAILED);
             }
-        } else if (cur->state == UMMU_CHUNK_RESIDENT &&
+        } else if (cur->state() == ummu::chunk_state::resident &&
                    cur->real_address != 0) {
             /* 竞争变 owned：复用胜者（pin 它），本地帧/记录下面回收。 */
             ++cur->pin_count;
             winner = cur;
-        } else if (cur->state == UMMU_CHUNK_BORROWED) {
+        } else if (cur->state() == ummu::chunk_state::borrowed) {
             /* 竞争出现另一个合法 alias：直接替换它（归还其 borrow_count）。 */
             chunk* bsrc = chunk_borrow_source(*cur);
-            if (bsrc != nullptr && bsrc->state == UMMU_CHUNK_RESIDENT &&
-                bsrc->real_address != 0 && bsrc->order == 0) {
+            if (bsrc != nullptr && bsrc->state() == ummu::chunk_state::resident &&
+                bsrc->real_address != 0 && bsrc->order() == 0) {
                 pf->tree.pages.erase(off);
-                if (pf->tree.pages.insert(nc)) {
+                if (pf->tree.pages.insert(off, nc)) {
                     nc->pin_count = 1;
                     retire_detached_alias_locked(cur);
                     winner = nc;
                     committed = true;
                 } else {
-                    (void)pf->tree.pages.insert(cur);
+                    (void)pf->tree.pages.insert(off, cur);
                     commit_err =
                         ummu_fetch_page_error(UMMU_FETCH_PAGE_ALLOC_FAILED);
                 }
@@ -1261,9 +1265,9 @@ KURD_t vfs_private_premap_resident(private_file_t* pf, AddressSpace* as,
             uint64_t pf_off = 0;
             bool eligible = false;
 
-            if (sc != nullptr && sc->state == UMMU_CHUNK_RESIDENT &&
-                sc->real_address != 0 && sc->order == 0) {
-                const uint64_t c_lo = sc->in_window_off();
+            if (sc != nullptr && sc->state() == ummu::chunk_state::resident &&
+                sc->real_address != 0 && sc->order() == 0) {
+                const uint64_t c_lo = snaps[i].off;
                 const uint64_t c_hi =
                     (c_lo > UINT64_MAX - kPageSize) ? UINT64_MAX
                                                     : c_lo + kPageSize;

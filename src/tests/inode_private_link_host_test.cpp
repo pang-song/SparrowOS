@@ -301,7 +301,7 @@ static void test_s2_chain_and_invalidate()
             chunk* g = nullptr;
             spinlock_interrupt_about_guard lg(pf1->host.lock);
             g = pf1->tree.pages.find(0);
-            check(g != nullptr && g->state == UMMU_CHUNK_RESIDENT,
+            check(g != nullptr && g->state() == ummu::chunk_state::resident,
                   "s2C: page 0 still RESIDENT");
             check(g != nullptr && page_va(g)[0] == 0xAB,
                   "s2C: owned page marker preserved");

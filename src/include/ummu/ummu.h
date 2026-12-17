@@ -12,11 +12,11 @@
  *     └ ummu_interval_t 一段连续虚拟区间 [vbase, vend)
  *          └ binding_t  绑定：虚拟子窗 → pure_mem_t
  *   pure_mem_t  映射对象（≈ vm_object / address_space）
- *     ├ pages           窗口内页记录（chunk，按 in_window_off）
+ *     ├ pages           窗口内页记录（chunk，按 page_index 树键=4K 页号）
  *     └ rmap            反查：谁绑定了我（binding_t 反向链）
  *
  * 文件划分（按语义）：
- *   chunk.h              chunk / ummu_chunk_state_t
+ *   chunk.h              chunk / ummu::chunk_state / ummu::chunk_flags
  *   fault.h              #PF upcall 契约（ummu_fault_ctx_t / noreturn handler）
  *   proxy.h              binding_t（绑定）+ pure_mem_t（映射对象）
  *   interval.h           ummu_interval_t（VMA）
@@ -201,7 +201,7 @@ KURD_t ummu_host_unmap_range(content_host_t* host,
  *   · BORROWED = 只清私有树里的 BORROWED alias PTE（保留已 CoW owned 页，D4）；
  *   · OWNED    = 只清 RESIDENT 自有页（不含 BORROWED）。
  * 沿用两段式：host.lock 内快照几何 → 锁外清 PTE/TLB → 回 host.lock 按实际
- * pte_cleared 扣 chunk.map_count。BORROWED 的几何用别名自身 in_window_off /
+ * pte_cleared 扣 chunk.map_count。BORROWED 的几何用页索引遍历 key /
  * order，物理基址统一经 chunk_phys_base（不把 real_address 当 paddr）。 */
 enum ummu_unmap_chunk_filter_t {
     UMMU_UNMAP_ALL      = 0,

@@ -64,13 +64,13 @@ bool present_write_target_valid(content_host_t* h, uint64_t off)
     spinlock_interrupt_about_guard g(h->lock);
     chunk* c = content_host_tree(h)->pages.find(off);
     if (c == nullptr) return false;
-    if (c->state == UMMU_CHUNK_BORROWED) {
+    if (c->state() == ummu::chunk_state::borrowed) {
         chunk* s = chunk_borrow_source(*c);
-        return s != nullptr && s->state == UMMU_CHUNK_RESIDENT &&
-               s->real_address != 0 && s->order == 0 &&
+        return s != nullptr && s->state() == ummu::chunk_state::resident &&
+               s->real_address != 0 && s->order() == 0 &&
                c->real_address != 0;
     }
-    if (c->state == UMMU_CHUNK_RESIDENT) return c->real_address != 0;
+    if (c->state() == ummu::chunk_state::resident) return c->real_address != 0;
     return false;
 }
 

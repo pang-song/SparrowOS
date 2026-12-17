@@ -276,7 +276,7 @@ static void test_cow_break_basic(vfs_view_t* view)
     inode_t* src = fd->f_inode;
     chunk* src0 = find_chunk_unlocked(&src->host, 0);
     chunk* src1 = find_chunk_unlocked(&src->host, kPage);
-    check(src0 && src1 && src0->state == UMMU_CHUNK_RESIDENT,
+    check(src0 && src1 && src0->state() == ummu::chunk_state::resident,
           "cowA: source pages resident");
     chunk* alias = nullptr;
     private_file_t* pf = make_pf(src, 0, 2 * kPage, 2 * kPage,
@@ -284,7 +284,7 @@ static void test_cow_break_basic(vfs_view_t* view)
     if (pf) {
         KURD_t k{};
         alias = load_ro(pf, 0, &k);
-        check(alias && alias->state == UMMU_CHUNK_BORROWED && success_kurd(k),
+        check(alias && alias->state() == ummu::chunk_state::borrowed && success_kurd(k),
               "cowA: borrowed alias created");
         if (alias) drop_pin(pf, alias);
         check_u64(src0 ? src0->borrow_count : 99, 1, "cowA: src borrow_count 1");
@@ -295,7 +295,7 @@ static void test_cow_break_basic(vfs_view_t* view)
         chunk* owned = pf->host.ops->chunk_cow_break(&pf->host, 0, &ck);
         check(owned != nullptr && success_kurd(ck), "cowA: cow_break success");
         if (owned) {
-            check(owned->state == UMMU_CHUNK_RESIDENT && owned->order == 0,
+            check(owned->state() == ummu::chunk_state::resident && owned->order() == 0,
                   "cowA: owned RESIDENT order 0");
             check(owned->real_address != 0 && owned->real_address != src_pa,
                   "cowA: owned has new private frame");
@@ -397,7 +397,7 @@ static void test_write_fault_pte_replace(vfs_view_t* view)
                               got.is_writeable == 1 && got.is_readable == 1,
                           "cowB: direct write PTE RW");
                     chunk* owned = find_chunk_unlocked(&pf->host, 0);
-                    check(owned && owned->state == UMMU_CHUNK_RESIDENT,
+                    check(owned && owned->state() == ummu::chunk_state::resident,
                           "cowB: direct write creates owned (no alias)");
                     check(owned && owned->map_count == 1 && owned->pin_count == 0,
                           "cowB: owned map_count 1 pin consumed");
@@ -477,7 +477,7 @@ static void test_write_fault_pte_replace(vfs_view_t* view)
                               got.is_readable == 1 && got.is_writeable == 0,
                           "cowC: borrowed PTE forced read-only");
                     chunk* alias = find_chunk_unlocked(&pf->host, 0);
-                    check(alias && alias->state == UMMU_CHUNK_BORROWED &&
+                    check(alias && alias->state() == ummu::chunk_state::borrowed &&
                               alias->map_count == 1 && alias->pin_count == 0,
                           "cowC: alias mapped map_count=1");
                     check_u64(src0->borrow_count, 1, "cowC: source borrow 1");
@@ -508,7 +508,7 @@ static void test_write_fault_pte_replace(vfs_view_t* view)
                           "cowC: new PTE is writable");
                     chunk* owned = find_chunk_unlocked(&pf->host, 0);
                     check(owned && owned != alias &&
-                              owned->state == UMMU_CHUNK_RESIDENT &&
+                              owned->state() == ummu::chunk_state::resident &&
                               owned->map_count == 1 && owned->pin_count == 0,
                           "cowC: owned chunk map_count=1 (no double count)");
                     uint64_t new_ppn = 0;
@@ -599,7 +599,7 @@ static void test_boundaries_and_rollback(vfs_view_t* view)
                     KURD_t fk = ummu_faultin_page(&req, nullptr);
                     check(success_kurd(fk), "cowP: partial write fault success");
                     chunk* owned = find_chunk_unlocked(&pf->host, 0);
-                    check(owned && owned->state == UMMU_CHUNK_RESIDENT,
+                    check(owned && owned->state() == ummu::chunk_state::resident,
                           "cowP: partial page owned RESIDENT");
                     if (owned) {
                         const uint8_t* va = frame_va(owned->real_address);
@@ -681,7 +681,7 @@ static void test_boundaries_and_rollback(vfs_view_t* view)
                     KURD_t fk = ummu_faultin_page(&req, nullptr);
                     check(success_kurd(fk), "cowS: sparse write fault success");
                     chunk* owned = find_chunk_unlocked(&pf->host, kPage);
-                    check(owned && owned->state == UMMU_CHUNK_RESIDENT,
+                    check(owned && owned->state() == ummu::chunk_state::resident,
                           "cowS: sparse page seeded private RESIDENT");
                     if (owned) {
                         bool zero = true;
@@ -744,12 +744,12 @@ static void test_boundaries_and_rollback(vfs_view_t* view)
             private_file_t* pf = make_pf(src, 0, kPage, kPage, "cowBad: create pf");
             if (pf && src0) {
                 chunk* alias = load_ro(pf, 0);
-                check(alias && alias->state == UMMU_CHUNK_BORROWED,
+                check(alias && alias->state() == ummu::chunk_state::borrowed,
                       "cowBad: alias created");
                 if (alias) drop_pin(pf, alias);
                 {
                     spinlock_interrupt_about_guard sg(src->host.lock);
-                    src0->state = UMMU_CHUNK_FAULTING;
+                    src0->set_state(ummu::chunk_state::faulting);
                 }
                 const int fpa_before = g_host_fpa_frames_outstanding;
                 const uint64_t free_before = g_host_fpa_free_calls;
@@ -763,17 +763,17 @@ static void test_boundaries_and_rollback(vfs_view_t* view)
                 check_u64(g_host_fpa_free_calls, free_before,
                           "cowBad: failure frees no source frame");
                 check(find_chunk_unlocked(&pf->host, 0) == alias &&
-                          alias && alias->state == UMMU_CHUNK_BORROWED,
+                          alias && alias->state() == ummu::chunk_state::borrowed,
                       "cowBad: alias record retained on failure");
                 check_u64(src0->borrow_count, 1,
                           "cowBad: source borrow_count retained on failure");
                 {
                     spinlock_interrupt_about_guard sg(src->host.lock);
-                    src0->state = UMMU_CHUNK_RESIDENT;
+                    src0->set_state(ummu::chunk_state::resident);
                 }
                 KURD_t okk{};
                 chunk* owned = pf->host.ops->chunk_cow_break(&pf->host, 0, &okk);
-                check(owned && owned->state == UMMU_CHUNK_RESIDENT &&
+                check(owned && owned->state() == ummu::chunk_state::resident &&
                           success_kurd(okk),
                       "cowBad: retry succeeds after source restored");
                 if (owned) drop_pin(pf, owned);
@@ -827,7 +827,7 @@ static void test_ensure_page_dispatch(vfs_view_t* view)
                       got.is_writeable == 1,
                   "cowUM: PTE writable after ensure");
             chunk* owned = find_chunk_unlocked(&pf->host, 0);
-            check(owned && owned->state == UMMU_CHUNK_RESIDENT &&
+            check(owned && owned->state() == ummu::chunk_state::resident &&
                       owned->map_count == 1,
                   "cowUM: owned chunk map_count 1");
             check(owned && verify_pattern(frame_va(owned->real_address), 0, 0x88),
@@ -865,7 +865,7 @@ static void test_ensure_page_dispatch(vfs_view_t* view)
                           got.is_readable == 1 && got.is_writeable == 0,
                       "cowUM: read ensure maps RO borrowed PTE");
                 chunk* alias = find_chunk_unlocked(&pf->host, 0);
-                check(alias && alias->state == UMMU_CHUNK_BORROWED && alias->map_count == 1,
+                check(alias && alias->state() == ummu::chunk_state::borrowed && alias->map_count == 1,
                       "cowUM: borrowed alias mapped");
                 const uint64_t dis0 = g_host_fake_as_disable_calls;
                 KURD_t wk = ummu_ensure_page(&p, 0x81000, true);
@@ -877,7 +877,7 @@ static void test_ensure_page_dispatch(vfs_view_t* view)
                       "cowUM: PTE writable after CoW");
                 chunk* owned2 = find_chunk_unlocked(&pf->host, 0);
                 check(owned2 && owned2 != alias &&
-                          owned2->state == UMMU_CHUNK_RESIDENT &&
+                          owned2->state() == ummu::chunk_state::resident &&
                           owned2->map_count == 1,
                       "cowUM: owned chunk after write ensure");
                 check_u64(src0->borrow_count, 0,
@@ -914,13 +914,13 @@ static void test_cow_race(vfs_view_t* view)
     inode_t* src = fd->f_inode;
     chunk* src0 = find_chunk_unlocked(&src->host, 0);
     const int tmpfs0 = g_tmpfs_frames;
-    check(src0 && src0->state == UMMU_CHUNK_RESIDENT, "cowR: source resident");
+    check(src0 && src0->state() == ummu::chunk_state::resident, "cowR: source resident");
 
     for (int iter = 0; iter < 4; ++iter) {
         private_file_t* pf = make_pf(src, 0, kPage, kPage, "cowR: create pf");
         if (!pf || !src0) break;
         chunk* alias = load_ro(pf, 0);
-        check(alias && alias->state == UMMU_CHUNK_BORROWED, "cowR: alias");
+        check(alias && alias->state() == ummu::chunk_state::borrowed, "cowR: alias");
         if (alias) drop_pin(pf, alias);
         check_u64(src0->borrow_count, 1, "cowR: borrow 1 before race");
 
@@ -945,7 +945,7 @@ static void test_cow_race(vfs_view_t* view)
               "cowR: both reuse one owned winner");
         chunk* owned = find_chunk_unlocked(&pf->host, 0);
         check(owned != nullptr && owned == res[0] &&
-                  owned->state == UMMU_CHUNK_RESIDENT,
+                  owned->state() == ummu::chunk_state::resident,
               "cowR: tree holds single owned chunk");
         check(owned && owned->pin_count == 2,
               "cowR: both caller pins returned on winner");

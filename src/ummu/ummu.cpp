@@ -190,11 +190,11 @@ uint64_t retire_chunk(chunk* c, bool free_physical)
     uint64_t freed = 0;
     /* BORROWED 不拥有物理帧：绝不把 real_address（源 chunk*）当 paddr free。
      * 源借用引用（borrow_count--）由调用方/宿主回调按协议归还。 */
-    if (free_physical && c->state == UMMU_CHUNK_RESIDENT &&
+    if (free_physical && c->state() == ummu::chunk_state::resident &&
         c->real_address != 0) {
-        const uint64_t bytes = 4096ull << c->order;
+        const uint64_t bytes = 4096ull << c->order();
         (void)FreePagesAllocator::free(c->real_address, bytes, /*exact=*/true);
-        freed = 1ull << c->order;
+        freed = 1ull << c->order();
     }
     delete c;
     return freed;
@@ -229,7 +229,8 @@ void pure_mem_release(content_host_t* h)
         /* H1.5-c1：chunk 独立分配，page_index 只存 chunk*。
          * H1.5-c2：release 统一走 retire_chunk（释放物理页 + delete）。
          * H1.5-c3：xarray walk 推进 slot 下标，delete chunk 后不解引用旧指针。 */
-        tree.pages.for_each([&](chunk& c) {
+        tree.pages.for_each([&](uint64_t off, chunk& c) {
+            (void)off;
             freed_pages += retire_chunk(&c, /*free_physical=*/true);
             return true;
         });
@@ -445,7 +446,7 @@ chunk* pure_mem_chunk_load_or_found(content_host_t* h, uint64_t off,
         spinlock_interrupt_about_guard g(p->host.lock);
         chunk* hit = p->tree.pages.find(off);
         if (hit != nullptr) {
-            if (hit->state == UMMU_CHUNK_RESIDENT && hit->real_address != 0) {
+            if (hit->state() == ummu::chunk_state::resident && hit->real_address != 0) {
                 ++hit->pin_count;       /* 交出引用：调用方负责 put */
                 hit_chunk = hit;
             } else {
@@ -508,7 +509,7 @@ chunk* pure_mem_chunk_load_or_found(content_host_t* h, uint64_t off,
             spinlock_interrupt_about_guard g(p->host.lock);
             chunk* hit = p->tree.pages.find(off);
             if (hit != nullptr) {
-                if (hit->state == UMMU_CHUNK_RESIDENT &&
+                if (hit->state() == ummu::chunk_state::resident &&
                     hit->real_address != 0) {
                     ++hit->pin_count;
                     winner = hit;
@@ -518,11 +519,10 @@ chunk* pure_mem_chunk_load_or_found(content_host_t* h, uint64_t off,
             } else {
                 /* chunk 记录独立分配；POD 值初始化即真构造。 */
                 chunk* c = new chunk{};
-                c->set_in_window_off(base);
                 c->real_address  = page;
-                c->order         = static_cast<uint8_t>(o);
-                c->state         = UMMU_CHUNK_RESIDENT;
-                inserted = p->tree.pages.insert(c);
+                c->set_order(static_cast<uint8_t>(o));
+                c->set_state(ummu::chunk_state::resident);
+                inserted = p->tree.pages.insert(base, c);
                 if (inserted) {
                     c->pin_count = 1;   /* 交出引用：调用方负责 put */
                     winner = c;
@@ -693,11 +693,10 @@ void ummu_chunk_put(content_host_t* host, chunk* c, uint64_t pte_new)
         /* S4 延迟退休热点：已从宿主树摘除的 BORROWED 别名，最后一个 pin
          * 归零时（且无残留 PTE map_count）交给宿主回调归还源 borrow_count
          * 并 delete。回调必须在 host.lock 释放后调用（不得锁内 delete/重入）。 */
-        if (c->state == UMMU_CHUNK_BORROWED && c->pin_count == 0 &&
-            c->map_count == 0) {
-            chunk* live =
-                content_host_tree(host)->pages.find(c->in_window_off());
-            if (live != c) orphan = c;
+        if (c->state() == ummu::chunk_state::borrowed && c->pin_count == 0 &&
+            c->map_count == 0 &&
+            c->has_flag(ummu::chunk_flags::kDetached)) {
+            orphan = c;
         }
     }
     if (orphan != nullptr) {
@@ -777,22 +776,21 @@ uint32_t ummu_host_scan_resident(content_host_t* h,
     uint32_t n = 0;
     bool stopped_cap = false;
 
-    tree->pages.for_each_range(scan_from, off_hi - scan_from, [&](chunk& c) {
+    tree->pages.for_each_range(scan_from, off_hi - scan_from, [&](uint64_t off, chunk& c) {
         if (stopped_cap) return false;
-        const uint64_t off = c.in_window_off();
         if (off >= off_hi) return false;
-        if (c.order > 18) {
+        if (c.order() > 18) {
             /* 坏 order：不返回、不 deref，保守跳到窗口尾避免死循环。 */
             *cursor = off_hi;
             return false;
         }
-        const uint64_t cbytes = 4096ull << c.order;
+        const uint64_t cbytes = 4096ull << c.order();
         const uint64_t c_hi = (off > UINT64_MAX - cbytes)
                                   ? UINT64_MAX
                                   : off + cbytes;
         if (c_hi <= scan_from) return true;
 
-        if (c.state == UMMU_CHUNK_RESIDENT && c.real_address != 0) {
+        if (c.state() == ummu::chunk_state::resident && c.real_address != 0) {
             if (n >= cap) {
                 *cursor = off > scan_from ? off : scan_from;
                 stopped_cap = true;
@@ -909,8 +907,8 @@ struct host_unmap_task {
 bool chunk_matches_unmap_filter(const chunk& c,
                                 ummu_unmap_chunk_filter_t filter)
 {
-    const bool owned = (c.state == UMMU_CHUNK_RESIDENT && c.real_address != 0);
-    const bool borrowed = (c.state == UMMU_CHUNK_BORROWED);
+    const bool owned = (c.state() == ummu::chunk_state::resident && c.real_address != 0);
+    const bool borrowed = (c.state() == ummu::chunk_state::borrowed);
     switch (filter) {
     case UMMU_UNMAP_BORROWED: return borrowed;
     case UMMU_UNMAP_OWNED:    return owned;
@@ -924,7 +922,7 @@ bool chunk_matches_unmap_filter(const chunk& c,
  * 绝不把源 chunk* 当 paddr）。 */
 uint64_t chunk_unmap_phys_base(const chunk& c)
 {
-    if (c.state == UMMU_CHUNK_BORROWED) return chunk_phys_base(c);
+    if (c.state() == ummu::chunk_state::borrowed) return chunk_phys_base(c);
     return c.real_address;
 }
 
@@ -954,13 +952,12 @@ uint32_t host_unmap_collect_locked(content_host_t* host,
         if (bhi <= blo) continue;
 
         const pgaccess prot = iv->prot;
-        tree->pages.for_each([&](chunk& c) {
+        tree->pages.for_each([&](uint64_t c_lo, chunk& c) {
             if (!chunk_matches_unmap_filter(c, filter)) return true;
-            if (c.order > 18) return true;
+            if (c.order() > 18) return true;
             const uint64_t cbase = chunk_unmap_phys_base(c);
             if (cbase == 0) return true;   /* 坏/非驻留源：不映射也不误解 paddr */
-            const uint64_t cbytes = kUnmapPageSize << c.order;
-            const uint64_t c_lo = c.in_window_off();
+            const uint64_t cbytes = kUnmapPageSize << c.order();
             const uint64_t c_hi = c_lo + cbytes;
             const uint64_t lo = c_lo > blo ? c_lo : blo;
             const uint64_t hi = c_hi < bhi ? c_hi : bhi;
@@ -1021,29 +1018,33 @@ KURD_t ummu_interval_unmap_range(AddressSpace* as, ummu_interval_t* iv,
 
         uint64_t done_idx = 0;
         for (;;) {
-            chunk batch[kIntervalChunkBatch];
+            struct interval_chunk_snap {
+                uint64_t off;
+                chunk c;
+            };
+            interval_chunk_snap batch[kIntervalChunkBatch];
             uint32_t n = 0;
             {
                 spinlock_interrupt_about_guard g(host->lock);
                 content_tree* tree = content_host_tree(host);
                 uint64_t idx = 0;
-                tree->pages.for_each([&](const chunk& c) {
+                tree->pages.for_each([&](uint64_t off, chunk& c) {
                     if (idx++ < done_idx) return true;
-                    batch[n++] = c;
+                    batch[n++] = interval_chunk_snap{off, c};
                     return n < kIntervalChunkBatch;
                 });
             }
             if (n == 0) break;
 
             for (uint32_t i = 0; i < n; ++i) {
-                const chunk& c = batch[i];
+                const chunk& c = batch[i].c;
+                const uint64_t c_lo = batch[i].off;
                 if (!chunk_matches_unmap_filter(c, UMMU_UNMAP_ALL)) continue;
-                if (c.order > 18) continue;
+                if (c.order() > 18) continue;
                 const uint64_t cbase = chunk_unmap_phys_base(c);
                 if (cbase == 0) continue;   /* BORROWED 源非驻留：坏记录跳过 */
 
-                const uint64_t cbytes = kUnmapPageSize << c.order;
-                const uint64_t c_lo = c.in_window_off();
+                const uint64_t cbytes = kUnmapPageSize << c.order();
                 const uint64_t c_hi = c_lo + cbytes;
                 const uint64_t lo = c_lo > h_start ? c_lo : h_start;
                 const uint64_t hi = c_hi < h_end ? c_hi : h_end;
@@ -1111,13 +1112,12 @@ KURD_t ummu_host_unmap_range_filtered(content_host_t* host,
                 const uint64_t blo = b_lo > t_lo ? b_lo : t_lo;
                 const uint64_t bhi = b_hi < t_hi ? b_hi : t_hi;
                 if (bhi <= blo) continue;
-                tree->pages.for_each([&](chunk& c) {
+                tree->pages.for_each([&](uint64_t c_lo, chunk& c) {
                     if (!chunk_matches_unmap_filter(c, filter)) return true;
-                    if (c.order > 18) return true;
+                    if (c.order() > 18) return true;
                     if (chunk_unmap_phys_base(c) == 0) return true;
-                    const uint64_t c_lo = c.in_window_off();
                     const uint64_t c_hi =
-                        c_lo + (kUnmapPageSize << c.order);
+                        c_lo + (kUnmapPageSize << c.order());
                     const uint64_t lo = c_lo > blo ? c_lo : blo;
                     const uint64_t hi = c_hi < bhi ? c_hi : bhi;
                     if (hi > lo) ++need;
@@ -1315,7 +1315,7 @@ KURD_t ummu_faultin_page(const ummu_faultin_req* req,
         {
             spinlock_interrupt_about_guard g(req->host->lock);
             chunk* cur = content_host_tree(req->host)->pages.find(off);
-            if (cur != nullptr && cur->state == UMMU_CHUNK_BORROWED &&
+            if (cur != nullptr && cur->state() == ummu::chunk_state::borrowed &&
                 cur->map_count > 0) {
                 const uint64_t phys = chunk_phys_base(*cur);
                 if (phys != 0) {
@@ -1340,7 +1340,7 @@ KURD_t ummu_faultin_page(const ummu_faultin_req* req,
                 if (st.pte_cleared > 0) {
                     spinlock_interrupt_about_guard g(req->host->lock);
                     chunk* cur = content_host_tree(req->host)->pages.find(off);
-                    if (cur == old_alias && cur->state == UMMU_CHUNK_BORROWED) {
+                    if (cur == old_alias && cur->state() == ummu::chunk_state::borrowed) {
                         chunk_map_count_sub(cur, st.pte_cleared);
                     }
                 }
@@ -1368,11 +1368,11 @@ KURD_t ummu_faultin_page(const ummu_faultin_req* req,
     }
 
     /* 防御：order 由分配器给出，超出页表最大粒度就视为坏 chunk。 */
-    if (c->order > 18) {
+    if (c->order() > 18) {
         ummu_chunk_put(req->host, c, 0);
         return ensure_efault_kurd();
     }
-    const uint64_t cbytes = 1ull << (12 + c->order);
+    const uint64_t cbytes = 1ull << (12 + c->order());
     const uint64_t coff   = off & ~(cbytes - 1);
     /* BORROWED 统一经 chunk_phys_base 解源 chunk；返回 0（源非 RESIDENT /
      * 坏记录）按坏 chunk 报错，绝不静默映射 paddr 0。 */
@@ -1412,7 +1412,7 @@ KURD_t ummu_faultin_page(const ummu_faultin_req* req,
     mreq.prot      = req->prot;
     /* BORROWED 别名永远只读映射（即使调用方 prot 带写，也不把源页映射成
      * 可直接写；S3a 写 VMA 不会生成 BORROWED，这里是防御性硬约束）。 */
-    if (c->state == UMMU_CHUNK_BORROWED) mreq.prot.is_writeable = 0;
+    if (c->state() == ummu::chunk_state::borrowed) mreq.prot.is_writeable = 0;
 
     /* S4 源失效竞态修复：BORROWED alias 的 PTE 映射必须与源失效借闸
      * （i_borrow_hold）原子复核。先 enable PTE，再由 host 的
@@ -1421,7 +1421,7 @@ KURD_t ummu_faultin_page(const ummu_faultin_req* req,
      *   · 不通过：撤销刚写的 PTE/TLB、归还 pin（不改 map_count），重试补页。
      * 这样 punch/truncate 的 filtered unmap 之后不会再落下悬空 BORROWED PTE，
      * 也不会在 alias 已被摘除/borrow 已归还后继续映射旧源帧。 */
-    if (c->state == UMMU_CHUNK_BORROWED && req->host->ops != nullptr &&
+    if (c->state() == ummu::chunk_state::borrowed && req->host->ops != nullptr &&
         req->host->ops->borrow_map_commit != nullptr) {
         vm_interval mi{};
         mi.vpn    = cvirt >> 12;
@@ -2139,8 +2139,9 @@ void ummu_proxy_sweep_holes(content_host_t* host)
              * 再逐个 erase；erase 返回被摘下的 chunk*，即锁外要 retire 的对象。 */
             spinlock_interrupt_about_guard g(host->lock);
             chunk* victims[kBatch];
+            uint64_t victim_keys[kBatch];
             uint32_t vn = 0;
-            tree->pages.for_each([&](chunk& c) {
+            tree->pages.for_each([&](uint64_t off, chunk& c) {
                 /* 被 pin 的页（DMA 或 #PF 在途映射）不许回收；本轮跳过，
                  * unpin 后的下一次 sweep 再判断。 */
                 if (c.pin_count != 0) return true;
@@ -2149,7 +2150,8 @@ void ummu_proxy_sweep_holes(content_host_t* host)
                 if (c.map_count != 0) return true;
                 /* 被借用引用的源 chunk 不许回收（异常/并发保护）。 */
                 if (c.borrow_count != 0) return true;
-                if (proxy_rmap_covers(host, c.in_window_off())) return true;
+                if (proxy_rmap_covers(host, off)) return true;
+                victim_keys[vn] = off;
                 victims[vn++] = &c;
                 return vn < kBatch;
             });
@@ -2158,8 +2160,14 @@ void ummu_proxy_sweep_holes(content_host_t* host)
             for (uint32_t i = 0; i < vn; ++i) {
                 /* victims[i] 在 erase 前有效；erase 后旧指针作废，用返回的 old。
                  * erase 返回 null 理论上不可达（刚在锁内看到过），跳过不碰野指针。 */
-                chunk* old = tree->pages.erase(victims[i]->in_window_off());
-                if (old != nullptr) retired[n++] = old;
+                (void)victims;
+                chunk* old = tree->pages.erase(victim_keys[i]);
+                if (old != nullptr) {
+                    if (old->state() == ummu::chunk_state::borrowed) {
+                        old->add_flag(ummu::chunk_flags::kDetached);
+                    }
+                    retired[n++] = old;
+                }
             }
         }
 
@@ -2171,7 +2179,7 @@ void ummu_proxy_sweep_holes(content_host_t* host)
         for (uint32_t i = 0; i < n; ++i) {
             chunk* c = retired[i];
             if (c == nullptr) continue;
-            if (c->state == UMMU_CHUNK_BORROWED) {
+            if (c->state() == ummu::chunk_state::borrowed) {
                 if (host->ops != nullptr &&
                     host->ops->retire_borrowed != nullptr) {
                     host->ops->retire_borrowed(host, c);

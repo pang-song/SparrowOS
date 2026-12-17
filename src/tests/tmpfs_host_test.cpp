@@ -4252,7 +4252,7 @@ static void test_h4_private_file_host()
             chunk* c = h4_load(pf, 0, &kl);
             check(c != nullptr && kl.result == result_code::SUCCESS,
                   "h4B: first load returns pinned chunk");
-            check(c && c->state == UMMU_CHUNK_RESIDENT && c->real_address != 0,
+            check(c && c->state() == ummu::chunk_state::resident && c->real_address != 0,
                   "h4B: chunk RESIDENT with paddr");
             check_u64(c ? c->pin_count : 0, 1, "h4B: pin_count == 1");
             check_u64(h4_tree_chunks(pf), 1, "h4B: tree has 1 chunk");
@@ -4529,7 +4529,7 @@ static void test_h4_private_file_host()
                 (void)FreePagesAllocator::free(pa, 4096, /*exact=*/true);
                 {
                     spinlock_interrupt_about_guard g(pf->host.lock);
-                    c->state = UMMU_CHUNK_SWAPPED;
+                    c->set_state(ummu::chunk_state::swapped);
                     c->real_address = 0x00AB000000000001ull;
                     c->pin_count = 0;
                 }
@@ -4757,7 +4757,7 @@ static void test_h3_lazy_and_capacity()
         chunk* c = h3_load_page(ino, 8192, &k);
         check(c != nullptr && k.result == result_code::SUCCESS,
               "h3A: #PF miss lazy-alloc returns pinned chunk");
-        check(c != nullptr && c->state == UMMU_CHUNK_RESIDENT &&
+        check(c != nullptr && c->state() == ummu::chunk_state::resident &&
                   c->real_address != 0,
               "h3A: lazy chunk RESIDENT with paddr");
         check_u64(c ? c->pin_count : 0, 1, "h3A: lazy chunk pin_count == 1");
@@ -5051,7 +5051,7 @@ static void test_h3_lazy_and_capacity()
             tmpfs_frame_free(swc->real_address);
             {
                 spinlock_interrupt_about_guard g(sino->host.lock);
-                swc->state = UMMU_CHUNK_SWAPPED;
+                swc->set_state(ummu::chunk_state::swapped);
                 swc->real_address = 0x00AB000000000001ull;
             }
             check_u64(g_frames_outstanding, 0, "h3E: frame released on swap-out");

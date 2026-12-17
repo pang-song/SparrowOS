@@ -170,17 +170,18 @@ static uint64_t tree_count(content_host_t* h)
 static void delete_tree_chunks(content_host_t* h)
 {
     chunk* batch[32];
+    uint64_t keys[32];
     for (;;) {
         unsigned n = 0;
         {
             spinlock_interrupt_about_guard g(h->lock);
-            content_host_tree(h)->pages.for_each([&](chunk& c) {
+            content_host_tree(h)->pages.for_each([&](uint64_t off, chunk& c) {
+                keys[n] = off;
                 batch[n++] = &c;
                 return n < 32;
             });
             for (unsigned i = 0; i < n; ++i) {
-                batch[i] =
-                    content_host_tree(h)->pages.erase(batch[i]->in_window_off());
+                batch[i] = content_host_tree(h)->pages.erase(keys[i]);
             }
         }
         if (n == 0) break;
@@ -203,13 +204,12 @@ static void test_filtered_unmap()
     ino.i_size        = 2 * kPage;
 
     chunk* src = new chunk{};
-    src->set_in_window_off(0);
-    src->state = UMMU_CHUNK_RESIDENT;
-    src->order = 0;
+    src->set_state(ummu::chunk_state::resident);
+    src->set_order(0);
     src->real_address = 0x100000;
     {
         spinlock_interrupt_about_guard g(ino.host.lock);
-        ino.tree.pages.insert(src);
+        ino.tree.pages.insert(0, src);
     }
 
     private_file_t pf{};
@@ -225,21 +225,19 @@ static void test_filtered_unmap()
     pf.mode             = PRIVATE_FILE_USER_MAP;
 
     chunk* owned = new chunk{};
-    owned->set_in_window_off(0);
-    owned->state = UMMU_CHUNK_RESIDENT;
-    owned->order = 0;
+    owned->set_state(ummu::chunk_state::resident);
+    owned->set_order(0);
     owned->real_address = 0x200000;
 
     chunk* alias = new chunk{};
-    alias->set_in_window_off(kPage);
-    alias->state = UMMU_CHUNK_BORROWED;
-    alias->order = 0;
+    alias->set_state(ummu::chunk_state::borrowed);
+    alias->set_order(0);
     alias->real_address =
         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(src));
     {
         spinlock_interrupt_about_guard g(pf.host.lock);
-        pf.tree.pages.insert(owned);
-        pf.tree.pages.insert(alias);
+        pf.tree.pages.insert(0, owned);
+        pf.tree.pages.insert(kPage, alias);
     }
     src->borrow_count = 1;
 
@@ -439,7 +437,7 @@ static void test_borrow_lifecycle()
         const uint32_t src_ref = src->i_count;
         const int tmpfs0 = g_tmpfs_frames;
         chunk* src_c = find_chunk_unlocked(&src->host, 0);
-        check(src_c && src_c->state == UMMU_CHUNK_RESIDENT,
+        check(src_c && src_c->state() == ummu::chunk_state::resident,
               "rel: source page resident");
 
         private_file_t* pf = make_pf(src, 0, kPage, kPage, "rel: create pf");
@@ -447,13 +445,13 @@ static void test_borrow_lifecycle()
             KURD_t k{};
             chunk* alt = load_ro(pf, 0, &k);
             check(alt != nullptr && success_kurd(k), "rel: ro load hit");
-            check(alt && alt->state == UMMU_CHUNK_BORROWED,
+            check(alt && alt->state() == ummu::chunk_state::borrowed,
                   "rel: alias state BORROWED");
             check(alt && chunk_borrow_source(*alt) == src_c,
                   "rel: alias real_address decodes to source chunk");
             check(alt && chunk_phys_base(*alt) == src_c->real_address,
                   "rel: chunk_phys_base resolves source paddr");
-            check(alt && alt->order == 0, "rel: alias order 0");
+            check(alt && alt->order() == 0, "rel: alias order 0");
             check(alt && alt->map_count == 0 && alt->pin_count == 1,
                   "rel: alias pin handed to caller, map_count 0");
             check_u64(src_borrow_count(src_c), 1, "rel: source borrow_count 1");
@@ -474,7 +472,7 @@ static void test_borrow_lifecycle()
             /* 源临时变非驻留：命中 BORROWED 报错且不把指针当 paddr。 */
             {
                 spinlock_interrupt_about_guard sg(src->host.lock);
-                src_c->state = UMMU_CHUNK_FAULTING;
+                src_c->set_state(ummu::chunk_state::faulting);
             }
             KURD_t bk{};
             chunk* bad = load_ro(pf, 0, &bk);
@@ -514,7 +512,7 @@ static void test_borrow_lifecycle()
             }
             {
                 spinlock_interrupt_about_guard sg(src->host.lock);
-                src_c->state = UMMU_CHUNK_RESIDENT;
+                src_c->set_state(ummu::chunk_state::resident);
             }
 
             /* release：BORROWED 不 FPA free、不释放源 tmpfs 帧、borrow_count 归零。 */
@@ -545,7 +543,7 @@ static void test_borrow_lifecycle()
         private_file_t* pf = make_pf(src, 0, kPage, kPage, "sweep: create pf");
         if (pf) {
             chunk* alt = load_ro(pf, 0);
-            check(alt && alt->state == UMMU_CHUNK_BORROWED, "sweep: alias");
+            check(alt && alt->state() == ummu::chunk_state::borrowed, "sweep: alias");
             drop_pin(pf, alt);
             check_u64(src_borrow_count(src_c), 1, "sweep: borrow_count 1");
             ummu_proxy_sweep_holes(&pf->host);
@@ -580,11 +578,11 @@ static void test_borrow_lifecycle()
         if (pf) {
             KURD_t k{};
             chunk* a0 = load_ro(pf, 0, &k);
-            check(a0 && a0->state == UMMU_CHUNK_BORROWED && success_kurd(k),
+            check(a0 && a0->state() == ummu::chunk_state::borrowed && success_kurd(k),
                   "load: full page0 BORROWED");
             drop_pin(pf, a0);
             chunk* a1 = load_ro(pf, kPage, &k);
-            check(a1 && a1->state == UMMU_CHUNK_BORROWED && success_kurd(k),
+            check(a1 && a1->state() == ummu::chunk_state::borrowed && success_kurd(k),
                   "load: full page1 BORROWED");
             drop_pin(pf, a1);
             check_u64(src_borrow_count(src0), 1, "load: src0 borrow 1");
@@ -596,7 +594,7 @@ static void test_borrow_lifecycle()
 
             /* partial tail 页回退私有复制（FPA +1），内容前 100B 一致、尾零。 */
             chunk* t2 = load_ro(pf, 2 * kPage, &k);
-            check(t2 && t2->state == UMMU_CHUNK_RESIDENT && success_kurd(k),
+            check(t2 && t2->state() == ummu::chunk_state::resident && success_kurd(k),
                   "load: partial tail falls back to RESIDENT copy");
             check_u64((uint64_t)g_host_fpa_frames_outstanding,
                       (uint64_t)(fpa0 + 1),
@@ -637,7 +635,7 @@ static void test_borrow_lifecycle()
                     const int fpa_before = g_host_fpa_frames_outstanding;
                     KURD_t hk{};
                     chunk* hc = load_ro(pfh, kPage, &hk);
-                    check(hc && hc->state == UMMU_CHUNK_RESIDENT &&
+                    check(hc && hc->state() == ummu::chunk_state::resident &&
                               success_kurd(hk),
                           "load: nonresident source falls back to copy");
                     check_u64((uint64_t)g_host_fpa_frames_outstanding,
@@ -667,7 +665,7 @@ static void test_borrow_lifecycle()
                 const int fpa_before = g_host_fpa_frames_outstanding;
                 KURD_t wk{};
                 chunk* wc = load_rw(pf_w, 0, &wk);
-                check(wc && wc->state == UMMU_CHUNK_RESIDENT && success_kurd(wk),
+                check(wc && wc->state() == ummu::chunk_state::resident && success_kurd(wk),
                       "load: writable path stays private RESIDENT copy");
                 check_u64((uint64_t)g_host_fpa_frames_outstanding,
                           (uint64_t)(fpa_before + 1),
@@ -726,9 +724,9 @@ static void test_borrow_lifecycle()
                           "premap: 2 alias records (partial not created)");
                 chunk* a0 = find_chunk_unlocked(&pf->host, 0);
                 chunk* a1 = find_chunk_unlocked(&pf->host, kPage);
-                check(a0 && a0->state == UMMU_CHUNK_BORROWED,
+                check(a0 && a0->state() == ummu::chunk_state::borrowed,
                       "premap: page0 BORROWED");
-                check(a1 && a1->state == UMMU_CHUNK_BORROWED,
+                check(a1 && a1->state() == ummu::chunk_state::borrowed,
                       "premap: page1 BORROWED");
                 check(!find_chunk_unlocked(&pf->host, 2 * kPage),
                       "premap: partial page skipped");
@@ -757,7 +755,7 @@ static void test_borrow_lifecycle()
                 /* 在 pf 里混入一个 owned 私有页（page2 partial 走 rw loader），再映射其 PTE。 */
                 KURD_t rk{};
                 chunk* owned = load_rw(pf, 2 * kPage, &rk);
-                check(owned && owned->state == UMMU_CHUNK_RESIDENT &&
+                check(owned && owned->state() == ummu::chunk_state::resident &&
                           success_kurd(rk),
                       "premap: owned page loaded for D4 mix");
                 if (owned) {
@@ -789,11 +787,11 @@ static void test_borrow_lifecycle()
                 check(!find_chunk_unlocked(&pf->host, kPage),
                       "premap: alias1 record removed");
                 chunk* a0b = find_chunk_unlocked(&pf->host, 0);
-                check(a0b && a0b->state == UMMU_CHUNK_BORROWED &&
+                check(a0b && a0b->state() == ummu::chunk_state::borrowed &&
                           a0b->map_count == 1,
                       "premap: alias0 preserved with PTE map_count 1");
                 chunk* o2b = find_chunk_unlocked(&pf->host, 2 * kPage);
-                check(o2b && o2b->state == UMMU_CHUNK_RESIDENT &&
+                check(o2b && o2b->state() == ummu::chunk_state::resident &&
                           o2b->map_count == 1,
                       "premap: owned page preserved across borrowed invalidate");
                 check_u64(src_borrow_count(src1), 0,
@@ -849,7 +847,7 @@ static void test_borrow_lifecycle()
         if (pf_own && pf_bor) {
             /* owned 页1（旧 rw 复制路径），写 marker。 */
             chunk* own1 = load_rw(pf_own, kPage);
-            check(own1 && own1->state == UMMU_CHUNK_RESIDENT, "trunc: owned page1");
+            check(own1 && own1->state() == ummu::chunk_state::resident, "trunc: owned page1");
             if (own1) {
                 uint8_t* va = reinterpret_cast<uint8_t*>(
                     static_cast<uintptr_t>(PHYACC_VA(own1->real_address)));
@@ -871,7 +869,7 @@ static void test_borrow_lifecycle()
                 host_fake_as_reset();
                 for (unsigned p = 0; p < 3; ++p) {
                     chunk* a = load_ro(pf_bor, p * kPage);
-                    check(a && a->state == UMMU_CHUNK_BORROWED,
+                    check(a && a->state() == ummu::chunk_state::borrowed,
                           "trunc: borrowed alias loaded");
                     if (a) {
                         ummu_chunk_map_req req{};
@@ -912,7 +910,7 @@ static void test_borrow_lifecycle()
             check_u64((uint64_t)g_tmpfs_frames, (uint64_t)(tmpfs0 - 2),
                       "trunc: source page1/page2 frames freed");
             chunk* own1b = find_chunk_unlocked(&pf_own->host, kPage);
-            check(own1b && own1b->state == UMMU_CHUNK_RESIDENT,
+            check(own1b && own1b->state() == ummu::chunk_state::resident,
                   "trunc: owned page1 preserved (D4)");
             if (own1b) {
                 const uint8_t* va = reinterpret_cast<const uint8_t*>(
@@ -963,7 +961,7 @@ static void test_borrow_lifecycle()
         check(pf && pf_o, "punch: pfs created");
         if (pf && pf_o) {
             chunk* own1 = load_rw(pf_o, kPage);
-            check(own1 && own1->state == UMMU_CHUNK_RESIDENT,
+            check(own1 && own1->state() == ummu::chunk_state::resident,
                   "punch: owned page1");
             if (own1) {
                 uint8_t* va = reinterpret_cast<uint8_t*>(
@@ -1021,7 +1019,7 @@ static void test_borrow_lifecycle()
                       "punch: source page1 frame freed");
             check_u64(info->nr_pages, nr0 - 1, "punch: nr_pages -1");
             chunk* own1b = find_chunk_unlocked(&pf_o->host, kPage);
-            check(own1b && own1b->state == UMMU_CHUNK_RESIDENT,
+            check(own1b && own1b->state() == ummu::chunk_state::resident,
                   "punch: owned page1 preserved");
             if (own1b) {
                 const uint8_t* va = reinterpret_cast<const uint8_t*>(
@@ -1033,7 +1031,7 @@ static void test_borrow_lifecycle()
             const int fpa_before = g_host_fpa_frames_outstanding;
             KURD_t hk{};
             chunk* new1 = load_ro(pf, kPage, &hk);
-            check(new1 && new1->state == UMMU_CHUNK_RESIDENT &&
+            check(new1 && new1->state() == ummu::chunk_state::resident &&
                       success_kurd(hk),
                   "punch: hole page reseeded as private RESIDENT copy");
             check_u64((uint64_t)g_host_fpa_frames_outstanding,
@@ -1074,7 +1072,7 @@ static void test_borrow_lifecycle()
         file_t* fd = reinterpret_cast<file_t*>(fd_g);
         inode_t* src = fd->f_inode;
         chunk* g1 = find_chunk_unlocked(&src->host, kPage);
-        check(g1 && g1->state == UMMU_CHUNK_RESIDENT, "guard: source page1");
+        check(g1 && g1->state() == ummu::chunk_state::resident, "guard: source page1");
         const int tmpfs0 = g_tmpfs_frames;
         const uint64_t nr0 = info->nr_pages;
 
@@ -1135,7 +1133,7 @@ static void test_borrow_lifecycle()
         file_t* fd = reinterpret_cast<file_t*>(fd_tg);
         inode_t* src = fd->f_inode;
         chunk* t1 = find_chunk_unlocked(&src->host, kPage);
-        check(t1 && t1->state == UMMU_CHUNK_RESIDENT, "tguard: source page1");
+        check(t1 && t1->state() == ummu::chunk_state::resident, "tguard: source page1");
         const int tmpfs0 = g_tmpfs_frames;
         {
             spinlock_interrupt_about_guard sg(src->host.lock);

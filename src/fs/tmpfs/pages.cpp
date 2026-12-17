@@ -2,7 +2,7 @@
  * fs/tmpfs/pages.cpp — tmpfs 页数据面（0.2.0，M2-2b / H-3）
  *
  * 读 / 写 / 截断 / 全量释放都只走 `inode.tree.pages`（唯一页真相，I10）：
- *   · chunk 单页（order=0），in_window_off = 页对齐偏移，real_address = paddr，
+ *   · chunk 单页（order=0），页索引键 = 页对齐偏移（由 page_index 携带），real_address = paddr，
  *     state = RESIDENT；
  *   · 洞 = 无 chunk：read 未命中填 0 不分配；write / fallocate / inode host
  *     #PF 懒分配未命中才分配并清零整页（create=true）；
@@ -38,7 +38,7 @@
 #include "fs/tmpfs/tmpfs.h"          /* TMPFS_PAGE_SIZE */
 #include "fs/tmpfs/tmpfs_inode.h"    /* tmpfs_sb_info_t（nr_pages / max_pages） */
 #include "vfs/vfs.h"                 /* inode_t（tree.pages / i_size / i_sb） */
-#include "ummu/chunk.h"              /* chunk / UMMU_CHUNK_RESIDENT / SWAPPED */
+#include "ummu/chunk.h"              /* chunk / ummu::chunk_state */
 #include "ummu/ummu.h"               /* ummu_host_unmap_range（D2/R-06） */
 #include "abi/usercall_abi.h"        /* EINVAL_V / EISDIR_V / ENOSPC_V / ENOMEM_V / EFBIG_V */
 #include "util/lock.h"               /* spinlock_interrupt_about_guard */
@@ -108,7 +108,7 @@ int find_pin_locked(inode_t* ino, uint64_t page_off, chunk** out)
     *out = nullptr;
     chunk* c = ino->tree.pages.find(page_off);
     if (c == nullptr) return 0;
-    if (c->state == UMMU_CHUNK_RESIDENT && c->real_address != 0) {
+    if (c->state() == ummu::chunk_state::resident && c->real_address != 0) {
         ++c->pin_count;
         *out = c;
         return 0;
@@ -194,10 +194,9 @@ int tmpfs_chunk_get(inode_t* ino, uint64_t page_off, bool create,
         rollback();
         return -ENOMEM_V;
     }
-    nc->set_in_window_off(page_off);
     nc->real_address  = pa;
-    nc->order         = 0;
-    nc->state         = UMMU_CHUNK_RESIDENT;
+    nc->set_order(0);
+    nc->set_state(ummu::chunk_state::resident);
 
     enum class ins_t { fresh, present, nonresident, bad_size, failed };
     ins_t what = ins_t::failed;
@@ -215,7 +214,7 @@ int tmpfs_chunk_get(inode_t* ino, uint64_t page_off, bool create,
         } else {
             chunk* again = ino->tree.pages.find(page_off);
             if (again != nullptr) {
-                if (again->state == UMMU_CHUNK_RESIDENT &&
+                if (again->state() == ummu::chunk_state::resident &&
                     again->real_address != 0) {
                     ++again->pin_count;
                     winner = again;
@@ -223,7 +222,7 @@ int tmpfs_chunk_get(inode_t* ino, uint64_t page_off, bool create,
                 } else {
                     what = ins_t::nonresident;
                 }
-            } else if (ino->tree.pages.insert(nc)) {
+            } else if (ino->tree.pages.insert(page_off, nc)) {
                 nc->pin_count = 1;
                 winner = nc;
                 what = ins_t::fresh;
@@ -233,7 +232,7 @@ int tmpfs_chunk_get(inode_t* ino, uint64_t page_off, bool create,
         spinlock_interrupt_about_guard g(ino->host.lock);
         chunk* again = ino->tree.pages.find(page_off);
         if (again != nullptr) {
-            if (again->state == UMMU_CHUNK_RESIDENT &&
+            if (again->state() == ummu::chunk_state::resident &&
                 again->real_address != 0) {
                 ++again->pin_count;
                 winner = again;
@@ -241,7 +240,7 @@ int tmpfs_chunk_get(inode_t* ino, uint64_t page_off, bool create,
             } else {
                 what = ins_t::nonresident;
             }
-        } else if (ino->tree.pages.insert(nc)) {
+        } else if (ino->tree.pages.insert(page_off, nc)) {
             nc->pin_count = 1;
             winner = nc;
             what = ins_t::fresh;
@@ -305,7 +304,7 @@ struct inode_borrow_gate {
     inode_borrow_gate& operator=(const inode_borrow_gate&) = delete;
 };
 
-/* 摘掉 in_window_off >= start_off 的 chunk，最多 cap 条，返回条数；
+/* 摘掉页索引键 off >= start_off 的 chunk，最多 cap 条，返回条数；
  * out[] 收到被摘下的 chunk*（仍持有帧，锁外回收）。
  *
  * for_each 遍历期间不得 erase（page_index.h），所以先收集再逐条 erase。
@@ -314,16 +313,19 @@ struct inode_borrow_gate {
 unsigned erase_chunks_ge(inode_t* ino, uint64_t start_off,
                          chunk** out, unsigned cap)
 {
+    uint64_t keys[kEraseBatch];
     unsigned n = 0;
-    ino->tree.pages.for_each([&](chunk& c) {
-        if (c.in_window_off() < start_off) return true;
+    if (cap > kEraseBatch) cap = kEraseBatch;
+    ino->tree.pages.for_each([&](uint64_t off, chunk& c) {
+        if (off < start_off) return true;
         if (!chunk_releasable(c)) return true;
+        keys[n] = off;
         out[n++] = &c;
         return n < cap;
     });
 
     for (unsigned i = 0; i < n; ++i) {
-        out[i] = ino->tree.pages.erase(out[i]->in_window_off());
+        out[i] = ino->tree.pages.erase(keys[i]);
     }
     return n;
 }
@@ -334,8 +336,8 @@ unsigned erase_chunks_ge(inode_t* ino, uint64_t start_off,
 void release_chunk(inode_t* ino, chunk* c)
 {
     if (!c) return;
-    switch (c->state) {
-    case UMMU_CHUNK_RESIDENT:
+    switch (c->state()) {
+    case ummu::chunk_state::resident:
         tmpfs_frame_free(c->real_address);
         break;
     default:
@@ -365,22 +367,25 @@ void release_all_ge(inode_t* ino, uint64_t start_off)
 
 /* ── M6-1 fallocate 的区间工具 ─────────────────────────────────────────── */
 
-/* 摘掉 in_window_off ∈ [start_off, end_off) 的 chunk，最多 cap 条。
+/* 摘掉页索引键 off ∈ [start_off, end_off) 的 chunk，最多 cap 条。
  * 与 erase_chunks_ge 同一形状：先收集再 erase（for_each 期间禁止 erase）。
  * 调用方必须持 host.lock，且必须已持 i_rwsem(write)。 */
 unsigned erase_chunks_in(inode_t* ino, uint64_t start_off, uint64_t end_off,
                          chunk** out, unsigned cap)
 {
+    uint64_t keys[kEraseBatch];
     unsigned n = 0;
-    ino->tree.pages.for_each([&](chunk& c) {
-        if (c.in_window_off() < start_off || c.in_window_off() >= end_off) return true;
+    if (cap > kEraseBatch) cap = kEraseBatch;
+    ino->tree.pages.for_each([&](uint64_t off, chunk& c) {
+        if (off < start_off || off >= end_off) return true;
         if (!chunk_releasable(c)) return true;
+        keys[n] = off;
         out[n++] = &c;
         return n < cap;
     });
 
     for (unsigned i = 0; i < n; ++i) {
-        out[i] = ino->tree.pages.erase(out[i]->in_window_off());
+        out[i] = ino->tree.pages.erase(keys[i]);
     }
     return n;
 }
@@ -699,7 +704,7 @@ int64_t tmpfs_pages_write(inode_t* ino, uint64_t off, const void* kbuf,
             chunk* c = ino->tree.pages.find(po);
             if (c == nullptr) {
                 ++missing;
-            } else if (c->state != UMMU_CHUNK_RESIDENT ||
+            } else if (c->state() != ummu::chunk_state::resident ||
                        c->real_address == 0) {
                 return -EIO_V;
             }

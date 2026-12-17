@@ -29,7 +29,7 @@
 #include <stdint.h>
 
 #include "vfs/inode.h"
-#include "ummu/chunk.h"                 /* chunk / UMMU_CHUNK_RESIDENT */
+#include "ummu/chunk.h"                 /* chunk / ummu::chunk_state */
 #include "ummu/ummu.h"                  /* ummu_fetch_page_success/error */
 #include "memory/FreePagesAllocator.h"  /* FPA exact 页分配/释放 */
 #include "memory/main_phyaddr_access_window.h"  /* PHYACC_VA */
@@ -116,7 +116,7 @@ chunk* inode_host_chunk_load_or_found(content_host_t* h, uint64_t off,
         spinlock_interrupt_about_guard g(h->lock);
         chunk* hit = ino->tree.pages.find(off);
         if (hit != nullptr) {
-            if (hit->state == UMMU_CHUNK_RESIDENT && hit->real_address != 0) {
+            if (hit->state() == ummu::chunk_state::resident && hit->real_address != 0) {
                 ++hit->pin_count;       /* 交出引用：调用方负责 put */
                 hit_chunk = hit;
             } else {
@@ -195,10 +195,9 @@ chunk* inode_host_chunk_load_or_found(content_host_t* h, uint64_t off,
         *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_ALLOC_FAILED);
         return nullptr;
     }
-    nc->set_in_window_off(off);
     nc->real_address  = static_cast<uint64_t>(pa);
-    nc->order         = 0;
-    nc->state         = UMMU_CHUNK_RESIDENT;
+    nc->set_order(0);
+    nc->set_state(ummu::chunk_state::resident);
 
     /* 6) H-3：复核 i_size 与二次检查插入放在同一 `i_lock > host.lock` 临界区
      * （既有 VFS 锁序），与 tmpfs_truncate「先改 i_size 再回收」收敛：若期间
@@ -214,7 +213,7 @@ chunk* inode_host_chunk_load_or_found(content_host_t* h, uint64_t off,
             spinlock_interrupt_about_guard g(h->lock);
             chunk* again = ino->tree.pages.find(off);
             if (again != nullptr) {
-                if (again->state == UMMU_CHUNK_RESIDENT &&
+                if (again->state() == ummu::chunk_state::resident &&
                     again->real_address != 0) {
                     ++again->pin_count;     /* 竞争赢家：pin 它，回收本地帧 */
                     winner = again;
@@ -222,7 +221,7 @@ chunk* inode_host_chunk_load_or_found(content_host_t* h, uint64_t off,
                 } else {
                     what = ins_t::nonresident;
                 }
-            } else if (ino->tree.pages.insert(nc)) {
+            } else if (ino->tree.pages.insert(off, nc)) {
                 nc->pin_count = 1;
                 winner = nc;
                 what = ins_t::inserted;
@@ -279,7 +278,7 @@ chunk* inode_host_chunk_lookup_resident(content_host_t* h, uint64_t off,
     }
     spinlock_interrupt_about_guard g(h->lock);
     chunk* hit = ino->tree.pages.find(off);
-    if (hit != nullptr && hit->state == UMMU_CHUNK_RESIDENT &&
+    if (hit != nullptr && hit->state() == ummu::chunk_state::resident &&
         hit->real_address != 0) {
         ++hit->pin_count;
         *out_kurd = ummu_fetch_page_success();
@@ -362,13 +361,13 @@ KURD_t vfs_inode_premap_resident(AddressSpace* as, ummu_interval_t* iv,
 
         for (uint32_t i = 0; i < n; ++i) {
             chunk* c = snaps[i].c;   /* 已 pin，本路径必须消费一次 */
-            if (c->state != UMMU_CHUNK_RESIDENT || c->real_address == 0 ||
-                c->order > 18) {
+            if (c->state() != ummu::chunk_state::resident || c->real_address == 0 ||
+                c->order() > 18) {
                 ummu_chunk_put(host, c, 0);
                 continue;
             }
-            const uint64_t cbytes = 4096ull << c->order;
-            const uint64_t c_lo = c->in_window_off();
+            const uint64_t cbytes = 4096ull << c->order();
+            const uint64_t c_lo = snaps[i].off;
             const uint64_t c_hi =
                 (c_lo > UINT64_MAX - cbytes) ? UINT64_MAX : c_lo + cbytes;
 

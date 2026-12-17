@@ -318,10 +318,10 @@ static void test_mprotect_private_write(vfs_view_t* view)
                   "prot: initial RO protect");
             chunk* owned1 = find_chunk(&pf->host, kPage);
             chunk* alias0 = find_chunk(&pf->host, 0);
-            check(owned1 && owned1->state == UMMU_CHUNK_RESIDENT &&
+            check(owned1 && owned1->state() == ummu::chunk_state::resident &&
                       owned1->map_count == 1,
                   "prot: p1 owned map_count 1");
-            check(alias0 && alias0->state == UMMU_CHUNK_BORROWED &&
+            check(alias0 && alias0->state() == ummu::chunk_state::borrowed &&
                       alias0->map_count == 1,
                   "prot: p0 alias map_count 1");
             check_u64(src1->borrow_count, 0, "prot: p1 borrow released by CoW");
@@ -347,7 +347,7 @@ static void test_mprotect_private_write(vfs_view_t* view)
             check_u64(ur.pte_cleared, 1, "prot: cleared 1 borrowed PTE");
             check_u64(host_fake_as_pte_count(), 1,
                       "prot: owned PTE preserved, borrowed removed");
-            check(alias0 && alias0->state == UMMU_CHUNK_BORROWED &&
+            check(alias0 && alias0->state() == ummu::chunk_state::borrowed &&
                       alias0->map_count == 0,
                   "prot: alias record kept map_count 0");
             check(owned1 && owned1->map_count == 1,
@@ -382,7 +382,7 @@ static void test_mprotect_private_write(vfs_view_t* view)
             check(success_kurd(fault_page(e, va, rw_prot(), true)),
                   "prot: post-mprotect write fault CoW p0");
             chunk* owned0 = find_chunk(&pf->host, 0);
-            check(owned0 && owned0->state == UMMU_CHUNK_RESIDENT &&
+            check(owned0 && owned0->state() == ummu::chunk_state::resident &&
                       owned0->pin_count == 0,
                   "prot: p0 became owned after write fault");
             check_u64(src0->borrow_count, 0,
@@ -453,7 +453,7 @@ static void test_delayed_retire(vfs_view_t* view)
     if (pf && src0) {
         /* 模拟在途 reader：alias pin_count=1 未释放 */
         chunk* alias = load_ro(pf, 0);
-        check(alias && alias->state == UMMU_CHUNK_BORROWED &&
+        check(alias && alias->state() == ummu::chunk_state::borrowed &&
                   alias->pin_count == 1,
               "ret: alias pinned by in-flight reader");
         check_u64(src0->borrow_count, 1, "ret: borrow 1");
@@ -461,10 +461,10 @@ static void test_delayed_retire(vfs_view_t* view)
         KURD_t ck{};
         chunk* owned = pf->host.ops->chunk_cow_break(&pf->host, 0, &ck);
         check(owned && success_kurd(ck) &&
-                  owned->state == UMMU_CHUNK_RESIDENT &&
+                  owned->state() == ummu::chunk_state::resident &&
                   owned->pin_count == 1,
               "ret: CoW replaced alias with owned");
-        check(alias->state == UMMU_CHUNK_BORROWED &&
+        check(alias->state() == ummu::chunk_state::borrowed &&
                   alias->pin_count == 1,
               "ret: in-flight alias record kept alive");
         check_u64(src0->borrow_count, 1,
@@ -571,7 +571,7 @@ static void test_multi_binding_present_cow(vfs_view_t* view)
             check(success_kurd(fault_page(e2, va2, rw_prot(), false)),
                   "mb: read borrow via iv2 same alias");
             chunk* alias = find_chunk(&pf->host, 0);
-            check(alias && alias->state == UMMU_CHUNK_BORROWED &&
+            check(alias && alias->state() == ummu::chunk_state::borrowed &&
                       alias->map_count == 2,
                   "mb: alias map_count 2 across bindings");
             check_u64(host_fake_as_pte_count(), 2, "mb: 2 alias PTEs");
@@ -591,7 +591,7 @@ static void test_multi_binding_present_cow(vfs_view_t* view)
             check_u64(host_fake_as_pte_count(), 1,
                       "mb: only new owned PTE remains");
             chunk* owned = find_chunk(&pf->host, 0);
-            check(owned && owned->state == UMMU_CHUNK_RESIDENT &&
+            check(owned && owned->state() == ummu::chunk_state::resident &&
                       owned != alias && owned->map_count == 1 &&
                       owned->pin_count == 0,
                   "mb: owned map_count 1 pin consumed");
@@ -646,7 +646,7 @@ static void test_mt_same_borrow(vfs_view_t* view)
             check(success_kurd(fault_page(e, va, rw_prot(), false)),
                   "mt: initial borrow PTE");
             chunk* alias = find_chunk(&pf->host, 0);
-            check(alias && alias->state == UMMU_CHUNK_BORROWED,
+            check(alias && alias->state() == ummu::chunk_state::borrowed,
                   "mt: alias present");
             /* 多线程竞争 chunk_cow_break：只允许一个私有帧落树，其余复用胜者 */
             constexpr int kThreads = 4;
@@ -664,7 +664,7 @@ static void test_mt_same_borrow(vfs_view_t* view)
             }
             for (int i = 0; i < kThreads; ++i) th[i].join();
             chunk* owned = find_chunk(&pf->host, 0);
-            check(owned && owned->state == UMMU_CHUNK_RESIDENT,
+            check(owned && owned->state() == ummu::chunk_state::resident,
                   "mt: tree holds owned");
             bool all_ok = true;
             for (int i = 0; i < kThreads; ++i) {
@@ -748,7 +748,7 @@ static void test_punch_gate_and_deferred(vfs_view_t* view)
             KURD_t lk{};
             chunk* c = load_ro(pf2, 0, &lk);
             check(c && success_kurd(lk) &&
-                      c->state == UMMU_CHUNK_RESIDENT,
+                      c->state() == ummu::chunk_state::resident,
                   "punch: gate forces private copy fallback");
             check_u64(src1->borrow_count, 0,
                       "punch: gate creates no borrow alias");
@@ -831,13 +831,13 @@ static void test_partial_elf_boundaries(vfs_view_t* view)
         chunk* c1 = load_ro(pf, kPage, &k1);
         chunk* c2 = load_ro(pf, 2 * kPage, &k2);
         check(c0 && success_kurd(k0) &&
-                  c0->state == UMMU_CHUNK_BORROWED,
+                  c0->state() == ummu::chunk_state::borrowed,
               "elf: full file page borrowed");
         check(c1 && success_kurd(k1) &&
-                  c1->state == UMMU_CHUNK_RESIDENT,
+                  c1->state() == ummu::chunk_state::resident,
               "elf: partial tail page falls back to private copy");
         check(c2 && success_kurd(k2) &&
-                  c2->state == UMMU_CHUNK_RESIDENT,
+                  c2->state() == ummu::chunk_state::resident,
               "elf: BSS tail page falls back to private copy");
         if (c0) {
             check(pattern_ok(frame_va(chunk_phys_base(*c0)), 0, 0x66),
@@ -920,7 +920,7 @@ static void test_partial_elf_boundaries(vfs_view_t* view)
                 KURD_t k{};
                 chunk* c = load_ro(pf2, 0, &k);
                 check(c && success_kurd(k) &&
-                          c->state == UMMU_CHUNK_RESIDENT,
+                          c->state() == ummu::chunk_state::resident,
                       "100: partial page private copy (no borrow)");
                 if (c) {
                     bool head = true, tail = true;

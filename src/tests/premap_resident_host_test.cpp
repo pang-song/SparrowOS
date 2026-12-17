@@ -68,18 +68,17 @@ void init_inode(inode_t* ino, uint64_t size)
     ino->i_op          = nullptr;   /* 若误走 readpage/alloc 会失败暴露 */
 }
 
-chunk* insert_chunk(inode_t* ino, uint64_t off, ummu_chunk_state_t st,
+chunk* insert_chunk(inode_t* ino, uint64_t off, ummu::chunk_state st,
                     uint64_t real)
 {
     chunk* c = new chunk{};
-    c->set_in_window_off(off);
-    c->state        = st;
-    c->order        = 0;
+    c->set_state(st);
+    c->set_order(0);
     c->real_address = real;
     bool ok = false;
     {
         spinlock_interrupt_about_guard g(ino->host.lock);
-        ok = ino->tree.pages.insert(c);
+        ok = ino->tree.pages.insert(off, c);
     }
     if (!ok) {
         delete c;
@@ -103,17 +102,19 @@ uint64_t tree_count(inode_t* ino)
 void clear_tree(inode_t* ino)
 {
     chunk* batch[32];
+    uint64_t keys[32];
     unsigned n = 0;
     for (;;) {
         n = 0;
         {
             spinlock_interrupt_about_guard g(ino->host.lock);
-            ino->tree.pages.for_each([&](chunk& c) {
+            ino->tree.pages.for_each([&](uint64_t off, chunk& c) {
+                keys[n] = off;
                 batch[n++] = &c;
                 return n < 32;
             });
             for (unsigned i = 0; i < n; ++i)
-                batch[i] = ino->tree.pages.erase(batch[i]->in_window_off());
+                batch[i] = ino->tree.pages.erase(keys[i]);
         }
         if (n == 0) break;
         for (unsigned i = 0; i < n; ++i) delete batch[i];
@@ -128,10 +129,10 @@ void test_inode_lookup_resident()
     inode_t ino{};
     init_inode(&ino, 5 * kPage);
 
-    chunk* c0 = insert_chunk(&ino, 0,         UMMU_CHUNK_RESIDENT, 0x100000);
-    chunk* c1 = insert_chunk(&ino, 1 * kPage, UMMU_CHUNK_SWAPPED,  0x200000);
-    chunk* c2 = insert_chunk(&ino, 2 * kPage, UMMU_CHUNK_BORROWED, 0x300000);
-    chunk* c3 = insert_chunk(&ino, 4 * kPage, UMMU_CHUNK_FAULTING, 0x400000);
+    chunk* c0 = insert_chunk(&ino, 0,         ummu::chunk_state::resident, 0x100000);
+    chunk* c1 = insert_chunk(&ino, 1 * kPage, ummu::chunk_state::swapped,  0x200000);
+    chunk* c2 = insert_chunk(&ino, 2 * kPage, ummu::chunk_state::borrowed, 0x300000);
+    chunk* c3 = insert_chunk(&ino, 4 * kPage, ummu::chunk_state::faulting, 0x400000);
     (void)c1; (void)c2; (void)c3;
     check(c0 != nullptr, "lk: insert resident chunk");
     const uint64_t cnt0 = tree_count(&ino);
@@ -202,15 +203,13 @@ void test_private_lookup_resident()
     pf.tree.host        = &pf.host;
 
     chunk* r = new chunk{};
-    r->set_in_window_off(0);
-    r->state = UMMU_CHUNK_RESIDENT;
+    r->set_state(ummu::chunk_state::resident);
     r->real_address = 0x110000;
     chunk* n = new chunk{};
-    n->set_in_window_off(kPage);
-    n->state = UMMU_CHUNK_FAULTING;
+    n->set_state(ummu::chunk_state::faulting);
     n->real_address = 0x120000;
-    pf.tree.pages.insert(r);
-    pf.tree.pages.insert(n);
+    pf.tree.pages.insert(0, r);
+    pf.tree.pages.insert(kPage, n);
     check(pf.host.ops->chunk_lookup_resident != nullptr,
           "pf lk: private ops has lookup_resident");
 
@@ -240,13 +239,13 @@ void test_scan_resident_cursor_cap()
     inode_t ino{};
     init_inode(&ino, 8 * kPage);
 
-    chunk* c0 = insert_chunk(&ino, 0 * kPage, UMMU_CHUNK_RESIDENT, 0x200000);
-    chunk* c1 = insert_chunk(&ino, 1 * kPage, UMMU_CHUNK_RESIDENT, 0x201000);
-    chunk* c2 = insert_chunk(&ino, 2 * kPage, UMMU_CHUNK_RESIDENT, 0x202000);
-    chunk* n0 = insert_chunk(&ino, 3 * kPage, UMMU_CHUNK_FAULTING, 0x203000);
-    chunk* c3 = insert_chunk(&ino, 4 * kPage, UMMU_CHUNK_RESIDENT, 0x204000);
-    chunk* b0 = insert_chunk(&ino, 5 * kPage, UMMU_CHUNK_BORROWED, 0x205000);
-    chunk* c4 = insert_chunk(&ino, 7 * kPage, UMMU_CHUNK_RESIDENT, 0x207000);
+    chunk* c0 = insert_chunk(&ino, 0 * kPage, ummu::chunk_state::resident, 0x200000);
+    chunk* c1 = insert_chunk(&ino, 1 * kPage, ummu::chunk_state::resident, 0x201000);
+    chunk* c2 = insert_chunk(&ino, 2 * kPage, ummu::chunk_state::resident, 0x202000);
+    chunk* n0 = insert_chunk(&ino, 3 * kPage, ummu::chunk_state::faulting, 0x203000);
+    chunk* c3 = insert_chunk(&ino, 4 * kPage, ummu::chunk_state::resident, 0x204000);
+    chunk* b0 = insert_chunk(&ino, 5 * kPage, ummu::chunk_state::borrowed, 0x205000);
+    chunk* c4 = insert_chunk(&ino, 7 * kPage, ummu::chunk_state::resident, 0x207000);
     check(c0 && c1 && c2 && c3 && c4 && n0 && b0, "scan: insert chunks");
     const uint64_t cnt0 = tree_count(&ino);
 
@@ -318,10 +317,10 @@ void test_premap()
     /* 2 full pages + 100B partial third: pages 0,1,2 valid; page 3 beyond i_size. */
     init_inode(&ino, 2 * kPage + 100);
 
-    chunk* c0 = insert_chunk(&ino, 0 * kPage, UMMU_CHUNK_RESIDENT, 0x300000);
-    chunk* c1 = insert_chunk(&ino, 1 * kPage, UMMU_CHUNK_FAULTING, 0x301000);
-    chunk* c2 = insert_chunk(&ino, 2 * kPage, UMMU_CHUNK_RESIDENT, 0x302000);
-    chunk* c3 = insert_chunk(&ino, 3 * kPage, UMMU_CHUNK_RESIDENT, 0x303000);
+    chunk* c0 = insert_chunk(&ino, 0 * kPage, ummu::chunk_state::resident, 0x300000);
+    chunk* c1 = insert_chunk(&ino, 1 * kPage, ummu::chunk_state::faulting, 0x301000);
+    chunk* c2 = insert_chunk(&ino, 2 * kPage, ummu::chunk_state::resident, 0x302000);
+    chunk* c3 = insert_chunk(&ino, 3 * kPage, ummu::chunk_state::resident, 0x303000);
     check(c0 && c1 && c2 && c3, "premap: insert chunks");
     const uint64_t cnt0 = tree_count(&ino);
 
@@ -447,6 +446,72 @@ void test_premap()
     clear_tree(&ino);
 }
 
+void test_chunk_meta_layout()
+{
+    chunk c{};
+    check_u64(c.order(), 0, "meta: default order 0");
+    check(c.state() == ummu::chunk_state::resident, "meta: default state resident");
+    check_u64(c.flags(), 0, "meta: default flags 0");
+    check_u64(c.raw_meta, 0, "meta: default raw_meta 0");
+
+    c.set_order(0x3F);
+    check_u64(c.order(), 0x3F, "meta: order 0x3F roundtrip");
+    check(c.state() == ummu::chunk_state::resident, "meta: order set keeps state");
+    check_u64(c.flags(), 0, "meta: order set keeps flags");
+    check_u64(c.raw_meta >> 24, 0, "meta: reserved bits stay zero (order)");
+    c.set_order(0);
+
+    const ummu::chunk_state states[] = {
+        ummu::chunk_state::resident,
+        ummu::chunk_state::swapped,
+        ummu::chunk_state::faulting,
+        ummu::chunk_state::borrowed,
+    };
+    for (ummu::chunk_state st : states) {
+        c.set_state(st);
+        check(c.state() == st, "meta: state roundtrip");
+        check_u64(c.order(), 0, "meta: state set keeps order");
+        check_u64(c.flags(), 0, "meta: state set keeps flags");
+        check_u64(c.raw_meta >> 24, 0, "meta: reserved bits stay zero (state)");
+    }
+    c.set_state(ummu::chunk_state::resident);
+
+    const uint16_t flags[] = {
+        ummu::chunk_flags::kDirty,
+        ummu::chunk_flags::kWriteback,
+        ummu::chunk_flags::kLocked,
+        ummu::chunk_flags::kUptodate,
+        ummu::chunk_flags::kAccessed,
+        ummu::chunk_flags::kDetached,
+    };
+    uint16_t expected = 0;
+    for (uint16_t flag : flags) {
+        c.add_flag(flag);
+        expected = static_cast<uint16_t>(expected | flag);
+        check(c.has_flag(flag), "meta: add_flag sets bit");
+        check_u64(c.flags(), expected, "meta: flags accumulate without clobber");
+        check_u64(c.order(), 0, "meta: flags do not leak into order");
+        check(c.state() == ummu::chunk_state::resident,
+              "meta: flags do not leak into state");
+        check_u64(c.raw_meta >> 24, 0, "meta: reserved bits stay zero (flag)");
+    }
+    for (uint16_t flag : flags) {
+        c.set_flag(flag, false);
+        expected = static_cast<uint16_t>(expected & ~flag);
+        check(!c.has_flag(flag), "meta: set_flag(false) clears bit");
+        check_u64(c.flags(), expected, "meta: clear keeps other flag bits");
+    }
+    c.add_flag(ummu::chunk_flags::kDirty);
+    c.clear_flag(ummu::chunk_flags::kDirty);
+    check(!c.has_flag(ummu::chunk_flags::kDirty), "meta: clear_flag clears bit");
+
+    check(ummu::chunk_flags::kReservedMask != 0, "meta: reserved mask nonzero");
+    check_u64(static_cast<uint64_t>(ummu::chunk_flags::kUsedMask |
+                                    ummu::chunk_flags::kReservedMask),
+              0x0FFF, "meta: used | reserved == 12-bit full mask");
+    check_u64(sizeof(chunk), 32, "meta: sizeof chunk 32");
+}
+
 }  // namespace
 
 int main()
@@ -460,6 +525,7 @@ int main()
     test_private_lookup_resident();
     test_scan_resident_cursor_cap();
     test_premap();
+    test_chunk_meta_layout();
 
     std::printf("pass=%d fail=%d\n", g_pass, g_fail);
     if (g_fail == 0) {

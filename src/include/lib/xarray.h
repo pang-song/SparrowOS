@@ -16,15 +16,16 @@
  *   · 无 RCU；节点即时 new/delete，释放统一走 retire_node()（H1.5-d 单入口）
  *
  * 遍历：
- *   · for_each / for_each_range 的回调返回 bool：false = 提前停止
+ *   · for_each / for_each_range 的回调签名 fn(uint64_t entry_start_key, T&)，
+ *     返回 bool：false = 提前停止；key 为 entry 起始索引（多 order 为起点）
  *   · 回调内可 delete entry（容器不拥有）；返回后 walk 不再解引用该 entry
  *
  * 所有权：
  *   · 槽位存 T*，容器**不拥有** entry；erase/clear 只摘链，不 delete T
  *
- * KeyOf 约定：
- *   struct KeyOf { static uint64_t key(const T&) noexcept; };
- *   entry 进树后 key 必须保持不变。
+ * 显式 key 约定：
+ *   · insert(entry, key, order) 由调用方显式给出 key（键单位为树索引）
+ *   · entry 进树后其 key 不可变（要改 order/key 必须先 erase 再 insert）
  * ──────────────────────────────────────────────────────────────────────── */
 
 #include <stdint.h>
@@ -32,7 +33,7 @@
 
 namespace Ktemplats {
 
-template <typename T, typename KeyOf>
+template <typename T>
 class XArray {
 public:
     static constexpr unsigned kChunkShift = 6;
@@ -48,23 +49,37 @@ public:
     /* 返回覆盖 index 的 entry；没有返回 nullptr。 */
     T* find(uint64_t index) const
     {
+        return find_with_key(index, nullptr);
+    }
+
+    /* 查找覆盖 index 的 entry；out_key 返回该 entry 的起始 key（多 order
+     * 为起点）。找不到返回 nullptr 且不修改 *out_key；调用方不得依赖 miss
+     * 时的值。 */
+    T* find_with_key(uint64_t index, uint64_t* out_key) const
+    {
         Node* n = root_;
         if (n == nullptr) return nullptr;
         if ((index >> n->shift) > kChunkMask) return nullptr;
 
+        uint64_t base = 0;
         for (;;) {
             const unsigned off = slot_index(index, n);
             void* e = n->slots[off];
             if (e == nullptr) return nullptr;
             if (is_node(e)) {
+                base += static_cast<uint64_t>(off) << n->shift;
                 n = to_node(e);
                 continue;
             }
+            unsigned head = off;
             if (is_sibling(e)) {
-                const unsigned head = to_sibling(e);
+                head = to_sibling(e);
                 e = n->slots[head];
                 /* 合法树里 sibling 只指向真 entry；防御性检查。 */
                 if (e == nullptr || is_node(e) || is_sibling(e)) return nullptr;
+            }
+            if (out_key != nullptr) {
+                *out_key = base + (static_cast<uint64_t>(head) << n->shift);
             }
             return static_cast<T*>(e);
         }
@@ -111,10 +126,9 @@ public:
 
     /* 插入 entry，覆盖 [key, key + 2^order)。key 必须 order 对齐。
      * 冲突返回 false，树不变。 */
-    bool insert(T* entry, unsigned order)
+    bool insert(T* entry, uint64_t key, unsigned order)
     {
         if (entry == nullptr) return false;
-        const uint64_t key = KeyOf::key(*entry);
         if (!valid_order(key, order)) return false;
 
         const uint64_t size = 1ull << order;
@@ -435,8 +449,9 @@ private:
 
             if (entry_end >= range_start && entry_start <= range_end) {
                 /* 回调可能在内部 delete entry（release 路径调用 retire_chunk）；
-                 * 返回后只推进 slot 下标，不再解引用 entry。 */
-                if (!fn(*static_cast<T*>(e))) return false;
+                 * 返回后只推进 slot 下标，不再解引用 entry。key 按值传递，
+                 * 删除 entry 不影响 key。 */
+                if (!fn(entry_start, *static_cast<T*>(e))) return false;
             }
         }
         return true;

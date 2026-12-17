@@ -39,11 +39,7 @@ struct rec {
     uint64_t tag;
 };
 
-struct rec_key {
-    static uint64_t key(const rec& r) noexcept { return r.key; }
-};
-
-using XA = Ktemplats::XArray<rec, rec_key>;
+using XA = Ktemplats::XArray<rec>;
 
 struct oracle_entry {
     uint64_t start;
@@ -86,7 +82,7 @@ static bool oracle_conflict(const Oracle& o, uint64_t start, unsigned order)
 static void collect_all(XA& xa, std::vector<rec*>& out)
 {
     out.clear();
-    xa.for_each([&](rec& r) { out.push_back(&r); return true; });
+    xa.for_each([&](uint64_t key, rec& r) { (void)key; out.push_back(&r); return true; });
 }
 
 static void check_all_order(XA& xa, const Oracle& o)
@@ -105,7 +101,7 @@ static void check_all_order(XA& xa, const Oracle& o)
 static void check_range(XA& xa, const Oracle& o, uint64_t start, uint64_t len)
 {
     std::vector<rec*> got;
-    xa.for_each_range(start, len, [&](rec& r) { got.push_back(&r); return true; });
+    xa.for_each_range(start, len, [&](uint64_t key, rec& r) { (void)key; got.push_back(&r); return true; });
 
     std::vector<rec*> exp;
     const uint64_t end = (len == 0) ? start : start + len - 1;
@@ -135,17 +131,17 @@ static void unit_tests()
     rec e{4096, 0, 5};
     rec f{1ull << 32, 0, 6};
 
-    CHECK(xa.insert(&a, 0));
-    CHECK(xa.insert(&b, 0));
-    CHECK(xa.insert(&c, 0));
-    CHECK(xa.insert(&d, 0));
-    CHECK(xa.insert(&e, 0));
-    CHECK(xa.insert(&f, 0));
+    CHECK(xa.insert(&a, a.key, 0));
+    CHECK(xa.insert(&b, b.key, 0));
+    CHECK(xa.insert(&c, c.key, 0));
+    CHECK(xa.insert(&d, d.key, 0));
+    CHECK(xa.insert(&e, e.key, 0));
+    CHECK(xa.insert(&f, f.key, 0));
     CHECK(xa.nr_entries() == 6);
 
     /* 提前停止：回调返回 false 后不得再访问后续 entry。 */
     size_t seen = 0;
-    xa.for_each([&](rec&) { ++seen; return false; });
+    xa.for_each([&](uint64_t, rec&) { ++seen; return false; });
     CHECK(seen == 1);
 
     CHECK(xa.find(0) == &a);
@@ -157,21 +153,21 @@ static void unit_tests()
     CHECK(xa.find(1ull << 32) == &f);
     CHECK(xa.find((1ull << 32) + 1) == nullptr);
 
-    CHECK(!xa.insert(&a, 0));      /* 重复 */
+    CHECK(!xa.insert(&a, a.key, 0));      /* 重复 */
     CHECK(xa.erase(64) == &c);
     CHECK(xa.find(64) == nullptr);
     CHECK(xa.nr_entries() == 5);
 
     /* 多 index：order 3 覆盖 8 页。 */
     rec g{8, 3, 7};
-    CHECK(xa.insert(&g, 3));
+    CHECK(xa.insert(&g, g.key, 3));
     for (uint64_t i = 8; i < 16; ++i) CHECK(xa.find(i) == &g);
     CHECK(xa.find(7) == nullptr);
     CHECK(xa.find(16) == nullptr);
-    CHECK(!xa.insert(&a, 3));      /* 与已有 g 重叠 */
+    CHECK(!xa.insert(&a, a.key, 3));      /* 与已有 g 重叠 */
 
     rec h{16, 3, 8};
-    CHECK(xa.insert(&h, 3));       /* 紧邻，不冲突 */
+    CHECK(xa.insert(&h, h.key, 3));       /* 紧邻，不冲突 */
     CHECK(xa.erase(10) == &g);      /* 从中间擦除整块 */
     for (uint64_t i = 8; i < 16; ++i) CHECK(xa.find(i) == nullptr);
     CHECK(xa.find(16) == &h);
@@ -201,7 +197,7 @@ static void multi_order_tests()
 
     for (auto& it : items) {
         CHECK(!oracle_conflict(o, it.start, it.order));
-        CHECK(xa.insert(&it.r, it.order));
+        CHECK(xa.insert(&it.r, it.start, it.order));
         o[it.start] = oracle_entry{it.start, it.order, &it.r};
     }
 
@@ -235,8 +231,8 @@ static void prune_tests()
 
     rec a{1ull << 40, 0, 1};
     rec b{1ull << 48, 0, 2};
-    CHECK(xa.insert(&a, 0));
-    CHECK(xa.insert(&b, 0));
+    CHECK(xa.insert(&a, a.key, 0));
+    CHECK(xa.insert(&b, b.key, 0));
     CHECK(xa.height() >= 2);
 
     CHECK(xa.erase(1ull << 48) == &b);
@@ -247,8 +243,8 @@ static void prune_tests()
     /* 根收缩：只留 slot 0 子树时，根应下沉。 */
     rec c{0, 0, 3};
     rec d{64, 0, 4};
-    CHECK(xa.insert(&d, 0));
-    CHECK(xa.insert(&c, 0));
+    CHECK(xa.insert(&d, d.key, 0));
+    CHECK(xa.insert(&c, c.key, 0));
     const unsigned before = xa.height();
     CHECK(xa.erase(64) == &d);
     CHECK(xa.find(0) == &c);
@@ -290,7 +286,7 @@ static void chaos(uint64_t seed)
 
             rec* p = new rec{key, order, n};
             const bool expect = !oracle_conflict(o, key, order);
-            const bool ok = xa.insert(p, order);
+            const bool ok = xa.insert(p, p->key, order);
             CHECK(ok == expect);
             if (ok) {
                 o[key] = oracle_entry{key, order, p};

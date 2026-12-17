@@ -119,7 +119,7 @@ struct content_host_ops {
 
     /* 可选：只查现成 RESIDENT chunk 并 pin（放在结构体末尾保持旧初始化兼容）。
      * 语义（S1 MAP_SHARED 提前映射）：
-     *   · 只接受 `state == UMMU_CHUNK_RESIDENT && real_address != 0`；
+     *   · 只接受 `state() == ummu::chunk_state::resident && real_address != 0`；
      *     洞 / 非驻留 / BORROWED 返回 nullptr 并写错误 KURD（PAGE_NOT_BACKED 类）；
      *   · 绝不分配新页、不读盘、不触发 page_miss_alloc / readpage / swap-in；
      *   · 成功返回已 pin 的 chunk，调用方必须消费一次（ummu_chunk_map 或
