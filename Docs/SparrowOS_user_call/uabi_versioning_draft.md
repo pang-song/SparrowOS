@@ -121,8 +121,8 @@ major . minor . patch
 
 ### 3.1 0.0.3 的去向（重写说明）
 
-- 现状：`proxy` 曾是「背衬对象」的雏形，但**没有独立的页缓存索引**；`Docs/PageCache/`
-  只有调研草案。**`vm_object` 命名已退役**，该角色由
+- 现状：`proxy` 曾是「背衬对象」的雏形，但**没有独立的页缓存索引**。
+  **`vm_object` 命名已退役**，该角色由
   `Docs/MemoryManagement/content_tree_draft.md` 的 **host（背衬持有者）+ content_tree
   （池化页元数据）** 承接。
 - 结论：原 0.0.3 的「RAM-backed 伪文件 + 页缓存骨架」不做成独立世代，
@@ -557,6 +557,5 @@ rsp 16 对齐；[rsp] = argc；argv[] + NULL；envp[] + NULL；auxv[] 以 {AT_NU
 - `Docs/SparrowOS_user_call/console_ring_0_1_draft.md`
 - `Docs/SparrowOS_user_call/initial_stack_auxv_study_draft.md`
 - `Docs/SparrowOS_user_call/elf_fork_exec_survey_draft.md`
-- `Docs/PageCache/2026-09-03_页缓存粒度调研与双桶架构构想.md`
 - `Docs/ravenfs/README.md`、`Docs/ravenfs/porting_decisions.md`
 - `Docs/Sched/task_v3设计.md`
