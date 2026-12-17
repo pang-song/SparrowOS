@@ -126,6 +126,7 @@ clean:
 	rm -f ../vfs/inode_host.o ../vfs/inode_read.o ../vfs/private_file.o ../vfs/dcache.o
 	rm -f ../vfs/view.o ../vfs/mount.o ../vfs/fd_table.o ../ummu/ummu.o
 	rm -f premap_resident_host_test premap_resident_host_test.o
+	rm -f s1_host_state_test s1_host_state_test.o ../vfs/writeback.o
 	rm -f inode_private_link_host_test inode_private_link_host_test.o
 	rm -f s3a_borrow_host_test s3a_borrow_host_test.o
 	rm -f s3b_cow_host_test s3b_cow_host_test.o
@@ -410,6 +411,29 @@ run_writable_map_hook_host: writable_map_hook_host_test
 	./writable_map_hook_host_test
 
 .PHONY: run_writable_map_hook_host
+
+# ────────────────────────────────────────────────────────────────
+# s1_host_state_test — 0.2.2.5 S1 状态位 / PTE D 扫描 / 回写驱动验收
+#   覆盖 B-H04（writable map 接口层标脏）、B-H05（fake AS scan_clear_pte_dirty
+#   编排：换算/dirty/清 D/TLB/批量 cursor/大页错误）、B-H06（回写状态机）、
+#   evict（干净/脏/失败/busy/BORROWED）、B-H11（flags/raw_meta 不变量）、
+#   inode_host readpage_paddr 优先 + kUptodate。
+# ────────────────────────────────────────────────────────────────
+S1HS_OBJS = s1_host_state_test.o host_inode_stubs.o \
+            ../vfs/writeback.o ../vfs/object.o ../vfs/inode_host.o \
+            ../vfs/inode_read.o ../vfs/private_file.o ../vfs/dcache.o \
+            ../vfs/inode_hash.o ../ummu/ummu.o ../utils/lock.o
+
+s1_host_state_test.o: s1_host_state_test.cpp $(VFS_HDRS) $(UMMU_HDRS)
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+s1_host_state_test: $(S1HS_OBJS)
+	$(CXX) -o $@ $(S1HS_OBJS)
+
+run_s1_host_state: s1_host_state_test
+	./s1_host_state_test
+
+.PHONY: run_s1_host_state
 
 # ────────────────────────────────────────────────────────────────
 # inode_private_link_host_test — S2 inode→private_file_t 反指链宿主验收

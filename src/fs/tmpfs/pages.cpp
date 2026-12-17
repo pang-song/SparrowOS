@@ -197,6 +197,9 @@ int tmpfs_chunk_get(inode_t* ino, uint64_t page_off, bool create,
     nc->real_address  = pa;
     nc->set_order(0);
     nc->set_state(ummu::chunk_state::resident);
+    /* 0.2.2.5 S1 不变量：新建页内容已就绪（清零/读入）即置 kUptodate；
+     * 若插入竞争失败随后 delete，不影响树。 */
+    nc->add_flag(ummu::chunk_flags::kUptodate);
 
     enum class ins_t { fresh, present, nonresident, bad_size, failed };
     ins_t what = ins_t::failed;

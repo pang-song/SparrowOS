@@ -161,8 +161,13 @@ chunk* inode_host_chunk_load_or_found(content_host_t* h, uint64_t off,
 
     /* 4) 通用回退（后端没有 page_miss_alloc 槽）：锁外分配一页、清零，
      * 再锁外调 readpage 填充。按现有 tmpfs 文件页约定用 user_file
-     * （order=0 exact）。 */
-    if (ino->i_op == nullptr || ino->i_op->readpage == nullptr) {
+     * （order=0 exact）。0.2.2.5 S1：优先可选 readpage_paddr（同时给 pa/kva），
+     * 槽为空回退旧 readpage。 */
+    const bool has_readpage_paddr =
+        (ino->i_op != nullptr && ino->i_op->readpage_paddr != nullptr);
+    const bool has_readpage =
+        (ino->i_op != nullptr && ino->i_op->readpage != nullptr);
+    if (!has_readpage_paddr && !has_readpage) {
         *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_INODE_UNSUPPORTED);
         return nullptr;
     }
@@ -179,7 +184,9 @@ chunk* inode_host_chunk_load_or_found(content_host_t* h, uint64_t off,
     /* 新分配的帧是字节区：整页清零，readpage 只允许填 [0, min(4K, size-off))。 */
     __builtin_memset(kva, 0, kPageSize);
 
-    const int rc = ino->i_op->readpage(ino, off, kva);
+    const int rc = has_readpage_paddr
+                       ? ino->i_op->readpage_paddr(ino, off, pa, kva)
+                       : ino->i_op->readpage(ino, off, kva);
     if (rc < 0) {
         /* 原始负 errno = rc。TODO(0.2 收尾: KURD 统一编排清算)：届时映射成
          * 正式 KURD 并把 rc 记入日志；当前测试期统一 FETCH_PAGE/PAGE_NOT_BACKED。 */
@@ -198,6 +205,8 @@ chunk* inode_host_chunk_load_or_found(content_host_t* h, uint64_t off,
     nc->real_address  = static_cast<uint64_t>(pa);
     nc->set_order(0);
     nc->set_state(ummu::chunk_state::resident);
+    /* 成功插入后页内容已就绪；未能插入的 nc 随之 delete，不影响树。 */
+    nc->add_flag(ummu::chunk_flags::kUptodate);
 
     /* 6) H-3：复核 i_size 与二次检查插入放在同一 `i_lock > host.lock` 临界区
      * （既有 VFS 锁序），与 tmpfs_truncate「先改 i_size 再回收」收敛：若期间

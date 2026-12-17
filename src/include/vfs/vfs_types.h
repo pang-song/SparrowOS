@@ -19,6 +19,8 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#include "memory/memory_base.h"   /* phyaddr_t */
+
 struct superblock_t;
 struct inode_t;
 struct dentry_t;
@@ -146,6 +148,14 @@ struct inode_ops {
      *   · nullptr = 后端不提供该槽：inode_host 走通用回退路径（分配帧 +
      *     readpage + 插入，不事后容量计费），不阻塞创建。 */
     chunk* (*page_miss_alloc)(inode_t* ino, uint64_t page_off, int* out_errno);
+
+    /* ── 页缓存 miss 填充（带物理基址版本，可选，0.2.2.5 S1 §2.2）──
+     * 同 readpage，但把刚分配的 4K 帧物理基址 pa 一并给出（kblk pbuf_t 需要
+     * DMA 对齐的物理地址；kva == PHYACC_VA(pa)）。字段追加在结构体末尾保持
+     * 旧初始化兼容（缺省 nullptr）。存在时 inode_host 通用回退优先调本槽；
+     * 缺省回退 readpage。成功插入后由 inode_host 置 chunk 的 kUptodate。 */
+    int (*readpage_paddr)(inode_t* ino, uint64_t page_off,
+                          phyaddr_t pa, void* kva);
 };
 
 struct file_ops {

@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstdint>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "memory/FreePagesAllocator.h"
 #include "memory/main_phyaddr_access_window.h"
@@ -70,6 +71,7 @@ namespace {
 
 std::unordered_map<uint64_t, uint64_t> g_fake_ptes;   /* vpn -> ppn */
 std::unordered_map<uint64_t, pgaccess> g_fake_prots;  /* vpn -> 当前 PTE 权限 */
+std::unordered_set<uint64_t> g_fake_pte_dirty;        /* 0.2.2.5 S1：D=1 的 vpn */
 char g_fake_as_sentinel_storage;
 
 KURD_t fake_as_success()
@@ -94,7 +96,12 @@ uint64_t g_host_fake_as_invalidate_pages = 0;
 uint64_t g_host_fake_as_enable_pages = 0;
 uint64_t g_host_fake_as_protect_calls = 0;
 uint64_t g_host_fake_as_protect_pages = 0;
+uint64_t g_host_fake_as_scan_calls = 0;
+uint64_t g_host_fake_as_scan_cleared = 0;
 void (*g_host_fake_as_disable_hook)(uint64_t vpn, uint64_t npages) = nullptr;
+/* 0.2.2.5 S1：假 scan_clear_pte_dirty 的大页模拟点（命中即模拟返回
+ * CANT_SPLIT；此前已清/已记录的 vpn 保留，测试 mark_dirty 的错误停止）。 */
+uint64_t g_host_fake_as_scan_huge_vpn = UINT64_MAX;
 /* S1 premap 失败跳过测试：enable 命中该 VPN 时返回失败且不写任何 PTE。 */
 uint64_t g_host_fake_as_fail_vpn = UINT64_MAX;
 
@@ -107,14 +114,32 @@ void host_fake_as_reset()
 {
     g_fake_ptes.clear();
     g_fake_prots.clear();
+    g_fake_pte_dirty.clear();
     g_host_fake_as_disable_calls = 0;
     g_host_fake_as_invalidate_calls = 0;
     g_host_fake_as_invalidate_pages = 0;
     g_host_fake_as_enable_pages = 0;
     g_host_fake_as_protect_calls = 0;
     g_host_fake_as_protect_pages = 0;
+    g_host_fake_as_scan_calls = 0;
+    g_host_fake_as_scan_cleared = 0;
     g_host_fake_as_disable_hook = nullptr;
     g_host_fake_as_fail_vpn = UINT64_MAX;
+    g_host_fake_as_scan_huge_vpn = UINT64_MAX;
+}
+
+void host_fake_as_set_pte_dirty(uint64_t vpn, bool dirty)
+{
+    if (dirty) {
+        g_fake_pte_dirty.insert(vpn);
+    } else {
+        g_fake_pte_dirty.erase(vpn);
+    }
+}
+
+bool host_fake_as_pte_dirty(uint64_t vpn)
+{
+    return g_fake_pte_dirty.find(vpn) != g_fake_pte_dirty.end();
 }
 
 uint64_t host_fake_as_pte_count()
@@ -189,6 +214,7 @@ KURD_t AddressSpace::disable_low_half_vm_interval(vm_interval interval,
         if (it->second != ppn) return fake_as_fail();   /* 一致性违例 */
         g_fake_ptes.erase(it);
         g_fake_prots.erase(vpn);
+        g_fake_pte_dirty.erase(vpn);
         if (stats != nullptr) ++stats->pte_cleared;
     }
     return fake_as_success();
@@ -213,4 +239,80 @@ KURD_t AddressSpace::invalidate_low_half_range(uint64_t vpn, uint64_t npages)
     ++g_host_fake_as_invalidate_calls;
     g_host_fake_as_invalidate_pages += npages;
     return fake_as_success();
+}
+
+/* 0.2.2.5 S1：宿主侧假 scan_clear_pte_dirty（与真实 AddressSpace::scan_clear_pte_dirty
+ * 同签名/同 cursor-cap 语义；真实 4 级页表路径待 TCG/KVM 验证）。
+ *   · 只处理 present 的 fake PTE；未映射页跳过；
+ *   · D=1：清 D（erase dirty set）并记录 vpn；cap 满停在下一条脏页；
+ *   · 出“AS 锁”后对连续已清 vpn 区间调 invalidate_low_half_range（计入既有
+ *     invalidation 计数，验证 TLB 失效被调用）；
+ *   · g_host_fake_as_scan_huge_vpn 命中时模拟大页错误（返回 FAIL/CANT_SPLIT），
+ *     此前已清 vpn 仍写入 out_vpns/out_count。 */
+KURD_t AddressSpace::scan_clear_pte_dirty(uint64_t vpn, uint64_t npages,
+                                          uint64_t* out_vpns, uint32_t cap,
+                                          uint64_t* cursor, uint32_t* out_count)
+{
+    ++g_host_fake_as_scan_calls;
+    if (out_count != nullptr) *out_count = 0;
+    if (out_vpns == nullptr || cursor == nullptr || out_count == nullptr ||
+        cap == 0) {
+        return fake_as_fail();
+    }
+    if (npages == 0) {
+        *cursor = vpn;
+        return fake_as_success();
+    }
+    const uint64_t end_vpn = vpn + npages;
+    uint64_t cur = *cursor;
+    if (cur < vpn) cur = vpn;
+    if (cur >= end_vpn) {
+        *cursor = end_vpn;
+        return fake_as_success();
+    }
+
+    uint32_t n = 0;
+    bool huge = false;
+    while (cur < end_vpn) {
+        if (g_host_fake_as_scan_huge_vpn == cur) {
+            huge = true;
+            break;
+        }
+        if (g_fake_ptes.find(cur) == g_fake_ptes.end()) {
+            ++cur;
+            continue;
+        }
+        if (g_fake_pte_dirty.find(cur) == g_fake_pte_dirty.end()) {
+            ++cur;
+            continue;
+        }
+        if (n >= cap) break;
+        g_fake_pte_dirty.erase(cur);
+        out_vpns[n++] = cur;
+        ++g_host_fake_as_scan_cleared;
+        ++cur;
+    }
+
+    *out_count = n;
+    *cursor = cur;
+
+    bool inv_failed = false;
+    KURD_t inv_err{};
+    uint32_t i = 0;
+    while (i < n) {
+        const uint64_t r_start = out_vpns[i];
+        uint64_t r_len = 1;
+        while (i + r_len < n && out_vpns[i + r_len] == r_start + r_len) {
+            ++r_len;
+        }
+        KURD_t ik = invalidate_low_half_range(r_start, r_len);
+        if (!inv_failed && error_kurd(ik)) {
+            inv_err = ik;
+            inv_failed = true;
+        }
+        i += static_cast<uint32_t>(r_len);
+    }
+
+    if (huge) return fake_as_fail();
+    return inv_failed ? inv_err : fake_as_success();
 }

@@ -186,6 +186,36 @@ struct content_host_ops {
      * 未提供（nullptr）= 零行为变化，既有 tmpfs/private CoW 不受影响。 */
     void (*note_writable_map)(content_host_t* h, uint64_t off, chunk* c,
                               uint64_t pages);
+
+    /* 可选：回写/回收钩子（0.2.2.5 §3.2，放在末尾保持旧初始化兼容）。
+     *
+     * sync(h, off, c) —— 把 off 处这一块 chunk（off 为 page_index key / chunk
+     * 基址）写回背衬。调用上下文契约：
+     *   · 调用方**不持 host.lock / i_lock / vm.lock / AddressSpace::lock**，
+     *     处于可睡眠上下文（SHADOW syscall / 线程态 IF=1）；
+     *   · 调用方已按回写协议清 kDirty、置 kWriteback 并 pin_count++，c 在
+     *     回调期间不会被释放/换出；
+     *   · 回调只做块 I/O 与页内容写出，不得释放 chunk/物理帧、不得反向重入
+     *     调用方的批次驱动；可从回调内短取 host.lock 做状态查询，但不得持锁
+     *     跨 I/O；
+     *   · 返回错误 KURD/负 errno 时由调用方在回锁后清 kWriteback、恢复 kDirty
+     *     并 pin_count--；成功则只清 kWriteback/pin_count（不动 I/O 期间新置
+     *     的 kDirty）。
+     *   · nullptr = 宿主无回写能力（旧 ops 零行为变化）。
+     */
+    KURD_t (*sync)(content_host_t* h, uint64_t off, chunk* c);
+
+    /* 可选：回收 off 处这一块 chunk（0.2.3 kswapd 调用；0.2.2.5 只提供实现
+     * 与宿主测试，不启动后台驱逐循环）。
+     *   · 调用方不持 host.lock，可睡眠；kWriteback / pin_count!=0 / BORROWED
+     *     等不可回收情形应拒绝且不得改变树/帧；
+     *   · 干净页：锁内从 page_index 摘除，锁外释放帧（FPA exact）并 delete；
+     *   · 脏页：先按 sync 协议回写，成功后再丢弃；写回失败不得先丢帧/破坏
+     *     数据（R-09 顺序）；
+     *   · 释放帧沿用 FreePagesAllocator::free(pa, bytes, exact=true)；锁内
+     *     禁止调用 FPA / 分配 / AddressSpace / 睡眠。
+     *   · nullptr = 宿主不支持驱逐。 */
+    KURD_t (*evict)(content_host_t* h, uint64_t off, chunk* c);
 };
 
 struct content_host_t {

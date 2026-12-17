@@ -9,6 +9,7 @@
 set(Vfs_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/object.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/inode_host.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/writeback.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/inode_read.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/private_file.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dcache.cpp

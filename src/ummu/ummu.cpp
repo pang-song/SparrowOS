@@ -829,6 +829,205 @@ uint32_t ummu_host_scan_resident(content_host_t* h,
 }
 
 /* ════════════════════════════════════════════════════════════════════════
+ * 0.2.2.5 D0-1 路径 B：mark_dirty_from_ptes
+ *
+ * 两段式：host.lock 内只做 binding 值快照（不调 AS / 不分配）；放锁后调
+ * AddressSpace::scan_clear_pte_dirty（其内部 AS 写锁清 D → 锁外 TLB 失效），
+ * 再回 host.lock 按 host 偏移查 chunk 置 kDirty。禁止 host.lock → AS 嵌套。
+ * ════════════════════════════════════════════════════════════════════════ */
+namespace {
+
+constexpr uint64_t kDirtyScanPageSize = 4096ull;
+constexpr uint64_t kDirtyScanPageMask = kDirtyScanPageSize - 1;
+constexpr uint32_t kDirtyScanVpnBatch = 32;
+
+struct dirty_binding_snap {
+    AddressSpace* as = nullptr;
+    uint64_t vbase = 0;       /* binding.vbase（页对齐） */
+    uint64_t host_off = 0;    /* binding.host_off（页对齐） */
+    uint64_t vpn = 0;         /* 本次扫描起始 vpn */
+    uint64_t npages = 0;      /* 本次扫描页数 */
+};
+
+uint64_t dirty_align_up_sat(uint64_t v)
+{
+    if (v > UINT64_MAX - kDirtyScanPageMask) return UINT64_MAX;
+    return (v + kDirtyScanPageMask) & ~kDirtyScanPageMask;
+}
+
+uint64_t dirty_add_sat(uint64_t a, uint64_t b)
+{
+    return (a > UINT64_MAX - b) ? UINT64_MAX : a + b;
+}
+
+/* 计算 binding 与 [t_lo, t_hi) 在 host 页粒度的交集。调用方持 host.lock。 */
+bool dirty_binding_overlap(const binding_t& node,
+                           uint64_t t_lo, uint64_t t_hi,
+                           dirty_binding_snap* out)
+{
+    if (node.host == nullptr) return false;
+    ummu_interval_t* iv = node.owner_interval;
+    if (iv == nullptr || iv->owner_slot == nullptr) return false;
+    AddressSpace* as = iv->owner_slot->address_space;
+    if (as == nullptr) return false;
+    if (node.bytes == 0) return false;
+
+    /* binding 的 host 字节窗口 [host_off, host_off+bytes) 与目标区间求交。 */
+    const uint64_t b_lo = node.host_off;
+    const uint64_t b_hi = dirty_align_up_sat(dirty_add_sat(node.host_off,
+                                                           node.bytes));
+    const uint64_t lo = b_lo > t_lo ? b_lo : t_lo;
+    const uint64_t hi = b_hi < t_hi ? b_hi : t_hi;
+    if (hi <= lo) return false;
+
+    /* 交集 host 偏移 → binding VA 子区间：va = vbase + (host - host_off)。 */
+    const uint64_t va_lo = node.vbase + (lo - node.host_off);
+    uint64_t va_hi = node.vbase + (hi - node.host_off);
+    const uint64_t bind_va_end = dirty_add_sat(node.vbase, node.bytes);
+    if (va_hi > bind_va_end) va_hi = bind_va_end;
+    if (va_hi <= va_lo) return false;
+    va_hi = dirty_align_up_sat(va_hi);
+
+    const uint64_t start_vpn = va_lo >> 12;
+    const uint64_t end_vpn = va_hi >> 12;
+    if (end_vpn <= start_vpn) return false;
+
+    out->as = as;
+    out->vbase = node.vbase;
+    out->host_off = node.host_off;
+    out->vpn = start_vpn;
+    out->npages = end_vpn - start_vpn;
+    return true;
+}
+
+uint32_t dirty_bind_collect_locked(content_host_t* host,
+                                   uint64_t t_lo, uint64_t t_hi,
+                                   dirty_binding_snap* out, uint32_t cap,
+                                   bool* overflow)
+{
+    *overflow = false;
+    if (host == nullptr || t_lo >= t_hi) return 0;
+    uint32_t n = 0;
+    for (auto it = host->rmap.begin(); it != host->rmap.end(); ++it) {
+        const binding_t& node = *it;
+        if (node.host != host) continue;
+        dirty_binding_snap snap{};
+        if (!dirty_binding_overlap(node, t_lo, t_hi, &snap)) continue;
+        if (n >= cap) {
+            *overflow = true;
+            break;
+        }
+        out[n++] = snap;
+    }
+    return n;
+}
+
+/* 回 host.lock：按 host 偏移找覆盖该页的 RESIDENT/非 BORROWED chunk 置 kDirty。 */
+void dirty_mark_chunk_at(content_host_t* host, uint64_t off)
+{
+    if (host == nullptr) return;
+    spinlock_interrupt_about_guard g(host->lock);
+    content_tree* tree = content_host_tree(host);
+    uint64_t found_off = 0;
+    chunk* c = tree->pages.find_with_key(off, &found_off);
+    if (c == nullptr) return;
+    if (c->state() != ummu::chunk_state::resident || c->real_address == 0) return;
+    if (c->order() > 18) return;
+    const uint64_t cbytes = kDirtyScanPageSize << c->order();
+    if (off < found_off || off - found_off >= cbytes) return;
+    c->add_flag(ummu::chunk_flags::kDirty);
+}
+
+} // namespace
+
+KURD_t ummu_mark_dirty_from_ptes(content_host_t* host,
+                                 uint64_t off_lo, uint64_t off_hi)
+{
+    if (host == nullptr) {
+        return ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
+                          UMMU_ERR::REASONS::INVALID_PARAM);
+    }
+    if (off_lo >= off_hi) {
+        return ummu_success(UMMU_ERR::EVENTS::FETCH_PAGE);
+    }
+    const uint64_t t_lo = off_lo & ~kDirtyScanPageMask;
+    const uint64_t t_hi = (off_hi == UINT64_MAX)
+                              ? UINT64_MAX
+                              : dirty_align_up_sat(off_hi);
+    if (t_lo >= t_hi) {
+        return ummu_success(UMMU_ERR::EVENTS::FETCH_PAGE);
+    }
+
+    /* 1) 锁内计数 → 锁外分配 → 锁内填快照（期间变化则重试）；不持锁分配。 */
+    dirty_binding_snap* snaps = nullptr;
+    uint32_t nsnaps = 0;
+    for (;;) {
+        uint32_t need = 0;
+        {
+            spinlock_interrupt_about_guard g(host->lock);
+            for (auto it = host->rmap.begin(); it != host->rmap.end(); ++it) {
+                const binding_t& node = *it;
+                if (node.host != host) continue;
+                dirty_binding_snap tmp{};
+                if (dirty_binding_overlap(node, t_lo, t_hi, &tmp)) ++need;
+            }
+        }
+        if (need == 0) return ummu_success(UMMU_ERR::EVENTS::FETCH_PAGE);
+        snaps = new dirty_binding_snap[need];
+        if (snaps == nullptr) {
+            return ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
+                              UMMU_ERR::REASONS::NO_MEMORY);
+        }
+        bool overflow = false;
+        {
+            spinlock_interrupt_about_guard g(host->lock);
+            nsnaps = dirty_bind_collect_locked(host, t_lo, t_hi, snaps, need,
+                                               &overflow);
+        }
+        if (!overflow) break;
+        delete[] snaps;
+        snaps = nullptr;
+    }
+
+    KURD_t first_err{};
+    bool failed = false;
+    for (uint32_t i = 0; i < nsnaps; ++i) {
+        const dirty_binding_snap& s = snaps[i];
+        if (s.as == nullptr || s.npages == 0) continue;
+
+        uint64_t vpns[kDirtyScanVpnBatch];
+        uint64_t cursor = s.vpn;
+        const uint64_t end_vpn = s.vpn + s.npages;
+        for (;;) {
+            uint32_t got = 0;
+            const uint64_t before = cursor;
+            /* 2) 锁外调 AS：清 D + 记录脏 vpn（内部出 AS 锁后做 TLB 失效）。 */
+            KURD_t sk = s.as->scan_clear_pte_dirty(
+                s.vpn, s.npages, vpns, kDirtyScanVpnBatch, &cursor, &got);
+            const bool scan_err = error_kurd(sk);
+            if (scan_err && !failed) {
+                first_err = sk;
+                failed = true;
+            }
+            /* 3) 回 host.lock 置对应 chunk 的 kDirty（逐页短锁）。 */
+            for (uint32_t j = 0; j < got; ++j) {
+                const uint64_t vpn = vpns[j];
+                const uint64_t va = vpn << 12;
+                if (va < s.vbase) continue;
+                const uint64_t off = s.host_off + (va - s.vbase);
+                dirty_mark_chunk_at(host, off);
+            }
+            if (scan_err) break;
+            if (got == 0 && cursor <= before) break;   /* 防御：无进展 */
+            if (cursor >= end_vpn) break;
+        }
+    }
+    delete[] snaps;
+
+    return failed ? first_err : ummu_success(UMMU_ERR::EVENTS::FETCH_PAGE);
+}
+
+/* ════════════════════════════════════════════════════════════════════════
  * R-05 / R-06 / R-07：撤 PTE 记账 + 宿主范围失效（0.2.2 第一阶段）
  *
  * 锁纪律（Docs/LockDiscipline.md）：

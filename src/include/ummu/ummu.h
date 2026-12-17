@@ -294,6 +294,26 @@ uint32_t ummu_host_scan_resident(content_host_t* h,
                                  ummu_resident_snap* out, uint32_t cap,
                                  KURD_t* out_kurd);
 
+/* ── 0.2.2.5 D0-1 路径 B：PTE dirty bit 扫描补抓宿主页脏 ──
+ *
+ * 对宿主偏移区间 [off_lo, off_hi)：
+ *   1) host.lock 内只快照落在区间内的 bindings（AddressSpace* + vbase /
+ *      host_off / 页范围），不调 AS、不分配、不持锁跨调用；
+ *   2) 放锁后逐个 binding 调 AddressSpace::scan_clear_pte_dirty（固定小批量
+ *      vpn + cursor 续扫，不分配巨型位图；大页错误向上传播并停止该 binding；
+ *      未映射页由 scan 跳过）；
+ *   3) 对返回的每个脏 vpn 换算 host 偏移
+ *      `binding.host_off + ((vpn << 12) - binding.vbase)`，再回 host.lock 用
+ *      page_index.find_with_key(off, &found) 找覆盖该页且 RESIDENT/非 BORROWED
+ *      的 chunk 置 kDirty（找不到/不覆盖/非 RESIDENT 跳过）。
+ *
+ * 两段式锁序：禁止持 host.lock 调 AddressSpace / 发 IPI / 睡眠；
+ * scan_clear_pte_dirty 要求调用方线程态 IF=1 且不持任何 IF=0 自旋锁。
+ * 区间边界按页向下/向上取整；off_lo >= off_hi 为成功空操作。
+ * 失败返回首个错误 KURD（已返回的脏 vpn 仍会先标脏）。 */
+KURD_t ummu_mark_dirty_from_ptes(content_host_t* host,
+                                 uint64_t off_lo, uint64_t off_hi);
+
 /* bind 支持子窗口：binding 覆盖 [vbase, vbase+bytes) ⊂ interval，
  * 对应 host 窗口 [host_off, host_off+bytes) 由 host->ops->range_ok 校验，
  * 失败后再尝试可选的 range_page_ok（D1/R-01：inode host 的页粒度窗口
