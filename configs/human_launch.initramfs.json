@@ -1,0 +1,711 @@
+{
+  "files": [
+    {
+      "dest_path": "/kernel.elf",
+      "src": "${PROJECT_ROOT}/build-gcc/kernel.elf"
+    },
+    {
+      "dest_path": "/ksym_kernel.ksym",
+      "src": "${PROJECT_ROOT}/build-gcc/ksym_kernel.ksym"
+    },
+    {
+      "dest_path": "/panic.elf",
+      "src": "${PROJECT_ROOT}/build-gcc/panic.elf"
+    },
+    {
+      "dest_path": "/raw_hampper_reasearch.cfg",
+      "src": "${PROJECT_ROOT}/src/init/rowhammer/raw_hampper_reasearch.cfg"
+    },
+    {
+      "dest_path": "/boot.cfg.blob",
+      "src": "${PROJECT_ROOT}/var/boot.cfg.blob"
+    },
+    {
+      "dest_path": "/tests/mmap_mt.cfg.blob",
+      "src": "${PROJECT_ROOT}/var/mmap_mt.cfg.blob"
+    },
+    {
+      "dest_path": "/tests/mmap_cow_mt.cfg.blob",
+      "src": "${PROJECT_ROOT}/var/mmap_cow_mt.cfg.blob"
+    },
+    {
+      "dest_path": "/scripts/smoke.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/smoke.txt"
+    },
+    {
+      "dest_path": "/scripts/tmpfs_smoke.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/tmpfs_smoke.txt"
+    },
+    {
+      "dest_path": "/scripts/date_smoke.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/date_smoke.txt"
+    },
+    {
+      "dest_path": "/scripts/r8169_rx_auto.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/r8169_rx_auto.txt"
+    },
+    {
+      "dest_path": "/scripts/boot.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/boot.txt"
+    },
+    {
+      "dest_path": "/scripts/e1000e.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/e1000e.txt"
+    },
+    {
+      "dest_path": "/scripts/e1000e_stress_9k.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/e1000e_stress_9k.txt"
+    },
+    {
+      "dest_path": "/scripts/e1000e_rx_d1.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/e1000e_rx_d1.txt"
+    },
+    {
+      "dest_path": "/scripts/e1000e_rx_d2.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/e1000e_rx_d2.txt"
+    },
+    {
+      "dest_path": "/scripts/e1000e_rx_d1_stress.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/e1000e_rx_d1_stress.txt"
+    },
+    {
+      "dest_path": "/scripts/e1000e_rx_d0.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/e1000e_rx_d0.txt"
+    },
+    {
+      "dest_path": "/scripts/e1000e_nvm_extcnf.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/e1000e_nvm_extcnf.txt"
+    },
+    {
+      "dest_path": "/scripts/e1000e_phy_afex.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/e1000e_phy_afex.txt"
+    },
+    {
+      "dest_path": "/scripts/e1000e_rxbad.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/e1000e_rxbad.txt"
+    },
+    {
+      "dest_path": "/scripts/e1000e_rxorder.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/e1000e_rxorder.txt"
+    },
+    {
+      "dest_path": "/scripts/e1000e_rxconfirm.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/e1000e_rxconfirm.txt"
+    },
+    {
+      "dest_path": "/scripts/e1000e_jumbo_bisect.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/e1000e_jumbo_bisect.txt"
+    },
+    {
+      "dest_path": "/scripts/e1000e_jumbo_mac.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/e1000e_jumbo_mac.txt"
+    },
+    {
+      "dest_path": "/scripts/e1000e_sz_ab.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/e1000e_sz_ab.txt"
+    },
+    {
+      "dest_path": "/scripts/e1000e_fifo_probe.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/e1000e_fifo_probe.txt"
+    },
+    {
+      "dest_path": "/scripts/e1000e_sz_and_ib.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/e1000e_sz_and_ib.txt"
+    },
+    {
+      "dest_path": "/scripts/e1000e_k1_ab.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/e1000e_k1_ab.txt"
+    },
+    {
+      "dest_path": "/scripts/e1000e_rx_d2_stress.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/e1000e_rx_d2_stress.txt"
+    },
+    {
+      "dest_path": "/scripts/ksym_probe.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/ksym_probe.txt"
+    },
+    {
+      "dest_path": "/scripts/timer_probe.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/timer_probe.txt"
+    },
+    {
+      "dest_path": "/tests/uhello",
+      "src": "${PROJECT_ROOT}/userland/0.0/build/uhello",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/nanosleep",
+      "src": "${PROJECT_ROOT}/userland/0.0/build/nanosleep",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/uwrite",
+      "src": "${PROJECT_ROOT}/userland/0.0/build/uwrite",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ufault_pf",
+      "src": "${PROJECT_ROOT}/userland/0.0/build/ufault_pf",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ufault_ud",
+      "src": "${PROJECT_ROOT}/userland/0.0/build/ufault_ud",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ufault_de",
+      "src": "${PROJECT_ROOT}/userland/0.0/build/ufault_de",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ufault_gp",
+      "src": "${PROJECT_ROOT}/userland/0.0/build/ufault_gp",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/user_0_0_0.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/user_0_0_0.txt"
+    },
+    {
+      "dest_path": "/scripts/user_0_0_1.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/user_0_0_1.txt"
+    },
+    {
+      "dest_path": "/scripts/user_0_0_2.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/user_0_0_2.txt"
+    },
+    {
+      "dest_path": "/tests/ustack",
+      "src": "${PROJECT_ROOT}/userland/0.0/build/ustack",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/user_0_0_3.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/user_0_0_3.txt"
+    },
+    {
+      "dest_path": "/tests/ucompat",
+      "src": "${PROJECT_ROOT}/userland/0.0/build/ucompat",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/user_0_0_4.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/user_0_0_4.txt"
+    },
+    {
+      "dest_path": "/tests/ucongruent",
+      "src": "${PROJECT_ROOT}/userland/0.0/build/ucongruent",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/user_0_0_5.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/user_0_0_5.txt"
+    },
+    {
+      "dest_path": "/tests/umem",
+      "src": "${PROJECT_ROOT}/userland/0.0/build/umem",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ufault_prot",
+      "src": "${PROJECT_ROOT}/userland/0.0/build/ufault_prot",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ufault_hole",
+      "src": "${PROJECT_ROOT}/userland/0.0/build/ufault_hole",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/upf_order",
+      "src": "${PROJECT_ROOT}/userland/0.0/build/upf_order",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/ummu_pf_order_a.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/ummu_pf_order_a.txt"
+    },
+    {
+      "dest_path": "/scripts/ummu_pf_order_b.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/ummu_pf_order_b.txt"
+    },
+    {
+      "dest_path": "/scripts/user_0_0_6.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/user_0_0_6.txt"
+    },
+    {
+      "dest_path": "/scripts/user_0_0_7.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/user_0_0_7.txt"
+    },
+    {
+      "dest_path": "/tests/ufpu_nm",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ufpu_nm",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ufpu_mf",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ufpu_mf",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ufpu_xm",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ufpu_xm",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/fpu_0_1_0_nm.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/fpu_0_1_0_nm.txt"
+    },
+    {
+      "dest_path": "/scripts/fpu_0_1_0_mf.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/fpu_0_1_0_mf.txt"
+    },
+    {
+      "dest_path": "/scripts/fpu_0_1_0_xm.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/fpu_0_1_0_xm.txt"
+    },
+    {
+      "dest_path": "/tests/ufpu_stress",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ufpu_stress",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/utls_sel",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/utls_sel",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/utls_nofs",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/utls_nofs",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/tls_fs_gs_0_1.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/tls_fs_gs_0_1.txt"
+    },
+    {
+      "dest_path": "/scripts/console_ring_0_1.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/console_ring_0_1.txt"
+    },
+    {
+      "dest_path": "/tests/uwrite_big",
+      "src": "${PROJECT_ROOT}/userland/0.0/build/uwrite_big",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ubadptr",
+      "src": "${PROJECT_ROOT}/userland/0.0/build/ubadptr",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/uwrite_seq",
+      "src": "${PROJECT_ROOT}/userland/0.0/build/uwrite_seq",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/uexitgroup",
+      "src": "${PROJECT_ROOT}/userland/0.0/build/uexitgroup",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/console_ring_0_1_m2.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/console_ring_0_1_m2.txt"
+    },
+    {
+      "dest_path": "/tests/uwrite_flood",
+      "src": "${PROJECT_ROOT}/userland/0.0/build/uwrite_flood",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/console_ring_0_1_block.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/console_ring_0_1_block.txt"
+    },
+    {
+      "dest_path": "/tests/uthreads_avx512",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/uthreads_avx512",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/uthreads_avx512.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/uthreads_avx512.txt"
+    },
+    {
+      "dest_path": "/tests/ustring_selftest",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ustring_selftest",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/ustring_selftest.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/ustring_selftest.txt"
+    },
+    {
+      "dest_path": "/tests/uprintf_selftest",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/uprintf_selftest",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/uprintf_selftest.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/uprintf_selftest.txt"
+    },
+    {
+      "dest_path": "/tests/uthreads_smoke",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/uthreads_smoke",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/uthreads_smoke.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/uthreads_smoke.txt"
+    },
+    {
+      "dest_path": "/scripts/uthreads_smoke_2x.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/uthreads_smoke_2x.txt"
+    },
+    {
+      "dest_path": "/scripts/uthreads_smoke_5x.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/uthreads_smoke_5x.txt"
+    },
+    {
+      "dest_path": "/scripts/uthreads_smoke_mem.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/uthreads_smoke_mem.txt"
+    },
+    {
+      "dest_path": "/tests/u4_exitgroup",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/u4_exitgroup",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/u4_fault",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/u4_fault",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/u4_pfault",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/u4_pfault",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/u4_ummukill",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/u4_ummukill",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/u4_terminate.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/u4_terminate.txt"
+    },
+    {
+      "dest_path": "/scripts/ummu_kill.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/ummu_kill.txt"
+    },
+    {
+      "dest_path": "/scripts/kill_test.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/kill_test.txt"
+    },
+    {
+      "dest_path": "/scripts/kill_test_queue.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/kill_test_queue.txt"
+    },
+    {
+      "dest_path": "/scripts/kill_test_if0.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/kill_test_if0.txt"
+    },
+    {
+      "dest_path": "/tests/ufutex_smoke",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ufutex_smoke",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/upc_futex",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/upc_futex",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/futex_smoke.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/futex_smoke.txt"
+    },
+    {
+      "dest_path": "/scripts/futex_pc.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/futex_pc.txt"
+    },
+    {
+      "dest_path": "/scripts/futex_pc_x5.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/futex_pc_x5.txt"
+    },
+    {
+      "dest_path": "/tests/upc_futex_ms",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/upc_futex_ms",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/futex_pc_ms.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/futex_pc_ms.txt"
+    },
+    {
+      "dest_path": "/tests/uthreads_avx2_stress",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/uthreads_avx2_stress",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/m3_kemalloc.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/m3_kemalloc.txt"
+    },
+    {
+      "dest_path": "/scripts/m3_kemalloc_2x.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/m3_kemalloc_2x.txt"
+    },
+    {
+      "dest_path": "/tests/uvfs",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/uvfs",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/uvfs_check",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/uvfs_check",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/vfs_smoke.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/vfs_smoke.txt"
+    },
+    {
+      "dest_path": "/tests/uvfs_ns",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/uvfs_ns",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/vfs_ns_smoke.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/vfs_ns_smoke.txt"
+    },
+    {
+      "dest_path": "/tests/ufaultin",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ufaultin",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/ufaultin.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/ufaultin.txt"
+    },
+    {
+      "dest_path": "/tests/ummap_file",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ummap_file",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ummap_trunc_kill",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ummap_trunc_kill",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ummap_eof_kill",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ummap_eof_kill",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ummap_shared_eof_kill",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ummap_shared_eof_kill",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ummap_shared_offset_kill",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ummap_shared_offset_kill",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ummap_shared_trunc_reuse_kill",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ummap_shared_trunc_reuse_kill",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/vfs_mmap_smoke.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/vfs_mmap_smoke.txt"
+    },
+    {
+      "dest_path": "/tests/ummap_shared_premap",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ummap_shared_premap",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/vfs_mmap_premap_smoke.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/vfs_mmap_premap_smoke.txt"
+    },
+    {
+      "dest_path": "/tests/ummap_private_borrow",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ummap_private_borrow",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/vfs_mmap_borrow_smoke.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/vfs_mmap_borrow_smoke.txt"
+    },
+    {
+      "dest_path": "/tests/ummap_cow_smoke",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ummap_cow_smoke",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ummap_cow_trunc_kill",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ummap_cow_trunc_kill",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/vfs_mmap_cow_smoke.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/vfs_mmap_cow_smoke.txt"
+    },
+    {
+      "dest_path": "/tests/umt_aff_getcpu",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/umt_aff_getcpu",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/mt_aff_smoke.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/mt_aff_smoke.txt"
+    },
+    {
+      "dest_path": "/tests/mmap_mt",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/mmap_mt",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ummap_mt_trunc_kill",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ummap_mt_trunc_kill",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ummap_mt_mprotect_kill",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ummap_mt_mprotect_kill",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ummap_mt_munmap_kill",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ummap_mt_munmap_kill",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/mmap_mt_smoke.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/mmap_mt_smoke.txt"
+    },
+    {
+      "dest_path": "/tests/mmap_cow_mt",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/mmap_cow_mt",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/mmap_cow_mt_smoke.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/mmap_cow_mt_smoke.txt"
+    },
+    {
+      "dest_path": "/tests/ummap_s4_smoke",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ummap_s4_smoke",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ummap_s4_exit",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ummap_s4_exit",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/vfs_mmap_s4_smoke.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/vfs_mmap_s4_smoke.txt"
+    },
+    {
+      "dest_path": "/tests/ucrt_selftest",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ucrt_selftest",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ucrt_selftest_exit7",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ucrt_selftest_exit7",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ucrt_selftest_raw3",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ucrt_selftest_raw3",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/ucrt_selftest.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/ucrt_selftest.txt"
+    },
+    {
+      "dest_path": "/tests/utls_runtime_selftest",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/utls_runtime_selftest",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/utls_runtime_selftest.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/utls_runtime_selftest.txt"
+    },
+    {
+      "dest_path": "/tests/usync_selftest",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/usync_selftest",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/usync_selftest.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/usync_selftest.txt"
+    },
+    {
+      "dest_path": "/tests/ubdev_vfs_smoke",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ubdev_vfs_smoke",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/ubdev_vfs_smoke.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/ubdev_vfs_smoke.txt"
+    },
+    {
+      "dest_path": "/tests/ubdev_node_smoke",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ubdev_node_smoke",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/ubdev_node_smoke.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/ubdev_node_smoke.txt"
+    },
+    {
+      "dest_path": "/tests/audit.cfg.blob",
+      "src": "${PROJECT_ROOT}/var/audit.cfg.blob"
+    },
+    {
+      "dest_path": "/tests/audit",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/audit",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ubdev_rw_smoke",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ubdev_rw_smoke",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ubdev_nosync_writer",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ubdev_nosync_writer",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ubdev_nosync_reader",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ubdev_nosync_reader",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/tests/ubdev_eof_kill",
+      "src": "${PROJECT_ROOT}/userland/0.1/build/ubdev_eof_kill",
+      "permission": "0755"
+    },
+    {
+      "dest_path": "/scripts/bdev_audit_smoke.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/bdev_audit_smoke.txt"
+    },
+    {
+      "dest_path": "/scripts/bdev_rw_smoke.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/bdev_rw_smoke.txt"
+    },
+    {
+      "dest_path": "/scripts/bdev_nosync_observe.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/bdev_nosync_observe.txt"
+    },
+    {
+      "dest_path": "/scripts/bdev_eof_kill.txt",
+      "src": "${PROJECT_ROOT}/scripts/kshell/bdev_eof_kill.txt"
+    }
+  ]
+}

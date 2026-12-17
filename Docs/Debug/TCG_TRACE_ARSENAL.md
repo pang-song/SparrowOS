@@ -3,7 +3,8 @@
 > **定位**：SparrowOS 的**通用**内核崩溃取证能力（与本仓库某个具体 bug **解耦**）。
 > 任何"随机/竞态/风暴"类问题都先来这里取武器。具体 bug 的战报另开文档
 > （如 `Docs/Debug/WRAITH/WRAITH.md`），只引用本文档，不复制武器库。
-> **建立**：2026-09-15。**配套代码**：`Tools/tcg-trace/`。
+> **建立**：2026-09-15。**启动入口**：`vm_launch_scripts/tcg-trace.sh`；
+> **配套 helper**：`Tools/tcg-trace/`（QMP / core / 符号化脚本）。
 > **边界**：本文只管**抓样本**（产出 `.trace` / `.serial` / `.vmcore`）。
 > 拿到 dump 之后的**离线打捞**（阶段 DAG / `facts.json` / 判据 / 报告骨架）
 > 在 `Docs/Postmortem/`，这里不复制其内容。
@@ -50,7 +51,7 @@
 
 | 工具 | 角色 |
 |---|---|
-| `tcg-trace.sh` | 抓取总控：单次/连跑 · 停止判据 · 转储编排 |
+| `vm_launch_scripts/tcg-trace.sh` | 抓取总控：build_image → 装 A 盘工作副本 → 单次/连跑 · 停止判据 · 转储编排 |
 | `qmp-dump-vmcore.py` | 官方 vmcore（QMP `dump-guest-memory`）→ `.vmcore`(+`.regs`) |
 | `vmcore-mkcore.py` | `.vmcore` → **虚拟视角** `.core`（GDB 可读） |
 | `trace-sym.py` | `.trace` → 符号 + **源码行批注**日志 |
@@ -62,18 +63,21 @@
 > → `.ram`，及 `ram-read.py`/`ram-mkcore.py`）**已于 2026-09-17 整体铲除**——那是带 30s 超时硬伤的
 > 遗留路径，留着只会污染接手者的上下文。
 
-### 3.1 `tcg-trace.sh` —— 抓取总控
+### 3.1 `vm_launch_scripts/tcg-trace.sh` —— 抓取总控
 
-复用 VMtest-nosudo 的 mtools 零-sudo ESP staging + QEMU 参数；叠加 `-D/-d trace`；
-轮询串口，命中停止判据 / 超时 / 超帽即停；`--repeat` 连跑到抓到异常样本。
+固定先 `scripts/build_image.sh`（`configs/tcg-trace.{boot.cfg,initramfs.json}`），
+再 `scripts/vm_stage_disk.sh` 派生 A 盘工作副本，然后经 `scripts/vm_qemu_args.py`
+读 `vm_resources/machine.cfg` 起 TCG QEMU；叠加 `-D/-d trace`；默认
+`kshell.frontend=0`（不起 kshell），轮询串口，命中停止判据 / 超时 / 超帽即停；
+`--repeat` 连跑到抓到异常样本。
 
 | 参数 | 说明 |
 |---|---|
-| `--outdir DIR` | 输出目录（默认 `$SPARROW_DEBUG_STORE/traces`，store 缺省 `/mnt/huge_data/sparrowos_debug`；父目录不存在则回退 `$BASE/VMresources/traces`）|
+| `--outdir DIR` | 输出目录（默认 `$SPARROW_DEBUG_STORE/traces`，store 缺省 `/mnt/huge_data/sparrowos_debug`；父目录不存在则回退 `<repo>/out/tcg-trace/traces`）|
 | `--tag NAME` | 样本名（默认 `trace`）|
 | `--timeout SEC` | 单次墙钟上限（默认 90，超时判 `HANG`）|
 | `--cap-gb N` | trace 体积帽（默认 3GB，超帽判 `SIZECAP`）|
-| `--stop-on RE` | 串口命中即停正则（**默认 `PANIC\|##KSH_READY##\|#WF#`**）|
+| `--stop-on RE` | 串口命中即停正则（**默认 `PANIC\|##KSH_ABSENT##\|#WF#\|#TB#`**）|
 | `--repeat N` | 连跑 N 次（样本名补零 `tag01…`），抓到**任一异常样本**即停 |
 | `--base DIR` | 仓库布局根（默认 `~/PS_git/OS_pj_uefi`）|
 | `--dump-always` | 连正常样本也转储（基线用）|
@@ -84,11 +88,9 @@
 | `--selfcheck` | 只校验 `QEMU_BIN` 是否带 ioport80 魔法断点补丁（不启动 VM）；`SELFCHECK=PASS/FAIL` |
 | `-h\|--help` | 用法 |
 
-**环境变量**：`SMP`（默认 6）· `BASE`（共享资源根，同 `--base`；⚠️ kernel 产物
-`init.elf`/`initramfs.img`/`kernel.elf` 不走 BASE——固定取脚本所在仓库根，
-worktree 里跑即验证该树的构建）· `RAVENFS_NS`（RavenFS 整盘 NS 映像，默认
-`$BASE/VMresources/ravenfs-data.img`；分支专属测试卷在此切换）·
+**环境变量**：`SMP`（默认 6；覆盖 machine.cfg 的 smp）·
 `SPARROW_DEBUG_STORE`（大工件仓根）·
+`VM_RESOURCES_DIR`（默认 `<repo>/vm_resources`，A 盘/固件/机器描述都在那里）·
 `QEMU_BIN`（默认 PATH 里的 `qemu-system-x86_64`；⚠️ 跑取证请显式指向打过
 `patches/qemu-ioport80-magic-bp.patch` 的构建，并用 `--selfcheck` 自检）· `VMCORE_TIMEOUT`（默认 900s）·
 `D_CATS`（`-d` 档位，默认 `in_asm,int,guest_errors,unimp,cpu_reset,pcall`；
@@ -101,18 +103,20 @@ GS/GDT 指纹，故分类/取证照常，只砍大落盘。用于量化「观测
 QMP 观测到 `STOP`（guest 冻结，经 `qmp-wait-stop.py`）/ 超时 / trace 超帽。
 对应 `REASON` = `MATCH` / `MAGICBP` / `MAGICBP` / `TIMEOUT` / `SIZECAP`。
 
-**`RESULT` 分类**：`KSHELL`（正常到提示符）· `PANIC` · `FAULT`（guest 冻结：`#WF#`/`#TB#` 经魔法断点，
-见 §3.4）·
-`HANG`（无 panic 无 kshell）· `SIZECAP`（风暴到帽）· `NOISE`（命中 `--skip-noise-re`，非目标）· `OTHER`。
+**`RESULT` 分类**：`BOOT_OK`（默认无 shell 前端正常跑完，串口锚点
+`##KSH_ABSENT##`）· `KSHELL`（若显式覆写到了启用 shell 的配置，正常到提示符）·
+`PANIC` · `FAULT`（guest 冻结：`#WF#`/`#TB#` 经魔法断点，见 §3.4）·
+`HANG`（无 panic 无正常终点）· `SIZECAP`（风暴到帽）·
+`NOISE`（命中 `--skip-noise-re`，非目标）· `OTHER`。
 
 **转储门控**（决定哪种结局才转储）：`--dump-always` ⇒ 一律；
-`--dump-fault-only` ⇒ 仅 `FAULT`；否则 ⇒ 除 `KSHELL/OTHER/NOISE` 外都转。
+`--dump-fault-only` ⇒ 仅 `FAULT`；否则 ⇒ 除 `BOOT_OK/KSHELL/OTHER/NOISE` 外都转。
 ⚠️ `-qmp` 只在 **`--dump-vmcore`** 时才挂（避免给非转储轮多挂一个 chardev 扰动 TCG 交织）。
 
 **产出**：`<tag>.trace`（QEMU `-D`）· `<tag>.serial`（串口）· 视选项另有
 `<tag>.vmcore`(+`.regs`) / `<tag>.core`(+`.map-report.txt`)。
 末行结构化输出：`TAG= RESULT= REASON= ELAPSED= TRACE= LINES= SERIAL= VMCORE= CORE=`。
-**退出码**：`0` = 正常（KSHELL/OTHER）；`10` = 抓到异常样本（PANIC/FAULT/HANG/SIZECAP）。
+**退出码**：`0` = 正常（BOOT_OK/KSHELL/OTHER）；`10` = 抓到异常样本（PANIC/FAULT/HANG/SIZECAP）。
 
 ### 3.2 `qmp-dump-vmcore.py` —— 官方 vmcore（唯一内存路径）
 
@@ -197,7 +201,7 @@ trace-sym.py <trace> [--init init.elf] [--kernel kernel.elf]
   而宿主负载是竞态复现的关键变量）。
 - `qmp-status.py <sock>`：一次性 `query-status` 打印状态字符串（供 `--selfcheck`）。
 
-**自检配方**：`QEMU_BIN=<补丁构建> ./tcg-trace.sh --selfcheck` → 必须 `PASS`。
+**自检配方**：`QEMU_BIN=<补丁构建> vm_launch_scripts/tcg-trace.sh --selfcheck` → 必须 `PASS`。
 
 ### 3.5 产出文件一览
 

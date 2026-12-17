@@ -1,0 +1,24 @@
+{
+  "files": [
+    {
+      "dest_path": "/kernel.elf",
+      "src": "${PROJECT_ROOT}/build-gcc/kernel.elf"
+    },
+    {
+      "dest_path": "/ksym_kernel.ksym",
+      "src": "${PROJECT_ROOT}/build-gcc/ksym_kernel.ksym"
+    },
+    {
+      "dest_path": "/panic.elf",
+      "src": "${PROJECT_ROOT}/build-gcc/panic.elf"
+    },
+    {
+      "dest_path": "/raw_hampper_reasearch.cfg",
+      "src": "${PROJECT_ROOT}/src/init/rowhammer/raw_hampper_reasearch.cfg"
+    },
+    {
+      "dest_path": "/boot.cfg.blob",
+      "src": "${PROJECT_ROOT}/var/boot.cfg.blob"
+    }
+  ]
+}

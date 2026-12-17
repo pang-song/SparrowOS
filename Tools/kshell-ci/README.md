@@ -1,4 +1,11 @@
-# kshell-ci — kshell_v2「魔法断点 + gdb」CI 宿主侧
+# kshell-ci — kshell_v2 宿主侧 helper（旧 magic-bp / SCRIPT 启动已退役）
+
+> **2026-12-18 大精简**：本目录的 QEMU 启动脚本（`run-ci.sh` / `run-script.sh` /
+> `tmpfs_test_e2e.sh` / `run-mmap-mt.sh`）均已删除。现在所有 VM 启动统一走
+> `kernel/vm_launch_scripts/{run-ci.sh,tcg-trace.sh,human_launch.sh}`，
+> 资源与配置规范见 `Docs/CICD/vm_resources_req.md`。
+> 本目录只保留宿主 helper：`initramfs_patch_bootcfg.py`、`tmpfs_test_spdb.py`
+> （被 `vm_launch_scripts/run-ci.sh` 调用）、`kshell_ci_driver.py` 等。
 
 ✅ **已端到端验证**（2026-09-19，patched QEMU + 重编内核）：12 次 STOP / 11 轮输出，只读命令全通。
 ✅ **内存命令表全量实测**（2026-09-19 晚，51 命令 / 62 STOP，干净退出）：14 条命令全通（含写回读校验）；

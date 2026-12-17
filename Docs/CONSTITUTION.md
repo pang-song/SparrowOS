@@ -481,8 +481,8 @@ GCC 本来能抓这类错误（`-Wclass-memaccess`），但它只在**类型可�
 | 级别 | 要求 | 判据 |
 |------|------|------|
 | **强制** | 每一跳可编译（`kernel.elf` + `init.elf`，g++） | `cmake --build build-gcc` 或 `scripts/build_image.sh` 零错误 |
-| **目标** | 每一跳能摸到运行时 | `Tools/tcg-trace/tcg-trace.sh` 末行 `RESULT=KSHELL`（**判据锚点 = 串口 `##KSH_READY##`**，不是 `kshell>`） |
-| **推荐** | 跑一轮只读 CI 命令清单 | `Tools/kshell-ci/run-script.sh`（默认 SCRIPT 前端；输出无 PANIC 且 `##SCRIPT_DONE##` 判绿） |
+| **目标** | 每一跳能摸到运行时 | `vm_launch_scripts/run-ci.sh --accel tcg <x.tmt>` 末行 `RESULT=PASS`；或 `vm_launch_scripts/tcg-trace.sh` 正常样本 `RESULT=BOOT_OK`（锚点 `##KSH_ABSENT##`） |
+| **推荐** | 跑一轮 `.tmt` CI 回归 | `vm_launch_scripts/run-ci.sh --accel tcg tests/tmpfs/0.2.0/basic.tmt`（SPDB_NET + e1000e，与实体机同源） |
 
 - 某跳确实跑不了 TCG（如纯头文件改动）→ 在 commit message 里写「未跑 TCG + 原因」，不许沉默。
 - **禁止**为了「看起来完整」把不可编译中间态留在历史里；做不到就拆更细，或把接口换血压缩进一跳。
@@ -571,44 +571,42 @@ GCC 本来能抓这类错误（`-Wclass-memaccess`），但它只在**类型可�
 
 | 目的 | 入口 | 权威文档 |
 |------|------|----------|
-| 构建内核产物 + 三大件 | `scripts/build_image.sh`（固定 `build-gcc/` + Ninja；human 输出 `out/human/{PlayOSloader.efi,initramfs.img,init.elf}`） | `CMakeLists.txt` / `cmake/` / `scripts/build_image.sh` |
-| TCG 冒烟 / 取证 | `Tools/tcg-trace/tcg-trace.sh`（`--selfcheck` 验 ioport80 补丁；`--stop-on '##KSH_READY##'`；`--dump-vmcore` / `--mkcore`） | `Docs/Debug/TCG_TRACE_ARSENAL.md` |
-| kshell 无人值守回归（**默认 CI 前端**） | `Tools/kshell-ci/run-script.sh`（`kshell.frontend=4` = SCRIPT，顺序脚本随 initramfs 打包，**stock QEMU**；判据 = 串口 `##SCRIPT_DONE##` 且 `status=OK / failed=0 / unknown=0 / parse_err=0`） | `Docs/kshell_v2/SCRIPT_FRONTEND_DRAFT.md` |
-| kshell 现场调试（特殊用途，非回归路径） | `Tools/kshell-ci/run-ci.sh` + `kshell_ci_driver.py`（`frontend=3` = CI_MAGICBP，魔法断点 `outb(0xDB,0x80)` + gdb 桩；需 patched QEMU） | `Docs/CICD/kshell_magic_port.md`、`Docs/kshell_v2/MAGIC_BP_FRONTEND.md` |
+| 虚拟机资源 / 机器描述 | `scripts/mk_vm_resources.sh` 生成 `kernel/vm_resources/{OVMF.fd,A.qcow2,machine.cfg}`（不入 git）；`scripts/vm_qemu_args.py` 统一产出 QEMU 参数；`scripts/vm_stage_disk.sh` 派生工作盘 | `Docs/CICD/vm_resources_req.md` |
+| 构建内核产物 + 三大件 | `scripts/build_image.sh`（固定 `build-gcc/` + Ninja；输出目录由调用方指定；默认 human 为 `out/human/{PlayOSloader.efi,initramfs.img,init.elf}`） | `CMakeLists.txt` / `cmake/` / `scripts/build_image.sh` |
+| CI 默认入口（`.tmt`，TCG/KVM 可切） | `vm_launch_scripts/run-ci.sh [--accel tcg\|kvm] <x.tmt>`（SPDB_NET + e1000e，同实体机；脚本自带 build_image → 装 A 盘副本 → 推送） | `Docs/CICD/vm_resources_req.md`、`Tools/spdb/README.md` |
+| TCG 时序取证（默认不起 kshell） | `vm_launch_scripts/tcg-trace.sh`（`--selfcheck` 验 ioport80 补丁；默认锚点 `##KSH_ABSENT##`；`--dump-vmcore` / `--mkcore`） | `Docs/Debug/TCG_TRACE_ARSENAL.md` |
+| 人类测试路径 | `vm_launch_scripts/human_launch.sh <Debug\|Release>`（原 `VMtest.sh`；Debug = TCG + gdb 桩，Release = KVM/TCG） | `Docs/CICD/vm_resources_req.md` |
 | 三端同源远程控制 / 批量（TCG / KVM / 真机） | `Tools/spdb`（`frontend=2` = SPDB_NET：`spdbd` + `spdb-run`；QEMU 走 `-netdev socket`，真机走 r8169 ↔ tester 网卡） | `Tools/spdb/README.md`、`Docs/kshell_v2/SPDB_TESTER_TOOLSET_DRAFT.md` |
-| KVM 抓取（含 ring 打捞） | `Tools/kvm-run/kvm-run.sh` | `Tools/kvm-run/README.md` |
 | 调度器验收（截停后栈检查） | `Tools/wraith/stackcheck.sh` | `Docs/Debug/WRAITH/` |
 | 符号表（kshell 符号命令） | `cmake --build build-gcc --target ksym_kernel` → `build-gcc/ksym_kernel.ksym`（v2，kernel-only，格式 `src/include/abi/ksym_file.h`）；检查用 `ksym_inspect` | `Docs/kshell_kernel_symbol_commands_design.md` |
 | KURD `src_loc` 解码 | `build_utils/src_loc_decode.py` | `Docs/ModuleErrorTree.md` |
 | 宿主单测 | `src/tests/`（CMake / Makefile，产物在 `build*/`） | 本文 §1.2 第 3 条 |
-| VM 启动（人类路径） | `VMtest.sh`（读 `kernel/out/human/` + `kernel/build-gcc/kernel.elf`） | `Docs/CICD/kshell_magic_port.md` §3 |
+| VM 启动（人类路径） | `vm_launch_scripts/human_launch.sh <Debug\|Release>`（先 build 到 `out/human_launch/`，再装 A 盘工作副本） | `Docs/CICD/vm_resources_req.md` |
 | 真机安装（LpVice 等） | **必须走机器 profile 管线**：`../real_mechain_test/scripts/build_sparrow_image.sh <machine>` → `scripts/deploy_sparrow_esp.sh <machine> --apply`（机器专属 `/boot.cfg.blob` + `/firmware/rtl8168h-2.fw` 由 `machines/<m>/machine.json` 叠加） | `real_mechain_test/scripts/`、`machines/<m>/machine.json` |
 | 真机安装（旧路径，仅限无 profile 的机器） | `../installandtestonthismechain.sh`、`onekey_local_test.sh`（拷 `kernel/out/human/initramfs.img`：**不含机器 boot.cfg 与网卡固件**） | 同上 |
 
-**前端默认口径**（2026-12-03 修宪 —— 按"环境依赖最小"排默认，不按"功能最多"排）：
+**前端默认口径**（2026-12-18 大精简修宪 —— 启动脚本只留 3 个，统一在
+`kernel/vm_launch_scripts/`，各自 boot.cfg/json 硬编码在 `kernel/configs/`）：
 
-- **CI 默认 = `SCRIPT`（`frontend=4`）**：顺序脚本随 initramfs 打包，guest 自己跑完；
-  宿主只要 stock QEMU + 串口，`##SCRIPT_DONE##` 一个锚点判绿。不依赖补丁 QEMU、
-  gdb、符号基址、宿主机网卡/权限。KVM/TCG 同一份脚本、同一个判据。
-- **`SPDB_NET`（`frontend=2`）= 三端同源的第二控制面**：TCG/KVM 走 `-netdev socket`，
-  真机走 r8169 ↔ tester 网卡，`spdbd`/`spdb-run` 的语义三端一致（交互、批量、
-  大输出回传、真机验收都靠它）。**但不当默认 CI 门禁**：它把测试机之外的一台
-  tester 主机、`cap_net_raw`、MTU 9000 与（真机）网卡固件变成前置条件。
-- **`CI_MAGICBP`（`frontend=3`）= 现场调试工具**，不是回归路径：需要打过 ioport80
-  补丁的 QEMU + gdb + 符号基址，只有"逐条注入 / 中途停住看现场"这类需求值得付
-  这个环境成本。能力门（`debug_cap`）保留：无补丁环境自动降级，绝不挂死。
-- 真机交互默认仍是 `SCREEN`（`frontend=1`）；`NONE`（0）只用于迁移期兜底。
+- **CI 默认 = `vm_launch_scripts/run-ci.sh`**：输入 `.tmt`，走 `SPDB_NET`
+  （`frontend=2`）+ `e1000e`（QEMU `-netdev socket` ↔ `spdbd`），与实体机同源；
+  必须能 `--accel tcg|kvm` 自由切换。旧的 `run-script.sh`（SCRIPT 前端）退役。
+- **`vm_launch_scripts/tcg-trace.sh`**：默认 `kshell.frontend=0` 不起 kshell，
+  专抓 TCG 时序相关 bug；正常完成锚点 `##KSH_ABSENT##`（kernel 无 shell 前端时
+  直写 COM1），异常为 PANIC / `#WF#` / `#TB#` / 超时 / 超帽。
+- **`vm_launch_scripts/human_launch.sh`**：人类路径（原 `VMtest.sh`），
+  `Debug` = TCG + gdb 桩，`Release` = KVM/TCG 回退；默认 `SCREEN`（frontend=1）。
+- 三个脚本都先 `scripts/build_image.sh`（用各自硬编码配置）→
+  `scripts/vm_stage_disk.sh` 装进 A 盘工作副本 → 起 QEMU；都通过
+  `scripts/vm_qemu_args.py` 读 `vm_resources/machine.cfg`，不手写机器参数。
+- 旧 `CI_MAGICBP`（frontend=3）启动脚本入口已砍；`debug_cap` 能力门与 kernel
+  侧 SCRIPT/magic-bp 支持代码保留，不再有默认启动入口。
 
-**CI 隔离三纪律**（否则污染人类路径）：
+**CI 隔离纪律**（否则污染人类路径 / 母版）：
 
-- CI 只动**副本**：`run-ci.sh` 复制 ESP → `efi_ci.img`、后补 `initramfs.ci.img`；
-  `run-script.sh` 同法后补 `initramfs.script.img` + ESP 副本；
-  不写 `VMresources/efi_partion.img`、不改 `/boot/esp`、不改
-  `configs/initramfs_config.json` / `var/initramfs_config.json`。
-- 前端选择键 `kshell.frontend` 只活在后补的 `boot.cfg` 里，不进源配置。
-- 能力门双向自洽：人类镜像跑 patched QEMU 零变化；CI 镜像（`frontend=3`）跑 stock
-  QEMU 必须降级、绝不挂死。`frontend=4` 不依赖补丁 QEMU，但脚本跑完的终局动作
-  （默认 `finish=RESET`）在真机上要按 §7.4 的"每跳可跑"口径确认不是重启循环。
+- 所有启动脚本只动**派生工作副本**：`vm_resources/A.qcow2` 是只读母版，
+  `vm_stage_disk.sh` 每次派生 `$WORK/A.work.qcow2` 再写 ESP；不写
+  `vm_resources/A.qcow2`、不改 `var/boot.cfg`、不改 `configs/*.cfg/json`。
 
 **「到运行时」的判据锚点**（踩过一次，写死在这里）：`kshell>` 提示符只画到
 GOP 屏幕（`src/utils/kshell_v2_screen.cpp`），**永不入串口**。所以：
@@ -616,11 +614,14 @@ GOP 屏幕（`src/utils/kshell_v2_screen.cpp`），**永不入串口**。所以�
 - `--stop-on 'kshell>'` 等不到东西，只会白等满 `--timeout`（默认 90 s），
   然后因为分类用的是串口里的 `##KSH_READY##` 而仍然打印 `RESULT=KSHELL`
   —— **末行看着是绿的，实际是超时**（`REASON=TIMEOUT`）。
-- 唯一可信锚点：串口出现 `##KSH_READY##`（kernel 侧显式打印的标记）。
-  脚本默认 `--stop-on`（`PANIC|##KSH_READY##|#WF#`）已含它，想显式写就写
-  `--stop-on '##KSH_READY##'`。
-- 判绿要同时看 `RESULT=KSHELL` **和** `REASON=MATCH`；`REASON=TIMEOUT`
-  一律按"没确认到运行时"处理。交叉验证见
+- shell 启用时（human_launch / run-ci）的唯一可信锚点：串口出现
+  `##KSH_READY##`（kernel 侧 `kshell_v2` 显式直写 COM1 的标记）。
+- `tcg-trace.sh` 默认 `kshell.frontend=0`（不起 shell），正常完成锚点改为
+  `##KSH_ABSENT##`（`kthread_ymir` 无 shell 前端时直写 COM1），末行
+  `RESULT=BOOT_OK REASON=MATCH`；异常为 PANIC / `#WF#` / `#TB#` / 超时 / 超帽。
+  其默认 `--stop-on` 已含 `PANIC|##KSH_ABSENT##|#WF#|#TB#`。
+- 判绿要同时看 `RESULT=...` **和** `REASON=MATCH`；`REASON=TIMEOUT`
+  一律按"没确认到运行时/正常终点"处理。交叉验证见
   `Docs/Debug/BUG_ap_bringup_iret_race_incidence.md` §2.1。
 
 ---

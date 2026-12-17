@@ -3,10 +3,12 @@
 > 目标：把 kshell_v2 的「魔法断点前端」接进 CI/CD——让**脚本 / 子 agent** 能无人值守地注入命令、
 > 收结构化输出、判定结果。**与人类启动路径物理隔离。**
 
-> ⚠ **2026-11-25 起默认 CI 路径不是这条**：默认前端已转正为 `SCRIPT`
-> （initramfs 顺序脚本，见 `Docs/kshell_v2/SCRIPT_FRONTEND_DRAFT.md` §9.2），
-> 跑测入口是 `Tools/kshell-ci/run-script.sh`，**stock QEMU 即可，不需要 patched
-> QEMU / gdb 桩**。本文的 magic-bp 链路降为"要逐条注入、要看现场"的特殊工具。
+> ⚠ **2026-12-18 起本文的启动脚本入口已整体退役**（`Tools/kshell-ci/run-ci.sh`、
+> `run-script.sh`、`Tools/tcg-trace/tcg-trace.sh` 等已删除）。启动脚本只留
+> `kernel/vm_launch_scripts/{run-ci.sh,tcg-trace.sh,human_launch.sh}`；默认 CI 走
+> `run-ci.sh` 的 SPDB_NET + e1000e + `.tmt`，human 走 `human_launch.sh`。
+> 本文仅保留 magic-bp 协议/`kshell_ci_driver.py` 与 patched QEMU 的历史说明，
+> 需要逐条 gdb 注入时自行按本文手工组装（不再有现成启动脚本）。
 
 ## 1. 工具清单（都在 `kernel/Tools/kshell-ci/`）
 
