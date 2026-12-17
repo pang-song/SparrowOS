@@ -21,6 +21,9 @@ set(Bdev_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/bdev_registry.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/bdev_host.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/bdev_ops.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/bdev_nodes.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/bdev_devnodes.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/bdev_kshell_commands.cpp
 )
 
 add_library(Bdev_module OBJECT ${Bdev_SOURCE})
@@ -28,13 +31,14 @@ add_library(Bdev_module OBJECT ${Bdev_SOURCE})
 target_include_directories(Bdev_module PRIVATE
     /usr/include/efi/
     ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../block
 )
 
 target_compile_options(Bdev_module PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>: -nostdlib -ffreestanding -fno-use-cxa-atexit
     -fno-exceptions -fno-threadsafe-statics -fno-rtti -fno-PIC
     -mgeneral-regs-only -mno-red-zone -fno-stack-protector
-    -DKERNEL_MODE -DPGLV_4
+    -DKERNEL_MODE -DPGLV_4 -DPRINT_OUT
     $<$<CONFIG:Debug>:-g -O0 -gdwarf-4>
     $<$<CONFIG:Release>:-O2> >
 )

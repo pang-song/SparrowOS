@@ -4,6 +4,8 @@
 #include "arch/x86_64/core_hardwares/NVMe/get_set_features.h"
 #include "arch/x86_64/core_hardwares/NVMe/PRPs.h"
 #include "nvme_gendisk.h"   // kblk::gendisk 驱动面（块层唯一入口）
+#include "fs/bdev/bdev.h"   // S4：teardown 前摘除 bdev 表/导出链
+#include "util/lock.h"      // 叶自旋锁 irq-save（live_ctrls 表头）
 #include <memory/FreePagesAllocator.h>
 #include <memory/phyaddr_accessor.h>
 #include <memory/main_phyaddr_access_window.h>
@@ -17,6 +19,48 @@ extern uint32_t logical_processor_count;
 
 NVMe_Controller::node* NVMe_Controller::node_array;
 uint32_t NVMe_Controller::controllers_count;
+
+/* D0-4（0.2.2.5 S4）：活动控制器侵入链 + 表头叶锁。
+ * 常量初始化（无全局 C++ 构造函数）：ListIntrusive 空链、spinlock UNLOCKED。
+ * 锁内只做 link/unlink/指针复制，不调 kblk/NVMe 命令/分配/bdev。 */
+CtrlList live_ctrls{};
+namespace {
+spinlock_cpp_t g_live_ctrls_lock{};
+}
+
+void nvme_live_ctrl_link(NVMe_Controller* c)
+{
+    if (c == nullptr) return;
+    spinlock_interrupt_about_guard g(g_live_ctrls_lock);
+    if (!c->ctrl_link.linked) (void)live_ctrls.push_back(*c);
+}
+
+void nvme_live_ctrl_unlink(NVMe_Controller* c)
+{
+    if (c == nullptr) return;
+    spinlock_interrupt_about_guard g(g_live_ctrls_lock);
+    if (c->ctrl_link.linked) (void)live_ctrls.erase(*c);
+}
+
+uint32_t nvme_live_ctrl_count()
+{
+    uint32_t n = 0;
+    spinlock_interrupt_about_guard g(g_live_ctrls_lock);
+    for (auto it = live_ctrls.begin(); it != live_ctrls.end(); ++it) ++n;
+    return n;
+}
+
+uint32_t nvme_live_ctrl_snapshot(NVMe_Controller** out, uint32_t cap)
+{
+    if (out == nullptr || cap == 0) return 0;
+    uint32_t n = 0;
+    spinlock_interrupt_about_guard g(g_live_ctrls_lock);
+    for (auto it = live_ctrls.begin();
+         it != live_ctrls.end() && n < cap; ++it) {
+        out[n++] = &*it;
+    }
+    return n;
+}
 
 // ============================================================
 // 预初始化阶段的 KURD helper
@@ -507,6 +551,8 @@ KURD_t NVMe_Controller::second_stage_init()
     // ENABLING → READY 是唯一一条「成功」出口；release 语义保证此前初始化的
     // sqs/cqs/gendisks 对看到 READY 的提交线程可见。
     NVMe::store_ctrl_state(&state, NVMe::CTRL_READY);
+    // D0-4：进入 READY 后挂入活动控制器链（短叶锁，只做链操作）。
+    nvme_live_ctrl_link(this);
     pr_info("[NVMe] init complete (%u active namespaces, NN=%u)\n",
             (uint32_t)active, (uint32_t)nn);
     return empty_kurd;
@@ -849,6 +895,19 @@ KURD_t NVMe_Controller::offline(uint64_t flags)
         return offline_fail(reasons::fs_mounted);
     }
 
+    // ── 防呆门 ③：删除 gendisks[] 前摘除 bdev 表/导出链（防链表/表悬垂）。
+    // 正常路径 bdev entry 的 pin 已在门 ①/② 拒绝；若仍有可拆条目（无 pin
+    // 回调的静态测试登记），这里只在真正进入拆除后 unlink/注销。 ──
+    if (gendisks != nullptr) {
+        for (uint32_t i = 0; i < NS_count; ++i) {
+            if (bdev_unregister_disk(&gendisks[i]) != 0) {
+                NVMe::store_ctrl_state(&state, NVMe::CTRL_READY);
+                return offline_fail(reasons::fs_mounted);
+            }
+        }
+    }
+    nvme_live_ctrl_unlink(this);
+
     seal_submission();
 
     // Free IO queues（先删所有 SQ，再删所有 CQ，需要 Admin 队列活着）
@@ -991,8 +1050,10 @@ KURD_t NVMe_Controller::shutdown(uint64_t flags)
 
     // UNINIT --shutdown--> SHUTDOWN：本映像从未 enable 控制器，硬件没有 SHN
     // 可写，只落下软件 latch（状态机允许的唯一一条直达边）。
-    if (NVMe::cas_ctrl_state(&state, NVMe::CTRL_UNINIT, NVMe::CTRL_SHUTDOWN))
+    if (NVMe::cas_ctrl_state(&state, NVMe::CTRL_UNINIT, NVMe::CTRL_SHUTDOWN)) {
+        nvme_live_ctrl_unlink(this);
         return empty_kurd;
+    }
 
     // SHUTDOWN --shutdown--> SHUTDOWN：幂等自环。
     const NVMe::ctrl_state_t st = get_state();
@@ -1016,6 +1077,18 @@ KURD_t NVMe_Controller::shutdown(uint64_t flags)
         NVMe::store_ctrl_state(&state, NVMe::CTRL_READY);
         return shutdown_fail(reasons::fs_mounted);
     }
+
+    // 防呆门 ③：shutdown 保留主机资源但设备侧队列将删；先摘 bdev 表/导出链
+    // （有 pin 时门 ①/② 已拒绝；无 pin 的可拆条目在此注销）。失败回滚 READY。
+    if (gendisks != nullptr) {
+        for (uint32_t i = 0; i < NS_count; ++i) {
+            if (bdev_unregister_disk(&gendisks[i]) != 0) {
+                NVMe::store_ctrl_state(&state, NVMe::CTRL_READY);
+                return shutdown_fail(reasons::fs_mounted);
+            }
+        }
+    }
+    nvme_live_ctrl_unlink(this);
 
     seal_submission();
 

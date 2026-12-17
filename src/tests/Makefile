@@ -129,6 +129,7 @@ clean:
 	rm -f s1_host_state_test s1_host_state_test.o ../vfs/writeback.o
 	rm -f bdev_host_test bdev_host_test.o ../fs/bdev/bdev_registry.o ../fs/bdev/bdev_host.o ../fs/bdev/bdev_ops.o
 	rm -f bdev_vfs_host_test bdev_vfs_host_test.o
+	rm -f bdev_nvme_fixture_host_test bdev_nvme_fixture_host_test.o ../fs/bdev/bdev_nodes.o
 	rm -f inode_private_link_host_test inode_private_link_host_test.o
 	rm -f s3a_borrow_host_test s3a_borrow_host_test.o
 	rm -f s3b_cow_host_test s3b_cow_host_test.o
@@ -502,6 +503,31 @@ run_bdev_vfs_host: bdev_vfs_host_test
 	./bdev_vfs_host_test
 
 .PHONY: run_bdev_vfs_host
+
+# ────────────────────────────────────────────────────────────────
+# bdev_nvme_fixture_host_test — 0.2.2.5 S4 分区窗口/命名 helper 宿主验收
+#   被测：bdev_registry/bdev_host/bdev_ops/bdev_nodes + VFS core + kblk；
+#   fake_gendisk 模拟同一控制器多 NS/分区。
+# ────────────────────────────────────────────────────────────────
+bdev_nvme_fixture_host_test.o: bdev_nvme_fixture_host_test.cpp $(BDEV_HDRS) $(VFS_HDRS) $(UMMU_HDRS) kblk_fake_disk.h
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+BDEV_FIX_TEST_OBJS = bdev_nvme_fixture_host_test.o host_inode_stubs.o \
+                 ../fs/bdev/bdev_registry.o ../fs/bdev/bdev_host.o \
+                 ../fs/bdev/bdev_ops.o ../fs/bdev/bdev_nodes.o $(BDEV_KBLK_OBJS) \
+                 ../vfs/object.o ../vfs/inode_host.o ../vfs/inode_read.o \
+                 ../vfs/private_file.o ../vfs/writeback.o ../vfs/dcache.o \
+                 ../vfs/namei.o ../vfs/open.o ../vfs/namespace.o \
+                 ../vfs/inode_hash.o ../vfs/view.o ../vfs/mount.o \
+                 ../vfs/readdir.o ../vfs/cwd.o ../ummu/ummu.o ../utils/lock.o
+
+bdev_nvme_fixture_host_test: $(BDEV_FIX_TEST_OBJS) $(BDEV_HDRS) kblk_fake_disk.h
+	$(CXX) -o $@ $(BDEV_FIX_TEST_OBJS) $(LDFLAGS)
+
+run_bdev_nvme_fixture_host: bdev_nvme_fixture_host_test
+	./bdev_nvme_fixture_host_test
+
+.PHONY: run_bdev_nvme_fixture_host
 
 # ────────────────────────────────────────────────────────────────
 # inode_private_link_host_test — S2 inode→private_file_t 反指链宿主验收

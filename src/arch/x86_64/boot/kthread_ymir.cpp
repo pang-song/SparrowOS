@@ -17,6 +17,7 @@
 #include "shell/kshell_v2_screen.h"                          // 缺键盘霸屏停机
 #include "arch/x86_64/core_hardwares/i8042.h"               // i8042_spawn_bringup / i8042_wait_bringup
 #include "arch/x86_64/core_hardwares/NVMe/NVMe_surface.h"   // nvme_parallel_init_all
+#include "fs/bdev/bdev.h"                                    // bdev_create_dev_nodes（S4 /dev 夹具）
 #include "Scheduler/kthread_abi.h"                          // creat_kthread / kthread_creating_package / kthread_sleep_hres
 #include "boot/boot_cfg.h"                                   // ymir_mode_t / knob_*
 #include "boot/boot_cfg_view.h"
@@ -108,6 +109,9 @@ void*kthread_ymir(void*null){//所有内核线程的始祖之"尤米尔线程"�
         // 并行初始化所有 NVMe 控制器（每控制器一线程，共享 u64 汇报画板，≤5s 轮询提前退出）
         nvme_parallel_init_all();
         i8042_wait_bringup(i8042_tid);
+        // S4：静态 /dev 块设备节点夹具（所有已就绪 NVMe NS + GPT 分区）。
+        // 只在 NORMAL 路径调用；无 NVMe/无分区时安全 no-op，错误仅打日志。
+        bdev_create_dev_nodes();
 
         // kemalloc sweeper：定案 A，事件阻塞（无周期、无超时）。
         // 调度器已起，os::thread_start 内部的 creat_kthread 可用。

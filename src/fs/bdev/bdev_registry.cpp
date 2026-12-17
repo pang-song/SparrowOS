@@ -274,10 +274,12 @@ void bdev_get_stats(bdev_stats_t* out)
 
 /* ══════════════════════════ 注册 / 注销 ══════════════════════════════ */
 
-KURD_t bdev_register(kblk::gendisk* disk, const char* name,
-                     const bdev_pin_ops* pin_ops, uint32_t* out_rdev)
+namespace {
+
+KURD_t bdev_register_impl(kblk::gendisk* disk, uint64_t start_lba,
+                          uint64_t nr_lbas, const char* name,
+                          const bdev_pin_ops* pin_ops, uint32_t* out_rdev)
 {
-    if (out_rdev != nullptr) *out_rdev = 0;
     if (disk == nullptr || name == nullptr || name[0] == '\0') {
         return bdev_kurd_fail(OS_INVALID_PARAMETER);
     }
@@ -294,20 +296,23 @@ KURD_t bdev_register(kblk::gendisk* disk, const char* name,
         return bdev_kurd_fail(OS_NOT_SUPPORT);
     }
 
-    const uint64_t cap = disk->capacity_lbas();
-    if (cap == 0 || cap > (UINT64_MAX / static_cast<uint64_t>(lbs))) {
+    const uint64_t disk_lbas = disk->capacity_lbas();
+    if (disk_lbas == 0 || nr_lbas == 0 || start_lba > disk_lbas ||
+        nr_lbas > disk_lbas - start_lba) {
         return bdev_kurd_fail(OS_INVALID_PARAMETER);
     }
-    const uint64_t cap_bytes = cap * static_cast<uint64_t>(lbs);
+    if (nr_lbas > (UINT64_MAX / static_cast<uint64_t>(lbs))) {
+        return bdev_kurd_fail(OS_INVALID_PARAMETER);
+    }
+    const uint64_t cap_bytes = nr_lbas * static_cast<uint64_t>(lbs);
 
-    /* 重复登记检查（单盘整盘窗口）：gendisk 已在导出链/表中 → 冲突。 */
+    /* 重复登记检查（同一 gendisk 的同一窗口）；分区窗口与整盘窗口可共存。 */
     {
         spinlock_interrupt_about_guard g(g_bdev_table_lock);
-        if (disk->disk_link.linked) {
-            return bdev_kurd_fail(OS_RESOURCE_CONFILICT);
-        }
         for (auto it = g_bdev_list.begin(); it != g_bdev_list.end(); ++it) {
-            if (it->disk == disk) {
+            if (it->disk == disk &&
+                it->whole.start_lba() == start_lba &&
+                it->whole.nr_lbas() == nr_lbas) {
                 return bdev_kurd_fail(OS_RESOURCE_CONFILICT);
             }
         }
@@ -325,8 +330,9 @@ KURD_t bdev_register(kblk::gendisk* disk, const char* name,
     e->capacity_bytes = cap_bytes;
     if (pin_ops != nullptr) e->pin_ops = *pin_ops;
 
-    /* 整盘窗口：name 指向 entry 的稳定存储（entry 不搬移）。 */
-    const kblk::status wst = disk->open_window(e->whole, 0, cap, e->name);
+    /* 窗口：整盘 start=0/nr=capacity；name 指向 entry 的稳定存储。 */
+    const kblk::status wst =
+        disk->open_window(e->whole, start_lba, nr_lbas, e->name);
     if (wst != kblk::status::ok) {
         delete e;
         return bdev_kurd_fail(OS_NOT_SUPPORT);
@@ -402,26 +408,30 @@ KURD_t bdev_register(kblk::gendisk* disk, const char* name,
         e->pinned = true;
     }
 
-    /* 发布到 bdev 表链 + 导出 gendisk 链（第二次检查并发重复登记）。 */
+    /* 发布到 bdev 表链 + 导出 gendisk 链（第二次检查并发重复登记）。
+     * 同一 gendisk 可挂多个分区/整盘 entry；导出链每个 disk 只挂一次。 */
     bool linked = false;
     {
         spinlock_interrupt_about_guard g(g_bdev_table_lock);
-        bool dup = (disk->disk_link.linked != false);
-        if (!dup) {
-            for (auto it = g_bdev_list.begin(); it != g_bdev_list.end(); ++it) {
-                if (it->disk == disk || it->rdev == e->rdev) {
-                    dup = true;
-                    break;
-                }
+        bool dup = false;
+        for (auto it = g_bdev_list.begin(); it != g_bdev_list.end(); ++it) {
+            if ((it->disk == disk &&
+                 it->whole.start_lba() == start_lba &&
+                 it->whole.nr_lbas() == nr_lbas) ||
+                it->rdev == e->rdev) {
+                dup = true;
+                break;
             }
         }
         if (!dup) {
-            if (g_bdev_list.push_back(*e) &&
-                g_exported_disks.push_back(*disk)) {
-                linked = true;
-            } else {
-                g_bdev_list.erase(*e);
-                g_exported_disks.erase(*disk);
+            if (g_bdev_list.push_back(*e)) {
+                if (disk->disk_link.linked) {
+                    linked = true;
+                } else if (g_exported_disks.push_back(*disk)) {
+                    linked = true;
+                } else {
+                    g_bdev_list.erase(*e);
+                }
             }
         }
     }
@@ -440,9 +450,37 @@ KURD_t bdev_register(kblk::gendisk* disk, const char* name,
     return KURD_t{};   /* raw==0 成功 */
 }
 
+} // namespace
+
+KURD_t bdev_register(kblk::gendisk* disk, const char* name,
+                     const bdev_pin_ops* pin_ops, uint32_t* out_rdev)
+{
+    if (out_rdev != nullptr) *out_rdev = 0;
+    if (disk == nullptr) return bdev_kurd_fail(OS_INVALID_PARAMETER);
+    return bdev_register_impl(disk, 0, disk->capacity_lbas(), name, pin_ops,
+                              out_rdev);
+}
+
 KURD_t bdev_register(kblk::gendisk* disk, const char* name, uint32_t* out_rdev)
 {
     return bdev_register(disk, name, nullptr, out_rdev);
+}
+
+KURD_t bdev_register_window(kblk::gendisk* disk, uint64_t start_lba,
+                            uint64_t nr_lbas, const char* name,
+                            const bdev_pin_ops* pin_ops, uint32_t* out_rdev)
+{
+    if (out_rdev != nullptr) *out_rdev = 0;
+    return bdev_register_impl(disk, start_lba, nr_lbas, name, pin_ops,
+                              out_rdev);
+}
+
+KURD_t bdev_register_window(kblk::gendisk* disk, uint64_t start_lba,
+                            uint64_t nr_lbas, const char* name,
+                            uint32_t* out_rdev)
+{
+    return bdev_register_window(disk, start_lba, nr_lbas, name, nullptr,
+                                out_rdev);
 }
 
 int bdev_unregister(uint32_t rdev)
@@ -523,6 +561,39 @@ int bdev_unregister(uint32_t rdev)
     }
     delete e;
     return 0;
+}
+
+int bdev_unregister_disk(kblk::gendisk* disk)
+{
+    if (disk == nullptr) return -static_cast<int>(EINVAL_V);
+
+    uint32_t n = 0;
+    {
+        spinlock_interrupt_about_guard g(g_bdev_table_lock);
+        for (auto it = g_bdev_list.begin(); it != g_bdev_list.end(); ++it) {
+            if (it->disk == disk) ++n;
+        }
+    }
+    if (n == 0) return 0;
+
+    uint32_t* rdevs = new uint32_t[n];
+    if (rdevs == nullptr) return -static_cast<int>(ENOMEM_V);
+    uint32_t got = 0;
+    {
+        spinlock_interrupt_about_guard g(g_bdev_table_lock);
+        for (auto it = g_bdev_list.begin();
+             it != g_bdev_list.end() && got < n; ++it) {
+            if (it->disk == disk) rdevs[got++] = it->rdev;
+        }
+    }
+
+    int first_err = 0;
+    for (uint32_t i = 0; i < got; ++i) {
+        const int rc = bdev_unregister(rdevs[i]);
+        if (rc != 0 && first_err == 0) first_err = rc;
+    }
+    delete[] rdevs;
+    return first_err;
 }
 
 /* ══════════════════════════ 查找 / 打开 ════════════════════════════ */

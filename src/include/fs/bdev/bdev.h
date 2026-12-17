@@ -187,6 +187,34 @@ inline KURD_t bdev_register(kblk::gendisk* disk, const char* name,
     return bdev_register(disk, name, &ops, out_rdev);
 }
 
+/* 分区/窗口 bdev 注册（0.2.2.5 S4 最小扩展）：
+ * 在已有 kblk::gendisk 坐标系上开 [start_lba, start_lba+nr_lbas) 窗口，
+ * 建独立 bdev_entry_t（独立 rdev/minor、内嵌窗口、name 稳定存储）。
+ * pin_ops 与整盘注册同语义（每个 entry 各 pin/unpin 一次）；LBS 仍从
+ * disk->get_limits().logical_block_size 取并做 <=4096 && 4096 % lbs == 0
+ * 校验；capacity_bytes = nr_lbas * lbs。同一 disk 可同时挂整盘与多个分区
+ * entry（同一窗口/完整整盘重复注册 → OS_RESOURCE_CONFILICT）；导出 gendisk
+ * 链每个 disk 只出现一次。 */
+KURD_t bdev_register_window(kblk::gendisk* disk, uint64_t start_lba,
+                            uint64_t nr_lbas, const char* name,
+                            const bdev_pin_ops* pin_ops, uint32_t* out_rdev);
+KURD_t bdev_register_window(kblk::gendisk* disk, uint64_t start_lba,
+                            uint64_t nr_lbas, const char* name,
+                            uint32_t* out_rdev);
+inline KURD_t bdev_register_window(kblk::gendisk* disk, uint64_t start_lba,
+                                   uint64_t nr_lbas, const char* name,
+                                   bdev_pin_fn_t pin_fn,
+                                   bdev_unpin_fn_t unpin_fn,
+                                   void* pin_ctx, uint32_t* out_rdev)
+{
+    bdev_pin_ops ops{};
+    ops.pin = pin_fn;
+    ops.unpin = unpin_fn;
+    ops.ctx = pin_ctx;
+    return bdev_register_window(disk, start_lba, nr_lbas, name, &ops,
+                                out_rdev);
+}
+
 /* 注销（测试收尾/设备拆除前最小实现）：
  *   成功 0；未登记 -ENOENT；仍有额外 inode 引用（i_count != 1）/ host 绑定
  *   （host.refcount != 0）/ 存在 dirty chunk 时返回 -EBUSY 且不改任何状态。
@@ -194,6 +222,12 @@ inline KURD_t bdev_register(kblk::gendisk* disk, const char* name,
  * 的 bdev inode 引用（触发 destroy_inode：回收干净页缓存帧 + unpin + delete），
  * 再释放 entry。 */
 int bdev_unregister(uint32_t rdev);
+
+/* 设备拆除前的最小批量摘除（S4 offline/shutdown 用）：把 disk 上当前所有
+ * bdev entry 逐个 bdev_unregister；任一 busy（有额外引用/host 绑定/脏页）→
+ * 该条保留并返回首个负 errno，已成功的条目不回滚（调用方应按拒绝处理）。
+ * 全部成功返回 0。 */
+int bdev_unregister_disk(kblk::gendisk* disk);
 
 /* 按 rdev 查表并返回带一个引用的共享 bdev inode（调用者负责 vfs_inode_put）。
  * 未登记/非法 rdev → -ENODEV；参数空 → -EINVAL。 */
@@ -225,3 +259,10 @@ uint32_t bdev_snapshot_exported_disks(kblk::gendisk** out, uint32_t cap);
 void bdev_get_stats(bdev_stats_t* out);
 void bdev_stats_reset();
 void bdev_stats_note_msync();
+
+/* S4 启动夹具：kthread_ymir NORMAL 路径在 nvme_parallel_init_all() 之后调用。
+ * 扫描 live NVMe 控制器（READY）→ 每个 NS 整盘 bdev_register（pin/unpin 接
+ * 控制器 try_pin_fs/unpin_fs）→ kblk::gpt 解析有效分区 → open_window 注册
+ * 独立分区 entry → VFS 建 /dev/nvmexny 与 /dev/nvmexnypz 节点（S_IFBLK|0660）。
+ * 无 NVMe/无分区安全 no-op；任何错误只打日志不 PANIC。仅静态建节点。 */
+void bdev_create_dev_nodes();

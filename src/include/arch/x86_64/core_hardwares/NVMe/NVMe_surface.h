@@ -1,4 +1,5 @@
 #pragma once
+#include <stddef.h>
 #include <arch/x86_64/core_hardwares/NVMe/base.h>
 #include <abi/os_error_definitions.h>
 #include <lib/Ktemplats.h>
@@ -303,6 +304,12 @@ public:
     static node* node_array;
     static uint32_t controllers_count;
 
+    /* ── D0-4：活动控制器侵入链节点（S4）──
+     * 节点嵌在对象内，READY 后入全局 live_ctrls；offline/shutdown 销毁前摘链。
+     * 表头锁为叶自旋锁 irq-save，只做 link/unlink/遍历快照，不持锁发 I/O /
+     * 等待 / 分配 / 回调 bdev/VFS。 */
+    Ktemplats::ListIntrusiveNode ctrl_link{};
+
     // namespace 数量（= gendisks 数组的稠密填充长度）
     uint32_t     get_ns_count()  const  { return NS_count; }
     // 新块层入口：ns_index 是 0-based **数组下标**（数组稠密，下标不等于
@@ -323,6 +330,12 @@ public:
     uint16_t pick_submit_qid() const;
     NVMe_Controller(vaddr_t ecam, uint16_t pcie_seg, uint8_t pcie_bus,
                     uint8_t pcie_dev, uint8_t pcie_func);
+    /* D0-4（0.2.2.5 S4）：已入 live_ctrls 链的对象地址必须稳定（链节点内嵌），
+     * 禁止拷贝/搬移；节点值初始化 `{}` 即 linked=false。 */
+    NVMe_Controller(const NVMe_Controller&) = delete;
+    NVMe_Controller& operator=(const NVMe_Controller&) = delete;
+    NVMe_Controller(NVMe_Controller&&) = delete;
+    NVMe_Controller& operator=(NVMe_Controller&&) = delete;
     static KURD_t device_init(NVMe_Controller* dev);
     // 生命周期迁移见 Docs/Drivers/NVMe/ctrl_state_machine.mmd：
     //   offline : READY → OFFLINING → UNINIT（不写 SHN；允许再次 device_init）
@@ -393,6 +406,28 @@ public:
         uint64_t cid
     );
 };
+
+/* ── D0-4：全局活动控制器侵入链（节点在 NVMe_Controller::ctrl_link）── */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
+struct CtrlListHooks {
+    static Ktemplats::ListIntrusiveNode& node(NVMe_Controller& c) {
+        return c.ctrl_link;
+    }
+    static NVMe_Controller& owner(Ktemplats::ListIntrusiveNode& x) {
+        return *reinterpret_cast<NVMe_Controller*>(
+            reinterpret_cast<char*>(&x) - offsetof(NVMe_Controller, ctrl_link));
+    }
+};
+#pragma GCC diagnostic pop
+using CtrlList = Ktemplats::ListIntrusive<NVMe_Controller, CtrlListHooks>;
+extern CtrlList live_ctrls;
+
+void nvme_live_ctrl_link(NVMe_Controller* c);
+void nvme_live_ctrl_unlink(NVMe_Controller* c);
+uint32_t nvme_live_ctrl_count();
+/* 锁内只复制最多 cap 个借用指针；调用方按静态生命周期/单线程登记口径使用。 */
+uint32_t nvme_live_ctrl_snapshot(NVMe_Controller** out, uint32_t cap);
 
 // ─── 并行初始化 / 并行关机（kthread_ymir / shutdown 调用）───
 // 每个控制器一个内核线程，结果写入共享 u64 汇报画板；

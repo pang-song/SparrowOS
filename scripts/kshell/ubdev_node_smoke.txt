@@ -1,0 +1,18 @@
+# ubdev_node_smoke.txt —— 0.2.2.5 S4 NVMe /dev 节点 + bdev 观测冒烟（TCG/KVM）
+#
+# 前提：kthread_ymir NORMAL 路径调用 bdev_create_dev_nodes()，把已就绪 NVMe
+# NS 整盘与 GPT 分区建成 /dev/nvmexny[pz]（QEMU 脚本盘 efi_disk 为 NVMe 整盘）。
+# 被测程序 /tests/ubdev_node_smoke：
+#   · 枚举 /dev 找 nvme* 节点（不写死盘序号/容量）；
+#   · stat/fstat S_IFBLK/rdev/size/lbs；ioctl BLKSSZGET/BLKGETSIZE64；
+#     未知 ioctl -ENOTTY；
+#   · pread 页；尾页写图案 → fsync → close/reopen 读回 → 写回原字节恢复；
+#     有分区节点时同样只读校验；
+# 同时读取 bdevstat 观察计数器前后变化（脚本末尾再次打印）。
+# 判绿：串口 UBDEV_NODE_SMOKE_OK、uexec exit=0、无 PANIC/USER-FAULT，
+#       SCRIPT_DONE status=OK failed=0。
+bdevstat
+bdevstat reset
+nvme list
+uexec /tests/ubdev_node_smoke 3000000
+bdevstat

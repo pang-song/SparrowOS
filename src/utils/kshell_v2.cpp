@@ -324,6 +324,7 @@ void kshell_v2::register_builtin_commands()
     extern void register_vfb_kshell_v2_commands();
     // 块设备只读命令（src/block/block_kshell_commands.cpp）
     extern void register_blk_kshell_v2_commands();
+    extern void register_bdev_kshell_v2_commands();
     // PCIe ECAM 诊断命令（src/arch/x86_64/core_hardwares/PCIe/pcie_kshell_commands.cpp）
     extern void register_pcie_kshell_v2_commands();
     // NVMe 控制器诊断命令（src/arch/x86_64/core_hardwares/NVMe/nvme_kshell_commands.cpp）
@@ -347,6 +348,7 @@ void kshell_v2::register_builtin_commands()
     register_i8042_kshell_v2_commands();
     register_vfb_kshell_v2_commands();
     register_blk_kshell_v2_commands();
+    register_bdev_kshell_v2_commands();
     register_pcie_kshell_v2_commands();
     register_nvme_kshell_v2_commands();
     register_e1000e_kshell_v2_commands();

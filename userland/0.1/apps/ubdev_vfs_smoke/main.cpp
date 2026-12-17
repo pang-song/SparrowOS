@@ -48,7 +48,9 @@ sparrow_stat g_st;
 unsigned char g_ioctl_out[8];
 char g_buf[16];
 
-constexpr uint32_t kBlkRdev = 259u << 8;  /* BDEV_MAJOR=259, minor=0；未登记 */
+/* 未登记的块设备 rdev：用非 BDEV_MAJOR(259) 的 major 258，保证无论启动期
+ * S4 /dev 夹具分配了哪些 minor（nvme0n1=0、分区=1…）都解析为 -ENODEV。 */
+constexpr uint32_t kBlkRdev = 258u << 8;
 const char kIoPath[] = "/ubdev_ioctl_f";
 
 bool page_touch(void* p)
