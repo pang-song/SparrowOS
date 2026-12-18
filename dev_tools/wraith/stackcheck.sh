@@ -8,8 +8,8 @@
 #     [kernel] ELF（默认 ./kernel.elf，须与冻结镜像同构建、带 DWARF、-DKTHREAD_TEST_SCENARIO）
 #
 # 例:
-#   dev_tools/wraith/stackcheck.sh /mnt/huge_data/sparrowos_debug/traces/wraithtest.core
-#   dev_tools/wraith/stackcheck.sh /mnt/huge_data/sparrowos_debug/traces/wraithtest.vmcore kernel.elf
+#   dev_tools/wraith/stackcheck.sh /path/to/traces/wraithtest.core
+#   dev_tools/wraith/stackcheck.sh /path/to/traces/wraithtest.vmcore kernel.elf
 #
 # 实录：末行 [sc] VERDICT=PASS|FAIL。
 # =============================================================================

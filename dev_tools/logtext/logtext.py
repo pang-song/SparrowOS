@@ -37,7 +37,7 @@ mileage 由落盘时的 header 给出；若头部快照比实际内容旧（早�
 
 用法
 ----
-    ./logtext.py /mnt/huge_data/init_log_335b1f5619dff719.txt
+    ./logtext.py /path/to/init_log_335b1f5619dff719.txt
     ./logtext.py -o out.txt init_log_*.txt
     cat init_log_xxx.txt | ./logtext.py -
 
