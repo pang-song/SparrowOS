@@ -1,5 +1,7 @@
 # 0.2.0 VFS + tmpfs 完全体 — WBS 与里程碑草案
 
+> **历史提示（2026-12-18，跳 4）**：kshell `uexec` 命令已退役，由 `run <path> [args...] [--mt_cpu_mask 0x<hex>]` + `wait <tid> <max_us>` 取代；本文中的 `uexec` 命令/日志/内部函数名属于当时的历史记录（含已删除的源码路径与 `uexec_assert.py`），现行设计见 `Docs/SparrowOS_user_call/kshell_archipelago_multiproc_draft.md`。
+
 > 草案 — 2026-12-13。**给设计方审核用，不是契约。**
 > 目标文档（本文不改它们，只引用）：
 > - `Docs/vfs/vfs_0_2_draft.md`（切片、契约矩阵、验收口径）

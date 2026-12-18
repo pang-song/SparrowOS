@@ -17,6 +17,8 @@
 
 # initramfs.img 字节格式解析（代码事实）
 
+> **历史提示（2026-12-18，跳 4）**：kshell `uexec` 命令已退役，由 `run <path> [args...] [--mt_cpu_mask 0x<hex>]` + `wait <tid> <max_us>` 取代；本文中的 `uexec` 命令/日志/内部函数名属于当时的历史记录（含已删除的源码路径与 `uexec_assert.py`），现行设计见 `Docs/SparrowOS_user_call/kshell_archipelago_multiproc_draft.md`。
+
 > 事实来源（2026-12-14，commit `94953a1a`）：
 > - 格式定义：`src/include/initramfs/fs_format.h`
 > - 生产者：`build_utils/initramfs_builder/{builder.cpp,main.cpp}`
@@ -106,7 +108,7 @@ LoadedFiles[1] = load_file_in_image_filesystem(
 | `src/init/util/init_boot_cfg.cpp` | `/boot.cfg.blob` | init |
 | `src/init/rowhammer/rh_config.cpp` | `/raw_hampper_reasearch.cfg` | init |
 | `src/init/phase_4_panic_prepare.cpp` | `/panic.elf` | init Phase 4 |
-| `src/user/elf_image.cpp` | 用户给的任意路径（当前主要是 `/tests/*`） | 运行期 `uexec` |
+| `src/user/elf_image.cpp` | 用户给的任意路径（当前主要是 `/tests/*`） | 运行期 `run`/`wait`（原 `uexec`） |
 | `src/utils/kshell_v2_script.cpp` | `/scripts/*` | 运行期 kshell |
 | `src/net/netdev_bringup.cpp`、`r8169_kshell_commands.cpp` | `/firmware/rtl8168h-2.fw` | 运行期 NIC 装配 |
 
@@ -542,8 +544,8 @@ const auto* hdr = (const initramfs_header*)PHYACC_VA(g_initramfs_pa);
   `max_pages` / `max_inodes`，0 不解释成无限；
 - 当前 tmpfs 只支持根挂载，非根 mountpoint 返回 `-EOPNOTSUPP`；
 - `kshell_view` 尚未接管 initramfs 内容（0.2.1 才做）；
-- `uexec` 当前仍通过 `elf_image_load()` → `initramfs_lookup()` 取
-  `/tests/*`。
+- 当时 `uexec` 仍通过 `elf_image_load()` → `initramfs_lookup()` 取
+  `/tests/*`（现由 `run` 经 VFS 装载）。
 
 ### 10.2 溶解的最小步骤
 
@@ -556,7 +558,7 @@ const auto* hdr = (const initramfs_header*)PHYACC_VA(g_initramfs_pa);
    - 按 `/` 拆路径，逐级 `mkdir` 缺失目录；
    - 创建普通文件，写入 `[data_base + data_off, +size)` 的字节；
 5. `kshell` 的普通命令改走 VFS 路径解析；
-6. `uexec` 把调用者/kshell 的 `vfs_view_t*` 传给用户进程；
+6. `run`（原 `uexec`）把调用者/kshell 的 `vfs_view_t*` 传给用户进程；
 7. 运行期 `initramfs_lookup` 只保留 boot/init 消费方。
 
 ### 10.3 溶解时必须先回答的问题
@@ -581,7 +583,7 @@ const auto* hdr = (const initramfs_header*)PHYACC_VA(g_initramfs_pa);
 | init `/boot.cfg.blob`、rowhammer cfg | 保留（boot 阶段） |
 | init Phase 4 `/panic.elf` | 保留（boot/panic 准备） |
 | kshell `/scripts/*` | **迁到 VFS**（`kshell_view`） |
-| `uexec` `/tests/*` | **迁到 VFS**（传 view） |
+| `run` / `wait`（原 `uexec`）`/tests/*` | **迁到 VFS**（传 view） |
 | r8169 `/firmware/rtl8168h-2.fw` | 需单独决策：暴露为根内文件走 VFS，还是继续走资产表 |
 | initramfs 资产本身 | 保留，作为 tmpfs 根的来源和 boot 资产来源 |
 

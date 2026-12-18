@@ -304,7 +304,7 @@ extern "C" void kernel_start()
     //   分配。B3 的 initramfs 溶解紧接在这里调用（写进同一棵 tmpfs 根），
     //   溶解完成后再由 vfs_kshell_view_stdio_init 建共享 `/stdin.txt` 空桩
     //   （D1：per-tid stdout/stderr 由 process_create 现场 O_CREAT），避免与
-    //   镜像内同名文件冲突；在此之前 stdio_ready=false（uexec 据此跳过 dump）。
+    //   镜像内同名文件冲突；在此之前 stdio_ready=false（wait/logs 据此跳过 dump）。
     //   fail-closed：根建不出来或溶解失败都不能带着空根/半棵树进入 kshell，
     //   直接 boot fatal；stdio 建失败保持 B2 语义（只置 stdio_ready=false，
     //   不阻止 kshell 启动）。

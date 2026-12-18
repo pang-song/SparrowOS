@@ -5,11 +5,12 @@
   verify_bdev_audit.py --serial <run-script serial> --host-out <host audit 输出>
                        [--expect-exit 0|1] [--allow-user-fault] [--quiet]
 
-核对项：
+核对项（脚本按新命令面 run/wait 解析；同时兼容旧串口里的 [uexec] 行）：
   1) SCRIPT_DONE status=OK failed=0 unknown=0 parse_err=0；
   2) 无 PANIC（默认也要求无 USER-FAULT）；
-  3) uexec 收尸 exit / termination status == expect_exit；
-  4) 串口 [uexec] stdout 块的 [AUDIT] 行（去掉 dump_std_file 的 [NOTICE] 记录前缀）
+  3) run 启动 marker（[run] launched tid=...）与 wait 收尸 exit /
+     termination status == expect_exit（[wait] reaped / [wait] termination）；
+  4) 串口 [wait] stdout 块的 [AUDIT] 行（去掉 dump_std_file 的 [NOTICE] 记录前缀）
      与 host audit 输出的 [AUDIT] 行逐项一致（路径标签统一归一化为 <DEV>）；
   5) 只读/懒加载证据（bdevstat）：
      dirty_chunks=0、writeback_attempts/pages/bytes=0、msync_calls=0、
@@ -44,6 +45,7 @@ def main():
     a = ap.parse_args()
 
     raw = open(a.serial, "rb").read().decode("utf-8", "replace")
+    raw = raw.replace("\r\n", "\n").replace("\r", "\n")
     host = open(a.host_out, "r", encoding="utf-8", errors="replace").read()
     fail = []
     if "\nPANIC" in raw or "PANIC:" in raw or "] PANIC" in raw:
@@ -58,17 +60,36 @@ def main():
             if tok not in done:
                 fail.append(f"SCRIPT_DONE missing {tok}: {done}")
 
-    # 取第一次 uexec stdout 块（命令执行回显；review 尾部会重复一份）
-    st = raw.find("[uexec] stdout:\n")
-    if st < 0:
-        fail.append("missing [uexec] stdout block")
+    # run 启动 marker：新命令面优先，兼容旧 [uexec] 串口。
+    launched = re.search(r"\[run\] launched tid=(\d+)", raw)
+    if launched is None:
+        launched = re.search(r"\[uexec\] launched tid=(\d+)", raw)
+
+    # 取第一次 wait stdout 块（命令执行回显；review 尾部会重复一份）。
+    # 串口记录可能带 "[NOTICE] " 级别前缀，因此按无前缀正文检索并保留
+    # 原有逐行去前缀逻辑。
+    m_stdout = re.search(
+        r"(?:\[(?:INFO|NOTICE|WARNING|ERROR)\] )?\[wait\] stdout:\r?\n", raw)
+    if m_stdout is None:
+        m_stdout = re.search(
+            r"(?:\[(?:INFO|NOTICE|WARNING|ERROR)\] )?\[uexec\] stdout:\r?\n", raw)
+    if m_stdout is None:
+        fail.append("missing [wait] stdout block")
         guest_lines = []
     else:
-        pos = st + len("[uexec] stdout:\n")
+        pos = m_stdout.end()
         out = []
         for ln in raw[pos:].splitlines():
             ln2 = ln.rstrip("\r")
-            if re.match(r"^\[(INFO|NOTICE|WARNING|ERROR)\] (\[uexec\] (stderr:|time_bank|reaped)|\[script\]|\[cmd\])", ln2) \
+            if re.match(
+                r"^\[(INFO|NOTICE|WARNING|ERROR)\] "
+                r"(\[wait\] (stderr:|time_bank|termination|obs|thread|reaped)|"
+                r"WAIT (done|timeout)|\[run\]|\[uexec\] (stderr:|time_bank|reaped)|"
+                r"\[script\]|\[cmd\])",
+                ln2,
+            ) \
+               or re.match(r"^(\[wait\] (stderr:|time_bank|termination|obs|thread|reaped)|"
+                           r"WAIT (done|timeout)|\[run\]|\[uexec\] )", ln2) \
                or ln2.startswith("=== script review") \
                or ln2.startswith("##SCRIPT_DONE##"):
                 break
@@ -91,24 +112,31 @@ def main():
     if not a.allow_user_fault and "USER-FAULT" in raw:
         fail.append("USER-FAULT present in audit serial")
 
-    reaped = re.search(r"\[uexec\] reaped tid=\d+ exit=(\d+)", raw)
+    if launched is None:
+        fail.append("missing [run] launched tid=... line")
+
+    reaped = re.search(r"\[wait\] reaped tid=\d+ leader=\d+ exit=(\d+)", raw)
+    if reaped is None:
+        reaped = re.search(r"\[uexec\] reaped tid=\d+ exit=(\d+)", raw)
     if not reaped:
-        fail.append("missing [uexec] reaped line")
+        fail.append("missing [wait] reaped line")
     elif int(reaped.group(1)) != a.expect_exit:
-        fail.append(f"uexec exit={reaped.group(1)} want {a.expect_exit}")
-    term = re.search(r"\[uexec\] termination tid=\d+ kind=exited status=(\d+)", raw)
+        fail.append(f"wait exit={reaped.group(1)} want {a.expect_exit}")
+    term = re.search(r"\[wait\] termination tid=\d+ kind=exited status=(\d+)", raw)
+    if term is None:
+        term = re.search(r"\[uexec\] termination tid=\d+ kind=exited status=(\d+)", raw)
     if not term:
-        fail.append("missing uexec termination kind=exited")
+        fail.append("missing [wait] termination kind=exited")
     elif int(term.group(1)) != a.expect_exit:
         fail.append(f"termination status={term.group(1)} want {a.expect_exit}")
 
-    # bdevstat：取 uexec reaped 之后的下一块快照
+    # bdevstat：取 wait reaped 之后的下一块快照
     counters = {}
     if reaped:
         blk = raw[reaped.start():]
-        mm = re.search(r"bdevstat registered_devices=\d+(?:\n\[INFO\] bdevstat [^\n]+)+", blk)
+        mm = re.search(r"bdevstat registered_devices=\d+(?:\n(?:\[[A-Z]+\] )?bdevstat [^\n]+)+", blk)
         if not mm:
-            fail.append("missing bdevstat block after audit uexec")
+            fail.append("missing bdevstat block after audit wait")
         else:
             counters = dict(re.findall(r"bdevstat (\w+)=(\d+)", mm.group(0)))
     for k in ("dirty_chunks", "writeback_attempts", "writeback_pages",

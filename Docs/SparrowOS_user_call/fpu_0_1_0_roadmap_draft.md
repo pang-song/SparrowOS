@@ -1,5 +1,7 @@
 # 0.1.0 FPU 解禁 — 路线图（草案）
 
+> **历史提示（2026-12-18，跳 4）**：kshell `uexec` 命令已退役，由 `run <path> [args...] [--mt_cpu_mask 0x<hex>]` + `wait <tid> <max_us>` 取代；本文中的 `uexec` 命令/日志/内部函数名属于当时的历史记录（含已删除的源码路径与 `uexec_assert.py`），现行设计见 `Docs/SparrowOS_user_call/kshell_archipelago_multiproc_draft.md`。
+
 > 草案 — 2026-12-09。**PM 规划，不是契约。** 未过三关（编译 / 测试 / 冷却）。
 > 上位文档：`fpu_xstate_storage_draft.md`（选型与七项拍板）。
 > 本文只回答：**0.1.0 怎么拆、谁做、按什么顺序、拿什么判绿。**

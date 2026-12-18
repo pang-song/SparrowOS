@@ -1,5 +1,7 @@
 # SparrowOS UABI 版本规划草案（内部能力代际）
 
+> **历史提示（2026-12-18，跳 4）**：kshell `uexec` 命令已退役，由 `run <path> [args...] [--mt_cpu_mask 0x<hex>]` + `wait <tid> <max_us>` 取代；本文中的 `uexec` 命令/日志/内部函数名属于当时的历史记录（含已删除的源码路径与 `uexec_assert.py`），现行设计见 `Docs/SparrowOS_user_call/kshell_archipelago_multiproc_draft.md`。
+
 > 草案 — 2026-12-11 重写（原版 2026-12-07）
 > **这是 draft，不是契约。** 未过编译 / 未过测试 / 未冷却，随时可被设计方一句话覆盖。
 > 决策上下文在 git log；本文件只写「版本号怎么编、能力按什么顺序上、每代实际交付了什么」。
@@ -160,10 +162,10 @@ major . minor . patch
 >   leader 掩码；高位出 online 核 → `-EINVAL`；flag 仍只有 `SPAWN_DETACHED=1`
 >   / `SPAWN_IMMEDIATE=2`，不新增 flag。实现见 `src/user/syscall.cpp`
 >   `do_thread_spawn`；设计见 `thread_cpu_mask_getcpu_draft.md` §2。
-> - kshell `uexec` 增加可选 `--mt_cpu_mask 0x<hex>`（前后位置都接受；hex 必须
->   `0x`/`0X` 前缀，1..16 位；0 = 不限制）；`user_uexec_run` 增加带默认值的
->   `mt_cpu_mask` 参数，旧两参调用兼容；`pkg.affinity` 透传、`launch_pid` 按
->   掩码内当前核/最低置位核选。**不改用户 UABI 调用签名**。
+> - kshell 进程启动命令支持可选 `--mt_cpu_mask 0x<hex>`（前后位置都接受；hex 必须
+>   `0x`/`0X` 前缀，1..16 位；0 = 不限制）；`pkg.affinity` 透传、`launch_pid` 按
+>   掩码内当前核/最低置位核选。原 `uexec --mt_cpu_mask` 已于 2026-12-18 跳 4
+>   随命令退役，现由 `run ... --mt_cpu_mask` 继承。**不改用户 UABI 调用签名**。
 > - 取当前核改走架构绑定：内核把逻辑 CPU 号写入每核 `IA32_TSC_AUX`，用户态
 >   0.1 新增 `user_cpu_id()`（RDPID，缺失回退 RDTSCP；两者都无返回 `-1`），
 >   `CR4_BASE_CLR` 显式清 TSD。**未新增 getcpu 系统调用**：`nr=309` /
@@ -322,7 +324,7 @@ AT_PLATFORM/AT_NULL`。完整词表、失败口径与实现接口见
 4. **initramfs 溶解**
    - 现状：init.elf 交付一段连续物理区间 + `file_entry` 表，内核走私有 `initramfs_lookup`。
    - 目标：内核把这段区间解析成**早期内存文件系统**（ramfs/tmpfs 形态）挂到 `/`，
-     `uexec` 与用户 `openat` 走同一条 VFS 路径；`initramfs_lookup` 退役。
+     `run`/`wait`（原 `uexec`）与用户 `openat` 走同一条 VFS 路径；`initramfs_lookup` 退役。
    - 兼容：过渡期允许「旧 blob 解析一次进 inode」；但**不允许长期保留两条查表路径**。
 5. **特殊设备战役**
    - `/dev/null`、`/dev/zero`、`/dev/console` 等：无页背衬的 inode + 私有 fops，
@@ -364,7 +366,7 @@ AT_PLATFORM/AT_NULL`。完整词表、失败口径与实现接口见
    读回一致；异常掉电模拟后 fsck-lite 通过。
 2. **页缓存唯一路径**：读文件命中页缓存不发第二笔块 I/O；`mmap(MAP_SHARED)` 与 `read`
    看到同一份数据；`msync` 后落盘。
-3. **initramfs 单一路径**：`uexec /tests/...` 与用户 `openat("/tests/...")` 走同一套 VFS；
+3. **initramfs 单一路径**：`run /tests/...` 与用户 `openat("/tests/...")` 走同一套 VFS；
    全仓 grep 不到第二条查表路径。
 4. **特殊设备**：`/dev/null` 写丢弃、读返回 0；`/dev/zero` 读零；`/dev/console` 接当前输出环。
 5. **freestanding 世代**：0.2 用户程序不链 libc，构建与 0.0/0.1 世代隔离；

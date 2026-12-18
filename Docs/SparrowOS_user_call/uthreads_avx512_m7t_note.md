@@ -1,5 +1,7 @@
 # M-7T 用户态说明：7 线程 AVX-512 GEMM 压测
 
+> **历史提示（2026-12-18，跳 4）**：kshell `uexec` 命令已退役，由 `run <path> [args...] [--mt_cpu_mask 0x<hex>]` + `wait <tid> <max_us>` 取代；本文中的 `uexec` 命令/日志/内部函数名属于当时的历史记录（含已删除的源码路径与 `uexec_assert.py`），现行设计见 `Docs/SparrowOS_user_call/kshell_archipelago_multiproc_draft.md`。
+
 > 2026-12-10，用户态侧（与内核 `thread_spawn` 并行开发）。这是简短实施说明，
 > 不是契约；契约在 `spawn_thread_process_draft.md` 与 `abi/usercall_abi.h`。
 

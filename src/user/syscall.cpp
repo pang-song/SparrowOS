@@ -2608,8 +2608,8 @@ int64_t do_pwrite(process* p, x64_standard_context_v2* frame)
  *
  * **0.2.0.x D-3 / D1（2026-12-18）起 fd1/2 是普通 tmpfs 文件**：进程创建
  * 时按 leader tid 装上 `/stdout.<tid>.txt` / `/stderr.<tid>.txt`
- * （O_WRONLY|O_CREAT|O_TRUNC）。用户可见输出由 uexec 收尸后从这两个文件
- * dump 到 kshell 切片（见 user/uexec.cpp）；
+ * （O_WRONLY|O_CREAT|O_TRUNC）。用户可见输出由 wait/logs 从这两个文件
+ * dump 到 kshell 切片（见 user/proc_report.cpp）；
  * 0.1 的 out_ring 已随 0.2.0.x 补票整体删除。
  * ════════════════════════════════════════════════════════════════════════ */
 int64_t do_write(process* p, x64_standard_context_v2* frame)
@@ -3088,7 +3088,7 @@ extern "C" bool user_syscall_shadow_try(x64_standard_context_v2* frame)
      * 只做「保存用户帧 → 配置 priv_ctx → atomic_load」，不调 sched()。 */
     asm volatile("cli" ::: "memory");   // 显式保底：临界区/切栈期间不接中断
     t->uctx->xtd_ctx = *frame;      // 用户 GPR + iret 帧的唯一副本
-    ++t->obs.shadow_count;          // 观测量：本次写入影子（uexec obs 行可见）
+    ++t->obs.shadow_count;          // 观测量：本次写入影子（wait/logs obs 行可见）
 
     __builtin_memset(&t->priv_ctx, 0, sizeof t->priv_ctx);
     t->priv_ctx.rdi = (uint64_t)t;                          // 第 1 参：task*

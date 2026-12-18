@@ -214,7 +214,7 @@ process* create_process_objects(elf_image& img, const char* task_name,
     p->launch_us = ktime::get_microsecond_stamp();
 
     /* ── fd 0/1/2：标准文件（D1：/stdin.txt 共享 + per-tid stdout/stderr）──
-     * 有 view + 根才装；view == nullptr 时跳过（进程无 VFS，uexec 本来就会
+     * 有 view + 根才装；view == nullptr 时跳过（进程无 VFS，创建命令本来就会
      * 先失败）。标准文件缺一个就整体失败：宁可 spawn 报 -ENOMEM/-ENOENT，
      * 也不给进程一个「以为 stdout 是文件、其实是 EBADF」的半吊子起点。 */
     if (view != nullptr && view->root != nullptr) {
@@ -294,8 +294,8 @@ KURD_t launch_process(process* p, uint64_t entry, uint64_t rsp,
 
 /* ════════════════════════════════════════════════════════════════════════
  * creat_user_process_exec — 用户进程唯一创建入口（对标 creat_kthread）
- * D2（2026-12-18）：接入 Linux 初始栈契约 argv/envp/auxv；完全替代旧
- * creat_user_process（用户态不读栈的旧程序行为等价：无显式 args/env 时
+ * D2（2026-12-18）：接入 Linux 初始栈契约 argv/envp/auxv；完全替代已删除
+ * 的旧创建接口（用户态不读栈的旧程序行为等价：无显式 args/env 时
  * argc=1、argv[0]=path、envc=0，auxv 按新契约补齐）。
  * ════════════════════════════════════════════════════════════════════════ */
 uint64_t creat_user_process_exec(const user_process_creating_package* pkg, KURD_t* kurd)

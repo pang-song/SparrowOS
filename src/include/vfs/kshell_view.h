@@ -4,9 +4,9 @@
  * vfs/kshell_view.h — kshell 会话级 view：根自动挂载的空 tmpfs（0.2.0.1）
  *
  * 口径（Docs/vfs/vfs_0.2.0.1_vfs_usercall.md §0.2 / §1 / §4）：
- *   · 0.2.0.1 立 kshell 级 view，`uexec` 把它的引用按引用传给用户进程
+ *   · 0.2.0.1 立 kshell 级 view，`run` 把它的引用按引用传给用户进程
  *     （**不深拷贝**，挂载表只有一份）；
- *   · 根在 kshell 启动时自动挂载一个空 tmpfs，不再要求「先 mount 再 uexec」；
+ *   · 根在 kshell 启动时自动挂载一个空 tmpfs，不再要求「先 mount 再 run」；
  *   · `tmpfs_test` 的私有 view 与它完全隔离（互不影响）。
  *
  * 生命期：初始化成功后全局持 1 个引用（kshell 自己），永远不释放（内核不退场）；
@@ -56,12 +56,12 @@ int vfs_kshell_view_root_init();
 int vfs_kshell_view_stdio_init();
 
 /* 兼容组合入口：root_init + stdio_init。
- * 供 kshell 懒初始化路径 / uexec 等既有调用方使用；root 失败返回 -errno，
+ * 供 kshell 懒初始化路径 / run 等既有调用方使用；root 失败返回 -errno，
  * stdio 失败保持旧语义（返回 0，g_stdio_ready=false）。 */
 int vfs_kshell_view_init();
 
 /* D1（2026-12-18）：共享 `/stdin.txt` 空桩是否就绪。未初始化 / 建失败 →
- * false。uexec 用它决定「收尸后 dump 输出文件」是否值得尝试；process_create
+ * false。wait/logs 用它决定「收尸后 / 运行中 dump 输出文件」是否值得尝试；process_create
  * 用它区分「view 有但 stdio 缺」的内部错误。 */
 bool vfs_kshell_view_stdio_ready();
 

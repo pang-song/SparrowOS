@@ -1,5 +1,7 @@
 # 线程创建原语（sparrow_thread_spawn）设计草案
 
+> **历史提示（2026-12-18，跳 4）**：kshell `uexec` 命令已退役，由 `run <path> [args...] [--mt_cpu_mask 0x<hex>]` + `wait <tid> <max_us>` 取代；本文中的 `uexec` 命令/日志/内部函数名属于当时的历史记录（含已删除的源码路径与 `uexec_assert.py`），现行设计见 `Docs/SparrowOS_user_call/kshell_archipelago_multiproc_draft.md`。
+
 > 草案 — 2026-12-10（重写：真正内核多线程提前到 0.1；exit 先做线程语义；exit_group 待信号系统）
 > **这是 draft，不是契约。** 未过编译 / 未过测试 / 未冷却，随时可被设计方一句话覆盖。
 > 决策上下文在 git log；本文件只写「当前讨论到哪」。

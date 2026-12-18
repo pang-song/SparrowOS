@@ -4,7 +4,7 @@
  * Scheduler/obs.h — 每任务 / 每进程的内核观测账本（POD，无依赖）
  *
  * 定位：只放数据结构与常量，不放行为。task / process 直接内嵌；
- *       计费与打印在 user/user_obs.h + user/uexec.cpp。
+ *       计费与打印在 user/user_obs.h + user/proc_report.cpp。
  *
  * 为什么不做成 u_ctx_t 的字段：u_ctx_t 是「被调度器保存/恢复的用户 CPU
  * 现场」，会计数器不是上下文；且收尸打印发生在任务不再运行时，必须活到

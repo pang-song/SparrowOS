@@ -1,5 +1,7 @@
 # 0.2 世代：VFS 与「RavenFS 2.0 再征服再咬合运动」— 设计草案
 
+> **历史提示（2026-12-18，跳 4）**：kshell `uexec` 命令已退役，由 `run <path> [args...] [--mt_cpu_mask 0x<hex>]` + `wait <tid> <max_us>` 取代；本文中的 `uexec` 命令/日志/内部函数名属于当时的历史记录（含已删除的源码路径与 `uexec_assert.py`），现行设计见 `Docs/SparrowOS_user_call/kshell_archipelago_multiproc_draft.md`。
+
 > 草案 — 2026-12-11 初稿 / 2026-12-12 修订（切片重排 + 接口宿主驱动原则） /
 > **2026-12-13 修订（bdev 页缓存前移到 0.2.2.5 + 0.2.3 真压力回收；OOM-killer 移出 0.2，放 0.4）**。
 > **2026-12-13 二次修订（回归分两层：机制不变量永绿 / 政策项可退役；字段与算法稳定性预言外置为独立台账）**。

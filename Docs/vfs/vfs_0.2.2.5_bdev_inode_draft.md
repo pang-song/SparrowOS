@@ -1,5 +1,7 @@
 # VFS 0.2.2.5 — 块设备 inode + bdev address_space 实现规划（草案）
 
+> **历史提示（2026-12-18，跳 4）**：kshell `uexec` 命令已退役，由 `run <path> [args...] [--mt_cpu_mask 0x<hex>]` + `wait <tid> <max_us>` 取代；本文中的 `uexec` 命令/日志/内部函数名属于当时的历史记录（含已删除的源码路径与 `uexec_assert.py`），现行设计见 `Docs/SparrowOS_user_call/kshell_archipelago_multiproc_draft.md`。
+
 > 草案 — 2026-12-17。**这是 draft，不是契约；只是实现规划，不是施工授权。**
 > 未过编译 / 未过测试 / 未冷却；设计方一句话即可覆盖。
 >
@@ -928,7 +930,7 @@ KURD_t (*evict)(content_host_t* h, uint64_t off, chunk* c);
   `TEST_DISK_LBS`）：raw 模板只读，经 qcow2 overlay 挂为第二块 NVMe
   （`/dev/nvme1n1`）；不写任何机器路径/机器事实。
 - **验收脚本**：`Tools/kshell-ci/verify_bdev_audit.py` 核对
-  `##SCRIPT_DONE## status=OK failed=0`、无 PANIC/USER-FAULT、uexec reaped exit、
+  `##SCRIPT_DONE## status=OK failed=0`、无 PANIC/USER-FAULT、`[wait] reaped` exit、
   host/guest `[AUDIT]` 行逐项一致、bdevstat 只读计数器（dirty/writeback/msync/
   fsync=0）与 `readpage_requests` 远小于设备总页数。
 - **本轮验收必需的内核 bug 修复（非 bdev 语义扩张）**：
@@ -939,7 +941,7 @@ KURD_t (*evict)(content_host_t* h, uint64_t off, chunk* c);
      `bdev_host_test` BH01）。
   2. `src/vfs/inode_host.cpp::vfs_inode_premap_resident`：同路径 pre-map 允许
      `CONTENT_BLOCK`（bdev 页缓存与 inode 页缓存共用 inode_t/host）。
-  3. `src/user/uexec.cpp::dump_std_file`：旧实现按 511 B `vfs_read` 块直接
+  3. `src/user/proc_report.cpp::proc_report_dump_std_file`（原 `uexec.cpp::dump_std_file`）：旧实现按 511 B `vfs_read` 块直接
      `out.print`，>511 B 用户输出（audit 摘要约 1.3 KB）在半行处被切成日志记录，
      串口在断点插入 `[NOTICE] ` 前缀并补换行，撕开 `[AUDIT]` 行；改为按完整行
      切记录（单行 ≤511 B），不改变短输出格式。

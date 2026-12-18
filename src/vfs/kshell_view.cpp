@@ -39,13 +39,13 @@ namespace {
 /* kshell 自己的引用：init 成功后恒定 1，内核运行期永不释放。 */
 vfs_view_t* g_kshell_view = nullptr;
 
-/* 初始化时解析出的根上限，供 uexec 打印可检索证据（避免 uexec 反查
+/* 初始化时解析出的根上限，供 run 打印可检索证据（避免反查
  * tmpfs 私有 s_fs_info）。 */
 uint64_t g_root_max_pages  = VFS_KSHELL_ACCLAIM_DEFAULT_PAGES;
 uint64_t g_root_max_inodes = VFS_KSHELL_ROOT_MAX_INODES;
 
 /* D1（2026-12-18）：共享 stdin 空桩（/stdin.txt）是否已建好（stdout/stderr
- * 改为 per-tid 文件，不再在根下预建）。false 时 uexec 不做输出 dump（避免
+ * 改为 per-tid 文件，不再在根下预建）。false 时 wait/logs 不做输出 dump（避免
  * 每跳都刷一行 ENOENT）。 */
 bool g_stdio_ready = false;
 
@@ -207,7 +207,7 @@ int vfs_kshell_view_stdio_init()
      * 幂等建法（O_CREAT 不带 O_TRUNC）：已存在就只打开再放掉，不抹内容。
      * `/stdout.<tid>.txt` / `/stderr.<tid>.txt` 由 process_create 的
      * install_stdio_fds 按 tid 用 O_CREAT|O_TRUNC 现场建立（tid 唯一不复用）。
-     * 失败 → g_stdio_ready=false（uexec 的 dump 跳过、process_create 的 fd
+     * 失败 → g_stdio_ready=false（wait/logs 的 dump 跳过、process_create 的 fd
      * 安装会失败），但**不阻止 kshell 启动**——VFS 不可用不该连 shell 一起
      * 死掉，错误通过 WARNING + stdio_ready=false 暴露。 */
     const int sret = ensure_std_file(g_kshell_view, "/stdin.txt", O_RDONLY | O_CREAT);

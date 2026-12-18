@@ -8,7 +8,7 @@
  *   · Interrupts/exceptions_handler.cpp —— ring3 #PF 进入
  *   · Interrupts/ummu_fault_terminal.cpp —— resolved / killed
  *   · ummu/ummu.cpp               —— anon 页分配 / 释放计费
- *   · user/uexec.cpp              —— 收尸前打印
+ *   · user/proc_report.cpp        —— wait 收尸前打印
  *
  * 取「当前进程」走 GS 里的 PROCESSOR_NOW_RUNNING_TASK_GS_INDEX。teardown 在
  * kshell 会话线程里跑，此时取不到用户 process（uctx==nullptr）→ 匿名页释放

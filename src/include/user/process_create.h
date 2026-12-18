@@ -8,7 +8,8 @@
  *   creat_user_process_exec：view 内 VFS 打开 ELF → 元数据严格校验 → 建
  *                       PCB/AS/VMA/用户栈/初始栈 argv+envp+auxv/uctx →
  *                       发布到 launch_pid 的 ready_queue。
- *                       （D2，2026-12-18：完全替代旧 creat_user_process。）
+ *                       （D2，2026-12-18：完全替代旧创建接口；
+ *                       旧接口已于跳 4 删除。）
  *
  * 与 creat_kthread 的对称性：
  *   · 返回值    ：成功 = tid；失败 = INVALID_TID（没有任何东西被创建）。
@@ -26,7 +27,7 @@
  * 本层**不依赖 kshell**：
  *   · 不接收 exec_log_slice，不等待、不轮询、不回收；
  *   · 构建期日志走内核 pr_*（INFO 进环、ERROR/WARNING 上串口）；
- *   · 进程的「观察 / 收尸」是调用方职责（kshell `uexec` 由 user_uexec_run 负责，
+ *   · 进程的「观察 / 收尸」是调用方职责（kshell `wait` 负责观察/收尸/dump，
  *     未来父进程由 wait4 / reaper 负责）。
  *
  * 纪律：
@@ -87,7 +88,7 @@ struct user_process_creating_package {
 /* D1（2026-12-18）：stdin/stdout/stderr 的 view 内规范路径。
  * fd 0 → `/stdin.txt`（全进程共享空桩）；fd 1 → `/stdout.<tid>.txt`；
  * fd 2 → `/stderr.<tid>.txt`。out 保证 NUL 结尾（cap 不足时截断）。
- * 创建期 install_stdio_fds 与 kshell 侧 dump（uexec / 后续 logs）共用。 */
+ * 创建期 install_stdio_fds 与 kshell 侧 dump（wait / logs）共用。 */
 void user_stdio_file_path(char* out, uint32_t cap, uint32_t fd, uint64_t tid);
 
 /* 成功返回 tid（> 0），失败返回 INVALID_TID。

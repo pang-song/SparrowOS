@@ -36,9 +36,9 @@ inline uint32_t pick_cpu(uint64_t mask, uint32_t cur_cpu, uint64_t valid_mask)
     return (uint32_t)__builtin_ctzll(m);
 }
 
-/* uexec 掩码落点：mask==0 保持当前核；非 0 同 pick_cpu。 */
-inline uint32_t pick_uexec_cpu(uint64_t mask, uint32_t cur_cpu,
-                               uint64_t valid_mask)
+/* kshell run 掩码落点：mask==0 保持当前核；非 0 同 pick_cpu。 */
+inline uint32_t pick_run_cpu(uint64_t mask, uint32_t cur_cpu,
+                             uint64_t valid_mask)
 {
     return pick_cpu(mask, cur_cpu, valid_mask);
 }

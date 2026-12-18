@@ -1,5 +1,7 @@
 # 用户态异常斩杀（v0.0.0.2）设计草案
 
+> **历史提示（2026-12-18，跳 4）**：kshell `uexec` 命令已退役，由 `run <path> [args...] [--mt_cpu_mask 0x<hex>]` + `wait <tid> <max_us>` 取代；本文中的 `uexec` 命令/日志/内部函数名属于当时的历史记录（含已删除的源码路径与 `uexec_assert.py`），现行设计见 `Docs/SparrowOS_user_call/kshell_archipelago_multiproc_draft.md`。
+
 > 状态：draft（未经编译 + 测试 + 冷却，不得当契约）
 > 范围：把「ring3 硬件异常 → panic」改成「留证 → 标死 task → 调度走」，
 > 并加一套可独立观测的每 CPU 异常计数 + PCB 终止原因。

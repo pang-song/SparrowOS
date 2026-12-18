@@ -1,8 +1,8 @@
 /* ════════════════════════════════════════════════════════════════════════
  * user/proc_report.cpp — 用户进程收尸证据 / stdio dump 公共 helper
  *
- * 从 user/uexec.cpp 拆出（跳 3）：uexec 与新的 run/wait/procs/logs 命令
- * 共用；输出格式保持与 uexec 原实现逐字一致，仅标签可变。
+ * 从退役的 user/uexec.cpp 拆出（跳 3）：供 run/wait/procs/logs 命令共用；
+ * 输出格式保持与旧 uexec 原实现逐字一致，仅标签可变。
  * ════════════════════════════════════════════════════════════════════════ */
 
 #include "user/proc_report.h"
@@ -67,7 +67,7 @@ const char* thread_state_name(uint8_t s)
 }  // namespace
 
 /* ── D1：dump 标准输出文件 ──
- * 两个细节（沿用 uexec 原注释）：
+ * 两个细节（沿用旧 uexec 原注释）：
  *   · 空文件不打印头（避免每次 spawn 都留一行空的 stdout header）；
  *   · 读循环直到 vfs_read 返回 0/负值，不假定「块短读 = EOF」；
  *   · 按完整行切记录，避免长行被切成两条日志记录。 */

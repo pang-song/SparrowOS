@@ -1,5 +1,7 @@
 # 0.2.0.1 — VFS 用户态接线（最小 syscall 面）草案
 
+> **历史提示（2026-12-18，跳 4）**：kshell `uexec` 命令已退役，由 `run <path> [args...] [--mt_cpu_mask 0x<hex>]` + `wait <tid> <max_us>` 取代；本文中的 `uexec` 命令/日志/内部函数名属于当时的历史记录（含已删除的源码路径与 `uexec_assert.py`），现行设计见 `Docs/SparrowOS_user_call/kshell_archipelago_multiproc_draft.md`。
+
 > 草案 — 2026-12-13；**2026-12-14 已判绿**（证据见 `vfs_0_2_0_wbs_draft.md` §12）。**给设计方审核用，不是契约。**
 > **2026-12-14 维护**：D12（0/1/2 不入树、继续走 `process::out[2]` 环）**已废止**，
 > 0.1 的 `out_ring` 环**已整体删除**（D-5）。fd 表从此一视同仁，§0.3/§2/§3/§4 已按现状改写。

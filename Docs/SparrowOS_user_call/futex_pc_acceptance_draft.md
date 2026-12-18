@@ -1,5 +1,7 @@
 # futex 生产者-消费者验收 · 实现与测试计划（PM WBS）
 
+> **历史提示（2026-12-18，跳 4）**：kshell `uexec` 命令已退役，由 `run <path> [args...] [--mt_cpu_mask 0x<hex>]` + `wait <tid> <max_us>` 取代；本文中的 `uexec` 命令/日志/内部函数名属于当时的历史记录（含已删除的源码路径与 `uexec_assert.py`），现行设计见 `Docs/SparrowOS_user_call/kshell_archipelago_multiproc_draft.md`。
+
 > 草案 — 2026-12-10
 > 定位：把「`../操作系统实验2/src/producer_consumer.c` 的表演」搬到 SparrowOS
 > 用户态，作为 futex 0.1（WAIT/WAKE）的**最终验收**。本文只写怎么拆、改哪些

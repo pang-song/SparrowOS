@@ -116,7 +116,7 @@ const kshell_v2_help_t g_help_texts[] = {
       "  示例: logs 42",
       "按 tid 读取该岛的标准输出文件并 dump 到会话切片（运行中也能读）。\n"
       "  · 路径按 /stdout.<tid>.txt、/stderr.<tid>.txt 拼接（tag=leader tid）；\n"
-      "  · 文件不存在打印 WARNING；空文件不打印头（与 wait/uexec dump 纪律一致）；\n"
+      "  · 文件不存在打印 WARNING；空文件不打印头（与 wait dump 纪律一致）；\n"
       "  · wait 收尸后文件仍保留在 tmpfs 根，可随时再读历史。只读 SAFE。" },
 
     { "kill",

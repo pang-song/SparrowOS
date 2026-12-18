@@ -3,9 +3,9 @@
 /* ════════════════════════════════════════════════════════════════════════
  * user/proc_report.h — 用户进程收尸证据 / stdio dump 公共打印 helper
  *
- * 拆分来源：user/uexec.cpp 的静态 helper。跳 3 起 `wait`（新命令）与旧
- * `uexec` 共用同一套证据打印与 /stdout.<tid>.txt / /stderr.<tid>.txt dump；
- * 行为与原 uexec 逐字一致，只是前缀标签由调用方给出（"uexec" / "wait" /
+ * 拆分来源：user/uexec.cpp 的静态 helper（uexec 已于跳 4 退役）。跳 3 起
+ * `wait` 与 `logs` 共用同一套证据打印与 /stdout.<tid>.txt / /stderr.<tid>.txt
+ * dump；行为与原 uexec 逐字一致，只是前缀标签由调用方给出（"wait" /
  * "logs"）。
  *
  * 纪律：

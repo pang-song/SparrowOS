@@ -4,7 +4,7 @@
 // 需求来源：Docs/SparrowOS_user_call/kshell_archipelago_multiproc_draft.md
 //   §3 命令集、§5 per-tid stdio、§7 wait 口径、§9【跳 3】。
 //
-// 命令（旧 uexec 本跳保留，新旧并存一个 commit 窗口）：
+// 命令（旧 uexec 已于跳 4 退役，命令面只剩本文件）：
 //   · run <path> [args...] [--mt_cpu_mask 0x<hex>]  — WARNING
 //       异步造岛：装载 + 入队后立即返回 `RUN tid=.. path=..`；不等待不收尸。
 //       路径 view 内绝对路径 ≤255；argv[0]=path；envp 来自会话环境表现场快照
@@ -24,8 +24,8 @@
 //       `KILL tid=.. pending` 即返回，不远程拆资源、不收尸、不删日志。
 //
 // 并发口径：命令都在 kshell_engine 单线程跑；登记树快照在
-// process_registry_lock 内只拷贝字段，出锁后再打印/释放。证据 helper 与
-// 旧 uexec 共用 user/proc_report.cpp（tag 不同）。
+// process_registry_lock 内只拷贝字段，出锁后再打印/释放。证据 helper 来自
+// user/proc_report.cpp（原 uexec 拆出的公共实现，tag 不同）。
 // ════════════════════════════════════════════════════════════════
 #include "shell/kshell_v2.h"
 #include "shell/kshell_env.h"
@@ -51,9 +51,9 @@
 
 #include "user/process_create.h"               // creat_user_process_exec / INIT_STACK_MAX_*
 #include "user/process_map.h"                  // INIT_STACK_MAX_ARGV
-#include "user/cpu_mask.h"                     // mask_valid / pick_uexec_cpu
+#include "user/cpu_mask.h"                     // mask_valid / pick_run_cpu
 #include "user/proc_report.h"                  // 证据打印 / stdio dump
-#include "user/uexec_args.h"                   // parse_hex_mask / token_equals
+#include "user/cmd_arg_util.h"                 // parse_hex_mask / token_equals
 #include "user/group_terminate.h"              // send_pending / TERMINATE_CODE
 
 #include "vfs/kshell_view.h"                   // kshell_view acquire / stdio ready
@@ -115,8 +115,8 @@ bool copy_token(const token_t& tk, char* dst, size_t cap)
 
 bool token_is(const token_t& tk, const char* lit)
 {
-    usys_uexec::token_view v{tk.str, tk.len};
-    return usys_uexec::token_equals(v, lit);
+    usys_cmd::token_view v{tk.str, tk.len};
+    return usys_cmd::token_equals(v, lit);
 }
 
 /* 带 TASK_STILL_ON_CPU 有界重试的 kthread 收尸（同 kill_test 口径）。 */
@@ -205,7 +205,7 @@ KURD_t cmd_run(const line_t* line, exec_log_slice& out)
             }
             const token_t& mv = line->tokens[++i];
             uint64_t mask = 0;
-            if (!usys_uexec::parse_hex_mask(mv.str, mv.len, &mask)) {
+            if (!usys_cmd::parse_hex_mask(mv.str, mv.len, &mask)) {
                 out.print(klog::level::ERROR,
                           "run: bad --mt_cpu_mask (expect 0x<1..16 hex digits>)\n");
                 return proc_fail(PROC_EINVAL, proc_ev::LOOKUP);
@@ -286,7 +286,7 @@ KURD_t cmd_run(const line_t* line, exec_log_slice& out)
 
     user_process_creating_package pkg{};
     pkg.path       = path;
-    pkg.launch_pid = usys_aff::pick_uexec_cpu(
+    pkg.launch_pid = usys_aff::pick_run_cpu(
         mt_cpu_mask, fast_get_processor_id(), valid_cpu_mask);
     pkg.affinity   = mt_cpu_mask;
     pkg.name       = nullptr;

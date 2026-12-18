@@ -382,7 +382,7 @@ void kshell_v2::register_builtin_commands()
 
     // 0.2.0.1：kshell 会话级 view（空 tmpfs 根），自动挂载。
     // 失败只打一次 ERROR（由 vfs_kshell_view_init 内 pr_err 负责），不阻止
-    // 后续命令可用；uexec 到时拿不到 view 会明确失败。
+    // 后续命令可用；run 拿不到 view 时打印明确错误并失败。
     (void)vfs_kshell_view_init();
 
     // 跳 2.5：view 根（含已溶解的 initramfs）可用之后读 /etc/environment，

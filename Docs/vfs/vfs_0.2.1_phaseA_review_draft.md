@@ -1,5 +1,7 @@
 # VFS 0.2.1 Phase A 执行复盘：计划偏离 / 技术债 / 风险点（draft，待独立审核）
 
+> **历史提示（2026-12-18，跳 4）**：kshell `uexec` 命令已退役，由 `run <path> [args...] [--mt_cpu_mask 0x<hex>]` + `wait <tid> <max_us>` 取代；本文中的 `uexec` 命令/日志/内部函数名属于当时的历史记录（含已删除的源码路径与 `uexec_assert.py`），现行设计见 `Docs/SparrowOS_user_call/kshell_archipelago_multiproc_draft.md`。
+
 > 日期：2026-12-14
 > 范围：`Docs/vfs/vfs_0.2.1_dissolve_prepare.md` §4 阶段 A（A0–A4）
 > 基准：`4690d11e` → `37bdac2d`

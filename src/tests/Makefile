@@ -284,11 +284,11 @@ run_abi_layout: abi_layout_test
 .PHONY: run_abi_layout
 
 # ────────────────────────────────────────────────────────────────
-# cpu_mask_util_test — 创建期 CPU 掩码 / uexec 参数语法纯头验收
-#   被测：../include/user/cpu_mask.h、../include/user/uexec_args.h
+# cpu_mask_util_test — 创建期 CPU 掩码 / kshell 参数语法纯头验收
+#   被测：../include/user/cpu_mask.h、../include/user/cmd_arg_util.h
 #   纯头文件测试，不链任何内核目标代码。
 # ────────────────────────────────────────────────────────────────
-cpu_mask_util_test: cpu_mask_util_test.cpp ../include/user/cpu_mask.h ../include/user/uexec_args.h
+cpu_mask_util_test: cpu_mask_util_test.cpp ../include/user/cpu_mask.h ../include/user/cmd_arg_util.h
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -o $@ $<
 
 run_cpu_mask_util: cpu_mask_util_test

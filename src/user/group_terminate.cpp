@@ -39,7 +39,7 @@ extern "C" char user_syscall_shadow_entry;      // priv shadow 落地 stub（asm
  * terminate 草案 §7.5 的「不可打断阻塞」边界只保证醒来后发现已死。
  *
  * 为什么不能只置 pending 等它自然到点：兄弟可能睡了 30 s，进程 zombie 就被
- * 拖到 30 s 后（uexec 1 s 上限会判超时）。摘队列让它立刻进 ready，sched()
+ * 拖到 30 s 后（旧 uexec 1 s 上限会判超时）。摘队列让它立刻进 ready，sched()
  * 选中时因 pending_signals 命中走 resume 重定向，落地即自裁。
  *
  * 锁序：timer_cancel_sync 会跨核 IPI 并等待属主核执行，**绝不能持 task_lock

@@ -1,5 +1,7 @@
 # kthread 斩杀 —— 远程 kill_pending + 自裁设计草案
 
+> **历史提示（2026-12-18，跳 4）**：kshell `uexec` 命令已退役，由 `run <path> [args...] [--mt_cpu_mask 0x<hex>]` + `wait <tid> <max_us>` 取代；本文中的 `uexec` 命令/日志/内部函数名属于当时的历史记录（含已删除的源码路径与 `uexec_assert.py`），现行设计见 `Docs/SparrowOS_user_call/kshell_archipelago_multiproc_draft.md`。
+
 > 状态：**draft（未实现，设计方拍板前不承诺）**
 > 起点：2026-12-10。设计方提出"要不要给 kthread 设计信号系统，至少做到斩杀"。
 > 一句话结论：**v1 只做「远程置 kill_pending + victim 到调度点自裁」，且只允许内核实体杀内核实体。不做通用 signal、不做用户互杀、不远程 set_zombie。**
