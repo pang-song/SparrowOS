@@ -454,6 +454,84 @@ def main():
         check(eroot["uid"] == 0 and eroot["gid"] == 0, "empty root ids")
         check(eroot["child_count"] == 0, "empty root child_count")
 
+        # --- dirs[] recursively imports a directory tree ---
+        tree = root / "tree"
+        (tree / "sub" / "empty_dir").mkdir(parents=True)
+        (tree / "empty_top").mkdir(parents=True)
+        (tree / "only_empty" / "nested").mkdir(parents=True)
+        (tree / "a.txt").write_bytes(b"tree-a")
+        (tree / "sub" / "b.txt").write_bytes(b"tree-b")
+        (tree / "z.txt").write_bytes(b"tree-z")
+
+        root_tree = root / "roottree"
+        root_tree.mkdir(parents=True)
+        (root_tree / "root_import.txt").write_bytes(b"root-import")
+
+        dir_cfg = {
+            "dirs": [
+                {
+                    "dest_path": "/imported",
+                    "src": "${PROJECT_ROOT}/tree",
+                    "permission": "0750",
+                    "uid": 12,
+                    "gid": 34,
+                },
+                {
+                    "dest_path": "/",
+                    "src": "${PROJECT_ROOT}/roottree",
+                    "permission": "0755",
+                },
+            ],
+        }
+        dir_cfg_path = tmp / "dirs.json"
+        write_config(dir_cfg_path, dir_cfg)
+        dir_out = tmp / "dirs.img"
+        res = run_builder(builder, dir_cfg_path, root, dir_out)
+        check(res.returncode == 0,
+              f"dirs build failed: {res.stdout}\n{res.stderr}")
+        dir_bytes = dir_out.read_bytes()
+        dir_out2 = tmp / "dirs2.img"
+        res = run_builder(builder, dir_cfg_path, root, dir_out2)
+        check(res.returncode == 0, f"dirs second build failed: {res.stderr}")
+        check(dir_bytes == dir_out2.read_bytes(), "dirs build nondeterministic")
+        dimg = parse_image(dir_bytes)
+        dinodes = dimg["inodes"]
+        dpaths = dimg["paths"]
+
+        # root, imported, a.txt, sub, b.txt, z.txt, root_import.txt
+        check(len(dinodes) == 7, f"dirs expected 7 inodes, got {len(dinodes)}")
+        check(dpaths["/imported"]["inode"]["type"] == S_IFDIR, "imported dir")
+        check(dpaths["/imported"]["inode"]["mode"] == S_IFDIR | 0o750,
+              "imported dir mode")
+        check(dpaths["/imported"]["inode"]["uid"] == 12, "imported dir uid")
+        check(dpaths["/imported"]["inode"]["gid"] == 34, "imported dir gid")
+        check(dpaths["/imported/a.txt"]["data"] == b"tree-a", "a data")
+        check(dpaths["/imported/a.txt"]["inode"]["mode"] == S_IFREG | 0o750,
+              "a mode")
+        check(dpaths["/imported/a.txt"]["inode"]["uid"] == 12, "a uid")
+        check(dpaths["/imported/a.txt"]["inode"]["gid"] == 34, "a gid")
+        check(dpaths["/imported/sub"]["inode"]["mode"] == S_IFDIR | 0o750,
+              "sub dir mode")
+        check(dpaths["/imported/sub"]["inode"]["uid"] == 12, "sub dir uid")
+        check(dpaths["/imported/sub/b.txt"]["data"] == b"tree-b", "b data")
+        check(dpaths["/imported/z.txt"]["data"] == b"tree-z", "z data")
+        check("/imported/empty_top" not in dpaths, "empty_top not skipped")
+        check("/imported/sub/empty_dir" not in dpaths,
+              "nested empty dir not skipped")
+        check("/imported/only_empty" not in dpaths,
+              "only-empty subtree not skipped")
+        # Deterministic pre-order: sorted names, dirs before their children.
+        check([i["mode"] for i in dinodes[:6]] == [
+            S_IFDIR | 0o755, S_IFDIR | 0o750, S_IFREG | 0o750,
+            S_IFDIR | 0o750, S_IFREG | 0o750, S_IFREG | 0o750,
+        ], "dirs inode order mismatch")
+        check(dpaths["/root_import.txt"]["data"] == b"root-import",
+              "root import data")
+        check(dpaths["/root_import.txt"]["inode"]["mode"] ==
+              S_IFREG | 0o755, "root import file mode")
+        check(dpaths["/"]["inode"]["mode"] == S_IFDIR | 0o755,
+              "root metadata unchanged")
+
         # --- Checksum: tamper any single byte must fail validation ---
         small_bytes = empty_out.read_bytes()  # header + one inode, compact
         check(fnv1a64(bytes([0])) == (FNV_OFFSET ^ 0) * FNV_PRIME &
@@ -480,6 +558,19 @@ def main():
 
         # --- Negative configuration cases ---
         good_src = "${PROJECT_ROOT}/src/smoke.txt"
+        empty_src_dir = root / "empty_src_dir"
+        empty_src_dir.mkdir()
+        only_empty_dir = root / "only_empty_dir"
+        (only_empty_dir / "inner_empty").mkdir(parents=True)
+        symlink_file_tree = root / "symlink_file_tree"
+        symlink_file_tree.mkdir()
+        (symlink_file_tree / "link.txt").symlink_to(root / "src" / "smoke.txt")
+        symlink_dir_tree = root / "symlink_dir_tree"
+        symlink_dir_tree.mkdir()
+        (symlink_dir_tree / "linkdir").symlink_to(tree)
+        symlink_root = root / "symlink_root"
+        symlink_root.symlink_to(tree)
+
         neg_cases = {
             "dup_path": {"files": [
                 {"dest_path": "/a.txt", "src": good_src},
@@ -591,6 +682,93 @@ def main():
             ]},
             "src_nul": {"files": [
                 {"dest_path": "/a", "src": "${PROJECT_ROOT}/src/smoke.txt\x00x"},
+            ]},
+            "dirs_not_array": {"files": [], "dirs": {}},
+            "dirs_entry_not_object": {"dirs": [1]},
+            "dirs_unknown_key": {"dirs": [
+                {"dest_path": "/x", "src": "${PROJECT_ROOT}/tree",
+                 "exclude": ["a.txt"]},
+            ]},
+            "dirs_missing_dest_path": {"dirs": [
+                {"src": "${PROJECT_ROOT}/tree"},
+            ]},
+            "dirs_missing_src": {"dirs": [
+                {"dest_path": "/x"},
+            ]},
+            "dirs_src_file": {"dirs": [
+                {"dest_path": "/x", "src": good_src},
+            ]},
+            "dirs_src_missing": {"dirs": [
+                {"dest_path": "/x", "src": "${PROJECT_ROOT}/nope_dir"},
+            ]},
+            "dirs_src_empty": {"dirs": [
+                {"dest_path": "/x", "src": "${PROJECT_ROOT}/empty_src_dir"},
+            ]},
+            "dirs_src_only_empty_subdirs": {"dirs": [
+                {"dest_path": "/x", "src": "${PROJECT_ROOT}/only_empty_dir"},
+            ]},
+            "dirs_src_symlink_root": {"dirs": [
+                {"dest_path": "/x", "src": "${PROJECT_ROOT}/symlink_root"},
+            ]},
+            "dirs_symlink_file": {"dirs": [
+                {"dest_path": "/x",
+                 "src": "${PROJECT_ROOT}/symlink_file_tree"},
+            ]},
+            "dirs_symlink_dir": {"dirs": [
+                {"dest_path": "/x",
+                 "src": "${PROJECT_ROOT}/symlink_dir_tree"},
+            ]},
+            "files_src_is_dir": {"files": [
+                {"dest_path": "/x", "src": "${PROJECT_ROOT}/tree"},
+            ]},
+            "dirs_conflict_with_file": {
+                "files": [
+                    {"dest_path": "/x", "src": good_src},
+                ],
+                "dirs": [
+                    {"dest_path": "/x", "src": "${PROJECT_ROOT}/tree"},
+                ],
+            },
+            "dirs_duplicate_file": {
+                "files": [
+                    {"dest_path": "/x/a.txt", "src": good_src},
+                ],
+                "dirs": [
+                    {"dest_path": "/x", "src": "${PROJECT_ROOT}/tree",
+                     "permission": "0755"},
+                ],
+            },
+            "dirs_dir_metadata_conflict": {
+                "files": [
+                    {"dest_path": "/x/a.txt", "src": good_src},
+                ],
+                "dirs": [
+                    {"dest_path": "/x", "src": "${PROJECT_ROOT}/tree",
+                     "permission": "0700"},
+                ],
+            },
+            "dirs_merge_metadata_conflict": {
+                "dirs": [
+                    {"dest_path": "/m", "src": "${PROJECT_ROOT}/tree",
+                     "permission": "0755"},
+                    {"dest_path": "/m", "src": "${PROJECT_ROOT}/roottree",
+                     "permission": "0750"},
+                ],
+            },
+            "dirs_root_metadata_conflict": {
+                "dirs": [
+                    {"dest_path": "/", "src": "${PROJECT_ROOT}/roottree",
+                     "permission": "0700"},
+                ],
+            },
+            "dirs_dest_trailing_slash": {"dirs": [
+                {"dest_path": "/x/", "src": "${PROJECT_ROOT}/tree"},
+            ]},
+            "dirs_dest_dotdot": {"dirs": [
+                {"dest_path": "/x/../y", "src": "${PROJECT_ROOT}/tree"},
+            ]},
+            "dirs_dest_nul": {"dirs": [
+                {"dest_path": "/x\x00y", "src": "${PROJECT_ROOT}/tree"},
             ]},
             "invalid_json": "{ not json",
         }

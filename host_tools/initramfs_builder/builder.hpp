@@ -19,8 +19,19 @@ struct FileSource {
     uint32_t gid        = 0u;
 };
 
+// A dirs[] entry merges the whole source directory tree into dest_path.
+// permission/uid/gid apply uniformly to every imported regular file and dir.
+struct DirSource {
+    std::string dest_path;
+    std::string src;
+    uint32_t permission = 0644u;
+    uint32_t uid        = 0u;
+    uint32_t gid        = 0u;
+};
+
 struct Config {
     std::vector<FileSource> files;
+    std::vector<DirSource> dirs;
     std::string out_path;
 };
 

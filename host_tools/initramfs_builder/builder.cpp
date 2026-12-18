@@ -4,6 +4,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
@@ -13,6 +14,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <fcntl.h>
@@ -43,8 +45,11 @@ void fail_unknown_keys(const std::string& where, const json& obj,
     }
 }
 
-std::vector<std::string> split_dest_path(const std::string& path)
+std::vector<std::string> split_dest_path(const std::string& path,
+                                         bool allow_root = false)
 {
+    if (allow_root && path == "/")
+        return {};
     if (path.size() < 2 || path[0] != '/')
         throw std::runtime_error("dest_path must be an absolute in-image path "
                                  "with at least one segment: '" + path + "'");
@@ -291,44 +296,77 @@ Config parse_config(const std::string& config_path, const std::string& root,
 
     if (!doc.is_object())
         throw std::runtime_error("config root must be an object");
-    fail_unknown_keys("config root", doc, {"files"});
+    fail_unknown_keys("config root", doc, {"files", "dirs"});
 
-    if (!doc.contains("files") || !doc["files"].is_array())
-        throw std::runtime_error("config must have a 'files' array");
+    if (!doc.contains("files") && !doc.contains("dirs"))
+        throw std::runtime_error("config must have a 'files' and/or 'dirs' array");
+    if (doc.contains("files") && !doc["files"].is_array())
+        throw std::runtime_error("'files' must be an array");
+    if (doc.contains("dirs") && !doc["dirs"].is_array())
+        throw std::runtime_error("'dirs' must be an array");
 
     Config cfg;
     cfg.out_path = out_path;
 
-    for (const auto& entry : doc["files"]) {
+    auto parse_entry = [&](const json& entry, bool is_dir, const char* kind) {
         if (!entry.is_object())
-            throw std::runtime_error("file entry must be an object");
-        fail_unknown_keys("file entry", entry,
+            throw std::runtime_error(std::string(kind) +
+                                     " entry must be an object");
+        fail_unknown_keys(std::string(kind) + " entry", entry,
                           {"dest_path", "src", "permission", "uid", "gid"});
 
         if (!entry.contains("dest_path") || !entry["dest_path"].is_string())
-            throw std::runtime_error("file entry missing string 'dest_path'");
+            throw std::runtime_error(std::string(kind) +
+                                     " entry missing string 'dest_path'");
         if (!entry.contains("src") || !entry["src"].is_string())
-            throw std::runtime_error("file entry missing string 'src'");
+            throw std::runtime_error(std::string(kind) +
+                                     " entry missing string 'src'");
 
-        FileSource f;
-        f.dest_path = entry["dest_path"].get<std::string>();
+        std::string dest_path = entry["dest_path"].get<std::string>();
         // Validate path syntax eagerly; duplicate/conflict checks happen while
         // constructing the tree in build_image().
-        (void)split_dest_path(f.dest_path);
+        (void)split_dest_path(dest_path, is_dir);
 
         const std::string raw_src = entry["src"].get<std::string>();
         if (raw_src.find('\0') != std::string::npos)
             throw std::runtime_error("src must not contain NUL bytes");
-        f.src = resolve_vars(raw_src, root);
-        if (f.src.find('\0') != std::string::npos || !fs::path(f.src).is_absolute())
+        std::string src = resolve_vars(raw_src, root);
+        if (src.find('\0') != std::string::npos || !fs::path(src).is_absolute())
             throw std::runtime_error("src must resolve to an absolute path: '" +
-                                     f.src + "'");
+                                     src + "'");
 
-        f.permission = parse_permission(entry);
-        f.uid        = parse_id_field(entry, "uid");
-        f.gid        = parse_id_field(entry, "gid");
+        return std::tuple<std::string, std::string, uint32_t, uint32_t,
+                          uint32_t>{
+            std::move(dest_path), std::move(src), parse_permission(entry),
+            parse_id_field(entry, "uid"), parse_id_field(entry, "gid")};
+    };
 
-        cfg.files.push_back(std::move(f));
+    if (doc.contains("files")) {
+        for (const auto& entry : doc["files"]) {
+            auto [dest_path, src, permission, uid, gid] =
+                parse_entry(entry, false, "file");
+            FileSource f;
+            f.dest_path = std::move(dest_path);
+            f.src = std::move(src);
+            f.permission = permission;
+            f.uid = uid;
+            f.gid = gid;
+            cfg.files.push_back(std::move(f));
+        }
+    }
+
+    if (doc.contains("dirs")) {
+        for (const auto& entry : doc["dirs"]) {
+            auto [dest_path, src, permission, uid, gid] =
+                parse_entry(entry, true, "dir");
+            DirSource d;
+            d.dest_path = std::move(dest_path);
+            d.src = std::move(src);
+            d.permission = permission;
+            d.uid = uid;
+            d.gid = gid;
+            cfg.dirs.push_back(std::move(d));
+        }
     }
 
     return cfg;
@@ -348,33 +386,42 @@ std::vector<uint8_t> build_image(const Config& cfg)
     root.gid  = 0;
     nodes.push_back(std::move(root));
 
+    auto ensure_dir_child = [&](size_t parent, const std::string& name,
+                                uint32_t mode, uint32_t uid, uint32_t gid,
+                                const std::string& where) -> size_t {
+        const auto it = nodes[parent].lookup.find(name);
+        if (it != nodes[parent].lookup.end()) {
+            const size_t child = it->second;
+            if (nodes[child].type != NodeType::Dir)
+                throw std::runtime_error(
+                    "dest_path conflicts with existing regular file: '" + where +
+                    "'");
+            if (nodes[child].mode != mode || nodes[child].uid != uid ||
+                nodes[child].gid != gid)
+                throw std::runtime_error(
+                    "conflicting directory metadata for '" + where + "'");
+            return child;
+        }
+        Node dir;
+        dir.type = NodeType::Dir;
+        dir.name = name;
+        dir.mode = mode;
+        dir.uid  = uid;
+        dir.gid  = gid;
+        const size_t idx = nodes.size();
+        nodes.push_back(std::move(dir));
+        nodes[parent].children.push_back(idx);
+        nodes[parent].lookup.emplace(name, idx);
+        return idx;
+    };
+
     for (const auto& f : cfg.files) {
         const std::vector<std::string> segments = split_dest_path(f.dest_path);
 
         size_t parent = 0;
         for (size_t i = 0; i < segments.size() - 1; ++i) {
-            const std::string& seg = segments[i];
-            const auto it = nodes[parent].lookup.find(seg);
-            if (it == nodes[parent].lookup.end()) {
-                Node dir;
-                dir.type = NodeType::Dir;
-                dir.name = seg;
-                dir.mode = S_IFDIR | 0755u;
-                dir.uid  = 0;
-                dir.gid  = 0;
-                const size_t idx = nodes.size();
-                nodes.push_back(std::move(dir));
-                nodes[parent].children.push_back(idx);
-                nodes[parent].lookup.emplace(seg, idx);
-                parent = idx;
-            } else {
-                const size_t child = it->second;
-                if (nodes[child].type != NodeType::Dir)
-                    throw std::runtime_error(
-                        "dest_path conflicts with existing regular file: '" +
-                        f.dest_path + "'");
-                parent = child;
-            }
+            parent = ensure_dir_child(parent, segments[i], S_IFDIR | 0755u, 0, 0,
+                                      f.dest_path);
         }
 
         const std::string& leaf = segments.back();
@@ -393,6 +440,147 @@ std::vector<uint8_t> build_image(const Config& cfg)
         nodes.push_back(std::move(file));
         nodes[parent].children.push_back(idx);
         nodes[parent].lookup.emplace(leaf, idx);
+    }
+
+    struct CollectedEntry {
+        std::string rel;
+        std::string parent_rel;
+        std::string name;
+        bool is_dir = false;
+        fs::path abs;
+    };
+
+    // Deterministic source-tree walk: entries sorted by raw filename bytes,
+    // depth-first pre-order. Empty directories (and subtrees containing only
+    // empty directories) are skipped. Symlinks and special files are rejected.
+    auto collect_dir = [&](auto&& self, const fs::path& abs,
+                           const std::string& rel_prefix,
+                           std::vector<CollectedEntry>& out,
+                           bool is_root) -> void {
+        std::error_code ec;
+        fs::directory_iterator it(abs, fs::directory_options::none, ec);
+        if (ec)
+            throw std::runtime_error("cannot read source directory '" +
+                                     abs.string() + "': " + ec.message());
+
+        std::vector<std::pair<std::string, fs::path>> entries;
+        try {
+            for (const auto& de : it)
+                entries.emplace_back(de.path().filename().string(), de.path());
+        } catch (const fs::filesystem_error& e) {
+            throw std::runtime_error("cannot enumerate source directory '" +
+                                     abs.string() + "': " + e.what());
+        }
+        if (entries.empty()) {
+            if (is_root)
+                throw std::runtime_error("source directory is empty: '" +
+                                         abs.string() + "'");
+            return;
+        }
+        std::sort(entries.begin(), entries.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+
+        for (const auto& [name, child_path] : entries) {
+            std::error_code sec;
+            const fs::file_status st = fs::symlink_status(child_path, sec);
+            if (sec)
+                throw std::runtime_error("cannot stat source entry '" +
+                                         child_path.string() + "': " +
+                                         sec.message());
+            const std::string rel =
+                rel_prefix.empty() ? name : rel_prefix + "/" + name;
+            if (fs::is_symlink(st))
+                throw std::runtime_error(
+                    "symbolic link not allowed in source directory: '" +
+                    child_path.string() + "'");
+            if (fs::is_directory(st)) {
+                const size_t mark = out.size();
+                out.push_back(
+                    CollectedEntry{rel, rel_prefix, name, true, child_path});
+                self(self, child_path, rel, out, false);
+                if (out.size() == mark + 1)
+                    out.resize(mark);  // directory had no importable content
+            } else if (fs::is_regular_file(st)) {
+                out.push_back(
+                    CollectedEntry{rel, rel_prefix, name, false, child_path});
+            } else {
+                throw std::runtime_error(
+                    "unsupported non-regular entry in source directory: '" +
+                    child_path.string() + "'");
+            }
+        }
+    };
+
+    for (const auto& d : cfg.dirs) {
+        const std::vector<std::string> segments =
+            split_dest_path(d.dest_path, true);
+        const uint32_t dir_mode = S_IFDIR | d.permission;
+
+        size_t target = 0;
+        if (segments.empty()) {
+            // dest_path == "/": root metadata remains fixed and must match.
+            if (nodes[0].mode != dir_mode || nodes[0].uid != d.uid ||
+                nodes[0].gid != d.gid)
+                throw std::runtime_error(
+                    "conflicting directory metadata for '/'");
+        } else {
+            for (const auto& seg : segments)
+                target = ensure_dir_child(target, seg, dir_mode, d.uid, d.gid,
+                                          d.dest_path);
+        }
+
+        const fs::path src_path(d.src);
+        std::error_code sec;
+        const fs::file_status st = fs::symlink_status(src_path, sec);
+        if (sec)
+            throw std::runtime_error("cannot stat source directory '" + d.src +
+                                     "': " + sec.message());
+        if (fs::is_symlink(st))
+            throw std::runtime_error(
+                "dirs src must not be a symbolic link: '" + d.src + "'");
+        if (!fs::is_directory(st))
+            throw std::runtime_error("dirs src must be a directory: '" + d.src +
+                                     "'");
+
+        std::vector<CollectedEntry> collected;
+        collect_dir(collect_dir, src_path, "", collected, true);
+        if (collected.empty())
+            throw std::runtime_error(
+                "source directory contains no importable files: '" + d.src +
+                "'");
+
+        std::map<std::string, size_t> rel_to_dir;
+        rel_to_dir.emplace("", target);
+        for (const auto& e : collected) {
+            const auto pit = rel_to_dir.find(e.parent_rel);
+            if (pit == rel_to_dir.end())
+                throw std::runtime_error("internal error: missing parent dir for '" +
+                                         e.rel + "'");
+            const size_t parent = pit->second;
+            const std::string dest_full = "/" + e.rel;
+            if (e.is_dir) {
+                const size_t idx = ensure_dir_child(parent, e.name, dir_mode,
+                                                    d.uid, d.gid, dest_full);
+                rel_to_dir.emplace(e.rel, idx);
+            } else {
+                if (nodes[parent].lookup.find(e.name) !=
+                    nodes[parent].lookup.end())
+                    throw std::runtime_error(
+                        "duplicate or conflicting dest_path: '" + dest_full +
+                        "'");
+                Node file;
+                file.type = NodeType::File;
+                file.name = e.name;
+                file.mode = S_IFREG | d.permission;
+                file.uid  = d.uid;
+                file.gid  = d.gid;
+                file.content = read_file(e.abs.string());
+                const size_t idx = nodes.size();
+                nodes.push_back(std::move(file));
+                nodes[parent].children.push_back(idx);
+                nodes[parent].lookup.emplace(e.name, idx);
+            }
+        }
     }
 
     // --- Layout: header, inode table, dentry table, names, data ---

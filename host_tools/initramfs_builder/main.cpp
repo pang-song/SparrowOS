@@ -96,7 +96,8 @@ int main(int argc, char** argv)
 
         auto cfg = initramfs_builder_v2::parse_config(config, root, out);
         std::cout << "[initramfs-builder-v2] building " << cfg.files.size()
-                  << " file(s)..." << std::endl;
+                  << " file(s), " << cfg.dirs.size() << " dir tree(s)..."
+                  << std::endl;
         auto written = initramfs_builder_v2::build_initramfs(cfg);
         std::cout << "[initramfs-builder-v2] done -> " << written << std::endl;
         return 0;
