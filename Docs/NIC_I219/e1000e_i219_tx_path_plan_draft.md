@@ -418,7 +418,7 @@ shell 线程上，shell 就再也发不出 `kglog` / `log flush`，外部什么�
   与 `pending` 状态行。
 
 **改动文件**：`e1000e_kshell_commands.cpp`（作业表、命令改造）、
-`src/utils/kshell_v2_script.cpp`（前台有界等待）、
+`src/kshell_v2/kshell_v2_script.cpp`（前台有界等待）、
 `src/include/boot/boot_cfg.h`（新键 `kshell.script.job_wait_ms`）、
 `device_v1.cpp`（`online_body` / `tx_body` 拆分，不改变逻辑）。
 
@@ -734,7 +734,7 @@ e1000e burst <len> <n>      # 默认 len=64 n=1000；len 14..1514，n 1..4096
 | `phy.hpp` | 不动（纯常量） | 不动 | — | 复用 | 复用 |
 | `csr_bits.hpp` | 可能要补 ULP/K1/FEXTNVM 位常量 | — | — | 同左 | 同左 |
 | `e1000e_kshell_commands.cpp` | `phy` | `phyrd/phywr` | 作业表 + 命令改启动 | `status` 字段 | `hello`，日志契约 |
-| `src/utils/kshell_v2_script.cpp` | — | — | ✅ 前台有界等待 | — | — |
+| `src/kshell_v2/kshell_v2_script.cpp` | — | — | ✅ 前台有界等待 | — | — |
 | `src/include/boot/boot_cfg.h` | — | — | ✅ `kshell.script.job_wait_ms` | — | — |
 | `scripts/kshell/e1000e.txt` | — | — | — | — | ✅ |
 | `Docs/LockDiscipline.md` | — | — | — | ✅ SWFLAG | — |

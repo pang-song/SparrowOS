@@ -117,7 +117,7 @@ inode_hash_init(256);
 ```
 
 `vfs_kshell_view_init()` 目前由 kshell 线程在
-`src/utils/kshell_v2.cpp:362` 调用；它内部 `vfs_view_create()` → `vfs_mount_tmpfs()`
+`src/kshell_v2/kshell_v2.cpp:362` 调用；它内部 `vfs_view_create()` → `vfs_mount_tmpfs()`
 → 建 `/stdin.txt` `/stdout.txt` `/stderr.txt`。`new[]` 分配桶依赖 kpool 已上线
 （`exec_env_prepare` 末尾之后满足）。
 
@@ -453,7 +453,7 @@ Tools/kshell-ci/run-script.sh
 
 逐项改造并保留独立 commit：
 
-1. `src/utils/kshell_v2_script.cpp`
+1. `src/kshell_v2/kshell_v2_script.cpp`
    - 当前通过 `asset_find(initramfs)` + `initramfs_lookup` 取 `/scripts/*`；
    - 改为在 `kshell_view` 上走 VFS 打开/读取（保持有界读、无 NUL 假设、
      空脚本降级逻辑不变）；SCRIPT 工厂已在 kshell 线程跑，root 已就绪。
@@ -633,7 +633,7 @@ make -C user_utils/initramfs_builder_v2 test
 | panic 交接/启动 | `src/arch/x86_64/boot/panic_v2.cpp`、`src/include/boot/panic_v2.h`、`src/include/abi/panic_v2.h` |
 | VFS/tmpfs | `src/vfs/view.cpp`、`src/vfs/kshell_view.cpp`、`src/fs/tmpfs/*`、`src/include/vfs/*` |
 | 符号表 | `src/utils/kptrace.cpp`、`src/include/debug/kptrace.h`、`src/arch/x86_64/Interrupts/interrupt_kshell_commands.cpp`、`x86_vecs_deliver_mgr.cpp` |
-| 运行期 initramfs 消费者 | `src/utils/kshell_v2_script.cpp`、`src/user/elf_image.cpp`、`src/user/uexec.cpp`、`src/net/netdev_bringup.cpp`、`src/arch/x86_64/core_hardwares/r8169/r8169_kshell_commands.cpp` |
+| 运行期 initramfs 消费者 | `src/kshell_v2/kshell_v2_script.cpp`、`src/user/elf_image.cpp`、`src/user/uexec.cpp`、`src/net/netdev_bringup.cpp`、`src/arch/x86_64/core_hardwares/r8169/r8169_kshell_commands.cpp` |
 | 资产名/路由 | `src/include/abi/asset_names.h`、`src/include/abi/asset_route.h`、`src/include/abi/boot.h`、`src/arch/x86_64/boot/asset_view.cpp` |
 | 构建配置 | `configs/initramfs_config.json`、`var/initramfs_config.json` |
 | 相关旧草案 | `Docs/SparrowOS_user_call/vfs_0_2_draft.md` §7/§11/R12、`vfs_0_2_0_tmpfs_struct_draft.md`、`Docs/initramfs/initramfs_mkconfig.md` |

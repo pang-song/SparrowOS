@@ -1,6 +1,6 @@
 # 魔法断点前端（kshell_v2_ci）
 
-> guest 侧 `src/include/util/kshell_v2_ci.h` / `src/utils/kshell_v2_ci.cpp`；宿主侧 `Tools/kshell-ci/`。
+> guest 侧 `src/include/util/kshell_v2_ci.h` / `src/kshell_v2/kshell_v2_ci.cpp`；宿主侧 `Tools/kshell-ci/`。
 > 定位：**特殊用途前端** —— 需要宿主逐条注入命令、中途看现场时才用它。
 >
 > 2026-11-25 起：**日常回归不再走这里**。默认前端已改为 `SCRIPT`（initramfs 顺序脚本，

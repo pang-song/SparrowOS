@@ -42,7 +42,7 @@
 | 所有岛共享同一个 kshell `view`/tmpfs 命名空间 | `kshell_archipelago_multiproc_draft.md` §0 |
 | `run` 目前只接受 `/...` 绝对路径，且 ≤255 字节（受初始栈单串 ≤256 B 含 NUL 约束） | `src/utils/kshell_proc_commands.cpp:169` |
 | VFS 语义层已有全部所需接口（open/mkdir/rmdir/unlink/getdents/stat/readlink/chdir） | `src/include/vfs/open.h`、`cwd.h`、`readdir.h`、`namespace.h` |
-| kshell tokenizer 只按空格/Tab 切分，**无引号/转义** | `src/utils/kshell_v2.cpp:461` |
+| kshell tokenizer 只按空格/Tab 切分，**无引号/转义** | `src/kshell_v2/kshell_v2.cpp:461` |
 | 现有 VFS kshell 入口只有测试夹具 `tmpfs_test`，不是日常用户命令 | `src/vfs/test/tmpfs_test.cpp:1608` |
 
 结论：缺的不是 VFS 能力，而是 **kshell 会话的 cwd 状态** 与一层**命令封装 + 路径归一化**。
@@ -267,7 +267,7 @@ const path_t* cwd = nullptr;
 
 ### 7.4 帮助文本
 
-在 `src/utils/kshell_v2_help_texts.cpp` 补齐 8 条命令的中文帮助，每条至少包含：
+在 `src/kshell_v2/kshell_v2_help_texts.cpp` 补齐 8 条命令的中文帮助，每条至少包含：
 
 1. 语法与「不支持选项」；
 2. 路径相对会话 cwd 解析，`pwd`/`cd` 用法；
@@ -289,9 +289,9 @@ Tab 补全与命令树由 `command_register_table` 自动覆盖，无需改补�
 | `src/include/user/process_create.h` | `user_process_creating_package` 追加 `const path_t* cwd = nullptr` | A |
 | `src/user/process_create.cpp` | 校验并使用 `pkg->cwd` 作为初始 cwd；保留 nullptr → view 根 | A |
 | `src/utils/kshell_proc_commands.cpp` | `run` 路径相对/绝对归一化、canon 校验 ≤255、cwd 快照传入 pkg、marker 使用 canon | A |
-| `src/utils/kshell_v2.cpp` | 初始化 `kshell_cwd::session_init()`；注册 `register_fs_kshell_v2_commands()` | A/B |
+| `src/kshell_v2/kshell_v2.cpp` | 初始化 `kshell_cwd::session_init()`；注册 `register_fs_kshell_v2_commands()` | A/B |
 | `src/utils/kshell_fs_commands.cpp` | 新增 8 个命令实现 + 注册入口 | B |
-| `src/utils/kshell_v2_help_texts.cpp` | 8 条帮助文本 | B |
+| `src/kshell_v2/kshell_v2_help_texts.cpp` | 8 条帮助文本 | B |
 | `Docs/LockDiscipline.md` | **无需改动**（无新锁、无锁序变化；会话 cwd 单线程 + 既有 `path_get/put`） | — |
 | 文档 | 本 draft；群岛 draft §5 可补一句指向本稿 | — |
 

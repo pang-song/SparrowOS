@@ -109,7 +109,7 @@ LoadedFiles[1] = load_file_in_image_filesystem(
 | `src/init/rowhammer/rh_config.cpp` | `/raw_hampper_reasearch.cfg` | init |
 | `src/init/phase_4_panic_prepare.cpp` | `/panic.elf` | init Phase 4 |
 | `src/user/elf_image.cpp` | 用户给的任意路径（当前主要是 `/tests/*`） | 运行期 `run`/`wait`（原 `uexec`） |
-| `src/utils/kshell_v2_script.cpp` | `/scripts/*` | 运行期 kshell |
+| `src/kshell_v2/kshell_v2_script.cpp` | `/scripts/*` | 运行期 kshell |
 | `src/net/netdev_bringup.cpp`、`r8169_kshell_commands.cpp` | `/firmware/rtl8168h-2.fw` | 运行期 NIC 装配 |
 
 > 0.2.1 的目标是让 `kshell` 和用户进程改走 VFS；

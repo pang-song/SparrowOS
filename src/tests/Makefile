@@ -12,6 +12,9 @@ LDFLAGS = -lpthread
 ../utils/%.o: ../utils/%.cpp
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
+../kshell_v2/%.o: ../kshell_v2/%.cpp
+	$(CXX) $(CXXFLAGS) -c -o $@ $<
+
 # BCB_16g_stress — 16 GiB / order-22 单 BCB 压测
 #   一 BCB = 2^22 页；buddy_way 与 exact_pages 两族流量各占一半（调度表精确 50/50
 #   后洗牌），水位 78%~82%、硬上限 86%，水位以上按随机顺序 alloc/free 循环。
@@ -79,7 +82,7 @@ ring_v2_test: $(RINGV2_OBJS)
 # 命令表登记桩 / now_ts_us / strcmp/strlen_in_kernel 由测试 TU 自提供（不链真实命令文件）
 kshell_v2_framework_test.o: kshell_v2_framework_test.cpp
 	$(CXX) $(CXXFLAGS) -O0 -c -o $@ $<
-KSV2W_OBJS = kshell_v2_framework_test.o ../utils/kshell_v2.o ../utils/exec_log_slice.o \
+KSV2W_OBJS = kshell_v2_framework_test.o ../kshell_v2/kshell_v2.o ../utils/exec_log_slice.o \
              ../utils/kcirclebufflogMgr_v2.o ../utils/vprintkv2.o ../os_error_definitions.o \
              ../utils/lock.o
 kshell_v2_framework_test: $(KSV2W_OBJS)
@@ -113,7 +116,7 @@ clean:
 	rm -f vprintkv2_test vprintkv2_test.o vprintkv2_test.out.txt ../utils/vprintkv2.o
 	rm -f exec_log_slice_test exec_log_slice_test.o ../utils/exec_log_slice.o
 	rm -f ring_v2_test ring_v2_test.o ring_v2_test.out.txt ../utils/kcirclebufflogMgr_v2.o
-	rm -f kshell_v2_framework_test kshell_v2_framework_test.o ../utils/kshell_v2.o
+	rm -f kshell_v2_framework_test kshell_v2_framework_test.o ../kshell_v2/kshell_v2.o
 	rm -f init_printk_test init_printk_test.o init_printk_test.out.txt init_printk_ring.bin ../init/util/printk.o
 	rm -f ring_bind_test ring_bind_test.o ../init/util/ring_log.o
 	rm -f initramfs_parser_test initramfs_parser_test.o ../init/initramfs_lookup.o

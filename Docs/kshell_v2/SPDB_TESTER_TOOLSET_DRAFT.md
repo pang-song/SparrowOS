@@ -543,7 +543,7 @@ spdb-run [options] --raw <kshell_cmd> <kshell_args...> EOL [options]
 
 **argv 拼接规则**：默认把 `--` 之后的参数用**单个空格**连接
 （`spdb-run meminfo` → 发送 `meminfo`）。kshell 的分词只认**空格和 Tab**
-（`src/utils/kshell_v2.cpp`），**没有引号/转义**，所以参数里不能含空格。
+（`src/kshell_v2/kshell_v2.cpp`），**没有引号/转义**，所以参数里不能含空格。
 需要含空格的内容只能由命令自己定义编码方式——这条写进 `--help`，
 不要假装支持 shell 引号。
 

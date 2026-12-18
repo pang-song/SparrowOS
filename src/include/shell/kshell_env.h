@@ -16,7 +16,7 @@
  *       too_many_for_spawn，不在这里裁剪表容量。
  *
  * 本头前半是宿主可测的纯逻辑（不依赖内核头/标准库）；后半声明会话全局
- * 实例的加载/快照入口，实现位于 src/utils/kshell_env_commands.cpp。
+ * 实例的加载/快照入口，实现位于 src/kshell_v2/kshell_env_commands.cpp。
  *
  * 单会话线程前提：kshell_v2 只在 kshell_engine 单线程里跑命令，本表
  * 所有操作都发生在该线程上下文，故不加锁；快照返回的指针借用自表内
@@ -229,7 +229,7 @@ inline op_result snapshot_envp(const env_table& t, envp_snapshot* out)
     return op_result::ok;
 }
 
-/* ── 会话全局实例入口（实现在 src/utils/kshell_env_commands.cpp）── */
+/* ── 会话全局实例入口（实现在 src/kshell_v2/kshell_env_commands.cpp）── */
 
 /* 只读借用当前会话表（单线程；不持锁）。 */
 const env_table& kshell_session_env_table();

@@ -9,7 +9,7 @@
 > - SpDB 接收：生产单槽 `spdb_rx_slot`（§5，待落地）；D1/D2 深槽环
 >   `src/include/net/spdb/spdb_rx.h`（临时，S5 删除）
 > - 前端接口 `src/include/shell/kshell_v2.h`（`kshell_v2_frontend`）
-> - 选择链 `src/utils/kshell_v2_frontends.cpp`
+> - 选择链 `src/kshell_v2/kshell_v2_frontends.cpp`
 > - sink 化与落地记录 `Docs/r8169/rx_sink_draft.md`
 > - RX 实验判据 `Docs/r8169/rx_d2_draft.md`
 > - **tester 侧工具集** `Docs/kshell_v2/SPDB_TESTER_TOOLSET_DRAFT.md`

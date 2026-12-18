@@ -148,7 +148,7 @@ INFO    57    2026-12-02T19:03:21.123456    meminfo: free=...
 - 正文里的 `\` `\n` `\t` `\r` `\0` 会转义，保证一条记录一行。
 - 摘要 / 缺口走 stderr：
   `spdb-run: run_seq=7 status=ok records=120/120 frames=5/5 elapsed=12ms`
-- kshell **只按空格 / Tab 分词，没有引号 / 转义**（`src/utils/kshell_v2.cpp`）。
+- kshell **只按空格 / Tab 分词，没有引号 / 转义**（`src/kshell_v2/kshell_v2.cpp`）。
   参数里不能含空格；需要含空格只能由命令自己定义编码。
 - 危险命令：默认 `--confirm=ask`，tty 上要求**重敲命令名**（sudo 式）；
   非 tty 且没有 `--confirm=yes` 时视为拒绝（退出 1）。

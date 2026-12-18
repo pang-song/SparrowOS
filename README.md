@@ -87,7 +87,7 @@ out/human/
 
 ### 2.6 交互 Shell、网络与 CI 控制面
 
-- `kshell_v2`（`src/utils/kshell_v2*.cpp`）：核心与会话前端解耦
+- `kshell_v2`（`src/kshell_v2/`）：核心与会话前端解耦
   - **SCREEN**：GOP 屏幕 + 键盘（人类交互）
   - **SPDB_NET**：以太网 kshell 流（e1000e/r8169，真机与 QEMU 同源）
   - **SCRIPT**：initramfs 顺序脚本前端

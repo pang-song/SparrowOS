@@ -140,7 +140,7 @@ meminfo [-v]
 | `meminfo` | `src/memory/mem_kshell_commands.cpp` |
 | 堆快照 | `src/include/memory/kpoolmemmgr.h`、`src/memory/kpoolmemmgr.cpp` |
 | 页表页计数 | `src/include/memory/pgtable_page.h`、`src/memory/out_surfaces.cpp` |
-| 注册/帮助 | `src/utils/kshell_v2.cpp`、`src/utils/kshell_v2_help_texts.cpp` |
+| 注册/帮助 | `src/kshell_v2/kshell_v2.cpp`、`src/kshell_v2/kshell_v2_help_texts.cpp` |
 
 ---
 

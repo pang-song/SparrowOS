@@ -25,7 +25,7 @@ Tools/incidence/reclass.py old.tsv new.tsv
 ## 三条不许动的判据红线
 
 1. **到 kshell = 串口出现硬编码 `##KSH_READY##`**；`kshell>` 提示符只画 GOP 屏幕、
-   **不入串口**（`src/utils/kshell_v2.cpp` / `kshell_v2_screen.cpp`）。
+   **不入串口**（`src/kshell_v2/kshell_v2.cpp` / `kshell_v2_screen.cpp`）。
 2. **不信工具的 `RESULT=`**：`kvm-run.sh` 的 KSHELL 判据是 `grep 'kshell>'`、默认
    `--stop-on` 也没有 `##KSH_READY##` ⇒ 绿轮会被白等成 `HANG`。run_camp.sh 已显式传
    stop-on，最终分类一律以 `classify.py` 为准。

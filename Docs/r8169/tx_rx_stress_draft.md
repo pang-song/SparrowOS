@@ -250,7 +250,7 @@ r8169 rx window <ms> [--expect <n>]
 ## 5. LpVice 实体机：顺序 kshell 执行引擎
 
 实体机无人值守测试不再手敲命令，统一走 initramfs 里的顺序脚本
-（`kshell.script.path`），由 `src/utils/kshell_v2_script.cpp` 前端执行。
+（`kshell.script.path`），由 `src/kshell_v2/kshell_v2_script.cpp` 前端执行。
 
 ### 5.1 已有机制
 

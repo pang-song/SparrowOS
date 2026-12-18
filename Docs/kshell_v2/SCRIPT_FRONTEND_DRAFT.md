@@ -5,12 +5,12 @@
 > 2026-11-25 初稿；同日落地第 1–4 跳（KVM/TCG 各跑通一轮，见 §10）。
 > 已拍板的决定标 ✅，实现提议标 ▲，未落地/待拍板标 ❓。
 >
-> 代码：`src/include/shell/kshell_v2_script.h` / `src/utils/kshell_v2_script.cpp`；
+> 代码：`src/include/shell/kshell_v2_script.h` / `src/kshell_v2/kshell_v2_script.cpp`；
 > 跑测入口 `Tools/kshell-ci/run-script.sh`；示例脚本 `scripts/kshell/smoke.txt`。
 >
 > 关联：`MAGIC_BP_FRONTEND.md`（交互式 CI）、`SCREEN_FRONTEND_SPEC.md`（键鼠+屏幕）、
 > `Docs/kshell_v2/README.md`（框架总述）。
-> 代码落点（提议）：`src/include/shell/kshell_v2_script.h` / `src/utils/kshell_v2_script.cpp`。
+> 代码落点（提议）：`src/include/shell/kshell_v2_script.h` / `src/kshell_v2/kshell_v2_script.cpp`。
 
 ---
 

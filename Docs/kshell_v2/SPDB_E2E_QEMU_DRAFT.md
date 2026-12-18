@@ -26,7 +26,7 @@
 
 | 队 | 独占路径 | 明确不许碰 |
 |---|---|---|
-| SUT | `src/include/boot/boot_cfg.h`、`src/utils/boot_cfg_core.cpp`、`src/net/**`、`src/utils/kshell_v2_frontends.cpp`、`src/include/shell/kshell_v2_frontends.h`、`src/arch/x86_64/core_hardwares/e1000e/e1000e_kshell_online.cpp` 的一处只读守卫 | `Tools/**`、`Docs/kshell_v2/SPDB_*DRAFT.md` |
+| SUT | `src/include/boot/boot_cfg.h`、`src/utils/boot_cfg_core.cpp`、`src/net/**`、`src/kshell_v2/kshell_v2_frontends.cpp`、`src/include/shell/kshell_v2_frontends.h`、`src/arch/x86_64/core_hardwares/e1000e/e1000e_kshell_online.cpp` 的一处只读守卫 | `Tools/**`、`Docs/kshell_v2/SPDB_*DRAFT.md` |
 | tester | `Tools/spdb/**`（全新目录） | `src/**`、`Docs/**` |
 
 - 工作区有**他人未提交改动**：`Docs/SparrowOS_user_call/spawn_thread_process_draft.md`、

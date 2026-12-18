@@ -58,8 +58,8 @@
 
 ### 2.1 判据锚点：`##KSH_READY##`，不是 `kshell>`
 
-`kshell>` 提示符只画 GOP 屏幕（`src/utils/kshell_v2_screen.cpp`），**不入串口**；
-到达 kshell 的唯一串口锚点是 `src/utils/kshell_v2.cpp` 硬编码直写 COM1 的
+`kshell>` 提示符只画 GOP 屏幕（`src/kshell_v2/kshell_v2_screen.cpp`），**不入串口**；
+到达 kshell 的唯一串口锚点是 `src/kshell_v2/kshell_v2.cpp` 硬编码直写 COM1 的
 `##KSH_READY##`（commit `0465950`）。战役里 **GREEN = 串口出现该标记**，KVM 侧还用
 容撕裂匹配（KVM 运行时串口是 UDP 式、多核交错，标记中间可能夹杂其它核的字符）——
 最终判定一律以**精确子串**回验（100/100 精确命中，见 §2.4）。

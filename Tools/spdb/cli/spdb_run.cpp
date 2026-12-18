@@ -5,7 +5,7 @@
  * stderr 只放客户端/daemon 的诊断与摘要（§6.3）。退出码按 §6.4。
  *
  * argv 拼接：默认把命令参数用**单个空格**连接。kshell 的分词只认空格和
- * Tab（`src/utils/kshell_v2.cpp::parse_line`），**没有引号/转义**——参数里
+ * Tab（`src/kshell_v2/kshell_v2.cpp::parse_line`），**没有引号/转义**——参数里
  * 不能含空格；需要含空格的内容只能由命令自己定义编码方式。这里不假装
  * 支持 shell 引号。
  *

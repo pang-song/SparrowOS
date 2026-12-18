@@ -608,7 +608,7 @@ GCC 本来能抓这类错误（`-Wclass-memaccess`），但它只在**类型可�
   `vm_resources/A.qcow2`、不改 `var/boot.cfg`、不改 `configs/*.cfg/json`。
 
 **「到运行时」的判据锚点**（踩过一次，写死在这里）：`kshell>` 提示符只画到
-GOP 屏幕（`src/utils/kshell_v2_screen.cpp`），**永不入串口**。所以：
+GOP 屏幕（`src/kshell_v2/kshell_v2_screen.cpp`），**永不入串口**。所以：
 
 - `--stop-on 'kshell>'` 等不到东西，只会白等满 `--timeout`（默认 90 s），
   然后因为分类用的是串口里的 `##KSH_READY##` 而仍然打印 `RESULT=KSHELL`

@@ -105,7 +105,7 @@ A4 总验收（PM 独立复跑）：
    - 计划 §5 把 B4“释放原始 initramfs 内存”排在 B5“运行期消费者迁 VFS”之前；
    - 当前 HEAD 仍有 4 处运行期消费者直接持有 `asset_names::initramfs` + `initramfs_lookup`：
      - `src/user/elf_image.cpp:211,228`
-     - `src/utils/kshell_v2_script.cpp:758,772`
+     - `src/kshell_v2/kshell_v2_script.cpp:758,772`
      - `src/net/netdev_bringup.cpp:123,140`
      - `src/arch/x86_64/core_hardwares/r8169/r8169_kshell_commands.cpp:201,225`
    - 若按文档顺序先释放，这些路径在 kshell/uexec/网卡固件访问时将成为悬垂读。**必须在释放前完成 B5 迁移或显式将释放闸门延后到 B5 之后**，并在 B4 验收里加“运行期 grep + 实跑脚本/测试/固件命令”证据。

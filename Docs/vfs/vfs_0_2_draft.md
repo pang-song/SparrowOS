@@ -523,7 +523,7 @@ kswapd_shrink(nr):
    返回 `ENOENT`；其余路径（`/tests/*`、`/scripts/*`、`/firmware/*`、`/kernel.elf`、
    `/panic.elf`、`/raw_hampper_reasearch.cfg` 等）溶解后可见。
 7. **运行期 grep 判绿范围**：
-   - 运行期消费者（`src/user/{elf_image,uexec}.cpp`、`src/utils/kshell_v2_script.cpp`、
+   - 运行期消费者（`src/user/{elf_image,uexec}.cpp`、`src/kshell_v2/kshell_v2_script.cpp`、
      `src/net/netdev_bringup.cpp`、`src/arch/x86_64/core_hardwares/r8169/r8169_kshell_commands.cpp`）
      无 `initramfs_lookup` / `asset_names::initramfs` 引用；
    - 全仓 `initramfs_lookup` 仅剩解析器本体、init boot 期四处（`phase_3a` /

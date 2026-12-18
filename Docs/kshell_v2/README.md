@@ -14,7 +14,7 @@
 
 ## 2. 形态：纯静态类
 
-`src/include/util/kshell_v2.h` / `src/utils/kshell_v2.cpp`。无实例。
+`src/include/util/kshell_v2.h` / `src/kshell_v2/kshell_v2.cpp`。无实例。
 
 对外接口：
 ```cpp
@@ -116,6 +116,6 @@ struct kshell_v2_frontend {
 ## 9. 待办
 
 - 旧 kshell 完全退场；i8042/pcie/nvme/firmware 重挂；SCREEN / SPDB_NET 前端。
-- `kshell_v2::stats()` 曾缺定义（已补：`src/utils/kshell_v2.cpp`）。
+- `kshell_v2::stats()` 曾缺定义（已补：`src/kshell_v2/kshell_v2.cpp`）。
 
 相关：魔法断点 CI 前端见 `MAGIC_BP_FRONTEND.md`；**SCREEN 前端（执行层）**见 `SHELLSCREEN.md`（draft，含已决策/待决策）；CI 工具链与用法见 `../CICD/kshell_magic_port.md`。

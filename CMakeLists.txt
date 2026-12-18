@@ -178,16 +178,16 @@ add_executable(kernel.elf
     src/utils/fullmemdump.cpp     # 三世界共用执行体：kernel.elf 侧由 rfs_trimmed dump 调用
     src/utils/debug_tmp_ring_buff.cpp
     src/utils/exec_log_slice.cpp
-    src/utils/kshell_v2.cpp
-    src/utils/kshell_env_commands.cpp
+    src/kshell_v2/kshell_v2.cpp
+    src/kshell_v2/kshell_env_commands.cpp
     src/utils/kshell_cwd.cpp
     src/utils/kshell_fs_commands.cpp
     src/utils/kshell_proc_commands.cpp
-    src/utils/kshell_v2_help_texts.cpp
-    src/utils/kshell_v2_ci.cpp
-    src/utils/kshell_v2_frontends.cpp
-    src/utils/kshell_v2_screen.cpp
-    src/utils/kshell_v2_script.cpp
+    src/kshell_v2/kshell_v2_help_texts.cpp
+    src/kshell_v2/kshell_v2_ci.cpp
+    src/kshell_v2/kshell_v2_frontends.cpp
+    src/kshell_v2/kshell_v2_screen.cpp
+    src/kshell_v2/kshell_v2_script.cpp
     src/utils/unifont_embed.cpp
     src/utils/shell_screen.cpp
     src/utils/debug_cap.cpp
