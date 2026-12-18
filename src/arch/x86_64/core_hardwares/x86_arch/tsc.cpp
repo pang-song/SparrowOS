@@ -130,12 +130,8 @@ void tsc_regist()
     time_complex *complex = new time_complex;
     gs_u64_write(TIME_COMPLEX_GS_INDEX, (uint64_t)complex);
     complex->lapic_fs_per_cycle = 0;
-    cpuid_tmp cpuid0(0x40000000, 0);
-    init_printk("eax 0x%lx", (unsigned long)cpuid0.eax);
-    init_printk("ebx 0x%lx", (unsigned long)cpuid0.ebx);
-    init_printk("ecx 0x%lx", (unsigned long)cpuid0.ecx);
-    init_printk("edx 0x%lx", (unsigned long)cpuid0.edx);
-    init_printk("  g_env:              %lx", (unsigned long)g_env);
+    // 不再打印 KVM 探测用的 CPUID(0x40000000) 调试四元组与 g_env 预探针行：
+    // 前者与 init 的 bsp 身份重复，后者在下面的 registration 汇总里已有一份。
     // ── TCG: TSC 不靠谱，直接退出 ──
     if (g_env == ENV_TCG) {
         is_tsc_reliable       = false;
