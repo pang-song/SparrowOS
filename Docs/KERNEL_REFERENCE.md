@@ -13,9 +13,9 @@
 kernel/
 ├── CMakeLists.txt              顶层：项目配置 + 模块分发 + kernel.elf（init/panic 见各自子档）
 ├── toolchain.cmake             编译器/汇编器/链接参数
-├── kld.ld                      kernel.elf 链接脚本（活跃）
-├── init_v4.ld                  init.elf 的唯一权威链接脚本（v4 布局）
+
 └── src/
+    ├── kld.ld                  kernel.elf 链接脚本（活跃）
     ├── arch/x86_64/
     │   ├── boot/               启动入口（kinit、kernel_entry.asm、mem_init）
     │   ├── core_hardwares/     硬件驱动（NVMe、PCIe、i8042、x86_arch 子目录）
@@ -24,7 +24,7 @@ kernel/
     │   └── panic.cpp
     ├── firmware/               ACPI、UEFI RT 服务
     ├── include/                全局头文件根（详见 §二）
-    ├── init/                   init.elf 源码
+    ├── init/                   init.elf 源码（含 init_v4.ld 链接脚本）
     │   ├── core_hardwares/
     │   ├── Interrupts/
     │   └── util/

@@ -137,8 +137,8 @@ kernel。GPR-only 保护的两件事（FPU 状态要保存、内核态不许碰 
 
 | 镜像 | 入口点 | 链接脚本 | 职责 |
 |------|--------|----------|------|
-| `init.elf` | `_init_entry` | `init_v4.ld` | UEFI boot → 探硬件、建页表、加载 kernel.elf |
-| `kernel.elf` | `_kernel_Init` | `kld.ld` | 运行时内核：调度器、驱动、内存管理 |
+| `init.elf` | `_init_entry` | `src/init/init_v4.ld` | UEFI boot → 探硬件、建页表、加载 kernel.elf |
+| `kernel.elf` | `_kernel_Init` | `src/kld.ld` | 运行时内核：调度器、驱动、内存管理 |
 
 两者独立编译、独立链接；kernel.elf 基址由 `PAGE_LEVEL_4 = 0xFFFF800000000000` 映射到高半区。
 
@@ -147,7 +147,7 @@ kernel。GPR-only 保护的两件事（FPU 状态要保存、内核态不许碰 
 - `-nostdlib -static -lgcc`
 - `-Wl,--build-id=sha1`（内核）
 - `--wrap=__stack_chk_fail`（劫持到 panic）
-- `kernel.elf` / `init.elf` 只认仓库根的 `kld.ld` / `init_v4.ld`；其它前代链接脚本已从 git 删除
+- `kernel.elf` / `init.elf` 只认 `src/kld.ld` / `src/init/init_v4.ld`；其它前代链接脚本已从 git 删除
 
 ### 1.6 构建入口与并发禁令
 
@@ -382,7 +382,7 @@ GCC 本来能抓这类错误（`-Wclass-memaccess`），但它只在**类型可�
 
 | 陷阱 | 处理 |
 |------|------|
-| 旧链接脚本 `init.ld` / `linker_for_kernel.ld` / `pid_module.ld` 已删除 | `kernel.elf` 只认 `kld.ld`，`init.elf` 只认 `init_v4.ld`；改链接行为只动这两份 |
+| 旧链接脚本 `init.ld` / `linker_for_kernel.ld` / `pid_module.ld` 已删除 | `kernel.elf` 只认 `src/kld.ld`，`init.elf` 只认 `src/init/init_v4.ld`；改链接行为只动这两份 |
 | `src/include/init/` 与 `src/include/arch/x86_64/init/` 边界模糊 | 放之前先看同层既有头文件，别重复造 |
 | 部分内核模块直接 `#include <efi.h>` | 属欠债，**不扩散**；新代码不引入 EFI 依赖 |
 | `PRINT_OUT` 宏只在部分模块定义 | 新模块默认不加，需要输出时问设计方 |

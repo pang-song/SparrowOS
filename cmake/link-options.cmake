@@ -19,15 +19,11 @@ set(COMMON_ELF_LINK_OPTS
 set(KERNEL_LINK_OPTS
     ${COMMON_ELF_LINK_OPTS}
     -Wl,--build-id=sha1
-    -T${CMAKE_SOURCE_DIR}/kld.ld
+    -T${CMAKE_SOURCE_DIR}/src/kld.ld
 )
 
-# init.elf 用 v4 布局（5 PT_LOAD、基址 32T、guard 洞不在任何 PT_LOAD 内）。
-# init.elf 只认 init_v4.ld；旧 init.ld 已删除。
-set(INIT_LINK_OPTS
-    ${COMMON_ELF_LINK_OPTS}
-    -T${CMAKE_SOURCE_DIR}/init_v4.ld
-)
+# init.elf 的链接脚本由 src/init/CMakeLists.txt 自行管辖
+# （init.elf 只认 src/init/init_v4.ld；旧 init.ld 已删除）。
 
 # panic.elf：固定地址（64TB）非 PIE，五段 + 显式 guard 洞。
 set(PANIC_LINK_OPTS
@@ -38,5 +34,4 @@ set(PANIC_LINK_OPTS
 # Debug 附加链接标志
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     list(APPEND KERNEL_LINK_OPTS -g)
-    list(APPEND INIT_LINK_OPTS   -g)
 endif()
