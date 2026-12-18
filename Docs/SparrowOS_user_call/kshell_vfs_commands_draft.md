@@ -11,7 +11,8 @@
 > 2026-12-18 追加（设计方需求，覆盖原「不做 `ls` 选项矩阵」口径）：`ls` 支持短选项
 > `-a`（含隐藏项/`.`/`..`）、`-l`（权限/uid/gid/大小/mtime/软链接目标）、`-h`
 > （与 `-l` 合用的 K/M/G/T/P/E 可读大小），并按条目类型以 SGR 着色（SCREEN 解释、
-> 0xE9 镜像保留原始序列）。
+> 0xE9 镜像保留原始序列）。同轮追加：SCREEN 前端非首词 Tab 按会话 cwd/路径前缀
+> 补全 dentry，唯一候选首次 Tab 补全，多候选第二次 Tab 列候选并按类型着色。
 >
 > 关联：
 > - `Docs/SparrowOS_user_call/kshell_archipelago_multiproc_draft.md`（§5 末尾已登记「群岛完成后再做 VFS 经典命令」；本稿是那一跳的细化）

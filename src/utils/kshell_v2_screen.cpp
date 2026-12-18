@@ -18,7 +18,17 @@
 //   §8 emit  ：整片倾倒，<seq> <ts_us> <LVL> 前缀 + 级别配色，直接滚。
 // ════════════════════════════════════════════════════════════════
 #include "shell/kshell_v2_screen.h"
+#include "shell/kshell_cwd.h"                              // 会话 cwd（路径 Tab 补全）
 #include "arch/x86_64/port_io.h"                           // outb（§2.2 0xE9 镜像）
+
+#include "abi/usercall_abi.h"                              // DT_* / S_IF* / dirent64
+#include "vfs/file.h"                                     // vfs_file_put
+#include "vfs/kshell_view.h"                               // vfs_kshell_view_borrow
+#include "vfs/namei.h"                                     // vfs_path_walk
+#include "vfs/open.h"                                      // vfs_open / vfs_stat
+#include "vfs/path.h"                                      // VFS_PATH_MAX / path_t / path_put
+#include "vfs/readdir.h"                                   // vfs_getdents
+#include "vfs/view.h"                                      // vfs_view_t
 
 #include "shell/shell_screen.h"                            // ShellScreen（四层之三）
 #include "log/exec_log_slice.h"                            // exec_log_slice / exec_log_record
@@ -601,6 +611,402 @@ void print_completion_list(screen_ctx* c, const char* buf,
     if (c->edit_cap < 1) c->edit_cap = 0;
 }
 
+// ── §6.2.1 路径参数 Tab 补全（非首词，按会话 cwd / 路径前缀列 dentry）──
+// 候选名字缓冲覆盖后端最大名字（tmpfs 255 / RavenFS 552）+ NUL。
+constexpr int PATH_CAND_CAP = 600;
+
+struct path_complete_probe
+{
+    const char* base_prefix;
+    int         base_plen;
+    int         count;
+    char        first[PATH_CAND_CAP];
+    int         first_len;
+    char        lcp[PATH_CAND_CAP];
+    int         lcp_len;
+};
+
+bool path_name_match(const char* name, int nlen, const char* prefix, int plen)
+{
+    if (nlen <= 0 || nlen >= PATH_CAND_CAP) return false;
+    if (nlen == 1 && name[0] == '.') return false;
+    if (nlen == 2 && name[0] == '.' && name[1] == '.') return false;
+    if (nlen < plen) return false;
+    for (int i = 0; i < plen; ++i)
+        if (name[i] != prefix[i]) return false;
+    if (name[0] == '.' && (plen == 0 || prefix[0] != '.')) return false;
+    return true;
+}
+
+uint32_t path_mode_from_dtype(uint8_t dt)
+{
+    switch (dt)
+    {
+        case DT_DIR: return S_IFDIR;
+        case DT_LNK: return S_IFLNK;
+        case DT_FIFO: return S_IFIFO;
+        case DT_SOCK: return S_IFSOCK;
+        case DT_CHR: return S_IFCHR;
+        case DT_BLK: return S_IFBLK;
+        default: return S_IFREG;
+    }
+}
+
+uint32_t path_color_for_mode(uint32_t mode)
+{
+    const uint32_t type = mode & S_IFMT;
+    if (type == S_IFDIR) return 0xFF90B0FF;                       // 亮蓝
+    if (type == S_IFLNK) return 0xFF90E8E8;                       // 亮青
+    if (type == S_IFIFO) return 0xFFFFD040;                       // 黄
+    if (type == S_IFSOCK) return 0xFFF090F0;                      // 品红
+    if (type == S_IFCHR || type == S_IFBLK) return 0xFFFFFF70;    // 亮黄
+    if (type == S_IFREG && (mode & 0111u) != 0) return 0xFF90F090; // 亮绿
+    return 0xFFD0D0D0;                                            // 普通文件：浅灰
+}
+
+using path_entry_visitor = void (*)(void* ud, const char* name, int nlen, uint8_t dtype);
+
+bool path_scan_entries(file_t* f, void* ud, path_entry_visitor visit)
+{
+    const int chunk = 4096;
+    char* scratch = new char[static_cast<size_t>(chunk) * 2u];
+    if (scratch == nullptr) return false;
+    char* const dbuf = scratch;
+    char* const name = scratch + chunk;
+    const uint32_t hdr = static_cast<uint32_t>(
+        SPARROW_ABI_OFFSETOF(sparrow_linux_dirent64, d_name));
+
+    bool ok = true;
+    for (;;)
+    {
+        const int n = vfs_getdents(f, dbuf, chunk);
+        if (n < 0) { ok = false; break; }
+        if (n == 0) break;
+        int off = 0;
+        while (off + static_cast<int>(hdr) <= n)
+        {
+            const sparrow_linux_dirent64* de =
+                reinterpret_cast<const sparrow_linux_dirent64*>(dbuf + off);
+            const uint16_t reclen = de->d_reclen;
+            if (reclen == 0 || off + static_cast<int>(reclen) > n) break;
+            const uint32_t maxlen = static_cast<uint32_t>(reclen) - hdr;
+            int nlen = 0;
+            while (static_cast<uint32_t>(nlen) < maxlen && de->d_name[nlen] != '\0')
+                ++nlen;
+            if (nlen > 0 && nlen < chunk) {
+                for (int i = 0; i < nlen; ++i) name[i] = de->d_name[i];
+                name[nlen] = '\0';
+                visit(ud, name, nlen, de->d_type);
+            }
+            off += static_cast<int>(reclen);
+        }
+    }
+    delete[] scratch;
+    return ok;
+}
+
+bool path_open_dir(vfs_view_t* view, const path_t* base, const char* dir_path,
+                   path_t* dirpath, file_t** out_f)
+{
+    file_t* f = nullptr;
+    const int rc = vfs_open(view, base, dir_path, O_RDONLY | O_DIRECTORY, 0, &f);
+    if (rc != 0) return false;
+    const int wrc = vfs_path_walk(view, base, dir_path, 0, dirpath);
+    if (wrc != 0) { vfs_file_put(f); return false; }
+    *out_f = f;
+    return true;
+}
+
+void path_probe_visit(void* ud, const char* name, int nlen, uint8_t)
+{
+    path_complete_probe* p = static_cast<path_complete_probe*>(ud);
+    if (!path_name_match(name, nlen, p->base_prefix, p->base_plen)) return;
+    if (p->count == 0)
+    {
+        for (int i = 0; i <= nlen; ++i) { p->first[i] = name[i]; p->lcp[i] = name[i]; }
+        p->first_len = nlen;
+        p->lcp_len   = nlen;
+    }
+    else
+    {
+        int k = 0;
+        while (k < p->lcp_len && k < nlen && p->lcp[k] == name[k]) ++k;
+        p->lcp_len = k;
+        p->lcp[k]  = '\0';
+    }
+    ++p->count;
+}
+
+struct path_list_ctx
+{
+    shell_screen_t* S;
+    Vec2i           pos;
+    vfs_view_t*     view;
+    path_t*         dirpath;
+    const char*     base_prefix;
+    int             base_plen;
+    int             printed;
+};
+
+void path_list_visit(void* ud, const char* name, int nlen, uint8_t dtype)
+{
+    path_list_ctx* l = static_cast<path_list_ctx*>(ud);
+    if (!path_name_match(name, nlen, l->base_prefix, l->base_plen)) return;
+    sparrow_stat st{};
+    const uint32_t mode =
+        (vfs_stat(l->view, l->dirpath, name, AT_SYMLINK_NOFOLLOW, &st) == 0)
+            ? st.st_mode : path_mode_from_dtype(dtype);
+    if (l->printed > 0)
+        l->pos = l->S->print(l->pos, "  ", 2,
+                             screen_fe_cfg::FG, screen_fe_cfg::BG, true);
+    l->pos = l->S->print(l->pos, name, static_cast<size_t>(nlen),
+                         path_color_for_mode(mode), screen_fe_cfg::BG, true);
+    ++l->printed;
+}
+
+void print_path_completion_list(screen_ctx* c, const char* buf,
+                                const char* dir_path, const char* base_prefix,
+                                int base_plen)
+{
+    shell_screen_t& S = *c->screen;
+    S.clear_to_eol(c->edit_start, screen_fe_cfg::BG);
+    if (c->len > 0)
+        S.print(c->edit_start, buf, static_cast<size_t>(c->len),
+                screen_fe_cfg::FG, screen_fe_cfg::BG, false);
+
+    Vec2i p = Vec2i{0, c->edit_start.y + 1};
+    vfs_view_t* view = vfs_kshell_view_borrow();
+    const path_t* cwd = kshell_cwd::borrow();
+    if (view != nullptr && view->root != nullptr && cwd != nullptr)
+    {
+        path_t dirpath{nullptr, nullptr};
+        file_t* f = nullptr;
+        if (path_open_dir(view, cwd, dir_path, &dirpath, &f))
+        {
+            path_list_ctx l = {};
+            l.S           = &S;
+            l.pos         = p;
+            l.view        = view;
+            l.dirpath     = &dirpath;
+            l.base_prefix = base_prefix;
+            l.base_plen   = base_plen;
+            l.printed     = 0;
+            path_scan_entries(f, &l, path_list_visit);
+            p = l.pos;
+            vfs_file_put(f);
+            path_put(dirpath);
+        }
+    }
+
+    p = S.print(p, "\n", 1, screen_fe_cfg::FG, screen_fe_cfg::BG, true);
+    p = S.print(p, screen_fe_cfg::PROMPT,
+                sizeof(screen_fe_cfg::PROMPT) - 1,
+                screen_fe_cfg::FG, screen_fe_cfg::BG, true);
+    c->edit_start = p;
+    c->body       = p;
+    c->edit_cap   = (int)S.get_cell_width() - c->edit_start.x - 1;
+    if (c->edit_cap < 1) c->edit_cap = 0;
+}
+
+void complete_path(screen_ctx* c, char* buf, size_t cap,
+                   int tok_start, int tok_end)
+{
+    const int plen = c->cur - tok_start;
+    int slash = -1;
+    for (int i = 0; i < plen; ++i)
+        if (buf[tok_start + i] == '/') slash = i;
+    const int dir_len  = slash + 1;
+    const int base_plen = plen - dir_len;
+
+    vfs_view_t* view = vfs_kshell_view_borrow();
+    const path_t* cwd = kshell_cwd::borrow();
+    if (view == nullptr || view->root == nullptr || cwd == nullptr)
+    {
+        c->tab_armed = false;
+        return;
+    }
+
+    char* dir_path = new char[VFS_PATH_MAX];
+    if (dir_path == nullptr) { c->tab_armed = false; return; }
+    if (dir_len == 0)
+    {
+        dir_path[0] = '.';
+        dir_path[1] = '\0';
+    }
+    else
+    {
+        if (dir_len >= static_cast<int>(VFS_PATH_MAX))
+        {
+            delete[] dir_path;
+            c->tab_armed = false;
+            return;
+        }
+        __builtin_memcpy(dir_path, buf + tok_start, static_cast<size_t>(dir_len));
+        dir_path[dir_len] = '\0';
+    }
+
+    path_t dirpath{nullptr, nullptr};
+    file_t* f = nullptr;
+    if (!path_open_dir(view, cwd, dir_path, &dirpath, &f))
+    {
+        delete[] dir_path;
+        c->tab_armed = false;
+        return;
+    }
+
+    path_complete_probe p = {};
+    p.base_prefix = buf + tok_start + dir_len;
+    p.base_plen   = base_plen;
+    const bool scanned = path_scan_entries(f, &p, path_probe_visit);
+    vfs_file_put(f);
+    if (!scanned)
+    {
+        path_put(dirpath);
+        delete[] dir_path;
+        c->tab_armed = false;
+        return;
+    }
+
+    const bool list_now = c->tab_armed &&
+                          c->tab_len == c->len && c->tab_cur == c->cur;
+    if (list_now && p.count > 1)
+    {
+        print_path_completion_list(c, buf, dir_path, p.base_prefix, p.base_plen);
+        path_put(dirpath);
+        delete[] dir_path;
+        c->tab_armed = false;
+        return;
+    }
+    if (p.count == 0)
+    {
+        path_put(dirpath);
+        delete[] dir_path;
+        c->tab_armed = false;
+        return;
+    }
+
+    char* repl = new char[VFS_PATH_MAX];
+    if (repl == nullptr)
+    {
+        path_put(dirpath);
+        delete[] dir_path;
+        c->tab_armed = false;
+        return;
+    }
+    int rlen = 0;
+    char suffix = '\0';
+
+    if (p.count == 1)
+    {
+        bool is_dir = false;
+        sparrow_stat st{};
+        if (vfs_stat(view, &dirpath, p.first, AT_SYMLINK_NOFOLLOW, &st) == 0)
+        {
+            is_dir = SPARROW_S_ISDIR(st.st_mode);
+            if (SPARROW_S_ISLNK(st.st_mode) &&
+                vfs_stat(view, &dirpath, p.first, 0, &st) == 0 &&
+                SPARROW_S_ISDIR(st.st_mode))
+                is_dir = true;
+        }
+        if (dir_len + p.first_len >= static_cast<int>(VFS_PATH_MAX))
+        {
+            delete[] repl; path_put(dirpath); delete[] dir_path;
+            c->tab_armed = false;
+            return;
+        }
+        __builtin_memcpy(repl, buf + tok_start, static_cast<size_t>(dir_len));
+        __builtin_memcpy(repl + dir_len, p.first, static_cast<size_t>(p.first_len));
+        rlen = dir_len + p.first_len;
+        if (is_dir) suffix = '/';
+        else if (tok_end >= c->len) suffix = ' ';
+    }
+    else
+    {
+        if (p.lcp_len <= base_plen)
+        {
+            delete[] repl; path_put(dirpath); delete[] dir_path;
+            c->tab_armed = true;
+            c->tab_len   = c->len;
+            c->tab_cur   = c->cur;
+            return;
+        }
+        if (dir_len + p.lcp_len >= static_cast<int>(VFS_PATH_MAX))
+        {
+            delete[] repl; path_put(dirpath); delete[] dir_path;
+            c->tab_armed = false;
+            return;
+        }
+        __builtin_memcpy(repl, buf + tok_start, static_cast<size_t>(dir_len));
+        __builtin_memcpy(repl + dir_len, p.lcp, static_cast<size_t>(p.lcp_len));
+        rlen = dir_len + p.lcp_len;
+    }
+
+    const int tail_len    = c->len - tok_end;
+    const int new_tok_end = tok_start + rlen;
+    const int suffix_len  = (suffix != '\0') ? 1 : 0;
+    const int tail_dest   = new_tok_end + suffix_len;
+    const int new_len     = tail_dest + tail_len;
+    if (new_len > c->edit_cap || static_cast<size_t>(new_len) >= cap)
+    {
+        head_error("input rejected: line full (no wrap, no h-scroll)");
+        delete[] repl; path_put(dirpath); delete[] dir_path;
+        c->tab_armed = false;
+        return;
+    }
+
+    __builtin_memmove(buf + tail_dest, buf + tok_end, static_cast<size_t>(tail_len));
+    for (int i = 0; i < rlen; ++i) buf[tok_start + i] = repl[i];
+    if (suffix != '\0') buf[new_tok_end] = suffix;
+    c->len = new_len;
+    buf[c->len] = '\0';
+    c->cur = tail_dest;
+    if (p.count > 1)
+    {
+        c->tab_armed = true;
+        c->tab_len   = c->len;
+        c->tab_cur   = c->cur;
+    }
+    else
+    {
+        c->tab_armed = false;
+    }
+
+    delete[] repl;
+    path_put(dirpath);
+    delete[] dir_path;
+}
+
+bool locate_cursor_token(const char* buf, int len, int cur,
+                         int& tok_start, int& tok_end, int& token_idx)
+{
+    int i = 0;
+    int idx = 0;
+    while (i < len)
+    {
+        while (i < len && (buf[i] == ' ' || buf[i] == '\t')) ++i;
+        if (i >= len) break;
+        const int s = i;
+        while (i < len && buf[i] != ' ' && buf[i] != '\t') ++i;
+        const int e = i;
+        if (cur >= s && cur <= e)
+        {
+            tok_start = s;
+            tok_end   = e;
+            token_idx = idx;
+            return true;
+        }
+        if (cur < s) return false;
+        ++idx;
+    }
+    if (cur == len && (len == 0 || buf[len - 1] == ' ' || buf[len - 1] == '\t'))
+    {
+        tok_start = tok_end = cur;
+        token_idx = idx;
+        return true;
+    }
+    return false;
+}
+
 void complete_command(screen_ctx* c, char* buf, size_t cap)
 {
     if (c->len <= 0 || c->edit_cap <= 0)
@@ -609,15 +1015,20 @@ void complete_command(screen_ctx* c, char* buf, size_t cap)
         return;
     }
 
-    // 只补首词：定位首个非空白 token，光标必须落在该 token 内（含末端）
-    int tok_start = 0;
-    while (tok_start < c->len && (buf[tok_start] == ' ' || buf[tok_start] == '\t'))
-        ++tok_start;
+    // 定位光标所在 token：首词补命令名，其余词补会话 cwd/路径前缀的 dentry
+    int tok_start = 0, tok_end = 0, token_idx = 0;
+    if (!locate_cursor_token(buf, c->len, c->cur,
+                             tok_start, tok_end, token_idx))
+    {
+        c->tab_armed = false;
+        return;
+    }
+    if (token_idx > 0)
+    {
+        complete_path(c, buf, cap, tok_start, tok_end);
+        return;
+    }
     if (tok_start >= c->len) { c->tab_armed = false; return; }
-    int tok_end = tok_start;
-    while (tok_end < c->len && buf[tok_end] != ' ' && buf[tok_end] != '\t')
-        ++tok_end;
-    if (c->cur < tok_start || c->cur > tok_end) { c->tab_armed = false; return; }
     if (buf[tok_start] == '\t') { c->tab_armed = false; return; }
 
     const int plen = c->cur - tok_start;
