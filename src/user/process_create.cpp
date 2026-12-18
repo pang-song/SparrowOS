@@ -42,6 +42,7 @@
 #include "user/uproc.h"
 
 #include "vfs/view.h"                      // vfs_view_get（pkg->view 取引用）
+#include "vfs/path.h"                      // path_t / path_get（pkg->cwd 初始 cwd）
 #include "vfs/open.h"                      // vfs_open（fd 0/1/2 标准文件）
 #include "vfs/file.h"                      // file_t / vfs_file_put
 #include "vfs/fd_table.h"                  // vfs_fd_alloc
@@ -162,7 +163,7 @@ int install_stdio_fds(process* p, vfs_view_t* view)
  * view 借用：成功时进程取 1 个引用（收尸时 process_release_resources put）。 */
 process* create_process_objects(elf_image& img, const char* task_name,
                                 const char* path, uint32_t proc_flags,
-                                vfs_view_t* view)
+                                vfs_view_t* view, const path_t* cwd)
 {
     process* p = new process{};
     if (p == nullptr) {
@@ -176,9 +177,13 @@ process* create_process_objects(elf_image& img, const char* task_name,
     p->view = view;
     if (view != nullptr) vfs_view_get(view);
 
-    /* cwd 初始 = 进程 view 的根 `/`（D14）：持 mnt + dentry 各一个引用。
-     * view 没有根（自动挂载失败）时 cwd 保持空，VFS 调用按 -ENOENT 处理。 */
-    if (view != nullptr && view->root != nullptr) {
+    /* cwd 初始：调用方给了快照（cwd != nullptr，调用入口已校验属于本 view）
+     * 则拷贝并取引用；否则保持旧行为 = 进程 view 根 `/`（D14）。
+     * view 没有根（自动挂载失败）且未给 cwd 时 cwd 保持空，VFS 按 -ENOENT 处理。 */
+    if (cwd != nullptr) {
+        p->cwd = *cwd;
+        path_get(p->cwd);
+    } else if (view != nullptr && view->root != nullptr) {
         p->cwd.mnt    = view->root;
         p->cwd.dentry = view->root->mnt_root;
         path_get(p->cwd);
@@ -310,6 +315,17 @@ uint64_t creat_user_process_exec(const user_process_creating_package* pkg, KURD_
         return fail(uproc::fail(uproc::EINVAL, uproc::ev::LOOKUP));
     }
 
+    /* [launch] cwd 快照校验（K3）：非空必须属于 pkg->view，否则 -ENOENT 失败，
+     * 早于任何分配/装载以保证零残留。nullptr = 旧行为（view 根）。 */
+    if (pkg->cwd != nullptr) {
+        const path_t* cwd = pkg->cwd;
+        if (cwd->mnt == nullptr || cwd->dentry == nullptr ||
+            pkg->view == nullptr || cwd->mnt->mnt_view != pkg->view) {
+            pr_err("[uproc] cwd does not belong to process view\n");
+            return fail(uproc::fail(uproc::ENOENT, uproc::ev::PROCESS));
+        }
+    }
+
     /* affinity 掩码校验：与 creat_kthread 同口径，先于任何分配。 */
     if (pkg->affinity & ~scheduler_valid_cpu_mask()) {
         pr_err("[uproc] affinity mask 0x%llx out of range\n",
@@ -349,7 +365,7 @@ uint64_t creat_user_process_exec(const user_process_creating_package* pkg, KURD_
     }
 
     process* p = create_process_objects(img, task_name, pkg->path,
-                                        pkg->proc_flags, pkg->view);
+                                        pkg->proc_flags, pkg->view, pkg->cwd);
     if (p == nullptr) {
         /* create_process_objects 已把镜像释放（或转移后由 teardown 释放）。 */
         return fail(uproc::fail(uproc::ENOMEM, uproc::ev::PROCESS));

@@ -3,7 +3,7 @@
 /* ════════════════════════════════════════════════════════════════════════
  * user/uproc.h — user 模块内部共享的 KURD 构造器（draft，非契约）
  *
- * 只在 src/user/*.cpp 与 process 创建/装载相关代码里使用；不对外暴露。
+ * 只在 src/user/ 下的实现文件与 process 创建/装载相关代码里使用；不对外暴露。
  * 拓扑：module_code = USER_KERNEL_ABI，err_domain = USER；
  *       event = LOOKUP/IMAGE/ELF/PROCESS/VMA/STACK/LAUNCH；
  *       reason = errno（2/5/8/12/16/22）。

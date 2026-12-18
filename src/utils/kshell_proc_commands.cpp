@@ -29,6 +29,7 @@
 // ════════════════════════════════════════════════════════════════
 #include "shell/kshell_v2.h"
 #include "shell/kshell_env.h"
+#include "shell/kshell_cwd.h"
 
 #include <stdint.h>
 
@@ -55,11 +56,15 @@
 #include "user/proc_report.h"                  // 证据打印 / stdio dump
 #include "user/cmd_arg_util.h"                 // parse_hex_mask / token_equals
 #include "user/group_terminate.h"              // send_pending / TERMINATE_CODE
+#include "user/uproc.h"                        // uproc::errno_name
 
 #include "vfs/kshell_view.h"                   // kshell_view acquire / stdio ready
 #include "vfs/view.h"                          // vfs_view_t / vfs_view_put
 #include "vfs/mount.h"                         // vfsmount_t -> mnt_sb
 #include "vfs/superblock.h"                    // superblock_t -> s_dev
+#include "vfs/path.h"                          // path_t / VFS_PATH_MAX
+#include "vfs/namei.h"                         // vfs_path_walk
+#include "vfs/cwd.h"                           // vfs_path_to_string
 
 namespace {
 
@@ -101,16 +106,6 @@ KURD_t proc_fail(uint16_t reason, uint8_t ev)
 KURD_t proc_ok(uint8_t ev)
 {
     return proc_mk(result_code::SUCCESS, 0, ev, level_code::INFO);
-}
-
-/* token 复制到本地 NUL 缓冲；超 cap 返回 false。 */
-bool copy_token(const token_t& tk, char* dst, size_t cap)
-{
-    if (tk.str == nullptr || dst == nullptr || cap == 0) return false;
-    if (tk.len >= cap) return false;
-    for (size_t i = 0; i < tk.len; ++i) dst[i] = tk.str[i];
-    dst[tk.len] = '\0';
-    return true;
 }
 
 bool token_is(const token_t& tk, const char* lit)
@@ -176,7 +171,7 @@ KURD_t cmd_run(const line_t* line, exec_log_slice& out)
         return proc_fail(PROC_EINVAL, proc_ev::LOOKUP);
     }
 
-    char path[256];
+    const char* path = nullptr;
     bool have_path = false;
     const char* argv[INIT_STACK_MAX_ARGV];
     uint32_t argc = 0;
@@ -216,17 +211,18 @@ KURD_t cmd_run(const line_t* line, exec_log_slice& out)
         }
 
         if (!have_path) {
-            if (tk.len == 0 || tk.len > 255 || tk.str == nullptr ||
-                tk.str[0] != '/') {
+            /* 第 2 个参数是路径：允许绝对/相对（相对按会话 cwd 解析，K4）；
+             * token 长度 ≤ VFS_PATH_MAX-1。parse_line 已在原地把分隔符换成
+             * NUL，tk.str 可直接当 C 串借用（整个 handler 期间 raw_buffer 有效）。 */
+            if (tk.len == 0 || tk.len > VFS_PATH_MAX - 1 || tk.str == nullptr) {
                 out.print(klog::level::ERROR,
-                          "run: path must be absolute (/...) and length <= 255\n");
+                          "run: path must be non-empty and length <= %u\n",
+                          static_cast<unsigned>(VFS_PATH_MAX - 1));
                 return proc_fail(PROC_EINVAL, proc_ev::LOOKUP);
             }
-            if (!copy_token(tk, path, sizeof(path))) {
-                out.print(klog::level::ERROR, "run: bad path token\n");
-                return proc_fail(PROC_EINVAL, proc_ev::LOOKUP);
-            }
-            argv[argc++] = path;   /* Linux 惯例：argv[0] = path */
+            path = tk.str;
+            argv[0] = nullptr;     /* 归一化后填 canon */
+            argc = 1;
             have_path = true;
             continue;
         }
@@ -284,13 +280,71 @@ KURD_t cmd_run(const line_t* line, exec_log_slice& out)
         return proc_fail(PROC_ENOENT, proc_ev::LOOKUP);
     }
 
+    /* 规范绝对路径缓冲放堆上：kshell_engine 私有栈 16 KiB，不把 4 KiB 大缓冲
+     * 压进栈（见 kthread_ymir.cpp 的栈纪律）。 */
+    char* canon = new char[VFS_PATH_MAX];
+    if (canon == nullptr) {
+        out.print(klog::level::ERROR, "run: no memory for resolved path\n");
+        vfs_view_put(view);
+        return proc_fail(PROC_ENOMEM, proc_ev::LOOKUP);
+    }
+
+    /* 会话 cwd 快照（借用指针；单线程下创建期间不会被 cd 改掉；创建路径
+     * 自行 path_get 拷入 p->cwd）。相对路径无 cwd 时明确拒绝，不回退到 `/`。 */
+    const path_t* spawn_cwd = kshell_cwd::borrow();
+    if (path[0] != '/' && spawn_cwd == nullptr) {
+        out.print(klog::level::ERROR,
+                  "run: no session cwd (kshell view not ready)\n");
+        delete[] canon;
+        vfs_view_put(view);
+        return proc_fail(PROC_ENOENT, proc_ev::LOOKUP);
+    }
+
+    /* 归一化（K4）：先 VFS walk（跟随最终符号链接），再规范绝对串。 */
+    path_t resolved{};
+    const int wret = vfs_path_walk(view, spawn_cwd, path, 0, &resolved);
+    if (wret < 0) {
+        const uint16_t wer = static_cast<uint16_t>(-wret);
+        out.print(klog::level::ERROR,
+                  "run: resolve %s failed: %s\n",
+                  path, uproc::errno_name(wer));
+        delete[] canon;
+        vfs_view_put(view);
+        return proc_fail(wer, proc_ev::LOOKUP);
+    }
+
+    uint64_t canon_len = 0;
+    const int sret = vfs_path_to_string(view, resolved, canon, VFS_PATH_MAX, &canon_len);
+    path_put(resolved);
+    if (sret < 0) {
+        const uint16_t ser = static_cast<uint16_t>(-sret);
+        out.print(klog::level::ERROR,
+                  "run: canonicalize %s failed: %s\n",
+                  path, uproc::errno_name(ser));
+        delete[] canon;
+        vfs_view_put(view);
+        return proc_fail(ser, proc_ev::LOOKUP);
+    }
+
+    /* argv[0]/AT_EXECFN/p->path 共享同一串，受初始栈单串 ≤256 B（含 NUL）约束：
+     * canon_len 含结尾 NUL，故最大 255 字节路径 + NUL = 256。 */
+    if (canon_len == 0 || canon_len > 256) {
+        out.print(klog::level::ERROR,
+                  "run: resolved path too long (max 255 bytes for argv[0])\n");
+        delete[] canon;
+        vfs_view_put(view);
+        return proc_fail(PROC_EINVAL, proc_ev::LOOKUP);
+    }
+
+    argv[0] = canon;
     user_process_creating_package pkg{};
-    pkg.path       = path;
+    pkg.path       = canon;
     pkg.launch_pid = usys_aff::pick_run_cpu(
         mt_cpu_mask, fast_get_processor_id(), valid_cpu_mask);
     pkg.affinity   = mt_cpu_mask;
     pkg.name       = nullptr;
     pkg.view       = view;
+    pkg.cwd        = spawn_cwd;
     pkg.proc_flags = PROC_FLAG_KSH_SPAWNED;
     pkg.argv       = argv;
     pkg.argc       = argc;
@@ -308,15 +362,17 @@ KURD_t cmd_run(const line_t* line, exec_log_slice& out)
     if (tid == INVALID_TID) {
         out.print(klog::level::ERROR,
                   "[run] create %s failed reason=%u raw=0x%llx\n",
-                  path,
+                  canon,
                   static_cast<unsigned>(ck.reason),
                   static_cast<unsigned long long>(kurd_get_raw(ck)));
+        delete[] canon;
         return ck;
     }
 
-    /* verify 可解析 marker：RUN tid=.. path=..（立即返回，不等待）。 */
+    /* verify 可解析 marker：RUN tid=.. path=..（立即返回，不等待）。
+     * 字段与顺序保持兼容，path 现为规范化绝对路径（canon）。 */
     out.print(klog::level::NOTICE, "RUN tid=%llu path=%s\n",
-              static_cast<unsigned long long>(tid), path);
+              static_cast<unsigned long long>(tid), canon);
     out.print(klog::level::NOTICE,
               "[run] launched tid=%llu cpu=%u affinity=0x%llx "
               "argc=%u envc=%u view=%u root_dev=%llu\n",
@@ -327,6 +383,7 @@ KURD_t cmd_run(const line_t* line, exec_log_slice& out)
               static_cast<unsigned>(snap.count),
               static_cast<unsigned>(view_id),
               static_cast<unsigned long long>(root_dev));
+    delete[] canon;
     return proc_ok(proc_ev::RUN);
 }
 

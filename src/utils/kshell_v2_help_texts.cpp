@@ -69,21 +69,51 @@ const kshell_v2_help_t g_help_texts[] = {
       "  · 成功后后续条目保持原有升序；成功静默。\n"
       "  · 只改会话表，不影响已启动进程。SAFE。" },
 
+    // ── kshell VFS 会话 cwd（kshell_fs_commands.cpp，跳 A）──
+    { "pwd",
+      "pwd\n"
+      "  （无参数）",
+      "打印当前 kshell 会话 cwd 的规范绝对路径（一行，以 '/' 开头）。\n"
+      "  · 会话 cwd 初值为 view 根 `/`，可被 `cd` 修改；它同时是 `run` 与后续\n"
+      "    相对路径命令的解析基准。\n"
+      "  · 只读、SAFE；参数必须为空，否则报 usage。路径 token 不支持含空格/Tab。\n"
+      "  · 所有岛与 kshell 共享同一个 view 命名空间。" },
+
+    { "cd",
+      "cd [path]\n"
+      "  示例: cd /tests\n"
+      "  示例: cd ..\n"
+      "  示例: cd            # 回会话环境表 HOME",
+      "修改 kshell 会话 cwd（等价 chdir，目标必须是目录）。\n"
+      "  · 不带参数：取会话环境表 HOME 的值；无 HOME 或值为空时报错且不改 cwd。\n"
+      "  · 带一个 path：可为绝对路径或相对当前 cwd 的路径，支持 `.`、`..` 与\n"
+      "    符号链接（由 VFS walk 处理）；`cd -` 不支持。\n"
+      "  · 路径长度 ≤4095；超长报 `cd: path too long`；路径不能含空格/Tab\n"
+      "    （tokenizer 本轮无引号/转义，含空格路径不可达）。\n"
+      "  · 不解析选项；成功静默，失败保持旧 cwd 并打印 `cd: <path>: <errno名>`。\n"
+      "  · 只影响当前 kshell 会话；已启动子进程有自己的 cwd 副本。SAFE。" },
+
     // ── 群岛进程容器（kshell_proc_commands.cpp，跳 3）──
     { "run",
       "run <path> [args...] [--mt_cpu_mask 0x<hex>]\n"
       "  示例: run /tests/stack_probe a b c\n"
-      "  示例: run --mt_cpu_mask 0x3 /tests/uhello 7",
-      "异步造岛：按 view 内绝对路径装载用户 ELF 并发布到目标核 ready_queue，\n"
-      "  立即返回 `RUN tid=.. path=..`，不等待、不收尸（收尸用 wait）。\n"
-      "  · path 必须以 '/' 开头、长度 ≤255；argv[0]=path，后续 token 依次为 args；\n"
-      "    argc 上限 16（含 argv[0]）、单串含 NUL ≤256 B；\n"
+      "  示例: run --mt_cpu_mask 0x3 /tests/uhello 7\n"
+      "  示例: cd /tests; run stack_probe",
+      "异步造岛：装载用户 ELF 并发布到目标核 ready_queue，立即返回\n"
+      "  `RUN tid=.. path=..`，不等待、不收尸（收尸用 wait）。\n"
+      "  · path 可为绝对路径（从 view 根解析）或相对路径（从当前会话 cwd 解析，\n"
+      "    支持 `.`/`..`/符号链接）；长度 ≤4095；归一化后的规范绝对路径作为\n"
+      "    argv[0]、pkg 路径与 marker 的 path，且长度须 ≤255（初始栈单串上限）；\n"
+      "  · 创建子进程时把当前会话 cwd 快照为其初始 cwd（此后 kshell `cd` 不影响\n"
+      "    已启动进程）；后续 token 依次为 args，argc 上限 16（含 argv[0]）、\n"
+      "    单串含 NUL ≤256 B；\n"
       "  · envp 来自当前 kshell 会话环境表现场快照（env/setenv/unsetenv 之后生效，\n"
       "    不影响已启动进程）；表 >32 条时拒绝；\n"
       "  · 进程打 PROC_FLAG_KSH_SPAWNED（天子门生标记），stdio 按 leader tid 独立成\n"
       "    /stdout.<tid>.txt 与 /stderr.<tid>.txt；\n"
       "  · --mt_cpu_mask 可放在路径/参数前后、只能出现一次；值必须 0x/0X + 1..16 位\n"
       "    hex，0=不限制；高位超出在线核 → EINVAL；\n"
+      "  · 路径不能含空格/Tab（tokenizer 本轮无引号/转义）；\n"
       "  · 失败打印原因并返回失败。WARNING。" },
 
     { "wait",

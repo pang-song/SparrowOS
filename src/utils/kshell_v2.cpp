@@ -20,6 +20,7 @@
 #include "log/printk.h"          // now_ts_us()（commit 时对 ts=0 记录的兜底采样）
 #include "vfs/kshell_view.h"     // vfs_kshell_view_init（0.2.0.1：kshell 根自动挂载）
 #include "shell/kshell_env.h"    // kshell_session_env_load（跳 2.5：/etc/environment 种子）
+#include "shell/kshell_cwd.h"    // kshell_cwd::session_init（跳 A：会话 cwd）
 
 #ifdef KERNEL_MODE
 #  include "arch/x86_64/core_hardwares/PortDriver.h"   // polling_puts（启动探针直写串口）
@@ -362,6 +363,8 @@ void kshell_v2::register_builtin_commands()
     extern void register_env_kshell_v2_commands();
     // 群岛进程容器命令 run/wait/procs/logs（src/utils/kshell_proc_commands.cpp）
     extern void register_proc_kshell_v2_commands();
+    // VFS 日常命令 pwd/cd（src/utils/kshell_fs_commands.cpp，跳 A；跳 B 同表扩展）
+    extern void register_fs_kshell_v2_commands();
 
     register_mem_kshell_v2_commands();
     register_intr_kshell_v2_commands();
@@ -379,11 +382,15 @@ void kshell_v2::register_builtin_commands()
     register_vfs_kshell_v2_commands();
     register_env_kshell_v2_commands();
     register_proc_kshell_v2_commands();
+    register_fs_kshell_v2_commands();
 
     // 0.2.0.1：kshell 会话级 view（空 tmpfs 根），自动挂载。
     // 失败只打一次 ERROR（由 vfs_kshell_view_init 内 pr_err 负责），不阻止
     // 后续命令可用；run 拿不到 view 时打印明确错误并失败。
     (void)vfs_kshell_view_init();
+
+    // 跳 A：会话 cwd 初始化（view 根可用之后；失败保持 invalid 由命令报错）。
+    kshell_cwd::session_init();
 
     // 跳 2.5：view 根（含已溶解的 initramfs）可用之后读 /etc/environment，
     // 建会话环境表。缺失/失败只打 WARNING 并留空表，不阻塞 kshell。

@@ -87,19 +87,19 @@ int vfs_chdir(vfs_view_t* view, const path_t* base, const char* path, path_t* ou
 
 /* ══════════════════════════════════ getcwd ══════════════════════════════ */
 
-int vfs_getcwd(const vfs_view_t* view, const path_t& cwd, char* buf, uint64_t size,
-               uint64_t* out_len)
+int vfs_path_to_string(const vfs_view_t* view, const path_t& p, char* buf, uint64_t size,
+                       uint64_t* out_len)
 {
     if (out_len) *out_len = 0;
 
     if (!view || !buf) return vfs_err(EINVAL_V);
-    if (cwd.mnt == nullptr || cwd.dentry == nullptr) return vfs_err(ENOENT_V);
-    if (cwd.mnt->mnt_view != view) return vfs_err(ENOENT_V);
+    if (p.mnt == nullptr || p.dentry == nullptr) return vfs_err(ENOENT_V);
+    if (p.mnt->mnt_view != view) return vfs_err(ENOENT_V);
 
     /* ── 第一遍：量长度 ──
      * 绝对路径 = "/" + 分量用 '/' 连接。n 个分量时长度 = Σlen + max(n,1)；
      * 加 NUL 即 bytes_needed。 */
-    cwd_cursor c{cwd.mnt, cwd.dentry};
+    cwd_cursor c{p.mnt, p.dentry};
     uint64_t total = 0;
     uint64_t count = 0;
 
@@ -124,8 +124,8 @@ int vfs_getcwd(const vfs_view_t* view, const path_t& cwd, char* buf, uint64_t si
     /* ── 第二遍：从尾向前填 ──
      * 游标从 cwd 向上走，正好是路径的逆序；把每个名字写进 pos 之前，再补
      * 一个 '/'。走完 pos 必须归 0（根 '/' 已由最后一个分量补上）。 */
-    c.mnt    = cwd.mnt;
-    c.dentry = cwd.dentry;
+    c.mnt    = p.mnt;
+    c.dentry = p.dentry;
     uint64_t pos = total;
     buf[pos] = '\0';
 
@@ -150,4 +150,10 @@ int vfs_getcwd(const vfs_view_t* view, const path_t& cwd, char* buf, uint64_t si
 
     if (pos != 0) return vfs_err(EINVAL_V);   /* 内部不变量破裂：不是合法路径 */
     return 0;
+}
+
+int vfs_getcwd(const vfs_view_t* view, const path_t& cwd, char* buf, uint64_t size,
+               uint64_t* out_len)
+{
+    return vfs_path_to_string(view, cwd, buf, size, out_len);
 }

@@ -43,6 +43,7 @@
 #include "abi/os_error_definitions.h"   // KURD_t
 
 struct vfs_view_t;
+struct path_t;
 
 struct user_process_creating_package {
     /* 必填：进程 view 内绝对路径（'/' 开头）；经 VFS 打开（O_RDONLY）。 */
@@ -69,6 +70,12 @@ struct user_process_creating_package {
     /* 进程的 namespace（借入）。nullptr = 无 view（装载直接失败 -ENOENT，
      * 不做无 VFS 的进程）。本函数成功时对 view 取 1 个引用；失败不消费。 */
     struct vfs_view_t* view = nullptr;
+
+    /* [launch] 子进程初始 cwd（借用；调用期间有效）。nullptr = 进程 view 根 `/`。
+     * 非空时必须属于 pkg->view（mnt && dentry && mnt->mnt_view == view）；
+     * 否则创建失败（-ENOENT 语义，零残留）。
+     * 成功时创建路径对该 path 取引用拷入 p->cwd；调用方保留自己的引用。 */
+    const path_t* cwd = nullptr;
 
     /* 进程标记位（D6，2026-12-18）：写入 PCB::proc_flags；kshell 创生时置
      * PROC_FLAG_KSH_SPAWNED（定义在 Scheduler/process.h）。 */

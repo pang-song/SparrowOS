@@ -4,6 +4,8 @@
 
 #include "user/uproc.h"
 
+#include "abi/usercall_abi.h"   // VFS errno 常量（errno_name 的案名表）
+
 namespace uproc {
 
 KURD_t mk(uint16_t result, uint16_t reason, uint8_t ev, uint8_t level)
@@ -26,14 +28,28 @@ KURD_t ok(uint8_t ev)
 const char* errno_name(uint16_t reason)
 {
     switch (reason) {
-    case ENOENT:  return "ENOENT";
-    case EIO:     return "EIO";
-    case ENOEXEC: return "ENOEXEC";
-    case ENOMEM:  return "ENOMEM";
-    case EBUSY:   return "EBUSY";
-    case EINVAL:  return "EINVAL";
-    case EFAULT:  return "EFAULT";
-    default:      return "E?";
+    case EPERM_V:        return "EPERM";
+    case ENOENT:         return "ENOENT";
+    case EIO:            return "EIO";
+    case ENOEXEC:        return "ENOEXEC";
+    case ENOMEM:         return "ENOMEM";
+    case EACCES_V:       return "EACCES";
+    case EFAULT:         return "EFAULT";
+    case EBUSY:          return "EBUSY";
+    case EEXIST_V:       return "EEXIST";
+    case ENODEV_V:       return "ENODEV";
+    case ENOTDIR_V:      return "ENOTDIR";
+    case EISDIR_V:       return "EISDIR";
+    case EINVAL:         return "EINVAL";
+    case EFBIG_V:        return "EFBIG";
+    case ENOSPC_V:       return "ENOSPC";
+    case EROFS_V:        return "EROFS";
+    case ERANGE_V:       return "ERANGE";
+    case ENAMETOOLONG_V: return "ENAMETOOLONG";
+    case ENOTEMPTY_V:    return "ENOTEMPTY";
+    case ELOOP_V:        return "ELOOP";
+    case EOPNOTSUPP_V:   return "EOPNOTSUPP";
+    default:             return "E?";
     }
 }
 
