@@ -83,12 +83,18 @@ RAW="$WORKDIR/A.raw"
 qemu-img convert -f qcow2 -O raw -S 4k "$BASE_DISK" "$RAW"
 export MTOOLS_SKIP_CHECK=1
 IMG_Q="$RAW@@$EFI_OFF"
-if ! mmd -i "$IMG_Q" ::/EFI >/dev/null 2>&1; then :; fi
-if ! mmd -i "$IMG_Q" ::/EFI/BOOT >/dev/null 2>&1; then :; fi
+# -D s / -D o：关掉 mtools 的 name-clash 交互提示（"Long file name already exists.
+# a)utorename ... (aArRsSq):"）。该提示从 /dev/tty 读应答，而下面把 stdout/stderr
+# 重定向到 /dev/null，于是提示被吞掉、进程永久阻塞在 read(/dev/tty)；mtools 又
+# 捕获 SIGINT，Ctrl+C 也杀不掉，只能 Ctrl+Z 挂起——2026-12-18 Debug/Release 都
+# "起不来"就是卡在这里。无控制终端时该读会立刻失败，所以重定向到文件跑反而正常。
+# 语义不变：目录/文件已存在 → skip/overwrite，返回非零由下面的 `if ! ...; then :` 吞掉。
+if ! mmd -D s -i "$IMG_Q" ::/EFI >/dev/null 2>&1; then :; fi
+if ! mmd -D s -i "$IMG_Q" ::/EFI/BOOT >/dev/null 2>&1; then :; fi
 
 put() {
     local src="$1" dest="$2"
-    mcopy -i "$IMG_Q" -o "$src" "::$dest"
+    mcopy -D o -i "$IMG_Q" -o "$src" "::$dest"
     echo "[vm_stage_disk] ESP: ::$dest <- $src"
 }
 [ -z "$INITRAMFS" ]  || put "$INITRAMFS"  /initramfs.img
