@@ -13,10 +13,6 @@
       "src": "${PROJECT_ROOT}/build/kernel/panic.elf"
     },
     {
-      "dest_path": "/raw_hampper_reasearch.cfg",
-      "src": "${PROJECT_ROOT}/src/init/rowhammer/raw_hampper_reasearch.cfg"
-    },
-    {
       "dest_path": "/boot.cfg.blob",
       "src": "${PROJECT_ROOT}/var/boot.cfg.blob"
     },

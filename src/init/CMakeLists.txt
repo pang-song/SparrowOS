@@ -73,10 +73,6 @@ add_executable(init.elf
     ${CMAKE_SOURCE_DIR}/src/utils/lock.cpp
     ${CMAKE_SOURCE_DIR}/src/log/kcirclebufflogMgr_v2.cpp
 
-    # rowhammer 验收
-    ${CMAKE_CURRENT_SOURCE_DIR}/rowhammer/rh_config.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/rowhammer/rowhammer_attack.cpp
-
     # 平台钩子（本世界实现，核心 TU 在共享 OBJECT 库里）
     ${CMAKE_CURRENT_SOURCE_DIR}/ravenfs/rfs_platform_init.cpp
     # 锁钩子（init/panic 共用 no-op 源码；**不进 ravenfs_module**：kernel.elf

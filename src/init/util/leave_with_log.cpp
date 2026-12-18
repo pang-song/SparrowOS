@@ -20,7 +20,6 @@
 #include "init/kernel_mmu.h"           /* g_phy_window_vbase */
 #include "init/init_asset_registry.h"  /* g_asset_registry：kernel 四段 / GS 复合体 */
 #include "abi/asset_names.h"           /* asset_names::kernel_* / gs_complexes */
-#include "init/rowhammer/rowhammer_attack.h"  /* 行锤攻击业务入口（sink 之前） */
 #include "init/trimmed_ravenfs_driver.hpp"  /* ravenfs_entity_t（dump 用） */
 #include <ravenfs/rc.hpp>
 
@@ -52,12 +51,9 @@ bool init_leave_with_log(mmu_partition& mmio_partition,
         return false;
     }
 
-    // 两个可选开关就地取值，默认 false（键缺失 / 非法 = 关）。
+    // 可选开关就地取值，默认 false（键缺失 / 非法 = 关）。
     bool dump_full_ram = false;
     knob_bool(cfg, "init.leave_with_log.dump_full_ram", &dump_full_ram);
-    bool row_hammer = false;
-    knob_bool(cfg, "init.leave_with_log.row_hammer_attackt_reasearch",
-              &row_hammer);
 
     const DmesgRingBuffer_soul* soul = ring_log.get_soul();
     if (soul == nullptr || soul->buff == nullptr || soul->buffSize == 0) {
@@ -113,20 +109,6 @@ bool init_leave_with_log(mmu_partition& mmio_partition,
                     "日志仅保留在 ring_log");
         env.shutdown();
         return false;
-    }
-
-    // ── Row Hammer 研究（init 侧第一步）：落盘前把"这台机器是谁"打进 ring ──
-    //   放在 sink 之前是设计方定的位置：sink 把整条 ring 写成
-    //   init_log_<salt>.txt，于是设备身份与后续实验结果落在同一份文件里。
-    //   本函数只读资产表、只打印，读不到也不影响启动。
-    //   总闸由 /boot.cfg 的 init.leave_with_log.row_hammer_attackt_reasearch 控制：
-    //   1 = 跑整套 R1..R5；0（或键缺失） = 整个业务跳过 —— 不分配工作集、
-    //   不写 MCHBAR、不产生任何实验行。默认 0：配置坏了也不该让机器白跑 80 秒。
-    if (row_hammer) {
-        rowhammer_attack(mmio_partition);
-    } else {
-        init_printk("rowhammer: 总闸关闭"
-                    "（init.leave_with_log.row_hammer_attackt_reasearch=0），跳过");
     }
 
     /* ── 可选：在 sink 之前先落一份全量物理 RAM（RavenFS 上的 .vmcore）──
