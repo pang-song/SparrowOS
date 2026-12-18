@@ -174,24 +174,26 @@ major . minor . patch
 
 | 项 | 状态 | 去向 |
 |---|---|---|
-| **初始栈 + auxv** | ❌ 只有研究草案（`initial_stack_auxv_study_draft.md`），全仓无 `auxv` 实现 | **延后**。0.2 只冻结栈帧**形状**（见 §4.3），词表等 1.0 接 libc 前再长 |
+| **初始栈 + auxv** | ❌ 只有研究草案（`initial_stack_auxv_study_draft.md`），全仓无 `auxv` 实现 | **0.2 纳入**（2026-12-18 设计方决定）：由 kshell 群岛方案 D2 落地 Linux 初始栈契约（argv + envp + auxv，见 §4.3 与 `kshell_archipelago_multiproc_draft.md` §6） |
 | **libc 启动链 / 静态 musl** | ❌ 未验证 | 1.0 |
 | **动态链接 / `PT_INTERP`** | ❌ 不支持（`elf_validate` 只接受 `ET_EXEC`） | 1.0 |
 | **信号投递** | ❌ 只有 fault 斩杀，没有 `rt_sigaction` 语义 | 0.4 之后 |
 | **stdin / `read`** | ❌ 无输入源；`write` 只有 fd 1/2 | 0.2 随 VFS |
 
-### 4.3 初始栈：只冻结形状，不冻结词表（2026-12-11 建议）
+### 4.3 初始栈：形状 + Linux auxv 契约（2026-12-11 冻结形状；2026-12-18 扩到词表）
 
-0.1 的用户程序都是手写 `_start` / freestanding runtime，不读栈，所以 auxv 可以延后。
-但**栈帧形状必须现在钉死**，否则「rsp 指向零页」会变成一条隐藏 ABI：
+**栈帧形状**：
 
 ```
 rsp 16 对齐；[rsp] = argc；argv[] + NULL；envp[] + NULL；auxv[] 以 {AT_NULL, 0} 结尾
 ```
 
-哪怕当下 `argc = 0`、`envp` 空、`auxv` 只有 `AT_NULL`，也把这四个字写上。
-**形状是 ABI，词表是能力**：形状现在封，`AT_PHDR/AT_RANDOM/...` 等接 libc 时再补。
-（本条为 AI 建议，待设计方拍板；不阻塞 0.2。）
+2026-12-11 只冻结形状、词表暂留 `AT_NULL`；**2026-12-18 设计方决定 D2 细化到 Linux
+auxv 契约**：栈上同时铺 args 和环境变量（envp 数据源由 kshell 提供），auxv 按 Linux
+x86_64 词表补齐 `AT_PHDR/AT_PHENT/AT_PHNUM/AT_PAGESZ/AT_ENTRY/AT_UID..AT_EGID/
+AT_SECURE/AT_RANDOM/AT_EXECFN/AT_BASE/AT_FLAGS/AT_HWCAP/AT_HWCAP2/AT_CLKTCK/
+AT_PLATFORM/AT_NULL`。完整词表、失败口径与实现接口见
+`Docs/SparrowOS_user_call/kshell_archipelago_multiproc_draft.md` §6（draft）。
 
 ---
 
