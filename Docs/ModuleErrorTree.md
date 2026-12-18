@@ -34,7 +34,7 @@ module_code → in_module_location → event_code → result → reason
 - 让开发者 / AI 把注意力集中在**代码设计**本身
 
 因此：**构建新功能时，出错点先用 `SRC_LOC()` 应急盖戳**，不定义任何语义。
-出错即打印魔法值，宿主编译侧脚本 `build_utils/src_loc_decode.py` 还原 path:line。
+出错即打印魔法值，宿主编译侧脚本 `host_tools/src_loc_decode.py` 还原 path:line。
 
 ### 什么时候升格为 KURD
 

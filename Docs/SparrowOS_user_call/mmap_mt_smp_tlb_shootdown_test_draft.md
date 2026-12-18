@@ -372,7 +372,7 @@
 - **轮次/种子/拓扑参数（设计方拍板，复用 boot_cfg_blob 管线）**：
   - 源配置按 `boot_cfg_blob_builder` 的输入格式编辑：`configs/mmap_mt.cfg`
     （`key = value # comment`，键名字符集 `A-Za-z0-9._-`、值可打印 ASCII）；
-  - 构建期调用现有 `build_utils/boot_cfg_blob_builder/boot_cfg_blob_builder
+  - 构建期调用现有 `host_tools/boot_cfg_blob_builder/boot_cfg_blob_builder
     --in <repo>/configs/mmap_mt.cfg --out <repo>/var/mmap_mt.cfg.blob`
     （与 `/boot.cfg.blob` 同一 `text_cfg` 解析/排序/canonical/blob 封装算法），
     产物作为 `/tests/mmap_mt.cfg.blob` 打进 initramfs；

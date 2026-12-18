@@ -8,7 +8,7 @@
 > - 文本语法/有界常量：`src/include/util/text_cfg.h`（与 `userland/0.1/include/util/text_cfg.h` 字节一致）
 > - 解析器：`src/include/boot_blob_praser.hpp` + `src/boot_cfg_praser/boot_blob_praser.cpp`
 >   （userland 0.1 自有副本：`userland/0.1/include/boot_blob_praser.hpp` + `userland/0.1/runtime/boot_blob_praser.cpp`）
-> - 构建器：`build_utils/boot_cfg_blob_builder/main.cpp`（`--in <cfg源> --out <blob>`）
+> - 构建器：`host_tools/boot_cfg_blob_builder/main.cpp`（`--in <cfg源> --out <blob>`）
 > - 打包/接线示例：`scripts/build_image.sh`、`configs/initramfs_config.json`、
 >   `configs/audit.cfg`、`configs/mmap_mt.cfg`、`configs/mmap_cow_mt.cfg`
 > - 本轮 S5 相关：draft `vfs_0.2.2.5_bdev_inode_draft.md` §5/§6.3/§9，
@@ -154,7 +154,7 @@ if (!pr.find("audit.device", &v, &vl) || v == nullptr || vl == 0) {
 
 ```sh
 # 先有 build-gcc（唯一构建入口 scripts/build_image.sh 或现有 build-gcc）
-/home/PS/PS_git/OS_pj_uefi/kernel_runtime_wheels/build-gcc/build_utils/boot_cfg_blob_builder/boot_cfg_blob_builder \
+/home/PS/PS_git/OS_pj_uefi/kernel_runtime_wheels/build-gcc/host_tools/boot_cfg_blob_builder/boot_cfg_blob_builder \
   --in  /abs/path/audit.cfg \
   --out /abs/path/audit.cfg.blob
 ```
@@ -249,7 +249,7 @@ bdev.test.device = /dev/nvme1n1
 cd /home/PS/PS_git/OS_pj_uefi/kernel_runtime_wheels
 scripts/build_image.sh --initramfs-config "$PWD/configs/initramfs_config.json"
 # 内部等价于：
-#   build-gcc/build_utils/boot_cfg_blob_builder/boot_cfg_blob_builder \
+#   build-gcc/host_tools/boot_cfg_blob_builder/boot_cfg_blob_builder \
 #       --in configs/audit.cfg --out var/audit.cfg.blob
 #   initramfs-builder-v2 把 var/audit.cfg.blob 装成镜像 /tests/audit.cfg.blob
 ```

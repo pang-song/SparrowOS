@@ -13,7 +13,7 @@
 依赖：GCC（g++，C++17）、系统 nlohmann-json 头文件、python3（仅测试）。
 
 ```sh
-cd build_utils/initramfs_builder
+cd host_tools/initramfs_builder
 make            # 生成 ./initramfs-builder-v2
 ```
 

@@ -176,15 +176,15 @@ g_env（exec_env_detect.h，probe_env 已初始化并多处使用）
 ## 8. 构建资产管线（P0）
 
 1. 脚本生成 initramfs_config.json files[] 追加段：`src/**` → `/src/<relpath>`（258 文件，~15MB）
-2. initramfs_builder 重建 initramfs.img（build_utils/initramfs_builder，JSON 配置驱动）
+2. initramfs_builder 重建 initramfs.img（host_tools/initramfs_builder，JSON 配置驱动）
 3. 确认 build-id 从 kernel.elf `.note` 段提取（`--build-id=sha1` 已启用）
 
 ## 9. 宿主工具（零新增 pip：opencv 5.0.0 + libzstd 1.5.7 + zstd CLI 已在机）
 
 | 工具 | 职责 |
 |------|------|
-| `build_utils/panic_qr_decode.py` | opencv 多 QR 检测/解码 → 按 fragment_index 组装 → 校验（magic/version/CRC32/build-id）→ ctypes libzstd 解压 → 输出报告文本 |
-| `build_utils/panic_report_gt.py` | （预留）KVM 崩溃 → 宿主 gdb 生成地面真值报告 ↔ 强制 QR 渲染的内核报告 diff，逐帧比对变量值 |
+| `host_tools/panic_qr_decode.py` | opencv 多 QR 检测/解码 → 按 fragment_index 组装 → 校验（magic/version/CRC32/build-id）→ ctypes libzstd 解压 → 输出报告文本 |
+| `host_tools/panic_report_gt.py` | （预留）KVM 崩溃 → 宿主 gdb 生成地面真值报告 ↔ 强制 QR 渲染的内核报告 diff，逐帧比对变量值 |
 
 pyelftools 未安装（且纪律要求零新增 pip）→ 宿主侧不引入。
 

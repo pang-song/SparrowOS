@@ -15,9 +15,9 @@ include(cmake/interface-flags.cmake) # INTERFACE 库：可复用编译选项分�
 include_directories("${CMAKE_SOURCE_DIR}/src/include")
 
 # /boot.cfg blob builder（独立宿主程序）
-# initramfs 打包器在 build_utils/initramfs_builder（由 scripts/build_image.sh
+# initramfs 打包器在 host_tools/initramfs_builder（由 scripts/build_image.sh
 # 在树锁内 `make -C` 构建）；旧 v0 builder 已随 B6 退役。
-add_subdirectory(build_utils/boot_cfg_blob_builder)
+add_subdirectory(host_tools/boot_cfg_blob_builder)
 # 添加gnu-efi作为外部项目
 include(ExternalProject)
 ExternalProject_Add(
@@ -71,10 +71,10 @@ add_custom_target(ksym_kernel
 # src_loc — 源码位置定位码解码表（纯宿主产物，不进映像）
 # =====================================================
 # 遍历 src/，对每个源文件算 hash44(绝对路径)，产出排序的 srcloc.json。
-# 供宿主编译侧 build_utils/src_loc_decode.py 二分还原出错点 path:line。
+# 供宿主编译侧 host_tools/src_loc_decode.py 二分还原出错点 path:line。
 # 独立于具体打包流程（迭代开发期手动 make srcloc 即可）。
 add_executable(src_loc_dumper
-    build_utils/src_loc_dumper.cpp
+    host_tools/src_loc_dumper.cpp
 )
 set_target_properties(src_loc_dumper PROPERTIES
     CXX_STANDARD 17
@@ -91,7 +91,7 @@ add_custom_target(srcloc
 )
 
 add_library(json_praser 
-    build_utils/json_configs_prase.cpp
+    host_tools/json_configs_prase.cpp
 )
 target_include_directories(json_praser PRIVATE
      "/usr/include"
@@ -135,7 +135,7 @@ add_subdirectory(src/utils)
 # ksym 符号表生产者（宿主工具，格式见 src/include/abi/ksym_file.h）。
 # 只接受显式 --input-file / --output-file，不设默认路径；由 ksym_kernel 目标调用。
 add_executable(ksym_producer
-    build_utils/ksym_producer.cpp
+    host_tools/ksym_producer.cpp
 )
 target_include_directories(ksym_producer PRIVATE
     ${CMAKE_SOURCE_DIR}/src/include
@@ -143,7 +143,7 @@ target_include_directories(ksym_producer PRIVATE
 
 # ksym 文件解析/自检工具：打印文件头与区间布局，可做地址/名字查询。
 add_executable(ksym_inspect
-    build_utils/ksym_inspect.cpp
+    host_tools/ksym_inspect.cpp
 )
 target_include_directories(ksym_inspect PRIVATE
     ${CMAKE_SOURCE_DIR}/src/include

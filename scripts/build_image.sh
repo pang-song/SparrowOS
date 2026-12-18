@@ -31,7 +31,7 @@ set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 BUILD_DIR="$REPO/build-gcc"
 OUT_DEFAULT="$REPO/out/human"
-BUILDER_V2_DIR="$REPO/build_utils/initramfs_builder"
+BUILDER_V2_DIR="$REPO/host_tools/initramfs_builder"
 BUILDER_V2="$BUILDER_V2_DIR/initramfs-builder-v2"
 EDK2_DIR="$(cd "$REPO/../edk2" 2>/dev/null && pwd -P || true)"
 LOADER_OUT="$EDK2_DIR/PlayOSLoaderPkg/BUILD/DEBUG_GCC5/X64/PlayOSLoaderPkg/PlayOSLoaderPkg/DEBUG/PlayOSLoaderPkg.efi"
@@ -224,28 +224,28 @@ need_file "$LOADER_OUT"
 # ── blob：固定落到 var/boot.cfg.blob，config 必须引用这个路径 ──
 BLOB="$REPO/var/boot.cfg.blob"
 TMP_BLOB="$BLOB.tmp.$$"
-"$BUILD_DIR/build_utils/boot_cfg_blob_builder/boot_cfg_blob_builder" \
+"$BUILD_DIR/host_tools/boot_cfg_blob_builder/boot_cfg_blob_builder" \
     --in "$BOOT_CFG" --out "$TMP_BLOB"
 mv -f "$TMP_BLOB" "$BLOB"
 
 # ── mmap_mt 测试配置：同一 boot_cfg_blob_builder 管线，固定落 var/mmap_mt.cfg.blob ──
 MMAP_MT_BLOB="$REPO/var/mmap_mt.cfg.blob"
 TMP_MMAP_MT_BLOB="$MMAP_MT_BLOB.tmp.$$"
-"$BUILD_DIR/build_utils/boot_cfg_blob_builder/boot_cfg_blob_builder" \
+"$BUILD_DIR/host_tools/boot_cfg_blob_builder/boot_cfg_blob_builder" \
     --in "$MMAP_MT_CFG" --out "$TMP_MMAP_MT_BLOB"
 mv -f "$TMP_MMAP_MT_BLOB" "$MMAP_MT_BLOB"
 
 # ── mmap_cow_mt 压测配置：同一管线，固定落 var/mmap_cow_mt.cfg.blob ──
 MMAP_COW_MT_BLOB="$REPO/var/mmap_cow_mt.cfg.blob"
 TMP_MMAP_COW_MT_BLOB="$MMAP_COW_MT_BLOB.tmp.$$"
-"$BUILD_DIR/build_utils/boot_cfg_blob_builder/boot_cfg_blob_builder" \
+"$BUILD_DIR/host_tools/boot_cfg_blob_builder/boot_cfg_blob_builder" \
     --in "$MMAP_COW_MT_CFG" --out "$TMP_MMAP_COW_MT_BLOB"
 mv -f "$TMP_MMAP_COW_MT_BLOB" "$MMAP_COW_MT_BLOB"
 
 # ── audit / bdev 测试配置：同一 boot_cfg_blob_builder 管线，固定落 var/audit.cfg.blob ──
 AUDIT_BLOB="$REPO/var/audit.cfg.blob"
 TMP_AUDIT_BLOB="$AUDIT_BLOB.tmp.$$"
-"$BUILD_DIR/build_utils/boot_cfg_blob_builder/boot_cfg_blob_builder" \
+"$BUILD_DIR/host_tools/boot_cfg_blob_builder/boot_cfg_blob_builder" \
     --in "$AUDIT_CFG" --out "$TMP_AUDIT_BLOB"
 mv -f "$TMP_AUDIT_BLOB" "$AUDIT_BLOB"
 

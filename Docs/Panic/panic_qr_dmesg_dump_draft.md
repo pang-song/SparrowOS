@@ -188,7 +188,7 @@ struct panic_channel {
 
 ### 8.4 幽默横幅资产管线 — 新增
 
-- 宿主脚本 `build_utils/panic_banner_bake.py`：把一张 PNG（或"文本 + 指定字体"离线渲染）
+- 宿主脚本 `host_tools/panic_banner_bake.py`：把一张 PNG（或"文本 + 指定字体"离线渲染）
   → **裸 BGRA 像素数组 + `{w,h,stride}` 小头** → 打包成 initramfs 资产 `/panic_banner.img`
   （或足够小就编成 `const` 数组进 `.rodata`）。
 - 内核侧：boot 期按名认领该资产（照 `boot_cfg.cpp` 的 `initramfs_lookup` 取法），panic 时 `Blit`。
@@ -215,8 +215,8 @@ struct panic_channel {
 
 | 工具 | 职责 |
 |------|------|
-| `build_utils/panic_qr_decode.py` | `cv2.QRCodeDetector` 检测 → 校验(magic/version/CRC32) → `ctypes` libzstd 解压 → 还原 dmesg + 头部信息 |
-| `build_utils/panic_banner_bake.py` | PNG/文本 → 裸 BGRA + 头 → initramfs 资产（§8.4） |
+| `host_tools/panic_qr_decode.py` | `cv2.QRCodeDetector` 检测 → 校验(magic/version/CRC32) → `ctypes` libzstd 解压 → 还原 dmesg + 头部信息 |
+| `host_tools/panic_banner_bake.py` | PNG/文本 → 裸 BGRA + 头 → initramfs 资产（§8.4） |
 
 ## 10. 验证策略
 

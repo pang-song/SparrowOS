@@ -129,7 +129,7 @@ struct shell_screen_cfg_t {
 ## 7. 落点清单（待实施）
 
 1. `src/include/abi/bitmap_font.h`（`bitmap_layout_t` + `font_descriptor_t`；kernel / init 两 elf 共用）
-2. `build_utils/font_packer/`（`.hex` / HZK → 定长码点稠密 blob + 断言；照 `initramfs_builder` 结构）
+2. `host_tools/font_packer/`（`.hex` / HZK → 定长码点稠密 blob + 断言；照 `initramfs_builder` 结构）
 3. CMake 接线（产物进 initramfs 或 `.rodata`）
 4. `src/include/shell/shell_screen.h` 按 §3/§4/§5 重写（旧骨架含作废旧契约）
 5. （后续）`vsh` 命令组

@@ -369,13 +369,13 @@ v2 导入 tmpfs 不再需要解析路径字符串、不再猜目录、不再做�
   `src/include/initramfs/fs_format.h` 已从仓库移除，`INITRAMFS_MAGIC` 并入
   `src/include/initramfs/fs_format_v2.h`；
 - 仓库根旧 `initramfs.img` / 旧 `out` 产物不兼容，必须用新 builder 重建；
-- 生产端：`build_utils/initramfs_builder/`（独立宿主工具，`scripts/build_image.sh`
-  在树锁内 `make -C` 构建并调用）；旧 `build_utils/initramfs_builder` 已随 B6 删除，
+- 生产端：`host_tools/initramfs_builder/`（独立宿主工具，`scripts/build_image.sh`
+  在树锁内 `make -C` 构建并调用）；旧 `host_tools/initramfs_builder` 已随 B6 删除，
   不再从根 `CMakeLists.txt` 构建；
 - 实际落地文件（B6 收口事实）：
   - 格式头：`src/include/initramfs/fs_format_v2.h`（本契约的字节布局 + `static_assert`）
   - 解析器：`src/init/initramfs_lookup.cpp` / `src/include/init/initramfs_lookup.h`
-  - 生产端：`build_utils/initramfs_builder/`，配置契约见
+  - 生产端：`host_tools/initramfs_builder/`，配置契约见
     `Docs/fs/initramfs_format/builder_config_v2_draft.md`
   - 旧配置说明 `Docs/initramfs/initramfs_mkconfig.md` 已标为 v0 历史存档；
 - 旧解析文档 `Docs/fs/initramfs_format/initramfs_format.md` 顶部已标为 **v0 历史存档**，

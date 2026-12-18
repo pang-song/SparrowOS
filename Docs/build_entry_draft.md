@@ -157,7 +157,7 @@ initramfs-builder --config <abs config.json>
   - `src` 展开后必须是绝对路径，否则报错。
 
 - 移除 `canonical` 后，`initramfs-builder` 不再依赖 `src/boot_cfg_praser/text_cfg.cpp`；
-  `build_utils/initramfs_builder/CMakeLists.txt` 同步去掉该源文件。
+  `host_tools/initramfs_builder/CMakeLists.txt` 同步去掉该源文件。
 
 > 影响：`real_mechain_test/scripts/build_sparrow_image.sh` 与
 > `real_mechain_test/tools/initramfs_extra.py` 都要改成新 schema（`src` 单字段）
@@ -231,7 +231,7 @@ CMake：
 - 构建目录固定为 `build-gcc/`，generator 固定 Ninja；`build-gcc` 不存在时由
   `build.sh` 负责
   `cmake -G Ninja -S . -B build-gcc -DCMAKE_CXX_COMPILER=/usr/bin/g++`；
-- `build_utils/ksymbols_dumper.cpp`：`PJ_ROOT_PATH` 从源码根改到
+- `host_tools/ksymbols_dumper.cpp`：`PJ_ROOT_PATH` 从源码根改到
   `CMAKE_BINARY_DIR`（读 `build-gcc/kernel.elf` 与 `build-gcc/init.elf`，
   写 `build-gcc/ksymbols.bin`），否则固定构建目录后找不到输入；
 - `.gitignore` 增加 `/.build.lock`（以及 loader 共享锁若落在本仓）。

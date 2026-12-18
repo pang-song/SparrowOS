@@ -42,7 +42,7 @@ A4 总验收（PM 独立复跑）：
 - `Tools/kshell-ci/run-script.sh`（默认 smoke）：`##SCRIPT_DONE##`，`status=OK`、`failed=0`、`unknown=0`、`parse_err=0`。
 - grep：`src/` 无 `asset_names::kimg` / `asset_names::ksymbols` / `"kimg movable"` / `"ksymbols movable"` 生产引用。
 - `x86_vecs_deliver_mgr.cpp:280,419` 仍有两处 `ksymmanager::name_at`。
-- `scripts/build_image.sh:189` 仍调用旧 `build_utils/initramfs_builder/initramfs-builder`（v0）。
+- `scripts/build_image.sh:189` 仍调用旧 `host_tools/initramfs_builder/initramfs-builder`（v0）。
 - 子代理附加验证：缺 `/ksym_kernel.ksym` 的临时镜像立即 `INIT FATAL`（`kptrace.cpp` 缺文件分支），未延迟挂死；`ksym_probe` 脚本的 `s_int_spec` / `out_int_spec` 输出真实符号名。
 
 ---

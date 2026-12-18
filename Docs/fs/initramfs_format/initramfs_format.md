@@ -1,7 +1,7 @@
 > ⚠ **v0 历史存档（已退役，VFS 0.2.1 B6）**
 >
 > 本文记录的是旧 v0 initramfs（`header.version == 0`，线性 `file_entry` 表、
-> `src/include/initramfs/fs_format.h`、`build_utils/initramfs_builder`）的字节布局与
+> `src/include/initramfs/fs_format.h`、`host_tools/initramfs_builder`）的字节布局与
 > 解析方式。v0 解析兼容分支、旧格式头、旧 builder 均已在 B6 退役并从仓库删除，
 > 现行镜像不再接受 `version == 0`。
 >
@@ -9,7 +9,7 @@
 > - 镜像格式 v2：`Docs/fs/initramfs_format/format_v2_draft.md`
 >   （`header.version == 1`，inode/dentry 树，`src/include/initramfs/fs_format_v2.h`）
 > - 生产者配置：`Docs/fs/initramfs_format/builder_config_v2_draft.md`
->   （`build_utils/initramfs_builder/`）
+>   （`host_tools/initramfs_builder/`）
 >
 > 下列历史正文仅供考古，不作为现行契约。
 
@@ -21,7 +21,7 @@
 
 > 事实来源（2026-12-14，commit `94953a1a`）：
 > - 格式定义：`src/include/initramfs/fs_format.h`
-> - 生产者：`build_utils/initramfs_builder/{builder.cpp,main.cpp}`
+> - 生产者：`host_tools/initramfs_builder/{builder.cpp,main.cpp}`
 > - 构建入口：`scripts/build_image.sh`
 > - UEFI 装载：`../edk2/PlayOSLoaderPkg/main.c`
 > - init 侧锚定：`src/init/init_init.cpp` Phase 2.5
@@ -60,7 +60,7 @@
 `scripts/build_image.sh` 调用：
 
 ```sh
-build-gcc/build_utils/initramfs_builder/initramfs-builder \
+build-gcc/host_tools/initramfs_builder/initramfs-builder \
     --config <abs config.json> \
     --root   <abs PROJECT_ROOT> \
     --out    <abs out/.../initramfs.img>
@@ -645,8 +645,8 @@ PY
 | 格式定义 | `src/include/initramfs/fs_format.h` |
 | 查找实现 | `src/init/initramfs_lookup.cpp` |
 | 查找接口/地址空间说明 | `src/include/init/initramfs_lookup.h` |
-| 构建器 | `build_utils/initramfs_builder/builder.cpp` |
-| 构建器 CLI | `build_utils/initramfs_builder/main.cpp` |
+| 构建器 | `host_tools/initramfs_builder/builder.cpp` |
+| 构建器 CLI | `host_tools/initramfs_builder/main.cpp` |
 | 构建入口 | `scripts/build_image.sh` |
 | 打包配置 | `configs/initramfs_config.json`、`var/initramfs_config.json` |
 | 配置契约 | `Docs/initramfs/initramfs_mkconfig.md` |

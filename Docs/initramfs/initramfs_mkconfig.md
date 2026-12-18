@@ -1,9 +1,9 @@
 > ⚠ **历史存档（v0 已退役，VFS 0.2.1 B6）**
 >
-> 本文档描述旧 v0 `initramfs-builder`（`build_utils/initramfs_builder`）的配置与 CLI，
+> 本文档描述旧 v0 `initramfs-builder`（`host_tools/initramfs_builder`）的配置与 CLI，
 > 该生产者已随 B6 从仓库删除；现行契约以
 > [`Docs/fs/initramfs_format/builder_config_v2_draft.md`](../fs/initramfs_format/builder_config_v2_draft.md)
-> 为准（`build_utils/initramfs_builder`）。现行关键口径：
+> 为准（`host_tools/initramfs_builder`）。现行关键口径：
 > - JSON 顶层只允许 `files`；条目允许 `dest_path` / `src` / 可选 `permission`
 >   （3–4 位八进制字符串，默认 `0644`）/ `uid` / `gid`（uint32，默认 0）；
 > - 目录不写入配置，由 builder 自动合成且固定 `0:0` / `0755`；

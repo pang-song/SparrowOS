@@ -15,8 +15,8 @@ Docs/abi/pagetable_switch.drawio.svg
 
 # ── in-source CMake 构建中间产物 ──────────────────
 src/**/CMakeFiles/
-build_utils/*/CMakeFiles/
-build_utils/*/-MD
+host_tools/*/CMakeFiles/
+host_tools/*/-MD
 
 # ── 可执行文件与构建产物 ──────────────────────────
 *.elf
@@ -28,8 +28,8 @@ build_utils/*/-MD
 test_set_dump
 kspace_vm_table_test
 operation_log_dump
-build_utils/initramfs_builder/initramfs-builder-v2
-build_utils/boot_cfg_blob_builder/boot_cfg_blob_builder
+host_tools/initramfs_builder/initramfs-builder-v2
+host_tools/boot_cfg_blob_builder/boot_cfg_blob_builder
 initramfs.img
 initramfs.tar.gz
 
@@ -53,7 +53,7 @@ cmake_install.cmake
 Makefile
 Makefile.*
 # 独立宿主工具手写 Makefile 例外（CMake 生成物只存在于构建目录）
-!build_utils/initramfs_builder/Makefile
+!host_tools/initramfs_builder/Makefile
 *.cmake
 *.make
 *.ninja
@@ -124,8 +124,8 @@ tmp.txt
 # 用户态测试程序源码在 userland/0.0/，不受此规则影响。
 tests/
 # 独立宿主工具的源码级测试脚本（不是测试产物）
-!build_utils/initramfs_builder/tests/
-!build_utils/initramfs_builder/tests/**
+!host_tools/initramfs_builder/tests/
+!host_tools/initramfs_builder/tests/**
 
 # ── 杂项 ─────────────────────────────────────────
 opencode.jsonc

@@ -21,7 +21,7 @@ LDFLAGS = -lpthread
 ../kshell_v2/%.o: ../kshell_v2/%.cpp
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
-../../build_utils/%.o: ../../build_utils/%.cpp
+../../host_tools/%.o: ../../host_tools/%.cpp
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
 # BCB_16g_stress — 16 GiB / order-22 单 BCB 压测
@@ -196,7 +196,7 @@ init_mem_pipeline_test.o: init_mem_pipeline_test.cpp
 
 IMP_OBJS = init_mem_pipeline_test.o ../init/pages_alloc.o ../init/page_allocator_v2.o \
            ../init/occupied_property_table.o ../utils/os_utils_portable_min.o \
-           ../../build_utils/json_configs_prase.o
+           ../../host_tools/json_configs_prase.o
 init_mem_pipeline_test: $(IMP_OBJS)
 	$(CXX) -o $@ $(IMP_OBJS) $(LDFLAGS) $(IMP_LDFLAGS)
 

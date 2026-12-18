@@ -241,7 +241,7 @@ printf '{"t":"hello","proto":1}\n{"t":"status"}\n' | socat - UNIX-CONNECT:/run/u
 
 ```sh
 # 不构建内核：要求 build-gcc/kernel.elf、out/human/init.elf、
-# build-gcc/build_utils/.../{initramfs-builder,boot_cfg_blob_builder} 已存在
+# build-gcc/host_tools/.../{initramfs-builder,boot_cfg_blob_builder} 已存在
 Tools/spdb/e2e/run-qemu-e2e.sh --accel tcg --timeout 180 --port 34567 --keep
 Tools/spdb/e2e/run-qemu-e2e.sh --accel kvm ...
 ```

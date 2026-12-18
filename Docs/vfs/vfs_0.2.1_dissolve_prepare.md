@@ -56,7 +56,7 @@
 | D8 | `/boot.cfg.blob`：Phase 2.5 拷贝到专属 `panic_property` 物理页；`panic_bbs_t.boot_cfg_pa / boot_cfg_size` 是唯一权威；init/kernel/panic 共用同一物理基址；**硬编码不溶解** |
 | D9 | VFS 不溶解名单硬编码仅两项：`/boot.cfg.blob`、`/ksym_kernel.ksym`；`/kernel.elf`、`/panic.elf`、`/raw_hampper_reasearch.cfg` 及其余文件正常溶解进 tmpfs |
 | D10 | “双桶分配”指 VFS 的 inode hash 桶 + dentry hash 桶（`vfs_view_create()` 内 `dcache_init(256)` / `inode_hash_init(256)`）；溶解必须发生在双桶建好之后 |
-| D11 | 镜像格式 v2（`header.version == 1`）与 builder 配置 v2 已由设计方拍板；新打包器源码在 `build_utils/initramfs_builder/`（commit `26043ced`），当前**尚未接入** `scripts/build_image.sh` |
+| D11 | 镜像格式 v2（`header.version == 1`）与 builder 配置 v2 已由设计方拍板；新打包器源码在 `host_tools/initramfs_builder/`（commit `26043ced`），当前**尚未接入** `scripts/build_image.sh` |
 
 ---
 
@@ -133,9 +133,9 @@ inode_hash_init(256);
 
 ### 2.4 v2 生产端现状
 
-- 源码：`build_utils/initramfs_builder/`（`Makefile`、`initramfs_v2_format.hpp`、
+- 源码：`host_tools/initramfs_builder/`（`Makefile`、`initramfs_v2_format.hpp`、
   `builder.cpp`、`main.cpp`、`tests/test_builder_v2.py`、`README.md`）
-- 构建/测试：`make -C build_utils/initramfs_builder && make -C build_utils/initramfs_builder test`
+- 构建/测试：`make -C host_tools/initramfs_builder && make -C host_tools/initramfs_builder test`
 - 尚未修改 `scripts/build_image.sh` / `configs/` / `src/` / `Docs/` 其他文件。
 
 ---
@@ -308,7 +308,7 @@ Tools/kshell-ci/run-script.sh
   - 无 `asset_names::kimg` / `asset_names::ksymbols` 生产引用；
   - `x86_vecs_deliver_mgr` 仍有 `ksymmanager::name_at`；
   - panic.elf / kernel.elf / boot.cfg 生命周期如 §2.3 预期；
-- 此时镜像仍是 v0，`build_image.sh` 仍调用旧 `build_utils/initramfs_builder`。
+- 此时镜像仍是 v0，`build_image.sh` 仍调用旧 `host_tools/initramfs_builder`。
 
 ---
 
@@ -336,10 +336,10 @@ Tools/kshell-ci/run-script.sh
 ### B1. 新 builder 接线 + 配置权限
 
 1. `scripts/build_image.sh`：
-   - 在树锁内构建新 builder（`make -C build_utils/initramfs_builder` 或加
+   - 在树锁内构建新 builder（`make -C host_tools/initramfs_builder` 或加
      CMake target，二选一，遵守 §1.6 锁范围与固定产物规则）；
    - 调用新 CLI（与旧 CLI 相同：`--config/--root/--out`，全部绝对路径）；
-   - 旧 `build_utils/initramfs_builder` 可留在 CMake 但不再是发布路径，
+   - 旧 `host_tools/initramfs_builder` 可留在 CMake 但不再是发布路径，
      直到 B5 清理。
 2. 配置文件：
    - `configs/initramfs_config.json` 与 `var/initramfs_config.json`（若存在）为
@@ -490,7 +490,7 @@ Tools/kshell-ci/run-script.sh
 
 1. 删除 v2 parser 中的 v0 兼容分支；解析器只接受 `version == 1`；
 2. 旧格式头 `src/include/initramfs/fs_format.h` 退役/替换为 v2 头
-   （注意 `build_utils/initramfs_builder` 若保留编译需要同步处理；不再使用则
+   （注意 `host_tools/initramfs_builder` 若保留编译需要同步处理；不再使用则
    从根 CMake 移除旧 target，或保留仅用于历史构建并明确不再发布）；
 3. 更新文档：
    - `Docs/SparrowOS_user_call/vfs_0_2_draft.md` §7.2/R12（ksym 不再走 VFS、
@@ -578,7 +578,7 @@ Tools/kshell-ci/run-script.sh
 # 判据：无 PANIC；##SCRIPT_DONE##；status=OK / failed=0 / unknown=0 / parse_err=0
 
 # 4) 新 builder 自测（改动生产端/配置时）
-make -C build_utils/initramfs_builder test
+make -C host_tools/initramfs_builder test
 ```
 
 额外验收点：
@@ -624,8 +624,8 @@ make -C build_utils/initramfs_builder test
 | 区域 | 关键路径 |
 |---|---|
 | 镜像/配置契约 | `Docs/fs/initramfs_format/format_v2_draft.md`、`builder_config_v2_draft.md` |
-| 新生产端 | `build_utils/initramfs_builder/`（已实现，未接线） |
-| 旧生产端/构建入口 | `build_utils/initramfs_builder/`、`scripts/build_image.sh` |
+| 新生产端 | `host_tools/initramfs_builder/`（已实现，未接线） |
+| 旧生产端/构建入口 | `host_tools/initramfs_builder/`、`scripts/build_image.sh` |
 | init 镜像锚定/借用 | `src/init/init_init.cpp`、`phase_3a.cpp`、`phase_3b.cpp`、`phase_4_panic_prepare.cpp` |
 | init boot cfg/rh | `src/init/util/init_boot_cfg.cpp`、`src/init/rowhammer/rh_config.cpp` |
 | initramfs 查找/格式 | `src/init/initramfs_lookup.cpp`、`src/include/init/initramfs_lookup.h`、`src/include/initramfs/fs_format.h` |

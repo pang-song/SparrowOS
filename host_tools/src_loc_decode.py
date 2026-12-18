@@ -3,8 +3,8 @@
 # src_loc_decode.py — 源码位置定位码解码器（宿主端，AI 全自动分析管线）
 #
 # 用法：
-#   python3 build_utils/src_loc_decode.py 0x0000123456789ABC
-#   python3 build_utils/src_loc_decode.py 1250994816618671996   (十进制)
+#   python3 host_tools/src_loc_decode.py 0x0000123456789ABC
+#   python3 host_tools/src_loc_decode.py 1250994816618671996   (十进制)
 #
 # 流程：
 #   1. 解析魔法值 u64
@@ -40,7 +40,7 @@ def decode(raw):
 
 def main():
     if len(sys.argv) < 2:
-        print("usage: python3 build_utils/src_loc_decode.py <magic_value>", file=sys.stderr)
+        print("usage: python3 host_tools/src_loc_decode.py <magic_value>", file=sys.stderr)
         return 2
 
     arg = sys.argv[1].strip()

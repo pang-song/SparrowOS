@@ -530,7 +530,7 @@ kswapd_shrink(nr):
      `phase_4_panic_prepare` / `init_boot_cfg` / `rh_config`）以及 kernel 的
      `kptrace.cpp::ksym_private_init`（B4 前一次性读取）；
    - 旧 v0 兼容分支、`src/include/initramfs/fs_format.h`、旧
-     `build_utils/initramfs_builder` 已在 B6 删除，`initramfs_validate` 只接受
+     `host_tools/initramfs_builder` 已在 B6 删除，`initramfs_validate` 只接受
      `version == 1`。
 
 ### 7.3 tmpfs 的 swap 语义
