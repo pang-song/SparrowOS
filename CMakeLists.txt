@@ -126,9 +126,10 @@ add_subdirectory(src/scheduler)
 add_subdirectory(src/ummu)
 add_subdirectory(src/user)          # User_module: int 227 dispatcher + mmap/munmap/exit
 add_subdirectory(src/vfs)           # Vfs_module：VFS core + tmpfs_test 夹具
-# 三端共用 util：boot_util_module（init/panic）+ boot_cfg_view_module
-# （init/kernel/panic）。必须早于 kernel.elf，后者直接引用
+# 三端共用模块：boot_cfg_view_module（boot_cfg_praser）与 boot_util_module
+# （utils，跨世界叶子编组）。必须早于 kernel.elf，后者直接引用
 # $<TARGET_OBJECTS:boot_cfg_view_module>。
+add_subdirectory(src/boot_cfg_praser)
 add_subdirectory(src/utils)
 
 # ksym 符号表生产者（宿主工具，格式见 src/include/abi/ksym_file.h）。
