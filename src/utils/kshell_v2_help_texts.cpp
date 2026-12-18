@@ -427,6 +427,13 @@ const kshell_v2_help_t g_help_texts[] = {
       "  · 带 proc_id + vec：打印该核该向量的函数地址、符号名与计数（vec>255 报错）。\n"
       "  · 与 excstat（架构异常 0..31）独立；excstat reset 不清这张表。纯只读。" },
 
+    { "x2apic_map",
+      "x2apic_map\n"
+      "  示例: x2apic_map    # 打印所有 processor_id -> x2apic_id",
+      "只读打印每个逻辑处理器的 processor_id 到 x2APIC ID 的映射关系。\n"
+      "  · 数据取自各核 gs_complex_t::slots[PROCESSOR_ID_GS_INDEX]（高 32 位为 x2APIC ID）。\n"
+      "  · 逐核输出一行：processor_id / x2apic_id（十进制与十六进制）。" },
+
     // ── RavenFS 测试脚手架（fs/rfs_kshell）──
     { "rfs_trimmed",
       "rfs_trimmed list\n"

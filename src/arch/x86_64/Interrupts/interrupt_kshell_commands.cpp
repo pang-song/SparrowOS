@@ -4,6 +4,7 @@
  *
  * s_int_spec   — 软中断函数表 + 每核软中断递送计数
  * out_int_count — 每核硬件中断函数表 + 递送计数
+ * x2apic_map   — processor_id -> x2apic_id 映射（只读）
  *
  * @note kshell_v2 适配：命令输出改走 exec_log_slice（每条命令一片），
  *       级别用 klog::level_t，不再用旧 kout 流式拼接。
@@ -15,6 +16,7 @@
 #include "arch/x86_64/Interrupt_system/loacl_processor.h"
 #include "arch/x86_64/abi/GS_complex.h"
 #include "arch/x86_64/Interrupt_system/exc_stats.h"
+#include "arch/x86_64/cpuid_intel.h"
 
 // ── 旧 util/kshell.h 的定位常量 ──────────────────────────────────
 // kshell_v2 不再经由该头提供这些常量；按值就地复刻，保持 KURD 的
@@ -243,6 +245,25 @@ KURD_t cmd_out_int_count(const line_t* line, exec_log_slice& out) {
 }
 
 /* ────────────────────────────────────────────────────────────────
+ * x2apic_map — processor_id -> x2apic_id 映射（只读）
+ *
+ * 数据来源：每个 gs_complex_t 的 slots[PROCESSOR_ID_GS_INDEX]
+ * （低 32 位 processor_id，高 32 位 x2APIC ID）。
+ * ──────────────────────────────────────────────────────────────── */
+KURD_t cmd_x2apic_map(const line_t* line, exec_log_slice& out) {
+    (void)line;
+    KURD_t ok = cmd_ok(INFR_LOCATIONS::KSHELL_EVENTS::COMMAND_EXECUTE);
+
+    out.print(klog::level::INFO, "=== processor_id -> x2apic_id ===\n");
+    for (uint32_t p = 0; p < logical_processor_count; ++p) {
+        const uint32_t apicid = tran_get_x2apic_id(p);
+        out.print(klog::level::INFO, "  processor_id %u -> x2apic_id %u (0x%x)\n",
+                  (unsigned)p, (unsigned)apicid, (unsigned)apicid);
+    }
+    return ok;
+}
+
+/* ────────────────────────────────────────────────────────────────
  * excstat [reset] — 每 CPU 硬件异常计数（v0.0.0.2）
  *
  * 计数器由异常入口在硬件事件发生时自增（excstats::count），与日志通道
@@ -318,6 +339,8 @@ static const kshell_v2_cmd_t g_intr_v2_command_table[] = {
         cmd_excstat,      command_risk_level_t::SAFE, false},
     {"out_int_count", "Per-CPU hardware interrupt function table + counters [proc_id] [vec]",
         cmd_out_int_count, command_risk_level_t::SAFE, false},
+    {"x2apic_map",   "processor_id -> x2apic_id mapping (read-only)",
+        cmd_x2apic_map,   command_risk_level_t::SAFE, false},
 };
 
 static constexpr size_t INTR_V2_CMD_COUNT =
