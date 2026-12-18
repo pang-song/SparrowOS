@@ -1,6 +1,18 @@
 # VFS 0.2.1 initramfs 溶解施工指导（draft）
 
-> 更新：2026-12-14
+> 更新：2026-12-15
+>
+> **进度校准（2026-12-15，PM · 收口）**：A1–A3、B0–B6 已全部落地。
+> - B5.2 已按 `Docs/MemoryManagement/uelf_three_host_lazy_load_draft.md` 完成
+>   H-1..H-5 三宿主懒加载重构（`e988f7f9` / `a84c9506` / `27d171e7` /
+>   `2a36a32d` / `7abc7d5c`）：Inode / private_file_t / pure_mem_t 三窗口，装载期
+>   只建 UMMU interval/binding，运行期靠 #PF 懒加载，H1 image/seed host 已淘汰。
+> - B5.1（kshell script 迁 VFS，`d37b05d1`）与 B5.3（netdev/r8169 固件迁 VFS，
+>   `92cf8cde`）已完成。
+> - B4（`64672f49`）已在溶解后用 FPA `free_range` 归还原始 initramfs 页并验证
+>   free_pages 差值；B6（`16ab8315`）已退役 v0 parser / 旧 `fs_format.h` / 旧
+>   builder 并收口文档与测试。运行期消费者已全部脱离 `initramfs_lookup` /
+>   `asset_names::initramfs`。
 > 定位：给新会话的**施工路线图**。记录已拍板决策、当前代码事实、分阶段改动与验收口径；
 > 不是接口契约。镜像/配置契约见：
 > - `Docs/fs/initramfs_format/format_v2_draft.md`（镜像格式 v2，`header.version == 1`）
@@ -443,11 +455,16 @@ Tools/kshell-ci/run-script.sh
    - 当前通过 `asset_find(initramfs)` + `initramfs_lookup` 取 `/scripts/*`；
    - 改为在 `kshell_view` 上走 VFS 打开/读取（保持有界读、无 NUL 假设、
      空脚本降级逻辑不变）；SCRIPT 工厂已在 kshell 线程跑，root 已就绪。
-2. `src/user/elf_image.cpp` + `src/user/uexec.cpp`
-   - `elf_image_load(path, out)` 改为基于调用者的 `vfs_view_t*`（uexec 已从
-     `vfs_kshell_view_acquire()` 取 view）；
-   - 通过 VFS open/stat/read 读取 `/tests/*`（0.2.1 先读入内核缓冲再加载段；
-     mmap 留 0.2.2）；
+2. `src/user/elf_image.cpp` + `src/user/uexec.cpp`（**已被 H-5 取代**）
+   - 原计划“0.2.1 先读入内核缓冲再加载段”作废；按
+     `Docs/MemoryManagement/uelf_three_host_lazy_load_draft.md` 的 H-1..H-5 重构：
+     - `elf_image` 只作为 ELF 元数据读取器，经 `vfs_inode_read_kernel()` 读
+       header/phdr，输出 load_seg + inode 引用，不再整文件拷贝到 `image_pbase`；
+     - `process_map` 按 §4.2 拆 Inode / private_file_t / pure_mem_t 三宿主窗口，
+       装载期只建 interval + binding，不建 PTE/chunk、不预拷贝段内容；
+     - 删除 H1 `ummu_host_image_create` / `ummu_host_seed_create` 与
+       `pure_mem_t::blob_pbase/copy_*`、`PCB.image_pbase` 路径；
+   - 路径经调用者 `vfs_view_t*`（uexec 已从 `vfs_kshell_view_acquire()` 取 view）；
    - 不再访问 initramfs 资产/物理窗口；
    - 确认用户进程与 kshell 同根。
 3. `src/net/netdev_bringup.cpp` + `src/arch/x86_64/core_hardwares/r8169/r8169_kshell_commands.cpp`
@@ -623,14 +640,22 @@ make -C user_utils/initramfs_builder_v2 test
 
 ## 10. 阶段收口检查表
 
-- [ ] Stage A1：kimg 资产删除、低半/trampoline/字体元数据走正式资产、无 p_paddr 回写、借用页归还
-- [ ] Stage A2：ksymbols 资产删除、ksym 私有 `.bss` 结构 + `mem_init()` 后立即初始化、name_at 校验保留、fail-closed
-- [ ] Stage A3：panic.elf / raw_hammer / boot_cfg 生命周期核对
-- [ ] Stage B0：v2 parser + 双版本兼容，TCG 不受影响
-- [ ] Stage B1：build_image 接 v2 builder、配置 0755、init/kernel v2 校验与查找切换
-- [ ] Stage B2：kshell_view root（双桶）前移到 kernel_start，stdio 拆分
-- [ ] Stage B3：v2 溶解 tmpfs，硬编码跳过 `/boot.cfg.blob`、`/ksym_kernel.ksym`，含 kernel.elf/panic.elf/raw_hammer
-- [ ] Stage B4：FPA 归还原始 initramfs 页，释放后无悬垂
-- [ ] Stage B5：kshell script / uexec tests / 网卡固件迁 VFS；boot/init 仅保留 raw lookup
-- [ ] Stage B6：退役 v0/旧 builder 路径、更新文档与测试
-- [ ] 全流程 TCG `##KSH_READY##`、SCRIPT 回归、panic MVP、AP bringup、VFS 可见性/不可见性验收
+- [x] Stage A1：kimg 资产删除、低半/trampoline/字体元数据走正式资产、无 p_paddr 回写、借用页归还（`0b945855`）
+- [x] Stage A2：ksymbols 资产删除、ksym 私有 `.bss` 结构 + `mem_init()` 后立即初始化、name_at 校验保留、fail-closed（`7ea3fa22`）
+- [x] Stage A3：panic.elf / raw_hammer / boot_cfg 生命周期核对（`37bdac2d`）
+- [x] Stage B0：v2 parser + 双版本兼容，TCG 不受影响（`844e9143`）
+- [x] Stage B1：build_image 接 v2 builder、配置 0755、init/kernel v2 校验与查找切换（`e454a305`）
+- [x] Stage B2：kshell_view root（双桶）前移到 kernel_start，stdio 拆分（`15a37ca3`）
+- [x] Stage B3：v2 溶解 tmpfs，硬编码跳过 `/boot.cfg.blob`、`/ksym_kernel.ksym`，含 kernel.elf/panic.elf/raw_hammer（`b7ba3426`）
+- [x] uelf H-1：host 契约收敛（canonical klass / release / range_ok / 通用 host_put）（`e988f7f9`）
+- [x] uelf H-2：inode host 接线 + readpage/read_kernel + `vfs_inode_read_kernel`（`a84c9506`）
+- [x] uelf H-3：tmpfs 页路径收敛 + 稀疏 #PF 懒分配 + max_pages 逻辑容量（`27d171e7`）
+- [x] uelf H-4：`vfs/private_file.{h,cpp}` 懒播种宿主（`2a36a32d`）
+- [x] uelf H-5：uexec/elf_image/process_map 三宿主重构 + 淘汰 H1 image/seed（`7abc7d5c`）
+- [x] Stage B5.1 / B5.3：kshell script（`d37b05d1`）/ 网卡固件（`92cf8cde`）迁 VFS
+- [x] Stage B4：FPA 归还原始 initramfs 页，释放后无悬垂（`64672f49`，依赖 B5.1/B5.3/H-5）
+- [x] Stage B6：退役 v0/旧 builder 路径、更新文档与测试（`16ab8315`）
+- [x] 全流程 TCG `##KSH_READY##`、SCRIPT 回归、panic MVP、AP bringup、VFS 可见性/不可见性验收
+  （注：B4/B6 回归里 TCG `RESULT=KSHELL/REASON=MATCH`、SCRIPT 默认回归与 uexec
+  `uhello`/`ucompat`/`vfs_smoke` 全绿；`panic.mvp` 冒烟与实机 r8169 固件成功路径
+  仍按原计划留实机/专用配置项验收）
