@@ -7,6 +7,11 @@
 > 路径归一化/cwd 继承；`ls/mkdir/rmdir/touch/rm/cat` + 帮助）。K6 KURD 细分仍待
 > 独立会话编排；尚未进入 `_spec.md` 冻结流程。
 >
+> 2026-12-18 追加（设计方需求，覆盖原「不做 `ls` 选项矩阵」口径）：`ls` 支持短选项
+> `-a`（含隐藏项/`.`/`..`）、`-l`（权限/uid/gid/大小/mtime/软链接目标）、`-h`
+> （与 `-l` 合用的 K/M/G/T/P/E 可读大小），并按条目类型以 SGR 着色（SCREEN 解释、
+> 0xE9 镜像保留原始序列）。
+>
 > 关联：
 > - `Docs/SparrowOS_user_call/kshell_archipelago_multiproc_draft.md`（§5 末尾已登记「群岛完成后再做 VFS 经典命令」；本稿是那一跳的细化）
 > - `Docs/vfs/vfs_0.2.0.1_vfs_usercall.md` / `Docs/vfs/vfs_0.2.0.2_usercall_draft.md`（D-1 cwd、open/namei 契约）
@@ -240,7 +245,7 @@ const path_t* cwd = nullptr;
 |---|---|---|---|---|
 | `pwd` | `pwd` | SAFE | §4.5 | `<cwd>\n` |
 | `cd` | `cd [path]` | SAFE | §4.4 | 无 |
-| `ls` | `ls [path]` | SAFE | 0 参 = 会话 cwd；1 参 = 解析路径；`vfs_open(view, base, p, O_RDONLY|O_DIRECTORY, 0, &f)`；循环 `vfs_getdents(f, buf, 4096)`，按 `d_reclen` 拆条目，跳过 `.` 和 `..`，每个名字打印一行 `<name>\n`；直到返回 0；任何出口 `vfs_file_put`。**只接受目录**（文件 → ENOTDIR）。不排序（保持后端顺序）。缓冲区 4 KiB 堆分配/命令，退出释放 | 每项一行 |
+| `ls` | `ls [-a] [-l] [-h] [path]` | SAFE | 0 参 = 会话 cwd；1 参 = 解析路径；`vfs_open(view, base, p, O_RDONLY|O_DIRECTORY, 0, &f)`；循环 `vfs_getdents(f, buf, 4096)`，按 `d_reclen` 拆条目；无 `-a` 跳过 `.` 开头条目，`-a` 全显；逐项 `vfs_stat(AT_SYMLINK_NOFOLLOW)` 判类型上色，`-l` 打印权限/nlink/uid/gid/大小/mtime/名字（软链接附 `->` 目标），`-h` 换算可读单位；直到返回 0；任何出口 `vfs_file_put`。**只接受目录**（文件 → ENOTDIR）。不排序（保持后端顺序）。缓冲区 4 KiB 堆分配/命令，退出释放 | 每项一行 |
 | `mkdir` | `mkdir <path>` | WARNING | token_count==2；`vfs_mkdir(view, base, p, 0755)`；不自动建父目录（父缺 → ENOENT）；不 `-p` | 无 |
 | `rmdir` | `rmdir <path>` | WARNING | token_count==2；先解析目标并做**会话 cwd 守卫**：解析结果（`VFS_WALK_DIRECTORY` 或 `NOFOLLOW` 后比较 `mnt/dentry`）等于当前会话 cwd → 报 `rmdir: <path>: EBUSY` 拒绝（避免删掉会话 cwd）；否则 `vfs_rmdir(view, base, p)`；非空 → ENOTEMPTY；对文件 → ENOTDIR；解析用 `path_put` 收尾 | 无 |
 | `touch` | `touch <path>` | WARNING | token_count==2；`vfs_open(view, base, p, O_WRONLY|O_CREAT, 0644, &f)` 成功即 `vfs_file_put(f)`；**已有文件不改 mtime/内容**（帮助明确） | 无 |

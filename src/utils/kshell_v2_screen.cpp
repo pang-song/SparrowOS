@@ -1176,6 +1176,63 @@ int build_prefix(char* p, uint32_t seq, uint64_t ts_us, uint8_t lvl)
     return n;
 }
 
+// ── §8 body 内的 SGR（CSI ... m）解释：屏幕按色输出，0xE9 原样镜像
+//   命令正文用最小 ANSI SGR 标记条目类型（如 ls 的目录/软链接/可执行）。
+//   解释仅发生在 SCREEN 渲染路径；0xE9 字节镜像保留原始序列，方便宿主
+//   日志终端复现颜色。解析失败/未知参数回落到记录级别色，不绘制 ESC 字符。
+constexpr uint32_t SGR_NORMAL[8] = {
+    0xFF606060, 0xFFFF7070, 0xFF70E070, 0xFFFFD040,
+    0xFF7090FF, 0xFFD070D0, 0xFF60D0D0, 0xFFD0D0D0,
+};
+constexpr uint32_t SGR_BRIGHT[8] = {
+    0xFFA0A0A0, 0xFFFF9090, 0xFF90F090, 0xFFFFFF70,
+    0xFF90B0FF, 0xFFF090F0, 0xFF90E8E8, 0xFFFFFFFF,
+};
+
+void sgr_apply_one(int code, uint32_t& cur, uint32_t base, bool& bold)
+{
+    if (code == 0) { cur = base; bold = false; return; }
+    if (code == 1) { bold = true; return; }
+    if (code == 22) { bold = false; return; }
+    if (code == 39) { cur = base; return; }
+    if (code >= 30 && code <= 37) {
+        const int idx = code - 30;
+        cur = bold ? SGR_BRIGHT[idx] : SGR_NORMAL[idx];
+        return;
+    }
+    if (code >= 90 && code <= 97) {
+        cur = SGR_BRIGHT[code - 90];
+        return;
+    }
+    // 背景色 / 其它 SGR 不影响前景色 → 忽略
+}
+
+uint32_t sgr_apply(const char* p, int len, uint32_t cur, uint32_t base, bool& bold)
+{
+    int i = 0;
+    while (i <= len) {
+        int v = 0;
+        bool has = false;
+        while (i < len && p[i] >= '0' && p[i] <= '9') {
+            v = v * 10 + (p[i] - '0');
+            has = true;
+            ++i;
+        }
+        if (i == len) {
+            sgr_apply_one(has ? v : 0, cur, base, bold);
+            break;
+        }
+        if (p[i] == ';') {
+            sgr_apply_one(has ? v : 0, cur, base, bold);
+            ++i;
+            if (i == len) { sgr_apply_one(0, cur, base, bold); break; }
+            continue;
+        }
+        break;  // 非法字符：放弃本序列剩余部分
+    }
+    return cur;
+}
+
 void emit_visit(const exec_log_record* rec, void* ud)
 {
     screen_ctx*     c   = static_cast<screen_ctx*>(ud);
@@ -1188,13 +1245,44 @@ void emit_visit(const exec_log_record* rec, void* ud)
     const bool need_nl = (rec->len == 0 || rec->body[rec->len - 1] != '\n');
     c->body = S.print(c->body, pfx, (size_t)n, col, screen_fe_cfg::BG, true);
     if (rec->len && rec->body)
-        c->body = S.print(c->body, rec->body, rec->len, col, screen_fe_cfg::BG, true);
+    {
+        const char* body = rec->body;
+        uint32_t cur = col;
+        bool bold = false;
+        uint16_t i = 0;
+        uint16_t seg = 0;
+        while (i < rec->len)
+        {
+            if (body[i] == '\x1b' && i + 1 < rec->len && body[i + 1] == '[')
+            {
+                uint16_t j = static_cast<uint16_t>(i + 2);
+                while (j < rec->len && body[j] != 'm' &&
+                       body[j] >= 0x20 && body[j] <= 0x3f)
+                    ++j;
+                if (j < rec->len && body[j] == 'm')
+                {
+                    if (i > seg)
+                        c->body = S.print(c->body, body + seg, i - seg,
+                                          cur, screen_fe_cfg::BG, true);
+                    cur = sgr_apply(body + i + 2, j - i - 2, cur, col, bold);
+                    i = static_cast<uint16_t>(j + 1);
+                    seg = i;
+                    continue;
+                }
+            }
+            ++i;
+        }
+        if (seg < rec->len)
+            c->body = S.print(c->body, body + seg, rec->len - seg,
+                              cur, screen_fe_cfg::BG, true);
+    }
     if (need_nl)
     {
         const char nl = '\n';
         c->body = S.print(c->body, &nl, 1, col, screen_fe_cfg::BG, true);
     }
     // §2.2 0xE9 镜像：前缀 + body 逐字节 out（与屏幕同序同文，\n → \r\n）
+    // 注意这里保留 body 原始字节（含 SGR 序列），供宿主终端还原颜色。
     dbgcon_puts(pfx, (size_t)n);
     if (rec->len && rec->body) dbgcon_puts(rec->body, rec->len);
     if (need_nl) dbgcon_puts("\n", 1);

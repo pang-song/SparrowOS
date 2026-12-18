@@ -38,10 +38,15 @@
 #include "vfs/file.h"            // vfs_file_put
 #include "vfs/kshell_view.h"     // vfs_kshell_view_borrow
 #include "vfs/namei.h"           // vfs_path_walk / VFS_WALK_NOFOLLOW
-#include "vfs/open.h"            // vfs_open / mkdir / rmdir / unlink / read
+#include "vfs/namespace.h"       // vfs_readlink
+#include "vfs/open.h"            // vfs_open / mkdir / rmdir / unlink / read / vfs_stat
 #include "vfs/path.h"            // VFS_PATH_MAX / path_t / path_put
 #include "vfs/readdir.h"         // vfs_getdents
 #include "vfs/view.h"            // vfs_view_t
+
+#include "ktime.h"                              // macro_tm
+#include "arch/x86_64/core_hardwares/rtc.h"     // epoch_sec_to_macro_tm
+#include "log/vprintkv2.h"                      // klog::format_to
 
 namespace {
 
@@ -218,28 +223,174 @@ KURD_t cmd_cd(const line_t* line, exec_log_slice& out)
     return KURD_t{};
 }
 
-/* ── ls [path] ───────────────────────────────────────────────────
- * 0 参 = 会话 cwd；1 参 = 路径。只接受目录；每项一行纯名字（不排序、跳过
- * `.`/`..`，d_name 按 d_reclen 截长度后拷进 NUL 结尾缓冲再打印）。§7.2/§7.3 */
+/* ── ls [-a] [-l] [-h] [path] ────────────────────────────────────
+ * 选项短选项可合并（-alh / -la ...），`--` 结束选项解析。
+ *   -a：显示全部条目（含 `.`、`..` 与 . 开头的隐藏文件）；
+ *   -l：长格式（类型+权限、nlink、uid、gid、大小、mtime、名字[→链接目标]）；
+ *   -h：与 -l 合用，大小按 K/M/G/T/P/E 易读单位显示。
+ * 输出按条目类型着色（SGR 序列进入 exec_log_slice body，SCREEN 解释上色，
+ * 0xE9 镜像保留原始字节）；不带 -a 时跳过所有 `.` 开头条目。 */
+struct ls_options_t {
+    bool all = false;
+    bool long_fmt = false;
+    bool human = false;
+};
+
+const char* ls_color_for_mode(uint32_t mode)
+{
+    const uint32_t type = mode & S_IFMT;
+    if (type == S_IFDIR) return "\x1b[1;34m";                     // 目录：亮蓝
+    if (type == S_IFLNK) return "\x1b[1;36m";                     // 软链接：亮青
+    if (type == S_IFIFO) return "\x1b[33m";                       // FIFO：黄
+    if (type == S_IFSOCK) return "\x1b[35m";                      // socket：品红
+    if (type == S_IFCHR || type == S_IFBLK) return "\x1b[1;33m";  // 设备：亮黄
+    if (type == S_IFREG && (mode & 0111u) != 0)
+        return "\x1b[1;32m";                                      // 可执行：亮绿
+    return "";                                                    // 普通文件：级别默认色
+}
+
+uint32_t ls_mode_from_dtype(uint8_t dt)
+{
+    switch (dt) {
+        case DT_DIR: return S_IFDIR;
+        case DT_LNK: return S_IFLNK;
+        case DT_FIFO: return S_IFIFO;
+        case DT_SOCK: return S_IFSOCK;
+        case DT_CHR: return S_IFCHR;
+        case DT_BLK: return S_IFBLK;
+        case DT_REG: return S_IFREG;
+        default: return S_IFREG;
+    }
+}
+
+void ls_format_mode(uint32_t mode, char out[11])
+{
+    char type = '-';
+    switch (mode & S_IFMT) {
+        case S_IFDIR: type = 'd'; break;
+        case S_IFLNK: type = 'l'; break;
+        case S_IFIFO: type = 'p'; break;
+        case S_IFSOCK: type = 's'; break;
+        case S_IFCHR: type = 'c'; break;
+        case S_IFBLK: type = 'b'; break;
+        default: type = '-'; break;
+    }
+    out[0] = type;
+    const uint32_t bits[9] = {
+        S_IRUSR, S_IWUSR, S_IXUSR,
+        S_IRGRP, S_IWGRP, S_IXGRP,
+        S_IROTH, S_IWOTH, S_IXOTH,
+    };
+    for (int i = 0; i < 9; ++i)
+        out[1 + i] = (mode & bits[i]) != 0 ? "rwx"[i % 3] : '-';
+    if ((mode & S_ISUID) != 0)
+        out[3] = (mode & S_IXUSR) != 0 ? 's' : 'S';
+    if ((mode & S_ISGID) != 0)
+        out[6] = (mode & S_IXGRP) != 0 ? 's' : 'S';
+    if ((mode & S_ISVTX) != 0)
+        out[9] = (mode & S_IXOTH) != 0 ? 't' : 'T';
+    out[10] = '\0';
+}
+
+void ls_format_size(uint64_t bytes, bool human, char* out, uint32_t cap)
+{
+    if (!human || bytes < 1024u) {
+        klog::format_to(out, cap, "%llu", static_cast<unsigned long long>(bytes));
+        return;
+    }
+    static const char units[] = "KMGTPE";
+    uint64_t div = 1024u;
+    int ui = 0;
+    while (ui < 5 && bytes >= div * 1024u) {
+        div *= 1024u;
+        ++ui;
+    }
+    const uint64_t whole = bytes / div;
+    const uint64_t rem = bytes % div;
+    uint64_t tenth = (rem * 10u + div / 2u) / div;
+    if (whole < 10u) {
+        uint64_t w = whole;
+        if (tenth >= 10u) { ++w; tenth = 0; }
+        klog::format_to(out, cap, "%llu.%llu%c",
+                        static_cast<unsigned long long>(w),
+                        static_cast<unsigned long long>(tenth), units[ui]);
+    } else {
+        klog::format_to(out, cap, "%llu%c",
+                        static_cast<unsigned long long>((bytes + div / 2u) / div),
+                        units[ui]);
+    }
+}
+
+void ls_format_mtime(int64_t sec, char* out, uint32_t cap)
+{
+    macro_tm tm{};
+    epoch_sec_to_macro_tm(sec > 0 ? static_cast<uint64_t>(sec) : 0u, 0, &tm);
+    klog::format_to(out, cap, "%04u-%02u-%02u %02u:%02u:%02u",
+                    static_cast<unsigned>(tm.year),
+                    static_cast<unsigned>(tm.month),
+                    static_cast<unsigned>(tm.day),
+                    static_cast<unsigned>(tm.hour),
+                    static_cast<unsigned>(tm.minute),
+                    static_cast<unsigned>(tm.second));
+}
+
 KURD_t cmd_ls(const line_t* line, exec_log_slice& out)
 {
-    if (line == nullptr || line->token_count < 1 || line->token_count > 2) {
-        out.print(klog::level::ERROR, "ls: usage: ls [path]\n");
+    if (line == nullptr || line->token_count < 1) {
+        out.print(klog::level::ERROR,
+                  "ls: usage: ls [-a] [-l] [-h] [path]\n");
         return fs_cmd_fail(OS_INVALID_PARAMETER);
     }
 
+    ls_options_t opt;
+    const token_t* path_tk = nullptr;
+    bool end_opts = false;
+    for (uint32_t ti = 1; ti < line->token_count; ++ti) {
+        const token_t& tk = line->tokens[ti];
+        if (tk.str == nullptr || tk.len == 0) continue;
+
+        const bool is_option = !end_opts && tk.len > 1 && tk.str[0] == '-';
+        if (is_option) {
+            if (tk.len == 2 && tk.str[1] == '-') {
+                end_opts = true;
+                continue;
+            }
+            if (tk.str[1] == '-') {
+                out.print(klog::level::ERROR, "ls: unsupported option\n");
+                return fs_cmd_fail(OS_INVALID_PARAMETER);
+            }
+            for (uint32_t i = 1; i < tk.len; ++i) {
+                const char c = tk.str[i];
+                if (c == 'a')      opt.all = true;
+                else if (c == 'l') opt.long_fmt = true;
+                else if (c == 'h') opt.human = true;
+                else {
+                    out.print(klog::level::ERROR,
+                              "ls: invalid option: -%c\n", c);
+                    return fs_cmd_fail(OS_INVALID_PARAMETER);
+                }
+            }
+            continue;
+        }
+        if (path_tk != nullptr) {
+            out.print(klog::level::ERROR,
+                      "ls: usage: ls [-a] [-l] [-h] [path]\n");
+            return fs_cmd_fail(OS_INVALID_PARAMETER);
+        }
+        path_tk = &tk;
+    }
+
     char path[VFS_PATH_MAX];
-    if (line->token_count == 1) {
+    if (path_tk == nullptr) {
         path[0] = '.';
         path[1] = '\0';
     } else {
-        const token_t& tk = line->tokens[1];
-        if (tk.str == nullptr || tk.len == 0) {
+        if (path_tk->str == nullptr || path_tk->len == 0) {
             out.print(klog::level::ERROR, "ls: empty path\n");
             return fs_cmd_fail(OS_INVALID_PARAMETER);
         }
-        if (tk.len > VFS_PATH_MAX - 1 ||
-            !copy_path_token(tk, path, sizeof(path))) {
+        if (path_tk->len > VFS_PATH_MAX - 1 ||
+            !copy_path_token(*path_tk, path, sizeof(path))) {
             out.print(klog::level::ERROR, "ls: path too long\n");
             return fs_cmd_fail(ENAMETOOLONG_V);
         }
@@ -257,16 +408,27 @@ KURD_t cmd_ls(const line_t* line, exec_log_slice& out)
                             O_RDONLY | O_DIRECTORY, 0, &f);
     if (rc != 0) return fs_cmd_err(out, "ls", path, rc);
 
+    /* 目录路径解析（供逐项 stat/readlink 作 base；不跟随最终项已无必要，
+     * 目标必须是目录，跟随符号链接后使用）。 */
+    path_t dirpath{nullptr, nullptr};
+    const int wrc = vfs_path_walk(view, base, path, 0, &dirpath);
+    if (wrc != 0) {
+        vfs_file_put(f);
+        return fs_cmd_err(out, "ls", path, wrc);
+    }
+
     /* 单次堆分配：前 4096 B 目录项缓冲 + 后 4096 B d_name 拷贝缓冲。
      * 不把两块 4 KiB 压进 kshell 私有栈（§10 栈纪律）。 */
     char* scratch = new char[static_cast<size_t>(FS_IO_CHUNK) * 2u];
     if (scratch == nullptr) {
+        path_put(dirpath);
         vfs_file_put(f);
         out.print(klog::level::ERROR, "ls: no memory\n");
         return fs_cmd_fail(ENOMEM_V);
     }
     char* const dbuf = scratch;
     char* const name = scratch + FS_IO_CHUNK;
+    char link_target[512];
 
     KURD_t fail_ret{};
     bool failed = false;
@@ -291,20 +453,74 @@ KURD_t cmd_ls(const line_t* line, exec_log_slice& out)
             uint32_t nlen = 0;
             while (nlen < maxlen && de->d_name[nlen] != '\0') ++nlen;
 
-            const bool is_dot = (nlen == 1 && de->d_name[0] == '.');
-            const bool is_dotdot =
-                (nlen == 2 && de->d_name[0] == '.' && de->d_name[1] == '.');
-            if (!is_dot && !is_dotdot) {
+            if (opt.all || nlen == 0 || de->d_name[0] != '.') {
                 /* d_name 不保证 NUL 结尾：按实数长度拷进 NUL 结尾缓冲。 */
                 for (uint32_t i = 0; i < nlen; ++i) name[i] = de->d_name[i];
                 name[nlen] = '\0';
-                out.print(klog::level::INFO, "%s\n", name);
+
+                sparrow_stat st{};
+                const bool have_st =
+                    (vfs_stat(view, &dirpath, name,
+                              AT_SYMLINK_NOFOLLOW, &st) == 0);
+                const uint32_t mode =
+                    have_st ? st.st_mode : ls_mode_from_dtype(de->d_type);
+                const char* color = ls_color_for_mode(mode);
+                const bool is_link = ((mode & S_IFMT) == S_IFLNK);
+
+                if (!opt.long_fmt) {
+                    out.print(klog::level::INFO, "%s%s\x1b[0m\n",
+                              color, name);
+                } else if (!have_st) {
+                    out.print(klog::level::INFO,
+                              "?????????? ? ? ? ? ? %s%s\x1b[0m\n",
+                              color, name);
+                } else {
+                    char perms[11];
+                    ls_format_mode(st.st_mode, perms);
+                    char size_str[32];
+                    const uint64_t size =
+                        st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0u;
+                    ls_format_size(size, opt.human, size_str,
+                                   static_cast<uint32_t>(sizeof(size_str)));
+                    char time_str[32];
+                    ls_format_mtime(st.st_mtim.tv_sec, time_str,
+                                    static_cast<uint32_t>(sizeof(time_str)));
+                    bool have_target = false;
+                    if (is_link) {
+                        const int tl = vfs_readlink(view, &dirpath, name,
+                                                    link_target,
+                                                    sizeof(link_target) - 1u);
+                        if (tl >= 0) {
+                            link_target[tl] = '\0';
+                            have_target = true;
+                        }
+                    }
+                    if (have_target) {
+                        out.print(klog::level::INFO,
+                                  "%s %u %u %u %s %s %s%s\x1b[0m -> %s\n",
+                                  perms,
+                                  static_cast<unsigned>(st.st_nlink),
+                                  static_cast<unsigned>(st.st_uid),
+                                  static_cast<unsigned>(st.st_gid),
+                                  size_str, time_str, color, name,
+                                  link_target);
+                    } else {
+                        out.print(klog::level::INFO,
+                                  "%s %u %u %u %s %s %s%s\x1b[0m\n",
+                                  perms,
+                                  static_cast<unsigned>(st.st_nlink),
+                                  static_cast<unsigned>(st.st_uid),
+                                  static_cast<unsigned>(st.st_gid),
+                                  size_str, time_str, color, name);
+                    }
+                }
             }
             off += static_cast<int>(reclen);
         }
     }
 
     delete[] scratch;
+    path_put(dirpath);
     vfs_file_put(f);
     return failed ? fail_ret : KURD_t{};
 }
@@ -484,7 +700,7 @@ const kshell_v2_cmd_t g_fs_v2_command_table[] = {
      command_risk_level_t::SAFE, false},
     {"cd", "Change session cwd: cd [path] (no arg = $HOME)", cmd_cd,
      command_risk_level_t::SAFE, false},
-    {"ls", "List directory entries: ls [path]", cmd_ls,
+    {"ls", "List directory entries: ls [-a] [-l] [-h] [path]", cmd_ls,
      command_risk_level_t::SAFE, false},
     {"mkdir", "Create a directory (0755, no -p): mkdir <path>", cmd_mkdir,
      command_risk_level_t::WARNING, false},

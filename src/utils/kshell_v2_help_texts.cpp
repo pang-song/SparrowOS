@@ -95,13 +95,19 @@ const kshell_v2_help_t g_help_texts[] = {
 
     // ── kshell VFS 日常命令（kshell_fs_commands.cpp，跳 B）──
     { "ls",
-      "ls [path]\n"
+      "ls [-a] [-l] [-h] [path]\n"
       "  示例: ls /tests\n"
-      "  示例: cd /a; ls",
-      "列出目录项（每项一行纯名字，不含 . / ..，不排序，保持后端顺序）。\n"
-      "  · 不带参数：列出当前会话 cwd；带一个 path：相对/绝对路径均可（相对 cwd 解析）。\n"
+      "  示例: ls -a\n"
+      "  示例: ls -lh /tests\n"
+      "  示例: cd /a; ls -l",
+      "列出目录项（不排序，保持后端顺序；按类型着色：目录蓝、软链接青、可执行绿等）。\n"
+      "  · 不带 path：列出当前会话 cwd；带 path：相对/绝对路径均可（相对 cwd 解析）。\n"
+      "  · 短选项可合并（-alh）：\n"
+      "      -a  显示所有条目，包括 `.`、`..` 与 . 开头的隐藏文件；\n"
+      "      -l  长格式：类型+权限、nlink、uid、gid、大小、mtime、名字（软链接附 -> 目标）；\n"
+      "      -h  与 -l 合用，大小显示为 K/M/G/T/P/E 易读单位。\n"
+      "  · `--` 结束选项解析；未知选项报 invalid option。\n"
       "  · 只接受目录：不存在 → ENOENT，普通文件 → ENOTDIR；输出走 INFO。\n"
-      "  · 不支持任何选项（-l/-a/-R 等一律当普通路径处理）；不解析 -。\n"
       "  · 路径长度 ≤4095，不能含空格/Tab（tokenizer 本轮无引号/转义）。\n"
       "  · 所有岛与 kshell 共享同一个 view；只读 SAFE。" },
 
