@@ -42,7 +42,7 @@ get_filename_component(EDK2_DIR ${CMAKE_SOURCE_DIR}/../edk2 ABSOLUTE)
 # 用 add_custom_command 将 bootloader 的输出与源文件绑定
 add_custom_command(
     OUTPUT  ${PLAYOSLOADER_OUT}
-    COMMAND ${CMAKE_SOURCE_DIR}/build_bootloader.sh ${EDK2_DIR}
+    COMMAND ${CMAKE_SOURCE_DIR}/scripts/build_bootloader.sh ${EDK2_DIR}
 
     COMMENT "Building PlayOS UEFI bootloader"
     WORKING_DIRECTORY ${EDK2_DIR}

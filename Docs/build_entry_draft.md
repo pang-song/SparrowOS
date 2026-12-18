@@ -195,7 +195,7 @@ boot_cfg_blob_builder --in <abs input.cfg> --out <abs output.blob>
 - 加锁顺序固定为**先树锁、后共享锁**；因为 fail-fast，不存在等待环；
 - 若 `outsbmodules/gnu-efi` 也跨树共享，同样给它一把共享锁；若每树独立
   submodule，则树锁已够；
-- `build.sh`、`onekey_local_test.sh`、CI 包装脚本必须走同一套锁；
+- `build.sh`、CI 包装脚本必须走同一套锁；
   裸 `cmake --build` / 裸 `make` 属“专家模式”，不保证互斥，文档明确写死；
 - 拿不到锁时打印持有者提示（锁文件路径 + 当前树），非 0 退出，不重试；
 - Ninja 只是生成器选择，不改变锁语义：Ninja 在单次构建内部并行，树锁保证
@@ -253,7 +253,7 @@ Config / 文档：
 
 调用点：
 
-- `onekey_local_test.sh`：`make kernel_resources` → `scripts/build_image.sh`
+- （旧 `onekey_local_test.sh` 已删除，直接走 `scripts/build_image.sh` 管线）
   （同时处理其中的 `git pull`，违反本地 git 纪律）；
 - `Docs/CONSTITUTION.md`：
   - §1.2：构建入口固定 `build-gcc/`，TCG 读

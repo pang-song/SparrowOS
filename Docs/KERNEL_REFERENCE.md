@@ -253,7 +253,7 @@ INIT_HEAP_SIZE = 2M
 |------|------|----------|
 | gnu-efi | `outsbmodules/` git submodule | ExternalProject（`Build_IN_SOURCE TRUE`，跳过 configure） |
 | tinySTL | `outsbmodules/` | 内核独立编译（部分测试用）；疑似不活跃 |
-| EDK2（PlayOS bootloader） | `../edk2/PlayOSLoaderPkg` | `build_bootloader.sh` 外部脚本编译 |
+| EDK2（PlayOS bootloader） | `../edk2/PlayOSLoaderPkg` | `scripts/build_bootloader.sh` 外部脚本编译 |
 
 已知外部引用（从 CMakeLists.txt 可见）：
 

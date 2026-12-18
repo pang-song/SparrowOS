@@ -582,7 +582,7 @@ GCC 本来能抓这类错误（`-Wclass-memaccess`），但它只在**类型可�
 | 宿主单测 | `src/tests/`（CMake / Makefile，产物在 `build*/`） | 本文 §1.2 第 3 条 |
 | VM 启动（人类路径） | `scripts/run/human_launch.sh <Debug\|Release>`（先 build 到 `out/human_launch/`，再装 A 盘工作副本） | `Docs/CICD/vm_resources_req.md` |
 | 真机安装（LpVice 等） | **必须走机器 profile 管线**：`../real_mechain_test/scripts/build_sparrow_image.sh <machine>` → `scripts/deploy_sparrow_esp.sh <machine> --apply`（机器专属 `/boot.cfg.blob` + `/firmware/rtl8168h-2.fw` 由 `machines/<m>/machine.json` 叠加） | `real_mechain_test/scripts/`、`machines/<m>/machine.json` |
-| 真机安装（旧路径，仅限无 profile 的机器） | `../installandtestonthismechain.sh`、`onekey_local_test.sh`（拷 `kernel/out/human/initramfs.img`：**不含机器 boot.cfg 与网卡固件**） | 同上 |
+| 真机安装（旧路径，仅限无 profile 的机器） | `../installandtestonthismechain.sh`（拷 `kernel/out/human/initramfs.img`：**不含机器 boot.cfg 与网卡固件**） | 同上 |
 
 **前端默认口径**（2026-12-18 大精简修宪 —— 启动脚本只留 3 个，统一在
 `kernel/scripts/run/`，各自 boot.cfg/json 硬编码在 `kernel/configs/`）：
