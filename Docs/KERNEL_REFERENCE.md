@@ -167,7 +167,7 @@ kernel/
 | `kshell_v2.h` | v2 内核 Shell（纯静态类，回调式） |
 | `kshell_v2_ci.h` / `kshell_v2_frontends.h` | CI 魔法断点前端 / 前端选择与降级 |
 | `kshell_v2_help.h` | 帮助系统 |
-| `kshell_v2_screen.h` / `shell_screen.h` / `vfb.h` | SCREEN 前端、屏幕管理器、虚拟帧缓冲 |
+| `kshell_v2_screen.h` / `shell_screen.h` | SCREEN 前端、屏幕管理器 |
 | `textConsole.h`（`include/console/`） | GOP 文本控制台 |
 
 ### 其它目录

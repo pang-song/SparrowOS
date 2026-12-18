@@ -21,8 +21,6 @@
 #include "memory/kpoolmemmgr.h"
 #include "memory/AddresSpace.h"
 #include "memory/pgtable_page.h"
-#include "ummu/fault.h"                 // 测试注入：ummu_fault_inject_set
-#include "ummu/ummu.h"                  // 测试钩子：ummu_anon_max_order_set
 
 // ── 辅助 ────────────────────────────────────────────────────────
 
@@ -798,52 +796,6 @@ KURD_t cmd_meminfo(const line_t* line, exec_log_slice& out)
     return KURD_t{};
 }
 
-// ── ummu_inject —— 测试专用：按 VMA 页序号注入补页失败 ────────────
-// 用法：ummu_inject <page_index|off>
-//   命中时 ummu_fault_default 在取页前走 ummu_fault_kill_current，
-//   用于覆盖 user_fault_kill_from_uctx 终止出口（见 ummu/fault.h）。
-KURD_t cmd_ummu_inject(const line_t* line, exec_log_slice& out) {
-    if (line == nullptr || line->token_count < 2) {
-        out.print(klog::level::ERROR, "Usage: ummu_inject <page_index|off>\n");
-        return KURD_t{};
-    }
-    int32_t idx = -1;
-    if (!tok_eq(line->tokens[1], "off")) {
-        uint64_t v = 0;
-        if (!token_to_uint64(line->tokens[1], &v) || v > 4096) {
-            out.print(klog::level::ERROR,
-                      "ummu_inject: page_index must be 0..4096 or 'off'\n");
-            return KURD_t{};
-        }
-        idx = (int32_t)v;
-    }
-    ummu_fault_inject_set(idx);
-    out.print(klog::level::NOTICE, "ummu_inject: page_index=%d (%s)\n",
-              (int)idx, idx < 0 ? "off" : "armed");
-    return KURD_t{};
-}
-
-// ── ummu_order_max —— 测试专用：anon 预取 order 上限（#PF A/B 对照）──
-// 用法：ummu_order_max [0..18]（无参 = 打印当前值）
-//   3 = 偏好 32 KiB（默认）；0 = 退回逐页分配。与 excstat 配合：
-//   reset → uexec 探路程序 → 比较 vec14 user 计数。
-KURD_t cmd_ummu_order_max(const line_t* line, exec_log_slice& out) {
-    if (line == nullptr || line->token_count < 2) {
-        out.print(klog::level::NOTICE, "ummu_order_max: %u (2^order pages/fault)\n",
-                  (unsigned)ummu_anon_max_order_get());
-        return KURD_t{};
-    }
-    uint64_t v = 0;
-    if (!token_to_uint64(line->tokens[1], &v) || v > 18) {
-        out.print(klog::level::ERROR, "ummu_order_max: order must be 0..18\n");
-        return KURD_t{};
-    }
-    ummu_anon_max_order_set((uint8_t)v);
-    out.print(klog::level::NOTICE, "ummu_order_max: set to %llu (%llu pages/fault)\n",
-              (unsigned long long)v, (unsigned long long)(1ull << v));
-    return KURD_t{};
-}
-
 // ── tlbstat ──────────────────────────────────────────────────
 // 用户态 AddressSpace 定向 TLB shootdown 只读观测（tlbstat [reset]）。
 // 稳定 key=value 行，供脚本解析 delta；reset 清零全局 last_* 与每核计数。
@@ -919,10 +871,6 @@ static const kshell_v2_cmd_t g_mem_v2_command_table[] = {
         cmd_vminfo,      command_risk_level_t::SAFE, false},
     {"meminfo",     "Memory resource snapshot: FPA / heap / MMU [-v for detail]",
         cmd_meminfo,     command_risk_level_t::SAFE, false},
-    {"ummu_inject", "Test-only: fail lazy #PF fetch on VMA page <n|off>",
-        cmd_ummu_inject, command_risk_level_t::WARNING, false},
-    {"ummu_order_max", "Test-only: anon #PF prefetch order cap [0..18]",
-        cmd_ummu_order_max, command_risk_level_t::WARNING, false},
     {"tlbstat",    "User AS targeted TLB shootdown stats: tlbstat [reset]",
         cmd_tlbstat,     command_risk_level_t::SAFE, false},
 };

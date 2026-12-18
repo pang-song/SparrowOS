@@ -131,7 +131,7 @@ KURD_t ummu_fetch_page_error(uint16_t reason);
 
 /* ── 测试钩子：anon #PF 预取 order 上限 ──
  * 默认 3（32 KiB：一次 #PF 补 8 页）；0 = 退回逐页分配。
- * 只由 kshell `ummu_order_max` 设置，用于 A/B 对照 #PF 次数。 */
+ * 仅宿主单测调用（确定性逐页语义），不暴露为 kshell 命令。 */
 void    ummu_anon_max_order_set(uint8_t order);
 uint8_t ummu_anon_max_order_get();
 

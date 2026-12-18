@@ -625,8 +625,6 @@ KURD_t cmd_kill_test(const line_t* line, exec_log_slice& out)
 static const kshell_v2_cmd_t g_sched_v2_command_table[] = {
     {"ps", "List tasks: tid / state / cpu / ctx / name",
         cmd_ps, command_risk_level_t::SAFE, false},
-    {"affinity_stress", "Mixed free/pinned scheduler stress: affinity_stress <budget_ms> [max_workers]",
-        cmd_affinity_stress, command_risk_level_t::WARNING, false},
     {"sleep_hres", "High-res sleep latency probe: sleep_hres [req_us] [iters]",
         cmd_sleep_hres, command_risk_level_t::SAFE, false},
     {"sleep", "One-shot pacing sleep: sleep <us 0..60000000>",

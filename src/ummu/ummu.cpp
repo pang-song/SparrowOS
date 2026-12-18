@@ -407,7 +407,7 @@ bool tree_registry_ready()
 }
 
 /* anon 预取 order 上限：默认 3（32 KiB，content_tree_draft §3.2 的目标粒度）。
- * 测试钩子 ummu_anon_max_order_set(0) 可退回逐页分配，用来做 #PF 次数的 A/B 对照。 */
+ * 宿主单测可调 ummu_anon_max_order_set(0) 退回逐页分配（确定性语义）。 */
 uint8_t g_anon_max_order = 3;
 
 /* ── pure_mem_t 的 chunk_load_or_found（纯匿名懒分配，§5.2）──
@@ -572,7 +572,7 @@ const content_host_ops g_pure_mem_ops = {
 } // namespace
 
 /* ── 测试钩子：anon 预取 order 上限（默认 3 = 32 KiB）──
- * 只给 A/B 测试用；生产路径不调用。order=0 即旧的逐页行为。 */
+ * 只给宿主单测用；生产路径不调用。order=0 即旧的逐页行为。 */
 void ummu_anon_max_order_set(uint8_t order)
 {
     if (order > 18) order = 18;

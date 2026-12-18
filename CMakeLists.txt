@@ -185,7 +185,6 @@ add_executable(kernel.elf
     src/utils/kshell_v2_screen.cpp
     src/utils/kshell_v2_script.cpp
     src/utils/unifont_embed.cpp
-    src/utils/vfb.cpp
     src/utils/shell_screen.cpp
     src/utils/debug_cap.cpp
     src/arch/x86_64/boot/kernel_entry.asm

@@ -432,19 +432,6 @@ const kshell_v2_help_t g_help_texts[] = {
       "  · 带 proc_id + vec：打印该核该向量计数（vec>255 报错）。\n"
       "  · 与 excstat（架构异常 0..31）独立；excstat reset 不清这张表。纯只读。" },
 
-    // ── vFB 验收层（vfb.cpp）──
-    { "vfb",
-      "vfb                          # 等价 vfb list\n"
-      "vfb list                     # 打印名录\n"
-      "vfb new <w> <h> [tag]        # 新建一块 vFB（别名 create）\n"
-      "vfb del <tag|id>             # 删除（别名 destroy）\n"
-      "vfb info <tag|id>            # 单条详情",
-      "vFB 验收层：多实例 RawFB_t 的名录与生命周期管理。内存走内核 valloc（页 + 映射），出生即全零。\n"
-      "  · new <w> <h> [tag]：w/h 须为十进制且 1~8192（否则失败）；tag 可选，缺省自动命名 vfb<idx>。\n"
-      "    同名 tag 不允许并存；每块占一槽（MAX_VFB 满亦失败）。tag 以 'big' 开头走大帧策略（4MB 对齐）。\n"
-      "  · del/info：键先按十进制 id 试，再按 tag 精确匹配；找不到报 not found。\n"
-      "  · 未知子命令打印用法提示。（dump 子命令为预留，未实现。）" },
-
     // ── RavenFS 测试脚手架（fs/rfs_kshell）──
     { "rfs_trimmed",
       "rfs_trimmed list\n"

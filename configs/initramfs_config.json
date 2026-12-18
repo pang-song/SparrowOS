@@ -223,14 +223,6 @@
       "permission": "0755"
     },
     {
-      "dest_path": "/scripts/ummu_pf_order_a.txt",
-      "src": "${PROJECT_ROOT}/scripts/kshell/ummu_pf_order_a.txt"
-    },
-    {
-      "dest_path": "/scripts/ummu_pf_order_b.txt",
-      "src": "${PROJECT_ROOT}/scripts/kshell/ummu_pf_order_b.txt"
-    },
-    {
       "dest_path": "/scripts/user_0_0_6.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/user_0_0_6.txt"
     },
@@ -392,10 +384,6 @@
     {
       "dest_path": "/scripts/u4_terminate.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/u4_terminate.txt"
-    },
-    {
-      "dest_path": "/scripts/ummu_kill.txt",
-      "src": "${PROJECT_ROOT}/scripts/kshell/ummu_kill.txt"
     },
     {
       "dest_path": "/scripts/kill_test.txt",
