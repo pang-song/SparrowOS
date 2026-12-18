@@ -3,7 +3,9 @@
 //
 // 规格权威：Docs/kshell_v2/SCREEN_FRONTEND_SPEC.md（先改文档再改代码）。
 // 分层：站在 ShellScreen 之上，不越层碰 RawFB。
-// 打印：kout 特意绕过（等着被架空）——本文件一切输出只上 ShellScreen。
+// 打印：kout 特意绕过（等着被架空）——画面输出只上 ShellScreen。
+//       §2.2 另有 0xE9（isa-debugcon）字节级镜像：上屏同一串字符逐字节 outb 一份，
+//       不经 kout、不是第二个画者；供 human 巡检脚本实时抓取。
 //
 // 结构（对应规格章节）：
 //   §3 输入层：直取 i8042 原始事件环（read_seq 存 ctx），翻译表本前端自造；
@@ -16,6 +18,7 @@
 //   §8 emit  ：整片倾倒，<seq> <ts_us> <LVL> 前缀 + 级别配色，直接滚。
 // ════════════════════════════════════════════════════════════════
 #include "shell/kshell_v2_screen.h"
+#include "arch/x86_64/port_io.h"                           // outb（§2.2 0xE9 镜像）
 
 #include "shell/shell_screen.h"                            // ShellScreen（四层之三）
 #include "log/exec_log_slice.h"                            // exec_log_slice / exec_log_record
@@ -50,6 +53,39 @@ constexpr int      CONFIRM_TRIES  = 3;            // §7 重试 3 次
 }  // namespace screen_fe_cfg
 
 namespace {
+
+// ════════════════════════════════════════════════════════════════
+// §2.2 0xE9 镜像（isa-debugcon）：逐字节 outb，'\n' → "\r\n"
+//   硬编码端口、不开旋钮（真机上 0xE9 是保留口，写了无副作用）。
+//   这是上屏同一串字符的旁路副本：不经 kout、不经 ShellScreen、不改屏幕行为。
+// ════════════════════════════════════════════════════════════════
+constexpr uint16_t DBGCON_PORT = 0xE9;
+
+void dbgcon_puts(const char* s, size_t n)
+{
+    if (s == nullptr || n == 0) return;
+    for (size_t i = 0; i < n; ++i)
+    {
+        const char ch = s[i];
+        if (ch == '\r' && i + 1 < n && s[i + 1] == '\n') continue;   // 已是 CRLF，不重复补 \r
+        if (ch == '\n') outb((uint8_t)'\r', DBGCON_PORT);
+        outb((uint8_t)ch, DBGCON_PORT);
+    }
+}
+
+void dbgcon_puts_z(const char* s)
+{
+    if (s == nullptr) return;
+    dbgcon_puts(s, (size_t)strlen_in_kernel(s));
+}
+
+// get_line 提交行：`kshell> ` + 整行 + 换行（§2.2：逐键回显不镜像）
+void dbgcon_echo_line(const char* text, size_t n)
+{
+    dbgcon_puts(screen_fe_cfg::PROMPT, sizeof(screen_fe_cfg::PROMPT) - 1);
+    dbgcon_puts(text, n);
+    dbgcon_puts("\n", 1);
+}
 
 // ════════════════════════════════════════════════════════════════
 // 单 io_ctx（§0）：in_ctx == out_ctx 指向同一份 —— confirm 只收 in_ctx 却要
@@ -587,7 +623,12 @@ int get_line_impl(void* in_ctx, char* buf, size_t cap)
             const int r = edit_key(c, buf, cap, k);
             if (r >= 0) submitted = r;
         });
-        if (submitted >= 0) return submitted;
+        if (submitted >= 0)
+        {
+            // §2.2：仅提交非空行才镜像（空行 0 / 终止 <0 不写）
+            if (submitted > 0) dbgcon_echo_line(buf, (size_t)submitted);
+            return submitted;
+        }
 
         if (++ticks >= (int)screen_fe_cfg::BLINK_TICKS)            // §4 光标 1s 周期闪烁
         {
@@ -624,6 +665,10 @@ bool confirm_impl(void* in_ctx, const char* cmd_name)
                           screen_fe_cfg::FG, screen_fe_cfg::BG, true);
         c->body = S.print(c->body, post, (size_t)strlen_in_kernel(post),
                           screen_fe_cfg::FG, screen_fe_cfg::BG, true);
+        // §2.2：挑战行镜像（不带换行，与屏幕同文）
+        dbgcon_puts_z(pre);
+        dbgcon_puts_z(cmd_name);
+        dbgcon_puts_z(post);
         start = c->body;
         cap   = (int)S.get_cell_width() - start.x;
         if (cap < 1) cap = 1;
@@ -651,6 +696,9 @@ bool confirm_impl(void* in_ctx, const char* cmd_name)
                 case kact::enter:                                 // Enter = 一次校验结束的标志
                 {
                     ++tries;
+                    // §2.2：应答串 + 换行（逐键回显不镜像）
+                    dbgcon_puts(buf, (size_t)len);
+                    dbgcon_puts("\n", 1);
                     const size_t nn = (size_t)strlen_in_kernel(cmd_name);
                     bool ok = ((size_t)len == nn);
                     for (size_t i = 0; ok && i < nn; ++i) ok = (buf[i] == cmd_name[i]);
@@ -668,6 +716,11 @@ bool confirm_impl(void* in_ctx, const char* cmd_name)
                                 screen_fe_cfg::ERR_FG, screen_fe_cfg::BG, false);
                     c->body = S.print(p, "\n", 1,
                                       screen_fe_cfg::ERR_FG, screen_fe_cfg::BG, true);
+                    // §2.2：mismatch (n/3) 镜像
+                    dbgcon_puts_z(m1);
+                    dbgcon_puts(&digit, 1);
+                    dbgcon_puts_z(m2);
+                    dbgcon_puts("\n", 1);
                     draw_challenge();
                     redraw();
                     return;
@@ -679,7 +732,12 @@ bool confirm_impl(void* in_ctx, const char* cmd_name)
                     if (k.c < 0x20 || k.c >= 0x7F) return;        // ASCII only
                     if (len < (int)sizeof(buf) - 1 && len < cap)
                     { buf[len++] = k.c; buf[len] = '\0'; redraw(); }
-                    else head_error("confirm input too long");
+                    else
+                    {
+                        head_error("confirm input too long");
+                        dbgcon_puts_z("confirm input too long");            // §2.2
+                        dbgcon_puts("\n", 1);
+                    }
                     return;
                 default:
                     return;                                        // 确认态不受理其余键（§7 不复用行编辑器）
@@ -695,6 +753,8 @@ bool confirm_impl(void* in_ctx, const char* cmd_name)
         {
             newline(screen_fe_cfg::ERR_FG);
             head_error("confirm failed: 3 mismatches, denied");
+            dbgcon_puts_z("confirm failed: 3 mismatches, denied");       // §2.2
+            dbgcon_puts("\n", 1);
             return false;
         }
         kthread_sleep_hres(screen_fe_cfg::POLL_US);                     // 无闪烁 → 纯轮询
@@ -748,14 +808,20 @@ void emit_visit(const exec_log_record* rec, void* ud)
 
     char pfx[80];
     const int n = build_prefix(pfx, rec->seq, rec->ts_us, rec->level);
+    // 记录不成行 → 补行，保证下一记录/提示符起新行（屏幕与 0xE9 共用同一判据）
+    const bool need_nl = (rec->len == 0 || rec->body[rec->len - 1] != '\n');
     c->body = S.print(c->body, pfx, (size_t)n, col, screen_fe_cfg::BG, true);
     if (rec->len && rec->body)
         c->body = S.print(c->body, rec->body, rec->len, col, screen_fe_cfg::BG, true);
-    if (rec->len == 0 || rec->body[rec->len - 1] != '\n')         // 记录不成行 → 补行，
-    {                                                              // 保证下一记录/提示符起新行
+    if (need_nl)
+    {
         const char nl = '\n';
         c->body = S.print(c->body, &nl, 1, col, screen_fe_cfg::BG, true);
     }
+    // §2.2 0xE9 镜像：前缀 + body 逐字节 out（与屏幕同序同文，\n → \r\n）
+    dbgcon_puts(pfx, (size_t)n);
+    if (rec->len && rec->body) dbgcon_puts(rec->body, rec->len);
+    if (need_nl) dbgcon_puts("\n", 1);
 }
 
 void emit_impl(void* out_ctx, const exec_log_slice* run)

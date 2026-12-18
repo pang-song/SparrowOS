@@ -5,6 +5,7 @@
 > `kshell_v2.h`（前端接口）。规格以本文为准；实现与本文不符时，**先改本文再改代码**。
 >
 > 2026-09-24 定稿。
+> 2026-12-18 增补 §2.2（0xE9 镜像通道），并同步 §0 / §6.1 / §7 / §8 的镜像细则。
 
 ---
 
@@ -18,6 +19,8 @@ SCREEN 前端 = `kshell_v2_frontend` 的三个回调 + 一份 io_ctx：
 | 输入 | `confirm(in_ctx, cmd_name)` | 危险命令校验（策略完全归前端） |
 | 输出 | `emit_one_run(out_ctx, run)` | 日志整片倾倒到 ShellScreen |
 
+- **三个回调同时是 0xE9 的镜像点（2026-12-18 拍板，见 §2.2）**：
+  上屏的同一串字符再逐字节 `outb(ch, 0xE9)` 发一份，供 human 巡检脚本实时抓取。
 - **单 `io_ctx`**：`in_ctx == out_ctx` 指向同一个 `kshell_v2_screen_ctx`。
   理由：`confirm` **只收 `in_ctx`**（无 out_ctx），而 SCREEN 的 confirm 要"边读键边画挑战"
   → 必须能从 in_ctx 摸到屏幕；单 ctx 同时顺带共享 `read_seq`（订阅游标），
@@ -58,6 +61,39 @@ SCREEN 前端 = `kshell_v2_frontend` 的三个回调 + 一份 io_ctx：
   **前端打印只上 ShellScreen，完全不经 kout**。不为 kout 设计输出通道，
   也不存在 mask/unregister 的让位编排（那是架空 kout 时的另一个故事）。
 - *未决见 §10.4*：接管之后 panic 是否允许 textConsole 反抢覆盖。
+
+> ⚠ 上面"只上 ShellScreen"说的是**画面**：0xE9 是字节级旁路（§2.2），既不经 kout，
+> 也不是第二个画者，不参与本节的 RawFB 互斥。
+
+### 2.2 0xE9 镜像通道（2026-12-18 拍板：硬编码，不开旋钮）
+
+**动机**：human 巡检脚本要**实时**看到 kshell 日志。屏幕是 GOP 画面，宿主脚本读不到；
+QEMU/KVM 的 `isa-debugcon`（`iobase` 默认 233 = `0xE9`）是**纯输出字节流**，
+宿主侧用 `-debugcon file:` 接得住，且**真机上 0xE9 是保留 I/O 口，写了无副作用**。
+
+**决定**：
+
+- **三个回调各自把字符流逐字节 `outb(ch, 0xE9)` 发一份**，与上屏内容**同源**：
+  上屏打什么，0xE9 就发什么（细则见下表）。
+- **硬编码**：不加 boot.cfg 旋钮、不复用 SCRIPT 前端的 `kshell_script_sink_t` 枚举。
+  要关就改代码——省一个旋钮比省一次改代码更值（用户裁定）。
+- **换行统一 `\n` → `\r\n`**，与 `kshell_v2_script.cpp::sink_newline()` 的 DBGCON
+  分支一致：巡检脚本按行读、裸终端 `cat` 都不叠行。已经是 `\r\n` 的不重复插 `\r`。
+- **不回显逐键**：`get_line` 只在**提交时**写一行；插入 / 退格 / 历史翻阅的中间态
+  不进 0xE9（纯噪声，巡检只关心"敲了什么、打出了什么"）。
+- **是旁路，不是第二个输出后端**：不经 `kout`、不经 ShellScreen、不参与 §2.1 互斥；
+  只是在上屏的同一处顺手 `outb`，因此**不改变任何屏幕行为**。
+
+| 回调 | 0xE9 上写什么 |
+|---|---|
+| `get_line` | **仅返回 `>0` 时**：`kshell> ` + 整行 + `\r\n`；空行(`0`) / 终止(`<0`) **不写** |
+| `confirm` | 挑战行 `retype '<name>' to confirm: `（**不带换行**，与屏幕同文）→ 每次 Enter 后 `<应答串>\r\n` → 不匹配且还有重试：`mismatch (n/3)\r\n` + 重画挑战 → 终局拒绝时补 `confirm failed: 3 mismatches, denied\r\n`（与 `head_error` 同文）；输入过长补 `confirm input too long\r\n` |
+| `emit_one_run` | 每条记录 `<seq> <ts_us> <LVL> ` + body；记录不以 `\n` 结尾时补一个换行（与屏幕一致，保证 0xE9 上一条记录独占一行） |
+
+**宿主侧接线**（不在本前端职责内，登记在此以便考古）：
+`vm_launch_scripts/human_launch.sh` 先 `mkfifo` + 后台 `cat` 开读端，再把
+`-debugcon file:<fifo>` 交给 `scripts/vm_qemu_args.py` —— 0xE9 字节流因此直通脚本
+stdout；**stdout 之后再重定向到哪里，由设计方另行决定**。
 
 ---
 
@@ -153,6 +189,8 @@ SCREEN 前端 = `kshell_v2_frontend` 的三个回调 + 一份 io_ctx：
 - 返回：`>0` 行长 / `0` 空行（核心 `n==0 → continue`）/ `<0` 请求终止会话。
   **空回车 → 返回 0**（= 空行语义）。
 - 提交时把编辑行写进 `buf`；历史条目同时入库。
+- **0xE9 镜像（§2.2）**：仅在返回 `>0` 时写 `kshell> ` + 整行 + `\r\n`；
+  空行（返回 0）与终止（返回 `<0`）不写。**逐键回显不镜像**。
 
 ### 6.2 键位表（已拍板，写死）
 
@@ -212,6 +250,9 @@ SCREEN 前端 = `kshell_v2_frontend` 的三个回调 + 一份 io_ctx：
   **必回显**；**Enter = 一次校验结束的标志**，校验缓冲区拿去做精确匹配。
 - 不刻意复用 get_line 编辑器（无光标移动、无历史）。
 - 挑战文案（如 `retype '<name>' to confirm:`）**由本前端自己画**（核心只发中立提示）。
+- **0xE9 镜像（§2.2）**：挑战行（不带换行）→ 每次 Enter 后 `<应答串>\r\n` →
+  不匹配且还有重试时 `mismatch (n/3)\r\n` → 终局拒绝补 `confirm failed: 3 mismatches, denied\r\n`；
+  输入过长补 `confirm input too long\r\n`。**逐键回显不镜像**。
 
 ---
 
@@ -223,6 +264,8 @@ SCREEN 前端 = `kshell_v2_frontend` 的三个回调 + 一份 io_ctx：
 - `body` 可含 `\n`（多行记录）→ 走 `print(..., scroll=true)`。
 - **大 run：直接滚**，挤掉之前的，**没有任何迟疑** —— 有 kshell 日志环兜底。
 - **翻页（PGUP/PGDN 接持久环）：本版不做。**
+- **0xE9 镜像（§2.2）**：每条记录的 `<seq> <ts_us> <LVL> ` 前缀 + body 逐字节再发一份，
+  记录不以 `\n` 结尾时补换行——与屏幕**同序同文**，`\n` 统一转 `\r\n`。
 - 级别 → 颜色映射（色值 `0xAARRGGBB`，与 `RawFB_t` BGRA8888 对齐；**可调整**）：
 
 | level | 颜色 | 色值 |
