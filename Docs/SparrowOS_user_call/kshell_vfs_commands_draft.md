@@ -92,7 +92,7 @@
 
 ### 4.1 新模块与头文件
 
-新增 `src/include/shell/kshell_cwd.h`（纯声明）与 `src/utils/kshell_cwd.cpp`（实现）。
+新增 `src/include/shell/kshell_cwd.h`（纯声明）与 `src/vfs/kshell_cwd.cpp`（实现）。
 
 ```cpp
 #pragma once
@@ -229,7 +229,7 @@ const path_t* cwd = nullptr;
 
 ## 7. 命令集落地规格（跳 B）
 
-新增 `src/utils/kshell_fs_commands.cpp`，导出 `register_fs_kshell_v2_commands()`（内部表 `g_fs_v2_command_table[]`），在 `kshell_v2.cpp::register_builtin_commands()` 注册。`cd/pwd` 也在此文件实现（调 `shell/kshell_cwd.h`），不拆成两个命令模块。
+新增 `src/vfs/kshell_fs_commands.cpp`，导出 `register_fs_kshell_v2_commands()`（内部表 `g_fs_v2_command_table[]`），在 `kshell_v2.cpp::register_builtin_commands()` 注册。`cd/pwd` 也在此文件实现（调 `shell/kshell_cwd.h`），不拆成两个命令模块。
 
 ### 7.1 通用约定（所有命令）
 
@@ -284,13 +284,13 @@ Tab 补全与命令树由 `command_register_table` 自动覆盖，无需改补�
 | 文件 | 改动 | 跳 |
 |---|---|---|
 | `src/include/vfs/cwd.h` / `src/vfs/cwd.cpp` | 新增 `vfs_path_to_string`（`vfs_getcwd` 转调，行为不变） | A |
-| `src/include/shell/kshell_cwd.h` / `src/utils/kshell_cwd.cpp` | 新增会话 cwd 模块 | A |
+| `src/include/shell/kshell_cwd.h` / `src/vfs/kshell_cwd.cpp` | 新增会话 cwd 模块 | A |
 | `src/utils/CMakeLists.txt` | 加入 `kshell_cwd.cpp` | A |
 | `src/include/user/process_create.h` | `user_process_creating_package` 追加 `const path_t* cwd = nullptr` | A |
 | `src/user/process_create.cpp` | 校验并使用 `pkg->cwd` 作为初始 cwd；保留 nullptr → view 根 | A |
 | `src/utils/kshell_proc_commands.cpp` | `run` 路径相对/绝对归一化、canon 校验 ≤255、cwd 快照传入 pkg、marker 使用 canon | A |
 | `src/kshell_v2/kshell_v2.cpp` | 初始化 `kshell_cwd::session_init()`；注册 `register_fs_kshell_v2_commands()` | A/B |
-| `src/utils/kshell_fs_commands.cpp` | 新增 8 个命令实现 + 注册入口 | B |
+| `src/vfs/kshell_fs_commands.cpp` | 新增 8 个命令实现 + 注册入口 | B |
 | `src/kshell_v2/kshell_v2_help_texts.cpp` | 8 条帮助文本 | B |
 | `Docs/LockDiscipline.md` | **无需改动**（无新锁、无锁序变化；会话 cwd 单线程 + 既有 `path_get/put`） | — |
 | 文档 | 本 draft；群岛 draft §5 可补一句指向本稿 | — |

@@ -583,7 +583,7 @@ namespace MY_NEW_EVENTS {
 ## 已落地模块错误树：VFS（K6 编排，2026-12-18）
 
 > 树定义：`src/include/vfs/vfsmodule_err_definitions.h`
-> 构造/Consumer：`src/utils/kshell_fs_commands.cpp`（pwd/cd/ls/mkdir/rmdir/touch/rm/cat）
+> 构造/Consumer：`src/vfs/kshell_fs_commands.cpp`（pwd/cd/ls/mkdir/rmdir/touch/rm/cat）
 > 背景：`Docs/SparrowOS_user_call/kshell_vfs_commands_draft.md` K6；本轮只接命令层
 > 失败出口，不改 UABI 调用号/布局；成功仍返回 `KURD_t{}` 不计失败。
 

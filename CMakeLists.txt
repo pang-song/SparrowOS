@@ -180,8 +180,8 @@ add_executable(kernel.elf
     src/utils/exec_log_slice.cpp
     src/kshell_v2/kshell_v2.cpp
     src/kshell_v2/kshell_env_commands.cpp
-    src/utils/kshell_cwd.cpp
-    src/utils/kshell_fs_commands.cpp
+    src/vfs/kshell_cwd.cpp
+    src/vfs/kshell_fs_commands.cpp
     src/utils/kshell_proc_commands.cpp
     src/kshell_v2/kshell_v2_help_texts.cpp
     src/kshell_v2/kshell_v2_ci.cpp
