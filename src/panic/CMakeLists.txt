@@ -36,10 +36,10 @@ add_executable(panic.elf
     ${CMAKE_SOURCE_DIR}/src/init/ravenfs/rfs_lock_nop.cpp
 
     # 文本落地（与 kernel 同一份源码）
-    ${CMAKE_SOURCE_DIR}/src/utils/shell_screen.cpp      # UTF-8/全半角/滚动
+    ${CMAKE_SOURCE_DIR}/src/console/shell_screen.cpp      # UTF-8/全半角/滚动
     ${CMAKE_SOURCE_DIR}/src/arch/x86_64/core_hardwares/x86_arch/primitive_gop.cpp
     ${CMAKE_SOURCE_DIR}/src/arch/x86_64/core_hardwares/x86_arch/shutdown_x86.cpp
-    ${CMAKE_SOURCE_DIR}/src/utils/unifont_embed.cpp      # shutdown_x86 的 banner 字体
+    ${CMAKE_SOURCE_DIR}/src/console/unifont_embed.cpp      # shutdown_x86 的 banner 字体
     ${CMAKE_SOURCE_DIR}/src/arch/x86_64/wheels.asm      # ksetmem_* / memmove
 
     # ── 平台中立模块（与 init.elf 同一批 .o）──

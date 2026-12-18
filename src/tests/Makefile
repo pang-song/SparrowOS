@@ -12,6 +12,9 @@ LDFLAGS = -lpthread
 ../utils/%.o: ../utils/%.cpp
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
+../console/%.o: ../console/%.cpp
+	$(CXX) $(CXXFLAGS) -c -o $@ $<
+
 ../log/%.o: ../log/%.cpp
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
@@ -145,7 +148,7 @@ clean:
 	rm -f wheels_bench_variants_o0.o wheels_bench_variants_o2.o wheels_bench_variants_o2b.o
 
 # shell_screen_host_test — ShellScreen 用户态验收（RawFB_t 直渲 → PPM → PNG）
-# 依赖：真源 ../utils/shell_screen.cpp + primitive_gop.cpp；shims/ 掩盖内核重量级头；
+# 依赖：真源 ../console/shell_screen.cpp + primitive_gop.cpp；shims/ 掩盖内核重量级头；
 #       ss_gop_stubs.cpp 补 ksetmem_*；assets/ 由 font_packer.py 生成。
 SS_FLAGS = -g -O2 -pthread -Ishims -I../include -I/usr/include/efi \
            -Wno-return-type -Wno-multichar -Wno-unused-parameter -Wno-unused-variable
@@ -153,13 +156,13 @@ assets/unifont_plane0.bin:
 	python3 font_packer.py -o assets
 shell_screen_host_test.o: shell_screen_host_test.cpp assets/unifont_plane0.bin
 	$(CXX) $(SS_FLAGS) -O0 -c -o $@ $<
-../utils/shell_screen.o: ../utils/shell_screen.cpp
+../console/shell_screen.o: ../console/shell_screen.cpp
 	$(CXX) $(SS_FLAGS) -c -o $@ $<
 ss_primitive_gop.o: ../arch/x86_64/core_hardwares/x86_arch/primitive_gop.cpp
 	$(CXX) $(SS_FLAGS) -c -o $@ $<
 ss_gop_stubs.o: ss_gop_stubs.cpp
 	$(CXX) $(SS_FLAGS) -c -o $@ $<
-SS_OBJS = shell_screen_host_test.o ../utils/shell_screen.o ss_primitive_gop.o ss_gop_stubs.o
+SS_OBJS = shell_screen_host_test.o ../console/shell_screen.o ss_primitive_gop.o ss_gop_stubs.o
 shell_screen_host_test: $(SS_OBJS)
 	$(CXX) -o $@ $(SS_OBJS) $(LDFLAGS)
 

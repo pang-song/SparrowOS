@@ -188,8 +188,8 @@ add_executable(kernel.elf
     src/kshell_v2/kshell_v2_frontends.cpp
     src/kshell_v2/kshell_v2_screen.cpp
     src/kshell_v2/kshell_v2_script.cpp
-    src/utils/unifont_embed.cpp
-    src/utils/shell_screen.cpp
+    src/console/unifont_embed.cpp
+    src/console/shell_screen.cpp
     src/utils/debug_cap.cpp
     src/arch/x86_64/boot/kernel_entry.asm
     src/arch/x86_64/boot/ap_init_pemode_exceptions.asm
@@ -200,7 +200,7 @@ add_executable(kernel.elf
     src/arch/x86_64/wheels.asm
     src/utils/int128_div.cpp
     src/arch/x86_64/time.cpp
-    src/utils/textConsole.cpp
+    src/console/textConsole.cpp
     src/memory/mem_kshell_commands.cpp
     src/arch/x86_64/Processor/early_bsp_resources.cpp
     src/arch/x86_64/exec_env_detect.cpp   

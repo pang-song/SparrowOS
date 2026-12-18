@@ -57,7 +57,7 @@ panic.elf（同一次开机，不重启）
 | NVMe 驱动与 PRP | `src/init/core_hardwares/nvme_*.cpp` |
 | RavenFS 核心 | `src/init/ravenfs/rfs_*.cpp` |
 | 格式化 | `src/log/vprintkv2.cpp`（零依赖，三世界唯一 formatter） |
-| 文本前端 | `src/utils/shell_screen.cpp` + `primitive_gop.cpp` |
+| 文本前端 | `src/console/shell_screen.cpp` + `primitive_gop.cpp` |
 
 **为什么必须"同一次开机"**：一旦重启，DRAM 会被固件重新训练、页表被重写、PT 环被覆盖，
 "现场"就没了。所以 panic 世界是**原地接管**：切 CR3 后继续跑，不经过固件。
