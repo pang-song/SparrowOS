@@ -54,6 +54,11 @@ for t in "${TMTS[@]}"; do
   case "$t" in *.tmt) ;; *) echo "输入必须是 .tmt: $t" >&2; exit 2;; esac
 done
 
+# ── 0) 卫生客观指标 preflight（见 dev_tools/hygiene-check/）──
+echo "[run-ci] hygiene check"
+python3 "$REPO/dev_tools/hygiene-check/check.py" || {
+  echo "[run-ci] hygiene check failed" >&2; exit 2; }
+
 VM_RES="$REPO/vm_resources"
 A_BASE="$VM_RES/A.qcow2"
 MACHINE_CFG="$VM_RES/machine.cfg"

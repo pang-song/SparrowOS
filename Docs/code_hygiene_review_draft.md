@@ -21,6 +21,23 @@
 
 ---
 
+## 0.2 已拍板决定（2026-12-19 第二波，已落地）
+
+| # | 问题 | 决定 | 落地 |
+|---|---|---|---|
+| 1 | `userland/0.1/apps/audit/deps/` 盘面契约头 | 点数太少，**接受副本并登记核对记录** | `5ba8416b`：README 登记权威源（`../ravenfs` commit `54af79c`）、三份 SHA-256、核对日期与同步责任；核对结果均与源逐字节一致 |
+| 2 | 五项低引用 `dev_tools` | `net-mtu` / `dram-probe` / `incidence` / `pt-capability` / `mmio-asm-assert` **全部删除** | `e2d5fbeb`：删除目录并清理内核头注释中对 `dram-probe` 的路径引用 |
+| 3 | 卫生检查落常驻脚本 | **落成常驻脚本**：`dev_tools/hygiene-check/check.py`（+ `selftest.py`、README、`dev_tools/README.md` 索引），并挂在 `run-ci.sh` 构建前 preflight | 本波 commit |
+| 4 | `tmpfs_test` 删除后的 `.tmt` / `tmpfs_test_spdb.py` | **待设计方再定**（见 §6） | 未动 |
+
+> 为让卫生 gate 当前为绿，同波先完成了草案 Phase 1 的若干 P0：
+> 清理 `src/` 源码树内 27 个 `CMakeFiles/` 与 Makefile/`.o` 残渣（不入 git，仅工作树清理）；
+> 删除根级重复 `check_point.inc` / `checkpoint.inc`（`46f34611`，TCG `BOOT_OK`）；
+> userland 0.1 产物移出源码树到 `build/userland-0.1/`（`707bdeeb`）；
+> 带 shebang 的 8 个 Python 脚本统一可执行位（`21d3d9be`）。
+
+---
+
 ## 0. 目的与边界
 
 对三个代码富集地做**卫生审查**：不讨论功能对错、不做架构重设计，只回答三个问题：
@@ -293,12 +310,11 @@ ls dev_tools/*/README.md | wc -l   # 期望 14
 
 ## 6. 需设计方拍板的开放问题
 
-以下 4 项已于 2026-12-19 拍板并落地（见 §0.1）：rowhammer 删除、`tmpfs_test` 删除、`praser` 统一改名、0.0 世代全删。剩余待定：
+前述 1~4 与第二波 1~3 均已拍板落地（见 §0.1 / §0.2）。当前只剩：
 
-1. `userland/0.1/apps/audit/deps/` 与 kernel `ravenfs` 盘面契约头：是否改为直接 include kernel 头 / 由构建期同步，还是接受副本并登记核对记录？
-2. `dev_tools/` 低引用工具（`net-mtu`、`dram-probe`、`incidence`、`pt-capability`、`mmio-asm-assert`）哪些保留为「专项」、哪些标「退役候选」？
-3. 卫生检查是否落成常驻脚本/CI Gate（若是，放 `scripts/` 还是 `dev_tools/`，以及是否纳入每次 `run-ci.sh`）？
-4. `tmpfs_test` 删除后遗留的 `scripts/kshell/tmpfs/0.2.0/*.tmt` 与 `dev_tools/kshell-ci/tmpfs_test_spdb.py`：迁到 kshell VFS 日常命令，还是整体标记退役并移出默认 CI？
+1. `tmpfs_test` 命令删除后遗留的 `scripts/kshell/tmpfs/0.2.0/*.tmt`、`scripts/kshell/tmpfs_smoke.txt`、`dev_tools/kshell-ci/tmpfs_test_spdb.py`，以及基于 `tmpfs_test` marker 协议的 `scripts/run/run-ci.sh` 主体流程：
+   - 选项 A（迁移）：把 kshell 日常 VFS 命令或新测试程序做成 `.tmt` 可驱动的断言面，重写这套测试驱动（属于功能开发）；
+   - 选项 B（退役）：`tmpfs_test` 相关 `.tmt` / `tmpfs_smoke.txt` / `tmpfs_test_spdb.py` 整体删除，`run-ci.sh` 改为驱动现有 SCRIPT 冒烟脚本或由设计方给出新的默认 CI 入口（属于卫生清理，但会改变默认 CI 形态）。
 
 ## 7. 附：本次预抽样口径（可复现）
 
