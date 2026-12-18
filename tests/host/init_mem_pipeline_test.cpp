@@ -20,7 +20,7 @@
 //
 // ── init 映像符号 ────────────────────────────────────────────────
 // page_allocator_v2::init 用 __init_text_start/__init_heap_end 校验"映像已被声明"。
-// 本测试用 -Wl,--defsym 把这对符号钉在 32MB（三份 test_set 里都是 freeSystemRam）。
+// 本测试用 -Wl,--defsym 把这对符号钉在 32MB（模拟 freeSystemRam 区域）。
 // 注意：绝对符号在 PIE 下会被装载基址偏置（实测 93TB），所以本测试必须 -no-pie；
 // 而 -no-pie 默认可执行文件在 4MB，正好落在伪造窗口里 —— 因此链接时用
 // -Wl,-Ttext-segment=0x10000000 把可执行文件挪到 256MB，窗口 [64KB,64MB) 里就只剩

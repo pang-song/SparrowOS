@@ -200,14 +200,9 @@ IMP_OBJS = init_mem_pipeline_test.o ../../src/init/pages_alloc.o ../../src/init/
 init_mem_pipeline_test: $(IMP_OBJS)
 	$(CXX) -o $@ $(IMP_OBJS) $(LDFLAGS) $(IMP_LDFLAGS)
 
-# 全场景一把跑（每条一个进程：page_allocator_v2 是纯静态单例，只能 init 一次）
+# 单测入口（原 test_set/ 内存元数据采样已删除，integration 场景随之退役）
 run_init_mem_pipeline: init_mem_pipeline_test
 	./init_mem_pipeline_test unit
-	./init_mem_pipeline_test integ ../../test_set/mem.json
-	./init_mem_pipeline_test integ ../../test_set/phy_instance_1.json
-	./init_mem_pipeline_test integ ../../test_set/phy_instance_2.json
-	./init_mem_pipeline_test neg_no_image ../../test_set/mem.json
-	./init_mem_pipeline_test neg_no_nav ../../test_set/mem.json
 
 # 跑一遍并导出 PNG（供人/AI 多模态验收）
 ss_show: shell_screen_host_test

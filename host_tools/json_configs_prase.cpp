@@ -94,7 +94,7 @@ static PHY_MEM_TYPE parse_memory_type(const std::string& type_str) {
  * @note 使用示例:
  * @code
  * nlohmann::json json_data;
- * std::ifstream file("test_set/vm_intance.json");
+ * std::ifstream file("/path/to/memory_map.json");
  * file >> json_data;
  * uint64_t count;
  * phymem_segment* segments = prase_json_memory_map(json_data, count);
@@ -168,7 +168,7 @@ phymem_segment* prase_json_memory_map(nlohmann::json& json_memory_map, uint64_t&
  * @note 使用示例:
  * @code
  * uint64_t count;
- * phymem_segment* segments = load_and_parse_memory_map("test_set/vm_intance.json", count);
+ * phymem_segment* segments = load_and_parse_memory_map("/path/to/memory_map.json", count);
  * if (segments) {
  *     // 使用 segments 数组
  *     delete[] segments;
