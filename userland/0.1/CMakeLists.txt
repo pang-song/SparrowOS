@@ -80,8 +80,9 @@ add_library(ul_${GEN_TAG}_runtime OBJECT
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/guard.cpp)
 target_link_libraries(ul_${GEN_TAG}_runtime PRIVATE ul_${GEN_TAG}_flags)
 
-# 产物固定落 <gen>/build/（与 0.0 同构）。
-set(UL_OUT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/build)
+# 产物固定落仓库统一构建树 build/userland-0.1/（宪法 §1.7：
+# 编译中间树统一 build/，不在源码树内落产物）。
+set(UL_OUT_DIR ${SPARROW_REPO_ROOT}/build/userland-0.1)
 
 # ── 一个用户程序 = 自己的 main + 公共 runtime ─────────────────────
 # ul01_app(<name> <src> [<linker-script>])

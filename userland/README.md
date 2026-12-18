@@ -16,7 +16,6 @@ userland/
     ├── include/abi/      boot_cfg_blob 等 UABI 副本头
     ├── link/user_std.ld  默认链接脚本
     ├── runtime/          公共 runtime：_start / 内存原语 / syscall shim
-    ├── build/            产物（gitignore）
     └── build.sh          单独刷 userland 的便捷入口（不碰 kernel）
 ```
 
@@ -24,8 +23,8 @@ userland/
 
 - **全量镜像**（kernel + userland + initramfs）：`scripts/build_image.sh`。
   userland 在同一把树锁内、initramfs 打包之前重编，镜像里永远是当前源码。
-- **只刷 userland**：`userland/0.1/build.sh`（配置到
-  `build/userland-0.1`，不取树锁）。
+- **只刷 userland**：`userland/0.1/build.sh`（构建目录与产物均在
+  `build/userland-0.1/`，不取树锁）。
 
 ## 世代选择与优化档
 

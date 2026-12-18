@@ -41,7 +41,7 @@
     },
     {
       "dest_path": "/tests",
-      "src": "${PROJECT_ROOT}/userland/0.1/build",
+      "src": "${PROJECT_ROOT}/build/userland-0.1",
       "permission": "0755"
     }
   ]

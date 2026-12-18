@@ -196,10 +196,10 @@ if [ "$DO_BUILD" = 1 ]; then
     exec {LOADER_FD}>&-
 
     # ── userland：独立 CMake 工程（flag 世界与 kernel 隔离）────────
-    # 为什么必须在这里构建：initramfs 打包引用 userland/<gen>/build/*，
+    # 为什么必须在这里构建：initramfs 打包引用 build/userland-<gen>/*，
     # 以前只靠手动跑 build.sh 刷新 → 二进制过期时打包会静默用旧程序。
     # 现在同一把树锁内、打包之前重编，保证镜像里就是当前源码。
-    # 世代选择走环境变量（默认 0.0），不写死进配置。
+    # 世代选择走环境变量（默认 0.1），不写死进配置。
     USERLAND_GENS="${SPARROW_USERLAND_GENS:-0.1}"
     USERLAND_BUILD_DIR="$REPO/build/userland"
     log "build userland (gens=$USERLAND_GENS)"
