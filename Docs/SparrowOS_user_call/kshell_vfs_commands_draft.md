@@ -3,6 +3,10 @@
 > 草案 — 2026-12-18。**这是 draft，不是契约；覆盖式更新，决策上下文在 git log。**
 > 未过编译 / 未过测试 / 未冷却；设计方一句话即可覆盖。
 >
+> 实施状态（2026-12-18）：**跳 A / 跳 B 代码已落地**（会话 cwd + `pwd/cd` + `run`
+> 路径归一化/cwd 继承；`ls/mkdir/rmdir/touch/rm/cat` + 帮助）。K6 KURD 细分仍待
+> 独立会话编排；尚未进入 `_spec.md` 冻结流程。
+>
 > 关联：
 > - `Docs/SparrowOS_user_call/kshell_archipelago_multiproc_draft.md`（§5 末尾已登记「群岛完成后再做 VFS 经典命令」；本稿是那一跳的细化）
 > - `Docs/vfs/vfs_0.2.0.1_vfs_usercall.md` / `Docs/vfs/vfs_0.2.0.2_usercall_draft.md`（D-1 cwd、open/namei 契约）

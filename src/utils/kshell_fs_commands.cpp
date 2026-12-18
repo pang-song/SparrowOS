@@ -1,11 +1,22 @@
 // ════════════════════════════════════════════════════════════════
-// kshell_fs_commands.cpp — kshell VFS 日常命令（跳 A：pwd / cd）
+// kshell_fs_commands.cpp — kshell VFS 日常命令（跳 A：pwd / cd；跳 B：ls /
+//   mkdir / rmdir / touch / rm / cat）
 //
 // 契约：Docs/SparrowOS_user_call/kshell_vfs_commands_draft.md
-//   §4（会话 cwd）、§4.4（cd）、§4.5（pwd）、§7（命令总表，跳 B 扩展点）。
+//   §4（会话 cwd）、§4.4（cd）、§4.5（pwd）、§7（命令总表）、§8、§9 跳 B。
 //
-// 本 TU 同时是后续 ls/mkdir/rmdir/touch/rm/cat（跳 B）的落点：它们将共用
-// 同一张 g_fs_v2_command_table[] 与 register_fs_kshell_v2_commands()。
+// 本 TU 是全部 8 条 VFS 命令的唯一落点：共用同一张
+// g_fs_v2_command_table[] 与 register_fs_kshell_v2_commands()。
+//
+// 口径（§7.1）：
+//   · 所有命令的路径 token 不含空格/Tab（tokenizer 无 quoting），长度
+//     ≤ VFS_PATH_MAX-1；相对路径 base = kshell_cwd::borrow()，无会话 cwd
+//     时拒绝（不回退到 view 根 `/`）；
+//   · 不解析任何选项；写性命令（mkdir/rmdir/touch/rm）WARNING，只读
+//     （pwd/cd/ls/cat）SAFE；均 need_confirm=false；
+//   · 每个打开的文件在**所有出口** vfs_file_put；解析出的 path_t 必 path_put；
+//   · 大缓冲（4 KiB 目录/读缓冲与 d_name 拷贝）走堆分配并每个出口 delete[]，
+//     避免压进 kshell_engine 16 KiB 私有栈（本文件只有单个 path[4096] 栈缓冲）。
 //
 // K6 口径：成功返回 KURD_t{}；参数/运行期失败打印 `cmd: ...` 并返回以
 // module_code::VFS / err_domain::FILE_SYSTEM 构造的失败 KURD（沿用 tmpfs_test
@@ -18,17 +29,27 @@
 #include "shell/kshell_cwd.h"
 #include "shell/kshell_env.h"
 
-#include "abi/usercall_abi.h"    // ENOENT_V / ENAMETOOLONG_V / OS_* 基础 errno
+#include "abi/usercall_abi.h"    // ENOENT_V / ENAMETOOLONG_V / O_* / dirent64 / errno
 #include "log/exec_log_slice.h"
 #include "log/printk.h"
 
 #include "user/uproc.h"          // uproc::errno_name
 
-#include "vfs/path.h"            // VFS_PATH_MAX
+#include "vfs/file.h"            // vfs_file_put
+#include "vfs/kshell_view.h"     // vfs_kshell_view_borrow
+#include "vfs/namei.h"           // vfs_path_walk / VFS_WALK_NOFOLLOW
+#include "vfs/open.h"            // vfs_open / mkdir / rmdir / unlink / read
+#include "vfs/path.h"            // VFS_PATH_MAX / path_t / path_put
+#include "vfs/readdir.h"         // vfs_getdents
+#include "vfs/view.h"            // vfs_view_t
 
 namespace {
 
 constexpr uint8_t FS_CMD_LOC = 0x01;
+constexpr uint32_t FS_IO_CHUNK = 4096;
+/* 单条 exec_log_slice 记录上限 1024 B；cat 每段最多 511 B（+NUL < 512），
+ * 保证长文本行不会被 formatter 截断。 */
+constexpr uint32_t FS_CAT_LINE_MAX = 512;
 
 /* KURD_t(result, reason, module_code, mod_loc, event, level, domain) */
 KURD_t fs_cmd_fail(uint16_t reason)
@@ -45,6 +66,63 @@ bool copy_path_token(const token_t& tk, char* dst, size_t cap)
     for (size_t i = 0; i < tk.len; ++i) dst[i] = tk.str[i];
     dst[tk.len] = '\0';
     return true;
+}
+
+/* 统一失败出口：打印 `<cmd>: <path>: <errno_name>` 并返回失败 KURD。 */
+KURD_t fs_cmd_err(exec_log_slice& out, const char* cmd, const char* path,
+                  int64_t rc_neg)
+{
+    const uint16_t er = static_cast<uint16_t>(-rc_neg);
+    out.print(klog::level::ERROR, "%s: %s: %s\n", cmd, path,
+              uproc::errno_name(er));
+    return fs_cmd_fail(er);
+}
+
+/* 取 kshell view 与会话 cwd；相对路径在无会话 cwd 时明确拒绝（不回退 `/`）。
+ * 成功返回 true；失败时已打印并写 *err_out。 */
+bool require_view_and_base(const char* cmd, const char* path,
+                           exec_log_slice& out, vfs_view_t*& view,
+                           const path_t*& base, uint16_t& err_out)
+{
+    view = vfs_kshell_view_borrow();
+    if (view == nullptr || view->root == nullptr) {
+        out.print(klog::level::ERROR, "%s: no kshell view\n", cmd);
+        err_out = static_cast<uint16_t>(ENOENT_V);
+        return false;
+    }
+    base = kshell_cwd::borrow();
+    if (base == nullptr && path[0] != '/') {
+        out.print(klog::level::ERROR,
+                  "%s: no session cwd (kshell view not ready)\n", cmd);
+        err_out = static_cast<uint16_t>(ENOENT_V);
+        return false;
+    }
+    return true;
+}
+
+/* 必需单路径参数命令的公共解析：token_count==2、非空、≤VFS_PATH_MAX-1。
+ * 成功返回 0；失败打印 usage/empty/too long 并返回 errno 原因码。 */
+uint16_t parse_required_path(const line_t* line, const char* cmd,
+                             exec_log_slice& out, char* path, size_t cap)
+{
+    if (line == nullptr || line->token_count != 2) {
+        out.print(klog::level::ERROR, "%s: usage: %s <path>\n", cmd, cmd);
+        return static_cast<uint16_t>(OS_INVALID_PARAMETER);
+    }
+    const token_t& tk = line->tokens[1];
+    if (tk.str == nullptr || tk.len == 0) {
+        out.print(klog::level::ERROR, "%s: empty path\n", cmd);
+        return static_cast<uint16_t>(OS_INVALID_PARAMETER);
+    }
+    if (tk.len > VFS_PATH_MAX - 1) {
+        out.print(klog::level::ERROR, "%s: path too long\n", cmd);
+        return static_cast<uint16_t>(ENAMETOOLONG_V);
+    }
+    if (!copy_path_token(tk, path, cap)) {
+        out.print(klog::level::ERROR, "%s: path too long\n", cmd);
+        return static_cast<uint16_t>(ENAMETOOLONG_V);
+    }
+    return 0;
 }
 
 /* ── pwd ─────────────────────────────────────────────────────────
@@ -140,10 +218,283 @@ KURD_t cmd_cd(const line_t* line, exec_log_slice& out)
     return KURD_t{};
 }
 
+/* ── ls [path] ───────────────────────────────────────────────────
+ * 0 参 = 会话 cwd；1 参 = 路径。只接受目录；每项一行纯名字（不排序、跳过
+ * `.`/`..`，d_name 按 d_reclen 截长度后拷进 NUL 结尾缓冲再打印）。§7.2/§7.3 */
+KURD_t cmd_ls(const line_t* line, exec_log_slice& out)
+{
+    if (line == nullptr || line->token_count < 1 || line->token_count > 2) {
+        out.print(klog::level::ERROR, "ls: usage: ls [path]\n");
+        return fs_cmd_fail(OS_INVALID_PARAMETER);
+    }
+
+    char path[VFS_PATH_MAX];
+    if (line->token_count == 1) {
+        path[0] = '.';
+        path[1] = '\0';
+    } else {
+        const token_t& tk = line->tokens[1];
+        if (tk.str == nullptr || tk.len == 0) {
+            out.print(klog::level::ERROR, "ls: empty path\n");
+            return fs_cmd_fail(OS_INVALID_PARAMETER);
+        }
+        if (tk.len > VFS_PATH_MAX - 1 ||
+            !copy_path_token(tk, path, sizeof(path))) {
+            out.print(klog::level::ERROR, "ls: path too long\n");
+            return fs_cmd_fail(ENAMETOOLONG_V);
+        }
+    }
+
+    vfs_view_t* view = nullptr;
+    const path_t* base = nullptr;
+    uint16_t err = 0;
+    if (!require_view_and_base("ls", path, out, view, base, err)) {
+        return fs_cmd_fail(err);
+    }
+
+    file_t* f = nullptr;
+    const int rc = vfs_open(view, base, path,
+                            O_RDONLY | O_DIRECTORY, 0, &f);
+    if (rc != 0) return fs_cmd_err(out, "ls", path, rc);
+
+    /* 单次堆分配：前 4096 B 目录项缓冲 + 后 4096 B d_name 拷贝缓冲。
+     * 不把两块 4 KiB 压进 kshell 私有栈（§10 栈纪律）。 */
+    char* scratch = new char[static_cast<size_t>(FS_IO_CHUNK) * 2u];
+    if (scratch == nullptr) {
+        vfs_file_put(f);
+        out.print(klog::level::ERROR, "ls: no memory\n");
+        return fs_cmd_fail(ENOMEM_V);
+    }
+    char* const dbuf = scratch;
+    char* const name = scratch + FS_IO_CHUNK;
+
+    KURD_t fail_ret{};
+    bool failed = false;
+    for (;;) {
+        const int n = vfs_getdents(f, dbuf, FS_IO_CHUNK);
+        if (n < 0) {
+            fail_ret = fs_cmd_err(out, "ls", path, n);
+            failed = true;
+            break;
+        }
+        if (n == 0) break;
+
+        const uint32_t hdr = static_cast<uint32_t>(
+            SPARROW_ABI_OFFSETOF(sparrow_linux_dirent64, d_name));
+        int off = 0;
+        while (off + static_cast<int>(hdr) <= n) {
+            const sparrow_linux_dirent64* de =
+                reinterpret_cast<const sparrow_linux_dirent64*>(dbuf + off);
+            const uint16_t reclen = de->d_reclen;
+            if (reclen == 0 || off + static_cast<int>(reclen) > n) break;
+            const uint32_t maxlen = static_cast<uint32_t>(reclen) - hdr;
+            uint32_t nlen = 0;
+            while (nlen < maxlen && de->d_name[nlen] != '\0') ++nlen;
+
+            const bool is_dot = (nlen == 1 && de->d_name[0] == '.');
+            const bool is_dotdot =
+                (nlen == 2 && de->d_name[0] == '.' && de->d_name[1] == '.');
+            if (!is_dot && !is_dotdot) {
+                /* d_name 不保证 NUL 结尾：按实数长度拷进 NUL 结尾缓冲。 */
+                for (uint32_t i = 0; i < nlen; ++i) name[i] = de->d_name[i];
+                name[nlen] = '\0';
+                out.print(klog::level::INFO, "%s\n", name);
+            }
+            off += static_cast<int>(reclen);
+        }
+    }
+
+    delete[] scratch;
+    vfs_file_put(f);
+    return failed ? fail_ret : KURD_t{};
+}
+
+/* ── mkdir <path> ────────────────────────────────────────────────
+ * mode 0755，不建父目录、无 -p；成功静默。§7.2 */
+KURD_t cmd_mkdir(const line_t* line, exec_log_slice& out)
+{
+    char path[VFS_PATH_MAX];
+    const uint16_t perr =
+        parse_required_path(line, "mkdir", out, path, sizeof(path));
+    if (perr != 0) return fs_cmd_fail(perr);
+
+    vfs_view_t* view = nullptr;
+    const path_t* base = nullptr;
+    uint16_t err = 0;
+    if (!require_view_and_base("mkdir", path, out, view, base, err)) {
+        return fs_cmd_fail(err);
+    }
+
+    const int rc = vfs_mkdir(view, base, path, 0755);
+    if (rc != 0) return fs_cmd_err(out, "mkdir", path, rc);
+    return KURD_t{};
+}
+
+/* ── rmdir <path> ────────────────────────────────────────────────
+ * 会话 cwd 守卫：先 walk 解析目标（NOFOLLOW，不跟随最终符号链接）并与
+ * 当前会话 cwd 比较 mnt+dentry；相等 → EBUSY 拒绝，否则 vfs_rmdir。§7.2 */
+KURD_t cmd_rmdir(const line_t* line, exec_log_slice& out)
+{
+    char path[VFS_PATH_MAX];
+    const uint16_t perr =
+        parse_required_path(line, "rmdir", out, path, sizeof(path));
+    if (perr != 0) return fs_cmd_fail(perr);
+
+    vfs_view_t* view = nullptr;
+    const path_t* base = nullptr;
+    uint16_t err = 0;
+    if (!require_view_and_base("rmdir", path, out, view, base, err)) {
+        return fs_cmd_fail(err);
+    }
+
+    path_t resolved{nullptr, nullptr};
+    const int wrc = vfs_path_walk(view, base, path, VFS_WALK_NOFOLLOW,
+                                  &resolved);
+    if (wrc != 0) return fs_cmd_err(out, "rmdir", path, wrc);
+
+    const path_t* cwd = kshell_cwd::borrow();
+    const bool is_session_cwd =
+        (cwd != nullptr && resolved.mnt == cwd->mnt &&
+         resolved.dentry == cwd->dentry);
+    path_put(resolved);
+
+    if (is_session_cwd) {
+        out.print(klog::level::ERROR, "rmdir: %s: %s\n", path,
+                  uproc::errno_name(static_cast<uint16_t>(EBUSY_V)));
+        return fs_cmd_fail(static_cast<uint16_t>(EBUSY_V));
+    }
+
+    const int rc = vfs_rmdir(view, base, path);
+    if (rc != 0) return fs_cmd_err(out, "rmdir", path, rc);
+    return KURD_t{};
+}
+
+/* ── touch <path> ────────────────────────────────────────────────
+ * O_WRONLY|O_CREAT 0644 打开后立即关闭：不截断、不改已有文件 mtime（K5）。§7.2 */
+KURD_t cmd_touch(const line_t* line, exec_log_slice& out)
+{
+    char path[VFS_PATH_MAX];
+    const uint16_t perr =
+        parse_required_path(line, "touch", out, path, sizeof(path));
+    if (perr != 0) return fs_cmd_fail(perr);
+
+    vfs_view_t* view = nullptr;
+    const path_t* base = nullptr;
+    uint16_t err = 0;
+    if (!require_view_and_base("touch", path, out, view, base, err)) {
+        return fs_cmd_fail(err);
+    }
+
+    file_t* f = nullptr;
+    const int rc = vfs_open(view, base, path, O_WRONLY | O_CREAT, 0644, &f);
+    if (rc != 0) return fs_cmd_err(out, "touch", path, rc);
+    vfs_file_put(f);
+    return KURD_t{};
+}
+
+/* ── rm <path> ───────────────────────────────────────────────────
+ * 只删文件/符号链接名字（vfs_unlink）；目录由 VFS 回 EISDIR；无 -r/-f。§7.2 */
+KURD_t cmd_rm(const line_t* line, exec_log_slice& out)
+{
+    char path[VFS_PATH_MAX];
+    const uint16_t perr =
+        parse_required_path(line, "rm", out, path, sizeof(path));
+    if (perr != 0) return fs_cmd_fail(perr);
+
+    vfs_view_t* view = nullptr;
+    const path_t* base = nullptr;
+    uint16_t err = 0;
+    if (!require_view_and_base("rm", path, out, view, base, err)) {
+        return fs_cmd_fail(err);
+    }
+
+    const int rc = vfs_unlink(view, base, path);
+    if (rc != 0) return fs_cmd_err(out, "rm", path, rc);
+    return KURD_t{};
+}
+
+/* ── cat <path> ──────────────────────────────────────────────────
+ * O_RDONLY 打开；4 KiB 堆缓冲循环 vfs_read，按换行/≤511 B 段逐段输出文本
+ * （文本向；嵌入式 NUL/二进制不保证可读但不越界、不 panic）。§7.2 */
+KURD_t cmd_cat(const line_t* line, exec_log_slice& out)
+{
+    char path[VFS_PATH_MAX];
+    const uint16_t perr =
+        parse_required_path(line, "cat", out, path, sizeof(path));
+    if (perr != 0) return fs_cmd_fail(perr);
+
+    vfs_view_t* view = nullptr;
+    const path_t* base = nullptr;
+    uint16_t err = 0;
+    if (!require_view_and_base("cat", path, out, view, base, err)) {
+        return fs_cmd_fail(err);
+    }
+
+    file_t* f = nullptr;
+    const int orc = vfs_open(view, base, path, O_RDONLY, 0, &f);
+    if (orc != 0) return fs_cmd_err(out, "cat", path, orc);
+
+    /* 4096 B 读窗口 + 1 B NUL 位，堆分配避免压栈。 */
+    char* buf = new char[static_cast<size_t>(FS_IO_CHUNK) + 1u];
+    if (buf == nullptr) {
+        vfs_file_put(f);
+        out.print(klog::level::ERROR, "cat: no memory\n");
+        return fs_cmd_fail(ENOMEM_V);
+    }
+
+    KURD_t fail_ret{};
+    bool failed = false;
+    for (;;) {
+        const int64_t n = vfs_read(f, buf, FS_IO_CHUNK);
+        if (n < 0) {
+            fail_ret = fs_cmd_err(out, "cat", path, n);
+            failed = true;
+            break;
+        }
+        if (n == 0) break;
+
+        const uint32_t total = static_cast<uint32_t>(n);
+        uint32_t start = 0;
+        while (start < total) {
+            uint32_t end = start;
+            while (end < total && buf[end] != '\n' &&
+                   (end - start) < FS_CAT_LINE_MAX - 1u) {
+                ++end;
+            }
+            if (end < total && buf[end] == '\n' &&
+                (end - start) < FS_CAT_LINE_MAX - 1u) {
+                ++end;   /* 换行随本行一起输出 */
+            }
+            char saved = '\0';
+            if (end < total) saved = buf[end];
+            buf[end] = '\0';
+            out.print(klog::level::INFO, "%s", buf + start);
+            if (end < total) buf[end] = saved;
+            start = end;
+        }
+    }
+
+    delete[] buf;
+    vfs_file_put(f);
+    return failed ? fail_ret : KURD_t{};
+}
+
 const kshell_v2_cmd_t g_fs_v2_command_table[] = {
     {"pwd", "Print session cwd", cmd_pwd,
      command_risk_level_t::SAFE, false},
     {"cd", "Change session cwd: cd [path] (no arg = $HOME)", cmd_cd,
+     command_risk_level_t::SAFE, false},
+    {"ls", "List directory entries: ls [path]", cmd_ls,
+     command_risk_level_t::SAFE, false},
+    {"mkdir", "Create a directory (0755, no -p): mkdir <path>", cmd_mkdir,
+     command_risk_level_t::WARNING, false},
+    {"rmdir", "Remove an empty directory (refuses session cwd): rmdir <path>",
+     cmd_rmdir, command_risk_level_t::WARNING, false},
+    {"touch", "Ensure a file exists (no truncate, no mtime update): touch <path>",
+     cmd_touch, command_risk_level_t::WARNING, false},
+    {"rm", "Remove a file (not directories): rm <path>", cmd_rm,
+     command_risk_level_t::WARNING, false},
+    {"cat", "Print file text content: cat <path>", cmd_cat,
      command_risk_level_t::SAFE, false},
 };
 

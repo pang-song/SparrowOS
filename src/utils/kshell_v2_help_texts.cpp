@@ -93,6 +93,69 @@ const kshell_v2_help_t g_help_texts[] = {
       "  · 不解析选项；成功静默，失败保持旧 cwd 并打印 `cd: <path>: <errno名>`。\n"
       "  · 只影响当前 kshell 会话；已启动子进程有自己的 cwd 副本。SAFE。" },
 
+    // ── kshell VFS 日常命令（kshell_fs_commands.cpp，跳 B）──
+    { "ls",
+      "ls [path]\n"
+      "  示例: ls /tests\n"
+      "  示例: cd /a; ls",
+      "列出目录项（每项一行纯名字，不含 . / ..，不排序，保持后端顺序）。\n"
+      "  · 不带参数：列出当前会话 cwd；带一个 path：相对/绝对路径均可（相对 cwd 解析）。\n"
+      "  · 只接受目录：不存在 → ENOENT，普通文件 → ENOTDIR；输出走 INFO。\n"
+      "  · 不支持任何选项（-l/-a/-R 等一律当普通路径处理）；不解析 -。\n"
+      "  · 路径长度 ≤4095，不能含空格/Tab（tokenizer 本轮无引号/转义）。\n"
+      "  · 所有岛与 kshell 共享同一个 view；只读 SAFE。" },
+
+    { "mkdir",
+      "mkdir <path>\n"
+      "  示例: mkdir /a\n"
+      "  示例: mkdir sub",
+      "创建一个目录（mode 0755），不自动创建父目录（父缺失 → ENOENT）。\n"
+      "  · 相对路径以当前会话 cwd 为基准；路径长度 ≤4095，不能含空格/Tab。\n"
+      "  · 不支持任何选项（无 -p、无 -m）；已存在 → EEXIST。\n"
+      "  · 共享 view 提醒：所有岛与 kshell 共享同一个 view，本命令会立即影响\n"
+      "    运行中的用户进程可见的文件系统。成功静默；失败打印 `mkdir: <path>: <errno名>`。WARNING。" },
+
+    { "rmdir",
+      "rmdir <path>\n"
+      "  示例: rmdir /a\n"
+      "  示例: rmdir empty",
+      "删除一个空目录（只能删空目录，不递归、无 -r）。\n"
+      "  · 相对路径以当前会话 cwd 为基准；路径长度 ≤4095，不能含空格/Tab。\n"
+      "  · 不支持任何选项；目标非空 → ENOTEMPTY，目标是文件 → ENOTDIR。\n"
+      "  · 会话 cwd 守卫：目标解析后等于当前会话 cwd 时直接以 EBUSY 拒绝，防止删掉当前工作目录。\n"
+      "  · 共享 view 提醒：所有岛与 kshell 共享同一个 view，删除会影响运行中用户进程可见的文件系统。\n"
+      "  · 成功静默；失败打印 `rmdir: <path>: <errno名>`。WARNING。" },
+
+    { "touch",
+      "touch <path>\n"
+      "  示例: touch /a/empty\n"
+      "  示例: touch notes.txt",
+      "使文件存在：不存在则创建（mode 0644），已存在则仅打开后关闭。\n"
+      "  · 相对路径以当前会话 cwd 为基准；路径长度 ≤4095，不能含空格/Tab。\n"
+      "  · 限制：不截断已有文件内容，也不更新已有文件的 mtime/atime（现有 VFS 无按路径\n"
+      "    设置时间戳接口）；不支持任何选项。\n"
+      "  · 共享 view 提醒：所有岛与 kshell 共享同一个 view，创建文件会影响运行中用户进程。\n"
+      "  · 成功静默；失败打印 `touch: <path>: <errno名>`。WARNING。" },
+
+    { "rm",
+      "rm <path>\n"
+      "  示例: rm /a/file.txt\n"
+      "  示例: rm empty",
+      "删除一个文件名（只能删文件/符号链接本身，不能删目录）。\n"
+      "  · 相对路径以当前会话 cwd 为基准；路径长度 ≤4095，不能含空格/Tab。\n"
+      "  · 不支持任何选项：无 -r/-f/glob；目录 → EISDIR（删目录请用 rmdir 且目录必须为空）。\n"
+      "  · 共享 view 提醒：所有岛与 kshell 共享同一个 view，删除会影响运行中用户进程可见的文件系统。\n"
+      "  · 成功静默；失败打印 `rm: <path>: <errno名>`。WARNING。" },
+
+    { "cat",
+      "cat <path>\n"
+      "  示例: cat /tests/hello.txt",
+      "读取文件内容并输出到会话日志（纯文本向；不解析转义，二进制/不可打印字节不保证可读）。\n"
+      "  · 相对路径以当前会话 cwd 为基准；路径长度 ≤4095，不能含空格/Tab。\n"
+      "  · 不支持任何选项；按行/块输出文本内容，文件不存在 → ENOENT，目录等打开失败按 errno 报错。\n"
+      "  · 读错误打印 `cat: <path>: <errno名>` 并返回失败；路径无空格/Tab（tokenizer 本轮无引号）。\n"
+      "  · 只读 SAFE；所有岛与 kshell 共享同一个 view。" },
+
     // ── 群岛进程容器（kshell_proc_commands.cpp，跳 3）──
     { "run",
       "run <path> [args...] [--mt_cpu_mask 0x<hex>]\n"
