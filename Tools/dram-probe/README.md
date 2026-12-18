@@ -4,7 +4,7 @@
 > **本机能不能观察到 DRAM 的 row buffer 行为（row hit / row conflict）？**
 > 观察不到，后面的地址映射反推、aggressor 构造全部无从谈起。
 >
-> 归属：host 侧实验工具，与 `Tools/tcg-trace`、`Tools/kvm-run` 同级。
+> 归属：host 侧实验工具，与 `Tools/tcg-trace` 同级。
 > 不受内核构建纪律（§1.2 g++ / §3.1 零标准库）约束 —— 它是用户态程序。
 
 ---

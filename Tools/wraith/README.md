@@ -17,10 +17,10 @@
 cd ~/PS_git/OS_pj_uefi/kernel
 
 # 1) 带测试分支构建（默认关；见 CMakeLists 的 KTHREAD_TEST_SCENARIO）
-cmake -DKTHREAD_TEST_SCENARIO=ON . && make kernel.elf initramfs
+scripts/build_image.sh  # 或 cmake -DKTHREAD_TEST_SCENARIO=ON 后构建
 
 # 2) 跑到「计划截停」并抓 core（stop 钉在 #TB#，别停在 kshell>）
-Tools/tcg-trace/tcg-trace.sh --tag wraithtest --timeout 60 --stop-on '#TB#' \
+scripts/run/tcg-trace.sh --tag wraithtest --timeout 60 --stop-on '#TB#' \
     --dump-vmcore --mkcore
 #   → RESULT=FAULT REASON=MAGICBP（#TB# 独立于 --stop-on 也会被识别）
 

@@ -33,14 +33,14 @@ ninja -C build
 正确做法二选一：
 
 1. **显式路径（推荐，零依赖）**：编译产物留在源码树，用
-   `QEMU_BIN=~/PS_git/qemu/build/qemu-system-x86_64 ./tcg-trace.sh …`
-   —— `tcg-trace.sh` 已支持 `QEMU_BIN` 环境变量，跑前请用 `--selfcheck` 自检。
+   `QEMU_BIN=~/PS_git/qemu/build/qemu-system-x86_64 scripts/run/tcg-trace.sh …`
+   —— `scripts/run/tcg-trace.sh` 已支持 `QEMU_BIN` 环境变量，跑前请用 `--selfcheck` 自检。
 2. **本地包 + 钉版本**：把补丁打进本地 PKGBUILD，配 `IgnorePkg = qemu-system-x86`
    防 Arch 覆盖。
 
 ### 自检
 
 ```bash
-QEMU_BIN=<编译产物> ./tcg-trace.sh --selfcheck
+QEMU_BIN=<编译产物> scripts/run/tcg-trace.sh --selfcheck
 # 通过 ⇒ 断点活着（探针镜像 outb(0x80,0xDB) 后 QMP status == debug）
 ```
