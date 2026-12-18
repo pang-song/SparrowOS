@@ -112,6 +112,15 @@ struct screen_ctx
     int       hist_pos;          // [0,count) = 浏览条目；== count = 活行
     char      live_stash[kshell_v2_cfg::LINE_MAX];   // 进入浏览前的活行存根
     int       live_len;
+
+    // Tab 候选列表（§6.2.1）：同一编辑位置连按第二次 Tab 才打印
+    bool      tab_armed;
+    int       tab_len;
+    int       tab_cur;
+
+    // 未知命令反馈（§6.2.2）：get_line 提交时登记，emit_one_run 倾倒后补打红字
+    bool      pending_unknown;
+    char      unknown_cmd[64];
 };
 
 screen_ctx   g_ctx            = {};
@@ -239,7 +248,7 @@ void draw_head_live(screen_ctx* c, fe_state st)
 // ════════════════════════════════════════════════════════════════
 enum class kact : uint8_t
 {
-    none, ch, enter, backspace, del, left, right, home, endkey, up, down, esc, ins
+    none, ch, enter, backspace, del, left, right, home, endkey, up, down, esc, ins, tab
 };
 struct key_t
 {
@@ -299,7 +308,6 @@ bool map_symbol(uint8_t kc, bool shift, char& out)
         case 0x34: out = shift ? '>' : '.'; return true;
         case 0x35: out = shift ? '?' : '/'; return true;
         case 0x39: out = ' '; return true;
-        case 0x0F: out = ' '; return true;   // §6.2 Tab 当空格插入（暂不做补全）
         default:   return false;
     }
 }
@@ -338,6 +346,7 @@ key_t translate(const ps_2_keyboard_event& ev)
     {
         case 0x01: r.a = kact::esc;       return r;   // §6.2 Esc 丢弃整行
         case 0x0E: r.a = kact::backspace; return r;
+        case 0x0F: r.a = kact::tab;       return r;   // §6.2 Tab 命令名补全
         case 0x1C: r.a = kact::enter;     return r;
         default:   break;
     }
@@ -481,6 +490,342 @@ void history_move(screen_ctx* c, char* buf, size_t cap, int dir)
     c->len = c->cur = n;                                         // 光标默认行尾
 }
 
+// ── §6.2 Tab 命令名补全（仅首词；exit 是主循环特判，不在命令树里，单独补）──
+struct complete_probe
+{
+    const char* prefix;
+    int         plen;
+    int         count;
+    char        first[64];
+    int         first_len;
+    char        lcp[64];
+    int         lcp_len;
+};
+
+void complete_consider(const char* name, complete_probe* p)
+{
+    if (!name) return;
+    int n = 0;
+    while (name[n]) ++n;
+    if (n <= 0 || n >= (int)sizeof(p->first)) return;
+    if (n < p->plen) return;
+    for (int i = 0; i < p->plen; ++i)
+        if (name[i] != p->prefix[i]) return;
+
+    if (p->count == 0)
+    {
+        for (int i = 0; i <= n; ++i) { p->first[i] = name[i]; p->lcp[i] = name[i]; }
+        p->first_len = n;
+        p->lcp_len   = n;
+    }
+    else
+    {
+        int k = 0;
+        while (k < p->lcp_len && k < n && p->lcp[k] == name[k]) ++k;
+        p->lcp_len = k;
+        p->lcp[k]  = '\0';
+    }
+    ++p->count;
+}
+
+void complete_visit(const kshell_v2_cmd_t* cmd, void* ud)
+{
+    complete_consider(cmd ? cmd->name : nullptr, static_cast<complete_probe*>(ud));
+}
+
+// 候选列表打印：同一前缀的所有匹配按字典序排在一行（可折行）
+struct list_ctx
+{
+    shell_screen_t* S;
+    Vec2i           pos;
+    const char*     prefix;
+    int             plen;
+    int             printed;
+};
+
+void list_consider(const char* name, list_ctx* l)
+{
+    if (!name) return;
+    int n = 0;
+    while (name[n]) ++n;
+    if (n < l->plen) return;
+    for (int i = 0; i < l->plen; ++i)
+        if (name[i] != l->prefix[i]) return;
+    if (l->printed > 0)
+        l->pos = l->S->print(l->pos, "  ", 2,
+                             screen_fe_cfg::FG, screen_fe_cfg::BG, true);
+    l->pos = l->S->print(l->pos, name, (size_t)n,
+                         screen_fe_cfg::FG, screen_fe_cfg::BG, true);
+    ++l->printed;
+}
+
+void list_visit(const kshell_v2_cmd_t* cmd, void* ud)
+{
+    list_consider(cmd ? cmd->name : nullptr, static_cast<list_ctx*>(ud));
+}
+
+bool is_exit_token(const char* name)
+{
+    return name[0] == 'e' && name[1] == 'x' && name[2] == 'i' &&
+           name[3] == 't' && name[4] == '\0';
+}
+
+// 把全部匹配打印在编辑行下一行，随后在新行重画提示符并继续编辑原 buffer
+void print_completion_list(screen_ctx* c, const char* buf,
+                           const char* prefix, int plen)
+{
+    shell_screen_t& S = *c->screen;
+    // 原编辑行降为普通逐字稿行（去掉光标反色块，擦掉行尾旧残影）
+    S.clear_to_eol(c->edit_start, screen_fe_cfg::BG);
+    if (c->len > 0)
+        S.print(c->edit_start, buf, (size_t)c->len,
+                screen_fe_cfg::FG, screen_fe_cfg::BG, false);
+
+    list_ctx l = {};
+    l.S       = &S;
+    l.pos     = Vec2i{0, c->edit_start.y + 1};
+    l.prefix  = prefix;
+    l.plen    = plen;
+    l.printed = 0;
+    kshell_v2::command_enumerate(list_visit, &l);
+    list_consider("exit", &l);
+
+    l.pos = S.print(l.pos, "\n", 1,
+                    screen_fe_cfg::FG, screen_fe_cfg::BG, true);
+    Vec2i p = S.print(l.pos, screen_fe_cfg::PROMPT,
+                      sizeof(screen_fe_cfg::PROMPT) - 1,
+                      screen_fe_cfg::FG, screen_fe_cfg::BG, true);
+    c->edit_start = p;
+    c->body       = p;
+    c->edit_cap   = (int)S.get_cell_width() - c->edit_start.x - 1;
+    if (c->edit_cap < 1) c->edit_cap = 0;
+}
+
+void complete_command(screen_ctx* c, char* buf, size_t cap)
+{
+    if (c->len <= 0 || c->edit_cap <= 0)
+    {
+        c->tab_armed = false;
+        return;
+    }
+
+    // 只补首词：定位首个非空白 token，光标必须落在该 token 内（含末端）
+    int tok_start = 0;
+    while (tok_start < c->len && (buf[tok_start] == ' ' || buf[tok_start] == '\t'))
+        ++tok_start;
+    if (tok_start >= c->len) { c->tab_armed = false; return; }
+    int tok_end = tok_start;
+    while (tok_end < c->len && buf[tok_end] != ' ' && buf[tok_end] != '\t')
+        ++tok_end;
+    if (c->cur < tok_start || c->cur > tok_end) { c->tab_armed = false; return; }
+    if (buf[tok_start] == '\t') { c->tab_armed = false; return; }
+
+    const int plen = c->cur - tok_start;
+    complete_probe p = {};
+    p.prefix = buf + tok_start;
+    p.plen   = plen;
+    kshell_v2::command_enumerate(complete_visit, &p);
+    complete_consider("exit", &p);
+
+    const bool list_now = c->tab_armed &&
+                          c->tab_len == c->len && c->tab_cur == c->cur;
+    if (list_now && p.count > 1)
+    {
+        print_completion_list(c, buf, buf + tok_start, plen);
+        c->tab_armed = false;
+        return;
+    }
+    if (p.count == 0) { c->tab_armed = false; return; }
+
+    char repl[64];
+    int  rlen = 0;
+    bool add_space = false;
+    if (p.count == 1)
+    {
+        rlen = p.first_len;
+        for (int i = 0; i < rlen; ++i) repl[i] = p.first[i];
+        add_space = (tok_end >= c->len);            // 单匹配补全成功 → 末尾补空格
+    }
+    else
+    {
+        // 有歧义：第一次只补到最长公共前缀；无法再延长则保持不动并待列候选
+        if (p.lcp_len <= plen)
+        {
+            c->tab_armed = true;
+            c->tab_len   = c->len;
+            c->tab_cur   = c->cur;
+            return;
+        }
+        rlen = p.lcp_len;
+        for (int i = 0; i < rlen; ++i) repl[i] = p.lcp[i];
+    }
+
+    const int tail_len    = c->len - tok_end;
+    const int new_tok_end = tok_start + rlen;
+    const int tail_dest   = new_tok_end + (add_space ? 1 : 0);
+    const int new_len     = tail_dest + tail_len;
+    if (new_len > c->edit_cap || (size_t)new_len >= cap)
+    {
+        head_error("input rejected: line full (no wrap, no h-scroll)");
+        c->tab_armed = false;
+        return;
+    }
+
+    __builtin_memmove(buf + tail_dest, buf + tok_end, (size_t)tail_len);
+    for (int i = 0; i < rlen; ++i) buf[tok_start + i] = repl[i];
+    if (add_space) buf[new_tok_end] = ' ';
+    c->len = new_len;
+    buf[c->len] = '\0';
+    c->cur = tail_dest;
+    if (p.count > 1)
+    {
+        c->tab_armed = true;
+        c->tab_len   = c->len;
+        c->tab_cur   = c->cur;
+    }
+    else
+    {
+        c->tab_armed = false;
+    }
+}
+
+// ── §6.2.2 未知命令反馈：Levenshtein 相似命令（最多 3 个，按距离排序）──
+char fold_ascii(char ch)
+{
+    return (ch >= 'A' && ch <= 'Z') ? (char)(ch + ('a' - 'A')) : ch;
+}
+
+int edit_distance_ci(const char* a, int alen, const char* b, int blen)
+{
+    if (alen <= 0) return blen;
+    if (blen <= 0) return alen;
+    constexpr int MAXN = 65;
+    if (alen >= MAXN) alen = MAXN - 1;
+    if (blen >= MAXN) blen = MAXN - 1;
+    int prev[MAXN];
+    int cur[MAXN];
+    for (int j = 0; j <= blen; ++j) prev[j] = j;
+    for (int i = 1; i <= alen; ++i)
+    {
+        cur[0] = i;
+        const char ca = fold_ascii(a[i - 1]);
+        for (int j = 1; j <= blen; ++j)
+        {
+            const int cost = (ca == fold_ascii(b[j - 1])) ? 0 : 1;
+            const int del  = prev[j] + 1;
+            const int ins  = cur[j - 1] + 1;
+            const int sub  = prev[j - 1] + cost;
+            int m = del < ins ? del : ins;
+            cur[j] = sub < m ? sub : m;
+        }
+        for (int j = 0; j <= blen; ++j) prev[j] = cur[j];
+    }
+    return prev[blen];
+}
+
+struct suggest_ctx
+{
+    const char* input;
+    int         ilen;
+    int         threshold;
+    int         count;
+    struct { int dist; char name[64]; } best[3];
+};
+
+void suggest_consider(const char* name, suggest_ctx* s)
+{
+    if (!name) return;
+    int n = 0;
+    while (name[n]) ++n;
+    if (n <= 0 || n >= (int)sizeof(s->best[0].name)) return;
+    const int d = edit_distance_ci(s->input, s->ilen, name, n);
+    if (d > s->threshold) return;
+
+    if (s->count < 3)
+    {
+        int pos = s->count;
+        while (pos > 0 && d < s->best[pos - 1].dist)
+        {
+            s->best[pos] = s->best[pos - 1];
+            --pos;
+        }
+        s->best[pos].dist = d;
+        for (int i = 0; i <= n; ++i) s->best[pos].name[i] = name[i];
+        ++s->count;
+        return;
+    }
+    if (d >= s->best[2].dist) return;               // 同距保留字典序靠前者
+    int pos = 2;
+    while (pos > 0 && d < s->best[pos - 1].dist)
+    {
+        s->best[pos] = s->best[pos - 1];
+        --pos;
+    }
+    s->best[pos].dist = d;
+    for (int i = 0; i <= n; ++i) s->best[pos].name[i] = name[i];
+}
+
+void suggest_visit(const kshell_v2_cmd_t* cmd, void* ud)
+{
+    suggest_consider(cmd ? cmd->name : nullptr, static_cast<suggest_ctx*>(ud));
+}
+
+void append_bounded(char* dst, int& n, int max, const char* src)
+{
+    if (!src) return;
+    while (*src && n + 1 < max) dst[n++] = *src++;
+    dst[n] = '\0';
+}
+
+void emit_line_mirrored(screen_ctx* c, const char* s, size_t n, uint32_t fg)
+{
+    c->body = c->screen->print(c->body, s, n, fg, screen_fe_cfg::BG, true);
+    dbgcon_puts(s, n);
+    c->body = c->screen->print(c->body, "\n", 1, fg, screen_fe_cfg::BG, true);
+    dbgcon_puts("\n", 1);
+}
+
+void emit_unknown_feedback(screen_ctx* c)
+{
+    fresh_line(c);
+
+    const char* name = c->unknown_cmd;
+    int n = 0;
+    while (name[n]) ++n;
+    const int name_len = n < 40 ? n : 40;
+
+    char line[256];
+    int  ln = 0;
+    append_bounded(line, ln, sizeof(line), "未知命令: ");
+    for (int k = 0; k < name_len && ln + 1 < (int)sizeof(line); ++k)
+    {
+        line[ln++] = name[k];
+        line[ln] = '\0';
+    }
+    append_bounded(line, ln, sizeof(line), " —— 该命令不存在（输入 help 查看全部命令）");
+    emit_line_mirrored(c, line, (size_t)ln, screen_fe_cfg::ERR_FG);
+
+    suggest_ctx s = {};
+    s.input = name;
+    s.ilen  = name_len;
+    s.threshold = name_len / 3;
+    if (s.threshold < 2) s.threshold = 2;
+    if (s.threshold > 4) s.threshold = 4;
+    kshell_v2::command_enumerate(suggest_visit, &s);
+    suggest_consider("exit", &s);
+    if (s.count > 0)
+    {
+        ln = 0;
+        append_bounded(line, ln, sizeof(line), "猜你想打: ");
+        for (int i = 0; i < s.count; ++i)
+        {
+            if (i > 0) append_bounded(line, ln, sizeof(line), " / ");
+            append_bounded(line, ln, sizeof(line), s.best[i].name);
+        }
+        emit_line_mirrored(c, line, (size_t)ln, screen_fe_cfg::ERR_FG);
+    }
+}
+
 // 一次按键 → 编辑状态机。返回 ≥0 = 提交（0=空行 / >0=行长），-1 = 继续。
 int edit_key(screen_ctx* c, char* buf, size_t cap, const key_t& k)
 {
@@ -490,6 +835,8 @@ int edit_key(screen_ctx* c, char* buf, size_t cap, const key_t& k)
         if (c->hist_pos != (int)c->hist_count)
             c->hist_pos = (int)c->hist_count;                    // §6.5 任意编辑退出浏览态（buf 即正式 buffer）
     };
+
+    if (k.a != kact::tab) c->tab_armed = false;                  // 非 Tab 键打断“再按一次列候选”
 
     switch (k.a)
     {
@@ -530,6 +877,11 @@ int edit_key(screen_ctx* c, char* buf, size_t cap, const key_t& k)
         case kact::home:   c->cur = 0;        activity(); redraw_edit(c, buf); return -1;
         case kact::endkey: c->cur = c->len;   activity(); redraw_edit(c, buf); return -1;
         case kact::ins:    return -1;                             // §6.2 no-op（不做 overwrite）
+
+        case kact::tab:                                           // §6.2 Tab 命令名补全
+            complete_command(c, buf, cap);
+            exited_browse(); activity(); redraw_edit(c, buf);
+            return -1;
 
         case kact::up:                                                 // §6.2 ↑/↓ 历史
         case kact::down:
@@ -612,6 +964,9 @@ int get_line_impl(void* in_ctx, char* buf, size_t cap)
     c->len = 0; c->cur = 0; buf[0] = '\0';
     c->hist_pos   = (int)c->hist_count;                            // 起点 = 活行
     c->cursor_on  = true; c->blink_ticks = 0;
+    c->pending_unknown = false;
+    c->unknown_cmd[0]  = '\0';
+    c->tab_armed = false;
     redraw_edit(c, buf);
 
     int ticks = 0;
@@ -625,6 +980,27 @@ int get_line_impl(void* in_ctx, char* buf, size_t cap)
         });
         if (submitted >= 0)
         {
+            // §6.2.2：提交非空行时检查首词是否已注册（exit 主循环特判，视作已知）
+            if (submitted > 0)
+            {
+                int i = 0;
+                while (i < submitted && (buf[i] == ' ' || buf[i] == '\t')) ++i;
+                int j = i;
+                while (j < submitted && buf[j] != ' ' && buf[j] != '\t') ++j;
+                if (j > i)
+                {
+                    int k = 0;
+                    while (i + k < j && k + 1 < (int)sizeof(c->unknown_cmd))
+                    {
+                        c->unknown_cmd[k] = buf[i + k];
+                        ++k;
+                    }
+                    c->unknown_cmd[k] = '\0';
+                    if (!is_exit_token(c->unknown_cmd) &&
+                        !kshell_v2::command_exists(c->unknown_cmd))
+                        c->pending_unknown = true;
+                }
+            }
             // §2.2：仅提交非空行才镜像（空行 0 / 终止 <0 不写）
             if (submitted > 0) dbgcon_echo_line(buf, (size_t)submitted);
             return submitted;
@@ -830,6 +1206,11 @@ void emit_impl(void* out_ctx, const exec_log_slice* run)
     if (!c || !c->screen || !run) return;
     draw_head_live(c, fe_state::log);                              // §5：状态=打印日志
     run->for_each(emit_visit, c);                                  // 大 run 直接滚，没有任何迟疑
+    if (c->pending_unknown)                                        // §6.2.2 未知命令红字反馈
+    {
+        c->pending_unknown = false;
+        emit_unknown_feedback(c);
+    }
 }
 
 }  // namespace

@@ -135,6 +135,24 @@ KURD_t kshell_v2::command_unregister(const char* name)
 }
 
 // ════════════════════════════════════════════════════════════════
+// 对外接口 ③b：命令表只读查询（前端补全 / 未知命令建议）
+// ════════════════════════════════════════════════════════════════
+void kshell_v2::command_enumerate(command_visit_fn fn, void* ud)
+{
+    if (!fn || !s_cmd_tree) return;
+    for (auto it = s_cmd_tree->begin(); it != s_cmd_tree->end(); ++it)
+        fn(&(*it), ud);
+}
+
+bool kshell_v2::command_exists(const char* name)
+{
+    if (!name || !s_cmd_tree) return false;
+    kshell_v2_cmd_t key{};
+    key.name = name;
+    return s_cmd_tree->contains(key);
+}
+
+// ════════════════════════════════════════════════════════════════
 // 对外接口 ①：会话主循环
 // ════════════════════════════════════════════════════════════════
 void* kshell_v2::main_loop(void* arg)

@@ -256,6 +256,13 @@ public:
     static KURD_t command_register(const kshell_v2_cmd_t* cmd);
     static KURD_t command_unregister(const char* name);
 
+    // ── 对外接口 ③b：命令表只读查询（供前端补全 / 未知命令建议）──
+    //   只读遍历命令树（字典序，visitor 不得改树 / 不得注册注销）；
+    //   树未建时无操作。command_exists 不触发懒建树，未建返回 false。
+    typedef void (*command_visit_fn)(const kshell_v2_cmd_t* cmd, void* ud);
+    static void command_enumerate(command_visit_fn fn, void* ud);
+    static bool command_exists(const char* name);
+
     // ── 对外接口 ④：子命令级危险确认 ──
     //   顶层命令登记为 SAFE、只有个别子动作会写盘/改状态时（如 `blk wt`），
     //   由 handler 在动手前自行调用。提示 emit / 前端问询 / 拒绝计数与顶层
