@@ -497,15 +497,17 @@ extern "C" void idt_vec_demux_entry(x64_standard_context_v2* raw_frame)
     }
 
     uint32_t pid = fast_get_processor_id();
+    gs_complex_t* self = (gs_complex_t*)rdmsr(msr::syscall::IA32_GS_BASE);
 
     /* ── 1. 软中断表 (全局, 同步, int N) ── */
     if (soft_interrupt_functions[vec]) {
+        /* 软中断函数表全局唯一，递送计数按核独立；入口 IF=0、本核私有，无锁自增。 */
+        ++self->soft_interrupt_count[vec];
         soft_interrupt_functions[vec](raw_frame);
         //asm volatile("ud2");   // 软中断必须不返回
         //事实上软中断必须允许返回，不然到时候哪些int 227的直接返回用户空间的系统调用，以及226的block_if_equal直接返回分支
         return;
     }
-    gs_complex_t* self = (gs_complex_t*)rdmsr(msr::syscall::IA32_GS_BASE);
     /* 硬件中断递送计数：软中断（int N）已在上面 return，到这里才是真·外部
      * 中断/IPI/spurious。入口 IF=0、本核私有，无锁自增。 */
     ++self->out_interrupt_count[vec];
@@ -673,6 +675,8 @@ void fred_vec_demux_soft_dispatch(x64_standard_context_v2* frame, uint8_t vec)
 {
     /* FRED 下软中断不经过 IDT，直接查 soft_interrupt_functions */
     if (soft_interrupt_functions[vec]) {
+        gs_complex_t* self = (gs_complex_t*)rdmsr(msr::syscall::IA32_GS_BASE);
+        ++self->soft_interrupt_count[vec];
         soft_interrupt_functions[vec](frame);
         asm volatile("ud2");
     }

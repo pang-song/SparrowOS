@@ -72,6 +72,9 @@ struct  alignas(4096) gs_complex_t {
     // 索引 = 中断向量 32..255（入口已排除 <32）；与 exc_stats（架构异常
     // 0..31）是两套独立口径：excstat reset 不清这张表。
     uint64_t out_interrupt_count[256];
+    // ── 每核软中断递送计数（int N / FRED type 4，命中 soft_interrupt_functions 时自增） ──
+    // 函数表 soft_interrupt_functions[256] 全局唯一，但计数按核独立。
+    uint64_t soft_interrupt_count[256];
     // ── 每核硬件异常统计（溶解自 excstats::g_cpu[]） ──────────────────────
     exc_stats_t exc_stats;
 
@@ -141,6 +144,8 @@ static_assert(sizeof(gs_complex_t::slots) == 256 * sizeof(uint64_t),
 
 static_assert(sizeof(gs_complex_t::out_interrupt_count) == 256 * 8,
               "out_interrupt_count must index all 256 vectors");
+static_assert(sizeof(gs_complex_t::soft_interrupt_count) == 256 * 8,
+              "soft_interrupt_count must index all 256 vectors");
 
 static_assert(sizeof(gs_complex_t) % 4096 == 0,
               "gs_complex_t size must be 4096-byte aligned (alignas(4096))");

@@ -33,7 +33,7 @@ guest 核心先 emit 一条"确认提问"记录（入档），再调 **`front->c
 
 ```sh
 cd ~/PS_git/OS_pj_uefi
-printf 'help\ncpuinfo\ncpuid 1\nrdtsc\nhpet\napic\ncr 0\nvminfo\nphymem\ns_int_spec\nout_int_spec\n' > /tmp/cmds.txt
+printf 'help\ncpuinfo\ncpuid 1\nrdtsc\nhpet\napic\ncr 0\nvminfo\nphymem\ns_int_spec\nout_int_count\n' > /tmp/cmds.txt
 
 # 1) 起 CI VM（复制 ESP + 后补 initramfs 副本 + patched QEMU + gdb 桩 -s -S）
 QEMU_BIN=~/PS_git/qemu/build/qemu-system-x86_64 kernel/Tools/kshell-ci/run-ci.sh Debug &

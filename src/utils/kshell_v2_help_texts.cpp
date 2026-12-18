@@ -405,31 +405,26 @@ const kshell_v2_help_t g_help_texts[] = {
 
     // ── 中断递送框架（interrupt_kshell_commands.cpp）──
     { "s_int_spec",
-      "s_int_spec [vec]\n"
-      "  示例: s_int_spec 0x80      # 查单个向量\n"
-      "  s_int_spec                # 打印全部非空向量",
-      "查询软中断函数表 soft_interrupt_functions[256]。\n"
-      "  · 带 vec（0~255）：打印该向量登记的函数地址与符号名（无符号 <no-sym>，未登记 (null)）。\n"
-      "  · 不带参数：从向量 32 遍历到 255，逐条打印非空项；全空显示 (empty)。\n"
+      "s_int_spec [--processor_id <id>] [vec]\n"
+      "  示例: s_int_spec                    # 全局软中断表 + 所有处理器计数\n"
+      "  示例: s_int_spec --processor_id 0   # 只打印处理器 0 的软中断计数\n"
+      "  示例: s_int_spec 0x80               # 查向量 0x80（函数 + 所有处理器计数）",
+      "查询软中断函数表 soft_interrupt_functions[256] 与每核软中断递送计数 soft_interrupt_count[256]。\n"
+      "  · 函数表全局唯一；计数器在 gs_complex_t 中按处理器独立，命中软中断入口时自增。\n"
+      "  · 不带 vec：打印全局函数表（向量 32~255 非空项），再逐个打印每个处理器的计数（默认全部处理器）。\n"
+      "  · 带 vec（0~255）：打印该向量登记的函数地址与符号名，以及该向量的每核计数。\n"
+      "  · --processor_id <id>：id 须 < logical_processor_count，否则报 'invalid processor_id (0-N)'；只打印该核计数。\n"
       "  · vec 解析失败或 >255 报 'invalid vector (0-255)'。纯只读。" },
-
-    { "out_int_spec",
-      "out_int_spec [proc_id] [vec]\n"
-      "  示例: out_int_spec 0        # 处理器 0 的全部硬中断\n"
-      "  示例: out_int_spec 0 0x20   # 处理器 0 的向量 0x20",
-      "查询各逻辑处理器的硬件中断函数表（经 GS 复杂区 conjucnt_GSs + GS_COMPLEX_STRIDE 定位每核 tokens）。\n"
-      "  · 不带参数：遍历所有处理器、向量 32~255，打印每个非空项（空表提示 (empty)）。\n"
-      "  · 带 proc_id：须 < logical_processor_count，否则报 'invalid processor_id (0-N)'；再逐个打印该核非空向量。\n"
-      "  · 带 proc_id + vec：打印该核该向量（vec>255 报错）。每条打印向量号、函数地址、符号名。纯只读。" },
 
     { "out_int_count",
       "out_int_count [proc_id] [vec]\n"
-      "  示例: out_int_count        # 所有处理器 32~255 的非零递送计数\n"
-      "  示例: out_int_count 0 0x20 # 处理器 0 的向量 0x20 计数",
-      "查询每核硬件中断递送计数 out_interrupt_count[256]（公共 demux 点自增，含 IPI/spurious）。\n"
-      "  · 不带参数：遍历所有处理器，打印向量 32~255 中非零的计数（全零提示 (empty)）。\n"
+      "  示例: out_int_count        # 所有处理器 32~255 的函数表项与递送计数\n"
+      "  示例: out_int_count 0 0x20 # 处理器 0 的向量 0x20 函数与计数",
+      "查询每核硬件中断函数表 tokens[256] 与递送计数 out_interrupt_count[256]（原 out_int_spec 已合并）。\n"
+      "  · 递送计数在公共 demux 点自增，含 IPI/spurious，不含 int N 软中断。\n"
+      "  · 不带参数：遍历所有处理器，打印向量 32~255 中计数非零或已登记函数的项。\n"
       "  · 带 proc_id：须 < logical_processor_count，否则报 'invalid processor_id (0-N)'；只打印该核。\n"
-      "  · 带 proc_id + vec：打印该核该向量计数（vec>255 报错）。\n"
+      "  · 带 proc_id + vec：打印该核该向量的函数地址、符号名与计数（vec>255 报错）。\n"
       "  · 与 excstat（架构异常 0..31）独立；excstat reset 不清这张表。纯只读。" },
 
     // ── RavenFS 测试脚手架（fs/rfs_kshell）──

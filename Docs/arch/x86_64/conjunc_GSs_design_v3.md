@@ -191,6 +191,7 @@ ap_bootstrap_init():
 |--------|---------|------|------|
 | 中断子系统 | `tokens[256]` | `interrupt_token_t[256]` (32B × 256) | 256 向量中断 token 表 |
 | 中断子系统 | `out_interrupt_count` | `uint64_t[256]` | 每核硬件中断递送计数（公共 demux 点，含 IPI/spurious） |
+| 中断子系统 | `soft_interrupt_count` | `uint64_t[256]` | 每核软中断递送计数（全局 `soft_interrupt_functions` 命中时按核自增） |
 | 中断子系统 | `exc_stats` | `exc_stats_t` (560B) | 每核架构异常向量 0..31 计数 + 用户态斩杀现场（原 `excstats::g_cpu[]`） |
 | GDT/TSS 子系统 | `gdt[6]` | `x64_gdtentry[6]` | 全局描述符表（Kcode/Kdata/Ucode/Udata + TSS 描述符） |
 | GDT/TSS 子系统 | `tss_descriptor` | `TSSDescriptorEntry` | TSS 段描述符（基址 = &tss） |

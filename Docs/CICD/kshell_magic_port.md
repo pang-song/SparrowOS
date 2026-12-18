@@ -39,7 +39,7 @@ QEMU_BIN=~/PS_git/qemu/build/qemu-system-x86_64 \
   kernel/Tools/kshell-ci/run-ci.sh Debug      # 后台或另开终端
 
 # 2) 写命令清单（每行一条；只跑只读命令最安全）
-printf 'help\ncpuinfo\ncpuid 1\nrdtsc\nhpet\napic\ncr 0\nvminfo\nphymem\ns_int_spec\nout_int_spec\n' > /tmp/cmds.txt
+printf 'help\ncpuinfo\ncpuid 1\nrdtsc\nhpet\napic\ncr 0\nvminfo\nphymem\ns_int_spec\nout_int_count\n' > /tmp/cmds.txt
 
 # 3) gdb 接管（基址 = KImgvbase = 0xFFFF800000000000）
 #    ⚠️ 必须 set confirm off：否则 add-symbol-file 会弹 "(y or n)" 卡死非交互脚本。
@@ -77,7 +77,7 @@ KSHELL_CI_CMDS=/tmp/cmds.txt KSHELL_CI_CONFIRM=no gdb -q \
   `ValueError: Argument 'count' should be greater than zero`，直接把驱动掀翻（`kshell_ci_driver.py::rd_bytes` 已兜底）。
 - **STOP 检测**：驱动走 gdb `events.stop`；若某 accel 下 gdb 收不到 `vm_stop`，备选 QMP STOP。
 - `add-symbol-file` 的基址必须是 `KImgvbase`（`PAGE_LEVEL_4 = 0xFFFF800000000000`，见 `kld.ld`）。
-- 只读性命令优先（`cpuinfo/cpuid/rdtsc/hpet/apic/cr/vminfo/phymem/s_int_spec/out_int_spec`）；
+- 只读性命令优先（`cpuinfo/cpuid/rdtsc/hpet/apic/cr/vminfo/phymem/s_int_spec/out_int_count`）；
   写类命令（`wrmsr/outb/palloc/pwrite/kvwrite/...`）在 CI 里慎用。
 
 相关：前端原理见 `../kshell_v2/MAGIC_BP_FRONTEND.md`；框架总述见 `../kshell_v2/README.md`。
