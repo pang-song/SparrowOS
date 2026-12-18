@@ -24,6 +24,14 @@ static uint64_t    g_anchor_us;             // get_microsecond_stamp() at anchor
 static uint64_t    g_anchor_epoch_us;       // RTC epoch microseconds at anchor
 static int64_t     g_calib_offset_us;       // modify_time 校准偏移
 
+// TSC 基准锚定（KVM/BARE）：tsc_regist() 标定完成前按 HPET 计时；标定完成后
+// 首次取时把 TSC 锚到同一 HPET 读数上，之后用 (rdtsc - base_tsc) 外推。
+// 这样不会在 tsc_regist 处从「HPET 自 init 启动累计」跳回「TSC 自 VM 启动累计」
+// （后者含固件 OVMF 时间，且两个起点相差数百 ms）。
+static bool     g_tsc_base_valid = false;
+static uint64_t g_tsc_base_tsc   = 0;
+static uint64_t g_tsc_base_us    = 0;
+
 // ── TSC → 时间 换算 ──────────────────────────────────────────
 //
 // tsc_fs_per_cycle = TSC 每 tick 的 femtoseconds
@@ -67,8 +75,23 @@ miusecond_time_stamp_t ktime::get_microsecond_stamp()
         return readonly_timer->get_time_stamp_in_us();
     }
 
-    // KVM / Bare metal
-    return tsc_to_us(rdtsc());
+    // KVM / Bare metal：TSC 标定由 tsc_regist()（basic_init）完成，在那之前的
+    // kernel 极早期日志（exec_env_prepare / FPA::Init / Welcome ...）tsc_fs_per_cycle
+    // 仍为 0，换算只能得到 0。此时退回 init 已配置好的 HPET：
+    // readonly_timer 在 exec_env_prepare 的 init_panic_early_support() 里就绪，
+    // 早于 init_printk_bringup() 的首条 kernel 日志，因此这段日志时间戳可用。
+    if (tsc_fs_per_cycle == 0 || readonly_timer == nullptr) {
+        if (readonly_timer == nullptr) return 0;
+        return readonly_timer->get_time_stamp_in_us();
+    }
+    // 标定刚完成：以当前 HPET 读数为锚，后续 TSC 外推与 HPET/init 时间轴连续。
+    // 调用窗口在 basic_init（单 BSP、无并发），此后不再改写基准。
+    if (!g_tsc_base_valid) {
+        g_tsc_base_tsc   = rdtsc();
+        g_tsc_base_us    = readonly_timer->get_time_stamp_in_us();
+        g_tsc_base_valid = true;
+    }
+    return g_tsc_base_us + tsc_to_us(rdtsc() - g_tsc_base_tsc);
 }
 
 uint64_t ktime::get_nanosecond_stamp()

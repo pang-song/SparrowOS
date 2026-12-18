@@ -15,6 +15,11 @@
 phyaddr_t init_hpet_discover_pa();
 void init_hpet_early(vaddr_t regs_va);
 
+// init_hpet_early() 是否已经跑过（无论成败）。init_time 的 TSC 探测靠它区分
+// 「HPET 还没初始化」与「HPET 确实不可用」：boot_salt 早于 HPET，此时不能把
+// 校准失败（now_ts_us()==0）钉死成终局结论。
+extern bool g_init_hpet_settled;
+
 // 最近一次 init_hpet_discover_pa() 的解析结果（0 = 无 HPET 表 / XSDT 缺失）。
 // Phase 4 交接给 panic.elf 的 bbs->hpet_mmio_pa 就是它：同一次解析，不重爬
 // XSDT —— init 和 panic 对"哪颗 HPET"必须没有第二种答案。

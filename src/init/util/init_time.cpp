@@ -14,6 +14,7 @@
  */
 #include "init/util/init_time.h"
 #include "init/util/printk.h"       // [tsc] 自述横幅
+#include "init/util/hpet_early.h"   // g_init_hpet_settled
 #include "util/cmos_rtc.h"          // CMOS 只读（init/panic 共用一份）
 
 /* 时基契约在 log/printk.h（extern "C"）：init 世界由 hpet_early.cpp 提供
@@ -164,6 +165,15 @@ void probe_tsc_once()
     uint64_t    hz     = 0;
     const char* source = "none";
     const bool  calibrated = probe_tsc_fs_per_cycle(env, &fs, &hz, &source);
+
+    /* HPET 还没初始化（boot_salt 在 Phase 1a 就会经 init_time_now 触发本探测，
+     * 早于 init_init 的 init_hpet_early）：此时 now_ts_us()==0 只表示「暂时没有
+     * 校准时基」，不是「HPET 不可用」。不落账、不打横幅，留给 HPET 之后的
+     * init_tsc_probe() 再探；否则会把 src=none/usable=0 永久钉死。 */
+    if (env != ENV_TCG && !calibrated && !g_init_hpet_settled) {
+        g_tsc_probed = false;
+        return;
+    }
 
     /* 三条同时成立才把 TSC 当时间用：非 TCG、恒速、有标定。
      * 不做"没有 invariant 也凑合用"——那不是降级，是造假数据。 */

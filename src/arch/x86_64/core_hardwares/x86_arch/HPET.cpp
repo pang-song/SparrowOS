@@ -66,20 +66,19 @@ KURD_t HPET_driver::Init(vm_interval* entry) {
             (gcap.count_size_cap ? "64-bit" : "32-bit"),
             (uint32_t)gcap.vendor_id, (unsigned long long)(uint64_t)hpet_timer_period_fs);
 
-    // ── 2. 确保 ENABLE_CNF=0（计数器停止状态），清零主计数器 ──────────
+    // ── 2/3. 主计数器：init.elf 的 hpet_early 已经配置并启动过它，kernel 只是
+    //       收养同一块 MMIO 映射。若计数器已在跑就保持继续计数——在这里清零重来
+    //       会让 init → kernel 的日志时间戳从 0 重置，破坏跨世界连续性。
+    //       只有接手时计数器确实停着（未初始化）才清零并使能。
     HPET::reg_layout::GEN_CONFIG cfg;
     cfg.raw = regs->general_config;
-    cfg.enable_cnf = 0;
-    regs->general_config = cfg.raw;   // 停止计数器
-    asm volatile("mfence" ::: "memory");
-
-    regs->main_counter_value = 0;     // 清零（Spec §2.3.7: 仅当计数器停止时写入）
-    asm volatile("mfence" ::: "memory");
-
-    // ── 3. 使能主计数器 ──────────────────────────────────────────────
-    cfg.enable_cnf = 1;
-    regs->general_config = cfg.raw;
-    asm volatile("mfence" ::: "memory");
+    if (cfg.enable_cnf == 0) {
+        regs->main_counter_value = 0;  // Spec §2.3.7: 仅当计数器停止时写入
+        asm volatile("mfence" ::: "memory");
+        cfg.enable_cnf = 1;
+        regs->general_config = cfg.raw;
+        asm volatile("mfence" ::: "memory");
+    }
 
     // ── 4. 禁用所有定时器的中断（仅计数，不产生中断） ────────────────
     uint32_t timer_count = gcap.num_tim_cap + 1;

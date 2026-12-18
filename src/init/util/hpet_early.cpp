@@ -45,6 +45,7 @@ phyaddr_t acpi_find_hpet_pa()
 }  // namespace
 
 phyaddr_t g_init_hpet_pa = 0;
+bool      g_init_hpet_settled = false;
 
 phyaddr_t init_hpet_discover_pa()
 {
@@ -54,6 +55,7 @@ phyaddr_t init_hpet_discover_pa()
 
 void init_hpet_early(vaddr_t regs_va)
 {
+    g_init_hpet_settled = true;   // 本次初始化尝试已完成（成败都不再重试）
     if (!regs_va) return;                                   // 无 HPET：静默
 
     auto* regs = (HPET::reg_layout::head_regs_t*)regs_va;
