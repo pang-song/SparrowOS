@@ -2,15 +2,15 @@
   "files": [
     {
       "dest_path": "/kernel.elf",
-      "src": "${PROJECT_ROOT}/build-gcc/kernel.elf"
+      "src": "${PROJECT_ROOT}/build/kernel/kernel.elf"
     },
     {
       "dest_path": "/ksym_kernel.ksym",
-      "src": "${PROJECT_ROOT}/build-gcc/ksym_kernel.ksym"
+      "src": "${PROJECT_ROOT}/build/kernel/ksym_kernel.ksym"
     },
     {
       "dest_path": "/panic.elf",
-      "src": "${PROJECT_ROOT}/build-gcc/panic.elf"
+      "src": "${PROJECT_ROOT}/build/kernel/panic.elf"
     },
     {
       "dest_path": "/raw_hampper_reasearch.cfg",

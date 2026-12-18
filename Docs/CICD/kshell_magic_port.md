@@ -23,7 +23,7 @@
 
 ### 前置（一次性）
 - **重编内核**：`kernel/scripts/build_image.sh` → 产 `out/human/initramfs.img` /
-  `out/human/init.elf`（`build-gcc/kernel.elf` 供符号化）。
+  `out/human/init.elf`（`build/kernel/kernel.elf` 供符号化）。
   （若本次改过 `CMakeLists.txt` 的源列表，务必重编。）
 - **重编 patched QEMU**：把上面的补丁打进 `~/PS_git/qemu`，构建出
   `~/PS_git/qemu/build/qemu-system-x86_64`（**CI 必须用这份**）。

@@ -249,7 +249,7 @@ freestanding_module_flags
 
 ## 八、验证
 
-- **构建**：`cmake --build build-gcc`（g++）零错误；源码内
+- **构建**：`cmake --build build/kernel`（g++）零错误；源码内
   `make kernel.elf init.elf panic.elf ksymbols initramfs` 产物落源码根。
 - **TCG 正常启动**（2026-11-06 实测）：
   - init：`boot.cfg: unpack pa=0x303000 size=844 pages=1`，

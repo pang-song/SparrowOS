@@ -21,8 +21,8 @@ spdb-emu ─┘
 独立 CMake 工程（宿主 libc / C++23；根工程是 freestanding，不能同树）：
 
 ```sh
-cmake -S dev_tools/spdb -B /tmp/build-spdb
-cmake --build /tmp/build-spdb -j
+cmake -S dev_tools/spdb -B build/spdb
+cmake --build build/spdb -j
 ```
 
 产物：`spdbd`、`spdb-run`、`spdb-tail`、`spdb-status`、`spdb-emu`。
@@ -40,7 +40,7 @@ cmake --build /tmp/build-spdb -j
 推荐 setcap 而不是 setuid root：
 
 ```sh
-sudo setcap cap_net_raw,cap_net_admin+ep /tmp/build-spdb/spdbd
+sudo setcap cap_net_raw,cap_net_admin+ep build/spdb/spdbd
 ```
 
 或 systemd：
@@ -65,8 +65,8 @@ sudo spdbd --link iface:enp0s31f6 --sock /run/spdbd.sock \
            --sock-owner "$(id -u):$(id -g)" --sock-mode 0600
 
 # (b) setcap 后以普通用户启动（上面 §2 的做法）
-sudo setcap cap_net_raw,cap_net_admin+ep /tmp/build-spdb/spdbd
-/tmp/build-spdb/spdbd --link iface:enp0s31f6 --sock /run/spdbd.sock
+sudo setcap cap_net_raw,cap_net_admin+ep build/spdb/spdbd
+build/spdb/spdbd --link iface:enp0s31f6 --sock /run/spdbd.sock
 ```
 
 - `--sock-mode MODE`：八进制，默认 `0600`；bind 后 `chmod`。
@@ -216,7 +216,7 @@ spdb-emu --link qemu:127.0.0.1:12345 --peer-mac 52:54:00:00:00:02 \
 ## 9. 自测（不需要内核 / root）
 
 ```sh
-BIN_DIR=/tmp/build-spdb dev_tools/spdb/selftest.sh
+BIN_DIR=build/spdb dev_tools/spdb/selftest.sh
 ```
 
 覆盖七个阶段，末行 `RESULT=PASS|FAIL`：
@@ -240,8 +240,8 @@ printf '{"t":"hello","proto":1}\n{"t":"status"}\n' | socat - UNIX-CONNECT:/run/u
 ## 10. QEMU e1000e 端到端
 
 ```sh
-# 不构建内核：要求 build-gcc/kernel.elf、out/human/init.elf、
-# build-gcc/host_tools/.../{initramfs-builder,boot_cfg_blob_builder} 已存在
+# 不构建内核：要求 build/kernel/kernel.elf、out/human/init.elf、
+# build/kernel/host_tools/.../{initramfs-builder,boot_cfg_blob_builder} 已存在
 dev_tools/spdb/e2e/run-qemu-e2e.sh --accel tcg --timeout 180 --port 34567 --keep
 dev_tools/spdb/e2e/run-qemu-e2e.sh --accel kvm ...
 ```
@@ -271,7 +271,7 @@ initramfs → ESP 副本（**绝不改 `VMresources/efi_partion.img`**）→ 起
 
 ```sh
 # 1) 给 spdbd 能力（推荐）；或 sudo 启动 + --sock-owner（见 §2.1）
-sudo setcap cap_net_raw,cap_net_admin+ep /tmp/build-spdb/spdbd
+sudo setcap cap_net_raw,cap_net_admin+ep build/spdb/spdbd
 
 # 2) tester 网卡 MTU 抬到 9000 —— SSH 会断，建议在 SUT 重启后做
 sudo ip link set dev enp0s31f6 mtu 9000

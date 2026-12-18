@@ -17,7 +17,7 @@
 #
 # 用法：
 #   dev_tools/fpu-vector-check/check.sh [kernel.elf]
-#   默认 kernel.elf = <repo>/build-gcc/kernel.elf（来自 scripts/build_image.sh）
+#   默认 kernel.elf = <repo>/build/kernel/kernel.elf（来自 scripts/build_image.sh）
 #
 # 退出码：0 = 0 命中；1 = 有命中（门禁失败）；2 = 用法/环境错误（缺文件、无 objdump）。
 #
@@ -29,12 +29,12 @@ SCRIPT_DIR=$(dirname -- "$0")
 SCRIPT_DIR=$(cd -- "$SCRIPT_DIR" && pwd)
 REPO_ROOT=$(cd -- "$SCRIPT_DIR/../.." && pwd)
 
-KERNEL_ELF=${1:-"$REPO_ROOT/build-gcc/kernel.elf"}
+KERNEL_ELF=${1:-"$REPO_ROOT/build/kernel/kernel.elf"}
 OBJDUMP=${OBJDUMP:-objdump}
 
 if [ ! -f "$KERNEL_ELF" ]; then
     echo "FAIL: kernel.elf 不存在: $KERNEL_ELF" >&2
-    echo "      先跑 scripts/build_image.sh（产物固定在 build-gcc/），或用参数指定路径。" >&2
+    echo "      先跑 scripts/build_image.sh（产物固定在 build/kernel/），或用参数指定路径。" >&2
     exit 2
 fi
 

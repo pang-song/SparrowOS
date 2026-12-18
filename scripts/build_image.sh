@@ -2,7 +2,7 @@
 # build_image.sh —— SparrowOS 唯一构建入口
 #
 # 职责：
-#   · 固定 build-gcc/ + Ninja，编译 kernel.elf / init.elf / panic.elf / ksym_kernel.ksym；
+#   · 固定 build/kernel/ + Ninja，编译 kernel.elf / init.elf / panic.elf / ksym_kernel.ksym；
 #   · 编译 userland（独立 CMake 工程，世代由 SPARROW_USERLAND_GENS 选择）；
 #   · 编译 UEFI loader（../edk2），blob 与 initramfs 打包；
 #   · 把 PlayOSloader.efi / initramfs.img / init.elf 三大件发布到 --out-dir。
@@ -29,7 +29,7 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
-BUILD_DIR="$REPO/build-gcc"
+BUILD_DIR="$REPO/build/kernel"
 OUT_DEFAULT="$REPO/out/human"
 BUILDER_V2_DIR="$REPO/host_tools/initramfs_builder"
 BUILDER_V2="$BUILDER_V2_DIR/initramfs-builder-v2"
@@ -167,19 +167,19 @@ if [ "$INITRAMFS_CONFIG" = "$REPO/var/initramfs_config.json" ] && \
     warn "var/initramfs_config.json 与 configs/initramfs_config.json 不一致（本机覆盖，未入库）"
 fi
 
-# ── 编译：固定 build-gcc + Ninja ──────────────────────────────
+# ── 编译：固定 build/kernel + Ninja ──────────────────────────────
 if [ "$DO_BUILD" = 1 ]; then
     command -v ninja >/dev/null 2>&1 || \
         die "缺少 ninja（Arch: sudo pacman -S ninja）"
 
     if [ ! -f "$BUILD_DIR/CMakeCache.txt" ]; then
-        log "configure build-gcc (Ninja, /usr/bin/g++)"
+        log "configure build/kernel (Ninja, /usr/bin/g++)"
         cmake -G Ninja -S "$REPO" -B "$BUILD_DIR" \
               -DCMAKE_CXX_COMPILER=/usr/bin/g++ \
               -DCMAKE_BUILD_TYPE=Debug
     fi
 
-    log "build artifacts (build-gcc)"
+    log "build artifacts (build/kernel)"
     cmake --build "$BUILD_DIR"
     # 符号表：v2 格式，只收 kernel.elf（旧 ksymbols 目标与 nm 管线已删除）
     cmake --build "$BUILD_DIR" --target ksym_kernel
@@ -206,7 +206,7 @@ if [ "$DO_BUILD" = 1 ]; then
     # 现在同一把树锁内、打包之前重编，保证镜像里就是当前源码。
     # 世代选择走环境变量（默认 0.0），不写死进配置。
     USERLAND_GENS="${SPARROW_USERLAND_GENS:-0.0;0.1}"
-    USERLAND_BUILD_DIR="$REPO/build-userland"
+    USERLAND_BUILD_DIR="$REPO/build/userland"
     log "build userland (gens=$USERLAND_GENS)"
     cmake -G Ninja -S "$REPO/userland" -B "$USERLAND_BUILD_DIR" \
           -DCMAKE_CXX_COMPILER=/usr/bin/g++ \

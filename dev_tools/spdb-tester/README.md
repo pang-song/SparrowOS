@@ -55,8 +55,8 @@ promisc 才收得到（真实网卡的 MAC 过滤在硬件里）。
 ## 构建
 
 ```sh
-cmake -S dev_tools/spdb-tester -B build-spdb-tester
-cmake --build build-spdb-tester          # 产物 build-spdb-tester/spdb-tester
+cmake -S dev_tools/spdb-tester -B build/spdb-tester
+cmake --build build/spdb-tester          # 产物 build/spdb-tester/spdb-tester
 ```
 
 独立 CMake 工程（同 `dev_tools/postmortem`）：根工程是 freestanding 内核构建
@@ -65,9 +65,9 @@ cmake --build build-spdb-tester          # 产物 build-spdb-tester/spdb-tester
 运行需要 `CAP_NET_RAW`：
 
 ```sh
-sudo build-spdb-tester/spdb-tester --iface <if>
+sudo build/spdb-tester/spdb-tester --iface <if>
 # 或能力面更小的一次性授权（比 setuid root 好）：
-sudo setcap cap_net_raw,cap_net_admin+ep build-spdb-tester/spdb-tester
+sudo setcap cap_net_raw,cap_net_admin+ep build/spdb-tester/spdb-tester
 ```
 
 ## 自测（不需要 root）
@@ -94,10 +94,10 @@ dev_tools/spdb-tester/selftest.sh --linger --len 1514 --limit 500
 
 ```sh
 # D1：不加 linger（D1 有断联判据与 deadline）
-sudo build-spdb-tester/spdb-tester --iface <tester_iface> --timeout 0
+sudo build/spdb-tester/spdb-tester --iface <tester_iface> --timeout 0
 
 # D2：必须 --linger（D2 消费者无超时出口，停手会让作业永久 pending）
-sudo build-spdb-tester/spdb-tester --iface <tester_iface> --timeout 0 \
+sudo build/spdb-tester/spdb-tester --iface <tester_iface> --timeout 0 \
      --window-timeout 15 --linger
 ```
 
@@ -106,7 +106,7 @@ sudo build-spdb-tester/spdb-tester --iface <tester_iface> --timeout 0 \
 ### sut（仅自测）
 
 ```sh
-build-spdb-tester/spdb-tester --role sut --iface <if> --len 1514 --limit 1000
+build/spdb-tester/spdb-tester --role sut --iface <if> --len 1514 --limit 1000
 ```
 
 ## 输出格式

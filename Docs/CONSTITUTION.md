@@ -53,17 +53,18 @@
 
 1. 两个 freestanding 内核镜像**只用 g++（GCC）**。唯一合法构建入口是
    `scripts/build_image.sh`：
-   - 固定构建目录 `build-gcc/`、固定生成器 Ninja；
+   - 固定构建目录 `build/kernel/`、固定生成器 Ninja；
    - `CMAKE_CXX_COMPILER=/usr/bin/g++`；
    - 宿主工具（`ksym_producer` / `ksym_inspect` / `initramfs-builder` /
      `boot_cfg_blob_builder`）也在同一目录构建。
    **TCG/KVM 读取的产物位置**：
-   - `build-gcc/kernel.elf`
+   - `build/kernel/kernel.elf`
    - `out/human/init.elf`
    - `out/human/initramfs.img`
-2. `build/` 当前是 clang++ 配置：**禁止**用于 TCG/QEMU 启动验证，也禁止把它的
-   `kernel.elf` / `init.elf` 拷到任何测试路径当输入（测试产物只认
-   `build-gcc/` + `out/human/`）。
+2. `build/` 是统一的编译中间树根：`build/kernel/`（g++/Ninja，唯一内核构建树）、
+   `build/userland/`、`build/spdb/` 等各自独立；旧 clang++ 的 `build/` 树已删除。
+   **禁止**把任何非 `build/kernel/` 产出的 `kernel.elf` / `init.elf` 拷到测试路径当输入
+   （测试产物只认 `build/kernel/` + `out/human/`）。
 3. 本条只约束这两个镜像；宿主单测（`tests/host/`）用 clang++ 还是 g++ 不受限。
 4. 若将来要恢复 clang++，必须**同时**改两处 + 重跑 TCG（只换编译器 = 禁止）：
    - `kld.ld`：把 `.ltext` / `.lrodata` / `.ldata` 显式收进对应输出段，
@@ -157,7 +158,7 @@ kernel。GPR-only 保护的两件事（FPU 状态要保存、内核态不许碰 
    - 树锁 `<repo>/.build.lock`，`flock -n`，**fail-fast**，不等待、不重试；
    - loader 共享锁 `<edk2>/.sparrow-loader.lock`；顺序固定为先树锁、后共享锁；
    - 锁范围覆盖 configure → 编译 → ksym_kernel → blob → 打包 → 三大件发布。
-3. 构建目录固定 `build-gcc/`，生成器固定 Ninja；输出目录固定
+3. 构建目录固定 `build/kernel/`，生成器固定 Ninja；输出目录固定
    `out/human/`（human）或由 `--out-dir` 显式指定（CI / 实机）。
 4. `scripts/build_image.sh` 是唯一允许合成配置/输出绝对路径的层；
    `initramfs-builder` 与 `boot_cfg_blob_builder` 只接受显式、绝对的输入输出。
@@ -481,7 +482,7 @@ GCC 本来能抓这类错误（`-Wclass-memaccess`），但它只在**类型可�
 
 | 级别 | 要求 | 判据 |
 |------|------|------|
-| **强制** | 每一跳可编译（`kernel.elf` + `init.elf`，g++） | `cmake --build build-gcc` 或 `scripts/build_image.sh` 零错误 |
+| **强制** | 每一跳可编译（`kernel.elf` + `init.elf`，g++） | `cmake --build build/kernel` 或 `scripts/build_image.sh` 零错误 |
 | **目标** | 每一跳能摸到运行时 | `scripts/run/run-ci.sh --accel tcg <x.tmt>` 末行 `RESULT=PASS`；或 `scripts/run/tcg-trace.sh` 正常样本 `RESULT=BOOT_OK`（锚点 `##KSH_ABSENT##`） |
 | **推荐** | 跑一轮 `.tmt` CI 回归 | `scripts/run/run-ci.sh --accel tcg scripts/kshell/tmpfs/0.2.0/basic.tmt`（SPDB_NET + e1000e，与实体机同源） |
 
@@ -573,13 +574,13 @@ GCC 本来能抓这类错误（`-Wclass-memaccess`），但它只在**类型可�
 | 目的 | 入口 | 权威文档 |
 |------|------|----------|
 | 虚拟机资源 / 机器描述 | `scripts/mk_vm_resources.sh` 生成 `kernel/vm_resources/{OVMF.fd,A.qcow2,machine.cfg}`（不入 git）；`scripts/vm_qemu_args.py` 统一产出 QEMU 参数；`scripts/vm_stage_disk.sh` 派生工作盘 | `Docs/CICD/vm_resources_req.md` |
-| 构建内核产物 + 三大件 | `scripts/build_image.sh`（固定 `build-gcc/` + Ninja；输出目录由调用方指定；默认 human 为 `out/human/{PlayOSloader.efi,initramfs.img,init.elf}`） | `CMakeLists.txt` / `cmake/` / `scripts/build_image.sh` |
+| 构建内核产物 + 三大件 | `scripts/build_image.sh`（固定 `build/kernel/` + Ninja；输出目录由调用方指定；默认 human 为 `out/human/{PlayOSloader.efi,initramfs.img,init.elf}`） | `CMakeLists.txt` / `cmake/` / `scripts/build_image.sh` |
 | CI 默认入口（`.tmt`，TCG/KVM 可切） | `scripts/run/run-ci.sh [--accel tcg\|kvm] <x.tmt>`（SPDB_NET + e1000e，同实体机；脚本自带 build_image → 装 A 盘副本 → 推送） | `Docs/CICD/vm_resources_req.md`、`dev_tools/spdb/README.md` |
 | TCG 时序取证（默认不起 kshell） | `scripts/run/tcg-trace.sh`（`--selfcheck` 验 ioport80 补丁；默认锚点 `##KSH_ABSENT##`；`--dump-vmcore` / `--mkcore`） | `Docs/Debug/TCG_TRACE_ARSENAL.md` |
 | 人类测试路径 | `scripts/run/human_launch.sh <Debug\|Release>`（原 `VMtest.sh`；Debug = TCG + gdb 桩，Release = KVM/TCG） | `Docs/CICD/vm_resources_req.md` |
 | 三端同源远程控制 / 批量（TCG / KVM / 真机） | `dev_tools/spdb`（`frontend=2` = SPDB_NET：`spdbd` + `spdb-run`；QEMU 走 `-netdev socket`，真机走 r8169 ↔ tester 网卡） | `dev_tools/spdb/README.md`、`Docs/kshell_v2/SPDB_TESTER_TOOLSET_DRAFT.md` |
 | 调度器验收（截停后栈检查） | `dev_tools/wraith/stackcheck.sh` | `Docs/Debug/WRAITH/` |
-| 符号表（kshell 符号命令） | `cmake --build build-gcc --target ksym_kernel` → `build-gcc/ksym_kernel.ksym`（v2，kernel-only，格式 `src/include/abi/ksym_file.h`）；检查用 `ksym_inspect` | `Docs/kshell_kernel_symbol_commands_design.md` |
+| 符号表（kshell 符号命令） | `cmake --build build/kernel --target ksym_kernel` → `build/kernel/ksym_kernel.ksym`（v2，kernel-only，格式 `src/include/abi/ksym_file.h`）；检查用 `ksym_inspect` | `Docs/kshell_kernel_symbol_commands_design.md` |
 | KURD `src_loc` 解码 | `host_tools/src_loc_decode.py` | `Docs/ModuleErrorTree.md` |
 | 宿主单测 | `tests/host/`（CMake / Makefile，产物在 `build*/`） | 本文 §1.2 第 3 条 |
 | VM 启动（人类路径） | `scripts/run/human_launch.sh <Debug\|Release>`（先 build 到 `out/human_launch/`，再装 A 盘工作副本） | `Docs/CICD/vm_resources_req.md` |

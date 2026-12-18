@@ -41,11 +41,11 @@ FPU 上下文（只有用户任务的 `xsave_area`），一旦内核代码碰 xm
 ## 用法
 
 ```sh
-# 默认读 build-gcc/kernel.elf（scripts/build_image.sh 的固定产物）
+# 默认读 build/kernel/kernel.elf（scripts/build_image.sh 的固定产物）
 dev_tools/fpu-vector-check/check.sh
 
 # 显式指定
-dev_tools/fpu-vector-check/check.sh build-gcc/kernel.elf
+dev_tools/fpu-vector-check/check.sh build/kernel/kernel.elf
 dev_tools/fpu-vector-check/check.sh /path/to/other.elf
 ```
 
@@ -71,5 +71,5 @@ dev_tools/fpu-vector-check/check.sh /path/to/other.elf
 
 ## 实测记录
 
-- 2026-12-09，`build-gcc/kernel.elf`（WP6 接线时）：命中 0 条，退出码 0。
+- 2026-12-09，`build/kernel/kernel.elf`（WP6 接线时）：命中 0 条，退出码 0。
   结果见提交信息；后续 WP1–WP4 落地后需重跑。

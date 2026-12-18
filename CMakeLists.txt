@@ -53,7 +53,7 @@ add_custom_target(playos_loader
 )
 
 # ── 内核符号表（ksym v2，kernel-only）──────────────────────────
-# 产物 build-gcc/ksym_kernel.ksym，格式见 src/include/abi/ksym_file.h。
+# 产物 build/kernel/ksym_kernel.ksym，格式见 src/include/abi/ksym_file.h。
 # 只提取 kernel.elf；init.elf 不参与（内核侧不该解析到 init 地址）。
 add_custom_target(ksym_kernel
     COMMAND ${CMAKE_BINARY_DIR}/ksym_producer

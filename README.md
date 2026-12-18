@@ -28,7 +28,7 @@ out/human/
 └── init.elf
 ```
 
-另外在 `build-gcc/` 产出 `kernel.elf`、`panic.elf`、`ksym_kernel.ksym`（kernel 符号表 v2）。
+另外在 `build/kernel/` 产出 `kernel.elf`、`panic.elf`、`ksym_kernel.ksym`（kernel 符号表 v2）。
 
 ---
 
@@ -110,7 +110,7 @@ out/human/
 ### 3.1 工具链与硬约束
 
 - **唯一构建入口**：`scripts/build_image.sh`
-- 编译器：**GCC g++ 强制**（`build-gcc/` + Ninja）；`build/`（clang++）不得用于启动验证
+- 编译器：**GCC g++ 强制**（`build/kernel/` + Ninja）；`build/` 为统一编译中间树根（各子工程独立）
 - 标准：C23 / C++23；汇编：NASM `-f elf64`
 - **零标准库**：禁 libc / libc++ / STL；`memcpy/memmove/memset/memcmp` 由
   `src/arch/x86_64/wheels.asm` 提供
@@ -266,8 +266,8 @@ kernel/
 ├── dev_tools/                    开发/验证/取证工具（不参与构建）：spdb / postmortem / tcg-trace helper / …
 ├── Docs/                          架构、纪律、草案、考古与取证文档
 ├── vm_resources/                  [gitignored] OVMF / A.qcow2 / machine.cfg
-├── out/                           [gitignored] 构建产物
-└── build-gcc/                     [gitignored] 固定 Ninja 构建目录
+├── build/                         [gitignored] 统一编译中间树：kernel/ userland/ spdb/ …
+└── out/                           [gitignored] 发布产物与运行工作目录（human/ run-ci/ tcg-trace/ …）
 ```
 
 ---

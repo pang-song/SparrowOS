@@ -38,7 +38,7 @@
 set -uo pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BIN_DIR="${BIN_DIR:-/tmp/build-spdb}"
+BIN_DIR="${BIN_DIR:-build/spdb}"
 
 IFACE=""
 SOCK=""
@@ -71,7 +71,7 @@ done
 for t in spdbd spdb-run spdb-status; do
   [ -x "$BIN_DIR/$t" ] || {
     echo "missing $BIN_DIR/$t" >&2
-    echo "先构建：cmake -S dev_tools/spdb -B /tmp/build-spdb && cmake --build /tmp/build-spdb -j" >&2
+    echo "先构建：cmake -S dev_tools/spdb -B build/spdb && cmake --build build/spdb -j" >&2
     exit 2
   }
 done

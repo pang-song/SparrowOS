@@ -68,7 +68,7 @@ kernel/
 源文件清单 + 一行 `target_link_libraries`。
 
 产物落点：`init.elf` / `panic.elf` 的 `RUNTIME_OUTPUT_DIRECTORY` 钉在
-`${CMAKE_BINARY_DIR}` —— 固定构建目录下即 `build-gcc/` 根；
+`${CMAKE_BINARY_DIR}` —— 固定构建目录下即 `build/kernel/` 根；
 `initramfs` 配置与 `build_image.sh` 只认那里，发布时再拷到 `out/human/`。
 
 ---

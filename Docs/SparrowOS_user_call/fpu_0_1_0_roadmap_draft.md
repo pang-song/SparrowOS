@@ -278,7 +278,7 @@ PDPT/PD/PT，而 `~AddressSpace` 只放 PML4。已在析构里补低半 DFS
 6. `ci: 内核向量指令门禁 + 0.1.0 脚本/initramfs`（WP6）
 7. `Docs: 0.1.0 路线图与实测结果`（WP7，文档与数据）
 
-每笔在提交前跑：`cmake --build build-gcc --target kernel.elf` + 对应 TCG 脚本。
+每笔在提交前跑：`cmake --build build/kernel --target kernel.elf` + 对应 TCG 脚本。
 不能跑 TCG 的（纯文档）在 message 里写明。
 
 ---

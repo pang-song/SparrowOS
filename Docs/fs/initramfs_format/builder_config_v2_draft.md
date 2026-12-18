@@ -171,7 +171,7 @@
   "files": [
     {
       "dest_path": "/kernel.elf",
-      "src": "${PROJECT_ROOT}/build-gcc/kernel.elf"
+      "src": "${PROJECT_ROOT}/build/kernel/kernel.elf"
     },
     {
       "dest_path": "/tests/uhello",

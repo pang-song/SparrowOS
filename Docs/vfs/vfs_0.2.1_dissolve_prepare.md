@@ -567,7 +567,7 @@ constexpr const char* kInitramfsNoDissolvePaths[] = {
 每个阶段/关键 commit 至少：
 
 ```sh
-# 1) 构建（唯一入口，固定 build-gcc）
+# 1) 构建（唯一入口，固定 build/kernel）
 scripts/build_image.sh
 
 # 2) TCG 到运行时（判据：RESULT=KSHELL 且 REASON=MATCH）

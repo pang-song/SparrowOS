@@ -60,7 +60,7 @@ MACHINE_CFG="$VM_RES/machine.cfg"
 BOOT_CFG="$REPO/configs/run-ci.boot.cfg"
 INITRAMFS_CFG="$REPO/configs/run-ci.initramfs.json"
 OUT="$REPO/out/run-ci"
-SPDB_BIN="$REPO/build-spdb"
+SPDB_BIN="$REPO/build/spdb"
 RUNNER="$REPO/dev_tools/kshell-ci/tmpfs_test_spdb.py"
 
 # ── 1) build_image（先构建）─────────────────────────────────────

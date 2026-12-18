@@ -29,7 +29,7 @@
 
 ## 2. 每跳门禁（缺一条不算完成）
 
-1. **构建**：`scripts/build_image.sh`（g++ / `build-gcc/`）零错误。
+1. **构建**：`scripts/build_image.sh`（g++ / `build/kernel/`）零错误。
 2. **TCG**：`dev_tools/kshell-ci/run-script.sh --nic e1000e` → `##SCRIPT_DONE##`
    且 `status=OK`、failed/unknown/parse_err 全 0。
 3. **PM 复核**：diff 只含本跳范围；无 `-Wno-*`、无 libc、无跨跳混入。

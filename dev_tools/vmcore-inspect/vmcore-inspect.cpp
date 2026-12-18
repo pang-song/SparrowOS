@@ -27,7 +27,7 @@
  *   · 文件尺寸 == max(p_offset + p_filesz)：少了是截断，多了是尾巴垃圾。
  *
  * 构建（见同目录 README.md）：
- *   cmake -S dev_tools/vmcore-inspect -B build-vmcore-inspect && cmake --build build-vmcore-inspect
+ *   cmake -S dev_tools/vmcore-inspect -B build/vmcore-inspect && cmake --build build/vmcore-inspect
  *
  * 退出码：0 = 判定为 SparrowOS 转储且完整自洽；1 = 判定失败/不完整/不自洽；
  *         2 = 用法错误或 IO 失败。

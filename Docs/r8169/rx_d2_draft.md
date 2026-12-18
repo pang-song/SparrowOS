@@ -555,7 +555,7 @@ r8169 offline
 `--window-timeout` 必须 ≥ 脚本的 `window_ms`：
 
 ```sh
-sudo kernel/build-spdb-tester/spdb-tester --iface <tester_iface> \
+sudo kernel/build/spdb-tester/spdb-tester --iface <tester_iface> \
      --timeout 0 --linger --window-timeout 15
 ```
 

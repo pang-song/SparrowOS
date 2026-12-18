@@ -6,8 +6,8 @@
 # 依赖：只有内核源码树里的 ABI 头（src/include/abi/*，保证盘上结构只有一份定义）。
 # libipt（stage 4 PT 全解）**不是**本工程的构建依赖 —— 缺它时 pm-pt 只做 triage。
 #
-#   cmake -S dev_tools/postmortem -B build-postmortem
-#   cmake --build build-postmortem
+#   cmake -S dev_tools/postmortem -B build/postmortem
+#   cmake --build build/postmortem
 cmake_minimum_required(VERSION 3.15)
 project(sparrowos_postmortem LANGUAGES CXX)
 

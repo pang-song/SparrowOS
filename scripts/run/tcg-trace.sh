@@ -33,7 +33,7 @@ INITRAMFS_CFG="$REPO/configs/tcg-trace.initramfs.json"
 OUT="$REPO/out/tcg-trace"
 VM_RES="$REPO/vm_resources"
 MACHINE_CFG="$VM_RES/machine.cfg"
-KERNEL_ELF="$REPO/build-gcc/kernel.elf"
+KERNEL_ELF="$REPO/build/kernel/kernel.elf"
 
 OUTDIR=""; TAG="trace"; TIMEOUT=90; CAP_GB=3
 STOP_ON='PANIC|##KSH_ABSENT##|#WF#|#TB#'

@@ -577,7 +577,7 @@ dev_tools/kshell-ci/run-mmap-mt.sh [--boots N] [--fast] [--timeout SEC]
 
 ### 8.4 实测结果（本机 8 核 KVM，固定 `-cpu host,+invtsc`）
 
-- `scripts/build_image.sh`：成功（g++ / Ninja / build-gcc + userland）；
+- `scripts/build_image.sh`：成功（g++ / Ninja / build/kernel + userland）；
   FPU 检查 `dev_tools/fpu-vector-check/check.sh`：命中 0 条。
 - 宿主单测：`run_abi_layout` 191 pass、`run_vfs_host` 342 pass、
   `run_tmpfs_host` 3129 pass、`run_cpu_mask_util` 43 pass、`run_text_cfg`

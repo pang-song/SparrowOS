@@ -297,7 +297,7 @@ commit message 按宪法 §7：写 what/why，引用本文与设计方决策；�
 
 | 层级 | 项目 | 判据 |
 |---|---|---|
-| 编译 | `scripts/build_image.sh`（g++，`build-gcc/`） | 零错误；不新增 `init_tmp_use_mem` 相关告警 |
+| 编译 | `scripts/build_image.sh`（g++，`build/kernel/`） | 零错误；不新增 `init_tmp_use_mem` 相关告警 |
 | TCG 冒烟 | `dev_tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'` | 末行 `RESULT=KSHELL` 且 `REASON=MATCH`（不能只看 `RESULT`） |
 | kshell CI | `dev_tools/kshell-ci/run-script.sh`（环境允许） | 无 PANIC、`##SCRIPT_DONE##`、`status=OK failed=0 unknown=0 parse_err=0` |
 | 日志核对 | kernel 启动日志 | 出现 `[page_frame_state_mgr] adopt: reclaimed init_tmp_use_mem: N pages ...`；M1 允许 0，M2/M3 应增长 |

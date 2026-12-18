@@ -112,7 +112,7 @@ def align_up(v, a):
 def main(argv):
     ap = argparse.ArgumentParser()
     ap.add_argument("--elf", default="kernel.elf")
-    ap.add_argument("--pm-dump", default="build-postmortem/pm-dump")
+    ap.add_argument("--pm-dump", default="build/postmortem/pm-dump")
     ap.add_argument("--keep", action="store_true", help="保留中间产物便于排查")
     args = ap.parse_args(argv)
 
@@ -121,7 +121,7 @@ def main(argv):
     elf_path = args.elf if os.path.isabs(args.elf) else os.path.join(repo, args.elf)
     pm_dump = args.pm_dump if os.path.isabs(args.pm_dump) else os.path.join(repo, args.pm_dump)
     if not os.path.isfile(pm_dump):
-        raise SystemExit("缺 %s（先 cmake -S dev_tools/postmortem -B build-postmortem && cmake --build）"
+        raise SystemExit("缺 %s（先 cmake -S dev_tools/postmortem -B build/postmortem && cmake --build）"
                          % pm_dump)
 
     # ── 编译期布局（每核调度域 + task）──
@@ -140,7 +140,7 @@ def main(argv):
         off_running = int(cplx["running"])
         task_size = int(T["size"])
     except (subprocess.CalledProcessError, OSError, ValueError, KeyError) as e:
-        raise SystemExit("pm-dump --print-layout 失败（先构建 build-postmortem）: %s" % e)
+        raise SystemExit("pm-dump --print-layout 失败（先构建 build/postmortem）: %s" % e)
     if not (0 < off_running and off_running + 8 <= cplx_size):
         raise SystemExit("each_cpu_sched_cmplx 布局不合理: %r" % cplx)
     if not (0 < task_size and task_size <= 0x1000):

@@ -152,8 +152,8 @@ target_compile_options(init.elf PRIVATE
 # ── 产物落点：回到拆分前的路径 ───────────────────────
 # 目标从根 CMakeLists 搬进子目录后，默认输出会变成 <build>/src/init/init.elf。
 # 统一钉到 CMAKE_BINARY_DIR：
-#   · 固定构建目录 build-gcc/ → build-gcc/init.elf；
-#   · TCG/KVM 与 build_image.sh 读 build-gcc/init.elf，
+#   · 固定构建目录 build/kernel/ → build/kernel/init.elf；
+#   · TCG/KVM 与 build_image.sh 读 build/kernel/init.elf，
 #     发布时再拷到 out/human/init.elf（宪法 §1.2 / §1.6）。
 set_target_properties(init.elf PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}

@@ -133,7 +133,7 @@ ummu_interval_t ──bindings──> binding ──host──> content_host_t
   在槽复用时显式复位。
 - **不新增分类、不改 fault 逻辑、不改装载公式**。
 
-**判据**：`build-gcc` 零错；TCG `RESULT=KSHELL` / `REASON=MATCH`；0.0/0.1 回归逐项与基线一致。
+**判据**：`build/kernel` 零错；TCG `RESULT=KSHELL` / `REASON=MATCH`；0.0/0.1 回归逐项与基线一致。
 **风险**：低。这是纯结构与指针改名。
 
 ### 3.2 H1-b —「立 host + 立 ops + 立池」

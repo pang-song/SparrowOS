@@ -28,8 +28,8 @@
 只依赖内核树里的 ABI 头（`src/include/abi/`），不依赖根工程：
 
 ```sh
-cmake -S dev_tools/postmortem -B build-postmortem
-cmake --build build-postmortem
+cmake -S dev_tools/postmortem -B build/postmortem
+cmake --build build/postmortem
 ```
 
 `run.sh` 在缺二进制时会自动做一次（`--no-build` 可关掉）。
@@ -88,7 +88,7 @@ out/<dump-stem>/
 `run.sh` 是薄壳；调试工具本身时直接调它：
 
 ```sh
-build-postmortem/pm-dump dump.vmcore --elf kernel.elf --json facts.json
+build/postmortem/pm-dump dump.vmcore --elf kernel.elf --json facts.json
 ```
 
 `facts.json` 的形状见 `facts.schema.json`（`schema_version` 在顶层；
@@ -119,8 +119,8 @@ python3 -m json.tool out/<stem>/stages/stage4.json     # 开没开、环在哪�
 
 ```sh
 cmake -S /path/to/libipt -B /path/to/libipt/build      # 自己的位置，别写进仓库
-cmake -S dev_tools/postmortem -B build-postmortem -DLIBIPT_ROOT=/path/to/libipt/build
-cmake --build build-postmortem
+cmake -S dev_tools/postmortem -B build/postmortem -DLIBIPT_ROOT=/path/to/libipt/build
+cmake --build build/postmortem
 ```
 
 产出：
@@ -145,7 +145,7 @@ out/<stem>/pt/
 最小转储（note v2 + 真实段字节 + 一页 bbs + 4 个槽位），跑完整链路并断言判读：
 
 ```sh
-cmake -S dev_tools/postmortem -B build-postmortem && cmake --build build-postmortem
+cmake -S dev_tools/postmortem -B build/postmortem && cmake --build build/postmortem
 python3 dev_tools/postmortem/selftest.py            # --keep 保留中间产物
 ```
 

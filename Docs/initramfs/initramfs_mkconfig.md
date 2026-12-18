@@ -23,7 +23,7 @@
 ```json
 {
   "files": [
-    { "dest_path": "/kernel.elf", "src": "${PROJECT_ROOT}/build-gcc/kernel.elf" }
+    { "dest_path": "/kernel.elf", "src": "${PROJECT_ROOT}/build/kernel/kernel.elf" }
   ]
 }
 ```

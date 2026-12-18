@@ -186,7 +186,7 @@ timer 与 AP 侧位置不变。**调用时机完全不变 ⇒ 无新的时序风
 
 | 跳 | 内容 | 每跳验证 |
 |---|---|---|
-| **1** | 新头文件 + FPA 分配 + 槽 6 + ncpu 改名；溶解 `sched_commit_area` + `running/leaving/in_sched`（`sched_commit_publish` 一个函数内三者联动，必须同跳） | `build-gcc` + `run-script.sh --mode kvm --script /scripts/smoke.txt` + **`fpu_0_1_0_{nm,mf,xm}`**（交接路径强相关） |
+| **1** | 新头文件 + FPA 分配 + 槽 6 + ncpu 改名；溶解 `sched_commit_area` + `running/leaving/in_sched`（`sched_commit_publish` 一个函数内三者联动，必须同跳） | `build/kernel` + `run-script.sh --mode kvm --script /scripts/smoke.txt` + **`fpu_0_1_0_{nm,mf,xm}`**（交接路径强相关） |
 | **2** | 溶解 `global_schedulers`（`get_other_scheduler` 收口 + 上界落地） | 同上 + `affinity_stress.txt`（跨核选核） |
 | **3** | 收尾：删 `.bss` 三数组与 `g_sched_commit` 残留、删 `MAX_PROCESSORS_COUNT` 余留引用、文档同步 | 同跳 1 |
 

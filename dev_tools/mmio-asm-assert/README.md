@@ -14,13 +14,13 @@ MMIO 写被 `-O1+` 当成普通内存写做 DSE / 合并 / 重排，**构建不�
 
 ```sh
 # 完整内核（ioapic + NVMe 全部断言）
-dev_tools/mmio-asm-assert/mmio_asm_assert.py build-gcc/kernel.elf build-gcc-rel/kernel.elf
+dev_tools/mmio-asm-assert/mmio_asm_assert.py build/kernel/kernel.elf build/kernel-rel/kernel.elf
 
 # 单个 ioapic TU 的 .o（没有 NVMe 符号，需 --skip-nvme）
 dev_tools/mmio-asm-assert/mmio_asm_assert.py --skip-nvme ioapic-O1.o ioapic-O3.o
 
 # 看每条检查命中的指令
-dev_tools/mmio-asm-assert/mmio_asm_assert.py -v build-gcc-rel/kernel.elf
+dev_tools/mmio-asm-assert/mmio_asm_assert.py -v build/kernel-rel/kernel.elf
 ```
 
 退出码：`0` = 全部通过；`1` = 有断言失败；其它 = 用法/objdump 错误。
@@ -41,10 +41,10 @@ dev_tools/mmio-asm-assert/mmio_asm_assert.py -v build-gcc-rel/kernel.elf
 
 ```sh
 # O0 / O2：官方构建
-cmake --build build-gcc     --target kernel.elf   # -O0
-cmake --build build-gcc-rel --target kernel.elf   # -O2
+cmake --build build/kernel     --target kernel.elf   # -O0
+cmake --build build/kernel-rel --target kernel.elf   # -O2
 
-# O1 / O3：从 build-gcc-rel 的 compile_commands.json 取 ioapic.cpp 的命令，
+# O1 / O3：从 build/kernel-rel 的 compile_commands.json 取 ioapic.cpp 的命令，
 #         把 -O2 换成 -O1/-O3，输出单 TU .o
 dev_tools/mmio-asm-assert/compile_ioapic_tu.py 1 /tmp/ioapic-O1.o
 dev_tools/mmio-asm-assert/compile_ioapic_tu.py 3 /tmp/ioapic-O3.o

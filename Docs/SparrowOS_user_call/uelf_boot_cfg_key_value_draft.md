@@ -153,8 +153,8 @@ if (!pr.find("audit.device", &v, &vl) || v == nullptr || vl == 0) {
 ### 4.2 构建 blob（实际命令）
 
 ```sh
-# 先有 build-gcc（唯一构建入口 scripts/build_image.sh 或现有 build-gcc）
-/home/PS/PS_git/OS_pj_uefi/kernel_runtime_wheels/build-gcc/host_tools/boot_cfg_blob_builder/boot_cfg_blob_builder \
+# 先有 build/kernel（唯一构建入口 scripts/build_image.sh 或现有 build/kernel）
+/home/PS/PS_git/OS_pj_uefi/kernel_runtime_wheels/build/kernel/host_tools/boot_cfg_blob_builder/boot_cfg_blob_builder \
   --in  /abs/path/audit.cfg \
   --out /abs/path/audit.cfg.blob
 ```
@@ -249,7 +249,7 @@ bdev.test.device = /dev/nvme1n1
 cd /home/PS/PS_git/OS_pj_uefi/kernel_runtime_wheels
 scripts/build_image.sh --initramfs-config "$PWD/configs/initramfs_config.json"
 # 内部等价于：
-#   build-gcc/host_tools/boot_cfg_blob_builder/boot_cfg_blob_builder \
+#   build/kernel/host_tools/boot_cfg_blob_builder/boot_cfg_blob_builder \
 #       --in configs/audit.cfg --out var/audit.cfg.blob
 #   initramfs-builder-v2 把 var/audit.cfg.blob 装成镜像 /tests/audit.cfg.blob
 ```

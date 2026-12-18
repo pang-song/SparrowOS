@@ -172,8 +172,8 @@ spdb.handshake_timeout_ms = 1000
 
 1. `git status` 确认只有两队预期文件变化。
 2. SUT 构建：`scripts/build_image.sh --initramfs-config "$PWD/configs/initramfs_config.json"`
-   零错误；`nm -n build-gcc/kernel.elf | grep -E 'wrmsr_func|_kernel_Init'` 落在 `.text`。
-3. tester 构建：`cmake -S dev_tools/spdb -B /tmp/build-spdb && cmake --build /tmp/build-spdb`。
+   零错误；`nm -n build/kernel/kernel.elf | grep -E 'wrmsr_func|_kernel_Init'` 落在 `.text`。
+3. tester 构建：`cmake -S dev_tools/spdb -B build/spdb && cmake --build build/spdb`。
 4. `dev_tools/spdb/e2e/run-qemu-e2e.sh --accel tcg` → PASS。
 5. 同一命令 `--accel kvm` → PASS。
 6. 负例：不启 `spdbd`，`kshell.frontend=2` 启动 → 5 s 后降级（TCG 落 SCRIPT→SCREEN），
@@ -212,9 +212,9 @@ spdb.handshake_timeout_ms = 1000
 ### 6.1 M1/M2 实测记录（2026-12-02）
 
 ```
-$ BIN_DIR=/tmp/build-spdb-pm dev_tools/spdb/e2e/run-qemu-e2e.sh --accel tcg
+$ BIN_DIR=build/spdb-pm dev_tools/spdb/e2e/run-qemu-e2e.sh --accel tcg
 RESULT=PASS ACCEL=tcg RECORDS=2
-$ BIN_DIR=/tmp/build-spdb-pm dev_tools/spdb/e2e/run-qemu-e2e.sh --accel kvm
+$ BIN_DIR=build/spdb-pm dev_tools/spdb/e2e/run-qemu-e2e.sh --accel kvm
 RESULT=PASS ACCEL=kvm RECORDS=2
 
 NOTICE  1  2026-12-02T23:46:22.000119  [cmd] date

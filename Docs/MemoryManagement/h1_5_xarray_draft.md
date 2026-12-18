@@ -517,12 +517,12 @@ struct content_tree {
 
 | 跳 | 内容 | 验证 |
 |---|---|---|
-| **H1.5-a** | 新增 `lib/xarray.h` + `tests/host/xarray_test.cpp`；无内核消费者 | 宿主单测 ASAN/UBSAN + 混沌 1M；`build-gcc` 零错 |
+| **H1.5-a** | 新增 `lib/xarray.h` + `tests/host/xarray_test.cpp`；无内核消费者 | 宿主单测 ASAN/UBSAN + 混沌 1M；`build/kernel` 零错 |
 | **H1.5-b** | 新增 `page_index_t` 适配层，后端仍 RBTree；所有调用点改走适配层 | KVM 27/27；TCG `user_0_0_0..7` |
 | **H1.5-c1** | chunk 改指针所有权（RB 后端）：`pages` 存 `chunk*`，分配点、find/insert、遍历/批量读全部指针化；释放点只补最小 `delete chunk`，不重构顺序 | KVM 27/27；重点 `ummu_kill` / teardown / mmap-munmap |
 | **H1.5-c2** | 释放路径单一化：`retire_chunk()` / `retire_node()` 抽象，统一「物理页回收 → chunk delete → tree clear」顺序，为未来 RCU 留单入口 | KVM 27/27；泄漏/注册表归零检查 |
 | **H1.5-d** | 适配层后端切换 XArray；删 `content_tree` 里的 RBTree | KVM 27/27；TCG 短用例；内存/注册表归零检查 |
-| **H1.5-e** | 文档与锁档案收尾：`content_tree_draft.md` §3.1/§10、`LockDiscipline.md`、本文状态 | `build-gcc` 零错；文档 diff 审阅 |
+| **H1.5-e** | 文档与锁档案收尾：`content_tree_draft.md` §3.1/§10、`LockDiscipline.md`、本文状态 | `build/kernel` 零错；文档 diff 审阅 |
 
 每跳都必须可编译；b/c1/c2/d 每跳跑完整 27 条 KVM（长烤机 KVM 权威，不用 TCG 代替）。
 若 d 失败，revert 只回 d，b/c1/c2 仍绿，bisect 落点清晰。

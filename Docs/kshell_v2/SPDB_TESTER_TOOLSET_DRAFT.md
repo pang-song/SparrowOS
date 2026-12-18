@@ -767,8 +767,8 @@ tester **绝不主动发** `hello`；也**不发** `heartbeat`（subtype 6，v1 
 ### 8.1 构建
 
 ```sh
-cmake -S dev_tools/spdb -B build-spdb
-cmake --build build-spdb -j
+cmake -S dev_tools/spdb -B build/spdb
+cmake --build build/spdb -j
 ```
 
 独立 CMake 工程（理由同 `dev_tools/spdb-tester`：根工程是 freestanding，
@@ -780,7 +780,7 @@ cmake --build build-spdb -j
 
 | 部署 | 做法 |
 |---|---|
-| 实机 / tap（要 `CAP_NET_RAW`） | `sudo setcap cap_net_raw,cap_net_admin+ep build-spdb/spdbd`，然后以普通用户运行 daemon；比 setuid root 权限面小 |
+| 实机 / tap（要 `CAP_NET_RAW`） | `sudo setcap cap_net_raw,cap_net_admin+ep build/spdb/spdbd`，然后以普通用户运行 daemon；比 setuid root 权限面小 |
 | systemd（推荐） | `AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN`，`User=<你>` |
 | QEMU socket 后端 | **完全不需要特权** |
 

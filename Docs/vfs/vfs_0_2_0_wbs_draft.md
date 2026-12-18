@@ -31,7 +31,7 @@
 | kshell 命令注册表成体系 | `src/include/shell/kshell_v2.h` + 各 `register_*_kshell_v2_commands()` | `tmpfs_test` 走同一注册协议 |
 | SPDB / SCRIPT 两条 CI 面都在 | `dev_tools/spdb/`、`dev_tools/kshell-ci/run-script.sh` | 数据依赖测试用 SPDB；smoke 用 SCRIPT |
 | 宿主单测面可用 | `tests/host/Makefile` + 单文件 g++（如 `xarray_test.cpp` 的 ASAN 判据） | 纯逻辑可以先在宿主证伪，省 TCG 回合 |
-| 基线构建可用 | `build-gcc/kernel.elf`、`out/human/{init.elf,initramfs.img,PlayOSloader.efi}`（12 月 13 日 12:55/12:56） | 起跑点干净，可立刻建门禁 |
+| 基线构建可用 | `build/kernel/kernel.elf`、`out/human/{init.elf,initramfs.img,PlayOSloader.efi}`（12 月 13 日 12:55/12:56） | 起跑点干净，可立刻建门禁 |
 
 结论：**0.2.0 的工作量集中在「新建 + 迁移」两件事**，不是补丁。
 WBS 必须先把 ABI 与对象骨架冻结，再让 tmpfs 和测试夹具并行，最后才接 syscall 面。
@@ -276,7 +276,7 @@ WP: <编号>
 
 任何 WP 的 commit 必须满足：
 
-1. **构建**：`scripts/build_image.sh` 零错误（g++ / `build-gcc/`）；
+1. **构建**：`scripts/build_image.sh` 零错误（g++ / `build/kernel/`）；
 2. **运行时**：能跑到 `RESULT=KSHELL` 且 `REASON=MATCH`；本跳确实跑不了 TCG → commit message 写明原因；
 3. **测试**：本 WP 的验收项全绿；负向用例也要跑；
 4. **文档**：形状/接口变化同步结构草案；锁变化同步 `LockDiscipline.md`；稳定性判断变化同步台账；

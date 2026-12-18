@@ -60,7 +60,7 @@
 `scripts/build_image.sh` 调用：
 
 ```sh
-build-gcc/host_tools/initramfs_builder/initramfs-builder \
+build/kernel/host_tools/initramfs_builder/initramfs-builder \
     --config <abs config.json> \
     --root   <abs PROJECT_ROOT> \
     --out    <abs out/.../initramfs.img>

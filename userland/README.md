@@ -23,7 +23,7 @@ userland/
 - **全量镜像**（kernel + userland + initramfs）：`scripts/build_image.sh`。
   userland 在同一把树锁内、initramfs 打包之前重编，镜像里永远是当前源码。
 - **只刷 userland**：`userland/0.0/build.sh`（等价于配置并构建
-  `build-userland/`，不取树锁）。
+  `build/userland/`，不取树锁）。
 
 ## 世代选择与优化档
 

@@ -2,19 +2,19 @@
   "files": [
     {
       "dest_path": "/init.elf",
-      "src": "${PROJECT_ROOT}/build-gcc/init.elf"
+      "src": "${PROJECT_ROOT}/build/kernel/init.elf"
     },
     {
       "dest_path": "/kernel.elf",
-      "src": "${PROJECT_ROOT}/build-gcc/kernel.elf"
+      "src": "${PROJECT_ROOT}/build/kernel/kernel.elf"
     },
     {
       "dest_path": "/ksymbols.bin",
-      "src": "${PROJECT_ROOT}/build-gcc/ksymbols.bin"
+      "src": "${PROJECT_ROOT}/build/kernel/ksymbols.bin"
     },
     {
       "dest_path": "/panic.elf",
-      "src": "${PROJECT_ROOT}/build-gcc/panic.elf"
+      "src": "${PROJECT_ROOT}/build/kernel/panic.elf"
     }
   ]
 }

@@ -5,8 +5,8 @@
 # 本工具相反（宿主 libc / AF_PACKET / unix socket）。两套编译选项不能共处
 # 一个 target 树；与 dev_tools/spdb-tester、dev_tools/postmortem 同一口径。
 #
-#   cmake -S dev_tools/spdb -B /tmp/build-spdb
-#   cmake --build /tmp/build-spdb -j
+#   cmake -S dev_tools/spdb -B build/spdb
+#   cmake --build build/spdb -j
 #
 # 产物：spdbd、spdb-run、spdb-tail、spdb-status、spdb-emu
 #

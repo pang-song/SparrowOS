@@ -217,7 +217,7 @@
 | 门禁 | 判据 |
 |---|---|
 | `make -C tests/host run_abi_layout` / `run_vfs_host` / `run_tmpfs_host` | 全绿；新增 `range_page_ok`、truncate/punch 失效调用顺序（stub 计数）、map_count 加减对称断言 |
-| `scripts/build_image.sh` | EXIT=0，零新警告（g++；`build-gcc/` + `out/human/`） |
+| `scripts/build_image.sh` | EXIT=0，零新警告（g++；`build/kernel/` + `out/human/`） |
 | `dev_tools/fpu-vector-check/check.sh` | 命中 0 条 |
 | TCG `dev_tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'` | 末行 `RESULT=KSHELL` 且 `REASON=MATCH` |
 | SCRIPT `dev_tools/kshell-ci/run-script.sh` | `##SCRIPT_DONE##`、`status=OK`、`failed=0/unknown=0/parse_err=0`、无 PANIC |

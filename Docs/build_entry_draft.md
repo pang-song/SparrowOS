@@ -90,7 +90,7 @@ scripts/build_image.sh --boot-cfg <abs> --initramfs-config <abs> \
   out-dir         = <repo>/out/human        （三大件统一落这里）
 
 固定量（不提供选项）：
-  build dir       = <repo>/build-gcc        （固定，不可覆盖）
+  build dir       = <repo>/build/kernel        （固定，不可覆盖）
   generator       = Ninja                   （固定；configure 时显式 -G Ninja）
   输出            = <out-dir>/PlayOSloader.efi
                     <out-dir>/initramfs.img
@@ -118,9 +118,9 @@ scripts/build_image.sh --boot-cfg <abs> --initramfs-config <abs> \
 - 输出目录由脚本创建；builder 不负责 `mkdir -p`；
 - 三大件先写临时名，全部成功后 `rename` 到最终名（原子发布）；
 - human 的 `out-dir` 固定为 `out/human/`；TCG/KVM/VMtest 等消费者统一改读
-  这里的 `initramfs.img` / `init.elf`，`kernel.elf` 读 `build-gcc/kernel.elf`；
-- 构建 generator 固定 Ninja；`build-gcc/` 不存在时由脚本执行
-  `cmake -G Ninja -S . -B build-gcc -DCMAKE_CXX_COMPILER=/usr/bin/g++`；
+  这里的 `initramfs.img` / `init.elf`，`kernel.elf` 读 `build/kernel/kernel.elf`；
+- 构建 generator 固定 Ninja；`build/kernel/` 不存在时由脚本执行
+  `cmake -G Ninja -S . -B build/kernel -DCMAKE_CXX_COMPILER=/usr/bin/g++`；
   脚本启动前检查 `ninja` 是否存在，缺了直接报错；
 - 打包后回读校验（对齐外部管的做法），至少确认镜像内 `/boot.cfg.blob`
   等于本次生成的 blob。
@@ -182,7 +182,7 @@ boot_cfg_blob_builder --in <abs input.cfg> --out <abs output.blob>
 ### 5.3 并发构建禁令与锁
 
 纪律：**同一项目目录树，同一时刻只允许一个构建在跑**。理由：固定
-`build-gcc/`、源码根发布路径、共享 loader 之后，并行构建没有安全的隔离面。
+`build/kernel/`、源码根发布路径、共享 loader 之后，并行构建没有安全的隔离面。
 
 实现：
 
@@ -228,12 +228,12 @@ CMake：
   `boot_cfg_blob` 及相应 `add_dependencies`；
 - `cmake/ensure_boot_cfg.cmake`：若无其他引用则删除；
 - 保留 host tools 的 `add_executable` 与 `ksymbols`；
-- 构建目录固定为 `build-gcc/`，generator 固定 Ninja；`build-gcc` 不存在时由
+- 构建目录固定为 `build/kernel/`，generator 固定 Ninja；`build/kernel` 不存在时由
   `build.sh` 负责
-  `cmake -G Ninja -S . -B build-gcc -DCMAKE_CXX_COMPILER=/usr/bin/g++`；
+  `cmake -G Ninja -S . -B build/kernel -DCMAKE_CXX_COMPILER=/usr/bin/g++`；
 - `host_tools/ksymbols_dumper.cpp`：`PJ_ROOT_PATH` 从源码根改到
-  `CMAKE_BINARY_DIR`（读 `build-gcc/kernel.elf` 与 `build-gcc/init.elf`，
-  写 `build-gcc/ksymbols.bin`），否则固定构建目录后找不到输入；
+  `CMAKE_BINARY_DIR`（读 `build/kernel/kernel.elf` 与 `build/kernel/init.elf`，
+  写 `build/kernel/ksymbols.bin`），否则固定构建目录后找不到输入；
 - `.gitignore` 增加 `/.build.lock`（以及 loader 共享锁若落在本仓）。
 
 Config / 文档：
@@ -241,8 +241,8 @@ Config / 文档：
 - `initramfs_config.json`：从仓库根移到 `configs/`，按新 schema 重写
   （`files[].{dest_path, src}`，删除 `variables` / `out_put_path` /
   `src_base` / `src_relative_path` / `canonical`）；
-  产物路径改指 `build-gcc/kernel.elf`、`build-gcc/ksymbols.bin`、
-  `build-gcc/panic.elf`；
+  产物路径改指 `build/kernel/kernel.elf`、`build/kernel/ksymbols.bin`、
+  `build/kernel/panic.elf`；
   工作区里已有的 **HZK24 删除属有意变更，已作为独立 commit 先行提交**，
   搬家时带上该结果即可；
 - `Docs/initramfs/initramfs_mkconfig.md` 与 `example_config.json`：
@@ -256,12 +256,12 @@ Config / 文档：
 - （旧 `onekey_local_test.sh` 已删除，直接走 `scripts/build_image.sh` 管线）
   （同时处理其中的 `git pull`，违反本地 git 纪律）；
 - `Docs/CONSTITUTION.md`：
-  - §1.2：构建入口固定 `build-gcc/`，TCG 读
-    `build-gcc/kernel.elf` + `out-dir/init.elf` / `out-dir/initramfs.img`；
+  - §1.2：构建入口固定 `build/kernel/`，TCG 读
+    `build/kernel/kernel.elf` + `out-dir/init.elf` / `out-dir/initramfs.img`；
   - §1 新增“同树单构建 + `flock -n` fail-fast”纪律；
   - §八：构建入口改为 `scripts/build_image.sh`，`make kernel_resources` 删除；
 - `dev_tools/tcg-trace/tcg-trace.sh`、`dev_tools/kvm-run/kvm-run.sh`：
-  `kernel.elf` 改读 `$REPO_ROOT/build-gcc/kernel.elf`；
+  `kernel.elf` 改读 `$REPO_ROOT/build/kernel/kernel.elf`；
   `init.elf` / `initramfs.img` 默认改读 `$REPO_ROOT/out/human/`；
 - `dev_tools/kshell-ci/run-ci.sh`、`dev_tools/kshell-ci/run-script.sh`：
   默认 `initramfs.img` / `init.elf` 改读 `$K/out/human/`；
@@ -287,9 +287,9 @@ Config / 文档：
 1. 严格化两个 builder（三必填 / 绝对路径 / 删 `out_put_path`），同时把
    `CMakeLists.txt` 里 `initramfs` target 的调用改成新接口，保持
    `make initramfs` 暂时可用；
-2. 加 `scripts/build_image.sh`：固定 `build-gcc/` + Ninja、`flock -n` 树锁、
+2. 加 `scripts/build_image.sh`：固定 `build/kernel/` + Ninja、`flock -n` 树锁、
    `configs/` 基线 + `var/` 物化、`--out-dir out/human` 三大件发布；
-   `ksymbols_dumper` 的根路径改到 `build-gcc/`；
+   `ksymbols_dumper` 的根路径改到 `build/kernel/`；
 3. 删除 CMake 的四个 target，更新 `CONSTITUTION`、TCG/KVM/CI 的
    `kernel.elf` 与 `out/human` 路径，以及 `../VMtest.sh` 等兄弟脚本；
 4. loader 共享锁接入；CI / 外部仓迁移；UUID 清理单独一笔。

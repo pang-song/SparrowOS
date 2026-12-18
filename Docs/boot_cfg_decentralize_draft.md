@@ -217,7 +217,7 @@ bool knob_token(const char* key, const char* const* allowed, int n, int* out);
 
 ### 段①（2026-12-11）
 
-- `cmake --build build-gcc` 零错误，`kernel.elf` + `init.elf` 链接成功。
+- `cmake --build build/kernel` 零错误，`kernel.elf` + `init.elf` 链接成功。
 - `scripts/build_image.sh` 成功产出 `out/human/` 三大件。
 - `dev_tools/tcg-trace/tcg-trace.sh --stop-on 'PANIC|##KSH_READY##|#WF#'`：
   `RESULT=KSHELL REASON=MATCH`（5 s 命中 `##KSH_READY##`）。
@@ -240,7 +240,7 @@ bool knob_token(const char* key, const char* const* allowed, int n, int* out);
   - panic `panic_boot_cfg_view()`（`src/panic/panic_boot_cfg.cpp`）
 - 旧路径照跑：三端仍调 `boot_cfg_apply_blob()`（段②临时双解析，段④拆除）。
   先做 `file_bytes` 越界检查再构造，避免构造期趟雷越界。
-- 验证：`cmake --build build-gcc` 零错误（`kernel.elf` / `init.elf` / `panic.elf`
+- 验证：`cmake --build build/kernel` 零错误（`kernel.elf` / `init.elf` / `panic.elf`
   全链成功）；`scripts/build_image.sh` 成功；TCG `RESULT=KSHELL REASON=MATCH`。
 
 ### 段③（2026-12-11，逐世界迁移消费点）
@@ -311,7 +311,7 @@ RavenFS 卷。测试用临时把 `panic.dump` patch 成 0（否则会触发全�
 - CMake：`boot_cfg_core_module` 与 `boot_cfg_view_module` 合并为后者
   （`boot_blob_praser.cpp` + `boot_cfg_view.cpp`），三端各删一行 core_module。
 - `text_cfg.cpp` 退出三端镜像（宿主 `boot_cfg_blob_builder` 仍用它，不受影响）。
-- 验证：`cmake --build build-gcc` 零错误（kernel/init/panic 全链，kernel.elf 体积
+- 验证：`cmake --build build/kernel` 零错误（kernel/init/panic 全链，kernel.elf 体积
   从 ~17.48 MB 略降）；`scripts/build_image.sh` 成功；TCG `RESULT=KSHELL REASON=MATCH`；
   `dev_tools/kshell-ci/run-script.sh --script /scripts/smoke.txt` → `status=OK cmds=7 failed=0`。
 

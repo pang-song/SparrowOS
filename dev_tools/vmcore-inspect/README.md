@@ -24,14 +24,14 @@
 独立 CMake 工程（宿主 libc/libstdc++，**不进内核 freestanding 构建**）：
 
 ```sh
-cmake -S dev_tools/vmcore-inspect -B build-vmcore-inspect
-cmake --build build-vmcore-inspect
+cmake -S dev_tools/vmcore-inspect -B build/vmcore-inspect
+cmake --build build/vmcore-inspect
 ```
 
 默认从 `<kernel>/src/include` 取 ABI 头；worktree / 交叉取头时：
 
 ```sh
-cmake -S dev_tools/vmcore-inspect -B build-vmcore-inspect \
+cmake -S dev_tools/vmcore-inspect -B build/vmcore-inspect \
       -DSPARROWOS_KERNEL_ROOT=/path/to/kernel
 ```
 
@@ -47,9 +47,9 @@ rfs_admin ravenfs-data.img get /sparrowOS_full_mem_xxx.vmcore /tmp/dump.vmcore
 再解析：
 
 ```sh
-./build-vmcore-inspect/vmcore-inspect /tmp/dump.vmcore
-./build-vmcore-inspect/vmcore-inspect --phdrs /tmp/dump.vmcore   # 连段表一起打
-./build-vmcore-inspect/vmcore-inspect --quiet /tmp/dump.vmcore   # 只出 RESULT 行
+./build/vmcore-inspect/vmcore-inspect /tmp/dump.vmcore
+./build/vmcore-inspect/vmcore-inspect --phdrs /tmp/dump.vmcore   # 连段表一起打
+./build/vmcore-inspect/vmcore-inspect --quiet /tmp/dump.vmcore   # 只出 RESULT 行
 ```
 
 退出码：

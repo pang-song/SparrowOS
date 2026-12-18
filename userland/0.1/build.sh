@@ -11,7 +11,7 @@
 #
 # 环境变量：
 #   SPARROW_USERLAND_OPT  覆盖优化档（默认 -O0；压测可传 -O2）
-#   BUILD_DIR             覆盖构建目录（默认 <repo>/build-userland-0.1）
+#   BUILD_DIR             覆盖构建目录（默认 <repo>/build/userland-0.1）
 #   CMAKE_BIN             覆盖 cmake 可执行（默认 cmake）
 # 注意：0.1 与 0.0 共用 userland/CMakeLists.txt，但构建目录分开，
 # 避免同一个 build 目录被两套世代选择来回改 cache。
@@ -19,7 +19,7 @@ set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 repo=$(cd "$here/../.." && pwd)
-build_dir=${BUILD_DIR:-$repo/build-userland-0.1}
+build_dir=${BUILD_DIR:-$repo/build/userland-0.1}
 CMAKE_BIN=${CMAKE_BIN:-cmake}
 
 configure_args=(

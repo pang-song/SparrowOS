@@ -16,7 +16,7 @@
 #
 # 用法：
 #   dev_tools/spdb/selftest.sh
-#   BIN_DIR=/tmp/build-spdb dev_tools/spdb/selftest.sh
+#   BIN_DIR=build/spdb dev_tools/spdb/selftest.sh
 #
 # 末行：RESULT=PASS|FAIL
 # =============================================================================
@@ -25,16 +25,16 @@ set -uo pipefail
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 if [ -z "${BIN_DIR:-}" ]; then
-  for d in "$SELF_DIR/../../build-spdb" /tmp/build-spdb; do
+  for d in "$SELF_DIR/../../build/spdb" build/spdb; do
     if [ -x "$d/spdbd" ]; then BIN_DIR="$d"; break; fi
   done
 fi
-BIN_DIR="${BIN_DIR:-/tmp/build-spdb}"
+BIN_DIR="${BIN_DIR:-build/spdb}"
 
 for t in spdbd spdb-run spdb-tail spdb-status spdb-emu; do
   [ -x "$BIN_DIR/$t" ] || {
     echo "missing $BIN_DIR/$t" >&2
-    echo "先构建：cmake -S dev_tools/spdb -B /tmp/build-spdb && cmake --build /tmp/build-spdb -j" >&2
+    echo "先构建：cmake -S dev_tools/spdb -B build/spdb && cmake --build build/spdb -j" >&2
     exit 2
   }
 done

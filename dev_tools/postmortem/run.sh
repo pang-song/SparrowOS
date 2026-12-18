@@ -23,7 +23,7 @@ set -uo pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SELF_DIR/../.." && pwd)"
-BUILD_DIR="${PM_BUILD_DIR:-$ROOT/build-postmortem}"
+BUILD_DIR="${PM_BUILD_DIR:-$ROOT/build/postmortem}"
 PM_DUMP="$BUILD_DIR/pm-dump"
 
 DUMP=""

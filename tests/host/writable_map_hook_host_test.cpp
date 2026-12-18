@@ -7,7 +7,7 @@
 //   3) 宿主未提供回调（旧 ops 初始化）时零行为变化、映射仍成功。
 //
 // AddressSpace::scan_clear_pte_dirty 依赖真实 4 级页表 + PHYACC，宿主侧不链接
-// AddresSpace_lowhalf.cpp（核内编译由 build-gcc/kernel.elf 目标覆盖）。
+// AddresSpace_lowhalf.cpp（核内编译由 build/kernel/kernel.elf 目标覆盖）。
 
 #include "ummu/ummu.h"
 #include "memory/AddresSpace.h"

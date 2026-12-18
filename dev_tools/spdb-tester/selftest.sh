@@ -23,7 +23,7 @@
 set -uo pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BIN="${BIN:-$SELF_DIR/../../build-spdb-tester/spdb-tester}"
+BIN="${BIN:-$SELF_DIR/../../build/spdb-tester/spdb-tester}"
 
 # 三档窗口：1514（常规）、9014（jumbo 单描述符）、60（最小帧，验最短帧补齐）。
 # 默认值可被 --len/--limit 覆盖成单窗模式。
@@ -44,7 +44,7 @@ done
 
 if [ ! -x "$BIN" ]; then
   echo "missing $BIN" >&2
-  echo "先构建：cmake -S dev_tools/spdb-tester -B build-spdb-tester && cmake --build build-spdb-tester" >&2
+  echo "先构建：cmake -S dev_tools/spdb-tester -B build/spdb-tester && cmake --build build/spdb-tester" >&2
   exit 2
 fi
 if [ "${#LENS[@]}" -ne "${#LIMITS[@]}" ]; then

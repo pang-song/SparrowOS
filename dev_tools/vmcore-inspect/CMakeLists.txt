@@ -9,9 +9,9 @@
 # 唯一依赖：内核源码树里的 ABI 头（src/include/abi/sparrowos_vmcore.h 及它
 # 引到的 memory/memory_base.h），保证盘上结构只有一份定义。
 #
-#   cmake -S dev_tools/vmcore-inspect -B build-vmcore-inspect
-#   cmake --build build-vmcore-inspect
-#   ./build-vmcore-inspect/vmcore-inspect foo.vmcore
+#   cmake -S dev_tools/vmcore-inspect -B build/vmcore-inspect
+#   cmake --build build/vmcore-inspect
+#   ./build/vmcore-inspect/vmcore-inspect foo.vmcore
 cmake_minimum_required(VERSION 3.15)
 project(vmcore_inspect LANGUAGES CXX)
 

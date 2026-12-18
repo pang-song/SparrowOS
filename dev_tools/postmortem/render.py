@@ -221,7 +221,7 @@ def main(argv):
     L.append("python3 -m json.tool %s" % os.path.join(args.out_dir, "facts.json"))
     L.append("")
     L.append("# 自洽检查：原始工具（不依赖本工具链）")
-    L.append("./build-vmcore-inspect/vmcore-inspect <dump>")
+    L.append("./build/vmcore-inspect/vmcore-inspect <dump>")
     L.append("")
     L.append("# 镜像身份：候选 elf 的 build_id 与段指纹")
     L.append("readelf -n <kernel.elf> | grep -A1 'Build ID'")

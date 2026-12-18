@@ -47,9 +47,9 @@ def main(argv):
         import subprocess
         pm_pt = args.pm_pt
         if pm_pt is None:
-            for cand in (os.path.join(out_dir, "..", "build-postmortem", "pm-pt"),
+            for cand in (os.path.join(out_dir, "..", "build/postmortem", "pm-pt"),
                          os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                      "..", "..", "build-postmortem", "pm-pt")):
+                                      "..", "..", "build/postmortem", "pm-pt")):
                 if os.path.isfile(cand) and os.access(cand, os.X_OK):
                     pm_pt = cand
                     break

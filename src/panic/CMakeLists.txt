@@ -65,10 +65,10 @@ target_compile_definitions(panic.elf PRIVATE
 )
 
 # ── 产物落点：回到拆分前的路径 ───────────────────────
-# initramfs 配置用 `${PROJECT_ROOT}/build-gcc/panic.elf` 打包。
+# initramfs 配置用 `${PROJECT_ROOT}/build/kernel/panic.elf` 打包。
 # 目标搬进子目录后默认输出会变成 <build>/src/panic/panic.elf，
 # 所以统一钉回 CMAKE_BINARY_DIR：
-#   · 固定构建目录 build-gcc/ → build-gcc/panic.elf；
+#   · 固定构建目录 build/kernel/ → build/kernel/panic.elf；
 #   · 不再有源码内构建路径（宪法 §1.2 / §1.6）。
 set_target_properties(panic.elf PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}

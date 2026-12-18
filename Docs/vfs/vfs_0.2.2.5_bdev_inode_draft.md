@@ -149,7 +149,7 @@
 | 锁纪律登记：`AddressSpace::lock` 的扫描两阶段口径、`note_writable_map` 调用上下文（无新增锁类型/锁序边） | `Docs/LockDiscipline.md` | 与代码同批提交 |
 
 已验证命令（2026-12-17）：
-- `cmake --build build-gcc --target kernel.elf -j2`：成功；
+- `cmake --build build/kernel --target kernel.elf -j2`：成功；
 - `make -C tests/host -j2 run_writable_map_hook_host run_premap_resident_host run_s3a_borrow_host run_s3b_cow_host run_s4_closeout_host run_tmpfs_host`：
   writable_map_hook 18/0、premap 184/0、s3a 223/0、s3b 215/0、s4 485/0、tmpfs 3129/0；
 - KVM 8 核基线回归（提交前已构建镜像）：`mmap_cow_mt_smoke.txt` `status=OK`、`MMAP_COW_MT_ALL_OK`、`rounds=32`、`utlb_shootdown_total=33946`、无 PANIC。
@@ -1041,7 +1041,7 @@ ABI/no-libc 门禁全绿）。
      `run_s4_closeout_host` 485/0、`run_tmpfs_host` 3129/0、
      `run_vfs_host` 342/0、`run_writable_map_hook_host` 18/0；
    - `./userland/0.1/build.sh` 全量绿（严格 ELF ABI + audit no-libc/no-trace 门禁）；
-   - `dev_tools/fpu-vector-check/check.sh build-gcc/kernel.elf`：命中 0 条向量指令。
+   - `dev_tools/fpu-vector-check/check.sh build/kernel/kernel.elf`：命中 0 条向量指令。
 
 可复跑核对命令（good 示例；变异把 host 输出/expect-exit 换掉即可）：
 
