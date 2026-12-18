@@ -31,7 +31,7 @@
 #include <stdarg.h>
 
 #include "boot/boot_cfg.h"                      // boot_cfg_view()（共享只读视图）
-#include "boot_blob_praser.hpp"                 // find_by_key / get_uuid
+#include "boot_blob_parser.hpp"                 // find_by_key / get_uuid
 #include "init/ravenfs/rfs_platform.h"          // platform_time_now（salt 用墙钟）
 #include "init/util/leave_with_log.h"           // leave_with_log_header（kglog 88B 头）
 #include "kcirclebufflogMgr.h"                  // DmesgRingBuffer_v2 / log_record_head_t
@@ -174,14 +174,14 @@ void reset_runtime()
 
 /// 一个键：absent 看 find_by_key，invalid 看 get_uuid（§2.7 第 2 条）。
 /// 成功时把 16 字节写进 out，文本（规范大小写）写进 text_out（可空）。
-cfg_key read_uuid_key(const blob_praser& cfg, const char* key,
+cfg_key read_uuid_key(const blob_parser& cfg, const char* key,
                       uint8_t out[16], char* text_out, uint32_t text_cap)
 {
     if (text_out != nullptr && text_cap != 0) text_out[0] = '\0';
     if (cfg.find_by_key(key) == nullptr) return cfg_key::absent;
 
     blob_uuid u{};
-    if (!blob_praser::get_uuid(cfg, key, &u)) return cfg_key::invalid;
+    if (!blob_parser::get_uuid(cfg, key, &u)) return cfg_key::invalid;
     if (uuid::is_zero(u.bytes)) return cfg_key::invalid;  // 全零 = 未配置
 
     for (uint32_t i = 0; i < 16; ++i) out[i] = u.bytes[i];
@@ -194,7 +194,7 @@ cfg_key read_uuid_key(const blob_praser& cfg, const char* key,
 }
 
 /// 读 /boot.cfg.blob：直接复用 kernel 世界已构造的只读视图（boot_cfg_load 在
-/// exec_env_prepare 早已构造）。不再各自 new 一份 blob_praser —— 那是本系列
+/// exec_env_prepare 早已构造）。不再各自 new 一份 blob_parser —— 那是本系列
 /// 要消灭的重复解析（去中心化段①②）。
 void load_config()
 {
@@ -202,9 +202,9 @@ void load_config()
     g_cfg_loaded = true;
 
     g_status.cfg = config_view{};
-    g_status.cfg.blob_status = (int)blob_praser::prase_status::err_argument;
+    g_status.cfg.blob_status = (int)blob_parser::parse_status::err_argument;
 
-    const blob_praser* const cfg = boot_cfg_view();
+    const blob_parser* const cfg = boot_cfg_view();
     if (cfg == nullptr) return;                      // 未提供 / 越界
     g_status.cfg.blob_status = cfg->result();
     if (!cfg->ok()) return;                          // 键一律 absent
@@ -925,7 +925,7 @@ void probe_once()
         g_status.state = log_state::disabled;
         copy_str(g_status.reason, sizeof(g_status.reason), "blob_invalid");
         copy_str(g_status.detail, sizeof(g_status.detail),
-                 blob_praser::status_name(g_status.cfg.blob_status));
+                 blob_parser::status_name(g_status.cfg.blob_status));
         return;
     }
     if (g_status.cfg.target != cfg_key::ok) {

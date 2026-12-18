@@ -7,7 +7,7 @@
  * 不复制任何键表或线格式定义。
  *
  * 与 kernel.elf 的关系：
- *   · 同一份线格式 / 同一个 blob_praser；各自在 .bss 里持有已校验只读视图
+ *   · 同一份线格式 / 同一个 blob_parser；各自在 .bss 里持有已校验只读视图
  *     （init_boot_cfg_view vs kernel boot_cfg_view，同名不同实例）；
  *   · init 只消费自己关心的键（leave_with_log + target uuid + dump_full_ram
  *     + row_hammer 总闸 + init.uart / init.log.gop），各消费点现场取值。
@@ -40,7 +40,7 @@ extern uint32_t g_init_boot_cfg_size;
 uint32_t init_boot_cfg_load(const initramfs_header_v1* ramfs_va);
 
 // ── 去中心化只读视图（段②；见 Docs/boot_cfg_decentralize_draft.md）──
-// init_boot_cfg_load() 内构造并发布的已校验 blob_praser；未提供 / 越界 /
+// init_boot_cfg_load() 内构造并发布的已校验 blob_parser；未提供 / 越界 /
 // 尚未加载时返回 nullptr。构造后只读，多核并发安全（init 实际单线程）。
-class blob_praser;
-const blob_praser* init_boot_cfg_view();
+class blob_parser;
+const blob_parser* init_boot_cfg_view();

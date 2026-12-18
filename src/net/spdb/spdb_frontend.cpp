@@ -467,7 +467,7 @@ bool hexpect_matching(uint32_t nonce, uint64_t deadline_us)
 
 bool handshake()
 {
-    const blob_praser* const cfg = boot_cfg_view();
+    const blob_parser* const cfg = boot_cfg_view();
     int retries    = 5;      // 默认 5 次
     int timeout_ms = 1000;   // 默认 1000 ms
     (void)knob_int(cfg, "spdb.handshake_retries", 0, 100, &retries);
@@ -721,7 +721,7 @@ void free_tx_pages()
 bool build_frontend()
 {
     // ① 三键互锁。配置就地取值：frontend 默认 4（script），驱动/MAC 默认空。
-    const blob_praser* const cfg = boot_cfg_view();
+    const blob_parser* const cfg = boot_cfg_view();
     int frontend = 4;
     (void)knob_int(cfg, "kshell.frontend", 0, 4, &frontend);
     if (frontend != 2) {

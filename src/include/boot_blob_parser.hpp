@@ -4,7 +4,7 @@
 #include "abi/boot_cfg_blob.h"
 
 // ════════════════════════════════════════════════════════════════
-// boot_blob_praser — boot_cfg_blob 的只读解析器（OOP 外观）
+// boot_blob_parser — boot_cfg_blob 的只读解析器（OOP 外观）
 //
 // 本头只放数据结构与类结构声明，不放实现。实现放独立 .cpp，
 // 便于 init.elf / kernel.elf / panic.elf / 宿主测试共用同一份代码。
@@ -20,15 +20,15 @@
 // 使用方式：
 //
 //   int rc = 0;
-//   blob_praser cfg((const boot_cfg_blob_header*)blob_va, &rc);
+//   blob_parser cfg((const boot_cfg_blob_header*)blob_va, &rc);
 //   if (!cfg.ok()) { ...按 rc 降级... }
 //
 //   const char* v = cfg.find_by_key("panic.dump");
 //   int mode = 0;
-//   if (v && blob_praser::get_int(cfg, "panic.dump", &mode)) { ... }
+//   if (v && blob_parser::get_int(cfg, "panic.dump", &mode)) { ... }
 //
 //   blob_uuid vol{};
-//   if (blob_praser::get_uuid(cfg, "panic.dump.target_volume_uuid", &vol)) {
+//   if (blob_parser::get_uuid(cfg, "panic.dump.target_volume_uuid", &vol)) {
 //       ...
 //   }
 //
@@ -59,10 +59,10 @@ struct blob_uuid {
     uint8_t bytes[16];
 };
 
-class blob_praser {
+class blob_parser {
 public:
     /// 构造/校验结果。0 = ok；负值/正值由实现统一，调用方只需与 ok 比较。
-    enum class prase_status : int {
+    enum class parse_status : int {
         ok = 0,
         err_argument,         ///< fvbase 为空 / 尺寸不足
         err_magic,            ///< magic 不匹配
@@ -79,7 +79,7 @@ public:
 
     /// 校验并建立只读索引。失败时对象仍可安全构造，但 find_by_key 返回 nullptr。
     /// 只读：实参不会被修改，类内也只保存 const 指针（见头注并发契约）。
-    blob_praser(const boot_cfg_blob_header* fvbase, int* res);
+    blob_parser(const boot_cfg_blob_header* fvbase, int* res);
 
     /// 只读二分查找 key，返回该 key 的 value 首字节（指向 fvbase 内部）。
     /// 未找到 / 对象校验失败 / key 为空时返回 nullptr。
@@ -112,8 +112,8 @@ public:
     /// get_int  : 十进制无符号/有符号整数（实现层按目标类型收窄并检查越界）。
     /// get_uuid : 规范 8-4-4-4-12 文本 → 16 字节二进制。
     /// 返回 false = key 不存在 / value 语法不合法 / 越界。
-    static bool get_int(const blob_praser& self, const char* key, int* out);
-    static bool get_uuid(const blob_praser& self, const char* key,
+    static bool get_int(const blob_parser& self, const char* key, int* out);
+    static bool get_uuid(const blob_parser& self, const char* key,
                          blob_uuid* out);
 
     /// 构造后的校验结果。
@@ -163,5 +163,5 @@ private:
     // 发布指针写在构造语句之后」，多核共享时的 happens-before 就成立了，
     // 不需要原子操作、不需要锁。声明序变了，构造函数初始化列表要跟着变
     // （否则 -Wreorder）。
-    int check_res;                 ///< 构造校验结果（prase_status 原值）
+    int check_res;                 ///< 构造校验结果（parse_status 原值）
 };

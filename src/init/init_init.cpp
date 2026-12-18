@@ -90,7 +90,7 @@ static uint64_t s_uart_base_desc = 0;
 // 本身都是 DRAM 里的地址（PA），一律经窗口 PHYACC_VA 换算后解引用。打捞一次、
 // 定格成 PA，后续消费者（hpet_early / phase 3b / 穿越给 kernel 的标量资产）
 // 只读这个 PA，不再重复爬表。
-static void XSDT_prase(const BootInfoHeader_v2* header) {
+static void XSDT_parse(const BootInfoHeader_v2* header) {
     g_init_xsdt_pbase = 0;
     if (!header || !header->gST_ptr) {
         init_printk("XSDT: gST unavailable");
@@ -502,7 +502,7 @@ extern "C" void init_main(uint64_t header_va, uint64_t window_vbase) {
     //    的身份做比对基线，所以它必须早于任何测量出现。只看 CPUID，不做校准。
     bsp_identity_report(header->logical_processor_count);
 
-    XSDT_prase(header);
+    XSDT_parse(header);
 
     // ── Phase 1a：SMBIOS 打捞（与 XSDT 同一个窗口）──
     //   必须早于下面的 Phase 1b：init_memory_base 会回收 UEFI 的 BootServices /

@@ -2,7 +2,7 @@
  * init_boot_cfg.cpp — init.elf 侧装载 /boot.cfg.blob（boot_cfg_blob v1）
  *
  * 设计边界（去中心化后，见 Docs/boot_cfg_decentralize_draft.md）：
- *   · 线格式 / 校验 / 解析只认 abi/boot_cfg_blob.h + boot_blob_praser；
+ *   · 线格式 / 校验 / 解析只认 abi/boot_cfg_blob.h + boot_blob_parser；
  *     本文件不登记键表、不定义线格式、不做统一落地。
  *   · 本文件只做两件事：
  *       ① Phase 2.5 把 blob 解包到专属物理页（三端唯一事实源，交接给 bbs）；
@@ -15,7 +15,7 @@
 
 #include "abi/boot_cfg_blob.h"
 #include "boot/boot_cfg_view.h"                 // knob_bool（去中心化取值助手）
-#include "boot_blob_praser.hpp"                 // prase_status / blob_praser（只读视图）
+#include "boot_blob_parser.hpp"                 // parse_status / blob_parser（只读视图）
 #include "init/initramfs_lookup.h"
 #include "init/kernel_mmu.h"                    // init 世界的 PHYACC_VA
 #include "init/page_allocator_v2.h"             // free_ram_explore / pages_set
@@ -30,13 +30,13 @@ uint32_t   g_init_boot_cfg_size = 0;             // 实际字节数（不是页�
 namespace {
 
 // 已校验只读视图的对象存储（.bss 生内存；宪法 §3.4 禁全局 C++ 构造函数）。
-// 构造在单线程解包点、发布在构造之后——见 boot_blob_praser.hpp 并发契约。
-alignas(blob_praser) uint8_t g_cfg_store[sizeof(blob_praser)];
-const blob_praser*          g_cfg_view = nullptr;
+// 构造在单线程解包点、发布在构造之后——见 boot_blob_parser.hpp 并发契约。
+alignas(blob_parser) uint8_t g_cfg_store[sizeof(blob_parser)];
+const blob_parser*          g_cfg_view = nullptr;
 
 }  // namespace
 
-const blob_praser* init_boot_cfg_view()
+const blob_parser* init_boot_cfg_view()
 {
     return g_cfg_view;
 }
@@ -99,7 +99,7 @@ uint32_t init_boot_cfg_load(const initramfs_header_v1* ramfs_va)
         if (hdr->file_bytes >= sizeof(boot_cfg_blob_header) &&
             hdr->file_bytes <= g_init_boot_cfg_size) {
             int rc = 0;
-            g_cfg_view = new (g_cfg_store) blob_praser(hdr, &rc);
+            g_cfg_view = new (g_cfg_store) blob_parser(hdr, &rc);
         }
     }
 

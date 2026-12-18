@@ -12,11 +12,11 @@
 add_subdirectory(boot_cfg_blob_builder)
 add_subdirectory(initramfs_builder)
 
-# json_praser —— 宿主侧 JSON 内存映射解析库（测试用）
-add_library(json_praser
-    json_configs_prase.cpp
+# json_parser —— 宿主侧 JSON 内存映射解析库（测试用）
+add_library(json_parser
+    json_configs_parse.cpp
 )
-target_include_directories(json_praser PRIVATE
+target_include_directories(json_parser PRIVATE
     "/usr/include"
 )
 

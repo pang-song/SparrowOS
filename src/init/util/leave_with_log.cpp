@@ -9,7 +9,7 @@
 #include "init/util/leave_with_log.h"
 
 #include "boot/boot_cfg_view.h"          /* knob_bool：去中心化现场取值 */
-#include "boot_blob_praser.hpp"          /* blob_praser：已校验只读视图 */
+#include "boot_blob_parser.hpp"          /* blob_parser：已校验只读视图 */
 #include "init/util/init_boot_cfg.h"
 #include "init/util/ring_log.h"
 #include "init/util/printk.h"
@@ -33,7 +33,7 @@ const rfs_env_t* env();
 bool init_leave_with_log(mmu_partition& mmio_partition,
                          uint32_t logical_processor_count)
 {
-    const blob_praser* const cfg = init_boot_cfg_view();
+    const blob_parser* const cfg = init_boot_cfg_view();
 
     bool enabled = false;
     if (!knob_bool(cfg, "init.leave_with_log", &enabled) || !enabled) {

@@ -167,7 +167,7 @@ private:
     phyaddr_t acpi_seg_pbase;   
 public:
 
-    // xsdt_pa: init.elf 已解析的 XSDT 物理基址（来自 init 侧 XSDT_prase()
+    // xsdt_pa: init.elf 已解析的 XSDT 物理基址（来自 init 侧 XSDT_parse()
     // 定格的 g_init_xsdt_pbase，随 arch->XSDT_base 穿越）
     // 内部负责映射 ACPI 段到内核 VA 空间
     int Init(phyaddr_t xsdt_pa);

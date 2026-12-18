@@ -1,6 +1,6 @@
 #include "arch/x86_64/core_hardwares/NVMe/NVMe_surface.h"
 #include "arch/x86_64/PCIe/base.h"
-#include "arch/x86_64/PCIe/prased.h"
+#include "arch/x86_64/PCIe/parsed.h"
 #include <memory/FreePagesAllocator.h>
 #include <memory/phyaddr_accessor.h>
 #include <log/printk.h>

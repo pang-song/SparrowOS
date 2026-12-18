@@ -878,7 +878,7 @@ const kshell_v2_frontend* kshell_v2_script_frontend(void)
     // 配置就地取值：默认 NONE/NONE/RESET，10 s 审查窗口，30 s 作业等待。
     // 一次工厂构造解析完即固化进 g_ctx；运行期每行命令只读 g_ctx，不再查 blob。
     {
-        const blob_praser* const cfg = boot_cfg_view();
+        const blob_parser* const cfg = boot_cfg_view();
         static const char* const k_sinks[]  = { "NONE", "UART", "SCREEN", "DBGCON" };
         static const char* const k_finish[] = { "RESET", "NONE" };
         uint32_t sink = 0;       // 默认 NONE

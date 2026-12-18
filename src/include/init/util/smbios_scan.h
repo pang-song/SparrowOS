@@ -10,7 +10,7 @@
  *   EfiRuntimeServicesData / EfiBootServicesData / EfiACPIReclaimMemory /
  *   EfiACPIMemoryNVS。前两种会被 Phase 1b 的 init_memory_base 回收清洗；
  *   本项目的 bl_to_init_abi 也写死 gST_ptr "仅 Phase 1b 之前可用"。
- *   所以打捞窗口 = Phase 1a，和 XSDT_prase 并列，早于内存底座。
+ *   所以打捞窗口 = Phase 1a，和 XSDT_parse 并列，早于内存底座。
  *
  * 产出形态
  * --------

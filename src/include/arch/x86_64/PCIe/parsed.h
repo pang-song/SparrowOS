@@ -34,8 +34,8 @@ class ecams_container_t:public Ktemplats::list_doubly<ecam_node_t>
     public:
     ecams_container_t(MCFG_Table* mcfg);
 };
-struct prased_pcie{
+struct parsed_pcie{
     
 };
 extern ecams_container_t*global_container;
-void pcie_text_praser();
+void pcie_text_parser();

@@ -2,7 +2,7 @@
 
 /* bdev_test_cfg.h — bdev 测试 app 共用的 /tests/audit.cfg.blob 读 key 薄层
  *
- * 复用 0.1 自有 boot_blob_praser（与内核源字节一致的副本），无 libc/STL。
+ * 复用 0.1 自有 boot_blob_parser（与内核源字节一致的副本），无 libc/STL。
  * 只读一个字符串 key（value 不以 NUL 结束，按 find 切片校验后拷入 out）。
  * 返回 0 成功；负值表示失败阶段（-1 open, -2 stat, -3 size, -4 read,
  * -5 parse, -6 key 缺失/非法）。
@@ -10,7 +10,7 @@
 
 #include "user_runtime.h"
 #include "user_string.h"
-#include "boot_blob_praser.hpp"
+#include "boot_blob_parser.hpp"
 #include "abi/boot_cfg_blob.h"
 
 namespace bdev_test_cfg {
@@ -49,8 +49,8 @@ inline int load_device(const char* key, char* out, unsigned long cap)
         reinterpret_cast<const boot_cfg_blob_header*>(g_raw);
     if (hp->file_bytes != want) return -3;
     int rc = 0;
-    blob_praser pr(hp, &rc);
-    if (rc != static_cast<int>(blob_praser::prase_status::ok)) return -5;
+    blob_parser pr(hp, &rc);
+    if (rc != static_cast<int>(blob_parser::parse_status::ok)) return -5;
 
     const char* v = nullptr;
     uint32_t vl = 0;

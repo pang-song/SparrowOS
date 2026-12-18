@@ -5,7 +5,7 @@
 // 不在窗口内——discover 只吐 PA，映射由 init_main 在 P1 里按 UC 完成，
 // 本文件拿到映射好的 VA 再做寄存器编程。v3 的 modify_access 已随恒等表退休。
 //
-// XSDT 不在这里重新爬 gST：Phase 1a 的 XSDT_prase() 已在窗口有效时把
+// XSDT 不在这里重新爬 gST：Phase 1a 的 XSDT_parse() 已在窗口有效时把
 // XSDT 物理基址定格进 g_init_xsdt_pbase（见 init/init_xsdt.h）。
 //
 // 失败一律【静默】（无 HPET / period==0）：now_ts_us() 返回 0。

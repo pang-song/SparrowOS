@@ -203,7 +203,7 @@ extern "C" uint64_t panic_stage1(uint64_t bbs_va)
 
     // ── /boot.cfg.blob：bbs 交的解包区（v10）就在物理窗里，直接读同一份 blob ──
     //   必须在 panic_rfs::probe() 之前：目标卷 UUID 由 panic 自己从 blob 现场解析。
-    //   校验/解析走三端共享的 blob_praser；失败只回默认（不 halt）。
+    //   校验/解析走三端共享的 blob_parser；失败只回默认（不 halt）。
     panic_boot_cfg_load(bbs, g_pa_window_vbase);
     panic_log::printk("boot.cfg: pa=0x%lx size=%u dump=%u\n",
                       (unsigned long)bbs->boot_cfg_pa,

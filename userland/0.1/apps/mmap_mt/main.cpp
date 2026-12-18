@@ -12,9 +12,9 @@
  *   · 6 个 worker T0..T5，ctx.cpu_mask = 1ull << (worker_cpu_base + k)
  *     （默认 pin 到核 0..5）；主线程由 uexec --mt_cpu_mask 0x3f 限制；
  *     主线程也校验 user_cpu_id() 非 -1 且落在配置 main_cpu_mask 内；
- *   · 配置从 /tests/mmap_mt.cfg.blob 读入，直接用现有 blob_praser
- *     （userland/0.1 自有副本 runtime/boot_blob_praser.cpp，内容与内核
- *     src/boot_cfg_praser/boot_blob_praser.cpp 保持字节一致）；
+ *   · 配置从 /tests/mmap_mt.cfg.blob 读入，直接用现有 blob_parser
+ *     （userland/0.1 自有副本 runtime/boot_blob_parser.cpp，内容与内核
+ *     src/boot_cfg_parser/boot_blob_parser.cpp 保持字节一致）；
  *     缺失/损坏/缺键明确失败，不静默回退默认值。
  *
  * 每轮（round r，V = 1 + r%3，轮值 mutator = r%6）：
@@ -48,7 +48,7 @@
 #include "user_futex.h"
 #include "mmap_mt_test.h"
 
-#include "boot_blob_praser.hpp"
+#include "boot_blob_parser.hpp"
 #include "abi/boot_cfg_blob.h"
 
 namespace {
@@ -116,7 +116,7 @@ static u64 g_a3_turn;
     o.str("MMAP_MT_FAIL cfg_parse rc=");
     o.sdec(rc);
     o.str(" status=");
-    o.str(blob_praser::status_name(rc));
+    o.str(blob_parser::status_name(rc));
     o.end();
     user_exit_group(5);
 }
@@ -256,7 +256,7 @@ static u64 g_a3_turn;
     fail_op("barrier", round, k, -EFAULT_V);
 }
 
-/* ── 配置解析（复用 blob_praser；仅对 value 切片做类型解释） ────── */
+/* ── 配置解析（复用 blob_parser；仅对 value 切片做类型解释） ────── */
 enum cfg_rc_t { CFG_OK = 0, CFG_MISSING = 1, CFG_BAD = 2 };
 
 static cfg_rc_t parse_u64_dec(const char* s, uint32_t n, u64* out)
@@ -293,7 +293,7 @@ static cfg_rc_t parse_u64_hex(const char* s, uint32_t n, u64* out)
     return CFG_OK;
 }
 
-static cfg_rc_t get_cfg_u64(const blob_praser& pr, const char* key, bool hex,
+static cfg_rc_t get_cfg_u64(const blob_parser& pr, const char* key, bool hex,
                             u64* out)
 {
     const char* v = nullptr;
@@ -302,7 +302,7 @@ static cfg_rc_t get_cfg_u64(const blob_praser& pr, const char* key, bool hex,
     return hex ? parse_u64_hex(v, vl, out) : parse_u64_dec(v, vl, out);
 }
 
-static void need_cfg_u64(const blob_praser& pr, const char* key, bool hex,
+static void need_cfg_u64(const blob_parser& pr, const char* key, bool hex,
                          u64* out)
 {
     const cfg_rc_t rc = get_cfg_u64(pr, key, hex, out);
@@ -345,8 +345,8 @@ static void load_config()
     if (hp->file_bytes != want) fail_cfg("cfg_size", nullptr, (long)hp->file_bytes);
 
     int rc = 0;
-    blob_praser pr(hp, &rc);
-    if (rc != static_cast<int>(blob_praser::prase_status::ok)) fail_parse(rc);
+    blob_parser pr(hp, &rc);
+    if (rc != static_cast<int>(blob_parser::parse_status::ok)) fail_parse(rc);
 
     need_cfg_u64(pr, "test.mmap_mt.rounds", false, &g_cfg.rounds);
     need_cfg_u64(pr, "test.mmap_mt.seed", false, &g_cfg.seed);

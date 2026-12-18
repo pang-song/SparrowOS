@@ -114,7 +114,7 @@ void init_printk(const char* fmt, ...)
     // 配置就地取值：log.uart 默认开（TCG / 取证依赖串口），log.gop 默认关
     // （GOP 滚屏慢）。每行查一次已校验的只读 blob，成本被 I/O 淹没，且不引入
     // 任何共享可变状态（这正是去中心化的目的：无需模块私有缓存，也就无锁）。
-    const blob_praser* const cfg = boot_cfg_view();
+    const blob_parser* const cfg = boot_cfg_view();
     bool ui_uart = true;
     bool ui_gop  = false;
     (void)knob_bool(cfg, "log.uart", &ui_uart);

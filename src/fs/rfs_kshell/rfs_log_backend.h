@@ -59,7 +59,7 @@ enum class cfg_key : uint8_t {
 };
 
 struct config_view {
-    int     blob_status;   ///< blob_praser::prase_status 原值，0 = ok
+    int     blob_status;   ///< blob_parser::parse_status 原值，0 = ok
     cfg_key target;        ///< kshell_log.target_uuid
     cfg_key init;          ///< init.leave_with_log.target_partition_uuid
     cfg_key panic;         ///< panic.dump.target_volume_uuid

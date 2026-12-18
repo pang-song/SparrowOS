@@ -1,7 +1,7 @@
 // ════════════════════════════════════════════════════════════════
 // panic_boot_cfg.cpp — panic.elf 的 /boot.cfg.blob 视图入口
 //
-// bbs v10 只交「解包区 PA + 实际字节数」；校验/解析走 boot_blob_praser.cpp
+// bbs v10 只交「解包区 PA + 实际字节数」；校验/解析走 boot_blob_parser.cpp
 // （与 init / kernel 同一份）。去中心化后（见 Docs/boot_cfg_decentralize_draft.md）
 // 本文件只做两件事：
 //   ① 校验 bbs 里的 PA/size 是否落在 panic 物理访问窗内 → 构造并发布只读视图；
@@ -14,7 +14,7 @@
 
 #include "abi/boot_cfg_blob.h"   // BOOT_CFG_BLOB_MAX_BYTES
 #include "boot/boot_cfg_view.h"  // knob_int（去中心化取值）
-#include "boot_blob_praser.hpp"  // blob_praser（去中心化只读视图）
+#include "boot_blob_parser.hpp"  // blob_parser（去中心化只读视图）
 #include "util/uuid.h"
 
 #include <new>                   // placement new
@@ -22,13 +22,13 @@
 namespace {
 
 // 已校验只读视图的对象存储（.bss 生内存；宪法 §3.4 禁全局 C++ 构造函数）。
-// 构造在单线程 boot 点、发布在构造之后——见 boot_blob_praser.hpp 并发契约。
-alignas(blob_praser) uint8_t g_cfg_store[sizeof(blob_praser)];
-const blob_praser*          g_cfg_view = nullptr;
+// 构造在单线程 boot 点、发布在构造之后——见 boot_blob_parser.hpp 并发契约。
+alignas(blob_parser) uint8_t g_cfg_store[sizeof(blob_parser)];
+const blob_parser*          g_cfg_view = nullptr;
 
 }  // namespace
 
-const blob_praser* panic_boot_cfg_view()
+const blob_parser* panic_boot_cfg_view()
 {
     return g_cfg_view;
 }
@@ -60,7 +60,7 @@ uint32_t panic_boot_cfg_load(const panic_bbs_t* bbs, uint64_t vbase)
         if (hdr->file_bytes >= sizeof(boot_cfg_blob_header) &&
             hdr->file_bytes <= sz) {
             int rc = 0;
-            g_cfg_view = new (g_cfg_store) blob_praser(hdr, &rc);
+            g_cfg_view = new (g_cfg_store) blob_parser(hdr, &rc);
         }
     }
 
@@ -73,7 +73,7 @@ bool panic_boot_cfg_target_uuid(uint8_t out[16])
 
     // 现场取 panic.dump.target_volume_uuid（TEXT，36 字符）→ 有界拷进本地缓冲，
     // 再交给 uuid::parse_text（它要 NUL 串，blob 里的 value 不是 NUL 结尾）。
-    const blob_praser* const cfg = panic_boot_cfg_view();
+    const blob_parser* const cfg = panic_boot_cfg_view();
     const char* v = nullptr;
     uint32_t    n = 0;
     if (cfg == nullptr ||

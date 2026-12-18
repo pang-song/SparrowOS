@@ -271,20 +271,20 @@ ul01_app(ummap_s4_exit apps/ummap_s4_exit/main.cpp)
 # （Docs/SparrowOS_user_call/mmap_mt_smp_tlb_shootdown_test_draft.md）。
 #   mmap_mt —— 经 VFS 读 /tests/mmap_mt.cfg.blob 取测试参数。
 #
-# 2026-12-17：boot_blob_praser 及 boot_cfg_blob/text_cfg 头在 userland/0.1
-# 下建自有副本（include/abi/boot_cfg_blob.h、include/boot_blob_praser.hpp、
-# include/util/text_cfg.h、runtime/boot_blob_praser.cpp），不再直接编译内核
+# 2026-12-17：boot_blob_parser 及 boot_cfg_blob/text_cfg 头在 userland/0.1
+# 下建自有副本（include/abi/boot_cfg_blob.h、include/boot_blob_parser.hpp、
+# include/util/text_cfg.h、runtime/boot_blob_parser.cpp），不再直接编译内核
 # src/ 源；userland/0.1/include 在 include 搜索顺序中位于 src/include 之前，
 # 头解析到 0.1 副本。副本内容应与内核源保持字节一致：内核修改解析器/格式时
 # 必须同步这三份头与 .cpp（diff -q 校验）。
-add_library(ul_${GEN_TAG}_boot_blob_praser OBJECT
-    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/boot_blob_praser.cpp)
-target_link_libraries(ul_${GEN_TAG}_boot_blob_praser PRIVATE ul_${GEN_TAG}_flags)
+add_library(ul_${GEN_TAG}_boot_blob_parser OBJECT
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/boot_blob_parser.cpp)
+target_link_libraries(ul_${GEN_TAG}_boot_blob_parser PRIVATE ul_${GEN_TAG}_flags)
 
 add_executable(ul_${GEN_TAG}_mmap_mt
     apps/mmap_mt/main.cpp
     $<TARGET_OBJECTS:ul_${GEN_TAG}_runtime>
-    $<TARGET_OBJECTS:ul_${GEN_TAG}_boot_blob_praser>)
+    $<TARGET_OBJECTS:ul_${GEN_TAG}_boot_blob_parser>)
 target_link_libraries(ul_${GEN_TAG}_mmap_mt PRIVATE ul_${GEN_TAG}_flags gcc)
 target_link_options(ul_${GEN_TAG}_mmap_mt PRIVATE
     -nostdlib -static -no-pie
@@ -313,11 +313,11 @@ target_link_libraries(ul_${GEN_TAG}_ummap_mt_munmap_kill PRIVATE ul_${GEN_TAG}_g
 
 # 2026-12-15：mmap CoW（BORROWED/写时复制/失效/延迟退休）+ ELF PT_LOAD
 # private_file 只读预映射改革压测（单进程 6 worker，panic hunt 主程序）。
-# 复用 userland/0.1 自有的 boot_blob_praser 副本与 configs/mmap_cow_mt.cfg 管线。
+# 复用 userland/0.1 自有的 boot_blob_parser 副本与 configs/mmap_cow_mt.cfg 管线。
 add_executable(ul_${GEN_TAG}_mmap_cow_mt
     apps/mmap_cow_mt/main.cpp
     $<TARGET_OBJECTS:ul_${GEN_TAG}_runtime>
-    $<TARGET_OBJECTS:ul_${GEN_TAG}_boot_blob_praser>)
+    $<TARGET_OBJECTS:ul_${GEN_TAG}_boot_blob_parser>)
 target_link_libraries(ul_${GEN_TAG}_mmap_cow_mt PRIVATE
     ul_${GEN_TAG}_flags gcc ul_${GEN_TAG}_gpr_flags)
 target_link_options(ul_${GEN_TAG}_mmap_cow_mt PRIVATE
@@ -370,7 +370,7 @@ ul01_app(ubdev_vfs_smoke apps/ubdev_vfs_smoke/main.cpp)
 ul01_app(ubdev_node_smoke apps/ubdev_node_smoke/main.cpp)
 
 # 2026-12-17 S5：guest audit app（RavenFS v2.0 独立只读校验器移植）
-#   · 复用 0.1 runtime 轮子（printf/string/TLS/errno）、自有 boot_blob_praser 副本；
+#   · 复用 0.1 runtime 轮子（printf/string/TLS/errno）、自有 boot_blob_parser 副本；
 #   · 容器/堆/XXH64 自持（apps/audit/include/audit_lib.h + src/audit_lib.cpp），
 #     不链 libc/libc++/STL；盘面契约头复制在 apps/audit/deps/（来源 ../ravenfs/include，
 #     字节一致）；
@@ -387,7 +387,7 @@ add_executable(ul_${GEN_TAG}_audit
     ${AUDIT_APP_DIR}/src/audit_dfs.cpp
     ${AUDIT_APP_DIR}/src/audit_entry.cpp
     $<TARGET_OBJECTS:ul_${GEN_TAG}_runtime>
-    $<TARGET_OBJECTS:ul_${GEN_TAG}_boot_blob_praser>)
+    $<TARGET_OBJECTS:ul_${GEN_TAG}_boot_blob_parser>)
 target_include_directories(ul_${GEN_TAG}_audit PRIVATE
     ${AUDIT_APP_DIR}/include
     ${AUDIT_APP_DIR}/deps)
@@ -411,12 +411,12 @@ add_custom_command(TARGET ul_${GEN_TAG}_audit POST_BUILD
 
 # 2026-12-17 S5：真实块设备读写 / PTE D / 无 msync 观测 / 越容量 kill app。
 # 均通过 /tests/audit.cfg.blob 读设备路径（键 bdev.test.device），因此链接自有
-# boot_blob_praser 对象副本。
+# boot_blob_parser 对象副本。
 function(ul01_app_blob name src)
     set(_tgt ul_${GEN_TAG}_${name})
     add_executable(${_tgt} ${src}
         $<TARGET_OBJECTS:ul_${GEN_TAG}_runtime>
-        $<TARGET_OBJECTS:ul_${GEN_TAG}_boot_blob_praser>)
+        $<TARGET_OBJECTS:ul_${GEN_TAG}_boot_blob_parser>)
     target_link_libraries(${_tgt} PRIVATE ul_${GEN_TAG}_flags gcc)
     target_link_options(${_tgt} PRIVATE
         -nostdlib -static -no-pie

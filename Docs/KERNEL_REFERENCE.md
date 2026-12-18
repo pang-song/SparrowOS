@@ -37,7 +37,7 @@ kernel/
     ├── log/                    日志 / formatter / 环形缓冲
     ├── console/                文本控制台 / 屏幕渲染 / 字体嵌入
     ├── debug/                  符号表 / vmcore 转储 / 调试能力探测
-    ├── boot_cfg_praser/        boot.cfg 共享解析核心
+    ├── boot_cfg_parser/        boot.cfg 共享解析核心
     ├── utils/                  纯叶子通用工具（无跨子系统扇出）
     ├── virtualzition_about/    虚拟化相关
     ├── KImage_Introspection.cpp
@@ -60,7 +60,7 @@ kernel/
 | `src/init/core_hardwares/CMakeLists.txt` | `nvme_boot_module`、`block_module`（平台中立）；`e1000e_module`、`init_gop_module`（仅 init） | 轮询 NVMe 驱动本体 / GPT+分区视图 |
 | `src/init/ravenfs/CMakeLists.txt` | `ravenfs_module`（平台中立） | 只认 `rfs_platform.h` 的四个钩子 |
 | `src/utils/CMakeLists.txt` | `boot_util_module`（平台中立） | 三世界共用叶子集合：`x86_arch/cmos_rtc` / `utils/{uuid,crc32}` / `debug/fullmemdump` / `memory/vm_interval_pages` / `log/vprintkv2` |
-| `src/boot_cfg_praser/CMakeLists.txt` | `boot_cfg_view_module`（三端同源） | `boot_blob_praser` / `boot_cfg_view` |
+| `src/boot_cfg_parser/CMakeLists.txt` | `boot_cfg_view_module`（三端同源） | `boot_blob_parser` / `boot_cfg_view` |
 
 「平台中立」＝ init.elf 与 panic.elf 注入同一批 `.o`，差异只在各自世界的平台实现
 （`rfs_platform_*.cpp`、`nvme_init_env.cpp`、`panic_nvme.cpp`）。这些模块的编译选项
@@ -113,7 +113,7 @@ kernel/
 | 文件 | 内容 |
 |------|------|
 | `NVMe/base.h` 及相关 | NVMe 驱动 |
-| `PCIe/base.h` + `prased.h` | PCIe 枚举与解析 |
+| `PCIe/base.h` + `parsed.h` | PCIe 枚举与解析 |
 | `i8042.h` | 键盘控制器 |
 | `serial_port.h` | **三端共用**轮询串口（16550）：`g_uart_base_port` / `serial_set_base_port` / `serial_port_init` / `polling_putc` / `polling_puts`；实现见 `src/arch/x86_64/core_hardwares/serial/serial_port.cpp`（CMake `serial_module`，同时注入 kernel.elf / init.elf / panic.elf） |
 | `PortDriver.h` | kernel.elf 独有：串口发送环 + 服务线程（`serial_init_stage1/2`）；串口本体已并入 `serial_port.h`。发送环不再常驻 BSS，`serial_init_stage2()` 真正拉起服务线程时才 FPA 分配（2026-12-09） |
@@ -192,7 +192,7 @@ kernel/
 | `include/panic/` | panic.elf 专用：`panic_printk.h`（vprintkv2 驱动的变参数面 + 后端 sink 分发）、`panic_backends.h`（内置后端声明，目前只有串口） |
 | `include/input/` | `keyboard.h` 输入抽象 |
 | `include/kmods/` | 模块元数据、导出符号管理 |
-| `include/uutils/` | `json_prasers.h` 等宿主/工具侧解析器 |
+| `include/uutils/` | `json_parsers.h` 等宿主/工具侧解析器 |
 
 ---
 

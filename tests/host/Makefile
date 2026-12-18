@@ -131,7 +131,7 @@ clean:
 	rm -f initramfs_parser_test initramfs_parser_test.o ../../src/init/initramfs_lookup.o
 	rm -f init_mem_pipeline_test init_mem_pipeline_test.o ../../src/init/pages_alloc.o
 	rm -f ../../src/init/page_allocator_v2.o ../../src/init/occupied_property_table.o
-	rm -f text_cfg_test text_cfg_test.o ../../src/boot_cfg_praser/text_cfg.o text_cfg_test_asan
+	rm -f text_cfg_test text_cfg_test.o ../../src/boot_cfg_parser/text_cfg.o text_cfg_test_asan
 	rm -f abi_layout_test abi_layout_test.o
 	rm -f cpu_mask_util_test cpu_mask_util_test.o
 	rm -f vfs_host_test vfs_host_test.o host_inode_stubs.o ../../src/vfs/object.o ../../src/vfs/inode_hash.o
@@ -196,7 +196,7 @@ init_mem_pipeline_test.o: init_mem_pipeline_test.cpp
 
 IMP_OBJS = init_mem_pipeline_test.o ../../src/init/pages_alloc.o ../../src/init/page_allocator_v2.o \
            ../../src/init/occupied_property_table.o ../../src/utils/os_utils_portable_min.o \
-           ../../host_tools/json_configs_prase.o
+           ../../host_tools/json_configs_parse.o
 init_mem_pipeline_test: $(IMP_OBJS)
 	$(CXX) -o $@ $(IMP_OBJS) $(LDFLAGS) $(IMP_LDFLAGS)
 
@@ -251,20 +251,20 @@ run_pcie_type0_bars: pcie_type0_bars_test
 
 # ────────────────────────────────────────────────────────────────
 # text_cfg_test — 纯文本键值配置解析（宿主验收）
-#   被测：../../src/boot_cfg_praser/text_cfg.cpp —— 与 init.elf / kernel.elf 同一份源。
+#   被测：../../src/boot_cfg_parser/text_cfg.cpp —— 与 init.elf / kernel.elf 同一份源。
 #   语法：Docs/text_config_syntax_draft.md
 #   run_text_cfg        : 常规验收
 #   run_text_cfg_asan   : ASan+UBSan 版（随机变异输入查越界）
 # ────────────────────────────────────────────────────────────────
 TCF_FLAGS = $(CXXFLAGS) -std=c++23 -O1
-../../src/boot_cfg_praser/text_cfg.o: ../../src/boot_cfg_praser/text_cfg.cpp ../../src/include/util/text_cfg.h
+../../src/boot_cfg_parser/text_cfg.o: ../../src/boot_cfg_parser/text_cfg.cpp ../../src/include/util/text_cfg.h
 	$(CXX) $(TCF_FLAGS) -c -o $@ $<
 text_cfg_test.o: text_cfg_test.cpp ../../src/include/util/text_cfg.h
 	$(CXX) $(TCF_FLAGS) -c -o $@ $<
-text_cfg_test: text_cfg_test.o ../../src/boot_cfg_praser/text_cfg.o
+text_cfg_test: text_cfg_test.o ../../src/boot_cfg_parser/text_cfg.o
 	$(CXX) -o $@ $^ $(LDFLAGS)
 
-text_cfg_test_asan: text_cfg_test.cpp ../../src/boot_cfg_praser/text_cfg.cpp
+text_cfg_test_asan: text_cfg_test.cpp ../../src/boot_cfg_parser/text_cfg.cpp
 	$(CXX) $(TCF_FLAGS) -g -fsanitize=address,undefined \
 	       -fno-sanitize-recover=all -o $@ $^ $(LDFLAGS)
 

@@ -31,7 +31,7 @@
 #include "shell/kshell_v2.h"
 #include "log/exec_log_slice.h"
 #include "util/OS_utils.h"            // strlen_in_kernel / strncmp_in_kernel
-#include "boot_blob_praser.hpp"       // blob_praser::status_name
+#include "boot_blob_parser.hpp"       // blob_parser::status_name
 #include "log/vprintkv2.h"            // klog::vprintkv2（关机横幅组行）
 #include "arch/x86_64/core_hardwares/shutdown_x86.h"
 #ifdef KERNEL_MODE
@@ -82,7 +82,7 @@ void print_status(exec_log_slice& out)
     out.print(klog::level::INFO,
               "log status: target=%s blob=%s guard=init:%s,panic:%s\n",
               s.cfg.target == cfg_key::ok ? s.cfg.target_text : "-",
-              blob_praser::status_name(s.cfg.blob_status),
+              blob_parser::status_name(s.cfg.blob_status),
               cfg_key_name(s.cfg.init), cfg_key_name(s.cfg.panic));
 
     if (s.letter != 0) {

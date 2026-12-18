@@ -148,7 +148,7 @@ extern "C" {
 typedef uint64_t size_t;
 #ifdef __cplusplus
 /* 与 glibc string.h 的 `__THROW` 声明对齐：去掉 -fno-builtin 后两个声明会同时
- * 可见，异常说明符不一致会报错（宿主工具 json_praser 会碰到）。 */
+ * 可见，异常说明符不一致会报错（宿主工具 json_parser 会碰到）。 */
 void* memmove(void* dest, const void* src, size_t n) noexcept;
 #else
 void* memmove(void* dest, const void* src, size_t n);

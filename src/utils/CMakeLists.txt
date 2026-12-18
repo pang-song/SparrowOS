@@ -4,7 +4,7 @@
 # （init.elf / panic.elf / kernel.elf 共用的平台中立源码集合）。
 # 源文件已按语义归属分散到各自帐篷（x86_arch / log / debug / memory /
 # utils），这里只做跨世界编组，不再代表目录归属。
-# boot_cfg_view_module 的 CMake 定义已随源码落在 src/boot_cfg_praser/。
+# boot_cfg_view_module 的 CMake 定义已随源码落在 src/boot_cfg_parser/。
 # =====================================================
 
 set(boot_util_SOURCE

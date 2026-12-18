@@ -5,7 +5,7 @@
 // boot_cfg — 启动期 override 配置的**类型词汇表 + 视图入口**
 //
 // 线格式（64B 头 / 偏移表 / 两个 FNV-1a 64）见 abi/boot_cfg_blob.h；
-// 只读解析器见 boot_blob_praser.hpp；取值助手见 boot/boot_cfg_view.h。
+// 只读解析器见 boot_blob_parser.hpp；取值助手见 boot/boot_cfg_view.h。
 //
 // 去中心化现状（2026-12-11，Docs/boot_cfg_decentralize_draft.md）：
 //   · 已拆除集中式 boot_cfg_t / BOOT_CFG_SCHEMA / apply_entry / report。
@@ -56,11 +56,11 @@ constexpr uint32_t BOOT_CFG_TEXT_STR_MAX = 36;
 constexpr uint32_t BOOT_CFG_PATH_STR_MAX = 96;
 
 // ── 去中心化只读视图（kernel 侧）─────────────────────────────────
-// 已校验的 blob_praser 实例在 boot_cfg_load() 内构造并发布；未提供 / 损坏 /
+// 已校验的 blob_parser 实例在 boot_cfg_load() 内构造并发布；未提供 / 损坏 /
 // 越界时返回 nullptr（消费点各自回编译期默认）。构造后只读，多核并发安全。
 // 消费点用 boot/boot_cfg_view.h 的 knob_bool / knob_int / knob_token / knob_text。
-class blob_praser;
-const blob_praser* boot_cfg_view();
+class blob_parser;
+const blob_parser* boot_cfg_view();
 
 // kernel 侧加载入口：bbs boot_cfg_pa/size → PHYACC_VA → 构造并发布视图。
 // 调用点：exec_env_prepare 内、init_panic_early_support() 之后。

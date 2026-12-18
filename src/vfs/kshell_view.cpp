@@ -70,7 +70,7 @@ int ensure_std_file(vfs_view_t* view, const char* path, uint32_t flags)
 uint64_t read_knob(const char* key, uint64_t def, int lo, int hi,
                    bool* used_knob = nullptr)
 {
-    const blob_praser* cfg = boot_cfg_view();
+    const blob_parser* cfg = boot_cfg_view();
     int v = 0;
     if (knob_int(cfg, key, lo, hi, &v)) {
         if (used_knob != nullptr) *used_knob = true;

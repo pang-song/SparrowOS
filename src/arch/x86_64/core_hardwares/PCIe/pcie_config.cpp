@@ -21,7 +21,7 @@
  *   · 不做缓存：MCFG 节点只在启动期构建，运行期只读。
  */
 #include "arch/x86_64/PCIe/pcie_config.h"
-#include "arch/x86_64/PCIe/prased.h"
+#include "arch/x86_64/PCIe/parsed.h"
 
 namespace pcie_cfg {
 namespace {

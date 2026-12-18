@@ -254,7 +254,7 @@ kernel/
 │   ├── log/                       printk / formatter / 环形日志缓冲
 │   ├── console/                   textConsole / shell_screen / 字体（assets 含 unifont blob）
 │   ├── debug/                     kptrace / fullmemdump / debug_cap
-│   ├── boot_cfg_praser/           boot.cfg 共享解析核心
+│   ├── boot_cfg_parser/           boot.cfg 共享解析核心
 │   ├── utils/                     纯叶子通用工具（lock/bitmap/crc32/uuid/…）
 │   ├── include/                   全局头文件根
 │   ├── kmods/                     模块框架
@@ -262,7 +262,7 @@ kernel/
 │   └── virtualzition_about/       虚拟化相关
 ├── tests/host/                    宿主单测（宿主编译，不受内核工具链约束）
 ├── userland/{0.0,0.1}/            freestanding 用户程序与运行时
-├── host_tools/                   构建链必需宿主工具：boot_cfg_blob_builder / initramfs_builder / ksym / src_loc / json_praser
+├── host_tools/                   构建链必需宿主工具：boot_cfg_blob_builder / initramfs_builder / ksym / src_loc / json_parser
 ├── dev_tools/                    开发/验证/取证工具（不参与构建）：spdb / postmortem / tcg-trace helper / …
 ├── Docs/                          架构、纪律、草案、考古与取证文档
 ├── vm_resources/                  [gitignored] OVMF / A.qcow2 / machine.cfg

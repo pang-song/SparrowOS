@@ -148,7 +148,7 @@ struct panic_bbs_t{//这是一个由init.elf分配并准备，填写绝大部分
     // 这里只交接「在哪 + 多长」：
     //   · boot_cfg_pa   = 解包区物理基址；0 = 未提供（缺失/非法/分配失败）
     //   · boot_cfg_size = 实际字节数（不是页大小；0 = 未提供）
-    // panic 用与 init/kernel 同一套 blob_praser + boot_cfg_core 解析，不再接收
+    // panic 用与 init/kernel 同一套 blob_parser + boot_cfg_core 解析，不再接收
     // 任何已解析结果（v9 的二进制卷 UUID 已删除）。
     phyaddr_t boot_cfg_pa;
     uint32_t  boot_cfg_size;

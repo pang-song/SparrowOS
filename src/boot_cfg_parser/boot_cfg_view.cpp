@@ -3,8 +3,8 @@
 //
 // 契约见 src/include/boot/boot_cfg_view.h 与 Docs/boot_cfg_decentralize_draft.md。
 // 纪律：
-//   · 零平台依赖：只用 blob_praser 的只读查询 + 函数参数，无堆 / 异常 / 输出；
-//   · 只读：吃 const blob_praser*，不改 blob、无全局状态；
+//   · 零平台依赖：只用 blob_parser 的只读查询 + 函数参数，无堆 / 异常 / 输出；
+//   · 只读：吃 const blob_parser*，不改 blob、无全局状态；
 //   · 失败一律返回 false 且不写 *out —— 默认值永远由消费点自己兜。
 // ════════════════════════════════════════════════════════════════
 #include "boot/boot_cfg_view.h"
@@ -18,7 +18,7 @@ char ascii_up(char c)
 
 }  // namespace
 
-bool knob_bool(const blob_praser* cfg, const char* key, bool* out)
+bool knob_bool(const blob_parser* cfg, const char* key, bool* out)
 {
     if (cfg == nullptr || key == nullptr || out == nullptr) return false;
 
@@ -31,19 +31,19 @@ bool knob_bool(const blob_praser* cfg, const char* key, bool* out)
     return false;
 }
 
-bool knob_int(const blob_praser* cfg, const char* key, int lo, int hi, int* out)
+bool knob_int(const blob_parser* cfg, const char* key, int lo, int hi, int* out)
 {
     if (cfg == nullptr || key == nullptr || out == nullptr) return false;
     if (lo > hi) return false;
 
     int x = 0;
-    if (!blob_praser::get_int(*cfg, key, &x)) return false;
+    if (!blob_parser::get_int(*cfg, key, &x)) return false;
     if (x < lo || x > hi) return false;   // 越界 = 非法，保持消费点默认
     *out = x;
     return true;
 }
 
-bool knob_token(const blob_praser* cfg, const char* key,
+bool knob_token(const blob_parser* cfg, const char* key,
                 const char* const* allowed, uint32_t n, uint32_t* out)
 {
     if (cfg == nullptr || key == nullptr || allowed == nullptr ||
@@ -70,7 +70,7 @@ bool knob_token(const blob_praser* cfg, const char* key,
     return false;
 }
 
-bool knob_text(const blob_praser* cfg, const char* key, char* dst, uint32_t cap)
+bool knob_text(const blob_parser* cfg, const char* key, char* dst, uint32_t cap)
 {
     if (cfg == nullptr || key == nullptr || dst == nullptr || cap == 0)
         return false;

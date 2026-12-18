@@ -15,7 +15,7 @@ include(cmake/interface-flags.cmake) # INTERFACE 库：可复用编译选项分�
 include_directories("${CMAKE_SOURCE_DIR}/src/include")
 
 # 构建链必需宿主工具（boot_cfg_blob_builder / initramfs_builder / ksym /
-# src_loc / json_praser）统一由 host_tools/CMakeLists.txt 管辖。
+# src_loc / json_parser）统一由 host_tools/CMakeLists.txt 管辖。
 add_subdirectory(host_tools)
 # 添加gnu-efi作为外部项目
 include(ExternalProject)
@@ -95,10 +95,10 @@ add_subdirectory(src/scheduler)
 add_subdirectory(src/ummu)
 add_subdirectory(src/user)          # User_module: int 227 dispatcher + mmap/munmap/exit
 add_subdirectory(src/vfs)           # Vfs_module：VFS core + tmpfs 后端
-# 三端共用模块：boot_cfg_view_module（boot_cfg_praser）与 boot_util_module
+# 三端共用模块：boot_cfg_view_module（boot_cfg_parser）与 boot_util_module
 # （utils，跨世界叶子编组）。必须早于 kernel.elf，后者直接引用
 # $<TARGET_OBJECTS:boot_cfg_view_module>。
-add_subdirectory(src/boot_cfg_praser)
+add_subdirectory(src/boot_cfg_parser)
 add_subdirectory(src/utils)
 
 # 内核可执行文件

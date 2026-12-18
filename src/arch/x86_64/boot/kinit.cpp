@@ -29,7 +29,7 @@
 #include "init/init_fatal.h"     // boot 阶段收尸（区别于 Panic）
 #include "abi/src_loc.h"         // SRC_LOC()
 #include "arch/x86_64/intel_processor_trace.h"  // PT 黑匣子 bring-up
-#include "arch/x86_64/PCIe/prased.h"
+#include "arch/x86_64/PCIe/parsed.h"
 #include "Scheduler/task_pool.h"
 #include "kernel_boot_functions.h"
 #include "ktime.h"   // tsc_fs_per_cycle / fs_per_ns（AP 唤醒时延观测：TSC→ns 换算）

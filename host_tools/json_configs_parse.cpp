@@ -1,4 +1,4 @@
-#include "uutils/json_prasers.h"
+#include "uutils/json_parsers.h"
 #include <nlohmann/json.hpp>
 #include <cstdint>
 #include <cstring>
@@ -97,10 +97,10 @@ static PHY_MEM_TYPE parse_memory_type(const std::string& type_str) {
  * std::ifstream file("/path/to/memory_map.json");
  * file >> json_data;
  * uint64_t count;
- * phymem_segment* segments = prase_json_memory_map(json_data, count);
+ * phymem_segment* segments = parse_json_memory_map(json_data, count);
  * @endcode
  */
-phymem_segment* prase_json_memory_map(nlohmann::json& json_memory_map, uint64_t& entry_count) {
+phymem_segment* parse_json_memory_map(nlohmann::json& json_memory_map, uint64_t& entry_count) {
     // 验证 JSON 结构
     if (!json_memory_map.contains("phymem") || !json_memory_map["phymem"].is_array()) {
         return nullptr;
@@ -200,5 +200,5 @@ phymem_segment* load_and_parse_memory_map(const char* file_path, uint64_t& entry
     file.close();
     
     // 调用内部解析函数
-    return prase_json_memory_map(json_data, entry_count);
+    return parse_json_memory_map(json_data, entry_count);
 }

@@ -15,7 +15,7 @@
  * ════════════════════════════════════════════════════════════════════════ */
 
 #include "audit.hpp"
-#include "boot_blob_praser.hpp"
+#include "boot_blob_parser.hpp"
 #include "abi/boot_cfg_blob.h"
 
 namespace {
@@ -70,10 +70,10 @@ void load_device_path()
     if (hp->file_bytes != want) cfg_fail("cfg_size", nullptr, static_cast<long>(hp->file_bytes));
 
     int rc = 0;
-    blob_praser pr(hp, &rc);
-    if (rc != static_cast<int>(blob_praser::prase_status::ok)) {
+    blob_parser pr(hp, &rc);
+    if (rc != static_cast<int>(blob_parser::parse_status::ok)) {
         audit_fprintf(2, "[audit-app] CFG_FAIL cfg_parse rc=%d status=%s\n",
-                      rc, blob_praser::status_name(rc));
+                      rc, blob_parser::status_name(rc));
         user_exit(2);
     }
 

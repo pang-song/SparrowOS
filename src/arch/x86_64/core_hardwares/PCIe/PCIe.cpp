@@ -1,4 +1,4 @@
-#include "arch/x86_64/PCIe/prased.h"
+#include "arch/x86_64/PCIe/parsed.h"
 #include "log/printk.h"
 #include "log/vprintkv2.h"
 
@@ -188,7 +188,7 @@ void pcie_an_ecam_print(vaddr_t vbase, uint32_t depth){//vbase为直接的底
     }
 }
 
-void pcie_text_praser(ecam_node_t*node)
+void pcie_text_parser(ecam_node_t*node)
 {
     if(node==nullptr)return;
     if(node->bus_count==0)return;
@@ -278,7 +278,7 @@ void pcie_bus_scan(ecam_node_t* node, uint8_t bus_num, uint32_t depth)
         }
     }
 }
-void pcie_text_praser()
+void pcie_text_parser()
 {
     if(global_container == nullptr) {
         pr_err("[PCIe] global_container is null\n");
@@ -296,8 +296,8 @@ void pcie_text_praser()
                 (uint32_t)node.start_bus_num,
                 (uint32_t)(node.start_bus_num + node.bus_count - 1));
         
-        // 调用有参版本的pcie_text_praser处理每个节点
-        pcie_text_praser(&node);
+        // 调用有参版本的pcie_text_parser处理每个节点
+        pcie_text_parser(&node);
     }
     
     pr_info("[PCIe] PCIe enumeration completed\n");

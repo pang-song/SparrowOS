@@ -40,7 +40,7 @@
 #include "init/occupied_property_table.h"
 #include "init/init_linker_symbols.h"
 #include "init/util/printk.h"          // 宿主桩必须与真实签名一致
-#include "uutils/json_prasers.h"
+#include "uutils/json_parsers.h"
 #include "util/OS_utils.h"
 
 #include <cstdio>

@@ -6,7 +6,7 @@
 ## 形态与约束
 
 - 复用 master 0.1 runtime 轮子：`user_printf.h`（`uprintf`/`ueprintf` → fd1 串口
-  输出）、`user_string.h`、TLS/errno、`boot_blob_praser` 自有副本；**不造
+  输出）、`user_string.h`、TLS/errno、`boot_blob_parser` 自有副本；**不造
   audit-rt、不链 libc/libc++/STL**。
 - 自有容器/堆/XXH64：`include/audit_lib.h` + `src/audit_lib.cpp`（匿名 mmap
   堆、`a_vector`/`a_string`/`a_hash_set`/`a_sort`、标准 XXH64、输出薄层）。

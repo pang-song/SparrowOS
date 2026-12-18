@@ -56,7 +56,7 @@
 #include "user_futex.h"
 #include "mmap_mt_test.h"
 
-#include "boot_blob_praser.hpp"
+#include "boot_blob_parser.hpp"
 #include "abi/boot_cfg_blob.h"
 
 namespace {
@@ -147,7 +147,7 @@ static volatile u64 g_common;
     o.str("MMAP_COW_MT_FAIL cfg_parse rc=");
     o.sdec(rc);
     o.str(" status=");
-    o.str(blob_praser::status_name(rc));
+    o.str(blob_parser::status_name(rc));
     o.end();
     user_exit_group(5);
 }
@@ -205,7 +205,7 @@ static volatile u64 g_common;
     user_exit_group(5);
 }
 
-/* ── 配置解析（复用 userland/0.1 自有副本 blob_praser，与 mmap_mt 同源） ── */
+/* ── 配置解析（复用 userland/0.1 自有副本 blob_parser，与 mmap_mt 同源） ── */
 enum cfg_rc_t { CFG_OK = 0, CFG_MISSING = 1, CFG_BAD = 2 };
 
 static cfg_rc_t parse_u64_dec(const char* s, uint32_t n, u64* out)
@@ -242,7 +242,7 @@ static cfg_rc_t parse_u64_hex(const char* s, uint32_t n, u64* out)
     return CFG_OK;
 }
 
-static cfg_rc_t get_cfg_u64(const blob_praser& pr, const char* key, bool hex,
+static cfg_rc_t get_cfg_u64(const blob_parser& pr, const char* key, bool hex,
                             u64* out)
 {
     const char* v = nullptr;
@@ -251,7 +251,7 @@ static cfg_rc_t get_cfg_u64(const blob_praser& pr, const char* key, bool hex,
     return hex ? parse_u64_hex(v, vl, out) : parse_u64_dec(v, vl, out);
 }
 
-static void need_cfg_u64(const blob_praser& pr, const char* key, bool hex,
+static void need_cfg_u64(const blob_parser& pr, const char* key, bool hex,
                          u64* out)
 {
     const cfg_rc_t rc = get_cfg_u64(pr, key, hex, out);
@@ -293,8 +293,8 @@ static void load_config()
     if (hp->file_bytes != want) fail_cfg("cfg_size", nullptr, (long)hp->file_bytes);
 
     int rc = 0;
-    blob_praser pr(hp, &rc);
-    if (rc != static_cast<int>(blob_praser::prase_status::ok)) fail_parse(rc);
+    blob_parser pr(hp, &rc);
+    if (rc != static_cast<int>(blob_parser::parse_status::ok)) fail_parse(rc);
 
     need_cfg_u64(pr, "test.mmap_cow_mt.rounds", false, &g_cfg.rounds);
     need_cfg_u64(pr, "test.mmap_cow_mt.seed", false, &g_cfg.seed);
