@@ -1,7 +1,7 @@
 // ════════════════════════════════════════════════════════════════
 // printk.cpp — kernel.elf runtime 日志面层（ring-only，显式 level arg0）
 //
-// 参照 init_printk（src/utils/init_printk.cpp）：同一 formatter（klog::vprintkv2）、
+// 参照 init_printk（src/log/init_printk.cpp）：同一 formatter（klog::vprintkv2）、
 // 同一条继承环（kernel_ring() → g_ring）。差别只在：
 //   · level 作为 arg0 显式传入（写进环记录头的 level 字段）；
 //   · 后端【只向 g_ring 落账】——无 UART / GOP 广播（那是 boot 面层 init_printk 的事）；

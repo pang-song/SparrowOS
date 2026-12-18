@@ -167,17 +167,17 @@ add_executable(kernel.elf
     src/arch/x86_64/boot/asset_view.cpp
     src/arch/x86_64/boot/platform_facts.cpp
     src/KImage_Introspection.cpp
-    src/utils/kcirclebufflogMgr_v2.cpp
-    src/utils/init_printk.cpp
-    src/utils/printk.cpp
+    src/log/kcirclebufflogMgr_v2.cpp
+    src/log/init_printk.cpp
+    src/log/printk.cpp
     src/utils/boot_cfg.cpp
     $<TARGET_OBJECTS:boot_cfg_view_module>
     src/init/initramfs_lookup.cpp
     src/init/init_fatal.cpp
-    src/utils/vprintkv2.cpp
+    src/log/vprintkv2.cpp
     src/utils/fullmemdump.cpp     # 三世界共用执行体：kernel.elf 侧由 rfs_trimmed dump 调用
-    src/utils/debug_tmp_ring_buff.cpp
-    src/utils/exec_log_slice.cpp
+    src/log/debug_tmp_ring_buff.cpp
+    src/log/exec_log_slice.cpp
     src/kshell_v2/kshell_v2.cpp
     src/kshell_v2/kshell_env_commands.cpp
     src/vfs/kshell_cwd.cpp

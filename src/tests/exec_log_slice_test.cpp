@@ -10,7 +10,7 @@
 // 角色说明：exec_log_slice 的 ctor/dtor/reset 为 private，仅 friend 可见；
 //   故本测试以同名类 kshell_v2_session 扮演【所有者】。读侧走【公开】遍历接口。
 //
-// 依赖：../utils/exec_log_slice.o + ../utils/vprintkv2.o；本 TU 提供 now_ts_us()。
+// 依赖：../log/exec_log_slice.o + ../log/vprintkv2.o；本 TU 提供 now_ts_us()。
 // ════════════════════════════════════════════════════════════════
 #include "log/exec_log_slice.h"
 

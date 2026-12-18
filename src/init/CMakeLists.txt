@@ -71,7 +71,7 @@ add_executable(init.elf
     # spinlock_cpp_t + spinlock_interrupt_about_guard（lock.cpp）。init.elf 此前
     # 不用任何自旋锁，故本 TU 是新增依赖；与 kernel.elf 共用同一份实现。
     ${CMAKE_SOURCE_DIR}/src/utils/lock.cpp
-    ${CMAKE_SOURCE_DIR}/src/utils/kcirclebufflogMgr_v2.cpp
+    ${CMAKE_SOURCE_DIR}/src/log/kcirclebufflogMgr_v2.cpp
 
     # rowhammer 验收
     ${CMAKE_CURRENT_SOURCE_DIR}/rowhammer/rh_config.cpp

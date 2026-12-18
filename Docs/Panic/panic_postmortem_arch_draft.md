@@ -56,7 +56,7 @@ panic.elf（同一次开机，不重启）
 | 转储执行体 | `src/utils/fullmemdump.cpp`（init 启动期 / panic / 以后 kernel 按需） |
 | NVMe 驱动与 PRP | `src/init/core_hardwares/nvme_*.cpp` |
 | RavenFS 核心 | `src/init/ravenfs/rfs_*.cpp` |
-| 格式化 | `src/utils/vprintkv2.cpp`（零依赖，三世界唯一 formatter） |
+| 格式化 | `src/log/vprintkv2.cpp`（零依赖，三世界唯一 formatter） |
 | 文本前端 | `src/utils/shell_screen.cpp` + `primitive_gop.cpp` |
 
 **为什么必须"同一次开机"**：一旦重启，DRAM 会被固件重新训练、页表被重写、PT 环被覆盖，

@@ -14,8 +14,8 @@
 //
 // 链接桩（本 TU 提供）：now_ts_us / strcmp_in_kernel / strlen_in_kernel /
 //   register_{mem,intr,x86}_kshell_v2_commands（空实现，不链真实命令文件）。
-// 链接件：../kshell_v2/kshell_v2.o ../utils/exec_log_slice.o
-//         ../utils/kcirclebufflogMgr_v2.o ../utils/vprintkv2.o ../os_error_definitions.o
+// 链接件：../kshell_v2/kshell_v2.o ../log/exec_log_slice.o
+//         ../log/kcirclebufflogMgr_v2.o ../log/vprintkv2.o ../os_error_definitions.o
 // ════════════════════════════════════════════════════════════════
 #include "shell/kshell_v2.h"
 #include "log/exec_log_slice.h"

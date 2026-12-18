@@ -26,7 +26,7 @@
 
 namespace wraith {
 
-// 面包屑总开关（定义在 src/utils/debug_tmp_ring_buff.cpp，默认 1）。
+// 面包屑总开关（定义在 src/log/debug_tmp_ring_buff.cpp，默认 1）。
 // 置 0 ⇒ 只保留「命中即 panic」的断言，消除面包屑的环锁/带宽观测效应。
 extern uint32_t probe_verbose;
 

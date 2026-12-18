@@ -18,7 +18,7 @@ set(boot_util_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/crc32.cpp             # CRC32：RavenFS SB/fr + GPT
     ${CMAKE_CURRENT_SOURCE_DIR}/fullmemdump.cpp       # 全量物理 RAM → vmcore
     ${CMAKE_CURRENT_SOURCE_DIR}/vm_interval_pages.cpp # vm_interval::to_pages_info
-    ${CMAKE_CURRENT_SOURCE_DIR}/vprintkv2.cpp         # 三世界共用 formatter（零依赖）
+    ${CMAKE_SOURCE_DIR}/src/log/vprintkv2.cpp         # 三世界共用 formatter（零依赖）
 )
 
 add_library(boot_util_module OBJECT ${boot_util_SOURCE})

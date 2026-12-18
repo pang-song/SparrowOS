@@ -12,6 +12,9 @@ LDFLAGS = -lpthread
 ../utils/%.o: ../utils/%.cpp
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
+../log/%.o: ../log/%.cpp
+	$(CXX) $(CXXFLAGS) -c -o $@ $<
+
 ../kshell_v2/%.o: ../kshell_v2/%.cpp
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
@@ -50,7 +53,7 @@ BCB_ctor_stress: $(BCB_CTOR_OBJS)
 # printk_ring_test — printk 宿主验收（file sink + mmap 环，freestanding 风味）
 printk_ring_test.o: printk_ring_test.cpp
 	$(CXX) $(CXXFLAGS) -O0 -c -o $@ $<
-PRINTK_OBJS = printk_ring_test.o ../utils/printk.o ../utils/vprintkv2.o ../utils/lock.o
+PRINTK_OBJS = printk_ring_test.o ../log/printk.o ../log/vprintkv2.o ../utils/lock.o
 printk_ring_test: $(PRINTK_OBJS)
 	$(CXX) -o $@ $(PRINTK_OBJS) $(LDFLAGS)
 
@@ -58,22 +61,22 @@ printk_ring_test: $(PRINTK_OBJS)
 # 只依赖 freestanding 核心，无需 lock.o
 vprintkv2_test.o: vprintkv2_test.cpp
 	$(CXX) $(CXXFLAGS) -O0 -c -o $@ $<
-VK2_OBJS = vprintkv2_test.o ../utils/vprintkv2.o
+VK2_OBJS = vprintkv2_test.o ../log/vprintkv2.o
 vprintkv2_test: $(VK2_OBJS)
 	$(CXX) -o $@ $(VK2_OBJS) $(LDFLAGS)
 
 # exec_log_slice_test — kshell_v2 业务日志切片发烟测试（链表 + vprintkv2）
-# ../utils/exec_log_slice.o 走上面的 ../utils/%.o 模式规则（CXXFLAGS）
+# ../log/exec_log_slice.o 走上面的 ../utils/%.o 模式规则（CXXFLAGS）
 exec_log_slice_test.o: exec_log_slice_test.cpp
 	$(CXX) $(CXXFLAGS) -O0 -c -o $@ $<
-ELS_OBJS = exec_log_slice_test.o ../utils/exec_log_slice.o ../utils/vprintkv2.o
+ELS_OBJS = exec_log_slice_test.o ../log/exec_log_slice.o ../log/vprintkv2.o
 exec_log_slice_test: $(ELS_OBJS)
 	$(CXX) -o $@ $(ELS_OBJS) $(LDFLAGS)
 
 # ring_v2_test — DmesgRingBuffer_v2 宿主验收（共用资产）
 ring_v2_test.o: ring_v2_test.cpp
 	$(CXX) $(CXXFLAGS) -O0 -c -o $@ $<
-RINGV2_OBJS = ring_v2_test.o ../utils/kcirclebufflogMgr_v2.o ../utils/lock.o
+RINGV2_OBJS = ring_v2_test.o ../log/kcirclebufflogMgr_v2.o ../utils/lock.o
 ring_v2_test: $(RINGV2_OBJS)
 	$(CXX) -o $@ $(RINGV2_OBJS) $(LDFLAGS)
 
@@ -82,8 +85,8 @@ ring_v2_test: $(RINGV2_OBJS)
 # 命令表登记桩 / now_ts_us / strcmp/strlen_in_kernel 由测试 TU 自提供（不链真实命令文件）
 kshell_v2_framework_test.o: kshell_v2_framework_test.cpp
 	$(CXX) $(CXXFLAGS) -O0 -c -o $@ $<
-KSV2W_OBJS = kshell_v2_framework_test.o ../kshell_v2/kshell_v2.o ../utils/exec_log_slice.o \
-             ../utils/kcirclebufflogMgr_v2.o ../utils/vprintkv2.o ../os_error_definitions.o \
+KSV2W_OBJS = kshell_v2_framework_test.o ../kshell_v2/kshell_v2.o ../log/exec_log_slice.o \
+             ../log/kcirclebufflogMgr_v2.o ../log/vprintkv2.o ../os_error_definitions.o \
              ../utils/lock.o
 kshell_v2_framework_test: $(KSV2W_OBJS)
 	$(CXX) -o $@ $(KSV2W_OBJS) $(LDFLAGS)
@@ -93,14 +96,14 @@ kshell_v2_framework_test: $(KSV2W_OBJS)
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 init_printk_test.o: init_printk_test.cpp
 	$(CXX) $(CXXFLAGS) -O0 -c -o $@ $<
-IPK_OBJS = init_printk_test.o ../init/util/printk.o ../utils/kcirclebufflogMgr_v2.o ../utils/vprintkv2.o ../utils/lock.o
+IPK_OBJS = init_printk_test.o ../init/util/printk.o ../log/kcirclebufflogMgr_v2.o ../log/vprintkv2.o ../utils/lock.o
 init_printk_test: $(IPK_OBJS)
 	$(CXX) -o $@ $(IPK_OBJS) $(LDFLAGS)
 
 # ring_bind_test — 复现 init.elf 真实路径 init_ring_bind + init_printk
 ring_bind_test.o: ring_bind_test.cpp
 	$(CXX) $(CXXFLAGS) -O0 -c -o $@ $<
-RBT_OBJS = ring_bind_test.o ../init/util/ring_log.o ../init/util/printk.o ../utils/kcirclebufflogMgr_v2.o ../utils/vprintkv2.o ../utils/lock.o
+RBT_OBJS = ring_bind_test.o ../init/util/ring_log.o ../init/util/printk.o ../log/kcirclebufflogMgr_v2.o ../log/vprintkv2.o ../utils/lock.o
 ring_bind_test: $(RBT_OBJS)
 	$(CXX) -o $@ $(RBT_OBJS) $(LDFLAGS)
 
@@ -112,10 +115,10 @@ clean:
 	rm -f ../os_error_definitions.o ../utils/lock.o ../utils/bitmap.o
 	rm -f ../utils/util.o ../utils/os_utils_portable_min.o
 	rm -f panic_stub.o
-	rm -f printk_ring_test printk_ring_test.o ../utils/printk.o
-	rm -f vprintkv2_test vprintkv2_test.o vprintkv2_test.out.txt ../utils/vprintkv2.o
-	rm -f exec_log_slice_test exec_log_slice_test.o ../utils/exec_log_slice.o
-	rm -f ring_v2_test ring_v2_test.o ring_v2_test.out.txt ../utils/kcirclebufflogMgr_v2.o
+	rm -f printk_ring_test printk_ring_test.o ../log/printk.o
+	rm -f vprintkv2_test vprintkv2_test.o vprintkv2_test.out.txt ../log/vprintkv2.o
+	rm -f exec_log_slice_test exec_log_slice_test.o ../log/exec_log_slice.o
+	rm -f ring_v2_test ring_v2_test.o ring_v2_test.out.txt ../log/kcirclebufflogMgr_v2.o
 	rm -f kshell_v2_framework_test kshell_v2_framework_test.o ../kshell_v2/kshell_v2.o
 	rm -f init_printk_test init_printk_test.o init_printk_test.out.txt init_printk_ring.bin ../init/util/printk.o
 	rm -f ring_bind_test ring_bind_test.o ../init/util/ring_log.o
