@@ -13,8 +13,8 @@
 依赖：GCC（g++，C++17）、系统 nlohmann-json 头文件、python3（仅测试）。
 
 ```sh
-cd host_tools/initramfs_builder
-make            # 生成 ./initramfs-builder-v2
+cmake --build build/kernel --target initramfs-builder-v2
+# 产物：build/kernel/host_tools/initramfs_builder/initramfs-builder-v2
 ```
 
 ## 使用
@@ -35,9 +35,8 @@ make            # 生成 ./initramfs-builder-v2
 ## 测试
 
 ```sh
-make test
-# 等价于：
-python3 tests/test_builder_v2.py ./initramfs-builder-v2
+python3 host_tools/initramfs_builder/tests/test_builder_v2.py \
+    build/kernel/host_tools/initramfs_builder/initramfs-builder-v2
 ```
 
 测试内嵌一个独立 Python 解析器，按草案校验 header、FNV-1a 64 checksum、

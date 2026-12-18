@@ -14,10 +14,9 @@ include(cmake/interface-flags.cmake) # INTERFACE 库：可复用编译选项分�
 # 全局头文件路径（根 cmake 所有目标共享）
 include_directories("${CMAKE_SOURCE_DIR}/src/include")
 
-# /boot.cfg blob builder（独立宿主程序）
-# initramfs 打包器在 host_tools/initramfs_builder（由 scripts/build_image.sh
-# 在树锁内 `make -C` 构建）；旧 v0 builder 已随 B6 退役。
-add_subdirectory(host_tools/boot_cfg_blob_builder)
+# 构建链必需宿主工具（boot_cfg_blob_builder / initramfs_builder / ksym /
+# src_loc / json_praser）统一由 host_tools/CMakeLists.txt 管辖。
+add_subdirectory(host_tools)
 # 添加gnu-efi作为外部项目
 include(ExternalProject)
 ExternalProject_Add(
@@ -67,36 +66,6 @@ add_custom_target(ksym_kernel
 #   · var/ 物化、blob 生成、镜像打包、三大件发布 → scripts/build_image.sh
 #   · CMake 只保留可执行目标与 ksym_kernel / playos_loader 两个产物型 target。
 
-# =====================================================
-# src_loc — 源码位置定位码解码表（纯宿主产物，不进映像）
-# =====================================================
-# 遍历 src/，对每个源文件算 hash44(绝对路径)，产出排序的 srcloc.json。
-# 供宿主编译侧 host_tools/src_loc_decode.py 二分还原出错点 path:line。
-# 独立于具体打包流程（迭代开发期手动 make srcloc 即可）。
-add_executable(src_loc_dumper
-    host_tools/src_loc_dumper.cpp
-)
-set_target_properties(src_loc_dumper PROPERTIES
-    CXX_STANDARD 17
-    CXX_STANDARD_REQUIRED ON
-)
-target_compile_definitions(src_loc_dumper PRIVATE
-    PJ_ROOT_PATH="${CMAKE_SOURCE_DIR}"
-)
-add_custom_target(srcloc
-    COMMAND ${CMAKE_BINARY_DIR}/src_loc_dumper
-    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-    DEPENDS ${CMAKE_BINARY_DIR}/src_loc_dumper
-    COMMENT "Generating src_loc decode table (srcloc.json)"
-)
-
-add_library(json_praser 
-    host_tools/json_configs_prase.cpp
-)
-target_include_directories(json_praser PRIVATE
-     "/usr/include"
-)
-
 # 获取gnu-efi构建目录路径
 ExternalProject_Get_Property(gnu-efi SOURCE_DIR)
 set(GNU_EFI_SOURCE_DIR ${SOURCE_DIR})
@@ -131,23 +100,6 @@ add_subdirectory(src/vfs)           # Vfs_module：VFS core + tmpfs_test 夹具
 # $<TARGET_OBJECTS:boot_cfg_view_module>。
 add_subdirectory(src/boot_cfg_praser)
 add_subdirectory(src/utils)
-
-# ksym 符号表生产者（宿主工具，格式见 src/include/abi/ksym_file.h）。
-# 只接受显式 --input-file / --output-file，不设默认路径；由 ksym_kernel 目标调用。
-add_executable(ksym_producer
-    host_tools/ksym_producer.cpp
-)
-target_include_directories(ksym_producer PRIVATE
-    ${CMAKE_SOURCE_DIR}/src/include
-)
-
-# ksym 文件解析/自检工具：打印文件头与区间布局，可做地址/名字查询。
-add_executable(ksym_inspect
-    host_tools/ksym_inspect.cpp
-)
-target_include_directories(ksym_inspect PRIVATE
-    ${CMAKE_SOURCE_DIR}/src/include
-)
 
 # 内核可执行文件
 # rfs_kshell_module 先定义（kernel.elf 直接引用其 OBJECT 文件）；同目录下的

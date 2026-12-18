@@ -135,7 +135,7 @@ inode_hash_init(256);
 
 - 源码：`host_tools/initramfs_builder/`（`Makefile`、`initramfs_v2_format.hpp`、
   `builder.cpp`、`main.cpp`、`tests/test_builder_v2.py`、`README.md`）
-- 构建/测试：`make -C host_tools/initramfs_builder && make -C host_tools/initramfs_builder test`
+- 构建/测试：`cmake --build build/kernel --target initramfs-builder-v2 && python3 host_tools/initramfs_builder/tests/test_builder_v2.py build/kernel/host_tools/initramfs_builder/initramfs-builder-v2`
 - 尚未修改 `scripts/build_image.sh` / `configs/` / `src/` / `Docs/` 其他文件。
 
 ---
@@ -336,7 +336,7 @@ dev_tools/kshell-ci/run-script.sh
 ### B1. 新 builder 接线 + 配置权限
 
 1. `scripts/build_image.sh`：
-   - 在树锁内构建新 builder（`make -C host_tools/initramfs_builder` 或加
+   - 在树锁内构建新 builder（`cmake --build build/kernel --target initramfs-builder-v2` 或加
      CMake target，二选一，遵守 §1.6 锁范围与固定产物规则）；
    - 调用新 CLI（与旧 CLI 相同：`--config/--root/--out`，全部绝对路径）；
    - 旧 `host_tools/initramfs_builder` 可留在 CMake 但不再是发布路径，
@@ -578,7 +578,7 @@ dev_tools/kshell-ci/run-script.sh
 # 判据：无 PANIC；##SCRIPT_DONE##；status=OK / failed=0 / unknown=0 / parse_err=0
 
 # 4) 新 builder 自测（改动生产端/配置时）
-make -C host_tools/initramfs_builder test
+python3 host_tools/initramfs_builder/tests/test_builder_v2.py build/kernel/host_tools/initramfs_builder/initramfs-builder-v2
 ```
 
 额外验收点：
