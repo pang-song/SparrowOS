@@ -238,3 +238,23 @@ add_subdirectory(src/init/core_hardwares)   # nvme_boot / block / r8169 / init_g
 add_subdirectory(src/init/ravenfs)          # ravenfs_module（平台中立 FS 核心）
 add_subdirectory(src/init)                  # boot_mm_module + init.elf
 add_subdirectory(src/panic)                 # panic.elf
+
+# =====================================================
+# materials —— CMake 只产字节：打包所需的全部构建材料
+# =====================================================
+# 供 scripts/build_image.sh 一次性并行构建；loader（playos_loader）不在内，
+# 它依赖兄弟仓 ../edk2 且需要单独持有 loader 共享锁。
+#   kernel.elf / init.elf / panic.elf
+#   ksym_kernel（依赖 ksym_producer + kernel.elf → ksym_kernel.ksym）
+#   initramfs-builder-v2 / boot_cfg_blob_builder（构建期宿主工具）
+add_custom_target(materials
+    DEPENDS
+        kernel.elf
+        init.elf
+        panic.elf
+        ksym_kernel
+        initramfs-builder-v2
+        boot_cfg_blob_builder
+    COMMENT "Building kernel materials (images + ksym + host builders)"
+    VERBATIM
+)

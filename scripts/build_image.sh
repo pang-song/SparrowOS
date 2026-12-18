@@ -178,10 +178,10 @@ if [ "$DO_BUILD" = 1 ]; then
               -DCMAKE_BUILD_TYPE=Debug
     fi
 
-    log "build artifacts (build/kernel)"
-    cmake --build "$BUILD_DIR"
-    # 符号表：v2 格式，只收 kernel.elf（旧 ksymbols 目标与 nm 管线已删除）
-    cmake --build "$BUILD_DIR" --target ksym_kernel
+    log "build materials (build/kernel)"
+    # 单目标聚合：kernel.elf / init.elf / panic.elf / ksym_kernel /
+    # initramfs-builder-v2 / boot_cfg_blob_builder 由 Ninja 同一张图并行产出。
+    cmake --build "$BUILD_DIR" --target materials
 
     # loader 来自共享 ../edk2：单独共享锁
     [ -n "$EDK2_DIR" ] || die "找不到 ../edk2（loader 构建需要它）"

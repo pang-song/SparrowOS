@@ -45,11 +45,11 @@ config**。本次进一步收紧：**builder 不再提供任何隐式默认，�
 
 | 层 | 职责 |
 |---|---|
-| CMake | 只产出字节：`kernel.elf` / `init.elf` / `panic.elf` / `ksymbols` / `symbols_dumper` / `initramfs-builder` / `boot_cfg_blob_builder` |
+| CMake | 只产出字节：`kernel.elf` / `init.elf` / `panic.elf` / `ksym_kernel.ksym`（target `ksym_kernel`） / `initramfs-builder-v2` / `boot_cfg_blob_builder`；聚合入口 target `materials`（`playos_loader` 除外，单独共享锁） |
 | `scripts/build_image.sh` | 解析配置 → 合成绝对路径 → 调 blob builder → 调 initramfs builder → 回读校验 → 打印产物路径 |
 
 CMake 中移除：`kernel_resources`、`initramfs`、`boot_cfg_local`、`boot_cfg_blob`
-四个 target。保留宿主工具可执行文件与 `ksymbols` 生成目标。
+四个 target。保留宿主工具可执行文件与 `ksym_kernel` 生成目标；打包所需字节由 `materials` 聚合目标一键并行产出。
 
 > 决定：`kernel_resources` **直接删除**，不保留兼容别名。同批更新所有调用点。
 
@@ -187,7 +187,7 @@ boot_cfg_blob_builder --in <abs input.cfg> --out <abs output.blob>
 实现：
 
 - 树锁：`<repo>/.build.lock`，`flock -n`，**fail-fast**，不等待；
-- 锁范围：`cmake configure` → 编译 → `ksymbols` → blob → 打包 → 三大件发布，
+- 锁范围：`cmake configure` → `cmake --build build/kernel --target materials` → blob → 打包 → 三大件发布，
   整段持有；
 - loader 共享锁：`PlayOSloader.efi` 来自 `../edk2`，它是多个 worktree 共享的
   兄弟目录。构建 `playos_loader` 时额外持 `<edk2>/.sparrow-loader.lock`
@@ -227,11 +227,11 @@ CMake：
 - `CMakeLists.txt`：删 `kernel_resources`、`initramfs`、`boot_cfg_local`、
   `boot_cfg_blob` 及相应 `add_dependencies`；
 - `cmake/ensure_boot_cfg.cmake`：若无其他引用则删除；
-- 保留 host tools 的 `add_executable` 与 `ksymbols`；
+- 保留 host tools 的 `add_executable` 与 `ksym_kernel`；
 - 构建目录固定为 `build/kernel/`，generator 固定 Ninja；`build/kernel` 不存在时由
   `build.sh` 负责
   `cmake -G Ninja -S . -B build/kernel -DCMAKE_CXX_COMPILER=/usr/bin/g++`；
-- `host_tools/ksymbols_dumper.cpp`：`PJ_ROOT_PATH` 从源码根改到
+- `host_tools/src_loc_dumper.cpp`：`PJ_ROOT_PATH` 从源码根改到
   `CMAKE_BINARY_DIR`（读 `build/kernel/kernel.elf` 与 `build/kernel/init.elf`，
   写 `build/kernel/ksymbols.bin`），否则固定构建目录后找不到输入；
 - `.gitignore` 增加 `/.build.lock`（以及 loader 共享锁若落在本仓）。
