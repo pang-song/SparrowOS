@@ -27,7 +27,7 @@ LDFLAGS = -lpthread
 #   每 250k op 交叉核对 free_bytes + btree_validation，影子页表逐页查重叠。
 BCB16_OBJS = BCB_16g_stress.o BCB_16g_stress_stubs.o \
              ../memory/FreePagesAllocator_BCB.o ../memory/FreePagesAllocator_BCB_exact.o \
-             ../utils/BCB_fnd_V5.o \
+             ../memory/BCB_fnd_V5.o \
              ../utils/os_utils_portable_min.o ../os_error_definitions.o
 BCB_16g_stress: CXXFLAGS += -std=c++23
 BCB_16g_stress: $(BCB16_OBJS)
@@ -36,7 +36,7 @@ BCB_16g_stress: $(BCB16_OBJS)
 # BCB_fold_stress — fold_up_from_leaves 专项压测
 #   穷举 N=0..11 的全部叶位图 + N=0..22 结构化 / 随机形状；每个用例用
 #   独立 oracle 重算规范树并逐节点对账，再用 btree_validation 复核账本。
-BCB_FOLD_OBJS = BCB_fold_stress.o ../utils/BCB_fnd_V5.o \
+BCB_FOLD_OBJS = BCB_fold_stress.o ../memory/BCB_fnd_V5.o \
                 ../utils/os_utils_portable_min.o ../os_error_definitions.o
 BCB_fold_stress: CXXFLAGS += -std=c++23
 BCB_fold_stress: $(BCB_FOLD_OBJS)
@@ -48,7 +48,7 @@ BCB_fold_stress: $(BCB_FOLD_OBJS)
 #   free 集合」且 free_bytes / btree_validation 同时成立。
 BCB_CTOR_OBJS = BCB_ctor_stress.o BCB_16g_stress_stubs.o \
                 ../memory/FreePagesAllocator_BCB.o ../memory/FreePagesAllocator_BCB_exact.o \
-                ../utils/BCB_fnd_V5.o ../utils/os_utils_portable_min.o ../os_error_definitions.o
+                ../memory/BCB_fnd_V5.o ../utils/os_utils_portable_min.o ../os_error_definitions.o
 BCB_ctor_stress: CXXFLAGS += -std=c++23
 BCB_ctor_stress: $(BCB_CTOR_OBJS)
 	$(CXX) -o $@ $(BCB_CTOR_OBJS) $(LDFLAGS)
@@ -114,7 +114,7 @@ clean:
 	rm -f BCB_16g_stress BCB_16g_stress.o BCB_16g_stress_stubs.o
 	rm -f BCB_fold_stress BCB_fold_stress.o
 	rm -f gpt_volume_host_test
-	rm -f ../memory/FreePagesAllocator_BCB.o ../memory/FreePagesAllocator_BCB_exact.o ../utils/BCB_fnd_V5.o
+	rm -f ../memory/FreePagesAllocator_BCB.o ../memory/FreePagesAllocator_BCB_exact.o ../memory/BCB_fnd_V5.o
 	rm -f ../os_error_definitions.o ../utils/lock.o ../utils/bitmap.o
 	rm -f ../utils/util.o ../utils/os_utils_portable_min.o
 	rm -f panic_stub.o

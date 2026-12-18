@@ -42,7 +42,7 @@ unmap（`msync(MS_INVALIDATE)` 自己先撤 PTE）；直接拿给 kswapd 用会�
 | bdev 宿主完整数据面 + `sync/evict` + 观测计数 | `src/fs/bdev/bdev_host.cpp`、`bdev_registry.cpp`、`bdevstat` | 数据面可用；**evict 缺「映射撤 PTE 前置」**（见 G5） |
 | 块层同步读写窗口 | `src/include/block_device.hpp`（`kblk::block_device::read/write/flush`、`gendisk::open_window`、`pbuf_t`） | 可作原盘 swap 后端；一个 4K 页需 `pbuf` 物理直写（chunk 的 `real_address` 已对齐） |
 | GPT 分区枚举 + `/dev/nvmexnypz` 静态节点夹具 | `src/block/gpt.*`、`bdev_create_dev_nodes()`（0.2.2.5 S4） | 可给 swap 窗口提供「现成的分区窗口/节点」来源；但**未登记 swap 用途** |
-| `BCB_fnd_V5`（buddy 位图分配器） | `src/include/memory/BCB_fnd_V5.h`、`src/utils/BCB_fnd_V5.cpp` | 可作 `swap_space` 内核；**外层包装 `swap_space` / `swap_area` 不存在** |
+| `BCB_fnd_V5`（buddy 位图分配器） | `src/include/memory/BCB_fnd_V5.h`、`src/memory/BCB_fnd_V5.cpp` | 可作 `swap_space` 内核；**外层包装 `swap_space` / `swap_area` 不存在** |
 | 自由帧分配/归还与预算查询 | `FreePagesAllocator`（`alloc/free/get_free_bytes/get_total_budget_bytes`） | 分配/释放可用；**水位与压力触发不存在** |
 | 可睡眠同步/内核线程原语 | `Scheduler/kthread_abi.h`（`creat_kthread`/`kthread_sleep_hres`）、`sleep_sync.h`、`wait_queue.h`（`task_wait_queue`）、`bq_system.h` | 可建 kswapd 与页等待；**等待队列尚未挂到 content_tree** |
 | 用户态页失效两阶段（本地 INVLPG + 定向 IPI shootdown 等 ACK） | `AddressSpace::invalidate_low_half_range`、`scan_clear_pte_dirty` | 换出 unmap-first 必须复用；要求 kswapd 线程态 IF=1、不持 IF=0 自旋锁 |

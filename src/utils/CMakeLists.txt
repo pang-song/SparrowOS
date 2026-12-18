@@ -17,7 +17,7 @@ set(boot_util_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/uuid.cpp              # UUID 文本/二进制（RavenFS 卷标识）
     ${CMAKE_CURRENT_SOURCE_DIR}/crc32.cpp             # CRC32：RavenFS SB/fr + GPT
     ${CMAKE_CURRENT_SOURCE_DIR}/fullmemdump.cpp       # 全量物理 RAM → vmcore
-    ${CMAKE_CURRENT_SOURCE_DIR}/vm_interval_pages.cpp # vm_interval::to_pages_info
+    ${CMAKE_SOURCE_DIR}/src/memory/vm_interval_pages.cpp # vm_interval::to_pages_info
     ${CMAKE_SOURCE_DIR}/src/log/vprintkv2.cpp         # 三世界共用 formatter（零依赖）
 )
 

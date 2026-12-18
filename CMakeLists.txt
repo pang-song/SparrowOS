@@ -233,7 +233,7 @@ add_executable(kernel.elf
     src/utils/kptrace.cpp
     src/arch/x86_64/Processor/intel_cpuid.cpp
 
-    src/utils/vm_interval_pages.cpp    # vm_interval::to_pages_info（三世界共用）
+    src/memory/vm_interval_pages.cpp    # vm_interval::to_pages_info（三世界共用）
     src/tests/kthreads/key_board_listen.cpp
     $<TARGET_OBJECTS:NVMe_module>
     $<TARGET_OBJECTS:e1000e_kernel_module>
@@ -247,7 +247,7 @@ add_executable(kernel.elf
     $<TARGET_OBJECTS:ravenfs_module>
     $<TARGET_OBJECTS:rfs_kshell_module>
     src/arch/x86_64/boot/mem_init.cpp
-    src/utils/BCB_fnd_V5.cpp
+    src/memory/BCB_fnd_V5.cpp
 )
 
 # =====================================================
