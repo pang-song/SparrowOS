@@ -377,7 +377,7 @@
     （与 `/boot.cfg.blob` 同一 `text_cfg` 解析/排序/canonical/blob 封装算法），
     产物作为 `/tests/mmap_mt.cfg.blob` 打进 initramfs；
   - 用户态测试程序经 VFS 读入该 blob 文件后，**直接复用现有解析器**
-    `src/utils/boot_blob_praser.cpp`（`blob_praser::find_by_key/find`，只读、
+    `src/boot_cfg_praser/boot_blob_praser.cpp`（`blob_praser::find_by_key/find`，只读、
     无 libc/STL/堆/异常；与 `boot_cfg_view` 同一份解析代码），不另写第二套配置解析；
   - 键建议：`test.mmap_mt.rounds`、`test.mmap_mt.seed`、`test.mmap_mt.pages`、
     `test.mmap_mt.main_cpu_mask`、`test.mmap_mt.worker_cpu_base` 等（数值十进制或
@@ -526,7 +526,7 @@
 |---|---|---|
 | 源配置 | `configs/mmap_mt.cfg` | `boot_cfg_blob_builder` 源形态（`key = value # comment`），键：`test.mmap_mt.{rounds,seed,pages,main_cpu_mask,worker_cpu_base}`；默认 `rounds=8`（bring-up），验收改 `rounds=200` |
 | 配置 blob | `var/mmap_mt.cfg.blob` → `/tests/mmap_mt.cfg.blob` | `scripts/build_image.sh` 复用现有 `boot_cfg_blob_builder` 生成（支持 `--mmap-mt-cfg ABS`，默认 `configs/mmap_mt.cfg`）；`configs/initramfs_config.json` 收录 |
-| 主程序 | `userland/0.1/apps/mmap_mt/main.cpp` → `/tests/mmap_mt` | 6 worker pin 核 0..5 + 主线程 `--mt_cpu_mask 0x3f`；VFS 读 blob 并用现有 `src/utils/boot_blob_praser.cpp`（同一源直接编进 userland OBJECT 库 `ul_0_1_boot_blob_praser`，无第二份解析器）；缺/坏 blob 输出 `MMAP_MT_FAIL cfg_*` + `exit_group(5)`；A/B/C 三阶段、可选心跳 `MMAP_MT_ROUND n`、`MMAP_MT_ALL_OK` |
+| 主程序 | `userland/0.1/apps/mmap_mt/main.cpp` → `/tests/mmap_mt` | 6 worker pin 核 0..5 + 主线程 `--mt_cpu_mask 0x3f`；VFS 读 blob 并用现有 `src/boot_cfg_praser/boot_blob_praser.cpp`（同一源直接编进 userland OBJECT 库 `ul_0_1_boot_blob_praser`，无第二份解析器）；缺/坏 blob 输出 `MMAP_MT_FAIL cfg_*` + `exit_group(5)`；A/B/C 三阶段、可选心跳 `MMAP_MT_ROUND n`、`MMAP_MT_ALL_OK` |
 | 三个 kill 程序 | `userland/0.1/apps/ummap_mt_{trunc,mprotect,munmap}_kill/main.cpp` | 各独立 uexec 进程，6 worker pin 核 0..5；ARMED → 屏障 → mutator 操作 → 远端访问；正确内核 `fault vec=14(PF) status=142` / `reaped exit=142`；错误内核 worker 打 `UMMAP_MT_FAIL *_stale` + `exit_group(5)` |
 | 共用测试头 | `userland/0.1/include/mmap_mt_test.h` | 无 libc 输出、futex sense barrier、futex join、64KiB 栈 + thread_spawn、确定性 pattern A、pwrite/pread 精确循环 |
 | SCRIPT | `scripts/kshell/mmap_mt_smoke.txt` | `tlbstat reset` → 主程序 uexec（120s timeout） → `tlbstat` → 三个 kill uexec |

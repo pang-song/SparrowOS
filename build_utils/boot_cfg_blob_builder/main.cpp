@@ -9,7 +9,7 @@
 // 与 initramfs-builder 完全独立：本程序只负责“文本 → blob”，
 // 不读 JSON、不生成 initramfs、不参与镜像装配。
 //
-// 解析与排序复用 src/utils/text_cfg.cpp（与运行期同一份算法），
+// 解析与排序复用 src/boot_cfg_praser/text_cfg.cpp（与运行期同一份算法），
 // 因此 canonical text 的 key 顺序、字符集、长度限制不会出现第二套口径。
 // ════════════════════════════════════════════════════════════════
 #include "abi/boot_cfg_blob.h"

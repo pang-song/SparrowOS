@@ -1,6 +1,6 @@
 // text_cfg_test.cpp — 纯文本键值配置解析的宿主验收
 //
-// 被测：../utils/text_cfg.cpp（与 init.elf / kernel.elf 同一份源）
+// 被测：../boot_cfg_praser/text_cfg.cpp（与 init.elf / kernel.elf 同一份源）
 // 目标：语法边界、错误码、行号、二分查找自洽、随机输入不越界。
 #include "util/text_cfg.h"
 

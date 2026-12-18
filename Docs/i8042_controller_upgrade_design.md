@@ -280,7 +280,7 @@ struct boot_cfg_t {
 | 文件 | 性质 | 内容 |
 |------|------|------|
 | `src/include/boot/boot_cfg.h` | 改 | 键 id 加 B 段；表加 `require_*`；`boot_cfg_t` 加 `bool require_i8042` … |
-| `src/utils/boot_cfg.cpp` | 改 | `apply_record` 加 B 段 case |
+| `src/arch/x86_64/boot/boot_cfg.cpp` | 改 | `apply_record` 加 B 段 case |
 | `src/include/init/init_fatal.h` | 改（注释） | 归属放宽为「boot 阶段通用」 |
 | `src/arch/x86_64/core_hardwares/i8042/i8042.h/.cpp` | 改 | `i8042_probe()`/`i8042_init()` 返回 `KURD_t` |
 | `src/arch/x86_64/boot/kinit.cpp` | 改 | 调用点：失败 → `require_i8042 ? init_fatal::halt(SRC_LOC()) : 降级继续` |

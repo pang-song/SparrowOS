@@ -14,7 +14,7 @@
  *     主线程也校验 user_cpu_id() 非 -1 且落在配置 main_cpu_mask 内；
  *   · 配置从 /tests/mmap_mt.cfg.blob 读入，直接用现有 blob_praser
  *     （userland/0.1 自有副本 runtime/boot_blob_praser.cpp，内容与内核
- *     src/utils/boot_blob_praser.cpp 保持字节一致）；
+ *     src/boot_cfg_praser/boot_blob_praser.cpp 保持字节一致）；
  *     缺失/损坏/缺键明确失败，不静默回退默认值。
  *
  * 每轮（round r，V = 1 + r%3，轮值 mutator = r%6）：

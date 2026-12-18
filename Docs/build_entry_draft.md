@@ -156,7 +156,7 @@ initramfs-builder --config <abs config.json>
   - 删除 `canonical`（当前无配置使用；boot.cfg 走预构建 blob）；
   - `src` 展开后必须是绝对路径，否则报错。
 
-- 移除 `canonical` 后，`initramfs-builder` 不再依赖 `src/utils/text_cfg.cpp`；
+- 移除 `canonical` 后，`initramfs-builder` 不再依赖 `src/boot_cfg_praser/text_cfg.cpp`；
   `build_utils/initramfs_builder/CMakeLists.txt` 同步去掉该源文件。
 
 > 影响：`real_mechain_test/scripts/build_sparrow_image.sh` 与

@@ -174,7 +174,7 @@ uint32_t boot_cfg_apply_text(const char* text, uint32_t size,
 | 映像 | 文件 | 来源 | 入口 |
 |------|------|------|------|
 | init | `src/init/util/init_boot_cfg.cpp` | Phase 2.5 解包区（`g_boot_cfg_pa` 的窗口 VA） | `init_boot_cfg_load(ramfs_va)`：查文件 → 解包 → `boot_cfg_apply_text(..., INIT, ...)` |
-| kernel | `src/utils/boot_cfg.cpp` | `panic_v2_bbs()->boot_cfg_pa` → `PHYACC_VA` | `boot_cfg_load()` → `boot_cfg_apply_text(..., KERNEL, ...)` |
+| kernel | `src/arch/x86_64/boot/boot_cfg.cpp` | `panic_v2_bbs()->boot_cfg_pa` → `PHYACC_VA` | `boot_cfg_load()` → `boot_cfg_apply_text(..., KERNEL, ...)` |
 | panic | `src/panic/panic_boot_cfg.cpp`（新增） | bbs 自指校验后的 `vbase + boot_cfg_pa` | `panic_boot_cfg_load(const panic_bbs_t*, vaddr_t vbase)` → `boot_cfg_apply_text(..., PANIC, ...)` |
 
 三端都不再各自维护 `apply_entry` 的键分支；新增键只在 core 加一处。

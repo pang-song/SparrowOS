@@ -6,7 +6,7 @@
 >
 > - 线格式契约：`src/include/abi/boot_cfg_blob.h`（与 `userland/0.1/include/abi/boot_cfg_blob.h` 字节一致）
 > - 文本语法/有界常量：`src/include/util/text_cfg.h`（与 `userland/0.1/include/util/text_cfg.h` 字节一致）
-> - 解析器：`src/include/boot_blob_praser.hpp` + `src/utils/boot_blob_praser.cpp`
+> - 解析器：`src/include/boot_blob_praser.hpp` + `src/boot_cfg_praser/boot_blob_praser.cpp`
 >   （userland 0.1 自有副本：`userland/0.1/include/boot_blob_praser.hpp` + `userland/0.1/runtime/boot_blob_praser.cpp`）
 > - 构建器：`build_utils/boot_cfg_blob_builder/main.cpp`（`--in <cfg源> --out <blob>`）
 > - 打包/接线示例：`scripts/build_image.sh`、`configs/initramfs_config.json`、
@@ -73,7 +73,7 @@ uelf **不依赖内核源码路径**也不链 libc/STL：
 | `include/abi/boot_cfg_blob.h` | `src/include/abi/boot_cfg_blob.h` |
 | `include/util/text_cfg.h` | `src/include/util/text_cfg.h` |
 | `include/boot_blob_praser.hpp` | `src/include/boot_blob_praser.hpp` |
-| `runtime/boot_blob_praser.cpp` | `src/utils/boot_blob_praser.cpp` |
+| `runtime/boot_blob_praser.cpp` | `src/boot_cfg_praser/boot_blob_praser.cpp` |
 
 同步纪律：上述 4 份是**逐字节副本**。内核/契约侧修改格式或解析器后，必须同步
 复制这 4 份并校验：
@@ -83,7 +83,7 @@ cd /home/PS/PS_git/OS_pj_uefi/kernel_runtime_wheels
 diff -q src/include/abi/boot_cfg_blob.h        userland/0.1/include/abi/boot_cfg_blob.h
 diff -q src/include/util/text_cfg.h             userland/0.1/include/util/text_cfg.h
 diff -q src/include/boot_blob_praser.hpp        userland/0.1/include/boot_blob_praser.hpp
-diff -q src/utils/boot_blob_praser.cpp          userland/0.1/runtime/boot_blob_praser.cpp
+diff -q src/boot_cfg_praser/boot_blob_praser.cpp          userland/0.1/runtime/boot_blob_praser.cpp
 ```
 
 （`userland/0.1/CMakeLists.txt` 的 `ul_0_1_boot_blob_praser` OBJECT 库编译自有

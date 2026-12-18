@@ -128,7 +128,7 @@ clean:
 	rm -f initramfs_parser_test initramfs_parser_test.o ../init/initramfs_lookup.o
 	rm -f init_mem_pipeline_test init_mem_pipeline_test.o ../init/pages_alloc.o
 	rm -f ../init/page_allocator_v2.o ../init/occupied_property_table.o
-	rm -f text_cfg_test text_cfg_test.o ../utils/text_cfg.o text_cfg_test_asan
+	rm -f text_cfg_test text_cfg_test.o ../boot_cfg_praser/text_cfg.o text_cfg_test_asan
 	rm -f abi_layout_test abi_layout_test.o
 	rm -f cpu_mask_util_test cpu_mask_util_test.o
 	rm -f vfs_host_test vfs_host_test.o host_inode_stubs.o ../vfs/object.o ../vfs/inode_hash.o
@@ -253,20 +253,20 @@ run_pcie_type0_bars: pcie_type0_bars_test
 
 # ────────────────────────────────────────────────────────────────
 # text_cfg_test — 纯文本键值配置解析（宿主验收）
-#   被测：../utils/text_cfg.cpp —— 与 init.elf / kernel.elf 同一份源。
+#   被测：../boot_cfg_praser/text_cfg.cpp —— 与 init.elf / kernel.elf 同一份源。
 #   语法：Docs/text_config_syntax_draft.md
 #   run_text_cfg        : 常规验收
 #   run_text_cfg_asan   : ASan+UBSan 版（随机变异输入查越界）
 # ────────────────────────────────────────────────────────────────
 TCF_FLAGS = $(CXXFLAGS) -std=c++23 -O1
-../utils/text_cfg.o: ../utils/text_cfg.cpp ../include/util/text_cfg.h
+../boot_cfg_praser/text_cfg.o: ../boot_cfg_praser/text_cfg.cpp ../include/util/text_cfg.h
 	$(CXX) $(TCF_FLAGS) -c -o $@ $<
 text_cfg_test.o: text_cfg_test.cpp ../include/util/text_cfg.h
 	$(CXX) $(TCF_FLAGS) -c -o $@ $<
-text_cfg_test: text_cfg_test.o ../utils/text_cfg.o
+text_cfg_test: text_cfg_test.o ../boot_cfg_praser/text_cfg.o
 	$(CXX) -o $@ $^ $(LDFLAGS)
 
-text_cfg_test_asan: text_cfg_test.cpp ../utils/text_cfg.cpp
+text_cfg_test_asan: text_cfg_test.cpp ../boot_cfg_praser/text_cfg.cpp
 	$(CXX) $(TCF_FLAGS) -g -fsanitize=address,undefined \
 	       -fno-sanitize-recover=all -o $@ $^ $(LDFLAGS)
 

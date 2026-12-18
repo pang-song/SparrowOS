@@ -6,7 +6,7 @@
 #   · 两者通过 CMake 的 DEPENDS 串联，而不是互相调用。
 add_executable(boot_cfg_blob_builder
     main.cpp
-    ${CMAKE_SOURCE_DIR}/src/utils/text_cfg.cpp
+    ${CMAKE_SOURCE_DIR}/src/boot_cfg_praser/text_cfg.cpp
 )
 
 target_include_directories(boot_cfg_blob_builder PRIVATE

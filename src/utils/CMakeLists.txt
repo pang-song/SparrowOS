@@ -36,8 +36,8 @@ target_link_libraries(boot_util_module PRIVATE freestanding_module_flags)
 #   · boot_cfg_view.cpp   ：knob_bool / knob_int / knob_token / knob_text 薄助手。
 # 集中式 boot_cfg_core.cpp（schema → boot_cfg_t）已拆除；新增键不再改任何中心表。
 set(boot_cfg_view_SOURCE
-    ${CMAKE_CURRENT_SOURCE_DIR}/boot_blob_praser.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/boot_cfg_view.cpp
+    ${CMAKE_SOURCE_DIR}/src/boot_cfg_praser/boot_blob_praser.cpp
+    ${CMAKE_SOURCE_DIR}/src/boot_cfg_praser/boot_cfg_view.cpp
 )
 
 add_library(boot_cfg_view_module OBJECT ${boot_cfg_view_SOURCE})
