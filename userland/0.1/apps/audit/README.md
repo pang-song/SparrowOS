@@ -12,8 +12,15 @@
   堆、`a_vector`/`a_string`/`a_hash_set`/`a_sort`、标准 XXH64、输出薄层）。
   注意堆不用 `brk`：整盘文件 mmap 先落地后 brk 增长会与 VMA 冲突（ENOMEM）。
 - 盘面契约头副本：`deps/disk_struct_v2.0.h`、`deps/magics.h`、
-  `deps/ravenfs/rc.hpp`，字节来自 `../ravenfs/include/`；内核/ravenfs 改契约时
-  同步并 `diff -q` 校验。
+  `deps/ravenfs/rc.hpp`（设计方 2026-12-19 拍板：接受副本并登记核对记录）。
+  副本与权威源逐字节一致，核对记录如下；ravenfs 侧修改契约头时必须同步本目录
+  并更新本表（同步责任：改盘面契约的提交作者；audit 验收前复核）。
+
+  | 副本 | 权威源（`../ravenfs`，commit `54af79c`） | SHA-256 | 最近核对 |
+  |---|---|---|---|
+  | `deps/disk_struct_v2.0.h` | `include/disk_struct_v2.0.h` | `12f1866b934aa04484271f506458c672371bcef4f83dc5abb5ef427d935c5fac` | 2026-12-19 |
+  | `deps/magics.h` | `include/magics.h` | `c2d5df1820c8c94887f11de0f56aa26c5278f83ceb9c75a4fcc2c0322580f6a9` | 2026-12-19 |
+  | `deps/ravenfs/rc.hpp` | `include/ravenfs/rc.hpp` | `082799423f0838e8ab92a4017587b625d5668f6f783af298fa7b76a5f985413c` | 2026-12-19 |
 - **`--trace` 硬禁用**：0.1 uelf 入口无 argv，本 app 不提供/不接受 `--trace` /
   `-t` / `-v`；`AUDIT_TRACE` 宏编译期恒为 no-op（目标 ELF 无 `[TRACE]`/
   `--trace` 字符串）。只输出默认摘要（正常约 1.3 KB），永不打印逐 inode/逐节点
