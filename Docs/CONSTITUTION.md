@@ -5,6 +5,7 @@
 > 性质：**活宪法** —— 在实践中迭代修宪（编译 / TCG / 踩坑都会改它）；每次修订单独 commit，
 > 理由写进 message；本文件不走 draft→spec 冻结
 > 沿革：KERNEL_DISCIPLINE.md（2026-07-14 创立）→ CONSTITUTION.md（2026-10-26 更名）
+> → 2026-12-18 架构卫生大修宪（顶层目录/统一 build 树/测试分层/AI 时代测试纪律）
 > 配套参考（源码树 / 头文件索引 / 链接布局 / 测试清单 / 事故完整复盘）
 > → `Docs/KERNEL_REFERENCE.md`，需要时再查，不注入 prompt
 > 锁的分法/锁序/登记表 → 独立档案 `Docs/LockDiscipline.md`
@@ -18,7 +19,7 @@
 
 | # | 红线 | 详见 |
 |---|------|------|
-| 1 | `kernel.elf` / `init.elf` 只用 **g++** 构建；`build/`（clang++）禁止用于启动验证 | §1.2 |
+| 1 | `kernel.elf` / `init.elf` 只用 **g++** 从 `build/kernel/` 产出；非该树/旧 clang 产物禁止用于启动验证 | §1.2 / §1.7 |
 | 2 | 零标准库：禁 libc / libc++ / STL | §3.1 |
 | 3 | 禁 RTTI、C++ 异常、全局 C++ 构造函数、TLS、PIC、红区、栈保护 | §3.4 |
 | 4 | 每个子系统 = CMake OBJECT 库，各自注入 kernel.elf / init.elf | §1.3 |
@@ -33,6 +34,8 @@
 | 13 | 禁止「清零代替构造」：非平凡类型必须真构造；结构体清零一律 `__builtin_memset(&obj, 0, sizeof obj)`，由 `-Werror=class-memaccess` 兜底 | §3.4 |
 | 14 | UABI 版本纪律：major/minor/patch 触发条件、同 major 兼容、新调用只追加不复用；路线图按需读 `uabi_versioning_draft.md`，不注入 prompt | §9 |
 | 15 | FPU：调度器接管后内核禁止任何向量寄存器指令；状态只在用户任务 `xsave_area`，`gs_complex_t` 不持 per-CPU 画布；kthread 不提供 RAII 借 FPU 通道 | §3.4.2 |
+| 16 | 顶层卫生：编译中间树统一 `build/`、发布产物统一 `out/`；构建链宿主工具归 `host_tools/`（子 CMake 受根 CMake 管辖），开发/取证工具归 `dev_tools/`；禁止新增散落 `build-*` 顶层目录或源码内构建产物 | §1.7 / §2.1 |
+| 17 | 测试分层：`tests/host/` 宿主单测、`src/tests/` 只留必链 `kernel.elf` 的内核态测试、运行期 `.tmt`/kshell 脚本统一 `scripts/kshell/`；0 扇出纯逻辑优先现场临时测试、测完即弃 | §2.5 |
 
 ---
 
@@ -55,8 +58,9 @@
    `scripts/build_image.sh`：
    - 固定构建目录 `build/kernel/`、固定生成器 Ninja；
    - `CMAKE_CXX_COMPILER=/usr/bin/g++`；
-   - 宿主工具（`ksym_producer` / `ksym_inspect` / `initramfs-builder` /
-     `boot_cfg_blob_builder`）也在同一目录构建。
+   - 构建链宿主工具由 `host_tools/CMakeLists.txt`（受根 CMake 管辖）统一
+     定义，产物落在 `build/kernel/host_tools/`（`ksym_producer` /
+     `ksym_inspect` / `src_loc_dumper` 仍在 `build/kernel/` 根）。
    **TCG/KVM 读取的产物位置**：
    - `build/kernel/kernel.elf`
    - `out/human/init.elf`
@@ -67,20 +71,20 @@
    （测试产物只认 `build/kernel/` + `out/human/`）。
 3. 本条只约束这两个镜像；宿主单测（`tests/host/`）用 clang++ 还是 g++ 不受限。
 4. 若将来要恢复 clang++，必须**同时**改两处 + 重跑 TCG（只换编译器 = 禁止）：
-   - `kld.ld`：把 `.ltext` / `.lrodata` / `.ldata` 显式收进对应输出段，
+   - `src/kld.ld`：把 `.ltext` / `.lrodata` / `.ldata` 显式收进对应输出段，
      或给 `.ltext` 独立 RX PT_LOAD，不能留成 orphan；
    - `src/init/phase_3a.cpp` 的 `k_sec_targets` / `sec_name_hit`：
      必须匹配 `.ltext*`（或直接按 PT_LOAD 映射），不能只认 `.text`。
 
-**根因（2026-10-26 TCG 事故）**：clang++ 把函数拆进 `.ltext` → `kld.ld` 当 orphan
+**根因（2026-10-26 TCG 事故）**：clang++ 把函数拆进 `.ltext` → `src/kld.ld` 当 orphan
 丢弃 → init Phase 3a 只映射 `.text` → 跳转后首条取指 #PF → 异常链 0x8 → 0xd →
 三重故障。完整复盘见 `Docs/KERNEL_REFERENCE.md`。
 
 **启动验证前必检（不过就停）：**
 
 ```sh
-nm -n kernel.elf | grep -E 'wrmsr_func|_kernel_Init'   # 地址必须落在 .text 输出区间
-readelf -SW kernel.elf | grep -E '\.text|\.ltext'      # 出现 .ltext 立即停止测试
+nm -n build/kernel/kernel.elf | grep -E 'wrmsr_func|_kernel_Init'   # 地址必须落在 .text 输出区间
+readelf -SW build/kernel/kernel.elf | grep -E '\.text|\.ltext'      # 出现 .ltext 立即停止测试
 ```
 
 ### 1.3 模块化构建
@@ -157,11 +161,36 @@ kernel。GPR-only 保护的两件事（FPU 状态要保存、内核态不许碰 
 2. **同一项目目录树同一时刻只允许一个构建**：
    - 树锁 `<repo>/.build.lock`，`flock -n`，**fail-fast**，不等待、不重试；
    - loader 共享锁 `<edk2>/.sparrow-loader.lock`；顺序固定为先树锁、后共享锁；
-   - 锁范围覆盖 configure → 编译 → ksym_kernel → blob → 打包 → 三大件发布。
+   - 锁范围覆盖 configure → `cmake --build build/kernel --target materials` →
+     loader → userland → blob → 打包 → 三大件发布。
 3. 构建目录固定 `build/kernel/`，生成器固定 Ninja；输出目录固定
    `out/human/`（human）或由 `--out-dir` 显式指定（CI / 实机）。
 4. `scripts/build_image.sh` 是唯一允许合成配置/输出绝对路径的层；
-   `initramfs-builder` 与 `boot_cfg_blob_builder` 只接受显式、绝对的输入输出。
+   `initramfs-builder-v2` 与 `boot_cfg_blob_builder` 只接受显式、绝对的输入输出。
+5. **CMake 只产字节**：根 CMake 的 `materials` 聚合目标一次并行产出
+   `kernel.elf` / `init.elf` / `panic.elf` / `ksym_kernel.ksym` /
+   `initramfs-builder-v2` / `boot_cfg_blob_builder`；`scripts/build_image.sh`
+   负责消费并打包成三大件，不再在 CMake 里做镜像拼装。
+
+### 1.7 构建树布局与顶层目录卫生（2026-12-18 修宪）
+
+1. 所有编译中间树统一落 `build/`（`[gitignored]`，整目录可删重建）：
+   - `build/kernel/` —— 根 CMake 树，唯一内核构建树（g++ / Ninja / Debug|Release）；
+   - `build/userland/` —— userland 独立 CMake 工程（与根工程逻辑隔离，**不合并**），
+     `build/userland-0.0/`、`build/userland-0.1/` 供单代 `build.sh` 使用；
+   - `build/spdb/`、`build/spdb-tester/`、`build/postmortem/`、
+     `build/vmcore-inspect/` —— 各自独立 CMake 的宿主工具树，按需生成。
+2. `out/` 只放发布产物与运行工作目录（`out/human/`、`out/run-ci/`、
+   `out/tcg-trace/`、`out/human_launch/`）；禁止把编译中间树放进 `out/`。
+3. **禁止**在顶层新增 `build-*` 目录、在源码树内落 CMake/Makefile 中间产物，
+   或把构建产物提交进 git；旧顶层 `build/`（clang++）、`build-gcc/`、
+   `build-userland/`、`build-spdb/` 等已于 2026-12-18 清理，不再复活。
+4. 宿主工具语义固定：
+   - `host_tools/` = 构建链必需宿主工具（子 CMake 受根 CMake 管辖；源码内不留产物）；
+   - `dev_tools/` = 开发/验证/取证工具（不参与内核构建）；
+   - `scripts/` = 仓库级编排入口（构建/VM/启动）；其中 `scripts/run/` 只放
+     `run-ci.sh` / `tcg-trace.sh` / `human_launch.sh` 三个启动脚本，
+     `scripts/kshell/` 统一运行期 `.tmt` 与顺序 kshell 脚本。
 
 ---
 
@@ -170,22 +199,35 @@ kernel。GPR-only 保护的两件事（FPU 状态要保存、内核态不许碰 
 ### 2.1 目录职责（顶层速查，完整树见 KERNEL_REFERENCE）
 
 ```
+CMakeLists.txt       根 CMake（materials 只产字节；host_tools/ 子 CMake 受其管辖）
+scripts/             仓库级编排：build_image.sh / build_bootloader.sh / mk_vm_resources.sh / vm_*；
+  scripts/run/       仅 run-ci.sh / tcg-trace.sh / human_launch.sh 三个启动脚本
+  scripts/kshell/    运行期 .tmt 与顺序 kshell 脚本统一入口（tmpfs/0.2.0/*.tmt 等）
 src/arch/x86_64/     架构相关（boot / core_hardwares / Interrupts / Processor / panic）
 src/firmware/        ACPI、UEFI RT 服务
 src/include/         全局头文件根（等价于 include 路径的 "/"）
-src/init/            init.elf 源码（UEFI 世界）
+src/init/            init.elf 源码（UEFI 世界；链接脚本 src/init/init_v4.ld）
+src/kld.ld           kernel.elf 链接脚本
 src/kmods/           内核模块框架
 src/memory/          内存管理实现
 src/scheduler/       调度器实现
 src/utils/           工具实现
-src/tests/           内核特权上下文测试（kthreads，随 kernel.elf 编译）
+src/tests/           只放必然链接进 kernel.elf 的内核特权上下文测试（kthreads）
 src/virtualzition_about/  虚拟化相关
-tests/host/          宿主单测（宿主编译，不受内核工具链约束）
-scripts/kshell/      运行期 kshell 脚本（.tmt 与顺序脚本统一入口）
+host_tools/          构建链必需宿主工具（根 CMake 子目录，子 CMake 定义各 tool）
+dev_tools/           开发/验证/取证工具（不参与内核构建）
+tests/host/          宿主单测（宿主编译，不受内核工具链约束；一次性单测见 §2.5）
+userland/            用户态源码（独立 CMake 工程，按世代分目录）
+configs/             入库默认/脚本专用配置（真值）
+var/                 [gitignored] 本机/本次实验配置物化
+Docs/                唯一文档中心（全部工程文档；不再有小写 docs/）
+build/               [gitignored] 统一编译中间树（kernel/userland/spdb/...）
+out/                 [gitignored] 发布产物与运行工作目录
 ```
 
 规则：**架构相关代码进 `arch/x86_64/`，通用实现进对应功能目录**；新目录先问设计方，
-不自行开辟层级。
+不自行开辟层级。**文档只放 `Docs/`**；旧小写 `docs/`、`user_utils/`、`test_set/`、
+`Tools/`、`vm_launch_scripts/` 等已清理的顶层目录不得复活。
 
 ### 2.2 头文件路径
 
@@ -218,6 +260,26 @@ scripts/kshell/      运行期 kshell 脚本（.tmt 与顺序脚本统一入口�
 #include <...>         ← 系统头（极少）
 #include "..."           ← 项目头，相对 src/include/
 ```
+
+### 2.5 测试分层与 AI 时代测试纪律（2026-12-18 修宪）
+
+1. **三层分工**：
+   - `tests/host/` —— 宿主编译单测（直接链接模块源文件，不进映像）；
+   - `src/tests/` —— 只放**必然链接进 `kernel.elf`** 的内核特权上下文测试代码
+     （当前 kthreads 等），不放宿主编译的一次性单测；
+   - `scripts/kshell/` —— 运行期验收脚本统一入口：`.tmt`（`tmpfs/0.2.0/*.tmt`）
+     与顺序 kshell 命令脚本不分成两套目录；该目录允许有历史脚本待迭代淘汰，
+     但新增/迁移必须落这里。
+2. **0 扇出纯逻辑优先现场测试**：AI 现场链接 `src/` 中零扇出源文件生成用户态
+   临时测试（`/tmp/opencode/` + `g++ -I src/include` + 参考模型对拍），测完即弃，
+   **不把一次性单测/参考模型/大量宿主桩留在仓库**。
+3. **持久测试只留长期契约**：只有能长期防退化的契约/回归测试才入库；发现
+   一次性测试需要维护大量 shims/stubs 时，应转运行期 kshell 验收或弃用，
+   不为“看起来完整”而仓库化临时资产。
+4. **禁止数据采样集常驻**：曾经的内存元数据采样 `test_set/` 已删除；同类
+   一次性样本/夹具不常驻仓库，需要时现场生成或放外部实机仓。
+5. `tests/` / `src/tests/` 不得被裸 `tests/` gitignore 规则整树忽略；新增测试
+   源码必须可被 git 看见（宿主编译产物由 `tests/host/.gitignore` 收口）。
 
 ---
 
@@ -391,6 +453,9 @@ GCC 本来能抓这类错误（`-Wclass-memaccess`），但它只在**类型可�
 | `PRINT_OUT` 宏只在部分模块定义 | 新模块默认不加，需要输出时问设计方 |
 | `outsbmodules/tinySTL` 疑似不活跃 | 不使用、不拆除，等设计方决策 |
 | `-fno-use-cxa-atexit`：全局析构永不执行 | 资源释放靠显式调用，不依赖析构 |
+| 旧顶层布局已清理（`user_utils/`、`test_set/`、小写 `docs/`、`Tools/`、`vm_launch_scripts/`、根 `kld.ld`/`init_v4.ld`、顶层 `build-*`） | 新路径以 §1.7 / §2.1 为准，不在历史路径上继续加文件；旧文档中的历史路径不回改 |
+| `.gitignore` 曾用裸 `tests/` 忽略整树，导致新测试源码被静默吞掉 | 禁止再写无锚点 `tests/`；测试产物只在 `tests/host/.gitignore` 细粒度收口 |
+| `build_utils/` 曾是构建工具但名字像构建产物 | 更名 `host_tools/` 并由根 CMake 子 CMake 管辖；开发工具放 `dev_tools/` |
 
 ---
 
@@ -426,6 +491,7 @@ GCC 本来能抓这类错误（`-Wclass-memaccess`），但它只在**类型可�
 
 ### 6.3 文档定位
 
+- **`Docs/` 是唯一文档中心**：小写 `docs/` 已删除，所有工程文档只进 `Docs/`（大写 D）
 - 本文件（宪法）= **规则**（system prompt，保持精简；事实性内容一律外链 `KERNEL_REFERENCE.md`）
 - `Docs/KERNEL_REFERENCE.md` = **考古事实**（可滞后于代码，随代码同步更新）
 - `Docs/LockDiscipline.md` = **锁的唯一总表**（分法/锁序/登记表；锁改动只改它，不改本文件）
@@ -482,7 +548,7 @@ GCC 本来能抓这类错误（`-Wclass-memaccess`），但它只在**类型可�
 
 | 级别 | 要求 | 判据 |
 |------|------|------|
-| **强制** | 每一跳可编译（`kernel.elf` + `init.elf`，g++） | `cmake --build build/kernel` 或 `scripts/build_image.sh` 零错误 |
+| **强制** | 每一跳可编译（`kernel.elf` + `init.elf`，g++） | `cmake --build build/kernel --target materials`（或 `scripts/build_image.sh`）零错误 |
 | **目标** | 每一跳能摸到运行时 | `scripts/run/run-ci.sh --accel tcg <x.tmt>` 末行 `RESULT=PASS`；或 `scripts/run/tcg-trace.sh` 正常样本 `RESULT=BOOT_OK`（锚点 `##KSH_ABSENT##`） |
 | **推荐** | 跑一轮 `.tmt` CI 回归 | `scripts/run/run-ci.sh --accel tcg scripts/kshell/tmpfs/0.2.0/basic.tmt`（SPDB_NET + e1000e，与实体机同源） |
 
@@ -574,7 +640,7 @@ GCC 本来能抓这类错误（`-Wclass-memaccess`），但它只在**类型可�
 | 目的 | 入口 | 权威文档 |
 |------|------|----------|
 | 虚拟机资源 / 机器描述 | `scripts/mk_vm_resources.sh` 生成 `kernel/vm_resources/{OVMF.fd,A.qcow2,machine.cfg}`（不入 git）；`scripts/vm_qemu_args.py` 统一产出 QEMU 参数；`scripts/vm_stage_disk.sh` 派生工作盘 | `Docs/CICD/vm_resources_req.md` |
-| 构建内核产物 + 三大件 | `scripts/build_image.sh`（固定 `build/kernel/` + Ninja；输出目录由调用方指定；默认 human 为 `out/human/{PlayOSloader.efi,initramfs.img,init.elf}`） | `CMakeLists.txt` / `cmake/` / `scripts/build_image.sh` |
+| 构建内核产物 + 三大件 | `scripts/build_image.sh`（固定 `build/kernel/` + Ninja，CMake `materials` 目标产字节；输出目录由调用方指定；默认 human 为 `out/human/{PlayOSloader.efi,initramfs.img,init.elf}`） | `CMakeLists.txt` / `cmake/` / `scripts/build_image.sh` |
 | CI 默认入口（`.tmt`，TCG/KVM 可切） | `scripts/run/run-ci.sh [--accel tcg\|kvm] <x.tmt>`（SPDB_NET + e1000e，同实体机；脚本自带 build_image → 装 A 盘副本 → 推送） | `Docs/CICD/vm_resources_req.md`、`dev_tools/spdb/README.md` |
 | TCG 时序取证（默认不起 kshell） | `scripts/run/tcg-trace.sh`（`--selfcheck` 验 ioport80 补丁；默认锚点 `##KSH_ABSENT##`；`--dump-vmcore` / `--mkcore`） | `Docs/Debug/TCG_TRACE_ARSENAL.md` |
 | 人类测试路径 | `scripts/run/human_launch.sh <Debug\|Release>`（原 `VMtest.sh`；Debug = TCG + gdb 桩，Release = KVM/TCG） | `Docs/CICD/vm_resources_req.md` |
@@ -582,7 +648,9 @@ GCC 本来能抓这类错误（`-Wclass-memaccess`），但它只在**类型可�
 | 调度器验收（截停后栈检查） | `dev_tools/wraith/stackcheck.sh` | `Docs/Debug/WRAITH/` |
 | 符号表（kshell 符号命令） | `cmake --build build/kernel --target ksym_kernel` → `build/kernel/ksym_kernel.ksym`（v2，kernel-only，格式 `src/include/abi/ksym_file.h`）；检查用 `ksym_inspect` | `Docs/kshell_kernel_symbol_commands_design.md` |
 | KURD `src_loc` 解码 | `host_tools/src_loc_decode.py` | `Docs/ModuleErrorTree.md` |
-| 宿主单测 | `tests/host/`（CMake / Makefile，产物在 `build*/`） | 本文 §1.2 第 3 条 |
+| 宿主单测 | `tests/host/`（Makefile；宿主编译，产物本地忽略；一次性 0 扇出测试现场生成测完即弃） | 本文 §1.2 第 3 条 / §2.5 |
+| 内核态测试 | `src/tests/`（只放随 `kernel.elf` 编译的测试代码） | 本文 §2.5 |
+| 构建期宿主工具 | `host_tools/`（根 CMake 的 `add_subdirectory(host_tools)` 管辖，target 定义在其子 CMake） | 本文 §1.7 |
 | VM 启动（人类路径） | `scripts/run/human_launch.sh <Debug\|Release>`（先 build 到 `out/human_launch/`，再装 A 盘工作副本） | `Docs/CICD/vm_resources_req.md` |
 | 真机安装（LpVice 等） | **必须走机器 profile 管线**：`../real_mechain_test/scripts/build_sparrow_image.sh <machine>` → `scripts/deploy_sparrow_esp.sh <machine> --apply`（机器专属 `/boot.cfg.blob` + `/firmware/rtl8168h-2.fw` 由 `machines/<m>/machine.json` 叠加） | `real_mechain_test/scripts/`、`machines/<m>/machine.json` |
 | 真机安装（旧路径，仅限无 profile 的机器） | `../installandtestonthismechain.sh`（拷 `kernel/out/human/initramfs.img`：**不含机器 boot.cfg 与网卡固件**） | 同上 |
