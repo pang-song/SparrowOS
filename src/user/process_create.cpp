@@ -23,6 +23,7 @@
 
 #include "Scheduler/task.h"
 #include "Scheduler/process.h"
+#include "Scheduler/process_registry.h"    // D5：进程登记树 insert / erase
 #include "Scheduler/kthread_abi.h"
 #include "Scheduler/per_processor_scheduler.h"
 #include "Scheduler/process_teardown.h"
@@ -32,6 +33,7 @@
 #include "memory/AddresSpace.h"
 #include "memory/main_phyaddr_access_window.h"
 
+#include "ktime.h"                         // launch_us 创建时刻
 #include "log/printk.h"
 
 #include "user/elf_image.h"
@@ -42,7 +44,37 @@
 #include "vfs/open.h"                      // vfs_open（fd 0/1/2 标准文件）
 #include "vfs/file.h"                      // file_t / vfs_file_put
 #include "vfs/fd_table.h"                  // vfs_fd_alloc
-#include "abi/usercall_abi.h"              // O_RDONLY / O_WRONLY / O_TRUNC
+#include "abi/usercall_abi.h"              // O_RDONLY / O_WRONLY / O_CREAT / O_TRUNC
+
+/* D1：stdin/stdout/stderr 的 view 内规范路径（共享 helper，见 process_create.h）。
+ * 手工拼十进制 tid，避免引入格式化重依赖；cap 足够（/stdout.<u64>.txt ≤ 32B）。 */
+void user_stdio_file_path(char* out, uint32_t cap, uint32_t fd, uint64_t tid)
+{
+    if (out == nullptr || cap == 0) return;
+    uint32_t n = 0;
+    auto putc = [&](char c) {
+        if (n + 1 < cap) out[n++] = c;
+    };
+    auto puts = [&](const char* s) {
+        while (s != nullptr && *s != '\0') putc(*s++);
+    };
+
+    if (fd == 0) {
+        puts("/stdin.txt");
+    } else {
+        puts(fd == 1 ? "/stdout." : "/stderr.");
+        char digits[20];
+        uint32_t nd = 0;
+        uint64_t v = tid;
+        do {
+            digits[nd++] = static_cast<char>('0' + (v % 10u));
+            v /= 10u;
+        } while (v != 0 && nd < sizeof(digits));
+        while (nd > 0) putc(digits[--nd]);
+        puts(".txt");
+    }
+    out[n] = '\0';
+}
 
 namespace {
 
@@ -58,9 +90,22 @@ void build_task_name(const char* path, char* out, uint32_t cap)
     out[n] = '\0';
 }
 
-/* ── fd 0/1/2：标准文件安装（0.2.0.x D-3 / D15）──
- * 依次打开 `/stdin.txt`（只读）、`/stdout.txt`（写 + truncate）、
- * `/stderr.txt`（写 + truncate），并装成 fd 0/1/2。
+/* 深拷贝 view 内绝对路径（归 PCB；process_release_resources 释放）。 */
+char* dup_process_path(const char* path)
+{
+    if (path == nullptr) return nullptr;
+    uint64_t len = 0;
+    while (path[len] != '\0') ++len;
+    char* copy = new char[len + 1];
+    if (copy == nullptr) return nullptr;
+    for (uint64_t i = 0; i <= len; ++i) copy[i] = path[i];
+    return copy;
+}
+
+/* ── fd 0/1/2：标准文件安装（D1，2026-12-18；替代 D-3 / D15 全局三文件）──
+ * 依次打开 `/stdin.txt`（只读，共享空桩）、`/stdout.<tid>.txt`、
+ * `/stderr.<tid>.txt`（写 + O_CREAT|O_TRUNC），并装成 fd 0/1/2。
+ * tid 由提前构造的 leader 给出（task::basic_constructor 先于本函数）。
  *
  * 为什么断言 fd 顺序：PCB 刚 new，fd 表必然为空，第一个 alloc 只能是 0。
  * 不是 0/1/2 = 表被别处污染（内部错误），宁可回滚也不让进程带着错位的
@@ -71,24 +116,26 @@ void build_task_name(const char* path, char* out, uint32_t cap)
 int install_stdio_fds(process* p, vfs_view_t* view)
 {
     struct std_file {
-        const char* path;
+        char        path[64];
         uint32_t    flags;
     };
-    /* 数组顺序即 fd 号。O_TRUNC 让每次 spawn 清空上一次的输出；uexec 在
-     * 下一次 spawn 之前就同步收尸 + dump，所以本次输出不会被下一次清掉。 */
-    static const std_file kFiles[3] = {
-        {"/stdin.txt",  O_RDONLY},
-        {"/stdout.txt", O_WRONLY | O_TRUNC},
-        {"/stderr.txt", O_WRONLY | O_TRUNC},
-    };
+    /* 数组顺序即 fd 号。tid 单调不复用，因此输出文件不会被下一任覆盖；
+     * O_CREAT|O_TRUNC 保证首次建立为空、历史文件保持不动（名称按 tid 唯一）。 */
+    std_file files[3];
+    user_stdio_file_path(files[0].path, sizeof(files[0].path), 0, p->pid);
+    user_stdio_file_path(files[1].path, sizeof(files[1].path), 1, p->pid);
+    user_stdio_file_path(files[2].path, sizeof(files[2].path), 2, p->pid);
+    files[0].flags = O_RDONLY;
+    files[1].flags = O_WRONLY | O_CREAT | O_TRUNC;
+    files[2].flags = O_WRONLY | O_CREAT | O_TRUNC;
 
     for (uint32_t want = 0; want < 3; ++want) {
         file_t* f = nullptr;
-        const int oret = vfs_open(view, nullptr, kFiles[want].path,
-                                  kFiles[want].flags, 0644, &f);
+        const int oret = vfs_open(view, nullptr, files[want].path,
+                                  files[want].flags, 0644, &f);
         if (oret < 0) {
             pr_err("[uproc] stdio open %s (fd %u) failed rc=%d\n",
-                   kFiles[want].path, (unsigned)want, oret);
+                   files[want].path, (unsigned)want, oret);
             return oret;
         }
 
@@ -96,7 +143,7 @@ int install_stdio_fds(process* p, vfs_view_t* view)
         const int aret = vfs_fd_alloc(p, f, &fd);
         if (aret < 0) {
             pr_err("[uproc] stdio fd alloc %s failed rc=%d\n",
-                   kFiles[want].path, aret);
+                   files[want].path, aret);
             vfs_file_put(f);          /* alloc 失败不消费引用 */
             return aret;
         }
@@ -113,6 +160,7 @@ int install_stdio_fds(process* p, vfs_view_t* view)
  * 成功返回 PCB；失败返回 nullptr，且镜像与部分对象已释放（零残留）。
  * view 借用：成功时进程取 1 个引用（收尸时 process_release_resources put）。 */
 process* create_process_objects(elf_image& img, const char* task_name,
+                                const char* path, uint32_t proc_flags,
                                 vfs_view_t* view)
 {
     process* p = new process{};
@@ -135,28 +183,15 @@ process* create_process_objects(elf_image& img, const char* task_name,
         path_get(p->cwd);
     }
 
-    /* ── fd 0/1/2：标准文件（D-3 / D15）──
-     * 有 view + 根才装；view == nullptr 时跳过（进程无 VFS，uexec 本来就会
-     * 先失败）。标准文件缺一个就整体失败：宁可 spawn 报 -ENOMEM/-ENOENT，
-     * 也不给进程一个「以为 stdout 是文件、其实是 EBADF」的半吊子起点。 */
-    if (view != nullptr && view->root != nullptr) {
-        const int sret = install_stdio_fds(p, view);
-        if (sret < 0) {
-            pr_err("[uproc] install stdio fds failed rc=%d -> rollback\n", sret);
-            process_release_resources(p, nullptr);   /* 排空 fd 表 + 放 view */
-            elf_image_release(&img);                 /* 镜像尚未转移 */
-            return nullptr;
-        }
-    }
-    /* 装载文件 inode 所有权：PCB 从此刻起负责归还（teardown 中 interval
-     * 全部 teardown 之后再 vfs_inode_put）；转移后 img 不再持有它。 */
-    p->image_inode = img.inode;
-    img.inode = nullptr;
-
+    /* ── leader / tid 先行（D1，2026-12-18）──
+     * tid 是 stdio 文件名的一部分，所以 task::basic_constructor 必须在
+     * install_stdio_fds 之前；先挂上 p->threads，失败回滚由统一 teardown
+     * 摘除/释放（leader 已构造则一定在链上）。 */
     p->leader = task::basic_constructor(task_name);
     if (p->leader == nullptr) {
         pr_err("[uproc] task alloc failed\n");
         process_release_resources(p, nullptr);
+        elf_image_release(&img);                 /* 镜像尚未转移 */
         return nullptr;
     }
     p->pid = p->leader->get_tid();
@@ -165,6 +200,35 @@ process* create_process_objects(elf_image& img, const char* task_name,
      * threads_lock 内追加。 */
     p->threads = p->leader;
     p->thread_count = 1;
+
+    /* 登记树字段（D5/D6）：pid 已分配即填齐，插入后只读。 */
+    p->proc_flags = proc_flags;
+    p->path = dup_process_path(path);
+    if (p->path == nullptr) {
+        pr_err("[uproc] path deep copy failed\n");
+        process_release_resources(p, nullptr);
+        elf_image_release(&img);
+        return nullptr;
+    }
+    p->launch_us = ktime::get_microsecond_stamp();
+
+    /* ── fd 0/1/2：标准文件（D1：/stdin.txt 共享 + per-tid stdout/stderr）──
+     * 有 view + 根才装；view == nullptr 时跳过（进程无 VFS，uexec 本来就会
+     * 先失败）。标准文件缺一个就整体失败：宁可 spawn 报 -ENOMEM/-ENOENT，
+     * 也不给进程一个「以为 stdout 是文件、其实是 EBADF」的半吊子起点。 */
+    if (view != nullptr && view->root != nullptr) {
+        const int sret = install_stdio_fds(p, view);
+        if (sret < 0) {
+            pr_err("[uproc] install stdio fds failed rc=%d -> rollback\n", sret);
+            process_release_resources(p, nullptr);   /* 排空 fd 表 + 放 view + 放 task */
+            elf_image_release(&img);                 /* 镜像尚未转移 */
+            return nullptr;
+        }
+    }
+    /* 装载文件 inode 所有权：PCB 从此刻起负责归还（teardown 中 interval
+     * 全部 teardown 之后再 vfs_inode_put）；转移后 img 不再持有它。 */
+    p->image_inode = img.inode;
+    img.inode = nullptr;
 
     p->as = new AddressSpace{};
     if (p->as == nullptr) {
@@ -186,6 +250,15 @@ process* create_process_objects(elf_image& img, const char* task_name,
         return nullptr;
     }
     p->vm->address_space = p->as;
+
+    /* ── 进程登记树（D5）：对象构造完成、pid 已分配，先于 launch_process 插入。
+     * 插入失败/后续建页/launch 失败都由 process_release_resources 幂等摘除。 */
+    if (!process_registry_insert(p)) {
+        pr_err("[uproc] process registry insert failed pid=%llu\n",
+               static_cast<unsigned long long>(p->pid));
+        process_release_resources(p, nullptr);
+        return nullptr;
+    }
 
     pr_info("[uproc] pid=%llu as=%p vm=%p\n",
             static_cast<unsigned long long>(p->pid),
@@ -270,7 +343,8 @@ uint64_t creat_user_process(const user_process_creating_package* pkg, KURD_t* ku
         task_name = default_name;
     }
 
-    process* p = create_process_objects(img, task_name, pkg->view);
+    process* p = create_process_objects(img, task_name, pkg->path,
+                                        pkg->proc_flags, pkg->view);
     if (p == nullptr) {
         /* create_process_objects 已把镜像释放（或转移后由 teardown 释放）。 */
         return fail(uproc::fail(uproc::ENOMEM, uproc::ev::PROCESS));

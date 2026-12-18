@@ -14,6 +14,7 @@
 #include "Scheduler/task.h"
 #include "Scheduler/task_pool.h"
 #include "Scheduler/process.h"
+#include "Scheduler/process_registry.h"  // D5：释放 PCB 前从登记树摘除
 #include "Scheduler/scheduler_types.h"
 #include "Scheduler/fpu_switch.h"   // WP2：退出前回收每任务 xstate 区
 
@@ -101,6 +102,11 @@ void release_thread_tcb(task* t, process_release_report* report)
 void process_release_resources(process* p, process_release_report* report)
 {
     if (p == nullptr) return;
+
+    /* ── 0) 进程登记树摘除（D5）：先于一切资源拆除与 PCB 释放，使该 tid
+     * 立刻不可查（kshell 重查按 TID_NOT_FOUND）。erase_node 幂等：创建早期
+     * 失败尚未插入时返回 false，不 panic。 */
+    (void)process_registry_erase(p);
 
     /* ── 1) 逐段拆 VMA：pop（持表写锁）→ 锁外撤 PTE → teardown ── */
     if (p->vm != nullptr) {
@@ -211,6 +217,11 @@ void process_release_resources(process* p, process_release_report* report)
         p->view = nullptr;
     }
 
-    /* ── 7) PCB 最后释放（所有指向它的资源已归还）── */
+    /* ── 7) PCB 最后释放（所有指向它的资源已归还）──
+     * path 是 PCB 自己 new[] 的深拷贝（D5），与 PCB 同处释放。 */
+    if (p->path != nullptr) {
+        delete[] p->path;
+        p->path = nullptr;
+    }
     delete p;
 }

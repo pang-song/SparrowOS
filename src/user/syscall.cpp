@@ -2606,9 +2606,10 @@ int64_t do_pwrite(process* p, x64_standard_context_v2* frame)
  * 返回：实际写入的字节数（可能 short write）；fd 越界或不存在 → -EBADF；
  *       buf 坏页 / 不可读 → -EFAULT。
  *
- * **0.2.0.x D-3 起 fd1/2 是普通 tmpfs 文件**：进程创建时装上的
- * `/stdout.txt` / `/stderr.txt`（O_WRONLY|O_TRUNC）。用户可见输出由
- * uexec 收尸后从这两个文件 dump 到 kshell 切片（见 user/uexec.cpp）；
+ * **0.2.0.x D-3 / D1（2026-12-18）起 fd1/2 是普通 tmpfs 文件**：进程创建
+ * 时按 leader tid 装上 `/stdout.<tid>.txt` / `/stderr.<tid>.txt`
+ * （O_WRONLY|O_CREAT|O_TRUNC）。用户可见输出由 uexec 收尸后从这两个文件
+ * dump 到 kshell 切片（见 user/uexec.cpp）；
  * 0.1 的 out_ring 已随 0.2.0.x 补票整体删除。
  * ════════════════════════════════════════════════════════════════════════ */
 int64_t do_write(process* p, x64_standard_context_v2* frame)

@@ -66,7 +66,17 @@ struct user_process_creating_package {
     /* 进程的 namespace（借入）。nullptr = 无 view（装载直接失败 -ENOENT，
      * 不做无 VFS 的进程）。本函数成功时对 view 取 1 个引用；失败不消费。 */
     struct vfs_view_t* view = nullptr;
+
+    /* 进程标记位（D6，2026-12-18）：写入 PCB::proc_flags；kshell 创生时置
+     * PROC_FLAG_KSH_SPAWNED（定义在 Scheduler/process.h）。 */
+    uint32_t proc_flags = 0;
 };
+
+/* D1（2026-12-18）：stdin/stdout/stderr 的 view 内规范路径。
+ * fd 0 → `/stdin.txt`（全进程共享空桩）；fd 1 → `/stdout.<tid>.txt`；
+ * fd 2 → `/stderr.<tid>.txt`。out 保证 NUL 结尾（cap 不足时截断）。
+ * 创建期 install_stdio_fds 与 kshell 侧 dump（uexec / 后续 logs）共用。 */
+void user_stdio_file_path(char* out, uint32_t cap, uint32_t fd, uint64_t tid);
 
 /* 成功返回 tid（> 0），失败返回 INVALID_TID。
  *

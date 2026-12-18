@@ -6,6 +6,7 @@
 #include "Scheduler/obs.h"        // mem_obs：匿名页账本
 #include "util/lock.h"            // spinlock_cpp_t（线程集合锁）
 #include "lib/rb_map.h"           // rb_map<uint32_t, file_t*>（fd 表）
+#include "lib/Ktemplats.h"        // RBIntrusiveNode（进程登记树钩子）
 #include "Scheduler/sleep_sync.h" // kmutex（fd_lock：可睡眠叶锁）
 #include "vfs/path.h"             // path_t（cwd：mnt + dentry 引用）
 
@@ -49,11 +50,32 @@ struct termination_record_t {
     uint64_t rip      = 0;   // 故障指令 RIP
 };
 
-struct process {
+/* 天子门生标记位（D6）：只有 kshell 创生且带此 flag 的岛允许 kshell kill。
+ * 常量放这里（与 PCB 的 proc_flags 同处），不另开 process_flags.h。 */
+inline constexpr uint32_t PROC_FLAG_KSH_SPAWNED = 1u << 0;
+
+/* 进程登记树钩子（D5，2026-12-18）：全局侵入式红黑树按主线程 tid 排序。
+ * reg_node 内嵌在 PCB 里（零分配）；值初始化 = 未入树（queued=false）。
+ * pid / proc_flags / path 一旦插入即只读；erase_node 幂等。
+ *
+ * 为什么和 task_sched_links 一样用标准布局基类：process 有 kmutex/rb_map 等
+ * 非平凡成员，不是 standard-layout；offsetof(process, reg_node) 会触发
+ * -Winvalid-offsetof。节点放标准布局基类后，owner() 在基类上做 offsetof
+ * 再 static_cast 下转回 process（与 task.h 同款手法，零告警、零成本）。 */
+struct process_reg_links {
+    Ktemplats::RBIntrusiveNode reg_node{};
+};
+
+struct process : process_reg_links {
     // ── 身份 ──
     uint64_t pid           = 0;       // = leader->get_tid()（保留旧语义）
     uint64_t tgid          = 0;       // 线程组 id；v1 恒等于 pid
     task*    leader        = nullptr; // 线程组首线程；解绑 / 回收前始终有效
+
+    // ── 进程登记树字段（D5/D6）──
+    uint32_t proc_flags    = 0;       // bit0 = PROC_FLAG_KSH_SPAWNED
+    char*    path          = nullptr; // 深拷贝的 view 内绝对路径（procs 展示）
+    uint64_t launch_us     = 0;       // 创建时刻（procs elapsed）
 
     // ── 线程集合（1:N，0.1）──
     // 侵入式单链表，节点 = task::next_thread。表头 + 计数由 threads_lock 保护；

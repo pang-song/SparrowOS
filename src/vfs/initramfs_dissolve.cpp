@@ -415,7 +415,8 @@ int initramfs_dissolve(vfs_view_t* view)
     }
 
     /* inode 需求：已有根 1 + 新目录 + 新文件 + 3 个 stdio 文件安全余量
-     * （stdio 在溶解后创建：/stdin.txt /stdout.txt /stderr.txt）。
+     * （溶解后只预建 `/stdin.txt`；余量同时给后续 per-tid stdout/stderr 留量，
+     * D1 2026-12-18）。
      * 数据页：仅非跳过文件 ceil(size/4096)；stdio 是空文件，占 0 页。 */
     uint64_t need_inodes = 1;
     if (!add_sat_u64(need_inodes, plan.dirs, &need_inodes) ||

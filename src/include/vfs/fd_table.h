@@ -13,8 +13,9 @@
  * 不在这里加「够用就好」的假上限。
  *
  * **D12 已废止（2026-12-14，D-3）**：0/1/2 不再是 console 特例，而是普通
- * 表项——进程创建时依次装上 `/stdin.txt`（只读）、`/stdout.txt`、
- * `/stderr.txt`（写、spawn 前 truncate）。`read(0)` 读到空文件即 0（EOF），
+ * 表项——进程创建时依次装上共享 `/stdin.txt`（只读）、按 tid 命名的
+ * `/stdout.<tid>.txt`、`/stderr.<tid>.txt`（写、O_CREAT|O_TRUNC；D1
+ * 2026-12-18）。`read(0)` 读到空文件即 0（EOF），
  * `close(1)` 合法。`process::out[2]` 环不再服务用户输出（D-4 清理环代码）。
  *
  * 锁：`process::fd_lock`（`kmutex`，可睡眠，叶锁）。锁内只做树操作 +

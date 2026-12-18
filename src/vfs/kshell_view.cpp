@@ -6,9 +6,10 @@
  *     + vfs_mount_tmpfs(view, "/")，设置 g_kshell_view 与 limits；只建根、
  *     不建标准文件。kernel_start 在 BSP 单线程段早期调用（AP bring-up 前），
  *     B3 的 initramfs 溶解随后写进这棵根；
- *   · vfs_kshell_view_stdio_init：幂等建 /stdin.txt /stdout.txt /stderr.txt
- *     （D-3）并置 g_stdio_ready；要求 root 已就绪。B3 溶解完成后（或旧
- *     kshell 懒初始化路径）调用；
+ *   · vfs_kshell_view_stdio_init：幂等建共享空桩 `/stdin.txt`（D1，
+ *     2026-12-18：per-tid stdout/stderr 文件改由 process_create 按 tid
+ *     O_CREAT 打开，根下不再预建全局模板）并置 g_stdio_ready；要求 root
+ *     已就绪。B3 溶解完成后（或旧 kshell 懒初始化路径）调用；
  *   · vfs_kshell_view_init：两阶段组合入口（兼容旧调用方）；
  *   · vfs_kshell_view_acquire / borrow / stdio_ready / limits：语义不变。
  *
@@ -43,8 +44,9 @@ vfs_view_t* g_kshell_view = nullptr;
 uint64_t g_root_max_pages  = VFS_KSHELL_ACCLAIM_DEFAULT_PAGES;
 uint64_t g_root_max_inodes = VFS_KSHELL_ROOT_MAX_INODES;
 
-/* 0.2.0.x D-3：三个标准文件（/stdin.txt /stdout.txt /stderr.txt）是否全部
- * 建好。false 时 uexec 不做输出 dump（避免每跳都刷一行 ENOENT）。 */
+/* D1（2026-12-18）：共享 stdin 空桩（/stdin.txt）是否已建好（stdout/stderr
+ * 改为 per-tid 文件，不再在根下预建）。false 时 uexec 不做输出 dump（避免
+ * 每跳都刷一行 ENOENT）。 */
 bool g_stdio_ready = false;
 
 /* 建一个标准文件（幂等：O_CREAT 不带 O_TRUNC，已存在直接打开）。
@@ -201,17 +203,17 @@ int vfs_kshell_view_stdio_init()
         return -static_cast<int>(EINVAL_V);
     }
 
-    /* ── 标准文件（D-3 / D15）：fd 0/1/2 的落点 ──
+    /* ── 标准输入空桩（D1）：只有 `/stdin.txt` 在根下预建 ──
      * 幂等建法（O_CREAT 不带 O_TRUNC）：已存在就只打开再放掉，不抹内容。
-     * 任一个失败 → g_stdio_ready=false（uexec 的 dump 跳过、process_create
-     * 的 fd 安装会失败），但**不阻止 kshell 启动**——VFS 不可用不该连 shell
-     * 一起死掉，错误通过 WARNING + stdio_ready=false 暴露。 */
-    int sret = ensure_std_file(g_kshell_view, "/stdin.txt", O_RDONLY | O_CREAT);
-    if (sret == 0) sret = ensure_std_file(g_kshell_view, "/stdout.txt", O_WRONLY | O_CREAT);
-    if (sret == 0) sret = ensure_std_file(g_kshell_view, "/stderr.txt", O_WRONLY | O_CREAT);
+     * `/stdout.<tid>.txt` / `/stderr.<tid>.txt` 由 process_create 的
+     * install_stdio_fds 按 tid 用 O_CREAT|O_TRUNC 现场建立（tid 唯一不复用）。
+     * 失败 → g_stdio_ready=false（uexec 的 dump 跳过、process_create 的 fd
+     * 安装会失败），但**不阻止 kshell 启动**——VFS 不可用不该连 shell 一起
+     * 死掉，错误通过 WARNING + stdio_ready=false 暴露。 */
+    const int sret = ensure_std_file(g_kshell_view, "/stdin.txt", O_RDONLY | O_CREAT);
     g_stdio_ready = (sret == 0);
 
-    pr_notice("[vfs] kshell_view stdio %s (stdin.txt/stdout.txt/stderr.txt)\n",
+    pr_notice("[vfs] kshell_view stdio %s (stdin.txt)\n",
               g_stdio_ready ? "ready" : "UNAVAILABLE");
     return sret;
 }

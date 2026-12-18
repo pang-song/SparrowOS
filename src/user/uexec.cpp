@@ -138,11 +138,12 @@ process* find_process(uint64_t tid)
     return t->uctx->proc;
 }
 
-/* ── 0.2.0.x D-3：收尸后 dump 标准输出文件 ──
- * 用户 fd1/2 现在是 `/stdout.txt` / `/stderr.txt`（进程创建时装上、
- * spawn 前 truncate）。收尸完成（进程的 fd 已关、inode 只剩 view 根里的
- * 名字引用）后，kshell 线程在这里把内容重放到会话切片——这就是用户程序
- * 的可见输出通道，取代 0.1 的 out_ring drain。
+/* ── D1（2026-12-18）：收尸后 dump 标准输出文件 ──
+ * 用户 fd1/2 现在是 `/stdout.<tid>.txt` / `/stderr.<tid>.txt`（进程创建时
+ * 按 leader tid 装上、O_CREAT|O_TRUNC 建空；tid 单调不复用，历史不被覆盖）。
+ * 收尸完成（进程的 fd 已关、inode 只剩 view 根里的名字引用）后，kshell
+ * 线程在这里把内容重放到会话切片——这就是用户程序的可见输出通道，取代
+ * 0.1 的 out_ring drain。
  *
  * 两个细节：
  *   · **空文件不打印头**：避免每次 spawn 都留一行空的 `[uexec] stdout:`；
@@ -413,6 +414,7 @@ KURD_t user_uexec_run(const char* path, uint64_t timeout_us, exec_log_slice& out
     pkg.affinity   = mt_cpu_mask;
     pkg.name       = nullptr;
     pkg.view       = view;   /* 借入：创建成功时进程自取一份，失败不消费 */
+    pkg.proc_flags = PROC_FLAG_KSH_SPAWNED;   /* D6：kshell 天子门生标记 */
 
     KURD_t ck{};
     const uint64_t tid = creat_user_process(&pkg, &ck);
@@ -471,7 +473,7 @@ KURD_t user_uexec_run(const char* path, uint64_t timeout_us, exec_log_slice& out
 
     if (zr == ZOMBIE_DEAD) {
         /* 收尸前只做「读 PCB 权威字段」的打印；用户输出已经在 reap 之后
-         * 从 /stdout.txt、/stderr.txt dump（见下方 D-3 段）。 */
+         * 从 /stdout.<tid>.txt、/stderr.<tid>.txt dump（见下方 D1 段）。 */
         process* p = find_process(tid);
 
         out.print(klog::level::NOTICE,
@@ -516,17 +518,21 @@ KURD_t user_uexec_run(const char* path, uint64_t timeout_us, exec_log_slice& out
                   static_cast<long long>(fpa_pages_after) -
                       static_cast<long long>(fpa_pages_before));
 
-        /* ── D-3：用户输出从 /stdout.txt、/stderr.txt 重放 ──
+        /* ── D1：用户输出从 /stdout.<tid>.txt、/stderr.<tid>.txt 重放 ──
          * 必须在收尸完成之后：此时进程 fd 已全部关闭，文件只剩 view 根里的
-         * 名字引用；下一次 spawn 的 O_TRUNC 也在本函数返回之后才发生。
+         * 名字引用；tid 不复用，下一任 spawn 不会覆盖本文件。
          * 拿不到 view（初始化失败）或标准文件没建好 → 跳过 dump，不报错：
          * 进程本身已经成功收尸，输出通道的缺失已由 kshell_view 的 WARNING
          * + stdio UNAVAILABLE 行暴露过。 */
         if (vfs_kshell_view_stdio_ready()) {
             vfs_view_t* dv = vfs_kshell_view_acquire();
             if (dv != nullptr) {
-                dump_std_file(out, dv, "stdout", "/stdout.txt");
-                dump_std_file(out, dv, "stderr", "/stderr.txt");
+                char stdout_path[64];
+                char stderr_path[64];
+                user_stdio_file_path(stdout_path, sizeof(stdout_path), 1, tid);
+                user_stdio_file_path(stderr_path, sizeof(stderr_path), 2, tid);
+                dump_std_file(out, dv, "stdout", stdout_path);
+                dump_std_file(out, dv, "stderr", stderr_path);
                 vfs_view_put(dv);
             }
         }

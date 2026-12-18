@@ -302,8 +302,9 @@ extern "C" void kernel_start()
     //   此时 init 资产视图（initramfs movable）、FPA、kpool/kemalloc 均已就绪，
     //   且仍是单 BSP、无调度器；vfs_view_create 的 dcache/inode_hash 双桶在此
     //   分配。B3 的 initramfs 溶解紧接在这里调用（写进同一棵 tmpfs 根），
-    //   溶解完成后再由 vfs_kshell_view_stdio_init 建标准文件，避免与镜像内
-    //   同名文件冲突；在此之前 stdio_ready=false（uexec 据此跳过 dump）。
+    //   溶解完成后再由 vfs_kshell_view_stdio_init 建共享 `/stdin.txt` 空桩
+    //   （D1：per-tid stdout/stderr 由 process_create 现场 O_CREAT），避免与
+    //   镜像内同名文件冲突；在此之前 stdio_ready=false（uexec 据此跳过 dump）。
     //   fail-closed：根建不出来或溶解失败都不能带着空根/半棵树进入 kshell，
     //   直接 boot fatal；stdio 建失败保持 B2 语义（只置 stdio_ready=false，
     //   不阻止 kshell 启动）。
@@ -339,8 +340,9 @@ extern "C" void kernel_start()
             init_fatal::halt(SRC_LOC());
         }
 
-        /* 溶解之后再建 /stdin.txt /stdout.txt /stderr.txt（幂等；同名镜像
-         * 文件已存在时只打开不截断）。失败保持既有语义：不 fatal。 */
+        /* 溶解之后再建共享 `/stdin.txt` 空桩（幂等；同名镜像文件已存在时
+         * 只打开不截断；per-tid stdout/stderr 由 process_create 现场建）。
+         * 失败保持既有语义：不 fatal。 */
         const int stdio_rc = vfs_kshell_view_stdio_init();
         if (stdio_rc != 0) {
             init_printk("[WARN] vfs kshell_view stdio_init failed rc=%d "

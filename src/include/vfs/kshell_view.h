@@ -43,15 +43,16 @@ inline constexpr uint64_t VFS_KSHELL_ROOT_MAX_INODES       = 512;
 /* 幂等：root 已初始化直接 0。
  * 创建 view（refcount=1，kshell 持有）+ vfs_mount_tmpfs(view, "/", opts)，
  * 解析 boot.cfg 旋钮/initramfs 尺寸上限并设置 g_kshell_view 与 limits。
- * **只建根与挂载**，不创建三个标准文件（由 vfs_kshell_view_stdio_init 负责）。
+ * **只建根与挂载**，不创建 stdio 标准文件（由 vfs_kshell_view_stdio_init 负责）。
  * 失败返回 -errno，且全局保持 nullptr（不阻止 kshell 启动；kernel_start 侧
  * 按 fail-closed 自行 halt）。 */
 int vfs_kshell_view_root_init();
 
 /* 幂等：stdio 已就绪直接 0；要求 root 已初始化（否则 -EINVAL）。
- * 幂等创建 `/stdin.txt`（空、只读）、`/stdout.txt`、`/stderr.txt`（写），
- * 三个都成功置 g_stdio_ready=true；不卸载/重建根。失败返回 -errno 且
- * g_stdio_ready=false（不阻止 kshell 启动）。 */
+ * D1（2026-12-18）：幂等创建共享空桩 `/stdin.txt`（空、只读）并置
+ * g_stdio_ready=true；per-tid `/stdout.<tid>.txt` / `/stderr.<tid>.txt` 由
+ * process_create 按 tid 现场 O_CREAT|O_TRUNC。不卸载/重建根。失败返回
+ * -errno 且 g_stdio_ready=false（不阻止 kshell 启动）。 */
 int vfs_kshell_view_stdio_init();
 
 /* 兼容组合入口：root_init + stdio_init。
@@ -59,9 +60,8 @@ int vfs_kshell_view_stdio_init();
  * stdio 失败保持旧语义（返回 0，g_stdio_ready=false）。 */
 int vfs_kshell_view_init();
 
-/* 0.2.0.x D-3：三个标准文件是否全部就绪（`/stdin.txt` / `/stdout.txt` /
- * `/stderr.txt` 都建成功）。未初始化 / 任一建失败 → false。
- * uexec 用它决定「收尸后 dump 输出文件」是否值得尝试；process_create
+/* D1（2026-12-18）：共享 `/stdin.txt` 空桩是否就绪。未初始化 / 建失败 →
+ * false。uexec 用它决定「收尸后 dump 输出文件」是否值得尝试；process_create
  * 用它区分「view 有但 stdio 缺」的内部错误。 */
 bool vfs_kshell_view_stdio_ready();
 

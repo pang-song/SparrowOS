@@ -12,6 +12,7 @@ set(Scheduler_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/user_process.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/user_task.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/process_teardown.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/process_registry.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/fpu_switch.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/tls_switch.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/sched_kshell_commands.cpp
