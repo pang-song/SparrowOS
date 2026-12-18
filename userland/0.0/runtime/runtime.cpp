@@ -26,6 +26,12 @@
  * （ucongruent / ucompat 用宽松脚本，也共享同一 runtime，同样受益。） */
 extern "C" __attribute__((used)) char uabi_rw_anchor = 0;
 
+/* 初始栈入口 rsp 快照（stack_probe 验收用）：_start 在 16 对齐 rsp 之前
+ * 把内核交付的原始 rsp 原样存进本 BSS 变量，其它程序不读无副作用。 */
+extern "C" {
+__attribute__((used)) unsigned long uabi_initial_rsp;
+}
+
 /* ------------------------------------------------------------------ */
 /* 类型：不用任何标准头，全部用内建类型                                 */
 /* ------------------------------------------------------------------ */
@@ -386,6 +392,7 @@ asm(
     ".globl _start\n"
     ".type  _start,@function\n"
     "_start:\n"
+    "    movq %rsp, uabi_initial_rsp(%rip)\n"
     "    andq $-16, %rsp\n"
     "    xorl %ebp, %ebp\n"
     "    call __user_start\n"

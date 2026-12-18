@@ -69,6 +69,56 @@ const kshell_v2_help_t g_help_texts[] = {
       "  · 成功后后续条目保持原有升序；成功静默。\n"
       "  · 只改会话表，不影响已启动进程。SAFE。" },
 
+    // ── 群岛进程容器（kshell_proc_commands.cpp，跳 3）──
+    { "run",
+      "run <path> [args...] [--mt_cpu_mask 0x<hex>]\n"
+      "  示例: run /tests/stack_probe a b c\n"
+      "  示例: run --mt_cpu_mask 0x3 /tests/uhello 7",
+      "异步造岛：按 view 内绝对路径装载用户 ELF 并发布到目标核 ready_queue，\n"
+      "  立即返回 `RUN tid=.. path=..`，不等待、不收尸（收尸用 wait）。\n"
+      "  · path 必须以 '/' 开头、长度 ≤255；argv[0]=path，后续 token 依次为 args；\n"
+      "    argc 上限 16（含 argv[0]）、单串含 NUL ≤256 B；\n"
+      "  · envp 来自当前 kshell 会话环境表现场快照（env/setenv/unsetenv 之后生效，\n"
+      "    不影响已启动进程）；表 >32 条时拒绝；\n"
+      "  · 进程打 PROC_FLAG_KSH_SPAWNED（天子门生标记），stdio 按 leader tid 独立成\n"
+      "    /stdout.<tid>.txt 与 /stderr.<tid>.txt；\n"
+      "  · --mt_cpu_mask 可放在路径/参数前后、只能出现一次；值必须 0x/0X + 1..16 位\n"
+      "    hex，0=不限制；高位超出在线核 → EINVAL；\n"
+      "  · 失败打印原因并返回失败。WARNING。" },
+
+    { "wait",
+      "wait <tid> <max_us>\n"
+      "  示例: wait 42 5000000\n"
+      "  示例: wait 42 0",
+      "收岛闭环（D3）：等 tid 死亡 → 打印证据 → 收尸 → dump 该岛 stdio。\n"
+      "  · 必须正好 2 个参数（token_count==3）；max_us 必填无默认，单位微秒，\n"
+      "    上限 600000000（10 min），超上限拒绝不钳位；0 = nop（只查一次不睡）；\n"
+      "  · 轮询 zombie_observe + kthread_sleep_hres(min(1ms, remaining))，提前死亡\n"
+      "    下一个轮询点返回，after_us 为实际等待时长；\n"
+      "  · 用户进程按 leader tid 查登记树、打印 time_bank/termination/obs/threads\n"
+      "    证据后 release_user_process，随后 dump /stdout.<tid>.txt、/stderr.<tid>.txt；\n"
+      "    内核线程 / 无 PCB 线程走 release_kthread（TASK_STILL_ON_CPU 有界重试）；\n"
+      "  · 超时打印 `WAIT timeout tid=.. after_us=..` 并返回失败，任务保留可再 wait；\n"
+      "  · 已收尸/未知 tid 打印 TID_NOT_FOUND 并返回失败。SAFE。" },
+
+    { "procs",
+      "procs\n"
+      "  （无参数）",
+      "天子门生视角：中序遍历全局进程登记树（按 leader tid 升序），\n"
+      "  只列带 PROC_FLAG_KSH_SPAWNED 的岛——tid / path / state / exit / elapsed_us。\n"
+      "  · state: running（PCB zombie 未置位）或 zombie（等待 wait 收尸）；\n"
+      "  · elapsed_us = 当前单调微秒 - launch_us；\n"
+      "  · 区别于 ps（task_pool 全量快照，含内核线程与他人任务）；\n"
+      "  · 快照在 process_registry_lock 内拷贝字段，锁外打印；只读 SAFE。" },
+
+    { "logs",
+      "logs <tid>\n"
+      "  示例: logs 42",
+      "按 tid 读取该岛的标准输出文件并 dump 到会话切片（运行中也能读）。\n"
+      "  · 路径按 /stdout.<tid>.txt、/stderr.<tid>.txt 拼接（tag=leader tid）；\n"
+      "  · 文件不存在打印 WARNING；空文件不打印头（与 wait/uexec dump 纪律一致）；\n"
+      "  · wait 收尸后文件仍保留在 tmpfs 根，可随时再读历史。只读 SAFE。" },
+
     // ── 内存操作（mem_kshell_commands.cpp）──
     { "palloc",
       "palloc <size_bytes> [align_log2]\n"

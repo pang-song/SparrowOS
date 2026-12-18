@@ -98,6 +98,9 @@ target_compile_definitions(ul_${GEN_TAG}_ufault_gp PRIVATE UF_KIND=4)
 # 用户栈懒补页 / 零初始化验收（配合 8 MiB 栈区间 + #PF 懒分配）。
 ul00_app(ustack apps/ustack/ustack.cpp)
 
+# 验收件一号：读初始栈打印 argc/argv/envp/auxv（draft §10.5 / §11.4）。
+ul00_app(stack_probe apps/stack_probe/stack_probe.cpp)
+
 # 非页对齐 FileSiz/MemSiz 验收：部分文件页零填充 + BSS 匿名零页。
 # **显式使用宽松脚本** user_relaxed.ld：默认已切页对齐 user_std.ld，
 # 本程序依赖非页对齐 FileSiz/MemSiz，属宽松 ABI 专项样本。

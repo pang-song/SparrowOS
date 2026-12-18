@@ -23,6 +23,11 @@
     {
       "dest_path": "/etc/environment",
       "src": "${PROJECT_ROOT}/scripts/kshell/environment.txt"
+    },
+    {
+      "dest_path": "/tests/stack_probe",
+      "src": "${PROJECT_ROOT}/userland/0.0/build/stack_probe",
+      "permission": "0755"
     }
   ]
 }

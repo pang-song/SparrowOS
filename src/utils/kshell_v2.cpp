@@ -360,6 +360,8 @@ void kshell_v2::register_builtin_commands()
     extern void register_vfs_kshell_v2_commands();
     // 会话环境变量 CRUD（src/utils/kshell_env_commands.cpp）
     extern void register_env_kshell_v2_commands();
+    // 群岛进程容器命令 run/wait/procs/logs（src/utils/kshell_proc_commands.cpp）
+    extern void register_proc_kshell_v2_commands();
 
     register_mem_kshell_v2_commands();
     register_intr_kshell_v2_commands();
@@ -376,6 +378,7 @@ void kshell_v2::register_builtin_commands()
     register_sched_kshell_v2_commands();
     register_vfs_kshell_v2_commands();
     register_env_kshell_v2_commands();
+    register_proc_kshell_v2_commands();
 
     // 0.2.0.1：kshell 会话级 view（空 tmpfs 根），自动挂载。
     // 失败只打一次 ERROR（由 vfs_kshell_view_init 内 pr_err 负责），不阻止

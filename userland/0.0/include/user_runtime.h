@@ -69,6 +69,9 @@ inline constexpr uint64_t UABI_PAGE_SIZE = SPARROW_PAGE_SIZE;
 
 extern "C" {
 
+/* _start 捕获的内核初始栈 rsp（16 对齐 argc 字地址；stack_probe 读）。 */
+extern unsigned long uabi_initial_rsp;
+
 /* 程序入口（每个测试程序自己实现）。 */
 void user_main();
 

@@ -1,0 +1,588 @@
+// ════════════════════════════════════════════════════════════════
+// kshell_proc_commands.cpp — kshell 群岛进程容器命令（跳 3）
+//
+// 需求来源：Docs/SparrowOS_user_call/kshell_archipelago_multiproc_draft.md
+//   §3 命令集、§5 per-tid stdio、§7 wait 口径、§9【跳 3】。
+//
+// 命令（旧 uexec 本跳保留，新旧并存一个 commit 窗口）：
+//   · run <path> [args...] [--mt_cpu_mask 0x<hex>]  — WARNING
+//       异步造岛：装载 + 入队后立即返回 `RUN tid=.. path=..`；不等待不收尸。
+//       路径 view 内绝对路径 ≤255；argv[0]=path；envp 来自会话环境表现场快照
+//       （>32 条拒绝）；proc_flags=PROC_FLAG_KSH_SPAWNED。
+//   · wait <tid> <max_us> — SAFE
+//       token_count==3 严格校验；max_us 必填、上限 10 min、0=nop。
+//       轮询 zombie_observe + kthread_sleep_hres(≤1ms)；死了打印证据 →
+//       release → dump /stdout.<tid>.txt / /stderr.<tid>.txt；超时打印
+//       `WAIT timeout tid=.. after_us=..` 并返回失败（可反复 wait）。
+//   · procs — SAFE
+//       中序遍历进程登记树，只列 PROC_FLAG_KSH_SPAWNED 的岛。
+//   · logs <tid> — SAFE
+//       按 tid 读 /stdout.<tid>.txt / /stderr.<tid>.txt 并 dump（运行中可读）。
+//
+// 并发口径：命令都在 kshell_engine 单线程跑；登记树快照在
+// process_registry_lock 内只拷贝字段，出锁后再打印/释放。证据 helper 与
+// 旧 uexec 共用 user/proc_report.cpp（tag 不同）。
+// ════════════════════════════════════════════════════════════════
+#include "shell/kshell_v2.h"
+#include "shell/kshell_env.h"
+
+#include <stdint.h>
+
+#include "log/exec_log_slice.h"
+#include "log/printk.h"
+
+#include "Scheduler/task.h"
+#include "Scheduler/process.h"
+#include "Scheduler/process_registry.h"
+#include "Scheduler/task_pool.h"
+#include "Scheduler/kthread_abi.h"
+#include "Scheduler/scheduler_types.h"
+#include "Scheduler/per_processor_scheduler.h"  // scheduler_valid_cpu_mask
+
+#include "memory/FreePagesAllocator.h"
+
+#include "arch/x86_64/cpuid_intel.h"           // fast_get_processor_id
+
+#include "ktime.h"
+
+#include "user/process_create.h"               // creat_user_process_exec / INIT_STACK_MAX_*
+#include "user/process_map.h"                  // INIT_STACK_MAX_ARGV
+#include "user/cpu_mask.h"                     // mask_valid / pick_uexec_cpu
+#include "user/proc_report.h"                  // 证据打印 / stdio dump
+#include "user/uexec_args.h"                   // parse_hex_mask / token_equals
+
+#include "vfs/kshell_view.h"                   // kshell_view acquire / stdio ready
+#include "vfs/view.h"                          // vfs_view_t / vfs_view_put
+#include "vfs/mount.h"                         // vfsmount_t -> mnt_sb
+#include "vfs/superblock.h"                    // superblock_t -> s_dev
+
+namespace {
+
+constexpr uint16_t PROC_ESRCH      = 3;
+constexpr uint16_t PROC_EIO        = 5;
+constexpr uint16_t PROC_ENOENT     = 2;
+constexpr uint16_t PROC_ENOMEM     = 12;
+constexpr uint16_t PROC_EBUSY      = 16;
+constexpr uint16_t PROC_EINVAL     = 22;
+constexpr uint16_t PROC_ETIMEDOUT  = 110;
+
+/* wait 上限：10 min（与 sleep 的 60 s 不对齐；超上限拒绝不钳位）。 */
+constexpr uint64_t WAIT_MAX_US     = 600000000ull;
+constexpr uint64_t WAIT_POLL_US    = 1000ull;
+
+namespace proc_ev {
+constexpr uint8_t LOOKUP = 1;
+constexpr uint8_t LAUNCH = 7;
+constexpr uint8_t RUN    = 8;
+constexpr uint8_t REAP   = 9;
+constexpr uint8_t WAIT   = 10;
+constexpr uint8_t LIST   = 11;
+constexpr uint8_t LOGS   = 12;
+}  // namespace proc_ev
+
+KURD_t proc_mk(uint16_t result, uint16_t reason, uint8_t ev, uint8_t level)
+{
+    return KURD_t(result, reason, module_code::USER_KERNEL_ABI, 0,
+                  ev, level, err_domain::USER);
+}
+
+KURD_t proc_fail(uint16_t reason, uint8_t ev)
+{
+    return proc_mk(result_code::FAIL, reason, ev, level_code::ERROR);
+}
+
+KURD_t proc_ok(uint8_t ev)
+{
+    return proc_mk(result_code::SUCCESS, 0, ev, level_code::INFO);
+}
+
+/* token 复制到本地 NUL 缓冲；超 cap 返回 false。 */
+bool copy_token(const token_t& tk, char* dst, size_t cap)
+{
+    if (tk.str == nullptr || dst == nullptr || cap == 0) return false;
+    if (tk.len >= cap) return false;
+    for (size_t i = 0; i < tk.len; ++i) dst[i] = tk.str[i];
+    dst[tk.len] = '\0';
+    return true;
+}
+
+bool token_is(const token_t& tk, const char* lit)
+{
+    usys_uexec::token_view v{tk.str, tk.len};
+    return usys_uexec::token_equals(v, lit);
+}
+
+/* 带 TASK_STILL_ON_CPU 有界重试的 kthread 收尸（同 kill_test 口径）。 */
+KURD_t release_kthread_retry(uint64_t tid)
+{
+    KURD_t rk{};
+    namespace fr = Scheduler::KTHREADS_EVENTS::release_kthread_results::FAIL_REASONS;
+    for (uint32_t attempt = 0; attempt < 50; ++attempt) {
+        rk = raw_analyze(release_kthread(tid));
+        if (!error_kurd(rk)) return rk;
+        if (rk.reason != fr::TASK_STILL_ON_CPU) return rk;
+        kthread_sleep_hres(2000);
+    }
+    return rk;
+}
+
+KURD_t release_user_retry(uint64_t tid)
+{
+    KURD_t rk{};
+    namespace fr =
+        Scheduler::KTHREADS_EVENTS::release_user_process_results::FAIL_REASONS;
+    for (uint32_t attempt = 0; attempt < 50; ++attempt) {
+        rk = raw_analyze(release_user_process(tid));
+        if (!error_kurd(rk)) return rk;
+        if (rk.reason != fr::TASK_STILL_ON_CPU) return rk;
+        kthread_sleep_hres(2000);
+    }
+    return rk;
+}
+
+/* dump 一个 tid 的 stdout/stderr（wait 收尸后 / logs 运行中都用同一路径）。 */
+void dump_tid_stdio(exec_log_slice& out, const char* tag, uint64_t tid)
+{
+    if (!vfs_kshell_view_stdio_ready()) return;
+    vfs_view_t* view = vfs_kshell_view_acquire();
+    if (view == nullptr) return;
+
+    char stdout_path[64];
+    char stderr_path[64];
+    user_stdio_file_path(stdout_path, sizeof(stdout_path), 1, tid);
+    user_stdio_file_path(stderr_path, sizeof(stderr_path), 2, tid);
+    proc_report_dump_std_file(out, tag, view, "stdout", stdout_path);
+    proc_report_dump_std_file(out, tag, view, "stderr", stderr_path);
+    vfs_view_put(view);
+}
+
+}  // namespace
+
+/* ── run <path> [args...] [--mt_cpu_mask 0x<hex>] ────────────── */
+KURD_t cmd_run(const line_t* line, exec_log_slice& out)
+{
+    const char* usage =
+        "usage: run <path> [args...] [--mt_cpu_mask 0x<hex>]\n"
+        "       run [--mt_cpu_mask 0x<hex>] <path> [args...]\n";
+    if (line == nullptr || line->token_count < 2) {
+        out.print(klog::level::ERROR, "%s", usage);
+        return proc_fail(PROC_EINVAL, proc_ev::LOOKUP);
+    }
+
+    char path[256];
+    bool have_path = false;
+    const char* argv[INIT_STACK_MAX_ARGV];
+    uint32_t argc = 0;
+    uint64_t mt_cpu_mask = 0;
+    bool have_mask = false;
+
+    for (uint32_t i = 1; i < line->token_count; ++i) {
+        const token_t& tk = line->tokens[i];
+        if (tk.len >= 2 && tk.str != nullptr &&
+            tk.str[0] == '-' && tk.str[1] == '-') {
+            if (!token_is(tk, "--mt_cpu_mask")) {
+                out.print(klog::level::ERROR,
+                          "run: unknown option (only --mt_cpu_mask supported)\n");
+                out.print(klog::level::ERROR, "%s", usage);
+                return proc_fail(PROC_EINVAL, proc_ev::LOOKUP);
+            }
+            if (have_mask) {
+                out.print(klog::level::ERROR,
+                          "run: --mt_cpu_mask may appear only once\n");
+                return proc_fail(PROC_EINVAL, proc_ev::LOOKUP);
+            }
+            if (i + 1 >= line->token_count) {
+                out.print(klog::level::ERROR,
+                          "run: --mt_cpu_mask requires 0x<hex>\n");
+                return proc_fail(PROC_EINVAL, proc_ev::LOOKUP);
+            }
+            const token_t& mv = line->tokens[++i];
+            uint64_t mask = 0;
+            if (!usys_uexec::parse_hex_mask(mv.str, mv.len, &mask)) {
+                out.print(klog::level::ERROR,
+                          "run: bad --mt_cpu_mask (expect 0x<1..16 hex digits>)\n");
+                return proc_fail(PROC_EINVAL, proc_ev::LOOKUP);
+            }
+            mt_cpu_mask = mask;
+            have_mask = true;
+            continue;
+        }
+
+        if (!have_path) {
+            if (tk.len == 0 || tk.len > 255 || tk.str == nullptr ||
+                tk.str[0] != '/') {
+                out.print(klog::level::ERROR,
+                          "run: path must be absolute (/...) and length <= 255\n");
+                return proc_fail(PROC_EINVAL, proc_ev::LOOKUP);
+            }
+            if (!copy_token(tk, path, sizeof(path))) {
+                out.print(klog::level::ERROR, "run: bad path token\n");
+                return proc_fail(PROC_EINVAL, proc_ev::LOOKUP);
+            }
+            argv[argc++] = path;   /* Linux 惯例：argv[0] = path */
+            have_path = true;
+            continue;
+        }
+
+        /* 用户参数（argv[1..]）。总 argv ≤ 16，单串含 NUL ≤ 256 B。 */
+        if (argc >= INIT_STACK_MAX_ARGV) {
+            out.print(klog::level::ERROR,
+                      "run: too many arguments (argv max %u incl. argv[0])\n",
+                      static_cast<unsigned>(INIT_STACK_MAX_ARGV));
+            return proc_fail(PROC_EINVAL, proc_ev::LOOKUP);
+        }
+        if (tk.str == nullptr || tk.len == 0 || tk.len > 255) {
+            out.print(klog::level::ERROR,
+                      "run: argument too long (max 255 bytes) or empty\n");
+            return proc_fail(PROC_EINVAL, proc_ev::LOOKUP);
+        }
+        /* parse_line 已把分隔符原地改成 NUL，token.str 可作 C 串借用。 */
+        argv[argc++] = tk.str;
+    }
+
+    if (!have_path) {
+        out.print(klog::level::ERROR, "%s", usage);
+        return proc_fail(PROC_EINVAL, proc_ev::LOOKUP);
+    }
+
+    const uint64_t valid_cpu_mask = scheduler_valid_cpu_mask();
+    if (!usys_aff::mask_valid(mt_cpu_mask, valid_cpu_mask)) {
+        out.print(klog::level::ERROR,
+                  "run: mt_cpu_mask=0x%llx out of valid=0x%llx\n",
+                  static_cast<unsigned long long>(mt_cpu_mask),
+                  static_cast<unsigned long long>(valid_cpu_mask));
+        return proc_fail(PROC_EINVAL, proc_ev::LAUNCH);
+    }
+
+    /* 会话环境表现场快照（借用，仅本次创建调用期间有效）。 */
+    kshell_env::envp_snapshot snap{};
+    const kshell_env::op_result er = kshell_env::kshell_session_env_snapshot(&snap);
+    if (er != kshell_env::op_result::ok) {
+        if (er == kshell_env::op_result::too_many_for_spawn) {
+            out.print(klog::level::ERROR,
+                      "run: environment table has %u entries (envp max %u)\n",
+                      static_cast<unsigned>(kshell_env::kshell_session_env_table().count),
+                      static_cast<unsigned>(kshell_env::SPAWN_ENVP_MAX));
+        } else {
+            out.print(klog::level::ERROR, "run: environment snapshot failed\n");
+        }
+        return proc_fail(PROC_EINVAL, proc_ev::LOOKUP);
+    }
+
+    /* namespace：取 kshell_view 的一个引用交给进程。 */
+    vfs_view_t* view = vfs_kshell_view_acquire();
+    if (view == nullptr) {
+        out.print(klog::level::ERROR,
+                  "run: no kshell view (vfs_kshell_view_init failed?)\n");
+        return proc_fail(PROC_ENOENT, proc_ev::LOOKUP);
+    }
+
+    user_process_creating_package pkg{};
+    pkg.path       = path;
+    pkg.launch_pid = usys_aff::pick_uexec_cpu(
+        mt_cpu_mask, fast_get_processor_id(), valid_cpu_mask);
+    pkg.affinity   = mt_cpu_mask;
+    pkg.name       = nullptr;
+    pkg.view       = view;
+    pkg.proc_flags = PROC_FLAG_KSH_SPAWNED;
+    pkg.argv       = argv;
+    pkg.argc       = argc;
+    pkg.envp       = snap.ptrs;
+    pkg.envc       = static_cast<uint32_t>(snap.count);
+
+    KURD_t ck{};
+    const uint64_t tid = creat_user_process_exec(&pkg, &ck);
+
+    /* 归还本命令的 view 引用：成功时进程已持自己的引用，失败时未消费。 */
+    const uint32_t view_id  = view->view_id;
+    const uint64_t root_dev = view->root->mnt_sb->s_dev;
+    vfs_view_put(view);
+
+    if (tid == INVALID_TID) {
+        out.print(klog::level::ERROR,
+                  "[run] create %s failed reason=%u raw=0x%llx\n",
+                  path,
+                  static_cast<unsigned>(ck.reason),
+                  static_cast<unsigned long long>(kurd_get_raw(ck)));
+        return ck;
+    }
+
+    /* verify 可解析 marker：RUN tid=.. path=..（立即返回，不等待）。 */
+    out.print(klog::level::NOTICE, "RUN tid=%llu path=%s\n",
+              static_cast<unsigned long long>(tid), path);
+    out.print(klog::level::NOTICE,
+              "[run] launched tid=%llu cpu=%u affinity=0x%llx "
+              "argc=%u envc=%u view=%u root_dev=%llu\n",
+              static_cast<unsigned long long>(tid),
+              static_cast<unsigned>(pkg.launch_pid),
+              static_cast<unsigned long long>(mt_cpu_mask),
+              static_cast<unsigned>(argc),
+              static_cast<unsigned>(snap.count),
+              static_cast<unsigned>(view_id),
+              static_cast<unsigned long long>(root_dev));
+    return proc_ok(proc_ev::RUN);
+}
+
+/* ── wait <tid> <max_us> ───────────────────────────────────────── */
+KURD_t cmd_wait(const line_t* line, exec_log_slice& out)
+{
+    const char* usage = "usage: wait <tid> <max_us 0..600000000>\n";
+    if (line == nullptr || line->token_count != 3) {
+        out.print(klog::level::ERROR, "%s", usage);
+        return proc_fail(PROC_EINVAL, proc_ev::WAIT);
+    }
+
+    uint64_t tid = 0;
+    uint64_t max_us = 0;
+    if (!token_to_uint64(line->tokens[1], &tid) ||
+        !token_to_uint64(line->tokens[2], &max_us)) {
+        out.print(klog::level::ERROR, "%s", usage);
+        return proc_fail(PROC_EINVAL, proc_ev::WAIT);
+    }
+    if (max_us > WAIT_MAX_US) {
+        out.print(klog::level::ERROR,
+                  "wait: max_us=%llu exceeds limit %llu (10 min)\n",
+                  static_cast<unsigned long long>(max_us),
+                  static_cast<unsigned long long>(WAIT_MAX_US));
+        return proc_fail(PROC_EINVAL, proc_ev::WAIT);
+    }
+
+    /* 轮询：zombie_observe + kthread_sleep_hres(min(1ms, remaining))。
+     * max_us==0 = nop：只查一次状态，不睡。 */
+    const uint64_t t0 = ktime::get_microsecond_stamp();
+    zombie_observe_results_t zr = ZOMBIE_ALIVE;
+    uint64_t code = INVALID_TID;
+    for (;;) {
+        code = zombie_observe(tid, &zr);
+        if (zr != ZOMBIE_ALIVE) break;
+        const uint64_t now = ktime::get_microsecond_stamp();
+        const uint64_t elapsed = now - t0;
+        if (elapsed >= max_us) break;
+        const uint64_t remaining = max_us - elapsed;
+        const uint64_t sleep_us =
+            (remaining < WAIT_POLL_US) ? remaining : WAIT_POLL_US;
+        if (sleep_us == 0) break;
+        kthread_sleep_hres(sleep_us);
+    }
+    const uint64_t after_us = ktime::get_microsecond_stamp() - t0;
+
+    if (zr == ZOMBIE_TID_NOT_FOUND) {
+        out.print(klog::level::ERROR,
+                  "[wait] TID_NOT_FOUND tid=%llu\n",
+                  static_cast<unsigned long long>(tid));
+        return proc_fail(PROC_ESRCH, proc_ev::WAIT);
+    }
+
+    if (zr == ZOMBIE_ALIVE) {
+        out.print(klog::level::ERROR,
+                  "WAIT timeout tid=%llu after_us=%llu\n",
+                  static_cast<unsigned long long>(tid),
+                  static_cast<unsigned long long>(after_us));
+        return proc_fail(PROC_ETIMEDOUT, proc_ev::WAIT);
+    }
+
+    /* ZOMBIE_DEAD：拿 task / PCB 证据。 */
+    KURD_t fk{};
+    task* t = task_pool::get_by_tid(tid, fk);
+    if (t == nullptr || error_kurd(fk)) {
+        out.print(klog::level::ERROR,
+                  "[wait] TID_NOT_FOUND tid=%llu raw=0x%llx\n",
+                  static_cast<unsigned long long>(tid),
+                  static_cast<unsigned long long>(kurd_get_raw(fk)));
+        return proc_fail(PROC_ESRCH, proc_ev::WAIT);
+    }
+
+    process* p = (t->uctx != nullptr) ? t->uctx->proc : nullptr;
+    if (p == nullptr) {
+        /* 内核线程 / 无 PCB 线程路径：zombie_observe 的 rdi 即退出码。 */
+        out.print(klog::level::NOTICE,
+                  "[wait] tid=%llu state=zombie exit=%llu after_us=%llu\n",
+                  static_cast<unsigned long long>(tid),
+                  static_cast<unsigned long long>(code),
+                  static_cast<unsigned long long>(after_us));
+        proc_report_task_time_bank(out, "wait", tid);
+
+        const KURD_t rk = release_kthread_retry(tid);
+        if (error_kurd(rk)) {
+            out.print(klog::level::ERROR,
+                      "[wait] release_kthread failed tid=%llu raw=0x%llx\n",
+                      static_cast<unsigned long long>(tid),
+                      static_cast<unsigned long long>(kurd_get_raw(rk)));
+            return proc_fail(PROC_EIO, proc_ev::REAP);
+        }
+        out.print(klog::level::NOTICE,
+                  "[wait] reaped tid=%llu exit=%llu (kthread)\n",
+                  static_cast<unsigned long long>(tid),
+                  static_cast<unsigned long long>(code));
+        out.print(klog::level::NOTICE,
+                  "WAIT done tid=%llu exit=%llu after_us=%llu\n",
+                  static_cast<unsigned long long>(tid),
+                  static_cast<unsigned long long>(code),
+                  static_cast<unsigned long long>(after_us));
+        return proc_ok(proc_ev::WAIT);
+    }
+
+    /* 用户进程：按 leader tid 从登记树取 PCB。 */
+    const uint64_t leader_tid = p->pid;
+    process* rp = process_registry_find(leader_tid);
+    if (rp == nullptr) {
+        out.print(klog::level::ERROR,
+                  "[wait] TID_NOT_FOUND tid=%llu leader=%llu (not in registry)\n",
+                  static_cast<unsigned long long>(tid),
+                  static_cast<unsigned long long>(leader_tid));
+        return proc_fail(PROC_ESRCH, proc_ev::WAIT);
+    }
+
+    out.print(klog::level::NOTICE,
+              "[wait] tid=%llu state=zombie exit=%llu after_us=%llu\n",
+              static_cast<unsigned long long>(tid),
+              static_cast<unsigned long long>(code),
+              static_cast<unsigned long long>(after_us));
+    proc_report_task_time_bank(out, "wait", tid);
+    proc_report_termination(out, "wait", leader_tid, rp);
+    proc_report_obs(out, "wait", tid, rp);
+    proc_report_threads(out, "wait", rp);
+
+    const uint64_t fpa_pages_before = FreePagesAllocator::get_free_bytes() >> 12;
+    const KURD_t rk = release_user_retry(tid);
+    const uint64_t fpa_pages_after = FreePagesAllocator::get_free_bytes() >> 12;
+    if (error_kurd(rk)) {
+        out.print(klog::level::ERROR,
+                  "[wait] release_user_process failed tid=%llu raw=0x%llx "
+                  "fpa=%llu->%llu\n",
+                  static_cast<unsigned long long>(tid),
+                  static_cast<unsigned long long>(kurd_get_raw(rk)),
+                  static_cast<unsigned long long>(fpa_pages_before),
+                  static_cast<unsigned long long>(fpa_pages_after));
+        return proc_fail(PROC_EIO, proc_ev::REAP);
+    }
+
+    out.print(klog::level::NOTICE,
+              "[wait] reaped tid=%llu leader=%llu exit=%llu "
+              "fpa_pages=%llu->%llu delta=%lld\n",
+              static_cast<unsigned long long>(tid),
+              static_cast<unsigned long long>(leader_tid),
+              static_cast<unsigned long long>(code),
+              static_cast<unsigned long long>(fpa_pages_before),
+              static_cast<unsigned long long>(fpa_pages_after),
+              static_cast<long long>(fpa_pages_after) -
+                  static_cast<long long>(fpa_pages_before));
+
+    /* D1/D3：收尸完成后按 tid 重放 stdio 文件（tmpfs 文件持久保留）。 */
+    dump_tid_stdio(out, "wait", leader_tid);
+
+    out.print(klog::level::NOTICE,
+              "WAIT done tid=%llu exit=%llu after_us=%llu\n",
+              static_cast<unsigned long long>(tid),
+              static_cast<unsigned long long>(code),
+              static_cast<unsigned long long>(after_us));
+    return proc_ok(proc_ev::WAIT);
+}
+
+/* ── procs ─────────────────────────────────────────────────────── */
+KURD_t cmd_procs(const line_t* line, exec_log_slice& out)
+{
+    if (line != nullptr && line->token_count != 1) {
+        out.print(klog::level::ERROR, "usage: procs\n");
+        return proc_fail(PROC_EINVAL, proc_ev::LIST);
+    }
+
+    const uint32_t total = process_registry_count();
+    if (total == 0) {
+        out.print(klog::level::INFO, "PROCS count=0\n");
+        return proc_ok(proc_ev::LIST);
+    }
+
+    proc_reg_snapshot_t* rows = new proc_reg_snapshot_t[total];
+    if (rows == nullptr) {
+        out.print(klog::level::ERROR, "[procs] no memory for %u rows\n", total);
+        return proc_fail(PROC_ENOMEM, proc_ev::LIST);
+    }
+    const uint32_t got = process_registry_snapshot(rows, total);
+    const uint64_t now = ktime::get_microsecond_stamp();
+
+    uint32_t shown = 0;
+    for (uint32_t i = 0; i < got; ++i) {
+        if ((rows[i].proc_flags & PROC_FLAG_KSH_SPAWNED) != 0) ++shown;
+    }
+    out.print(klog::level::INFO, "PROCS count=%u\n", shown);
+    for (uint32_t i = 0; i < got; ++i) {
+        const proc_reg_snapshot_t& r = rows[i];
+        if ((r.proc_flags & PROC_FLAG_KSH_SPAWNED) == 0) continue;
+        const uint64_t elapsed =
+            (now >= r.launch_us) ? (now - r.launch_us) : 0;
+        out.print(klog::level::INFO,
+                  "  tid=%llu path=%s state=%s exit=%llu elapsed_us=%llu\n",
+                  static_cast<unsigned long long>(r.pid),
+                  r.path,
+                  r.zombie ? "zombie" : "running",
+                  static_cast<unsigned long long>(r.exit_status),
+                  static_cast<unsigned long long>(elapsed));
+    }
+    if (got < total) {
+        out.print(klog::level::WARNING,
+                  "  ... %u more process(es) appeared during snapshot\n",
+                  total - got);
+    }
+
+    delete[] rows;
+    return proc_ok(proc_ev::LIST);
+}
+
+/* ── logs <tid> ────────────────────────────────────────────────── */
+KURD_t cmd_logs(const line_t* line, exec_log_slice& out)
+{
+    const char* usage = "usage: logs <tid>\n";
+    if (line == nullptr || line->token_count != 2) {
+        out.print(klog::level::ERROR, "%s", usage);
+        return proc_fail(PROC_EINVAL, proc_ev::LOGS);
+    }
+    uint64_t tid = 0;
+    if (!token_to_uint64(line->tokens[1], &tid)) {
+        out.print(klog::level::ERROR, "%s", usage);
+        return proc_fail(PROC_EINVAL, proc_ev::LOGS);
+    }
+    if (!vfs_kshell_view_stdio_ready()) {
+        out.print(klog::level::ERROR,
+                  "[logs] kshell view/stdio not ready\n");
+        return proc_fail(PROC_ENOENT, proc_ev::LOGS);
+    }
+
+    vfs_view_t* view = vfs_kshell_view_acquire();
+    if (view == nullptr) {
+        out.print(klog::level::ERROR, "[logs] no kshell view\n");
+        return proc_fail(PROC_ENOENT, proc_ev::LOGS);
+    }
+    char stdout_path[64];
+    char stderr_path[64];
+    user_stdio_file_path(stdout_path, sizeof(stdout_path), 1, tid);
+    user_stdio_file_path(stderr_path, sizeof(stderr_path), 2, tid);
+    proc_report_dump_std_file(out, "logs", view, "stdout", stdout_path);
+    proc_report_dump_std_file(out, "logs", view, "stderr", stderr_path);
+    vfs_view_put(view);
+    return proc_ok(proc_ev::LOGS);
+}
+
+/* ── 注册 ──────────────────────────────────────────────────────── */
+namespace {
+
+const kshell_v2_cmd_t g_proc_v2_command_table[] = {
+    {"run", "Spawn user island asynchronously: run <path> [args...] [--mt_cpu_mask 0x<hex>]",
+     cmd_run, command_risk_level_t::WARNING, false},
+    {"wait", "Wait for tid, print evidence, reap and dump stdio: wait <tid> <max_us>",
+     cmd_wait, command_risk_level_t::SAFE, false},
+    {"procs", "List kshell-spawned islands: tid / path / state / exit / elapsed",
+     cmd_procs, command_risk_level_t::SAFE, false},
+    {"logs", "Dump island stdout/stderr by tid: logs <tid>",
+     cmd_logs, command_risk_level_t::SAFE, false},
+};
+
+constexpr size_t PROC_V2_CMD_COUNT =
+    sizeof(g_proc_v2_command_table) / sizeof(g_proc_v2_command_table[0]);
+
+}  // namespace
+
+void register_proc_kshell_v2_commands()
+{
+    kshell_v2::command_register_table(g_proc_v2_command_table, PROC_V2_CMD_COUNT);
+}

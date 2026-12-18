@@ -185,6 +185,11 @@
       "permission": "0755"
     },
     {
+      "dest_path": "/tests/stack_probe",
+      "src": "${PROJECT_ROOT}/userland/0.0/build/stack_probe",
+      "permission": "0755"
+    },
+    {
       "dest_path": "/scripts/user_0_0_3.txt",
       "src": "${PROJECT_ROOT}/scripts/kshell/user_0_0_3.txt"
     },
