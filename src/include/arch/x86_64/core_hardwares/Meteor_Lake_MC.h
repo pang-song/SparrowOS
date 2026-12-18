@@ -21,7 +21,7 @@
  *     - MCHBAR（128 KB MMIO）回答"落到 DRAM 之后被拆成哪个 MC / 通道 / bank / row"。
  *   L2（PA → {MC, channel, bank, row}）两步都要，拆成两个文件反而要互相对照。
  *
- * 本机实测值（2026-10-31，dev_tools/dram-probe/mchbar_dump）
+ * 本机实测值（2026-10-31，MCHBAR 转储探针；该一次性探针已随卫生整改删除）
  * ----------------------------------------------------
  *   PCI 0:0.0 +0x48 = 0x00000000fedc0001   → MCHBAREN=1, base=0x0000_fedc_0000
  *   MC0/MC1 MAD_INTER_CHANNEL = 0x08010001 → DDR5, x32, CH_S_SIZE=16（8.0 GB）
@@ -298,7 +298,7 @@ static_assert(offsetof(d0f0_cfg_regs_t, tolud)    == 0xBC, "TOLUD offset");
  *   MC1  整体 +10000h（shared 1D800h，ch0 1E000h，ch1 1E800h，bcast 1F000h）
  *
  * ⚠ 踩坑记录（2026-10-31）
- *   dev_tools/dram-probe/mchbar_dump 把 E048/E050/E138/E40C/E438 一起印在
+ *   当时的 MCHBAR 转储把 E048/E050/E138/E40C/E438 一起印在
  *   "MC0 共享区"标题下 —— 那是**通道 0 窗口**里的寄存器，不是共享区。
  *   当时只读 MC0 的 E0xx，等于只看到一个通道；ACT 计数少一半的同类错误
  *   已经踩过一次（0xD8C0 只读 MC0），端口到 init.elf 时别再照抄标签。
