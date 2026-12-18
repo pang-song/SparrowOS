@@ -13,7 +13,7 @@
 
 | 里程碑 | 内容 | 判据（必须全绿） |
 |---|---|---|
-| **M1** | SUT S1–S3 + tester T1–T3，QEMU **TCG** 跑通一轮 | `Tools/spdb/e2e/run-qemu-e2e.sh --accel tcg` 退出 0；`spdb-run date` 退出 0；stdout 至少 1 条 `INFO` 记录且正文含年份；stderr 摘要 `status=ok` |
+| **M1** | SUT S1–S3 + tester T1–T3，QEMU **TCG** 跑通一轮 | `dev_tools/spdb/e2e/run-qemu-e2e.sh --accel tcg` 退出 0；`spdb-run date` 退出 0；stdout 至少 1 条 `INFO` 记录且正文含年份；stderr 摘要 `status=ok` |
 | **M2** | 同一套件在 **KVM** 下 | `--accel kvm` 同上 |
 | **M3** | S4/T4：confirm + bye + busy | 危险命令走确认；`exit` 后收 `bye`；忙时回 busy 且 CLI 可重发 |
 | **M4** | 清理：S5/T5 | 删测试流；`selftest` 无真 SUT 可跑 |
@@ -26,8 +26,8 @@
 
 | 队 | 独占路径 | 明确不许碰 |
 |---|---|---|
-| SUT | `src/include/boot/boot_cfg.h`、`src/utils/boot_cfg_core.cpp`、`src/net/**`、`src/kshell_v2/kshell_v2_frontends.cpp`、`src/include/shell/kshell_v2_frontends.h`、`src/arch/x86_64/core_hardwares/e1000e/e1000e_kshell_online.cpp` 的一处只读守卫 | `Tools/**`、`Docs/kshell_v2/SPDB_*DRAFT.md` |
-| tester | `Tools/spdb/**`（全新目录） | `src/**`、`Docs/**` |
+| SUT | `src/include/boot/boot_cfg.h`、`src/utils/boot_cfg_core.cpp`、`src/net/**`、`src/kshell_v2/kshell_v2_frontends.cpp`、`src/include/shell/kshell_v2_frontends.h`、`src/arch/x86_64/core_hardwares/e1000e/e1000e_kshell_online.cpp` 的一处只读守卫 | `dev_tools/**`、`Docs/kshell_v2/SPDB_*DRAFT.md` |
+| tester | `dev_tools/spdb/**`（全新目录） | `src/**`、`Docs/**` |
 
 - 工作区有**他人未提交改动**：`Docs/SparrowOS_user_call/spawn_thread_process_draft.md`、
   `src/arch/x86_64/boot/kinit.cpp`、`src/init/init_init.cpp`、`src/memory/Makefile`、
@@ -115,7 +115,7 @@ spdb-emu ...        # 自测对端
 
 ### 2.6 E2E 脚本（tester 队写，PM 复核）
 
-`Tools/spdb/e2e/run-qemu-e2e.sh`：
+`dev_tools/spdb/e2e/run-qemu-e2e.sh`：
 
 ```
 --accel tcg|kvm   --timeout 180   --port 34567   --outdir DIR   --keep
@@ -163,7 +163,7 @@ spdb.handshake_timeout_ms = 1000
 
 ### 3.3 参考实现
 
-`Tools/e1000e-d1/run-d1-qemu.sh` + `Tools/e1000e-d1/qemu_tester.py`
+`dev_tools/e1000e-d1/run-d1-qemu.sh` + `dev_tools/e1000e-d1/qemu_tester.py`
 （同一套 `-netdev socket`、同样的 4 B 大端长度前缀、同样的 ESP/initramfs 组装）。
 
 ---
@@ -173,8 +173,8 @@ spdb.handshake_timeout_ms = 1000
 1. `git status` 确认只有两队预期文件变化。
 2. SUT 构建：`scripts/build_image.sh --initramfs-config "$PWD/configs/initramfs_config.json"`
    零错误；`nm -n build-gcc/kernel.elf | grep -E 'wrmsr_func|_kernel_Init'` 落在 `.text`。
-3. tester 构建：`cmake -S Tools/spdb -B /tmp/build-spdb && cmake --build /tmp/build-spdb`。
-4. `Tools/spdb/e2e/run-qemu-e2e.sh --accel tcg` → PASS。
+3. tester 构建：`cmake -S dev_tools/spdb -B /tmp/build-spdb && cmake --build /tmp/build-spdb`。
+4. `dev_tools/spdb/e2e/run-qemu-e2e.sh --accel tcg` → PASS。
 5. 同一命令 `--accel kvm` → PASS。
 6. 负例：不启 `spdbd`，`kshell.frontend=2` 启动 → 5 s 后降级（TCG 落 SCRIPT→SCREEN），
    串口仍出现 `##KSH_READY##`、无 `PANIC`。
@@ -212,9 +212,9 @@ spdb.handshake_timeout_ms = 1000
 ### 6.1 M1/M2 实测记录（2026-12-02）
 
 ```
-$ BIN_DIR=/tmp/build-spdb-pm Tools/spdb/e2e/run-qemu-e2e.sh --accel tcg
+$ BIN_DIR=/tmp/build-spdb-pm dev_tools/spdb/e2e/run-qemu-e2e.sh --accel tcg
 RESULT=PASS ACCEL=tcg RECORDS=2
-$ BIN_DIR=/tmp/build-spdb-pm Tools/spdb/e2e/run-qemu-e2e.sh --accel kvm
+$ BIN_DIR=/tmp/build-spdb-pm dev_tools/spdb/e2e/run-qemu-e2e.sh --accel kvm
 RESULT=PASS ACCEL=kvm RECORDS=2
 
 NOTICE  1  2026-12-02T23:46:22.000119  [cmd] date

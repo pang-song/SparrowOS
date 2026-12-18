@@ -16,7 +16,7 @@
 | 代价 | 现象 |
 |------|------|
 | 键名在产物里消失 | 只有 `key=6 value=1`，人读不出来；`--dump` 也只能打号码 |
-| 契约三份 | `boot_cfg.h` 的键表、`boot_cfg.cpp` 的 switch、`Tools/kshell-ci/initramfs_patch_bootcfg.py` 里的 `KEY_IDS`；第三份已经漂移（缺 11 / 13 / 0x100） |
+| 契约三份 | `boot_cfg.h` 的键表、`boot_cfg.cpp` 的 switch、`dev_tools/kshell-ci/initramfs_patch_bootcfg.py` 里的 `KEY_IDS`；第三份已经漂移（缺 11 / 13 / 0x100） |
 | 类型无校验 | 键表只有 `{name,id}`，`"log.uart": "0"` 会被序列化成 STR，运行期 `value != 0` 静默变 `true` |
 | 改一个键要重排整张镜像 | 记录变长 → 全部偏移重算，只能整包重写 |
 | 产物不可读 | 仓库里不存在任何可读的 `boot.cfg` 文本 |
@@ -207,7 +207,7 @@ boot.cfg: applied=10 foreign=2 unknown=0 invalid=0 status=ok
 | 构建期打包（源文本 → blob） | `host_tools/boot_cfg_blob_builder/`（只做文本 → blob） |
 | 镜像装配 | `host_tools/initramfs_builder/`（不做文本规范化，blob 由前一步生成；旧 `host_tools/initramfs_builder` 已随 B6 退役） |
 | 宿主验收 | `src/tests/text_cfg_test.cpp` |
-| CI 后补（只改副本里的 `/boot.cfg.blob`） | `Tools/kshell-ci/initramfs_patch_bootcfg.py` |
+| CI 后补（只改副本里的 `/boot.cfg.blob`） | `dev_tools/kshell-ci/initramfs_patch_bootcfg.py` |
 
 新增一个键 = **两处**：
 

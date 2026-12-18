@@ -89,14 +89,14 @@ SparrowOS 在 **SMP 多核 + TCG 软件模拟** 下，于 **NVMe 并行初始化
 ## 5. 复现配方
 
 ```bash
-# 工具：kernel/Tools/tcg-trace/tcg-trace.sh（TCG + trace + 体积帽 + 可选内存转储）
+# 工具：kernel/dev_tools/tcg-trace/tcg-trace.sh（TCG + trace + 体积帽 + 可选内存转储）
 cd ~/PS_git/OS_pj_uefi/kernel
 
 # 单次（TCG -cpu max，SMP=6 由脚本内部 -smp 6；命中 PANIC/kshell/超时/超帽即停）
-Tools/tcg-trace/tcg-trace.sh --tag probe --timeout 40 --cap-gb 1
+dev_tools/tcg-trace/tcg-trace.sh --tag probe --timeout 40 --cap-gb 1
 
 # 连跑到抓到异常，并抓官方 vmcore（8G RAM，首选内存路径）→ <tag>.vmcore(+.regs)
-Tools/tcg-trace/tcg-trace.sh --tag hunt --repeat 40 --dump-vmcore
+dev_tools/tcg-trace/tcg-trace.sh --tag hunt --repeat 40 --dump-vmcore
 
 # 只留 PANIC、其余即删（省盘）；产物落 /mnt/huge_data/sparrowos_debug/traces/
 ```
@@ -120,7 +120,7 @@ Tools/tcg-trace/tcg-trace.sh --tag hunt --repeat 40 --dump-vmcore
 ```bash
 cd ~/PS_git/OS_pj_uefi/kernel
 # 带官方 vmcore 的连跑（只留 PANIC/FAULT；建议叠 2~4×yes 负载）：
-Tools/tcg-trace/tcg-trace.sh --tag w --repeat 40 --timeout 40 --cap-gb 1 --dump-vmcore
+dev_tools/tcg-trace/tcg-trace.sh --tag w --repeat 40 --timeout 40 --cap-gb 1 --dump-vmcore
 ```
 
 **WRAITH 特异点**（武器库没写的）：
@@ -135,9 +135,9 @@ Tools/tcg-trace/tcg-trace.sh --tag w --repeat 40 --timeout 40 --cap-gb 1 --dump-
 | 文件 | 改动 | 性质 |
 |---|---|---|
 | `src/arch/x86_64/core_hardwares/NVMe/NVMe_init_thread.cpp` | `poll_report_board` 的 `kthread_sleep(poll_us)` → `ktime::microsecond_polling(poll_us)`（标 `[BISECT]`）| **临时实验**，可 `git checkout` 回滚 |
-| `Tools/tcg-trace/tcg-trace.sh` | 新增 `--dump-always/--dump-vmcore/--mkcore/--dump-fault-only/--selfcheck`；QMP 仅转储时挂；默认 outdir 切到 `/mnt/huge_data/...` | 工具增强 |
-| `Tools/tcg-trace/qmp-memdump.py` · `ram-read.py` · `ram-mkcore.py` | **已删除**（2026-09-17：老式 `.ram`/pmemsave 路径整体废弃，减少接手者上下文污染）| 工具增强 → 废弃 |
-| `Tools/tcg-trace/README.md` | 更新（**今起为薄壳速查**；权威在武器库）| 文档 |
+| `dev_tools/tcg-trace/tcg-trace.sh` | 新增 `--dump-always/--dump-vmcore/--mkcore/--dump-fault-only/--selfcheck`；QMP 仅转储时挂；默认 outdir 切到 `/mnt/huge_data/...` | 工具增强 |
+| `dev_tools/tcg-trace/qmp-memdump.py` · `ram-read.py` · `ram-mkcore.py` | **已删除**（2026-09-17：老式 `.ram`/pmemsave 路径整体废弃，减少接手者上下文污染）| 工具增强 → 废弃 |
+| `dev_tools/tcg-trace/README.md` | 更新（**今起为薄壳速查**；权威在武器库）| 文档 |
 
 > 注（2026-09-16 晚）：上述改动**均已提交**（HEAD 附近若干笔，含 `4b300a0` 的 `[BISECT]` 忙等）；本文档此前标「未提交」已过时。
 
@@ -170,7 +170,7 @@ Tools/tcg-trace/tcg-trace.sh --tag w --repeat 40 --timeout 40 --cap-gb 1 --dump-
   且默认构建（钩子关）回归到 `kshell>` 无影响。
 
 **QEMU 侧**：ioport80 魔法断点补丁已固化为
-**`Tools/tcg-trace/patches/qemu-ioport80-magic-bp.patch`**（+ README，含部署纪律）。
+**`dev_tools/tcg-trace/patches/qemu-ioport80-magic-bp.patch`**（+ README，含部署纪律）。
 ⚠️ **血泪教训**：旧补丁是手工 `cp` 进 `/usr/bin` 的构建，**2026-08-29 Arch 升 qemu 11.1.1
 时被无声覆盖**，导致此前的 WRAITH 狩猎全程跑的都是没断点的原版。现在改用 `QEMU_BIN` 显式
 路径 + `tcg-trace.sh --selfcheck` 自检（探针镜像 `outb(0x80,0xDB)` 后 `status==debug`）。

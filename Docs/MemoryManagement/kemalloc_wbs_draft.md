@@ -182,7 +182,7 @@ TU 本体只依赖一个很薄的移植层，禁止直接 include 内核私有�
 | 6.3 | `per_cpu_init` 接入 BSP / `APs_bringup` | 多核可用 |
 | 6.4 | sweeper 接入 `kthread_ymir`，替换旧 `kpool_sweeper` | 线程存在、计数可读 |
 | 6.5 | 旧 `kalloc/kfree/realloc` 签名转接 kemalloc | 调用方零改动 |
-| 6.6 | TCG 冒烟 + `Tools/kshell-ci/run-script.sh` | `RESULT=KSHELL` 且 `REASON=MATCH`；CI 绿 |
+| 6.6 | TCG 冒烟 + `dev_tools/kshell-ci/run-script.sh` | `RESULT=KSHELL` 且 `REASON=MATCH`；CI 绿 |
 | 6.7 | 锁档案、设计文档、WBS 同步 | 文档随代码 |
 | 6.8 | **extent 空闲老化回收（强制）**：extent free-list 带 idle 时间戳，sweeper 摘 idle span → 解映射/归还 FPA；用真实内核 `get_free_bytes` 触发 | M3 前内存压力下页不滞留 |
 | 6.9 | **sweeper 唤醒接线（A 案）**：内核 `block_if_equal_slot` + `notify_pressure()`（OOM/慢路径触发）；宿主 `pthread_cond`；KURD/错误路径与停止/回收句柄 | 内核侧无周期轮询；停止可 join |

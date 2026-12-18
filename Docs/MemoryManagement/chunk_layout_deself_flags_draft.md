@@ -570,7 +570,7 @@ scripts/build_image.sh
 
 - 上述宿主测试全部 PASS（含新 `chunk_meta_layout`）；`xarray_test` 打印 `##XARRAY_*_PASS##` 且 ASAN/UBSAN 零报告；
 - `scripts/build_image.sh` EXIT=0，产物 `build-gcc/kernel.elf` / `out/human/init.elf` 正常；
-- 无 FPU/向量回归（`Tools/fpu-vector-check/check.sh` 视当前仓库入口执行）；
+- 无 FPU/向量回归（`dev_tools/fpu-vector-check/check.sh` 视当前仓库入口执行）；
 - 按宪法 §7.4 跑一次 TCG 冒烟，目标 `RESULT=KSHELL REASON=MATCH`（若环境具备）；提交 message 写清“本跳为结构性迁移、无用户态行为变化”。
 
 ### 9.4 提交粒度

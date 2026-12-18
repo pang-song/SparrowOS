@@ -551,7 +551,7 @@ r8169 offline
 
 ### 13.3 D2（本轮目标）
 
-对端（`kernel/Tools/spdb-tester`）：`--linger` **必须**加（D2 没有超时出口），
+对端（`kernel/dev_tools/spdb-tester`）：`--linger` **必须**加（D2 没有超时出口），
 `--window-timeout` 必须 ≥ 脚本的 `window_ms`：
 
 ```sh

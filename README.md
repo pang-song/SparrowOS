@@ -93,8 +93,8 @@ out/human/
   - **SCRIPT**：initramfs 顺序脚本前端
   - **CI_MAGICBP**：魔法断点 + gdb 调试前端（保留能力门）
 - 日志卷：RavenFS 2.0 trimmed 日志后端，按 `/boot.cfg` 的 UUID 选卷并落盘
-- SpDB 宿主工具集：`Tools/spdb/`（`spdbd` / `spdb-run` / `spdb-tail` / `spdb-status` / `spdb-emu`）
-- `.tmt` 数据依赖测试：`tests/tmpfs/0.2.0/*.tmt`，由 `Tools/kshell-ci/tmpfs_test_spdb.py` 驱动
+- SpDB 宿主工具集：`dev_tools/spdb/`（`spdbd` / `spdb-run` / `spdb-tail` / `spdb-status` / `spdb-emu`）
+- `.tmt` 数据依赖测试：`tests/tmpfs/0.2.0/*.tmt`，由 `dev_tools/kshell-ci/tmpfs_test_spdb.py` 驱动
 
 ### 2.7 配置与文本键值
 
@@ -190,7 +190,7 @@ scripts/run/human_launch.sh Release
 | `human_launch.sh` | `configs/human_launch.boot.cfg` | `configs/human_launch.initramfs.json` | `out/human_launch/` |
 
 调试取证工具（QMP dump、vmcore→core、trace 符号化、postmortem）在
-`Tools/tcg-trace/`、`Tools/postmortem/`、`Tools/vmcore-inspect/`；
+`dev_tools/tcg-trace/`、`dev_tools/postmortem/`、`dev_tools/vmcore-inspect/`；
 权威文档：`Docs/Debug/TCG_TRACE_ARSENAL.md`。
 
 ---
@@ -209,7 +209,7 @@ scripts/run/run-ci.sh --accel kvm tests/tmpfs/0.2.0/basic.tmt
 scripts/run/tcg-trace.sh --timeout 60
 
 # FPU/向量指令静态检查
-Tools/fpu-vector-check/check.sh
+dev_tools/fpu-vector-check/check.sh
 ```
 
 判据纪律：串口锚点才有权威性——启用 shell 时看 `##KSH_READY##`，
@@ -260,8 +260,8 @@ kernel/
 │   ├── tests/                     宿主单测
 │   └── virtualzition_about/       虚拟化相关
 ├── userland/{0.0,0.1}/            freestanding 用户程序与运行时
-├── Tools/                         宿主工具（spdb / tcg-trace helper / postmortem / …）
-├── host_tools/                   构建期宿主工具：boot_cfg_blob_builder / ksym / src_loc / initramfs_builder / json_praser
+├── host_tools/                   构建链必需宿主工具：boot_cfg_blob_builder / initramfs_builder / ksym / src_loc / json_praser
+├── dev_tools/                    开发/验证/取证工具（不参与构建）：spdb / postmortem / tcg-trace helper / …
 ├── tests/tmpfs/0.2.0/*.tmt        CI 数据依赖测试脚本
 ├── configs/                       默认/脚本专用配置
 ├── Docs/                          架构、纪律、草案、考古与取证文档
@@ -284,7 +284,7 @@ kernel/
 | [`Docs/SparrowOS_user_call/uabi_versioning_draft.md`](Docs/SparrowOS_user_call/uabi_versioning_draft.md) | 用户态 UABI 版本规划与世代表 |
 | [`Docs/vfs/vfs_0_2_draft.md`](Docs/vfs/vfs_0_2_draft.md) | 0.2 VFS / RavenFS 2.0 路线图 |
 | [`Docs/Debug/TCG_TRACE_ARSENAL.md`](Docs/Debug/TCG_TRACE_ARSENAL.md) | TCG+trace 取证武器库 |
-| [`Tools/spdb/README.md`](Tools/spdb/README.md) | SpDB tester 工具集与 QEMU/真机链路 |
+| [`dev_tools/spdb/README.md`](dev_tools/spdb/README.md) | SpDB tester 工具集与 QEMU/真机链路 |
 | `../real_mechain_test/` | 实机实验报告、机器 profile、原始采样（机器事实不进本仓） |
 
 ---

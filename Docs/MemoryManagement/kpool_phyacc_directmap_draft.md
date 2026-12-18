@@ -267,8 +267,8 @@ idx       = pbase_to_idx(candidate)                 // 需要一张 pbase→idx 
    - `find_hcb_by_address` 先上 pbase 反查表；
    - `online/offline/alloc_heap` 改用 `PHYACC_VA`，删 VA 预留；
    - 反查表用推荐的平索引表（A）。
-   - 判据：`kernel.elf` + `init.elf` 编过；`Tools/tcg-trace` 到 `##KSH_READY##`；
-     `Tools/kshell-ci/run-script.sh` 无 PANIC。
+   - 判据：`kernel.elf` + `init.elf` 编过；`dev_tools/tcg-trace` 到 `##KSH_READY##`；
+     `dev_tools/kshell-ci/run-script.sh` 无 PANIC。
 2. **补防 + 销账**
    - `check_canary` 真检查，失败 `panic_v2`（与 `METADATA_DESTROYED` 同口径）；
    - 文档销 D9 / D13，锁序表更新；
@@ -279,8 +279,8 @@ idx       = pbase_to_idx(candidate)                 // 需要一张 pbase→idx 
 ## 8. 验收判据
 
 - [ ] `scripts/build_image.sh` 零错误；
-- [ ] `Tools/tcg-trace/tcg-trace.sh` → `RESULT=KSHELL` 且 `REASON=MATCH`；
-- [ ] `Tools/kshell-ci/run-script.sh` → `##SCRIPT_DONE##`、`failed=0`；
+- [ ] `dev_tools/tcg-trace/tcg-trace.sh` → `RESULT=KSHELL` 且 `REASON=MATCH`；
+- [ ] `dev_tools/kshell-ci/run-script.sh` → `##SCRIPT_DONE##`、`failed=0`；
 - [ ] `meminfo -v` 仍能列出各在线堆，`vminfo` 不再有 `kheap_area` / `kheap_bitmaps`；
 - [ ] `run_kpool_suite` / `run_kpool_bitmap` 通过；
 - [ ] `kpool selfcheck`（若已实现）长时间压测返回 0；

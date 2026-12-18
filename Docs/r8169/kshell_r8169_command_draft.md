@@ -507,7 +507,7 @@ init 的 `enumerate_bars` 等 helper 真机验证后再单独一笔替换。
 第一跳严格只做 1~4；中断/NAPI 是下一跳，不在本命令里「顺手」加。
 
 每跳的验证入口（与宪法 §7.4 / §8 一致）：
-`make kernel_resources`（g++）+ `Tools/tcg-trace/tcg-trace.sh` 末行
+`make kernel_resources`（g++）+ `dev_tools/tcg-trace/tcg-trace.sh` 末行
 `RESULT=KSHELL`；命令跳额外要求 TCG 无设备时走「not present」且不 PANIC。
 
 ---

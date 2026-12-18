@@ -101,5 +101,5 @@ F1–F5 加了登记/锁/门——必须证明**并行度没被改没**：
 
 ## 5. 引用与数据
 - 战报：`WRAITH.md`（§11 收口 / §12 目录）；分析原文：本目录另四件。
-- 样本（store）：`wh02` / `wl02` / `pre08`（各 8.1G `.vmcore`+`.core`）；工具 `Tools/tcg-trace/ring-dump.py`。
+- 样本（store）：`wh02` / `wl02` / `pre08`（各 8.1G `.vmcore`+`.core`）；工具 `dev_tools/tcg-trace/ring-dump.py`。
 - 修复提交：`3ba5b1f` + `67e4a76`；里程碑件提交：`9cdaf58`。

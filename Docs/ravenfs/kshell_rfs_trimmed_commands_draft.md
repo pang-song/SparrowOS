@@ -599,7 +599,7 @@ NVMe_Controller::fs_pin_count            // 原子引用计数
 | A12 | 重挂持久 | `write` → `close` → `sync` → `umount` → 重挂 → `open` → `read` 一致 |
 | A13 | 生命周期互锁 | 有挂载时 `nvme offline 4` 被拒（`fs_mounted`）；`umount` 后 offline 成功 |
 | A14 | 掉线语义 | 强制把控制器置非 READY（测试钩子/后续手段）→ 卷 `dead`，动词拒绝且无越界访问 |
-| A15 | CI 可跑 | 上述用例写成 `Tools/kshell-ci` 命令清单，全绿 |
+| A15 | CI 可跑 | 上述用例写成 `dev_tools/kshell-ci` 命令清单，全绿 |
 | A16 | 内存 | 挂 1 卷 / 挂 4 卷各一次 `meminfo`，增量与 §4.2 的预估同量级 |
 | A17 | 按 UUID 挂载（v2.2） | `mount_volume_by_uuid` 命中唯一卷 → 得到盘符；无命中 → `no_such_uuid`；坏 SB → 对应 probe reason；全程只读探测 |
 | A18 | 卷租约 / 句柄钉（v2.2） | 持租约后 `umount X:` 与 `umount X: --force` 均 `volume_held`；钉住句柄后 `close` → `handle_held`；release 后两者恢复 |

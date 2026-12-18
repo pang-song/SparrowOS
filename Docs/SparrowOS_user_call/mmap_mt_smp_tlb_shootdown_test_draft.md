@@ -36,7 +36,7 @@
 > `src/fs/tmpfs/pages.cpp`、`src/user/ummu_fault_default.cpp`、
 > `src/user/group_terminate.cpp`、`src/scheduler/{user_process.cpp,process_teardown.cpp,per_processor_scheduler.cpp}`、
 > `userland/0.1/{include/user_cpu.h,runtime/cpu_id.cpp,apps/umt_aff_getcpu/main.cpp}`、
-> `Tools/kshell-ci/run-script.sh`、`Tools/kvm-run/kvm-run.sh`。
+> `dev_tools/kshell-ci/run-script.sh`、`dev_tools/kvm-run/kvm-run.sh`。
 
 ---
 
@@ -132,11 +132,11 @@
 
 | 工具 | 现状 |
 |---|---|
-| `Tools/kshell-ci/run-script.sh` | `--mode tcg\|kvm`、`--script`、`--smp N`、`--timeout`、`--work`、`--tag`、`--echo UART\|NONE\|...`、`--review NONE\|UART`、`--finish`；kvm 默认 `-enable-kvm -cpu host,+invtsc`、`-m 4096`；ESP/initramfs 复制隔离；判据看串口 `##SCRIPT_DONE## status=OK failed=0 unknown=0 parse_err=0`，**还需宿主解析用户输出/退出状态/fault 证据**；产物 `$WORK/<tag>.serial`、`.qemu.log`。 |
+| `dev_tools/kshell-ci/run-script.sh` | `--mode tcg\|kvm`、`--script`、`--smp N`、`--timeout`、`--work`、`--tag`、`--echo UART\|NONE\|...`、`--review NONE\|UART`、`--finish`；kvm 默认 `-enable-kvm -cpu host,+invtsc`、`-m 4096`；ESP/initramfs 复制隔离；判据看串口 `##SCRIPT_DONE## status=OK failed=0 unknown=0 parse_err=0`，**还需宿主解析用户输出/退出状态/fault 证据**；产物 `$WORK/<tag>.serial`、`.qemu.log`。 |
 | 8 核 KVM 先例 | `futex_pc_acceptance_draft.md` §10；本次工具验收 `mt_aff_smoke` 8 核 KVM 5 次 boot 全 OK，8 核 RDPID/RDTSCP 均暴露（本机）。 |
 | 8 核 TCG 先例 | `mt_aff_smoke` 在 `--mode tcg --smp 8` 也通过（本机 `-cpu max` 同时有 RDPID/RDTSCP）。 |
-| `Tools/kvm-run/kvm-run.sh` | 单次 KVM 抓取（默认 `--smp 6`），需 patched QEMU + QMP，会写共享 ESP；只适合异常 vmcore 打捞，不适合常规回归。 |
-| `Tools/tcg-trace/tcg-trace.sh` | TCG 冒烟/取证，默认 `SMP=6`；慢，可做无 INVPCID 回退验证。 |
+| `dev_tools/kvm-run/kvm-run.sh` | 单次 KVM 抓取（默认 `--smp 6`），需 patched QEMU + QMP，会写共享 ESP；只适合异常 vmcore 打捞，不适合常规回归。 |
+| `dev_tools/tcg-trace/tcg-trace.sh` | TCG 冒烟/取证，默认 `SMP=6`；慢，可做无 INVPCID 回退验证。 |
 | `uexec` 输出 | 收尸前把 `/stdout.txt`、`/stderr.txt` 重放到 kshell 切片；SCRIPT 前端 `kshell.script.echo=UART` 时进串口；回归宜 `--echo UART --review NONE`。 |
 | 线程/取核现成能力 | `user_thread_spawn`（0.1）、`user_futex_wait/wake`、`user_cpu_id()`；`mt_aff_smoke.txt` 已证明 `--mt_cpu_mask` + 每线程 `1ull<<k` 可把 8 个 worker 稳定 pin 到 0..7 且反复 `user_cpu_id()==k`。 |
 
@@ -365,7 +365,7 @@
 | `/tests/ummap_mt_mprotect_kill` | 独立 kill app | mprotect RW→R 后远端写 → 期望 PF-wronly kill |
 | `/tests/ummap_mt_munmap_kill` | 独立 kill app | munmap 后远端访问 → 期望 #PF kill |
 | `scripts/kshell/mmap_mt_smoke.txt` | SCRIPT | 1 条主程序 + 3 条 kill（`uexec` 行；主程序带 `--mt_cpu_mask 0x3f`） |
-| `Tools/kshell-ci/run-mmap-mt.sh`（设计） | host wrapper（后续实现） | 多次独立 8 核 KVM boot、归档 serial/qemu.log、marker/termination/负对照断言汇总 `RESULT=PASS\|FAIL` |
+| `dev_tools/kshell-ci/run-mmap-mt.sh`（设计） | host wrapper（后续实现） | 多次独立 8 核 KVM boot、归档 serial/qemu.log、marker/termination/负对照断言汇总 `RESULT=PASS\|FAIL` |
 
 - initramfs 配置按现有模式同步 `configs/initramfs_config.json`（及忽略的
   `var/initramfs_config.json`），把配置文件一并打包。
@@ -510,7 +510,7 @@
   `Docs/MemoryManagement/TLB-shootdown-v4-IPI-RPC规范.md`
 - 终止语义：`src/user/ummu_fault_default.cpp`、`src/user/group_terminate.cpp`、
   `src/arch/x86_64/Interrupts/exceptions_handler.cpp`
-- 运行链：`Tools/kshell-ci/run-script.sh`、`scripts/kshell/mt_aff_smoke.txt`、
+- 运行链：`dev_tools/kshell-ci/run-script.sh`、`scripts/kshell/mt_aff_smoke.txt`、
   `scripts/kshell/vfs_mmap_smoke.txt`、`userland/0.1/apps/umt_aff_getcpu/main.cpp`
 
 ---
@@ -530,7 +530,7 @@
 | 三个 kill 程序 | `userland/0.1/apps/ummap_mt_{trunc,mprotect,munmap}_kill/main.cpp` | 各独立 uexec 进程，6 worker pin 核 0..5；ARMED → 屏障 → mutator 操作 → 远端访问；正确内核 `fault vec=14(PF) status=142` / `reaped exit=142`；错误内核 worker 打 `UMMAP_MT_FAIL *_stale` + `exit_group(5)` |
 | 共用测试头 | `userland/0.1/include/mmap_mt_test.h` | 无 libc 输出、futex sense barrier、futex join、64KiB 栈 + thread_spawn、确定性 pattern A、pwrite/pread 精确循环 |
 | SCRIPT | `scripts/kshell/mmap_mt_smoke.txt` | `tlbstat reset` → 主程序 uexec（120s timeout） → `tlbstat` → 三个 kill uexec |
-| 宿主 wrapper | `Tools/kshell-ci/run-mmap-mt.sh` | 显式验收（**不纳入默认回归**）；多次独立 8 核 KVM boot；归档 serial/qemu.log；断言 marker/termination/reaped/tlbstat 负对照；失败即停 |
+| 宿主 wrapper | `dev_tools/kshell-ci/run-mmap-mt.sh` | 显式验收（**不纳入默认回归**）；多次独立 8 核 KVM boot；归档 serial/qemu.log；断言 marker/termination/reaped/tlbstat 负对照；失败即停 |
 
 实现相关 commit（本地，未 push）：
 - `96282a8e` build/tests: add mmap_mt boot_cfg_blob config pipeline
@@ -557,7 +557,7 @@
 ### 8.3 wrapper 用法
 
 ```text
-Tools/kshell-ci/run-mmap-mt.sh [--boots N] [--fast] [--timeout SEC]
+dev_tools/kshell-ci/run-mmap-mt.sh [--boots N] [--fast] [--timeout SEC]
                                 [--work DIR] [--expect-rounds N]
 ```
 
@@ -578,11 +578,11 @@ Tools/kshell-ci/run-mmap-mt.sh [--boots N] [--fast] [--timeout SEC]
 ### 8.4 实测结果（本机 8 核 KVM，固定 `-cpu host,+invtsc`）
 
 - `scripts/build_image.sh`：成功（g++ / Ninja / build-gcc + userland）；
-  FPU 检查 `Tools/fpu-vector-check/check.sh`：命中 0 条。
+  FPU 检查 `dev_tools/fpu-vector-check/check.sh`：命中 0 条。
 - 宿主单测：`run_abi_layout` 191 pass、`run_vfs_host` 342 pass、
   `run_tmpfs_host` 3129 pass、`run_cpu_mask_util` 43 pass、`run_text_cfg`
   97291 pass，全 fail=0（未改解析器，回归确认）。
-- TCG 冒烟：`Tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'` →
+- TCG 冒烟：`dev_tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'` →
   `RESULT=KSHELL REASON=MATCH`。
 - bring-up 档（rounds=8）：wrapper `--boots 5 --expect-rounds 8` **5/5 PASS**；
   每次串口证据：`MMAP_MT_ALL_OK` + `termination kind=exited status=0` +

@@ -20,7 +20,7 @@
 # fallocate 的 mode：0 = 预分配并扩展 size；1 = KEEP_SIZE；3 = PUNCH_HOLE|KEEP_SIZE。
 # open flags：0x242 = O_CREAT|O_RDWR|O_TRUNC，0 = O_RDONLY。
 #
-# 由 Tools/kshell-ci/tmpfs_test_spdb.py 逐条驱动；每行一次 spdb-run。
+# 由 dev_tools/kshell-ci/tmpfs_test_spdb.py 逐条驱动；每行一次 spdb-run。
 
 reset
 mount / 16 64

@@ -320,7 +320,7 @@ PC_PASS
    - `/scripts/futex_smoke.txt` ← `scripts/kshell/futex_smoke.txt`
    - `/scripts/futex_pc.txt` ← `scripts/kshell/futex_pc.txt`
 3. `scripts/kshell/futex_smoke.txt` / `futex_pc.txt`：只放 `uexec` 行 + 注释。
-4. 宿主断言工具：`Tools/kshell-ci/uexec_assert.py`（§6.3）。
+4. 宿主断言工具：`dev_tools/kshell-ci/uexec_assert.py`（§6.3）。
 
 ---
 
@@ -358,9 +358,9 @@ uexec /tests/upc_futex 8000000
 判据见 §0.3。宿主侧：
 
 ```sh
-Tools/kshell-ci/run-script.sh --mode tcg --script /scripts/futex_pc.txt \
+dev_tools/kshell-ci/run-script.sh --mode tcg --script /scripts/futex_pc.txt \
     --timeout 120 --work /tmp/kshell-futex-pc
-python3 Tools/kshell-ci/uexec_assert.py \
+python3 dev_tools/kshell-ci/uexec_assert.py \
     /tmp/kshell-futex-pc/script.serial --profile pc
 ```
 
@@ -446,7 +446,7 @@ boot 里（同一个 QEMU 实例），这样才分得清「每趟泄漏」与「
    实机 `ms 10/15/1000`。默认仍是 TCG-default；两边（TCG / 实机）都保留自己的档位。
 3. **`clear_child_tid` 的 exit wake 在 v1 完成**；PC 主路径直接用
    `clear_child_tid` join（§2.4），另在 `ufutex_smoke` 加第 7 个场景。
-4. `uexec_assert.py` 放 **`Tools/kshell-ci/`**。
+4. `uexec_assert.py` 放 **`dev_tools/kshell-ci/`**。
 5. 用户日志**全 ASCII**，不使用中文（§2.5）。
 
 ---
@@ -474,7 +474,7 @@ scripts/lpvice_spdb_shell.sh --no-tui     # 构建/推 ESP/重启/拉起 spdbd
 #   uexec /tests/ufutex_smoke 5000000
 #   uexec /tests/upc_futex_ms 3000000
 #   uexec /tests/upc_futex 8000000
-# 判定：Tools/kshell-ci/uexec_assert.py（输入取 spdb-run 的第 4 列 body）
+# 判定：dev_tools/kshell-ci/uexec_assert.py（输入取 spdb-run 的第 4 列 body）
 ```
 
 回 Linux：`spdb-run --confirm=yes reset`（`BootNext` 一次性，复位后回默认 GRUB）。

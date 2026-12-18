@@ -21,7 +21,7 @@
  * host 每次 STOP 都必须回应（写输入或 abort）——否则 guest 会在 get_line 打转、
  *   反复触发 STOP（"空转停点"）。
  *
- * ⚠️ 依赖打过补丁的 QEMU（Tools/tcg-trace/patches/qemu-ioport80-magic-bp.patch）。
+ * ⚠️ 依赖打过补丁的 QEMU（dev_tools/tcg-trace/patches/qemu-ioport80-magic-bp.patch）。
  *    实体机 / 未打补丁 QEMU 上该写为无害的 POST 口写，但【不会】停下 →
  *    本前端必须先经 debug_cap 能力探测，不支持时【降级】（见 debug_cap.h）。
  *

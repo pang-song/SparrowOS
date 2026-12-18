@@ -1,5 +1,5 @@
 /**
- * ring_log_text.cpp — 环 → 可读文本的渲染器（与 Tools/logtext/logtext.py 同规则）
+ * ring_log_text.cpp — 环 → 可读文本的渲染器（与 dev_tools/logtext/logtext.py 同规则）
  *
  * 走链规则（逐条对齐 logtext.py 的 walk_ring）：
  *   valid = min(mileage, buff_size)；start = mileage - valid；
@@ -291,7 +291,7 @@ int render(const leave_with_log_header* hdr, const void* ring, uint64_t ring_byt
 
     /* ── 信息块：与 logtext.py 的 `#` 头同构 ── */
     puts(o, "# 文本由 init.elf 的 leave_with_log sink 直接渲染（无二进制原件）；"
-            "解析规则见 Tools/logtext/README.md\n");
+            "解析规则见 dev_tools/logtext/README.md\n");
     puts(o, "# leave_with_log: magic=LWL1 version=");
     put_u64(o, hdr->version);
     puts(o, " header_bytes=");

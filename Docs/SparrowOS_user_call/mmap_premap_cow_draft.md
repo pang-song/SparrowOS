@@ -676,10 +676,10 @@ ummu_fault_default / ummu_ensure_page(write)
 ### 8.3 门禁
 
 - `scripts/build_image.sh`：EXIT=0（g++）；
-- TCG `Tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'`：`RESULT=KSHELL` + `REASON=MATCH`；
-- SCRIPT `Tools/kshell-ci/run-script.sh`：`##SCRIPT_DONE##`、`status=OK/failed=0`；
+- TCG `dev_tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'`：`RESULT=KSHELL` + `REASON=MATCH`；
+- SCRIPT `dev_tools/kshell-ci/run-script.sh`：`##SCRIPT_DONE##`、`status=OK/failed=0`；
 - 宿主 `run_vfs_host` / `run_tmpfs_host` / `run_abi_layout` 全 PASS；
-- `Tools/fpu-vector-check/check.sh` 命中 0；
+- `dev_tools/fpu-vector-check/check.sh` 命中 0；
 - 既有 mmap/tmpfs/vfs smoke 回归不退化；
 - **纯文档 S0 不跑构建/TCG，commit message 写明原因**。
 

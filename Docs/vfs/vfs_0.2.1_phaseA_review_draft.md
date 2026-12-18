@@ -38,8 +38,8 @@
 A4 总验收（PM 独立复跑）：
 
 - `scripts/build_image.sh`：通过。
-- `Tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'`：`RESULT=KSHELL`、`REASON=MATCH`、串口无 PANIC。
-- `Tools/kshell-ci/run-script.sh`（默认 smoke）：`##SCRIPT_DONE##`，`status=OK`、`failed=0`、`unknown=0`、`parse_err=0`。
+- `dev_tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'`：`RESULT=KSHELL`、`REASON=MATCH`、串口无 PANIC。
+- `dev_tools/kshell-ci/run-script.sh`（默认 smoke）：`##SCRIPT_DONE##`，`status=OK`、`failed=0`、`unknown=0`、`parse_err=0`。
 - grep：`src/` 无 `asset_names::kimg` / `asset_names::ksymbols` / `"kimg movable"` / `"ksymbols movable"` 生产引用。
 - `x86_vecs_deliver_mgr.cpp:280,419` 仍有两处 `ksymmanager::name_at`。
 - `scripts/build_image.sh:189` 仍调用旧 `host_tools/initramfs_builder/initramfs-builder`（v0）。

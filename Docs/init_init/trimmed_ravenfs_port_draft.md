@@ -98,7 +98,7 @@ g++ -std=c++23 -g -O0 -I src/include -I /tmp/opencode/rfs-public \
 #  与真盘 /mnt/huge_data、共享镜像 ravenfs-data.img **刻意同 UUID**，
 #  保持"同环境同标识"；镜像本体仍隔离，绝不写共享卷）
 RAVENFS_NS=~/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
-  Tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'
+  dev_tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'
 
 # 宿主读回
 ../ravenfs/tools/sbinfo/sbinfo ~/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img
@@ -375,7 +375,7 @@ RAVENFS_NS=~/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
 - **落盘件直接是文本**（2026-11-02 设计方要求「一步到位」，同一天第 2 跳）：
   sink 内用 `ringtext::render()`（`src/init/util/ring_log_text.cpp`）把环渲染成
   `[ts] [seq] [LEVEL  ] body`，文件 = `#` 信息块 + 一行一条记录，后缀 `.log`；
-  宿主 `cat` 即可，不再需要 `Tools/logtext/logtext.py` 这一步。
+  宿主 `cat` 即可，不再需要 `dev_tools/logtext/logtext.py` 这一步。
 
   | 关注点 | 做法 |
   |---|---|
@@ -386,7 +386,7 @@ RAVENFS_NS=~/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
   | 信息块 | `# leave_with_log:`（version/header_bytes/payload/records/mileage/uuid）、`# ring:`（buff_size/valid_bytes/start_mileage/wrap）、`# decoded=`，以及三类 `# ⚠`（record_count 不符 / 走链断开 / 尾部截断） |
 
   等价性证据：宿主用 g++ 把 `ring_log_text.cpp` 编成 `rltext`，对 6 份真样本 +
-  `Tools/logtext/selftest.py` 的 3 个合成用例（不绕尾 / 回绕 / 头贴环尾）与
+  `dev_tools/logtext/selftest.py` 的 3 个合成用例（不绕尾 / 回绕 / 头贴环尾）与
   `logtext.py` 输出**逐行比对，diff=0**。TCG 实测 `name=init_log_….log
   size=26709`、sink rc=0、`RESULT=KSHELL`。
 
@@ -462,7 +462,7 @@ RAVENFS_NS=~/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
   · `src/tests/m1_sink_harness.cpp` — 真 sink 的宿主演练（normal/degrade/empty）。
   · `src/tests/m1_accept.sh` — 系统验收：每轮
     `mk-ravenfs-ns.sh --force`（UUID `5c9c74b8-…`＝真盘/共享镜像同值，重建**分支**卷）+
-    `Tools/tcg-trace/tcg-trace.sh --timeout 300`；断言串口
+    `dev_tools/tcg-trace/tcg-trace.sh --timeout 300`；断言串口
     `leave_with_log: sink rc=0` 与 `ravenfs sink: log persisted size=… xxh64=…`，
     再跑 readback 解析 len/hash 并与串口值比对；逐轮打印 RESULT 与结论，
     **任一轮 `RESULT=KSHELL` 且校验通过即整体通过**（`-n` 默认 3 轮）。

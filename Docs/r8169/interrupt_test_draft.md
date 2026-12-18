@@ -990,7 +990,7 @@ handler 的 `out`，进 kshell_log；不跨线程。
 
 > 落地状态（2026-11-08）：目录拆分、共享源清单、`R8169_CORE_TU` /
 > `R8169_KERNEL_LAYER` 守卫、`r8169::kernel` 命名空间、
-> `Tools/r8169-guard/check.sh` 均已落地；kernel.elf / init.elf / panic.elf
+> `dev_tools/r8169-guard/check.sh` 均已落地；kernel.elf / init.elf / panic.elf
 > 三端可编译，TCG `RESULT=KSHELL`，init/panic 的符号检查为 0。
 
 ```
@@ -1133,7 +1133,7 @@ kernel 的复位、PHY、环启动顺序永远是同一份。
 
 ### 12.7 CI 防混用检查（工具入口）
 
-建议新增 `Tools/r8169-guard/check.sh`，作为构建前置：
+建议新增 `dev_tools/r8169-guard/check.sh`，作为构建前置：
 
 ```sh
 # ① 共享核心不得 include 世界头

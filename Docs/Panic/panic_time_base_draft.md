@@ -175,7 +175,7 @@ panic_time: now epoch=1793457451 ns=001716175 src=3 us_ok=1
 普通启动（panic.mvp=0）回归 3/3 `RESULT=KSHELL`；init 侧 HPET 自映射日志不变
 （`MMIO selfmap: HPET p=0xfed00000 -> v=... (UC)`）。
 
-### 8.1 KVM 实测（`Tools/kvm-run`，`/tmp/opencode/tcg/kvm_time_mvp1.serial`）
+### 8.1 KVM 实测（`dev_tools/kvm-run`，`/tmp/opencode/tcg/kvm_time_mvp1.serial`）
 
 ```
 panic_time: env=1 tsc(present=1 invariant=1 deadline=1)
@@ -203,7 +203,7 @@ panic_time: now epoch=1793457645 ns=000604562 src=2 us_ok=1
 KVM 普通启动（panic.mvp=0）2/2 到达 `##KSH_READY##`，无 panic；AP wake
 延迟从 TCG 的 `0 ns` 变成 40–98 µs，说明 TSC 确实在走。
 
-工具备注：本机 `Tools/kvm-run` 默认的 patched QEMU（`~/PS_git/qemu/build`）
+工具备注：本机 `dev_tools/kvm-run` 默认的 patched QEMU（`~/PS_git/qemu/build`）
 目前加载失败（`libnfs.so.16`，系统只有 libnfs 7 / `.so.17`）。本轮改用系统
 `qemu-system-x86_64`（11.1.2）+ `QEMU_BIN=` 覆盖，停机判据走串口正则而不是
 魔法断点；这不影响时间源验收，但 `--ring` / vmcore 打捞本轮不可用。

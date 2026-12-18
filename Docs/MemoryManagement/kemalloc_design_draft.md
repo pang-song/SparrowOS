@@ -507,7 +507,7 @@ jemalloc 为 **BSD-2-Clause**：任何复制都要保留版权声明。
 | slab/bitmap | 扩展 `test_kpoolmemmgr` suite + `kpool_bitmap_test` 模式 |
 | cache_bin | 新宿主单测（弹栈/压栈/批量 fill/flush/GC 洗出） |
 | 碎片率 | 同负载 A/B：flat bitmap vs Phase1（**必须 ≥ 现状，目标优于**） |
-| 回归 | `Tools/tcg-trace/tcg-trace.sh` → `RESULT=KSHELL` 且 `REASON=MATCH` |
+| 回归 | `dev_tools/tcg-trace/tcg-trace.sh` → `RESULT=KSHELL` 且 `REASON=MATCH` |
 | 多核 | KVM + `meminfo` 统计核对（Phase 2 后） |
 
 ### 4.7 回收执行模型：sweeper kthread（2026-12-11 讨论定案）

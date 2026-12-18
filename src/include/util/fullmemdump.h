@@ -8,7 +8,7 @@
  *     本模块不引用 PHYACC_VA / g_phy_window_vbase，也不假设任何世界。
  *   · 产物是标准 ELF64 CORE（非 paging 语义）：每个可读 RAM 段一个 PT_LOAD，
  *     p_vaddr = p_paddr = 物理基址，p_offset 连续；下游
- *     `Tools/tcg-trace/vmcore-mkcore.py` / `gdb kernel.elf <core>` 直接吃。
+ *     `dev_tools/tcg-trace/vmcore-mkcore.py` / `gdb kernel.elf <core>` 直接吃。
  *   · 字段级布局、段白名单、note 语义见
  *     `src/debug/fullmemdump.cpp` 中 `fullmemdump` 的实现注释。
  *

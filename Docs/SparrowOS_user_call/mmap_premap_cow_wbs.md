@@ -19,7 +19,7 @@
 - **TCG 已恢复可用**（原占用会话 `ses_d86b825fbffeVeyoXVVQ1STUFV` 已释放）。
 - **2026-12-15 起 LpVice 借给 `ses_d86b825fbffeVeyoXVVQ1STUFV` 做实验，本项目后续禁止使用 LpVice**。
 - 所有后续切片统一门禁：**TCG / KVM + SCRIPT 前端**，即
-  `Tools/kshell-ci/run-script.sh --mode tcg --script /scripts/<slice>.txt`（必要时 `--mode kvm`），
+  `dev_tools/kshell-ci/run-script.sh --mode tcg --script /scripts/<slice>.txt`（必要时 `--mode kvm`），
   不再执行 real_mechain_test 的实机部署/重启。
 - 每个切片必须同时过：
   1. 受影响宿主单测（`make -C src/tests ...`）；
@@ -129,6 +129,6 @@
   - `vfs_mmap_premap_smoke.txt` / `vfs_mmap_borrow_smoke.txt`：`status=OK failed=0`；`UMMAP_SHARED_PREMAPPED_OK` / `UMMAP_PRIVATE_BORROW_OK`。
   - `vfs_mmap_cow_smoke.txt`：`status=OK failed=0`；`UMMAP_COW_SMOKE_OK` + `UMMAP_COW_TRUNC_KILL_ARMED`，kill 条目 `fault vec=14(PF) status=142` / `reaped exit=142`。
 - **KVM 复验**：`--mode kvm vfs_mmap_s4_smoke.txt` `status=OK failed=0`，`UMMAP_S4_SMOKE_OK` / `UMMAP_S4_EXIT_ARMED`，exit-cleanup `fpa_pages delta=0`。
-- **PM 独立复验（2026-12-15）**：`make -C src/tests run_s4_closeout_host` → pass=485 fail=0；`Tools/kshell-ci/run-script.sh --mode tcg --script /scripts/vfs_mmap_s4_smoke.txt` → `status=OK lines=20 cmds=4 failed=0`。
+- **PM 独立复验（2026-12-15）**：`make -C src/tests run_s4_closeout_host` → pass=485 fail=0；`dev_tools/kshell-ci/run-script.sh --mode tcg --script /scripts/vfs_mmap_s4_smoke.txt` → `status=OK lines=20 cmds=4 failed=0`。
 - **未做**：S5 swap/evict 状态机；LpVice（本项目禁用）；实机/长时冷却。
 - **遗留风险**：多绑定热路径下 alias 并发 remap 与任意直接 `chunk_cow_break` 调用仍属低概率窗口（由延迟退休 + 源 borrow/pin 保护；但未做压力 soak）；swap/reclaim 真正接入前需把 `borrow_count/pin_count` 与 `SWAPPED/WRITE_BACK` 状态机联动评审；`mmap_mt_smoke` 未在本跳重跑（昂贵，非默认回归）。

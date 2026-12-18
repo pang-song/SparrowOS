@@ -17,7 +17,7 @@
 - 串口最后一条业务日志固定为 `[AP wake] AP5: ... latency=0 ns`，紧接着出现
   `#WF#`（`Sysdef_exception_entries.asm` 的取证冻结钩子：在 #PF/#GP 入口打印
   `#WF#` → `outb(0x80,0xDB)` 魔法断点 → `cli;hlt`）。
-- `Tools/tcg-trace/tcg-trace.sh` 结果：`RESULT=FAULT REASON=MAGICBP`，未到
+- `dev_tools/tcg-trace/tcg-trace.sh` 结果：`RESULT=FAULT REASON=MAGICBP`，未到
   `##KSH_READY##`。
 - 异常向量两类都出现过：`check_exception old: 0xffffffff new 0xd`（#GP）与
   `new 0xe`（#PF）。
@@ -80,7 +80,7 @@ check_exception old: 0xffffffff new 0xd
 - 仓库 worktree：`~/PS_git/OS_pj_uefi/kernel-rfs-port`（分支 `init/trimmed-ravenfs`）
 - 镜像：`~/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img`
   （UUID 固定 `73677232-1dff-4e88-b205-c95a75ac6177`；每轮前重建保证 fresh）
-- 工具：`Tools/tcg-trace/tcg-trace.sh`（TCG，`--timeout 300`）
+- 工具：`dev_tools/tcg-trace/tcg-trace.sh`（TCG，`--timeout 300`）
 
 ```sh
 # 每轮重建测试卷（fresh：W3 探针要求 /init.log 不存在）
@@ -90,7 +90,7 @@ RAVENFS_NS_IMG=~/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
 
 # 跑一轮（结果看 RESULT=；串口看 #WF# 前最后一条日志）
 RAVENFS_NS=~/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
-  Tools/tcg-trace/tcg-trace.sh --timeout 300 --tag repro
+  dev_tools/tcg-trace/tcg-trace.sh --timeout 300 --tag repro
 
 # 需要完整现场时加：--dump-vmcore --mkcore（生成 .core / .map-report.txt）
 ```
@@ -154,7 +154,7 @@ rfs::platform_log("ravenfs sink: DIAG spin end");
    尚未初始化/正被改写的 task 槽位，会表现为随机 ctx。
 3. AP bringup 与定时器/IPI 的交互：冻结总是紧跟在 `[AP wake] AP5` 之后，说明
    时间窗口在 AP 全部唤醒后的首次调度；虚拟时间（HPET/TSC）偏移可能改变竞态窗口。
-4. TCG 与 KVM 的差异：~~目前只在 TCG 复现；建议用 `Tools/kvm-run/kvm-run.sh` 做
+4. TCG 与 KVM 的差异：~~目前只在 TCG 复现；建议用 `dev_tools/kvm-run/kvm-run.sh` 做
    对照（若 KVM 不复现，则为 TCG 时序敏感）~~ → **已实测，见 §7**：KVM 0/400 不复现，
    TCG 71/100 复现，且 71% 里大半由 `-d in_asm` 落盘放大（去档 2/100）。
 

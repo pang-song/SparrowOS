@@ -5,7 +5,7 @@
 > **「这个 bug 在各执行环境下多常发作、怎么判、样本在哪」**。
 > 表象与历史批次见 `Docs/Debug/BUG_ap_bringup_iret_race.md`（本文是它的 KVM 对照与量化补章）。
 > 数据与脚本：台账 `$SPARROW_DEBUG_STORE/incidence/*.tsv`（缺省
-> `/mnt/huge_data/sparrowos_debug/incidence`）· 战役脚本 **`Tools/incidence/`**（已入仓
+> `/mnt/huge_data/sparrowos_debug/incidence`）· 战役脚本 **`dev_tools/incidence/`**（已入仓
 > `852d3a3`，战役当时的一次性副本与 TSV 副本留在 `/tmp/opencode/iret_camp/`）·
 > 样本落 `/mnt/huge_data/sparrowos_debug/traces/{tcr,tno,kvr,kvb,kvp}NNN.*`。
 
@@ -285,17 +285,17 @@ v2 的做法：只认 `check_exception` 块，块内前 300 行找 `^RIP=` 或 `
 
 ```sh
 cd ~/PS_git/OS_pj_uefi/kernel
-QEMU_BIN=~/PS_git/qemu/build/qemu-system-x86_64 Tools/tcg-trace/tcg-trace.sh --selfcheck
-QEMU_BIN=~/PS_git/qemu/build/qemu-system-x86_64 Tools/kvm-run/kvm-run.sh   --selfcheck
+QEMU_BIN=~/PS_git/qemu/build/qemu-system-x86_64 dev_tools/tcg-trace/tcg-trace.sh --selfcheck
+QEMU_BIN=~/PS_git/qemu/build/qemu-system-x86_64 dev_tools/kvm-run/kvm-run.sh   --selfcheck
 
-# 批量战役 + 逐轮分类（工具已入仓 Tools/incidence/；台账落 $SPARROW_DEBUG_STORE/incidence）
-Tools/incidence/run_camp.sh tcg 100 tcr               # TCG 默认档（in_asm,int,...）
-Tools/incidence/run_camp.sh kvm 100 kvr               # KVM 基线（脚本内已补 ##KSH_READY## stop-on）
-D_CATS=int Tools/incidence/run_camp.sh tcg 100 tno    # TCG 去 in_asm 对照档（ARSENAL §3.1/§9）
-taskset -c 0,1 Tools/incidence/run_camp.sh kvm 100 kvp  # 绑 2 核扰动（实测 0/100，见 §4）
+# 批量战役 + 逐轮分类（工具已入仓 dev_tools/incidence/；台账落 $SPARROW_DEBUG_STORE/incidence）
+dev_tools/incidence/run_camp.sh tcg 100 tcr               # TCG 默认档（in_asm,int,...）
+dev_tools/incidence/run_camp.sh kvm 100 kvr               # KVM 基线（脚本内已补 ##KSH_READY## stop-on）
+D_CATS=int dev_tools/incidence/run_camp.sh tcg 100 tno    # TCG 去 in_asm 对照档（ARSENAL §3.1/§9）
+taskset -c 0,1 dev_tools/incidence/run_camp.sh kvm 100 kvp  # 绑 2 核扰动（实测 0/100，见 §4）
 
-Tools/incidence/summarize.py "$SPARROW_DEBUG_STORE/incidence/"*.tsv   # 计数 + Wilson95%
-Tools/incidence/reclass.py old.tsv new.tsv                            # 判据修订后整表重判
+dev_tools/incidence/summarize.py "$SPARROW_DEBUG_STORE/incidence/"*.tsv   # 计数 + Wilson95%
+dev_tools/incidence/reclass.py old.tsv new.tsv                            # 判据修订后整表重判
 ```
 
 **判据红线**（改之前先读报告 §2）：GREEN 只认串口硬编码 `##KSH_READY##`（`kshell>` 提示符
@@ -308,6 +308,6 @@ Tools/incidence/reclass.py old.tsv new.tsv                            # 判据�
 | 逐轮台账（TCG 默认档） | `$SPARROW_DEBUG_STORE/incidence/tcg_tcr.tsv`（原始）/ `tcg_tcr_v2.tsv`（v2 重分类） |
 | 逐轮台账（TCG 去档对照） | `$SPARROW_DEBUG_STORE/incidence/` 内 `tcg_tno.tsv` |
 | 逐轮台账（KVM 三臂） | 同目录 `kvm_kvr.tsv`（100）· `kvm_kvb.tsv`（300）· `kvm_kvp.tsv`（绑核 100） |
-| 战役驱动 / 分类器 / 汇总 | **`Tools/incidence/`**（入仓 `852d3a3`）；战役当时的一次性副本在 `/tmp/opencode/iret_camp/` |
+| 战役驱动 / 分类器 / 汇总 | **`dev_tools/incidence/`**（入仓 `852d3a3`）；战役当时的一次性副本在 `/tmp/opencode/iret_camp/` |
 | 样本串口与 trace | `/mnt/huge_data/sparrowos_debug/traces/{tcr,tno}NNN.*`、`{kvr,kvb,kvp}NNN.serial` |
 | 本轮之前的历史样本 | 同目录（11-05 清理后保留文档点名件：`reprov4` / `apdbg302` / `w5r*` / `sp42_*` / `mbase*` / `diag*` / `repro*`；当轮删掉 44G 无引用大件，删除清单 `keep.txt`/`del.txt` 留 `/tmp/opencode/iret_camp/`） |

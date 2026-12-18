@@ -41,4 +41,4 @@
    2 IO/CFG / 3 FAIL_FAST）。
 
 验证入口：host audit（`../ravenfs/build_v20/audit/audit`）与 guest 串口
-`[AUDIT]` 行用 `Tools/kshell-ci/verify_bdev_audit.py` 逐项核对。
+`[AUDIT]` 行用 `dev_tools/kshell-ci/verify_bdev_audit.py` 逐项核对。

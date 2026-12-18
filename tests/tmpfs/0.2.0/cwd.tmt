@@ -19,7 +19,7 @@
 #   · errno 用正数 Linux 编号：2=ENOENT、20=ENOTDIR、34=ERANGE；
 #   · open flags：0x242 = O_CREAT|O_RDWR，0 = O_RDONLY。
 #
-# 由 Tools/kshell-ci/tmpfs_test_spdb.py 逐条驱动；每行一次 spdb-run。
+# 由 dev_tools/kshell-ci/tmpfs_test_spdb.py 逐条驱动；每行一次 spdb-run。
 
 reset
 mount / 1024 256

@@ -5,7 +5,7 @@
 // debug_cap —— 调试桥能力探测（"当前 QEMU 是不是带补丁、有哪些能力？"）
 //
 // 背景：kshell_v2 的「魔法断点」前端依赖打过补丁的 QEMU
-//   （Tools/tcg-trace/patches/：ioport80 写 0xDB → vm_stop）。
+//   （dev_tools/tcg-trace/patches/：ioport80 写 0xDB → vm_stop）。
 //   补丁【不随发行包走、易丢】——stock /bin/qemu 的 TCG/KVM 无此能力，实体机更没有。
 //   故必须能【运行时查询】，否则误配的 boot.cfg 会把内核带进"等不到 host 的停机"。
 //

@@ -35,13 +35,13 @@
 /* ════════════════════════════════════════════════════════════════════
  * fullmemdump —— 整机物理 DRAM → 与 QEMU `.vmcore` 同构的 ELF core
  *
- * 契约来源：`Tools/tcg-trace/qmp-dump-vmcore.py` 抓到的官方 vmcore
+ * 契约来源：`dev_tools/tcg-trace/qmp-dump-vmcore.py` 抓到的官方 vmcore
  *   （QMP `dump-guest-memory`，`format=elf`，`paging=false`）。下游工具链
  *   只认这一套：
  *     · `vmcore-mkcore.py` 按 PT_LOAD 建物理段表，再走 `kspace_up_half`
  *       重建虚拟视角 `.core`；
  *     · `gdb kernel.elf <tag>.vmcore` 直接看到物理地址视图；
- *     · `ring-dump.py` / `Tools/wraith/stackcheck.sh` 吃 mkcore 的产物。
+ *     · `ring-dump.py` / `dev_tools/wraith/stackcheck.sh` 吃 mkcore 的产物。
  *   所以本函数不发明格式，只复刻该 ELF 的核心契约（字段级见下）。
  *
  * ── 文件布局（非 paging vmcore；QEMU 实抓样本逐字段核对）──────────

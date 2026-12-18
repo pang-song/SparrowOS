@@ -31,7 +31,7 @@
  *
  * ── 两条硬约束 ────────────────────────────────────────────────
  *   ⚠️ 定序：tick "什么时候读" 必须由 counter 自己保证。tsc_counter 内含
- *      lfence + "memory" clobber（范式见 Tools/dram-probe/dram_probe.c:81/89）。
+ *      lfence + "memory" clobber（范式见 dev_tools/dram-probe/dram_probe.c:81/89）。
  *      裸 rdtsc 会被编译器/CPU 挪到被测的 MMIO 读之前，测出来的时间戳是假的。
  *   ⚠️ 迁移：TSC 每核有 offset。kernel 线程可能在任意 AP 上跑，start 与 count
  *     必须同核；跨核采样要么绑核，要么在两端记 processor_id 后把样本判废。

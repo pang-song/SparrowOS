@@ -232,7 +232,7 @@ handoff 被 kernel/panic 引用的，必须在交接前升格为 `kernel_file_pr
 | W1.2 | 在 `adopt` 内打统一回收日志 | 输出 N pages / KiB；N==0 也输出 | W1.1 |
 | W1.3 | 更新 `page_frame_state_mgr.h/.cpp` 不变量注释 | “收养不覆写”改为“除临时页回收外不覆写” | W1.1 |
 | W1.4 | `panic_pmem` 同步 | `kOrder[]` 加 `init_tmp_use_mem`；`panic_pmem.h` 注释；`main.cpp` 日志可选 | W0 |
-| W1.5 | kernel 侧构建与冒烟 | `scripts/build_image.sh` 零错误；`Tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'` 得 `RESULT=KSHELL` + `REASON=MATCH`；此时 init 尚未迁移，回收日志允许 N=0 | W1.1–W1.4 |
+| W1.5 | kernel 侧构建与冒烟 | `scripts/build_image.sh` 零错误；`dev_tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'` 得 `RESULT=KSHELL` + `REASON=MATCH`；此时 init 尚未迁移，回收日志允许 N=0 | W1.1–W1.4 |
 
 ### WP2 — init 临时缓冲迁移（对应 commit 2，可按子系统拆多跳）
 
@@ -298,8 +298,8 @@ commit message 按宪法 §7：写 what/why，引用本文与设计方决策；�
 | 层级 | 项目 | 判据 |
 |---|---|---|
 | 编译 | `scripts/build_image.sh`（g++，`build-gcc/`） | 零错误；不新增 `init_tmp_use_mem` 相关告警 |
-| TCG 冒烟 | `Tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'` | 末行 `RESULT=KSHELL` 且 `REASON=MATCH`（不能只看 `RESULT`） |
-| kshell CI | `Tools/kshell-ci/run-script.sh`（环境允许） | 无 PANIC、`##SCRIPT_DONE##`、`status=OK failed=0 unknown=0 parse_err=0` |
+| TCG 冒烟 | `dev_tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'` | 末行 `RESULT=KSHELL` 且 `REASON=MATCH`（不能只看 `RESULT`） |
+| kshell CI | `dev_tools/kshell-ci/run-script.sh`（环境允许） | 无 PANIC、`##SCRIPT_DONE##`、`status=OK failed=0 unknown=0 parse_err=0` |
 | 日志核对 | kernel 启动日志 | 出现 `[page_frame_state_mgr] adopt: reclaimed init_tmp_use_mem: N pages ...`；M1 允许 0，M2/M3 应增长 |
 | 账本一致性 | FPA::Init / kshell 查询（若可用） | FPA BCB 构造按含回收后的 `pages_arr` 生成，未出现已回收页被当作非 free 或活页被当成 free |
 | 持久资产核对 | 启动后 ring_log 有 init 日志、initramfs 资产可读、pkt 指针有效、boot_cfg 正常 | M3 后 4.5 删归还不出回归 |

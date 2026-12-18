@@ -61,7 +61,7 @@ BOOT_CFG="$REPO/configs/run-ci.boot.cfg"
 INITRAMFS_CFG="$REPO/configs/run-ci.initramfs.json"
 OUT="$REPO/out/run-ci"
 SPDB_BIN="$REPO/build-spdb"
-RUNNER="$REPO/Tools/kshell-ci/tmpfs_test_spdb.py"
+RUNNER="$REPO/dev_tools/kshell-ci/tmpfs_test_spdb.py"
 
 # ── 1) build_image（先构建）─────────────────────────────────────
 echo "[run-ci] build_image (run-ci configs) → $OUT"
@@ -85,7 +85,7 @@ fi
 
 # ── 3) SpDB 宿主工具 ─────────────────────────────────────────────
 echo "[run-ci] build SpDB tools → $SPDB_BIN"
-cmake -S "$REPO/Tools/spdb" -B "$SPDB_BIN" >/dev/null || exit 2
+cmake -S "$REPO/dev_tools/spdb" -B "$SPDB_BIN" >/dev/null || exit 2
 cmake --build "$SPDB_BIN" -j >/dev/null || exit 2
 for t in spdbd spdb-run spdb-status; do
   [ -x "$SPDB_BIN/$t" ] || { echo "missing SpDB tool: $SPDB_BIN/$t" >&2; exit 2; }

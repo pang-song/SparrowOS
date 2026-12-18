@@ -29,7 +29,7 @@
 | inode-as-host 的宿主基类已定 | `src/include/ummu/host.h`（`content_host_t` 必须在偏移 0，`content_tree` 由宿主内联） | `inode_t` 布局从第一天就按这个约束写 |
 | 页索引接口够用 | `src/include/ummu/page_index.h`（`find/insert/erase/has_conflict/for_each_range`） | `truncate`/`fallocate` 打洞有承载 |
 | kshell 命令注册表成体系 | `src/include/shell/kshell_v2.h` + 各 `register_*_kshell_v2_commands()` | `tmpfs_test` 走同一注册协议 |
-| SPDB / SCRIPT 两条 CI 面都在 | `Tools/spdb/`、`Tools/kshell-ci/run-script.sh` | 数据依赖测试用 SPDB；smoke 用 SCRIPT |
+| SPDB / SCRIPT 两条 CI 面都在 | `dev_tools/spdb/`、`dev_tools/kshell-ci/run-script.sh` | 数据依赖测试用 SPDB；smoke 用 SCRIPT |
 | 宿主单测面可用 | `src/tests/Makefile` + 单文件 g++（如 `xarray_test.cpp` 的 ASAN 判据） | 纯逻辑可以先在宿主证伪，省 TCG 回合 |
 | 基线构建可用 | `build-gcc/kernel.elf`、`out/human/{init.elf,initramfs.img,PlayOSloader.efi}`（12 月 13 日 12:55/12:56） | 起跑点干净，可立刻建门禁 |
 
@@ -136,7 +136,7 @@ M4–M7 不以 M3 为硬前置（它们只走内核 API + `tmpfs_test`）；2026
 | M2-3 | dcache 接入路径解析 | `lookup` 填充正/负项、引用计数、父链；未命中回后端再 double-check | `src/vfs/dcache.cpp`、`src/vfs/path.cpp` | 宿主单测：命中/未命中/负项失效；两次 lookup 返回同一 dentry | M |
 | M2-4 | `tmpfs_test` 骨架 | 静态 POD ctx、私有 view、`file_t*[256]`、命令解析、`TMPFS_TEST_*` marker、`mount/reset/status/fds/help/leakcheck` | `src/vfs/test/tmpfs_test.cpp`、`src/vfs/test/tmpfs_test_cmds.cpp` | `help` 列出全部命令；未挂根返回 `no-root`；构建/TCG | M |
 | M2-5 | `tmpfs_test` 文件命令子集 | `mkdir` / `open` / `close` / `read` / `readhex` / `write` / `writehex` / `lseek` / `fstat` / `truncate` / `unlink` | 同上 | 串口手测：open→write→lseek→readhex 回读一致；`reset` 后 `fds` 空、`leakcheck` 全 0 | M |
-| M2-6 | SPDB runner + `.tmt` | `Tools/kshell-ci/tmpfs_test_spdb.py`：解析 marker、`$fd` 替换、`expect_*`、退出码 6/7 中止；`tests/tmpfs/0.2.0/basic.tmt`；SCRIPT 最小 smoke 脚本 + initramfs 打包条目 | `Tools/kshell-ci/tmpfs_test_spdb.py`（新）、`tests/tmpfs/0.2.0/*.tmt`（新）、`scripts/kshell/tmpfs_smoke.txt`（新）、`configs/initramfs_config.json` | `basic.tmt` 在 TCG 上全绿；`run-script.sh --script /scripts/tmpfs_smoke.txt` 返回 0 | M |
+| M2-6 | SPDB runner + `.tmt` | `dev_tools/kshell-ci/tmpfs_test_spdb.py`：解析 marker、`$fd` 替换、`expect_*`、退出码 6/7 中止；`tests/tmpfs/0.2.0/basic.tmt`；SCRIPT 最小 smoke 脚本 + initramfs 打包条目 | `dev_tools/kshell-ci/tmpfs_test_spdb.py`（新）、`tests/tmpfs/0.2.0/*.tmt`（新）、`scripts/kshell/tmpfs_smoke.txt`（新）、`configs/initramfs_config.json` | `basic.tmt` 在 TCG 上全绿；`run-script.sh --script /scripts/tmpfs_smoke.txt` 返回 0 | M |
 
 **M2 门禁**：`basic.tmt` 全绿 + `leakcheck` 全 0 + 构建/TCG 绿。
 这是 0.2.0 第一个「用户看得见」的里程碑：私有 view 里能建目录、写文件、读回、卸干净。
@@ -365,7 +365,7 @@ WP: <编号>
 - `Docs/vfs/tmpfs_test_cmd_draft.md` §5（命令）、§6（SPDB）、§10（验收）
 - `Docs/LockDiscipline.md`（锁分法与锁序唯一总表）
 - `Docs/CONSTITUTION.md` §1.3（构建）、§3.3（锁）、§7（史官纪律）
-- `Tools/spdb/README.md`、`Tools/kshell-ci/run-script.sh`
+- `dev_tools/spdb/README.md`、`dev_tools/kshell-ci/run-script.sh`
 
 ---
 
@@ -378,7 +378,7 @@ WP: <编号>
 | `make -C src/tests run_vfs_host` | `##VFS_UNIT_PASS##` pass=232 |
 | `make -C src/tests run_tmpfs_host` | `##TMPFS_UNIT_PASS##` pass=373 |
 | `scripts/build_image.sh` | EXIT=0，零编译警告 |
-| `Tools/tcg-trace --stop-on '##KSH_READY##'` | `RESULT=KSHELL` + `REASON=MATCH` |
+| `dev_tools/tcg-trace --stop-on '##KSH_READY##'` | `RESULT=KSHELL` + `REASON=MATCH` |
 | SCRIPT `tmpfs_smoke.txt` | `RESULT=OK failed=0`；末次 `LEAK 0/0/0` |
 | SPDB `basic.tmt`（`tmpfs_test_e2e.sh --accel tcg`） | `RESULT=PASS passed=23 failed=0`，含 `expect_leak_zero` |
 
@@ -389,7 +389,7 @@ WP: <编号>
 - tmpfs：sb/inode 容器、目录真相（树+创建序链）、名字操作、页数据面、
   ENOSPC/页释放、根挂载与子挂载、显式 mount 参数。
 - `tmpfs_test`：持久 ctx + 私有 view + `file_t*[256]` + 管理命令 + 文件命令。
-- CI：`Tools/kshell-ci/tmpfs_test_spdb.py`、`tmpfs_test_e2e.sh`、
+- CI：`dev_tools/kshell-ci/tmpfs_test_spdb.py`、`tmpfs_test_e2e.sh`、
   `tests/tmpfs/0.2.0/basic.tmt`。
 
 **遗留到后续切片的口径（不在 M2 拍）**
@@ -416,7 +416,7 @@ M4–M7（tmpfs 完全体剩余）的顺序。
 | `make -C src/tests run_vfs_host` | `##VFS_UNIT_PASS##` pass=300 |
 | `make -C src/tests run_tmpfs_host` | `##TMPFS_UNIT_PASS##` pass=373 |
 | `scripts/build_image.sh` | EXIT=0，零新警告 |
-| `Tools/tcg-trace --stop-on '##KSH_READY##'` | `RESULT=KSHELL` + `REASON=MATCH` |
+| `dev_tools/tcg-trace --stop-on '##KSH_READY##'` | `RESULT=KSHELL` + `REASON=MATCH` |
 | SCRIPT `vfs_smoke.txt` | `RESULT=OK failed=0`；串口 `UVFS_OK` + `UVFS_PERSIST_OK`；两次 uexec exit=0 |
 | SCRIPT `tmpfs_smoke.txt` | `RESULT=OK failed=0`；末次 `LEAK dcache=0 inodes=0 nr_open=0`（GLOBAL inodes=1 = kshell 常驻根） |
 | SCRIPT `console_ring_0_1.txt` | `RESULT=OK failed=0`；`stdout writes=1 bytes=6` 与 0.1 口径一致 |
@@ -508,7 +508,7 @@ M3 判绿后不立即进 M4；先把 0.2.0.1 暴露的欠账补掉（D13–D18�
 | `make -C src/tests run_vfs_host` | `##VFS_UNIT_PASS##` pass=299（见下方说明） |
 | `make -C src/tests run_tmpfs_host` | `##TMPFS_UNIT_PASS##` pass=671 |
 | `scripts/build_image.sh` | EXIT=0 |
-| `Tools/fpu-vector-check/check.sh` | 命中 0 条 |
+| `dev_tools/fpu-vector-check/check.sh` | 命中 0 条 |
 | SPDB `namespace.tmt` | `RESULT=PASS passed=69 failed=0`（M4-1/2/4 段） |
 | SPDB `rename.tmt` | `RESULT=PASS passed=102 failed=0`（6 类 rename） |
 | SPDB `basic.tmt` | `RESULT=PASS passed=23 failed=0`（回归） |
@@ -536,7 +536,7 @@ M3 判绿后不立即进 M4；先把 0.2.0.1 暴露的欠账补掉（D13–D18�
 
 1. **M4 只做内核 API + `tmpfs_test`**：`mkdir/rmdir/unlink/rename/link` 的
    syscall 接线尚未做，等 M5/M6 语义稳定后按 0.2.0.1 的同一套影子策略追加。
-2. **`.tmt` 仍由 SPDB runner（`Tools/kshell-ci/tmpfs_test_spdb.py`）驱动**：
+2. **`.tmt` 仍由 SPDB runner（`dev_tools/kshell-ci/tmpfs_test_spdb.py`）驱动**：
    SCRIPT 前端当前只有 `tmpfs_smoke.txt` 极简顺序 smoke，不含 `expect_*` 断言。
    是否把 `.tmt` 收编进 SCRIPT 前端（in-guest runner 或前端期望指令）待设计方拍板。
 3. **`vfs_host` 299 与 §12 的 300**：D-4 删除了 `file.f_handle` 那一条宿主断言，
@@ -556,7 +556,7 @@ M3 判绿后不立即进 M4；先把 0.2.0.1 暴露的欠账补掉（D13–D18�
 | `make -C src/tests run_vfs_host` | `##VFS_UNIT_PASS##` pass=299 |
 | `make -C src/tests run_tmpfs_host` | `##TMPFS_UNIT_PASS##` pass=1046 |
 | `scripts/build_image.sh` | EXIT=0 |
-| `Tools/fpu-vector-check/check.sh` | 命中 0 条 |
+| `dev_tools/fpu-vector-check/check.sh` | 命中 0 条 |
 | SPDB `path.tmt` | `RESULT=PASS passed=50 failed=0` |
 | SPDB `getdents.tmt` | `RESULT=PASS passed=37 failed=0` |
 | SPDB `cwd.tmt` | `RESULT=PASS passed=50 failed=0` |
@@ -596,7 +596,7 @@ M3 判绿后不立即进 M4；先把 0.2.0.1 暴露的欠账补掉（D13–D18�
 | `make -C src/tests run_vfs_host` | `##VFS_UNIT_PASS##` pass=299 |
 | `make -C src/tests run_tmpfs_host` | `##TMPFS_UNIT_PASS##` pass=1285 |
 | `scripts/build_image.sh` | EXIT=0 |
-| `Tools/fpu-vector-check/check.sh` | 命中 0 条 |
+| `dev_tools/fpu-vector-check/check.sh` | 命中 0 条 |
 | SPDB `data.tmt` | `RESULT=PASS passed=139 failed=0` |
 | SPDB `errors.tmt` | `RESULT=PASS passed=337 failed=0` |
 | SPDB 回归 | `cwd` 50/50、`getdents` 37/37、`path` 50/50、`basic` 23/23 |
@@ -638,7 +638,7 @@ M3 判绿后不立即进 M4；先把 0.2.0.1 暴露的欠账补掉（D13–D18�
 | `make -C src/tests run_vfs_host` | `##VFS_UNIT_PASS##` pass=299 |
 | `make -C src/tests run_tmpfs_host` | `##TMPFS_UNIT_PASS##` pass=2531 |
 | `scripts/build_image.sh` | EXIT=0 |
-| `Tools/fpu-vector-check/check.sh` | 命中 0 条 |
+| `dev_tools/fpu-vector-check/check.sh` | 命中 0 条 |
 | `.tmt` 全矩阵（10 套） | `basic 23`、`namespace 69`、`rename 102`、`path 50`、`getdents 37`、`cwd 50`、`data 139`、`errors 337`、`prune 44`、`churn 488`；全部 `RESULT=PASS failed=0` |
 | SCRIPT `tmpfs_smoke.txt` | `##SCRIPT_DONE## status=OK failed=0`；`LEAK pages=0` |
 | SCRIPT `vfs_smoke.txt` | `UVFS_OK` + `UVFS_PERSIST_OK`，两次 uexec exit=0 |

@@ -167,7 +167,7 @@ uint64_t NVMe_Controller::interrupt_handle(interrupt_token_t *token){
 ```bash
 cd ~/PS_git/OS_pj_uefi/kernel
 # 1) 冻结现场档（抓"首个 #PF/#GP"的全 RAM + 全核寄存器）：FAULT_FREEZE 已在 asm 打开
-Tools/tcg-trace/tcg-trace.sh --tag sv --repeat 40 --timeout 40 --cap-gb 1 --dump-vmcore
+dev_tools/tcg-trace/tcg-trace.sh --tag sv --repeat 40 --timeout 40 --cap-gb 1 --dump-vmcore
 # 2) 观测竞态档（把探针环留全，别让 FAULT_FREEZE 早停）：
 #    - 消融面包屑带宽：把 wraith::probe_verbose 置 0 跑对照；
 #    - 保留 P1/P2/P3/P4（命中即留证、不 panic），跑 N 次比异常率与"跨核同栈"命中率。

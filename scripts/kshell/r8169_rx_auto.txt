@@ -9,7 +9,7 @@
 # 算式 + 命令面」这一段，收包本身要到实机。设备检查已被挪到参数校验之后，
 # 正是为了让 auto 的算式在无卡环境也真跑一遍。
 #
-# 判据（Tools/tcg-trace 串口 grep）：
+# 判据（dev_tools/tcg-trace 串口 grep）：
 #   · `auto limit=` 出现 4 次（三种尺寸各一次 + rx_d1 那次）；
 #   · 每个 auto 行折算出的时长 == 传进去的 window_ms（人读核对）；
 #   · `limit must be 1..67108864 or 'auto'` 出现 1 次（0 的反例）；

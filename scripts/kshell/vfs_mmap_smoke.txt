@@ -24,7 +24,7 @@
 #
 # 判绿：串口出现 UMMAP_ALL_OK，uexec 六个都 reaped，无 PANIC；
 #       五个 kill 进程 termination kind=fault vec=14(PF)；SCRIPT_DONE status=OK。
-# 运行：Tools/kshell-ci/run-script.sh --script /scripts/vfs_mmap_smoke.txt
+# 运行：dev_tools/kshell-ci/run-script.sh --script /scripts/vfs_mmap_smoke.txt
 #
 # 语法限制（SCRIPT 前端）：一行一条命令、行首 '#' 整行注释；
 # 不支持变量/分支/引号/续行/行尾注释。

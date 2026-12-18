@@ -50,7 +50,7 @@ WP7 三组环境验证 + 实机报告             （依赖 WP1-6）
 | **WP3** | `switch_in/out`：`TS` 三态、`XSAVES`（无则 `XSAVEOPT/XSAVE`）、`XRSTOR`；接进调度交接点 | `per_processor_scheduler.cpp`；`kthread_interfaces.cpp`；`yield.asm`（如需） | WP1+WP2 | FPU 程序跨 `nanosleep` 状态不丢 |
 | **WP4** | `#NM`(7)/`#MF`(16) IDT 入口；ring3 懒分配+`XRSTOR`+清 `TS`；ring0 panic；`#MF` ring3 斩杀；`excstats` | `Sysdef_exception_entries.asm`；`x86_vecs_deliver_mgr.cpp`；`exceptions_handler.cpp`；`fixed_interrupt_vectors.h` 已有枚举 | WP1（分配接口） | 首次 FPU 指令触发一次 `#NM` 后正常；`#MF` 走 vec16 斩杀 |
 | **WP5** | `userland/0.1/`：CMake + flags（去 `-mgeneral-regs-only`，加 `-mavx2`）、测试程序 | `userland/0.1/**` | — | 独立构建；`check_elf.sh` 过；0.0 不受影响 |
-| **WP6** | 内核无向量指令门禁；kshell 脚本；initramfs 配置 | `Tools/**` 或 `scripts/**`；`scripts/kshell/fpu_0_1_0_*.txt`；`configs/initramfs_config.json` | WP5 定名 | 门禁在本机 `kernel.elf` 上为零命中；脚本可跑 |
+| **WP6** | 内核无向量指令门禁；kshell 脚本；initramfs 配置 | `dev_tools/**` 或 `scripts/**`；`scripts/kshell/fpu_0_1_0_*.txt`；`configs/initramfs_config.json` | WP5 定名 | 门禁在本机 `kernel.elf` 上为零命中；脚本可跑 |
 | **WP7** | TCG / KVM / LpVice 三组结果归档 | `real_mechain_test/data/`、`docs/` | 全部 | 三组判据见 §4 |
 
 **提交纪律**：WP 之间分笔提交，每笔可编译；WP2+WP3 可以合成一笔（同一主题「切换」），

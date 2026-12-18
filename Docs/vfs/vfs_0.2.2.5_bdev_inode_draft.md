@@ -790,7 +790,7 @@ KURD_t (*evict)(content_host_t* h, uint64_t off, chunk* c);
   7. `truncate/fallocate` bdev 拒绝；`O_TRUNC` 拒绝；
   8. 多映射/多线程共享 bdev 页缓存读写可见（可复用 mmap_mt 风格轻量用例）；
   9. 回归既有 `vfs_smoke/tmpfs_smoke/vfs_mmap_*`、0.2.2 CoW 矩阵、mmap_mt smoke。
-- 宿主机/启动：沿用 `scripts/build_image.sh` + `Tools/kshell-ci/run-script.sh`（stock
+- 宿主机/启动：沿用 `scripts/build_image.sh` + `dev_tools/kshell-ci/run-script.sh`（stock
   QEMU，SCRIPT frontend=4）；需要带一块测试盘/镜像时按 real_mechain_test 机器配置与
   initramfs 配置注入（机器事实不写 kernel 仓）；若不依赖真实盘，也可用 fake gendisk
   的 kernel 内置测试设备（若需要再立项，默认优先真实 NVMe/QEMU 盘）。
@@ -925,11 +925,11 @@ KURD_t (*evict)(content_host_t* h, uint64_t off, chunk* c);
   SCRIPT；`scripts/kshell/{bdev_audit_smoke,bdev_rw_smoke,bdev_nosync_observe,
   bdev_eof_kill}.txt`（永不含 `--trace`）。正式钥匙使用说明见
   `Docs/SparrowOS_user_call/uelf_boot_cfg_key_value_draft.md`。
-- **QEMU 测试盘挂载**：`Tools/kshell-ci/run-script.sh` 新增通用参数
+- **QEMU 测试盘挂载**：`dev_tools/kshell-ci/run-script.sh` 新增通用参数
   `--test-disk FILE --test-disk-lbs 512|4096`（环境变量 `TEST_DISK`/
   `TEST_DISK_LBS`）：raw 模板只读，经 qcow2 overlay 挂为第二块 NVMe
   （`/dev/nvme1n1`）；不写任何机器路径/机器事实。
-- **验收脚本**：`Tools/kshell-ci/verify_bdev_audit.py` 核对
+- **验收脚本**：`dev_tools/kshell-ci/verify_bdev_audit.py` 核对
   `##SCRIPT_DONE## status=OK failed=0`、无 PANIC/USER-FAULT、`[wait] reaped` exit、
   host/guest `[AUDIT]` 行逐项一致、bdevstat 只读计数器（dirty/writeback/msync/
   fsync=0）与 `readpage_requests` 远小于设备总页数。
@@ -1041,7 +1041,7 @@ ABI/no-libc 门禁全绿）。
      `run_s4_closeout_host` 485/0、`run_tmpfs_host` 3129/0、
      `run_vfs_host` 342/0、`run_writable_map_hook_host` 18/0；
    - `./userland/0.1/build.sh` 全量绿（严格 ELF ABI + audit no-libc/no-trace 门禁）；
-   - `Tools/fpu-vector-check/check.sh build-gcc/kernel.elf`：命中 0 条向量指令。
+   - `dev_tools/fpu-vector-check/check.sh build-gcc/kernel.elf`：命中 0 条向量指令。
 
 可复跑核对命令（good 示例；变异把 host 输出/expect-exit 换掉即可）：
 
@@ -1049,8 +1049,8 @@ ABI/no-libc 门禁全绿）。
 mkdir -p /tmp/s5 && truncate -s 64M /tmp/s5/good.img
 ../ravenfs/build_v20/mkfs/mkfs.ravenfs -f --v2.0 /tmp/s5/good.img
 ../ravenfs/build_v20/audit/audit /tmp/s5/good.img > /tmp/s5/host_good.txt
-Tools/kshell-ci/run-script.sh --mode tcg --script /scripts/bdev_audit_smoke.txt   --test-disk /tmp/s5/good.img --test-disk-lbs 4096   --work var/s5work/audit_good --tag good
-python3 Tools/kshell-ci/verify_bdev_audit.py   --serial var/s5work/audit_good/good.serial   --host-out /tmp/s5/host_good.txt --expect-exit 0
+dev_tools/kshell-ci/run-script.sh --mode tcg --script /scripts/bdev_audit_smoke.txt   --test-disk /tmp/s5/good.img --test-disk-lbs 4096   --work var/s5work/audit_good --tag good
+python3 dev_tools/kshell-ci/verify_bdev_audit.py   --serial var/s5work/audit_good/good.serial   --host-out /tmp/s5/host_good.txt --expect-exit 0
 ```
 
 ### 9.4 遗留（本切片内明确未做/待观察）

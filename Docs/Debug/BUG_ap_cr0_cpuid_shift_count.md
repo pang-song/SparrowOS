@@ -359,8 +359,8 @@ CPUID.(EAX=0B,ECX=1).EAX & 1  == 1   ⇒ 这条 bug 被掩盖（AP 侥幸活）
 
 ```sh
 cd kernel
-SMP=4 Tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'   # 期望 KSHELL
-SMP=6 Tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'   # 期望 KSHELL（对照）
+SMP=4 dev_tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'   # 期望 KSHELL
+SMP=6 dev_tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'   # 期望 KSHELL（对照）
 ```
 
 2026-11-04 实测（修复前代码 `git show eea38a6^` 构建）：

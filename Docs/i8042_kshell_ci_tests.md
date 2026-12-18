@@ -1,6 +1,6 @@
 # i8042 驱动测试（kshell / 魔法断点 CI）
 
-> 状态：2026-09-19 首轮实测。测试手段**只经 kshell**，宿主用 `Tools/kshell-ci/`（见 `CICD/kshell_magic_port.md`）。
+> 状态：2026-09-19 首轮实测。测试手段**只经 kshell**，宿主用 `dev_tools/kshell-ci/`（见 `CICD/kshell_magic_port.md`）。
 > 前置：i8042 命令已**重挂 kshell_v2**（`i8042_kshell_v2.cpp`）——CI 魔法端口驱动的是 kshell_v2，
 > 旧 i8042 命令在 old kshell 上、够不着。
 
@@ -27,12 +27,12 @@
 运行方式（宿主）：
 ```sh
 cd ~/PS_git/OS_pj_uefi
-QEMU_BIN=~/PS_git/qemu/build/qemu-system-x86_64 kernel/Tools/kshell-ci/run-ci.sh Debug &   # 起 guest
+QEMU_BIN=~/PS_git/qemu/build/qemu-system-x86_64 kernel/dev_tools/kshell-ci/run-ci.sh Debug &   # 起 guest
 # 等 :1234 → gdb 驱动（命令清单见下）
 ( sleep 200 ) | KSHELL_CI_CMDS=/tmp/cmds.txt KSHELL_CI_CONFIRM=no \
   gdb -q -ex "set confirm off" -ex "target remote :1234" \
       -ex "add-symbol-file kernel/kernel.elf 0xFFFF800000000000" \
-      -ex "source kernel/Tools/kshell-ci/kshell_ci_driver.py"
+      -ex "source kernel/dev_tools/kshell-ci/kshell_ci_driver.py"
 ```
 
 | # | 命令 | 期望 | 实测 | 结论 |

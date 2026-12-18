@@ -229,14 +229,14 @@ cd src/tests && make run_e1000e_pch_classify
 make kernel_resources
 
 # 2) 只改副本的 boot.cfg
-python3 Tools/kshell-ci/initramfs_patch_bootcfg.py \
+python3 dev_tools/kshell-ci/initramfs_patch_bootcfg.py \
     initramfs.img initramfs.e1000e.img \
     --set init.leave_with_log=1 \
     --set init.leave_with_log.e1000e_tx_hello=1 \
     --set init.leave_with_log.e1000e_probe=0
 
 # 3) TCG（generic 82574L）：临时把 virtio-net-pci 换成 e1000e + filter-dump
-Tools/tcg-trace/tcg-trace.sh --tag e1000e_lifecycle
+dev_tools/tcg-trace/tcg-trace.sh --tag e1000e_lifecycle
 
 # 4) 真机：装 init.elf/initramfs.img 后冷启动，看串口/init_log 的 verdict
 ```

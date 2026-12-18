@@ -77,8 +77,8 @@ byqid」只能是同一跳，硬拆会让中间态不可编译（违反 §7.4 bi
 
 - 编译：源码内 `make kernel_resources` 零错误（g++）；`readelf -SW` 无 `.ltext`；
   `nm` 见 `block_if_equal` / `block_if_equal_byqid` / 两个 cppenter 均就位。
-- 冒烟：`Tools/tcg-trace/tcg-trace.sh` → `RESULT=KSHELL`。
-- 无人值守 kshell（`Tools/kshell-ci`，kbdstatus / kbdled ×5 / hpet / exit）全通、无 PANIC。
+- 冒烟：`dev_tools/tcg-trace/tcg-trace.sh` → `RESULT=KSHELL`。
+- 无人值守 kshell（`dev_tools/kshell-ci`，kbdstatus / kbdled ×5 / hpet / exit）全通、无 PANIC。
 - **gdb 停点直读队列本体**（`i8042_led_subscriber_queue`，非计数器间接推断）：
   - 驻留态：`m_size=1`、`task_state=blocked`、`current_event=wait_other(7)`
     —— 7 是第 4 参落地的直接证据（旧路径恒为 `init=0`）；

@@ -260,10 +260,10 @@ Config / 文档：
     `build-gcc/kernel.elf` + `out-dir/init.elf` / `out-dir/initramfs.img`；
   - §1 新增“同树单构建 + `flock -n` fail-fast”纪律；
   - §八：构建入口改为 `scripts/build_image.sh`，`make kernel_resources` 删除；
-- `Tools/tcg-trace/tcg-trace.sh`、`Tools/kvm-run/kvm-run.sh`：
+- `dev_tools/tcg-trace/tcg-trace.sh`、`dev_tools/kvm-run/kvm-run.sh`：
   `kernel.elf` 改读 `$REPO_ROOT/build-gcc/kernel.elf`；
   `init.elf` / `initramfs.img` 默认改读 `$REPO_ROOT/out/human/`；
-- `Tools/kshell-ci/run-ci.sh`、`Tools/kshell-ci/run-script.sh`：
+- `dev_tools/kshell-ci/run-ci.sh`、`dev_tools/kshell-ci/run-script.sh`：
   默认 `initramfs.img` / `init.elf` 改读 `$K/out/human/`；
 - 工作区兄弟脚本（不在本仓提交，需同步改）：
   - `../VMtest.sh`：`ROOTFS_SRC` / `INIT_SRC` 改指

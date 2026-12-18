@@ -22,7 +22,7 @@
 
 ## 1. 现场事实核对（含命令）
 
-事件编号由 `Tools/tcg-trace/trace-sym.py` 生成；原始事件可用 `grep -nE '^\s*[0-9]+: v=' <tag>.trace` 复核。
+事件编号由 `dev_tools/tcg-trace/trace-sym.py` 生成；原始事件可用 `grep -nE '^\s*[0-9]+: v=' <tag>.trace` 复核。
 
 ```bash
 cd /mnt/huge_data/sparrowos_debug/traces
@@ -91,7 +91,7 @@ gdb -q -batch -x w22_01.gdb ~/PS_git/OS_pj_uefi/kernel/kernel.elf w22_01.core \
 0xffff8000000053a0 <_kernel_Init>:  0x49 0x89 0xff 0x48 0xb8 0xf9 0x22 0x01
 ```
 
-> `_kernel_Init` 读出字节与 `sym.log` 首条指令 `49 89 ff 48 b8 f9 22 01…` 一致 ⇒ core 的 VA→PA 取数可信（生成器 `Tools/tcg-trace/ram-mkcore.py`：assets_remap 静态表 + 页表 walk）。**注意：GDB 的 `bt` 本身就把被踩坏的异常帧当调用链打印出来（见 E4）。**
+> `_kernel_Init` 读出字节与 `sym.log` 首条指令 `49 89 ff 48 b8 f9 22 01…` 一致 ⇒ core 的 VA→PA 取数可信（生成器 `dev_tools/tcg-trace/ram-mkcore.py`：assets_remap 静态表 + 页表 walk）。**注意：GDB 的 `bt` 本身就把被踩坏的异常帧当调用链打印出来（见 E4）。**
 
 ---
 
@@ -307,7 +307,7 @@ python3 analysis/…（见 §7 diff 脚本）
 
 ```bash
 cd /mnt/huge_data/sparrowos_debug/traces
-python3 ~/PS_git/OS_pj_uefi/kernel/Tools/tcg-trace/ram-read.py w22_01.ram 0x306000 --list --assets w22_01.serial
+python3 ~/PS_git/OS_pj_uefi/kernel/dev_tools/tcg-trace/ram-read.py w22_01.ram 0x306000 --list --assets w22_01.serial
 # kernel_code v=0xffff800000000000 p=0x01200000 size=0x200000
 # kernel_data v=0xffff800000200000 p=0x011dd000 size=0x1000
 # kernel_rodata v=0xffff800000201000 p=0x01400000 size=0x3ff000
@@ -385,9 +385,9 @@ gdb -q -batch -x w22_01.gdb ~/PS_git/OS_pj_uefi/kernel/kernel.elf w22_01.core \
 # ② 事件时间线/按核归因
 python3 analysis/parse_events.py     traces/w22_01.trace
 # ③ 静态 [assets_remap] 表（权威）+ 页表 walk 回退
-python3 Tools/tcg-trace/ram-read.py  traces/w22_01.ram 0x306000 --list --assets traces/w22_01.serial
-python3 Tools/tcg-trace/ram-read.py  traces/w22_01.ram 0x306000 0xffff8000000053a0 -n 32 --assets traces/w22_01.serial
-python3 Tools/tcg-trace/ram-read.py  traces/w22_01.ram 0x306000 0xffff8002dc604210 -n 0x30 --walk --ascii --assets traces/w22_01.serial
+python3 dev_tools/tcg-trace/ram-read.py  traces/w22_01.ram 0x306000 --list --assets traces/w22_01.serial
+python3 dev_tools/tcg-trace/ram-read.py  traces/w22_01.ram 0x306000 0xffff8000000053a0 -n 32 --assets traces/w22_01.serial
+python3 dev_tools/tcg-trace/ram-read.py  traces/w22_01.ram 0x306000 0xffff8002dc604210 -n 0x30 --walk --ascii --assets traces/w22_01.serial
 # ④ 交叉复核（自写脚本）
 python3 analysis/resolve_stack.py    0x40f140 0x40f400 0xffff8002dc604140   # nm 栈符号化
 python3 analysis/stack_diff.py                                             # 三核栈 diff (E7)
@@ -397,4 +397,4 @@ sed -n '54349,54560p' traces/w22_01.kernel.sym.log
 sed -n '80936,81145p' traces/w22_01.kernel.src.log
 ```
 
-分析脚本全部位于 **`/mnt/huge_data/sparrowos_debug/analysis/`**：`parse_events.py`、`resolve_stack.py`、`mem_scan.py`、`stack_diff.py`。工具 `kernel/Tools/tcg-trace/{ram-read.py, ram-mkcore.py}` 与 `traces/w22_01.{core,gdb}` 均为已有资产；未改动仓库任何源文件（`kernel/` 下的 `M`/`??` 均为 WRAITH 既有会话改动，含未提交的 `[BISECT]` `NVMe_init_thread.cpp`）。
+分析脚本全部位于 **`/mnt/huge_data/sparrowos_debug/analysis/`**：`parse_events.py`、`resolve_stack.py`、`mem_scan.py`、`stack_diff.py`。工具 `kernel/dev_tools/tcg-trace/{ram-read.py, ram-mkcore.py}` 与 `traces/w22_01.{core,gdb}` 均为已有资产；未改动仓库任何源文件（`kernel/` 下的 `M`/`??` 均为 WRAITH 既有会话改动，含未提交的 `[BISECT]` `NVMe_init_thread.cpp`）。

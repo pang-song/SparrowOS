@@ -8,7 +8,7 @@
 //
 // 栈回溯单元已于 2026-12-06 拆除（设计方决策）：
 //   · panic 第一时间急停，现场由用户态全量内存转储分析管线
-//     （Tools/postmortem + vmcore）恢复，效果远好于内核内的 RBP 链回溯；
+//     （dev_tools/postmortem + vmcore）恢复，效果远好于内核内的 RBP 链回溯；
 //   · RBP 链只在 Debug(-O0) 成立，Release(-O2) 省略帧指针后本就不可靠，
 //     不适合作为 panic/上下文判断的正确性依据。
 //

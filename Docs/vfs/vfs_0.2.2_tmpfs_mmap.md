@@ -218,9 +218,9 @@
 |---|---|
 | `make -C src/tests run_abi_layout` / `run_vfs_host` / `run_tmpfs_host` | 全绿；新增 `range_page_ok`、truncate/punch 失效调用顺序（stub 计数）、map_count 加减对称断言 |
 | `scripts/build_image.sh` | EXIT=0，零新警告（g++；`build-gcc/` + `out/human/`） |
-| `Tools/fpu-vector-check/check.sh` | 命中 0 条 |
-| TCG `Tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'` | 末行 `RESULT=KSHELL` 且 `REASON=MATCH` |
-| SCRIPT `Tools/kshell-ci/run-script.sh` | `##SCRIPT_DONE##`、`status=OK`、`failed=0/unknown=0/parse_err=0`、无 PANIC |
+| `dev_tools/fpu-vector-check/check.sh` | 命中 0 条 |
+| TCG `dev_tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'` | 末行 `RESULT=KSHELL` 且 `REASON=MATCH` |
+| SCRIPT `dev_tools/kshell-ci/run-script.sh` | `##SCRIPT_DONE##`、`status=OK`、`failed=0/unknown=0/parse_err=0`、无 PANIC |
 | 既有回归 | `user_0_0_0`、`vfs_ns_smoke`（S1–S4）、`vfs_smoke`、`tmpfs_smoke`、`ufaultin`、`ucompat`/`ucongruent` 不退化 |
 | SPDB `.tmt` 10 套 | 全 `RESULT=PASS failed=0`（若动到 truncate/fallocate 内核面必须重跑） |
 
@@ -547,9 +547,9 @@ S5 段，矩阵不变）。只依赖已有 syscall shim，不引 libc/STL；失�
 |---|---|---|
 | 宿主单测 | `make -C src/tests run_abi_layout run_vfs_host run_tmpfs_host` | 全绿：`abi_layout_test pass=178 fail=0`、`vfs_host_test pass=342 fail=0`、`tmpfs_host_test pass=3129 fail=0` |
 | 构建 | `scripts/build_image.sh` | `EXIT=0`，零新警告；kernel/init/userland/initramfs 全产出 |
-| FPU 扫描 | `Tools/fpu-vector-check/check.sh` | `无向量寄存器操作数…命中 0 条` |
-| TCG 冒烟 | `Tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'` | `RESULT=KSHELL REASON=MATCH` |
-| 0.2.2 SCRIPT | `Tools/kshell-ci/run-script.sh --script /scripts/vfs_mmap_smoke.txt` | `status=OK cmds=6 failed=0 unknown=0 parse_err=0`；`ummap_file` exit=0 输出 `UMMAP_ALL_OK`；5 个 kill 条目全部 `kind=fault vec=14(PF) status=142` 且 `reaped exit=142`（含 `ummap_shared_trunc_reuse_kill` 未出现 `UMMAP_FAIL`） |
+| FPU 扫描 | `dev_tools/fpu-vector-check/check.sh` | `无向量寄存器操作数…命中 0 条` |
+| TCG 冒烟 | `dev_tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'` | `RESULT=KSHELL REASON=MATCH` |
+| 0.2.2 SCRIPT | `dev_tools/kshell-ci/run-script.sh --script /scripts/vfs_mmap_smoke.txt` | `status=OK cmds=6 failed=0 unknown=0 parse_err=0`；`ummap_file` exit=0 输出 `UMMAP_ALL_OK`；5 个 kill 条目全部 `kind=fault vec=14(PF) status=142` 且 `reaped exit=142`（含 `ummap_shared_trunc_reuse_kill` 未出现 `UMMAP_FAIL`） |
 | VFS/内存回归 | SCRIPT `vfs_ns_smoke`、`vfs_smoke`、`tmpfs_smoke`、`ufaultin`、`user_0_0_6`、`user_0_0_0` | 全部 `##SCRIPT_DONE## status=OK failed=0 unknown=0 parse_err=0`；`ufaultin` exit=0、`uhello/umem` exit=7 |
 | T-REG-01/02 | SCRIPT `user_0_0_4`（ucompat）、`user_0_0_5`（ucongruent） | 全部 `status=OK failed=0`，两进程均 exit=7 |
 | SPDB `.tmt` 10 套 | 临时 QEMU SPDB frontend=2 + `tmpfs_test_spdb.py` 跑 `tests/tmpfs/0.2.0/*.tmt` | 10/10 `RESULT=PASS failed=0`：basic(23)、churn(488)、cwd(50)、data(139)、errors(337)、getdents(37)、namespace(69)、path(50)、prune(44)、rename(102) passed；无 root/实机需求（QEMU socket 后端） |

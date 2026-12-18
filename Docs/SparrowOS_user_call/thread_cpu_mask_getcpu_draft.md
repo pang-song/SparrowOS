@@ -292,8 +292,8 @@ unsigned user_cpu_id(void);
 
 - `make -C src/tests run_abi_layout run_vfs_host run_tmpfs_host`
 - `scripts/build_image.sh`（EXIT=0 零新警告）
-- `Tools/fpu-vector-check/check.sh`
-- `Tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'`
+- `dev_tools/fpu-vector-check/check.sh`
+- `dev_tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'`
 - 新 SCRIPT TCG + 8 核 KVM 多轮通过，无 PANIC、线程/内存收尸无泄漏。
 
 ---
@@ -385,11 +385,11 @@ unsigned user_cpu_id(void);
   `tmpfs_host_test pass=3129 fail=0`、`cpu_mask_util_test pass=43 fail=0`。
 - 构建：`scripts/build_image.sh` **EXIT=0**，无新增编译警告（仅既有的
   `userland/0.0/runtime/runtime.cpp` warning 与 `var/boot.cfg` 本机覆盖提醒）。
-- `Tools/fpu-vector-check/check.sh`：`OK ... 命中 0 条`（RC=0）。
-- `Tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'`：
+- `dev_tools/fpu-vector-check/check.sh`：`OK ... 命中 0 条`（RC=0）。
+- `dev_tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'`：
   `RESULT=KSHELL REASON=MATCH`。
 - **8 核 KVM 实跑（本机 Intel Ultra 7 155H，host 暴露 RDPID+RDTSCP）**：
-  `Tools/kshell-ci/run-script.sh --mode kvm --smp 8 --script /scripts/mt_aff_smoke.txt`
+  `dev_tools/kshell-ci/run-script.sh --mode kvm --smp 8 --script /scripts/mt_aff_smoke.txt`
   **5 次独立 boot 全绿**（每次 2 条 uexec = 后置/前置写法）：
   - 每次两次均 `MT_AFF_ALL_OK`、`[uexec] launched ... affinity=0x3f`、
     `reaped ... exit=0`，无 PANIC/USER-FAULT；

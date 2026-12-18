@@ -8,7 +8,7 @@
 #   · errno 用正数 Linux 编号：1=EPERM、2=ENOENT、16=EBUSY、17=EEXIST、
 #     18=EXDEV、20=ENOTDIR、21=EISDIR、22=EINVAL、39=ENOTEMPTY。
 #
-# 由 Tools/kshell-ci/tmpfs_test_spdb.py 逐条驱动；每行一次 spdb-run。
+# 由 dev_tools/kshell-ci/tmpfs_test_spdb.py 逐条驱动；每行一次 spdb-run。
 
 reset
 mount / 1024 256

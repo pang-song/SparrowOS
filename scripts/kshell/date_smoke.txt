@@ -10,7 +10,7 @@
 # 是**绝对**墙钟 —— 两条并排，正好把「跨机不可比 vs 跨机可比」这组对照
 # 钉在同一次日志里。
 #
-# 判据（Tools/tcg-trace 串口 grep）：
+# 判据（dev_tools/tcg-trace 串口 grep）：
 #   · `date: epoch=` 至少出现 3 次；
 #   · 三次的 `mono_us=` 严格递增；
 #   · 无 PANIC。

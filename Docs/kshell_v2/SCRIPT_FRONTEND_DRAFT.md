@@ -6,7 +6,7 @@
 > 已拍板的决定标 ✅，实现提议标 ▲，未落地/待拍板标 ❓。
 >
 > 代码：`src/include/shell/kshell_v2_script.h` / `src/kshell_v2/kshell_v2_script.cpp`；
-> 跑测入口 `Tools/kshell-ci/run-script.sh`；示例脚本 `scripts/kshell/smoke.txt`。
+> 跑测入口 `dev_tools/kshell-ci/run-script.sh`；示例脚本 `scripts/kshell/smoke.txt`。
 >
 > 关联：`MAGIC_BP_FRONTEND.md`（交互式 CI）、`SCREEN_FRONTEND_SPEC.md`（键鼠+屏幕）、
 > `Docs/kshell_v2/README.md`（框架总述）。
@@ -682,7 +682,7 @@ enum class kshell_v2_frontend_id_t : uint8_t {
 | 步 | 内容 | 默认值 | 判据 |
 |---|---|---|---|
 | ① 接入 | `SCRIPT` 可选（`kshell.frontend=4`），代码全落地 | 仍 `3` | ✅ 编译通过 + KVM/TCG 手工跑通（`7bb9643` / `b497a9f`） |
-| ② 转正 | 默认前端改成 `SCRIPT` + 打包默认脚本 `/scripts/boot.txt`（**空脚本**）+ 空脚本降级到 SCREEN | `4` | ✅ 默认镜像不配任何键：真机/VM 落到 SCREEN，`Tools/kshell-ci/run-script.sh` 仍判绿 |
+| ② 转正 | 默认前端改成 `SCRIPT` + 打包默认脚本 `/scripts/boot.txt`（**空脚本**）+ 空脚本降级到 SCREEN | `4` | ✅ 默认镜像不配任何键：真机/VM 落到 SCREEN，`dev_tools/kshell-ci/run-script.sh` 仍判绿 |
 | ③ 边缘化 | 文档 / CI 入口统一走 SCRIPT；magic-bp 只留在"要看现场"场景 | `4` | `Docs/CICD/kshell_magic_port.md`、`MAGIC_BP_FRONTEND.md` 标注"特殊用途" |
 
 **② 的具体形态（设计方拍板 2026-11-25：按 B 办）**：
@@ -721,16 +721,16 @@ enum class kshell_v2_frontend_id_t : uint8_t {
 ```
 
 - 脚本是纯测试资产，放 kernel 仓 `scripts/kshell/`（不是机器专属数据，符合 §7.8）。
-- 新增/修改脚本**不一定要重建整个 initramfs**：`Tools/kshell-ci/initramfs_patch_bootcfg.py`
+- 新增/修改脚本**不一定要重建整个 initramfs**：`dev_tools/kshell-ci/initramfs_patch_bootcfg.py`
   已经能在 initramfs 副本上改 `/boot.cfg.blob` 的键；换脚本仍需要重新打包
   （工具只补 boot.cfg，不换文件）。❓ 通用 repack 工具（换任意文件的字节）仍待定。
 - 打包示例：`scripts/kshell/smoke.txt` → `/scripts/smoke.txt`（§9.2 的默认脚本）。
-- 跑测入口：`Tools/kshell-ci/run-script.sh --mode tcg|kvm`（stock QEMU，不需要
+- 跑测入口：`dev_tools/kshell-ci/run-script.sh --mode tcg|kvm`（stock QEMU，不需要
   patched QEMU / gdb；判据 = 串口 `##SCRIPT_DONE##` + 计数全 0，退出码 0/1/2）。
 
 ### 9.2 CI 路径（KVM / TCG 同款）
 
-1. 复制 ESP + initramfs 副本（沿用 `Tools/kshell-ci/run-ci.sh` 的隔离纪律）。
+1. 复制 ESP + initramfs 副本（沿用 `dev_tools/kshell-ci/run-ci.sh` 的隔离纪律）。
 2. 后补副本里的 `/boot.cfg.blob`：
    ```
    kshell.frontend=4
@@ -770,7 +770,7 @@ kshell.script.finish=RESET        # 默认值，写出来只是自证
 | 1 | `boot_cfg`: 新增 5 键 + `kshell.frontend` 值域到 4 | ✅ `13fce24` |
 | 2 | `kshell_v2`: ABI 加 `position` / `on_end` + 插桩点 + 唯一出口 + `run_line` | ✅ `60ee61b` |
 | 3 | `kshell_v2_script`: 游标 + 行读取 + 内存仓 + 单端口镜像 + 选择链接线 | ✅ `7bb9643`（TCG/KVM 各跑通一轮） |
-| 4 | `initramfs_config.json` + `scripts/kshell/smoke.txt` + `Tools/kshell-ci/run-script.sh` | ✅ `b497a9f`（stock QEMU TCG/KVM 皆 OK） |
+| 4 | `initramfs_config.json` + `scripts/kshell/smoke.txt` + `dev_tools/kshell-ci/run-script.sh` | ✅ `b497a9f`（stock QEMU TCG/KVM 皆 OK） |
 | 5 | 默认前端切到 `4` + 打包空默认脚本 `/scripts/boot.txt` + 空脚本降级 SCREEN | ✅ `HEAD`（§8.1 第二步；独立 commit） |
 | 6 | 文档定稿（本文转 spec）+ CI 入口改走 SCRIPT | ⏳ 编译+测试+冷却后 |
 

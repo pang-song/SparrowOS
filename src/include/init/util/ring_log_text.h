@@ -3,7 +3,7 @@
  * ring_log_text.h — 把 DmesgRingBuffer_v2 的原始环渲染成可读文本
  *
  * 为什么在 init 里做（2026-11-02 设计方决策）：
- *   sink 原本把整个 2MiB 环原样倒到卷上，宿主再跑 `Tools/logtext/logtext.py`
+ *   sink 原本把整个 2MiB 环原样倒到卷上，宿主再跑 `dev_tools/logtext/logtext.py`
  *   才看得懂。设计方要求「一步到位」：落盘件本身就是人能读的文本，宿主 `cat`
  *   即可。代价是盘上不再有二进制原件，因此渲染必须与 logtext.py 的走链规则
  *   逐条一致（同一套 8B 对齐 / magic 同步 / seq 单调），否则会出现「同一份环

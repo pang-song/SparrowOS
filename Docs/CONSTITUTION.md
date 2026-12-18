@@ -343,7 +343,7 @@ GCC 本来能抓这类错误（`-Wclass-memaccess`），但它只在**类型可�
 
 1. **编译期**：`kernel.elf` 与所有内核 OBJECT 库保持 `-mgeneral-regs-only`
    （§1.3 的 `init.elf` 例外不外溢）。
-2. **结果期**：`Tools/fpu-vector-check/check.sh` 扫描 `kernel.elf`，
+2. **结果期**：`dev_tools/fpu-vector-check/check.sh` 扫描 `kernel.elf`，
    出现 `%xmm` / `%ymm` / `%zmm` / `%k0-7` 操作数即红。
 3. **运行期**：`CR0.TS=1` 绊线 + ring0 `#NM` panic；`switch_in` / `switch_out`
    是唯一写 `TS` 的路径（boot 模板生成除外）。
@@ -572,11 +572,11 @@ GCC 本来能抓这类错误（`-Wclass-memaccess`），但它只在**类型可�
 |------|------|----------|
 | 虚拟机资源 / 机器描述 | `scripts/mk_vm_resources.sh` 生成 `kernel/vm_resources/{OVMF.fd,A.qcow2,machine.cfg}`（不入 git）；`scripts/vm_qemu_args.py` 统一产出 QEMU 参数；`scripts/vm_stage_disk.sh` 派生工作盘 | `Docs/CICD/vm_resources_req.md` |
 | 构建内核产物 + 三大件 | `scripts/build_image.sh`（固定 `build-gcc/` + Ninja；输出目录由调用方指定；默认 human 为 `out/human/{PlayOSloader.efi,initramfs.img,init.elf}`） | `CMakeLists.txt` / `cmake/` / `scripts/build_image.sh` |
-| CI 默认入口（`.tmt`，TCG/KVM 可切） | `scripts/run/run-ci.sh [--accel tcg\|kvm] <x.tmt>`（SPDB_NET + e1000e，同实体机；脚本自带 build_image → 装 A 盘副本 → 推送） | `Docs/CICD/vm_resources_req.md`、`Tools/spdb/README.md` |
+| CI 默认入口（`.tmt`，TCG/KVM 可切） | `scripts/run/run-ci.sh [--accel tcg\|kvm] <x.tmt>`（SPDB_NET + e1000e，同实体机；脚本自带 build_image → 装 A 盘副本 → 推送） | `Docs/CICD/vm_resources_req.md`、`dev_tools/spdb/README.md` |
 | TCG 时序取证（默认不起 kshell） | `scripts/run/tcg-trace.sh`（`--selfcheck` 验 ioport80 补丁；默认锚点 `##KSH_ABSENT##`；`--dump-vmcore` / `--mkcore`） | `Docs/Debug/TCG_TRACE_ARSENAL.md` |
 | 人类测试路径 | `scripts/run/human_launch.sh <Debug\|Release>`（原 `VMtest.sh`；Debug = TCG + gdb 桩，Release = KVM/TCG） | `Docs/CICD/vm_resources_req.md` |
-| 三端同源远程控制 / 批量（TCG / KVM / 真机） | `Tools/spdb`（`frontend=2` = SPDB_NET：`spdbd` + `spdb-run`；QEMU 走 `-netdev socket`，真机走 r8169 ↔ tester 网卡） | `Tools/spdb/README.md`、`Docs/kshell_v2/SPDB_TESTER_TOOLSET_DRAFT.md` |
-| 调度器验收（截停后栈检查） | `Tools/wraith/stackcheck.sh` | `Docs/Debug/WRAITH/` |
+| 三端同源远程控制 / 批量（TCG / KVM / 真机） | `dev_tools/spdb`（`frontend=2` = SPDB_NET：`spdbd` + `spdb-run`；QEMU 走 `-netdev socket`，真机走 r8169 ↔ tester 网卡） | `dev_tools/spdb/README.md`、`Docs/kshell_v2/SPDB_TESTER_TOOLSET_DRAFT.md` |
+| 调度器验收（截停后栈检查） | `dev_tools/wraith/stackcheck.sh` | `Docs/Debug/WRAITH/` |
 | 符号表（kshell 符号命令） | `cmake --build build-gcc --target ksym_kernel` → `build-gcc/ksym_kernel.ksym`（v2，kernel-only，格式 `src/include/abi/ksym_file.h`）；检查用 `ksym_inspect` | `Docs/kshell_kernel_symbol_commands_design.md` |
 | KURD `src_loc` 解码 | `host_tools/src_loc_decode.py` | `Docs/ModuleErrorTree.md` |
 | 宿主单测 | `src/tests/`（CMake / Makefile，产物在 `build*/`） | 本文 §1.2 第 3 条 |

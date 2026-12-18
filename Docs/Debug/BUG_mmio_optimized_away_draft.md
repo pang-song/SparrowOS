@@ -227,7 +227,7 @@ CC(0x14)←EN1、INTMS(0x0c)←0 六笔全部还在；doorbell 写后 `mfence` �
 “不靠 volatile、靠 mfence”的注释已删。Debug/Release 构建通过，O2 TCG
 `RESULT=KSHELL` / `REASON=MATCH`。
 
-**反汇编断言工具（2026-11-21）**：`Tools/mmio-asm-assert/mmio_asm_assert.py`
+**反汇编断言工具（2026-11-21）**：`dev_tools/mmio-asm-assert/mmio_asm_assert.py`
 把 §5.1 的三条检查固化成可判绿脚本（另有 NVMe doorbell store/mfence 检查）。
 修复后产物：O0/O2 kernel.elf 全绿（17/17）；O1/O3 单 TU .o + `--skip-nvme`
 全绿（30/30）。修复前 `base-O2.o` 被正确判红（set_rte_raw 只剩 1 组写、
@@ -257,7 +257,7 @@ CC(0x14)←EN1、INTMS(0x0c)←0 六笔全部还在；doorbell 写后 `mfence` �
 - [x] r8169：MSI-X 表项访问加编译屏障；修正注释
 - [x] 端口 I/O：自建 `inb/outb`（带 memory clobber），全树不再包含 `<sys/io.h>`
 - [ ] 全树扫描非 volatile MMIO 结构体
-- [x] 三档反汇编断言脚本（`Tools/mmio-asm-assert/`，O0/O1/O2/O3 均可跑）
+- [x] 三档反汇编断言脚本（`dev_tools/mmio-asm-assert/`，O0/O1/O2/O3 均可跑）
 - [ ] TCG 键盘/NVMe/r8169 自检
 - [ ] 真机复验
 

@@ -663,7 +663,7 @@ bool verify_identity()
 
 namespace expect_reg {
 
-// 唯一来源：2026-10-31 真机实测（Tools/dram-probe/mchbar_dump）。
+// 唯一来源：2026-10-31 真机实测（dev_tools/dram-probe/mchbar_dump）。
 // 改动这里的任何一条都要单独 commit 写明理由（换 BIOS / 换机器 / 换内存）。
 //
 // ⚠ 2026-10-31 真机日志（init_log_9714a8970c6f244e）证明：

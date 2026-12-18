@@ -23,7 +23,7 @@
  *      `ravenfs sink: log persisted name=<名字> size=<字节数> xxh64=<16位hex>`
  *
  * 为什么落盘件直接是文本（2026-11-02 设计方决策「一步到位」）：
- *   原形态是二进制环（17B 头 + body），宿主必须跑 Tools/logtext/logtext.py 才
+ *   原形态是二进制环（17B 头 + body），宿主必须跑 dev_tools/logtext/logtext.py 才
  *   看得懂。现在 sink 内直接渲染成人可读文本 → 宿主 `cat` 即可，且不再需要
  *   一次「拖出来再转换」的手工步骤。渲染规则与 logtext.py 逐条一致（同一份
  *   环、两套实现、宿主对拍逐行相同），宿主工具因此退化为「读旧 .txt 原始件 /

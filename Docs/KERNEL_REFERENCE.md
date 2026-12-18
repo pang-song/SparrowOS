@@ -180,7 +180,7 @@ kernel/
 
 | 目录 | 内容 |
 |------|------|
-| `include/debug/` | `kptrace.h`（内核符号表：地址→符号二分；RBP 栈回溯已于 2026-12-06 拆除，现场取证走 `Tools/postmortem`）、`wraith_probe.h`（首次爆机取证探针） |
+| `include/debug/` | `kptrace.h`（内核符号表：地址→符号二分；RBP 栈回溯已于 2026-12-06 拆除，现场取证走 `dev_tools/postmortem`）、`wraith_probe.h`（首次爆机取证探针） |
 | `include/util/` | `OS_utils.h`（内存/原子/对齐/格式化原语）、`lock.h`（自旋锁与中断 guard，锁纪律见 `Docs/LockDiscipline.md`）——叶子（无跨模块依赖）；等待队列（侵入式 `task_wait_queue`）已上移到 `Scheduler/wait_queue.h`，util 不再依赖 task |
 
 > 源目录 `src/utils/` 只保留纯叶子通用工具（`util` / `lock` / `bitmap` / `crc32` / `uuid` / `int128_div` / `kintrin` / 宿主测试 shim）；kshell、日志、控制台、调试、boot.cfg、RTC/CPUID、内存底座等非叶子实现已迁入各自语义帐篷（2026-12-18 设计方拍板）。
@@ -286,10 +286,10 @@ src/tests/
 
 **VFS/tmpfs/mmap（0.2.x）验收入口**：宿主 `make -C src/tests run_abi_layout run_vfs_host
 run_tmpfs_host`（`vfs_host_test.cpp` / `tmpfs_host_test.cpp`，含 0.2.2 022 phase1–3
-失效顺序/map_count/shared 多 binding）；用户态 SCRIPT `Tools/kshell-ci/run-script.sh
+失效顺序/map_count/shared 多 binding）；用户态 SCRIPT `dev_tools/kshell-ci/run-script.sh
 --script /scripts/vfs_mmap_smoke.txt`（`vfs_ns_smoke`/`vfs_smoke`/`tmpfs_smoke`/
 `ufaultin` 等并列）；SPDB `.tmt` 10 套 `tests/tmpfs/0.2.0/*.tmt` 由
-`Tools/kshell-ci/tmpfs_test_spdb.py` 驱动。契约/收口与判绿记录见
+`dev_tools/kshell-ci/tmpfs_test_spdb.py` 驱动。契约/收口与判绿记录见
 `Docs/vfs/vfs_0.2.2_tmpfs_mmap.md` §5.4–§5.7。
 
 ### TCG 拓扑回归（2026-11-04，AP 引导 CR0 事故后新增）

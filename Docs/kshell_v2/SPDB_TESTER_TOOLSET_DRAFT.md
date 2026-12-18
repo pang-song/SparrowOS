@@ -7,8 +7,8 @@
 > - 帧头契约 `src/include/net/spdb/spdb_frame_common.h`（**本工具集直接 include**）
 > - 日志记录字段 `src/include/log/exec_log_slice.h`（`seq / ts_us / level / body`）
 > - 日志级别 `src/include/log/printk.h`（`INVALID=0 < INFO=1 < NOTICE=2 < WARNING=3 < ERROR=4 < FATAL=5`）
-> - 链路层原语先例 `Tools/spdb-tester/`（`packet_socket.hpp` / 单线程事件循环）
-> - 现有 D1/D2 工具 `Tools/spdb-tester/spdb_tester.cpp`（S5 删除测试流，原语保留）
+> - 链路层原语先例 `dev_tools/spdb-tester/`（`packet_socket.hpp` / 单线程事件循环）
+> - 现有 D1/D2 工具 `dev_tools/spdb-tester/spdb_tester.cpp`（S5 删除测试流，原语保留）
 
 ---
 
@@ -83,7 +83,7 @@ spdb-run meminfo | awk -F'\t' '$1=="ERROR"'
    事件驱动：收到 `confirm_req` 问客户端，客户端回一条 IPC 消息）。唯一可能
    阻塞的是「客户端 stdout 慢」，那是**客户端**的事，daemon 侧用非阻塞 socket
    + 有界出队缓冲处理（§4.4），不引入线程。
-3. **与已验证的先例同构**：`Tools/spdb-tester` 就是「一个线程、一个 socket、
+3. **与已验证的先例同构**：`dev_tools/spdb-tester` 就是「一个线程、一个 socket、
    一个事件循环」；它的时序问题最少，D1/D2 的踩坑都在这套模型下收敛。
 4. **hello 应答延迟天然满足**：`hello` 到达 → 同一轮 poll 内回帧，不需要任何
    跨线程唤醒。
@@ -101,11 +101,11 @@ spdb-run meminfo | awk -F'\t' '$1=="ERROR"'
 ### 1.3 目录与产物
 
 ```
-Tools/spdb/
-├── CMakeLists.txt              # 独立工程（宿主 libc / C++23），同 Tools/postmortem
+dev_tools/spdb/
+├── CMakeLists.txt              # 独立工程（宿主 libc / C++23），同 dev_tools/postmortem
 ├── link/
 │   ├── link.hpp                # 抽象：open / poll_fd / recv / send / mtu / mac / carrier
-│   ├── af_packet.hpp           # 从 Tools/spdb-tester/packet_socket.hpp 迁移演进
+│   ├── af_packet.hpp           # 从 dev_tools/spdb-tester/packet_socket.hpp 迁移演进
 │   └── qemu_socket.hpp         # QEMU -netdev socket 的 4 B 大端长度前缀封装
 ├── wire/
 │   ├── spdb_wire.hpp           # include 内核 spdb_frame_common.h + 宿主侧构造/解析辅助
@@ -126,8 +126,8 @@ Tools/spdb/
 
 产物名：`spdbd`、`spdb-run`、`spdb-tail`、`spdb-status`、`spdb-emu`。
 
-> `Tools/spdb-tester/` 在 S5 按 SUT 草案删除测试流；`packet_socket.hpp` 是**原语**，
-> 迁进 `Tools/spdb/link/` 后原目录可整体删除，不保留两份。
+> `dev_tools/spdb-tester/` 在 S5 按 SUT 草案删除测试流；`packet_socket.hpp` 是**原语**，
+> 迁进 `dev_tools/spdb/link/` 后原目录可整体删除，不保留两份。
 
 ---
 
@@ -160,7 +160,7 @@ struct link {
 
 ### 2.2 `packet` 后端（真网卡 / tap）
 
-沿用 `Tools/spdb-tester/packet_socket.hpp` 的做法，只补三处：
+沿用 `dev_tools/spdb-tester/packet_socket.hpp` 的做法，只补三处：
 
 1. **默认不开 promisc**。SpDB 的 `hello` 是**单播到 tester MAC**，正常 MAC 过滤
    就能收到；D1/D2 时代的目标地址是协议常量假 MAC，才必须 promisc。
@@ -767,11 +767,11 @@ tester **绝不主动发** `hello`；也**不发** `heartbeat`（subtype 6，v1 
 ### 8.1 构建
 
 ```sh
-cmake -S Tools/spdb -B build-spdb
+cmake -S dev_tools/spdb -B build-spdb
 cmake --build build-spdb -j
 ```
 
-独立 CMake 工程（理由同 `Tools/spdb-tester`：根工程是 freestanding，
+独立 CMake 工程（理由同 `dev_tools/spdb-tester`：根工程是 freestanding，
 本工具走宿主 libc/AF_PACKET，两套编译选项不能同树）。
 
 依赖：C++23、libc、Linux headers。**无第三方库**（JSON 是手写最小实现）。
@@ -860,11 +860,11 @@ SUT 侧 `spdb.tester.mac=52:54:00:00:00:02`、`spdb.nic.driver=e1000e`。
 
 | 跳 | 内容 | 自证 |
 |---|---|---|
-| **T1** | `Tools/spdb/link/`（从 `spdb-tester` 迁 `af_packet` + 新增 `qemu_socket`）+ `wire/`（include 内核头）+ `spdbd` 骨架（只开链路、打印 MAC/MTU、`--check`） | 实机 `spdbd --check` 打出正确 MAC/MTU；QEMU socket 能收到 `hello` |
+| **T1** | `dev_tools/spdb/link/`（从 `spdb-tester` 迁 `af_packet` + 新增 `qemu_socket`）+ `wire/`（include 内核头）+ `spdbd` 骨架（只开链路、打印 MAC/MTU、`--check`） | 实机 `spdbd --check` 打出正确 MAC/MTU；QEMU socket 能收到 `hello` |
 | **T2** | daemon 会话 FSM（`LISTEN/HANDSHAKE/READY`）+ IPC（`hello/status/session`）+ `spdb-status`；`spdb-emu` 自测握手 | socketpair 自测：握手 → `READY`；版本不一致时两边都报错 |
 | **T3** | `run` 流程：`cmd → run_begin → log* → run_end`、缺口统计、`spdb-run` 流式输出 + 退出码 | 自测一轮 5 条日志；实机 `spdb-run meminfo` 拿到完整日志与 `run_end` |
 | **T4** | `confirm` 仲裁 + `bye` + `spdb-tail` + 超时/断链降级 | 危险命令走确认；`exit` 后收到 `bye`；SUT 复位时 `sut_reboot` |
-| **T5** | 收尾：删 `Tools/spdb-tester` 测试流、`selftest/run.sh` 固化、README、CI 接线 | CI 无真 SUT 也能跑 `selftest`；实机/QEMU 两条路径同一套命令 |
+| **T5** | 收尾：删 `dev_tools/spdb-tester` 测试流、`selftest/run.sh` 固化、README、CI 接线 | CI 无真 SUT 也能跑 `selftest`；实机/QEMU 两条路径同一套命令 |
 
 T1 不依赖 SUT 侧 S1/S2 完成——daemon 可以先对 `spdb-emu` 自测；S2 完成后
 再接真 SUT 的 `hello`。
@@ -881,7 +881,7 @@ T1 不依赖 SUT 侧 S1/S2 完成——daemon 可以先对 `spdb-emu` 自测；S
 | 4 | 命令参数终止 | `--raw <kshell_cmd> <kshell_args...> **EOL**`，用独立字面量 `EOL` 标定命令结束；`EOL` 之后继续解析客户端选项（`--eol` 可改终止符） |
 | 5 | `--spool` | **不搞**。日志落盘不是 spdbd 的职责，只有客户端 `--save` |
 | 6 | 观察者权限 | 默认**呈现全部输出**，不需要 `--allow-tail` 之类的开关 |
-| 7 | `spdb-emu` | **留在 `Tools/spdb/`**，长期测试会一直用 |
+| 7 | `spdb-emu` | **留在 `dev_tools/spdb/`**，长期测试会一直用 |
 | 8 | 链路选择 | **必须显式给监听对象，不做 `--link auto`**；同一机器可起多个 `spdbd`（不同网卡 / 不同 QEMU 端口），各自 `--sock`；`spdb-run` 等用 `SPDB_SOCKET` 选实例 |
 | 9 | `WALL` 时区 | **默认本地时区**；`--tz utc` 可切 |
 | 10 | `busy` | **原样转发给 `spdb-run` 定夺**，daemon 不自动重发；CLI 提供 `--retry-busy N`（默认 0） |

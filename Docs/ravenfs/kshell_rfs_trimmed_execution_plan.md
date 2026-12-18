@@ -39,7 +39,7 @@
 
 ## 2. 测试夹具（fixture）
 
-CI 设备表（`Tools/kshell-ci/run-ci.sh`）在本轮新增第 6 块盘：
+CI 设备表（`dev_tools/kshell-ci/run-ci.sh`）在本轮新增第 6 块盘：
 
 | serial | 镜像 | 形态 | 用途 |
 |---|---|---|---|
@@ -158,7 +158,7 @@ nvme5n1p5      32768 lbas（128MiB），非 RFS（首 4K 全零）
 
 - `make kernel_resources` 零错误；`readelf -SW kernel.elf | grep .ltext` 为空。
 - 测试组矩阵 **全部 PASS**，且至少重复一轮（同一命令清单）结果一致。
-- `Tools/tcg-trace/tcg-trace.sh --timeout 120` 至少一次 `RESULT=KSHELL`。
+- `dev_tools/tcg-trace/tcg-trace.sh --timeout 120` 至少一次 `RESULT=KSHELL`。
 - 复核组无 blocker（Major 必须修，Minor 记录到 M2 待办）。
 - PM 复看 diff：无越界改动、无测试脚本混入生产代码、`run-ci.sh` 只新增盘。
 
@@ -166,7 +166,7 @@ nvme5n1p5      32768 lbas（128MiB），非 RFS（首 4K 全零）
 
 | 项 | 结果 |
 |---|---|
-| 黑盒矩阵 | **31/31 PASS**，6 boots，wall 150s（`Tools/kshell-ci/cases/rfs_m1_blackbox.sh`） |
+| 黑盒矩阵 | **31/31 PASS**，6 boots，wall 150s（`dev_tools/kshell-ci/cases/rfs_m1_blackbox.sh`） |
 | 覆盖 | 枚举 / 整盘挂载 / 重复挂载 / 无 GPT / 盘符 busy / 同盘三分区 / 非 RFS / 不存在分区 / 整盘重叠 / 非法选择器 / 4 卷上限 / offline+shutdown 闸门 / 拒绝后仍可挂载 / offline 后 ctrl_not_ready / online 恢复 / shutdown 终态 |
 | 零副作用 | 每个负例同时断言 `vol` 行数与 `nvme list` 的 `pin` 列不变 |
 | TCG | `RESULT=KSHELL`（`--tag rfs-m1`） |
@@ -264,12 +264,12 @@ pgrep -af qemu-system | grep -v pgrep
 # 1) 构建（g++ 路径）
 make -C kernel kernel_resources
 # 2) 起 CI VM（后台；patched QEMU + gdb 桩）
-QEMU_BIN=~/PS_git/qemu/build/qemu-system-x86_64 kernel/Tools/kshell-ci/run-ci.sh Debug &
+QEMU_BIN=~/PS_git/qemu/build/qemu-system-x86_64 kernel/dev_tools/kshell-ci/run-ci.sh Debug &
 # 3) gdb 驱动（必须保持 stdin 打开；< /dev/null 会在首个 STOP 后 detach）
 sleep 240 | KSHELL_CI_CMDS=<case-file> KSHELL_CI_CONFIRM=yes \
   gdb -q -ex "set confirm off" -ex "target remote :1234" \
       -ex "add-symbol-file kernel/kernel.elf 0xFFFF800000000000" \
-      -ex "source kernel/Tools/kshell-ci/kshell_ci_driver.py" 2>&1 | tee <log>
+      -ex "source kernel/dev_tools/kshell-ci/kshell_ci_driver.py" 2>&1 | tee <log>
 ```
 
 - 一条命令 = 一行；`exit` 收尾；gdb 之后会挂在 `continue`，用 `timeout` 收。

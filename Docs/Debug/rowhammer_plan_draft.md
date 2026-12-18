@@ -2,7 +2,7 @@
 
 > 状态：**draft**（非契约）。设计方已拍板的部分标「已定」，未拍板的标「待定」。
 > 记录人：AI（Raven）｜日期：2026-10-31
-> 关联工具：`Tools/dram-probe/`（commit `48aa2a1`、`ab68658`）
+> 关联工具：`dev_tools/dram-probe/`（commit `48aa2a1`、`ab68658`）
 
 ---
 
@@ -1027,7 +1027,7 @@ pTRR 是**按 ACT 计、按 bank 独立**的概率动作（McSee 实测 p = 0.00
 
 ### 2.31 刷新窗口定案：**1×，64 ms**（MCHBAR 三处读数 + 密度算术，2026-10-31）
 
-工具：`Tools/dram-probe/mchbar_dump`（commit `60be1c3`，本轮补了 telemetry 闸门与
+工具：`dev_tools/dram-probe/mchbar_dump`（commit `60be1c3`，本轮补了 telemetry 闸门与
 可信性检查）。命令：`sudo ./mchbar_dump --dclk 1`。
 
 #### 2.31.1 原始读数（四个 MC/CH 完全一致，只列一份）
@@ -1432,7 +1432,7 @@ init 的启动日志淹掉。所以后面需要：
 
 ### R0 — 立项与口径（本文档）
 
-- 产出：本 draft + `Tools/dram-probe/` 两笔 commit。
+- 产出：本 draft + `dev_tools/dram-probe/` 两笔 commit。
 - 验收：设计方认可"事实 / 排除 / 决策"三节。
 
 ### R1 — init 侧实验骨架
@@ -1593,7 +1593,7 @@ init 的启动日志淹掉。所以后面需要：
    "统计上不可判"变成"可判"（宽松模型期望 ~20% 命中）。**我建议做**，
    但要让设计方知道代价：init 总时长 8 s → ~68 s。
 10. **验收脚本**：kshell-ci 只覆盖 kernel 侧，init 侧要不要另起一套
-   —— 仍开放。R1 的输出目前靠人读 `init_log_*.txt`（`Tools/logtext` 已能转全量文本），
+   —— 仍开放。R1 的输出目前靠人读 `init_log_*.txt`（`dev_tools/logtext` 已能转全量文本），
    建议真机跑过两次之后再决定要不要写提取/diff 脚本（先有数据再谈自动化）。
 
 ---

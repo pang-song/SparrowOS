@@ -260,7 +260,7 @@ scripts/build_image.sh --initramfs-config "$PWD/configs/initramfs_config.json"
 mkdir -p /tmp/s5
 truncate -s 64M /tmp/s5/good.img
 ../ravenfs/build_v20/mkfs/mkfs.ravenfs -f --v2.0 /tmp/s5/good.img
-Tools/kshell-ci/run-script.sh --mode tcg \
+dev_tools/kshell-ci/run-script.sh --mode tcg \
   --script /scripts/bdev_audit_smoke.txt \
   --test-disk /tmp/s5/good.img --test-disk-lbs 4096
 ```
@@ -268,7 +268,7 @@ Tools/kshell-ci/run-script.sh --mode tcg \
 app 读 key/value 的实际入口：`/tests/audit`（`apps/audit/src/audit_main.cpp`）
 打开 `/tests/audit.cfg.blob` → `blob_praser` → `find("audit.device")` → 打开
 `/dev/nvme1n1` 只读审计；串口输出与 host audit 比对的脚本：
-`Tools/kshell-ci/verify_bdev_audit.py --serial <serial> --host-out <host_audit_out>`。
+`dev_tools/kshell-ci/verify_bdev_audit.py --serial <serial> --host-out <host_audit_out>`。
 
 ---
 

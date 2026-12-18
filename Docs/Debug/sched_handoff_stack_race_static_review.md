@@ -65,7 +65,7 @@ init 变长改变的是宿主 TCG 的 vCPU 线程调度历史/设备模型相位
   系统 `libnfs` 已升到 7.0.2，该构建需要 6.0.2 的 soname，用：
   `LD_LIBRARY_PATH=/tmp/qemu-libs/usr/lib`（从 pacman 缓存解包）。`--selfcheck` PASS。
 - 镜像：`VMresources/ravenfs-data-rfsport.img`（`RAVENFS_NS=` 传入）。
-- 工具：`Tools/tcg-trace/tcg-trace.sh --timeout 300 --repeat N --dump-fault-only --dump-vmcore`。
+- 工具：`dev_tools/tcg-trace/tcg-trace.sh --timeout 300 --repeat N --dump-fault-only --dump-vmcore`。
 
 ### 2.2 结果
 
@@ -486,13 +486,13 @@ bsdtar xf /var/cache/pacman/pkg/libnfs-6.0.2-5-x86_64.pkg.tar.zst usr/lib/
 cd ~/PS_git/OS_pj_uefi/kernel-rfs-port
 LD_LIBRARY_PATH=/tmp/qemu-libs/usr/lib \
 QEMU_BIN=~/PS_git/qemu/build/qemu-system-x86_64 \
-  Tools/tcg-trace/tcg-trace.sh --selfcheck
+  dev_tools/tcg-trace/tcg-trace.sh --selfcheck
 
 # 3) 连跑，故障时 dump vmcore（不改任何源码；stage_esp 会刷新共享 ESP 镜像）
 LD_LIBRARY_PATH=/tmp/qemu-libs/usr/lib \
 QEMU_BIN=~/PS_git/qemu/build/qemu-system-x86_64 \
 RAVENFS_NS=~/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
-  Tools/tcg-trace/tcg-trace.sh --timeout 300 --tag myrepro \
+  dev_tools/tcg-trace/tcg-trace.sh --timeout 300 --tag myrepro \
     --repeat 6 --dump-fault-only --dump-vmcore
 ```
 

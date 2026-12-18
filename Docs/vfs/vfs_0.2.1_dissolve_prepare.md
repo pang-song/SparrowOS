@@ -169,8 +169,8 @@ inode_hash_init(256);
 
 ```sh
 scripts/build_image.sh
-Tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'
-Tools/kshell-ci/run-script.sh
+dev_tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'
+dev_tools/kshell-ci/run-script.sh
 ```
 
 以及 `grep` 确认当前 `kimg` / `ksymbols` / `initramfs_lookup` 消费点与 §2 一致。
@@ -298,8 +298,8 @@ kernel `.bss` 结构；`mem_init()` 后立即初始化。
 
 ```sh
 scripts/build_image.sh
-Tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'
-Tools/kshell-ci/run-script.sh
+dev_tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'
+dev_tools/kshell-ci/run-script.sh
 ```
 
 - `RESULT=KSHELL` 且 `REASON=MATCH`；
@@ -571,10 +571,10 @@ constexpr const char* kInitramfsNoDissolvePaths[] = {
 scripts/build_image.sh
 
 # 2) TCG 到运行时（判据：RESULT=KSHELL 且 REASON=MATCH）
-Tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'
+dev_tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'
 
 # 3) SCRIPT 回归（默认 CI 前端）
-Tools/kshell-ci/run-script.sh
+dev_tools/kshell-ci/run-script.sh
 # 判据：无 PANIC；##SCRIPT_DONE##；status=OK / failed=0 / unknown=0 / parse_err=0
 
 # 4) 新 builder 自测（改动生产端/配置时）

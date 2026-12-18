@@ -388,7 +388,7 @@ SMEP/SMAP 开、FSGSBASE 关；关闭前为 `0x3706e8`）。
 - **PSLaptop 是主控**，重启即失去 AI 会话，不作为 SUT；它只当 tester。
 
 SPDB 的前置（tester 网卡 MTU 9000、`spdbd` 的 `cap_net_raw`）已在
-`Tools/spdb/README.md` 固化，不再重复。
+`dev_tools/spdb/README.md` 固化，不再重复。
 
 ---
 

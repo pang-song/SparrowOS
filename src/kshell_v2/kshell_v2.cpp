@@ -182,7 +182,7 @@ void* kshell_v2::main_loop(void* arg)
     // ── 启动探针（CI / TCG 冒烟停止判据）──
     // kshell 提示符只画在 GOP 屏幕上，不会进串口；串口需要一个明确的“shell 已
     // 就绪”锚点。这里直写 COM1（不走 kout / textConsole：SCREEN 前端下那会碾屏），
-    // 硬编码标记，供 Tools/tcg-trace 的 --stop-on '##KSH_READY##' 命中。
+    // 硬编码标记，供 dev_tools/tcg-trace 的 --stop-on '##KSH_READY##' 命中。
     {
         static constexpr char kReadyMagic[] = "##KSH_READY##\r\n";
         polling_puts(kReadyMagic, sizeof(kReadyMagic) - 1);

@@ -298,7 +298,7 @@ cq_interrupt_handler(>64 waiters):
 3. 命令沿用 `WRAITH.md §5/§8`：
    ```
    cd ~/PS_git/OS_pj_uefi/kernel
-   Tools/tcg-trace/tcg-trace.sh --tag sv --repeat 40 --timeout 40 --cap-gb 1 --dump-vmcore
+   dev_tools/tcg-trace/tcg-trace.sh --tag sv --repeat 40 --timeout 40 --cap-gb 1 --dump-vmcore
    ```
 
 ---

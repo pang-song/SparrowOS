@@ -426,7 +426,7 @@ VFS 用户态测试）、D-i（排在 0.2.1 之前）、D-j（每进程 fd 数�
   |---|---|
   | `make -C src/tests run_abi_layout` / `run_vfs_host` / `run_tmpfs_host` | 全绿（含 J4/J5 新增断言） |
   | `scripts/build_image.sh` | EXIT=0，零新警告 |
-  | `Tools/fpu-vector-check/check.sh` | 命中 0 条 |
+  | `dev_tools/fpu-vector-check/check.sh` | 命中 0 条 |
   | TCG `--stop-on '##KSH_READY##'` | `RESULT=KSHELL` 且 `REASON=MATCH` |
   | SCRIPT `vfs_ns_smoke.txt` | `UVFS_NS_S1..S4` 四段 marker 齐全，`uvfs_ns` exit=0；D-g 的「pwrite 忽略 O_APPEND 且不动 `f_pos`」断言在 S4 内通过 |
   | SCRIPT 回归 | `vfs_smoke` / `tmpfs_smoke` / `user_0_0_0` / `console_ring_0_1` 全 `failed=0` |
@@ -488,8 +488,8 @@ VFS 用户态测试）、D-i（排在 0.2.1 之前）、D-j（每进程 fd 数�
 | 2 | `make -C src/tests run_vfs_host` | 全绿（含 J4 `vfs_stat` / J5 fd 版助手断言） | `pass=301 fail=0`，`##VFS_UNIT_PASS##` |
 | 3 | `make -C src/tests run_tmpfs_host` | 全绿 | `pass=2589 fail=0`，`##TMPFS_UNIT_PASS##` |
 | 4 | `scripts/build_image.sh` | EXIT=0，零新警告 | `EXIT=0`；唯一 warning 是允许项 `var/boot.cfg 与 configs/boot.cfg.default 不一致（本机覆盖）` |
-| 5 | `Tools/fpu-vector-check/check.sh` | 命中 0 条 | `命中 0 条`，EXIT=0 |
-| 6 | `Tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'` | `RESULT=KSHELL` 且 `REASON=MATCH` | `RESULT=KSHELL REASON=MATCH ELAPSED=5s TRACE=30M` |
+| 5 | `dev_tools/fpu-vector-check/check.sh` | 命中 0 条 | `命中 0 条`，EXIT=0 |
+| 6 | `dev_tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'` | `RESULT=KSHELL` 且 `REASON=MATCH` | `RESULT=KSHELL REASON=MATCH ELAPSED=5s TRACE=30M` |
 | 7 | SCRIPT `vfs_ns_smoke.txt` | 四段 marker + `ALL_OK`，`uexec exit=0`，`status=OK failed=0 unknown=0 parse_err=0`，无 PANIC | `cmds=1 failed=0 unknown=0 parse_err=0`；`S1_BEGIN/S1_OK … S4_BEGIN/S4_OK/ALL_OK` 全齐；`[uexec] reaped tid=10 exit=0`；PANIC=0 |
 | 8 | SCRIPT `vfs_smoke` | `failed=0`，且 A/B 两进程真跑完 | `cmds=2 failed=0`；`UVFS_OK` + `UVFS_PERSIST_OK`，两进程均 `exit=0`（见 §7 偏差 4：修复前这里是 exit=5） |
 | 9 | SCRIPT `tmpfs_smoke` | `failed=0` | `cmds=13 failed=0 unknown=0 parse_err=0` |
@@ -498,7 +498,7 @@ VFS 用户态测试）、D-i（排在 0.2.1 之前）、D-j（每进程 fd 数�
 | 12 | SPDB `.tmt` 全矩阵（10 套，`--accel tcg`） | 每套 `RESULT=PASS` 且 `failed=0` | 逐套见 9.2，10/10 PASS |
 | 13 | 权限口径抽查 | 无 `EACCES`（13）断言；`EPERM`（1）只出现在类型语义 | 见 9.3 |
 
-### 9.2 SPDB 逐套结果（`Tools/kshell-ci/tmpfs_test_e2e.sh --accel tcg --tmt …`）
+### 9.2 SPDB 逐套结果（`dev_tools/kshell-ci/tmpfs_test_e2e.sh --accel tcg --tmt …`）
 
 | 套 | 结果 | 套 | 结果 |
 |---|---|---|---|

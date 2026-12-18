@@ -219,7 +219,7 @@ bool knob_token(const char* key, const char* const* allowed, int n, int* out);
 
 - `cmake --build build-gcc` 零错误，`kernel.elf` + `init.elf` 链接成功。
 - `scripts/build_image.sh` 成功产出 `out/human/` 三大件。
-- `Tools/tcg-trace/tcg-trace.sh --stop-on 'PANIC|##KSH_READY##|#WF#'`：
+- `dev_tools/tcg-trace/tcg-trace.sh --stop-on 'PANIC|##KSH_READY##|#WF#'`：
   `RESULT=KSHELL REASON=MATCH`（5 s 命中 `##KSH_READY##`）。
 - 行为未变：本次 `boot.cfg` 为 `log.uart=0`，故内核 `boot_cfg_report()`
   汇总行本就不入串口；init 解包行 `boot.cfg: unpack pa=0x303000 size=619`
@@ -313,7 +313,7 @@ RavenFS 卷。测试用临时把 `panic.dump` patch 成 0（否则会触发全�
 - `text_cfg.cpp` 退出三端镜像（宿主 `boot_cfg_blob_builder` 仍用它，不受影响）。
 - 验证：`cmake --build build-gcc` 零错误（kernel/init/panic 全链，kernel.elf 体积
   从 ~17.48 MB 略降）；`scripts/build_image.sh` 成功；TCG `RESULT=KSHELL REASON=MATCH`；
-  `Tools/kshell-ci/run-script.sh --script /scripts/smoke.txt` → `status=OK cmds=7 failed=0`。
+  `dev_tools/kshell-ci/run-script.sh --script /scripts/smoke.txt` → `status=OK cmds=7 failed=0`。
 
 **系列收束**：四段全部落地，`g_boot_cfg` / `boot_cfg_t` / schema / report 已不存在；
 旋钮访问 = 现场 `boot_cfg_view()` + `knob_*`，一行一个旋钮（键名 + 默认 + 范围）。

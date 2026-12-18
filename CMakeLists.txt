@@ -268,7 +268,7 @@ target_compile_definitions(kernel.elf PRIVATE
 # ─────────────────────────────────────────────────────
 # WRAITH 验收 · 测试分支（默认关）
 #   打开 ⇒ kthread_ymir.cpp 编译进测试线程树 + 截停闸门；
-#   见 src/include/boot/kthread_ymir.h 与 Tools/wraith/。
+#   见 src/include/boot/kthread_ymir.h 与 dev_tools/wraith/。
 # ─────────────────────────────────────────────────────
 option(KTHREAD_TEST_SCENARIO "Build SparrowOS with the WRAITH kthread test scenario" OFF)
 if(KTHREAD_TEST_SCENARIO)

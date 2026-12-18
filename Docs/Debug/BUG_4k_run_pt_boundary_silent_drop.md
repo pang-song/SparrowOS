@@ -163,19 +163,19 @@ cd ~/PS_git/OS_pj_uefi
 
 `APs_bringup` 只证明 AP 起来了，不证明 shell 活着（前端 SCREEN 未落地 → 降级
 CI_MAGICBP → stock QEMU 能力门再降 NONE，见 §5）。要坐实 shell，走
-`Tools/kshell-ci`（配 `Tools/tcg-trace/patches/qemu-ioport80-magic-bp.patch` 的
+`dev_tools/kshell-ci`（配 `dev_tools/tcg-trace/patches/qemu-ioport80-magic-bp.patch` 的
 patched QEMU，全部改副本，不碰人类工件）：
 
 ```sh
 cd ~/PS_git/OS_pj_uefi
 printf 'help\napic\nexit\n' > /tmp/opencode/kshell-ci/cmds.txt
 KSHELL_CI_WORK=/tmp/opencode/kshell-ci QEMU_BIN=~/PS_git/qemu/build/qemu-system-x86_64 \
-  kernel/Tools/kshell-ci/run-ci.sh Debug &        # 起 VM（-s -S，gdb :1234）
+  kernel/dev_tools/kshell-ci/run-ci.sh Debug &        # 起 VM（-s -S，gdb :1234）
 
 KSHELL_CI_CMDS=/tmp/opencode/kshell-ci/cmds.txt KSHELL_CI_CONFIRM=no \
 timeout 200 gdb -q -ex "set confirm off" -ex "target remote :1234" \
   -ex "add-symbol-file kernel/kernel.elf 0xFFFF800000000000" \
-  -ex "source kernel/Tools/kshell-ci/kshell_ci_driver.py"
+  -ex "source kernel/dev_tools/kshell-ci/kshell_ci_driver.py"
 ```
 
 实测结果（`/tmp/opencode/kshell-ci/gdb.log`、`serial.log`）：

@@ -3,10 +3,10 @@
 > **状态**：draft（编译 + TCG 首验已过，尚未在真机多份转储上冷却）
 > **日期**：2026-11-09
 > **性质**：本目录的**唯一权威**——工具集规格、阶段划分、机器可读契约都写在这里。
-> `Tools/postmortem/` 只放实现与薄壳 README，**不复述**判据。
+> `dev_tools/postmortem/` 只放实现与薄壳 README，**不复述**判据。
 > **纪律：改工具 ⇒ 同一回合改本文**；两处冲突以本文为准并立刻修正薄壳。
-> **配套代码**：`Tools/postmortem/`（stage 0/1/2/3 已落地，4 为 triage）、`Tools/vmcore-inspect/`、
-> `Tools/tcg-trace/vmcore-mkcore.py`、`Tools/wraith/`、`Tools/tcg-trace/ring-dump.py`。
+> **配套代码**：`dev_tools/postmortem/`（stage 0/1/2/3 已落地，4 为 triage）、`dev_tools/vmcore-inspect/`、
+> `dev_tools/tcg-trace/vmcore-mkcore.py`、`dev_tools/wraith/`、`dev_tools/tcg-trace/ring-dump.py`。
 
 ---
 
@@ -61,10 +61,10 @@
 `facts.json` 契约和 `run.sh`。
 
 ```
-Tools/postmortem/
+dev_tools/postmortem/
   run.sh             唯一入口：run.sh <dump> [--stage 0,2] [--all] [--elf K]
                      [--allow-mismatch] [--events <dir>]
-  pm-dump.cpp        stage 0/2/3 的读取器（由 Tools/vmcore-inspect 升格；
+  pm-dump.cpp        stage 0/2/3 的读取器（由 dev_tools/vmcore-inspect 升格；
                      直接 include src/include/abi/*.h）→ facts.json
   pm-mkcore.py       vmcore-mkcore.py 的 --from-note 封装（见 §6 欠账 2）
   pm-pt.cpp          libipt 封装：单环全解（**等宿主装 libipt**；triage 不需要
@@ -302,7 +302,7 @@ dump 走。r8169 战役是活例：每条实验有自己的门禁键
 找日志。
 
 内核侧唯一**线格式稳定**的载体是 `kglog`：`[88 B header][原始环]`，环内每条记录带
-`{ts_us, record_seq, level}`（复用 `Tools/logtext/logtext.py`；
+`{ts_us, record_seq, level}`（复用 `dev_tools/logtext/logtext.py`；
 `Docs/ravenfs/kernel_rfs_logging_requirements_draft.md` §4.2 / P5）。所以本文只肯
 把它写成**示例适配器**，其余一律不猜。
 
@@ -469,4 +469,4 @@ FNV-1a），登记为资产 `"kernel_build_id_struct blob 0x70"`；Phase 4 原�
 | 镜像身份 ABI | `src/include/abi/kernel_identity.h`（提交 `8e5cf4a`） |
 | GS 复合体 / 每核硬件栈 | `src/include/arch/x86_64/abi/GS_complex.h` |
 | PT 黑匣子与 MSR 常量 | `src/include/arch/x86_64/intel_processor_trace.h` |
-| 现有工具 | `Tools/vmcore-inspect/`、`Tools/tcg-trace/`、`Tools/wraith/`、`Tools/pt-capability/` |
+| 现有工具 | `dev_tools/vmcore-inspect/`、`dev_tools/tcg-trace/`、`dev_tools/wraith/`、`dev_tools/pt-capability/` |

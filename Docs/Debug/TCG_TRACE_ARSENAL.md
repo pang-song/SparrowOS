@@ -4,16 +4,16 @@
 > 任何"随机/竞态/风暴"类问题都先来这里取武器。具体 bug 的战报另开文档
 > （如 `Docs/Debug/WRAITH/WRAITH.md`），只引用本文档，不复制武器库。
 > **建立**：2026-09-15。**启动入口**：`scripts/run/tcg-trace.sh`；
-> **配套 helper**：`Tools/tcg-trace/`（QMP / core / 符号化脚本）。
+> **配套 helper**：`dev_tools/tcg-trace/`（QMP / core / 符号化脚本）。
 > **边界**：本文只管**抓样本**（产出 `.trace` / `.serial` / `.vmcore`）。
 > 拿到 dump 之后的**离线打捞**（阶段 DAG / `facts.json` / 判据 / 报告骨架）
 > 在 `Docs/Postmortem/`，这里不复制其内容。
 
 > ## ⚠️ 权威声明（强一致 · 交接用）
-> 本文档是 TCG+trace 取证工具集的 **唯一权威**。`Tools/tcg-trace/README.md` 只是
+> 本文档是 TCG+trace 取证工具集的 **唯一权威**。`dev_tools/tcg-trace/README.md` 只是
 > 同目录的**薄壳速查**（一两行用法 + 回指本文），**不复述细节**。
 > **纪律：改工具 ⇒ 同一回合改本文**；两处若冲突，以本文为准并立刻修正薄壳。
-> **最后对齐**：2026-09-17（对齐 `Tools/tcg-trace/` 7 件工具；**老式 `.ram`/pmemsave 路径已铲除**）。
+> **最后对齐**：2026-09-17（对齐 `dev_tools/tcg-trace/` 7 件工具；**老式 `.ram`/pmemsave 路径已铲除**）。
 
 ---
 
@@ -45,7 +45,7 @@
 
 ---
 
-## 3. 工具矩阵（`Tools/tcg-trace/`）
+## 3. 工具矩阵（`dev_tools/tcg-trace/`）
 
 **共 7 件。角色与状态一览：**
 
@@ -99,7 +99,7 @@ GS/GDT 指纹，故分类/取证照常，只砍大落盘。用于量化「观测
 口径与结果见 `Docs/Debug/BUG_ap_bringup_iret_race_incidence.md` §5 与本文 §9.1）。
 
 **停止判据（任一命中即停）**：串口命中 `--stop-on` / 串口 `#WF#` 或 `#TB#`（guest 冻结记号，
-独立于 `--stop-on`；`#WF#` = 异常首爆冻结，`#TB#` = 测试分支计划截停，见 `Tools/wraith/`）/
+独立于 `--stop-on`；`#WF#` = 异常首爆冻结，`#TB#` = 测试分支计划截停，见 `dev_tools/wraith/`）/
 QMP 观测到 `STOP`（guest 冻结，经 `qmp-wait-stop.py`）/ 超时 / trace 超帽。
 对应 `REASON` = `MATCH` / `MAGICBP` / `MAGICBP` / `TIMEOUT` / `SIZECAP`。
 
@@ -191,7 +191,7 @@ trace-sym.py <trace> [--init init.elf] [--kernel kernel.elf]
    （⚠️ 默认关闭 ⇒ 跑取证**必须显式开启**。）
 2. **QEMU 本地补丁**：`ioport80_write` 见 `0xDB` → `vm_stop(RUN_STATE_DEBUG)`：
    **暂停整机、进程不退出** → QMP 仍可用 → 可 dump。补丁/基线/构建/部署纪律见
-   **`Tools/tcg-trace/patches/README.md`**（含"别 cp 进 `/usr/bin`，会被 pacman 覆盖"血泪）。
+   **`dev_tools/tcg-trace/patches/README.md`**（含"别 cp 进 `/usr/bin`，会被 pacman 覆盖"血泪）。
 
 **host 侧停止判据**（任一命中即停，命中后按 `want_dump` 门控转储）：
 - 串口 `#WF#`（零轮询开销，首选）；
@@ -216,12 +216,12 @@ trace-sym.py <trace> [--init init.elf] [--kernel kernel.elf]
 
 ---
 
-### 3.6 `Tools/wraith/` —— 截停后栈检查（WRAITH 验收专用）
+### 3.6 `dev_tools/wraith/` —— 截停后栈检查（WRAITH 验收专用）
 
 `wraith-stackcheck.py`（GDB 内嵌 Python）+ `stackcheck.sh`：在冻结快照（`.core`）或实时 gdbstub 上校验
 **INV-A 双调度金丝雀**（同一 task 不得同时登记在两个核的 `g_cpu_running[]`）与测试线程栈/金丝雀自洽。
 配套的 guest 侧测试分支（`-DKTHREAD_TEST_SCENARIO`，见 `src/include/boot/kthread_ymir.h`）以 `#TB#` 截停。
-详见 `Tools/wraith/README.md` 与 `Docs/Debug/WRAITH/`。
+详见 `dev_tools/wraith/README.md` 与 `Docs/Debug/WRAITH/`。
 
 ---
 
@@ -298,7 +298,7 @@ $SPARROW_DEBUG_STORE/            ← 默认 /mnt/huge_data/sparrowos_debug（独
 - QEMU `-no-reboot`：风暴不会重启，会一直写到帽。
 - `qmp-dump-vmcore.py` 结束时校验文件 size ⇒ 大镜像（8G）无假失败；`--timeout`（默认 900s）到点删残件。
 - `trace-sym.py` 只支持 init / kernel 两个链接域；固件/loader 地址归 `other` 不批注（见 §3.3.2）。
-- **本文档是唯一权威**；`Tools/tcg-trace/README.md` 若与本文冲突，以本文为准并即时修正。
+- **本文档是唯一权威**；`dev_tools/tcg-trace/README.md` 若与本文冲突，以本文为准并即时修正。
 
 ---
 

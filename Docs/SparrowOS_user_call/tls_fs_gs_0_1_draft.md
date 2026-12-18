@@ -483,12 +483,12 @@ scripts/build_image.sh --initramfs-config "$PWD/configs/initramfs_config.json" \
 
 # TCG
 INITRAMFS="$OUT/initramfs.img" INIT_ELF="$OUT/init.elf" \
-  Tools/kshell-ci/run-script.sh --mode tcg \
+  dev_tools/kshell-ci/run-script.sh --mode tcg \
     --script /scripts/tls_fs_gs_0_1.txt --finish NONE --tag tls-tcg
 
 # KVM
 INITRAMFS="$OUT/initramfs.img" INIT_ELF="$OUT/init.elf" \
-  Tools/kshell-ci/run-script.sh --mode kvm \
+  dev_tools/kshell-ci/run-script.sh --mode kvm \
     --script /scripts/tls_fs_gs_0_1.txt --finish NONE --tag tls-kvm
 ```
 

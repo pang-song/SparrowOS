@@ -124,7 +124,7 @@
 | `vfs_ns_smoke` S1–S4 + ALL_OK | `RESULT=OK failed=0` |
 | `tmpfs_smoke` / `user_0_0_0` / `console_ring_0_1` / `uthreads_smoke` | 全部 `failed=0` |
 | 新增 `ufaultin` | `RESULT=OK`，串口 `UFAULTIN_PASS`，exit=0，无 PANIC |
-| `Tools/fpu-vector-check/check.sh` | 命中 0 条 |
+| `dev_tools/fpu-vector-check/check.sh` | 命中 0 条 |
 | 宿主 `run_abi_layout` / `run_vfs_host` / `run_tmpfs_host` | 全 PASS |
 | SPDB `.tmt` 10 套（basic/data/errors/path/namespace/churn/cwd/getdents/prune/rename） | 全部 `RESULT=PASS failed=0` |
 
@@ -158,5 +158,5 @@ P1 之后设计方拍板 P2：**默认用户 ELF 布局改为标准页对齐**�
 | TCG `--stop-on '##KSH_READY##'` | `RESULT=KSHELL` + `REASON=MATCH` |
 | SCRIPT `vfs_ns_smoke` / `vfs_smoke` / `tmpfs_smoke` / `user_0_0_0` / `console_ring_0_1` / `ufaultin` / `uthreads_smoke` / `u4_terminate` | 全部 `failed=0`；`UVFS_NS_S1..S4 + ALL_OK`，vfs 两进程 `exit=0` |
 | 宿主 `run_abi_layout` / `run_vfs_host` / `run_tmpfs_host` | 全 PASS |
-| `Tools/fpu-vector-check/check.sh` | 命中 0 条 |
+| `dev_tools/fpu-vector-check/check.sh` | 命中 0 条 |
 | SPDB `.tmt` 10 套 | 全 `RESULT=PASS failed=0` |

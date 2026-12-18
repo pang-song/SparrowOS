@@ -201,10 +201,10 @@ A 盘工作副本再启动 QEMU**；每个脚本的 boot.cfg / initramfs json �
 | `scripts/run/tcg-trace.sh` | TCG 时序取证：默认 `kshell.frontend=0`（不起 kshell），正常完成锚点 `##KSH_ABSENT##` | `configs/tcg-trace.boot.cfg`<br>`configs/tcg-trace.initramfs.json` | `out/tcg-trace/` |
 | `scripts/run/human_launch.sh` | 人类测试路径（原 `../VMtest.sh`）：`Debug` = TCG + gdb 桩，`Release` = KVM/TCG 回退 | `configs/human_launch.boot.cfg`<br>`configs/human_launch.initramfs.json` | `out/human_launch/` |
 
-旧的 `Tools/kshell-ci/{run-ci.sh,run-script.sh,tmpfs_test_e2e.sh,
-run-mmap-mt.sh}`、`Tools/tcg-trace/tcg-trace.sh`、`Tools/kvm-run/kvm-run.sh`、
-`Tools/e1000e-d1/run-d1-qemu.sh`、`Tools/spdb/e2e/run-qemu-e2e.sh`、
-`VMtest.sh`、`../VMtest.sh` 已删除（helper python / SpDB 工具保留在 `Tools/`）。
+旧的 `dev_tools/kshell-ci/{run-ci.sh,run-script.sh,tmpfs_test_e2e.sh,
+run-mmap-mt.sh}`、`dev_tools/tcg-trace/tcg-trace.sh`、`dev_tools/kvm-run/kvm-run.sh`、
+`dev_tools/e1000e-d1/run-d1-qemu.sh`、`dev_tools/spdb/e2e/run-qemu-e2e.sh`、
+`VMtest.sh`、`../VMtest.sh` 已删除（helper python / SpDB 工具保留在 `dev_tools/`）。
 `run-script.sh` 的 SCRIPT 前端路径退役；CI 默认统一走 `run-ci.sh` 的 SPDB
 `.tmt` 路径；补丁 QEMU 的 magic-bp 旧入口不再作为启动脚本保留。
 

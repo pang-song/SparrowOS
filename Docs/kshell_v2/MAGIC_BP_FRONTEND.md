@@ -1,6 +1,6 @@
 # 魔法断点前端（kshell_v2_ci）
 
-> guest 侧 `src/include/util/kshell_v2_ci.h` / `src/kshell_v2/kshell_v2_ci.cpp`；宿主侧 `Tools/kshell-ci/`。
+> guest 侧 `src/include/util/kshell_v2_ci.h` / `src/kshell_v2/kshell_v2_ci.cpp`；宿主侧 `dev_tools/kshell-ci/`。
 > 定位：**特殊用途前端** —— 需要宿主逐条注入命令、中途看现场时才用它。
 >
 > 2026-11-25 起：**日常回归不再走这里**。默认前端已改为 `SCRIPT`（initramfs 顺序脚本，
@@ -9,7 +9,7 @@
 
 ## 1. 原理
 
-**魔法断点 = `outb(0xDB, 0x80)`。** 打过补丁的 QEMU（见 `Tools/tcg-trace/patches/qemu-ioport80-magic-bp.patch` 的
+**魔法断点 = `outb(0xDB, 0x80)`。** 打过补丁的 QEMU（见 `dev_tools/tcg-trace/patches/qemu-ioport80-magic-bp.patch` 的
 `hw/i386/pc.c::ioport80_write`）在此 `vm_stop(RUN_STATE_DEBUG)` 暂停整机；宿主（gdb/QMP）观测到 STOP 后
 读写 guest 内存、再放行。未打补丁的 QEMU / 实体机上该写只是无害的 POST 口写。
 

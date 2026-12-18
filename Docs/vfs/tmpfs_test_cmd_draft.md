@@ -417,7 +417,7 @@ spdb-run --strict "tmpfs_test close 3"
 - 推荐参数：`--strict`（缺口/截断直接失败）；需要取证时加 `--save FILE`。
 - `spdb-tail` 只读旁路观察，不参与执行/confirm；CI 可另起一个 tail 落日志。
 
-链路前置（详见 `Tools/spdb/README.md`）：
+链路前置（详见 `dev_tools/spdb/README.md`）：
 
 - QEMU `-netdev socket`：不需要 root，CI 首选；
 - 真网卡 / tap：`spdbd` 需要 `CAP_NET_RAW`（tap 还需 `CAP_NET_ADMIN`）；
@@ -429,14 +429,14 @@ spdb-run --strict "tmpfs_test close 3"
 建议单独一个 CI 编排脚本（不是 SPDB 协议本体）：
 
 ```
-Tools/kshell-ci/tmpfs_test_spdb.py     # 建议落点；也可放 Tools/spdb/
+dev_tools/kshell-ci/tmpfs_test_spdb.py     # 建议落点；也可放 dev_tools/spdb/
   - 读取 .tmt 测试脚本
   - 逐行执行：变量替换 → spdb-run --strict "tmpfs_test ..."
   - 解析 TMPFS_TEST_* marker
   - 断言 / 失败即停 / 最后 best-effort reset
 ```
 
-> 落点按 Q10：`Tools/kshell-ci/tmpfs_test_spdb.py`；本文只定接口，不规定必须在 SPDB 目录里。
+> 落点按 Q10：`dev_tools/kshell-ci/tmpfs_test_spdb.py`；本文只定接口，不规定必须在 SPDB 目录里。
 
 runner 的职责：
 
@@ -488,7 +488,7 @@ leakcheck
 - `expect_ok`：作用于下一行，要求 `TMPFS_TEST_OK`。
 - 以 `expect_*` 开头的行是 **runner 指令**，不发给 SUT；其余行才变成
   `spdb-run "tmpfs_test ..."`。
-- 路径不能含空格；数据用 hex；kshell 不做引号/转义（见 `Tools/spdb/README.md` §5）。
+- 路径不能含空格；数据用 hex；kshell 不做引号/转义（见 `dev_tools/spdb/README.md` §5）。
 - 每行一条 `spdb-run`；不允许 `&&`、管道、shell 展开；变量只由 runner 替换。
 
 ### 6.5 最小 shell 示例（不写 runner 也能手测）
@@ -679,7 +679,7 @@ reset
 - 两者不互斥：SPDB 负责完整矩阵与负向测试；SCRIPT 只保证「基本链路能跑」。
 - SPDB 侧判据：runner 退出 0、所有 `expect_*` 通过、`leakcheck` 全 0、
   `spdb-run` 无 6/7、旁路日志无 PANIC。
-- 与 `Tools/kshell-ci/run-script.sh` 的 `##SCRIPT_DONE##` 对接的只是
+- 与 `dev_tools/kshell-ci/run-script.sh` 的 `##SCRIPT_DONE##` 对接的只是
   「最小 smoke」这一层；完整矩阵以 SPDB runner 为准。
 
 ---
@@ -697,7 +697,7 @@ reset
 | Q7 | 是否顺带 `uexec` 用户测试？ | **0.2.1 之后再做** | 0.2.0 先冻结内核层；`EFAULT`/短读写/fd→handle 后补 |
 | Q8 | 是否允许 `mount/umount` 子命令？ | **必须做**；私有 view 的 `/` **必须显式 mount**，不自动挂载 | 根挂载要传 `max_pages/max_inodes`；`..`/getcwd 跨挂载可测 |
 | Q9 | 输出是否要机器可解析？ | **统一 `TMPFS_TEST_*` marker** + 预期错误退出 0 | SPDB runner 解析；负向测试可继续 |
-| Q10 | host runner 落点 | **`Tools/kshell-ci/tmpfs_test_spdb.py`**（CI 编排），不放进 SPDB 协议本体 | SPDB 是传输/会话；测试编排属于 kshell-ci |
+| Q10 | host runner 落点 | **`dev_tools/kshell-ci/tmpfs_test_spdb.py`**（CI 编排），不放进 SPDB 协议本体 | SPDB 是传输/会话；测试编排属于 kshell-ci |
 | Q11 | `.tmt` DSL 是否独立 | **独立但极简**，不做通用 DSL | 避免把测试 DSL 做成第二套契约；够表达 `$fd`/`expect` 即可 |
 
 ---
@@ -724,7 +724,7 @@ reset
 - `Docs/vfs/vfs_stability_ledger_draft.md`
 - `Docs/kshell_v2/SCRIPT_FRONTEND_DRAFT.md`（kshell 脚本/CI 形态）
 - `Docs/kshell_v2/SPDB_TESTER_TOOLSET_DRAFT.md`（SpDB tester 侧工具集设计）
-- `Tools/spdb/README.md`（`spdbd` / `spdb-run` / `spdb-tail` 用法、退出码、TSV 输出）
-- `Tools/kshell-ci/run-script.sh`（最小 smoke 入口；完整矩阵走 SPDB）
+- `dev_tools/spdb/README.md`（`spdbd` / `spdb-run` / `spdb-tail` 用法、退出码、TSV 输出）
+- `dev_tools/kshell-ci/run-script.sh`（最小 smoke 入口；完整矩阵走 SPDB）
 - `src/include/Scheduler/process.h`（生产 fd 表落点）
 - `src/include/abi/usercall_abi.h`（`O_*` / errno 常量）

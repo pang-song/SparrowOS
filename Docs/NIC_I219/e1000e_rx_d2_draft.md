@@ -204,7 +204,7 @@ D1 恒为 0/0。
 ## 7. QEMU 验证（2026-11-30，TCG + e1000e 82574L）
 
 脚本：`/tmp` 临时脚本（`online` → `rx_d2 1000 1514 …` → `status`）。
-tester：`Tools/e1000e-d1/qemu_tester.py`（同一份，收 `rx_req` 后发 1000 帧）。
+tester：`dev_tools/e1000e-d1/qemu_tester.py`（同一份，收 `rx_req` 后发 1000 帧）。
 
 ```
 rx_d2: done expected=1000 received=1000 missing=0 duplicate=0
@@ -406,7 +406,7 @@ QEMU（`-smp 4`）D1/D2 1000 帧回归通过，无 `no handler for vec 251`、
 ## 12. KVM 先行验证（2026-11-30）
 
 按「先 KVM、再实机」的顺序，KVM 入口固定在
-`Tools/e1000e-d1/run-d1-qemu.sh --accel kvm`（`-smp 4`）。
+`dev_tools/e1000e-d1/run-d1-qemu.sh --accel kvm`（`-smp 4`）。
 
 **KVM 启动前提**：QEMU 11 的 `-cpu host` 默认把
 `CPUID.80000007H:EDX[8]`（invariant TSC）掩成 0，内核 `tsc_regist()`

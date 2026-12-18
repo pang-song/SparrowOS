@@ -44,7 +44,7 @@ pid2 发 runaway IPI、100ms 无人消费 → panic。
 
 ### 2.1 复现（TCG，SMP=6，默认）
 
-`Tools/tcg-trace/tcg-trace.sh` 单跑约 **1/6** 命中 PANIC；宿主加 2 个 `yes` 后显形率上升。
+`dev_tools/tcg-trace/tcg-trace.sh` 单跑约 **1/6** 命中 PANIC；宿主加 2 个 `yes` 后显形率上升。
 A/B 已排除工作区 r8169 WIP（stash 后同样 PANIC）。
 
 ### 2.2 串口：超时瞬间 `got == want`

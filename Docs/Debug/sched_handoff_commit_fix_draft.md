@@ -23,7 +23,7 @@
 ```sh
 cd ~/PS_git/OS_pj_uefi/kernel
 QEMU_BIN=~/PS_git/qemu/build/qemu-system-x86_64 \
-  Tools/tcg-trace/tcg-trace.sh --tag fx003 --timeout 45 --dump-vmcore --mkcore
+  dev_tools/tcg-trace/tcg-trace.sh --tag fx003 --timeout 45 --dump-vmcore --mkcore
 ```
 
 产物：`/mnt/huge_data/sparrowos_debug/traces/fx{003,004,005,007,008}.{serial,trace,vmcore,vmcore.regs,core}`；

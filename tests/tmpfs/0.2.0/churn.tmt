@@ -21,7 +21,7 @@
 #
 # 打开/建文件 flags：O_RDWR|O_CREAT|O_TRUNC = 0x242；mkdir mode 用八进制 0755。
 # 文件较长是预期：生成段 = 32 轮 × 18 行，便于逐轮定位失败。
-# 由 Tools/kshell-ci/tmpfs_test_spdb.py 逐条驱动；每行一次 spdb-run。
+# 由 dev_tools/kshell-ci/tmpfs_test_spdb.py 逐条驱动；每行一次 spdb-run。
 
 reset
 mount / 32 64

@@ -49,7 +49,7 @@ mmap 32 MiB anon，**每 4 KiB 只碰首字节一次**；随后整段回扫末�
 ./scripts/build_image.sh --initramfs-config "$PWD/configs/initramfs_config.json" \
                          --out-dir "$PWD/out/utest"
 INITRAMFS=$PWD/out/utest/initramfs.img INIT_ELF=$PWD/out/utest/init.elf \
-  Tools/kshell-ci/run-script.sh --script /scripts/ummu_pf_order_b.txt
+  dev_tools/kshell-ci/run-script.sh --script /scripts/ummu_pf_order_b.txt
 ```
 
 > 注意 `var/initramfs_config.json` 是本机覆盖（未入库）；若它没打包

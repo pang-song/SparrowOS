@@ -52,7 +52,7 @@
 - `src/arch/x86_64/core_hardwares/r8169/`（共享核心 + kernel 专有层，全部 `.cpp`/CMake）
 - `src/init/core_hardwares/r8169_*.cpp`（13 个实验/平台文件）
 - `cmake/r8169_core_sources.cmake`
-- `Tools/r8169-guard/`
+- `dev_tools/r8169-guard/`
 - 宿主单测 `r8169_l2_codec_test` / `r8169_msix_decode_test`（测的是实现，不是硬件契约）
 - kshell `r8169` 命令与帮助文本
 - init 侧 `init.leave_with_log.r8169_*` 实验开关（boot_cfg schema、解析、打印、示例配置）

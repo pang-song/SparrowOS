@@ -253,7 +253,7 @@ T == I 或 T == P    → REFUSED_SHARED_VOLUME（detail: conflict=init|panic|bot
 
 ### 3.2 S1 的 CI 用例集（fs 侧，先于日志）
 
-用现有 `Tools/kshell-ci/`（`run-ci.sh` + `kshell_ci_driver.py` + `KSHELL_CI_CMDS` 命令清单），
+用现有 `dev_tools/kshell-ci/`（`run-ci.sh` + `kshell_ci_driver.py` + `KSHELL_CI_CMDS` 命令清单），
 把每条 fs 命令的**成功与失败**都变成可复跑用例：
 
 | 类别 | 用例（示意） |
@@ -823,7 +823,7 @@ M3 在 M2 基础上增加两条 `log status` 行；已有的 M2 行不动：
 | 阶段 | 产出 | 退出条件 |
 |---|---|---|
 | **M0** | fs 命令面 + `kblk`→`blk::device` 垫片 + strict mount（`fs` 命令可挂实验卷） | TCG 下 `fs attach` + `fs ls` 成功 |
-| **M1** | **S1 用例集**：正向 + 负例（设备缺失 / 非 RavenFS / SB 坏 / scratch 不足 / 回滚）全部进 kshell CI | `Tools/kshell-ci` 全绿、可无人工复跑；冷却期无回归 → **S1 冻结** |
+| **M1** | **S1 用例集**：正向 + 负例（设备缺失 / 非 RavenFS / SB 坏 / scratch 不足 / 回滚）全部进 kshell CI | `dev_tools/kshell-ci` 全绿、可无人工复跑；冷却期无回归 → **S1 冻结** |
 | **M2** | `rfs_log_backend` 收口 + §2 状态机 + `log status` / `log mount`（**暂不接环**；无 `log umount`） | A8/A11/A12/A13/A14 通过 |
 | **M3** | kshell_log 环 + 生产/消费游标 + 文本 drain（**已落地 2026-11-07**） | A2/A3 |
 | **M4** | 手动 flush + 关机 commit + kglog 命令 | A4/A5/A9 |
@@ -846,7 +846,7 @@ M3 在 M2 基础上增加两条 `log status` 行；已有的 M2 行不动：
 | **P6** | 关机命令是新增 `shutdown`，还是挂到现有 UEFI/NVMe 路径？ | **已定（D13）**：新增 kshell `reset`（原名 `shutdown`，2026-11-10 改名 —— 它只复位不断电），内部先日志收尾再复位；`exit` 有租约时拒绝 |
 | **P7** | 启动时就试一次探测，还是必须人工 `log mount`？ | ~~建议~~ **已定（D10）**：启动自动试一次（失败不阻塞）；保留显式 `log mount` 重试 |
 | **P8** | `log status` 是否显示设备 serial？ | **已定：否**——设计方判定过度设计（2026-11-07）。先把环境搭起来再说；状态里只给枚举序号 + 失败 reason |
-| **P9** | S1 用例清单放哪？ | `Tools/kshell-ci/cases/fs_*.txt` + 一个 `run-fs-ci.sh` 薄封装，作为 S2 的回归入口 |
+| **P9** | S1 用例清单放哪？ | `dev_tools/kshell-ci/cases/fs_*.txt` + 一个 `run-fs-ci.sh` 薄封装，作为 S2 的回归入口 |
 | **P10** | 日志卷占 1 盘符 + 1 卷位 + 1 句柄，CI 矩阵（干净启动空表 / 字母 A / 4 卷上限 / pin 计数）怎么处理？ | **CI fixture 不写 `kshell_log.target_uuid`**（等价默认关），M1/M2 矩阵不动；专测日志的用例单独一轮开机并显式建状态 |
 | **P11** | `reset`（原 `shutdown`）收尾后做什么？只 `EFI_RT_SVS::rt_shutdown()`，还是同时先 `nvme shutdown`？ | 先只做 UEFI reset（日志已 flush/unmount）；NVMe SHN 由既有 `nvme shutdown` 命令单独覆盖，避免一条命令混两个不可逆动作 |
 | **P12** | 卷租约是否需要多个持有者（现在设计为单 owner）？ | 单 owner（`kshell_log`）；将来多消费者再升级为 refcount，不预留复杂度 |
@@ -885,7 +885,7 @@ M3 在 M2 基础上增加两条 `log status` 行；已有的 M2 行不动：
 | 生成 | `<BASE>/mk-rfs-kernel-ns.sh`（`mk-ravenfs-ns.sh` 的薄封装，`--force` 重建换 UUID） |
 | serial | `0xdead0005`（既有：`beefdead` ESP / `deadbeef` root / `cafed00d` init·panic 卷 / `0xdead0004` blktest） |
 | 块大小 | 4Kn（`logical_block_size=4096,physical_block_size=4096`），同 `cafed00d` 形态 |
-| 挂载点 | `VMtest.sh`、`Tools/tcg-trace/tcg-trace.sh`、`Tools/kshell-ci/run-ci.sh`（CI 走 qcow2 overlay，raw 模板不被 guest 直写） |
+| 挂载点 | `VMtest.sh`、`dev_tools/tcg-trace/tcg-trace.sh`、`dev_tools/kshell-ci/run-ci.sh`（CI 走 qcow2 overlay，raw 模板不被 guest 直写） |
 
 - 已验证：`tcg-trace.sh` 五盘下 `RESULT=KSHELL`；kshell `nvme list` 见
   `idx=4 serial=0xdead0005 capacity_lbas=2097152`（= 8 GiB / 4 KiB）。
@@ -910,7 +910,7 @@ M3 在 M2 基础上增加两条 `log status` 行；已有的 M2 行不动：
 | 2026-11-07 | **v7.2 设计方六条拍板 + kglog 更正**：①`kshell_log.target_uuid` 单键、空 = 不启用（D11/KR-01）；②一个 boot 一个 `kshell_log_<salt>.txt`，salt 用启动墙钟保证每 boot 唯一、同 boot 重挂续写（D12/KR-05）；③删除 `log umount`，只有 `shutdown` 卸载（D13/KR-09）；④有租约时 `exit` 拒绝并提示 `shutdown`（KR-22/§7.6）；⑤按 UUID 找卷只留 `mount_volume_by_uuid` 一份实现（KR-23/§2.3）；⑥落盘全文本 + 原始环 P/C 分层，互不替代（§4.1/§5）。另：kglog 改为 `kglog [<X:><abs>]` + 全局 `default_kglog_path`，默认借用日志卷，且为**瞬时 open→truncate→pwrite→close**，与 kshell_log 的常驻模型区分（D14/§4.2/KR-11）。新增卷租约 / 句柄钉（KR-20/21），并记录 entity 的 inode 唯一提交点是 `close()` 这一约束（§5.3）。 |
 | 2026-11-07 | **v7.3 双卷守卫加强**：设计方明确"日志卷坚决不能共用 init 或 panic 卷"。①新增专门状态 `REFUSED_SHARED_VOLUME`（取代原 panic-only 的 `REFUSED_GUARD`），覆盖日志 UUID == init / panic 任一目标；②判定提前到 kshell 启动、任何设备 I/O 之前（§2.7），`REFUSED_SHARED_VOLUME` 为本次 boot 终态；③挂载后再用实际 SB UUID 复查（第二道闸）；④记录实现方式：守卫直接走 `boot_blob_praser.hpp` 的 `find_by_key()` / `get_uuid()`，不依赖 `BOOT_CFG_SCHEMA` 的 owner 落地（原扩 owner 方案作废）；⑤新键不再登记 `BOOT_CFG_SCHEMA`——`kshell_log.target_uuid` 现场 `find_by_key`/`get_uuid` 取值，旧 schema 保留不拆不扩（D16）。 |
 | 2026-11-07 | **v7.4 M2 落地**：`rfs_log_backend` 收口 —— blob 三 UUID 守卫（配置层 + SB 复查双闸）、`mount_volume_by_uuid` 挂载、`/sparrowOS_logs/` 目录退卷根、`volume_hold(kshell_log)`；命令面 `log status` / `log mount`，`log umount` 不存在。补齐 §6.1 输出契约；机制侧新增 `mount_result.candidates` 供 `NO_DEVICE` 状态显示候选数。本阶段不开文件、不接环（M3）。 |
-| 2026-11-07 | **v7.6 M4 落地**：①`log flush` 按 §5.3 顺序 `sync → close(提交 inode) → sync → reopen`，句柄号迁移、卷租约与文件名不变；②`shutdown` = drain → commit（不 reopen）→ 释放句柄钉 → 释放卷租约 → umount → 状态归 `DISABLED`；`IO_ERROR` 下也释放租约（否则 `exit` 守卫永久锁死）；③`exit` 守卫：租约仍被持有 → 打印 `refused: kshell_log holds <X:>; use shutdown` 并留在命令循环；④`kglog [<X:><abs>]`：全局 `kernel_ring()` 按 `[88B leave_with_log_header][环有效前缀]` 瞬时 `open → truncate(0) → pwrite → close`，`default_kglog_path` 指向静态缓冲；⑤关机终点按设计方拍板：硬编码 GOP 左上角横幅 + 串口留痕，随后 `0xCF9 → i8042 0xFE → 三重故障` 复位，**绝不返回 kshell**。新增 `Tools/kshell-ci/cases/log_m4.cmds`（9 例）。 |
+| 2026-11-07 | **v7.6 M4 落地**：①`log flush` 按 §5.3 顺序 `sync → close(提交 inode) → sync → reopen`，句柄号迁移、卷租约与文件名不变；②`shutdown` = drain → commit（不 reopen）→ 释放句柄钉 → 释放卷租约 → umount → 状态归 `DISABLED`；`IO_ERROR` 下也释放租约（否则 `exit` 守卫永久锁死）；③`exit` 守卫：租约仍被持有 → 打印 `refused: kshell_log holds <X:>; use shutdown` 并留在命令循环；④`kglog [<X:><abs>]`：全局 `kernel_ring()` 按 `[88B leave_with_log_header][环有效前缀]` 瞬时 `open → truncate(0) → pwrite → close`，`default_kglog_path` 指向静态缓冲；⑤关机终点按设计方拍板：硬编码 GOP 左上角横幅 + 串口留痕，随后 `0xCF9 → i8042 0xFE → 三重故障` 复位，**绝不返回 kshell**。新增 `dev_tools/kshell-ci/cases/log_m4.cmds`（9 例）。 |
 | 2026-11-10 | **v7.7 命令改名 `shutdown` → `reset`**（设计方实机反馈）：本机与 LpVice 实测都证明收尾动作只是 x86 复位（`0xCF9 → i8042 0xFE → 三重故障`），不会断电；旧名与事实不符，且与 `nvme shutdown`（控制器生命周期）在命令面上撞词。改名范围：命令表条目、handler（`cmd_shutdown` → `cmd_reset`）、横幅首行、`log` 帮助、`exit` 守卫提示（`use reset`）、CI 用例 `LOG-M4-9` 期望串、本文档 D13/KR-09/KR-20/KR-22/P6/§5.4/§7.3/§7.6。收尾序列（drain → commit → 释放句柄钉/租约 → umount → 抢屏 → 复位）与 `shutdown_finalize()` 内部 API 名不变。 |
 | 2026-11-26 | **v7.8 设计方拍板 `kglog -t`（文本快照）**：①命令用 `-t`（否决 `--text`）；②落点硬编码 `<log-letter>:/sparrowOS_logs/kglog_<salt>.txt`，不给外部路径；③`-t` 只写 txt、不同时写 `.bin`；④一致性改为**写者锁内拷贝瞬时快照**，临界区压到一次 memcpy（并记录落地前提：`DmesgRingBuffer_v2::lock` 目前不是运行期写者锁，`klog::g_printk_lock` 未导出，必须先统一写者锁）；⑤复用 `ringtext` 走链并放宽同步窗口到有效窗口全长；⑥新增 D17 / §4.3 / KR-24–27 / §6.3 输出契约 / A5 扩展 / R8 改写 / P13、P14。salt 由 init.elf 生成并冻结、经资产交 kernel、经 `panic_bbs` 交 panic 的管线见 **§4.4（v7.11 落地）**。 |
 | 2026-11-26 | **v7.9 锁纪律整改落地（设计方拍板 A）**：审计发现全局内核环的三条写路径里，`klog::printk` 用私有 `g_printk_lock`、`init_printk` 完全裸写（且 `kernel_start` 在 `create_first_kthread` 前就 `sti`，"单 BSP"前提已失效）、`kglog` 裸读活环。整改：`DmesgRingBuffer_v2::lock` 升为唯一写者锁 + 快照读锁；`record_add + putsk` 合并为 `write_record()`（一次 irq-save 临界区）；`kglog` 改 `snapshot_valid()` 锁内拷贝后落盘；`panic_printk` 无锁写成显式豁免；`spinlock_cpp_t` ctor 改 `constexpr`、`working_soul{}` 值初始化 → 环对象常量初始化，不再产生 `_GLOBAL__sub_I_ring_log`。`Docs/LockDiscipline.md` §三/§四/§五/§七 同 commit 更新。 |

@@ -20,7 +20,7 @@
 # 打开目录用 O_RDONLY|O_DIRECTORY = 0x10000；建文件用 O_RDWR|O_CREAT|O_TRUNC
 # = 0x242。prune 不需要 fd，也不要求根挂载（dcache 是全局表）。
 #
-# 由 Tools/kshell-ci/tmpfs_test_spdb.py 逐条驱动；每行一次 spdb-run。
+# 由 dev_tools/kshell-ci/tmpfs_test_spdb.py 逐条驱动；每行一次 spdb-run。
 
 reset
 mount / 1024 256

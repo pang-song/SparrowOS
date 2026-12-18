@@ -583,8 +583,8 @@ cls_dropped        = 非 SpDB 分类（arp/ipv4/ipv6/other/vlan 未命中 spdb�
   （E1 两窗：1514 B ×64、9014 B ×32；段间 `log flush`/`kglog`）；
 - 溢出：`scripts/kshell/e1000e_rx_d1_drop.txt`（E3，配合高包速激励，待建）；
 - 分类：`scripts/kshell/e1000e_rx_d1_cls.txt`（E4，待建）；
-- QEMU harness：`Tools/e1000e-d1/run-d1-qemu.sh` +
-  `Tools/e1000e-d1/qemu_tester.py`（QEMU e1000e 模型 + socket netdev）。
+- QEMU harness：`dev_tools/e1000e-d1/run-d1-qemu.sh` +
+  `dev_tools/e1000e-d1/qemu_tester.py`（QEMU e1000e 模型 + socket netdev）。
   脚本本体不变；tester 只负责「收 `rx_req` → 背靠背发 `seq`」。
 
 **QEMU e1000e 验收结果（2026-11-30，TCG）**
@@ -621,7 +621,7 @@ RX 中断真的在走、ISR→槽环→消费者闭环、9K 单描述符在 QEMU
 | R2a | ✅ 已落地 | `94cdd27` | `scripts/build_image.sh` 通过 |
 | R2b | ✅ 已落地 | `879bd39` | 编译通过；D0 轮询路径未改触发方式 |
 | R2c | ✅ 已落地 | `35397de` | 编译通过；TCG `RESULT=KSHELL REASON=MATCH`（6 s） |
-| R2d | 🟡 QEMU E1 已过 | `scripts/kshell/e1000e_rx_d1.txt` + `Tools/e1000e-d1/` | TCG e1000e：1514 B×64、9014 B×32 两窗全收满 |
+| R2d | 🟡 QEMU E1 已过 | `scripts/kshell/e1000e_rx_d1.txt` + `dev_tools/e1000e-d1/` | TCG e1000e：1514 B×64、9014 B×32 两窗全收满 |
 
 R2d 的 QEMU（TCG + e1000e 82574L 模型）已跑通同一份
 `e1000e_rx_d1.txt`：两窗 `received == expected`、`gprc_delta` 对齐、

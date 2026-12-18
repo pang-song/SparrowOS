@@ -339,13 +339,13 @@ struct process {
 - **同批**：
   - 删 `cmd_uexec` 注册 + help 条目（`sched_kshell_commands.cpp`、
     `kshell_v2_help_texts.cpp` 补 run/wait/procs/logs 条目）；
-  - `Tools/kshell-ci/verify_bdev_audit.py` 改解析新 marker（`[run]` / `[wait]` /
+  - `dev_tools/kshell-ci/verify_bdev_audit.py` 改解析新 marker（`[run]` / `[wait]` /
     `WAIT` 行）；
-  - 删 `Tools/kshell-ci/uexec_assert.py`——它解析的 `emit_desc/seq=` 格式在
+  - 删 `dev_tools/kshell-ci/uexec_assert.py`——它解析的 `emit_desc/seq=` 格式在
     源码中**已不存在**，是死工具；
   - 全仓 grep `uexec`：`uelf_three_host_lazy_load_draft.md` 等含「uelf」的文档
     是**装载模型**名，不是本命令，**不误伤**；真正引用 `uexec 命令` 的条目逐条改。
-- **既有依赖面已核实**：全仓 `.tmt` / `Tools/kshell-ci/cases/*.cmds` **零处用
+- **既有依赖面已核实**：全仓 `.tmt` / `dev_tools/kshell-ci/cases/*.cmds` **零处用
   uexec**，退役不破 CI 用例。
 
 ---

@@ -14,7 +14,7 @@
 #   · errno 用正数 Linux 编号：2=ENOENT、17=EEXIST、20=ENOTDIR、
 #     22=EINVAL、36=ENAMETOOLONG、40=ELOOP。
 #
-# 由 Tools/kshell-ci/tmpfs_test_spdb.py 逐条驱动；每行一次 spdb-run。
+# 由 dev_tools/kshell-ci/tmpfs_test_spdb.py 逐条驱动；每行一次 spdb-run。
 
 reset
 mount / 1024 256

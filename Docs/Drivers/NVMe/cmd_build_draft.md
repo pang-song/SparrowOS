@@ -91,7 +91,7 @@ second_stage_init / offline
 验证：
 
 - `make kernel_resources`（g++）：kernel.elf / init.elf / panic.elf 全过；
-- `Tools/tcg-trace/tcg-trace.sh --tag nvme_cmdbuild` → `RESULT=KSHELL`，6s；
+- `dev_tools/tcg-trace/tcg-trace.sh --tag nvme_cmdbuild` → `RESULT=KSHELL`，6s；
 - 该次启动挂了 3 个 NVMe 控制器，init.elf 用共享构造层完成了
   Identify → 建队列 → GPT 读 → RavenFS 挂载（serial 日志 `nvme2n1` 命中卷）。
 
@@ -106,7 +106,7 @@ second_stage_init / offline
 
 验证（2026-11-05）：
 - `make kernel_resources`：三个 ELF 全过；
-- `Tools/tcg-trace/tcg-trace.sh --tag nvme_init_converge` → `RESULT=KSHELL`；
+- `dev_tools/tcg-trace/tcg-trace.sh --tag nvme_init_converge` → `RESULT=KSHELL`；
 - **gdb 取证**（kernel 的 NVMe 日志不进串口，只能走 gdb）：
   在 `NVMe::cmd::identify` 入口断，三个控制器提交的入参是
   `nsid=0 cns=0x1 cntid=0 prp1=<各控制器 admin buffer PA>`——与重构前
@@ -124,7 +124,7 @@ second_stage_init / offline
 
 即 `cmd_submit_and_process` 等不到 admin CQE（`status=0xe31` 是 timeout 下的
 未定义字段，不参与判定）。环境：TCG + 发行版 QEMU + 3 个 NVMe 控制器
-（`Tools/kshell-ci/run-ci.sh`）。同一台 VM 里 init.elf 的轮询驱动认盘、挂 RavenFS
+（`dev_tools/kshell-ci/run-ci.sh`）。同一台 VM 里 init.elf 的轮询驱动认盘、挂 RavenFS
 都正常 → 问题落在 kernel 侧的完成通知链（MSI-X 投递 / admin CQ 中断消费），
 **与命令构造层无关**。这条单独排查，不混进本刀。
 

@@ -23,7 +23,7 @@ set -uo pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO="$(cd "$SELF_DIR/../.." && pwd -P)"
-TCGDIR="$REPO/Tools/tcg-trace"
+TCGDIR="$REPO/dev_tools/tcg-trace"
 
 SMP="${SMP:-6}"
 D_CATS="${D_CATS:-in_asm,int,guest_errors,unimp,cpu_reset,pcall}"

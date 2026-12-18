@@ -9,7 +9,7 @@
 #     dcache/inodes/nr_open 等 key=value 全部为 0；
 #   · errno 用正数 Linux 编号（2=ENOENT、21=EISDIR、9=EBADF）。
 #
-# 由 Tools/kshell-ci/tmpfs_test_spdb.py 逐条驱动；每行一次 spdb-run。
+# 由 dev_tools/kshell-ci/tmpfs_test_spdb.py 逐条驱动；每行一次 spdb-run。
 
 reset
 mount / 1024 256

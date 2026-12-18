@@ -3,7 +3,7 @@
  * sparrowos_vmcore.h — SparrowOS 全量内存转储（ELF64 CORE）的 note ABI
  *
  * 定位：**盘上格式**，写入方（init.elf / kernel.elf / panic.elf 共用的
- *       fullmemdump()）与读取方（宿主用户态工具 Tools/vmcore-inspect/）
+ *       fullmemdump()）与读取方（宿主用户态工具 dev_tools/vmcore-inspect/）
  *       共享的唯一布局定义。放 abi/ 而不是 init/util/ 的理由就是这个：
  *       读取方不得被迫复制一份结构体，改字段必须在两侧同时炸编译期。
  *

@@ -73,7 +73,7 @@ D0:F0 的先例），已废弃。
 CI/临时镜像可以用：
 
 ```bash
-python3 Tools/kshell-ci/initramfs_patch_bootcfg.py \
+python3 dev_tools/kshell-ci/initramfs_patch_bootcfg.py \
   initramfs.img /tmp/initramfs.probe.img \
   --set init.leave_with_log=1 \
   --set init.leave_with_log.e1000e_probe=1

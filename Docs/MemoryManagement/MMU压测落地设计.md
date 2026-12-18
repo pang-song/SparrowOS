@@ -153,7 +153,7 @@ slot/canary 调度测试语义——整段换成 MMU 场景。**旧场景由 git
 - **断言账本** `wraith_assert_ledger`（逐条 pass/fail，失败即 `wraith_freeze("assert-fail:I-x")`）承载 F 部分。
 - **探针符号** `g_mmu_*`（iters / mismatch / presence_fail / pf_expected / fpa_alloc / fpa_free /
   huge1g_hits / scratch_va / shootdown_count…）供 `ring-dump.py` / `stackcheck.sh` 读。
-- 停机取证沿用 `Tools/tcg-trace/tcg-trace.sh` + `Tools/wraith/sched-matrix.sh`。
+- 停机取证沿用 `dev_tools/tcg-trace/tcg-trace.sh` + `dev_tools/wraith/sched-matrix.sh`。
 
 **与调度器落地设计的关系（已定调）**：不再谈 git 恢复。`调度器待测清单.md` + `调度器压测落地设计.md`
 两份文档已把调度器测试的**设计上下文**留住 ⇒ 将来调度器场景**按文档现场重建**，比在旧实现上叠加更划算
@@ -230,7 +230,7 @@ slot/canary 调度测试语义——整段换成 MMU 场景。**旧场景由 git
 
 ## 11.6 KVM 档（2026-09-18）
 
-- **可跑**。**KVM 单开工具** `Tools/kvm-run/kvm-run.sh`（不并进 `tcg-trace.sh`）：
+- **可跑**。**KVM 单开工具** `dev_tools/kvm-run/kvm-run.sh`（不并进 `tcg-trace.sh`）：
   - 硬编码 `-accel kvm -cpu host,+invtsc`——内核 TSC 门（`tsc.cpp::tsc_regist`）要求
     CPUID.80000007H EDX[8]（invariant TSC）；`-cpu max` 是 TCG 专用、`host` 默认不带 ⇒ 需显式 **`+invtsc`**
     （否则 `PANIC: TSC registration failed`）；CPUID.1 ECX[24]（TSC-deadline）由 host 满足。

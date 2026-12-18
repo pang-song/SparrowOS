@@ -156,7 +156,7 @@ public:
     vaddr_t priv_stack_base = 0;
     uint32_t priv_stack_pages = 0;
     // 线程名：独占堆字符串（char*），构造时注入、析构时无条件释放。
-    // 公开可见：kshell / panic 事后分析（Tools/postmortem）把它当作
+    // 公开可见：kshell / panic 事后分析（dev_tools/postmortem）把它当作
     // 「人机共同理解的锚点」，按 offsetof 直接读，不为此绕私有访问。
     char* name = nullptr;
     u_ctx_t* uctx = nullptr;

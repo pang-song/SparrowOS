@@ -99,4 +99,4 @@ sched_lock`）。本笔**不新增、不换、不移动任何锁**，`Docs/LockD
 
 - `scripts/build_image.sh` 零错误（g++，`build-gcc/`）；
 - TCG 末行 `RESULT=KSHELL` 且 `REASON=MATCH`（`##KSH_READY##`）；
-- `Tools/kshell-ci/run-script.sh` 默认 SCRIPT 前端无 PANIC、`##SCRIPT_DONE##`。
+- `dev_tools/kshell-ci/run-script.sh` 默认 SCRIPT 前端无 PANIC、`##SCRIPT_DONE##`。

@@ -476,7 +476,7 @@ tx_setup() 成功（TCTL.EN=1、环已回读）
   `locate()` 拒绝并在日志里留下 vendor/device id。
 - 共用脚本：`scripts/kshell/e1000e.txt`，随 initramfs 打包。
   实体机由 `/boot.cfg` 的 `kshell.script.path` 指向它；CI 用
-  `Tools/kshell-ci/run-script.sh --nic e1000e --script /scripts/e1000e.txt`。
+  `dev_tools/kshell-ci/run-script.sh --nic e1000e --script /scripts/e1000e.txt`。
 - 日志优先：脚本在每段危险操作前先 `kglog` + `log flush`，把原始全局环
   与文本环落盘；脚本前端收尾仍无条件再 `log flush`。`log` / `kglog`
   失败只打印、不计入 `failed`，因此 CI 没有日志卷时也不会判红。

@@ -193,7 +193,7 @@ pcap 是 QEMU netdev 侧的独立证据。3 轮全 PASS 说明
 不进入 AP bringup 竞态）：
 
 ```sh
-SMP=1 Tools/tcg-trace/tcg-trace.sh --tag e1000e_lifecycle
+SMP=1 dev_tools/tcg-trace/tcg-trace.sh --tag e1000e_lifecycle
 # 连跑 3 次均 RESULT=KSHELL + verdict PASS + 3 条 pcap 帧
 ```
 
@@ -208,14 +208,14 @@ SMP=1 Tools/tcg-trace/tcg-trace.sh --tag e1000e_lifecycle
 1. `make kernel_resources`（g++，产物落源码根）；
 2. 后补 `/boot.cfg`（只改副本）：
    ```sh
-   python3 Tools/kshell-ci/initramfs_patch_bootcfg.py \
+   python3 dev_tools/kshell-ci/initramfs_patch_bootcfg.py \
        initramfs.img initramfs.e1000e.img \
        --set init.leave_with_log.e1000e_tx_hello=1 \
        --set init.leave_with_log.e1000e_probe=0
    ```
 3. 临时把 TCG 脚本的 `virtio-net-pci` 换成 `e1000e`，并挂
    `-object filter-dump,id=fd0,netdev=net0,file=/tmp/e1000e_tx.pcap`；
-4. `SMP=1 Tools/tcg-trace/tcg-trace.sh --tag e1000e_lifecycle`
+4. `SMP=1 dev_tools/tcg-trace/tcg-trace.sh --tag e1000e_lifecycle`
    （`SMP=1` 规避 §5.1 的 AP 启动噪声；`SMP=6` 也能跑，但 e1000e 结论
    要连同“panic 在 verdict 之后”一起判读）；
 5. 串口看 3 条 `cycle N: done ... BALANCED` + `verdict PASS`；

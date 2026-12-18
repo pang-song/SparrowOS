@@ -2,7 +2,7 @@
 #
 # 依据：Docs/SparrowOS_user_call/mmap_mt_smp_tlb_shootdown_test_draft.md
 #       §2/§4（v3）。本脚本**不纳入默认回归**（过贵），由显式 wrapper
-#       Tools/kshell-ci/run-mmap-mt.sh 驱动；8 核 KVM（固定 -cpu host,+invtsc）。
+#       dev_tools/kshell-ci/run-mmap-mt.sh 驱动；8 核 KVM（固定 -cpu host,+invtsc）。
 #
 # 被测程序（userland/0.1/apps/）：
 #   · /tests/mmap_mt              —— 主程序（6 worker pin 核 0..5 + 主线程

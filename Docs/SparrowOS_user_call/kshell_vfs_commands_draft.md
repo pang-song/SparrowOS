@@ -322,7 +322,7 @@ Tab 补全与命令树由 `command_register_table` 自动覆盖，无需改补�
 ### 10.1 构建/常规回归（每跳必跑）
 
 - `scripts/build_image.sh` 零错误零新告警；
-- `Tools/fpu-vector-check/check.sh build-gcc/kernel.elf` 0 命中；
+- `dev_tools/fpu-vector-check/check.sh build-gcc/kernel.elf` 0 命中；
 - `scripts/run/tcg-trace.sh --timeout 120` → `RESULT=BOOT_OK REASON=MATCH`；
 - `scripts/run/run-ci.sh --accel tcg tests/tmpfs/0.2.0/basic.tmt` 等既有 VFS .tmt 全 PASS；
 - `src/tests` 若改动触及纯逻辑（本稿预计无新增宿主单测；若抽出路径边界辅助纯逻辑则补宿主用例）。

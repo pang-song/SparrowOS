@@ -91,7 +91,7 @@ uint32_t init_time_x2apic_id();
  * 原始 TSC 读数（不锚定、不换算）。可在任何时刻调用。
  * 定序：`lfence; rdtsc` + memory clobber —— 裸 rdtsc 会被编译器或 CPU 挪到
  * 被测的 MMIO 读之前，测量时间戳就成了假的（范式见
- * Tools/dram-probe/dram_probe.c:81/89）。开销是每条 lfence，可忽略。
+ * dev_tools/dram-probe/dram_probe.c:81/89）。开销是每条 lfence，可忽略。
  */
 uint64_t init_tsc_now();
 

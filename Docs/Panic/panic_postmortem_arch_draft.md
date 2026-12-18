@@ -305,11 +305,11 @@ gdb 会按寄存器结构解析并报错）。布局用 `static_assert` 双向�
 
 | 步骤 | 工具 | 产出 |
 |---|---|---|
-| 1. 体检 | `Tools/vmcore-inspect/` | 是否完整/自洽、note 全字段、4 段是否 in_dump |
-| 2. 虚拟视角 | `Tools/tcg-trace/vmcore-mkcore.py` | `.core`（`kspace_up_half` 走页表） |
+| 1. 体检 | `dev_tools/vmcore-inspect/` | 是否完整/自洽、note 全字段、4 段是否 in_dump |
+| 2. 虚拟视角 | `dev_tools/tcg-trace/vmcore-mkcore.py` | `.core`（`kspace_up_half` 走页表） |
 | 3. 符号回忆 | `gdb kernel.elf <core>` | 全局量、槽位、栈 |
 | 4. PT 解码 | （本轮临时工具，见 §8） | 每核指令流 |
-| 5. 栈回溯 | 返回地址集合扫描 / 以后做 `Tools/panic-unwind/` | 调用链 |
+| 5. 栈回溯 | 返回地址集合扫描 / 以后做 `dev_tools/panic-unwind/` | 调用链 |
 
 **镜像必须对得上**：note v2 的 `kernel_id` 直接给出 `build_id` 与四段源字节 FNV-1a，
 离线工具不依赖符号即可认领 kernel.elf（v1 老 dump 没有该字段，只能退化为
@@ -426,4 +426,4 @@ pid 3 的 shootdown：5 个目标赶不上 → 500 ms 全局 deadline → panic
 | 执行官 | `src/panic/main.cpp`（stage1/stage2）、`panic.ld`、`entry.asm` |
 | 转储执行体 | `src/debug/fullmemdump.cpp` |
 | 页框账本 / MMU / 堆 / 栈 | `src/panic/panic_pmem.cpp`、`panic_mmu.cpp`、`panic_heap.cpp`、`panic_stack.cpp` |
-| 离线工具 | `Tools/vmcore-inspect/`、`Tools/tcg-trace/vmcore-mkcore.py` |
+| 离线工具 | `dev_tools/vmcore-inspect/`、`dev_tools/tcg-trace/vmcore-mkcore.py` |
