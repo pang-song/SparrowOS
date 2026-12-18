@@ -73,5 +73,6 @@ uint32_t process_registry_count();
 uint32_t process_registry_snapshot(proc_reg_snapshot_t* out, uint32_t cap);
 
 /* 按主线程 tid 查 PCB。返回的指针仅在「调用方与 reaper 串行」时可直接
- * 引用（kshell 单线程收尸）；锁内只做查找，锁外不得长期持有。 */
+ * 引用（kshell 单线程收尸；kshell kill 也在该线程同步执行、只在本命令
+ * 生命周期内使用，不与 wait/release 并发）；锁内只做查找，锁外不得长期持有。 */
 process* process_registry_find(uint64_t pid);

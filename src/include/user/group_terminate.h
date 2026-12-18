@@ -20,9 +20,10 @@ struct termination_record_t;
 /* 「组终止」内部伪信号号（Linux 未占用 65）；兄弟线程 per-thread 码 = 128+65。 */
 constexpr uint64_t TERMINATE_CODE = 65;
 
-/* L1 发送：置 pending；target 阻塞在 hres 睡眠上时顺手摘 deadline 节点唤醒。
- * 写者在 target->task_lock 内置位；唤醒在锁外做（timer_cancel_sync 会跨核
- * IPI 等待，不得持 task_lock）。
+/* L1 发送：置 pending；target 阻塞在 hres 睡眠 / futex 上时主动唤醒；
+ * target 正 running 时另发定向 resched IPI（同 request_kill 口径）。
+ * 写者在 target->task_lock 内置位；唤醒与 IPI 都在锁外做（timer_cancel_sync
+ * 会跨核 IPI 等待，不得持 task_lock）。
  * 调用前提：IF=1 且运行在任务 priv_stack（priv shadow / kthread 上下文）。
  * 禁止在 int-227 直通栈（每核 TSS.rsp0）上调用。 */
 bool send_pending(task* target, uint8_t kind, uint64_t status);

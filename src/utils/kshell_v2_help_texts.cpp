@@ -119,6 +119,21 @@ const kshell_v2_help_t g_help_texts[] = {
       "  · 文件不存在打印 WARNING；空文件不打印头（与 wait/uexec dump 纪律一致）；\n"
       "  · wait 收尸后文件仍保留在 tmpfs 根，可随时再读历史。只读 SAFE。" },
 
+    { "kill",
+      "kill <tid>\n"
+      "  示例: kill 42",
+      "kshell 的强制停止权（D6，异步只发请求）：要求 tid 在进程登记树中且带\n"
+      "  PROC_FLAG_KSH_SPAWNED，否则打印 TID_NOT_FOUND / EPERM 并返回失败。\n"
+      "  · 在 PCB 上置进程级 kill_pending（threads_lock 保护），遍历线程组调用\n"
+      "    send_pending(kind=killed)：置 SIGNAL_TERMINATE、唤醒 hres/futex 阻塞者、\n"
+      "    对 running 线程发定向 resched IPI；\n"
+      "  · 绝不远程 set_zombie / 拆 AS/VM / 释放栈 / 删除 PCB；victim 在安全点\n"
+      "    （调度选主 / 阻塞唤醒）走组终止路径自裁，资源仍由 wait 收尸回收；\n"
+      "  · 成功打印 `KILL tid=.. pending` 立返回（不带 max_us、不收尸、不 unlink\n"
+      "    /stdout.<tid>.txt 或 /stderr.<tid>.txt）；\n"
+      "  · 不可取消的阻塞（kmutex/IO）不强行拆栈，等其自然醒来/返回，wait 超时\n"
+      "    如实报 WAIT timeout。WARNING。" },
+
     // ── 内存操作（mem_kshell_commands.cpp）──
     { "palloc",
       "palloc <size_bytes> [align_log2]\n"

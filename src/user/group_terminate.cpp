@@ -2,8 +2,9 @@
  * user/group_terminate.cpp — 组终止共享核心（exit_group / fault 同源）
  *
  * 见 Docs/SparrowOS_user_call/user_terminate_signal_draft.md §3.2 / §7：
- *   · send_pending：L1 置位；target 阻塞在高精度睡眠上时把它从每核 deadline
- *     队列摘掉并唤醒（只这一条可打断等待，futex 尚未实现，不做）；
+ *   · send_pending：L1 置位；target 阻塞在高精度睡眠 / futex 等待上时主动
+ *     唤醒；target 正 running 时另发定向 resched IPI，让它在最近安全点
+ *     （sched 选主）看到 pending 自裁；
  *   · do_group_terminate：权威锁进程码 → 快照线程 → 兄弟发 pending → 自己退；
  *   · group_terminate_main：priv_stack 影子落地业务体（fault 发起者 / 被连坐兄弟）；
  *   · user_prepare_group_terminate_redirect：配 priv_ctx 落到 shadow entry。
@@ -132,6 +133,7 @@ bool send_pending(task* target, uint8_t kind, uint64_t status)
 
     bool sleep_hit = false;
     bool futex_hit = false;
+    int ipi_cpu = -1;
     {
         spinlock_interrupt_about_guard g(target->task_lock);
         const task_state_t st = target->get_state();
@@ -153,6 +155,18 @@ bool send_pending(task* target, uint8_t kind, uint64_t status)
         futex_hit = (st == task_state_t::blocked) &&
                     target->futex_home != nullptr &&
                     target->futex_claim == FUTEX_CLAIM_QUEUED;
+
+        /* running 线程：与 request_kill 同口径补一发定向 resched IPI。
+         * 目标正占着另一颗核的用户态，若只置 pending 就要等它的下个 20 ms
+         * 定时心跳才会经过 sched 选主；IPI 让它在最近调度点就被选中并因
+         * SIGNAL_TERMINATE 落到 priv shadow 自裁。同核不投（调用者正占本核，
+         * target 不可能同时在本核 running）；blocked/ready 不投（唤醒路径自己
+         * 会入队并踢核，选主时同样会检查 pending）。 */
+        if (st == task_state_t::running) {
+            const int owner = sched_owner_cpu(target);
+            if (owner >= 0 && owner != (int)fast_get_processor_id())
+                ipi_cpu = owner;
+        }
     }
 
     if (futex_hit) {
@@ -160,6 +174,8 @@ bool send_pending(task* target, uint8_t kind, uint64_t status)
     } else if (sleep_hit) {
         wake_hres_sleeper(target);
     }
+    /* 锁外发 IPI：只写 ICR、不等待，没必要在 task_lock 临界区里做 MMIO。 */
+    if (ipi_cpu >= 0) send_resched_ipi((uint32_t)ipi_cpu);
     return true;
 }
 
@@ -220,6 +236,26 @@ void user_prepare_group_terminate_redirect(task* t)
     user_thread_exit(t, p, status);
 }
 
+/* 收到 SIGNAL_TERMINATE 的线程落地前先权威锁定进程终止码（只锁先手）：
+ *   · exit_group / fault 发起者已在 do_group_terminate 里钉死码，兄弟这里
+ *     只看到 termination_locked==true，不覆盖；
+ *   · kshell `kill <tid>` 没有发起者线程，首个到达安全点的 victim 线程在这里
+ *     把 kind 钉成 pending_kind（killed）——否则最后一个线程走 do_thread_exit
+ *     会把整组误记成 exited。 */
+static void lock_termination_from_pending(task* t, process* p)
+{
+    const uint8_t kind = (t->pending_kind != 0)
+                             ? t->pending_kind
+                             : (uint8_t)termination_kind_t::killed;
+    spinlock_interrupt_about_guard g(p->threads_lock);
+    if (!p->termination_locked) {
+        p->termination_locked = true;
+        p->exit_status = t->pending_status;
+        p->termination = termination_record_t{};
+        p->termination.kind = kind;
+    }
+}
+
 [[noreturn]] void group_terminate_main(task* t)
 {
     if (t == nullptr || t->uctx == nullptr || t->uctx->proc == nullptr) {
@@ -227,10 +263,12 @@ void user_prepare_group_terminate_redirect(task* t)
     }
     process* p = t->uctx->proc;
 
-    /* 被连坐的兄弟：已收到 pending，直接自裁（不再广播）。 */
+    /* 被连坐的兄弟 / 被 kshell kill 的 victim：已收到 pending，直接自裁
+     * （不再广播）。 */
     if ((t->pending_signals & SIGNAL_TERMINATE) != 0) {
         const uint64_t st = t->pending_status;
         t->pending_signals &= ~SIGNAL_TERMINATE;
+        lock_termination_from_pending(t, p);
         user_thread_exit(t, p, st);
     }
 
@@ -263,5 +301,6 @@ void user_deliver_pending(task* t)
     if (p == nullptr) return;
     const uint64_t st = t->pending_status;
     t->pending_signals &= ~SIGNAL_TERMINATE;
+    lock_termination_from_pending(t, p);
     user_thread_exit(t, p, st);
 }

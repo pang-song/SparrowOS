@@ -498,7 +498,15 @@ void per_processor_scheduler::sched()
         // 不在提交区自裁（会递归换栈），改为落地到 priv_stack 的
         // group_terminate_main；set_running 后 to_run_user 由 choose=priv 自动变 false，
         // area->frame 取 priv_ctx（就是这里配好的重定向帧）。
+        //
+        // 安全点门：只有 choose==u_ctx（用户态现场 / 用户帧阻塞唤醒 / 尚未运行的
+        // 新任务）才允许在这里转 shadow 自裁。若任务被抢占时正在内核 shadow
+        // syscall（choose==priv，可能持 i_rwsem / kmutex / fd_lock / vm.lock），
+        // 必须先恢复原内核路径把锁正常释放，等它返回 user_syscall_shadow_main
+        // 的安全点由 user_deliver_pending 自裁——绝不在持锁中途把栈抽走，
+        // 否则别的岛会永久自旋（草案 §7.1 锁纠缠边界）。
         if (to_run->task_class == task::task_class_t::user &&
+            to_run->choose == task::ctx_choose::u_ctx &&
             (to_run->pending_signals & SIGNAL_TERMINATE) != 0) {
             user_prepare_group_terminate_redirect(to_run);
         }

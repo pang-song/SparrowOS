@@ -3026,6 +3026,11 @@ inline bool shadow_nr_handled(uint64_t nr) { return shadow_find(nr) != nullptr; 
     }
 
     uf->rax = (uint64_t)ret;
+    /* syscall 返回用户前安全点：handler 已返回、其内部锁守卫全部释放。
+     * 若 victim 在 shadow 内核路径中被抢占期间收到 SIGNAL_TERMINATE，sched
+     * 选主不会在 choose=priv 时抽走内核栈（per_processor_scheduler 安全点门），
+     * 这里补上交付：pending 时走组终止自裁，否则立即返回。 */
+    user_deliver_pending(t);
     // [核弹雨修复] 进入 u_ctx 切栈前必须 IF=0：idt_style_load 会把 RSP 指向
     // u_ctx_t 槽，IF=1 时到来的 IRQ/IPI 会踩坏相邻 uctx/proc/as。iret 恢复 IF。
     asm volatile("cli" ::: "memory");

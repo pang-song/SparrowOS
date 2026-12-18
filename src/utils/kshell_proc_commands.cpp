@@ -18,6 +18,10 @@
 //       中序遍历进程登记树，只列 PROC_FLAG_KSH_SPAWNED 的岛。
 //   · logs <tid> — SAFE
 //       按 tid 读 /stdout.<tid>.txt / /stderr.<tid>.txt 并 dump（运行中可读）。
+//   · kill <tid> — WARNING
+//       只对登记树中带 PROC_FLAG_KSH_SPAWNED 的岛；置 PCB kill_pending +
+//       逐线程 send_pending(kind=killed)（阻塞唤醒 + running IPI），异步打印
+//       `KILL tid=.. pending` 即返回，不远程拆资源、不收尸、不删日志。
 //
 // 并发口径：命令都在 kshell_engine 单线程跑；登记树快照在
 // process_registry_lock 内只拷贝字段，出锁后再打印/释放。证据 helper 与
@@ -50,6 +54,7 @@
 #include "user/cpu_mask.h"                     // mask_valid / pick_uexec_cpu
 #include "user/proc_report.h"                  // 证据打印 / stdio dump
 #include "user/uexec_args.h"                   // parse_hex_mask / token_equals
+#include "user/group_terminate.h"              // send_pending / TERMINATE_CODE
 
 #include "vfs/kshell_view.h"                   // kshell_view acquire / stdio ready
 #include "vfs/view.h"                          // vfs_view_t / vfs_view_put
@@ -58,6 +63,7 @@
 
 namespace {
 
+constexpr uint16_t PROC_EPERM      = 1;
 constexpr uint16_t PROC_ESRCH      = 3;
 constexpr uint16_t PROC_EIO        = 5;
 constexpr uint16_t PROC_ENOENT     = 2;
@@ -78,6 +84,7 @@ constexpr uint8_t REAP   = 9;
 constexpr uint8_t WAIT   = 10;
 constexpr uint8_t LIST   = 11;
 constexpr uint8_t LOGS   = 12;
+constexpr uint8_t KILL   = 13;
 }  // namespace proc_ev
 
 KURD_t proc_mk(uint16_t result, uint16_t reason, uint8_t ev, uint8_t level)
@@ -563,6 +570,71 @@ KURD_t cmd_logs(const line_t* line, exec_log_slice& out)
     return proc_ok(proc_ev::LOGS);
 }
 
+/* ── kill <tid> ────────────────────────────────────────────────── */
+KURD_t cmd_kill(const line_t* line, exec_log_slice& out)
+{
+    const char* usage = "usage: kill <tid>\n";
+    if (line == nullptr || line->token_count != 2) {
+        out.print(klog::level::ERROR, "%s", usage);
+        return proc_fail(PROC_EINVAL, proc_ev::KILL);
+    }
+    uint64_t tid = 0;
+    if (!token_to_uint64(line->tokens[1], &tid)) {
+        out.print(klog::level::ERROR, "%s", usage);
+        return proc_fail(PROC_EINVAL, proc_ev::KILL);
+    }
+
+    /* 登记树按主线程 tid 查 PCB。process_registry_find 只在锁内查找并返回
+     * 指针；指针的稳定性靠「PCB 只由 kshell 串行收尸」——本命令与 wait /
+     * run 都在 kshell_engine 单线程执行，run 失败回滚与 wait 的
+     * process_release_resources 不会与 kill 并发，故本命令期间 p 不会释放。
+     * 权限判据（D6）：必须带 PROC_FLAG_KSH_SPAWNED，非天子门生一律拒绝。 */
+    process* p = process_registry_find(tid);
+    if (p == nullptr) {
+        out.print(klog::level::ERROR,
+                  "[kill] TID_NOT_FOUND tid=%llu\n",
+                  static_cast<unsigned long long>(tid));
+        return proc_fail(PROC_ESRCH, proc_ev::KILL);
+    }
+    if ((p->proc_flags & PROC_FLAG_KSH_SPAWNED) == 0) {
+        out.print(klog::level::ERROR,
+                  "[kill] EPERM tid=%llu (not kshell-spawned)\n",
+                  static_cast<unsigned long long>(tid));
+        return proc_fail(PROC_EPERM, proc_ev::KILL);
+    }
+
+    /* 1) PCB 进程级 kill_pending 置位（threads_lock 保护，草案 §7.1），
+     *    2) 同一锁内快照线程链表（threads_lock 是叶锁，出锁后才逐个
+     *       send_pending，不嵌套 task_lock）。链表节点直到 wait 收尸前
+     *       一直挂在 p->threads 上，且本命令与收尸串行，快照指针有效。 */
+    task* snap[64];
+    uint32_t n = 0;
+    {
+        spinlock_interrupt_about_guard g(p->threads_lock);
+        p->kill_pending = true;
+        for (task* x = p->threads; x != nullptr; x = x->next_thread) {
+            if (n >= 64) break;
+            snap[n++] = x;
+        }
+    }
+
+    /* 3) 只发请求不远程行刑：send_pending 置 SIGNAL_TERMINATE（kind=killed）
+     *    + 唤醒 hres/futex 阻塞者 + 对 running 线程发定向 resched IPI；
+     *    victim 在安全点（sched 选主 / 阻塞唤醒 / shadow syscall 返回）落到
+     *    group_terminate_main 自裁，资源回收仍归 wait。
+     *    边界：只主动唤醒 hres/futex；对不可取消阻塞（kmutex/IO/其它等待）
+     *    不强行拆栈，等它自然醒来/返回后再在安全点交付，wait 如实超时。 */
+    const uint8_t kind = static_cast<uint8_t>(termination_kind_t::killed);
+    const uint64_t status = 128ull + TERMINATE_CODE;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (snap[i] != nullptr) (void)send_pending(snap[i], kind, status);
+    }
+
+    out.print(klog::level::NOTICE, "KILL tid=%llu pending\n",
+              static_cast<unsigned long long>(tid));
+    return proc_ok(proc_ev::KILL);
+}
+
 /* ── 注册 ──────────────────────────────────────────────────────── */
 namespace {
 
@@ -575,6 +647,8 @@ const kshell_v2_cmd_t g_proc_v2_command_table[] = {
      cmd_procs, command_risk_level_t::SAFE, false},
     {"logs", "Dump island stdout/stderr by tid: logs <tid>",
      cmd_logs, command_risk_level_t::SAFE, false},
+    {"kill", "Request async stop for kshell-spawned island: kill <tid>",
+     cmd_kill, command_risk_level_t::WARNING, false},
 };
 
 constexpr size_t PROC_V2_CMD_COUNT =

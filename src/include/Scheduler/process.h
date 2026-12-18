@@ -84,6 +84,10 @@ struct process : process_reg_links {
     task*    threads       = nullptr; // 链表头（含 leader）
     uint32_t thread_count  = 0;       // 原子读 / 原子递减；0 ⇒ process zombie
     bool     zombie        = false;   // 最后一个线程退出时置位（threads_lock 保护）
+    // D6 进程级 kill pending（草案 §7.1）：kshell `kill <tid>` 在 threads_lock 内
+    // 置位，仅表示「停止请求已登记」；不替代 task 级 SIGNAL_TERMINATE 位图，
+    // 也不远程改任务状态。只写一次，进程回收即随 PCB 消失。
+    bool     kill_pending  = false;   // threads_lock 保护
     // 进程终止码已被「权威终止者」（exit_group 发起者 / fault 处理器）钉死。
     // 最后一个线程退出时只置 zombie，不再覆盖 exit_status / termination。
     // threads_lock 保护。见 Docs/SparrowOS_user_call/user_terminate_signal_draft.md §7.2。
