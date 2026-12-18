@@ -361,7 +361,7 @@ void kshell_v2::register_builtin_commands()
     extern void register_vfs_kshell_v2_commands();
     // 会话环境变量 CRUD（src/kshell_v2/kshell_env_commands.cpp）
     extern void register_env_kshell_v2_commands();
-    // 群岛进程容器命令 run/wait/procs/logs（src/utils/kshell_proc_commands.cpp）
+    // 群岛进程容器命令 run/wait/procs/logs（src/user/kshell_proc_commands.cpp）
     extern void register_proc_kshell_v2_commands();
     // VFS 日常命令 pwd/cd（src/vfs/kshell_fs_commands.cpp，跳 A；跳 B 同表扩展）
     extern void register_fs_kshell_v2_commands();

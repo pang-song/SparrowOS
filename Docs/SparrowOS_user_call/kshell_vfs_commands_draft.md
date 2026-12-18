@@ -18,7 +18,7 @@
 > - `Docs/SparrowOS_user_call/kshell_archipelago_multiproc_draft.md`（§5 末尾已登记「群岛完成后再做 VFS 经典命令」；本稿是那一跳的细化）
 > - `Docs/vfs/vfs_0.2.0.1_vfs_usercall.md` / `Docs/vfs/vfs_0.2.0.2_usercall_draft.md`（D-1 cwd、open/namei 契约）
 > - `src/include/vfs/cwd.h`、`src/include/vfs/open.h`、`src/include/vfs/namespace.h`、`src/include/vfs/readdir.h`
-> - `src/include/shell/kshell_env.h`（会话环境表的先例）、`src/utils/kshell_proc_commands.cpp`（run/wait/procs/logs）
+> - `src/include/shell/kshell_env.h`（会话环境表的先例）、`src/user/kshell_proc_commands.cpp`（run/wait/procs/logs）
 > - `src/include/user/process_create.h`（`user_process_creating_package`）
 > - `Docs/ModuleErrorTree.md`（KURD 拓扑由设计方编排）
 
@@ -40,7 +40,7 @@
 | 但新进程创建时 cwd 硬编码为 view 根 `/` | `src/user/process_create.cpp:182` |
 | kshell 已有会话级隐藏状态先例：会话环境表（单线程无锁、静态表、spawn 快照） | `src/include/shell/kshell_env.h` |
 | 所有岛共享同一个 kshell `view`/tmpfs 命名空间 | `kshell_archipelago_multiproc_draft.md` §0 |
-| `run` 目前只接受 `/...` 绝对路径，且 ≤255 字节（受初始栈单串 ≤256 B 含 NUL 约束） | `src/utils/kshell_proc_commands.cpp:169` |
+| `run` 目前只接受 `/...` 绝对路径，且 ≤255 字节（受初始栈单串 ≤256 B 含 NUL 约束） | `src/user/kshell_proc_commands.cpp:169` |
 | VFS 语义层已有全部所需接口（open/mkdir/rmdir/unlink/getdents/stat/readlink/chdir） | `src/include/vfs/open.h`、`cwd.h`、`readdir.h`、`namespace.h` |
 | kshell tokenizer 只按空格/Tab 切分，**无引号/转义** | `src/kshell_v2/kshell_v2.cpp:461` |
 | 现有 VFS kshell 入口只有测试夹具 `tmpfs_test`，不是日常用户命令 | `src/vfs/test/tmpfs_test.cpp:1608` |
@@ -288,7 +288,7 @@ Tab 补全与命令树由 `command_register_table` 自动覆盖，无需改补�
 | `src/utils/CMakeLists.txt` | 加入 `kshell_cwd.cpp` | A |
 | `src/include/user/process_create.h` | `user_process_creating_package` 追加 `const path_t* cwd = nullptr` | A |
 | `src/user/process_create.cpp` | 校验并使用 `pkg->cwd` 作为初始 cwd；保留 nullptr → view 根 | A |
-| `src/utils/kshell_proc_commands.cpp` | `run` 路径相对/绝对归一化、canon 校验 ≤255、cwd 快照传入 pkg、marker 使用 canon | A |
+| `src/user/kshell_proc_commands.cpp` | `run` 路径相对/绝对归一化、canon 校验 ≤255、cwd 快照传入 pkg、marker 使用 canon | A |
 | `src/kshell_v2/kshell_v2.cpp` | 初始化 `kshell_cwd::session_init()`；注册 `register_fs_kshell_v2_commands()` | A/B |
 | `src/vfs/kshell_fs_commands.cpp` | 新增 8 个命令实现 + 注册入口 | B |
 | `src/kshell_v2/kshell_v2_help_texts.cpp` | 8 条帮助文本 | B |

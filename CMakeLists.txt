@@ -182,7 +182,7 @@ add_executable(kernel.elf
     src/kshell_v2/kshell_env_commands.cpp
     src/vfs/kshell_cwd.cpp
     src/vfs/kshell_fs_commands.cpp
-    src/utils/kshell_proc_commands.cpp
+    src/user/kshell_proc_commands.cpp
     src/kshell_v2/kshell_v2_help_texts.cpp
     src/kshell_v2/kshell_v2_ci.cpp
     src/kshell_v2/kshell_v2_frontends.cpp
