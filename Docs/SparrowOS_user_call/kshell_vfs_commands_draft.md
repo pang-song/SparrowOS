@@ -305,7 +305,7 @@ Tab 补全与命令树由 `command_register_table` 自动覆盖，无需改补�
 2. `kshell_cwd` 模块 + 初始化；实现 `pwd`/`cd`（命令可先只注册这两个）。
 3. `pkg.cwd` 接口 + `create_process_objects` 初始 cwd 逻辑。
 4. `run` 归一化 + cwd 快照 + canon 输出。
-5. 验证：编译零错误、FPU 扫描 0 命中、`tcg-trace.sh` BOOT_OK、`tests/tmpfs/0.2.0/{basic,cwd,path,namespace}.tmt` 全 PASS；TCG 手工冒烟（见 §10）。
+5. 验证：编译零错误、FPU 扫描 0 命中、`tcg-trace.sh` BOOT_OK、`scripts/kshell/tmpfs/0.2.0/{basic,cwd,path,namespace}.tmt` 全 PASS；TCG 手工冒烟（见 §10）。
 
 ### 跳 B：日常 VFS 命令 + 帮助
 
@@ -324,8 +324,8 @@ Tab 补全与命令树由 `command_register_table` 自动覆盖，无需改补�
 - `scripts/build_image.sh` 零错误零新告警；
 - `dev_tools/fpu-vector-check/check.sh build-gcc/kernel.elf` 0 命中；
 - `scripts/run/tcg-trace.sh --timeout 120` → `RESULT=BOOT_OK REASON=MATCH`；
-- `scripts/run/run-ci.sh --accel tcg tests/tmpfs/0.2.0/basic.tmt` 等既有 VFS .tmt 全 PASS；
-- `src/tests` 若改动触及纯逻辑（本稿预计无新增宿主单测；若抽出路径边界辅助纯逻辑则补宿主用例）。
+- `scripts/run/run-ci.sh --accel tcg scripts/kshell/tmpfs/0.2.0/basic.tmt` 等既有 VFS .tmt 全 PASS；
+- `tests/host` 若改动触及纯逻辑（本稿预计无新增宿主单测；若抽出路径边界辅助纯逻辑则补宿主用例）。
 
 ### 10.2 TCG 手工/脚本冒烟用例（跳 A）
 

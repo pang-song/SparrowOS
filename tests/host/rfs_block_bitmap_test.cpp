@@ -11,13 +11,13 @@
  * 编译（在 kernel/ 下）：
  *   g++ -std=c++23 -O1 -g -fsanitize=address,undefined \
  *       -I src/include -I ../ravenfs/include \
- *       src/tests/rfs_block_bitmap_test.cpp src/tests/rfs_host_env.cpp \
+ *       tests/host/rfs_block_bitmap_test.cpp tests/host/rfs_host_env.cpp \
  *       src/init/ravenfs/rfs_alloc_core.cpp src/init/ravenfs/rfs_alloc.cpp \
  *       src/init/ravenfs/rfs_iplane.cpp src/init/ravenfs/rfs_mount.cpp \
  *       src/init/ravenfs/rfs_io.cpp src/init/ravenfs/rfs_extent.cpp \
  *       src/init/ravenfs/rfs_dentry.cpp src/init/ravenfs/rfs_file.cpp \
  *       src/init/ravenfs/rfs_nameplane.cpp src/init/ravenfs/entity.cpp \
- *       src/tests/rfs_lock_host.cpp src/utils/crc32.cpp \
+ *       tests/host/rfs_lock_host.cpp src/utils/crc32.cpp \
  *       -o /tmp/opencode/rfs_block_bitmap_test
  *
  * 运行：

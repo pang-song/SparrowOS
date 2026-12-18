@@ -17,13 +17,13 @@
  *
  * 编译（TSan）：
  *   g++ -std=c++23 -O1 -g -fno-omit-frame-pointer -fsanitize=thread \
- *       -I src/include src/tests/rfs_alloc_core_mt_test.cpp \
- *       src/init/ravenfs/rfs_alloc_core.cpp src/tests/rfs_lock_host.cpp \
+ *       -I src/include tests/host/rfs_alloc_core_mt_test.cpp \
+ *       src/init/ravenfs/rfs_alloc_core.cpp tests/host/rfs_lock_host.cpp \
  *       -pthread -o /tmp/opencode/rfs_alloc_core_mt_tsan
  * 编译（ASan+UBSan）：
  *   g++ -std=c++23 -O2 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
- *       -I src/include src/tests/rfs_alloc_core_mt_test.cpp \
- *       src/init/ravenfs/rfs_alloc_core.cpp src/tests/rfs_lock_host.cpp \
+ *       -I src/include tests/host/rfs_alloc_core_mt_test.cpp \
+ *       src/init/ravenfs/rfs_alloc_core.cpp tests/host/rfs_lock_host.cpp \
  *       -pthread -o /tmp/opencode/rfs_alloc_core_mt_asan
  * 运行：<binary> [seed] [ops_per_thread]
  *

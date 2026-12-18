@@ -189,7 +189,7 @@
 | 0.2.0 M0–M7 全部判绿，tmpfs 完全体 + 全局 dcache 落地 | `vfs_0_2_0_wbs_draft.md` §18（10 套 `.tmt` 全绿、leakcheck 全 0） | 内核 API 面**已经存在且已证**，本版只是接线，不写新语义 |
 | 0.2.0.1 判绿 + 补票 D-1…D-5 落地 | WBS §12/§14；`out_ring` 已删除 | fd 0/1/2 与其余 fd 一视同仁、cwd 已有、输出走 `/stdout.txt` dump |
 | 已接线 8 个 nr：`read(0)/write(1)/close(3)/fstat(5)/lseek(8)/openat(257)/chdir(80)/getcwd(79)` | `src/include/abi/usercall_abi.h:443+` | 全 class 1 SHADOW；`shadow_try` 门 + `shadow_main` 两处 if 链是共享热点 |
-| 每进程 fd 数**暂定无限**（D-j，2026-12-14 落地）：`VFS_FD_LIMIT = 2^31` 只是 int 类型边界，`vfs_fd_alloc` 中序扫最小空位、常规路径无 `-EMFILE` | `src/include/vfs/fd_table.h`、`src/vfs/fd_table.cpp`、`src/tests/vfs_host_test.cpp` §15 | 本版的 fd 相关断言不得再写「256 槽」口径 |
+| 每进程 fd 数**暂定无限**（D-j，2026-12-14 落地）：`VFS_FD_LIMIT = 2^31` 只是 int 类型边界，`vfs_fd_alloc` 中序扫最小空位、常规路径无 `-EMFILE` | `src/include/vfs/fd_table.h`、`src/vfs/fd_table.cpp`、`tests/host/vfs_host_test.cpp` §15 | 本版的 fd 相关断言不得再写「256 槽」口径 |
 | 未接线 16 个（本版目标，见 §3） | `user_syscall_shadow_try` 的门只有 9 个 nr | 每接一批都要同时改门与分派，两处必须同源 |
 | 内核 API 现状：`vfs_mkdir/rmdir/unlink/rename/link/symlink/readlink/getdents/truncate/fallocate/statfs/fsync/fstat` 都在 | `src/include/vfs/{open,namespace,readdir}.h` | 其中 4 类需要**新助手**（§5），其余直接包一层 |
 | 权限/凭据子系统不存在 | R8（WBS §6）：只存 uid/gid，矩阵标「补课前不验」 | 本版口径必须写死 allow-all（D-a） |
@@ -298,7 +298,7 @@ inline constexpr uint64_t SPARROW_NR_NEWFSTATAT = 262;
 
 - 每个 nr 一份 `SPARROW_RAX_*` 编码常量（`sparrow_syscall_enc(SPARROW_SC_SHADOW, nr)`），
   与既有 8 个同形；
-- `src/tests/abi_layout_test.cpp` 补 16 条 `check_u64(SPARROW_RAX_*, enc(SHADOW, nr))`，
+- `tests/host/abi_layout_test.cpp` 补 16 条 `check_u64(SPARROW_RAX_*, enc(SHADOW, nr))`，
   编码错一位就红；
 - `userland/0.0/include/user_runtime.h` 追加 16 个 `UABI_SYS_*` 别名 + 16 个
   `extern "C"` shim 声明；实现落 `userland/0.0/runtime/runtime.cpp`（一律 `syscall6`）。
@@ -349,10 +349,10 @@ VFS 用户态测试）、D-i（排在 0.2.1 之前）、D-j（每进程 fd 数�
 - **内容**：本文档冻结；`usercall_abi.h` 16 个 nr + 16 个 RAX 编码常量；
   `abi_layout_test` 16 条断言；`uabi_versioning_draft.md` §5.2 追加 0.2.0.2 行
   （按 D-d 修正 §5.2 的 class 归属：元数据类由 BLOCK 改 SHADOW，理由写进该行）；`user_runtime.h` 声明。
-- **文件范围**：`src/include/abi/usercall_abi.h`、`src/tests/abi_layout_test.cpp`、
+- **文件范围**：`src/include/abi/usercall_abi.h`、`tests/host/abi_layout_test.cpp`、
   `userland/0.0/include/user_runtime.h`、`Docs/SparrowOS_user_call/uabi_versioning_draft.md`、
   本文档。
-- **验收**：`make -C src/tests run_abi_layout`（既有 ABI 宿主单测）全绿；
+- **验收**：`make -C tests/host run_abi_layout`（既有 ABI 宿主单测）全绿；
   `scripts/build_image.sh` EXIT=0；TCG `RESULT=KSHELL` + `REASON=MATCH`。
 - **不放行**：`shadow_try` 门与 `shadow_main` 本跳不动 → 这 16 个 nr 此刻仍是 `-ENOSYS`。
 
@@ -424,7 +424,7 @@ VFS 用户态测试）、D-i（排在 0.2.1 之前）、D-j（每进程 fd 数�
 
   | 门禁 | 判据 |
   |---|---|
-  | `make -C src/tests run_abi_layout` / `run_vfs_host` / `run_tmpfs_host` | 全绿（含 J4/J5 新增断言） |
+  | `make -C tests/host run_abi_layout` / `run_vfs_host` / `run_tmpfs_host` | 全绿（含 J4/J5 新增断言） |
   | `scripts/build_image.sh` | EXIT=0，零新警告 |
   | `dev_tools/fpu-vector-check/check.sh` | 命中 0 条 |
   | TCG `--stop-on '##KSH_READY##'` | `RESULT=KSHELL` 且 `REASON=MATCH` |
@@ -484,9 +484,9 @@ VFS 用户态测试）、D-i（排在 0.2.1 之前）、D-j（每进程 fd 数�
 
 | # | 门禁 | 判据 | 实测 |
 |---|---|---|---|
-| 1 | `make -C src/tests run_abi_layout` | 全绿（含 J1 的 16 条编码断言） | `pass=178 fail=0`，`##ABI_LAYOUT_PASS##` |
-| 2 | `make -C src/tests run_vfs_host` | 全绿（含 J4 `vfs_stat` / J5 fd 版助手断言） | `pass=301 fail=0`，`##VFS_UNIT_PASS##` |
-| 3 | `make -C src/tests run_tmpfs_host` | 全绿 | `pass=2589 fail=0`，`##TMPFS_UNIT_PASS##` |
+| 1 | `make -C tests/host run_abi_layout` | 全绿（含 J1 的 16 条编码断言） | `pass=178 fail=0`，`##ABI_LAYOUT_PASS##` |
+| 2 | `make -C tests/host run_vfs_host` | 全绿（含 J4 `vfs_stat` / J5 fd 版助手断言） | `pass=301 fail=0`，`##VFS_UNIT_PASS##` |
+| 3 | `make -C tests/host run_tmpfs_host` | 全绿 | `pass=2589 fail=0`，`##TMPFS_UNIT_PASS##` |
 | 4 | `scripts/build_image.sh` | EXIT=0，零新警告 | `EXIT=0`；唯一 warning 是允许项 `var/boot.cfg 与 configs/boot.cfg.default 不一致（本机覆盖）` |
 | 5 | `dev_tools/fpu-vector-check/check.sh` | 命中 0 条 | `命中 0 条`，EXIT=0 |
 | 6 | `dev_tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'` | `RESULT=KSHELL` 且 `REASON=MATCH` | `RESULT=KSHELL REASON=MATCH ELAPSED=5s TRACE=30M` |
@@ -514,7 +514,7 @@ VFS 用户态测试）、D-i（排在 0.2.1 之前）、D-j（每进程 fd 数�
 
 ### 9.3 权限口径抽查结论
 
-- 全量 `grep -i 'EACCES\|errno 13' tests/tmpfs/0.2.0/*.tmt`：**0 命中**。
+- 全量 `grep -i 'EACCES\|errno 13' scripts/kshell/tmpfs/0.2.0/*.tmt`：**0 命中**。
 - `EPERM`（1）只有一处：`namespace.tmt` 的 `expect_err 1 link /ld /ld2（link 目标为目录）`，
   属于**类型语义**（`vfs_link` 对目录 inode 返回 EPERM），不是权限拒绝，符合 D-a。
 - 本版新增用例（`uvfs_ns` S1–S4）全部断言成功/`-ENOENT`/`-EEXIST`/`-ENOTDIR` 一类

@@ -129,7 +129,7 @@
 | SPDB `.tmt` 10 套（basic/data/errors/path/namespace/churn/cwd/getdents/prune/rename） | 全部 `RESULT=PASS failed=0` |
 
 宿主单测说明：`user_mem` / `ummu_ensure_page` 依赖 `AddressSpace`、PHYACC、
-`FreePagesAllocator` 与 `process`，未进 `src/tests` 的宿主链接集，因此本版以
+`FreePagesAllocator` 与 `process`，未进 `tests/host` 的宿主链接集，因此本版以
 TCG 的 `vfs_smoke` / `vfs_ns_smoke` / `ufaultin` 实测覆盖，不另造宿主桩。
 
 ---

@@ -12,7 +12,7 @@
  * 位图自检在 bit=8388351 失败（RC_ERR_BITMAP_SELF）。本测试锁死该回归。
  *
  * 编译（宿主）：
- *   g++ -std=c++23 -I src/include src/tests/nvme_prp_test.cpp \
+ *   g++ -std=c++23 -I src/include tests/host/nvme_prp_test.cpp \
  *       src/init/core_hardwares/nvme_prp.cpp -o /tmp/nvme_prp_test
  *   /tmp/nvme_prp_test
  */

@@ -464,7 +464,7 @@ static void* mk_sibling(unsigned off) { return (void*)(((uintptr_t)off << 2) | 2
 
 ### 5.7 宿主单测判据
 
-新增 `src/tests/xarray_test.cpp`（g++ + ASAN/UBSAN，不需要内核）：
+新增 `tests/host/xarray_test.cpp`（g++ + ASAN/UBSAN，不需要内核）：
 
 1. **边界**：空树、单条、index 0、63、64、`1<<32`、order 0/3/5/6/9/11/12/18。
 2. **多 index 语义**：范围内任意索引 `find` 都返回同一 entry；范围外返回 null。
@@ -517,7 +517,7 @@ struct content_tree {
 
 | 跳 | 内容 | 验证 |
 |---|---|---|
-| **H1.5-a** | 新增 `lib/xarray.h` + `src/tests/xarray_test.cpp`；无内核消费者 | 宿主单测 ASAN/UBSAN + 混沌 1M；`build-gcc` 零错 |
+| **H1.5-a** | 新增 `lib/xarray.h` + `tests/host/xarray_test.cpp`；无内核消费者 | 宿主单测 ASAN/UBSAN + 混沌 1M；`build-gcc` 零错 |
 | **H1.5-b** | 新增 `page_index_t` 适配层，后端仍 RBTree；所有调用点改走适配层 | KVM 27/27；TCG `user_0_0_0..7` |
 | **H1.5-c1** | chunk 改指针所有权（RB 后端）：`pages` 存 `chunk*`，分配点、find/insert、遍历/批量读全部指针化；释放点只补最小 `delete chunk`，不重构顺序 | KVM 27/27；重点 `ummu_kill` / teardown / mmap-munmap |
 | **H1.5-c2** | 释放路径单一化：`retire_chunk()` / `retire_node()` 抽象，统一「物理页回收 → chunk delete → tree clear」顺序，为未来 RCU 留单入口 | KVM 27/27；泄漏/注册表归零检查 |
@@ -547,7 +547,7 @@ H1.5-a..d 已按 §6.3 的拆跳落到本地 master（未 push），e 跳只做�
 
 **验证证据：**
 
-- **宿主单测**：`src/tests/xarray_test.cpp`，g++ + ASAN/UBSAN；seeds `12345` / `1` 的 100 万次混沌全 PASS。
+- **宿主单测**：`tests/host/xarray_test.cpp`，g++ + ASAN/UBSAN；seeds `12345` / `1` 的 100 万次混沌全 PASS。
 - **KVM**：b / c1 / c2 / d 每跳 KVM 27/27。c2 首次跑出现 `user_0_0_4` 失败，定位为 harness 的
   `##SCRIPT_DONE` 截断竞态（非树实现问题），单条重跑 OK。
 - **TCG**：d 跳 `user_0_0_0..7` 短用例 8/8 `RESULT=OK`。
@@ -787,7 +787,7 @@ lazy expansion 的 RCU 友好版本可以这样约束：
 - `Docs/LockDiscipline.md` §3.3/§3.4.1
 - `src/include/ummu/content_tree.h`、`src/include/ummu/chunk.h`
 - `src/include/lib/Ktemplats.h`（RBTree 现状）
-- `src/tests/rbtree_intrusive_test.cpp`（宿主混沌测试范式）
+- `tests/host/rbtree_intrusive_test.cpp`（宿主混沌测试范式）
 
 ### 10.3 外部资料（路径压缩 / RCU）
 

@@ -272,11 +272,11 @@
 但**不引那份 C 源码**，也不再需要 `ravenfs_platform.h`、`container_of` 宏、errno 映射。
 那份 C 轮子继续留作 Linux KO 侧实现（两边的"真值"仍是同一套不变量）。
 
-**验收（这次一并落地）**：`src/tests/rbtree_intrusive_test.cpp`
+**验收（这次一并落地）**：`tests/host/rbtree_intrusive_test.cpp`
 
 ```
 g++ -std=c++23 -O2 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
-    -I src/include src/tests/rbtree_intrusive_test.cpp -o /tmp/opencode/rbtree_intrusive_test
+    -I src/include tests/host/rbtree_intrusive_test.cpp -o /tmp/opencode/rbtree_intrusive_test
 /tmp/opencode/rbtree_intrusive_test [seed]
 ```
 
@@ -360,7 +360,7 @@ protected:
 |---|---|
 | `src/include/init/ravenfs/rfs_alloc_core.h` | `rfs_nodetree`（heap 注入的主树基座）/ `fr_space` / `rfs_extent_tree` / `blk_slice` / `blk_group` / `inode_space` 的接口与不变量 |
 | `src/init/ravenfs/rfs_alloc_core.cpp` | 逐条翻译 god 的 `mgr_slice_t` / `inode_data_plane_t` / router |
-| `src/tests/rfs_alloc_core_test.cpp` | 宿主参考模型对拍 + 随机差分 + 故障注入 |
+| `tests/host/rfs_alloc_core_test.cpp` | 宿主参考模型对拍 + 随机差分 + 故障注入 |
 
 翻译对位表：
 
@@ -420,8 +420,8 @@ kernel = `kmutex`/`krwlock`、宿主 = `std::mutex`/`std::shared_mutex`）。
 
 ```
 g++ -std=c++23 -O2 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
-    -I src/include src/tests/rfs_alloc_core_test.cpp \
-    src/init/ravenfs/rfs_alloc_core.cpp src/tests/rfs_lock_host.cpp \
+    -I src/include tests/host/rfs_alloc_core_test.cpp \
+    src/init/ravenfs/rfs_alloc_core.cpp tests/host/rfs_lock_host.cpp \
     -o /tmp/opencode/rfs_alloc_core_test
 /tmp/opencode/rfs_alloc_core_test [seed]
 ```
@@ -436,7 +436,7 @@ free 重叠拒绝、soft_occupy、test_interval）；4 片路由 **8 万 op**（
 
 ### 4.5 并发与真实碎片镜像靶场（本轮新增）
 
-#### A. SMP / 读写争用（`src/tests/rfs_alloc_core_mt_test.cpp`）
+#### A. SMP / 读写争用（`tests/host/rfs_alloc_core_mt_test.cpp`）
 
 | 项 | 内容 |
 |---|---|
@@ -447,14 +447,14 @@ free 重叠拒绝、soft_occupy、test_interval）；4 片路由 **8 万 op**（
 
 ```
 g++ -std=c++23 -O1 -g -fsanitize=thread -I src/include \
-    src/tests/rfs_alloc_core_mt_test.cpp src/init/ravenfs/rfs_alloc_core.cpp \
-    src/tests/rfs_lock_host.cpp \
+    tests/host/rfs_alloc_core_mt_test.cpp src/init/ravenfs/rfs_alloc_core.cpp \
+    tests/host/rfs_lock_host.cpp \
     -pthread -o /tmp/opencode/rfs_alloc_core_mt_tsan
 /tmp/opencode/rfs_alloc_core_mt_tsan [seed] [ops]
 ```
 另用 `-fsanitize=address,undefined` 同源再跑一遍。
 
-#### B. 真实碎片镜像只读靶场（`src/tests/rfs_alloc_core_image_test.cpp`）
+#### B. 真实碎片镜像只读靶场（`tests/host/rfs_alloc_core_image_test.cpp`）
 
 做法：**只读**打开镜像 → 现有 `rfs::mount` 解析 SB/位图/iplane/fr → 把盘上真值喂给
 `blk_group` / `inode_space` → 逐片、逐 extent、逐 fr、逐 inum 对拍 → 在真实位图上跑
@@ -505,13 +505,13 @@ EOF
 
 ```
 g++ -std=c++23 -O2 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
-    -I src/include src/tests/rfs_alloc_core_image_test.cpp \
+    -I src/include tests/host/rfs_alloc_core_image_test.cpp \
     src/init/ravenfs/rfs_io.cpp src/init/ravenfs/rfs_mount.cpp \
     src/init/ravenfs/rfs_iplane.cpp src/init/ravenfs/rfs_nameplane.cpp \
     src/init/ravenfs/rfs_alloc.cpp src/init/ravenfs/rfs_dentry.cpp \
     src/init/ravenfs/rfs_file.cpp src/init/ravenfs/rfs_extent.cpp \
     src/init/ravenfs/entity.cpp src/init/ravenfs/rfs_alloc_core.cpp \
-    src/tests/rfs_lock_host.cpp \
+    tests/host/rfs_lock_host.cpp \
     src/utils/crc32.cpp -pthread -o /tmp/opencode/rfs_alloc_core_image_test
 /tmp/opencode/rfs_alloc_core_image_test /mnt/huge_data/rfs-frag32.img 50000 4
 ```
@@ -744,7 +744,7 @@ min_slice_bits = 32768          /* 一个位图块 */
 3. 未来的多会话需求（如果真有）必须走进程间锁 / 单写者仲裁，不能靠
    「反正旧窗口分配器没写」这一历史巧合。
 
-> 来源：`src/tests/ravenfs_trimmed_selftest.cpp` w6 case8。旧代码里 case8
+> 来源：`tests/host/ravenfs_trimmed_selftest.cpp` w6 case8。旧代码里 case8
 > 的 stale entity 与后续挂载共存也「没事」，换芯后它析构时把全 1 位图整幅
 > 写回，直接覆盖掉后续会话的释放。测试已改为独立作用域（2026-11-18）。
 
@@ -771,7 +771,7 @@ min_slice_bits = 32768          /* 一个位图块 */
 | `init.elf` | `src/init/ravenfs/rfs_lock_nop.cpp` | no-op + 配平计数 |
 | `panic.elf` | 同一份 `.cpp`（各自编一份 `.o`） | no-op + 配平计数 |
 | `kernel.elf` | `src/fs/rfs_kshell/rfs_lock_kernel.cpp` | **`kmutex` / `krwlock`** |
-| 宿主单测 | `src/tests/rfs_lock_host.cpp` | `std::mutex` / `std::shared_mutex` |
+| 宿主单测 | `tests/host/rfs_lock_host.cpp` | `std::mutex` / `std::shared_mutex` |
 
 **实现 TU 不进 `ravenfs_module`**：kernel.elf 同时链 ravenfs_module 与
 rfs_kshell_module，放进去就是「no-op + kmutex」两份定义。漏了实现 TU 的镜像

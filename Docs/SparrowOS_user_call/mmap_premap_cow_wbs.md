@@ -22,7 +22,7 @@
   `dev_tools/kshell-ci/run-script.sh --mode tcg --script /scripts/<slice>.txt`（必要时 `--mode kvm`），
   不再执行 real_mechain_test 的实机部署/重启。
 - 每个切片必须同时过：
-  1. 受影响宿主单测（`make -C src/tests ...`）；
+  1. 受影响宿主单测（`make -C tests/host ...`）；
   2. `scripts/build_image.sh` / 实机镜像构建 EXIT=0；
   3. TCG/KVM SCRIPT 脚本：`##SCRIPT_DONE## status=OK failed=0`，`uexec` pass 用例退出 0 / 预期 kill 用例 `vec=14(PF)`、无 PANIC；
   4. 既有 `vfs_mmap_smoke.txt` 回归不退化；
@@ -52,7 +52,7 @@
 | 1.1 | `content_host_ops` 增加可选 `chunk_lookup_resident` | `src/include/ummu/host.h`、`src/vfs/inode_host.cpp`、`src/vfs/private_file.cpp` 占位 | — |
 | 1.2 | UMMU 批量 resident 扫描 helper（锁内快照+pin，分批 cursor） | `src/include/ummu/ummu.h`、`src/ummu/ummu.cpp` | 1.1 |
 | 1.3 | `vfs_inode_premap_resident` + `mmap_install` shared 分支调用（bind 后、返回前；裁剪 `i_size`/binding；单页失败跳过不误判 mmap；pin 必消费） | `src/vfs/...`、`src/user/syscall.cpp` | 1.2 |
-| 1.4 | 宿主单测：lookup 仅 resident、pin 配对、scan cursor/上限；用户态用例 MP-01/02；免分配/免读盘验证 | `src/tests/*`、`userland/0.1/apps/*`、`scripts/kshell/*` | 1.3 |
+| 1.4 | 宿主单测：lookup 仅 resident、pin 配对、scan cursor/上限；用户态用例 MP-01/02；免分配/免读盘验证 | `tests/host/*`、`userland/0.1/apps/*`、`scripts/kshell/*` | 1.3 |
 | 1.5 | 门禁：宿主单测 + worktree 镜像构建 + TCG/KVM SCRIPT（新用例 + `vfs_mmap_smoke.txt`；S1 当时另做过一次 LpVice SCRIPT 复验）；本地 commit | commit + test 记录 | 1.4 |
 
 **不混入**：private_file 借用/CoW、incode 反指链、`BORROWED` 路径行为。
@@ -129,6 +129,6 @@
   - `vfs_mmap_premap_smoke.txt` / `vfs_mmap_borrow_smoke.txt`：`status=OK failed=0`；`UMMAP_SHARED_PREMAPPED_OK` / `UMMAP_PRIVATE_BORROW_OK`。
   - `vfs_mmap_cow_smoke.txt`：`status=OK failed=0`；`UMMAP_COW_SMOKE_OK` + `UMMAP_COW_TRUNC_KILL_ARMED`，kill 条目 `fault vec=14(PF) status=142` / `reaped exit=142`。
 - **KVM 复验**：`--mode kvm vfs_mmap_s4_smoke.txt` `status=OK failed=0`，`UMMAP_S4_SMOKE_OK` / `UMMAP_S4_EXIT_ARMED`，exit-cleanup `fpa_pages delta=0`。
-- **PM 独立复验（2026-12-15）**：`make -C src/tests run_s4_closeout_host` → pass=485 fail=0；`dev_tools/kshell-ci/run-script.sh --mode tcg --script /scripts/vfs_mmap_s4_smoke.txt` → `status=OK lines=20 cmds=4 failed=0`。
+- **PM 独立复验（2026-12-15）**：`make -C tests/host run_s4_closeout_host` → pass=485 fail=0；`dev_tools/kshell-ci/run-script.sh --mode tcg --script /scripts/vfs_mmap_s4_smoke.txt` → `status=OK lines=20 cmds=4 failed=0`。
 - **未做**：S5 swap/evict 状态机；LpVice（本项目禁用）；实机/长时冷却。
 - **遗留风险**：多绑定热路径下 alias 并发 remap 与任意直接 `chunk_cow_break` 调用仍属低概率窗口（由延迟退休 + 源 borrow/pin 保护；但未做压力 soak）；swap/reclaim 真正接入前需把 `borrow_count/pin_count` 与 `SWAPPED/WRITE_BACK` 状态机联动评审；`mmap_mt_smoke` 未在本跳重跑（昂贵，非默认回归）。

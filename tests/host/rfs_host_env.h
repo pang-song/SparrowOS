@@ -2,7 +2,7 @@
 /**
  * rfs_host_env.h — 宿主测试专用的一份完整 `rfs_env_t`
  *
- * ⚠ 适用范围：**只给 `src/tests/` 下的宿主单测用**。世界镜像的 env 在
+ * ⚠ 适用范围：**只给 `tests/host/` 下的宿主单测用**。世界镜像的 env 在
  *   `src/fs/rfs_kshell/rfs_platform_kernel.cpp` / `src/init/ravenfs/rfs_platform_init.cpp`
  *   / `src/panic/rfs_platform_panic.cpp`，它们各有自己的页框池与物理窗。
  *

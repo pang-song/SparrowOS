@@ -1601,7 +1601,7 @@ init 的启动日志淹掉。所以后面需要：
 ## 七、纪律
 
 - 每阶段一个 commit；设计方反馈与否决理由写进 message（CONSTITUTION §七）。
-- 数据落盘后由宿主侧读回校验，口径沿用 `src/tests/ravenfs_readback_verify.cpp`。
+- 数据落盘后由宿主侧读回校验，口径沿用 `tests/host/ravenfs_readback_verify.cpp`。
 - 本文档 → `_spec.md` 的条件：**R2 验收通过 + 冷却**（HISTORIAN.md）。
 - 实验代码默认不参与 kernel.elf 构建；若涉及链接布局改动，同一 commit 更新
   `Docs/KERNEL_REFERENCE.md`。

@@ -230,7 +230,7 @@ static_assert(ummu::chunk_meta::kFlagMask  == 0xFFF000ull, "flag bit range drift
 
 ### 3.2 目标 `Ktemplats::XArray<T>` API
 
-将通用 XArray 改成显式键 API，删除 `KeyOf` 模板参数（全仓只有 `page_index.h` 与 `src/tests/xarray_test.cpp` 使用 XArray；一并迁移）：
+将通用 XArray 改成显式键 API，删除 `KeyOf` 模板参数（全仓只有 `page_index.h` 与 `tests/host/xarray_test.cpp` 使用 XArray；一并迁移）：
 
 ```cpp
 template <typename T>
@@ -327,7 +327,7 @@ struct page_index_t {
 
 ### 4.3 `src/include/lib/xarray.h`
 
-按 §3.2 改造通用容器；同步 `src/tests/xarray_test.cpp`。XArray 文件头注释中“KeyOf 约定 / entry 进树后 key 必须保持不变”要改为“显式 key / entry 进树后其 key 不可变”。
+按 §3.2 改造通用容器；同步 `tests/host/xarray_test.cpp`。XArray 文件头注释中“KeyOf 约定 / entry 进树后 key 必须保持不变”要改为“显式 key / entry 进树后其 key 不可变”。
 
 ### 4.4 `src/ummu/ummu.cpp`
 
@@ -416,14 +416,14 @@ struct page_index_t {
 
 所有测试按通用规则迁移，重点：
 
-- `src/tests/xarray_test.cpp`：按 §3.2 改 XArray 模板实例与全部 insert/回调调用；ASAN+UBSAN 命令见 §9。
-- `src/tests/premap_resident_host_test.cpp`：
+- `tests/host/xarray_test.cpp`：按 §3.2 改 XArray 模板实例与全部 insert/回调调用；ASAN+UBSAN 命令见 §9。
+- `tests/host/premap_resident_host_test.cpp`：
   - `insert_chunk()`：不再 `set_in_window_off`；参数 `off` 传给 `pages.insert(off,c)`；`c->set_order(0); c->set_state(st);`
   - `clear_tree()` 回调接收 key 并 `erase(key)`；
   - 直接 `new chunk{}` 的 r/n 构造：`insert(0, r)` / `insert(kPage, n)`；状态赋值改 `set_state(...)`；
   - 新增 `test_chunk_meta_layout()`（见 §7）并在 `main()` 调用。
-- `src/tests/s3a_borrow_host_test.cpp`：构造 `src/owned/alias` 改用 `insert(0, ...)` / `insert(kPage, ...)` / `insert(...)`，状态/order 访问器；遍历 clear 用 key；所有 `->state` 检查改 `->state()==...`。
-- `src/tests/s3b_cow_host_test.cpp`、`src/tests/s4_closeout_host_test.cpp`、`src/tests/tmpfs_host_test.cpp`、`src/tests/inode_private_link_host_test.cpp`：状态/order 读取改访问器；测试代码里对 chunk 手工 `src0->state = UMMU_CHUNK_FAULTING` 之类的赋值改 `set_state(...)`；如涉及遍历/插入/erase 则按 key API 迁移。
+- `tests/host/s3a_borrow_host_test.cpp`：构造 `src/owned/alias` 改用 `insert(0, ...)` / `insert(kPage, ...)` / `insert(...)`，状态/order 访问器；遍历 clear 用 key；所有 `->state` 检查改 `->state()==...`。
+- `tests/host/s3b_cow_host_test.cpp`、`tests/host/s4_closeout_host_test.cpp`、`tests/host/tmpfs_host_test.cpp`、`tests/host/inode_private_link_host_test.cpp`：状态/order 读取改访问器；测试代码里对 chunk 手工 `src0->state = UMMU_CHUNK_FAULTING` 之类的赋值改 `set_state(...)`；如涉及遍历/插入/erase 则按 key API 迁移。
 - 提醒：这些文件里也有 `UMMU_CHUNK_*` 枚举引用；全部替换，不能只编译到的文件改一半。
 
 ### 4.10 可能被遗漏的静态检查
@@ -451,7 +451,7 @@ struct page_index_t {
 | `src/ummu/ummu.cpp`（`host_unmap_collect_locked`、filtered count） | `c.in_window_off()` 算 `c_lo` | 直接用遍历 key |
 | `src/ummu/ummu.cpp`（`ummu_interval_unmap_range`） | 按值 `chunk batch[]` + `c.in_window_off()` | 改为 `{uint64_t off; chunk c;}` 快照结构 |
 | `src/ummu/ummu.cpp`（`ummu_proxy_sweep_holes`） | `proxy_rmap_covers(c.in_window_off())` + erase | 遍历 key + keys 数组 |
-| `src/tests/premap_resident_host_test.cpp` / `s3a_borrow_host_test.cpp` | 测试遍历/erase | 同上按 key |
+| `tests/host/premap_resident_host_test.cpp` / `s3a_borrow_host_test.cpp` | 测试遍历/erase | 同上按 key |
 
 `ummu_host_scan_resident()` 的 `ummu_resident_snap` 已经有 `off` 字段（纯输出值，位于独立快照结构，不是 chunk 自描述），本轮继续使用并把它作为下游 premap 的偏移来源。
 
@@ -499,7 +499,7 @@ struct page_index_t {
 
 ## 7. 必须新增的布局测试
 
-在 `src/tests/premap_resident_host_test.cpp` 增加 `test_chunk_meta_layout()`，由 `main()` 调用，至少覆盖：
+在 `tests/host/premap_resident_host_test.cpp` 增加 `test_chunk_meta_layout()`，由 `main()` 调用，至少覆盖：
 
 1. `sizeof(chunk) == 32` 编译期已由 static_assert 保证；
 2. 新建 `chunk c{}`：`order()==0`、`state()==resident`、`flags()==0`、`raw_meta==0`；
@@ -551,15 +551,15 @@ grep -rn "chunk_flags::kReservedMask\|raw_meta" src --include='*.h' --include='*
 
 ```sh
 # 通用宿主单测（Makefile 目标按当前仓库实际 target）
-make -C src/tests run_vfs_host run_tmpfs_host \
+make -C tests/host run_vfs_host run_tmpfs_host \
   run_premap_resident_host run_s3a_borrow_host \
   run_s3b_cow_host run_s4_closeout_host
-make -C src/tests inode_private_link_host_test
+make -C tests/host inode_private_link_host_test
 
 # xarray 单测需 ASAN+UBSAN（编译命令来自 xarray_test.cpp 文件头）
 g++ -std=c++23 -O2 -g -fno-omit-frame-pointer \
   -fsanitize=address,undefined -I src/include \
-  src/tests/xarray_test.cpp -o /tmp/opencode/xarray_test
+  tests/host/xarray_test.cpp -o /tmp/opencode/xarray_test
 /tmp/opencode/xarray_test
 
 # 内核镜像构建（唯一入口，g++，禁止 build/ clang++）

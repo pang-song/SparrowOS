@@ -112,8 +112,8 @@ jemalloc 怎么做的 → 内核现状是什么 → 采纳/改造/剔除。
 - **per-CPU**：`fast_get_processor_id()`（GS slot）；
   未来 per-CPU cache 可挂 GS 或 per-CPU 数据区（`GS_Slots_index_definitions.h`）。
 - **锁**：`spintrylock_cpp_t` + `spintrylock_{try,spin}_interrupt_about_guard`。
-- **测试**：`src/tests/test_kpoolmemmgr/`（572 行 suite）、
-  `src/tests/kpool_bitmap_test.cpp`，均 `-DTEST_MODE` 宿主编译，
+- **测试**：`tests/host/test_kpoolmemmgr/`（572 行 suite）、
+  `tests/host/kpool_bitmap_test.cpp`，均 `-DTEST_MODE` 宿主编译，
   同一份 TU（`kpoolmemmgr_HCBv2.cpp`）——kemalloc 落地时此基建直接复用。
 
 ### 1.5 调用方盘点（改接口的波及面）
@@ -810,7 +810,7 @@ jemalloc `ehooks`）：
 
 **库内纪律**：库本体不 `#include` 内核私有头，只依赖移植层与 `abi/`
 公共定义；不允许内联汇编 / 特权指令（CI grep 兜），平台差异只经 `os::`。
-这样同一份 TU 能在 `kernel.elf` 与宿主测试（`src/tests/` 的 `-DTEST_MODE`
+这样同一份 TU 能在 `kernel.elf` 与宿主测试（`tests/host/` 的 `-DTEST_MODE`
 基建）里编译运行。**用户态没有真 `cli`**：`irq_save` 在宿主侧为 no-op
 （测试环境约定不发送 kill/信号），信号重入死锁由内核/KVM 覆盖；per-CPU 的
 等价物是线程终生固定的 id（槽位数 = 测试线程数），这样线程被抢占/迁移不会

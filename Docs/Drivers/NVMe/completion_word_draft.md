@@ -396,7 +396,7 @@ wait_one 只负责"睡到至少一片结案"，醒来后必定回到同一套全
 |---|---|
 | 签名 | `virtual kblk::status wait_one(bio&, uint32_t cid) = 0;` |
 | 语义 | 只能是"本次唤醒观测到的该片结果"，且**必须与随后 `try_reap` 一致**，否则出现第二个状态源 |
-| 波及 | `block_device.hpp` 契约、`nvme_gendisk.h/.cpp`、`src/tests/kblk_fake_disk.h`、pump 两个调用点 |
+| 波及 | `block_device.hpp` 契约、`nvme_gendisk.h/.cpp`、`tests/host/kblk_fake_disk.h`、pump 两个调用点 |
 | 收益 | 0（pump 仍必须全量 reap 才能 `release_cmd`、释放驱动槽位） |
 
 真正的例外不是签名，而是**等待本身可能不该发生**：`wait_one` 进入前可以检查

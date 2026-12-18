@@ -20,7 +20,7 @@
  *     · 裸机 / KVM :  tsc_counter(tsc_fs_per_cycle)          （ns 级）
  *     · TCG        :  各端自己的 HPET counter（fs_per_tick 取 GCAP 的 period；
  *                     不可用时给 0 → timer 自动判不可用，绝不拿假数出结论）
- *     · 宿主单测   :  假 counter（注入 tick 序列，见 src/tests/ns_timer_test.cpp）
+ *     · 宿主单测   :  假 counter（注入 tick 序列，见 tests/host/ns_timer_test.cpp）
  *
  * ── 语义（与 "start/stop 后结果消失" 的常见坑划清）──────────────
  *   start()  失败 = 已在计时中，或标定不可用（fs_per_tick = 0 / 分母 = 0）；

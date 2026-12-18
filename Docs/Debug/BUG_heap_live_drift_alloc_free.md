@@ -84,7 +84,7 @@ board off ×2 → on/off ×2 → offline）摘录：
   则是碎片/取整问题。
 
 判据建议：**固定次数后 used 必须精确回到初值**（不是"接近"）。
-这条应当写进宿主单测 `src/tests/test_kpoolmemmgr`。
+这条应当写进宿主单测 `tests/host/test_kpoolmemmgr`。
 
 ---
 

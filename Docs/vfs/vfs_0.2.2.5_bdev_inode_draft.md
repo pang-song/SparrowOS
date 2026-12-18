@@ -22,12 +22,12 @@
 > - `src/include/block_device.hpp`、`src/block/*`、`src/arch/x86_64/core_hardwares/NVMe/nvme_gendisk*.cpp`
 > - `src/include/arch/x86_64/core_hardwares/NVMe/NVMe_surface.h`、`NVMe_init_and_shutdown.cpp`
 > - `src/user/{syscall.cpp,user_mem.cpp,ummu_fault_default.cpp}`
-> - `src/include/abi/usercall_abi.h`、`src/tests/kblk_fake_disk.h`
+> - `src/include/abi/usercall_abi.h`、`tests/host/kblk_fake_disk.h`
 > - `../ravenfs/audit/audit_image.cpp`、`audit_entry.cpp`
 > - S1 部分落地文件：`src/include/memory/AddresSpace.h`、
 >   `src/memory/arch/x86_64/AddresSpace_lowhalf.cpp`、`src/include/ummu/{host.h,ummu.h}`、
 >   `src/ummu/ummu.cpp`、`src/vfs/{inode_host.cpp,private_file.cpp}`、
->   `src/tests/writable_map_hook_host_test.cpp`、`Docs/LockDiscipline.md`
+>   `tests/host/writable_map_hook_host_test.cpp`、`Docs/LockDiscipline.md`
 
 ---
 
@@ -150,7 +150,7 @@
 
 已验证命令（2026-12-17）：
 - `cmake --build build-gcc --target kernel.elf -j2`：成功；
-- `make -C src/tests -j2 run_writable_map_hook_host run_premap_resident_host run_s3a_borrow_host run_s3b_cow_host run_s4_closeout_host run_tmpfs_host`：
+- `make -C tests/host -j2 run_writable_map_hook_host run_premap_resident_host run_s3a_borrow_host run_s3b_cow_host run_s4_closeout_host run_tmpfs_host`：
   writable_map_hook 18/0、premap 184/0、s3a 223/0、s3b 215/0、s4 485/0、tmpfs 3129/0；
 - KVM 8 核基线回归（提交前已构建镜像）：`mmap_cow_mt_smoke.txt` `status=OK`、`MMAP_COW_MT_ALL_OK`、`rounds=32`、`utlb_shootdown_total=33946`、无 PANIC。
 
@@ -755,7 +755,7 @@ KURD_t (*evict)(content_host_t* h, uint64_t off, chunk* c);
 
 ### 6.1 宿主单测（无真实 NVMe，用 `kblk_fake_disk.h`）
 
-新增（如 `src/tests/bdev_host_test.cpp` + Makefile target `run_bdev_host`）：
+新增（如 `tests/host/bdev_host_test.cpp` + Makefile target `run_bdev_host`）：
 
 | 用例 | 覆盖 |
 |---|---|
@@ -816,7 +816,7 @@ KURD_t (*evict)(content_host_t* h, uint64_t off, chunk* c);
 |---|---|---|---|
 | **S0 契约收口** | 本规划评审；确认 §8 待拍板项；更新 `content_tree_draft.md`/`LockDiscipline.md` 的接口漂移记录（不改历史草案正文） | 文档 + 拍板记录 | 设计方审阅 |
 | **S1 状态位与宿主接口**（**部分完成 2026-12-17**：scan API + `note_writable_map` 公共出口已落地，见 §1.3；余项待做） | 消费 `kDirty/kWriteback/kUptodate/kAccessed` 约定（无 `kLocked`）；`content_host_ops` 追加 `sync(h,off,c)` / `evict(h,off,c)` / `note_writable_map(h,off,c,pages)`（末尾追加保持旧初始化）；通用 inode host 慢路径支持 `readpage_paddr`、置 `kUptodate`；`AddressSpace::scan_clear_pte_dirty`（AS 锁内清 D + 锁外 TLB 失效）；UMMU helper `mark_dirty_from_ptes` 与回写驱动 helper；宿主单测（B-H04/H05/H06/H11 的接口层） | `host.h`、`vfs_types.h`、`AddresSpace.h/.cpp`、`ummu` helper、`inode_host.cpp`、`tests` | 必须有可编译宿主测试；改锁序同步 `LockDiscipline.md`；scan 真实页表路径需后续内核/TCG 验证 |
-| **S2 bdev 核心** | 全局 bdev 表（侵入链 `bdev_entry_t` 注册/查找/dev_t 注册时冻结/pin-unpin）；`gendisk` 基类侵入节点；`bdev_inode_t`（`inode_t` + `CONTENT_BLOCK` + bdev 私有 I/O 字段）+ 伪 sb 生命周期；`bdev_host_ops`（load_or_found / sync / evict / range_ok / release）；`readpage_paddr` → kblk read；`read/write` 页缓存路径（部分页 RMW、边界、LBS 校验）；`ffsync` 回写+flush；`ioctl` 回调（仅 `BLKSSZGET` + `BLKGETSIZE64`）；最小只读 bdev 观测计数器（B-H12）；用 `fake_gendisk` 宿主单测 B-H01..H03/H06..H10/H12 | `src/include/fs/bdev/*`、`src/fs/bdev/*.cpp`、CMake 新 OBJECT 库（按模块化纪律）、`src/tests/bdev_host_test.cpp` + Makefile | S1；`build_image.sh` 可编；宿主单测全绿 |
+| **S2 bdev 核心** | 全局 bdev 表（侵入链 `bdev_entry_t` 注册/查找/dev_t 注册时冻结/pin-unpin）；`gendisk` 基类侵入节点；`bdev_inode_t`（`inode_t` + `CONTENT_BLOCK` + bdev 私有 I/O 字段）+ 伪 sb 生命周期；`bdev_host_ops`（load_or_found / sync / evict / range_ok / release）；`readpage_paddr` → kblk read；`read/write` 页缓存路径（部分页 RMW、边界、LBS 校验）；`ffsync` 回写+flush；`ioctl` 回调（仅 `BLKSSZGET` + `BLKGETSIZE64`）；最小只读 bdev 观测计数器（B-H12）；用 `fake_gendisk` 宿主单测 B-H01..H03/H06..H10/H12 | `src/include/fs/bdev/*`、`src/fs/bdev/*.cpp`、CMake 新 OBJECT 库（按模块化纪律）、`tests/host/bdev_host_test.cpp` + Makefile | S1；`build_image.sh` 可编；宿主单测全绿 |
 | **S3 VFS/syscall 接线** | `vfs_mknod` 节点接线（不改 tmpfs 形状）+ `do_mknod(133)`；`vfs_open` 解析 `S_IFBLK` 到 bdev inode；`vfs_read/vfs_write` 扩 `S_IFBLK` 取 `i_rwsem`；`fill_stat` LBS/size；`vfs_ioctl` + `do_ioctl(16)`（仅 `BLKSSZGET` + `BLKGETSIZE64`）；`usys_mmap::check_file` 放 `S_IFBLK` + `USER_MAP_NORESERVE`；`mprotect` bdev writable 标脏；`do_msync(26)` + `vfs` 区间回写；`f_op->release` close 接线；ABI 头/文档更新 | `vfs_types.h`、`open.cpp`、`file.h`、`fd_table.cpp`、`syscall.cpp`、`usercall_abi.h`、`mmap_validate.h`、文档 | S2；宿主 VFS/bdev 单测；ABI layout 测试；TCG 基础 open/read/mmap/ioctl/msync smoke |
 | **S4 NVMe 注册与 `/dev` 节点夹具** | `NVMe_Controller` 侵入链节点与活动控制器链表（保留 `node_array` 探测数组）；NVMe namespace ready 后静态 `bdev_register`（gendisk 入链 + 最小 pin/unpin 回调）；`kthread_ymir` 新增 `bdev_create_dev_nodes()`：对所有 NVMe NS 及 GPT 分区分派 rdev、通过 VFS 创建 `/dev/nvmexny` 与 `/dev/nvmexnypz` 块设备节点；bdev 观测计数器（必做：readpage/cache hit/writeback/dirty 等）及对应 kshell 观测命令（规划名 `bdevstat`）；NVMe offline pin 防呆验证；**不做**通用设备发现/元信息导出/GPT GUID 导出/热插拔/分区重扫（0.2.7） | NVMe init 接线、bdev 表 glue、`src/arch/x86_64/boot/kthread_ymir.cpp`、VFS `/dev` 节点创建、kshell 观测命令 | S3；TCG/KVM 能用真实盘读页/写回；无 PANIC；计数器可在 kshell 读取 |
 | **S5 audit 移植与验收**（**已完成 2026-12-17**，验证见 §9；真实机矩阵待设计方放行） | 复用 master 已合并的 0.1 runtime 轮子（printf/字符串/TLS/线程同步/自有 `boot_blob_praser`），不另造 audit-rt；`audit_image.cpp` 改 `MAP_SHARED|PROT_READ` + `ioctl`/`st_blksize`，输出全走 printf；配置 blob 指定打开的设备路径；`audit` guest app 构建打包；SCRIPT `bdev_audit_smoke`；good/mutated 镜像比对；触页懒加载观测；mmap 写→msync→重读一致专项；全回归 + FPU 检查 | guest audit app、SCRIPT、real_mechain_test 侧机器配置/镜像（不在 kernel 仓）、验证记录 | S3/S4；验收矩阵 §5.2 全绿；draft 记录本跳结论（不升 spec，待冷却） |

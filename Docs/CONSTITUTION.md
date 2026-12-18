@@ -64,7 +64,7 @@
 2. `build/` 当前是 clang++ 配置：**禁止**用于 TCG/QEMU 启动验证，也禁止把它的
    `kernel.elf` / `init.elf` 拷到任何测试路径当输入（测试产物只认
    `build-gcc/` + `out/human/`）。
-3. 本条只约束这两个镜像；宿主单测（`src/tests/`）用 clang++ 还是 g++ 不受限。
+3. 本条只约束这两个镜像；宿主单测（`tests/host/`）用 clang++ 还是 g++ 不受限。
 4. 若将来要恢复 clang++，必须**同时**改两处 + 重跑 TCG（只换编译器 = 禁止）：
    - `kld.ld`：把 `.ltext` / `.lrodata` / `.ldata` 显式收进对应输出段，
      或给 `.ltext` 独立 RX PT_LOAD，不能留成 orphan；
@@ -176,9 +176,11 @@ src/init/            init.elf 源码（UEFI 世界）
 src/kmods/           内核模块框架
 src/memory/          内存管理实现
 src/scheduler/       调度器实现
-src/tests/           测试（宿主编译，不受内核工具链约束）
 src/utils/           工具实现
+src/tests/           内核特权上下文测试（kthreads，随 kernel.elf 编译）
 src/virtualzition_about/  虚拟化相关
+tests/host/          宿主单测（宿主编译，不受内核工具链约束）
+scripts/kshell/      运行期 kshell 脚本（.tmt 与顺序脚本统一入口）
 ```
 
 规则：**架构相关代码进 `arch/x86_64/`，通用实现进对应功能目录**；新目录先问设计方，
@@ -481,7 +483,7 @@ GCC 本来能抓这类错误（`-Wclass-memaccess`），但它只在**类型可�
 |------|------|------|
 | **强制** | 每一跳可编译（`kernel.elf` + `init.elf`，g++） | `cmake --build build-gcc` 或 `scripts/build_image.sh` 零错误 |
 | **目标** | 每一跳能摸到运行时 | `scripts/run/run-ci.sh --accel tcg <x.tmt>` 末行 `RESULT=PASS`；或 `scripts/run/tcg-trace.sh` 正常样本 `RESULT=BOOT_OK`（锚点 `##KSH_ABSENT##`） |
-| **推荐** | 跑一轮 `.tmt` CI 回归 | `scripts/run/run-ci.sh --accel tcg tests/tmpfs/0.2.0/basic.tmt`（SPDB_NET + e1000e，与实体机同源） |
+| **推荐** | 跑一轮 `.tmt` CI 回归 | `scripts/run/run-ci.sh --accel tcg scripts/kshell/tmpfs/0.2.0/basic.tmt`（SPDB_NET + e1000e，与实体机同源） |
 
 - 某跳确实跑不了 TCG（如纯头文件改动）→ 在 commit message 里写「未跑 TCG + 原因」，不许沉默。
 - **禁止**为了「看起来完整」把不可编译中间态留在历史里；做不到就拆更细，或把接口换血压缩进一跳。
@@ -579,7 +581,7 @@ GCC 本来能抓这类错误（`-Wclass-memaccess`），但它只在**类型可�
 | 调度器验收（截停后栈检查） | `dev_tools/wraith/stackcheck.sh` | `Docs/Debug/WRAITH/` |
 | 符号表（kshell 符号命令） | `cmake --build build-gcc --target ksym_kernel` → `build-gcc/ksym_kernel.ksym`（v2，kernel-only，格式 `src/include/abi/ksym_file.h`）；检查用 `ksym_inspect` | `Docs/kshell_kernel_symbol_commands_design.md` |
 | KURD `src_loc` 解码 | `host_tools/src_loc_decode.py` | `Docs/ModuleErrorTree.md` |
-| 宿主单测 | `src/tests/`（CMake / Makefile，产物在 `build*/`） | 本文 §1.2 第 3 条 |
+| 宿主单测 | `tests/host/`（CMake / Makefile，产物在 `build*/`） | 本文 §1.2 第 3 条 |
 | VM 启动（人类路径） | `scripts/run/human_launch.sh <Debug\|Release>`（先 build 到 `out/human_launch/`，再装 A 盘工作副本） | `Docs/CICD/vm_resources_req.md` |
 | 真机安装（LpVice 等） | **必须走机器 profile 管线**：`../real_mechain_test/scripts/build_sparrow_image.sh <machine>` → `scripts/deploy_sparrow_esp.sh <machine> --apply`（机器专属 `/boot.cfg.blob` + `/firmware/rtl8168h-2.fw` 由 `machines/<m>/machine.json` 叠加） | `real_mechain_test/scripts/`、`machines/<m>/machine.json` |
 | 真机安装（旧路径，仅限无 profile 的机器） | `../installandtestonthismechain.sh`（拷 `kernel/out/human/initramfs.img`：**不含机器 boot.cfg 与网卡固件**） | 同上 |

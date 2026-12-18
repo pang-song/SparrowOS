@@ -46,7 +46,7 @@ unmap（`msync(MS_INVALIDATE)` 自己先撤 PTE）；直接拿给 kswapd 用会�
 | 自由帧分配/归还与预算查询 | `FreePagesAllocator`（`alloc/free/get_free_bytes/get_total_budget_bytes`） | 分配/释放可用；**水位与压力触发不存在** |
 | 可睡眠同步/内核线程原语 | `Scheduler/kthread_abi.h`（`creat_kthread`/`kthread_sleep_hres`）、`sleep_sync.h`、`wait_queue.h`（`task_wait_queue`）、`bq_system.h` | 可建 kswapd 与页等待；**等待队列尚未挂到 content_tree** |
 | 用户态页失效两阶段（本地 INVLPG + 定向 IPI shootdown 等 ACK） | `AddressSpace::invalidate_low_half_range`、`scan_clear_pte_dirty` | 换出 unmap-first 必须复用；要求 kswapd 线程态 IF=1、不持 IF=0 自旋锁 |
-| 宿主测试假盘 | `src/tests/kblk_fake_disk.h`（错误/延迟注入） | 可做 swap/回收宿主单测；**尚无 swap/压力测试** |
+| 宿主测试假盘 | `tests/host/kblk_fake_disk.h`（错误/延迟注入） | 可做 swap/回收宿主单测；**尚无 swap/压力测试** |
 
 ---
 
@@ -70,7 +70,7 @@ unmap（`msync(MS_INVALIDATE)` 自己先撤 PTE）；直接拿给 kswapd 用会�
 | **G12** | 后端策略归属：tmpfs（RAM 背衬）与未来 RavenFS（文件背衬）同 class `CONTENT_INODE`、同静态 ops 表 | `vfs/object.cpp:86`、`inode_host.cpp:464` | 决策 | 要按 host ops 区分「换出」vs「写回/丢弃」；需按 sb/后端给 inode 绑定不同 ops |
 | **G13** | 映射/借用保护缺口：换出源页前必须跳过 `borrow_count>0` / `map_count>0`？rmap 两段式如何收集/保活 AS | 设计 + `ummu.cpp` | 阻塞 | 与 `MAP_PRIVATE` 只读借用、文件 truncate/punch、munmap 并发需定死 |
 | **G14** | swap 窗口来源与 ABI 未拍板：无 `swapon/swapoff` syscall；boot.cfg / 机器配置无 swap 窗口键；分区与 bdev 页缓存 alias 检查不存在 | `abi/usercall_abi.h`、`boot/boot_cfg*`、`configs/vm_machine.cfg.default` | 决策 | 0.2.3 验收需要指定「哪块盘/哪个窗口做 swap」并保证不与 bdev/RavenFS 地址重叠（R16） |
-| **G15** | 测试与观测入口缺失：无 swap/压力宿主测试、无 SCRIPT/`.tmt` 压力场景、无 swap kshell 命令 | `src/tests/`、`scripts/kshell/`、`tests/` | 阻塞（判绿） | §10.9 八项验收无载体 |
+| **G15** | 测试与观测入口缺失：无 swap/压力宿主测试、无 SCRIPT/`.tmt` 压力场景、无 swap kshell 命令 | `tests/host/`、`scripts/kshell/`、`tests/` | 阻塞（判绿） | §10.9 八项验收无载体 |
 
 ---
 
@@ -514,4 +514,4 @@ ACK；该条为 0.2.3 必须覆盖的并发项。
   - `src/include/memory/BCB_fnd_V5.h`、`src/include/memory/FreePagesAllocator.h`
   - `src/memory/mem_kshell_commands.cpp`（`meminfo`）
   - `src/arch/x86_64/boot/kthread_ymir.cpp`、`src/include/Scheduler/{kthread_abi.h,sleep_sync.h,wait_queue.h,bq_system.h}`
-  - `src/tests/kblk_fake_disk.h`（后续 swap/回收宿主测试假盘）
+  - `tests/host/kblk_fake_disk.h`（后续 swap/回收宿主测试假盘）

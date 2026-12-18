@@ -155,7 +155,7 @@ per_cpu_timer_base& timer_base();          // 按 fast_get_processor_id() 取本
 | 最小缓存 | `Node* leftmost_` 私有 | `first()` O(1)；insert/erase/clear 维护 |
 | 自检 | `check()` 增验哨兵 + 缓存 | 只在调试/单测调 |
 
-宿主单测（`src/tests/rbtree_intrusive_test.cpp`）新增用例：
+宿主单测（`tests/host/rbtree_intrusive_test.cpp`）新增用例：
 
 1. 重复 `erase_node` → 第二次返回 false，树不坏；
 2. 对「从未插入」的节点 `erase_node` → false；

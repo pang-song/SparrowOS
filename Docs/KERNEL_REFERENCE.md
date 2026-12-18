@@ -264,31 +264,36 @@ INIT_HEAP_SIZE = 2M
 
 ## 五、测试约定
 
-宿主侧测试在 `src/tests/`，由独立 CMake 目标或 `src/tests/Makefile` 编译，链接**宿主编译器**，
-不受内核工具链与 §1.2 的 g++ 约束。
+测试树分工：宿主单测在 `tests/host/`（`Makefile` 编译，链接**宿主编译器**，不受
+内核工具链与 §1.2 的 g++ 约束）；内核态测试在 `src/tests/`（随 kernel.elf 编译）；
+运行期脚本统一在 `scripts/kshell/`（`.tmt` 与顺序 kshell 命令脚本）。
 
 ```
-src/tests/
-├── CMakeLists.txt / Makefile     测试构建入口
-├── kthreads/                     内核线程测试
+tests/host/
+├── Makefile                      宿主单测构建入口
 ├── kemalloc/                     kemalloc 用户态单测 / M1 集成测试
 ├── shims/                        宿主侧桩（替代内核符号）
-├── assets/                       测试资产（字体/环缓冲 dump 等）
 └── *.cpp                         单点测试：BCB 底座/juvenile、init_mem_pipeline、
                                   printk_ring、vprintkv2、exec_log_slice、
                                   kshell_v2_framework、shell_screen（含 png/ppm 输出）、
                                   kspace_vm_table、benchmark_triple、test_set_dump
+src/tests/
+└── kthreads/                     内核态测试（key_board_listen.cpp，随 kernel.elf）
+scripts/kshell/
+├── tmpfs/0.2.0/*.tmt             SPDB 驱动的运行期验收（.tmt）
+└── *.txt                         打包进 initramfs 的顺序 kshell 脚本
+src/console/assets/               font_packer.py 与 unifont_{plane0,width}.bin（构建资产）
 ```
 
 构建产物（`build*/` 下）常见：`BCB_test`、`bcb_replay`、`trace_bcb`、`printk_ring_test`、
 `ring_bind_test`、`exec_log_slice_test`、`init_printk_test`、`shell_screen_host_test`、
 `kspace_vm_table_test`、`test_mem`、`test_set_dump`。
 
-**VFS/tmpfs/mmap（0.2.x）验收入口**：宿主 `make -C src/tests run_abi_layout run_vfs_host
+**VFS/tmpfs/mmap（0.2.x）验收入口**：宿主 `make -C tests/host run_abi_layout run_vfs_host
 run_tmpfs_host`（`vfs_host_test.cpp` / `tmpfs_host_test.cpp`，含 0.2.2 022 phase1–3
 失效顺序/map_count/shared 多 binding）；用户态 SCRIPT `dev_tools/kshell-ci/run-script.sh
 --script /scripts/vfs_mmap_smoke.txt`（`vfs_ns_smoke`/`vfs_smoke`/`tmpfs_smoke`/
-`ufaultin` 等并列）；SPDB `.tmt` 10 套 `tests/tmpfs/0.2.0/*.tmt` 由
+`ufaultin` 等并列）；SPDB `.tmt` 10 套 `scripts/kshell/tmpfs/0.2.0/*.tmt` 由
 `dev_tools/kshell-ci/tmpfs_test_spdb.py` 驱动。契约/收口与判绿记录见
 `Docs/vfs/vfs_0.2.2_tmpfs_mmap.md` §5.4–§5.7。
 

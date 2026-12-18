@@ -16,7 +16,7 @@
  *
  * 编译（宿主；ASAN+UBSAN 是判据的一部分，不许关）：
  *   g++ -std=c++23 -O2 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
- *       -I src/include src/tests/rbtree_intrusive_test.cpp \
+ *       -I src/include tests/host/rbtree_intrusive_test.cpp \
  *       -o /tmp/opencode/rbtree_intrusive_test
  *
  * 运行：

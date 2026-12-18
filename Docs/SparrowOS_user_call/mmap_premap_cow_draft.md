@@ -647,7 +647,7 @@ ummu_fault_default / ummu_ensure_page(write)
 
 ## 8. 验收矩阵（拟）
 
-### 8.1 宿主单测（`src/tests`）
+### 8.1 宿主单测（`tests/host`）
 
 - `chunk_lookup_resident`：仅 RESIDENT 返回并 pin；洞/非驻留返回 nullptr 不分配；pin 配对释放；
 - `inode i_private_files`：create 多条 private_file 入链、release 摘链；inode destroy 时链空断言；

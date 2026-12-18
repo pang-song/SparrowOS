@@ -1,24 +1,24 @@
 CXX = g++
-BASE_FLAGS = -g -O2 -pthread -I../include -I/usr/include/efi -Wno-return-type -Wno-multichar -Wno-unused-parameter -Werror=class-memaccess
+BASE_FLAGS = -g -O2 -pthread -I../../src/include -I/usr/include/efi -Wno-return-type -Wno-multichar -Wno-unused-parameter -Werror=class-memaccess
 CXXFLAGS = $(BASE_FLAGS) -Wno-unused-variable
 LDFLAGS = -lpthread
 
 %.o: %.cpp
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
-../memory/%.o: ../memory/%.cpp
+../../src/memory/%.o: ../../src/memory/%.cpp
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
-../utils/%.o: ../utils/%.cpp
+../../src/utils/%.o: ../../src/utils/%.cpp
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
-../console/%.o: ../console/%.cpp
+../../src/console/%.o: ../../src/console/%.cpp
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
-../log/%.o: ../log/%.cpp
+../../src/log/%.o: ../../src/log/%.cpp
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
-../kshell_v2/%.o: ../kshell_v2/%.cpp
+../../src/kshell_v2/%.o: ../../src/kshell_v2/%.cpp
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
 ../../host_tools/%.o: ../../host_tools/%.cpp
@@ -29,9 +29,9 @@ LDFLAGS = -lpthread
 #   后洗牌），水位 78%~82%、硬上限 86%，水位以上按随机顺序 alloc/free 循环。
 #   每 250k op 交叉核对 free_bytes + btree_validation，影子页表逐页查重叠。
 BCB16_OBJS = BCB_16g_stress.o BCB_16g_stress_stubs.o \
-             ../memory/FreePagesAllocator_BCB.o ../memory/FreePagesAllocator_BCB_exact.o \
-             ../memory/BCB_fnd_V5.o \
-             ../utils/os_utils_portable_min.o ../os_error_definitions.o
+             ../../src/memory/FreePagesAllocator_BCB.o ../../src/memory/FreePagesAllocator_BCB_exact.o \
+             ../../src/memory/BCB_fnd_V5.o \
+             ../../src/utils/os_utils_portable_min.o ../../src/os_error_definitions.o
 BCB_16g_stress: CXXFLAGS += -std=c++23
 BCB_16g_stress: $(BCB16_OBJS)
 	$(CXX) -o $@ $(BCB16_OBJS) $(LDFLAGS)
@@ -39,8 +39,8 @@ BCB_16g_stress: $(BCB16_OBJS)
 # BCB_fold_stress — fold_up_from_leaves 专项压测
 #   穷举 N=0..11 的全部叶位图 + N=0..22 结构化 / 随机形状；每个用例用
 #   独立 oracle 重算规范树并逐节点对账，再用 btree_validation 复核账本。
-BCB_FOLD_OBJS = BCB_fold_stress.o ../memory/BCB_fnd_V5.o \
-                ../utils/os_utils_portable_min.o ../os_error_definitions.o
+BCB_FOLD_OBJS = BCB_fold_stress.o ../../src/memory/BCB_fnd_V5.o \
+                ../../src/utils/os_utils_portable_min.o ../../src/os_error_definitions.o
 BCB_fold_stress: CXXFLAGS += -std=c++23
 BCB_fold_stress: $(BCB_FOLD_OBJS)
 	$(CXX) -o $@ $(BCB_FOLD_OBJS) $(LDFLAGS)
@@ -50,8 +50,8 @@ BCB_fold_stress: $(BCB_FOLD_OBJS)
 #   整字交错；每个图样构造 BCB 后逐页精确分配，验证「可分配页集合 == 账本
 #   free 集合」且 free_bytes / btree_validation 同时成立。
 BCB_CTOR_OBJS = BCB_ctor_stress.o BCB_16g_stress_stubs.o \
-                ../memory/FreePagesAllocator_BCB.o ../memory/FreePagesAllocator_BCB_exact.o \
-                ../memory/BCB_fnd_V5.o ../utils/os_utils_portable_min.o ../os_error_definitions.o
+                ../../src/memory/FreePagesAllocator_BCB.o ../../src/memory/FreePagesAllocator_BCB_exact.o \
+                ../../src/memory/BCB_fnd_V5.o ../../src/utils/os_utils_portable_min.o ../../src/os_error_definitions.o
 BCB_ctor_stress: CXXFLAGS += -std=c++23
 BCB_ctor_stress: $(BCB_CTOR_OBJS)
 	$(CXX) -o $@ $(BCB_CTOR_OBJS) $(LDFLAGS)
@@ -59,7 +59,7 @@ BCB_ctor_stress: $(BCB_CTOR_OBJS)
 # printk_ring_test — printk 宿主验收（file sink + mmap 环，freestanding 风味）
 printk_ring_test.o: printk_ring_test.cpp
 	$(CXX) $(CXXFLAGS) -O0 -c -o $@ $<
-PRINTK_OBJS = printk_ring_test.o ../log/printk.o ../log/vprintkv2.o ../utils/lock.o
+PRINTK_OBJS = printk_ring_test.o ../../src/log/printk.o ../../src/log/vprintkv2.o ../../src/utils/lock.o
 printk_ring_test: $(PRINTK_OBJS)
 	$(CXX) -o $@ $(PRINTK_OBJS) $(LDFLAGS)
 
@@ -67,22 +67,22 @@ printk_ring_test: $(PRINTK_OBJS)
 # 只依赖 freestanding 核心，无需 lock.o
 vprintkv2_test.o: vprintkv2_test.cpp
 	$(CXX) $(CXXFLAGS) -O0 -c -o $@ $<
-VK2_OBJS = vprintkv2_test.o ../log/vprintkv2.o
+VK2_OBJS = vprintkv2_test.o ../../src/log/vprintkv2.o
 vprintkv2_test: $(VK2_OBJS)
 	$(CXX) -o $@ $(VK2_OBJS) $(LDFLAGS)
 
 # exec_log_slice_test — kshell_v2 业务日志切片发烟测试（链表 + vprintkv2）
-# ../log/exec_log_slice.o 走上面的 ../log/%.o 模式规则（CXXFLAGS）
+# ../../src/log/exec_log_slice.o 走上面的 ../../src/log/%.o 模式规则（CXXFLAGS）
 exec_log_slice_test.o: exec_log_slice_test.cpp
 	$(CXX) $(CXXFLAGS) -O0 -c -o $@ $<
-ELS_OBJS = exec_log_slice_test.o ../log/exec_log_slice.o ../log/vprintkv2.o
+ELS_OBJS = exec_log_slice_test.o ../../src/log/exec_log_slice.o ../../src/log/vprintkv2.o
 exec_log_slice_test: $(ELS_OBJS)
 	$(CXX) -o $@ $(ELS_OBJS) $(LDFLAGS)
 
 # ring_v2_test — DmesgRingBuffer_v2 宿主验收（共用资产）
 ring_v2_test.o: ring_v2_test.cpp
 	$(CXX) $(CXXFLAGS) -O0 -c -o $@ $<
-RINGV2_OBJS = ring_v2_test.o ../log/kcirclebufflogMgr_v2.o ../utils/lock.o
+RINGV2_OBJS = ring_v2_test.o ../../src/log/kcirclebufflogMgr_v2.o ../../src/utils/lock.o
 ring_v2_test: $(RINGV2_OBJS)
 	$(CXX) -o $@ $(RINGV2_OBJS) $(LDFLAGS)
 
@@ -91,25 +91,25 @@ ring_v2_test: $(RINGV2_OBJS)
 # 命令表登记桩 / now_ts_us / strcmp/strlen_in_kernel 由测试 TU 自提供（不链真实命令文件）
 kshell_v2_framework_test.o: kshell_v2_framework_test.cpp
 	$(CXX) $(CXXFLAGS) -O0 -c -o $@ $<
-KSV2W_OBJS = kshell_v2_framework_test.o ../kshell_v2/kshell_v2.o ../log/exec_log_slice.o \
-             ../log/kcirclebufflogMgr_v2.o ../log/vprintkv2.o ../os_error_definitions.o \
-             ../utils/lock.o
+KSV2W_OBJS = kshell_v2_framework_test.o ../../src/kshell_v2/kshell_v2.o ../../src/log/exec_log_slice.o \
+             ../../src/log/kcirclebufflogMgr_v2.o ../../src/log/vprintkv2.o ../../src/os_error_definitions.o \
+             ../../src/utils/lock.o
 kshell_v2_framework_test: $(KSV2W_OBJS)
 	$(CXX) -o $@ $(KSV2W_OBJS) $(LDFLAGS)
 
 # init_printk_test — init_printk 宿主验收（mmap 文件当 ring buffer + 自实现 now_ts_us）
-../init/%.o: ../init/%.cpp
+../../src/init/%.o: ../../src/init/%.cpp
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 init_printk_test.o: init_printk_test.cpp
 	$(CXX) $(CXXFLAGS) -O0 -c -o $@ $<
-IPK_OBJS = init_printk_test.o ../init/util/printk.o ../log/kcirclebufflogMgr_v2.o ../log/vprintkv2.o ../utils/lock.o
+IPK_OBJS = init_printk_test.o ../../src/init/util/printk.o ../../src/log/kcirclebufflogMgr_v2.o ../../src/log/vprintkv2.o ../../src/utils/lock.o
 init_printk_test: $(IPK_OBJS)
 	$(CXX) -o $@ $(IPK_OBJS) $(LDFLAGS)
 
 # ring_bind_test — 复现 init.elf 真实路径 init_ring_bind + init_printk
 ring_bind_test.o: ring_bind_test.cpp
 	$(CXX) $(CXXFLAGS) -O0 -c -o $@ $<
-RBT_OBJS = ring_bind_test.o ../init/util/ring_log.o ../init/util/printk.o ../log/kcirclebufflogMgr_v2.o ../log/vprintkv2.o ../utils/lock.o
+RBT_OBJS = ring_bind_test.o ../../src/init/util/ring_log.o ../../src/init/util/printk.o ../../src/log/kcirclebufflogMgr_v2.o ../../src/log/vprintkv2.o ../../src/utils/lock.o
 ring_bind_test: $(RBT_OBJS)
 	$(CXX) -o $@ $(RBT_OBJS) $(LDFLAGS)
 
@@ -117,31 +117,31 @@ clean:
 	rm -f BCB_16g_stress BCB_16g_stress.o BCB_16g_stress_stubs.o
 	rm -f BCB_fold_stress BCB_fold_stress.o
 	rm -f gpt_volume_host_test
-	rm -f ../memory/FreePagesAllocator_BCB.o ../memory/FreePagesAllocator_BCB_exact.o ../memory/BCB_fnd_V5.o
-	rm -f ../os_error_definitions.o ../utils/lock.o ../utils/bitmap.o
-	rm -f ../utils/util.o ../utils/os_utils_portable_min.o
+	rm -f ../../src/memory/FreePagesAllocator_BCB.o ../../src/memory/FreePagesAllocator_BCB_exact.o ../../src/memory/BCB_fnd_V5.o
+	rm -f ../../src/os_error_definitions.o ../../src/utils/lock.o ../../src/utils/bitmap.o
+	rm -f ../../src/utils/util.o ../../src/utils/os_utils_portable_min.o
 	rm -f panic_stub.o
-	rm -f printk_ring_test printk_ring_test.o ../log/printk.o
-	rm -f vprintkv2_test vprintkv2_test.o vprintkv2_test.out.txt ../log/vprintkv2.o
-	rm -f exec_log_slice_test exec_log_slice_test.o ../log/exec_log_slice.o
-	rm -f ring_v2_test ring_v2_test.o ring_v2_test.out.txt ../log/kcirclebufflogMgr_v2.o
-	rm -f kshell_v2_framework_test kshell_v2_framework_test.o ../kshell_v2/kshell_v2.o
-	rm -f init_printk_test init_printk_test.o init_printk_test.out.txt init_printk_ring.bin ../init/util/printk.o
-	rm -f ring_bind_test ring_bind_test.o ../init/util/ring_log.o
-	rm -f initramfs_parser_test initramfs_parser_test.o ../init/initramfs_lookup.o
-	rm -f init_mem_pipeline_test init_mem_pipeline_test.o ../init/pages_alloc.o
-	rm -f ../init/page_allocator_v2.o ../init/occupied_property_table.o
-	rm -f text_cfg_test text_cfg_test.o ../boot_cfg_praser/text_cfg.o text_cfg_test_asan
+	rm -f printk_ring_test printk_ring_test.o ../../src/log/printk.o
+	rm -f vprintkv2_test vprintkv2_test.o vprintkv2_test.out.txt ../../src/log/vprintkv2.o
+	rm -f exec_log_slice_test exec_log_slice_test.o ../../src/log/exec_log_slice.o
+	rm -f ring_v2_test ring_v2_test.o ring_v2_test.out.txt ../../src/log/kcirclebufflogMgr_v2.o
+	rm -f kshell_v2_framework_test kshell_v2_framework_test.o ../../src/kshell_v2/kshell_v2.o
+	rm -f init_printk_test init_printk_test.o init_printk_test.out.txt init_printk_ring.bin ../../src/init/util/printk.o
+	rm -f ring_bind_test ring_bind_test.o ../../src/init/util/ring_log.o
+	rm -f initramfs_parser_test initramfs_parser_test.o ../../src/init/initramfs_lookup.o
+	rm -f init_mem_pipeline_test init_mem_pipeline_test.o ../../src/init/pages_alloc.o
+	rm -f ../../src/init/page_allocator_v2.o ../../src/init/occupied_property_table.o
+	rm -f text_cfg_test text_cfg_test.o ../../src/boot_cfg_praser/text_cfg.o text_cfg_test_asan
 	rm -f abi_layout_test abi_layout_test.o
 	rm -f cpu_mask_util_test cpu_mask_util_test.o
-	rm -f vfs_host_test vfs_host_test.o host_inode_stubs.o ../vfs/object.o ../vfs/inode_hash.o
-	rm -f ../vfs/inode_host.o ../vfs/inode_read.o ../vfs/private_file.o ../vfs/dcache.o
-	rm -f ../vfs/view.o ../vfs/mount.o ../vfs/fd_table.o ../ummu/ummu.o
+	rm -f vfs_host_test vfs_host_test.o host_inode_stubs.o ../../src/vfs/object.o ../../src/vfs/inode_hash.o
+	rm -f ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o ../../src/vfs/private_file.o ../../src/vfs/dcache.o
+	rm -f ../../src/vfs/view.o ../../src/vfs/mount.o ../../src/vfs/fd_table.o ../../src/ummu/ummu.o
 	rm -f premap_resident_host_test premap_resident_host_test.o
-	rm -f s1_host_state_test s1_host_state_test.o ../vfs/writeback.o
-	rm -f bdev_host_test bdev_host_test.o ../fs/bdev/bdev_registry.o ../fs/bdev/bdev_host.o ../fs/bdev/bdev_ops.o
+	rm -f s1_host_state_test s1_host_state_test.o ../../src/vfs/writeback.o
+	rm -f bdev_host_test bdev_host_test.o ../../src/fs/bdev/bdev_registry.o ../../src/fs/bdev/bdev_host.o ../../src/fs/bdev/bdev_ops.o
 	rm -f bdev_vfs_host_test bdev_vfs_host_test.o
-	rm -f bdev_nvme_fixture_host_test bdev_nvme_fixture_host_test.o ../fs/bdev/bdev_nodes.o
+	rm -f bdev_nvme_fixture_host_test bdev_nvme_fixture_host_test.o ../../src/fs/bdev/bdev_nodes.o
 	rm -f inode_private_link_host_test inode_private_link_host_test.o
 	rm -f s3a_borrow_host_test s3a_borrow_host_test.o
 	rm -f s3b_cow_host_test s3b_cow_host_test.o
@@ -151,30 +151,30 @@ clean:
 	rm -f wheels_bench_variants_o0.o wheels_bench_variants_o2.o wheels_bench_variants_o2b.o
 
 # shell_screen_host_test — ShellScreen 用户态验收（RawFB_t 直渲 → PPM → PNG）
-# 依赖：真源 ../console/shell_screen.cpp + primitive_gop.cpp；shims/ 掩盖内核重量级头；
+# 依赖：真源 ../../src/console/shell_screen.cpp + primitive_gop.cpp；shims/ 掩盖内核重量级头；
 #       ss_gop_stubs.cpp 补 ksetmem_*；assets/ 由 font_packer.py 生成。
-SS_FLAGS = -g -O2 -pthread -Ishims -I../include -I/usr/include/efi \
+SS_FLAGS = -g -O2 -pthread -Ishims -I../../src/include -I/usr/include/efi \
            -Wno-return-type -Wno-multichar -Wno-unused-parameter -Wno-unused-variable
-assets/unifont_plane0.bin:
-	python3 font_packer.py -o assets
-shell_screen_host_test.o: shell_screen_host_test.cpp assets/unifont_plane0.bin
+../../src/console/assets/unifont_plane0.bin:
+	python3 ../../src/console/assets/font_packer.py -o ../../src/console/assets
+shell_screen_host_test.o: shell_screen_host_test.cpp ../../src/console/assets/unifont_plane0.bin
 	$(CXX) $(SS_FLAGS) -O0 -c -o $@ $<
-../console/shell_screen.o: ../console/shell_screen.cpp
+../../src/console/shell_screen.o: ../../src/console/shell_screen.cpp
 	$(CXX) $(SS_FLAGS) -c -o $@ $<
-ss_primitive_gop.o: ../arch/x86_64/core_hardwares/x86_arch/primitive_gop.cpp
+ss_primitive_gop.o: ../../src/arch/x86_64/core_hardwares/x86_arch/primitive_gop.cpp
 	$(CXX) $(SS_FLAGS) -c -o $@ $<
 ss_gop_stubs.o: ss_gop_stubs.cpp
 	$(CXX) $(SS_FLAGS) -c -o $@ $<
-SS_OBJS = shell_screen_host_test.o ../console/shell_screen.o ss_primitive_gop.o ss_gop_stubs.o
+SS_OBJS = shell_screen_host_test.o ../../src/console/shell_screen.o ss_primitive_gop.o ss_gop_stubs.o
 shell_screen_host_test: $(SS_OBJS)
 	$(CXX) -o $@ $(SS_OBJS) $(LDFLAGS)
 
 # ────────────────────────────────────────────────────────────────
 # init_mem_pipeline_test — phase 2 内存管线宿主单测 + 集成测试
 #   被测（全链真实 .cpp，不做替身）：
-#     ../init/occupied_property_table.cpp   占用声明单
-#     ../init/pages_alloc.cpp               basic_allocator
-#     ../init/page_allocator_v2.cpp         mem_map 物化 / explore / pages_set
+#     ../../src/init/occupied_property_table.cpp   占用声明单
+#     ../../src/init/pages_alloc.cpp               basic_allocator
+#     ../../src/init/page_allocator_v2.cpp         mem_map 物化 / explore / pages_set
 #   物理内存伪造：测试在 main 最前面 MAP_FIXED 保留 [64KB,64MB) 窗口
 #     （模块把 phyaddr_t 当指针用，地址不能平移；只有 mem_map 缓冲被真正写入）
 #   init 映像符号：--defsym 钉在 32MB。PIE 会给绝对符号加装载基址，故必须
@@ -187,15 +187,15 @@ IMP_LDFLAGS = -no-pie -Wl,-Ttext-segment=0x10000000 $(IMP_DEFSYMS)
 
 init_mem_pipeline_test.o: init_mem_pipeline_test.cpp
 	$(CXX) $(IMP_FLAGS) -O0 -c -o $@ $<
-../init/pages_alloc.o: ../init/pages_alloc.cpp
+../../src/init/pages_alloc.o: ../../src/init/pages_alloc.cpp
 	$(CXX) $(IMP_FLAGS) -O0 -c -o $@ $<
-../init/page_allocator_v2.o: ../init/page_allocator_v2.cpp
+../../src/init/page_allocator_v2.o: ../../src/init/page_allocator_v2.cpp
 	$(CXX) $(IMP_FLAGS) -O0 -c -o $@ $<
-../init/occupied_property_table.o: ../init/occupied_property_table.cpp
+../../src/init/occupied_property_table.o: ../../src/init/occupied_property_table.cpp
 	$(CXX) $(IMP_FLAGS) -O0 -c -o $@ $<
 
-IMP_OBJS = init_mem_pipeline_test.o ../init/pages_alloc.o ../init/page_allocator_v2.o \
-           ../init/occupied_property_table.o ../utils/os_utils_portable_min.o \
+IMP_OBJS = init_mem_pipeline_test.o ../../src/init/pages_alloc.o ../../src/init/page_allocator_v2.o \
+           ../../src/init/occupied_property_table.o ../../src/utils/os_utils_portable_min.o \
            ../../host_tools/json_configs_prase.o
 init_mem_pipeline_test: $(IMP_OBJS)
 	$(CXX) -o $@ $(IMP_OBJS) $(LDFLAGS) $(IMP_LDFLAGS)
@@ -211,24 +211,24 @@ run_init_mem_pipeline: init_mem_pipeline_test
 
 # 跑一遍并导出 PNG（供人/AI 多模态验收）
 ss_show: shell_screen_host_test
-	./shell_screen_host_test ./assets
+	./shell_screen_host_test ../../src/console/assets
 	magick shell_screen_host_test.ppm shell_screen_host_test.png
 
 .PHONY: clean ss_show run_init_mem_pipeline
 
 # panic_pmem_test — panic 页框级 MM（合成 mem_map，无内核依赖）
-../panic/%.o: ../panic/%.cpp
+../../src/panic/%.o: ../../src/panic/%.cpp
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
-panic_pmem_test: panic_pmem_test.o ../panic/panic_pmem.o ../utils/crc32.o
-	$(CXX) -o $@ panic_pmem_test.o ../panic/panic_pmem.o ../utils/crc32.o $(LDFLAGS)
+panic_pmem_test: panic_pmem_test.o ../../src/panic/panic_pmem.o ../../src/utils/crc32.o
+	$(CXX) -o $@ panic_pmem_test.o ../../src/panic/panic_pmem.o ../../src/utils/crc32.o $(LDFLAGS)
 
 # gpt_volume_host_test — 512e/4Kn GPT + partition_device + 整盘→GPT 认卷
 #   被测：core_hardwares/gpt.cpp、core_hardwares/partition_device.cpp、
 #         ravenfs/rfs_volume.cpp（全部是 init.elf / panic.elf 共用源）
-GPT_VOL_SRCS = ../init/core_hardwares/gpt.cpp \
-               ../init/core_hardwares/partition_device.cpp \
-               ../init/ravenfs/rfs_volume.cpp \
-               ../utils/crc32.cpp ../utils/uuid.cpp
+GPT_VOL_SRCS = ../../src/init/core_hardwares/gpt.cpp \
+               ../../src/init/core_hardwares/partition_device.cpp \
+               ../../src/init/ravenfs/rfs_volume.cpp \
+               ../../src/utils/crc32.cpp ../../src/utils/uuid.cpp
 gpt_volume_host_test: gpt_volume_host_test.cpp $(GPT_VOL_SRCS)
 	$(CXX) $(CXXFLAGS) -std=c++23 -o $@ $^ $(LDFLAGS)
 
@@ -239,12 +239,12 @@ run_gpt_volume: gpt_volume_host_test
 
 # ────────────────────────────────────────────────────────────────
 # pcie_type0_bars_test — type-0 BAR 版面探测（宿主，假 ECAM 设备模型）
-#   被测：../arch/x86_64/core_hardwares/PCIe/pcie_type0_bars.cpp
+#   被测：../../src/arch/x86_64/core_hardwares/PCIe/pcie_type0_bars.cpp
 #   与 kernel.elf 同一份源；通过 detail::probe_with_ops 注入假配置空间。
 #   覆盖：I/O、32 位、64 位（含高半槽）、未实现、未分配、非 type-0、
 #         Command 恢复失败、稀疏 mask、>16 MiB。
 # ────────────────────────────────────────────────────────────────
-PTB_SRCS = ../arch/x86_64/core_hardwares/PCIe/pcie_type0_bars.cpp
+PTB_SRCS = ../../src/arch/x86_64/core_hardwares/PCIe/pcie_type0_bars.cpp
 pcie_type0_bars_test: pcie_type0_bars_test.cpp $(PTB_SRCS)
 	$(CXX) $(CXXFLAGS) -std=c++23 -o $@ $^ $(LDFLAGS)
 
@@ -256,20 +256,20 @@ run_pcie_type0_bars: pcie_type0_bars_test
 
 # ────────────────────────────────────────────────────────────────
 # text_cfg_test — 纯文本键值配置解析（宿主验收）
-#   被测：../boot_cfg_praser/text_cfg.cpp —— 与 init.elf / kernel.elf 同一份源。
+#   被测：../../src/boot_cfg_praser/text_cfg.cpp —— 与 init.elf / kernel.elf 同一份源。
 #   语法：Docs/text_config_syntax_draft.md
 #   run_text_cfg        : 常规验收
 #   run_text_cfg_asan   : ASan+UBSan 版（随机变异输入查越界）
 # ────────────────────────────────────────────────────────────────
 TCF_FLAGS = $(CXXFLAGS) -std=c++23 -O1
-../boot_cfg_praser/text_cfg.o: ../boot_cfg_praser/text_cfg.cpp ../include/util/text_cfg.h
+../../src/boot_cfg_praser/text_cfg.o: ../../src/boot_cfg_praser/text_cfg.cpp ../../src/include/util/text_cfg.h
 	$(CXX) $(TCF_FLAGS) -c -o $@ $<
-text_cfg_test.o: text_cfg_test.cpp ../include/util/text_cfg.h
+text_cfg_test.o: text_cfg_test.cpp ../../src/include/util/text_cfg.h
 	$(CXX) $(TCF_FLAGS) -c -o $@ $<
-text_cfg_test: text_cfg_test.o ../boot_cfg_praser/text_cfg.o
+text_cfg_test: text_cfg_test.o ../../src/boot_cfg_praser/text_cfg.o
 	$(CXX) -o $@ $^ $(LDFLAGS)
 
-text_cfg_test_asan: text_cfg_test.cpp ../boot_cfg_praser/text_cfg.cpp
+text_cfg_test_asan: text_cfg_test.cpp ../../src/boot_cfg_praser/text_cfg.cpp
 	$(CXX) $(TCF_FLAGS) -g -fsanitize=address,undefined \
 	       -fno-sanitize-recover=all -o $@ $^ $(LDFLAGS)
 
@@ -283,11 +283,11 @@ run_text_cfg_asan: text_cfg_test_asan
 
 # ────────────────────────────────────────────────────────────────
 # abi_layout_test — VFS UABI 布局 / 常量宿主验收（0.2.0 冻结）
-#   被测：../include/abi/usercall_abi.h —— 内核与用户空间唯一的契约头。
+#   被测：../../src/include/abi/usercall_abi.h —— 内核与用户空间唯一的契约头。
 #   头里 static_assert 管编译期；本测试在运行时把大小/偏移/常量再打印复核，
 #   并检 rax 编码往返。纯头文件测试，不链任何内核目标代码。
 # ────────────────────────────────────────────────────────────────
-abi_layout_test: abi_layout_test.cpp ../include/abi/usercall_abi.h
+abi_layout_test: abi_layout_test.cpp ../../src/include/abi/usercall_abi.h
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -o $@ $<
 
 run_abi_layout: abi_layout_test
@@ -297,10 +297,10 @@ run_abi_layout: abi_layout_test
 
 # ────────────────────────────────────────────────────────────────
 # cpu_mask_util_test — 创建期 CPU 掩码 / kshell 参数语法纯头验收
-#   被测：../include/user/cpu_mask.h、../include/user/cmd_arg_util.h
+#   被测：../../src/include/user/cpu_mask.h、../../src/include/user/cmd_arg_util.h
 #   纯头文件测试，不链任何内核目标代码。
 # ────────────────────────────────────────────────────────────────
-cpu_mask_util_test: cpu_mask_util_test.cpp ../include/user/cpu_mask.h ../include/user/cmd_arg_util.h
+cpu_mask_util_test: cpu_mask_util_test.cpp ../../src/include/user/cpu_mask.h ../../src/include/user/cmd_arg_util.h
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -o $@ $<
 
 run_cpu_mask_util: cpu_mask_util_test
@@ -310,32 +310,32 @@ run_cpu_mask_util: cpu_mask_util_test
 
 # ────────────────────────────────────────────────────────────────
 # vfs_host_test — VFS 对象骨架 + 全局 dcache / inode_hash 宿主验收
-#   被测：../vfs/{object,dcache,inode_hash}.cpp + ../include/vfs/*.h
+#   被测：../../src/vfs/{object,dcache,inode_hash}.cpp + ../../src/include/vfs/*.h
 #         —— 与 kernel.elf 同一份源。
 #   覆盖：inode 宿主偏移 / inode 销毁条件 / dentry 名字+父引用 / file 引用；
 #         dcache 桶查找（正项/负项/跨 sb）/ d_drop / dput 归零进 LRU /
 #         drain_sb 收尾；inode_hash 增删查与 drain_sb；
 #         M1-3：view 初值/refcount、根挂载、umount 释放顺序、path 计数。
-#   ../utils/lock.o 提供 spinlock_cpp_t::lock/unlock（dcache/d_lock 要用）。
+#   ../../src/utils/lock.o 提供 spinlock_cpp_t::lock/unlock（dcache/d_lock 要用）。
 # ────────────────────────────────────────────────────────────────
 VFS_OBJS = vfs_host_test.o host_inode_stubs.o \
-           ../vfs/object.o ../vfs/inode_host.o ../vfs/inode_read.o \
-           ../vfs/private_file.o \
-           ../vfs/dcache.o ../vfs/inode_hash.o \
-           ../vfs/view.o ../vfs/mount.o ../vfs/namei.o ../vfs/fd_table.o \
-           ../vfs/namespace.o ../vfs/readdir.o ../ummu/ummu.o ../utils/lock.o
+           ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
+           ../../src/vfs/private_file.o \
+           ../../src/vfs/dcache.o ../../src/vfs/inode_hash.o \
+           ../../src/vfs/view.o ../../src/vfs/mount.o ../../src/vfs/namei.o ../../src/vfs/fd_table.o \
+           ../../src/vfs/namespace.o ../../src/vfs/readdir.o ../../src/ummu/ummu.o ../../src/utils/lock.o
 
 # 头文件依赖用 wildcard：改 super_ops 之类的结构宽度时，旧 .o 必须重编
 # （2026-12-13 踩过：只依赖 vfs.h 时 object.o 变宽而 vfs_host_test.o 不重编，
 #  旧对象按老布局读函数指针，跑出 segfault）。
-VFS_HDRS   = $(wildcard ../include/vfs/*.h)
-TMPFS_HDRS = $(wildcard ../include/fs/tmpfs/*.h)
-UMMU_HDRS  = $(wildcard ../include/ummu/*.h) ../include/memory/AddresSpace.h
+VFS_HDRS   = $(wildcard ../../src/include/vfs/*.h)
+TMPFS_HDRS = $(wildcard ../../src/include/fs/tmpfs/*.h)
+UMMU_HDRS  = $(wildcard ../../src/include/ummu/*.h) ../../src/include/memory/AddresSpace.h
 
-../vfs/%.o: ../vfs/%.cpp $(VFS_HDRS)
+../../src/vfs/%.o: ../../src/vfs/%.cpp $(VFS_HDRS)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
-../ummu/%.o: ../ummu/%.cpp $(UMMU_HDRS) $(VFS_HDRS)
+../../src/ummu/%.o: ../../src/ummu/%.cpp $(UMMU_HDRS) $(VFS_HDRS)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
 vfs_host_test.o: vfs_host_test.cpp $(VFS_HDRS)
@@ -351,27 +351,27 @@ run_vfs_host: vfs_host_test
 
 # ────────────────────────────────────────────────────────────────
 # tmpfs_host_test — tmpfs（0.2.0 / M2-1）宿主验收
-#   被测：../fs/tmpfs/{super,inode,dir}.cpp + ../include/fs/tmpfs/*.h
-#         + ../vfs/{object,dcache,inode_hash,view,mount}.cpp（同一份源码）。
+#   被测：../../src/fs/tmpfs/{super,inode,dir}.cpp + ../../src/include/fs/tmpfs/*.h
+#         + ../../src/vfs/{object,dcache,inode_hash,view,mount}.cpp（同一份源码）。
 #   覆盖：显式 mount 参数（EINVAL 三连）/ 根挂载 / 根 inode（DIR|0755, nlink=2）
 #         / 目录真相（d_off 从 3 起、by_off 顺序、i_size=条目数）/
 #         find / EEXIST / ENAMETOOLONG / del 计数回落 / umount 后两表归零。
-#   ../utils/lock.o 提供 spinlock_cpp_t::lock/unlock（i_lock / dcache 要用）。
+#   ../../src/utils/lock.o 提供 spinlock_cpp_t::lock/unlock（i_lock / dcache 要用）。
 # ────────────────────────────────────────────────────────────────
-TMPFS_OBJS = tmpfs_host_test.o host_inode_stubs.o ../fs/tmpfs/super.o ../fs/tmpfs/inode.o \
-             ../fs/tmpfs/dir.o ../fs/tmpfs/namei.o ../fs/tmpfs/symlink.o \
-             ../fs/tmpfs/pages.o \
-             ../vfs/object.o ../vfs/inode_host.o ../vfs/inode_read.o \
-             ../vfs/private_file.o \
-             ../vfs/dcache.o ../vfs/namei.o ../vfs/open.o \
-             ../vfs/namespace.o ../vfs/inode_hash.o ../vfs/view.o ../vfs/mount.o \
-             ../vfs/readdir.o ../vfs/cwd.o ../ummu/ummu.o ../utils/lock.o
+TMPFS_OBJS = tmpfs_host_test.o host_inode_stubs.o ../../src/fs/tmpfs/super.o ../../src/fs/tmpfs/inode.o \
+             ../../src/fs/tmpfs/dir.o ../../src/fs/tmpfs/namei.o ../../src/fs/tmpfs/symlink.o \
+             ../../src/fs/tmpfs/pages.o \
+             ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
+             ../../src/vfs/private_file.o \
+             ../../src/vfs/dcache.o ../../src/vfs/namei.o ../../src/vfs/open.o \
+             ../../src/vfs/namespace.o ../../src/vfs/inode_hash.o ../../src/vfs/view.o ../../src/vfs/mount.o \
+             ../../src/vfs/readdir.o ../../src/vfs/cwd.o ../../src/ummu/ummu.o ../../src/utils/lock.o
 
 # 宿主共用桩依赖（H-2 inode host 接线 + 0.2.2 假 AddressSpace）
 host_inode_stubs.o: host_inode_stubs.cpp $(VFS_HDRS) $(UMMU_HDRS)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
-../fs/tmpfs/%.o: ../fs/tmpfs/%.cpp $(TMPFS_HDRS) $(VFS_HDRS)
+../../src/fs/tmpfs/%.o: ../../src/fs/tmpfs/%.cpp $(TMPFS_HDRS) $(VFS_HDRS)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
 tmpfs_host_test.o: tmpfs_host_test.cpp $(TMPFS_HDRS) $(VFS_HDRS) $(UMMU_HDRS)
@@ -393,9 +393,9 @@ run_tmpfs_host: tmpfs_host_test
 #   单块失败跳过、pin 配对、免分配/免读盘）。
 # ────────────────────────────────────────────────────────────────
 PREMARK_OBJS = premap_resident_host_test.o host_inode_stubs.o \
-               ../vfs/object.o ../vfs/inode_host.o ../vfs/inode_read.o \
-               ../vfs/private_file.o ../vfs/dcache.o ../vfs/inode_hash.o \
-               ../ummu/ummu.o ../utils/lock.o
+               ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
+               ../../src/vfs/private_file.o ../../src/vfs/dcache.o ../../src/vfs/inode_hash.o \
+               ../../src/ummu/ummu.o ../../src/utils/lock.o
 
 premap_resident_host_test.o: premap_resident_host_test.cpp $(VFS_HDRS) $(UMMU_HDRS)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
@@ -414,7 +414,7 @@ run_premap_resident_host: premap_resident_host_test
 #   旧 ops 无回调零行为变化；scan_clear_pte_dirty 由 kernel.elf 编译覆盖。
 # ────────────────────────────────────────────────────────────────
 WMH_OBJS = writable_map_hook_host_test.o host_inode_stubs.o \
-           ../ummu/ummu.o ../utils/lock.o
+           ../../src/ummu/ummu.o ../../src/utils/lock.o
 
 writable_map_hook_host_test.o: writable_map_hook_host_test.cpp $(UMMU_HDRS)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
@@ -435,9 +435,9 @@ run_writable_map_hook_host: writable_map_hook_host_test
 #   inode_host readpage_paddr 优先 + kUptodate。
 # ────────────────────────────────────────────────────────────────
 S1HS_OBJS = s1_host_state_test.o host_inode_stubs.o \
-            ../vfs/writeback.o ../vfs/object.o ../vfs/inode_host.o \
-            ../vfs/inode_read.o ../vfs/private_file.o ../vfs/dcache.o \
-            ../vfs/inode_hash.o ../ummu/ummu.o ../utils/lock.o
+            ../../src/vfs/writeback.o ../../src/vfs/object.o ../../src/vfs/inode_host.o \
+            ../../src/vfs/inode_read.o ../../src/vfs/private_file.o ../../src/vfs/dcache.o \
+            ../../src/vfs/inode_hash.o ../../src/ummu/ummu.o ../../src/utils/lock.o
 
 s1_host_state_test.o: s1_host_state_test.cpp $(VFS_HDRS) $(UMMU_HDRS)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
@@ -452,32 +452,32 @@ run_s1_host_state: s1_host_state_test
 
 # ────────────────────────────────────────────────────────────────
 # bdev_host_test — 0.2.2.5 S2 bdev 核心宿主验收
-#   被测：../fs/bdev/{bdev_registry,bdev_host,bdev_ops}.cpp
-#         + ../vfs core（object/inode_host/writeback/open/mount/...）
-#         + ../block/kblk_*.cpp 全链真实源；fake_gendisk（可选内存背衬）
+#   被测：../../src/fs/bdev/{bdev_registry,bdev_host,bdev_ops}.cpp
+#         + ../../src/vfs core（object/inode_host/writeback/open/mount/...）
+#         + ../../src/block/kblk_*.cpp 全链真实源；fake_gendisk（可选内存背衬）
 #   覆盖 B-H01..H03/H04接口层/H06..H12（见测试文件头注释）。
 # ────────────────────────────────────────────────────────────────
-BDEV_HDRS = $(wildcard ../include/fs/bdev/*.h)
-../fs/bdev/%.o: ../fs/bdev/%.cpp $(BDEV_HDRS) $(VFS_HDRS) $(UMMU_HDRS)
+BDEV_HDRS = $(wildcard ../../src/include/fs/bdev/*.h)
+../../src/fs/bdev/%.o: ../../src/fs/bdev/%.cpp $(BDEV_HDRS) $(VFS_HDRS) $(UMMU_HDRS)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
 bdev_host_test.o: bdev_host_test.cpp $(BDEV_HDRS) $(VFS_HDRS) $(UMMU_HDRS) kblk_fake_disk.h
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
-../block/%.o: ../block/%.cpp ../include/block_device.hpp
+../../src/block/%.o: ../../src/block/%.cpp ../../src/include/block_device.hpp
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
-BDEV_KBLK_OBJS = ../block/kblk_status.o ../block/kblk_bio.o \
-                 ../block/kblk_block_device.o ../block/kblk_gendisk_window.o \
-                 ../block/kblk_gendisk_split.o ../block/kblk_gendisk_pump.o
+BDEV_KBLK_OBJS = ../../src/block/kblk_status.o ../../src/block/kblk_bio.o \
+                 ../../src/block/kblk_block_device.o ../../src/block/kblk_gendisk_window.o \
+                 ../../src/block/kblk_gendisk_split.o ../../src/block/kblk_gendisk_pump.o
 BDEV_TEST_OBJS = bdev_host_test.o host_inode_stubs.o \
-                 ../fs/bdev/bdev_registry.o ../fs/bdev/bdev_host.o \
-                 ../fs/bdev/bdev_ops.o $(BDEV_KBLK_OBJS) \
-                 ../vfs/object.o ../vfs/inode_host.o ../vfs/inode_read.o \
-                 ../vfs/private_file.o ../vfs/writeback.o ../vfs/dcache.o \
-                 ../vfs/namei.o ../vfs/open.o ../vfs/namespace.o \
-                 ../vfs/inode_hash.o ../vfs/view.o ../vfs/mount.o \
-                 ../vfs/readdir.o ../vfs/cwd.o ../ummu/ummu.o ../utils/lock.o
+                 ../../src/fs/bdev/bdev_registry.o ../../src/fs/bdev/bdev_host.o \
+                 ../../src/fs/bdev/bdev_ops.o $(BDEV_KBLK_OBJS) \
+                 ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
+                 ../../src/vfs/private_file.o ../../src/vfs/writeback.o ../../src/vfs/dcache.o \
+                 ../../src/vfs/namei.o ../../src/vfs/open.o ../../src/vfs/namespace.o \
+                 ../../src/vfs/inode_hash.o ../../src/vfs/view.o ../../src/vfs/mount.o \
+                 ../../src/vfs/readdir.o ../../src/vfs/cwd.o ../../src/ummu/ummu.o ../../src/utils/lock.o
 
 bdev_host_test: $(BDEV_TEST_OBJS) $(BDEV_HDRS) kblk_fake_disk.h
 	$(CXX) -o $@ $(BDEV_TEST_OBJS) $(LDFLAGS)
@@ -497,16 +497,16 @@ bdev_vfs_host_test.o: bdev_vfs_host_test.cpp $(BDEV_HDRS) $(VFS_HDRS) $(UMMU_HDR
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
 BDEV_VFS_TEST_OBJS = bdev_vfs_host_test.o host_inode_stubs.o \
-                 ../fs/bdev/bdev_registry.o ../fs/bdev/bdev_host.o \
-                 ../fs/bdev/bdev_ops.o $(BDEV_KBLK_OBJS) \
-                 ../fs/tmpfs/super.o ../fs/tmpfs/inode.o ../fs/tmpfs/dir.o \
-                 ../fs/tmpfs/namei.o ../fs/tmpfs/symlink.o ../fs/tmpfs/pages.o \
-                 ../vfs/object.o ../vfs/inode_host.o ../vfs/inode_read.o \
-                 ../vfs/private_file.o ../vfs/writeback.o ../vfs/dcache.o \
-                 ../vfs/namei.o ../vfs/open.o ../vfs/namespace.o \
-                 ../vfs/inode_hash.o ../vfs/view.o ../vfs/mount.o \
-                 ../vfs/readdir.o ../vfs/cwd.o ../vfs/fd_table.o \
-                 ../ummu/ummu.o ../utils/lock.o
+                 ../../src/fs/bdev/bdev_registry.o ../../src/fs/bdev/bdev_host.o \
+                 ../../src/fs/bdev/bdev_ops.o $(BDEV_KBLK_OBJS) \
+                 ../../src/fs/tmpfs/super.o ../../src/fs/tmpfs/inode.o ../../src/fs/tmpfs/dir.o \
+                 ../../src/fs/tmpfs/namei.o ../../src/fs/tmpfs/symlink.o ../../src/fs/tmpfs/pages.o \
+                 ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
+                 ../../src/vfs/private_file.o ../../src/vfs/writeback.o ../../src/vfs/dcache.o \
+                 ../../src/vfs/namei.o ../../src/vfs/open.o ../../src/vfs/namespace.o \
+                 ../../src/vfs/inode_hash.o ../../src/vfs/view.o ../../src/vfs/mount.o \
+                 ../../src/vfs/readdir.o ../../src/vfs/cwd.o ../../src/vfs/fd_table.o \
+                 ../../src/ummu/ummu.o ../../src/utils/lock.o
 
 bdev_vfs_host_test: $(BDEV_VFS_TEST_OBJS) $(BDEV_HDRS) kblk_fake_disk.h
 	$(CXX) -o $@ $(BDEV_VFS_TEST_OBJS) $(LDFLAGS)
@@ -525,13 +525,13 @@ bdev_nvme_fixture_host_test.o: bdev_nvme_fixture_host_test.cpp $(BDEV_HDRS) $(VF
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
 BDEV_FIX_TEST_OBJS = bdev_nvme_fixture_host_test.o host_inode_stubs.o \
-                 ../fs/bdev/bdev_registry.o ../fs/bdev/bdev_host.o \
-                 ../fs/bdev/bdev_ops.o ../fs/bdev/bdev_nodes.o $(BDEV_KBLK_OBJS) \
-                 ../vfs/object.o ../vfs/inode_host.o ../vfs/inode_read.o \
-                 ../vfs/private_file.o ../vfs/writeback.o ../vfs/dcache.o \
-                 ../vfs/namei.o ../vfs/open.o ../vfs/namespace.o \
-                 ../vfs/inode_hash.o ../vfs/view.o ../vfs/mount.o \
-                 ../vfs/readdir.o ../vfs/cwd.o ../ummu/ummu.o ../utils/lock.o
+                 ../../src/fs/bdev/bdev_registry.o ../../src/fs/bdev/bdev_host.o \
+                 ../../src/fs/bdev/bdev_ops.o ../../src/fs/bdev/bdev_nodes.o $(BDEV_KBLK_OBJS) \
+                 ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
+                 ../../src/vfs/private_file.o ../../src/vfs/writeback.o ../../src/vfs/dcache.o \
+                 ../../src/vfs/namei.o ../../src/vfs/open.o ../../src/vfs/namespace.o \
+                 ../../src/vfs/inode_hash.o ../../src/vfs/view.o ../../src/vfs/mount.o \
+                 ../../src/vfs/readdir.o ../../src/vfs/cwd.o ../../src/ummu/ummu.o ../../src/utils/lock.o
 
 bdev_nvme_fixture_host_test: $(BDEV_FIX_TEST_OBJS) $(BDEV_HDRS) kblk_fake_disk.h
 	$(CXX) -o $@ $(BDEV_FIX_TEST_OBJS) $(LDFLAGS)
@@ -548,12 +548,12 @@ run_bdev_nvme_fixture_host: bdev_nvme_fixture_host_test
 #   保留、分批 >16 不漏项）、tmpfs truncate 回归无泄漏。
 # ────────────────────────────────────────────────────────────────
 INODE_PRIV_OBJS = inode_private_link_host_test.o host_inode_stubs.o \
-                  ../fs/tmpfs/super.o ../fs/tmpfs/inode.o ../fs/tmpfs/dir.o \
-                  ../fs/tmpfs/namei.o ../fs/tmpfs/symlink.o ../fs/tmpfs/pages.o \
-                  ../vfs/object.o ../vfs/inode_host.o ../vfs/inode_read.o \
-                  ../vfs/private_file.o ../vfs/dcache.o ../vfs/namei.o ../vfs/open.o \
-                  ../vfs/namespace.o ../vfs/inode_hash.o ../vfs/view.o ../vfs/mount.o \
-                  ../vfs/readdir.o ../vfs/cwd.o ../ummu/ummu.o ../utils/lock.o
+                  ../../src/fs/tmpfs/super.o ../../src/fs/tmpfs/inode.o ../../src/fs/tmpfs/dir.o \
+                  ../../src/fs/tmpfs/namei.o ../../src/fs/tmpfs/symlink.o ../../src/fs/tmpfs/pages.o \
+                  ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
+                  ../../src/vfs/private_file.o ../../src/vfs/dcache.o ../../src/vfs/namei.o ../../src/vfs/open.o \
+                  ../../src/vfs/namespace.o ../../src/vfs/inode_hash.o ../../src/vfs/view.o ../../src/vfs/mount.o \
+                  ../../src/vfs/readdir.o ../../src/vfs/cwd.o ../../src/ummu/ummu.o ../../src/utils/lock.o
 
 inode_private_link_host_test.o: inode_private_link_host_test.cpp $(TMPFS_HDRS) $(VFS_HDRS) $(UMMU_HDRS)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
@@ -573,12 +573,12 @@ run_inode_private_link_host: inode_private_link_host_test
 #   owned、truncate/punch 接线与 pin/borrow_count 源释放守卫。
 # ────────────────────────────────────────────────────────────────
 S3A_BORROW_OBJS = s3a_borrow_host_test.o host_inode_stubs.o \
-                  ../fs/tmpfs/super.o ../fs/tmpfs/inode.o ../fs/tmpfs/dir.o \
-                  ../fs/tmpfs/namei.o ../fs/tmpfs/symlink.o ../fs/tmpfs/pages.o \
-                  ../vfs/object.o ../vfs/inode_host.o ../vfs/inode_read.o \
-                  ../vfs/private_file.o ../vfs/dcache.o ../vfs/namei.o ../vfs/open.o \
-                  ../vfs/namespace.o ../vfs/inode_hash.o ../vfs/view.o ../vfs/mount.o \
-                  ../vfs/readdir.o ../vfs/cwd.o ../ummu/ummu.o ../utils/lock.o
+                  ../../src/fs/tmpfs/super.o ../../src/fs/tmpfs/inode.o ../../src/fs/tmpfs/dir.o \
+                  ../../src/fs/tmpfs/namei.o ../../src/fs/tmpfs/symlink.o ../../src/fs/tmpfs/pages.o \
+                  ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
+                  ../../src/vfs/private_file.o ../../src/vfs/dcache.o ../../src/vfs/namei.o ../../src/vfs/open.o \
+                  ../../src/vfs/namespace.o ../../src/vfs/inode_hash.o ../../src/vfs/view.o ../../src/vfs/mount.o \
+                  ../../src/vfs/readdir.o ../../src/vfs/cwd.o ../../src/ummu/ummu.o ../../src/utils/lock.o
 
 s3a_borrow_host_test.o: s3a_borrow_host_test.cpp $(TMPFS_HDRS) $(VFS_HDRS) $(UMMU_HDRS)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
@@ -599,12 +599,12 @@ run_s3a_borrow_host: s3a_borrow_host_test
 #   map_count 对称、TLB 失效）、ummu_ensure_page(for_write) 分派。
 # ────────────────────────────────────────────────────────────────
 S3B_COW_OBJS = s3b_cow_host_test.o host_inode_stubs.o \
-               ../fs/tmpfs/super.o ../fs/tmpfs/inode.o ../fs/tmpfs/dir.o \
-               ../fs/tmpfs/namei.o ../fs/tmpfs/symlink.o ../fs/tmpfs/pages.o \
-               ../vfs/object.o ../vfs/inode_host.o ../vfs/inode_read.o \
-               ../vfs/private_file.o ../vfs/dcache.o ../vfs/namei.o ../vfs/open.o \
-               ../vfs/namespace.o ../vfs/inode_hash.o ../vfs/view.o ../vfs/mount.o \
-               ../vfs/readdir.o ../vfs/cwd.o ../ummu/ummu.o ../utils/lock.o
+               ../../src/fs/tmpfs/super.o ../../src/fs/tmpfs/inode.o ../../src/fs/tmpfs/dir.o \
+               ../../src/fs/tmpfs/namei.o ../../src/fs/tmpfs/symlink.o ../../src/fs/tmpfs/pages.o \
+               ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
+               ../../src/vfs/private_file.o ../../src/vfs/dcache.o ../../src/vfs/namei.o ../../src/vfs/open.o \
+               ../../src/vfs/namespace.o ../../src/vfs/inode_hash.o ../../src/vfs/view.o ../../src/vfs/mount.o \
+               ../../src/vfs/readdir.o ../../src/vfs/cwd.o ../../src/ummu/ummu.o ../../src/utils/lock.o
 
 s3b_cow_host_test.o: s3b_cow_host_test.cpp $(TMPFS_HDRS) $(VFS_HDRS) $(UMMU_HDRS)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
@@ -625,12 +625,12 @@ run_s3b_cow_host: s3b_cow_host_test
 #   partial/ELF_TAIL 回退与 100B 尾零边界、refcount 0→get 拒绝与无泄漏。
 # ────────────────────────────────────────────────────────────────
 S4_CLOSEOUT_OBJS = s4_closeout_host_test.o host_inode_stubs.o \
-                   ../fs/tmpfs/super.o ../fs/tmpfs/inode.o ../fs/tmpfs/dir.o \
-                   ../fs/tmpfs/namei.o ../fs/tmpfs/symlink.o ../fs/tmpfs/pages.o \
-                   ../vfs/object.o ../vfs/inode_host.o ../vfs/inode_read.o \
-                   ../vfs/private_file.o ../vfs/dcache.o ../vfs/namei.o ../vfs/open.o \
-                   ../vfs/namespace.o ../vfs/inode_hash.o ../vfs/view.o ../vfs/mount.o \
-                   ../vfs/readdir.o ../vfs/cwd.o ../ummu/ummu.o ../utils/lock.o
+                   ../../src/fs/tmpfs/super.o ../../src/fs/tmpfs/inode.o ../../src/fs/tmpfs/dir.o \
+                   ../../src/fs/tmpfs/namei.o ../../src/fs/tmpfs/symlink.o ../../src/fs/tmpfs/pages.o \
+                   ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
+                   ../../src/vfs/private_file.o ../../src/vfs/dcache.o ../../src/vfs/namei.o ../../src/vfs/open.o \
+                   ../../src/vfs/namespace.o ../../src/vfs/inode_hash.o ../../src/vfs/view.o ../../src/vfs/mount.o \
+                   ../../src/vfs/readdir.o ../../src/vfs/cwd.o ../../src/ummu/ummu.o ../../src/utils/lock.o
 
 s4_closeout_host_test.o: s4_closeout_host_test.cpp $(TMPFS_HDRS) $(VFS_HDRS) $(UMMU_HDRS)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
@@ -645,15 +645,15 @@ run_s4_closeout_host: s4_closeout_host_test
 
 # ────────────────────────────────────────────────────────────────
 # initramfs_parser_test — initramfs v2 解析器宿主验收（VFS 0.2.1 B6）
-#   被测：../init/initramfs_lookup.cpp —— 与 init.elf / kernel.elf 同一份源。
+#   被测：../../src/init/initramfs_lookup.cpp —— 与 init.elf / kernel.elf 同一份源。
 #   纯解析器无内核依赖：合法 v2 镜像校验/查表、坏镜像逐类拒绝与错误串。
 # ────────────────────────────────────────────────────────────────
-INITRAMFS_HDRS = $(wildcard ../include/initramfs/*.h) ../include/init/initramfs_lookup.h
-../init/initramfs_lookup.o: ../init/initramfs_lookup.cpp $(INITRAMFS_HDRS)
+INITRAMFS_HDRS = $(wildcard ../../src/include/initramfs/*.h) ../../src/include/init/initramfs_lookup.h
+../../src/init/initramfs_lookup.o: ../../src/init/initramfs_lookup.cpp $(INITRAMFS_HDRS)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 initramfs_parser_test.o: initramfs_parser_test.cpp $(INITRAMFS_HDRS)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
-initramfs_parser_test: initramfs_parser_test.o ../init/initramfs_lookup.o
+initramfs_parser_test: initramfs_parser_test.o ../../src/init/initramfs_lookup.o
 	$(CXX) -o $@ $^
 
 run_initramfs_parser: initramfs_parser_test
@@ -662,11 +662,11 @@ run_initramfs_parser: initramfs_parser_test
 .PHONY: run_initramfs_parser
 
 # ────────────────────────────────────────────────────────────────
-# ns_timer_test — 微观事件计时器（三端共用头 ../include/util/ns_timer.h）
+# ns_timer_test — 微观事件计时器（三端共用头 ../../src/include/util/ns_timer.h）
 #   假 counter 注入 tick 序列，不依赖真实 TSC，结果逐位可复现。
 # ────────────────────────────────────────────────────────────────
 NS_TIMER_FLAGS = $(CXXFLAGS) -std=c++23
-ns_timer_test: ns_timer_test.cpp ../include/util/ns_timer.h
+ns_timer_test: ns_timer_test.cpp ../../src/include/util/ns_timer.h
 	$(CXX) $(NS_TIMER_FLAGS) -o $@ $< $(LDFLAGS)
 
 run_ns_timer: ns_timer_test
@@ -676,16 +676,16 @@ run_ns_timer: ns_timer_test
 
 # ────────────────────────────────────────────────────────────────
 # kblk_block_device_test — 块层宿主单测（gendisk/bio/block_device 全链真实源）
-#   被测：../block/*.cpp（通用块层，零驱动依赖，与 kernel.elf 同一份代码）
+#   被测：../../src/block/*.cpp（通用块层，零驱动依赖，与 kernel.elf 同一份代码）
 #   fake 驱动：kblk_fake_disk.h；单测自带 operator new/delete
 #             
 #   覆盖：分片数 / count==0 空操作 / flush 单片 / 首错保留 / fail-fast /
 #         full 背压 / not_ready / 窗口三态 / bio 不可拷贝（静态断言）/
 #         read 语法糖 / wait 自动 submit
 # ────────────────────────────────────────────────────────────────
-KBLK_SRCS = ../block/kblk_status.cpp ../block/kblk_bio.cpp \
-            ../block/kblk_block_device.cpp ../block/kblk_gendisk_window.cpp \
-            ../block/kblk_gendisk_split.cpp ../block/kblk_gendisk_pump.cpp
+KBLK_SRCS = ../../src/block/kblk_status.cpp ../../src/block/kblk_bio.cpp \
+            ../../src/block/kblk_block_device.cpp ../../src/block/kblk_gendisk_window.cpp \
+            ../../src/block/kblk_gendisk_split.cpp ../../src/block/kblk_gendisk_pump.cpp
 kblk_block_device_test: kblk_block_device_test.cpp kblk_block_device_test_b.cpp \
                         kblk_fake_disk.h $(KBLK_SRCS)
 	$(CXX) $(CXXFLAGS) -std=c++23 -o $@ kblk_block_device_test.cpp \
@@ -710,7 +710,7 @@ WHEELS_TEST_FLAGS = $(BASE_FLAGS) -std=c++23 -O2 -fno-builtin -fno-stack-protect
 wheels_host_test.o: wheels_host_test.cpp
 	$(CXX) $(WHEELS_TEST_FLAGS) -c -o $@ $<
 
-wheels_host_asm.o: ../arch/x86_64/wheels.asm
+wheels_host_asm.o: ../../src/arch/x86_64/wheels.asm
 	nasm -f elf64 -g -F dwarf -o $@ $<
 
 wheels_bench_primitive.o: wheels_bench_primitive.asm

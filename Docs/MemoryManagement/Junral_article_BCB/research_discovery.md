@@ -283,7 +283,7 @@ Netty 的 PoolChunk 也有类似的"如何选路"问题。Netty 用的是 `min(v
 4. src/utils/BuddyControlBlock_foundation.cpp
    └─ 基类实现：共享位图函数 + btree_validation（final 不可覆写）
 
-5. src/tests/BCB_foundation_comparison.cpp
+5. tests/host/BCB_foundation_comparison.cpp
    └─ 四合一基准横评：等价性 + 长序列 + 百万压测（两者独立）
 
 6. src/include/memory/FreePagesAllocator.h

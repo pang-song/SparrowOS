@@ -102,7 +102,7 @@ NVMe `cq_interrupt_handler` 用 `pop_all()` 广播唤醒整条 CQ 等待队列�
 
 1. `bq_system` 加 `bq_wake_one(qid)`（复用现成 clamp/flush，F4-safe）。
 2. 加 sem + P/V（走 handoff 模型）。
-3. 先在 `src/tests/multithread_test.cpp`（已有 ring buffer 测试床）跑并发自测。
+3. 先在 `tests/host/multithread_test.cpp`（已有 ring buffer 测试床）跑并发自测。
 4. 拿 **NVMe CQ 等待**做第一个真实消费者 —— 惊群最明显、超时语义现成，改完直接看 `do-while` 重判消失。
 5. （可选）把 i8042 的 pub-sub 从「手搓 3~4 份」抽成可复用的 **event_channel**（publish(seq) + 订阅），语义不变——纯 DRY，非信号量。
 
@@ -122,7 +122,7 @@ NVMe `cq_interrupt_handler` 用 `pop_all()` 广播唤醒整条 CQ 等待队列�
 | ABI 声明 | `src/include/Scheduler/kthread_abi.h` |
 | F4 跨核延迟唤醒 | `task::wake_pending` / `per_processor_scheduler::sched` |
 | 惊群实证（NVMe） | `src/arch/x86_64/core_hardwares/NVMe/NVMe_interrupts.cpp:77` |
-| 测试床 | `src/tests/multithread_test.cpp`（ring buffer） |
+| 测试床 | `tests/host/multithread_test.cpp`（ring buffer） |
 
 ---
 

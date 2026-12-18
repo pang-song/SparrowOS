@@ -290,7 +290,7 @@ unsigned user_cpu_id(void);
 
 ### 5.3 构建与门禁
 
-- `make -C src/tests run_abi_layout run_vfs_host run_tmpfs_host`
+- `make -C tests/host run_abi_layout run_vfs_host run_tmpfs_host`
 - `scripts/build_image.sh`（EXIT=0 零新警告）
 - `dev_tools/fpu-vector-check/check.sh`
 - `dev_tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'`
@@ -313,7 +313,7 @@ unsigned user_cpu_id(void);
   新 `userland/0.1/runtime/cpu_id.cpp`、新 `userland/0.1/include/user_cpu.h`、
   `userland/0.1/CMakeLists.txt`（runtime 源 + 新 app）
 - 测试：新 0.1 app、`scripts/kshell/*.txt`、`configs/initramfs_config.json`
-  （及忽略的 `var/initramfs_config.json`）、`src/tests/*`
+  （及忽略的 `var/initramfs_config.json`）、`tests/host/*`
 - 文档：`spawn_thread_process_draft.md`、`uabi_versioning_draft.md`（仅
   thread_spawn 结构/uexec 参数行为；getcpu 未新增不变）、本文件收口记录、
   `KERNEL_REFERENCE.md`（若索引变化）
@@ -374,12 +374,12 @@ unsigned user_cpu_id(void);
    `src/include/user/cpu_mask.h`（`mask_valid`/`pick_cpu`/落点包装）。
 6. **测试接入**：新 0.1 app `umt_aff_getcpu`（`ul01_app` + initramfs config 两处
    同步）与新 SCRIPT `scripts/kshell/mt_aff_smoke.txt`（同 boot 顺序跑后置/前置
-   两种 flag 写法）；宿主单测新增 `src/tests/cpu_mask_util_test.cpp`（Makefile
+   两种 flag 写法）；宿主单测新增 `tests/host/cpu_mask_util_test.cpp`（Makefile
    `run_cpu_mask_util`）。
 
 ### 7.2 实际验证结果（2026-12-15）
 
-- 宿主单测：`make -C src/tests run_abi_layout run_vfs_host run_tmpfs_host run_cpu_mask_util`
+- 宿主单测：`make -C tests/host run_abi_layout run_vfs_host run_tmpfs_host run_cpu_mask_util`
   全绿：`abi_layout_test pass=191 fail=0`（`sizeof(sparrow_thread_ctx)=176`、
   `cpu_mask` 偏移 168）、`vfs_host_test pass=342 fail=0`、
   `tmpfs_host_test pass=3129 fail=0`、`cpu_mask_util_test pass=43 fail=0`。

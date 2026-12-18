@@ -4,7 +4,7 @@
  * 编译（宿主；ASAN+UBSAN 是判据的一部分）：
  *   g++ -std=c++23 -O2 -g -fno-omit-frame-pointer \
  *       -fsanitize=address,undefined -I src/include \
- *       src/tests/xarray_test.cpp -o /tmp/opencode/xarray_test
+ *       tests/host/xarray_test.cpp -o /tmp/opencode/xarray_test
  *
  * 运行：
  *   /tmp/opencode/xarray_test [seed]

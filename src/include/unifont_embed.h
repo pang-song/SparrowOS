@@ -4,7 +4,7 @@
 // ════════════════════════════════════════════════════════════════
 // unifont_embed —— 内联 unifont plane0 的唯一声明处
 //
-// blob = font_packer 产物（src/tests/assets/，与 host 测试同源），
+// blob = font_packer 产物（src/console/assets/，与 host 测试同源），
 // 构建期 .incbin 进 .rodata；唯一持有者 = src/console/unifont_embed.cpp。
 // 消费方：kshell_v2_screen（全表 + 宽度位图）、kernel textConsole（0~0x7F 半角段）。
 // init.elf 不用（一次性跳板，保留 ter16x32，2026-09-24 用户裁定）。

@@ -14,9 +14,9 @@
  * ASAN+UBSAN 必开。编译：
  *   g++ -std=c++23 -O2 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
  *       -I src/include -I ../ravenfs/include \
- *       src/tests/rfs_alloc_core_test.cpp \
+ *       tests/host/rfs_alloc_core_test.cpp \
  *       src/init/ravenfs/rfs_alloc_core.cpp \
- *       src/tests/rfs_lock_host.cpp -o /tmp/opencode/rfs_alloc_core_test
+ *       tests/host/rfs_lock_host.cpp -o /tmp/opencode/rfs_alloc_core_test
  *   （锁实现是链接期钩子：宿主必须链接 rfs_lock_host.cpp（std::mutex），
  *    init/panic 链 no-op，kernel 链 kmutex —— 见 rfs_lock.h）
  * 运行：/tmp/opencode/rfs_alloc_core_test [seed]

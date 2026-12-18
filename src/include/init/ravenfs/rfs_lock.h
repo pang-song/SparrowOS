@@ -16,7 +16,7 @@
  *         init.elf   → src/init/ravenfs/rfs_lock_nop.cpp   （no-op + 配平计数）
  *         panic.elf  → 同上（同一份 .cpp 编进两个镜像，不是同一份 .o）
  *         kernel.elf → src/fs/rfs_kshell/rfs_lock_kernel.cpp（kmutex / krwlock）
- *         宿主单测    → src/tests/rfs_lock_host.cpp（std::mutex / std::shared_mutex）
+ *         宿主单测    → tests/host/rfs_lock_host.cpp（std::mutex / std::shared_mutex）
  *     · 某世界漏了 TU → **链接期报未定义符号**，不会像空指针那样在运行期
  *       静默退化成无锁。这是选 b 而不是 env 表的主要理由。
  *

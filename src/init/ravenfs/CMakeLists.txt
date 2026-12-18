@@ -7,7 +7,7 @@
 # 每个世界各写一份实现 TU：
 #   · init.elf  → src/init/ravenfs/rfs_platform_init.cpp（page_allocator_v2 + PHYACC_VA）
 #   · panic.elf → src/panic/rfs_platform_panic.cpp（panic_pmem + bbs 物理窗）
-#   · 宿主自测  → src/tests（aligned_alloc + CLOCK_REALTIME）
+#   · 宿主自测  → tests/host（aligned_alloc + CLOCK_REALTIME）
 # 那两个平台 TU **不在这里**，它们各归自己的镜像；本库只装核心，
 # 所以 init.elf / panic.elf 注入的是同一批 .o，链接进两个不同的世界。
 # =====================================================

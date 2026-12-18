@@ -64,14 +64,14 @@
  *   （单线程、无 unlink、无并发，size 是唯一的冲突信号；老日志自然堆积留档。）
  *
  * hash 定义：XXH64(seed = 0) over 文件全文，与宿主
- *   `src/tests/ravenfs_readback_verify.cpp` 对读回全文算的值同算法同口径，可直接
+ *   `tests/host/ravenfs_readback_verify.cpp` 对读回全文算的值同算法同口径，可直接
  *   比对（M1：宿主按串口给出的 name 读回，逐字节一致）。两种形态一致：文本是
  *   渲染输出现算，二进制是「88B 头 ‖ payload」两段累加。
  *
  * hash 为什么必须流式：整份内容在内存里没有连续副本（88B 头在栈上、payload 是
  *   ring_log 的 2MiB 缓冲、文本由渲染器分块吐出）；init 堆只有 2MiB 且 draft §5.4
  *   禁止整文件入内存，所以用 rfs::xxh64_state 流式 update —— 与 rfs::xxh64_seed0
- *   逐位等价（宿主 src/tests/xxh64_stream_test.cpp 对拍），不是另起一套哈希。
+ *   逐位等价（宿主 tests/host/xxh64_stream_test.cpp 对拍），不是另起一套哈希。
  *
  * 回读缓冲为什么是静态 64KiB：init 栈已被多处 4KiB 级缓冲依赖，不再往上叠
  *   64KiB；BSS 里的 64KiB 校验 scratch 单线程独享（本世界无并发），不占堆、不占栈。

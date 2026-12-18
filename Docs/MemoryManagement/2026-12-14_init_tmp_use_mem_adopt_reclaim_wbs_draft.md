@@ -303,7 +303,7 @@ commit message 按宪法 §7：写 what/why，引用本文与设计方决策；�
 | 日志核对 | kernel 启动日志 | 出现 `[page_frame_state_mgr] adopt: reclaimed init_tmp_use_mem: N pages ...`；M1 允许 0，M2/M3 应增长 |
 | 账本一致性 | FPA::Init / kshell 查询（若可用） | FPA BCB 构造按含回收后的 `pages_arr` 生成，未出现已回收页被当作非 free 或活页被当成 free |
 | 持久资产核对 | 启动后 ring_log 有 init 日志、initramfs 资产可读、pkt 指针有效、boot_cfg 正常 | M3 后 4.5 删归还不出回归 |
-| 主机单测 | `src/tests/` 现有构建 | 不破坏；`page_frame_state_mgr` 相关 stub / FPA stress 用例通过 |
+| 主机单测 | `tests/host/` 现有构建 | 不破坏；`page_frame_state_mgr` 相关 stub / FPA stress 用例通过 |
 | 实机/复杂路径 | `leave_with_log`（NVMe + RavenFS + 可选 rowhammer/fullmemdump） | 仅在有条件时跑；结果/机器数据按 §7.8 放 `real_mechain_test` |
 
 ---

@@ -325,7 +325,7 @@ uint64_t dentry_name_hash(const char* name)
 
 /* ── 流式 XXH64：与 xxh64_seed0 同一套 round/merge/tail，只是把「一次算完」
  *     拆成「累加 32B 条带 + 尾块暂存」。分段喂入与整段一次算逐位等价（宿主
- *     src/tests/xxh64_stream_test.cpp 用多组长度/切分点对拍）。 ── */
+ *     tests/host/xxh64_stream_test.cpp 用多组长度/切分点对拍）。 ── */
 namespace {
 
 inline void xxh64_stripe(xxh64_state* st, const uint8_t* p)

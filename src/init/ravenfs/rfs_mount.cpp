@@ -439,7 +439,7 @@ bool mount::boot(blk::device* dev, int* res, const rfs_env_t* env_in)
      * 一次读完整幅位图到 4K 对齐的堆缓冲，整个挂载会话只改内存；只有
      * meta_sync()/umount 才写回盘面（崩溃窗口 = 整个会话，设计方批准）。
      * 堆必须由 env 注入：没有堆就没有常驻位图，直接 RC_ERR_STATE
-     * （宿主测试统一注入 src/tests/rfs_host_env.h；未迁移的世界不该静默
+     * （宿主测试统一注入 tests/host/rfs_host_env.h；未迁移的世界不该静默
      * 走 operator new —— 那条路径在 init/panic 是 panic，不可回滚）。 */
     {
         const heap_env_t* h = heap();

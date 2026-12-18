@@ -9,7 +9,7 @@
 #include "unifont_embed.h"
 
 #ifndef UNIFONT_BLOB_DIR
-#define UNIFONT_BLOB_DIR "src/tests/assets"
+#define UNIFONT_BLOB_DIR "src/console/assets"
 #endif
 
 asm(".pushsection .rodata,\"a\"\n"

@@ -98,7 +98,7 @@ public:
      *             尤其 **heap 不可为空**：块分配器的位图全量常驻内存，mount
      *             在 heap() == nullptr 时直接 RC_ERR_STATE 失败（不再有
      *             operator new 的迁移期路径：那在 init/panic 世界是 panic，
-     *             不可回滚）。宿主测试用 src/tests/rfs_host_env.h 注入。
+     *             不可回滚）。宿主测试用 tests/host/rfs_host_env.h 注入。
      */
     ravenfs_entity_t(blk::device* dev, int* res, const rfs_env_t* env = nullptr);
 

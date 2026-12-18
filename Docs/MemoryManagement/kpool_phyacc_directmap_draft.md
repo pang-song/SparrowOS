@@ -158,7 +158,7 @@ idx       = pbase_to_idx(candidate)                 // 需要一张 pbase→idx 
 
 - `PHYACC_VA` 在 TEST_MODE 下退化为恒等（`main_window_vbase = 0` 即可）；
 - 删除 `heap_area` / `heap_area_bitmaps` 两个 `kernel_vm_desc` 全局后，
-  `src/tests/test_kpoolmemmgr/test_main.cpp:504-505` 对 `heap_area.start` 的引用要改；
+  `tests/host/test_kpoolmemmgr/test_main.cpp:504-505` 对 `heap_area.start` 的引用要改；
 - `kpool_bitmap_test.cpp` 走 `test_init(data_va, bitmap_va, size)`，不受影响；
 - `test_init` 保持「外部给 VA」语义，作为纯算法单测入口不变。
 
@@ -251,7 +251,7 @@ idx       = pbase_to_idx(candidate)                 // 需要一张 pbase→idx 
 | `src/include/memory/kpoolmemmgr.h` | 删 `heap_area` / `heap_area_bitmaps`；`online()` 签名去 `data_va/bitmap_va`；新增 `owns_phys`；反查表句柄 |
 | `src/memory/kpoolmemmgr.cpp` | `multi_heap_enable` 删两段 VA 预留 + `insert`；`alloc_heap` 不再算 VA；`find_hcb_by_address` 改 pbase 反查；反查表建/拆 |
 | `src/memory/kpoolmemmgr_HCBv2.cpp` | `online` 用 `PHYACC_VA`、去 `enable_VMentry`；`offline` 去反映射/TLB；对齐与窗口上界断言 |
-| `src/tests/test_kpoolmemmgr/test_main.cpp` | 去 `heap_area.start` 引用；`PHYACC_VA` 恒等桩 |
+| `tests/host/test_kpoolmemmgr/test_main.cpp` | 去 `heap_area.start` 引用；`PHYACC_VA` 恒等桩 |
 | `Docs/LockDiscipline.md` | §5 所列 |
 | `Docs/MemoryManagement/HCB_v2.1_欠账账本_draft.md` | D13 销账；D9（canary 真检查）升级为随本条一起还 |
 | `Docs/MemoryManagement/HCB_v4.md` | §kfree 反查描述 |
@@ -346,6 +346,6 @@ src/include/memory/main_phyaddr_access_window.h:19-24   main_window_vbase / PHYA
 src/memory/PhyAddrAccessor.cpp:15-28          main_window_vbase 归一化
 src/init/phase_3b.cpp:281-299                 1GB 对齐主窗口建立
 src/arch/x86_64/boot/exec_env_prepare.cpp:144-156   Kspace_phyaddr_access_window 落账 + PhyAddrAccessor::Init
-src/tests/test_kpoolmemmgr/test_main.cpp:504-505    heap_area.start 引用（TEST_MODE）
+tests/host/test_kpoolmemmgr/test_main.cpp:504-505    heap_area.start 引用（TEST_MODE）
 Docs/LockDiscipline.md:120-156, 247, 271      条件 3、hcb_lock→GMlock 边
 ```

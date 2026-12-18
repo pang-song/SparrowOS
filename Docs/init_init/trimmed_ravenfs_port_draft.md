@@ -49,7 +49,7 @@ src/init/ravenfs/
   entity.cpp              公共头实现：open/close/read/write/sync/析构兜底
 src/init/util/
   leave_with_log_sink.cpp 弱符号实现（M1 接线点）
-src/tests/
+tests/host/
   ravenfs_trimmed_selftest.cpp  宿主自测：fake blk::device + 64MiB mkfs 镜像
 ```
 
@@ -88,7 +88,7 @@ cmake --build build-rfs --target init.elf -j"$(nproc)"
 truncate -s 64M /tmp/opencode/rfs64.img
 ../ravenfs/mkfs/mkfs.ravenfs -f /tmp/opencode/rfs64.img
 g++ -std=c++23 -g -O0 -I src/include -I /tmp/opencode/rfs-public \
-    src/tests/ravenfs_trimmed_selftest.cpp src/init/ravenfs/*.cpp \
+    tests/host/ravenfs_trimmed_selftest.cpp src/init/ravenfs/*.cpp \
     -o /tmp/opencode/rfs_selftest   # 平台钩子用 host 版，不含 rfs_platform_init.cpp
 /tmp/opencode/rfs_selftest /tmp/opencode/rfs64.img
 
@@ -155,7 +155,7 @@ RAVENFS_NS=~/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
 | W4 | **完成（FS 层 + TCG 系统测试）** | `entity`：open(create)/close/析构兜底/sync/truncate(0)；句柄表 `RBTree<file_t,file_ino_cmp>`（BUSY/错误码按 driver.hpp 契约）；read/write 等仍留 W5/W6 桩。宿主 w4 9 项 + w3/W2 回归全 PASS（ASan/UBSan 零报告）；`sbinfo` 独立核验 12 项 OK（`fr[0]={2,1022}`、crc/几何一致）；**系统测试走真实 `init_leave_with_log`→sink**：`W4 entity probe ok (create+close+remount hit)` + `sink rc=-1` + `##KSH_READY##` |
 | W5 | **完成（FS 层 + TCG 系统测试，含竞态归因）** | `rfs_file`：inline(160B)↔direct 全语义 pwrite/pread；direct `data_root`=块号原值；原地覆盖/尾锚定扩尾（occupy_tail）/部分认领回退/RMW/洞零垫底/失败回滚；entity 接线 read/write/pread/pwrite/lseek + truncate(0) 释放 run（延迟到 inode 提交后）。宿主 w5 12 项 PASS（含写字节 O(n) 证据：覆盖恒定、append ratio 1.00）+ W2–W4 回归 + ASan/UBSan 零报告；sbinfo 12 项 OK；系统测试三轮标记全绿（W3/W4/W5 + rc=-1 + KSH_READY） |
 | W6 | **完成（FS 层 + TCG 系统测试）** | extent B+tree（8K 节点/337 阶/欠载 168）：map 四形态 + 跨叶融合、unmap full/head/tail/mid、欠载平衡/根收缩完整移植；`punch_hole`、通用 `truncate`（缩容/稀疏扩容/回迁 inline/坍缩 direct）、direct→extent 零拷贝迁移。宿主 w6 14 项 + w2–w5 回归全 PASS（ASan/UBSan 零报告；depth2 树证据）；系统测试串口 W6 三标记 + rc=-1 + `##KSH_READY##` |
-| W7 | **完成（FS 层 + 宿主全链路；M1 现场验收 PASS）** | `leave_with_log_sink` 从 W1–W6 分段探针**收敛为唯一正式路径**：挂载 → open/create `/init.log` → truncate(0) → pwrite 88B 头 + 全部 payload → close → sync → **64KiB 分块全量回读逐字节比对** → 打印 `ravenfs sink: log persisted size=… xxh64=…` 并返回 **0**。为覆盖不连续的「88B 头 ‖ 2MiB payload」新增流式 `rfs::xxh64_state`（与 `xxh64_seed0` 逐位等价，宿主对拍）。宿主证据：真 sink 对 64MiB / 32GiB fresh 卷均 rc=0、size=2097240、hash 与独立一次性哈希一致；宿主 readback 工具读回同 len/hash（退出码 0）；w2(64MiB+32GiB)/w3/w4/w5/w6 回归 PASS、ASan/UBSan 零报告；`make init.elf` 零错误。TCG 端到端（`src/tests/m1_accept.sh` 多轮取 KSHELL + 串口/读回比对）待主会话执行；**M1 现场验收 PASS**：`m1_accept.sh -n 3` → 3/3 `KSHELL`，逐轮串口 `size=2097240` 与宿主 `READBACK` len/xxh64 逐位一致（三轮 hash 各异 ⇒ 当轮真实 ring_log 内容）；`sbinfo` 12 项 OK |
+| W7 | **完成（FS 层 + 宿主全链路；M1 现场验收 PASS）** | `leave_with_log_sink` 从 W1–W6 分段探针**收敛为唯一正式路径**：挂载 → open/create `/init.log` → truncate(0) → pwrite 88B 头 + 全部 payload → close → sync → **64KiB 分块全量回读逐字节比对** → 打印 `ravenfs sink: log persisted size=… xxh64=…` 并返回 **0**。为覆盖不连续的「88B 头 ‖ 2MiB payload」新增流式 `rfs::xxh64_state`（与 `xxh64_seed0` 逐位等价，宿主对拍）。宿主证据：真 sink 对 64MiB / 32GiB fresh 卷均 rc=0、size=2097240、hash 与独立一次性哈希一致；宿主 readback 工具读回同 len/hash（退出码 0）；w2(64MiB+32GiB)/w3/w4/w5/w6 回归 PASS、ASan/UBSan 零报告；`make init.elf` 零错误。TCG 端到端（`tests/host/m1_accept.sh` 多轮取 KSHELL + 串口/读回比对）待主会话执行；**M1 现场验收 PASS**：`m1_accept.sh -n 3` → 3/3 `KSHELL`，逐轮串口 `size=2097240` 与宿主 `READBACK` len/xxh64 逐位一致（三轮 hash 各异 ⇒ 当轮真实 ring_log 内容）；`sbinfo` 12 项 OK |
 
 ### TCG 记录（2026-10-28）
 
@@ -179,7 +179,7 @@ RAVENFS_NS=~/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
 - **必修 2**：`mount` 增加 `~mount(){ shutdown(); }`。原实现 `entity` 只 `delete mnt_`，
   隐式析构不调用 `shutdown()` → 每次挂载漏 1MiB DMA 页（ASan 抓到）。
 - **必修 3**：宿主 selftest 的几何断言改为从 SB 自洽推导，64MiB/32GiB 都 PASS。
-- **已知**：`src/tests/` 被 `.gitignore:94` 的 `tests/` 规则整体忽略；selftest 目前
+- **已知**：`tests/host/` 被 `.gitignore:94` 的 `tests/` 规则整体忽略；selftest 目前
   只在工作区。要入库需 `git add -f` 或加 `.gitignore` 反例外（待设计方定）。
 
 
@@ -213,12 +213,12 @@ RAVENFS_NS=~/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
   **风险提示**：树节点走 `operator new`——init.elf 走 `g_init_heap` 已验证；
   panic.elf 世界是否有可用堆，需在 M2 接线时确认。
 - **可靠性单测（设计方追问后补，2026-10-28）**：
-  · `src/tests/rbtree_stress_test.cpp`——`Ktemplats::RBTree` 随机差分 vs `std::set`
+  · `tests/host/rbtree_stress_test.cpp`——`Ktemplats::RBTree` 随机差分 vs `std::set`
     （insert/erase/find/中序序列/size）+ fr 主从双树用法镜像（同一元素集挂两棵
     不同序树、成对增删）。**3 seeds × 20 万操作零 diff**，ASan/UBSan 零报告。
     背景：仓库此前只有 `kspace_vm_table_test.cpp`（插 1 万节点 + 打印/搜索/删除
     的演示），没有对树本身的差分验证。
-  · `src/tests/ravenfs_fr_unit_test.cpp`——fr 原语差分 vs 朴素参考模型（直接按
+  · `tests/host/ravenfs_fr_unit_test.cpp`——fr 原语差分 vs 朴素参考模型（直接按
     god `inode_data_plane_t` 语义实现）：60 次分配 + 周期 sync/重挂载回环、
     3000 次随机 alloc/free_inode/contains 逐操作比对 dump/free_inodes、超需求
     `NO_INODE`、超容量 sync `NOT_SUPPORTED`（只泄漏不改盘）、重启回到最后成功
@@ -228,13 +228,13 @@ RAVENFS_NS=~/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
     语义"主树成功才插从树"（否则重复 base 会以新 len 污染从树）；块补丁必须
     走 `io_.read_block/write_block`（world_base_lba=1 的换算，手算 `blk×lbs`
     会偏一整块）。
-  · 两个测试文件位于 `src/tests/`，受 gitignore 限制（§7 欠账），目前只存在
+  · 两个测试文件位于 `tests/host/`，受 gitignore 限制（§7 欠账），目前只存在
     工作区——是否入库由设计方定（`git add -f` 或加 `.gitignore` 反例外）。
 - **已知限制**：fr `sync` 的"快照区→SB 计数"两次写之间存在掉电窗口（仅
   `entry_count` 变化时），崩溃后重挂载报 `RC_ERR_STATE`——可用性损失、无双引用，
   trimmed 使用面极罕见；4K 栈缓冲（boot 流式自检 / fr load/sync）依赖 init 栈
   深度，TCG 已过。
-- **已知欠账**：自测文件 `src/tests/` 仍被 gitignore（见 §7），W2 用例只存在工作区。
+- **已知欠账**：自测文件 `tests/host/` 仍被 gitignore（见 §7），W2 用例只存在工作区。
 
 ### W3 审核记录（2026-10-28）
 
@@ -416,7 +416,7 @@ RAVENFS_NS=~/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
   缓冲，两段内存不连续；init 堆仅 2MiB 且 draft §5.4 禁止整文件入内存，一次性
   `xxh64_seed0` 无法覆盖拼接内容。实现上加的是 `rfs::xxh64_state`
   （`rfs_dentry.{h,cpp}`：reset/update/digest，96B 状态、纯值类型），**不是另起一套
-  哈希**：`src/tests/xxh64_stream_test.cpp` 用公开向量（`""`/`"a"`/`"abc"`）+
+  哈希**：`tests/host/xxh64_stream_test.cpp` 用公开向量（`""`/`"a"`/`"abc"`）+
   长度 0..200 全扫 × 4 种切分（1B/7B/32B/63B）+ 4K/64K/2MiB × 4096B·88B 分段·
   两段不连续，全部与 `xxh64_seed0` 逐位一致（ASan/UBSan 零报告）。`xxh64_seed0`
   本身一字节未改，dentry 名字哈希回归面不变。
@@ -425,12 +425,12 @@ RAVENFS_NS=~/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
   · `make init.elf -j"$(nproc)"` 零错误；`nm init.elf` 确认
     `W init_leave_with_log_sink`、`rfs::xxh64_reset/update/digest` 均在链接产物里
     （weak 但仍定义 ⇒ `leave_with_log.cpp` 的空弱符号判定不会误判"未接线"）。
-  · **宿主真 sink 演练**（`src/tests/m1_sink_harness.cpp`，链接生产
+  · **宿主真 sink 演练**（`tests/host/m1_sink_harness.cpp`，链接生产
     `leave_with_log_sink.cpp`，不 mock）：64MiB fresh 卷与 32GiB fresh 卷上
     `rc=0`、`size=2097240`（88 + 2MiB）、`xxh64=48092fd3c6b23b8b`，与工具内独立的
     一次性 `xxh64_seed0`（连续副本）**完全相同**；重复运行同卷（open 已存在 +
     truncate(0)）结果一致。
-  · **宿主读回**（`src/tests/ravenfs_readback_verify.cpp`，数据面只读；挂载仍会写
+  · **宿主读回**（`tests/host/ravenfs_readback_verify.cpp`，数据面只读；挂载仍会写
     卷生命周期收据，见 §W7.7）：
     `READBACK len=2097240 xxh64=48092fd3c6b23b8b`，带期望值参数时退出码 0；
     故意给错 len / 错 hash 时退出码 1（负例已验）。
@@ -451,16 +451,16 @@ RAVENFS_NS=~/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
     ASan/UBSan 全程零报告。
   · **未覆盖（交主会话 TCG）**：真 NVMe 路径、init.elf 现场、`##KSH_READY##`、
     以及「串口值与宿主读回值是同一份盘上数据」的端到端闭环 —— 由
-    `src/tests/m1_accept.sh` 多轮取证。
+    `tests/host/m1_accept.sh` 多轮取证。
 
-- **验收工具与口径**（都是工作区文件，`src/tests/` 受 gitignore，见 §7）：
-  · `src/tests/ravenfs_readback_verify.cpp` — 只读读回：
+- **验收工具与口径**（都是工作区文件，`tests/host/` 受 gitignore，见 §7）：
+  · `tests/host/ravenfs_readback_verify.cpp` — 只读读回：
     `rfs_readback <img> [expect_len] [expect_xxh64]`，打印
     `READBACK len=%lu xxh64=%016lx`，不匹配退出码 1；编译命令写在文件头
     （与 selftest 同 g++/ASan 口径，含 `rfs_extent.cpp`）。
-  · `src/tests/xxh64_stream_test.cpp` — 流式/一次性 XXH64 差分（见上）。
-  · `src/tests/m1_sink_harness.cpp` — 真 sink 的宿主演练（normal/degrade/empty）。
-  · `src/tests/m1_accept.sh` — 系统验收：每轮
+  · `tests/host/xxh64_stream_test.cpp` — 流式/一次性 XXH64 差分（见上）。
+  · `tests/host/m1_sink_harness.cpp` — 真 sink 的宿主演练（normal/degrade/empty）。
+  · `tests/host/m1_accept.sh` — 系统验收：每轮
     `mk-ravenfs-ns.sh --force`（UUID `5c9c74b8-…`＝真盘/共享镜像同值，重建**分支**卷）+
     `dev_tools/tcg-trace/tcg-trace.sh --timeout 300`；断言串口
     `leave_with_log: sink rc=0` 与 `ravenfs sink: log persisted size=… xxh64=…`，
@@ -474,7 +474,7 @@ RAVENFS_NS=~/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
   FAULT 轮并注明归因，不把 FAULT 当成 FS 失败、也不把 FS 通过写成内核已修。
 
 - **已知/待办**：
-  · **TCG/M1 现场取证待主会话**：`src/tests/m1_accept.sh -n 3`（前置
+  · **TCG/M1 现场取证待主会话**：`tests/host/m1_accept.sh -n 3`（前置
     `make init.elf && make initramfs`）。本轮未跑 TCG（任务分工），因此 §0 M1
     的「init.elf 正常启动到 `##KSH_READY##`」一项尚无本轮新证据。
   · **w5 5a 的既有测试脆弱性（非 W7 回归，数据正确性未受影响）**：首轮 w5 回归
@@ -497,7 +497,7 @@ RAVENFS_NS=~/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
     自洽旧态，再返回负值（不谎报、不留半提交 inode）。
 
 
-- **M1 现场验收结果（2026-10-28，主会话执行）**：`src/tests/m1_accept.sh -n 3`
+- **M1 现场验收结果（2026-10-28，主会话执行）**：`tests/host/m1_accept.sh -n 3`
   ——每轮固定 UUID 重建测试卷 → TCG（`--timeout 300`）→ 串口断言
   `sink rc=0` + `log persisted size=… xxh64=…` → 宿主 `ravenfs_readback_verify`
   读回 `/init.log` 并与串口值比对：
@@ -675,7 +675,7 @@ inode 上限 = pieces×32 = 1024 —— 日志每天写一个新文件，约 100
   `RAVENFS_NS=…/ravenfs-data-rfsport.img`，共享镜像一字节不动；忘带 = 落到共享
   测试卷（仍是测试数据，不是真盘）。⚠️ 同 UUID 的代价：在真机上以裸机/直通方式
   启动本构建会命中真盘，需自行确认分区的挂载状态。
-- **M1 验收脚本**：`src/tests/m1_accept.sh` 默认 `UUID` 同步为 `5c9c74b8-…`，
+- **M1 验收脚本**：`tests/host/m1_accept.sh` 默认 `UUID` 同步为 `5c9c74b8-…`，
   每轮仍用 `mk-ravenfs-ns.sh --force` 重建**分支镜像**，不碰共享卷。
 - **构建独占**：`initramfs-builder` 的 `PROJECT_ROOT` 缺省 = config 所在目录
  （config 不再写死绝对路径）；`tcg-trace.sh`/`kvm-run.sh`/`run-ci.sh` 的 kernel
@@ -686,7 +686,7 @@ inode 上限 = pieces×32 = 1024 —— 日志每天写一个新文件，约 100
 
 - `.gitignore:49` 的 `*.cmake` 通配误伤 `cmake/{toolchain,compile-options,interface-flags}.cmake`
   ——构建必需却未入库（worktree 里需从 master 手工复制）。
-- `unifont_embed.cpp` 的 `.incbin` 输入 `src/tests/assets/unifont_{plane0,width}.bin`
+- `unifont_embed.cpp` 的 `.incbin` 输入 `src/console/assets/unifont_{plane0,width}.bin`
   因 `.gitignore` 的 `tests/` 规则整体未入库——**kernel.elf 的构建依赖未跟踪文件**。
 - `src/memory/{Makefile,cmake_install.cmake}` 是 CMake 生成物却被跟踪，含绝对路径，
   任何非 master 路径的源码内构建都会弄脏它们。
@@ -702,7 +702,7 @@ punch/truncate 通用，一律不裁剪。其余任何需要缩水的地方，�
 **统一验收门（每个 W 全过才允许 commit）**：
 
 1. `make init.elf` 零错误（源码内构建，产物落工作树根）；
-2. 宿主测试：对应自测/单测 PASS + ASan/UBSan 零报告（`src/tests/`，刻意 gitignore，只存工作区）；
+2. 宿主测试：对应自测/单测 PASS + ASan/UBSan 零报告（`tests/host/`，刻意 gitignore，只存工作区）；
 3. **系统测试（业务舞台）**：TCG 跑真实 `init_leave_with_log` → `init_leave_with_log_sink`
  （`src/init/util/leave_with_log.cpp` 正式路径），串口断言该 W 的 stage 标记/rc 且无 panic；
    W3–W6 sink 一律返回负值（载荷尚未完整落盘，不谎报成功），W7 才允许 rc=0；

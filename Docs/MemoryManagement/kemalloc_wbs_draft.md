@@ -48,7 +48,7 @@ TU 本体只依赖一个很薄的移植层，禁止直接 include 内核私有�
 | `fatal(msg)` | `panic_v2` | `abort()` + 打印 |
 | `log(msg)` | `pr_info` | `fprintf(stderr)` |
 
-构建：CMake 静态库 `kemalloc`；`src/tests/` 用宿主 flags 链接它，内核镜像用
+构建：CMake 静态库 `kemalloc`；`tests/host/` 用宿主 flags 链接它，内核镜像用
 内核 flags 链接它。同一份 `.cpp` 不得有 `#ifdef KERNEL` 分支（**除**移植层）。
 
 ### 1.2 用户态没有真 `cli` —— 处理方案（PM 决策）
@@ -279,7 +279,7 @@ TU 本体只依赖一个很薄的移植层，禁止直接 include 内核私有�
 | M4 辞旧 | ✅（代码） | `67db800` + `f26372d`；旧 HCB/bitmap/测试删除，`kpoolmemmgr_t` 收缩为 facade；M1/TCG/kshell-ci/KVM M3 复跑绿。**spec 升级待冷却** |
 
 代码位置：核心 `src/memory/kemalloc/`、头文件 `src/include/memory/kemalloc/`、
-宿主移植层与测试 `src/tests/kemalloc/`。
+宿主移植层与测试 `tests/host/kemalloc/`。
 
 ### 7.1.1 M3 验收记录（2026-12-12）
 
@@ -328,7 +328,7 @@ TU 本体只依赖一个很薄的移植层，禁止直接 include 内核私有�
 ### 7.3.1 M4 辞旧记录（2026-12-12）
 
 - 删除 `kpoolmemmgr_HCBv2.cpp`、`test_kpoolmemmgr/`、`kpool_bitmap_test.cpp`；
-  `src/memory/CMakeLists.txt` / `src/tests/Makefile` 同步。
+  `src/memory/CMakeLists.txt` / `tests/host/Makefile` 同步。
 - `kpoolmemmgr_t` 收缩为 facade：`kalloc/kfree/realloc/clear` → kemalloc；
   `multi_heap_enable` → `kemalloc::enable`；`get_usage` → kemalloc snapshot。
 - 复跑：M1 三档、内核 flags、`build_image.sh`、TCG `##KSH_READY##`、

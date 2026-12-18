@@ -23,7 +23,7 @@
 1. **阶段 B 顺序风险（高）**：计划文档把 B4“释放原始 initramfs”排在 B5“运行期消费者迁 VFS”之前；A2 后运行期仍有 4 处消费者读原始镜像。实际施工必须把 B5 迁移放到 B4 释放之前，否则释放即悬垂。
 2. **panic MVP 未实跑（中）**：本次验收只通过日志/映射校验间接确认 trampoline 与字体元数据，未在 `panic.mvp=1` 下真正跳入 `panic.elf`；A1 重排了 trampoline 落位与字体提取路径，建议阶段 B 前或 B 收口时补一次实跑冒烟。
 
-另：原 `src/tests/init_asset_registry_test.cpp` 未入库的问题已由设计方裁决——该类“厕纸型”宿主测试删除即可，不入库、不再要求维护；已删除文件与 `src/tests/Makefile` 中的目标，并在施工指导中移除相关条目。
+另：原 `tests/host/init_asset_registry_test.cpp` 未入库的问题已由设计方裁决——该类“厕纸型”宿主测试删除即可，不入库、不再要求维护；已删除文件与 `tests/host/Makefile` 中的目标，并在施工指导中移除相关条目。
 
 ---
 
@@ -51,8 +51,8 @@ A4 总验收（PM 独立复跑）：
 
 ### 2.1 宿主测试改了但未进提交（A1/A2）——已裁决删除
 
-- 现象：`src/tests/init_asset_registry_test.cpp` 在基线即处于工作区但未被 git 跟踪；`.gitignore:123` 的 `tests/` 规则把它忽略了。A1/A2 对其更新了 corpus/冲突表（本地 `PASS=43 FAIL=0`），但没有 force-add，因此提交历史里没有这个文件。
-- 设计方裁决（2026-12-14）：此类“厕纸型”测试删除即可——每个 AI 可独立按原算法重写，真要入库需要维护大量宿主桩，成本不值。已删除 `src/tests/init_asset_registry_test.cpp`（含其构建产物）、`src/tests/Makefile` 对应目标与 clean 条目，并同步移除施工指导中的相关条目；A1/A2 历史 commit message 不回改。
+- 现象：`tests/host/init_asset_registry_test.cpp` 在基线即处于工作区但未被 git 跟踪；`.gitignore:123` 的 `tests/` 规则把它忽略了。A1/A2 对其更新了 corpus/冲突表（本地 `PASS=43 FAIL=0`），但没有 force-add，因此提交历史里没有这个文件。
+- 设计方裁决（2026-12-14）：此类“厕纸型”测试删除即可——每个 AI 可独立按原算法重写，真要入库需要维护大量宿主桩，成本不值。已删除 `tests/host/init_asset_registry_test.cpp`（含其构建产物）、`tests/host/Makefile` 对应目标与 clean 条目，并同步移除施工指导中的相关条目；A1/A2 历史 commit message 不回改。
 
 ### 2.2 A1 新增资产的布局与校验强度超出文档建议的最低要求
 
@@ -87,7 +87,7 @@ A4 总验收（PM 独立复跑）：
 
 ## 3. 技术债
 
-1. **被忽略的宿主测试源文件（已裁决删除）**：`src/tests/init_asset_registry_test.cpp` 已按设计方意见删除——算法是核心，测试可由每个 AI 独立重写，不为入库维护大量宿主桩（见 2.1）。
+1. **被忽略的宿主测试源文件（已裁决删除）**：`tests/host/init_asset_registry_test.cpp` 已按设计方意见删除——算法是核心，测试可由每个 AI 独立重写，不为入库维护大量宿主桩（见 2.1）。
 2. **资产名写死尺寸的维护成本**：`kernel_low_segments blob 0x108`、`kernel_font_meta blob 0x28` 的名字尺寸、`abi/boot.h` 的 `static_assert`、`asset_names::all[]` 注释三处需手动一致；后续改结构容易漏改（按设计方裁决，不为该资产表维护入库宿主单测）。
 3. **`kimg_4_sges` 历史命名（已处理）**：按审核意见已改名为 `kernel_4_sges`，并清理 `phase_4_panic_prepare.cpp` / `panic_dump.cpp` / `abi/panic_v2.h` / 相关文档与 postmortem selftest 注释中的旧名；`kernel_log.txt` 为历史日志不改。
 4. **低半段 trampoline 契约存在“section 校验”和“PT_LOAD 拷贝”两条描述（已处理）**：Phase 3a 现已记录 `.panic_trampoline` section 的 addr/offset/size，并在低半 PT_LOAD 装载时强校验：覆盖段必须可执行、把 `[sh_addr, sh_addr+sh_size)` 纳入 `p_filesz` 范围，且 `p_offset + (sh_addr - p_vaddr) == sh_offset`；不满足即 fail-closed。section 校验与真正写入 0x80000 的字节自此同一口径。
@@ -122,7 +122,7 @@ A4 总验收（PM 独立复跑）：
 
 ## 5. 待设计方拍板项
 
-- [x] `src/tests/init_asset_registry_test.cpp`：已按设计方裁决删除，不入库、不再维护。
+- [x] `tests/host/init_asset_registry_test.cpp`：已按设计方裁决删除，不入库、不再维护。
 - [x] `kimg_4_sges` 命名债与 trampoline section/PT_LOAD 一致性校验：已按审核意见处理。
 - [ ] 阶段 B 执行顺序是否调整为 **B2 → B3 → B5 迁移 → 确认无消费者 → B4 释放**（或保留文档顺序但在 B4 增加硬门禁）。
 - [ ] 是否在进入阶段 B 前补一次 `panic.mvp=1` 实跑冒烟验收。

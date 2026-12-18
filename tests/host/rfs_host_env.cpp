@@ -2,7 +2,7 @@
  * rfs_host_env.cpp — 宿主测试专用的 `rfs_env_t` 实现（见头文件口径）
  *
  * 编译（单独验编译）：
- *   g++ -std=c++23 -I src/include -c src/tests/rfs_host_env.cpp
+ *   g++ -std=c++23 -I src/include -c tests/host/rfs_host_env.cpp
  *
  * 设计取舍：
  *   · 静态存储 + 进程生命周期：宿主测试一次挂载/多次重挂共享同一份 env，

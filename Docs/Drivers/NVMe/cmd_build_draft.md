@@ -141,7 +141,7 @@ offline 命令，`offline()` 在 `state != CTRL_READY` 时直接早退。本刀�
 
 基线 worktree 留在 `/tmp/opencode/nvme_baseline`（`git worktree`，含被
 `.gitignore` 排除的 `cmake/*.cmake`、`outsbmodules/gnu-efi`、
-`src/tests/assets/*.bin` 补件），要清理就 `git worktree remove --force`。
+`src/console/assets/*.bin` 补件），要清理就 `git worktree remove --force`。
 
 ## 6. 未决项（按严重度）
 
@@ -156,5 +156,5 @@ offline 命令，`offline()` 在 `state != CTRL_READY` 时直接早退。本刀�
 3. **AER 仍绕过正常提交路径**（直接写 `sq_ring`），构造层只是让它不再手拼字段。
 4. **kernel 侧 BlockDevice 仍是低级 C 结构**，代理 / 工厂 / 同步-异步-批量
    提交原语都还在设计阶段。
-5. 宿主侧还没有针对 L0 的单元测试（`src/tests/` 允许宿主编译）；纯函数已经
+5. 宿主侧还没有针对 L0 的单元测试（`tests/host/` 允许宿主编译）；纯函数已经
    具备这个条件，可在下一刀补位域快照测试。

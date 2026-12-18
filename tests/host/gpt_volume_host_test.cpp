@@ -12,7 +12,7 @@
  *
  * 构建（与 m1_accept 的 readback 工具同风格）：
  *   g++ -std=c++23 -g -O0 -I src/include \
- *       src/tests/gpt_volume_host_test.cpp \
+ *       tests/host/gpt_volume_host_test.cpp \
  *       src/init/core_hardwares/gpt.cpp \
  *       src/init/core_hardwares/partition_device.cpp \
  *       src/init/ravenfs/rfs_volume.cpp \

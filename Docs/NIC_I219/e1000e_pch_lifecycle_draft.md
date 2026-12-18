@@ -200,7 +200,7 @@ verdict PASS (3/3)   RESULT=KSHELL   pcap = 3 × 25B 广播帧
 宿主侧还有一条契约测试（不需要 QEMU/内核）：
 
 ```sh
-cd src/tests && make run_e1000e_pch_classify
+cd tests/host && make run_e1000e_pch_classify
 # 16 个 device id 分档（含 0x550b→mtp、0x10d3→generic、
 # CNP/ICP/CMP10-11→cnp、CMP12→spt）+ 关键 PHY/FWSM 常量 static_assert；
 # 输出 “e1000e pch classify: PASS”

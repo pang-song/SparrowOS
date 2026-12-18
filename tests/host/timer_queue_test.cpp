@@ -13,7 +13,7 @@
  *
  * 编译（宿主；ASAN+UBSAN 是判据的一部分，不许关）：
  *   g++ -std=c++23 -O2 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
- *       -I src/include src/tests/timer_queue_test.cpp \
+ *       -I src/include tests/host/timer_queue_test.cpp \
  *       -o /tmp/opencode/timer_queue_test
  *
  * 运行：

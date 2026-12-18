@@ -552,8 +552,8 @@ spdb-run --strict "tmpfs_test reset"
 
 ```
 spdbd --link qemu:127.0.0.1:12345 ... &
-SPDB_SOCKET=... tmpfs_test_spdb.py tests/tmpfs/0.2.0/basic.tmt
-SPDB_SOCKET=... tmpfs_test_spdb.py tests/tmpfs/0.2.0/rename.tmt
+SPDB_SOCKET=... tmpfs_test_spdb.py scripts/kshell/tmpfs/0.2.0/basic.tmt
+SPDB_SOCKET=... tmpfs_test_spdb.py scripts/kshell/tmpfs/0.2.0/rename.tmt
 ...
 ```
 

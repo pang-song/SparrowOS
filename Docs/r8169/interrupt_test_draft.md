@@ -1154,7 +1154,7 @@ nm -uC build*/.../r8169_core_*.o | \
 nm -C init.elf panic.elf | grep -E 'r8169::kernel::' && fail
 ```
 
-另加一个宿主链接测试：核心 + fake platform（`src/tests/`），
+另加一个宿主链接测试：核心 + fake platform（`tests/host/`），
 用 `-DR8169_CORE_TU` 编译，不提供任何 kernel 头；链接通过 = 核心没有
 偷偷依赖世界。
 
@@ -1281,7 +1281,7 @@ nm -C init.elf panic.elf | grep -E 'r8169::kernel::' && fail
 - 不做：任何事件位、任何 ISR 逻辑。
 - 落地状态（2026-11-08）：
   - `kernel/r8169_msix_decode.{h,cpp}`：**纯**解码（吃 256 B 配置空间快照），
-    宿主单测 `src/tests/r8169_msix_decode_test.cpp` 与 kernel.elf 编同一份源码；
+    宿主单测 `tests/host/r8169_msix_decode_test.cpp` 与 kernel.elf 编同一份源码；
   - `kernel/r8169_kernel_msix.{h,cpp}`：映射表 → 全表项 Mask → 申请向量 →
     编程 entry 0（保持 Mask）→ `Enable|FunctionMask`；
   - 表在 **BAR4**（`kernel_locate` 只映射第一个内存 BAR＝BAR2），所以 MSI-X

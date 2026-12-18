@@ -262,7 +262,7 @@ target_link_libraries(kernel.elf PRIVATE
 target_link_options(kernel.elf PRIVATE ${KERNEL_LINK_OPTS})
 # SCREEN 前端/字体 blob：.incbin 绝对路径（font_packer 产物，与 host 测试同源）
 target_compile_definitions(kernel.elf PRIVATE
-    UNIFONT_BLOB_DIR="${CMAKE_SOURCE_DIR}/src/tests/assets"
+    UNIFONT_BLOB_DIR="${CMAKE_SOURCE_DIR}/src/console/assets"
 )
 
 # ─────────────────────────────────────────────────────

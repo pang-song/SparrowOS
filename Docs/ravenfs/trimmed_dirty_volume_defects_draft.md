@@ -438,7 +438,7 @@ overlay 转成 raw 再挂载一次即可稳定复现。
 | 脏卷夹具 | ✅ 已就绪（`/mnt/huge_data/rfs_stress/frag.img`，24 GB 目录） |
 | 转储写入 | ⛔ 未执行（被 D3 + D4 挡住） |
 | audit 基线 | ⚠️ 有 D2 造成的 `btree_bad=1`（删除路径，非 trimmed） |
-| 工作区实验补丁 | 未提交：`rfs_alloc.cpp`（去 fr 项）、`rfs_iplane.cpp`（上限 1M + 诊断日志）、`src/tests/ravenfs_trimmed_selftest.cpp`（`memdump` / `space` 模式） |
+| 工作区实验补丁 | 未提交：`rfs_alloc.cpp`（去 fr 项）、`rfs_iplane.cpp`（上限 1M + 诊断日志）、`tests/host/ravenfs_trimmed_selftest.cpp`（`memdump` / `space` 模式） |
 
 实验补丁只用于取证，**不作为修复提交**；正式修复按本文 D1–D4 的验收重做。
 
@@ -472,7 +472,7 @@ $A /tmp/t.img audit --verbose  # [AUDIT][BAD] ... 根内部仅 1 孩子（待收
 
 # D3/D4：trimmed 挂载脏卷（宿主构建：逐个列出 .cpp，勿带 rfs_platform_init.cpp）
 g++ -std=c++23 -DUSER_MODE -O2 -I kernel/src/include -I $R/include \
-    kernel/src/tests/ravenfs_trimmed_selftest.cpp \
+    kernel/tests/host/ravenfs_trimmed_selftest.cpp \
     kernel/src/init/ravenfs/rfs_io.cpp \
     kernel/src/init/ravenfs/rfs_mount.cpp \
     kernel/src/init/ravenfs/rfs_alloc.cpp \

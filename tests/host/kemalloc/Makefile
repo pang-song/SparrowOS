@@ -6,9 +6,9 @@
 #   make compile-kernel-flags 核心 TU 用内核 flags 只编译（不链接）
 
 CXX      ?= g++
-ROOT     := ../..
-INC      := $(ROOT)/include
-CORE_DIR := $(ROOT)/memory/kemalloc
+ROOT     := ../../..
+INC      := $(ROOT)/src/include
+CORE_DIR := $(ROOT)/src/memory/kemalloc
 CORE     := sc slab meta_pool pagemap bins extent cache sweeper kemalloc
 CORE_SRC := $(addprefix $(CORE_DIR)/,$(addsuffix .cpp,$(CORE)))
 

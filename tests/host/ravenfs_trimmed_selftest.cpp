@@ -20,8 +20,8 @@
  *
  * 编译（宿主，kernel/ 下）：
  *   g++ -std=c++23 -DUSER_MODE -g -O1 -fsanitize=address,undefined -I src/include \
- *       src/tests/ravenfs_trimmed_selftest.cpp \
- *       src/tests/rfs_host_env.cpp src/tests/rfs_lock_host.cpp \
+ *       tests/host/ravenfs_trimmed_selftest.cpp \
+ *       tests/host/rfs_host_env.cpp tests/host/rfs_lock_host.cpp \
  *       src/init/ravenfs/rfs_io.cpp src/init/ravenfs/rfs_mount.cpp \
  *       src/init/ravenfs/rfs_alloc.cpp src/init/ravenfs/rfs_alloc_core.cpp \
  *       src/init/ravenfs/rfs_iplane.cpp src/init/ravenfs/rfs_dentry.cpp \
@@ -1587,7 +1587,7 @@ void w4_suite(blk::device* dev)
 /* ════════════════════════════════════════════════════════════════
  * W5 套件：inline / direct 数据面（pwrite/pread/lseek/cursor/洞/RMW/
  * 尾锚定/部分认领/truncate(0) 回收/失败原子性）
- * 要求 fresh 卷；`selftest <img> w5`。测试只存在工作区（src/tests/ gitignore）。
+ * 要求 fresh 卷；`selftest <img> w5`。测试只存在工作区（tests/host/ gitignore）。
  * ════════════════════════════════════════════════════════════════ */
 namespace {
 
@@ -2415,7 +2415,7 @@ void w5_suite(fake_device* dev)
 /* ════════════════════════════════════════════════════════════════
  * W6 套件：extent B+tree（map/unmap/分裂/平衡）+ punch + 通用 truncate
  *
- * 要求 fresh 卷；`selftest <img> w6`。测试只存在工作区（src/tests/ gitignore）。
+ * 要求 fresh 卷；`selftest <img> w6`。测试只存在工作区（tests/host/ gitignore）。
  *
  * 卷碎片化手段（不改分配器代码，用 occupy_tail 精确占位）：
  *   · stride=512：数据区每 512 块占 1 块 → 不存在 512 块（2MiB）连续段；

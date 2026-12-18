@@ -61,7 +61,7 @@ target_link_options(panic.elf PRIVATE ${PANIC_LINK_OPTS})
 
 # unifont_embed.cpp 用 .incbin 绝对路径（与 kernel.elf 同一份定义）。
 target_compile_definitions(panic.elf PRIVATE
-    UNIFONT_BLOB_DIR="${CMAKE_SOURCE_DIR}/src/tests/assets"
+    UNIFONT_BLOB_DIR="${CMAKE_SOURCE_DIR}/src/console/assets"
 )
 
 # ── 产物落点：回到拆分前的路径 ───────────────────────

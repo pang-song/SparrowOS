@@ -116,7 +116,7 @@ start_mileage = mileage - valid_bytes      # 最老一条可能已被覆盖一�
 - **文件时间 1970**：那是 RavenFS inode 时间戳的历史遗留（已在 `d56793f` 修复，
   旧文件不追溯回填），与日志内容无关；判断"哪次实验"请看 `# leave_with_log` 头块
   与 `rowhammer:` 等业务标记。
-- 本工具只解析**单文件**；要直接从盘上卷里取，先用 `src/tests/ravenfs_readback_verify.cpp`
+- 本工具只解析**单文件**；要直接从盘上卷里取，先用 `tests/host/ravenfs_readback_verify.cpp`
   编译出的 readback 工具按名字读回，再喂给本工具。
 
 ## 自测

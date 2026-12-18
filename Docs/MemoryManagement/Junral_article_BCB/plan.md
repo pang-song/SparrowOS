@@ -21,10 +21,10 @@ Junral_article_BCB/
 ├── junral_draft.docx          ← 转换为 .docx 后输出
 └── refs/                      ← 引用文献 PDF（可选）
 
-# 实验代码存放于内核 src/tests/，而非本项目目录
-# kernel/src/tests/benchmark_triple.h/cpp <- 三路对比框架 (新增)
-# kernel/src/tests/netty_simulator.h/cpp  <- Netty 模拟器 (新增)
-# kernel/src/tests/BCB_foundation_test.cpp <- 已有, 保留
+# 实验代码存放于内核 tests/host/，而非本项目目录
+# kernel/tests/host/benchmark_triple.h/cpp <- 三路对比框架 (新增)
+# kernel/tests/host/netty_simulator.h/cpp  <- Netty 模拟器 (新增)
+# kernel/tests/host/BCB_foundation_test.cpp <- 已有, 保留
 ```
 
 ---
@@ -103,9 +103,9 @@ Junral_article_BCB/
 
 | 组件 | 存放路径 | 预估代码行 |
 |------|---------|-----------|
-| `netty_simulator.h/cpp` | `kernel/src/tests/` | ~200 |
-| `benchmark_runner.h/cpp` | `kernel/src/tests/` | ~150 |
-| trace 生成器 | `kernel/src/tests/` (嵌入 benchmark_runner) | ~50 |
+| `netty_simulator.h/cpp` | `kernel/tests/host/` | ~200 |
+| `benchmark_runner.h/cpp` | `kernel/tests/host/` | ~150 |
+| trace 生成器 | `kernel/tests/host/` (嵌入 benchmark_runner) | ~50 |
 | CMakeLists.txt 更新 | `kernel/CMakeLists.txt` | 微调 |
 
 ### Netty 算法 YY

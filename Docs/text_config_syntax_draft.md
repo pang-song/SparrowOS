@@ -206,7 +206,7 @@ boot.cfg: applied=10 foreign=2 unknown=0 invalid=0 status=ok
 | 运行期 blob 来源（三端唯一事实源） | init Phase 2.5 解包区；bbs v10 交 `boot_cfg_pa` + `boot_cfg_size` |
 | 构建期打包（源文本 → blob） | `host_tools/boot_cfg_blob_builder/`（只做文本 → blob） |
 | 镜像装配 | `host_tools/initramfs_builder/`（不做文本规范化，blob 由前一步生成；旧 `host_tools/initramfs_builder` 已随 B6 退役） |
-| 宿主验收 | `src/tests/text_cfg_test.cpp` |
+| 宿主验收 | `tests/host/text_cfg_test.cpp` |
 | CI 后补（只改副本里的 `/boot.cfg.blob`） | `dev_tools/kshell-ci/initramfs_patch_bootcfg.py` |
 
 新增一个键 = **两处**：

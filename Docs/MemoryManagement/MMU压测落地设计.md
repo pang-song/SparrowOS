@@ -186,7 +186,7 @@ slot/canary 调度测试语义——整段换成 MMU 场景。**旧场景由 git
 
 ## 10. 与既有基建的边界
 
-- `src/tests/`（USER_MODE，g++ 宿主）只覆盖 FPA/BCB/HCB/kpoolmemq 与 **VM_DESC 记账**
+- `tests/host/`（USER_MODE，g++ 宿主）只覆盖 FPA/BCB/HCB/kpoolmemq 与 **VM_DESC 记账**
   （已有 `kspace_vm_table_test.cpp` 的独立复刻）；三接口的 **TLB/invlpg/IPI 在宿主 USER_MODE 走 mmap，无意义**
   ⇒ **I-3..I-11、I-PF 必须 guest**。
 - 可选宿主件：`alloc_available_space()` VA 分配器单测（纯记账，可测）。

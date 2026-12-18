@@ -7,7 +7,7 @@
  * 设施**：帧分配 / 映射 / 时基通过 4 个 `extern "C"` 钩子注入，
  *   · kernel 实现：`src/fs/tmpfs/pages_kernel.cpp`
  *     （FreePagesAllocator + PHYACC_VA + ktime）；
- *   · 宿主单测：`src/tests/tmpfs_host_test.cpp` 提供 malloc 桩。
+ *   · 宿主单测：`tests/host/tmpfs_host_test.cpp` 提供 malloc 桩。
  * 这样 `pages.cpp` 可以被宿主测试直接链接，不需要伪造 FPA / 页表窗口。
  *
  * 语义（契约来源 §3.9 / §3.10 / §5.2；H-3 / D11）：

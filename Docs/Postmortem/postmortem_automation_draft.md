@@ -421,7 +421,7 @@ FNV-1a），登记为资产 `"kernel_build_id_struct blob 0x70"`；Phase 4 原�
 
 | 档 | 场景 | 判据 |
 |---|---|---|
-| 宿主单测 | `facts.json` 解析 / 2×2 判读 / 事件 schema 与"无锚点分轨" | `src/tests/` 全绿 |
+| 宿主单测 | `facts.json` 解析 / 2×2 判读 / 事件 schema 与"无锚点分轨" | `tests/host/` 全绿 |
 | TCG | `--dump-always --mkcore` 抓一份 KSHELL 态 dump | stage 0/1/2/3 全 `ok`；gdb 能读 `.bss` 全局；不接适配器时时间线只给 dump 骨架（不算失败） |
 | TCG | 启动日志（前日志时代） | 三处 `kernel identity` 行的 `build_id` 与 `readelf -n kernel.elf` 逐字节一致：`Phase 3a`（init 加载时）、`panic_prepare ... handed=yes`（bbs 交接）、`[self_introspection]`（kernel.elf 自述） |
 | TCG | 故意把 `--elf` 换成另一份 kernel.elf | gate B 拒跑；`--allow-mismatch` 出报告且带水印 |

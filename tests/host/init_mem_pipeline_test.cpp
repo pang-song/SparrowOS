@@ -32,7 +32,7 @@
 //   ./init_mem_pipeline_test neg_no_image <json>     漏声明 init 映像 → 必须 -7
 //   ./init_mem_pipeline_test neg_no_nav <json>       漏回灌导航     → 必须 -6
 //
-// 编译/运行：cd src/tests && make run_init_mem_pipeline
+// 编译/运行：cd tests/host && make run_init_mem_pipeline
 // ════════════════════════════════════════════════════════════════
 
 #include "init/pages_alloc.h"

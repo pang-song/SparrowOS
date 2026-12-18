@@ -13,7 +13,7 @@
 //                              本 binary 内 mem* 符号由 wheels.asm 提供）
 //        · glibc               dlsym(RTLD_NEXT) 找到的真实 libc 实现
 //
-// 构建入口：src/tests/Makefile 的 run_wheels_host_test 目标。
+// 构建入口：tests/host/Makefile 的 run_wheels_host_test 目标。
 
 #include <cstddef>
 #include <cstdint>

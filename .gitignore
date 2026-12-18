@@ -119,11 +119,11 @@ tmp.txt
 *secret*.txt
 *_token*.txt
 
-# ── 测试输出目录 ─────────────────────────────────
-# tests/ 根下的产物（如 rb_map_test 二进制）忽略；
-# 用户态测试程序源码在 userland/0.0/，不受此规则影响。
-tests/
-# 独立宿主工具的源码级测试脚本（不是测试产物）
+# ── 测试树 ───────────────────────────────────────
+# tests/ 现在是正式源码树（tests/host 宿主单测）；运行期 kshell/.tmt 脚本在 scripts/kshell/。
+# 注意不要写裸 `tests/`：那会匹配任意层级的 tests 目录并静默吞掉新源码。
+# 宿主编译产物由 tests/host/.gitignore 负责收口。
+# host_tools 内嵌的源码级测试脚本显式放行。
 !host_tools/initramfs_builder/tests/
 !host_tools/initramfs_builder/tests/**
 
@@ -153,4 +153,4 @@ Docs/Strategy/2026-09-20_参赛决策心路*
 /.build.lock
 
 # ── 旧测试二进制（源码在 test_main.cpp；产物不入库）──
-/src/tests/test_kpoolmemmgr/test_kpoolmemmgr
+/tests/host/test_kpoolmemmgr/test_kpoolmemmgr

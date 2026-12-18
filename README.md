@@ -94,7 +94,7 @@ out/human/
   - **CI_MAGICBP**：魔法断点 + gdb 调试前端（保留能力门）
 - 日志卷：RavenFS 2.0 trimmed 日志后端，按 `/boot.cfg` 的 UUID 选卷并落盘
 - SpDB 宿主工具集：`dev_tools/spdb/`（`spdbd` / `spdb-run` / `spdb-tail` / `spdb-status` / `spdb-emu`）
-- `.tmt` 数据依赖测试：`tests/tmpfs/0.2.0/*.tmt`，由 `dev_tools/kshell-ci/tmpfs_test_spdb.py` 驱动
+- `.tmt` 数据依赖测试：`scripts/kshell/tmpfs/0.2.0/*.tmt`，由 `dev_tools/kshell-ci/tmpfs_test_spdb.py` 驱动
 
 ### 2.7 配置与文本键值
 
@@ -170,8 +170,8 @@ scripts/mk_vm_resources.sh     # 生成 vm_resources/{OVMF.fd,machine.cfg,A.qcow
 
 ```bash
 # 默认 CI：.tmt 输入，SPDB_NET + e1000e（与实体机同源），可切 tcg/kvm
-scripts/run/run-ci.sh --accel tcg tests/tmpfs/0.2.0/basic.tmt
-scripts/run/run-ci.sh --accel kvm tests/tmpfs/0.2.0/basic.tmt
+scripts/run/run-ci.sh --accel tcg scripts/kshell/tmpfs/0.2.0/basic.tmt
+scripts/run/run-ci.sh --accel kvm scripts/kshell/tmpfs/0.2.0/basic.tmt
 
 # TCG 时序取证：默认 kshell.frontend=0（不起 kshell），正常锚点 ##KSH_ABSENT##
 scripts/run/tcg-trace.sh --tag hunt --timeout 90 --dump-vmcore
@@ -199,11 +199,11 @@ scripts/run/human_launch.sh Release
 
 ```bash
 # 宿主单测（宿主编译器；产物在 build*/，不受内核工具链约束）
-make -C src/tests run_abi_layout run_vfs_host run_tmpfs_host
+make -C tests/host run_abi_layout run_vfs_host run_tmpfs_host
 
 # TCG/KVM CI（.tmt 数据依赖测试，SPDB 驱动）
-scripts/run/run-ci.sh --accel tcg tests/tmpfs/0.2.0/basic.tmt
-scripts/run/run-ci.sh --accel kvm tests/tmpfs/0.2.0/basic.tmt
+scripts/run/run-ci.sh --accel tcg scripts/kshell/tmpfs/0.2.0/basic.tmt
+scripts/run/run-ci.sh --accel kvm scripts/kshell/tmpfs/0.2.0/basic.tmt
 
 # TCG 冒烟/取证（默认无 kshell；正常 RESULT=BOOT_OK REASON=MATCH）
 scripts/run/tcg-trace.sh --timeout 60
@@ -230,6 +230,7 @@ kernel/
 │   ├── mk_vm_resources.sh         现场生成 vm_resources
 │   ├── vm_stage_disk.sh           A 盘工作副本 + ESP 装载
 │   ├── vm_qemu_args.py            machine.cfg → QEMU argv
+│   ├── kshell/                    .tmt 与顺序 kshell 脚本（tmpfs/0.2.0/*.tmt 等）
 │   └── run/                       仅 3 个运行阶段启动脚本
 │       ├── run-ci.sh              默认 CI（e1000e + SPDB + .tmt，tcg/kvm）
 │       ├── tcg-trace.sh           TCG 时序取证（默认无 kshell）
@@ -251,19 +252,18 @@ kernel/
 │   ├── firmware/                  ACPI / UEFI RT
 │   ├── kshell_v2/                 shell 核心 / 前端 / help / 会话环境
 │   ├── log/                       printk / formatter / 环形日志缓冲
-│   ├── console/                   textConsole / shell_screen / 字体
+│   ├── console/                   textConsole / shell_screen / 字体（assets 含 unifont blob）
 │   ├── debug/                     kptrace / fullmemdump / debug_cap
 │   ├── boot_cfg_praser/           boot.cfg 共享解析核心
 │   ├── utils/                     纯叶子通用工具（lock/bitmap/crc32/uuid/…）
 │   ├── include/                   全局头文件根
 │   ├── kmods/                     模块框架
-│   ├── tests/                     宿主单测
+│   ├── tests/                     内核态测试（kthreads，随 kernel.elf 编译）
 │   └── virtualzition_about/       虚拟化相关
+├── tests/host/                    宿主单测（宿主编译，不受内核工具链约束）
 ├── userland/{0.0,0.1}/            freestanding 用户程序与运行时
 ├── host_tools/                   构建链必需宿主工具：boot_cfg_blob_builder / initramfs_builder / ksym / src_loc / json_praser
 ├── dev_tools/                    开发/验证/取证工具（不参与构建）：spdb / postmortem / tcg-trace helper / …
-├── tests/tmpfs/0.2.0/*.tmt        CI 数据依赖测试脚本
-├── configs/                       默认/脚本专用配置
 ├── Docs/                          架构、纪律、草案、考古与取证文档
 ├── vm_resources/                  [gitignored] OVMF / A.qcow2 / machine.cfg
 ├── out/                           [gitignored] 构建产物

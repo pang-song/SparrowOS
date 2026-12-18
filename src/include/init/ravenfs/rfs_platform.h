@@ -11,7 +11,7 @@
  *   · panic.elf → src/panic/rfs_platform_panic.cpp
  *                 （panic_pmem_alloc + bbs 物理窗，mark=panic_property；
  *                  时间走 panic_time_now，与 panic 的取证时间戳同一个源）
- *   · 宿主自测  → aligned_alloc + VA 当 PA + CLOCK_REALTIME（src/tests）
+ *   · 宿主自测  → aligned_alloc + VA 当 PA + CLOCK_REALTIME（tests/host）
  *
  * 纪律：
  *   · 返回值只表示“拿到/没拿到”，不做重试；调用方负责回滚。

@@ -166,7 +166,7 @@ mem_map 状态数组 → phase_3b 登记 pages_arr 资产 → phase_4.5 翻 free
 
 - **幼年/成年态是中间 BCB 穿越设计的偶然复杂度**：草稿为「init 递交幼年位图、kernel 决断
   何时成年」构思了幼年态；状态数组穿越落地后运行时不再使用——`juvenile_alloc/free_order0`
-  仅存于测试路径（`src/tests/BCB_juvenile_test.cpp`），属遗留。
+  仅存于测试路径（`tests/host/BCB_juvenile_test.cpp`），属遗留。
 - **现实路径 = 收养 + 构造即成年**：FPA 初始化经 `interval_at()` 逐条解析全量区间 → 自行分桶
   （`min_bcb_order` 碎片丢弃）→ BCB 3-arg 构造时**逐页查 `page_frame_state_mgr` 账本写实
   order-0 叶子位图**（允许脏叶子）→ 构造函数内 `inherit_init`（幼年态 + `free_count[0]`）+

@@ -263,7 +263,7 @@ v5 的 `order_return` 已拒「双重释放 / 还进更大的空闲块 / 还一�
 并不是宣称的「与碎片化无关」；v5 回到 **1-bit 堆编码 + free_count 选阶 + 目标层 word
 扫描 + next-fit 游标**。
 
-**实测**（`src/tests/BCB_16g_stress`，v5，16 GiB / order-22，峰值 79.29% 占用、高碎片）：
+**实测**（`tests/host/BCB_16g_stress`，v5，16 GiB / order-22，峰值 79.29% 占用、高碎片）：
 
 | 动作 | 平均墙钟 | 吞吐 |
 |---|---|---|
@@ -588,7 +588,7 @@ kswapd_shrink(nr):
 - `Docs/MemoryManagement/BCB_foundation.md`、`BCB_v4.md`（v4 含 DFS，已否）
 - 代码：`src/include/memory/BCB_fnd_V5.h`、`src/memory/BCB_fnd_V5.cpp`、
   `src/include/memory/FreePagesAllocator.h`（`BCB_fnd_V5 fnd` 为默认底座）
-- 压测：`src/tests/BCB_16g_stress.cpp`（16 GiB / 79% 占用 / ~10 Mops/s，PASS）
+- 压测：`tests/host/BCB_16g_stress.cpp`（16 GiB / 79% 占用 / ~10 Mops/s，PASS）
 - `Docs/vfs/vfs_0_2_draft.md` §10（切片与总体验收）
 - `Docs/LockDiscipline.md`（锁序）
 - 代码：`src/include/ummu/chunk.h`、`content_tree.h`、`host.h`；`src/ummu/ummu.cpp`；
