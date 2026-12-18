@@ -53,7 +53,7 @@ panic.elf（同一次开机，不重启）
 |---|---|
 | 页表重建 | `src/init/kernel_mmu.cpp`（init / panic 同一份） |
 | 堆算法 | `src/init/init_heap_v3.cpp`（同上） |
-| 转储执行体 | `src/utils/fullmemdump.cpp`（init 启动期 / panic / 以后 kernel 按需） |
+| 转储执行体 | `src/debug/fullmemdump.cpp`（init 启动期 / panic / 以后 kernel 按需） |
 | NVMe 驱动与 PRP | `src/init/core_hardwares/nvme_*.cpp` |
 | RavenFS 核心 | `src/init/ravenfs/rfs_*.cpp` |
 | 格式化 | `src/log/vprintkv2.cpp`（零依赖，三世界唯一 formatter） |
@@ -203,7 +203,7 @@ IDT/GDT → bbs 自指校验 → 串口 → 页框账本 → 128 MiB 堆 → MMU
 
 ---
 
-## 5. 转储执行体：`src/utils/fullmemdump.cpp`
+## 5. 转储执行体：`src/debug/fullmemdump.cpp`
 
 ### 5.0 转储闸门：`/boot.cfg` 的 `panic.dump`
 
@@ -424,6 +424,6 @@ pid 3 的 shootdown：5 个目标赶不上 → 500 ms 全局 deadline → panic
 | 预铺 | `src/init/phase_4_panic_prepare.cpp` |
 | 发动 | `src/arch/x86_64/boot/panic_v2.cpp`、`panic_trampoline.asm` |
 | 执行官 | `src/panic/main.cpp`（stage1/stage2）、`panic.ld`、`entry.asm` |
-| 转储执行体 | `src/utils/fullmemdump.cpp` |
+| 转储执行体 | `src/debug/fullmemdump.cpp` |
 | 页框账本 / MMU / 堆 / 栈 | `src/panic/panic_pmem.cpp`、`panic_mmu.cpp`、`panic_heap.cpp`、`panic_stack.cpp` |
 | 离线工具 | `Tools/vmcore-inspect/`、`Tools/tcg-trace/vmcore-mkcore.py` |

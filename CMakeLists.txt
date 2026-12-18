@@ -175,7 +175,7 @@ add_executable(kernel.elf
     src/init/initramfs_lookup.cpp
     src/init/init_fatal.cpp
     src/log/vprintkv2.cpp
-    src/utils/fullmemdump.cpp     # 三世界共用执行体：kernel.elf 侧由 rfs_trimmed dump 调用
+    src/debug/fullmemdump.cpp     # 三世界共用执行体：kernel.elf 侧由 rfs_trimmed dump 调用
     src/log/debug_tmp_ring_buff.cpp
     src/log/exec_log_slice.cpp
     src/kshell_v2/kshell_v2.cpp
@@ -190,7 +190,7 @@ add_executable(kernel.elf
     src/kshell_v2/kshell_v2_script.cpp
     src/console/unifont_embed.cpp
     src/console/shell_screen.cpp
-    src/utils/debug_cap.cpp
+    src/debug/debug_cap.cpp
     src/arch/x86_64/boot/kernel_entry.asm
     src/arch/x86_64/boot/ap_init_pemode_exceptions.asm
     src/arch/x86_64/boot/panic_v2.cpp
@@ -230,7 +230,7 @@ add_executable(kernel.elf
     src/os_error_definitions.cpp
     src/utils/bitmap.cpp
     src/utils/lock.cpp
-    src/utils/kptrace.cpp
+    src/debug/kptrace.cpp
     src/arch/x86_64/Processor/intel_cpuid.cpp
 
     src/memory/vm_interval_pages.cpp    # vm_interval::to_pages_info（三世界共用）

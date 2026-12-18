@@ -2,7 +2,7 @@
  * panic_dump.cpp — 把 panic 世界的事实翻译成 fullmemdump 的输入
  *
  * 执行体（ELF 布局 / 段白名单 / note 落盘顺序 / 1 MiB 分片）全在
- * `src/utils/fullmemdump.cpp`，本文件**不重复任何一条**。这里只做四件事：
+ * `src/debug/fullmemdump.cpp`，本文件**不重复任何一条**。这里只做四件事：
  *
  *   ⓪ 闸门零：/boot.cfg 的 `panic.dump` 档位（0 = 不转储；1 = 全量）。
  *      这是"要不要转"的总闸；后面的闸门都只回答"能不能转"。

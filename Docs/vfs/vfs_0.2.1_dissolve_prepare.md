@@ -233,7 +233,7 @@ kernel `.bss` 结构；`mem_init()` 后立即初始化。
 1. `src/init/phase_3b.cpp`
    - 删除 `build_ksymbols()` 与资产表 `asset_names::ksymbols` 项；
    - `initramfs movable` 仍保留（原始镜像在阶段 A/B 还需要）。
-2. kernel 新增私有存储（建议文件：`src/utils/kptrace.cpp` 或新 TU）：
+2. kernel 新增私有存储（建议文件：`src/debug/kptrace.cpp` 或新 TU）：
    - kernel `.bss` 放静态结构，例如：
      ```cpp
      struct ksym_private_file_t {
@@ -265,7 +265,7 @@ kernel `.bss` 结构；`mem_init()` 后立即初始化。
    - 删除 `init_panic_early_support` 中 `ksymbols movable` 的 `ksymmanager::Init`
      和缺资产 `boot_halt`；
    - 更新头部注释中“ksymmanager 早期就绪”的描述。
-6. `src/utils/kptrace.cpp` / `src/include/debug/kptrace.h`
+6. `src/debug/kptrace.cpp` / `src/include/debug/kptrace.h`
    - `ksymmanager::Init(vm_interval*, file_size)` / `relocate()` 按私有区间语义
      收敛；`get_phybase/get_virtbase` 若仍被命令使用，返回私有区间值；
    - `interrupt_kshell_commands.cpp` 的 `sym_name_of()` 保持接口不变；
@@ -632,7 +632,7 @@ make -C user_utils/initramfs_builder_v2 test
 | kernel 启动/内存 | `src/arch/x86_64/boot/kernel_entry.asm`、`basic_init.cpp`、`mem_init.cpp`、`exec_env_prepare.cpp`、`kinit.cpp` |
 | panic 交接/启动 | `src/arch/x86_64/boot/panic_v2.cpp`、`src/include/boot/panic_v2.h`、`src/include/abi/panic_v2.h` |
 | VFS/tmpfs | `src/vfs/view.cpp`、`src/vfs/kshell_view.cpp`、`src/fs/tmpfs/*`、`src/include/vfs/*` |
-| 符号表 | `src/utils/kptrace.cpp`、`src/include/debug/kptrace.h`、`src/arch/x86_64/Interrupts/interrupt_kshell_commands.cpp`、`x86_vecs_deliver_mgr.cpp` |
+| 符号表 | `src/debug/kptrace.cpp`、`src/include/debug/kptrace.h`、`src/arch/x86_64/Interrupts/interrupt_kshell_commands.cpp`、`x86_vecs_deliver_mgr.cpp` |
 | 运行期 initramfs 消费者 | `src/kshell_v2/kshell_v2_script.cpp`、`src/user/elf_image.cpp`、`src/user/uexec.cpp`、`src/net/netdev_bringup.cpp`、`src/arch/x86_64/core_hardwares/r8169/r8169_kshell_commands.cpp` |
 | 资产名/路由 | `src/include/abi/asset_names.h`、`src/include/abi/asset_route.h`、`src/include/abi/boot.h`、`src/arch/x86_64/boot/asset_view.cpp` |
 | 构建配置 | `configs/initramfs_config.json`、`var/initramfs_config.json` |

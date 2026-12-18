@@ -16,7 +16,7 @@ set(boot_util_SOURCE
     ${CMAKE_SOURCE_DIR}/src/arch/x86_64/core_hardwares/x86_arch/cmos_rtc.cpp          # CMOS 只读（RTC 绝对时间锚点）
     ${CMAKE_CURRENT_SOURCE_DIR}/uuid.cpp              # UUID 文本/二进制（RavenFS 卷标识）
     ${CMAKE_CURRENT_SOURCE_DIR}/crc32.cpp             # CRC32：RavenFS SB/fr + GPT
-    ${CMAKE_CURRENT_SOURCE_DIR}/fullmemdump.cpp       # 全量物理 RAM → vmcore
+    ${CMAKE_SOURCE_DIR}/src/debug/fullmemdump.cpp       # 全量物理 RAM → vmcore
     ${CMAKE_SOURCE_DIR}/src/memory/vm_interval_pages.cpp # vm_interval::to_pages_info
     ${CMAKE_SOURCE_DIR}/src/log/vprintkv2.cpp         # 三世界共用 formatter（零依赖）
 )
