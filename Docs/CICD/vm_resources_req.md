@@ -132,11 +132,21 @@ mapfile -t QARGS < <(scripts/vm_qemu_args.py \
 scripts/vm_qemu_args.py --cfg vm_resources/machine.cfg --get firmware
 
 # 脚本级差异用 --set / --a-file / --b-file / --no-nic / --no-audio 等覆盖
+
+# 可选：接 isa-debugcon（0xE9 字节流）。不给 = 不挂该设备 = outb(0xE9) 静默丢弃
+mapfile -t QARGS < <(scripts/vm_qemu_args.py --cfg vm_resources/machine.cfg \
+    --accel tcg --a-file "$WORK/A.work.qcow2" --debugcon "file:$WORK/dbgcon.pipe")
 ```
 
-输出顺序固定：平台 → CPU/内存 → 外设 → A → B → C。
+输出顺序固定：平台 → CPU/内存 → 外设 → A → B → C → debugcon（给了才有）。
 参数里包含 `-no-reboot`、`-bios`、`-smp`、`-machine`、`-device iommu`、
 `-cpu`、`-enable-kvm`、`-m`、网卡/音频、A/B/C 盘。
+
+`--debugcon DEV` 是 opt-in 的：qemu 侧 `-debugcon <chardev>` 挂 `isa-debugcon`
+（`iobase` 默认 0xE9）。kshell 的 SCREEN 前端把三个回调字符流镜像到该口
+（`Docs/kshell_v2/SCREEN_FRONTEND_SPEC.md` §2.2）；`human_launch.sh` 用 FIFO 把它
+实时接到脚本 stdout（stdout 之后重定向到哪里由设计方另行决定）。不接该口时
+guest 的 `outb(0xE9)` 被硬件静默丢弃，行为同真机。
 
 **纪律：新增启动脚本不得再手写 `-machine`、`-device nvme`、`-drive ... A/B` 参数。**
 需要机器级差异就改 `machine.cfg` 键或通过 `--set` 覆盖。

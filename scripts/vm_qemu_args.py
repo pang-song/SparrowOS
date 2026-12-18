@@ -18,6 +18,8 @@
   --no-nic / --no-audio  去掉对应外设
   --no-disks          只输出平台参数（不含 A/B/C 盘）
   --get KEY           只打印某键展开后的值（相对 machine.cfg 目录的路径转绝对）
+  --debugcon DEV      追加 -debugcon DEV（isa-debugcon / 0xE9 的 chardev 规格，
+                      如 file:/path/fifo；不给则不加该设备）
   --nul               以 NUL 分隔参数（供 mapfile -d '' 使用）；默认每行一个参数
   -h, --help
 
@@ -70,7 +72,8 @@ def get_bool(cfg, key, default=False):
     raise ValueError(f"key '{key}' must be 0 or 1, got '{v}'")
 
 
-def build_args(cfg, cfg_dir, accel, a_file, b_file, no_b, no_c, no_nic, no_audio, no_disks):
+def build_args(cfg, cfg_dir, accel, a_file, b_file, no_b, no_c, no_nic, no_audio, no_disks,
+               debugcon=None):
     if accel not in ("tcg", "kvm"):
         raise ValueError(f"--accel must be tcg or kvm, got '{accel}'")
 
@@ -147,6 +150,11 @@ def build_args(cfg, cfg_dir, accel, a_file, b_file, no_b, no_c, no_nic, no_audio
             c_host = need("disk.c.host")
             append("-device", f"{c_dev},host={c_host}")
 
+        # ── isa-debugcon（0xE9 字节流）：仅调用方显式给 --debugcon 才挂 ──
+        #    不给 = 无该设备 = guest 的 outb(0xE9) 被硬件静默丢弃（同真机）。
+        if debugcon:
+            append("-debugcon", debugcon)
+
     return out
 
 
@@ -156,6 +164,7 @@ def main(argv):
     overrides = []
     a_file = None
     b_file = None
+    debugcon = None
     no_b = no_c = no_nic = no_audio = no_disks = False
     get_key = None
     use_nul = False
@@ -176,6 +185,8 @@ def main(argv):
             i += 1; a_file = argv[i]
         elif a == "--b-file":
             i += 1; b_file = argv[i]
+        elif a == "--debugcon":
+            i += 1; debugcon = argv[i]
         elif a == "--no-b":
             no_b = True
         elif a == "--no-c":
@@ -223,7 +234,8 @@ def main(argv):
             return 0
 
         args = build_args(cfg, cfg_dir, accel, a_file, b_file,
-                          no_b, no_c, no_nic, no_audio, no_disks)
+                          no_b, no_c, no_nic, no_audio, no_disks,
+                          debugcon=debugcon)
     except ValueError as e:
         print(f"vm_qemu_args: {e}", file=sys.stderr)
         return 3
