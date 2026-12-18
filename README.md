@@ -92,7 +92,6 @@ out/human/
   - **CI_MAGICBP**：魔法断点 + gdb 调试前端（保留能力门）
 - 日志卷：RavenFS 2.0 trimmed 日志后端，按 `/boot.cfg` 的 UUID 选卷并落盘
 - SpDB 宿主工具集：`dev_tools/spdb/`（`spdbd` / `spdb-run` / `spdb-tail` / `spdb-status` / `spdb-emu`）
-- `.tmt` 数据依赖测试：`scripts/kshell/tmpfs/0.2.0/*.tmt`，由 `dev_tools/kshell-ci/tmpfs_test_spdb.py` 驱动
 
 ### 2.7 配置与文本键值
 
@@ -167,9 +166,10 @@ scripts/mk_vm_resources.sh     # 生成 vm_resources/{OVMF.fd,machine.cfg,A.qcow
 各自配置硬编码在 `configs/`：
 
 ```bash
-# 默认 CI：.tmt 输入，SPDB_NET + e1000e（与实体机同源），可切 tcg/kvm
-scripts/run/run-ci.sh --accel tcg scripts/kshell/tmpfs/0.2.0/basic.tmt
-scripts/run/run-ci.sh --accel kvm scripts/kshell/tmpfs/0.2.0/basic.tmt
+# 默认 CI：SPDB_NET + e1000e 命令面冒烟（与实体机同源），可切 tcg/kvm
+# 启动后 `help` 探通，再逐条执行 --cmd（默认 meminfo）；任一条失败或 PANIC 判 FAIL
+scripts/run/run-ci.sh --accel tcg
+scripts/run/run-ci.sh --accel kvm --cmd 'meminfo' --cmd 'ls /'
 
 # TCG 时序取证：默认 kshell.frontend=0（不起 kshell），正常锚点 ##KSH_ABSENT##
 scripts/run/tcg-trace.sh --tag hunt --timeout 90 --dump-vmcore
@@ -199,9 +199,9 @@ scripts/run/human_launch.sh Release
 # 宿主单测（宿主编译器；产物在 build*/，不受内核工具链约束）
 make -C tests/host run_abi_layout run_vfs_host run_tmpfs_host
 
-# TCG/KVM CI（.tmt 数据依赖测试，SPDB 驱动）
-scripts/run/run-ci.sh --accel tcg scripts/kshell/tmpfs/0.2.0/basic.tmt
-scripts/run/run-ci.sh --accel kvm scripts/kshell/tmpfs/0.2.0/basic.tmt
+# TCG/KVM CI（SPDB_NET 命令面冒烟；先跑卫生检查 preflight）
+scripts/run/run-ci.sh --accel tcg
+scripts/run/run-ci.sh --accel kvm --cmd 'meminfo'
 
 # TCG 冒烟/取证（默认无 kshell；正常 RESULT=BOOT_OK REASON=MATCH）
 scripts/run/tcg-trace.sh --timeout 60
@@ -228,9 +228,9 @@ kernel/
 │   ├── mk_vm_resources.sh         现场生成 vm_resources
 │   ├── vm_stage_disk.sh           A 盘工作副本 + ESP 装载
 │   ├── vm_qemu_args.py            machine.cfg → QEMU argv
-│   ├── kshell/                    .tmt 与顺序 kshell 脚本（tmpfs/0.2.0/*.tmt 等）
+│   ├── kshell/                    顺序 kshell 脚本（SCRIPT/SPDB 冒烟与专项测试）
 │   └── run/                       仅 3 个运行阶段启动脚本
-│       ├── run-ci.sh              默认 CI（e1000e + SPDB + .tmt，tcg/kvm）
+│       ├── run-ci.sh              默认 CI（e1000e + SPDB_NET 命令面冒烟，tcg/kvm）
 │       ├── tcg-trace.sh           TCG 时序取证（默认无 kshell）
 │       └── human_launch.sh        人类测试（Debug/Release）
 ├── configs/                       入库默认配置（boot.cfg / json / 机器模板）

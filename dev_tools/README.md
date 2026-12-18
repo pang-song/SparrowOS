@@ -8,7 +8,7 @@
 |---|---|---|---|---|---|
 | `fpu-vector-check` | 扫描 `kernel.elf` 向量寄存器指令（FPU 纪律闸门） | `check.sh <kernel.elf>` | 无（shell） | 无（待补） | 主干（构建/CI 门禁） |
 | `hygiene-check` | 仓库卫生客观指标检查 | `check.py` | 无 | `selftest.py` | 主干（`run-ci.sh` preflight） |
-| `kshell-ci` | kshell CI 宿主侧 helper（`tmpfs_test_spdb.py`、bootcfg 补丁、bdev audit 核对、旧 gdb 驱动） | 见子目录 README | `kshell_ci_driver.py` 需 `gdb` 模块；其余 stdlib | 无（待补） | 主干（`run-ci.sh` 调用） |
+| `kshell-ci` | kshell CI 宿主侧 helper（bootcfg 补丁、bdev audit 核对、旧 gdb 驱动） | 见子目录 README | `kshell_ci_driver.py` 需 `gdb` 模块；其余 stdlib | 无（待补） | 专项（`run-ci` 不再调用） |
 | `logtext` | `init_log_<salt>.txt` 环形日志解码 | `logtext.py` | 无 | `selftest.py` | 专项 |
 | `postmortem` | 崩溃/pmsg 事后渲染与 pmcore 工具 | `run.sh` / 子目录 README | 无 | `selftest.py` | 主干（取证） |
 | `spdb` | 三端同源远程控制（spdbd / spdb-run / spdb-emu） | `CMakeLists.txt` + `selftest.sh` | g++/CMake | `selftest.sh` | 主干（`run-ci.sh` 构建） |
