@@ -18,9 +18,10 @@
 //   · 大缓冲（4 KiB 目录/读缓冲与 d_name 拷贝）走堆分配并每个出口 delete[]，
 //     避免压进 kshell_engine 16 KiB 私有栈（本文件只有单个 path[4096] 栈缓冲）。
 //
-// K6 口径：成功返回 KURD_t{}；参数/运行期失败打印 `cmd: ...` 并返回以
-// module_code::VFS / err_domain::FILE_SYSTEM 构造的失败 KURD（沿用 tmpfs_test
-// 的构造口径，event/reason 细分待设计方独立编排）。
+// K6 口径：成功返回 KURD_t{}；参数/运行期失败打印 `cmd: ...` 并返回按
+// VFS 模块错误树（vfs/vfsmodule_err_definitions.h）构造的失败 KURD：
+// module_code::VFS / err_domain::FILE_SYSTEM / location=命令层 /
+// event=对应命令 / reason=公共参数或 errno 映射原因（或事件私有原因）。
 //
 // 并发：命令都在 kshell 引擎单线程执行；会话 cwd 读写走 kshell_cwd 的单线程
 // 接口（不加锁）。
@@ -42,20 +43,70 @@
 #include "vfs/path.h"            // VFS_PATH_MAX / path_t / path_put
 #include "vfs/readdir.h"         // vfs_getdents
 #include "vfs/view.h"            // vfs_view_t
+#include "vfs/vfsmodule_err_definitions.h"  // K6 VFS KURD 拓扑
 
 namespace {
 
-constexpr uint8_t FS_CMD_LOC = 0x01;
+namespace vfs_loc = VFSMODULE_LOCATIONS;
+namespace vfs_evt = VFSMODULE_LOCATIONS::KSHELL_VFS_CMD_EVENTS;
+namespace vfs_common =
+    VFSMODULE_LOCATIONS::KSHELL_VFS_CMD_EVENTS::COMMON_FAIL_REASONS;
+
 constexpr uint32_t FS_IO_CHUNK = 4096;
 /* 单条 exec_log_slice 记录上限 1024 B；cat 每段最多 511 B（+NUL < 512），
  * 保证长文本行不会被 formatter 截断。 */
 constexpr uint32_t FS_CAT_LINE_MAX = 512;
 
 /* KURD_t(result, reason, module_code, mod_loc, event, level, domain) */
-KURD_t fs_cmd_fail(uint16_t reason)
+KURD_t vfs_cmd_fail(uint8_t event, uint16_t reason)
 {
     return KURD_t(result_code::FAIL, reason, module_code::VFS,
-                  FS_CMD_LOC, 0, level_code::ERROR, err_domain::FILE_SYSTEM);
+                  vfs_loc::LOCATION_CODE_KSHELL_VFS_CMD, event,
+                  level_code::ERROR, err_domain::FILE_SYSTEM);
+}
+
+/* VFS 语义层 errno → VFS 原因命名空间符号码（显式映射，不裸塞数值）。
+ * 覆盖 abi/usercall_abi.h 的全部 VFS errno 常量 + 基础 errno；
+ * 未知值走兜底原因 REASON_UNMAPPED_ERRNO，保持 KURD 字段合法。 */
+uint16_t vfs_cmd_reason_from_errno(uint16_t er)
+{
+    switch (er) {
+    case EPERM_V:        return vfs_common::REASON_ERRNO_PERM;
+    case ENOENT_V:       return vfs_common::REASON_ERRNO_NOENT;
+    case EINTR_V:        return vfs_common::REASON_ERRNO_INTR;
+    case EIO_V:          return vfs_common::REASON_ERRNO_IO;
+    case ENXIO_V:        return vfs_common::REASON_ERRNO_NXIO;
+    case ENOEXEC_V:      return vfs_common::REASON_ERRNO_NOEXEC;
+    case EACCES_V:       return vfs_common::REASON_ERRNO_ACCES;
+    case EBUSY_V:        return vfs_common::REASON_ERRNO_BUSY;
+    case EEXIST_V:       return vfs_common::REASON_ERRNO_EXIST;
+    case EXDEV_V:        return vfs_common::REASON_ERRNO_XDEV;
+    case ENODEV_V:       return vfs_common::REASON_ERRNO_NODEV;
+    case ENOTDIR_V:      return vfs_common::REASON_ERRNO_NOTDIR;
+    case EISDIR_V:       return vfs_common::REASON_ERRNO_ISDIR;
+    case EINVAL_V:       return vfs_common::REASON_ERRNO_INVAL;
+    case ENFILE_V:       return vfs_common::REASON_ERRNO_NFILE;
+    case EMFILE_V:       return vfs_common::REASON_ERRNO_MFILE;
+    case ENOSPC_V:       return vfs_common::REASON_ERRNO_NOSPC;
+    case EROFS_V:        return vfs_common::REASON_ERRNO_ROFS;
+    case ENAMETOOLONG_V: return vfs_common::REASON_ERRNO_NAMETOOLONG;
+    case ENOTEMPTY_V:    return vfs_common::REASON_ERRNO_NOTEMPTY;
+    case ELOOP_V:        return vfs_common::REASON_ERRNO_LOOP;
+    case EBADF_V:        return vfs_common::REASON_ERRNO_BADF;
+    case EAGAIN_V:       return vfs_common::REASON_ERRNO_AGAIN;
+    case ENOMEM_V:       return vfs_common::REASON_ERRNO_NOMEM;
+    case EFAULT_V:       return vfs_common::REASON_ERRNO_FAULT;
+    case EFBIG_V:        return vfs_common::REASON_ERRNO_FBIG;
+    case ENOTTY_V:       return vfs_common::REASON_ERRNO_NOTTY;
+    case EMLINK_V:       return vfs_common::REASON_ERRNO_MLINK;
+    case EPIPE_V:        return vfs_common::REASON_ERRNO_PIPE;
+    case ERANGE_V:       return vfs_common::REASON_ERRNO_RANGE;
+    case EOVERFLOW_V:    return vfs_common::REASON_ERRNO_OVERFLOW;
+    case EOPNOTSUPP_V:   return vfs_common::REASON_ERRNO_OPNOTSUPP;
+    case ENOSYS_V:       return vfs_common::REASON_ERRNO_NOSYS;
+    case ETIMEDOUT_V:    return vfs_common::REASON_ERRNO_TIMEDOUT;
+    default:             return vfs_common::REASON_UNMAPPED_ERRNO;
+    }
 }
 
 /* token → NUL 结尾本地缓冲；长度必须 < cap（即 ≤ cap-1）。 */
@@ -69,60 +120,65 @@ bool copy_path_token(const token_t& tk, char* dst, size_t cap)
 }
 
 /* 统一失败出口：打印 `<cmd>: <path>: <errno_name>` 并返回失败 KURD。 */
-KURD_t fs_cmd_err(exec_log_slice& out, const char* cmd, const char* path,
-                  int64_t rc_neg)
+KURD_t fs_cmd_err(exec_log_slice& out, uint8_t event, const char* cmd,
+                  const char* path, int64_t rc_neg)
 {
     const uint16_t er = static_cast<uint16_t>(-rc_neg);
     out.print(klog::level::ERROR, "%s: %s: %s\n", cmd, path,
               uproc::errno_name(er));
-    return fs_cmd_fail(er);
+    return vfs_cmd_fail(event, vfs_cmd_reason_from_errno(er));
 }
 
 /* 取 kshell view 与会话 cwd；相对路径在无会话 cwd 时明确拒绝（不回退 `/`）。
- * 成功返回 true；失败时已打印并写 *err_out。 */
+ * 成功返回 true；失败时已打印并写 *reason_out（公共 FAIL 原因）。 */
 bool require_view_and_base(const char* cmd, const char* path,
                            exec_log_slice& out, vfs_view_t*& view,
-                           const path_t*& base, uint16_t& err_out)
+                           const path_t*& base, uint16_t& reason_out)
 {
     view = vfs_kshell_view_borrow();
     if (view == nullptr || view->root == nullptr) {
         out.print(klog::level::ERROR, "%s: no kshell view\n", cmd);
-        err_out = static_cast<uint16_t>(ENOENT_V);
+        reason_out = vfs_common::REASON_NO_KSHELL_VIEW;
         return false;
     }
     base = kshell_cwd::borrow();
     if (base == nullptr && path[0] != '/') {
         out.print(klog::level::ERROR,
                   "%s: no session cwd (kshell view not ready)\n", cmd);
-        err_out = static_cast<uint16_t>(ENOENT_V);
+        reason_out = vfs_common::REASON_NO_SESSION_CWD;
         return false;
     }
     return true;
 }
 
 /* 必需单路径参数命令的公共解析：token_count==2、非空、≤VFS_PATH_MAX-1。
- * 成功返回 0；失败打印 usage/empty/too long 并返回 errno 原因码。 */
-uint16_t parse_required_path(const line_t* line, const char* cmd,
-                             exec_log_slice& out, char* path, size_t cap)
+ * 成功返回 true；失败打印 usage/empty/too long 并写 *reason_out（公共原因）。 */
+bool parse_required_path(const line_t* line, const char* cmd,
+                         exec_log_slice& out, char* path, size_t cap,
+                         uint16_t& reason_out)
 {
     if (line == nullptr || line->token_count != 2) {
         out.print(klog::level::ERROR, "%s: usage: %s <path>\n", cmd, cmd);
-        return static_cast<uint16_t>(OS_INVALID_PARAMETER);
+        reason_out = vfs_common::REASON_WRONG_ARGUMENT_COUNT;
+        return false;
     }
     const token_t& tk = line->tokens[1];
     if (tk.str == nullptr || tk.len == 0) {
         out.print(klog::level::ERROR, "%s: empty path\n", cmd);
-        return static_cast<uint16_t>(OS_INVALID_PARAMETER);
+        reason_out = vfs_common::REASON_EMPTY_PATH;
+        return false;
     }
     if (tk.len > VFS_PATH_MAX - 1) {
         out.print(klog::level::ERROR, "%s: path too long\n", cmd);
-        return static_cast<uint16_t>(ENAMETOOLONG_V);
+        reason_out = vfs_common::REASON_PATH_TOO_LONG;
+        return false;
     }
     if (!copy_path_token(tk, path, cap)) {
         out.print(klog::level::ERROR, "%s: path too long\n", cmd);
-        return static_cast<uint16_t>(ENAMETOOLONG_V);
+        reason_out = vfs_common::REASON_PATH_TOO_LONG;
+        return false;
     }
-    return 0;
+    return true;
 }
 
 /* ── pwd ─────────────────────────────────────────────────────────
@@ -131,13 +187,15 @@ KURD_t cmd_pwd(const line_t* line, exec_log_slice& out)
 {
     if (line == nullptr || line->token_count != 1) {
         out.print(klog::level::ERROR, "pwd: usage: pwd\n");
-        return fs_cmd_fail(OS_INVALID_PARAMETER);
+        return vfs_cmd_fail(vfs_evt::EVENT_CODE_PWD,
+                            vfs_common::REASON_WRONG_ARGUMENT_COUNT);
     }
 
     if (kshell_cwd::borrow() == nullptr) {
         out.print(klog::level::ERROR,
                   "pwd: no session cwd (kshell view not ready)\n");
-        return fs_cmd_fail(ENOENT_V);
+        return vfs_cmd_fail(vfs_evt::EVENT_CODE_PWD,
+                            vfs_common::REASON_NO_SESSION_CWD);
     }
 
     char buf[kshell_cwd::BUF_MAX];
@@ -146,7 +204,8 @@ KURD_t cmd_pwd(const line_t* line, exec_log_slice& out)
     if (rc != 0) {
         const uint16_t er = static_cast<uint16_t>(-rc);
         out.print(klog::level::ERROR, "pwd: %s\n", uproc::errno_name(er));
-        return fs_cmd_fail(er);
+        return vfs_cmd_fail(vfs_evt::EVENT_CODE_PWD,
+                            vfs_cmd_reason_from_errno(er));
     }
 
     out.print(klog::level::INFO, "%s\n", buf);
@@ -159,7 +218,8 @@ KURD_t cmd_cd(const line_t* line, exec_log_slice& out)
 {
     if (line == nullptr || line->token_count < 1 || line->token_count > 2) {
         out.print(klog::level::ERROR, "cd: usage: cd [path]\n");
-        return fs_cmd_fail(OS_INVALID_PARAMETER);
+        return vfs_cmd_fail(vfs_evt::EVENT_CODE_CD,
+                            vfs_common::REASON_WRONG_ARGUMENT_COUNT);
     }
 
     char path[VFS_PATH_MAX];
@@ -169,7 +229,9 @@ KURD_t cmd_cd(const line_t* line, exec_log_slice& out)
         const char* entry = kshell_env::find_entry(t, "HOME", 4);
         if (entry == nullptr) {
             out.print(klog::level::ERROR, "cd: HOME not set\n");
-            return fs_cmd_fail(ENOENT_V);
+            return vfs_cmd_fail(
+                vfs_evt::EVENT_CODE_CD,
+                vfs_evt::cd_results::FAIL_REASONS::REASON_HOME_NOT_SET);
         }
         const size_t value_off = kshell_env::entry_key_len(entry) + 1;
         const char* value = entry + value_off;
@@ -177,11 +239,14 @@ KURD_t cmd_cd(const line_t* line, exec_log_slice& out)
         while (value[value_len] != '\0') ++value_len;
         if (value_len == 0) {
             out.print(klog::level::ERROR, "cd: HOME not set\n");
-            return fs_cmd_fail(ENOENT_V);
+            return vfs_cmd_fail(
+                vfs_evt::EVENT_CODE_CD,
+                vfs_evt::cd_results::FAIL_REASONS::REASON_HOME_NOT_SET);
         }
         if (value_len > VFS_PATH_MAX - 1) {
             out.print(klog::level::ERROR, "cd: path too long\n");
-            return fs_cmd_fail(ENAMETOOLONG_V);
+            return vfs_cmd_fail(vfs_evt::EVENT_CODE_CD,
+                                vfs_common::REASON_PATH_TOO_LONG);
         }
         for (size_t i = 0; i < value_len; ++i) path[i] = value[i];
         path[value_len] = '\0';
@@ -189,29 +254,34 @@ KURD_t cmd_cd(const line_t* line, exec_log_slice& out)
         const token_t& tk = line->tokens[1];
         if (tk.len == 0) {
             out.print(klog::level::ERROR, "cd: empty path\n");
-            return fs_cmd_fail(OS_INVALID_PARAMETER);
+            return vfs_cmd_fail(vfs_evt::EVENT_CODE_CD,
+                                vfs_common::REASON_EMPTY_PATH);
         }
         if (tk.str == nullptr || tk.len > VFS_PATH_MAX - 1) {
             out.print(klog::level::ERROR, "cd: path too long\n");
-            return fs_cmd_fail(ENAMETOOLONG_V);
+            return vfs_cmd_fail(vfs_evt::EVENT_CODE_CD,
+                                vfs_common::REASON_PATH_TOO_LONG);
         }
         if (!copy_path_token(tk, path, sizeof(path))) {
             out.print(klog::level::ERROR, "cd: path too long\n");
-            return fs_cmd_fail(ENAMETOOLONG_V);
+            return vfs_cmd_fail(vfs_evt::EVENT_CODE_CD,
+                                vfs_common::REASON_PATH_TOO_LONG);
         }
     }
 
     if (kshell_cwd::borrow() == nullptr) {
         out.print(klog::level::ERROR,
                   "cd: no session cwd (kshell view not ready)\n");
-        return fs_cmd_fail(ENOENT_V);
+        return vfs_cmd_fail(vfs_evt::EVENT_CODE_CD,
+                            vfs_common::REASON_NO_SESSION_CWD);
     }
 
     const int rc = kshell_cwd::chdir(path);
     if (rc != 0) {
         const uint16_t er = static_cast<uint16_t>(-rc);
         out.print(klog::level::ERROR, "cd: %s: %s\n", path, uproc::errno_name(er));
-        return fs_cmd_fail(er);
+        return vfs_cmd_fail(vfs_evt::EVENT_CODE_CD,
+                            vfs_cmd_reason_from_errno(er));
     }
 
     /* 成功静默（对齐 Linux shell 习惯，便于脚本）。 */
@@ -225,7 +295,8 @@ KURD_t cmd_ls(const line_t* line, exec_log_slice& out)
 {
     if (line == nullptr || line->token_count < 1 || line->token_count > 2) {
         out.print(klog::level::ERROR, "ls: usage: ls [path]\n");
-        return fs_cmd_fail(OS_INVALID_PARAMETER);
+        return vfs_cmd_fail(vfs_evt::EVENT_CODE_LS,
+                            vfs_common::REASON_WRONG_ARGUMENT_COUNT);
     }
 
     char path[VFS_PATH_MAX];
@@ -236,26 +307,28 @@ KURD_t cmd_ls(const line_t* line, exec_log_slice& out)
         const token_t& tk = line->tokens[1];
         if (tk.str == nullptr || tk.len == 0) {
             out.print(klog::level::ERROR, "ls: empty path\n");
-            return fs_cmd_fail(OS_INVALID_PARAMETER);
+            return vfs_cmd_fail(vfs_evt::EVENT_CODE_LS,
+                                vfs_common::REASON_EMPTY_PATH);
         }
         if (tk.len > VFS_PATH_MAX - 1 ||
             !copy_path_token(tk, path, sizeof(path))) {
             out.print(klog::level::ERROR, "ls: path too long\n");
-            return fs_cmd_fail(ENAMETOOLONG_V);
+            return vfs_cmd_fail(vfs_evt::EVENT_CODE_LS,
+                                vfs_common::REASON_PATH_TOO_LONG);
         }
     }
 
     vfs_view_t* view = nullptr;
     const path_t* base = nullptr;
-    uint16_t err = 0;
-    if (!require_view_and_base("ls", path, out, view, base, err)) {
-        return fs_cmd_fail(err);
+    uint16_t reason = 0;
+    if (!require_view_and_base("ls", path, out, view, base, reason)) {
+        return vfs_cmd_fail(vfs_evt::EVENT_CODE_LS, reason);
     }
 
     file_t* f = nullptr;
     const int rc = vfs_open(view, base, path,
                             O_RDONLY | O_DIRECTORY, 0, &f);
-    if (rc != 0) return fs_cmd_err(out, "ls", path, rc);
+    if (rc != 0) return fs_cmd_err(out, vfs_evt::EVENT_CODE_LS, "ls", path, rc);
 
     /* 单次堆分配：前 4096 B 目录项缓冲 + 后 4096 B d_name 拷贝缓冲。
      * 不把两块 4 KiB 压进 kshell 私有栈（§10 栈纪律）。 */
@@ -263,7 +336,8 @@ KURD_t cmd_ls(const line_t* line, exec_log_slice& out)
     if (scratch == nullptr) {
         vfs_file_put(f);
         out.print(klog::level::ERROR, "ls: no memory\n");
-        return fs_cmd_fail(ENOMEM_V);
+        return vfs_cmd_fail(vfs_evt::EVENT_CODE_LS,
+                            vfs_common::REASON_OUT_OF_MEMORY);
     }
     char* const dbuf = scratch;
     char* const name = scratch + FS_IO_CHUNK;
@@ -273,7 +347,7 @@ KURD_t cmd_ls(const line_t* line, exec_log_slice& out)
     for (;;) {
         const int n = vfs_getdents(f, dbuf, FS_IO_CHUNK);
         if (n < 0) {
-            fail_ret = fs_cmd_err(out, "ls", path, n);
+            fail_ret = fs_cmd_err(out, vfs_evt::EVENT_CODE_LS, "ls", path, n);
             failed = true;
             break;
         }
@@ -314,19 +388,20 @@ KURD_t cmd_ls(const line_t* line, exec_log_slice& out)
 KURD_t cmd_mkdir(const line_t* line, exec_log_slice& out)
 {
     char path[VFS_PATH_MAX];
-    const uint16_t perr =
-        parse_required_path(line, "mkdir", out, path, sizeof(path));
-    if (perr != 0) return fs_cmd_fail(perr);
+    uint16_t reason = 0;
+    if (!parse_required_path(line, "mkdir", out, path, sizeof(path), reason)) {
+        return vfs_cmd_fail(vfs_evt::EVENT_CODE_MKDIR, reason);
+    }
 
     vfs_view_t* view = nullptr;
     const path_t* base = nullptr;
-    uint16_t err = 0;
-    if (!require_view_and_base("mkdir", path, out, view, base, err)) {
-        return fs_cmd_fail(err);
+    if (!require_view_and_base("mkdir", path, out, view, base, reason)) {
+        return vfs_cmd_fail(vfs_evt::EVENT_CODE_MKDIR, reason);
     }
 
     const int rc = vfs_mkdir(view, base, path, 0755);
-    if (rc != 0) return fs_cmd_err(out, "mkdir", path, rc);
+    if (rc != 0)
+        return fs_cmd_err(out, vfs_evt::EVENT_CODE_MKDIR, "mkdir", path, rc);
     return KURD_t{};
 }
 
@@ -336,21 +411,22 @@ KURD_t cmd_mkdir(const line_t* line, exec_log_slice& out)
 KURD_t cmd_rmdir(const line_t* line, exec_log_slice& out)
 {
     char path[VFS_PATH_MAX];
-    const uint16_t perr =
-        parse_required_path(line, "rmdir", out, path, sizeof(path));
-    if (perr != 0) return fs_cmd_fail(perr);
+    uint16_t reason = 0;
+    if (!parse_required_path(line, "rmdir", out, path, sizeof(path), reason)) {
+        return vfs_cmd_fail(vfs_evt::EVENT_CODE_RMDIR, reason);
+    }
 
     vfs_view_t* view = nullptr;
     const path_t* base = nullptr;
-    uint16_t err = 0;
-    if (!require_view_and_base("rmdir", path, out, view, base, err)) {
-        return fs_cmd_fail(err);
+    if (!require_view_and_base("rmdir", path, out, view, base, reason)) {
+        return vfs_cmd_fail(vfs_evt::EVENT_CODE_RMDIR, reason);
     }
 
     path_t resolved{nullptr, nullptr};
     const int wrc = vfs_path_walk(view, base, path, VFS_WALK_NOFOLLOW,
                                   &resolved);
-    if (wrc != 0) return fs_cmd_err(out, "rmdir", path, wrc);
+    if (wrc != 0)
+        return fs_cmd_err(out, vfs_evt::EVENT_CODE_RMDIR, "rmdir", path, wrc);
 
     const path_t* cwd = kshell_cwd::borrow();
     const bool is_session_cwd =
@@ -361,11 +437,14 @@ KURD_t cmd_rmdir(const line_t* line, exec_log_slice& out)
     if (is_session_cwd) {
         out.print(klog::level::ERROR, "rmdir: %s: %s\n", path,
                   uproc::errno_name(static_cast<uint16_t>(EBUSY_V)));
-        return fs_cmd_fail(static_cast<uint16_t>(EBUSY_V));
+        return vfs_cmd_fail(
+            vfs_evt::EVENT_CODE_RMDIR,
+            vfs_evt::rmdir_results::FAIL_REASONS::REASON_TARGET_IS_SESSION_CWD);
     }
 
     const int rc = vfs_rmdir(view, base, path);
-    if (rc != 0) return fs_cmd_err(out, "rmdir", path, rc);
+    if (rc != 0)
+        return fs_cmd_err(out, vfs_evt::EVENT_CODE_RMDIR, "rmdir", path, rc);
     return KURD_t{};
 }
 
@@ -374,20 +453,21 @@ KURD_t cmd_rmdir(const line_t* line, exec_log_slice& out)
 KURD_t cmd_touch(const line_t* line, exec_log_slice& out)
 {
     char path[VFS_PATH_MAX];
-    const uint16_t perr =
-        parse_required_path(line, "touch", out, path, sizeof(path));
-    if (perr != 0) return fs_cmd_fail(perr);
+    uint16_t reason = 0;
+    if (!parse_required_path(line, "touch", out, path, sizeof(path), reason)) {
+        return vfs_cmd_fail(vfs_evt::EVENT_CODE_TOUCH, reason);
+    }
 
     vfs_view_t* view = nullptr;
     const path_t* base = nullptr;
-    uint16_t err = 0;
-    if (!require_view_and_base("touch", path, out, view, base, err)) {
-        return fs_cmd_fail(err);
+    if (!require_view_and_base("touch", path, out, view, base, reason)) {
+        return vfs_cmd_fail(vfs_evt::EVENT_CODE_TOUCH, reason);
     }
 
     file_t* f = nullptr;
     const int rc = vfs_open(view, base, path, O_WRONLY | O_CREAT, 0644, &f);
-    if (rc != 0) return fs_cmd_err(out, "touch", path, rc);
+    if (rc != 0)
+        return fs_cmd_err(out, vfs_evt::EVENT_CODE_TOUCH, "touch", path, rc);
     vfs_file_put(f);
     return KURD_t{};
 }
@@ -397,19 +477,20 @@ KURD_t cmd_touch(const line_t* line, exec_log_slice& out)
 KURD_t cmd_rm(const line_t* line, exec_log_slice& out)
 {
     char path[VFS_PATH_MAX];
-    const uint16_t perr =
-        parse_required_path(line, "rm", out, path, sizeof(path));
-    if (perr != 0) return fs_cmd_fail(perr);
+    uint16_t reason = 0;
+    if (!parse_required_path(line, "rm", out, path, sizeof(path), reason)) {
+        return vfs_cmd_fail(vfs_evt::EVENT_CODE_RM, reason);
+    }
 
     vfs_view_t* view = nullptr;
     const path_t* base = nullptr;
-    uint16_t err = 0;
-    if (!require_view_and_base("rm", path, out, view, base, err)) {
-        return fs_cmd_fail(err);
+    if (!require_view_and_base("rm", path, out, view, base, reason)) {
+        return vfs_cmd_fail(vfs_evt::EVENT_CODE_RM, reason);
     }
 
     const int rc = vfs_unlink(view, base, path);
-    if (rc != 0) return fs_cmd_err(out, "rm", path, rc);
+    if (rc != 0)
+        return fs_cmd_err(out, vfs_evt::EVENT_CODE_RM, "rm", path, rc);
     return KURD_t{};
 }
 
@@ -419,27 +500,29 @@ KURD_t cmd_rm(const line_t* line, exec_log_slice& out)
 KURD_t cmd_cat(const line_t* line, exec_log_slice& out)
 {
     char path[VFS_PATH_MAX];
-    const uint16_t perr =
-        parse_required_path(line, "cat", out, path, sizeof(path));
-    if (perr != 0) return fs_cmd_fail(perr);
+    uint16_t reason = 0;
+    if (!parse_required_path(line, "cat", out, path, sizeof(path), reason)) {
+        return vfs_cmd_fail(vfs_evt::EVENT_CODE_CAT, reason);
+    }
 
     vfs_view_t* view = nullptr;
     const path_t* base = nullptr;
-    uint16_t err = 0;
-    if (!require_view_and_base("cat", path, out, view, base, err)) {
-        return fs_cmd_fail(err);
+    if (!require_view_and_base("cat", path, out, view, base, reason)) {
+        return vfs_cmd_fail(vfs_evt::EVENT_CODE_CAT, reason);
     }
 
     file_t* f = nullptr;
     const int orc = vfs_open(view, base, path, O_RDONLY, 0, &f);
-    if (orc != 0) return fs_cmd_err(out, "cat", path, orc);
+    if (orc != 0)
+        return fs_cmd_err(out, vfs_evt::EVENT_CODE_CAT, "cat", path, orc);
 
     /* 4096 B 读窗口 + 1 B NUL 位，堆分配避免压栈。 */
     char* buf = new char[static_cast<size_t>(FS_IO_CHUNK) + 1u];
     if (buf == nullptr) {
         vfs_file_put(f);
         out.print(klog::level::ERROR, "cat: no memory\n");
-        return fs_cmd_fail(ENOMEM_V);
+        return vfs_cmd_fail(vfs_evt::EVENT_CODE_CAT,
+                            vfs_common::REASON_OUT_OF_MEMORY);
     }
 
     KURD_t fail_ret{};
@@ -447,7 +530,7 @@ KURD_t cmd_cat(const line_t* line, exec_log_slice& out)
     for (;;) {
         const int64_t n = vfs_read(f, buf, FS_IO_CHUNK);
         if (n < 0) {
-            fail_ret = fs_cmd_err(out, "cat", path, n);
+            fail_ret = fs_cmd_err(out, vfs_evt::EVENT_CODE_CAT, "cat", path, n);
             failed = true;
             break;
         }
