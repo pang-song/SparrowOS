@@ -1,0 +1,7 @@
+# SparrowOS initial environment seed — packed into initramfs as /etc/environment
+# Format: one KEY=VALUE per line; blank lines and lines starting with '#' are ignored.
+# kshell loads this once at session startup into its session env table (CRUD via
+# env / setenv / unsetenv; not written back). Keep defaults minimal and free of
+# assumptions about tools that do not exist yet.
+PATH=/bin:/usr/bin:/sbin:/usr/sbin
+HOME=/

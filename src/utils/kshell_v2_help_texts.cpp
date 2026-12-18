@@ -36,6 +36,39 @@ const kshell_v2_help_t g_help_texts[] = {
       "    可能只计入总数而不再列出（尾部提示 appeared during snapshot）。\n"
       "  · 只读命令，不改任何调度状态。" },
 
+    // ── kshell 会话环境表（kshell_env_commands.cpp）──
+    { "env",
+      "env              列出全部环境变量（KEY=VALUE，按 KEY 字典序升序）\n"
+      "env <KEY>        读取单条环境变量；不存在报错",
+      "查看 kshell 会话环境表（可读写，仅当前会话内有效，不回写 initramfs）。\n"
+      "  · 无参数：逐行输出表内全部 KEY=VALUE；表按 KEY 的 ASCII 字典序升序维护，\n"
+      "    因此输出天然有序。\n"
+      "  · 带 KEY：精确匹配（大小写敏感）并输出该条 KEY=VALUE；不存在打印错误并返回失败。\n"
+      "  · 表容量 256 条、单条 KEY=VALUE ≤256 字节（含结尾 NUL）；种子来自 initramfs\n"
+      "    打包的 /etc/environment（空行与 # 注释忽略），启动时读入，缺失只告警不阻塞。\n"
+      "  · 只读命令，SAFE，不改表。" },
+
+    { "setenv",
+      "setenv <KEY=VALUE>\n"
+      "  示例: setenv FOO=bar\n"
+      "  示例: setenv EMPTY=",
+      "向 kshell 会话环境表新增或替换一条环境变量。\n"
+      "  · 参数必须含 '='；第一个 '=' 前的 KEY 非空且不含 '='，值可为空；\n"
+      "    值中的后续 '=' 原样保留（只按第一个 '=' 切分）。\n"
+      "  · KEY 已存在：原位替换为新值（仍保持按 KEY 升序）；不存在：插入有序位置。\n"
+      "  · 拒绝条件：格式非法 / 单条 >255 字符（含 NUL 超过 256 B）/ 表满 256 条\n"
+      "    且为新 KEY；失败打印原因并返回失败。\n"
+      "  · 成功静默。只改会话表，不影响已启动进程；后续 run 快照 envp 时生效\n"
+      "    （envp 上限 32 条，超出由 run 侧拒绝）。SAFE。" },
+
+    { "unsetenv",
+      "unsetenv <KEY>\n"
+      "  示例: unsetenv FOO",
+      "按精确 KEY 从 kshell 会话环境表删除一条环境变量（大小写敏感）。\n"
+      "  · KEY 必须非空、不含 '='；不存在打印错误并返回失败。\n"
+      "  · 成功后后续条目保持原有升序；成功静默。\n"
+      "  · 只改会话表，不影响已启动进程。SAFE。" },
+
     // ── 内存操作（mem_kshell_commands.cpp）──
     { "palloc",
       "palloc <size_bytes> [align_log2]\n"

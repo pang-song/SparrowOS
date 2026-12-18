@@ -179,6 +179,7 @@ add_executable(kernel.elf
     src/utils/debug_tmp_ring_buff.cpp
     src/utils/exec_log_slice.cpp
     src/utils/kshell_v2.cpp
+    src/utils/kshell_env_commands.cpp
     src/utils/kshell_v2_help_texts.cpp
     src/utils/kshell_v2_ci.cpp
     src/utils/kshell_v2_frontends.cpp

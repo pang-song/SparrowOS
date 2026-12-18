@@ -21,6 +21,10 @@
       "src": "${PROJECT_ROOT}/var/boot.cfg.blob"
     },
     {
+      "dest_path": "/etc/environment",
+      "src": "${PROJECT_ROOT}/scripts/kshell/environment.txt"
+    },
+    {
       "dest_path": "/tests/mmap_mt.cfg.blob",
       "src": "${PROJECT_ROOT}/var/mmap_mt.cfg.blob"
     },

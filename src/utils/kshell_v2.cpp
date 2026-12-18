@@ -19,6 +19,7 @@
 #include "kcirclebufflogMgr.h"   // DmesgRingBuffer_v2（会话持久环）
 #include "log/printk.h"          // now_ts_us()（commit 时对 ts=0 记录的兜底采样）
 #include "vfs/kshell_view.h"     // vfs_kshell_view_init（0.2.0.1：kshell 根自动挂载）
+#include "shell/kshell_env.h"    // kshell_session_env_load（跳 2.5：/etc/environment 种子）
 
 #ifdef KERNEL_MODE
 #  include "arch/x86_64/core_hardwares/PortDriver.h"   // polling_puts（启动探针直写串口）
@@ -357,6 +358,8 @@ void kshell_v2::register_builtin_commands()
     extern void register_sched_kshell_v2_commands();
     // VFS 测试夹具（src/vfs/test/tmpfs_test.cpp）
     extern void register_vfs_kshell_v2_commands();
+    // 会话环境变量 CRUD（src/utils/kshell_env_commands.cpp）
+    extern void register_env_kshell_v2_commands();
 
     register_mem_kshell_v2_commands();
     register_intr_kshell_v2_commands();
@@ -372,11 +375,16 @@ void kshell_v2::register_builtin_commands()
     register_rfs_log_kshell_v2_commands();
     register_sched_kshell_v2_commands();
     register_vfs_kshell_v2_commands();
+    register_env_kshell_v2_commands();
 
     // 0.2.0.1：kshell 会话级 view（空 tmpfs 根），自动挂载。
     // 失败只打一次 ERROR（由 vfs_kshell_view_init 内 pr_err 负责），不阻止
     // 后续命令可用；uexec 到时拿不到 view 会明确失败。
     (void)vfs_kshell_view_init();
+
+    // 跳 2.5：view 根（含已溶解的 initramfs）可用之后读 /etc/environment，
+    // 建会话环境表。缺失/失败只打 WARNING 并留空表，不阻塞 kshell。
+    kshell_env::kshell_session_env_load();
 }
 
 // ════════════════════════════════════════════════════════════════

@@ -19,6 +19,10 @@
     {
       "dest_path": "/boot.cfg.blob",
       "src": "${PROJECT_ROOT}/var/boot.cfg.blob"
+    },
+    {
+      "dest_path": "/etc/environment",
+      "src": "${PROJECT_ROOT}/scripts/kshell/environment.txt"
     }
   ]
 }
