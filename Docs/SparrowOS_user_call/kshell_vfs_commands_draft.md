@@ -4,8 +4,9 @@
 > 未过编译 / 未过测试 / 未冷却；设计方一句话即可覆盖。
 >
 > 实施状态（2026-12-18）：**跳 A / 跳 B 代码已落地**（会话 cwd + `pwd/cd` + `run`
-> 路径归一化/cwd 继承；`ls/mkdir/rmdir/touch/rm/cat` + 帮助）。K6 KURD 细分仍待
-> 独立会话编排；尚未进入 `_spec.md` 冻结流程。
+> 路径归一化/cwd 继承；`ls/mkdir/rmdir/touch/rm/cat` + 帮助）。K6 KURD 拓扑已由
+> 独立会话编排落地（`src/include/vfs/vfsmodule_err_definitions.h`，
+> `Docs/ModuleErrorTree.md` VFS 章节）。尚未进入 `_spec.md` 冻结流程。
 >
 > 2026-12-18 追加（设计方需求，覆盖原「不做 `ls` 选项矩阵」口径）：`ls` 支持短选项
 > `-a`（含隐藏项/`.`/`..`）、`-l`（权限/uid/gid/大小/mtime/软链接目标）、`-h`
@@ -81,7 +82,7 @@
 | K3 ✅ | 子进程继承 cwd 的接口 | `user_process_creating_package` 追加 `const path_t* cwd = nullptr`（借用；`nullptr` = view 根，保持旧行为） | 接口签名变更经设计方准予：加这个字段 |
 | K4 ✅ | `run` 的路径归一化 | kshell 先把输入路径（相对 cwd）经 VFS walk 解析，再用 `vfs_path_to_string` 得**规范化绝对路径**；`pkg.path`、`argv[0]`、`AT_EXECFN`、PCB `p->path`、`procs` 展示统一用该绝对路径 | 设计方确认：可读性极为重要，采取绝对路径方案（否决原样传相对串） |
 | K5 ✅ | `touch` 语义 | `open(O_WRONLY|O_CREAT, 0644)` + close；**不改已有文件 mtime**，帮助文本写明 | 备选：新增 `vfs_utimens`；本轮不扩 VFS；同意 |
-| K6 ⏳ | 命令 KURD 出口 | 参数/用法错误与运行期失败均打印 `cmd: ...`，返回失败 `KURD_t`；**event/reason 细分由独立会话编排**，本稿不落枚举细节 | 成功返回 `KURD_t{}`（同 `tmpfs_test` 惯例，不计入失败）；失败编码沿用 VFS module / FILE_SYSTEM 域，待编排结果替换/补齐 |
+| K6 ✅ | 命令 KURD 出口 | 参数/用法错误与运行期失败均打印 `cmd: ...`，返回失败 `KURD_t`；独立会话已编排 VFS 命令层拓扑（`vfsmodule_err_definitions.h`：location=`LOCATION_CODE_KSHELL_VFS_CMD`，event=8 命令，公共参数/errno 映射原因 + cd/rmdir 事件私有原因），详见 `Docs/ModuleErrorTree.md` VFS 章节 | 成功返回 `KURD_t{}`（同 `tmpfs_test` 惯例，不计入失败）；失败编码用 VFS module / FILE_SYSTEM 域 |
 | K7 ✅ | 删除/改名类命令的风险等级 | `mkdir/touch/rm/rmdir` = `WARNING`；`pwd/cd/ls/cat` = `SAFE`；均 `need_confirm=false` | 写性命令 WARN、只读命令 SAFE；**不做 `rm -rf` 式通配/递归**，不弹确认（否决 `DANGEROUS + confirm`） |
 
 ---
@@ -359,8 +360,8 @@ Tab 补全与命令树由 `command_register_table` 自动覆盖，无需改补�
 | 路径含空格/引号不可达 | tokenizer 无 quoting，本轮明确限制；将来单独给 tokenizer 加 quoting 时再统一放开 |
 | `touch` 不更新 mtime | K5 已定；需要时另立项补 `vfs_utimens`（涉及 VFS 接口与 ABI 考量） |
 | 共享 view 误删影响运行中进程 | 帮助醒目提示；无 `rm -r`/glob；`rmdir` 拒绝会话 cwd；必要时后续给 `rm/rmdir` 升 `DANGEROUS + confirm` |
-| KURD 拓扑细分未定 | K6；施工前由设计方编排或明确沿用 `tmpfs_test` 的 VFS module 构造 |
+| KURD 拓扑细分已落地 | K6 已由独立会话编排（`vfs/vfsmodule_err_definitions.h` + `Docs/ModuleErrorTree.md` VFS 章节）；失败输出文本不变 |
 
 ---
 
-*本文件为 draft：K1–K5、K7 已由设计方拍板（2026-12-18）；K6 KURD 拓扑由独立会话编排后回填。§9 两跳实施待 K6 编排落地后开工；如设计方后续调整某项，理由写入对应 commit message。*
+*本文件为 draft：K1–K5、K7 已由设计方拍板（2026-12-18）；K6 KURD 拓扑由独立会话编排并已落档（见 `Docs/ModuleErrorTree.md` VFS 章节）。跳 A/B 代码已落地；如设计方后续调整某项，理由写入对应 commit message。*

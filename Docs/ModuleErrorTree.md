@@ -580,6 +580,85 @@ namespace MY_NEW_EVENTS {
 }
 ```
 
+## 已落地模块错误树：VFS（K6 编排，2026-12-18）
+
+> 树定义：`src/include/vfs/vfsmodule_err_definitions.h`
+> 构造/Consumer：`src/utils/kshell_fs_commands.cpp`（pwd/cd/ls/mkdir/rmdir/touch/rm/cat）
+> 背景：`Docs/SparrowOS_user_call/kshell_vfs_commands_draft.md` K6；本轮只接命令层
+> 失败出口，不改 UABI 调用号/布局；成功仍返回 `KURD_t{}` 不计失败。
+
+### 树根与域
+
+- `module_code = module_code::VFS`（5）
+- `err_domain = err_domain::FILE_SYSTEM`（9）
+- `level = level_code::ERROR`，`result = result_code::FAIL`（命令层失败；
+  公共 FATAL 命名空间保留为空，当前无内部状态损坏出口）
+
+### in_module_location（稳定标识）
+
+| 值 | 常量 | 职责 |
+|----|------|------|
+| `0x01` | `VFSMODULE_LOCATIONS::LOCATION_CODE_KSHELL_VFS_CMD` | kshell 日常 VFS 命令层（8 条命令的统一失败出口；不绑定行号/函数地址/版本） |
+
+### event_code（`KSHELL_VFS_CMD_EVENTS`）
+
+`0` / `0xFF` 为全局生命周期保留（本层无生命周期事件），8 条命令各占一个操作语义事件：
+
+| 值 | 事件 | 命令 |
+|----|------|------|
+| `0x01` | `EVENT_CODE_PWD` | `pwd` |
+| `0x02` | `EVENT_CODE_CD` | `cd [path]` |
+| `0x03` | `EVENT_CODE_LS` | `ls [path]` |
+| `0x04` | `EVENT_CODE_MKDIR` | `mkdir <path>` |
+| `0x05` | `EVENT_CODE_RMDIR` | `rmdir <path>` |
+| `0x06` | `EVENT_CODE_TOUCH` | `touch <path>` |
+| `0x07` | `EVENT_CODE_RM` | `rm <path>` |
+| `0x08` | `EVENT_CODE_CAT` | `cat <path>` |
+
+### reason 分区
+
+严格按本文件 §「Reason 空间契约」：
+
+| 区间 | 命名空间 | 说明 |
+|------|----------|------|
+| `[0x00, 0x100)` | `COMMON_FAIL_REASONS` | 该 location 下 8 条命令共享的参数/会话/资源原因 + VFS 语义层 errno 的**符号映射** |
+| `[0x100, 0xFFF]` | `<event>_results::FAIL_REASONS` | 事件私有原因（当前仅 `cd` / `rmdir` 各 1 条） |
+
+公共 FAIL 原因：
+
+| 值 | 常量 | 含义 |
+|----|------|------|
+| `0x00` | `REASON_WRONG_ARGUMENT_COUNT` | 参数个数/用法错误（`usage: ...`） |
+| `0x01` | `REASON_EMPTY_PATH` | 路径 token 为空 |
+| `0x02` | `REASON_PATH_TOO_LONG` | 路径超 `VFS_PATH_MAX-1` 或拷贝失败 |
+| `0x03` | `REASON_NO_KSHELL_VIEW` | kshell view 未就绪 |
+| `0x04` | `REASON_NO_SESSION_CWD` | 会话 cwd 不可用（相对路径拒绝） |
+| `0x05` | `REASON_OUT_OF_MEMORY` | 命令层堆缓冲新增失败 |
+| `0x06` | `REASON_UNMAPPED_ERRNO` | 未列入映射的 errno 兜底 |
+
+errno 映射原则：VFS 语义层（namei/open/namespace/readdir/cwd）当前仍以 `-errno`
+作为 UABI 内部口径，命令层在 `vfs_cmd_reason_from_errno()` 中**显式 switch**
+把每个 errno 翻译成原因命名空间里独立分配的符号码（映射关系由 switch 决定，
+不把 errno 数值经算术转换直接塞进 reason，也不裸塞 errno）；覆盖 `abi/usercall_abi.h` 冻结的全部
+VFS errno 常量与基础 errno（`EPERM`/`ENOENT`/`EINTR`/`EIO`/`ENXIO`/`ENOEXEC`/
+`EACCES`/`EBUSY`/`EEXIST`/`EXDEV`/`ENODEV`/`ENOTDIR`/`EISDIR`/`EINVAL`/`ENFILE`/
+`EMFILE`/`ENOSPC`/`EROFS`/`ENAMETOOLONG`/`ENOTEMPTY`/`ELOOP`/`EBADF`/`EAGAIN`/
+`ENOMEM`/`EFAULT`/`EFBIG`/`ENOTTY`/`EMLINK`/`EPIPE`/`ERANGE`/`EOVERFLOW`/
+`EOPNOTSUPP`/`ENOSYS`/`ETIMEDOUT`），未覆盖值走 `REASON_UNMAPPED_ERRNO`。
+输出文本仍按既有 `<cmd>: <path>: <errno_name>` 口径，不因 KURD 编排变化。
+
+事件私有 FAIL 原因：
+
+| 事件 | 值 | 常量 | 含义 |
+|------|----|------|------|
+| `cd` | `0x100` | `cd_results::FAIL_REASONS::REASON_HOME_NOT_SET` | 无参 `cd` 时 HOME 未设置或为空（命令层语义，区别于 VFS ENOENT） |
+| `rmdir` | `0x100` | `rmdir_results::FAIL_REASONS::REASON_TARGET_IS_SESSION_CWD` | 会话 cwd 守卫拒绝删除当前工作目录（输出仍按 EBUSY） |
+
+其余事件私有 `FAIL_REASONS` 命名空间显式留空，由公共组提供原因；不得把公共
+原因复制进私有空间。
+
+---
+
 ## 角色边界
 
 | 角色 | 职责 | 禁止事项 |
