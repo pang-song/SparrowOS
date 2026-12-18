@@ -177,7 +177,7 @@ kernel。GPR-only 保护的两件事（FPU 状态要保存、内核态不许碰 
 1. 所有编译中间树统一落 `build/`（`[gitignored]`，整目录可删重建）：
    - `build/kernel/` —— 根 CMake 树，唯一内核构建树（g++ / Ninja / Debug|Release）；
    - `build/userland/` —— userland 独立 CMake 工程（与根工程逻辑隔离，**不合并**），
-     `build/userland-0.0/`、`build/userland-0.1/` 供单代 `build.sh` 使用；
+     `build/userland-0.1/` 供单代 `build.sh` 使用；
    - `build/spdb/`、`build/spdb-tester/`、`build/postmortem/`、
      `build/vmcore-inspect/` —— 各自独立 CMake 的宿主工具树，按需生成。
 2. `out/` 只放发布产物与运行工作目录（`out/human/`、`out/run-ci/`、

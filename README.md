@@ -77,8 +77,6 @@ out/human/
 
 ### 2.5 用户态与 UABI
 
-- `userland/0.0/`：freestanding 用户程序（`int 227` 调度、mmap/munmap/mprotect/brk/exit、
-  ELF loader、fault upcall）
 - `userland/0.1/`：运行能力代（FPU/xstate、TLS FS/GS、`write` 输出环、`exit_group`、
   1:N 线程、futex、CPU 掩码）
 - 用户态 ABI 版本纪律与世代规划：`Docs/SparrowOS_user_call/uabi_versioning_draft.md`

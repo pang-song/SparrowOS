@@ -28,9 +28,9 @@ endif()
 # libgcc 由各 target 显式 target_link_libraries(... gcc) 追加（顺序才对）。
 set(CMAKE_CXX_STANDARD_LIBRARIES "")
 
-# 世代选择：分号分隔，如 "0.0" 或 "0.0;0.1"。
-# build_image.sh 用环境变量 SPARROW_USERLAND_GENS 覆盖，不写死在这里。
-set(SPARROW_USERLAND_GENS "0.0;0.1" CACHE STRING
+# 世代选择：分号分隔，如 "0.1"。
+# 0.0 世代已于 2026-12-19 删除；build_image.sh 用环境变量 SPARROW_USERLAND_GENS 覆盖。
+set(SPARROW_USERLAND_GENS "0.1" CACHE STRING
     "要构建的用户态世代（分号分隔），每个名字对应 userland/<gen>/CMakeLists.txt")
 
 # 优化档与 kernel 解耦：kernel 走 CMAKE_BUILD_TYPE，userland 走这个开关。

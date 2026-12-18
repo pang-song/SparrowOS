@@ -13,7 +13,7 @@
 #   · FileSiz / MemSiz 不要求 4K 对齐（部分文件页 + BSS 零页）；
 #   · Offset / VirtAddr 也不要求各自 4K 对齐，只要求二者同余；
 #   · 内核按 page_align(vaddr) 起映射、用 offset-delta 修正文件偏移。
-# 默认构建 profile 发**页对齐**段（userland/0.0/link/user_std.ld）；
+# 默认构建 profile 发**页对齐**段（userland/0.1/link/user_std.ld）；
 # 宽松脚本 user_relaxed.ld 只给 ucongruent / ucompat 这类专项样本显式选用。
 # 任一条不满足 → 打印原因并 exit 1（不留「看着像通过」的半成品）。
 #
