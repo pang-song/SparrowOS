@@ -50,7 +50,7 @@ uint64_t rdtsc_now()
     return ((uint64_t)hi << 32) | lo;
 }
 
-/* ── CMOS RTC：读取归 src/utils/cmos_rtc.cpp（init/panic 共用一份，
+/* ── CMOS RTC：读取归 src/arch/x86_64/core_hardwares/x86_arch/cmos_rtc.cpp（init/panic 共用一份，
  *    只写地址锁存端口；这里只做"失败不锚定"的策略判断）── */
 bool rtc_read_posix_s(uint64_t* out)
 {

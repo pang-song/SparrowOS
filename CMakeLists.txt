@@ -231,7 +231,7 @@ add_executable(kernel.elf
     src/utils/bitmap.cpp
     src/utils/lock.cpp
     src/utils/kptrace.cpp
-    src/utils/arch/x86_64/intel_cpuid.cpp
+    src/arch/x86_64/Processor/intel_cpuid.cpp
 
     src/utils/vm_interval_pages.cpp    # vm_interval::to_pages_info（三世界共用）
     src/tests/kthreads/key_board_listen.cpp

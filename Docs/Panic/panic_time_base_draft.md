@@ -4,7 +4,7 @@
 > 设计方基调：**只解读时间源，不写、不改变状态**；三层 RTC/TSC/HPET；
 > TSC 必须完成"三端解析"（KVM 与实体机的微观主力）。
 > 代码：`src/panic/panic_time.cpp` / `src/include/panic/panic_time.h`，
-> 共享 CMOS 读取 `src/utils/cmos_rtc.cpp`，运行期 UC 映射 `panic_mmu_map_mmio()`。
+> 共享 CMOS 读取 `src/arch/x86_64/core_hardwares/x86_arch/cmos_rtc.cpp`，运行期 UC 映射 `panic_mmu_map_mmio()`。
 
 ---
 
