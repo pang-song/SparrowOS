@@ -2681,7 +2681,7 @@ int64_t do_thread_spawn(task* cur, process* p, x64_standard_context_v2* frame)
     }
 
     /* CPU 掩码：只有 [0, logical_processor_count) 位有意义（与
-     * creat_kthread / creat_user_process 同口径）；0 = 不限制，合法。 */
+     * creat_kthread / creat_user_process_exec 同口径）；0 = 不限制，合法。 */
     const uint64_t valid_cpu_mask = scheduler_valid_cpu_mask();
     if (!usys_aff::mask_valid(sc.cpu_mask, valid_cpu_mask)) {
         pr_warn("[usys] thread_spawn: cpu_mask=0x%llx out of valid=0x%llx -> EINVAL\n",

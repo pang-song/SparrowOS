@@ -10,7 +10,7 @@
  *   Docs/SparrowOS_user_call/user_process_exit_reap_draft.md
  *
  * 职责（2026-12-08 拆分后）：
- *   进程「一条龙创建 + 目标核入队」在 `user/process_create.h::creat_user_process`
+ *   进程「一条龙创建 + 目标核入队」在 `user/process_create.h::creat_user_process_exec`
  *   （对标 creat_kthread，零 kshell 依赖）；
  *   本文件只剩 kshell 会话需要的：启动 → 轮询 zombie_observe →
  *   打印时间桶 / 终止原因 → release_user_process。

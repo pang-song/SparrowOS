@@ -3,7 +3,7 @@
  *
  * 定位（2026-12-08 拆分后）：
  *   · 进程的「一条龙创建 + 目标核入队」已抽到 user/process_create.cpp
- *     （creat_user_process，对标 creat_kthread，不依赖 kshell）；
+ *     （creat_user_process_exec，对标 creat_kthread，不依赖 kshell）；
  *   · 本文件只剩 kshell 交互需要的三件事：
  *       启动 → 轮询 zombie_observe（timeout_us 是上限）→ 打印凭证 + 收尸。
  *
@@ -44,7 +44,7 @@
 #include "log/exec_log_slice.h"
 #include "log/vprintkv2.h"                           // klog::format_to（行拼装）
 
-#include "user/process_create.h"                     // creat_user_process
+#include "user/process_create.h"                     // creat_user_process_exec
 #include "user/user_obs.h"                           // 观测账本打印
 #include "user/cpu_mask.h"                           // 掩码校验/落点选择
 
@@ -372,7 +372,7 @@ void print_threads(exec_log_slice& out, process* p)
 /* ════════════════════════════════════════════════════════════════════════
  * user_uexec_run — kshell `uexec` 后端：启动 + 观察 + 收尸
  *
- * 创建走 creat_user_process（原子、发布到本核 ready_queue）；本函数只负责
+ * 创建走 creat_user_process_exec（原子、发布到本核 ready_queue）；本函数只负责
  * kshell 会话需要的人读证据与物理回收。
  * ════════════════════════════════════════════════════════════════════════ */
 KURD_t user_uexec_run(const char* path, uint64_t timeout_us, exec_log_slice& out,
@@ -415,9 +415,14 @@ KURD_t user_uexec_run(const char* path, uint64_t timeout_us, exec_log_slice& out
     pkg.name       = nullptr;
     pkg.view       = view;   /* 借入：创建成功时进程自取一份，失败不消费 */
     pkg.proc_flags = PROC_FLAG_KSH_SPAWNED;   /* D6：kshell 天子门生标记 */
+    /* D2：本跳不传显式 args/env → 内核落默认 argc=1 argv[0]=path、envc=0。 */
+    pkg.argv       = nullptr;
+    pkg.argc       = 0;
+    pkg.envp       = nullptr;
+    pkg.envc       = 0;
 
     KURD_t ck{};
-    const uint64_t tid = creat_user_process(&pkg, &ck);
+    const uint64_t tid = creat_user_process_exec(&pkg, &ck);
 
     /* 归还 uexec 自己这份引用：成功时进程已持自己的引用，失败时进程未消费。
      * 读 view_id / root_dev 在 put 之前——此刻 view 至少还被我们引用着。 */

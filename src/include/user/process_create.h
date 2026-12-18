@@ -5,8 +5,10 @@
  *
  * 定位：用户态的 creat_kthread。
  *   creat_kthread：填 kthread 包 → 建 task → 发布到 target CPU 的 ready_queue。
- *   creat_user_process：view 内 VFS 打开 ELF → 元数据严格校验 → 建 PCB/AS/VMA
- *                       /用户栈/uctx → 发布到 launch_pid 的 ready_queue。
+ *   creat_user_process_exec：view 内 VFS 打开 ELF → 元数据严格校验 → 建
+ *                       PCB/AS/VMA/用户栈/初始栈 argv+envp+auxv/uctx →
+ *                       发布到 launch_pid 的 ready_queue。
+ *                       （D2，2026-12-18：完全替代旧 creat_user_process。）
  *
  * 与 creat_kthread 的对称性：
  *   · 返回值    ：成功 = tid；失败 = INVALID_TID（没有任何东西被创建）。
@@ -70,6 +72,16 @@ struct user_process_creating_package {
     /* 进程标记位（D6，2026-12-18）：写入 PCB::proc_flags；kshell 创生时置
      * PROC_FLAG_KSH_SPAWNED（定义在 Scheduler/process.h）。 */
     uint32_t proc_flags = 0;
+
+    /* 初始栈 argv/envp（D2，2026-12-18；借用，仅创建调用期间有效）：
+     *   · argv == nullptr 或 argc == 0 → 默认 argc=1、argv[0]=path；
+     *   · envp == nullptr 或 envc == 0 → 空环境（用户栈仍写 envp NULL）；
+     *   · 上限：argc ≤ 16、envc ≤ 32、单串（含 NUL）≤ 256 B、
+     *     argv+envp 共享总字节预算 ≤ 16 KiB；超限在写用户栈页前拒绝。 */
+    const char* const* argv = nullptr;
+    uint32_t argc = 0;
+    const char* const* envp = nullptr;
+    uint32_t envc = 0;
 };
 
 /* D1（2026-12-18）：stdin/stdout/stderr 的 view 内规范路径。
@@ -87,4 +99,4 @@ void user_stdio_file_path(char* out, uint32_t cap, uint32_t fd, uint64_t tid);
  *
  * 成功返回时进程已在 launch_pid 的 ready_queue 上，随时可能在另一核开始执行；
  * 调用方此后不得再触碰构建期对象（PCB 归 scheduler / reaper 所有）。 */
-uint64_t creat_user_process(const user_process_creating_package* pkg, KURD_t* kurd);
+uint64_t creat_user_process_exec(const user_process_creating_package* pkg, KURD_t* kurd);

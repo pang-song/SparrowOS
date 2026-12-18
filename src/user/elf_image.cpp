@@ -200,10 +200,16 @@ bool layout_ok(const load_seg* segs, uint32_t nload, uint64_t entry, const char*
 
 KURD_t validate_inode(inode_t* ino, uint64_t size,
                       load_seg* segs, uint32_t& nload,
-                      uint64_t& entry, const char** why)
+                      uint64_t& entry, uint64_t& e_phoff,
+                      uint32_t& e_phentsize, uint32_t& e_phnum,
+                      uint64_t& phdr_addr, const char** why)
 {
     nload = 0;
     entry = 0;
+    e_phoff = 0;
+    e_phentsize = 0;
+    e_phnum = 0;
+    phdr_addr = 0;
     if (why) *why = nullptr;
 
     if (ino == nullptr) return reject(why, "inode is null");
@@ -221,6 +227,20 @@ KURD_t validate_inode(inode_t* ino, uint64_t size,
     entry = static_cast<uint64_t>(eh.e_entry);
     if (!layout_ok(segs, nload, entry, why))
         return reject(why, "bad segment layout");
+
+    e_phoff     = static_cast<uint64_t>(eh.e_phoff);
+    e_phentsize = static_cast<uint32_t>(eh.e_phentsize);
+    e_phnum     = static_cast<uint32_t>(eh.e_phnum);
+
+    /* AT_PHDR 按 Linux `create_elf_tables` 公式：找覆盖 e_phoff 的 PT_LOAD，
+     * phdr_addr = p_vaddr + (e_phoff - p_offset)；无覆盖段保持 0。
+     * 多个段同时覆盖时与 Linux 一致取最后一个匹配项。 */
+    for (uint32_t i = 0; i < nload; ++i) {
+        const load_seg& s = segs[i];
+        if (s.offset <= e_phoff && e_phoff - s.offset < s.filesz) {
+            phdr_addr = s.vaddr + (e_phoff - s.offset);
+        }
+    }
 
     return uproc::ok(uproc::ev::ELF);
 }
@@ -295,7 +315,8 @@ KURD_t elf_image_load(vfs_view_t* view, const char* path, elf_image* out)
     /* ── 2. 严格 ELF 校验（元数据经 read_kernel 读取）── */
     const char* why = nullptr;
     KURD_t vk = validate_inode(ino, file_size, out->segs, out->nload,
-                               out->entry, &why);
+                               out->entry, out->e_phoff, out->e_phentsize,
+                               out->e_phnum, out->phdr_addr, &why);
     if (error_kurd(vk)) {
         pr_err("[uproc] strict ELF reject: %s (-ENOEXEC)\n",
                why != nullptr ? why : "(unknown)");

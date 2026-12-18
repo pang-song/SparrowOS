@@ -28,8 +28,11 @@
 #include "vfs/inode.h"                 // inode_t / inode host
 #include "vfs/private_file.h"          // vfs_private_file_create
 
+#include "arch/x86_64/cpuid_intel.h"   // cpuid_tmp（RDRAND 能力探测）
+
 #include "log/printk.h"
 #include "user/uproc.h"
+#include "user/user_mem.h"             // write_span / read_span（目标 AS 页写入）
 
 namespace {
 
@@ -294,9 +297,9 @@ KURD_t process_map_segments(process* p, const load_seg* segs, uint32_t nload,
     return uproc::ok(uproc::ev::VMA);
 }
 
-KURD_t process_map_stack(process* p, uint64_t* stack_top)
+KURD_t process_map_stack(process* p, uint64_t* vma_top)
 {
-    if (p == nullptr || p->vm == nullptr || p->as == nullptr || stack_top == nullptr)
+    if (p == nullptr || p->vm == nullptr || p->as == nullptr || vma_top == nullptr)
         return uproc::fail(uproc::EINVAL, uproc::ev::STACK);
 
     pgaccess prot{};
@@ -365,10 +368,489 @@ KURD_t process_map_stack(process* p, uint64_t* stack_top)
      * 因此不另建专用栈 handler。 */
     iv->fault = ummu_fault_default;
 
-    *stack_top = vbase + USER_STACK_SZ - 16;   // 16 字节对齐
-    pr_info("[uproc] stack vbase=0x%llx top=0x%llx max_pages=%llu lazy=1\n",
+    /* 只建 VMA / 宿主并返回栈区间顶端（独占边界）；不写任何字节，也不设
+     * rsp。初始栈内容与 rsp 由 process_build_initial_stack 决定。 */
+    *vma_top = vbase + USER_STACK_SZ;
+    pr_info("[uproc] stack vbase=0x%llx vma_top=0x%llx max_pages=%llu lazy=1\n",
             static_cast<unsigned long long>(vbase),
-            static_cast<unsigned long long>(*stack_top),
+            static_cast<unsigned long long>(*vma_top),
             static_cast<unsigned long long>(USER_STACK_PGS));
+    return uproc::ok(uproc::ev::STACK);
+}
+
+/* ════════════════════════════════════════════════════════════════════════
+ * D2（2026-12-18）：Linux x86_64 初始栈契约（argv + envp + auxv）
+ *
+ * 依据：Docs/SparrowOS_user_call/kshell_archipelago_multiproc_draft.md §6
+ *       Docs/SparrowOS_user_call/initial_stack_auxv_study_draft.md §3–§7
+ *
+ * 整套流程分两段：
+ *   1. 纯算术布局（不碰用户栈页）：校验上限 → 从 vma_top 向下排字符串区
+ *      → AT_RANDOM（16 对齐）→ auxv → envp[]+NULL → argv[]+NULL → argc，
+ *      最后 rsp 向下取整到 16 字节对齐；auxv 紧贴 envp NULL 之上（libc 用
+ *      envp + envc + 1 直接定位 auxv，中间不能留空洞）。
+ *   2. 写页与自检：经 user_mem::write_span 按页触发 anon 宿主懒补页
+ *      （chunk_load_or_found → ummu_chunk_map → PHYACC_VA 写），只触及
+ *      [rsp, vma_top) 覆盖的栈顶页；写完后用 read_span 回读自检。
+ *
+ * 失败回滚：任何一步失败都返回错误 KURD，调用方走统一的
+ * process_release_resources；已预置的栈顶页随栈 anon 宿主 refcount 归零释放。
+ * ════════════════════════════════════════════════════════════════════════ */
+
+namespace {
+
+constexpr uint64_t INIT_RANDOM_BYTES  = 16;
+constexpr char     INIT_PLATFORM_STR[] = "x86_64";
+constexpr uint32_t INIT_PLATFORM_LEN  = sizeof(INIT_PLATFORM_STR);  /* 含 NUL = 7 */
+constexpr uint64_t INIT_AT_PAGESZ     = 4096;
+constexpr uint64_t INIT_AT_CLKTCK     = 100;
+
+/* auxv 词表条数（§6.2 的 18 项 + AT_NULL 结束项）。 */
+constexpr uint32_t INIT_AUXV_COUNT = 19;
+
+struct init_auxv_entry {
+    uint64_t type;
+    uint64_t val;
+};
+
+/* 进程创建期间的全局序号（仅作无 RDRAND 时的熵混合输入之一）。 */
+uint64_t g_init_stack_rng_seq = 0;
+
+/* AT_RANDOM 混合函数（与 splitmix64 同族；非密码学强度，0.1 单用户可接受）。 */
+uint64_t init_mix64(uint64_t x)
+{
+    x += 0x9e3779b97f4a7c15ull;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+    return x ^ (x >> 31);
+}
+
+/* GPR-only 有序 TSC 读取（lfence; rdtsc，禁止向量/FPU 指令）。 */
+uint64_t init_tsc_ordered()
+{
+    uint32_t lo = 0, hi = 0;
+    asm volatile("lfence\n\trdtsc" : "=a"(lo), "=d"(hi) :: "memory");
+    return (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+}
+
+/* CPUID.01H:ECX[30] = RDRAND。 */
+bool init_cpu_has_rdrand()
+{
+    cpuid_tmp cp(1, 0);
+    return (cp.ecx & (1u << 30)) != 0;
+}
+
+/* RDRAND 单次 64 位；CF=0（硬件熵暂不可用）时有限重试，最终失败交回 TSC 回退。
+ * rdrand 只写通用寄存器，满足 kernel 的 -mgeneral-regs-only 纪律。 */
+bool init_rdrand64(uint64_t* out)
+{
+    for (uint32_t i = 0; i < 8; ++i) {
+        uint64_t v = 0;
+        uint64_t ok = 0;
+        asm volatile("rdrand %0\n\tsetc %b1"
+                     : "=r"(v), "=r"(ok)
+                     :
+                     : "cc");
+        if ((ok & 0xFFu) != 0) {
+            *out = v;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* 16 字节随机副本：RDRAND（可用时）⊕ 有序 TSC ⊕ pid ⊕ 单调序号，再经
+ * splitmix64 扩散。无 RDRAND 时自动回退到 TSC + pid + 序号混合（同一进程
+ * 必不相同、连续创建可区分）。 */
+void init_fill_random16(process* p, uint64_t out[2])
+{
+    const bool have_rdrand = init_cpu_has_rdrand();
+    uint64_t h0 = 0, h1 = 0;
+    if (have_rdrand) {
+        (void)init_rdrand64(&h0);
+        (void)init_rdrand64(&h1);
+    }
+    const uint64_t t0 = init_tsc_ordered();
+    const uint64_t t1 = init_tsc_ordered();
+    const uint64_t seq =
+        __atomic_fetch_add(&g_init_stack_rng_seq, 1ull, __ATOMIC_RELAXED);
+    const uint64_t pid = (p != nullptr) ? p->pid : 0;
+
+    out[0] = init_mix64(t0 ^ h0 ^ init_mix64(pid ^ (seq << 1) ^
+                                            0x243f6a8885a308d3ull));
+    out[1] = init_mix64(t1 ^ h1 ^ init_mix64(pid ^ ((seq << 1) | 1ull) ^
+                                            0x13198a2e03707344ull));
+    if ((out[0] | out[1]) == 0) {
+        out[1] = 0x9e3779b97f4a7c15ull;   /* 防病态全零 canary */
+    }
+}
+
+/* 校验 C 字符串长度（含 NUL）≤ 256 B；不越界扫描超过上限。 */
+bool init_str_len(const char* s, uint32_t* out_len)
+{
+    if (s == nullptr || out_len == nullptr) return false;
+    for (uint32_t i = 0; i < INIT_STACK_MAX_STRING_BYTES; ++i) {
+        if (s[i] == '\0') {
+            *out_len = i + 1;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool init_same_string(const char* a, const char* b)
+{
+    if (a == nullptr || b == nullptr) return false;
+    for (uint32_t i = 0; i < INIT_STACK_MAX_STRING_BYTES; ++i) {
+        if (a[i] != b[i]) return false;
+        if (a[i] == '\0') return true;
+    }
+    return false;
+}
+
+bool init_in_stack(uint64_t addr, uint64_t lo, uint64_t hi)
+{
+    return addr >= lo && addr < hi;
+}
+
+KURD_t init_write_bytes(process* p, uint64_t va, const void* src, uint64_t n)
+{
+    if (n == 0) return uproc::ok(uproc::ev::STACK);
+    KURD_t k = user_mem::write_span(p, va, src, n);
+    if (error_kurd(k)) {
+        pr_err("[uproc] init_stack write va=0x%llx bytes=%llu failed raw=0x%llx\n",
+               static_cast<unsigned long long>(va),
+               static_cast<unsigned long long>(n),
+               static_cast<unsigned long long>(kurd_get_raw(k)));
+        return uproc::fail(uproc::ENOMEM, uproc::ev::STACK);
+    }
+    return uproc::ok(uproc::ev::STACK);
+}
+
+bool init_read_bytes(process* p, uint64_t va, void* dst, uint64_t n)
+{
+    return !error_kurd(user_mem::read_span(p, va, dst, n));
+}
+
+}  // namespace
+
+KURD_t process_build_initial_stack(process* p, const elf_image* img,
+                                   const initial_stack_spec& spec,
+                                   uint64_t* rsp_out)
+{
+    if (p == nullptr || img == nullptr || rsp_out == nullptr ||
+        spec.path == nullptr) {
+        return uproc::fail(uproc::EINVAL, uproc::ev::STACK);
+    }
+    if (p->stack_vbase == 0 || p->stack_pages == 0) {
+        pr_err("[uproc] init_stack: stack VMA not mapped\n");
+        return uproc::fail(uproc::EINVAL, uproc::ev::STACK);
+    }
+    const uint64_t vma_base = p->stack_vbase;
+    const uint64_t vma_top  = vma_base + p->stack_pages * PAGE_SIZE_4K;
+
+    /* ── 1. 校验 path / argv / envp 上限与长度（写任何用户栈页之前）── */
+    uint32_t path_len = 0;
+    if (!init_str_len(spec.path, &path_len)) {
+        pr_err("[uproc] init_stack: path string too long (>%u)\n",
+               static_cast<unsigned>(INIT_STACK_MAX_STRING_BYTES));
+        return uproc::fail(uproc::EINVAL, uproc::ev::STACK);
+    }
+
+    uint32_t argc = 0;
+    const char* argv_src[INIT_STACK_MAX_ARGV];
+    uint32_t argv_len[INIT_STACK_MAX_ARGV];
+    if (spec.argv != nullptr && spec.argc > 0) {
+        if (spec.argc > INIT_STACK_MAX_ARGV) {
+            pr_err("[uproc] init_stack: argc=%u exceeds max %u\n",
+                   static_cast<unsigned>(spec.argc),
+                   static_cast<unsigned>(INIT_STACK_MAX_ARGV));
+            return uproc::fail(uproc::EINVAL, uproc::ev::STACK);
+        }
+        argc = spec.argc;
+        for (uint32_t i = 0; i < argc; ++i) {
+            argv_src[i] = spec.argv[i];
+            if (!init_str_len(argv_src[i], &argv_len[i])) {
+                pr_err("[uproc] init_stack: argv[%u] null/too long\n",
+                       static_cast<unsigned>(i));
+                return uproc::fail(uproc::EINVAL, uproc::ev::STACK);
+            }
+        }
+    } else {
+        /* 无显式 args：Linux 惯例 argc=1、argv[0]=path。 */
+        argc = 1;
+        argv_src[0] = spec.path;
+        argv_len[0] = path_len;
+    }
+
+    uint32_t envc = 0;
+    const char* envp_src[INIT_STACK_MAX_ENVP];
+    uint32_t envp_len[INIT_STACK_MAX_ENVP];
+    if (spec.envp != nullptr && spec.envc > 0) {
+        if (spec.envc > INIT_STACK_MAX_ENVP) {
+            pr_err("[uproc] init_stack: envc=%u exceeds max %u\n",
+                   static_cast<unsigned>(spec.envc),
+                   static_cast<unsigned>(INIT_STACK_MAX_ENVP));
+            return uproc::fail(uproc::EINVAL, uproc::ev::STACK);
+        }
+        envc = spec.envc;
+        for (uint32_t i = 0; i < envc; ++i) {
+            envp_src[i] = spec.envp[i];
+            if (!init_str_len(envp_src[i], &envp_len[i])) {
+                pr_err("[uproc] init_stack: envp[%u] null/too long\n",
+                       static_cast<unsigned>(i));
+                return uproc::fail(uproc::EINVAL, uproc::ev::STACK);
+            }
+        }
+    }
+
+    /* argv 与 envp 共享总字节预算 ≤ 16 KiB（含 NUL）。 */
+    uint64_t str_budget = 0;
+    for (uint32_t i = 0; i < argc; ++i) str_budget += argv_len[i];
+    for (uint32_t i = 0; i < envc; ++i) str_budget += envp_len[i];
+    if (str_budget > INIT_STACK_ARG_ENV_BUDGET) {
+        pr_err("[uproc] init_stack: argv+envp bytes=%llu exceeds budget %llu\n",
+               static_cast<unsigned long long>(str_budget),
+               static_cast<unsigned long long>(INIT_STACK_ARG_ENV_BUDGET));
+        return uproc::fail(uproc::ENOMEM, uproc::ev::STACK);
+    }
+
+    /* ── 2. 纯算术布局（从 vma_top 向下退；尚不写栈页）── */
+    uint64_t sp = vma_top;
+    auto reserve_down = [&](uint64_t n, uint64_t* out) -> bool {
+        if (n == 0 || n > sp - vma_base) return false;
+        sp -= n;
+        if (out != nullptr) *out = sp;
+        return true;
+    };
+
+    /* AT_EXECFN 与 argv[0] 同串时复用同一份栈上副本。 */
+    const bool execfn_reuse = (argc > 0 && init_same_string(spec.path, argv_src[0]));
+    uint64_t path_addr = 0;
+    if (!execfn_reuse) {
+        if (!reserve_down(path_len, &path_addr)) {
+            pr_err("[uproc] init_stack: path does not fit stack VMA\n");
+            return uproc::fail(uproc::ENOMEM, uproc::ev::STACK);
+        }
+    }
+
+    uint64_t argv_addr[INIT_STACK_MAX_ARGV];
+    for (uint32_t i = 0; i < argc; ++i) {
+        if (!reserve_down(argv_len[i], &argv_addr[i])) {
+            pr_err("[uproc] init_stack: argv strings do not fit stack VMA\n");
+            return uproc::fail(uproc::ENOMEM, uproc::ev::STACK);
+        }
+    }
+
+    uint64_t envp_addr[INIT_STACK_MAX_ENVP];
+    for (uint32_t i = 0; i < envc; ++i) {
+        if (!reserve_down(envp_len[i], &envp_addr[i])) {
+            pr_err("[uproc] init_stack: envp strings do not fit stack VMA\n");
+            return uproc::fail(uproc::ENOMEM, uproc::ev::STACK);
+        }
+    }
+
+    uint64_t platform_addr = 0;
+    if (!reserve_down(INIT_PLATFORM_LEN, &platform_addr)) {
+        pr_err("[uproc] init_stack: platform string does not fit stack VMA\n");
+        return uproc::fail(uproc::ENOMEM, uproc::ev::STACK);
+    }
+
+    if (execfn_reuse) path_addr = argv_addr[0];
+
+    /* AT_RANDOM：向下取整到 16 字节对齐。 */
+    if (sp < vma_base + INIT_RANDOM_BYTES) {
+        pr_err("[uproc] init_stack: no room for AT_RANDOM\n");
+        return uproc::fail(uproc::ENOMEM, uproc::ev::STACK);
+    }
+    const uint64_t random_addr = (sp - INIT_RANDOM_BYTES) & ~15ull;
+    if (random_addr < vma_base) {
+        pr_err("[uproc] init_stack: AT_RANDOM crosses stack base\n");
+        return uproc::fail(uproc::ENOMEM, uproc::ev::STACK);
+    }
+
+    /* 低位块：argc + argv[] + NULL + envp[] + NULL，紧接着 auxv[]（含
+     * AT_NULL）。auxv 必须直接贴在 envp NULL 之后，不留对齐空洞。 */
+    const uint64_t block_bytes = 8ull * (static_cast<uint64_t>(argc) + envc + 3ull);
+    const uint64_t auxv_bytes  = static_cast<uint64_t>(INIT_AUXV_COUNT) * 16ull;
+    const uint64_t low_bytes   = block_bytes + auxv_bytes;
+    if (low_bytes > random_addr - vma_base) {
+        pr_err("[uproc] init_stack: low block does not fit stack VMA\n");
+        return uproc::fail(uproc::ENOMEM, uproc::ev::STACK);
+    }
+    const uint64_t rsp = (random_addr - low_bytes) & ~15ull;
+    if (rsp < vma_base || (rsp & 15ull) != 0) {
+        pr_err("[uproc] init_stack: bad rsp=0x%llx\n",
+               static_cast<unsigned long long>(rsp));
+        return uproc::fail(uproc::ENOMEM, uproc::ev::STACK);
+    }
+    const uint64_t auxv_addr = rsp + block_bytes;
+    if (auxv_addr + auxv_bytes > random_addr) {   /* 防御：对齐下取整后仍成立 */
+        pr_err("[uproc] init_stack: layout overlap auxv/random\n");
+        return uproc::fail(uproc::EINVAL, uproc::ev::STACK);
+    }
+
+    /* ── 3. 生成随机副本与辅助向量内容（纯内存，不碰用户栈）── */
+    uint64_t random16[INIT_RANDOM_BYTES / sizeof(uint64_t)];
+    init_fill_random16(p, random16);
+
+    init_auxv_entry aux[INIT_AUXV_COUNT];
+    uint32_t ai = 0;
+    aux[ai++] = {AT_PHDR,     img->phdr_addr};
+    aux[ai++] = {AT_PHENT,    static_cast<uint64_t>(img->e_phentsize)};
+    aux[ai++] = {AT_PHNUM,    static_cast<uint64_t>(img->e_phnum)};
+    aux[ai++] = {AT_PAGESZ,   INIT_AT_PAGESZ};
+    aux[ai++] = {AT_BASE,     0};
+    aux[ai++] = {AT_FLAGS,    0};
+    aux[ai++] = {AT_ENTRY,    img->entry};
+    aux[ai++] = {AT_UID,      0};
+    aux[ai++] = {AT_EUID,     0};
+    aux[ai++] = {AT_GID,      0};
+    aux[ai++] = {AT_EGID,     0};
+    aux[ai++] = {AT_PLATFORM, platform_addr};
+    aux[ai++] = {AT_HWCAP,    0};
+    aux[ai++] = {AT_CLKTCK,   INIT_AT_CLKTCK};
+    aux[ai++] = {AT_SECURE,   0};
+    aux[ai++] = {AT_RANDOM,   random_addr};
+    aux[ai++] = {AT_HWCAP2,   0};
+    aux[ai++] = {AT_EXECFN,   path_addr};
+    aux[ai++] = {AT_NULL,     0};
+    if (ai != INIT_AUXV_COUNT) {
+        return uproc::fail(uproc::EINVAL, uproc::ev::STACK);
+    }
+
+    uint64_t block[1 + INIT_STACK_MAX_ARGV + 1 + INIT_STACK_MAX_ENVP + 1];
+    uint32_t bi = 0;
+    block[bi++] = argc;
+    for (uint32_t i = 0; i < argc; ++i) block[bi++] = argv_addr[i];
+    block[bi++] = 0;
+    for (uint32_t i = 0; i < envc; ++i) block[bi++] = envp_addr[i];
+    block[bi++] = 0;
+    if (static_cast<uint64_t>(bi) * 8ull != block_bytes) {
+        return uproc::fail(uproc::EINVAL, uproc::ev::STACK);
+    }
+
+    /* ── 4. 写入目标进程栈（只触及 [rsp, vma_top) 覆盖的栈顶页）── */
+    KURD_t wk{};
+    if (!execfn_reuse) {
+        wk = init_write_bytes(p, path_addr, spec.path, path_len);
+        if (error_kurd(wk)) return wk;
+    }
+    for (uint32_t i = 0; i < argc; ++i) {
+        wk = init_write_bytes(p, argv_addr[i], argv_src[i], argv_len[i]);
+        if (error_kurd(wk)) return wk;
+    }
+    for (uint32_t i = 0; i < envc; ++i) {
+        wk = init_write_bytes(p, envp_addr[i], envp_src[i], envp_len[i]);
+        if (error_kurd(wk)) return wk;
+    }
+    wk = init_write_bytes(p, platform_addr, INIT_PLATFORM_STR, INIT_PLATFORM_LEN);
+    if (error_kurd(wk)) return wk;
+    wk = init_write_bytes(p, random_addr, random16, INIT_RANDOM_BYTES);
+    if (error_kurd(wk)) return wk;
+    wk = init_write_bytes(p, auxv_addr, aux, auxv_bytes);
+    if (error_kurd(wk)) return wk;
+    wk = init_write_bytes(p, rsp, block, block_bytes);
+    if (error_kurd(wk)) return wk;
+
+    /* ── 5. 回读自检（study draft §6.3 不变量）── */
+    auto self_fail = [](const char* why) -> KURD_t {
+        pr_err("[uproc] init_stack self-check failed: %s\n", why);
+        return uproc::fail(uproc::EFAULT, uproc::ev::STACK);
+    };
+
+    if ((rsp & 15ull) != 0) return self_fail("rsp % 16 != 0");
+    if (!init_in_stack(rsp, vma_base, vma_top)) return self_fail("rsp outside VMA");
+
+    uint64_t argc_read = 0;
+    if (!init_read_bytes(p, rsp, &argc_read, sizeof(argc_read)))
+        return self_fail("read argc");
+    if (argc_read != argc) return self_fail("argc mismatch");
+
+    const uint64_t argv_base = rsp + 8;
+    for (uint32_t i = 0; i < argc; ++i) {
+        uint64_t ptr = 0;
+        if (!init_read_bytes(p, argv_base + static_cast<uint64_t>(i) * 8ull,
+                             &ptr, sizeof(ptr)))
+            return self_fail("read argv slot");
+        if (!init_in_stack(ptr, rsp, vma_top))
+            return self_fail("argv pointer outside stack");
+        if (ptr != argv_addr[i]) return self_fail("argv pointer mismatch");
+    }
+    uint64_t argv_null = 1;
+    if (!init_read_bytes(p, argv_base + static_cast<uint64_t>(argc) * 8ull,
+                         &argv_null, sizeof(argv_null)) ||
+        argv_null != 0)
+        return self_fail("argv NULL missing");
+
+    const uint64_t envp_base = rsp + 8ull * (static_cast<uint64_t>(argc) + 2ull);
+    for (uint32_t i = 0; i < envc; ++i) {
+        uint64_t ptr = 0;
+        if (!init_read_bytes(p, envp_base + static_cast<uint64_t>(i) * 8ull,
+                             &ptr, sizeof(ptr)))
+            return self_fail("read envp slot");
+        if (!init_in_stack(ptr, rsp, vma_top))
+            return self_fail("envp pointer outside stack");
+        if (ptr != envp_addr[i]) return self_fail("envp pointer mismatch");
+    }
+    uint64_t envp_null = 1;
+    if (!init_read_bytes(p, envp_base + static_cast<uint64_t>(envc) * 8ull,
+                         &envp_null, sizeof(envp_null)) ||
+        envp_null != 0)
+        return self_fail("envp NULL missing");
+
+    /* 回读 auxv（就地复用 aux 局部缓冲）：确认 AT_NULL 在表内、表项地址
+     * 型值落在栈内、关键项齐全。 */
+    if (!init_read_bytes(p, auxv_addr, aux, auxv_bytes))
+        return self_fail("read auxv");
+    bool saw_null = false;
+    bool saw_phdr = false, saw_phent = false, saw_phnum = false;
+    bool saw_pagesz = false, saw_entry = false, saw_random = false;
+    bool saw_execfn = false, saw_platform = false;
+    for (uint32_t i = 0; i < INIT_AUXV_COUNT; ++i) {
+        const uint64_t t = aux[i].type;
+        const uint64_t v = aux[i].val;
+        if (t == AT_NULL) {
+            if (i != INIT_AUXV_COUNT - 1) return self_fail("AT_NULL not last");
+            saw_null = true;
+            break;
+        }
+        if (t == AT_PHDR) { saw_phdr = true; if (v != img->phdr_addr) return self_fail("AT_PHDR mismatch"); }
+        if (t == AT_PHENT) { saw_phent = true; if (v != sizeof(Elf64_Phdr)) return self_fail("AT_PHENT mismatch"); }
+        if (t == AT_PHNUM) { saw_phnum = true; if (v != img->e_phnum) return self_fail("AT_PHNUM mismatch"); }
+        if (t == AT_PAGESZ) { saw_pagesz = true; if (v != INIT_AT_PAGESZ) return self_fail("AT_PAGESZ mismatch"); }
+        if (t == AT_ENTRY) { saw_entry = true; if (v != img->entry) return self_fail("AT_ENTRY mismatch"); }
+        if (t == AT_RANDOM) {
+            saw_random = true;
+            if (!init_in_stack(v, rsp, vma_top) || (v & 15ull) != 0)
+                return self_fail("AT_RANDOM pointer bad");
+            if (v != random_addr) return self_fail("AT_RANDOM mismatch");
+        }
+        if (t == AT_EXECFN) {
+            saw_execfn = true;
+            if (!init_in_stack(v, rsp, vma_top))
+                return self_fail("AT_EXECFN outside stack");
+        }
+        if (t == AT_PLATFORM) {
+            saw_platform = true;
+            if (!init_in_stack(v, rsp, vma_top))
+                return self_fail("AT_PLATFORM outside stack");
+        }
+    }
+    if (!saw_null || !saw_phdr || !saw_phent || !saw_phnum || !saw_pagesz ||
+        !saw_entry || !saw_random || !saw_execfn || !saw_platform) {
+        return self_fail("required auxv entry missing");
+    }
+
+    *rsp_out = rsp;
+    pr_notice("[uproc] init_stack pid=%llu rsp=0x%llx vma_top=0x%llx "
+              "argc=%u envc=%u auxv=%u top_bytes=%llu\n",
+              static_cast<unsigned long long>(p->pid),
+              static_cast<unsigned long long>(rsp),
+              static_cast<unsigned long long>(vma_top),
+              static_cast<unsigned>(argc),
+              static_cast<unsigned>(envc),
+              static_cast<unsigned>(INIT_AUXV_COUNT),
+              static_cast<unsigned long long>(vma_top - rsp));
     return uproc::ok(uproc::ev::STACK);
 }

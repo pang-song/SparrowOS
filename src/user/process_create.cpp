@@ -5,7 +5,8 @@
  *   elf_image_load      （user/elf_image.cpp）   VFS 打开 + 元数据读取 + 严格校验
  *   create_process_objects（本文件）              PCB / task / AS / vm + inode 引用转移
  *   process_map_segments（user/process_map.cpp） 逐 PT_LOAD 三宿主 window binding
- *   process_map_stack   （user/process_map.cpp） 8 MiB 用户栈
+ *   process_map_stack   （user/process_map.cpp） 8 MiB 用户栈 VMA/宿主（只建不写）
+ *   process_build_initial_stack（user/process_map.cpp）初始栈 argv/envp/auxv
  *   launch_process      （本文件）                user_task_init + launch
  *   process_release_resources（Scheduler/process_teardown.cpp）失败回滚
  *
@@ -266,11 +267,12 @@ process* create_process_objects(elf_image& img, const char* task_name,
     return p;
 }
 
-/* user_task_init + user_task_launch（= 发布到 launch_pid 的 ready_queue）。 */
-KURD_t launch_process(process* p, uint64_t entry, uint64_t stack_top,
+/* user_task_init + user_task_launch（= 发布到 launch_pid 的 ready_queue）。
+ * rsp 指向初始栈上的 argc 字（16 字节对齐），不再是旧 stack_top。 */
+KURD_t launch_process(process* p, uint64_t entry, uint64_t rsp,
                       uint32_t launch_pid, bool kick_immediate, uint64_t* tid)
 {
-    KURD_t uk = user_task_init(p->leader, p, entry, stack_top);
+    KURD_t uk = user_task_init(p->leader, p, entry, rsp);
     if (error_kurd(uk)) {
         pr_err("[uproc] user_task_init failed raw=0x%llx\n",
                static_cast<unsigned long long>(kurd_get_raw(uk)));
@@ -291,9 +293,12 @@ KURD_t launch_process(process* p, uint64_t entry, uint64_t stack_top,
 }  // namespace
 
 /* ════════════════════════════════════════════════════════════════════════
- * creat_user_process — 用户进程唯一创建入口（对标 creat_kthread）
+ * creat_user_process_exec — 用户进程唯一创建入口（对标 creat_kthread）
+ * D2（2026-12-18）：接入 Linux 初始栈契约 argv/envp/auxv；完全替代旧
+ * creat_user_process（用户态不读栈的旧程序行为等价：无显式 args/env 时
+ * argc=1、argv[0]=path、envc=0，auxv 按新契约补齐）。
  * ════════════════════════════════════════════════════════════════════════ */
-uint64_t creat_user_process(const user_process_creating_package* pkg, KURD_t* kurd)
+uint64_t creat_user_process_exec(const user_process_creating_package* pkg, KURD_t* kurd)
 {
     auto fail = [kurd](KURD_t k) -> uint64_t {
         if (kurd != nullptr) *kurd = k;
@@ -359,17 +364,37 @@ uint64_t creat_user_process(const user_process_creating_package* pkg, KURD_t* ku
         return fail(mk);
     }
 
-    uint64_t stack_top = 0;
-    KURD_t sk = process_map_stack(p, &stack_top);
+    uint64_t vma_top = 0;
+    KURD_t sk = process_map_stack(p, &vma_top);
     if (error_kurd(sk)) {
         pr_err("[uproc] user stack setup failed -> rollback\n");
         process_release_resources(p, nullptr);
         return fail(sk);
     }
 
+    /* ── 初始栈：Linux x86_64 契约（argv + envp + auxv）──
+     * 只预置 [rsp, vma_top) 覆盖的栈顶页；参数超限在写栈前已拒绝。失败由
+     * process_release_resources 统一回滚预置页/PCB/task（不进入 ready_queue）。 */
+    initial_stack_spec stack_spec{};
+    stack_spec.path = pkg->path;
+    stack_spec.argv = pkg->argv;
+    stack_spec.argc = pkg->argc;
+    stack_spec.envp = pkg->envp;
+    stack_spec.envc = pkg->envc;
+
+    uint64_t rsp = 0;
+    KURD_t bk = process_build_initial_stack(p, &img, stack_spec, &rsp);
+    if (error_kurd(bk)) {
+        pr_err("[uproc] initial stack build failed reason=%u raw=0x%llx -> rollback\n",
+               static_cast<unsigned>(bk.reason),
+               static_cast<unsigned long long>(kurd_get_raw(bk)));
+        process_release_resources(p, nullptr);
+        return fail(bk);
+    }
+
     /* ── 发布到目标核 ── */
     uint64_t tid = INVALID_TID;
-    KURD_t lk = launch_process(p, img.entry, stack_top, pkg->launch_pid,
+    KURD_t lk = launch_process(p, img.entry, rsp, pkg->launch_pid,
                                (pkg->launch_flags & Scheduler::LAUNCH_PREEMPT) != 0,
                                &tid);
     if (error_kurd(lk)) {
@@ -382,7 +407,7 @@ uint64_t creat_user_process(const user_process_creating_package* pkg, KURD_t* ku
               static_cast<unsigned long long>(tid),
               static_cast<unsigned>(pkg->launch_pid),
               static_cast<unsigned long long>(img.entry),
-              static_cast<unsigned long long>(stack_top));
+              static_cast<unsigned long long>(rsp));
 
     if (kurd != nullptr) *kurd = uproc::ok(uproc::ev::LAUNCH);
     return tid;
