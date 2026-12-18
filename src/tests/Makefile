@@ -69,7 +69,7 @@ vprintkv2_test: $(VK2_OBJS)
 	$(CXX) -o $@ $(VK2_OBJS) $(LDFLAGS)
 
 # exec_log_slice_test — kshell_v2 业务日志切片发烟测试（链表 + vprintkv2）
-# ../log/exec_log_slice.o 走上面的 ../utils/%.o 模式规则（CXXFLAGS）
+# ../log/exec_log_slice.o 走上面的 ../log/%.o 模式规则（CXXFLAGS）
 exec_log_slice_test.o: exec_log_slice_test.cpp
 	$(CXX) $(CXXFLAGS) -O0 -c -o $@ $<
 ELS_OBJS = exec_log_slice_test.o ../log/exec_log_slice.o ../log/vprintkv2.o

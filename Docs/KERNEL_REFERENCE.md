@@ -33,7 +33,12 @@ kernel/
     ├── panic/                  panic.elf 源码（main / panic_printk / backend_serial / panic.ld）
     ├── scheduler/              调度器实现
     ├── tests/                  测试（含 assets/、kthreads/、shims/、kemalloc/）
-    ├── utils/                  工具实现（含 arch/ 子目录）
+    ├── kshell_v2/              shell 核心 / 前端 / help / 会话环境
+    ├── log/                    日志 / formatter / 环形缓冲
+    ├── console/                文本控制台 / 屏幕渲染 / 字体嵌入
+    ├── debug/                  符号表 / vmcore 转储 / 调试能力探测
+    ├── boot_cfg_praser/        boot.cfg 共享解析核心
+    ├── utils/                  纯叶子通用工具（无跨子系统扇出）
     ├── virtualzition_about/    虚拟化相关
     ├── KImage_Introspection.cpp
     └── os_error_definitions.cpp
@@ -54,7 +59,8 @@ kernel/
 | `src/panic/CMakeLists.txt` | `panic.elf` | panic 私有 TU + 平台钩子 `rfs_platform_panic.cpp` |
 | `src/init/core_hardwares/CMakeLists.txt` | `nvme_boot_module`、`block_module`（平台中立）；`e1000e_module`、`init_gop_module`（仅 init） | 轮询 NVMe 驱动本体 / GPT+分区视图 |
 | `src/init/ravenfs/CMakeLists.txt` | `ravenfs_module`（平台中立） | 只认 `rfs_platform.h` 的四个钩子 |
-| `src/utils/CMakeLists.txt` | `boot_util_module`（平台中立） | `cmos_rtc` / `uuid` / `crc32` / `fullmemdump` / `vm_interval_pages` / `vprintkv2` |
+| `src/utils/CMakeLists.txt` | `boot_util_module`（平台中立） | 三世界共用叶子集合：`x86_arch/cmos_rtc` / `utils/{uuid,crc32}` / `debug/fullmemdump` / `memory/vm_interval_pages` / `log/vprintkv2` |
+| `src/boot_cfg_praser/CMakeLists.txt` | `boot_cfg_view_module`（三端同源） | `boot_blob_praser` / `boot_cfg_view` |
 
 「平台中立」＝ init.elf 与 panic.elf 注入同一批 `.o`，差异只在各自世界的平台实现
 （`rfs_platform_*.cpp`、`nvme_init_env.cpp`、`panic_nvme.cpp`）。这些模块的编译选项
@@ -176,6 +182,8 @@ kernel/
 |------|------|
 | `include/debug/` | `kptrace.h`（内核符号表：地址→符号二分；RBP 栈回溯已于 2026-12-06 拆除，现场取证走 `Tools/postmortem`）、`wraith_probe.h`（首次爆机取证探针） |
 | `include/util/` | `OS_utils.h`（内存/原子/对齐/格式化原语）、`lock.h`（自旋锁与中断 guard，锁纪律见 `Docs/LockDiscipline.md`）——叶子（无跨模块依赖）；等待队列（侵入式 `task_wait_queue`）已上移到 `Scheduler/wait_queue.h`，util 不再依赖 task |
+
+> 源目录 `src/utils/` 只保留纯叶子通用工具（`util` / `lock` / `bitmap` / `crc32` / `uuid` / `int128_div` / `kintrin` / 宿主测试 shim）；kshell、日志、控制台、调试、boot.cfg、RTC/CPUID、内存底座等非叶子实现已迁入各自语义帐篷（2026-12-18 设计方拍板）。
 | `include/console/` | `textConsole.h` GOP 文本控制台 |
 | `include/firmware/` | ACPI 表解析（APIC/MCFG/XSDT）、`gSTResloveAPIs.h`、UEFI RT 服务 |
 | `include/boot/` | 启动期资产表、boot 配置、执行环境准备、shutdown |

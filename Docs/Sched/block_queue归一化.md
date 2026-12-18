@@ -119,7 +119,7 @@ void kthread_sleep(miusecond_time_stamp_t offset_us);
 
 ## 三、textConsole 案例
 
-`src/utils/textConsole.cpp` 现行逻辑：
+`src/console/textConsole.cpp` 现行逻辑：
 
 ```cpp
 // 渲染线程入口:

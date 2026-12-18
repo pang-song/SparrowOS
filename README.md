@@ -249,7 +249,12 @@ kernel/
 │   ├── user/                      用户态 syscall 分发与进程/线程
 │   ├── net/                       e1000e/r8169 接线、SpDB 前端
 │   ├── firmware/                  ACPI / UEFI RT
-│   ├── utils/                     日志 / printk / kshell_v2 / 通用工具
+│   ├── kshell_v2/                 shell 核心 / 前端 / help / 会话环境
+│   ├── log/                       printk / formatter / 环形日志缓冲
+│   ├── console/                   textConsole / shell_screen / 字体
+│   ├── debug/                     kptrace / fullmemdump / debug_cap
+│   ├── boot_cfg_praser/           boot.cfg 共享解析核心
+│   ├── utils/                     纯叶子通用工具（lock/bitmap/crc32/uuid/…）
 │   ├── include/                   全局头文件根
 │   ├── kmods/                     模块框架
 │   ├── tests/                     宿主单测
