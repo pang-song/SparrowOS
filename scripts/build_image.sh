@@ -31,7 +31,7 @@ set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 BUILD_DIR="$REPO/build-gcc"
 OUT_DEFAULT="$REPO/out/human"
-BUILDER_V2_DIR="$REPO/user_utils/initramfs_builder_v2"
+BUILDER_V2_DIR="$REPO/build_utils/initramfs_builder"
 BUILDER_V2="$BUILDER_V2_DIR/initramfs-builder-v2"
 EDK2_DIR="$(cd "$REPO/../edk2" 2>/dev/null && pwd -P || true)"
 LOADER_OUT="$EDK2_DIR/PlayOSLoaderPkg/BUILD/DEBUG_GCC5/X64/PlayOSLoaderPkg/PlayOSLoaderPkg/DEBUG/PlayOSLoaderPkg.efi"

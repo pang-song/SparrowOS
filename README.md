@@ -101,7 +101,7 @@ out/human/
 - 启动配置源：`configs/boot.cfg.default`（入库默认）+ `var/boot.cfg`（本机覆盖，gitignored）
 - 语法：`key = value`（`Docs/text_config_syntax_draft.md`）
 - 构建期由 `boot_cfg_blob_builder` 打包成 `/boot.cfg.blob` 进 initramfs；
-  `initramfs_config.json` 描述镜像文件清单，由 `user_utils/initramfs_builder_v2` 打包
+  `initramfs_config.json` 描述镜像文件清单，由 `build_utils/initramfs_builder` 打包
 
 ---
 
@@ -261,8 +261,7 @@ kernel/
 │   └── virtualzition_about/       虚拟化相关
 ├── userland/{0.0,0.1}/            freestanding 用户程序与运行时
 ├── Tools/                         宿主工具（spdb / tcg-trace helper / postmortem / …）
-├── build_utils/                   boot_cfg_blob_builder / ksym_producer / src_loc_dumper
-├── user_utils/initramfs_builder_v2/ initramfs v2 打包器
+├── build_utils/                   构建期宿主工具：boot_cfg_blob_builder / ksym / src_loc / initramfs_builder / json_praser
 ├── tests/tmpfs/0.2.0/*.tmt        CI 数据依赖测试脚本
 ├── configs/                       默认/脚本专用配置
 ├── Docs/                          架构、纪律、草案、考古与取证文档

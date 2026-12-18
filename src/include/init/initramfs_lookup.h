@@ -6,7 +6,7 @@
  * initramfs 解析器（VFS 0.2.1 B6 起只接受 v2：header.version == 1）。
  *
  * 旧 v0 线性文件表格式与 fs_format.h 已随 B6 退役；镜像由
- * user_utils/initramfs_builder_v2 产出，契约见
+ * build_utils/initramfs_builder 产出，契约见
  * Docs/fs/initramfs_format/format_v2_draft.md。
  */
 

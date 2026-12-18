@@ -2,7 +2,7 @@
 
 // initramfs image format v2 (header.version == 1) on-disk definitions.
 //
-// This header is intentionally local to user_utils/initramfs_builder_v2 (the
+// This header is intentionally local to build_utils/initramfs_builder (the
 // producer builds as a standalone host tool). The kernel-side matching layout
 // lives in src/include/initramfs/fs_format_v2.h; the legacy v0 header
 // fs_format.h was retired in VFS 0.2.1 B6.

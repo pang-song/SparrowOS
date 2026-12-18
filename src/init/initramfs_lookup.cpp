@@ -4,7 +4,7 @@
  * initramfs parser — 只支持 v2（header.version == 1，inode/dentry 目录树）。
  *
  * VFS 0.2.1 B6 起旧 v0 线性文件表格式与兼容分支已退役；镜像由
- * user_utils/initramfs_builder_v2 产出。所有解析都不分配堆、不依赖 libc，
+ * build_utils/initramfs_builder 产出。所有解析都不分配堆、不依赖 libc，
  * 返回值与传入 hdr/img 同一地址空间（指针算术）。错误原因存静态字面量，
  * 由 initramfs_last_error() 暴露（启动期单线程使用）。
  */

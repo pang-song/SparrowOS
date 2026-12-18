@@ -15,8 +15,8 @@ include(cmake/interface-flags.cmake) # INTERFACE 库：可复用编译选项分�
 include_directories("${CMAKE_SOURCE_DIR}/src/include")
 
 # /boot.cfg blob builder（独立宿主程序）
-# initramfs 打包器已迁到 user_utils/initramfs_builder_v2（由 scripts/build_image.sh
-# 在树锁内 `make -C` 构建）；旧 build_utils/initramfs_builder 已随 B6 退役。
+# initramfs 打包器在 build_utils/initramfs_builder（由 scripts/build_image.sh
+# 在树锁内 `make -C` 构建）；旧 v0 builder 已随 B6 退役。
 add_subdirectory(build_utils/boot_cfg_blob_builder)
 # 添加gnu-efi作为外部项目
 include(ExternalProject)
@@ -91,7 +91,7 @@ add_custom_target(srcloc
 )
 
 add_library(json_praser 
-    user_utils/json_configs_prase.cpp
+    build_utils/json_configs_prase.cpp
 )
 target_include_directories(json_praser PRIVATE
      "/usr/include"

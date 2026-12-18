@@ -21,6 +21,9 @@ LDFLAGS = -lpthread
 ../kshell_v2/%.o: ../kshell_v2/%.cpp
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
+../../build_utils/%.o: ../../build_utils/%.cpp
+	$(CXX) $(CXXFLAGS) -c -o $@ $<
+
 # BCB_16g_stress — 16 GiB / order-22 单 BCB 压测
 #   一 BCB = 2^22 页；buddy_way 与 exact_pages 两族流量各占一半（调度表精确 50/50
 #   后洗牌），水位 78%~82%、硬上限 86%，水位以上按随机顺序 alloc/free 循环。
@@ -193,7 +196,7 @@ init_mem_pipeline_test.o: init_mem_pipeline_test.cpp
 
 IMP_OBJS = init_mem_pipeline_test.o ../init/pages_alloc.o ../init/page_allocator_v2.o \
            ../init/occupied_property_table.o ../utils/os_utils_portable_min.o \
-           ../../user_utils/json_configs_prase.o
+           ../../build_utils/json_configs_prase.o
 init_mem_pipeline_test: $(IMP_OBJS)
 	$(CXX) -o $@ $(IMP_OBJS) $(LDFLAGS) $(IMP_LDFLAGS)
 

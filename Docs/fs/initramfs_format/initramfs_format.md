@@ -9,7 +9,7 @@
 > - 镜像格式 v2：`Docs/fs/initramfs_format/format_v2_draft.md`
 >   （`header.version == 1`，inode/dentry 树，`src/include/initramfs/fs_format_v2.h`）
 > - 生产者配置：`Docs/fs/initramfs_format/builder_config_v2_draft.md`
->   （`user_utils/initramfs_builder_v2/`）
+>   （`build_utils/initramfs_builder/`）
 >
 > 下列历史正文仅供考古，不作为现行契约。
 

@@ -28,10 +28,8 @@ build_utils/*/-MD
 test_set_dump
 kspace_vm_table_test
 operation_log_dump
-build_utils/initramfs_builder/initramfs-builder
-user_utils/initramfs_builder_v2/initramfs-builder-v2
+build_utils/initramfs_builder/initramfs-builder-v2
 build_utils/boot_cfg_blob_builder/boot_cfg_blob_builder
-user_utils/physmem_timing
 initramfs.img
 initramfs.tar.gz
 
@@ -55,7 +53,7 @@ cmake_install.cmake
 Makefile
 Makefile.*
 # 独立宿主工具手写 Makefile 例外（CMake 生成物只存在于构建目录）
-!user_utils/initramfs_builder_v2/Makefile
+!build_utils/initramfs_builder/Makefile
 *.cmake
 *.make
 *.ninja
@@ -126,8 +124,8 @@ tmp.txt
 # 用户态测试程序源码在 userland/0.0/，不受此规则影响。
 tests/
 # 独立宿主工具的源码级测试脚本（不是测试产物）
-!user_utils/initramfs_builder_v2/tests/
-!user_utils/initramfs_builder_v2/tests/**
+!build_utils/initramfs_builder/tests/
+!build_utils/initramfs_builder/tests/**
 
 # ── 杂项 ─────────────────────────────────────────
 opencode.jsonc
