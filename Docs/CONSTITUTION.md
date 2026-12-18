@@ -480,8 +480,8 @@ GCC 本来能抓这类错误（`-Wclass-memaccess`），但它只在**类型可�
 | 级别 | 要求 | 判据 |
 |------|------|------|
 | **强制** | 每一跳可编译（`kernel.elf` + `init.elf`，g++） | `cmake --build build-gcc` 或 `scripts/build_image.sh` 零错误 |
-| **目标** | 每一跳能摸到运行时 | `vm_launch_scripts/run-ci.sh --accel tcg <x.tmt>` 末行 `RESULT=PASS`；或 `vm_launch_scripts/tcg-trace.sh` 正常样本 `RESULT=BOOT_OK`（锚点 `##KSH_ABSENT##`） |
-| **推荐** | 跑一轮 `.tmt` CI 回归 | `vm_launch_scripts/run-ci.sh --accel tcg tests/tmpfs/0.2.0/basic.tmt`（SPDB_NET + e1000e，与实体机同源） |
+| **目标** | 每一跳能摸到运行时 | `scripts/run/run-ci.sh --accel tcg <x.tmt>` 末行 `RESULT=PASS`；或 `scripts/run/tcg-trace.sh` 正常样本 `RESULT=BOOT_OK`（锚点 `##KSH_ABSENT##`） |
+| **推荐** | 跑一轮 `.tmt` CI 回归 | `scripts/run/run-ci.sh --accel tcg tests/tmpfs/0.2.0/basic.tmt`（SPDB_NET + e1000e，与实体机同源） |
 
 - 某跳确实跑不了 TCG（如纯头文件改动）→ 在 commit message 里写「未跑 TCG + 原因」，不许沉默。
 - **禁止**为了「看起来完整」把不可编译中间态留在历史里；做不到就拆更细，或把接口换血压缩进一跳。
@@ -572,28 +572,28 @@ GCC 本来能抓这类错误（`-Wclass-memaccess`），但它只在**类型可�
 |------|------|----------|
 | 虚拟机资源 / 机器描述 | `scripts/mk_vm_resources.sh` 生成 `kernel/vm_resources/{OVMF.fd,A.qcow2,machine.cfg}`（不入 git）；`scripts/vm_qemu_args.py` 统一产出 QEMU 参数；`scripts/vm_stage_disk.sh` 派生工作盘 | `Docs/CICD/vm_resources_req.md` |
 | 构建内核产物 + 三大件 | `scripts/build_image.sh`（固定 `build-gcc/` + Ninja；输出目录由调用方指定；默认 human 为 `out/human/{PlayOSloader.efi,initramfs.img,init.elf}`） | `CMakeLists.txt` / `cmake/` / `scripts/build_image.sh` |
-| CI 默认入口（`.tmt`，TCG/KVM 可切） | `vm_launch_scripts/run-ci.sh [--accel tcg\|kvm] <x.tmt>`（SPDB_NET + e1000e，同实体机；脚本自带 build_image → 装 A 盘副本 → 推送） | `Docs/CICD/vm_resources_req.md`、`Tools/spdb/README.md` |
-| TCG 时序取证（默认不起 kshell） | `vm_launch_scripts/tcg-trace.sh`（`--selfcheck` 验 ioport80 补丁；默认锚点 `##KSH_ABSENT##`；`--dump-vmcore` / `--mkcore`） | `Docs/Debug/TCG_TRACE_ARSENAL.md` |
-| 人类测试路径 | `vm_launch_scripts/human_launch.sh <Debug\|Release>`（原 `VMtest.sh`；Debug = TCG + gdb 桩，Release = KVM/TCG） | `Docs/CICD/vm_resources_req.md` |
+| CI 默认入口（`.tmt`，TCG/KVM 可切） | `scripts/run/run-ci.sh [--accel tcg\|kvm] <x.tmt>`（SPDB_NET + e1000e，同实体机；脚本自带 build_image → 装 A 盘副本 → 推送） | `Docs/CICD/vm_resources_req.md`、`Tools/spdb/README.md` |
+| TCG 时序取证（默认不起 kshell） | `scripts/run/tcg-trace.sh`（`--selfcheck` 验 ioport80 补丁；默认锚点 `##KSH_ABSENT##`；`--dump-vmcore` / `--mkcore`） | `Docs/Debug/TCG_TRACE_ARSENAL.md` |
+| 人类测试路径 | `scripts/run/human_launch.sh <Debug\|Release>`（原 `VMtest.sh`；Debug = TCG + gdb 桩，Release = KVM/TCG） | `Docs/CICD/vm_resources_req.md` |
 | 三端同源远程控制 / 批量（TCG / KVM / 真机） | `Tools/spdb`（`frontend=2` = SPDB_NET：`spdbd` + `spdb-run`；QEMU 走 `-netdev socket`，真机走 r8169 ↔ tester 网卡） | `Tools/spdb/README.md`、`Docs/kshell_v2/SPDB_TESTER_TOOLSET_DRAFT.md` |
 | 调度器验收（截停后栈检查） | `Tools/wraith/stackcheck.sh` | `Docs/Debug/WRAITH/` |
 | 符号表（kshell 符号命令） | `cmake --build build-gcc --target ksym_kernel` → `build-gcc/ksym_kernel.ksym`（v2，kernel-only，格式 `src/include/abi/ksym_file.h`）；检查用 `ksym_inspect` | `Docs/kshell_kernel_symbol_commands_design.md` |
 | KURD `src_loc` 解码 | `build_utils/src_loc_decode.py` | `Docs/ModuleErrorTree.md` |
 | 宿主单测 | `src/tests/`（CMake / Makefile，产物在 `build*/`） | 本文 §1.2 第 3 条 |
-| VM 启动（人类路径） | `vm_launch_scripts/human_launch.sh <Debug\|Release>`（先 build 到 `out/human_launch/`，再装 A 盘工作副本） | `Docs/CICD/vm_resources_req.md` |
+| VM 启动（人类路径） | `scripts/run/human_launch.sh <Debug\|Release>`（先 build 到 `out/human_launch/`，再装 A 盘工作副本） | `Docs/CICD/vm_resources_req.md` |
 | 真机安装（LpVice 等） | **必须走机器 profile 管线**：`../real_mechain_test/scripts/build_sparrow_image.sh <machine>` → `scripts/deploy_sparrow_esp.sh <machine> --apply`（机器专属 `/boot.cfg.blob` + `/firmware/rtl8168h-2.fw` 由 `machines/<m>/machine.json` 叠加） | `real_mechain_test/scripts/`、`machines/<m>/machine.json` |
 | 真机安装（旧路径，仅限无 profile 的机器） | `../installandtestonthismechain.sh`、`onekey_local_test.sh`（拷 `kernel/out/human/initramfs.img`：**不含机器 boot.cfg 与网卡固件**） | 同上 |
 
 **前端默认口径**（2026-12-18 大精简修宪 —— 启动脚本只留 3 个，统一在
-`kernel/vm_launch_scripts/`，各自 boot.cfg/json 硬编码在 `kernel/configs/`）：
+`kernel/scripts/run/`，各自 boot.cfg/json 硬编码在 `kernel/configs/`）：
 
-- **CI 默认 = `vm_launch_scripts/run-ci.sh`**：输入 `.tmt`，走 `SPDB_NET`
+- **CI 默认 = `scripts/run/run-ci.sh`**：输入 `.tmt`，走 `SPDB_NET`
   （`frontend=2`）+ `e1000e`（QEMU `-netdev socket` ↔ `spdbd`），与实体机同源；
   必须能 `--accel tcg|kvm` 自由切换。旧的 `run-script.sh`（SCRIPT 前端）退役。
-- **`vm_launch_scripts/tcg-trace.sh`**：默认 `kshell.frontend=0` 不起 kshell，
+- **`scripts/run/tcg-trace.sh`**：默认 `kshell.frontend=0` 不起 kshell，
   专抓 TCG 时序相关 bug；正常完成锚点 `##KSH_ABSENT##`（kernel 无 shell 前端时
   直写 COM1），异常为 PANIC / `#WF#` / `#TB#` / 超时 / 超帽。
-- **`vm_launch_scripts/human_launch.sh`**：人类路径（原 `VMtest.sh`），
+- **`scripts/run/human_launch.sh`**：人类路径（原 `VMtest.sh`），
   `Debug` = TCG + gdb 桩，`Release` = KVM/TCG 回退；默认 `SCREEN`（frontend=1）。
 - 三个脚本都先 `scripts/build_image.sh`（用各自硬编码配置）→
   `scripts/vm_stage_disk.sh` 装进 A 盘工作副本 → 起 QEMU；都通过

@@ -3,7 +3,7 @@
 > **定位**：SparrowOS 的**通用**内核崩溃取证能力（与本仓库某个具体 bug **解耦**）。
 > 任何"随机/竞态/风暴"类问题都先来这里取武器。具体 bug 的战报另开文档
 > （如 `Docs/Debug/WRAITH/WRAITH.md`），只引用本文档，不复制武器库。
-> **建立**：2026-09-15。**启动入口**：`vm_launch_scripts/tcg-trace.sh`；
+> **建立**：2026-09-15。**启动入口**：`scripts/run/tcg-trace.sh`；
 > **配套 helper**：`Tools/tcg-trace/`（QMP / core / 符号化脚本）。
 > **边界**：本文只管**抓样本**（产出 `.trace` / `.serial` / `.vmcore`）。
 > 拿到 dump 之后的**离线打捞**（阶段 DAG / `facts.json` / 判据 / 报告骨架）
@@ -51,7 +51,7 @@
 
 | 工具 | 角色 |
 |---|---|
-| `vm_launch_scripts/tcg-trace.sh` | 抓取总控：build_image → 装 A 盘工作副本 → 单次/连跑 · 停止判据 · 转储编排 |
+| `scripts/run/tcg-trace.sh` | 抓取总控：build_image → 装 A 盘工作副本 → 单次/连跑 · 停止判据 · 转储编排 |
 | `qmp-dump-vmcore.py` | 官方 vmcore（QMP `dump-guest-memory`）→ `.vmcore`(+`.regs`) |
 | `vmcore-mkcore.py` | `.vmcore` → **虚拟视角** `.core`（GDB 可读） |
 | `trace-sym.py` | `.trace` → 符号 + **源码行批注**日志 |
@@ -63,7 +63,7 @@
 > → `.ram`，及 `ram-read.py`/`ram-mkcore.py`）**已于 2026-09-17 整体铲除**——那是带 30s 超时硬伤的
 > 遗留路径，留着只会污染接手者的上下文。
 
-### 3.1 `vm_launch_scripts/tcg-trace.sh` —— 抓取总控
+### 3.1 `scripts/run/tcg-trace.sh` —— 抓取总控
 
 固定先 `scripts/build_image.sh`（`configs/tcg-trace.{boot.cfg,initramfs.json}`），
 再 `scripts/vm_stage_disk.sh` 派生 A 盘工作副本，然后经 `scripts/vm_qemu_args.py`
@@ -201,7 +201,7 @@ trace-sym.py <trace> [--init init.elf] [--kernel kernel.elf]
   而宿主负载是竞态复现的关键变量）。
 - `qmp-status.py <sock>`：一次性 `query-status` 打印状态字符串（供 `--selfcheck`）。
 
-**自检配方**：`QEMU_BIN=<补丁构建> vm_launch_scripts/tcg-trace.sh --selfcheck` → 必须 `PASS`。
+**自检配方**：`QEMU_BIN=<补丁构建> scripts/run/tcg-trace.sh --selfcheck` → 必须 `PASS`。
 
 ### 3.5 产出文件一览
 

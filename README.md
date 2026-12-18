@@ -163,22 +163,22 @@ scripts/mk_vm_resources.sh     # 生成 vm_resources/{OVMF.fd,machine.cfg,A.qcow
   `configs/vm_machine.cfg.default`
 - A 盘始终作为**只读母版**；`scripts/vm_stage_disk.sh` 每次派生工作副本并写入 ESP
 
-### 4.2 仅有的 3 个启动脚本：`vm_launch_scripts/`
+### 4.2 仅有的 3 个启动脚本：`scripts/run/`
 
 三个脚本都固定走 **build_image → 装进 A 盘工作副本 → 起 QEMU**，
 各自配置硬编码在 `configs/`：
 
 ```bash
 # 默认 CI：.tmt 输入，SPDB_NET + e1000e（与实体机同源），可切 tcg/kvm
-vm_launch_scripts/run-ci.sh --accel tcg tests/tmpfs/0.2.0/basic.tmt
-vm_launch_scripts/run-ci.sh --accel kvm tests/tmpfs/0.2.0/basic.tmt
+scripts/run/run-ci.sh --accel tcg tests/tmpfs/0.2.0/basic.tmt
+scripts/run/run-ci.sh --accel kvm tests/tmpfs/0.2.0/basic.tmt
 
 # TCG 时序取证：默认 kshell.frontend=0（不起 kshell），正常锚点 ##KSH_ABSENT##
-vm_launch_scripts/tcg-trace.sh --tag hunt --timeout 90 --dump-vmcore
+scripts/run/tcg-trace.sh --tag hunt --timeout 90 --dump-vmcore
 
 # 人类测试界面：Debug = TCG + gdb 桩，Release = KVM（无则退回 TCG）
-vm_launch_scripts/human_launch.sh Debug
-vm_launch_scripts/human_launch.sh Release
+scripts/run/human_launch.sh Debug
+scripts/run/human_launch.sh Release
 ```
 
 对应配置：
@@ -202,11 +202,11 @@ vm_launch_scripts/human_launch.sh Release
 make -C src/tests run_abi_layout run_vfs_host run_tmpfs_host
 
 # TCG/KVM CI（.tmt 数据依赖测试，SPDB 驱动）
-vm_launch_scripts/run-ci.sh --accel tcg tests/tmpfs/0.2.0/basic.tmt
-vm_launch_scripts/run-ci.sh --accel kvm tests/tmpfs/0.2.0/basic.tmt
+scripts/run/run-ci.sh --accel tcg tests/tmpfs/0.2.0/basic.tmt
+scripts/run/run-ci.sh --accel kvm tests/tmpfs/0.2.0/basic.tmt
 
 # TCG 冒烟/取证（默认无 kshell；正常 RESULT=BOOT_OK REASON=MATCH）
-vm_launch_scripts/tcg-trace.sh --timeout 60
+scripts/run/tcg-trace.sh --timeout 60
 
 # FPU/向量指令静态检查
 Tools/fpu-vector-check/check.sh
@@ -229,11 +229,11 @@ kernel/
 │   ├── build_image.sh             唯一构建入口
 │   ├── mk_vm_resources.sh         现场生成 vm_resources
 │   ├── vm_stage_disk.sh           A 盘工作副本 + ESP 装载
-│   └── vm_qemu_args.py            machine.cfg → QEMU argv
-├── vm_launch_scripts/             仅 3 个启动脚本
-│   ├── run-ci.sh                  默认 CI（e1000e + SPDB + .tmt，tcg/kvm）
-│   ├── tcg-trace.sh                TCG 时序取证（默认无 kshell）
-│   └── human_launch.sh            人类测试（Debug/Release）
+│   ├── vm_qemu_args.py            machine.cfg → QEMU argv
+│   └── run/                       仅 3 个运行阶段启动脚本
+│       ├── run-ci.sh              默认 CI（e1000e + SPDB + .tmt，tcg/kvm）
+│       ├── tcg-trace.sh           TCG 时序取证（默认无 kshell）
+│       └── human_launch.sh        人类测试（Debug/Release）
 ├── configs/                       入库默认配置（boot.cfg / json / 机器模板）
 ├── cmake/                         toolchain / compile / link / interface flags
 ├── src/

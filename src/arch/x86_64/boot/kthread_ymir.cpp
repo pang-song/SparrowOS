@@ -91,7 +91,7 @@ static void spawn_kshell_frontend()
         // （正常路径由 boot_cfg.kshell.frontend 选 SCREEN / CI_MAGICBP。）
         // 直写 COM1 的启动完成锚点（与 ##KSH_READY## 同路径）：
         // kshell.frontend=0 的 TCG 取证路径不启用 shell，但正常跑完 boot 时
-        // 仍需可判定的"非挂死"终点，供 vm_launch_scripts/tcg-trace.sh 停机。
+        // 仍需可判定的"非挂死"终点，供 scripts/run/tcg-trace.sh 停机。
 #ifdef KERNEL_MODE
         static constexpr char kAbsentMagic[] = "##KSH_ABSENT##\r\n";
         polling_puts(kAbsentMagic, sizeof(kAbsentMagic) - 1);

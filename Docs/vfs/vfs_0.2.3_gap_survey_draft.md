@@ -404,7 +404,7 @@ MemoryManagement 或 VFS 下新目录，由设计方定落点）：
   `run_vfs_host`、`run_tmpfs_host` 等；`kblk_fake_disk.h` 可脚本化错误/延迟。
 - SCRIPT：`bdev_*_smoke`（`scripts/kshell/`）；运行入口
   `Tools/kshell-ci/run-script.sh --test-disk ...`；
-  `vm_launch_scripts/run-ci.sh --accel tcg <x.tmt>`、`tcg-trace.sh`。
+  `scripts/run/run-ci.sh --accel tcg <x.tmt>`、`tcg-trace.sh`。
 - 无：swap 槽分配/归还宿主测试（含掐头去尾、双释放、连续多页）、
   swap-out/in 状态机测试（fake disk 故障注入）、等待队列唤醒测试、
   水位/kswapd 调度测试、混合压力 SCRIPT/`.tmt`、kswapd/meminfo 观测命令。

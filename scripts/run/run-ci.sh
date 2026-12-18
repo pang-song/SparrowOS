@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# vm_launch_scripts/run-ci.sh — 默认 CI 启动器（e1000e + SPDB .tmt 驱动）
+# scripts/run/run-ci.sh — 默认 CI 启动器（e1000e + SPDB .tmt 驱动）
 #
 # 固定顺序：build_image → 装进 A 盘工作副本 → 起 spdbd / QEMU 推送。
 #   · 配置硬编码：configs/run-ci.boot.cfg + configs/run-ci.initramfs.json
@@ -9,7 +9,7 @@
 #   · 支持 TCG / KVM 自由切换：--accel tcg|kvm。
 #
 # 用法:
-#   vm_launch_scripts/run-ci.sh [--accel tcg|kvm] [--timeout SEC]
+#   scripts/run/run-ci.sh [--accel tcg|kvm] [--timeout SEC]
 #                               [--port PORT] [--outdir DIR] [--keep]
 #                               <.tmt 文件> [更多 .tmt ...]
 #   也可用 --tmt FILE（可重复）。
@@ -20,7 +20,7 @@
 set -uo pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-REPO="$(cd "$SELF_DIR/.." && pwd -P)"
+REPO="$(cd "$SELF_DIR/../.." && pwd -P)"
 
 ACCEL=tcg
 TIMEOUT=180

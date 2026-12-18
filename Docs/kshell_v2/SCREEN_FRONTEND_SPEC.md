@@ -91,7 +91,7 @@ QEMU/KVM 的 `isa-debugcon`（`iobase` 默认 233 = `0xE9`）是**纯输出字�
 | `emit_one_run` | 每条记录 `<seq> <ts_us> <LVL> ` + body；记录不以 `\n` 结尾时补一个换行（与屏幕一致，保证 0xE9 上一条记录独占一行） |
 
 **宿主侧接线**（不在本前端职责内，登记在此以便考古）：
-`vm_launch_scripts/human_launch.sh` 先 `mkfifo` + 后台 `cat` 开读端，再把
+`scripts/run/human_launch.sh` 先 `mkfifo` + 后台 `cat` 开读端，再把
 `-debugcon file:<fifo>` 交给 `scripts/vm_qemu_args.py` —— 0xE9 字节流因此直通脚本
 stdout；**stdout 之后再重定向到哪里，由设计方另行决定**。
 

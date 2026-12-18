@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# vm_launch_scripts/tcg-trace.sh — TCG + trace 取证启动器（默认不带 kshell）
+# scripts/run/tcg-trace.sh — TCG + trace 取证启动器（默认不带 kshell）
 #
 # 固定顺序：build_image → 装进 A 盘工作副本 → 起 TCG QEMU 抓 trace。
 #   · 配置硬编码：configs/tcg-trace.boot.cfg + configs/tcg-trace.initramfs.json
@@ -11,7 +11,7 @@
 #   · 权威文档：Docs/Debug/TCG_TRACE_ARSENAL.md
 #
 # 用法:
-#   vm_launch_scripts/tcg-trace.sh [--outdir DIR] [--tag NAME] [--timeout SEC]
+#   scripts/run/tcg-trace.sh [--outdir DIR] [--tag NAME] [--timeout SEC]
 #       [--cap-gb N] [--stop-on RE] [--fwcfg STR] [--repeat N]
 #       [--dump-always] [--dump-fault-only] [--skip-noise-re RE]
 #       [--dump-vmcore] [--mkcore] [--selfcheck]
@@ -22,7 +22,7 @@
 set -uo pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-REPO="$(cd "$SELF_DIR/.." && pwd -P)"
+REPO="$(cd "$SELF_DIR/../.." && pwd -P)"
 TCGDIR="$REPO/Tools/tcg-trace"
 
 SMP="${SMP:-6}"

@@ -24,7 +24,7 @@ NVMe）；`vm_resources/` 不进 git，每个克隆按本文档现场生成自�
 | `kernel/scripts/vm_stage_disk.sh` | ✅ | 从 A.qcow2 母版生成工作盘并写 ESP |
 | `kernel/scripts/vm_qemu_args.py` | ✅ | 解析 `machine.cfg`，统一产出 QEMU 机器参数 |
 | `kernel/configs/vm_machine.cfg.default` | ✅ | `machine.cfg` 默认模板 |
-| `kernel/vm_launch_scripts/{run-ci.sh,tcg-trace.sh,human_launch.sh}` | ✅ | 仅有的 3 个 QEMU 启动脚本 |
+| `kernel/scripts/run/{run-ci.sh,tcg-trace.sh,human_launch.sh}` | ✅ | 仅有的 3 个 QEMU 启动脚本 |
 | `kernel/configs/{run-ci,tcg-trace,human_launch}.{boot.cfg,initramfs.json}` | ✅ | 各脚本硬编码配置 |
 | `kernel/Docs/CICD/vm_resources_req.md` | ✅ | 本文档（资源契约/描述） |
 
@@ -189,7 +189,7 @@ qemu-system-x86_64 "${QARGS[@]}" -serial "file:$WORK/serial.log" \
     -display none -monitor none
 ```
 
-### 6.3 统一启动脚本（`kernel/vm_launch_scripts/`）
+### 6.3 统一启动脚本（`kernel/scripts/run/`）
 
 启动脚本收口为 **3 个、全部入 git、都在固定顺序里先 `build_image` 再装进
 A 盘工作副本再启动 QEMU**；每个脚本的 boot.cfg / initramfs json 硬编码在
@@ -197,9 +197,9 @@ A 盘工作副本再启动 QEMU**；每个脚本的 boot.cfg / initramfs json �
 
 | 脚本 | 用途 | 配置（入库） | 输出目录 |
 |---|---|---|---|
-| `vm_launch_scripts/run-ci.sh` | 默认 CI：读入 `.tmt` 脚本，走 SPDB_NET + e1000e（与实体机同源），`--accel tcg\|kvm` 自由切换 | `configs/run-ci.boot.cfg`<br>`configs/run-ci.initramfs.json` | `out/run-ci/` |
-| `vm_launch_scripts/tcg-trace.sh` | TCG 时序取证：默认 `kshell.frontend=0`（不起 kshell），正常完成锚点 `##KSH_ABSENT##` | `configs/tcg-trace.boot.cfg`<br>`configs/tcg-trace.initramfs.json` | `out/tcg-trace/` |
-| `vm_launch_scripts/human_launch.sh` | 人类测试路径（原 `../VMtest.sh`）：`Debug` = TCG + gdb 桩，`Release` = KVM/TCG 回退 | `configs/human_launch.boot.cfg`<br>`configs/human_launch.initramfs.json` | `out/human_launch/` |
+| `scripts/run/run-ci.sh` | 默认 CI：读入 `.tmt` 脚本，走 SPDB_NET + e1000e（与实体机同源），`--accel tcg\|kvm` 自由切换 | `configs/run-ci.boot.cfg`<br>`configs/run-ci.initramfs.json` | `out/run-ci/` |
+| `scripts/run/tcg-trace.sh` | TCG 时序取证：默认 `kshell.frontend=0`（不起 kshell），正常完成锚点 `##KSH_ABSENT##` | `configs/tcg-trace.boot.cfg`<br>`configs/tcg-trace.initramfs.json` | `out/tcg-trace/` |
+| `scripts/run/human_launch.sh` | 人类测试路径（原 `../VMtest.sh`）：`Debug` = TCG + gdb 桩，`Release` = KVM/TCG 回退 | `configs/human_launch.boot.cfg`<br>`configs/human_launch.initramfs.json` | `out/human_launch/` |
 
 旧的 `Tools/kshell-ci/{run-ci.sh,run-script.sh,tmpfs_test_e2e.sh,
 run-mmap-mt.sh}`、`Tools/tcg-trace/tcg-trace.sh`、`Tools/kvm-run/kvm-run.sh`、

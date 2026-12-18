@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 # =============================================================================
-# vm_launch_scripts/human_launch.sh — 人类测试启动路径（前身为 ../VMtest.sh）
+# scripts/run/human_launch.sh — 人类测试启动路径（前身为 ../VMtest.sh）
 #
 # 固定顺序：build_image → 装进 A 盘工作副本 → 起 QEMU（日志走 stdout）。
 #   · 配置硬编码：configs/human_launch.boot.cfg + configs/human_launch.initramfs.json
 #   · 模式：Debug  = TCG (-cpu max,+x2apic) + gdb 桩 (-s -S) + QEMU 日志；
 #           Release= 有 /dev/kvm 则 KVM，否则退回 TCG；不接 gdb。
 #
-# 用法: vm_launch_scripts/human_launch.sh <Debug|Release>
+# 用法: scripts/run/human_launch.sh <Debug|Release>
 # =============================================================================
 set -euo pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-REPO="$(cd "$SELF_DIR/.." && pwd -P)"
+REPO="$(cd "$SELF_DIR/../.." && pwd -P)"
 
 if [ $# -ne 1 ]; then
     echo "用法: $0 <Debug|Release>" >&2
