@@ -346,10 +346,11 @@ clang++ -mcmodel=large
 
 ---
 
-## 八、错误语言现状（2026-12-19 KURD 退役后）
+## 八、错误语言现状（2026-12-19 旧错误体系退役后）
 
-- 旧 KURD 五层错误树、`os_error_definitions.h/.cpp` 与 `Docs/ModuleErrorTree.md`
-  已退役删除；`src/` 不允许再出现 `kurd`（防回潮门禁 `dev_tools/hygiene-check`）。
+- 旧五层错误树、`src/include/abi/os_error_definitions.h` / `src/os_error_definitions.cpp`
+  与 `Docs/ModuleErrorTree.md` 已退役删除；`src/` 不允许再回潮旧错误体系关键字
+  （防回潮门禁 `dev_tools/hygiene-check`）。
 - 成熟 / 跨模块 / UABI 接口统一返回 `int`（`0` 成功 / 负标准 errno，`<cerrno>` 的
   `E*`）；接口声明处写契约注释（成功值、errno 集合、重试性、失败副作用）。
 - 数据/指针接口用 `int rc + 出参`，不用 error pointer。

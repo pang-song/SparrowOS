@@ -55,9 +55,14 @@ out/human/
   - 内核线程（`creat_kthread` / `kthread_sleep_hres`）、任务池、等待队列
   - 调度交接、定时器事件队列、TLB shootdown、futex 等待队列、sleep 同步原语自测
   - 锁纪律：先关中断再上锁，只用 RAII guard；锁分法/锁序见 `Docs/LockDiscipline.md`
-- **KURD 五层错误模型**：所有内核函数返回 `KURD_t`
-  （module_code → src_loc → event_code → result → reason），
-  拓扑与枚举见 `Docs/ModuleErrorTree.md` / `src/include/abi/os_error_definitions.h`
+- **错误语言（负 errno 范式）**：成熟/跨模块/UABI 接口返回 `int`
+  （`0` 成功 / 负标准 errno，锚定 `<cerrno>` 的 `E*`，接口头注释声明 errno 契约：
+  成功值、可能返回集合、重试性、失败副作用）；数据/指针接口用 `int rc + 出参`，
+  不用 error pointer；完全不自造错误码
+- **非成熟内部接口**：bring-up / 语义未定型的接口可返回 `SRC_LOC()`/`loc_code_t`
+  （`0` 成功、非 `0` 位置码，调用方只判 `!= 0`），定型后升级为负 errno；
+  纪律见 `Docs/CONSTITUTION.md` §3.2，重构蓝本与执行记录见
+  `Docs/error_handling_errno_refactor_draft.md`
 
 ### 2.3 内存管理单元（UMMU）与页缓存
 
@@ -277,7 +282,7 @@ kernel/
 | [`Docs/CONSTITUTION.md`](Docs/CONSTITUTION.md) | 工程宪法：构建/编码/锁/Git/CI/UABI 硬约束（AI 协作必须遵守） |
 | [`Docs/KERNEL_REFERENCE.md`](Docs/KERNEL_REFERENCE.md) | 代码考古参考：源码树、头文件索引、链接布局、事故复盘 |
 | [`Docs/LockDiscipline.md`](Docs/LockDiscipline.md) | 锁分法、锁序总表、锁登记表（锁改动同步） |
-| [`Docs/ModuleErrorTree.md`](Docs/ModuleErrorTree.md) | KURD 五层错误树与模块拓扑 |
+| [`Docs/error_handling_errno_refactor_draft.md`](Docs/error_handling_errno_refactor_draft.md) | 错误处理范式重构蓝本：成熟期负 errno、两档语言与迁移执行记录 |
 | [`Docs/CICD/vm_resources_req.md`](Docs/CICD/vm_resources_req.md) | 虚拟机资源 / 机器描述 / 3 个启动脚本规范 |
 | [`Docs/SparrowOS_user_call/uabi_versioning_draft.md`](Docs/SparrowOS_user_call/uabi_versioning_draft.md) | 用户态 UABI 版本规划与世代表 |
 | [`Docs/vfs/vfs_0_2_draft.md`](Docs/vfs/vfs_0_2_draft.md) | 0.2 VFS / RavenFS 2.0 路线图 |
