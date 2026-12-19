@@ -52,11 +52,10 @@ bool alloc_dma_region(uint64_t bytes, phyaddr_t* pa_out, uint8_t** va_out)
 
     buddy_alloc_params params = BUDDY_ALLOC_DEFAULT_FLAG;
     params.align_log2 = 12;
-    KURD_t kurd{};
-    const phyaddr_t pa = FreePagesAllocator::alloc(
-        bytes, params, page_state_t::kernel_pinned, kurd);
-    if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE ||
-        error_kurd(kurd))
+    phyaddr_t pa = 0;
+    int alloc_rc = FreePagesAllocator::alloc(
+        bytes, params, page_state_t::kernel_pinned, &pa);
+    if (alloc_rc < 0 || pa == 0)
         return false;
 
     *pa_out = pa;
@@ -343,18 +342,16 @@ loc_code_t e1000e_device_v1_t::rx_setup(uint32_t buf_bytes)
     buddy_alloc_params params = BUDDY_ALLOC_DEFAULT_FLAG;
     params.align_log2 = 12;             // RDBAL 要求 16 B 对齐，页对齐是充分条件
 
-    KURD_t kurd{};
-    const phyaddr_t ring_pa = FreePagesAllocator::alloc(
-        ring_bytes, params, page_state_t::kernel_pinned, kurd);
-    if (ring_pa == 0 || ring_pa == FreePagesAllocator::INVALID_ALLOC_BASE ||
-        error_kurd(kurd))
+    phyaddr_t ring_pa = 0;
+    int alloc_rc = FreePagesAllocator::alloc(
+        ring_bytes, params, page_state_t::kernel_pinned, &ring_pa);
+    if (alloc_rc < 0 || ring_pa == 0)
         return SRC_LOC();
 
-    kurd = KURD_t{};
-    const phyaddr_t buf_pa = FreePagesAllocator::alloc(
-        buf_total, params, page_state_t::kernel_pinned, kurd);
-    if (buf_pa == 0 || buf_pa == FreePagesAllocator::INVALID_ALLOC_BASE ||
-        error_kurd(kurd)) {
+    phyaddr_t buf_pa = 0;
+    alloc_rc = FreePagesAllocator::alloc(
+        buf_total, params, page_state_t::kernel_pinned, &buf_pa);
+    if (alloc_rc < 0 || buf_pa == 0) {
         (void)FreePagesAllocator::free(ring_pa, ring_bytes);
         return SRC_LOC();
     }

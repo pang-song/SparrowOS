@@ -1,6 +1,7 @@
 #pragma once
 #include "stdint.h"
 #include "memory/memory_base.h"
+#include "abi/os_error_definitions.h"
 
 // ── MSR 地址常量 ──────────────────────────────────────────────────
 namespace pt_msr {

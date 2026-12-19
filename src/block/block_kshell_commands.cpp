@@ -153,10 +153,9 @@ void blk_rd(const line_t* line, exec_log_slice& out)
     const uint64_t bytes = count * (uint64_t)lim.logical_block_size;
     const uint64_t alloc_bytes = ((bytes + kPageBytes - 1) / kPageBytes) * kPageBytes;
 
-    KURD_t kurd{};
-    phyaddr_t pa = FreePagesAllocator::alloc(alloc_bytes, BUDDY_ALLOC_DEFAULT_FLAG,
-                                             page_state_t::kernel_pinned, kurd);
-    if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE) {
+    phyaddr_t pa = 0;
+    int alloc_rc = FreePagesAllocator::alloc(alloc_bytes, BUDDY_ALLOC_DEFAULT_FLAG, page_state_t::kernel_pinned, &pa);
+    if (pa == 0 || alloc_rc < 0) {
         out.print(klog::level::ERROR,
                   "[ERROR] blk rd: page alloc failed (%llu bytes)\n",
                   (unsigned long long)alloc_bytes);
@@ -333,10 +332,9 @@ void blk_swap(const line_t* line, exec_log_slice& out)
     const uint64_t bytes = count * (uint64_t)lim.logical_block_size;
     const uint64_t alloc_bytes = ((bytes + kPageBytes - 1) / kPageBytes) * kPageBytes;
 
-    KURD_t kurd{};
-    phyaddr_t pa = FreePagesAllocator::alloc(alloc_bytes, BUDDY_ALLOC_DEFAULT_FLAG,
-                                             page_state_t::kernel_pinned, kurd);
-    if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE) {
+    phyaddr_t pa = 0;
+    int alloc_rc = FreePagesAllocator::alloc(alloc_bytes, BUDDY_ALLOC_DEFAULT_FLAG, page_state_t::kernel_pinned, &pa);
+    if (pa == 0 || alloc_rc < 0) {
         out.print(klog::level::ERROR, "[ERROR] blk swap: page alloc failed (%llu bytes)\n",
                   (unsigned long long)alloc_bytes);
         return;
@@ -432,10 +430,9 @@ swap_probe_t probe_swap_header(kblk::block_device& dev, uint64_t first_lba,
     const uint64_t bytes = count * (uint64_t)lbs;
     const uint64_t alloc_bytes = ((bytes + kPageBytes - 1) / kPageBytes) * kPageBytes;
 
-    KURD_t kurd{};
-    phyaddr_t pa = FreePagesAllocator::alloc(alloc_bytes, BUDDY_ALLOC_DEFAULT_FLAG,
-                                             page_state_t::kernel_pinned, kurd);
-    if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE) {
+    phyaddr_t pa = 0;
+    int alloc_rc = FreePagesAllocator::alloc(alloc_bytes, BUDDY_ALLOC_DEFAULT_FLAG, page_state_t::kernel_pinned, &pa);
+    if (pa == 0 || alloc_rc < 0) {
         out.print(klog::level::ERROR, "[ERROR] %s: page alloc failed (%llu bytes)\n",
                   who, (unsigned long long)alloc_bytes);
         return r;
@@ -563,10 +560,9 @@ void blk_wt(const line_t* line, exec_log_slice& out)
 
     const uint64_t bytes = count * (uint64_t)lbs;
     const uint64_t alloc_bytes = ((bytes + kPageBytes - 1) / kPageBytes) * kPageBytes;
-    KURD_t kurd{};
-    phyaddr_t pa = FreePagesAllocator::alloc(alloc_bytes, BUDDY_ALLOC_DEFAULT_FLAG,
-                                             page_state_t::kernel_pinned, kurd);
-    if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE) {
+    phyaddr_t pa = 0;
+    int alloc_rc = FreePagesAllocator::alloc(alloc_bytes, BUDDY_ALLOC_DEFAULT_FLAG, page_state_t::kernel_pinned, &pa);
+    if (pa == 0 || alloc_rc < 0) {
         out.print(klog::level::ERROR,
                   "[ERROR] blk wt: page alloc failed (%llu bytes)\n",
                   (unsigned long long)alloc_bytes);

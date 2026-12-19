@@ -73,15 +73,13 @@ void release_thread_tcb(task* t, process_release_report* report)
 
     /* 归还内核栈（调用方必须已确认任务离核；仍占栈 = UAF）。 */
     if (t->priv_stack_base != 0) {
-        auto vk = __wrapped_pgs_vfree(reinterpret_cast<void*>(t->priv_stack_base),
-                                      t->priv_stack_pages);
-        if (vk.result >= result_code::FAIL) {
+        int vk = __wrapped_pgs_vfree(reinterpret_cast<void*>(t->priv_stack_base),
+                                     t->priv_stack_pages);
+        if (vk < 0) {
             note(report, -EIO);
-            pr_warn("[reap] priv_stack base=0x%llx pages=%u: vfree failed result=%u reason=%u\n",
+            pr_warn("[reap] priv_stack base=0x%llx pages=%u: vfree failed rc=%d\n",
                     static_cast<unsigned long long>(t->priv_stack_base),
-                    static_cast<unsigned>(t->priv_stack_pages),
-                    static_cast<unsigned>(vk.result),
-                    static_cast<unsigned>(vk.reason));
+                    static_cast<unsigned>(t->priv_stack_pages), vk);
         } else {
             t->priv_stack_base = 0;
             t->priv_stack_pages = 0;

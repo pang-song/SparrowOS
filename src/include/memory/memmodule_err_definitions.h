@@ -1,11 +1,8 @@
 #pragma once
-#include <stdint.h>
-#include <abi/os_error_definitions.h>
-namespace MEMMODULE_LOCATIONS{
-        constexpr uint8_t INVALID=0;
-        constexpr uint8_t LOCATION_CODE_BASE_MEMMGR=1;
-        constexpr uint8_t LOCATION_CODE_PHYMEM_ACCESSOR=2;
-        constexpr uint8_t LOCATION_CODE_KSPACE_MAP_MGR=16;
-        constexpr uint8_t LOCATION_CODE_ADDRESSPACE=24;
-        constexpr uint8_t LOCATION_CODE_OUT_SURFACES=40;
-}
+// ════════════════════════════════════════════════════════════════
+// memory 模块错误语言说明
+//
+// 旧语义错误树与 MEMMODULE_LOCATIONS 错误原因码已退役；memory 子系统
+// 统一使用标准负 errno（<cerrno> / <errno.h>），契约见各接口头注释。
+// 本头暂时保留为空壳以兼容历史 include，后续清理可删除。
+// ════════════════════════════════════════════════════════════════

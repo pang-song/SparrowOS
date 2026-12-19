@@ -242,11 +242,9 @@ process* create_process_objects(elf_image& img, const char* task_name,
         process_release_resources(p, nullptr);
         return nullptr;
     }
-    auto sk = p->as->second_stage_init();
-    if (sk.result >= result_code::FAIL) {
-        pr_err("[uproc] AddressSpace second_stage_init failed result=%u reason=%u\n",
-               static_cast<unsigned>(sk.result),
-               static_cast<unsigned>(sk.reason));
+    int sk = p->as->second_stage_init();
+    if (sk < 0) {
+        pr_err("[uproc] AddressSpace second_stage_init failed rc=%d\n", sk);
         process_release_resources(p, nullptr);
         return nullptr;
     }

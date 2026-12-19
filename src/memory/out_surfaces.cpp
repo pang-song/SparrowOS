@@ -12,6 +12,7 @@
 #include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"
 #include "arch/x86_64/Interrupt_system/Interrupt.h"
 #include "arch/x86_64/cpuid_intel.h"
+#include <cerrno>
 
 // 远端 TLB 失效函数，实现在 KspacMapMgr_pagediretct_operate.cpp
 extern "C" uint64_t remote_invalidate_seg(void* ptr);
@@ -23,73 +24,7 @@ extern "C" uint64_t remote_invalidate_seg(void* ptr);
 #include <unistd.h>
 #include <errno.h>
 #endif
-// ── 模块错误树：LOCATION_CODE_OUT_SURFACES ──────────────────────
-namespace MEMMODULE_LOCATIONS{
-    namespace OUT_SURFACES_EVENTS{
 
-        constexpr uint8_t EVENT_CODE_PAGES_VALLOC             = 0;
-        constexpr uint8_t EVENT_CODE_PAGES_VFREE              = 1;
-        constexpr uint8_t EVENT_CODE_PAGES_ALLOC              = 2;
-        // 3,4,5 reserved (unused)
-        constexpr uint8_t EVENT_CODE_DIRECT_MAP_PADDR         = 6;
-        constexpr uint8_t EVENT_CODE_DIRECT_UNMAP_PADDR       = 7;
-        constexpr uint8_t EVENT_CODE_PINTERVAL_ALLOC_AND_MAP  = 8;
-        constexpr uint8_t EVENT_CODE_BCAST_INVALIDATE_TLB     = 9;
-
-        // COMMON_FAIL_REASONS [0x00, 0x100)
-        namespace COMMON_FAIL_REASONS {
-            constexpr uint16_t BAD_INTERVAL           = 0x00;
-            constexpr uint16_t BAD_PARAM              = 0x01;
-            constexpr uint16_t VADDR_ALLOC_FAIL       = 0x02;
-            constexpr uint16_t INSERT_VM_DESC_FAIL    = 0x03;
-            constexpr uint16_t REMOVE_VM_DESC_FAIL    = 0x04;
-            constexpr uint16_t PHYS_ALLOC_FAIL        = 0x05;
-        }
-
-        // COMMON_FATAL_REASONS [0x00, 0x100)
-        namespace COMMON_FATAL_REASONS {
-            constexpr uint16_t TLB_SHOOTDOWN_TIMEOUT  = 0x00;
-        }
-
-        // 结果容器（私有原因 ≥ 0x100, 当前不需）
-        namespace direct_map_paddr_results {}
-        namespace direct_unmap_paddr_results {}
-        namespace pinterval_alloc_and_map_results {}
-        namespace bcast_invalidate_tlb_results {}
-    }
-}
-
-// ── 位置级 KURD 模板函数 ────────────────────────────────────────
-namespace {
-static KURD_t out_surfaces_default_kurd()
-{
-    return KURD_t(0, 0, module_code::MEMORY,
-                  MEMMODULE_LOCATIONS::LOCATION_CODE_OUT_SURFACES,
-                  0, 0, err_domain::CORE_MODULE);
-}
-
-static KURD_t out_surfaces_default_success()
-{
-    KURD_t k = out_surfaces_default_kurd();
-    k.result = result_code::SUCCESS;
-    k.level  = level_code::INFO;
-    return k;
-}
-
-static KURD_t out_surfaces_default_failure()
-{
-    KURD_t k = out_surfaces_default_kurd();
-    k = set_result_fail_and_error_level(k);
-    return k;
-}
-
-static KURD_t out_surfaces_default_fatal()
-{
-    KURD_t k = out_surfaces_default_kurd();
-    k = set_fatal_result_level(k);
-    return k;
-}
-}
 #ifdef USER_MODE
 namespace {
 int g_userspace_devmem_fd = -1;
@@ -108,10 +43,10 @@ int userspace_direct_map_record_add(void* user_vbase, void* mmap_base, uint64_t 
             g_userspace_direct_maps[i].user_vbase = user_vbase;
             g_userspace_direct_maps[i].mmap_base = mmap_base;
             g_userspace_direct_maps[i].mmap_len = mmap_len;
-            return OS_SUCCESS;
+            return 0;
         }
     }
-    return OS_OUT_OF_RESOURCE;
+    return -ENOSPC;
 }
 
 userspace_direct_map_record_t* userspace_direct_map_record_find(void* user_vbase)
@@ -137,13 +72,13 @@ void userspace_direct_map_record_clear(userspace_direct_map_record_t* rec)
 extern "C" int userspace_compatible_phymem_direct_map_enable()
 {
 #ifdef USER_MODE
-    if (g_userspace_devmem_fd >= 0) return OS_SUCCESS;
+    if (g_userspace_devmem_fd >= 0) return 0;
     int fd = open("/dev/mem", O_RDWR | O_SYNC);
-    if (fd < 0) return -1;
+    if (fd < 0) return -errno;
     g_userspace_devmem_fd = fd;
-    return OS_SUCCESS;
+    return 0;
 #else
-    return OS_NOT_SUPPORT;
+    return -EOPNOTSUPP;
 #endif
 }
 
@@ -162,53 +97,40 @@ extern "C" int userspace_compatible_phymem_direct_map_disable()
         (void)close(g_userspace_devmem_fd);
     }
     g_userspace_devmem_fd = -1;
-    return OS_SUCCESS;
+    return 0;
 #else
-    return OS_NOT_SUPPORT;
+    return -EOPNOTSUPP;
 #endif
 }
 
-extern "C" KURD_t Kspace_phyaddr_direct_map(vm_interval interval, const char* interval_name)
+extern "C" int Kspace_phyaddr_direct_map(vm_interval interval, const char* interval_name)
 {
-    using namespace MEMMODULE_LOCATIONS::OUT_SURFACES_EVENTS;
-    KURD_t success = out_surfaces_default_success();
-    KURD_t fail    = out_surfaces_default_failure();
-    success.event_code = EVENT_CODE_DIRECT_MAP_PADDR;
-    fail.event_code    = EVENT_CODE_DIRECT_MAP_PADDR;
-
     if (!interval.is_kernel_address() || interval.npages == 0) {
-        fail.reason = COMMON_FAIL_REASONS::BAD_INTERVAL;
-        return fail;
+        return -EINVAL;
     }
 
     interrupt_guard g;
     spinlock_interrupt_about_guard guard(kspace_pagetable_modify_lock);
 
     if (!kspace_vm_table->insert(true, true, interval, interval_name)) {
-        fail.reason = COMMON_FAIL_REASONS::INSERT_VM_DESC_FAIL;
-        return fail;
+        return -ENOMEM;
     }
-    KURD_t enable_kurd = KspacePageTable::enable_VMentry(interval);
-    if (error_kurd(enable_kurd)) {
+    int rc = KspacePageTable::enable_VMentry(interval);
+    if (rc < 0) {
         (void)kspace_vm_table->remove(interval.vbase());
-        return enable_kurd;
+        return rc;
     }
-    return success;
+    return 0;
 }
 
-extern "C" vaddr_t Kspace_pinterval_alloc_and_map(vm_interval interval, KURD_t* kurd, const char* interval_name)
+extern "C" int Kspace_pinterval_alloc_and_map(vm_interval interval,
+                                              vaddr_t* out_vbase,
+                                              const char* interval_name)
 {
-    using namespace MEMMODULE_LOCATIONS::OUT_SURFACES_EVENTS;
-    KURD_t success = out_surfaces_default_success();
-    KURD_t fail    = out_surfaces_default_failure();
-    success.event_code = EVENT_CODE_PINTERVAL_ALLOC_AND_MAP;
-    fail.event_code    = EVENT_CODE_PINTERVAL_ALLOC_AND_MAP;
-
-    if (kurd == nullptr) return 0;
+    if (out_vbase == nullptr) return -EINVAL;
+    *out_vbase = 0;
     if (interval.vpn != 0 || interval.ppn == 0 || interval.npages == 0) {
-        fail.reason = COMMON_FAIL_REASONS::BAD_INTERVAL;
-        *kurd = fail;
-        return 0;
+        return -EINVAL;
     }
 
     interrupt_guard g;
@@ -217,9 +139,7 @@ extern "C" vaddr_t Kspace_pinterval_alloc_and_map(vm_interval interval, KURD_t* 
     vaddr_t vbase = kspace_vm_table->alloc_available_space(
         interval.byte_cnt(), interval.pbase() % 0x40000000);
     if (vbase == 0) {
-        fail.reason = COMMON_FAIL_REASONS::VADDR_ALLOC_FAIL;
-        *kurd = fail;
-        return 0;
+        return -ENOMEM;
     }
 
     vm_interval mapped = {
@@ -229,51 +149,36 @@ extern "C" vaddr_t Kspace_pinterval_alloc_and_map(vm_interval interval, KURD_t* 
         .access = interval.access,
     };
     if (!kspace_vm_table->insert(true, true, mapped, interval_name)) {
-        fail.reason = COMMON_FAIL_REASONS::INSERT_VM_DESC_FAIL;
-        *kurd = fail;
-        return 0;
+        return -ENOMEM;
     }
-    KURD_t enable_kurd = KspacePageTable::enable_VMentry(mapped);
-    if (error_kurd(enable_kurd)) {
+    int rc = KspacePageTable::enable_VMentry(mapped);
+    if (rc < 0) {
         (void)kspace_vm_table->remove(vbase);
-        *kurd = enable_kurd;
-        return 0;
+        return rc;
     }
-    *kurd = success;
-    return vbase;
+    *out_vbase = vbase;
+    return 0;
 }
 
-extern "C" KURD_t Kspace_phyaddr_direct_unmap(vm_interval interval)
+extern "C" int Kspace_phyaddr_direct_unmap(vm_interval interval)
 {
-    using namespace MEMMODULE_LOCATIONS::OUT_SURFACES_EVENTS;
-    KURD_t success = out_surfaces_default_success();
-    KURD_t fail    = out_surfaces_default_failure();
-    success.event_code = EVENT_CODE_DIRECT_UNMAP_PADDR;
-    fail.event_code    = EVENT_CODE_DIRECT_UNMAP_PADDR;
-
     if (!interval.is_kernel_address()) {
-        fail.reason = COMMON_FAIL_REASONS::REMOVE_VM_DESC_FAIL;
-        return fail;
+        return -EINVAL;
     }
-    KURD_t status;
-    seg_to_pages_info_pakage_t pak;
+    seg_to_pages_info_pakage_t pak{};
     {
-    spinlock_interrupt_about_guard guard(kspace_pagetable_modify_lock);
+        spinlock_interrupt_about_guard guard(kspace_pagetable_modify_lock);
 
-    int result = kspace_vm_table->remove(interval.vbase());
-    if (result != 0) {
-        fail.reason = COMMON_FAIL_REASONS::REMOVE_VM_DESC_FAIL;
-        return fail;
-    }
-    pak = KspacePageTable::disable_VMentry(interval, status);
-    if (error_kurd(status))
-        return status;
+        int result = kspace_vm_table->remove(interval.vbase());
+        if (result != 0) {
+            return -ENOENT;
+        }
+        int rc = KspacePageTable::disable_VMentry(interval, &pak);
+        if (rc < 0)
+            return rc;
     }
 
-    KURD_t tlb_status = broadcast_invalidate_tlb(&pak);
-    if (error_kurd(tlb_status))
-        return tlb_status;
-    return success;
+    return broadcast_invalidate_tlb(&pak);
 }
 // ── TLB 广播分块（v4 规范 R5）──────────────────────────────────
 // 单个 entry 页数上限：超出则拆成多个子包逐包广播，
@@ -314,16 +219,10 @@ static bool tlb_broadcast_chunk_at(const seg_to_pages_info_pakage_t* pak, uint64
     return false;
 }
 
-KURD_t broadcast_invalidate_tlb(seg_to_pages_info_pakage_t *pak)
+int broadcast_invalidate_tlb(seg_to_pages_info_pakage_t *pak)
 {
-    using namespace MEMMODULE_LOCATIONS::OUT_SURFACES_EVENTS;
-    KURD_t success = out_surfaces_default_success();
-    KURD_t fatal   = out_surfaces_default_fatal();
-    success.event_code = EVENT_CODE_BCAST_INVALIDATE_TLB;
-    fatal.event_code   = EVENT_CODE_BCAST_INVALIDATE_TLB;
-
     if (!pak)
-        return success;
+        return 0;
 
     // 等待各核回写期间全程 IF=1：并行 shootdown 互不阻塞的前提（v4 规范 R2）。
     // 调用方可能仍处 IF=0，此处强制开出可中断等待窗口；出作用域按原 IF 还原。
@@ -353,10 +252,9 @@ KURD_t broadcast_invalidate_tlb(seg_to_pages_info_pakage_t *pak)
 
         while (confirmed < nproc) {
             if (ktime::get_microsecond_stamp() >= deadline) {
-                fatal.reason = COMMON_FATAL_REASONS::TLB_SHOOTDOWN_TIMEOUT;
                 panic_v2(nullptr,
-                    "broadcast_invalidate_tlb: deadline exceeded kurd=0x%llx",
-                    (unsigned long long)kurd_get_raw(fatal));
+                    "broadcast_invalidate_tlb: deadline exceeded errno=%d (-ETIMEDOUT)",
+                    -ETIMEDOUT);
             }
 
             bool made_progress = false;
@@ -392,7 +290,7 @@ KURD_t broadcast_invalidate_tlb(seg_to_pages_info_pakage_t *pak)
         }
     }
 
-    return success;
+    return 0;
 }
 // ================================================================
 // 页表页专用分配/释放轮子（声明见 memory/pgtable_page.h）
@@ -408,137 +306,112 @@ uint64_t pgtable_page_live_count()
     return __atomic_load_n(&g_pgtable_live, __ATOMIC_RELAXED);
 }
 
-phyaddr_t pgtable_page_alloc(buddy_alloc_params params, KURD_t& kurd)
+int pgtable_page_alloc(buddy_alloc_params params, phyaddr_t* out_phyaddr)
 {
+    if (out_phyaddr == nullptr) return -EINVAL;
+    *out_phyaddr = 0;
     constexpr uint64_t _4KB_SIZE = 0x1000;
 #ifdef USER_MODE
+    (void)params;
     void* p = mmap(nullptr, _4KB_SIZE, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) {
-        kurd = KURD_t(result_code::FAIL, OS_OUT_OF_MEMORY, module_code::MEMORY,
-                      MEMMODULE_LOCATIONS::LOCATION_CODE_OUT_SURFACES, 0,
-                      level_code::ERROR, err_domain::CORE_MODULE);
-        return 0;
+        return -ENOMEM;
     }
     __atomic_add_fetch(&g_pgtable_live, 1, __ATOMIC_RELAXED);
-    return (phyaddr_t)p;
+    *out_phyaddr = (phyaddr_t)p;
+    return 0;
 #else
     phyaddr_t p = 0;
     if (page_frame_state_mgr::early_alloc_open()) [[unlikely]] {
         // 早期：page_frame_state_mgr 直配（记账 kernel_pgtable，4KB 对齐）
         p = page_frame_state_mgr::early_alloc(1, 12, page_state_t::kernel_pgtable);
         if (p == 0) {
-            kurd = KURD_t(result_code::FAIL, OS_OUT_OF_MEMORY, module_code::MEMORY,
-                          MEMMODULE_LOCATIONS::LOCATION_CODE_OUT_SURFACES, 0,
-                          level_code::ERROR, err_domain::CORE_MODULE);
-            return 0;
+            return -ENOMEM;
         }
     } else {
         // 运行时（绝大多数，热路径）：FPA
-        p = FreePagesAllocator::alloc(_4KB_SIZE, params,
-                                      page_state_t::kernel_pgtable, kurd);
-        if (p == FreePagesAllocator::INVALID_ALLOC_BASE || error_kurd(kurd))
-            return 0;
+        int rc = FreePagesAllocator::alloc(_4KB_SIZE, params,
+                                           page_state_t::kernel_pgtable, &p);
+        if (rc < 0 || p == 0)
+            return rc < 0 ? rc : -ENOMEM;
     }
     // 整页清零（rep stosq，经主窗口）
     ksetmem_64((void*)PHYACC_VA(p), 0, _4KB_SIZE);
     __atomic_add_fetch(&g_pgtable_live, 1, __ATOMIC_RELAXED);
-    return p;
+    *out_phyaddr = p;
+    return 0;
 #endif
 }
 
-KURD_t pgtable_page_free(phyaddr_t base)
+int pgtable_page_free(phyaddr_t base)
 {
     constexpr uint64_t _4KB_SIZE = 0x1000;
 #ifdef USER_MODE
-    munmap((void*)base, _4KB_SIZE);
+    if (munmap((void*)base, _4KB_SIZE) != 0) {
+        return -errno;
+    }
     __atomic_sub_fetch(&g_pgtable_live, 1, __ATOMIC_RELAXED);
-    return KURD_t(result_code::SUCCESS, 0, module_code::MEMORY,
-                  MEMMODULE_LOCATIONS::LOCATION_CODE_OUT_SURFACES, 0,
-                  level_code::INFO, err_domain::CORE_MODULE);
+    return 0;
 #else
     if (page_frame_state_mgr::early_alloc_open()) [[unlikely]] {
         // early 阶段分配的页表页生命周期 = 内核，不可释放（no-op）
         // 计数随之只增不减：它们仍然是本映像持有的页表页。
-        return KURD_t(result_code::SUCCESS, 0, module_code::MEMORY,
-                      MEMMODULE_LOCATIONS::LOCATION_CODE_OUT_SURFACES, 0,
-                      level_code::INFO, err_domain::CORE_MODULE);
+        return 0;
     }
-    KURD_t r = FreePagesAllocator::free(base, _4KB_SIZE);
-    if (!error_kurd(r))
+    int rc = FreePagesAllocator::free(base, _4KB_SIZE);
+    if (rc == 0)
         __atomic_sub_fetch(&g_pgtable_live, 1, __ATOMIC_RELAXED);
-    return r;
+    return rc;
 #endif
 }
 
-void* __wrapped_pgs_valloc(KURD_t*kurd_out,uint64_t _4kbpgscount, page_state_t TYPE, uint8_t alignment_log2, const char* interval_name) {
+int __wrapped_pgs_valloc(void** out_va, uint64_t _4kbpgscount, page_state_t TYPE,
+                         uint8_t alignment_log2, const char* interval_name)
+{
+    if (out_va == nullptr) return -EINVAL;
+    *out_va = nullptr;
 #ifdef USER_MODE
     (void)TYPE;
     (void)alignment_log2;
     (void)interval_name;
-    if (kurd_out == nullptr || _4kbpgscount == 0) {
-        if (kurd_out) {
-            *kurd_out = KURD_t(result_code::FAIL,
-                OS_INVALID_PARAMETER,
-                module_code::MEMORY,
-                MEMMODULE_LOCATIONS::LOCATION_CODE_OUT_SURFACES,
-                MEMMODULE_LOCATIONS::OUT_SURFACES_EVENTS::EVENT_CODE_PAGES_VALLOC,
-                level_code::ERROR,
-                err_domain::CORE_MODULE
-            );
-        }
-        return nullptr;
+    if (_4kbpgscount == 0) {
+        return -EINVAL;
     }
 
     const uint64_t size = _4kbpgscount * 0x1000;
     void* p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) {
-        *kurd_out = KURD_t(result_code::FAIL,
-            (errno == ENOMEM) ? OS_OUT_OF_MEMORY : OS_FAIL_PAGE_ALLOC,
-            module_code::MEMORY,
-            MEMMODULE_LOCATIONS::LOCATION_CODE_OUT_SURFACES,
-            MEMMODULE_LOCATIONS::OUT_SURFACES_EVENTS::EVENT_CODE_PAGES_VALLOC,
-            level_code::ERROR,
-            err_domain::CORE_MODULE
-        );
-        return nullptr;
+        return (errno == ENOMEM) ? -ENOMEM : -EIO;
     }
 
-    *kurd_out = KURD_t(result_code::SUCCESS, 0,
-        module_code::MEMORY,
-        MEMMODULE_LOCATIONS::LOCATION_CODE_OUT_SURFACES,
-        MEMMODULE_LOCATIONS::OUT_SURFACES_EVENTS::EVENT_CODE_PAGES_VALLOC,
-        level_code::INFO,
-        err_domain::CORE_MODULE
-    );
-    return p;
+    *out_va = p;
+    return 0;
 #else
-    using namespace MEMMODULE_LOCATIONS::OUT_SURFACES_EVENTS;
-    KURD_t fail = out_surfaces_default_failure();
-    fail.event_code = EVENT_CODE_PAGES_VALLOC;
-
+    if (_4kbpgscount == 0) {
+        return -EINVAL;
+    }
     interrupt_guard g;
-    phyaddr_t result = FreePagesAllocator::alloc(
-        _4kbpgscount * 0x1000,
-        buddy_alloc_params{
-            .numa = 0,
-            .try_lock_always_try = 0,
-            .align_log2 = alignment_log2
-        },
-        TYPE,
-        *kurd_out
-    );
-    if (result == FreePagesAllocator::INVALID_ALLOC_BASE || error_kurd(*kurd_out))
-        return nullptr;
+    phyaddr_t result = 0;
+    buddy_alloc_params params = {
+        .numa = 0,
+        .try_lock_always_try = 0,
+        .must_down_4gb = 0,
+        .exact_alloc = 0,
+        .align_log2 = alignment_log2
+    };
+    int rc = FreePagesAllocator::alloc(_4kbpgscount * 0x1000, params, TYPE, &result);
+    if (rc < 0)
+        return rc;
+    if (result == 0)
+        return -ENOMEM;
 
     spinlock_interrupt_about_guard guard(kspace_pagetable_modify_lock);
     vaddr_t vbase = kspace_vm_table->alloc_available_space(
         _4kbpgscount * 0x1000, result % 0x40000000);
     if (vbase == 0) {
         (void)FreePagesAllocator::free(result, _4kbpgscount * 0x1000);
-        fail.reason = COMMON_FAIL_REASONS::VADDR_ALLOC_FAIL;
-        *kurd_out = fail;
-        return nullptr;
+        return -ENOMEM;
     }
 
     vm_interval interval = {
@@ -549,13 +422,17 @@ void* __wrapped_pgs_valloc(KURD_t*kurd_out,uint64_t _4kbpgscount, page_state_t T
     };
     if (!kspace_vm_table->insert(true, true, interval, interval_name)) {
         (void)FreePagesAllocator::free(result, _4kbpgscount * 0x1000);
-        fail.reason = COMMON_FAIL_REASONS::INSERT_VM_DESC_FAIL;
-        *kurd_out = fail;
-        return nullptr;
+        return -ENOMEM;
     }
 
-    *kurd_out = KspacePageTable::enable_VMentry(interval);
-    return (void*)vbase;
+    rc = KspacePageTable::enable_VMentry(interval);
+    if (rc < 0) {
+        (void)kspace_vm_table->remove(vbase);
+        (void)FreePagesAllocator::free(result, _4kbpgscount * 0x1000);
+        return rc;
+    }
+    *out_va = reinterpret_cast<void*>(vbase);
+    return 0;
 #endif
 }
 // 栈分配：_4kbpgscount = 可用页数（不含 guard page）
@@ -565,77 +442,46 @@ void* __wrapped_pgs_valloc(KURD_t*kurd_out,uint64_t _4kbpgscount, page_state_t T
 //   [base - 4K, base)                    — guard page（未映射，#PF not-present）
 //   [base, base + 4K * _4kbpgscount)     — 可用栈空间（RSP 向下增长到 base）
 //   base + 4K * _4kbpgscount - 64        — 初始 RSP
-vaddr_t stack_alloc(KURD_t *kurd_out, uint64_t _4kbpgscount, const char* interval_name)
+int stack_alloc(vaddr_t* out_base, uint64_t _4kbpgscount, const char* interval_name)
 {
+    if (out_base == nullptr) return -EINVAL;
+    *out_base = 0;
+    if (_4kbpgscount == 0) {
+        return -EINVAL;
+    }
 #ifdef USER_MODE
     (void)interval_name;
-    if (kurd_out == nullptr || _4kbpgscount == 0) {
-        if (kurd_out) {
-            *kurd_out = KURD_t(result_code::FAIL,
-                OS_INVALID_PARAMETER,
-                module_code::MEMORY,
-                MEMMODULE_LOCATIONS::LOCATION_CODE_OUT_SURFACES,
-                MEMMODULE_LOCATIONS::OUT_SURFACES_EVENTS::EVENT_CODE_PAGES_ALLOC,
-                level_code::ERROR,
-                err_domain::CORE_MODULE
-            );
-        }
-        return 0;
-    }
-
     // 总页数 = 1 guard + _4kbpgscount 可用
     const uint64_t total_pages = _4kbpgscount + 1;
     void* raw = mmap(nullptr, total_pages * 0x1000,
                      PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (raw == MAP_FAILED) {
-        *kurd_out = KURD_t(result_code::FAIL,
-            (errno == ENOMEM) ? OS_OUT_OF_MEMORY : OS_FAIL_PAGE_ALLOC,
-            module_code::MEMORY,
-            MEMMODULE_LOCATIONS::LOCATION_CODE_OUT_SURFACES,
-            MEMMODULE_LOCATIONS::OUT_SURFACES_EVENTS::EVENT_CODE_PAGES_ALLOC,
-            level_code::ERROR,
-            err_domain::CORE_MODULE
-        );
-        return 0;
+        return (errno == ENOMEM) ? -ENOMEM : -EIO;
     }
 
     // 最低页作为 guard page
     mmap(raw, 0x1000, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 
-    *kurd_out = KURD_t(result_code::SUCCESS, 0,
-        module_code::MEMORY,
-        MEMMODULE_LOCATIONS::LOCATION_CODE_OUT_SURFACES,
-        MEMMODULE_LOCATIONS::OUT_SURFACES_EVENTS::EVENT_CODE_PAGES_ALLOC,
-        level_code::INFO,
-        err_domain::CORE_MODULE
-    );
     // priv_stack_base = raw + 0x1000
-    return reinterpret_cast<vaddr_t>(raw) + 0x1000;
+    *out_base = reinterpret_cast<vaddr_t>(raw) + 0x1000;
+    return 0;
 #else
-    using namespace MEMMODULE_LOCATIONS::OUT_SURFACES_EVENTS;
-    KURD_t fail = out_surfaces_default_failure();
-    fail.event_code = EVENT_CODE_PAGES_ALLOC;
-
     interrupt_guard g;
-    if (_4kbpgscount == 0) {
-        fail.reason = COMMON_FAIL_REASONS::BAD_PARAM;
-        *kurd_out = fail;
-        return 0;
-    }
-
-    phyaddr_t phys_base = FreePagesAllocator::alloc(
-        _4kbpgscount * 0x1000,
-        buddy_alloc_params{
-            .numa = 0,
-            .try_lock_always_try = 0,
-            .align_log2 = 12
-        },
-        page_state_t::kernel_pinned,
-        *kurd_out
-    );
-    if (phys_base == FreePagesAllocator::INVALID_ALLOC_BASE || error_kurd(*kurd_out))
-        return phys_base;
+    phyaddr_t phys_base = 0;
+    buddy_alloc_params params = {
+        .numa = 0,
+        .try_lock_always_try = 0,
+        .must_down_4gb = 0,
+        .exact_alloc = 0,
+        .align_log2 = 12
+    };
+    int rc = FreePagesAllocator::alloc(
+        _4kbpgscount * 0x1000, params, page_state_t::kernel_pinned, &phys_base);
+    if (rc < 0)
+        return rc;
+    if (phys_base == 0)
+        return -ENOMEM;
 
     spinlock_interrupt_about_guard guard(kspace_pagetable_modify_lock);
 
@@ -644,9 +490,7 @@ vaddr_t stack_alloc(KURD_t *kurd_out, uint64_t _4kbpgscount, const char* interva
         total_virt_pages * 0x1000, phys_base % 0x40000000);
     if (vaddr == 0) {
         (void)FreePagesAllocator::free(phys_base, _4kbpgscount * 0x1000);
-        fail.reason = COMMON_FAIL_REASONS::VADDR_ALLOC_FAIL;
-        *kurd_out = fail;
-        return 0;
+        return -ENOMEM;
     }
 
     vaddr_t base = vaddr + 0x1000;
@@ -667,60 +511,38 @@ vaddr_t stack_alloc(KURD_t *kurd_out, uint64_t _4kbpgscount, const char* interva
     };
     if (!kspace_vm_table->insert(true, true, ledger_interval, interval_name)) {
         (void)FreePagesAllocator::free(phys_base, _4kbpgscount * 0x1000);
-        fail.reason = COMMON_FAIL_REASONS::INSERT_VM_DESC_FAIL;
-        *kurd_out = fail;
-        return 0;
+        return -ENOMEM;
     }
 
-    *kurd_out = KspacePageTable::enable_VMentry(map_interval);
-    return base;
+    rc = KspacePageTable::enable_VMentry(map_interval);
+    if (rc < 0) {
+        (void)kspace_vm_table->remove(vaddr);
+        (void)FreePagesAllocator::free(phys_base, _4kbpgscount * 0x1000);
+        return rc;
+    }
+    *out_base = base;
+    return 0;
 #endif
 }
 
-KURD_t __wrapped_pgs_vfree(void* vbase, uint64_t _4kbpgscount)
+int __wrapped_pgs_vfree(void* vbase, uint64_t _4kbpgscount)
 {
-#ifdef USER_MODE
     if (vbase == nullptr || _4kbpgscount == 0) {
-        return KURD_t(result_code::FAIL,
-            OS_INVALID_PARAMETER,
-            module_code::MEMORY,
-            MEMMODULE_LOCATIONS::LOCATION_CODE_OUT_SURFACES,
-            MEMMODULE_LOCATIONS::OUT_SURFACES_EVENTS::EVENT_CODE_PAGES_VFREE,
-            level_code::ERROR,
-            err_domain::CORE_MODULE
-        );
+        return -EINVAL;
     }
-
+#ifdef USER_MODE
     const uint64_t size = _4kbpgscount * 0x1000;
     if (munmap(vbase, size) != 0) {
-        return KURD_t(result_code::FAIL,
-            OS_MEMORY_FREE_FAULT,
-            module_code::MEMORY,
-            MEMMODULE_LOCATIONS::LOCATION_CODE_OUT_SURFACES,
-            MEMMODULE_LOCATIONS::OUT_SURFACES_EVENTS::EVENT_CODE_PAGES_VFREE,
-            level_code::ERROR,
-            err_domain::CORE_MODULE
-        );
+        return -errno;
     }
-
-    return KURD_t(result_code::SUCCESS, 0,
-        module_code::MEMORY,
-        MEMMODULE_LOCATIONS::LOCATION_CODE_OUT_SURFACES,
-        MEMMODULE_LOCATIONS::OUT_SURFACES_EVENTS::EVENT_CODE_PAGES_VFREE,
-        level_code::INFO,
-        err_domain::CORE_MODULE
-    );
+    return 0;
 #else
-    using namespace MEMMODULE_LOCATIONS::OUT_SURFACES_EVENTS;
-    KURD_t fail = out_surfaces_default_failure();
-    fail.event_code = EVENT_CODE_PAGES_VFREE;
-
     phyaddr_t pbase = 0;
-    KURD_t status = KspacePageTable::v_to_phyaddrtraslation((vaddr_t)vbase, pbase);
-    if (status.result != result_code::SUCCESS)
-        return status;
+    int trans_rc = KspacePageTable::v_to_phyaddrtraslation((vaddr_t)vbase, pbase);
+    if (trans_rc < 0)
+        return trans_rc;
 
-    status = FreePagesAllocator::free(pbase, _4kbpgscount * 0x1000);
+    const int free_rc = FreePagesAllocator::free(pbase, _4kbpgscount * 0x1000);
 
     vm_interval interval = {
         .vpn    = reinterpret_cast<vaddr_t>(vbase) >> 12,
@@ -728,82 +550,74 @@ KURD_t __wrapped_pgs_vfree(void* vbase, uint64_t _4kbpgscount)
         .npages = _4kbpgscount,
         .access = KspacePageTable::PG_RW
     };
-    seg_to_pages_info_pakage_t pak;
+    seg_to_pages_info_pakage_t pak{};
+    int unmap_rc = 0;
     {
         spinlock_interrupt_about_guard guard(kspace_pagetable_modify_lock);
         int result = kspace_vm_table->remove((vaddr_t)vbase);
         if (result != 0) {
-            fail.reason = COMMON_FAIL_REASONS::REMOVE_VM_DESC_FAIL;
-            return fail;
+            unmap_rc = -ENOENT;
+        } else {
+            unmap_rc = KspacePageTable::disable_VMentry(interval, &pak);
         }
-        KURD_t inner_kurd;
-        pak = KspacePageTable::disable_VMentry(interval, inner_kurd);
-        if (error_kurd(inner_kurd))
-            return inner_kurd;
     }
-
-    KURD_t tlb_status = broadcast_invalidate_tlb(&pak);
-    if (error_kurd(tlb_status))
-        return tlb_status;
-
-    KURD_t success = out_surfaces_default_success();
-    success.event_code = EVENT_CODE_PAGES_VFREE;
-    return success;
+    if (unmap_rc < 0)
+        return unmap_rc;
+    int tlb_rc = broadcast_invalidate_tlb(&pak);
+    if (tlb_rc < 0)
+        return tlb_rc;
+    return free_rc;
 #endif
 }
 #ifdef KERNEL_MODE
-void* __wrapped_heap_alloc(uint64_t size,KURD_t*kurd,alloc_flags_t flags) {
+int __wrapped_heap_alloc(uint64_t size, void** out, alloc_flags_t flags) {
     interrupt_guard g;
-    return kpoolmemmgr_t::kalloc(size,*kurd,flags);
+    return kpoolmemmgr_t::kalloc(size, out, flags);
 }
 void __wrapped_heap_free(void*addr){
     interrupt_guard g;
     kpoolmemmgr_t::kfree(addr);
 }
-void* __wrapped_heap_realloc(void*addr,uint64_t size,KURD_t*kurd,alloc_flags_t flags) {
+int __wrapped_heap_realloc(void*addr, void** out, uint64_t size, alloc_flags_t flags) {
     interrupt_guard g;
-    return kpoolmemmgr_t::realloc(addr,*kurd, size, flags);
+    return kpoolmemmgr_t::realloc(addr, out, size, flags);
 }
 void* operator new(size_t size) {
-    KURD_t kurd;
-    void* result= __wrapped_heap_alloc(size,&kurd,default_flags);
-    if(error_kurd(kurd)||result==nullptr){
-        panic_v2(nullptr, "new operator failed kurd=0x%llx",
-                 (unsigned long long)kurd_get_raw(kurd));
+    void* result = nullptr;
+    int rc = __wrapped_heap_alloc(size, &result, default_flags);
+    if(rc < 0 || result == nullptr){
+        panic_v2(nullptr, "new operator failed rc=%d", rc);
     }
     return result;
 }
 
 void *operator new(size_t size, alloc_flags_t flags)
 {
-    KURD_t kurd;
-    void* result= __wrapped_heap_alloc(size,&kurd,flags);
-    if(error_kurd(kurd)||result==nullptr){
-        panic_v2(nullptr, "new operator failed kurd=0x%llx",
-                 (unsigned long long)kurd_get_raw(kurd));
+    void* result = nullptr;
+    int rc = __wrapped_heap_alloc(size, &result, flags);
+    if(rc < 0 || result == nullptr){
+        panic_v2(nullptr, "new operator failed rc=%d", rc);
     }
     return result;
 }
 void *operator new[](size_t size)
 {
-    KURD_t kurd;
+    void* result = nullptr;
     // 必须走 wrapper：它负责在 kalloc 期间关中断。直调 kalloc 会让"持 hcb_lock
     // 且 IF=1"的窗口暴露给同核中断（NVMe CQ ISR 里会 kfree → 同一把锁 → 自死锁）。
-    void* result= __wrapped_heap_alloc(size,&kurd,default_flags);
-    if(error_kurd(kurd)||result==nullptr){
-        panic_v2(nullptr, "new operator failed kurd=0x%llx",
-                 (unsigned long long)kurd_get_raw(kurd));
+    int rc = __wrapped_heap_alloc(size, &result, default_flags);
+    if(rc < 0 || result == nullptr){
+        panic_v2(nullptr, "new operator failed rc=%d", rc);
     }
     return result;
 }
 
 void *operator new[](size_t size, alloc_flags_t flags)
 {
-    KURD_t kurd;
-    void* result= __wrapped_heap_alloc(size,&kurd,flags);
-    if(error_kurd(kurd)||result==nullptr){
-        panic_v2(nullptr, "new operator failed kurd=0x%llx",
-                 (unsigned long long)kurd_get_raw(kurd));
+    void* result = nullptr;
+    int rc = __wrapped_heap_alloc(size, &result, flags);
+    if(rc < 0 || result == nullptr){
+        panic_v2(nullptr, "new operator failed rc=%d", rc);
     }
     return result;
 }

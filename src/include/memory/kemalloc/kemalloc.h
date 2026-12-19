@@ -15,7 +15,7 @@
 // 钳制后的值，且 enable() 之后再改不生效（表与分档已生成）。
 //
 // 无每分配头：尺寸由 pagemap（地址 -> slab/extent 元数据）反查。
-// 错误用 kemalloc::status，内核 shim（M2）负责映射 KURD。
+// 错误用 kemalloc::status，内核 shim（M2）负责映射为标准负 errno。
 
 #include <stddef.h>
 #include <stdint.h>

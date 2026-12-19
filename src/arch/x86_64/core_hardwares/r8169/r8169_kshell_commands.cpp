@@ -218,11 +218,10 @@ bool load_fw(r8169_blob_desc* out, phyaddr_t* out_pa,
     const uint64_t size = static_cast<uint64_t>(st.st_size);
     const uint64_t alloc_bytes = (size + 4095ull) & ~4095ull;
 
-    KURD_t kurd{};
-    const phyaddr_t pa = FreePagesAllocator::alloc(
-        alloc_bytes, BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, kurd);
-    if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE ||
-        error_kurd(kurd)) {
+    phyaddr_t pa = 0;
+    int alloc_rc = FreePagesAllocator::alloc(
+        alloc_bytes, BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, &pa);
+    if (alloc_rc < 0 || pa == 0) {
         log.print(klog::level::ERROR,
                   "[r8169] fw: buffer alloc failed\n");
         vfs_file_put(f);
@@ -467,11 +466,10 @@ KURD_t do_tx(const line_t& line, exec_log_slice& out)
     constexpr uint64_t kFrameBytes = 16384;   // 4 页，容得下 9014 B
     buddy_alloc_params params = BUDDY_ALLOC_DEFAULT_FLAG;
     params.align_log2 = 12;
-    KURD_t kurd{};
-    const phyaddr_t pa = FreePagesAllocator::alloc(
-        kFrameBytes, params, page_state_t::kernel_pinned, kurd);
-    if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE ||
-        error_kurd(kurd)) {
+    phyaddr_t pa = 0;
+    int alloc_rc = FreePagesAllocator::alloc(
+        kFrameBytes, params, page_state_t::kernel_pinned, &pa);
+    if (alloc_rc < 0 || pa == 0) {
         out.print(klog::level::ERROR, "[r8169] tx: frame buffer alloc failed\n");
         return KURD_t{};
     }
@@ -599,11 +597,10 @@ KURD_t do_txpoll(const line_t& line, exec_log_slice& out)
     constexpr uint64_t kFrameBytes = 4096;
     buddy_alloc_params params = BUDDY_ALLOC_DEFAULT_FLAG;
     params.align_log2 = 12;
-    KURD_t kurd{};
-    const phyaddr_t pa = FreePagesAllocator::alloc(
-        kFrameBytes, params, page_state_t::kernel_pinned, kurd);
-    if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE ||
-        error_kurd(kurd)) {
+    phyaddr_t pa = 0;
+    int alloc_rc = FreePagesAllocator::alloc(
+        kFrameBytes, params, page_state_t::kernel_pinned, &pa);
+    if (alloc_rc < 0 || pa == 0) {
         out.print(klog::level::ERROR, "[r8169] txpoll: frame buffer alloc failed\n");
         return KURD_t{};
     }
@@ -687,11 +684,10 @@ KURD_t do_txb(const line_t& line, exec_log_slice& out)
     constexpr uint64_t kFrameBytes = 4096;
     buddy_alloc_params params = BUDDY_ALLOC_DEFAULT_FLAG;
     params.align_log2 = 12;
-    KURD_t kurd{};
-    const phyaddr_t pa = FreePagesAllocator::alloc(
-        kFrameBytes, params, page_state_t::kernel_pinned, kurd);
-    if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE ||
-        error_kurd(kurd)) {
+    phyaddr_t pa = 0;
+    int alloc_rc = FreePagesAllocator::alloc(
+        kFrameBytes, params, page_state_t::kernel_pinned, &pa);
+    if (alloc_rc < 0 || pa == 0) {
         out.print(klog::level::ERROR, "[r8169] txb: frame buffer alloc failed\n");
         return KURD_t{};
     }

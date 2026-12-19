@@ -345,11 +345,10 @@ KURD_t tx_burst_body(void* arg)
 
     buddy_alloc_params params = BUDDY_ALLOC_DEFAULT_FLAG;
     params.align_log2 = 12;
-    KURD_t kurd{};
-    const phyaddr_t pa = FreePagesAllocator::alloc(
-        pool_bytes, params, page_state_t::kernel_pinned, kurd);
-    if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE ||
-        error_kurd(kurd)) {
+    phyaddr_t pa = 0;
+    int alloc_rc = FreePagesAllocator::alloc(
+        pool_bytes, params, page_state_t::kernel_pinned, &pa);
+    if (alloc_rc < 0 || pa == 0) {
         job_log(klog::level::ERROR,
                 "[r8169] tx burst: frame buffer alloc failed bytes=%lu\n",
                 static_cast<unsigned long>(pool_bytes));

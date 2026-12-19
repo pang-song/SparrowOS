@@ -124,18 +124,25 @@ KURD_t prepare_blackbox(pt_blackbox* bb, uint32_t ring_bytes)
     const uint32_t pages      = ring_bytes >> 12;
     const uint8_t  align_log2 = log2_of(ring_bytes);
 
-    KURD_t alloc_kurd;
-    void* va = __wrapped_pgs_valloc(&alloc_kurd, pages,
-                                    page_state_t::kernel_pinned, align_log2,
-                                    "pt_blackbox");
-    if (!va)
-        return alloc_kurd;
+    void* va = nullptr;
+    int alloc_rc = __wrapped_pgs_valloc(&va, pages,
+                                        page_state_t::kernel_pinned, align_log2,
+                                        "pt_blackbox");
+    if (alloc_rc < 0 || va == nullptr) {
+        int rc = alloc_rc < 0 ? alloc_rc : -ENOMEM;
+        return KURD_t(result_code::FAIL, static_cast<uint16_t>(-rc),
+                      module_code::HARDWARE_DEBUG, 0, 0,
+                      level_code::ERROR, err_domain::ARCH);
+    }
 
     phyaddr_t pa = 0;
-    KURD_t trans_kurd = KspacePageTable::v_to_phyaddrtraslation(
+    int trans_rc = KspacePageTable::v_to_phyaddrtraslation(
         reinterpret_cast<vaddr_t>(va), pa);
-    if (!success_all_kurd(trans_kurd))
-        return trans_kurd;
+    if (trans_rc < 0) {
+        return KURD_t(result_code::FAIL, static_cast<uint16_t>(-trans_rc),
+                      module_code::HARDWARE_DEBUG, 0, 0,
+                      level_code::ERROR, err_domain::ARCH);
+    }
 
     bb->ring_interval.vpn    = reinterpret_cast<vaddr_t>(va) >> 12;
     bb->ring_interval.ppn    = pa >> 12;
@@ -169,9 +176,12 @@ KURD_t recycle_blackbox(pt_blackbox* bb)
     uint64_t npages = bb->ring_interval.npages;
     void* vbase = reinterpret_cast<void*>(bb->ring_interval.vbase());
 
-    KURD_t fr = __wrapped_pgs_vfree(vbase, npages);
-    if (error_kurd(fr))
-        return fr;
+    int fr = __wrapped_pgs_vfree(vbase, npages);
+    if (fr < 0) {
+        return KURD_t(result_code::FAIL, static_cast<uint16_t>(-fr),
+                      module_code::HARDWARE_DEBUG, 0, 0,
+                      level_code::ERROR, err_domain::ARCH);
+    }
 
     bb->ring_interval = {};
     bb->ctl           = 0;

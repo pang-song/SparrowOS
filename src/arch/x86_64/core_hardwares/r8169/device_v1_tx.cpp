@@ -218,11 +218,10 @@ loc_code_t r8169_device_v1_t::tx_setup()
     buddy_alloc_params params = BUDDY_ALLOC_DEFAULT_FLAG;
     params.align_log2 = 12;                  // 环基址 4 KiB 对齐
 
-    KURD_t kurd{};
-    const phyaddr_t ring_pa = FreePagesAllocator::alloc(
-        ring_bytes, params, page_state_t::kernel_pinned, kurd);
-    if (ring_pa == 0 || ring_pa == FreePagesAllocator::INVALID_ALLOC_BASE ||
-        error_kurd(kurd))
+    phyaddr_t ring_pa = 0;
+    int alloc_rc = FreePagesAllocator::alloc(
+        ring_bytes, params, page_state_t::kernel_pinned, &ring_pa);
+    if (alloc_rc < 0 || ring_pa == 0)
         return SRC_LOC();
 
     auto* ring = reinterpret_cast<dabi::tx_desc*>(

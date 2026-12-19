@@ -143,11 +143,9 @@ void ksym_private_init()
     // ③ 独立连续物理页：必须 kernel_persisit（D5/§8 — 不得标 kernel_file_property
     //    或 user_file；panic 回收序把前者当可晚回收临时文件）。精确页分配，
     //    页面数与页对齐后的字节数严格匹配。
-    KURD_t ak{};
-    const phyaddr_t pbase = FreePagesAllocator::alloc(
-        aligned_bytes, BUDDY_ALLOC_EXACT, page_state_t::kernel_persisit, ak);
-    if (pbase == 0 || pbase == FreePagesAllocator::INVALID_ALLOC_BASE ||
-        error_kurd(ak)) {
+    phyaddr_t pbase = 0;
+    int alloc_rc = FreePagesAllocator::alloc(aligned_bytes, BUDDY_ALLOC_EXACT, page_state_t::kernel_persisit, &pbase);
+    if (pbase == 0 || alloc_rc < 0) {
         init_printk("[ksym] private alloc failed: bytes=0x%lx pages=%lu",
                     (unsigned long)aligned_bytes,
                     (unsigned long)(aligned_bytes >> 12));

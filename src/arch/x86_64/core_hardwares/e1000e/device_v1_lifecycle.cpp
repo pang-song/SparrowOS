@@ -244,13 +244,13 @@ loc_code_t e1000e_device_v1_t::map_first_mem_bar(const pcie_type0::result& bars,
     iv.npages = npages;
     iv.access = KSPACE_RW_UC_ACCESS;
 
-    KURD_t kurd{};
     char bar_name[64];
     klog::format_to(bar_name, sizeof(bar_name), "%x:%x:%x.%x_e1000e_bar_%d",
                     (unsigned)bdf_.seg, (unsigned)bdf_.bus,
                     (unsigned)bdf_.dev, (unsigned)bdf_.func, idx);
-    const vaddr_t vbase = Kspace_pinterval_alloc_and_map(iv, &kurd, bar_name);
-    if (vbase == 0 || error_kurd(kurd))
+    vaddr_t vbase = 0;
+    int map_rc = Kspace_pinterval_alloc_and_map(iv, &vbase, bar_name);
+    if (map_rc < 0 || vbase == 0)
         return SRC_LOC();
 
     bar_pa_    = b.base;

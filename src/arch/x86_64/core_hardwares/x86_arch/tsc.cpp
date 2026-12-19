@@ -64,10 +64,9 @@ static void kvm_calc_tsc_fs_per_cycle(void)
     if (page_frame_state_mgr::early_alloc_open()) {
         pvclock_pa = page_frame_state_mgr::early_alloc(1, 12, page_state_t::kernel_pinned);
     } else {
-        KURD_t kurd;
-        pvclock_pa = FreePagesAllocator::alloc(4096, BUDDY_ALLOC_DEFAULT_FLAG,
-                                               page_state_t::kernel_pinned, kurd);
-        if (pvclock_pa == FreePagesAllocator::INVALID_ALLOC_BASE || error_kurd(kurd))
+        int alloc_rc = FreePagesAllocator::alloc(4096, BUDDY_ALLOC_DEFAULT_FLAG,
+                                                 page_state_t::kernel_pinned, &pvclock_pa);
+        if (alloc_rc < 0 || pvclock_pa == 0)
             tsc_panic_hlt();
     }
     if (pvclock_pa == 0)

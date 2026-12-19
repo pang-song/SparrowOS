@@ -48,19 +48,17 @@ KURD_t dmar::driver::device_regist(pcie_location location)
     if(location.segment_num!=drhd->pcie_seg_number){
         return default_err;
     }
-    KURD_t kurd;
-    phyaddr_t context_table_base;
+    phyaddr_t context_table_base = 0;
     translation_structs::legacy_root_entry&root=legacy_root_entry[location.bus_num];
     if(!root.field.present){
-        context_table_base=
-        FreePagesAllocator::alloc(
+        int alloc_rc = FreePagesAllocator::alloc(
             0x1000,
             BUDDY_ALLOC_ALWAYS_TRY,
             page_state_t::kernel_pinned,
-            kurd
+            &context_table_base
         );
-        if(error_kurd(kurd)){
-            return kurd;
+        if(alloc_rc < 0 || context_table_base == 0){
+            return default_err;
         }
         translation_structs::legacy_root_entry entry{};
         entry.field.present=1;
@@ -218,17 +216,16 @@ dmar::driver::driver(acpi::DRHD_table *drhd, uint32_t drhd_idx)
     regs_interval.npages = (1 << drhd->mmio_size_specify);
     regs_interval.vpn = 0;
 
-    KURD_t kurd;
     char regs_name[64];
     interval_name_with_id(regs_name, sizeof(regs_name), "dmar", drhd_idx);
-    vaddr_t regs_vaddr = Kspace_pinterval_alloc_and_map(regs_interval, &kurd, regs_name);
+    vaddr_t regs_vaddr = 0;
+    int map_rc = Kspace_pinterval_alloc_and_map(regs_interval, &regs_vaddr, regs_name);
     regs = reinterpret_cast<head_regs*>(regs_vaddr);
     regs_interval.vpn = regs_vaddr >> 12;
 
-    if (error_kurd(kurd)) {
+    if (map_rc < 0 || regs_vaddr == 0) {
         // 初始化期政策性失败：单线程、无运行时上下文，直接收尸，不走 Panic
-        init_printk("[FATAL] DMAR: regs_vbase map fail kurd=0x%lx",
-                    (unsigned long)kurd_get_raw(kurd));
+        init_printk("[FATAL] DMAR: regs_vbase map fail rc=%d", map_rc);
         init_fatal::halt(SRC_LOC());
     }
 

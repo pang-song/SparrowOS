@@ -113,11 +113,10 @@ loc_code_t e1000e_device_v1_t::tx_setup()
     buddy_alloc_params params = BUDDY_ALLOC_DEFAULT_FLAG;
     params.align_log2 = 12;                   // 环基址 16 B 对齐的充分条件
 
-    KURD_t kurd{};
-    const phyaddr_t ring_pa = FreePagesAllocator::alloc(
-        ring_bytes, params, page_state_t::kernel_pinned, kurd);
-    if (ring_pa == 0 || ring_pa == FreePagesAllocator::INVALID_ALLOC_BASE ||
-        error_kurd(kurd))
+    phyaddr_t ring_pa = 0;
+    int alloc_rc = FreePagesAllocator::alloc(
+        ring_bytes, params, page_state_t::kernel_pinned, &ring_pa);
+    if (alloc_rc < 0 || ring_pa == 0)
         return SRC_LOC();
 
     auto* ring = reinterpret_cast<desc::tx*>(
@@ -323,9 +322,9 @@ void e1000e_device_v1_t::tx_teardown()
     const uint32_t inflight = __atomic_load_n(&isr_inflight_, __ATOMIC_ACQUIRE);
     if (inflight == 0) {
         if (TX.ring_pa != 0) {
-            const KURD_t kurd = FreePagesAllocator::free(
+            int free_rc = FreePagesAllocator::free(
                 TX.ring_pa, uint64_t(tx_desc_count) * sizeof(desc::tx));
-            (void)kurd;   // 失败也只是泄漏一页；不在这里 panic
+            (void)free_rc;   // 失败也只是泄漏一页；不在这里 panic
         }
         TX.ring_pa = 0;
         TX.ring = nullptr;

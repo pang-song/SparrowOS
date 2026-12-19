@@ -87,7 +87,7 @@ vaddr_t PhyAddrAccessor::resolve_addr(phyaddr_t addr)
 
         // 逐出现有条目（Kspace_phyaddr_direct_unmap 包含 vm_table remove + 清 PTE + TLB shootdown）
         if (cache_tb[slot].npages != 0) {
-            Kspace_phyaddr_direct_unmap(cache_tb[slot]);
+            (void)Kspace_phyaddr_direct_unmap(cache_tb[slot]);
             cache_tb[slot] = {};
         }
 
@@ -98,9 +98,9 @@ vaddr_t PhyAddrAccessor::resolve_addr(phyaddr_t addr)
             .npages = _1GB_SIZE >> 12,
             .access = KSPACE_RW_UC_ACCESS,
         };
-        KURD_t kurd;
-        vaddr_t vbase = Kspace_pinterval_alloc_and_map(new_interval, &kurd, "phyaddr_accessor");
-        if (vbase == 0 || error_kurd(kurd)) [[unlikely]]
+        vaddr_t vbase = 0;
+        int rc = Kspace_pinterval_alloc_and_map(new_interval, &vbase, "phyaddr_accessor");
+        if (rc < 0 || vbase == 0) [[unlikely]]
             return 0;
 
         // 更新缓存条目

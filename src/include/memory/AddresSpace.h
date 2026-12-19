@@ -5,7 +5,7 @@
 #include "arch/x86_64/abi/base.h"
 #include <util/lock.h>
 #include "lib/Ktemplats.h"
-#include "memmodule_err_definitions.h"
+#include <cerrno>
 namespace PAGE_TBALE_LV{
     constexpr bool LV_4=true;
     constexpr bool LV_5=false;
@@ -14,172 +14,6 @@ constexpr uint16_t KERNEL_SPACE_PCID=0;
 extern bool pglv_4_or_5;//true代表4级页表，false代表5级页表,在KspacMapMgr.cpp存在
 
 int VM_vaddr_cmp(kernel_vm_desc* a,kernel_vm_desc* b);
-namespace MEMMODULE_LOCATIONS{
-    namespace ADDRESSPACE_EVENTS{
-        constexpr uint8_t EVENT_CODE_INIT=0x00;
-        constexpr uint8_t EVENT_CODE_ENABLE_VMENTRY=0x01;
-        constexpr uint8_t EVENT_CODE_DISABLE_VMENTRY=0x02;
-        constexpr uint8_t EVENT_CODE_TRAN_TO_PHY=0x03;
-        constexpr uint8_t EVENT_CODE_INVALIDATE_TLB=0x04;
-        constexpr uint8_t EVENT_CODE_BUILD_INDENTITY_MAP_ONLY_ON_gKERNELSPACE=0x05;
-        constexpr uint8_t EVENT_CODE_UNREGIST=0xFF;
-
-        // 公共原因 [0x00, 0x100)
-        namespace COMMON_FAIL_REASONS {
-            constexpr uint16_t REASON_CODE_BAD_VMENTRY                 = 0x00;
-            constexpr uint16_t REASON_CODE_BAD_VMENTRY_CANT_SPLIT      = 0x01;
-            constexpr uint16_t REASON_CODE_NOT_SUPPORT_LV5_PAGING      = 0x02;
-        }
-        namespace COMMON_FATAL_REASONS {
-            constexpr uint16_t REASON_CODE_TRY_TO_GET_SUB_PAGE_IN_ATOM_PAGE = 0x00;
-            constexpr uint16_t REASON_CODE_PAGES_SET_FALT              = 0x01;
-            constexpr uint16_t REASON_CODE_INVALID_PAGE_SIZE           = 0x02;
-        }
-
-        namespace enable_vmentry_results {
-            namespace FAIL_REASONS {
-                constexpr uint16_t REASON_CODE_VMENTRY_congruence_vlidation = 0x100;
-            }
-            namespace FATAL_REASONS {
-                // 公共 FATAL 原因由 COMMON_FATAL_REASONS 提供
-            }
-            namespace SUCCESS_BUT_SIDE_AFFECTS {
-                constexpr uint16_t REASON_CODE_MAP_LOW_16K             = 0x100;
-            }
-        }
-        namespace disable_vmentry_results {
-            namespace FAIL_REASONS {
-                constexpr uint16_t REASON_CODE_INVALID_PAGETABLE_ENTRY            = 0x100;
-                constexpr uint16_t REASON_CODE_BAD_VMENTRY_TRY_TO_MAP_LOW_MEM_WHO_NOT_gKernelSpace = 0x101;
-            }
-            namespace FATAL_REASONS {
-                constexpr uint16_t REASON_CODE_TRY_TO_GET_SUB_PAGE_OF_NOT_PRESENT_PAGE = 0x100;
-                constexpr uint16_t REASON_CODE_TRY_TO_CLEAR_UNPRESENT_PAGE        = 0x101;
-                constexpr uint16_t REASON_CODE_CONSISTENCY_VIOLATION_WHEN_CLEAR_PAGE_TABLE_ENTRY = 0x102;
-                constexpr uint16_t REASON_CODE_OTHER_PAGES_SET_FATAL              = 0x103;
-            }
-        }
-        namespace tran_to_phy_results {
-            namespace FAIL_REASONS {
-                constexpr uint16_t REASON_CODE_NOT_ALLOW_KSPACE_VA     = 0x100;
-                constexpr uint16_t REASON_CODE_NOT_PRESENT_ENTRY       = 0x101;
-            }
-        }
-        namespace invalidate_tlb_results {
-            namespace FAIL_REASONS {
-                constexpr uint16_t REASON_CODE_BAD_VM_ENTRY            = 0x100;
-            }
-            namespace FATAL_REASONS {
-                // 公共 FATAL 原因由 COMMON_FATAL_REASONS 提供
-            }
-        }
-        namespace build_indentity_map_only_on_gKERNELSPACE_results {
-            namespace FAIL_REASONS {
-                constexpr uint16_t REASON_CODE_NOT_gKERNELSPACE        = 0x100;
-            }
-        }
-    }
-
-    constexpr uint8_t LOCATION_CODE_KSPACE_MAP_MGR_VMENTRY_RBTREE = 17;
-    namespace KSPACE_MAPPER_EVENTS{
-        constexpr uint8_t EVENT_CODE_INIT=0x00;
-        constexpr uint8_t EVENT_CODE_ENABLE_VMENTRY=0x01;
-        constexpr uint8_t EVENT_CODE_DISABLE_VMENTRY=0x02;
-        constexpr uint8_t EVENT_CODE_TRAN_TO_PHY_ENTRY=0x03;
-        constexpr uint8_t EVENT_CODE_INVALIDATE_TLB=0x04;
-        constexpr uint8_t EVENT_CODE_UNREGIST=0xFF;
-        constexpr uint8_t EVENT_CODE_PAGES_SET=0x05;
-        constexpr uint8_t EVENT_CODE_PAGES_CLEAR=0x06;
-        constexpr uint8_t EVENT_CODE_SEG_TO_INFO_PACKAGE=0x07;
-        constexpr uint8_t EVENT_CODE_VM_SEARCH_BY_ADDR=0x08;
-
-        // 公共原因 [0x00, 0x100)
-        namespace COMMON_FAIL_REASONS {
-            constexpr uint16_t REASON_CODE_BAD_VMENTRY                 = 0x00;
-            constexpr uint16_t REASON_CODE_NOT_SUPPORT_LV5_PAGING      = 0x01;
-            constexpr uint16_t REASON_CODE_BAD_COUNT                   = 0x02;
-            constexpr uint16_t REASON_CODE_COUNT_AND_BASEINDEX_OUT_OF_RANGE = 0x03;
-            constexpr uint16_t REASON_CODE_BASE_NOT_ALIGNED            = 0x04;
-        }
-        namespace COMMON_FATAL_REASONS {
-            constexpr uint16_t REASON_CODE_INVALIDE_PAGES_SIZE         = 0x00;
-        }
-
-        namespace init_results {
-            namespace FAIL_REASONS {
-                constexpr uint16_t USER_TEST_KERNEL_IMAGE_SET_FAIL     = 0x100;
-                constexpr uint16_t USER_TEST_KERNEL_IMAGE_BAD_ELF_MAGIC = 0x101;
-            }
-        }
-        namespace enable_vmentry_results {
-            namespace FAIL_REASONS {
-                constexpr uint16_t REASON_CODE_VMENTRY_congruence_vlidation = 0x100;
-            }
-            namespace FATAL_REASONS {
-                // 公共 FATAL 原因由 COMMON_FATAL_REASONS 提供
-            }
-        }
-        namespace disable_vmentry_results {
-            namespace FAIL_REASONS {
-                // 公共 FAIL 原因由 COMMON_FAIL_REASONS 提供
-            }
-            namespace FATAL_REASONS {
-                constexpr uint16_t REASON_CODE_BROADCAST_TLB_SHUTDOWN_TIMEOUT = 0x100;
-                constexpr uint16_t REASON_CODE_INVALID_CONGRUENCE_LEVEL       = 0x101;
-            }
-        }
-        namespace tran_to_phy_entry_results {
-            namespace FAIL_REASONS {
-                constexpr uint16_t REASON_CODE_NOT_PRESENT_ENTRY       = 0x100;
-            }
-            namespace FATAL_REASONS {
-                constexpr uint16_t REASON_CODE_UNREACHABLE_CODE        = 0x100;
-            }
-        }
-        namespace invalidate_tlb_results {
-            namespace FAIL_REASONS {
-                constexpr uint16_t SHARED_INFO_PACKAGE_NOT_INITILAIZED = 0x100;
-                constexpr uint16_t REASON_CODE_BAD_VM_ENTRY            = 0x101;
-            }
-            namespace FATAL_REASONS {
-                constexpr uint16_t REASON_CODE_INVALID_PAGE_SIZE       = 0x100;
-            }
-        }
-        namespace build_indentity_map_only_on_gKERNELSPACE_results {
-            namespace FAIL_REASONS {
-                constexpr uint16_t REASON_CODE_NOT_gKERNELSPACE        = 0x100;
-            }
-        }
-        namespace pages_set_results {
-            namespace FAIL_REASONS {
-                // 公共 FAIL 原因由 COMMON_FAIL_REASONS 提供
-            }
-            namespace FATAL_REASONS {
-                constexpr uint16_t REASON_CODE_HUGE_PDPTE_WHEN_GET_SUB = 0x100;
-                constexpr uint16_t REASON_CODE_HUGE_PDE_WHEN_GET_SUB  = 0x101;
-            }
-        }
-        namespace pages_clear_results {
-            namespace FAIL_REASONS {
-                // 公共 FAIL 原因由 COMMON_FAIL_REASONS 提供
-            }
-            namespace FATAL_REASONS {
-                constexpr uint16_t REASON_CODE_HUGE_PDPTE_SUBTABLE_NOT_EXIST = 0x100;
-                constexpr uint16_t REASON_CODE_HUGE_PDE_SUBTABLE_NOT_EXIST  = 0x101;
-                constexpr uint16_t REASON_CODE_HUGE_PDPTE_UNTIMELY           = 0x102;
-                constexpr uint16_t REASON_CODE_HUGE_PDPTE_NOT_EXIST          = 0x103;
-                constexpr uint16_t REASON_CODE_HUGE_PDE_UNTIMELY             = 0x104;
-                constexpr uint16_t REASON_CODE_HUGE_PDE_NOT_EXIST            = 0x105;
-            }
-        }
-        namespace vm_search_by_addr_results {
-            namespace FAIL_REASONS {
-                constexpr uint16_t REASON_CODE_NOT_FOUND               = 0x100;
-            }
-        }
-    }
-    constexpr uint8_t LOCATION_CODE_KSPACE_MAP_MGR_PGS_PAGE_TABLE=18;
-};
 /**
  * 此类的职责就是创建虚拟地址空间，管理虚拟地址空间，
  * 此类的职责有且仅一个功能，就是管理相应的低一般虚拟地址空间，
@@ -245,28 +79,57 @@ class AddressSpace//到时候进程管理器可以用这个类创建，但是内
     uint64_t tlb_invalidate_prepare(uint64_t* target_mask_out);
     void tlb_invalidate_execute(uint64_t vpn, uint64_t npages, uint64_t epoch,
                                 const uint64_t* target_mask);
-    KURD_t   default_kurd();
-    KURD_t   default_success();
-    KURD_t   default_fail();
-    KURD_t   default_fatal();
     public:
     AddressSpace();
-    KURD_t enable_low_half_vm_interval(vm_interval interval,
-                                       vm_map_stats_t* stats = nullptr);
-    KURD_t disable_low_half_vm_interval(vm_interval interval,
-                                        vm_unmap_stats_t* stats = nullptr);
+    /*
+     * 低半区（用户 VA）建立映射（4K/2M/1G 自适应分块）。
+     * 返回：
+     *   0            成功；低于 ADDR_VM_BOTTOM 的前缀会被裁剪（副作用见下）
+     *   -EINVAL      区间非法/未对齐/跨越用户地址空间上界/物理基址非法
+     *   -EOPNOTSUPP  5 级页表未支持或命中 1G/2M 大页无法作为子表继续拆分
+     *   -EIO         页表项/页表页结构一致性失败
+     *   -ENOMEM      页表页分配失败
+     * 失败副作用：可能已写入部分页表项（stats.pte_new 保留已覆盖计数），
+     *             occupied_size 仅在全部成功后更新（与旧实现一致）。
+     */
+    int enable_low_half_vm_interval(vm_interval interval,
+                                    vm_map_stats_t* stats = nullptr);
+    /*
+     * 低半区撤销映射并回收空页表页。
+     * 返回：
+     *   0            成功（未映射槽位按 no-op 跳过）
+     *   -EINVAL      区间非法/未对齐/物理基址过小
+     *   -EOPNOTSUPP  5 级页表未支持或命中大页无法拆分
+     *   -EIO         页表项内容与预期不一致（一致性违例）
+     * 失败副作用：可能已清掉部分 PTE（stats.pte_cleared 保留已清计数）。
+     */
+    int disable_low_half_vm_interval(vm_interval interval,
+                                     vm_unmap_stats_t* stats = nullptr);
 
     /* 失效 [vpn, vpn+npages) 的 TLB（2026-12-15）：持 AS 写锁递增 epoch +
      * 快照 PCID 缓存持有位图，出锁后本核精确刷新 + 定向 returnable IPI 到
      * 其余持有核并等全部 ACK；大范围退化为整 PCID 失效，无 INVPCID 目标核
      * 单核 all-context 兜底。只做 TLB 失效，不改页表、不动占用账目。 */
-    KURD_t invalidate_low_half_range(uint64_t vpn, uint64_t npages);
+    /*
+     * 失效 [vpn, vpn+npages) 的 TLB。返回：
+     *   0 成功（npages==0 为 no-op）；-EOPNOTSUPP 5 级页表；-EINVAL 参数溢出/越界。
+     * 失败副作用：无（不改页表/占用账目）。
+     */
+    int invalidate_low_half_range(uint64_t vpn, uint64_t npages);
 
     /* 按范围改写「已存在」的 4KB PTE 的 access / cache 位，保留 ppn。
      * 不分配页、不动上级页表、不改 VMA；未映射（或大页）页跳过/报错见实现。
      * PTE 改写在 AS 写锁内完成并发布 epoch，出锁后执行同上的本地精确刷新 +
      * 定向跨核 shootdown（等全部目标 ACK 才返回）；供 mprotect 权限刷新使用。 */
-    KURD_t protect_low_half_range(uint64_t vpn, uint64_t npages, pgaccess access);
+    /*
+     * 原位改写已映射 4K PTE 的权限/缓存位（保留 ppn；未映射页跳过）。
+     * 返回：
+     *   0            成功（npages==0 为 no-op）
+     *   -EINVAL      参数溢出或越出用户区
+     *   -EOPNOTSUPP  5 级页表，或范围内命中 1G/2M 大页无法拆分
+     * 失败副作用：大页命中发生在首次写 PTE 之前，无修改。
+     */
+    int protect_low_half_range(uint64_t vpn, uint64_t npages, pgaccess access);
 
     /* 扫描 [vpn, vpn+npages) 的 4K present 叶子 PTE 的 dirty 位（0.2.2.5 D0-1）：
      *   · 只处理 present 的 4K 叶子 PTE；上级表项不存在 → 未映射跳过；
@@ -282,20 +145,47 @@ class AddressSpace//到时候进程管理器可以用这个类创建，但是内
      *     （两阶段：本地刷新 + 跨核 shootdown；绝不在 AS 锁内发 IPI/等待）；
      *   · 返回 OUT 实际记录数（*out_count），返回成功除非边界/大页/TLB 错误。
      * 调用方必须是线程态 IF=1、不得持任何 IF=0 自旋锁（含 host.lock）。 */
-    KURD_t scan_clear_pte_dirty(uint64_t vpn, uint64_t npages,
-                                uint64_t* out_vpns, uint32_t cap,
-                                uint64_t* cursor, uint32_t* out_count);
+    /*
+     * 扫描并清除范围内 present 4K PTE 的 dirty 位。
+     * 返回：
+     *   0            成功；*cursor / *out_count 给出扫描进度与实际清位数
+     *   -EINVAL      输出指针为空/cap==0/参数溢出或越界
+     *   -EOPNOTSUPP  5 级页表，或命中 1G/2M 大页（已清部分仍记入 out_vpns）
+     *   -EIO         TLB 失效失败（已清位保留，调用方须视为部分生效）
+     * 失败副作用：命中大页时此前已清位/已记录仍生效。
+     */
+    int scan_clear_pte_dirty(uint64_t vpn, uint64_t npages,
+                             uint64_t* out_vpns, uint32_t cap,
+                             uint64_t* cursor, uint32_t* out_count);
     struct tlb_invalidate_flags{
         uint64_t hardware_addresspace_id;
         uint16_t if_not_currunt_space:1;
         uint16_t if_hardware_addresspace_id_valid:1;
     };
-    KURD_t invalidate_tlb_of_VM_desc(kernel_vm_desc desc,tlb_invalidate_flags flags);
-    KURD_t second_stage_init();//new完之后马上最快的速度调用此接口，并且接受返回值进行分析
+    /*
+     * 对 VM 描述覆盖范围逐页失效 TLB。
+     * 返回：0 成功；-EINVAL 区间拆解失败；-EIO 遇到非法页大小（内部错误）。
+     */
+    int invalidate_tlb_of_VM_desc(kernel_vm_desc desc,tlb_invalidate_flags flags);
+    /*
+     * 新建根页表并填高半共享项（new 完后立即调用）。
+     * 返回：0 成功；-ENOMEM 根页表页分配失败；-EIO 底层账本失败。
+     * 失败副作用：pml4_phybase 保持 0。
+     */
+    int second_stage_init();
     uint64_t get_occupyied_size(){
         return occupyied_size;
     }
-    phyaddr_t vaddr_to_paddr(vaddr_t vaddr,KURD_t&kurd);
+    /*
+     * 翻译低半用户虚拟地址（只读页表，不改变映射）。
+     * 返回：
+     *   0         成功，*out_paddr 为带页内偏移的物理地址
+     *   -EINVAL   参数空或命中内核高半地址
+     *   -ENOENT   任一级页表项不存在
+     *   -EOPNOTSUPP 5 级页表未支持
+     * 失败副作用：无（*out_paddr 置 0）。
+     */
+    int vaddr_to_paddr(vaddr_t vaddr, phyaddr_t* out_paddr);
     phyaddr_t get_root_table_phybase(){
         return pml4_phybase;
     }
@@ -433,10 +323,6 @@ static constexpr PageTableEntryUnion high_half_template={
 };
 
 private://后面五级页表的时候考虑选择编译
-static KURD_t default_kurd();
-static KURD_t default_success();
-static KURD_t default_failure();
-static KURD_t default_fatal();
 friend AddressSpace;
 static PageTableEntryUnion *kspaceUPpdpt;
 static phyaddr_t kspace_uppdpt_phyaddr;
@@ -451,33 +337,51 @@ static constexpr uint32_t _1GB_SIZE=1ULL<<30;
 //这个数组按照虚拟地址从小到大排序,规定虚拟地址是主键
 static spinlock_cpp_t GMlock;
 friend AddressSpace::AddressSpace();
-static KURD_t _4lv_pdpte_1GB_entries_set(phyaddr_t phybase,vaddr_t vaddr_base,uint16_t count,pgaccess access);//这里要求的是不能跨父页表项指针边界
+/* 4 级页表 setter/clear：0 成功；-EINVAL 参数/对齐非法；-ERANGE 越界跨边界；
+ * -ENOMEM 页表页分配失败；-EIO 命中大页/子表缺失等一致性错误。 */
+static int _4lv_pdpte_1GB_entries_set(phyaddr_t phybase,vaddr_t vaddr_base,uint16_t count,pgaccess access);//这里要求的是不能跨父页表项指针边界
 
-static KURD_t _4lv_pde_2MB_entries_set(phyaddr_t phybase,vaddr_t vaddr_base,uint16_t count,pgaccess access);//这里要求的是不能跨页目录指针边界
+static int _4lv_pde_2MB_entries_set(phyaddr_t phybase,vaddr_t vaddr_base,uint16_t count,pgaccess access);//这里要求的是不能跨页目录指针边界
 
-static KURD_t _4lv_pte_4KB_entries_set(phyaddr_t phybase,vaddr_t vaddr_base,uint16_t count,pgaccess access);//这里要求的是不能跨页目录边界
+static int _4lv_pte_4KB_entries_set(phyaddr_t phybase,vaddr_t vaddr_base,uint16_t count,pgaccess access);//这里要求的是不能跨页目录边界
 
 static void invalidate_seg();
 /**
  * 删除对应1个pde下对应的pte项，如果检测到全部pte项被删除则回收对应的pde项
  */
-static KURD_t _4lv_pte_4KB_entries_clear(vaddr_t vaddr_base,uint16_t count);//这里要求的是不能跨页目录边界
+static int _4lv_pte_4KB_entries_clear(vaddr_t vaddr_base,uint16_t count);//这里要求的是不能跨页目录边界
 
-static KURD_t _4lv_pde_2MB_entries_clear(vaddr_t vaddr_base,uint16_t count);//这里要求的是不能跨页目录指针边界
+static int _4lv_pde_2MB_entries_clear(vaddr_t vaddr_base,uint16_t count);//这里要求的是不能跨页目录指针边界
 
-static KURD_t _4lv_pdpte_1GB_entries_clear(vaddr_t vaddr_base,uint16_t count);//这里要求的是不能跨父页表项指针边界
-static KURD_t v_to_phyaddrtraslation_entry(vaddr_t vaddr,PageTableEntryUnion& result,uint32_t&page_size);
+static int _4lv_pdpte_1GB_entries_clear(vaddr_t vaddr_base,uint16_t count);//这里要求的是不能跨父页表项指针边界
+/* 页表 walk 取原始项 + 页尺寸。返回：0 成功；-EOPNOTSUPP 5 级；-ENOENT 表项不存在；-EIO 内部错误。 */
+static int v_to_phyaddrtraslation_entry(vaddr_t vaddr,PageTableEntryUnion& result,uint32_t&page_size);
 public:
-static KURD_t enable_VMentry(const vm_interval& interval);
-//这个函数的职责是根据vmentry的内容撤销对应的页表项映射，只对对应的页表结构进行操作
-//失效对应tlb项目在函数外部完成
-//以及顺便使用共享信息包填充shared_inval_kspace_VMentry_info
-static seg_to_pages_info_pakage_t disable_VMentry(const vm_interval& interval,KURD_t&kurd);
+/*
+ * 在内核高半建立映射。
+ * 返回：0 成功；-EINVAL 区间非法/对齐非法；-ERANGE 切块越界；
+ *       -ENOMEM 页表页分配失败；-EIO 页表结构一致性失败。
+ * 失败副作用：可能已写入部分页表项（与旧实现一致）。
+ */
+static int enable_VMentry(const vm_interval& interval);
+/*
+ * 撤销映射并输出被清区间描述，同时填充 shared_inval_kspace_VMentry_info。
+ * 返回：
+ *   0        成功，*out_pkg 为待 TLB 失效区间描述（out_pkg 必非空）
+ *   -EINVAL  out_pkg 空 / 区间非法
+ *   -ERANGE  切块越界
+ *   -EIO     页表结构/清理一致性失败
+ * 失败副作用：可能已清掉部分 PTE。
+ */
+static int disable_VMentry(const vm_interval& interval, seg_to_pages_info_pakage_t* out_pkg);
 static constexpr pgaccess PG_RW={1,1,1,0,1,WB};
 static constexpr pgaccess PG_RWX ={1,1,1,1,1,WB};
 static constexpr pgaccess PG_R ={1,0,1,0,1,WB};
-static KURD_t Init();
-static KURD_t v_to_phyaddrtraslation(vaddr_t vaddr,phyaddr_t& result);
+/* 初始化内核空间页表管理器（一次性）。返回：0 成功。 */
+static int Init();
+/* 翻译高半内核 VA。返回：0 成功且 result 为页基址；-EOPNOTSUPP 5 级；
+ * -ENOENT 表项不存在；-EIO 内部错误。 */
+static int v_to_phyaddrtraslation(vaddr_t vaddr,phyaddr_t& result);
 /**
  * 同一次 walk，但返回**带页内偏移**的完整物理地址，并回传命中页的尺寸。
  *
@@ -489,8 +393,10 @@ static KURD_t v_to_phyaddrtraslation(vaddr_t vaddr,phyaddr_t& result);
  * 另外补查 4 KiB 分支的 present 位：底层 walker 对 PTE 只看原始值、
  * 不查存在位，未映射页也会“成功”返回一个垃圾页框。
  */
-static KURD_t v_to_phyaddrtraslation_full(vaddr_t vaddr, phyaddr_t& result,
-                                          uint32_t& page_size);
+/* 同 v_to_phyaddrtraslation，但 result 带页内偏移且回传 page_size。
+ * 返回：0 成功；-EOPNOTSUPP 5 级；-ENOENT 未映射；-EIO 内部错误。 */
+static int v_to_phyaddrtraslation_full(vaddr_t vaddr, phyaddr_t& result,
+                                       uint32_t& page_size);
 };
 extern "C" void shift_addresSpace(AddressSpace* new_address_space);
 
@@ -526,10 +432,20 @@ struct uspace_tlb_shutdown_infopak
 extern "C" uint64_t utlb_invalidate(uspace_tlb_shutdown_infopak* pak);
 extern spinlock_cpp_t kspace_pagetable_modify_lock;//此锁的用途在于保证“修改vm区间红黑树+修改页表结构”的原子性
 extern "C" int userspace_compatible_phymem_direct_map_enable();
-extern "C" vaddr_t Kspace_pinterval_alloc_and_map(vm_interval interval, KURD_t* kurd, const char* interval_name);
-extern "C" KURD_t Kspace_phyaddr_direct_map(vm_interval interval, const char* interval_name);
-extern "C" KURD_t Kspace_phyaddr_direct_unmap(vm_interval interval);
-extern "C" KURD_t broadcast_invalidate_tlb(seg_to_pages_info_pakage_t* pak);
+/* Kspace_pinterval_alloc_and_map：自动分配内核 VA 并映射物理页。
+ * 返回：0 成功（*out_vbase 为映射基址，非 0）；-EINVAL 参数/out 非法；
+ * -ENOMEM VA 分配或区间登记失败；-EIO 页表映射失败（已回滚登记）。 */
+extern "C" int Kspace_pinterval_alloc_and_map(vm_interval interval, vaddr_t* out_vbase, const char* interval_name);
+/* Kspace_phyaddr_direct_map：指定内核 VA 建立映射。
+ * 返回：0 成功；-EINVAL 区间非法；-ENOMEM 区间登记失败；-EIO 页表映射失败
+ * （已回滚登记）。 */
+extern "C" int Kspace_phyaddr_direct_map(vm_interval interval, const char* interval_name);
+/* Kspace_phyaddr_direct_unmap：撤销指定映射并广播 TLB 失效。
+ * 返回：0 成功；-EINVAL 区间非法；-ENOENT 映射不存在；-EIO 撤销失败。 */
+extern "C" int Kspace_phyaddr_direct_unmap(vm_interval interval);
+/* broadcast_invalidate_tlb：广播 TLB 失效；超时直接 panic。
+ * 返回：0 成功（pak 空为 no-op）。 */
+extern "C" int broadcast_invalidate_tlb(seg_to_pages_info_pakage_t* pak);
 extern "C" int userspace_compatible_phymem_direct_map_disable();
 
 /**

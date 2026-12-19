@@ -120,9 +120,9 @@ loc_code_t map_region(uint64_t pa, uint64_t bytes, vm_interval* out,
     iv.npages = npages;
     iv.access = KSPACE_RW_UC_ACCESS;
 
-    KURD_t kurd{};
-    const vaddr_t vbase = Kspace_pinterval_alloc_and_map(iv, &kurd, "r8169_isr_window");
-    if (vbase == 0 || error_kurd(kurd))
+    vaddr_t vbase = 0;
+    int map_rc = Kspace_pinterval_alloc_and_map(iv, &vbase, "r8169_isr_window");
+    if (map_rc < 0 || vbase == 0)
         return SRC_LOC();
 
     vm_interval mapped = {};

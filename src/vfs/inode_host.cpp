@@ -172,11 +172,10 @@ chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
         return nullptr;
     }
 
-    decltype(Alloc_result::result) alloc_kurd{};
-    const phyaddr_t pa = FreePagesAllocator::alloc(
-        kPageSize, BUDDY_ALLOC_EXACT, page_state_t::user_file, alloc_kurd);
-    if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE ||
-        alloc_kurd.result != result_code::SUCCESS) {
+    phyaddr_t pa = 0;
+    int alloc_rc = FreePagesAllocator::alloc(
+        kPageSize, BUDDY_ALLOC_EXACT, page_state_t::user_file, &pa);
+    if (alloc_rc < 0 || pa == 0) {
         *out_rc = -ENOMEM;
         return nullptr;
     }

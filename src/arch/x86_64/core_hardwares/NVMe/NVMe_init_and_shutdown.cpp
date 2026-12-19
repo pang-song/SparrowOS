@@ -93,17 +93,22 @@ static KURD_t alloc_contiguous_pages(KURD_t* kurd_out,
                                      uint32_t page_count,
                                      size_t zero_size) {
     const uint64_t bytes = (uint64_t)page_count << 12;
-    phyaddr_t pa = FreePagesAllocator::alloc(
-        bytes, BUDDY_ALLOC_DEFAULT_FLAG, page_state_t::kernel_pinned, *kurd_out);
-    if (error_kurd(*kurd_out) || pa == FreePagesAllocator::INVALID_ALLOC_BASE) {
+    phyaddr_t pa = 0;
+    int alloc_rc = FreePagesAllocator::alloc(
+        bytes, BUDDY_ALLOC_DEFAULT_FLAG, page_state_t::kernel_pinned, &pa);
+    if (alloc_rc < 0 || pa == 0) {
+        KURD_t fail = wrong_kurd();
+        fail.reason = static_cast<uint16_t>(alloc_rc < 0 ? -alloc_rc : ENOMEM);
+        *kurd_out = fail;
         *va_out = nullptr;
         *pa_out = 0;
-        return *kurd_out;
+        return fail;
     }
     void* va = (void*)PHYACC_VA(pa);
     ksetmem_8(va, 0, zero_size);
     *va_out = va;
     *pa_out = pa;
+    *kurd_out = empty_kurd;
     return empty_kurd;
 }
 
@@ -134,7 +139,6 @@ bool NVMe_Controller::wait_for_ready(head_regs_t* regs, bool target,
 // ============================================================
 NVMe::command_result_t NVMe_Controller::hmb_alloc()
 {
-    KURD_t kurd;
     uint32_t hmpre_4k = *(uint32_t*)(admin_buffer.vbase() + 0x110);
     if (hmpre_4k == 0) {
         pr_info("[NVMe] HMB not recommended\n");
@@ -144,11 +148,14 @@ NVMe::command_result_t NVMe_Controller::hmb_alloc()
     uint32_t page_count = hmpre_4k;
     const uint64_t buf_bytes = (uint64_t)page_count << 12;
 
-    phyaddr_t buf_pa = FreePagesAllocator::alloc(
-        buf_bytes, BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, kurd);
-    if (error_kurd(kurd) || buf_pa == FreePagesAllocator::INVALID_ALLOC_BASE) {
+    phyaddr_t buf_pa = 0;
+    int alloc_rc = FreePagesAllocator::alloc(
+        buf_bytes, BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, &buf_pa);
+    if (alloc_rc < 0 || buf_pa == 0) {
         hmb_buffer = {};  // zero all fields
-        return NVMe::make_not_success_kurd(kurd);
+        KURD_t fail = wrong_kurd();
+        fail.reason = static_cast<uint16_t>(alloc_rc < 0 ? -alloc_rc : ENOMEM);
+        return NVMe::make_not_success_kurd(fail);
     }
     void* buf = (void*)PHYACC_VA(buf_pa);
     ksetmem_8(buf, 0, buf_bytes);
@@ -572,10 +579,14 @@ KURD_t NVMe_Controller::pre_init()
     {
         const uint64_t bytes = sizeof(sq_complex_t) * (logical_processor_count + 1);
         const uint64_t pages = align_up(bytes, 4096) >> 12;
-        KURD_t ak;
-        phyaddr_t pa = FreePagesAllocator::alloc(
-            pages << 12, BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, ak);
-        if (error_kurd(ak) || pa == FreePagesAllocator::INVALID_ALLOC_BASE) return ak;
+        phyaddr_t pa = 0;
+        int alloc_rc = FreePagesAllocator::alloc(
+            pages << 12, BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, &pa);
+        if (alloc_rc < 0 || pa == 0) {
+            KURD_t fail = wrong_kurd();
+            fail.reason = static_cast<uint16_t>(alloc_rc < 0 ? -alloc_rc : ENOMEM);
+            return fail;
+        }
         void* va = (void*)PHYACC_VA(pa);
         ksetmem_8(va, 0, bytes);
         this->sqs = static_cast<sq_complex_t*>(va);
@@ -641,19 +652,23 @@ KURD_t NVMe_Controller::pre_init()
                 vm_interval bar_interval = {
                     .vpn = 0, .ppn = bar_base >> 12, .npages = bar_pages,
                     .access = KSPACE_RW_UC_ACCESS };
-                KURD_t kurd;
                 char bar_name[64];
                 klog::format_to(bar_name, sizeof(bar_name), "%x:%x:%x.%x_nvme_bar_%u",
                                 (unsigned)pcie_seg, (unsigned)pcie_bus,
                                 (unsigned)pcie_dev, (unsigned)pcie_func,
                                 (unsigned)bar_idx);
-                vaddr_t mapped_vbase = Kspace_pinterval_alloc_and_map(bar_interval, &kurd, bar_name);
-                if (!error_kurd(kurd)) {
+                vaddr_t mapped_vbase = 0;
+                int map_rc = Kspace_pinterval_alloc_and_map(bar_interval, &mapped_vbase, bar_name);
+                if (map_rc == 0 && mapped_vbase != 0) {
                     bar_intervals[bar_idx].vpn = mapped_vbase >> 12;
                     bar_intervals[bar_idx].ppn = bar_base >> 12;
                     bar_intervals[bar_idx].npages = bar_pages;
                     bar_intervals[bar_idx].access = KSPACE_RW_UC_ACCESS;
-                } else return kurd;
+                } else {
+                    KURD_t fail = wrong_kurd();
+                    fail.reason = static_cast<uint16_t>(map_rc < 0 ? -map_rc : ENOMEM);
+                    return fail;
+                }
             }
             bar_idx += 2;
             continue;
@@ -673,19 +688,23 @@ KURD_t NVMe_Controller::pre_init()
                 vm_interval bar_interval = {
                     .vpn = 0, .ppn = base >> 12, .npages = bar_pages,
                     .access = KSPACE_RW_UC_ACCESS };
-                KURD_t kurd;
                 char bar_name[64];
                 klog::format_to(bar_name, sizeof(bar_name), "%x:%x:%x.%x_nvme_bar_%u",
                                 (unsigned)pcie_seg, (unsigned)pcie_bus,
                                 (unsigned)pcie_dev, (unsigned)pcie_func,
                                 (unsigned)bar_idx);
-                vaddr_t mapped_vbase = Kspace_pinterval_alloc_and_map(bar_interval, &kurd, bar_name);
-                if (!error_kurd(kurd)) {
+                vaddr_t mapped_vbase = 0;
+                int map_rc = Kspace_pinterval_alloc_and_map(bar_interval, &mapped_vbase, bar_name);
+                if (map_rc == 0 && mapped_vbase != 0) {
                     bar_intervals[bar_idx].vpn = mapped_vbase >> 12;
                     bar_intervals[bar_idx].ppn = base >> 12;
                     bar_intervals[bar_idx].npages = bar_pages;
                     bar_intervals[bar_idx].access = KSPACE_RW_UC_ACCESS;
-                } else return kurd;
+                } else {
+                    KURD_t fail = wrong_kurd();
+                    fail.reason = static_cast<uint16_t>(map_rc < 0 ? -map_rc : ENOMEM);
+                    return fail;
+                }
             }
             bar_idx++;
             continue;
@@ -718,10 +737,14 @@ KURD_t NVMe_Controller::pre_init()
                 {
                     const uint64_t bytes = sizeof(cq_complex) * this->cq_count;
                     const uint64_t pages = align_up(bytes, 4096) >> 12;
-                    KURD_t ak;
-                    phyaddr_t pa = FreePagesAllocator::alloc(
-                        pages << 12, BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, ak);
-                    if (error_kurd(ak) || pa == FreePagesAllocator::INVALID_ALLOC_BASE) return ak;
+                    phyaddr_t pa = 0;
+                    int alloc_rc = FreePagesAllocator::alloc(
+                        pages << 12, BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, &pa);
+                    if (alloc_rc < 0 || pa == 0) {
+                        KURD_t fail = wrong_kurd();
+                        fail.reason = static_cast<uint16_t>(alloc_rc < 0 ? -alloc_rc : ENOMEM);
+                        return fail;
+                    }
                     void* va = (void*)PHYACC_VA(pa);
                     ksetmem_8(va, 0, bytes);
                     this->cqs = static_cast<cq_complex*>(va);
@@ -752,10 +775,10 @@ KURD_t NVMe_Controller::pre_init()
 
     // 分配 admin 缓冲区（4 页，用于 Identify 等 Admin 命令 + 命名空间 Identify 暂存）
     {
-        KURD_t kurd2;
-        phyaddr_t buf_pa = FreePagesAllocator::alloc(
-            4096 * 4, BUDDY_ALLOC_DEFAULT_FLAG, page_state_t::kernel_pinned, kurd2);
-        if (!error_kurd(kurd2) && buf_pa != FreePagesAllocator::INVALID_ALLOC_BASE) {
+        phyaddr_t buf_pa = 0;
+        int alloc_rc = FreePagesAllocator::alloc(
+            4096 * 4, BUDDY_ALLOC_DEFAULT_FLAG, page_state_t::kernel_pinned, &buf_pa);
+        if (alloc_rc == 0 && buf_pa != 0) {
             void* buf = (void*)PHYACC_VA(buf_pa);
             ksetmem_8(buf, 0, 4096 * 4);
             admin_buffer.vpn  = reinterpret_cast<vaddr_t>(buf) >> 12;
@@ -948,16 +971,23 @@ KURD_t NVMe_Controller::offline(uint64_t flags)
         if (error_kurd(k) && !error_kurd(result))
             result = k;
     };
+    auto note_free = [&result](int rc) {
+        if (rc < 0 && !error_kurd(result)) {
+            result = KURD_t(result_code::FAIL, static_cast<uint16_t>(-rc),
+                            module_code::MEMORY, 0, 0,
+                            level_code::ERROR, err_domain::CORE_MODULE);
+        }
+    };
 
     // Free Admin queue ring
     if (sqs[0].sq_ring != 0) {
-        note(FreePagesAllocator::free(
+        note_free(FreePagesAllocator::free(
             sqs[0].sq_ring,
             align_up((uint32_t)sqs[0].num_of_entries * SQ_ENTRY_SIZE, 4096)));
         sqs[0].sq_ring = 0;
     }
     if (cqs[0].cq_ring != 0) {
-        note(FreePagesAllocator::free(
+        note_free(FreePagesAllocator::free(
             cqs[0].cq_ring,
             align_up((uint32_t)cqs[0].num_of_entries * CQ_ENTRY_SIZE, 4096)));
         cqs[0].cq_ring = 0;
@@ -967,7 +997,7 @@ KURD_t NVMe_Controller::offline(uint64_t flags)
 
     // Free admin buffer
     if (admin_buffer.vpn != 0) {
-        note(FreePagesAllocator::free(admin_buffer.pbase(), admin_buffer.byte_cnt()));
+        note_free(FreePagesAllocator::free(admin_buffer.pbase(), admin_buffer.byte_cnt()));
         admin_buffer.vpn = 0;
         admin_buffer.ppn = 0;
         admin_buffer.npages = 0;
@@ -986,11 +1016,11 @@ KURD_t NVMe_Controller::offline(uint64_t flags)
     // io_queue_init 收缩后的 sq_count/cq_count。
     {
         uint64_t bytes = align_up(sizeof(sq_complex_t) * sqs_alloc_count, 4096);
-        note(FreePagesAllocator::free((phyaddr_t)((uintptr_t)sqs - main_window_vbase), bytes, true));
+        note_free(FreePagesAllocator::free((phyaddr_t)((uintptr_t)sqs - main_window_vbase), bytes, true));
     }
     {
         uint64_t bytes = align_up(sizeof(cq_complex) * cqs_alloc_count, 4096);
-        note(FreePagesAllocator::free((phyaddr_t)((uintptr_t)cqs - main_window_vbase), bytes, true));
+        note_free(FreePagesAllocator::free((phyaddr_t)((uintptr_t)cqs - main_window_vbase), bytes, true));
     }
     delete[] gendisks;
     delete[] prp_table;
@@ -1011,7 +1041,7 @@ KURD_t NVMe_Controller::offline(uint64_t flags)
     for (uint32_t i = 0; i < 6; i++) {
         if (bar_intervals[i].vpn == 0)
             continue;
-        note(Kspace_phyaddr_direct_unmap(bar_intervals[i]));
+        note_free(Kspace_phyaddr_direct_unmap(bar_intervals[i]));
         bar_intervals[i] = vm_interval{};
     }
     head_regs = nullptr;

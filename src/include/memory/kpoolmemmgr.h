@@ -10,44 +10,13 @@
 // new/kalloc 以 REASON_CODE_HEAP_NOT_ONLINE 失败（operator new → panic）。
 
 #include "stdint.h"
-#include "memmodule_err_definitions.h"
+#include <cerrno>
 #include "abi/boot.h"
 #include "memory/memory_base.h"
 
 typedef uint64_t size_t;
 typedef uint64_t phyaddr_t;
 typedef uint64_t vaddr_t;
-
-namespace MEMMODULE_LOCATIONS {
-    // kpoolmemmgr facade 使用位置码 4
-    constexpr uint8_t LOCATION_CODE_KPOOLMEMMGR = 4;
-    namespace KPOOLMEMMGR_EVENTS {
-        constexpr uint8_t EVENT_CODE_INIT = 0;
-        constexpr uint8_t EVENT_CODE_ALLOC = 1;
-        constexpr uint8_t EVENT_CODE_REALLOC = 2;
-        constexpr uint8_t EVENT_CODE_PER_PROCESSOR_HEAP_INIT = 3;
-
-        namespace alloc_results::FAIL_REASONS {
-            constexpr uint16_t REASON_CODE_NO_AVALIABLE_MEM = 0x04;
-            constexpr uint16_t REASON_CODE_SIZE_IS_ZERO     = 0x05;
-            constexpr uint16_t REASON_CODE_HEAP_NOT_ONLINE  = 0x06;
-        }
-        namespace realloc_results::FAIL_REASONS {
-            constexpr uint16_t REASON_CODE_DEMAND_SIZE_IS_ZERO  = 0x04;
-            constexpr uint16_t REASON_CODE_PTR_NOT_IN_ANY_HEAP  = 0x05;
-            constexpr uint16_t REASON_CODE_NO_AVALIABLE_MEM     = 0x06;
-        }
-        namespace per_processor_heap_init_results::FAIL_REASONS {
-            constexpr uint16_t REASON_CODE_ALREADY_ENABLED       = 0x01;
-            constexpr uint16_t REASON_CODE_BAD_PROCESSOR_COUNT   = 0x02;
-            constexpr uint16_t REASON_CODE_NO_VADDR_SPACE        = 0x03;
-            constexpr uint16_t REASON_CODE_VM_ADD_FAIL           = 0x04;
-            constexpr uint16_t REASON_CODE_IDX_OUT_OF_RANGE      = 0x05;
-            constexpr uint16_t REASON_CODE_HEAP_ALREADY_EXISTS   = 0x06;
-            constexpr uint16_t REASON_CODE_HEAP_NOT_EXIST        = 0x07;
-        }
-    }
-}
 
 /// 堆分配器的只读汇总快照（kshell `meminfo` 用）。
 ///
@@ -83,12 +52,39 @@ public:
     /// 无逐堆视图：返回 0（meminfo -v 不再打印明细）。
     static uint32_t get_usage_detail(kpool_heap_info_t* out, uint32_t cap);
 
-    static void* kalloc(uint64_t size, KURD_t& no_succes_report,
-                        alloc_flags_t flags = default_flags);
-    static void* realloc(void* ptr, KURD_t& no_succes_report,
-                         uint64_t size, alloc_flags_t flags = default_flags);
+    /*
+     * 内核堆分配（kemalloc）。
+     * 返回：
+     *   0        成功，*out 非空
+     *   -EINVAL  out 空 / size==0 / align 非法
+     *   -ENODEV  堆尚未上线（multi_heap_enable 未成功）
+     *   -ENOMEM  内存不足
+     * 失败副作用：无（*out 置 nullptr）。
+     */
+    static int kalloc(uint64_t size, void** out,
+                      alloc_flags_t flags = default_flags);
+    /*
+     * 堆重分配。ptr 为空等价 kalloc；size==0 等价释放并成功返回 *out=nullptr。
+     * 返回：
+     *   0        成功，*out 为新指针（size==0 时为 nullptr）
+     *   -EINVAL  out 空 / size==0 以外的参数非法 / ptr 非有效堆指针或重复释放
+     *   -ENODEV  堆尚未上线
+     *   -ENOMEM  内存不足，ptr 仍有效未释放
+     * 失败副作用：无（原 ptr 未被修改）；force_new 路径分配失败同样保持 ptr。
+     */
+    static int realloc(void* ptr, void** out,
+                       uint64_t size, alloc_flags_t flags = default_flags);
     static void  clear(void* ptr);
-    static KURD_t multi_heap_enable();
+    /*
+     * 上线内核堆（一次性初始化）。
+     * 返回：
+     *   0        成功
+     *   -EINVAL  逻辑 CPU 数为 0
+     *   -EBUSY   已上线（不可重复初始化）
+     *   -ENOMEM  kemalloc 初始化/虚拟空间不足
+     * 失败副作用：未上线（g_enabled 保持 false）。
+     */
+    static int multi_heap_enable();
     static void   kfree(void* ptr);
 
     kpoolmemmgr_t() = default;
@@ -96,11 +92,13 @@ public:
 };
 
 extern "C" {
-    void* __wrapped_heap_alloc(uint64_t size, KURD_t* kurd,
+    /* 中断安全包装（内部关中断）：契约同 kpoolmemmgr_t::kalloc。 */
+    int   __wrapped_heap_alloc(uint64_t size, void** out,
                                alloc_flags_t flags = default_flags);
     void  __wrapped_heap_free(void* addr);
-    void* __wrapped_heap_realloc(void* addr, uint64_t size,
-                                 KURD_t* kurd, alloc_flags_t flags);
+    /* 中断安全包装（内部关中断）：契约同 kpoolmemmgr_t::realloc。 */
+    int   __wrapped_heap_realloc(void* addr, void** out,
+                                 uint64_t size, alloc_flags_t flags);
 }
 
 // ── new/delete ──

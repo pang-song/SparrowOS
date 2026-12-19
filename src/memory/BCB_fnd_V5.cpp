@@ -17,38 +17,7 @@
 
 namespace {
 
-// 与 BCB 错误树既有 KURD 字段保持一致（module/location/event）
-constexpr uint8_t  LOC            = 1;   // LOCATION_CODE_BCB_FOUNDATION
-constexpr uint8_t  EV_FIND        = 1;
-constexpr uint8_t  EV_SPLIT       = 2;
-constexpr uint8_t  EV_OCCUPY      = 3;
-constexpr uint8_t  EV_RETURN      = 4;
-constexpr uint8_t  EV_VALIDATE    = 6;
-
-constexpr uint16_t R_ORDER_RANGE  = 0x01;
-constexpr uint16_t R_NOT_FREE     = 0x02;
-constexpr uint16_t R_NO_CAND      = 0x20;
-constexpr uint16_t R_BAD_INDEX    = 0x100;
-constexpr uint16_t R_BAD_ORDER    = 0x101;
-constexpr uint16_t R_DOUBLE_FREE  = 0x103;
-constexpr uint16_t R_CONSISTENCY  = 0x100;
-
-inline KURD_t k_ok(uint8_t ev)
-{
-    return KURD_t(result_code::SUCCESS, 0, module_code::INFRA, LOC,
-                  ev, level_code::INFO, err_domain::CORE_MODULE);
-}
-inline KURD_t k_fail(uint8_t ev, uint16_t reason)
-{
-    return KURD_t(result_code::FAIL, reason, module_code::INFRA, LOC,
-                  ev, level_code::ERROR, err_domain::CORE_MODULE);
-}
-inline KURD_t k_fatal(uint8_t ev, uint16_t reason)
-{
-    return KURD_t(result_code::FATAL, reason, module_code::INFRA, LOC,
-                  ev, level_code::FATAL, err_domain::CORE_MODULE);
-}
-
+// 统计 [bit_off, bit_off+bit_cnt) 内的置位数（u64 字 + 首尾掩码）
 // 统计 [bit_off, bit_off+bit_cnt) 内的置位数（u64 字 + 首尾掩码）
 uint64_t count_set_bits_range(const uint64_t* words,
                               uint64_t bit_off, uint64_t bit_cnt)
@@ -132,7 +101,7 @@ void BCB_fnd_V5::init_from_leaves(vaddr_t bitmap_va, uint8_t max_order_val)
 // "父=1 而子=0"，直接破坏规范态。故这里先用 __builtin_memset 把
 // [0, 2^N) 位（即非叶半区）整段归零，再开始折叠。叶区不做清零
 // （除全空闲图的整片叶子清 0）。
-tmp_error_locator BCB_fnd_V5::fold_up_from_leaves()
+loc_code_t BCB_fnd_V5::fold_up_from_leaves()
 {
     if (state != STATE_JUVENILE)
         return SRC_LOC();
@@ -330,16 +299,16 @@ bool BCB_fnd_V5::can_return_block(uint8_t order, uint64_t offset) const
 // 分配：选阶 + 目标层扫描（word 并行 + next-fit 游标）
 // ================================================================
 
-uint64_t BCB_fnd_V5::find_candidate(uint8_t& base_order, KURD_t& kurd)
+int BCB_fnd_V5::find_candidate(uint8_t& base_order, uint64_t& out_offset)
 {
+    out_offset = INVALID_OFFSET;
     uint8_t start_order = base_order;
     while (start_order <= max_order && free_count[start_order] == 0)
         start_order++;
 
     if (start_order > max_order) {
         base_order = ERROR_MARK;
-        kurd       = k_fail(EV_FIND, R_NO_CAND);
-        return INVALID_OFFSET;
+        return -ENOMEM;
     }
 
     const uint64_t level_cnt = 1ull << (max_order - start_order);
@@ -388,14 +357,13 @@ uint64_t BCB_fnd_V5::find_candidate(uint8_t& base_order, KURD_t& kurd)
     if (found == INVALID_OFFSET) {
         // free_count 说有空闲块却扫不到 → 位图/计数不一致
         base_order = ERROR_MARK + 1;
-        kurd       = k_fatal(EV_FIND, R_NOT_FREE);
-        return INVALID_OFFSET;
+        return -EIO;
     }
 
     scan_hint[start_order] = found + 1;
     base_order = start_order;
-    kurd       = k_ok(EV_FIND);
-    return found;
+    out_offset = found;
+    return 0;
 }
 
 // ================================================================
@@ -403,17 +371,17 @@ uint64_t BCB_fnd_V5::find_candidate(uint8_t& base_order, KURD_t& kurd)
 // 左端 target 块保持 FREE（由调用方 occupy），每级右兄弟 FREE。
 // ================================================================
 
-KURD_t BCB_fnd_V5::split(uint8_t order, uint64_t offset,
-                         uint8_t target_order)
+int BCB_fnd_V5::split(uint8_t order, uint64_t offset,
+                      uint8_t target_order)
 {
     if (order > max_order || target_order > order)
-        return k_fail(EV_SPLIT, R_BAD_ORDER);
+        return -EINVAL;
     if (offset >= (1ull << (max_order - order)))
-        return k_fail(EV_SPLIT, R_BAD_INDEX);
+        return -ERANGE;
     if (!is_free(order, offset))
-        return k_fail(EV_SPLIT, R_NOT_FREE);
+        return -EINVAL;
     if (order == target_order)
-        return k_ok(EV_SPLIT);
+        return 0;
 
     uint64_t off = offset;
     for (uint8_t L = order; L > target_order; --L) {
@@ -428,60 +396,49 @@ KURD_t BCB_fnd_V5::split(uint8_t order, uint64_t offset,
         hint_lower(L - 1, loff + 1);   // 右兄弟成为新的空闲块
         off = loff;
     }
-    return k_ok(EV_SPLIT);
+    return 0;
 }
 
 // ================================================================
 // occupy：只接受最大空闲块（bit=1）
 // ================================================================
 
-KURD_t BCB_fnd_V5::order_occupy_try(uint8_t order, uint64_t offset)
+int BCB_fnd_V5::order_occupy_try(uint8_t order, uint64_t offset)
 {
     if (order > max_order)
-        return k_fail(EV_OCCUPY, R_BAD_ORDER);
+        return -EINVAL;
     if (offset >= (1ull << (max_order - order)))
-        return k_fail(EV_OCCUPY, R_BAD_INDEX);
+        return -ERANGE;
     if (!is_free(order, offset))
-        return k_fail(EV_OCCUPY, R_NOT_FREE);
+        return -EINVAL;
 
     bit_set(idx_of(order, offset), false);
     --free_count[order];
-    return k_ok(EV_OCCUPY);
+    return 0;
 }
 
 // ================================================================
 // return：置 FREE + 向上合并；返回最终合并到的 order
 // ================================================================
 
-uint8_t BCB_fnd_V5::order_return(uint8_t order, uint64_t offset,
-                                 KURD_t& kurd)
+int BCB_fnd_V5::order_return(uint8_t order, uint64_t offset)
 {
-    if (order > max_order) {
-        kurd = k_fail(EV_RETURN, R_BAD_ORDER);
-        return ERROR_MARK;
-    }
-    if (offset >= (1ull << (max_order - order))) {
-        kurd = k_fail(EV_RETURN, R_BAD_INDEX);
-        return ERROR_MARK;
-    }
-    if (is_free(order, offset)) {
-        kurd = k_fail(EV_RETURN, R_DOUBLE_FREE);
-        return ERROR_MARK;
-    }
+    if (order > max_order)
+        return -EINVAL;
+    if (offset >= (1ull << (max_order - order)))
+        return -ERANGE;
+    if (is_free(order, offset))
+        return -EINVAL;
     // 释放到更大的空闲块里
     for (uint8_t a = order + 1; a <= max_order; ++a) {
-        if (is_free(a, offset >> (a - order))) {
-            kurd = k_fail(EV_RETURN, R_DOUBLE_FREE);
-            return ERROR_MARK;
-        }
+        if (is_free(a, offset >> (a - order)))
+            return -EINVAL;
     }
     // 释放一个已分裂节点（子位有 FREE）
     if (order > 0) {
         const uint64_t c = idx_of(order - 1, offset << 1);
-        if (bit_get(c) || bit_get(c + 1)) {
-            kurd = k_fail(EV_RETURN, R_DOUBLE_FREE);
-            return ERROR_MARK;
-        }
+        if (bit_get(c) || bit_get(c + 1))
+            return -EINVAL;
     }
 
     bit_set(idx_of(order, offset), true);
@@ -504,7 +461,6 @@ uint8_t BCB_fnd_V5::order_return(uint8_t order, uint64_t offset,
     }
 
     hint_lower(co, cf);
-    kurd = k_ok(EV_RETURN);
     return co;
 }
 
@@ -514,7 +470,7 @@ uint8_t BCB_fnd_V5::order_return(uint8_t order, uint64_t offset,
 //   · 兄弟不能同时 FREE
 // ================================================================
 
-KURD_t BCB_fnd_V5::btree_validation()
+int BCB_fnd_V5::btree_validation()
 {
     uint64_t cnt[ORDER_COUNT] = {};
     const uint64_t total_bits = 2ull << max_order;
@@ -530,41 +486,41 @@ KURD_t BCB_fnd_V5::btree_validation()
 
             const uint8_t lvl = (uint8_t)(63 - __builtin_clzll(idx));
             if (lvl > max_order)
-                return k_fatal(EV_VALIDATE, R_CONSISTENCY);
+                return -EIO;
             const uint8_t o = (uint8_t)(max_order - lvl);
             ++cnt[o];
 
             if (idx > 1) {
                 if (bit_get(idx >> 1))          // 父也 FREE
-                    return k_fatal(EV_VALIDATE, R_CONSISTENCY);
+                    return -EIO;
                 if ((idx & 1) == 0 && bit_get(idx + 1))  // 兄弟也 FREE
-                    return k_fatal(EV_VALIDATE, R_CONSISTENCY);
+                    return -EIO;
             }
         }
     }
 
     for (uint8_t o = 0; o <= max_order; ++o)
         if (cnt[o] != free_count[o])
-            return k_fatal(EV_VALIDATE, R_CONSISTENCY);
+            return -EIO;
 
-    return k_ok(EV_VALIDATE);
+    return 0;
 }
 
 // ================================================================
 // 幼年态 order-0 连续页
 // ================================================================
 
-uint64_t BCB_fnd_V5::juvenile_alloc_order0(tmp_error_locator& kurd,
+uint64_t BCB_fnd_V5::juvenile_alloc_order0(loc_code_t& err_loc,
                                            uint64_t acquire_count)
 {
-    kurd = 0;
-    if (state != STATE_JUVENILE) { kurd = SRC_LOC(); return INVALID_OFFSET; }
+    err_loc = 0;
+    if (state != STATE_JUVENILE) { err_loc = SRC_LOC(); return INVALID_OFFSET; }
     if (acquire_count == 0 || acquire_count > (1ull << max_order)) {
-        kurd = SRC_LOC();
+        err_loc = SRC_LOC();
         return INVALID_OFFSET;
     }
     if (free_count[0] < acquire_count) {
-        kurd = SRC_LOC();
+        err_loc = SRC_LOC();
         return INVALID_OFFSET;
     }
 
@@ -580,7 +536,7 @@ uint64_t BCB_fnd_V5::juvenile_alloc_order0(tmp_error_locator& kurd,
         }
     }
     if (run < acquire_count) {
-        kurd = SRC_LOC();
+        err_loc = SRC_LOC();
         return INVALID_OFFSET;
     }
 
@@ -590,8 +546,8 @@ uint64_t BCB_fnd_V5::juvenile_alloc_order0(tmp_error_locator& kurd,
     return start;
 }
 
-tmp_error_locator BCB_fnd_V5::juvenile_free_order0(uint64_t offset,
-                                                   uint64_t return_count)
+loc_code_t BCB_fnd_V5::juvenile_free_order0(uint64_t offset,
+                                            uint64_t return_count)
 {
     if (state != STATE_JUVENILE) return SRC_LOC();
     if (return_count == 0) return SRC_LOC();

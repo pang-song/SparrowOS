@@ -46,15 +46,8 @@
 namespace {
 
 /* ── UMMU 元数据层错误语言：标准负 errno（见 ummu/ummu.h 各接口契约）──
- * 旧 AddressSpace / FreePagesAllocator 仍返回历史结构，这里用迭代器式
- * result 字段判失败并统一归并为 -EIO / 跳过分配重试，不在本层重建错误树。 */
-using ummu_alloc_result_t = decltype(Alloc_result::result);
-
-template <typename T>
-inline bool legacy_failed(const T& r)
-{
-    return r.result >= result_code::FAIL;
-}
+ * AddressSpace / FreePagesAllocator 已迁为 int rc（0 成功 / 负 errno 失败），
+ * 这里直接按契约检查 rc<0 并归并为 -EIO / 跳过分配重试。 */
 
 /* ── UMMU 初始化状态：POD 标志，不分配任何池 ── */
 bool g_ummu_ready = false;
@@ -421,11 +414,10 @@ int pure_mem_chunk_load_or_found(content_host_t* h, uint64_t off,
             }
         }
 
-        ummu_alloc_result_t alloc_err{};
-        const phyaddr_t page = FreePagesAllocator::alloc(
-            bytes, BUDDY_ALLOC_EXACT, page_state_t::user_anonymous, alloc_err);
-        if (page == 0 || page == FreePagesAllocator::INVALID_ALLOC_BASE ||
-            legacy_failed(alloc_err)) {
+        phyaddr_t page = 0;
+        int alloc_rc = FreePagesAllocator::alloc(
+            bytes, BUDDY_ALLOC_EXACT, page_state_t::user_anonymous, &page);
+        if (alloc_rc < 0 || page == 0) {
             continue;   /* 物理不连续 / 碎片：降一档 */
         }
         /* 原始页区 = 字节区，允许 __builtin_memset（§3.4.1 条件 2）。 */
@@ -625,8 +617,8 @@ int ummu_chunk_map(const ummu_chunk_map_req* req,
 
     /* AddressSpace 自己按 4K/2M/1G 与 512 项边界分段，调用方不用再手工切。 */
     vm_map_stats_t st{};
-    auto en = req->as->enable_low_half_vm_interval(mi, &st);
-    const bool en_failed = legacy_failed(en);
+    int en = req->as->enable_low_half_vm_interval(mi, &st);
+    const bool en_failed = en < 0;
 
     /* D0-1「首次 writable 映射/写」：可写 PTE 落表成功后通知宿主标脏。
      * enable 返回时 AS 写锁已释放；本函数此刻不持 host.lock/i_lock/vm.lock，
@@ -877,9 +869,9 @@ int ummu_mark_dirty_from_ptes(content_host_t* host,
             uint32_t got = 0;
             const uint64_t before = cursor;
             /* 2) 锁外调 AS：清 D + 记录脏 vpn（内部出 AS 锁后做 TLB 失效）。 */
-            auto sk = s.as->scan_clear_pte_dirty(
+            int sk = s.as->scan_clear_pte_dirty(
                 s.vpn, s.npages, vpns, kDirtyScanVpnBatch, &cursor, &got);
-            const bool scan_err = legacy_failed(sk);
+            const bool scan_err = sk < 0;
             if (scan_err) failed = true;
             /* 3) 回 host.lock 置对应 chunk 的 kDirty（逐页短锁）。 */
             for (uint32_t j = 0; j < got; ++j) {
@@ -956,8 +948,8 @@ uint64_t unmap_pte_segment_run(AddressSpace* as, uint64_t vpn, uint64_t ppn,
         mi.access = prot;
 
         vm_unmap_stats_t st{};
-        auto dk = as->disable_low_half_vm_interval(mi, &st);
-        if (legacy_failed(dk)) *failed = true;
+        int dk = as->disable_low_half_vm_interval(mi, &st);
+        if (dk < 0) *failed = true;
         total_cleared += st.pte_cleared;
         (void)as->invalidate_low_half_range(vpn, seg);
 
@@ -1460,8 +1452,8 @@ int ummu_faultin_page(const ummu_faultin_req* req,
         mi.npages = (hi - lo) >> 12;
         mi.access = mreq.prot;
         vm_map_stats_t est{};
-        auto ek = req->as->enable_low_half_vm_interval(mi, &est);
-        const bool ek_failed = legacy_failed(ek);
+        int ek = req->as->enable_low_half_vm_interval(mi, &est);
+        const bool ek_failed = ek < 0;
         if (!req->host->ops->borrow_map_commit(req->host, c, est.pte_new)) {
             /* 只撤销本次新写入的 PTE（pte_new>0）；pte_new==0 表示别人已写，
              * 不替其做无记账的 disable，交由源失效的 filtered unmap 清。 */

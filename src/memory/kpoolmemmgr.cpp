@@ -1,12 +1,12 @@
 // kpoolmemmgr_t — kemalloc 的薄 facade（M4 辞旧）。
 //
 // 旧 flat bitmap / HCB_v2 / data_meta / pbase→idx 反查表 / kpool_sweeper
-// 已删除；本文件只保留对外 API 与 KURD 映射。调用方（operator new、
-// out_surfaces、meminfo 等）零改动。
+// 已删除；本文件只保留对外 API，并统一为 int rc + 出参的负 errno 契约。
+// 调用方（operator new、out_surfaces、meminfo 等）按新契约处理失败。
 
 #include "memory/kpoolmemmgr.h"
 
-#include "abi/os_error_definitions.h"
+#include <cerrno>
 #include "arch/x86_64/cpuid_intel.h"   // fast_get_processor_id
 #include "arch/x86_64/mem_init.h"      // logical_processor_count
 #include "memory/kemalloc/kemalloc.h"
@@ -15,41 +15,6 @@
 namespace {
 
 bool g_enabled = false;
-
-KURD_t default_kurd()
-{
-    return KURD_t(0, 0, module_code::MEMORY,
-                  MEMMODULE_LOCATIONS::LOCATION_CODE_KPOOLMEMMGR, 0, 0,
-                  err_domain::CORE_MODULE);
-}
-KURD_t default_success()
-{
-    KURD_t k = default_kurd();
-    k.result = result_code::SUCCESS;
-    k.level = level_code::INFO;
-    return k;
-}
-KURD_t default_fail()
-{
-    KURD_t k = default_kurd();
-    return set_result_fail_and_error_level(k);
-}
-KURD_t kemalloc_status_to_alloc_kurd(kemalloc::status st, KURD_t fail)
-{
-    using namespace MEMMODULE_LOCATIONS::KPOOLMEMMGR_EVENTS;
-    switch (st) {
-        case kemalloc::status::not_enabled:
-            fail.reason = alloc_results::FAIL_REASONS::REASON_CODE_HEAP_NOT_ONLINE;
-            break;
-        case kemalloc::status::invalid_argument:
-            fail.reason = alloc_results::FAIL_REASONS::REASON_CODE_SIZE_IS_ZERO;
-            break;
-        default:
-            fail.reason = alloc_results::FAIL_REASONS::REASON_CODE_NO_AVALIABLE_MEM;
-            break;
-    }
-    return fail;
-}
 
 }  // namespace
 
@@ -81,74 +46,73 @@ uint32_t kpoolmemmgr_t::get_usage_detail(kpool_heap_info_t* out, uint32_t cap)
     return 0;
 }
 
-KURD_t kpoolmemmgr_t::multi_heap_enable()
+int kpoolmemmgr_t::multi_heap_enable()
 {
-    using namespace MEMMODULE_LOCATIONS::KPOOLMEMMGR_EVENTS;
-
-    KURD_t success = default_success();
-    KURD_t fail    = default_fail();
-    success.event_code = EVENT_CODE_PER_PROCESSOR_HEAP_INIT;
-    fail.event_code    = EVENT_CODE_PER_PROCESSOR_HEAP_INIT;
-
     if (g_enabled) {
-        fail.reason = per_processor_heap_init_results::FAIL_REASONS::REASON_CODE_ALREADY_ENABLED;
-        return fail;
+        return -EBUSY;
     }
     const uint64_t processor_count = logical_processor_count;
     if (processor_count == 0) {
-        fail.reason = per_processor_heap_init_results::FAIL_REASONS::REASON_CODE_BAD_PROCESSOR_COUNT;
-        return fail;
+        return -EINVAL;
     }
 
     kemalloc::set_max_cpus(static_cast<uint32_t>(processor_count));
     kemalloc::status st = kemalloc::enable();
     if (st != kemalloc::status::ok) {
-        fail.reason = (st == kemalloc::status::already_enabled)
-                          ? per_processor_heap_init_results::FAIL_REASONS::REASON_CODE_ALREADY_ENABLED
-                          : per_processor_heap_init_results::FAIL_REASONS::REASON_CODE_NO_VADDR_SPACE;
-        return fail;
+        return (st == kemalloc::status::already_enabled) ? -EBUSY : -ENOMEM;
     }
     g_enabled = true;
     (void)kemalloc::per_cpu_init(fast_get_processor_id());
-    return success;
+    return 0;
 }
 
-void* kpoolmemmgr_t::kalloc(uint64_t size, KURD_t& no_succes_report, alloc_flags_t flags)
+int kpoolmemmgr_t::kalloc(uint64_t size, void** out, alloc_flags_t flags)
 {
-    using namespace MEMMODULE_LOCATIONS::KPOOLMEMMGR_EVENTS;
-    KURD_t success = default_success();
-    KURD_t fail    = default_fail();
-    success.event_code = EVENT_CODE_ALLOC;
-    fail.event_code    = EVENT_CODE_ALLOC;
+    if (out == nullptr) {
+        return -EINVAL;
+    }
+    *out = nullptr;
+    if (!g_enabled) {
+        return -ENODEV;
+    }
+    if (size == 0) {
+        return -EINVAL;
+    }
 
     kemalloc::alloc_flags kf{};
     kf.align_log2 = flags.align_require_log2;
     void* ptr = nullptr;
     kemalloc::status st = kemalloc::alloc_impl(static_cast<size_t>(size), kf, &ptr);
     if (st == kemalloc::status::ok) {
-        no_succes_report = success;
-        return ptr;
+        *out = ptr;
+        return 0;
     }
-    no_succes_report = kemalloc_status_to_alloc_kurd(st, fail);
-    return nullptr;
+    switch (st) {
+        case kemalloc::status::not_enabled:
+            return -ENODEV;
+        case kemalloc::status::invalid_argument:
+            return -EINVAL;
+        default:
+            return -ENOMEM;
+    }
 }
 
-void* kpoolmemmgr_t::realloc(void* ptr, KURD_t& no_succes_report, uint64_t size, alloc_flags_t flags)
+int kpoolmemmgr_t::realloc(void* ptr, void** out, uint64_t size, alloc_flags_t flags)
 {
-    using namespace MEMMODULE_LOCATIONS::KPOOLMEMMGR_EVENTS;
+    if (out == nullptr) {
+        return -EINVAL;
+    }
+    *out = nullptr;
     if (!ptr) {
-        return kalloc(size, no_succes_report, flags);
+        return kalloc(size, out, flags);
     }
     if (size == 0) {
         kfree(ptr);
-        no_succes_report = default_success();
-        return nullptr;
+        return 0;
     }
-
-    KURD_t success = default_success();
-    KURD_t fail    = default_fail();
-    success.event_code = EVENT_CODE_REALLOC;
-    fail.event_code    = EVENT_CODE_REALLOC;
+    if (!g_enabled) {
+        return -ENODEV;
+    }
 
     kemalloc::alloc_flags kf{};
     kf.align_log2 = flags.align_require_log2;
@@ -172,21 +136,18 @@ void* kpoolmemmgr_t::realloc(void* ptr, KURD_t& no_succes_report, uint64_t size,
     }
 
     if (st == kemalloc::status::ok) {
-        no_succes_report = success;
-        return np;
+        *out = np;
+        return 0;
     }
     switch (st) {
         case kemalloc::status::not_enabled:
+            return -ENODEV;
         case kemalloc::status::invalid_pointer:
         case kemalloc::status::double_free:
-            fail.reason = realloc_results::FAIL_REASONS::REASON_CODE_PTR_NOT_IN_ANY_HEAP;
-            break;
+            return -EINVAL;
         default:
-            fail.reason = realloc_results::FAIL_REASONS::REASON_CODE_NO_AVALIABLE_MEM;
-            break;
+            return -ENOMEM;
     }
-    no_succes_report = fail;
-    return nullptr;
 }
 
 void kpoolmemmgr_t::clear(void* ptr)

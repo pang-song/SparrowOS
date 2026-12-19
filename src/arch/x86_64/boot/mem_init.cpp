@@ -15,6 +15,7 @@
 #include "arch/x86_64/abi/GS_complex.h"
 #include "log/init_printk.h"   // 启动期日志（kout 接替者）
 #include "panic.h"
+#include <cerrno>
 uint64_t VM_intervals_count;
 phymem_segment *phymem_segments;
 uint64_t phymem_segments_count; 
@@ -112,8 +113,8 @@ static loc_code_t bfs_delete_old_pagetable(phyaddr_t old_root)
         // （内部同步 BCB 位图 + 账本）；该页不归属任何 BCB 时才回退纯账本。
         bool reclaimed = false;
         if (!page_frame_state_mgr::early_alloc_open()) {
-            KURD_t fk = FreePagesAllocator::free(pa, 4096);
-            if (!error_kurd(fk))
+            int fk = FreePagesAllocator::free(pa, 4096);
+            if (fk == 0)
                 reclaimed = true;
         }
         if (!reclaimed) {
@@ -152,29 +153,20 @@ static loc_code_t bfs_delete_old_pagetable(phyaddr_t old_root)
 //      栈区间只有 32KB 且 4KB 对齐，enable_VMentry 内部按 4KB 粒度分块映射，
 //      不会用 2MB/1GB 大页把 guard 页一起盖住。
 // ================================================================
-static KURD_t remap_hdstacks(const vm_interval& hd)
+static int remap_hdstacks(const vm_interval& hd)
 {
-    // 业务代码 KURD 空占位（不碰模块错误树）
-    auto placeholder_fail = []() -> KURD_t {
-        KURD_t f;
-        f.result      = result_code::FAIL;
-        f.level       = level_code::ERROR;
-        f.module_code = module_code::MEMORY;
-        return f;
-    };
-
     // 圈地 + 建页表必须整体持锁，保证"红黑树登记 + 页表修改"原子（同 direct_map 约定）
     spinlock_interrupt_about_guard guard(kspace_pagetable_modify_lock);
 
     // ---- 1. 跑马圈地：整段 VA（含全部 guard）登记为一块领地 ----
     if (!kspace_vm_table->insert(true, true, hd, "hdstack_territory"))
-        return placeholder_fail();
+        return -ENOMEM;
 
     // ---- 2. 内部精细映射：逐处理器逐栈跳过 guard ----
     //      VA/PA 偏移相同（VA 与 PA 对 stride 基址线性同构）。
     const uint64_t stride = sizeof(per_processor_hardware_stack_t);
-    auto map_stack = [&](uint64_t off, uint64_t sz) -> KURD_t {
-        if (sz == 0) return KURD_t();
+    auto map_stack = [&](uint64_t off, uint64_t sz) -> int {
+        if (sz == 0) return 0;
         vm_interval sub = {
             .vpn    = (hd.vbase() + off) >> 12,
             .ppn    = (hd.pbase() + off) >> 12,
@@ -186,14 +178,14 @@ static KURD_t remap_hdstacks(const vm_interval& hd)
 
     for (uint32_t p = 0; p < logical_processor_count; p++) {
         const uint64_t off = p * stride;
-        KURD_t k;
-        k = map_stack(off + RSP0_BASE_OFF,            RSP0_STACKSIZE);      if (error_kurd(k)) return k;
-        k = map_stack(off + IST1_BASE_OFF,            DF_STACKSIZE);        if (error_kurd(k)) return k;
-        k = map_stack(off + IST2_BASE_OFF,            MC_STACKSIZE);        if (error_kurd(k)) return k;
-        k = map_stack(off + IST3_BASE_OFF,            NMI_STACKSIZE);       if (error_kurd(k)) return k;
-        k = map_stack(off + IDLE_TASK_STACK_BASE_OFF, IDLE_TASK_STACKSIZE); if (error_kurd(k)) return k;
+        int k;
+        k = map_stack(off + RSP0_BASE_OFF,            RSP0_STACKSIZE);      if (k < 0) return k;
+        k = map_stack(off + IST1_BASE_OFF,            DF_STACKSIZE);        if (k < 0) return k;
+        k = map_stack(off + IST2_BASE_OFF,            MC_STACKSIZE);        if (k < 0) return k;
+        k = map_stack(off + IST3_BASE_OFF,            NMI_STACKSIZE);       if (k < 0) return k;
+        k = map_stack(off + IDLE_TASK_STACK_BASE_OFF, IDLE_TASK_STACKSIZE); if (k < 0) return k;
     }
-    return KURD_t();
+    return 0;
 }
 
 // ================================================================
@@ -208,20 +200,12 @@ static KURD_t remap_hdstacks(const vm_interval& hd)
 // 失败语义：fail-closed（缺资产 / 描述非法 / 映射失败均返回 KURD error）。
 // 约束：必须在 CR3 切到新 PML4、主窗口可用之后调用（本函数在 mem_init 末段调用）。
 // ================================================================
-static KURD_t load_low_half_segments()
+static int load_low_half_segments()
 {
-    auto placeholder_fail = []() -> KURD_t {
-        KURD_t f;
-        f.result      = result_code::FAIL;
-        f.level       = level_code::ERROR;
-        f.module_code = module_code::MEMORY;
-        return f;
-    };
-
     const asset_view_entry* e = asset_find(asset_names::kernel_low_segments);
     if (!e || !e->data) {
         init_printk("[mem_init] kernel_low_segments asset missing");
-        return placeholder_fail();
+        return -ENOENT;
     }
     if (e->kind != ASSET_KIND_PHYMEM_BLOB ||
         e->desc_size != sizeof(kernel_low_segments)) {
@@ -229,12 +213,12 @@ static KURD_t load_low_half_segments()
                     "(kind=%u desc=%u want=%u)",
                     (unsigned)e->kind, (unsigned)e->desc_size,
                     (unsigned)sizeof(kernel_low_segments));
-        return placeholder_fail();
+        return -EINVAL;
     }
     const auto* ls = reinterpret_cast<const kernel_low_segments*>(e->data);
     if (ls->count == 0 || ls->count > KERNEL_LOW_MAX_SEGS) {
         init_printk("[mem_init] kernel_low_segments bad count=%u", (unsigned)ls->count);
-        return placeholder_fail();
+        return -EINVAL;
     }
 
     init_printk("[mem_init] mapping non-kernel (low-half) segments: count=%u",
@@ -245,7 +229,7 @@ static KURD_t load_low_half_segments()
             init_printk("[mem_init] low seg[%u] bad desc v=0x%lx p=0x%lx npg=%lu",
                         (unsigned)i, (unsigned long)d.vaddr,
                         (unsigned long)d.paddr, (unsigned long)d.npages);
-            return placeholder_fail();
+            return -EINVAL;
         }
         pgaccess acc = {
             .is_kernel = 1,
@@ -257,20 +241,20 @@ static KURD_t load_low_half_segments()
         };
         vm_interval seg_map = {.vpn = d.vaddr >> 12, .ppn = d.paddr >> 12,
                                .npages = d.npages, .access = acc};
-        KURD_t mk = gKernelSpace->enable_low_half_vm_interval(seg_map);
-        if (error_kurd(mk)) {
-            init_printk("[mem_init] low seg[%u] map fail v=0x%lx p=0x%lx",
-                        (unsigned)i, (unsigned long)d.vaddr, (unsigned long)d.paddr);
+        int mk = gKernelSpace->enable_low_half_vm_interval(seg_map);
+        if (mk < 0) {
+            init_printk("[mem_init] low seg[%u] map fail v=0x%lx p=0x%lx rc=%d",
+                        (unsigned)i, (unsigned long)d.vaddr, (unsigned long)d.paddr, mk);
             return mk;
         }
         init_printk("[mem_init] low-half seg[%u] v=0x%lx p=0x%lx npg=%lu flags=0x%x",
                     (unsigned)i, (unsigned long)d.vaddr, (unsigned long)d.paddr,
                     (unsigned long)d.npages, (unsigned)d.flags);
     }
-    return KURD_t();
+    return 0;
 }
 
-KURD_t assets_remap(){
+int assets_remap(){
     // arg1=mem 型的统一重映射：只读视图，无 deal；非 mem 型（movable/scalar/
     // blob...）归各自消费方。
     for (uint32_t i = 0; i < asset_names::all_count(); i++) {
@@ -293,9 +277,9 @@ KURD_t assets_remap(){
 
         // hdstacks 特殊：先圈地再逐栈精细映射（guard 页不映射）
         if (strcmp_in_kernel(e->name, asset_names::hdstacks) == 0) {
-            KURD_t k = remap_hdstacks(iv);
-            if (error_kurd(k)) {
-                init_printk("[assets_remap] hdstacks fine remap fail");
+            int k = remap_hdstacks(iv);
+            if (k < 0) {
+                init_printk("[assets_remap] hdstacks fine remap fail rc=%d", k);
                 return k;
             }
             init_printk("[assets_remap] hdstacks: territory v=0x%lx p=0x%lx npg=%lu, "
@@ -310,9 +294,9 @@ KURD_t assets_remap(){
 
         // 普通 mem 型：Kspace_phyaddr_direct_map 一站式（登记 kernel_vm_desc + 建页表）
         // 区间名 = 资产名；insert 会在堆上复制一份，资产表之后卸掉也不影响。
-        KURD_t k = Kspace_phyaddr_direct_map(iv, e->name);
-        if (error_kurd(k)) {
-            init_printk("[assets_remap] direct map fail: %s", name);
+        int k = Kspace_phyaddr_direct_map(iv, e->name);
+        if (k < 0) {
+            init_printk("[assets_remap] direct map fail: %s rc=%d", name, k);
             return k;
         }
         init_printk("[assets_remap] %s: v=0x%lx p=0x%lx npg=%lu",
@@ -320,22 +304,25 @@ KURD_t assets_remap(){
                     (unsigned long)iv.npages);
     }
     init_printk("all mem_properties mapped");
-    return KURD_t();
+    return 0;
 }
 extern "C" uint32_t assigned_cr3;
-KURD_t mem_init(){ 
-    KURD_t bsp_init_kurd;
-    bsp_init_kurd=KspacePageTable::Init();
-    if(error_kurd(bsp_init_kurd)){
-        init_printk("KspaceMapMgr Init Failed");
-        return bsp_init_kurd;
+int mem_init(){
+    int rc = KspacePageTable::Init();
+    if(rc < 0){
+        init_printk("KspaceMapMgr Init Failed rc=%d", rc);
+        return rc;
     }
-    bsp_init_kurd=assets_remap();
+    rc = assets_remap();
+    if (rc < 0) {
+        init_printk("assets_remap failed rc=%d", rc);
+        return rc;
+    }
     gKernelSpace=new AddressSpace();
-    bsp_init_kurd=gKernelSpace->second_stage_init();
-    if(error_kurd(bsp_init_kurd)){
-        init_printk("identity map fail");
-        return bsp_init_kurd;
+    rc=gKernelSpace->second_stage_init();
+    if(rc < 0){
+        init_printk("identity map fail rc=%d", rc);
+        return rc;
     }
     // panic 跳出前的 CR3 不变量：bbs/panic_v2 只认这个根表 PA。
     g_kernel_space_root_pa = gKernelSpace->get_root_table_phybase();
@@ -352,22 +339,18 @@ KURD_t mem_init(){
     if (bfs_delete_old_pagetable(old_cr3) != 0) {
         init_printk("[mem_init] bfs_delete_old_pagetable fail, old_cr3=0x%lx",
                     (unsigned long)old_cr3);
-        KURD_t fail;
-        fail.result      = result_code::FAIL;
-        fail.level       = level_code::ERROR;
-        fail.module_code = module_code::MEMORY;
-        return fail;
+        return -EIO;
     }
     // 位图池 / BCB 存储 / Per-CPU 统计，以及 kpool 多堆，已在 exec_env_prepare
     // （page_frame_state_mgr::adopt 之后）完成。mem_init 只负责 KMMU 重建。
     // 加载非内核地址空间的段（ap_bootstrap 等）到物理内存并映射进新 PML4
-    bsp_init_kurd = load_low_half_segments();
-    if (error_kurd(bsp_init_kurd)) {
-        init_printk("load_low_half_segments Failed");
-        return bsp_init_kurd;
+    rc = load_low_half_segments();
+    if (rc < 0) {
+        init_printk("load_low_half_segments Failed rc=%d", rc);
+        return rc;
     }
     assigned_cr3=gKernelSpace->get_root_table_phybase();
     __sync_synchronize();
     GlobalKernelStatus=kernel_state::MM_READY;
-    return KURD_t();
+    return 0;
 }

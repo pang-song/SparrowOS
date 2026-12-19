@@ -198,14 +198,13 @@ void sched_handoff_init()
 
     const uint64_t bytes = (uint64_t)n * sizeof(each_cpu_sched_cmplx);
     const uint64_t pages = (bytes + 0xFFFull) >> 12;
-    result_t alloc_out{};
-    const phyaddr_t pbase = FreePagesAllocator::alloc(
+    phyaddr_t pbase = 0;
+    int alloc_rc = FreePagesAllocator::alloc(
         pages << 12,
         BUDDY_ALLOC_EXACT,
         page_state_t::kernel_pinned,
-        alloc_out.kernel_result);
-    if (pbase == FreePagesAllocator::INVALID_ALLOC_BASE ||
-        alloc_out.kernel_result.result >= result_code::FAIL)
+        &pbase);
+    if (alloc_rc < 0 || pbase == 0)
         init_fatal::halt(SRC_LOC());
     g_each_cpu_sched_cmplx = reinterpret_cast<each_cpu_sched_cmplx*>(PHYACC_VA(pbase));
     // 先清字节区，再逐元素真构造 —— 「清零 ≠ 构造」（宪法 §3.4.1）：
@@ -232,14 +231,13 @@ void sched_handoff_init()
     // VA 与 PA 偏移保持一致（与 hdstacks 领地同构），便于 vminfo/事后核对。
     const uint64_t pages_per_cpu = k_commit_stack_pages + 1;   // +1 guard
     const uint64_t territory_pages = (uint64_t)n * pages_per_cpu;
-    result_t stack_out{};
-    const phyaddr_t stack_pbase = FreePagesAllocator::alloc(
+    phyaddr_t stack_pbase = 0;
+    int stack_rc = FreePagesAllocator::alloc(
         territory_pages << 12,
         BUDDY_ALLOC_EXACT,
         page_state_t::kernel_pinned,
-        stack_out.kernel_result);
-    if (stack_pbase == FreePagesAllocator::INVALID_ALLOC_BASE ||
-        stack_out.kernel_result.result >= result_code::FAIL)
+        &stack_pbase);
+    if (stack_rc < 0 || stack_pbase == 0)
         init_fatal::halt(SRC_LOC());
 
     spinlock_interrupt_about_guard territory_guard(kspace_pagetable_modify_lock);
@@ -266,8 +264,8 @@ void sched_handoff_init()
             .npages = k_commit_stack_pages,
             .access = KspacePageTable::PG_RW,
         };
-        auto map_out = KspacePageTable::enable_VMentry(map);
-        if (map_out.result >= result_code::FAIL)
+        int map_rc = KspacePageTable::enable_VMentry(map);
+        if (map_rc < 0)
             init_fatal::halt(SRC_LOC());
 
         sched_commit_area* const a = &g_each_cpu_sched_cmplx[i].commit;

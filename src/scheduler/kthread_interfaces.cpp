@@ -800,9 +800,10 @@ int kthread_init(task *t, kthread_creating_package *p)
             interval_name_with_id(stack_name, sizeof(stack_name),
                                   "priv_stack_of_", t->get_tid());
         }
-        result_t out{};
-        t->priv_stack_base = stack_alloc(&out.kernel_result, DEFAULT_PRIVSTACK_PGS_COUNT, stack_name);
-        if (out.kernel_result.result >= result_code::FAIL) return -ENOMEM;
+        vaddr_t stack = 0;
+        int stack_rc = stack_alloc(&stack, DEFAULT_PRIVSTACK_PGS_COUNT, stack_name);
+        if (stack_rc < 0 || stack == 0) return -ENOMEM;
+        t->priv_stack_base = stack;
         t->priv_stack_pages = DEFAULT_PRIVSTACK_PGS_COUNT;
     }
     t->priv_ctx.core_ctx.idtctx.iret.rsp = t->priv_stack_base + (t->priv_stack_pages << 12) - 64;
@@ -872,8 +873,8 @@ int release_kthread(uint64_t tid)
         // 极端情况仍未切离（不应发生）：本轮不释放，返回可重试——绝不在其仍占栈时 vfree。
         return -EBUSY;
     }
-    auto vk = __wrapped_pgs_vfree((void*)t->priv_stack_base,t->priv_stack_pages);
-    if(vk.result >= result_code::FAIL) return -EIO;
+    int vk = __wrapped_pgs_vfree((void*)t->priv_stack_base,t->priv_stack_pages);
+    if (vk < 0) return -EIO;
     (void)task_pool::release(tid);
     return 0;
 }

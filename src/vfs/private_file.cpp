@@ -330,11 +330,10 @@ chunk* private_file_load_impl(content_host_t* h, uint64_t off,
     }
 
     /* 2) 未命中：锁外分配 1 页（order=0，user_anonymous，exact）并清零整页。 */
-    decltype(Alloc_result::result) alloc_kurd{};
-    const phyaddr_t pa = FreePagesAllocator::alloc(
-        kPageSize, BUDDY_ALLOC_EXACT, page_state_t::user_anonymous, alloc_kurd);
-    if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE ||
-        alloc_kurd.result != result_code::SUCCESS) {
+    phyaddr_t pa = 0;
+    int alloc_rc = FreePagesAllocator::alloc(
+        kPageSize, BUDDY_ALLOC_EXACT, page_state_t::user_anonymous, &pa);
+    if (alloc_rc < 0 || pa == 0) {
         *out_rc = -ENOMEM;
         return nullptr;
     }
@@ -800,11 +799,10 @@ chunk* private_file_cow_break_impl(content_host_t* h, uint64_t off,
     };
 
     /* 3) 锁外分配 order=0 user_anonymous 帧并整页清零。 */
-    decltype(Alloc_result::result) alloc_kurd{};
-    const phyaddr_t pa = FreePagesAllocator::alloc(
-        kPageSize, BUDDY_ALLOC_EXACT, page_state_t::user_anonymous, alloc_kurd);
-    if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE ||
-        alloc_kurd.result != result_code::SUCCESS) {
+    phyaddr_t pa = 0;
+    int alloc_rc = FreePagesAllocator::alloc(
+        kPageSize, BUDDY_ALLOC_EXACT, page_state_t::user_anonymous, &pa);
+    if (alloc_rc < 0 || pa == 0) {
         release_sc();
         *out_rc = -ENOMEM;
         return nullptr;

@@ -5,9 +5,8 @@
  * 包含 palloc/pfree/valloc/vfree/pread/pwrite/pmap/punmap/dmap/stackalloc。
  * 零 libc/libc++ 依赖。
  *
- * @note KURD 纪律：所有调用内存后端的命令直接返回后端的一手 KURD，
- *       不使用 INFR_LOCATIONS::KSHELL 封装伪造的 KURD。
- *       命令业务层不做分配释放记忆——内存业务层自洽管理。
+ * @note 错误语言：handler 统一 int（0 成功 / 负 errno 失败），直接透传
+ *       内存后端的一手负 errno；命令业务层不做分配释放记忆——内存业务层自洽管理。
  *
  * @note kshell_v2 适配：命令输出改走 exec_log_slice（每条命令一片），
  *       级别用 klog::level_t，不再用 kio::kout 流式拼接。
@@ -21,6 +20,7 @@
 #include "memory/kpoolmemmgr.h"
 #include "memory/AddresSpace.h"
 #include "memory/pgtable_page.h"
+#include <cerrno>
 
 // ── 辅助 ────────────────────────────────────────────────────────
 
@@ -31,148 +31,146 @@ static bool tok_eq(const token_t& t, const char* s) {
 
 // ── palloc ─────────────────────────────────────────────────────
 
-KURD_t cmd_palloc(const line_t* line, exec_log_slice& out) {
+int cmd_palloc(const line_t* line, exec_log_slice& out) {
     if (line->token_count < 2) {
         out.print(klog::level::ERROR, "[ERROR] Usage: palloc <size_bytes> [align_log2] [type]\n");
-        return KURD_t{};
+        return -EINVAL;
     }
 
     uint64_t size;
     if (!token_to_uint64(line->tokens[1], &size) || (size & 0xFFF) != 0 || size == 0) {
         out.print(klog::level::ERROR, "[ERROR] size must be >0 and page-aligned (4KB multiple)\n");
-        return KURD_t{};
+        return -EINVAL;
     }
 
     uint64_t align = 0;
     if (line->token_count >= 3) {
         if (!token_to_uint64(line->tokens[2], &align) || align < 12 || align > 30) {
             out.print(klog::level::ERROR, "[ERROR] align_log2 must be 12-30\n");
-            return KURD_t{};
+            return -EINVAL;
         }
     }
 
     buddy_alloc_params params = BUDDY_ALLOC_DEFAULT_FLAG;
     params.align_log2 = (uint8_t)align;
 
-    KURD_t kurd;
-    phyaddr_t pa = FreePagesAllocator::alloc(size, params, page_state_t::kernel_pinned, kurd);
-    if (pa == FreePagesAllocator::INVALID_ALLOC_BASE) {
-        out.print(klog::level::ERROR, "[ERROR] palloc failed (result=%u reason=%u)\n",
-                  (unsigned)kurd.result, (unsigned)kurd.reason);
-        return kurd;
+    phyaddr_t pa = 0;
+    int rc = FreePagesAllocator::alloc(size, params, page_state_t::kernel_pinned, &pa);
+    if (rc < 0 || pa == 0) {
+        out.print(klog::level::ERROR, "[ERROR] palloc failed rc=%d\n", rc);
+        return rc < 0 ? rc : -ENOMEM;
     }
 
     out.print(klog::level::INFO, "[palloc] phyaddr=0x%llx  size=%llu\n",
               (unsigned long long)pa, (unsigned long long)size);
-    return kurd;
+    return 0;
 }
 
 // ── pfree ─────────────────────────────────────────────────────
 
-KURD_t cmd_pfree(const line_t* line, exec_log_slice& out) {
+int cmd_pfree(const line_t* line, exec_log_slice& out) {
     if (line->token_count < 3) {
         out.print(klog::level::ERROR, "[ERROR] Usage: pfree <phyaddr> <size_bytes>\n");
-        return KURD_t{};
+        return -EINVAL;
     }
 
     uint64_t pa, size;
     if (!token_to_uint64(line->tokens[1], &pa) || !token_to_uint64(line->tokens[2], &size)) {
         out.print(klog::level::ERROR, "[ERROR] Invalid address or size\n");
-        return KURD_t{};
+        return -EINVAL;
     }
 
-    KURD_t kr = FreePagesAllocator::free(pa, size);
-    if (error_kurd(kr)) {
-        out.print(klog::level::ERROR, "[ERROR] pfree failed (reason=%u)\n", (unsigned)kr.reason);
-        return kr;
+    int rc = FreePagesAllocator::free(pa, size);
+    if (rc < 0) {
+        out.print(klog::level::ERROR, "[ERROR] pfree failed rc=%d\n", rc);
+        return rc;
     }
 
     out.print(klog::level::INFO, "[pfree] Freed phyaddr=0x%llx size=%llu\n",
               (unsigned long long)pa, (unsigned long long)size);
-    return kr;
+    return 0;
 }
 
 // ── valloc ─────────────────────────────────────────────────────
 
-KURD_t cmd_valloc(const line_t* line, exec_log_slice& out) {
+int cmd_valloc(const line_t* line, exec_log_slice& out) {
     if (line->token_count < 2) {
         out.print(klog::level::ERROR, "[ERROR] Usage: valloc <pages_count> [align_log2] [type]\n");
-        return KURD_t{};
+        return -EINVAL;
     }
 
     uint64_t pages;
     if (!token_to_uint64(line->tokens[1], &pages) || pages == 0 || pages > 0x100000) {
         out.print(klog::level::ERROR, "[ERROR] pages must be 1-1048576\n");
-        return KURD_t{};
+        return -EINVAL;
     }
 
     uint64_t align = 0;
     if (line->token_count >= 3) {
         if (!token_to_uint64(line->tokens[2], &align) || align > 30) {
             out.print(klog::level::ERROR, "[ERROR] invalid align_log2\n");
-            return KURD_t{};
+            return -EINVAL;
         }
     }
 
-    KURD_t kurd;
     static uint64_t s_valloc_seq = 0;
     char interval_name[64];
     interval_name_with_id(interval_name, sizeof(interval_name),
                           "kshell_valloc_", ++s_valloc_seq);
-    void* va = __wrapped_pgs_valloc(&kurd, pages, page_state_t::kernel_pinned, (uint8_t)align,
-                                    interval_name);
-    if (error_kurd(kurd) || va == nullptr) {
-        out.print(klog::level::ERROR, "[ERROR] valloc failed (result=%u reason=%u)\n",
-                  (unsigned)kurd.result, (unsigned)kurd.reason);
-        return kurd;
+    void* va = nullptr;
+    int rc = __wrapped_pgs_valloc(&va, pages, page_state_t::kernel_pinned, (uint8_t)align,
+                                  interval_name);
+    if (rc < 0 || va == nullptr) {
+        out.print(klog::level::ERROR, "[ERROR] valloc failed rc=%d\n", rc);
+        return rc < 0 ? rc : -ENOMEM;
     }
 
     out.print(klog::level::INFO, "[valloc] vaddr=0x%llx  pages=%llu\n",
               (unsigned long long)(uint64_t)va, (unsigned long long)pages);
-    return kurd;
+    return 0;
 }
 
 // ── vfree ─────────────────────────────────────────────────────
 
-KURD_t cmd_vfree(const line_t* line, exec_log_slice& out) {
+int cmd_vfree(const line_t* line, exec_log_slice& out) {
     if (line->token_count < 3) {
         out.print(klog::level::ERROR, "[ERROR] Usage: vfree <vaddr> <pages_count>\n");
-        return KURD_t{};
+        return -EINVAL;
     }
 
     uint64_t va, pages;
     if (!token_to_uint64(line->tokens[1], &va) || !token_to_uint64(line->tokens[2], &pages)) {
         out.print(klog::level::ERROR, "[ERROR] Invalid address or page count\n");
-        return KURD_t{};
+        return -EINVAL;
     }
 
-    KURD_t kr = __wrapped_pgs_vfree((void*)va, pages);
-    if (error_kurd(kr)) {
-        out.print(klog::level::ERROR, "[ERROR] vfree failed (reason=%u)\n", (unsigned)kr.reason);
-        return kr;
+    int rc = __wrapped_pgs_vfree((void*)va, pages);
+    if (rc < 0) {
+        out.print(klog::level::ERROR, "[ERROR] vfree failed rc=%d\n", rc);
+        return rc;
     }
 
     out.print(klog::level::INFO, "[vfree] Freed vaddr=0x%llx pages=%llu\n",
               (unsigned long long)va, (unsigned long long)pages);
-    return kr;
+    return 0;
 }
 
 // ── pread ─────────────────────────────────────────────────────
 
-KURD_t cmd_pread(const line_t* line, exec_log_slice& out) {
+int cmd_pread(const line_t* line, exec_log_slice& out) {
     if (line->token_count < 3) {
         out.print(klog::level::ERROR, "[ERROR] Usage: pread <phyaddr> <size_bytes> [hex/dec/ascii]\n");
-        return KURD_t{};
+        return -EINVAL;
     }
 
     uint64_t pa, size;
     if (!token_to_uint64(line->tokens[1], &pa) || !token_to_uint64(line->tokens[2], &size)) {
         out.print(klog::level::ERROR, "[ERROR] Invalid address or size\n");
-        return KURD_t{};
+        return -EINVAL;
     }
     if (size != 1 && size != 2 && size != 4 && size != 8) {
         out.print(klog::level::ERROR, "[ERROR] size must be 1/2/4/8 bytes\n");
-        return KURD_t{};
+        return -EINVAL;
     }
 
     numer_system_select fmt = HEX;
@@ -186,15 +184,15 @@ KURD_t cmd_pread(const line_t* line, exec_log_slice& out) {
         .npages = 2,
         .access = rd_acc
     };
-    KURD_t map_kurd;
     static uint64_t s_pread_seq = 0;
     char interval_name[64];
     interval_name_with_id(interval_name, sizeof(interval_name),
                           "kshell_pread_", ++s_pread_seq);
-    vaddr_t mapped = Kspace_pinterval_alloc_and_map(iv, &map_kurd, interval_name);
-    if (mapped == 0 || error_kurd(map_kurd)) {
-        out.print(klog::level::ERROR, "[ERROR] Failed to map physical address\n");
-        return map_kurd;
+    vaddr_t mapped = 0;
+    int map_rc = Kspace_pinterval_alloc_and_map(iv, &mapped, interval_name);
+    if (map_rc < 0 || mapped == 0) {
+        out.print(klog::level::ERROR, "[ERROR] Failed to map physical address rc=%d\n", map_rc);
+        return map_rc < 0 ? map_rc : -ENOMEM;
     }
 
     uint64_t offset = pa & 0xFFF;
@@ -210,7 +208,7 @@ KURD_t cmd_pread(const line_t* line, exec_log_slice& out) {
         .npages = 2,
         .access = rd_acc
     };
-    KURD_t unmap_kurd = Kspace_phyaddr_direct_unmap(unmap_iv);
+    int unmap_rc = Kspace_phyaddr_direct_unmap(unmap_iv);
 
     if (fmt == HEX) {
         out.print(klog::level::INFO, "[pread] phyaddr=0x%llx (size=%llu): 0x%llx\n",
@@ -229,22 +227,22 @@ KURD_t cmd_pread(const line_t* line, exec_log_slice& out) {
                   (unsigned long long)pa, (unsigned long long)size, txt);
     }
 
-    if (error_kurd(unmap_kurd)) return unmap_kurd;
-    return map_kurd;
+    if (unmap_rc < 0) return unmap_rc;
+    return 0;
 }
 
 // ── pwrite ────────────────────────────────────────────────────
 
-KURD_t cmd_pwrite(const line_t* line, exec_log_slice& out) {
+int cmd_pwrite(const line_t* line, exec_log_slice& out) {
     if (line->token_count < 3) {
         out.print(klog::level::ERROR, "[ERROR] Usage: pwrite <phyaddr> <value> [size]\n");
-        return KURD_t{};
+        return -EINVAL;
     }
 
     uint64_t pa, value;
     if (!token_to_uint64(line->tokens[1], &pa) || !token_to_uint64(line->tokens[2], &value)) {
         out.print(klog::level::ERROR, "[ERROR] Invalid address or value\n");
-        return KURD_t{};
+        return -EINVAL;
     }
 
     uint64_t size = 4;
@@ -253,7 +251,7 @@ KURD_t cmd_pwrite(const line_t* line, exec_log_slice& out) {
         if (token_to_uint64(line->tokens[3], &sz)) {
             if (sz != 1 && sz != 2 && sz != 4 && sz != 8) {
                 out.print(klog::level::ERROR, "[ERROR] size must be 1/2/4/8\n");
-                return KURD_t{};
+                return -EINVAL;
             }
             size = sz;
         }
@@ -266,15 +264,15 @@ KURD_t cmd_pwrite(const line_t* line, exec_log_slice& out) {
         .npages = 2,
         .access = rw_acc
     };
-    KURD_t mk;
     static uint64_t s_pwrite_seq = 0;
     char interval_name[64];
     interval_name_with_id(interval_name, sizeof(interval_name),
                           "kshell_pwrite_", ++s_pwrite_seq);
-    vaddr_t mapped = Kspace_pinterval_alloc_and_map(iv, &mk, interval_name);
-    if (mapped == 0 || error_kurd(mk)) {
-        out.print(klog::level::ERROR, "[ERROR] Failed to map physical address\n");
-        return mk;
+    vaddr_t mapped = 0;
+    int map_rc = Kspace_pinterval_alloc_and_map(iv, &mapped, interval_name);
+    if (map_rc < 0 || mapped == 0) {
+        out.print(klog::level::ERROR, "[ERROR] Failed to map physical address rc=%d\n", map_rc);
+        return map_rc < 0 ? map_rc : -ENOMEM;
     }
 
     uint64_t offset = pa & 0xFFF;
@@ -289,28 +287,28 @@ KURD_t cmd_pwrite(const line_t* line, exec_log_slice& out) {
         .npages = 2,
         .access = rw_acc
     };
-    KURD_t umk = Kspace_phyaddr_direct_unmap(um);
+    int unmap_rc = Kspace_phyaddr_direct_unmap(um);
 
     out.print(klog::level::INFO, "[pwrite] Wrote 0x%llx to phyaddr=0x%llx (size=%llu)\n",
               (unsigned long long)value, (unsigned long long)pa, (unsigned long long)size);
 
-    if (error_kurd(umk)) return umk;
-    return mk;
+    if (unmap_rc < 0) return unmap_rc;
+    return 0;
 }
 
 // ── pmap ──────────────────────────────────────────────────────
 
-KURD_t cmd_pmap(const line_t* line, exec_log_slice& out) {
+int cmd_pmap(const line_t* line, exec_log_slice& out) {
     if (line->token_count < 4) {   // cmd + phyaddr + vaddr + size（之前误写 <3 → 会越界读 tokens[3]）
         out.print(klog::level::ERROR, "[ERROR] Usage: pmap <phyaddr> <vaddr|0> <size_bytes> [access]\n");
-        return KURD_t{};
+        return -EINVAL;
     }
 
     uint64_t pa, va, size;
     if (!token_to_uint64(line->tokens[1], &pa) || !token_to_uint64(line->tokens[2], &va) ||
         !token_to_uint64(line->tokens[3], &size)) {
         out.print(klog::level::ERROR, "[ERROR] Invalid parameters\n");
-        return KURD_t{};
+        return -EINVAL;
     }
 
     pgaccess access = KspacePageTable::PG_RW;
@@ -337,29 +335,29 @@ KURD_t cmd_pmap(const line_t* line, exec_log_slice& out) {
     char interval_name[64];
     interval_name_with_id(interval_name, sizeof(interval_name),
                           "kshell_pmap_", ++s_pmap_seq);
-    KURD_t mk = Kspace_phyaddr_direct_map(iv, interval_name);
-    if (error_kurd(mk)) {
-        out.print(klog::level::ERROR, "[ERROR] pmap failed\n");
-        return mk;
+    int rc = Kspace_phyaddr_direct_map(iv, interval_name);
+    if (rc < 0) {
+        out.print(klog::level::ERROR, "[ERROR] pmap failed rc=%d\n", rc);
+        return rc;
     }
 
     out.print(klog::level::INFO, "[pmap] phyaddr=0x%llx → vaddr=0x%llx size=%llu\n",
               (unsigned long long)pa, (unsigned long long)va, (unsigned long long)size);
-    return mk;
+    return 0;
 }
 
 // ── punmap ────────────────────────────────────────────────────
 
-KURD_t cmd_punmap(const line_t* line, exec_log_slice& out) {
+int cmd_punmap(const line_t* line, exec_log_slice& out) {
     if (line->token_count < 3) {
         out.print(klog::level::ERROR, "[ERROR] Usage: punmap <vaddr> <size_bytes>\n");
-        return KURD_t{};
+        return -EINVAL;
     }
 
     uint64_t va, size;
     if (!token_to_uint64(line->tokens[1], &va) || !token_to_uint64(line->tokens[2], &size)) {
         out.print(klog::level::ERROR, "[ERROR] Invalid parameters\n");
-        return KURD_t{};
+        return -EINVAL;
     }
 
     pgaccess rd_acc = {1,0,1,0,1,WB};
@@ -369,29 +367,29 @@ KURD_t cmd_punmap(const line_t* line, exec_log_slice& out) {
         .npages = size >> 12,
         .access = rd_acc
     };
-    KURD_t kr = Kspace_phyaddr_direct_unmap(iv);
-    if (error_kurd(kr)) {
-        out.print(klog::level::ERROR, "[ERROR] punmap failed (reason=%u)\n", (unsigned)kr.reason);
-        return kr;
+    int rc = Kspace_phyaddr_direct_unmap(iv);
+    if (rc < 0) {
+        out.print(klog::level::ERROR, "[ERROR] punmap failed rc=%d\n", rc);
+        return rc;
     }
 
     out.print(klog::level::WARNING, "[punmap] Unmapped vaddr=0x%llx size=%llu [WARNING] Accessing this address will page fault\n",
               (unsigned long long)va, (unsigned long long)size);
-    return kr;
+    return 0;
 }
 
 // ── dmap ──────────────────────────────────────────────────────
 
-KURD_t cmd_dmap(const line_t* line, exec_log_slice& out) {
+int cmd_dmap(const line_t* line, exec_log_slice& out) {
     if (line->token_count < 3) {
         out.print(klog::level::ERROR, "[ERROR] Usage: dmap <phyaddr> <size_bytes>\n");
-        return KURD_t{};
+        return -EINVAL;
     }
 
     uint64_t pa, size;
     if (!token_to_uint64(line->tokens[1], &pa) || !token_to_uint64(line->tokens[2], &size)) {
         out.print(klog::level::ERROR, "[ERROR] Invalid parameters\n");
-        return KURD_t{};
+        return -EINVAL;
     }
 
     pgaccess rw_acc = {1,1,1,0,1,WB};
@@ -401,34 +399,34 @@ KURD_t cmd_dmap(const line_t* line, exec_log_slice& out) {
         .npages = size >> 12,
         .access = rw_acc
     };
-    KURD_t mk;
     static uint64_t s_dmap_seq = 0;
     char interval_name[64];
     interval_name_with_id(interval_name, sizeof(interval_name),
                           "kshell_dmap_", ++s_dmap_seq);
-    vaddr_t mapped = Kspace_pinterval_alloc_and_map(iv, &mk, interval_name);
-    if (mapped == 0 || error_kurd(mk)) {
-        out.print(klog::level::ERROR, "[ERROR] dmap failed\n");
-        return mk;
+    vaddr_t mapped = 0;
+    int rc = Kspace_pinterval_alloc_and_map(iv, &mapped, interval_name);
+    if (rc < 0 || mapped == 0) {
+        out.print(klog::level::ERROR, "[ERROR] dmap failed rc=%d\n", rc);
+        return rc < 0 ? rc : -ENOMEM;
     }
 
     out.print(klog::level::INFO, "[dmap] phyaddr=0x%llx → vaddr=0x%llx size=%llu\n",
               (unsigned long long)pa, (unsigned long long)mapped, (unsigned long long)size);
-    return mk;
+    return 0;
 }
 
 // ── stackalloc ────────────────────────────────────────────────
 
-KURD_t cmd_stackalloc(const line_t* line, exec_log_slice& out) {
+int cmd_stackalloc(const line_t* line, exec_log_slice& out) {
     if (line->token_count < 2) {
         out.print(klog::level::ERROR, "[ERROR] Usage: stackalloc <pages_count>\n");
-        return KURD_t{};
+        return -EINVAL;
     }
 
     uint64_t pages;
     if (!token_to_uint64(line->tokens[1], &pages) || pages == 0 || pages > 256) {
         out.print(klog::level::ERROR, "[ERROR] pages must be 1-256\n");
-        return KURD_t{};
+        return -EINVAL;
     }
 
     // 布局（低→高）：
@@ -436,16 +434,15 @@ KURD_t cmd_stackalloc(const line_t* line, exec_log_slice& out) {
     //   [bottom, top)          可用栈页；top = bottom + pages*4096
     //   top - 64               新线程初始 rsp（kthread_init 同式）
     // stack_alloc 返回 bottom（低地址），不是栈顶——此处曾把方向写反。
-    KURD_t kurd;
     static uint64_t s_stackalloc_seq = 0;
     char interval_name[64];
     interval_name_with_id(interval_name, sizeof(interval_name),
                           "kshell_stackalloc_", ++s_stackalloc_seq);
-    vaddr_t stack_bottom = stack_alloc(&kurd, pages, interval_name);
-    if (error_kurd(kurd) || stack_bottom == 0) {
-        out.print(klog::level::ERROR, "[ERROR] stack_alloc failed (result=%u reason=%u)\n",
-                  (unsigned)kurd.result, (unsigned)kurd.reason);
-        return kurd;
+    vaddr_t stack_bottom = 0;
+    int rc = stack_alloc(&stack_bottom, pages, interval_name);
+    if (rc < 0 || stack_bottom == 0) {
+        out.print(klog::level::ERROR, "[ERROR] stack_alloc failed rc=%d\n", rc);
+        return rc < 0 ? rc : -ENOMEM;
     }
 
     vaddr_t stack_top = stack_bottom + (pages * 4096);
@@ -454,25 +451,25 @@ KURD_t cmd_stackalloc(const line_t* line, exec_log_slice& out) {
     out.print(klog::level::INFO, "[stackalloc] top=0x%llx  bottom=0x%llx  guard_page=0x%llx\n",
               (unsigned long long)stack_top, (unsigned long long)stack_bottom,
               (unsigned long long)guard_page);
-    return kurd;
+    return 0;
 }
 
 // ── kvread ─────────────────────────────────────────────────────
 
-KURD_t cmd_kvread(const line_t* line, exec_log_slice& out) {
+int cmd_kvread(const line_t* line, exec_log_slice& out) {
     if (line->token_count < 3) {
         out.print(klog::level::ERROR, "[ERROR] Usage: kvread <vaddr> <size> [hex/dec/ascii]\n");
-        return KURD_t{};
+        return -EINVAL;
     }
 
     uint64_t va, size;
     if (!token_to_uint64(line->tokens[1], &va) || !token_to_uint64(line->tokens[2], &size)) {
         out.print(klog::level::ERROR, "[ERROR] Invalid address or size\n");
-        return KURD_t{};
+        return -EINVAL;
     }
     if (size != 1 && size != 2 && size != 4 && size != 8) {
         out.print(klog::level::ERROR, "[ERROR] size must be 1/2/4/8 bytes\n");
-        return KURD_t{};
+        return -EINVAL;
     }
 
     enum { HEX, DEC, ASCII } fmt = HEX;
@@ -501,21 +498,21 @@ KURD_t cmd_kvread(const line_t* line, exec_log_slice& out) {
         out.print(klog::level::INFO, "[kvread] vaddr=0x%llx (size=%llu): %s\n",
                   (unsigned long long)va, (unsigned long long)size, txt);
     }
-    return KURD_t{};
+    return 0;
 }
 
 // ── kvwrite ────────────────────────────────────────────────────
 
-KURD_t cmd_kvwrite(const line_t* line, exec_log_slice& out) {
+int cmd_kvwrite(const line_t* line, exec_log_slice& out) {
     if (line->token_count < 3) {
         out.print(klog::level::ERROR, "[ERROR] Usage: kvwrite <vaddr> <value> [size]\n");
-        return KURD_t{};
+        return -EINVAL;
     }
 
     uint64_t va, value;
     if (!token_to_uint64(line->tokens[1], &va) || !token_to_uint64(line->tokens[2], &value)) {
         out.print(klog::level::ERROR, "[ERROR] Invalid address or value\n");
-        return KURD_t{};
+        return -EINVAL;
     }
 
     uint64_t size = 4;
@@ -524,7 +521,7 @@ KURD_t cmd_kvwrite(const line_t* line, exec_log_slice& out) {
         if (token_to_uint64(line->tokens[3], &sz)) {
             if (sz != 1 && sz != 2 && sz != 4 && sz != 8) {
                 out.print(klog::level::ERROR, "[ERROR] size must be 1/2/4/8\n");
-                return KURD_t{};
+                return -EINVAL;
             }
             size = sz;
         }
@@ -535,12 +532,12 @@ KURD_t cmd_kvwrite(const line_t* line, exec_log_slice& out) {
 
     out.print(klog::level::INFO, "[kvwrite] Wrote 0x%llx to vaddr=0x%llx (size=%llu)\n",
               (unsigned long long)value, (unsigned long long)va, (unsigned long long)size);
-    return KURD_t{};
+    return 0;
 }
 
 // ── phymem ─────────────────────────────────────────────────────
 
-KURD_t cmd_phymem(const line_t* line, exec_log_slice& out) {
+int cmd_phymem(const line_t* line, exec_log_slice& out) {
     (void)line;
 
     out.print(klog::level::INFO, "=== Physical Memory Segments (%llu) ===\n",
@@ -573,7 +570,7 @@ KURD_t cmd_phymem(const line_t* line, exec_log_slice& out) {
                   (unsigned long long)i, (unsigned long long)s.start,
                   (unsigned long long)s.size, type_str);
     }
-    return KURD_t{};
+    return 0;
 }
 
 // ── vminfo ─────────────────────────────────────────────────────
@@ -582,11 +579,11 @@ KURD_t cmd_phymem(const line_t* line, exec_log_slice& out) {
 // insert/remove 同一棵树——不能在扛锁/关中断下边遍历边 out.print（切片每条记录都
 // operator new，持 IF=0 进堆 = 找死）。故每轮在 snapshot_after 的小临界区内把一批
 // kernel_vm_desc 拷到栈上副本，出临界区后再灌进输出切片（复制到副本 → 入链表）。
-KURD_t cmd_vminfo(const line_t* line, exec_log_slice& out) {
+int cmd_vminfo(const line_t* line, exec_log_slice& out) {
     (void)line;
     if (kspace_vm_table == nullptr) {
         out.print(klog::level::ERROR, "[vminfo] kspace_vm_table not ready\n");
-        return KURD_t{};
+        return -EINVAL;
     }
 
     constexpr uint32_t BATCH = 32;               // 每轮临界区拷多少条（短小临界区）
@@ -631,7 +628,7 @@ KURD_t cmd_vminfo(const line_t* line, exec_log_slice& out) {
 
     out.print(klog::level::INFO, "--- total %llu intervals ---\n",
               (unsigned long long)total);
-    return KURD_t{};
+    return 0;
 }
 
 // ── meminfo ───────────────────────────────────────────────────
@@ -707,7 +704,7 @@ void print_pct(uint64_t used, uint64_t total, exec_log_slice& out)
               (unsigned long long)(pct_x100 % 100));
 }
 
-KURD_t cmd_meminfo(const line_t* line, exec_log_slice& out)
+int cmd_meminfo(const line_t* line, exec_log_slice& out)
 {
     bool verbose = false;
     for (size_t i = 1; i < line->token_count; ++i) {
@@ -715,7 +712,7 @@ KURD_t cmd_meminfo(const line_t* line, exec_log_slice& out)
         else {
             out.print(klog::level::ERROR,
                       "[ERROR] Usage: meminfo [-v]\n");
-            return KURD_t{};
+            return -EINVAL;
         }
     }
 
@@ -793,22 +790,22 @@ KURD_t cmd_meminfo(const line_t* line, exec_log_slice& out)
               (unsigned long long)s.pgtable_pages,
               (unsigned long long)(s.pgtable_pages * 4096ull));
 
-    return KURD_t{};
+    return 0;
 }
 
 // ── tlbstat ──────────────────────────────────────────────────
 // 用户态 AddressSpace 定向 TLB shootdown 只读观测（tlbstat [reset]）。
 // 稳定 key=value 行，供脚本解析 delta；reset 清零全局 last_* 与每核计数。
-KURD_t cmd_tlbstat(const line_t* line, exec_log_slice& out) {
-    if (line == nullptr) return KURD_t{};
+int cmd_tlbstat(const line_t* line, exec_log_slice& out) {
+    if (line == nullptr) return 0;
     if (line->token_count >= 2) {
         if (line->token_count == 2 && tok_eq(line->tokens[1], "reset")) {
             utlb_stats_reset();
             out.print(klog::level::NOTICE, "tlbstat: counters cleared\n");
-            return KURD_t{};
+            return 0;
         }
         out.print(klog::level::ERROR, "tlbstat: usage: tlbstat [reset]\n");
-        return KURD_t{};
+        return -EINVAL;
     }
 
     utlb_stats_snapshot_t s{};
@@ -832,7 +829,7 @@ KURD_t cmd_tlbstat(const line_t* line, exec_log_slice& out) {
                   (unsigned long long)s.ipi_handled[p],
                   (unsigned long long)s.ipi_miss[p]);
     }
-    return KURD_t{};
+    return 0;
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -840,39 +837,58 @@ KURD_t cmd_tlbstat(const line_t* line, exec_log_slice& out) {
 //     搬来此处；风险等级/确认取自原表，保持不变。）
 // ════════════════════════════════════════════════════════════════
 
+namespace {
+KSH_V2_INT_HANDLER(cmd_palloc_legacy, cmd_palloc)
+KSH_V2_INT_HANDLER(cmd_pfree_legacy, cmd_pfree)
+KSH_V2_INT_HANDLER(cmd_valloc_legacy, cmd_valloc)
+KSH_V2_INT_HANDLER(cmd_vfree_legacy, cmd_vfree)
+KSH_V2_INT_HANDLER(cmd_pread_legacy, cmd_pread)
+KSH_V2_INT_HANDLER(cmd_pwrite_legacy, cmd_pwrite)
+KSH_V2_INT_HANDLER(cmd_pmap_legacy, cmd_pmap)
+KSH_V2_INT_HANDLER(cmd_punmap_legacy, cmd_punmap)
+KSH_V2_INT_HANDLER(cmd_dmap_legacy, cmd_dmap)
+KSH_V2_INT_HANDLER(cmd_stackalloc_legacy, cmd_stackalloc)
+KSH_V2_INT_HANDLER(cmd_kvread_legacy, cmd_kvread)
+KSH_V2_INT_HANDLER(cmd_kvwrite_legacy, cmd_kvwrite)
+KSH_V2_INT_HANDLER(cmd_phymem_legacy, cmd_phymem)
+KSH_V2_INT_HANDLER(cmd_vminfo_legacy, cmd_vminfo)
+KSH_V2_INT_HANDLER(cmd_meminfo_legacy, cmd_meminfo)
+KSH_V2_INT_HANDLER(cmd_tlbstat_legacy, cmd_tlbstat)
+}
+
 static const kshell_v2_cmd_t g_mem_v2_command_table[] = {
     {"palloc",     "Allocate physical pages [size align_log2]",
-        cmd_palloc,      command_risk_level_t::SAFE, false},
+        cmd_palloc_legacy,      command_risk_level_t::SAFE, false},
     {"pfree",      "Free physical pages <phyaddr> <size>",
-        cmd_pfree,       command_risk_level_t::SAFE, false},
+        cmd_pfree_legacy,       command_risk_level_t::SAFE, false},
     {"valloc",     "Allocate virtual pages [count align_log2]",
-        cmd_valloc,      command_risk_level_t::SAFE, false},
+        cmd_valloc_legacy,      command_risk_level_t::SAFE, false},
     {"vfree",      "Free virtual pages <vaddr> <count>",
-        cmd_vfree,       command_risk_level_t::SAFE, false},
+        cmd_vfree_legacy,       command_risk_level_t::SAFE, false},
     {"pread",      "Read physical memory <phyaddr> <size> [hex/dec/ascii]",
-        cmd_pread,       command_risk_level_t::SAFE, false},
+        cmd_pread_legacy,       command_risk_level_t::SAFE, false},
     {"pwrite",     "Write physical memory <phyaddr> <value> [size]",
-        cmd_pwrite,      command_risk_level_t::SAFE, false},
+        cmd_pwrite_legacy,      command_risk_level_t::SAFE, false},
     {"pmap",       "Map physical→virtual <phyaddr> <vaddr|0> <size> [access]",
-        cmd_pmap,        command_risk_level_t::SAFE, false},
+        cmd_pmap_legacy,        command_risk_level_t::SAFE, false},
     {"punmap",     "Unmap virtual mapping <vaddr> <size>",
-        cmd_punmap,      command_risk_level_t::SAFE, false},
+        cmd_punmap_legacy,      command_risk_level_t::SAFE, false},
     {"dmap",       "Direct physical map <phyaddr> <size>",
-        cmd_dmap,        command_risk_level_t::SAFE, false},
+        cmd_dmap_legacy,        command_risk_level_t::SAFE, false},
     {"stackalloc", "Allocate kernel stack <pages_count>",
-        cmd_stackalloc,  command_risk_level_t::SAFE, false},
+        cmd_stackalloc_legacy,  command_risk_level_t::SAFE, false},
     {"kvread",      "Read kernel virtual memory <vaddr> <size> [fmt]",
-        cmd_kvread,      command_risk_level_t::DANGEROUS, true},
+        cmd_kvread_legacy,      command_risk_level_t::DANGEROUS, true},
     {"kvwrite",     "Write kernel virtual memory <vaddr> <value> [size]",
-        cmd_kvwrite,     command_risk_level_t::DANGEROUS, true},
+        cmd_kvwrite_legacy,     command_risk_level_t::DANGEROUS, true},
     {"phymem",      "Print physical memory segment table",
-        cmd_phymem,      command_risk_level_t::SAFE, false},
+        cmd_phymem_legacy,      command_risk_level_t::SAFE, false},
     {"vminfo",      "Print VM interval mapping table",
-        cmd_vminfo,      command_risk_level_t::SAFE, false},
+        cmd_vminfo_legacy,      command_risk_level_t::SAFE, false},
     {"meminfo",     "Memory resource snapshot: FPA / heap / MMU [-v for detail]",
-        cmd_meminfo,     command_risk_level_t::SAFE, false},
+        cmd_meminfo_legacy,     command_risk_level_t::SAFE, false},
     {"tlbstat",    "User AS targeted TLB shootdown stats: tlbstat [reset]",
-        cmd_tlbstat,     command_risk_level_t::SAFE, false},
+        cmd_tlbstat_legacy,     command_risk_level_t::SAFE, false},
 };
 
 static constexpr size_t MEM_V2_CMD_COUNT =

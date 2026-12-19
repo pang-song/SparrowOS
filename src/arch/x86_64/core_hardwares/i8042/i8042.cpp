@@ -588,11 +588,11 @@ static KURD_t i8042_bringup_once(){
     // 2) 事件环：FPA 分配一页（物理基址由分配器直接给出，省去对 .bss 符号做 v→p 反查）
     //   · 内核可写视图：内核直映射窗口（PHYACC_VA）
     //   · 订阅者只读别名：Kspace_pinterval_alloc_and_map（PG_R）重映射同一物理页
-    KURD_t ring_alloc_kurd;
-    phyaddr_t ring_pbase = FreePagesAllocator::alloc(
+    phyaddr_t ring_pbase = 0;
+    int ring_alloc_rc = FreePagesAllocator::alloc(
         i8042_ring_bytes, BUDDY_ALLOC_DEFAULT_FLAG,
-        page_state_t::kernel_pinned, ring_alloc_kurd);
-    if(ring_pbase == FreePagesAllocator::INVALID_ALLOC_BASE || error_kurd(ring_alloc_kurd)){
+        page_state_t::kernel_pinned, &ring_pbase);
+    if(ring_alloc_rc < 0 || ring_pbase == 0){
         return i8042_fail();
     }
     i8042_event_ring = (ps_2_keyboard_event*)PHYACC_VA(ring_pbase);
@@ -607,10 +607,10 @@ static KURD_t i8042_bringup_once(){
         .npages = i8042_ring_bytes >> 12,
         .access = KspacePageTable::PG_R
     };
-    KURD_t ro_map_kurd;
-    vaddr_t ro_vbase = Kspace_pinterval_alloc_and_map(ro_view_interval, &ro_map_kurd, "i8042_ro_view");
+    vaddr_t ro_vbase = 0;
+    int ro_map_rc = Kspace_pinterval_alloc_and_map(ro_view_interval, &ro_vbase, "i8042_ro_view");
     i8042_event_ring_readonly_view =
-        (ro_vbase != 0 && success_all_kurd(ro_map_kurd))
+        (ro_vbase != 0 && ro_map_rc == 0)
             ? (const ps_2_keyboard_event*)ro_vbase
             : i8042_event_ring;
 

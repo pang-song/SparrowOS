@@ -78,12 +78,18 @@ KURD_t build_PRP_root(phyaddr_t pbase, uint32_t page_count,
     uint32_t remaining   = page_count - 1;            // pages after PRP1
     uint32_t list_pages  = (remaining + data_per_page - 1u) / data_per_page;
 
-    phyaddr_t list_pa = FreePagesAllocator::alloc(
+    phyaddr_t list_pa = 0;
+    int alloc_rc = FreePagesAllocator::alloc(
         list_pages * mps,
         {},
         page_state_t::kernel_pinned,
-        kurd);
-    if (error_kurd(kurd) || list_pa == FreePagesAllocator::INVALID_ALLOC_BASE) {
+        &list_pa);
+    if (alloc_rc < 0 || list_pa == 0) {
+        kurd = KURD_t(result_code::FAIL,
+                      static_cast<uint16_t>(alloc_rc < 0 ? -alloc_rc : ENOMEM),
+                      module_code::DEVICE, DEVICES_locs::NVMe,
+                      DEVICES_locs::NVMe_events::PRP_template,
+                      level_code::ERROR, err_domain::CORE_MODULE);
         return kurd;
     }
 
@@ -169,11 +175,11 @@ KURD_t NVMe_Controller::prp_template_build(PRP_template* tpl, uint32_t max_bytes
     tpl->capacity_entries = 2 + list_pages * data_per_page;
 
     if (list_pages > 0) {
-        KURD_t kurd;
         uint64_t alloc_bytes = (uint64_t)list_pages * mps;
-        phyaddr_t pa = FreePagesAllocator::alloc(
-            alloc_bytes, {}, page_state_t::kernel_pinned, kurd);
-        if (error_kurd(kurd) || pa == FreePagesAllocator::INVALID_ALLOC_BASE) {
+        phyaddr_t pa = 0;
+        int alloc_rc = FreePagesAllocator::alloc(
+            alloc_bytes, {}, page_state_t::kernel_pinned, &pa);
+        if (alloc_rc < 0 || pa == 0) {
             return prp_template_param_error(
                 DEVICES_locs::NVMe_events::PRP_template_results::fail_reasons::alloc_fail);
         }

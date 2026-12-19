@@ -656,9 +656,9 @@ int64_t do_mprotect(process* p, x64_standard_context_v2* frame)
     /* ── PTE 刷新：放掉 vm 锁之后逐段调 AddressSpace（AS 叶锁，不嵌套）── */
     for (uint32_t i = 0; i < nout; ++i) {
         if (protect_blocked[i] || seg_unmap_failed[i]) continue;
-        auto pk = p->as->protect_low_half_range(out[i].vpn, out[i].npages,
-                                                out[i].prot);
-        if (pk.result >= result_code::FAIL) {
+        int pk = p->as->protect_low_half_range(out[i].vpn, out[i].npages,
+                                               out[i].prot);
+        if (pk < 0) {
             /* 元数据已是新 prot；这里只影响「已驻留页的即时权限」，未驻留页
              * 将来 #PF 会用新 prot。大页命中的话这里会失败，0.0.2 的懒分配
              * 全是 4K 页，正常不会走到。 */
@@ -2711,13 +2711,12 @@ int64_t do_thread_spawn(task* cur, process* p, x64_standard_context_v2* frame)
         return -ENOMEM;
     }
 
-    /* 旧页帧分配器仍返回历史结果结构；本轮只消费失败判定，内存 wave 再迁。 */
-    using legacy_alloc_result_t = decltype(__wrapped_pgs_vfree(nullptr, 0));
-    legacy_alloc_result_t sk{};
-    vaddr_t stack = stack_alloc(&sk, DEFAULT_PRIVSTACK_PGS_COUNT,
-                                "uthread_priv_stack");
-    if (stack == 0 || sk.result >= result_code::FAIL) {
-        pr_err("[usys] thread_spawn: priv stack alloc failed -> ENOMEM\n");
+    vaddr_t stack = 0;
+    int stack_rc = stack_alloc(&stack, DEFAULT_PRIVSTACK_PGS_COUNT,
+                               "uthread_priv_stack");
+    if (stack_rc < 0 || stack == 0) {
+        pr_err("[usys] thread_spawn: priv stack alloc failed rc=%d -> ENOMEM\n",
+               stack_rc);
         delete u;
         return -ENOMEM;
     }

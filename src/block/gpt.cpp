@@ -93,10 +93,9 @@ bool parse(block_device& dev, table& out, status& st)
     if (lbs > kScratchBytes) return fail(status::bad_param, "logical block > scratch");
     if (dev_lbas < 3) return fail(status::bad_param, "disk too small for GPT");
 
-    KURD_t kurd{};
-    phyaddr_t pa = FreePagesAllocator::alloc(kScratchBytes, BUDDY_ALLOC_DEFAULT_FLAG,
-                                             page_state_t::kernel_pinned, kurd);
-    if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE) {
+    phyaddr_t pa = 0;
+    int alloc_rc = FreePagesAllocator::alloc(kScratchBytes, BUDDY_ALLOC_DEFAULT_FLAG, page_state_t::kernel_pinned, &pa);
+    if (pa == 0 || alloc_rc < 0) {
         return fail(status::no_resource, "scratch page alloc failed");
     }
     struct scratch_guard {

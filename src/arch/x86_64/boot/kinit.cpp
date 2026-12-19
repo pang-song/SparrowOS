@@ -261,13 +261,12 @@ extern "C" void kernel_start()
     // AP 起来后所有核都会写它（断言 / 中断），故必须早于 ap_init_one_by_one。
     {
         constexpr uint64_t IRQ_LOG_RING_BYTES = 4ull << 20;   // 4 MiB
-        KURD_t ring_kurd = KURD_t();
-        phyaddr_t ring_pbase = FreePagesAllocator::alloc(
+        phyaddr_t ring_pbase = 0;
+        int ring_rc = FreePagesAllocator::alloc(
             IRQ_LOG_RING_BYTES, BUDDY_ALLOC_DEFAULT_FLAG,
-            page_state_t::kernel_pinned, ring_kurd);
-        if (ring_pbase == FreePagesAllocator::INVALID_ALLOC_BASE || error_kurd(ring_kurd)) {
-            init_printk("[FATAL] interrupt_log_ring: FPA alloc failed kurd=0x%lx",
-                        (unsigned long)kurd_get_raw(ring_kurd));
+            page_state_t::kernel_pinned, &ring_pbase);
+        if (ring_rc < 0 || ring_pbase == 0) {
+            init_printk("[FATAL] interrupt_log_ring: FPA alloc failed rc=%d", ring_rc);
             init_fatal::halt(SRC_LOC());
         }
         // 基址是物理地址 → 经主窗口（恒等窗口，pbase=0）换算成本 ELF 可访问 VA。

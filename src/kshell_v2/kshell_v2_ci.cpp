@@ -137,11 +137,9 @@ const kshell_v2_frontend* kshell_v2_ci_frontend(void)
     // 调用会重试，仍失败则继续返回 nullptr。
     if (g_kshell_v2_ci_mailbox == nullptr)
     {
-        KURD_t kurd{};
-        const phyaddr_t pa = FreePagesAllocator::alloc(
-            sizeof(kshell_v2_ci_mailbox), BUDDY_ALLOC_EXACT,
-            page_state_t::kernel_pinned, kurd);
-        if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE || error_kurd(kurd))
+        phyaddr_t pa = 0;
+        int alloc_rc = FreePagesAllocator::alloc(sizeof(kshell_v2_ci_mailbox), BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, &pa);
+        if (pa == 0 || alloc_rc < 0)
             return nullptr;
         g_kshell_v2_ci_mailbox = reinterpret_cast<kshell_v2_ci_mailbox*>(
             static_cast<uintptr_t>(PHYACC_VA(pa)));

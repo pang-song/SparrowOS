@@ -134,10 +134,8 @@ extern "C" void exec_env_prepare(init_to_kernel_header_v2* pkg_va, uint64_t wind
     // 两者都只经 PHYACC_VA 访问主窗口，不依赖 KMMU 重建；因此可以先把
     // 「完全内存分配之力」解锁，再让 mem_init 专心重建页表。
     {
-        KURD_t mk = FreePagesAllocator::Init(FreePagesAllocator::BEST_FIT);
-        if (error_kurd(mk)) boot_halt(SRC_LOC());
-        mk = kpoolmemmgr_t::multi_heap_enable();
-        if (error_kurd(mk)) boot_halt(SRC_LOC());
+        if (FreePagesAllocator::Init(FreePagesAllocator::BEST_FIT) < 0) boot_halt(SRC_LOC());
+        if (kpoolmemmgr_t::multi_heap_enable() < 0) boot_halt(SRC_LOC());
         init_printk("[exec_env_prepare] FPA + per-processor heaps online");
     }
     self_introspection_init();

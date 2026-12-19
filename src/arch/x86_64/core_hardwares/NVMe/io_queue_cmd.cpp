@@ -30,14 +30,18 @@ static constexpr uint32_t SQ_ENTRY_SIZE = 64;
 NVMe::command_result_t NVMe_Controller::create_io_cq(uint16_t qid, uint16_t qsize,
                                                       bool ien)
 {
-    KURD_t kurd;
-
     // ---- 1. 分配 ring buffer ----
     uint32_t cq_bytes = align_up(qsize * CQ_ENTRY_SIZE, 4096);
-    phyaddr_t cq_ring_pa = FreePagesAllocator::alloc(
-        cq_bytes, BUDDY_ALLOC_DEFAULT_FLAG, page_state_t::kernel_pinned, kurd);
-    if (error_kurd(kurd) || cq_ring_pa == FreePagesAllocator::INVALID_ALLOC_BASE)
-        return NVMe::make_not_success_kurd(kurd);
+    phyaddr_t cq_ring_pa = 0;
+    int alloc_rc = FreePagesAllocator::alloc(
+        cq_bytes, BUDDY_ALLOC_DEFAULT_FLAG, page_state_t::kernel_pinned, &cq_ring_pa);
+    if (alloc_rc < 0 || cq_ring_pa == 0) {
+        KURD_t fail(result_code::FAIL,
+                    static_cast<uint16_t>(alloc_rc < 0 ? -alloc_rc : ENOMEM),
+                    module_code::MEMORY, 0, 0, level_code::ERROR,
+                    err_domain::CORE_MODULE);
+        return NVMe::make_not_success_kurd(fail);
+    }
     void* cq_ring_va = (void*)PHYACC_VA(cq_ring_pa);
     ksetmem_8(cq_ring_va, 0, cq_bytes);
 
@@ -84,14 +88,18 @@ NVMe::command_result_t NVMe_Controller::create_io_cq(uint16_t qid, uint16_t qsiz
 NVMe::command_result_t NVMe_Controller::create_io_sq(uint16_t qid, uint16_t qsize,
                                                       uint16_t cqid, uint8_t qprio)
 {
-    KURD_t kurd;
-
     // ---- 1. 分配 ring buffer ----
     uint32_t sq_bytes = align_up(qsize * SQ_ENTRY_SIZE, 4096);
-    phyaddr_t sq_ring_pa = FreePagesAllocator::alloc(
-        sq_bytes, BUDDY_ALLOC_DEFAULT_FLAG, page_state_t::kernel_pinned, kurd);
-    if (error_kurd(kurd) || sq_ring_pa == FreePagesAllocator::INVALID_ALLOC_BASE)
-        return NVMe::make_not_success_kurd(kurd);
+    phyaddr_t sq_ring_pa = 0;
+    int alloc_rc = FreePagesAllocator::alloc(
+        sq_bytes, BUDDY_ALLOC_DEFAULT_FLAG, page_state_t::kernel_pinned, &sq_ring_pa);
+    if (alloc_rc < 0 || sq_ring_pa == 0) {
+        KURD_t fail(result_code::FAIL,
+                    static_cast<uint16_t>(alloc_rc < 0 ? -alloc_rc : ENOMEM),
+                    module_code::MEMORY, 0, 0, level_code::ERROR,
+                    err_domain::CORE_MODULE);
+        return NVMe::make_not_success_kurd(fail);
+    }
     void* sq_ring_va = (void*)PHYACC_VA(sq_ring_pa);
     ksetmem_8(sq_ring_va, 0, sq_bytes);
 

@@ -50,11 +50,9 @@ bool alloc_region(uint64_t bytes, phyaddr_t* pa_out, uint8_t** va_out)
         return false;
     buddy_alloc_params params = BUDDY_ALLOC_DEFAULT_FLAG;
     params.align_log2 = 12;
-    KURD_t kurd{};
-    const phyaddr_t pa = FreePagesAllocator::alloc(
-        bytes, params, page_state_t::kernel_pinned, kurd);
-    if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE ||
-        error_kurd(kurd))
+    phyaddr_t pa = 0;
+    int alloc_rc = FreePagesAllocator::alloc(bytes, params, page_state_t::kernel_pinned, &pa);
+    if (pa == 0 || alloc_rc < 0)
         return false;
     *pa_out = pa;
     *va_out = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(PHYACC_VA(pa)));

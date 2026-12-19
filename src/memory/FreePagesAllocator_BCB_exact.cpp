@@ -55,41 +55,21 @@ inline uint8_t exact_floor_log2(uint64_t v)
 // allocate_exact_pages
 // ================================================================
 
-phyaddr_t FreePagesAllocator::BuddyControlBlock::allocate_exact_pages(
-    uint64_t size, KURD_t& result, uint8_t align_log2)
+int FreePagesAllocator::BuddyControlBlock::allocate_exact_pages(
+    uint64_t size, phyaddr_t* out_base, uint8_t align_log2)
 {
-    using namespace MEMMODULE_LOCATIONS::FREEPAGES_ALLOCATOR_BUDDY_CONTROL_BLOCK_EVENTS_CODES;
-
-    const auto make_fail = [](uint16_t reason) {
-        return KURD_t(result_code::FAIL, reason, module_code::MEMORY,
-                      MEMMODULE_LOCATIONS::LOCATION_CODE_FREEPAGES_ALLOCATOR_BUDDY_CONTROL_BLOCK,
-                      EVENT_CODE_ALLOCATE_BUDY_WAY,
-                      level_code::ERROR, err_domain::CORE_MODULE);
-    };
-    const auto make_fatal = [](uint16_t reason) {
-        return KURD_t(result_code::FATAL, reason, module_code::MEMORY,
-                      MEMMODULE_LOCATIONS::LOCATION_CODE_FREEPAGES_ALLOCATOR_BUDDY_CONTROL_BLOCK,
-                      EVENT_CODE_ALLOCATE_BUDY_WAY,
-                      level_code::FATAL, err_domain::CORE_MODULE);
-    };
-    const auto make_success = []() {
-        return KURD_t(result_code::SUCCESS, 0, module_code::MEMORY,
-                      MEMMODULE_LOCATIONS::LOCATION_CODE_FREEPAGES_ALLOCATOR_BUDDY_CONTROL_BLOCK,
-                      EVENT_CODE_ALLOCATE_BUDY_WAY,
-                      level_code::INFO, err_domain::CORE_MODULE);
-    };
+    if (out_base == nullptr) return -EINVAL;
+    *out_base = 0;
 
     // ── 前置校验 ──
     if (!fnd.is_adult()) {
         // 幼年态请走 juvenile_alloc，不走成年态精确路径。
-        result = make_fail(allocate_results::FAIL_REASONS::FAIL_REASON_CODE_NO_AVALIABLE_BUDDY);
         statistics.alloc_times_fail++;
-        return 0;
+        return -EINVAL;
     }
     if (size == 0) {
-        result = make_fail(allocate_results::FAIL_REASONS::FAIL_REASON_CODE_INVALID_SIZE);
         statistics.alloc_times_fail++;
-        return 0;
+        return -EINVAL;
     }
 
     const uint64_t need_pages = (size + _4KB_PAGESIZE - 1) >> 12;
@@ -100,9 +80,8 @@ phyaddr_t FreePagesAllocator::BuddyControlBlock::allocate_exact_pages(
     const uint8_t  target_order = need_order > align_order ? need_order : align_order;
 
     if (target_order > max_supprt_order) {
-        result = make_fail(allocate_results::FAIL_REASONS::FAIL_REASON_CODE_ACQUIRE_SIZE_TO_BIG);
         statistics.alloc_times_fail++;
-        return 0;
+        return -ERANGE;
     }
 
     // ── 1. 取候选空闲块：(target_order, 块起页偏移) ──
@@ -118,11 +97,10 @@ phyaddr_t FreePagesAllocator::BuddyControlBlock::allocate_exact_pages(
         }
         block_page = cached_offset << i;
         if (i > target_order) {
-            KURD_t split_kurd = fnd.split(i, cached_offset, target_order);
-            if (!success_all_kurd(split_kurd)) {
-                result = split_kurd;
+            int src = fnd.split(i, cached_offset, target_order);
+            if (src < 0) {
                 statistics.alloc_times_fail++;
-                return 0;
+                return src;
             }
             statistics.split_count += (i - target_order);
         }
@@ -138,18 +116,18 @@ phyaddr_t FreePagesAllocator::BuddyControlBlock::allocate_exact_pages(
         }
 
         uint8_t  base_order = target_order;
-        uint64_t offset     = fnd.find_candidate(base_order, result);
-        if (!success_all_kurd(result)) {
+        uint64_t offset     = 0;
+        int src = fnd.find_candidate(base_order, offset);
+        if (src < 0) {
             statistics.alloc_times_fail++;
-            return 0;
+            return src;
         }
         block_page = offset << base_order;
         if (base_order > target_order) {
-            KURD_t split_kurd = fnd.split(base_order, offset, target_order);
-            if (!success_all_kurd(split_kurd)) {
-                result = split_kurd;
+            src = fnd.split(base_order, offset, target_order);
+            if (src < 0) {
                 statistics.alloc_times_fail++;
-                return 0;
+                return src;
             }
             statistics.split_count += (base_order - target_order);
         }
@@ -165,10 +143,8 @@ phyaddr_t FreePagesAllocator::BuddyControlBlock::allocate_exact_pages(
     const auto rollback = [&]() {
         while (chunk_count > 0) {
             --chunk_count;
-            KURD_t ignored;
             (void)fnd.order_return(chunk_order[chunk_count],
-                                   chunk_page[chunk_count] >> chunk_order[chunk_count],
-                                   ignored);
+                                   chunk_page[chunk_count] >> chunk_order[chunk_count]);
         }
     };
 
@@ -184,17 +160,15 @@ phyaddr_t FreePagesAllocator::BuddyControlBlock::allocate_exact_pages(
             const uint64_t off_at_level = page >> level;
             if (!fnd.is_free(level, off_at_level)) {
                 rollback();
-                result = make_fatal(0);
                 statistics.alloc_times_fail++;
-                return 0;
+                return -EIO;
             }
-            KURD_t split_kurd = fnd.split(level, off_at_level,
-                                          static_cast<uint8_t>(level - 1));
-            if (!success_all_kurd(split_kurd)) {
+            int src = fnd.split(level, off_at_level,
+                                static_cast<uint8_t>(level - 1));
+            if (src < 0) {
                 rollback();
-                result = split_kurd;
                 statistics.alloc_times_fail++;
-                return 0;
+                return src;
             }
             statistics.split_count++;
             --level;
@@ -204,23 +178,20 @@ phyaddr_t FreePagesAllocator::BuddyControlBlock::allocate_exact_pages(
         const uint64_t off_at_k = page >> k;
         if (!fnd.is_free(k, off_at_k)) {
             rollback();
-            result = make_fatal(0);
             statistics.alloc_times_fail++;
-            return 0;
+            return -EIO;
         }
         if (chunk_count >= EXACT_CHUNK_MAX) {
             // 规范分解块数不可能超过 ORDER_COUNT；到此说明内部状态已乱。
             rollback();
-            result = make_fatal(0);
             statistics.alloc_times_fail++;
-            return 0;
+            return -EIO;
         }
-        KURD_t occupy_kurd = fnd.order_occupy_try(k, off_at_k);
-        if (!success_all_kurd(occupy_kurd)) {
+        int src = fnd.order_occupy_try(k, off_at_k);
+        if (src < 0) {
             rollback();
-            result = occupy_kurd;
             statistics.alloc_times_fail++;
-            return 0;
+            return src;
         }
         chunk_order[chunk_count] = k;
         chunk_page[chunk_count]  = page;
@@ -247,49 +218,31 @@ phyaddr_t FreePagesAllocator::BuddyControlBlock::allocate_exact_pages(
     }
 
     statistics.alloc_times_success++;
-    result = make_success();
-    return base + (block_page << 12);
+    *out_base = base + (block_page << 12);
+    return 0;
 }
 
 // ================================================================
 // free_exact_pages
 // ================================================================
 
-KURD_t FreePagesAllocator::BuddyControlBlock::free_exact_pages(
+int FreePagesAllocator::BuddyControlBlock::free_exact_pages(
     phyaddr_t addr, uint64_t size)
 {
-    using namespace MEMMODULE_LOCATIONS::FREEPAGES_ALLOCATOR_BUDDY_CONTROL_BLOCK_EVENTS_CODES;
-
-    const auto make_fail = [](uint16_t reason) {
-        return KURD_t(result_code::FAIL, reason, module_code::MEMORY,
-                      MEMMODULE_LOCATIONS::LOCATION_CODE_FREEPAGES_ALLOCATOR_BUDDY_CONTROL_BLOCK,
-                      EVENT_CODE_FREE,
-                      level_code::ERROR, err_domain::CORE_MODULE);
-    };
-    const auto make_success = []() {
-        return KURD_t(result_code::SUCCESS, 0, module_code::MEMORY,
-                      MEMMODULE_LOCATIONS::LOCATION_CODE_FREEPAGES_ALLOCATOR_BUDDY_CONTROL_BLOCK,
-                      EVENT_CODE_FREE,
-                      level_code::INFO, err_domain::CORE_MODULE);
-    };
-
-    using namespace MEMMODULE_LOCATIONS::FREEPAGES_ALLOCATOR_BUDDY_CONTROL_BLOCK_EVENTS_CODES
-        ::free_results::FAIL_REASONS;
-
-    // 与 FreePagesAllocator::free 的口径一致：size == 0 也归为 BASE_NOT_BELONG。
+    // 与 FreePagesAllocator::free 的口径一致：size == 0 归为参数非法。
     if (size == 0) {
-        return make_fail(FAIL_REASON_CODE_BASE_NOT_BELONG);
+        return -EINVAL;
     }
     if (!is_addr_belong_to_this_BCB_no_lock(addr) ||
         !is_addr_belong_to_this_BCB_no_lock(addr + size - 1)) {
-        return make_fail(FAIL_REASON_CODE_BASE_NOT_BELONG);
+        return -ERANGE;
     }
     if (!fnd.is_adult()) {
-        return make_fail(FAIL_REASON_CODE_BASE_NOT_BELONG);
+        return -EINVAL;
     }
     // 精确分解要求基址 4K 对齐（FPA 层的分配天然满足）。
     if (((addr - base) & (_4KB_PAGESIZE - 1)) != 0) {
-        return make_fail(FAIL_REASON_CODE_BASE_NOT_BELONG);
+        return -EINVAL;
     }
 
     const uint64_t need_pages = (size + _4KB_PAGESIZE - 1) >> 12;
@@ -306,17 +259,16 @@ KURD_t FreePagesAllocator::BuddyControlBlock::free_exact_pages(
         const uint8_t k = exact_floor_log2(remain);
         // 防御：分配侧保证 base_page 按最大块对齐；不满足说明 size/base 传错。
         if ((page & ((1ull << k) - 1)) != 0) {
-            return make_fail(FAIL_REASON_CODE_BASE_NOT_BELONG);
+            return -EINVAL;
         }
 
-        KURD_t return_kurd;
-        const uint8_t returned_order = fnd.order_return(k, page >> k, return_kurd);
-        if (returned_order >= 0x40) {
-            // 错误已由 order_return 填入；此前已返还的块不回卷（契约违反）。
-            return return_kurd;
+        const int returned_order = fnd.order_return(k, page >> k);
+        if (returned_order < 0) {
+            // 此前已返还的块不回卷（契约违反）。
+            return returned_order;
         }
 
-        final_order = returned_order;
+        final_order = static_cast<uint8_t>(returned_order);
         top_page    = page;
         page       += (1ull << k);
         remain     -= (1ull << k);
@@ -325,5 +277,5 @@ KURD_t FreePagesAllocator::BuddyControlBlock::free_exact_pages(
     // 最后一块向上折叠到 final_order，把折叠后的整块设为 hint。
     cache_insert(final_order, top_page >> final_order);
     statistics.free_times_success++;
-    return make_success();
+    return 0;
 }

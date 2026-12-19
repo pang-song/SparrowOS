@@ -209,10 +209,9 @@ bool ktime::timer_base_init(uint32_t ncpu)
 
     const uint64_t bytes = sizeof(ktime::per_cpu_timer_base) * (uint64_t)ncpu;
     const uint64_t pages = (bytes + 0xFFFull) >> 12;
-    KURD_t kurd{};
-    const phyaddr_t pbase = FreePagesAllocator::alloc(
-        pages << 12, BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, kurd);
-    if (pbase == FreePagesAllocator::INVALID_ALLOC_BASE || error_kurd(kurd))
+    phyaddr_t pbase = 0;
+    int alloc_rc = FreePagesAllocator::alloc(pages << 12, BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, &pbase);
+    if (pbase == 0 || alloc_rc < 0)
         return false;
 
     ktime::per_cpu_timer_base* p =

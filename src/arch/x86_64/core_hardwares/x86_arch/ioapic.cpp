@@ -13,7 +13,6 @@ ioapic_driver *main_router;
 uint32_t legacy_rotate_interrupt_alloc_id;
 ioapic_driver::ioapic_driver(APICtb_analyzed_structures::io_apic_structure *entry)
 {
-    KURD_t kurd;
     ioapic_regs_interval.ppn=entry->regbase_addr>>12;
     ioapic_regs_interval.npages=1;
     ioapic_regs_interval.access={
@@ -25,14 +24,14 @@ ioapic_driver::ioapic_driver(APICtb_analyzed_structures::io_apic_structure *entr
         .cache_strategy=UC
     };
     ioapic_regs_interval.vpn=0;
-    vaddr_t ioapic_vaddr = Kspace_pinterval_alloc_and_map(ioapic_regs_interval, &kurd, "ioapic_regs");
+    vaddr_t ioapic_vaddr = 0;
+    int map_rc = Kspace_pinterval_alloc_and_map(ioapic_regs_interval, &ioapic_vaddr, "ioapic_regs");
     head=reinterpret_cast<volatile regs_head*>(ioapic_vaddr);
     ioapic_regs_interval.vpn = ioapic_vaddr >> 12;
     //belonged_dmar=dmar::dmar_table[dmar::special_locations[dmar::ioapic_idx].dmar_id];
-    if(error_kurd(kurd)){
+    if(map_rc < 0 || ioapic_vaddr == 0){
         // 初始化期政策性失败：单线程、无运行时上下文，直接收尸，不走 Panic
-        init_printk("[FATAL] IOAPIC: unable to map IOAPIC registers kurd=0x%lx",
-                    (unsigned long)kurd_get_raw(kurd));
+        init_printk("[FATAL] IOAPIC: unable to map IOAPIC registers rc=%d", map_rc);
         init_fatal::halt(SRC_LOC());
     }
     

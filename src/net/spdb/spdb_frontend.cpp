@@ -686,11 +686,9 @@ bool alloc_tx_pages()
     for (uint8_t i = 0; i < 2; ++i) {
         buddy_alloc_params params = BUDDY_ALLOC_DEFAULT_FLAG;
         params.align_log2 = 12;
-        KURD_t kurd{};
-        const phyaddr_t pa = FreePagesAllocator::alloc(
-            kTxBytes, params, page_state_t::kernel_pinned, kurd);
-        if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE ||
-            error_kurd(kurd)) {
+        phyaddr_t pa = 0;
+        int alloc_rc = FreePagesAllocator::alloc(kTxBytes, params, page_state_t::kernel_pinned, &pa);
+        if (pa == 0 || alloc_rc < 0) {
             pr_err("[spdb] tx page %u alloc failed\n", static_cast<unsigned>(i));
             free_tx_pages();
             return false;

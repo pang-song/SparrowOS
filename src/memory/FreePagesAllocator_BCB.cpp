@@ -23,30 +23,6 @@ bool FreePagesAllocator::BuddyControlBlock::is_addr_belong_to_this_BCB_no_lock(p
 }
 
 // ================================================================
-// KURD 模板（空 KURD 占位）
-// ================================================================
-
-KURD_t FreePagesAllocator::BuddyControlBlock::default_success()
-{
-    return KURD_t();
-}
-
-KURD_t FreePagesAllocator::BuddyControlBlock::default_error()
-{
-    return KURD_t();
-}
-
-KURD_t FreePagesAllocator::BuddyControlBlock::default_fatal()
-{
-    return KURD_t();
-}
-
-KURD_t FreePagesAllocator::BuddyControlBlock::default_kurd()
-{
-    return KURD_t();
-}
-
-// ================================================================
 // size_to_order
 // ================================================================
 
@@ -266,16 +242,16 @@ FreePagesAllocator::BuddyControlBlock::BuddyControlBlock()
 // 先试缓存，miss 则 fallback 底座。幼年态请走 juvenile_alloc。
 // ================================================================
 
-phyaddr_t FreePagesAllocator::BuddyControlBlock::allocate_buddy_way(
-    uint64_t size, KURD_t& result, uint8_t align_log2)
+int FreePagesAllocator::BuddyControlBlock::allocate_buddy_way(
+    uint64_t size, phyaddr_t* out_base, uint8_t align_log2)
 {
-    KURD_t error = default_error();
+    if (out_base == nullptr) return -EINVAL;
+    *out_base = 0;
 
     // ── 状态校验：仅成年态允许（幼年态请走 juvenile_alloc） ──
     if (!fnd.is_adult()) {
-        result = error;
         statistics.alloc_times_fail++;
-        return 0;
+        return -EINVAL;
     }
 
     uint8_t order = size_to_order(size);
@@ -283,8 +259,7 @@ phyaddr_t FreePagesAllocator::BuddyControlBlock::allocate_buddy_way(
     order = order > align_order ? order : align_order;
 
     if (order > max_supprt_order || align_order > max_supprt_order) {
-        result = error;
-        return 0;
+        return -ERANGE;
     }
 
     // ── Phase 1: 试缓存 (从低到高扫 orders, is_free 低成本验证) ──
@@ -296,19 +271,19 @@ phyaddr_t FreePagesAllocator::BuddyControlBlock::allocate_buddy_way(
         // 缓存命中（cache_pick 已通过 is_free 验证有效）
         uint64_t final_offset = cached_offset;
         if (i > order) {
-            result = fnd.split(i, cached_offset, order);
-            if (!success_all_kurd(result))
-                return 0;
+            int rc = fnd.split(i, cached_offset, order);
+            if (rc < 0)
+                return rc;
             final_offset = cached_offset << (i - order);
         }
 
-        result = fnd.order_occupy_try(order, final_offset);
-        if (!success_all_kurd(result))
-            return 0;
+        int rc = fnd.order_occupy_try(order, final_offset);
+        if (rc < 0)
+            return rc;
         statistics.alloc_times_success++;
         phyaddr_t res_addr = base + (final_offset << (order + 12));
-        result = default_success();
-        return res_addr;
+        *out_base = res_addr;
+        return 0;
     }
 
     // ── Phase 2: 缓存全 miss → 底座 find_candidate ──
@@ -316,17 +291,20 @@ phyaddr_t FreePagesAllocator::BuddyControlBlock::allocate_buddy_way(
     statistics.scan_count++;
 
     uint8_t base_order = order;
-    uint64_t offset = fnd.find_candidate(base_order, result);
-    if (!success_all_kurd(result)) {
+    uint64_t offset = 0;
+    int rc = fnd.find_candidate(base_order, offset);
+    if (rc < 0) {
         statistics.alloc_times_fail++;
-        return 0;
+        return rc;
     }
 
     // ── Phase 3: 分裂 → 缓存右兄弟链 ──
     if (base_order > order) {
-        result = fnd.split(base_order, offset, order);
-        if (!success_all_kurd(result))
-            return 0;
+        rc = fnd.split(base_order, offset, order);
+        if (rc < 0) {
+            statistics.alloc_times_fail++;
+            return rc;
+        }
 
         // 缓存各级右兄弟
         uint64_t so = offset;
@@ -340,50 +318,52 @@ phyaddr_t FreePagesAllocator::BuddyControlBlock::allocate_buddy_way(
     }
 
     // ── Phase 4: 占用 ──
-    result = fnd.order_occupy_try(order, offset);
-    if (!success_all_kurd(result))
-        return 0;
+    rc = fnd.order_occupy_try(order, offset);
+    if (rc < 0) {
+        statistics.alloc_times_fail++;
+        return rc;
+    }
 
     statistics.alloc_times_success++;
     statistics.split_count += (base_order - order);
 
     phyaddr_t res_addr = base + (offset << (order + 12));
-    result = default_success();
-    return res_addr;
+    *out_base = res_addr;
+    return 0;
 }
 
 // ================================================================
 // free_buddy_way
 // ================================================================
 
-KURD_t FreePagesAllocator::BuddyControlBlock::free_buddy_way(phyaddr_t addr, uint64_t size)
+int FreePagesAllocator::BuddyControlBlock::free_buddy_way(phyaddr_t addr, uint64_t size)
 {
-    KURD_t error = default_error();
-
+    if (size == 0 || (addr & 0xFFF) != 0 || (size & 0xFFF) != 0)
+        return -EINVAL;
     if (!is_addr_belong_to_this_BCB_no_lock(addr) ||
         !is_addr_belong_to_this_BCB_no_lock(addr + size - 1)) {
-        return error;
+        return -ERANGE;
     }
 
     // ── 状态校验：仅成年态允许（幼年态请走 juvenile_free） ──
     if (!fnd.is_adult()) {
-        return error;
+        return -EINVAL;
     }
 
     uint8_t order = size_to_order(size);
+    if (order > max_supprt_order) return -ERANGE;
     uint64_t offset = (addr - this->base) >> (order + 12);
 
-    KURD_t kurd;
-    uint8_t final_order = fnd.order_return(order, offset, kurd);
-    if (final_order >= 0x40)
-        return kurd;  // 错误已由 order_return 填入 kurd
+    int final_order = fnd.order_return(order, offset);
+    if (final_order < 0)
+        return final_order;
 
     // 缓存折叠后的最终块（原始 offset 可能已折叠到更高 order）
     uint64_t coalesced_offset = offset >> (final_order - order);
     cache_insert(final_order, coalesced_offset);
 
     statistics.free_times_success++;
-    return kurd;
+    return 0;
 }
 
 // ================================================================
@@ -441,35 +421,17 @@ bool FreePagesAllocator::BuddyControlBlock::range_all_occupied_no_lock(
         });
 }
 
-KURD_t FreePagesAllocator::BuddyControlBlock::free_range_pages(
+int FreePagesAllocator::BuddyControlBlock::free_range_pages(
     phyaddr_t addr, uint64_t size)
 {
-    using namespace MEMMODULE_LOCATIONS::FREEPAGES_ALLOCATOR_BUDDY_CONTROL_BLOCK_EVENTS_CODES;
-
-    const auto make_fail = [](uint16_t reason) {
-        return KURD_t(result_code::FAIL, reason, module_code::MEMORY,
-                      MEMMODULE_LOCATIONS::LOCATION_CODE_FREEPAGES_ALLOCATOR_BUDDY_CONTROL_BLOCK,
-                      EVENT_CODE_FREE,
-                      level_code::ERROR, err_domain::CORE_MODULE);
-    };
-    const auto make_success = []() {
-        return KURD_t(result_code::SUCCESS, 0, module_code::MEMORY,
-                      MEMMODULE_LOCATIONS::LOCATION_CODE_FREEPAGES_ALLOCATOR_BUDDY_CONTROL_BLOCK,
-                      EVENT_CODE_FREE,
-                      level_code::INFO, err_domain::CORE_MODULE);
-    };
-
-    using namespace MEMMODULE_LOCATIONS::FREEPAGES_ALLOCATOR_BUDDY_CONTROL_BLOCK_EVENTS_CODES
-        ::free_results::FAIL_REASONS;
-
     if (size == 0 || (addr & 0xFFF) != 0 || (size & 0xFFF) != 0)
-        return make_fail(FAIL_REASON_CODE_BASE_NOT_BELONG);
+        return -EINVAL;
     if (!is_addr_belong_to_this_BCB_no_lock(addr) ||
         !is_addr_belong_to_this_BCB_no_lock(addr + size - 1)) {
-        return make_fail(FAIL_REASON_CODE_BASE_NOT_BELONG);
+        return -ERANGE;
     }
     if (!fnd.is_adult()) {
-        return make_fail(FAIL_REASON_CODE_BASE_NOT_BELONG);
+        return -EINVAL;
     }
 
     const uint64_t page_off = (addr - base) >> 12;
@@ -480,43 +442,38 @@ KURD_t FreePagesAllocator::BuddyControlBlock::free_range_pages(
             [this](uint8_t k, uint64_t offset) {
                 return fnd.can_return_block(k, offset);
             })) {
-        return make_fail(FAIL_REASON_CODE_BASE_NOT_BELONG);
+        return -EINVAL;
     }
 
     // 再逐块归还：规范分解块互不为祖先；order_return 内部按 V5 规范折叠。
     bool ok = true;
-    uint64_t failed_p = 0;
     walk_aligned_blocks(page_off, pages, max_supprt_order,
         [&](uint8_t k, uint64_t offset) -> bool {
-            KURD_t return_kurd;
-            const uint8_t final_order =
-                fnd.order_return(k, offset, return_kurd);
-            if (final_order >= 0x40) {
+            const int final_order = fnd.order_return(k, offset);
+            if (final_order < 0) {
                 ok = false;
-                failed_p = offset << k;
                 return false;
             }
             // 折叠后的整块（页偏移 offset<<k 向右折叠）作为 cache hint。
             const uint64_t block_page = offset << k;
-            cache_insert(final_order, block_page >> final_order);
+            cache_insert(static_cast<uint8_t>(final_order), block_page >> final_order);
             return true;
         });
     if (!ok) {
         // 校验阶段已保证可归还；走到这里说明运行时树与预检之间被并发改动，
-        // 或底座内部状态异常。上报具体失败块页偏移，交调用方 fail-closed。
-        (void)failed_p;
-        return make_fail(FAIL_REASON_CODE_BASE_NOT_BELONG);
+        // 或底座内部状态异常。交调用方 fail-closed。
+        return -EIO;
     }
 
     statistics.free_times_success++;
-    return make_success();
+    return 0;
 }
 
 // ================================================================
 // free_pages_flush → 底座 btree_validation
 // ================================================================
 
-KURD_t FreePagesAllocator::BuddyControlBlock::free_pages_flush()
+int FreePagesAllocator::BuddyControlBlock::free_pages_flush()
 {
     return fnd.btree_validation();
 }

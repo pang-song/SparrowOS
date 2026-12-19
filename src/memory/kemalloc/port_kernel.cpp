@@ -63,9 +63,9 @@ void* alloc_pages(size_t bytes, uint8_t align_log2) {
     buddy_alloc_params params = BUDDY_ALLOC_DEFAULT_FLAG;
     params.exact_alloc = 1;  // 精确页分配，free 必须 exact=true
     params.align_log2 = (align_log2 < 12) ? 12 : align_log2;
-    KURD_t kurd{};
-    phyaddr_t pa = FreePagesAllocator::alloc(bytes, params, page_state_t::kernel_pinned, kurd);
-    if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE) {
+    phyaddr_t pa = 0;
+    int rc = FreePagesAllocator::alloc(bytes, params, page_state_t::kernel_pinned, &pa);
+    if (rc < 0 || pa == 0) {
         return nullptr;
     }
     return reinterpret_cast<void*>(static_cast<uintptr_t>(PHYACC_VA(pa)));

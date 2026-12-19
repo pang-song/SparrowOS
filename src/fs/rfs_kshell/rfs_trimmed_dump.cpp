@@ -71,10 +71,9 @@ bool log_ring_ensure()
 
     buddy_alloc_params p = BUDDY_ALLOC_DEFAULT_FLAG;
     p.exact_alloc = 1;                 // 必须配 free(pa, bytes, true)
-    KURD_t k{};
-    const phyaddr_t pa = FreePagesAllocator::alloc(
-        kLogRingBytes, p, page_state_t::kernel_pinned, k);
-    if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE) return false;
+    phyaddr_t pa = 0;
+    int alloc_rc = FreePagesAllocator::alloc(kLogRingBytes, p, page_state_t::kernel_pinned, &pa);
+    if (pa == 0 || alloc_rc < 0) return false;
 
     g_log_ring_pa = pa;
     g_log_ring = reinterpret_cast<char*>(static_cast<uintptr_t>(PHYACC_VA(pa)));
@@ -94,7 +93,7 @@ void log_ring_release()
     g_log_read    = 0;
     __atomic_store_n(&g_log_dropped, 0u, __ATOMIC_RELAXED);
 
-    if (pa != 0 && pa != FreePagesAllocator::INVALID_ALLOC_BASE)
+    if (pa != 0)
         (void)FreePagesAllocator::free(pa, kLogRingBytes, true);
 }
 

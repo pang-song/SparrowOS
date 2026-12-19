@@ -2,7 +2,7 @@
 #include "memory/memory_base.h"
 #include "memory/kpoolmemmgr.h"
 #include "memory/all_pages_arr.h"
-#include "abi/os_error_definitions.h"
+#include <cerrno>
 #include "linker_symbols.h"
 #include "util/OS_utils.h"
 #include "log/printk.h"
@@ -38,7 +38,6 @@ static inline KspacePageTableStatisitcs* kpt_stat_for_current_cpu()
     return &kspace_pagetable_statistics[pid];
 }
 }
-using namespace MEMMODULE_LOCATIONS::KSPACE_MAPPER_EVENTS;
 bool pglv_4_or_5=PAGE_TBALE_LV::LV_4;//true代表4级页表，false代表5级页表
 cache_table_idx_struct_t cache_strategy_to_idx(cache_strategy_t cache_strategy)
 {   
@@ -252,11 +251,11 @@ bool kspace_vm_table_t::insert(bool is_pinterval_alloced, bool committed_full,
     if (interval_name) {
         uint64_t len = 0;
         while (interval_name[len]) ++len;
-        KURD_t kurd;
-        name_copy = static_cast<char*>(
-            __wrapped_heap_alloc(len + 1, &kurd, default_flags));
-        if (name_copy == nullptr || error_kurd(kurd))
+        void* heap_p = nullptr;
+        int heap_rc = __wrapped_heap_alloc(len + 1, &heap_p, default_flags);
+        if (heap_rc < 0 || heap_p == nullptr)
             return false;
+        name_copy = static_cast<char*>(heap_p);
         for (uint64_t i = 0; i <= len; ++i)
             name_copy[i] = interval_name[i];
     }
@@ -305,22 +304,15 @@ int kspace_vm_table_t::remove(vaddr_t vaddr) {
      * 与 insert 同属 §3.4 的受控例外（理由见 insert 处注释）。 */
     return Ktemplats::RBTree<kernel_vm_desc,VM_desc_cmp>::erase(cur->data) ? 0 : -1;
 }
-KURD_t KspacePageTable::enable_VMentry(const vm_interval& interval)
+int KspacePageTable::enable_VMentry(const vm_interval& interval)
 {
     KspacePageTableStatisitcs* stat = kpt_stat_for_current_cpu();
     if (stat) {
         stat->enable_vmentry_count++;
     }
-    KURD_t success = default_success();
-    KURD_t fail = default_failure();
-    KURD_t fatal = default_fatal();
-    success.event_code = EVENT_CODE_ENABLE_VMENTRY;
-    fail.event_code = EVENT_CODE_ENABLE_VMENTRY;
-    fatal.event_code = EVENT_CODE_ENABLE_VMENTRY;
-    
+
     if (interval.npages == 0) {
-        fail.reason = COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY;
-        return fail;
+        return -EINVAL;
     }
     spinlock_interrupt_about_guard l(GMlock);
     // 1) Split segment into page-sized runs
@@ -344,7 +336,7 @@ KURD_t KspacePageTable::enable_VMentry(const vm_interval& interval)
     //   （gs_complexes 从 0x2be7000 起 30 页、跨 0x2c00000 边界，尾块 5 页）。
     // 这里与 congruence_level_4kb 分支同法：按 PT 边界切成 <= 512 页的块。
     // ------------------------------------------------------------------
-    auto set_4k_run = [&](seg_to_pages_info_pakage_t::pages_info_t& e) -> KURD_t {
+    auto set_4k_run = [&](seg_to_pages_info_pakage_t::pages_info_t& e) -> int {
         uint64_t remaining = e.num_of_pages;
         uint64_t vaddr = e.vbase;
         uint64_t phyaddr = e.phybase;
@@ -353,108 +345,101 @@ KURD_t KspacePageTable::enable_VMentry(const vm_interval& interval)
             uint64_t pt_end = (vaddr / _2MB_SIZE + 1) * _2MB_SIZE;
             uint64_t max_pages_in_chunk = (pt_end - vaddr) / _4KB_SIZE;
             uint64_t chunk = (remaining < max_pages_in_chunk) ? remaining : max_pages_in_chunk;
-            KURD_t rc = _4lv_pte_4KB_entries_set(phyaddr, vaddr, (uint16_t)chunk, interval.access);
-            if (rc.result != result_code::SUCCESS) return rc;
+            int rc = _4lv_pte_4KB_entries_set(phyaddr, vaddr, (uint16_t)chunk, interval.access);
+            if (rc < 0) return rc;
             vaddr += chunk * _4KB_SIZE;
             phyaddr += chunk * _4KB_SIZE;
             remaining -= chunk;
         }
-        return default_success();
+        return 0;
     };
-    // Helper lambda: given page size (p), call the appropriate setter in chunks
-    KURD_t rc=KURD_t();
+    int rc = 0;
     // 2) Iterate over pkg.entryies and dispatch
-    switch(pkg.congruence_level)
+    switch(pkg.congruence_level) {
     case congruence_level_1gb:{
-    for (int i = 0; i < 5; ++i) {
-        auto &e = pkg.entryies[i];
-        if (e.num_of_pages == 0) continue;
-
-        uint64_t psize = e.page_size_in_byte;
-        // sanity check: vbase and base should be aligned to page size
-        if ((e.vbase % psize) != 0 || (e.phybase % psize) != 0) {
-            fail.reason = COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY;
-            return fail;
-        }
-
-        switch(e.page_size_in_byte) {
-            case _1GB_SIZE: {
-                uint64_t count = e.num_of_pages;
-                rc = _4lv_pdpte_1GB_entries_set(e.phybase, e.vbase, count, interval.access);
-                break;
-            }
-            case _2MB_SIZE: {
-                uint16_t count = static_cast<uint16_t>(e.num_of_pages);
-                rc = _4lv_pde_2MB_entries_set(e.phybase, e.vbase, count, interval.access);
-                break;
-            }
-            case _4KB_SIZE: {
-                // 见 set_4k_run 的注释：1GB/2MB 同余但无大页中段时，分解器
-                // 已把整个区间 fallthrough 成单个（可跨 PT 的）4K run，
-                // 必须在这里按 PT 边界切块后才能交给 setter。
-                rc = set_4k_run(e);
-                break;
-            }
-            default:
-                fatal.reason = COMMON_FATAL_REASONS::REASON_CODE_INVALIDE_PAGES_SIZE;
-                return fatal; // unknown page size
-        }
-        if (rc.result != result_code::SUCCESS) {
-            
-            return rc;
-        }
-    }
-    break;
-    case congruence_level_2mb:{ 
         for (int i = 0; i < 5; ++i) {
-        auto &e = pkg.entryies[i];
-        if (e.num_of_pages == 0) continue;
+            auto &e = pkg.entryies[i];
+            if (e.num_of_pages == 0) continue;
 
-        uint64_t psize = e.page_size_in_byte;
-        // sanity check: vbase and base should be aligned to page size
-        if ((e.vbase % psize) != 0 || (e.phybase % psize) != 0) {
-            fail.reason = COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY;
-            /* 不手工 GMlock.unlock()：guard 析构会解锁。此前「手工解锁 +
-             * guard 再解锁」= 双重解锁，两次之间若有别的核抢到 GMlock，
-             * 第二次 unlock 会清掉它的持锁状态 → 两核同时改页表。 */
-            return fail;
-        }
+            uint64_t psize = e.page_size_in_byte;
+            // sanity check: vbase and base should be aligned to page size
+            if ((e.vbase % psize) != 0 || (e.phybase % psize) != 0) {
+                return -EINVAL;
+            }
 
-        switch(e.page_size_in_byte) {
-            case _2MB_SIZE: {
-                uint64_t remaining = e.num_of_pages;
-                uint64_t vaddr = e.vbase;
-                uint64_t phyaddr = e.phybase;
-                while (remaining > 0) {
-                    // 每个 PD 覆盖 1GB（512 个 2MB 大页），在 PD 边界处切割
-                    uint64_t pd_end = (vaddr / _1GB_SIZE + 1) * _1GB_SIZE;
-                    uint64_t max_pages_in_chunk = (pd_end - vaddr) / _2MB_SIZE;
-                    uint64_t chunk = (remaining < max_pages_in_chunk) ? remaining : max_pages_in_chunk;
-                    rc = _4lv_pde_2MB_entries_set(phyaddr, vaddr, (uint16_t)chunk, interval.access);
-                    if(rc.result != result_code::SUCCESS) return rc;
-                    vaddr  += chunk * _2MB_SIZE;
-                    phyaddr += chunk * _2MB_SIZE;
-                    remaining -= chunk;
+            switch(e.page_size_in_byte) {
+                case _1GB_SIZE: {
+                    uint64_t count = e.num_of_pages;
+                    rc = _4lv_pdpte_1GB_entries_set(e.phybase, e.vbase, count, interval.access);
+                    break;
                 }
-                break;
+                case _2MB_SIZE: {
+                    uint16_t count = static_cast<uint16_t>(e.num_of_pages);
+                    rc = _4lv_pde_2MB_entries_set(e.phybase, e.vbase, count, interval.access);
+                    break;
+                }
+                case _4KB_SIZE: {
+                    // 见 set_4k_run 的注释：1GB/2MB 同余但无大页中段时，分解器
+                    // 已把整个区间 fallthrough 成单个（可跨 PT 的）4K run，
+                    // 必须在这里按 PT 边界切块后才能交给 setter。
+                    rc = set_4k_run(e);
+                    break;
+                }
+                default:
+                    return -EINVAL; // unknown page size
             }
-            case _4KB_SIZE: {
-                // 见 set_4k_run 的注释：1GB/2MB 同余但无大页中段时，分解器
-                // 已把整个区间 fallthrough 成单个（可跨 PT 的）4K run，
-                // 必须在这里按 PT 边界切块后才能交给 setter。
-                rc = set_4k_run(e);
-                break;
+            if (rc < 0) {
+                return rc;
             }
-            default:
-                fatal.reason = COMMON_FATAL_REASONS::REASON_CODE_INVALIDE_PAGES_SIZE;
-                
-                return fatal; // unknown page size
         }
-        if (rc.result != result_code::SUCCESS) {
-            
-            return rc;
-        }
+        break;
     }
+    case congruence_level_2mb:{
+        for (int i = 0; i < 5; ++i) {
+            auto &e = pkg.entryies[i];
+            if (e.num_of_pages == 0) continue;
+
+            uint64_t psize = e.page_size_in_byte;
+            // sanity check: vbase and base should be aligned to page size
+            if ((e.vbase % psize) != 0 || (e.phybase % psize) != 0) {
+                /* 不手工 GMlock.unlock()：guard 析构会解锁。此前「手工解锁 +
+                 * guard 再解锁」= 双重解锁，两次之间若有别的核抢到 GMlock，
+                 * 第二次 unlock 会清掉它的持锁状态 → 两核同时改页表。 */
+                return -EINVAL;
+            }
+
+            switch(e.page_size_in_byte) {
+                case _2MB_SIZE: {
+                    uint64_t remaining = e.num_of_pages;
+                    uint64_t vaddr = e.vbase;
+                    uint64_t phyaddr = e.phybase;
+                    while (remaining > 0) {
+                        // 每个 PD 覆盖 1GB（512 个 2MB 大页），在 PD 边界处切割
+                        uint64_t pd_end = (vaddr / _1GB_SIZE + 1) * _1GB_SIZE;
+                        uint64_t max_pages_in_chunk = (pd_end - vaddr) / _2MB_SIZE;
+                        uint64_t chunk = (remaining < max_pages_in_chunk) ? remaining : max_pages_in_chunk;
+                        rc = _4lv_pde_2MB_entries_set(phyaddr, vaddr, (uint16_t)chunk, interval.access);
+                        if(rc < 0) return rc;
+                        vaddr  += chunk * _2MB_SIZE;
+                        phyaddr += chunk * _2MB_SIZE;
+                        remaining -= chunk;
+                    }
+                    break;
+                }
+                case _4KB_SIZE: {
+                    // 见 set_4k_run 的注释：1GB/2MB 同余但无大页中段时，分解器
+                    // 已把整个区间 fallthrough 成单个（可跨 PT 的）4K run，
+                    // 必须在这里按 PT 边界切块后才能交给 setter。
+                    rc = set_4k_run(e);
+                    break;
+                }
+                default:
+                    return -EINVAL; // unknown page size
+            }
+            if (rc < 0) {
+                return rc;
+            }
+        }
         break;
     }
     case congruence_level_4kb:{
@@ -464,40 +449,34 @@ KURD_t KspacePageTable::enable_VMentry(const vm_interval& interval)
             // 纯 4K 同余的区间本身也可能超过 512 页（>2MB），同样要切块；
             // 与 1GB/2MB 分支共用 set_4k_run，保证切块规则只有一份实现。
             rc = set_4k_run(e);
-            if(rc.result != result_code::SUCCESS) return rc;
+            if(rc < 0) return rc;
         }
         break;
     }
     }
     
-    return success;
+    return 0;
 }
 
 
 
-seg_to_pages_info_pakage_t KspacePageTable::disable_VMentry(const vm_interval& interval,KURD_t&kurd)
+int KspacePageTable::disable_VMentry(const vm_interval& interval,
+                                     seg_to_pages_info_pakage_t* out_pkg)
 {
-    using namespace disable_vmentry_results;
-   KspacePageTableStatisitcs* stat = kpt_stat_for_current_cpu();
-   if (stat) {
-       stat->disable_vmentry_count++;
-   }
-   seg_to_pages_info_pakage_t pkg;
-   KURD_t success = default_success();
-   KURD_t fail = default_failure();
-   KURD_t fatal = default_fatal();
-    success.event_code = EVENT_CODE_DISABLE_VMENTRY;
-    fail.event_code = EVENT_CODE_DISABLE_VMENTRY;
-    fatal.event_code = EVENT_CODE_DISABLE_VMENTRY;
+    if (out_pkg == nullptr) return -EINVAL;
+    out_pkg->clear();
+    KspacePageTableStatisitcs* stat = kpt_stat_for_current_cpu();
+    if (stat) {
+        stat->disable_vmentry_count++;
+    }
+    seg_to_pages_info_pakage_t pkg;
 
-   if (interval.npages == 0) {
-        fail.reason = COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY;
-       kurd=fail;
-       return pkg;
+    if (interval.npages == 0) {
+        return -EINVAL;
     }
     spinlock_interrupt_about_guard guard(GMlock);
     // 1) Split segment into page-sized runs
-    
+
     vm_interval_to_pages_info(pkg, interval);
     // ------------------------------------------------------------------
     // 4K 条目 run 的切块辅助（1GB / 2MB 分支共用）
@@ -509,7 +488,7 @@ seg_to_pages_info_pakage_t KspacePageTable::disable_VMentry(const vm_interval& i
     // 邻页上去 —— 清飞别人的页表项且不报错。
     // 因此这里与 congruence_level_4kb 分支同法，按 PT 边界切块后再调 clear。
     // ------------------------------------------------------------------
-    auto clear_4k_run = [&](seg_to_pages_info_pakage_t::pages_info_t& e, KURD_t& out) -> bool {
+    auto clear_4k_run = [&](seg_to_pages_info_pakage_t::pages_info_t& e, int& rc_out) -> bool {
         uint64_t remaining = e.num_of_pages;
         uint64_t vaddr = e.vbase;
         while (remaining > 0) {
@@ -517,8 +496,8 @@ seg_to_pages_info_pakage_t KspacePageTable::disable_VMentry(const vm_interval& i
             uint64_t pt_end = (vaddr / _2MB_SIZE + 1) * _2MB_SIZE;
             uint64_t max_pages_in_chunk = (pt_end - vaddr) / _4KB_SIZE;
             uint64_t chunk = (remaining < max_pages_in_chunk) ? remaining : max_pages_in_chunk;
-            out = _4lv_pte_4KB_entries_clear(vaddr, (uint16_t)chunk);
-            if (out.result != result_code::SUCCESS) return false;
+            rc_out = _4lv_pte_4KB_entries_clear(vaddr, (uint16_t)chunk);
+            if (rc_out < 0) return false;
             vaddr += chunk * _4KB_SIZE;
             remaining -= chunk;
         }
@@ -526,7 +505,7 @@ seg_to_pages_info_pakage_t KspacePageTable::disable_VMentry(const vm_interval& i
     };
     
     // 2) Iterate over pkg.entryies and dispatch based on congruence level
-   KURD_t rc=KURD_t();
+    int rc = 0;
     switch(pkg.congruence_level) {
         case congruence_level_1gb: {
             for (int i = 0; i < 5; ++i) {
@@ -536,9 +515,7 @@ seg_to_pages_info_pakage_t KspacePageTable::disable_VMentry(const vm_interval& i
                uint64_t psize = e.page_size_in_byte;
                 // sanity check: vbase and base should be aligned to page size
                if ((e.vbase % psize) != 0 || (e.phybase % psize) != 0) {
-                    fail.reason = COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY;
-                   kurd=fail;
-       return pkg;
+                   return -EINVAL;
                 }
 
                 switch(e.page_size_in_byte) {
@@ -556,19 +533,15 @@ seg_to_pages_info_pakage_t KspacePageTable::disable_VMentry(const vm_interval& i
                         // 见 clear_4k_run 的注释：此处的 4K run 可能是分解器
                         // fallthrough 出来的跨 PT run，必须切块后再清。
                         if (!clear_4k_run(e, rc)) {
-                            kurd = rc;
-                            return pkg;
+                            return rc;
                         }
                         break;
                     }
                     default:
-                        fatal.reason = COMMON_FATAL_REASONS::REASON_CODE_INVALIDE_PAGES_SIZE;
-                       kurd=fatal;
-       return pkg;
+                        return -EINVAL;
                 }
-               if (rc.result != result_code::SUCCESS) {
-                   kurd=rc;
-                   return pkg;
+               if (rc < 0) {
+                   return rc;
                 }
             }
             break;
@@ -581,9 +554,7 @@ seg_to_pages_info_pakage_t KspacePageTable::disable_VMentry(const vm_interval& i
                uint64_t psize = e.page_size_in_byte;
                 // sanity check: vbase and base should be aligned to page size
                if ((e.vbase % psize) != 0 || (e.phybase % psize) != 0) {
-                    fail.reason = COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY;
-                   kurd=fail;
-       return pkg;
+                   return -EINVAL;
                 }
 
                 switch(e.page_size_in_byte) {
@@ -591,9 +562,8 @@ seg_to_pages_info_pakage_t KspacePageTable::disable_VMentry(const vm_interval& i
                        uint64_t count = e.num_of_pages;
                         for(uint64_t j=0; j<count; j++){
                             rc = _4lv_pde_2MB_entries_clear(e.vbase+j*_2MB_SIZE, 1);
-                           if(rc.result != result_code::SUCCESS){
-                               kurd=rc;
-                               return pkg;
+                           if(rc < 0){
+                               return rc;
                             }
                         }
                         break;
@@ -602,19 +572,15 @@ seg_to_pages_info_pakage_t KspacePageTable::disable_VMentry(const vm_interval& i
                         // 见 clear_4k_run 的注释：2MB 同余但无 2MB 中段时，
                         // 分解器把整段 fallthrough 成一个可跨 PT 的 4K run。
                         if (!clear_4k_run(e, rc)) {
-                            kurd = rc;
-                            return pkg;
+                            return rc;
                         }
                         break;
                     }
                     default:
-                        fatal.reason = COMMON_FATAL_REASONS::REASON_CODE_INVALIDE_PAGES_SIZE;
-                       kurd=fatal;
-       return pkg;
+                        return -EINVAL;
                 }
-               if (rc.result != result_code::SUCCESS) {
-                   kurd=rc;
-                   return pkg;
+               if (rc < 0) {
+                   return rc;
                 }
             }
             break;
@@ -627,9 +593,8 @@ seg_to_pages_info_pakage_t KspacePageTable::disable_VMentry(const vm_interval& i
                 } else {
                     for(uint64_t j=0; j<e.num_of_pages; j++){
                         rc = _4lv_pte_4KB_entries_clear(e.vbase+j*_4KB_SIZE, 1);
-                       if(rc.result != result_code::SUCCESS){
-                           kurd=rc;
-                           return pkg;
+                       if(rc < 0){
+                           return rc;
                         }
                     }
                 }
@@ -637,64 +602,58 @@ seg_to_pages_info_pakage_t KspacePageTable::disable_VMentry(const vm_interval& i
             break;
         }
         default:
-            fatal.reason= FATAL_REASONS::REASON_CODE_INVALID_CONGRUENCE_LEVEL;
-           kurd=fatal;
-           return pkg;
+            return -EINVAL;
     }
-   kurd=success;
-    return pkg;
+    *out_pkg = pkg;
+    return 0;
 }
-KURD_t KspacePageTable::v_to_phyaddrtraslation(vaddr_t vaddr, phyaddr_t &result)
+int KspacePageTable::v_to_phyaddrtraslation(vaddr_t vaddr, phyaddr_t &result)
 {
     KspacePageTableStatisitcs* stat = kpt_stat_for_current_cpu();
     if (stat) {
         stat->tran_to_phy_entry_count++;
     }
-    PageTableEntryUnion badentry={0};
-    PageTableEntryUnion& result_entry=badentry;
+    PageTableEntryUnion result_entry = {0};
     uint32_t page_size;
-    KURD_t status = v_to_phyaddrtraslation_entry(vaddr, result_entry, page_size);
-    if(status.result != result_code::SUCCESS)return status;
+    int rc = v_to_phyaddrtraslation_entry(vaddr, result_entry, page_size);
+    if(rc < 0) return rc;
     switch (page_size)
     {
         case _4KB_SIZE:
             {
                 result=result_entry.pte.page_addr<<12;
-                return default_success();
+                return 0;
             }
         case _2MB_SIZE:
             {
                 result=result_entry.pde2MB._2mb_Addr<<21;
-                return default_success();
+                return 0;
             }
         case _1GB_SIZE:
             {
                 result=result_entry.pdpte1GB._1GB_Addr<<30;
-                return default_success();
+                return 0;
             }
     }
     // page_size 只可能来自页表 PS 位（4K/2M/1G）；走到这里是页表项损坏。
-    KURD_t fatal = default_fatal();
-    fatal.event_code = EVENT_CODE_TRAN_TO_PHY_ENTRY;
-    fatal.reason = tran_to_phy_entry_results::FATAL_REASONS::REASON_CODE_UNREACHABLE_CODE;
-    return fatal;
+    return -EIO;
 }
 
-KURD_t KspacePageTable::v_to_phyaddrtraslation_full(vaddr_t vaddr,
+int KspacePageTable::v_to_phyaddrtraslation_full(vaddr_t vaddr,
                                                    phyaddr_t& result,
                                                    uint32_t& page_size)
 {
     PageTableEntryUnion entry = {0};
     uint32_t ps = 0;
-    KURD_t st = v_to_phyaddrtraslation_entry(vaddr, entry, ps);
-    if (st.result != result_code::SUCCESS) return st;
+    int rc = v_to_phyaddrtraslation_entry(vaddr, entry, ps);
+    if (rc < 0) return rc;
 
     switch (ps) {
     case _4KB_SIZE:
         // 4K 分支的 walker 只看 PTE 原始值、不查 present：未映射页也会
         // “成功”返回一个垃圾页框。这里必须补查，否则连续性判定会把
         // 没映射的页当成合法物理页（后果是往里做 DMA，或者读坏页表邻页）。
-        if (entry.pte.present != ENTRY_PRESENT) return default_failure();
+        if (entry.pte.present != ENTRY_PRESENT) return -ENOENT;
         result = (static_cast<phyaddr_t>(entry.pte.page_addr) << 12) |
                  (vaddr & (_4KB_SIZE - 1));
         break;
@@ -707,11 +666,11 @@ KURD_t KspacePageTable::v_to_phyaddrtraslation_full(vaddr_t vaddr,
                  (vaddr & (_1GB_SIZE - 1));
         break;
     default:
-        return default_failure();
+        return -EIO;
     }
 
     page_size = ps;
-    return default_success();
+    return 0;
 }
 
 /**
@@ -739,8 +698,7 @@ extern "C" bool kernel_va_to_phys_contiguous(vaddr_t va, uint64_t len,
     //    落在页边界上；采满整段既慢又证明不了更多。
     phyaddr_t base = 0;
     uint32_t ps = 0;
-    if (KspacePageTable::v_to_phyaddrtraslation_full(va, base, ps).result
-            != result_code::SUCCESS)
+    if (KspacePageTable::v_to_phyaddrtraslation_full(va, base, ps) < 0)
         return false;
 
     const uint64_t delta = base - va;          // 期望的「PA - VA」常量
@@ -748,8 +706,7 @@ extern "C" bool kernel_va_to_phys_contiguous(vaddr_t va, uint64_t len,
     for (vaddr_t v = (va & ~0xFFFull) + 0x1000; v < end; v += 0x1000) {
         phyaddr_t p = 0;
         uint32_t ps_i = 0;
-        if (KspacePageTable::v_to_phyaddrtraslation_full(v, p, ps_i).result
-                != result_code::SUCCESS)
+        if (KspacePageTable::v_to_phyaddrtraslation_full(v, p, ps_i) < 0)
             return false;
         if ((p - v) != delta) return false;
     }

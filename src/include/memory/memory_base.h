@@ -1,6 +1,6 @@
 #pragma once
 #include  <stdint.h>
-#include <abi/os_error_definitions.h>
+#include <cerrno>
 #include <util/lock.h>
 enum class page_state_t : uint8_t { 
     free = 0, 

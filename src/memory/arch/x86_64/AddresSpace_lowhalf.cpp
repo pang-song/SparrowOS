@@ -30,13 +30,7 @@
 #include "panic.h"
 #include "boot/panic_v2.h"
 #include "util/lock.h"
-
-using namespace MEMMODULE_LOCATIONS::ADDRESSPACE_EVENTS;
-
-constexpr uint16_t ILLEAGLE_PAGES_COUNT = 0x1;
-constexpr uint16_t PAGES_COUNT_AND_BASE_OUT_OF_RANGE = 0x2;
-constexpr uint16_t NOT_ALIGNED_INPUT_BASE = 0x3;
-constexpr uint16_t TRY_TO_GET_SUB_ENTRY_FOT_BIG_ATOM_PAGE_ENTRY = 0x4;
+#include <cerrno>
 
 /* 页粒度常量：原实现用的是 AddressSpace / 内部类的静态成员，在自由函数
  * （本文件的 ctx 方法）里不可见，这里按同值在文件作用域补齐。 */
@@ -153,10 +147,10 @@ struct lowhalf_enable_ctx {
             }
             return subtb_phybase;
         } else {
-            KURD_t contain;
-            phyaddr_t entry_to_alloc_phybase = pgtable_page_alloc(
-                kernel_space ? BUDDY_ALLOC_DOWN_4GB : BUDDY_ALLOC_DEFAULT_FLAG, contain);
-            if (!entry_to_alloc_phybase || error_kurd(contain)) return 0;
+            phyaddr_t entry_to_alloc_phybase = 0;
+            int arc = pgtable_page_alloc(
+                kernel_space ? BUDDY_ALLOC_DOWN_4GB : BUDDY_ALLOC_DEFAULT_FLAG, &entry_to_alloc_phybase);
+            if (arc < 0 || !entry_to_alloc_phybase) return 0;
 
             entry.raw = 0;
             entry.pte.KERNELbit = 1;
@@ -167,14 +161,14 @@ struct lowhalf_enable_ctx {
         }
     }
 
-    uint16_t pte_4kb(phyaddr_t phybase, vaddr_t vaddr_base, uint16_t count)
+    int pte_4kb(phyaddr_t phybase, vaddr_t vaddr_base, uint16_t count)
     {
         if (count == 0 || count > 512) {
             pr_err("AddressSpace::enable_low_half_vm_interval::_4lv_pte_4KB_entries_set:invalid count\n");
-            return ILLEAGLE_PAGES_COUNT;
+            return -EINVAL;
         }
         if (phybase % _4KB_SIZE || vaddr_base % _4KB_SIZE) {
-            return NOT_ALIGNED_INPUT_BASE;
+            return -EINVAL;
         }
         uint16_t pml4_index = (vaddr_base >> 39) & ((1 << 9) - 1);
         uint16_t pdpte_index = (vaddr_base >> 30) & ((1 << 9) - 1);
@@ -182,7 +176,7 @@ struct lowhalf_enable_ctx {
         uint16_t pte_index = (vaddr_base >> 12) & ((1 << 9) - 1);
         if (pte_index + count > 512) {
             pr_err("AddressSpace::enable_low_half_vm_interval::_4lv_pte_4KB_entries_set:cross page directory boundary not allowed\n");
-            return PAGES_COUNT_AND_BASE_OUT_OF_RANGE;
+            return -ERANGE;
         }
 
         uint64_t pml4_offset = sizeof(PageTableEntryUnion) * pml4_index;
@@ -191,7 +185,7 @@ struct lowhalf_enable_ctx {
         PageTableEntryUnion pml4e = { .raw = pml4_raw };
 
         phyaddr_t pdpte_tb_phyaddr = get_sub_tb(pml4e, PageTableEntryType::PML4);
-        if (!pdpte_tb_phyaddr) return OS_OUT_OF_MEMORY;
+        if (!pdpte_tb_phyaddr) return -ENOMEM;
 
         if (!(pml4_raw & PageTableEntry::P_MASK) && (pml4e.pml4.present)) {
             PHYACC_WRITEU64(pml4_addr, pml4e.raw);
@@ -205,9 +199,9 @@ struct lowhalf_enable_ctx {
         phyaddr_t pde_tb_phyaddr = get_sub_tb(pdpte_entry, PageTableEntryType::PDPT);
         if (!pde_tb_phyaddr) {
             if ((pdpte_raw & PDPTE::PS_MASK) && (pdpte_raw & PageTableEntry::P_MASK))
-                return TRY_TO_GET_SUB_ENTRY_FOT_BIG_ATOM_PAGE_ENTRY;
+                return -EOPNOTSUPP;
             else
-                return OS_OUT_OF_MEMORY;
+                return -ENOMEM;
         }
         if (!(pdpte_raw & PageTableEntry::P_MASK) && (pdpte_entry.pdpte.present)) {
             PHYACC_WRITEU64(pdpte_addr, pdpte_entry.raw);
@@ -221,9 +215,9 @@ struct lowhalf_enable_ctx {
         phyaddr_t pte_tb_phyaddr = get_sub_tb(pde_entry, PageTableEntryType::PD);
         if (!pte_tb_phyaddr) {
             if (pde_raw & PageTableEntry::P_MASK && pde_raw & PDE::PS_MASK)
-                return TRY_TO_GET_SUB_ENTRY_FOT_BIG_ATOM_PAGE_ENTRY;
+                return -EOPNOTSUPP;
             else
-                return OS_OUT_OF_MEMORY;
+                return -ENOMEM;
         }
 
         if (!(pde_raw & PageTableEntry::P_MASK) && (pde_entry.pde.present)) {
@@ -259,15 +253,15 @@ struct lowhalf_enable_ctx {
         return 0;
     }
 
-    uint16_t pde_2mb(phyaddr_t phybase, vaddr_t vaddr_base, uint16_t count)
+    int pde_2mb(phyaddr_t phybase, vaddr_t vaddr_base, uint16_t count)
     {
         if (count == 0 || count > 512) {
             pr_err("AddressSpace::enable_low_half_vm_interval::_4lv_pde_2MB_entries_set:cross invalid count\n");
-            return ILLEAGLE_PAGES_COUNT;
+            return -EINVAL;
         }
         constexpr uint32_t _2MB_SIZE_LOCAL = 0x200000;
         if (phybase % _2MB_SIZE_LOCAL || vaddr_base % _2MB_SIZE_LOCAL) {
-            return NOT_ALIGNED_INPUT_BASE;
+            return -EINVAL;
         }
 
         uint16_t pml4_index  = (vaddr_base >> 39) & 0x1FF;
@@ -276,7 +270,7 @@ struct lowhalf_enable_ctx {
 
         if (pde_index + count > 512) {
             pr_err("AddressSpace::enable_low_half_vm_interval::_4lv_pde_2MB_entries_set:cross page directory boundary not allowed\n");
-            return PAGES_COUNT_AND_BASE_OUT_OF_RANGE;
+            return -ERANGE;
         }
 
         uint64_t pml4_offset = sizeof(PageTableEntryUnion) * pml4_index;
@@ -285,7 +279,7 @@ struct lowhalf_enable_ctx {
         PageTableEntryUnion pml4e = { .raw = pml4_raw };
 
         phyaddr_t pdpte_tb_phyaddr = get_sub_tb(pml4e, PageTableEntryType::PML4);
-        if (!pdpte_tb_phyaddr) return OS_OUT_OF_MEMORY;
+        if (!pdpte_tb_phyaddr) return -ENOMEM;
 
         if (!(pml4_raw & PageTableEntry::P_MASK) && (pml4e.pml4.present)) {
             PHYACC_WRITEU64(pml4_addr, pml4e.raw);
@@ -299,9 +293,9 @@ struct lowhalf_enable_ctx {
         phyaddr_t pde_tb_phyaddr = get_sub_tb(pdpte_entry, PageTableEntryType::PDPT);
         if (!pde_tb_phyaddr) {
             if ((pdpte_raw & PDPTE::PS_MASK) && (pdpte_raw & PageTableEntry::P_MASK))
-                return TRY_TO_GET_SUB_ENTRY_FOT_BIG_ATOM_PAGE_ENTRY;
+                return -EOPNOTSUPP;
             else
-                return OS_OUT_OF_MEMORY;
+                return -ENOMEM;
         }
 
         if (!(pdpte_raw & PageTableEntry::P_MASK) && (pdpte_entry.pdpte.present)) {
@@ -336,15 +330,15 @@ struct lowhalf_enable_ctx {
         return 0;
     }
 
-    uint16_t pdpte_1gb(phyaddr_t phybase, vaddr_t vaddr_base, uint64_t count)
+    int pdpte_1gb(phyaddr_t phybase, vaddr_t vaddr_base, uint64_t count)
     {
         if (count == 0 || count > 512) {
             pr_err("AddressSpace::enable_low_half_vm_interval::_4lv_pdpte_1GB_entries_set:invalid pages count\n");
-            return ILLEAGLE_PAGES_COUNT;
+            return -EINVAL;
         }
         constexpr uint64_t _1GB_SIZE_LOCAL = 0x40000000ULL;
         if (phybase % _1GB_SIZE_LOCAL || vaddr_base % _1GB_SIZE_LOCAL) {
-            return NOT_ALIGNED_INPUT_BASE;
+            return -EINVAL;
         }
 
         uint16_t pml4_index  = (vaddr_base >> 39) & 0x1FF;
@@ -352,7 +346,7 @@ struct lowhalf_enable_ctx {
 
         if (pdpte_index + count > 512) {
             pr_err("AddressSpace::enable_low_half_vm_interval::_4lv_pdpte_1GB_entries_set:cross page directory boundary not allowed\n");
-            return PAGES_COUNT_AND_BASE_OUT_OF_RANGE;
+            return -ERANGE;
         }
 
         uint64_t pml4_offset = sizeof(PageTableEntryUnion) * pml4_index;
@@ -361,7 +355,7 @@ struct lowhalf_enable_ctx {
         PageTableEntryUnion pml4e = { .raw = pml4_raw };
 
         phyaddr_t pdpte_tb_phyaddr = get_sub_tb(pml4e, PageTableEntryType::PML4);
-        if (!pdpte_tb_phyaddr) return OS_OUT_OF_MEMORY;
+        if (!pdpte_tb_phyaddr) return -ENOMEM;
 
         if (!(pml4_raw & PageTableEntry::P_MASK) && (pml4e.pml4.present)) {
             PHYACC_WRITEU64(pml4_addr, pml4e.raw);
@@ -399,35 +393,25 @@ struct lowhalf_enable_ctx {
 /* ════════════════════════════════════════════════════════════════════════
  * disable 侧：三级 clear + 页表回收
  * ════════════════════════════════════════════════════════════════════════ */
-enum pages_clear_error_status : uint8_t {
-    SUCCESS,
-    COUNT_OUT_OF_RANGE,
-    ADDRESS_NOT_ALIGNED,
-    TRY_TO_GET_SUB_PAGE_OF_HUGE_PAGE,
-    TRY_TO_GET_SUB_PAGE_OF_NOT_PRESENT_PAGE,
-    TRY_TO_CLEAR_UNPRESENT_PAGE,
-    CONSISTENCY_VIOLATION_WHEN_CLEAR_PAGE_TABLE_ENTRY
-};
-
 struct lowhalf_clear_ctx {
     phyaddr_t pml4_base;
     bool will_invalidate_soon;
     vm_unmap_stats_t* stats = nullptr;   /* 可选出参：实际清掉的 4K PTE 数 */
 
-    pages_clear_error_status pte_4kb(phyaddr_t phybase, vaddr_t vaddr_base, uint16_t count)
+    int pte_4kb(phyaddr_t phybase, vaddr_t vaddr_base, uint16_t count)
     {
         if (count == 0 || count > 512) {
-            pr_err("OS_PGTB_FREE_VALIDATION_FAIL\n");
-            return COUNT_OUT_OF_RANGE;
+            pr_err("AddressSpace::disable_low_half_vm_interval: invalid PTE count\n");
+            return -ERANGE;
         }
-        if (phybase % _4KB_SIZE || vaddr_base % _4KB_SIZE) return ADDRESS_NOT_ALIGNED;
+        if (phybase % _4KB_SIZE || vaddr_base % _4KB_SIZE) return -EINVAL;
 
         uint16_t pml4_index  = (vaddr_base >> 39) & 0x1FF;
         uint16_t pdpte_index = (vaddr_base >> 30) & 0x1FF;
         uint16_t pde_index   = (vaddr_base >> 21) & 0x1FF;
         uint16_t pte_index   = (vaddr_base >> 12) & 0x1FF;
 
-        if (pte_index + count > 512) return TRY_TO_GET_SUB_PAGE_OF_HUGE_PAGE;
+        if (pte_index + count > 512) return -ERANGE;
 
         uint64_t pml4_offset = sizeof(PageTableEntryUnion) * pml4_index;
         uint64_t pml4_addr = pml4_base + pml4_offset;
@@ -435,24 +419,24 @@ struct lowhalf_clear_ctx {
         PageTableEntryUnion pml4e = { .raw = pml4_raw };
         if (!(pml4_raw & PageTableEntry::P_MASK)) {
             /* 顶层不存在：整个地址空间该槽位没有映射。 */
-            return SUCCESS;
+            return 0;
         }
 
         phyaddr_t pdpt_base = pml4e.pml4.pdpte_addr << 12;
         uint64_t pdpte_raw = PHYACC_READU64(pdpt_base + pdpte_index * sizeof(PageTableEntryUnion));
         if (!(pdpte_raw & PageTableEntry::P_MASK)) {
             /* 整段未映射：zap 是 no-op（与 protect_low_half_range 同口径）。 */
-            return SUCCESS;
+            return 0;
         } else {
-            if (pdpte_raw & PDPTE::PS_MASK) return TRY_TO_GET_SUB_PAGE_OF_HUGE_PAGE;
+            if (pdpte_raw & PDPTE::PS_MASK) return -EOPNOTSUPP;
         }
         phyaddr_t pde_base = align_down(pdpte_raw, _4KB_SIZE) & PHYS_ADDR_MASK;
         uint64_t pde_raw = PHYACC_READU64(pde_base + pde_index * sizeof(PageTableEntryUnion));
         if (!(pde_raw & PageTableEntry::P_MASK)) {
             /* 该 2 MiB PD 项不存在：本段没有 4K 映射可清。 */
-            return SUCCESS;
+            return 0;
         } else {
-            if (pde_raw & PDE::PS_MASK) return TRY_TO_GET_SUB_PAGE_OF_HUGE_PAGE;
+            if (pde_raw & PDE::PS_MASK) return -EOPNOTSUPP;
         }
         phyaddr_t pte_base = align_down(pde_raw, _4KB_SIZE) & PHYS_ADDR_MASK;
         PageTableEntryUnion* pte_arr = (PageTableEntryUnion*)PHYACC_VA(pte_base);
@@ -467,7 +451,7 @@ struct lowhalf_clear_ctx {
             }
             phyaddr_t pte_phyaddr = align_down(raw, _4KB_SIZE) & PHYS_ADDR_MASK;
             if (pte_phyaddr != phybase + (i - pte_index) * _4KB_SIZE)
-                return CONSISTENCY_VIOLATION_WHEN_CLEAR_PAGE_TABLE_ENTRY;
+                return -EIO;
             ++cleared_present;
         }
         ksetmem_64(&pte_arr[pte_index], 0, sizeof(PageTableEntryUnion) * count);
@@ -511,23 +495,23 @@ struct lowhalf_clear_ctx {
                 }
             }
         }
-        return SUCCESS;
+        return 0;
     }
 
-    pages_clear_error_status pde_2mb(phyaddr_t phybase, vaddr_t vaddr_base, uint16_t count)
+    int pde_2mb(phyaddr_t phybase, vaddr_t vaddr_base, uint16_t count)
     {
         if (count == 0 || count > 512) {
             pr_err("AddressSpace::disable_low_half_vm_interval: out of range\n");
-            return COUNT_OUT_OF_RANGE;
+            return -ERANGE;
         }
         constexpr uint32_t _2MB_SIZE_LOCAL = 0x200000;
-        if (vaddr_base % _2MB_SIZE_LOCAL) return ADDRESS_NOT_ALIGNED;
+        if (vaddr_base % _2MB_SIZE_LOCAL) return -EINVAL;
 
         uint16_t pml4_index  = (vaddr_base >> 39) & 0x1FF;
         uint16_t pdpte_index = (vaddr_base >> 30) & 0x1FF;
         uint16_t pde_index   = (vaddr_base >> 21) & 0x1FF;
 
-        if (pde_index + count > 512) return COUNT_OUT_OF_RANGE;
+        if (pde_index + count > 512) return -ERANGE;
 
         uint64_t pml4_offset = sizeof(PageTableEntryUnion) * pml4_index;
         uint64_t pml4_addr = pml4_base + pml4_offset;
@@ -538,9 +522,9 @@ struct lowhalf_clear_ctx {
         uint64_t pdpte_raw = PHYACC_READU64(pdpt_base + pdpte_index * sizeof(PageTableEntryUnion));
 
         if (!(pdpte_raw & PageTableEntry::P_MASK)) {
-            return TRY_TO_GET_SUB_PAGE_OF_NOT_PRESENT_PAGE;
+            return -ENOENT;
         } else {
-            if (pdpte_raw & PDPTE::PS_MASK) return TRY_TO_GET_SUB_PAGE_OF_HUGE_PAGE;
+            if (pdpte_raw & PDPTE::PS_MASK) return -EOPNOTSUPP;
         }
 
         phyaddr_t pde_base = align_down(pdpte_raw, _4KB_SIZE) & PHYS_ADDR_MASK;
@@ -550,11 +534,11 @@ struct lowhalf_clear_ctx {
         for (int i = 0; i < count; i++) {
             uint64_t raw = pd_arr[pde_index + i].raw;
             if (!(raw & PDE::PS_MASK)) {
-                return CONSISTENCY_VIOLATION_WHEN_CLEAR_PAGE_TABLE_ENTRY;
+                return -EIO;
             }
             uint64_t pde_phyaddr = align_down(raw, _2MB_SIZE_LOCAL) & PHYS_ADDR_MASK;
             if (pde_phyaddr != (expected_2mb + i) * _2MB_SIZE_LOCAL) {
-                return CONSISTENCY_VIOLATION_WHEN_CLEAR_PAGE_TABLE_ENTRY;
+                return -EIO;
             }
         }
         ksetmem_64(&pd_arr[pde_index], 0, sizeof(PageTableEntryUnion) * count);
@@ -573,7 +557,7 @@ struct lowhalf_clear_ctx {
                 break;
             }
         }
-        if (!pde_all_empty) return SUCCESS;
+        if (!pde_all_empty) return 0;
 
         pgtable_page_free(pde_base);
         PHYACC_WRITEU64(pdpt_base + pdpte_index * sizeof(PageTableEntryUnion), 0);
@@ -586,26 +570,26 @@ struct lowhalf_clear_ctx {
                 break;
             }
         }
-        if (!pdpt_all_empty) return SUCCESS;
+        if (!pdpt_all_empty) return 0;
 
         pgtable_page_free(pdpt_base);
         PHYACC_WRITEU64(pml4_base + pml4_index * sizeof(PageTableEntryUnion), 0);
-        return SUCCESS;
+        return 0;
     }
 
-    pages_clear_error_status pdpte_1gb(phyaddr_t phybase, vaddr_t vaddr_base, uint64_t count)
+    int pdpte_1gb(phyaddr_t phybase, vaddr_t vaddr_base, uint64_t count)
     {
         if (count == 0 || count > 512) {
             pr_err("AddressSpace::disable_low_half_vm_interval::_4lv_pdpte_1GB_entries_clear: invalid count\n");
-            return COUNT_OUT_OF_RANGE;
+            return -ERANGE;
         }
         constexpr uint64_t _1GB_SIZE_LOCAL = 0x40000000ULL;
-        if (vaddr_base % _1GB_SIZE_LOCAL) return ADDRESS_NOT_ALIGNED;
+        if (vaddr_base % _1GB_SIZE_LOCAL) return -EINVAL;
 
         uint16_t pml4_index  = (vaddr_base >> 39) & 0x1FF;
         uint16_t pdpte_index = (vaddr_base >> 30) & 0x1FF;
 
-        if (pdpte_index + count > 512) return COUNT_OUT_OF_RANGE;
+        if (pdpte_index + count > 512) return -ERANGE;
 
         uint64_t pml4_offset = sizeof(PageTableEntryUnion) * pml4_index;
         uint64_t pml4_addr = pml4_base + pml4_offset;
@@ -618,10 +602,10 @@ struct lowhalf_clear_ctx {
         PageTableEntryUnion* pdpt_arr = (PageTableEntryUnion*)PHYACC_VA(pdpt_base);
         for (uint16_t i = 0; i < count; i++) {
             uint64_t raw = pdpt_arr[pdpte_index + i].raw;
-            if (!(raw & PDPTE::PS_MASK)) return CONSISTENCY_VIOLATION_WHEN_CLEAR_PAGE_TABLE_ENTRY;
+            if (!(raw & PDPTE::PS_MASK)) return -EIO;
             uint64_t pdpte_phyaddr = align_down(raw, _1GB_SIZE_LOCAL) & PHYS_ADDR_MASK;
             if (pdpte_phyaddr != (expected_1gb + i) * _1GB_SIZE_LOCAL)
-                return CONSISTENCY_VIOLATION_WHEN_CLEAR_PAGE_TABLE_ENTRY;
+                return -EIO;
         }
         ksetmem_64(&pdpt_arr[pdpte_index], 0, sizeof(PageTableEntryUnion) * count);
         if (stats != nullptr)
@@ -640,11 +624,11 @@ struct lowhalf_clear_ctx {
                 break;
             }
         }
-        if (!pdpt_all_empty) return SUCCESS;
+        if (!pdpt_all_empty) return 0;
 
         pgtable_page_free(pdpt_base);
         PHYACC_WRITEU64(pml4_base + pml4_index * sizeof(PageTableEntryUnion), 0);
-        return SUCCESS;
+        return 0;
     }
 };
 
@@ -652,16 +636,10 @@ uint64_t min_u64(uint64_t a, uint64_t b) { return a < b ? a : b; }
 
 }  // namespace
 
-KURD_t AddressSpace::enable_low_half_vm_interval(vm_interval interval,
-                                                 vm_map_stats_t* stats)
+int AddressSpace::enable_low_half_vm_interval(vm_interval interval,
+                                              vm_map_stats_t* stats)
 {
     if (stats != nullptr) *stats = vm_map_stats_t{};
-    KURD_t success = default_success();
-    KURD_t fail = default_fail();
-    KURD_t fatal = default_fatal();
-    success.event_code = EVENT_CODE_ENABLE_VMENTRY;
-    fail.event_code = EVENT_CODE_ENABLE_VMENTRY;
-    fatal.event_code = EVENT_CODE_ENABLE_VMENTRY;
 
     vaddr_t curr_vaddr = interval.vbase();
     phyaddr_t curr_paddr = interval.pbase();
@@ -677,8 +655,7 @@ KURD_t AddressSpace::enable_low_half_vm_interval(vm_interval interval,
         end_vaddr > (pglv_4_or_5 ? PAGE_LV4_USERSPACE_SIZE : PAGE_LV5_USERSPACE_SIZE) ||
         curr_vaddr % _4KB_SIZE ||
         end_vaddr % _4KB_SIZE) {
-        fail.reason = COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY;
-        return fail;
+        return -EINVAL;
     }
 
     lowhalf_enable_ctx ctx{};
@@ -689,117 +666,86 @@ KURD_t AddressSpace::enable_low_half_vm_interval(vm_interval interval,
     ctx.stats = stats;
 
     seg_to_pages_info_pakage_t package = interval.to_pages_info();
-    uint16_t contain = 0;
-    if (pglv_4_or_5 == PAGE_TBALE_LV::LV_4) {
-        spinrwlock_interrupt_about_write_guard lock_guard(lock);
-        for (int i = 0; i < 5; i++) {
-            auto& entry = package.entryies[i];
-            if (entry.num_of_pages == 0) continue;
-            uint64_t psize = entry.page_size_in_byte;
-            if (psize == 0) goto page_size_invalid;
-            if ((entry.vbase % psize) != 0 || (entry.phybase % psize) != 0) {
-                fail.reason = COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY;
-                goto bad_vmentry_unlock;
-            }
-            switch (entry.page_size_in_byte) {
-            case _1GB_SIZE: {
-                uint64_t left = entry.num_of_pages;
-                uint16_t pdpte_idx = (entry.vbase / _1GB_SIZE) & 0x1FF;
-                uint64_t processed = 0;
-                while (left > 0) {
-                    uint16_t this_count = static_cast<uint16_t>(min_u64(left, 512 - pdpte_idx));
-                    phyaddr_t this_phybase = entry.phybase + processed * _1GB_SIZE;
-                    vaddr_t this_vbase = entry.vbase + processed * _1GB_SIZE;
-                    contain = ctx.pdpte_1gb(this_phybase, this_vbase, this_count);
-                    if (contain == OS_OUT_OF_MEMORY) goto pages_runout_chech;
-                    if (contain != 0) goto sub_step_invalid;
-                    left -= this_count;
-                    processed += this_count;
-                    pdpte_idx = 0;
-                }
-                break;
-            }
-            case _2MB_SIZE: {
-                uint64_t left = entry.num_of_pages;
-                uint16_t pde_idx = (entry.vbase / _2MB_SIZE) & 0x1FF;
-                uint64_t processed = 0;
-                while (left > 0) {
-                    uint16_t this_count = static_cast<uint16_t>(min_u64(left, 512 - pde_idx));
-                    phyaddr_t this_phybase = entry.phybase + processed * _2MB_SIZE;
-                    vaddr_t this_vbase = entry.vbase + processed * _2MB_SIZE;
-                    contain = ctx.pde_2mb(this_phybase, this_vbase, this_count);
-                    if (contain == OS_OUT_OF_MEMORY) goto pages_runout_chech;
-                    if (contain != 0) goto sub_step_invalid;
-                    left -= this_count;
-                    processed += this_count;
-                    pde_idx = 0;
-                }
-                break;
-            }
-            case _4KB_SIZE: {
-                uint64_t left = entry.num_of_pages;
-                uint16_t pte_idx = (entry.vbase / _4KB_SIZE) & 0x1FF;
-                uint64_t processed = 0;
-                while (left > 0) {
-                    uint16_t this_count = static_cast<uint16_t>(min_u64(left, 512 - pte_idx));
-                    phyaddr_t this_phybase = entry.phybase + processed * _4KB_SIZE;
-                    vaddr_t this_vbase = entry.vbase + processed * _4KB_SIZE;
-                    contain = ctx.pte_4kb(this_phybase, this_vbase, this_count);
-                    if (contain == OS_OUT_OF_MEMORY) goto pages_runout_chech;
-                    if (contain != 0) goto sub_step_invalid;
-                    left -= this_count;
-                    processed += this_count;
-                    pte_idx = 0;
-                }
-                break;
-            }
-            default:
-                goto page_size_invalid;
-            }
+    if (pglv_4_or_5 != PAGE_TBALE_LV::LV_4) {
+        return -EOPNOTSUPP;
+    }
+    spinrwlock_interrupt_about_write_guard lock_guard(lock);
+    for (int i = 0; i < 5; i++) {
+        auto& entry = package.entryies[i];
+        if (entry.num_of_pages == 0) continue;
+        uint64_t psize = entry.page_size_in_byte;
+        if (psize == 0) return -EINVAL;
+        if ((entry.vbase % psize) != 0 || (entry.phybase % psize) != 0) {
+            return -EINVAL;
         }
-        occupyied_size += (end_vaddr - curr_vaddr);
-        goto success;
-    } else {
-        fail.reason = COMMON_FAIL_REASONS::REASON_CODE_NOT_SUPPORT_LV5_PAGING;
+        switch (entry.page_size_in_byte) {
+        case _1GB_SIZE: {
+            uint64_t left = entry.num_of_pages;
+            uint16_t pdpte_idx = (entry.vbase / _1GB_SIZE) & 0x1FF;
+            uint64_t processed = 0;
+            while (left > 0) {
+                uint16_t this_count = static_cast<uint16_t>(min_u64(left, 512 - pdpte_idx));
+                phyaddr_t this_phybase = entry.phybase + processed * _1GB_SIZE;
+                vaddr_t this_vbase = entry.vbase + processed * _1GB_SIZE;
+                int rc = ctx.pdpte_1gb(this_phybase, this_vbase, this_count);
+                if (rc < 0) return rc;
+                left -= this_count;
+                processed += this_count;
+                pdpte_idx = 0;
+            }
+            break;
+        }
+        case _2MB_SIZE: {
+            uint64_t left = entry.num_of_pages;
+            uint16_t pde_idx = (entry.vbase / _2MB_SIZE) & 0x1FF;
+            uint64_t processed = 0;
+            while (left > 0) {
+                uint16_t this_count = static_cast<uint16_t>(min_u64(left, 512 - pde_idx));
+                phyaddr_t this_phybase = entry.phybase + processed * _2MB_SIZE;
+                vaddr_t this_vbase = entry.vbase + processed * _2MB_SIZE;
+                int rc = ctx.pde_2mb(this_phybase, this_vbase, this_count);
+                if (rc < 0) return rc;
+                left -= this_count;
+                processed += this_count;
+                pde_idx = 0;
+            }
+            break;
+        }
+        case _4KB_SIZE: {
+            uint64_t left = entry.num_of_pages;
+            uint16_t pte_idx = (entry.vbase / _4KB_SIZE) & 0x1FF;
+            uint64_t processed = 0;
+            while (left > 0) {
+                uint16_t this_count = static_cast<uint16_t>(min_u64(left, 512 - pte_idx));
+                phyaddr_t this_phybase = entry.phybase + processed * _4KB_SIZE;
+                vaddr_t this_vbase = entry.vbase + processed * _4KB_SIZE;
+                int rc = ctx.pte_4kb(this_phybase, this_vbase, this_count);
+                if (rc < 0) return rc;
+                left -= this_count;
+                processed += this_count;
+                pte_idx = 0;
+            }
+            break;
+        }
+        default:
+            return -EINVAL;
+        }
     }
-
-success:
-    if (is_reach_va_bottom) {
-        success.result = result_code::SUCCESS_BUT_SIDE_AFFECTS;
-        success.reason = enable_vmentry_results::SUCCESS_BUT_SIDE_AFFECTS::REASON_CODE_MAP_LOW_16K;
-    }
-    return success;
-page_size_invalid:
-    fatal.reason = COMMON_FATAL_REASONS::REASON_CODE_INVALID_PAGE_SIZE;
-    return fatal;
-bad_vmentry_unlock:
-    return fail;
-sub_step_invalid:
-    fatal.reason = COMMON_FATAL_REASONS::REASON_CODE_TRY_TO_GET_SUB_PAGE_IN_ATOM_PAGE;
-pages_runout_chech:
-    /* 页表页分配失败：不能返回 KURD_t()——它的 result==SUCCESS，#PF 会把
-     * 「一页都没映射」当成功 resume，随后无限重复缺页。 */
-    fatal.reason = COMMON_FATAL_REASONS::REASON_CODE_PAGES_SET_FALT;
-    return fatal;
+    occupyied_size += (end_vaddr - curr_vaddr);
+    (void)is_reach_va_bottom;   /* 低端裁剪是函数契约内的既定副作用 */
+    return 0;
 }
 
-KURD_t AddressSpace::disable_low_half_vm_interval(vm_interval interval,
-                                                  vm_unmap_stats_t* stats)
+int AddressSpace::disable_low_half_vm_interval(vm_interval interval,
+                                               vm_unmap_stats_t* stats)
 {
     if (stats != nullptr) *stats = vm_unmap_stats_t{};
-    KURD_t success = default_success();
-    KURD_t fail = default_fail();
-    KURD_t fatal = default_fatal();
-    success.event_code = EVENT_CODE_DISABLE_VMENTRY;
-    fail.event_code = EVENT_CODE_DISABLE_VMENTRY;
-    fatal.event_code = EVENT_CODE_DISABLE_VMENTRY;
 
     vaddr_t end_vaddr = interval.vbase() + interval.byte_cnt();
     if (interval.vbase() >= end_vaddr ||
         end_vaddr > (pglv_4_or_5 ? PAGE_LV4_USERSPACE_SIZE : PAGE_LV5_USERSPACE_SIZE) ||
         interval.pbase() < 16 * _4KB_SIZE) {
-        fail.reason = COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY;
-        return fail;
+        return -EINVAL;
     }
 
     uint64_t currunt_roottb_phyaddr = 0;
@@ -811,155 +757,119 @@ KURD_t AddressSpace::disable_low_half_vm_interval(vm_interval interval,
     ctx.stats = stats;
 
     seg_to_pages_info_pakage_t package = interval.to_pages_info();
-    pages_clear_error_status clear_status = SUCCESS;
-    if (pglv_4_or_5 == PAGE_TBALE_LV::LV_4) {
-        spinrwlock_interrupt_about_write_guard lock_guard(lock);
-        switch (package.congruence_level) {
-        case congruence_level_1gb: {
-            for (int i = 0; i < 5; i++) {
-                auto& entry = package.entryies[i];
-                if (entry.num_of_pages == 0) continue;
-                uint64_t psize = entry.page_size_in_byte;
-                if (psize == 0) goto page_size_invalid;
-                if ((entry.vbase % psize) != 0 || (entry.phybase % psize) != 0) {
-                    fail.reason = COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY;
-                    goto bad_vmentry_unlock;
-                }
-                switch (entry.page_size_in_byte) {
-                case _1GB_SIZE: {
-                    uint64_t left = entry.num_of_pages;
-                    uint16_t pdpte_idx = (entry.vbase / _1GB_SIZE) & 0x1FF;
-                    uint64_t processed = 0;
-                    while (left > 0) {
-                        uint16_t this_count = static_cast<uint16_t>(min_u64(left, 512 - pdpte_idx));
-                        phyaddr_t this_phybase = entry.phybase + processed * _1GB_SIZE;
-                        vaddr_t this_vbase = entry.vbase + processed * _1GB_SIZE;
-                        clear_status = ctx.pdpte_1gb(this_phybase, this_vbase, this_count);
-                        if (clear_status != pages_clear_error_status::SUCCESS) goto sub_step_invalid;
-                        left -= this_count;
-                        processed += this_count;
-                        pdpte_idx = 0;
-                    }
-                    break;
-                }
-                case _2MB_SIZE: {
-                    clear_status = ctx.pde_2mb(entry.phybase, entry.vbase,
-                                               static_cast<uint16_t>(entry.num_of_pages));
-                    if (clear_status != pages_clear_error_status::SUCCESS) goto sub_step_invalid;
-                    break;
-                }
-                case _4KB_SIZE: {
-                    clear_status = ctx.pte_4kb(entry.phybase, entry.vbase,
-                                               static_cast<uint16_t>(entry.num_of_pages));
-                    if (clear_status != pages_clear_error_status::SUCCESS) goto sub_step_invalid;
-                    break;
-                }
-                default:
-                    goto page_size_invalid;
-                }
+    if (pglv_4_or_5 != PAGE_TBALE_LV::LV_4) {
+        return -EOPNOTSUPP;
+    }
+    spinrwlock_interrupt_about_write_guard lock_guard(lock);
+    switch (package.congruence_level) {
+    case congruence_level_1gb: {
+        for (int i = 0; i < 5; i++) {
+            auto& entry = package.entryies[i];
+            if (entry.num_of_pages == 0) continue;
+            uint64_t psize = entry.page_size_in_byte;
+            if (psize == 0) return -EINVAL;
+            if ((entry.vbase % psize) != 0 || (entry.phybase % psize) != 0) {
+                return -EINVAL;
             }
-            break;
-        }
-        case congruence_level_2mb: {
-            for (int i = 0; i < 5; i++) {
-                auto& entry = package.entryies[i];
-                if (entry.num_of_pages == 0) continue;
-                uint64_t psize = entry.page_size_in_byte;
-                if (psize == 0) goto page_size_invalid;
-                if ((entry.vbase % psize) != 0 || (entry.phybase % psize) != 0) {
-                    fail.reason = COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY;
-                    goto bad_vmentry_unlock;
+            switch (entry.page_size_in_byte) {
+            case _1GB_SIZE: {
+                uint64_t left = entry.num_of_pages;
+                uint16_t pdpte_idx = (entry.vbase / _1GB_SIZE) & 0x1FF;
+                uint64_t processed = 0;
+                while (left > 0) {
+                    uint16_t this_count = static_cast<uint16_t>(min_u64(left, 512 - pdpte_idx));
+                    phyaddr_t this_phybase = entry.phybase + processed * _1GB_SIZE;
+                    vaddr_t this_vbase = entry.vbase + processed * _1GB_SIZE;
+                    int rc = ctx.pdpte_1gb(this_phybase, this_vbase, this_count);
+                    if (rc < 0) return rc;
+                    left -= this_count;
+                    processed += this_count;
+                    pdpte_idx = 0;
                 }
-                switch (entry.page_size_in_byte) {
-                case _2MB_SIZE: {
-                    for (uint64_t j = 0; j < entry.num_of_pages; j++) {
-                        clear_status = ctx.pde_2mb(entry.phybase + j * _2MB_SIZE,
-                                                   entry.vbase + j * _2MB_SIZE, 1);
-                        if (clear_status != pages_clear_error_status::SUCCESS) goto sub_step_invalid;
-                    }
-                    break;
-                }
-                case _4KB_SIZE: {
-                    clear_status = ctx.pte_4kb(entry.phybase, entry.vbase,
-                                               static_cast<uint16_t>(entry.num_of_pages));
-                    if (clear_status != pages_clear_error_status::SUCCESS) goto sub_step_invalid;
-                    break;
-                }
-                default:
-                    goto page_size_invalid;
-                }
+                break;
             }
-            break;
+            case _2MB_SIZE: {
+                int rc = ctx.pde_2mb(entry.phybase, entry.vbase,
+                                     static_cast<uint16_t>(entry.num_of_pages));
+                if (rc < 0) return rc;
+                break;
+            }
+            case _4KB_SIZE: {
+                int rc = ctx.pte_4kb(entry.phybase, entry.vbase,
+                                     static_cast<uint16_t>(entry.num_of_pages));
+                if (rc < 0) return rc;
+                break;
+            }
+            default:
+                return -EINVAL;
+            }
         }
-        case congruence_level_4kb: {
-            for (int i = 0; i < 5; i++) {
-                auto& entry = package.entryies[i];
-                if (entry.page_size_in_byte != _4KB_SIZE) continue;
+        break;
+    }
+    case congruence_level_2mb: {
+        for (int i = 0; i < 5; i++) {
+            auto& entry = package.entryies[i];
+            if (entry.num_of_pages == 0) continue;
+            uint64_t psize = entry.page_size_in_byte;
+            if (psize == 0) return -EINVAL;
+            if ((entry.vbase % psize) != 0 || (entry.phybase % psize) != 0) {
+                return -EINVAL;
+            }
+            switch (entry.page_size_in_byte) {
+            case _2MB_SIZE: {
                 for (uint64_t j = 0; j < entry.num_of_pages; j++) {
-                    clear_status = ctx.pte_4kb(entry.phybase + j * _4KB_SIZE,
-                                               entry.vbase + j * _4KB_SIZE, 1);
-                    if (clear_status != pages_clear_error_status::SUCCESS) goto sub_step_invalid;
+                    int rc = ctx.pde_2mb(entry.phybase + j * _2MB_SIZE,
+                                         entry.vbase + j * _2MB_SIZE, 1);
+                    if (rc < 0) return rc;
                 }
+                break;
             }
-            break;
+            case _4KB_SIZE: {
+                int rc = ctx.pte_4kb(entry.phybase, entry.vbase,
+                                     static_cast<uint16_t>(entry.num_of_pages));
+                if (rc < 0) return rc;
+                break;
+            }
+            default:
+                return -EINVAL;
+            }
         }
-        default:
-            goto page_size_invalid;
-        }
-        occupyied_size -= interval.byte_cnt();
-        goto success;
-    } else {
-        fail.reason = COMMON_FAIL_REASONS::REASON_CODE_NOT_SUPPORT_LV5_PAGING;
-        return fail;
+        break;
     }
-
-success:
-    return success;
-page_size_invalid:
-    fatal.reason = COMMON_FATAL_REASONS::REASON_CODE_INVALID_PAGE_SIZE;
-    return fatal;
-bad_vmentry_unlock:
-    return fail;
-sub_step_invalid:
-    switch (clear_status) {
-    case pages_clear_error_status::TRY_TO_CLEAR_UNPRESENT_PAGE:
-        fatal.reason = disable_vmentry_results::FATAL_REASONS::REASON_CODE_TRY_TO_CLEAR_UNPRESENT_PAGE;
+    case congruence_level_4kb: {
+        for (int i = 0; i < 5; i++) {
+            auto& entry = package.entryies[i];
+            if (entry.page_size_in_byte != _4KB_SIZE) continue;
+            for (uint64_t j = 0; j < entry.num_of_pages; j++) {
+                int rc = ctx.pte_4kb(entry.phybase + j * _4KB_SIZE,
+                                     entry.vbase + j * _4KB_SIZE, 1);
+                if (rc < 0) return rc;
+            }
+        }
         break;
-    case pages_clear_error_status::TRY_TO_GET_SUB_PAGE_OF_HUGE_PAGE:
-        fatal.reason = COMMON_FATAL_REASONS::REASON_CODE_TRY_TO_GET_SUB_PAGE_IN_ATOM_PAGE;
-        break;
-    case pages_clear_error_status::CONSISTENCY_VIOLATION_WHEN_CLEAR_PAGE_TABLE_ENTRY:
-        fatal.reason = disable_vmentry_results::FATAL_REASONS::REASON_CODE_CONSISTENCY_VIOLATION_WHEN_CLEAR_PAGE_TABLE_ENTRY;
-        break;
+    }
     default:
-        fatal.reason = disable_vmentry_results::FATAL_REASONS::REASON_CODE_OTHER_PAGES_SET_FATAL;
+        return -EINVAL;
     }
-    return fatal;
+    occupyied_size -= interval.byte_cnt();
+    return 0;
 }
 
 /* ── TLB 失效（R-07）：当前 AS 逐页 invlpg；非当前 AS INVPCID type 3 ──
  * 与 protect_low_half_range 同口径；不改页表、不动 occupied_size。 */
-KURD_t AddressSpace::invalidate_low_half_range(uint64_t vpn, uint64_t npages)
+int AddressSpace::invalidate_low_half_range(uint64_t vpn, uint64_t npages)
 {
-    KURD_t success = default_success();
-    KURD_t fail = default_fail();
-    success.event_code = EVENT_CODE_INVALIDATE_TLB;
-    fail.event_code = EVENT_CODE_INVALIDATE_TLB;
-
     if (pglv_4_or_5 != PAGE_TBALE_LV::LV_4) {
-        fail.reason = COMMON_FAIL_REASONS::REASON_CODE_NOT_SUPPORT_LV5_PAGING;
-        return fail;
+        return -EOPNOTSUPP;
     }
-    if (npages == 0) return success;
+    if (npages == 0) return 0;
     if (vpn > (UINT64_MAX >> 12) || npages > (UINT64_MAX >> 12) - vpn) {
-        fail.reason = COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY;
-        return fail;
+        return -EINVAL;
     }
     const uint64_t start_vaddr = vpn << 12;
     const uint64_t end_vaddr   = start_vaddr + (npages << 12);
     if (start_vaddr < ADDR_VM_BOTTOM || end_vaddr > PAGE_LV4_USERSPACE_SIZE) {
-        fail.reason = COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY;
-        return fail;
+        return -EINVAL;
     }
 
     /* 两阶段：持 AS 写锁递增 epoch + 快照持有位图；出锁后再做本地刷新与
@@ -971,7 +881,7 @@ KURD_t AddressSpace::invalidate_low_half_range(uint64_t vpn, uint64_t npages)
         epoch = tlb_invalidate_prepare(target_mask);
     }
     tlb_invalidate_execute(vpn, npages, epoch, target_mask);
-    return success;
+    return 0;
 }
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -996,30 +906,20 @@ KURD_t AddressSpace::invalidate_low_half_range(uint64_t vpn, uint64_t npages)
  *
  * 不分配页、不改 VMA、不更新 occupied_size。
  * ════════════════════════════════════════════════════════════════════════ */
-KURD_t AddressSpace::protect_low_half_range(uint64_t vpn, uint64_t npages,
-                                             pgaccess access)
+int AddressSpace::protect_low_half_range(uint64_t vpn, uint64_t npages,
+                                         pgaccess access)
 {
-    KURD_t success = default_success();
-    KURD_t fail = default_fail();
-    KURD_t fatal = default_fatal();
-    success.event_code = EVENT_CODE_ENABLE_VMENTRY;
-    fail.event_code = EVENT_CODE_ENABLE_VMENTRY;
-    fatal.event_code = EVENT_CODE_ENABLE_VMENTRY;
-
     if (pglv_4_or_5 != PAGE_TBALE_LV::LV_4) {
-        fail.reason = COMMON_FAIL_REASONS::REASON_CODE_NOT_SUPPORT_LV5_PAGING;
-        return fail;
+        return -EOPNOTSUPP;
     }
-    if (npages == 0) return success;                 /* 空范围 = no-op */
+    if (npages == 0) return 0;                 /* 空范围 = no-op */
     if (vpn > (UINT64_MAX >> 12) || npages > (UINT64_MAX >> 12) - vpn) {
-        fail.reason = COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY;
-        return fail;
+        return -EINVAL;
     }
     const uint64_t start_vaddr = vpn << 12;
     const uint64_t end_vaddr   = start_vaddr + (npages << 12);
     if (start_vaddr < ADDR_VM_BOTTOM || end_vaddr > PAGE_LV4_USERSPACE_SIZE) {
-        fail.reason = COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY;
-        return fail;
+        return -EINVAL;
     }
 
     const cache_table_idx_struct_t cache =
@@ -1051,14 +951,14 @@ KURD_t AddressSpace::protect_low_half_range(uint64_t vpn, uint64_t npages,
                 pdpt_base + pdpte_index * sizeof(PageTableEntryUnion);
             const uint64_t pdpte_raw = PHYACC_READU64(pdpte_addr);
             if (!(pdpte_raw & PageTableEntry::P_MASK)) continue;
-            if (pdpte_raw & PDPTE::PS_MASK) goto huge_page_unsupported;  /* 1GB */
+            if (pdpte_raw & PDPTE::PS_MASK) return -EOPNOTSUPP;  /* 1GB */
 
             const PageTableEntryUnion pdpte = { .raw = pdpte_raw };
             const phyaddr_t pde_base = (pdpte.pdpte.PD_addr << 12) & PHYS_ADDR_MASK;
             const uint64_t pde_addr = pde_base + pde_index * sizeof(PageTableEntryUnion);
             const uint64_t pde_raw = PHYACC_READU64(pde_addr);
             if (!(pde_raw & PageTableEntry::P_MASK)) continue;
-            if (pde_raw & PDE::PS_MASK) goto huge_page_unsupported;       /* 2MB */
+            if (pde_raw & PDE::PS_MASK) return -EOPNOTSUPP;       /* 2MB */
 
             const PageTableEntryUnion pde = { .raw = pde_raw };
             const phyaddr_t pt_base = (pde.pde.pt_addr << 12) & PHYS_ADDR_MASK;
@@ -1082,18 +982,13 @@ KURD_t AddressSpace::protect_low_half_range(uint64_t vpn, uint64_t npages,
 
     /* 出 AS 锁：本地精确刷新 + 定向远端 shootdown，等全部 ACK 才返回。 */
     tlb_invalidate_execute(vpn, npages, epoch, target_mask);
-    return success;
-
-huge_page_unsupported:
-    /* 大页无法在不拆分的前提下只改子范围权限；调用方应先避免大页 VMA。 */
-    fail.reason = COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY_CANT_SPLIT;
-    return fail;
+    return 0;
 }
 
 /* ════════════════════════════════════════════════════════════════════════
  * scan_clear_pte_dirty — 扫描并清除 4K present PTE 的 D 位（0.2.2.5 D0-1）
  *
- * 与 protect_low_half_range 同口径的边界校验与错误 KURD：
+ * 与 protect_low_half_range 同口径的边界校验与错误语义：
  *   · 只接受 4 级页表、页对齐范围（vpn/npages 参数本身按页号给出）、
  *     低半用户区 [ADDR_VM_BOTTOM, PAGE_LV4_USERSPACE_SIZE)；
  *   · 上级表项缺页 = 未映射跳过（非法）；1GB/2MB 大页 = FAIL
@@ -1107,38 +1002,29 @@ huge_page_unsupported:
  * 清 D 后不失效 TLB 会让处理器继续用缓存的 dirty=1 项，后续 store 不再回写
  * D 位，因此 TLB 失效必须完成。
  * ════════════════════════════════════════════════════════════════════════ */
-KURD_t AddressSpace::scan_clear_pte_dirty(uint64_t vpn, uint64_t npages,
+int AddressSpace::scan_clear_pte_dirty(uint64_t vpn, uint64_t npages,
                                           uint64_t* out_vpns, uint32_t cap,
                                           uint64_t* cursor, uint32_t* out_count)
 {
-    KURD_t success = default_success();
-    KURD_t fail = default_fail();
-    success.event_code = EVENT_CODE_INVALIDATE_TLB;
-    fail.event_code = EVENT_CODE_INVALIDATE_TLB;
-
     if (out_count != nullptr) *out_count = 0;
     if (pglv_4_or_5 != PAGE_TBALE_LV::LV_4) {
-        fail.reason = COMMON_FAIL_REASONS::REASON_CODE_NOT_SUPPORT_LV5_PAGING;
-        return fail;
+        return -EOPNOTSUPP;
     }
     if (cursor == nullptr || out_count == nullptr || out_vpns == nullptr ||
         cap == 0) {
-        fail.reason = COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY;
-        return fail;
+        return -EINVAL;
     }
     if (npages == 0) {
         *cursor = vpn;
-        return success;
+        return 0;
     }
     if (vpn > (UINT64_MAX >> 12) || npages > (UINT64_MAX >> 12) - vpn) {
-        fail.reason = COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY;
-        return fail;
+        return -EINVAL;
     }
     const uint64_t start_vaddr = vpn << 12;
     const uint64_t end_vaddr   = start_vaddr + (npages << 12);
     if (start_vaddr < ADDR_VM_BOTTOM || end_vaddr > PAGE_LV4_USERSPACE_SIZE) {
-        fail.reason = COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY;
-        return fail;
+        return -EINVAL;
     }
 
     const uint64_t end_vpn = vpn + npages;
@@ -1146,7 +1032,7 @@ KURD_t AddressSpace::scan_clear_pte_dirty(uint64_t vpn, uint64_t npages,
     if (cur < vpn) cur = vpn;
     if (cur >= end_vpn) {
         *cursor = end_vpn;
-        return success;
+        return 0;
     }
 
     uint32_t n = 0;
@@ -1208,7 +1094,7 @@ KURD_t AddressSpace::scan_clear_pte_dirty(uint64_t vpn, uint64_t npages,
 
     /* 出 AS 写锁：对本次已清 D 的连续 vpn 区间做 TLB 失效（本地精确刷新 +
      * 定向跨核 shootdown 等 ACK）。out_vpns 按扫描升序，天然有序。 */
-    KURD_t inv_err = success;
+    int inv_err = 0;
     bool inv_failed = false;
     uint32_t i = 0;
     while (i < n) {
@@ -1218,8 +1104,8 @@ KURD_t AddressSpace::scan_clear_pte_dirty(uint64_t vpn, uint64_t npages,
                out_vpns[i + r_len] == r_start + r_len) {
             ++r_len;
         }
-        KURD_t ik = invalidate_low_half_range(r_start, r_len);
-        if (!inv_failed && error_kurd(ik)) {
+        int ik = invalidate_low_half_range(r_start, r_len);
+        if (!inv_failed && ik < 0) {
             inv_err = ik;
             inv_failed = true;
         }
@@ -1227,8 +1113,7 @@ KURD_t AddressSpace::scan_clear_pte_dirty(uint64_t vpn, uint64_t npages,
     }
 
     if (huge) {
-        fail.reason = COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY_CANT_SPLIT;
-        return fail;
+        return -EOPNOTSUPP;
     }
-    return inv_failed ? inv_err : success;
+    return inv_failed ? inv_err : 0;
 }

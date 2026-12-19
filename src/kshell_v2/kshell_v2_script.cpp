@@ -787,11 +787,9 @@ const kshell_v2_frontend* kshell_v2_script_frontend(void)
     const uint64_t buf_bytes = align_up(size, 4096);
     phyaddr_t buf_pa = 0;
     {
-        KURD_t kurd{};
-        buf_pa = FreePagesAllocator::alloc(
-            buf_bytes, BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, kurd);
-        if (buf_pa == 0 || buf_pa == FreePagesAllocator::INVALID_ALLOC_BASE ||
-            error_kurd(kurd))
+        int alloc_rc = FreePagesAllocator::alloc(
+            buf_bytes, BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, &buf_pa);
+        if (buf_pa == 0 || alloc_rc < 0)
         {
             vfs_file_put(f);
             vfs_view_put(view);
@@ -842,10 +840,10 @@ const kshell_v2_frontend* kshell_v2_script_frontend(void)
     //    （state 缓存保证 state==1/2 都会短路，不会重复分配）。
     //    生命周期到本次 boot 结束：finish=RESET 直接复位，无回收窗口，不做 free。
     {
-        KURD_t kurd{};
-        const phyaddr_t pa = FreePagesAllocator::alloc(
-            sizeof(script_ctx), BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, kurd);
-        if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE || error_kurd(kurd))
+        phyaddr_t pa = 0;
+        int alloc_rc = FreePagesAllocator::alloc(
+            sizeof(script_ctx), BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, &pa);
+        if (pa == 0 || alloc_rc < 0)
         {
             (void)FreePagesAllocator::free(buf_pa, buf_bytes, true);
             state = 2;

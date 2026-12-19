@@ -1,6 +1,6 @@
 #pragma once
 #include "memory/memory_base.h"
-#include "abi/os_error_definitions.h"
+#include <cerrno>
 
 // ════════════════════════════════════════════════════════════════
 // pgtable_page — 页表页专用分配/释放轮子（4KB 物理页，页表页身份）
@@ -22,11 +22,27 @@
 //     设计上永驻，不允许释放（调用方保证）。
 // ════════════════════════════════════════════════════════════════
 
-// 分配一页页表页（4KB）。成功：返回物理基址（已清零）；失败：返回 0 并填 kurd。
-phyaddr_t pgtable_page_alloc(buddy_alloc_params params, KURD_t& kurd);
+/*
+ * 分配一页页表页（4KB，已清零）。
+ * 返回：
+ *   0        成功，*out_phyaddr 为物理基址（4K 对齐，非 0）
+ *   -EINVAL  out_phyaddr 空
+ *   -ENOMEM  物理页分配失败（早期账本无空间或 FPA 无空闲块）
+ *   -EIO     底层分配/账本一致性失败
+ * 失败副作用：无（*out_phyaddr 置 0）。
+ */
+int pgtable_page_alloc(buddy_alloc_params params, phyaddr_t* out_phyaddr);
 
-// 归还一页页表页。early 阶段为 no-op（页表页永驻）；运行时走 FPA。
-KURD_t pgtable_page_free(phyaddr_t base);
+/*
+ * 归还一页页表页。early 阶段为 no-op（页表页永驻）；运行时走 FPA。
+ * 返回：
+ *   0        成功（含 early no-op）
+ *   -EINVAL  非页对齐/非法参数/重复释放
+ *   -ERANGE  地址不归属 FPA 区间
+ *   -EIO     账本/BCB 归还失败
+ * 失败副作用：无（失败时不递减 live 计数）。
+ */
+int pgtable_page_free(phyaddr_t base);
 
 /**
  * 当前 kernel 侧页表页 live 数（kshell `meminfo` 的 MMU 段用）。

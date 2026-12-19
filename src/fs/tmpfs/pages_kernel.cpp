@@ -20,10 +20,9 @@
 
 extern "C" uint64_t tmpfs_frame_alloc()
 {
-    KURD_t kurd{};
-    const phyaddr_t paddr = FreePagesAllocator::alloc(
-        TMPFS_PAGE_SIZE, BUDDY_ALLOC_EXACT, page_state_t::user_file, kurd);
-    if (paddr == 0 || paddr == FreePagesAllocator::INVALID_ALLOC_BASE) return 0;
+    phyaddr_t paddr = 0;
+    int alloc_rc = FreePagesAllocator::alloc(TMPFS_PAGE_SIZE, BUDDY_ALLOC_EXACT, page_state_t::user_file, &paddr);
+    if (paddr == 0 || alloc_rc < 0) return 0;
     return static_cast<uint64_t>(paddr);
 }
 

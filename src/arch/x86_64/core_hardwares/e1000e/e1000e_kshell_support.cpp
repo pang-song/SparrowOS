@@ -250,14 +250,14 @@ bool ensure_frame_buffer(uint16_t len)
     if (g_frame_pa == 0) {
         buddy_alloc_params params = BUDDY_ALLOC_DEFAULT_FLAG;
         params.align_log2 = 12;
-        KURD_t kurd{};
-        g_frame_pa = FreePagesAllocator::alloc(
-            kFrameBufferBytes, params, page_state_t::kernel_pinned, kurd);
-        if (g_frame_pa == 0 || g_frame_pa == FreePagesAllocator::INVALID_ALLOC_BASE ||
-            error_kurd(kurd)) {
+        phyaddr_t frame_pa = 0;
+        int alloc_rc = FreePagesAllocator::alloc(
+            kFrameBufferBytes, params, page_state_t::kernel_pinned, &frame_pa);
+        if (alloc_rc < 0 || frame_pa == 0) {
             g_frame_pa = 0;
             return false;
         }
+        g_frame_pa = frame_pa;
         g_frame_va = reinterpret_cast<uint8_t*>(
             static_cast<uintptr_t>(PHYACC_VA(g_frame_pa)));
         g_frame_bytes = kFrameBufferBytes;

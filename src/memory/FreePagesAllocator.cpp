@@ -1,4 +1,5 @@
 #include "memory/FreePagesAllocator.h"
+#include <cerrno>
 #include "memory/all_pages_arr.h"
 #include "memory/page_frame_state_mgr.h"
 #include "arch/x86_64/Interrupt_system/Interrupt.h"
@@ -20,73 +21,7 @@ static uint64_t fpa_get_cpu_count()
 {
 return logical_processor_count;
 }
-
-static void fpa_wrapped_pgs_vfree(void* addr, uint64_t pages)
-{
-#ifdef KERNEL_MODE
-    __wrapped_pgs_vfree(addr, pages);
-#endif
-#ifdef USER_MODE
-    (void)addr;
-    size_t bytes = static_cast<size_t>(pages) * 4096;
-    void* tmp = malloc(bytes ? bytes : 1);
-    (void)tmp;
-#endif
 }
-
-static void* fpa_wrapped_pgs_valloc(KURD_t* kurd, uint64_t pages, page_state_t state, uint8_t align_log2)
-{
-#ifdef KERNEL_MODE
-    return __wrapped_pgs_valloc(kurd, pages, state, align_log2,
-                                "fpa_wrapped_pgs_valloc");
-#endif
-#ifdef USER_MODE
-    (void)state;
-    (void)align_log2;
-    if (kurd) {
-        *kurd = KURD_t();
-    }
-    size_t bytes = static_cast<size_t>(pages) * 4096;
-    void* ptr = malloc(bytes ? bytes : 1);
-    if (!ptr && kurd) {
-        kurd->result = result_code::FAIL;
-        kurd->level = level_code::ERROR;
-    }
-    return ptr;
-#endif
-}
-}
-KURD_t FreePagesAllocator::default_kurd()
-{
-    return KURD_t(
-            0, 0, module_code::MEMORY,
-            MEMMODULE_LOCATIONS::LOCATION_CODE_FREEPAGES_ALLOCATOR,
-            0, 0, err_domain::CORE_MODULE
-        );
-}
-KURD_t FreePagesAllocator::default_success()
-{
-    KURD_t kurd = default_kurd();
-    kurd.result = result_code::SUCCESS;
-    kurd.level = level_code::INFO;
-    return kurd;
-}
-KURD_t FreePagesAllocator::default_retry()
-{
-    KURD_t kurd = default_kurd();
-    kurd.result = result_code::RETRY;
-    kurd.level = level_code::INFO;
-    return kurd;
-}
-KURD_t FreePagesAllocator::default_error()
-{
-    return set_result_fail_and_error_level(default_kurd());
-}
-KURD_t FreePagesAllocator::default_fatal()
-{
-    return set_fatal_result_level(default_kurd());
-}
-
 uint64_t FreePagesAllocator::BCB_count;
 FreePagesAllocator::BuddyControlBlock*FreePagesAllocator::BCBS;
 fpa_stats* FreePagesAllocator::statistics_arr;
@@ -103,31 +38,20 @@ namespace {
     constexpr uint64_t FPA_MAX_PLAN_ENTRIES = 256;
     uint64_t g_all_avaliable_mem_accumulate = 0;
 }
-KURD_t FreePagesAllocator::Init(strategy_t strategy)
+int FreePagesAllocator::Init(strategy_t strategy)
 {
     g_all_avaliable_mem_accumulate = 0;
 
-    KURD_t success(
-        result_code::SUCCESS, 0, module_code::MEMORY,
-        MEMMODULE_LOCATIONS::LOCATION_CODE_FREEPAGES_ALLOCATOR,
-        MEMMODULE_LOCATIONS::FREEPAGES_ALLOCATOR::EVENT_CODE_INIT,
-        level_code::INFO, err_domain::CORE_MODULE
-    );
-    KURD_t fatal = set_fatal_result_level(success);
-
-    // 定容栈数组：不碰 new，计划规模在编译期有界；超限即 FATAL（FPA/INIT 原因码）。
+    // 定容栈数组：不碰 new，计划规模在编译期有界；超限即失败（-ENOMEM）。
     BCB_plan_entry cand[FPA_MAX_PLAN_ENTRIES];
     BCB_plan_entry plan[FPA_MAX_PLAN_ENTRIES];
     uint64_t cand_count = 0;
     uint64_t plan_count = 0;
 
-    auto fail_capacity = [&](const char* stage, uint64_t need) -> KURD_t {
-        fatal.reason =
-            MEMMODULE_LOCATIONS::FREEPAGES_ALLOCATOR::init_results::FATAL_REASONS::
-                FAIL_PLAN_CAPACITY_EXCEEDED;
+    auto fail_capacity = [&](const char* stage, uint64_t need) -> int {
         init_printk("[FPA::Init] plan capacity exceeded: stage=%s need=%lu cap=%lu",
                     stage, (unsigned long)need, (unsigned long)FPA_MAX_PLAN_ENTRIES);
-        return fatal;
+        return -ENOMEM;
     };
 
     // ── 数据源：page_frame_state_mgr 全量区间（零分配、零拷贝）──
@@ -136,7 +60,7 @@ KURD_t FreePagesAllocator::Init(strategy_t strategy)
     // order-0 叶子位图（允许内部肮脏）。
     const uint64_t iv_count = page_frame_state_mgr::intervals_count_get();
     if (iv_count == 0) {
-        return fatal;
+        return -ENOMEM;
     }
 
     // 放弃 memory_crumbs（空闲碎片设计废弃）：低于 min_bcb_order 的碎片直接丢弃，
@@ -146,7 +70,7 @@ KURD_t FreePagesAllocator::Init(strategy_t strategy)
     for (uint64_t i = 0; i < iv_count; ++i) {
         page_frame_state_mgr::interval_view_t iv{};
         if (!page_frame_state_mgr::interval_at(i, &iv))
-            return fatal;
+            return -EIO;
         const phyaddr_t seg_base = iv.base;
         const uint64_t  seg_size = iv.numof4kbpgs << 12;
         init_printk("  iv[%lu] base=0x%lx size=0x%lx end=0x%lx",
@@ -193,7 +117,7 @@ KURD_t FreePagesAllocator::Init(strategy_t strategy)
     }
 
     if (cand_count == 0) {
-        return fatal;
+        return -ENOMEM;
     }
     init_printk("[FPA::Init] candidates total=%lu cap=%lu",
                 (unsigned long)cand_count, (unsigned long)FPA_MAX_PLAN_ENTRIES);
@@ -235,18 +159,20 @@ KURD_t FreePagesAllocator::Init(strategy_t strategy)
                 };
             }
         }
-    } else {
+    } else if (strategy.strategy == INIT_STRATEGY_BEST_ALIGN_FIT) {
         init_printk("[FPA::Init] strategy=BEST_ALIGN_FIT (no split)");
         for (uint64_t ci = 0; ci < cand_count; ++ci) {
             if (plan_count >= FPA_MAX_PLAN_ENTRIES)
                 return fail_capacity("plan(best_fit)", plan_count + 1);
             plan[plan_count++] = cand[ci];
         }
+    } else {
+        return -EINVAL;
     }
 
     init_printk("[FPA::Init] after strategy: plan_count=%lu", (unsigned long)plan_count);
     if (plan_count == 0) {
-        return fatal;
+        return -ENOMEM;
     }
 
     // 原地插入排序：保证 BCBS 数组按 base 单调递增。
@@ -276,7 +202,7 @@ KURD_t FreePagesAllocator::Init(strategy_t strategy)
     if (bitmap_pool_pa == 0) {
         init_printk("[FPA::Init] bitmap pool OOM (%lu bytes)",
                     (unsigned long)bitmap_pool_bytes);
-        return fatal;
+        return -ENOMEM;
     }
     const uint64_t bitmap_pool_base = PHYACC_VA(bitmap_pool_pa);
     const uint64_t bitmap_pool_size = bitmap_pool_bytes;
@@ -296,7 +222,7 @@ KURD_t FreePagesAllocator::Init(strategy_t strategy)
         if (bcb_storage_pa == 0) {
             init_printk("[FPA::Init] BCB storage OOM (%lu bytes)",
                         (unsigned long)bcb_storage_bytes);
-            return fatal;
+            return -ENOMEM;
         }
         BCBS = reinterpret_cast<BuddyControlBlock*>(PHYACC_VA(bcb_storage_pa));
         init_printk("[FPA::Init] BCB storage: pa=0x%lx pages=%lu",
@@ -308,10 +234,7 @@ KURD_t FreePagesAllocator::Init(strategy_t strategy)
     // 之后才分配会让 BCB 误以为这些页仍是 free，从而被二次发出去。
     const uint64_t processor_count = fpa_get_cpu_count();
     if (processor_count == 0) {
-        fatal.reason =
-            MEMMODULE_LOCATIONS::FREEPAGES_ALLOCATOR::init_results::FATAL_REASONS::
-                FAIL_THREAD_COUNT_ZERO;
-        return fatal;
+        return -EINVAL;
     }
     {
         const uint64_t stats_bytes = processor_count * sizeof(fpa_stats);
@@ -321,7 +244,7 @@ KURD_t FreePagesAllocator::Init(strategy_t strategy)
         if (stats_pa == 0) {
             init_printk("[FPA::Init] fpa_stats storage OOM (%lu bytes)",
                         (unsigned long)stats_bytes);
-            return fatal;
+            return -ENOMEM;
         }
         statistics_arr = reinterpret_cast<fpa_stats*>(PHYACC_VA(stats_pa));
         __builtin_memset(statistics_arr, 0, stats_bytes);
@@ -334,7 +257,7 @@ KURD_t FreePagesAllocator::Init(strategy_t strategy)
         if (pref_pa == 0) {
             init_printk("[FPA::Init] preferred bcb idx storage OOM (%lu bytes)",
                         (unsigned long)pref_bytes);
-            return fatal;
+            return -ENOMEM;
         }
         processors_preffered_bcb_idx = reinterpret_cast<uint64_t*>(PHYACC_VA(pref_pa));
         ksetmem_64(processors_preffered_bcb_idx, ~0ULL, pref_bytes);
@@ -380,7 +303,7 @@ KURD_t FreePagesAllocator::Init(strategy_t strategy)
     BCB_count = constructed;
     if (BCB_count == 0) {
         init_printk("[FPA::Init] no BCB constructed due to bitmap pool shortage");
-        return fatal;
+        return -ENOMEM;
     }
 
     uint64_t bcb_total_span = 0;
@@ -402,7 +325,7 @@ KURD_t FreePagesAllocator::Init(strategy_t strategy)
                                     ? (g_all_avaliable_mem_accumulate - bcb_total_span) : 0));
 
     page_frame_state_mgr::early_alloc_close();
-    return success;
+    return 0;
 }
 uint8_t size_to_order(uint64_t size)
 {
@@ -434,26 +357,19 @@ uint8_t size_to_order(uint64_t size)
     return 63 - __builtin_clzll(np2);
 }
 
-phyaddr_t FreePagesAllocator::alloc
-    (   
-    uint64_t size, 
+int FreePagesAllocator::alloc
+    (
+    uint64_t size,
     buddy_alloc_params params,
     page_state_t interval_type,
-    KURD_t&kurd
+    phyaddr_t* out_base
 )
 {
+    if (out_base == nullptr) return -EINVAL;
+    *out_base = 0;
+
     constexpr uint16_t try_fail_max = 0x40;
     uint16_t retry_rounds = 0;
-
-    KURD_t success = default_success();
-    KURD_t fail = default_error();
-    KURD_t retry = default_retry();
-
-    success.event_code = MEMMODULE_LOCATIONS::FREEPAGES_ALLOCATOR::EVENT_CODE_ALLOC;
-    fail.event_code = MEMMODULE_LOCATIONS::FREEPAGES_ALLOCATOR::EVENT_CODE_ALLOC;
-    retry.event_code = MEMMODULE_LOCATIONS::FREEPAGES_ALLOCATOR::EVENT_CODE_ALLOC;
-
-    using namespace MEMMODULE_LOCATIONS::FREEPAGES_ALLOCATOR::alloc_results;
 
     uint64_t processor_count = fpa_get_cpu_count();
     if (processor_count == 0) {
@@ -478,31 +394,25 @@ phyaddr_t FreePagesAllocator::alloc
     };
 
     if (size == 0) {
-        kurd = fail;
-        kurd.reason = FAIL_REASONS::FAIL_REASON_CODE_INVALID_SIZE;
         if (stat_ptr) {
             stat_ptr->alloc_fail++;
         }
         finalize_stats();
-        return INVALID_ALLOC_BASE;
+        return -EINVAL;
     }
     if (params.numa != 0) {
-        kurd = fail;
-        kurd.reason = FAIL_REASONS::FAIL_REASON_CODE_NUMA_NOT_SUPPORTED;
         if (stat_ptr) {
             stat_ptr->alloc_fail++;
         }
         finalize_stats();
-        return INVALID_ALLOC_BASE;
+        return -EOPNOTSUPP;
     }
     if (BCBS == nullptr || BCB_count == 0) {
-        kurd = fail;
-        kurd.reason = FAIL_REASONS::FAIL_REASON_CODE_NO_AVALIABLE_BCB;
         if (stat_ptr) {
             stat_ptr->alloc_fail++;
         }
         finalize_stats();
-        return INVALID_ALLOC_BASE;
+        return -ENOMEM;
     }
     if (stat_ptr) {
         stat_ptr->alloc_count++;
@@ -514,6 +424,7 @@ phyaddr_t FreePagesAllocator::alloc
     ksetmem_8(permanant_fail_map, 0, BCB_count);
     uint64_t permanent_fail_count = 0;
     bool saw_busy_candidate = false;
+    int last_err = -ENOMEM;
 
     auto make_session_level_permenant_fail = [&](uint64_t idx) {
         if (!permanant_fail_map[idx]) {
@@ -521,9 +432,9 @@ phyaddr_t FreePagesAllocator::alloc
             ++permanent_fail_count;
         }
     };
-    auto attempt_one_bcb = [&](uint64_t idx) -> phyaddr_t {
+    auto attempt_one_bcb = [&](uint64_t idx) -> int {
         if (idx >= BCB_count || permanant_fail_map[idx]) {
-            return INVALID_ALLOC_BASE;
+            return -ENOMEM;
         }
 
         ++scan_this_alloc;
@@ -535,13 +446,13 @@ phyaddr_t FreePagesAllocator::alloc
             const uint64_t bcb_span = 1ULL << (bcb.get_max_order() + 12);
             if (bcb_base + bcb_span > 0x100000000ULL) {
                 make_session_level_permenant_fail(idx);
-                return INVALID_ALLOC_BASE;
+                return -ENOMEM;
             }
         }
 
         if (!bcb.can_alloc(need_order)) {
             make_session_level_permenant_fail(idx);
-            return INVALID_ALLOC_BASE;
+            return -ENOMEM;
         }
 
         { spintrylock_try_guard _g(&bcb.lock);
@@ -550,15 +461,17 @@ phyaddr_t FreePagesAllocator::alloc
             if (stat_ptr) {
                 stat_ptr->lock_try_fail++;
             }
-            return INVALID_ALLOC_BASE;
+            return -EBUSY;
         }
 
-        phyaddr_t alloc_base = params.exact_alloc
-                                   ? bcb.allocate_exact_pages(size, kurd, params.align_log2)
-                                   : bcb.allocate_buddy_way(size, kurd, params.align_log2);
-        if (error_kurd(kurd)) {
+        phyaddr_t alloc_base = 0;
+        int rc = params.exact_alloc
+                     ? bcb.allocate_exact_pages(size, &alloc_base, params.align_log2)
+                     : bcb.allocate_buddy_way(size, &alloc_base, params.align_log2);
+        if (rc < 0) {
             make_session_level_permenant_fail(idx);
-            return INVALID_ALLOC_BASE;
+            last_err = rc;
+            return rc;
         }
 
         // 账本同步：idx_base_* 直写（O(1)，免区间二分）。pages_arr_base_idx 为 BCB
@@ -568,8 +481,13 @@ phyaddr_t FreePagesAllocator::alloc
             const uint64_t base_idx     = bcb.get_pages_arr_base_idx();
             if (base_idx == ~0ULL) {
                 make_session_level_permenant_fail(idx);
-                kurd = fail;
-                return INVALID_ALLOC_BASE;
+                last_err = -EIO;
+                if (params.exact_alloc) {
+                    (void)bcb.free_exact_pages(alloc_base, size);
+                } else {
+                    (void)bcb.free_buddy_way(alloc_base, size);
+                }
+                return -EIO;
             }
             if (page_frame_state_mgr::idx_base_state_set(base_idx + offset_pages,
                                                          page_count, interval_type) != 0) {
@@ -579,17 +497,17 @@ phyaddr_t FreePagesAllocator::alloc
                     (void)bcb.free_buddy_way(alloc_base, size);
                 }
                 make_session_level_permenant_fail(idx);
-                kurd = fail;
-                return INVALID_ALLOC_BASE;
+                last_err = -EIO;
+                return -EIO;
             }
         }
 
         if (preferred_idx_ptr) {
             *preferred_idx_ptr = idx;
         }
-        kurd = success;
+        *out_base = alloc_base;
         finalize_stats();
-        return alloc_base;
+        return 0;
         }
     };
 
@@ -599,9 +517,9 @@ phyaddr_t FreePagesAllocator::alloc
         if (preferred_idx_ptr) {
             const uint64_t preferred_idx = *preferred_idx_ptr;
             if (preferred_idx < BCB_count && !permanant_fail_map[preferred_idx]) {
-                phyaddr_t hit = attempt_one_bcb(preferred_idx);
-                if (hit != INVALID_ALLOC_BASE) {
-                    return hit;
+                int rc = attempt_one_bcb(preferred_idx);
+                if (rc == 0) {
+                    return 0;
                 }
             }
         }
@@ -613,20 +531,18 @@ phyaddr_t FreePagesAllocator::alloc
             if (preferred_idx_ptr && *preferred_idx_ptr < BCB_count && i == *preferred_idx_ptr) {
                 continue;
             }
-            phyaddr_t hit = attempt_one_bcb(i);
-            if (hit != INVALID_ALLOC_BASE) {
-                return hit;
+            int rc = attempt_one_bcb(i);
+            if (rc == 0) {
+                return 0;
             }
         }
 
         if (permanent_fail_count >= BCB_count) {
-            kurd = fail;
-            kurd.reason = FAIL_REASONS::FAIL_REASON_CODE_NO_AVALIABLE_BCB;
             if (stat_ptr) {
                 stat_ptr->alloc_fail++;
             }
             finalize_stats();
-            return INVALID_ALLOC_BASE;
+            return last_err;
         }
 
         if (params.try_lock_always_try) {
@@ -639,44 +555,27 @@ phyaddr_t FreePagesAllocator::alloc
         }
 
         if (saw_busy_candidate) {
-            kurd = retry;
-            kurd.reason = RETRY_REASONS::RETRY_REASON_CODE_TIME_OUT;
             if (stat_ptr) {
                 stat_ptr->alloc_fail++;
             }
             finalize_stats();
-            return INVALID_ALLOC_BASE;
+            return -EBUSY;
         }
 
-        kurd = retry;
-        kurd.reason = RETRY_REASONS::RETRY_REASON_CODE_TIME_OUT;
         if (stat_ptr) {
             stat_ptr->alloc_fail++;
         }
         finalize_stats();
-        return INVALID_ALLOC_BASE;
+        return -EBUSY;
     }
 }
-KURD_t FreePagesAllocator::free(phyaddr_t base, uint64_t size, bool exact)
+int FreePagesAllocator::free(phyaddr_t base, uint64_t size, bool exact)
 {
-    KURD_t success = default_success();
-    KURD_t fail = default_error();
-
-    success.event_code = MEMMODULE_LOCATIONS::FREEPAGES_ALLOCATOR::EVENT_CODE_FREE;
-    fail.event_code = MEMMODULE_LOCATIONS::FREEPAGES_ALLOCATOR::EVENT_CODE_FREE;
-
-    using namespace MEMMODULE_LOCATIONS::FREEPAGES_ALLOCATOR::free_results;
-    auto make_not_belong = [&]() -> KURD_t {
-        KURD_t r = fail;
-        r.reason = FAIL_REASONS::FAIL_REASON_CODE_BASE_NOT_BELONG;
-        return r;
-    };
-
     if (size == 0) {
-        return make_not_belong();
+        return -EINVAL;
     }
     if (BCBS == nullptr || BCB_count == 0) {
-        return make_not_belong();
+        return -ENODEV;
     }
 
     // BCBS 按 base 单调递增：先二分找最后一个 base <= addr 的 BCB。
@@ -692,7 +591,7 @@ KURD_t FreePagesAllocator::free(phyaddr_t base, uint64_t size, bool exact)
         }
     }
     if (lo == 0) {
-        return make_not_belong();
+        return -ERANGE;
     }
     const uint64_t bcb_idx = lo - 1;
     BuddyControlBlock& bcb = BCBS[bcb_idx];
@@ -701,17 +600,20 @@ KURD_t FreePagesAllocator::free(phyaddr_t base, uint64_t size, bool exact)
     const uint8_t bcb_order = bcb.get_max_order();
     const uint64_t bcb_span = (bcb_order < 52) ? (1ULL << (bcb_order + 12)) : 0;
     if (bcb_span == 0) {
-        return make_not_belong();
+        return -ERANGE;
     }
     if (base < bcb_base || base >= (bcb_base + bcb_span)) {
-        return make_not_belong();
+        return -ERANGE;
+    }
+    if ((base & 0xFFF) != 0 || (size & 0xFFF) != 0) {
+        return -EINVAL;
     }
 
     { spintrylock_spin_guard _g(bcb.lock);
-    KURD_t bcb_kurd = exact ? bcb.free_exact_pages(base, size)
-                            : bcb.free_buddy_way(base, size);
-    if (error_kurd(bcb_kurd)) {
-        return bcb_kurd;
+    int rc = exact ? bcb.free_exact_pages(base, size)
+                   : bcb.free_buddy_way(base, size);
+    if (rc < 0) {
+        return rc;
     }
     }
 
@@ -720,12 +622,12 @@ KURD_t FreePagesAllocator::free(phyaddr_t base, uint64_t size, bool exact)
         const uint64_t offset_pages = (base - bcb_base) >> 12;
         const uint64_t base_idx     = bcb.get_pages_arr_base_idx();
         if (base_idx == ~0ULL) {
-            return make_not_belong();
+            return -EIO;
         }
         if (page_frame_state_mgr::idx_base_state_set(base_idx + offset_pages,
                                                      (size + 4095) >> 12,
                                                      page_state_t::free) != 0) {
-            return make_not_belong();
+            return -EIO;
         }
     }
 
@@ -740,7 +642,7 @@ KURD_t FreePagesAllocator::free(phyaddr_t base, uint64_t size, bool exact)
     if (statistics_arr != nullptr) {
         statistics_arr[pid].free_count++;
     }
-    return success;
+    return 0;
 }
 // 归还「预先占用」的连续物理页区间（initramfs 等 init 时代登记页）。
 // 设计要点：
@@ -754,33 +656,21 @@ KURD_t FreePagesAllocator::free(phyaddr_t base, uint64_t size, bool exact)
 //      free_count++、preferred BCB 指向最后一段。
 //   4) 调用前提：boot 期单线程（B4 位于 kernel_start 早期，AP 未启、IF=0）；
 //      若未来运行期并发使用需额外全局串行化。
-KURD_t FreePagesAllocator::free_range(phyaddr_t base, uint64_t size,
-                                      page_state_t expected_state)
+int FreePagesAllocator::free_range(phyaddr_t base, uint64_t size,
+                                   page_state_t expected_state)
 {
-    KURD_t success = default_success();
-    KURD_t fail = default_error();
-    success.event_code = MEMMODULE_LOCATIONS::FREEPAGES_ALLOCATOR::EVENT_CODE_FREE;
-    fail.event_code = MEMMODULE_LOCATIONS::FREEPAGES_ALLOCATOR::EVENT_CODE_FREE;
-
-    using namespace MEMMODULE_LOCATIONS::FREEPAGES_ALLOCATOR::free_results;
-    auto make_bad_range = [&]() -> KURD_t {
-        KURD_t r = fail;
-        r.reason = FAIL_REASONS::FAIL_REASON_CODE_BASE_NOT_BELONG;
-        return r;
-    };
-
     if (size == 0 || (base & 0xFFF) != 0 || (size & 0xFFF) != 0) {
         init_printk("[FPA] free_range rejected: bad base=0x%lx size=0x%lx "
                     "(need 4K aligned, nonzero)\n",
                     (unsigned long)base, (unsigned long)size);
-        return make_bad_range();
+        return -EINVAL;
     }
-    if (BCBS == nullptr || BCB_count == 0) return make_bad_range();
+    if (BCBS == nullptr || BCB_count == 0) return -ENODEV;
     const phyaddr_t end = base + size;
     if (end < base) {
         init_printk("[FPA] free_range rejected: overflow base=0x%lx size=0x%lx\n",
                     (unsigned long)base, (unsigned long)size);
-        return make_bad_range();
+        return -ERANGE;
     }
 
     // 二分找包含 addr 的 BCB：最后一个 base <= addr。
@@ -814,7 +704,7 @@ KURD_t FreePagesAllocator::free_range(phyaddr_t base, uint64_t size,
                             "(range base=0x%lx len=0x%lx)\n",
                             (unsigned long)cur, (unsigned long)base,
                             (unsigned long)size);
-                return make_bad_range();
+                return -ERANGE;
             }
             const phyaddr_t piece_hi =
                 (end < bbase + span) ? end : (bbase + span);
@@ -824,7 +714,7 @@ KURD_t FreePagesAllocator::free_range(phyaddr_t base, uint64_t size,
             if (base_idx == ~0ULL) {
                 init_printk("[FPA] free_range precheck: BCB[%lu] pages_arr_base_idx invalid\n",
                             (unsigned long)idx);
-                return make_bad_range();
+                return -EIO;
             }
             const uint64_t offset_pages = (cur - bbase) >> 12;
             const uint64_t pages = piece_len >> 12;
@@ -855,7 +745,7 @@ KURD_t FreePagesAllocator::free_range(phyaddr_t base, uint64_t size,
                             (unsigned)expected_state,
                             (unsigned)actual, (unsigned long)bad_pa,
                             found_bad ? "" : " (range/idx invalid)");
-                return make_bad_range();
+                return -EINVAL;
             }
             {
                 spintrylock_spin_guard _g(bcb.lock);
@@ -864,7 +754,7 @@ KURD_t FreePagesAllocator::free_range(phyaddr_t base, uint64_t size,
                                 "fully occupied: pa=0x%lx len=0x%lx\n",
                                 (unsigned long)idx, (unsigned long)cur,
                                 (unsigned long)piece_len);
-                    return make_bad_range();
+                    return -EINVAL;
                 }
             }
             cur = piece_hi;
@@ -877,22 +767,21 @@ KURD_t FreePagesAllocator::free_range(phyaddr_t base, uint64_t size,
         phyaddr_t cur = base;
         while (cur < end) {
             uint64_t idx = 0; phyaddr_t bbase = 0; uint64_t span = 0;
-            if (!locate_bcb(cur, &idx, &bbase, &span)) return make_bad_range();
+            if (!locate_bcb(cur, &idx, &bbase, &span)) return -ERANGE;
             const phyaddr_t piece_hi =
                 (end < bbase + span) ? end : (bbase + span);
             const uint64_t piece_len = piece_hi - cur;
             BuddyControlBlock& bcb = BCBS[idx];
-            KURD_t bcb_kurd{};
+            int bcb_rc = 0;
             {
                 spintrylock_spin_guard _g(bcb.lock);
-                bcb_kurd = bcb.free_range_pages(cur, piece_len);
-                if (error_kurd(bcb_kurd)) {
+                bcb_rc = bcb.free_range_pages(cur, piece_len);
+                if (bcb_rc < 0) {
                     init_printk("[FPA] free_range failed: BCB[%lu] free_range_pages "
-                                "pa=0x%lx len=0x%lx kurd=0x%lx\n",
+                                "pa=0x%lx len=0x%lx rc=%d\n",
                                 (unsigned long)idx, (unsigned long)cur,
-                                (unsigned long)piece_len,
-                                (unsigned long)kurd_get_raw(bcb_kurd));
-                    return bcb_kurd;
+                                (unsigned long)piece_len, bcb_rc);
+                    return bcb_rc;
                 }
             }
             const uint64_t base_idx = bcb.get_pages_arr_base_idx();
@@ -903,7 +792,7 @@ KURD_t FreePagesAllocator::free_range(phyaddr_t base, uint64_t size,
                     base_idx + offset_pages, pages, page_state_t::free) != 0) {
                 init_printk("[FPA] free_range ledger update failed: pa=0x%lx len=0x%lx\n",
                             (unsigned long)cur, (unsigned long)piece_len);
-                return make_bad_range();
+                return -EIO;
             }
             last_bcb_idx = idx;
             cur = piece_hi;
@@ -922,7 +811,7 @@ KURD_t FreePagesAllocator::free_range(phyaddr_t base, uint64_t size,
     uint64_t pid = fast_get_processor_id();
     if (pid >= cpu_count) pid %= cpu_count;
     if (statistics_arr != nullptr) statistics_arr[pid].free_count++;
-    return success;
+    return 0;
 }
 
 fpa_stats FreePagesAllocator::get_fpa_stats()

@@ -34,10 +34,11 @@ int user_task_init(task* t, process* p, uint64_t entry, uint64_t stack_top)
 
     // 内核栈：v0.0.0 先分配备用（syscall shadow / 未来懒分配要用）。
     if (!t->priv_stack_base) {
-        result_t out{};
-        t->priv_stack_base = stack_alloc(&out.kernel_result, DEFAULT_PRIVSTACK_PGS_COUNT,
-                                         "user_priv_stack");
-        if (out.kernel_result.result >= result_code::FAIL) return -ENOMEM;
+        vaddr_t stack = 0;
+        int stack_rc = stack_alloc(&stack, DEFAULT_PRIVSTACK_PGS_COUNT,
+                                   "user_priv_stack");
+        if (stack_rc < 0 || stack == 0) return -ENOMEM;
+        t->priv_stack_base = stack;
         t->priv_stack_pages = DEFAULT_PRIVSTACK_PGS_COUNT;
     }
 

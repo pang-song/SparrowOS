@@ -153,11 +153,9 @@ bool r8169_lookup_firmware(r8169_blob_desc* out, phyaddr_t* out_pa,
     const uint64_t size = static_cast<uint64_t>(st.st_size);
     const uint64_t alloc_bytes = (size + 4095ull) & ~4095ull;
 
-    KURD_t kurd{};
-    const phyaddr_t pa = FreePagesAllocator::alloc(
-        alloc_bytes, BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, kurd);
-    if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE ||
-        error_kurd(kurd)) {
+    phyaddr_t pa = 0;
+    int alloc_rc = FreePagesAllocator::alloc(alloc_bytes, BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, &pa);
+    if (pa == 0 || alloc_rc < 0) {
         pr_err("[netdev] r8169 fw: buffer alloc failed\n");
         vfs_file_put(f);
         vfs_view_put(view);

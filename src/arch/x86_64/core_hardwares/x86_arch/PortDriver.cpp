@@ -211,12 +211,11 @@ int serial_init_stage2() {
 
     // 服务线程要读 g_uart_runtime_ring，必须在线程创建之前就发布好。
     if (g_uart_runtime_ring == nullptr) {
-        KURD_t alloc_kurd{};
-        const phyaddr_t ring_pa = FreePagesAllocator::alloc(
+        phyaddr_t ring_pa = 0;
+        int alloc_rc = FreePagesAllocator::alloc(
             sizeof(tc_uart_ring), BUDDY_ALLOC_EXACT,
-            page_state_t::kernel_pinned, alloc_kurd);
-        if (ring_pa == 0 || ring_pa == FreePagesAllocator::INVALID_ALLOC_BASE ||
-            error_kurd(alloc_kurd)) {
+            page_state_t::kernel_pinned, &ring_pa);
+        if (alloc_rc < 0 || ring_pa == 0) {
             g_uart_runtime_service_create_lock.unlock();
             return -1;
         }

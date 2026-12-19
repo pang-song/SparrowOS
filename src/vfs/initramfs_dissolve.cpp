@@ -551,15 +551,14 @@ int initramfs_release()
 
     const uint64_t free_pages_before =
         FreePagesAllocator::get_free_bytes() >> 12;
-    const KURD_t fk = FreePagesAllocator::free_range(
+    const int fk = FreePagesAllocator::free_range(
         ramfs_lo, len, page_state_t::kernel_file_property);
-    if (error_kurd(fk)) {
+    if (fk < 0) {
         init_printk("[vfs] initramfs release failed: base=0x%llx len=0x%llx "
-                    "pages=%llu kurd=0x%llx\n",
+                    "pages=%llu rc=%d\n",
                     static_cast<unsigned long long>(ramfs_lo),
                     static_cast<unsigned long long>(len),
-                    static_cast<unsigned long long>(pages),
-                    static_cast<unsigned long long>(kurd_get_raw(fk)));
+                    static_cast<unsigned long long>(pages), fk);
         return -static_cast<int>(EIO_V);
     }
     const uint64_t free_pages_after =

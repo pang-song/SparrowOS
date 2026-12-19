@@ -330,12 +330,12 @@ ecams_container_t::ecams_container_t(MCFG_Table* mcfg){
         node.vminterval.access = ecam_mem_access;
         node.vminterval.vpn = 0;
 
-        KURD_t kurd = KURD_t();
         char ecam_name[64];
         klog::format_to(ecam_name, sizeof(ecam_name), "pcie%x_ecam",
                         (unsigned)e.PciSegmentGroupNumber);
-        vaddr_t vbase = Kspace_pinterval_alloc_and_map(node.vminterval, &kurd, ecam_name);
-        if (vbase == 0 || error_kurd(kurd)) {
+        vaddr_t vbase = 0;
+        int map_rc = Kspace_pinterval_alloc_and_map(node.vminterval, &vbase, ecam_name);
+        if (map_rc < 0 || vbase == 0) {
             continue;
         }
         node.vminterval.vpn = vbase >> 12;

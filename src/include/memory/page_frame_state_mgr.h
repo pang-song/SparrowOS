@@ -24,7 +24,7 @@
 //   - 纯索引型（idx_base_*）：直接操作 pages_arr 内部条目下标，刻意不做
 //     跨 interval 检查，只做越界校验。
 //
-// 错误约定（开发期）：SRC_LOC() 应急盖戳（见 abi/src_loc.h），不编排 KURD。
+// 错误约定（开发期）：SRC_LOC() 应急盖戳（见 abi/src_loc.h），不编排语义错误树。
 //   adopt/state_set/state_query/idx_base_state_* → loc_code_t：0=成功，非0=SRC_LOC()。
 //   early_alloc → phyaddr_t：成功=物理基址，失败=0。
 // ════════════════════════════════════════════════════════════════
@@ -129,10 +129,11 @@ public:
 
 // ── 页级分配包装（迁移期保留于此；后续可归 FPA / out_surfaces）──
 extern "C" {
-    void* __wrapped_pgs_valloc(KURD_t* kurd_out, uint64_t _4kbpgscount,
-                               page_state_t TYPE, uint8_t alignment_log2,
-                               const char* interval_name);
-    KURD_t __wrapped_pgs_vfree(void* vbase, uint64_t _4kbpgscount);
-    vaddr_t stack_alloc(KURD_t* kurd_out, uint64_t _4kbpgscount,
-                        const char* interval_name);
+    /* 契约同 memory/all_pages_arr.h：int rc + 出参，0 成功 / 负 errno。 */
+    int __wrapped_pgs_valloc(void** out_va, uint64_t _4kbpgscount,
+                             page_state_t TYPE, uint8_t alignment_log2,
+                             const char* interval_name);
+    int __wrapped_pgs_vfree(void* vbase, uint64_t _4kbpgscount);
+    int stack_alloc(vaddr_t* out_base, uint64_t _4kbpgscount,
+                    const char* interval_name);
 }

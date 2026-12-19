@@ -17,8 +17,8 @@
  * `::operator new`（它失败时 panic_v2）。ravenfs 分配器的失败原子
  * （树/位图一位不动 + RC_ERR_STATE）完全建立在这个契约上；如果这里 panic，
  * 「卷太碎 / 堆不够」会从可回滚错误变成停机。所以本 TU 直接走 kpoolmemmgr
- * 的 KURD 接口 `__wrapped_heap_alloc`（它负责在 kalloc 期间关中断），
- * 由这里把 KURD/空指针统一翻译成 nullptr。
+ * 的 `__wrapped_heap_alloc`（它负责在 kalloc 期间关中断），
+ * 由这里把负 errno/空指针统一翻译成 nullptr。
  */
 #include <cstdarg>
 #include <cstddef>
@@ -57,10 +57,9 @@ bool platform_dma_alloc(uint64_t bytes, uint32_t align, dma_mem* out)
     buddy_alloc_params params = BUDDY_ALLOC_DEFAULT_FLAG;
     params.align_log2 = (uint8_t)align_log2;
 
-    KURD_t kurd{};
-    const phyaddr_t pa = FreePagesAllocator::alloc(
-        pages << 12, params, page_state_t::kernel_pinned, kurd);
-    if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE) {
+    phyaddr_t pa = 0;
+    int alloc_rc = FreePagesAllocator::alloc(pages << 12, params, page_state_t::kernel_pinned, &pa);
+    if (pa == 0 || alloc_rc < 0) {
         return false;
     }
 
@@ -131,7 +130,7 @@ void platform_time_now(wall_clock_point_t* out)
  * rfs_env_t 装配（生产路径）
  * ══════════════════════════════════════════════════════════════════
  * 与 init / panic 两份同构，差别只在底层出口：
- *   page   → FreePagesAllocator（kernel_pinned，OOM 通过 KURD 上报）
+ *   page   → FreePagesAllocator（kernel_pinned，OOM 通过负 errno 上报）
  *   window → PHYACC_VA（main_window_vbase）
  *   heap   → kpoolmemmgr（__wrapped_heap_alloc，失败返 nullptr，不 panic）
  * ══════════════════════════════════════════════════════════════════ */
@@ -194,11 +193,9 @@ phyaddr_t fpa_alloc_pages(uint64_t pgcount, uint8_t align_byte_log2, bool zero)
     buddy_alloc_params params = BUDDY_ALLOC_DEFAULT_FLAG;
     params.align_log2 = align_byte_log2;
 
-    KURD_t kurd{};
-    const phyaddr_t pa = FreePagesAllocator::alloc(
-        pgcount << page_space_4k::pg_size_log2, params,
-        page_state_t::kernel_pinned, kurd);
-    if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE) return 0;
+    phyaddr_t pa = 0;
+    int alloc_rc = FreePagesAllocator::alloc(pgcount << page_space_4k::pg_size_log2, params, page_state_t::kernel_pinned, &pa);
+    if (pa == 0 || alloc_rc < 0) return 0;
 
     if (zero) {
         auto* z = reinterpret_cast<volatile uint8_t*>(
@@ -287,9 +284,9 @@ void* heap_alloc_aligned(uint64_t size, uint8_t align_log2)
     alloc_flags_t flags = default_flags;
     flags.align_require_log2 = align_log2;
 
-    KURD_t kurd{};
-    void* p = __wrapped_heap_alloc(size, &kurd, flags);
-    if (error_kurd(kurd) || p == nullptr) {
+    void* p = nullptr;
+    int heap_rc = __wrapped_heap_alloc(size, &p, flags);
+    if (heap_rc < 0 || p == nullptr) {
         if (p != nullptr) __wrapped_heap_free(p);   /* 理论不可达：防御 */
         return nullptr;
     }

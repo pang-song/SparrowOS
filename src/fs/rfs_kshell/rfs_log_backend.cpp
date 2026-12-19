@@ -758,16 +758,15 @@ bool dump_kernel_ring_file(volume_slot* vs, const char* path, kglog_result& out)
         uint64_t  bytes;
         ~stage_guard_t()
         {
-            if (pa != 0 && pa != FreePagesAllocator::INVALID_ALLOC_BASE) {
+            if (pa != 0) {
                 (void)FreePagesAllocator::free(pa, bytes, /*exact=*/true);
             }
         }
     };
 
-    KURD_t alloc_kurd{};
-    const phyaddr_t stage_pa = FreePagesAllocator::alloc(
-        need, BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, alloc_kurd);
-    if (stage_pa == 0 || stage_pa == FreePagesAllocator::INVALID_ALLOC_BASE) {
+    phyaddr_t stage_pa = 0;
+    int alloc_rc = FreePagesAllocator::alloc(need, BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, &stage_pa);
+    if (stage_pa == 0 || alloc_rc < 0) {
         copy_str(out.reason, sizeof(out.reason), "no_space");
         copy_str(out.detail, sizeof(out.detail), "stage_alloc");
         return false;

@@ -162,22 +162,17 @@ bool nm_restore(task* t)
         // 64 B 对齐：kpool 的 addr = vbase + (bit_idx+1)*8；align_log2=6 时
         // 它把 (bit_idx+1) 对齐到 8 的倍数（align_shift = 6-3 = 3），
         // 且 vbase 是页对齐堆基址 ⇒ 用户指针天然 64 B 对齐。
-        result_t alloc_out{};
         const alloc_flags_t flags = {
             .is_when_realloc_force_new_addr   = false,
             .align_require_log2               = 6,
         };
-        void* p = kpoolmemmgr_t::kalloc(g_fpu.area_size, alloc_out.kernel_result, flags);
-        // kalloc 的失败契约（kpoolmemmgr.cpp::kalloc 全部失败出口）：
-        // 一律 no_succes_report = 失败结果且返回 nullptr；成功出口只可能
-        // 在 success_all(contain) 时返回非空。所以 nullptr 已足够判失败，
-        // 再并上 result 字段检查是防御性双判据。失败时不要 kfree（未分配）。
-        if (p == nullptr || alloc_out.kernel_result.result >= result_code::FAIL) {
-            pr_err("[fpu] lazy alloc failed tid=%llu size=%u result=%u reason=%u\n",
+        void* p = nullptr;
+        int alloc_rc = kpoolmemmgr_t::kalloc(g_fpu.area_size, &p, flags);
+        // kalloc 失败契约：rc<0 且 *out=nullptr；失败时不要 kfree（未分配）。
+        if (alloc_rc < 0 || p == nullptr) {
+            pr_err("[fpu] lazy alloc failed tid=%llu size=%u rc=%d\n",
                    (unsigned long long)t->get_tid(),
-                   (unsigned)g_fpu.area_size,
-                   (unsigned)alloc_out.kernel_result.result,
-                   (unsigned)alloc_out.kernel_result.reason);
+                   (unsigned)g_fpu.area_size, alloc_rc);
             return false;    // #NM 侧走斩杀，不 panic 整机（R6）
         }
         if (((uint64_t)p & 63ull) != 0) {

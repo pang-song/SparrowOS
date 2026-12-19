@@ -102,43 +102,12 @@ void utlb_stats_reset()
         __atomic_store_n(&cx->utlb_ipi_miss, 0, __ATOMIC_RELAXED);
     }
 }
-using namespace MEMMODULE_LOCATIONS::ADDRESSPACE_EVENTS;
-KURD_t AddressSpace::default_kurd()
+int AddressSpace::invalidate_tlb_of_VM_desc(kernel_vm_desc desc, tlb_invalidate_flags flags)
 {
-    return KURD_t(0,0,module_code::MEMORY,MEMMODULE_LOCATIONS::LOCATION_CODE_ADDRESSPACE,0,0,err_domain::CORE_MODULE);
-}
-KURD_t AddressSpace::default_success()
-{
-    KURD_t success=default_kurd();
-    success.result=result_code::SUCCESS;
-    success.level=level_code::INFO;
-    return success;
-}
-KURD_t AddressSpace::default_fail()
-{
-    KURD_t fail=default_kurd();
-    fail=set_result_fail_and_error_level(fail);
-    return fail;
-}
-KURD_t AddressSpace::default_fatal()
-{
-    KURD_t fatal=default_kurd();
-    fatal=set_fatal_result_level(fatal);
-    return fatal;
-}
-KURD_t AddressSpace::invalidate_tlb_of_VM_desc(kernel_vm_desc desc, tlb_invalidate_flags flags)
-{
-    KURD_t success=default_success();
-   KURD_t fail=default_fail();
-   KURD_t fatal=default_fatal();
-   success.event_code=EVENT_CODE_INVALIDATE_TLB;
-   fail.event_code=EVENT_CODE_INVALIDATE_TLB;
-   fatal.event_code=EVENT_CODE_INVALIDATE_TLB;
     seg_to_pages_info_pakage_t info_package;
     int stauts=vm_interval_to_pages_info(info_package,desc.core_map);
     if(stauts){
-        fail.reason=COMMON_FAIL_REASONS::REASON_CODE_BAD_VMENTRY;
-        return fail;
+        return -EINVAL;
     }
     auto x64_invalidate_tlb=[flags](vaddr_t vaddr){
     if(flags.if_not_currunt_space){
@@ -184,12 +153,11 @@ KURD_t AddressSpace::invalidate_tlb_of_VM_desc(kernel_vm_desc desc, tlb_invalida
             }
             default:
             {
-                fatal.reason=COMMON_FATAL_REASONS::REASON_CODE_INVALID_PAGE_SIZE;
-                return fatal;
+                return -EIO;
             }   
         }
     }
-    return success;
+    return 0;
 }
 AddressSpace::AddressSpace()
 {
@@ -238,22 +206,18 @@ bool AddressSpace::tlb_on_clear()
     return (old & b) != 0;
 }
 
-phyaddr_t AddressSpace::vaddr_to_paddr(vaddr_t vaddr,KURD_t& kurd)
+int AddressSpace::vaddr_to_paddr(vaddr_t vaddr, phyaddr_t* out_paddr)
 {
+    if (out_paddr == nullptr) return -EINVAL;
+    *out_paddr = 0;
     uint16_t pml5_idx = (vaddr >> 48)&511;
     uint16_t pml4_idx = (vaddr >> 39)&511;
     uint16_t pdpte_idx = (vaddr >> 30)&511;
     uint16_t pde_idx = (vaddr >> 21)&511;
     uint16_t pte_idx = (vaddr >> 12)&511;
     spinrwlock_interrupt_about_read_guard lock_guard(lock);
-    KURD_t success=default_success();
-   KURD_t fail=default_fail();
-   KURD_t fatal=default_fatal();
-   success.event_code=EVENT_CODE_TRAN_TO_PHY;
-   fail.event_code=EVENT_CODE_TRAN_TO_PHY;
-   fatal.event_code=EVENT_CODE_TRAN_TO_PHY;
     if(pglv_4_or_5 == PAGE_TBALE_LV::LV_4){
-        if(pml4_idx>255)goto not_allowd;// 高一半是内核空间,这里无权限访问
+        if(pml4_idx>255) return -EINVAL;// 高一半是内核空间,这里无权限访问
         
         // 使用pml4_phybase访问PML4表项
         uint64_t pml4_offset = sizeof(PageTableEntryUnion) * pml4_idx;
@@ -263,44 +227,35 @@ phyaddr_t AddressSpace::vaddr_to_paddr(vaddr_t vaddr,KURD_t& kurd)
         pml4e_union.raw = pml4_raw;
         PML4Entry pml4_entry = pml4e_union.pml4;
         
-        if(!pml4_entry.present)goto entry_not_presnt;
+        if(!pml4_entry.present) return -ENOENT;
         phyaddr_t pdpte_base_phyaddr = pml4_entry.pdpte_addr << 12;
         uint64_t pdpte_raw = PHYACC_READU64(pdpte_base_phyaddr + pdpte_idx * sizeof(PageTableEntryUnion));
         PageTableEntryUnion pdpte;
         pdpte.raw = pdpte_raw;
-        if(!pdpte.pdpte.present)goto entry_not_presnt;
-        else if(pdpte.pdpte.large)goto pdpte_end;
+        if(!pdpte.pdpte.present) return -ENOENT;
+        if(pdpte.pdpte.large) {
+            *out_paddr = (uint64_t(pml5_idx)<<48)+(uint64_t(pml4_idx)<<39)+(uint64_t(pdpte_idx)<<30)+(vaddr&(_1GB_SIZE-1));
+            return 0;
+        }
         
         phyaddr_t pde_base_phyaddr = pdpte.pdpte.PD_addr << 12;
         uint64_t pde_raw = PHYACC_READU64(pde_base_phyaddr + pde_idx * sizeof(PageTableEntryUnion));
         PageTableEntryUnion pde;
         pde.raw = pde_raw;
-        if(!pde.pde.present)goto entry_not_presnt;
-        else if(pde.raw&PDE::PS_MASK)goto pde_end;  
+        if(!pde.pde.present) return -ENOENT;
+        if(pde.raw&PDE::PS_MASK) {
+            *out_paddr = (uint64_t(pml5_idx)<<48)+(uint64_t(pml4_idx)<<39)+(uint64_t(pde_idx)<<21)+(vaddr&(_2MB_SIZE-1));
+            return 0;
+        }
         phyaddr_t pte_base_phyaddr = pde.pde.pt_addr << 12;
         uint64_t pte_raw = PHYACC_READU64(pte_base_phyaddr + pte_idx * sizeof(PageTableEntryUnion));
         PageTableEntryUnion pte;
         pte.raw = pte_raw;
-        goto pte_end;
+        *out_paddr = (uint64_t(pml5_idx)<<48)+(uint64_t(pml4_idx)<<39)+(uint64_t(pde_idx)<<21)+(uint64_t(pte_idx)<<12)+(vaddr&(_4KB_SIZE-1));
+        return 0;
     }else{
-        fail.reason=COMMON_FAIL_REASONS::REASON_CODE_NOT_SUPPORT_LV5_PAGING;
-    kurd=fail;
-    return 0;
+        return -EOPNOTSUPP;
     }
-    not_allowd:
-    fail.reason=tran_to_phy_results::FAIL_REASONS::REASON_CODE_NOT_ALLOW_KSPACE_VA;
-    kurd=fail;
-    return 0;
-    entry_not_presnt:
-    fail.reason=tran_to_phy_results::FAIL_REASONS::REASON_CODE_NOT_PRESENT_ENTRY;
-    kurd=fail;
-    return 0;
-    pdpte_end:
-    return (uint64_t(pml5_idx)<<48)+(uint64_t(pml4_idx)<<39)+(uint64_t(pdpte_idx)<<30)+(vaddr&(_1GB_SIZE-1));
-    pde_end:
-    return (uint64_t(pml5_idx)<<48)+(uint64_t(pml4_idx)<<39)+(uint64_t(pde_idx)<<21)+(vaddr&(_2MB_SIZE-1));
-    pte_end:
-    return (uint64_t(pml5_idx)<<48)+(uint64_t(pml4_idx)<<39)+(uint64_t(pde_idx)<<21)+(uint64_t(pte_idx)<<12)+(vaddr&(_4KB_SIZE-1));
 }
 /**
  * 不对pcid内容进行校验直接位运算
@@ -365,18 +320,19 @@ AddressSpace::~AddressSpace()//深度优先搜索折构低一半的页表
         }
     }
 
-    KURD_t status=pgtable_page_free(pml4_phybase);
-    if(status.result!=result_code::SUCCESS){
-        pr_err("phymemspace_mgr::pages_recycle failed in result:\n");
-        klog::printk_kurd(status);
+    int rc = pgtable_page_free(pml4_phybase);
+    if (rc < 0) {
+        pr_err("phymemspace_mgr::pages_recycle failed rc=%d\n", rc);
     }
 }
 
-KURD_t AddressSpace::second_stage_init()
+int AddressSpace::second_stage_init()
 {
-    KURD_t contain=KURD_t();
-    pml4_phybase = pgtable_page_alloc((this == gKernelSpace) ? BUDDY_ALLOC_DOWN_4GB : BUDDY_ALLOC_DEFAULT_FLAG, contain);
-    if(pml4_phybase==0||error_kurd(contain))return contain;
+    phyaddr_t pml4 = 0;
+    int rc = pgtable_page_alloc((this == gKernelSpace) ? BUDDY_ALLOC_DOWN_4GB : BUDDY_ALLOC_DEFAULT_FLAG, &pml4);
+    if (rc < 0) return rc;
+    if (pml4 == 0) return -ENOMEM;
+    pml4_phybase = pml4;
     phyaddr_t kspacUPpdpt_phybase=KspacePageTable::kspace_uppdpt_phyaddr;
     PageTableEntryUnion Up_pml4e_template=KspacePageTable::high_half_template;
     // 高半区填充（主窗口基址提升后数组遍历）
@@ -390,9 +346,7 @@ KURD_t AddressSpace::second_stage_init()
     occupyied_size=0;
     tlb_epoch=0;
     ksetmem_8(tlb_holding_bitmap,0,sizeof(tlb_holding_bitmap));
-    KURD_t success=default_success();
-    success.event_code=EVENT_CODE_INIT;
-    return success;
+    return 0;
 }
 void shift_addresSpace(AddressSpace *new_address_space)
 {

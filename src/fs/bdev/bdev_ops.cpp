@@ -180,11 +180,9 @@ int64_t bdev_read_kernel(inode_t* ino, uint64_t off, void* kbuf, uint64_t len)
     uint64_t want = size - off;
     if (want > len) want = len;
 
-    KURD_t ak{};
-    const phyaddr_t pa = FreePagesAllocator::alloc(
-        kPageSize, BUDDY_ALLOC_EXACT, page_state_t::user_file, ak);
-    if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE ||
-        ak.result != result_code::SUCCESS) {
+    phyaddr_t pa = 0;
+    int alloc_rc = FreePagesAllocator::alloc(kPageSize, BUDDY_ALLOC_EXACT, page_state_t::user_file, &pa);
+    if (pa == 0 || alloc_rc < 0) {
         return -static_cast<int>(ENOMEM_V);
     }
     void* bounce = reinterpret_cast<void*>(
