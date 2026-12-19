@@ -20,5 +20,12 @@
       "dest_path": "/etc/environment",
       "src": "${PROJECT_ROOT}/scripts/kshell/environment.txt"
     }
+  ],
+  "dirs": [
+    {
+      "dest_path": "/tests",
+      "src": "${PROJECT_ROOT}/build/userland-0.1",
+      "permission": "0755"
+    }
   ]
 }
