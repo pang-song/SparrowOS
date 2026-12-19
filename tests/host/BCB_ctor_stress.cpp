@@ -27,7 +27,6 @@
 
 #include "memory/FreePagesAllocator.h"
 #include "memory/page_frame_state_mgr.h"
-#include "abi/os_error_definitions.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -100,7 +99,7 @@ bool run_case(uint8_t N, const char* tag,
                "free_bytes != 账本 free 页数");
         ok = false;
     }
-    if (!success_all_kurd(bcb->free_pages_flush())) {
+    if (bcb->free_pages_flush() != 0) {
         report(tag, N, 0, 0, "btree_validation FAIL");
         ok = false;
     }
@@ -109,9 +108,9 @@ bool run_case(uint8_t N, const char* tag,
     std::vector<uint8_t> got(pages, 0);
     uint64_t got_cnt = 0;
     while (true) {
-        KURD_t k;
-        const phyaddr_t addr = bcb->allocate_exact_pages(PAGE, k);
-        if (addr == 0 || !success_all_kurd(k)) break;
+        phyaddr_t addr = 0;
+        const int rc = bcb->allocate_exact_pages(PAGE, &addr);
+        if (addr == 0 || rc != 0) break;
         if (addr < BCB_BASE || ((addr - BCB_BASE) & 0xfffull) != 0) {
             report(tag, N, addr, 0, "返回地址越界/未对齐");
             ok = false;
@@ -144,7 +143,7 @@ bool run_case(uint8_t N, const char* tag,
         report(tag, N, bcb->free_bytes(), 0, "全部分配后 free_bytes != 0");
         ok = false;
     }
-    if (ok && !success_all_kurd(bcb->free_pages_flush())) {
+    if (ok && bcb->free_pages_flush() != 0) {
         report(tag, N, 0, 0, "全部分配后 validation FAIL");
         ok = false;
     }

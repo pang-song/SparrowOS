@@ -300,7 +300,7 @@ void run_case(Case& c, const char* tag, bool use_alias)
              "inherit 的 free_count[0] != popcount(leaves)");
     }
 
-    const tmp_error_locator e = f.fold_up_from_leaves();
+    const loc_code_t e = f.fold_up_from_leaves();
     ++g_checks;
     if (e != 0) {
         fail(tag, c.N, e, 0, "fold_up_from_leaves 返回非 0");
@@ -310,10 +310,10 @@ void run_case(Case& c, const char* tag, bool use_alias)
         fail(tag, c.N, 0, 0, "fold 后不是 ADULT");
     }
 
-    const KURD_t v = f.btree_validation();
+    const int v = f.btree_validation();
     ++g_checks;
-    if (v.result != result_code::SUCCESS) {
-        fail(tag, c.N, (uint64_t)v.result, (uint64_t)v.reason,
+    if (v != 0) {
+        fail(tag, c.N, (uint64_t)(int64_t)v, 0,
              "btree_validation 失败");
         // validation 已经坏了，继续逐节点对账也会刷屏，直接返回。
         return;
@@ -370,7 +370,7 @@ void run_case(Case& c, const char* tag, bool use_alias)
 
     // 成年后再折：必须拒绝，且位图一个 bit 都不许动
     const std::vector<uint64_t> snap = c.bm;
-    const tmp_error_locator e2 = f.fold_up_from_leaves();
+    const loc_code_t e2 = f.fold_up_from_leaves();
     ++g_checks;
     if (e2 == 0) {
         fail(tag, c.N, 0, 0, "成年态重复 fold 未被拒绝");
@@ -393,13 +393,13 @@ void run_adult_reject(uint8_t N)
         fail("adult_reject", N, 0, 0, "pure_init 后不是 ADULT");
         return;
     }
-    const KURD_t v = f.btree_validation();
-    if (v.result != result_code::SUCCESS) {
-        fail("adult_reject", N, (uint64_t)v.result, (uint64_t)v.reason,
+    const int v = f.btree_validation();
+    if (v != 0) {
+        fail("adult_reject", N, (uint64_t)(int64_t)v, 0,
              "pure_init 后 validation 失败");
     }
     const std::vector<uint64_t> snap = c.bm;
-    const tmp_error_locator e = f.fold_up_from_leaves();
+    const loc_code_t e = f.fold_up_from_leaves();
     ++g_checks;
     if (e == 0) {
         fail("adult_reject", N, 0, 0, "成年态 fold 未被拒绝");

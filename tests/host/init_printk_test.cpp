@@ -8,6 +8,7 @@
 // 验证：init.elf 统一加 "[INIT] " → vprintkv2 body → write_record 落环 → 读侧走链。
 // ════════════════════════════════════════════════════════════════
 #include "init/util/printk.h"
+#include "log/printk.h"
 #include "init/util/ring_log.h"
 #include "init/util/textConsole.h"   // init_textconsole（GOP 后端桩的符号来源）
 
@@ -129,7 +130,7 @@ int main(int argc, char** argv)
             log_record_head_t h;
             std::memcpy(&h, base + pos, sizeof(h));
             if (h.magic1 != LOG_REC_MAGIC1 || h.magic2 != LOG_REC_MAGIC2) { ok = false; break; }
-            if (h.level != (uint8_t)level_code::INFO) { ok = false; break; }
+            if (h.level != klog::level::INFO) { ok = false; break; }
             if (h.record_seq != (uint32_t)(idx + 1)) { ok = false; break; }
             // 真时钟：非零 + 单调（不精确相等造假值）
             if (h.ts_us == 0 || (idx > 0 && h.ts_us < ts_prev)) { ok = false; break; }

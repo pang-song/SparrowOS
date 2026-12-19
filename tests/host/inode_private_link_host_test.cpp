@@ -139,9 +139,9 @@ static private_file_t* make_pf(inode_t* src, uint64_t so, uint64_t fb,
                                uint64_t wb, private_file_mode_t mode,
                                const char* label)
 {
-    KURD_t k{};
-    content_host_t* h = vfs_private_file_create(src, so, fb, wb, mode, k);
-    check(h != nullptr && k.result == result_code::SUCCESS, label);
+    content_host_t* h = nullptr;
+    const int rc = vfs_private_file_create(src, so, fb, wb, mode, &h);
+    check(rc == 0 && h != nullptr, label);
     if (!h) return nullptr;
     return reinterpret_cast<private_file_t*>(h);
 }
@@ -149,9 +149,8 @@ static private_file_t* make_pf(inode_t* src, uint64_t so, uint64_t fb,
 static void release_pf(private_file_t* pf, const char* label)
 {
     if (!pf) return;
-    KURD_t k{};
-    KURD_t r = ummu_host_put(&pf->host, k);
-    check(r.result == result_code::SUCCESS, label);
+    const int rc = ummu_host_put(&pf->host);
+    check(rc == 0, label);
 }
 
 static uint64_t pf_chunks(private_file_t* pf)
@@ -169,9 +168,9 @@ static void pf_unpin(private_file_t* pf, chunk* c)
 
 static chunk* pf_load(private_file_t* pf, uint64_t off, const char* label)
 {
-    KURD_t k{};
-    chunk* c = pf->host.ops->chunk_load_or_found(&pf->host, off, &k);
-    check(c != nullptr && k.result == result_code::SUCCESS, label);
+    chunk* c = nullptr;
+    const int rc = pf->host.ops->chunk_load_or_found(&pf->host, off, &c);
+    check(c != nullptr && rc == 0, label);
     return c;
 }
 
@@ -179,11 +178,6 @@ static uint8_t* page_va(chunk* c)
 {
     return reinterpret_cast<uint8_t*>(
         static_cast<uintptr_t>(PHYACC_VA(c->real_address)));
-}
-
-static bool success_kurd(KURD_t k)
-{
-    return !error_kurd(k);
 }
 
 static void test_s2_chain_and_invalidate()
@@ -229,18 +223,18 @@ static void test_s2_chain_and_invalidate()
 
     /* ── A. 创建失败不入链、不漏源引用、不分配帧 ── */
     {
-        KURD_t k{};
+        content_host_t* bad = nullptr;
         check(vfs_private_file_create(nullptr, 0, 0, 4096,
-                                      PRIVATE_FILE_USER_MAP, k) == nullptr,
+                                      PRIVATE_FILE_USER_MAP, &bad) < 0,
               "s2A: null src rejected");
         check(vfs_private_file_create(src, 1, 0, 4096,
-                                      PRIVATE_FILE_USER_MAP, k) == nullptr,
+                                      PRIVATE_FILE_USER_MAP, &bad) < 0,
               "s2A: unaligned source_off rejected");
         check(vfs_private_file_create(src, 0, 5000, 4096,
-                                      PRIVATE_FILE_USER_MAP, k) == nullptr,
+                                      PRIVATE_FILE_USER_MAP, &bad) < 0,
               "s2A: file_bytes > window rejected");
         check(vfs_private_file_create(src, 0, 8193, 12288,
-                                      PRIVATE_FILE_USER_MAP, k) == nullptr,
+                                      PRIVATE_FILE_USER_MAP, &bad) < 0,
               "s2A: beyond source i_size rejected");
         check(chain_size(src) == 0, "s2A: rejected creates leave chain empty");
         check_u64(src->i_count, src_ref, "s2A: rejected creates leak no src ref");
@@ -289,8 +283,8 @@ static void test_s2_chain_and_invalidate()
         pf_unpin(pf1, c1);
 
         /* ── C. invalidate 骨架 no-op：不撤 owned 页、不动链 ── */
-        check(success_kurd(vfs_private_invalidate_borrowed_range(
-                  src, 0, UINT64_MAX)),
+        check(((vfs_private_invalidate_borrowed_range(
+                  src, 0, UINT64_MAX)) == 0),
               "s2C: invalidate [0,MAX) success");
         check_u64(chain_size(src), 3, "s2C: chain unchanged after invalidate");
         check_u64(src->i_count, src_ref + 3, "s2C: src ref unchanged after invalidate");
@@ -307,17 +301,17 @@ static void test_s2_chain_and_invalidate()
                   "s2C: owned page marker preserved");
         }
         /* 边界夹取：空区间 / source_off 之后 / source_off 之前 / 尾部裁剪。 */
-        check(success_kurd(vfs_private_invalidate_borrowed_range(src, 100, 100)),
+        check(((vfs_private_invalidate_borrowed_range(src, 100, 100)) == 0),
               "s2C: empty range no-op");
-        check(success_kurd(vfs_private_invalidate_borrowed_range(src, 0, 4096)),
+        check(((vfs_private_invalidate_borrowed_range(src, 0, 4096)) == 0),
               "s2C: range before pf2 source_off no-op");
-        check(success_kurd(vfs_private_invalidate_borrowed_range(src, 8192,
-                                                                 UINT64_MAX)),
+        check(((vfs_private_invalidate_borrowed_range(src, 8192,
+                                                                 UINT64_MAX)) == 0),
               "s2C: range beyond file bytes no-op");
-        check(success_kurd(vfs_private_invalidate_borrowed_range(src, 4096, 8192)),
+        check(((vfs_private_invalidate_borrowed_range(src, 4096, 8192)) == 0),
               "s2C: range [4096,8192) no-op");
-        check(!success_kurd(vfs_private_invalidate_borrowed_range(
-                  nullptr, 0, 4096)),
+        check(!((vfs_private_invalidate_borrowed_range(
+                  nullptr, 0, 4096)) == 0),
               "s2C: null src rejected");
         check_u64(chain_size(src), 3, "s2C: chain still 3 after edge calls");
         check_u64(pf_chunks(pf1), 2, "s2C: owned chunks still 2");
@@ -437,8 +431,8 @@ static void test_s2_chain_and_invalidate()
                           "s2G: chain remains linked after truncate");
                 check_u64(pf_chunks(pft), 2,
                           "s2G: owned chunks preserved after truncate (D4)");
-                check(success_kurd(vfs_private_invalidate_borrowed_range(
-                          t, 4096, UINT64_MAX)),
+                check(((vfs_private_invalidate_borrowed_range(
+                          t, 4096, UINT64_MAX)) == 0),
                       "s2G: invalidate over truncated tail no-op success");
                 check_u64(pf_chunks(pft), 2,
                           "s2G: invalidate preserves owned chunks (no BORROWED)");
@@ -455,9 +449,9 @@ static void test_s2_chain_and_invalidate()
                 }
                 /* 源已缩短：新创建越过新 i_size 的 private_file 被拒绝且不入链。 */
                 {
-                    KURD_t k{};
+                    content_host_t* bad = nullptr;
                     check(vfs_private_file_create(
-                              t, 0, 8192, 8192, PRIVATE_FILE_USER_MAP, k) == nullptr,
+                              t, 0, 8192, 8192, PRIVATE_FILE_USER_MAP, &bad) < 0,
                           "s2G: new create beyond shrunk i_size rejected");
                     check_u64(chain_size(t), 1,
                               "s2G: rejected create leaves chain size 1");
@@ -504,8 +498,8 @@ static void test_s2_chain_and_invalidate()
             check_u64((uint64_t)g_host_fpa_frames_outstanding,
                       (uint64_t)(fpa_base + 2), "s2H: 2 frames for markers");
 
-            check(success_kurd(vfs_private_invalidate_borrowed_range(
-                      m, 0, UINT64_MAX)),
+            check(((vfs_private_invalidate_borrowed_range(
+                      m, 0, UINT64_MAX)) == 0),
                   "s2H: batched invalidate traversal success");
             check_u64(chain_size(m), 20,
                       "s2H: batched traversal touches no chain entry");
@@ -545,9 +539,8 @@ static void test_s2_chain_and_invalidate()
 int main()
 {
     {
-        KURD_t ik{};
-        (void)ummu_init(ik);
-        (void)ummu_tree_registry_init(64, ik);
+        (void)ummu_init();
+        (void)ummu_tree_registry_init(64);
     }
     test_s2_chain_and_invalidate();
 

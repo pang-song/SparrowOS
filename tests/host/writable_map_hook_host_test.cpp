@@ -13,6 +13,7 @@
 #include "memory/AddresSpace.h"
 
 #include <cstdio>
+#include <cerrno>
 
 extern AddressSpace* host_fake_as_ptr();
 extern void host_fake_as_reset();
@@ -54,7 +55,7 @@ void fake_note_writable_map(content_host_t* h, uint64_t off, chunk* c,
     ++g_rec->calls;
 }
 
-KURD_t map_one(AddressSpace* as, content_host_t* host, chunk* c,
+int map_one(AddressSpace* as, content_host_t* host, chunk* c,
                uint64_t vbase, uint64_t host_off, bool writable)
 {
     ummu_chunk_map_req req{};
@@ -74,17 +75,17 @@ KURD_t map_one(AddressSpace* as, content_host_t* host, chunk* c,
 
 int main()
 {
-    KURD_t ik{};
-    check(!error_kurd(ummu_init(ik)), "ummu_init");
-    check(!error_kurd(ummu_tree_registry_init(64, ik)), "tree_registry_init");
+    check(ummu_init() == 0, "ummu_init");
+    check(ummu_tree_registry_init(64) == 0, "tree_registry_init");
     ummu_anon_max_order_set(0);
     host_fake_as_reset();
 
     AddressSpace* as = host_fake_as_ptr();
 
     /* 宿主 A：带 note_writable_map 回调。 */
-    content_host_t* host = ummu_host_zero_create(8192, ik);
-    check(host != nullptr, "host_zero_create A");
+    content_host_t* host = nullptr;
+    check(ummu_host_zero_create(8192, &host) == 0 && host != nullptr,
+          "host_zero_create A");
     if (host == nullptr) {
         std::printf("##WRITABLE_MAP_HOOK_HOST_RESULT## pass=%d fail=%d\n",
                     g_pass, g_fail);
@@ -97,11 +98,12 @@ int main()
     /* 可写映射：回调收到 host/off/chunk/pages，且调用时 chunk 仍 pinned。 */
     hook_rec rec{};
     g_rec = &rec;
-    chunk* c_w = host->ops->chunk_load_or_found(host, 4096, &ik);
-    check(c_w != nullptr && !error_kurd(ik), "load chunk off=4096");
+    chunk* c_w = nullptr;
+    const int lw = host->ops->chunk_load_or_found(host, 4096, &c_w);
+    check(c_w != nullptr && lw == 0, "load chunk off=4096");
     if (c_w != nullptr) {
-        KURD_t mk = map_one(as, host, c_w, 0x10000, 4096, true);
-        check(!error_kurd(mk), "writable ummu_chunk_map succeeds");
+        const int mk = map_one(as, host, c_w, 0x10000, 4096, true);
+        check(mk == 0, "writable ummu_chunk_map succeeds");
         check(rec.calls == 1, "note_writable_map called once for writable map");
         check(rec.host == host, "callback host arg");
         check(rec.off == 4096, "callback explicit host_off arg");
@@ -112,30 +114,33 @@ int main()
 
     /* 只读映射：不调用回调。 */
     int calls_before = rec.calls;
-    chunk* c_r = host->ops->chunk_load_or_found(host, 0, &ik);
-    check(c_r != nullptr && !error_kurd(ik), "load chunk off=0");
+    chunk* c_r = nullptr;
+    const int lr = host->ops->chunk_load_or_found(host, 0, &c_r);
+    check(c_r != nullptr && lr == 0, "load chunk off=0");
     if (c_r != nullptr) {
-        KURD_t mk = map_one(as, host, c_r, 0x11000, 0, false);
-        check(!error_kurd(mk), "read-only ummu_chunk_map succeeds");
+        const int mk = map_one(as, host, c_r, 0x11000, 0, false);
+        check(mk == 0, "read-only ummu_chunk_map succeeds");
         check(rec.calls == calls_before, "read-only map does not notify host");
     }
     g_rec = nullptr;
 
     /* 宿主 B：旧 ops（无 note_writable_map）零行为变化。 */
-    content_host_t* host2 = ummu_host_zero_create(4096, ik);
-    check(host2 != nullptr, "host_zero_create B");
+    content_host_t* host2 = nullptr;
+    check(ummu_host_zero_create(4096, &host2) == 0 && host2 != nullptr,
+          "host_zero_create B");
     if (host2 != nullptr) {
         check(host2->ops->note_writable_map == nullptr, "legacy ops has nullptr slot");
-        chunk* c2 = host2->ops->chunk_load_or_found(host2, 0, &ik);
-        check(c2 != nullptr && !error_kurd(ik), "load chunk host B");
+        chunk* c2 = nullptr;
+        const int l2 = host2->ops->chunk_load_or_found(host2, 0, &c2);
+        check(c2 != nullptr && l2 == 0, "load chunk host B");
         if (c2 != nullptr) {
-            KURD_t mk = map_one(as, host2, c2, 0x12000, 0, true);
-            check(!error_kurd(mk), "legacy host writable map succeeds");
+            const int mk = map_one(as, host2, c2, 0x12000, 0, true);
+            check(mk == 0, "legacy host writable map succeeds");
         }
-        (void)ummu_host_put(host2, ik);
+        (void)ummu_host_put(host2);
     }
 
-    (void)ummu_host_put(host, ik);
+    (void)ummu_host_put(host);
 
     std::printf("##WRITABLE_MAP_HOOK_HOST_RESULT## pass=%d fail=%d\n",
                 g_pass, g_fail);

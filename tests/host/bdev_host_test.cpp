@@ -217,8 +217,8 @@ void init_node_inode(inode_t* node, uint32_t rdev)
 bool register_ok(fake_disk_ctx& fd, const char* name, const bdev_pin_ops* ops,
                  uint32_t* out_rdev)
 {
-    const KURD_t k = bdev_register(&fd.d, name, ops, out_rdev);
-    return !error_kurd(k);
+    const int rc = bdev_register(&fd.d, name, ops, out_rdev);
+    return rc == 0;
 }
 
 /* ══════════════════════════════════════════════════════════════════════
@@ -255,11 +255,9 @@ void test_bh01_register_lookup_lifecycle()
     /* S5 回归：bdev 共享 inode host.refcount 初始 0，MAP_SHARED binding 走
      * host_ref 0→1 必须被接受（ummu.cpp host_ref 对 CONTENT_BLOCK 同 INODE）。 */
     {
-        KURD_t hk{};
-        check(!error_kurd(ummu_host_get(&ino1->host, hk)),
+        check(ummu_host_get(&ino1->host) == 0,
               "BH01: bdev host_ref 0->1 accepted for MAP_SHARED");
-        KURD_t pk{};
-        check(!error_kurd(ummu_host_put(&ino1->host, pk)),
+        check(ummu_host_put(&ino1->host) == 0,
               "BH01: bdev host_put 1->0 ok");
     }
     check_i64(bdev_lookup_inode(rdev, &ino2), 0, "BH01: lookup 2");
@@ -370,7 +368,7 @@ void test_bh01_register_lookup_lifecycle()
     check_i64(bdev_write(ino_d, 0, wbuf, kPage), kPage, "BH01: dirty third");
     check_i64(bdev_unregister(rdev3), -static_cast<int>(EBUSY_V),
               "BH01: unregister busy with dirty chunk");
-    check(!error_kurd(vfs_host_writeback_range(&ino_d->host, 0, fd3.bytes)),
+    check(((vfs_host_writeback_range(&ino_d->host, 0, fd3.bytes)) == 0),
           "BH01: writeback third");
     check_i64(bdev_unregister(rdev3), 0,
               "BH01: unregister succeeds after writeback");
@@ -385,7 +383,7 @@ void test_bh01_register_lookup_lifecycle()
     pc_bad.allow = false;
     bdev_pin_ops bad_ops = make_pin_ops(&pc_bad);
     uint32_t rdev_bad = 0xdeadbeefu;
-    check(error_kurd(bdev_register(&fd4.d, "badpin", &bad_ops, &rdev_bad)),
+    check(((bdev_register(&fd4.d, "badpin", &bad_ops, &rdev_bad)) < 0),
           "BH01: pin failure rejects register");
     check_u64(rdev_bad, 0, "BH01: failed register resets out_rdev");
     check(!fd4.d.disk_link.linked, "BH01: failed register not linked");
@@ -403,7 +401,7 @@ void test_bh01_register_lookup_lifecycle()
     uint32_t r5a = 0;
     check(register_ok(fd5, "dup", nullptr, &r5a), "BH01: register for dup test");
     uint32_t r5b = 0;
-    check(error_kurd(bdev_register(&fd5.d, "dup2", nullptr, &r5b)),
+    check(((bdev_register(&fd5.d, "dup2", nullptr, &r5b)) < 0),
           "BH01: duplicate gendisk rejected");
     check_u64(r5b, 0, "BH01: duplicate failure no out_rdev");
     check_i64(bdev_unregister(r5a), 0, "BH01: unregister dup original");
@@ -569,7 +567,7 @@ void test_bh03_rmw_bounds_lbs()
           "BH03: cache read sees written bytes");
     check(std::memcmp(fd.data.data() + 100, old.data() + 100, 10) == 0,
           "BH03: backing unchanged before writeback");
-    check(!error_kurd(vfs_host_writeback_range(&ino->host, 0, fd.bytes)),
+    check(((vfs_host_writeback_range(&ino->host, 0, fd.bytes)) == 0),
           "BH03: writeback partial page");
     check(std::memcmp(fd.data.data(), old.data(), 100) == 0,
           "BH03: RMW preserves prefix bytes");
@@ -589,7 +587,7 @@ void test_bh03_rmw_bounds_lbs()
           "BH03: missing-page RMW issues one disk read");
     check_u64(tree_count(&ino->host), 3,
               "BH03: missing-page write inserts page2");
-    check(!error_kurd(vfs_host_writeback_range(&ino->host, 0, fd.bytes)),
+    check(((vfs_host_writeback_range(&ino->host, 0, fd.bytes)) == 0),
           "BH03: writeback page2");
     check(std::memcmp(fd.data.data() + 2 * kPage, old2.data() + 2 * kPage, 50) == 0,
           "BH03: missing-page RMW prefix preserved");
@@ -629,7 +627,7 @@ void test_bh03_rmw_bounds_lbs()
     check_i64(bdev_write(ino_c, 5120, wfull, 16),
               -static_cast<int>(ENOSPC_V),
               "BH03: write at capacity -ENOSPC");
-    check(!error_kurd(vfs_host_writeback_range(&ino_c->host, 0, fc.bytes)),
+    check(((vfs_host_writeback_range(&ino_c->host, 0, fc.bytes)) == 0),
           "BH03: writeback short cap");
     check(std::memcmp(fc.data.data() + 4096, wfull, 1024) == 0,
           "BH03: short write data landed in backing");
@@ -648,7 +646,7 @@ void test_bh03_rmw_bounds_lbs()
     __builtin_memset(tail, 0, sizeof tail);
     check_i64(bdev_write(ino_c, 5110, tail, 16), 10,
               "BH03: write crossing boundary from inside short-writes");
-    check(!error_kurd(vfs_host_writeback_range(&ino_c->host, 0, fc.bytes)),
+    check(((vfs_host_writeback_range(&ino_c->host, 0, fc.bytes)) == 0),
           "BH03: writeback tail short write");
     check(fc.data[5119] == 0 && fc.data[5110] == 0,
           "BH03: tail short write landed in backing");
@@ -678,7 +676,7 @@ void test_bh03_rmw_bounds_lbs()
     fake_disk_ctx f8k{};
     f8k.setup(8192, 8, true, 0x61);
     uint32_t bad = 0x12345678u;
-    check(error_kurd(bdev_register(&f8k.d, "lbs8k", nullptr, &bad)),
+    check(((bdev_register(&f8k.d, "lbs8k", nullptr, &bad)) < 0),
           "BH03: LBS 8192 register rejected");
     check_u64(bad, 0, "BH03: LBS 8192 out_rdev zero");
     check(!f8k.d.disk_link.linked, "BH03: LBS 8192 not linked");
@@ -687,14 +685,14 @@ void test_bh03_rmw_bounds_lbs()
     fake_disk_ctx fzero{};
     fzero.setup(0, 8, true, 0x62);
     bad = 0x12345678u;
-    check(error_kurd(bdev_register(&fzero.d, "lbs0", nullptr, &bad)),
+    check(((bdev_register(&fzero.d, "lbs0", nullptr, &bad)) < 0),
           "BH03: LBS 0 register rejected");
     check_u64(bad, 0, "BH03: LBS 0 out_rdev zero");
 
     fake_disk_ctx f3k{};
     f3k.setup(3072, 8, true, 0x63);
     bad = 0x12345678u;
-    check(error_kurd(bdev_register(&f3k.d, "lbs3k", nullptr, &bad)),
+    check(((bdev_register(&f3k.d, "lbs3k", nullptr, &bad)) < 0),
           "BH03: LBS 3072 (not divisor of 4K) rejected");
     check_u64(bad, 0, "BH03: LBS 3072 out_rdev zero");
 
@@ -725,7 +723,7 @@ void test_bh03_rmw_bounds_lbs()
 struct no_sync_ops_holder {
     content_host_ops ops{};
 };
-void noop_load(content_host_t*, uint64_t, KURD_t*) {}
+int noop_load(content_host_t*, uint64_t, chunk**) { return -EOPNOTSUPP; }
 void noop_release(content_host_t*) {}
 bool noop_range(content_host_t*, uint64_t, uint64_t) { return false; }
 const content_host_ops* make_no_sync_ops()
@@ -789,7 +787,7 @@ void test_bh04_bh08_mark_and_writeback_range()
     check_u64(st.dirty_chunks, 2, "BH08: dirty_chunks counts 2");
 
     /* 区间 [0, 4096) 只回写页 0。 */
-    check(!error_kurd(vfs_host_writeback_range(&ino->host, 0, kPage)),
+    check(((vfs_host_writeback_range(&ino->host, 0, kPage)) == 0),
           "BH08: writeback range page0 ok");
     check(fd.d.issued_cnt == issued0 + 1, "BH08: only one write issued");
     check(!c0->has_flag(ummu::chunk_flags::kDirty),
@@ -805,7 +803,7 @@ void test_bh04_bh08_mark_and_writeback_range()
     check_u64(st.writeback_bytes, 4096, "BH08: writeback_bytes 4096");
 
     /* 区间 [4096, 8192) 再回写页 1。 */
-    check(!error_kurd(vfs_host_writeback_range(&ino->host, kPage, 2 * kPage)),
+    check(((vfs_host_writeback_range(&ino->host, kPage, 2 * kPage)) == 0),
           "BH08: writeback range page1 ok");
     check(fd.data[kPage] == 0xD4, "BH08: page1 written");
     check(!c1->has_flag(ummu::chunk_flags::kDirty),
@@ -816,18 +814,18 @@ void test_bh04_bh08_mark_and_writeback_range()
     check_u64(st.writeback_bytes, 8192, "BH08: writeback_bytes 8192");
 
     /* 非法参数 helper 层。 */
-    check(error_kurd(vfs_host_writeback_range(nullptr, 0, kPage)),
+    check(((vfs_host_writeback_range(nullptr, 0, kPage)) < 0),
           "BH08: null host writeback invalid");
-    check(error_kurd(vfs_host_evict_chunk(&ino->host, 1)),
+    check(((vfs_host_evict_chunk(&ino->host, 1)) < 0),
           "BH08: unaligned evict invalid");
-    check(error_kurd(vfs_host_evict_chunk(nullptr, 0)),
+    check(((vfs_host_evict_chunk(nullptr, 0)) < 0),
           "BH08: null host evict invalid");
 
     /* 非 bdev / 无 sync ops：no-op 成功，不发 IO。 */
     const int issued_ns = fd.d.issued_cnt;
     content_host_t dummy{};
     dummy.ops = make_no_sync_ops();
-    check(!error_kurd(vfs_host_writeback_range(&dummy, 0, kPage)),
+    check(((vfs_host_writeback_range(&dummy, 0, kPage)) == 0),
           "BH08: non-bdev no-sync writeback no-op success");
     check(fd.d.issued_cnt == issued_ns, "BH08: no-sync no IO issued");
     bdev_stats_note_msync();
@@ -866,7 +864,7 @@ void test_bh06_bh07_writeback_evict()
           "BH06: chunk dirty before writeback");
     check(c0 != nullptr && c0->pin_count == 0,
           "BH06: write releases pin");
-    check(!error_kurd(vfs_host_writeback_range(&ino->host, 0, fd.bytes)),
+    check(((vfs_host_writeback_range(&ino->host, 0, fd.bytes)) == 0),
           "BH06: writeback ok");
     check(std::memcmp(fd.data.data(), page, kPage) == 0,
           "BH06: backing content matches written page");
@@ -890,7 +888,7 @@ void test_bh06_bh07_writeback_evict()
     const uint64_t bytes_before = st.writeback_bytes;
     const int issued_before = fd.d.issued_cnt;
     const uint8_t old_backing_16 = fd.data[16];
-    check(error_kurd(vfs_host_writeback_range(&ino->host, 0, fd.bytes)),
+    check(((vfs_host_writeback_range(&ino->host, 0, fd.bytes)) < 0),
           "BH06: writeback failure propagates");
     check(fd.d.issued_cnt == issued_before + 1,
           "BH06: failed write attempted once");
@@ -911,7 +909,7 @@ void test_bh06_bh07_writeback_evict()
           "BH06: failed write did not alter backing");
 
     /* 重试成功。 */
-    check(!error_kurd(vfs_host_writeback_range(&ino->host, 0, fd.bytes)),
+    check(((vfs_host_writeback_range(&ino->host, 0, fd.bytes)) == 0),
           "BH06: retry writeback ok");
     check(std::memcmp(fd.data.data() + 16, pat, 8) == 0,
           "BH06: retry writes new bytes");
@@ -939,7 +937,7 @@ void test_bh06_bh07_writeback_evict()
     redirty_ctx rc{&ino->host, cc};
     fd.d.settle_hook = redirty_hook;
     fd.d.settle_hook_ctx = &rc;
-    check(!error_kurd(vfs_host_writeback_range(&ino->host, 0, fd.bytes)),
+    check(((vfs_host_writeback_range(&ino->host, 0, fd.bytes)) == 0),
           "BH06: writeback with concurrent redirty succeeds");
     fd.d.settle_hook = nullptr;
     fd.d.settle_hook_ctx = nullptr;
@@ -948,7 +946,7 @@ void test_bh06_bh07_writeback_evict()
     check(!cc->has_flag(ummu::chunk_flags::kWriteback) &&
               cc->pin_count == 0,
           "BH06: concurrent redirty still clears writeback/pin");
-    check(!error_kurd(vfs_host_writeback_range(&ino->host, 0, fd.bytes)),
+    check(((vfs_host_writeback_range(&ino->host, 0, fd.bytes)) == 0),
           "BH06: follow-up writeback clears new dirty");
     check(!cc->has_flag(ummu::chunk_flags::kDirty),
           "BH06: follow-up leaves chunk clean");
@@ -959,7 +957,7 @@ void test_bh06_bh07_writeback_evict()
     check(find_chunk(&ino->host, 2 * kPage) != nullptr,
           "BH07: page2 resident before evict");
     const int frames_before_evict = g_host_fpa_frames_outstanding;
-    check(!error_kurd(vfs_host_evict_chunk(&ino->host, 2 * kPage)),
+    check(((vfs_host_evict_chunk(&ino->host, 2 * kPage)) == 0),
           "BH07: clean evict ok");
     check(find_chunk(&ino->host, 2 * kPage) == nullptr,
           "BH07: clean evict removes chunk");
@@ -975,7 +973,7 @@ void test_bh06_bh07_writeback_evict()
     check_i64(bdev_write(ino, 2 * kPage + 32, dpat, 4), 4,
               "BH07: dirty page2");
     const int frames_before_dirty_evict = g_host_fpa_frames_outstanding;
-    check(!error_kurd(vfs_host_evict_chunk(&ino->host, 2 * kPage)),
+    check(((vfs_host_evict_chunk(&ino->host, 2 * kPage)) == 0),
           "BH07: dirty evict ok");
     check(find_chunk(&ino->host, 2 * kPage) == nullptr,
           "BH07: dirty evict removes chunk after sync");
@@ -985,15 +983,15 @@ void test_bh06_bh07_writeback_evict()
           "BH07: dirty evict frees frame");
 
     /* ops->evict 直接调用（干净页；先 load 后 unpin）。 */
-    KURD_t lk{};
-    chunk* c3 = ino->host.ops->chunk_load_or_found(&ino->host, 3 * kPage, &lk);
-    check(c3 != nullptr && !error_kurd(lk), "BH07: load page3 for ops evict");
+    chunk* c3 = nullptr;
+    const int lk = ino->host.ops->chunk_load_or_found(&ino->host, 3 * kPage, &c3);
+    check(c3 != nullptr && lk == 0, "BH07: load page3 for ops evict");
     ummu_chunk_put(&ino->host, c3, 0);
     const int frames_before_direct = g_host_fpa_frames_outstanding;
     bdev_get_stats(&st);
     const uint64_t ev0 = st.evict_attempts;
     const uint64_t evfail0 = st.evict_failures;
-    check(!error_kurd(ino->host.ops->evict(&ino->host, 3 * kPage, c3)),
+    check(((ino->host.ops->evict(&ino->host, 3 * kPage, c3)) == 0),
           "BH07: host.ops->evict clean ok");
     check(find_chunk(&ino->host, 3 * kPage) == nullptr,
           "BH07: ops evict removes chunk");
@@ -1004,21 +1002,21 @@ void test_bh06_bh07_writeback_evict()
     check_u64(st.evict_failures, evfail0, "BH07: clean evict no failure");
 
     /* busy（pin_count>0）拒绝且不改树/帧；direct ops evict 计失败。 */
-    KURD_t lk2{};
-    chunk* c4 = ino->host.ops->chunk_load_or_found(&ino->host, 4 * kPage, &lk2);
-    check(c4 != nullptr && !error_kurd(lk2), "BH07: pin page4");
+    chunk* c4 = nullptr;
+    const int lk2 = ino->host.ops->chunk_load_or_found(&ino->host, 4 * kPage, &c4);
+    check(c4 != nullptr && lk2 == 0, "BH07: pin page4");
     check(c4 && c4->pin_count == 1, "BH07: page4 pinned");
-    check(error_kurd(vfs_host_evict_chunk(&ino->host, 4 * kPage)),
+    check(((vfs_host_evict_chunk(&ino->host, 4 * kPage)) < 0),
           "BH07: pinned evict rejected");
     check(find_chunk(&ino->host, 4 * kPage) == c4,
           "BH07: busy reject keeps chunk");
-    check(error_kurd(ino->host.ops->evict(&ino->host, 4 * kPage, c4)),
+    check(((ino->host.ops->evict(&ino->host, 4 * kPage, c4)) < 0),
           "BH07: direct ops evict busy rejected");
     bdev_get_stats(&st);
     check_u64(st.evict_failures, evfail0 + 1,
               "BH07: evict failure counted on busy reject");
     ummu_chunk_put(&ino->host, c4, 0);
-    check(!error_kurd(vfs_host_evict_chunk(&ino->host, 4 * kPage)),
+    check(((vfs_host_evict_chunk(&ino->host, 4 * kPage)) == 0),
           "BH07: evict after unpin ok");
     check(find_chunk(&ino->host, 4 * kPage) == nullptr,
           "BH07: unpinned chunk evicted");
@@ -1031,7 +1029,7 @@ void test_bh06_bh07_writeback_evict()
     const int fail_ev = fd.d.issued_cnt;
     fd.d.set_fail(fail_ev, kblk::status::io_error, 0x3333);
     const int frames_p5 = g_host_fpa_frames_outstanding;
-    check(error_kurd(vfs_host_evict_chunk(&ino->host, 5 * kPage)),
+    check(((vfs_host_evict_chunk(&ino->host, 5 * kPage)) < 0),
           "BH07: dirty evict failure returns error");
     chunk* c5 = find_chunk(&ino->host, 5 * kPage);
     check(c5 != nullptr, "BH07: failure keeps chunk in tree");
@@ -1042,7 +1040,7 @@ void test_bh06_bh07_writeback_evict()
           "BH07: failure clears writeback/pin");
     check(g_host_fpa_frames_outstanding == frames_p5,
           "BH07: failure does not free frame");
-    check(!error_kurd(vfs_host_evict_chunk(&ino->host, 5 * kPage)),
+    check(((vfs_host_evict_chunk(&ino->host, 5 * kPage)) == 0),
           "BH07: dirty evict retry ok");
     check(find_chunk(&ino->host, 5 * kPage) == nullptr,
           "BH07: retry evicts chunk");
@@ -1339,9 +1337,8 @@ void test_bh11_bh12_flags_stats()
 
 int main()
 {
-    KURD_t ik{};
-    check(!error_kurd(ummu_init(ik)), "init: ummu_init");
-    check(!error_kurd(ummu_tree_registry_init(64, ik)),
+    check(ummu_init() == 0, "init: ummu_init");
+    check(ummu_tree_registry_init(64) == 0,
           "init: tree registry");
     inode_hash_init(64);
     ummu_anon_max_order_set(0);

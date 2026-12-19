@@ -19,6 +19,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <cerrno>
 
 extern AddressSpace* host_fake_as_ptr();
 extern void host_fake_as_reset();
@@ -142,10 +143,10 @@ void test_inode_lookup_resident()
     check(ops != nullptr && ops->chunk_lookup_resident != nullptr,
           "lk: inode ops has chunk_lookup_resident");
 
-    KURD_t k{};
-    chunk* hit = ops->chunk_lookup_resident(&ino.host, 0, &k);
+    chunk* hit = nullptr;
+    const int k = ops->chunk_lookup_resident(&ino.host, 0, &hit);
     check(hit == c0, "lk: resident chunk returned");
-    check(k.result == result_code::SUCCESS, "lk: resident lookup success kurd");
+    check(k == 0, "lk: resident lookup returns 0");
     check_u64(c0 ? c0->pin_count : 99, 1, "lk: resident hit pinned once");
     check_u64(tree_count(&ino), cnt0, "lk: lookup does not insert/allocate");
     check_u64((uint64_t)g_host_fpa_frames_outstanding, (uint64_t)frames0,
@@ -157,11 +158,10 @@ void test_inode_lookup_resident()
 
     const uint64_t miss_offs[] = { 1 * kPage, 2 * kPage, 3 * kPage, 4 * kPage };
     for (uint64_t off : miss_offs) {
-        KURD_t mk{};
-        chunk* m = ops->chunk_lookup_resident(&ino.host, off, &mk);
+        chunk* m = nullptr;
+        const int mk = ops->chunk_lookup_resident(&ino.host, off, &m);
         check(m == nullptr, "lk: nonresident/hole returns nullptr");
-        check(error_kurd(mk) && mk.reason == UMMU_FETCH_PAGE_NOT_BACKED,
-              "lk: nonresident/hole -> PAGE_NOT_BACKED");
+        check(mk == -EFAULT, "lk: nonresident/hole -> -EFAULT");
     }
     check_u64(c1 ? c1->pin_count : 99, 0, "lk: SWAPPED not pinned");
     check_u64(c2 ? c2->pin_count : 99, 0, "lk: BORROWED not treated as resident");
@@ -171,20 +171,20 @@ void test_inode_lookup_resident()
               "lk: misses do not allocate frames");
 
     /* 越 i_size / 非页对齐 / 非法宿主错误面。 */
-    KURD_t ek{};
-    check(ops->chunk_lookup_resident(&ino.host, 5 * kPage, &ek) == nullptr &&
-              error_kurd(ek),
+    chunk* eout = nullptr;
+    check(ops->chunk_lookup_resident(&ino.host, 5 * kPage, &eout) == -EINVAL &&
+              eout == nullptr,
           "lk: off >= i_size rejects");
-    KURD_t ak{};
-    check(ops->chunk_lookup_resident(&ino.host, 1, &ak) == nullptr &&
-              error_kurd(ak),
+    chunk* aout = nullptr;
+    check(ops->chunk_lookup_resident(&ino.host, 1, &aout) == -EINVAL &&
+              aout == nullptr,
           "lk: unaligned off rejects");
 
     /* i_size 缩小后原先 resident 页也必须拒绝（不 pin）。 */
     ino.i_size = 0;
-    KURD_t sk{};
-    check(ops->chunk_lookup_resident(&ino.host, 0, &sk) == nullptr &&
-              error_kurd(sk),
+    chunk* sout = nullptr;
+    check(ops->chunk_lookup_resident(&ino.host, 0, &sout) == -EINVAL &&
+              sout == nullptr,
           "lk: truncated i_size rejects resident off");
     check_u64(c0 ? c0->pin_count : 99, 0,
               "lk: truncated reject produces no pin");
@@ -213,18 +213,18 @@ void test_private_lookup_resident()
     check(pf.host.ops->chunk_lookup_resident != nullptr,
           "pf lk: private ops has lookup_resident");
 
-    KURD_t k{};
-    chunk* hit = pf.host.ops->chunk_lookup_resident(&pf.host, 0, &k);
-    check(hit == r && k.result == result_code::SUCCESS,
+    chunk* hit = nullptr;
+    const int k = pf.host.ops->chunk_lookup_resident(&pf.host, 0, &hit);
+    check(hit == r && k == 0,
           "pf lk: resident hit success");
     check_u64(r->pin_count, 1, "pf lk: resident pinned");
     ummu_chunk_put(&pf.host, hit, 0);
     check_u64(r->pin_count, 0, "pf lk: pin paired");
 
-    KURD_t mk{};
-    check(pf.host.ops->chunk_lookup_resident(&pf.host, kPage, &mk) == nullptr &&
-              error_kurd(mk) && mk.reason == UMMU_FETCH_PAGE_NOT_BACKED,
-          "pf lk: nonresident -> null + NOT_BACKED");
+    chunk* mout = nullptr;
+    const int mk = pf.host.ops->chunk_lookup_resident(&pf.host, kPage, &mout);
+    check(mout == nullptr && mk == -EFAULT,
+          "pf lk: nonresident -> null + -EFAULT");
     check_u64(n->pin_count, 0, "pf lk: nonresident not pinned");
     check_u64((uint64_t)g_host_fpa_frames_outstanding, (uint64_t)frames0,
               "pf lk: no frame allocation");
@@ -251,12 +251,11 @@ void test_scan_resident_cursor_cap()
 
     ummu_resident_snap out[2]{};
     uint64_t cursor = 0;
-    KURD_t k{};
 
-    uint32_t n = ummu_host_scan_resident(&ino.host, 0, 8 * kPage, &cursor,
-                                         out, 2, &k);
-    check_u64(n, 2, "scan: batch1 returns cap=2");
-    check(k.result == result_code::SUCCESS, "scan: batch1 success kurd");
+    int n = ummu_host_scan_resident(&ino.host, 0, 8 * kPage, &cursor,
+                                    out, 2);
+    check_u64(static_cast<uint64_t>(n), 2, "scan: batch1 returns cap=2");
+    check(n == 2, "scan: batch1 success");
     check(out[0].c == c0 && out[1].c == c1, "scan: batch1 offsets ascending");
     check_u64(out[0].off, 0, "scan: batch1 snap0 off");
     check_u64(out[1].off, kPage, "scan: batch1 snap1 off");
@@ -265,9 +264,9 @@ void test_scan_resident_cursor_cap()
     check_u64(c0->pin_count, 1, "scan: c0 pinned");
     check_u64(c1->pin_count, 1, "scan: c1 pinned");
 
-    uint32_t n2 = ummu_host_scan_resident(&ino.host, 0, 8 * kPage, &cursor,
-                                          out, 2, &k);
-    check_u64(n2, 2, "scan: batch2 returns 2 (skip FAULTING/BORROWED)");
+    const int n2 = ummu_host_scan_resident(&ino.host, 0, 8 * kPage, &cursor,
+                                           out, 2);
+    check_u64(static_cast<uint64_t>(n2), 2, "scan: batch2 returns 2 (skip FAULTING/BORROWED)");
     check(out[0].c == c2 && out[1].c == c3,
           "scan: batch2 returns RESIDENT c2/c3 only");
     check_u64(cursor, 7 * kPage,
@@ -275,15 +274,15 @@ void test_scan_resident_cursor_cap()
     check_u64(n0->pin_count, 0, "scan: FAULTING skipped not pinned");
     check_u64(b0->pin_count, 0, "scan: BORROWED skipped not pinned");
 
-    uint32_t n3 = ummu_host_scan_resident(&ino.host, 0, 8 * kPage, &cursor,
-                                          out, 2, &k);
-    check_u64(n3, 1, "scan: batch3 returns last chunk");
+    const int n3 = ummu_host_scan_resident(&ino.host, 0, 8 * kPage, &cursor,
+                                           out, 2);
+    check_u64(static_cast<uint64_t>(n3), 1, "scan: batch3 returns last chunk");
     check(out[0].c == c4, "scan: batch3 returns c4");
     check_u64(cursor, 8 * kPage, "scan: batch3 cursor reaches off_hi");
 
-    uint32_t n4 = ummu_host_scan_resident(&ino.host, 0, 8 * kPage, &cursor,
-                                          out, 2, &k);
-    check_u64(n4, 0, "scan: done cursor returns 0");
+    const int n4 = ummu_host_scan_resident(&ino.host, 0, 8 * kPage, &cursor,
+                                           out, 2);
+    check_u64(static_cast<uint64_t>(n4), 0, "scan: done cursor returns 0");
     check_u64(tree_count(&ino), cnt0, "scan: does not allocate/insert");
     check_u64((uint64_t)g_host_fpa_frames_outstanding, (uint64_t)frames0,
               "scan: does not allocate frames");
@@ -327,22 +326,20 @@ void test_premap()
     process_vm_table vm{};
     vm.address_space = host_fake_as_ptr();
     pgaccess prot = rw_prot();
-    KURD_t k{};
-    ummu_interval_t* iv = ummu_interval_create(0x40000, 4, prot, k);
-    check(iv != nullptr, "premap: interval create");
+    ummu_interval_t* iv = nullptr;
+    check(ummu_interval_create(0x40000, 4, prot, &iv) == 0 && iv != nullptr,
+          "premap: interval create");
     if (!iv) { clear_tree(&ino); return; }
     iv->owner_slot = &vm;
 
-    KURD_t bk{};
-    check(ummu_bind(iv, &ino.host, 0x40000, 4 * kPage, 0, bk).result ==
-              result_code::SUCCESS,
+    check(ummu_bind(iv, &ino.host, 0x40000, 4 * kPage, 0) == 0,
           "premap: bind shared host");
     check_u64(ino.host.refcount, 2, "premap: bind took host ref");
 
     host_fake_as_reset();
-    KURD_t pk = vfs_inode_premap_resident(host_fake_as_ptr(), iv, &ino.host,
-                                          0, 4 * kPage, iv->vend, prot);
-    check(pk.result == result_code::SUCCESS, "premap: call success kurd");
+    int pk = vfs_inode_premap_resident(host_fake_as_ptr(), iv, &ino.host,
+                                       0, 4 * kPage, iv->vend, prot);
+    check(pk == 0, "premap: call success");
 
     check_u64(host_fake_as_pte_count(), 2,
               "premap: only resident pages within i_size mapped");
@@ -370,8 +367,7 @@ void test_premap()
     /* 失败跳过：让 page2 的 enable 失败，只跳过该块，不泄漏 pin/账目。 */
     ummu_unmap_result ur{};
     check(ummu_interval_unmap_range(host_fake_as_ptr(), iv,
-                                    iv->vbase, iv->vend, &ur).result ==
-              result_code::SUCCESS,
+                                    iv->vbase, iv->vend, &ur) == 0,
           "premap: unmap after first pass");
     check_u64(c0->map_count, 0, "premap: page0 map_count cleared");
     check_u64(c2->map_count, 0, "premap: page2 map_count cleared");
@@ -380,7 +376,7 @@ void test_premap()
     g_host_fake_as_fail_vpn = 0x42000 >> 12;   /* page2 (chunk off 8192) */
     pk = vfs_inode_premap_resident(host_fake_as_ptr(), iv, &ino.host,
                                    0, 4 * kPage, iv->vend, prot);
-    check(pk.result == result_code::SUCCESS,
+    check(pk == 0,
           "premap fail: overall call still best-effort success");
     check_u64(host_fake_as_pte_count(), 1,
               "premap fail: only page0 mapped, page2 skipped");
@@ -401,18 +397,17 @@ void test_premap()
 
     /* binding 窗口裁剪：单独 interval 只绑 1 页宽（host_off 0 bytes 4K）→
      * 即便 inode 的 page2 也 resident，只应映射 page0。 */
-    ummu_interval_t* iv_b = ummu_interval_create(0x50000, 1, prot, k);
-    check(iv_b != nullptr, "premap clip: interval create");
+    ummu_interval_t* iv_b = nullptr;
+    check(ummu_interval_create(0x50000, 1, prot, &iv_b) == 0 && iv_b != nullptr,
+          "premap clip: interval create");
     if (iv_b) {
         iv_b->owner_slot = &vm;
-        KURD_t b2{};
-        check(ummu_bind(iv_b, &ino.host, 0x50000, 1 * kPage, 0, b2).result ==
-                  result_code::SUCCESS,
+        check(ummu_bind(iv_b, &ino.host, 0x50000, 1 * kPage, 0) == 0,
               "premap clip: bind 1-page window");
         host_fake_as_reset();
         pk = vfs_inode_premap_resident(host_fake_as_ptr(), iv_b, &ino.host,
                                        0, 1 * kPage, iv_b->vend, prot);
-        check(pk.result == result_code::SUCCESS, "premap clip: call success");
+        check(pk == 0, "premap clip: call success");
         check_u64(host_fake_as_pte_count(), 1,
                   "premap clip: only page0 inside 1-page binding window");
         check_u64(c2->map_count, 0,
@@ -422,11 +417,9 @@ void test_premap()
         ummu_unmap_result ur_b{};
         (void)ummu_interval_unmap_range(host_fake_as_ptr(), iv_b,
                                         iv_b->vbase, iv_b->vend, &ur_b);
-        KURD_t ub{};
-        check(ummu_unbind_all(iv_b, ub).result == result_code::SUCCESS,
+        check(ummu_unbind_all(iv_b) == 0,
               "premap clip: unbind");
-        KURD_t dk{};
-        check(ummu_interval_destroy(iv_b, dk).result == result_code::SUCCESS,
+        check(ummu_interval_destroy(iv_b) == 0,
               "premap clip: destroy");
     }
 
@@ -436,11 +429,9 @@ void test_premap()
                                     iv->vbase, iv->vend, &ur2);
     check_u64(c0->map_count, 0, "premap: page0 map_count cleared at cleanup");
     check_u64(c2->map_count, 0, "premap: page2 map_count cleared at cleanup");
-    KURD_t ub{};
-    check(ummu_unbind_all(iv, ub).result == result_code::SUCCESS,
+    check(ummu_unbind_all(iv) == 0,
           "premap: unbind");
-    KURD_t dk{};
-    check(ummu_interval_destroy(iv, dk).result == result_code::SUCCESS,
+    check(ummu_interval_destroy(iv) == 0,
           "premap: destroy");
     check_u64(ino.host.refcount, 1, "premap: test creation ref remains");
     clear_tree(&ino);
@@ -516,9 +507,8 @@ void test_chunk_meta_layout()
 int main()
 {
     {
-        KURD_t ik{};
-        (void)ummu_init(ik);
-        (void)ummu_tree_registry_init(64, ik);
+        (void)ummu_init();
+        (void)ummu_tree_registry_init(64);
     }
     test_inode_lookup_resident();
     test_private_lookup_resident();

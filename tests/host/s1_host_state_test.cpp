@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
+#include <cerrno>
 
 extern AddressSpace* host_fake_as_ptr();
 extern void host_fake_as_reset();
@@ -110,9 +111,9 @@ void set_flag_under_lock(content_host_t* h, chunk* c, uint16_t f, bool on)
 
 chunk* load_zero_chunk(content_host_t* h, uint64_t off)
 {
-    KURD_t k{};
-    chunk* c = h->ops->chunk_load_or_found(h, off, &k);
-    check(c != nullptr && !error_kurd(k), "load zero host chunk");
+    chunk* c = nullptr;
+    const int rc = h->ops->chunk_load_or_found(h, off, &c);
+    check(c != nullptr && rc == 0, "load zero host chunk");
     if (c != nullptr) {
         /* zero host loader returns pinned chunk; release test pin after setup */
         ummu_chunk_put(h, c, 0);
@@ -145,10 +146,10 @@ struct sync_ctx {
 };
 sync_ctx* g_sync = nullptr;
 
-KURD_t fake_sync(content_host_t* h, uint64_t off, chunk* c)
+int fake_sync(content_host_t* h, uint64_t off, chunk* c)
 {
     if (g_sync == nullptr || c == nullptr) {
-        return ummu_fetch_page_error(UMMU_FETCH_INVALID_PARAM);
+        return -EINVAL;
     }
     ++g_sync->calls;
     g_sync->last_off = off;
@@ -169,21 +170,21 @@ KURD_t fake_sync(content_host_t* h, uint64_t off, chunk* c)
     }
     g_sync->first_word.push_back(word);
     if (g_sync->fail) {
-        return ummu_fetch_page_error(UMMU_FETCH_PAGE_NOT_BACKED);
+        return -EFAULT;
     }
     if (g_sync->redirty_on_sync) {
         spinlock_interrupt_about_guard g(h->lock);
         c->add_flag(ummu::chunk_flags::kDirty);
     }
-    return ummu_fetch_page_success();
+    return 0;
 }
 
 const content_host_ops* make_ops_with(content_host_ops* storage,
                                       content_host_t* h,
                                       void (*note)(content_host_t*, uint64_t,
                                                    chunk*, uint64_t),
-                                      KURD_t (*sync)(content_host_t*, uint64_t,
-                                                     chunk*))
+                                      int (*sync)(content_host_t*, uint64_t,
+                                                  chunk*))
 {
     *storage = *h->ops;
     storage->note_writable_map = note;
@@ -196,12 +197,12 @@ const content_host_ops* make_ops_with(content_host_ops* storage,
  * ══════════════════════════════════════════════════════════════════════ */
 void test_bh04_writable_map_dirty()
 {
-    KURD_t ik{};
     ummu_anon_max_order_set(0);
     host_fake_as_reset();
 
-    content_host_t* h = ummu_host_zero_create(4 * kPage, ik);
-    check(h != nullptr, "BH04: host create");
+    content_host_t* h = nullptr;
+    check(ummu_host_zero_create(4 * kPage, &h) == 0 && h != nullptr,
+          "BH04: host create");
     if (h == nullptr) return;
     content_host_ops ops{};
     (void)make_ops_with(&ops, h, test_note_writable_map, nullptr);
@@ -209,21 +210,21 @@ void test_bh04_writable_map_dirty()
 
     process_vm_table vm{};
     vm.address_space = host_fake_as_ptr();
-    ummu_interval_t* iv = ummu_interval_create(0x10000, 4, make_prot(true), ik);
-    check(iv != nullptr, "BH04: interval create");
-    if (iv == nullptr) { (void)ummu_host_put(h, ik); return; }
+    ummu_interval_t* iv = nullptr;
+    check(ummu_interval_create(0x10000, 4, make_prot(true), &iv) == 0 &&
+              iv != nullptr, "BH04: interval create");
+    if (iv == nullptr) { (void)ummu_host_put(h); return; }
     iv->owner_slot = &vm;
-    KURD_t bk{};
-    check(!error_kurd(ummu_bind(iv, h, 0x10000, 4 * kPage, 0, bk)),
+    check(ummu_bind(iv, h, 0x10000, 4 * kPage, 0) == 0,
           "BH04: bind 4 pages");
     /* 未触页 mmap 绑定：不产生 chunk，也不存在 dirty 页。 */
     check_u64(tree_count(h), 0, "BH04: bind allocates no chunk");
     check_u64(h->rmap.empty() ? 0 : 1, 1, "BH04: binding registered in rmap");
 
     /* 触页并首次以可写 PTE 映射 → 回调短锁置 kDirty。 */
-    KURD_t lk{};
-    chunk* c0 = h->ops->chunk_load_or_found(h, 0, &lk);
-    check(c0 != nullptr && !error_kurd(lk), "BH04: load page0");
+    chunk* c0 = nullptr;
+    int lk = h->ops->chunk_load_or_found(h, 0, &c0);
+    check(c0 != nullptr && lk == 0, "BH04: load page0");
     check(!c0->has_flag(ummu::chunk_flags::kDirty),
           "BH04: fresh chunk not dirty before writable map");
     ummu_chunk_map_req req{};
@@ -235,16 +236,17 @@ void test_bh04_writable_map_dirty()
     req.npages = 1;
     req.prot = make_prot(true);
     req.host_off = 0;
-    KURD_t mk = ummu_chunk_map(&req, nullptr);
-    check(!error_kurd(mk), "BH04: writable map succeeds");
+    const int mk = ummu_chunk_map(&req, nullptr);
+    check(mk == 0, "BH04: writable map succeeds");
     check(c0->has_flag(ummu::chunk_flags::kDirty),
           "BH04: writable map marks chunk dirty");
     check_u64(c0->pin_count, 0, "BH04: writable map consumes pin");
     check_u64(tree_count(h), 1, "BH04: only touched page loaded");
 
     /* 另一页只读映射：不标脏。 */
-    chunk* c1 = h->ops->chunk_load_or_found(h, kPage, &lk);
-    check(c1 != nullptr && !error_kurd(lk), "BH04: load page1");
+    chunk* c1 = nullptr;
+    lk = h->ops->chunk_load_or_found(h, kPage, &c1);
+    check(c1 != nullptr && lk == 0, "BH04: load page1");
     ummu_chunk_map_req req_ro{};
     req_ro.as = host_fake_as_ptr();
     req_ro.host = h;
@@ -254,18 +256,16 @@ void test_bh04_writable_map_dirty()
     req_ro.npages = 1;
     req_ro.prot = make_prot(false);
     req_ro.host_off = kPage;
-    check(!error_kurd(ummu_chunk_map(&req_ro, nullptr)),
+    check(ummu_chunk_map(&req_ro, nullptr) == 0,
           "BH04: read-only map succeeds");
     check(!c1->has_flag(ummu::chunk_flags::kDirty),
           "BH04: read-only map leaves chunk clean");
     check_u64(tree_count(h), 2,
               "BH04: untouched bound pages still have no chunk");
 
-    KURD_t ub{};
-    (void)ummu_unbind_all(iv, ub);
-    KURD_t dk{};
-    (void)ummu_interval_destroy(iv, dk);
-    (void)ummu_host_put(h, ik);
+    (void)ummu_unbind_all(iv);
+    (void)ummu_interval_destroy(iv);
+    (void)ummu_host_put(h);
 }
 
 /* ══════════════════════════════════════════════════════════════════════
@@ -280,31 +280,26 @@ struct dirty_binding_env {
 bool setup_dirty_env(dirty_binding_env* env, uint64_t host_bytes,
                      uint64_t vbase, uint64_t npages, uint64_t host_off)
 {
-    KURD_t ik{};
-    env->h = ummu_host_zero_create(host_bytes, ik);
-    if (env->h == nullptr) return false;
+    if (ummu_host_zero_create(host_bytes, &env->h) != 0 || env->h == nullptr)
+        return false;
     host_fake_as_reset();
     env->vm.address_space = host_fake_as_ptr();
-    env->iv = ummu_interval_create(vbase, npages, make_prot(true), ik);
-    if (env->iv == nullptr) return false;
+    if (ummu_interval_create(vbase, npages, make_prot(true), &env->iv) != 0 ||
+        env->iv == nullptr)
+        return false;
     env->iv->owner_slot = &env->vm;
-    KURD_t bk{};
-    return !error_kurd(ummu_bind(env->iv, env->h, vbase, npages * kPage,
-                                 host_off, bk));
+    return ummu_bind(env->iv, env->h, vbase, npages * kPage, host_off) == 0;
 }
 
 void teardown_dirty_env(dirty_binding_env* env)
 {
     if (env->iv != nullptr) {
-        KURD_t ub{};
-        (void)ummu_unbind_all(env->iv, ub);
-        KURD_t dk{};
-        (void)ummu_interval_destroy(env->iv, dk);
+        (void)ummu_unbind_all(env->iv);
+        (void)ummu_interval_destroy(env->iv);
         env->iv = nullptr;
     }
     if (env->h != nullptr) {
-        KURD_t ik{};
-        (void)ummu_host_put(env->h, ik);
+        (void)ummu_host_put(env->h);
         env->h = nullptr;
     }
 }
@@ -321,7 +316,6 @@ void map_fake_ptes(uint64_t vbase, uint64_t npages)
 
 void test_bh05_mark_dirty_from_ptes()
 {
-    KURD_t ik{};
     ummu_anon_max_order_set(0);
 
     /* 1) offset 换算 + 只标 RESIDENT/非 BORROWED + 无 D 不误标 + 未映射跳过。 */
@@ -350,8 +344,8 @@ void test_bh05_mark_dirty_from_ptes()
         host_fake_as_set_pte_dirty((0x24000) >> 12, true);  /* 未映射 PTE（无 present） */
         uint64_t inv0 = g_host_fake_as_invalidate_calls;
         uint64_t scan0 = g_host_fake_as_scan_calls;
-        KURD_t k = ummu_mark_dirty_from_ptes(env.h, 0, 6 * kPage);
-        check(!error_kurd(k), "BH05a: mark_dirty success");
+        const int k = ummu_mark_dirty_from_ptes(env.h, 0, 6 * kPage);
+        check(k == 0, "BH05a: mark_dirty success");
         check(g_host_fake_as_scan_calls > scan0, "BH05a: scan called");
         check(g_host_fake_as_invalidate_calls > inv0,
               "BH05a: TLB invalidation called for cleared D");
@@ -385,8 +379,8 @@ void test_bh05_mark_dirty_from_ptes()
         chunk* c21 = load_zero_chunk(env2.h, kPage);
         map_fake_ptes(0x30000, 2);
         uint64_t inv1 = g_host_fake_as_invalidate_calls;
-        KURD_t k2 = ummu_mark_dirty_from_ptes(env2.h, 0, 2 * kPage);
-        check(!error_kurd(k2), "BH05a2: no-D mark success");
+        const int k2 = ummu_mark_dirty_from_ptes(env2.h, 0, 2 * kPage);
+        check(k2 == 0, "BH05a2: no-D mark success");
         check(!c20->has_flag(ummu::chunk_flags::kDirty) &&
                   !c21->has_flag(ummu::chunk_flags::kDirty),
               "BH05a2: no D bits -> no dirty chunks");
@@ -411,8 +405,8 @@ void test_bh05_mark_dirty_from_ptes()
             host_fake_as_set_pte_dirty((0x50000 >> 12) + i, true);
         }
         uint64_t scan0 = g_host_fake_as_scan_calls;
-        KURD_t k = ummu_mark_dirty_from_ptes(env.h, 0, n * kPage);
-        check(!error_kurd(k), "BH05b: mark 40 dirty success");
+        const int k = ummu_mark_dirty_from_ptes(env.h, 0, n * kPage);
+        check(k == 0, "BH05b: mark 40 dirty success");
         check(g_host_fake_as_scan_calls >= scan0 + 2,
               "BH05b: batch cursor re-enters scan (>32 dirty)");
         check_u64(g_host_fake_as_scan_cleared, n,
@@ -444,8 +438,8 @@ void test_bh05_mark_dirty_from_ptes()
         host_fake_as_set_pte_dirty((0x60000 >> 12), true);
         host_fake_as_set_pte_dirty((0x61000 >> 12), true);
         g_host_fake_as_scan_huge_vpn = (0x61000 >> 12);
-        KURD_t k = ummu_mark_dirty_from_ptes(env.h, 0, 4 * kPage);
-        check(error_kurd(k), "BH05c: huge page error propagated");
+        const int k = ummu_mark_dirty_from_ptes(env.h, 0, 4 * kPage);
+        check(k == -EIO, "BH05c: huge page error propagated");
         check(c0->has_flag(ummu::chunk_flags::kDirty),
               "BH05c: dirty vpn before huge still marked");
         check(!c1->has_flag(ummu::chunk_flags::kDirty),
@@ -455,11 +449,11 @@ void test_bh05_mark_dirty_from_ptes()
     }
 
     /* 4) 非法范围/空操作。 */
-    KURD_t bad = ummu_mark_dirty_from_ptes(nullptr, 0, kPage);
-    check(error_kurd(bad), "BH05d: null host rejected");
+    const int bad = ummu_mark_dirty_from_ptes(nullptr, 0, kPage);
+    check(bad == -EINVAL, "BH05d: null host rejected");
     dirty_binding_env env{};
     check(setup_dirty_env(&env, kPage, 0x70000, 1, 0), "BH05d: setup empty");
-    check(!error_kurd(ummu_mark_dirty_from_ptes(env.h, kPage, kPage)),
+    check(ummu_mark_dirty_from_ptes(env.h, kPage, kPage) == 0,
           "BH05d: empty range success no-op");
     teardown_dirty_env(&env);
 }
@@ -469,12 +463,12 @@ void test_bh05_mark_dirty_from_ptes()
  * ══════════════════════════════════════════════════════════════════════ */
 void test_bh06_writeback_state_machine()
 {
-    KURD_t ik{};
     ummu_anon_max_order_set(0);
     host_fake_as_reset();
 
-    content_host_t* h = ummu_host_zero_create(40 * kPage, ik);
-    check(h != nullptr, "BH06: host create");
+    content_host_t* h = nullptr;
+    check(ummu_host_zero_create(40 * kPage, &h) == 0 && h != nullptr,
+          "BH06: host create");
     if (h == nullptr) return;
     content_host_ops ops{};
     (void)make_ops_with(&ops, h, nullptr, fake_sync);
@@ -485,7 +479,7 @@ void test_bh06_writeback_state_machine()
 
     chunk* c0 = load_zero_chunk(h, 0);
     check(c0 != nullptr, "BH06: load chunk off0");
-    if (c0 == nullptr) { (void)ummu_host_put(h, ik); return; }
+    if (c0 == nullptr) { (void)ummu_host_put(h); return; }
     /* 写入已知内容（帧由 FPA 桩 malloc 背衬，PHYACC_VA(pa)==pa）。 */
     uint64_t magic = 0x1122334455667788ull;
     std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(c0->real_address)),
@@ -493,7 +487,7 @@ void test_bh06_writeback_state_machine()
 
     /* 1) 成功路径：sync 前清 dirty/置 writeback/pin；成功后清 writeback/pin。 */
     mark_dirty_under_lock(h, c0);
-    check(!error_kurd(vfs_host_writeback_range(h, 0, kPage)),
+    check(vfs_host_writeback_range(h, 0, kPage) == 0,
           "BH06: success writeback returns ok");
     check_u64(ctx.calls, 1, "BH06: sync called once");
     check(ctx.pin_seen && ctx.writeback_seen && ctx.dirty_cleared_seen,
@@ -506,14 +500,14 @@ void test_bh06_writeback_state_machine()
     check_u64(c0->pin_count, 0, "BH06: success returns pin to 0");
 
     /* 2) 无脏页跳过。 */
-    check(!error_kurd(vfs_host_writeback_range(h, 0, kPage)),
+    check(vfs_host_writeback_range(h, 0, kPage) == 0,
           "BH06: clean range ok");
     check_u64(ctx.calls, 1, "BH06: clean chunk not synced again");
 
     /* 3) I/O 期间新写置 dirty 不被清掉。 */
     mark_dirty_under_lock(h, c0);
     ctx.redirty_on_sync = true;
-    check(!error_kurd(vfs_host_writeback_range(h, 0, kPage)),
+    check(vfs_host_writeback_range(h, 0, kPage) == 0,
           "BH06: writeback with concurrent dirty succeeds");
     check_u64(ctx.calls, 2, "BH06: sync called for concurrent dirty");
     check(c0->has_flag(ummu::chunk_flags::kDirty),
@@ -523,7 +517,7 @@ void test_bh06_writeback_state_machine()
     check_u64(c0->pin_count, 0, "BH06: pin returned after concurrent dirty");
     /* 下一次回写应写回这份新脏。 */
     ctx.redirty_on_sync = false;
-    check(!error_kurd(vfs_host_writeback_range(h, 0, kPage)),
+    check(vfs_host_writeback_range(h, 0, kPage) == 0,
           "BH06: second writeback succeeds");
     check_u64(ctx.calls, 3, "BH06: second writeback syncs new dirty");
     check(!c0->has_flag(ummu::chunk_flags::kDirty),
@@ -532,8 +526,8 @@ void test_bh06_writeback_state_machine()
     /* 4) 失败路径：恢复 dirty、清 writeback、pin 归 0、返回错误。 */
     mark_dirty_under_lock(h, c0);
     ctx.fail = true;
-    KURD_t fk = vfs_host_writeback_range(h, 0, kPage);
-    check(error_kurd(fk), "BH06: sync failure propagates error");
+    const int fk = vfs_host_writeback_range(h, 0, kPage);
+    check(fk == -EFAULT, "BH06: sync failure propagates error");
     check_u64(ctx.calls, 4, "BH06: sync called on failure path");
     check(c0->has_flag(ummu::chunk_flags::kDirty),
           "BH06: failure restores kDirty");
@@ -541,7 +535,7 @@ void test_bh06_writeback_state_machine()
           "BH06: failure clears kWriteback");
     check_u64(c0->pin_count, 0, "BH06: failure returns pin to 0");
     ctx.fail = false;
-    check(!error_kurd(vfs_host_writeback_range(h, 0, kPage)),
+    check(vfs_host_writeback_range(h, 0, kPage) == 0,
           "BH06: retry after failure succeeds");
     check(!c0->has_flag(ummu::chunk_flags::kDirty),
           "BH06: retry clears dirty");
@@ -555,8 +549,8 @@ void test_bh06_writeback_state_machine()
         cs.push_back(c);
         if (c != nullptr) mark_dirty_under_lock(h, c);
     }
-    KURD_t bk = vfs_host_writeback_range(h, 0, n * kPage);
-    check(!error_kurd(bk), "BH06: 20-chunk batch writeback ok");
+    const int bk = vfs_host_writeback_range(h, 0, n * kPage);
+    check(bk == 0, "BH06: 20-chunk batch writeback ok");
     check_u64(static_cast<uint64_t>(ctx.calls), n,
               "BH06: all 20 chunks synced across batches");
     bool all_clean = true;
@@ -574,7 +568,7 @@ void test_bh06_writeback_state_machine()
         if (c != nullptr) mark_dirty_under_lock(h, c);
     }
     ctx = sync_ctx{};
-    check(!error_kurd(vfs_host_writeback_range(h, 0, kPage)),
+    check(vfs_host_writeback_range(h, 0, kPage) == 0,
           "BH06: interval-scoped writeback ok");
     check_u64(ctx.calls, 1, "BH06: only in-range dirty chunk synced");
     check(cs[0] && !cs[0]->has_flag(ummu::chunk_flags::kDirty),
@@ -583,7 +577,7 @@ void test_bh06_writeback_state_machine()
           "BH06: out-of-range chunk stays dirty");
 
     g_sync = nullptr;
-    (void)ummu_host_put(h, ik);
+    (void)ummu_host_put(h);
 }
 
 /* ══════════════════════════════════════════════════════════════════════
@@ -591,13 +585,13 @@ void test_bh06_writeback_state_machine()
  * ══════════════════════════════════════════════════════════════════════ */
 void test_evict()
 {
-    KURD_t ik{};
     ummu_anon_max_order_set(0);
     host_fake_as_reset();
 
     const int frames0 = g_host_fpa_frames_outstanding;
-    content_host_t* h = ummu_host_zero_create(4 * kPage, ik);
-    check(h != nullptr, "evict: host create");
+    content_host_t* h = nullptr;
+    check(ummu_host_zero_create(4 * kPage, &h) == 0 && h != nullptr,
+          "evict: host create");
     if (h == nullptr) return;
     content_host_ops ops{};
     (void)make_ops_with(&ops, h, nullptr, fake_sync);
@@ -611,14 +605,14 @@ void test_evict()
     check_u64((uint64_t)g_host_fpa_frames_outstanding, (uint64_t)frames0 + 1,
               "evict: frame allocated");
     uint64_t free0 = g_host_fpa_free_calls;
-    check(!error_kurd(vfs_host_evict_chunk(h, 0)), "evict: clean evict ok");
+    check(vfs_host_evict_chunk(h, 0) == 0, "evict: clean evict ok");
     check_u64(tree_count(h), 0, "evict: clean removed from tree");
     check_u64((uint64_t)g_host_fpa_frames_outstanding, (uint64_t)frames0,
               "evict: clean frame freed");
     check(g_host_fpa_free_calls > free0, "evict: FPA free called");
     check_u64(ctx.calls, 0, "evict: clean does not call sync");
     /* 再次 evict 不存在 → 成功空操作。 */
-    check(!error_kurd(vfs_host_evict_chunk(h, 0)),
+    check(vfs_host_evict_chunk(h, 0) == 0,
           "evict: absent is no-op success");
 
     /* 2) 脏页：先 sync 成功再丢弃。 */
@@ -629,7 +623,7 @@ void test_evict()
                 &magic, sizeof magic);
     mark_dirty_under_lock(h, c1);
     ctx = sync_ctx{};
-    check(!error_kurd(vfs_host_evict_chunk(h, 0)),
+    check(vfs_host_evict_chunk(h, 0) == 0,
           "evict: dirty evict ok");
     check_u64(ctx.calls, 1, "evict: dirty evict syncs once");
     check(ctx.pin_seen && ctx.writeback_seen && ctx.dirty_cleared_seen,
@@ -646,8 +640,8 @@ void test_evict()
     mark_dirty_under_lock(h, c2);
     ctx = sync_ctx{};
     ctx.fail = true;
-    KURD_t ek = vfs_host_evict_chunk(h, kPage);
-    check(error_kurd(ek), "evict: sync failure returns error");
+    const int ek = vfs_host_evict_chunk(h, kPage);
+    check(ek == -EFAULT, "evict: sync failure returns error");
     check(tree_count(h) == 1, "evict: failure keeps chunk in tree");
     check(find_chunk(h, kPage) == c2, "evict: failure keeps same chunk");
     check(c2->has_flag(ummu::chunk_flags::kDirty),
@@ -658,7 +652,7 @@ void test_evict()
     check_u64((uint64_t)g_host_fpa_frames_outstanding, (uint64_t)frames0 + 1,
               "evict: failure does not free frame");
     ctx.fail = false;
-    check(!error_kurd(vfs_host_evict_chunk(h, kPage)),
+    check(vfs_host_evict_chunk(h, kPage) == 0,
           "evict: retry after failure succeeds");
     check_u64(tree_count(h), 0, "evict: retry removes chunk");
     check_u64((uint64_t)g_host_fpa_frames_outstanding, (uint64_t)frames0,
@@ -668,7 +662,7 @@ void test_evict()
     chunk* c3 = load_zero_chunk(h, 0);
     check(c3 != nullptr, "evict: busy chunk loaded");
     set_flag_under_lock(h, c3, ummu::chunk_flags::kWriteback, true);
-    check(error_kurd(vfs_host_evict_chunk(h, 0)),
+    check(vfs_host_evict_chunk(h, 0) == -EFAULT,
           "evict: kWriteback busy rejected");
     check(tree_count(h) == 1 && find_chunk(h, 0) == c3,
           "evict: kWriteback busy keeps chunk");
@@ -681,7 +675,7 @@ void test_evict()
         spinlock_interrupt_about_guard g(h->lock);
         ++c3->pin_count;
     }
-    check(error_kurd(vfs_host_evict_chunk(h, 0)),
+    check(vfs_host_evict_chunk(h, 0) == -EFAULT,
           "evict: pinned chunk rejected");
     check(tree_count(h) == 1 && c3->pin_count == 1,
           "evict: pinned reject keeps chunk/pin");
@@ -689,7 +683,7 @@ void test_evict()
         spinlock_interrupt_about_guard g(h->lock);
         --c3->pin_count;
     }
-    check(!error_kurd(vfs_host_evict_chunk(h, 0)),
+    check(vfs_host_evict_chunk(h, 0) == 0,
           "evict: clean unpinned evict after busy clears");
     check_u64(tree_count(h), 0, "evict: busy test cleanup tree empty");
 
@@ -702,7 +696,7 @@ void test_evict()
         check(content_host_tree(h)->pages.insert(0, b),
               "evict: borrowed chunk inserted");
     }
-    check(error_kurd(vfs_host_evict_chunk(h, 0)),
+    check(vfs_host_evict_chunk(h, 0) == -EFAULT,
           "evict: BORROWED rejected");
     check(find_chunk(h, 0) == b &&
               b->state() == ummu::chunk_state::borrowed,
@@ -716,7 +710,7 @@ void test_evict()
     delete b;
 
     g_sync = nullptr;
-    (void)ummu_host_put(h, ik);
+    (void)ummu_host_put(h);
 }
 
 /* ══════════════════════════════════════════════════════════════════════
@@ -848,9 +842,9 @@ void test_readpage_paddr_and_uptodate()
         init_test_inode(&ino, &op, 2 * kPage);
         rp_ctx ctx{};
         g_rp = &ctx;
-        KURD_t k{};
-        chunk* c = ino.host.ops->chunk_load_or_found(&ino.host, 0, &k);
-        check(c != nullptr && !error_kurd(k), "inode: paddr load ok");
+        chunk* c = nullptr;
+        const int rc = ino.host.ops->chunk_load_or_found(&ino.host, 0, &c);
+        check(c != nullptr && rc == 0, "inode: paddr load ok");
         check_u64(static_cast<uint64_t>(ctx.readpage_paddr_calls), 1,
                   "inode: readpage_paddr preferred");
         check_u64(static_cast<uint64_t>(ctx.readpage_calls), 0,
@@ -885,9 +879,9 @@ void test_readpage_paddr_and_uptodate()
         init_test_inode(&ino, &op, kPage);
         rp_ctx ctx{};
         g_rp = &ctx;
-        KURD_t k{};
-        chunk* c = ino.host.ops->chunk_load_or_found(&ino.host, 0, &k);
-        check(c != nullptr && !error_kurd(k), "inode: readpage fallback ok");
+        chunk* c = nullptr;
+        const int rc = ino.host.ops->chunk_load_or_found(&ino.host, 0, &c);
+        check(c != nullptr && rc == 0, "inode: readpage fallback ok");
         check_u64(static_cast<uint64_t>(ctx.readpage_calls), 1,
                   "inode: readpage called when paddr absent");
         check(c != nullptr && c->has_flag(ummu::chunk_flags::kUptodate),
@@ -910,9 +904,9 @@ void test_readpage_paddr_and_uptodate()
         rp_ctx ctx{};
         ctx.ret = -5;   /* -EIO */
         g_rp = &ctx;
-        KURD_t k{};
-        chunk* c = ino.host.ops->chunk_load_or_found(&ino.host, 0, &k);
-        check(c == nullptr && error_kurd(k),
+        chunk* c = nullptr;
+        const int rc = ino.host.ops->chunk_load_or_found(&ino.host, 0, &c);
+        check(c == nullptr && rc == -5,
               "inode: readpage_paddr failure rejects");
         check_u64(tree_count(&ino.host), 0,
                   "inode: failure inserts no chunk");
@@ -927,9 +921,8 @@ void test_readpage_paddr_and_uptodate()
 
 int main()
 {
-    KURD_t ik{};
-    check(!error_kurd(ummu_init(ik)), "ummu_init");
-    check(!error_kurd(ummu_tree_registry_init(64, ik)), "tree_registry_init");
+    check(ummu_init() == 0, "ummu_init");
+    check(ummu_tree_registry_init(64) == 0, "tree_registry_init");
     host_fake_as_reset();
     ummu_anon_max_order_set(0);
 

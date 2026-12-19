@@ -161,8 +161,8 @@ struct fake_disk_ctx {
 };
 
 bool register_ok(fake_disk_ctx& fd, const char* name, uint32_t* out_rdev) {
-    const KURD_t k = bdev_register(&fd.d, name, nullptr, out_rdev);
-    return !error_kurd(k);
+    const int rc = bdev_register(&fd.d, name, nullptr, out_rdev);
+    return rc == 0;
 }
 
 uint64_t tree_count(content_host_t* h) {
@@ -643,9 +643,8 @@ void test_mmap_validate_ext()
 
 int main()
 {
-    KURD_t ik{};
-    check(!error_kurd(ummu_init(ik)), "init: ummu_init");
-    check(!error_kurd(ummu_tree_registry_init(64, ik)), "init: tree registry");
+    check(ummu_init() == 0, "init: ummu_init");
+    check(ummu_tree_registry_init(64) == 0, "init: tree registry");
     inode_hash_init(64);
     ummu_anon_max_order_set(0);
     host_fake_as_reset();

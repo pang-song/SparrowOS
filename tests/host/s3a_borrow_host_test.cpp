@@ -32,6 +32,7 @@
 #include "abi/usercall_abi.h"
 
 #include <cstdio>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -134,7 +135,13 @@ static void check_u64(uint64_t got, uint64_t want, const char* what)
 constexpr uint64_t kPage = 4096;
 constexpr uint64_t kMask = kPage - 1;
 
-static bool success_kurd(KURD_t k) { return !error_kurd(k); }
+static ummu_interval_t* create_interval(uint64_t vbase, uint64_t npages,
+                                        pgaccess prot)
+{
+    ummu_interval_t* iv = nullptr;
+    if (ummu_interval_create(vbase, npages, prot, &iv) != 0) return nullptr;
+    return iv;
+}
 
 static pgaccess rw_prot()
 {
@@ -243,9 +250,9 @@ static void test_filtered_unmap()
 
     process_vm_table vm{};
     vm.address_space = host_fake_as_ptr();
-    KURD_t k{};
+    int k{};
     ummu_interval_t* iv =
-        ummu_interval_create(0x40000, 2, rw_prot(), k);
+        create_interval(0x40000, 2, rw_prot());
     check(iv != nullptr, "fumap: interval create");
     if (!iv) {
         delete_tree_chunks(&pf.host);
@@ -253,8 +260,8 @@ static void test_filtered_unmap()
         return;
     }
     iv->owner_slot = &vm;
-    KURD_t bk{};
-    check(success_kurd(ummu_bind(iv, &pf.host, 0x40000, 2 * kPage, 0, bk)),
+    int bk{};
+    check(((ummu_bind(iv, &pf.host, 0x40000, 2 * kPage, 0)) == 0),
           "fumap: bind pf host");
 
     auto map_one = [&](chunk* c, uint64_t va, uint64_t phys, pgaccess prot) {
@@ -282,9 +289,9 @@ static void test_filtered_unmap()
 
     /* OWNED filter：只清 owned PTE。 */
     ummu_unmap_result ur{};
-    KURD_t uk = ummu_host_unmap_range_filtered(&pf.host, 0, 2 * kPage,
+    int uk = ummu_host_unmap_range_filtered(&pf.host, 0, 2 * kPage,
                                                UMMU_UNMAP_OWNED, &ur);
-    check(success_kurd(uk), "fumap: OWNED filter success");
+    check(((uk) == 0), "fumap: OWNED filter success");
     check_u64(ur.pte_cleared, 1, "fumap: OWNED cleared 1 PTE");
     check_u64(host_fake_as_pte_count(), 1, "fumap: alias PTE remains");
     check_u64(owned->map_count, 0, "fumap: owned map_count 0");
@@ -297,7 +304,7 @@ static void test_filtered_unmap()
     ur = {};
     uk = ummu_host_unmap_range_filtered(&pf.host, 0, 2 * kPage,
                                         UMMU_UNMAP_BORROWED, &ur);
-    check(success_kurd(uk), "fumap: BORROWED filter success");
+    check(((uk) == 0), "fumap: BORROWED filter success");
     check_u64(ur.pte_cleared, 1, "fumap: BORROWED cleared 1 PTE");
     check_u64(host_fake_as_pte_count(), 1, "fumap: owned PTE remains");
     check_u64(owned->map_count, 1, "fumap: owned map_count stays 1");
@@ -310,7 +317,7 @@ static void test_filtered_unmap()
     ur = {};
     uk = ummu_host_unmap_range_filtered(&pf.host, 0, 2 * kPage,
                                         UMMU_UNMAP_ALL, &ur);
-    check(success_kurd(uk), "fumap: ALL filter success");
+    check(((uk) == 0), "fumap: ALL filter success");
     check_u64(ur.pte_cleared, 2, "fumap: ALL cleared 2 PTEs");
     check_u64(host_fake_as_pte_count(), 0, "fumap: ALL PTE table empty");
     check_u64(owned->map_count, 0, "fumap: ALL owned map_count 0");
@@ -321,14 +328,14 @@ static void test_filtered_unmap()
     uk = ummu_host_unmap_range_filtered(&pf.host, 0, 2 * kPage,
                                         static_cast<ummu_unmap_chunk_filter_t>(9),
                                         &ur);
-    check(error_kurd(uk), "fumap: invalid filter rejected");
+    check(((uk) < 0), "fumap: invalid filter rejected");
 
     /* cleanup（测试侧不触发 release；手动清记录与源引用）。 */
     src->borrow_count = 0;
-    KURD_t ub{};
-    (void)ummu_unbind_all(iv, ub);
-    KURD_t dk{};
-    (void)ummu_interval_destroy(iv, dk);
+    int ub{};
+    (void)ummu_unbind_all(iv);
+    int dk{};
+    (void)ummu_interval_destroy(iv);
     delete_tree_chunks(&pf.host);
     delete_tree_chunks(&ino.host);
 }
@@ -370,19 +377,19 @@ static long make_tmpfs_file(vfs_view_t* view, const char* path,
 static private_file_t* make_pf(inode_t* src, uint64_t so, uint64_t fb,
                                uint64_t wb, const char* label)
 {
-    KURD_t k{};
-    content_host_t* h = vfs_private_file_create(src, so, fb, wb,
-                                                PRIVATE_FILE_USER_MAP, k);
-    check(h != nullptr && success_kurd(k), label);
+    content_host_t* h = nullptr;
+    const int rc = vfs_private_file_create(src, so, fb, wb,
+                                           PRIVATE_FILE_USER_MAP, &h);
+    check(h != nullptr && rc == 0, label);
     return h ? reinterpret_cast<private_file_t*>(h) : nullptr;
 }
 
 static void release_pf(private_file_t* pf, const char* label)
 {
     if (!pf) return;
-    KURD_t k{};
-    KURD_t r = ummu_host_put(&pf->host, k);
-    check(success_kurd(r), label);
+    int k{};
+    int r = ummu_host_put(&pf->host);
+    check(((r) == 0), label);
 }
 
 static void drop_pin(private_file_t* pf, chunk* c)
@@ -391,19 +398,19 @@ static void drop_pin(private_file_t* pf, chunk* c)
     ummu_chunk_put(&pf->host, c, 0);
 }
 
-static chunk* load_ro(private_file_t* pf, uint64_t off, KURD_t* out_k = nullptr)
+static chunk* load_ro(private_file_t* pf, uint64_t off, int* out_rc = nullptr)
 {
-    KURD_t k{};
-    chunk* c = pf->host.ops->chunk_load_or_found_ro(&pf->host, off, &k);
-    if (out_k) *out_k = k;
+    chunk* c = nullptr;
+    const int rc = pf->host.ops->chunk_load_or_found_ro(&pf->host, off, &c);
+    if (out_rc) *out_rc = rc;
     return c;
 }
 
-static chunk* load_rw(private_file_t* pf, uint64_t off, KURD_t* out_k = nullptr)
+static chunk* load_rw(private_file_t* pf, uint64_t off, int* out_rc = nullptr)
 {
-    KURD_t k{};
-    chunk* c = pf->host.ops->chunk_load_or_found(&pf->host, off, &k);
-    if (out_k) *out_k = k;
+    chunk* c = nullptr;
+    const int rc = pf->host.ops->chunk_load_or_found(&pf->host, off, &c);
+    if (out_rc) *out_rc = rc;
     return c;
 }
 
@@ -442,9 +449,9 @@ static void test_borrow_lifecycle()
 
         private_file_t* pf = make_pf(src, 0, kPage, kPage, "rel: create pf");
         if (pf) {
-            KURD_t k{};
+            int k{};
             chunk* alt = load_ro(pf, 0, &k);
-            check(alt != nullptr && success_kurd(k), "rel: ro load hit");
+            check(alt != nullptr && ((k) == 0), "rel: ro load hit");
             check(alt && alt->state() == ummu::chunk_state::borrowed,
                   "rel: alias state BORROWED");
             check(alt && chunk_borrow_source(*alt) == src_c,
@@ -464,7 +471,7 @@ static void test_borrow_lifecycle()
 
             /* fast hit BORROWED pin pairing */
             chunk* hit = load_ro(pf, 0, &k);
-            check(hit == alt && success_kurd(k), "rel: fast hit BORROWED");
+            check(hit == alt && ((k) == 0), "rel: fast hit BORROWED");
             check_u64(alt ? alt->pin_count : 99, 1, "rel: fast hit pinned alias");
             drop_pin(pf, hit);
             check_u64(alt ? alt->pin_count : 99, 0, "rel: fast hit pin consumed");
@@ -474,9 +481,9 @@ static void test_borrow_lifecycle()
                 spinlock_interrupt_about_guard sg(src->host.lock);
                 src_c->set_state(ummu::chunk_state::faulting);
             }
-            KURD_t bk{};
+            int bk{};
             chunk* bad = load_ro(pf, 0, &bk);
-            check(bad == nullptr && error_kurd(bk),
+            check(bad == nullptr && ((bk) < 0),
                   "rel: BORROWED hit with nonresident source rejected");
             check_u64(alt ? alt->pin_count : 99, 0,
                       "rel: bad BORROWED hit produces no pin");
@@ -486,11 +493,11 @@ static void test_borrow_lifecycle()
             process_vm_table vm{};
             vm.address_space = host_fake_as_ptr();
             ummu_interval_t* iv2 =
-                ummu_interval_create(0x70000, 1, ro, k);
+                create_interval(0x70000, 1, ro);
             if (iv2) {
                 iv2->owner_slot = &vm;
-                KURD_t ib{};
-                (void)ummu_bind(iv2, &pf->host, 0x70000, kPage, 0, ib);
+                int ib{};
+                (void)ummu_bind(iv2, &pf->host, 0x70000, kPage, 0);
                 host_fake_as_reset();
                 ummu_faultin_req req{};
                 req.as = host_fake_as_ptr();
@@ -501,14 +508,14 @@ static void test_borrow_lifecycle()
                 req.vend = 0x71000;
                 req.vaddr = 0x70000;
                 req.prot = ro;
-                KURD_t fk = ummu_faultin_page(&req, nullptr);
-                check(error_kurd(fk), "rel: faultin bad borrowed error");
+                int fk = ummu_faultin_page(&req, nullptr);
+                check(((fk) < 0), "rel: faultin bad borrowed error");
                 check_u64(host_fake_as_pte_count(), 0,
                           "rel: faultin bad borrowed maps no PTE");
-                KURD_t ub{};
-                (void)ummu_unbind_all(iv2, ub);
-                KURD_t dk{};
-                (void)ummu_interval_destroy(iv2, dk);
+                int ub{};
+                (void)ummu_unbind_all(iv2);
+                int dk{};
+                (void)ummu_interval_destroy(iv2);
             }
             {
                 spinlock_interrupt_about_guard sg(src->host.lock);
@@ -576,13 +583,13 @@ static void test_borrow_lifecycle()
         private_file_t* pf = make_pf(src, 0, 2 * kPage + 100, 3 * kPage,
                                      "load: create pf hybrid");
         if (pf) {
-            KURD_t k{};
+            int k{};
             chunk* a0 = load_ro(pf, 0, &k);
-            check(a0 && a0->state() == ummu::chunk_state::borrowed && success_kurd(k),
+            check(a0 && a0->state() == ummu::chunk_state::borrowed && ((k) == 0),
                   "load: full page0 BORROWED");
             drop_pin(pf, a0);
             chunk* a1 = load_ro(pf, kPage, &k);
-            check(a1 && a1->state() == ummu::chunk_state::borrowed && success_kurd(k),
+            check(a1 && a1->state() == ummu::chunk_state::borrowed && ((k) == 0),
                   "load: full page1 BORROWED");
             drop_pin(pf, a1);
             check_u64(src_borrow_count(src0), 1, "load: src0 borrow 1");
@@ -594,7 +601,7 @@ static void test_borrow_lifecycle()
 
             /* partial tail 页回退私有复制（FPA +1），内容前 100B 一致、尾零。 */
             chunk* t2 = load_ro(pf, 2 * kPage, &k);
-            check(t2 && t2->state() == ummu::chunk_state::resident && success_kurd(k),
+            check(t2 && t2->state() == ummu::chunk_state::resident && ((k) == 0),
                   "load: partial tail falls back to RESIDENT copy");
             check_u64((uint64_t)g_host_fpa_frames_outstanding,
                       (uint64_t)(fpa0 + 1),
@@ -633,10 +640,10 @@ static void test_borrow_lifecycle()
                                               "load: pf sparse create");
                 if (pfh) {
                     const int fpa_before = g_host_fpa_frames_outstanding;
-                    KURD_t hk{};
+                    int hk{};
                     chunk* hc = load_ro(pfh, kPage, &hk);
                     check(hc && hc->state() == ummu::chunk_state::resident &&
-                              success_kurd(hk),
+                              ((hk) == 0),
                           "load: nonresident source falls back to copy");
                     check_u64((uint64_t)g_host_fpa_frames_outstanding,
                               (uint64_t)(fpa_before + 1),
@@ -663,9 +670,9 @@ static void test_borrow_lifecycle()
                                            "load: pf_writable create");
             if (pf_w) {
                 const int fpa_before = g_host_fpa_frames_outstanding;
-                KURD_t wk{};
+                int wk{};
                 chunk* wc = load_rw(pf_w, 0, &wk);
-                check(wc && wc->state() == ummu::chunk_state::resident && success_kurd(wk),
+                check(wc && wc->state() == ummu::chunk_state::resident && ((wk) == 0),
                       "load: writable path stays private RESIDENT copy");
                 check_u64((uint64_t)g_host_fpa_frames_outstanding,
                           (uint64_t)(fpa_before + 1),
@@ -700,22 +707,22 @@ static void test_borrow_lifecycle()
         if (pf) {
             process_vm_table vm{};
             vm.address_space = host_fake_as_ptr();
-            KURD_t k{};
+            int k{};
             pgaccess rwp = rw_prot();
             ummu_interval_t* iv =
-                ummu_interval_create(0x50000, 3, rwp, k);
+                create_interval(0x50000, 3, rwp);
             check(iv != nullptr, "premap: interval create");
             if (iv) {
                 iv->owner_slot = &vm;
-                KURD_t bk{};
-                check(success_kurd(ummu_bind(iv, &pf->host, 0x50000,
-                                             3 * kPage, 0, bk)),
+                int bk{};
+                check(((ummu_bind(iv, &pf->host, 0x50000,
+                                             3 * kPage, 0)) == 0),
                       "premap: bind pf host");
                 host_fake_as_reset();
                 const int fpa_before = g_host_fpa_frames_outstanding;
-                KURD_t pk = vfs_private_premap_resident(
+                int pk = vfs_private_premap_resident(
                     pf, host_fake_as_ptr(), 0x50000, 3 * kPage, iv->vend, rwp);
-                check(success_kurd(pk), "premap: call success");
+                check(((pk) == 0), "premap: call success");
                 check_u64(host_fake_as_pte_count(), 2,
                           "premap: only 2 full resident pages mapped");
                 check_u64(g_host_fake_as_enable_pages, 2,
@@ -753,10 +760,10 @@ static void test_borrow_lifecycle()
                       "premap: partial page has no PTE");
 
                 /* 在 pf 里混入一个 owned 私有页（page2 partial 走 rw loader），再映射其 PTE。 */
-                KURD_t rk{};
+                int rk{};
                 chunk* owned = load_rw(pf, 2 * kPage, &rk);
                 check(owned && owned->state() == ummu::chunk_state::resident &&
-                          success_kurd(rk),
+                          ((rk) == 0),
                       "premap: owned page loaded for D4 mix");
                 if (owned) {
                     {
@@ -779,9 +786,9 @@ static void test_borrow_lifecycle()
 
                 /* invalidate [4096, MAX)：撤 page1 alias PTE/记录；保留 page0 alias
                  * 与 owned page2（D4）。 */
-                KURD_t ik = vfs_private_invalidate_borrowed_range(
+                int ik = vfs_private_invalidate_borrowed_range(
                     src, kPage, UINT64_MAX);
-                check(success_kurd(ik), "premap: invalidate [4096,MAX) success");
+                check(((ik) == 0), "premap: invalidate [4096,MAX) success");
                 check_u64(host_fake_as_pte_count(), 2,
                           "premap: alias1 PTE cleared, alias0+owned remain");
                 check(!find_chunk_unlocked(&pf->host, kPage),
@@ -801,7 +808,7 @@ static void test_borrow_lifecycle()
 
                 /* invalidate [0, 4096)：撤 page0；owned 仍保留。 */
                 ik = vfs_private_invalidate_borrowed_range(src, 0, kPage);
-                check(success_kurd(ik), "premap: invalidate [0,4096) success");
+                check(((ik) == 0), "premap: invalidate [0,4096) success");
                 check_u64(host_fake_as_pte_count(), 1,
                           "premap: owned PTE remains after all borrowed removed");
                 check(!find_chunk_unlocked(&pf->host, 0),
@@ -814,10 +821,10 @@ static void test_borrow_lifecycle()
                 ummu_unmap_result ur{};
                 (void)ummu_interval_unmap_range(host_fake_as_ptr(), iv,
                                                 iv->vbase, iv->vend, &ur);
-                KURD_t ub{};
-                (void)ummu_unbind_all(iv, ub);
-                KURD_t dk{};
-                (void)ummu_interval_destroy(iv, dk);
+                int ub{};
+                (void)ummu_unbind_all(iv);
+                int dk{};
+                (void)ummu_interval_destroy(iv);
             }
             release_pf(pf, "premap: release pf");
         }
@@ -857,15 +864,15 @@ static void test_borrow_lifecycle()
 
             process_vm_table vm{};
             vm.address_space = host_fake_as_ptr();
-            KURD_t k{};
+            int k{};
             pgaccess rop = ro_prot();
             ummu_interval_t* iv =
-                ummu_interval_create(0x60000, 3, rop, k);
+                create_interval(0x60000, 3, rop);
             check(iv != nullptr, "trunc: interval create");
             if (iv) {
                 iv->owner_slot = &vm;
-                KURD_t bk{};
-                (void)ummu_bind(iv, &pf_bor->host, 0x60000, 3 * kPage, 0, bk);
+                int bk{};
+                (void)ummu_bind(iv, &pf_bor->host, 0x60000, 3 * kPage, 0);
                 host_fake_as_reset();
                 for (unsigned p = 0; p < 3; ++p) {
                     chunk* a = load_ro(pf_bor, p * kPage);
@@ -918,19 +925,19 @@ static void test_borrow_lifecycle()
                 check(va[0] == 0x5A, "trunc: owned page1 marker preserved");
             }
             /* 已撤借用页再次只读访问：按新 EOF 缺页失败，不读旧源帧。 */
-            KURD_t ek{};
+            int ek{};
             chunk* gone = load_ro(pf_bor, kPage, &ek);
-            check(gone == nullptr && error_kurd(ek),
+            check(gone == nullptr && ((ek) < 0),
                   "trunc: re-access truncated alias fails at new EOF");
 
             if (iv) {
                 ummu_unmap_result ur{};
                 (void)ummu_interval_unmap_range(host_fake_as_ptr(), iv,
                                                 iv->vbase, iv->vend, &ur);
-                KURD_t ub{};
-                (void)ummu_unbind_all(iv, ub);
-                KURD_t dk{};
-                (void)ummu_interval_destroy(iv, dk);
+                int ub{};
+                (void)ummu_unbind_all(iv);
+                int dk{};
+                (void)ummu_interval_destroy(iv);
             }
             release_pf(pf_bor, "trunc: release pf_bor");
             release_pf(pf_own, "trunc: release pf_own");
@@ -972,15 +979,15 @@ static void test_borrow_lifecycle()
 
             process_vm_table vm{};
             vm.address_space = host_fake_as_ptr();
-            KURD_t k{};
+            int k{};
             pgaccess rop = ro_prot();
             ummu_interval_t* iv =
-                ummu_interval_create(0x68000, 3, rop, k);
+                create_interval(0x68000, 3, rop);
             check(iv != nullptr, "punch: interval create");
             if (iv) {
                 iv->owner_slot = &vm;
-                KURD_t bk{};
-                (void)ummu_bind(iv, &pf->host, 0x68000, 3 * kPage, 0, bk);
+                int bk{};
+                (void)ummu_bind(iv, &pf->host, 0x68000, 3 * kPage, 0);
                 host_fake_as_reset();
                 for (unsigned p = 0; p < 3; ++p) {
                     chunk* a = load_ro(pf, p * kPage);
@@ -1029,10 +1036,10 @@ static void test_borrow_lifecycle()
 
             /* 洞页只读缺页：源无 resident 页 → 回退私有播种，读零，不读旧源帧。 */
             const int fpa_before = g_host_fpa_frames_outstanding;
-            KURD_t hk{};
+            int hk{};
             chunk* new1 = load_ro(pf, kPage, &hk);
             check(new1 && new1->state() == ummu::chunk_state::resident &&
-                      success_kurd(hk),
+                      ((hk) == 0),
                   "punch: hole page reseeded as private RESIDENT copy");
             check_u64((uint64_t)g_host_fpa_frames_outstanding,
                       (uint64_t)(fpa_before + 1),
@@ -1051,10 +1058,10 @@ static void test_borrow_lifecycle()
                 ummu_unmap_result ur{};
                 (void)ummu_interval_unmap_range(host_fake_as_ptr(), iv,
                                                 iv->vbase, iv->vend, &ur);
-                KURD_t ub{};
-                (void)ummu_unbind_all(iv, ub);
-                KURD_t dk{};
-                (void)ummu_interval_destroy(iv, dk);
+                int ub{};
+                (void)ummu_unbind_all(iv);
+                int dk{};
+                (void)ummu_interval_destroy(iv);
             }
             release_pf(pf, "punch: release pf");
             release_pf(pf_o, "punch: release pf_o");
@@ -1174,11 +1181,8 @@ static void test_borrow_lifecycle()
 
 int main()
 {
-    {
-        KURD_t ik{};
-        (void)ummu_init(ik);
-        (void)ummu_tree_registry_init(64, ik);
-    }
+    (void)ummu_init();
+    (void)ummu_tree_registry_init(64);
     test_filtered_unmap();
     test_borrow_lifecycle();
 

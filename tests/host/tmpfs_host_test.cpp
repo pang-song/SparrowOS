@@ -32,6 +32,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cerrno>
 
 #include <mutex>
 #include <shared_mutex>
@@ -137,6 +138,39 @@ static void check_u64(uint64_t got, uint64_t want, const char* what)
 }
 
 static int e(int64_t v) { return -static_cast<int>(v); }
+
+static ummu_interval_t* create_interval(uint64_t vbase, uint64_t npages,
+                                        pgaccess prot)
+{
+    ummu_interval_t* iv = nullptr;
+    if (ummu_interval_create(vbase, npages, prot, &iv) != 0) return nullptr;
+    return iv;
+}
+
+static ummu_interval_t* split_interval(ummu_interval_t* iv, uint64_t x)
+{
+    ummu_interval_t* right = nullptr;
+    if (ummu_interval_split(iv, x, &right) != 0) return nullptr;
+    return right;
+}
+
+static content_host_t* pf_create(inode_t* src, uint64_t so, uint64_t fb,
+                                 uint64_t wb, private_file_mode_t mode,
+                                 int* out_rc)
+{
+    content_host_t* h = nullptr;
+    const int rc = vfs_private_file_create(src, so, fb, wb, mode, &h);
+    if (out_rc) *out_rc = rc;
+    return h;
+}
+
+static chunk* host_load(content_host_t* h, uint64_t off, int* out_rc)
+{
+    chunk* c = nullptr;
+    const int rc = h->ops->chunk_load_or_found(h, off, &c);
+    if (out_rc) *out_rc = rc;
+    return c;
+}
 
 /* ══════════════════════════════════════════════════════════════════════════
  * M2-3a：路径解析（vfs_path_walk / vfs_path_parent）宿主验收
@@ -4090,7 +4124,7 @@ static bool h3_all_zero(const uint8_t* p, size_t n);
  *
  * 覆盖：
  *   A) 创建校验（空 src / 零窗口 / 非对齐 / file_bytes>window / 越 i_size /
- *      溢出）返回 nullptr + 错误 KURD、不泄漏源 inode 引用；成功创建不分配
+ *      溢出）返回 nullptr + 负 errno、不泄漏源 inode 引用；成功创建不分配
  *      chunk/帧、klass/tree/window/引用正确；
  *   B) 懒播种：部分页尾部零填充（不泄漏源后续字节）、未触达页不分配、
  *      命中快路径复用同 chunk 不重复分配；
@@ -4114,9 +4148,9 @@ static void h4_unpin(private_file_t* pf, chunk* c)
     if (c->pin_count > 0) --c->pin_count;
 }
 
-static chunk* h4_load(private_file_t* pf, uint64_t off, KURD_t* k)
+static chunk* h4_load(private_file_t* pf, uint64_t off, int* out_rc)
 {
-    return pf->host.ops->chunk_load_or_found(&pf->host, off, k);
+    return host_load(&pf->host, off, out_rc);
 }
 
 static void h4_release(private_file_t* pf)
@@ -4168,10 +4202,10 @@ static void test_h4_private_file_host()
     {
         auto expect_bad = [&](inode_t* s, uint64_t so, uint64_t fb,
                               uint64_t wb, const char* label) {
-            KURD_t k{};
-            content_host_t* h = vfs_private_file_create(
-                s, so, fb, wb, PRIVATE_FILE_ELF_TAIL, k);
-            check(h == nullptr && k.result != result_code::SUCCESS, label);
+            int k{};
+            content_host_t* h = pf_create(
+                s, so, fb, wb, PRIVATE_FILE_ELF_TAIL, &k);
+            check(h == nullptr && k != 0, label);
         };
         expect_bad(nullptr, 0, 0, 4096, "h4: null src rejected");
         expect_bad(src, 0, 0, 0, "h4: zero window rejected");
@@ -4188,10 +4222,10 @@ static void test_h4_private_file_host()
 
     /* 成功后元数据/零分配/源引用 +1；release 回落。 */
     {
-        KURD_t k{};
-        content_host_t* h = vfs_private_file_create(
-            src, 0, 4096, 4096, PRIVATE_FILE_ELF_TAIL, k);
-        check(h != nullptr && k.result == result_code::SUCCESS,
+        int k{};
+        content_host_t* h = pf_create(
+            src, 0, 4096, 4096, PRIVATE_FILE_ELF_TAIL, &k);
+        check(h != nullptr && k == 0,
               "h4: valid create succeeds");
         if (h) {
             private_file_t* pf = reinterpret_cast<private_file_t*>(h);
@@ -4223,9 +4257,9 @@ static void test_h4_private_file_host()
 
     /* ── B. 部分页：头部播种 + 尾部零填充（不泄漏源后续字节）── */
     {
-        KURD_t k{};
-        content_host_t* h = vfs_private_file_create(
-            src, 0, 1000, 4096, PRIVATE_FILE_ELF_TAIL, k);
+        int k{};
+        content_host_t* h = pf_create(
+            src, 0, 1000, 4096, PRIVATE_FILE_ELF_TAIL, &k);
         check(h != nullptr, "h4B: create partial host");
         if (h) {
             private_file_t* pf = reinterpret_cast<private_file_t*>(h);
@@ -4248,9 +4282,9 @@ static void test_h4_private_file_host()
             check(!pf->host.ops->range_ok(&pf->host, ~0ull, 1),
                   "h4B: range_ok overflow off false");
 
-            KURD_t kl{};
+            int kl{};
             chunk* c = h4_load(pf, 0, &kl);
-            check(c != nullptr && kl.result == result_code::SUCCESS,
+            check(c != nullptr && kl == 0,
                   "h4B: first load returns pinned chunk");
             check(c && c->state() == ummu::chunk_state::resident && c->real_address != 0,
                   "h4B: chunk RESIDENT with paddr");
@@ -4273,9 +4307,9 @@ static void test_h4_private_file_host()
             h4_unpin(pf, c);
 
             /* 快路径：同 chunk、不重复分配。 */
-            KURD_t kl2{};
+            int kl2{};
             chunk* c2 = h4_load(pf, 0, &kl2);
-            check(c2 == c && kl2.result == result_code::SUCCESS,
+            check(c2 == c && kl2 == 0,
                   "h4B: second load returns same chunk");
             check_u64(c2 ? c2->pin_count : 0, 1, "h4B: second load pin_count == 1");
             check_u64(g_host_fpa_frames_outstanding, 1,
@@ -4283,17 +4317,17 @@ static void test_h4_private_file_host()
             check_u64(h4_tree_chunks(pf), 1, "h4B: still 1 chunk");
             h4_unpin(pf, c2);
 
-            /* 越界/错对齐/out_kurd 空：失败且不产生 pin/帧。 */
-            KURD_t ke{};
+            /* 越界/错对齐/out 空：失败且不产生 pin/帧。 */
+            int ke{};
             check(h4_load(pf, 4096, &ke) == nullptr &&
-                      ke.result != result_code::SUCCESS,
+                      ke != 0,
                   "h4B: off==window_size rejected");
             check(h4_load(pf, 1, &ke) == nullptr &&
-                      ke.result != result_code::SUCCESS,
+                      ke != 0,
                   "h4B: unaligned off rejected");
             check(pf->host.ops->chunk_load_or_found(&pf->host, 0, nullptr)
-                      == nullptr,
-                  "h4B: null out_kurd rejected");
+                      == -EINVAL,
+                  "h4B: null out rejected");
             check_u64(g_host_fpa_frames_outstanding, 1,
                       "h4B: rejected loads allocate no frame");
 
@@ -4307,9 +4341,9 @@ static void test_h4_private_file_host()
 
     /* ── C. 跨页窗口（8192）：第二页局部播种 + 其余零；未触达页不分配 ── */
     {
-        KURD_t k{};
-        content_host_t* h = vfs_private_file_create(
-            src, 0, 5000, 8192, PRIVATE_FILE_ELF_TAIL, k);
+        int k{};
+        content_host_t* h = pf_create(
+            src, 0, 5000, 8192, PRIVATE_FILE_ELF_TAIL, &k);
         check(h != nullptr, "h4C: create 2-page window host");
         if (h) {
             private_file_t* pf = reinterpret_cast<private_file_t*>(h);
@@ -4321,9 +4355,9 @@ static void test_h4_private_file_host()
                   "h4C: range_ok(0,8192) true");
 
             /* 先触达第二页：第一页仍未分配。 */
-            KURD_t k2{};
+            int k2{};
             chunk* c1 = h4_load(pf, 4096, &k2);
-            check(c1 != nullptr && k2.result == result_code::SUCCESS,
+            check(c1 != nullptr && k2 == 0,
                   "h4C: load page 4096");
             check_u64(h4_tree_chunks(pf), 1,
                       "h4C: untouched page 0 not allocated");
@@ -4343,9 +4377,9 @@ static void test_h4_private_file_host()
             h4_unpin(pf, c1);
 
             /* 再触达第一页：整页来自源。 */
-            KURD_t k0{};
+            int k0{};
             chunk* c0 = h4_load(pf, 0, &k0);
-            check(c0 != nullptr && k0.result == result_code::SUCCESS,
+            check(c0 != nullptr && k0 == 0,
                   "h4C: load page 0");
             check_u64(h4_tree_chunks(pf), 2, "h4C: both pages allocated");
             check_u64(g_host_fpa_frames_outstanding, 2, "h4C: 2 frames");
@@ -4384,15 +4418,15 @@ static void test_h4_private_file_host()
             const uint32_t sp_ref_base = sp->i_count;
             check_u64(h3_tree_chunks(sp), 0, "h4D1: sparse source tree empty");
 
-            KURD_t k{};
-            content_host_t* h = vfs_private_file_create(
-                sp, 0, 8192, 8192, PRIVATE_FILE_ELF_TAIL, k);
+            int k{};
+            content_host_t* h = pf_create(
+                sp, 0, 8192, 8192, PRIVATE_FILE_ELF_TAIL, &k);
             check(h != nullptr, "h4D1: create private host over sparse inode");
             if (h) {
                 private_file_t* pf = reinterpret_cast<private_file_t*>(h);
-                KURD_t k0{};
+                int k0{};
                 chunk* c0 = h4_load(pf, 0, &k0);
-                KURD_t k1{};
+                int k1{};
                 chunk* c1 = h4_load(pf, 4096, &k1);
                 check(c0 != nullptr && c1 != nullptr,
                       "h4D1: fault both sparse pages");
@@ -4422,9 +4456,9 @@ static void test_h4_private_file_host()
 
     /* ── D2. C9：改私有页后源 inode 内容不变（不回写源缓存）── */
     {
-        KURD_t k{};
-        content_host_t* h = vfs_private_file_create(
-            src, 0, 4096, 4096, PRIVATE_FILE_ELF_TAIL, k);
+        int k{};
+        content_host_t* h = pf_create(
+            src, 0, 4096, 4096, PRIVATE_FILE_ELF_TAIL, &k);
         check(h != nullptr, "h4D2: create private host over /src");
         if (h) {
             private_file_t* pf = reinterpret_cast<private_file_t*>(h);
@@ -4436,9 +4470,9 @@ static void test_h4_private_file_host()
             check(src_chunk != nullptr && src_chunk->real_address != 0,
                   "h4D2: source page 0 is resident");
 
-            KURD_t kl{};
+            int kl{};
             chunk* pc = h4_load(pf, 0, &kl);
-            check(pc != nullptr && kl.result == result_code::SUCCESS,
+            check(pc != nullptr && kl == 0,
                   "h4D2: load private page 0");
             check(pc && src_chunk &&
                       pc->real_address != src_chunk->real_address,
@@ -4480,17 +4514,17 @@ static void test_h4_private_file_host()
             inode_t* sh = fd_shr->f_inode;
             check(vfs_write(fd_shr, shr, sizeof shr) == (int64_t)sizeof shr,
                   "h4E1: write 1000 bytes");
-            KURD_t k{};
-            content_host_t* h = vfs_private_file_create(
-                sh, 0, 1000, 4096, PRIVATE_FILE_ELF_TAIL, k);
+            int k{};
+            content_host_t* h = pf_create(
+                sh, 0, 1000, 4096, PRIVATE_FILE_ELF_TAIL, &k);
             check(h != nullptr, "h4E1: create private host");
             if (h) {
                 private_file_t* pf = reinterpret_cast<private_file_t*>(h);
                 check(vfs_truncate(view, nullptr, "/shr", 100) == 0,
                       "h4E1: shrink source to 100");
-                KURD_t kl{};
+                int kl{};
                 chunk* c = h4_load(pf, 0, &kl);
-                check(c != nullptr && kl.result == result_code::SUCCESS,
+                check(c != nullptr && kl == 0,
                       "h4E1: load with shortened source succeeds");
                 bool ok = true;
                 if (c) {
@@ -4513,13 +4547,13 @@ static void test_h4_private_file_host()
 
     /* ── E2. release 非驻留：不把槽编码当物理帧 free（TODO H-6）── */
     {
-        KURD_t k{};
-        content_host_t* h = vfs_private_file_create(
-            src, 0, 4096, 4096, PRIVATE_FILE_ELF_TAIL, k);
+        int k{};
+        content_host_t* h = pf_create(
+            src, 0, 4096, 4096, PRIVATE_FILE_ELF_TAIL, &k);
         check(h != nullptr, "h4E2: create host for swap-release test");
         if (h) {
             private_file_t* pf = reinterpret_cast<private_file_t*>(h);
-            KURD_t kl{};
+            int kl{};
             chunk* c = h4_load(pf, 0, &kl);
             check(c != nullptr, "h4E2: load page 0");
             if (c) {
@@ -4551,23 +4585,23 @@ static void test_h4_private_file_host()
         /* 源 /src 为 5000 字节：page 0 满页、page 4096 部分页（有效 904B）。
          * 窗口 12288：page 8192 是文件有效页之外的整页。 */
       {
-        KURD_t k{};
-        content_host_t* h = vfs_private_file_create(
-            src, 0, 5000, 12288, PRIVATE_FILE_USER_MAP, k);
-        check(h != nullptr && k.result == result_code::SUCCESS,
+        int k{};
+        content_host_t* h = pf_create(
+            src, 0, 5000, 12288, PRIVATE_FILE_USER_MAP, &k);
+        check(h != nullptr && k == 0,
               "h4G: create USER_MAP host succeeds");
         if (h) {
             private_file_t* pf = reinterpret_cast<private_file_t*>(h);
             check(pf->mode == PRIVATE_FILE_USER_MAP, "h4G: mode == USER_MAP");
 
-            KURD_t kl{};
+            int kl{};
             chunk* c0 = h4_load(pf, 0, &kl);
-            check(c0 != nullptr && kl.result == result_code::SUCCESS,
+            check(c0 != nullptr && kl == 0,
                   "h4G: USER_MAP page 0 valid");
             h4_unpin(pf, c0);
-            KURD_t kl1{};
+            int kl1{};
             chunk* c1 = h4_load(pf, 4096, &kl1);
-            check(c1 != nullptr && kl1.result == result_code::SUCCESS,
+            check(c1 != nullptr && kl1 == 0,
                   "h4G: USER_MAP last partial page 4096 valid");
             bool tail_zero = false;
             if (c1) {
@@ -4582,18 +4616,18 @@ static void test_h4_private_file_host()
 
             const uint64_t chunks_before = h4_tree_chunks(pf);
             const int frames_before = g_host_fpa_frames_outstanding;
-            KURD_t ke{};
+            int ke{};
             chunk* cx = h4_load(pf, 8192, &ke);
-            check(cx == nullptr && ke.result != result_code::SUCCESS,
+            check(cx == nullptr && ke != 0,
                   "h4G: USER_MAP page beyond file pages -> error (kill path)");
             check_u64(h4_tree_chunks(pf), chunks_before,
                       "h4G: failed over-EOF load inserts no chunk");
             check_u64((uint64_t)g_host_fpa_frames_outstanding,
                       (uint64_t)frames_before,
                       "h4G: failed over-EOF load allocates no frame");
-            KURD_t kwin{};
+            int kwin{};
             check(h4_load(pf, 12288, &kwin) == nullptr &&
-                      kwin.result != result_code::SUCCESS,
+                      kwin != 0,
                   "h4G: off == window_size still rejected");
             h4_release(pf);
             check_u64(g_host_fpa_frames_outstanding, 0,
@@ -4605,16 +4639,16 @@ static void test_h4_private_file_host()
 
         /* 空文件 USER_MAP：file_bytes==0，任何整页都越 EOF → 失败。 */
       {
-        KURD_t k{};
-        content_host_t* h = vfs_private_file_create(
-            src, 0, 0, 4096, PRIVATE_FILE_USER_MAP, k);
-        check(h != nullptr && k.result == result_code::SUCCESS,
+        int k{};
+        content_host_t* h = pf_create(
+            src, 0, 0, 4096, PRIVATE_FILE_USER_MAP, &k);
+        check(h != nullptr && k == 0,
               "h4G: create empty USER_MAP host succeeds");
         if (h) {
             private_file_t* pf = reinterpret_cast<private_file_t*>(h);
-            KURD_t ke{};
+            int ke{};
             check(h4_load(pf, 0, &ke) == nullptr &&
-                      ke.result != result_code::SUCCESS,
+                      ke != 0,
                   "h4G: empty USER_MAP page 0 -> error");
             h4_release(pf);
         }
@@ -4622,16 +4656,16 @@ static void test_h4_private_file_host()
 
         /* ELF 模式保持：file_bytes=1000、window=8192 时 page 4096 仍是合法零页。 */
       {
-        KURD_t k{};
-        content_host_t* h = vfs_private_file_create(
-            src, 0, 1000, 8192, PRIVATE_FILE_ELF_TAIL, k);
-        check(h != nullptr && k.result == result_code::SUCCESS,
+        int k{};
+        content_host_t* h = pf_create(
+            src, 0, 1000, 8192, PRIVATE_FILE_ELF_TAIL, &k);
+        check(h != nullptr && k == 0,
               "h4G: create ELF_TAIL host succeeds");
         if (h) {
             private_file_t* pf = reinterpret_cast<private_file_t*>(h);
-            KURD_t ke{};
+            int ke{};
             chunk* c = h4_load(pf, 4096, &ke);
-            check(c != nullptr && ke.result == result_code::SUCCESS,
+            check(c != nullptr && ke == 0,
                   "h4G: ELF_TAIL BSS/zero page beyond file_bytes still valid");
             if (c) {
                 check(h3_all_zero(h4_page_va(c), 4096),
@@ -4641,10 +4675,10 @@ static void test_h4_private_file_host()
             h4_release(pf);
         }
 
-        KURD_t kb{};
-        check(vfs_private_file_create(
+        int kb{};
+        check(pf_create(
                   src, 0, 1000, 4096,
-                  static_cast<private_file_mode_t>(2), kb) == nullptr,
+                  static_cast<private_file_mode_t>(2), &kb) == nullptr,
               "h4G: invalid mode rejected");
         check_u64(src->i_count, src_ref_base,
                   "h4G: rejected/finished hosts drop source ref");
@@ -4672,16 +4706,16 @@ static void test_h4_private_file_host()
  *   A) 稀疏大文件 truncate 撑大后洞读不分配、nr_pages 不变；inode host
  *      chunk_load_or_found 只对首次 touch 的页懒分配零页（+1），重复访问
  *      不重复计费，read_kernel 可读该页；
- *   B) 同 sb 多文件共享 max_pages；边界下一缺页失败（nullptr + 错误 KURD，
+ *   B) 同 sb 多文件共享 max_pages；边界下一缺页失败（nullptr + 负 errno，
  *      树不污染、无帧泄漏、nr_pages 不越界）；write / fallocate 与 #PF 计数
  *      一致；truncate / punch / unlink 后 nr_pages 回落；
  *   C) write / fallocate / #PF 混用计数一致；
  *   D) page_miss_alloc 空槽（其他后端）走通用回退不阻塞创建；
  *   E) 非驻留（SWAPPED）H-6 前统一返回错误，且回收不把槽编码当物理帧 free。
  * ══════════════════════════════════════════════════════════════════════════ */
-static chunk* h3_load_page(inode_t* ino, uint64_t off, KURD_t* out_kurd)
+static chunk* h3_load_page(inode_t* ino, uint64_t off, int* out_rc)
 {
-    return ino->host.ops->chunk_load_or_found(&ino->host, off, out_kurd);
+    return host_load(&ino->host, off, out_rc);
 }
 
 static void h3_unpin(inode_t* ino, chunk* c)
@@ -4753,9 +4787,9 @@ static void test_h3_lazy_and_capacity()
         check_u64(info->nr_pages, 0, "h3A: read_kernel hole keeps nr_pages 0");
 
         /* inode host #PF 懒分配：只 touch 的页 +1。 */
-        KURD_t k{};
+        int k{};
         chunk* c = h3_load_page(ino, 8192, &k);
-        check(c != nullptr && k.result == result_code::SUCCESS,
+        check(c != nullptr && k == 0,
               "h3A: #PF miss lazy-alloc returns pinned chunk");
         check(c != nullptr && c->state() == ummu::chunk_state::resident &&
                   c->real_address != 0,
@@ -4766,9 +4800,9 @@ static void test_h3_lazy_and_capacity()
         h3_unpin(ino, c);
 
         /* 已存在页再次访问：复用、不重复计费。 */
-        KURD_t k2{};
+        int k2{};
         chunk* c2 = h3_load_page(ino, 8192, &k2);
-        check(c2 == c && k2.result == result_code::SUCCESS,
+        check(c2 == c && k2 == 0,
               "h3A: second access returns same chunk");
         check_u64(info->nr_pages, 1, "h3A: second access no double charge");
         check_u64(g_frames_outstanding, 1, "h3A: second access no new frame");
@@ -4786,9 +4820,9 @@ static void test_h3_lazy_and_capacity()
         check(tmpfs_pages_write(ino, 4096, "hello", 5) == 5,
               "h3A: write page 4096");
         check_u64(info->nr_pages, 2, "h3A: write page nr_pages == 2");
-        KURD_t k3{};
+        int k3{};
         chunk* c3 = h3_load_page(ino, 4096, &k3);
-        check(c3 != nullptr && c3 != c && k3.result == result_code::SUCCESS,
+        check(c3 != nullptr && c3 != c && k3 == 0,
               "h3A: #PF hit existing written page");
         check_u64(info->nr_pages, 2, "h3A: hit written page no charge");
         h3_unpin(ino, c3);
@@ -4835,25 +4869,25 @@ static void test_h3_lazy_and_capacity()
         check(vfs_truncate(view, nullptr, "/b", 65536) == 0, "h3B: grow /b");
         check_u64(info->nr_pages, 0, "h3B: sparse grow charges 0");
 
-        KURD_t k{};
+        int k{};
         chunk* ca0 = h3_load_page(a, 0, &k);
-        check(ca0 != nullptr && k.result == result_code::SUCCESS, "h3B: /a[0] lazy");
+        check(ca0 != nullptr && k == 0, "h3B: /a[0] lazy");
         h3_unpin(a, ca0);
         chunk* ca1 = h3_load_page(a, 4096, &k);
-        check(ca1 != nullptr && k.result == result_code::SUCCESS, "h3B: /a[1] lazy");
+        check(ca1 != nullptr && k == 0, "h3B: /a[1] lazy");
         h3_unpin(a, ca1);
         chunk* cb0 = h3_load_page(b, 0, &k);
-        check(cb0 != nullptr && k.result == result_code::SUCCESS, "h3B: /b[0] lazy");
+        check(cb0 != nullptr && k == 0, "h3B: /b[0] lazy");
         h3_unpin(b, cb0);
         check_u64(info->nr_pages, 3, "h3B: shared nr_pages == 3 (full)");
         check_u64(g_frames_outstanding, 3, "h3B: 3 frames outstanding");
 
         /* 下一缺页：失败、树不插、不扣/涨计数、无帧泄漏、无 pin 泄漏。 */
-        KURD_t kfail{};
+        int kfail{};
         chunk* cf = h3_load_page(b, 4096, &kfail);
         check(cf == nullptr, "h3B: over max_pages returns nullptr");
-        check(kfail.result != result_code::SUCCESS,
-              "h3B: over max_pages returns error KURD");
+        check(kfail != 0,
+              "h3B: over max_pages returns negative errno");
         check_u64(info->nr_pages, 3, "h3B: failed miss keeps nr_pages == 3");
         check_u64(h3_tree_chunks(b), 1, "h3B: failed miss leaves no chunk in /b");
         check_u64(g_frames_outstanding, 3, "h3B: failed miss leaks no frame");
@@ -4877,7 +4911,7 @@ static void test_h3_lazy_and_capacity()
         check_u64(g_frames_outstanding, 1, "h3B: truncate releases frames -> 1");
         check_u64(h3_tree_chunks(a), 0, "h3B: /a tree empty");
         chunk* cb1 = h3_load_page(b, 4096, &k);
-        check(cb1 != nullptr && k.result == result_code::SUCCESS,
+        check(cb1 != nullptr && k == 0,
               "h3B: /b[1] lazy after capacity freed");
         h3_unpin(b, cb1);
         check_u64(info->nr_pages, 2, "h3B: nr_pages == 2 after refill");
@@ -4932,9 +4966,9 @@ static void test_h3_lazy_and_capacity()
         check(vfs_truncate(view, nullptr, "/c", 16384) == 0,
               "h3C: grow i_size to 16384");
         check_u64(info->nr_pages, 3, "h3C: grow does not allocate");
-        KURD_t k{};
+        int k{};
         chunk* c3 = h3_load_page(cino, 12288, &k);
-        check(c3 != nullptr && k.result == result_code::SUCCESS,
+        check(c3 != nullptr && k == 0,
               "h3C: #PF lazy page 12288");
         h3_unpin(cino, c3);
         check_u64(info->nr_pages, 4, "h3C: #PF -> nr_pages 4");
@@ -4986,9 +5020,9 @@ static void test_h3_lazy_and_capacity()
         fallback_ops.page_miss_alloc = nullptr;
         gino->i_op = &fallback_ops;
 
-        KURD_t k{};
+        int k{};
         chunk* gc = h3_load_page(gino, 4096, &k);
-        check(gc != nullptr && k.result == result_code::SUCCESS,
+        check(gc != nullptr && k == 0,
               "h3D: null page_miss_alloc slot falls back to readpage path");
         check_u64(h3_tree_chunks(gino), 1, "h3D: fallback inserted chunk");
         check_u64(info->nr_pages, 0,
@@ -5063,10 +5097,10 @@ static void test_h3_lazy_and_capacity()
                   "h3E: read_kernel non-resident -> -EIO");
             check(tmpfs_pages_write(sino, 0, "x", 1) == E_IO,
                   "h3E: write non-resident -> -EIO");
-            KURD_t k{};
+            int k{};
             check(h3_load_page(sino, 0, &k) == nullptr &&
-                      k.result != result_code::SUCCESS,
-                  "h3E: #PF non-resident -> nullptr + error KURD");
+                      k != 0,
+                  "h3E: #PF non-resident -> nullptr + negative errno");
             check_u64(info->nr_pages, 1,
                       "h3E: non-resident still occupies logical capacity");
         }
@@ -5162,27 +5196,23 @@ static void test_vfs_022_phase1()
     prot.is_global = 0;
     prot.cache_strategy = WB;
 
-    KURD_t k{};
-    ummu_interval_t* iv = ummu_interval_create(0x10000, 3, prot, k);
-    check(iv != nullptr && k.result == result_code::SUCCESS,
+    ummu_interval_t* iv = create_interval(0x10000, 3, prot);
+    check(iv != nullptr,
           "022: interval create");
     if (!iv) { vfs_file_put(f); vfs_view_put(view); return; }
     iv->owner_slot = &vm;
 
-    KURD_t bk{};
-    KURD_t bind_ret = ummu_bind(iv, &ino->host, 0x10000, 3 * 4096, 0, bk);
-    check(bind_ret.result == result_code::SUCCESS &&
-              bk.result == result_code::SUCCESS,
+    const int bind_ret = ummu_bind(iv, &ino->host, 0x10000, 3 * 4096, 0);
+    check(bind_ret == 0,
           "022: ummu_bind inode host");
     check_u64(ino->host.refcount, 1, "022: bind takes one host ref");
 
     /* 通过真实 ummu_chunk_map 建立 3 个 PTE（map_count 各 1）。 */
     host_fake_as_reset();
     for (uint64_t p = 0; p < 3; ++p) {
-        KURD_t lk{};
-        chunk* c = ino->host.ops->chunk_load_or_found(
-            &ino->host, p * 4096, &lk);
-        check(c != nullptr, "022: load chunk for PTE map");
+        int lk{};
+        chunk* c = host_load(&ino->host, p * 4096, &lk);
+        check(c != nullptr && lk == 0, "022: load chunk for PTE map");
         if (!c) continue;
         ummu_chunk_map_req req{};
         req.as = host_fake_as_ptr();
@@ -5193,8 +5223,8 @@ static void test_vfs_022_phase1()
         req.npages = 1;
         req.prot = prot;
         ummu_chunk_map_result mr{};
-        KURD_t mk = ummu_chunk_map(&req, &mr);
-        check(mk.result == result_code::SUCCESS,
+        int mk = ummu_chunk_map(&req, &mr);
+        check(mk == 0,
               "022: map PTE");
         check_u64(mr.pages_new, 1, "022: map pte_new == 1");
         check_u64(c->map_count, 1, "022: map_count == 1 after map");
@@ -5281,8 +5311,8 @@ static void test_vfs_022_phase1()
     g_host_fake_as_disable_hook = nullptr;
     const uint64_t inv_before = g_host_fake_as_invalidate_calls;
     ummu_unmap_result ur{};
-    KURD_t uk = ummu_host_unmap_range(&ino->host, 0, UINT64_MAX, &ur);
-    check(uk.result == result_code::SUCCESS, "022: host_unmap_range succeeds");
+    int uk = ummu_host_unmap_range(&ino->host, 0, UINT64_MAX, &ur);
+    check(uk == 0, "022: host_unmap_range succeeds");
     check_u64(ur.pte_cleared, 1, "022: host_unmap_range clears 1 PTE");
     check_u64(host_fake_as_pte_count(), 0,
               "022: fake AS empty after host_unmap_range");
@@ -5299,8 +5329,8 @@ static void test_vfs_022_phase1()
 
     /* ── 4. 重映射后走 interval 统一出口（munmap/teardown 计数）── */
     {
-        KURD_t lk{};
-        chunk* c = ino->host.ops->chunk_load_or_found(&ino->host, 0, &lk);
+        int lk{};
+        chunk* c = host_load(&ino->host, 0, &lk);
         check(c != nullptr, "022: reload page 0 for teardown-style unmap");
         if (c) {
             ummu_chunk_map_req req{};
@@ -5312,16 +5342,16 @@ static void test_vfs_022_phase1()
             req.npages = 1;
             req.prot = prot;
             ummu_chunk_map_result mr{};
-            KURD_t mk = ummu_chunk_map(&req, &mr);
-            check(mk.result == result_code::SUCCESS && mr.pages_new == 1,
+            int mk = ummu_chunk_map(&req, &mr);
+            check(mk == 0 && mr.pages_new == 1,
                   "022: remap page 0");
             check_u64(c->map_count, 1, "022: remap map_count == 1");
         }
     }
     ummu_unmap_result ir{};
-    KURD_t ik2 = ummu_interval_unmap_range(host_fake_as_ptr(), iv,
+    int ik2 = ummu_interval_unmap_range(host_fake_as_ptr(), iv,
                                            iv->vbase, iv->vend, &ir);
-    check(ik2.result == result_code::SUCCESS,
+    check(ik2 == 0,
           "022: interval_unmap_range succeeds");
     check_u64(ir.pte_cleared, 1, "022: interval_unmap_range clears 1 PTE");
     check_u64(host_fake_as_pte_count(), 0,
@@ -5336,41 +5366,39 @@ static void test_vfs_022_phase1()
 
     /* ── 5. ummu_bind 的 range_page_ok 回退 ── */
     {
-        KURD_t tk{};
-        ummu_interval_t* tiv = ummu_interval_create(0x30000, 1, prot, tk);
+        int tk{};
+        ummu_interval_t* tiv = create_interval(0x30000, 1, prot);
         check(tiv != nullptr, "022: temp interval for range_page_ok bind");
         if (tiv) {
             /* i_size==8192：host_off=16384 越 i_size，range_ok 失败，range_page_ok 放行。 */
-            KURD_t okk{};
-            KURD_t r = ummu_bind(tiv, &ino->host, 0x30000, 4096, 16384, okk);
-            check(r.result == result_code::SUCCESS &&
-                      okk.result == result_code::SUCCESS,
+            int r = ummu_bind(tiv, &ino->host, 0x30000, 4096, 16384);
+            check(r == 0,
                   "022: bind beyond i_size succeeds via range_page_ok");
             check_u64(ino->host.refcount, 2,
                       "022: over-EOF bind took a host ref");
             /* 非页对齐 host_off：两个 range 校验都失败。 */
-            KURD_t badk{};
-            KURD_t br = ummu_bind(tiv, &ino->host, 0x30000, 4096, 16385, badk);
-            check(br.result != result_code::SUCCESS,
+            int badk{};
+            int br = ummu_bind(tiv, &ino->host, 0x30000, 4096, 16385);
+            check(br != 0,
                   "022: unaligned host_off rejected");
             check_u64(ino->host.refcount, 2,
                       "022: rejected bind leaves refcount unchanged");
-            KURD_t ubk{};
-            (void)ummu_unbind_all(tiv, ubk);
+            int ubk{};
+            (void)ummu_unbind_all(tiv);
             check_u64(ino->host.refcount, 1,
                       "022: unbind temp binding drops ref");
-            KURD_t dk{};
-            (void)ummu_interval_destroy(tiv, dk);
+            int dk{};
+            (void)ummu_interval_destroy(tiv);
         }
     }
 
     /* ── 收尾：解绑主 interval，关闭/删除文件，计数归零 ── */
     {
-        KURD_t ubk{};
-        (void)ummu_unbind_all(iv, ubk);
+        int ubk{};
+        (void)ummu_unbind_all(iv);
         check_u64(ino->host.refcount, 0, "022: unbind main drops ref to 0");
-        KURD_t dk{};
-        (void)ummu_interval_destroy(iv, dk);
+        int dk{};
+        (void)ummu_interval_destroy(iv);
     }
     g_022_inode = nullptr;
 
@@ -5442,35 +5470,34 @@ static void test_vfs_022_phase2()
     prot.is_global = 0;
     prot.cache_strategy = WB;
 
-    KURD_t k{};
-    content_host_t* h = vfs_private_file_create(
-        src, 0, 3 * 4096, 3 * 4096, PRIVATE_FILE_USER_MAP, k);
-    check(h != nullptr && k.result == result_code::SUCCESS,
+    int k{};
+    content_host_t* h = pf_create(
+        src, 0, 3 * 4096, 3 * 4096, PRIVATE_FILE_USER_MAP, &k);
+    check(h != nullptr && k == 0,
           "022p: private USER_MAP create");
     if (!h) { vfs_file_put(f); vfs_view_put(view); return; }
     private_file_t* pf = reinterpret_cast<private_file_t*>(h);
     const uint32_t src_ref_with_host = src->i_count;
 
-    ummu_interval_t* iv = ummu_interval_create(0x20000, 3, prot, k);
+    ummu_interval_t* iv = create_interval(0x20000, 3, prot);
     check(iv != nullptr, "022p: interval create 3 pages");
     iv->owner_slot = &vm;
     check(vm.insert_interval(*iv), "022p: insert main interval");
-    KURD_t bk{};
-    check(ummu_bind(iv, h, 0x20000, 3 * 4096, 0, bk).result ==
-              result_code::SUCCESS,
+    int bk{};
+    check(ummu_bind(iv, h, 0x20000, 3 * 4096, 0) == 0,
           "022p: bind private host");
     {
-        KURD_t pk{};
-        (void)ummu_host_put(h, pk);   /* 放弃创建引用，只剩 binding 引用 */
+        int pk{};
+        (void)ummu_host_put(h);   /* 放弃创建引用，只剩 binding 引用 */
     }
     check_u64(h->refcount, 1, "022p: host refcount == 1 after bind");
 
     /* 3 个 chunk 通过真实 ummu_chunk_map 进 fake PTE 表（map_count=1）。 */
     host_fake_as_reset();
     for (uint64_t p = 0; p < 3; ++p) {
-        KURD_t lk{};
-        chunk* c = h->ops->chunk_load_or_found(h, p * 4096, &lk);
-        check(c != nullptr && lk.result == result_code::SUCCESS,
+        int lk{};
+        chunk* c = host_load(h, p * 4096, &lk);
+        check(c != nullptr && lk == 0,
               "022p: private load chunk");
         if (!c) continue;
         ummu_chunk_map_req req{};
@@ -5482,7 +5509,7 @@ static void test_vfs_022_phase2()
         req.npages = 1;
         req.prot = prot;
         ummu_chunk_map_result mr{};
-        check(ummu_chunk_map(&req, &mr).result == result_code::SUCCESS &&
+        check(ummu_chunk_map(&req, &mr) == 0 &&
                   mr.pages_new == 1,
               "022p: map private chunk PTE");
         check_u64(c->map_count, 1, "022p: private map_count == 1");
@@ -5492,9 +5519,9 @@ static void test_vfs_022_phase2()
               "022p: 3 private FPA frames");
 
     /* split → left/mid/right：binding host_off 0/4096/8192。 */
-    ummu_interval_t* mid = ummu_interval_split(iv, 0x21000, k);
+    ummu_interval_t* mid = split_interval(iv, 0x21000);
     check(mid != nullptr, "022p: split at 0x21000");
-    ummu_interval_t* right = mid ? ummu_interval_split(mid, 0x22000, k) : nullptr;
+    ummu_interval_t* right = mid ? split_interval(mid, 0x22000) : nullptr;
     check(right != nullptr, "022p: split at 0x22000");
     if (!mid || !right) {
         /* 防御性收尾：直接释放 host/文件，避免影响后续断言。 */
@@ -5529,7 +5556,7 @@ static void test_vfs_022_phase2()
     ro.cache_strategy = WB;
     mid->prot = ro;
     check(host_fake_as_ptr()->protect_low_half_range(
-              mid->vbase >> 12, 1, ro).result == result_code::SUCCESS,
+              mid->vbase >> 12, 1, ro) == 0,
           "022p: mprotect prototype protect_low_half_range");
     {
         pgaccess gp{};
@@ -5553,8 +5580,7 @@ static void test_vfs_022_phase2()
     /* 中间段 partial unmap：清 mid PTE → erase → teardown_sweep。 */
     ummu_unmap_result ur{};
     check(ummu_interval_unmap_range(host_fake_as_ptr(), mid,
-                                    mid->vbase, mid->vend, &ur).result ==
-              result_code::SUCCESS,
+                                    mid->vbase, mid->vend, &ur) == 0,
           "022p: unmap mid range succeeds");
     check_u64(ur.pte_cleared, 1, "022p: mid range clears 1 PTE");
     check_u64(host_fake_as_pte_count(), 2, "022p: left/right PTEs remain");
@@ -5562,9 +5588,7 @@ static void test_vfs_022_phase2()
     {
         const int fpa_before = g_host_fpa_frames_outstanding;
         check(vm.erase_interval(*mid), "022p: erase mid interval");
-        KURD_t tk{};
-        check(ummu_interval_teardown_sweep(mid, tk).result ==
-                  result_code::SUCCESS,
+        check(ummu_interval_teardown_sweep(mid) == 0,
               "022p: teardown_sweep mid succeeds");
         check_u64(h->refcount, 2, "022p: mid unbind leaves 2 bindings");
         check_u64((uint64_t)g_host_fpa_frames_outstanding,
@@ -5615,21 +5639,19 @@ static void test_vfs_022_phase2()
     {
         ummu_unmap_result lr{};
         check(ummu_interval_unmap_range(host_fake_as_ptr(), iv,
-                                        iv->vbase, iv->vend, &lr).result ==
-                  result_code::SUCCESS,
+                                        iv->vbase, iv->vend, &lr) == 0,
               "022p: unmap left range");
         check(ummu_interval_unmap_range(host_fake_as_ptr(), right,
-                                        right->vbase, right->vend, &lr).result ==
-                  result_code::SUCCESS,
+                                        right->vbase, right->vend, &lr) == 0,
               "022p: unmap right range");
         check_u64(host_fake_as_pte_count(), 0, "022p: no fake PTE left");
         check(vm.erase_interval(*iv) && vm.erase_interval(*right),
               "022p: erase left/right intervals");
-        KURD_t tk{};
-        check(ummu_interval_teardown(iv, tk).result == result_code::SUCCESS,
+        int tk{};
+        check(ummu_interval_teardown(iv) == 0,
               "022p: teardown left");
         check_u64(h->refcount, 1, "022p: right binding keeps host alive");
-        check(ummu_interval_teardown(right, tk).result == result_code::SUCCESS,
+        check(ummu_interval_teardown(right) == 0,
               "022p: teardown right releases private host");
         check_u64(src->i_count, src_ref_with_host - 1,
                   "022p: private host release drops source inode ref");
@@ -5639,22 +5661,22 @@ static void test_vfs_022_phase2()
 
     /* USER_MAP file_bytes==0 且 source_off > i_size 允许；ELF 仍拒绝。 */
     {
-        KURD_t uk{};
-        content_host_t* hu = vfs_private_file_create(
-            src, 16384, 0, 4096, PRIVATE_FILE_USER_MAP, uk);
-        check(hu != nullptr && uk.result == result_code::SUCCESS,
+        int uk{};
+        content_host_t* hu = pf_create(
+            src, 16384, 0, 4096, PRIVATE_FILE_USER_MAP, &uk);
+        check(hu != nullptr && uk == 0,
               "022p: USER_MAP file_bytes=0 source_off>i_size allowed");
         if (hu) {
-            KURD_t lk{};
-            chunk* c = hu->ops->chunk_load_or_found(hu, 0, &lk);
-            check(c == nullptr && lk.result != result_code::SUCCESS,
+            int lk{};
+            chunk* c = host_load(hu, 0, &lk);
+            check(c == nullptr && lk != 0,
                   "022p: empty-by-offset USER_MAP page load fails (kill path)");
-            KURD_t dk{};
-            (void)ummu_host_put(hu, dk);
+            int dk{};
+            (void)ummu_host_put(hu);
         }
-        KURD_t ek{};
-        check(vfs_private_file_create(src, 16384, 0, 4096,
-                                      PRIVATE_FILE_ELF_TAIL, ek) == nullptr,
+        int ek{};
+        check(pf_create(src, 16384, 0, 4096,
+                                      PRIVATE_FILE_ELF_TAIL, &ek) == nullptr,
               "022p: ELF_TAIL source_off>i_size still rejected");
         check_u64(src->i_count, src_ref_with_host - 1,
                   "022p: create checks leave source ref unchanged");
@@ -5673,16 +5695,16 @@ static void test_vfs_022_phase2()
             check(vfs_write(ft, tdata, sizeof tdata) ==
                       (int64_t)sizeof tdata,
                   "022p: write /pt 2 pages");
-            KURD_t pk{};
-            content_host_t* ph = vfs_private_file_create(
-                ti, 0, 8192, 8192, PRIVATE_FILE_USER_MAP, pk);
+            int pk{};
+            content_host_t* ph = pf_create(
+                ti, 0, 8192, 8192, PRIVATE_FILE_USER_MAP, &pk);
             check(ph != nullptr, "022p: create /pt private USER_MAP");
             if (ph) {
                 check(vfs_truncate(view, nullptr, "/pt", 100) == 0,
                       "022p: truncate /pt to 100");
-                KURD_t lk0{};
-                chunk* c0 = ph->ops->chunk_load_or_found(ph, 0, &lk0);
-                check(c0 != nullptr && lk0.result == result_code::SUCCESS,
+                int lk0{};
+                chunk* c0 = host_load(ph, 0, &lk0);
+                check(c0 != nullptr && lk0 == 0,
                       "022p: retained page 0 loads after truncate");
                 if (c0) {
                     uint8_t* p = h4_page_va(c0);
@@ -5693,12 +5715,12 @@ static void test_vfs_022_phase2()
                     spinlock_interrupt_about_guard g(ph->lock);
                     if (c0->pin_count > 0) --c0->pin_count;
                 }
-                KURD_t lk1{};
-                chunk* c1 = ph->ops->chunk_load_or_found(ph, 4096, &lk1);
-                check(c1 == nullptr && lk1.result != result_code::SUCCESS,
+                int lk1{};
+                chunk* c1 = host_load(ph, 4096, &lk1);
+                check(c1 == nullptr && lk1 != 0,
                       "022p: unseeded truncated page 4096 fails (EOF kill)");
-                KURD_t dk{};
-                (void)ummu_host_put(ph, dk);
+                int dk{};
+                (void)ummu_host_put(ph);
             }
             vfs_file_put(ft);
             check(vfs_unlink(view, nullptr, "/pt") == 0, "022p: unlink /pt");
@@ -5769,20 +5791,18 @@ static void test_vfs_022_phase3_shared()
     prot.is_global = 0;
     prot.cache_strategy = WB;
 
-    KURD_t k{};
-    ummu_interval_t* ivA = ummu_interval_create(0x40000, 3, prot, k);
-    ummu_interval_t* ivB = ummu_interval_create(0x50000, 2, prot, k);
+    int k{};
+    ummu_interval_t* ivA = create_interval(0x40000, 3, prot);
+    ummu_interval_t* ivB = create_interval(0x50000, 2, prot);
     check(ivA != nullptr && ivB != nullptr, "022s: interval create A/B");
     if (!ivA || !ivB) { vfs_file_put(f); vfs_view_put(view); return; }
     ivA->owner_slot = &vm;
     ivB->owner_slot = &vm;
 
-    KURD_t bk{};
-    check(ummu_bind(ivA, &ino->host, 0x40000, 3 * 4096, 0, bk).result ==
-              result_code::SUCCESS,
+    int bk{};
+    check(ummu_bind(ivA, &ino->host, 0x40000, 3 * 4096, 0) == 0,
           "022s: bind A shared inode host");
-    check(ummu_bind(ivB, &ino->host, 0x50000, 2 * 4096, 0, bk).result ==
-              result_code::SUCCESS,
+    check(ummu_bind(ivB, &ino->host, 0x50000, 2 * 4096, 0) == 0,
           "022s: bind B shared inode host");
     check_u64(ino->host.refcount, 2, "022s: two shared bindings take two host refs");
     check(ivB->bindings.front()->host_off == 0, "022s: B host_off 0");
@@ -5790,9 +5810,9 @@ static void test_vfs_022_phase3_shared()
     /* 同一 chunk 在两个 VA 各建一个 PTE：map_count 应为 2。 */
     host_fake_as_reset();
     auto map_one = [&](uint64_t host_off, uint64_t vbase) -> chunk* {
-        KURD_t lk{};
-        chunk* c = ino->host.ops->chunk_load_or_found(&ino->host, host_off, &lk);
-        check(c != nullptr && lk.result == result_code::SUCCESS,
+        int lk{};
+        chunk* c = host_load(&ino->host, host_off, &lk);
+        check(c != nullptr && lk == 0,
               "022s: shared load chunk");
         if (!c) return nullptr;
         ummu_chunk_map_req req{};
@@ -5804,7 +5824,7 @@ static void test_vfs_022_phase3_shared()
         req.npages = 1;
         req.prot = prot;
         ummu_chunk_map_result mr{};
-        check(ummu_chunk_map(&req, &mr).result == result_code::SUCCESS &&
+        check(ummu_chunk_map(&req, &mr) == 0 &&
                   mr.pages_new == 1,
               "022s: map shared PTE");
         return c;
@@ -5868,8 +5888,7 @@ static void test_vfs_022_phase3_shared()
     /* interval A unmap：只清 A 的 page0 PTE，B 的仍有效，map_count 1。 */
     ummu_unmap_result ur{};
     check(ummu_interval_unmap_range(host_fake_as_ptr(), ivA,
-                                    ivA->vbase, ivA->vend, &ur).result ==
-              result_code::SUCCESS,
+                                    ivA->vbase, ivA->vend, &ur) == 0,
           "022s: unmap interval A");
     check_u64(ur.pte_cleared, 1, "022s: A unmap clears 1 PTE (page0)");
     check_u64(host_fake_as_pte_count(), 1, "022s: B PTE still present");
@@ -5879,8 +5898,7 @@ static void test_vfs_022_phase3_shared()
                   "022s: page0 map_count drops to 1 after A unmap");
     }
     check(ummu_interval_unmap_range(host_fake_as_ptr(), ivB,
-                                    ivB->vbase, ivB->vend, &ur).result ==
-              result_code::SUCCESS,
+                                    ivB->vbase, ivB->vend, &ur) == 0,
           "022s: unmap interval B");
     check_u64(ur.pte_cleared, 1, "022s: B unmap clears 1 PTE (page0)");
     check_u64(host_fake_as_pte_count(), 0, "022s: no fake PTE remains");
@@ -5892,21 +5910,21 @@ static void test_vfs_022_phase3_shared()
 
     /* unbind：A 后 refcount 1，B 后归零（inode 仍由 file/i_count 持有）。 */
     {
-        KURD_t ubk{};
-        check(ummu_unbind_all(ivA, ubk).result == result_code::SUCCESS,
+        int ubk{};
+        check(ummu_unbind_all(ivA) == 0,
               "022s: unbind A");
         check_u64(ino->host.refcount, 1, "022s: unbind A leaves one ref");
-        check(ummu_unbind_all(ivB, ubk).result == result_code::SUCCESS,
+        check(ummu_unbind_all(ivB) == 0,
               "022s: unbind B");
         check_u64(ino->host.refcount, 0, "022s: unbind B drops host ref to 0");
         check(ivA->bindings.empty() && ivB->bindings.empty(),
               "022s: bindings emptied");
         check_u64(h3_tree_chunks(ino), 1,
                   "022s: inode survives bound==0 with file open");
-        KURD_t dk{};
-        check(ummu_interval_destroy(ivA, dk).result == result_code::SUCCESS,
+        int dk{};
+        check(ummu_interval_destroy(ivA) == 0,
               "022s: destroy A");
-        check(ummu_interval_destroy(ivB, dk).result == result_code::SUCCESS,
+        check(ummu_interval_destroy(ivB) == 0,
               "022s: destroy B");
     }
 
@@ -5918,23 +5936,22 @@ static void test_vfs_022_phase3_shared()
               "022s: create /e empty");
         if (ef) {
             inode_t* ei = ef->f_inode;
-            ummu_interval_t* eiv = ummu_interval_create(0x60000, 1, prot, k);
+            ummu_interval_t* eiv = create_interval(0x60000, 1, prot);
             check(eiv != nullptr, "022s: empty interval create");
             if (eiv) {
                 eiv->owner_slot = &vm;
-                KURD_t ebk{};
-                check(ummu_bind(eiv, &ei->host, 0x60000, 4096, 0, ebk).result ==
-                          result_code::SUCCESS,
+                int ebk{};
+                check(ummu_bind(eiv, &ei->host, 0x60000, 4096, 0) == 0,
                       "022s: bind empty file shared beyond EOF");
-                KURD_t lk{};
-                chunk* ec = ei->host.ops->chunk_load_or_found(&ei->host, 0, &lk);
-                check(ec == nullptr && lk.result != result_code::SUCCESS,
+                int lk{};
+                chunk* ec = host_load(&ei->host, 0, &lk);
+                check(ec == nullptr && lk != 0,
                       "022s: empty file shared page load fails (kill path)");
-                KURD_t ubk{};
-                check(ummu_unbind_all(eiv, ubk).result == result_code::SUCCESS,
+                int ubk{};
+                check(ummu_unbind_all(eiv) == 0,
                       "022s: unbind empty interval");
-                KURD_t dk{};
-                check(ummu_interval_destroy(eiv, dk).result == result_code::SUCCESS,
+                int dk{};
+                check(ummu_interval_destroy(eiv) == 0,
                       "022s: destroy empty interval");
             }
             vfs_file_put(ef);
@@ -5956,11 +5973,8 @@ static void test_vfs_022_phase3_shared()
 
 int main()
 {
-    {
-        KURD_t ik{};
-        (void)ummu_init(ik);
-        (void)ummu_tree_registry_init(64, ik);
-    }
+    (void)ummu_init();
+    (void)ummu_tree_registry_init(64);
     const int E_INVAL = e(EINVAL_V);
     const int E_EXIST = e(EEXIST_V);
     const int E_NTOOLONG = e(ENAMETOOLONG_V);

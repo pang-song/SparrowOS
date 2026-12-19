@@ -211,17 +211,17 @@ void test_window_registration_lifecycle()
     bdev_pin_ops pops = make_pin_ops(&pc);
 
     uint32_t rdev_whole = 0, rdev_p1 = 0, rdev_p2 = 0;
-    check(!error_kurd(bdev_register(&fd.d, "nvme0n1", &pops, &rdev_whole)),
+    check(((bdev_register(&fd.d, "nvme0n1", &pops, &rdev_whole)) == 0),
           "win: register whole ok");
     check_u64(pc.pins, 1, "win: whole pin 1");
     check(fd.d.disk_link.linked, "win: whole links gendisk");
     check_u64(bdev_exported_disk_count(), 1, "win: exported count 1");
 
-    check(!error_kurd(bdev_register_window(&fd.d, 34, 33, "nvme0n1p1",
-                                           &pops, &rdev_p1)),
+    check(((bdev_register_window(&fd.d, 34, 33, "nvme0n1p1",
+                                           &pops, &rdev_p1)) == 0),
           "win: register p1 ok");
-    check(!error_kurd(bdev_register_window(&fd.d, 100, 50, "nvme0n1p2",
-                                           &pops, &rdev_p2)),
+    check(((bdev_register_window(&fd.d, 100, 50, "nvme0n1p2",
+                                           &pops, &rdev_p2)) == 0),
           "win: register p2 ok");
     check_u64(pc.pins, 3, "win: each entry pins once");
     check(rdev_whole != rdev_p1 && rdev_p1 != rdev_p2 &&
@@ -273,22 +273,22 @@ void test_window_registration_lifecycle()
     /* 重复窗口 / 越界窗口 / 非法 LBS 拒绝且不增 pin。 */
     const int pins_before = pc.pins;
     uint32_t bad = 0;
-    check(error_kurd(bdev_register_window(&fd.d, 34, 33, "dup",
-                                          &pops, &bad)),
+    check(((bdev_register_window(&fd.d, 34, 33, "dup",
+                                          &pops, &bad)) < 0),
           "win: duplicate window rejected");
-    check(error_kurd(bdev_register_window(&fd.d, 250, 10, "oob",
-                                          &pops, &bad)),
+    check(((bdev_register_window(&fd.d, 250, 10, "oob",
+                                          &pops, &bad)) < 0),
           "win: out-of-range window rejected");
-    check(error_kurd(bdev_register_window(&fd.d, 0, 0, "zero",
-                                          &pops, &bad)),
+    check(((bdev_register_window(&fd.d, 0, 0, "zero",
+                                          &pops, &bad)) < 0),
           "win: zero-length window rejected");
     check(pc.pins == pins_before, "win: rejected registrations no pin");
     check_u64(bad, 0, "win: rejected registration out_rdev 0");
 
     fake_disk_ctx fd8{};
     fd8.setup(8192, 8, false, 0x44);
-    check(error_kurd(bdev_register_window(&fd8.d, 1, 2, "bad8k",
-                                          &pops, &bad)),
+    check(((bdev_register_window(&fd8.d, 1, 2, "bad8k",
+                                          &pops, &bad)) < 0),
           "win: LBS 8K window rejected");
     check(pc.pins == pins_before, "win: LBS reject no pin");
     check(!fd8.d.disk_link.linked, "win: LBS reject not linked");
@@ -336,19 +336,19 @@ void test_multi_ns_unique_stable()
     bdev_pin_ops pops = make_pin_ops(&pc);
 
     uint32_t r0 = 0, r0p = 0, r1 = 0, r1p = 0;
-    check(!error_kurd(bdev_register(&ns0.d, "nvme0n1", &pops, &r0)),
+    check(((bdev_register(&ns0.d, "nvme0n1", &pops, &r0)) == 0),
           "multi: ns0 whole");
-    check(!error_kurd(bdev_register_window(&ns0.d, 2, 10, "nvme0n1p1",
-                                           &pops, &r0p)),
+    check(((bdev_register_window(&ns0.d, 2, 10, "nvme0n1p1",
+                                           &pops, &r0p)) == 0),
           "multi: ns0 p1");
     const uint32_t r0_snapshot = r0;
     const uint32_t r0p_snapshot = r0p;
     const uint32_t m0 = bdev_decode_minor(r0), m0p = bdev_decode_minor(r0p);
 
-    check(!error_kurd(bdev_register(&ns1.d, "nvme0n2", &pops, &r1)),
+    check(((bdev_register(&ns1.d, "nvme0n2", &pops, &r1)) == 0),
           "multi: ns1 whole");
-    check(!error_kurd(bdev_register_window(&ns1.d, 4, 20, "nvme0n2p1",
-                                           &pops, &r1p)),
+    check(((bdev_register_window(&ns1.d, 4, 20, "nvme0n2p1",
+                                           &pops, &r1p)) == 0),
           "multi: ns1 p1");
     check_u64(r0, r0_snapshot, "multi: ns0 rdev stable after ns1 reg");
     check_u64(r0p, r0p_snapshot, "multi: ns0 p1 rdev stable after ns1 reg");
@@ -385,10 +385,10 @@ void test_stats_changes()
     pin_ctx pc{};
     bdev_pin_ops pops = make_pin_ops(&pc);
     uint32_t rdev = 0, rpart = 0;
-    check(!error_kurd(bdev_register(&fd.d, "nvme0n1", &pops, &rdev)),
+    check(((bdev_register(&fd.d, "nvme0n1", &pops, &rdev)) == 0),
           "stats: register whole");
-    check(!error_kurd(bdev_register_window(&fd.d, 2, 6, "nvme0n1p1",
-                                           &pops, &rpart)),
+    check(((bdev_register_window(&fd.d, 2, 6, "nvme0n1p1",
+                                           &pops, &rpart)) == 0),
           "stats: register p1");
     bdev_stats_reset();
 
@@ -456,9 +456,8 @@ void test_stats_changes()
 
 int main()
 {
-    KURD_t ik{};
-    check(!error_kurd(ummu_init(ik)), "init: ummu_init");
-    check(!error_kurd(ummu_tree_registry_init(64, ik)),
+    check(ummu_init() == 0, "init: ummu_init");
+    check(ummu_tree_registry_init(64) == 0,
           "init: tree registry");
     inode_hash_init(64);
     ummu_anon_max_order_set(0);

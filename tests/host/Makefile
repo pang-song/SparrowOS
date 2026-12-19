@@ -31,7 +31,7 @@ LDFLAGS = -lpthread
 BCB16_OBJS = BCB_16g_stress.o BCB_16g_stress_stubs.o \
              ../../src/memory/FreePagesAllocator_BCB.o ../../src/memory/FreePagesAllocator_BCB_exact.o \
              ../../src/memory/BCB_fnd_V5.o \
-             ../../src/utils/os_utils_portable_min.o ../../src/os_error_definitions.o
+             ../../src/utils/os_utils_portable_min.o
 BCB_16g_stress: CXXFLAGS += -std=c++23
 BCB_16g_stress: $(BCB16_OBJS)
 	$(CXX) -o $@ $(BCB16_OBJS) $(LDFLAGS)
@@ -40,7 +40,7 @@ BCB_16g_stress: $(BCB16_OBJS)
 #   穷举 N=0..11 的全部叶位图 + N=0..22 结构化 / 随机形状；每个用例用
 #   独立 oracle 重算规范树并逐节点对账，再用 btree_validation 复核账本。
 BCB_FOLD_OBJS = BCB_fold_stress.o ../../src/memory/BCB_fnd_V5.o \
-                ../../src/utils/os_utils_portable_min.o ../../src/os_error_definitions.o
+                ../../src/utils/os_utils_portable_min.o
 BCB_fold_stress: CXXFLAGS += -std=c++23
 BCB_fold_stress: $(BCB_FOLD_OBJS)
 	$(CXX) -o $@ $(BCB_FOLD_OBJS) $(LDFLAGS)
@@ -51,15 +51,16 @@ BCB_fold_stress: $(BCB_FOLD_OBJS)
 #   free 集合」且 free_bytes / btree_validation 同时成立。
 BCB_CTOR_OBJS = BCB_ctor_stress.o BCB_16g_stress_stubs.o \
                 ../../src/memory/FreePagesAllocator_BCB.o ../../src/memory/FreePagesAllocator_BCB_exact.o \
-                ../../src/memory/BCB_fnd_V5.o ../../src/utils/os_utils_portable_min.o ../../src/os_error_definitions.o
+                ../../src/memory/BCB_fnd_V5.o ../../src/utils/os_utils_portable_min.o
 BCB_ctor_stress: CXXFLAGS += -std=c++23
 BCB_ctor_stress: $(BCB_CTOR_OBJS)
 	$(CXX) -o $@ $(BCB_CTOR_OBJS) $(LDFLAGS)
 
-# printk_ring_test — printk 宿主验收（file sink + mmap 环，freestanding 风味）
+# printk_ring_test — printk 宿主验收（ring-only 面层：kernel_ring 桩 + 真环）
 printk_ring_test.o: printk_ring_test.cpp
 	$(CXX) $(CXXFLAGS) -O0 -c -o $@ $<
-PRINTK_OBJS = printk_ring_test.o ../../src/log/printk.o ../../src/log/vprintkv2.o ../../src/utils/lock.o
+PRINTK_OBJS = printk_ring_test.o ../../src/log/printk.o ../../src/log/kcirclebufflogMgr_v2.o \
+              ../../src/log/vprintkv2.o ../../src/utils/lock.o
 printk_ring_test: $(PRINTK_OBJS)
 	$(CXX) -o $@ $(PRINTK_OBJS) $(LDFLAGS)
 
@@ -87,13 +88,12 @@ ring_v2_test: $(RINGV2_OBJS)
 	$(CXX) -o $@ $(RINGV2_OBJS) $(LDFLAGS)
 
 # kshell_v2_framework_test — kshell_v2 宿主【框架集成测试】（mock 前端驱动 main_loop）
-# 链接件：kshell_v2.o + exec_log_slice.o + kcirclebufflogMgr_v2.o + vprintkv2.o + os_error_definitions.o
+# 链接件：kshell_v2.o + exec_log_slice.o + kcirclebufflogMgr_v2.o + vprintkv2.o + lock.o
 # 命令表登记桩 / now_ts_us / strcmp/strlen_in_kernel 由测试 TU 自提供（不链真实命令文件）
 kshell_v2_framework_test.o: kshell_v2_framework_test.cpp
 	$(CXX) $(CXXFLAGS) -O0 -c -o $@ $<
 KSV2W_OBJS = kshell_v2_framework_test.o ../../src/kshell_v2/kshell_v2.o ../../src/log/exec_log_slice.o \
-             ../../src/log/kcirclebufflogMgr_v2.o ../../src/log/vprintkv2.o ../../src/os_error_definitions.o \
-             ../../src/utils/lock.o
+             ../../src/log/kcirclebufflogMgr_v2.o ../../src/log/vprintkv2.o ../../src/utils/lock.o
 kshell_v2_framework_test: $(KSV2W_OBJS)
 	$(CXX) -o $@ $(KSV2W_OBJS) $(LDFLAGS)
 
@@ -118,7 +118,7 @@ clean:
 	rm -f BCB_fold_stress BCB_fold_stress.o
 	rm -f gpt_volume_host_test
 	rm -f ../../src/memory/FreePagesAllocator_BCB.o ../../src/memory/FreePagesAllocator_BCB_exact.o ../../src/memory/BCB_fnd_V5.o
-	rm -f ../../src/os_error_definitions.o ../../src/utils/lock.o ../../src/utils/bitmap.o
+	rm -f ../../src/utils/lock.o ../../src/utils/bitmap.o
 	rm -f ../../src/utils/util.o ../../src/utils/os_utils_portable_min.o
 	rm -f panic_stub.o
 	rm -f printk_ring_test printk_ring_test.o ../../src/log/printk.o

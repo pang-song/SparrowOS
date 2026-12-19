@@ -7,6 +7,7 @@
 //       record_add，验收「环原样收下、不内部重采样」（2026-12-02 纪律）。
 // ════════════════════════════════════════════════════════════════
 #include "kcirclebufflogMgr.h"
+#include "log/printk.h"
 
 #include <cstdio>
 #include <cstring>
@@ -44,7 +45,7 @@ static log_record_head_compressed write_rec(DmesgRingBuffer_v2& r, const char* b
                                             uint64_t ts)
 {
     uint16_t n = (uint16_t)std::strlen(body);
-    log_record_head_compressed c = r.record_add(n, (uint8_t)level_code::INFO, ts);
+    log_record_head_compressed c = r.record_add(n, klog::level::INFO, ts);
     r.putsk((char*)body, n);
     return c;
 }
@@ -92,7 +93,7 @@ int main(int argc, char** argv)
             log_record_head_t h;
             std::memcpy(&h, base + pos, sizeof(h));
             if (h.magic1 != LOG_REC_MAGIC1 || h.magic2 != LOG_REC_MAGIC2) { ok = false; break; }
-            if (h.level != (uint8_t)level_code::INFO) { ok = false; break; }
+            if (h.level != klog::level::INFO) { ok = false; break; }
             if (h.record_seq != (uint32_t)(idx + 1)) { ok = false; break; }
             if (h.ts_us != exp_ts[idx]) { ok = false; break; }   // 落头 ts = 调用点传入值
             const char* body = (const char*)(base + pos + sizeof(h));

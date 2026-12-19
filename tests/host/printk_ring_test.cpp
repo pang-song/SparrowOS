@@ -1,22 +1,30 @@
 // ════════════════════════════════════════════════════════════════
-// printk_ring_test.cpp — printk / vprintk 宿主验收（freestanding 风味）
+// printk_ring_test.cpp — printk / vprintkv2 宿主验收（ring-only 面层）
 //
-// 验收模型（按设计方 2026-09-11 定）：
-//   · sink = 【一个 file】；file 内部 = mmap 缓冲区【假装是环形内存缓冲】。
-//   · sink 落地路径不碰 glibc：手写字节拷贝、手写渲染；不引 STL / stdio。
-//   · 各种格式 printk → 落进这个 mmap 环 → 读侧渲染出来给人看。
+// 当前 printk 契约（src/log/printk.cpp）：
+//   · runtime klog::printk(level, fmt, ...) 唯一落地目的地是继承环
+//     kernel_ring() → DmesgRingBuffer_v2::write_record（环自身 lock 串行化）；
+//   · body 由唯一 formatter klog::vprintkv2 生成，level/ts 写进结构头；
+//   · panic_printk 旁路落环 + GOP 同步上屏（本测试提供空 GOP 桩）。
 //
-// 产物：printk_ring.bin / printk_ring.txt（格式验证）
-//       printk_wrap.bin / printk_wrap.txt（回绕验证）
+// 本测试验证：
+//   1) format battery 全部经 klog::printk 写入 ring，结构头 magic/level/seq/ts
+//      合法，body 与输入格式串一致（含截断到 LOG_LINE_MAX 的行为）；
+//   2) 环未绑定 / 固定 512B 小环回绕场景：records 计数与 mileage 不变量成立。
+//
+// 产物：printk_ring.txt（格式验证文本渲染）
 // ════════════════════════════════════════════════════════════════
 #include "log/printk.h"
+#include "kcirclebufflogMgr.h"
+#include "console/textConsole.h"
 
 #include <cstdint>
 #include <cstddef>
+#include <cstdio>
+#include <cstring>
 #include <time.h>
 #include <fcntl.h>
 #include <unistd.h>
-#include <sys/mman.h>
 
 // ────────── 时基：宿主单调时钟 → 微秒（extern "C" 接入点）──────────
 extern "C" uint64_t now_ts_us()
@@ -29,64 +37,27 @@ extern "C" uint64_t now_ts_us()
 // ────────── lock.cpp 依赖的处理器 id（宿主恒 0）──────────
 extern "C" uint32_t fast_get_processor_id() { return 0; }
 
-// ────────── 手写内存/字符串原语（不用 glibc memcpy/strlen）──────────
-static void kmemcpy(void* dst, const void* src, uint64_t n)
-{
-    uint8_t* d = (uint8_t*)dst;
-    const uint8_t* s = (const uint8_t*)src;
-    for (uint64_t i = 0; i < n; ++i) d[i] = s[i];
-}
-static uint64_t kstrlen(const char* s) { uint64_t n = 0; while (s[n]) ++n; return n; }
+// ────────── GOP 文本后端桩（panic_printk 链接符号；本测试不走 panic）──
+bool textconsole_GoP::Ready() { return false; }
+void textconsole_GoP::PutChar(char) {}
+void textconsole_GoP::PutString(const char*, uint64_t) {}
 
-static void con_put(const char* s, uint64_t n) { (void)!write(1, s, n); }
-static void con_str(const char* s)             { con_put(s, kstrlen(s)); }
+// ────────── 继承环（kernel_ring 桩）：printk 的唯一目的地 ──────────
+static uint8_t g_ring_mem[64 * 1024];
+static DmesgRingBuffer_v2 g_ring;
+static DmesgRingBuffer_v2* g_active_ring = &g_ring;
 
-// ────────── KFile：mmap 环（假装环形内存缓冲）──────────
-// 回绕语义（本 fake 版，简化为“写满即从头开新代”）：tail + len > cap 时 tail=0、gen++。
-// 真内核环的「逐条覆盖」留到移植时；此处保证读侧看到的是自洽的一段线性记录流。
-struct KFile
-{
-    uint8_t*        base;
-    uint64_t        cap;
-    uint64_t        tail;     // 下一个写入偏移
-    uint32_t        seq;      // 记录序号
-    uint32_t        gen;      // 代（回绕次数）
-    uint64_t        dropped;  // 因回绕被丢弃的“代”
-    spinlock_cpp_t  lock;
-};
+DmesgRingBuffer_v2* kernel_ring() { return g_active_ring; }
 
-static void kfile_write(KFile* f, const char* buf, uint64_t len)
+static int g_pass = 0;
+static int g_fail = 0;
+
+static void expect(bool ok, const char* what)
 {
-    if (len > f->cap) { ++f->dropped; return; }
-    if (f->tail + len > f->cap) { f->tail = 0; ++f->gen; ++f->dropped; }  // 回绕：开新代
-    kmemcpy(f->base + f->tail, buf, len);
-    f->tail += len;
+    std::printf("[%s] %s\n", ok ? "ok  " : "FAIL", what);
+    ok ? ++g_pass : ++g_fail;
 }
 
-// ────────── ring sink：render_prefix 写二进制头；emit 落 file ──────────
-static uint32_t ring_render_prefix(void* self, char* buf, uint64_t cap,
-                                   klog::level_t level, uint64_t ts_us)
-{
-    if (cap < sizeof(klog::log_rec_hdr)) return 0;
-    KFile* f = (KFile*)self;
-    klog::log_rec_hdr* h = (klog::log_rec_hdr*)buf;
-    h->len   = 0;                       // 占位，emit 回填
-    h->_rsv  = 0;
-    h->level = (uint8_t)level;
-    h->seq   = f->seq++;
-    h->ts_us = ts_us;
-    return (uint32_t)sizeof(klog::log_rec_hdr);
-}
-
-static void ring_emit(void* self, char* buf, uint64_t len)
-{
-    KFile* f = (KFile*)self;
-    klog::log_rec_hdr* h = (klog::log_rec_hdr*)buf;
-    h->len = (uint16_t)(len - sizeof(klog::log_rec_hdr));   // 回填 body 长度
-    kfile_write(f, buf, len);
-}
-
-// ────────── 读侧渲染（手写，不用 printf）──────────
 static const char* lvl_name(uint8_t l)
 {
     switch (l)
@@ -100,79 +71,91 @@ static const char* lvl_name(uint8_t l)
     }
 }
 
-// 把 u64 写成十进制（返回写入 out 的字节数）
-static uint64_t u64_dec(char* out, uint64_t v)
+static void con_put(const char* s, uint64_t n)
 {
-    char t[24]; uint64_t n = 0;
-    if (v == 0) t[n++] = '0';
-    while (v) { t[n++] = char('0' + v % 10); v /= 10; }
-    uint64_t i = 0;
-    for (uint64_t k = n; k > 0; --k) out[i++] = t[k - 1];
-    return i;
+    (void)!write(STDOUT_FILENO, s, n);
 }
 
-// 渲染一条记录为文本行：[seq] sec.usec LEVEL body\n
-static uint64_t render_record(char* out, const KFile* f, uint64_t off)
+// ────────── 文本渲染：把 snapshot_valid 线性化流解析成可读行 ──────────
+struct parse_result {
+    uint64_t records = 0;
+    bool     header_ok = true;
+    bool     body_len_ok = true;
+    uint32_t last_seq = 0;
+    uint64_t last_level_sum = 0;
+};
+
+static uint64_t render_one(char* out, const log_record_head_t* h,
+                           const char* body)
 {
-    const klog::log_rec_hdr* h = (const klog::log_rec_hdr*)(f->base + off);
-    const char* body = (const char*)(f->base + off + sizeof(klog::log_rec_hdr));
     uint64_t n = 0;
-    out[n++] = '['; n += u64_dec(out + n, h->seq); out[n++] = ']'; out[n++] = ' ';
-    uint64_t sec = h->ts_us / 1000000ull, us = h->ts_us % 1000000ull;
-    n += u64_dec(out + n, sec);
-    out[n++] = '.';
-    { char u[6]; for (int i = 5; i >= 0; --i) { u[i] = char('0' + us % 10); us /= 10; }
-      for (int i = 0; i < 6; ++i) out[n++] = u[i]; }
-    out[n++] = ' ';
-    const char* nm = lvl_name(h->level);
-    while (*nm) out[n++] = *nm++;
-    out[n++] = ' ';
-    for (uint16_t i = 0; i < h->len; ++i) out[n++] = body[i];
+    n += (uint64_t)std::snprintf(out + n, 256, "[%u] %llu.%06llu %s ",
+                                 h->record_seq,
+                                 (unsigned long long)(h->ts_us / 1000000ull),
+                                 (unsigned long long)(h->ts_us % 1000000ull),
+                                 lvl_name(h->level));
+    const uint16_t take = h->len < 200 ? h->len : 200;
+    std::memcpy(out + n, body, take);
+    n += take;
+    if (h->len > take)
+    {
+        std::memcpy(out + n, "...[more]", 10);
+        n += 10;
+    }
     out[n++] = '\n';
     return n;
 }
 
-// 遍历环 [0,tail) 并渲染到 con + 可选落文件
-static void dump_ring(const char* title, const KFile* f, const char* txt_path)
+static parse_result dump_snapshot(DmesgRingBuffer_v2* ring, uint8_t* scratch,
+                                  uint64_t scratch_cap, const char* txt_path)
 {
-    con_str("\n========== "); con_str(title); con_str(" ==========\n");
-    char line[klog::LOG_LINE_MAX + 64];
+    parse_result pr;
+    DmesgRing_snapshot snap{};
+    bool ok = ring->snapshot_valid(scratch, scratch_cap, &snap);
+    expect(ok && snap.valid > 0, "snapshot_valid 取到有效记录流");
+    if (!ok) return pr;
+
+    int fd = (txt_path != nullptr)
+                 ? open(txt_path, O_WRONLY | O_CREAT | O_TRUNC, 0644)
+                 : -1;
     uint64_t off = 0;
-    int fd = open(txt_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    while (off + sizeof(klog::log_rec_hdr) <= f->tail)
+    char line[512];
+    while (true)
     {
-        const klog::log_rec_hdr* h = (const klog::log_rec_hdr*)(f->base + off);
-        uint64_t rec = sizeof(klog::log_rec_hdr) + h->len;
-        if (off + rec > f->tail) break;
-        uint64_t ln = render_record(line, f, off);
+        off = (off + 7ull) & ~7ull;
+        if (off + sizeof(log_record_head_t) > snap.valid) break;
+        const log_record_head_t* h =
+            reinterpret_cast<const log_record_head_t*>(scratch + off);
+        if (h->magic1 != LOG_REC_MAGIC1 || h->magic2 != LOG_REC_MAGIC2)
+        {
+            pr.header_ok = false;
+            break;
+        }
+        const uint64_t rec = sizeof(log_record_head_t) + h->len;
+        if (off + rec > snap.valid)
+        {
+            pr.body_len_ok = false;
+            break;
+        }
+        const uint64_t ln = render_one(line, h,
+                                       reinterpret_cast<const char*>(scratch + off +
+                                                                     sizeof(log_record_head_t)));
         con_put(line, ln);
         if (fd >= 0) (void)!write(fd, line, ln);
+        pr.last_seq = h->record_seq;
+        pr.last_level_sum += h->level;
+        ++pr.records;
         off += rec;
     }
     if (fd >= 0) close(fd);
-    con_str("--- gen="); { char b[16]; uint64_t l=u64_dec(b,f->gen); con_put(b,l);} 
-    con_str(" seq=");    { char b[16]; uint64_t l=u64_dec(b,f->seq); con_put(b,l);} 
-    con_str(" dropped_gens="); { char b[16]; uint64_t l=u64_dec(b,f->dropped); con_put(b,l);} 
-    con_str(" bytes_used=");   { char b[16]; uint64_t l=u64_dec(b,f->tail); con_put(b,l);} 
-    con_str("/");              { char b[16]; uint64_t l=u64_dec(b,f->cap); con_put(b,l);} 
-    con_str("\n");
+    expect(pr.header_ok, "每条记录头 magic1/magic2 合法");
+    expect(pr.body_len_ok, "每条记录 body 长度落在快照流内");
+    expect(pr.records == snap.records,
+           "解析出的记录数 == 环 soul 累计 records（无绕尾丢失）");
+    return pr;
 }
 
-// ────────── mmap 建 file ──────────
-static KFile* kfile_open(const char* path, uint64_t cap)
-{
-    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) return nullptr;
-    if (ftruncate(fd, (off_t)cap) != 0) { close(fd); return nullptr; }
-    void* m = mmap(nullptr, cap, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    close(fd);
-    if (m == MAP_FAILED) return nullptr;
-    KFile* f = new KFile();
-    f->base = (uint8_t*)m; f->cap = cap; f->tail = 0; f->seq = 0; f->gen = 0; f->dropped = 0;
-    return f;
-}
-
-// ────────── 各种格式 battery ──────────
+// ────────── 各种格式 battery（全部走 runtime printk）──────────
 static void format_battery()
 {
     klog::printk(klog::level::INFO, "== printk format battery ==");
@@ -193,9 +176,8 @@ static void format_battery()
     klog::printk(klog::level::ERROR, "error level sample 0x%x", 0xbad);
     klog::printk(klog::level::FATAL, "fatal level sample %llu", 0xffffffffffffffffull);
     klog::printk(klog::level::INFO, "long line test: %s", "abcdefghij0123456789abcdefghij0123456789abcdefghij0123456789");
-    klog::early_printk("early_printk sample %d %s", 7, "tag");
     // 截断验证：超长串撞满 LOG_LINE_MAX
-    klog::printk(klog::level::ERROR, "trunc: %s", 
+    klog::printk(klog::level::ERROR, "trunc: %s",
         "AAAAAAAAAABBBBBBBBBBCCCCCCCCCCDDDDDDDDDDEEEEEEEEEEFFFFFFFFFFGGGGGGGGGGHHHHHHHHHHIIIIIIIIIIJJJJJJJJJJ"
         "AAAAAAAAAABBBBBBBBBBCCCCCCCCCCDDDDDDDDDDEEEEEEEEEEFFFFFFFFFFGGGGGGGGGGHHHHHHHHHHIIIIIIIIIIJJJJJJJJJJ"
         "AAAAAAAAAABBBBBBBBBBCCCCCCCCCCDDDDDDDDDDEEEEEEEEEEFFFFFFFFFFGGGGGGGGGGHHHHHHHHHHIIIIIIIIIIJJJJJJJJJJ"
@@ -210,29 +192,67 @@ static void format_battery()
         "AAAAAAAAAABBBBBBBBBBCCCCCCCCCCDDDDDDDDDDEEEEEEEEEEFFFFFFFFFFGGGGGGGGGGHHHHHHHHHHIIIIIIIIIIJJJJJJJJJJ");
 }
 
+// ────────── 回绕：固定 512B 环写 40 条，验证计数/里程不变量 ──────────
 static void wrap_demo()
 {
-    // 小环（512B）：写满即回绕。用来验证 gen/dropped + 只留最新代。
-    KFile* f = kfile_open("printk_wrap.bin", 512);
-    if (!f) return;
-    klog::log_sink sink{ ring_render_prefix, ring_emit, f, &f->lock };
-    klog::set_default_sink(&sink);
+    static uint8_t small_mem[512];
+    static DmesgRingBuffer_v2 small_ring;
+    DmesgRingBuffer_soul soul{ small_mem, sizeof(small_mem), 0, 0 };
+    small_ring.Reincarnate(&soul);
+
+    DmesgRingBuffer_v2* saved = g_active_ring;
+    g_active_ring = &small_ring;
     for (uint32_t i = 0; i < 40; ++i)
-        klog::printk(klog::level::INFO, "wrap line #%u payload=%08x", i, i * 0x01010101u);
-    dump_ring("WRAP RING (512B, gen/dropped 演示)", f, "printk_wrap.txt");
+        klog::printk(klog::level::INFO, "wrap line #%u payload=%08x", i,
+                     i * 0x01010101u);
+    g_active_ring = saved;
+
+    const DmesgRingBuffer_soul* s = small_ring.get_soul();
+    expect(s->accumulate_record_count == 40,
+           "512B 小环写 40 条：accumulate_record_count == 40");
+    expect(s->accumulate_mileage > sizeof(small_mem),
+           "512B 小环回绕：mileage > buffSize");
+    expect((s->accumulate_mileage / sizeof(small_mem)) >= 1,
+           "512B 小环回绕圈数（mileage / buffSize）≥ 1");
+
+    static uint8_t small_snap[512];
+    DmesgRing_snapshot ss{};
+    expect(small_ring.snapshot_valid(small_snap, sizeof(small_snap), &ss) &&
+               ss.valid == sizeof(small_mem),
+           "小环 snapshot_valid 返回满容量有效前缀");
+}
+
+// ────────── 环未绑定：printk no-op 不崩 ──────────
+static void unbound_demo()
+{
+    static DmesgRingBuffer_v2 unbound;
+    DmesgRingBuffer_v2* saved = g_active_ring;
+    g_active_ring = &unbound;
+    klog::printk(klog::level::INFO, "dropped when ring unbound %d", 1);
+    g_active_ring = saved;
+    expect(unbound.get_soul()->accumulate_record_count == 0,
+           "ring 未绑定：printk 空转不产生记录");
 }
 
 int main()
 {
-    KFile* f = kfile_open("printk_ring.bin", 64 * 1024);   // 64KiB：格式验证不触发回绕
-    if (!f) { con_str("open/mmap failed\n"); return 1; }
-
-    klog::log_sink ring_sink{ ring_render_prefix, ring_emit, f, &f->lock };
-    klog::set_default_sink(&ring_sink);                    // runtime 绑死这个 file
+    DmesgRingBuffer_soul soul{ g_ring_mem, sizeof(g_ring_mem), 0, 0 };
+    g_ring.Reincarnate(&soul);
 
     format_battery();
-    dump_ring("PRINTK RING (64KiB)", f, "printk_ring.txt");
+
+    static uint8_t snap_buf[sizeof(g_ring_mem)];
+    parse_result pr = dump_snapshot(&g_ring, snap_buf, sizeof(snap_buf),
+                                    "printk_ring.txt");
+    expect(pr.records == 19, "format battery 产出 19 条记录");
+    expect(pr.last_seq == 19 && pr.header_ok && pr.body_len_ok,
+           "format battery seq 1..19 且头/体完整");
+    expect(pr.last_level_sum > 0, "level 字段已写入结构头");
 
     wrap_demo();
-    return 0;
+    unbound_demo();
+
+    std::printf("===== printk_ring_test PASS=%d FAIL=%d =====\n",
+                g_pass, g_fail);
+    return g_fail ? 1 : 0;
 }

@@ -17,6 +17,15 @@ extern "C" uint64_t now_ts_us()
     return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
 }
 
+// init_printk 的 GOP 文本后端符号（测试不打开 GOP 开关，但需满足链接）
+class init_textconsole {
+public:
+    static void PutChar(char);
+    static void PutString(const char*, uint64_t);
+};
+void init_textconsole::PutChar(char) {}
+void init_textconsole::PutString(const char*, uint64_t) {}
+
 // ring_log.cpp 依赖 ksetmem_8（kernel OS_utils 提供；宿主给桩）
 extern "C" void ksetmem_8(void* p, uint8_t v, uint64_t n)
 {

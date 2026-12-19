@@ -15,7 +15,7 @@
 // 链接桩（本 TU 提供）：now_ts_us / strcmp_in_kernel / strlen_in_kernel /
 //   register_{mem,intr,x86}_kshell_v2_commands（空实现，不链真实命令文件）。
 // 链接件：../kshell_v2/kshell_v2.o ../log/exec_log_slice.o
-//         ../log/kcirclebufflogMgr_v2.o ../log/vprintkv2.o ../os_error_definitions.o
+//         ../log/kcirclebufflogMgr_v2.o ../log/vprintkv2.o ../utils/lock.o
 // ════════════════════════════════════════════════════════════════
 #include "shell/kshell_v2.h"
 #include "log/exec_log_slice.h"
@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
+#include <cerrno>
 
 // ════════════════════════════════════════════════════════════════
 // 外部符号桩
@@ -61,7 +62,27 @@ extern "C" int strcmp_in_kernel(const char* a, const char* b, uint32_t max_strle
 void register_mem_kshell_v2_commands()  {}
 void register_intr_kshell_v2_commands() {}
 void register_x86_kshell_v2_commands()  {}
+void register_i8042_kshell_v2_commands() {}
+void register_blk_kshell_v2_commands() {}
+void register_bdev_kshell_v2_commands() {}
+void register_pcie_kshell_v2_commands() {}
+void register_nvme_kshell_v2_commands() {}
+void register_e1000e_kshell_v2_commands() {}
+void register_r8169_kshell_v2_commands() {}
+void register_rfs_trimmed_kshell_v2_commands() {}
 void register_rfs_log_kshell_v2_commands() {}
+void register_sched_kshell_v2_commands() {}
+void register_env_kshell_v2_commands() {}
+void register_proc_kshell_v2_commands() {}
+void register_fs_kshell_v2_commands() {}
+
+struct kshell_v2_help_t;
+const kshell_v2_help_t* kshell_v2_help_lookup(const char*) { return nullptr; }
+int vfs_kshell_view_init() { return -1; }
+namespace kshell_cwd { void session_init() {} }
+namespace kshell_env { void kshell_session_env_load() {} }
+namespace uproc { const char* errno_name(int e) { return e == -EIO ? "EIO" : "E?"; } }
+extern "C" void kthread_sleep_hres(uint64_t) {}
 
 // （框架已补 kshell_v2::stats() 定义（src/kshell_v2/kshell_v2.cpp），测试内补桩已删除）
 
@@ -83,31 +104,30 @@ static int g_echo_calls   = 0;
 static int g_danger_calls = 0;
 static int g_boom_calls   = 0;
 
-static KURD_t h_echo(const line_t* line, exec_log_slice& out)
+static int h_echo(const line_t* line, exec_log_slice& out)
 {
     ++g_echo_calls;
     if (line->token_count >= 2)
         out.print(klog::level::INFO, "echo: %s", line->tokens[1].str);
     else
         out.print(klog::level::INFO, "echo:");
-    return KURD_t{};   // result_code::SUCCESS
+    return 0;
 }
 
-static KURD_t h_danger(const line_t* line, exec_log_slice& out)
+static int h_danger(const line_t* line, exec_log_slice& out)
 {
     (void)line;
     ++g_danger_calls;
     out.print(klog::level::NOTICE, "DANGER EXECUTED");
-    return KURD_t{};
+    return 0;
 }
 
-static KURD_t h_boom(const line_t* line, exec_log_slice& out)
+static int h_boom(const line_t* line, exec_log_slice& out)
 {
     (void)line;
     ++g_boom_calls;
     out.print(klog::level::ERROR, "boom failed");
-    return KURD_t{result_code::FAIL, 0, module_code::INFRA, 0x02, 0,
-                  level_code::ERROR, err_domain::CORE_MODULE};
+    return -EIO;
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -226,12 +246,12 @@ int main()
         {"danger", "Dangerous demo command", h_danger, command_risk_level_t::DANGEROUS, true },
         {"boom",   "Always-failing command", h_boom,   command_risk_level_t::SAFE,      false},
     };
-    KURD_t reg = kshell_v2::command_register_table(g_mock_table, 3);
-    check(reg.result == result_code::SUCCESS, "command_register_table 返回 SUCCESS");
+    const int reg = kshell_v2::command_register_table(g_mock_table, 3);
+    check(reg == 0, "command_register_table 返回 0");
 
     // 重复注册应失败（名字唯一）
-    KURD_t dup = kshell_v2::command_register(&g_mock_table[0]);
-    check(dup.result != result_code::SUCCESS, "重复注册同名命令 → 失败");
+    const int dup = kshell_v2::command_register(&g_mock_table[0]);
+    check(dup < 0, "重复注册同名命令 → 失败");
 
     // ── 2) 造 mock 前端 + 脚本 ──
     static mock_front f{};
@@ -279,7 +299,7 @@ int main()
     check(st.denied == 1,             "denied == 1 (danger confirm=false)");
     check(st.slices_committed == 8,   "slices_committed == 8");
     check(st.runs_emitted == 8,       "runs_emitted == 8");
-    check(st.records_persisted == 10, "records_persisted == 10");
+    check(st.records_persisted == 17, "records_persisted == 17 (含每条命令审计行)");
 
     // handler 调用次数：denied 的 danger 不得执行 handler
     check(g_echo_calls   == 1, "echo handler 调用 1 次（AFTER_EXIT 未跑）");
@@ -289,12 +309,14 @@ int main()
     // ── emit 收到的 runs 序列 ──
     check(f.n_runs == 8, "emit 收到 8 个 run");
 
-    // run0: help → 命令清单（header + 4 条命令）
+    // run0: help → 审计行 "[cmd] help" + 命令清单（header + 4 条命令）
     {
         run_cap& r = f.runs[0];
-        check(r.record_count == 5, "run0(help).record_count == 5");
-        check(r.n_records >= 1 && body_has(r.recs[0], "Available commands:"),
-              "run0 首条 = 命令清单头");
+        check(r.record_count == 6, "run0(help).record_count == 6");
+        check(r.n_records >= 2 && body_has(r.recs[0], "[cmd] help"),
+              "run0 首条 = 命令审计行");
+        check(r.n_records >= 2 && body_has(r.recs[1], "已注册命令"),
+              "run0 次条 = 命令清单头");
         bool has_echo = false, has_danger = false;
         for (int i = 0; i < r.n_records && i < 16; ++i)
         {
@@ -303,44 +325,48 @@ int main()
         }
         check(has_echo && has_danger, "run0 清单含 echo / danger");
     }
-    // run1: echo → 记录 level/body/seq
+    // run1: echo → 审计行 + 记录 level/body/seq
     {
         run_cap& r = f.runs[1];
-        check(r.record_count == 1 && r.n_records == 1, "run1(echo).record_count == 1");
-        check(r.recs[0].level == klog::level::INFO,      "run1 level == INFO");
-        check(body_is(r.recs[0], "echo: hello"),         "run1 body == \"echo: hello\"");
-        check(r.recs[0].len == std::strlen("echo: hello"), "run1 len 正确");
+        check(r.record_count == 2 && r.n_records == 2, "run1(echo).record_count == 2");
+        check(body_has(r.recs[0], "[cmd] echo hello"),   "run1 首条 = 命令审计行");
+        check(r.recs[1].level == klog::level::INFO,      "run1 handler level == INFO");
+        check(body_is(r.recs[1], "echo: hello"),         "run1 handler body == \"echo: hello\"");
+        check(r.recs[1].len == std::strlen("echo: hello"), "run1 len 正确");
     }
-    // run2: boom → ERROR
+    // run2: boom → 审计行 + handler ERROR + execute 错误行
     {
         run_cap& r = f.runs[2];
-        check(r.record_count == 1, "run2(boom).record_count == 1");
-        check(r.recs[0].level == klog::level::ERROR, "run2 level == ERROR");
-        check(body_has(r.recs[0], "boom"),           "run2 body 含 boom");
+        check(r.record_count == 3, "run2(boom).record_count == 3");
+        check(r.recs[1].level == klog::level::ERROR, "run2 handler level == ERROR");
+        check(body_has(r.recs[1], "boom failed"),    "run2 handler body 含 boom");
+        check(r.recs[2].level == klog::level::ERROR, "run2 errno 输出 level == ERROR");
+        check(body_has(r.recs[2], "boom: EIO"),      "run2 errno 输出符号名 EIO");
     }
-    // run3: unknown → 空 run
-    check(f.runs[3].record_count == 0, "run3(unknown) 空 run");
-    // run4: danger denied 的提问 run（WARNING）
-    check(f.runs[4].record_count == 1, "run4(danger ask) 1 条");
-    check(f.runs[4].recs[0].level == klog::level::WARNING, "run4 level == WARNING");
-    check(body_has(f.runs[4].recs[0], "DANGEROUS"),        "run4 文案含 DANGEROUS");
+    // run3: unknown → 只有命令审计行（命令未命中）
+    check(f.runs[3].record_count == 1 &&
+          body_has(f.runs[3].recs[0], "[cmd] nope"), "run3(unknown) 仅审计行");
+    // run4: danger denied 的提问 run（审计行 + WARNING）
+    check(f.runs[4].record_count == 2, "run4(danger ask) 2 条");
+    check(f.runs[4].recs[1].level == klog::level::WARNING, "run4 level == WARNING");
+    check(body_has(f.runs[4].recs[1], "DANGEROUS"),        "run4 文案含 DANGEROUS");
     // run5: denied 后主循环 commit 的空 run
     check(f.runs[5].record_count == 0, "run5(denied 后) 空 run");
-    // run6: danger confirmed 的提问 run
-    check(f.runs[6].record_count == 1 &&
-          f.runs[6].recs[0].level == klog::level::WARNING, "run6(danger ask#2) WARNING");
-    check(!body_has(f.runs[6].recs[0], "EXECUTED"), "run6 提问 run 不含执行结果");
+    // run6: danger confirmed 的提问 run（审计行 + WARNING）
+    check(f.runs[6].record_count == 2 &&
+          f.runs[6].recs[1].level == klog::level::WARNING, "run6(danger ask#2) WARNING");
+    check(!body_has(f.runs[6].recs[1], "EXECUTED"), "run6 提问 run 不含执行结果");
     // run7: danger 执行结果
     check(f.runs[7].record_count == 1, "run7(danger exec) 1 条");
     check(body_is(f.runs[7].recs[0], "DANGER EXECUTED"), "run7 body == DANGER EXECUTED");
 
     // ── seq 单调且连续（与持久层同口径）──
     for (int i = 0; i < f.n_runs; ++i) harvest_seqs(f, i);
-    check(f.n_seqs == 10, "共收集 10 条记录 seq");
+    check(f.n_seqs == 17, "共收集 17 条记录 seq");
     bool seq_ok = (f.n_seqs > 0 && f.seqs[0] == 1);
     for (int i = 1; i < f.n_seqs; ++i)
         if (f.seqs[i] != f.seqs[i - 1] + 1) seq_ok = false;
-    check(seq_ok, "记录 seq 连续单调 (1..10)");
+    check(seq_ok, "记录 seq 连续单调 (1..17)");
 
     std::printf("=== done: %d ok, %d fail ===\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

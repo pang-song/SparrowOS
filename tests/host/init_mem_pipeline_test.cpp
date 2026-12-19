@@ -40,6 +40,7 @@
 #include "init/occupied_property_table.h"
 #include "init/init_linker_symbols.h"
 #include "init/util/printk.h"          // 宿主桩必须与真实签名一致
+#include "init/init_v4_adopt.h"
 #include "uutils/json_parsers.h"
 #include "util/OS_utils.h"
 
@@ -62,6 +63,10 @@ void  operator delete(void* p) noexcept            { free(p); }
 void  operator delete(void* p, size_t) noexcept    { free(p); }
 void  operator delete[](void* p) noexcept          { free(p); }
 void  operator delete[](void* p, size_t) noexcept  { free(p); }
+
+// 近期 src/init 引入的全局账本单例（本测试只测内存管线，不需要真实值，给零初值桩）
+init_ledger_t g_init_ledger = {};
+vaddr_t g_phy_window_vbase = 0;
 
 // init_printk → stdout（保持真实签名，走真实格式化入口的声明）
 void init_printk(const char* fmt, ...)

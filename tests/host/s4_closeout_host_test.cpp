@@ -38,6 +38,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -138,8 +139,22 @@ static void check_u64(uint64_t got, uint64_t want, const char* what)
 
 constexpr uint64_t kPage = 4096;
 constexpr uint64_t kMask = kPage - 1;
-static bool success_kurd(KURD_t k) { return !error_kurd(k); }
 
+static ummu_interval_t* create_interval(uint64_t vbase, uint64_t npages,
+                                        pgaccess prot)
+{
+    ummu_interval_t* iv = nullptr;
+    if (ummu_interval_create(vbase, npages, prot, &iv) != 0) return nullptr;
+    return iv;
+}
+
+static chunk* cow_break(content_host_t* h, uint64_t off, int* out_rc)
+{
+    chunk* c = nullptr;
+    const int rc = h->ops->chunk_cow_break(h, off, &c);
+    if (out_rc) *out_rc = rc;
+    return c;
+}
 static pgaccess rw_prot()
 {
     pgaccess p{};
@@ -206,26 +221,25 @@ static private_file_t* make_pf(inode_t* src, uint64_t so, uint64_t fb,
                                uint64_t wb, const char* label,
                                private_file_mode_t mode = PRIVATE_FILE_USER_MAP)
 {
-    KURD_t k{};
-    content_host_t* h =
-        vfs_private_file_create(src, so, fb, wb, mode, k);
-    check(h != nullptr && success_kurd(k), label);
+    content_host_t* h = nullptr;
+    const int rc = vfs_private_file_create(src, so, fb, wb, mode, &h);
+    check(h != nullptr && rc == 0, label);
     return h ? reinterpret_cast<private_file_t*>(h) : nullptr;
 }
 
 static void release_pf(private_file_t* pf, const char* label)
 {
     if (!pf) return;
-    KURD_t k{};
-    KURD_t r = ummu_host_put(&pf->host, k);
-    check(success_kurd(r), label);
+    int k{};
+    int r = ummu_host_put(&pf->host);
+    check(((r) == 0), label);
 }
 
-static chunk* load_ro(private_file_t* pf, uint64_t off, KURD_t* out_k = nullptr)
+static chunk* load_ro(private_file_t* pf, uint64_t off, int* out_rc = nullptr)
 {
-    KURD_t k{};
-    chunk* c = pf->host.ops->chunk_load_or_found_ro(&pf->host, off, &k);
-    if (out_k) *out_k = k;
+    chunk* c = nullptr;
+    const int rc = pf->host.ops->chunk_load_or_found_ro(&pf->host, off, &c);
+    if (out_rc) *out_rc = rc;
     return c;
 }
 
@@ -238,8 +252,8 @@ struct fault_env {
     uint64_t vend = 0;
 };
 
-static KURD_t fault_page(const fault_env& e, uint64_t vaddr, pgaccess prot,
-                         bool write)
+static int fault_page(const fault_env& e, uint64_t vaddr, pgaccess prot,
+                      bool write)
 {
     ummu_faultin_req req{};
     req.as = host_fake_as_ptr();
@@ -257,8 +271,8 @@ static KURD_t fault_page(const fault_env& e, uint64_t vaddr, pgaccess prot,
 static ummu_interval_t* make_iv(process_vm_table* vm, uint64_t va,
                                 uint64_t pages, pgaccess prot)
 {
-    KURD_t k{};
-    ummu_interval_t* iv = ummu_interval_create(va, pages, prot, k);
+    int k{};
+    ummu_interval_t* iv = create_interval(va, pages, prot);
     if (iv) iv->owner_slot = vm;
     return iv;
 }
@@ -266,9 +280,9 @@ static ummu_interval_t* make_iv(process_vm_table* vm, uint64_t va,
 static void destroy_binding_iv(ummu_interval_t* iv)
 {
     if (!iv) return;
-    KURD_t k{};
-    (void)ummu_unbind_all(iv, k);
-    (void)ummu_interval_destroy(iv, k);
+    int k{};
+    (void)ummu_unbind_all(iv);
+    (void)ummu_interval_destroy(iv);
 }
 
 /* ── 1) mprotect 私有可写：先撤 BORROWED，保留 owned，再 protect ── */
@@ -294,27 +308,27 @@ static void test_mprotect_private_write(vfs_view_t* view)
         ummu_interval_t* iv = make_iv(&vm, va, 2, rw_prot());
         check(iv != nullptr, "prot: iv create");
         if (iv) {
-            KURD_t bk{};
-            check(success_kurd(ummu_bind(iv, &pf->host, va, 2 * kPage, 0, bk)),
+            int bk{};
+            check(((ummu_bind(iv, &pf->host, va, 2 * kPage, 0)) == 0),
                   "prot: bind");
             host_fake_as_reset();
             fault_env e{iv, &pf->host, va, 2 * kPage, 0, va + 2 * kPage};
 
             /* 两页读故障 → BORROWED RO PTE */
-            check(success_kurd(fault_page(e, va, ro_prot(), false)),
+            check(((fault_page(e, va, ro_prot(), false)) == 0),
                   "prot: read borrow p0");
-            check(success_kurd(fault_page(e, va + kPage, ro_prot(), false)),
+            check(((fault_page(e, va + kPage, ro_prot(), false)) == 0),
                   "prot: read borrow p1");
             check_u64(host_fake_as_pte_count(), 2, "prot: 2 borrowed PTEs");
             check_u64(src0->borrow_count, 1, "prot: src0 borrow 1");
             check_u64(src1->borrow_count, 1, "prot: src1 borrow 1");
 
             /* p1 写成 owned（模拟已 CoW 页），再把 VMA/PTE 降回只读 */
-            check(success_kurd(fault_page(e, va + kPage, rw_prot(), true)),
+            check(((fault_page(e, va + kPage, rw_prot(), true)) == 0),
                   "prot: cow p1");
-            check(success_kurd(
+            check(((
                       host_fake_as_ptr()->protect_low_half_range(va >> 12, 2,
-                                                                 ro_prot())),
+                                                                 ro_prot())) == 0),
                   "prot: initial RO protect");
             chunk* owned1 = find_chunk(&pf->host, kPage);
             chunk* alias0 = find_chunk(&pf->host, 0);
@@ -329,21 +343,20 @@ static void test_mprotect_private_write(vfs_view_t* view)
 
             /* 模拟 do_mprotect 转可写：snapshot → filtered BORROWED → protect */
             ummu_private_bind_desc desc[4]{};
-            KURD_t sk{};
-            const uint32_t nd = ummu_interval_snapshot_private_bindings(
-                iv, va, va + 2 * kPage, desc, 4, &sk);
-            check(success_kurd(sk) && nd == 1, "prot: snapshot 1 desc");
+            const int nd = ummu_interval_snapshot_private_bindings(
+                iv, va, va + 2 * kPage, desc, 4);
+            check(nd == 1, "prot: snapshot 1 desc");
             check(nd == 1 && desc[0].host == &pf->host &&
                       desc[0].host_off_lo == 0 &&
                       desc[0].host_off_hi == 2 * kPage,
                   "prot: snapshot geometry");
             ummu_unmap_result ur{};
-            KURD_t uk = ummu_host_unmap_range_filtered(
+            int uk = ummu_host_unmap_range_filtered(
                 desc[0].host, desc[0].host_off_lo, desc[0].host_off_hi,
                 UMMU_UNMAP_BORROWED, &ur);
-            check(success_kurd(uk), "prot: filtered unmap borrowed");
-            KURD_t pk{};
-            (void)ummu_host_put(desc[0].host, pk);
+            check(((uk) == 0), "prot: filtered unmap borrowed");
+            int pk{};
+            (void)ummu_host_put(desc[0].host);
             check_u64(ur.pte_cleared, 1, "prot: cleared 1 borrowed PTE");
             check_u64(host_fake_as_pte_count(), 1,
                       "prot: owned PTE preserved, borrowed removed");
@@ -357,9 +370,9 @@ static void test_mprotect_private_write(vfs_view_t* view)
 
             const uint64_t prot0 = g_host_fake_as_protect_calls;
             iv->prot = rw_prot();
-            check(success_kurd(
+            check(((
                       host_fake_as_ptr()->protect_low_half_range(
-                          va >> 12, 2, rw_prot())),
+                          va >> 12, 2, rw_prot())) == 0),
                   "prot: protect owned RW");
             check_u64(g_host_fake_as_protect_calls, prot0 + 1,
                       "prot: protect called once");
@@ -379,7 +392,7 @@ static void test_mprotect_private_write(vfs_view_t* view)
             /* 之后写 p0：alias 记录仍在但 PTE 已撤 → 写 fault 走 CoW，
              * 源保持不变；owned 页已有可写 PTE 不重复计数。 */
             const uint64_t inv0 = g_host_fake_as_invalidate_calls;
-            check(success_kurd(fault_page(e, va, rw_prot(), true)),
+            check(((fault_page(e, va, rw_prot(), true)) == 0),
                   "prot: post-mprotect write fault CoW p0");
             chunk* owned0 = find_chunk(&pf->host, 0);
             check(owned0 && owned0->state() == ummu::chunk_state::resident &&
@@ -400,14 +413,14 @@ static void test_mprotect_private_write(vfs_view_t* view)
 
             /* 并发 CoW 已变 owned 但 PTE/TLB 仍只读：present 写 fault 走
              * owned 快路径重映射可写 PTE + TLB 失效，map_count 不双计。 */
-            check(success_kurd(
+            check(((
                       host_fake_as_ptr()->protect_low_half_range(
-                          (va + kPage) >> 12, 1, ro_prot())),
+                          (va + kPage) >> 12, 1, ro_prot())) == 0),
                   "prot: make owned p1 PTE RO");
             const uint64_t inv_ro = g_host_fake_as_invalidate_calls;
             const uint64_t dis_ro = g_host_fake_as_disable_calls;
             const int fpa_ro = g_host_fpa_frames_outstanding;
-            check(success_kurd(fault_page(e, va + kPage, rw_prot(), true)),
+            check(((fault_page(e, va + kPage, rw_prot(), true)) == 0),
                   "prot: present write fault on RO owned winner");
             check(g_host_fake_as_invalidate_calls > inv_ro,
                   "prot: RO owned remap invalidates TLB");
@@ -458,9 +471,9 @@ static void test_delayed_retire(vfs_view_t* view)
               "ret: alias pinned by in-flight reader");
         check_u64(src0->borrow_count, 1, "ret: borrow 1");
 
-        KURD_t ck{};
-        chunk* owned = pf->host.ops->chunk_cow_break(&pf->host, 0, &ck);
-        check(owned && success_kurd(ck) &&
+        int ck{};
+        chunk* owned = cow_break(&pf->host, 0, &ck);
+        check(owned && ((ck) == 0) &&
                   owned->state() == ummu::chunk_state::resident &&
                   owned->pin_count == 1,
               "ret: CoW replaced alias with owned");
@@ -502,16 +515,16 @@ static void test_delayed_retire(vfs_view_t* view)
             if (pf2 && s0) {
                 chunk* alias = load_ro(pf2, 0);
                 check(alias && alias->pin_count == 1, "ret2: alias pinned");
-                KURD_t ck{};
+                int ck{};
                 chunk* owned =
-                    pf2->host.ops->chunk_cow_break(&pf2->host, 0, &ck);
+                    cow_break(&pf2->host, 0, &ck);
                 check(owned != nullptr, "ret2: cow_break");
                 if (owned) ummu_chunk_put(&pf2->host, owned, 0);
                 check_u64(pf2->orphan_borrowed, 1, "ret2: orphan 1");
                 /* 释放创建引用：host.refcount 0 → release；因 orphan pinned
                  * 不立即 delete pf/source inode。 */
-                KURD_t rk{};
-                check(success_kurd(ummu_host_put(&pf2->host, rk)),
+                int rk{};
+                check(((ummu_host_put(&pf2->host)) == 0),
                       "ret2: host_put release deferred ok");
                 check(pf2->release_pending && !pf2->release_active,
                       "ret2: release pending on pinned orphan");
@@ -558,17 +571,17 @@ static void test_multi_binding_present_cow(vfs_view_t* view)
         ummu_interval_t* iv2 = make_iv(&vm2, va2, 1, rw_prot());
         check(iv1 && iv2, "mb: two intervals");
         if (iv1 && iv2) {
-            KURD_t bk{};
-            check(success_kurd(ummu_bind(iv1, &pf->host, va1, kPage, 0, bk)),
+            int bk{};
+            check(((ummu_bind(iv1, &pf->host, va1, kPage, 0)) == 0),
                   "mb: bind iv1");
-            check(success_kurd(ummu_bind(iv2, &pf->host, va2, kPage, 0, bk)),
+            check(((ummu_bind(iv2, &pf->host, va2, kPage, 0)) == 0),
                   "mb: bind iv2");
             host_fake_as_reset();
             fault_env e1{iv1, &pf->host, va1, kPage, 0, va1 + kPage};
             fault_env e2{iv2, &pf->host, va2, kPage, 0, va2 + kPage};
-            check(success_kurd(fault_page(e1, va1, rw_prot(), false)),
+            check(((fault_page(e1, va1, rw_prot(), false)) == 0),
                   "mb: read borrow via iv1");
-            check(success_kurd(fault_page(e2, va2, rw_prot(), false)),
+            check(((fault_page(e2, va2, rw_prot(), false)) == 0),
                   "mb: read borrow via iv2 same alias");
             chunk* alias = find_chunk(&pf->host, 0);
             check(alias && alias->state() == ummu::chunk_state::borrowed &&
@@ -580,7 +593,7 @@ static void test_multi_binding_present_cow(vfs_view_t* view)
             /* 在 iv1 present 写 fault：map_count>1 → filtered unmap 清全部
              * alias PTE（两个 VA），再 map owned 可写 PTE。 */
             const uint64_t inv0 = g_host_fake_as_invalidate_calls;
-            check(success_kurd(fault_page(e1, va1, rw_prot(), true)),
+            check(((fault_page(e1, va1, rw_prot(), true)) == 0),
                   "mb: present write CoW with multi-PTE alias");
             pgaccess got{};
             check(host_fake_as_get_prot(va1 >> 12, &got) &&
@@ -602,7 +615,7 @@ static void test_multi_binding_present_cow(vfs_view_t* view)
                   "mb: source unchanged");
 
             /* 另一次读 fault 走 owned 复用，map_count 增到 2 且不分配新帧 */
-            check(success_kurd(fault_page(e2, va2, rw_prot(), false)),
+            check(((fault_page(e2, va2, rw_prot(), false)) == 0),
                   "mb: remap iv2 from owned");
             check_u64(owned->map_count, 2, "mb: owned map_count 2");
             ummu_unmap_result ur{};
@@ -639,11 +652,11 @@ static void test_mt_same_borrow(vfs_view_t* view)
         ummu_interval_t* iv = make_iv(&vm, va, 1, rw_prot());
         check(iv != nullptr, "mt: iv");
         if (iv) {
-            KURD_t bk{};
-            (void)ummu_bind(iv, &pf->host, va, kPage, 0, bk);
+            int bk{};
+            (void)ummu_bind(iv, &pf->host, va, kPage, 0);
             fault_env e{iv, &pf->host, va, kPage, 0, va + kPage};
             host_fake_as_reset();
-            check(success_kurd(fault_page(e, va, rw_prot(), false)),
+            check(((fault_page(e, va, rw_prot(), false)) == 0),
                   "mt: initial borrow PTE");
             chunk* alias = find_chunk(&pf->host, 0);
             check(alias && alias->state() == ummu::chunk_state::borrowed,
@@ -651,7 +664,7 @@ static void test_mt_same_borrow(vfs_view_t* view)
             /* 多线程竞争 chunk_cow_break：只允许一个私有帧落树，其余复用胜者 */
             constexpr int kThreads = 4;
             chunk* results[kThreads] = {};
-            KURD_t errs[kThreads]{};
+            int errs[kThreads]{};
             std::atomic<int> ready{0};
             std::thread th[kThreads];
             for (int i = 0; i < kThreads; ++i) {
@@ -659,7 +672,7 @@ static void test_mt_same_borrow(vfs_view_t* view)
                     ready.fetch_add(1, std::memory_order_acq_rel);
                     while (ready.load(std::memory_order_acquire) < kThreads) {}
                     results[i] =
-                        pf->host.ops->chunk_cow_break(&pf->host, 0, &errs[i]);
+                        cow_break(&pf->host, 0, &errs[i]);
                 });
             }
             for (int i = 0; i < kThreads; ++i) th[i].join();
@@ -669,7 +682,7 @@ static void test_mt_same_borrow(vfs_view_t* view)
             bool all_ok = true;
             for (int i = 0; i < kThreads; ++i) {
                 if (!results[i] || results[i] != owned ||
-                    !success_kurd(errs[i])) all_ok = false;
+                    !((errs[i]) == 0)) all_ok = false;
             }
             check(all_ok, "mt: all threads reuse winner owned");
             check(owned && owned->pin_count == (uint32_t)kThreads,
@@ -684,7 +697,7 @@ static void test_mt_same_borrow(vfs_view_t* view)
             }
             check(owned && owned->pin_count == 0, "mt: pins consumed");
             /* 写 fault 映射胜者：PTE 指向 owned 且可写，map_count=1 */
-            check(success_kurd(fault_page(e, va, rw_prot(), true)),
+            check(((fault_page(e, va, rw_prot(), true)) == 0),
                   "mt: write fault maps owned winner");
             pgaccess got{};
             check(host_fake_as_get_prot(va >> 12, &got) &&
@@ -725,9 +738,9 @@ static void test_punch_gate_and_deferred(vfs_view_t* view)
         chunk* a1 = load_ro(pf, kPage);
         check(a0 && a1, "punch: aliases created");
         if (a1) ummu_chunk_put(&pf->host, a1, 0);
-        KURD_t ck{};
-        chunk* owned1 = pf->host.ops->chunk_cow_break(&pf->host, kPage, &ck);
-        check(owned1 && success_kurd(ck), "punch: p1 cow owned");
+        int ck{};
+        chunk* owned1 = cow_break(&pf->host, kPage, &ck);
+        check(owned1 && ((ck) == 0), "punch: p1 cow owned");
         if (owned1) {
             frame_va_mut(owned1->real_address)[0] = 0xC3;
             ummu_chunk_put(&pf->host, owned1, 0);
@@ -745,9 +758,9 @@ static void test_punch_gate_and_deferred(vfs_view_t* view)
         private_file_t* pf2 = make_pf(src, kPage, kPage, kPage,
                                       "punch: create pf2");
         if (pf2) {
-            KURD_t lk{};
+            int lk{};
             chunk* c = load_ro(pf2, 0, &lk);
-            check(c && success_kurd(lk) &&
+            check(c && ((lk) == 0) &&
                       c->state() == ummu::chunk_state::resident,
                   "punch: gate forces private copy fallback");
             check_u64(src1->borrow_count, 0,
@@ -826,17 +839,17 @@ static void test_partial_elf_boundaries(vfs_view_t* view)
         make_pf(src, 0, kPage + 100, 3 * kPage, "elf: create pf",
                 PRIVATE_FILE_ELF_TAIL);
     if (pf) {
-        KURD_t k0{}, k1{}, k2{};
+        int k0{}, k1{}, k2{};
         chunk* c0 = load_ro(pf, 0, &k0);
         chunk* c1 = load_ro(pf, kPage, &k1);
         chunk* c2 = load_ro(pf, 2 * kPage, &k2);
-        check(c0 && success_kurd(k0) &&
+        check(c0 && ((k0) == 0) &&
                   c0->state() == ummu::chunk_state::borrowed,
               "elf: full file page borrowed");
-        check(c1 && success_kurd(k1) &&
+        check(c1 && ((k1) == 0) &&
                   c1->state() == ummu::chunk_state::resident,
               "elf: partial tail page falls back to private copy");
-        check(c2 && success_kurd(k2) &&
+        check(c2 && ((k2) == 0) &&
                   c2->state() == ummu::chunk_state::resident,
               "elf: BSS tail page falls back to private copy");
         if (c0) {
@@ -875,13 +888,13 @@ static void test_partial_elf_boundaries(vfs_view_t* view)
         const uint64_t va = 0xB0000;
         ummu_interval_t* iv = make_iv(&vm, va, 3, rw_prot());
         if (iv) {
-            KURD_t bk{};
-            (void)ummu_bind(iv, &pf->host, va, 3 * kPage, 0, bk);
+            int bk{};
+            (void)ummu_bind(iv, &pf->host, va, 3 * kPage, 0);
             host_fake_as_reset();
-            KURD_t pk = vfs_private_premap_resident(
+            int pk = vfs_private_premap_resident(
                 pf, host_fake_as_ptr(), va, 3 * kPage, va + 3 * kPage,
                 rw_prot());
-            check(success_kurd(pk), "elf: premap ok");
+            check(((pk) == 0), "elf: premap ok");
             pgaccess got{};
             check(host_fake_as_get_prot(va >> 12, &got) &&
                       got.is_writeable == 0,
@@ -917,9 +930,9 @@ static void test_partial_elf_boundaries(vfs_view_t* view)
             private_file_t* pf2 =
                 make_pf(s, 0, 100, kPage, "100: create pf");
             if (pf2) {
-                KURD_t k{};
+                int k{};
                 chunk* c = load_ro(pf2, 0, &k);
-                check(c && success_kurd(k) &&
+                check(c && ((k) == 0) &&
                           c->state() == ummu::chunk_state::resident,
                       "100: partial page private copy (no borrow)");
                 if (c) {
@@ -946,11 +959,8 @@ static void test_partial_elf_boundaries(vfs_view_t* view)
 
 int main()
 {
-    {
-        KURD_t ik{};
-        (void)ummu_init(ik);
-        (void)ummu_tree_registry_init(64, ik);
-    }
+    (void)ummu_init();
+    (void)ummu_tree_registry_init(64);
     vfs_view_t* view = vfs_view_create();
     if (view) {
         vfsmount_t* root = nullptr;

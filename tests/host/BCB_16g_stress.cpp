@@ -160,11 +160,11 @@ static bool do_alloc(Kind kind)
             return false;               // 预算拒绝，调用方改走 free
         }
 
-        KURD_t k;
-        const phyaddr_t addr = (kind == K_BUDDY)
-                                   ? g_bcb->allocate_buddy_way(size, k)
-                                   : g_bcb->allocate_exact_pages(size, k);
-        if (success_all_kurd(k) && addr != 0) {
+        phyaddr_t addr = 0;
+        const int rc = (kind == K_BUDDY)
+                           ? g_bcb->allocate_buddy_way(size, &addr)
+                           : g_bcb->allocate_exact_pages(size, &addr);
+        if (rc == 0 && addr != 0) {
             const uint64_t used = consumed_pages(kind, size);
             mark_pages(addr, used, 1);
             g_live[kind].push_back({addr, size});
@@ -203,17 +203,16 @@ static bool do_free(Kind kind)
     pool[idx] = pool.back();
     pool.pop_back();
 
-    const KURD_t k = (kind == K_BUDDY)
-                         ? g_bcb->free_buddy_way(a.base, a.size)
-                         : g_bcb->free_exact_pages(a.base, a.size);
-    if (!success_all_kurd(k)) {
+    const int rc = (kind == K_BUDDY)
+                       ? g_bcb->free_buddy_way(a.base, a.size)
+                       : g_bcb->free_exact_pages(a.base, a.size);
+    if (rc != 0) {
         g_st.free_fail[kind]++;
         std::fprintf(stderr,
-                     "  [FREE FAIL] kind=%u op=%llu base=0x%llx size=%llu result=%u reason=%u\n",
+                     "  [FREE FAIL] kind=%u op=%llu base=0x%llx size=%llu rc=%d\n",
                      (unsigned)kind, (unsigned long long)g_st.ops,
                      (unsigned long long)a.base,
-                     (unsigned long long)a.size,
-                     (unsigned)k.result, (unsigned)k.reason);
+                     (unsigned long long)a.size, rc);
         return false;
     }
 
@@ -230,10 +229,9 @@ static int checkpoint(const char* tag)
 {
     int bad = 0;
 
-    const KURD_t vk = g_bcb->free_pages_flush();
-    if (!success_all_kurd(vk)) {
-        std::fprintf(stderr, "  [%s] btree_validation FAIL result=%u reason=%u\n",
-                     tag, (unsigned)vk.result, (unsigned)vk.reason);
+    const int vk = g_bcb->free_pages_flush();
+    if (vk != 0) {
+        std::fprintf(stderr, "  [%s] btree_validation FAIL rc=%d\n", tag, vk);
         bad++;
     }
 
@@ -400,10 +398,10 @@ int main(int argc, char** argv)
         while (!pool.empty()) {
             const live_alloc a = pool.back();
             pool.pop_back();
-            const KURD_t r = (k == K_BUDDY)
-                                 ? g_bcb->free_buddy_way(a.base, a.size)
-                                 : g_bcb->free_exact_pages(a.base, a.size);
-            if (!success_all_kurd(r)) {
+            const int r = (k == K_BUDDY)
+                              ? g_bcb->free_buddy_way(a.base, a.size)
+                              : g_bcb->free_exact_pages(a.base, a.size);
+            if (r != 0) {
                 g_st.free_fail[k]++;
                 std::fprintf(stderr,
                              "  [DRAIN FAIL] kind=%d base=0x%llx size=%llu\n",

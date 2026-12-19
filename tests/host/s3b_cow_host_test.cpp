@@ -33,6 +33,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -141,7 +142,21 @@ static void check_u64(uint64_t got, uint64_t want, const char* what)
 constexpr uint64_t kPage = 4096;
 constexpr uint64_t kMask = kPage - 1;
 
-static bool success_kurd(KURD_t k) { return !error_kurd(k); }
+static ummu_interval_t* create_interval(uint64_t vbase, uint64_t npages,
+                                        pgaccess prot)
+{
+    ummu_interval_t* iv = nullptr;
+    if (ummu_interval_create(vbase, npages, prot, &iv) != 0) return nullptr;
+    return iv;
+}
+
+static chunk* cow_break(content_host_t* h, uint64_t off, int* out_rc)
+{
+    chunk* c = nullptr;
+    const int rc = h->ops->chunk_cow_break(h, off, &c);
+    if (out_rc) *out_rc = rc;
+    return c;
+}
 
 static pgaccess rw_prot()
 {
@@ -222,19 +237,19 @@ static long make_tmpfs_file(vfs_view_t* view, const char* path,
 static private_file_t* make_pf(inode_t* src, uint64_t so, uint64_t fb,
                                uint64_t wb, const char* label)
 {
-    KURD_t k{};
-    content_host_t* h = vfs_private_file_create(src, so, fb, wb,
-                                                PRIVATE_FILE_USER_MAP, k);
-    check(h != nullptr && success_kurd(k), label);
+    content_host_t* h = nullptr;
+    const int rc = vfs_private_file_create(src, so, fb, wb,
+                                           PRIVATE_FILE_USER_MAP, &h);
+    check(h != nullptr && rc == 0, label);
     return h ? reinterpret_cast<private_file_t*>(h) : nullptr;
 }
 
 static void release_pf(private_file_t* pf, const char* label)
 {
     if (!pf) return;
-    KURD_t k{};
-    KURD_t r = ummu_host_put(&pf->host, k);
-    check(success_kurd(r), label);
+    int k{};
+    int r = ummu_host_put(&pf->host);
+    check(((r) == 0), label);
 }
 
 static void drop_pin(private_file_t* pf, chunk* c)
@@ -243,11 +258,11 @@ static void drop_pin(private_file_t* pf, chunk* c)
     ummu_chunk_put(&pf->host, c, 0);
 }
 
-static chunk* load_ro(private_file_t* pf, uint64_t off, KURD_t* out_k = nullptr)
+static chunk* load_ro(private_file_t* pf, uint64_t off, int* out_rc = nullptr)
 {
-    KURD_t k{};
-    chunk* c = pf->host.ops->chunk_load_or_found_ro(&pf->host, off, &k);
-    if (out_k) *out_k = k;
+    chunk* c = nullptr;
+    const int rc = pf->host.ops->chunk_load_or_found_ro(&pf->host, off, &c);
+    if (out_rc) *out_rc = rc;
     return c;
 }
 
@@ -282,18 +297,18 @@ static void test_cow_break_basic(vfs_view_t* view)
     private_file_t* pf = make_pf(src, 0, 2 * kPage, 2 * kPage,
                                  "cowA: create pf");
     if (pf) {
-        KURD_t k{};
+        int k{};
         alias = load_ro(pf, 0, &k);
-        check(alias && alias->state() == ummu::chunk_state::borrowed && success_kurd(k),
+        check(alias && alias->state() == ummu::chunk_state::borrowed && ((k) == 0),
               "cowA: borrowed alias created");
         if (alias) drop_pin(pf, alias);
         check_u64(src0 ? src0->borrow_count : 99, 1, "cowA: src borrow_count 1");
 
         const uint64_t src_pa = src0 ? src0->real_address : 0;
         const uint64_t wait_free0 = g_host_fpa_free_calls;
-        KURD_t ck{};
-        chunk* owned = pf->host.ops->chunk_cow_break(&pf->host, 0, &ck);
-        check(owned != nullptr && success_kurd(ck), "cowA: cow_break success");
+        int ck{};
+        chunk* owned = cow_break(&pf->host, 0, &ck);
+        check(owned != nullptr && ((ck) == 0), "cowA: cow_break success");
         if (owned) {
             check(owned->state() == ummu::chunk_state::resident && owned->order() == 0,
                   "cowA: owned RESIDENT order 0");
@@ -330,9 +345,9 @@ static void test_cow_break_basic(vfs_view_t* view)
 
             /* owned fast hit: same chunk, pin=1, no new allocation */
             const int fpa_before_hit = g_host_fpa_frames_outstanding;
-            KURD_t hk{};
-            chunk* hit = pf->host.ops->chunk_cow_break(&pf->host, 0, &hk);
-            check(hit == owned && success_kurd(hk), "cowA: owned hit returns same chunk");
+            int hk{};
+            chunk* hit = cow_break(&pf->host, 0, &hk);
+            check(hit == owned && ((hk) == 0), "cowA: owned hit returns same chunk");
             check(hit && hit->pin_count == 1, "cowA: owned hit pinned once");
             check_u64((uint64_t)g_host_fpa_frames_outstanding,
                       (uint64_t)fpa_before_hit, "cowA: owned hit allocates nothing");
@@ -367,15 +382,15 @@ static void test_write_fault_pte_replace(vfs_view_t* view)
             if (pf && src0) {
                 process_vm_table vm{};
                 vm.address_space = host_fake_as_ptr();
-                KURD_t k{};
+                int k{};
                 pgaccess rwp = rw_prot();
-                ummu_interval_t* iv = ummu_interval_create(0x40000, 1, rwp, k);
+                ummu_interval_t* iv = create_interval(0x40000, 1, rwp);
                 check(iv != nullptr, "cowB: interval create");
                 if (iv) {
                     iv->owner_slot = &vm;
-                    KURD_t bk{};
-                    check(success_kurd(ummu_bind(iv, &pf->host, 0x40000,
-                                                 kPage, 0, bk)),
+                    int bk{};
+                    check(((ummu_bind(iv, &pf->host, 0x40000,
+                                                 kPage, 0)) == 0),
                           "cowB: bind");
                     host_fake_as_reset();
 
@@ -389,8 +404,8 @@ static void test_write_fault_pte_replace(vfs_view_t* view)
                     req.vaddr = 0x40000;
                     req.prot = rwp;
                     req.write_fault = true;
-                    KURD_t fk = ummu_faultin_page(&req, nullptr);
-                    check(success_kurd(fk), "cowB: direct write fault success");
+                    int fk = ummu_faultin_page(&req, nullptr);
+                    check(((fk) == 0), "cowB: direct write fault success");
                     check_u64(host_fake_as_pte_count(), 1, "cowB: 1 writable PTE");
                     pgaccess got{};
                     check(host_fake_as_get_prot(0x40000 >> 12, &got) &&
@@ -421,10 +436,10 @@ static void test_write_fault_pte_replace(vfs_view_t* view)
                     ummu_unmap_result ur{};
                     (void)ummu_interval_unmap_range(host_fake_as_ptr(), iv,
                                                     iv->vbase, iv->vend, &ur);
-                    KURD_t ub{};
-                    (void)ummu_unbind_all(iv, ub);
-                    KURD_t dk{};
-                    (void)ummu_interval_destroy(iv, dk);
+                    int ub{};
+                    (void)ummu_unbind_all(iv);
+                    int dk{};
+                    (void)ummu_interval_destroy(iv);
                 }
             }
             release_pf(pf, "cowB: release pf");
@@ -448,15 +463,15 @@ static void test_write_fault_pte_replace(vfs_view_t* view)
             if (pf && src0) {
                 process_vm_table vm{};
                 vm.address_space = host_fake_as_ptr();
-                KURD_t k{};
+                int k{};
                 pgaccess rwp = rw_prot();
-                ummu_interval_t* iv = ummu_interval_create(0x50000, 1, rwp, k);
+                ummu_interval_t* iv = create_interval(0x50000, 1, rwp);
                 check(iv != nullptr, "cowC: interval create");
                 if (iv) {
                     iv->owner_slot = &vm;
-                    KURD_t bk{};
-                    check(success_kurd(ummu_bind(iv, &pf->host, 0x50000,
-                                                 kPage, 0, bk)),
+                    int bk{};
+                    check(((ummu_bind(iv, &pf->host, 0x50000,
+                                                 kPage, 0)) == 0),
                           "cowC: bind");
                     host_fake_as_reset();
                     ummu_faultin_req req{};
@@ -469,8 +484,8 @@ static void test_write_fault_pte_replace(vfs_view_t* view)
                     req.vaddr = 0x50000;
                     req.prot = rwp;
                     req.write_fault = false;
-                    KURD_t rk = ummu_faultin_page(&req, nullptr);
-                    check(success_kurd(rk), "cowC: read borrow on writable VMA success");
+                    int rk = ummu_faultin_page(&req, nullptr);
+                    check(((rk) == 0), "cowC: read borrow on writable VMA success");
                     check_u64(host_fake_as_pte_count(), 1, "cowC: borrowed PTE mapped");
                     pgaccess got{};
                     check(host_fake_as_get_prot(0x50000 >> 12, &got) &&
@@ -493,8 +508,8 @@ static void test_write_fault_pte_replace(vfs_view_t* view)
                     const uint64_t inv0 = g_host_fake_as_invalidate_calls;
                     const uint64_t en0 = g_host_fake_as_enable_pages;
                     req.write_fault = true;
-                    KURD_t wk = ummu_faultin_page(&req, nullptr);
-                    check(success_kurd(wk), "cowC: present write CoW success");
+                    int wk = ummu_faultin_page(&req, nullptr);
+                    check(((wk) == 0), "cowC: present write CoW success");
                     check_u64(g_host_fake_as_disable_calls, dis0 + 1,
                               "cowC: old PTE disabled once");
                     check_u64(g_host_fake_as_invalidate_calls, inv0 + 1,
@@ -531,8 +546,8 @@ static void test_write_fault_pte_replace(vfs_view_t* view)
                           "cowC: source content unchanged");
                     /* 再次写不再 CoW：不产生新 FPA/不重复 disable */
                     frame_va_mut(owned->real_address)[1] = 0x55;
-                    KURD_t wk2 = ummu_faultin_page(&req, nullptr);
-                    check(success_kurd(wk2), "cowC: second write fault reuses owned");
+                    int wk2 = ummu_faultin_page(&req, nullptr);
+                    check(((wk2) == 0), "cowC: second write fault reuses owned");
                     check_u64(g_host_fake_as_disable_calls, dis0 + 1,
                               "cowC: second write does not disable again");
                     check_u64((uint64_t)g_host_fpa_frames_outstanding,
@@ -545,10 +560,10 @@ static void test_write_fault_pte_replace(vfs_view_t* view)
                     ummu_unmap_result ur{};
                     (void)ummu_interval_unmap_range(host_fake_as_ptr(), iv,
                                                     iv->vbase, iv->vend, &ur);
-                    KURD_t ub{};
-                    (void)ummu_unbind_all(iv, ub);
-                    KURD_t dk{};
-                    (void)ummu_interval_destroy(iv, dk);
+                    int ub{};
+                    (void)ummu_unbind_all(iv);
+                    int dk{};
+                    (void)ummu_interval_destroy(iv);
                 }
             }
             release_pf(pf, "cowC: release pf");
@@ -576,15 +591,15 @@ static void test_boundaries_and_rollback(vfs_view_t* view)
             const int tmpfs0 = g_tmpfs_frames;
             private_file_t* pf = make_pf(src, 0, 100, kPage, "cowP: create pf");
             if (pf) {
-                KURD_t k{};
+                int k{};
                 process_vm_table vm{};
                 vm.address_space = host_fake_as_ptr();
                 pgaccess rwp = rw_prot();
-                ummu_interval_t* iv = ummu_interval_create(0x60000, 1, rwp, k);
+                ummu_interval_t* iv = create_interval(0x60000, 1, rwp);
                 if (iv) {
                     iv->owner_slot = &vm;
-                    KURD_t bk{};
-                    (void)ummu_bind(iv, &pf->host, 0x60000, kPage, 0, bk);
+                    int bk{};
+                    (void)ummu_bind(iv, &pf->host, 0x60000, kPage, 0);
                     host_fake_as_reset();
                     ummu_faultin_req req{};
                     req.as = host_fake_as_ptr();
@@ -596,8 +611,8 @@ static void test_boundaries_and_rollback(vfs_view_t* view)
                     req.vaddr = 0x60000;
                     req.prot = rwp;
                     req.write_fault = true;
-                    KURD_t fk = ummu_faultin_page(&req, nullptr);
-                    check(success_kurd(fk), "cowP: partial write fault success");
+                    int fk = ummu_faultin_page(&req, nullptr);
+                    check(((fk) == 0), "cowP: partial write fault success");
                     chunk* owned = find_chunk_unlocked(&pf->host, 0);
                     check(owned && owned->state() == ummu::chunk_state::resident,
                           "cowP: partial page owned RESIDENT");
@@ -629,10 +644,10 @@ static void test_boundaries_and_rollback(vfs_view_t* view)
                     ummu_unmap_result ur{};
                     (void)ummu_interval_unmap_range(host_fake_as_ptr(), iv,
                                                     iv->vbase, iv->vend, &ur);
-                    KURD_t ub{};
-                    (void)ummu_unbind_all(iv, ub);
-                    KURD_t dk{};
-                    (void)ummu_interval_destroy(iv, dk);
+                    int ub{};
+                    (void)ummu_unbind_all(iv);
+                    int dk{};
+                    (void)ummu_interval_destroy(iv);
                 }
             }
             release_pf(pf, "cowP: release pf");
@@ -660,13 +675,13 @@ static void test_boundaries_and_rollback(vfs_view_t* view)
             if (pf) {
                 process_vm_table vm{};
                 vm.address_space = host_fake_as_ptr();
-                KURD_t k{};
+                int k{};
                 pgaccess rwp = rw_prot();
-                ummu_interval_t* iv = ummu_interval_create(0x68000, 2, rwp, k);
+                ummu_interval_t* iv = create_interval(0x68000, 2, rwp);
                 if (iv) {
                     iv->owner_slot = &vm;
-                    KURD_t bk{};
-                    (void)ummu_bind(iv, &pf->host, 0x68000, 2 * kPage, 0, bk);
+                    int bk{};
+                    (void)ummu_bind(iv, &pf->host, 0x68000, 2 * kPage, 0);
                     host_fake_as_reset();
                     ummu_faultin_req req{};
                     req.as = host_fake_as_ptr();
@@ -678,8 +693,8 @@ static void test_boundaries_and_rollback(vfs_view_t* view)
                     req.vaddr = 0x69000;
                     req.prot = rwp;
                     req.write_fault = true;
-                    KURD_t fk = ummu_faultin_page(&req, nullptr);
-                    check(success_kurd(fk), "cowS: sparse write fault success");
+                    int fk = ummu_faultin_page(&req, nullptr);
+                    check(((fk) == 0), "cowS: sparse write fault success");
                     chunk* owned = find_chunk_unlocked(&pf->host, kPage);
                     check(owned && owned->state() == ummu::chunk_state::resident,
                           "cowS: sparse page seeded private RESIDENT");
@@ -697,10 +712,10 @@ static void test_boundaries_and_rollback(vfs_view_t* view)
                     ummu_unmap_result ur{};
                     (void)ummu_interval_unmap_range(host_fake_as_ptr(), iv,
                                                     iv->vbase, iv->vend, &ur);
-                    KURD_t ub{};
-                    (void)ummu_unbind_all(iv, ub);
-                    KURD_t dk{};
-                    (void)ummu_interval_destroy(iv, dk);
+                    int ub{};
+                    (void)ummu_unbind_all(iv);
+                    int dk{};
+                    (void)ummu_interval_destroy(iv);
                 }
             }
             release_pf(pf, "cowS: release pf");
@@ -721,9 +736,9 @@ static void test_boundaries_and_rollback(vfs_view_t* view)
             private_file_t* pf = make_pf(src, 0, 0, kPage, "cowE: create empty pf");
             if (pf) {
                 const int fpa_before = g_host_fpa_frames_outstanding;
-                KURD_t ek{};
-                chunk* bad = pf->host.ops->chunk_cow_break(&pf->host, 0, &ek);
-                check(bad == nullptr && error_kurd(ek),
+                int ek{};
+                chunk* bad = cow_break(&pf->host, 0, &ek);
+                check(bad == nullptr && ((ek) < 0),
                       "cowE: write beyond EOF rejected");
                 check_u64((uint64_t)g_host_fpa_frames_outstanding,
                           (uint64_t)fpa_before,
@@ -753,9 +768,9 @@ static void test_boundaries_and_rollback(vfs_view_t* view)
                 }
                 const int fpa_before = g_host_fpa_frames_outstanding;
                 const uint64_t free_before = g_host_fpa_free_calls;
-                KURD_t bk{};
-                chunk* bad = pf->host.ops->chunk_cow_break(&pf->host, 0, &bk);
-                check(bad == nullptr && error_kurd(bk),
+                int bk{};
+                chunk* bad = cow_break(&pf->host, 0, &bk);
+                check(bad == nullptr && ((bk) < 0),
                       "cowBad: bad source alias rejected");
                 check_u64((uint64_t)g_host_fpa_frames_outstanding,
                           (uint64_t)fpa_before,
@@ -771,10 +786,10 @@ static void test_boundaries_and_rollback(vfs_view_t* view)
                     spinlock_interrupt_about_guard sg(src->host.lock);
                     src0->set_state(ummu::chunk_state::resident);
                 }
-                KURD_t okk{};
-                chunk* owned = pf->host.ops->chunk_cow_break(&pf->host, 0, &okk);
+                int okk{};
+                chunk* owned = cow_break(&pf->host, 0, &okk);
                 check(owned && owned->state() == ummu::chunk_state::resident &&
-                          success_kurd(okk),
+                          ((okk) == 0),
                       "cowBad: retry succeeds after source restored");
                 if (owned) drop_pin(pf, owned);
                 release_pf(pf, "cowBad: release pf");
@@ -801,16 +816,16 @@ static void test_ensure_page_dispatch(vfs_view_t* view)
     if (pf && src0) {
         process_vm_table vm{};
         vm.address_space = host_fake_as_ptr();
-        KURD_t k{};
+        int k{};
         pgaccess rwp = rw_prot();
-        ummu_interval_t* iv = ummu_interval_create(0x80000, 1, rwp, k);
+        ummu_interval_t* iv = create_interval(0x80000, 1, rwp);
         check(iv != nullptr, "cowUM: interval create");
         if (iv) {
             iv->owner_slot = &vm;
             iv->fault = dummy_fault;
             check(vm.insert_interval(*iv), "cowUM: insert interval");
-            KURD_t bk{};
-            check(success_kurd(ummu_bind(iv, &pf->host, 0x80000, kPage, 0, bk)),
+            int bk{};
+            check(((ummu_bind(iv, &pf->host, 0x80000, kPage, 0)) == 0),
                   "cowUM: bind");
             host_fake_as_reset();
 
@@ -819,8 +834,8 @@ static void test_ensure_page_dispatch(vfs_view_t* view)
             p.as = host_fake_as_ptr();
 
             /* 1) 缺 PTE 写：ensure_page(for_write=true) 直接播种 owned 可写页 */
-            KURD_t ek = ummu_ensure_page(&p, 0x80000, true);
-            check(success_kurd(ek), "cowUM: ensure_page write missing PTE");
+            int ek = ummu_ensure_page(&p, 0x80000, true);
+            check(((ek) == 0), "cowUM: ensure_page write missing PTE");
             check_u64(host_fake_as_pte_count(), 1, "cowUM: PTE created");
             pgaccess got{};
             check(host_fake_as_get_prot(0x80000 >> 12, &got) &&
@@ -842,25 +857,25 @@ static void test_ensure_page_dispatch(vfs_view_t* view)
             (void)ummu_interval_unmap_range(host_fake_as_ptr(), iv,
                                             iv->vbase, iv->vend, &ur);
             check(vm.erase_interval(*iv), "cowUM: erase old interval");
-            KURD_t ub{};
-            (void)ummu_unbind_all(iv, ub);
-            KURD_t dk{};
-            (void)ummu_interval_destroy(iv, dk);
+            int ub{};
+            (void)ummu_unbind_all(iv);
+            int dk{};
+            (void)ummu_interval_destroy(iv);
             release_pf(pf, "cowUM: release pf1");
             pf = make_pf(src, 0, kPage, kPage, "cowUM: create pf2");
             if (pf) {
-                KURD_t k2{};
-                iv = ummu_interval_create(0x81000, 1, rwp, k2);
+                int k2{};
+                iv = create_interval(0x81000, 1, rwp);
                 iv->owner_slot = &vm;
                 iv->fault = dummy_fault;
                 check(vm.insert_interval(*iv), "cowUM: insert interval2");
-                KURD_t bk2{};
-                check(success_kurd(ummu_bind(iv, &pf->host, 0x81000, kPage, 0, bk2)),
+                int bk2{};
+                check(((ummu_bind(iv, &pf->host, 0x81000, kPage, 0)) == 0),
                       "cowUM: bind2");
                 host_fake_as_reset();
                 /* 读方向 ensure -> RO 借用 alias */
-                KURD_t rk = ummu_ensure_page(&p, 0x81000, false);
-                check(success_kurd(rk), "cowUM: ensure read borrow success");
+                int rk = ummu_ensure_page(&p, 0x81000, false);
+                check(((rk) == 0), "cowUM: ensure read borrow success");
                 check(host_fake_as_get_prot(0x81000 >> 12, &got) &&
                           got.is_readable == 1 && got.is_writeable == 0,
                       "cowUM: read ensure maps RO borrowed PTE");
@@ -868,8 +883,8 @@ static void test_ensure_page_dispatch(vfs_view_t* view)
                 check(alias && alias->state() == ummu::chunk_state::borrowed && alias->map_count == 1,
                       "cowUM: borrowed alias mapped");
                 const uint64_t dis0 = g_host_fake_as_disable_calls;
-                KURD_t wk = ummu_ensure_page(&p, 0x81000, true);
-                check(success_kurd(wk), "cowUM: ensure write on borrowed RO success");
+                int wk = ummu_ensure_page(&p, 0x81000, true);
+                check(((wk) == 0), "cowUM: ensure write on borrowed RO success");
                 check_u64(g_host_fake_as_disable_calls, dis0 + 1,
                           "cowUM: old RO PTE replaced");
                 check(host_fake_as_get_prot(0x81000 >> 12, &got) &&
@@ -889,10 +904,10 @@ static void test_ensure_page_dispatch(vfs_view_t* view)
                 (void)ummu_interval_unmap_range(host_fake_as_ptr(), iv,
                                                 iv->vbase, iv->vend, &ur2);
                 check(vm.erase_interval(*iv), "cowUM: erase interval2");
-                KURD_t ub2{};
-                (void)ummu_unbind_all(iv, ub2);
-                KURD_t dk2{};
-                (void)ummu_interval_destroy(iv, dk2);
+                int ub2{};
+                (void)ummu_unbind_all(iv);
+                int dk2{};
+                (void)ummu_interval_destroy(iv);
                 release_pf(pf, "cowUM: release pf2");
             }
         }
@@ -926,21 +941,21 @@ static void test_cow_race(vfs_view_t* view)
 
         std::atomic<int> ready{0};
         chunk* res[2] = { nullptr, nullptr };
-        KURD_t res_k[2]{};
+        int res_k[2]{};
         auto worker = [&](int idx) {
             ready.fetch_add(1, std::memory_order_release);
             while (ready.load(std::memory_order_acquire) < 2) {
                 asm volatile("pause" ::: "memory");
             }
-            res[idx] = pf->host.ops->chunk_cow_break(&pf->host, 0, &res_k[idx]);
+            res[idx] = cow_break(&pf->host, 0, &res_k[idx]);
         };
         std::thread t0(worker, 0);
         std::thread t1(worker, 1);
         t0.join();
         t1.join();
 
-        check(res[0] != nullptr && success_kurd(res_k[0]), "cowR: t0 success");
-        check(res[1] != nullptr && success_kurd(res_k[1]), "cowR: t1 success");
+        check(res[0] != nullptr && ((res_k[0]) == 0), "cowR: t0 success");
+        check(res[1] != nullptr && ((res_k[1]) == 0), "cowR: t1 success");
         check(res[0] != nullptr && res[0] == res[1],
               "cowR: both reuse one owned winner");
         chunk* owned = find_chunk_unlocked(&pf->host, 0);
@@ -970,11 +985,8 @@ static void test_cow_race(vfs_view_t* view)
 
 int main()
 {
-    {
-        KURD_t ik{};
-        (void)ummu_init(ik);
-        (void)ummu_tree_registry_init(64, ik);
-    }
+    (void)ummu_init();
+    (void)ummu_tree_registry_init(64);
 
     vfs_view_t* view = vfs_view_create();
     if (view) {

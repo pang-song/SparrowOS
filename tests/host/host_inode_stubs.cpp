@@ -6,7 +6,7 @@
 //   · main_window_vbase（PHYACC_VA 的基址；桩分配器返回 malloc 指针值当
 //     paddr，main_window_vbase=0 时 PHYACC_VA(pa) == pa）；
 //   · FreePagesAllocator::alloc/free（malloc 背衬，供 chunk_load 路径兜底）；
-//   · error_kurd / read_gs_u64（ummu.cpp 宿主编译需要的两个符号）；
+//   · read_gs_u64（ummu.cpp 宿主编译需要的符号）；
 //   · 假 AddressSpace 叶方法（enable / disable / invalidate_low_half_range）：
 //     用一个内存 map 模拟 PTE 表，按页统计 pte_new / pte_cleared 并记录调用
 //     计数/hook，供 tmpfs/vfs host test 验证 R-05/R-06/R-07 记账与顺序；
@@ -21,7 +21,8 @@
 #include "memory/main_phyaddr_access_window.h"
 #include "memory/AddresSpace.h"
 #include "ummu/ummu.h"
-#include "abi/os_error_definitions.h"
+
+#include <cerrno>
 
 uint64_t main_window_vbase = 0;
 
@@ -29,35 +30,31 @@ uint64_t main_window_vbase = 0;
 int g_host_fpa_frames_outstanding = 0;
 uint64_t g_host_fpa_free_calls = 0;
 
-phyaddr_t FreePagesAllocator::alloc(uint64_t size, buddy_alloc_params params,
-                                    page_state_t interval_type, KURD_t& kurd)
+int FreePagesAllocator::alloc(uint64_t size, buddy_alloc_params params,
+                              page_state_t interval_type, phyaddr_t* out_base)
 {
     (void)params;
     (void)interval_type;
+    if (out_base == nullptr) return -EINVAL;
+    *out_base = 0;
+    if (size == 0) return -EINVAL;
     void* p = nullptr;
-    if (posix_memalign(&p, 4096, static_cast<size_t>(size)) != 0) return 0;
+    if (posix_memalign(&p, 4096, static_cast<size_t>(size)) != 0)
+        return -ENOMEM;
     __atomic_add_fetch(&g_host_fpa_frames_outstanding, 1, __ATOMIC_RELAXED);
-    kurd = KURD_t(result_code::SUCCESS, 0, module_code::MEMORY, 0, 0,
-                  level_code::INFO, err_domain::CORE_MODULE);
-    return static_cast<phyaddr_t>(reinterpret_cast<uintptr_t>(p));
+    *out_base = static_cast<phyaddr_t>(reinterpret_cast<uintptr_t>(p));
+    return 0;
 }
 
-KURD_t FreePagesAllocator::free(phyaddr_t base, uint64_t size, bool exact)
+int FreePagesAllocator::free(phyaddr_t base, uint64_t size, bool exact)
 {
     (void)size;
     (void)exact;
-    if (base != 0) {
-        __atomic_add_fetch(&g_host_fpa_free_calls, 1, __ATOMIC_RELAXED);
-        std::free(reinterpret_cast<void*>(static_cast<uintptr_t>(base)));
-        __atomic_sub_fetch(&g_host_fpa_frames_outstanding, 1, __ATOMIC_RELAXED);
-    }
-    return KURD_t(result_code::SUCCESS, 0, module_code::MEMORY, 0, 0,
-                  level_code::INFO, err_domain::CORE_MODULE);
-}
-
-bool error_kurd(KURD_t kurd)
-{
-    return kurd.result >= result_code::FAIL;
+    if (base == 0) return 0;
+    __atomic_add_fetch(&g_host_fpa_free_calls, 1, __ATOMIC_RELAXED);
+    std::free(reinterpret_cast<void*>(static_cast<uintptr_t>(base)));
+    __atomic_sub_fetch(&g_host_fpa_frames_outstanding, 1, __ATOMIC_RELAXED);
+    return 0;
 }
 
 extern "C" uint64_t read_gs_u64(uint64_t index)
@@ -74,18 +71,14 @@ std::unordered_map<uint64_t, pgaccess> g_fake_prots;  /* vpn -> 当前 PTE 权�
 std::unordered_set<uint64_t> g_fake_pte_dirty;        /* 0.2.2.5 S1：D=1 的 vpn */
 char g_fake_as_sentinel_storage;
 
-KURD_t fake_as_success()
+int fake_as_success()
 {
-    return KURD_t(result_code::SUCCESS, 0, module_code::VMM, 0,
-                  MEMMODULE_LOCATIONS::ADDRESSPACE_EVENTS::EVENT_CODE_ENABLE_VMENTRY,
-                  level_code::INFO, err_domain::CORE_MODULE);
+    return 0;
 }
 
-KURD_t fake_as_fail()
+int fake_as_fail()
 {
-    return KURD_t(result_code::FAIL, 0, module_code::VMM, 0,
-                  MEMMODULE_LOCATIONS::ADDRESSPACE_EVENTS::EVENT_CODE_DISABLE_VMENTRY,
-                  level_code::ERROR, err_domain::CORE_MODULE);
+    return -EIO;
 }
 
 } // namespace
@@ -165,11 +158,11 @@ bool host_fake_as_get_ppn(uint64_t vpn, uint64_t* out)
     return true;
 }
 
-KURD_t AddressSpace::enable_low_half_vm_interval(vm_interval interval,
+int AddressSpace::enable_low_half_vm_interval(vm_interval interval,
                                                  vm_map_stats_t* stats)
 {
     if (stats != nullptr) *stats = vm_map_stats_t{};
-    KURD_t ok = fake_as_success();
+    int ok = fake_as_success();
     if (g_host_fake_as_fail_vpn != UINT64_MAX &&
         interval.vpn <= g_host_fake_as_fail_vpn &&
         g_host_fake_as_fail_vpn < interval.vpn + interval.npages) {
@@ -198,7 +191,7 @@ KURD_t AddressSpace::enable_low_half_vm_interval(vm_interval interval,
     return ok;
 }
 
-KURD_t AddressSpace::disable_low_half_vm_interval(vm_interval interval,
+int AddressSpace::disable_low_half_vm_interval(vm_interval interval,
                                                   vm_unmap_stats_t* stats)
 {
     if (stats != nullptr) *stats = vm_unmap_stats_t{};
@@ -220,7 +213,7 @@ KURD_t AddressSpace::disable_low_half_vm_interval(vm_interval interval,
     return fake_as_success();
 }
 
-KURD_t AddressSpace::protect_low_half_range(uint64_t vpn, uint64_t npages,
+int AddressSpace::protect_low_half_range(uint64_t vpn, uint64_t npages,
                                             pgaccess access)
 {
     ++g_host_fake_as_protect_calls;
@@ -233,7 +226,7 @@ KURD_t AddressSpace::protect_low_half_range(uint64_t vpn, uint64_t npages,
     return fake_as_success();
 }
 
-KURD_t AddressSpace::invalidate_low_half_range(uint64_t vpn, uint64_t npages)
+int AddressSpace::invalidate_low_half_range(uint64_t vpn, uint64_t npages)
 {
     (void)vpn;
     ++g_host_fake_as_invalidate_calls;
@@ -247,9 +240,9 @@ KURD_t AddressSpace::invalidate_low_half_range(uint64_t vpn, uint64_t npages)
  *   · D=1：清 D（erase dirty set）并记录 vpn；cap 满停在下一条脏页；
  *   · 出“AS 锁”后对连续已清 vpn 区间调 invalidate_low_half_range（计入既有
  *     invalidation 计数，验证 TLB 失效被调用）；
- *   · g_host_fake_as_scan_huge_vpn 命中时模拟大页错误（返回 FAIL/CANT_SPLIT），
+ *   · g_host_fake_as_scan_huge_vpn 命中时模拟大页错误（返回 -EOPNOTSUPP），
  *     此前已清 vpn 仍写入 out_vpns/out_count。 */
-KURD_t AddressSpace::scan_clear_pte_dirty(uint64_t vpn, uint64_t npages,
+int AddressSpace::scan_clear_pte_dirty(uint64_t vpn, uint64_t npages,
                                           uint64_t* out_vpns, uint32_t cap,
                                           uint64_t* cursor, uint32_t* out_count)
 {
@@ -297,7 +290,7 @@ KURD_t AddressSpace::scan_clear_pte_dirty(uint64_t vpn, uint64_t npages,
     *cursor = cur;
 
     bool inv_failed = false;
-    KURD_t inv_err{};
+    int inv_err = 0;
     uint32_t i = 0;
     while (i < n) {
         const uint64_t r_start = out_vpns[i];
@@ -305,8 +298,8 @@ KURD_t AddressSpace::scan_clear_pte_dirty(uint64_t vpn, uint64_t npages,
         while (i + r_len < n && out_vpns[i + r_len] == r_start + r_len) {
             ++r_len;
         }
-        KURD_t ik = invalidate_low_half_range(r_start, r_len);
-        if (!inv_failed && error_kurd(ik)) {
+        const int ik = invalidate_low_half_range(r_start, r_len);
+        if (!inv_failed && ik < 0) {
             inv_err = ik;
             inv_failed = true;
         }
