@@ -65,7 +65,7 @@
 | 8 | 1MB 单例留在 kernel.elf 内部；`decisions.md` C1/D5 的“init 产 1MB 资产、kernel 收养”**v1 不采用** | **建议** |
 | 9 | **抛弃 `pgt_window` 概念**：当前 bootloader 恒等映射加载，页表页直接按物理地址访问（`mmu_root` 的坐标就是一个 `pml4_pa`）；未来改映射加载时窗口抽象回到 `mmu_root` 参数。运行期物理窗口降级为**全局变量** `g_phy_window_vbase`（boot 期 = arg1，phase 3b = `phyaddr_window` 高半 VA），不再按 world 配置 | **已定（本轮设计方拍板）** |
 | 10 | 页表页统一记 `page_state_t::kernel_pgtable`（`memory_base.h:15`），不再用 `kernel_pinned`；panic 世界例外记 `kernel_persisit`（panic 永不回收） | **建议** |
-| 11 | 新代码错误约定：`loc_code_t` / `SRC_LOC()`；不在此刻编 KURD 枚举 | **建议（按工程纪律）** |
+| 11 | 新代码错误约定：`loc_code_t` / `SRC_LOC()`；不在此刻引入自造错误码枚举 | **建议（按工程纪律）** |
 | 12 | v1 只支持 PGLV4；PGLV5 的 PML5 层不在本模型内 | **建议** |
 | 13 | `unmap(vaddr_t)` v1 只接受“台账区间起点、整段解除”；部分解除单独立项 | **建议** |
 
@@ -254,7 +254,7 @@ loc_code_t T3_create_panic(phyaddr_t panic_img_pbase, vaddr_t panic_img_vbase,
 ## 四、类骨架
 
 > 以下是**形状建议**，不是最终 API；按 `CONSTITUTION.md`，
-> 新功能先用 `loc_code_t` / `SRC_LOC()`，不在此刻编 KURD。
+> 新功能先用 `loc_code_t` / `SRC_LOC()`，不新建旧错误枚举。
 
 ```cpp
 // 权威定义见 src/include/init/kernel_mmu.h；以下只是形状摘要。
@@ -600,7 +600,7 @@ partition 实例里。它是 panic.elf 的 policy 层。
    kernel 的窗口是另一份全局（kernel 自己的 `main_window_vbase`，P3 高半），
    init 不得改用它。panic 用自己的低半恒等窗。
 9. `is_using` 比较屏蔽 PCID；PCID 残留条目不得靠“不 active”跳过失效。
-10. 新代码错误走 `loc_code_t` / `SRC_LOC()`；不在此刻编 KURD。
+10. 新代码错误走 `loc_code_t` / `SRC_LOC()`；不新建旧错误枚举。
 11. v1 只支持 PGLV4；PGLV5 明确拒绝。
 12. 深拷贝失败必须回滚（页表页 + 台账 + 槽位）。
 13. P1 的 `init_main_window` 必须完整落在 P1 锚点 `[64..255]` 内；

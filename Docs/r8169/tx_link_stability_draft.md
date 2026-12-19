@@ -117,7 +117,7 @@ link && aneg 连续保持 settle_ms（不翻转）→ 稳定
 
 `phy_bringup()` 末尾、`phase_ = phy_ready` 之前调用
 `phy_wait_link_stable(kLinkSettleMs, kLinkStableBudgetMs, ...)`。
-失败 → `SRC_LOC()` → `online` 失败（现有错误路径，不新增 KURD 拓扑）。
+失败 → `SRC_LOC()` → `online` 失败（现有错误路径，不新增自造错误码拓扑）。
 
 ### 4.4 诊断（仍属同一逻辑变更）
 
@@ -147,7 +147,7 @@ link && aneg 连续保持 settle_ms（不翻转）→ 稳定
 
 1. `online` **阻塞到稳定**（不做首帧才等）——v1 剪枝，链路稳定性唯一。
 2. settle 默认 **3000 ms**，**不暴露**（无 kshell 参数、不进 boot.cfg）。
-3. 失败沿用 **`SRC_LOC()`**，不新增 KURD event_code。
+3. 失败沿用 **`SRC_LOC()`**，不新增自造错误码 event_code。
 4. v1 不做运行期链路管理；完全体的 link state machine 留给后续阶段。
 
 ---

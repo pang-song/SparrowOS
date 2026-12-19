@@ -48,9 +48,9 @@ Bare metal（实体机）:  strategy_tree → QR 按分辨率布局
   胜者:
     GlobalKernelStatus=PANIC
     resources_shift()                            ← far retfq 重载 CS/段寄存器（GS 被拍平）
-    填 will（magic/panic_seq/Whistleblower/KURD 或 err_locator）
+    填 will（magic/panic_seq/Whistleblower/错误码或 err_locator）
     // write_will()  ← 当前被注释，未落地（panic.cpp:137）
-    bsp_kout 打印: [KURD]/[ERR_LOCATOR] → message → PANIC ON → dumpregisters
+    bsp_kout 打印: [ERROR]/[ERR_LOCATOR] → message → PANIC ON → dumpregisters
                 → RIP 符号 → else_trace 回溯 → task tid
   cli; hlt                                       ← 停机
 ```

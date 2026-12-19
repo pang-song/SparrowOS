@@ -59,17 +59,16 @@ using task_ready_list_t = Ktemplats::ListIntrusive<task, task_ready_hooks>;
 
 | 项 | 旧（list_doubly<task*>） | 新（ListIntrusive） |
 |---|---|---|
-| 入队失败 | 分配失败 → `INSERT_FAIL` KURD | 仅「重复 link」→ false；映射到 `INSERT_FAIL` |
+| 入队失败 | 分配失败 → 负 errno | 仅「重复 link」→ false（调用方视为编排违约） |
 | 节点分配 | 每次 push/new、每次 pop/delete | 零 |
 | `front()` | `task**` | `task*` |
 | 遍历判空 | `front()==nullptr`（含存了空指针的节点） | `front()==nullptr`（空链） |
 | 拷贝 | 节点独立，无影响 | `prev/next/linked` 随 task memcpy 复制 |
 
-**保持 KURD 形态不变**：`insert_ready_task` 仍返回 KURD，`false` 映射
-`EVENT_CODE_INSERT_READY_TASK / INSERT_FAIL`，调用方零改动。
+**现行返回 `int` 负 errno（`0` 成功）**：旧错误码映射已退役；`false` 视为编排违约。
 
 **提交栈发布路径**：`ready_queue.push_back(*prev)`；`false` 视为编排违约 →
-`panic_with_kurd(make_insert_ready_fail_kurd())`（与旧「节点缺失」同一口径）。
+`panic_v2(...)`（与旧「节点缺失」同一口径）。
 
 ## 5. 拷贝纪律（必须照 `timer_node` 的规矩）
 

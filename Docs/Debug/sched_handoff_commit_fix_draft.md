@@ -194,7 +194,7 @@ PT 环：`sched_commit_and_iret` → `sched_commit_publish` → `insert_ready_ta
 **提交区/栈的存放（设计方口径）**：BSS 只保留 `static sched_commit_area* g_sched_commit`
 指针；本体在首次调度前（`sched_handoff_init`）按 `logical_processor_count` 用
 `__wrapped_pgs_valloc` 堆分配。每核的提交栈不再内联在结构里，而是
-`stack_alloc(&kurd, 1)` 单独给 1 个 4 KiB 可用页——`stack_alloc` 在可用页低端
+`stack_alloc(&rc, 1)` 单独给 1 个 4 KiB 可用页——`stack_alloc` 在可用页低端
 自带一个未映射 guard page，`stack_top = base + 4 KiB`，栈向下踩穿即 `#PF
 (not-present)`，不会再静默改写 `frame`。
 

@@ -158,7 +158,7 @@ pin 侧： 读 state == READY → fs_pin_count++ → 再读 state == READY？
 两侧夹逼保证：要么 pin 先成功、拆除方看得到计数；要么拆除先成功、pin 方第二读
 看到非 READY 并回滚。中间不需要新锁，也不与 `sq_lock` 嵌套。
 
-拒绝时的 KURD：`nvme offline` → `NVMe_events::Offline` + `reason=fs_mounted(1)`；
+拒绝时的返回：`-EBUSY`（旧 `NVMe_events::Offline` / `fs_mounted` 仅作历史语义说明，已退役）；
 `nvme shutdown` → `NVMe_events::Shutdown` + `reason=fs_mounted(7)`。
 **拒绝发生在 CAS 之前**，所以控制器状态与盘面都保持原样（零副作用）。
 
@@ -246,7 +246,7 @@ pin 侧： 读 state == READY → fs_pin_count++ → 再读 state == READY？
 - **不写 SHN**；CLR 足以让设备回到可重新 initial 的状态；
 - 第 8 步 EN=0 与 SHN=0 必须**同一笔**写：若继承来的 SHN=1，单独清 EN 会
   顺带触发一次 controller shutdown（这正是旧 `offline` 的 bug）。
-- 所有 `FreePagesAllocator::free` / `msix_vec_free` / `Kspace_phyaddr_direct_unmap` 的返回值都要汇总进最终 KURD。
+- 所有 `FreePagesAllocator::free` / `msix_vec_free` / `Kspace_phyaddr_direct_unmap` 的返回值都要汇总进最终返回码。
 
 ---
 
@@ -431,7 +431,7 @@ nvme unpin    <idx>
 
 ---
 
-## 10. 已定的 KURD 拓扑与未决项
+## 10. 旧错误码拓扑（已退役）与未决项
 
 ### 10.1 `NVMe_events::Shutdown`（已落地到头文件）
 
@@ -463,7 +463,7 @@ nvme unpin    <idx>
 2. **`node_array`**：已按设计方口径确定 offline 后**不变**（它是暂时的全局索引定位结构）。
 3. **panic.elf 的 MMIO 诊断**：暂不做，等 bug 复现再补。
 4. **`Offline` 事件的 reason 拓扑**：`Offline = 0xff` 目前只有 §3.4 引入的
-   `fs_mounted(1)`；其余失败（非法状态迁移）仍返回 `wrong_kurd()`（无 reason 细分）。
+   `fs_mounted(1)`；其余失败（非法状态迁移）仍返回 `wrong_rc()`（无 reason 细分）。
    若以后 kshell 需要区分 `busy` / `not_ready`，由设计方编排 reason 后再补。
 5. **排空计数器**：`device_inflight / host_inflight / bios_inflight` 尚未加入，
    `offline` / `shutdown` 目前依赖 `delete_io_sq` 的逐槽 500ms 兜底；

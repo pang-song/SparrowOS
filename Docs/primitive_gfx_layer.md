@@ -46,7 +46,7 @@ public:
     };
 
     // 唯一入口
-    static KURD_t Init(GlobalBasicGraphicInfoType* metainf);
+    static int Init(GlobalBasicGraphicInfoType* metainf);
 
     static bool Ready();
     static const Info GetInfo();
@@ -87,7 +87,7 @@ private:
 3. 映射 framebuffer 到内核虚拟地址：
    - 使用 `KspaceMapMgr::pgs_remapp` 且 cache 策略为 **WC**。
 4. 分配后备缓冲区：
-   - `__wrapped_pgs_valloc(kurd, fb_bytes / 4096, KERNEL, alignment_log2)`
+   - `__wrapped_pgs_valloc(rc, fb_bytes / 4096, KERNEL, alignment_log2)`
    - 后备缓冲区是 DRAM，默认 WB。
 5. 记录 `fb_vaddr` 与 `backbuffer`。
 6. Primitive 层进入 `Ready` 状态（`GfxPrim::Ready()` 为 true）。
@@ -95,7 +95,7 @@ private:
 ## 对外接口（草案）
 
 ### 初始化 / 状态
-- `static KURD_t GfxPrim::Init(GlobalBasicGraphicInfoType* metainf);`（唯一入口）
+- `static int GfxPrim::Init(GlobalBasicGraphicInfoType* metainf);`（唯一入口）
 - `static bool GfxPrim::Ready();`
 - `static const GfxPrim::Info GfxPrim::GetInfo();`
 
@@ -136,7 +136,7 @@ typedef struct {
 - `Blit` 使用 `ksystemramcpy` 按行复制。
 
 ## 错误语义
-- `Init` 使用 `KURD_t` 并结合 `COREHARDWARES_LOCATIONS::GOP_PRIMITIVE_DRIVERS_EVENTS::INIT` 的失败原因。
+- `Init` 使用 `int` 并结合 `COREHARDWARES_LOCATIONS::GOP_PRIMITIVE_DRIVERS_EVENTS::INIT` 的失败原因。
 - 像素/几何/Blit 为 `void`，越界或无效状态下静默返回。
 
 ## 集成说明

@@ -233,10 +233,10 @@ BSP 调用 `exceptions_init()` → `template_idt_apply_region(0, 31)`，
 | 函数 | 行为 |
 |------|------|
 | `Init()` | 符号表扫描 + template_idt 填充 + global_idt 写入 |
-| `alloc_vec(token*, pid, &kurd)` | 在指定处理器的 tokens 表中分配空闲向量 |
-| `alloc_vec_by_apicid(token*, apicid, &kurd)` | 同 alloc_vec 但通过 x2APIC ID → g_gs_by_apicid 表 O(1) 查 gs_complex_t |
+| `alloc_vec(token*, pid, &rc)` | 在指定处理器的 tokens 表中分配空闲向量 |
+| `alloc_vec_by_apicid(token*, apicid, &rc)` | 同 alloc_vec 但通过 x2APIC ID → g_gs_by_apicid 表 O(1) 查 gs_complex_t |
 | `free_vec(vec, pid)` | 释放指定处理器上的向量槽 |
-| `get_vec(vec, pid, &kurd)` | 查询指定处理器上向量的 token 指针 |
+| `get_vec(vec, pid, &rc)` | 查询指定处理器上向量的 token 指针 |
 
 **alloc_vec 验证链**:
 1. token->func 非空 → `BAD_FUNC_PTR`
@@ -251,30 +251,30 @@ BSP 调用 `exceptions_init()` → `template_idt_apply_region(0, 31)`，
 提供给其他模块的统一入口，IDT/FRED 切换时只改这里：
 
 ```cpp
-uint8_t out_interrupt_vec_alloc(interrupt_token_t* token, uint32_t pid, KURD_t*);
-uint8_t out_interrupt_vec_alloc_by_apicid(interrupt_token_t*, uint32_t apicid, KURD_t*);
-KURD_t  out_interrupt_vec_free(uint8_t vec, uint32_t pid);
-interrupt_token_t* out_interrupt_vec_get(uint8_t vec, uint32_t pid, KURD_t*);
+uint8_t out_interrupt_vec_alloc(interrupt_token_t* token, uint32_t pid, int*);
+uint8_t out_interrupt_vec_alloc_by_apicid(interrupt_token_t*, uint32_t apicid, int*);
+int  out_interrupt_vec_free(uint8_t vec, uint32_t pid);
+interrupt_token_t* out_interrupt_vec_get(uint8_t vec, uint32_t pid, int*);
 ```
 
 ---
 
-## 7. KURD 纪律
+## 7. 旧错误码纪律（已退役）
 
 ```cpp
 // 类级模板
-static KURD_t idt_mgr_default_kurd()    // module=INTERRUPT, modloc=modloc_idt_mgr, domain=CORE
-static KURD_t idt_mgr_default_success()
-static KURD_t idt_mgr_default_error()
-static KURD_t idt_mgr_default_fatal()
+static int idt_mgr_default_rc()    // module=INTERRUPT, modloc=modloc_idt_mgr, domain=CORE
+static int idt_mgr_default_success()
+static int idt_mgr_default_error()
+static int idt_mgr_default_fatal()
 
 // per 方法模式:
-KURD_t success_k = idt_mgr_default_success();
-KURD_t fail_k    = idt_mgr_default_error();
+int success_k = idt_mgr_default_success();
+int fail_k    = idt_mgr_default_error();
 success_k.event_code = <事件>;
 fail_k.event_code    = <事件>;
-kurd = fail_k;
-kurd.reason = <原因码>;
+rc = fail_k;
+rc.reason = <原因码>;
 ```
 
 ---
@@ -284,27 +284,27 @@ kurd.reason = <原因码>;
 ### LAPIC Timer
 ```cpp
 interrupt_token_t token = { TOKEN_FLAG_NEED_RESCHED, 0, timer_cpp_enter };
-vec = out_interrupt_vec_alloc(&token, fast_get_processor_id(), &kurd);
+vec = out_interrupt_vec_alloc(&token, fast_get_processor_id(), &rc);
 ```
 flags 带 NEED_RESCHED，框架在 EOI 后触发调度。
 
 ### LAPIC Error
 ```cpp
 interrupt_token_t token = { 0, 0, lapic_error_handler::handler };
-vec = out_interrupt_vec_alloc(&token, fast_get_processor_id(), &kurd);
+vec = out_interrupt_vec_alloc(&token, fast_get_processor_id(), &rc);
 ```
 flags=0，仅读 ESR 打印日志，不触发调度。
 
 ### i8042 键盘
 ```cpp
 interrupt_token_t token = { 0, 0, i8042_cpp_enter };
-vec = out_interrupt_vec_alloc(&token, fast_get_processor_id(), &kurd);
+vec = out_interrupt_vec_alloc(&token, fast_get_processor_id(), &rc);
 ```
 
 ### NVMe CQ
 ```cpp
 interrupt_token_t token = { 0, token_private, ADMIN_CQ_handler };
-vec = out_interrupt_vec_alloc(&token, processor_id, &kurd);
+vec = out_interrupt_vec_alloc(&token, processor_id, &rc);
 ```
 token_private 编码 controller + queue 信息。
 
@@ -323,7 +323,7 @@ token_private 编码 controller + queue 信息。
 | 文件 | 内容 |
 |------|------|
 | `Sysdef_exception_entries.asm` | VEC_DELIVERY_ENTRY 宏 + 224 个入口 + swapgs |
-| `x86_vecs_deliver_mgr.h` | 类声明 + KURD 事件代码 + extern "C" 统一接口 |
+| `x86_vecs_deliver_mgr.h` | 类声明 + 旧错误码事件代码 + extern "C" 统一接口 |
 | `x86_vecs_deliver_mgr.cpp` | Init / alloc_vec / free_vec / get_vec / alloc_vec_by_apicid + all_vec_delivery |
 | `fixed_interrupt_resources.cpp` | logical_idt/global_idt/soft_interrupt_functions + template_idt_apply_region |
 | `loacl_processor.h` | TSS / IDTEntry / logical_idt / GS slot 常量 |

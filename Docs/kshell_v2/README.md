@@ -20,9 +20,9 @@
 ```cpp
 static void* main_loop(void* arg);                                  // 会话主循环（ymir 派生）
 static kshell_v2_stats stats();                                     // 只读计数器
-static KURD_t command_register_table(const kshell_v2_cmd_t*, size_t); // 表批量注册
-static KURD_t command_register(const kshell_v2_cmd_t*);             // 动态增（模块时代）
-static KURD_t command_unregister(const char* name);                 // 动态删
+static int command_register_table(const kshell_v2_cmd_t*, size_t); // 表批量注册
+static int command_register(const kshell_v2_cmd_t*);             // 动态增（模块时代）
+static int command_unregister(const char* name);                 // 动态删
 ```
 
 其余一切（命令红黑树 / 会话持久环 / 切片 / 解析缓冲…）全 private。

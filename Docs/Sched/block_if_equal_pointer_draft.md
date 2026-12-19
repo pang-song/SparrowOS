@@ -192,7 +192,7 @@ outb <byte> -> 0x60  # KBD_CCMD_WRITE_OBUF 分支 -> kbd_queue -> ps2_queue -> p
 - `block_if_equal_byqid`（旧句柄版 cppenter，调用号 6）与 `yield.asm` 的
   `block_if_equal_byqid` / `block_queue` 两个桩、`KTHREAD_CALL_BLOCK_QUEUE(_IF_EQUAL)` 宏。
 - `scheduler_types.h`：`BLOCK_QUEUE_SYSTEM_EVENTS` 事件树、`bq_id_t` / `BQ_ID_INVALID`、
-  调用号 5 / 6。**编号不复用**（历史 vmcore / 日志里的 KURD 与调用号要保持可解读）。
+  调用号 5 / 6。**编号不复用**（历史 vmcore / 日志里的旧错误码（已退役）与调用号要保持可解读）。
 - `bq_timeout_sweeper` 线程与 `if_bq_sweeper` 开关（`kthread_ymir.cpp` / `.h`）。
 - i8042 `i8042_scancode_buffer_subscriber_queue`（只 `new` 从未用的死队列）。
 - `bq_flush_pending` 的 `is_timeout` 参数、`blocked_tasks_clamps_t::is_timeout_mov_early`、
@@ -200,7 +200,7 @@ outb <byte> -> 0x60  # KBD_CCMD_WRITE_OBUF 分支 -> kbd_queue -> ps2_queue -> p
 - `block_if_equal` 里对 `min_wakeup_stamp` 的写入（它只服务 sleep_queue）。
 
 **保留 / 有意不动**：
-- `KURD` 里 `TASK_ON_BLOCK_QUEUE` 原因常量：名字带历史包袱，但语义仍是「任务已挂在某条
+- 旧错误树里 `TASK_ON_BLOCK_QUEUE` 原因常量（已退役）：名字带历史包袱，但语义仍是「任务已挂在某条
   阻塞队列上，外部不得直接唤醒」；改名属于错误树拓扑命名，留给设计方拍。
 - `rb_map<K,V>`：句柄系统是它唯一调用者，但它是纯容器库（Ktemplats RBTree 之上的通用
   映射），不属于本次退役范围。只把注释里的 `block_queue` 示例换掉。

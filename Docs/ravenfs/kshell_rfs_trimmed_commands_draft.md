@@ -135,7 +135,7 @@ RavenFS 的额外判据（对**窗口**而言）：
 
 | 钩子 | kernel 实现 |
 |---|---|
-| `platform_dma_alloc` | `FreePagesAllocator::alloc(size 向上取页, BUDDY_ALLOC_DEFAULT_FLAG, page_state_t::kernel_pinned, kurd)` → `PHYACC_VA(pa)`；返回前清零，`pa == INVALID_ALLOC_BASE` 视为失败 |
+| `platform_dma_alloc` | `FreePagesAllocator::alloc(size 向上取页, BUDDY_ALLOC_DEFAULT_FLAG, page_state_t::kernel_pinned, rc)` → `PHYACC_VA(pa)`；返回前清零，`pa == INVALID_ALLOC_BASE` 视为失败 |
 | `platform_dma_free` | `FreePagesAllocator::free(pa, size)`；无效值 no-op |
 | `platform_log` | `klog::vprintkv2` → `printk`（不要直写串口） |
 | `platform_time_now` | `cmos_rtc` 读墙钟 + 亚秒源；贴 `wall_clock_point_t` 契约（秒与纳秒同一次采样） |
@@ -545,13 +545,12 @@ NVMe_Controller::fs_pin_count            // 原子引用计数
 
 ## 10. 错误模型
 
-- 每个 handler 返回 `KURD_t`；但**FS 错误先翻译成文本**打到切片里，人读优先。
-- `RC_ERR_*` 是盘侧/驱动域；**不直接**塞进 KURD reason（两套编码不同域）。
-  v0：命令执行"跑完了"就返回成功 KURD，业务失败体现在切片文本 + 退出语义；
+- 每个 handler 返回 `int`；但**FS 错误先翻译成文本**打到切片里，人读优先。
+- `RC_ERR_*` 是盘侧/驱动域；**不直接**塞进 errno reason（两套编码不同域）。
+  v0：命令执行"跑完了"就返回成功 `0`，业务失败体现在切片文本 + 退出语义；
   CI 以文本断言。
-- 需要 `KURD_t` 失败返回的场景：命令注册失败、参数解析失败（沿用 kshell 现有
-  `kurd_fail(R_INVALID_PARAM)` 风格）。
-- 待拍板：`rfs_trimmed` 的 `module_code`（现表里只有 `VFS=5`，没有独立 FS 码）。
+- 需要 `int` 失败返回的场景：命令注册失败、参数解析失败（kshell handler 统一返回 `0` 成功 / 负标准 errno，参数解析失败按契约返回 `-EINVAL`）。
+- 错误码一律使用标准 `<cerrno>` 的 `E*`；不自造模块错误码表。
 
 ---
 
@@ -653,7 +652,7 @@ NVMe_Controller::fs_pin_count            // 原子引用计数
 | R4 | 1 MiB scratch × 多卷吃内存 | `kMaxMountedVolumes = 4`，`meminfo` 实测（A16） |
 | R5 | `entity.open` 的创建语义被误当"只打开" | 帮助文本 + 确认门；P4 留拆分口 |
 | R6 | 命令层与日志层之后互相污染 | S1 冻结后，日志层走独立 `rfs_log_backend`（v7 §3），**不复用命令层** |
-| R7 | `RC_ERR_*` 与 KURD 两套编码混用 | 命令面文本化；KURD 失败只用于参数/注册错 |
+| R7 | `RC_ERR_*` 与 errno 两套编码混用 | 命令面文本化；失败只用于参数/注册错（返回负 errno） |
 | **R8**（v2） | 同盘多卷的窗口区间算错（LBA 单位不一致） | 窗口/分区/容量统一用 `logical_block_size` 单位；GPT 项本身是 LBA 单位，直接可用 |
 | **R9**（v2） | 窗口 `name_` 悬垂（块层要求指针生命周期覆盖使用者） | 窗口名由**卷槽**持有（`char win_name[32]`），槽在卷卸载后清零前不释放 |
 | **R10**（v2） | 多命令各自维护盘符池，未来误以为全局互斥 | 明确"命令名即作用域"（P10）；不建系统级 registry |

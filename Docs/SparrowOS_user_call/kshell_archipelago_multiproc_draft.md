@@ -247,7 +247,7 @@ struct process {
 设计（`creat_user_process_exec`，替代 `creat_user_process`）：
 
 ```
-[新] creat_user_process_exec(pkg_exec, kurd)
+[新] creat_user_process_exec(pkg_exec, rc)
        ├─ 校验 + elf_image_load（含新增 phdr 元数据）
        ├─ create_process_objects（含 D1 tid stdio、D6 proc_flags、登记树插入）
        ├─ process_map_segments
@@ -294,7 +294,7 @@ struct process {
   - **已收尸 / 未知 tid**：登记树与 task_pool 都查不到 → `TID_NOT_FOUND` 报错
     （不再像容器表那样保留 REAPED 历史记录；`logs <tid>` 仍可按 tid 拼路径读
     残留的 stdio 文件）。
-- **超时**：`WAIT timeout tid=.. after_us=..` + KURD fail；任务原样保留，可再 wait。
+- **超时**：`WAIT timeout tid=.. after_us=..` + 负 errno 失败；任务原样保留，可再 wait。
 - **没人 wait 的僵尸**：不自动收（D3），登记树里仍可查，`procs` 显形。
 
 ### 7.1 `kill` 语义与安全边界（D6）

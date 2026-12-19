@@ -221,7 +221,7 @@ v2.1 统一使用：
 | 接口 | 用途 | 行为 |
 |------|------|------|
 | `Kspace_phyaddr_direct_map(interval)` | 已知 VA 的恒定映射 | 建页表 + 插入区间树 |
-| `Kspace_pinterval_alloc_and_map(interval, &kurd)` | 需分配 VA 的新映射 | 分配 VA + 建页表 + 插入区间树 |
+| `Kspace_pinterval_alloc_and_map(interval, &rc)` | 需分配 VA 的新映射 | 分配 VA + 建页表 + 插入区间树 |
 
 受影响代码路径：
 

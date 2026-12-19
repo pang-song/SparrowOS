@@ -10,7 +10,7 @@
 > - `Docs/r8169/interrupt_test_draft.md`（online/offline 生命周期、画板、收尸纪律）
 > - `Docs/Sched/block_if_equal_pointer_draft.md`（无超时等待原语；5 s 扫描器已退役）
 > - `Docs/LockDiscipline.md`（锁分法/锁序/登记表；本文新增 `txblk.*` 必须同 commit 登记）
-> - `Docs/ModuleErrorTree.md`（KURD）
+> - `Docs/error_handling_errno_refactor_draft.md`（现行错误语言：负 errno）
 > - Linux `drivers/net/ethernet/realtek/r8169_main.c`（机制正本，行号见 §14）
 >
 > 本文只写机制与操作；机器事实（MAC / 物理地址 / IP / 串口日志路径）落

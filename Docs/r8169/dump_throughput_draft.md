@@ -167,5 +167,5 @@ dump stop: FAILED (rc=0xa60bc60cca00344)
   `src/fs/rfs_kshell/rfs_log_backend.cpp` 的提交点（M4: sync→close→sync→reopen）
   去查，不要默认"日志一定在"。
 - **接收端单线程**：`pkt` 自计数、`data` 含重复、镜像大小≠帧数，三个坑都对账错过。
-- **`dump stop` 失败只报一个 KURD 码**，不说明线程卡在哪；等 4.1 有结论后
+- **`dump stop` 失败只报一个 错误码**，不说明线程卡在哪；等 4.1 有结论后
   一起补。

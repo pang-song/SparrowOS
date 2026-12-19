@@ -103,8 +103,9 @@ class 1/2 的调用必须带高位。裸 Linux 编号（`rax=9`）只会被当�
 - 失败：`-errno`，落在 `[-4095, -1]`（Unix 硬契约）。
 - `rax` **不携带 class**；返回后就是纯结果。要重试必须由 shim 重新编码。
 - `errno` 数值逐字照抄 `asm-generic/errno-base.h` + `errno.h`。
-- 全系统**只有 dispatcher 一处**做 `KURD_t → errno` 转换（`kurd_to_errno()`）；
-  handler 自己拼 `-EINVAL` 算违规（本文件 §3 已声明这条边界）。
+- 全系统**只有 dispatcher 一处**做 handler 结果到对外 `rax` 的归一化；
+  handler 直接返回负 errno（`-EINVAL` 等）并遵守 §2.3 契约注释，不得自造数值码
+  （本文件 §3 已声明这条边界）。
 - 不回返的调用（`exit` / `exit_group`）：没有 `rax` 语义，永不回到用户态。
 
 ---

@@ -187,7 +187,7 @@ GPR 全 0，`iret.rip=0xffff8000000539a2`、`cs=0x8`、`rflags=0x10202`、
 329         }
 330         if (enqueue) {
 331             spinlock_interrupt_about_guard gs2(this->sched_lock);
-332             KURD_t k = this->insert_ready_task(prev, false);  // ← 发布：prev 可被偷
+332             int k = this->insert_ready_task(prev, false);  // ← 发布：prev 可被偷
 ...
 334         }
 335     } else if (...) {

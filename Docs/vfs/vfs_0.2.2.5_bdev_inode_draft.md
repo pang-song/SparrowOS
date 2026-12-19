@@ -194,7 +194,7 @@ inode + 伪 bdevfs sb」）；完整设备注册表/发现/命名/生命周期�
   命名由施工时按模块化纪律确定，以下签名为 0.2.2.5 最小口径形状（非 0.2.7 外部 ABI）：
   ```cpp
   struct bdev_entry_t; // 内部：gendisk*、block_device whole window、bdev inode_t*、rdev/minor、链节点
-  KURD_t bdev_register(kblk::gendisk* disk, const char* name,
+  int bdev_register(kblk::gendisk* disk, const char* name,
                        uint32_t* out_rdev);      // 0.2.2.5：NVMe 就绪后静态登记，分配 minor（枚举体系 0.2.7）
   void   bdev_unregister(uint32_t rdev);         // 仅测试收尾/设备拆除前；有引用/脏页需先失败或强刷
   int    bdev_lookup_inode(uint32_t rdev, inode_t** out);  // 带引用返回 bdev inode
@@ -466,7 +466,7 @@ mmap #PF（shared）┘        │
     *   · 写 PTE 与发布 AS TLB epoch 在 AS 写锁内；出锁后对已清 D 的范围执行
     *     invalidate_low_half_range（本地 invlpg + 跨核 shootdown 等 ACK）；
     *   · 不分配页表、不改 present/ppn/权限/占用账目。 */
-   KURD_t scan_clear_pte_dirty(uint64_t vpn, uint64_t npages,
+   int scan_clear_pte_dirty(uint64_t vpn, uint64_t npages,
                                uint64_t* out_vpns, uint32_t cap,
                                uint64_t* cursor, uint32_t* out_count);
    ```
@@ -506,17 +506,17 @@ mmap #PF（shared）┘        │
 ```cpp
 /* 可选：同步回写 off 处的这一块 chunk（必须在无 host.lock、无线程自旋锁、可睡眠
  * 上下文调用；调用方已按协议 pin 住 c 且置好 kWriteback，本回调只做块 I/O 并把
- * 页内容写到背衬；失败返回错误 KURD/负 errno，由调用方按协议恢复 kDirty）。
+ * 页内容写到背衬；失败返回负 errno，由调用方按协议恢复 kDirty）。
  * 不得反向重入 host.lock；不得释放 chunk/物理帧；可从回调里再次取 host.lock
  * 做短状态查询，但不得持锁跨 I/O。 */
-KURD_t (*sync)(content_host_t* h, uint64_t off, chunk* c);
+int (*sync)(content_host_t* h, uint64_t off, chunk* c);
 
 /* 可选：回收 off 处的这一块 chunk（0.2.3 kswapd 调用；0.2.2.5 只提供实现与
  * 直接宿主测试，不启动驱逐循环）。语义：
  *   · 调用方无 host.lock；kWriteback/pin_count>1/BORROWED 等不可回收时应拒绝；
  *   · 干净页：摘树/释放帧；脏页：先按 sync 协议回写，成功后再丢弃；
  *   · 失败不得先丢帧/先破坏数据（R-09 顺序）。 */
-KURD_t (*evict)(content_host_t* h, uint64_t off, chunk* c);
+int (*evict)(content_host_t* h, uint64_t off, chunk* c);
 ```
 
 - `evict` 与 `sync` 都在 `off` 上工作；实现内部用 `off` 调用 kblk 计算 LBA，不从 chunk

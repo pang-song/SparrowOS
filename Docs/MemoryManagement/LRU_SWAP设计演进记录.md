@@ -150,8 +150,8 @@ int  swap_read_slot(swap_device *sd, int slot, void *buf);
 int  swap_write_slot(swap_device *sd, int slot, void *buf);
 
 // swapon / swapoff
-KURD_t swap_device_init(swap_device *sd, struct block_dev *bdev);
-KURD_t swap_device_fini(swap_device *sd);
+int swap_device_init(swap_device *sd, struct block_dev *bdev);
+int swap_device_fini(swap_device *sd);
 ```
 
 ---

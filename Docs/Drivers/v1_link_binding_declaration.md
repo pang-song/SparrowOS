@@ -21,7 +21,7 @@
    驱动不兜底、不自动恢复。
 
 3. **稳定窗口是驱动内部常量，不对外暴露。**
-   不做 kshell 参数、不进 boot.cfg、不新增 KURD event_code。
+   不做 kshell 参数、不进 boot.cfg、不新增自造错误码 event_code。
    settle 只为「物理链路稳定」负责，属于驱动内部实现。
 
 4. **这是剪枝，不是缺失。**

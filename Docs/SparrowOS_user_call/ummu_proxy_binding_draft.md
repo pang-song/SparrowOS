@@ -126,7 +126,7 @@ ref==0        → 释放 anon 物理页 → pages.clear() → pool.free(slot)
 ### 4.1 bind（带子窗口）
 
 ```
-ummu_bind(iv, proxy, vbase, bytes, proxy_off, kurd)
+ummu_bind(iv, proxy, vbase, bytes, proxy_off, rc)
   校验 I2 / I3 / vbase+bytes 不溢出
   分配 proxy_node_t（kpool）
   插入 iv->bindings（按 vbase 升序；调用方持 vm 写锁）
@@ -362,29 +362,29 @@ process_release_resources:
 
 ```cpp
 /* bind 支持子窗口；proxy_off 默认 0 的调用点不变语义 */
-KURD_t ummu_bind(ummu_interval_t* iv, mem_access_proxy_t* proxy,
-                 uint64_t vbase, uint64_t bytes, uint64_t proxy_off, KURD_t& kurd);
+int ummu_bind(ummu_interval_t* iv, mem_access_proxy_t* proxy,
+                 uint64_t vbase, uint64_t bytes, uint64_t proxy_off, int& rc);
 
-KURD_t ummu_unbind_node(proxy_node_t* node, KURD_t& kurd);   // 单节点
-KURD_t ummu_unbind_all(ummu_interval_t* iv, KURD_t& kurd);   // 现有，行为改为只 unbind
+int ummu_unbind_node(proxy_node_t* node, int& rc);   // 单节点
+int ummu_unbind_all(ummu_interval_t* iv, int& rc);   // 现有，行为改为只 unbind
 
 /* 放弃一个非绑定引用（创建 / 快照）；归零释放。
  * 公开的唯一释放入口；ummu_proxy_destroy 退化为内部释放 helper。 */
-KURD_t ummu_proxy_put(mem_access_proxy_t* proxy, KURD_t& kurd);
+int ummu_proxy_put(mem_access_proxy_t* proxy, int& rc);
 
 /* 空洞清扫：按 rmap 并集求补集，释放空洞内 chunk */
 void ummu_proxy_sweep_holes(mem_access_proxy_t* proxy);
 
 /* interval 切分：在 X 处一分为二；返回右半（调用方持 vm 写锁） */
-ummu_interval_t* ummu_interval_split(ummu_interval_t* iv, uint64_t X, KURD_t& kurd);
+ummu_interval_t* ummu_interval_split(ummu_interval_t* iv, uint64_t X, int& rc);
 
 /* 页表属性范围改写 */
-KURD_t AddressSpace::protect_low_half_range(uint64_t vpn, uint64_t npages,
+int AddressSpace::protect_low_half_range(uint64_t vpn, uint64_t npages,
                                             pgaccess access);
 ```
 
-KURD 事件 / reason 编号（新增 `PROXY_REF_UNDERFLOW`、`BIND_WINDOW_OOB`、
-`MPROTECT_*` 等）**待设计方编排**，本文不自造枚举。
+旧错误码事件 / reason 编号方案已退役（原先计划新增 `PROXY_REF_UNDERFLOW`、`BIND_WINDOW_OOB`、
+`MPROTECT_*` 等不再保留）；现行接口返回负标准 errno（契约写在头注释），本文不自造错误码枚举。
 
 ---
 

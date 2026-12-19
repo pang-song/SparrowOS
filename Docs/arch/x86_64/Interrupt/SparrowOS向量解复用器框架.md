@@ -22,7 +22,7 @@ FRED 虽然用 SS.type 分离了软中断(type=4)和硬件中断(type=0/2)，但
 | x64_standard_context | 直接传 frame | **x64_vec_demux_frame** (GPR + vec + IRETQ, 因 trampoline 在 GPR 与 iretq 间插入了 vec) |
 | FRED | 空壳 `fred_user_cpp_enter` | `fred_common_enter` + `fred_exceptions_router` 完整 skeleton |
 | alloc_vec 跳过 | 仅跳过 soft_interrupt_functions | 跳过 soft + IPI 固定槽 (250–254) |
-| KURD event namespace | `idt_mgr_events` | `vec_demux_events` |
+| 旧错误码 event namespace | `idt_mgr_events` | `vec_demux_events` |
 
 ---
 
@@ -269,10 +269,10 @@ FRED MSR 也是 per-CPU (thread-scoped), 各 CPU 填入自己的栈顶地址即�
 
 ```cpp
 // 统一外部接口 (IDT/FRED 共用, 实现在 vec_demux 方法之上)
-uint8_t out_interrupt_vec_alloc(interrupt_token_t*, uint32_t pid, KURD_t*);
-uint8_t out_interrupt_vec_alloc_by_apicid(interrupt_token_t*, uint32_t apicid, KURD_t*);
-KURD_t  out_interrupt_vec_free(uint8_t vec, uint32_t pid);
-interrupt_token_t* out_interrupt_vec_get(uint8_t vec, uint32_t pid, KURD_t*);
+uint8_t out_interrupt_vec_alloc(interrupt_token_t*, uint32_t pid, int*);
+uint8_t out_interrupt_vec_alloc_by_apicid(interrupt_token_t*, uint32_t apicid, int*);
+int  out_interrupt_vec_free(uint8_t vec, uint32_t pid);
+interrupt_token_t* out_interrupt_vec_get(uint8_t vec, uint32_t pid, int*);
 ```
 
 alloc_vec 扫描跳过条件:
@@ -290,7 +290,7 @@ if (slice[vec].func == nullptr)             break;     // 空槽分配
 |------|---------------------------|
 | `fixed_interrupt_vectors.h` | `ivec` → 四命名空间; 移除 `IPI=240`, `LAPIC_ERR=241`; 新增 `USER_ABI_ENTER=227`, `runaway_ipi_vec`, `return_ipi_vec` |
 | `Interrupt.h` | 新增 `ipi_descrioptor_t` 定义 |
-| `x86_vecs_deliver_mgr.h` | 类 `idt_vec_dispatch_mgr` → `vec_demux`; `Init` → `early_init`+`late_init`; KURD `idt_mgr_events` → `vec_demux_events`; 新增 `x64_vec_demux_frame` |
+| `x86_vecs_deliver_mgr.h` | 类 `idt_vec_dispatch_mgr` → `vec_demux`; `Init` → `early_init`+`late_init`; 旧错误码 `idt_mgr_events` → `vec_demux_events`; 新增 `x64_vec_demux_frame` |
 | `x86_vecs_deliver_mgr.cpp` | `all_vec_delivery` → `vec_demux_entry`; 符号表扫描 → 算术寻址; `exceptions_idt_init` 并入 `early_init`; 新增 `vec_demux_hw/soft_dispatch`; 新增 IPI 向量跳过 |
 | `fixed_interrupt_resources.cpp` | 移除 `exceptions_init`/`exceptions_idt_init` |
 | `Sysdef_exception_entries.asm` | 移除 224 `VEC_DELIVERY_ENTRY` + FRED 入口; 新增 trampoline 表 + vec_demux_common |

@@ -92,9 +92,9 @@
 | `DISABLED` | `kshell_log.target_uuid` 缺失 / 空串 / 格式非法，或 blob 校验失败（`blob_status` 可见） | ✅ | ❌ | 键来源、`blob_status`、未探测原因 |
 | `NO_DEVICE` | 开关开，但没有任何块设备携带目标 UUID（含控制器 offline / 无命名空间） | ✅ | ❌ | 目标 UUID、枚举到的设备数 |
 | `REFUSED_SHARED_VOLUME` | 配置层命中：日志 UUID 等于 **init 或 panic 目标卷 UUID**（任一） → 主动拒绝，**不枚举、不探测** | ✅ | ❌ | 三条 UUID、命中的是 `init` / `panic` / `both` |
-| `MOUNT_FAILED` | 设备存在，strict mount 失败（非 RavenFS / SB 校验失败 / 参数不支持 / scratch 分配失败 / blk 报错） | ✅ | ❌ | 设备标识、KURD、失败阶段 |
+| `MOUNT_FAILED` | 设备存在，strict mount 失败（非 RavenFS / SB 校验失败 / 参数不支持 / scratch 分配失败 / blk 报错） | ✅ | ❌ | 设备标识、错误码/errno、失败阶段 |
 | `READY` | 挂载成功，目录可用（`dir_fallback=false`）或退卷根（`dir_fallback=true`） | ✅ | ✅ | 卷 UUID、目录、文件句柄状态 |
-| `IO_ERROR` | 曾在 `READY`，运行期 drain / flush / commit 失败 → 停止落盘 | ✅ | ❌（不再写） | 首个错误的 KURD、停止时的 P/C、已写字节 |
+| `IO_ERROR` | 曾在 `READY`，运行期 drain / flush / commit 失败 → 停止落盘 | ✅ | ❌（不再写） | 首个错误的错误码/errno、停止时的 P/C、已写字节 |
 
 转移规则：
 
@@ -150,10 +150,10 @@ READY ──(`reset` 内部收尾)──> DISABLED     // 唯一出口；命令�
 | `uuid_mismatch` | 探测与 mount 之间 UUID 不一致（TOCTOU，按失败处理） |
 | `unsupported_ctrl` | mount 参数要求的缓存模式 / ctrl 位 kernel 不支持（K3/K4 未定项） |
 | `no_scratch` | 连续 scratch 分配失败（含全部回退档） |
-| `blk_error` | 底层 `kblk` bio 报错（带 KURD） |
+| `blk_error` | 底层 `kblk` bio 报错（带错误码/errno） |
 | `guard_conflict` | §2.3 第 5 条的收口位置（应与 `REFUSED_SHARED_VOLUME` 同源；实际挂载前配置层已拦，走到这里说明 SB 复查才发现） |
 
-要求：**任何**一条都不得回滚成"静默当作没有配置"。状态 + 屏幕一行 + KURD 至少一路可见。
+要求：**任何**一条都不得回滚成"静默当作没有配置"。状态 + 屏幕一行 + 错误码/errno至少一路可见。
 
 ### 2.5 挂载成功之后仍可能退化
 
@@ -543,7 +543,7 @@ commit():
 
 | 命令 | 语义 | 非 `READY` 时 |
 |---|---|---|
-| `log status` | 状态机当前态、UUID、设备、目录、`<salt>` / 文件名、P/C、未落盘字节、文件大小、错误 KURD、`records_before_ready`、租约持有者 | **始终可用**，这是唯一必须永远可用的命令 |
+| `log status` | 状态机当前态、UUID、设备、目录、`<salt>` / 文件名、P/C、未落盘字节、文件大小、错误码、`records_before_ready`、租约持有者 | **始终可用**，这是唯一必须永远可用的命令 |
 | `log mount` | 按配置（或在 `READY`/`IO_ERROR` 前允许一次显式重试）走 §2.2 探测 | 允许，失败就更新状态 |
 | `log flush` | drain + commit（close/reopen，可继续记录） | 只报错，不改变状态 |
 | `kglog [<X:><abs path>]` | 原始环 → 指定路径；无参 → `default_kglog_path`；截断覆写 | 只报错 |
@@ -654,7 +654,7 @@ M3 在 M2 基础上增加两条 `log status` 行；已有的 M2 行不动：
    `volume_hold(letter, kshell_log)`（**取租约**）→ 建/开 `kshell_log_<salt>.txt`
    → `handle_hold(h, kshell_log)`（**钉句柄**）→ 实际 SB UUID 复查（第二道闸）。
 4. 打开后保持句柄；`C = P`（只记录就绪之后）；`default_kglog_path` 指向该卷。
-5. 任一环节失败 → 状态 + 一行屏幕提示 + KURD，继续进命令循环；已取的租约/句柄回滚。
+5. 任一环节失败 → 状态 + 一行屏幕提示 + 错误码/errno，继续进命令循环；已取的租约/句柄回滚。
 
 ### 7.2 运行期
 
@@ -769,7 +769,7 @@ M3 在 M2 基础上增加两条 `log status` 行；已有的 M2 行不动：
 | **NR-06** | 文本渲染流式，不整条/整环入内存。 |
 | **NR-07** | 可测试：宿主 fake device + TCG + kshell CI + 实机一轮。 |
 | **NR-08** | 不复制上游核心；盘面真值只引 `../ravenfs/`。 |
-| **NR-09** | 失败可见：KURD / printk / status / 屏幕至少一路。 |
+| **NR-09** | 失败可见：错误码/errno / printk / status / 屏幕至少一路。 |
 | **NR-10** | 探测成本有界：候选数 × 一次 SB 读，无重试、无退避、无超时等待。 |
 | **NR-11** | S1 用例集进仓库并可无人工干预复跑（kshell CI 命令清单）。 |
 

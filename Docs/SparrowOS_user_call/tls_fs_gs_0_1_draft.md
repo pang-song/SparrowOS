@@ -323,13 +323,13 @@ inline bool is_user_low_addr(uint64_t v) { return (v >> 47) == 0; }
 0.1 先落一个最小原语（与 `write` 共用，见 `console_ring_0_1_draft.md` §4）：
 
 ```
-KURD_t user_mem::write_u64(process* p, uint64_t user_va, uint64_t value);   // 单 8 字节
-KURD_t user_mem::read_span(process* p, uint64_t user_va, void* kdst, uint64_t n);
+int user_mem::write_u64(process* p, uint64_t user_va, uint64_t value);   // 单 8 字节
+int user_mem::read_span(process* p, uint64_t user_va, void* kdst, uint64_t n);
 ```
 
 实现（`src/user/user_mem.cpp`）：检查 `va < USER_VA_ARENA_TOP`，按**本进程 AS 根**
 显式走 4 级页表，要求 4 KiB 叶子 present；写另要求 `US=1 && RW=1`，然后经
-PHYACC 直映射页内偏移写入。失败返回 KURD（`USER_KERNEL_ABI` / `COPY` / `EFAULT`）。
+PHYACC 直映射页内偏移写入。失败返回负 errno（契约声明 `-EFAULT` 等）。
 **2026-12-14 起 `read_span / write_span` 在 PTE 缺失时同步补页**（复用 #PF 取页
 核心，见 `user_mem_faultin_draft.md`）；`read_u64 / write_u64` 仍只认已驻留页，
 供 futex / 退出写等不可分配上下文。不认 2 MiB / 1 GiB 叶子；单次 u64 不跨页。
@@ -460,7 +460,7 @@ host 无 FRED）**未实测**，属待验证代码。
 4. ~~**`gs_base` 是否现在加进 `u_ctx_t`**~~ 已加。
 5. **`ARCH_SET_CPUID`**：已定不支持，返回 `-EINVAL`，不再讨论。
 6. ~~**`user_mem` 第一版边界**：只写**已驻留**的 4 KiB 用户页（不补页、不认大页、
-   单次 u64 不跨页），返回 KURD（`USER_KERNEL_ABI` / `COPY` / `EFAULT`）。
+   单次 u64 不跨页），返回负 errno（契约声明 `-EFAULT` 等）。
    正式 copy_to_user 要不要在这里补缺页，等 `write` 落地时一并拍板。~~
    **已拍板（2026-12-14）**：`read_span` / `write_span` 在 PTE 缺失时**同步补页**
    （复用 #PF 的 `chunk_load_or_found → ummu_chunk_map`），补完重试一次 walk；

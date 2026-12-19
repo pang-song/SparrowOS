@@ -49,7 +49,7 @@ struct TextCursor {
 class textconsole_GoP {
 public:
     // 初始化：进入直接位图渲染模式
-    static KURD_t Init(
+    static int Init(
         const unsigned char* font_bitmap,
         Vec2i cell_size,
         uint32_t font_color,
@@ -57,7 +57,7 @@ public:
     );
 
     // 切换到缓存渲染模式：申请 glyph_cache 并预渲染字符
-    static KURD_t enable_font_render();
+    static int enable_font_render();
 
     static bool Ready();
     static void PutChar(char ch);

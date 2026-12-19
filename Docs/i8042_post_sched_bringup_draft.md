@@ -49,7 +49,7 @@
 - ymir spawn 一个**一次性 bring-up 线程**（`i8042_bringup`）。
 - 该线程完成控制器、事件环、队列、IRQ、初始 LED 后 spawn 常驻 LED worker，
   然后返回退出。
-- ymir 用 `zombie_observe` 轮询该线程，死亡后 `raw_analyze` 判成败、
+- ymir 用 `zombie_observe` 轮询该线程，死亡后按返回码判成败、
   `release_kthread` 收尸，再 spawn kshell 前端。
 - LED worker 是常驻线程，不参与 zombie 轮询；它由 bring-up 线程负责启动。
 
@@ -67,8 +67,7 @@
 6. i8042_present = true                      // 对消费者而言“可用”
 7. 初始 LED 全灭（best-effort，失败只记日志）
 8. spawn LED worker（不 pin；入口 seen=0）
-9. 返回 KURD
-```
+9. 返回负 errno（0 成功） ```
 
 关键点：
 
@@ -125,7 +124,7 @@ apicid = tran_get_x2apic_id(p);
 ### 4.3 分配与注册
 
 - 向量必须分配在**目标 CPU 的 token 表**上：
-  `out_interrupt_vec_alloc_by_apicid(&token, target_apicid, &kurd)`。
+  `out_interrupt_vec_alloc_by_apicid(&token, target_apicid, &rc)`。
   不能再用 `out_interrupt_vec_alloc(..., fast_get_processor_id())`，因为
   bring-up 线程不再 pin 到目标核。
 - RTE 写入 `target_apicid = tran_get_x2apic_id(target_pid)`，不再用
@@ -161,9 +160,9 @@ release/acquire 保证。
 
 ### 6.1 降级，不 fatal
 
-`i8042_bringup` 返回 `KURD_t`；ymir：
+`i8042_bringup` 返回 `int`；ymir：
 
-- `error_kurd(raw_analyze(raw))` → `pr_warn("[i8042] bringup failed; degraded")`；
+- `rc < 0` → `pr_warn("[i8042] bringup failed; degraded")`；
 - 不调用 `init_fatal` / `panic_v2`；
 - 照常 spawn kshell 前端。
 
@@ -186,8 +185,8 @@ halt/panic 行为（旧 boot.cfg 不会因为该键变成解析错误）。`Docs
 以下问题与搬迁同文件、但属于独立 bug，建议单独 commit：
 
 - `vec == 0xff` 现在只写 `//panic` 后继续，必须返回 error；
-- `main_router->irq_regist()` 的 KURD 现在没检查，必须检查；
-- `i8042_init()` 末尾无条件 `return KURD_t()`，必须按实际结果返回。
+- `main_router->irq_regist()` 的返回码现在没检查，必须检查；
+- `i8042_init()` 末尾无条件 `return int()`，必须按实际结果返回。
 
 ### 6.4 实体机缺 i8042：霸屏提示并停机
 

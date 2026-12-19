@@ -34,7 +34,7 @@
 
 补页复用 #PF 的同一套核心：`chunk_load_or_found`（get-or-fill + pin）→
 几何裁剪 → `ummu_chunk_map`（写页表 + map_count 记账 + 解 pin）。该核心从
-`ummu_fault_default`（`[[noreturn]]`）抽成可返回 `KURD_t` 的
+`ummu_fault_default`（`[[noreturn]]`）抽成可返回 `int` 的
 `ummu_faultin_page`，输入为锁内快照值。
 
 ---
@@ -78,7 +78,7 @@
 3. 出锁：写方向且 `prot` 不可写 → 放 host、`-EFAULT`；
 4. **回锁校验**：同一 VA 仍命中同一 binding（`vbase / host / host_off /
    bytes / vend` 全一致），否则放 host、`-EFAULT`；
-5. 出锁：调 `ummu_faultin_page`；放 host；返回 KURD。
+5. 出锁：调 `ummu_faultin_page`；放 host；返回负 errno。
 
 为什么不持 vm 锁补页：`chunk_load_or_found` 可能分配、`ummu_chunk_map` 会取
 `AddressSpace::lock`；把 `process_vm_table.lock` 带进这条链会引入未登记的

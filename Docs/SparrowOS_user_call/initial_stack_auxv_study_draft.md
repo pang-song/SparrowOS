@@ -444,7 +444,7 @@ struct initial_stack_spec {
     uint32_t at_phnum;
 };
 
-KURD_t process_build_initial_stack(process* p,
+int process_build_initial_stack(process* p,
                                    const initial_stack_spec& spec,
                                    uint64_t* stack_top_out);
 ```

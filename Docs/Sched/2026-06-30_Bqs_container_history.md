@@ -103,7 +103,7 @@ flush_tasks:
 
 | 函数 | 锁 | 说明 |
 |---|---|---|
-| `Init()` | — | 单例初始化（空 KURD 占位）|
+| `Init()` | — | 单例初始化（成功返回 `0` 占位）|
 | `bq_alloc()` | bq_lock (写) | new block_queue → map.insert → 返回 bq_id_t |
 | `bq_free(qid)` | bq_lock (写) + qlock | find → qlock.lock → map.remove → delete → qlock.unlock |
 | `get_lock(qid)` | bq_lock (读) | find → 返回 &block_queue.qlock 或 nullptr |

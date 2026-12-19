@@ -185,7 +185,7 @@ TU 本体只依赖一个很薄的移植层，禁止直接 include 内核私有�
 | 6.6 | TCG 冒烟 + `dev_tools/kshell-ci/run-script.sh` | `RESULT=KSHELL` 且 `REASON=MATCH`；CI 绿 |
 | 6.7 | 锁档案、设计文档、WBS 同步 | 文档随代码 |
 | 6.8 | **extent 空闲老化回收（强制）**：extent free-list 带 idle 时间戳，sweeper 摘 idle span → 解映射/归还 FPA；用真实内核 `get_free_bytes` 触发 | M3 前内存压力下页不滞留 |
-| 6.9 | **sweeper 唤醒接线（A 案）**：内核 `block_if_equal_slot` + `notify_pressure()`（OOM/慢路径触发）；宿主 `pthread_cond`；KURD/错误路径与停止/回收句柄 | 内核侧无周期轮询；停止可 join |
+| 6.9 | **sweeper 唤醒接线（A 案）**：内核 `block_if_equal_slot` + `notify_pressure()`（OOM/慢路径触发）；宿主 `pthread_cond`；错误码/错误路径与停止/回收句柄 | 内核侧无周期轮询；停止可 join |
 
 **M2 判据**：TCG 到 `##KSH_READY##`；kshell-ci `status=OK failed=0`；
 `meminfo` 计数可读；旧 `run_kpool_suite` 语义等价用例全绿。

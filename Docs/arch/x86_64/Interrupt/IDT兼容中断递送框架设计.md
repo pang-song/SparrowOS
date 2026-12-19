@@ -75,18 +75,18 @@ struct gs_complex_t {
 
 ```cpp
 class idt_vec_dispatch_mgr {
-    static KURD_t Init();
-    static uint8_t alloc_vec(interrupt_token_t* token, uint32_t pid, KURD_t&);
-    static uint8_t alloc_vec_by_apicid(interrupt_token_t*, uint32_t apicid, KURD_t&);
-    static KURD_t free_vec(uint8_t vec, uint32_t pid);
-    static interrupt_token_t* get_vec(uint8_t vec, uint32_t pid, KURD_t&);
+    static int Init();
+    static uint8_t alloc_vec(interrupt_token_t* token, uint32_t pid, int&);
+    static uint8_t alloc_vec_by_apicid(interrupt_token_t*, uint32_t apicid, int&);
+    static int free_vec(uint8_t vec, uint32_t pid);
+    static interrupt_token_t* get_vec(uint8_t vec, uint32_t pid, int&);
 };
 
 // extern "C" 统一入口，IDT/FRED 切换时只改这里
-uint8_t out_interrupt_vec_alloc(interrupt_token_t*, uint32_t pid, KURD_t*);
-uint8_t out_interrupt_vec_alloc_by_apicid(interrupt_token_t*, uint32_t apicid, KURD_t*);
-KURD_t out_interrupt_vec_free(uint8_t vec, uint32_t pid);
-interrupt_token_t* out_interrupt_vec_get(uint8_t vec, uint32_t pid, KURD_t*);
+uint8_t out_interrupt_vec_alloc(interrupt_token_t*, uint32_t pid, int*);
+uint8_t out_interrupt_vec_alloc_by_apicid(interrupt_token_t*, uint32_t apicid, int*);
+int out_interrupt_vec_free(uint8_t vec, uint32_t pid);
+interrupt_token_t* out_interrupt_vec_get(uint8_t vec, uint32_t pid, int*);
 ```
 
 ## alloc_vec 验证链

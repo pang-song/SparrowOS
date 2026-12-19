@@ -81,7 +81,7 @@ SparrowOS 在 **SMP 多核 + TCG 软件模拟** 下，于 **NVMe 并行初始化
   **风暴 2→0**；总体异常率预-bisect `8/20` → post-bisect `5/120 ≈ 4%`。
   **但** post-bisect 的 panic 率很低且噪声大：小样本（20 跑）不可靠。
 - ⚠️ **负载副作用**：12×`yes` 满载会把"最便宜的时序失败"顶出来——`ld18/ld20` 是
-  **早期 AP 启动 IPI 超时**（`create_first_kthread: AP start failed`，KURD INTERRUPT/FATAL），
+  **早期 AP 启动 IPI 超时**（`create_first_kthread: AP start failed`，旧错误码 INTERRUPT/FATAL），
   **不是**我们要的 NVMe worker 竞态。降载（2~4 个 `yes`）待试。
 
 ---

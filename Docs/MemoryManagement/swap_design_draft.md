@@ -242,7 +242,7 @@ lock
 1) order <= M                                              // 阶合法
 2) (slot & ((1<<order)-1)) == 0                            // 对齐
 3) slot >= usable_lo && slot + (1<<order) <= usable_hi     // 不还到掐头/去尾里
-4) fnd.order_return(order, slot >> order, kurd)            // 传 order 阶块索引；内部三防线：
+4) fnd.order_return(order, slot >> order, rc)            // 传 order 阶块索引；内部三防线：
                                                            // 目标位已 1(双释放)/祖先位 1/子位 1
    error → 原样返回，不吞
 unlock

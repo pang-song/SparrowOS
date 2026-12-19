@@ -3,7 +3,7 @@
 > 状态：**已修复**（修复跨 3 笔：596b754 初修 → 宽限统一 → 失败立即停机；
 > 只改 `APs_bringup.cpp` 与本档案）
 > 发现：2026-11-04 TCG（`-smp 6`，默认拓扑）启动偶发 PANIC
-> 症状：`will: create_first_kthread: AP start failed kurd=0xd0000000300003f`
+> 症状：`will: create_first_kthread: AP start failed rc=0xd0000000300003f`
 > 关联：`Docs/Debug/BUG_ap_cr0_cpuid_shift_count.md`（另一个 AP 引导事故，
 > **CR0 修复已部署**，本条是同一遗言下的**不同**根因）、
 > `Docs/Debug/TCG_TRACE_ARSENAL.md`（取证工具）、
@@ -21,9 +21,9 @@ pid2 发 runaway IPI、100ms 无人消费 → panic。
 
 ---
 
-## 1. KURD 解码（`0xd00000003000003f`）
+## 1. 旧错误描述符解码（`0xd00000003000003f`）
 
-按 `KURD_t` 位域（`src/include/abi/os_error_definitions.h`）手算：
+按旧 64 位错误描述符位域手算（`os_error_definitions.h` 已退役删除）：
 
 | 字段 | 值 | 含义 |
 |---|---|---|
@@ -36,7 +36,7 @@ pid2 发 runaway IPI、100ms 无人消费 → panic。
 | `domain` | `1` | `CORE_MODULE` |
 
 > 该值在 `kinit.cpp:100-108` 由 `fly_ipi_send()` 的返回值填 `reason` 后发动。
-> 注意 `src_loc_decode.py` 不适用：它不是 `SRC_LOC()` 编码，是 KURD 五层（这里只四层非零）。
+> 注意 `src_loc_decode.py` 不适用：它不是 `SRC_LOC()` 编码，是旧错误描述符五层（这里只四层非零）。
 
 ---
 
@@ -57,7 +57,7 @@ A/B 已排除工作区 r8169 WIP（stash 后同样 PANIC）。
 [1065231] [403] [APDBG] ap_init enter apicid=1 pid=1
 [1070608] [404] x86_smp_processors_container::AP_Init_one_by_one Failed maybe code bug
 ...
-[panic]   will: create_first_kthread: AP start failed kurd=0xd00000003000003f
+[panic]   will: create_first_kthread: AP start failed rc=0xd00000003000003f
 ```
 
 `icr=0x100004604` 证明 SIPI 是**定向**的（dest=1、shorthand=0、vector=4）——不是广播，
@@ -89,7 +89,7 @@ AP1 在 1ms deadline 后几十 µs 才写 longmode_enter_checkpoint
       └─ ap_init_one_by_one() 返回 fatal，循环 abort —— 剩余 AP 不再 SIPI
           └─ kinit 只打印 "Failed maybe code bug" 继续跑（半 SMP）
               └─ create_first_kthread: pid1 IPI 成功，pid2 无核消费 → 100ms TIMEOUT
-                  └─ panic_v2(kurd=0xd00000003000003f) → panic.elf 全量转储
+                  └─ panic_v2(rc=0xd00000003000003f) → panic.elf 全量转储
 ```
 
 与 `BUG_ap_cr0_cpuid_shift_count.md` §2 的链条形状相同（二次伤害），
@@ -117,7 +117,7 @@ AP1 在 1ms deadline 后几十 µs 才写 longmode_enter_checkpoint
 > 失败处置（2026-11-04 设计方裁定，本事件后续 commit）：AP 初始化失败**第一时间**
 > 走 kernel.elf 的失败停机手续（`panic_v2`）——不再 `return fatal` + kinit 继续跑
 > （那条路会形成半 SMP，再被 `create_first_kthread` 的 runaway IPI 超时二次伤害）。
-> 因此 `ap_init_one_by_one` 不再返回失败 KURD（正常返回 == 全部 AP 到岗）；
+> 因此 `ap_init_one_by_one` 不再返回失败错误码（正常返回 == 全部 AP 到岗）；
 > `PARTIAL_SUCCESS` 与「realmode 超时跳过此 AP」路径一并移除；前置检查
 > （4K 对齐 / `gAnalyzer` 空）同样立即停机。
 

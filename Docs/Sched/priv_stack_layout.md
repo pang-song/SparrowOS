@@ -74,7 +74,7 @@ block-beta
 ## 地址计算
 
 ```
-priv_stack_base  = stack_alloc(&kurd, priv_stack_pages)
+priv_stack_base  = stack_alloc(&rc, priv_stack_pages)
                  = vaddr + 0x1000                 // kernel path
                  = raw  + 0x1000                  // USER_MODE path
 
@@ -93,7 +93,7 @@ guard page       = [priv_stack_base - 4K, priv_stack_base)
 ```c
 // 分配 2 页可用 + 1 页 guard
 task* t = task::basic_constructor();
-t->priv_stack_base  = stack_alloc(&kurd, 2);   // 返回 priv_stack_base
+t->priv_stack_base  = stack_alloc(&rc, 2);   // 返回 priv_stack_base
 t->priv_stack_pages = 2;
 
 // 设置初始 RSP

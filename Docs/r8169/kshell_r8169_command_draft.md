@@ -72,7 +72,7 @@ r8169 poll_test <BDF>
 
 ### 2.2 返回值与输出
 
-- handler 一律返回 `KURD_t{}`（与其他诊断命令一致）；**结论在输出里**，
+- handler 一律返回 `0`（失败返回负 errno）（与其他诊断命令一致）；**结论在输出里**，
   不靠错误码表达测试失败。
 - 前缀统一 `[r8169]`；最后一行必须是机器可读的汇总，供 CI / 人肉对账：
 
@@ -282,7 +282,7 @@ loc_code_t probe(volatile uint8_t* ecam, result* out);
 放置位置：`src/arch/x86_64/core_hardwares/PCIe/pcie_type0_bars.cpp`，
 不依赖 `global_container`，只依赖 `abi/src_loc.h` 与传入的 ECAM 指针；
 kernel 与 init 都可编译同一份。错误模型用 `loc_code_t + SRC_LOC()`
-（三端通用），不用 KURD。
+（三端通用），不自造错误码。
 
 **第一跳的使用方式**：kernel 的 `r8169_kernel_locate` 用
 `pcie_cfg::lookup` 拿 ECAM 指针 → `pcie_type0::probe` 填结果 → 选第一个
@@ -528,6 +528,6 @@ init 的 `enumerate_bars` 等 helper 真机验证后再单独一笔替换。
 5. **芯片范围**：已定，**只接受 xid=0x541**（LpVice 上的 RTL8168h/8111h），
    不做家族泛化；换芯片先改判据。
 6. **错误模型**：已定，驱动核心与共享 PCIe helper 一律 `loc_code_t + SRC_LOC()`
-   （三端通用）；KURD 只用于 kernel.elf 核心通用模块与 kshell 命令边界。
+   （三端通用）；kernel.elf 核心通用模块与 kshell 命令边界按负 errno / `SRC_LOC()` 两档语言返回。
 
 **没有悬而未决项。** 下一步按 §10.2 的 1~4 落代码。

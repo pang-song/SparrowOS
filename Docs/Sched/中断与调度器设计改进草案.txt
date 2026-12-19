@@ -46,7 +46,7 @@
   免除 caller 维护 processor_id 的负担。
 
   签名:
-    uint8_t alloc_vec_by_apicid(interrupt_token_t* token, uint32_t apicid, KURD_t& kurd);
+    uint8_t alloc_vec_by_apicid(interrupt_token_t* token, uint32_t apicid, int& rc);
     extern "C" uint8_t out_interrupt_vec_alloc_by_apicid(...);
 
 1.4 gs_complex_t::tokens[256]
@@ -63,8 +63,8 @@
 
 2.2 kthread_common_save 自取 task*
 
-  签名从 KURD_t save(task*, frame, bool) 简化为 task* save(frame, bool)。
-  内部读取 GS 槽位，失败/异常直接 panic，不再返回 KURD_t。
+  签名从 int save(task*, frame, bool) 简化为 task* save(frame, bool)。
+  内部读取 GS 槽位，失败/异常直接 panic，不再返回 int。
   简化所有 7 个 callers，消除 goto fatals 路径。
 
 2.3 noreturn 注解

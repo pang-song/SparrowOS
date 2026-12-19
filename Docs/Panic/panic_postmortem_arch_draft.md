@@ -356,7 +356,7 @@ panic_v2+0x52e
 ### 8.3 PT（17/22 环可解）
 
 - 只有 **cpu3** 的流里出现 `broadcast_invalidate_tlb`；
-- 最后 30 条：`cmp now,deadline` → 未跳（真超时）→ `kurd_get_raw` → `panic_v2`；
+- 最后 30 条：`cmp now,deadline` → 未跳（真超时）→ 读取错误码原始值 → `panic_v2`；
 - 可见窗口内 355 次 `get_microsecond_stamp` / 351 次 `cacheline_wait`（RPC 轮询）；
 - 同一窗口，**cpu12/13/20 执行了 `ipi_start_sched → init_printk → PutChar → MoveUp`**；
 - panic 瞬间 6 个核在 `RawFB_t::MoveUp / ksystemramcpy`（整屏滚动）。

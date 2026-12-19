@@ -90,10 +90,10 @@ TCG 启动（`./VMtest-nosudo.sh Debug --headless --timeout 840 --log <file> --s
 1. `enable_VMentry` / `disable_VMentry` 的 1GB/2MB 分支：4K 条目按 PT（2MB）
    边界切块后再调 setter/clear（与既有 4kb 分支同法；可提辅助 lambda 统一）。
 2. `_4lv_pte_4KB_entries_set` / `_4lv_pte_4KB_entries_clear`：加上
-   `pte_index + count > 512` 硬校验，违约返回 fail KURD —— 越界必须响亮失败，
+   `pte_index + count > 512` 硬校验，违约返回 fail 旧错误码 —— 越界必须响亮失败，
    永远不允许静默写飞。
 3. **分解器（util.cpp）的 fallthrough 语义不要动。**
-4. KURD 纪律：复用既有 reason 码，**不得新增/编排模块错误树枚举**。
+4. 旧错误码纪律（已退役）：复用既有 reason 码，**不得新增/编排模块错误树枚举**。
 
 ## 5. 工作树现场核对（接手 session 的复核结果）
 

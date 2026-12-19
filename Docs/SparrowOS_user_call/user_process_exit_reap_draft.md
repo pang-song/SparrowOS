@@ -84,7 +84,7 @@ exit_cppenter(frame):
 新函数：
 
 ```cpp
-ckurd release_user_process(uint64_t tid);
+int release_user_process(uint64_t tid);
 ```
 
 语义与现有 `release_kthread(tid)`（`kthread_interfaces.cpp:714`）同形，但多释放用户资源。
@@ -217,7 +217,7 @@ uexec(path, sleep_us):
 | 非 zombie 被收尸 | `TASK_NOT_ZOMBIE` |
 | double reap | 第二次 `TASK_NOT_ZOMBIE` / `BAD_STATE` / `NOT_FOUND` |
 | 调度器在 zombie 后返回 | 现有 `kthread_exit_cppenter` 已 panic |
-| AS/页释放失败 | 记 KURD 日志；资源泄漏要显式报告，不静默 |
+| AS/页释放失败 | 记错误码/errno 日志；资源泄漏要显式报告，不静默 |
 
 ---
 

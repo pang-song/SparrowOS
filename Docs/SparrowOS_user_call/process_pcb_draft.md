@@ -146,7 +146,7 @@ process->vm->address_space == process->as
 
 镜像走 **FPA exact + `PHYACC_VA`**：
 
-- 分配：`FreePagesAllocator::alloc(size, BUDDY_ALLOC_EXACT, page_state_t::user_file, kurd)`
+- 分配：`FreePagesAllocator::alloc(size, BUDDY_ALLOC_EXACT, page_state_t::user_file, rc)`
   返回的 `phyaddr_t` 直接存 `image_pbase`；
 - 访问：`(void*)PHYACC_VA(image_pbase)`，无需额外 kernel VA 映射；
 - 文件 proxy 的物理页号直接由 `(image_pbase >> 12) + i` 推出，**不经过**
@@ -199,7 +199,7 @@ uexec:
   p->as        = new AddressSpace{}; as->second_stage_init()
   p->vm        = new process_vm_table{}; p->vm->address_space = p->as
   p->image_pbase = FreePagesAllocator::alloc(file_size, BUDDY_ALLOC_EXACT,
-                                             page_state_t::user_file, kurd)
+                                             page_state_t::user_file, rc)
   p->image_size  = file_size;  p->image_pages = ceil(file_size / 4K)
   p->stack_vbase = p->vm->alloc_available_space(16K, 4K)
   p->stack_pages = 4

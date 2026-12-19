@@ -44,7 +44,7 @@ typedef uint64_t bq_id_t;
 constexpr bq_id_t  BQ_ID_INVALID = ~0u;
 
 bq_id_t  bq_alloc(block_queue* q);          // 注册预分配的 BQ，返回句柄
-ckurd    bq_free(bq_id_t qid);              // 注销句柄，返回 KURD raw
+int    bq_free(bq_id_t qid);              // 注销句柄，0 成功 / 负 errno
 
 block_queue* get_lock(bq_id_t id);          // 通过 qid 查找 BQ 指针，没找到返回 NULL
 
@@ -78,8 +78,8 @@ public:
     block_queue() : state(ready), qlock{}, queue_event{}, inner_queue{} {}
 
     // 生命周期控制
-    KURD_t enable_queue(task::event_type_t type); // ready+empty → running
-    KURD_t disable_queue();                        // empty → ready
+    int enable_queue(task::event_type_t type); // ready+empty → running；0 成功 / 负 errno
+    int disable_queue();                        // empty → ready；0 成功 / 负 errno
     bool   is_queue_ready();                       // ready && empty
 
     // 弹出操作（在 qlock 临界区内调用）

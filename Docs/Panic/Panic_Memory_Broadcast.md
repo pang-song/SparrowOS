@@ -90,7 +90,7 @@ void pt_trace_init() {
     // 完全通过 FPA 动态分配，不保留固定地址
     for_each_cpu(cpu) {
         phyaddr_t buf = FreePagesAllocator::alloc(64 * 1024 * 1024,
-            buddy_alloc_params{0}, PAGE_STATE_PT_TRACE, kurd);
+            buddy_alloc_params{0}, PAGE_STATE_PT_TRACE, rc);
         // pages_arr 中该区间每页 state=PAGE_STATE_PT_TRACE
 
         setup_topa_ring(buf, 64MB);

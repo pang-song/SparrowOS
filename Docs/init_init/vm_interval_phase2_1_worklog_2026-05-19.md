@@ -63,9 +63,9 @@
 
 | 旧接口 | 新接口 | 变化 |
 |--------|--------|------|
-| `phyaddr_direct_map(vm_interval*, KURD_t*)` → `vaddr_t` | `Kspace_phyaddr_direct_map(vm_interval)` → `KURD_t` | 固定 VA 模式，值传，返回 KURD |
-| — | `Kspace_pinterval_alloc_and_map(vm_interval, KURD_t*)` → `vaddr_t` | vpn=0 动态分配，返回 VA |
-| `phyaddr_direct_unmap(vm_interval*, uint64_t)` → `KURD_t` | `Kspace_phyaddr_direct_unmap(vm_interval)` → `KURD_t` | 值传，无 size 参数 |
+| `phyaddr_direct_map(vm_interval*, int*)` → `vaddr_t` | `Kspace_phyaddr_direct_map(vm_interval)` → `int` | 固定 VA 模式，值传，返回 `int` 负 errno |
+| — | `Kspace_pinterval_alloc_and_map(vm_interval, int*)` → `vaddr_t` | vpn=0 动态分配，返回 VA |
+| `phyaddr_direct_unmap(vm_interval*, uint64_t)` → `int` | `Kspace_phyaddr_direct_unmap(vm_interval)` → `int` | 值传，无 size 参数 |
 
 **关键决策**：
 - `Kspace_phyaddr_direct_map` 强制 `interval.is_kernel_address()`，vpn 必须非零

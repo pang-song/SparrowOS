@@ -127,7 +127,7 @@ order0 节点（1bit）不参与上述约束的后代检查，本身即为最细
 ### find_candidate — DFS 只读搜索
 
 ```cpp
-uint64_t find_candidate(uint8_t& base_order, KURD_t& kurd);
+uint64_t find_candidate(uint8_t& base_order, int& rc);
 ```
 
 DFS 从根出发，找到第一个 ≥ `base_order` 的 `NODE_FREE` 节点。**只读不写**。
@@ -138,12 +138,12 @@ DFS 从根出发，找到第一个 ≥ `base_order` 的 `NODE_FREE` 节点。**�
    - `NONEXIST/OCCUPIED` → 剪枝
    - `FREE` → 命中，返回
    - `NONLEAF` → 下左，失败再下右
-3. 返回：`kurd` 带成功/失败，返回值是该块的 offset，`base_order` 输出实际找到的 order。
+3. 返回：`rc` 带成功/失败，返回值是该块的 offset，`base_order` 输出实际找到的 order。
 
 ### split — 分裂
 
 ```cpp
-KURD_t split(uint8_t order, uint64_t offset, uint8_t target_order);
+int split(uint8_t order, uint64_t offset, uint8_t target_order);
 ```
 
 将一个 `NODE_FREE` 节点分裂到 `target_order`。**右路保留空闲**（供调用方缓存），左路递归减小 order。
@@ -160,7 +160,7 @@ while (order > target_order):
 ### order_occupy_try — 占用
 
 ```cpp
-KURD_t order_occupy_try(uint8_t order, uint64_t offset);
+int order_occupy_try(uint8_t order, uint64_t offset);
 ```
 
 将 `NODE_FREE` 节点标记为 `NODE_OCCUPIED`（或叶子 1→0）。**可重入安全**（二次调用失败）。
@@ -170,7 +170,7 @@ KURD_t order_occupy_try(uint8_t order, uint64_t offset);
 ### order_return — 归还 + 合并
 
 ```cpp
-uint8_t order_return(uint8_t order, uint64_t offset, KURD_t& kurd);
+uint8_t order_return(uint8_t order, uint64_t offset, int& rc);
 ```
 
 归还一个已占用的块，标记为空闲，然后向上合并（Coalescing）。返回折叠后的最终 order。
@@ -198,7 +198,7 @@ O(1) 位图读，检查 (order, offset) 处节点是否为 `NODE_FREE`。供上�
 ### btree_validation — 全树一致性校验
 
 ```cpp
-KURD_t btree_validation();
+int btree_validation();
 ```
 
 从根遍历完整校验二叉树 + `free_count` 一致性。
@@ -276,7 +276,7 @@ free(order=1, offset=0):
 
 ---
 
-## KURD 错误树
+## 旧错误树（已退役）
 
 ```
 module_code = INFRA (7)

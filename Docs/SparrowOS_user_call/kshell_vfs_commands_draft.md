@@ -4,9 +4,9 @@
 > 未过编译 / 未过测试 / 未冷却；设计方一句话即可覆盖。
 >
 > 实施状态（2026-12-18）：**跳 A / 跳 B 代码已落地**（会话 cwd + `pwd/cd` + `run`
-> 路径归一化/cwd 继承；`ls/mkdir/rmdir/touch/rm/cat` + 帮助）。K6 KURD 拓扑已由
-> 独立会话编排落地（`src/include/vfs/vfsmodule_err_definitions.h`，
-> `Docs/ModuleErrorTree.md` VFS 章节）。尚未进入 `_spec.md` 冻结流程。
+> 路径归一化/cwd 继承；`ls/mkdir/rmdir/touch/rm/cat` + 帮助）。K6 命令错误出口已由
+> 独立会话落地（现行口径：kshell handler 返回 `int`，`0` 成功 / 负 errno；
+> 旧错误树拓扑已于 2026-12-19 退役删除）。尚未进入 `_spec.md` 冻结流程。
 >
 > 2026-12-18 追加（设计方需求，覆盖原「不做 `ls` 选项矩阵」口径）：`ls` 支持短选项
 > `-a`（含隐藏项/`.`/`..`）、`-l`（权限/uid/gid/大小/mtime/软链接目标）、`-h`
@@ -20,7 +20,7 @@
 > - `src/include/vfs/cwd.h`、`src/include/vfs/open.h`、`src/include/vfs/namespace.h`、`src/include/vfs/readdir.h`
 > - `src/include/shell/kshell_env.h`（会话环境表的先例）、`src/user/kshell_proc_commands.cpp`（run/wait/procs/logs）
 > - `src/include/user/process_create.h`（`user_process_creating_package`）
-> - `Docs/ModuleErrorTree.md`（KURD 拓扑由设计方编排）
+> - `Docs/error_handling_errno_refactor_draft.md`（现行错误语言：成熟接口负 errno）
 
 ---
 
@@ -74,7 +74,7 @@
 
 ## 3. 设计决策（2026-12-18 设计方已拍板）
 
-> 拍板结果：K1–K5、K7 全部采纳本稿选择；K6 不在本稿编排，由**独立会话**编排 KURD 拓扑。
+> 拍板结果：K1–K5、K7 全部采纳本稿选择；K6 不在本稿编排，由**独立会话**编排命令错误出口（现行口径已统一为负 errno，旧错误树已退役）。
 
 | # | 决策 | 本稿选择（已拍板） | 备选与理由 |
 |---|---|---|---|
@@ -83,7 +83,7 @@
 | K3 ✅ | 子进程继承 cwd 的接口 | `user_process_creating_package` 追加 `const path_t* cwd = nullptr`（借用；`nullptr` = view 根，保持旧行为） | 接口签名变更经设计方准予：加这个字段 |
 | K4 ✅ | `run` 的路径归一化 | kshell 先把输入路径（相对 cwd）经 VFS walk 解析，再用 `vfs_path_to_string` 得**规范化绝对路径**；`pkg.path`、`argv[0]`、`AT_EXECFN`、PCB `p->path`、`procs` 展示统一用该绝对路径 | 设计方确认：可读性极为重要，采取绝对路径方案（否决原样传相对串） |
 | K5 ✅ | `touch` 语义 | `open(O_WRONLY|O_CREAT, 0644)` + close；**不改已有文件 mtime**，帮助文本写明 | 备选：新增 `vfs_utimens`；本轮不扩 VFS；同意 |
-| K6 ✅ | 命令 KURD 出口 | 参数/用法错误与运行期失败均打印 `cmd: ...`，返回失败 `KURD_t`；独立会话已编排 VFS 命令层拓扑（`vfsmodule_err_definitions.h`：location=`LOCATION_CODE_KSHELL_VFS_CMD`，event=8 命令，公共参数/errno 映射原因 + cd/rmdir 事件私有原因），详见 `Docs/ModuleErrorTree.md` VFS 章节 | 成功返回 `KURD_t{}`（同 `tmpfs_test` 惯例，不计入失败）；失败编码用 VFS module / FILE_SYSTEM 域 |
+| K6 ✅ | 命令错误出口 | 参数/用法错误与运行期失败均打印 `cmd: ...`，返回 `int`（`0` 成功 / 负标准 errno，契约写在头注释）；旧错误树拓扑与 `vfsmodule_err_definitions.h` 已退役删除 | 成功返回 `0`；失败返回契约声明的负 errno（边界翻译后返回，不野 errno 穿透） |
 | K7 ✅ | 删除/改名类命令的风险等级 | `mkdir/touch/rm/rmdir` = `WARNING`；`pwd/cd/ls/cat` = `SAFE`；均 `need_confirm=false` | 写性命令 WARN、只读命令 SAFE；**不做 `rm -rf` 式通配/递归**，不弹确认（否决 `DANGEROUS + confirm`） |
 
 ---
@@ -237,7 +237,7 @@ const path_t* cwd = nullptr;
 - 相对路径 base 一律传 `kshell_cwd::borrow()`；为 `nullptr` 时传 `nullptr`（view 根行为）或按命令要求拒绝——本稿规定：需解析相对路径的命令在无会话 cwd 时直接报错（避免无意回退到 `/`）。
 - 打开文件后**每个出口**都必须 `vfs_file_put`；路径解析结果 `path_t` 必须 `path_put`。
 - 错误输出统一形如 `<cmd>: <path>: <errno_name>`（无路径参数的用 `<cmd>: <errno_name>` 或 usage），走 `klog::level::ERROR`；成功输出走 `INFO`。
-- 用法错误打印 `usage: ...` 并返回失败 KURD（K6）。
+- 用法错误打印 `usage: ...` 并返回失败错误码（K6）。
 - 所有命令均不解析选项（除 `run` 已有 `--mt_cpu_mask`）；任何以 `-` 开头的多余 token 当普通路径/参数，按语法错误或路径不存在处理。
 - 所有命令在 kshell 会话线程执行，可直接调用 VFS 语义层（该层内部取 `s_vfs_lock`/`i_rwsem` 等既有锁）；命令层不新增长持有锁，不睡眠在自旋锁内。
 
@@ -361,8 +361,8 @@ Tab 补全与命令树由 `command_register_table` 自动覆盖，无需改补�
 | 路径含空格/引号不可达 | tokenizer 无 quoting，本轮明确限制；将来单独给 tokenizer 加 quoting 时再统一放开 |
 | `touch` 不更新 mtime | K5 已定；需要时另立项补 `vfs_utimens`（涉及 VFS 接口与 ABI 考量） |
 | 共享 view 误删影响运行中进程 | 帮助醒目提示；无 `rm -r`/glob；`rmdir` 拒绝会话 cwd；必要时后续给 `rm/rmdir` 升 `DANGEROUS + confirm` |
-| KURD 拓扑细分已落地 | K6 已由独立会话编排（`vfs/vfsmodule_err_definitions.h` + `Docs/ModuleErrorTree.md` VFS 章节）；失败输出文本不变 |
+| 错误出口细分已统一 | K6 旧错误树拓扑已退役删除；现行 kshell 失败返回负 errno，失败输出文本不变 |
 
 ---
 
-*本文件为 draft：K1–K5、K7 已由设计方拍板（2026-12-18）；K6 KURD 拓扑由独立会话编排并已落档（见 `Docs/ModuleErrorTree.md` VFS 章节）。跳 A/B 代码已落地；如设计方后续调整某项，理由写入对应 commit message。*
+*本文件为 draft：K1–K5、K7 已由设计方拍板（2026-12-18）；K6 命令错误出口已随负 errno 重构统一（旧错误树拓扑已退役删除）。跳 A/B 代码已落地；如设计方后续调整某项，理由写入对应 commit message。*

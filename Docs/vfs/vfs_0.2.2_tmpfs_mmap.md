@@ -299,7 +299,7 @@ S5 段，矩阵不变）。只依赖已有 syscall shim，不引 libc/STL；失�
 | R-06 | 锁序 / 并发（U-13，按 LockDiscipline 扩展） | 所有 VFS 数据面仍守 `i_rwsem`（truncate/fallocate write 独占）；映射失效路径：`i_rwsem` 持有下，持 `host.lock` 收集 binding 快照 → 放 `host.lock` → 对 AS 调 `disable/protect/清表`（AS 叶锁，不嵌套 `vm.lock`/`host.lock`）→ 失效 TLB → 最后回到 `host.lock` 摘 chunk/锁外 free；不持 `host.lock` 睡眠/分配/调 AS；新增边写进 `Docs/LockDiscipline.md`（同 commit）。并发 `munmap` 的极端竞争按现有单用户线程模型 + AS 对象存活边界处理，不引入新全局锁 |
 | R-07 | 跨 AS TLB（U-10） | 0.2.2 验收先覆盖单地址空间多 VMA；结构上通过 `owner_slot->address_space` 反查所有 AS。TLB 失效：当前 AS 逐页 `invlpg`；非当前 AS 复用现有 `protect_low_half_range` 的 INVPCID type 3 all-context 口径（不新造 IPI/RPC）；若后续加入多 AS 压测再升级 shootdown |
 | R-08 | `munmap`/sweep/`mprotect` 范围（U-07） | `munmap` 必须支持文件背衬整段/部分；`unmap_interval_ptes` 改为按 `content_host_tree()` 遍历所有 klass 撤 PTE；sweep：inode 共享页缓存 chunk 保留（只扣 map_count，不当作 orphan），private_file 空洞 orphan 在撤 PTE 后回收；`mprotect` 按 D8 纳入文件背衬（复用 `protect_low_half_range` 改 PTE prot + 既有 interval split），失败不半改元数据 |
-| R-09 | 状态位 / `content_host_ops` / KURD（U-12） | 0.2.2 不添加 `DIRTY/WRITEBACK/REFCOUNT` 等无消费者字段，不添加 `evict/sync` 空桩；`content_host_ops` 仅按 D1 增 `range_page_ok`；失败返回沿用现有 errno/KURD 测试期口径（`TODO(0.2 收尾 KURD 统一编排清算)`），不自造新拓扑；`truncate` 失效失败时不得“先 free 后报错”，报告错误并保持安全顺序（实现时定最小回滚） |
+| R-09 | 状态位 / `content_host_ops` / 旧错误码（U-12） | 0.2.2 不添加 `DIRTY/WRITEBACK/REFCOUNT` 等无消费者字段，不添加 `evict/sync` 空桩；`content_host_ops` 仅按 D1 增 `range_page_ok`；失败返回沿用标准负 errno 口径，不自造错误码拓扑；`truncate` 失效失败时不得“先 free 后报错”，报告错误并保持安全顺序（实现时定最小回滚） |
 | R-10 | 测试编排/观测（U-15） | 负例（访问被截页被杀）放独立 SCRIPT 条目/harness 判 exit；UAF 证明用“截断后复用/写脏物理帧再访问旧 VA，断言读不到新内容”；`nr_pages`/帧泄漏沿用现有 statfs/宿主计数；测试程序名与是否并入 `uvfs_ns` 在实现前按现有 `uexec` 布局二选一，不新增生产观测字段 |
 
 ### 5.3 已由本轮新增拍板关闭的选项
@@ -322,10 +322,10 @@ S5 段，矩阵不变）。只依赖已有 syscall shim，不引 libc/STL；失�
   `bool (*range_page_ok)(content_host_t*, uint64_t off, uint64_t len)`；
   `pure_mem_t` / `private_file_t` 显式置空；仅 `inode_t` 实现（只查 `off` 4K
   对齐与 `off+len` 无溢出，不按 `i_size` 截断）。`ummu_bind` 先走 `range_ok`，
-  失败后再试 `range_page_ok`，均失败仍返回原 `OUT_OF_RANGE` KURD。
+  失败后再试 `range_page_ok`，均失败仍返回原契约的负 errno（越界）。
 - **R-02 private_file 模式**：新增显式 `private_file_mode_t`
   `{ PRIVATE_FILE_ELF_TAIL = 0, PRIVATE_FILE_USER_MAP = 1 }`；工厂
-  `vfs_private_file_create(src, source_off, file_bytes, window_bytes, mode, kurd)`
+  `vfs_private_file_create(src, source_off, file_bytes, window_bytes, mode, rc)`
   所有调用点显式传 mode（ELF loader 传 `ELF_TAIL` 保持既有 BSS 尾零语义）。
   `USER_MAP` 下 `chunk_load_or_found` 对 `off >= align_up(file_bytes)` 的整页
   返回错误（`PAGE_BAD_OFFSET`），最后部分页 `[file_bytes, page_end)` 仍零
@@ -405,7 +405,7 @@ S5 段，矩阵不变）。只依赖已有 syscall shim，不引 libc/STL；失�
   `private_file::chunk_load_or_found` 的 USER_MAP 模式保留「已驻留私有页走快路径、
   不做 source→private 反查/失效」的 R-02 版本边界；**未驻留页**缺页时按
   `min(mmap 时 file_bytes 快照, max(0, 当前 i_size - source_off))` 判定越 EOF：
-  整页越 EOF → `PAGE_BAD_OFFSET` 错误 KURD → 既有 `ummu_fault_default` →
+  整页越 EOF → `PAGE_BAD_OFFSET` 错误码→ 既有 `ummu_fault_default` →
   `ummu_fault_kill_current`（SIGBUS 下位替代）；最后部分页 `[seed, page_end)` 零填充。
   因此源 truncate 后：已播种页/PTE 保留旧私有内容（版本边界），未播种的被截页
   访问走 #PF kill。

@@ -46,7 +46,7 @@ PCIe 定位器(locator)  →  设备容器(Facade+Registry)  →  协议 Builder
 | 构造函数 | `NVMe_init_and_shutdown.cpp:215` | 仅成员清零 + `state=CTRL_UNINIT`，**零硬件动作、不可失败** |
 | `pre_init()` | `:430` | 分配 sqs/cqs 数组、PCI command 使能、BAR 探测+映射、MSI-X 能力解析、admin_buffer、`head_regs/doorbells` |
 | `second_stage_init()` | `:235` | 读 CAP → 配 CC(EN=0) → 建 Admin 队列 → `CC.EN=1` → Identify → MSI-X 向量 → IO 队列 → HMB → Identify Namespace → `state=CTRL_READY` |
-| `device_init()` | `:608` | `pre_init(); second_stage_init();` 顺序编排，返回 `KURD_t` |
+| `device_init()` | `:608` | `pre_init(); second_stage_init();` 顺序编排，返回 `int` |
 | `offline()` | `:618` | 对称拆除（IO 队列 → HMB → SHN 关机 → 禁能 → 释放环） |
 
 ### 1.3 定位器与产物
@@ -62,7 +62,7 @@ PCIe 定位器(locator)  →  设备容器(Facade+Registry)  →  协议 Builder
 | P-a | 扫描逻辑两处重复 | `Init` 与 `nvme_parallel_init_all` |
 | P-b | 死入口 `Init` 未清理 | 无调用者 |
 | P-c | 全局可变状态 `node_array/controllers_count`（多控制器并行下的隐式共享） | `NVMe_surface.h:165-166` |
-| P-d | 失败回滚不完整：`pre_init` 中途失败直接 `return kurd`，已分配的 sqs/cqs/BAR 映射不回滚 | `:442, :494, :519, :554` |
+| P-d | 失败回滚不完整：`pre_init` 中途失败直接 `return rc`，已分配的 sqs/cqs/BAR 映射不回滚 | `:442, :494, :519, :554` |
 | P-e | "构造流程"与"产品"耦合在同一类上，无法替换/复用 | 全头文件 |
 
 ---
@@ -98,8 +98,8 @@ PCIe 定位器(locator)  →  设备容器(Facade+Registry)  →  协议 Builder
         ┌────────────────────────┐        ┌────────────────────────────┐
         │ IDeviceDriver (接口)    │        │ IDeviceSink (产物收集)      │
         │  supported(loc)->bool   │        │  add(IDevice*) / BlockDevice│
-        │  start(loc, sink)->KURD │        └────────────────────────────┘
-        │  stop()->KURD           │
+        │  start(loc, sink)->int│        └────────────────────────────┘
+        │  stop()->int         │
         └───────┬────────────────┘
                 │ 实现（协议各写各的）
       ┌─────────┴───────────┐        ┌───────────────────────────┐
@@ -176,7 +176,7 @@ public:
     NVMe_Builder& build_namespaces();
 
     // 提交点：成功 = 交还 controller + 块设备列表；失败 = 全量回滚、无副作用
-    KURD_t build(NVMe_Controller*& out_ctrl, BlockDevice**& out_ns, uint32_t& out_n);
+    int build(NVMe_Controller*& out_ctrl, BlockDevice**& out_ns, uint32_t& out_n);
 };
 ```
 
@@ -220,7 +220,7 @@ public:
 2. **抽象泄漏**：产品形状分歧 —— NVMe 出 `BlockDevice`，e1000e 出 netdev（描述符环/RX/TX/PHY/MAC/RSS）。→ 统一超类型取极简 `IDevice{ops, private_data}`；**"块设备容器"要么改名 `DeviceContainer`，要么只服务块类驱动**。
 3. **并发/中断绑核污染**：MSI-X 向量分配与每 CPU 队列绑定既是"构建"又涉"运行时资源"。→ 明确 builder 只做**静态绑定**，运行时中断路由不归 builder。
 4. **两入口收敛的兼容性**：`Init` 是死代码，但需确认无外部（kshell/测试）隐式依赖。
-5. **失败语义边界**：控制器级失败用 `KURD_t`；命令级仍走 `command_result_t`，**builder 不得越界包装**（见 `command_result_discipline.md`）。
+5. **失败语义边界**：控制器级失败用 `int`；命令级仍走 `command_result_t`，**builder 不得越界包装**（见 `command_result_discipline.md`）。
 6. **编译约束**：内核热路径禁 rtti/异常、注意内联与 `static_assert`（如 `BlockDevice` 尺寸断言 `block_device.h:31`）。
 
 ---
@@ -228,7 +228,7 @@ public:
 ## 8. 非目标（本次明确不做）
 
 - ❌ 不改 `read/write/flush/discard` 提交/完成路径与 PRP 模板机制。
-- ❌ 不改 `command_result_t` 纪律与 KURD 五层透传。
+- ❌ 不改 `command_result_t` 纪律与负 errno 透传。
 - ❌ 不给热路径引入任何虚函数/新分配。
 - ❌ 不引入运行时插件加载（driver 注册用于编译期静态注册即可）。
 - ❌ 不动 `offline` 的关机时序语义（只做接口化）。
@@ -273,8 +273,8 @@ struct PcieLocator {
 class IDeviceSink {
 public:
     virtual ~IDeviceSink() = default;
-    virtual KURD_t add_block_device(BlockDevice* devs, uint32_t n) = 0;
-    // 未来：virtual KURD_t add_net_device(NetDevice* devs, uint32_t n) = 0;
+    virtual int add_block_device(BlockDevice* devs, uint32_t n) = 0;
+    // 未来：virtual int add_net_device(NetDevice* devs, uint32_t n) = 0;
 };
 
 // ── 驱动绑定（对齐 UEFI Supported/Start/Stop）──
@@ -282,15 +282,15 @@ class IDeviceDriver {
 public:
     virtual ~IDeviceDriver() = default;
     virtual bool   supported(const PcieLocator& loc) const = 0;           // Supported()
-    virtual KURD_t start(const PcieLocator& loc, IDeviceSink& sink) = 0;  // Start()
-    virtual KURD_t stop() = 0;                                            // Stop()
+    virtual int start(const PcieLocator& loc, IDeviceSink& sink) = 0;  // Start()
+    virtual int stop() = 0;                                            // Stop()
 };
 
 // ── 容器：唯一扫描点 + 注册表 + Director ──
 class DeviceContainer {
 public:
     void   register_driver(IDeviceDriver* drv);
-    KURD_t probe_all();   // 枚举 locator → 匹配 driver → 并行 start → 汇总
+    int probe_all();   // 枚举 locator → 匹配 driver → 并行 start → 汇总
     // 原全局 node_array/controllers_count 收敛为内部成员
 };
 ```

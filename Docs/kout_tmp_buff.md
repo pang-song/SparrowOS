@@ -76,7 +76,7 @@ kio::tmp_buff* buf = new (storage) kio::tmp_buff(N);
 - `kout` 负责最终输出，包括：
   - 字符串拼接
   - 数值按当前 `num_sys` 格式化
-  - `KURD_t` 的结构化打印
+  - 错误码/位置码的结构化打印
   - `endl` 的行结束处理
 
 ## num_sys 与进制切换
@@ -84,9 +84,9 @@ kio::tmp_buff* buf = new (storage) kio::tmp_buff(N);
 - 当遇到 `operator<<(numer_system_select)` 时，写入 `RADIX` 类型 entry。
 - `kout` 消费时将 radix 应用于随后的数值条目。
 
-## KURD_t 处理
-- 以 `entry_type=KURD` 保存完整 `uint64_t raw` 或结构体拷贝（取决于后续实现）。
-- 输出由 `kout` 统一处理模块/事件/结果码解析。
+## 错误码 / 位置码处理
+- 单独保存完整 `uint64_t raw` 或结构体拷贝（取决于后续实现）。
+- 输出由 `kout` 统一处理 errno / `loc_code_t` 解析。
 
 ## 错误处理建议
 - 字符串长度超过 `kout::MAX_STRING_LEN` 时：截断并保留结尾 `...` 标记。

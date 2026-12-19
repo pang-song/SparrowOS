@@ -132,7 +132,7 @@ initramfs 里的字节**。先拷贝到一段 4K 对齐的**物理页**：
 
 ```
 image_pages = ceil(size / 4K)
-image_pbase = FreePagesAllocator::alloc(size, BUDDY_ALLOC_EXACT, page_state_t::user_file, kurd)
+image_pbase = FreePagesAllocator::alloc(size, BUDDY_ALLOC_EXACT, page_state_t::user_file, rc)
 memcpy((void*)PHYACC_VA(image_pbase), src, size)   // 经主窗口访问，无额外内核映射
 ```
 

@@ -121,7 +121,7 @@ each_cpu_sched_cmplx& each_cpu_at(uint32_t pid);
 const uint64_t bytes = (uint64_t)n * sizeof(each_cpu_sched_cmplx);
 const uint64_t pages = (bytes + 0xFFFull) >> 12;
 phyaddr_t pbase = FreePagesAllocator::alloc(pages << 12, BUDDY_ALLOC_EXACT,
-                                            page_state_t::kernel_pinned, kurd);
+                                            page_state_t::kernel_pinned, rc);
 g_each_cpu_sched_cmplx = reinterpret_cast<each_cpu_sched_cmplx*>(PHYACC_VA(pbase));
 __builtin_memset(g_each_cpu_sched_cmplx, 0, pages << 12);   // 只清字节区
 for (uint32_t i = 0; i < n; ++i)
@@ -200,7 +200,7 @@ timer 与 AP 侧位置不变。**调用时机完全不变 ⇒ 无新的时序风
 ## 7. 越界处置（设计方 2026-12-09 裁决：**0 容忍，直接 panic**）
 
 `each_cpu_at(pid)` 的上界 = `g_each_cpu_sched_cmplx_ncpu`，**越界不兜底、不降级、不只记录，
-直接 `panic_with_kurd(...)` fail-fast**。
+直接 `panic_v2(...)` fail-fast**。
 
 - pid 来自 `task::belonged_processor_id`，可被踩坏；越界后原本会「链链表 + 取放
   `sched_lock`」写野内存（WRAITH `P3/MS-11`）。0 容忍 = 把「索引被踩」当场定性为真 bug，

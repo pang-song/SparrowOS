@@ -57,9 +57,9 @@ v1 的解法是"dmesg 压进 QR，拍照带走"。这一层依然成立，但**�
   胜者:
     GlobalKernelStatus=PANIC
     resources_shift()                            ← far retfq 重载 CS/段寄存器（GS 被拍平）
-    填 will（magic/panic_seq/Whistleblower/KURD 或 err_locator）
+    填 will（magic/panic_seq/Whistleblower/错误码或 err_locator）
     // write_will()  ← 当前被注释，未落地
-    bsp_kout 打印: [KURD]/[ERR_LOCATOR] → message → PANIC ON → dumpregisters
+    bsp_kout 打印: [ERROR]/[ERR_LOCATOR] → message → PANIC ON → dumpregisters
                 → RIP 符号 → else_trace 回溯 → task tid
   cli; hlt                                       ← 停机
 ```
@@ -80,7 +80,7 @@ v1 的解法是"dmesg 压进 QR，拍照带走"。这一层依然成立，但**�
 ┌───────────────────────────────────────────────────────────────┐
 │  [幽默横幅]  <- 离线烘焙图，Blit 贴上去（哦豁系统完蛋了😰）      │
 │                                                               │
-│  [崩溃摘要]  KURD / err_locator / RIP+符号 / else_trace 首帧    │
+│  [崩溃摘要]  错误码 / err_locator / RIP+符号 / else_trace 首帧    │
 │              （文本，走 text_console 直驱）                    │
 │  ┌───────────┐  [遗言 · 转储通道状态面板]                       │
 │  │           │   NVMe 全量 dump : ████████░░ 78%  12.3s @1.9GB/s │

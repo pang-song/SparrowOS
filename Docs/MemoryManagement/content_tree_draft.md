@@ -30,7 +30,7 @@
 > 11. **分配走 kemalloc（2026-12-12）**：content_tree 描述符与 chunk 都由
 >    `kemalloc`（jemalloc 剪枝移植）分配——小对象走 size-class slab、大对象走页粒度
 >    extent、按需增长，**没有定容池、没有「池耗尽」这个独立问题**（耗尽 = kemalloc
->    `out_of_memory` → KURD）。kemalloc 正是为此前「大租户 chunk」需求移植的。
+>    `out_of_memory` → 负 errno）。kemalloc 正是为此前「大租户 chunk」需求移植的。
 >
 > 关联：
 > - `Docs/MemoryManagement/2026-12-04_对象化页面回收_draft.md`（host / handle / rmap /
@@ -137,12 +137,12 @@ struct content_host_ops {
     // **只负责 chunk**——装 PTE、map_count、登记 rmap 是 MMU/#PF 的事（§5 C11）。
     // 2026-12-12 起返回**页索引里的真身指针并 pin_count+1**（get-or-fill + pin），
     // 调用方写完 PTE 后必须 ummu_chunk_put(host, c, pte_new) 补 map_count 并解 pin。
-    KURD_t (*fault)(content_host_t* h, uint64_t off, chunk** out);
+    int (*fault)(content_host_t* h, uint64_t off, chunk** out);
     // 回收：anon→换出到 swap；file clean→直接丢；脏页交 sync。返回是否已处理。
-    KURD_t (*evict)(content_host_t* h, chunk* c);
+    int (*evict)(content_host_t* h, chunk* c);
     // 写回：file 脏页落盘（RavenFS）；tmpfs 无 writeback（走 evict→swap）。
-    KURD_t (*sync)(content_host_t* h, chunk* c);
-    KURD_t (*truncate)(content_host_t* h, uint64_t start, uint64_t len);
+    int (*sync)(content_host_t* h, chunk* c);
+    int (*truncate)(content_host_t* h, uint64_t start, uint64_t len);
 };
 
 // 描述符：根 + 计数 + class + host 反指。真正重量在 chunk（§4）。
@@ -309,7 +309,7 @@ H1.5 的准入（达不到就不合入，或回退）：
     内联成员，不单独分配（2026-12-13）；
   - 大块（未来多页 chunk 的成组元数据等）→ **页粒度 extent**；
   - 按需增长，**没有定容池、也没有「池耗尽」这个独立问题**：kemalloc 返回
-    `status::out_of_memory`，内核 shim 映射成 KURD。
+    `status::out_of_memory`，内核 shim 映射成负 errno。
   这正是当初移植 kemalloc（jemalloc 剪枝）要解决的「大租户 chunk」需求。
 - **提前分桶的注册表**（2026-12-13，设计方拍板）：宿主**内联**的 `content_tree`
   进入**全局侵入式存活链**，链头是桶数组；分片数由 boot.cfg `ummu.tree.shards`
@@ -550,7 +550,7 @@ for tree in 池.存活链(每轮带游标、受总预算约束):
 | 2 | host 抽象 | `content_host_t` **内嵌**进 `Inode` / `pure_mem_t` / `private_file_t`（不继承） |
 | 3 | 命名 | 背衬持有者概念族 = **host**；页记录 = **chunk**；不再用裸词 owner / `in_window_chunk` / `page_node` |
 | 4 | 分配器 | `chunk` 走 **kemalloc**（size-class slab / extent，按需增长）；`content_tree` 是**宿主内联成员**，不单独分配；不再讨论「每树 slab vs 全局池」，也没有定容池耗尽问题 |
-| 5 | 耗尽语义 | kemalloc 返回 `status::out_of_memory` → 内核 shim 映射 KURD；缺页分配失败 → `-ENOMEM` |
+| 5 | 耗尽语义 | kemalloc 返回 `status::out_of_memory` → 内核 shim 映射负 errno；缺页分配失败 → `-ENOMEM` |
 | 6 | 多页 chunk 计数 | `map_count` = 覆盖 chunk 的 PTE 总数（按页累计，共享下无上限）；`pin_count` 按 chunk 计；v1 chunk 不拆分、truncate 按整块 |
 | 7 | 页索引切换时机 | **提前到 H1.5**（`h1_5_xarray_draft.md`）；原「vfs 0.2.2 稳定后」作废。**H1.5 已落地（a..d，2026-12-12）。** |
 | 8 | 基数树大 order | **Linux 式多槽 + sibling**；首槽真指针，其余 sibling；不做「只占头部」。**H1.5 已落地（d 跳）。** |

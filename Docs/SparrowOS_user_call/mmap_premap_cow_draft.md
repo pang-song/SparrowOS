@@ -273,10 +273,10 @@ struct private_file_t {
 
 ```cpp
 /* 只查现成 RESIDENT chunk 并 pin（或返回借用引用）；绝不分配 / readpage /
- * swap-in；洞或非驻留返回 nullptr 并写错误 KURD。
+ * swap-in；洞或非驻留返回 nullptr 并写错误码。
  * 成功返回的 pin 由调用方消费（映射或 ummu_chunk_put(..., 0)）。 */
 chunk* (*chunk_lookup_resident)(content_host_t* h, uint64_t off,
-                                KURD_t* out_kurd);
+                                int* out_rc);
 ```
 
 - 实现：
@@ -301,7 +301,7 @@ uint32_t ummu_host_scan_resident(content_host_t* h,
                                  uint64_t off_lo, uint64_t off_hi,
                                  uint64_t* cursor,
                                  ummu_resident_snap* out, uint32_t cap,
-                                 KURD_t* out_kurd);
+                                 int* out_rc);
 ```
 
 - 实现基于 `content_host_tree(h)->pages.for_each_range()`，锁内只做快照+pin；锁外调用方映射；
@@ -321,7 +321,7 @@ enum ummu_unmap_chunk_filter_t {
     UMMU_UNMAP_OWNED     = 2,   /* 只撤 state == UMMU_CHUNK_RESIDENT（自有页） */
 };
 
-KURD_t ummu_host_unmap_range_filtered(content_host_t* host,
+int ummu_host_unmap_range_filtered(content_host_t* host,
                                       uint64_t off_lo, uint64_t off_hi,
                                       ummu_unmap_chunk_filter_t filter,
                                       ummu_unmap_result* res);
@@ -338,10 +338,10 @@ KURD_t ummu_host_unmap_range_filtered(content_host_t* host,
 ```cpp
 /* 仅 CONTENT_PRIVATE_FILE 需要：把 page_off 的借用页 CoW 成自有页。
  * 成功返回新的私有 RESIDENT chunk（已 pin，映射后由调用方消费）；
- * 失败返回 nullptr + 错误 KURD（不产生 pin）。
+ * 失败返回 nullptr + 错误码（不产生 pin）。
  * 调用方不持 host.lock；内部可分配/复制/睡眠。 */
 chunk* (*chunk_cow_break)(content_host_t* h, uint64_t off,
-                          KURD_t* out_kurd);
+                          int* out_rc);
 ```
 
 - 实现放 `src/vfs/private_file.cpp`，或拆到独立 `src/vfs/private_file_cow.cpp`（保持文件职责清晰）；
@@ -359,7 +359,7 @@ chunk* (*chunk_cow_break)(content_host_t* h, uint64_t off,
 /* 源 inode 释放/失效前调用：对 [src_off_lo, src_off_hi) 内的借用页
  * 撤借 PTE + 删除 alias；COW 自有页一律保留（D4 宽松政策）。
  * 调用方已改好源 i_size/洞几何，且在任何源帧 free/release 之前调用。 */
-KURD_t vfs_private_invalidate_borrowed_range(inode_t* src,
+int vfs_private_invalidate_borrowed_range(inode_t* src,
                                              uint64_t src_off_lo,
                                              uint64_t src_off_hi);
 ```
@@ -375,7 +375,7 @@ KURD_t vfs_private_invalidate_borrowed_range(inode_t* src,
 /* 对源 inode 在 [pf->source_off, source_off+file_bytes) 内现成 RESIDENT
  * 且满足整页条件的页，在 pf 树里建 BORROWED alias 并映射只读 PTE。
  * 非驻留/partial 页跳过（留给 #PF 懒路径）。 */
-KURD_t vfs_private_premap_resident(private_file_t* pf,
+int vfs_private_premap_resident(private_file_t* pf,
                                    AddressSpace* as,
                                    uint64_t vbase, uint64_t bytes,
                                    uint64_t vend, pgaccess prot);
@@ -386,7 +386,7 @@ KURD_t vfs_private_premap_resident(private_file_t* pf,
 ```cpp
 /* 扫描 inode host 现成 RESIDENT chunk，在 binding 窗口内提前装 PTE。
  * 不分配/不读盘；单页失败跳过，由 #PF 兜底。 */
-KURD_t vfs_inode_premap_resident(AddressSpace* as, ummu_interval_t* iv,
+int vfs_inode_premap_resident(AddressSpace* as, ummu_interval_t* iv,
                                  content_host_t* host, uint64_t host_off,
                                  uint64_t bytes, uint64_t vend, pgaccess prot);
 ```
@@ -398,12 +398,12 @@ KURD_t vfs_inode_premap_resident(AddressSpace* as, ummu_interval_t* iv,
   bool write_fault = false;   /* #PF W=1 / user_mem for_write */
   ```
 - `ummu_faultin_page`：
-  - 取物理基址统一走 `chunk_phys_base(*c)`（禁止直接 `c->real_address` 解 BORROWED）；源页非 RESIDENT 视为坏 chunk（`ensure_efault_kurd` 口径）；
+  - 取物理基址统一走 `chunk_phys_base(*c)`（禁止直接 `c->real_address` 解 BORROWED）；源页非 RESIDENT 视为坏 chunk（`ensure_efault_rc` 口径）；
   - 若 `req->host->klass == CONTENT_PRIVATE_FILE` 且 `write_fault`：
     - 优先走 `host->ops->chunk_cow_break(host, off, &k)`；
     - 成功后按普通 RESIDENT chunk 映射可写 PTE；
   - 否则走 `chunk_load_or_found`，映射时若 `c->state == BORROWED` 强制 `prot.is_writeable = 0`；
-  - 失败仍返回错误 KURD；pin 消费规则保持「进入映射阶段后必消费一次」。
+  - 失败仍返回错误码；pin 消费规则保持「进入映射阶段后必消费一次」。
 - `user/ummu_fault_default.cpp`：
   - `ummu_fault_default` 传入 `write = ummu_pf_is_write(ctx->errcode)`；
   - `ummu_ensure_page` 传入 `write = for_write`；
@@ -613,9 +613,9 @@ ummu_fault_default / ummu_ensure_page(write)
 
 ---
 
-## 6. 错误语义与 KURD
+## 6. 错误语义（负 errno）
 
-- 复用现有 UMMU FETCH_PAGE KURD 拓扑，不新增 module/event/reason 拓扑（除非设计方后续拍板）；
+- 失败返回按标准负 errno（如 `-EFAULT`/`-ENOMEM`）契约声明，不新增自造错误码/错误树拓扑（除非设计方后续拍板）；
 - 新错误场景映射：
   - `chunk_lookup_resident` 不支持/参数错 → 现有 `INVALID_PARAM`；
   - 非驻留 → `PAGE_NOT_BACKED`（调用方按 miss 降级）；

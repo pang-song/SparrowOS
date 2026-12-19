@@ -16,7 +16,7 @@
 |---|---|---|
 | 概念层 | 文件系统必须具备的能力 / 对象关系（平台无关） | 引用上游，不重定义 |
 | 接口层 | 上帝类暴露的方法签名 + 语义 + 失败路径 | **决策对象**（补完 / 映射） |
-| 平台层 | kernel：kshell 命令面 / BlockDevice / 锁 / 分配器 / KURD | **决策对象**（垫片契约） |
+| 平台层 | kernel：kshell 命令面 / BlockDevice / 锁 / 分配器 / 错误码| **决策对象**（垫片契约） |
 
 - **移植性质 = 环境移植**（同本目录 README）：算法已在用户态原型 `ravenfs/juvenile_god/`
   实现并测试；kernel 侧要补的是**垫片层**（I/O 后端 / 分配器 / 容器 / 去 libc·mmap）+ **命令面**。
@@ -36,7 +36,7 @@
 | D2 | 盘符表细节（字母集 / 当前盘 / attach·detach / 卷表项字段 / 与 initfs 关系） | 待定 | §3.1 |
 | D3 | `fs` 命令集与语法（含风控 / 输出面） | 待定 | §3.2 |
 | K1 | I/O shim 契约（LBA / 物理连续 / MPS / MDTS / 字节粒度 RMW） | 待定·阻塞 | §3.3 |
-| K2 | 错误传播断层（原型 `void read_block` ↔ kernel `KURD_t`；`RC_*`↔`KURD` 翻译边界） | 待定 | §3.3 |
+| K2 | 错误传播断层（原型 `void read_block` ↔ kernel `int`；`RC_*`↔负 errno 翻译边界） | 待定 | §3.3 |
 | K3 | kernel 版挂载参数结构 + ctrl 位取舍 | 待定 | §3.3 |
 | K4 | 缓存模式（`no_cache` / `self_reliat` 未实装 / mmap 后端） | 待定·阻塞 | §3.3 |
 | K5 | 锁纪律（god 类无 inode 级锁；dmesg 后台转储并发） | 待定 | §3.3 |
@@ -107,8 +107,8 @@
   缓冲**物理连续 + MPS 对齐**约束（`v_to_phyaddrtraslation`）；`one_time_*_limit`(MDTS) 切分；
   **字节粒度 → RMW**；bounce buffer 归属（页帧分配器）。→ 需要一层 `ravenfs_io_shim` 契约。
 - **K2 错误传播**：原型 `read_block/write_block/inode_read/inode_write` 返回 **`void`**（无错误通道），
-  仅 `read_buff/write_buff` 有 `RC_ERR_IO`；kernel 一切走 `KURD_t`。
-  → 定"IO 失败在哪层上抛 / `RC_*`↔`KURD` 在哪层翻译 / void 接口是否改签名"。
+  仅 `read_buff/write_buff` 有 `RC_ERR_IO`；kernel 一切走 `int`。
+  → 定"IO 失败在哪层上抛 / `RC_*`↔负 errno 在哪层翻译 / void 接口是否改签名"。
 - **K3 挂载参数**：`ravenfs_mount_device_t{int fd; is_device_direct; ...}` 是 host 味。
   → 定 kernel 版结构；`God_CTRL_WORD` 的 `MMAP_BACKEND/BLOCK_CACHE/INODE_CACHE` 位**哪些放弃**。
 - **K4 缓存模式（阻塞项）**：原型 `mdata_piece` 的 `self_reliat` **未实装（ctor 直接拒绝）**，
@@ -178,7 +178,7 @@
 - 锁：`<mutex>/<shared_mutex>` **必须**换 kernel `src/include/util/lock.h`
   （ravenfs 仓 `include/util/lock.h` 已是"去掉 cli/sti 的用户态版"，移植缝早已留好）。
 - 块后端：`BlockDevice`（`src/include/block_device.h`）`ops.read/write(sector,count,buf,flags)`；
-  NVMe 实现 `NVMe_Controller::read/write`（`io_rwc.cpp`）—— **物理连续 + MPS 对齐**、走 `KURD_t`。
+  NVMe 实现 `NVMe_Controller::read/write`（`io_rwc.cpp`）—— **物理连续 + MPS 对齐**、走 `int`。
 - 命令面：`kshell_v2`（`src/include/shell/kshell_v2.h`）——静态命令表 / 红黑树 / 风控 / `exec_log_slice`。
 - kernel 既有 fs：`init_fs_t`（initramfs，block-group 布局，自有 `CreateFile/OpenFile/ReadFile`）——
   与 RavenFS **两套模型，暂无 VFS 抽象层**（见 §3.1 末尾）。

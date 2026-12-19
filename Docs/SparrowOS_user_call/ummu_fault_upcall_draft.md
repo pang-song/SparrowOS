@@ -59,7 +59,7 @@
    仍然 panic 的三种情形沿用 0.0.0.2：`#DF`、内核态（RPL==0）异常、
    ring3 异常但拿不到 PCB（无法归因）。
 
-> 历史（已否决，只留结论）：proxy 级 `backing_fault` 两层回调、`int`/`KURD_t`
+> 历史（已否决，只留结论）：proxy 级 `backing_fault` 两层回调、`int`/`int`
 > 返回值表达成功失败、带 `cr2/flags/binding/proxy/in_window_off/uctx/out_*` 的
 > 富 ctx、`ummu_fault_fn_v2`——全部作废。理由见 §1 和 §3.6；完整拉扯见 git log。
 
@@ -163,7 +163,7 @@ using ummu_fault_fn = void (*)(const ummu_fault_ctx_t* ctx);
 
 /* 失败：按 0.0.0.2 的终止语义收割当前进程，再切到下一个任务。
  * why 只用于留证/日志，不参与控制流。 */
-[[noreturn]] void ummu_fault_kill_current(const ummu_fault_ctx_t* ctx, KURD_t why);
+[[noreturn]] void ummu_fault_kill_current(const ummu_fault_ctx_t* ctx, int why);
 ```
 
 挂到 interval（`src/include/ummu/interval.h` 已落地）：
@@ -189,7 +189,7 @@ anon / blob / inode；纯匿名段复用同一个；将来栈增长等特殊 VMA
 /* 纯机制：把 proxy 窗口偏移变成可用 paddr。
  * 不碰页表、不决定 prot、不决定杀不杀；out_cache 仅作默认提示。
  * write 只作为 anon 清零 / 文件 COW 预判的输入。 */
-KURD_t ummu_proxy_fetch_page(mem_access_proxy_t* proxy,
+int ummu_proxy_fetch_page(mem_access_proxy_t* proxy,
                              uint64_t in_window_off, bool write,
                              uint64_t* out_paddr,
                              cache_strategy_t* out_cache);
@@ -238,7 +238,7 @@ raw body 落在每 CPU 的 `TSS.rsp0` 上，而 `TSS.rsp0` 是本 CPU 所有任�
 | 决定 prot / cache_strategy | ✅ | cache 只给默认提示，prot 不管 | 只执行 |
 | 分配物理页 / 读页缓存 / 换入 | ❌ 交给 `fetch_page` | ✅ | ❌ |
 | 写 PTE / TLB invalidation | ❌ | ❌ | ✅ |
-| 决定 resume 还是 kill | ✅（terminal helper） | 只返回 KURD | ❌ |
+| 决定 resume 还是 kill | ✅（terminal helper） | 只返回 errno | ❌ |
 
 ---
 
@@ -376,15 +376,15 @@ COW 形态；0.0.x 没有 COW 实现，所以仍杀，但 termination/tag 记 `P
   // 1. vaddr → 绑定（ctx 不传 binding，自己找）
   b = ctx->interval->find_binding(ctx->vaddr)
   if (!b):
-      ummu_fault_kill_current(ctx, <EFAULT 类 KURD>)
+      ummu_fault_kill_current(ctx, -EFAULT)
 
   // 2. 机制层：拿页（anon 分配 / blob 背衬 / inode 读页），不碰页表
   //    anon 新页由 fetch_page 分配后清零（匿名语义），返回 paddr
   off = ctx->vaddr - b->vbase + b->proxy_off
-  KURD_t k = ummu_proxy_fetch_page(b->proxy, off,
+  int k = ummu_proxy_fetch_page(b->proxy, off,
                                    ummu_pf_is_write(ctx->errcode),
                                    &paddr, &cache)
-  if (error_kurd(k)):
+  if (k < 0):
       ummu_fault_kill_current(ctx, k)          // 不返回
 
   // 3. 策略层：prot 是本 interval 的，fetch_page 无权决定
@@ -438,7 +438,7 @@ COW 形态；0.0.x 没有 COW 实现，所以仍杀，但 termination/tag 记 `P
 ### 3.5 terminal B：`ummu_fault_kill_current`
 
 ```
-[[noreturn]] void ummu_fault_kill_current(const ummu_fault_ctx_t* ctx, KURD_t why):
+[[noreturn]] void ummu_fault_kill_current(const ummu_fault_ctx_t* ctx, int why):
   t = ctx->t; p = ctx->p
   t->fault_depth--
   没有 p（内核线程 / uctx 已拆）→ panic（无法归因）
@@ -456,14 +456,13 @@ priv shadow 里已经没有那个 frame 了。需要拆出一个
 `user_fault_kill_from_uctx(t, vec, errcode, cr2, rip)`，日志也改用 uctx +
 termination 记录（见 §7.2）。
 
-### 3.6 为什么否决「返回 int/KURD_t」
+### 3.6 为什么否决「返回 int/int」
 
 - handler 是 iret 落点，没有调用者；返回码没有消费者；
 - 若保留返回值，trampoline 就得在 handler 返回后做 `if (ok) resume else kill`，
   等于把判决从 handler 挪回一个中间层，和「handler 自己判决」的设计冲突；
-- 内部操作仍然返回 `KURD_t`（`ummu_proxy_fetch_page`、映射接口）；
-  handler 拿 KURD 做判决，terminal helper 不返回。
-  这样也避免在回调边界上自造一套 errno/负数编码，不碰宪法 §3.2 的 KURD 模型。
+- 内部操作返回 `int` 负 errno（`ummu_proxy_fetch_page`、映射接口）；
+  handler 按 errno 做判决，terminal helper 不返回（判决不经返回值穿过回调边界）。
 
 ---
 
@@ -528,7 +527,7 @@ termination 记录（见 §7.2）。
   `exit_status = 128 + 14`、`set_zombie()`、`next_task_with_routine()`；
   回收由 `uexec` / 父进程侧完成（`release_user_process`）。
 - v1 无信号，所以「用户态坏地址」= 杀进程，不是 SIGSEGV。
-- `ummu_proxy_fetch_page` 只返回 `KURD_t`，不决定杀不杀；杀 task 是 handler 判决。
+- `ummu_proxy_fetch_page` 只返回 `int`，不决定杀不杀；杀 task 是 handler 判决。
 - **失败原因分级（已拍板）**：日志 tag 至少分 `PF-user`（无 VMA/无 handler）、
   `PF-prot-none`（PROT_NONE 首触）、`PF-unbound`（窗口内无绑定）、`PF-cow`
   （COW 形态、0.0.x 未实现）、`PF-wronly`（写不可写 VMA）、`PF-ifetch`

@@ -79,7 +79,7 @@ void bq_flush_pending(blocked_tasks_clamps_t *clamp, bool is_timeout){
     for (uint32_t i = 0; i < clamp->batch_count; ++i) {
         per_processor_scheduler* target = get_other_scheduler(t->belonged_processor_id); // <<< 无边界
         spinlock_interrupt_about_guard gs(target->sched_lock);
-        KURD_t kurd = target->insert_ready_task(t, false);   // <<< 进 ready 队列
+        int rc = target->insert_ready_task(t, false);   // <<< 进 ready 队列
     }
 }
 ```

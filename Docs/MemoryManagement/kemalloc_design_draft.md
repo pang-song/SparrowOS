@@ -95,7 +95,7 @@ jemalloc 怎么做的 → 内核现状是什么 → 采纳/改造/剔除。
 | 约束 | 出处 |
 |------|------|
 | freestanding：无 libc/STL，禁 TLS/RTTI/异常/PIC/红区 | `CONSTITUTION.md` §3.1/§3.4 |
-| 内核函数返回 `KURD_t`，不自造错误码 | §3.2 |
+| 内核函数返回 `int`，不自造错误码 | §3.2 |
 | 锁：先关中断再上锁，只用 RAII guard，锁改动同步 `LockDiscipline.md` | §3.3 |
 | 清零 ≠ 构造：非平凡类型必须 placement new | §3.4.1 |
 | FPU 纪律：内核热路径 GPR-only（kemalloc 代码不得引入 SIMD） | §3.4.2 |
@@ -104,7 +104,7 @@ jemalloc 怎么做的 → 内核现状是什么 → 采纳/改造/剔除。
 
 ### 1.4 对接点（kemalloc 要调用的内核接口）
 
-- **物理页**：`FreePagesAllocator::alloc(size, buddy_alloc_params, page_state_t, KURD_t&)`
+- **物理页**：`FreePagesAllocator::alloc(size, buddy_alloc_params, page_state_t, int&)`
   / `free(base, size, exact)`（`src/include/memory/FreePagesAllocator.h:268-274`）。
   buddy 底座、支持 `align_log2` 与 exact 页分配。
 - **虚拟空间**：`kspace_vm_table->alloc_available_space` + `insert`；
@@ -330,7 +330,7 @@ tcache/cache_bin **无锁**（thread-local）。
                     └─ FreePagesAllocator（§4.8 下不碰页表）
 ```
 
-与现状的连续性：`kalloc/kfree/realloc/clear` 签名与 `KURD_t` 错误模型
+与现状的连续性：`kalloc/kfree/realloc/clear` 签名与 `int` 错误模型
 **不变**（§1.5 调用方零波及）；`alloc_flags_t.align_require_log2`
 由 size class 天然覆盖（档位即对齐），保留 flag 语义。
 
@@ -489,7 +489,7 @@ BSD-2-Clause 头**——判据是「复制后不需要任何修改」，不是�
 
 实践口径：
 
-1. 先读源理清算法与不变量，再按内核风格重写（命名、KURD、锁、构造纪律）；
+1. 先读源理清算法与不变量，再按内核风格重写（命名、错误语言、锁、构造纪律）；
 2. 重写产物在文件头注明「算法参考 jemalloc v5.3.1 `src/xxx.c`，按本仓
    场景重写」；
 3. 纯头文件（如 `div.c` 的 magic 除法表生成、`smoothstep.h` 定点表）若确认
@@ -763,21 +763,21 @@ FPA 预留。
 
 ```cpp
 namespace kemalloc {
-    KURD_t enable();                   // 主干：exec_env_prepare
-    KURD_t per_cpu_init(uint32_t cpu); // per-CPU cache：BSP / AP bring-up
-    KURD_t start_background();         // sweeper：kthread_ymir
+    int enable();                   // 主干：exec_env_prepare
+    int per_cpu_init(uint32_t cpu); // per-CPU cache：BSP / AP bring-up
+    int start_background();         // sweeper：kthread_ymir
     bool   is_enabled();
 }
 ```
 
 迁移期 `kpoolmemmgr_t::multi_heap_enable()` 保留为 `kemalloc::enable()` 的
-薄别名；`kalloc / kfree / realloc` 签名与 `KURD_t` 错误模型不变。
+薄别名；`kalloc / kfree / realloc` 签名与 `int` 错误模型不变。
 
 **为什么独立入口而不是继续用 `multi_heap_enable`**：
 
 1. 名字已名实不符：`multi_heap_enable` 早就不只「多堆上线」；
 2. 调用点唯一（`exec_env_prepare.cpp`），收成一个原子门最省心：
-   一个 `KURD_t` 返回、一处 `boot_halt`、一个 `online` 门；
+   一个 `int` 返回、一处 `boot_halt`、一个 `online` 门；
 3. bisect 友好：初始化条目增加时，调用点不变。
 
 **不变量（与 S0–S4 启动链对齐，见 §1.1.1）**：
@@ -806,7 +806,7 @@ jemalloc `ehooks`）：
 | `cpu_id()` | `fast_get_processor_id()`（GS） | 线程终生固定的 slot（非 `sched_getcpu`） |
 | 单调时钟（decay/老化用） | `ktime::get_microsecond_stamp` | `clock_gettime` |
 | `thread_start()` / `sleep_us()`（sweeper 用） | `creat_kthread` / `kthread_sleep_hres` | `pthread_create` / `nanosleep` |
-| 失败返回 | `KURD_t` | 断言 / errno 风格 |
+| 失败返回 | `int` | 断言 / errno 风格 |
 
 **库内纪律**：库本体不 `#include` 内核私有头，只依赖移植层与 `abi/`
 公共定义；不允许内联汇编 / 特权指令（CI grep 兜），平台差异只经 `os::`。

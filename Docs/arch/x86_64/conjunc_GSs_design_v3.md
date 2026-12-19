@@ -222,7 +222,7 @@ struct interrupt_token_t {
 
 - 每个 token 24 字节（vs v2 的 8 字节函数指针）
 - 支持 token 级私有数据、flag 标记
-- 通过 `x86_vecs_deliver_mgr` 分配：`alloc_vec(&token, processor_id, kurd)`
+- 通过 `x86_vecs_deliver_mgr` 分配：`alloc_vec(&token, processor_id, rc)`
 - 仍然零间接分发：`self->tokens[vec].func(&self->tokens[vec])`
 
 ---

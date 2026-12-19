@@ -737,8 +737,8 @@ bool reap_one(uint64_t tid, uint64_t budget_us) {
         zombie_observe_results_t zr;
         (void)zombie_observe(tid, &zr);
         if (zr == ZOMBIE_DEAD) {
-            ckurd k = release_kthread(tid);
-            if (!error_kurd(raw_analyze(k))) return true;
+            int k = release_kthread(tid);
+            if (k >= 0) return true;
         } else if (zr == ZOMBIE_TID_NOT_FOUND) return true;
         if (ktime::get_microsecond_stamp() >= end) return false;
         kthread_sleep(1000);
@@ -1008,7 +1008,7 @@ r8169::platform（唯一外部世界接口：DMA / MMIO / time / log / fine_coun
 - 核心**不 include** 任何 `kernel/` 头、`Scheduler/`、`Interrupt_system/`、
   `util/lock.h`、`bq_system.h`、`ktime.h`、`printk.h`、`FreePagesAllocator`、
   `Kspace_*`、`shell/`、`exec_log_slice`；
-- 核心**不出现** `task*`、`spinlock`、`waitq`、`block_if_equal`、`KURD_t`、
+- 核心**不出现** `task*`、`spinlock`、`waitq`、`block_if_equal`、`int`、
   MSI-X 类型；
 - 核心**不按 `KERNEL_MODE` 分支**（`KERNEL_MODE` 是构建/ABI 宏，不是功能开关）。
 
@@ -1162,7 +1162,7 @@ nm -C init.elf panic.elf | grep -E 'r8169::kernel::' && fail
 
 ```
 ❌ 核心 include Scheduler / Interrupt_system / lock / bq / ktime / printk / shell
-❌ 核心里出现 task* / spinlock / waitq / token / MSI-X / KURD_t
+❌ 核心里出现 task* / spinlock / waitq / token / MSI-X / int
 ❌ 核心按 KERNEL_MODE 分支
 ❌ 共享 .cpp 只加到 kernel 的 source list
 ❌ 在 r8169::platform 里加中断/线程方法

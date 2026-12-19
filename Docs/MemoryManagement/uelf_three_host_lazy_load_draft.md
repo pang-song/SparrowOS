@@ -58,7 +58,7 @@
 | D11 | tmpfs `max_pages` 计数口径改为：**该 tmpfs sb 下所有普通文件 content_tree 的逻辑页容量上限 = 驻留内存页 + 已换出页的总和**。新增 chunk（write / fallocate / #PF 稀疏分配）时检查并 +1；truncate / punch / 删除 chunk 时 -1；**swap-out 不减、swap-in 不加**（换出页仍占逻辑容量）。物理帧/swap 槽由 FPA 与 swap 分配器分别统计。 |
 | D12 | **raw #PF 上下文绝对禁止睡眠/块 I/O**；允许睡眠的取页/块 I/O/换入只能在 `ummu_fault_default` 经 priv shadow 正路执行（`exceptions_handler.cpp` 已实现该正路，详见 §6）。 |
 | D13 | `private_file_t` 播种源读的 C9 = **两个都是**：既不因读洞在源 inode 分配新页，也不向源 inode 回写/回填数据。 |
-| D14 | `readpage` / `read_kernel` 的负 errno 失败先用**专用测试期通用错误**（复用现有 UMMU `FETCH_PAGE` 类 KURD 的通用失败 reason，并保留原始 errno 进日志）；**0.2 收尾阶段统一编排清算 KURD**，AI 不自造新模块/事件拓扑。 |
+| D14 | `readpage` / `read_kernel` 的负 errno 失败先用**专用测试期通用错误**（复用现有 UMMU `FETCH_PAGE` 类通用失败语义，并保留原始 errno 进日志）；**0.2 收尾阶段统一收口错误码映射**，AI 不自造新模块/事件拓扑。 |
 | D15 | 遗留争议项 `release` 回调锁序 / `private_file_t` 字段命名 / i_size 与在途 #PF 收敛细节，等实现到对应切片时再定。 |
 
 > 以下 §2 之后是施工蓝图；标「**建议**」的是本文给出的方案，标「**待拍板**」的
@@ -102,7 +102,7 @@
 ### 2.3 空白清单（本文要补的）
 
 1. 三个 host 的**精确窗口切分**（RO / RW 文件段、文件尾碎屑、BSS）与 binding 布局；
-2. 每个 host 的 `chunk_load_or_found` 语义、锁、pin、失败 KURD；
+2. 每个 host 的 `chunk_load_or_found` 语义、锁、pin、失败错误码；
 3. `Inode` 后端页填充回调的签名与 tmpfs / RavenFS 分工；
 4. `private_file_t` 的字段、源 inode 生命周期、懒播种（fault 时读源）与零填充；
 5. 统一 klass 枚举、host 通用生命周期（`ummu_host_put` 不再假设 pure_mem_t）、
@@ -142,18 +142,18 @@ enum content_class_t : uint8_t {
 ```cpp
 struct content_host_ops {
     /* 必填：get-or-fill + pin。契约同 host.h 现有注释：
-     * 成功返回已 pin 的 chunk（*out_kurd = success）；
-     * 失败返回 nullptr 并写错误 KURD，不产生 pin；
+     * 成功返回已 pin 的 chunk（*out_rc = success）；
+     * 失败返回 nullptr 并写错误码，不产生 pin；
      * off 必须 4K 对齐且落在该宿主自己的窗口内
      * （pure/private 看 window_size；inode 看 i_size，忽略 window_size）。
      * 允许在用户进程上下文睡眠（后续块 I/O / 换入），但不得持 host.lock 睡眠。 */
     chunk* (*chunk_load_or_found)(content_host_t* h, uint64_t off,
-                                  KURD_t* out_kurd);
+                                  int* out_rc);
 
     /* 以下为后续切片（有真实实现才填，不填空桩）：
-     *   KURD_t (*evict)(content_host_t* h, chunk* c);    // anon→swap; file→丢弃/回写
-     *   KURD_t (*sync)(content_host_t* h, chunk* c);     // 文件脏页回写
-     *   KURD_t (*truncate)(content_host_t* h, ...);      // inode host 专用
+     *   int (*evict)(content_host_t* h, chunk* c);    // anon→swap; file→丢弃/回写
+     *   int (*sync)(content_host_t* h, chunk* c);     // 文件脏页回写
+     *   int (*truncate)(content_host_t* h, ...);      // inode host 专用
      */
 
     /* host.refcount 归零时的释放钩子（已拍板，D8）：
@@ -287,7 +287,7 @@ seg_bytes  = pages * 4K
   见 §7 状态机；不得在持 `host.lock` 时等待/睡眠。
 - **未命中**：锁外分配物理页 + 填充，锁内二次检查后插入 chunk；若竞争输掉，
   归还本地帧/记录、返回胜者（已 pin）。
-- **失败**：返回 nullptr + 错误 KURD；`out_kurd` 必须写（成功也写 success）。
+- **失败**：返回 nullptr + 错误码；`out_rc` 必须写（成功也写 success）。
 - **锁**：只持 `host.lock` 做树/状态/计数；分配、拷贝、块 I/O、换入/换出均在锁外。
   `host.lock` 内不得调用其它 host 的 ops（见 §5.2 源 inode 读取）。
 
@@ -325,7 +325,7 @@ struct private_file_t {
 ```
 
 - 创建：`ummu_host_private_file_create(inode_t* src, uint64_t source_off,
-  uint64_t file_bytes, uint64_t window_bytes, KURD_t&)`：
+  uint64_t file_bytes, uint64_t window_bytes, int&)`：
   - 校验 `source_off + file_bytes <= src->i_size`（按 i_lock 读快照）与
     `file_bytes <= window_bytes`；
   - `vfs_inode_get(src)`；分配并真构造 `private_file_t`（`new private_file_t{}`）；
@@ -382,7 +382,7 @@ struct private_file_t {
     - 扩 `i_size` 后，新映射/binding 与后续 #PF 自然按新 `i_size` 生效；
     - 缩 `i_size` 时释放 `>= align_up(new_size)` 的 chunk、页内尾零化；
     - 仍存活的旧 binding 访问到 `>= i_size` 的页：`chunk_load_or_found` 返回
-      错误 KURD，#PF 杀当前进程（等价 SIGBUS，0.2.x 无信号投递）；
+      错误码，#PF 杀当前进程（等价 SIGBUS，0.2.x 无信号投递）；
   - `find_binding` 只校验 binding 自身的 `[vbase, vbase+bytes)` 与 interval 范围，
     **不再读 `host->window_size`**（见 §3.2 `range_ok` 说明）；越界由 host 的
     `range_ok` / `chunk_load_or_found` 按自己权威口径拒绝。
@@ -425,7 +425,7 @@ struct inode_ops {
     命中 SWAPPED 只做既有页换入、未命中（洞）填 0；**绝不建新页/插入源树/回写源页**。
 - RavenFS 后续：`readpage` 按 extent 读设备填 `kva`（页缓存页）；`read_kernel`
   直读 extent 到 `kbuf`，不安装源页缓存记录。
-- `inode_host_chunk_load_or_found(h, off, out_kurd)`：
+- `inode_host_chunk_load_or_found(h, off, out_rc)`：
   1. 校验 `off` 对齐、`h->klass==CONTENT_INODE`、`off < i_size` 快照（忽略
      `host.window_size`）。
   2. 锁内查 `tree.pages.find(off)`：
@@ -434,7 +434,7 @@ struct inode_ops {
      - 未命中 → 锁外路径。
   3. 未命中（懒分配）：
      - 从 `host.lock` 外分配 1 页（order=0，`user_anonymous`，清零）；
-     - 调 `ino->i_op->readpage(ino, off, PHYACC_VA(pa))`；失败则释放帧、写错误 KURD、
+     - 调 `ino->i_op->readpage(ino, off, PHYACC_VA(pa))`；失败则释放帧、写错误码、
        返回 nullptr；
      - 锁内二次检查：若已有 RESIDENT chunk → 用胜者（pin++），释放本地帧；
        若仍无 → `new chunk{}` 填 `in_window_off=off, real_address=pa, order=0,
@@ -443,7 +443,7 @@ struct inode_ops {
   4. **预算**：对 tmpfs，只有「新建 chunk」（逻辑页从无到有）才需要检查/占用
      `max_pages` 容量（D11：驻留 + 已换出总和；`sb->s_lock` 下
      `nr_pages < max_pages`，缺口只补 1 页所以判断 1 页即可）。不足返回
-     `-ENOSPC` 类 KURD（包装为 UMMU KURD）；**不**先插入再回滚。
+     `-ENOSPC` 类错误码（包装为 UMMU 错误码）；**不**先插入再回滚。
      命中已有 `SWAPPED` chunk 走换入分支时**不占新容量、不检查 max_pages**；
      换入只申请物理帧（物理帧不足是另一类失败）。
 - **inode host 的 chunk 权限/写脏**：
@@ -452,7 +452,7 @@ struct inode_ops {
 - **inode host 与 tmpfs 页路径的统一（关键空白）**：
   - `tmpfs` 现有 `pin_page` / `alloc_zero_page` / `tmpfs_pages_read/write/truncate/
     fallocate` 都直接摸 `tree.pages`；建议抽出内部公共函数（例如
-    `tmpfs_chunk_find_or_create(ino, page_off, create, &chunk, &kurd)`）：
+    `tmpfs_chunk_find_or_create(ino, page_off, create, &chunk, &rc)`）：
     - `create=false`（`read()` 路径）：查树；命中 RESIDENT pin 返回；命中 SWAPPED
       调换入 helper；未命中返回 nullptr（read 按洞填零，不分配，保持现有契约）；
     - `create=true`（`write()` / `fallocate()` / `#PF` 的 `readpage`-miss 路径）：
@@ -515,11 +515,11 @@ int (*readpage)(inode_t* ino, uint64_t page_off, void* kva);
   6. 幂等：两个并发 #PF 对同一页可能都调用 `readpage`；回调不得依赖 chunk 已存在，
      重复执行安全（失败一个丢弃自己的帧即可）。
 - **错误映射（D14）**：host 把负 errno 包成一个**专用测试期通用错误**——复用
-  现有 UMMU `FETCH_PAGE` 类 KURD 的通用失败 reason（如
+  现有 UMMU `FETCH_PAGE` 类通用失败语义（如
   `UMMU_ERR::REASONS::PAGE_NOT_BACKED`），同时在日志里保留原始负 errno 以便定位；
-  代码注释标 `TODO(0.2 收尾: KURD 统一编排清算)`。**不自行发明新 module/event/
-  reason 拓扑**；0.2 收尾阶段再由设计方统一编排清算 KURD 枚举与映射。
-  `#PF` 路径收到错误 KURD 走 `ummu_fault_kill_current`；`user_mem` copy 路径按
+  代码注释标 `TODO(0.2 收尾: 旧错误码映射收口)`。**不自行发明新 module/event/
+  reason 拓扑**；0.2 收尾阶段再由设计方统一收口错误码映射枚举与映射。
+  `#PF` 路径收到错误码走 `ummu_fault_kill_current`；`user_mem` copy 路径按
   现有口径返回 `-EFAULT`/错误。
 - **i_size 并发**：调用前在 `i_lock` 读 `i_size` 快照并确认 `page_off < i_size`；
   回调完成回锁插入前重查 `i_size`——若期间被 truncate 缩到 `page_off` 之外，
@@ -603,7 +603,7 @@ ring3 #PF
        └─ ummu_fault_entry_stub（asm：cld → 栈对齐 → call handler）
             └─ ummu_fault_default (noreturn)
                  └─ ummu_faultin_page(req)   ← user_mem::ensure_page 复用同一核心
-                      ├─ req.host->ops->chunk_load_or_found(host, off, &kurd)
+                      ├─ req.host->ops->chunk_load_or_found(host, off, &rc)
                       │    （允许睡眠：块 I/O / swap-in / FAULTING 等待）
                       ├─ 几何裁剪（binding/vend/chunk order）
                       └─ ummu_chunk_map(as, host, chunk, ...) // 写 PTE + map_count + unpin
@@ -620,7 +620,7 @@ ring3 #PF
     `FAULTING` 等待；等待必须用**可睡眠等待**（`content_tree.page_wait`），
     **不得持 `host.lock` / `vm.lock` / `AddressSpace::lock` 或任何 IF=0 自旋锁睡眠**；
   - 成功 → `ummu_fault_resume_user` 回用户态重试；失败 → `ummu_fault_kill_current`
-    按 KURD 收割当前进程（0.2.x 无信号投递）；不得 panic。
+    按错误码收割当前进程（0.2.x 无信号投递）；不得 panic。
 - `user_mem::ensure_page` 走同一 `ummu_faultin_page` 核心；调用它之前必须保证当前
   是在**可睡眠的内核上下文**（syscall shadow / priv shadow，IF=1，不持自旋锁）。
   任何 raw IRQ / #PF 中断体 / IF=0 临界区都不得调用 `ummu_faultin_page` 或
@@ -630,7 +630,7 @@ ring3 #PF
 - `ummu_faultin_page` 其它契约：
   - 一个 chunk 覆盖 `2^order` 页时按 binding/vend 裁剪；Inode/private_file 首版
     `order=0`，pure_mem anon 默认 order 3→0；
-  - `chunk_load_or_found` 失败 KURD 原样透传；#PF 侧按现有
+  - `chunk_load_or_found` 失败错误码原样透传；#PF 侧按现有
     `ummu_fault_kill_current` 收割，user_mem copy 路径按现有口径返回 EFAULT/错误。
 
 ---
@@ -660,7 +660,7 @@ find(off):
   SWAPOUT flag               → 等换出落地（page_wait）→ 醒来重查
   SWAPPED                    → 换入：
        锁 host: state=SWAP_IN；解出 base_slot；放锁
-       分配 2^order 连续帧（失败：回退 state=SWAPPED、写 OOM KURD、返回 nullptr）
+       分配 2^order 连续帧（失败：回退 state=SWAPPED、写 OOM 错误码、返回 nullptr）
        提交 swap 读 I/O（槽 → 帧）
        完成后锁 host: real_address=帧 paddr; state=RESIDENT; 还 swap 槽；放锁
        wake_all(page_wait)
@@ -686,7 +686,7 @@ find(off):
     `tmpfs_readpage` 返回 0（页保持零）→ 插入 RESIDENT 零页 chunk → `max_pages`
     计费 +1；
   - 后续访问命中该 chunk 快路径，不再分配；
-  - `max_pages` 不足：`chunk_load_or_found` 返回 `-ENOSPC` KURD，#PF 杀当前进程
+  - `max_pages` 不足：`chunk_load_or_found` 返回 `-ENOSPC` 错误码，#PF 杀当前进程
     （0.2.x 无 SIGBUS；日志记明），**不**分配半页、**不** panic；
   - `read()` 路径对洞仍填零不分配（保持现有契约）；对已 SWAPPED 页必须换入后读。
 - 计费口径（**已拍板 D11：sb 下所有普通文件 content_tree 逻辑页总量 = 驻留 + 已换出**）：
@@ -790,9 +790,9 @@ find(off):
 > 原 8 项及后续追问均已拍板并写回 §1 / §5 / §6 / §7（D6–D15）。以下是施工时
 > 按切片再定的实现细节，不再阻塞本模型：
 
-1. **KURD**（D14）：`readpage` / `read_kernel` 负 errno 先用**测试期通用错误**
-   （复用现有 `FETCH_PAGE` / `PAGE_NOT_BACKED` 类通用失败 KURD，日志保留原始
-   errno，代码标 `TODO(0.2 收尾: KURD 统一编排清算)`）；0.2 收尾阶段统一编排
+1. **错误码**（D14）：`readpage` / `read_kernel` 负 errno 先用**测试期通用错误**
+   （复用现有 `FETCH_PAGE` / `PAGE_NOT_BACKED` 类通用失败错误码，日志保留原始
+   errno，代码标 `TODO(0.2 收尾: 旧错误码映射收口)`）；0.2 收尾阶段统一编排
    清算，不提前造枚举拓扑。
 2. **`private_file_t` 字段命名**（D15）：类型归属 VFS 侧已定；具体字段名
    （`source_inode` / `source_off` / `file_bytes` 等）在 H-4 实现时再微调。

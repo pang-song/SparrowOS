@@ -107,7 +107,7 @@ AP 收到 SIPI
         └─ APs_bringup: longmode checkpoint 超时 → return fatal（静默）
               └─ kinit: 只打一行 "...Failed maybe code bug"，继续跑
                     └─ create_first_kthread 向死核发 IPI，100 ms 无人消费
-                          └─ panic_v2(kurd = 0xd00000003000003f) → 全量转储
+                          └─ panic_v2(rc = 0xd00000003000003f) → 全量转储
 ```
 
 这是典型的**二次伤害**：真正的根因（引导段）被三处静默吞掉，最终以
@@ -342,7 +342,7 @@ MTL 上报 7 = `0b111` ⇒ `CR0 ← PE|MP|EM`：
 | `pemode_enter_checkpoint`（PA `0x00006010`） | `sw=2, flags=3, exc=5` | 进过保护模式、发生了 #GP |
 | `longmode_enter_checkpoint` | 全 0 | 从未进长模式 |
 | `g_wake_send_tsc[1..7]` | 只有 `[1]` 非 0 | 只给 pid1 发过 SIPI（后续全停） |
-| bbs `will` | `create_first_kthread: AP start failed kurd=0xd00000003000003f` | 最终遗言（不是根因） |
+| bbs `will` | `create_first_kthread: AP start failed rc=0xd00000003000003f` | 最终遗言（不是根因） |
 
 ---
 
@@ -367,7 +367,7 @@ SMP=6 dev_tools/tcg-trace/tcg-trace.sh --stop-on '##KSH_READY##'   # 期望 KSHE
 
 | 命令 | 结果 | 遗言 |
 |---|---|---|
-| `SMP=4` 修复前 | `RESULT=PANIC`（TIMEOUT 90s） | `will: create_first_kthread: AP start failed kurd=0xd00000003000003f`，`logical_cpus=4`，`whistle_x2apic_id=0` —— 与 LpVice 转储**一字不差** |
+| `SMP=4` 修复前 | `RESULT=PANIC`（TIMEOUT 90s） | `will: create_first_kthread: AP start failed rc=0xd00000003000003f`，`logical_cpus=4`，`whistle_x2apic_id=0` —— 与 LpVice 转储**一字不差** |
 | `SMP=4` 修复后 | `RESULT=KSHELL`（6 s） | — |
 | `SMP=6` / `SMP=2` 修复后 | `RESULT=KSHELL` | — |
 

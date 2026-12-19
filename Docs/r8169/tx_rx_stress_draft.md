@@ -179,7 +179,7 @@ while 剩余 > 0:
 失败时最后一行改为：
 
 ```
-[r8169] tx burst: failed at blocks=<b> done=<d>/<n> free_slots=<f> rc=0x<kurd>
+[r8169] tx burst: failed at blocks=<b> done=<d>/<n> free_slots=<f> rc=0x<rc>
 ```
 
 ### 3.6 验收判据（TX 单压）

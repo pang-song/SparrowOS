@@ -67,7 +67,7 @@ find_hcb_by_address()        用 heap_area 的 VA 连续性算线性下标
 ### 非目标
 
 - 不改变 1 bit = 8 B 的位图语义、`data_meta` 布局、next-fit 策略。
-- 不改变 `kalloc/kfree` 对外语义与现有 KURD 拓扑。
+- 不改变 `kalloc/kfree` 对外语义与现有负 errno 契约。
 - 不引入按需映射（主窗口在 boot 期一次性建好，恒映射）。
 
 ---

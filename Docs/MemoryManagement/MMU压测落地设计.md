@@ -33,9 +33,9 @@
 
 | 接口 | 做什么 | 前置条件 | 返回 |
 |---|---|---|---|
-| `Kspace_pinterval_alloc_and_map(iv, kurd)` | **自动分配 VA** + 插 VM_DESC + `enable_VMentry`（映射） | `iv.vpn==0`（自动）、`iv.ppn!=0`、`iv.npages!=0` | vbase（0=失败） |
-| `Kspace_phyaddr_direct_map(iv)` | 把**调用方指定**的 kernel VA 映射到 `iv.pbase()` | `iv.is_kernel_address()`、`npages!=0` | KURD |
-| `Kspace_phyaddr_direct_unmap(iv)` | vm_table remove + `disable_VMentry`（清 PTE、填 pak）→ 出锁 `broadcast_invalidate_tlb(pak)` | kernel VA | KURD |
+| `Kspace_pinterval_alloc_and_map(iv, rc)` | **自动分配 VA** + 插 VM_DESC + `enable_VMentry`（映射） | `iv.vpn==0`（自动）、`iv.ppn!=0`、`iv.npages!=0` | vbase（0=失败） |
+| `Kspace_phyaddr_direct_map(iv)` | 把**调用方指定**的 kernel VA 映射到 `iv.pbase()` | `iv.is_kernel_address()`、`npages!=0` | `int` 负 errno |
+| `Kspace_phyaddr_direct_unmap(iv)` | vm_table remove + `disable_VMentry`（清 PTE、填 pak）→ 出锁 `broadcast_invalidate_tlb(pak)` | kernel VA | `int` 负 errno |
 
 - 三接口内部：`interrupt_guard` + `kspace_pagetable_modify_lock`（保护「vm_table + 页表」原子性）。
 - **物理页由调用方给**：`alloc_and_map` 不会替你分配物理页（这正是"自己 FPA 圈地"的原因）。
@@ -49,7 +49,7 @@
 
 ## 2. 安全包线（怎么不把内核自己打死）
 
-1. **物理**：只用 `FreePagesAllocator::alloc(size, BUDDY_ALLOC_DEFAULT_FLAG, page_state_t::kernel_pinned, kurd)`
+1. **物理**：只用 `FreePagesAllocator::alloc(size, BUDDY_ALLOC_DEFAULT_FLAG, page_state_t::kernel_pinned, rc)`
    圈地，`FreePagesAllocator::free(base,size)` 归还。**内核映像在启动时已作为 used 排除在 BCB 空闲链之外**
    ⇒ FPA 不会吐出内核本体页。（stack_alloc 同款用法。）
 2. **虚拟**：只碰自己 alloc 的 VA。
@@ -104,7 +104,7 @@
 | **I-2** | `direct_map`/`direct_unmap` 基本往返（自选 VA band） | 全绿 |
 | **I-3** | **T-stale 单核**（同 VA 改投 A↔B） | 读到期望物理 |
 | **I-4** | **页尺寸阶梯 4KB / 2MB / 1GB**（强制覆盖 `_4lv_pte_4KB_` / `_4lv_pde_2MB_` / **`_4lv_pdpte_1GB_`** 的 set/clear + 对应粒度 invlpg）；含非对齐区间的自适应降级（同余拆分） | 各档 set/clear 正确、双窗口正确、大页**确实走 1GB 分支**（探针计数校验） |
-| **I-5** | 负例/边界：`npages=0`、非内核 VA、direct_map 到已被占 VA、重复 unmap、unmap 未映射 | 返回**特定 KURD fail，不 panic** |
+| **I-5** | 负例/边界：`npages=0`、非内核 VA、direct_map 到已被占 VA、重复 unmap、unmap 未映射 | 返回**契约声明的特定负 errno，不 panic** |
 | **I-6** | 泄漏对账：N 轮 map/unmap 后 FPA `alloc_count==free_count`、vm_table 无测试残留 desc | 账平 |
 | **I-PF** | **故意 #PF（终局）**：map→unmap→解引用 → 期望 `#WF#` 冻结 | 命中 #WF#（expected fault）|
 
@@ -174,7 +174,7 @@ slot/canary 调度测试语义——整段换成 MMU 场景。**旧场景由 git
 
 ## 9. 水位线（防 OOM）：总 FPA 预算的 75%
 
-- FPA 耗尽时 `alloc` 返回 `INVALID_ALLOC_BASE` + KURD fail（**不 panic**）。
+- FPA 耗尽时 `alloc` 返回 `INVALID_ALLOC_BASE` + 负 errno（**不 panic**）。
 - **水位线 = 现场算出总 FPA 预算 × 75%**（留 25% 给内核与其它子系统），测试自持 outstanding-bytes
   账本，到线即停分配（先 drain 再收）。
 - **前置**：当前 `总 FPA 预算`（`g_all_avaliable_mem_accumulate` / BCB 总 span）是**文件级 static、未暴露**，

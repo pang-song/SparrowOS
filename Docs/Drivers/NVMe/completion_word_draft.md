@@ -325,7 +325,7 @@ cmd_spcify [63:0] / result_type [67:64] / reserved [68:112] / status [113:127]
 | 字段 | 位 | 说明 |
 |---|---|---|
 | `cmd_spcify` | `[63:0]` | 不变 |
-| `result_type` | `[67:64]` | 追加 `host_abort = 3`（0=executed / 1=timeout / 2=not_success_kurd） |
+| `result_type` | `[67:64]` | 追加 `host_abort = 3`（0=executed / 1=timeout / 2=not_success_errno） |
 | `src` | `[71:68]` | **新增 4 位**：SRC 原文（0=INVALID / 1=DEVICE / 2=OFFLINE / 3=TIMEOUT） |
 | `reserved` | `[112:72]` | 41 位 |
 | `status` | `[127:113]` | 不变（15 位；仅 `src == DEVICE` 或 `result_type == command_executed` 时有效） |
@@ -346,7 +346,7 @@ cmd_spcify [63:0] / result_type [67:64] / reserved [68:112] / status [113:127]
 |---|---|---|---|---|
 | `SRC=DEVICE` | `command_executed` | `DEVICE` | CQE DW3[31:17] | 按 §5 白名单决定是否填 |
 | `SRC=HOST_ABORT_*` | `host_abort` | SRC 原文 | 0（不解释） | 0 |
-| 本地未提交 | `not_success_kurd` | `INVALID` | 0 | KURD 原始编码 |
+| 本地未提交 | `not_success_errno` | `INVALID` | 0 | `err_fields.err` 负 errno |
 
 调用方判据仍只有一条：`result_type != command_executed` 即失败；
 需要知道"为什么"时再读 `src`。**不允许**用 `status` 区分主机中止（它没有意义）。
@@ -412,7 +412,7 @@ read/write/flush/discard/write_zero/compare，以及 `NSs[]` + `BlockDeviceOps`�
 - `get_namespaces()` 全仓零调用；唯一活着的块路径是 `kblk::gendisk`（kshell `blk`、
   gpt、swap 都走它）；
 - 旧路径本来就丢弃返回值（`io_rwc.cpp:116/210/270`、`io_fdw.cpp:49`），
-  且 `io_fdw.cpp` 里 `fdw_result_kurd()` 去读一个永远不会拿到的 CQE——
+  且 `io_fdw.cpp` 里 `fdw_result_rc()` 去读一个永远不会拿到的 CQE——
   它已经是死代码，不是"待修的消费者"；
 - 留着它只会让"忠实透传 SRC"多出四个必然写错的点。
 
@@ -436,8 +436,7 @@ read/write/flush/discard/write_zero/compare，以及 `NSs[]` + `BlockDeviceOps`�
 
 剩下两处仍忽略返回值的 admin 调用点——`NVMe_init_and_shutdown.cpp:206`（HMB disable）与
 `io_queue_cmd.cpp:155/182`（Delete I/O SQ/CQ）——**不靠闸门解决**：它们本来就要在
-OFFLINING/SHUTTING_DOWN 里跑。要做的是把失败汇总进 offline 的 KURD
-（`ctrl_lifecycle_draft.md` §5 / §10 的 `io_queue_delete_fail` 等 reason），属于 lifecycle 的账。
+OFFLINING/SHUTTING_DOWN 里跑。要做的是把失败汇总进 offline 的返回码（`ctrl_lifecycle_draft.md` §5 / §10 所述旧 reason 已退役），属于 lifecycle 的账。
 
 ### 9.6 闸门只作用于 I/O 队列（qid != 0）
 

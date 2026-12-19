@@ -179,10 +179,10 @@ struct process {
 （见 `tls_fs_gs_0_1_draft.md` §7）。共用同一对原语，单独一拍提交：
 
 ```c
-// 返回 KURD；失败统一 -EFAULT（reason = EFAULT）
-KURD_t user_read_span(uint64_t user_va, void* kdst, uint64_t n);
-KURD_t user_write_span(uint64_t user_va, const void* ksrc, uint64_t n);
-KURD_t user_write_u64(uint64_t user_va, uint64_t value);
+// 返回负 errno；失败统一 -EFAULT
+int user_read_span(uint64_t user_va, void* kdst, uint64_t n);
+int user_write_span(uint64_t user_va, const void* ksrc, uint64_t n);
+int user_write_u64(uint64_t user_va, uint64_t value);
 ```
 
 实现要点：

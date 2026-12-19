@@ -274,7 +274,7 @@ Netty 的 PoolChunk 也有类似的"如何选路"问题。Netty 用的是 `min(v
 
 2. src/include/util/BuddyControlBlock_foundation_debug.h   → BCB_fnd_DeepFirst.h
    src/utils/BuddyControlBlock_foundation_debug.cpp        → BCB_fnd_DeepFirst.cpp
-   └─ Debug 实现迁移，保留 KURD 错误链 + 防御校验
+   └─ Debug 实现迁移，保留旧错误描述符错误链 + 防御校验
 
 3. src/include/util/BuddyControlBlock_foundation_release.h  → BCB_fnd_ShallowFirst.h
    src/utils/BuddyControlBlock_foundation_release.cpp       → BCB_fnd_ShallowFirst.cpp

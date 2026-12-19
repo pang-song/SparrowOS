@@ -155,7 +155,7 @@ mem_init():
 ### 4.2 FPA::Init()
 
 ```cpp
-KURD_t Init(strategy_t strategy, vm_interval* VM_intervals_bcbs_bitmap);
+int Init(strategy_t strategy, vm_interval* VM_intervals_bcbs_bitmap);
 ```
 
 1. 从 `all_pages_arr::free_segs_get()` 获取空闲段
@@ -241,13 +241,13 @@ bool can_alloc(uint8_t order) {
 { spintrylock_spin_guard _g(bcb.lock);
   if (bcb.dirty_count != 0) {
       // 极为严重的时序错误 → Panic::panic
-      KURD_t violation_kurd = default_fatal();
-      violation_kurd.event_code = EVENT_CODE_FREE;
-      violation_kurd.reason = CALL_VIOLATION;
+      int violation_rc = default_fatal();
+      violation_rc.event_code = EVENT_CODE_FREE;
+      violation_rc.reason = CALL_VIOLATION;
       Panic::panic(behaviors, "[FATAL][FPA::free] freeing into dirty BCB",
-                   nullptr, nullptr, violation_kurd);
+                   nullptr, nullptr, violation_rc);
   }
-  KURD_t bcb_kurd = bcb.free_buddy_way(base, size);
+  int bcb_rc = bcb.free_buddy_way(base, size);
   // ...
 }
 ```
@@ -257,12 +257,12 @@ bool can_alloc(uint8_t order) {
 ### 5.5 典型用法 (properties_modify_stage1)
 
 ```cpp
-KURD_t properties_modify_stage1() {
+int properties_modify_stage1() {
     // --- initramfs ---
     phymem_segment initramfs = {initramfs_file.pbase, initramfs_file.size};
     initramfs_file.pbase = FreePagesAllocator::alloc(...);
     PhyAddrAccessor::paddr_memcpy(initramfs_file.pbase, initramfs.start, initramfs.size);
-    uint64_t vbase = phyaddr_direct_map(&initramfs_file, &map_kurd);
+    uint64_t vbase = phyaddr_direct_map(&initramfs_file, &map_rc);
     tlb_full_flush();
     FreePagesAllocator::interval_clean(initramfs);  // 归还旧区间
 
@@ -277,7 +277,7 @@ KURD_t properties_modify_stage1() {
 
 ```cpp
 phyaddr_t alloc(uint64_t size, buddy_alloc_params params,
-                page_state_t interval_type, KURD_t& kurd);
+                page_state_t interval_type, int& rc);
 ```
 
 1. **状态检查**：`state != ACTIVE` → `Panic::panic(CALL_VIOLATION)`
@@ -303,7 +303,7 @@ phyaddr_t alloc(uint64_t size, buddy_alloc_params params,
 ### 6.2 free 流程
 
 ```cpp
-KURD_t free(phyaddr_t base, uint64_t size);
+int free(phyaddr_t base, uint64_t size);
 ```
 
 1. **状态检查**：`state != ACTIVE` → `Panic::panic(CALL_VIOLATION)`

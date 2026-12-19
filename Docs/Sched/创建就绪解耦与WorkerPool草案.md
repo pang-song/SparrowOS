@@ -65,10 +65,10 @@ task_state_t:
 
 ```cpp
 // 1. 改动 create_kthread：增加 park 变体
-uint64_t create_kthread(void *(*entry)(void *), void *arg, KURD_t *out_kurd);
+uint64_t create_kthread(void *(*entry)(void *), void *arg, int *out_rc);
   → 保持原语义不变（兼容旧代码）
 
-uint64_t create_kthread_parked(KURD_t *out_kurd);
+uint64_t create_kthread_parked(int *out_rc);
   → 新：分配资源但不设 entry/arg，不 set_ready
      task 状态 = blocked(no_job)
      栈保留，TCB 保留

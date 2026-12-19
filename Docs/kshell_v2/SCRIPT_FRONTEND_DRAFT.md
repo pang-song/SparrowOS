@@ -237,7 +237,7 @@ struct kshell_v2_frontend
    ```cpp
    // 在 kshell 线程内执行一条命令文本，走完整 parse → execute → commit → emit。
    // 禁止跨线程；禁止在 handler 内部重入。
-   static KURD_t run_line(const char* text);
+   static int run_line(const char* text);
    ```
 
    `on_end` 通过它执行公共的 `log flush`；`finish==RESET` 时再执行 `reset`。

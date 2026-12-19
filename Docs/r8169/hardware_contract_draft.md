@@ -29,7 +29,7 @@
 驱动实现 → r8169_abi → <stdint.h>/<stddef.h>
 ```
 
-契约家族**不 include** 平台抽象、KURD、调度器、锁、驱动实现，也不按世界宏分支。
+契约家族**不 include** 平台抽象、错误码/errno 体系、调度器、锁、驱动实现，也不按世界宏分支。
 因此 init.elf / kernel.elf / panic.elf 以及将来多份 Realtek 驱动可以共用同一份。
 
 ## 2. 与旧头文件的对应

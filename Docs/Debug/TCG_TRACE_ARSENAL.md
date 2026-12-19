@@ -208,7 +208,7 @@ trace-sym.py <trace> [--init init.elf] [--kernel kernel.elf]
 | 文件 | 生产者 | 何时有 | 内容 |
 |---|---|---|---|
 | `<tag>.trace` | QEMU `-D` | 总是 | in_asm 反汇编 + int 事件 + 寄存器 dump |
-| `<tag>.serial` | QEMU `-serial` | 总是 | 串口（结局/panic/KURD/栈回溯）|
+| `<tag>.serial` | QEMU `-serial` | 总是 | 串口（结局/panic/错误码/栈回溯）|
 | `<tag>.vmcore` | `qmp-dump-vmcore.py` | `--dump-vmcore`/`--mkcore` 且门控命中 | 官方 ELF（RAM 段 + 全 CPU NT_PRSTATUS）|
 | `<tag>.vmcore.regs` | 同上 | 同上 | HMP `info registers -a`（全 CPU 段基址）|
 | `<tag>.core` | `vmcore-mkcore.py`（`--mkcore`）| 有 `.vmcore` 时 | 虚拟视角 GDB core（稀疏，物理窗口）|
@@ -255,7 +255,7 @@ $SPARROW_DEBUG_STORE/            ← 默认 /mnt/huge_data/sparrowos_debug（独
 ## 5. 离线定位流程
 
 0. **看结局**：`grep '^TAG=' <log>`（**别用 `tail -1`**，见 §8）。
-1. **看 serial**：结局 + `PANIC:` + `[KURD]` + 栈回溯（`#N RIP Symbol`）。
+1. **看 serial**：结局 + `PANIC:` + `[ERROR]` + 栈回溯（`#N RIP Symbol`）。
 2. **精读 trace**：`trace-sym.py <tag>.trace --start kernel --only-domain kernel --src --out <tag>.kernel.src.log`
    —— 得到「符号+偏移 @ 源文件:行 + C++ 源码行」的可读流。
    原始定位：在 `.trace` 找首个异常事件（`^\s*\d+: v=` 行），其前一条 `IN:` 块即肇事 TB 反汇编。
