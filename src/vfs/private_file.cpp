@@ -75,6 +75,74 @@ void private_file_finalize(private_file_t* pf)
     delete pf;
 }
 
+struct pf_release_batch {
+    chunk* chunks[kReleaseBatch];
+    uint64_t keys[kReleaseBatch];
+    chunk* borrow_now[kReleaseBatch];
+    chunk* free_now[kReleaseBatch];
+    chunk* plain_now[kReleaseBatch];
+    unsigned n = 0, bn = 0, fn = 0, pn = 0;
+};
+
+/* 锁内收集 + erase（for_each 期间禁止 erase）并按 state 分类到本批。 */
+void pf_release_detach_batch_locked(private_file_t* pf, pf_release_batch* b)
+{
+    spinlock_interrupt_about_guard g(pf->host.lock);
+    pf->tree.pages.for_each([&](uint64_t key, chunk& c) {
+        b->keys[b->n] = key;
+        b->chunks[b->n++] = &c;
+        return b->n < kReleaseBatch;
+    });
+    for (unsigned i = 0; i < b->n; ++i) {
+        chunk* c = pf->tree.pages.erase(b->keys[i]);
+        b->chunks[i] = c;
+        if (c == nullptr) continue;
+        if (c->state() == ummu::chunk_state::borrowed) {
+            c->add_flag(ummu::chunk_flags::kDetached);
+            if (c->pin_count == 0 && c->map_count == 0) {
+                b->borrow_now[b->bn++] = c;
+            } else {
+                /* 在途 pin / 残留 PTE：保留源 borrow_count，等归零回调。 */
+                ++pf->orphan_borrowed;
+            }
+        } else if (c->state() == ummu::chunk_state::resident &&
+                   c->real_address != 0) {
+            b->free_now[b->fn++] = c;
+        } else {
+            b->plain_now[b->pn++] = c;
+        }
+    }
+}
+
+/* 锁外归还 borrow / 释放帧 / delete；不反向重入 private.host.lock。 */
+void pf_release_dispose_batch(inode_t* src, pf_release_batch* b)
+{
+    if (b->bn > 0) {
+        if (src != nullptr) {
+            spinlock_interrupt_about_guard sg(src->host.lock);
+            for (unsigned i = 0; i < b->bn; ++i) {
+                chunk* bsrc = chunk_borrow_source(*b->borrow_now[i]);
+                if (bsrc != nullptr && bsrc->borrow_count > 0) {
+                    --bsrc->borrow_count;
+                }
+            }
+        }
+        for (unsigned i = 0; i < b->bn; ++i) delete b->borrow_now[i];
+    }
+    for (unsigned i = 0; i < b->fn; ++i) {
+        chunk* c = b->free_now[i];
+        (void)FreePagesAllocator::free(
+            c->real_address, kPageSize << c->order(), /*exact=*/true);
+        delete c;
+    }
+    for (unsigned i = 0; i < b->pn; ++i) {
+        /* TODO(H-6: swap-release): SWAPPED/SWAP_IN → 还 swap 槽
+         * （SWAP_IN 先等落地）；FAULTING/SWAPOUT → 等在途操作后再
+         * 回收。绝不能把槽编码当物理帧 free。 */
+        delete b->plain_now[i];
+    }
+}
+
 /* ── release：host.refcount 归零时由 ummu 在 host.lock 释放后调用 ──
  * 顺序：批量摘 chunk（锁内收集/摘除）→ 锁外按 state 回收帧并 delete →
  * pages.clear → 摘反指链 → unpublish → vfs_inode_put(source_inode) → delete。
@@ -99,64 +167,10 @@ void private_file_release(content_host_t* h)
 
     /* 分批摘除：锁内收集 + erase（for_each 期间禁止 erase），锁外 free/delete。 */
     for (;;) {
-        chunk* batch[kReleaseBatch];
-        uint64_t batch_keys[kReleaseBatch];
-        chunk* borrow_now[kReleaseBatch];
-        chunk* free_now[kReleaseBatch];
-        chunk* plain_now[kReleaseBatch];
-        unsigned n = 0, bn = 0, fn = 0, pn = 0;
-        {
-            spinlock_interrupt_about_guard g(h->lock);
-            pf->tree.pages.for_each([&](uint64_t key, chunk& c) {
-                batch_keys[n] = key;
-                batch[n++] = &c;
-                return n < kReleaseBatch;
-            });
-            for (unsigned i = 0; i < n; ++i) {
-                chunk* c = pf->tree.pages.erase(batch_keys[i]);
-                batch[i] = c;
-                if (c == nullptr) continue;
-                if (c->state() == ummu::chunk_state::borrowed) {
-                    c->add_flag(ummu::chunk_flags::kDetached);
-                    if (c->pin_count == 0 && c->map_count == 0) {
-                        borrow_now[bn++] = c;
-                    } else {
-                        /* 在途 pin / 残留 PTE：保留源 borrow_count，等归零回调。 */
-                        ++pf->orphan_borrowed;
-                    }
-                } else if (c->state() == ummu::chunk_state::resident &&
-                           c->real_address != 0) {
-                    free_now[fn++] = c;
-                } else {
-                    plain_now[pn++] = c;
-                }
-            }
-        }
-        if (n == 0) break;
-        if (bn > 0) {
-            if (src != nullptr) {
-                spinlock_interrupt_about_guard sg(src->host.lock);
-                for (unsigned i = 0; i < bn; ++i) {
-                    chunk* bsrc = chunk_borrow_source(*borrow_now[i]);
-                    if (bsrc != nullptr && bsrc->borrow_count > 0) {
-                        --bsrc->borrow_count;
-                    }
-                }
-            }
-            for (unsigned i = 0; i < bn; ++i) delete borrow_now[i];
-        }
-        for (unsigned i = 0; i < fn; ++i) {
-            chunk* c = free_now[i];
-            (void)FreePagesAllocator::free(
-                c->real_address, kPageSize << c->order(), /*exact=*/true);
-            delete c;
-        }
-        for (unsigned i = 0; i < pn; ++i) {
-            /* TODO(H-6: swap-release): SWAPPED/SWAP_IN → 还 swap 槽
-             * （SWAP_IN 先等落地）；FAULTING/SWAPOUT → 等在途操作后再
-             * 回收。绝不能把槽编码当物理帧 free。 */
-            delete plain_now[i];
-        }
+        pf_release_batch b{};
+        pf_release_detach_batch_locked(pf, &b);
+        if (b.n == 0) break;
+        pf_release_dispose_batch(src, &b);
     }
 
     {
@@ -176,7 +190,6 @@ void private_file_release(content_host_t* h)
     }
     if (finalize) private_file_finalize(pf);
 }
-
 
 namespace {
 const content_host_ops g_private_file_host_ops = {

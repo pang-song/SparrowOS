@@ -1,12 +1,77 @@
 /* ────────────────────────────────────────────────────────────────────────
  * vfs/private_file_premap.cpp — private_file_t MAP_PRIVATE 只读提前罩
  *
- * 原样搬迁自 private_file.cpp（C1 纯移动，无行为变化）。
+ * 原样搬迁自 private_file.cpp（C1 纯移动，C2 行为等价重构降嵌套）。
  * ──────────────────────────────────────────────────────────────────────── */
 
 #include "private_file_internal.h"
 
 using namespace private_file_detail;
+
+namespace {
+
+struct pf_premap_range {
+    uint64_t scan_lo;
+    uint64_t scan_hi;
+    uint64_t source_off;
+    uint64_t eff_bytes;
+    uint64_t full_file;
+};
+
+struct pf_premap_slot {
+    uint64_t pf_off;
+    uint64_t vbase;
+    uint64_t vend;
+    pgaccess prot;
+};
+
+/* 单页资格：resident order=0 整页、落在扫描区间与 [0, eff_bytes/file_bytes) 内。 */
+bool pf_premap_eligible(const chunk* sc, uint64_t c_off,
+                        const pf_premap_range& rg)
+{
+    if (sc == nullptr || sc->state() != ummu::chunk_state::resident ||
+        sc->real_address == 0 || sc->order() != 0) {
+        return false;
+    }
+    const uint64_t c_lo = c_off;
+    const uint64_t c_hi =
+        (c_lo > UINT64_MAX - kPageSize) ? UINT64_MAX : c_lo + kPageSize;
+    if (c_lo < rg.scan_lo || c_hi > rg.scan_hi) return false;
+    const uint64_t pf_off = c_lo - rg.source_off;
+    return pf_off <= rg.eff_bytes - kPageSize &&
+           pf_off <= rg.full_file - kPageSize;
+}
+
+/* 单页映射：phys/边界校验、强制只读、ummu_chunk_map（pin 恰消费一次）。 */
+void pf_premap_map_one(private_file_t* pf, AddressSpace* as, chunk* alias,
+                       const pf_premap_slot& slot)
+{
+    const uint64_t phys = chunk_phys_base(*alias);
+    const uint64_t va = slot.vbase + slot.pf_off;
+    if (phys == 0 || va < slot.vbase || va > slot.vend ||
+        slot.vend - va < kPageSize) {
+        ummu_chunk_put(&pf->host, alias, 0);
+        return;
+    }
+    pgaccess ro = slot.prot;
+    ro.is_writeable = 0;   /* 借用别名永远只读映射 */
+    ummu_chunk_map_req req{};
+    req.as        = as;
+    req.host      = &pf->host;
+    req.c         = alias;
+    req.vbase     = va;
+    req.phys_base = phys;
+    req.npages    = 1;
+    req.prot      = ro;
+    req.host_off  = slot.pf_off;
+    ummu_chunk_map_result mr{};
+    /* ummu_chunk_map 进入映射阶段后无论成败恰好消费一次 pin；单页
+     * 失败只跳过该页（alias 记录保留给后续 #PF/失效回收），不使
+     * 整个 mmap 失败。 */
+    (void)ummu_chunk_map(&req, &mr);
+}
+
+} // namespace
 
 /* ── S3a：MAP_PRIVATE 只读提前罩 ──
  * 扫描源 inode 在 pf 窗口内现成 RESIDENT order=0 且整页有效的 chunk，
@@ -49,6 +114,8 @@ int vfs_private_premap_resident(private_file_t* pf, AddressSpace* as,
 
     const uint64_t scan_lo = pf->source_off;
     const uint64_t scan_hi = pf->source_off + hi_off;
+    const pf_premap_range rg{scan_lo, scan_hi, pf->source_off, eff_bytes,
+                             full_file};
     constexpr uint32_t kBatch = 32;
     ummu_resident_snap snaps[kBatch];
     uint64_t cursor = scan_lo;
@@ -64,24 +131,9 @@ int vfs_private_premap_resident(private_file_t* pf, AddressSpace* as,
             chunk* sc = snaps[i].c;   /* 已 pin，本路径必须消费一次 */
             chunk* alias = nullptr;
             uint64_t pf_off = 0;
-            bool eligible = false;
-
-            if (sc != nullptr && sc->state() == ummu::chunk_state::resident &&
-                sc->real_address != 0 && sc->order() == 0) {
-                const uint64_t c_lo = snaps[i].off;
-                const uint64_t c_hi =
-                    (c_lo > UINT64_MAX - kPageSize) ? UINT64_MAX
-                                                    : c_lo + kPageSize;
-                if (c_lo >= scan_lo && c_hi <= scan_hi) {
-                    pf_off = c_lo - pf->source_off;
-                    if (pf_off <= eff_bytes - kPageSize &&
-                        pf_off <= full_file - kPageSize) {
-                        eligible = true;
-                    }
-                }
-            }
-
+            const bool eligible = pf_premap_eligible(sc, snaps[i].off, rg);
             if (eligible) {
+                pf_off = snaps[i].off - pf->source_off;
                 bool fatal = false;
                 alias = private_file_borrow_alias(pf, pf_off, &fatal);
                 (void)fatal;   /* best-effort：失败/不可借用跳过本页 */
@@ -91,30 +143,8 @@ int vfs_private_premap_resident(private_file_t* pf, AddressSpace* as,
             if (sc != nullptr) ummu_chunk_put(&src->host, sc, 0);
 
             if (alias == nullptr) continue;
-
-            const uint64_t phys = chunk_phys_base(*alias);
-            const uint64_t va = vbase + pf_off;
-            if (phys == 0 || va < vbase || va > vend ||
-                vend - va < kPageSize) {
-                ummu_chunk_put(&pf->host, alias, 0);
-                continue;
-            }
-            pgaccess ro = prot;
-            ro.is_writeable = 0;   /* 借用别名永远只读映射 */
-            ummu_chunk_map_req req{};
-            req.as        = as;
-            req.host      = &pf->host;
-            req.c         = alias;
-            req.vbase     = va;
-            req.phys_base = phys;
-            req.npages    = 1;
-            req.prot      = ro;
-            req.host_off  = pf_off;
-            ummu_chunk_map_result mr{};
-            /* ummu_chunk_map 进入映射阶段后无论成败恰好消费一次 pin；单页
-             * 失败只跳过该页（alias 记录保留给后续 #PF/失效回收），不使
-             * 整个 mmap 失败。 */
-            (void)ummu_chunk_map(&req, &mr);
+            const pf_premap_slot slot{pf_off, vbase, vend, prot};
+            pf_premap_map_one(pf, as, alias, slot);
         }
 
         if (cursor >= scan_hi) break;
