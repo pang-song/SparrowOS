@@ -21,10 +21,14 @@
 struct process;
 
 struct process_release_report {
-    bool     failed    = false;
-    uint16_t reason    = 0;   // release_user_process_results::FAIL_REASONS
-    uint64_t inner_raw = 0;   // 首个内层失败 KURD 的原始值（诊断用）
+    bool failed = false;
+    int  err    = 0;   // 首个失败负 errno（细节已由失败点日志记录）
 };
 
-/* 拆掉 PCB 持有的全部资源；结束后 PCB 本身被 delete，指针失效。 */
+/* 拆掉 PCB 持有的全部资源；结束后 PCB 本身被 delete，指针失效。
+ *
+ * 契约：
+ *   无返回值；部分步骤失败不中断后续释放，report（可为 nullptr）记录首个
+ *   失败负 errno（当前可能为 -EIO / -EBUSY / -ESRCH）。失败副作用已尽量
+ *   回滚，但该失败路径本身属于收尸异常，调用方应打日志/上报而非静默。 */
 void process_release_resources(process* p, process_release_report* report);

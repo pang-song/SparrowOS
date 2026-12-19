@@ -216,7 +216,7 @@ KURD_t NVMe_Controller::Init(uint64_t flags)
         thread_args[i].node_index  = i;
         thread_args[i].ctrl        = node_array[i].controller;
 
-        KURD_t kurd;
+        int spawn_rc = 0;
         kthread_creating_package pkg{};
         char thread_name[32];
         klog::format_to(thread_name, sizeof(thread_name), "nvme_init_%u", (unsigned)i);
@@ -228,9 +228,10 @@ KURD_t NVMe_Controller::Init(uint64_t flags)
         pkg.args[4]    = 0;
         pkg.launch_pid = fast_get_processor_id();
         pkg.name       = thread_name;
-        tids[i] = creat_kthread(&pkg, &kurd);
-        if (tids[i] == INVALID_TID || error_kurd(kurd)) {
-            pr_err("[NVMe] Failed to spawn init thread for node %u\n", (uint32_t)i);
+        tids[i] = creat_kthread(&pkg, &spawn_rc);
+        if (tids[i] == INVALID_TID || spawn_rc < 0) {
+            pr_err("[NVMe] Failed to spawn init thread for node %u rc=%d\n",
+                   (uint32_t)i, spawn_rc);
             // 未真正启动，计入失败
         } else {
             spawned++;
@@ -250,9 +251,9 @@ KURD_t NVMe_Controller::Init(uint64_t flags)
         }
 
         zombie_observe_results_t z_result;
-        uint64_t raw;
+        uint64_t raw = 0;
         do {
-            raw = zombie_observe(tids[i], &z_result);
+            (void)zombie_observe(tids[i], &z_result, &raw);
         } while (z_result == ZOMBIE_ALIVE);
 
         if (z_result == ZOMBIE_TID_NOT_FOUND) {
@@ -268,9 +269,10 @@ KURD_t NVMe_Controller::Init(uint64_t flags)
             fail_count++;
         }
 
-        ckurd rel_result = release_kthread(tids[i]);
-        if (error_kurd(raw_analyze(rel_result))) {
-            pr_warn("[NVMe] release_kthread(%lu) failed\n", (uint64_t)tids[i]);
+        int rel_rc = release_kthread(tids[i]);
+        if (rel_rc < 0) {
+            pr_warn("[NVMe] release_kthread(%lu) failed rc=%d\n",
+                    (uint64_t)tids[i], rel_rc);
         }
     }
 
@@ -502,7 +504,7 @@ void nvme_parallel_init_all()
             continue;
         }
 
-        KURD_t kurd;
+        int spawn_rc = 0;
         kthread_creating_package pkg{};
         char thread_name[32];
         klog::format_to(thread_name, sizeof(thread_name), "nvme_init_%u", (unsigned)i);
@@ -514,9 +516,10 @@ void nvme_parallel_init_all()
         pkg.args[4]    = 0;
         pkg.launch_pid = fast_get_processor_id();
         pkg.name       = thread_name;
-        tids[i] = creat_kthread(&pkg, &kurd);
-        if (tids[i] == INVALID_TID || error_kurd(kurd)) {
-            pr_err("[NVMe] Failed to spawn init thread for node %u\n", (uint32_t)i);
+        tids[i] = creat_kthread(&pkg, &spawn_rc);
+        if (tids[i] == INVALID_TID || spawn_rc < 0) {
+            pr_err("[NVMe] Failed to spawn init thread for node %u rc=%d\n",
+                   (uint32_t)i, spawn_rc);
             board[i] = NVME_BOARD_FAIL;
         } else {
             spawned++;
@@ -596,7 +599,7 @@ void nvme_parallel_shutdown_all()
         args[slot].ctrl       = ctrl;
         args[slot].report     = &board[slot];
 
-        KURD_t kurd;
+        int spawn_rc = 0;
         kthread_creating_package pkg{};
         char thread_name[32];
         klog::format_to(thread_name, sizeof(thread_name), "nvme_shutdown_%u", (unsigned)i);
@@ -608,9 +611,10 @@ void nvme_parallel_shutdown_all()
         pkg.args[4]    = 0;
         pkg.launch_pid = fast_get_processor_id();
         pkg.name       = thread_name;
-        tids[slot] = creat_kthread(&pkg, &kurd);
-        if (tids[slot] == INVALID_TID || error_kurd(kurd)) {
-            pr_err("[NVMe] Failed to spawn shutdown thread for node %u\n", (uint32_t)i);
+        tids[slot] = creat_kthread(&pkg, &spawn_rc);
+        if (tids[slot] == INVALID_TID || spawn_rc < 0) {
+            pr_err("[NVMe] Failed to spawn shutdown thread for node %u rc=%d\n",
+                   (uint32_t)i, spawn_rc);
             board[slot] = NVME_BOARD_FAIL;
         } else {
             spawned++;

@@ -465,9 +465,9 @@ void i8042_led_worker_init(){
     pkg.args[0]  = (uint64_t)nullptr;
     pkg.launch_pid = 0;
     pkg.name = "i8042_led";
-    KURD_t kurd{};
-    i8042_led_tid = creat_kthread(&pkg, &kurd);
-    if(error_kurd(kurd) || i8042_led_tid == INVALID_TID){
+    int spawn_rc = 0;
+    i8042_led_tid = creat_kthread(&pkg, &spawn_rc);
+    if(spawn_rc < 0 || i8042_led_tid == INVALID_TID){
         i8042_led_tid = INVALID_TID;
     }
 }
@@ -687,9 +687,9 @@ uint64_t i8042_spawn_bringup(){
     pkg.launch_pid = 0;     // 仅初始落点（BSP），不代表 pin
     pkg.affinity   = 0;     // 允许迁移：bring-up 与 LED worker 都不 pin
     pkg.name       = "i8042_bringup";
-    KURD_t kurd{};
-    uint64_t tid = creat_kthread(&pkg, &kurd);
-    if(error_kurd(kurd) || tid == INVALID_TID){
+    int spawn_rc = 0;
+    uint64_t tid = creat_kthread(&pkg, &spawn_rc);
+    if(spawn_rc < 0 || tid == INVALID_TID){
         return INVALID_TID;
     }
     return tid;
@@ -701,9 +701,9 @@ void i8042_wait_bringup(uint64_t tid){
         return;
     }
     zombie_observe_results_t zr;
-    uint64_t raw;
+    uint64_t raw = 0;
     do {
-        raw = zombie_observe(tid, &zr);
+        (void)zombie_observe(tid, &zr, &raw);
     } while(zr == ZOMBIE_ALIVE);
 
     if(zr == ZOMBIE_TID_NOT_FOUND){
@@ -718,8 +718,9 @@ void i8042_wait_bringup(uint64_t tid){
                 (unsigned)i8042_controller_ok, (unsigned)i8042_present);
     }
 
-    ckurd rel = release_kthread(tid);
-    if(error_kurd(raw_analyze(rel))){
-        pr_warn("[i8042] release_kthread(%llu) failed\n", (unsigned long long)tid);
+    int rel_rc = release_kthread(tid);
+    if(rel_rc < 0){
+        pr_warn("[i8042] release_kthread(%llu) failed rc=%d\n",
+                (unsigned long long)tid, rel_rc);
     }
 }

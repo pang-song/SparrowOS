@@ -16,6 +16,7 @@
  *   回调 sched_timer_wake_task 只做「set_ready + 入就绪队列」，不扫描、不分配。
  * ========================================================================== */
 
+#include <cerrno>
 #include "Scheduler/per_processor_scheduler.h"
 #include "Scheduler/kthread_abi.h"
 #include "Scheduler/bq_system.h"
@@ -41,41 +42,15 @@ spinlock_cpp_t global_tid_lock;
 uint64_t global_tid_counter = 0;
 
 
-static inline KURD_t kthreads_default_kurd()
+[[noreturn]] static inline void panic_state_failed(x64_standard_context_v2* frame,
+                                                    const char* what)
 {
-    return KURD_t(0, 0, module_code::SCHEDULER, Scheduler::KTHREADS, 0, 0, err_domain::CORE_MODULE);
+    panic_v2(frame, "%s: set_state failed", what);
 }
 
-static inline KURD_t make_kthreads_fatal(
-    uint8_t event_code, 
-    uint16_t reason
-)
+[[noreturn]] static inline void panic_state_failed(const char* what)
 {
-    KURD_t kurd = kthreads_default_kurd();
-    kurd.event_code = event_code;
-    kurd.reason = reason;
-    return set_fatal_result_level(kurd);
-}
-
-static inline KURD_t make_kthreads_set_state_fatal()
-{
-    return make_kthreads_fatal(
-        Scheduler::KTHREADS_EVENTS::EVENT_CODE_SET_STATE,
-        Scheduler::KTHREADS_EVENTS::COMMON_FATAL_REASONS::STATE_TRANSITION_FAIL);
-}
-
-[[noreturn]] static inline void panic_with_kurd(x64_standard_context_v2 *frame, KURD_t kurd,char*message=nullptr)
-{
-    panic_v2(frame, "%s kurd=0x%llx",
-             (message ? message : "(no message)"),
-             (unsigned long long)kurd_get_raw(kurd));
-}
-
-[[noreturn]] static inline void panic_with_kurd(KURD_t kurd,char*message=nullptr)
-{
-    panic_v2(nullptr, "%s kurd=0x%llx",
-             (message ? message : "(no message)"),
-             (unsigned long long)kurd_get_raw(kurd));
+    panic_v2(nullptr, "%s: set_state failed", what);
 }
 
 } // namespace
@@ -87,10 +62,7 @@ static inline KURD_t make_kthreads_set_state_fatal()
 void save_user_frame_to_uctx(task* task_ptr, x64_standard_context_v2* frame)
 {
     if (task_ptr == nullptr || frame == nullptr || task_ptr->uctx == nullptr) {
-        KURD_t fatal = make_kthreads_fatal(
-            Scheduler::KTHREADS_EVENTS::EVENT_CODE_KTHREAD_COMMON_SAVE,
-            Scheduler::KTHREADS_EVENTS::COMMON_FATAL_REASONS::NULL_RUNNING_TASK);
-        panic_with_kurd(frame, fatal, (char*)"save_user_frame_to_uctx: null uctx");
+        panic_v2(frame, "save_user_frame_to_uctx: null uctx");
     }
     task_ptr->uctx->xtd_ctx = *frame;
     task_ptr->choose = task::ctx_choose::u_ctx;
@@ -98,21 +70,15 @@ void save_user_frame_to_uctx(task* task_ptr, x64_standard_context_v2* frame)
 void kthread_common_save(x64_standard_context_v2*frame,bool expect_running,task* task_ptr)
 {
     if (!task_ptr) {
-        KURD_t fatal = make_kthreads_fatal(
-            Scheduler::KTHREADS_EVENTS::EVENT_CODE_KTHREAD_COMMON_SAVE,
-            Scheduler::KTHREADS_EVENTS::COMMON_FATAL_REASONS::NULL_RUNNING_TASK);
         WRAITH_LOG("KS0 null-task pid=%u cs=%llx rip=%llx rsp=%llx gs=%llx\n",
             (unsigned)fast_get_processor_id(),
             (unsigned long long)frame->core_ctx.idtctx.iret.cs,
             (unsigned long long)frame->core_ctx.idtctx.iret.rip,
             (unsigned long long)frame->core_ctx.idtctx.iret.rsp,
             (unsigned long long)wraith::gs_now());
-        panic_with_kurd(frame, fatal, (char*)"kthread_common_save: null running task");
+        panic_v2(frame, "kthread_common_save: null running task");
     }
     if (expect_running && task_ptr->get_state() != task_state_t::running) {
-        KURD_t fatal = make_kthreads_fatal(
-            Scheduler::KTHREADS_EVENTS::EVENT_CODE_KTHREAD_COMMON_SAVE,
-            Scheduler::KTHREADS_EVENTS::COMMON_FATAL_REASONS::BAD_TASK_STATE);
         WRAITH_LOG("KS1 bad-state pid=%u tsk=%llx cs=%llx rip=%llx rsp=%llx gs=%llx\n",
             (unsigned)fast_get_processor_id(),
             (unsigned long long)(uint64_t)task_ptr,
@@ -120,7 +86,7 @@ void kthread_common_save(x64_standard_context_v2*frame,bool expect_running,task*
             (unsigned long long)frame->core_ctx.idtctx.iret.rip,
             (unsigned long long)frame->core_ctx.idtctx.iret.rsp,
             (unsigned long long)wraith::gs_now());
-        panic_with_kurd(frame, fatal, (char*)"kthread_common_save: not running");
+        panic_v2(frame, "kthread_common_save: not running");
     }
     task_ptr->task_event_shift(task::event_type_t::offline);
     
@@ -136,9 +102,6 @@ void kthread_common_save(x64_standard_context_v2*frame,bool expect_running,task*
             vaddr_t stack_top   = task_ptr->priv_stack_base;
             vaddr_t rsp=frame->core_ctx.fred.rsp;
             if (rsp > stack_bottom || rsp < stack_top) {
-                KURD_t fatal = make_kthreads_fatal(
-                    Scheduler::KTHREADS_EVENTS::EVENT_CODE_KTHREAD_COMMON_SAVE,
-                    Scheduler::KTHREADS_EVENTS::COMMON_FATAL_REASONS::PRIVCTX_STACKPTR_OOR);
                 // 栈指针越界 = 上下文已被踩（WRAITH 受害链常见首爆）——先落证再 panic。
                 WRAITH_LOG("KS2 STACK-OOR pid=%u tsk=%llx rsp=%llx sbase=%llx spg=%u top=%llx bot=%llx rip=%llx cs=%llx gs=%llx\n",
                     (unsigned)fast_get_processor_id(),
@@ -151,7 +114,7 @@ void kthread_common_save(x64_standard_context_v2*frame,bool expect_running,task*
                     (unsigned long long)frame->core_ctx.idtctx.iret.rip,
                     (unsigned long long)frame->core_ctx.idtctx.iret.cs,
                     (unsigned long long)wraith::gs_now());
-             panic_with_kurd(frame, fatal, (char*)"kthread_common_save: stack ptr OOR");
+             panic_v2(frame, "kthread_common_save: stack ptr OOR");
             }
             task_ptr->priv_ctx = *frame;
             task_ptr->priv_ctx.core_ctx.idtctx.iret.cs&=0xffff;
@@ -170,72 +133,55 @@ void kthread_common_save(x64_standard_context_v2*frame,bool expect_running,task*
 //
 // 同核不投：调用者本身就在这颗核上，它返回路径（系统调用返回 / 内核线程
 // 继续执行）迟早经过调度点，再发 IPI 只是给本核插一个无意义的中断。
-KURD_t task_publish_ready(task* t, uint32_t pid, bool kick_immediate,
-                          const KURD_t& state_fail_kurd)
+int task_publish_ready(task* t, uint32_t pid, bool kick_immediate)
 {
     per_processor_scheduler* target = get_other_scheduler(pid);
 
     // ⑥ 状态机：init → ready。发布点之前完成，失败则任务停在 init，不误入队。
     {
         spinlock_interrupt_about_guard g(t->task_lock);
-        if (!t->set_ready()) return state_fail_kurd;
+        if (!t->set_ready()) return -EIO;
     }
 
-    // ⑦ 插入目标 ready_queue。入队失败原样返回（调用方 / 调用栈自行判 error_kurd）。
-    KURD_t kurd;
+    // ⑦ 插入目标 ready_queue。入队失败原样返回。
+    int rc = 0;
     {
         spinlock_interrupt_about_guard g(target->sched_lock);
-        kurd = target->insert_ready_task(t, false);
+        rc = target->insert_ready_task(t, false);
     }
-    if (error_kurd(kurd)) return kurd;
+    if (rc < 0) return rc;
 
     // ⑧ 可选：立刻踢目标核。放在两把锁之外 —— send_resched_ipi 只写 ICR 不等结果，
     //    没必要在 task_lock/sched_lock 临界区里做 MMIO（与 bq_flush_pending 同纪律）。
     if (kick_immediate && pid != fast_get_processor_id())
         send_resched_ipi(pid);
 
-    return kurd;
+    return 0;
 }
 
-KURD_t task_launch(task *t, uint32_t pid, bool kick_immediate)
+int task_launch(task *t, uint32_t pid, bool kick_immediate)
 {//还是要符合从内核上下文线程开始，以及基础iret_complex校验的
-    namespace ev = Scheduler::KTHREADS_EVENTS;
-    namespace fr = ev::task_launch_results::FAIL_REASONS;
-
-    auto mkfail = [&]() -> KURD_t {
-        KURD_t k = KURD_t(result_code::FAIL, 0, module_code::SCHEDULER,
-            Scheduler::KTHREADS, ev::EVENT_CODE_TASK_LAUNCH,
-            level_code::ERROR, err_domain::CORE_MODULE);
-        return k;
-    };
+    if (t == nullptr) return -EINVAL;
 
     // ① TID 有效性
     if(t->get_tid()==INVALID_TID){
-        KURD_t k = mkfail();
-        k.reason = fr::INVALID_TID;
-        return k;
+        return -EINVAL;
     }
 
     // ①' 身份必须已声明（fail-safe：漏写身份的线程不发布）
     if (t->task_class == task::task_class_t::unset) {
-        KURD_t k = mkfail();
-        k.reason = fr::TASK_CLASS_UNSET;
-        return k;
+        return -EINVAL;
     }
 
     // ② rip、rsp 必须在内核地址空间
     if(!is_addr_kernel_address((void*)t->priv_ctx.core_ctx.idtctx.iret.rip)||
        !is_addr_kernel_address((void*)t->priv_ctx.core_ctx.idtctx.iret.rsp)){
-        KURD_t k = mkfail();
-        k.reason = fr::TARGET_NOT_KERNEL_ADDR;
-        return k;
+        return -EINVAL;
     }
 
     // ③ 初始上下文必须是从内核态开始的 priv 上下文
     if(t->choose!=task::ctx_choose::priv){
-        KURD_t k = mkfail();
-        k.reason = fr::NOT_PRIV_CTX;
-        return k;
+        return -EINVAL;
     }
 
     // ④ [affinity] 创建期亲和：掩码非 0 时，首发目标核必须在掩码内。
@@ -243,17 +189,13 @@ KURD_t task_launch(task *t, uint32_t pid, bool kick_immediate)
     //    掩码本身的高位合法性由 creat_kthread 提前拒绝；这里只需查成员关系。
     if (t->affinity != 0) {
         if (pid >= 64 || (t->affinity & (1ull << pid)) == 0) {
-            KURD_t k = mkfail();
-            k.reason = fr::LAUNCH_CPU_NOT_IN_AFFINITY;
-            return k;
+            return -EINVAL;
         }
     }
 
     // ⑤~⑦ 目标处理器发布：init → ready → 插入其 ready_queue。
     //     （尾段与 user_task_launch 共用，见 task_publish_ready）
-    KURD_t state_fail = mkfail();
-    state_fail.reason = fr::STATE_TRANSITION_FAIL;
-    return task_publish_ready(t, pid, kick_immediate, state_fail);
+    return task_publish_ready(t, pid, kick_immediate);
 }
 // 同任务就地落地（prev == to_run）时 next_task_with_routine() 会正常返回，
 // 由 ivec 继续 iretq；因此本函数不能标 [[noreturn]]。
@@ -266,7 +208,7 @@ void kthread_yield_true_enter(x64_standard_context_v2*context)
         spinlock_interrupt_about_guard g(yield_task->task_lock);
         kthread_common_save(context,true,yield_task);
         if (!yield_task->set_ready())
-            panic_with_kurd(context, make_kthreads_set_state_fatal());
+            panic_state_failed(context, "yield");
     }
     if(!scheduler.is_the_idle_task(yield_task))
     {
@@ -330,11 +272,7 @@ extern "C" void resched(x64_standard_context_v2 *frame)
             (unsigned long long)cur_rsp,
             (unsigned long long)wraith::gs_now(),
             (unsigned long long)(uint64_t)cur_task);
-        panic_with_kurd(frame,
-            make_kthreads_fatal(
-                Scheduler::KTHREADS_EVENTS::EVENT_CODE_KTHREAD_COMMON_SAVE,
-                Scheduler::KTHREADS_EVENTS::COMMON_FATAL_REASONS::BAD_TASK_STATE),
-            (char*)"resched: iret.cs corrupted (interrupt frame clobbered)");
+        panic_v2(frame, "resched: iret.cs corrupted (interrupt frame clobbered)");
     }
     per_processor_scheduler&scheduler=*get_self_scheduler();
     task* interrupted_task=(task*)read_gs_u64(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX);
@@ -358,7 +296,7 @@ extern "C" void resched(x64_standard_context_v2 *frame)
         // 内核帧 -> priv_ctx；用户帧 -> uctx（kthread_common_save 内部按 CS.RPL 分流）。
         kthread_common_save(frame,true,interrupted_task);
         if (!interrupted_task->set_ready())
-            panic_with_kurd(frame, make_kthreads_set_state_fatal());
+            panic_state_failed(frame, "resched");
     }
     if(!scheduler.is_the_idle_task(interrupted_task))
     {
@@ -375,13 +313,12 @@ extern "C" void resched(x64_standard_context_v2 *frame)
         spinlock_interrupt_about_guard g(exit_task->task_lock);
         kthread_common_save(context,true,exit_task);
         if (!exit_task->set_zombie())
-            panic_with_kurd(context, make_kthreads_set_state_fatal());
+            panic_state_failed(context, "exit");
     }
     /* 死亡统一出口：唤醒「杀了等它死」的等待者（出锁后做）。 */
     kill_waiter_on_death(exit_task);
     scheduler.next_task_with_routine();
-    panic_with_kurd(context, make_kthreads_set_state_fatal(),
-                    (char*)"scheduler returned after exit (zombie task)");
+    panic_v2(context, "scheduler returned after exit (zombie task)");
 }
 [[noreturn]] void kthread_self_blocked_cppenter(x64_standard_context_v2* context)
 {
@@ -397,31 +334,22 @@ extern "C" void resched(x64_standard_context_v2 *frame)
         // 与 killer 的写互斥（LockDiscipline §五 task_lock 行）。
         if (blocked_task->has_pending(SIGNAL_KILL)) {
             if (!blocked_task->set_zombie())
-                panic_with_kurd(context, make_kthreads_set_state_fatal());
+                panic_state_failed(context, "block (kill)");
             killed = true;
         } else if (!blocked_task->set_blocked()) {
-            panic_with_kurd(context, make_kthreads_set_state_fatal());
+            panic_state_failed(context, "block");
         }
     }
     if (killed) kill_waiter_on_death(blocked_task);
     scheduler.next_task_with_routine();
-    panic_with_kurd(context, make_kthreads_set_state_fatal(),
-                    (char*)"scheduler returned after block (blocked task)");
+    panic_v2(context, "scheduler returned after block (blocked task)");
 }
-ckurd wakeup_thread(uint64_t tid, bool front_insert){
+int wakeup_thread(uint64_t tid, bool front_insert){
     interrupt_guard g;
-    namespace ev = Scheduler::KTHREADS_EVENTS;
-    KURD_t success = KURD_t(result_code::SUCCESS, 0, module_code::SCHEDULER,
-        Scheduler::KTHREADS, ev::EVENT_CODE_WAKEUP_THREAD,
-        level_code::INFO, err_domain::CORE_MODULE);
-    KURD_t fail = KURD_t(result_code::FAIL, 0, module_code::SCHEDULER,
-        Scheduler::KTHREADS, ev::EVENT_CODE_WAKEUP_THREAD,
-        level_code::ERROR, err_domain::CORE_MODULE);
-
-    KURD_t kurd;
-    task*task_ptr=task_pool::get_by_tid(tid,kurd);
-    if(!success_all_kurd(kurd)){
-        return kurd_get_raw(kurd);
+    int find_rc = 0;
+    task*task_ptr=task_pool::get_by_tid(tid,find_rc);
+    if (!task_ptr) {
+        return find_rc;
     }
     spinlock_interrupt_about_guard l(task_ptr->task_lock);
     // [affinity] 唤醒落点按掩码选：0（随波逐流）→ 上次核（软亲和）；
@@ -432,31 +360,26 @@ ckurd wakeup_thread(uint64_t tid, bool front_insert){
     per_processor_scheduler*target_scheduler=get_other_scheduler(target_cpu);
     if(task_ptr->get_state()==task_state_t::ready||
     task_ptr->get_state()==task_state_t::running){
-        success.reason=ev::wakeup_thread_results::SUCCESS_REASONS::ALREADY_RUNNING_OR_WAKEUP;
-        return kurd_get_raw(success);
+        return 0;
     }else if(task_ptr->get_state()==task_state_t::blocked){
         if(task_ptr->on_blockers_queue_bit){
-            fail.reason=ev::wakeup_thread_results::FAIL_REASONS::TASK_ON_BLOCK_QUEUE;
-            return kurd_get_raw(fail);
+            return -EBUSY;
         }
         // [FIX-F4 / MS-4] 仍在别核执行（未真正切离本栈）→ 延后唤醒，不 set_ready/入队。
         // 拥有核会在 sched() 交接点补投（见 per_processor_scheduler::sched）。
         if (sched_owner_cpu(task_ptr) >= 0) {
             task_ptr->wake_pending = true;
             task_ptr->wake_pending_rax = task_ptr->priv_ctx.rax;
-            success.reason=ev::wakeup_thread_results::SUCCESS_REASONS::ALREADY_RUNNING_OR_WAKEUP;
-            return kurd_get_raw(success);
+            return 0;
         }
         if (!task_ptr->set_ready())
-            panic_with_kurd(make_kthreads_set_state_fatal());
+            panic_state_failed("wakeup_thread");
         {
             spinlock_interrupt_about_guard h(target_scheduler->sched_lock);
-            kurd=target_scheduler->insert_ready_task(task_ptr, front_insert);
-            return kurd_get_raw(kurd);
+            return target_scheduler->insert_ready_task(task_ptr, front_insert);
         }
     }else{
-        fail.reason=ev::wakeup_thread_results::FAIL_REASONS::BAD_TASK_STATE;
-        return kurd_get_raw(fail);
+        return -EINVAL;
     }
 }
 // ── 高精度睡眠（调用号 10）──
@@ -477,8 +400,7 @@ static uint64_t sched_timer_wake_task(void* ctx)
         }
         w->on_blockers_queue_bit = false;
         if (!w->set_ready())
-            panic_with_kurd(make_kthreads_set_state_fatal(),
-                            (char*)"hres timer: set_ready failed on blocked task");
+            panic_state_failed("hres timer");
     }
 
     /* [affinity] 落点按掩码选：本核在掩码内就回本核，否则交给允许的核。 */
@@ -487,9 +409,9 @@ static uint64_t sched_timer_wake_task(void* ctx)
     per_processor_scheduler* target = get_other_scheduler(target_cpu);
     {
         spinlock_interrupt_about_guard g(target->sched_lock);
-        KURD_t kurd = target->insert_ready_task(w);
-        if (error_kurd(kurd))
-            panic_with_kurd(kurd, (char*)"hres timer: insert_ready_task failed");
+        int rc = target->insert_ready_task(w);
+        if (rc < 0)
+            panic_v2(nullptr, "hres timer: insert_ready_task failed rc=%d", rc);
     }
     /* 目标在别的核时别让它等到下一个 20 ms 兜底 tick。 */
     if (target_cpu != self_cpu) send_resched_ipi(target_cpu);
@@ -516,7 +438,7 @@ static uint64_t sched_timer_wake_task(void* ctx)
         // 的脏状态被回收。
         if (sleeper_task->has_pending(SIGNAL_KILL)) {
             if (!sleeper_task->set_zombie())
-                panic_with_kurd(frame, make_kthreads_set_state_fatal());
+                panic_state_failed(frame, "hres sleep (kill)");
             killed = true;
         } else {
             ktime::timer_node& n = sleeper_task->timer_node;
@@ -532,7 +454,7 @@ static uint64_t sched_timer_wake_task(void* ctx)
             n.owner_cpu = (uint8_t)fast_get_processor_id();
             n.next_due  = nullptr;
             if (!sleeper_task->set_blocked())
-                panic_with_kurd(frame, make_kthreads_set_state_fatal());
+                panic_state_failed(frame, "hres sleep");
             sleeper_task->on_blockers_queue_bit = true;
             sleeper_task->task_event_shift(task::event_type_t::sleep);
             /* 先置 blocked 再入队：否则 ISR 可能先摘走节点、而任务还没进入 blocked。 */
@@ -548,8 +470,7 @@ static uint64_t sched_timer_wake_task(void* ctx)
         kill_waiter_on_death(sleeper_task);
 
     scheduler->next_task_with_routine();
-    panic_with_kurd(frame, make_kthreads_set_state_fatal(),
-                    (char*)"scheduler returned after hres sleep (blocked task)");
+    panic_v2(frame, "scheduler returned after hres sleep (blocked task)");
 }
 
 [[noreturn]] void kthread_sleep_hres_cppenter(x64_standard_context_v2*context)
@@ -609,11 +530,11 @@ static void block_if_equal_commit(x64_standard_context_v2 *context,
             // 命中时绝不能 push 进 q：唤醒侧会 flush 到 zombie → set_ready panic。
             if (blocked_task->has_pending(SIGNAL_KILL)) {
                 if (!blocked_task->set_zombie())
-                    panic_with_kurd(context, make_kthreads_set_state_fatal());
+                    panic_state_failed(context, "block_if_equal (kill)");
                 killed = true;
             } else {
                 if (!blocked_task->set_blocked())
-                    panic_with_kurd(context, make_kthreads_set_state_fatal());
+                    panic_state_failed(context, "block_if_equal");
                 blocked_task->task_event_shift(wait_type);
                 blocked_task->on_blockers_queue_bit = true;
                 blocked_task->wait_kind = wait_kind;
@@ -638,8 +559,7 @@ static void block_if_equal_commit(x64_standard_context_v2 *context,
         // 两把锁都已释放，出锁再切走。
         kill_waiter_on_death(blocked_task);
         scheduler->next_task_with_routine();
-        panic_with_kurd(context, make_kthreads_set_state_fatal(),
-                        (char*)"scheduler returned after kill (zombie task)");
+        panic_v2(context, "scheduler returned after kill (zombie task)");
     }
     if (should_block) {
         scheduler->next_task_with_routine();
@@ -714,11 +634,11 @@ static void block_if_equal_slot_commit(x64_standard_context_v2 *context,
                 // 唤醒侧 flush zombie → set_ready panic。
                 if (blocked_task->has_pending(SIGNAL_KILL)) {
                     if (!blocked_task->set_zombie())
-                        panic_with_kurd(context, make_kthreads_set_state_fatal());
+                        panic_state_failed(context, "block_if_equal_slot (kill)");
                     killed = true;
                 } else {
                     if (!blocked_task->set_blocked())
-                        panic_with_kurd(context, make_kthreads_set_state_fatal());
+                        panic_state_failed(context, "block_if_equal_slot");
                     blocked_task->task_event_shift(wait_type);
                     blocked_task->on_blockers_queue_bit = true;
                     blocked_task->wait_kind = (uint8_t)sync_wait_kind_t::wait_generic;
@@ -736,8 +656,7 @@ static void block_if_equal_slot_commit(x64_standard_context_v2 *context,
         // 已出 lk 与 task_lock，出锁再切走。
         kill_waiter_on_death(blocked_task);
         scheduler->next_task_with_routine();
-        panic_with_kurd(context, make_kthreads_set_state_fatal(),
-                        (char*)"scheduler returned after kill (zombie task)");
+        panic_v2(context, "scheduler returned after kill (zombie task)");
     }
     if (should_block) {
         scheduler->next_task_with_routine();
@@ -790,19 +709,18 @@ static void wait_task_dead_commit(x64_standard_context_v2* context, task* target
         // 自愿点：已被请求斩杀 → 不入 blocked，直接自裁（同其它阻塞原语）。
         if (self->has_pending(SIGNAL_KILL)) {
             if (!self->set_zombie())
-                panic_with_kurd(context, make_kthreads_set_state_fatal());
+                panic_state_failed(context, "wait_task_dead (kill)");
             killed = true;
         } else {
             if (!self->set_blocked())
-                panic_with_kurd(context, make_kthreads_set_state_fatal());
+                panic_state_failed(context, "wait_task_dead");
             self->task_event_shift(task::event_type_t::wait_other);
         }
     }
     if (killed) kill_waiter_on_death(self);
 
     scheduler->next_task_with_routine();
-    panic_with_kurd(context, make_kthreads_set_state_fatal(),
-                    (char*)"scheduler returned after wait_task_dead (blocked task)");
+    panic_v2(context, "scheduler returned after wait_task_dead (blocked task)");
 }
 
 void kthread_call_cpp_enter(x64_standard_context_v2 *frame)
@@ -856,16 +774,11 @@ void kthread_call_cpp_enter(x64_standard_context_v2 *frame)
         }
     }
 }
-ckurd kthread_init(task *t, kthread_creating_package *p)
+int kthread_init(task *t, kthread_creating_package *p)
 {
-    namespace ifr = Scheduler::KTHREADS_EVENTS::kthread_init_results::FAIL_REASONS;
     // 身份闸：unset 拒绝启动，且必须在栈分配之前——拒绝后不留已分配未回收的栈。
     if (t->task_class == task::task_class_t::unset) {
-        KURD_t k = KURD_t(result_code::FAIL, ifr::TASK_CLASS_UNSET,
-                          module_code::SCHEDULER, Scheduler::KTHREADS,
-                          Scheduler::KTHREADS_EVENTS::EVENT_CODE_KTHREAD_INIT,
-                          level_code::ERROR, err_domain::CORE_MODULE);
-        return kurd_get_raw(k);
+        return -EINVAL;
     }
     t->priv_ctx.core_ctx.idtctx.iret.cs = K_cs_idx << 3;
     t->priv_ctx.core_ctx.idtctx.iret.ss = K_ds_ss_idx << 3;
@@ -876,7 +789,6 @@ ckurd kthread_init(task *t, kthread_creating_package *p)
     t->priv_ctx.rcx = p->args[2];
     t->priv_ctx.r8  = p->args[3];
     t->priv_ctx.r9  = p->args[4];
-    KURD_t kurd;
     if (!t->priv_stack_base) {
         char stack_name[96];
         const char* thread_name = t->get_name();
@@ -888,39 +800,36 @@ ckurd kthread_init(task *t, kthread_creating_package *p)
             interval_name_with_id(stack_name, sizeof(stack_name),
                                   "priv_stack_of_", t->get_tid());
         }
-        t->priv_stack_base = stack_alloc(&kurd, DEFAULT_PRIVSTACK_PGS_COUNT, stack_name);
-        if (error_kurd(kurd)) return kurd_get_raw(kurd);
+        result_t out{};
+        t->priv_stack_base = stack_alloc(&out.kernel_result, DEFAULT_PRIVSTACK_PGS_COUNT, stack_name);
+        if (out.kernel_result.result >= result_code::FAIL) return -ENOMEM;
         t->priv_stack_pages = DEFAULT_PRIVSTACK_PGS_COUNT;
     }
     t->priv_ctx.core_ctx.idtctx.iret.rsp = t->priv_stack_base + (t->priv_stack_pages << 12) - 64;
     t->priv_ctx.core_ctx.idtctx.iret.rip = (uint64_t)&allkthread_true_enter;
     t->choose = task::ctx_choose::priv;
-    return ckurd();
+    return 0;
 }
 
-uint64_t creat_kthread(kthread_creating_package *p,KURD_t*kurd)
+uint64_t creat_kthread(kthread_creating_package *p, int* rc)
 {
-    namespace ev = Scheduler::KTHREADS_EVENTS;
-    namespace fr = ev::task_launch_results::FAIL_REASONS;
+    if (p == nullptr || rc == nullptr) {
+        if (rc != nullptr) *rc = -EINVAL;
+        return INVALID_TID;
+    }
 
     // [affinity] 掩码本身先校验：只有 [0, logical_processor_count) 位有意义。
     // 高位为 1 会两种坏结果——被静默裁掉（用户以为绑了）或让 pick_cpu 选中不存在的核；
     // 因此直接拒绝，不分配任务。affinity==0（随波逐流）永远合法。
     if (p->affinity & ~scheduler_valid_cpu_mask()) {
-        *kurd = KURD_t(result_code::FAIL, fr::AFFINITY_MASK_INVALID,
-                       module_code::SCHEDULER, Scheduler::KTHREADS,
-                       ev::EVENT_CODE_TASK_LAUNCH,
-                       level_code::ERROR, err_domain::CORE_MODULE);
+        *rc = -EINVAL;
         return INVALID_TID;
     }
 
     // [launch] 策略位同样先校验：未定义位一律拒绝，不静默裁掉（拼错的策略位
     // 若被忽略，调用方会以为"立刻启动"已生效，实际回到默认只入队）。
     if (p->launch_flags & ~Scheduler::LAUNCH_PREEMPT) {
-        *kurd = KURD_t(result_code::FAIL, fr::LAUNCH_FLAGS_INVALID,
-                       module_code::SCHEDULER, Scheduler::KTHREADS,
-                       ev::EVENT_CODE_TASK_LAUNCH,
-                       level_code::ERROR, err_domain::CORE_MODULE);
+        *rc = -EINVAL;
         return INVALID_TID;
     }
 
@@ -932,31 +841,22 @@ uint64_t creat_kthread(kthread_creating_package *p,KURD_t*kurd)
     // 身份写死为 kernel（v1 内核子系统专用，不扩创建包）；必须在 kthread_init
     // 之前写入，否则 kthread_init 的 unset 闸会拒绝启动。
     t->task_class = task::task_class_t::kernel;
-    ckurd kp=kthread_init(t,p);
-    *kurd=raw_analyze(kp);
-    if(error_kurd(*kurd))return INVALID_TID;
-    *kurd=task_launch(t,p->launch_pid,
+    *rc = kthread_init(t, p);
+    if (*rc < 0) return INVALID_TID;
+    *rc = task_launch(t, p->launch_pid,
                       (p->launch_flags & Scheduler::LAUNCH_PREEMPT) != 0);
+    if (*rc < 0) return INVALID_TID;
     return tid;
 }
-ckurd release_kthread(uint64_t tid)
+int release_kthread(uint64_t tid)
 {
-    namespace ev = Scheduler::KTHREADS_EVENTS;
-    KURD_t success = KURD_t(result_code::SUCCESS, 0, module_code::SCHEDULER,
-        Scheduler::KTHREADS, ev::EVENT_CODE_RELEASE_KTHREAD,
-        level_code::INFO, err_domain::CORE_MODULE);
-    KURD_t fail = KURD_t(result_code::FAIL, 0, module_code::SCHEDULER,
-        Scheduler::KTHREADS, ev::EVENT_CODE_RELEASE_KTHREAD,
-        level_code::ERROR, err_domain::CORE_MODULE);
-
-    KURD_t k;
-    task*t=task_pool::get_by_tid(tid,k);
+    int find_rc = 0;
+    task*t=task_pool::get_by_tid(tid,find_rc);
     if(t==nullptr){
-        return kurd_get_raw(k);
+        return find_rc;
     }
     if(t->get_state()!=task_state_t::zombie){
-        fail.reason = ev::release_kthread_results::FAIL_REASONS::TASK_NOT_ZOMBIE;
-        return kurd_get_raw(fail);
+        return -EAGAIN;
     }
     // [FIX-F5 / MS-3] 退出者可能仍在本核/别核的栈上跑完 next_task_with_routine→sched（
     // kthread_exit 先 set_zombie 发布、之后才切走）。只要它还登记在任一核的 running 登记里，
@@ -970,13 +870,12 @@ ckurd release_kthread(uint64_t tid)
     }
     if (sched_owner_cpu(t) >= 0) {
         // 极端情况仍未切离（不应发生）：本轮不释放，返回可重试——绝不在其仍占栈时 vfree。
-        fail.reason = ev::release_kthread_results::FAIL_REASONS::TASK_STILL_ON_CPU;
-        return kurd_get_raw(fail);
+        return -EBUSY;
     }
-    k=__wrapped_pgs_vfree((void*)t->priv_stack_base,t->priv_stack_pages);
-    if(error_kurd(k))return kurd_get_raw(k);
-    task_pool::release(tid);
-    return kurd_get_raw(success);
+    auto vk = __wrapped_pgs_vfree((void*)t->priv_stack_base,t->priv_stack_pages);
+    if(vk.result >= result_code::FAIL) return -EIO;
+    (void)task_pool::release(tid);
+    return 0;
 }
 
 // 内部斩杀请求（Docs/Sched/kthread_kill_draft.md §四.1/§四.2）。

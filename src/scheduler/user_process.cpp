@@ -12,8 +12,8 @@
  * 纪律（Docs/SparrowOS_user_call/user_process_exit_reap_draft.md）：
  *   · 先认领（zombie → dead，task_lock 下）再释放，防 double-reap；
  *   · 必须等 sched_owner_cpu(t) < 0（有界自旋）：任务仍可能占着内核栈；仍不满足
- *     就返回 TASK_STILL_ON_CPU，本轮不释放；
- *   · 部分失败不静默：记录首个失败原因，继续归还剩余资源，最后返回失败 KURD。
+ *     就返回 -EBUSY（retryable），本轮不释放；
+ *   · 部分失败不静默：记录首个失败 errno，继续归还剩余资源，最后返回该负 errno。
  *
  * 锁序：process_vm_table.lock > pure_mem_t.lock（Docs/LockDiscipline.md）。
  * ════════════════════════════════════════════════════════════════════════ */
@@ -24,46 +24,29 @@
 #include "Scheduler/process_teardown.h"
 #include "Scheduler/sched_handoff.h"
 
-#include "abi/os_error_definitions.h"
+#include <cerrno>
 #include "log/printk.h"
 
 /* ────────────────────────────────────────────────────────────────────────
  * release_user_process — 用户进程收尸
  *
- * 返回：成功 = KTHREADS/EVENT_CODE_RELEASE_USER_PROCESS 的 SUCCESS；
- *       失败 = 同一 event 下 release_user_process_results::FAIL_REASONS 的
- *              KURD，或 task_pool::get_by_tid 的原始失败 KURD。
+ * 返回：0 成功；-ESRCH / -EINVAL / -EAGAIN / -EBUSY(-retryable) / -EIO。
+ *       契约见 Scheduler/kthread_abi.h。失败细节在失败点打日志。
  * ──────────────────────────────────────────────────────────────────────── */
-ckurd release_user_process(uint64_t tid)
+int release_user_process(uint64_t tid)
 {
-    namespace ev = Scheduler::KTHREADS_EVENTS;
-    namespace fr = ev::release_user_process_results::FAIL_REASONS;
-
-    auto mksuccess = []() -> KURD_t {
-        return KURD_t(result_code::SUCCESS, 0, module_code::SCHEDULER,
-                      Scheduler::KTHREADS,
-                      ev::EVENT_CODE_RELEASE_USER_PROCESS,
-                      level_code::INFO, err_domain::CORE_MODULE);
-    };
-    auto mkfail = [](uint16_t reason) -> KURD_t {
-        return KURD_t(result_code::FAIL, reason, module_code::SCHEDULER,
-                      Scheduler::KTHREADS,
-                      ev::EVENT_CODE_RELEASE_USER_PROCESS,
-                      level_code::ERROR, err_domain::CORE_MODULE);
-    };
-
-    KURD_t find_kurd{};
-    task* t = task_pool::get_by_tid(tid, find_kurd);
-    if (t == nullptr) return kurd_get_raw(find_kurd);
+    int find_rc = 0;
+    task* t = task_pool::get_by_tid(tid, find_rc);
+    if (t == nullptr) return find_rc;
 
     /* uctx / proc / as / vm 在 launch 之后不可变（只有本函数会拆它们）。
      * 在「认领 dead」之前校验：若这不是用户进程，不能让 task 停在 dead——
      * dead 没有回 zombie 的路径，等于把它永久钉死、也无法交给别的收尸者。 */
-    if (t->uctx == nullptr) return kurd_get_raw(mkfail(fr::NULL_UCTX));
+    if (t->uctx == nullptr) return -EINVAL;
     process* p = t->uctx->proc;
-    if (p == nullptr) return kurd_get_raw(mkfail(fr::NULL_PROCESS));
-    if (p->as == nullptr) return kurd_get_raw(mkfail(fr::NULL_ADDRESS_SPACE));
-    if (p->vm == nullptr) return kurd_get_raw(mkfail(fr::NULL_VM_TABLE));
+    if (p == nullptr) return -EINVAL;
+    if (p->as == nullptr) return -EINVAL;
+    if (p->vm == nullptr) return -EINVAL;
 
     /* ── 收尸握手（0.1 多线程）：先等整组线程离核，再统一认领 zombie→dead ──
      * 两遍式：
@@ -80,25 +63,20 @@ ckurd release_user_process(uint64_t tid)
             }
         }
         if (sched_owner_cpu(q) >= 0)
-            return kurd_get_raw(mkfail(fr::TASK_STILL_ON_CPU));
+            return -EBUSY;
     }
 
     for (task* q = list_head; q != nullptr; q = q->next_thread) {
         spinlock_interrupt_about_guard g(q->task_lock);
         if (q->get_state() != task_state_t::zombie)
-            return kurd_get_raw(mkfail(fr::TASK_NOT_ZOMBIE));
+            return -EAGAIN;
         if (!q->set_dead())
-            return kurd_get_raw(mkfail(fr::BAD_STATE));
+            return -EBUSY;
     }
 
     process_release_report rep;
     process_release_resources(p, &rep);
 
-    if (rep.failed) {
-        KURD_t k = mkfail(rep.reason);
-        /* free_to_use 留作诊断：低位是内层失败 KURD 的 result+reason。 */
-        k.free_to_use = static_cast<uint16_t>(rep.inner_raw);
-        return kurd_get_raw(k);
-    }
-    return kurd_get_raw(mksuccess());
+    if (rep.failed) return rep.err;
+    return 0;
 }

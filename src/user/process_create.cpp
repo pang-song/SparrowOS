@@ -277,19 +277,17 @@ process* create_process_objects(elf_image& img, const char* task_name,
 KURD_t launch_process(process* p, uint64_t entry, uint64_t rsp,
                       uint32_t launch_pid, bool kick_immediate, uint64_t* tid)
 {
-    KURD_t uk = user_task_init(p->leader, p, entry, rsp);
-    if (error_kurd(uk)) {
-        pr_err("[uproc] user_task_init failed raw=0x%llx\n",
-               static_cast<unsigned long long>(kurd_get_raw(uk)));
+    int uk = user_task_init(p->leader, p, entry, rsp);
+    if (uk < 0) {
+        pr_err("[uproc] user_task_init failed rc=%d\n", uk);
         return uproc::fail(uproc::ENOMEM, uproc::ev::LAUNCH);
     }
 
     *tid = p->leader->get_tid();
-    KURD_t lk = user_task_launch(p->leader, launch_pid, kick_immediate);
-    if (error_kurd(lk)) {
-        pr_err("[uproc] user_task_launch failed launch_pid=%u raw=0x%llx\n",
-               static_cast<unsigned>(launch_pid),
-               static_cast<unsigned long long>(kurd_get_raw(lk)));
+    int lk = user_task_launch(p->leader, launch_pid, kick_immediate);
+    if (lk < 0) {
+        pr_err("[uproc] user_task_launch failed launch_pid=%u rc=%d\n",
+               static_cast<unsigned>(launch_pid), lk);
         return uproc::fail(uproc::ENOMEM, uproc::ev::LAUNCH);
     }
     return uproc::ok(uproc::ev::LAUNCH);

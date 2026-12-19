@@ -125,11 +125,10 @@ void create_first_kthread(){
     pkg.args[4] = 0;
     pkg.launch_pid = fast_get_processor_id();
     pkg.name = "kthread_ymir";
-    KURD_t kurd = KURD_t();
-    uint64_t kthread_ymir_tid = creat_kthread(&pkg, &kurd);
-    if (error_kurd(kurd)) {
-        init_printk("[FATAL] create kthread_ymir failed kurd=0x%lx",
-                    (unsigned long)kurd_get_raw(kurd));
+    int spawn_rc = 0;
+    uint64_t kthread_ymir_tid = creat_kthread(&pkg, &spawn_rc);
+    if (spawn_rc < 0) {
+        init_printk("[FATAL] create kthread_ymir failed rc=%d", spawn_rc);
         init_fatal::halt(SRC_LOC());
     }
     (void)kthread_ymir_tid;

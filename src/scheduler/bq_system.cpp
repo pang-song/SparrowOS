@@ -108,11 +108,11 @@ void bq_flush_pending(blocked_tasks_clamps_t *clamp){
         per_processor_scheduler* target = get_other_scheduler(target_cpu);
         {
             spinlock_interrupt_about_guard gs(target->sched_lock);
-            KURD_t kurd = target->insert_ready_task(t, false);
-            if (error_kurd(kurd)) {
+            int ins_rc = target->insert_ready_task(t, false);
+            if (ins_rc < 0) {
                 panic_v2(nullptr,
-                    "bq_system: insert_ready_task failed on target cpu kurd=0x%llx",
-                    (unsigned long long)kurd_get_raw(kurd));
+                    "bq_system: insert_ready_task failed on target cpu rc=%d",
+                    ins_rc);
             }
         }
         // 跨核唤醒：目标核可能在 common_idle 的 hlt 里，或正跑别的长任务。

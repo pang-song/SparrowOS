@@ -57,9 +57,9 @@ static uint64_t spawn_worker(void* (*fn)(void*), void* arg, uint32_t cpu)
     p.launch_pid = cpu;
     p.name       = "sleep_sync_worker";
 
-    KURD_t k{};
-    const uint64_t tid = creat_kthread(&p, &k);
-    if (error_kurd(k)) return INVALID_TID;
+    int rc = 0;
+    const uint64_t tid = creat_kthread(&p, &rc);
+    if (rc < 0 || tid == INVALID_TID) return INVALID_TID;
     return tid;
 }
 
@@ -76,8 +76,8 @@ static bool join_worker(uint64_t tid, uint64_t deadline)
     }
 
     for (;;) {
-        const ckurd raw = release_kthread(tid);
-        if (!error_kurd(raw_analyze(raw))) return true;
+        const int rc = release_kthread(tid);
+        if (rc == 0) return true;
         if (now_us() > deadline) return false;
         kthread_sleep_hres(kPollUs);
     }

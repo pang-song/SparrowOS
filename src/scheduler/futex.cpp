@@ -226,8 +226,8 @@ int64_t do_futex_wait(task* t, x64_standard_context_v2* frame,
     {
         spinlock_interrupt_about_guard gb(b->q.lock);
         uint64_t val = 0;
-        KURD_t k = user_mem::read_u64(p, uaddr, &val);
-        if (error_kurd(k)) return -EFAULT_V;
+        auto r = user_mem::read_u64(p, uaddr, &val);
+        if (r.result >= result_code::FAIL) return -EFAULT_V;
         if (val != expected) return -EAGAIN_V;
 
         /* 期望值比较 + 入桶必须在同一个桶锁临界区。 */

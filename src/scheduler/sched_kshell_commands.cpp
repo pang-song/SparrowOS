@@ -11,6 +11,7 @@
 //     （释放路径会等 sched_owner_cpu 清空），因此这里直接读字段安全；
 //     读到 nullptr 表示该核尚无登记（启动早期或空闲）。
 // ════════════════════════════════════════════════════════════════
+#include <cerrno>
 #include "shell/kshell_v2.h"
 #include "log/exec_log_slice.h"
 #include "Scheduler/task_pool.h"
@@ -92,14 +93,12 @@ static void* kill_test_if0_victim(void*, void*, void*, void*, void*)
 
 } // namespace
 
-KURD_t sched_cmd_fail()
+int sched_cmd_fail()
 {
-    return KURD_t(result_code::FAIL, 0, module_code::SCHEDULER,
-                  Scheduler::SCHEDULER, 0,
-                  level_code::ERROR, err_domain::CORE_MODULE);
+    return -EIO;
 }
 
-KURD_t cmd_ps(const line_t* /*line*/, exec_log_slice& out)
+int cmd_ps(const line_t* /*line*/, exec_log_slice& out)
 {
     // ── 每核当前执行者 ──
     out.print(klog::level::INFO, "== running per cpu ==\n");
@@ -124,15 +123,13 @@ KURD_t cmd_ps(const line_t* /*line*/, exec_log_slice& out)
     out.print(klog::level::INFO, "\n== tasks (%u) ==\n", total);
     if (total == 0) {
         out.print(klog::level::INFO, "  (empty)\n");
-        return KURD_t{};
+        return 0;
     }
 
     task_pool_snapshot_t* rows = new task_pool_snapshot_t[total];
     if (rows == nullptr) {
         out.print(klog::level::ERROR, "[ERROR] no memory for %u task rows\n", total);
-        return KURD_t(result_code::FAIL, 0, module_code::SCHEDULER,
-                      Scheduler::TASK_POOL, 0,
-                      level_code::ERROR, err_domain::CORE_MODULE);
+        return -ENOMEM;
     }
 
     const uint32_t got = task_pool::snapshot(rows, total);
@@ -152,7 +149,7 @@ KURD_t cmd_ps(const line_t* /*line*/, exec_log_slice& out)
     }
 
     delete[] rows;
-    return KURD_t{};
+    return 0;
 }
 
 // ── sleep_hres —— 高精度睡眠（10 号调用）的端到端时延 ──────────
@@ -163,7 +160,7 @@ KURD_t cmd_ps(const line_t* /*line*/, exec_log_slice& out)
 // Docs/Sched/per_cpu_timer_draft.md 与 commit message 里。
 // 只做观测、不设硬门禁：TCG 是虚拟时钟，抖动量级不可控；KVM / 真机才看具体数字。
 // 用法：sleep_hres [req_us=1000] [iters=20]
-KURD_t cmd_sleep_hres(const line_t* line, exec_log_slice& out)
+int cmd_sleep_hres(const line_t* line, exec_log_slice& out)
 {
     uint64_t req_us = 1000;
     uint64_t iters  = 20;
@@ -203,7 +200,7 @@ KURD_t cmd_sleep_hres(const line_t* line, exec_log_slice& out)
               (unsigned long long)req_us, (unsigned long long)iters,
               (unsigned long long)min_ov, (unsigned long long)avg_ov,
               (unsigned long long)max_ov, hres ? "hres" : "coarse");
-    return KURD_t{};
+    return 0;
 }
 
 // ── sleep —— 一次节拍原语（脚本显式时序控制）──────────────────
@@ -219,7 +216,7 @@ KURD_t cmd_sleep_hres(const line_t* line, exec_log_slice& out)
 //   · 上限 60 s（探针那条只到 1 s，节拍器放宽）；
 //   · sleep 0 = no-op 成功，不调后端。
 // 用法：sleep <us 0..60000000>
-KURD_t cmd_sleep(const line_t* line, exec_log_slice& out)
+int cmd_sleep(const line_t* line, exec_log_slice& out)
 {
     const char* usage = "usage: sleep <us 0..60000000>\n";
     if (line == nullptr || line->token_count != 2) {
@@ -239,7 +236,7 @@ KURD_t cmd_sleep(const line_t* line, exec_log_slice& out)
 
     if (us == 0) { // no-op 成功：不调后端
         out.print(klog::level::INFO, "SLEEP done us=0\n");
-        return KURD_t{};
+        return 0;
     }
 
     const uint64_t t0 = ktime::get_microsecond_stamp();
@@ -247,7 +244,7 @@ KURD_t cmd_sleep(const line_t* line, exec_log_slice& out)
     const uint64_t t1 = ktime::get_microsecond_stamp();
     out.print(klog::level::INFO, "SLEEP done us=%llu\n",
               (unsigned long long)(t1 - t0));
-    return KURD_t{};
+    return 0;
 }
 
 // ── timer_selftest —— 通用定时事件（timer_register / timer_cancel_sync）──
@@ -287,7 +284,7 @@ uint64_t ts_cancel_cb(void* /*ctx*/)
 
 } // namespace
 
-KURD_t cmd_timer_selftest(const line_t* /*line*/, exec_log_slice& out)
+int cmd_timer_selftest(const line_t* /*line*/, exec_log_slice& out)
 {
     g_ts_fired        = 0;
     g_ts_cancel_fired = 0;
@@ -337,7 +334,7 @@ KURD_t cmd_timer_selftest(const line_t* /*line*/, exec_log_slice& out)
               already_ok ? "already_fired" : "WRONG");
 
     if (!pass) return sched_cmd_fail();
-    return KURD_t{};
+    return 0;
 }
 
 // ── kill_test —— kthread 斩杀 v1 自足验收 ─────────────────────
@@ -359,7 +356,7 @@ KURD_t cmd_timer_selftest(const line_t* /*line*/, exec_log_slice& out)
 //   wait  → kill_waiter 验收（terminate 草案 §7.4）：不轮询，登记为 victim 的
 //           单等待者后阻塞，由 victim 的死亡唤醒；到达时间应接近一次调度延迟。
 // 用法：kill_test <spin|sleep|queue|if0|wait> <arm_us> [poll_us=2000]
-KURD_t cmd_kill_test(const line_t* line, exec_log_slice& out)
+int cmd_kill_test(const line_t* line, exec_log_slice& out)
 {
     const char* usage =
         "usage: kill_test <spin|sleep|queue|if0> <arm_us> [poll_us]\n";
@@ -448,12 +445,11 @@ KURD_t cmd_kill_test(const line_t* line, exec_log_slice& out)
         // 否则要白等一个 tick 才占住核，与 arm 期窗口赛跑。
         pkg.launch_flags = Scheduler::LAUNCH_PREEMPT;
     }
-    KURD_t k{};
-    const uint64_t tid = creat_kthread(&pkg, &k);
-    if (tid == INVALID_TID || error_kurd(k)) {
+    int spawn_rc = 0;
+    const uint64_t tid = creat_kthread(&pkg, &spawn_rc);
+    if (tid == INVALID_TID || spawn_rc < 0) {
         out.print(klog::level::ERROR,
-                  "kill_test: spawn failed raw=0x%llx\n",
-                  (unsigned long long)kurd_get_raw(k));
+                  "kill_test: spawn failed rc=%d\n", spawn_rc);
         return sched_cmd_fail();
     }
     out.print(klog::level::NOTICE, "##KILL_TEST_SPAWNED## scene=%s tid=%llu\n",
@@ -462,13 +458,12 @@ KURD_t cmd_kill_test(const line_t* line, exec_log_slice& out)
     // arm 期：kshell 自己睡下去，给 victim 一个真正跑起来的时间窗。
     if (arm_us) kthread_sleep_hres(arm_us);
 
-    KURD_t tk{};
-    task* target = task_pool::get_by_tid(tid, tk);
+    int find_rc = 0;
+    task* target = task_pool::get_by_tid(tid, find_rc);
     if (target == nullptr) {
         out.print(klog::level::ERROR,
-                  "kill_test: get_by_tid(%llu) failed raw=0x%llx\n",
-                  (unsigned long long)tid,
-                  (unsigned long long)kurd_get_raw(tk));
+                  "kill_test: get_by_tid(%llu) failed rc=%d\n",
+                  (unsigned long long)tid, find_rc);
         return sched_cmd_fail();
     }
     if (!request_kill(target)) {
@@ -529,26 +524,24 @@ KURD_t cmd_kill_test(const line_t* line, exec_log_slice& out)
     }
 
     // 回收：victim 可能仍登记在某核 running 里，release_kthread 返回
-    // TASK_STILL_ON_CPU 时有界重试（最多 ~50 次 × 2 ms）。
+    // -EBUSY（retryable）时有界重试（最多 ~50 次 × 2 ms）。
     bool released = false;
-    KURD_t rk{};
+    int rel_rc = 0;
     for (uint32_t attempt = 0; attempt < 50; ++attempt) {
-        rk = raw_analyze(release_kthread(tid));
-        if (!error_kurd(rk)) {
+        rel_rc = release_kthread(tid);
+        if (rel_rc == 0) {
             released = true;
             break;
         }
-        if (rk.reason != Scheduler::KTHREADS_EVENTS::release_kthread_results::
-                             FAIL_REASONS::TASK_STILL_ON_CPU) {
+        if (rel_rc != -EBUSY) {
             break;
         }
         kthread_sleep_hres(2000);
     }
     if (!released) {
         out.print(klog::level::WARNING,
-                  "kill_test: release_kthread(tid=%llu) not complete raw=0x%llx\n",
-                  (unsigned long long)tid,
-                  (unsigned long long)kurd_get_raw(rk));
+                  "kill_test: release_kthread(tid=%llu) not complete rc=%d\n",
+                  (unsigned long long)tid, rel_rc);
     }
 
     out.print(klog::level::INFO, "KILL_OK tid=%llu after_us=%llu\n",
@@ -556,21 +549,27 @@ KURD_t cmd_kill_test(const line_t* line, exec_log_slice& out)
     out.print(klog::level::INFO,
               "##KILL_TEST_DONE## status=OK tid=%llu after_us=%llu\n",
               (unsigned long long)tid, (unsigned long long)after_us);
-    return KURD_t{};
+    return 0;
 }
 
 // ── 注册 ──────────────────────────────────────────────────────
+KSH_V2_INT_HANDLER(cmd_ps_legacy, cmd_ps)
+KSH_V2_INT_HANDLER(cmd_sleep_hres_legacy, cmd_sleep_hres)
+KSH_V2_INT_HANDLER(cmd_sleep_legacy, cmd_sleep)
+KSH_V2_INT_HANDLER(cmd_timer_selftest_legacy, cmd_timer_selftest)
+KSH_V2_INT_HANDLER(cmd_kill_test_legacy, cmd_kill_test)
+
 static const kshell_v2_cmd_t g_sched_v2_command_table[] = {
     {"ps", "List tasks: tid / state / cpu / ctx / name",
-        cmd_ps, command_risk_level_t::SAFE, false},
+        cmd_ps_legacy, command_risk_level_t::SAFE, false},
     {"sleep_hres", "High-res sleep latency probe: sleep_hres [req_us] [iters]",
-        cmd_sleep_hres, command_risk_level_t::SAFE, false},
+        cmd_sleep_hres_legacy, command_risk_level_t::SAFE, false},
     {"sleep", "One-shot pacing sleep: sleep <us 0..60000000>",
-        cmd_sleep, command_risk_level_t::SAFE, false},
+        cmd_sleep_legacy, command_risk_level_t::SAFE, false},
     {"timer_selftest", "Generic timer events: register / cancel_sync self-test",
-        cmd_timer_selftest, command_risk_level_t::SAFE, false},
+        cmd_timer_selftest_legacy, command_risk_level_t::SAFE, false},
     {"kill_test", "Kill a kthread (self-contained): kill_test <spin|sleep|queue|if0> <arm_us> [poll_us]",
-        cmd_kill_test, command_risk_level_t::WARNING, false},
+        cmd_kill_test_legacy, command_risk_level_t::WARNING, false},
 };
 
 static constexpr size_t SCHED_V2_CMD_COUNT =

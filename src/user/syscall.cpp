@@ -2792,8 +2792,7 @@ int64_t do_thread_spawn(task* cur, process* p, x64_standard_context_v2* frame)
         }
     }
     if (!linked) {
-        KURD_t rk = task_pool::release(tid);
-        (void)rk;
+        (void)task_pool::release(tid);
         KURD_t vk{};
         (void)__wrapped_pgs_vfree(reinterpret_cast<void*>(stack),
                                   DEFAULT_PRIVSTACK_PGS_COUNT);
@@ -2812,10 +2811,9 @@ int64_t do_thread_spawn(task* cur, process* p, x64_standard_context_v2* frame)
     const uint32_t current_cpu = fast_get_processor_id();
     const uint32_t launch_pid =
         usys_aff::pick_thread_launch_cpu(sc.cpu_mask, current_cpu, valid_cpu_mask);
-    KURD_t lk = user_task_launch(t, launch_pid, kick_immediate);
-    if (error_kurd(lk)) {
-        pr_err("[usys] thread_spawn: launch failed raw=0x%llx -> ENOMEM\n",
-               (unsigned long long)kurd_get_raw(lk));
+    int lk = user_task_launch(t, launch_pid, kick_immediate);
+    if (lk < 0) {
+        pr_err("[usys] thread_spawn: launch failed rc=%d -> ENOMEM\n", lk);
         /* 全量回滚：摘链 → 减计数 → 还 AS 引用 → 还栈/uctx → 摘池节点。 */
         {
             spinlock_interrupt_about_guard g(p->threads_lock);
@@ -2833,8 +2831,7 @@ int64_t do_thread_spawn(task* cur, process* p, x64_standard_context_v2* frame)
                                   DEFAULT_PRIVSTACK_PGS_COUNT);
         (void)vk;
         delete u;
-        KURD_t rk = task_pool::release(tid);
-        (void)rk;
+        (void)task_pool::release(tid);
         return -ENOMEM_V;
     }
 

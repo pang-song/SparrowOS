@@ -235,9 +235,9 @@ int serial_init_stage2() {
     pkg.args[0]   = (uint64_t)nullptr;
     pkg.launch_pid = 0;
     pkg.name      = "uart_runtime_service";
-    KURD_t kurd = KURD_t();
-    const uint64_t tid = creat_kthread(&pkg, &kurd);
-    if (error_kurd(kurd) || tid == INVALID_TID) {
+    int spawn_rc = 0;
+    const uint64_t tid = creat_kthread(&pkg, &spawn_rc);
+    if (spawn_rc < 0 || tid == INVALID_TID) {
         // 线程没起来 → 环白拿了，还回去并置空，保持"未启用服务 = 无环"。
         (void)FreePagesAllocator::free(g_uart_runtime_ring_pa,
                                        sizeof(tc_uart_ring), /*exact=*/true);

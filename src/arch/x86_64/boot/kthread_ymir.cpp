@@ -78,11 +78,11 @@ static void spawn_kshell_frontend()
         // 的 piece_mem：8K 片走堆、退出即还），此处回到默认 4 页 16 KiB。
         // 将来若再遇到栈触底，先查是不是新代码把大缓冲放回了栈上，
         // 不要先用“加大栈”掩盖。
-        KURD_t k2{};
-        uint64_t tid = creat_kthread(&kp, &k2);
+        int spawn_rc = 0;
+        uint64_t tid = creat_kthread(&kp, &spawn_rc);
         (void)tid;
-        if (error_kurd(k2))
-            pr_err("[KSHELL-V2] frontend spawn failed\n");
+        if (spawn_rc < 0)
+            pr_err("[KSHELL-V2] frontend spawn failed rc=%d\n", spawn_rc);
         else if (fid != kshell_v2_frontend_id_t::SCREEN)
             pr_info("[KSHELL-V2] spawned, frontend=%s\n", fe->name);
         // SCREEN：静默（屏幕自会说话；kout 不入此局）
@@ -142,10 +142,10 @@ void*kthread_ymir(void*null){//所有内核线程的始祖之"尤米尔线程"�
             kp.func_raw   = (uint64_t)panic_probe_thread;
             kp.launch_pid = (panic_mvp == 4 && logical_processor_count > 1) ? 1 : 0;
             kp.name       = "panic_probe";
-            KURD_t kp_k{};
-            uint64_t probe_tid = creat_kthread(&kp, &kp_k);
-            if (error_kurd(kp_k))
-                pr_err("[panic.mvp] probe thread spawn failed\n");
+            int probe_rc = 0;
+            uint64_t probe_tid = creat_kthread(&kp, &probe_rc);
+            if (probe_rc < 0)
+                pr_err("[panic.mvp] probe thread spawn failed rc=%d\n", probe_rc);
             else
                 pr_info("[panic.mvp] probe thread tid=%llu launch_pid=%u\n",
                         (unsigned long long)probe_tid, (unsigned)kp.launch_pid);

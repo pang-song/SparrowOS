@@ -9,6 +9,7 @@
  * 然后 task_lock 置 ready + 目标核 sched_lock 入 ready_queue。
  * ════════════════════════════════════════════════════════════════════════ */
 
+#include <cerrno>
 #include "Scheduler/kthread_abi.h"
 #include "Scheduler/per_processor_scheduler.h"
 #include "Scheduler/task.h"
@@ -18,54 +19,30 @@
 #include "memory/memory_base.h"        // is_addr_kernel_address
 #include "memory/kpoolmemmgr.h"        // ::operator new
 
-#include "abi/os_error_definitions.h"
 #include "abi/usercall_abi.h"                                // sparrow_thread_ctx / INIT rflags
 #include "arch/x86_64/Interrupt_system/loacl_processor.h"   // U_cs_idx / U_ds_ss_idx
 #include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"  // fred_support_catch_bit
 #include "arch/x86_64/Interrupt_system/fixed_interrupt_vectors.h" // USER_ABI_ENTER
 
-namespace {
-
-/* 与 kthread_interfaces.cpp 同值：SCHEDULER/KTHREADS 的空白 KURD。 */
-static inline KURD_t kthreads_default_kurd()
-{
-    return KURD_t(0, 0, module_code::SCHEDULER, Scheduler::KTHREADS, 0, 0,
-                  err_domain::CORE_MODULE);
-}
-
-}  // namespace
-
 // v0.0.0：把 task 初始化成 ring3 用户执行流。
 // 用户上下文只填 GPRs + iret 帧；FPU / FS / GS / DR 一律不碰（0.1 起再解禁）。
-KURD_t user_task_init(task* t, process* p, uint64_t entry, uint64_t stack_top)
+int user_task_init(task* t, process* p, uint64_t entry, uint64_t stack_top)
 {
-    namespace ev = Scheduler::KTHREADS_EVENTS;
-    namespace fr = ev::task_launch_results::FAIL_REASONS;
-
-    auto mkfail = [](uint16_t reason) -> KURD_t {
-        KURD_t k = kthreads_default_kurd();
-        k.result = result_code::FAIL;
-        k.level = level_code::ERROR;
-        k.event_code = Scheduler::KTHREADS_EVENTS::EVENT_CODE_TASK_LAUNCH;
-        k.reason = reason;
-        return k;
-    };
-
-    if (t == nullptr) return mkfail(fr::NULL_UCTX);
-    if (p == nullptr || p->as == nullptr) return mkfail(fr::NULL_PROCESS);
-    if (t->uctx != nullptr) return mkfail(fr::NULL_UCTX);
+    if (t == nullptr) return -EINVAL;
+    if (p == nullptr || p->as == nullptr) return -EINVAL;
+    if (t->uctx != nullptr) return -EINVAL;
 
     // 内核栈：v0.0.0 先分配备用（syscall shadow / 未来懒分配要用）。
     if (!t->priv_stack_base) {
-        KURD_t kurd;
-        t->priv_stack_base = stack_alloc(&kurd, DEFAULT_PRIVSTACK_PGS_COUNT,
+        result_t out{};
+        t->priv_stack_base = stack_alloc(&out.kernel_result, DEFAULT_PRIVSTACK_PGS_COUNT,
                                          "user_priv_stack");
-        if (error_kurd(kurd)) return kurd;
+        if (out.kernel_result.result >= result_code::FAIL) return -ENOMEM;
         t->priv_stack_pages = DEFAULT_PRIVSTACK_PGS_COUNT;
     }
 
     u_ctx_t* u = new u_ctx_t{};
-    if (u == nullptr) return mkfail(fr::UCTX_ALLOC_FAIL);
+    if (u == nullptr) return -ENOMEM;
 
     __builtin_memset(&u->xtd_ctx, 0, sizeof u->xtd_ctx);
     if (fred_support_catch_bit) {
@@ -97,11 +74,7 @@ KURD_t user_task_init(task* t, process* p, uint64_t entry, uint64_t stack_top)
     t->task_class = task::task_class_t::user;
     u->as->add_ref();          // 0.1：leader 持一份 AS 引用（refcount 0 → 1）
 
-    KURD_t ok = kthreads_default_kurd();
-    ok.result = result_code::SUCCESS;
-    ok.level = level_code::INFO;
-    ok.event_code = ev::EVENT_CODE_TASK_LAUNCH;
-    return ok;
+    return 0;
 }
 
 /* 0.1 thread_spawn：用户 thread_ctx → 入口帧（IDT / FRED 双路径）。
@@ -157,25 +130,13 @@ void task_build_user_entry_frame(task* t, const sparrow_thread_ctx* u,
     t->uctx->xsave_size = 0;
 }
 
-KURD_t user_task_launch(task* t, uint32_t pid, bool kick_immediate)
+int user_task_launch(task* t, uint32_t pid, bool kick_immediate)
 {
-    namespace ev = Scheduler::KTHREADS_EVENTS;
-    namespace fr = ev::task_launch_results::FAIL_REASONS;
-
-    auto mkfail = [](uint16_t reason) -> KURD_t {
-        KURD_t k = kthreads_default_kurd();
-        k.result = result_code::FAIL;
-        k.level = level_code::ERROR;
-        k.event_code = Scheduler::KTHREADS_EVENTS::EVENT_CODE_TASK_LAUNCH;
-        k.reason = reason;
-        return k;
-    };
-
-    if (t == nullptr || t->get_tid() == INVALID_TID) return mkfail(fr::INVALID_TID);
+    if (t == nullptr || t->get_tid() == INVALID_TID) return -EINVAL;
     // 身份必须已声明（fail-safe：漏写身份的线程不发布）。必须在 set_ready 发布点之前。
-    if (t->task_class == task::task_class_t::unset) return mkfail(fr::TASK_CLASS_UNSET);
-    if (t->choose != task::ctx_choose::u_ctx) return mkfail(fr::NOT_USER_CTX);
-    if (t->uctx == nullptr) return mkfail(fr::NULL_UCTX);
+    if (t->task_class == task::task_class_t::unset) return -EINVAL;
+    if (t->choose != task::ctx_choose::u_ctx) return -EINVAL;
+    if (t->uctx == nullptr) return -EINVAL;
 
     uint64_t rip = 0, rsp = 0, cs = 0;
     if (fred_support_catch_bit) {
@@ -188,23 +149,22 @@ KURD_t user_task_launch(task* t, uint32_t pid, bool kick_immediate)
         rsp = ir.rsp;
         cs  = ir.cs;
     }
-    if ((cs & 0x3) != 0x3) return mkfail(fr::NOT_USER_CTX);
+    if ((cs & 0x3) != 0x3) return -EINVAL;
     if (rip == 0 || rsp == 0 ||
         is_addr_kernel_address((void*)rip) ||
         is_addr_kernel_address((void*)rsp) ||
         (rsp & 0xF) != 0) {
-        return mkfail(fr::TARGET_NOT_USER_ADDR);
+        return -EINVAL;
     }
 
     if (t->affinity != 0) {
         if (pid >= 64 || (t->affinity & (1ull << pid)) == 0)
-            return mkfail(fr::LAUNCH_CPU_NOT_IN_AFFINITY);
+            return -EINVAL;
     }
 
     // ⑤~⑦ 目标处理器发布：init → ready → 插入其 ready_queue（+ 可选踢核）。
     //     （尾段与 task_launch 共用，见 task_publish_ready；target 的越界 panic
     //       由 each_cpu_at 承担，get_other_scheduler 永不返回 nullptr）
-    return task_publish_ready(t, pid, kick_immediate,
-                              mkfail(fr::STATE_TRANSITION_FAIL));
+    return task_publish_ready(t, pid, kick_immediate);
 }
 

@@ -1,7 +1,7 @@
 #include "Scheduler/task_pool.h"
+#include <cerrno>
 #include "Scheduler/process.h"
 #include "Scheduler/per_processor_scheduler.h"
-#include "abi/os_error_definitions.h"
 #include "ktime.h"
 
 u64ka g_next_tid;
@@ -17,7 +17,7 @@ int task_pool::Init()
     return OS_SUCCESS;
 }
 
-task* task_pool::get_by_tid(uint64_t tid, KURD_t& kurd)
+task* task_pool::get_by_tid(uint64_t tid, int& rc)
 {
     task tmp;
     tmp.tid = tid;
@@ -26,12 +26,11 @@ task* task_pool::get_by_tid(uint64_t tid, KURD_t& kurd)
         spinrwlock_interrupt_about_read_guard l(lock);
         found = m_tree.find(tmp);
     }
-    if (found) return found;
-    kurd = KURD_t(result_code::FAIL, 0, module_code::SCHEDULER,
-                  Scheduler::TASK_POOL,
-                  Scheduler::TASK_POOL_EVENTS::EVENT_CODE_GET_BY_TID,
-                  level_code::ERROR, err_domain::CORE_MODULE);
-    kurd.reason = Scheduler::TASK_POOL_EVENTS::COMMON_FAIL_REASONS::NOT_FOUND;
+    if (found) {
+        rc = 0;
+        return found;
+    }
+    rc = -ESRCH;
     return nullptr;
 }
 
@@ -56,34 +55,26 @@ task* task_pool::commit(task& src)
     return m_tree.find(src);
 }
 
-KURD_t task_pool::release(uint64_t tid)
+int task_pool::release(uint64_t tid)
 {
     spinrwlock_interrupt_about_write_guard l(lock);
     task tmp;
     tmp.tid = tid;
     task* found = m_tree.find(tmp);
-    if (!found) {
-        KURD_t k = KURD_t(result_code::FAIL, 0, module_code::SCHEDULER,
-                          Scheduler::TASK_POOL,
-                          Scheduler::TASK_POOL_EVENTS::EVENT_CODE_RELEASE,
-                          level_code::ERROR, err_domain::CORE_MODULE);
-        k.reason = Scheduler::TASK_POOL_EVENTS::COMMON_FAIL_REASONS::NOT_FOUND;
-        return k;
-    }
+    if (!found) return -ESRCH;
     m_tree.erase(tmp);
-    return KURD_t(result_code::SUCCESS, 0, module_code::SCHEDULER,
-                  Scheduler::TASK_POOL,
-                  Scheduler::TASK_POOL_EVENTS::EVENT_CODE_RELEASE,
-                  level_code::INFO, err_domain::CORE_MODULE);
+    return 0;
 }
 
-extern "C" uint64_t zombie_observe(uint64_t tid, zombie_observe_results_t* result)
+extern "C" int zombie_observe(uint64_t tid, zombie_observe_results_t* result,
+                               uint64_t* exit_code_out)
 {
-    KURD_t kurd;
-    task* t = task_pool::get_by_tid(tid, kurd);
-    if (error_kurd(kurd)) {
+    if (result == nullptr) return -EINVAL;
+    int find_rc = 0;
+    task* t = task_pool::get_by_tid(tid, find_rc);
+    if (t == nullptr) {
         *result = ZOMBIE_TID_NOT_FOUND;
-        return INVALID_TID;
+        return -ESRCH;
     }
 
     /* 0.1 多线程：用户进程的「整体死亡」判据是 thread_count 归零（process::zombie）。
@@ -101,7 +92,7 @@ extern "C" uint64_t zombie_observe(uint64_t tid, zombie_observe_results_t* resul
         }
         if (!proc_zombie) {
             *result = ZOMBIE_ALIVE;
-            return INVALID_TID;
+            return 0;
         }
     }
 
@@ -109,13 +100,16 @@ extern "C" uint64_t zombie_observe(uint64_t tid, zombie_observe_results_t* resul
         spinlock_interrupt_about_guard l(t->task_lock);
         if (t->get_state() != task_state_t::zombie) {
             *result = ZOMBIE_ALIVE;
-            return INVALID_TID;
+            return 0;
         } else {
             *result = ZOMBIE_DEAD;
-            /* 多线程：wait 可见的退出码是**进程码**（p->exit_status），
-             * 不是 leader 的 per-thread 码。组终止里 leader 只是被连坐兄弟
-             * （码 128+65），若返回它的 priv_ctx.rdi 会把进程码报错。 */
-            return (p != nullptr) ? proc_status : t->priv_ctx.rdi;
+            if (exit_code_out != nullptr) {
+                /* 多线程：wait 可见的退出码是**进程码**（p->exit_status），
+                 * 不是 leader 的 per-thread 码。组终止里 leader 只是被连坐兄弟
+                 * （码 128+65），若返回它的 priv_ctx.rdi 会把进程码报错。 */
+                *exit_code_out = (p != nullptr) ? proc_status : t->priv_ctx.rdi;
+            }
+            return 0;
         }
     }
 }
@@ -131,18 +125,12 @@ extern "C" uint64_t zombie_observe(uint64_t tid, zombie_observe_results_t* resul
 // 持 task_lock 拷贝；current_elapsed_us 是「当前事件还没结算的那一段」，
 // 只用于诊断，真正的结算仍由 task_event_shift 在事件切换点完成。
 // ================================================================
-KURD_t task_pool::time_bank(uint64_t tid, task_time_bank_t* out)
-{    if (out == nullptr) {
-        KURD_t k = KURD_t(result_code::FAIL, 0, module_code::SCHEDULER,
-                          Scheduler::TASK_POOL,
-                          Scheduler::TASK_POOL_EVENTS::EVENT_CODE_GET_BY_TID,
-                          level_code::ERROR, err_domain::CORE_MODULE);
-        k.reason = Scheduler::TASK_POOL_EVENTS::COMMON_FAIL_REASONS::BAD_TID;
-        return k;
-    }
-    KURD_t kurd{};
-    task* t = get_by_tid(tid, kurd);
-    if (t == nullptr) return kurd;
+int task_pool::time_bank(uint64_t tid, task_time_bank_t* out)
+{
+    if (out == nullptr) return -EINVAL;
+    int find_rc = 0;
+    task* t = get_by_tid(tid, find_rc);
+    if (t == nullptr) return find_rc;
 
     {
         spinlock_interrupt_about_guard l(t->task_lock);
@@ -156,10 +144,7 @@ KURD_t task_pool::time_bank(uint64_t tid, task_time_bank_t* out)
             now >= t->current_event_start_stamp ? now - t->current_event_start_stamp : 0;
     }
 
-    return KURD_t(result_code::SUCCESS, 0, module_code::SCHEDULER,
-                  Scheduler::TASK_POOL,
-                  Scheduler::TASK_POOL_EVENTS::EVENT_CODE_GET_BY_TID,
-                  level_code::INFO, err_domain::CORE_MODULE);
+    return 0;
 }
 
 uint32_t task_pool::snapshot(task_pool_snapshot_t* out, uint32_t cap)

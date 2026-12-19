@@ -564,14 +564,14 @@ bool dump_start(char letter, dump_start_result* out)
     dump_log_reset();   // 新一轮从干净环开始
     dump_busy_set(letter);
 
-    KURD_t kurd{};
+    int spawn_rc = 0;
     kthread_creating_package pkg{};
     pkg.func_raw  = (uint64_t)(uintptr_t)&dump_thread;
     pkg.launch_pid = fast_get_processor_id();
     pkg.name      = "rfs_trimmed_dump";
 
-    const uint64_t tid = creat_kthread(&pkg, &kurd);
-    if (tid == INVALID_TID || error_kurd(kurd)) {
+    const uint64_t tid = creat_kthread(&pkg, &spawn_rc);
+    if (tid == INVALID_TID || spawn_rc < 0) {
         dump_busy_clear();
         (void)volume_release(letter, hold_owner::kshell_dump);
         g_letter = 0;

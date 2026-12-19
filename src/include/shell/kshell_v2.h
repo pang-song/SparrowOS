@@ -197,6 +197,25 @@ struct kshell_v2_stats
 // ════════════════════════════════════════════════════════════════
 typedef KURD_t (*kshell_v2_handler_t)(const line_t* line, exec_log_slice& out);
 
+// ── 过渡适配（KURD 退役期，Phase 3 删除）──
+// 新命令 handler 走成熟负 errno 契约：int（0 成功 / <0 失败）。
+// 尚未迁移的 handler 仍返回 KURD_t；这里把 int handler 包成旧签名，
+// 让 kshell_v2::execute 的失败统计（error_kurd）保持工作。
+typedef int (*kshell_v2_int_handler_t)(const line_t* line, exec_log_slice& out);
+static inline KURD_t kshell_v2_int_to_legacy(int rc)
+{
+    if (rc >= 0)
+        return KURD_t(result_code::SUCCESS, 0, module_code::INFRA, 0, 0,
+                      level_code::INFO, err_domain::CORE_MODULE);
+    return KURD_t(result_code::FAIL, static_cast<uint16_t>(-rc), module_code::INFRA, 0, 0,
+                  level_code::ERROR, err_domain::CORE_MODULE);
+}
+#define KSH_V2_INT_HANDLER(wrapper_name, fn)                         \
+    static KURD_t wrapper_name(const line_t* l, exec_log_slice& o)   \
+    {                                                                \
+        return kshell_v2_int_to_legacy(fn(l, o));                    \
+    }
+
 struct kshell_v2_cmd_t
 {
     const char*          name;

@@ -633,9 +633,9 @@ bool job_launch_burst(uint32_t len, uint32_t n, uint32_t wait_ms,
     pkg.launch_pid = fast_get_processor_id();
     pkg.name = "r8169_tx_burst";
 
-    KURD_t kurd{};
-    const uint64_t tid = creat_kthread(&pkg, &kurd);
-    if (tid == INVALID_TID || error_kurd(kurd)) {
+    int spawn_rc = 0;
+    const uint64_t tid = creat_kthread(&pkg, &spawn_rc);
+    if (tid == INVALID_TID || spawn_rc < 0) {
         {
             spinlock_interrupt_about_guard g(g_job_lock);
             g_job.state = job_state_t::idle;

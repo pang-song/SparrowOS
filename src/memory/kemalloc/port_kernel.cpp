@@ -92,12 +92,12 @@ bool thread_start(thread_fn fn, void* arg, const char* name, thread_handle* out)
     kp.args[0] = reinterpret_cast<uint64_t>(arg);
     kp.launch_pid = 0;
     kp.name = name;
-    KURD_t kurd{};
-    (void)creat_kthread(&kp, &kurd);
+    int spawn_rc = 0;
+    (void)creat_kthread(&kp, &spawn_rc);
     if (out != nullptr) {
         *out = nullptr;  // 内核线程不可 join；停线程见 M4/后续
     }
-    return !error_kurd(kurd);
+    return spawn_rc == 0;
 }
 
 void thread_join(thread_handle handle) { (void)handle; }

@@ -1,3 +1,4 @@
+#include <cerrno>
 #include "arch/x86_64/Interrupt_system/loacl_processor.h"
 #include "Scheduler/per_processor_scheduler.h"
 #include "Scheduler/kthread_abi.h"
@@ -31,65 +32,12 @@ namespace {
 constexpr uint64_t kthread_yield_saved_stack_delta = 16 * sizeof(uint64_t);
 constexpr uint32_t invalid_task_id = ~0u;
 
-static inline KURD_t scheduler_default_kurd()
+[[noreturn]] static inline void panic_state_failed(const char* what)
 {
-    return KURD_t(0, 0, module_code::SCHEDULER, Scheduler::SCHEDULER, 0, 0, err_domain::CORE_MODULE);
-}
-
-static inline KURD_t make_sched_set_state_fatal()
-{
-    KURD_t k = scheduler_default_kurd();
-    k.event_code = Scheduler::SCHEDULER_EVENTS::EVENT_CODE_SET_STATE;
-    k.reason = Scheduler::SCHEDULER_EVENTS::COMMON_FATAL_REASONS::STATE_TRANSITION_FAIL;
-    return set_fatal_result_level(k);
-}
-
-// [方案 C] 预分配 ready_queue 节点失败：与 insert_ready_task 的入队失败同一 KURD 形状。
-static inline KURD_t make_insert_ready_fail_kurd()
-{
-    KURD_t k = scheduler_default_kurd();
-    k.event_code = Scheduler::SCHEDULER_EVENTS::EVENT_CODE_INSERT_READY_TASK;
-    k.reason = Scheduler::SCHEDULER_EVENTS::COMMON_FAIL_REASONS::INSERT_FAIL;
-    return set_result_fail_and_error_level(k);
-}
-
-static inline void panic_with_kurd(x64_standard_context_v2 *frame, KURD_t kurd)
-{
-    panic_v2(frame, "per_processor_scheduler: fatal scheduler error kurd=0x%llx",
-             (unsigned long long)kurd_get_raw(kurd));
-}
-
-static inline void panic_with_kurd(KURD_t kurd)
-{
-    panic_v2(nullptr, "per_processor_scheduler: fatal scheduler error kurd=0x%llx",
-             (unsigned long long)kurd_get_raw(kurd));
+    panic_v2(nullptr, "per_processor_scheduler: %s: set_state failed", what);
 }
 
 } // namespace
-
-
-KURD_t per_processor_scheduler::default_kurd()
-{
-    return KURD_t(0,0,module_code::SCHEDULER,Scheduler::SCHEDULER,0,0,err_domain::CORE_MODULE);
-}
-
-KURD_t per_processor_scheduler::default_success()
-{
-    KURD_t kurd = default_kurd();
-    kurd.result = result_code::SUCCESS;
-    kurd.level = level_code::INFO;
-    return kurd;
-}
-
-KURD_t per_processor_scheduler::default_fail()
-{
-    return set_result_fail_and_error_level(default_kurd());
-}
-
-KURD_t per_processor_scheduler::default_fatal()
-{
-    return set_fatal_result_level(default_kurd());
-}
 // ═══════════════════════════════════════════════════════════════════════════
 // 每核调度域结构体（收归跳 1 + 跳 2）：溶解原 g_cpu_running[] / g_cpu_leaving[] /
 // g_cpu_in_sched[] 三个 4096 项 .bss 数组、g_sched_commit[]、g_sched_ncpu，
@@ -177,7 +125,7 @@ extern "C" void sched_commit_publish(sched_commit_area* a)
                 if (prev->get_state() == task_state_t::blocked) {
                     prev->priv_ctx.rax = prev->wake_pending_rax;
                     if (!prev->set_ready())
-                        panic_with_kurd(make_sched_set_state_fatal());
+                        panic_state_failed("wake_pending");
                     enqueue = true;
                 }
             }
@@ -200,7 +148,7 @@ extern "C" void sched_commit_publish(sched_commit_area* a)
                 // 侵入式节点内嵌在 task 里：链接只是两次指针赋值，提交栈上零分配。
                 // push_back 返回 false 只可能是「prev 已在某条链里」= 编排违约。
                 if (!a->sched->ready_queue.push_back(*prev))
-                    panic_with_kurd(make_insert_ready_fail_kurd());
+                    panic_v2(nullptr, "per_processor_scheduler: wake_pending ready_queue duplicate");
             }
         }
     } else {
@@ -250,13 +198,14 @@ void sched_handoff_init()
 
     const uint64_t bytes = (uint64_t)n * sizeof(each_cpu_sched_cmplx);
     const uint64_t pages = (bytes + 0xFFFull) >> 12;
-    KURD_t alloc_kurd{};
+    result_t alloc_out{};
     const phyaddr_t pbase = FreePagesAllocator::alloc(
         pages << 12,
         BUDDY_ALLOC_EXACT,
         page_state_t::kernel_pinned,
-        alloc_kurd);
-    if (pbase == FreePagesAllocator::INVALID_ALLOC_BASE || error_kurd(alloc_kurd))
+        alloc_out.kernel_result);
+    if (pbase == FreePagesAllocator::INVALID_ALLOC_BASE ||
+        alloc_out.kernel_result.result >= result_code::FAIL)
         init_fatal::halt(SRC_LOC());
     g_each_cpu_sched_cmplx = reinterpret_cast<each_cpu_sched_cmplx*>(PHYACC_VA(pbase));
     // 先清字节区，再逐元素真构造 —— 「清零 ≠ 构造」（宪法 §3.4.1）：
@@ -283,13 +232,14 @@ void sched_handoff_init()
     // VA 与 PA 偏移保持一致（与 hdstacks 领地同构），便于 vminfo/事后核对。
     const uint64_t pages_per_cpu = k_commit_stack_pages + 1;   // +1 guard
     const uint64_t territory_pages = (uint64_t)n * pages_per_cpu;
-    KURD_t stack_kurd{};
+    result_t stack_out{};
     const phyaddr_t stack_pbase = FreePagesAllocator::alloc(
         territory_pages << 12,
         BUDDY_ALLOC_EXACT,
         page_state_t::kernel_pinned,
-        stack_kurd);
-    if (stack_pbase == FreePagesAllocator::INVALID_ALLOC_BASE || error_kurd(stack_kurd))
+        stack_out.kernel_result);
+    if (stack_pbase == FreePagesAllocator::INVALID_ALLOC_BASE ||
+        stack_out.kernel_result.result >= result_code::FAIL)
         init_fatal::halt(SRC_LOC());
 
     spinlock_interrupt_about_guard territory_guard(kspace_pagetable_modify_lock);
@@ -316,8 +266,8 @@ void sched_handoff_init()
             .npages = k_commit_stack_pages,
             .access = KspacePageTable::PG_RW,
         };
-        KURD_t map_kurd = KspacePageTable::enable_VMentry(map);
-        if (error_kurd(map_kurd))
+        auto map_out = KspacePageTable::enable_VMentry(map);
+        if (map_out.result >= result_code::FAIL)
             init_fatal::halt(SRC_LOC());
 
         sched_commit_area* const a = &g_each_cpu_sched_cmplx[i].commit;
@@ -473,7 +423,7 @@ void per_processor_scheduler::sched()
                 (unsigned long long)(uint64_t)to_run,
                 (unsigned long long)wraith::gs_now(),
                 (unsigned long long)wraith::rsp_now());
-            panic_with_kurd(default_fatal());
+            panic_v2(nullptr, "per_processor_scheduler: invalid to_run pointer");
         }
         // 每轮重算提交区字段：上一轮可能是被裁掉的候选，脏值绝不能留给下一轮提交。
         area->prev = prev;
@@ -490,7 +440,7 @@ void per_processor_scheduler::sched()
             // 等待/定时器队列上，故无需再摘除；zombie 的 prev 由 publish
             // 的 wake_pending&&blocked 门自然挡住，不会被塞回 ready。
             if (!to_run->set_zombie())
-                panic_with_kurd(make_sched_set_state_fatal());
+                panic_state_failed("sched kill");
             to_run->wake_pending = false;   // 对齐下方清 pending，防 resurrect 带脏位
             killed = true;
         } else {
@@ -511,7 +461,7 @@ void per_processor_scheduler::sched()
             user_prepare_group_terminate_redirect(to_run);
         }
         if (!to_run->set_running())
-            panic_with_kurd(make_sched_set_state_fatal());
+            panic_state_failed("sched run");
         to_run->belonged_processor_id=self_cpu;
         gs_u64_write(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX,(uint64_t)to_run);
         // [FIX-F4] 任务已被调度执行 → 任何先前被延后的唤醒意图已被“正在运行”满足，清除 pending
@@ -597,36 +547,27 @@ void per_processor_scheduler::sched()
     asm volatile("cli" ::: "memory");   // 就地落地同样先关中断；加载桩内亦有 cli 兜底
     to_run->atomic_load_from(&area->frame);   // [FIX-F2/H1] 提交帧落地
 }
-KURD_t per_processor_scheduler::insert_ready_task(task *task_ptr, bool front)
+int per_processor_scheduler::insert_ready_task(task *task_ptr, bool front)
 {
-    namespace ev = Scheduler::SCHEDULER_EVENTS;
-    KURD_t fail=default_fail();
-    KURD_t success=default_success();
-    fail.event_code=ev::EVENT_CODE_INSERT_READY_TASK;
-    success.event_code=ev::EVENT_CODE_INSERT_READY_TASK;
     if(task_ptr==&idle){
-        return success;
+        return 0;
     }
     if(task_ptr==nullptr){
-        fail.reason=ev::COMMON_FAIL_REASONS::NULL_TASK_PTR;
-        return fail;
+        return -EINVAL;
     }
     if(task_ptr->get_state()!=ready){
-        fail.reason=ev::COMMON_FAIL_REASONS::BAD_TASK_TYPE;
-        return fail;
+        return -EINVAL;
     }
     if(front){
         if(!ready_queue.push_front(*task_ptr)){
-            fail.reason=ev::COMMON_FAIL_REASONS::INSERT_FAIL;   // false = 已在某条链里（编排违约）
-            return fail;
+            return -EBUSY;   // false = 已在某条链里（编排违约）
         }
     }else{
         if(!ready_queue.push_back(*task_ptr)){
-            fail.reason=ev::COMMON_FAIL_REASONS::INSERT_FAIL;   // false = 已在某条链里（编排违约）
-            return fail;
+            return -EBUSY;   // false = 已在某条链里（编排违约）
         }
     }
-    return success;
+    return 0;
 }
 void per_processor_scheduler::placed_init(per_processor_hardware_stack_t* stacks_ptr,
                                           uint32_t processor_id)
@@ -642,7 +583,7 @@ void per_processor_scheduler::placed_init(per_processor_hardware_stack_t* stacks
     t.priv_ctx.core_ctx.idtctx.iret.rflags=INIT_DEFAULT_RFLAGS;
     t.choose=task::ctx_choose::priv;
     if (!t.set_ready())
-        panic_with_kurd(make_sched_set_state_fatal());
+        panic_state_failed("idle placed_init");
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -670,7 +611,8 @@ each_cpu_sched_cmplx& each_cpu_self()
 each_cpu_sched_cmplx& each_cpu_at(uint32_t pid)
 {
     if (pid >= g_each_cpu_sched_cmplx_ncpu)
-        panic_with_kurd(set_fatal_result_level(scheduler_default_kurd()));
+        panic_v2(nullptr, "each_cpu_at: pid=%u out of range (ncpu=%u)",
+                 pid, g_each_cpu_sched_cmplx_ncpu);
     return g_each_cpu_sched_cmplx[pid];
 }
 
@@ -687,7 +629,9 @@ void per_processor_scheduler::next_task_with_routine()
             (unsigned long long)(uint64_t)self_sched,
             (unsigned long long)wraith::gs_now(),
             (unsigned long long)wraith::rsp_now());
-        panic_with_kurd(default_fatal());
+        panic_v2(nullptr, "per_processor_scheduler: wild this (this=%llx self=%llx)",
+                 (unsigned long long)(uint64_t)this,
+                 (unsigned long long)(uint64_t)self_sched);
     }
     // [FIX-F3 / MS-2/14] 进入调度：置本核「正在调度」门。门在 sched() 提交切换前清除；
     // 期间 resched 见门即跳过（不嵌套）。

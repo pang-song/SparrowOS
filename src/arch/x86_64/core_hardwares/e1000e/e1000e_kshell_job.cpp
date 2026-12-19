@@ -283,13 +283,14 @@ bool job_launch(job_kind_t kind, job_body_fn body, uint32_t len, uint32_t n,
     pkg.launch_pid = fast_get_processor_id();
     pkg.name       = thread_name;
 
-    KURD_t kurd{};
-    const uint64_t tid = creat_kthread(&pkg, &kurd);
-    if (tid == INVALID_TID || error_kurd(kurd))
+    int spawn_rc = 0;
+    const uint64_t tid = creat_kthread(&pkg, &spawn_rc);
+    if (tid == INVALID_TID || spawn_rc < 0)
     {
         job_rollback_start();
         out.print(klog::level::ERROR,
-                  "[e1000e] job: creat_kthread failed kind=%s\n", job_kind_name(kind));
+                  "[e1000e] job: creat_kthread failed kind=%s rc=%d\n",
+                  job_kind_name(kind), spawn_rc);
         return false;
     }
 

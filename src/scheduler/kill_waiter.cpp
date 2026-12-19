@@ -59,9 +59,10 @@ void wake_kill_waiter(task* w)
     per_processor_scheduler* target = get_other_scheduler(target_cpu);
     {
         spinlock_interrupt_about_guard gs(target->sched_lock);
-        if (error_kurd(target->insert_ready_task(w, false)))
-            panic_v2(nullptr, "kill_waiter: insert_ready failed tid=%llu",
-                     (unsigned long long)w->get_tid());
+        int ins_rc = target->insert_ready_task(w, false);
+        if (ins_rc < 0)
+            panic_v2(nullptr, "kill_waiter: insert_ready failed tid=%llu rc=%d",
+                     (unsigned long long)w->get_tid(), ins_rc);
     }
     if (target_cpu != self) send_resched_ipi(target_cpu);
 }

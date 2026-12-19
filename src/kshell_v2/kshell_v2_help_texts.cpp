@@ -196,7 +196,7 @@ const kshell_v2_help_t g_help_texts[] = {
       "    下一个轮询点返回，after_us 为实际等待时长；\n"
       "  · 用户进程按 leader tid 查登记树、打印 time_bank/termination/obs/threads\n"
       "    证据后 release_user_process，随后 dump /stdout.<tid>.txt、/stderr.<tid>.txt；\n"
-      "    内核线程 / 无 PCB 线程走 release_kthread（TASK_STILL_ON_CPU 有界重试）；\n"
+      "    内核线程 / 无 PCB 线程走 release_kthread（-EBUSY 有界重试）；\n"
       "  · 超时打印 `WAIT timeout tid=.. after_us=..` 并返回失败，任务保留可再 wait；\n"
       "  · 已收尸/未知 tid 打印 TID_NOT_FOUND 并返回失败。SAFE。" },
 

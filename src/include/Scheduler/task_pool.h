@@ -33,14 +33,20 @@ class task_pool {
     static spinrwlock_cpp_t lock;
     static Ktemplats::RBTree<task, task_tid_compare> m_tree;
 public:
-    static task* get_by_tid(uint64_t tid, KURD_t& kurd);
+    /* 按 tid 查任务。
+     * 返回：找到返回 task*，并把 rc 置 0；找不到返回 nullptr，rc = -ESRCH。
+     * 失败副作用：无。 */
+    static task* get_by_tid(uint64_t tid, int& rc);
     static task* spawn();
     /* 两阶段提交（0.1 线程）：调用方先离线构造完整 task（不含 tid），本函数在
      * 池写锁内「取号 + 插入」同一临界区完成，返回池内节点指针。池节点拿到的是
      * src 的拷贝，commit 成功后调用方必须把 src.name 置 nullptr（名字所有权已
      * 转移）；失败返回 nullptr，src 仍归调用方。 */
     static task* commit(task& src);
-    static KURD_t release(uint64_t tid);
+    /* 从池里摘除 tid。
+     * 返回：0 成功；-ESRCH 池中无此 tid。
+     * 成功副作用：触发 ~task 释放 name，节点指针失效。 */
+    static int release(uint64_t tid);
     static int Init();
 
     // 只读快照：在池读锁内把当前所有任务的 (tid/state/cpu/ctx/name) 拷到 out。
@@ -48,6 +54,8 @@ public:
     // 全树遍历期间持读锁，但只做字段拷贝，不做分配/打印；out 可为 nullptr + cap=0
     // 用于先取总数。
     static uint32_t snapshot(task_pool_snapshot_t* out, uint32_t cap);
-    // 只读时间桶（task_lock 内拷贝，不分配、不打印）。失败返回 get_by_tid 的 KURD。
-    static KURD_t time_bank(uint64_t tid, task_time_bank_t* out);
+    // 只读时间桶（task_lock 内拷贝，不分配、不打印）。
+    // 返回：0 成功；-EINVAL out 为空；-ESRCH tid 不存在。
+    // 失败副作用：无（out 内容未定义）。 */
+    static int time_bank(uint64_t tid, task_time_bank_t* out);
 };

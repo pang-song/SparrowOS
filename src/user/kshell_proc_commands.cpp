@@ -58,6 +58,8 @@
 #include "user/group_terminate.h"              // send_pending / TERMINATE_CODE
 #include "user/uproc.h"                        // uproc::errno_name
 
+#include <cerrno>                              // -EBUSY 收尸重试（标准 errno）
+
 #include "vfs/kshell_view.h"                   // kshell_view acquire / stdio ready
 #include "vfs/view.h"                          // vfs_view_t / vfs_view_put
 #include "vfs/mount.h"                         // vfsmount_t -> mnt_sb
@@ -114,32 +116,29 @@ bool token_is(const token_t& tk, const char* lit)
     return usys_cmd::token_equals(v, lit);
 }
 
-/* 带 TASK_STILL_ON_CPU 有界重试的 kthread 收尸（同 kill_test 口径）。 */
-KURD_t release_kthread_retry(uint64_t tid)
+/* 带 -EBUSY(retryable) 有界重试的 kthread 收尸（同 kill_test 口径）。 */
+int release_kthread_retry(uint64_t tid)
 {
-    KURD_t rk{};
-    namespace fr = Scheduler::KTHREADS_EVENTS::release_kthread_results::FAIL_REASONS;
+    int rc = 0;
     for (uint32_t attempt = 0; attempt < 50; ++attempt) {
-        rk = raw_analyze(release_kthread(tid));
-        if (!error_kurd(rk)) return rk;
-        if (rk.reason != fr::TASK_STILL_ON_CPU) return rk;
+        rc = release_kthread(tid);
+        if (rc == 0) return 0;
+        if (rc != -EBUSY) return rc;
         kthread_sleep_hres(2000);
     }
-    return rk;
+    return rc;
 }
 
-KURD_t release_user_retry(uint64_t tid)
+int release_user_retry(uint64_t tid)
 {
-    KURD_t rk{};
-    namespace fr =
-        Scheduler::KTHREADS_EVENTS::release_user_process_results::FAIL_REASONS;
+    int rc = 0;
     for (uint32_t attempt = 0; attempt < 50; ++attempt) {
-        rk = raw_analyze(release_user_process(tid));
-        if (!error_kurd(rk)) return rk;
-        if (rk.reason != fr::TASK_STILL_ON_CPU) return rk;
+        rc = release_user_process(tid);
+        if (rc == 0) return 0;
+        if (rc != -EBUSY) return rc;
         kthread_sleep_hres(2000);
     }
-    return rk;
+    return rc;
 }
 
 /* dump 一个 tid 的 stdout/stderr（wait 收尸后 / logs 运行中都用同一路径）。 */
@@ -417,7 +416,7 @@ KURD_t cmd_wait(const line_t* line, exec_log_slice& out)
     zombie_observe_results_t zr = ZOMBIE_ALIVE;
     uint64_t code = INVALID_TID;
     for (;;) {
-        code = zombie_observe(tid, &zr);
+        (void)zombie_observe(tid, &zr, &code);
         if (zr != ZOMBIE_ALIVE) break;
         const uint64_t now = ktime::get_microsecond_stamp();
         const uint64_t elapsed = now - t0;
@@ -446,13 +445,12 @@ KURD_t cmd_wait(const line_t* line, exec_log_slice& out)
     }
 
     /* ZOMBIE_DEAD：拿 task / PCB 证据。 */
-    KURD_t fk{};
+    int fk = 0;
     task* t = task_pool::get_by_tid(tid, fk);
-    if (t == nullptr || error_kurd(fk)) {
+    if (t == nullptr || fk < 0) {
         out.print(klog::level::ERROR,
-                  "[wait] TID_NOT_FOUND tid=%llu raw=0x%llx\n",
-                  static_cast<unsigned long long>(tid),
-                  static_cast<unsigned long long>(kurd_get_raw(fk)));
+                  "[wait] TID_NOT_FOUND tid=%llu rc=%d\n",
+                  static_cast<unsigned long long>(tid), fk);
         return proc_fail(PROC_ESRCH, proc_ev::WAIT);
     }
 
@@ -466,12 +464,11 @@ KURD_t cmd_wait(const line_t* line, exec_log_slice& out)
                   static_cast<unsigned long long>(after_us));
         proc_report_task_time_bank(out, "wait", tid);
 
-        const KURD_t rk = release_kthread_retry(tid);
-        if (error_kurd(rk)) {
+        const int rk = release_kthread_retry(tid);
+        if (rk < 0) {
             out.print(klog::level::ERROR,
-                      "[wait] release_kthread failed tid=%llu raw=0x%llx\n",
-                      static_cast<unsigned long long>(tid),
-                      static_cast<unsigned long long>(kurd_get_raw(rk)));
+                      "[wait] release_kthread failed tid=%llu rc=%d\n",
+                      static_cast<unsigned long long>(tid), rk);
             return proc_fail(PROC_EIO, proc_ev::REAP);
         }
         out.print(klog::level::NOTICE,
@@ -508,14 +505,13 @@ KURD_t cmd_wait(const line_t* line, exec_log_slice& out)
     proc_report_threads(out, "wait", rp);
 
     const uint64_t fpa_pages_before = FreePagesAllocator::get_free_bytes() >> 12;
-    const KURD_t rk = release_user_retry(tid);
+    const int rk = release_user_retry(tid);
     const uint64_t fpa_pages_after = FreePagesAllocator::get_free_bytes() >> 12;
-    if (error_kurd(rk)) {
+    if (rk < 0) {
         out.print(klog::level::ERROR,
-                  "[wait] release_user_process failed tid=%llu raw=0x%llx "
+                  "[wait] release_user_process failed tid=%llu rc=%d "
                   "fpa=%llu->%llu\n",
-                  static_cast<unsigned long long>(tid),
-                  static_cast<unsigned long long>(kurd_get_raw(rk)),
+                  static_cast<unsigned long long>(tid), rk,
                   static_cast<unsigned long long>(fpa_pages_before),
                   static_cast<unsigned long long>(fpa_pages_after));
         return proc_fail(PROC_EIO, proc_ev::REAP);

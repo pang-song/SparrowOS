@@ -11,6 +11,7 @@
 
 #include "Scheduler/process_teardown.h"
 
+#include <cerrno>
 #include "Scheduler/task.h"
 #include "Scheduler/task_pool.h"
 #include "Scheduler/process.h"
@@ -31,15 +32,12 @@
 
 namespace {
 
-namespace fr = Scheduler::KTHREADS_EVENTS::release_user_process_results::FAIL_REASONS;
-
 /* 记录首个失败（后续失败只打印，不覆盖首个原因）。 */
-void note(process_release_report* rep, uint16_t reason, uint64_t inner_raw)
+void note(process_release_report* rep, int err)
 {
     if (rep == nullptr || rep->failed) return;
     rep->failed = true;
-    rep->reason = reason;
-    rep->inner_raw = inner_raw;
+    rep->err = err;
 }
 
 /* 撤掉一段 interval 对应的所有已驻留页的 PTE（teardown 收尸路径）。
@@ -47,12 +45,13 @@ void note(process_release_report* rep, uint16_t reason, uint64_t inner_raw)
  * 统一走 ummu_interval_unmap_range：按宿主内联树 chunk 几何对 binding 子
  * 窗口求交，所有 klass 通用；内部遵循「host.lock 内只拷快照 → 放锁调 AS
  * 清 PTE/TLB → 回 host.lock 扣 map_count」，不再持 host.lock 跨 AS 锁。
- * 返回首个失败 KURD；成功返回的 KURD error_kurd()==false。 */
-KURD_t unmap_interval_pages(AddressSpace* as, ummu_interval_t* iv)
+ * 返回：0 成功；-EIO 下层报告失败（调用方记录/继续 teardown）。 */
+int unmap_interval_pages(AddressSpace* as, ummu_interval_t* iv)
 {
-    if (as == nullptr || iv == nullptr) return KURD_t{};
+    if (as == nullptr || iv == nullptr) return 0;
     ummu_unmap_result res{};
-    return ummu_interval_unmap_range(as, iv, iv->vbase, iv->vend, &res);
+    auto dk = ummu_interval_unmap_range(as, iv, iv->vbase, iv->vend, &res);
+    return dk.result >= result_code::FAIL ? -EIO : 0;
 }
 
 /* 释放单个线程的 TCB（uctx / xstate 区 / 内核栈 / 池节点）。
@@ -74,14 +73,15 @@ void release_thread_tcb(task* t, process_release_report* report)
 
     /* 归还内核栈（调用方必须已确认任务离核；仍占栈 = UAF）。 */
     if (t->priv_stack_base != 0) {
-        KURD_t vk = __wrapped_pgs_vfree(reinterpret_cast<void*>(t->priv_stack_base),
-                                        t->priv_stack_pages);
-        if (error_kurd(vk)) {
-            note(report, fr::VFREE_STACK_FAIL, kurd_get_raw(vk));
-            pr_warn("[reap] priv_stack base=0x%llx pages=%u: vfree failed raw=0x%llx\n",
+        auto vk = __wrapped_pgs_vfree(reinterpret_cast<void*>(t->priv_stack_base),
+                                      t->priv_stack_pages);
+        if (vk.result >= result_code::FAIL) {
+            note(report, -EIO);
+            pr_warn("[reap] priv_stack base=0x%llx pages=%u: vfree failed result=%u reason=%u\n",
                     static_cast<unsigned long long>(t->priv_stack_base),
                     static_cast<unsigned>(t->priv_stack_pages),
-                    static_cast<unsigned long long>(kurd_get_raw(vk)));
+                    static_cast<unsigned>(vk.result),
+                    static_cast<unsigned>(vk.reason));
         } else {
             t->priv_stack_base = 0;
             t->priv_stack_pages = 0;
@@ -89,11 +89,10 @@ void release_thread_tcb(task* t, process_release_report* report)
     }
 
     /* 从任务池摘除（触发 ~task 释放 name；此后不得再碰 t）。 */
-    KURD_t rk = task_pool::release(tid);
-    if (error_kurd(rk)) {
-        note(report, fr::RELEASE_TASK_FAIL, kurd_get_raw(rk));
-        pr_warn("[reap] task_pool::release failed raw=0x%llx\n",
-                static_cast<unsigned long long>(kurd_get_raw(rk)));
+    int rk = task_pool::release(tid);
+    if (rk < 0) {
+        note(report, rk);
+        pr_warn("[reap] task_pool::release failed rc=%d\n", rk);
     }
 }
 
@@ -118,23 +117,23 @@ void process_release_resources(process* p, process_release_report* report)
             }
             if (iv == nullptr) break;
 
-            KURD_t dk = unmap_interval_pages(p->as, iv);
-            if (error_kurd(dk)) {
-                note(report, fr::DISABLE_PTE_FAIL, kurd_get_raw(dk));
-                pr_warn("[reap] interval vbase=0x%llx: disable PTE failed raw=0x%llx\n",
-                        static_cast<unsigned long long>(iv->vbase),
-                        static_cast<unsigned long long>(kurd_get_raw(dk)));
+            int dk = unmap_interval_pages(p->as, iv);
+            if (dk < 0) {
+                note(report, dk);
+                pr_warn("[reap] interval vbase=0x%llx: disable PTE failed rc=%d\n",
+                        static_cast<unsigned long long>(iv->vbase), dk);
             }
 
             /* teardown：unbind → destroy proxies（anon 页 exact free）→ destroy interval。
              * 失败也继续下一段：reap 必须尽量把能还的页还掉。 */
-            KURD_t tk{};
-            (void)ummu_interval_teardown(iv, tk);
-            if (error_kurd(tk)) {
-                note(report, fr::INTERVAL_TEARDOWN_FAIL, kurd_get_raw(tk));
-                pr_warn("[reap] interval vbase=0x%llx: teardown failed raw=0x%llx\n",
+            result_t tk{};
+            (void)ummu_interval_teardown(iv, tk.kernel_result);
+            if (tk.kernel_result.result >= result_code::FAIL) {
+                note(report, -EIO);
+                pr_warn("[reap] interval vbase=0x%llx: teardown failed result=%u reason=%u\n",
                         static_cast<unsigned long long>(iv->vbase),
-                        static_cast<unsigned long long>(kurd_get_raw(tk)));
+                        static_cast<unsigned>(tk.kernel_result.result),
+                        static_cast<unsigned>(tk.kernel_result.reason));
             }
         }
     }
@@ -155,7 +154,7 @@ void process_release_resources(process* p, process_release_report* report)
             /* 走到这里说明有线程既没退出、也没在链上：AS 仍可能被别的核使用，
              * 但调用方已保证离核；记失败但不泄漏（强制销毁会 UAF，仍选择销毁
              * 只会把「不可能状态」变成崩溃；这里保持可诊断并继续）。 */
-            note(report, fr::AS_REFCOUNT_NOT_ZERO, rc);
+            note(report, -EBUSY);
             pr_err("[reap] AddressSpace refcount=%u != 0 at teardown\n",
                    static_cast<unsigned>(rc));
         }

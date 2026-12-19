@@ -90,9 +90,10 @@ static void wake_hres_sleeper(task* w)
     per_processor_scheduler* target = get_other_scheduler(target_cpu);
     {
         spinlock_interrupt_about_guard gs(target->sched_lock);
-        if (error_kurd(target->insert_ready_task(w, false)))
-            panic_v2(nullptr, "send_pending: hres waiter insert_ready failed tid=%llu",
-                     (unsigned long long)w->get_tid());
+        int ins_rc = target->insert_ready_task(w, false);
+        if (ins_rc < 0)
+            panic_v2(nullptr, "send_pending: hres waiter insert_ready failed tid=%llu rc=%d",
+                     (unsigned long long)w->get_tid(), ins_rc);
     }
     /* 跨核唤醒：目标核可能在 hlt / 跑长任务，入队本身不踢它。 */
     if (target_cpu != self) send_resched_ipi(target_cpu);

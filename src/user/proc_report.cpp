@@ -144,14 +144,13 @@ void proc_report_termination(exec_log_slice& out, const char* tag,
 void proc_report_obs(exec_log_slice& out, const char* tag, uint64_t tid,
                      const process* p)
 {
-    KURD_t fk{};
+    int fk = 0;
     task* t = task_pool::get_by_tid(tid, fk);
-    if (t == nullptr || error_kurd(fk)) {
+    if (t == nullptr || fk < 0) {
         out.print(klog::level::WARNING,
-                  "[%s] obs unavailable tid=%llu raw=0x%llx\n",
+                  "[%s] obs unavailable tid=%llu rc=%d\n",
                   tag,
-                  static_cast<unsigned long long>(tid),
-                  static_cast<unsigned long long>(kurd_get_raw(fk)));
+                  static_cast<unsigned long long>(tid), fk);
         return;
     }
 
@@ -189,13 +188,12 @@ void proc_report_task_time_bank(exec_log_slice& out, const char* tag,
                                 uint64_t tid)
 {
     task_time_bank_t bank{};
-    KURD_t bk = task_pool::time_bank(tid, &bank);
-    if (error_kurd(bk)) {
+    int bk = task_pool::time_bank(tid, &bank);
+    if (bk < 0) {
         out.print(klog::level::WARNING,
-                  "[%s] time_bank unavailable tid=%llu raw=0x%llx\n",
+                  "[%s] time_bank unavailable tid=%llu rc=%d\n",
                   tag,
-                  static_cast<unsigned long long>(tid),
-                  static_cast<unsigned long long>(kurd_get_raw(bk)));
+                  static_cast<unsigned long long>(tid), bk);
         return;
     }
 

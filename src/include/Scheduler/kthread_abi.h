@@ -28,20 +28,62 @@ struct kthread_creating_package {
 };
 
 extern "C" {
-    ckurd kthread_init(task* t, kthread_creating_package* p);
+    /* 初始化内核线程上下文（不发布到调度器）。
+     * 返回：
+     *   0        成功（填初始 priv_ctx，必要时分配内核栈）
+     *   -EINVAL  任务身份未声明（task_class == unset）；fail-safe 拒绝启动
+     *   -ENOMEM  内核栈分配失败
+     * 失败副作用：-EINVAL 无副作用；-ENOMEM 时 t->priv_stack_base 保持 0，
+     * 上下文未设为可启动。 */
+    int kthread_init(task* t, kthread_creating_package* p);
     // kick_immediate：入队后是否补发定向 resched IPI（见 Scheduler::LAUNCH_PREEMPT）。
     // 落点始终由 pid / affinity 决定，本参数不影响 placement。
-    KURD_t task_launch(task* t, uint32_t pid, bool kick_immediate);
+    /* 发布已初始化的内核任务到目标核。
+     * 返回：
+     *   0        已置 ready 并入 ready_queue（可选踢核）
+     *   -EINVAL  参数非法：t 空/INVALID_TID、身份未声明、rip/rsp 不在内核高半区、
+     *            上下文非 priv、或 launch_pid 不在 affinity 掩码内
+     *   -EIO     init→ready 状态迁移失败
+     *   -EBUSY   入队时任务已在就绪链表
+     * 失败副作用：校验失败时无；状态迁移/入队失败可能已离开 init，任务未被
+     * 正常发布，调用方走失败回收。 */
+    int task_launch(task* t, uint32_t pid, bool kick_immediate);
     // v0.0.0 用户任务：填 ring3 iret 帧 + uctx，然后发布到目标核。
     // 用户上下文只含 GPRs + iret；FPU / FS / GS / DR 不参与（0.1 起解禁）。
-    KURD_t user_task_init(task* t, process* p, uint64_t entry, uint64_t stack_top);
-    KURD_t user_task_launch(task* t, uint32_t pid, bool kick_immediate);
+    /* 构造用户任务上下文（不发布）。
+     * 返回：
+     *   0        成功（uctx 建立并挂到 t，AS 引用计数 +1）
+     *   -EINVAL  t/p 空、p->as 空，或 t->uctx 已存在
+     *   -ENOMEM  内核栈或 uctx 分配失败
+     * 失败副作用：参数校验失败无；若内核栈已分配而 uctx 分配失败，栈仍挂在
+     * t->priv_stack_base 上，由调用方走 process_release_resources 回滚。 */
+    int user_task_init(task* t, process* p, uint64_t entry, uint64_t stack_top);
+    /* 发布已构造的用户任务到目标核。
+     * 返回：
+     *   0        已置 ready 并入 ready_queue（可选踢核）
+     *   -EINVAL  参数非法：t 空/无效 tid、身份未声明、choose 非 u_ctx、uctx 空、
+     *            CS 非 ring3、rip/rsp 非用户合法地址，或 launch_pid 不在 affinity 内
+     *   -EIO     init→ready 状态迁移失败
+     *   -EBUSY   入队时任务已在就绪链表
+     * 失败副作用：同 task_launch（校验失败无；迁移/入队失败未正常发布）。 */
+    int user_task_launch(task* t, uint32_t pid, bool kick_immediate);
     // 0.1 thread_spawn：把用户 thread_ctx 翻译成入口帧（IDT/FRED 双路径）。
     // 前置：t->uctx 已分配、t->priv_stack_base 已就绪。两种模式都写
     // uctx->{fs_base,gs_base}，xsave_area/xsave_size 保持 0（懒分配）。
     void task_build_user_entry_frame(task* t, const sparrow_thread_ctx* u,
                                      bool fred_mode);
-    uint64_t creat_kthread(kthread_creating_package* p, KURD_t* kurd);
+    /* 创建并发布一个内核线程（kthread_init + task_launch）。
+     * 返回：成功返回有效 tid 且 *rc = 0；失败返回 INVALID_TID 且 *rc 为负 errno。
+     * rc 必填（不可为 nullptr）。
+     * 错误集合（*rc）：
+     *   -EINVAL  affinity 掩码含非法 CPU 位、launch_flags 含未定义位、身份未声明、
+     *            上下文/地址/亲和成员校验失败
+     *   -ENOMEM  内核栈分配失败
+     *   -EIO     init→ready 状态迁移失败
+     *   -EBUSY   入队时任务已在就绪链表
+     * 失败副作用：affinity/flags 校验失败不分配任务；task_launch 失败时已构造
+     * 的任务节点未回收（历史行为，与调用方约定此类失败属内部异常）。 */
+    uint64_t creat_kthread(kthread_creating_package* p, int* rc);
     void kthread_yield();
     uint64_t* get_scheduler_private_stack_top();
     void kthread_exit(uint64_t will);
@@ -59,7 +101,16 @@ extern "C" {
     // 永不返回（返回 = 调度器在 blocked 路径上折返，就地 panic）。
     // 调用前提：t 正在 running、frame->CS.RPL==3、*frame 已含最终返回值。
     void user_task_sleep_hres(task* t, x64_standard_context_v2* frame, uint64_t us);
-    ckurd wakeup_thread(uint64_t tid, bool front_insert = false);
+    /* 唤醒目标线程。
+     * 返回：
+     *   0        成功（含目标已 ready/running 的幂等唤醒；或已登记 wake_pending
+     *            待其拥有核交接点补投）
+     *   -ESRCH   tid 不存在
+     *   -EBUSY  目标 blocked 但仍挂在等待队列上（须先由队列唤醒侧摘除；可稍后重试）
+     *   -EINVAL 目标处于不可唤醒状态（init/zombie/dead），或入队参数/状态不合法
+     * 失败副作用：除 -EBUSY 外不改目标状态；入队失败时目标可能已 set_ready
+     * 但不在队列（内部编排异常）。 */
+    int wakeup_thread(uint64_t tid, bool front_insert = false);
     // 指针版（调用号 7）：arg0 直接是等待队列本体，无查表、无句柄。
     //   · 判谓词 + 入队在 q->lock 一个临界区内完成（见 task_wait_queue 注释）
     //   · 无超时兜底：本原语睡下去就只有「唤醒者 pop + flush」一条出路
@@ -81,8 +132,26 @@ extern "C" {
     //   返回值：0 = 谓词已翻、没等；1 = 阻塞后被唤醒
     uint64_t block_if_equal_slot(spinlock_cpp_t* lk, task** slot, uint64_t* checker,
                                  uint64_t block_token, task::event_type_t wait_type);
-    uint64_t zombie_observe(uint64_t tid, zombie_observe_results_t* result);
-    ckurd release_kthread(uint64_t tid);
+    /* 观察 tid 的僵尸状态。
+     * 返回：
+     *   0        tid 存在，已把观察结果写入 *result（ZOMBIE_ALIVE / ZOMBIE_DEAD）
+     *   -ESRCH   tid 不存在，*result = ZOMBIE_TID_NOT_FOUND
+     *   -EINVAL  result 为空
+     * exit_code_out：仅当 *result == ZOMBIE_DEAD 时写入退出码（内核线程为入口
+     * 返回值，用户进程为进程退出码）；其它结果不写。可为 nullptr。
+     * 失败副作用：无。 */
+    int zombie_observe(uint64_t tid, zombie_observe_results_t* result,
+                       uint64_t* exit_code_out = nullptr);
+    /* 回收内核线程（vfree 内核栈 + 从 task_pool 摘除）。
+     * 返回：
+     *   0        成功；任务节点已释放，tid 失效
+     *   -ESRCH   tid 不存在
+     *   -EAGAIN  任务尚未进入 zombie（状态未就绪；稍后可能可回收）
+     *   -EBUSY   [FIX-F5/MS-3] 任务仍登记在某核执行（retryable：有界自旋后仍
+     *            未离核），本轮不释放栈/节点，可稍后重试
+     *   -EIO     内核栈 vfree 失败（不摘除 task 节点，可稍后重试）
+     * 失败副作用：除 -EIO 前栈可能未变化外，失败均不释放内核栈与 task 节点。 */
+    int release_kthread(uint64_t tid);
     // 内部斩杀请求：只置 target->pending_signals 的 SIGNAL_KILL 位，不 set_zombie。
     // 自裁由 victim 在调度点（sched 检查点 B / 阻塞原语入口）完成。
     // v1 只允许内核实体杀内核实体。
@@ -90,9 +159,18 @@ extern "C" {
     bool request_kill(task* target);
     // 用户进程收尸（WP5）：与 release_kthread 同形，但在任务离核后额外释放
     // 用户 AS / VMA(interval/proxy/匿名页) / blob 镜像 / uctx / PCB。
-    // 只接受 zombie 用户任务；失败码见 scheduler_types.h
-    // KTHREADS_EVENTS::release_user_process_results。
-    ckurd release_user_process(uint64_t tid);
+    /* 只接受 zombie 用户任务。
+     * 返回：
+     *   0        成功；整组线程 TCB 与 PCB 已释放，tid 失效
+     *   -ESRCH   tid 不存在
+     *   -EINVAL  不是用户进程或必备字段缺失（uctx/process/as/vm 为空）
+     *   -EAGAIN  某个线程尚未进入 zombie（稍后可能可回收）
+     *   -EBUSY   某个线程仍登记在某核执行（retryable：有界自旋后仍未离核），
+     *            本轮不释放任何资源；或 zombie→dead 认领被其它收尸者抢先
+     *   -EIO     资源拆除部分失败（首个内层失败；已继续归还剩余资源并记日志）
+     * 失败副作用：-EBUSY 离核等待/认领失败时全部回滚（无资源释放）；-EIO 表示
+     * 资源拆除路径部分成功、剩余已尽力归还，详情见 src/scheduler 日志。 */
+    int release_user_process(uint64_t tid);
     // bq_pop_all / bq_flush_pending 见 Scheduler/bq_system.h（C++ 链接，非 syscall 入口）
     void common_idle();
     extern char allkthread_true_enter;
