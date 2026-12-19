@@ -5,7 +5,7 @@
  * 定位
  * ----
  *   本文件是 r8169_abi 契约家族的一员：**叶子头**，只 include <stdint.h>，
- *   不碰 KURD / 平台抽象 / 驱动实现。init.elf / kernel.elf / panic.elf 以及
+ *   不依赖内核错误码 / 平台抽象 / 驱动实现。init.elf / kernel.elf / panic.elf 以及
  *   将来任何一份 Realtek 千兆驱动都从同一份偏移表取数。
  *
  * 来源（逐条可 grep 对拍）

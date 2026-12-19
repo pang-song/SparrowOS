@@ -22,7 +22,7 @@
  *   · NVM 字布局 / SPI opcode 在 nvm.hpp。
  *
  * 明确不收（不是硬件 ABI）：
- *   · `E1000_ERR_*`（Linux errno 风格；我们走 KURD）；
+ *   · `E1000_ERR_*`（Linux errno 风格；本项目内核错误统一用标准负 errno）；
  *   · 等待次数/毫秒超时（FIBER_LINK_UP_LIMIT、PHY_CFG_TIMEOUT、
  *     MASTER_DISABLE_TIMEOUT、AN_RETRY_COUNT、SW_FLAG_TIMEOUT…）；
  *   · IFS 自适应算法的步长（IFS_MAX/MIN/RATIO/STEP/MIN_NUM_XMITS）；

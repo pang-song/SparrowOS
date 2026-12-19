@@ -3,7 +3,7 @@
  * e1000e_abi.hpp — Intel e1000e 硬件契约的总入口
  *
  * 三端（init.elf / kernel.elf / panic）共用；只依赖 <stdint.h>/<stddef.h>，
- * 不碰 KURD、不 include 任何驱动实现头。
+ * 不依赖内核错误码/平台抽象、不 include 任何驱动实现头。
  *
  * 分类（详见各文件头）：
  *   device.hpp     硅片身份：PCI Device ID + 家族/介质/PHY 类型枚举

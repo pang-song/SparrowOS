@@ -6,7 +6,7 @@
  * ----
  *   与 `arch/x86_64/core_hardwares/e1000e/e1000e_abi.hpp` 同构：
  *   三端（init.elf / kernel.elf / panic）以及将来任意一份 Realtek 千兆驱动
- *   共用同一份契约；只依赖 <stdint.h>/<stddef.h>，不碰 KURD、不 include
+ *   共用同一份契约；只依赖 <stdint.h>/<stddef.h>，不依赖内核错误码、不 include
  *   任何平台抽象或驱动实现头。
  *
  * 分类（详见各文件头）
@@ -22,7 +22,7 @@
  * 依赖方向（不可逆）
  * ----------------
  *   驱动实现 → 本家族 → <stdint.h>/<stddef.h>
- *   本家族任何文件都不得 include 驱动实现、平台、KURD、调度器、锁。
+ *   本家族任何文件都不得 include 驱动实现、平台、内核错误码、调度器、锁。
  *
  * 生命周期
  * --------
