@@ -214,7 +214,7 @@ void test_mknod_open_fstat()
     /* 节点 inode：mode/rdev 落入 tmpfs，不 publish bdev 页缓存。 */
     {
         path_t p{};
-        check(vfs_path_walk(view, nullptr, "/b0", 0, &p) == 0,
+        check(vfs_path_walk(view, {nullptr, "/b0"}, 0, &p) == 0,
               "mknod: walk node /b0");
         inode_t* n = p.dentry ? p.dentry->d_inode : nullptr;
         check(n != nullptr && SPARROW_S_ISBLK(n->i_mode),

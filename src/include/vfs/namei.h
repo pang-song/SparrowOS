@@ -52,13 +52,27 @@ inline constexpr uint32_t VFS_WALK_PARENT         = 1u << 3; /* 只解析父目�
  * 目录跟随（随后由终局判定回 -ENOTDIR）。 */
 inline constexpr uint32_t VFS_WALK_NOFOLLOW       = 1u << 2;
 
-/* 成功：*out 带引用（mnt_count/d_count 各 +1），调用者 path_put。 */
-int vfs_path_walk(vfs_view_t* view, const path_t* base, const char* path,
-                  uint32_t flags, path_t* out);
+/* 父目录 + 名字分离结果（mkdir/unlink/create 用）。 */
+struct vfs_parent_result {
+    path_t      parent;    /* 成功带引用（mnt_count/d_count 各 +1） */
+    const char* name;      /* 指向 at.path 内部，不拷贝 */
+    uint16_t    name_len;
+};
+
+/* 成功：0 且 *out 带引用（mnt_count/d_count 各 +1），调用者 path_put。
+ * 失败：负 errno（-EINVAL 参数/基不合法 / -ENOENT 无根或不存在 /
+ *       -ENOTDIR 中间段非目录 / -ENAMETOOLONG 名字超限 /
+ *       -ELOOP 符号链接过多 / -ENOMEM 分配失败 / -EOPNOTSUPP 后端无 lookup
+ *       及后端透传）；*out 清空、不持任何引用；不可重试需修正路径。 */
+int vfs_path_walk(vfs_view_t* view, const vfs_path_at_t& at, uint32_t flags,
+                  path_t* out);
 
 /* 解析父目录 + 分离最后一段名字（mkdir/unlink/create 用）。
- * 成功：*out_parent 带引用；*out_name 指向 path 内部（只读，调用者立即用）；
- *       *out_len = 名字字节数。path 末尾斜杠 → -EINVAL；path 为空/全斜杠 → -EINVAL。 */
-int vfs_path_parent(vfs_view_t* view, const path_t* base, const char* path,
-                    path_t* out_parent, const char** out_name,
-                    uint16_t* out_len);
+ * 成功：0；out->parent 带引用；out->name 指向 at.path 内部（只读，调用者
+ *       立即用）；out->name_len = 名字字节数。
+ * 失败：负 errno（处理同 vfs_path_walk，另加 at.path 为空/末尾斜杠 →
+ *       -EINVAL、父是负项/不存在 → -ENOENT、父非目录 → -ENOTDIR、
+ *       名字超长 → -ENAMETOOLONG、out 空 → -EINVAL）；out 清零且不持引用；
+ *       不可重试需修正路径。 */
+int vfs_path_parent(vfs_view_t* view, const vfs_path_at_t& at,
+                    vfs_parent_result* out);

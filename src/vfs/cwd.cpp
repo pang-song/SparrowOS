@@ -83,7 +83,7 @@ int vfs_chdir(vfs_view_t* view, const path_t* base, const char* path, path_t* ou
 
     /* VFS_WALK_DIRECTORY：终局非目录 → -ENOTDIR；空路径 → -ENOENT；
      * 成功时 *out 已带引用，所有权转交调用者。 */
-    return vfs_path_walk(view, base, path, VFS_WALK_DIRECTORY, out);
+    return vfs_path_walk(view, {base, path}, VFS_WALK_DIRECTORY, out);
 }
 
 /* ══════════════════════════════════ getcwd ══════════════════════════════ */

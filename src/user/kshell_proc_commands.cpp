@@ -265,7 +265,7 @@ int cmd_run(const line_t* line, exec_log_slice& out)
 
     /* 归一化（K4）：先 VFS walk（跟随最终符号链接），再规范绝对串。 */
     path_t resolved{};
-    const int wret = vfs_path_walk(view, spawn_cwd, path, 0, &resolved);
+    const int wret = vfs_path_walk(view, {spawn_cwd, path}, 0, &resolved);
     if (wret < 0) {
         out.print(klog::level::ERROR,
                   "run: resolve %s failed: %s\n",

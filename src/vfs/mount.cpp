@@ -89,7 +89,7 @@ int mount_subtree(vfs_view_t* view, const char* mountpoint, superblock_t* sb,
 
         /* 挂载点必须已存在且是目录（ENOENT / ENOTDIR 由 walk 给出）。
          * `VFS_WALK_DIRECTORY` 同时拦住「挂到普通文件上」。 */
-        ret = vfs_path_walk(view, nullptr, mountpoint, VFS_WALK_DIRECTORY, &p);
+        ret = vfs_path_walk(view, {nullptr, mountpoint}, VFS_WALK_DIRECTORY, &p);
         if (ret != 0) return ret;      /* walk 失败时 p 已被清空，无引用 */
 
         /* 已经是本 view 的挂载点 → EBUSY（挂载点按 view 判，§6.1 I17）。

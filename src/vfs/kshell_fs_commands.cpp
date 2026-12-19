@@ -409,7 +409,7 @@ int cmd_ls(const line_t* line, exec_log_slice& out)
     /* 目录路径解析（供逐项 stat/readlink 作 base；不跟随最终项已无必要，
      * 目标必须是目录，跟随符号链接后使用）。 */
     path_t dirpath{nullptr, nullptr};
-    const int wrc = vfs_path_walk(view, base, path, 0, &dirpath);
+    const int wrc = vfs_path_walk(view, {base, path}, 0, &dirpath);
     if (wrc != 0) {
         vfs_file_put(f);
         return fs_cmd_err(out, "ls", path, wrc);
@@ -563,8 +563,7 @@ int cmd_rmdir(const line_t* line, exec_log_slice& out)
     }
 
     path_t resolved{nullptr, nullptr};
-    const int wrc = vfs_path_walk(view, base, path, VFS_WALK_NOFOLLOW,
-                                  &resolved);
+    const int wrc = vfs_path_walk(view, {base, path}, VFS_WALK_NOFOLLOW, &resolved);
     if (wrc != 0)
         return fs_cmd_err(out, "rmdir", path, wrc);
 

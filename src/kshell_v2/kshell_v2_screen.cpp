@@ -711,7 +711,7 @@ bool path_open_dir(vfs_view_t* view, const path_t* base, const char* dir_path,
     file_t* f = nullptr;
     const int rc = vfs_open(view, base, dir_path, O_RDONLY | O_DIRECTORY, 0, &f);
     if (rc != 0) return false;
-    const int wrc = vfs_path_walk(view, base, dir_path, 0, dirpath);
+    const int wrc = vfs_path_walk(view, {base, dir_path}, 0, dirpath);
     if (wrc != 0) { vfs_file_put(f); return false; }
     *out_f = f;
     return true;

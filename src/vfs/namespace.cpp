@@ -68,8 +68,12 @@ int resolve_parent_sb(vfs_view_t* view, const path_t* base, const char* path,
                       path_t* out_parent, const char** out_name,
                       uint16_t* out_len, superblock_t** out_sb)
 {
-    int ret = vfs_path_parent(view, base, path, out_parent, out_name, out_len);
+    vfs_parent_result r{};
+    int ret = vfs_path_parent(view, {base, path}, &r);
     if (ret != 0) return ret;
+    *out_parent = r.parent;
+    *out_name = r.name;
+    *out_len = r.name_len;
 
     if (name_is_dot_or_dotdot(*out_name, *out_len)) {
         path_put(*out_parent);
@@ -124,11 +128,10 @@ int rename_locked(vfs_view_t* view, const path_t* old_base, const char* old_path
     /* ── 3. 全路径解析：源必须正项；目标允许负项（walk 会 d_add 负项）。
      * NOFOLLOW：rename 搬的是**名字**，最终符号链接不展开（源、目标都不跟；
      * 否则 rename a->b 会变成「替换 b 指向的文件」）。── */
-    ret = vfs_path_walk(view, old_base, old_path, VFS_WALK_NOFOLLOW, &old_p);
+    ret = vfs_path_walk(view, {old_base, old_path}, VFS_WALK_NOFOLLOW, &old_p);
     if (ret != 0) goto out;
 
-    ret = vfs_path_walk(view, new_base, new_path,
-                        VFS_WALK_ALLOW_NEGATIVE | VFS_WALK_NOFOLLOW, &new_p);
+    ret = vfs_path_walk(view, {new_base, new_path}, VFS_WALK_ALLOW_NEGATIVE | VFS_WALK_NOFOLLOW, &new_p);
     if (ret != 0) goto out;
 
     old_d = old_p.dentry;
@@ -244,7 +247,7 @@ int link_locked(vfs_view_t* view, const path_t* old_base, const char* old_path,
 
     /* ── 2. 源：正项、非目录、nlink 未满（NOFOLLOW：link 的是链接本身，
      * Linux `link(2)` 默认不 dereference 符号链接）── */
-    ret = vfs_path_walk(view, old_base, old_path, VFS_WALK_NOFOLLOW, &old_p);
+    ret = vfs_path_walk(view, {old_base, old_path}, VFS_WALK_NOFOLLOW, &old_p);
     if (ret != 0) goto out;
 
     old_d = old_p.dentry;
@@ -265,8 +268,7 @@ int link_locked(vfs_view_t* view, const path_t* old_base, const char* old_path,
 
     /* ── 3. 目标：必须不存在（负项或新候选）；同名 dentry 也算已存在。
      * NOFOLLOW：目标位置已有符号链接时，EEXIST 判定看链接本身，不看它的 target。── */
-    ret = vfs_path_walk(view, new_base, new_path,
-                        VFS_WALK_ALLOW_NEGATIVE | VFS_WALK_NOFOLLOW, &new_p);
+    ret = vfs_path_walk(view, {new_base, new_path}, VFS_WALK_ALLOW_NEGATIVE | VFS_WALK_NOFOLLOW, &new_p);
     if (ret != 0) goto out;
 
     new_d = new_p.dentry;
@@ -422,47 +424,46 @@ int vfs_symlink(vfs_view_t* view, const path_t* base, const char* path,
 
     krwlock_unique_guard g(sb->s_vfs_lock);
 
-    path_t par{};
-    const char* name = nullptr;
-    uint16_t    nlen = 0;
-    int ret = vfs_path_parent(view, base, path, &par, &name, &nlen);
+    vfs_parent_result par{};
+    int ret = vfs_path_parent(view, {base, path}, &par);
     if (ret != 0) return ret;
 
-    if (name_is_dot_or_dotdot(name, nlen)) {
-        path_put(par);
+    if (name_is_dot_or_dotdot(par.name, par.name_len)) {
+        path_put(par.parent);
         return vfs_err(EINVAL);
     }
 
-    inode_t* pin = par.dentry->d_inode;
+    inode_t* pin = par.parent.dentry->d_inode;
     const inode_ops* iop = pin ? pin->i_op : nullptr;
-    if (!iop || !iop->symlink) { path_put(par); return vfs_err(EOPNOTSUPP); }
+    if (!iop || !iop->symlink) { path_put(par.parent); return vfs_err(EOPNOTSUPP); }
 
     /* 已存在：缓存正项直接 EEXIST；命中负项不能信（负项只是缓存，§3.5
      * 规则 3），照旧问后端——由后端的 `tmpfs_dir_find` 判重。 */
     {
-        dentry_t* hit = d_lookup(par.dentry->d_sb, par.dentry, name, nlen);
+        dentry_t* hit = d_lookup(par.parent.dentry->d_sb, par.parent.dentry, par.name, par.name_len);
         if (hit) {
             const bool positive = (hit->d_inode != nullptr);
             dput(hit);
-            if (positive) { path_put(par); return vfs_err(EEXIST); }
+            if (positive) { path_put(par.parent); return vfs_err(EEXIST); }
         }
     }
 
-    dentry_t* cand = vfs_dentry_alloc(par.dentry->d_sb, par.dentry, name, nlen);
-    if (!cand) { path_put(par); return vfs_err(ENOMEM); }
+    dentry_t* cand = vfs_dentry_alloc(par.parent.dentry->d_sb, par.parent.dentry,
+                                 par.name, par.name_len);
+    if (!cand) { path_put(par.parent); return vfs_err(ENOMEM); }
 
     inode_t* ino = nullptr;
     ret = iop->symlink(pin, cand, target, &ino);
     if (ret != 0) {
         dput(cand);             /* 未入链：dput 到 0 直接释放 */
-        path_put(par);
+        path_put(par.parent);
         return ret;
     }
 
     /* 发布：d_add 接管 ino 引用；dput(cand) 归零后进 LRU，缓存持有对象。 */
     d_add(cand, ino);
     dput(cand);
-    path_put(par);
+    path_put(par.parent);
     return 0;
 }
 
@@ -475,7 +476,7 @@ int vfs_readlink(vfs_view_t* view, const path_t* base, const char* path,
     /* NOFOLLOW：最终符号链接不展开（这正是 readlink 要读的对象）；
      * 中间段照常展开，尾斜杠按目录跟随。路径不存在 → -ENOENT（walk 透传）。 */
     path_t p{};
-    int ret = vfs_path_walk(view, base, path, VFS_WALK_NOFOLLOW, &p);
+    int ret = vfs_path_walk(view, {base, path}, VFS_WALK_NOFOLLOW, &p);
     if (ret != 0) return ret;
 
     inode_t* ino = p.dentry->d_inode;

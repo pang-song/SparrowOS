@@ -127,7 +127,7 @@ int open_locked(vfs_view_t* view, const path_t* base, const char* path,
     if (flags & O_NOFOLLOW)   wflags |= VFS_WALK_NOFOLLOW;
 
     path_t p{};
-    int ret = vfs_path_walk(view, base, path, wflags, &p);
+    int ret = vfs_path_walk(view, {base, path}, wflags, &p);
     if (ret != 0) return ret;
 
     /* ── 负项：只有 O_CREAT 能走到这里（否则 walk 已返回 -ENOENT）── */
@@ -232,13 +232,11 @@ int remove_locked(vfs_view_t* view, const path_t* base, const char* path,
 {
     /* 名字检查必须在 walk 之前做：walk 会把 "." / ".." 规范化掉，
      * 走到终局时已看不出原始最后一段是什么（"/d/." 与 "/d" 同形）。 */
-    path_t par{};
-    const char* name = nullptr;
-    uint16_t    nlen = 0;
-    int ret = vfs_path_parent(view, base, path, &par, &name, &nlen);
+    vfs_parent_result par{};
+    int ret = vfs_path_parent(view, {base, path}, &par);
     if (ret != 0) return ret;
-    const bool bad = name_is_dot_or_dotdot(name, nlen);
-    if (bad) { path_put(par); return vfs_err(EINVAL); }
+    const bool bad = name_is_dot_or_dotdot(par.name, par.name_len);
+    if (bad) { path_put(par.parent); return vfs_err(EINVAL); }
 
     /* 挂载点保护（rmdir → -EBUSY，§5.2 / §3.5 规则 6）。
      *
@@ -251,7 +249,7 @@ int remove_locked(vfs_view_t* view, const path_t* base, const char* path,
      * 「本 sb 内该名字的 dentry」——负项/未入缓存天然没有挂载计数。
      * unlink 不走这条：目录 unlink 由后端返回 -EISDIR。 */
     if (is_rmdir) {
-        dentry_t* mp = d_lookup(par.dentry->d_sb, par.dentry, name, nlen);
+        dentry_t* mp = d_lookup(par.parent.dentry->d_sb, par.parent.dentry, par.name, par.name_len);
         uint32_t  mount_count = 0;
         if (mp) {
             {
@@ -261,16 +259,16 @@ int remove_locked(vfs_view_t* view, const path_t* base, const char* path,
             dput(mp);
         }
         if (mount_count > 0) {
-            path_put(par);
+            path_put(par.parent);
             return vfs_err(EBUSY);
         }
     }
-    path_put(par);
+    path_put(par.parent);
 
     path_t p{};
     /* NOFOLLOW：删除的是**名字本身**，绝不跟随最终符号链接（Linux unlink/rmdir
      * 同口径）。`/link/` 仍会先按目录跟随再由终局判定回 -ENOTDIR。 */
-    ret = vfs_path_walk(view, base, path, VFS_WALK_NOFOLLOW, &p);
+    ret = vfs_path_walk(view, {base, path}, VFS_WALK_NOFOLLOW, &p);
     if (ret != 0) return ret;
 
     dentry_t* d = p.dentry;
@@ -353,47 +351,46 @@ int vfs_mkdir(vfs_view_t* view, const path_t* base, const char* path,
 
     krwlock_unique_guard g(sb->s_vfs_lock);
 
-    path_t par{};
-    const char* name = nullptr;
-    uint16_t    nlen = 0;
-    int ret = vfs_path_parent(view, base, path, &par, &name, &nlen);
+    vfs_parent_result par{};
+    int ret = vfs_path_parent(view, {base, path}, &par);
     if (ret != 0) return ret;
 
-    if (name_is_dot_or_dotdot(name, nlen)) {
-        path_put(par);
+    if (name_is_dot_or_dotdot(par.name, par.name_len)) {
+        path_put(par.parent);
         return vfs_err(EINVAL);
     }
 
-    inode_t* pin = par.dentry->d_inode;
+    inode_t* pin = par.parent.dentry->d_inode;
     const inode_ops* iop = pin ? pin->i_op : nullptr;
-    if (!iop || !iop->mkdir) { path_put(par); return vfs_err(EOPNOTSUPP); }
+    if (!iop || !iop->mkdir) { path_put(par.parent); return vfs_err(EOPNOTSUPP); }
 
     /* 已存在（正项或缓存负项都得先问后端，见下）：缓存命中正项直接 EEXIST；
      * 命中负项不能信（负项不是「不存在」的证明，§3.5 规则 3），照旧问后端。 */
     {
-        dentry_t* hit = d_lookup(par.dentry->d_sb, par.dentry, name, nlen);
+        dentry_t* hit = d_lookup(par.parent.dentry->d_sb, par.parent.dentry, par.name, par.name_len);
         if (hit) {
             const bool positive = (hit->d_inode != nullptr);
             dput(hit);
-            if (positive) { path_put(par); return vfs_err(EEXIST); }
+            if (positive) { path_put(par.parent); return vfs_err(EEXIST); }
         }
     }
 
-    dentry_t* cand = vfs_dentry_alloc(par.dentry->d_sb, par.dentry, name, nlen);
-    if (!cand) { path_put(par); return vfs_err(ENOMEM); }
+    dentry_t* cand = vfs_dentry_alloc(par.parent.dentry->d_sb, par.parent.dentry,
+                                    par.name, par.name_len);
+    if (!cand) { path_put(par.parent); return vfs_err(ENOMEM); }
 
     inode_t* ino = nullptr;
     ret = iop->mkdir(pin, cand, mode, &ino);
     if (ret != 0) {
         dput(cand);             /* 未入链：dput 到 0 直接释放 */
-        path_put(par);
+        path_put(par.parent);
         return ret;
     }
 
     /* 发布：d_add 接管 ino 引用（负项走同一条，nullptr 不入别名链）。 */
     d_add(cand, ino);
     dput(cand);                 /* 归零 → 进 LRU；缓存继续持有对象 */
-    path_put(par);
+    path_put(par.parent);
     return 0;
 }
 
@@ -419,45 +416,44 @@ int vfs_mknod(vfs_view_t* view, const path_t* base, const char* path,
 
     krwlock_unique_guard g(sb->s_vfs_lock);
 
-    path_t par{};
-    const char* name = nullptr;
-    uint16_t    nlen = 0;
-    int ret = vfs_path_parent(view, base, path, &par, &name, &nlen);
+    vfs_parent_result par{};
+    int ret = vfs_path_parent(view, {base, path}, &par);
     if (ret != 0) return ret;
 
-    if (name_is_dot_or_dotdot(name, nlen)) {
-        path_put(par);
+    if (name_is_dot_or_dotdot(par.name, par.name_len)) {
+        path_put(par.parent);
         return vfs_err(EINVAL);
     }
 
-    inode_t* pin = par.dentry->d_inode;
+    inode_t* pin = par.parent.dentry->d_inode;
     const inode_ops* iop = pin ? pin->i_op : nullptr;
-    if (!iop || !iop->mknod) { path_put(par); return vfs_err(EOPNOTSUPP); }
+    if (!iop || !iop->mknod) { path_put(par.parent); return vfs_err(EOPNOTSUPP); }
 
     /* 已存在：缓存正项直接 EEXIST；负项不可信（同 mkdir，照旧问后端）。 */
     {
-        dentry_t* hit = d_lookup(par.dentry->d_sb, par.dentry, name, nlen);
+        dentry_t* hit = d_lookup(par.parent.dentry->d_sb, par.parent.dentry, par.name, par.name_len);
         if (hit) {
             const bool positive = (hit->d_inode != nullptr);
             dput(hit);
-            if (positive) { path_put(par); return vfs_err(EEXIST); }
+            if (positive) { path_put(par.parent); return vfs_err(EEXIST); }
         }
     }
 
-    dentry_t* cand = vfs_dentry_alloc(par.dentry->d_sb, par.dentry, name, nlen);
-    if (!cand) { path_put(par); return vfs_err(ENOMEM); }
+    dentry_t* cand = vfs_dentry_alloc(par.parent.dentry->d_sb, par.parent.dentry,
+                                    par.name, par.name_len);
+    if (!cand) { path_put(par.parent); return vfs_err(ENOMEM); }
 
     inode_t* ino = nullptr;
     ret = iop->mknod(pin, cand, mode, rdev, &ino);
     if (ret != 0) {
         dput(cand);             /* 未入链：dput 到 0 直接释放 */
-        path_put(par);
+        path_put(par.parent);
         return ret;
     }
 
     d_add(cand, ino);           /* 接管 ino 引用 */
     dput(cand);                 /* 归零 → 进 LRU；缓存继续持有对象 */
-    path_put(par);
+    path_put(par.parent);
     return 0;
 }
 
@@ -673,7 +669,7 @@ int vfs_stat(vfs_view_t* view, const path_t* base, const char* path,
     if (flags & AT_SYMLINK_NOFOLLOW) wflags |= VFS_WALK_NOFOLLOW;
 
     path_t p{};
-    const int ret = vfs_path_walk(view, base, path, wflags, &p);
+    const int ret = vfs_path_walk(view, {base, path}, wflags, &p);
     if (ret != 0) return ret;
 
     inode_t* ino = p.dentry->d_inode;
@@ -700,7 +696,7 @@ int vfs_set_owner(vfs_view_t* view, const path_t* base, const char* path,
     krwlock_unique_guard g(sb->s_vfs_lock);
 
     path_t p{};
-    const int ret = vfs_path_walk(view, base, path, VFS_WALK_NOFOLLOW, &p);
+    const int ret = vfs_path_walk(view, {base, path}, VFS_WALK_NOFOLLOW, &p);
     if (ret != 0) return ret;
 
     inode_t* ino = (p.dentry != nullptr) ? p.dentry->d_inode : nullptr;
@@ -753,7 +749,7 @@ int vfs_truncate(vfs_view_t* view, const path_t* base, const char* path,
     if (!sb) return vfs_err(ENOENT);
 
     path_t p{};
-    const int wret = vfs_path_walk(view, base, path, 0, &p);
+    const int wret = vfs_path_walk(view, {base, path}, 0, &p);
     if (wret != 0) return wret;
 
     inode_t* ino = p.dentry->d_inode;
@@ -825,7 +821,7 @@ int vfs_fallocate(vfs_view_t* view, const path_t* base, const char* path,
 
     /* 默认 walk：跟随最终符号链接（Linux fallocate 同 truncate）。 */
     path_t p{};
-    const int wret = vfs_path_walk(view, base, path, 0, &p);
+    const int wret = vfs_path_walk(view, {base, path}, 0, &p);
     if (wret != 0) return wret;
 
     inode_t* ino = p.dentry->d_inode;
@@ -929,7 +925,7 @@ int vfs_statfs(vfs_view_t* view, const path_t* base, const char* path,
     }
 
     path_t p{};
-    int ret = vfs_path_walk(view, eff_base, eff_path, 0, &p);
+    int ret = vfs_path_walk(view, {eff_base, eff_path}, 0, &p);
     if (ret != 0) return ret;
 
     superblock_t* sb = p.mnt ? p.mnt->mnt_sb : nullptr;

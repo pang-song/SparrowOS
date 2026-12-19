@@ -185,22 +185,21 @@ static int walk_mknode(vfs_view_t* view, const char* path, bool dir,
 {
     if (out_inode) *out_inode = nullptr;
 
-    path_t par{};
-    const char* name = nullptr;
-    uint16_t nlen = 0;
-    int ret = vfs_path_parent(view, nullptr, path, &par, &name, &nlen);
+    vfs_parent_result par{};
+    int ret = vfs_path_parent(view, {nullptr, path}, &par);
     if (ret != 0) return ret;
 
-    dentry_t* d = vfs_dentry_alloc(par.dentry->d_sb, par.dentry, name, nlen);
+    dentry_t* d = vfs_dentry_alloc(par.parent.dentry->d_sb, par.parent.dentry,
+                                   par.name, par.name_len);
     if (!d) {
-        path_put(par);
+        path_put(par.parent);
         return e(ENOMEM_V);
     }
 
     const inode_ops* iop = tmpfs_inode_ops();
     inode_t* ino = nullptr;
-    ret = dir ? iop->mkdir(par.dentry->d_inode, d, 0755, &ino)
-              : iop->create(par.dentry->d_inode, d, 0644, &ino);
+    ret = dir ? iop->mkdir(par.parent.dentry->d_inode, d, 0755, &ino)
+              : iop->create(par.parent.dentry->d_inode, d, 0644, &ino);
     if (ret == 0) {
         d_add(d, ino);        /* 正项：inode 所有权转交 dentry */
         dput(d);              /* 归零 → 进 LRU；缓存继续持有对象 */
@@ -208,7 +207,7 @@ static int walk_mknode(vfs_view_t* view, const char* path, bool dir,
     } else {
         dput(d);
     }
-    path_put(par);
+    path_put(par.parent);
     return ret;
 }
 
@@ -257,7 +256,7 @@ static void test_path_walk()
     // ── 2. "/"：mnt + mnt_root ──
     {
         path_t p{};
-        check(vfs_path_walk(view, nullptr, "/", 0, &p) == 0, "walk: / -> 0");
+        check(vfs_path_walk(view, {nullptr, "/"}, 0, &p) == 0, "walk: / -> 0");
         check(p.mnt == mnt, "walk: / mnt == view->root");
         check(p.dentry == root_d, "walk: / dentry == mnt_root");
         path_put(p);
@@ -266,7 +265,7 @@ static void test_path_walk()
     // ── 3. 绝对 "/a/b" ──
     {
         path_t p{};
-        check(vfs_path_walk(view, nullptr, "/a/b", 0, &p) == 0, "walk: /a/b -> 0");
+        check(vfs_path_walk(view, {nullptr, "/a/b"}, 0, &p) == 0, "walk: /a/b -> 0");
         check(p.dentry != nullptr && p.dentry->d_inode != nullptr,
               "walk: /a/b positive");
         check(p.dentry && p.dentry->d_inode && p.dentry->d_inode->i_ino == 3,
@@ -277,7 +276,7 @@ static void test_path_walk()
     // ── 4. 相对 "a/f"（base = 根）──
     {
         path_t p{};
-        check(vfs_path_walk(view, &base, "a/f", 0, &p) == 0, "walk: rel a/f -> 0");
+        check(vfs_path_walk(view, {&base, "a/f"}, 0, &p) == 0, "walk: rel a/f -> 0");
         check(p.dentry && p.dentry->d_inode == f, "walk: rel a/f hits file f");
         check(p.mnt == mnt, "walk: rel a/f keeps mount");
         path_put(p);
@@ -286,16 +285,16 @@ static void test_path_walk()
     // ── 5. "." / ".." ──
     {
         path_t p{};
-        check(vfs_path_walk(view, nullptr, "/a/./../a/b", 0, &p) == 0,
+        check(vfs_path_walk(view, {nullptr, "/a/./../a/b"}, 0, &p) == 0,
               "walk: /a/./../a/b -> 0");
         check(p.dentry && p.dentry->d_inode == b, "walk: dot/dotdot normalized to b");
         path_put(p);
 
-        check(vfs_path_walk(view, nullptr, "/..", 0, &p) == 0, "walk: /.. -> 0");
+        check(vfs_path_walk(view, {nullptr, "/.."}, 0, &p) == 0, "walk: /.. -> 0");
         check(p.dentry == root_d, "walk: /.. stays at view root");
         path_put(p);
 
-        check(vfs_path_walk(view, &base, "a/..", 0, &p) == 0, "walk: rel a/.. -> 0");
+        check(vfs_path_walk(view, {&base, "a/.."}, 0, &p) == 0, "walk: rel a/.. -> 0");
         check(p.dentry == root_d, "walk: rel a/.. back to root");
         path_put(p);
     }
@@ -303,7 +302,7 @@ static void test_path_walk()
     // ── 6. 连续斜杠折叠 ──
     {
         path_t p{};
-        check(vfs_path_walk(view, nullptr, "//a///b", 0, &p) == 0,
+        check(vfs_path_walk(view, {nullptr, "//a///b"}, 0, &p) == 0,
               "walk: //a///b -> 0");
         check(p.dentry && p.dentry->d_inode == b, "walk: //a///b hits b");
         path_put(p);
@@ -312,18 +311,18 @@ static void test_path_walk()
     // ── 7. 尾斜杠：目录 OK；文件 -ENOTDIR ──
     {
         path_t p{};
-        check(vfs_path_walk(view, nullptr, "/a/", 0, &p) == 0, "walk: /a/ -> 0");
+        check(vfs_path_walk(view, {nullptr, "/a/"}, 0, &p) == 0, "walk: /a/ -> 0");
         check(p.dentry && p.dentry->d_inode == a, "walk: /a/ hits dir a");
         path_put(p);
 
-        check(vfs_path_walk(view, nullptr, "/a/f/", 0, &p) == E_NOTDIR,
+        check(vfs_path_walk(view, {nullptr, "/a/f/"}, 0, &p) == E_NOTDIR,
               "walk: /a/f/ -> -ENOTDIR");
     }
 
     // ── 8. 负项：ALLOW_NEGATIVE 返回负项；不带标志 -ENOENT ──
     {
         path_t p{};
-        check(vfs_path_walk(view, nullptr, "/a/nope", VFS_WALK_ALLOW_NEGATIVE, &p)
+        check(vfs_path_walk(view, {nullptr, "/a/nope"}, VFS_WALK_ALLOW_NEGATIVE, &p)
                   == 0,
               "walk: ALLOW_NEGATIVE /a/nope -> 0");
         check(p.dentry != nullptr && p.dentry->d_inode == nullptr,
@@ -332,14 +331,14 @@ static void test_path_walk()
               "walk: /a/nope carries DCACHE_NEGATIVE");
         path_put(p);
 
-        check(vfs_path_walk(view, nullptr, "/a/nope", 0, &p) == E_NOENT,
+        check(vfs_path_walk(view, {nullptr, "/a/nope"}, 0, &p) == E_NOENT,
               "walk: negative without flag -> -ENOENT");
     }
 
     // ── 9. VFS_WALK_DIRECTORY：文件 -> -ENOTDIR ──
     {
         path_t p{};
-        check(vfs_path_walk(view, nullptr, "/a/f", VFS_WALK_DIRECTORY, &p)
+        check(vfs_path_walk(view, {nullptr, "/a/f"}, VFS_WALK_DIRECTORY, &p)
                   == E_NOTDIR,
               "walk: DIRECTORY /a/f -> -ENOTDIR");
     }
@@ -347,37 +346,37 @@ static void test_path_walk()
     // ── 补充：中间段非目录 / 中间段不存在 ──
     {
         path_t p{};
-        check(vfs_path_walk(view, nullptr, "/a/f/x", 0, &p) == E_NOTDIR,
+        check(vfs_path_walk(view, {nullptr, "/a/f/x"}, 0, &p) == E_NOTDIR,
               "walk: /a/f/x -> -ENOTDIR (f is REG)");
-        check(vfs_path_walk(view, nullptr, "/nope/x", 0, &p) == E_NOENT,
+        check(vfs_path_walk(view, {nullptr, "/nope/x"}, 0, &p) == E_NOENT,
               "walk: /nope/x -> -ENOENT");
     }
 
     // ── 10. vfs_path_parent：父目录 + 名字分离 ──
     {
-        path_t pp{};
-        const char* nm = nullptr;
-        uint16_t nl = 0;
+        vfs_parent_result pp{};
 
-        check(vfs_path_parent(view, nullptr, "/a/new", &pp, &nm, &nl) == 0,
+        check(vfs_path_parent(view, {nullptr, "/a/new"}, &pp) == 0,
               "parent: /a/new -> 0");
-        check(pp.dentry && pp.dentry->d_inode == a, "parent: /a/new parent is /a");
-        check(nm != nullptr && nl == 3 && nm[0] == 'n' && nm[1] == 'e' &&
-                  nm[2] == 'w',
+        check(pp.parent.dentry && pp.parent.dentry->d_inode == a,
+              "parent: /a/new parent is /a");
+        check(pp.name != nullptr && pp.name_len == 3 &&
+                  pp.name[0] == 'n' && pp.name[1] == 'e' &&
+                  pp.name[2] == 'w',
               "parent: /a/new name == \"new\"/3");
-        path_put(pp);
+        path_put(pp.parent);
 
-        check(vfs_path_parent(view, &base, "new", &pp, &nm, &nl) == 0,
+        check(vfs_path_parent(view, {&base, "new"}, &pp) == 0,
               "parent: rel new -> 0");
-        check(pp.dentry == root_d, "parent: rel new parent is root");
-        check(nm && nl == 3, "parent: rel new name length 3");
-        path_put(pp);
+        check(pp.parent.dentry == root_d, "parent: rel new parent is root");
+        check(pp.name && pp.name_len == 3, "parent: rel new name length 3");
+        path_put(pp.parent);
 
-        check(vfs_path_parent(view, nullptr, "/", &pp, &nm, &nl) == E_INVAL,
+        check(vfs_path_parent(view, {nullptr, "/"}, &pp) == E_INVAL,
               "parent: / -> -EINVAL");
-        check(vfs_path_parent(view, nullptr, "new/", &pp, &nm, &nl) == E_INVAL,
+        check(vfs_path_parent(view, {nullptr, "new/"}, &pp) == E_INVAL,
               "parent: trailing slash -> -EINVAL");
-        check(vfs_path_parent(view, nullptr, "", &pp, &nm, &nl) == E_INVAL,
+        check(vfs_path_parent(view, {nullptr, ""}, &pp) == E_INVAL,
               "parent: empty path -> -EINVAL");
     }
 
@@ -393,7 +392,7 @@ static void test_path_walk()
         long_path[3 + TMPFS_MAX_NAME_LEN + 1] = '\0';
 
         path_t p{};
-        check(vfs_path_walk(view, nullptr, long_path, 0, &p) == E_NTOOLONG,
+        check(vfs_path_walk(view, {nullptr, long_path}, 0, &p) == E_NTOOLONG,
               "walk: 256B name -> -ENAMETOOLONG");
     }
 
@@ -600,7 +599,7 @@ static void test_open_ops()
         check(g == nullptr, "open: ENOENT clears *out");
 
         path_t pa{};
-        check(vfs_path_walk(view, nullptr, "/a", 0, &pa) == 0, "open: walk /a");
+        check(vfs_path_walk(view, {nullptr, "/a"}, 0, &pa) == 0, "open: walk /a");
         if (pa.dentry) {
             dentry_t* neg = d_lookup(sb, pa.dentry, "f", 1);
             check(neg != nullptr, "open: negative dentry stays in dcache");
@@ -736,7 +735,7 @@ static void test_submount()
     uint64_t m_ino = 0;
     {
         path_t pm{};
-        check(vfs_path_walk(view, nullptr, "/m", VFS_WALK_DIRECTORY, &pm) == 0,
+        check(vfs_path_walk(view, {nullptr, "/m"}, VFS_WALK_DIRECTORY, &pm) == 0,
               "sub: walk /m before mount");
         m_ino = (pm.dentry && pm.dentry->d_inode) ? pm.dentry->d_inode->i_ino : 0;
         check_u64(m_ino, 2, "sub: /m ino == 2");
@@ -773,7 +772,7 @@ static void test_submount()
     // ── 3. 跨挂载解析：/m 落在 m2 的根上 ──
     {
         path_t p{};
-        check(vfs_path_walk(view, nullptr, "/m", VFS_WALK_DIRECTORY, &p) == 0,
+        check(vfs_path_walk(view, {nullptr, "/m"}, VFS_WALK_DIRECTORY, &p) == 0,
               "sub: walk /m crosses mount");
         check(p.mnt == m2, "sub: /m resolves into m2");
         check(p.dentry == m2->mnt_root, "sub: /m dentry == m2.mnt_root");
@@ -825,7 +824,7 @@ static void test_submount()
     check(view->root == root, "sub: umount leaves view.root");
     {
         path_t p{};
-        check(vfs_path_walk(view, nullptr, "/m", VFS_WALK_DIRECTORY, &p) == 0,
+        check(vfs_path_walk(view, {nullptr, "/m"}, VFS_WALK_DIRECTORY, &p) == 0,
               "sub: walk /m after umount");
         check(p.mnt == view->root, "sub: /m resolves in root mount again");
         check_u64(p.dentry ? p.dentry->d_mount_count : 1, 0,
@@ -941,7 +940,7 @@ static void test_mkdir_rmdir()
     {
         uint32_t nlink = 0;
         path_t   p{};
-        check(vfs_path_walk(view, nullptr, "/a", VFS_WALK_DIRECTORY, &p) == 0,
+        check(vfs_path_walk(view, {nullptr, "/a"}, VFS_WALK_DIRECTORY, &p) == 0,
               "mkrmdir: walk /a");
         if (p.dentry && p.dentry->d_inode) nlink = p.dentry->d_inode->i_nlink;
         path_put(p);
@@ -957,7 +956,7 @@ static void test_mkdir_rmdir()
     {
         uint32_t nlink = 0;
         path_t   p{};
-        check(vfs_path_walk(view, nullptr, "/a", VFS_WALK_DIRECTORY, &p) == 0,
+        check(vfs_path_walk(view, {nullptr, "/a"}, VFS_WALK_DIRECTORY, &p) == 0,
               "mkrmdir: walk /a after sub rmdir");
         if (p.dentry && p.dentry->d_inode) nlink = p.dentry->d_inode->i_nlink;
         path_put(p);
@@ -1200,7 +1199,7 @@ static void test_unlink()
 static inode_t* rename_walk_inode(vfs_view_t* view, const char* path)
 {
     path_t p{};
-    if (vfs_path_walk(view, nullptr, path, 0, &p) != 0) return nullptr;
+    if (vfs_path_walk(view, {nullptr, path}, 0, &p) != 0) return nullptr;
     inode_t* ino = p.dentry->d_inode;
     path_put(p);
     return ino;   /* 名字仍挂着，inode 在本用例内保持存活 */
@@ -1517,7 +1516,7 @@ static void test_rename()
         check(miss == nullptr, "rename: ENOENT clears *out");
 
         path_t pd1{};
-        check(vfs_path_walk(view, nullptr, "/d1", VFS_WALK_DIRECTORY, &pd1) == 0,
+        check(vfs_path_walk(view, {nullptr, "/d1"}, VFS_WALK_DIRECTORY, &pd1) == 0,
               "rename: walk /d1");
         dentry_t* neg = d_lookup(sb, pd1.dentry, "tgt", 3);
         check(neg != nullptr && neg->d_inode == nullptr,
@@ -1637,7 +1636,7 @@ static void test_link()
     }
 
     path_t pl{};
-    check(vfs_path_walk(view, nullptr, "/l", VFS_WALK_DIRECTORY, &pl) == 0,
+    check(vfs_path_walk(view, {nullptr, "/l"}, VFS_WALK_DIRECTORY, &pl) == 0,
           "link: walk /l");
     dentry_t* neg = d_lookup(sb, pl.dentry, "g", 1);
     check(neg != nullptr && neg->d_inode == nullptr,
@@ -2251,7 +2250,7 @@ uint64_t ino_of(vfs_view_t* view, const char* path, bool dir)
 uint64_t ino_nofollow(vfs_view_t* view, const char* path)
 {
     path_t p{};
-    if (vfs_path_walk(view, nullptr, path, VFS_WALK_NOFOLLOW, &p) != 0) return 0;
+    if (vfs_path_walk(view, {nullptr, path}, VFS_WALK_NOFOLLOW, &p) != 0) return 0;
     uint64_t ino = (p.dentry && p.dentry->d_inode)
                        ? p.dentry->d_inode->i_ino : 0;
     path_put(p);
@@ -2337,7 +2336,7 @@ static void test_vfs_stat()
     /* ── 4. 空路径 + AT_EMPTY_PATH 对 base ── */
     {
         path_t p{};
-        check(vfs_path_walk(view, nullptr, "/d", 0, &p) == 0,
+        check(vfs_path_walk(view, {nullptr, "/d"}, 0, &p) == 0,
               "vstat: walk /d for base");
         if (p.dentry != nullptr) {
             check(vfs_stat(view, &p, "", AT_EMPTY_PATH, &st) == 0 &&
@@ -2687,7 +2686,7 @@ static void test_cwd()
         }
 
         path_t hit{};
-        check(vfs_path_walk(view, &cwd, "f", 0, &hit) == 0,
+        check(vfs_path_walk(view, {&cwd, "f"}, 0, &hit) == 0,
               "cwd: relative walk hits cwd/f");
         if (hit.dentry != nullptr && hit.dentry->d_parent != nullptr) {
             check(hit.dentry->d_parent->d_inode == cwd.dentry->d_inode,
@@ -2707,7 +2706,7 @@ static void test_cwd()
     /* 相对名在新父链下仍可达（不是只改了字符串）。 */
     {
         path_t moved{};
-        check(vfs_path_walk(view, &cwd, "f", 0, &moved) == 0,
+        check(vfs_path_walk(view, {&cwd, "f"}, 0, &moved) == 0,
               "cwd: /b/sub/f reachable after rename");
         path_put(moved);
     }
@@ -3526,7 +3525,7 @@ static void test_mknod()
           "mknod: create CHR /c");
     {
         path_t p{};
-        check(vfs_path_walk(view, nullptr, "/c", 0, &p) == 0,
+        check(vfs_path_walk(view, {nullptr, "/c"}, 0, &p) == 0,
               "mknod: walk /c");
         inode_t* ino = p.dentry ? p.dentry->d_inode : nullptr;
         check(ino != nullptr, "mknod: /c inode present");
@@ -3558,7 +3557,7 @@ static void test_mknod()
           "mknod: create BLK /b");
     {
         path_t p{};
-        check(vfs_path_walk(view, nullptr, "/b", 0, &p) == 0,
+        check(vfs_path_walk(view, {nullptr, "/b"}, 0, &p) == 0,
               "mknod: walk /b");
         inode_t* ino = p.dentry ? p.dentry->d_inode : nullptr;
         if (ino) {
@@ -3798,7 +3797,7 @@ static void test_prune()
     }
     {
         path_t p{};
-        check(vfs_path_walk(view, nullptr, "/a/f2", 0, &p) == 0,
+        check(vfs_path_walk(view, {nullptr, "/a/f2"}, 0, &p) == 0,
               "prune: path_walk /a/f2 after prune");
         check(p.dentry != nullptr && p.dentry->d_inode != nullptr,
               "prune: walk repopulates the dentry");
@@ -3822,7 +3821,7 @@ static void test_prune()
     /* ── 4a. path_get 钉住的 dentry 不被摘；其子项照摘 ── */
     check(vfs_mkdir(view, nullptr, "/p", 0755) == 0, "prune: mkdir /p");
     path_t pin{};
-    check(vfs_path_walk(view, nullptr, "/p", 0, &pin) == 0, "prune: pin /p");
+    check(vfs_path_walk(view, {nullptr, "/p"}, 0, &pin) == 0, "prune: pin /p");
     prune_make_file(view, "/p/x", "px");
     check_u64(g_dcache.nr_entries, 2, "prune: /p + /p/x hashed");
 

@@ -442,35 +442,33 @@ int walk_impl(walk_state& st, path_t* out)
 
 /* ════════════════════════════════ walk 入口 ═════════════════════════════ */
 
-int vfs_path_walk(vfs_view_t* view, const path_t* base, const char* path,
-                  uint32_t flags, path_t* out)
+int vfs_path_walk(vfs_view_t* view, const vfs_path_at_t& at, uint32_t flags,
+                  path_t* out)
 {
     if (out) {
         out->mnt    = nullptr;
         out->dentry = nullptr;
     }
-    if (!view || !path || !out) return vfs_err(EINVAL);
-    walk_state st{view, base, path, flags, 0};
+    if (!view || !at.path || !out) return vfs_err(EINVAL);
+    walk_state st{view, at.base, at.path, flags, 0};
     return walk_impl(st, out);
 }
 
 /* ════════════════════════════════ parent ════════════════════════════════ */
 
-int vfs_path_parent(vfs_view_t* view, const path_t* base, const char* path,
-                    path_t* out_parent, const char** out_name,
-                    uint16_t* out_len)
+int vfs_path_parent(vfs_view_t* view, const vfs_path_at_t& at,
+                    vfs_parent_result* out)
 {
-    if (out_parent) {
-        out_parent->mnt    = nullptr;
-        out_parent->dentry = nullptr;
-    }
-    if (out_name) *out_name = nullptr;
-    if (out_len) *out_len = 0;
-
-    if (!view || !path || !out_parent || !out_name || !out_len) {
-        return vfs_err(EINVAL);
+    if (out) {
+        out->parent.mnt    = nullptr;
+        out->parent.dentry = nullptr;
+        out->name          = nullptr;
+        out->name_len      = 0;
     }
 
+    if (!view || !at.path || !out) return vfs_err(EINVAL);
+
+    const char* path = at.path;
     uint32_t path_len = 0;
     while (path[path_len] != '\0') ++path_len;
     if (path_len == 0) return vfs_err(EINVAL);
@@ -485,26 +483,26 @@ int vfs_path_parent(vfs_view_t* view, const path_t* base, const char* path,
 
     /* 父目录：PARENT 标志让 walk 停在最后一段之前（"." / ".." 仍会被规范化）。
      * 中间段的符号链接照常展开；最终段不查，故不会在这里展开。 */
-    int ret = vfs_path_walk(view, base, path, VFS_WALK_PARENT, out_parent);
+    int ret = vfs_path_walk(view, at, VFS_WALK_PARENT, &out->parent);
     if (ret != 0) return ret;
 
-    inode_t* pin = out_parent->dentry->d_inode;
+    inode_t* pin = out->parent.dentry->d_inode;
     if (pin == nullptr) {                      /* 父是负项：不存在 */
-        path_put(*out_parent);
+        path_put(out->parent);
         return vfs_err(ENOENT);
     }
     if (!SPARROW_S_ISDIR(pin->i_mode)) {       /* mkdir under 普通文件 → ENOTDIR */
-        path_put(*out_parent);
+        path_put(out->parent);
         return vfs_err(ENOTDIR);
     }
     /* 名字上限是后端能力（tmpfs 255 / RavenFS 552），不是 VFS 常量。
      * 先按 uint32 判，再窄化，避免截断后漏判。 */
     if (name_len > pin->i_sb->s_max_name_len || name_len > 0xFFFFu) {
-        path_put(*out_parent);
+        path_put(out->parent);
         return vfs_err(ENAMETOOLONG);
     }
 
-    *out_name = path + start;      /* 指向调用者的路径串内部，不拷贝（§冻结接口） */
-    *out_len  = static_cast<uint16_t>(name_len);
+    out->name = path + start;      /* 指向调用者的路径串内部，不拷贝（§冻结接口） */
+    out->name_len = static_cast<uint16_t>(name_len);
     return 0;
 }

@@ -36,6 +36,13 @@ struct path_t {
     struct dentry_t*   dentry; /* [冻] */
 };
 
+/* 路径解析入参：base == nullptr = view 根；path 非空 NUL 结尾串。
+ * 仅用于本轮参数收敛的公共接口，不迫使既有合规接口改签名。 */
+struct vfs_path_at_t {
+    const path_t* base;   /* nullptr = view 根 */
+    const char*   path;   /* 非空路径串；语义同各 API 原 path 参数 */
+};
+
 /* path_get：mnt_count++（view->lock 内）与 d_count++（d_lock 内）各一次，
  * 两把锁先后取、不嵌套。path_put：各 -1（dentry 走 dput）。 */
 void path_get(const path_t& p);
