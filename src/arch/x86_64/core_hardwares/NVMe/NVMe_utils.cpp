@@ -94,8 +94,6 @@ KURD_t NVMe_Controller::msix_vec_alloc(uint32_t processor_id, uint16_t msix_vec)
         fail.reason=DEVICES_locs::NVMe_events::msix_vec_alloc_results::fail_reasons::param_out_of_range;
         return fail;
     }
-    KURD_t kurd;
-
     // ── 构造 interrupt_token ──
     // token_private 编码:
     //   lo 64 bits = NVMe_Controller* (this)
@@ -105,8 +103,14 @@ KURD_t NVMe_Controller::msix_vec_alloc(uint32_t processor_id, uint16_t msix_vec)
     token_private |= (__uint128_t)(uint64_t)msix_vec << 64;
     interrupt_token_t token = { token_private, 0, NVMe_Controller::interrupt_handle };
 
-    uint8_t vec = out_interrupt_vec_alloc(&token, processor_id, &kurd);
-    if(error_kurd(kurd))return kurd;
+    int vec_rc = out_interrupt_vec_alloc(&token, processor_id);
+    if (vec_rc < 0) {
+        KURD_t fail=empty_kurd;
+        fail.event_code=DEVICES_locs::NVMe_events::msix_vec_alloc;
+        fail.reason=DEVICES_locs::NVMe_events::msix_vec_alloc_results::fail_reasons::param_out_of_range;
+        return fail;
+    }
+    uint8_t vec = static_cast<uint8_t>(vec_rc);
 
     // 跟踪分配状态（offline → msix_vec_free 时使用）
     if(msix_vec == 0){
@@ -146,8 +150,10 @@ KURD_t NVMe_Controller::msix_vec_free(uint16_t msix_vec)
         return fail;
     }
 
-    KURD_t kurd=out_interrupt_vec_free(vec,processor_id);
-    if(error_kurd (kurd))return kurd;
+    int free_rc=out_interrupt_vec_free(vec,processor_id);
+    if (free_rc < 0) {
+        return fail;
+    }
 
     if(msix_vec == 0){
         ADmin_queue_belonged_processor=~0;

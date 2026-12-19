@@ -1,7 +1,7 @@
 #pragma once
 #include "stdint.h"
 #include "memory/memory_base.h"
-#include "abi/os_error_definitions.h"
+#include "abi/src_loc.h"
 
 // ── MSR 地址常量 ──────────────────────────────────────────────────
 namespace pt_msr {
@@ -149,9 +149,10 @@ void pt_blackbox_enable_self();
 void pt_blackbox_disable_self();
 void pt_blackbox_disable_pid(uint32_t pid);
 
-// 单槽原语（BSP bring-up 与自检工具用）
-KURD_t prepare_blackbox(pt_blackbox* bb, uint32_t ring_bytes);
-KURD_t recycle_blackbox(pt_blackbox* bb);
+// 单槽原语（BSP bring-up 与自检工具用；非成熟期内部接口）
+// 返回：0 成功；非 0 = loc_code_t 源码位置码（失败）。调用方只判 != 0。
+loc_code_t prepare_blackbox(pt_blackbox* bb, uint32_t ring_bytes);
+loc_code_t recycle_blackbox(pt_blackbox* bb);
 void   enable_blackbox(pt_blackbox* bb);
 void   disable_blackbox(pt_blackbox* bb);
 void   calibrate_offset(pt_blackbox* bb);

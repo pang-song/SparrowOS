@@ -197,7 +197,7 @@ static int remap_hdstacks(const vm_interval& hd)
 //       读 ELF 文件、也不再拷贝任何字节；本函数只按描述逐条映射进新 PML4
 //       （低半区恒等，va==pa 由 Phase 3a 校验）。
 //
-// 失败语义：fail-closed（缺资产 / 描述非法 / 映射失败均返回 KURD error）。
+// 失败语义：fail-closed（缺资产 / 描述非法 / 映射失败均返回负 errno）。
 // 约束：必须在 CR3 切到新 PML4、主窗口可用之后调用（本函数在 mem_init 末段调用）。
 // ================================================================
 static int load_low_half_segments()

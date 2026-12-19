@@ -4,7 +4,7 @@
 // ════════════════════════════════════════════════════════════════
 // primitive_gop_types — GOP 图形原语共享类型
 //
-// 从 primitive_gop.h 拆出：仅数据类型，无任何错误语义（KURD）依赖。
+// 从 primitive_gop.h 拆出：仅数据类型，无任何错误语义依赖。
 // init.elf 与 kernel.elf 共用，各自经 InitGop / RawFB_t 头文件引入。
 //
 // 本头刻意【不 include "efi.h"】：panic.elf 要编同一份 primitive_gop.cpp

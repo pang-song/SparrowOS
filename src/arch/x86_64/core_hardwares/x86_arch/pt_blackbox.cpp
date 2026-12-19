@@ -3,7 +3,6 @@
 #include "arch/x86_64/cpuid_intel.h"  // fast_get_processor_id
 #include "arch/x86_64/mem_init.h"     // logical_processor_count
 #include "exec_env_detect.h"          // g_env, ENV_TCG
-#include "abi/os_error_definitions.h"
 #include "memory/memory_base.h"
 #include "memory/all_pages_arr.h"
 #include "memory/FreePagesAllocator.h" // get_total_budget_bytes / get_free_bytes
@@ -108,16 +107,14 @@ bool pt_probe_bsp_capability()
 }
 
 // ── 单槽：准备（分配环形缓冲）────────────────────────────────────────
-KURD_t prepare_blackbox(pt_blackbox* bb, uint32_t ring_bytes)
+loc_code_t prepare_blackbox(pt_blackbox* bb, uint32_t ring_bytes)
 {
     if (!bb || ring_bytes < PT_RING_BASE_BYTES)
-        return set_result_fail_and_error_level(empty_kurd);
+        return SRC_LOC();
 
     // 幂等: 已经 prepared 或 running 都是"已就绪"
     if (bb->state != pt_blackbox_state::not_prepared)
-        return KURD_t(result_code::SUCCESS, 0,
-                      module_code::HARDWARE_DEBUG, 0, 0,
-                      level_code::INFO, err_domain::ARCH);
+        return 0;
 
     // 单区间输出要求「大小 2 的幂 + 基址按大小对齐」（§36.2.7.1）。
     // __wrapped_pgs_valloc 的 alignment_log2 保证物理连续且按 2^align 对齐。
@@ -128,21 +125,14 @@ KURD_t prepare_blackbox(pt_blackbox* bb, uint32_t ring_bytes)
     int alloc_rc = __wrapped_pgs_valloc(&va, pages,
                                         page_state_t::kernel_pinned, align_log2,
                                         "pt_blackbox");
-    if (alloc_rc < 0 || va == nullptr) {
-        int rc = alloc_rc < 0 ? alloc_rc : -ENOMEM;
-        return KURD_t(result_code::FAIL, static_cast<uint16_t>(-rc),
-                      module_code::HARDWARE_DEBUG, 0, 0,
-                      level_code::ERROR, err_domain::ARCH);
-    }
+    if (alloc_rc < 0 || va == nullptr)
+        return SRC_LOC();
 
     phyaddr_t pa = 0;
     int trans_rc = KspacePageTable::v_to_phyaddrtraslation(
         reinterpret_cast<vaddr_t>(va), pa);
-    if (trans_rc < 0) {
-        return KURD_t(result_code::FAIL, static_cast<uint16_t>(-trans_rc),
-                      module_code::HARDWARE_DEBUG, 0, 0,
-                      level_code::ERROR, err_domain::ARCH);
-    }
+    if (trans_rc < 0)
+        return SRC_LOC();
 
     bb->ring_interval.vpn    = reinterpret_cast<vaddr_t>(va) >> 12;
     bb->ring_interval.ppn    = pa >> 12;
@@ -154,34 +144,27 @@ KURD_t prepare_blackbox(pt_blackbox* bb, uint32_t ring_bytes)
     bb->verify_status = 0;
     bb->state         = pt_blackbox_state::prepared;
 
-    return KURD_t(result_code::SUCCESS, 0,
-                  module_code::HARDWARE_DEBUG, 0, 0,
-                  level_code::INFO, err_domain::ARCH);
+    return 0;
 }
 
 // ── 单槽：回收 ───────────────────────────────────────────────────────
-KURD_t recycle_blackbox(pt_blackbox* bb)
+loc_code_t recycle_blackbox(pt_blackbox* bb)
 {
     if (!bb)
-        return set_result_fail_and_error_level(empty_kurd);
+        return SRC_LOC();
 
     if (bb->state == pt_blackbox_state::not_prepared)
-        return KURD_t(result_code::SUCCESS, 0,
-                      module_code::HARDWARE_DEBUG, 0, 0,
-                      level_code::INFO, err_domain::ARCH);
+        return 0;
 
     if (bb->state == pt_blackbox_state::running)
-        return set_result_fail_and_error_level(empty_kurd);
+        return SRC_LOC();
 
     uint64_t npages = bb->ring_interval.npages;
     void* vbase = reinterpret_cast<void*>(bb->ring_interval.vbase());
 
     int fr = __wrapped_pgs_vfree(vbase, npages);
-    if (fr < 0) {
-        return KURD_t(result_code::FAIL, static_cast<uint16_t>(-fr),
-                      module_code::HARDWARE_DEBUG, 0, 0,
-                      level_code::ERROR, err_domain::ARCH);
-    }
+    if (fr < 0)
+        return SRC_LOC();
 
     bb->ring_interval = {};
     bb->ctl           = 0;
@@ -189,9 +172,7 @@ KURD_t recycle_blackbox(pt_blackbox* bb)
     bb->verify_status = 0;
     bb->state         = pt_blackbox_state::not_prepared;
 
-    return KURD_t(result_code::SUCCESS, 0,
-                  module_code::HARDWARE_DEBUG, 0, 0,
-                  level_code::INFO, err_domain::ARCH);
+    return 0;
 }
 
 // ── 单槽：使能 ───────────────────────────────────────────────────────
@@ -288,12 +269,12 @@ void pt_bringup_at_kernel_start()
     g_pt_blackbox_count = ncpu;
 
     for (uint32_t i = 0; i < ncpu; ++i) {
-        KURD_t kurd = prepare_blackbox(&global_pt_blackboxes[i], ring_bytes);
-        if (error_kurd(kurd)) {
+        loc_code_t rc = prepare_blackbox(&global_pt_blackboxes[i], ring_bytes);
+        if (rc != 0) {
             init_printk("[FATAL] pt: ring alloc failed at cpu=%u "
-                        "(per_cpu=%lu bytes, total=%lu) kurd=0x%lx",
+                        "(per_cpu=%lu bytes, total=%lu) loc=0x%lx",
                         i, (unsigned long)ring_bytes, (unsigned long)need,
-                        (unsigned long)kurd_get_raw(kurd));
+                        (unsigned long)rc);
             init_fatal::halt(SRC_LOC());
         }
     }

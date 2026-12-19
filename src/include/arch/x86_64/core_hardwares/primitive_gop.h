@@ -12,7 +12,7 @@
 //   假定「该 FB 直接完全对应一个屏幕内容」）。
 //
 // 契约（每条都是隐性依赖，改代码前先读）：
-//   · 无 static 状态、无 KURD、构造不失败 —— 调用方保证传入的 Info 有效；
+//   · 无 static 状态、无错误码返回、构造不失败 —— 调用方保证传入的 Info 有效；
 //   · 「是否就绪」= 全局主 FB 指针 UEFI_inherited_gop_fb 是否为 nullptr；
 //   · **直写 FB**：无 backbuffer、无 Flush（写即可见）；
 //   · 全局 C++ 构造被禁 → 主实例经 .bss + placement new 出生

@@ -1,23 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include "memory/memory_base.h"
-#include "abi/os_error_definitions.h"
 #include "abi/boot.h"
-
-namespace COREHARDWARES_LOCATIONS {
-    constexpr uint8_t LOCATION_CODE_HPET = 0x01;
-    namespace HPET_DRIVER_EVENTS {
-        constexpr uint8_t INIT = 0;
-        namespace INIT_RESULTS {
-            namespace FAIL_REASONS {
-                constexpr uint16_t INVALID_ACPI_ADDR  = 0x01;
-                constexpr uint16_t ACPI_ADDR_NOT_ALIGN = 0x02;
-                constexpr uint16_t ALLREADE_INIT      = 0x03;
-                constexpr uint16_t COUNTER_PERIOD_ZERO = 0x04;
-            }
-        }
-    }
-};
 
 /* ═══════════════════════════════════════════════════════════════════════════
  * ACPI HPET Table
@@ -180,14 +164,17 @@ class HPET_driver {
     HPET::reg_layout::head_regs_t* regs;
     uint64_t hpet_timer_period_fs;     // 每 tick 飞秒（来自 GCAP_ID[63:32]）
 
-    KURD_t default_kurd();
-    KURD_t default_success();
-
 public:
     HPET_driver() : regs(nullptr), hpet_timer_period_fs(0) {}
 
-    /* 初始化：映射 MMIO → 读 period → 清零主计数器 → 使能 */
-    KURD_t Init(vm_interval* entry);
+    /*
+     * 语义：接管已映射的 HPET MMIO，校验周期并（必要时）清零/启动主计数器。
+     * 返回：
+     *   0        成功
+     *   -EINVAL  entry 为空、entry->vbase() 为 0，或 counter_clk_period 为 0
+     * 失败副作用：无（regs/hpet_timer_period_fs 不被修改到可用态）。
+     */
+    int Init(vm_interval* entry);
 
     /* 返回自计数器使能以来的微秒数 */
     uint64_t get_time_stamp_in_us();

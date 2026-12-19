@@ -3,29 +3,11 @@
 #include "memory/memory_base.h"
 #include "arch/x86_64/Interrupt_system/Interrupt.h"
 #include "util/lock.h"
-#include "Interrupt_errors.h"
 #include "lib/Ktemplats.h"
 namespace gdtentry
 {
     constexpr uint8_t execute_only_type = 0b1001;
     constexpr uint8_t read_write_type = 0b0011;
-}
-namespace INTERRUPT_SUB_MODULES_LOCATIONS{
-    namespace PROCESSORS_EVENT_CODE{
-        constexpr uint8_t EVENT_CODE_RUNTIME_RESGIS=1;//主要对应的是x64_local_processor::x64_local_processor构造函数
-        constexpr uint8_t EVENT_CODE_APS_INIT = 2;
-        namespace APS_INIT_RESULTS_CODE{
-            namespace RETRY_REASON_CODE{
-                constexpr uint16_t RETRY_REASON_CODE_DEPENDIES_NOT_INITIALIZED = 1;
-            }
-            namespace PARTIAL_SUCCESS_CODE{
-                constexpr uint8_t PARTIAL_SUCCESS_CODE_SOME_APS_IPI_TIME_OUT = 1;
-            }
-            namespace FATAL_REASON{
-                constexpr uint8_t AP_STAGE_FAIL = 1;
-            }
-        }
-    }
 }
 typedef uint32_t x2apicid_t;
 struct x64_gdtentry {
@@ -179,7 +161,9 @@ constexpr uint32_t  NMI_STACKSIZE= 0x8000;
 constexpr uint32_t  IDLE_TASK_STACKSIZE= 0x8000;
 constexpr uint32_t  total_stack_size= IDLE_TASK_STACKSIZE+RSP0_STACKSIZE+DF_STACKSIZE+MC_STACKSIZE+NMI_STACKSIZE;
 constexpr uint32_t  L_PROCESSOR_GS_IDX= 0;
-extern "C" KURD_t ap_init_one_by_one();
+// 契约：AP bring-up。正常返回 0（全部 AP 已到岗）；任何阶段失败直接
+// panic_v2 停机、不返回错误码。
+extern "C" int ap_init_one_by_one();
 /* ── x2APIC ID → gs_complex_t 映射表 ─────────────────────────────
  * 由 APs_bringup.cpp 的两遍扫描分配填写，ap_init (kinit.cpp) 查表
  * 注意不可直接引用 GS_complex.h（circular dep），仅作指针 */

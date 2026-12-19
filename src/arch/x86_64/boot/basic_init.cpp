@@ -3,10 +3,10 @@
 #include "log/init_printk.h"   // 启动期日志（kout 接替者）
 #include "panic.h"
 #include "arch/x86_64/core_hardwares/tsc.h"
-void init_halt(uint64_t will,bool is_kurd){
+void init_halt(uint64_t will,bool is_errno){
     init_printk("oops there is an fatal hanppen when initialzing in basic_init");
-    if(is_kurd){
-        init_printk("Will is kurd :");
+    if(is_errno){
+        init_printk("Will is errno :");
     }else{
         init_printk("Will is a locator :");
     }

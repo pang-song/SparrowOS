@@ -100,22 +100,14 @@ constexpr uint32_t error_code_bitmap = 0
  *   realmode_enter → pemode_enter → longmode_enter → init_finished
  *
  * 失败处置（2026-11-04 设计方定）：任何前置检查 / checkpoint 失败**第一时间**
- * 走 kernel.elf 的失败停机手续（panic_v2），不再返回 KURD 让调用方硬撑——
+ * 走 kernel.elf 的失败停机手续（panic_v2），不再返回错误码让调用方硬撑——
  * 旧行为是 return fatal + kinit 打印后继续跑，形成「半 SMP」，再由
  * create_first_kthread 对未到岗的 pid 发 runaway IPI 超时，二次伤害成
  * 更难懂的 panic（见 Docs/Debug/BUG_ap_bringup_checkpoint_budget.md）。
- * 因此：本函数正常返回 == 全部 AP 已到岗。
+ * 因此：本函数正常返回 0 == 全部 AP 已到岗。
  */
-extern "C" KURD_t ap_init_one_by_one()
+extern "C" int ap_init_one_by_one()
 {
-    /* ── KURD 模板（只剩成功）──────────────────────────────────────
-     * 失败路径一律 panic_v2（不返回），故不再有 fail/fatal 模板。 */
-    auto succ_k   = []->KURD_t{ return KURD_t(result_code::SUCCESS, 0, module_code::INTERRUPT,
-                    INTERRUPT_SUB_MODULES_LOCATIONS::loc_processor, 0,
-                    level_code::INFO, err_domain::CORE_MODULE); };
-
-    KURD_t succ  = succ_k();
-    succ.event_code   = INTERRUPT_SUB_MODULES_LOCATIONS::PROCESSORS_EVENT_CODE::EVENT_CODE_APS_INIT;
 
     /* ── 前置检查 ─────────────────────────────────────────────────── */
     if ((uint64_t)&AP_realmode_start % 4096) {
@@ -403,7 +395,7 @@ extern "C" KURD_t ap_init_one_by_one()
 
     /* ── 逐 AP 唤醒循环 ─────────────────────────────────────────────
      * 每个 AP 的 processor_id 已在第二遍扫描时从 gs_complex_t slot 读回。
-     * 任一阶段失败 = bring-up 失败 → panic_v2 立即停机（不回 KURD）。 */
+     * 任一阶段失败 = bring-up 失败 → panic_v2 立即停机（不返回）。 */
 
     for (auto it = gAnalyzer->processor_x64_list->begin();
          it != gAnalyzer->processor_x64_list->end(); ++it)
@@ -501,6 +493,6 @@ extern "C" KURD_t ap_init_one_by_one()
     }
 
     /* 走到这里 == 每个 AP 的四个 checkpoint 全部到岗（中途任何失败都已
-     * panic 停机），不再有 PARTIAL_SUCCESS / 「跳过这个 AP」路径。 */
-    return succ;
+     * panic 停机），不再有部分成功 / 「跳过这个 AP」路径。 */
+    return 0;
 }

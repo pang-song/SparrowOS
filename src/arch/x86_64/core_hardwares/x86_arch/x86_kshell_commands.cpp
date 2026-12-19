@@ -12,6 +12,7 @@
  * @note kshell_v2 适配：命令输出改走 exec_log_slice（每条命令一片），
  *       级别用 klog::level_t，不再用旧 kout 流式拼接。
  */
+#include <cerrno>
 #include "shell/kshell_v2.h"
 #include "log/exec_log_slice.h"
 #include "util/OS_utils.h"
@@ -23,39 +24,6 @@
 #include "ktime.h"                                    // GetTime_in_os / get_microsecond_stamp
 #include "arch/x86_64/core_hardwares/rtc.h"           // macro_tm_to_epoch_sec
 
-// ── 旧 util/kshell.h 的定位常量 ──────────────────────────────────
-// kshell_v2 不再经由该头提供这些常量；按值就地复刻，保持 KURD 的
-// in_module_location / event_code 语义不变（值与新框架内部一致）。
-namespace INFR_LOCATIONS{
-    constexpr uint8_t KSHELL = 0x01;
-    namespace KSHELL_EVENTS{
-        namespace COMMON_FAIL_REASONS{
-            constexpr uint16_t SHELL_NOT_INITIALIZED = 0x0001;
-            constexpr uint16_t INVALID_PARAMETER = 0x0002;
-            constexpr uint16_t NOT_FOUND = 0x0003;
-        };
-        constexpr uint8_t COMMAND_INIT = 0x0;
-        constexpr uint8_t COMMAND_REGISTER = 0x01;
-        namespace COMMAND_REGISTER_RESULTS{
-            namespace FAIL_REASONS{
-                constexpr uint16_t INSERT_RBTREE_FAIL = 0x0004;
-            }
-        }
-        constexpr uint8_t COMMAND_UNREGISTER = 0x02;
-        constexpr uint8_t COMMAND_EXECUTE = 0x03;
-        constexpr uint8_t COMMAND_FIND = 0x04;
-        constexpr uint8_t COMMAND_PARSE = 0x05;
-        constexpr uint8_t COMMAND_HELP = 0x06;
-        constexpr uint8_t SHELL_LOOP = 0x07;
-    }
-};
-
-using namespace INFR_LOCATIONS::KSHELL_EVENTS::COMMON_FAIL_REASONS;
-
-static KURD_t make_ok() {
-    return {result_code::SUCCESS, 0, module_code::INFRA,
-            INFR_LOCATIONS::KSHELL, 0, level_code::INFO, err_domain::CORE_MODULE};
-}
 
 static bool tok_eq(const token_t& t, const char* s) {
     size_t n = strlen_in_kernel(s);
@@ -77,24 +45,22 @@ static void buf_append_num(char* buf, size_t cap, size_t& len,
 
 // ── cpuid ─────────────────────────────────────────────────────
 
-KURD_t cmd_cpuid(const line_t* line, exec_log_slice& out) {
-    KURD_t ok = make_ok();
-    ok.event_code = INFR_LOCATIONS::KSHELL_EVENTS::COMMAND_EXECUTE;
+int cmd_cpuid(const line_t* line, exec_log_slice& out) {
 
     if (line->token_count < 2) {
         out.print(klog::level::ERROR, "[ERROR] Usage: cpuid <leaf> [subleaf]\n");
-        return ok;
+        return -EINVAL;
     }
 
     uint64_t leaf;
     if (!token_to_uint64(line->tokens[1], &leaf)) {
-        out.print(klog::level::ERROR, "[ERROR] invalid leaf\n"); return ok;
+        out.print(klog::level::ERROR, "[ERROR] invalid leaf\n"); return -EINVAL;
     }
 
     uint64_t sub = 0;
     if (line->token_count >= 3) {
         if (!token_to_uint64(line->tokens[2], &sub)) {
-            out.print(klog::level::ERROR, "[ERROR] invalid subleaf\n"); return ok;
+            out.print(klog::level::ERROR, "[ERROR] invalid subleaf\n"); return -EINVAL;
         }
     }
 
@@ -137,15 +103,13 @@ KURD_t cmd_cpuid(const line_t* line, exec_log_slice& out) {
         }
     }
 
-    return ok;
+    return 0;
 }
 
 // ── cpuinfo ────────────────────────────────────────────────────
 
-KURD_t cmd_cpuinfo(const line_t* line, exec_log_slice& out) {
+int cmd_cpuinfo(const line_t* line, exec_log_slice& out) {
     (void)line;
-    KURD_t ok = make_ok();
-    ok.event_code = INFR_LOCATIONS::KSHELL_EVENTS::COMMAND_EXECUTE;
 
     cpuid_tmp cp0(0, 0);
     cpuid_tmp cp1(1, 0);
@@ -220,24 +184,22 @@ KURD_t cmd_cpuinfo(const line_t* line, exec_log_slice& out) {
     out.print(klog::level::INFO, "%s\n", efeat);
 
     out.print(klog::level::INFO, "  APIC ID: %llu\n", (unsigned long long)query_apicid());
-    return ok;
+    return 0;
 }
 
 // ── rdmsr ─────────────────────────────────────────────────────
 
-KURD_t cmd_rdmsr(const line_t* line, exec_log_slice& out) {
-    KURD_t ok = make_ok();
-    ok.event_code = INFR_LOCATIONS::KSHELL_EVENTS::COMMAND_EXECUTE;
+int cmd_rdmsr(const line_t* line, exec_log_slice& out) {
 
     if (line->token_count < 2) {
         out.print(klog::level::ERROR, "[ERROR] Usage: rdmsr <address>\n");
-        return ok;
+        return -EINVAL;
     }
 
     uint64_t addr;
     if (!token_to_uint64(line->tokens[1], &addr) || addr > 0xFFFFFFFF) {
         out.print(klog::level::ERROR, "[ERROR] Invalid MSR address\n");
-        return ok;
+        return -EINVAL;
     }
 
     uint64_t val = rdmsr((uint32_t)addr);
@@ -262,40 +224,36 @@ KURD_t cmd_rdmsr(const line_t* line, exec_log_slice& out) {
         out.print(klog::level::INFO, "  TSC Adjust: %lld\n",
                   (long long)(int64_t)(int32_t)(val & 0xFFFFFFFF));
     }
-    return ok;
+    return 0;
 }
 
 
 // ── wrmsr ─────────────────────────────────────────────────────
 
-KURD_t cmd_wrmsr(const line_t* line, exec_log_slice& out) {
-    KURD_t ok = make_ok();
-    ok.event_code = INFR_LOCATIONS::KSHELL_EVENTS::COMMAND_EXECUTE;
+int cmd_wrmsr(const line_t* line, exec_log_slice& out) {
 
     if (line->token_count < 3) {
         out.print(klog::level::ERROR, "[ERROR] Usage: wrmsr <address> <value>\n");
-        return ok;
+        return -EINVAL;
     }
 
     uint64_t addr, value;
     if (!token_to_uint64(line->tokens[1], &addr) || addr > 0xFFFFFFFF ||
         !token_to_uint64(line->tokens[2], &value)) {
         out.print(klog::level::ERROR, "[ERROR] Invalid address or value\n");
-        return ok;
+        return -EINVAL;
     }
 
     uint64_t old = rdmsr((uint32_t)addr);
     wrmsr_func((uint32_t)addr, value);
     out.print(klog::level::INFO, "[wrmsr] old=0x%llx new=0x%llx\n",
               (unsigned long long)old, (unsigned long long)value);
-    return ok;
+    return 0;
 }
 
 // ── rdtsc ─────────────────────────────────────────────────────
 
-KURD_t cmd_rdtsc(const line_t* line, exec_log_slice& out) {
-    KURD_t ok = make_ok();
-    ok.event_code = INFR_LOCATIONS::KSHELL_EVENTS::COMMAND_EXECUTE;
+int cmd_rdtsc(const line_t* line, exec_log_slice& out) {
 
     uint64_t tsc = rdtsc();
     out.print(klog::level::INFO, "TSC = %llu  (0x%llx)\n",
@@ -312,25 +270,23 @@ KURD_t cmd_rdtsc(const line_t* line, exec_log_slice& out) {
     } else {
         out.print(klog::level::INFO, "  (TSC unreliable or freq unknown)\n");
     }
-    return ok;
+    return 0;
 }
 
 // ── inb/inw/inl ───────────────────────────────────────────────
 
-KURD_t cmd_inb(const line_t* line, exec_log_slice& out) {
-    KURD_t ok = make_ok();
-    ok.event_code = INFR_LOCATIONS::KSHELL_EVENTS::COMMAND_EXECUTE;
+int cmd_inb(const line_t* line, exec_log_slice& out) {
 
     if (line->token_count < 2) {
         out.print(klog::level::ERROR, "[ERROR] Usage: inb <port> [count]\n");
-        return ok;
+        return -EINVAL;
     }
     uint64_t port, count = 1;
     if (!token_to_uint64(line->tokens[1], &port) || port > 0xFFFF) {
-        out.print(klog::level::ERROR, "[ERROR] invalid port\n"); return ok;
+        out.print(klog::level::ERROR, "[ERROR] invalid port\n"); return -EINVAL;
     }
     if (line->token_count >= 3 && !token_to_uint64(line->tokens[2], &count)) {
-        out.print(klog::level::ERROR, "[ERROR] invalid count\n"); return ok;
+        out.print(klog::level::ERROR, "[ERROR] invalid count\n"); return -EINVAL;
     }
     if (count > 256) count = 256;
 
@@ -349,110 +305,98 @@ KURD_t cmd_inb(const line_t* line, exec_log_slice& out) {
         if (i < count - 1) buf_append(line_buf, sizeof(line_buf), bl, "  ");
     }
     out.print(klog::level::INFO, "%s\n", line_buf);
-    return ok;
+    return 0;
 }
 
-KURD_t cmd_inw(const line_t* line, exec_log_slice& out) {
-    KURD_t ok = make_ok();
-    ok.event_code = INFR_LOCATIONS::KSHELL_EVENTS::COMMAND_EXECUTE;
+int cmd_inw(const line_t* line, exec_log_slice& out) {
 
     if (line->token_count < 2) {
         out.print(klog::level::ERROR, "[ERROR] Usage: inw <port>\n");
-        return ok;
+        return -EINVAL;
     }
     uint64_t port;
     if (!token_to_uint64(line->tokens[1], &port) || port > 0xFFFF) {
-        out.print(klog::level::ERROR, "[ERROR] invalid port\n"); return ok;
+        out.print(klog::level::ERROR, "[ERROR] invalid port\n"); return -EINVAL;
     }
     uint16_t v = inw((uint16_t)port);
     out.print(klog::level::INFO, "inw(0x%llx) = 0x%llx\n",
               (unsigned long long)port, (unsigned long long)v);
-    return ok;
+    return -EINVAL;
 }
 
-KURD_t cmd_inl(const line_t* line, exec_log_slice& out) {
-    KURD_t ok = make_ok();
-    ok.event_code = INFR_LOCATIONS::KSHELL_EVENTS::COMMAND_EXECUTE;
+int cmd_inl(const line_t* line, exec_log_slice& out) {
 
     if (line->token_count < 2) {
         out.print(klog::level::ERROR, "[ERROR] Usage: inl <port>\n");
-        return ok;
+        return -EINVAL;
     }
     uint64_t port;
     if (!token_to_uint64(line->tokens[1], &port) || port > 0xFFFF) {
-        out.print(klog::level::ERROR, "[ERROR] invalid port\n"); return ok;
+        out.print(klog::level::ERROR, "[ERROR] invalid port\n"); return -EINVAL;
     }
     uint32_t v = inl((uint16_t)port);
     out.print(klog::level::INFO, "inl(0x%llx) = 0x%llx\n",
               (unsigned long long)port, (unsigned long long)v);
-    return ok;
+    return -EINVAL;
 }
 
 // ── outb/outw/outl ────────────────────────────────────────────
 
-KURD_t cmd_outb(const line_t* line, exec_log_slice& out) {
-    KURD_t ok = make_ok();
-    ok.event_code = INFR_LOCATIONS::KSHELL_EVENTS::COMMAND_EXECUTE;
+int cmd_outb(const line_t* line, exec_log_slice& out) {
 
     if (line->token_count < 3) {
         out.print(klog::level::ERROR, "[ERROR] Usage: outb <port> <value>\n");
-        return ok;
+        return -EINVAL;
     }
     uint64_t port, val;
     if (!token_to_uint64(line->tokens[1], &port) || port > 0xFFFF ||
         !token_to_uint64(line->tokens[2], &val) || val > 255) {
-        out.print(klog::level::ERROR, "[ERROR] invalid port or value\n"); return ok;
+        out.print(klog::level::ERROR, "[ERROR] invalid port or value\n"); return -EINVAL;
     }
     outb((uint8_t)val, (uint16_t)port);
     out.print(klog::level::INFO, "outb(0x%llx, 0x%llx)\n",
               (unsigned long long)port, (unsigned long long)val);
-    return ok;
+    return -EINVAL;
 }
 
-KURD_t cmd_outw(const line_t* line, exec_log_slice& out) {
-    KURD_t ok = make_ok();
-    ok.event_code = INFR_LOCATIONS::KSHELL_EVENTS::COMMAND_EXECUTE;
+int cmd_outw(const line_t* line, exec_log_slice& out) {
 
     if (line->token_count < 3) {
         out.print(klog::level::ERROR, "[ERROR] Usage: outw <port> <value>\n");
-        return ok;
+        return -EINVAL;
     }
     uint64_t port, val;
     if (!token_to_uint64(line->tokens[1], &port) || port > 0xFFFF ||
         !token_to_uint64(line->tokens[2], &val) || val > 0xFFFF) {
-        out.print(klog::level::ERROR, "[ERROR] invalid port or value\n"); return ok;
+        out.print(klog::level::ERROR, "[ERROR] invalid port or value\n"); return -EINVAL;
     }
     outw((uint16_t)val, (uint16_t)port);
     out.print(klog::level::INFO, "outw(0x%llx, 0x%llx)\n",
               (unsigned long long)port, (unsigned long long)val);
-    return ok;
+    return -EINVAL;
 }
 
-KURD_t cmd_outl(const line_t* line, exec_log_slice& out) {
-    KURD_t ok = make_ok();
-    ok.event_code = INFR_LOCATIONS::KSHELL_EVENTS::COMMAND_EXECUTE;
+int cmd_outl(const line_t* line, exec_log_slice& out) {
 
     if (line->token_count < 3) {
         out.print(klog::level::ERROR, "[ERROR] Usage: outl <port> <value>\n");
-        return ok;
+        return -EINVAL;
     }
     uint64_t port, val;
     if (!token_to_uint64(line->tokens[1], &port) || port > 0xFFFF ||
         !token_to_uint64(line->tokens[2], &val) || val > 0xFFFFFFFF) {
-        out.print(klog::level::ERROR, "[ERROR] invalid port or value\n"); return ok;
+        out.print(klog::level::ERROR, "[ERROR] invalid port or value\n"); return -EINVAL;
     }
     outl((uint32_t)val, (uint16_t)port);
     out.print(klog::level::INFO, "outl(0x%llx, 0x%llx)\n",
               (unsigned long long)port, (unsigned long long)val);
-    return ok;
+    return -EINVAL;
 }
 
 // ── apic ─────────────────────────────────────────────────────
 
-KURD_t cmd_apic(const line_t* line, exec_log_slice& out) {
+int cmd_apic(const line_t* line, exec_log_slice& out) {
     (void)line;
-    KURD_t ok = make_ok();
-    ok.event_code = INFR_LOCATIONS::KSHELL_EVENTS::COMMAND_EXECUTE;
 
     uint32_t apic_id = query_x2apicid();
     uint32_t x2apic_id = 0;
@@ -486,7 +430,7 @@ KURD_t cmd_apic(const line_t* line, exec_log_slice& out) {
     } else {
         out.print(klog::level::INFO, "  (use rdmsr 0x1B for xAPIC base)\n");
     }
-    return ok;
+    return 0;
 }
 
 // ── cr ────────────────────────────────────────────────────────
@@ -496,18 +440,16 @@ static uint64_t read_cr2() { uint64_t v; asm("mov %%cr2, %0" : "=r"(v)); return 
 static uint64_t read_cr3() { uint64_t v; asm("mov %%cr3, %0" : "=r"(v)); return v; }
 static uint64_t read_cr4() { uint64_t v; asm("mov %%cr4, %0" : "=r"(v)); return v; }
 
-KURD_t cmd_cr(const line_t* line, exec_log_slice& out) {
-    KURD_t ok = make_ok();
-    ok.event_code = INFR_LOCATIONS::KSHELL_EVENTS::COMMAND_EXECUTE;
+int cmd_cr(const line_t* line, exec_log_slice& out) {
 
     if (line->token_count < 2) {
         out.print(klog::level::ERROR, "[ERROR] Usage: cr <0|2|3|4>\n");
-        return ok;
+        return -EINVAL;
     }
 
     uint64_t reg;
     if (!token_to_uint64(line->tokens[1], &reg)) {
-        out.print(klog::level::ERROR, "[ERROR] invalid register\n"); return ok;
+        out.print(klog::level::ERROR, "[ERROR] invalid register\n"); return -EINVAL;
     }
 
     uint64_t val;
@@ -554,9 +496,9 @@ KURD_t cmd_cr(const line_t* line, exec_log_slice& out) {
         default:
             out.print(klog::level::ERROR, "[ERROR] CR%llu not supported (use 0/2/3/4)\n",
                       (unsigned long long)reg);
-            return ok;
+            return -EINVAL;
     }
-    return ok;
+    return -EINVAL;
 }
 
 // ── fpu ──────────────────────────────────────────────────────
@@ -580,14 +522,12 @@ static const char* fpu_save_name(uint32_t k) {
     return "?";
 }
 
-KURD_t cmd_fpu(const line_t* line, exec_log_slice& out) {
+int cmd_fpu(const line_t* line, exec_log_slice& out) {
     (void)line;
-    KURD_t ok = make_ok();
-    ok.event_code = INFR_LOCATIONS::KSHELL_EVENTS::COMMAND_EXECUTE;
 
     if (__atomic_load_n(&fpu::g_fpu.ready, __ATOMIC_ACQUIRE) == 0) {
         out.print(klog::level::INFO, "[fpu] not ready\n");
-        return ok;
+        return 0;
     }
 
     const uint64_t xcr0 = __atomic_load_n(&fpu::g_fpu.xcr0, __ATOMIC_ACQUIRE);
@@ -619,26 +559,24 @@ KURD_t cmd_fpu(const line_t* line, exec_log_slice& out) {
 
     const uint64_t cr0 = read_cr0();
     out.print(klog::level::INFO, "[fpu] ts=%u\n", (unsigned)((cr0 >> 3) & 1u));
-    return ok;
+    return 0;
 }
 
 // ── hpet ──────────────────────────────────────────────────────
 
-KURD_t cmd_hpet(const line_t* line, exec_log_slice& out) {
+int cmd_hpet(const line_t* line, exec_log_slice& out) {
     (void)line;
-    KURD_t ok = make_ok();
-    ok.event_code = INFR_LOCATIONS::KSHELL_EVENTS::COMMAND_EXECUTE;
 
     if (readonly_timer == nullptr) {
         out.print(klog::level::ERROR, "[ERROR] HPET not available\n");
-        return ok;
+        return -ENODEV;
     }
 
     uint64_t ts = readonly_timer->get_time_stamp_in_us();
     out.print(klog::level::INFO, "=== HPET ===\n");
     out.print(klog::level::INFO, "  Timestamp: %llu us (%llu ms)\n",
               (unsigned long long)ts, (unsigned long long)(ts/1000));
-    return ok;
+    return 0;
 }
 
 // ── date ────────────────────────────────────────────────────────
@@ -660,10 +598,8 @@ KURD_t cmd_hpet(const line_t* line, exec_log_slice& out) {
 //
 // 精度：CMOS 只有秒级，`rtc_read_time()` 不填 `millisecond`（首读恒 0），
 // 故只打到秒。对齐用途是区分相隔 ≥20 s 的实验窗口，秒级足够。
-KURD_t cmd_date(const line_t* line, exec_log_slice& out) {
+int cmd_date(const line_t* line, exec_log_slice& out) {
     (void)line;
-    KURD_t ok = make_ok();
-    ok.event_code = INFR_LOCATIONS::KSHELL_EVENTS::COMMAND_EXECUTE;
 
     // 先取 epoch（首调会读 CMOS 并锚定），再取单调钟：两者是相邻采样，
     // 差值落在 CMOS 读取耗时内，不影响秒级对齐。
@@ -677,7 +613,7 @@ KURD_t cmd_date(const line_t* line, exec_log_slice& out) {
                   "[ERROR] date: no wall clock (rtc read failed) "
                   "mono_us=%llu\n",
                   (unsigned long long)mono_us);
-        return ok;
+        return -EIO;
     }
 
     out.print(klog::level::INFO,
@@ -687,8 +623,25 @@ KURD_t cmd_date(const line_t* line, exec_log_slice& out) {
               (unsigned)t.year, (unsigned)t.month, (unsigned)t.day,
               (unsigned)t.hour, (unsigned)t.minute, (unsigned)t.second,
               (unsigned long long)mono_us);
-    return ok;
+    return 0;
 }
+
+KSH_V2_INT_HANDLER(cmd_cpuid_legacy, cmd_cpuid)
+KSH_V2_INT_HANDLER(cmd_cpuinfo_legacy, cmd_cpuinfo)
+KSH_V2_INT_HANDLER(cmd_rdmsr_legacy, cmd_rdmsr)
+KSH_V2_INT_HANDLER(cmd_wrmsr_legacy, cmd_wrmsr)
+KSH_V2_INT_HANDLER(cmd_rdtsc_legacy, cmd_rdtsc)
+KSH_V2_INT_HANDLER(cmd_inb_legacy, cmd_inb)
+KSH_V2_INT_HANDLER(cmd_inw_legacy, cmd_inw)
+KSH_V2_INT_HANDLER(cmd_inl_legacy, cmd_inl)
+KSH_V2_INT_HANDLER(cmd_outb_legacy, cmd_outb)
+KSH_V2_INT_HANDLER(cmd_outw_legacy, cmd_outw)
+KSH_V2_INT_HANDLER(cmd_outl_legacy, cmd_outl)
+KSH_V2_INT_HANDLER(cmd_apic_legacy, cmd_apic)
+KSH_V2_INT_HANDLER(cmd_cr_legacy, cmd_cr)
+KSH_V2_INT_HANDLER(cmd_fpu_legacy, cmd_fpu)
+KSH_V2_INT_HANDLER(cmd_hpet_legacy, cmd_hpet)
+KSH_V2_INT_HANDLER(cmd_date_legacy, cmd_date)
 
 // ════════════════════════════════════════════════════════════════
 // kshell_v2 命令表 + 登记函数
@@ -698,41 +651,41 @@ KURD_t cmd_date(const line_t* line, exec_log_slice& out) {
 
 static const kshell_v2_cmd_t g_x86_v2_command_table[] = {
     {"cpuid",    "CPUID query <leaf> [subleaf]",
-        cmd_cpuid,    command_risk_level_t::SAFE, false},
+        cmd_cpuid_legacy,    command_risk_level_t::SAFE, false},
     {"cpuinfo",  "CPU comprehensive info",
-        cmd_cpuinfo,  command_risk_level_t::SAFE, false},
+        cmd_cpuinfo_legacy,  command_risk_level_t::SAFE, false},
     // 2026-12-07 实机事故：读一个未实现的 MSR（0x60，LBR CORE_TO 区间，
     // i5-1135G7 上没有）→ #GP → 整机 panic。内核没有 exception table，这种
     // 访问没有任何回收路径，所以「读 MSR」不是只读安全操作：它能把机器打崩，
     // 代价是一次 53 s 的全量转储 + 重启。降为 DANGEROUS + 二次确认。
     {"rdmsr",    "Read MSR <address> (unimplemented MSR => #GP => panic)",
-        cmd_rdmsr,    command_risk_level_t::DANGEROUS, true},
+        cmd_rdmsr_legacy,    command_risk_level_t::DANGEROUS, true},
     {"wrmsr",    "Write MSR <address> <value> (same #GP hazard as rdmsr)",
-        cmd_wrmsr,    command_risk_level_t::DANGEROUS, true},
+        cmd_wrmsr_legacy,    command_risk_level_t::DANGEROUS, true},
     {"rdtsc",    "Read timestamp counter",
-        cmd_rdtsc,    command_risk_level_t::SAFE, false},
+        cmd_rdtsc_legacy,    command_risk_level_t::SAFE, false},
     {"hpet",     "HPET timer query",
-        cmd_hpet,     command_risk_level_t::SAFE, false},
+        cmd_hpet_legacy,     command_risk_level_t::SAFE, false},
     {"date",     "Wall clock: epoch + UTC + mono_us",
-        cmd_date,     command_risk_level_t::SAFE, false},
+        cmd_date_legacy,     command_risk_level_t::SAFE, false},
     {"inb",      "Read IO port byte <port> [count]",
-        cmd_inb,      command_risk_level_t::SAFE, false},
+        cmd_inb_legacy,      command_risk_level_t::SAFE, false},
     {"inw",      "Read IO port word <port>",
-        cmd_inw,      command_risk_level_t::SAFE, false},
+        cmd_inw_legacy,      command_risk_level_t::SAFE, false},
     {"inl",      "Read IO port dword <port>",
-        cmd_inl,      command_risk_level_t::SAFE, false},
+        cmd_inl_legacy,      command_risk_level_t::SAFE, false},
     {"outb",     "Write IO port byte <port> <value>",
-        cmd_outb,     command_risk_level_t::SAFE, false},
+        cmd_outb_legacy,     command_risk_level_t::SAFE, false},
     {"outw",     "Write IO port word <port> <value>",
-        cmd_outw,     command_risk_level_t::SAFE, false},
+        cmd_outw_legacy,     command_risk_level_t::SAFE, false},
     {"outl",     "Write IO port dword <port> <value>",
-        cmd_outl,     command_risk_level_t::SAFE, false},
+        cmd_outl_legacy,     command_risk_level_t::SAFE, false},
     {"apic",     "APIC status query",
-        cmd_apic,     command_risk_level_t::SAFE, false},
+        cmd_apic_legacy,     command_risk_level_t::SAFE, false},
     {"cr",       "Read control register <0|2|3|4>",
-        cmd_cr,       command_risk_level_t::SAFE, false},
+        cmd_cr_legacy,       command_risk_level_t::SAFE, false},
     {"fpu",      "FPU/xstate template + per-CPU XCR0 snapshot",
-        cmd_fpu,      command_risk_level_t::SAFE, false},
+        cmd_fpu_legacy,      command_risk_level_t::SAFE, false},
 };
 
 static constexpr size_t X86_V2_CMD_COUNT =

@@ -81,15 +81,14 @@ extern "C" uint64_t lapic_timer_stub_enter(interrupt_token_t* token){
 
 void x2apic::lapic_timer_one_shot::processor_regist()
 {
-    KURD_t kurd;
     interrupt_token_t token = { 0, 0, lapic_timer_stub_enter };
-    uint8_t vec = out_interrupt_vec_alloc(&token, fast_get_processor_id(), &kurd);
-    if (vec == 0xff||error_kurd(kurd)) {
+    int vec = out_interrupt_vec_alloc(&token, fast_get_processor_id());
+    if (vec < 32) {
         //panic
     }
     timer_lvt_entry timer_config={
         .param{
-        .vector =vec,// 此处暂不写具体动作
+        .vector =(uint8_t)vec,// 此处暂不写具体动作
         .reserved1 = 0,
         .deliver_status = LAPIC_PARAMS_ENUM::DELIVERY_STATUS_T::IDLE,
         .reserved2 = 0,
@@ -125,16 +124,15 @@ void x2apic::lapic_timer_one_shot::processor_regist()
 }
 void x2apic::lapic_timer_tsc_ddline::processor_regist()
 {
-    KURD_t kurd;
     interrupt_token_t token = { 0, 0, lapic_timer_stub_enter };
-    uint8_t vec = out_interrupt_vec_alloc(&token, fast_get_processor_id(), &kurd);
-    if (vec == 0xff||error_kurd(kurd)) {
+    int vec = out_interrupt_vec_alloc(&token, fast_get_processor_id());
+    if (vec < 32) {
         panic_v2(nullptr,
-                 "lapic_timer_tsc_ddline::processor_regist: vec alloc failed kurd=0x%llx",
-                 (unsigned long long)kurd_get_raw(kurd));
+                 "lapic_timer_tsc_ddline::processor_regist: vec alloc failed rc=%d",
+                 vec);
     }
     timer_lvt_entry ddl=ddline_timer;
-    ddl.param.vector=vec;
+    ddl.param.vector=(uint8_t)vec;
     x2apic_driver::raw_config_timer(ddl);
 }
 
@@ -167,18 +165,16 @@ uint64_t x2apic::lapic_error_handler::handler(interrupt_token_t* token)
 
 void x2apic::lapic_error_handler::processor_regist()
 {
-    KURD_t kurd;
     interrupt_token_t token = { 0, 0, lapic_error_handler::handler };
-    uint8_t vec = out_interrupt_vec_alloc(&token,
-                                          fast_get_processor_id(), &kurd);
-    if (vec == 0xff||error_kurd(kurd)) {
+    int vec = out_interrupt_vec_alloc(&token, fast_get_processor_id());
+    if (vec < 32) {
         panic_v2(nullptr,
-                 "lapic_error_handler::processor_regist: vec alloc failed kurd=0x%llx",
-                 (unsigned long long)kurd_get_raw(kurd));
+                 "lapic_error_handler::processor_regist: vec alloc failed rc=%d",
+                 vec);
     }
     lvt_error_entry entry;
     entry.raw = 0;
-    entry.param.vector = vec;
+    entry.param.vector = (uint8_t)vec;
     entry.param.masked = LAPIC_PARAMS_ENUM::MASK_T::NO;
     x2apic_driver::raw_error_lvt_config(entry);
 }

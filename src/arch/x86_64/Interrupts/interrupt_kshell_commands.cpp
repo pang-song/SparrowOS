@@ -9,6 +9,7 @@
  * @note kshell_v2 适配：命令输出改走 exec_log_slice（每条命令一片），
  *       级别用 klog::level_t，不再用旧 kout 流式拼接。
  */
+#include <cerrno>
 #include "shell/kshell_v2.h"
 #include "log/exec_log_slice.h"
 #include "debug/kptrace.h"
@@ -18,41 +19,9 @@
 #include "arch/x86_64/Interrupt_system/exc_stats.h"
 #include "arch/x86_64/cpuid_intel.h"
 
-// ── 旧 util/kshell.h 的定位常量 ──────────────────────────────────
-// kshell_v2 不再经由该头提供这些常量；按值就地复刻，保持 KURD 的
-// in_module_location / event_code 语义不变（值与新框架内部一致）。
-namespace INFR_LOCATIONS{
-    constexpr uint8_t KSHELL = 0x01;
-    namespace KSHELL_EVENTS{
-        namespace COMMON_FAIL_REASONS{
-            constexpr uint16_t SHELL_NOT_INITIALIZED = 0x0001;
-            constexpr uint16_t INVALID_PARAMETER = 0x0002;
-            constexpr uint16_t NOT_FOUND = 0x0003;
-        };
-        constexpr uint8_t COMMAND_INIT = 0x0;
-        constexpr uint8_t COMMAND_REGISTER = 0x01;
-        namespace COMMAND_REGISTER_RESULTS{
-            namespace FAIL_REASONS{
-                constexpr uint16_t INSERT_RBTREE_FAIL = 0x0004;
-            }
-        }
-        constexpr uint8_t COMMAND_UNREGISTER = 0x02;
-        constexpr uint8_t COMMAND_EXECUTE = 0x03;
-        constexpr uint8_t COMMAND_FIND = 0x04;
-        constexpr uint8_t COMMAND_PARSE = 0x05;
-        constexpr uint8_t COMMAND_HELP = 0x06;
-        constexpr uint8_t SHELL_LOOP = 0x07;
-    }
-};
-
 extern soft_interrupt_func_t soft_interrupt_functions[256];
 extern uint32_t logical_processor_count;
 extern vm_interval conjucnt_GSs;
-
-static KURD_t cmd_ok(uint8_t evt) {
-    return {result_code::SUCCESS, 0, module_code::INFRA,
-            INFR_LOCATIONS::KSHELL, evt, level_code::INFO, err_domain::CORE_MODULE};
-}
 
 /* return symbol name for a kernel address, or "<no-sym>" */
 static const char* sym_name_of(uint64_t addr) {
@@ -79,9 +48,7 @@ static bool tok_eq_lit(const token_t& t, const char* s) {
  *   · 无参/仅 --processor_id：打印全局函数表，再打印所有（或指定）处理器的计数
  *   · 带 vec：打印该向量的函数地址 + 符号名，以及所有（或指定）处理器的计数
  * ──────────────────────────────────────────────────────────────── */
-KURD_t cmd_s_int_spec(const line_t* line, exec_log_slice& out) {
-    KURD_t ok = cmd_ok(INFR_LOCATIONS::KSHELL_EVENTS::COMMAND_EXECUTE);
-    ok.event_code = INFR_LOCATIONS::KSHELL_EVENTS::COMMAND_EXECUTE;
+int cmd_s_int_spec(const line_t* line, exec_log_slice& out) {
 
     uint32_t first = 0;
     uint32_t last  = logical_processor_count;
@@ -97,7 +64,7 @@ KURD_t cmd_s_int_spec(const line_t* line, exec_log_slice& out) {
                 pid >= logical_processor_count) {
                 out.print(klog::level::ERROR, "s_int_spec: invalid processor_id (0-%u)\n",
                           (unsigned)(logical_processor_count - 1));
-                return ok;
+                return -EINVAL;
             }
             first = (uint32_t)pid;
             last  = first + 1;
@@ -107,14 +74,14 @@ KURD_t cmd_s_int_spec(const line_t* line, exec_log_slice& out) {
         if (!has_vec) {
             if (!token_to_uint64(tok, &want_vec) || want_vec > 255) {
                 out.print(klog::level::ERROR, "s_int_spec: invalid vector (0-255)\n");
-                return ok;
+                return -EINVAL;
             }
             has_vec = true;
             continue;
         }
         out.print(klog::level::ERROR,
                   "s_int_spec: usage: s_int_spec [--processor_id <id>] [vec]\n");
-        return ok;
+        return -EINVAL;
     }
 
     if (has_vec) {
@@ -166,7 +133,7 @@ KURD_t cmd_s_int_spec(const line_t* line, exec_log_slice& out) {
         if (!any)
             out.print(klog::level::INFO, "  (empty)\n");
     }
-    return ok;
+    return 0;
 }
 
 /* ────────────────────────────────────────────────────────────────
@@ -181,8 +148,7 @@ KURD_t cmd_s_int_spec(const line_t* line, exec_log_slice& out) {
  *   · proc_id vec ：该核该向量的函数与计数
  * 与 excstat（架构异常 0..31）是独立统计；excstat reset 不清这张表。
  * ──────────────────────────────────────────────────────────────── */
-KURD_t cmd_out_int_count(const line_t* line, exec_log_slice& out) {
-    KURD_t ok = cmd_ok(INFR_LOCATIONS::KSHELL_EVENTS::COMMAND_EXECUTE);
+int cmd_out_int_count(const line_t* line, exec_log_slice& out) {
 
     uint32_t first = 0;
     uint32_t last  = logical_processor_count;
@@ -195,7 +161,7 @@ KURD_t cmd_out_int_count(const line_t* line, exec_log_slice& out) {
             pid >= logical_processor_count) {
             out.print(klog::level::ERROR, "out_int_count: invalid processor_id (0-%u)\n",
                       (unsigned)(logical_processor_count - 1));
-            return ok;
+            return -EINVAL;
         }
         first = (uint32_t)pid;
         last  = first + 1;
@@ -203,7 +169,7 @@ KURD_t cmd_out_int_count(const line_t* line, exec_log_slice& out) {
         if (line->token_count >= 3) {
             if (!token_to_uint64(line->tokens[2], &want_vec) || want_vec > 255) {
                 out.print(klog::level::ERROR, "out_int_count: invalid vector (0-255)\n");
-                return ok;
+                return -EINVAL;
             }
             has_vec = true;
         }
@@ -241,7 +207,7 @@ KURD_t cmd_out_int_count(const line_t* line, exec_log_slice& out) {
         if (!any)
             out.print(klog::level::INFO, "  (empty)\n");
     }
-    return ok;
+    return 0;
 }
 
 /* ────────────────────────────────────────────────────────────────
@@ -250,9 +216,8 @@ KURD_t cmd_out_int_count(const line_t* line, exec_log_slice& out) {
  * 数据来源：每个 gs_complex_t 的 slots[PROCESSOR_ID_GS_INDEX]
  * （低 32 位 processor_id，高 32 位 x2APIC ID）。
  * ──────────────────────────────────────────────────────────────── */
-KURD_t cmd_x2apic_map(const line_t* line, exec_log_slice& out) {
+int cmd_x2apic_map(const line_t* line, exec_log_slice& out) {
     (void)line;
-    KURD_t ok = cmd_ok(INFR_LOCATIONS::KSHELL_EVENTS::COMMAND_EXECUTE);
 
     out.print(klog::level::INFO, "=== processor_id -> x2apic_id ===\n");
     for (uint32_t p = 0; p < logical_processor_count; ++p) {
@@ -260,7 +225,7 @@ KURD_t cmd_x2apic_map(const line_t* line, exec_log_slice& out) {
         out.print(klog::level::INFO, "  processor_id %u -> x2apic_id %u (0x%x)\n",
                   (unsigned)p, (unsigned)apicid, (unsigned)apicid);
     }
-    return ok;
+    return 0;
 }
 
 /* ────────────────────────────────────────────────────────────────
@@ -271,8 +236,7 @@ KURD_t cmd_x2apic_map(const line_t* line, exec_log_slice& out) {
  *   · 无参  ：打印所有 CPU 的非零向量计数 + 最近一次用户态斩杀现场
  *   · reset : 清零全部计数（跑用例前先清，delta 更直观）
  * ──────────────────────────────────────────────────────────────── */
-KURD_t cmd_excstat(const line_t* line, exec_log_slice& out) {
-    KURD_t ok = cmd_ok(INFR_LOCATIONS::KSHELL_EVENTS::COMMAND_EXECUTE);
+int cmd_excstat(const line_t* line, exec_log_slice& out) {
 
     if (line->token_count >= 2) {
         const token_t& sub = line->tokens[1];
@@ -283,10 +247,10 @@ KURD_t cmd_excstat(const line_t* line, exec_log_slice& out) {
         if (is_reset) {
             excstats::reset();
             out.print(klog::level::NOTICE, "excstat: counters cleared\n");
-            return ok;
+            return 0;
         }
         out.print(klog::level::ERROR, "excstat: usage: excstat [reset]\n");
-        return ok;
+        return -EINVAL;
     }
 
     const uint32_t pc = logical_processor_count;
@@ -323,8 +287,13 @@ KURD_t cmd_excstat(const line_t* line, exec_log_slice& out) {
                       (unsigned long long)s.last_cr2);
         }
     }
-    return ok;
+    return 0;
 }
+
+KSH_V2_INT_HANDLER(cmd_s_int_spec_legacy, cmd_s_int_spec)
+KSH_V2_INT_HANDLER(cmd_out_int_count_legacy, cmd_out_int_count)
+KSH_V2_INT_HANDLER(cmd_x2apic_map_legacy, cmd_x2apic_map)
+KSH_V2_INT_HANDLER(cmd_excstat_legacy, cmd_excstat)
 
 // ════════════════════════════════════════════════════════════════
 // kshell_v2 命令表 + 登记函数
@@ -334,13 +303,13 @@ KURD_t cmd_excstat(const line_t* line, exec_log_slice& out) {
 
 static const kshell_v2_cmd_t g_intr_v2_command_table[] = {
     {"s_int_spec",   "Soft-interrupt function table + per-CPU counters [--processor_id <id>] [vec]",
-        cmd_s_int_spec,   command_risk_level_t::SAFE, false},
+        cmd_s_int_spec_legacy,   command_risk_level_t::SAFE, false},
     {"excstat",      "Per-CPU hardware exception counters: excstat [reset]",
-        cmd_excstat,      command_risk_level_t::SAFE, false},
+        cmd_excstat_legacy,      command_risk_level_t::SAFE, false},
     {"out_int_count", "Per-CPU hardware interrupt function table + counters [proc_id] [vec]",
-        cmd_out_int_count, command_risk_level_t::SAFE, false},
+        cmd_out_int_count_legacy, command_risk_level_t::SAFE, false},
     {"x2apic_map",   "processor_id -> x2apic_id mapping (read-only)",
-        cmd_x2apic_map,   command_risk_level_t::SAFE, false},
+        cmd_x2apic_map_legacy,   command_risk_level_t::SAFE, false},
 };
 
 static constexpr size_t INTR_V2_CMD_COUNT =

@@ -17,6 +17,7 @@
 #include "exec_env_detect.h"
 #include "debug/wraith_probe.h"   // WRAITH 首爆取证：中断→resched 链路留证
 
+#include <cerrno>
 #include "arch/x86_64/intel_processor_trace.h"
 bool fred_support_catch_bit;//在vec_demux_init (kernel早期 初始向量解复器 置函数)中bsp测量是否支持fred,若支持则此bit置1,并且ap直接根据这个bit决定是否初始化fred。
 logical_idt template_idt[256];
@@ -30,34 +31,6 @@ extern vm_interval conjucnt_GSs;
 // ── cmpxchg16b 原子 16B CAS（实现在 Processor/cmpxchg16b.asm） ─────
 extern "C" bool cmpxchg16b(void* ptr, void* expected, const void* desired);
 
-/* ---- class-level KURD templates ---- */
-static KURD_t demux_default_kurd()
-{
-    return KURD_t(result_code::FAIL, 0,
-                  module_code::INTERRUPT, Interrupt_module::modloc_vec_demux,
-                  0, level_code::ERROR, err_domain::CORE_MODULE);
-}
-static KURD_t demux_default_success()
-{
-    KURD_t k = demux_default_kurd();
-    k.result = result_code::SUCCESS;
-    k.level  = level_code::INFO;
-    return k;
-}
-static KURD_t demux_default_error()
-{
-    KURD_t k = demux_default_kurd();
-    k.result = result_code::FAIL;
-    k.level  = level_code::ERROR;
-    return k;
-}
-static KURD_t demux_default_fatal()
-{
-    KURD_t k = demux_default_kurd();
-    k.result = result_code::FATAL;
-    k.level  = level_code::FATAL;
-    return k;
-}
 void cpu_froze(x64_standard_context_v2* ctx){
     ctx=nullptr;
     asm volatile("cli");
@@ -106,8 +79,6 @@ static void fred_init_stklvls()
  */
 void vec_demux::early_init()
 {
-    using namespace Interrupt_module::vec_demux_events::init_results;
-
     // ── 异常入口 0–31（原 exceptions_idt_init） ──
     extern char div_by_zero_bare_enter, nmi_bare_enter, breakpoint_bare_enter;
     extern char overflow_bare_enter, invalid_opcode_bare_enter;
@@ -227,8 +198,6 @@ extern "C" void fred_enable(gs_complex_t*gs_complex){
 }
 void vec_demux::real_init()
 {
-    using namespace Interrupt_module::vec_demux_events::init_results;
-
     /* ── 检测 BSP 是否支持 FRED (CPUID leaf 0x07, subleaf 1, EAX bit 17) ── */
     {
         cpuid_tmp cpuid7_1(0x07, 0x01);
@@ -253,41 +222,20 @@ void vec_demux::real_init()
 /* ===================================================================
  * alloc_vec
  * =================================================================== */
-uint8_t vec_demux::alloc_vec(interrupt_token_t* token,
-                             uint32_t processor_id,
-                             KURD_t &kurd)
+int vec_demux::alloc_vec(interrupt_token_t* token,
+                         uint32_t processor_id)
 {
-    KURD_t success_k = demux_default_success();
-    KURD_t fail_k    = demux_default_error();
-    success_k.event_code = Interrupt_module::vec_demux_events::alloc_vec;
-    fail_k.event_code    = Interrupt_module::vec_demux_events::alloc_vec;
-
-    using namespace Interrupt_module::vec_demux_events::alloc_vec_results;
-    using namespace Interrupt_module::vec_demux_events::common_fail_reason_code;
-
-    if (!token || !token->func) {
-        kurd = fail_k;
-        kurd.reason = fail_reason_code::BAD_FUNC_PTR;
-        return 0;
-    }
-    if (!is_addr_kernel_address((void *)token->func)) {
-        kurd = fail_k;
-        kurd.reason = fail_reason_code::BAD_FUNC_PTR;
-        return 0;
-    }
+    if (!token || !token->func)
+        return -EINVAL;
+    if (!is_addr_kernel_address((void *)token->func))
+        return -EINVAL;
     {   // 入口必须精确命中某个符号：符号表缺失/错位时宁可拒绝注册，
         // 也不让 IRQ 挂到一个查不到出处的函数上。
-        if (!ksymmanager::name_at((vaddr_t)token->func)) {
-            kurd = fail_k;
-            kurd.reason = fail_reason_code::SYM_NOT_FOUND;
-            return 0;
-        }
+        if (!ksymmanager::name_at((vaddr_t)token->func))
+            return -ENOENT;
     }
-    if (processor_id >= logical_processor_count) {
-        kurd = fail_k;
-        kurd.reason = INVALID_PROCESSOR_ID;
-        return 0;
-    }
+    if (processor_id >= logical_processor_count)
+        return -EINVAL;
 
     gs_complex_t* cx = (gs_complex_t*)(conjucnt_GSs.vbase() + processor_id * GS_COMPLEX_STRIDE);
     interrupt_token_t* slice = cx->tokens;
@@ -300,79 +248,49 @@ uint8_t vec_demux::alloc_vec(interrupt_token_t* token,
             if (vec >= ipi_vecs::IPI_RESCHED && vec <= SUPRIOUS_INTERRUPT) continue;
             if (slice[vec].func == nullptr) break;
         }
-        if (vec > 255) {
-            kurd = fail_k;
-            kurd.reason = fail_reason_code::NO_FREE_VEC;
-            return 0;
-        }
+        if (vec > 255)
+            return -ENOSPC;
         slice[vec] = *token;
     }
 
-    kurd = success_k;
     return vec;
 }
 
 /* ===================================================================
  * free_vec
  * =================================================================== */
-KURD_t vec_demux::free_vec(uint8_t vec, uint32_t processor_id)
+int vec_demux::free_vec(uint8_t vec, uint32_t processor_id)
 {
-    KURD_t success_k = demux_default_success();
-    KURD_t fail_k    = demux_default_error();
-    success_k.event_code = Interrupt_module::vec_demux_events::free_vec;
-    fail_k.event_code    = Interrupt_module::vec_demux_events::free_vec;
-
-    using namespace Interrupt_module::vec_demux_events::free_vec_results;
-    using namespace Interrupt_module::vec_demux_events::common_fail_reason_code;
-
-    if (vec < 32 || vec > 255) {
-        fail_k.reason = INVALID_VEC;
-        return fail_k;
-    }
-    if (processor_id >= logical_processor_count) {
-        fail_k.reason = INVALID_PROCESSOR_ID;
-        return fail_k;
-    }
+    if (vec < 32 || vec > 255)
+        return -EINVAL;
+    if (processor_id >= logical_processor_count)
+        return -EINVAL;
 
     gs_complex_t* cx = (gs_complex_t*)(conjucnt_GSs.vbase() + processor_id * GS_COMPLEX_STRIDE);
     interrupt_token_t* slice = cx->tokens;
 
     {
         spinlock_interrupt_about_guard l(cx->tokens_lock);
-        if (slice[vec].func == nullptr) {
-            fail_k.reason = fail_reason_code::VEC_NOT_ALLOCED;
-            return fail_k;
-        }
+        if (slice[vec].func == nullptr)
+            return -ENOENT;
         __builtin_memset(slice + vec, 0, sizeof(interrupt_token_t));
     }
-    return success_k;
+    return 0;
 }
 
 /* ===================================================================
  * get_vec
  * =================================================================== */
-interrupt_token_t *vec_demux::get_vec(uint8_t vec,
-                                      uint32_t processor_id,
-                                      KURD_t &kurd)
+int vec_demux::get_vec(uint8_t vec,
+                       uint32_t processor_id,
+                       interrupt_token_t** out)
 {
-    KURD_t success_k = demux_default_success();
-    KURD_t fail_k    = demux_default_error();
-    success_k.event_code = Interrupt_module::vec_demux_events::get_vec;
-    fail_k.event_code    = Interrupt_module::vec_demux_events::get_vec;
-
-    using namespace Interrupt_module::vec_demux_events::common_fail_reason_code;
-    using namespace Interrupt_module::vec_demux_events::free_vec_results::fail_reason_code;
-
-    if (vec < 32 || vec > 255) {
-        kurd = fail_k;
-        kurd.reason = INVALID_VEC;
-        return nullptr;
-    }
-    if (processor_id >= logical_processor_count) {
-        kurd = fail_k;
-        kurd.reason = INVALID_PROCESSOR_ID;
-        return nullptr;
-    }
+    if (!out)
+        return -EFAULT;
+    if (vec < 32 || vec > 255)
+        return -EINVAL;
+    if (processor_id >= logical_processor_count)
+        return -EINVAL;
 
     gs_complex_t* cx = (gs_complex_t*)(conjucnt_GSs.vbase() + processor_id * GS_COMPLEX_STRIDE);
     interrupt_token_t *entry;
@@ -380,54 +298,30 @@ interrupt_token_t *vec_demux::get_vec(uint8_t vec,
     {
         spinlock_interrupt_about_guard l(cx->tokens_lock);
         entry = &cx->tokens[vec];
-        if (entry->func == nullptr) {
-        kurd = fail_k;
-        kurd.reason = VEC_NOT_ALLOCED;
-        return nullptr;
+        if (entry->func == nullptr)
+            return -ENOENT;
     }
-
-    kurd = success_k;
-    return entry;
-    }
+    *out = entry;
+    return 0;
 }
 
 /* ===================================================================
  * alloc_vec_by_apicid
  * =================================================================== */
-uint8_t vec_demux::alloc_vec_by_apicid(interrupt_token_t *token, uint32_t x2_apicid, KURD_t &kurd)
+int vec_demux::alloc_vec_by_apicid(interrupt_token_t *token, uint32_t x2_apicid)
 {
-    KURD_t success_k = demux_default_success();
-    KURD_t fail_k    = demux_default_error();
-    success_k.event_code = Interrupt_module::vec_demux_events::alloc_vec;
-    fail_k.event_code    = Interrupt_module::vec_demux_events::alloc_vec;
-
-    using namespace Interrupt_module::vec_demux_events::alloc_vec_results;
-    using namespace Interrupt_module::vec_demux_events::common_fail_reason_code;
-
-    if (!token || !token->func) {
-        kurd = fail_k;
-        kurd.reason = fail_reason_code::BAD_FUNC_PTR;
-        return 0;
-    }
-    if (!is_addr_kernel_address((void *)token->func)) {
-        kurd = fail_k;
-        kurd.reason = fail_reason_code::BAD_FUNC_PTR;
-        return 0;
-    }
+    if (!token || !token->func)
+        return -EINVAL;
+    if (!is_addr_kernel_address((void *)token->func))
+        return -EINVAL;
     {   // 入口必须精确命中某个符号：符号表缺失/错位时宁可拒绝注册，
         // 也不让 IRQ 挂到一个查不到出处的函数上。
-        if (!ksymmanager::name_at((vaddr_t)token->func)) {
-            kurd = fail_k;
-            kurd.reason = fail_reason_code::SYM_NOT_FOUND;
-            return 0;
-        }
+        if (!ksymmanager::name_at((vaddr_t)token->func))
+            return -ENOENT;
     }
     gs_complex_t* cx = g_gs_by_apicid[x2_apicid];
-    if (!cx) {
-        kurd = fail_k;
-        kurd.reason = INVALID_PROCESSOR_ID;
-        return 0;
-    }
+    if (!cx)
+        return -EINVAL;
 
     interrupt_token_t* slice = cx->tokens;
     uint16_t vec = 32;
@@ -439,45 +333,36 @@ uint8_t vec_demux::alloc_vec_by_apicid(interrupt_token_t *token, uint32_t x2_api
         if (vec >= ipi_vecs::IPI_RESCHED && vec <= SUPRIOUS_INTERRUPT) continue;
         if (slice[vec].func == nullptr) break;
     }
-    if (vec > 255) {
-        kurd = fail_k;
-        kurd.reason = fail_reason_code::NO_FREE_VEC;
-        return 0;
-    }
+    if (vec > 255)
+        return -ENOSPC;
         slice[vec] = *token;
     }
 
-    kurd = success_k;
     return vec;
 }
 
 /* ===================================================================
  * 统一外部接口 (IDT/FRED 切换点)
  * =================================================================== */
-extern "C" uint8_t out_interrupt_vec_alloc(interrupt_token_t* token,
-                                           uint32_t processor_id,
-                                           KURD_t *kurd)
+extern "C" int out_interrupt_vec_alloc(interrupt_token_t* token,
+                                       uint32_t processor_id)
 {
-    if (!kurd) return 0;
-    return vec_demux::alloc_vec(token, processor_id, *kurd);
+    return vec_demux::alloc_vec(token, processor_id);
 }
-extern "C" uint8_t out_interrupt_vec_alloc_by_apicid(interrupt_token_t* token,
-                                                     uint32_t x2_apicid,
-                                                     KURD_t *kurd)
+extern "C" int out_interrupt_vec_alloc_by_apicid(interrupt_token_t* token,
+                                                 uint32_t x2_apicid)
 {
-    if (!kurd) return 0;
-    return vec_demux::alloc_vec_by_apicid(token, x2_apicid, *kurd);
+    return vec_demux::alloc_vec_by_apicid(token, x2_apicid);
 }
-extern "C" KURD_t out_interrupt_vec_free(uint8_t vec, uint32_t processor_id)
+extern "C" int out_interrupt_vec_free(uint8_t vec, uint32_t processor_id)
 {
     return vec_demux::free_vec(vec, processor_id);
 }
-extern "C" interrupt_token_t *out_interrupt_vec_get(uint8_t vec,
-                                                    uint32_t processor_id,
-                                                    KURD_t *kurd)
+extern "C" int out_interrupt_vec_get(uint8_t vec,
+                                     uint32_t processor_id,
+                                     interrupt_token_t** out)
 {
-    if (!kurd) return nullptr;
-    return vec_demux::get_vec(vec, processor_id, *kurd);
+    return vec_demux::get_vec(vec, processor_id, out);
 }
 
 /* ===================================================================
@@ -786,10 +671,8 @@ static inline void ipi_rpc_context_assert(const char* who)
 {
     if (local_irq_enabled())
         return;
-    KURD_t fatal = demux_default_fatal();
-    panic_v2(nullptr, "%s kurd=0x%llx",
-             (who ? who : "(no message)"),
-             (unsigned long long)kurd_get_raw(fatal));
+    panic_v2(nullptr, "%s (RPC called with IF=0)",
+             (who ? who : "(no message)"));
 }
 
 /* ===================================================================

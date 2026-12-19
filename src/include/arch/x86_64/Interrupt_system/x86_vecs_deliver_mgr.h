@@ -1,52 +1,47 @@
 #pragma once
 #include "Interrupt.h"
 #include "arch/x86_64/abi/pt_regs.h"
-namespace Interrupt_module{
-    constexpr uint8_t modloc_vec_demux=1;
-    namespace vec_demux_events{
-        namespace common_fail_reason_code{
-            constexpr uint16_t INVALID_VEC=1;
-            constexpr uint16_t INVALID_PROCESSOR_ID=2;
-        }
-        constexpr uint8_t init=0;
-        namespace init_results{
-            namespace fatal_reason_code{
-                constexpr uint8_t SYMBOL_TABLE_UNAVAILABLE=1;
-                constexpr uint8_t NOT_ALL_IDT_FOUND=2;
-            }
-        };
-        constexpr uint8_t alloc_vec=1;
-        namespace alloc_vec_results{
-            namespace fail_reason_code{
-                constexpr uint16_t NO_FREE_VEC=3;
-                constexpr uint16_t BAD_FUNC_PTR=4;
-                constexpr uint16_t SYM_NOT_FOUND=5;
-            }
-        }
-        constexpr uint8_t free_vec=2;
-        namespace free_vec_results{
-            namespace fail_reason_code{
-                constexpr uint16_t VEC_NOT_ALLOCED=1;
-            }
-        }
-        constexpr uint8_t get_vec=3;
-        constexpr uint8_t dispatch=4;
-        namespace dispatch_results{
-            namespace fatal_reason_code{
-                constexpr uint16_t BAD_VEC_RECIEVED=1;
-            }
-        }
-    }
-}
-
 class vec_demux{
     public:
     static void early_init();
     static void real_init();
-    static uint8_t alloc_vec(interrupt_token_t* token,uint32_t processor_id,KURD_t&kurd);
-    static uint8_t alloc_vec_by_apicid(interrupt_token_t* token,uint32_t x2_apicid,KURD_t&kurd);
-    static KURD_t free_vec(uint8_t vec,uint32_t processor_id);
-    static interrupt_token_t* get_vec(uint8_t vec,uint32_t processor_id,KURD_t& kurd);
+    /*
+     * 语义：在内核 token 表为目标 CPU 分配一个空闲硬件中断向量（32..255），
+     *       并把调用方准备好的 token 写入该槽位。
+     * 返回：
+     *   成功     向量号（32..255，非负）
+     *   -EINVAL  token / token->func 为空，token->func 不是内核地址，
+     *            或 processor_id 越界
+     *   -ENOENT  token->func 不在内核符号表中（拒绝挂到查不到出处的入口）
+     *   -ENOSPC  该核 32..255 已无空闲向量
+     * 失败副作用：无（不修改 token 表）。
+     */
+    static int alloc_vec(interrupt_token_t* token,uint32_t processor_id);
+    /*
+     * 语义：同 alloc_vec，但调用方给的是目标 CPU 的 x2APIC ID。
+     * 返回：同 alloc_vec；-EINVAL 另含 x2APIC ID 无对应 gs_complex 的情形。
+     * 失败副作用：无。
+     */
+    static int alloc_vec_by_apicid(interrupt_token_t* token,uint32_t x2_apicid);
+    /*
+     * 语义：释放目标 CPU 上指定向量并清零表项。
+     * 返回：
+     *   0        成功
+     *   -EINVAL  vec 不在 32..255 或 processor_id 越界
+     *   -ENOENT  该向量槽位当前未分配
+     * 失败副作用：无。
+     */
+    static int free_vec(uint8_t vec,uint32_t processor_id);
+    /*
+     * 语义：读取目标 CPU 上指定向量的表项地址。
+     * 返回：
+     *   0        成功，*out 指向表项（受 tokens_lock 保护，不可长期持有）
+     *   -EFAULT  out 为空
+     *   -EINVAL  vec 不在 32..255 或 processor_id 越界
+     *   -ENOENT  该向量槽位当前未分配
+     * 失败副作用：无。
+     */
+    static int get_vec(uint8_t vec,uint32_t processor_id,interrupt_token_t** out);
 };
 
 constexpr uint8_t INVALID_INTERRUPT_VEC=0xFF;
@@ -61,10 +56,10 @@ struct ipi_package_t{
     bool is_returnable;
 };
 // 统一外部接口 (IDT/FRED 共用)
-extern "C" uint8_t out_interrupt_vec_alloc(interrupt_token_t* token,uint32_t processor_id,KURD_t*kurd);
-extern "C" uint8_t out_interrupt_vec_alloc_by_apicid(interrupt_token_t* token,uint32_t x2_apicid,KURD_t*kurd);
-extern "C" KURD_t out_interrupt_vec_free(uint8_t vec,uint32_t processor_id);
-extern "C" interrupt_token_t* out_interrupt_vec_get(uint8_t vec,uint32_t processor_id,KURD_t* kurd);
+extern "C" int out_interrupt_vec_alloc(interrupt_token_t* token,uint32_t processor_id);
+extern "C" int out_interrupt_vec_alloc_by_apicid(interrupt_token_t* token,uint32_t x2_apicid);
+extern "C" int out_interrupt_vec_free(uint8_t vec,uint32_t processor_id);
+extern "C" int out_interrupt_vec_get(uint8_t vec,uint32_t processor_id,interrupt_token_t** out);
 extern "C" void broadcast_halt();//广播所有处理器的停机IPI
 extern "C" void halt_on(uint32_t id, bool is_apicid);//is_apicid==true则id是apicid, 否则是processor_id
 //抢占式ipi结果码定义：1为成功 2为抢占失败 3为超时 4为目标不存在 

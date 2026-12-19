@@ -127,11 +127,10 @@ loc_code_t e1000e_device_v1_t::isr_setup()
     token.flags         = 0;
     token.func          = e1000e_v1_tx_isr;
 
-    KURD_t kurd{};
-    const uint8_t vec = out_interrupt_vec_alloc(&token, msi_cpu_id_, &kurd);
-    if (vec < 32 || error_kurd(kurd))
+    const int vec = out_interrupt_vec_alloc(&token, msi_cpu_id_);
+    if (vec < 32)
         return SRC_LOC();
-    msi_vector_ = vec;
+    msi_vector_ = static_cast<uint8_t>(vec);
 
     // ── ④ 编程 Message Address / Data（Enable 仍为 0）───────────
     const uint32_t addr  = 0xFEE00000u | ((msi_x2apic_id_ & 0xFFu) << 12);

@@ -7,6 +7,7 @@
 #include "arch/x86_64/cpuid_intel.h"
 #include "arch/x86_64/abi/pt_regs.h"
 #include "arch/x86_64/core_hardwares/lapic.h"
+#include <cerrno>
 #include "log/printk.h"
 #include "log/init_printk.h"
 #include "init/init_fatal.h"
@@ -43,10 +44,10 @@ extern "C" uint64_t iommu_fault_cpp_enter(interrupt_token_t*token){
     }
     return 0;
 }
-KURD_t dmar::driver::device_regist(pcie_location location)
+int dmar::driver::device_regist(pcie_location location)
 {
     if(location.segment_num!=drhd->pcie_seg_number){
-        return default_err;
+        return -EINVAL;
     }
     phyaddr_t context_table_base = 0;
     translation_structs::legacy_root_entry&root=legacy_root_entry[location.bus_num];
@@ -58,7 +59,7 @@ KURD_t dmar::driver::device_regist(pcie_location location)
             &context_table_base
         );
         if(alloc_rc < 0 || context_table_base == 0){
-            return default_err;
+            return -ENOMEM;
         }
         translation_structs::legacy_root_entry entry{};
         entry.field.present=1;
@@ -85,16 +86,16 @@ KURD_t dmar::driver::device_regist(pcie_location location)
     PhyAddrAccessor::writeu64(context_entry_base,entry.unit[0]);
     PhyAddrAccessor::writeu64(context_entry_base+sizeof(uint64_t),entry.unit[1]);
     PhyAddrAccessor::cache_flush_serial(context_entry_base);
-    return default_success;
+    return 0;
 }
 int dmar::Init(acpi::DMAR_head *head)
 {
     if(is_iremap_try)
     {if(head==nullptr){
-        return OS_INVALID_PARAMETER;
+        return -EINVAL;
     }
     if(!head->flag_interrupt_remap_enable){
-        return OS_NOT_SUPPORT;
+        return -EOPNOTSUPP;
     }
 
     dmar_table = nullptr;
@@ -107,7 +108,7 @@ int dmar::Init(acpi::DMAR_head *head)
     const uint8_t* cur = dmar_begin + sizeof(acpi::DMAR_head);
     const uint8_t* end = dmar_begin + head->Header.Length;
     if (end < cur) {
-        return OS_BAD_FUNCTION;
+        return -EINVAL;
     }
     uint32_t drhd_count = 0;
     uint32_t scope_total = 0;
@@ -116,11 +117,11 @@ int dmar::Init(acpi::DMAR_head *head)
     while (cur + sizeof(acpi::sub_table_head) <= end) {
         const acpi::sub_table_head* sub = reinterpret_cast<const acpi::sub_table_head*>(cur);
         if (sub->length < sizeof(acpi::sub_table_head) || cur + sub->length > end) {
-            return OS_BAD_FUNCTION;
+            return -EINVAL;
         }
         if (sub->table_type == acpi::sub_table_type::DRHD) {
             if (sub->length < sizeof(acpi::DRHD_table)) {
-                return OS_BAD_FUNCTION;
+                return -EINVAL;
             }
             drhd_count++;
 
@@ -141,12 +142,12 @@ int dmar::Init(acpi::DMAR_head *head)
     }
 
     if (drhd_count == 0) {
-        return OS_NOT_EXIST;
+        return -ENOENT;
     }
 
     dmar_table = new driver*[drhd_count];
     if (dmar_table == nullptr) {
-        return OS_OUT_OF_MEMORY;
+        return -ENOMEM;
     }
     for (uint32_t i = 0; i < drhd_count; ++i) {
         dmar_table[i] = nullptr;
@@ -155,7 +156,7 @@ int dmar::Init(acpi::DMAR_head *head)
     if (scope_total > 0) {
         special_locations = new special_location[scope_total];
         if (special_locations == nullptr) {
-            return OS_OUT_OF_MEMORY;
+            return -ENOMEM;
         }
     }
 
@@ -165,7 +166,7 @@ int dmar::Init(acpi::DMAR_head *head)
     while (cur + sizeof(acpi::sub_table_head) <= end) {
         const acpi::sub_table_head* sub = reinterpret_cast<const acpi::sub_table_head*>(cur);
         if (sub->length < sizeof(acpi::sub_table_head) || cur + sub->length > end) {
-            return OS_BAD_FUNCTION;
+            return -EINVAL;
         }
         if (sub->table_type == acpi::sub_table_type::DRHD) {
             acpi::DRHD_table* drhd = reinterpret_cast<acpi::DRHD_table*>(const_cast<uint8_t*>(cur));
@@ -199,9 +200,9 @@ int dmar::Init(acpi::DMAR_head *head)
     }
 
     dmars_count = dmar_idx;
-    return OS_SUCCESS;
+    return 0;
     }else{
-        return OS_SUCCESS;
+        return 0;
     }
 }
 dmar::driver::driver(acpi::DRHD_table *drhd, uint32_t drhd_idx)
@@ -231,21 +232,15 @@ dmar::driver::driver(acpi::DRHD_table *drhd, uint32_t drhd_idx)
 
     command_disable_traslation();
 }
-KURD_t dmar::driver::regist_interrupt_simp(regist_remmap_struct arg, uint16_t &idx)
+int dmar::driver::regist_interrupt_simp(regist_remmap_struct arg, uint16_t &idx)
 {
-    KURD_t fail=default_err;
-    KURD_t success=default_success;
-    using namespace COREHARDWARES_LOCATIONS::DMAR_DRIVERS_EVENTS::ALLOC_ENTRY_RESULTS;
-    fail.event_code=COREHARDWARES_LOCATIONS::DMAR_DRIVERS_EVENTS::ALLOC_ENTRY;
-    success.event_code=COREHARDWARES_LOCATIONS::DMAR_DRIVERS_EVENTS::ALLOC_ENTRY;
     uint32_t entry_max=interrupt_remapp_table_default_size/sizeof(translation_structs::irte);
     uint32_t i=0;
     for(;i<entry_max;i++){
         if(interrupt_remmaptable[i].present==0)break;
     }
     if(i==entry_max){
-        fail.reason=FAIL_REASONS::FAIL_NO_AVALIABLE_ENTRY;
-        return fail;
+        return -ENOSPC;
     }
     translation_structs::irte& entry=interrupt_remmaptable[i];
     entry.IRTE_mode=0;
@@ -267,24 +262,12 @@ KURD_t dmar::driver::regist_interrupt_simp(regist_remmap_struct arg, uint16_t &i
     // 仅强制该 IRTE 所在缓存行写回，避免全局 wbinvd 的高代价
     asm volatile("clflush (%0)" :: "r"(&entry) : "memory");
     asm volatile("sfence" ::: "memory");
-    return success;
+    return 0;
 }
-KURD_t dmar::regist_interrupt_simp(regist_remmap_struct arg, uint16_t &idx, uint32_t &dmar_id)
+int dmar::regist_interrupt_simp(regist_remmap_struct arg, uint16_t &idx, uint32_t &dmar_id)
 {
-    KURD_t fail = KURD_t(
-        result_code::FAIL,
-        0,
-        module_code::DEVICES_CORE,
-        COREHARDWARES_LOCATIONS::LOCATION_CODE_DMAR,
-        COREHARDWARES_LOCATIONS::DMAR_DRIVERS_EVENTS::ALLOC_ENTRY,
-        level_code::ERROR,
-        err_domain::ARCH
-    );
-    using namespace COREHARDWARES_LOCATIONS::DMAR_DRIVERS_EVENTS::ALLOC_ENTRY_RESULTS;
-
     if (dmar_table == nullptr || dmars_count == 0) {
-        fail.reason = FAIL_REASONS::FAIL_NO_AVALIABLE_ENTRY;
-        return fail;
+        return -ENODEV;
     }
 
     uint32_t selected_id = ~0u;
@@ -303,14 +286,13 @@ KURD_t dmar::regist_interrupt_simp(regist_remmap_struct arg, uint16_t &idx, uint
         selected_id = main_dmar_id;
     }
     if (selected_id >= dmars_count || dmar_table[selected_id] == nullptr) {
-        fail.reason = FAIL_REASONS::FAIL_NO_AVALIABLE_ENTRY;
-        return fail;
+        return -ENODEV;
     }
 
     dmar_id = selected_id;
     return dmar_table[selected_id]->regist_interrupt_simp(arg, idx);
 }
-KURD_t dmar::driver::err_handle()
+int dmar::driver::err_handle()
 {
     pr_err("DMAR: error detect\n");
     head_regs::fault_status_union status={
@@ -318,7 +300,7 @@ KURD_t dmar::driver::err_handle()
     };
     if(status.fields.PPF){
         if(fault_record_regs_count==0||fault_regs_bases==nullptr){
-            return KURD_t();
+            return 0;
         }
         uint32_t fail_tail_index=status.fields.FRI%fault_record_regs_count;
         uint32_t cur_idx=fail_tail_index;
@@ -348,7 +330,7 @@ KURD_t dmar::driver::err_handle()
             cur_idx=(cur_idx==0)?(fault_record_regs_count-1):(cur_idx-1);
         }
     }
-    return KURD_t();
+    return 0;
 }
 void dmar::driver::set_command_enable_iremap()
 {

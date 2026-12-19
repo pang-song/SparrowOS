@@ -106,13 +106,9 @@ void create_first_kthread(){
         g_wake_send_tsc[pid] = rdtsc();   // 发动戳：紧贴 fly_ipi_send 之前
         uint64_t rc = fly_ipi_send(&ipi);
         if (rc != 1) {
-            KURD_t fatal = KURD_t(result_code::FATAL, 0,
-                module_code::INTERRUPT, 0, 0,
-                level_code::FATAL, err_domain::CORE_MODULE);
-            fatal.reason = static_cast<uint16_t>(rc);
             panic_v2(nullptr,
-                     "create_first_kthread: AP start failed kurd=0x%llx",
-                     (unsigned long long)kurd_get_raw(fatal));
+                     "create_first_kthread: AP start failed rc=%llu",
+                     (unsigned long long)rc);
         }
     }
     
@@ -178,7 +174,6 @@ extern "C" void ap_init_patch_idt_pe();
 extern "C" void kernel_start() 
 {   
     int  Status=0;
-    KURD_t bsp_init_kurd=KURD_t();
     gAcpiVaddrSapceMgr.Init(g_xsdt_base);
     if(fred_support_catch_bit){
         fred_enable((gs_complex_t*)rdmsr(msr::syscall::IA32_GS_BASE));
@@ -371,9 +366,10 @@ extern "C" void kernel_start()
     //   为了让日志顺序落在「内核基础设施已就绪」这一段。
     fpu::boot_probe_bsp();
 
-    bsp_init_kurd = ap_init_one_by_one();
-    if (error_kurd(bsp_init_kurd)) {
-        init_printk("x86_smp_processors_container::AP_Init_one_by_one Failed maybe code bug");
+    int ap_rc = ap_init_one_by_one();
+    if (ap_rc < 0) {
+        init_printk("x86_smp_processors_container::AP_Init_one_by_one Failed maybe code bug rc=%d",
+                    ap_rc);
     }
 
     // ── panic.mvp=2：AP 已全部落地（此刻 AP 全在 ap_final_work 的 sti;hlt 里），

@@ -3,32 +3,10 @@
 #include "firmware/ACPI_APIC.h"
 #include "memory/AddresSpace.h"
 #include "DMAR.h"
-namespace COREHARDWARES_LOCATIONS{
-    constexpr uint8_t LOCATION_CODE_IO_APIC=0x03;
-    namespace IO_APIC_DRIVERS_EVENTS {
-        constexpr uint8_t INIT=0;
-        constexpr uint8_t RTE_REGIST=1;
-        namespace RTE_REGIST_RESULTS{
-            namespace FAIL_RESULTS{ 
-                constexpr uint16_t FAIL_BAD_PARAM=0x01;
-            }
-        }
-        constexpr uint8_t RTE_UNREGIST=2;
-        namespace RTE_UNREGIST_RESULTS{
-            namespace FAIL_RESULTS{ 
-                constexpr uint16_t FAIL_BAD_PARAM=0x01;
-            }
-        }
-    }
-};
 class ioapic_driver {
     uint8_t ioapic_id;
     uint8_t max_rte_num;
     vm_interval ioapic_regs_interval;
-    KURD_t default_kurd=KURD_t(0,0,module_code::DEVICES_CORE,COREHARDWARES_LOCATIONS::LOCATION_CODE_IO_APIC,0,0,err_domain::ARCH);
-    KURD_t default_fail=set_result_fail_and_error_level(default_kurd);
-    KURD_t default_fatal=set_fatal_result_level(default_kurd);
-    KURD_t default_success=KURD_t(result_code::SUCCESS,0,module_code::DEVICES_CORE,COREHARDWARES_LOCATIONS::LOCATION_CODE_IO_APIC,0,level_code::INFO,err_domain::ARCH);
     struct regs_head{
         uint32_t select_reg;
         uint32_t reserved[3];
@@ -84,8 +62,18 @@ public:
         uint8_t trigger_mode:1;
         uint8_t polarity:1;
     };
-    KURD_t irq_regist(uint8_t rte,compact_flag flag);
-    KURD_t irq_unregist(uint8_t rte);
+    /*
+     * 语义：向指定 RTE 写入固定投递模式配置并解掩码。
+     * 返回：0 成功；-EINVAL rte >= max_rte_num（不写硬件）。
+     * 失败副作用：无。
+     */
+    int irq_regist(uint8_t rte,compact_flag flag);
+    /*
+     * 语义：解除指定 RTE 映射并屏蔽该引脚（写 0x10000）。
+     * 返回：0 成功；-EINVAL rte >= max_rte_num（不写硬件）。
+     * 失败副作用：无。
+     */
+    int irq_unregist(uint8_t rte);
 };
 extern uint32_t legacy_rotate_interrupt_alloc_id;
 extern ioapic_driver *main_router;

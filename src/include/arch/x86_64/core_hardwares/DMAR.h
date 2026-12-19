@@ -11,26 +11,6 @@ struct pcie_location{
     uint8_t device_num:5;
     uint8_t func_num:3;
 };
-namespace COREHARDWARES_LOCATIONS{
-    constexpr uint8_t LOCATION_CODE_DMAR=0x02;
-    namespace DMAR_DRIVERS_EVENTS {
-        constexpr uint8_t INIT=0;
-        namespace INIT_RESULTS {
-            namespace FATAL_REASONS{
-                constexpr uint16_t CAP_DIDNT_MET_LOWEST_DEMAND=0x01;
-                constexpr uint16_t TIME_OUT_COMMAND_SET=0x02;
-                constexpr uint16_t VECTOR_REGIST_FAIL=0x03;
-            }
-        }
-        constexpr uint8_t ALLOC_ENTRY=0x01;
-        namespace ALLOC_ENTRY_RESULTS { 
-            namespace FAIL_REASONS{
-                constexpr uint16_t FAIL_NO_AVALIABLE_ENTRY=0x01;
-            }
-        }
-    }
-};
-
 namespace dmar{
     static constexpr uint32_t interrupt_remapp_table_default_size=1<<20;
     constexpr uint32_t interrupt_remapp_table_default_S=0xF;
@@ -208,15 +188,6 @@ namespace dmar{
     
     vm_interval regs_interval;
     vm_interval interrupt_remmaptable_interval;
-    KURD_t default_kurd=KURD_t(0,0,module_code::DEVICES_CORE,COREHARDWARES_LOCATIONS::LOCATION_CODE_DMAR,0,0,err_domain::ARCH);
-    KURD_t default_success=[]()->KURD_t{
-        KURD_t default_kurd;
-        default_kurd.level=level_code::INFO;
-        default_kurd.result=result_code::SUCCESS;
-        return default_kurd;
-    }();
-    KURD_t default_err=set_result_fail_and_error_level(default_kurd);
-    KURD_t default_fatal=set_fatal_result_level(default_kurd);
     uint16_t fault_record_regs_count=0;
     uint8_t fault_vec=0xFF;
 
@@ -359,13 +330,31 @@ namespace dmar{
     void command_enable_traslation();
     void command_enable_root_table();
     public:
-    KURD_t device_regist(pcie_location location);//根据一个BDF进行相关上下文表的注册，现在统一初始化为PT,FDP简化设计
+    /*
+     * 语义：根据 BDF 在上下文表中登记设备（PT/FDP 简化模型）。
+     * 返回：
+     *   0        成功
+     *   -EINVAL  location.segment_num 与所属 DRHD 的 PCIe segment 不匹配
+     *   -ENOMEM  根/上下文表页分配失败
+     * 失败副作用：无（失败时不提交 present 项）。
+     */
+    int device_regist(pcie_location location);
     driver(acpi::DRHD_table* drhd, uint32_t drhd_idx);//构造会强制开启对应的重映射硬件的下游设备的中断重映射，dma重映射,以及msi的错误报告中断
     // 提供公共访问方法以获取中断重映射表
     translation_structs::irte* get_interrupt_remmaptable() const { return interrupt_remmaptable; }
-    KURD_t regist_interrupt_simp(regist_remmap_struct arg,uint16_t&idx);//支持持投递到一个CPU
-    KURD_t disable_remappentry(uint16_t idx);
-    KURD_t err_handle();//
+    /*
+     * 语义：在本控制器 IRTE 表中分配一项并写入中断重映射配置。
+     * 返回：0 成功，idx 写入分配到的表项下标；
+     *       -ENOSPC 表项已满。
+     * 失败副作用：无（未修改表项）。
+     */
+    int regist_interrupt_simp(regist_remmap_struct arg,uint16_t&idx);//支持持投递到一个CPU
+    int disable_remappentry(uint16_t idx);
+    /*
+     * 语义：处理并清除硬件记录的 DMA 重映射故障（诊断路径）。
+     * 返回：0（尽力清故障并记录日志）。
+     */
+    int err_handle();//
 };
     extern driver** dmar_table;
     extern uint32_t dmars_count;
@@ -378,9 +367,27 @@ namespace dmar{
     extern uint32_t special_locations_count;
     extern uint32_t ioapic_idx;//只会支持一个ioapic,用于给legacy设备，其它完全走msi/msix
     extern uint32_t hpet_idx;
+    /*
+     * 语义：解析 ACPI DMAR 表，构造 driver 表与特殊 scope 位置表。
+     * 返回：
+     *   0          成功（含未启用中断重映射时的直接跳过）
+     *   -EINVAL    head 为空或 DMAR 子表结构非法
+     *   -EOPNOTSUPP 固件未启用 interrupt remapping
+     *   -ENOENT    DMAR 表中没有 DRHD 条目
+     *   -ENOMEM    driver/位置表数组分配失败
+     * 失败副作用：可能已分配 dmar_table/special_locations 数组（启动期一次性路径）。
+     */
     int Init(acpi::DMAR_head*head);
-    KURD_t regist_interrupt_simp(regist_remmap_struct arg,uint16_t&idx,uint32_t&dmar_id);
-    KURD_t disable_remappentry(uint16_t idx,uint32_t dmar_id);
+    /*
+     * 语义：按 location 选择所属 DMAR 控制器并分配中断重映射表项。
+     * 返回：
+     *   0        成功，idx 与 dmar_id 写入出参
+     *   -ENODEV  DMAR 表未初始化，或找不到可用的所属/主 DRHD
+     *   -ENOSPC  目标控制器 IRTE 表已满（见 driver::regist_interrupt_simp）
+     * 失败副作用：无。
+     */
+    int regist_interrupt_simp(regist_remmap_struct arg,uint16_t&idx,uint32_t&dmar_id);
+    int disable_remappentry(uint16_t idx,uint32_t dmar_id);
 };
 
 

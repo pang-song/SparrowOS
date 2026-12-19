@@ -3,25 +3,12 @@
 #include "ktime.h"
 #include "memory/AddresSpace.h"
 #include "util/OS_utils.h"
+#include <cerrno>
 #include "log/printk.h"
 #include "debug/wraith_probe.h"   // WRAITH 取证：取时 regs 自证探针（H1）
 
 HPET_driver* readonly_timer = nullptr;
 
-
-
-/* ── KURD 模板 ───────────────────────────────────────────────────── */
-KURD_t HPET_driver::default_kurd() {
-    return KURD_t(0, 0, module_code::DEVICES_CORE,
-                  COREHARDWARES_LOCATIONS::LOCATION_CODE_HPET,
-                  0, 0, err_domain::CORE_MODULE);
-}
-KURD_t HPET_driver::default_success() {
-    KURD_t k = default_kurd();
-    k.result = result_code::SUCCESS;
-    k.level  = level_code::INFO;
-    return k;
-}
 
 /* ═══════════════════════════════════════════════════════════════════
  * Init — HPET 初始化
@@ -34,31 +21,24 @@ KURD_t HPET_driver::default_success() {
  *
  * 注意：必须在 ENABLE_CNF=0 时写入 MAIN_CNT，否则行为未定义。
  * ═══════════════════════════════════════════════════════════════════ */
-KURD_t HPET_driver::Init(vm_interval* entry) {
-    using namespace COREHARDWARES_LOCATIONS::HPET_DRIVER_EVENTS::INIT_RESULTS::FAIL_REASONS;
-    KURD_t fail = default_kurd();
-    fail.event_code = COREHARDWARES_LOCATIONS::HPET_DRIVER_EVENTS::INIT;
-    fail.result     = result_code::FAIL;
-    fail.level      = level_code::ERROR;
-
+int HPET_driver::Init(vm_interval* entry) {
     if (!entry || !entry->vbase()) {
         pr_err("[HPET] Init: invalid entry\n");
-        fail.reason = INVALID_ACPI_ADDR;
-        return fail;
+        return -EINVAL;
     }
 
-    regs = reinterpret_cast<HPET::reg_layout::head_regs_t*>(entry->vbase());
+    auto* hw_regs = reinterpret_cast<HPET::reg_layout::head_regs_t*>(entry->vbase());
 
     // ── 1. 读取 GCAP_ID ───────────────────────────────────────────────
     HPET::reg_layout::GCAP_ID gcap;
-    gcap.raw = regs->capabilities_id;
+    gcap.raw = hw_regs->capabilities_id;
 
-    hpet_timer_period_fs = gcap.counter_clk_period;
-    if (hpet_timer_period_fs == 0) {
+    if (gcap.counter_clk_period == 0) {
         pr_err("[HPET] counter_clk_period=0, unusable\n");
-        fail.reason = COUNTER_PERIOD_ZERO;
-        return fail;
+        return -EINVAL;
     }
+    regs = hw_regs;
+    hpet_timer_period_fs = gcap.counter_clk_period;
 
 
     pr_info("[HPET] rev=0x%x timers=%u counter=%s vendor=0x%x period=%llu fs\n",
@@ -105,7 +85,7 @@ KURD_t HPET_driver::Init(vm_interval* entry) {
     }
 
     pr_info("[HPET] Init done, main counter running\n");
-    return default_success();
+    return 0;
 }
 
 /* ═══════════════════════════════════════════════════════════════════

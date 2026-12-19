@@ -243,15 +243,15 @@ loc_code_t r8169_device_v1_t::isr_setup()
     token.flags = 0;
     token.func = r8169_v1_tx_isr;
 
-    KURD_t kurd{};
-    const uint8_t vec = out_interrupt_vec_alloc(&token, msix_cpu_id_, &kurd);
-    if (error_kurd(kurd) || vec == INVALID_INTERRUPT_VEC) {
+    const int vec_rc = out_interrupt_vec_alloc(&token, msix_cpu_id_);
+    if (vec_rc < 32) {
         log_line(klog::level::ERROR,
-                 "msix: out_interrupt_vec_alloc failed (proc=%u)",
-                 static_cast<unsigned>(msix_cpu_id_));
+                 "msix: out_interrupt_vec_alloc failed (proc=%u rc=%d)",
+                 static_cast<unsigned>(msix_cpu_id_), vec_rc);
         isr_teardown();
         return SRC_LOC();
     }
+    const uint8_t vec = static_cast<uint8_t>(vec_rc);
     msix_vector_ = vec;
 
     volatile MSIX_entry_t* e0 = entry_at(table_va, 0);
@@ -360,11 +360,11 @@ void r8169_device_v1_t::isr_teardown()
 
     // ⑤ 释放向量（在 Enable 已关之后）。
     if (msix_vector_ != 0xFF) {
-        const KURD_t kurd = out_interrupt_vec_free(msix_vector_, msix_cpu_id_);
-        if (error_kurd(kurd))
+        const int free_rc = out_interrupt_vec_free(msix_vector_, msix_cpu_id_);
+        if (free_rc < 0)
             log_line(klog::level::WARNING,
-                     "msix: vector 0x%02x free reported error",
-                     static_cast<unsigned>(msix_vector_));
+                     "msix: vector 0x%02x free reported error rc=%d",
+                     static_cast<unsigned>(msix_vector_), free_rc);
         msix_vector_ = 0xFF;
     }
 

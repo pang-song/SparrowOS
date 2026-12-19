@@ -180,7 +180,7 @@ static void init_panic_early_support(void)
         if (!e) boot_halt(SRC_LOC());
         vm_interval hpet_iv = *(const vm_interval*)e->data;
         readonly_timer = new (g_hpet_driver_storage) HPET_driver();
-        if (error_kurd(readonly_timer->Init(&hpet_iv)))
+        if (readonly_timer->Init(&hpet_iv) < 0)
             boot_halt(SRC_LOC());
     }
 }
@@ -223,8 +223,9 @@ static void init_output_subsystem(void)
 
     {
         Vec2i font_vec = {.x = 8, .y = 16};   // unifont 半角格（内联 unifont，0~0x7F；2026-09-24 换装）
-        if (error_kurd(textconsole_GoP::Init((const unsigned char*)unifont_plane0,
-                                             font_vec, 0x00ffffffff, 0)))
+        auto tx_rc = textconsole_GoP::Init((const unsigned char*)unifont_plane0,
+                                           font_vec, 0x00ffffffff, 0);
+        if (tx_rc.result != result_code::SUCCESS)
             boot_halt(SRC_LOC());
         textconsole_GoP::Clear();
         serial_init_stage1();

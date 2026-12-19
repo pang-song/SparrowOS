@@ -2,6 +2,7 @@
 #include "arch/x86_64/core_hardwares/DMAR.h"
 #include "memory/AddresSpace.h"
 #include "panic.h"
+#include <cerrno>
 #include "log/printk.h"
 #include "log/init_printk.h"
 #include "init/init_fatal.h"
@@ -99,23 +100,17 @@ void ioapic_driver::set_rte_raw(uint8_t rte, uint64_t value)
     head->select_reg = 0x10 + (rte * 2);
     head->window_reg = low;
 }
-KURD_t ioapic_driver::irq_unregist(uint8_t rte)
+int ioapic_driver::irq_unregist(uint8_t rte)
 {
-    using namespace COREHARDWARES_LOCATIONS::IO_APIC_DRIVERS_EVENTS::RTE_REGIST_RESULTS;
-    KURD_t fail=default_fail;
-    KURD_t success=default_success;
-    fail.event_code=COREHARDWARES_LOCATIONS::IO_APIC_DRIVERS_EVENTS::RTE_UNREGIST;
-    success.event_code=COREHARDWARES_LOCATIONS::IO_APIC_DRIVERS_EVENTS::RTE_UNREGIST;
     if(rte>=max_rte_num)
-    {
-        fail.reason=FAIL_RESULTS::FAIL_BAD_PARAM;
-        return fail;
-    }
+        return -EINVAL;
     set_rte_raw(rte, 0x10000);
-    return success;
+    return 0;
 }
-KURD_t ioapic_driver::irq_regist(uint8_t rte, compact_flag flag)
+int ioapic_driver::irq_regist(uint8_t rte, compact_flag flag)
 {
+    if(rte>=max_rte_num)
+        return -EINVAL;
     RTE_compact_union entry={.value=0};
     entry.filed.delivery_mode=0;
     entry.filed.pin_polarity=flag.polarity;
@@ -126,5 +121,5 @@ KURD_t ioapic_driver::irq_regist(uint8_t rte, compact_flag flag)
     entry.filed.destination=flag.target_apicid;
     entry.filed.reserved=0;
     set_rte_raw(rte, entry.value);
-    return default_success;
+    return 0;
 }
