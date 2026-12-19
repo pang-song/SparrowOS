@@ -300,90 +300,56 @@ static void test_constants()
     check_i64(ETIMEDOUT_V,  110, "ETIMEDOUT_V");
 }
 
-// ── 调用号去 class 位后的 rodata 调用类型表（2026-12-19 ABI 重整）──
-static void test_syscall_class_table()
+// ── 去 class 位后的纯 nr 常量（表为内核私有数据结构，宿主不引用）──
+static void test_syscall_nr_constants()
 {
-    std::printf("SPARROW_SYSCALL_CLASS_TABLE_SIZE = 0x%x (%u B)\n",
-                (unsigned)SPARROW_SYSCALL_CLASS_TABLE_SIZE,
-                (unsigned)SPARROW_SYSCALL_CLASS_TABLE_SIZE);
-    check_u64(SPARROW_SYSCALL_CLASS_TABLE_SIZE, 0x2000u,
-              "SPARROW_SYSCALL_CLASS_TABLE_SIZE == 8 KiB");
+    check_u64(SPARROW_SC_FAST,   0, "SPARROW_SC_FAST");
+    check_u64(SPARROW_SC_SHADOW, 1, "SPARROW_SC_SHADOW");
+    check_u64(SPARROW_SC_BLOCK,  2, "SPARROW_SC_BLOCK");
+    check_u64(SPARROW_SC_RSVD,   3, "SPARROW_SC_RSVD");
 
-    // 每个已定义调用号绑死的 class（与 dispatcher/SHADOW 表逐项核对）。
-    struct {
-        uint64_t    nr;
-        uint64_t    cls;
-        const char* name;
-    } const cases[] = {
-        { LINUX_NR_READ,         SPARROW_SC_SHADOW, "class(READ)" },
-        { LINUX_NR_WRITE,        SPARROW_SC_SHADOW, "class(WRITE)" },
-        { LINUX_NR_CLOSE,        SPARROW_SC_SHADOW, "class(CLOSE)" },
-        { LINUX_NR_FSTAT,        SPARROW_SC_SHADOW, "class(FSTAT)" },
-        { LINUX_NR_LSEEK,        SPARROW_SC_SHADOW, "class(LSEEK)" },
-        { LINUX_NR_MMAP,         SPARROW_SC_SHADOW, "class(MMAP)" },
-        { LINUX_NR_MPROTECT,     SPARROW_SC_SHADOW, "class(MPROTECT)" },
-        { LINUX_NR_MUNMAP,       SPARROW_SC_SHADOW, "class(MUNMAP)" },
-        { LINUX_NR_BRK,          SPARROW_SC_SHADOW, "class(BRK)" },
-        { LINUX_NR_IOCTL,        SPARROW_SC_SHADOW, "class(IOCTL)" },
-        { LINUX_NR_PREAD,        SPARROW_SC_SHADOW, "class(PREAD)" },
-        { LINUX_NR_PWRITE,       SPARROW_SC_SHADOW, "class(PWRITE)" },
-        { LINUX_NR_MSYNC,        SPARROW_SC_SHADOW, "class(MSYNC)" },
-        { LINUX_NR_FSYNC,        SPARROW_SC_SHADOW, "class(FSYNC)" },
-        { LINUX_NR_TRUNCATE,     SPARROW_SC_SHADOW, "class(TRUNCATE)" },
-        { LINUX_NR_FTRUNCATE,    SPARROW_SC_SHADOW, "class(FTRUNCATE)" },
-        { LINUX_NR_GETCWD,       SPARROW_SC_SHADOW, "class(GETCWD)" },
-        { LINUX_NR_CHDIR,        SPARROW_SC_SHADOW, "class(CHDIR)" },
-        { LINUX_NR_RENAME,       SPARROW_SC_SHADOW, "class(RENAME)" },
-        { LINUX_NR_MKDIR,        SPARROW_SC_SHADOW, "class(MKDIR)" },
-        { LINUX_NR_MKNOD,        SPARROW_SC_SHADOW, "class(MKNOD)" },
-        { LINUX_NR_RMDIR,        SPARROW_SC_SHADOW, "class(RMDIR)" },
-        { LINUX_NR_LINK,         SPARROW_SC_SHADOW, "class(LINK)" },
-        { LINUX_NR_UNLINK,       SPARROW_SC_SHADOW, "class(UNLINK)" },
-        { LINUX_NR_SYMLINK,      SPARROW_SC_SHADOW, "class(SYMLINK)" },
-        { LINUX_NR_READLINK,     SPARROW_SC_SHADOW, "class(READLINK)" },
-        { LINUX_NR_STATFS,       SPARROW_SC_SHADOW, "class(STATFS)" },
-        { LINUX_NR_GETDENTS64,   SPARROW_SC_SHADOW, "class(GETDENTS64)" },
-        { LINUX_NR_OPENAT,       SPARROW_SC_SHADOW, "class(OPENAT)" },
-        { LINUX_NR_NEWFSTATAT,   SPARROW_SC_SHADOW, "class(NEWFSTATAT)" },
-        { LINUX_NR_FALLOCATE,    SPARROW_SC_SHADOW, "class(FALLOCATE)" },
-        { LINUX_NR_ARCH_PRCTL,   SPARROW_SC_FAST,   "class(ARCH_PRCTL)" },
-        { LINUX_NR_NANOSLEEP,    SPARROW_SC_BLOCK,  "class(NANOSLEEP)" },
-        { LINUX_NR_EXIT,         SPARROW_SC_BLOCK,  "class(EXIT)" },
-        { LINUX_NR_EXIT_GROUP,   SPARROW_SC_BLOCK,  "class(EXIT_GROUP)" },
-        { SPARROW_NR_FUTEX_WAIT, SPARROW_SC_BLOCK,  "class(FUTEX_WAIT)" },
-        { SPARROW_NR_FUTEX_WAKE, SPARROW_SC_SHADOW, "class(FUTEX_WAKE)" },
-        { SPARROW_NR_THREAD_SPAWN, SPARROW_SC_SHADOW, "class(THREAD_SPAWN)" },
+    struct { uint64_t got; uint64_t want; const char* name; } const cases[] = {
+        { LINUX_NR_READ,         0,    "LINUX_NR_READ" },
+        { LINUX_NR_WRITE,        1,    "LINUX_NR_WRITE" },
+        { LINUX_NR_CLOSE,        3,    "LINUX_NR_CLOSE" },
+        { LINUX_NR_FSTAT,        5,    "LINUX_NR_FSTAT" },
+        { LINUX_NR_LSEEK,        8,    "LINUX_NR_LSEEK" },
+        { LINUX_NR_MMAP,         9,    "LINUX_NR_MMAP" },
+        { LINUX_NR_MPROTECT,     10,   "LINUX_NR_MPROTECT" },
+        { LINUX_NR_MUNMAP,       11,   "LINUX_NR_MUNMAP" },
+        { LINUX_NR_BRK,          12,   "LINUX_NR_BRK" },
+        { LINUX_NR_IOCTL,        16,   "LINUX_NR_IOCTL" },
+        { LINUX_NR_PREAD,        17,   "LINUX_NR_PREAD" },
+        { LINUX_NR_PWRITE,       18,   "LINUX_NR_PWRITE" },
+        { LINUX_NR_MSYNC,        26,   "LINUX_NR_MSYNC" },
+        { LINUX_NR_NANOSLEEP,    35,   "LINUX_NR_NANOSLEEP" },
+        { LINUX_NR_EXIT,         60,   "LINUX_NR_EXIT" },
+        { LINUX_NR_FSYNC,        74,   "LINUX_NR_FSYNC" },
+        { LINUX_NR_TRUNCATE,     76,   "LINUX_NR_TRUNCATE" },
+        { LINUX_NR_FTRUNCATE,    77,   "LINUX_NR_FTRUNCATE" },
+        { LINUX_NR_GETCWD,       79,   "LINUX_NR_GETCWD" },
+        { LINUX_NR_CHDIR,        80,   "LINUX_NR_CHDIR" },
+        { LINUX_NR_RENAME,       82,   "LINUX_NR_RENAME" },
+        { LINUX_NR_MKDIR,        83,   "LINUX_NR_MKDIR" },
+        { LINUX_NR_RMDIR,        84,   "LINUX_NR_RMDIR" },
+        { LINUX_NR_LINK,         86,   "LINUX_NR_LINK" },
+        { LINUX_NR_UNLINK,       87,   "LINUX_NR_UNLINK" },
+        { LINUX_NR_SYMLINK,      88,   "LINUX_NR_SYMLINK" },
+        { LINUX_NR_READLINK,     89,   "LINUX_NR_READLINK" },
+        { LINUX_NR_MKNOD,        133,  "LINUX_NR_MKNOD" },
+        { LINUX_NR_STATFS,       137,  "LINUX_NR_STATFS" },
+        { LINUX_NR_ARCH_PRCTL,   158,  "LINUX_NR_ARCH_PRCTL" },
+        { LINUX_NR_GETDENTS64,   217,  "LINUX_NR_GETDENTS64" },
+        { LINUX_NR_EXIT_GROUP,   231,  "LINUX_NR_EXIT_GROUP" },
+        { LINUX_NR_OPENAT,       257,  "LINUX_NR_OPENAT" },
+        { LINUX_NR_NEWFSTATAT,   262,  "LINUX_NR_NEWFSTATAT" },
+        { LINUX_NR_FALLOCATE,    285,  "LINUX_NR_FALLOCATE" },
+        { SPARROW_NR_FUTEX_WAIT,  0x1002, "SPARROW_NR_FUTEX_WAIT" },
+        { SPARROW_NR_FUTEX_WAKE,  0x1003, "SPARROW_NR_FUTEX_WAKE" },
+        { SPARROW_NR_THREAD_SPAWN, 0x1020, "SPARROW_NR_THREAD_SPAWN" },
     };
-    for (const auto& c : cases) {
-        check_u64(c.nr < SPARROW_SYSCALL_CLASS_TABLE_SIZE, 1, c.name);
-        check_u64(sparrow_syscall_class_of(c.nr), c.cls, c.name);
-        check_u64(SPARROW_SYSCALL_CLASS_TABLE[c.nr], c.cls, c.name);
-    }
-
-    // 未使用槽位必须为保护值 3，不能是默认 0（FAST）；高 6 位保留全 0。
-    for (uint64_t nr = 0; nr < SPARROW_SYSCALL_CLASS_TABLE_SIZE; ++nr) {
-        const uint8_t e = SPARROW_SYSCALL_CLASS_TABLE[nr];
-        if ((e & 0xFCu) != 0) {
-            check(false, "class table bits[7:2] must stay zero");
-            break;
-        }
-    }
-    check_u64(SPARROW_SYSCALL_CLASS_TABLE[2], SPARROW_SC_RSVD, "unused nr 2 == RSVD");
-    check_u64(SPARROW_SYSCALL_CLASS_TABLE[0x1000], SPARROW_SC_RSVD, "unused nr 0x1000 == RSVD");
-    check_u64(SPARROW_SYSCALL_CLASS_TABLE[0x1FFF], SPARROW_SC_RSVD, "unused nr 0x1FFF == RSVD");
-    check_u64(SPARROW_SYSCALL_CLASS_TABLE[SPARROW_NR_FUTEX_WAIT], SPARROW_SC_BLOCK,
-              "FUTEX_WAIT slot == BLOCK");
-
-    // 越界 nr 安全 fail-closed 为 RSVD（32/64 位任意值都不得越界读表）。
-    check_u64(sparrow_syscall_class_table_entry(SPARROW_SYSCALL_CLASS_TABLE_SIZE),
-              SPARROW_SC_RSVD, "entry(0x2000) == RSVD");
-    check_u64(sparrow_syscall_class_of(SPARROW_SYSCALL_CLASS_TABLE_SIZE),
-              SPARROW_SC_RSVD, "class_of(0x2000) == RSVD");
-    check_u64(sparrow_syscall_class_of(0xFFFFFFFFFFFFFFFFull),
-              SPARROW_SC_RSVD, "class_of(UINT64_MAX) == RSVD");
-    // 旧编码（class 左移 62）现在是一个巨大的 nr → 越界 → ENOSYS。
-    check_u64(sparrow_syscall_class_of(0x4000000000000001ull),
-              SPARROW_SC_RSVD, "old enc(SHADOW,1) fails closed to RSVD");
+    for (const auto& c : cases)
+        check_u64(c.got, c.want, c.name);
 }
 
 int main()
@@ -393,7 +359,7 @@ int main()
     test_dirent_layout();
     test_thread_ctx_layout();
     test_constants();
-    test_syscall_class_table();
+    test_syscall_nr_constants();
 
     if (g_fail == 0) {
         std::printf("abi_layout_test: pass=%d fail=0\n", g_pass);

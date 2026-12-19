@@ -73,6 +73,92 @@ namespace {
 constexpr uint64_t PAGE_SIZE_4K   = 0x1000ull;
 constexpr uint64_t PAGE_MASK_4K   = PAGE_SIZE_4K - 1;
 
+/* ════════════════════════════════════════════════════════════════════════
+ * 内核私有 rodata 调用类型表（唯一数据结构，仅本文件 dispatcher/shadow 门消费）
+ *
+ * 契约：Docs/SparrowOS_user_call/syscall_nr_class_table_draft.md
+ *   · 索引 = 调用号 nr（不做偏移/压缩）；表长固定 8 KiB（0x2000 项，0..0x1FFF）；
+ *     越界 nr 一律 -ENOSYS（查询 helper 返回 RSVD，不越界读表）。
+ *   · 表项 uint8_t：bits[1:0] = class（SPARROW_SC_*）；bits[7:2] 保留，当前恒 0。
+ *   · 未使用槽位填 SPARROW_SC_RSVD(3) 保护性哨兵（不能落成默认 0 FAST）。
+ *   · 表不在 abi/usercall_abi.h 暴露；用户侧只使用纯 nr 常量，不查表。
+ * ════════════════════════════════════════════════════════════════════════ */
+inline constexpr uint32_t SPARROW_SYSCALL_CLASS_TABLE_SIZE = 0x2000;  /* 8 KiB */
+
+/* GCC 的 C++ 前端不允许 constexpr lambda 直接返回局部数组，用只含数组的
+ * 平凡结构包一层；内存布局仍是 rodata 里 0x2000 字节数组。 */
+struct sparrow_syscall_class_table_t {
+    uint8_t entry[SPARROW_SYSCALL_CLASS_TABLE_SIZE];
+    constexpr uint8_t operator[](uint64_t nr) const { return entry[nr]; }
+};
+
+inline constexpr sparrow_syscall_class_table_t SPARROW_SYSCALL_CLASS_TABLE = [] {
+    sparrow_syscall_class_table_t t{};
+    for (uint32_t i = 0; i < SPARROW_SYSCALL_CLASS_TABLE_SIZE; ++i)
+        t.entry[i] = static_cast<uint8_t>(SPARROW_SC_RSVD);   /* 未使用槽位保护性哨兵 */
+
+    /* Linux x86_64 兼容区 [0, 0x1000] */
+    t.entry[LINUX_NR_READ]         = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_WRITE]        = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_CLOSE]        = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_FSTAT]        = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_LSEEK]        = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_MMAP]         = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_MPROTECT]     = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_MUNMAP]       = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_BRK]          = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_IOCTL]        = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_PREAD]        = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_PWRITE]       = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_MSYNC]        = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_FSYNC]        = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_TRUNCATE]     = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_FTRUNCATE]    = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_GETCWD]       = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_CHDIR]        = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_RENAME]       = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_MKDIR]        = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_MKNOD]        = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_RMDIR]        = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_LINK]         = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_UNLINK]       = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_SYMLINK]      = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_READLINK]     = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_STATFS]       = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_GETDENTS64]   = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_OPENAT]       = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_NEWFSTATAT]   = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_FALLOCATE]    = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_ARCH_PRCTL]   = static_cast<uint8_t>(SPARROW_SC_FAST);
+    t.entry[LINUX_NR_NANOSLEEP]    = static_cast<uint8_t>(SPARROW_SC_BLOCK);
+    t.entry[LINUX_NR_EXIT]         = static_cast<uint8_t>(SPARROW_SC_BLOCK);
+    t.entry[LINUX_NR_EXIT_GROUP]   = static_cast<uint8_t>(SPARROW_SC_BLOCK);
+
+    /* SparrowOS 私有区 (0x1000, 0x1FFF] */
+    t.entry[SPARROW_NR_FUTEX_WAIT]   = static_cast<uint8_t>(SPARROW_SC_BLOCK);
+    t.entry[SPARROW_NR_FUTEX_WAKE]   = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[SPARROW_NR_THREAD_SPAWN] = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    return t;
+}();
+
+/* 仅本文件消费：越界 nr 安全 fail-closed 为 RSVD，不做越界读表。 */
+inline constexpr uint64_t syscall_class_of(uint64_t nr)
+{
+    if (nr >= SPARROW_SYSCALL_CLASS_TABLE_SIZE) return SPARROW_SC_RSVD;
+    return static_cast<uint64_t>(SPARROW_SYSCALL_CLASS_TABLE[nr] & 0x3u);
+}
+
+/* 保留位 [7:2] 当前必须全 0（编译期强制）。 */
+constexpr bool sparrow_syscall_class_table_reserved_zero()
+{
+    for (uint32_t i = 0; i < SPARROW_SYSCALL_CLASS_TABLE_SIZE; ++i) {
+        if ((SPARROW_SYSCALL_CLASS_TABLE[i] & 0xFCu) != 0) return false;
+    }
+    return true;
+}
+static_assert(sparrow_syscall_class_table_reserved_zero(),
+              "syscall class table bits[7:2] must stay zero");
+
 /* PROT_* → pgaccess：用户页（is_kernel=0）、非 global、WB。
  * 注意 pgaccess 是位域结构体，逐字段赋值，不做 memset（宪法 §3.4）。 */
 pgaccess prot_to_pgaccess(uint64_t prot)
@@ -3055,7 +3141,7 @@ extern "C" bool user_syscall_shadow_try(x64_standard_context_v2* frame)
     if (frame == nullptr) return false;
 
     const uint64_t nr = frame->rax;
-    if (sparrow_syscall_class_of(nr) != SPARROW_SC_SHADOW) return false;
+    if (syscall_class_of(nr) != SPARROW_SC_SHADOW) return false;
     /* 门：只放 SHADOW_TABLE 里的 nr 进来（与 shadow_main 的分派同源，§8 R1）。
      * 其余 class 1（brk / thread_spawn）仍走旧直通。 */
     if (!shadow_nr_handled(nr)) return false;
@@ -3209,7 +3295,7 @@ int64_t do_arch_prctl(task* t, x64_standard_context_v2* frame)
 extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
 {
     const uint64_t nr  = frame->rax;
-    const uint64_t cls = sparrow_syscall_class_of(nr);
+    const uint64_t cls = syscall_class_of(nr);
 
     /* 入口统一查表：越界 / 未使用槽位（RSVD）一律 fail-closed 到 -ENOSYS。 */
     if (cls == SPARROW_SC_RSVD) {

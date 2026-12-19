@@ -15,7 +15,7 @@
 
 **调用号寄存器 `rax[63:0]` 全部是调用号（nr），不再在寄存器里编码 class。**
 调用类型（`FAST` / `SHADOW` / `BLOCK` / `RSVD`）仍然存在，但变成「每个 nr 绑死一个属性」，
-由内核 `.rodata` 里一张按 nr 直接索引的 `uint8_t` 表查得：
+由内核 **`src/user/syscall.cpp` 内私有**的 `.rodata` 表（唯一数据结构）按 nr 直接索引查得：
 
 - 表索引 = 调用号 `nr`（不是压缩序号）；
 - 表项 = `uint8_t`，1 字节：
@@ -81,7 +81,7 @@
 |---|---|
 | `SPARROW_SYSCALL_CLASS_SHIFT = 62` | 删除 |
 | `SPARROW_SYSCALL_NR_MASK` | 删除（nr 不再被掩码） |
-| `sparrow_syscall_class(rax)` | 删除；改为按 nr 查表的 `sparrow_syscall_class_of(nr)` |
+| `sparrow_syscall_class(rax)` | 删除；改为 `syscall.cpp` 私有按 nr 查表的 `syscall_class_of(nr)` |
 | `sparrow_syscall_enc(cls, nr)` | 删除；入口值就是 nr，不存在「编码」 |
 | `sparrow_syscall_nr(rax)` | 删除（`rax` 本身就是完整 nr） |
 | `SPARROW_RAX_<NAME>` | **统一删除该套别名**；用户 shim 与内核直接使用 `LINUX_NR_*` / `SPARROW_NR_*` 常量 |
@@ -104,23 +104,36 @@
 
 ## 3. rodata 调用类型表
 
-### 3.1 表结构
+### 3.1 表结构（私有数据结构，仅 `src/user/syscall.cpp`）
 
-```c
-/* 表在 abi/usercall_abi.h 内以 inline constexpr 共享定义（kernel / user 两端同源） */
+```cpp
+/* 定义在 src/user/syscall.cpp 文件内匿名命名空间（私有、唯一数据结构）：
+ * 类型名与对象名固定为 sparrow_syscall_class_table_t / SPARROW_SYSCALL_CLASS_TABLE，
+ * 不放入 abi/usercall_abi.h，不由内核其他模块引用，也不暴露给用户侧。 */
 inline constexpr uint32_t SPARROW_SYSCALL_CLASS_TABLE_SIZE = 0x2000;  /* 8 KiB */
-/* 实际落地用平凡结构包一层（GCC 不允许 constexpr lambda 直接返回局部数组，
- * 与 0918e3b2 同坑）；内存布局仍是 rodata 中 0x2000 字节数组，下标写法不变： */
+
+/* GCC C++ 前端不允许 constexpr lambda 直接返回局部数组（0918e3b2 同坑），
+ * 用只含数组的平凡结构包一层；内存布局仍是 rodata 中 0x2000 字节数组
+ * （kernel.elf 中为 LOCAL OBJECT），下标写法 SPARROW_SYSCALL_CLASS_TABLE[nr] 不变。 */
 struct sparrow_syscall_class_table_t {
     uint8_t entry[SPARROW_SYSCALL_CLASS_TABLE_SIZE];
     constexpr uint8_t operator[](uint64_t nr) const { return entry[nr]; }
 };
-inline constexpr sparrow_syscall_class_table_t SPARROW_SYSCALL_CLASS_TABLE = /* ... */;
 
-/* 每个表项 1 字节：
- *   bits[1:0] = class (SPARROW_SC_*)
- *   bits[7:2] = 保留，当前恒 0
- */
+inline constexpr sparrow_syscall_class_table_t SPARROW_SYSCALL_CLASS_TABLE = [] {
+    sparrow_syscall_class_table_t t{};
+    for (uint32_t i = 0; i < SPARROW_SYSCALL_CLASS_TABLE_SIZE; ++i)
+        t.entry[i] = static_cast<uint8_t>(SPARROW_SC_RSVD);   /* 未使用槽位保护性哨兵 */
+    /* ... 已定义 nr 逐项覆盖为真实 class ... */
+    return t;
+}();
+
+/* 仅本文件消费：越界 nr 安全 fail-closed 为 RSVD，不越界读表。 */
+inline constexpr uint64_t syscall_class_of(uint64_t nr)
+{
+    if (nr >= SPARROW_SYSCALL_CLASS_TABLE_SIZE) return SPARROW_SC_RSVD;
+    return static_cast<uint64_t>(SPARROW_SYSCALL_CLASS_TABLE[nr] & 0x3u);
+}
 ```
 
 规则：
@@ -137,7 +150,7 @@ inline constexpr sparrow_syscall_class_table_t SPARROW_SYSCALL_CLASS_TABLE = /* 
 
 ### 3.2 表长与覆盖范围
 
-- 表长**固定上限 8 KiB**：`SPARROW_SYSCALL_CLASS_TABLE_SIZE = 0x2000`（8192 项），
+- 表长**固定上限 8 KiB**：`syscall.cpp` 内 `SPARROW_SYSCALL_CLASS_TABLE_SIZE = 0x2000`（8192 项），
   索引 `nr ∈ [0, 0x1FFF]`；直接索引，无分支 / 无二分查找。
 - 分区（与宪法 §9 的 `<= 0x1000` / `> 0x1000` 一致）：
   - `[0, 0x1000]`（即 `[0, 4k]`）：Linux x86_64 兼容区，仅实际使用的 nr 填真实 class，
@@ -148,33 +161,12 @@ inline constexpr sparrow_syscall_class_table_t SPARROW_SYSCALL_CLASS_TABLE = /* 
 - 任何新调用 nr 都必须落在 `[0, 0x1FFF]` 内；越界 nr 一律 `-ENOSYS`。
   **不采用稀疏大号**，不因新增 nr 动态扩表；定义 nr 常量时用 `static_assert(nr < 表长)` 兜底。
 
-### 3.3 建议的表构造方式（避免默认 0 陷阱）
+### 3.3 构造纪律（避免默认 0 陷阱）
 
-不要用「只写有效项、其余默认 0」的 C 数组初始化；那会让空洞变成 `FAST`。建议用编译期
-填充 helper 把整张表先填成 `SPARROW_SC_RSVD`，再逐项覆盖有效 nr：
-
-```cpp
-constexpr uint8_t kRsvd = SPARROW_SC_RSVD;
-
-inline constexpr uint8_t SPARROW_SYSCALL_CLASS_TABLE[SPARROW_SYSCALL_CLASS_TABLE_SIZE] = [] {
-    uint8_t t[SPARROW_SYSCALL_CLASS_TABLE_SIZE];
-    for (auto& e : t) e = kRsvd;      // 未使用 nr 的保护性哨兵
-    t[LINUX_NR_WRITE]       = SPARROW_SC_SHADOW;
-    t[LINUX_NR_MMAP]        = SPARROW_SC_SHADOW;
-    /* ... */
-    t[LINUX_NR_NANOSLEEP]   = SPARROW_SC_BLOCK;
-    t[LINUX_NR_EXIT]        = SPARROW_SC_BLOCK;
-    t[LINUX_NR_EXIT_GROUP]  = SPARROW_SC_BLOCK;
-    t[LINUX_NR_ARCH_PRCTL]  = SPARROW_SC_FAST;
-    t[SPARROW_NR_FUTEX_WAIT] = SPARROW_SC_BLOCK;
-    t[SPARROW_NR_FUTEX_WAKE] = SPARROW_SC_SHADOW;
-    t[SPARROW_NR_THREAD_SPAWN] = SPARROW_SC_SHADOW;
-    return t;
-}();
-```
-
-（上面是形态示意，不是本稿要求一次写死的实现；逐项值应与现有 dispatcher 中各 `case`
-的 expected class 一一核对。）
+不要用「只写有效项、其余默认 0」的数组初始化；那会让空洞变成 `FAST`。
+实际实现按 §3.1 的 lambda 先把整张表填成 `SPARROW_SC_RSVD`，再逐项覆盖有效 nr；
+表定义与 `syscall_class_of(nr)` 都在 `src/user/syscall.cpp` 匿名命名空间内，
+`static_assert` 同文件强制所有表项高 6 位为 0。
 
 ---
 
@@ -188,7 +180,7 @@ inline constexpr uint8_t SPARROW_SYSCALL_CLASS_TABLE[SPARROW_SYSCALL_CLASS_TABLE
   `nr = frame->rax` 即完整 nr。
 - 入口统一查表：
   - `nr >= 表长` → `-ENOSYS`（可限流告警，沿用旧未知 nr 日志口径）；
-  - `entry = table[nr]`，`cls = entry & 0x3`；
+  - `cls = syscall_class_of(nr)`（私有 helper 查表取低 2 位；越界直接 RSVD）；
   - `cls == SPARROW_SC_RSVD` → `-ENOSYS`。
 - 删除所有 `case` 里的 `if (cls != SPARROW_SC_...) -> -EINVAL` 重复校验：
   nr → class 已由表绑死，调用方无法再传错 class。
@@ -218,11 +210,17 @@ inline constexpr uint8_t SPARROW_SYSCALL_CLASS_TABLE[SPARROW_SYSCALL_CLASS_TABLE
 - `tests/host/abi_layout_test.cpp`：删除 `CLAS_SHIFT` / `NR_MASK` / `enc()` 断言，
   新增表项与 nr 的绑定断言、未使用槽位 == 3、边界越界行为。
 
-### 4.4 表本身的存放与共享
+### 4.4 表的存放与消费边界（设计方 2026-12-20 修正）
 
-表定义在 `src/include/abi/usercall_abi.h`（与 `LINUX_NR_*` / `SPARROW_NR_*` 同源），
-以 `inline constexpr` 数组共享；内核只读引用，链接落 `.rodata`。用户侧包含同一头文件
-只做编译期断言（表项绑定、高 6 位为 0 等），**不需要**运行时查表。
+- **唯一落点**：`sparrow_syscall_class_table_t` 与 `SPARROW_SYSCALL_CLASS_TABLE` 定义
+  在 `src/user/syscall.cpp` 文件内匿名命名空间，是**内核私有数据结构**；表在
+  `kernel.elf` 中为 `.rodata` 的 LOCAL OBJECT（8192 B）。
+- **唯一消费者**：仅 `src/user/syscall.cpp` 自己的入口门 / dispatcher 经文件内
+  `syscall_class_of(nr)` 消费该表。
+- **`abi/usercall_abi.h` 不暴露表**：头文件只保留 `SPARROW_SC_*` 与
+  `LINUX_NR_*` / `SPARROW_NR_*` 常量；不定义表类型、表对象或查询 helper。
+- **用户侧不查表**：用户 shim 只用纯 nr 常量；宿主 `abi_layout_test.cpp` 只复核
+  公共常量取值，不再引用私有表。
 
 ---
 
@@ -269,13 +267,15 @@ inline constexpr uint8_t SPARROW_SYSCALL_CLASS_TABLE[SPARROW_SYSCALL_CLASS_TABLE
 2. **表长/上限策略（已定）**：表长上限 **8 KiB（`0x2000` 项，索引 `0..0x1FFF`）**；
    `[0, 4k]`（`0..0x1000`）为 Linux 兼容区，`(4k, 8k)`（`0x1001..0x1FFF`）为
    SparrowOS 私有区；不采用稀疏大号，越界 nr 一律 `-ENOSYS`。
-3. **表的定义方式（已定）**：采用前者 —— `usercall_abi.h` 内 `inline constexpr` 共享表
-   （两端同源）；用户侧只做编译期断言，不运行时查表。
+3. **表的定义方式（已定，2026-12-20 设计方修正）**：表**不放** `usercall_abi.h`，
+   专放 `src/user/syscall.cpp` 内匿名命名空间作为私有数据结构（`sparrow_syscall_class_table_t`
+   `SPARROW_SYSCALL_CLASS_TABLE` 为唯一数据结构）；只有 `syscall.cpp` 可消费该表，
+   头文件只留公共常量，用户侧不查表。
 4. **`SPARROW_RAX_*` 别名去留（已定）**：采用后者 —— 统一改名，删除 `SPARROW_RAX_*`，
    用户 shim 直接用 `SPARROW_NR_*` / `LINUX_NR_*` 常量。
-5. **`[7:2]` 保留位的读侧纪律（已定）**：保留位当前全 0；本版用编译期 `static_assert`
-   强制所有表项高 6 位为 0，内核读侧只取 `[1:0]`。将来启用 `[7:2]` 时另立规则并走
-   ABI 版本处理。
+5. **`[7:2]` 保留位的读侧纪律（已定）**：保留位当前全 0；本版在 `syscall.cpp` 内用
+   编译期 `static_assert` 强制所有表项高 6 位为 0，读侧只取 `[1:0]`。将来启用
+   `[7:2]` 时另立规则并走 ABI 版本处理。
 6. **未使用 nr 的行为确认（已定）**：改掉旧口径、采用新口径 —— 表内空洞（填 3）、
    `cls == 3`、越界 nr 一律 `-ENOSYS`；新模型下不存在「调用方传错 class -> `-EINVAL`」。
 7. **观测账本（遗留讨论）**：`task_obs.nr_bitmap_printed_0_127` 全量覆盖 [0, OBS_NR_MAX)，对外只打印 [0,127] 子集；`0x1002/0x1020`
@@ -328,8 +328,8 @@ D1 文档同步 + 归档收口（判定 draft→spec 仍须冷却）
 | WBS | 泳道 | 内容 / 文件 | 完成判据 |
 |---|---|---|---|
 | **W0** | 文档 | 本草案定稿：纯 64 位 nr、8K 表、`inline constexpr` 共享、删 `SPARROW_RAX_*`、保留位全 0、未使用/越界 `-ENOSYS`、版本维持 0.2.2.5 | 设计方拍板项写入 §6；本 WBS 提交 |
-| **W1** | ABI 契约（阻塞） | `src/include/abi/usercall_abi.h`：删除 `CLASS_SHIFT/NR_MASK/sparrow_syscall_class/enc/nr`；定义 `SPARROW_SYSCALL_CLASS_TABLE_SIZE=0x2000`、`SPARROW_SYSCALL_CLASS_TABLE[]`（先全填 3 再覆盖已定义 nr）、查询 helper；`static_assert` 所有已定义 nr 在表内、表项高 6 位为 0、表长度/绑定不漂移。更新 `tests/host/abi_layout_test.cpp`：删除旧 enc/mask 断言，新增每项绑定、未使用槽位==3、越界/保留位行为断言 | 宿主 `make -C tests/host run_abi_layout` 全绿；表项与现有 dispatcher expected class 一一核对 |
-| **K1** | 内核（与 U1 并行） | `src/user/syscall.cpp`：`user_syscall_dispatch` 以 `frame->rax` 为完整 nr，入口查表（越界/`cls==RSVD` → `-ENOSYS`），删除所有逐 case `cls != ... -> -EINVAL`；`user_syscall_shadow_try` 改为按表 class 判定 SHADOW + 查 `SHADOW_TABLE`；`shadow_main` 直接取 `uf->rax`；同步日志/注释去掉 `rax[63:62]` 描述 | `cmake --build build/kernel --target materials` 通过；无残留 `sparrow_syscall_class/nr/enc` 旧拆包 |
+| **W1** | ABI 契约（阻塞） | `src/include/abi/usercall_abi.h`：删除 `CLASS_SHIFT/NR_MASK/sparrow_syscall_class/enc/nr` 与 `SPARROW_RAX_*`，仅保留 `SPARROW_SC_*` 与纯 nr 常量；内核私有表移至 `src/user/syscall.cpp` 匿名命名空间（唯一数据结构，`sparrow_syscall_class_table_t` / `SPARROW_SYSCALL_CLASS_TABLE`，`static_assert` 表项高 6 位为 0）。`tests/host/abi_layout_test.cpp` 改为复核公共常量取值，不引用私有表 | 宿主 `make -C tests/host run_abi_layout` 全绿；`kernel.elf` 中表为 `.rodata` LOCAL OBJECT 8192 B |
+| **K1** | 内核（与 U1 并行） | `src/user/syscall.cpp`：定义私有表与文件内 helper；`user_syscall_dispatch` 以 `frame->rax` 为完整 nr，入口查表（越界/`cls==RSVD` → `-ENOSYS`），删除所有逐 case `cls != ... -> -EINVAL`；`user_syscall_shadow_try` 改为按表 class 判定 SHADOW + 查 `SHADOW_TABLE`；`shadow_main` 直接取 `uf->rax`；同步日志/注释去掉 `rax[63:62]` 描述 | `cmake --build build/kernel --target materials` 通过；无残留 `sparrow_syscall_class/nr/enc` 旧拆包 |
 | **U1** | 用户态（与 K1 并行） | `userland/0.1/include/user_runtime.h` 的 `UABI_SYS_*` 直接等于 `LINUX_NR_*` / `SPARROW_NR_*`；`runtime/arch_prctl.cpp`、`futex.cpp`、`thread_spawn.cpp`、`syscall_abi.cpp` 与 `include/user_futex.h` 等改用纯 nr 常量并删除 `SPARROW_RAX_*`/旧 class 注释 | `userland/0.1/build.sh` 全量用户程序编译 + `check_elf.sh` 通过；`grep SPARROW_RAX_` 零命中 |
 | **I1** | 合流 | K1 + U1 + W1 同一原子 commit；记录「调用语义不变、入口编码不向后兼容」 | commit 可编译；内核/用户态编码一致 |
 | **T1** | 验证（宿主/静态） | `make -C tests/host run_abi_layout`；相关宿主回归（`run_vfs_host`、`run_tmpfs_host`、`run_bdev_vfs_host`、`run_bdev_host` 等受影响面）；`dev_tools/fpu-vector-check/check.sh` | 全绿；内核产物 `.rodata` 含表且无向量指令违规 |
@@ -338,7 +338,7 @@ D1 文档同步 + 归档收口（判定 draft→spec 仍须冷却）
 | **D1** | 文档/收口 | 同步 `direct_syscall_abi_draft.md` §1/§4、`syscall_shadow_0_1_draft.md`、`nanosleep_*.md`、`uthreads_avx512_m7t_note.md`、`futex_pc_acceptance_draft.md`、`vfs_*.md` 等旧编码/旧 `SPARROW_RAX_*` 引用；记录验收结果与遗留（`[7:2]` 保留位、观测位图扩展） | 文档不再把 `rax[63:62]` 当现行契约；验收记录入 commit/草案；draft 不提前升 spec（等冷却） |
 
 **WBS 状态（2026-12-20）**：W0 / W1 / K1 / U1 / I1 / T1 / T2 / T3 / D1 已全部完成
-（代码与测试见 `67bde09d`，run-ci 携带 `/tests` 见 `fdba0fd2`）。本轮 T3 的
+（代码与测试见 `67bde09d`，run-ci 携带 `/tests` 见 `fdba0fd2`；2026-12-20 按设计方要求把调用类型表收敛为 `syscall.cpp` 私有唯一数据结构，公共头不再暴露表）。本轮 T3 的
 `ubdev_rw_smoke` / `bdev_nosync_observe` / `bdev_eof_kill` 依赖第二块隔离测试盘
 （`bdev.test.device=/dev/nvme1n1`），当前 run-ci 单盘环境未具备该测试盘，未在本轮执行；
 0.2.2.5 的 syscall 面由已通过的 `ubdev_vfs_smoke`（mknod/ioctl/msync/MAP_NORESERVE）
@@ -370,12 +370,13 @@ scripts/run/run-ci.sh --accel tcg --cmd 'meminfo'
 
 **T1 宿主与静态门禁**
 
-- `abi_layout_test`: pass=290 fail=0（`##ABI_LAYOUT_PASS##`），覆盖每个已定义 nr 的表绑定、
-  未使用槽位==3、高 6 位全 0、越界/旧编码 fail-closed 到 RSVD。
+- `abi_layout_test`: pass=209 fail=0（`##ABI_LAYOUT_PASS##`），复核公共 class/nr 常量；
+  私有调用类型表只在 `src/user/syscall.cpp` 内由同文件 `static_assert` 约束。
 - `vfs_host_test` 342/0、`tmpfs_host_test` 3129/0、`bdev_host_test` 401/0、
   `bdev_vfs_host_test` 147/0。
 - `cmake --build build/kernel --target materials` 通过；`SPARROW_SYSCALL_CLASS_TABLE`
-  在 `.rodata` 中为 8192 B OBJECT；`dev_tools/fpu-vector-check/check.sh` 0 命中。
+  在 `syscall.cpp` 匿名命名空间内为 `.rodata` LOCAL OBJECT（8192 B，`kernel.elf` 符号名带
+  `(anonymous namespace)`）；`dev_tools/fpu-vector-check/check.sh` 0 命中。
 - `userland/0.1/build.sh` 全量用户程序编译 + `check_elf.sh` 通过。
 
 **T2 run-ci TCG 0.2.2 kshell 验收（PASS）**
@@ -406,3 +407,7 @@ scripts/run/run-ci.sh --accel tcg --cmd 'meminfo'
 - 末行 `RESULT=PASS ACCEL=tcg`，串口无 `PANIC` / `USER-FAULT`。
 - 未执行项：`ubdev_rw_smoke` / `bdev_nosync_observe` / `bdev_eof_kill`（需第二块隔离
   测试盘，见上方 WBS 状态说明）。
+
+**私有表收口后复跑（2026-12-20）**：`run-ci --accel tcg` 复跑 `/tests/ummap_file`
+（wait 12，`UMMAP_ALL_OK`）与 `/tests/ubdev_vfs_smoke`（wait 13，
+`UBDEV_VFS_SMOKE_OK`）均 PASS，串口无 PANIC/USER-FAULT；`abi_layout_test` 209/0。

@@ -46,14 +46,15 @@
 ```
 
 2026-12-19 起 `rax[63:0]` 整体是调用号，不再把 class 塞进高位；调用类型仍保留，
-但变成「每个 nr 绑死一个 class」，由 `abi/usercall_abi.h` 内 `inline constexpr`
-共享的 8 KiB rodata 表按 nr 直接索引：
+但变成「每个 nr 绑死一个 class」，由 `src/user/syscall.cpp` **私有**的 8 KiB
+rodata 表（唯一数据结构，仅该文件 dispatcher/影子门消费）按 nr 直接索引：
 
 - 表项 `uint8_t`：`bits[1:0]` = class；`bits[7:2]` 保留当前恒 0；
 - 未使用槽位填 `3`（`SPARROW_SC_RSVD`）保护，越界 / 保留一律 `-ENOSYS`；
 - 旧编码（高位带 class）不再解析，旧值是巨大 nr → 越界 → `-ENOSYS`；
-- 函数 `sparrow_syscall_class_of(nr)` 只读查询；`SPARROW_RAX_*` 别名与
-  `CLASS_SHIFT/NR_MASK/enc` 已删除，用户 shim 直接用 `LINUX_NR_*` / `SPARROW_NR_*`。
+- 查表由 `syscall.cpp` 文件内私有 helper 完成；表类型/对象与 helper 不进入
+  `usercall_abi.h`。`SPARROW_RAX_*` 别名与 `CLASS_SHIFT/NR_MASK/enc` 已删除，
+  用户 shim 直接用 `LINUX_NR_*` / `SPARROW_NR_*`。
 - 完整契约见 `Docs/SparrowOS_user_call/syscall_nr_class_table_draft.md`。
 
 ### 1.1 分类取值
@@ -149,8 +150,9 @@ class 是**调用身份的一部分**，不是用户可选的加速开关，也�
 
 - 保留。当前一律 `-ENOSYS`，限流记一条日志；不得复用为其它语义。
 
-> class 的分配是**编译期 ABI 属性**：表在 `abi/usercall_abi.h` 内共享。用户侧只做
-> 编译期断言、不运行时查表；改某个 nr 的 class = ABI break（按宪法 §9 处理）。
+> class 的分配是**编译期 ABI 属性**：表作为私有唯一数据结构定义在
+> `src/user/syscall.cpp`，只有该文件消费；头文件只共享 `SPARROW_SC_*` / nr 常量。
+> 改某个 nr 的 class = ABI break（按宪法 §9 处理）。
 
 ---
 

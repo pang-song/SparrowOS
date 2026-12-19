@@ -297,8 +297,8 @@ inline constexpr uint64_t LINUX_NR_NEWFSTATAT = 262;
 配套：
 
 - （2026-12-19 更新）`SPARROW_RAX_*` 已整体删除，`rax` 直接传纯 `LINUX_NR_*`，
-  调用类型由 `usercall_abi.h` 内 rodata 表绑定；
-- `tests/host/abi_layout_test.cpp` 补 16 条表项绑定断言（`sparrow_syscall_class_of(nr) == SHADOW`）；
+  调用类型由 `syscall.cpp` 私有 rodata 表绑定（2026-12-20 收口为唯一私有数据结构）；
+- `tests/host/abi_layout_test.cpp` 补 16 条纯 nr 常量断言（2026-12-20 起调用类型表为 `syscall.cpp` 私有数据结构，宿主不引用表）；
 - `userland/0.0/include/user_runtime.h` 追加 16 个 `UABI_SYS_*` 别名 + 16 个
   `extern "C"` shim 声明；实现落 `userland/0.0/runtime/runtime.cpp`（一律 `syscall6`）。
 
