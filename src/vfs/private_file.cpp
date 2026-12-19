@@ -211,9 +211,7 @@ const content_host_ops* vfs_private_file_host_ops()
 }
 
 /* ── 创建工厂 ── */
-int vfs_private_file_create(inode_t* src, uint64_t source_off,
-                            uint64_t file_bytes,
-                            uint64_t window_bytes,
+int vfs_private_file_create(inode_t* src, const private_file_window& win,
                             private_file_mode_t mode, content_host_t** out)
 {
     if (out == nullptr) return -EINVAL;
@@ -222,23 +220,26 @@ int vfs_private_file_create(inode_t* src, uint64_t source_off,
     if (mode != PRIVATE_FILE_ELF_TAIL && mode != PRIVATE_FILE_USER_MAP) {
         return -EINVAL;
     }
-    if (window_bytes == 0 || (window_bytes & kPageMask) != 0) return -EINVAL;
-    if ((source_off & kPageMask) != 0) return -EINVAL;
-    if (file_bytes > window_bytes) return -EINVAL;
-    if (source_off > ~0ull - file_bytes) return -EINVAL;
+    if (win.window_bytes == 0 || (win.window_bytes & kPageMask) != 0) {
+        return -EINVAL;
+    }
+    if ((win.source_off & kPageMask) != 0) return -EINVAL;
+    if (win.file_bytes > win.window_bytes) return -EINVAL;
+    if (win.source_off > ~0ull - win.file_bytes) return -EINVAL;
 
     /* i_size 快照（i_lock）；不在持 host.lock 时读取。
      * D7/R-02：USER_MAP 且 file_bytes == 0（空文件 / offset >= i_size 的
      * 越 EOF 映射）允许 source_off 超过当前 i_size，仍已校验对齐/无溢出；
      * 越 EOF 页由 chunk_load_or_found 在缺页时拒绝并走 kill 口径。
      * ELF_TAIL 与 file_bytes>0 保持既有「source_off+file_bytes <= i_size」约束。 */
-    if (!(mode == PRIVATE_FILE_USER_MAP && file_bytes == 0)) {
+    if (!(mode == PRIVATE_FILE_USER_MAP && win.file_bytes == 0)) {
         uint64_t src_size = 0;
         {
             spinlock_interrupt_about_guard g(src->i_lock);
             src_size = src->i_size;
         }
-        if (source_off > src_size || file_bytes > src_size - source_off) {
+        if (win.source_off > src_size ||
+            win.file_bytes > src_size - win.source_off) {
             return -EINVAL;
         }
     }
@@ -251,14 +252,14 @@ int vfs_private_file_create(inode_t* src, uint64_t source_off,
     }
 
     pf->host.refcount    = 1;                 /* 创建引用 */
-    pf->host.window_size = window_bytes;
+    pf->host.window_size = win.window_bytes;
     pf->host.klass       = CONTENT_PRIVATE_FILE;
     pf->host.ops         = vfs_private_file_host_ops();
     pf->tree.klass       = static_cast<uint8_t>(CONTENT_PRIVATE_FILE);
     pf->tree.host        = &pf->host;
     pf->source_inode     = src;
-    pf->source_off       = source_off;
-    pf->file_bytes       = file_bytes;
+    pf->source_off       = win.source_off;
+    pf->file_bytes       = win.file_bytes;
     pf->mode             = mode;
 
     if (!ummu_content_tree_publish(&pf->tree)) {

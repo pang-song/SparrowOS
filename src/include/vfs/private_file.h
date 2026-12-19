@@ -101,10 +101,17 @@ struct private_file_src_hooks {
     }
 };
 
+/* 私有窗口几何：源起始偏移 / 来自源 inode 的字节数 / 窗口总字节数。 */
+struct private_file_window {
+    uint64_t source_off;    /* 源 inode 内起始字节偏移（4K 对齐） */
+    uint64_t file_bytes;    /* 窗口开头来自源 inode 的字节数 */
+    uint64_t window_bytes;  /* 窗口总字节数（>0 且 4K 对齐） */
+};
+
 /* ── 创建工厂（VFS 侧实现：src/vfs/private_file.cpp）──
  * 校验：
- *   · src 非空；window_bytes > 0 且 4K 对齐；source_off 4K 对齐；
- *   · file_bytes <= window_bytes；source_off + file_bytes 无溢出；
+ *   · src 非空；window.window_bytes > 0 且 4K 对齐；window.source_off 4K 对齐；
+ *   · window.file_bytes <= window.window_bytes；source_off + file_bytes 无溢出；
  *   · ELF_TAIL 或 file_bytes > 0 时还要求 source_off + file_bytes <=
  *     src->i_size（i_lock 下快照）；USER_MAP 且 file_bytes == 0（空文件 /
  *     offset >= i_size 的越 EOF 映射）允许 source_off 超过当前 i_size，
@@ -113,26 +120,35 @@ struct private_file_src_hooks {
  *   · ELF loader 既有调用点传 PRIVATE_FILE_ELF_TAIL（行为不变）；
  *   · 用户文件映射传 PRIVATE_FILE_USER_MAP（越文件有效页整页缺页失败）。
  * 返回：0 成功且 *out = &pf->host（refcount=1 创建引用，不分配 chunk/frame、
- *         不读内容）；-EINVAL 参数/i_size 校验失败；-ENOMEM 对象分配或发布失败。
- * 失败副作用：*out 置 nullptr，源 inode 引用与对象全部回滚干净。 */
-int vfs_private_file_create(inode_t* src, uint64_t source_off,
-                            uint64_t file_bytes,
-                            uint64_t window_bytes,
+ *         不读内容）；-EINVAL 参数/i_size 校验失败（out 空时返回不改写任何
+ *         内存；其余 *out 置 nullptr）；-ENOMEM 对象分配或发布/反指链失败。
+ * 失败副作用：*out 置 nullptr，源 inode 引用与对象全部成对回滚、无残留。
+ * 不可重试：需调用方修正入参或等待内存压力缓解后重试，失败不留下任何状态。 */
+int vfs_private_file_create(inode_t* src, const private_file_window& win,
                             private_file_mode_t mode, content_host_t** out);
 
 /* private_file_t 的 content_host_ops 表。 */
 const content_host_ops* vfs_private_file_host_ops();
 
-/* ── S3a：MAP_PRIVATE 只读提前罩（实现：src/vfs/private_file.cpp）──
+/* 提前映射窗口描述（字段与调用方地址空间/区间参数一一对应）。 */
+struct vfs_premap_window {
+    AddressSpace* as;      /* 目标地址空间 */
+    uint64_t      vbase;   /* 映射起始 VA（4K 对齐） */
+    uint64_t      bytes;   /* 映射字节数（4K 对齐） */
+    uint64_t      vend;    /* 区间上界（不含，4K 对齐） */
+};
+
+/* ── S3a：MAP_PRIVATE 只读提前罩（实现：src/vfs/private_file_premap.cpp）──
  * 扫描源 inode 在 [source_off, source_off+file_bytes) 内现成 RESIDENT
  * order=0 且整页有效的 chunk，按 D7/§5.3 协议在 pf 树里建 BORROWED alias
  * 并映射只读 PTE（prot.is_writeable 强制清 0）。非驻留/partial/越 EOF 页
  * 跳过，留给后续 #PF 懒路径；不分配/不读盘、单页失败 best-effort 跳过。
  * 调用方不得持 vm.lock / host.lock；实现内部锁内只快照+pin/记账，锁外调
  * AddressSpace；所有 pin 必消费一次。仅用于只读 MAP_PRIVATE VMA（S3a 写
- * VMA 不调用，保持旧私有复制路径）。 */
-/* 返回：0 成功（含无可映射页/单页 best-effort 跳过）；-EINVAL 参数非法；
- * 其它负 errno 不向外提升（单块失败只跳过，由后续 #PF 兜底）。 */
-int vfs_private_premap_resident(private_file_t* pf, AddressSpace* as,
-                                uint64_t vbase, uint64_t bytes,
-                                uint64_t vend, pgaccess prot);
+ * VMA 不调用，保持旧私有复制路径）。
+ * 返回：0 成功（含无可映射页/单页 best-effort 跳过；成功/跳过后可能已有部分
+ *         映射为副作用，失败不回滚已装 PTE）；-EINVAL 参数非法；
+ *       ummu_host_scan_resident 失败时透传其负 errno（现行实现）；
+ * 不可重试：由命令路径按 best-effort 忽略，后续 #PF 兜底。 */
+int vfs_private_premap_resident(private_file_t* pf,
+                                const vfs_premap_window& win, pgaccess prot);

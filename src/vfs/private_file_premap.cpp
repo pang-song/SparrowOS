@@ -80,10 +80,13 @@ void pf_premap_map_one(private_file_t* pf, AddressSpace* as, chunk* alias,
  * 锁纪律：扫描 helper 锁内只快照+pin；借用协议在 helper 内按
  * i_lock > source.host.lock > private.host.lock；ummu_chunk_map 在锁外调
  * AS；所有 pin 都必须消费一次。调用方不得持 vm.lock / host.lock。 */
-int vfs_private_premap_resident(private_file_t* pf, AddressSpace* as,
-                                   uint64_t vbase, uint64_t bytes,
-                                   uint64_t vend, pgaccess prot)
+int vfs_private_premap_resident(private_file_t* pf,
+                                const vfs_premap_window& win, pgaccess prot)
 {
+    AddressSpace* const as = win.as;
+    const uint64_t vbase = win.vbase;
+    const uint64_t bytes = win.bytes;
+    const uint64_t vend = win.vend;
     if (pf == nullptr || as == nullptr ||
         pf->host.klass != CONTENT_PRIVATE_FILE ||
         pf->source_inode == nullptr || bytes == 0 ||

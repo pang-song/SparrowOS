@@ -140,7 +140,7 @@ static private_file_t* make_pf(inode_t* src, uint64_t so, uint64_t fb,
                                const char* label)
 {
     content_host_t* h = nullptr;
-    const int rc = vfs_private_file_create(src, so, fb, wb, mode, &h);
+    const int rc = vfs_private_file_create(src, {so, fb, wb}, mode, &h);
     check(rc == 0 && h != nullptr, label);
     if (!h) return nullptr;
     return reinterpret_cast<private_file_t*>(h);
@@ -224,16 +224,16 @@ static void test_s2_chain_and_invalidate()
     /* ── A. 创建失败不入链、不漏源引用、不分配帧 ── */
     {
         content_host_t* bad = nullptr;
-        check(vfs_private_file_create(nullptr, 0, 0, 4096,
+        check(vfs_private_file_create(nullptr, {0, 0, 4096},
                                       PRIVATE_FILE_USER_MAP, &bad) < 0,
               "s2A: null src rejected");
-        check(vfs_private_file_create(src, 1, 0, 4096,
+        check(vfs_private_file_create(src, {1, 0, 4096},
                                       PRIVATE_FILE_USER_MAP, &bad) < 0,
               "s2A: unaligned source_off rejected");
-        check(vfs_private_file_create(src, 0, 5000, 4096,
+        check(vfs_private_file_create(src, {0, 5000, 4096},
                                       PRIVATE_FILE_USER_MAP, &bad) < 0,
               "s2A: file_bytes > window rejected");
-        check(vfs_private_file_create(src, 0, 8193, 12288,
+        check(vfs_private_file_create(src, {0, 8193, 12288},
                                       PRIVATE_FILE_USER_MAP, &bad) < 0,
               "s2A: beyond source i_size rejected");
         check(chain_size(src) == 0, "s2A: rejected creates leave chain empty");
@@ -451,7 +451,7 @@ static void test_s2_chain_and_invalidate()
                 {
                     content_host_t* bad = nullptr;
                     check(vfs_private_file_create(
-                              t, 0, 8192, 8192, PRIVATE_FILE_USER_MAP, &bad) < 0,
+                              t, {0, 8192, 8192}, PRIVATE_FILE_USER_MAP, &bad) < 0,
                           "s2G: new create beyond shrunk i_size rejected");
                     check_u64(chain_size(t), 1,
                               "s2G: rejected create leaves chain size 1");

@@ -261,8 +261,8 @@ int64_t mmap_install(process* p, ummu_interval_t* iv, vaddr_t vbase,
              * source_off=mmap offset；file_bytes=min(bytes, i_size-offset) 快照；
              * window_bytes=bytes；host_off=0（binding VA 从 vbase 起）。 */
             const int pfrc = vfs_private_file_create(
-                src_inode, plan.core.offset, file_bytes,
-                plan.bytes, PRIVATE_FILE_USER_MAP, &h);
+                src_inode, {plan.core.offset, file_bytes, plan.bytes},
+                PRIVATE_FILE_USER_MAP, &h);
             if (pfrc < 0 || h == nullptr) {
                 pr_warn("[usys] mmap: private_file create failed rc=%d off=0x%llx "
                         "file_bytes=0x%llx pages=%llu -> ENOMEM\n", pfrc,
@@ -313,7 +313,7 @@ int64_t mmap_install(process* p, ummu_interval_t* iv, vaddr_t vbase,
          * 可写 VMA 均可提前罩；非驻留/partial 跳过留给 #PF。best-effort：
          * 失败留给 #PF，不使 mmap 失败。 */
         (void)vfs_private_premap_resident(
-            private_host, p->as, vbase, plan.bytes, iv->vend, iv->prot);
+            private_host, {p->as, vbase, plan.bytes, iv->vend}, iv->prot);
     }
 
     /* 首触由默认 handler 按页补页 + 建 PTE。 */

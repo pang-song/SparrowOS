@@ -159,7 +159,7 @@ static content_host_t* pf_create(inode_t* src, uint64_t so, uint64_t fb,
                                  int* out_rc)
 {
     content_host_t* h = nullptr;
-    const int rc = vfs_private_file_create(src, so, fb, wb, mode, &h);
+    const int rc = vfs_private_file_create(src, {so, fb, wb}, mode, &h);
     if (out_rc) *out_rc = rc;
     return h;
 }

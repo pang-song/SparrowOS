@@ -222,7 +222,7 @@ static private_file_t* make_pf(inode_t* src, uint64_t so, uint64_t fb,
                                private_file_mode_t mode = PRIVATE_FILE_USER_MAP)
 {
     content_host_t* h = nullptr;
-    const int rc = vfs_private_file_create(src, so, fb, wb, mode, &h);
+    const int rc = vfs_private_file_create(src, {so, fb, wb}, mode, &h);
     check(h != nullptr && rc == 0, label);
     return h ? reinterpret_cast<private_file_t*>(h) : nullptr;
 }
@@ -892,7 +892,7 @@ static void test_partial_elf_boundaries(vfs_view_t* view)
             (void)ummu_bind(iv, &pf->host, va, 3 * kPage, 0);
             host_fake_as_reset();
             int pk = vfs_private_premap_resident(
-                pf, host_fake_as_ptr(), va, 3 * kPage, va + 3 * kPage,
+                pf, {host_fake_as_ptr(), va, 3 * kPage, va + 3 * kPage},
                 rw_prot());
             check(((pk) == 0), "elf: premap ok");
             pgaccess got{};

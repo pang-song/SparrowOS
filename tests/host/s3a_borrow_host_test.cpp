@@ -378,7 +378,7 @@ static private_file_t* make_pf(inode_t* src, uint64_t so, uint64_t fb,
                                uint64_t wb, const char* label)
 {
     content_host_t* h = nullptr;
-    const int rc = vfs_private_file_create(src, so, fb, wb,
+    const int rc = vfs_private_file_create(src, {so, fb, wb},
                                            PRIVATE_FILE_USER_MAP, &h);
     check(h != nullptr && rc == 0, label);
     return h ? reinterpret_cast<private_file_t*>(h) : nullptr;
@@ -721,7 +721,7 @@ static void test_borrow_lifecycle()
                 host_fake_as_reset();
                 const int fpa_before = g_host_fpa_frames_outstanding;
                 int pk = vfs_private_premap_resident(
-                    pf, host_fake_as_ptr(), 0x50000, 3 * kPage, iv->vend, rwp);
+                    pf, {host_fake_as_ptr(), 0x50000, 3 * kPage, iv->vend}, rwp);
                 check(((pk) == 0), "premap: call success");
                 check_u64(host_fake_as_pte_count(), 2,
                           "premap: only 2 full resident pages mapped");

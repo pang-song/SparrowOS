@@ -178,7 +178,7 @@ int map_one_segment(process* p, const load_seg& s, inode_t* image_inode)
             full_file + ((partial > 0) ? PAGE_SIZE_4K : 0);
         content_host_t* hp = nullptr;
         const int hpc = vfs_private_file_create(
-            image_inode, map_off, span_file, used,
+            image_inode, {map_off, span_file, used},
             PRIVATE_FILE_ELF_TAIL, &hp);
         if (hpc < 0 || hp == nullptr) {
             pr_err("[uproc] private_file(ro) create failed rc=%d bytes=0x%llx\n",
@@ -220,7 +220,7 @@ int map_one_segment(process* p, const load_seg& s, inode_t* image_inode)
         /* ── 可写文件段：整段一个 private_file_t 窗口 ── */
         content_host_t* hp = nullptr;
         const int hpc = vfs_private_file_create(
-            image_inode, map_off, span_file, seg_bytes,
+            image_inode, {map_off, span_file, seg_bytes},
             PRIVATE_FILE_ELF_TAIL, &hp);
         if (hpc < 0 || hp == nullptr) {
             pr_err("[uproc] private_file(rw) create failed rc=%d bytes=0x%llx\n",
@@ -245,8 +245,8 @@ int map_one_segment(process* p, const load_seg& s, inode_t* image_inode)
      * 只读罩到本段 VA（可写 VMA 亦先只读罩，写走 CoW）；partial/非驻留
      * 页留给 #PF。best-effort：单页失败不回滚装载。 */
     if (premap_pf != nullptr) {
-        (void)vfs_private_premap_resident(premap_pf, p->as, map_start,
-                                          premap_bytes, iv->vend, prot);
+        (void)vfs_private_premap_resident(
+            premap_pf, {p->as, map_start, premap_bytes, iv->vend}, prot);
     }
 
     /* 全部绑定成功后才挂 handler：半成品 interval 不带可执行策略。 */

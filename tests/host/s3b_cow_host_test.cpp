@@ -238,7 +238,7 @@ static private_file_t* make_pf(inode_t* src, uint64_t so, uint64_t fb,
                                uint64_t wb, const char* label)
 {
     content_host_t* h = nullptr;
-    const int rc = vfs_private_file_create(src, so, fb, wb,
+    const int rc = vfs_private_file_create(src, {so, fb, wb},
                                            PRIVATE_FILE_USER_MAP, &h);
     check(h != nullptr && rc == 0, label);
     return h ? reinterpret_cast<private_file_t*>(h) : nullptr;
