@@ -14,12 +14,15 @@
 #   devtools-shebang-exec   带 shebang 的 .py/.sh 必须有可执行位
 #   devtools-no-pycache     dev_tools 下无 __pycache__ / *.pyc
 #   devtools-no-machine-path 脚本源码内不得硬编码机器专属绝对路径
+#   src-no-kurd            src/ 下 *.h/*.cpp 大小写不敏感不得出现 kurd（退役门禁）
+#   src-no-legacy-error-defs src/ 不得再出现 os_error_definitions 文件/引用与旧 OS_* 自造错误码
 #
 # 用法: dev_tools/hygiene-check/check.py [--root <repo-root>]
 # 退出码: 0 全通过 / 1 有失败项
 # =============================================================================
 import argparse
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -27,6 +30,31 @@ RESIDUE_DIR_NAMES = {"CMakeFiles"}
 RESIDUE_FILE_NAMES = {"Makefile", "cmake_install.cmake"}
 RESIDUE_SUFFIXES = (".o", ".o.d")
 MACHINE_PATH_MARKERS = ("/mnt/" + "huge_data", "/ho" + "me/")
+
+# 旧世界（已删除的 abi/os_error_definitions.h）自造错误码宏清单：
+# 只钉旧错误树专属名字，绝不误伤物理内存枚举 OS_KERNEL_* / OS_RESERVED_MEMORY
+# 与路径 OS_utils。
+LEGACY_OS_ERROR_MACROS = (
+    "OS_SUCCESS", "OS_ERROR_BASE", "OS_OUT_OF_MEMORY", "OS_OUT_OF_RESOURCE",
+    "OS_INVALID_PARAMETER", "OS_INVALID_ADDRESS", "OS_INVALID_HANDLE",
+    "OS_INVALID_OPERATION", "OS_INVALID_FILE_NAME", "OS_INVALID_FILE_TYPE",
+    "OS_INVALID_FILE_SIZE", "OS_INVALID_FILE_MODE", "OS_INVALID_FILE_ACCESS",
+    "OS_INVALID_FILE_POSITION", "OS_INVALID_FILE_ATTRIBUTE",
+    "OS_INVALID_FILE_TIME", "OS_INVALID_FILE_PATH", "OS_OUT_OF_RANGE",
+    "OS_NOT_EXIST", "OS_BAD_FUNCTION", "OS_MEMRY_ALLOCATE_FALT",
+    "OS_TARGET_BUSY", "OS_NOT_SUPPORT", "OS_FILE_SYSTEM_DAMAGED",
+    "OS_FILE_NOT_FOUND", "OS_INSUFFICIENT_STORAGE_SPACE",
+    "OS_PERMISSON_DENIED", "OS_UNREACHABLE_CODE", "OS_TRY_LOCK_FAIL",
+    "OS_INVALID_LOCK_MODE", "OS_HEAP_OBJ_EXCEPTION", "OS_HEAP_OBJ_DESTROYED",
+    "OS_INHEAP_NOT_ENOUGH_MEMORY", "OS_FAIL_PAGE_ALLOC", "OS_MMIO_REGIST_FAIL",
+    "OS_PAGE_STATE_ERROR", "OS_PAGE_REFCOUNT_NONZERO",
+    "OS_PAGE_MAPCOUNT_NONZERO", "OS_NOT_SUPPORTED", "OS_RESOURCE_CONFILICT",
+    "OS_RERELEASE_ERROR", "OS_PGTB_FREE_VALIDATION_FAIL", "OS_SIZE_TO_LARGE",
+    "OS_MEMORY_FREE_FAULT", "OS_ACPI_NOT_FOUNED", "OS_EARLY_RETURN",
+)
+LEGACY_OS_ERROR_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(x) for x in LEGACY_OS_ERROR_MACROS) + r")\b"
+)
 
 
 def check_src_build_residue(root):
@@ -154,6 +182,51 @@ def check_devtools_no_machine_path(root):
     return bad
 
 
+def _iter_src_cpp(root):
+    src = root / "src"
+    if not src.is_dir():
+        return
+    for p in sorted(src.rglob("*")):
+        if p.is_file() and p.suffix in (".h", ".cpp"):
+            yield p
+
+
+def check_src_no_kurd(root):
+    bad = []
+    for p in _iter_src_cpp(root):
+        try:
+            lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except OSError:
+            continue
+        for lineno, line in enumerate(lines, 1):
+            if "kurd" in line.lower():
+                bad.append(f"{p.relative_to(root)}:{lineno}: {line.strip()[:80]}")
+    return bad
+
+
+def check_src_no_legacy_error_defs(root):
+    bad = []
+    src = root / "src"
+    if not src.is_dir():
+        return ["missing src/"]
+    for p in sorted(src.rglob("*")):
+        if p.is_file() and "os_error_definitions" in p.name:
+            bad.append(str(p.relative_to(root)))
+    for p in _iter_src_cpp(root):
+        try:
+            lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except OSError:
+            continue
+        for lineno, line in enumerate(lines, 1):
+            if "os_error_definitions" in line:
+                bad.append(f"{p.relative_to(root)}:{lineno}: os_error_definitions reference")
+                continue
+            m = LEGACY_OS_ERROR_RE.search(line)
+            if m:
+                bad.append(f"{p.relative_to(root)}:{lineno}: {m.group(0)}")
+    return bad
+
+
 CHECKS = [
     ("src-build-residue", check_src_build_residue),
     ("src-inc-unique", check_src_inc_unique),
@@ -163,6 +236,8 @@ CHECKS = [
     ("devtools-shebang-exec", check_devtools_shebang_exec),
     ("devtools-no-pycache", check_devtools_no_pycache),
     ("devtools-no-machine-path", check_devtools_no_machine_path),
+    ("src-no-kurd", check_src_no_kurd),
+    ("src-no-legacy-error-defs", check_src_no_legacy_error_defs),
 ]
 
 

@@ -24,7 +24,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="hygiene-selftest-") as td:
         root = Path(td)
         (root / "src/arch/boot").mkdir(parents=True)
-        write(root, "src/a.cpp")
+        # 干净样例里放物理内存枚举与 OS_utils 路径，确认新门禁不误伤
+        write(root, "src/a.cpp", "// OS_KERNEL_DATA / OS_RESERVED_MEMORY / util/OS_utils.h\n")
         write(root, "src/arch/boot/check_point.inc")
         (root / "userland/0.1/apps/x").mkdir(parents=True)
         (root / "dev_tools/toolA").mkdir(parents=True)
@@ -55,6 +56,14 @@ def main():
         bad_path = "/mnt/" + "huge_data/x"
         write(root, "dev_tools/toolA/path.py", f'X = "{bad_path}"\n')
         assert hc.check_devtools_no_machine_path(root)
+        write(root, "src/bad_kurd.cpp", "int f() { return KURD_t{}; }\n")
+        assert any("bad_kurd.cpp" in r for r in hc.check_src_no_kurd(root))
+        write(root, "src/legacy_os.cpp", "int x = OS_OUT_OF_MEMORY;\n")
+        assert any("legacy_os.cpp" in r
+                   for r in hc.check_src_no_legacy_error_defs(root))
+        write(root, "src/os_error_definitions.h", "// legacy\n")
+        assert any("os_error_definitions.h" in r
+                   for r in hc.check_src_no_legacy_error_defs(root))
 
     print("hygiene-check selftest: PASS")
     return 0

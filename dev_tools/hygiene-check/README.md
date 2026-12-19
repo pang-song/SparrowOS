@@ -24,6 +24,8 @@ dev_tools/hygiene-check/selftest.py         # 用临时目录自测检查器本�
 | `devtools-shebang-exec` | 带 `#!` 的 `.py/.sh` 有可执行位 |
 | `devtools-no-pycache` | `dev_tools/` 下无 `__pycache__/`、`*.pyc` |
 | `devtools-no-machine-path` | 脚本源码内无 `/mnt/huge_data`、`/home/` 硬编码 |
+| `src-no-kurd` | `src/**/*.{h,cpp}` 大小写不敏感不得出现 `kurd`（KURD 错误树已退役，防回潮） |
+| `src-no-legacy-error-defs` | `src/` 下不得再出现 `os_error_definitions` 文件/引用与旧 `OS_*` 自造错误码宏（不误伤 `OS_KERNEL_*` 物理内存枚举与 `OS_utils`） |
 
 ## 依赖与边界
 
