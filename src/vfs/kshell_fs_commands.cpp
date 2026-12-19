@@ -332,15 +332,31 @@ void ls_format_mtime(int64_t sec, char* out, uint32_t cap)
                     static_cast<unsigned>(tm.second));
 }
 
-int cmd_ls(const line_t* line, exec_log_slice& out)
+struct ls_request {
+    ls_options_t opt;
+    char path[VFS_PATH_MAX];
+};
+
+struct ls_print_ctx {
+    vfs_view_t* view;
+    const path_t* dirpath;
+    exec_log_slice* out;
+    ls_options_t opt;
+    char link_target[512];
+};
+
+/* 选项/路径参数解析（保持原有 usage/非法选项/超长文案与负 errno）。 */
+bool ls_parse_request(const line_t* line, ls_request* req,
+                      exec_log_slice& out, int* err_out)
 {
     if (line == nullptr || line->token_count < 1) {
         out.print(klog::level::ERROR,
                   "ls: usage: ls [-a] [-l] [-h] [path]\n");
-        return -EINVAL;
+        *err_out = -EINVAL;
+        return false;
     }
 
-    ls_options_t opt;
+    req->opt = ls_options_t{};
     const token_t* path_tk = nullptr;
     bool end_opts = false;
     for (uint32_t ti = 1; ti < line->token_count; ++ti) {
@@ -355,17 +371,19 @@ int cmd_ls(const line_t* line, exec_log_slice& out)
             }
             if (tk.str[1] == '-') {
                 out.print(klog::level::ERROR, "ls: unsupported option\n");
-                return -EINVAL;
+                *err_out = -EINVAL;
+                return false;
             }
             for (uint32_t i = 1; i < tk.len; ++i) {
                 const char c = tk.str[i];
-                if (c == 'a')      opt.all = true;
-                else if (c == 'l') opt.long_fmt = true;
-                else if (c == 'h') opt.human = true;
+                if (c == 'a')      req->opt.all = true;
+                else if (c == 'l') req->opt.long_fmt = true;
+                else if (c == 'h') req->opt.human = true;
                 else {
                     out.print(klog::level::ERROR,
                               "ls: invalid option: -%c\n", c);
-                    return -EINVAL;
+                    *err_out = -EINVAL;
+                    return false;
                 }
             }
             continue;
@@ -373,45 +391,150 @@ int cmd_ls(const line_t* line, exec_log_slice& out)
         if (path_tk != nullptr) {
             out.print(klog::level::ERROR,
                       "ls: usage: ls [-a] [-l] [-h] [path]\n");
-            return -EINVAL;
+            *err_out = -EINVAL;
+            return false;
         }
         path_tk = &tk;
     }
 
-    char path[VFS_PATH_MAX];
     if (path_tk == nullptr) {
-        path[0] = '.';
-        path[1] = '\0';
+        req->path[0] = '.';
+        req->path[1] = '\0';
     } else {
         if (path_tk->str == nullptr || path_tk->len == 0) {
             out.print(klog::level::ERROR, "ls: empty path\n");
-            return -EINVAL;
+            *err_out = -EINVAL;
+            return false;
         }
         if (path_tk->len > VFS_PATH_MAX - 1 ||
-            !copy_path_token(*path_tk, path, sizeof(path))) {
+            !copy_path_token(*path_tk, req->path, sizeof(req->path))) {
             out.print(klog::level::ERROR, "ls: path too long\n");
-            return -ENAMETOOLONG;
+            *err_out = -ENAMETOOLONG;
+            return false;
         }
     }
+    return true;
+}
+
+void ls_emit_long(ls_print_ctx& ctx, const char* name,
+                  const sparrow_stat& st)
+{
+    char perms[11];
+    ls_format_mode(st.st_mode, perms);
+    char size_str[32];
+    const uint64_t size =
+        st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0u;
+    ls_format_size(size, ctx.opt.human, size_str,
+                   static_cast<uint32_t>(sizeof(size_str)));
+    char time_str[32];
+    ls_format_mtime(st.st_mtim.tv_sec, time_str,
+                    static_cast<uint32_t>(sizeof(time_str)));
+    bool have_target = false;
+    if ((st.st_mode & S_IFMT) == S_IFLNK) {
+        const int tl = vfs_readlink(
+            ctx.view, {ctx.dirpath, name}, ctx.link_target,
+            sizeof(ctx.link_target) - 1u);
+        if (tl >= 0) {
+            ctx.link_target[tl] = '\0';
+            have_target = true;
+        }
+    }
+    if (have_target) {
+        ctx.out->print(klog::level::INFO,
+                       "%s %u %u %u %s %s %s%s\x1b[0m -> %s\n",
+                       perms,
+                       static_cast<unsigned>(st.st_nlink),
+                       static_cast<unsigned>(st.st_uid),
+                       static_cast<unsigned>(st.st_gid),
+                       size_str, time_str,
+                       ls_color_for_mode(st.st_mode), name, ctx.link_target);
+    } else {
+        ctx.out->print(klog::level::INFO,
+                       "%s %u %u %u %s %s %s%s\x1b[0m\n",
+                       perms,
+                       static_cast<unsigned>(st.st_nlink),
+                       static_cast<unsigned>(st.st_uid),
+                       static_cast<unsigned>(st.st_gid),
+                       size_str, time_str,
+                       ls_color_for_mode(st.st_mode), name);
+    }
+}
+
+void ls_emit_entry(ls_print_ctx& ctx, const char* name,
+                   const sparrow_stat* st, uint32_t fallback_mode)
+{
+    const bool have_st = (st != nullptr);
+    const uint32_t mode = have_st ? st->st_mode : fallback_mode;
+    const char* color = ls_color_for_mode(mode);
+    if (!ctx.opt.long_fmt) {
+        ctx.out->print(klog::level::INFO, "%s%s\x1b[0m\n", color, name);
+        return;
+    }
+    if (!have_st) {
+        ctx.out->print(klog::level::INFO,
+                       "?????????? ? ? ? ? ? %s%s\x1b[0m\n", color, name);
+        return;
+    }
+    ls_emit_long(ctx, name, *st);
+}
+
+/* 单次 getdents 缓冲遍历（reclen 防御、名字拷贝、过滤与输出）。 */
+int ls_scan_buffer(ls_print_ctx& ctx, const char* dbuf, int n,
+                   char* name_buf)
+{
+    const uint32_t hdr = static_cast<uint32_t>(
+        SPARROW_ABI_OFFSETOF(sparrow_linux_dirent64, d_name));
+    int off = 0;
+    while (off + static_cast<int>(hdr) <= n) {
+        const sparrow_linux_dirent64* de =
+            reinterpret_cast<const sparrow_linux_dirent64*>(dbuf + off);
+        const uint16_t reclen = de->d_reclen;
+        if (reclen == 0 || off + static_cast<int>(reclen) > n) break;
+        const uint32_t maxlen = static_cast<uint32_t>(reclen) - hdr;
+        uint32_t nlen = 0;
+        while (nlen < maxlen && de->d_name[nlen] != '\0') ++nlen;
+
+        if (ctx.opt.all || nlen == 0 || de->d_name[0] != '.') {
+            /* d_name 不保证 NUL 结尾：按实数长度拷进 NUL 结尾缓冲。 */
+            for (uint32_t i = 0; i < nlen; ++i) name_buf[i] = de->d_name[i];
+            name_buf[nlen] = '\0';
+
+            sparrow_stat st{};
+            const bool have_st =
+                (vfs_stat(ctx.view, {ctx.dirpath, name_buf},
+                          AT_SYMLINK_NOFOLLOW, &st) == 0);
+            ls_emit_entry(ctx, name_buf, have_st ? &st : nullptr,
+                          ls_mode_from_dtype(de->d_type));
+        }
+        off += static_cast<int>(reclen);
+    }
+    return 0;
+}
+
+int cmd_ls(const line_t* line, exec_log_slice& out)
+{
+    ls_request req{};
+    int reason = 0;
+    if (!ls_parse_request(line, &req, out, &reason)) return reason;
 
     vfs_view_t* view = nullptr;
     const path_t* base = nullptr;
-    int reason = 0;
-    if (!require_view_and_base("ls", path, out, view, base, reason)) {
+    if (!require_view_and_base("ls", req.path, out, view, base, reason)) {
         return reason;
     }
 
     file_t* f = nullptr;
-    const int rc = vfs_open(view, {base, path}, {O_RDONLY | O_DIRECTORY, 0}, &f);
-    if (rc != 0) return fs_cmd_err(out, "ls", path, rc);
+    const int rc = vfs_open(view, {base, req.path},
+                            {O_RDONLY | O_DIRECTORY, 0}, &f);
+    if (rc != 0) return fs_cmd_err(out, "ls", req.path, rc);
 
     /* 目录路径解析（供逐项 stat/readlink 作 base；不跟随最终项已无必要，
      * 目标必须是目录，跟随符号链接后使用）。 */
     path_t dirpath{nullptr, nullptr};
-    const int wrc = vfs_path_walk(view, {base, path}, 0, &dirpath);
+    const int wrc = vfs_path_walk(view, {base, req.path}, 0, &dirpath);
     if (wrc != 0) {
         vfs_file_put(f);
-        return fs_cmd_err(out, "ls", path, wrc);
+        return fs_cmd_err(out, "ls", req.path, wrc);
     }
 
     /* 单次堆分配：前 4096 B 目录项缓冲 + 后 4096 B d_name 拷贝缓冲。
@@ -425,93 +548,28 @@ int cmd_ls(const line_t* line, exec_log_slice& out)
     }
     char* const dbuf = scratch;
     char* const name = scratch + FS_IO_CHUNK;
-    char link_target[512];
+
+    ls_print_ctx ctx{};
+    ctx.view = view;
+    ctx.dirpath = &dirpath;
+    ctx.out = &out;
+    ctx.opt = req.opt;
 
     int fail_ret = 0;
     bool failed = false;
     for (;;) {
         const int n = vfs_getdents(f, dbuf, FS_IO_CHUNK);
         if (n < 0) {
-            fail_ret = fs_cmd_err(out, "ls", path, n);
+            fail_ret = fs_cmd_err(out, "ls", req.path, n);
             failed = true;
             break;
         }
         if (n == 0) break;
-
-        const uint32_t hdr = static_cast<uint32_t>(
-            SPARROW_ABI_OFFSETOF(sparrow_linux_dirent64, d_name));
-        int off = 0;
-        while (off + static_cast<int>(hdr) <= n) {
-            const sparrow_linux_dirent64* de =
-                reinterpret_cast<const sparrow_linux_dirent64*>(dbuf + off);
-            const uint16_t reclen = de->d_reclen;
-            if (reclen == 0 || off + static_cast<int>(reclen) > n) break;
-            const uint32_t maxlen = static_cast<uint32_t>(reclen) - hdr;
-            uint32_t nlen = 0;
-            while (nlen < maxlen && de->d_name[nlen] != '\0') ++nlen;
-
-            if (opt.all || nlen == 0 || de->d_name[0] != '.') {
-                /* d_name 不保证 NUL 结尾：按实数长度拷进 NUL 结尾缓冲。 */
-                for (uint32_t i = 0; i < nlen; ++i) name[i] = de->d_name[i];
-                name[nlen] = '\0';
-
-                sparrow_stat st{};
-                const bool have_st =
-                    (vfs_stat(view, {&dirpath, name}, AT_SYMLINK_NOFOLLOW, &st) == 0);
-                const uint32_t mode =
-                    have_st ? st.st_mode : ls_mode_from_dtype(de->d_type);
-                const char* color = ls_color_for_mode(mode);
-                const bool is_link = ((mode & S_IFMT) == S_IFLNK);
-
-                if (!opt.long_fmt) {
-                    out.print(klog::level::INFO, "%s%s\x1b[0m\n",
-                              color, name);
-                } else if (!have_st) {
-                    out.print(klog::level::INFO,
-                              "?????????? ? ? ? ? ? %s%s\x1b[0m\n",
-                              color, name);
-                } else {
-                    char perms[11];
-                    ls_format_mode(st.st_mode, perms);
-                    char size_str[32];
-                    const uint64_t size =
-                        st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0u;
-                    ls_format_size(size, opt.human, size_str,
-                                   static_cast<uint32_t>(sizeof(size_str)));
-                    char time_str[32];
-                    ls_format_mtime(st.st_mtim.tv_sec, time_str,
-                                    static_cast<uint32_t>(sizeof(time_str)));
-                    bool have_target = false;
-                    if (is_link) {
-                        const int tl = vfs_readlink(
-                            view, {&dirpath, name}, link_target,
-                            sizeof(link_target) - 1u);
-                        if (tl >= 0) {
-                            link_target[tl] = '\0';
-                            have_target = true;
-                        }
-                    }
-                    if (have_target) {
-                        out.print(klog::level::INFO,
-                                  "%s %u %u %u %s %s %s%s\x1b[0m -> %s\n",
-                                  perms,
-                                  static_cast<unsigned>(st.st_nlink),
-                                  static_cast<unsigned>(st.st_uid),
-                                  static_cast<unsigned>(st.st_gid),
-                                  size_str, time_str, color, name,
-                                  link_target);
-                    } else {
-                        out.print(klog::level::INFO,
-                                  "%s %u %u %u %s %s %s%s\x1b[0m\n",
-                                  perms,
-                                  static_cast<unsigned>(st.st_nlink),
-                                  static_cast<unsigned>(st.st_uid),
-                                  static_cast<unsigned>(st.st_gid),
-                                  size_str, time_str, color, name);
-                    }
-                }
-            }
-            off += static_cast<int>(reclen);
+        const int sr = ls_scan_buffer(ctx, dbuf, n, name);
+        if (sr < 0) {
+            fail_ret = sr;
+            failed = true;
+            break;
         }
     }
 
