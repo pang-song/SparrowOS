@@ -723,56 +723,66 @@ static void wait_task_dead_commit(x64_standard_context_v2* context, task* target
     panic_v2(context, "scheduler returned after wait_task_dead (blocked task)");
 }
 
+// wait_task_dead 的帧取参适配体：表项签名统一为 (frame*)，参数解析留在表外。
+static void kthread_wait_task_dead_cppenter(x64_standard_context_v2* context)
+{
+    wait_task_dead_commit(context, (task*)context->rdi);
+}
+
+// ── kthread 调用分发表（rodata 纯静态）──────────────────────────────────
+// 调用号是冻结 ABI：表内容编译期写死、只读，不堆分配、不运行期构造。
+// 空洞（1=sleep 退役 / 3=WAIT 未落地 / 5,6=句柄版退役）显式留 nullptr，
+// 命中空洞与越界同样 panic，绝不静默返回（否则调用方会以为成功）。
+namespace {
+
+using kthread_call_fn = void (*)(x64_standard_context_v2*);
+
+struct kthread_call_entry {
+    kthread_call_fn fn;
+    const char*     name;   // 仅 panic/日志用
+};
+
+// 按调用号顺序写死（GCC 的 C++ 前端不支持数组下标 designated initializer，
+// 只能按序全量列出；空洞显式写 nullptr，并由下方 static_assert 兜住布局漂移）。
+static constexpr kthread_call_entry kthread_call_table[] = {
+    /* 0  exit                  */ { kthread_exit_cppenter,              "exit" },
+    /* 1  sleep (2026-12-07 退役，编号不复用) */ { nullptr, nullptr },
+    /* 2  yield                 */ { kthread_yield_true_enter,           "yield" },
+    /* 3  WAIT (从未落地)      */ { nullptr, nullptr },
+    /* 4  block                 */ { kthread_self_blocked_cppenter,      "block" },
+    /* 5  block_to_queue (句柄系统退役) */ { nullptr, nullptr },
+    /* 6  block_to_queue_if_equal (句柄系统退役) */ { nullptr, nullptr },
+    /* 7  block_if_equal        */ { block_if_equal_cppenter,            "block_if_equal" },
+    /* 8  block_if_equal_tagged */ { block_if_equal_tagged_cppenter,     "block_if_equal_tagged" },
+    /* 9  block_if_equal_slot   */ { block_if_equal_slot_cppenter,       "block_if_equal_slot" },
+    /* 10 sleep_hres            */ { kthread_sleep_hres_cppenter,        "sleep_hres" },
+    /* 11 wait_task_dead        */ { kthread_wait_task_dead_cppenter,    "wait_task_dead" },
+};
+
+static_assert(sizeof(kthread_call_table) / sizeof(kthread_call_table[0]) ==
+              kthread_call_num::wait_task_dead + 1,
+              "kthread_call_table must end at the highest call number");
+static_assert(kthread_call_table[kthread_call_num::exit].fn != nullptr &&
+              kthread_call_table[kthread_call_num::yield].fn != nullptr &&
+              kthread_call_table[kthread_call_num::sleep_hres].fn != nullptr &&
+              kthread_call_table[kthread_call_num::wait_task_dead].fn != nullptr,
+              "kthread_call_table layout drifted from kthread_call_num");
+static_assert(kthread_call_table[1].fn == nullptr && kthread_call_table[3].fn == nullptr &&
+              kthread_call_table[5].fn == nullptr && kthread_call_table[6].fn == nullptr,
+              "retired kthread call slots must stay empty");
+
+} // namespace
+
 void kthread_call_cpp_enter(x64_standard_context_v2 *frame)
 {
-    switch(frame->rax){
-        case kthread_call_num::exit:
-        {
-            kthread_exit_cppenter(frame);
-            break;
-        }
-        case kthread_call_num::sleep_hres:
-        {
-            kthread_sleep_hres_cppenter(frame);
-            break;
-        }
-        case kthread_call_num::yield:
-        {
-            kthread_yield_true_enter(frame);
-            break;
-        }
-        case kthread_call_num::block:
-        {
-            kthread_self_blocked_cppenter(frame);
-            break;
-        }
-        case kthread_call_num::block_if_equal:
-        {
-            block_if_equal_cppenter(frame);
-            break;
-        }
-        case kthread_call_num::block_if_equal_tagged:
-        {
-            block_if_equal_tagged_cppenter(frame);
-            break;
-        }
-        case kthread_call_num::block_if_equal_slot:
-        {
-            block_if_equal_slot_cppenter(frame);
-            break;
-        }
-        case kthread_call_num::wait_task_dead:
-        {
-            wait_task_dead_commit(frame, (task*)frame->rdi);
-            break;
-        }
-        default:
-        {
-            // 坏调用号以前静默 iret 返回，调用方会以为成功；ABI 扩展后必须显式炸。
-            panic_v2(frame, "unknown kthread call number rax=0x%llx",
-                     (unsigned long long)frame->rax);
-        }
+    const uint64_t nr = frame->rax;
+    constexpr uint64_t count = sizeof(kthread_call_table) / sizeof(kthread_call_table[0]);
+    if (nr >= count || kthread_call_table[nr].fn == nullptr) {
+        // 坏/退役调用号以前静默 iret 返回，调用方会以为成功；ABI 扩展后必须显式炸。
+        panic_v2(frame, "unknown kthread call number rax=0x%llx",
+                 (unsigned long long)nr);
     }
+    kthread_call_table[nr].fn(frame);
 }
 int kthread_init(task *t, kthread_creating_package *p)
 {
