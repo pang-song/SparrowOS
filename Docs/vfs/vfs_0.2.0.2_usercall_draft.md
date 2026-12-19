@@ -276,22 +276,22 @@
 
 ```cpp
 /* 0.2.0.2 权限不强制批：16 个 nr，全部 class 1 SHADOW。 */
-inline constexpr uint64_t SPARROW_NR_PREAD      = 17;
-inline constexpr uint64_t SPARROW_NR_PWRITE     = 18;
-inline constexpr uint64_t SPARROW_NR_FSYNC      = 74;
-inline constexpr uint64_t SPARROW_NR_TRUNCATE   = 76;
-inline constexpr uint64_t SPARROW_NR_FTRUNCATE  = 77;
-inline constexpr uint64_t SPARROW_NR_RENAME     = 82;
-inline constexpr uint64_t SPARROW_NR_MKDIR      = 83;
-inline constexpr uint64_t SPARROW_NR_RMDIR      = 84;
-inline constexpr uint64_t SPARROW_NR_LINK       = 86;
-inline constexpr uint64_t SPARROW_NR_UNLINK     = 87;
-inline constexpr uint64_t SPARROW_NR_SYMLINK    = 88;
-inline constexpr uint64_t SPARROW_NR_READLINK   = 89;
-inline constexpr uint64_t SPARROW_NR_STATFS     = 137;
-inline constexpr uint64_t SPARROW_NR_GETDENTS64 = 217;
-inline constexpr uint64_t SPARROW_NR_FALLOCATE  = 285;
-inline constexpr uint64_t SPARROW_NR_NEWFSTATAT = 262;
+inline constexpr uint64_t LINUX_NR_PREAD      = 17;
+inline constexpr uint64_t LINUX_NR_PWRITE     = 18;
+inline constexpr uint64_t LINUX_NR_FSYNC      = 74;
+inline constexpr uint64_t LINUX_NR_TRUNCATE   = 76;
+inline constexpr uint64_t LINUX_NR_FTRUNCATE  = 77;
+inline constexpr uint64_t LINUX_NR_RENAME     = 82;
+inline constexpr uint64_t LINUX_NR_MKDIR      = 83;
+inline constexpr uint64_t LINUX_NR_RMDIR      = 84;
+inline constexpr uint64_t LINUX_NR_LINK       = 86;
+inline constexpr uint64_t LINUX_NR_UNLINK     = 87;
+inline constexpr uint64_t LINUX_NR_SYMLINK    = 88;
+inline constexpr uint64_t LINUX_NR_READLINK   = 89;
+inline constexpr uint64_t LINUX_NR_STATFS     = 137;
+inline constexpr uint64_t LINUX_NR_GETDENTS64 = 217;
+inline constexpr uint64_t LINUX_NR_FALLOCATE  = 285;
+inline constexpr uint64_t LINUX_NR_NEWFSTATAT = 262;
 ```
 
 配套：

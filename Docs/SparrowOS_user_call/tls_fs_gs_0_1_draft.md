@@ -288,7 +288,7 @@ A/B/C 的选择子结论与 FSGSBASE 无关，沿用 §4.3。若将来重新开�
 | `ARCH_SET_CPUID` | `0x1011` | **不支持** | `-EINVAL` |
 | 其余 | — | — | `-EINVAL` |
 
-- class = `SPARROW_SC_FAST`（0），`SPARROW_NR_ARCH_PRCTL = 158`；
+- class = `SPARROW_SC_FAST`（0），`LINUX_NR_ARCH_PRCTL = 158`；
 - 参数：`rdi = code`，`rsi = addr`（`SET_*` 是值，`GET_*` 是用户指针）；
 - `ARCH_GET_*` 的指针写回必须走 §7 的安全拷贝；`addr` 为 0 时 `GET_*` 返回 `-EFAULT`。
 

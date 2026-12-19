@@ -96,9 +96,9 @@ long futex_wake(uint64_t uaddr, uint64_t n);
 
 ### 1.3 私有 nr 段
 
-`direct_syscall_abi_draft.md` §6：私有调用进 `0x1000+`。已占用
-`0x1000`（abi_version）/ `0x1001`（klog_write）/ `0x1020`（thread_spawn）/
-`0x1021`（process_spawn）。本稿取 **`0x1002` / `0x1003`（已定）**。
+`direct_syscall_abi_draft.md` §6 / 宪法 §9：私有调用进 `> 0x1000`（`nr <= 0x1000`
+属 Linux 兼容区）。既有私有规划含 `0x1020`（thread_spawn）/ `0x1021`（process_spawn）；
+本稿取 **`0x1002` / `0x1003`（已定）**。
 
 ---
 

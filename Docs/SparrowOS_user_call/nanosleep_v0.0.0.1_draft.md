@@ -43,7 +43,7 @@ ring3: int $227 (rax=0x8000000000000023, rdi=ns)
   → vec_demux_common（保存 15 GPR + iret 帧）
   → user_abi_cpp_enter → user_syscall_dispatch
       · *frame 存进 t->uctx->xtd_ctx；t->choose = u_ctx
-      · case SPARROW_NR_NANOSLEEP（class 必须 = 2）
+      · case LINUX_NR_NANOSLEEP（class 必须 = 2）
       · do_nanosleep: 校验上限，frame->rax = 0
       · user_task_sleep_hres(t, frame, us)
           → sleep_hres_commit（与 kthread_sleep_hres 共用）

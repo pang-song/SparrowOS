@@ -61,7 +61,7 @@ int sparrow_thread_spawn(const struct thread_ctx* ctx, uint32_t flags);
 
 ### 2.1 为什么是 `0x1020`，不是“超大号 / 废弃号转生”
 
-- 私有段 `0x1000+` 早已约定（`direct_syscall_abi_draft.md` §6），本稿沿用。
+- 私有段 `> 0x1000` 早已约定（`direct_syscall_abi_draft.md` §6 / 宪法 §9），本稿沿用。
 - 版本纪律：`uabi_versioning_draft.md` §1.1「新调用只追加、编号不复用；废弃返回 `-ENOSYS`」。
   **借废弃号转生 = 破坏旧程序的 `-ENOSYS` 契约**，不可取。
 - 超大号有实际代价：观测账本 `task_obs.nr_bitmap[2]` 只覆盖 0..127

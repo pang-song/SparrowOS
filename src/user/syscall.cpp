@@ -2932,37 +2932,37 @@ struct shadow_entry {
 };
 
 const shadow_entry SHADOW_TABLE[] = {
-    { SPARROW_NR_WRITE,      shadow_h_write      },
-    { SPARROW_NR_MMAP,       shadow_h_mmap       },
-    { SPARROW_NR_MPROTECT,   shadow_h_mprotect   },
-    { SPARROW_NR_MUNMAP,     shadow_h_munmap     },
+    { LINUX_NR_WRITE,      shadow_h_write      },
+    { LINUX_NR_MMAP,       shadow_h_mmap       },
+    { LINUX_NR_MPROTECT,   shadow_h_mprotect   },
+    { LINUX_NR_MUNMAP,     shadow_h_munmap     },
     { SPARROW_NR_FUTEX_WAKE, shadow_h_futex_wake },
-    { SPARROW_NR_READ,       shadow_h_read       },
-    { SPARROW_NR_CLOSE,      shadow_h_close      },
-    { SPARROW_NR_LSEEK,      shadow_h_lseek      },
-    { SPARROW_NR_FSTAT,      shadow_h_fstat      },
-    { SPARROW_NR_OPENAT,     shadow_h_openat     },
-    { SPARROW_NR_CHDIR,      shadow_h_chdir      },
-    { SPARROW_NR_GETCWD,     shadow_h_getcwd     },
-    { SPARROW_NR_MKDIR,      shadow_h_mkdir      },
-    { SPARROW_NR_RMDIR,      shadow_h_rmdir      },
-    { SPARROW_NR_UNLINK,     shadow_h_unlink     },
-    { SPARROW_NR_RENAME,     shadow_h_rename     },
-    { SPARROW_NR_LINK,       shadow_h_link       },
-    { SPARROW_NR_SYMLINK,    shadow_h_symlink    },
-    { SPARROW_NR_READLINK,   shadow_h_readlink   },
-    { SPARROW_NR_STATFS,     shadow_h_statfs     },
-    { SPARROW_NR_GETDENTS64, shadow_h_getdents64 },
-    { SPARROW_NR_NEWFSTATAT, shadow_h_newfstatat },
-    { SPARROW_NR_FSYNC,      shadow_h_fsync      },
-    { SPARROW_NR_MKNOD,      shadow_h_mknod      },
-    { SPARROW_NR_IOCTL,      shadow_h_ioctl      },
-    { SPARROW_NR_MSYNC,      shadow_h_msync      },
-    { SPARROW_NR_TRUNCATE,   shadow_h_truncate   },
-    { SPARROW_NR_FTRUNCATE,  shadow_h_ftruncate  },
-    { SPARROW_NR_FALLOCATE,  shadow_h_fallocate  },
-    { SPARROW_NR_PREAD,      shadow_h_pread      },
-    { SPARROW_NR_PWRITE,     shadow_h_pwrite     },
+    { LINUX_NR_READ,       shadow_h_read       },
+    { LINUX_NR_CLOSE,      shadow_h_close      },
+    { LINUX_NR_LSEEK,      shadow_h_lseek      },
+    { LINUX_NR_FSTAT,      shadow_h_fstat      },
+    { LINUX_NR_OPENAT,     shadow_h_openat     },
+    { LINUX_NR_CHDIR,      shadow_h_chdir      },
+    { LINUX_NR_GETCWD,     shadow_h_getcwd     },
+    { LINUX_NR_MKDIR,      shadow_h_mkdir      },
+    { LINUX_NR_RMDIR,      shadow_h_rmdir      },
+    { LINUX_NR_UNLINK,     shadow_h_unlink     },
+    { LINUX_NR_RENAME,     shadow_h_rename     },
+    { LINUX_NR_LINK,       shadow_h_link       },
+    { LINUX_NR_SYMLINK,    shadow_h_symlink    },
+    { LINUX_NR_READLINK,   shadow_h_readlink   },
+    { LINUX_NR_STATFS,     shadow_h_statfs     },
+    { LINUX_NR_GETDENTS64, shadow_h_getdents64 },
+    { LINUX_NR_NEWFSTATAT, shadow_h_newfstatat },
+    { LINUX_NR_FSYNC,      shadow_h_fsync      },
+    { LINUX_NR_MKNOD,      shadow_h_mknod      },
+    { LINUX_NR_IOCTL,      shadow_h_ioctl      },
+    { LINUX_NR_MSYNC,      shadow_h_msync      },
+    { LINUX_NR_TRUNCATE,   shadow_h_truncate   },
+    { LINUX_NR_FTRUNCATE,  shadow_h_ftruncate  },
+    { LINUX_NR_FALLOCATE,  shadow_h_fallocate  },
+    { LINUX_NR_PREAD,      shadow_h_pread      },
+    { LINUX_NR_PWRITE,     shadow_h_pwrite     },
 };
 
 const shadow_entry* shadow_find(uint64_t nr)
@@ -3239,7 +3239,7 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
     int64_t ret = 0;
 
     switch (nr) {
-    case SPARROW_NR_WRITE:
+    case LINUX_NR_WRITE:
         if (cls != SPARROW_SC_SHADOW) {
             pr_warn("[usys] write wrong class=%llu (expect 1) -> EINVAL\n",
                     (unsigned long long)cls);
@@ -3255,7 +3255,7 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
         ret = -ENOSYS;
         break;
 
-    case SPARROW_NR_MMAP:
+    case LINUX_NR_MMAP:
         if (cls != SPARROW_SC_SHADOW) {
             pr_warn("[usys] mmap wrong class=%llu (expect 1) -> EINVAL\n",
                     (unsigned long long)cls);
@@ -3265,7 +3265,7 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
         ret = do_mmap(p, frame);
         break;
 
-    case SPARROW_NR_MPROTECT:
+    case LINUX_NR_MPROTECT:
         if (cls != SPARROW_SC_SHADOW) {
             pr_warn("[usys] mprotect wrong class=%llu (expect 1) -> EINVAL\n",
                     (unsigned long long)cls);
@@ -3279,7 +3279,7 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
         ret = -ENOSYS;
         break;
 
-    case SPARROW_NR_MUNMAP:
+    case LINUX_NR_MUNMAP:
         if (cls != SPARROW_SC_SHADOW) {
             pr_warn("[usys] munmap wrong class=%llu (expect 1) -> EINVAL\n",
                     (unsigned long long)cls);
@@ -3291,7 +3291,7 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
         ret = -ENOSYS;
         break;
 
-    case SPARROW_NR_MKNOD:
+    case LINUX_NR_MKNOD:
         if (cls != SPARROW_SC_SHADOW) {
             pr_warn("[usys] mknod wrong class=%llu (expect 1) -> EINVAL\n",
                     (unsigned long long)cls);
@@ -3304,7 +3304,7 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
         ret = -ENOSYS;
         break;
 
-    case SPARROW_NR_IOCTL:
+    case LINUX_NR_IOCTL:
         if (cls != SPARROW_SC_SHADOW) {
             pr_warn("[usys] ioctl wrong class=%llu (expect 1) -> EINVAL\n",
                     (unsigned long long)cls);
@@ -3316,7 +3316,7 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
         ret = -ENOSYS;
         break;
 
-    case SPARROW_NR_MSYNC:
+    case LINUX_NR_MSYNC:
         if (cls != SPARROW_SC_SHADOW) {
             pr_warn("[usys] msync wrong class=%llu (expect 1) -> EINVAL\n",
                     (unsigned long long)cls);
@@ -3329,7 +3329,7 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
         ret = -ENOSYS;
         break;
 
-    case SPARROW_NR_BRK:
+    case LINUX_NR_BRK:
         if (cls != SPARROW_SC_SHADOW) {
             pr_warn("[usys] brk wrong class=%llu (expect 1) -> EINVAL\n",
                     (unsigned long long)cls);
@@ -3339,7 +3339,7 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
         ret = do_brk(p, frame);
         break;
 
-    case SPARROW_NR_NANOSLEEP:
+    case LINUX_NR_NANOSLEEP:
         if (cls != SPARROW_SC_BLOCK) {
             pr_warn("[usys] nanosleep wrong class=%llu (expect 2) -> EINVAL\n",
                     (unsigned long long)cls);
@@ -3349,7 +3349,7 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
         ret = do_nanosleep(t, frame);   // 成功 = 已切走，回不到这里
         break;
 
-    case SPARROW_NR_ARCH_PRCTL:
+    case LINUX_NR_ARCH_PRCTL:
         if (cls != SPARROW_SC_FAST) {
             pr_warn("[usys] arch_prctl wrong class=%llu (expect 0) -> EINVAL\n",
                     (unsigned long long)cls);
@@ -3369,7 +3369,7 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
         ret = do_thread_spawn(t, p, frame);
         break;
 
-    case SPARROW_NR_EXIT:
+    case LINUX_NR_EXIT:
         if (cls != SPARROW_SC_BLOCK) {            pr_warn("[usys] exit wrong class=%llu (expect 2) -> EINVAL\n",
                     (unsigned long long)cls);
             ret = -EINVAL;
@@ -3378,7 +3378,7 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
         do_exit(t, p, frame, frame->rdi);   // [[noreturn]]
         break;
 
-    case SPARROW_NR_EXIT_GROUP:
+    case LINUX_NR_EXIT_GROUP:
         /* T1：单线程等价 exit；多线程只退调用线程并 NOTICE（§7.4）。 */
         if (cls != SPARROW_SC_BLOCK) {
             pr_warn("[usys] exit_group wrong class=%llu (expect 2) -> EINVAL\n",

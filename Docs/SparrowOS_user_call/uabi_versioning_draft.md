@@ -511,7 +511,8 @@ AT_PLATFORM/AT_NULL`。完整词表、失败口径与实现接口见
 
 ## 11. 版本探测（现状）
 
-- `sparrow_abi_version`（原建议私有 nr `0x1000`，class 0）**尚未实现**；
+- `sparrow_abi_version`（原建议私有 nr `0x1000`；该号按宪法 §9 属 Linux 兼容区，
+  若实现需另取 `> 0x1000` 私有号，class 0）**尚未实现**；
   当前 `src/include/abi/usercall_abi.h` 只有调用常量，没有版本探测调用。
 - 用户 shim/头文件按本表静态编码每个 nr 的 class；class 不通过运行时查询。
 - 待实现时再定：返回 `major.minor.patch` + 已实现调用位图，是否额外返回 class 表版本号。

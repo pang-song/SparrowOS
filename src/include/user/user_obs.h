@@ -102,11 +102,11 @@ inline bool obs_nr_hit(const task_obs& o, uint64_t nr)
 inline uint64_t obs_feature_mask(const task_obs& o)
 {
     uint64_t m = 0;
-    if (obs_nr_hit(o, SPARROW_NR_MMAP))      m |= OBS_FEAT_MMAP;
-    if (obs_nr_hit(o, SPARROW_NR_MUNMAP))    m |= OBS_FEAT_MUNMAP;
-    if (obs_nr_hit(o, SPARROW_NR_MPROTECT))  m |= OBS_FEAT_MPROTECT;
-    if (obs_nr_hit(o, SPARROW_NR_BRK))       m |= OBS_FEAT_BRK;
-    if (obs_nr_hit(o, SPARROW_NR_NANOSLEEP)) m |= OBS_FEAT_NANOSLEEP;
-    if (obs_nr_hit(o, SPARROW_NR_EXIT))      m |= OBS_FEAT_EXIT;
+    if (obs_nr_hit(o, LINUX_NR_MMAP))      m |= OBS_FEAT_MMAP;
+    if (obs_nr_hit(o, LINUX_NR_MUNMAP))    m |= OBS_FEAT_MUNMAP;
+    if (obs_nr_hit(o, LINUX_NR_MPROTECT))  m |= OBS_FEAT_MPROTECT;
+    if (obs_nr_hit(o, LINUX_NR_BRK))       m |= OBS_FEAT_BRK;
+    if (obs_nr_hit(o, LINUX_NR_NANOSLEEP)) m |= OBS_FEAT_NANOSLEEP;
+    if (obs_nr_hit(o, LINUX_NR_EXIT))      m |= OBS_FEAT_EXIT;
     return m;
 }

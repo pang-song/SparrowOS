@@ -174,12 +174,14 @@ expected class；`class != expected` → `-EINVAL`（同一 nr 限流记一条�
 
 ## 6. 调用号空间
 
-- `nr` 62 位。已实现的调用**沿用 Linux x86_64 编号**作为低 62 位（便于对账/diff）；
-  私有调用进 `0x1000+`（既有私有段约定）。
+- `nr` 62 位。已实现的调用**沿用 Linux x86_64 编号**作为低 62 位（便于对账/diff）。
+- **分区约束（宪法 §9，2026-12-19）**：`nr <= 0x1000` 是刻意 Linux x86_64 兼容区，
+  编号取 Linux 原值，常量命名 `LINUX_NR_<NAME>`；`nr > 0x1000` 是 SparrowOS 私有
+  新造调用区，常量命名 `SPARROW_NR_<NAME>`。两区不得越界命名或混用。
 - **编号只追加、不复用**；废弃的返回 `-ENOSYS`，不改语义。
 - class 位是 ABI 元数据，不参与「同名同号」——`mmap` 的低位仍是 9，但入口 `rax` 是
   `0x4000000000000009`。
-- 探测类调用 `sparrow_abi_version`（`0x1000`）固定 class 0，可裸调；它返回已实现 nr 位图，
+- 探测类调用 `sparrow_abi_version`（原建议 `0x1000`；按宪法 §9 若落地需另取 `> 0x1000` 私有号）固定 class 0，可裸调；它返回已实现 nr 位图，
   **不返回 class**（class 由 ABI 表静态决定）。
 
 ---
@@ -225,7 +227,7 @@ expected class；`class != expected` → `-EINVAL`（同一 nr 限流记一条�
 ## 9. 待拍板
 
 1. class 2 是否允许「有界分配」？（当前建议：允许；大块/可抢占工作仍归 class 1。）
-2. `precise_sleep` 的 nr 与私有段归属（`0x1000+` 哪一段）。
+2. `precise_sleep` 的 nr 与私有段归属（`> 0x1000` 哪一段）。
 3. `read`/`write` 是否再拆出「非阻塞快速版本」？当前统一 class 1 SHADOW
    （阻塞原语只能在影子上下文用）。
 4. `sparrow_abi_version` 是否需要额外返回「class 表版本号」，以便用户 shim 校验自己编的表没过期。

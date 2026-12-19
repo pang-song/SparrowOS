@@ -581,7 +581,7 @@ int (*evict)(content_host_t* h, uint64_t off, chunk* c);
 ### 4.1 设备号与 mknod
 
 - `abi/usercall_abi.h`：
-  - 新增 `SPARROW_NR_MKNOD = 133`（class 1 SHADOW；Linux `mknod(path, mode, dev)`，
+  - 新增 `LINUX_NR_MKNOD = 133`（class 1 SHADOW；Linux `mknod(path, mode, dev)`，
     rdi=path VA, rsi=mode, rdx=dev）；
   - 现有 `vfs_mknod(..., uint32_t rdev)`：syscall 层把 `dev` 截/验为 32-bit 编码
     （超范围 `-EINVAL`）；
@@ -632,7 +632,7 @@ int (*evict)(content_host_t* h, uint64_t off, chunk* c);
 ### 4.3 msync(26)（新增）
 
 - ABI：
-  - `SPARROW_NR_MSYNC = 26`（class 1 SHADOW；rdi=addr, rsi=length, rdx=flags）；
+  - `LINUX_NR_MSYNC = 26`（class 1 SHADOW；rdi=addr, rsi=length, rdx=flags）；
   - 常量：`MS_ASYNC=1`, `MS_INVALIDATE=2`, `MS_SYNC=4`；
   - 参数校验：`addr` 页对齐、`length > 0`、flag 白名单且 `MS_SYNC`/`MS_ASYNC` 至少一个、
     `MS_INVALIDATE` 允许组合；否则 `-EINVAL`；长度/地址溢出 `-ENOMEM`。
