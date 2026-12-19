@@ -221,6 +221,7 @@ userland/            用户态源码（独立 CMake 工程，按世代分目录�
 configs/             入库默认/脚本专用配置（真值）
 var/                 [gitignored] 本机/本次实验配置物化
 Docs/                唯一文档中心（全部工程文档；不再有小写 docs/）
+  one-time-docs/     历史一次性文档归档（仅收已落地的一次性规划/切片记录，见 §6.3）
 build/               [gitignored] 统一编译中间树（kernel/userland/spdb/...）
 out/                 [gitignored] 发布产物与运行工作目录
 ```
@@ -505,6 +506,10 @@ GCC 本来能抓这类错误（`-Wclass-memaccess`），但它只在**类型可�
 - `Docs/LockDiscipline.md` = **锁的唯一总表**（分法/锁序/登记表；锁改动只改它，不改本文件）
 - 用户态路线图 = `Docs/SparrowOS_user_call/uabi_versioning_draft.md`（**当前主菜**，按需读取；版本纪律硬约束在本文 §9）
 - 设计草案 → `_draft.md`；编译 + 测试 + 冷却后才升 `_spec.md`（生命周期见工作区 `HISTORIAN.md`）
+- **`Docs/one-time-docs/` 的特殊性（历史一次性文档归档区）**：
+  - 专门接收 `var/architecture_hygiene_plan/` 等未入库的整改规划/一次性方案：一项整改实现落地后，将该规划文档迁入本目录，**实现一个迁入一个**（迁入即从 `var/` 移除，并随落地 work 同一 batch 入库）。
+  - 本目录文档是**基于某个历史切片的记录**，只对应其形成时的代码与指标；**不是现行契约、不得作为当前实现/审查依据**。代码树永远在演进，迁入后不要求与现状同步，也不得以「已过时」为由回改其历史内容。
+  - 目录名 `one-time-docs` 即用于显式警示上述性质；新规划/新设计草案不得直接写入本目录，仍按 `_draft.md` → 落地 → 归档的路径走。
 
 ---
 
