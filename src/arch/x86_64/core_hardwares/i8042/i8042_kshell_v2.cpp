@@ -192,23 +192,18 @@ int cmd_kbdinject(const line_t* line, exec_log_slice& out) {
 // ════════════════════════════════════════════════════════════════
 // kshell_v2 命令表 + 登记函数
 // ════════════════════════════════════════════════════════════════
-KSH_V2_INT_HANDLER(cmd_i8042regs_legacy, cmd_i8042regs)
-KSH_V2_INT_HANDLER(cmd_kbdstatus_legacy, cmd_kbdstatus)
-KSH_V2_INT_HANDLER(cmd_kbdmon_legacy, cmd_kbdmon)
-KSH_V2_INT_HANDLER(cmd_kbdled_legacy, cmd_kbdled)
-KSH_V2_INT_HANDLER(cmd_kbdinject_legacy, cmd_kbdinject)
 
 static const kshell_v2_cmd_t g_i8042_v2_command_table[] = {
     {"i8042regs", "i8042 controller STATUS/CTR registers",
-        cmd_i8042regs_legacy, command_risk_level_t::SAFE, false},
+        cmd_i8042regs, command_risk_level_t::SAFE, false},
     {"kbdstatus", "Keyboard system counters (present/events/LED)",
-        cmd_kbdstatus_legacy, command_risk_level_t::SAFE, false},
+        cmd_kbdstatus, command_risk_level_t::SAFE, false},
     {"kbdmon",    "Show last N key events (default 16)",
-        cmd_kbdmon_legacy,    command_risk_level_t::SAFE, false},
+        cmd_kbdmon,    command_risk_level_t::SAFE, false},
     {"kbdled",    "Request LED state: <caps|num|scroll> <on|off|toggle> | <0..7>",
-        cmd_kbdled_legacy,    command_risk_level_t::SAFE, false},
+        cmd_kbdled,    command_risk_level_t::SAFE, false},
     {"kbdinject", "Inject scan code in-guest (real IRQ1): <0x00..0xFF>",
-        cmd_kbdinject_legacy, command_risk_level_t::SAFE, false},
+        cmd_kbdinject, command_risk_level_t::SAFE, false},
 };
 
 static constexpr size_t I8042_V2_CMD_COUNT =

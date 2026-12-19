@@ -180,7 +180,6 @@ add_executable(kernel.elf
     #   · src/arch/x86_64/boot/panic_frame.cpp 归上面的 boot 组，不再重复列。
     src/utils/util.cpp
     src/utils/kintrin.cpp
-    src/os_error_definitions.cpp
     src/utils/bitmap.cpp
     src/utils/lock.cpp
     src/debug/kptrace.cpp

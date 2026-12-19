@@ -49,7 +49,7 @@ namespace blk {
  * 块设备操作的通用结果。
  *
  * 设计取向：
- *   · 不依赖 KURD / SRC_LOC —— 本头文件要能被 panic.elf、init.elf、宿主侧同时包含；
+ *   · 不依赖内核错误树 / SRC_LOC —— 本头文件要能被 panic.elf、init.elf、宿主侧同时包含；
  *   · code 表达“调用方该怎么做”，detail 保留设备原生状态供日志/取证；
  *   · stage 由驱动自定义，用于把“初始化第几步失败”带回去（NVMe 填 init_stage）。
  */

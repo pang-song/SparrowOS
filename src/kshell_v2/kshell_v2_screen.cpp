@@ -1555,11 +1555,11 @@ uint32_t level_color(uint8_t lvl)
 {
     switch (lvl)
     {
-        case level_code::FATAL:   return 0xFFFF4040;               // 亮红
-        case level_code::ERROR:   return 0xFFFF7070;               // 红
-        case level_code::WARNING: return 0xFFFFD040;               // 黄
-        case level_code::NOTICE:  return 0xFF60D0D0;               // 青
-        case level_code::INFO:    return 0xFFD0D0D0;               // 浅灰
+        case klog::level::FATAL:   return 0xFFFF4040;               // 亮红
+        case klog::level::ERROR:   return 0xFFFF7070;               // 红
+        case klog::level::WARNING: return 0xFFFFD040;               // 黄
+        case klog::level::NOTICE:  return 0xFF60D0D0;               // 青
+        case klog::level::INFO:    return 0xFFD0D0D0;               // 浅灰
         default:                  return 0xFFFFFFFF;               // 未知 → 白
     }
 }
@@ -1567,11 +1567,11 @@ const char* level_tag(uint8_t lvl)
 {
     switch (lvl)
     {
-        case level_code::FATAL:   return "FATAL";
-        case level_code::ERROR:   return "ERROR";
-        case level_code::WARNING: return "WARN";
-        case level_code::NOTICE:  return "NOTICE";
-        case level_code::INFO:    return "INFO";
+        case klog::level::FATAL:   return "FATAL";
+        case klog::level::ERROR:   return "ERROR";
+        case klog::level::WARNING: return "WARN";
+        case klog::level::NOTICE:  return "NOTICE";
+        case klog::level::INFO:    return "INFO";
         default:                  return "INV";
     }
 }

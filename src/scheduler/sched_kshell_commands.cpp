@@ -553,23 +553,18 @@ int cmd_kill_test(const line_t* line, exec_log_slice& out)
 }
 
 // ── 注册 ──────────────────────────────────────────────────────
-KSH_V2_INT_HANDLER(cmd_ps_legacy, cmd_ps)
-KSH_V2_INT_HANDLER(cmd_sleep_hres_legacy, cmd_sleep_hres)
-KSH_V2_INT_HANDLER(cmd_sleep_legacy, cmd_sleep)
-KSH_V2_INT_HANDLER(cmd_timer_selftest_legacy, cmd_timer_selftest)
-KSH_V2_INT_HANDLER(cmd_kill_test_legacy, cmd_kill_test)
 
 static const kshell_v2_cmd_t g_sched_v2_command_table[] = {
     {"ps", "List tasks: tid / state / cpu / ctx / name",
-        cmd_ps_legacy, command_risk_level_t::SAFE, false},
+        cmd_ps, command_risk_level_t::SAFE, false},
     {"sleep_hres", "High-res sleep latency probe: sleep_hres [req_us] [iters]",
-        cmd_sleep_hres_legacy, command_risk_level_t::SAFE, false},
+        cmd_sleep_hres, command_risk_level_t::SAFE, false},
     {"sleep", "One-shot pacing sleep: sleep <us 0..60000000>",
-        cmd_sleep_legacy, command_risk_level_t::SAFE, false},
+        cmd_sleep, command_risk_level_t::SAFE, false},
     {"timer_selftest", "Generic timer events: register / cancel_sync self-test",
-        cmd_timer_selftest_legacy, command_risk_level_t::SAFE, false},
+        cmd_timer_selftest, command_risk_level_t::SAFE, false},
     {"kill_test", "Kill a kthread (self-contained): kill_test <spin|sleep|queue|if0> <arm_us> [poll_us]",
-        cmd_kill_test_legacy, command_risk_level_t::WARNING, false},
+        cmd_kill_test, command_risk_level_t::WARNING, false},
 };
 
 static constexpr size_t SCHED_V2_CMD_COUNT =

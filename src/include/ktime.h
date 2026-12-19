@@ -1,7 +1,6 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
-#include "abi/os_error_definitions.h"
 #include "abi/arch_code.h"
 #include "exec_env_detect.h"
 #include "lib/Ktemplats.h"   // RBTreeIntrusive：每核时钟事件队列的轮子

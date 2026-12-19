@@ -206,7 +206,7 @@ int serial_init_stage2() {
     g_uart_runtime_service_create_lock.lock();
     if (g_uart_runtime_service_tid != INVALID_TID) {
         g_uart_runtime_service_create_lock.unlock();
-        return OS_SUCCESS;
+        return 0;
     }
 
     // 服务线程要读 g_uart_runtime_ring，必须在线程创建之前就发布好。
@@ -247,7 +247,7 @@ int serial_init_stage2() {
     }
     g_uart_runtime_service_tid = tid;
     g_uart_runtime_service_create_lock.unlock();
-    return OS_SUCCESS;
+    return 0;
 }
 
 // polling_putc / polling_puts 已移入 serial_module（三端共用，见

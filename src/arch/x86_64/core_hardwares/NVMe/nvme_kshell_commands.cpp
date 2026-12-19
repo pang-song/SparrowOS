@@ -779,11 +779,10 @@ int cmd_nvme(const line_t* line, exec_log_slice& out)
     return 0;
 }
 
-KSH_V2_INT_HANDLER(cmd_nvme_legacy, cmd_nvme)
 
 const kshell_v2_cmd_t g_nvme_v2_command_table[] = {
     {"nvme", "NVMe controller diagnostics <list|regs|online|offline|shutdown|pin|unpin>",
-        cmd_nvme_legacy, command_risk_level_t::SAFE, false},
+        cmd_nvme, command_risk_level_t::SAFE, false},
 };
 
 void register_nvme_kshell_v2_commands()

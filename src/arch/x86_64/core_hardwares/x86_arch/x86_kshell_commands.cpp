@@ -626,22 +626,6 @@ int cmd_date(const line_t* line, exec_log_slice& out) {
     return 0;
 }
 
-KSH_V2_INT_HANDLER(cmd_cpuid_legacy, cmd_cpuid)
-KSH_V2_INT_HANDLER(cmd_cpuinfo_legacy, cmd_cpuinfo)
-KSH_V2_INT_HANDLER(cmd_rdmsr_legacy, cmd_rdmsr)
-KSH_V2_INT_HANDLER(cmd_wrmsr_legacy, cmd_wrmsr)
-KSH_V2_INT_HANDLER(cmd_rdtsc_legacy, cmd_rdtsc)
-KSH_V2_INT_HANDLER(cmd_inb_legacy, cmd_inb)
-KSH_V2_INT_HANDLER(cmd_inw_legacy, cmd_inw)
-KSH_V2_INT_HANDLER(cmd_inl_legacy, cmd_inl)
-KSH_V2_INT_HANDLER(cmd_outb_legacy, cmd_outb)
-KSH_V2_INT_HANDLER(cmd_outw_legacy, cmd_outw)
-KSH_V2_INT_HANDLER(cmd_outl_legacy, cmd_outl)
-KSH_V2_INT_HANDLER(cmd_apic_legacy, cmd_apic)
-KSH_V2_INT_HANDLER(cmd_cr_legacy, cmd_cr)
-KSH_V2_INT_HANDLER(cmd_fpu_legacy, cmd_fpu)
-KSH_V2_INT_HANDLER(cmd_hpet_legacy, cmd_hpet)
-KSH_V2_INT_HANDLER(cmd_date_legacy, cmd_date)
 
 // ════════════════════════════════════════════════════════════════
 // kshell_v2 命令表 + 登记函数
@@ -651,41 +635,41 @@ KSH_V2_INT_HANDLER(cmd_date_legacy, cmd_date)
 
 static const kshell_v2_cmd_t g_x86_v2_command_table[] = {
     {"cpuid",    "CPUID query <leaf> [subleaf]",
-        cmd_cpuid_legacy,    command_risk_level_t::SAFE, false},
+        cmd_cpuid,    command_risk_level_t::SAFE, false},
     {"cpuinfo",  "CPU comprehensive info",
-        cmd_cpuinfo_legacy,  command_risk_level_t::SAFE, false},
+        cmd_cpuinfo,  command_risk_level_t::SAFE, false},
     // 2026-12-07 实机事故：读一个未实现的 MSR（0x60，LBR CORE_TO 区间，
     // i5-1135G7 上没有）→ #GP → 整机 panic。内核没有 exception table，这种
     // 访问没有任何回收路径，所以「读 MSR」不是只读安全操作：它能把机器打崩，
     // 代价是一次 53 s 的全量转储 + 重启。降为 DANGEROUS + 二次确认。
     {"rdmsr",    "Read MSR <address> (unimplemented MSR => #GP => panic)",
-        cmd_rdmsr_legacy,    command_risk_level_t::DANGEROUS, true},
+        cmd_rdmsr,    command_risk_level_t::DANGEROUS, true},
     {"wrmsr",    "Write MSR <address> <value> (same #GP hazard as rdmsr)",
-        cmd_wrmsr_legacy,    command_risk_level_t::DANGEROUS, true},
+        cmd_wrmsr,    command_risk_level_t::DANGEROUS, true},
     {"rdtsc",    "Read timestamp counter",
-        cmd_rdtsc_legacy,    command_risk_level_t::SAFE, false},
+        cmd_rdtsc,    command_risk_level_t::SAFE, false},
     {"hpet",     "HPET timer query",
-        cmd_hpet_legacy,     command_risk_level_t::SAFE, false},
+        cmd_hpet,     command_risk_level_t::SAFE, false},
     {"date",     "Wall clock: epoch + UTC + mono_us",
-        cmd_date_legacy,     command_risk_level_t::SAFE, false},
+        cmd_date,     command_risk_level_t::SAFE, false},
     {"inb",      "Read IO port byte <port> [count]",
-        cmd_inb_legacy,      command_risk_level_t::SAFE, false},
+        cmd_inb,      command_risk_level_t::SAFE, false},
     {"inw",      "Read IO port word <port>",
-        cmd_inw_legacy,      command_risk_level_t::SAFE, false},
+        cmd_inw,      command_risk_level_t::SAFE, false},
     {"inl",      "Read IO port dword <port>",
-        cmd_inl_legacy,      command_risk_level_t::SAFE, false},
+        cmd_inl,      command_risk_level_t::SAFE, false},
     {"outb",     "Write IO port byte <port> <value>",
-        cmd_outb_legacy,     command_risk_level_t::SAFE, false},
+        cmd_outb,     command_risk_level_t::SAFE, false},
     {"outw",     "Write IO port word <port> <value>",
-        cmd_outw_legacy,     command_risk_level_t::SAFE, false},
+        cmd_outw,     command_risk_level_t::SAFE, false},
     {"outl",     "Write IO port dword <port> <value>",
-        cmd_outl_legacy,     command_risk_level_t::SAFE, false},
+        cmd_outl,     command_risk_level_t::SAFE, false},
     {"apic",     "APIC status query",
-        cmd_apic_legacy,     command_risk_level_t::SAFE, false},
+        cmd_apic,     command_risk_level_t::SAFE, false},
     {"cr",       "Read control register <0|2|3|4>",
-        cmd_cr_legacy,       command_risk_level_t::SAFE, false},
+        cmd_cr,       command_risk_level_t::SAFE, false},
     {"fpu",      "FPU/xstate template + per-CPU XCR0 snapshot",
-        cmd_fpu_legacy,      command_risk_level_t::SAFE, false},
+        cmd_fpu,      command_risk_level_t::SAFE, false},
 };
 
 static constexpr size_t X86_V2_CMD_COUNT =

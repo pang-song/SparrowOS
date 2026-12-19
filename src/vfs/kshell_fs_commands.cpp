@@ -699,31 +699,23 @@ int cmd_cat(const line_t* line, exec_log_slice& out)
     return failed ? fail_ret : 0;
 }
 
-KSH_V2_INT_HANDLER(cmd_pwd_legacy, cmd_pwd)
-KSH_V2_INT_HANDLER(cmd_cd_legacy, cmd_cd)
-KSH_V2_INT_HANDLER(cmd_ls_legacy, cmd_ls)
-KSH_V2_INT_HANDLER(cmd_mkdir_legacy, cmd_mkdir)
-KSH_V2_INT_HANDLER(cmd_rmdir_legacy, cmd_rmdir)
-KSH_V2_INT_HANDLER(cmd_touch_legacy, cmd_touch)
-KSH_V2_INT_HANDLER(cmd_rm_legacy, cmd_rm)
-KSH_V2_INT_HANDLER(cmd_cat_legacy, cmd_cat)
 
 const kshell_v2_cmd_t g_fs_v2_command_table[] = {
-    {"pwd", "Print session cwd", cmd_pwd_legacy,
+    {"pwd", "Print session cwd", cmd_pwd,
      command_risk_level_t::SAFE, false},
-    {"cd", "Change session cwd: cd [path] (no arg = $HOME)", cmd_cd_legacy,
+    {"cd", "Change session cwd: cd [path] (no arg = $HOME)", cmd_cd,
      command_risk_level_t::SAFE, false},
-    {"ls", "List directory entries: ls [-a] [-l] [-h] [path]", cmd_ls_legacy,
+    {"ls", "List directory entries: ls [-a] [-l] [-h] [path]", cmd_ls,
      command_risk_level_t::SAFE, false},
-    {"mkdir", "Create a directory (0755, no -p): mkdir <path>", cmd_mkdir_legacy,
+    {"mkdir", "Create a directory (0755, no -p): mkdir <path>", cmd_mkdir,
      command_risk_level_t::WARNING, false},
     {"rmdir", "Remove an empty directory (refuses session cwd): rmdir <path>",
-     cmd_rmdir_legacy, command_risk_level_t::WARNING, false},
+     cmd_rmdir, command_risk_level_t::WARNING, false},
     {"touch", "Ensure a file exists (no truncate, no mtime update): touch <path>",
-     cmd_touch_legacy, command_risk_level_t::WARNING, false},
-    {"rm", "Remove a file (not directories): rm <path>", cmd_rm_legacy,
+     cmd_touch, command_risk_level_t::WARNING, false},
+    {"rm", "Remove a file (not directories): rm <path>", cmd_rm,
      command_risk_level_t::WARNING, false},
-    {"cat", "Print file text content: cat <path>", cmd_cat_legacy,
+    {"cat", "Print file text content: cat <path>", cmd_cat,
      command_risk_level_t::SAFE, false},
 };
 

@@ -242,7 +242,7 @@ const kshell_v2_help_t g_help_texts[] = {
       "  · size 必须 >0 且为 4KB 的整数倍（否则报错拒绝）；numa 固定 0。\n"
       "  · align_log2 可选：给定时必须是 12~30（2^12~2^30 对齐），越界即拒绝；不给默认 0（自然对齐）。\n"
       "  · 用法行里的第 3 个可选参数 [type] 代码并未解析（多余 token 被忽略），分配类型恒为 kernel_pinned。\n"
-      "  · 副作用：占用物理页，需自行用 pfree 释放；失败时返回底层一手 KURD 并打印 result/reason。" },
+      "  · 副作用：占用物理页，需自行用 pfree 释放；失败时返回底层负 errno 并打印符号名。" },
 
     { "pfree",
       "pfree <phyaddr> <size_bytes>\n"
@@ -314,7 +314,7 @@ const kshell_v2_help_t g_help_texts[] = {
       "为物理区间 [phyaddr, +size) 自动挑一段内核虚拟地址并建立可读写映射，打印得到的 vaddr。\n"
       "  · 与 pmap 的区别：pmap 由你指定 vaddr，dmap 由 VM 表 alloc_available_space 自动分配地址。\n"
       "  · npages=size>>12、ppn=pa>>12；access 固定 kernel RW（不可执行）。\n"
-      "  · 失败（地址无效/空间不足）返回 KURD 并打印 'dmap failed'。" },
+      "  · 失败（地址无效/空间不足）返回负 errno 并打印 'dmap failed'。" },
 
     { "stackalloc",
       "stackalloc <pages_count>\n"
@@ -429,7 +429,7 @@ const kshell_v2_help_t g_help_texts[] = {
       "  · online：UNINIT → device_init → READY（重建队列/namespace/BAR）。\n"
       "    READY 幂等 NOOP；SHUTDOWN 拒绝（跨映像复活归 panic.elf / 重启）。\n"
       "  · pin/unpin：诊断桩，模拟「有 FS 挂载钉住本控制器」。pin 成功后\n"
-      "    offline/shutdown 会被拒绝（reason=fs_mounted），直到 unpin；\n"
+      "    offline/shutdown 会被拒绝（-EBUSY），直到 unpin；\n"
       "    与未来 rfs_trimmed 挂载共用同一本 fs_pin_count 账。\n"
       "  · idx 缺省为 0。OFFLINING/SHUTTING_DOWN 允许读，但会先提示瞬态。\n"
       "  · BAR0 未映射（head_regs 为空或 bar_intervals[0].vpn==0）时拒绝读寄存器；\n"

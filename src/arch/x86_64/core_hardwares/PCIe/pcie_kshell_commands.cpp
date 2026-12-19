@@ -1163,12 +1163,11 @@ int cmd_lspci(const line_t* line, exec_log_slice& out)
 
 // ── kshell 命令表 ────────────────────────────────────────────────
 
-KSH_V2_INT_HANDLER(cmd_lspci_legacy, cmd_lspci)
 
 const kshell_v2_cmd_t g_pcie_v2_command_table[] = {
     {"lspci",
      "PCIe ECAM diagnostic: list / -s BDF / -f raw|parse|both / -v..-vvv / -B",
-     cmd_lspci_legacy, command_risk_level_t::SAFE, false},
+     cmd_lspci, command_risk_level_t::SAFE, false},
 };
 
 void register_pcie_kshell_v2_commands()

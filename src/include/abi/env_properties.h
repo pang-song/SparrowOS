@@ -40,7 +40,7 @@ struct page_alloc_env_t{//分配的是物理地址
 #  define ENV_PRINTF_LIKE(fmt_idx,arg_idx)
 #endif
 /*──── 日志 ───────────────────────────────────────────────
-   level 取值与 abi/os_error_definitions.h 的 level_code 一致（C 侧不能 include
+   level 取值与 log/printk.h 的 klog::level 一致（C 侧不能 include
    那份 C++ 头，故在此重复定义）。 */
 typedef uint8_t log_level_t;
 #define LOG_LEVEL_INVALID 0

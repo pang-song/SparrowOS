@@ -36,7 +36,6 @@
  */
 #include <cstdarg>
 #include <stdint.h>
-#include "abi/os_error_definitions.h"
 #include "util/lock.h"
 #include "log/vprintkv2.h"   // 共用纯格式化核心（freestanding，kernel/init/宿主三方共用）
 
@@ -53,10 +52,18 @@ uint64_t now_ts_us();
 namespace klog
 {
 
-// —— 级别：复用 abi/os_error_definitions.h 的 level_code ——
+// —— 日志级别（唯一内核日志级别定义；与 C 侧 LOG_LEVEL_* 数值一致）——
 //    INVALID=0 < INFO=1 < NOTICE=2 < WARNING=3 < ERROR=4 < FATAL=5
 using level_t = uint8_t;
-namespace level = level_code;
+namespace level
+{
+constexpr level_t INVALID = 0;
+constexpr level_t INFO    = 1;
+constexpr level_t NOTICE  = 2;
+constexpr level_t WARNING = 3;
+constexpr level_t ERROR   = 4;
+constexpr level_t FATAL   = 5;
+}  // namespace level
 
 // 单行上限 LOG_LINE_MAX 随核心头 log/vprintkv2.h 一并提供（双向共用同一常量）。
 // 格式化核心 vprintkv2 亦见 log/vprintkv2.h（独立 TU、freestanding、双向共用）。
@@ -99,16 +106,9 @@ void vprintk(level_t level, const log_sink* sink, const char* fmt, va_list ap);
 
 void printk(level_t level, const char* fmt, ...) KLOG_PRINTF_ATTR(2, 3);
 
-// ——— KURD_t 结构化文本（迁移自 kout::operator<<(KURD_t)）———
-// 产出 "[level:X][result:Y][err_domain:Z][module_code:W][event:0xHH]"；返回写入字节数。
-uint32_t kurd_to_text(char* buf, uint32_t cap, const KURD_t& kurd);
-// 以 kurd.level 为该条记录的级别落环（等价旧 bsp_kout << kurd）。
-void printk_kurd(const KURD_t& kurd);
-
 // ——— panic 旁路：不取 printk 锁（crash 现场可能正持锁），单写者前提 ———
 // 落环（kernel_ring，无锁）+ 若 GOP 文本就绪则同步上屏；禁止在普通路径使用。
 void panic_printk(const char* fmt, ...) KLOG_PRINTF_ATTR(1, 2);
-void panic_printk_kurd(const KURD_t& kurd);
 
 // ——— early：特殊路径，【禁止】另起 formatter / 独立 API（early 全部 INFO）———
 // 实现：对 ring / 屏 / polling UART 等【多组 vprintk】，每组各一次临界区。
@@ -120,7 +120,7 @@ void early_printk(const char* fmt, ...) KLOG_PRINTF_ATTR(1, 2);
 struct log_rec_hdr
 {
     uint16_t len;     // body 字节数（emit 时回填）
-    uint8_t  level;   // level_code
+    uint8_t  level;   // klog::level_t
     uint8_t  _rsv;    // 对齐保留
     uint32_t seq;     // 单调序号（回绕/丢失检测）
     uint64_t ts_us;   // 记录时间戳（微秒）；0 = 无时基

@@ -152,7 +152,7 @@ void env_log(void* /*ctx*/, log_level_t level, const char* fmt, ...)
     if (n >= (uint32_t)sizeof(buf)) n = (uint32_t)sizeof(buf) - 1;
     buf[n] = '\0';
 
-    /* log_level_t 与 klog::level_code 数值同域（1..5），0 视为 INFO。 */
+    /* log_level_t 与 klog::level 数值同域（1..5），0 视为 INFO。 */
     const klog::level_t lv = (level >= LOG_LEVEL_INFO && level <= LOG_LEVEL_FATAL)
                                  ? static_cast<klog::level_t>(level)
                                  : klog::level::INFO;

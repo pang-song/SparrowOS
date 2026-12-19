@@ -22,6 +22,7 @@
  *   · 页分配失败 / 状态非 ok 都要显式打印并释放，不留半状态。
  */
 #include "shell/kshell_v2.h"
+#include <cerrno>
 #include "shell/kshell_commands.h"          // token_to_uint64
 #include "log/exec_log_slice.h"
 #include "util/OS_utils.h"                  // strlen_in_kernel / strcmp_in_kernel
@@ -652,7 +653,7 @@ void blk_wt(const line_t* line, exec_log_slice& out)
     (void)FreePagesAllocator::free(pa, alloc_bytes);
 }
 
-KURD_t cmd_blk(const line_t* line, exec_log_slice& out)
+int cmd_blk(const line_t* line, exec_log_slice& out)
 {
     if (line->token_count < 2) {
         out.print(klog::level::ERROR,
@@ -663,7 +664,7 @@ KURD_t cmd_blk(const line_t* line, exec_log_slice& out)
                   "        blk swap <ctrl_index> <ns_index> <first_lba>\n"
                   "        blk wt <ctrl_index> <ns_index> <part_first_lba> <rel_lba> "
                   "<count>   (DANGEROUS)\n");
-        return KURD_t{};
+        return -EINVAL;
     }
     if (tok_is(line->tokens[1], "list")) {
         blk_list(out);
@@ -677,8 +678,9 @@ KURD_t cmd_blk(const line_t* line, exec_log_slice& out)
         blk_wt(line, out);
     } else {
         out.print(klog::level::ERROR, "[ERROR] blk: unknown subcommand\n");
+        return -EINVAL;
     }
-    return KURD_t{};
+    return 0;
 }
 
 const kshell_v2_cmd_t g_blk_v2_command_table[] = {

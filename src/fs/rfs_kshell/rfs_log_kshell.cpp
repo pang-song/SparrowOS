@@ -312,20 +312,17 @@ int cmd_reset(const line_t* line, exec_log_slice& out)
     __builtin_unreachable();
 }
 
-KSH_V2_INT_HANDLER(cmd_log_legacy, cmd_log)
-KSH_V2_INT_HANDLER(cmd_kglog_legacy, cmd_kglog)
-KSH_V2_INT_HANDLER(cmd_reset_legacy, cmd_reset)
 
 const kshell_v2_cmd_t g_rfs_log_v2_command_table[] = {
     {"log",
      "RavenFS kernel log volume <status|mount|flush>",
-     cmd_log_legacy, command_risk_level_t::SAFE, false},
+     cmd_log, command_risk_level_t::SAFE, false},
     {"kglog",
      "Dump kernel ring to <X:>/abs (default_kglog_path when omitted)",
-     cmd_kglog_legacy, command_risk_level_t::SAFE, false},
+     cmd_kglog, command_risk_level_t::SAFE, false},
     {"reset",
      "Finalize kernel log volume, then reset (never returns to kshell)",
-     cmd_reset_legacy, command_risk_level_t::DANGEROUS, true},
+     cmd_reset, command_risk_level_t::DANGEROUS, true},
 };
 
 } // namespace

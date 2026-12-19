@@ -2,7 +2,6 @@
 #include <stdint.h>
 #include "fixed_interrupt_vectors.h"
 #include "arch/x86_64/abi/pt_regs.h"
-#include "abi/os_error_definitions.h"
 #include "abi/arch_code.h"
 extern void (*global_ipi_handler)();
 typedef void (*soft_interrupt_func_t)(x64_standard_context_v2* context);

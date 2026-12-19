@@ -651,23 +651,18 @@ int cmd_kill(const line_t* line, exec_log_slice& out)
 /* ── 注册 ──────────────────────────────────────────────────────── */
 namespace {
 
-KSH_V2_INT_HANDLER(cmd_run_legacy, cmd_run)
-KSH_V2_INT_HANDLER(cmd_wait_legacy, cmd_wait)
-KSH_V2_INT_HANDLER(cmd_procs_legacy, cmd_procs)
-KSH_V2_INT_HANDLER(cmd_logs_legacy, cmd_logs)
-KSH_V2_INT_HANDLER(cmd_kill_legacy, cmd_kill)
 
 const kshell_v2_cmd_t g_proc_v2_command_table[] = {
     {"run", "Spawn user island asynchronously: run <path> [args...] [--mt_cpu_mask 0x<hex>]",
-     cmd_run_legacy, command_risk_level_t::WARNING, false},
+     cmd_run, command_risk_level_t::WARNING, false},
     {"wait", "Wait for tid, print evidence, reap and dump stdio: wait <tid> <max_us>",
-     cmd_wait_legacy, command_risk_level_t::SAFE, false},
+     cmd_wait, command_risk_level_t::SAFE, false},
     {"procs", "List kshell-spawned islands: tid / path / state / exit / elapsed",
-     cmd_procs_legacy, command_risk_level_t::SAFE, false},
+     cmd_procs, command_risk_level_t::SAFE, false},
     {"logs", "Dump island stdout/stderr by tid: logs <tid>",
-     cmd_logs_legacy, command_risk_level_t::SAFE, false},
+     cmd_logs, command_risk_level_t::SAFE, false},
     {"kill", "Request async stop for kshell-spawned island: kill <tid>",
-     cmd_kill_legacy, command_risk_level_t::WARNING, false},
+     cmd_kill, command_risk_level_t::WARNING, false},
 };
 
 constexpr size_t PROC_V2_CMD_COUNT =

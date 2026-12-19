@@ -377,11 +377,11 @@ const char* level_tag(uint8_t lvl)
 {
     switch (lvl)
     {
-        case level_code::FATAL:   return "FATAL";
-        case level_code::ERROR:   return "ERROR";
-        case level_code::WARNING: return "WARN";
-        case level_code::NOTICE:  return "NOTICE";
-        case level_code::INFO:    return "INFO";
+        case klog::level::FATAL:   return "FATAL";
+        case klog::level::ERROR:   return "ERROR";
+        case klog::level::WARNING: return "WARN";
+        case klog::level::NOTICE:  return "NOTICE";
+        case klog::level::INFO:    return "INFO";
         default:                  return "INV";
     }
 }

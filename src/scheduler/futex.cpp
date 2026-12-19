@@ -17,7 +17,6 @@
 #include "Scheduler/kill_waiter.h"
 #include "Scheduler/process.h"
 #include "abi/usercall_abi.h"
-#include "abi/os_error_definitions.h"
 #include "arch/x86_64/Interrupt_system/Interrupt.h"  // TOKEN_FLAG_MASK_TOKEN_SCHEDULE
 #include "arch/x86_64/cpuid_intel.h"                // fast_get_processor_id
 #include "boot/panic_v2.h"

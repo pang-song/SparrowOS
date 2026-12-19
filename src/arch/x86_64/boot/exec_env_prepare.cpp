@@ -223,9 +223,9 @@ static void init_output_subsystem(void)
 
     {
         Vec2i font_vec = {.x = 8, .y = 16};   // unifont 半角格（内联 unifont，0~0x7F；2026-09-24 换装）
-        auto tx_rc = textconsole_GoP::Init((const unsigned char*)unifont_plane0,
-                                           font_vec, 0x00ffffffff, 0);
-        if (tx_rc.result != result_code::SUCCESS)
+        int tx_rc = textconsole_GoP::Init((const unsigned char*)unifont_plane0,
+                                          font_vec, 0x00ffffffff, 0);
+        if (tx_rc < 0)
             boot_halt(SRC_LOC());
         textconsole_GoP::Clear();
         serial_init_stage1();

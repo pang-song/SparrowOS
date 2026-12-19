@@ -66,11 +66,10 @@ int cmd_bdevstat(const line_t* line, exec_log_slice& out)
     return 0;
 }
 
-KSH_V2_INT_HANDLER(cmd_bdevstat_legacy, cmd_bdevstat)
 
 const kshell_v2_cmd_t g_bdevstat_v2_command_table[] = {
     {"bdevstat", "Read-only bdev counters <bdevstat [reset]>",
-        cmd_bdevstat_legacy, command_risk_level_t::SAFE, false},
+        cmd_bdevstat, command_risk_level_t::SAFE, false},
 };
 
 } // namespace

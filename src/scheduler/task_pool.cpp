@@ -14,7 +14,7 @@ int task_pool::Init()
     new (&lock) spinrwlock_cpp_t();
     new (&m_tree) Ktemplats::RBTree<task, task_tid_compare>();
     new (&g_next_tid) u64ka();
-    return OS_SUCCESS;
+    return 0;
 }
 
 task* task_pool::get_by_tid(uint64_t tid, int& rc)

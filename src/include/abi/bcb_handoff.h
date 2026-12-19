@@ -4,7 +4,7 @@
 // ════════════════════════════════════════════════════════════════
 // bcb_handoff — init.elf → kernel.elf 的 BCB 位图交接契约
 //
-// 这是两个世界唯一的字节级契约（KURD-free，两世界都 include）：
+// 这是两个世界唯一的字节级契约（不依赖内核错误体系，两世界都 include）：
 //   - init.elf 用独立的纯幼年 BCB 分配器产出此描述数组 + 穿越位图
 //   - kernel.elf 用 BCB_fnd_V5 收养（inherit_init + fold_up_from_leaves）
 //     并按自己的节奏执行成年仪式（fold_up_from_leaves）

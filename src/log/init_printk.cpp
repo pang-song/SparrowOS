@@ -19,7 +19,6 @@
 #include "kcirclebufflogMgr.h"           // DmesgRingBuffer_v2 / log_record_head_compressed
 #include "abi/kring_soul.h"              // DmesgRing_handoff
 #include "abi/asset_names.h"             // asset_names::ring_log
-#include "abi/os_error_definitions.h"    // level_code
 #include "boot/asset_view.h"             // asset_find
 #include "memory/main_phyaddr_access_window.h"  // PHYACC_VA
 #include "arch/x86_64/core_hardwares/PortDriver.h"  // polling_puts
@@ -101,7 +100,7 @@ void init_printk(const char* fmt, ...)
     uint64_t seq = 0;
     if (g_ring) {
         log_record_head_compressed h =
-            g_ring->write_record(buf, (uint16_t)n, (uint8_t)level_code::INFO,
+            g_ring->write_record(buf, (uint16_t)n, (uint8_t)klog::level::INFO,
                                  now_ts_us());
         ts  = h.ts_us;
         seq = h.record_seq;

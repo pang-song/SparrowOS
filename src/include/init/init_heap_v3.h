@@ -6,7 +6,7 @@
 // init_heap_v3 — init.elf / panic.elf 共用的单堆伴侣分配器
 //               （类名带 init 是历史；算法本身与「哪个世界」无关）
 //
-// 复刻 kernel 侧 kpoolmemmgr HCB_v2.1 现行位图扫描算法（摘去 KURD）：
+// 复刻 kernel 侧 kpoolmemmgr HCB_v2.1 现行位图扫描算法：
 //   - 8B/bit flat bitmap   (vs 3×2^N buddy tree)
 //   - 8B data_meta         (vs 16B buddy_meta)
 //   - next-fit scan + scan_cache

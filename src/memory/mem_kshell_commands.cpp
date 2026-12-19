@@ -838,57 +838,41 @@ int cmd_tlbstat(const line_t* line, exec_log_slice& out) {
 // ════════════════════════════════════════════════════════════════
 
 namespace {
-KSH_V2_INT_HANDLER(cmd_palloc_legacy, cmd_palloc)
-KSH_V2_INT_HANDLER(cmd_pfree_legacy, cmd_pfree)
-KSH_V2_INT_HANDLER(cmd_valloc_legacy, cmd_valloc)
-KSH_V2_INT_HANDLER(cmd_vfree_legacy, cmd_vfree)
-KSH_V2_INT_HANDLER(cmd_pread_legacy, cmd_pread)
-KSH_V2_INT_HANDLER(cmd_pwrite_legacy, cmd_pwrite)
-KSH_V2_INT_HANDLER(cmd_pmap_legacy, cmd_pmap)
-KSH_V2_INT_HANDLER(cmd_punmap_legacy, cmd_punmap)
-KSH_V2_INT_HANDLER(cmd_dmap_legacy, cmd_dmap)
-KSH_V2_INT_HANDLER(cmd_stackalloc_legacy, cmd_stackalloc)
-KSH_V2_INT_HANDLER(cmd_kvread_legacy, cmd_kvread)
-KSH_V2_INT_HANDLER(cmd_kvwrite_legacy, cmd_kvwrite)
-KSH_V2_INT_HANDLER(cmd_phymem_legacy, cmd_phymem)
-KSH_V2_INT_HANDLER(cmd_vminfo_legacy, cmd_vminfo)
-KSH_V2_INT_HANDLER(cmd_meminfo_legacy, cmd_meminfo)
-KSH_V2_INT_HANDLER(cmd_tlbstat_legacy, cmd_tlbstat)
 }
 
 static const kshell_v2_cmd_t g_mem_v2_command_table[] = {
     {"palloc",     "Allocate physical pages [size align_log2]",
-        cmd_palloc_legacy,      command_risk_level_t::SAFE, false},
+        cmd_palloc,      command_risk_level_t::SAFE, false},
     {"pfree",      "Free physical pages <phyaddr> <size>",
-        cmd_pfree_legacy,       command_risk_level_t::SAFE, false},
+        cmd_pfree,       command_risk_level_t::SAFE, false},
     {"valloc",     "Allocate virtual pages [count align_log2]",
-        cmd_valloc_legacy,      command_risk_level_t::SAFE, false},
+        cmd_valloc,      command_risk_level_t::SAFE, false},
     {"vfree",      "Free virtual pages <vaddr> <count>",
-        cmd_vfree_legacy,       command_risk_level_t::SAFE, false},
+        cmd_vfree,       command_risk_level_t::SAFE, false},
     {"pread",      "Read physical memory <phyaddr> <size> [hex/dec/ascii]",
-        cmd_pread_legacy,       command_risk_level_t::SAFE, false},
+        cmd_pread,       command_risk_level_t::SAFE, false},
     {"pwrite",     "Write physical memory <phyaddr> <value> [size]",
-        cmd_pwrite_legacy,      command_risk_level_t::SAFE, false},
+        cmd_pwrite,      command_risk_level_t::SAFE, false},
     {"pmap",       "Map physical→virtual <phyaddr> <vaddr|0> <size> [access]",
-        cmd_pmap_legacy,        command_risk_level_t::SAFE, false},
+        cmd_pmap,        command_risk_level_t::SAFE, false},
     {"punmap",     "Unmap virtual mapping <vaddr> <size>",
-        cmd_punmap_legacy,      command_risk_level_t::SAFE, false},
+        cmd_punmap,      command_risk_level_t::SAFE, false},
     {"dmap",       "Direct physical map <phyaddr> <size>",
-        cmd_dmap_legacy,        command_risk_level_t::SAFE, false},
+        cmd_dmap,        command_risk_level_t::SAFE, false},
     {"stackalloc", "Allocate kernel stack <pages_count>",
-        cmd_stackalloc_legacy,  command_risk_level_t::SAFE, false},
+        cmd_stackalloc,  command_risk_level_t::SAFE, false},
     {"kvread",      "Read kernel virtual memory <vaddr> <size> [fmt]",
-        cmd_kvread_legacy,      command_risk_level_t::DANGEROUS, true},
+        cmd_kvread,      command_risk_level_t::DANGEROUS, true},
     {"kvwrite",     "Write kernel virtual memory <vaddr> <value> [size]",
-        cmd_kvwrite_legacy,     command_risk_level_t::DANGEROUS, true},
+        cmd_kvwrite,     command_risk_level_t::DANGEROUS, true},
     {"phymem",      "Print physical memory segment table",
-        cmd_phymem_legacy,      command_risk_level_t::SAFE, false},
+        cmd_phymem,      command_risk_level_t::SAFE, false},
     {"vminfo",      "Print VM interval mapping table",
-        cmd_vminfo_legacy,      command_risk_level_t::SAFE, false},
+        cmd_vminfo,      command_risk_level_t::SAFE, false},
     {"meminfo",     "Memory resource snapshot: FPA / heap / MMU [-v for detail]",
-        cmd_meminfo_legacy,     command_risk_level_t::SAFE, false},
+        cmd_meminfo,     command_risk_level_t::SAFE, false},
     {"tlbstat",    "User AS targeted TLB shootdown stats: tlbstat [reset]",
-        cmd_tlbstat_legacy,     command_risk_level_t::SAFE, false},
+        cmd_tlbstat,     command_risk_level_t::SAFE, false},
 };
 
 static constexpr size_t MEM_V2_CMD_COUNT =

@@ -20,6 +20,7 @@
 //   结尾用一条 WARNING 汇总被拒行数（避免大文件刷屏），不阻塞 kshell。
 // ════════════════════════════════════════════════════════════════
 #include "shell/kshell_env.h"
+#include <cerrno>
 
 #include "shell/kshell_v2.h"
 #include "log/exec_log_slice.h"
@@ -36,12 +37,6 @@ namespace {
 kshell_env::env_table g_session_env;
 
 constexpr const char* kSeedPath = "/etc/environment";
-
-KURD_t env_cmd_fail()
-{
-    return KURD_t(result_code::FAIL, 0, module_code::INFRA,
-                  0x01, 0, level_code::ERROR, err_domain::CORE_MODULE);
-}
 
 /* token 非 NUL 结尾（词法器只是原地分词，末尾通常有 NUL，但这里按 len
  * 复制更稳妥）；溢出返回 false。 */
@@ -195,17 +190,17 @@ void kshell_session_env_load()
 namespace {
 
 /* env [KEY]：无参数列出全部 KEY=VALUE（已按 key 升序）；带 KEY 精确读单条。 */
-KURD_t cmd_env(const line_t* line, exec_log_slice& out)
+int cmd_env(const line_t* line, exec_log_slice& out)
 {
     if (line == nullptr) {
         out.print(klog::level::ERROR, "usage: env [KEY]\n");
-        return env_cmd_fail();
+        return -EINVAL;
     }
     if (line->token_count == 1) {
         for (uint32_t i = 0; i < g_session_env.count; ++i) {
             out.print(klog::level::INFO, "%s\n", g_session_env.entries[i]);
         }
-        return KURD_t{};
+        return 0;
     }
     if (line->token_count == 2) {
         char key[kshell_env::MAX_ENTRY_BYTES];
@@ -214,69 +209,68 @@ KURD_t cmd_env(const line_t* line, exec_log_slice& out)
             !kshell_env::valid_key(key, klen)) {
             out.print(klog::level::ERROR,
                       "env: invalid KEY (non-empty, no '=', <=254 bytes)\n");
-            return env_cmd_fail();
+            return -EINVAL;
         }
         const char* e = kshell_env::find_entry(g_session_env, key, klen);
         if (e == nullptr) {
             out.print(klog::level::ERROR, "env: %s not set\n", key);
-            return env_cmd_fail();
+            return -ENOENT;
         }
         out.print(klog::level::INFO, "%s\n", e);
-        return KURD_t{};
+        return 0;
     }
     out.print(klog::level::ERROR, "usage: env [KEY]\n");
-    return env_cmd_fail();
+    return -EINVAL;
 }
 
 /* setenv KEY=VALUE：新增或替换；满/超长/格式非法拒绝。 */
-KURD_t cmd_setenv(const line_t* line, exec_log_slice& out)
+int cmd_setenv(const line_t* line, exec_log_slice& out)
 {
     if (line == nullptr || line->token_count != 2) {
         out.print(klog::level::ERROR, "usage: setenv <KEY=VALUE>\n");
-        return env_cmd_fail();
+        return -EINVAL;
     }
     const token_t& tk = line->tokens[1];
     if (tk.len >= kshell_env::MAX_ENTRY_BYTES) {
         out.print(klog::level::ERROR,
                   "setenv: entry too long (max 255 chars + NUL)\n");
-        return env_cmd_fail();
+        return -ENAMETOOLONG;
     }
     char entry[kshell_env::MAX_ENTRY_BYTES];
     size_t len = 0;
     if (!copy_token(tk, entry, sizeof(entry), &len)) {
         out.print(klog::level::ERROR, "setenv: invalid token\n");
-        return env_cmd_fail();
+        return -EINVAL;
     }
 
     const kshell_env::op_result r =
         kshell_env::set_entry(g_session_env, entry, len);
     switch (r) {
     case kshell_env::op_result::ok:
-        return KURD_t{};
+        return 0;
     case kshell_env::op_result::too_long:
         out.print(klog::level::ERROR,
                   "setenv: entry too long (max 255 chars + NUL)\n");
-        break;
+        return -ENAMETOOLONG;
     case kshell_env::op_result::full:
         out.print(klog::level::ERROR,
                   "setenv: environment table full (%u entries)\n",
                   static_cast<unsigned>(kshell_env::MAX_ENTRIES));
-        break;
+        return -ENOSPC;
     case kshell_env::op_result::invalid_format:
     default:
         out.print(klog::level::ERROR,
                   "setenv: expected KEY=VALUE with non-empty KEY\n");
-        break;
+        return -EINVAL;
     }
-    return env_cmd_fail();
 }
 
 /* unsetenv KEY：按精确 key 删除；不存在报错。 */
-KURD_t cmd_unsetenv(const line_t* line, exec_log_slice& out)
+int cmd_unsetenv(const line_t* line, exec_log_slice& out)
 {
     if (line == nullptr || line->token_count != 2) {
         out.print(klog::level::ERROR, "usage: unsetenv <KEY>\n");
-        return env_cmd_fail();
+        return -EINVAL;
     }
     char key[kshell_env::MAX_ENTRY_BYTES];
     size_t klen = 0;
@@ -284,19 +278,19 @@ KURD_t cmd_unsetenv(const line_t* line, exec_log_slice& out)
         !kshell_env::valid_key(key, klen)) {
         out.print(klog::level::ERROR,
                   "unsetenv: invalid KEY (non-empty, no '=', <=254 bytes)\n");
-        return env_cmd_fail();
+        return -EINVAL;
     }
     const kshell_env::op_result r =
         kshell_env::unset_entry(g_session_env, key, klen);
     if (r == kshell_env::op_result::not_found) {
         out.print(klog::level::ERROR, "unsetenv: %s not found\n", key);
-        return env_cmd_fail();
+        return -ENOENT;
     }
     if (r != kshell_env::op_result::ok) {
         out.print(klog::level::ERROR, "unsetenv: invalid key\n");
-        return env_cmd_fail();
+        return -EINVAL;
     }
-    return KURD_t{};
+    return 0;
 }
 
 const kshell_v2_cmd_t g_env_v2_command_table[] = {

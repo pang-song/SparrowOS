@@ -771,7 +771,6 @@ int cmd_r8169(const line_t* line, exec_log_slice& out)
     return fail_now();
 }
 
-KSH_V2_INT_HANDLER(cmd_r8169_legacy, cmd_r8169)
 
 const kshell_v2_cmd_t g_r8169_command_table[] = {
     {"r8169",
@@ -779,7 +778,7 @@ const kshell_v2_cmd_t g_r8169_command_table[] = {
      "tx [count] | tx burst <len> <n> [wait_ms] | "
      "tx batch <len> <wire_s> [wait_ms] | tx job | "
      "rx_slot | txb | txpoll | msix",
-     cmd_r8169_legacy, command_risk_level_t::DANGEROUS, false},
+     cmd_r8169, command_risk_level_t::DANGEROUS, false},
 };
 
 }  // namespace

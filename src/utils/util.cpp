@@ -3,7 +3,6 @@
 #include "linker_symbols.h"
 #include "stdint.h"
 #include "memory/memory_base.h"
-#include "abi/os_error_definitions.h"
 #ifdef USER_MODE
 #include <x86intrin.h>
 #endif
@@ -137,7 +136,7 @@ bool is_aligned(uint64_t value, uint8_t align_log2)
  *
  * @param result 输出参数，存储拆分后的页面信息包
  * @param vmentry VM 描述符，包含虚拟地址和物理地址信息
- * @return int OS_SUCCESS 成功，其他错误码见 abi/os_error_definitions.h
+ * @return int 0 成功；-EINVAL 空区间（npages == 0）
  */
 bool is_addr_kernel_address(void *addr)
 {
@@ -150,10 +149,10 @@ int vm_interval_to_pages_info(seg_to_pages_info_pakage_t &result, vm_interval in
     if (interval.npages == 0) {
         // 空区间与旧的 VM_DESC 版本保持同一判定：start >= end 视为非法。
         // （旧结构体已淘汰，这里保留行为口径，避免调用方悄然失去参数校验。）
-        return OS_INVALID_PARAMETER;
+        return -EINVAL;
     }
     result = interval.to_pages_info();
-    return OS_SUCCESS;
+    return 0;
 }
 
 // 获取2bit宽度位图中指定索引的值（返回0-3）

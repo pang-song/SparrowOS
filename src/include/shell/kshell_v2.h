@@ -48,7 +48,6 @@
  */
 #include <stdint.h>
 #include <stddef.h>
-#include "abi/os_error_definitions.h"   // KURD_t
 #include "abi/kring_soul.h"             // DmesgRingBuffer_soul（会话环之灵魂）
 #include "shell/kshell_commands.h"       // line_t / token_t / command_risk_level_t
 #include "lib/Ktemplats.h"             // RBTree（命令表）
@@ -183,7 +182,7 @@ struct kshell_v2_stats
 {
     uint64_t lines_in;           // 收到的输入行数（非空）
     uint64_t commands_run;       // 实际执行（调用 handler）的命令数
-    uint64_t commands_failed;    // handler 返回失败（result != 0）
+    uint64_t commands_failed;    // handler 返回失败（rc < 0）
     uint64_t unknown_commands;   // 未注册命令
     uint64_t parse_errors;       // 解析失败
     uint64_t denied;             // 危险命令被用户取消
@@ -195,26 +194,15 @@ struct kshell_v2_stats
 // ════════════════════════════════════════════════════════════════
 // v2 命令项 —— handler 带业务日志切片（唯一与旧版命令条目的实质差异）
 // ════════════════════════════════════════════════════════════════
-typedef KURD_t (*kshell_v2_handler_t)(const line_t* line, exec_log_slice& out);
-
-// ── 过渡适配（KURD 退役期，Phase 3 删除）──
-// 新命令 handler 走成熟负 errno 契约：int（0 成功 / <0 失败）。
-// 尚未迁移的 handler 仍返回 KURD_t；这里把 int handler 包成旧签名，
-// 让 kshell_v2::execute 的失败统计（error_kurd）保持工作。
-typedef int (*kshell_v2_int_handler_t)(const line_t* line, exec_log_slice& out);
-static inline KURD_t kshell_v2_int_to_legacy(int rc)
-{
-    if (rc >= 0)
-        return KURD_t(result_code::SUCCESS, 0, module_code::INFRA, 0, 0,
-                      level_code::INFO, err_domain::CORE_MODULE);
-    return KURD_t(result_code::FAIL, static_cast<uint16_t>(-rc), module_code::INFRA, 0, 0,
-                  level_code::ERROR, err_domain::CORE_MODULE);
-}
-#define KSH_V2_INT_HANDLER(wrapper_name, fn)                         \
-    static KURD_t wrapper_name(const line_t* l, exec_log_slice& o)   \
-    {                                                                \
-        return kshell_v2_int_to_legacy(fn(l, o));                    \
-    }
+/**
+ * kshell_v2 命令 handler 契约（成熟接口）：
+ *   返回：0        命令已执行完毕（允许在 out 里记录错误文本并仍返回 0 的只读诊断）
+ *         <0       失败，值为负标准 errno（如 -EINVAL / -ENOENT / -ENOSYS）
+ *   副作用：业务输出写入 out（本命令的 exec_log_slice）；返回 <0 时由
+ *         kshell_v2::execute 计入 commands_failed 并打印 errno 符号名。
+ *   线程：仅在 kshell 会话线程上下文同步调用；禁止在 handler 内重入 shell。
+ */
+typedef int (*kshell_v2_handler_t)(const line_t* line, exec_log_slice& out);
 
 struct kshell_v2_cmd_t
 {
@@ -270,10 +258,13 @@ public:
 
     // ── 对外接口 ③：命令注册 / 注销（一切以运行时红黑树为准，两条来源腿）──
     //   ① 表批量：init 期把模块静态命令表灌进树（老 kshell 做法）
-    static KURD_t command_register_table(const kshell_v2_cmd_t* entries, size_t count);
-    //   ② 动态：模块时代单条增删（名字唯一；重复注册 / 未找到分别返失败）
-    static KURD_t command_register(const kshell_v2_cmd_t* cmd);
-    static KURD_t command_unregister(const char* name);
+    //      返回：0 已遍历整表（单条重复不致命、跳过并继续）；-EINVAL entries 为空
+    static int command_register_table(const kshell_v2_cmd_t* entries, size_t count);
+    //   ② 动态：模块时代单条增删（名字唯一）
+    //      返回：0 成功；-EINVAL cmd/name/handler 为空；
+    //            -EEXIST 同名命令已存在；-ENOENT 注销时命令树未建或未找到
+    static int command_register(const kshell_v2_cmd_t* cmd);
+    static int command_unregister(const char* name);
 
     // ── 对外接口 ③b：命令表只读查询（供前端补全 / 未知命令建议）──
     //   只读遍历命令树（字典序，visitor 不得改树 / 不得注册注销）；
@@ -298,8 +289,9 @@ public:
     //     · 只在 kshell 会话线程内调用；禁止跨线程；
     //     · 禁止在 handler 内部重入（s_line / s_slice 正被占用）；
     //     · 不做 exit 特判 —— 收尾序列里不该出现 exit，出现了也按普通命令处理。
-    //   返回：handler 的 KURD_t；空行 / 超长 / 未就绪 → 失败。
-    static KURD_t run_line(const char* text);
+    //   返回：0 成功；<0 失败（handler 的负 errno 原样返回；
+    //         -EINVAL 空文本/超长/空命令；-ENODEV shell 未就绪）。
+    static int run_line(const char* text);
 
 private:
     // ── 会话生命周期 ──
@@ -308,8 +300,11 @@ private:
 
     // ── 一轮：输入 → 执行 → 输出 ──
     static int   read_line();             // 经 front.get_line 读入 s_line.raw_buffer，返回行长(<0=终止)
-    static KURD_t parse_line(line_t* line);          // 复用旧词法（bin/hex/dec 自动识别）
-    static KURD_t execute(const line_t* line);       // 查表 → 风控 → 确认 → handler(line, slice)
+    // 复用旧词法（bin/hex/dec 自动识别）；返回 0 成功 / -EINVAL line 为空。
+    static int   parse_line(line_t* line);
+    // 查表 → 风控 → 确认 → handler(line, slice)；
+    // 返回 0 成功；<0 失败（handler 负 errno 透传，-EINVAL 空命令，-ENOENT 未知命令）。
+    static int   execute(const line_t* line);
     // 把本轮【实际执行的完整命令文本】作为切片（= 原始环的上游）首条记录。
     // 放在核心而不是各前端：所有前端（脚本 / CI / 屏幕 / SpDB）自动获得审计条目，
     // 且命令与它的输出同属一条 run，落盘回写不会把两者拆开。
@@ -320,7 +315,7 @@ private:
     static void  emit_slice_to_front();   // 整片切片回调 front.emit_one_run(const exec_log_slice*)
 
     // ── 内建命令 ──
-    static KURD_t cmd_help(const line_t* line, exec_log_slice& out);
+    static int    cmd_help(const line_t* line, exec_log_slice& out);
     static bool   token_is(const token_t& t, const char* s);
 
     // ── 私有状态（纯静态类的全部状态）──

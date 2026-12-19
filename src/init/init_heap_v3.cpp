@@ -2,7 +2,7 @@
 #include <cstddef>
 
 // ════════════════════════════════════════════════════════════════
-// init_heap_v3 — 复刻 kpoolmemmgr HCB_v2.1 扁平位图分配器（摘去 KURD）
+// init_heap_v3 — 复刻 kpoolmemmgr HCB_v2.1 扁平位图分配器
 //
 // layout:
 //   [data_va, data_va + total_size)   — 用户 alloc 数据区 (8B/bit)

@@ -33,8 +33,8 @@ GlobalBasicGraphicInfoType gfx_info = {
 };
 
 // 初始化驱动
-KURD_t status = InitGop::Init(&gfx_info);
-if (status.result != result_code::SUCCESS) {
+bool ok = InitGop::Init(&gfx_info, fb_vaddr);
+if (!ok) {
     // 处理错误
 }
 ```
@@ -89,7 +89,7 @@ constexpr uint32_t COLOR_BLUE    = 0xFF0000FF;
 ## API 参考
 
 ### 初始化
-- `static KURD_t Init(GlobalBasicGraphicInfoType* metainf)` - 初始化 GOP 驱动
+- `static bool Init(GlobalBasicGraphicInfoType* metainf, uintptr_t fb_vaddr)` - 初始化 GOP 驱动
 - `static bool Ready()` - 检查是否已初始化
 - `static const Info GetInfo()` - 获取显示信息
 - `static void* FrameBuffer()` - 获取帧缓冲区指针
@@ -124,6 +124,5 @@ constexpr uint32_t COLOR_BLUE    = 0xFF0000FF;
 
 ## 依赖
 
-- `abi/os_error_definitions.h` - 错误码定义
 - `efi.h` - UEFI 类型定义
 - `util/OS_utils.h` - 内存操作函数 (ksetmem_64, memmove)

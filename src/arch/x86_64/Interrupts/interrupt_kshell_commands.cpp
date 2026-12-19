@@ -290,10 +290,6 @@ int cmd_excstat(const line_t* line, exec_log_slice& out) {
     return 0;
 }
 
-KSH_V2_INT_HANDLER(cmd_s_int_spec_legacy, cmd_s_int_spec)
-KSH_V2_INT_HANDLER(cmd_out_int_count_legacy, cmd_out_int_count)
-KSH_V2_INT_HANDLER(cmd_x2apic_map_legacy, cmd_x2apic_map)
-KSH_V2_INT_HANDLER(cmd_excstat_legacy, cmd_excstat)
 
 // ════════════════════════════════════════════════════════════════
 // kshell_v2 命令表 + 登记函数
@@ -303,13 +299,13 @@ KSH_V2_INT_HANDLER(cmd_excstat_legacy, cmd_excstat)
 
 static const kshell_v2_cmd_t g_intr_v2_command_table[] = {
     {"s_int_spec",   "Soft-interrupt function table + per-CPU counters [--processor_id <id>] [vec]",
-        cmd_s_int_spec_legacy,   command_risk_level_t::SAFE, false},
+        cmd_s_int_spec,   command_risk_level_t::SAFE, false},
     {"excstat",      "Per-CPU hardware exception counters: excstat [reset]",
-        cmd_excstat_legacy,      command_risk_level_t::SAFE, false},
+        cmd_excstat,      command_risk_level_t::SAFE, false},
     {"out_int_count", "Per-CPU hardware interrupt function table + counters [proc_id] [vec]",
-        cmd_out_int_count_legacy, command_risk_level_t::SAFE, false},
+        cmd_out_int_count, command_risk_level_t::SAFE, false},
     {"x2apic_map",   "processor_id -> x2apic_id mapping (read-only)",
-        cmd_x2apic_map_legacy,   command_risk_level_t::SAFE, false},
+        cmd_x2apic_map,   command_risk_level_t::SAFE, false},
 };
 
 static constexpr size_t INTR_V2_CMD_COUNT =

@@ -1,5 +1,4 @@
 #include "debug/kptrace.h"
-#include "abi/os_error_definitions.h"
 #include "abi/asset_names.h"
 #include "abi/src_loc.h"
 #include "boot/asset_view.h"
@@ -86,7 +85,7 @@ int ksymmanager::init_private(phyaddr_t pbase, vaddr_t vbase,
     if (bind(vbase, mapped_bytes, exact_bytes) != 0) return -1;
     phybase = pbase;
     virtbase = vbase;
-    return OS_SUCCESS;
+    return 0;
 }
 
 void ksym_private_init()

@@ -1418,14 +1418,13 @@ int cmd_rfs_trimmed(const line_t* line, exec_log_slice& out)
     return 0;
 }
 
-KSH_V2_INT_HANDLER(cmd_rfs_trimmed_legacy, cmd_rfs_trimmed)
 
 const kshell_v2_cmd_t g_rfs_trimmed_v2_command_table[] = {
     {"rfs_trimmed",
      "RavenFS test scaffold <list|vol|mount|mount_uuid|umount|open|close|"
      "handles|stat|read|pread|write|pwrite|seek|trunc|punch|mkdir|sync|"
      "dump>",
-     cmd_rfs_trimmed_legacy, command_risk_level_t::SAFE, false},
+     cmd_rfs_trimmed, command_risk_level_t::SAFE, false},
 };
 
 } // namespace

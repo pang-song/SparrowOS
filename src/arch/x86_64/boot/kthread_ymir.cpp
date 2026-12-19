@@ -10,7 +10,6 @@
 // ════════════════════════════════════════════════════════════════
 #include "boot/kthread_ymir.h"
 
-#include "abi/os_error_definitions.h"
 #include "log/printk.h"                                      // printk / pr_*
 #include "shell/kshell_v2.h"                                 // kshell_v2 / main_loop
 #include "shell/kshell_v2_frontends.h"                       // 前端选择（boot_cfg ⊕ 能力门）

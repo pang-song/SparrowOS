@@ -10,7 +10,6 @@
 // ════════════════════════════════════════════════════════════════
 #include "init/util/printk.h"
 #include "init/util/ring_log.h"
-#include "abi/os_error_definitions.h"   // level_code
 
 // 时基：init.elf 侧由 util/hpet_early.cpp 提供（无 HPET 恒 0）。
 // 环（DmesgRingBuffer_v2）不再内部采样，ts 一律调用点传入（2026-12-02）。
@@ -30,7 +29,8 @@ extern "C" uint64_t now_ts_us();
 #include "init/util/textConsole.h"              // init_textconsole::PutString / PutChar
 
 static const char INIT_PREFIX[] = "[INIT] ";    // 初始化阶段固定标记，函数内部统一加
-
+// init 侧日志无 level API，固定 INFO（与 kernel 侧 klog::level::INFO 同值）。
+static constexpr uint8_t kInfoLevel = 1;
 // GOP 运行期开关：常量初始化，无全局构造；init_boot_cfg_load 解析配置后覆盖。
 static bool s_log_gop = (INIT_LOG_GOP != 0);
 
@@ -96,7 +96,7 @@ void init_printk(const char* fmt, ...)
     //    init.elf 在 handoff 前是事实上的单写者（IF=0、单 BSP），走同一入口是为了
     //    「一条纪律一套代码」：共享环的写路径只有 write_record 一个。
     log_record_head_compressed hdr =
-        ring_log.write_record(buf, total, (uint8_t)level_code::INFO,
+        ring_log.write_record(buf, total, kInfoLevel,
                               now_ts_us());
 
     // 4) 文本后端：前缀复用环回传的同一 ts/seq，body 为 buf（含 [INIT]）

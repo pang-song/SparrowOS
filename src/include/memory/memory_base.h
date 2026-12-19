@@ -380,6 +380,11 @@ struct p_interval{//默认4k页
     uint64_t ppn;
     uint64_t pages_count;
 };
+/*
+ * 把虚拟-物理区间按页大小拆分为 1GB/2MB/4KB 条目组合。
+ * 返回：0 成功（result 写入拆分结果）；-EINVAL 空区间（interval.npages == 0，
+ *       result 已清空）。
+ */
 int vm_interval_to_pages_info(seg_to_pages_info_pakage_t &result, vm_interval interval);
 extern loaded_VM_interval* VM_intervals;
 extern uint64_t VM_intervals_count;
