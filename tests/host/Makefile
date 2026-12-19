@@ -2,6 +2,9 @@ CXX = g++
 BASE_FLAGS = -g -O2 -pthread -I../../src/include -I/usr/include/efi -Wno-return-type -Wno-multichar -Wno-unused-parameter -Werror=class-memaccess
 CXXFLAGS = $(BASE_FLAGS) -Wno-unused-variable
 LDFLAGS = -lpthread
+VFS_PRIV_OBJS = ../../src/vfs/private_file.o ../../src/vfs/private_file_borrow.o \
+                ../../src/vfs/private_file_load.o ../../src/vfs/private_file_cow.o \
+                ../../src/vfs/private_file_premap.o
 
 %.o: %.cpp
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
@@ -135,7 +138,7 @@ clean:
 	rm -f abi_layout_test abi_layout_test.o
 	rm -f cpu_mask_util_test cpu_mask_util_test.o
 	rm -f vfs_host_test vfs_host_test.o host_inode_stubs.o ../../src/vfs/object.o ../../src/vfs/inode_hash.o
-	rm -f ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o ../../src/vfs/private_file.o ../../src/vfs/dcache.o
+	rm -f ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o $(VFS_PRIV_OBJS) ../../src/vfs/dcache.o
 	rm -f ../../src/vfs/view.o ../../src/vfs/mount.o ../../src/vfs/fd_table.o ../../src/ummu/ummu.o
 	rm -f premap_resident_host_test premap_resident_host_test.o
 	rm -f s1_host_state_test s1_host_state_test.o ../../src/vfs/writeback.o
@@ -315,7 +318,7 @@ run_cpu_mask_util: cpu_mask_util_test
 # ────────────────────────────────────────────────────────────────
 VFS_OBJS = vfs_host_test.o host_inode_stubs.o \
            ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
-           ../../src/vfs/private_file.o \
+           $(VFS_PRIV_OBJS) \
            ../../src/vfs/dcache.o ../../src/vfs/inode_hash.o \
            ../../src/vfs/view.o ../../src/vfs/mount.o ../../src/vfs/namei.o ../../src/vfs/fd_table.o \
            ../../src/vfs/namespace.o ../../src/vfs/readdir.o ../../src/ummu/ummu.o ../../src/utils/lock.o
@@ -327,7 +330,7 @@ VFS_HDRS   = $(wildcard ../../src/include/vfs/*.h)
 TMPFS_HDRS = $(wildcard ../../src/include/fs/tmpfs/*.h)
 UMMU_HDRS  = $(wildcard ../../src/include/ummu/*.h) ../../src/include/memory/AddresSpace.h
 
-../../src/vfs/%.o: ../../src/vfs/%.cpp $(VFS_HDRS)
+../../src/vfs/%.o: ../../src/vfs/%.cpp $(VFS_HDRS) ../../src/vfs/private_file_internal.h
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
 ../../src/ummu/%.o: ../../src/ummu/%.cpp $(UMMU_HDRS) $(VFS_HDRS)
@@ -357,7 +360,7 @@ TMPFS_OBJS = tmpfs_host_test.o host_inode_stubs.o ../../src/fs/tmpfs/super.o ../
              ../../src/fs/tmpfs/dir.o ../../src/fs/tmpfs/namei.o ../../src/fs/tmpfs/symlink.o \
              ../../src/fs/tmpfs/pages.o \
              ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
-             ../../src/vfs/private_file.o \
+             $(VFS_PRIV_OBJS) \
              ../../src/vfs/dcache.o ../../src/vfs/namei.o ../../src/vfs/open.o \
              ../../src/vfs/namespace.o ../../src/vfs/inode_hash.o ../../src/vfs/view.o ../../src/vfs/mount.o \
              ../../src/vfs/readdir.o ../../src/vfs/cwd.o ../../src/ummu/ummu.o ../../src/utils/lock.o
@@ -389,7 +392,7 @@ run_tmpfs_host: tmpfs_host_test
 # ────────────────────────────────────────────────────────────────
 PREMARK_OBJS = premap_resident_host_test.o host_inode_stubs.o \
                ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
-               ../../src/vfs/private_file.o ../../src/vfs/dcache.o ../../src/vfs/inode_hash.o \
+               $(VFS_PRIV_OBJS) ../../src/vfs/dcache.o ../../src/vfs/inode_hash.o \
                ../../src/ummu/ummu.o ../../src/utils/lock.o
 
 premap_resident_host_test.o: premap_resident_host_test.cpp $(VFS_HDRS) $(UMMU_HDRS)
@@ -431,7 +434,7 @@ run_writable_map_hook_host: writable_map_hook_host_test
 # ────────────────────────────────────────────────────────────────
 S1HS_OBJS = s1_host_state_test.o host_inode_stubs.o \
             ../../src/vfs/writeback.o ../../src/vfs/object.o ../../src/vfs/inode_host.o \
-            ../../src/vfs/inode_read.o ../../src/vfs/private_file.o ../../src/vfs/dcache.o \
+            ../../src/vfs/inode_read.o $(VFS_PRIV_OBJS) ../../src/vfs/dcache.o \
             ../../src/vfs/inode_hash.o ../../src/ummu/ummu.o ../../src/utils/lock.o
 
 s1_host_state_test.o: s1_host_state_test.cpp $(VFS_HDRS) $(UMMU_HDRS)
@@ -469,7 +472,7 @@ BDEV_TEST_OBJS = bdev_host_test.o host_inode_stubs.o \
                  ../../src/fs/bdev/bdev_registry.o ../../src/fs/bdev/bdev_host.o \
                  ../../src/fs/bdev/bdev_ops.o $(BDEV_KBLK_OBJS) \
                  ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
-                 ../../src/vfs/private_file.o ../../src/vfs/writeback.o ../../src/vfs/dcache.o \
+                 $(VFS_PRIV_OBJS) ../../src/vfs/writeback.o ../../src/vfs/dcache.o \
                  ../../src/vfs/namei.o ../../src/vfs/open.o ../../src/vfs/namespace.o \
                  ../../src/vfs/inode_hash.o ../../src/vfs/view.o ../../src/vfs/mount.o \
                  ../../src/vfs/readdir.o ../../src/vfs/cwd.o ../../src/ummu/ummu.o ../../src/utils/lock.o
@@ -497,7 +500,7 @@ BDEV_VFS_TEST_OBJS = bdev_vfs_host_test.o host_inode_stubs.o \
                  ../../src/fs/tmpfs/super.o ../../src/fs/tmpfs/inode.o ../../src/fs/tmpfs/dir.o \
                  ../../src/fs/tmpfs/namei.o ../../src/fs/tmpfs/symlink.o ../../src/fs/tmpfs/pages.o \
                  ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
-                 ../../src/vfs/private_file.o ../../src/vfs/writeback.o ../../src/vfs/dcache.o \
+                 $(VFS_PRIV_OBJS) ../../src/vfs/writeback.o ../../src/vfs/dcache.o \
                  ../../src/vfs/namei.o ../../src/vfs/open.o ../../src/vfs/namespace.o \
                  ../../src/vfs/inode_hash.o ../../src/vfs/view.o ../../src/vfs/mount.o \
                  ../../src/vfs/readdir.o ../../src/vfs/cwd.o ../../src/vfs/fd_table.o \
@@ -523,7 +526,7 @@ BDEV_FIX_TEST_OBJS = bdev_nvme_fixture_host_test.o host_inode_stubs.o \
                  ../../src/fs/bdev/bdev_registry.o ../../src/fs/bdev/bdev_host.o \
                  ../../src/fs/bdev/bdev_ops.o ../../src/fs/bdev/bdev_nodes.o $(BDEV_KBLK_OBJS) \
                  ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
-                 ../../src/vfs/private_file.o ../../src/vfs/writeback.o ../../src/vfs/dcache.o \
+                 $(VFS_PRIV_OBJS) ../../src/vfs/writeback.o ../../src/vfs/dcache.o \
                  ../../src/vfs/namei.o ../../src/vfs/open.o ../../src/vfs/namespace.o \
                  ../../src/vfs/inode_hash.o ../../src/vfs/view.o ../../src/vfs/mount.o \
                  ../../src/vfs/readdir.o ../../src/vfs/cwd.o ../../src/ummu/ummu.o ../../src/utils/lock.o
@@ -546,7 +549,7 @@ INODE_PRIV_OBJS = inode_private_link_host_test.o host_inode_stubs.o \
                   ../../src/fs/tmpfs/super.o ../../src/fs/tmpfs/inode.o ../../src/fs/tmpfs/dir.o \
                   ../../src/fs/tmpfs/namei.o ../../src/fs/tmpfs/symlink.o ../../src/fs/tmpfs/pages.o \
                   ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
-                  ../../src/vfs/private_file.o ../../src/vfs/dcache.o ../../src/vfs/namei.o ../../src/vfs/open.o \
+                  $(VFS_PRIV_OBJS) ../../src/vfs/dcache.o ../../src/vfs/namei.o ../../src/vfs/open.o \
                   ../../src/vfs/namespace.o ../../src/vfs/inode_hash.o ../../src/vfs/view.o ../../src/vfs/mount.o \
                   ../../src/vfs/readdir.o ../../src/vfs/cwd.o ../../src/ummu/ummu.o ../../src/utils/lock.o
 
@@ -571,7 +574,7 @@ S3A_BORROW_OBJS = s3a_borrow_host_test.o host_inode_stubs.o \
                   ../../src/fs/tmpfs/super.o ../../src/fs/tmpfs/inode.o ../../src/fs/tmpfs/dir.o \
                   ../../src/fs/tmpfs/namei.o ../../src/fs/tmpfs/symlink.o ../../src/fs/tmpfs/pages.o \
                   ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
-                  ../../src/vfs/private_file.o ../../src/vfs/dcache.o ../../src/vfs/namei.o ../../src/vfs/open.o \
+                  $(VFS_PRIV_OBJS) ../../src/vfs/dcache.o ../../src/vfs/namei.o ../../src/vfs/open.o \
                   ../../src/vfs/namespace.o ../../src/vfs/inode_hash.o ../../src/vfs/view.o ../../src/vfs/mount.o \
                   ../../src/vfs/readdir.o ../../src/vfs/cwd.o ../../src/ummu/ummu.o ../../src/utils/lock.o
 
@@ -597,7 +600,7 @@ S3B_COW_OBJS = s3b_cow_host_test.o host_inode_stubs.o \
                ../../src/fs/tmpfs/super.o ../../src/fs/tmpfs/inode.o ../../src/fs/tmpfs/dir.o \
                ../../src/fs/tmpfs/namei.o ../../src/fs/tmpfs/symlink.o ../../src/fs/tmpfs/pages.o \
                ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
-               ../../src/vfs/private_file.o ../../src/vfs/dcache.o ../../src/vfs/namei.o ../../src/vfs/open.o \
+               $(VFS_PRIV_OBJS) ../../src/vfs/dcache.o ../../src/vfs/namei.o ../../src/vfs/open.o \
                ../../src/vfs/namespace.o ../../src/vfs/inode_hash.o ../../src/vfs/view.o ../../src/vfs/mount.o \
                ../../src/vfs/readdir.o ../../src/vfs/cwd.o ../../src/ummu/ummu.o ../../src/utils/lock.o
 
@@ -623,7 +626,7 @@ S4_CLOSEOUT_OBJS = s4_closeout_host_test.o host_inode_stubs.o \
                    ../../src/fs/tmpfs/super.o ../../src/fs/tmpfs/inode.o ../../src/fs/tmpfs/dir.o \
                    ../../src/fs/tmpfs/namei.o ../../src/fs/tmpfs/symlink.o ../../src/fs/tmpfs/pages.o \
                    ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
-                   ../../src/vfs/private_file.o ../../src/vfs/dcache.o ../../src/vfs/namei.o ../../src/vfs/open.o \
+                   $(VFS_PRIV_OBJS) ../../src/vfs/dcache.o ../../src/vfs/namei.o ../../src/vfs/open.o \
                    ../../src/vfs/namespace.o ../../src/vfs/inode_hash.o ../../src/vfs/view.o ../../src/vfs/mount.o \
                    ../../src/vfs/readdir.o ../../src/vfs/cwd.o ../../src/ummu/ummu.o ../../src/utils/lock.o
 
