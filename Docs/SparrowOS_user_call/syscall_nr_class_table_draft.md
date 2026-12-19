@@ -337,6 +337,13 @@ D1 文档同步 + 归档收口（判定 draft→spec 仍须冷却）
 | **T3** | 验证（run-ci TCG，0.2.2.5） | `scripts/run/run-ci.sh --accel tcg` 驱动 0.2.2.5 kshell 验收：`/tests/ubdev_vfs_smoke`（`UBDEV_VFS_SMOKE_OK`，覆盖 mknod/ioctl/msync/MAP_NORESERVE）、`/tests/ubdev_node_smoke`（`UBDEV_NODE_SMOKE_OK`，`/dev/nvme*` + bdevstat）；真实第二盘 rw 项（`ubdev_rw_smoke`）按环境具备测试盘时执行并记录 | 所有可执行项按既有判据通过；`bdevstat` 计数符合预期；无 PANIC/USER-FAULT |
 | **D1** | 文档/收口 | 同步 `direct_syscall_abi_draft.md` §1/§4、`syscall_shadow_0_1_draft.md`、`nanosleep_*.md`、`uthreads_avx512_m7t_note.md`、`futex_pc_acceptance_draft.md`、`vfs_*.md` 等旧编码/旧 `SPARROW_RAX_*` 引用；记录验收结果与遗留（`[7:2]` 保留位、观测位图扩展） | 文档不再把 `rax[63:62]` 当现行契约；验收记录入 commit/草案；draft 不提前升 spec（等冷却） |
 
+**WBS 状态（2026-12-20）**：W0 / W1 / K1 / U1 / I1 / T1 / T2 / T3 / D1 已全部完成
+（代码与测试见 `67bde09d`，run-ci 携带 `/tests` 见 `fdba0fd2`）。本轮 T3 的
+`ubdev_rw_smoke` / `bdev_nosync_observe` / `bdev_eof_kill` 依赖第二块隔离测试盘
+（`bdev.test.device=/dev/nvme1n1`），当前 run-ci 单盘环境未具备该测试盘，未在本轮执行；
+0.2.2.5 的 syscall 面由已通过的 `ubdev_vfs_smoke`（mknod/ioctl/msync/MAP_NORESERVE）
+与 `ubdev_node_smoke`（块设备 open/fstat/pread/pwrite/fsync/ioctl + bdevstat）覆盖。
+
 ### 7.3 验收命令基线（按现有工具）
 
 ```bash
@@ -358,3 +365,44 @@ scripts/run/run-ci.sh --accel tcg --cmd 'meminfo'
 > 注：`scripts/kshell/*.txt` 中部分历史脚本仍写已退役的 `uexec`；本 WBS 不把恢复旧脚本
 > 当作改造前提，验收走现行 `run-ci` 的 `run`/`wait`/`bdevstat` 命令面；测试程序名与
 > 判据沿用各版本草案（`vfs_0.2.2_tmpfs_mmap.md`、`vfs_0.2.2.5_bdev_inode_draft.md`）。
+
+### 7.4 验收记录（2026-12-20，TCG）
+
+**T1 宿主与静态门禁**
+
+- `abi_layout_test`: pass=290 fail=0（`##ABI_LAYOUT_PASS##`），覆盖每个已定义 nr 的表绑定、
+  未使用槽位==3、高 6 位全 0、越界/旧编码 fail-closed 到 RSVD。
+- `vfs_host_test` 342/0、`tmpfs_host_test` 3129/0、`bdev_host_test` 401/0、
+  `bdev_vfs_host_test` 147/0。
+- `cmake --build build/kernel --target materials` 通过；`SPARROW_SYSCALL_CLASS_TABLE`
+  在 `.rodata` 中为 8192 B OBJECT；`dev_tools/fpu-vector-check/check.sh` 0 命中。
+- `userland/0.1/build.sh` 全量用户程序编译 + `check_elf.sh` 通过。
+
+**T2 run-ci TCG 0.2.2 kshell 验收（PASS）**
+
+`scripts/run/run-ci.sh --accel tcg`（同一 boot 串行 `run`+`wait`，leader tid 12..18）：
+
+| 程序 | 结果 |
+|---|---|
+| `/tests/ummap_file` | exit=0，`UMMAP_ALL_OK` |
+| `/tests/ummap_trunc_kill` | `termination kind=fault vec=14(PF) status=142`，reaped exit=142，`UMMAP_KILL_TRUNC_ARMED` |
+| `/tests/ummap_eof_kill` | 同上，`UMMAP_KILL_EOF_ARMED` |
+| `/tests/ummap_shared_eof_kill` | 同上，`UMMAP_KILL_SHARED_EOF_ARMED` |
+| `/tests/ummap_shared_offset_kill` | 同上，`UMMAP_KILL_SHARED_OFF_ARMED` |
+| `/tests/ummap_shared_trunc_reuse_kill` | 同上，`UMMAP_KILL_SHARED_TRUNC_REUSE_ARMED` |
+| `/tests/uvfs_ns` | exit=0，`UVFS_NS_S1..S4_OK` + `UVFS_NS_ALL_OK` |
+
+末行 `RESULT=PASS ACCEL=tcg`，串口无 `PANIC` / `USER-FAULT`。
+
+**T3 run-ci TCG 0.2.2.5 kshell 验收（PASS，缺第二盘项除外）**
+
+`scripts/run/run-ci.sh --accel tcg`：
+
+- `/tests/ubdev_vfs_smoke`：exit=0，`UBDEV_VFS_SMOKE_OK`（mknod / ioctl / msync /
+  MAP_NORESERVE / mprotect）；
+- `/tests/ubdev_node_smoke`：exit=0，`UBDEV_NODE_SMOKE_OK`，扫描
+  `nvme0n1` / `nvme0n1p1`（3906/12 页级），`bdevstat` 前后计数正常
+  （writeback_attempts=2 / pages=2 / failures=0，fsync_calls=2，dirty_chunks=0）；
+- 末行 `RESULT=PASS ACCEL=tcg`，串口无 `PANIC` / `USER-FAULT`。
+- 未执行项：`ubdev_rw_smoke` / `bdev_nosync_observe` / `bdev_eof_kill`（需第二块隔离
+  测试盘，见上方 WBS 状态说明）。
