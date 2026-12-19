@@ -83,8 +83,8 @@
 | `SPARROW_SYSCALL_NR_MASK` | 删除（nr 不再被掩码） |
 | `sparrow_syscall_class(rax)` | 删除；改为按 nr 查表的 `sparrow_syscall_class_of(nr)` |
 | `sparrow_syscall_enc(cls, nr)` | 删除；入口值就是 nr，不存在「编码」 |
-| `sparrow_syscall_nr(rax)` | 不再需要掩码；可保留为恒等 helper 或直接删除（待拍板） |
-| `SPARROW_RAX_<NAME>` | 只是 `nr` 的别名（值 = 对应 `LINUX_NR_` / `SPARROW_NR_`），不再带 class 位（是否保留名字待拍板） |
+| `sparrow_syscall_nr(rax)` | 删除（`rax` 本身就是完整 nr） |
+| `SPARROW_RAX_<NAME>` | **统一删除该套别名**；用户 shim 与内核直接使用 `LINUX_NR_*` / `SPARROW_NR_*` 常量 |
 
 > 核对：`SPARROW_NR_*` / `LINUX_NR_*` 的常量名与分区规则仍按宪法 §9：
 > `nr <= 0x1000` 用 `LINUX_NR_`，`nr > 0x1000` 用 `SPARROW_NR_`。
@@ -107,12 +107,14 @@
 ### 3.1 表结构
 
 ```c
-/* 契约形态示意：具体落地形态（inline constexpr / extern const）见 §6 待拍板 */
+/* 表在 abi/usercall_abi.h 内以 inline constexpr 共享定义（kernel / user 两端同源） */
+inline constexpr uint32_t SPARROW_SYSCALL_CLASS_TABLE_SIZE = 0x2000;  /* 8 KiB */
+inline constexpr uint8_t  SPARROW_SYSCALL_CLASS_TABLE[SPARROW_SYSCALL_CLASS_TABLE_SIZE];
+
 /* 每个表项 1 字节：
  *   bits[1:0] = class (SPARROW_SC_*)
  *   bits[7:2] = 保留，当前恒 0
  */
-uint8_t sparrow_syscall_class_table[SPARROW_SYSCALL_CLASS_TABLE_SIZE];
 ```
 
 规则：
@@ -129,14 +131,16 @@ uint8_t sparrow_syscall_class_table[SPARROW_SYSCALL_CLASS_TABLE_SIZE];
 
 ### 3.2 表长与覆盖范围
 
-- 当前已定义的最大 nr 是 `SPARROW_NR_THREAD_SPAWN = 0x1020`。
-- 建议第一阶段表长取 **`0x1021`（4129 B，索引 `0..0x1020` 全覆盖）**：
-  - `0..0x1000` 为 Linux 兼容区，只给实际使用的 nr 填真实 class，其余填 3；
-  - `0x1001..0x1020` 为私有区，当前有效项（`FUTEX_WAIT=0x1002`、
-    `FUTEX_WAKE=0x1003`、`THREAD_SPAWN=0x1020`）填真实 class，其余填 3；
-  - 表长约 4 KiB，放 rodata 成本可接受；直接索引无分支/无二分查找。
-- 将来新增更大的私有 nr 时，表长随最大已定义 nr 同步扩展；表长本身是内核构建期常量，
-  **不是 ABI 字段**。是否允许稀疏扩展或另设宏上限见 §6 待拍板。
+- 表长**固定上限 8 KiB**：`SPARROW_SYSCALL_CLASS_TABLE_SIZE = 0x2000`（8192 项），
+  索引 `nr ∈ [0, 0x1FFF]`；直接索引，无分支 / 无二分查找。
+- 分区（与宪法 §9 的 `<= 0x1000` / `> 0x1000` 一致）：
+  - `[0, 0x1000]`（即 `[0, 4k]`）：Linux x86_64 兼容区，仅实际使用的 nr 填真实 class，
+    其余填 3；
+  - `[0x1001, 0x1FFF]`（即 `(4k, 8k)`，`4k+1 .. 8k-1`）：SparrowOS 私有区，当前有效项
+    （`FUTEX_WAIT=0x1002`、`FUTEX_WAKE=0x1003`、`THREAD_SPAWN=0x1020`）填真实 class，
+    其余填 3。
+- 任何新调用 nr 都必须落在 `[0, 0x1FFF]` 内；越界 nr 一律 `-ENOSYS`。
+  **不采用稀疏大号**，不因新增 nr 动态扩表；定义 nr 常量时用 `static_assert(nr < 表长)` 兜底。
 
 ### 3.3 建议的表构造方式（避免默认 0 陷阱）
 
@@ -146,8 +150,8 @@ uint8_t sparrow_syscall_class_table[SPARROW_SYSCALL_CLASS_TABLE_SIZE];
 ```cpp
 constexpr uint8_t kRsvd = SPARROW_SC_RSVD;
 
-inline constexpr uint8_t SPARROW_SYSCALL_CLASS_TABLE[0x1021] = [] {
-    uint8_t t[0x1021];
+inline constexpr uint8_t SPARROW_SYSCALL_CLASS_TABLE[SPARROW_SYSCALL_CLASS_TABLE_SIZE] = [] {
+    uint8_t t[SPARROW_SYSCALL_CLASS_TABLE_SIZE];
     for (auto& e : t) e = kRsvd;      // 未使用 nr 的保护性哨兵
     t[LINUX_NR_WRITE]       = SPARROW_SC_SHADOW;
     t[LINUX_NR_MMAP]        = SPARROW_SC_SHADOW;
@@ -210,10 +214,9 @@ inline constexpr uint8_t SPARROW_SYSCALL_CLASS_TABLE[0x1021] = [] {
 
 ### 4.4 表本身的存放与共享
 
-建议表定义在 `src/include/abi/usercall_abi.h`（与 `LINUX_NR_*` / `SPARROW_NR_*` 同源），
-作为 `constexpr` 数组；内核只读引用，链接落 `.rodata`。用户侧包含同一头文件可做编译期
-断言，防止内核表与 ABI 常量漂移。具体「inline constexpr 放头文件」还是「头文件声明 +
-内核唯一定义」见 §6 待拍板。
+表定义在 `src/include/abi/usercall_abi.h`（与 `LINUX_NR_*` / `SPARROW_NR_*` 同源），
+以 `inline constexpr` 数组共享；内核只读引用，链接落 `.rodata`。用户侧包含同一头文件
+只做编译期断言（表项绑定、高 6 位为 0 等），**不需要**运行时查表。
 
 ---
 
@@ -227,13 +230,15 @@ inline constexpr uint8_t SPARROW_SYSCALL_CLASS_TABLE[0x1021] = [] {
 
 改动：
 
-- `SPARROW_RAX_*`（或替代它的常量）值变为**纯 nr**：例如 `write` 的入口值从
-  `0x4000000000000001` 变成 `1`，`mmap` 从 `0x4000000000000009` 变成 `9`，
-  `nanosleep` 从 `0x8000000000000023` 变成 `35`。
+- **统一删除 `SPARROW_RAX_*` 别名**；各 runtime shim 直接使用 `LINUX_NR_*` /
+  `SPARROW_NR_*` 常量作为 `rax` 入口值。
+- 入口值变为**纯 nr**：例如 `write` 从 `0x4000000000000001` 变成 `LINUX_NR_WRITE`
+  （值 `1`），`mmap` 从 `0x4000000000000009` 变成 `LINUX_NR_MMAP`（值 `9`），
+  `nanosleep` 从 `0x8000000000000023` 变成 `LINUX_NR_NANOSLEEP`（值 `35`）。
 - 后续新增 shim 不再需要「查 class、左移 62、或 nr」的模板注释；`syscall6(nr, ...)`
   第一个参数就是 nr。
-- `userland/0.1/include/user_runtime.h` 的 `UABI_SYS_*` 仍可保留为 `LINUX_NR_*` /
-  `SPARROW_NR_*` 的别名；`user_futex.h` 等文件里「class 2 / class 1」注释改为
+- `userland/0.1/include/user_runtime.h` 的 `UABI_SYS_*` 若保留则直接等于对应
+  `LINUX_NR_*` / `SPARROW_NR_*`；`user_futex.h` 等文件里「class 2 / class 1」注释改为
   「由调用类型表绑定为 BLOCK / SHADOW」。
 - 由于入口编码改变，**所有既有用户二进制/固件镜像必须用新头文件重编**；
   旧二进制里带 class 高位的 `rax` 将查表失败（越界或未使用槽）→ `-ENOSYS`。
@@ -247,7 +252,7 @@ inline constexpr uint8_t SPARROW_SYSCALL_CLASS_TABLE[0x1021] = [] {
 
 ---
 
-## 6. 待设计方拍板
+## 6. 已拍板项与遗留讨论
 
 1. **版本号归属（已定）**：维持 **0.2.2.5 不变**，本次定位为「维护期内部 ABI 编码整顿」：
    不新增调用能力，不改调用的参数/返回/errno/副作用语义，只去掉入口 `rax` 的 class 位。
@@ -255,20 +260,20 @@ inline constexpr uint8_t SPARROW_SYSCALL_CLASS_TABLE[0x1021] = [] {
    因此暂不变更版本号；**不保留旧编码兼容期，不做双解析**，旧入口编码一律
    `-ENOSYS`。若将来出现外部旧程序/冻结镜像，此类编码重排必须按宪法 §9 抬 major。
    措辞统一为「调用语义不变、入口编码不向后兼容」，不写成「patch 兼容」。
-2. **表长/上限策略**：第一阶段按当前最大 nr `0x1020` 定长 `0x1021` 字节；后续新增
-   更大私有 nr 时同步扩表。是否设一个表长硬上限宏（如 `SPARROW_SYSCALL_CLASS_TABLE_SIZE`）
-   及是否允许稀疏号导致表很大，待确认。
-3. **表的定义方式**：`usercall_abi.h` 内 `inline constexpr` 共享表（两端同源，推荐），
-   还是头文件只声明、内核单独 `.cpp` 定义；用户侧是否需要包含表（本稿建议用户侧只做
-   编译期断言，不需要运行时查表）。
-4. **`SPARROW_RAX_*` 别名去留**：保留名字但值改为纯 nr（用户态改动最小），还是统一
-   改名为 `SPARROW_NR_*` / `LINUX_NR_*` 让用户 shim 直接用 nr 常量（更干净但改动面大）。
-5. **`[7:2]` 保留位的读侧纪律**：当前内核只取 `[1:0]`，是否需要在本版强制
-   `static_assert` 所有表项高 6 位为 0，以及将来启用时的 ABI 升级方式。
-6. **未使用 nr 的行为确认**：表内空洞填 3、越界 nr 也按 `-ENOSYS`（旧口径未知 nr 为
-   `-ENOSYS`，旧 class 不匹配为 `-EINVAL`；新模型下不再存在「调用方传错 class」）。
-7. **观测账本**：`task_obs.nr_bitmap` 目前只覆盖 0..127；`0x1002/0x1020` 等私有 nr
-   本来就不在 bitmap 内。本变更不改该限制，是否另立切片扩展观测位图另行讨论。
+2. **表长/上限策略（已定）**：表长上限 **8 KiB（`0x2000` 项，索引 `0..0x1FFF`）**；
+   `[0, 4k]`（`0..0x1000`）为 Linux 兼容区，`(4k, 8k)`（`0x1001..0x1FFF`）为
+   SparrowOS 私有区；不采用稀疏大号，越界 nr 一律 `-ENOSYS`。
+3. **表的定义方式（已定）**：采用前者 —— `usercall_abi.h` 内 `inline constexpr` 共享表
+   （两端同源）；用户侧只做编译期断言，不运行时查表。
+4. **`SPARROW_RAX_*` 别名去留（已定）**：采用后者 —— 统一改名，删除 `SPARROW_RAX_*`，
+   用户 shim 直接用 `SPARROW_NR_*` / `LINUX_NR_*` 常量。
+5. **`[7:2]` 保留位的读侧纪律（已定）**：保留位当前全 0；本版用编译期 `static_assert`
+   强制所有表项高 6 位为 0，内核读侧只取 `[1:0]`。将来启用 `[7:2]` 时另立规则并走
+   ABI 版本处理。
+6. **未使用 nr 的行为确认（已定）**：改掉旧口径、采用新口径 —— 表内空洞（填 3）、
+   `cls == 3`、越界 nr 一律 `-ENOSYS`；新模型下不存在「调用方传错 class -> `-EINVAL`」。
+7. **观测账本（遗留讨论）**：`task_obs.nr_bitmap` 目前只覆盖 0..127；`0x1002/0x1020`
+   等私有 nr 本来就不在 bitmap 内。本变更不改该限制，是否另立切片扩展观测位图另行讨论。
 
 ---
 
