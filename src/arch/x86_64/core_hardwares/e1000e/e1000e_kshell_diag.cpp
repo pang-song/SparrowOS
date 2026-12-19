@@ -297,7 +297,7 @@ void print_phy_report(exec_log_slice& out, const e1000e_device_v1_t::phy_report_
               (unsigned)r.pba);
 }
 
-KURD_t do_phy(const line_t* line, exec_log_slice& out)
+int do_phy(const line_t* line, exec_log_slice& out)
 {
     // 作业 pending 时 phy 会与作业并行写硬件 → BUSY（只读诊断走 `status`）。
     if (refuse_if_job_busy(out, "phy"))
@@ -327,12 +327,12 @@ KURD_t do_phy(const line_t* line, exec_log_slice& out)
     e1000e_device_v1_t::phy_report_t report{};
     const loc_code_t rc = g_dev->read_phy_report(&report);
     print_phy_report(out, report);
-    return rc == 0 ? KURD_t{} : fail();
+    return rc == 0 ? 0 : fail();
 }
 
 /// H1：单条 PHY 分页读。对象没有已映射窗口时，`phy_read` 内部走与
 /// `read_phy_report` 相同的临时只读挂载（只碰 Command.MEM 并还原）。
-KURD_t do_phyrd(const line_t* line, exec_log_slice& out)
+int do_phyrd(const line_t* line, exec_log_slice& out)
 {
     if (refuse_if_job_busy(out, "phyrd"))
         return fail();
@@ -367,11 +367,11 @@ KURD_t do_phyrd(const line_t* line, exec_log_slice& out)
     }
     out.print(klog::level::INFO, "[e1000e] phyrd: page=%u reg=%u => 0x%04x\n",
               (unsigned)page, (unsigned)reg, (unsigned)value);
-    return KURD_t{};
+    return 0;
 }
 
 /// H1：单条 PHY 分页写（DANGEROUS，仅排障）。写完回读校验。
-KURD_t do_phywr(const line_t* line, exec_log_slice& out)
+int do_phywr(const line_t* line, exec_log_slice& out)
 {
     if (refuse_if_job_busy(out, "phywr"))
         return fail();
@@ -411,7 +411,7 @@ KURD_t do_phywr(const line_t* line, exec_log_slice& out)
               "[e1000e] phywr: page=%u reg=%u write=0x%04x readback=0x%04x %s\n",
               (unsigned)page, (unsigned)reg, (unsigned)value, (unsigned)back,
               back == (uint16_t)value ? "ok" : "MISMATCH");
-    return back == (uint16_t)value ? KURD_t{} : fail();
+    return back == (uint16_t)value ? 0 : fail();
 }
 
 /**
@@ -436,7 +436,7 @@ KURD_t do_phywr(const line_t* line, exec_log_slice& out)
  * 不是「越小越快」。
  * 用途仅限取证/实验（与 `phywr` 同级风险，命令表标 DANGEROUS）。
  */
-KURD_t do_phymod(const line_t* line, exec_log_slice& out)
+int do_phymod(const line_t* line, exec_log_slice& out)
 {
     if (refuse_if_job_busy(out, "phymod"))
         return fail();
@@ -488,7 +488,7 @@ KURD_t do_phymod(const line_t* line, exec_log_slice& out)
               (unsigned)page, (unsigned)reg, (unsigned)old_v, (unsigned)new_v,
               (unsigned)or_mask, (unsigned)and_mask, (unsigned)back,
               back == new_v ? "ok" : "MISMATCH");
-    return back == new_v ? KURD_t{} : fail();
+    return back == new_v ? 0 : fail();
 }
 
 /// 收割作业日志：库存在静态环里的「未读」行，逐行倒进本命令切片。
@@ -503,7 +503,7 @@ void drain_job_log(exec_log_slice& out)
 /// `e1000e status` —— 只读、绝不 join。
 /// 返回值语义：pending 或最近一次作业 failed → 本条命令失败，
 /// 于是脚本的 `status` 行把作业失败传播成 `##SCRIPT_DONE## status=FAIL`。
-KURD_t do_status(exec_log_slice& out)
+int do_status(exec_log_slice& out)
 {
     const job_snapshot_t job = job_snapshot();
 
@@ -530,11 +530,11 @@ KURD_t do_status(exec_log_slice& out)
     }
     if (job.state == job_state_t::failed)
         return fail();
-    return KURD_t{};
+    return 0;
 }
 
 /// `e1000e jobs` —— 只读快照（排障用；判据仍在 `status` 上）。
-KURD_t do_jobs(exec_log_slice& out)
+int do_jobs(exec_log_slice& out)
 {
     const job_snapshot_t job = job_snapshot();
     out.print(klog::level::INFO,
@@ -542,7 +542,7 @@ KURD_t do_jobs(exec_log_slice& out)
               job_state_name(job.state), (unsigned)job.id,
               job_kind_name(job.kind), (unsigned long)job.rc,
               (unsigned)job.len, (unsigned)job.n);
-    return KURD_t{};
+    return 0;
 }
 
 /// D0b1：读一个 EMI 寄存器（`0x10` = 地址锁存、`0x11` = 数据，都在 page 0）。
@@ -551,7 +551,7 @@ KURD_t do_jobs(exec_log_slice& out)
 /// 扩展配置区里有 8 条是「先把 16 位地址写 0x10、再把值写 0x11」的 EMI 写，
 /// 它们不能像普通 PHY 寄存器那样回读；要读回来就必须重放一次地址锁存。
 /// 只写地址锁存，不写任何配置值 → 与 `phyrd` 同级，SAFE。
-KURD_t do_emird(const line_t* line, exec_log_slice& out)
+int do_emird(const line_t* line, exec_log_slice& out)
 {
     if (refuse_if_job_busy(out, "emird"))
         return fail();
@@ -587,7 +587,7 @@ KURD_t do_emird(const line_t* line, exec_log_slice& out)
     }
     out.print(klog::level::INFO, "[e1000e] emird: 0x%04x => 0x%04x\n",
               (unsigned)addr, (unsigned)value);
-    return KURD_t{};
+    return 0;
 }
 
 /// R0.5：NVM 字读（只读诊断，与 `phyrd` 同级）。
@@ -598,7 +598,7 @@ KURD_t do_emird(const line_t* line, exec_log_slice& out)
 ///
 /// 为什么先给命令而不直接接回灌：flash 协议抄错时最容易「读到看似合理的
 /// 垃圾」，所以第一步必须能在实机上逐字节对账（D0b1 判据 1）；对上了再谈写 PHY。
-KURD_t do_nvm(const line_t* line, exec_log_slice& out)
+int do_nvm(const line_t* line, exec_log_slice& out)
 {
     if (refuse_if_job_busy(out, "nvm"))
         return fail();
@@ -681,7 +681,7 @@ KURD_t do_nvm(const line_t* line, exec_log_slice& out)
             break;
         }
     }
-    return KURD_t{};
+    return 0;
 }
 
 

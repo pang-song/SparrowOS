@@ -47,7 +47,6 @@
 
 #include <cstdarg>
 
-#include "abi/os_error_definitions.h"                 // KURD_t / error_kurd
 #include "Scheduler/kthread_abi.h"                    // kthread_sleep_hres
 #include "arch/x86_64/PCIe/pcie_type0_bars.h"
 #include "ktime.h"                                    // microsecond_polling

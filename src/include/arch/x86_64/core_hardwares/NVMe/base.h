@@ -1,7 +1,6 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
-//#include <abi/os_error_definitions.h>
 
 class NVMe_Controller;
 namespace NVMe {
@@ -172,7 +171,8 @@ namespace NVMe {
     namespace command_result_types{
         constexpr uint8_t command_executed=0;
         constexpr uint8_t timeout=1;
-        constexpr uint8_t not_success_kurd=2;
+        // 命令未到达控制器（驱动侧拒绝/提交失败）：err_fields.err 携带负 errno。
+        constexpr uint8_t not_success_errno=2;
 
     }
     union command_result_t {
@@ -182,15 +182,19 @@ namespace NVMe {
                 uint64_t reserved:45;
                 uint64_t status : 15;
             } __attribute__((packed)) fields;
+        // result_type == not_success_errno 时的显式负 errno 通道；与 cmd_spcify
+        // 共享前 4 字节，不改变 command_result_t 的 16 字节二进制布局。
+        struct {
+                int32_t  err;
+                uint32_t reserved;
+            } __attribute__((packed)) err_fields;
             static_assert(sizeof(fields) == 16, "not 16 bytes");
         uint32_t dwords[4];
     };
     /*
-     * 注：把 KURD 编码进 cmd_spcify 的便捷构造（原 make_not_success_kurd）
-     * 已移出本文件 —— base.h 同时被 init/panic 的硬件契约复用，那里不存在
-     * KURD 世界。二进制契约只描述 command_result_t 的位布局，
-     * “not_success_kurd = 原始 KURD 编码”这一内核侧约定由
-     * NVMe_surface.h 承载。
+     * 二进制契约只描述 command_result_t 的位布局；result_type=not_success_errno
+     * 时 cmd_spcify/err_fields.err 承载负 errno 的构造与解码约定由
+     * NVMe_surface.h 的 make_not_success_errno()/command_result_errno() 承载。
      */
     namespace status {
         constexpr uint16_t SUCCESSFUL_COMPLETION = 0x00;
@@ -327,96 +331,6 @@ namespace NVMe {
             constexpr uint8_t DIR_HOST_TO_CTRL = 0x01;
             constexpr uint8_t DIR_CTRL_TO_HOST = 0x02;
             constexpr uint8_t DIR_BIDIRECTIONAL = 0x03;
-        }
-    }
-}
-
-namespace DEVICES_locs {
-    constexpr uint8_t NVMe = 0x1;
-
-    namespace NVMe_events {
-        constexpr uint8_t Init = 0;
-        namespace init_results {
-            namespace fail_reasons {
-                constexpr uint16_t already_init = 0;
-                constexpr uint16_t ctrl_disable_timeout = 1;
-                constexpr uint16_t ctrl_enable_timeout = 2;
-                constexpr uint16_t identify_ctrl_fail = 3;
-            }
-        }
-        constexpr uint8_t submit_command = 1;
-        namespace submit_command_results {
-            namespace fail_results {
-                constexpr uint16_t tail_increas_fail_dueto_unrelased_cmd = 1;
-            }
-        }
-        constexpr uint8_t Read = 3;
-        constexpr uint8_t Write = 4;
-        constexpr uint8_t flush = 5;
-        constexpr uint8_t discard = 6;
-        constexpr uint8_t wz = 7;
-        constexpr uint8_t cmp = 8;
-        constexpr uint8_t pre_init = 9;
-        namespace pre_init_results {
-            namespace fail_reasons {
-                constexpr uint16_t this_is_nullptr = 0;
-                constexpr uint16_t dev_not_found = 1;
-                constexpr uint16_t bar0_is_io = 2;
-            }
-        }
-        constexpr uint8_t msix_vec_alloc = 10;
-        namespace msix_vec_alloc_results {
-            namespace fail_reasons {
-                constexpr uint16_t param_out_of_range = 1;
-            }
-        }
-        constexpr uint8_t msix_vec_dealloc = 11;
-        namespace msix_vec_dealloc_results {
-            namespace fail_reasons {
-                constexpr uint16_t processor_not_found = 1;
-            }
-        }
-        constexpr uint8_t set_features = 12;
-        namespace set_features_results {
-            namespace fail_reasons {
-                constexpr uint16_t nvme_status_nonzero = 0;
-            }
-        }
-        constexpr uint8_t io_queue_mgmt = 13;
-        namespace io_queue_mgmt_results {
-            namespace fail_reasons {
-                constexpr uint16_t nvme_status_nonzero = 0;
-            }
-        }
-        constexpr uint8_t PRP_template = 14;
-        namespace PRP_template_results {
-            namespace fail_reasons {
-                constexpr uint16_t tpl_null = 1;
-                constexpr uint16_t segs_invalid = 2;
-                constexpr uint16_t seg_not_mps_aligned = 3;
-                constexpr uint16_t bytes_exceed_seg_capacity = 4;
-                constexpr uint16_t entries_exceed_capacity = 5;
-                constexpr uint16_t alloc_fail = 6;
-            }
-        }
-        constexpr uint8_t Shutdown = 15;
-        namespace shutdown_results {
-            namespace fail_reasons {
-                constexpr uint16_t not_ready = 0;                  // 控制器不在 READY
-                constexpr uint16_t busy = 1;                       // 另一个 offline/shutdown 正在进行
-                constexpr uint16_t drain_timeout = 2;              // 排空 5s 硬上限超时
-                constexpr uint16_t io_queue_delete_fail = 3;       // Delete I/O SQ/CQ 失败
-                constexpr uint16_t shst_timeout = 4;               // 等 SHST=10b && ST=0 超时
-                constexpr uint16_t controller_fatal = 5;           // CSTS.CFS=1
-                constexpr uint16_t controller_disable_timeout = 6; // 强制下 EN=0 后 RDY 未落 0
-                constexpr uint16_t fs_mounted = 7;                 // 有已挂载 FS 钉住控制器（防呆拒绝）
-            }
-        }
-        constexpr uint8_t Offline = 0xff;
-        namespace offline_results {
-            namespace fail_reasons {
-                constexpr uint16_t fs_mounted = 1;                 // 有已挂载 FS 钉住控制器（防呆拒绝）
-            }
         }
     }
 }

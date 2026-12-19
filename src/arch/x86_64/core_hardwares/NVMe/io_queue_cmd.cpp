@@ -36,21 +36,16 @@ NVMe::command_result_t NVMe_Controller::create_io_cq(uint16_t qid, uint16_t qsiz
     int alloc_rc = FreePagesAllocator::alloc(
         cq_bytes, BUDDY_ALLOC_DEFAULT_FLAG, page_state_t::kernel_pinned, &cq_ring_pa);
     if (alloc_rc < 0 || cq_ring_pa == 0) {
-        KURD_t fail(result_code::FAIL,
-                    static_cast<uint16_t>(alloc_rc < 0 ? -alloc_rc : ENOMEM),
-                    module_code::MEMORY, 0, 0, level_code::ERROR,
-                    err_domain::CORE_MODULE);
-        return NVMe::make_not_success_kurd(fail);
+        return NVMe::make_not_success_errno(alloc_rc < 0 ? alloc_rc : -ENOMEM);
     }
     void* cq_ring_va = (void*)PHYACC_VA(cq_ring_pa);
     ksetmem_8(cq_ring_va, 0, cq_bytes);
 
     // ---- 2. 分配 MSI-X vector（先 Mask，create 成功后 Unmask）----
-    KURD_t msix_kurd;
-    msix_kurd = msix_vec_alloc(qid - 1, qid);
-    if (error_kurd(msix_kurd)) {
+    const int msix_rc = msix_vec_alloc(qid - 1, qid);
+    if (msix_rc < 0) {
         FreePagesAllocator::free(cq_ring_pa, cq_bytes);
-        return NVMe::make_not_success_kurd(msix_kurd);
+        return NVMe::make_not_success_errno(msix_rc);
     }
 
     // ---- 3. 预填 cqs[] 状态 ----
@@ -94,11 +89,7 @@ NVMe::command_result_t NVMe_Controller::create_io_sq(uint16_t qid, uint16_t qsiz
     int alloc_rc = FreePagesAllocator::alloc(
         sq_bytes, BUDDY_ALLOC_DEFAULT_FLAG, page_state_t::kernel_pinned, &sq_ring_pa);
     if (alloc_rc < 0 || sq_ring_pa == 0) {
-        KURD_t fail(result_code::FAIL,
-                    static_cast<uint16_t>(alloc_rc < 0 ? -alloc_rc : ENOMEM),
-                    module_code::MEMORY, 0, 0, level_code::ERROR,
-                    err_domain::CORE_MODULE);
-        return NVMe::make_not_success_kurd(fail);
+        return NVMe::make_not_success_errno(alloc_rc < 0 ? alloc_rc : -ENOMEM);
     }
     void* sq_ring_va = (void*)PHYACC_VA(sq_ring_pa);
     ksetmem_8(sq_ring_va, 0, sq_bytes);

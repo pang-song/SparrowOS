@@ -78,7 +78,7 @@ bool build_hello_frame(const uint8_t mac[6], uint16_t* len_out)
  * 对账）：字段顺序与拼写不能改；`len` 必须是 25（= 14 + payload），
  * `frames_sent` 每轮恒 1。
  */
-KURD_t hello_body(void*)
+void* hello_body(void*)
 {
     const job_snapshot_t snap = job_snapshot();
     const uint32_t cycles = snap.n;
@@ -95,7 +95,7 @@ KURD_t hello_body(void*)
                      phase_name(g_dev->phase()),
                      (unsigned)g_dev->vendor_id(), (unsigned)g_dev->device_id());
             job_finish(job_kind_t::hello, snap.id, (uint64_t)prc);
-            return KURD_t{};
+            return nullptr;
         }
     }
 
@@ -106,7 +106,7 @@ KURD_t hello_body(void*)
                  "[e1000e] hello: station MAC unavailable (RAR0 not cached, "
                  "phase=%s)\n", phase_name(g_dev->phase()));
         job_finish(job_kind_t::hello, snap.id, (uint64_t)SRC_LOC());
-        return KURD_t{};
+        return nullptr;
     }
     job_note(klog::level::INFO,
              "[e1000e] controller ready, src MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
@@ -135,7 +135,7 @@ KURD_t hello_body(void*)
                      "[e1000e] hello: frame DMA buffer unavailable (cycle %u/%u)\n",
                      (unsigned)c, (unsigned)cycles);
             job_finish(job_kind_t::hello, snap.id, (uint64_t)SRC_LOC());
-            return KURD_t{};
+            return nullptr;
         }
 
         mac_frame_descriptors_t desc{};
@@ -152,7 +152,7 @@ KURD_t hello_body(void*)
                      phase_name(g_dev->phase()),
                      (unsigned)g_dev->tx_free_slots());
             job_finish(job_kind_t::hello, snap.id, (uint64_t)src);
-            return KURD_t{};
+            return nullptr;
         }
 
         const loc_code_t wrc = g_dev->tx_wait_on(handle);
@@ -163,7 +163,7 @@ KURD_t hello_body(void*)
                      (unsigned)c, (unsigned)cycles, (unsigned long)handle,
                      phase_name(g_dev->phase()));
             job_finish(job_kind_t::hello, snap.id, (uint64_t)wrc);
-            return KURD_t{};
+            return nullptr;
         }
 
         // 契约行：`wait` 返回 0 = 批尾槽 DD 已写回（tx_wait_on 的成功语义）。
@@ -181,12 +181,12 @@ KURD_t hello_body(void*)
     }
 
     job_finish(job_kind_t::hello, snap.id, 0);
-    return KURD_t{};
+    return nullptr;
 }
 
 /// `e1000e hello [cycles]` —— H3 作业启动器（默认 3，上限 8；超出是参数错误）。
 /// 25 B 帧的组帧与发送全部在 worker 里（`hello_body`），命令立即返回。
-KURD_t do_hello(const line_t* line, exec_log_slice& out)
+int do_hello(const line_t* line, exec_log_slice& out)
 {
     if (g_dev == nullptr) {
         out.print(klog::level::ERROR, "[e1000e] hello: online first\n");
@@ -213,7 +213,7 @@ KURD_t do_hello(const line_t* line, exec_log_slice& out)
     out.print(klog::level::INFO,
               "[e1000e] job: start id=%u kind=hello cycles=%u\n",
               (unsigned)id, (unsigned)cycles);
-    return KURD_t{};
+    return 0;
 }
 
 // ════════════════════════════════════════════════════════════════

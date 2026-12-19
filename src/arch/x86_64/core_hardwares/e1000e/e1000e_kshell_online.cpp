@@ -43,7 +43,7 @@ loc_code_t probe_in_job()
 /// 由 `do_online` 在启动作业前置位，`online_body` 在作业线程里应用到设备对象。
 static uint32_t g_jumbo_phy_mask = 0;
 
-KURD_t online_body(void*)
+void* online_body(void*)
 {
     const job_snapshot_t snap = job_snapshot();
 
@@ -59,7 +59,7 @@ KURD_t online_body(void*)
                  (unsigned)g_dev->vendor_id(), (unsigned)g_dev->device_id(),
                  (unsigned)g_bdf.bus, (unsigned)g_bdf.dev, (unsigned)g_bdf.func);
         job_finish(job_kind_t::online, snap.id, rc);
-        return KURD_t{};
+        return 0;
     }
 
     job_note(klog::level::INFO,
@@ -68,13 +68,13 @@ KURD_t online_body(void*)
              (unsigned)g_dev->vendor_id(), (unsigned)g_dev->device_id(),
              (unsigned)g_dev->tx_free_slots());
     job_finish(job_kind_t::online, snap.id, 0);
-    return KURD_t{};
+    return 0;
 }
 
 /// `e1000e online` —— 作业启动器：参数校验 / 自动定位 + 起 kthread，立即返回。
 /// 对象生命周期留在 shell 线程（`status` / `regs` 在 pending 时可以只读地看它）；
 /// 作业体只调 `probe()`，不新建、不销毁对象 —— 否则 status 会踩到已析构的对象。
-KURD_t do_online(const line_t* line, exec_log_slice& out)
+int do_online(const line_t* line, exec_log_slice& out)
 {
     // SPDB 前端已经占用本驱动实例：不允许 kshell 命令重新 probe 同一张卡
     // （两个对象扫同一 BDF 会互相拆环）。offline 同理，见下。
@@ -183,10 +183,10 @@ KURD_t do_online(const line_t* line, exec_log_slice& out)
     out.print(klog::level::INFO,
               "[e1000e] online: started (probe runs in the job thread; "
               "`e1000e status` collects its log)\n");
-    return KURD_t{};
+    return 0;
 }
 
-KURD_t do_offline(exec_log_slice& out)
+int do_offline(exec_log_slice& out)
 {
     if (netdev::claimed("e1000e")) {
         out.print(klog::level::ERROR,
@@ -200,13 +200,13 @@ KURD_t do_offline(exec_log_slice& out)
 
     if (g_dev == nullptr) {
         out.print(klog::level::WARNING, "[e1000e] offline: no device object\n");
-        return KURD_t{};
+        return 0;
     }
     const loc_code_t rc = g_dev->offline();
     out.print(rc == 0 ? klog::level::INFO : klog::level::ERROR,
               "[e1000e] offline: phase=%s rc=%lu\n",
               phase_name(g_dev->phase()), (unsigned long)rc);
-    return rc == 0 ? KURD_t{} : fail();
+    return rc == 0 ? 0 : fail();
 }
 
 

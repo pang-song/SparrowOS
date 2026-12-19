@@ -60,9 +60,8 @@ kblk::issue_result NVMe_gendisk::try_queue_one(kblk::bio& b, kblk::piece& p)
         if ((pbase & (mps - 1)) != 0) return kblk::issue_result::rejected;
 
         const uint32_t pages = (uint32_t)((bytes + mps - 1) >> mps_shift);
-        KURD_t alloc_kurd;
-        KURD_t prp_kurd = build_PRP_root(pbase, pages, mps_shift, &prp, alloc_kurd);
-        if (error_kurd(prp_kurd)) {
+        const int prp_rc = build_PRP_root(pbase, pages, mps_shift, &prp);
+        if (prp_rc < 0) {
             // build 失败时 root 里没有已分配的 List 页（见 PRPs.cpp）。
             return kblk::issue_result::rejected;
         }
@@ -81,8 +80,7 @@ kblk::issue_result NVMe_gendisk::try_queue_one(kblk::bio& b, kblk::piece& p)
     uint16_t slot = NVMe::cid_invalid;
     if (!ctrl_->try_cmd_submit(qid, cmd, slot)) {
         // 队列满：本片未投出 → PRP 立刻归还，piece 一个字段都不改。
-        KURD_t dk;
-        destroy_PRP_root(prp, mps_shift_, dk);
+        (void)destroy_PRP_root(prp, mps_shift_);
         return kblk::issue_result::full;
     }
 

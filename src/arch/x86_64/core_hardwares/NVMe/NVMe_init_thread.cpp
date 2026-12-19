@@ -81,7 +81,7 @@ static uint32_t scan_pcie_nvme_count()
 // nvme_init_thread_entry: 内核线程入口，调用单控制器的 device_init
 // 结果写入共享 u64 汇报画板（report != nullptr 时）
 // ============================================================
-static KURD_t nvme_init_thread_entry(void* arg)
+static void* nvme_init_thread_entry(void* arg)
 {
     auto* a = static_cast<nvme_init_thread_arg*>(arg);
     if (!a->ctrl) {
@@ -89,25 +89,22 @@ static KURD_t nvme_init_thread_entry(void* arg)
             __sync_synchronize();
             *a->report = NVME_BOARD_FAIL;
         }
-        return KURD_t(result_code::FAIL, 0,
-            module_code::DEVICE, DEVICES_locs::NVMe,
-            DEVICES_locs::NVMe_events::Init,
-            level_code::ERROR, err_domain::CORE_MODULE);
+        return (void*)(intptr_t)(-EINVAL);
     }
 
-    KURD_t r = NVMe_Controller::device_init(a->ctrl);
-    if (error_kurd(r)) {
-        pr_err("[NVMe] node %u: init failed, reason=0x%x\n",
-               (uint32_t)a->node_index, (uint32_t)r.reason);
+    const int rc = NVMe_Controller::device_init(a->ctrl);
+    if (rc < 0) {
+        pr_err("[NVMe] node %u: init failed rc=%d\n",
+               (uint32_t)a->node_index, rc);
     } else {
         pr_info("[NVMe] node %u: init OK\n", (uint32_t)a->node_index);
     }
 
     if (a->report) {
         __sync_synchronize();
-        *a->report = error_kurd(r) ? NVME_BOARD_FAIL : NVME_BOARD_OK;
+        *a->report = (rc < 0) ? NVME_BOARD_FAIL : NVME_BOARD_OK;
     }
-    return r;
+    return (void*)(intptr_t)rc;
 }
 
 // ============================================================
@@ -124,7 +121,7 @@ static KURD_t nvme_init_thread_entry(void* arg)
 //   6. 等待所有线程完成
 //   7. 输出汇总结果
 // ============================================================
-KURD_t NVMe_Controller::Init(uint64_t flags)
+int NVMe_Controller::Init(uint64_t flags)
 {
     (void)flags;
 
@@ -135,22 +132,14 @@ KURD_t NVMe_Controller::Init(uint64_t flags)
     if (nvme_count == 0) {
         node_array    = nullptr;
         controllers_count = 0;
-        return KURD_t(
-            result_code::SUCCESS, 0,
-            module_code::DEVICE, DEVICES_locs::NVMe,
-            DEVICES_locs::NVMe_events::Init,
-            level_code::INFO, err_domain::CORE_MODULE);
+        return 0;
     }
 
     // ---- 2. 分配 node_array ----
     node_array = new node[nvme_count]();
     if (!node_array) {
         controllers_count = 0;
-        return KURD_t(
-            result_code::FAIL, 0,
-            module_code::DEVICE, DEVICES_locs::NVMe,
-            DEVICES_locs::NVMe_events::Init,
-            level_code::ERROR, err_domain::CORE_MODULE);
+        return -ENOMEM;
     }
 
     // ---- 3. 第二遍扫描：填充 node 信息 ----
@@ -261,8 +250,8 @@ KURD_t NVMe_Controller::Init(uint64_t flags)
             continue;
         }
 
-        KURD_t thread_kurd = raw_analyze(raw);
-        if (!error_kurd(thread_kurd)) {
+        const int thread_rc = (int)(intptr_t)raw;
+        if (thread_rc == 0) {
             init_ok[i] = true;
             ok_count++;
         } else {
@@ -287,18 +276,10 @@ KURD_t NVMe_Controller::Init(uint64_t flags)
 
     if (fail_count == nvme_count && ok_count == 0) {
         // 全部失败
-        return KURD_t(
-            result_code::FAIL, (uint16_t)fail_count,
-            module_code::DEVICE, DEVICES_locs::NVMe,
-            DEVICES_locs::NVMe_events::Init,
-            level_code::ERROR, err_domain::CORE_MODULE);
+        return -EIO;
     }
 
-    return KURD_t(
-        result_code::SUCCESS, 0,
-        module_code::DEVICE, DEVICES_locs::NVMe,
-        DEVICES_locs::NVMe_events::Init,
-        level_code::INFO, err_domain::CORE_MODULE);
+    return 0;
 }
 
 // ============================================================
@@ -377,20 +358,17 @@ static bool reap_threads(uint64_t* tids, uint32_t count)
 // 全局关机走 Controller Shutdown（写 SHN、保留主机资源），不是 offline：
 // offline 的语义是「拆除后可重新 device_init」，与「准备断电」是两条路径。
 // ============================================================
-static KURD_t nvme_shutdown_thread_entry(void* arg)
+static void* nvme_shutdown_thread_entry(void* arg)
 {
     auto* a = static_cast<nvme_init_thread_arg*>(arg);
-    KURD_t r;
+    int rc = -EINVAL;
     if (!a->ctrl) {
-        r = KURD_t(result_code::FAIL, 0,
-            module_code::DEVICE, DEVICES_locs::NVMe,
-            DEVICES_locs::NVMe_events::Shutdown,
-            level_code::ERROR, err_domain::CORE_MODULE);
+        rc = -EINVAL;
     } else {
-        r = a->ctrl->shutdown(0);
-        if (error_kurd(r)) {
-            pr_err("[NVMe] node %u: shutdown failed, reason=0x%x\n",
-                   (uint32_t)a->node_index, (uint32_t)r.reason);
+        rc = a->ctrl->shutdown(0);
+        if (rc < 0) {
+            pr_err("[NVMe] node %u: shutdown failed rc=%d\n",
+                   (uint32_t)a->node_index, rc);
         } else {
             pr_info("[NVMe] node %u: shutdown OK\n", (uint32_t)a->node_index);
         }
@@ -398,9 +376,9 @@ static KURD_t nvme_shutdown_thread_entry(void* arg)
 
     if (a->report) {
         __sync_synchronize();
-        *a->report = error_kurd(r) ? NVME_BOARD_FAIL : NVME_BOARD_OK;
+        *a->report = (rc < 0) ? NVME_BOARD_FAIL : NVME_BOARD_OK;
     }
-    return r;
+    return (void*)(intptr_t)rc;
 }
 
 // ============================================================

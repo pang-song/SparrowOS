@@ -1,7 +1,7 @@
 #pragma once
 #include <stddef.h>
 #include <arch/x86_64/core_hardwares/NVMe/base.h>
-#include <abi/os_error_definitions.h>
+#include <cerrno>
 #include <lib/Ktemplats.h>
 #include <arch/x86_64/PCIe/base.h>
 #include <memory/AddresSpace.h>
@@ -11,12 +11,16 @@
 #include <arch/x86_64/Interrupt_system/Interrupt.h>
 
 /*
- * not_success_kurd 生产端构造器（command_result_discipline.md §not_success_kurd）。
+ * 命令结果通道（command_result_discipline.md）：
  *
- * 这是**内核侧**约定：command_result_t 的位布局属于硬件契约（base.h），
- * 而“命令未到达控制器时把原始 KURD 塞进 cmd_spcify 透传”属于内核
- * NVMe 驱动与上层之间的内部语言，故放在驱动面而非硬件契约面。
- * base.h 还需要被 init/panic 的硬件契约复用，那里没有 KURD 世界。
+ * command_result_t 的位布局属于硬件契约（base.h）。result_type 区分三种结果：
+ *   · command_executed     —— 命令已执行；status 为 15-bit NVMe 原生状态，
+ *                             cmd_spcify 为完成 DW0 载荷；
+ *   · timeout              —— 驱动侧等待/排空超时，errno 视作 -ETIMEDOUT；
+ *   · not_success_errno    —— 命令未到达控制器（驱动侧拒绝/提交失败），
+ *                             err_fields.err 携带负 errno。
+ *
+ * 本命名空间提供构造与归一化读取，调用方不再把任何复合错误码塞进 cmd_spcify。
  */
 namespace NVMe {
     // 「本次未提交、没有 cid」的统一返回值。
@@ -24,12 +28,32 @@ namespace NVMe {
     // 0xFFFF 取不到，可安全作哨兵。
     inline constexpr uint16_t cid_invalid = 0xFFFFu;
 
-    inline command_result_t make_not_success_kurd(KURD_t kurd)
+    inline command_result_t make_not_success_errno(int err)
     {
-        command_result_t r;
-        r.fields.result_type = command_result_types::not_success_kurd;
-        r.fields.cmd_spcify  = kurd_get_raw(kurd);
+        command_result_t r{};
+        r.fields.result_type = command_result_types::not_success_errno;
+        r.err_fields.err     = err < 0 ? err : -EIO;
         return r;
+    }
+
+    inline bool command_result_is_error(const command_result_t& r)
+    {
+        return r.fields.result_type != command_result_types::command_executed ||
+               status::is_error(static_cast<uint16_t>(r.fields.status));
+    }
+
+    // 把失败结果归一化为负 errno；成功返回 0。
+    inline int command_result_errno(const command_result_t& r)
+    {
+        if (r.fields.result_type == command_result_types::not_success_errno)
+            return r.err_fields.err < 0 ? r.err_fields.err : -EIO;
+        if (r.fields.result_type == command_result_types::timeout)
+            return -ETIMEDOUT;
+        if (r.fields.result_type != command_result_types::command_executed)
+            return -EIO;
+        if (status::is_error(static_cast<uint16_t>(r.fields.status)))
+            return -EIO;
+        return 0;
     }
 
     /*
@@ -229,12 +253,46 @@ private:
     uint64_t* msix_pending_bits_array;
     uint32_t cq_dorbell_read(uint32_t qid);
     uint32_t sq_dorbell_read(uint32_t qid);
-    static KURD_t Init(uint64_t flags);
+    /*
+     * 扫描 PCIe 并并行初始化全部 NVMe 控制器。
+     * 返回：0 成功（无控制器或至少一台成功）；-ENOMEM node_array 分配失败；
+     *       -EIO 所有控制器均初始化失败。
+     * 失败副作用：控制器实例与 node_array 保留，已成功者保持 READY。
+     */
+    static int Init(uint64_t flags);
     bool wait_for_ready(head_regs_t* regs, bool target, uint32_t timeout_500ms);
-    KURD_t second_stage_init();
-    KURD_t pre_init();
-    KURD_t msix_vec_alloc(uint32_t processor_id, uint16_t msix_vec);
-    KURD_t msix_vec_free(uint16_t msix_vec);
+    /*
+     * 第二阶段初始化：配置 CC/Admin 队列/MSI-X/Identify/I-O 队列/命名空间。
+     * 返回：0 成功并迁移到 READY；
+     *       -EINVAL 控制器 CAP 不满足队列要求；
+     *       -ETIMEDOUT CSTS.RDY 等待超时；
+     *       -ENOMEM 队列/页分配失败（透传 FPA）；
+     *       -EIO Admin 命令失败或协议异常；
+     *       -ENODEV 未找到活跃 namespace；
+     *       其余为 FPA/map/msix 透传的负 errno。
+     * 失败副作用：已分配资源未在本函数回收，由调用方回滚状态为 UNINIT。
+     */
+    int second_stage_init();
+    /*
+     * 预初始化：分配 sqs/cqs/prp_table、映射 BAR、配置 MSI-X 表、建 admin_buffer。
+     * 返回：0 成功；-EINVAL 状态不是 ENABLING；-ENOMEM 分配失败；
+     *       其余为 Kspace_pinterval_alloc_and_map 透传的负 errno。
+     * 失败副作用：已分配的部分资源不回收（调用方状态回滚，资源在 offline 收口）。
+     */
+    int pre_init();
+    /*
+     * 为 (processor_id, msix_vec) 分配向量并编程 MSI-X 表项。
+     * 返回：0 成功；-EINVAL 参数越界；-ENODEV 目标 CPU 不存在；
+     *       负 errno 透传自 out_interrupt_vec_alloc（如 -ENOSPC）。
+     * 失败副作用：无（失败时已释放临时向量）。
+     */
+    int msix_vec_alloc(uint32_t processor_id, uint16_t msix_vec);
+    /*
+     * 释放 msix_vec 对应向量并 mask 表项。
+     * 返回：0 成功；-ENODEV 无对应处理器；负 errno 透传自 out_interrupt_vec_free。
+     * 失败副作用：失败时保持表项原状。
+     */
+    int msix_vec_free(uint16_t msix_vec);
     void msix_enable(uint32_t x2apic_id, uint16_t msix_vec,uint8_t cpu_vec);
     static constexpr uint8_t AER_batch_size = 16;
     static constexpr uint16_t AER_base_cid = 0xf000;
@@ -245,15 +303,23 @@ private:
     // PRP 模板（形态 B：与 BlockDevice 基础接口解绑，NVMe 专属）
     //   上层预建多个模板 → prp_template_fill(segs) → cmd.DPTR1/2 = tpl.prp1/prp2 → 提交
     //   max_bytes=0 → 按 max_transfer_bytes（MDTS 折算）全量
-    KURD_t prp_template_build(PRP_template* tpl, uint32_t max_bytes);
-    // 静态析构：模板自持页信息，不依赖 controller 实例
-    static KURD_t prp_template_destroy(PRP_template* tpl);
+    /*
+     * 预建 PRP 模板（分配 List 页）。
+     * 返回：0 成功；-EINVAL tpl 为空；-ENOMEM List 页分配失败（透传 FPA 负 errno）。
+     * 失败副作用：无（tpl 保持调用前内容）。
+     */
+    int prp_template_build(PRP_template* tpl, uint32_t max_bytes);
+    /*
+     * 静态析构：模板自持页信息，不依赖 controller 实例。
+     * 返回：0 成功；-EINVAL tpl 为空。失败副作用：无。
+     */
+    static int prp_template_destroy(PRP_template* tpl);
     // Identify：不再有 NVMe_Controller 包装层。调用方直接写
     //   cmd_submit_and_process(0, NVMe::cmd::identify(nsid, cns, cntid, pa))
     // （命令构造的词汇与实现统一住在 cmd_build.h，见该文件头部。）
 
     // AER methods
-    void aer_submit(uint16_t aer_index, KURD_t& kurd);
+    void aer_submit(uint16_t aer_index);
     void aer_handle_error(uint32_t info);
     void aer_handle_smart_health(uint32_t info);
     void aer_handle_notice(uint32_t info);
@@ -336,12 +402,43 @@ public:
     NVMe_Controller& operator=(const NVMe_Controller&) = delete;
     NVMe_Controller(NVMe_Controller&&) = delete;
     NVMe_Controller& operator=(NVMe_Controller&&) = delete;
-    static KURD_t device_init(NVMe_Controller* dev);
-    // 生命周期迁移见 Docs/Drivers/NVMe/ctrl_state_machine.mmd：
-    //   offline : READY → OFFLINING → UNINIT（不写 SHN；允许再次 device_init）
-    //   shutdown: READY → SHUTTING_DOWN → SHUTDOWN（写 SHN，保留主机资源）
-    KURD_t offline(uint64_t flags);
-    KURD_t shutdown(uint64_t flags);
+    /*
+     * 生命周期 device_init：UNINIT → ENABLING → READY（见 ctrl_state_machine.mmd）。
+     * 返回：
+     *   0        成功进入 READY（若已 READY 则幂等成功）
+     *   -EINVAL  dev 为空或状态非法
+     *   -EBUSY   另一路迁移正在进行（ENABLING/OFFLINING/SHUTTING_DOWN），retryable
+     *   -EPERM   处于 SHUTDOWN 终态 latch（kernel.elf 不允许复活）
+     *   -EIO     FAULT 状态或底层初始化协议失败
+     *   -ENOMEM / -ETIMEDOUT 等透传自 pre_init/second_stage_init
+     * 失败副作用：状态回滚为 UNINIT；已分配资源保留（由后续 offline 收口）。
+     */
+    static int device_init(NVMe_Controller* dev);
+    /*
+     * 生命周期迁移见 Docs/Drivers/NVMe/ctrl_state_machine.mmd：
+     *   offline : READY → OFFLINING → UNINIT（不写 SHN；允许再次 device_init）
+     *   shutdown: READY → SHUTTING_DOWN → SHUTDOWN（写 SHN，保留主机资源）
+     *
+     * offline 返回：
+     *   0        成功拆除到 UNINIT（UNINIT 时幂等成功）
+     *   -EBUSY   FS 挂载 pin 计数非 0 或 bdev 仍被引用；可 umount 后重试
+     *   -EIO     无法回滚的状态迁移或回收阶段部分失败
+     *   -EINVAL  当前状态没有 offline 边（如 SHUTDOWN）
+     *   负 errno 透传自资源回收（FPA free / unmap / msix_vec_free）
+     * 失败副作用：-EBUSY 在拆除前拒绝，无副作用；回收阶段失败仍继续归还其余
+     *             资源并把首个错误返回。
+     *
+     * shutdown 返回：
+     *   0        已进入 SHUTDOWN（UNINIT/SHUTDOWN 幂等成功）
+     *   -EBUSY   FS 挂载 pin 非 0 / bdev 仍被引用 / 另一路迁移进行中；retryable
+     *   -EINVAL  当前状态不支持 shutdown（如 FAULT）
+     *   -EIO     控制器致命错误（CSTS.CFS）或 bdev 注销失败
+     *   -ETIMEDOUT 等待 SHST=10b && ST=0 超时
+     * 失败副作用：-EBUSY 在拆除前拒绝，状态回滚 READY、无副作用；
+     *             SHST 超时/CFS 时设备侧队列已删但宿主资源保留。
+     */
+    int offline(uint64_t flags);
+    int shutdown(uint64_t flags);
     // 生命周期状态（原子读，提交路径/块层用它做闸门与悬垂保护）
     NVMe::ctrl_state_t get_state() const { return NVMe::load_ctrl_state(&state); }
 
@@ -396,7 +493,7 @@ public:
         NVMe::command::submit_command_common cmd,
         uint16_t& cid_out
     );
-    // 同步/旧路径用的薄包装：满队列时返回 NVMe::cid_invalid（参见下方 KURD）。
+    // 同步/旧路径用的薄包装：满队列时返回 NVMe::cid_invalid。
     uint16_t asynchronized_cmd_submit(
         uint16_t qid,
         NVMe::command::submit_command_common cmd

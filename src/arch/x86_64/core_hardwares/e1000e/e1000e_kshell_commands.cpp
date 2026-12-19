@@ -66,7 +66,7 @@ namespace e1000e_shell {
 namespace {
 
 
-KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
+int cmd_e1000e(const line_t* line, exec_log_slice& out)
 {
     if (line == nullptr || line->token_count < 2) {
         out.print(klog::level::ERROR,
@@ -113,7 +113,7 @@ KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
             return fail();
         }
         do_regs(out, *g_dev, job_is_pending());
-        return KURD_t{};
+        return 0;
     }
 
     out.print(klog::level::ERROR,
@@ -125,8 +125,10 @@ KURD_t cmd_e1000e(const line_t* line, exec_log_slice& out)
               "(online / offline / phy / phyrd / hello / "
               "status / jobs / regs / nvm / emird)\n");
 #endif
-    return KURD_t{};
+    return 0;
 }
+
+KSH_V2_INT_HANDLER(cmd_e1000e_legacy, cmd_e1000e)
 
 const kshell_v2_cmd_t g_e1000e_v2_command_table[] = {
     {"e1000e",
@@ -141,7 +143,7 @@ const kshell_v2_cmd_t g_e1000e_v2_command_table[] = {
      "phyrd <page> <reg> | hello [cycles] | status | jobs | regs | "
      "nvm <word> [count] | emird <emi_addr>",
 #endif
-     cmd_e1000e, command_risk_level_t::SAFE, false},
+     cmd_e1000e_legacy, command_risk_level_t::SAFE, false},
 };
 
 }  // namespace

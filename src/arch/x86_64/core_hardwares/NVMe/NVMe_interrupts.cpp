@@ -68,27 +68,17 @@ NVMe::command_result_t NVMe_Controller::cmd_submit_and_process(uint16_t qid, NVM
     // 外部 I/O 一律走 try_cmd_submit + 每 SQ 等待队列；非 0 走这里等于绕过闸门，
     // 因此这里直接拒绝而不是静默放行。
     if (qid != 0 || sqs == nullptr || sq_count == 0) {
-        KURD_t kurd(result_code::FAIL, 0,
-                    module_code::DEVICE, DEVICES_locs::NVMe,
-                    DEVICES_locs::NVMe_events::submit_command,
-                    level_code::ERROR, err_domain::CORE_MODULE);
-        return NVMe::make_not_success_kurd(kurd);
+        return NVMe::make_not_success_errno(-EINVAL);
     }
 
     sq_complex_t& sq = sqs[qid];
 
     // 同步路径不背压：调用方本应保证「同一 SQ 的在飞数 < 深度」，满队列说明
-    // 契约被破坏（旧实现会静默覆盖在飞槽）。这里按既有 KURD 拓扑显式失败，
+    // 契约被破坏（旧实现会静默覆盖在飞槽）。这里显式返回 -EBUSY（retryable），
     // 让错误可见而不是让数据悄悄错位。
     uint16_t cid = NVMe::cid_invalid;
     if (!try_cmd_submit(qid, cmd, cid)) {
-        KURD_t kurd(result_code::FAIL,
-                    DEVICES_locs::NVMe_events::submit_command_results::fail_results::
-                        tail_increas_fail_dueto_unrelased_cmd,
-                    module_code::DEVICE, DEVICES_locs::NVMe,
-                    DEVICES_locs::NVMe_events::submit_command,
-                    level_code::ERROR, err_domain::CORE_MODULE);
-        return NVMe::make_not_success_kurd(kurd);
+        return NVMe::make_not_success_errno(-EBUSY);
     }
 
     // 谓词重判循环（对齐 i8042 publish_seq 的用法）。
@@ -310,7 +300,7 @@ void NVMe_Controller::cq_interrupt_handler(uint16_t qid)
 // 不经过常规 flying_slots 位图（位图仅覆盖 256 个 slot）。
 // AER 在 Admin SQ 上提交，提交端不阻塞；其中断完成走 admin CQ 路径。
 // ============================================================
-void NVMe_Controller::aer_submit(uint16_t aer_index, KURD_t& kurd)
+void NVMe_Controller::aer_submit(uint16_t aer_index)
 {
     uint16_t cid = AER_base_cid + aer_index;
     {

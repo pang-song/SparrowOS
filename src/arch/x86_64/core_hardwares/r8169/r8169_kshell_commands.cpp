@@ -24,7 +24,7 @@
 #include "arch/x86_64/core_hardwares/r8169/r8169_device_v1.hpp"
 #include "r8169_kshell_internal.hpp"                   // 后台 TX 作业（burst / job）
 
-#include "abi/os_error_definitions.h"                 // set_result_fail_and_error_level
+#include <cerrno>
 #include "abi/usercall_abi.h"                         // O_RDONLY / sparrow_stat
 #include "ktime.h"                                    // 时间戳
 #include "log/exec_log_slice.h"                       // exec_log_slice
@@ -46,8 +46,8 @@ namespace {
 
 using r8169_v1 = r8169_device_v1_t;
 
-/// kshell handler 的失败返回：result 字段非 0，脚本前端据此计入 failed。
-KURD_t fail_now() { return set_result_fail_and_error_level(KURD_t{}); }
+/// kshell handler 的失败返回：负 errno，脚本前端据此计入 failed。
+int fail_now() { return -EIO; }
 
 /// 后台 TX 作业还活着时，会并行动硬件的命令一律拒绝（单设备单作业）。
 bool refuse_if_job_busy(exec_log_slice& out, const char* what)
@@ -345,7 +345,7 @@ void print_status(r8169_v1& dev, exec_log_slice& out)
               static_cast<unsigned long>(dev.stats().rx_err_irqs));
 }
 
-KURD_t do_online(const line_t& line, exec_log_slice& out)
+int do_online(const line_t& line, exec_log_slice& out)
 {
     // SPDB 前端已经占用本驱动实例：不允许 kshell 命令重新 online 同一张卡。
     if (netdev::claimed("r8169")) {
@@ -356,7 +356,7 @@ KURD_t do_online(const line_t& line, exec_log_slice& out)
     if (line.token_count < 3) {
         out.print(klog::level::ERROR,
                   "[r8169] usage: r8169 online <BDF>\n");
-        return KURD_t{};
+        return 0;
     }
 
     pcie_cfg::bdf_t bdf{};
@@ -376,7 +376,7 @@ KURD_t do_online(const line_t& line, exec_log_slice& out)
         out.print(klog::level::ERROR,
                   "[r8169] online: object already bound to another BDF; "
                   "reboot to switch devices\n");
-        return KURD_t{};
+        return 0;
     }
 
     if (line.token_count >= 4) {
@@ -389,7 +389,7 @@ KURD_t do_online(const line_t& line, exec_log_slice& out)
     uint64_t fw_alloc_bytes = 0;
     if (!load_fw(&fw, &fw_pa, &fw_alloc_bytes, out)) {
         out.print(klog::level::ERROR, "[r8169] online: firmware lookup failed\n");
-        return KURD_t{};
+        return 0;
     }
 
     const loc_code_t rc = g_dev->online(&fw);
@@ -399,10 +399,10 @@ KURD_t do_online(const line_t& line, exec_log_slice& out)
               rc == 0 ? "OK" : "FAILED",
               static_cast<unsigned>(g_dev->phase()));
     print_status(*g_dev, out);
-    return KURD_t{};
+    return 0;
 }
 
-KURD_t do_offline(exec_log_slice& out)
+int do_offline(exec_log_slice& out)
 {
     if (netdev::claimed("r8169")) {
         out.print(klog::level::ERROR,
@@ -413,37 +413,37 @@ KURD_t do_offline(exec_log_slice& out)
         return fail_now();
     if (g_dev == nullptr) {
         out.print(klog::level::INFO, "[r8169] offline: no device\n");
-        return KURD_t{};
+        return 0;
     }
     const loc_code_t rc = g_dev->offline();
     out.print(rc == 0 ? klog::level::NOTICE : klog::level::ERROR,
               "[r8169] offline: %s (phase=%u)\n",
               rc == 0 ? "OK" : "FAILED",
               static_cast<unsigned>(g_dev->phase()));
-    return KURD_t{};
+    return 0;
 }
 
-KURD_t do_status(exec_log_slice& out)
+int do_status(exec_log_slice& out)
 {
     if (g_dev == nullptr) {
         out.print(klog::level::INFO, "[r8169] status: no device object\n");
-        return KURD_t{};
+        return 0;
     }
     print_status(*g_dev, out);
-    return KURD_t{};
+    return 0;
 }
 
 void print_msix_line(r8169_v1& dev, const char* tag, exec_log_slice& out);
 
 /// TX 冒烟：只用广播帧，不要求对端；完成判据是描述符 DescOwn 被清。
-KURD_t do_tx(const line_t& line, exec_log_slice& out)
+int do_tx(const line_t& line, exec_log_slice& out)
 {
     if (refuse_if_job_busy(out, "tx"))
         return fail_now();
     if (g_dev == nullptr || g_dev->phase() != r8169_v1::phase_t::tx_ready) {
         out.print(klog::level::ERROR,
                   "[r8169] tx: device not tx_ready (run online first)\n");
-        return KURD_t{};
+        return 0;
     }
 
     uint64_t cycles = 3;
@@ -452,7 +452,7 @@ KURD_t do_tx(const line_t& line, exec_log_slice& out)
         if (!token_to_uint64(line.tokens[2], &v) || v == 0 || v > 32) {
             out.print(klog::level::ERROR,
                       "[r8169] tx: count must be 1..32\n");
-            return KURD_t{};
+            return 0;
         }
         cycles = v;
     }
@@ -460,7 +460,7 @@ KURD_t do_tx(const line_t& line, exec_log_slice& out)
     uint8_t mac[6] = {0};
     if (!g_dev->station_mac(mac)) {
         out.print(klog::level::ERROR, "[r8169] tx: station MAC unknown\n");
-        return KURD_t{};
+        return 0;
     }
 
     constexpr uint64_t kFrameBytes = 16384;   // 4 页，容得下 9014 B
@@ -471,7 +471,7 @@ KURD_t do_tx(const line_t& line, exec_log_slice& out)
         kFrameBytes, params, page_state_t::kernel_pinned, &pa);
     if (alloc_rc < 0 || pa == 0) {
         out.print(klog::level::ERROR, "[r8169] tx: frame buffer alloc failed\n");
-        return KURD_t{};
+        return 0;
     }
 
     auto* buf = reinterpret_cast<uint8_t*>(
@@ -526,7 +526,7 @@ KURD_t do_tx(const line_t& line, exec_log_slice& out)
               static_cast<unsigned long>(fail),
               static_cast<unsigned long>(cycles));
     print_status(*g_dev, out);
-    return KURD_t{};
+    return 0;
 }
 
 
@@ -554,27 +554,27 @@ void print_msix_line(r8169_v1& dev, const char* tag, exec_log_slice& out)
               static_cast<unsigned>(dev.hw_intr_mask()));
 }
 
-KURD_t do_msix(exec_log_slice& out)
+int do_msix(exec_log_slice& out)
 {
     if (g_dev == nullptr) {
         out.print(klog::level::INFO, "[r8169] msix: no device object\n");
-        return KURD_t{};
+        return 0;
     }
     print_msix_line(*g_dev, "msix:", out);
-    return KURD_t{};
+    return 0;
 }
 
 /// 轮询版 TX 冒烟：提交 1 帧后**不睡**，轮询回收直到完成或超时，
 /// 并把硬件现场（批尾 DescOwn / IntrStatus / MSI-X 表项）打出来。
 /// 用途：区分“帧没发完”与“发完了但中断没送到”。
-KURD_t do_txpoll(const line_t& line, exec_log_slice& out)
+int do_txpoll(const line_t& line, exec_log_slice& out)
 {
     if (refuse_if_job_busy(out, "txpoll"))
         return fail_now();
     if (g_dev == nullptr || g_dev->phase() != r8169_v1::phase_t::tx_ready) {
         out.print(klog::level::ERROR,
                   "[r8169] txpoll: device not tx_ready (run online first)\n");
-        return KURD_t{};
+        return 0;
     }
 
     uint64_t timeout_ms = 2000;
@@ -583,7 +583,7 @@ KURD_t do_txpoll(const line_t& line, exec_log_slice& out)
         if (!token_to_uint64(line.tokens[2], &v) || v == 0 || v > 30000) {
             out.print(klog::level::ERROR,
                       "[r8169] txpoll: timeout_ms must be 1..30000\n");
-            return KURD_t{};
+            return 0;
         }
         timeout_ms = v;
     }
@@ -591,7 +591,7 @@ KURD_t do_txpoll(const line_t& line, exec_log_slice& out)
     uint8_t mac[6] = {0};
     if (!g_dev->station_mac(mac)) {
         out.print(klog::level::ERROR, "[r8169] txpoll: station MAC unknown\n");
-        return KURD_t{};
+        return 0;
     }
 
     constexpr uint64_t kFrameBytes = 4096;
@@ -602,7 +602,7 @@ KURD_t do_txpoll(const line_t& line, exec_log_slice& out)
         kFrameBytes, params, page_state_t::kernel_pinned, &pa);
     if (alloc_rc < 0 || pa == 0) {
         out.print(klog::level::ERROR, "[r8169] txpoll: frame buffer alloc failed\n");
-        return KURD_t{};
+        return 0;
     }
 
     auto* buf = reinterpret_cast<uint8_t*>(
@@ -628,7 +628,7 @@ KURD_t do_txpoll(const line_t& line, exec_log_slice& out)
         out.print(klog::level::ERROR,
                   "[r8169] txpoll: submit failed (src=0x%lx)\n",
                   static_cast<unsigned long>(src));
-        return KURD_t{};
+        return 0;
     }
 
     uint32_t waited_ms = 0;
@@ -649,20 +649,20 @@ KURD_t do_txpoll(const line_t& line, exec_log_slice& out)
               static_cast<unsigned long>(g_dev->stats().tx_irqs),
               static_cast<unsigned long>(g_dev->stats().isr_entries));
     print_msix_line(*g_dev, "txpoll-post:", out);
-    return KURD_t{};
+    return 0;
 }
 
 
 /// 阻塞版 TX 冒烟（诊断专用）：走 `tx_wait_on`（真睡、无超时出口）。
 /// 只在“要复现 kshell 卡死”时用；正常情况下请用 `tx`（有界轮询）。
-KURD_t do_txb(const line_t& line, exec_log_slice& out)
+int do_txb(const line_t& line, exec_log_slice& out)
 {
     if (refuse_if_job_busy(out, "txb"))
         return fail_now();
     if (g_dev == nullptr || g_dev->phase() != r8169_v1::phase_t::tx_ready) {
         out.print(klog::level::ERROR,
                   "[r8169] txb: device not tx_ready (run online first)\n");
-        return KURD_t{};
+        return 0;
     }
 
     uint64_t cycles = 1;
@@ -670,7 +670,7 @@ KURD_t do_txb(const line_t& line, exec_log_slice& out)
         uint64_t v = 0;
         if (!token_to_uint64(line.tokens[2], &v) || v == 0 || v > 8) {
             out.print(klog::level::ERROR, "[r8169] txb: count must be 1..8\n");
-            return KURD_t{};
+            return 0;
         }
         cycles = v;
     }
@@ -678,7 +678,7 @@ KURD_t do_txb(const line_t& line, exec_log_slice& out)
     uint8_t mac[6] = {0};
     if (!g_dev->station_mac(mac)) {
         out.print(klog::level::ERROR, "[r8169] txb: station MAC unknown\n");
-        return KURD_t{};
+        return 0;
     }
 
     constexpr uint64_t kFrameBytes = 4096;
@@ -689,7 +689,7 @@ KURD_t do_txb(const line_t& line, exec_log_slice& out)
         kFrameBytes, params, page_state_t::kernel_pinned, &pa);
     if (alloc_rc < 0 || pa == 0) {
         out.print(klog::level::ERROR, "[r8169] txb: frame buffer alloc failed\n");
-        return KURD_t{};
+        return 0;
     }
 
     auto* buf = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(PHYACC_VA(pa)));
@@ -727,16 +727,16 @@ KURD_t do_txb(const line_t& line, exec_log_slice& out)
               static_cast<unsigned long>(fail),
               static_cast<unsigned long>(cycles));
     print_status(*g_dev, out);
-    return KURD_t{};
+    return 0;
 }
 
-KURD_t cmd_r8169(const line_t* line, exec_log_slice& out)
+int cmd_r8169(const line_t* line, exec_log_slice& out)
 {
     if (line == nullptr || line->token_count < 2) {
         out.print(klog::level::ERROR,
                   "[r8169] usage: r8169 online <BDF> | "
                   "offline | status | tx [count]\n");
-        return KURD_t{};
+        return 0;
     }
 
     if (tok_is(line->tokens[1], "online"))
@@ -771,13 +771,15 @@ KURD_t cmd_r8169(const line_t* line, exec_log_slice& out)
     return fail_now();
 }
 
+KSH_V2_INT_HANDLER(cmd_r8169_legacy, cmd_r8169)
+
 const kshell_v2_cmd_t g_r8169_command_table[] = {
     {"r8169",
      "Realtek RTL8168H: online <BDF> | offline | status | "
      "tx [count] | tx burst <len> <n> [wait_ms] | "
      "tx batch <len> <wire_s> [wait_ms] | tx job | "
      "rx_slot | txb | txpoll | msix",
-     cmd_r8169, command_risk_level_t::DANGEROUS, false},
+     cmd_r8169_legacy, command_risk_level_t::DANGEROUS, false},
 };
 
 }  // namespace

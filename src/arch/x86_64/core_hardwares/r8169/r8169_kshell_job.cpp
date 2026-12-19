@@ -32,7 +32,7 @@
 #include <stdarg.h>
 
 #include "Scheduler/kthread_abi.h"                   // creat_kthread / kthread_sleep_hres
-#include "abi/os_error_definitions.h"                 // set_result_fail_and_error_level
+#include <cerrno>
 #include "arch/x86_64/cpuid_intel.h"                  // fast_get_processor_id
 #include "ktime.h"                                    // get_microsecond_stamp
 #include "log/printk.h"                               // klog::printk / vprintkv2
@@ -305,7 +305,7 @@ loc_code_t submit_chunk(r8169_v1* dev, uint8_t* buf, phyaddr_t pa,
  * 各有自己的池区，块被 `tx_wait_on` 确认整块归还后才复写，否则硬件 DMA
  * 读到的就是下一批覆盖后的内容。
  */
-KURD_t tx_burst_body(void* arg)
+void* tx_burst_body(void* arg)
 {
     const auto* a = static_cast<const burst_args_t*>(arg);
     const uint32_t len = a->len;
@@ -332,7 +332,7 @@ KURD_t tx_burst_body(void* arg)
         job_log(klog::level::ERROR,
                 "[r8169] tx burst: device not tx_ready (run online first)\n");
         job_mark_finished(static_cast<uint64_t>(SRC_LOC()), 0);
-        return KURD_t{};
+        return nullptr;
     }
 
     uint8_t mac[6] = {0};
@@ -340,7 +340,7 @@ KURD_t tx_burst_body(void* arg)
         job_log(klog::level::ERROR,
                 "[r8169] tx burst: station MAC unknown\n");
         job_mark_finished(static_cast<uint64_t>(SRC_LOC()), 0);
-        return KURD_t{};
+        return nullptr;
     }
 
     buddy_alloc_params params = BUDDY_ALLOC_DEFAULT_FLAG;
@@ -353,7 +353,7 @@ KURD_t tx_burst_body(void* arg)
                 "[r8169] tx burst: frame buffer alloc failed bytes=%lu\n",
                 static_cast<unsigned long>(pool_bytes));
         job_mark_finished(static_cast<uint64_t>(SRC_LOC()), 0);
-        return KURD_t{};
+        return nullptr;
     }
     auto* buf = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(PHYACC_VA(pa)));
 
@@ -579,7 +579,7 @@ KURD_t tx_burst_body(void* arg)
             static_cast<unsigned long>(after.isr_entries - before.isr_entries));
 
     job_mark_finished(static_cast<uint64_t>(rc), completed);
-    return KURD_t{};
+    return nullptr;
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -717,14 +717,14 @@ bool job_busy()
  * 无界的 `tx_wait_on` 一定在作业线程里。没在预算内收尾就判失败，不把
  * 「挂死」说成「还在跑」。
  */
-static KURD_t run_tx_job(const char* tag, uint32_t len, uint32_t n,
+static int run_tx_job(const char* tag, uint32_t len, uint32_t n,
                   uint32_t wait_ms, uint32_t auto_wait_ms,
                   uint32_t batch_max, exec_log_slice& out)
 {
     r8169_v1* dev = device();
     uint32_t id = 0;
     if (!job_launch_burst(len, n, wait_ms, batch_max, &out, &id, out))
-        return set_result_fail_and_error_level(KURD_t{});
+        return -EIO;
 
     out.print(klog::level::NOTICE,
               "[r8169] %s: start id=%u len=%u n=%u wait_ms=%u "
@@ -774,7 +774,7 @@ static KURD_t run_tx_job(const char* tag, uint32_t len, uint32_t n,
                   static_cast<unsigned>(dev->tx_head_opts1()),
                   static_cast<unsigned>(dev->hw_intr_status()),
                   static_cast<unsigned>(dev->hw_intr_mask()));
-        return set_result_fail_and_error_level(KURD_t{});
+        return -EIO;
     }
 
     out.print(klog::level::NOTICE,
@@ -787,7 +787,7 @@ static KURD_t run_tx_job(const char* tag, uint32_t len, uint32_t n,
               static_cast<unsigned>(s.n),
               static_cast<unsigned>(elapsed_ms),
               static_cast<unsigned>(wait_ms));
-    return KURD_t{};
+    return 0;
 }
 
 /**
@@ -799,19 +799,19 @@ static KURD_t run_tx_job(const char* tag, uint32_t len, uint32_t n,
  * 等待预算：默认按 1 Gbps 线速推断（线上时间 × 1.5 + 5 s），可用第 4 个
  * 参数显式覆盖（外部控制）。
  */
-KURD_t do_tx_burst(const line_t& line, exec_log_slice& out)
+int do_tx_burst(const line_t& line, exec_log_slice& out)
 {
     r8169_v1* dev = device();
     if (dev == nullptr || dev->phase() != r8169_v1::phase_t::tx_ready) {
         out.print(klog::level::ERROR,
                   "[r8169] tx burst: device not tx_ready (run online first)\n");
-        return set_result_fail_and_error_level(KURD_t{});
+        return -EIO;
     }
 
     if (line.token_count < 5) {
         out.print(klog::level::ERROR,
                   "[r8169] usage: r8169 tx burst <len> <n> [wait_ms]\n");
-        return set_result_fail_and_error_level(KURD_t{});
+        return -EIO;
     }
 
     uint64_t len64 = 0;
@@ -821,14 +821,14 @@ KURD_t do_tx_burst(const line_t& line, exec_log_slice& out)
         out.print(klog::level::ERROR,
                   "[r8169] tx burst: len must be 60..%u\n",
                   static_cast<unsigned>(r8169_v1::default_max_frame_bytes));
-        return set_result_fail_and_error_level(KURD_t{});
+        return -EIO;
     }
 
     uint64_t n64 = 0;
     if (!token_to_uint64(line.tokens[4], &n64) || n64 == 0 || n64 > 1000000ull) {
         out.print(klog::level::ERROR,
                   "[r8169] tx burst: n must be 1..1000000\n");
-        return set_result_fail_and_error_level(KURD_t{});
+        return -EIO;
     }
 
     const uint32_t len = static_cast<uint32_t>(len64);
@@ -842,7 +842,7 @@ KURD_t do_tx_burst(const line_t& line, exec_log_slice& out)
             w < 1000 || w > 600000) {
             out.print(klog::level::ERROR,
                       "[r8169] tx burst: wait_ms must be 1000..600000\n");
-            return set_result_fail_and_error_level(KURD_t{});
+            return -EIO;
         }
         wait_ms = static_cast<uint32_t>(w);
     }
@@ -860,19 +860,19 @@ KURD_t do_tx_burst(const line_t& line, exec_log_slice& out)
  * 两块合计不越过后台 255 槽）：先各灌一批，之后「等最老的块排干 →
  * 立刻补它的货」交替推进，环里因此始终至少有一整块在飞。
  */
-KURD_t do_tx_batch(const line_t& line, exec_log_slice& out)
+int do_tx_batch(const line_t& line, exec_log_slice& out)
 {
     r8169_v1* dev = device();
     if (dev == nullptr || dev->phase() != r8169_v1::phase_t::tx_ready) {
         out.print(klog::level::ERROR,
                   "[r8169] tx batch: device not tx_ready (run online first)\n");
-        return set_result_fail_and_error_level(KURD_t{});
+        return -EIO;
     }
 
     if (line.token_count < 5) {
         out.print(klog::level::ERROR,
                   "[r8169] usage: r8169 tx batch <len> <wire_s> [wait_ms]\n");
-        return set_result_fail_and_error_level(KURD_t{});
+        return -EIO;
     }
 
     uint64_t len64 = 0;
@@ -882,7 +882,7 @@ KURD_t do_tx_batch(const line_t& line, exec_log_slice& out)
         out.print(klog::level::ERROR,
                   "[r8169] tx batch: len must be 60..%u\n",
                   static_cast<unsigned>(r8169_v1::default_max_frame_bytes));
-        return set_result_fail_and_error_level(KURD_t{});
+        return -EIO;
     }
 
     uint64_t wire_s = 0;
@@ -890,7 +890,7 @@ KURD_t do_tx_batch(const line_t& line, exec_log_slice& out)
         wire_s == 0ull || wire_s > 60ull) {
         out.print(klog::level::ERROR,
                   "[r8169] tx batch: wire_s must be 1..60\n");
-        return set_result_fail_and_error_level(KURD_t{});
+        return -EIO;
     }
 
     const uint32_t len = static_cast<uint32_t>(len64);
@@ -901,7 +901,7 @@ KURD_t do_tx_batch(const line_t& line, exec_log_slice& out)
         out.print(klog::level::ERROR,
                   "[r8169] tx batch: frames out of range (%lu)\n",
                   static_cast<unsigned long>(n64));
-        return set_result_fail_and_error_level(KURD_t{});
+        return -EIO;
     }
     const uint32_t n = static_cast<uint32_t>(n64);
 
@@ -913,7 +913,7 @@ KURD_t do_tx_batch(const line_t& line, exec_log_slice& out)
             w < 1000 || w > 600000) {
             out.print(klog::level::ERROR,
                       "[r8169] tx batch: wait_ms must be 1000..600000\n");
-            return set_result_fail_and_error_level(KURD_t{});
+            return -EIO;
         }
         wait_ms = static_cast<uint32_t>(w);
     }
@@ -935,14 +935,14 @@ KURD_t do_tx_batch(const line_t& line, exec_log_slice& out)
  * 独立的静态环可收割）。用途：交互式地再看一眼 / 在超时之后复查作业
  * 是否最终收尾。
  */
-KURD_t do_tx_job(exec_log_slice& out)
+int do_tx_job(exec_log_slice& out)
 {
     const job_slot_t s = job_snapshot();
 
     if (s.state == job_state_t::idle) {
         out.print(klog::level::INFO,
                   "[r8169] tx job: idle (no burst has been launched)\n");
-        return KURD_t{};
+        return 0;
     }
 
     const uint32_t elapsed_ms = (s.start_us != 0)
@@ -971,19 +971,19 @@ KURD_t do_tx_job(exec_log_slice& out)
                                         ? device()->hw_intr_mask() : 0u));
 
     if (s.state == job_state_t::done)
-        return KURD_t{};
+        return 0;
     if (s.state == job_state_t::pending && !s.timeout_declared)
-        return KURD_t{};    // 还在预算内：这是快照，不是失败
-    return set_result_fail_and_error_level(KURD_t{});
+        return 0;    // 还在预算内：这是快照，不是失败
+    return -EIO;
 }
 
 /// `r8169 rx_slot` —— 槽环实时快照（pending 时也能读）。
-KURD_t do_rx_slot(exec_log_slice& out)
+int do_rx_slot(exec_log_slice& out)
 {
     r8169_v1* dev = device();
     if (dev == nullptr) {
         out.print(klog::level::INFO, "[r8169] rx_slot: no device object\n");
-        return KURD_t{};
+        return 0;
     }
     const auto s = spdb_rx_stats();
     out.print(klog::level::NOTICE,
@@ -1051,7 +1051,7 @@ KURD_t do_rx_slot(exec_log_slice& out)
                   static_cast<unsigned>(rs.max_len),
                   static_cast<unsigned>(rs.err_bits_ored));
     }
-    return KURD_t{};
+    return 0;
 }
 
 void register_job_frontend()

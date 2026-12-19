@@ -36,17 +36,17 @@ bool job_busy();
 
 /// `r8169 tx burst <len> <n> [wait_ms]` —— 启动后台阻塞压测，并在**本条
 /// 命令内**按预算睡着等它收尾（等不到就判失败并打现场）。
-KURD_t do_tx_burst(const line_t& line, exec_log_slice& out);
+int do_tx_burst(const line_t& line, exec_log_slice& out);
 
 /// `r8169 tx batch <len> <wire_s> [wait_ms]` —— 批量提交压测：帧数按 1 Gbps
 /// 线速算出「在线上占满 wire_s 秒」，每轮灌满环后阻塞在批尾描述符上等唤醒。
-KURD_t do_tx_batch(const line_t& line, exec_log_slice& out);
+int do_tx_batch(const line_t& line, exec_log_slice& out);
 
 /// `r8169 tx job` —— 只读快照（作业日志由 `tx burst` 自己带回）。
-KURD_t do_tx_job(exec_log_slice& out);
+int do_tx_job(exec_log_slice& out);
 
 /// `r8169 rx_slot` —— 槽环实时快照（armed/head/tail/enq/drop/waits/irqs）。
-KURD_t do_rx_slot(exec_log_slice& out);
+int do_rx_slot(exec_log_slice& out);
 
 /// 把「还有作业在跑吗」登记到脚本前端（模块无关接口）。
 void register_job_frontend();

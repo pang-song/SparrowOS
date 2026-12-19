@@ -1,6 +1,6 @@
 #pragma once
 #include <stdint.h>
-#include <abi/os_error_definitions.h>
+#include <cerrno>
 
 struct prp_root_t {
     uint64_t prp1;
@@ -36,15 +36,35 @@ struct PRP_template {
     uint32_t  used_entries;      // 本次 fill 实际写入数据页数（断言/调试）
 };
 
-// 根据 mem_segs 填充模板（自由函数，零分配）
-//   校验：segs 有效 / 段 MPS 对齐 / 总容量 ≥ bytes / 数据页数 ≤ 模板容量
-//   填充：≤2 页退化为 prp1/prp2；≥3 页 prp2 = List 指针，List 从数据页 1 起流式写
-KURD_t prp_template_fill(PRP_template* tpl, const mem_segs_t& segs, uint64_t bytes);
+/*
+ * 根据 mem_segs 填充模板（自由函数，零分配）。
+ * 校验：segs 有效 / 段 MPS 对齐 / 总容量 ≥ bytes / 数据页数 ≤ 模板容量
+ * 填充：≤2 页退化为 prp1/prp2；≥3 页 prp2 = List 指针，List 从数据页 1 起流式写
+ * 返回：
+ *   0        成功（bytes==0 也成功，模板输出清零）
+ *   -EINVAL  tpl 为空 / segs 无效 / 段未 MPS 对齐 / 字节数或页数超容量
+ * 失败副作用：无（校验失败时不改写 tpl；成功才写入 prp1/prp2/used_entries）。
+ */
+int prp_template_fill(PRP_template* tpl, const mem_segs_t& segs, uint64_t bytes);
 
-// root_out 必须由调用方提供存储，函数填充后用于 destroy_PRP_root 清理
-// （保留：基础 read/write/compare 一次性路径）
-KURD_t build_PRP_root(uint64_t pbase, uint32_t page_count,
-                       uint32_t mps_shift, prp_root_t* root_out, KURD_t& kurd);
+/*
+ * 为连续物理页构建 PRP 根（≤2 页直接填 prp1/prp2，≥3 页分配 PRP List）。
+ * root_out 必须由调用方提供存储，函数填充后用于 destroy_PRP_root 清理。
+ * 返回：
+ *   0        成功
+ *   -EINVAL  root_out 为空
+ *   -ENOMEM  PRP List 页分配失败（无副作用）
+ *   其他负 errno 透传自 FreePagesAllocator::alloc（如 -EBUSY/-EIO，无副作用）
+ * 失败副作用：无（root_out 保持清零；未分配 List 页）。
+ */
+int build_PRP_root(uint64_t pbase, uint32_t page_count,
+                   uint32_t mps_shift, prp_root_t* root_out);
 
-KURD_t destroy_PRP_root(const prp_root_t& root,
-                         uint32_t mps_shift, KURD_t& kurd);
+/*
+ * 释放 build_PRP_root 分配的 PRP List 页。
+ * 返回：
+ *   0        成功（无 List 页时也是 0）
+ *   负 errno 透传自 FreePagesAllocator::free（首个错误）
+ * 失败副作用：尽力释放其余页；调用方已不再使用 root。
+ */
+int destroy_PRP_root(const prp_root_t& root, uint32_t mps_shift);

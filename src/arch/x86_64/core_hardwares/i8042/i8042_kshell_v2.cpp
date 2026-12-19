@@ -28,10 +28,6 @@ static constexpr uint8_t MOD_CAPS   = 1 << 3;
 static constexpr uint8_t MOD_NUM    = 1 << 4;
 static constexpr uint8_t MOD_SCROLL = 1 << 5;
 
-static KURD_t make_ok() {
-    return {result_code::SUCCESS, 0, module_code::INFRA, 0, 0,
-            level_code::INFO, err_domain::CORE_MODULE};
-}
 static bool tok_eq(const token_t& t, const char* s) {
     size_t n = strlen_in_kernel(s);
     return (t.len == n) && (strcmp_in_kernel(t.str, s, n) == 0);
@@ -44,9 +40,8 @@ static const char* action_str(uint8_t a) {
 }
 
 // ── i8042regs ────────────────────────────────────────────────
-KURD_t cmd_i8042regs(const line_t* line, exec_log_slice& out) {
+int cmd_i8042regs(const line_t* line, exec_log_slice& out) {
     (void)line;
-    KURD_t ok = make_ok();
 
     uint8_t status = inb(0x64);
     out.print(klog::level::INFO, "=== i8042 STATUS (0x64) = 0x%02x ===\n", status);
@@ -72,13 +67,12 @@ KURD_t cmd_i8042regs(const line_t* line, exec_log_slice& out) {
         out.print(klog::level::ERROR, "=== i8042 CTR read FAILED ===\n");
     }
     out.print(klog::level::INFO, "  present=%d\n", (int)i8042_present);
-    return ok;
+    return 0;
 }
 
 // ── kbdstatus ────────────────────────────────────────────────
-KURD_t cmd_kbdstatus(const line_t* line, exec_log_slice& out) {
+int cmd_kbdstatus(const line_t* line, exec_log_slice& out) {
     (void)line;
-    KURD_t ok = make_ok();
     out.print(klog::level::INFO, "=== Keyboard System Status ===\n");
     out.print(klog::level::INFO, "  present:         %d\n", (int)i8042_present);
     out.print(klog::level::INFO, "  irq target:      cpu=%u apicid=%u vec=%u\n",
@@ -95,12 +89,11 @@ KURD_t cmd_kbdstatus(const line_t* line, exec_log_slice& out) {
               (unsigned long long)i8042_led_ok_count.load(atomic_memory_order::relaxed),
               (unsigned long long)i8042_led_fail_count.load(atomic_memory_order::relaxed),
               i8042_led_current);
-    return ok;
+    return 0;
 }
 
 // ── kbdmon [n] ───────────────────────────────────────────────
-KURD_t cmd_kbdmon(const line_t* line, exec_log_slice& out) {
-    KURD_t ok = make_ok();
+int cmd_kbdmon(const line_t* line, exec_log_slice& out) {
     uint64_t n = 16;
     if (line->token_count >= 2) { uint64_t v; if (token_to_uint64(line->tokens[1], &v)) n = v; }
     uint64_t pub = i8042_get_publish_seq();
@@ -114,12 +107,11 @@ KURD_t cmd_kbdmon(const line_t* line, exec_log_slice& out) {
                   (unsigned long long)s, ev.key_code, action_str(ev.action),
                   ev.flags, ev.modifiers);
     }
-    return ok;
+    return 0;
 }
 
 // ── kbdled ───────────────────────────────────────────────────
-KURD_t cmd_kbdled(const line_t* line, exec_log_slice& out) {
-    KURD_t ok = make_ok();
+int cmd_kbdled(const line_t* line, exec_log_slice& out) {
 
     // 当前掩码（由最新事件的修饰键推导）
     uint8_t mod = 0;
@@ -134,7 +126,7 @@ KURD_t cmd_kbdled(const line_t* line, exec_log_slice& out) {
         out.print(klog::level::INFO, "LED mask=0x%02x caps=%d num=%d scroll=%d\n",
                   mask, (mask >> 2) & 1, (mask >> 1) & 1, mask & 1);
         out.print(klog::level::INFO, "usage: kbdled <caps|num|scroll> <on|off|toggle> | kbdled <0..7>\n");
-        return ok;
+        return 0;
     }
     if (line->token_count == 2) {
         uint64_t v;
@@ -146,7 +138,7 @@ KURD_t cmd_kbdled(const line_t* line, exec_log_slice& out) {
                       (unsigned long long)i8042_led_ok_count.load(atomic_memory_order::relaxed),
                       (unsigned long long)i8042_led_fail_count.load(atomic_memory_order::relaxed),
                       i8042_led_current);
-            return ok;
+            return 0;
         }
     }
     if (line->token_count >= 3) {
@@ -154,11 +146,11 @@ KURD_t cmd_kbdled(const line_t* line, exec_log_slice& out) {
         if (tok_eq(line->tokens[1], "caps"))        bit = 0x04;
         else if (tok_eq(line->tokens[1], "num"))    bit = 0x02;
         else if (tok_eq(line->tokens[1], "scroll")) bit = 0x01;
-        if (bit == 0xFF) { out.print(klog::level::ERROR, "unknown led key (caps/num/scroll)\n"); return ok; }
+        if (bit == 0xFF) { out.print(klog::level::ERROR, "unknown led key (caps/num/scroll)\n"); return 0; }
         if (tok_eq(line->tokens[2], "on"))          mask |= bit;
         else if (tok_eq(line->tokens[2], "off"))    mask &= ~bit;
         else if (tok_eq(line->tokens[2], "toggle")) mask ^= bit;
-        else { out.print(klog::level::ERROR, "expected on/off/toggle\n"); return ok; }
+        else { out.print(klog::level::ERROR, "expected on/off/toggle\n"); return 0; }
         i8042_request_led(mask);
         const bool led_ok = i8042_set_leds(mask);   // 同步直下发（确定性验证）
         out.print(klog::level::INFO, "set_leds(0x%02x) -> %s ; ok=%llu fail=%llu current=0x%02x\n",
@@ -166,10 +158,10 @@ KURD_t cmd_kbdled(const line_t* line, exec_log_slice& out) {
                   (unsigned long long)i8042_led_ok_count.load(atomic_memory_order::relaxed),
                   (unsigned long long)i8042_led_fail_count.load(atomic_memory_order::relaxed),
                   i8042_led_current);
-        return ok;
+        return 0;
     }
     out.print(klog::level::ERROR, "bad args\n");
-    return ok;
+    return 0;
 }
 
 // ── kbdinject —— guest 内合成扫描码（真 IRQ1），第 2 跳 CI 注入器 ──
@@ -182,12 +174,11 @@ KURD_t cmd_kbdled(const line_t* line, exec_log_slice& out) {
 // write_cmd 用后自动清零，不污染驱动自己的 0x60 写。
 // 注：本命令只造「输出缓冲有字节」的硬件事象，不校验 SYS/IBF 等状态位；
 //     status 回读仅作在环证据（handler 可能已抢先取走 → OBF 已清）。
-KURD_t cmd_kbdinject(const line_t* line, exec_log_slice& out) {
-    KURD_t ok = make_ok();
+int cmd_kbdinject(const line_t* line, exec_log_slice& out) {
     uint64_t sc = 0;
     if (line->token_count < 2 || !token_to_uint64(line->tokens[1], &sc) || sc > 0xFF) {
         out.print(klog::level::ERROR, "Usage: kbdinject <scancode 0x00..0xFF>\n");
-        return ok;
+        return 0;
     }
     outb(0xD2, 0x64);                 // QEMU: WRITE_OBUF —— 挂起 write_cmd
     outb((uint8_t)sc, 0x60);          // 字节入输出缓冲 → 抬 IRQ1
@@ -195,23 +186,29 @@ KURD_t cmd_kbdinject(const line_t* line, exec_log_slice& out) {
     out.print(klog::level::INFO,
               "kbdinject 0x%02x: status=0x%02x OBF=%d (IRQ 投递后 handler 可能已取走)\n",
               (unsigned)(uint8_t)sc, st, (st & 0x01) ? 1 : 0);
-    return ok;
+    return 0;
 }
 
 // ════════════════════════════════════════════════════════════════
 // kshell_v2 命令表 + 登记函数
 // ════════════════════════════════════════════════════════════════
+KSH_V2_INT_HANDLER(cmd_i8042regs_legacy, cmd_i8042regs)
+KSH_V2_INT_HANDLER(cmd_kbdstatus_legacy, cmd_kbdstatus)
+KSH_V2_INT_HANDLER(cmd_kbdmon_legacy, cmd_kbdmon)
+KSH_V2_INT_HANDLER(cmd_kbdled_legacy, cmd_kbdled)
+KSH_V2_INT_HANDLER(cmd_kbdinject_legacy, cmd_kbdinject)
+
 static const kshell_v2_cmd_t g_i8042_v2_command_table[] = {
     {"i8042regs", "i8042 controller STATUS/CTR registers",
-        cmd_i8042regs, command_risk_level_t::SAFE, false},
+        cmd_i8042regs_legacy, command_risk_level_t::SAFE, false},
     {"kbdstatus", "Keyboard system counters (present/events/LED)",
-        cmd_kbdstatus, command_risk_level_t::SAFE, false},
+        cmd_kbdstatus_legacy, command_risk_level_t::SAFE, false},
     {"kbdmon",    "Show last N key events (default 16)",
-        cmd_kbdmon,    command_risk_level_t::SAFE, false},
+        cmd_kbdmon_legacy,    command_risk_level_t::SAFE, false},
     {"kbdled",    "Request LED state: <caps|num|scroll> <on|off|toggle> | <0..7>",
-        cmd_kbdled,    command_risk_level_t::SAFE, false},
+        cmd_kbdled_legacy,    command_risk_level_t::SAFE, false},
     {"kbdinject", "Inject scan code in-guest (real IRQ1): <0x00..0xFF>",
-        cmd_kbdinject, command_risk_level_t::SAFE, false},
+        cmd_kbdinject_legacy, command_risk_level_t::SAFE, false},
 };
 
 static constexpr size_t I8042_V2_CMD_COUNT =

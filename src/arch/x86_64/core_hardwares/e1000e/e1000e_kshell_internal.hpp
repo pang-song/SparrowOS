@@ -25,7 +25,7 @@
  */
 #include <stdint.h>
 
-#include "abi/os_error_definitions.h"                        // set_result_fail_and_error_level
+#include <cerrno>
 #include "arch/x86_64/PCIe/pcie_config.h"                     // pcie_cfg::bdf_t
 #include "arch/x86_64/core_hardwares/e1000e/device_v1.hpp"    // e1000e_device_v1_t / e1000e_log_sink
 #include "log/exec_log_slice.h"                               // exec_log_slice&
@@ -35,8 +35,8 @@
 namespace e1000e_shell {
 
 // ── 公共失败返回 ─────────────────────────────────────────────────
-/// kshell handler 的失败返回：result 字段非 0，脚本前端据此计入 failed。
-inline KURD_t fail() { return set_result_fail_and_error_level(KURD_t{}); }
+/// kshell handler 的失败返回：负 errno，脚本前端据此计入 failed。
+inline int fail() { return -EIO; }
 
 // ── 静态设备实例（定义在 support.cpp）─────────────────────────────
 // 对象内含自指针位图 → 禁止拷贝/移动；静态存储 + placement new（只在首次
@@ -76,7 +76,7 @@ extern const e1000e_log_sink g_job_log_sink;
 /// `status` 收割静态环：取一行（整行消费，含 '\n'）；0 = 环空。
 uint32_t job_log_pop_line(char* dst, uint32_t cap);
 
-typedef KURD_t (*job_body_fn)(void*);
+typedef void* (*job_body_fn)(void*);
 
 /// 起一个 per-job kthread。成功返回 true 并写 out_id；失败回滚为 idle。
 bool job_launch(job_kind_t kind, job_body_fn body, uint32_t len, uint32_t n,
@@ -127,22 +127,22 @@ bool ensure_frame_buffer(uint16_t len);
 //
 /// online / hello 共用的 probe 入口（正文与 H1 一致，只换日志落点）。
 loc_code_t probe_in_job();
-KURD_t online_body(void*);
-KURD_t tx_body(void*);
-KURD_t hello_body(void*);
+void* online_body(void*);
+void* tx_body(void*);
+void* hello_body(void*);
 
 // ── 子命令处理器（顶层分发表在 commands.cpp）───────────────────────
-KURD_t do_online(const line_t* line, exec_log_slice& out);
-KURD_t do_offline(exec_log_slice& out);
-KURD_t do_phy(const line_t* line, exec_log_slice& out);
-KURD_t do_phyrd(const line_t* line, exec_log_slice& out);
-KURD_t do_phywr(const line_t* line, exec_log_slice& out);
-KURD_t do_phymod(const line_t* line, exec_log_slice& out);
-KURD_t do_hello(const line_t* line, exec_log_slice& out);
-KURD_t do_status(exec_log_slice& out);
-KURD_t do_jobs(exec_log_slice& out);
-KURD_t do_nvm(const line_t* line, exec_log_slice& out);
-KURD_t do_emird(const line_t* line, exec_log_slice& out);
+int do_online(const line_t* line, exec_log_slice& out);
+int do_offline(exec_log_slice& out);
+int do_phy(const line_t* line, exec_log_slice& out);
+int do_phyrd(const line_t* line, exec_log_slice& out);
+int do_phywr(const line_t* line, exec_log_slice& out);
+int do_phymod(const line_t* line, exec_log_slice& out);
+int do_hello(const line_t* line, exec_log_slice& out);
+int do_status(exec_log_slice& out);
+int do_jobs(exec_log_slice& out);
+int do_nvm(const line_t* line, exec_log_slice& out);
+int do_emird(const line_t* line, exec_log_slice& out);
 void   do_regs(exec_log_slice& out, const e1000e_device_v1_t& d, bool job_pending);
 
 }  // namespace e1000e_shell

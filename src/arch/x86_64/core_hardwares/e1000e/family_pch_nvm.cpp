@@ -28,7 +28,7 @@
 
 #include "arch/x86_64/core_hardwares/e1000e/phy_access.hpp"
 
-#include "abi/os_error_definitions.h"                        // SRC_LOC
+#include "abi/src_loc.h"                                   // SRC_LOC / loc_code_t
 #include "arch/x86_64/core_hardwares/e1000e/csr.hpp"         // STRAP
 #include "arch/x86_64/core_hardwares/e1000e/nvm.hpp"         // ich / ich_flash
 #include "ktime.h"                                           // get_microsecond_stamp

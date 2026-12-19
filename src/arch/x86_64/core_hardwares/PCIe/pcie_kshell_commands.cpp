@@ -1107,12 +1107,12 @@ void print_cb(const bdf_t& b, void* ud)
 
 // ── 命令入口 ─────────────────────────────────────────────────────
 
-KURD_t cmd_lspci(const line_t* line, exec_log_slice& out)
+int cmd_lspci(const line_t* line, exec_log_slice& out)
 {
     opts_t opts{};
     if (!parse_opts(line, &opts, out)) {
         print_usage(out);
-        return KURD_t{};
+        return 0;
     }
 
     // -B 是唯一破坏性动作：必须二次确认，且在真正探测前先确认“目标唯一”。
@@ -1123,11 +1123,11 @@ KURD_t cmd_lspci(const line_t* line, exec_log_slice& out)
             out.print(klog::level::ERROR,
                       "[ERROR] lspci -B: expected exactly 1 match, got %u\n",
                       (unsigned)m.count);
-            return KURD_t{};
+            return 0;
         }
         if (!kshell_v2::confirm_subcommand("lspci -B")) {
             out.print(klog::level::WARNING, "[lspci] BAR size probe cancelled\n");
-            return KURD_t{};
+            return 0;
         }
     }
 
@@ -1146,7 +1146,7 @@ KURD_t cmd_lspci(const line_t* line, exec_log_slice& out)
                               (unsigned)m.list[i].seg, (unsigned)m.list[i].bus,
                               (unsigned)m.list[i].dev, (unsigned)m.list[i].func);
             }
-            return KURD_t{};
+            return 0;
         }
     }
 
@@ -1158,15 +1158,17 @@ KURD_t cmd_lspci(const line_t* line, exec_log_slice& out)
     else
         out.print(klog::level::INFO, "[lspci] %u function(s)\n", (unsigned)w.printed);
 
-    return KURD_t{};
+    return 0;
 }
 
 // ── kshell 命令表 ────────────────────────────────────────────────
 
+KSH_V2_INT_HANDLER(cmd_lspci_legacy, cmd_lspci)
+
 const kshell_v2_cmd_t g_pcie_v2_command_table[] = {
     {"lspci",
      "PCIe ECAM diagnostic: list / -s BDF / -f raw|parse|both / -v..-vvv / -B",
-     cmd_lspci, command_risk_level_t::SAFE, false},
+     cmd_lspci_legacy, command_risk_level_t::SAFE, false},
 };
 
 void register_pcie_kshell_v2_commands()

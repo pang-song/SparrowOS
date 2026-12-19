@@ -63,7 +63,7 @@ uint32_t nvme_live_ctrl_snapshot(NVMe_Controller** out, uint32_t cap)
 }
 
 // ============================================================
-// 预初始化阶段的 KURD helper
+// 预初始化阶段的公共 helper（统一负 errno）
 // ============================================================
 namespace {
 
@@ -82,34 +82,24 @@ constexpr uint16_t DEFAULT_ADMIN_QUEUE_ENTRIES = 64;
 constexpr uint32_t SQ_ENTRY_SIZE = 64;
 constexpr uint32_t CQ_ENTRY_SIZE = 16;
 
-static KURD_t wrong_kurd()
-{
-    return set_result_fail_and_error_level(KURD_t());
-}
-
-static KURD_t alloc_contiguous_pages(KURD_t* kurd_out,
-                                     void** va_out,
-                                     phyaddr_t* pa_out,
-                                     uint32_t page_count,
-                                     size_t zero_size) {
+static int alloc_contiguous_pages(void** va_out,
+                                  phyaddr_t* pa_out,
+                                  uint32_t page_count,
+                                  size_t zero_size) {
     const uint64_t bytes = (uint64_t)page_count << 12;
     phyaddr_t pa = 0;
     int alloc_rc = FreePagesAllocator::alloc(
         bytes, BUDDY_ALLOC_DEFAULT_FLAG, page_state_t::kernel_pinned, &pa);
     if (alloc_rc < 0 || pa == 0) {
-        KURD_t fail = wrong_kurd();
-        fail.reason = static_cast<uint16_t>(alloc_rc < 0 ? -alloc_rc : ENOMEM);
-        *kurd_out = fail;
         *va_out = nullptr;
         *pa_out = 0;
-        return fail;
+        return alloc_rc < 0 ? alloc_rc : -ENOMEM;
     }
     void* va = (void*)PHYACC_VA(pa);
     ksetmem_8(va, 0, zero_size);
     *va_out = va;
     *pa_out = pa;
-    *kurd_out = empty_kurd;
-    return empty_kurd;
+    return 0;
 }
 
 } // anonymous namespace
@@ -153,9 +143,7 @@ NVMe::command_result_t NVMe_Controller::hmb_alloc()
         buf_bytes, BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, &buf_pa);
     if (alloc_rc < 0 || buf_pa == 0) {
         hmb_buffer = {};  // zero all fields
-        KURD_t fail = wrong_kurd();
-        fail.reason = static_cast<uint16_t>(alloc_rc < 0 ? -alloc_rc : ENOMEM);
-        return NVMe::make_not_success_kurd(fail);
+        return NVMe::make_not_success_errno(alloc_rc < 0 ? alloc_rc : -ENOMEM);
     }
     void* buf = (void*)PHYACC_VA(buf_pa);
     ksetmem_8(buf, 0, buf_bytes);
@@ -255,7 +243,7 @@ NVMe_Controller::NVMe_Controller(vaddr_t ecam, uint16_t pcie_seg, uint8_t pcie_b
 // ============================================================
 // 第二阶段初始化
 // ============================================================
-KURD_t NVMe_Controller::second_stage_init()
+int NVMe_Controller::second_stage_init()
 {
     // ---- 1. 读 CAP ----
     NVMe::cap_reg_t cap{ .value = head_regs->cap };
@@ -265,7 +253,7 @@ KURD_t NVMe_Controller::second_stage_init()
 
     // 硬性要求：cap.mqes 必须 ≥ I/O 队列数
     if (cap.field.mqes < sq_count - 1)
-        return wrong_kurd();
+        return -EINVAL;
     if (to == 0) to = 10;
 
     // ---- 2. CC.EN = 0, 配置 ----
@@ -279,9 +267,7 @@ KURD_t NVMe_Controller::second_stage_init()
     ctrl.field.CSS     = 0;
     head_regs->controller_configuration = ctrl.value;
     if (!wait_for_ready(head_regs, false, to))
-        return wrong_kurd();
-
-    KURD_t kurd = empty_kurd;
+        return -ETIMEDOUT;
 
     // ---- 3. 分配 Admin 队列环 ----
     uint32_t asq_bytes = align_up(DEFAULT_ADMIN_QUEUE_ENTRIES * SQ_ENTRY_SIZE, 4096);
@@ -289,13 +275,13 @@ KURD_t NVMe_Controller::second_stage_init()
 
     void* asq_va = nullptr;
     phyaddr_t asq_pa = 0;
-    kurd = alloc_contiguous_pages(&kurd, &asq_va, &asq_pa, asq_bytes / 4096, asq_bytes);
-    if (error_kurd(kurd)) return kurd;
+    int alloc_rc = alloc_contiguous_pages(&asq_va, &asq_pa, asq_bytes / 4096, asq_bytes);
+    if (alloc_rc < 0) return alloc_rc;
 
     void* acq_va = nullptr;
     phyaddr_t acq_pa = 0;
-    kurd = alloc_contiguous_pages(&kurd, &acq_va, &acq_pa, acq_bytes / 4096, acq_bytes);
-    if (error_kurd(kurd)) return kurd;
+    alloc_rc = alloc_contiguous_pages(&acq_va, &acq_pa, acq_bytes / 4096, acq_bytes);
+    if (alloc_rc < 0) return alloc_rc;
 
     // ---- 4. AQA + ASQ/ACQ 基址 ----
     uint32_t aqa = (DEFAULT_ADMIN_QUEUE_ENTRIES - 1) |
@@ -316,7 +302,7 @@ KURD_t NVMe_Controller::second_stage_init()
 
     // Clear INTMC bits before enabling
     if (!wait_for_ready(head_regs, true, to))
-        return wrong_kurd();
+        return -ETIMEDOUT;
 
     // Clear interrupt mask set
     head_regs->interrupt_mask_set = 0;
@@ -333,24 +319,24 @@ KURD_t NVMe_Controller::second_stage_init()
     // 使用 pre_init 中分配的 admin_buffer（1 页，4096 字节）
     if (admin_buffer.vpn == 0) {
         pr_err("[NVMe] admin_buffer not allocated\n");
-        return wrong_kurd();
+        return -ENOMEM;
     }
     pr_info("[NVMe] identify_ctrl...\n");
     NVMe::identify_ctrl_t* id_ctrl = reinterpret_cast<NVMe::identify_ctrl_t*>(admin_buffer.vbase());
     // ---- 8. MSI-X 分配 ----
-    kurd = msix_vec_alloc(fast_get_processor_id(), 0);
-    if (error_kurd(kurd)) {
-        pr_err("[NVMe] msix_vec_alloc for admin vector failed\n");
-        return kurd;
+    {
+        const int msix_rc = msix_vec_alloc(fast_get_processor_id(), 0);
+        if (msix_rc < 0) {
+            pr_err("[NVMe] msix_vec_alloc for admin vector failed rc=%d\n", msix_rc);
+            return msix_rc;
+        }
     }
     // Identify Controller：CNS=01h，NSID 在该 CNS 下不使用（Fig 311）
     { NVMe::command_result_t r = cmd_submit_and_process(
           0, NVMe::cmd::identify(0, 0x01, 0, admin_buffer.pbase()));
-    if (r.fields.result_type != NVMe::command_result_types::command_executed || NVMe::status::is_error(r.fields.status)) {
-        if (r.fields.result_type == NVMe::command_result_types::not_success_kurd)
-            return raw_analyze(r.fields.cmd_spcify);
-        pr_err("[NVMe] identify_ctrl failed\n");
-        return wrong_kurd();
+    if (NVMe::command_result_is_error(r)) {
+        pr_err("[NVMe] identify_ctrl failed rc=%d\n", NVMe::command_result_errno(r));
+        return NVMe::command_result_errno(r);
     } }
 
     pr_info("[NVMe] VID=0x%x NN=%u\n", (uint32_t)id_ctrl->vid, (uint32_t)id_ctrl->nn);
@@ -392,21 +378,16 @@ KURD_t NVMe_Controller::second_stage_init()
 
     // ---- 9. I/O 队列 + HMB 初始化 ----
     { NVMe::command_result_t r = io_queue_init(sq_count-1,cq_count-1);
-    if (r.fields.result_type != NVMe::command_result_types::command_executed || NVMe::status::is_error(r.fields.status)) {
-        if (r.fields.result_type == NVMe::command_result_types::not_success_kurd)
-            return raw_analyze(r.fields.cmd_spcify);
-        pr_err("[NVMe] io_queue_init failed\n");
-        return wrong_kurd();
+    if (NVMe::command_result_is_error(r)) {
+        const int rc = NVMe::command_result_errno(r);
+        pr_err("[NVMe] io_queue_init failed rc=%d\n", rc);
+        return rc;
     } }
 
     { NVMe::command_result_t r = hmb_alloc();
-    if (r.fields.result_type != NVMe::command_result_types::command_executed || NVMe::status::is_error(r.fields.status)) {
-        if (r.fields.result_type == NVMe::command_result_types::not_success_kurd) {
-            KURD_t kurd_reason = raw_analyze(r.fields.cmd_spcify);
-            pr_warn("[NVMe] hmb_alloc failed (KURD), continuing\n");
-        } else {
-            pr_warn("[NVMe] hmb_alloc failed, continuing\n");
-        }
+    if (NVMe::command_result_is_error(r)) {
+        pr_warn("[NVMe] hmb_alloc failed rc=%d, continuing\n",
+                NVMe::command_result_errno(r));
     } }
 
     // ---- 10. Identify Namespaces ----
@@ -456,12 +437,10 @@ KURD_t NVMe_Controller::second_stage_init()
         ksetmem_8(scratch, 0, 4096);
         NVMe::command_result_t r_list = cmd_submit_and_process(
             0, NVMe::cmd::identify(cursor, 0x02, 0, admin_buffer.pbase()));
-        if (r_list.fields.result_type != NVMe::command_result_types::command_executed ||
-            NVMe::status::is_error(r_list.fields.status)) {
-            pr_err("[NVMe] active ns list (cursor=%u) failed\n", cursor);
-            if (r_list.fields.result_type == NVMe::command_result_types::not_success_kurd)
-                return raw_analyze(r_list.fields.cmd_spcify);
-            return wrong_kurd();
+        if (NVMe::command_result_is_error(r_list)) {
+            const int rc = NVMe::command_result_errno(r_list);
+            pr_err("[NVMe] active ns list (cursor=%u) failed rc=%d\n", cursor, rc);
+            return rc;
         }
 
         __builtin_memcpy(nsid_save, scratch, 4096);
@@ -479,12 +458,10 @@ KURD_t NVMe_Controller::second_stage_init()
             // Identify Namespace：CNS=00h，NSID = 本命名空间
             NVMe::command_result_t r_ns = cmd_submit_and_process(
                 0, NVMe::cmd::identify(nsid, 0x00, 0, admin_buffer.pbase()));
-            if (r_ns.fields.result_type != NVMe::command_result_types::command_executed ||
-                NVMe::status::is_error(r_ns.fields.status)) {
-                pr_err("[NVMe] nsid=%u failed\n", nsid);
-                if (r_ns.fields.result_type == NVMe::command_result_types::not_success_kurd)
-                    return raw_analyze(r_ns.fields.cmd_spcify);
-                return wrong_kurd();
+            if (NVMe::command_result_is_error(r_ns)) {
+                const int rc = NVMe::command_result_errno(r_ns);
+                pr_err("[NVMe] nsid=%u failed rc=%d\n", nsid, rc);
+                return rc;
             }
 
             NVMe::identify_ns_nvm_t* ns_id = reinterpret_cast<NVMe::identify_ns_nvm_t*>(scratch);
@@ -532,13 +509,13 @@ KURD_t NVMe_Controller::second_stage_init()
         // 防御：保证下一批的起点真的前进了，否则会原地打转。
         if (cursor <= batch_start) {
             pr_err("[NVMe] active ns list not advancing (cursor=%u)\n", cursor);
-            return wrong_kurd();
+            return -EIO;
         }
     }
 
     if (active == 0) {
         pr_err("[NVMe] no active namespace found\n");
-        return wrong_kurd();
+        return -ENODEV;
     }
     if (overflow) {
         // 数组上界用尽：多出来的 namespace 未配置。NN 是控制器声明的上限，
@@ -562,18 +539,18 @@ KURD_t NVMe_Controller::second_stage_init()
     nvme_live_ctrl_link(this);
     pr_info("[NVMe] init complete (%u active namespaces, NN=%u)\n",
             (uint32_t)active, (uint32_t)nn);
-    return empty_kurd;
+    return 0;
 }
 
 // ============================================================
 // pre_init
 // ============================================================
-KURD_t NVMe_Controller::pre_init()
+int NVMe_Controller::pre_init()
 {
     // 状态迁移由 device_init 负责（UNINIT → ENABLING，CAS）。这里只做资源准备，
     // 但保留一条防御：非 ENABLING 直接拒绝，防止将来有人把 pre_init 当初始化入口。
     if (get_state() != NVMe::CTRL_ENABLING)
-        return wrong_kurd();
+        return -EINVAL;
 
     // sqs 数组：FreePagesAllocator::alloc（物理连续，含内嵌 complete_commands_bank / flying_slots）
     {
@@ -583,9 +560,7 @@ KURD_t NVMe_Controller::pre_init()
         int alloc_rc = FreePagesAllocator::alloc(
             pages << 12, BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, &pa);
         if (alloc_rc < 0 || pa == 0) {
-            KURD_t fail = wrong_kurd();
-            fail.reason = static_cast<uint16_t>(alloc_rc < 0 ? -alloc_rc : ENOMEM);
-            return fail;
+            return alloc_rc < 0 ? alloc_rc : -ENOMEM;
         }
         void* va = (void*)PHYACC_VA(pa);
         ksetmem_8(va, 0, bytes);
@@ -606,7 +581,7 @@ KURD_t NVMe_Controller::pre_init()
     {
         const uint32_t slots = (uint32_t)this->sq_count * DEFAULT_IO_SQ_ENTRY_COUNT;
         this->prp_table = new prp_root_t[slots]();
-        if (this->prp_table == nullptr) return wrong_kurd();
+        if (this->prp_table == nullptr) return -ENOMEM;
     }
     this->sqs[0].flying_slots.enable(this->sqs[0].flying_slots_raw_map, DEFAULT_ADMIN_QUEUE_ENTRIES);
     this->sqs[0].sqid          = 0;
@@ -665,9 +640,7 @@ KURD_t NVMe_Controller::pre_init()
                     bar_intervals[bar_idx].npages = bar_pages;
                     bar_intervals[bar_idx].access = KSPACE_RW_UC_ACCESS;
                 } else {
-                    KURD_t fail = wrong_kurd();
-                    fail.reason = static_cast<uint16_t>(map_rc < 0 ? -map_rc : ENOMEM);
-                    return fail;
+                    return map_rc < 0 ? map_rc : -ENOMEM;
                 }
             }
             bar_idx += 2;
@@ -701,9 +674,7 @@ KURD_t NVMe_Controller::pre_init()
                     bar_intervals[bar_idx].npages = bar_pages;
                     bar_intervals[bar_idx].access = KSPACE_RW_UC_ACCESS;
                 } else {
-                    KURD_t fail = wrong_kurd();
-                    fail.reason = static_cast<uint16_t>(map_rc < 0 ? -map_rc : ENOMEM);
-                    return fail;
+                    return map_rc < 0 ? map_rc : -ENOMEM;
                 }
             }
             bar_idx++;
@@ -741,9 +712,7 @@ KURD_t NVMe_Controller::pre_init()
                     int alloc_rc = FreePagesAllocator::alloc(
                         pages << 12, BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, &pa);
                     if (alloc_rc < 0 || pa == 0) {
-                        KURD_t fail = wrong_kurd();
-                        fail.reason = static_cast<uint16_t>(alloc_rc < 0 ? -alloc_rc : ENOMEM);
-                        return fail;
+                        return alloc_rc < 0 ? alloc_rc : -ENOMEM;
                     }
                     void* va = (void*)PHYACC_VA(pa);
                     ksetmem_8(va, 0, bytes);
@@ -792,37 +761,43 @@ KURD_t NVMe_Controller::pre_init()
     doorbells = reinterpret_cast<uint32_t*>(bar_intervals[0].vbase() + 0x1000);
     NVMe::cap_reg_t cap{ .value = head_regs->cap };
     doorbell_stride_u32 = 1u << cap.field.DSTRD;
-    return KURD_t();
+    return 0;
 }
 
 // ============================================================
 // device_init
 // ============================================================
-KURD_t NVMe_Controller::device_init(NVMe_Controller* dev)
+int NVMe_Controller::device_init(NVMe_Controller* dev)
 {
-    if (dev == nullptr) return wrong_kurd();
+    if (dev == nullptr) return -EINVAL;
 
     // UNINIT --device_init--> ENABLING（CAS 保证同一控制器只有一个初始化者）。
     // READY 幂等；SHUTDOWN 是终态 latch，拒绝复活（跨映像复活由 panic.elf 自己负责）；
     // ENABLING / OFFLINING / SHUTTING_DOWN 并发时拒绝。
     if (!NVMe::cas_ctrl_state(&dev->state, NVMe::CTRL_UNINIT, NVMe::CTRL_ENABLING)) {
-        if (dev->get_state() == NVMe::CTRL_READY)
-            return empty_kurd;
-        return wrong_kurd();
+        switch (dev->get_state()) {
+            case NVMe::CTRL_READY:         return 0;
+            case NVMe::CTRL_ENABLING:
+            case NVMe::CTRL_OFFLINING:
+            case NVMe::CTRL_SHUTTING_DOWN: return -EBUSY;
+            case NVMe::CTRL_SHUTDOWN:      return -EPERM;
+            case NVMe::CTRL_FAULT:         return -EIO;
+            default:                       return -EINVAL;
+        }
     }
 
-    KURD_t kurd = dev->pre_init();
-    if (!error_kurd(kurd))
-        kurd = dev->second_stage_init();
+    int rc = dev->pre_init();
+    if (rc == 0)
+        rc = dev->second_stage_init();
 
-    if (error_kurd(kurd)) {
+    if (rc < 0) {
         // ENABLING --init fail--> UNINIT。
         // 注意：本跳只回滚状态位，已分配的 sqs / prp_table / 队列页尚未逐个
         // 回收（与 offline 共用一套资源清单，放到资源回收那一跳统一收口）。
         NVMe::store_ctrl_state(&dev->state, NVMe::CTRL_UNINIT);
-        return kurd;
+        return rc;
     }
-    return empty_kurd;   // second_stage_init 已把状态置 READY
+    return 0;   // second_stage_init 已把状态置 READY
 }
 
 // ============================================================
@@ -842,14 +817,6 @@ void NVMe_Controller::seal_submission()
 // ============================================================
 // FS 挂载钉住（防呆账本）—— 与 offline/shutdown 的 CAS 配对
 // ============================================================
-static KURD_t offline_fail(uint16_t reason)
-{
-    return KURD_t(result_code::FAIL, reason,
-                  module_code::DEVICE, DEVICES_locs::NVMe,
-                  DEVICES_locs::NVMe_events::Offline,
-                  level_code::ERROR, err_domain::CORE_MODULE);
-}
-
 bool NVMe_Controller::try_pin_fs()
 {
     // 「先读状态 → 加计数 → 再读状态」是这里唯一正确的顺序：
@@ -891,31 +858,37 @@ uint32_t NVMe_Controller::get_fs_pin_count() const
 // ============================================================
 // offline：READY → OFFLINING → UNINIT（不写 SHN）
 // ============================================================
-KURD_t NVMe_Controller::offline(uint64_t flags)
+int NVMe_Controller::offline(uint64_t flags)
 {
     (void)flags;
-    namespace reasons = DEVICES_locs::NVMe_events::offline_results::fail_reasons;
 
     // ── 防呆门 ①：有挂载的 FS 钉住本控制器 → 拒绝拆除 ──
     // 必须先于 CAS：否则状态已迁到 OFFLINING，挂载者会在 I/O 中途撞上拆队列。
-    if (get_fs_pin_count() != 0)
-        return offline_fail(reasons::fs_mounted);
+    if (const uint32_t pins = get_fs_pin_count(); pins != 0) {
+        pr_warn("[NVMe] offline refused: %u FS pin(s) still held\n", pins);
+        return -EBUSY;
+    }
 
     // 只有 READY 能进 OFFLINING（CAS 保证唯一拆除者）。
     // UNINIT → 幂等 NOOP；其余状态（ENABLING / SHUTTING_DOWN / 另一个
     // OFFLINING / SHUTDOWN / FAULT）没有 offline 出边，一律拒绝。
     if (!NVMe::cas_ctrl_state(&state, NVMe::CTRL_READY, NVMe::CTRL_OFFLINING)) {
-        if (get_state() == NVMe::CTRL_UNINIT)
-            return empty_kurd;
-        return wrong_kurd();
+        const NVMe::ctrl_state_t st = get_state();
+        if (st == NVMe::CTRL_UNINIT)
+            return 0;
+        if (st == NVMe::CTRL_ENABLING || st == NVMe::CTRL_OFFLINING ||
+            st == NVMe::CTRL_SHUTTING_DOWN)
+            return -EBUSY;
+        return -EINVAL;
     }
 
     // ── 防呆门 ②：CAS 与门 ① 之间可能有 pin 抢先 ──
     // 此刻状态已非 READY，新 pin 不可能成功，所以计数只会减少；
     // 还没封口、没释放任何资源，回滚到 READY 是安全的。
-    if (get_fs_pin_count() != 0) {
+    if (const uint32_t pins = get_fs_pin_count(); pins != 0) {
         NVMe::store_ctrl_state(&state, NVMe::CTRL_READY);
-        return offline_fail(reasons::fs_mounted);
+        pr_warn("[NVMe] offline refused after CAS: %u FS pin(s) still held\n", pins);
+        return -EBUSY;
     }
 
     // ── 防呆门 ③：删除 gendisks[] 前摘除 bdev 表/导出链（防链表/表悬垂）。
@@ -923,9 +896,12 @@ KURD_t NVMe_Controller::offline(uint64_t flags)
     // 回调的静态测试登记），这里只在真正进入拆除后 unlink/注销。 ──
     if (gendisks != nullptr) {
         for (uint32_t i = 0; i < NS_count; ++i) {
-            if (bdev_unregister_disk(&gendisks[i]) != 0) {
+            const int urc = bdev_unregister_disk(&gendisks[i]);
+            if (urc != 0) {
+                pr_err("[NVMe] offline: bdev unregister failed ns=%u rc=%d (pins=%u)\n",
+                       (unsigned)i, urc, (unsigned)get_fs_pin_count());
                 NVMe::store_ctrl_state(&state, NVMe::CTRL_READY);
-                return offline_fail(reasons::fs_mounted);
+                return urc < 0 ? urc : -EIO;
             }
         }
     }
@@ -966,17 +942,9 @@ KURD_t NVMe_Controller::offline(uint64_t flags)
 
     // 回收失败不提前返回：已经拆一半的控制器留在半残状态更危险。
     // 记录第一条错误，继续把能还的都还掉，最后再把错误交回去。
-    KURD_t result = empty_kurd;
-    auto note = [&result](KURD_t k) {
-        if (error_kurd(k) && !error_kurd(result))
-            result = k;
-    };
+    int result = 0;
     auto note_free = [&result](int rc) {
-        if (rc < 0 && !error_kurd(result)) {
-            result = KURD_t(result_code::FAIL, static_cast<uint16_t>(-rc),
-                            module_code::MEMORY, 0, 0,
-                            level_code::ERROR, err_domain::CORE_MODULE);
-        }
+        if (rc < 0 && result == 0) result = rc;
     };
 
     // Free Admin queue ring
@@ -993,7 +961,7 @@ KURD_t NVMe_Controller::offline(uint64_t flags)
         cqs[0].cq_ring = 0;
     }
     // 等待队列不在 CQ 上（第 3 跳下放到每 SQ，随 sqs[] 生命周期），无需释放。
-    note(msix_vec_free(0));
+    note_free(msix_vec_free(0));
 
     // Free admin buffer
     if (admin_buffer.vpn != 0) {
@@ -1059,36 +1027,29 @@ KURD_t NVMe_Controller::offline(uint64_t flags)
 // ============================================================
 // shutdown：READY → SHUTTING_DOWN → SHUTDOWN（写 SHN，保留主机资源）
 // ============================================================
-static KURD_t shutdown_fail(uint16_t reason)
-{
-    return KURD_t(result_code::FAIL, reason,
-                  module_code::DEVICE, DEVICES_locs::NVMe,
-                  DEVICES_locs::NVMe_events::Shutdown,
-                  level_code::ERROR, err_domain::CORE_MODULE);
-}
-
-KURD_t NVMe_Controller::shutdown(uint64_t flags)
+int NVMe_Controller::shutdown(uint64_t flags)
 {
     (void)flags;
-    namespace reasons = DEVICES_locs::NVMe_events::shutdown_results::fail_reasons;
 
     // ── 防呆门 ①：有挂载的 FS 钉住本控制器 → 拒绝关机 ──
     // shutdown 保留主机资源、不 unmap BAR，但设备侧队列被删，挂着的 FS 同样
     // 不能继续 I/O；统一按「先 umount 再关机」处理，不做半开状态。
-    if (get_fs_pin_count() != 0)
-        return shutdown_fail(reasons::fs_mounted);
+    if (const uint32_t pins = get_fs_pin_count(); pins != 0) {
+        pr_warn("[NVMe] shutdown refused: %u FS pin(s) still held\n", pins);
+        return -EBUSY;
+    }
 
     // UNINIT --shutdown--> SHUTDOWN：本映像从未 enable 控制器，硬件没有 SHN
     // 可写，只落下软件 latch（状态机允许的唯一一条直达边）。
     if (NVMe::cas_ctrl_state(&state, NVMe::CTRL_UNINIT, NVMe::CTRL_SHUTDOWN)) {
         nvme_live_ctrl_unlink(this);
-        return empty_kurd;
+        return 0;
     }
 
     // SHUTDOWN --shutdown--> SHUTDOWN：幂等自环。
     const NVMe::ctrl_state_t st = get_state();
     if (st == NVMe::CTRL_SHUTDOWN)
-        return empty_kurd;
+        return 0;
 
     // READY --shutdown--> SHUTTING_DOWN。
     if (!NVMe::cas_ctrl_state(&state, NVMe::CTRL_READY, NVMe::CTRL_SHUTTING_DOWN)) {
@@ -1097,24 +1058,28 @@ KURD_t NVMe_Controller::shutdown(uint64_t flags)
         if (now == NVMe::CTRL_ENABLING ||
             now == NVMe::CTRL_OFFLINING ||
             now == NVMe::CTRL_SHUTTING_DOWN)
-            return shutdown_fail(reasons::busy);
-        return shutdown_fail(reasons::not_ready);
+            return -EBUSY;
+        return -EINVAL;
     }
 
     // ── 防呆门 ②：CAS 与门 ① 之间可能有 pin 抢先 ──
     // 状态已非 READY，新 pin 不可能成功；尚未拆队列，回滚安全。
-    if (get_fs_pin_count() != 0) {
+    if (const uint32_t pins = get_fs_pin_count(); pins != 0) {
         NVMe::store_ctrl_state(&state, NVMe::CTRL_READY);
-        return shutdown_fail(reasons::fs_mounted);
+        pr_warn("[NVMe] shutdown refused after CAS: %u FS pin(s) still held\n", pins);
+        return -EBUSY;
     }
 
     // 防呆门 ③：shutdown 保留主机资源但设备侧队列将删；先摘 bdev 表/导出链
     // （有 pin 时门 ①/② 已拒绝；无 pin 的可拆条目在此注销）。失败回滚 READY。
     if (gendisks != nullptr) {
         for (uint32_t i = 0; i < NS_count; ++i) {
-            if (bdev_unregister_disk(&gendisks[i]) != 0) {
+            const int urc = bdev_unregister_disk(&gendisks[i]);
+            if (urc != 0) {
+                pr_err("[NVMe] shutdown: bdev unregister failed ns=%u rc=%d (pins=%u)\n",
+                       (unsigned)i, urc, (unsigned)get_fs_pin_count());
                 NVMe::store_ctrl_state(&state, NVMe::CTRL_READY);
-                return shutdown_fail(reasons::fs_mounted);
+                return urc < 0 ? urc : -EIO;
             }
         }
     }
@@ -1142,13 +1107,13 @@ KURD_t NVMe_Controller::shutdown(uint64_t flags)
     constexpr uint32_t CSTS_SHST_COMPLETE = 0x2u;
     constexpr uint32_t CSTS_ST_BIT = 1u << 6;
 
-    KURD_t result = empty_kurd;
+    int result = 0;
     uint64_t deadline = ktime::get_microsecond_stamp() + shutdown_timeout_us;
     for (;;) {
         const uint32_t csts = head_regs->controller_status;
         if (csts & CSTS_CFS_BIT) {
             pr_err("[NVMe] shutdown: CSTS.CFS=1\n");
-            result = shutdown_fail(reasons::controller_fatal);
+            result = -EIO;
             break;
         }
         const bool shst_done =
@@ -1157,7 +1122,7 @@ KURD_t NVMe_Controller::shutdown(uint64_t flags)
             break;
         if (ktime::get_microsecond_stamp() >= deadline) {
             pr_warn("[NVMe] shutdown: SHST timeout (budget=%u us)\n", shutdown_timeout_us);
-            result = shutdown_fail(reasons::shst_timeout);
+            result = -ETIMEDOUT;
             break;
         }
         kthread_sleep_hres(1 * 1000);

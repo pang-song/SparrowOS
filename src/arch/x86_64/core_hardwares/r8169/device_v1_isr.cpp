@@ -45,7 +45,6 @@
 
 #include "arch/x86_64/core_hardwares/r8169/r8169_device_v1.hpp"
 
-#include "abi/os_error_definitions.h"                        // error_kurd
 #include "arch/x86_64/Interrupt_system/Interrupt.h"          // interrupt_token_t
 #include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"
 #include "arch/x86_64/PCIe/base.h"                           // MSIX_entry_t

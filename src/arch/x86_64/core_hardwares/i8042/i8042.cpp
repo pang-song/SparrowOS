@@ -11,6 +11,7 @@
 #include <arch/x86_64/cpuid_intel.h>
 #include <arch/x86_64/mem_init.h>                        // logical_processor_count
 #include <arch/x86_64/Interrupt_system/loacl_processor.h> // g_gs_by_apicid
+#include <cerrno>
 #include <panic.h>
 #include <global_controls.h>
 extern "C" char i8042_code_deal;
@@ -370,9 +371,8 @@ static bool i8042_controller_init(){
     if(!i8042_command(&c, i8042_cmd::CMD_CTL_WCTR)) return false;
     return true;
 }
-static KURD_t i8042_fail(){
-    return KURD_t(result_code::FAIL, 0, module_code::DEVICES_CORE, 0, 0,
-                  level_code::ERROR, err_domain::CORE_MODULE);
+static int i8042_fail(){
+    return -EIO;
 }
 // 向键盘发一个字节并等 ACK（0xFE=NAK 重发，最多 3 次）。ACK 由中断入口捕获到 slot。
 static bool i8042_kbd_send_wait_ack(uint8_t byte){
@@ -578,7 +578,7 @@ static bool i8042_pick_irq_target(uint32_t* out_pid, uint32_t* out_apicid){
 // ── 一次性业务初始化（第 2 跳：搬进 kthread，由 ymir spawn/观察）──
 // 顺序必须遵守：控制器 → 环 → 订阅队列 → 向量/RTE → i8042_present → 初始 LED → worker。
 // RTE 在环、队列、present 就绪前不得让中断进入；初始 LED 必须在 spawn worker 之前。
-static KURD_t i8042_bringup_once(){
+static int i8042_bringup_once(){
     // 1) 完整控制器初始化时序（自检 / CTR 稳定读写 / 强制 XLATE / flush）
     if(!i8042_flush() || !i8042_controller_selftest() || !i8042_controller_init()){
         return i8042_fail();
@@ -593,7 +593,7 @@ static KURD_t i8042_bringup_once(){
         i8042_ring_bytes, BUDDY_ALLOC_DEFAULT_FLAG,
         page_state_t::kernel_pinned, &ring_pbase);
     if(ring_alloc_rc < 0 || ring_pbase == 0){
-        return i8042_fail();
+        return ring_alloc_rc < 0 ? ring_alloc_rc : -ENOMEM;
     }
     i8042_event_ring = (ps_2_keyboard_event*)PHYACC_VA(ring_pbase);
     // FPA 页非零初始化（旧 .bss 数组是零）：显式归零，保持“未发布槽位为 0”的语义
@@ -634,7 +634,7 @@ static KURD_t i8042_bringup_once(){
     if(vec_rc < 32){
         pr_warn("[i8042] irq vector alloc failed (apicid=%u rc=%d); degraded\n",
                 (unsigned)target_apicid, vec_rc);
-        return i8042_fail();
+        return vec_rc < 0 ? vec_rc : -ENOSPC;
     }
     uint8_t vec = static_cast<uint8_t>(vec_rc);
 
@@ -671,13 +671,13 @@ static KURD_t i8042_bringup_once(){
 
     // 8) 常驻 LED worker（不 pin；入口 seen=0）
     i8042_led_worker_init();
-    return KURD_t();
+    return 0;
 }
 
 static void* i8042_bringup_main(void* not_use){
     (void)not_use;
-    KURD_t kurd = i8042_bringup_once();
-    return (void*)kurd_get_raw(kurd);   // 由 allkthread_true_enter 存入 priv_ctx.rdi，供 zombie_observe 读取
+    const int rc = i8042_bringup_once();
+    return (void*)(intptr_t)rc;   // 由 allkthread_true_enter 存入 priv_ctx.rdi，供 zombie_observe 读取
 }
 
 uint64_t i8042_spawn_bringup(){
@@ -711,8 +711,9 @@ void i8042_wait_bringup(uint64_t tid){
         return;
     }
 
-    if(error_kurd(raw_analyze(raw))){
-        pr_warn("[i8042] bringup failed; degraded\n");
+    const int rc = (int)(intptr_t)raw;
+    if(rc < 0){
+        pr_warn("[i8042] bringup failed rc=%d; degraded\n", rc);
     } else {
         pr_info("[i8042] bringup done (controller_ok=%u ready=%u)\n",
                 (unsigned)i8042_controller_ok, (unsigned)i8042_present);

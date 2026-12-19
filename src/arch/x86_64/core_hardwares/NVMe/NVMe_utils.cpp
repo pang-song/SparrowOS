@@ -83,17 +83,12 @@ void NVMe_Controller::msix_enable(uint32_t x2apic_id, uint16_t msix_vec, uint8_t
     entry.vector_control &= ~1u;
     asm volatile("mfence" ::: "memory");
 }
-KURD_t NVMe_Controller::msix_vec_alloc(uint32_t processor_id, uint16_t msix_vec)
+int NVMe_Controller::msix_vec_alloc(uint32_t processor_id, uint16_t msix_vec)
 {
-    KURD_t success=empty_kurd;
-    success.event_code=DEVICES_locs::NVMe_events::msix_vec_alloc;
     // msix_vec 0=Admin CQ, ≥1=IO CQ → 与 cq_count 比较确保不越界
-    if(msix_vec >= this->cq_count||processor_id >= logical_processor_count){
-        KURD_t fail=empty_kurd;
-        fail.event_code=DEVICES_locs::NVMe_events::msix_vec_alloc;
-        fail.reason=DEVICES_locs::NVMe_events::msix_vec_alloc_results::fail_reasons::param_out_of_range;
-        return fail;
-    }
+    if (msix_vec >= this->cq_count || processor_id >= logical_processor_count)
+        return -EINVAL;
+
     // ── 构造 interrupt_token ──
     // token_private 编码:
     //   lo 64 bits = NVMe_Controller* (this)
@@ -104,39 +99,29 @@ KURD_t NVMe_Controller::msix_vec_alloc(uint32_t processor_id, uint16_t msix_vec)
     interrupt_token_t token = { token_private, 0, NVMe_Controller::interrupt_handle };
 
     int vec_rc = out_interrupt_vec_alloc(&token, processor_id);
-    if (vec_rc < 0) {
-        KURD_t fail=empty_kurd;
-        fail.event_code=DEVICES_locs::NVMe_events::msix_vec_alloc;
-        fail.reason=DEVICES_locs::NVMe_events::msix_vec_alloc_results::fail_reasons::param_out_of_range;
-        return fail;
-    }
+    if (vec_rc < 0)
+        return vec_rc;
     uint8_t vec = static_cast<uint8_t>(vec_rc);
 
     // 跟踪分配状态（offline → msix_vec_free 时使用）
-    if(msix_vec == 0){
-        ADmin_queue_belonged_processor=processor_id;
-        ADmin_queue_vec=vec;
+    if (msix_vec == 0) {
+        ADmin_queue_belonged_processor = processor_id;
+        ADmin_queue_vec = vec;
     }
 
     // ── 用 tran_get_x2apic_id 通过 GS slot 获取目标处理器的 x2APIC ID ──
     uint32_t x2apicid = tran_get_x2apic_id(processor_id);
     if (x2apicid == 0xFFFFFFFF) {
-        out_interrupt_vec_free(vec, processor_id);
-        KURD_t fail=empty_kurd;
-        fail.event_code=DEVICES_locs::NVMe_events::msix_vec_alloc;
-        fail.reason=DEVICES_locs::NVMe_events::msix_vec_alloc_results::fail_reasons::param_out_of_range;
-        return fail;
+        (void)out_interrupt_vec_free(vec, processor_id);
+        return -ENODEV;
     }
     msix_enable(x2apicid, msix_vec, vec);
-    return success;
+    return 0;
 }
-KURD_t NVMe_Controller::msix_vec_free(uint16_t msix_vec)
+
+int NVMe_Controller::msix_vec_free(uint16_t msix_vec)
 {
-    KURD_t success=empty_kurd;
-    KURD_t fail=empty_kurd;
-    success.event_code=DEVICES_locs::NVMe_events::msix_vec_dealloc;
-    fail.event_code=DEVICES_locs::NVMe_events::msix_vec_dealloc;
-    MSIX_entry_t& entry=this->msix_table[msix_vec];
+    MSIX_entry_t& entry = this->msix_table[msix_vec];
 
     // ── 从 MSI-X entry 还原 IDT vector 和目标 x2APIC ID ──
     uint8_t vec = (uint8_t)entry.message_data;
@@ -145,23 +130,20 @@ KURD_t NVMe_Controller::msix_vec_free(uint16_t msix_vec)
 
     // ── 用 tran_get_processor_id 通过 GS slot 查表: x2apic_id → processor_id ──
     uint32_t processor_id = tran_get_processor_id(apic_id);
-    if(processor_id == 0xFFFFFFFF){
-        fail.reason=DEVICES_locs::NVMe_events::msix_vec_dealloc_results::fail_reasons::processor_not_found;
-        return fail;
-    }
+    if (processor_id == 0xFFFFFFFF)
+        return -ENODEV;
 
-    int free_rc=out_interrupt_vec_free(vec,processor_id);
-    if (free_rc < 0) {
-        return fail;
-    }
+    int free_rc = out_interrupt_vec_free(vec, processor_id);
+    if (free_rc < 0)
+        return free_rc;
 
-    if(msix_vec == 0){
-        ADmin_queue_belonged_processor=~0;
-        ADmin_queue_vec=0xff;
+    if (msix_vec == 0) {
+        ADmin_queue_belonged_processor = ~0;
+        ADmin_queue_vec = 0xff;
     }
     // Mask entry
     entry.vector_control |= 1u;
-    return success;
+    return 0;
 }
 
 // ============================================================

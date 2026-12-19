@@ -268,7 +268,7 @@ int job_frontend_result(void* ud)
     return (g_job.state == job_state_t::failed) ? -1 : 0;
 }
 
-typedef KURD_t (*job_body_fn)(void*);
+typedef void* (*job_body_fn)(void*);
 
 /// 起一个 per-job kthread。成功返回 true 并写 out_id；失败回滚为 idle。
 bool job_launch(job_kind_t kind, job_body_fn body, uint32_t len, uint32_t n,

@@ -40,11 +40,11 @@ static void prp_list_write_entry(phyaddr_t page_pa, uint32_t entry_idx,
 // 假设 pbase 是 MPS 对齐的连续地址。
 // root_out 由调用方提供存储，用于 destroy_PRP_root。
 // ============================================================
-KURD_t build_PRP_root(phyaddr_t pbase, uint32_t page_count,
-                       uint32_t mps_shift, prp_root_t* root_out, KURD_t& kurd)
+int build_PRP_root(phyaddr_t pbase, uint32_t page_count,
+                   uint32_t mps_shift, prp_root_t* root_out)
 {
     if (root_out == nullptr) {
-        return kurd;
+        return -EINVAL;
     }
 
     root_out->prp1           = 0;
@@ -62,14 +62,14 @@ KURD_t build_PRP_root(phyaddr_t pbase, uint32_t page_count,
         // §4.3.1(d): 仅 PRP1，PRP2 = 0
         root_out->prp1 = pbase;
         root_out->prp2 = 0;
-        return empty_kurd;
+        return 0;
     }
 
     if (page_count == 2) {
         // §4.3.1(d): PRP1 → page 0, PRP2 → page 1 (offset = 0h)
         root_out->prp1 = pbase;
         root_out->prp2 = pbase + mps;
-        return empty_kurd;
+        return 0;
     }
 
     // ≥3 pages: need PRP List
@@ -85,12 +85,9 @@ KURD_t build_PRP_root(phyaddr_t pbase, uint32_t page_count,
         page_state_t::kernel_pinned,
         &list_pa);
     if (alloc_rc < 0 || list_pa == 0) {
-        kurd = KURD_t(result_code::FAIL,
-                      static_cast<uint16_t>(alloc_rc < 0 ? -alloc_rc : ENOMEM),
-                      module_code::DEVICE, DEVICES_locs::NVMe,
-                      DEVICES_locs::NVMe_events::PRP_template,
-                      level_code::ERROR, err_domain::CORE_MODULE);
-        return kurd;
+        // 失败回滚：root_out 已填 pbase/page_count 但无 List 页，清回零态。
+        *root_out = prp_root_t{};
+        return alloc_rc < 0 ? alloc_rc : -ENOMEM;
     }
 
     // Zero all PRP List pages via PhyAddrAccessor (§4.3.1(a): offset = 0h)
@@ -125,19 +122,7 @@ KURD_t build_PRP_root(phyaddr_t pbase, uint32_t page_count,
         }
     }
 
-    return empty_kurd;
-}
-
-// ============================================================
-// prp_template_param_error: 模板接口参数校验失败时的 KURD
-// ============================================================
-static KURD_t prp_template_param_error(uint16_t reason)
-{
-    return KURD_t(
-        result_code::FAIL, reason,
-        module_code::DEVICE, DEVICES_locs::NVMe,
-        DEVICES_locs::NVMe_events::PRP_template,
-        level_code::ERROR, err_domain::CORE_MODULE);
+    return 0;
 }
 
 // ============================================================
@@ -149,11 +134,10 @@ static KURD_t prp_template_param_error(uint16_t reason)
 // FPA 一次性分配 list_pages*MPS 连续页（主窗口 DRAM，PHYACC_VA 硬转清零）。
 // max_bytes=0 → 按 max_transfer_bytes（MDTS 折算，MDTS=0 → 2MB）全量。
 // ============================================================
-KURD_t NVMe_Controller::prp_template_build(PRP_template* tpl, uint32_t max_bytes)
+int NVMe_Controller::prp_template_build(PRP_template* tpl, uint32_t max_bytes)
 {
     if (tpl == nullptr) {
-        return prp_template_param_error(
-            DEVICES_locs::NVMe_events::PRP_template_results::fail_reasons::tpl_null);
+        return -EINVAL;
     }
     if (max_bytes == 0) {
         max_bytes = max_transfer_bytes;
@@ -180,8 +164,7 @@ KURD_t NVMe_Controller::prp_template_build(PRP_template* tpl, uint32_t max_bytes
         int alloc_rc = FreePagesAllocator::alloc(
             alloc_bytes, {}, page_state_t::kernel_pinned, &pa);
         if (alloc_rc < 0 || pa == 0) {
-            return prp_template_param_error(
-                DEVICES_locs::NVMe_events::PRP_template_results::fail_reasons::alloc_fail);
+            return alloc_rc < 0 ? alloc_rc : -ENOMEM;
         }
         tpl->list_head_pa = pa;
 
@@ -193,7 +176,7 @@ KURD_t NVMe_Controller::prp_template_build(PRP_template* tpl, uint32_t max_bytes
         }
     }
 
-    return empty_kurd;
+    return 0;
 }
 
 // ============================================================
@@ -202,11 +185,10 @@ KURD_t NVMe_Controller::prp_template_build(PRP_template* tpl, uint32_t max_bytes
 // 模板自持全部释放信息（list_head_pa/list_page_count/mps_shift），
 // 不依赖 controller 实例，任意上下文可析构。
 // ============================================================
-KURD_t NVMe_Controller::prp_template_destroy(PRP_template* tpl)
+int NVMe_Controller::prp_template_destroy(PRP_template* tpl)
 {
     if (tpl == nullptr) {
-        return prp_template_param_error(
-            DEVICES_locs::NVMe_events::PRP_template_results::fail_reasons::tpl_null);
+        return -EINVAL;
     }
     if (tpl->list_head_pa != 0 && tpl->list_page_count > 0) {
         uint64_t mps = 1ull << tpl->mps_shift;
@@ -214,7 +196,7 @@ KURD_t NVMe_Controller::prp_template_destroy(PRP_template* tpl)
                                  (uint64_t)tpl->list_page_count * mps);
     }
     *tpl = {};
-    return empty_kurd;
+    return 0;
 }
 
 // ============================================================
@@ -226,18 +208,16 @@ KURD_t NVMe_Controller::prp_template_destroy(PRP_template* tpl)
 //   ≥3 页   → prp2 = List 指针，List 从数据页 1 起流式写，
 //             每页写满 (MPS/8-1) 个 entry 后写链指针换下一页
 // ============================================================
-KURD_t prp_template_fill(PRP_template* tpl, const mem_segs_t& segs, uint64_t bytes)
+int prp_template_fill(PRP_template* tpl, const mem_segs_t& segs, uint64_t bytes)
 {
     if (tpl == nullptr) {
-        return prp_template_param_error(
-            DEVICES_locs::NVMe_events::PRP_template_results::fail_reasons::tpl_null);
+        return -EINVAL;
     }
     if (segs.count == 0 || segs.entries == nullptr) {
-        return prp_template_param_error(
-            DEVICES_locs::NVMe_events::PRP_template_results::fail_reasons::segs_invalid);
+        return -EINVAL;
     }
     if (bytes == 0) {
-        return empty_kurd;
+        return 0;
     }
 
     uint32_t mps_shift = tpl->mps_shift;
@@ -247,20 +227,17 @@ KURD_t prp_template_fill(PRP_template* tpl, const mem_segs_t& segs, uint64_t byt
     uint64_t seg_capacity = 0;
     for (uint64_t i = 0; i < segs.count; i++) {
         if (segs.entries[i].base & (mps - 1)) {
-            return prp_template_param_error(
-                DEVICES_locs::NVMe_events::PRP_template_results::fail_reasons::seg_not_mps_aligned);
+            return -EINVAL;
         }
         seg_capacity += segs.entries[i].nuof_4kbpgs * 4096;
     }
     if (bytes > seg_capacity) {
-        return prp_template_param_error(
-            DEVICES_locs::NVMe_events::PRP_template_results::fail_reasons::bytes_exceed_seg_capacity);
+        return -EINVAL;
     }
 
     uint32_t pages_needed = (uint32_t)((bytes + mps - 1) >> mps_shift);
     if (pages_needed > tpl->capacity_entries) {
-        return prp_template_param_error(
-            DEVICES_locs::NVMe_events::PRP_template_results::fail_reasons::entries_exceed_capacity);
+        return -EINVAL;
     }
 
     tpl->prp1 = 0;
@@ -311,7 +288,7 @@ KURD_t prp_template_fill(PRP_template* tpl, const mem_segs_t& segs, uint64_t byt
     }
 
     tpl->used_entries = data_idx;
-    return empty_kurd;
+    return 0;
 }
 
 // ============================================================
@@ -320,15 +297,16 @@ KURD_t prp_template_fill(PRP_template* tpl, const mem_segs_t& segs, uint64_t byt
 // PRP List 由 list_pages 个 MPS 页面组成（由 build_PRP_root* 分配），
 // 依次释放每个 MPS 页面。
 // ============================================================
-KURD_t destroy_PRP_root(const prp_root_t& root,
-                         uint32_t mps_shift, KURD_t& kurd)
+int destroy_PRP_root(const prp_root_t& root, uint32_t mps_shift)
 {
     uint32_t mps = 1u << mps_shift;
+    int first_err = 0;
     if (root.list_head_pa != 0 && root.list_page_count > 0) {
         for (uint32_t i = 0; i < root.list_page_count; i++) {
             phyaddr_t list_page_pa = root.list_head_pa + (uint64_t)i * mps;
-            FreePagesAllocator::free(list_page_pa, mps);
+            const int rc = FreePagesAllocator::free(list_page_pa, mps);
+            if (rc < 0 && first_err == 0) first_err = rc;
         }
     }
-    return empty_kurd;
+    return first_err;
 }

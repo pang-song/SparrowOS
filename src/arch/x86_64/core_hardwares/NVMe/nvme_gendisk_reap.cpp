@@ -21,6 +21,7 @@
 #include <util/OS_utils.h>            // memmove
 #include <Scheduler/kthread_abi.h>    // block_if_equal_slot
 #include <Scheduler/task.h>           // task::event_type_t
+#include <log/printk.h>
 
 namespace {
 
@@ -67,9 +68,12 @@ bool NVMe_gendisk::try_reap(kblk::bio& b, kblk::piece& p)
                                                  : kblk::status::ok;
 
     // 设备不会再读这条 List 了：先归还 PRP（可能含跨页链），再放 SQ 槽位。
-    KURD_t destroy_kurd;
     prp_root_t& prp = ctrl_->prp_table[(uint32_t)qid * NVMe_Controller::DEFAULT_IO_SQ_ENTRY_COUNT + slot];
-    destroy_PRP_root(prp, mps_shift_, destroy_kurd);
+    const int destroy_rc = destroy_PRP_root(prp, mps_shift_);
+    if (destroy_rc < 0) {
+        pr_err("[NVMe] PRP destroy failed qid=%u slot=%u rc=%d\n",
+               (unsigned)qid, (unsigned)slot, destroy_rc);
+    }
     prp = prp_root_t{};                            // 防重复结案误释放
     ctrl_->release_cmd(qid, slot);
     return true;
