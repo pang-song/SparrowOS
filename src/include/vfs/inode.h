@@ -167,17 +167,28 @@ chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
                                          uint64_t off,
                                          vfs_page_load_result* out);
 
+/* ── S1：MAP_SHARED 提前映射请求（字段一一对应调用方入参）── */
+class AddressSpace;
+struct ummu_interval_t;
+struct vfs_inode_premap_req {
+    AddressSpace*    as;        /* 目标地址空间 */
+    ummu_interval_t* iv;        /* 本次 bind 的 interval（按 host/host_off/bytes 匹配 binding） */
+    content_host_t*  host;      /* CONTENT_INODE 或 CONTENT_BLOCK 宿主 */
+    uint64_t         host_off;  /* binding 起始 host 偏移（4K 对齐） */
+    uint64_t         bytes;     /* binding 字节数（4K 对齐） */
+    uint64_t         vend;      /* 区间上界（4K 对齐） */
+};
+
 /* ── S1：MAP_SHARED 提前映射 ──
  * 扫描 inode host 中落在 binding 窗口 [host_off, host_off+bytes) ∩ [vbase,vend)
  * 且页偏移 < i_size 的现成 RESIDENT chunk，逐个经 ummu_chunk_map 装 PTE。
  * best-effort：不分配、不读盘；单块失败只跳过该块，由后续 #PF 兜底。
  * 调用方不得持 vm.lock / host.lock（内部锁内只快照+pin，锁外调 AS）。
- * 实现：src/vfs/inode_host.cpp。 */
-class AddressSpace;
-struct ummu_interval_t;
-int vfs_inode_premap_resident(AddressSpace* as, ummu_interval_t* iv,
-                              content_host_t* host, uint64_t host_off,
-                              uint64_t bytes, uint64_t vend, pgaccess prot);
+ * 返回：0 成功（best-effort，单块映射失败跳过）；-EINVAL 参数非法/klass 不匹配/
+ *       binding 未找到；ummu_host_scan_resident 失败时透传其负 errno。
+ * 失败副作用：已映射块不回滚（可能已有部分 PTE/绑定记账）；不可重试，由后续
+ *       #PF 兜底；实现：src/vfs/inode_host.cpp。 */
+int vfs_inode_premap_resident(const vfs_inode_premap_req& req, pgaccess prot);
 
 /* ── S2：源 inode 失效遍历入口（骨架）──
  * 源 inode 释放/失效前调用：对落在源偏移 [src_off_lo, src_off_hi) 内的

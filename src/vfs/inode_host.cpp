@@ -311,10 +311,14 @@ int inode_host_chunk_lookup_resident(content_host_t* h, uint64_t off,
  * （AS 叶锁）；不持任何 host.lock / i_lock 调 AddressSpace。映射前在
  * i_lock 下复核当前 i_size（页偏移 < i_size 才映射），避免 truncate 缩边后
  * 把越界页提前装进 PTE；所有跳过/未映射的 pin 都经 ummu_chunk_put(...,0) 归还。 */
-int vfs_inode_premap_resident(AddressSpace* as, ummu_interval_t* iv,
-                                 content_host_t* host, uint64_t host_off,
-                                 uint64_t bytes, uint64_t vend, pgaccess prot)
+int vfs_inode_premap_resident(const vfs_inode_premap_req& req, pgaccess prot)
 {
+    AddressSpace* const as = req.as;
+    ummu_interval_t* const iv = req.iv;
+    content_host_t* const host = req.host;
+    const uint64_t host_off = req.host_off;
+    const uint64_t bytes = req.bytes;
+    const uint64_t vend = req.vend;
     /* S5：MAP_SHARED 提前映射同路径适用于 CONTENT_BLOCK（bdev 页缓存与
      * inode 页缓存共用 inode_t/host，只是 ops/klass 不同）。 */
     if (as == nullptr || iv == nullptr || host == nullptr ||

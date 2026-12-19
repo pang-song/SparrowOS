@@ -337,8 +337,8 @@ void test_premap()
     check_u64(ino.host.refcount, 2, "premap: bind took host ref");
 
     host_fake_as_reset();
-    int pk = vfs_inode_premap_resident(host_fake_as_ptr(), iv, &ino.host,
-                                       0, 4 * kPage, iv->vend, prot);
+    int pk = vfs_inode_premap_resident(
+        {host_fake_as_ptr(), iv, &ino.host, 0, 4 * kPage, iv->vend}, prot);
     check(pk == 0, "premap: call success");
 
     check_u64(host_fake_as_pte_count(), 2,
@@ -374,8 +374,8 @@ void test_premap()
 
     host_fake_as_reset();
     g_host_fake_as_fail_vpn = 0x42000 >> 12;   /* page2 (chunk off 8192) */
-    pk = vfs_inode_premap_resident(host_fake_as_ptr(), iv, &ino.host,
-                                   0, 4 * kPage, iv->vend, prot);
+    pk = vfs_inode_premap_resident(
+        {host_fake_as_ptr(), iv, &ino.host, 0, 4 * kPage, iv->vend}, prot);
     check(pk == 0,
           "premap fail: overall call still best-effort success");
     check_u64(host_fake_as_pte_count(), 1,
@@ -405,8 +405,9 @@ void test_premap()
         check(ummu_bind(iv_b, &ino.host, 0x50000, 1 * kPage, 0) == 0,
               "premap clip: bind 1-page window");
         host_fake_as_reset();
-        pk = vfs_inode_premap_resident(host_fake_as_ptr(), iv_b, &ino.host,
-                                       0, 1 * kPage, iv_b->vend, prot);
+        pk = vfs_inode_premap_resident(
+            {host_fake_as_ptr(), iv_b, &ino.host, 0, 1 * kPage, iv_b->vend},
+            prot);
         check(pk == 0, "premap clip: call success");
         check_u64(host_fake_as_pte_count(), 1,
                   "premap clip: only page0 inside 1-page binding window");

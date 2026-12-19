@@ -305,7 +305,7 @@ int64_t mmap_install(process* p, ummu_interval_t* iv, vaddr_t vbase,
      * best-effort：失败只跳过该块，iv->fault 仍由 #PF 兜底。 */
     if (plan.core.file_backed && plan.core.shared) {
         (void)vfs_inode_premap_resident(
-            p->as, iv, h, host_off, plan.bytes, iv->vend, iv->prot);
+            {p->as, iv, h, host_off, plan.bytes, iv->vend}, iv->prot);
     } else if (private_host != nullptr) {
         /* S3b：MAP_PRIVATE（含可写 VMA）提前罩源 inode 现成 RESIDENT 整页为
          * BORROWED alias；vfs_private_premap_resident 强制 PTE 只读（即便
