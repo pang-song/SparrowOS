@@ -17,7 +17,6 @@
 #include "arch/x86_64/core_hardwares/serial_port.h"   // 三端共用轮询串口（基址/初始化）
 #include "init/init_fatal.h"
 #include "init/init_linker_symbols.h"
-#include "16x32AsciiCharacterBitmapSet.h"
 #include "init/core_hardwares/init_gop.h"
 #include "init/init_v4_adopt.h"          // T1 adopt / init_va_to_pa / 旧根释放
 #include "efi.h"                         // EFI_SYSTEM_TABLE / EFI_CONFIGURATION_TABLE（GOP 透传取值）
@@ -617,8 +616,10 @@ extern "C" void init_main(uint64_t header_va, uint64_t window_vbase) {
     // ── 输出设备 / 时基（全部使用自映射 VA；没有 rebind——D8 已结案，
     //    E2 换表后 P1 的映射被 P2 全量带走，输出链前后同一套指针）──
     if (gfx) InitGop::Init(gfx, fb_va);
-    init_textconsole::Init(
-        (const unsigned char*)ter16x32_data, {16, 32}, 0xFFFFFFFF, 0xFF000000);
+    // 文本控制台复用 kernel/panic 打印层（RawFB_t + shell_screen_t + unifont blob）。
+    if (gfx) {
+        init_textconsole::Init(gfx, fb_va, 0xFFFFFFFF, 0xFF000000);
+    }
     init_hpet_early(hpet_va);   // hpet_va == 0 → 静默跳过
     init_printk("Phase 1: I/O ready (GOP fb=%p HPET=%p)",
                 (void*)fb_va, (void*)hpet_va);

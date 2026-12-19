@@ -14,7 +14,7 @@
 - 初始化阶段不分配内存，后期可切换到缓存渲染模式提升性能。
 
 ## 字符集与占位符
-- 字符集来源：`16x32AsciiCharacterBitmapSet.h` 提供 256 字符位图。
+- 字符集来源：unifont plane0 blob（`src/console/assets/unifont_plane0.bin`，经 `unifont_embed.h` 引入）。
 - 预渲染范围（缓存渲染模式）：
   - 可视 ASCII：`0x20–0x7E`
   - 特殊字符：`\n \r \t \b \0`

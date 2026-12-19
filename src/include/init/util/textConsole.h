@@ -1,41 +1,32 @@
 #pragma once
 #include "stdint.h"
-#include "init/core_hardwares/init_gop.h"
-struct TextCursor {
-    int m;          // 列
-    int n;          // 行
-};
-struct TextViewport {
-    Vec2i pos;      // 文字区域左上角（像素）
-    Vec2i size;     // 文字区域大小（像素）
-    Vec2i cell;     // 字符宽高（像素）
-    int cols;       // size.x / cell.x
-    int rows;       // size.y / cell.y
-};
+#include "arch/x86_64/core_hardwares/primitive_gop_types.h"
+
+// init.elf 文本控制台：直接复用 kernel/panic 共用的打印层
+// （RawFB_t 帧缓冲 + shell_screen_t UTF-8 滚动渲染 + unifont plane0 blob）。
+// 本类只保留 init 侧的一次性初始化 / 全局光标封装，不再自造逐像素渲染器。
+class shell_screen_t;
 
 class init_textconsole {
 public:
+    // metainf : 包内 GOP 元信息（经 PHYACC_VA 读取）
+    // fb_vaddr: init 在 P1 里自映射出的帧缓冲 VA（v4：MMIO PA 不可直接当 VA）
     static bool Init(
-        const unsigned char* font_bitmap,
-        Vec2i cell_size,
+        const GlobalBasicGraphicInfoType* metainf,
+        uintptr_t fb_vaddr,
         uint32_t font_color,
         uint32_t background_color
     );
 
     static bool Ready();
     static void PutChar(char ch);
-    static void PutString(const char* s,uint64_t len);
+    static void PutString(const char* s, uint64_t len);
     static void Clear();
-    static uint64_t FrameBufferBackendIndex() { return fb_backend_index; }
-    
+
 private:
-    static void render_glyph(int m, int n, unsigned char ch);
-    static TextViewport view;
-    static TextCursor cursor;
-    static const unsigned char* font_bitmap;
+    static shell_screen_t* screen;
+    static Vec2i cursor;
     static uint32_t font_color;
     static uint32_t background_color;
     static bool ready;
-    static uint16_t glyph_index[256];
-    static uint64_t fb_backend_index;
 };

@@ -1,49 +1,47 @@
 #include "init/util/textConsole.h"
-#include "util/OS_utils.h"
-#include "16x32AsciiCharacterBitmapSet.h"
+#include "arch/x86_64/core_hardwares/primitive_gop.h"
+#include "shell/shell_screen.h"
+#include "unifont_embed.h"
+#include <stddef.h>
 
-TextViewport init_textconsole::view = {};
-TextCursor init_textconsole::cursor = {};
-const unsigned char* init_textconsole::font_bitmap = nullptr;
+// -nostdlib 下不引 <new>；placement new 实现在 src/init/init_heap_new.cpp。
+void* operator new(size_t, void* p) noexcept;
+
+// ════════════════════════════════════════════════════════════════
+// init_textconsole.cpp — init.elf 的 GOP 文本后端
+//
+// 不再自带字模表与逐像素渲染器：字形来自构建期 .incbin 的 unifont
+// plane0 blob，文本布局/UTF-8/滚动复用 kernel.elf 与 panic.elf 同一份
+// shell_screen_t，像素落地复用 RawFB_t。与 src/panic/backend_screen.cpp
+// 同构（panic 侧从 bbs 物理页取字库，init 侧直接引用本镜像的 blob）。
+// ════════════════════════════════════════════════════════════════
+
+namespace {
+
+// RawFB_t 有成员函数但无默认构造，且禁全局 C++ 构造：静态存储 + placement new。
+alignas(RawFB_t) unsigned char g_fb_storage[sizeof(RawFB_t)];
+
+// 颜色通道顺序适配：EFI BGR 与 0xAARRGGBB 同序；RGB 要换 R/B。
+uint32_t adapt_color(uint32_t c, uint32_t format)
+{
+    if (format == 0) {   // PixelRedGreenBlueReserved8BitPerColor
+        return (c & 0xFF00FF00u) | ((c & 0x000000FFu) << 16) |
+               ((c >> 16) & 0x000000FFu);
+    }
+    return c;
+}
+
+}  // namespace
+
+shell_screen_t* init_textconsole::screen = nullptr;
+Vec2i init_textconsole::cursor = {0, 0};
 uint32_t init_textconsole::font_color = 0;
 uint32_t init_textconsole::background_color = 0;
 bool init_textconsole::ready = false;
-uint16_t init_textconsole::glyph_index[256] = {};
-uint64_t init_textconsole::fb_backend_index = ~0ULL;
-
-void init_textconsole::render_glyph(int m, int n, unsigned char ch)
-{
-    uint16_t idx = glyph_index[ch];
-    const int glyph_height = 32;
-    const int bytes_per_row = 2;
-    
-    Vec2i pos = {
-        view.pos.x + m * view.cell.x,
-        view.pos.y + n * view.cell.y
-    };
-    
-    const uint8_t* glyph_bitmap = font_bitmap + idx * glyph_height * bytes_per_row;
-    
-    for (int row = 0; row < glyph_height; ++row) {
-        uint8_t b0 = glyph_bitmap[row * bytes_per_row + 0];
-        uint8_t b1 = glyph_bitmap[row * bytes_per_row + 1];
-        
-        for (int bit = 0; bit < 8; ++bit) {
-            if (b0 & (0x80 >> bit)) {
-                InitGop::PutPixel({pos.x + bit, pos.y + row}, font_color);
-            }
-        }
-        for (int bit = 0; bit < 8; ++bit) {
-            if (b1 & (0x80 >> bit)) {
-                InitGop::PutPixel({pos.x + 8 + bit, pos.y + row}, font_color);
-            }
-        }
-    }
-}
 
 bool init_textconsole::Init(
-    const unsigned char* font_bitmap_param,
-    Vec2i cell_size,
+    const GlobalBasicGraphicInfoType* metainf,
+    uintptr_t fb_vaddr,
     uint32_t font_color_param,
     uint32_t background_color_param
 )
@@ -51,38 +49,63 @@ bool init_textconsole::Init(
     if (ready) {
         return false;
     }
-    if (font_bitmap_param == nullptr) {
+    if (metainf == nullptr || fb_vaddr == 0) {
         return false;
     }
-    if (!InitGop::Ready()) {
+    if (metainf->FrameBufferBase == 0 || metainf->FrameBufferSize == 0 ||
+        metainf->horizentalResolution == 0 || metainf->verticalResolution == 0 ||
+        metainf->PixelsPerScanLine < metainf->horizentalResolution) {
         return false;
     }
-    if (cell_size.x != 16 || cell_size.y != 32) {
-        return false;
-    }
-
-    const InitGop::Info info = InitGop::GetInfo();
-    view.pos = {0, 0};
-    view.size = {static_cast<int>(info.width), static_cast<int>(info.height)};
-    view.cell = cell_size;
-    view.cols = view.size.x / view.cell.x;
-    view.rows = view.size.y / view.cell.y;
-    if (view.cols <= 0 || view.rows <= 0) {
+    // 与 panic backend_screen 一致：只支持两种逐像素可写格式（BGR/RGB），
+    // BitMask/BltOnly 不猜掩码。
+    if (metainf->pixelFormat > 1u) {
         return false;
     }
 
-    font_bitmap = font_bitmap_param;
-    font_color = font_color_param;
-    background_color = background_color_param;
-    for (uint32_t ch = 0; ch < 256; ++ch) {
-        glyph_index[ch] = ch;
+    // 固件报的 FrameBufferSize 可能小于全屏所需：按它截高度，避免越界写。
+    const uint64_t stride = (uint64_t)metainf->PixelsPerScanLine * 4u;
+    uint32_t usable_h = metainf->verticalResolution;
+    if (metainf->FrameBufferSize < stride * usable_h) {
+        usable_h = (uint32_t)(metainf->FrameBufferSize / stride);
+        if (usable_h == 0) {
+            return false;
+        }
     }
 
+    RawFB_t::Info info = {};
+    info.width        = metainf->horizentalResolution;
+    info.height       = usable_h;
+    info.pitch_pixels = metainf->PixelsPerScanLine;
+    info.format       = metainf->pixelFormat;
+    info.fb_paddr     = (uintptr_t)metainf->FrameBufferBase;
+    info.fb_vaddr     = fb_vaddr;
+
+    RawFB_t* fb = new (g_fb_storage) RawFB_t(&info);
+    const uint32_t fg = adapt_color(font_color_param, metainf->pixelFormat);
+    const uint32_t bg = adapt_color(background_color_param, metainf->pixelFormat);
+
+    unicode_codepoint_idx_bitmaps_font_t fnt = {};
+    fnt.height                    = UNIFONT_CELL_H;
+    fnt.plane_choose              = 0;
+    fnt.font_bitmaps              = const_cast<uint8_t*>(unifont_plane0);
+    fnt.full_or_half_width_bitmap = const_cast<uint8_t*>(unifont_width);
+
+    shell_screen_cfg_t cfg = {};
+    cfg.front_end    = fb;
+    cfg.plane0_fonts = fnt;
+
+    screen = new shell_screen_t(cfg, fg, bg);
+    if (screen == nullptr || screen->get_cell_width() == 0 ||
+        screen->get_cell_height() == 0) {
+        screen = nullptr;
+        return false;
+    }
+
+    font_color = fg;
+    background_color = bg;
     cursor = {0, 0};
-    ready = true;
-
-    // 清屏：填充背景色 + 复位光标
-    Clear();
+    ready = true;   // 构造已完成整屏底色清屏
 
     return true;
 }
@@ -94,71 +117,19 @@ bool init_textconsole::Ready()
 
 void init_textconsole::PutChar(char ch)
 {
-    if (!ready) return;
-
-    switch (ch) {
-        case '\0':
-            return;
-        case '\n':
-            cursor.m = 0;
-            cursor.n += 1;
-            break;
-        case '\r':
-            cursor.m = 0;
-            break;
-        case '\t': {
-            static constexpr int kTabWidth = 4;
-            cursor.m += kTabWidth;
-            break;
-        }
-        case '\b': {
-            if (cursor.m > 0) {
-                cursor.m -= 1;
-            } else if (cursor.n > 0) {
-                cursor.n -= 1;
-                cursor.m = view.cols - 1;
-            } else {
-                break;
-            }
-            Vec2i pos = {
-                view.pos.x + cursor.m * view.cell.x,
-                view.pos.y + cursor.n * view.cell.y
-            };
-            InitGop::FillRect(pos, view.cell, background_color);
-            break;
-        }
-        default: {
-            unsigned char uch = static_cast<unsigned char>(ch);
-            render_glyph(cursor.m, cursor.n, uch);
-            cursor.m += 1;
-            break;
-        }
-    }
-
-    if (cursor.m >= view.cols) {
-        cursor.m = 0;
-        cursor.n += 1;
-    }
-    if (cursor.n >= view.rows) {
-        InitGop::MoveUp(view.pos, view.size, view.cell.y, background_color);
-        cursor.n = view.rows - 1;
-        InitGop::Flush(); 
-    }
+    if (!ready || screen == nullptr) return;
+    cursor = screen->print(cursor, &ch, 1, font_color, background_color, true);
 }
 
-void init_textconsole::PutString(const char* s,uint64_t len)
+void init_textconsole::PutString(const char* s, uint64_t len)
 {
-    if (!ready || s == nullptr) return;
-    for (const char* p = s; *p && len; ++p, --len) {
-        PutChar(*p);
-    }
+    if (!ready || screen == nullptr || s == nullptr || len == 0) return;
+    cursor = screen->print(cursor, s, (size_t)len, font_color, background_color, true);
 }
 
 void init_textconsole::Clear()
 {
-    if (!ready) return;
-    InitGop::FillRect(view.pos, view.size, background_color);
-    cursor.m = 0;
-    cursor.n = 0;
-    InitGop::Flush();
+    if (!ready || screen == nullptr) return;
+    screen->clear_screen(background_color);
+    cursor = {0, 0};
 }

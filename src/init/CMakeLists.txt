@@ -80,6 +80,11 @@ add_executable(init.elf
     ${CMAKE_CURRENT_SOURCE_DIR}/ravenfs/rfs_lock_nop.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/core_hardwares/nvme_init_env.cpp  # NVMe init 平台 + 找盘
 
+    # ── 文本打印层（与 kernel.elf / panic.elf 同一份）──
+    ${CMAKE_SOURCE_DIR}/src/console/unifont_embed.cpp
+    ${CMAKE_SOURCE_DIR}/src/console/shell_screen.cpp
+    ${CMAKE_SOURCE_DIR}/src/arch/x86_64/core_hardwares/x86_arch/primitive_gop.cpp
+
     # 处理器 / 内存原语
     ${CMAKE_SOURCE_DIR}/src/arch/x86_64/Processor/early_bsp_resources.cpp
     ${CMAKE_SOURCE_DIR}/src/arch/x86_64/Processor/gs_complex_load_gdt_tss.cpp
@@ -104,6 +109,11 @@ target_link_libraries(init.elf PRIVATE
     gnu_efi_iface
     kspace_base_flags x86_kflags cpp_macro nasm_flags
     gcc            # libgcc：必须在对象之后（见 cmake/link-options.cmake 注释）
+)
+
+# unifont_embed.cpp 用 .incbin 绝对路径（与 kernel.elf / panic.elf 同一份 blob）。
+target_compile_definitions(init.elf PRIVATE
+    UNIFONT_BLOB_DIR="${CMAKE_SOURCE_DIR}/src/console/assets"
 )
 # RavenFS 公共盘面头：由 ravenfs-dkms（pkgrel>=2）安装到 /usr/include/ravenfs/，
 # 直接走系统默认 include 路径（#include <ravenfs/...>）。
