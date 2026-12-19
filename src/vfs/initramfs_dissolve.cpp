@@ -102,10 +102,15 @@ bool name_len_checked(const char* name, uint32_t* out_len)
     return true;
 }
 
+struct dissolve_name {
+    const char* ptr;
+    uint32_t len;
+};
+
 /* 在 path[0..parent_len) 的父目录路径后拼上 "/name"（父路径为 "/" 时直接
  * 拼 "name" 不重复斜杠），结果写入 path。返回 false = 超过 VFS_PATH_MAX。 */
-bool build_child_path(char* path, uint32_t parent_len, const char* name,
-                      uint32_t name_len, uint32_t* out_len)
+bool build_child_path(char* path, uint32_t parent_len, dissolve_name name,
+                      uint32_t* out_len)
 {
     uint32_t pos = parent_len;
     const bool parent_is_root = (parent_len == 1 && path[0] == '/');
@@ -114,9 +119,9 @@ bool build_child_path(char* path, uint32_t parent_len, const char* name,
         if (pos + 1 >= VFS_PATH_MAX) return false;
         path[pos++] = '/';
     }
-    if (pos + name_len >= VFS_PATH_MAX) return false;
-    for (uint32_t i = 0; i < name_len; ++i) path[pos + i] = name[i];
-    pos += name_len;
+    if (pos + name.len >= VFS_PATH_MAX) return false;
+    for (uint32_t i = 0; i < name.len; ++i) path[pos + i] = name.ptr[i];
+    pos += name.len;
     path[pos] = '\0';
     *out_len = pos;
     return true;
@@ -181,7 +186,8 @@ int scan_tree(const initramfs_v2_view& v2, char* path,
 
         const uint32_t parent_len = fr.path_len;
         uint32_t child_len = 0;
-        if (!build_child_path(path, parent_len, name, name_len, &child_len)) {
+        const dissolve_name dn{name, name_len};
+        if (!build_child_path(path, parent_len, dn, &child_len)) {
             init_printk("[vfs] initramfs dissolve: path exceeds VFS_PATH_MAX\n");
             return -static_cast<int>(ENAMETOOLONG);
         }
@@ -256,7 +262,8 @@ int create_tree(vfs_view_t* view, const initramfs_v2_view& v2, char* path,
         }
         const uint32_t parent_len = fr.path_len;
         uint32_t child_len = 0;
-        if (!build_child_path(path, parent_len, name, name_len, &child_len)) {
+        const dissolve_name dn{name, name_len};
+        if (!build_child_path(path, parent_len, dn, &child_len)) {
             init_printk("[vfs] initramfs dissolve: path exceeds VFS_PATH_MAX\n");
             return -static_cast<int>(ENAMETOOLONG);
         }
