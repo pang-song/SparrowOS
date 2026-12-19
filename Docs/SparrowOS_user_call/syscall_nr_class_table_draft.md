@@ -277,14 +277,78 @@ inline constexpr uint8_t SPARROW_SYSCALL_CLASS_TABLE[SPARROW_SYSCALL_CLASS_TABLE
 
 ---
 
-## 7. 实现顺序建议（落地时拆 commit）
+## 7. 实施 WBS（PM 推进表）
 
-1. **文档 + 头文件契约**：本草案定稿；`usercall_abi.h` 去掉编码设施、加表与查询 helper；
-   宿主 `abi_layout_test.cpp` 补表项断言（先红后绿）。
-2. **内核 dispatcher 切表**：`user_syscall_shadow_try` / `user_syscall_dispatch` 改查表，
-   删除逐 case class 校验；编译 `materials` 通过。
-3. **用户态 shim**：同步 `UABI_SYS_*` / 各 runtime 文件与注释；重编用户态程序与镜像。
-4. **回归**：宿主 ABI 测试 + TCG `.tmt` / kshell 验收（至少覆盖 FAST/SHADOW/BLOCK
-   各一个代表调用、未使用 nr、越界 nr、`exit_group`）。
-5. **文档同步**：`direct_syscall_abi_draft.md` §1/§4、`syscall_shadow_0_1_draft.md`
-   等引用旧编码的段落随本变更同步（草稿生命周期内允许直接覆盖）。
+> 目标：完成「调用号去 class 位 + rodata 调用类型表」ABI 改造，内核与用户态同仓同步重编，
+> 行为/调用语义不变、入口编码不向后兼容；以 `run-ci`（TCG）通过 0.2.2 与 0.2.2.5 的
+> kshell 验收为收口判据。当前版本仍为 0.2.2.5。
+
+### 7.1 工作流与并行泳道
+
+```
+W0 取基线/冻结契约（本草案）
+        │
+        ▼
+W1 ABI 头文件与宿主断言 ── 阻塞 K1/U1（先定表与 helper 的唯一真值）
+        │
+        ├── K1 内核泳道（syscall.cpp：shadow_try / shadow_main / dispatch）
+        │
+        └── U1 用户态泳道（user_runtime.h / runtime shims / 注释与 APP 引用）
+                  │
+                  ▼
+I1 合流：同一原子 commit（新内核只认纯 nr，旧用户态入口必须同步切换，
+   不留「内核新编码 + 用户态旧编码」的不可运行中间跳）
+        │
+        ├── T1 宿主/构建/静态门禁
+        ├── T2 run-ci TCG：0.2.2 kshell 验收
+        └── T3 run-ci TCG：0.2.2.5 kshell 验收
+                  │
+                  ▼
+D1 文档同步 + 归档收口（判定 draft→spec 仍须冷却）
+```
+
+并行纪律：
+
+- **K1 与 U1 文件集不重叠，可同时开发**：K1 只动 `src/user/syscall.cpp`（及必要的内核
+  注释）；U1 只动 `userland/0.1/**`。两侧都以 W1 的 `usercall_abi.h` 表/常量/helper 为准，
+  不各自复制表或编码规则。
+- **合流必须原子**：因入口编码与解码同时翻转，K1/U1 的代码改动在同一个 commit 落地；
+  不拆成「内核先改、用户态后补」两个可运行跳（否则中间跳调用全 `-ENOSYS`）。
+- **PM 检查点**：W1 完成后核对表覆盖所有已定义 nr；I1 后先跑 T1，再并行推进 T2/T3
+  的回归（同一构建产物，串行占 VM 资源，但失败定位互不阻塞）。
+
+### 7.2 任务分解
+
+| WBS | 泳道 | 内容 / 文件 | 完成判据 |
+|---|---|---|---|
+| **W0** | 文档 | 本草案定稿：纯 64 位 nr、8K 表、`inline constexpr` 共享、删 `SPARROW_RAX_*`、保留位全 0、未使用/越界 `-ENOSYS`、版本维持 0.2.2.5 | 设计方拍板项写入 §6；本 WBS 提交 |
+| **W1** | ABI 契约（阻塞） | `src/include/abi/usercall_abi.h`：删除 `CLASS_SHIFT/NR_MASK/sparrow_syscall_class/enc/nr`；定义 `SPARROW_SYSCALL_CLASS_TABLE_SIZE=0x2000`、`SPARROW_SYSCALL_CLASS_TABLE[]`（先全填 3 再覆盖已定义 nr）、查询 helper；`static_assert` 所有已定义 nr 在表内、表项高 6 位为 0、表长度/绑定不漂移。更新 `tests/host/abi_layout_test.cpp`：删除旧 enc/mask 断言，新增每项绑定、未使用槽位==3、越界/保留位行为断言 | 宿主 `make -C tests/host run_abi_layout` 全绿；表项与现有 dispatcher expected class 一一核对 |
+| **K1** | 内核（与 U1 并行） | `src/user/syscall.cpp`：`user_syscall_dispatch` 以 `frame->rax` 为完整 nr，入口查表（越界/`cls==RSVD` → `-ENOSYS`），删除所有逐 case `cls != ... -> -EINVAL`；`user_syscall_shadow_try` 改为按表 class 判定 SHADOW + 查 `SHADOW_TABLE`；`shadow_main` 直接取 `uf->rax`；同步日志/注释去掉 `rax[63:62]` 描述 | `cmake --build build/kernel --target materials` 通过；无残留 `sparrow_syscall_class/nr/enc` 旧拆包 |
+| **U1** | 用户态（与 K1 并行） | `userland/0.1/include/user_runtime.h` 的 `UABI_SYS_*` 直接等于 `LINUX_NR_*` / `SPARROW_NR_*`；`runtime/arch_prctl.cpp`、`futex.cpp`、`thread_spawn.cpp`、`syscall_abi.cpp` 与 `include/user_futex.h` 等改用纯 nr 常量并删除 `SPARROW_RAX_*`/旧 class 注释 | `userland/0.1/build.sh` 全量用户程序编译 + `check_elf.sh` 通过；`grep SPARROW_RAX_` 零命中 |
+| **I1** | 合流 | K1 + U1 + W1 同一原子 commit；记录「调用语义不变、入口编码不向后兼容」 | commit 可编译；内核/用户态编码一致 |
+| **T1** | 验证（宿主/静态） | `make -C tests/host run_abi_layout`；相关宿主回归（`run_vfs_host`、`run_tmpfs_host`、`run_bdev_vfs_host`、`run_bdev_host` 等受影响面）；`dev_tools/fpu-vector-check/check.sh` | 全绿；内核产物 `.rodata` 含表且无向量指令违规 |
+| **T2** | 验证（run-ci TCG，0.2.2） | `scripts/run/run-ci.sh --accel tcg` 驱动 0.2.2 VFS file-backed mmap kshell 验收：主通过 `/tests/ummap_file`（`UMMAP_ALL_OK`，exit=0）与 trunc/eof/kill 负例（期望 `fault vec=14(PF)`）、`/tests/uvfs_ns` 回归（`UVFS_NS_ALL_OK`）；用 `run` + `wait` 收尸并核对 `reaped exit`、无 `PANIC` | 对应测试程序全部按既有判据通过；末行 `RESULT=PASS` 且无 PANIC |
+| **T3** | 验证（run-ci TCG，0.2.2.5） | `scripts/run/run-ci.sh --accel tcg` 驱动 0.2.2.5 kshell 验收：`/tests/ubdev_vfs_smoke`（`UBDEV_VFS_SMOKE_OK`，覆盖 mknod/ioctl/msync/MAP_NORESERVE）、`/tests/ubdev_node_smoke`（`UBDEV_NODE_SMOKE_OK`，`/dev/nvme*` + bdevstat）；真实第二盘 rw 项（`ubdev_rw_smoke`）按环境具备测试盘时执行并记录 | 所有可执行项按既有判据通过；`bdevstat` 计数符合预期；无 PANIC/USER-FAULT |
+| **D1** | 文档/收口 | 同步 `direct_syscall_abi_draft.md` §1/§4、`syscall_shadow_0_1_draft.md`、`nanosleep_*.md`、`uthreads_avx512_m7t_note.md`、`futex_pc_acceptance_draft.md`、`vfs_*.md` 等旧编码/旧 `SPARROW_RAX_*` 引用；记录验收结果与遗留（`[7:2]` 保留位、观测位图扩展） | 文档不再把 `rax[63:62]` 当现行契约；验收记录入 commit/草案；draft 不提前升 spec（等冷却） |
+
+### 7.3 验收命令基线（按现有工具）
+
+```bash
+# 宿主 ABI 契约
+make -C tests/host run_abi_layout
+
+# 内核材料 + 用户态独立构建（用户态也可在 K1 并行期单独跑 userland/0.1/build.sh）
+cmake --build build/kernel --target materials
+userland/0.1/build.sh
+
+# 静态 FPU/向量门禁
+dev_tools/fpu-vector-check/check.sh
+
+# run-ci TCG 通用命令面（具体测试程序以 run <path> + wait <tid> 收尸，
+# 宿主解析 RUN tid=.. 与 WAIT/reaped 输出；0.2.2 与 0.2.2.5 分别见 T2/T3）
+scripts/run/run-ci.sh --accel tcg --cmd 'meminfo'
+```
+
+> 注：`scripts/kshell/*.txt` 中部分历史脚本仍写已退役的 `uexec`；本 WBS 不把恢复旧脚本
+> 当作改造前提，验收走现行 `run-ci` 的 `run`/`wait`/`bdevstat` 命令面；测试程序名与
+> 判据沿用各版本草案（`vfs_0.2.2_tmpfs_mmap.md`、`vfs_0.2.2.5_bdev_inode_draft.md`）。
