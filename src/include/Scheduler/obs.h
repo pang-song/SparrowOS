@@ -38,7 +38,9 @@ struct task_obs {
     uint64_t pf_resolved      = 0;   /* resume_user 的次数 */
     uint64_t pf_killed        = 0;   /* handler 判决斩杀（kill_current）的次数 */
     uint64_t shadow_count     = 0;   /* class 1 SHADOW 系统调用进入 priv_stack 的次数 */
-    uint64_t nr_bitmap[OBS_NR_WORDS] = {};   /* nr -> bit */
+    /* 全量覆盖 [0, OBS_NR_MAX)；对外 obs 日志只打印其中 [0,127] 子集（nr0/nr1）。
+     * 字段名显式标明外部可见的是前 128 个调用的子集；行为与输出格式不变。 */
+    uint64_t nr_bitmap_printed_0_127[OBS_NR_WORDS] = {};   /* nr -> bit */
 };
 
 /* 每 process：匿名内存账本。cur 在进程存活期间的分配/释放里维护；

@@ -49,7 +49,7 @@ inline void obs_note_syscall(task* t, uint64_t nr)
     if (t == nullptr) return;
     ++t->obs.syscall_count;
     if (nr < OBS_NR_MAX) {
-        t->obs.nr_bitmap[nr >> 6] |= 1ull << (nr & 63ull);
+        t->obs.nr_bitmap_printed_0_127[nr >> 6] |= 1ull << (nr & 63ull);
     }
 }
 
@@ -95,7 +95,7 @@ inline void obs_anon_free(process* p, uint64_t pages)
 inline bool obs_nr_hit(const task_obs& o, uint64_t nr)
 {
     if (nr >= OBS_NR_MAX) return false;
-    return (o.nr_bitmap[nr >> 6] & (1ull << (nr & 63ull))) != 0;
+    return (o.nr_bitmap_printed_0_127[nr >> 6] & (1ull << (nr & 63ull))) != 0;
 }
 
 /* 把关心的调用号映射成稳定的功能位，供脚本 grep `feat=`。 */

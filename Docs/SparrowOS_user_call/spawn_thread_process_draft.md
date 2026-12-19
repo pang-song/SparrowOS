@@ -64,7 +64,7 @@ int sparrow_thread_spawn(const struct thread_ctx* ctx, uint32_t flags);
 - 私有段 `> 0x1000` 早已约定（`direct_syscall_abi_draft.md` §6 / 宪法 §9），本稿沿用。
 - 版本纪律：`uabi_versioning_draft.md` §1.1「新调用只追加、编号不复用；废弃返回 `-ENOSYS`」。
   **借废弃号转生 = 破坏旧程序的 `-ENOSYS` 契约**，不可取。
-- 超大号有实际代价：观测账本 `task_obs.nr_bitmap[2]` 只覆盖 0..127
+- 超大号有实际代价：观测账本 `task_obs.nr_bitmap_printed_0_127` 全量覆盖 [0, OBS_NR_MAX)，对外只打印 [0,127] 子集
   （`src/user/uexec.cpp:274`），`sparrow_abi_version` 也按位图返回。号一大，位图直接失效。
 - 结论：**`0x1020`，class 1 SHADOW**。class 选择理由：spawn 要分配内存、可能缺页、
   走内核线程阻塞原语，符合 SHADOW 边界（`direct_syscall_abi_draft.md` §4.2）。

@@ -168,8 +168,8 @@ void proc_report_obs(exec_log_slice& out, const char* tag, uint64_t tid,
     out.print(klog::level::NOTICE,
               "[%s] obs nr0=0x%llx nr1=0x%llx feat=0x%llx\n",
               tag,
-              static_cast<unsigned long long>(o.nr_bitmap[0]),
-              static_cast<unsigned long long>(o.nr_bitmap[1]),
+              static_cast<unsigned long long>(o.nr_bitmap_printed_0_127[0]),
+              static_cast<unsigned long long>(o.nr_bitmap_printed_0_127[1]),
               static_cast<unsigned long long>(obs_feature_mask(o)));
 
     if (p != nullptr) {

@@ -272,7 +272,7 @@ inline constexpr uint8_t SPARROW_SYSCALL_CLASS_TABLE[SPARROW_SYSCALL_CLASS_TABLE
    ABI 版本处理。
 6. **未使用 nr 的行为确认（已定）**：改掉旧口径、采用新口径 —— 表内空洞（填 3）、
    `cls == 3`、越界 nr 一律 `-ENOSYS`；新模型下不存在「调用方传错 class -> `-EINVAL`」。
-7. **观测账本（遗留讨论）**：`task_obs.nr_bitmap` 目前只覆盖 0..127；`0x1002/0x1020`
+7. **观测账本（遗留讨论）**：`task_obs.nr_bitmap_printed_0_127` 全量覆盖 [0, OBS_NR_MAX)，对外只打印 [0,127] 子集；`0x1002/0x1020`
    等私有 nr 本来就不在 bitmap 内。本变更不改该限制，是否另立切片扩展观测位图另行讨论。
 
 ---
