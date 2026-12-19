@@ -90,23 +90,23 @@ bool inode_host_range_page_ok(content_host_t* h, uint64_t off, uint64_t len)
  * page_miss_alloc 优先、readpage_paddr 优先、kUptodate 置位），bdev host
  * 以 CONTENT_BLOCK 复用同一 helper。 */
 chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
-                                         uint64_t off, int* out_rc,
-                                         bool* out_hit)
+                                         uint64_t off,
+                                         vfs_page_load_result* out)
 {
-    if (out_hit != nullptr) *out_hit = false;
-    if (out_rc == nullptr) return nullptr;
+    if (out == nullptr) return nullptr;
+    out->hit = false;
     if (h == nullptr || ino == nullptr) {
-        *out_rc = -EINVAL;
+        out->rc = -EINVAL;
         return nullptr;
     }
     if ((off & kPageMask) != 0) {
-        *out_rc = -EINVAL;
+        out->rc = -EINVAL;
         return nullptr;
     }
 
     /* 1) i_size 快照（忽略 window_size）。off 必须落在 [0, i_size) 内。 */
     if (off >= inode_size_snapshot(ino)) {
-        *out_rc = -EINVAL;
+        out->rc = -EINVAL;
         return nullptr;
     }
 
@@ -127,12 +127,12 @@ chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
         }
     }
     if (hit_chunk != nullptr) {
-        if (out_hit != nullptr) *out_hit = true;
-        *out_rc = 0;
+        out->hit = true;
+        out->rc = 0;
         return hit_chunk;
     }
     if (saw_nonresident) {
-        *out_rc = -EFAULT;
+        out->rc = -EFAULT;
         return nullptr;
     }
 
@@ -143,7 +143,7 @@ chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
         int err = 0;
         chunk* c = ino->i_op->page_miss_alloc(ino, off, &err);
         if (c != nullptr) {
-            *out_rc = 0;
+            out->rc = 0;
             return c;
         }
         int rc = -EFAULT;
@@ -154,7 +154,7 @@ chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
                    err == -static_cast<int>(EINVAL)) {
             rc = -EINVAL;
         }
-        *out_rc = rc;
+        out->rc = rc;
         return nullptr;
     }
 
@@ -167,7 +167,7 @@ chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
     const bool has_readpage =
         (ino->i_op != nullptr && ino->i_op->readpage != nullptr);
     if (!has_readpage_paddr && !has_readpage) {
-        *out_rc = -EOPNOTSUPP;
+        out->rc = -EOPNOTSUPP;
         return nullptr;
     }
 
@@ -175,7 +175,7 @@ chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
     int alloc_rc = FreePagesAllocator::alloc(
         kPageSize, BUDDY_ALLOC_EXACT, page_state_t::user_file, &pa);
     if (alloc_rc < 0 || pa == 0) {
-        *out_rc = -ENOMEM;
+        out->rc = -ENOMEM;
         return nullptr;
     }
     void* kva = reinterpret_cast<void*>(static_cast<uintptr_t>(PHYACC_VA(pa)));
@@ -188,7 +188,7 @@ chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
     if (rc < 0) {
         /* 后端 readpage 失败的原始负 errno 归并 -EIO（见 ops 回调契约）。 */
         free_frame(pa);
-        *out_rc = -EIO;
+        out->rc = -EIO;
         return nullptr;
     }
 
@@ -196,7 +196,7 @@ chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
     chunk* nc = new chunk{};
     if (nc == nullptr) {
         free_frame(pa);
-        *out_rc = -ENOMEM;
+        out->rc = -ENOMEM;
         return nullptr;
     }
     nc->real_address  = static_cast<uint64_t>(pa);
@@ -238,23 +238,23 @@ chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
     }
 
     if (what == ins_t::inserted) {
-        *out_rc = 0;
+        out->rc = 0;
         return winner;
     }
     /* 未入树：记录与帧成对回收（present 时返回已 pin 的胜者）。 */
     delete nc;
     free_frame(pa);
     if (what == ins_t::present) {
-        if (out_hit != nullptr) *out_hit = true;
-        *out_rc = 0;
+        out->hit = true;
+        out->rc = 0;
         return winner;
     }
     if (what == ins_t::bad_size) {
-        *out_rc = -EINVAL;
+        out->rc = -EINVAL;
     } else if (what == ins_t::nonresident) {
-        *out_rc = -EFAULT;
+        out->rc = -EFAULT;
     } else {
-        *out_rc = -ENOMEM;
+        out->rc = -ENOMEM;
     }
     return nullptr;
 }
@@ -270,9 +270,9 @@ int inode_host_chunk_load_or_found(content_host_t* h, uint64_t off,
     *out = nullptr;
     if (h == nullptr || h->klass != CONTENT_INODE) return -EINVAL;
     inode_t* ino = host_as_inode(h);
-    int rc = 0;
-    chunk* c = vfs_inode_host_page_load_or_found(h, ino, off, &rc, nullptr);
-    if (c == nullptr) return rc;
+    vfs_page_load_result res{};
+    chunk* c = vfs_inode_host_page_load_or_found(h, ino, off, &res);
+    if (c == nullptr) return res.rc;
     *out = c;
     return 0;
 }

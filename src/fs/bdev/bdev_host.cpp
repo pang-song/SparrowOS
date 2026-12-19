@@ -123,11 +123,10 @@ int bdev_host_chunk_load_or_found(content_host_t* h, uint64_t off,
     if (off >= inode_size_snapshot(ino)) return -EINVAL;
 
     bdev_stats_note_load_request();
-    bool hit = false;
-    int rc = 0;
-    chunk* c = vfs_inode_host_page_load_or_found(h, ino, off, &rc, &hit);
-    if (c == nullptr) return rc;
-    if (hit) bdev_stats_note_cache_hit();
+    vfs_page_load_result res{};
+    chunk* c = vfs_inode_host_page_load_or_found(h, ino, off, &res);
+    if (c == nullptr) return res.rc;
+    if (res.hit) bdev_stats_note_cache_hit();
     else bdev_stats_note_cache_miss();
     *out = c;
     return 0;

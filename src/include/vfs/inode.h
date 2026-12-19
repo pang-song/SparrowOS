@@ -143,20 +143,29 @@ void     vfs_inode_unpublish(inode_t* ino);
 /* inode 作为 content_host 的 ops 表（实现：src/vfs/inode_host.cpp）。 */
 const content_host_ops* vfs_inode_host_ops();
 
+struct vfs_page_load_result {
+    int  rc;   /* 0 成功；失败为负 errno（-EINVAL/-EFAULT/-ENOMEM/-EOPNOTSUPP/-EIO） */
+    bool hit;  /* 快路径/竞争胜者命中 */
+};
+
 /* ── 通用 inode host 页缓存慢路径 helper（0.2.2.5 S2 抽出）──
  * 原来只在 inode_host.cpp 内部的 get-or-fill+pin 逻辑抽成公共入口，供
  * inode_host（CONTENT_INODE）与 bdev host（CONTENT_BLOCK）共用：
  *   · 调用方已完成 h/ino 非空与 klass 校验；off 必须 4K 对齐；
- *   · 快路径命中 RESIDENT → pin++ 返回并 *out_hit=true（若提供）；
+ *   · 快路径命中 RESIDENT → pin++ 返回并 out->hit=true；
  *   · 未命中 → 优先 i_op->page_miss_alloc；否则锁外分配 user_file 4K 帧、
  *     清零、调 readpage_paddr（优先）或 readpage，再以 `i_lock > host.lock`
  *     复核 i_size 并插树（kUptodate）；失败成对回收帧/记录，不插树；
- *   · 成功返回已 pin 的 chunk 且 *out_rc = 0；失败 nullptr 且 *out_rc 为负
- *     errno（-EINVAL 参数/偏移 / -ENOEXEC 非驻留 / -ENOMEM 分配 /
- *     -EOPNOTSUPP 后端无读页能力 / -EIO 读页失败）。 */
+ *   · 成功返回已 pin 的 chunk 且 out->rc = 0；失败返回 nullptr 且 out->rc 为
+ *     负 errno：-EINVAL 参数/对齐/越 i_size（含 page_miss_alloc ERANGE/EINVAL
+ *     归并）、-EFAULT 非驻留（含 page_miss_alloc 其它错误归并）、-ENOMEM
+ *     分配/构建/插入失败（含 page_miss_alloc ENOSPC/ENOMEM 归并）、
+ *     -EOPNOTSUPP 后端无 readpage 能力、-EIO readpage 失败；失败不产生 pin；
+ *   · out == nullptr 返回 nullptr 且不写；成功返回的 pin 由调用方消费一次。
+ * 不可重试：需调用方释放资源/修正参数或等待后端恢复后重试。 */
 chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
-                                         uint64_t off, int* out_rc,
-                                         bool* out_hit);
+                                         uint64_t off,
+                                         vfs_page_load_result* out);
 
 /* ── S1：MAP_SHARED 提前映射 ──
  * 扫描 inode host 中落在 binding 窗口 [host_off, host_off+bytes) ∩ [vbase,vend)
