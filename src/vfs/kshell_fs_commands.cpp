@@ -76,53 +76,67 @@ int fs_cmd_err(exec_log_slice& out, const char* cmd,
     return rc_neg < 0 ? static_cast<int>(rc_neg) : -EIO;
 }
 
+/* per-command 上下文：只放命令标识与会话状态（name/out/view/base）。 */
+struct fs_cmd_ctx {
+    const char* name;
+    exec_log_slice& out;
+    vfs_view_t* view;
+    const path_t* base;
+};
+
+/* 必需单路径命令的参数载体（固定 VFS_PATH_MAX 缓冲）。 */
+struct fs_path_arg {
+    char path[VFS_PATH_MAX];
+};
+
 /* 取 kshell view 与会话 cwd；相对路径在无会话 cwd 时明确拒绝（不回退 `/`）。
- * 成功返回 true；失败时已打印并写 *err_out（负 errno）。 */
-bool require_view_and_base(const char* cmd, const char* path,
-                           exec_log_slice& out, vfs_view_t*& view,
-                           const path_t*& base, int& err_out)
+ * 成功返回 true；失败时已打印并写 *err_out（负 errno：无 view / 无会话 cwd
+ * 均 -ENOENT），不修改全局状态。 */
+bool require_view_and_base(fs_cmd_ctx& ctx, const char* path, int* err_out)
 {
-    view = vfs_kshell_view_borrow();
-    if (view == nullptr || view->root == nullptr) {
-        out.print(klog::level::ERROR, "%s: no kshell view\n", cmd);
-        err_out = -ENOENT;
+    ctx.view = vfs_kshell_view_borrow();
+    if (ctx.view == nullptr || ctx.view->root == nullptr) {
+        ctx.out.print(klog::level::ERROR, "%s: no kshell view\n", ctx.name);
+        *err_out = -ENOENT;
         return false;
     }
-    base = kshell_cwd::borrow();
-    if (base == nullptr && path[0] != '/') {
-        out.print(klog::level::ERROR,
-                  "%s: no session cwd (kshell view not ready)\n", cmd);
-        err_out = -ENOENT;
+    ctx.base = kshell_cwd::borrow();
+    if (ctx.base == nullptr && path[0] != '/') {
+        ctx.out.print(klog::level::ERROR,
+                      "%s: no session cwd (kshell view not ready)\n",
+                      ctx.name);
+        *err_out = -ENOENT;
         return false;
     }
     return true;
 }
 
 /* 必需单路径参数命令的公共解析：token_count==2、非空、≤VFS_PATH_MAX-1。
- * 成功返回 true；失败打印 usage/empty/too long 并写 *err_out（负 errno）。 */
-bool parse_required_path(const line_t* line, const char* cmd,
-                         exec_log_slice& out, char* path, size_t cap,
-                         int& err_out)
+ * 成功返回 true；失败打印 usage/empty/too long 并写 *err_out（负 errno：
+ * usage/empty -EINVAL，超长/拷贝失败 -ENAMETOOLONG），失败时 path 缓冲不可用。 */
+bool parse_required_path(const line_t* line, const fs_cmd_ctx& ctx,
+                         fs_path_arg* out_path, int* err_out)
 {
     if (line == nullptr || line->token_count != 2) {
-        out.print(klog::level::ERROR, "%s: usage: %s <path>\n", cmd, cmd);
-        err_out = -EINVAL;
+        ctx.out.print(klog::level::ERROR, "%s: usage: %s <path>\n",
+                      ctx.name, ctx.name);
+        *err_out = -EINVAL;
         return false;
     }
     const token_t& tk = line->tokens[1];
     if (tk.str == nullptr || tk.len == 0) {
-        out.print(klog::level::ERROR, "%s: empty path\n", cmd);
-        err_out = -EINVAL;
+        ctx.out.print(klog::level::ERROR, "%s: empty path\n", ctx.name);
+        *err_out = -EINVAL;
         return false;
     }
     if (tk.len > VFS_PATH_MAX - 1) {
-        out.print(klog::level::ERROR, "%s: path too long\n", cmd);
-        err_out = -ENAMETOOLONG;
+        ctx.out.print(klog::level::ERROR, "%s: path too long\n", ctx.name);
+        *err_out = -ENAMETOOLONG;
         return false;
     }
-    if (!copy_path_token(tk, path, cap)) {
-        out.print(klog::level::ERROR, "%s: path too long\n", cmd);
-        err_out = -ENAMETOOLONG;
+    if (!copy_path_token(tk, out_path->path, sizeof(out_path->path))) {
+        ctx.out.print(klog::level::ERROR, "%s: path too long\n", ctx.name);
+        *err_out = -ENAMETOOLONG;
         return false;
     }
     return true;
@@ -517,11 +531,12 @@ int cmd_ls(const line_t* line, exec_log_slice& out)
     int reason = 0;
     if (!ls_parse_request(line, &req, out, &reason)) return reason;
 
-    vfs_view_t* view = nullptr;
-    const path_t* base = nullptr;
-    if (!require_view_and_base("ls", req.path, out, view, base, reason)) {
+    fs_cmd_ctx cmd_ctx{"ls", out, nullptr, nullptr};
+    if (!require_view_and_base(cmd_ctx, req.path, &reason)) {
         return reason;
     }
+    vfs_view_t* view = cmd_ctx.view;
+    const path_t* base = cmd_ctx.base;
 
     file_t* f = nullptr;
     const int rc = vfs_open(view, {base, req.path},
@@ -583,21 +598,15 @@ int cmd_ls(const line_t* line, exec_log_slice& out)
  * mode 0755，不建父目录、无 -p；成功静默。§7.2 */
 int cmd_mkdir(const line_t* line, exec_log_slice& out)
 {
-    char path[VFS_PATH_MAX];
+    fs_cmd_ctx ctx{"mkdir", out, nullptr, nullptr};
+    fs_path_arg pa{};
     int reason = 0;
-    if (!parse_required_path(line, "mkdir", out, path, sizeof(path), reason)) {
-        return reason;
-    }
+    if (!parse_required_path(line, ctx, &pa, &reason)) return reason;
+    if (!require_view_and_base(ctx, pa.path, &reason)) return reason;
 
-    vfs_view_t* view = nullptr;
-    const path_t* base = nullptr;
-    if (!require_view_and_base("mkdir", path, out, view, base, reason)) {
-        return reason;
-    }
-
-    const int rc = vfs_mkdir(view, base, path, 0755);
+    const int rc = vfs_mkdir(ctx.view, ctx.base, pa.path, 0755);
     if (rc != 0)
-        return fs_cmd_err(out, "mkdir", path, rc);
+        return fs_cmd_err(out, "mkdir", pa.path, rc);
     return 0;
 }
 
@@ -606,22 +615,17 @@ int cmd_mkdir(const line_t* line, exec_log_slice& out)
  * 当前会话 cwd 比较 mnt+dentry；相等 → EBUSY 拒绝，否则 vfs_rmdir。§7.2 */
 int cmd_rmdir(const line_t* line, exec_log_slice& out)
 {
-    char path[VFS_PATH_MAX];
+    fs_cmd_ctx ctx{"rmdir", out, nullptr, nullptr};
+    fs_path_arg pa{};
     int reason = 0;
-    if (!parse_required_path(line, "rmdir", out, path, sizeof(path), reason)) {
-        return reason;
-    }
-
-    vfs_view_t* view = nullptr;
-    const path_t* base = nullptr;
-    if (!require_view_and_base("rmdir", path, out, view, base, reason)) {
-        return reason;
-    }
+    if (!parse_required_path(line, ctx, &pa, &reason)) return reason;
+    if (!require_view_and_base(ctx, pa.path, &reason)) return reason;
 
     path_t resolved{nullptr, nullptr};
-    const int wrc = vfs_path_walk(view, {base, path}, VFS_WALK_NOFOLLOW, &resolved);
+    const int wrc = vfs_path_walk(ctx.view, {ctx.base, pa.path},
+                                  VFS_WALK_NOFOLLOW, &resolved);
     if (wrc != 0)
-        return fs_cmd_err(out, "rmdir", path, wrc);
+        return fs_cmd_err(out, "rmdir", pa.path, wrc);
 
     const path_t* cwd = kshell_cwd::borrow();
     const bool is_session_cwd =
@@ -630,14 +634,14 @@ int cmd_rmdir(const line_t* line, exec_log_slice& out)
     path_put(resolved);
 
     if (is_session_cwd) {
-        out.print(klog::level::ERROR, "rmdir: %s: %s\n", path,
+        out.print(klog::level::ERROR, "rmdir: %s: %s\n", pa.path,
                   uproc::errno_name(EBUSY));
         return -EBUSY;
     }
 
-    const int rc = vfs_rmdir(view, base, path);
+    const int rc = vfs_rmdir(ctx.view, ctx.base, pa.path);
     if (rc != 0)
-        return fs_cmd_err(out, "rmdir", path, rc);
+        return fs_cmd_err(out, "rmdir", pa.path, rc);
     return 0;
 }
 
@@ -645,22 +649,17 @@ int cmd_rmdir(const line_t* line, exec_log_slice& out)
  * O_WRONLY|O_CREAT 0644 打开后立即关闭：不截断、不改已有文件 mtime（K5）。§7.2 */
 int cmd_touch(const line_t* line, exec_log_slice& out)
 {
-    char path[VFS_PATH_MAX];
+    fs_cmd_ctx ctx{"touch", out, nullptr, nullptr};
+    fs_path_arg pa{};
     int reason = 0;
-    if (!parse_required_path(line, "touch", out, path, sizeof(path), reason)) {
-        return reason;
-    }
-
-    vfs_view_t* view = nullptr;
-    const path_t* base = nullptr;
-    if (!require_view_and_base("touch", path, out, view, base, reason)) {
-        return reason;
-    }
+    if (!parse_required_path(line, ctx, &pa, &reason)) return reason;
+    if (!require_view_and_base(ctx, pa.path, &reason)) return reason;
 
     file_t* f = nullptr;
-    const int rc = vfs_open(view, {base, path}, {O_WRONLY | O_CREAT, 0644}, &f);
+    const int rc = vfs_open(ctx.view, {ctx.base, pa.path},
+                            {O_WRONLY | O_CREAT, 0644}, &f);
     if (rc != 0)
-        return fs_cmd_err(out, "touch", path, rc);
+        return fs_cmd_err(out, "touch", pa.path, rc);
     vfs_file_put(f);
     return 0;
 }
@@ -669,21 +668,15 @@ int cmd_touch(const line_t* line, exec_log_slice& out)
  * 只删文件/符号链接名字（vfs_unlink）；目录由 VFS 回 EISDIR；无 -r/-f。§7.2 */
 int cmd_rm(const line_t* line, exec_log_slice& out)
 {
-    char path[VFS_PATH_MAX];
+    fs_cmd_ctx ctx{"rm", out, nullptr, nullptr};
+    fs_path_arg pa{};
     int reason = 0;
-    if (!parse_required_path(line, "rm", out, path, sizeof(path), reason)) {
-        return reason;
-    }
+    if (!parse_required_path(line, ctx, &pa, &reason)) return reason;
+    if (!require_view_and_base(ctx, pa.path, &reason)) return reason;
 
-    vfs_view_t* view = nullptr;
-    const path_t* base = nullptr;
-    if (!require_view_and_base("rm", path, out, view, base, reason)) {
-        return reason;
-    }
-
-    const int rc = vfs_unlink(view, base, path);
+    const int rc = vfs_unlink(ctx.view, ctx.base, pa.path);
     if (rc != 0)
-        return fs_cmd_err(out, "rm", path, rc);
+        return fs_cmd_err(out, "rm", pa.path, rc);
     return 0;
 }
 
@@ -692,22 +685,16 @@ int cmd_rm(const line_t* line, exec_log_slice& out)
  * （文本向；嵌入式 NUL/二进制不保证可读但不越界、不 panic）。§7.2 */
 int cmd_cat(const line_t* line, exec_log_slice& out)
 {
-    char path[VFS_PATH_MAX];
+    fs_cmd_ctx ctx{"cat", out, nullptr, nullptr};
+    fs_path_arg pa{};
     int reason = 0;
-    if (!parse_required_path(line, "cat", out, path, sizeof(path), reason)) {
-        return reason;
-    }
-
-    vfs_view_t* view = nullptr;
-    const path_t* base = nullptr;
-    if (!require_view_and_base("cat", path, out, view, base, reason)) {
-        return reason;
-    }
+    if (!parse_required_path(line, ctx, &pa, &reason)) return reason;
+    if (!require_view_and_base(ctx, pa.path, &reason)) return reason;
 
     file_t* f = nullptr;
-    const int orc = vfs_open(view, {base, path}, {O_RDONLY, 0}, &f);
+    const int orc = vfs_open(ctx.view, {ctx.base, pa.path}, {O_RDONLY, 0}, &f);
     if (orc != 0)
-        return fs_cmd_err(out, "cat", path, orc);
+        return fs_cmd_err(out, "cat", pa.path, orc);
 
     /* 4096 B 读窗口 + 1 B NUL 位，堆分配避免压栈。 */
     char* buf = new char[static_cast<size_t>(FS_IO_CHUNK) + 1u];
@@ -722,7 +709,7 @@ int cmd_cat(const line_t* line, exec_log_slice& out)
     for (;;) {
         const int64_t n = vfs_read(f, buf, FS_IO_CHUNK);
         if (n < 0) {
-            fail_ret = fs_cmd_err(out, "cat", path, n);
+            fail_ret = fs_cmd_err(out, "cat", pa.path, n);
             failed = true;
             break;
         }
