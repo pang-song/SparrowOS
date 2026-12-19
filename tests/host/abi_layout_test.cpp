@@ -300,67 +300,90 @@ static void test_constants()
     check_i64(ETIMEDOUT_V,  110, "ETIMEDOUT_V");
 }
 
-// ── rax 编码往返（既有函数，本次改头不得影响）──
-static void test_syscall_encoding()
+// ── 调用号去 class 位后的 rodata 调用类型表（2026-12-19 ABI 重整）──
+static void test_syscall_class_table()
 {
-    std::printf("SPARROW_RAX_WRITE = 0x%llx (class=%llu nr=%llu)\n",
-                (unsigned long long)SPARROW_RAX_WRITE,
-                (unsigned long long)sparrow_syscall_class(SPARROW_RAX_WRITE),
-                (unsigned long long)sparrow_syscall_nr(SPARROW_RAX_WRITE));
+    std::printf("SPARROW_SYSCALL_CLASS_TABLE_SIZE = 0x%x (%u B)\n",
+                (unsigned)SPARROW_SYSCALL_CLASS_TABLE_SIZE,
+                (unsigned)SPARROW_SYSCALL_CLASS_TABLE_SIZE);
+    check_u64(SPARROW_SYSCALL_CLASS_TABLE_SIZE, 0x2000u,
+              "SPARROW_SYSCALL_CLASS_TABLE_SIZE == 8 KiB");
 
+    // 每个已定义调用号绑死的 class（与 dispatcher/SHADOW 表逐项核对）。
     struct {
-        uint64_t cls;
-        uint64_t nr;
+        uint64_t    nr;
+        uint64_t    cls;
         const char* name;
     } const cases[] = {
-        { SPARROW_SC_FAST,   0,         "enc(FAST,0)" },
-        { SPARROW_SC_FAST,   158,       "enc(FAST,158)" },
-        { SPARROW_SC_SHADOW, 1,         "enc(SHADOW,1)" },
-        { SPARROW_SC_BLOCK,  60,        "enc(BLOCK,60)" },
-        { SPARROW_SC_BLOCK,  0x1002,    "enc(BLOCK,0x1002)" },
-        { SPARROW_SC_SHADOW, 0x1020,    "enc(SHADOW,0x1020)" },
-        { SPARROW_SC_RSVD,   SPARROW_SYSCALL_NR_MASK, "enc(RSVD,nr_mask)" },
+        { LINUX_NR_READ,         SPARROW_SC_SHADOW, "class(READ)" },
+        { LINUX_NR_WRITE,        SPARROW_SC_SHADOW, "class(WRITE)" },
+        { LINUX_NR_CLOSE,        SPARROW_SC_SHADOW, "class(CLOSE)" },
+        { LINUX_NR_FSTAT,        SPARROW_SC_SHADOW, "class(FSTAT)" },
+        { LINUX_NR_LSEEK,        SPARROW_SC_SHADOW, "class(LSEEK)" },
+        { LINUX_NR_MMAP,         SPARROW_SC_SHADOW, "class(MMAP)" },
+        { LINUX_NR_MPROTECT,     SPARROW_SC_SHADOW, "class(MPROTECT)" },
+        { LINUX_NR_MUNMAP,       SPARROW_SC_SHADOW, "class(MUNMAP)" },
+        { LINUX_NR_BRK,          SPARROW_SC_SHADOW, "class(BRK)" },
+        { LINUX_NR_IOCTL,        SPARROW_SC_SHADOW, "class(IOCTL)" },
+        { LINUX_NR_PREAD,        SPARROW_SC_SHADOW, "class(PREAD)" },
+        { LINUX_NR_PWRITE,       SPARROW_SC_SHADOW, "class(PWRITE)" },
+        { LINUX_NR_MSYNC,        SPARROW_SC_SHADOW, "class(MSYNC)" },
+        { LINUX_NR_FSYNC,        SPARROW_SC_SHADOW, "class(FSYNC)" },
+        { LINUX_NR_TRUNCATE,     SPARROW_SC_SHADOW, "class(TRUNCATE)" },
+        { LINUX_NR_FTRUNCATE,    SPARROW_SC_SHADOW, "class(FTRUNCATE)" },
+        { LINUX_NR_GETCWD,       SPARROW_SC_SHADOW, "class(GETCWD)" },
+        { LINUX_NR_CHDIR,        SPARROW_SC_SHADOW, "class(CHDIR)" },
+        { LINUX_NR_RENAME,       SPARROW_SC_SHADOW, "class(RENAME)" },
+        { LINUX_NR_MKDIR,        SPARROW_SC_SHADOW, "class(MKDIR)" },
+        { LINUX_NR_MKNOD,        SPARROW_SC_SHADOW, "class(MKNOD)" },
+        { LINUX_NR_RMDIR,        SPARROW_SC_SHADOW, "class(RMDIR)" },
+        { LINUX_NR_LINK,         SPARROW_SC_SHADOW, "class(LINK)" },
+        { LINUX_NR_UNLINK,       SPARROW_SC_SHADOW, "class(UNLINK)" },
+        { LINUX_NR_SYMLINK,      SPARROW_SC_SHADOW, "class(SYMLINK)" },
+        { LINUX_NR_READLINK,     SPARROW_SC_SHADOW, "class(READLINK)" },
+        { LINUX_NR_STATFS,       SPARROW_SC_SHADOW, "class(STATFS)" },
+        { LINUX_NR_GETDENTS64,   SPARROW_SC_SHADOW, "class(GETDENTS64)" },
+        { LINUX_NR_OPENAT,       SPARROW_SC_SHADOW, "class(OPENAT)" },
+        { LINUX_NR_NEWFSTATAT,   SPARROW_SC_SHADOW, "class(NEWFSTATAT)" },
+        { LINUX_NR_FALLOCATE,    SPARROW_SC_SHADOW, "class(FALLOCATE)" },
+        { LINUX_NR_ARCH_PRCTL,   SPARROW_SC_FAST,   "class(ARCH_PRCTL)" },
+        { LINUX_NR_NANOSLEEP,    SPARROW_SC_BLOCK,  "class(NANOSLEEP)" },
+        { LINUX_NR_EXIT,         SPARROW_SC_BLOCK,  "class(EXIT)" },
+        { LINUX_NR_EXIT_GROUP,   SPARROW_SC_BLOCK,  "class(EXIT_GROUP)" },
+        { SPARROW_NR_FUTEX_WAIT, SPARROW_SC_BLOCK,  "class(FUTEX_WAIT)" },
+        { SPARROW_NR_FUTEX_WAKE, SPARROW_SC_SHADOW, "class(FUTEX_WAKE)" },
+        { SPARROW_NR_THREAD_SPAWN, SPARROW_SC_SHADOW, "class(THREAD_SPAWN)" },
     };
-
     for (const auto& c : cases) {
-        const uint64_t rax = sparrow_syscall_enc(c.cls, c.nr);
-        check_u64(sparrow_syscall_class(rax), c.cls, c.name);
-        check_u64(sparrow_syscall_nr(rax), c.nr, c.name);
+        check_u64(c.nr < SPARROW_SYSCALL_CLASS_TABLE_SIZE, 1, c.name);
+        check_u64(sparrow_syscall_class_of(c.nr), c.cls, c.name);
+        check_u64(SPARROW_SYSCALL_CLASS_TABLE[c.nr], c.cls, c.name);
     }
 
-    // 既有编码常量与公式一致
-    check_u64(SPARROW_RAX_WRITE, sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_WRITE),
-              "SPARROW_RAX_WRITE == enc(SHADOW, 1)");
-    check_u64(SPARROW_RAX_EXIT, sparrow_syscall_enc(SPARROW_SC_BLOCK, LINUX_NR_EXIT),
-              "SPARROW_RAX_EXIT == enc(BLOCK, 60)");
-    check_u64(SPARROW_RAX_ARCH_PRCTL,
-              sparrow_syscall_enc(SPARROW_SC_FAST, LINUX_NR_ARCH_PRCTL),
-              "SPARROW_RAX_ARCH_PRCTL == enc(FAST, 158)");
+    // 未使用槽位必须为保护值 3，不能是默认 0（FAST）；高 6 位保留全 0。
+    for (uint64_t nr = 0; nr < SPARROW_SYSCALL_CLASS_TABLE_SIZE; ++nr) {
+        const uint8_t e = SPARROW_SYSCALL_CLASS_TABLE[nr];
+        if ((e & 0xFCu) != 0) {
+            check(false, "class table bits[7:2] must stay zero");
+            break;
+        }
+    }
+    check_u64(SPARROW_SYSCALL_CLASS_TABLE[2], SPARROW_SC_RSVD, "unused nr 2 == RSVD");
+    check_u64(SPARROW_SYSCALL_CLASS_TABLE[0x1000], SPARROW_SC_RSVD, "unused nr 0x1000 == RSVD");
+    check_u64(SPARROW_SYSCALL_CLASS_TABLE[0x1FFF], SPARROW_SC_RSVD, "unused nr 0x1FFF == RSVD");
+    check_u64(SPARROW_SYSCALL_CLASS_TABLE[SPARROW_NR_FUTEX_WAIT], SPARROW_SC_BLOCK,
+              "FUTEX_WAIT slot == BLOCK");
 
-    // 0.2.0.2：16 个 VFS 调用全部 class 1 SHADOW（D-d）；编码错一位即红。
-    check_u64(SPARROW_RAX_PREAD,      sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_PREAD),      "SPARROW_RAX_PREAD == enc(SHADOW, 17)");
-    check_u64(SPARROW_RAX_PWRITE,     sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_PWRITE),     "SPARROW_RAX_PWRITE == enc(SHADOW, 18)");
-    check_u64(SPARROW_RAX_FSYNC,      sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_FSYNC),      "SPARROW_RAX_FSYNC == enc(SHADOW, 74)");
-    check_u64(SPARROW_RAX_TRUNCATE,   sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_TRUNCATE),   "SPARROW_RAX_TRUNCATE == enc(SHADOW, 76)");
-    check_u64(SPARROW_RAX_FTRUNCATE,  sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_FTRUNCATE),  "SPARROW_RAX_FTRUNCATE == enc(SHADOW, 77)");
-    check_u64(SPARROW_RAX_RENAME,     sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_RENAME),     "SPARROW_RAX_RENAME == enc(SHADOW, 82)");
-    check_u64(SPARROW_RAX_MKDIR,      sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_MKDIR),      "SPARROW_RAX_MKDIR == enc(SHADOW, 83)");
-    check_u64(SPARROW_RAX_RMDIR,      sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_RMDIR),      "SPARROW_RAX_RMDIR == enc(SHADOW, 84)");
-    check_u64(SPARROW_RAX_LINK,       sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_LINK),       "SPARROW_RAX_LINK == enc(SHADOW, 86)");
-    check_u64(SPARROW_RAX_UNLINK,     sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_UNLINK),     "SPARROW_RAX_UNLINK == enc(SHADOW, 87)");
-    check_u64(SPARROW_RAX_SYMLINK,    sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_SYMLINK),    "SPARROW_RAX_SYMLINK == enc(SHADOW, 88)");
-    check_u64(SPARROW_RAX_READLINK,   sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_READLINK),   "SPARROW_RAX_READLINK == enc(SHADOW, 89)");
-    check_u64(SPARROW_RAX_STATFS,     sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_STATFS),     "SPARROW_RAX_STATFS == enc(SHADOW, 137)");
-    check_u64(SPARROW_RAX_GETDENTS64, sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_GETDENTS64), "SPARROW_RAX_GETDENTS64 == enc(SHADOW, 217)");
-    check_u64(SPARROW_RAX_FALLOCATE,  sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_FALLOCATE),  "SPARROW_RAX_FALLOCATE == enc(SHADOW, 285)");
-    check_u64(SPARROW_RAX_NEWFSTATAT, sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_NEWFSTATAT), "SPARROW_RAX_NEWFSTATAT == enc(SHADOW, 262)");
-    // 0.2.2.5 S3：mknod/ioctl/msync 全部 class 1 SHADOW（非旧 BLOCK 建议）
-    check_u64(SPARROW_RAX_IOCTL, sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_IOCTL), "SPARROW_RAX_IOCTL == enc(SHADOW, 16)");
-    check_u64(SPARROW_RAX_MSYNC, sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_MSYNC), "SPARROW_RAX_MSYNC == enc(SHADOW, 26)");
-    check_u64(SPARROW_RAX_MKNOD, sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_MKNOD), "SPARROW_RAX_MKNOD == enc(SHADOW, 133)");
-    // class 只占高 2 位：nr 掩码不得吞掉更高位以下的任何位
-    check_u64(SPARROW_SYSCALL_CLASS_SHIFT, 62, "SPARROW_SYSCALL_CLASS_SHIFT");
-    check_u64(SPARROW_SYSCALL_NR_MASK, 0x3FFFFFFFFFFFFFFFull, "SPARROW_SYSCALL_NR_MASK");
+    // 越界 nr 安全 fail-closed 为 RSVD（32/64 位任意值都不得越界读表）。
+    check_u64(sparrow_syscall_class_table_entry(SPARROW_SYSCALL_CLASS_TABLE_SIZE),
+              SPARROW_SC_RSVD, "entry(0x2000) == RSVD");
+    check_u64(sparrow_syscall_class_of(SPARROW_SYSCALL_CLASS_TABLE_SIZE),
+              SPARROW_SC_RSVD, "class_of(0x2000) == RSVD");
+    check_u64(sparrow_syscall_class_of(0xFFFFFFFFFFFFFFFFull),
+              SPARROW_SC_RSVD, "class_of(UINT64_MAX) == RSVD");
+    // 旧编码（class 左移 62）现在是一个巨大的 nr → 越界 → ENOSYS。
+    check_u64(sparrow_syscall_class_of(0x4000000000000001ull),
+              SPARROW_SC_RSVD, "old enc(SHADOW,1) fails closed to RSVD");
 }
 
 int main()
@@ -370,7 +393,7 @@ int main()
     test_dirent_layout();
     test_thread_ctx_layout();
     test_constants();
-    test_syscall_encoding();
+    test_syscall_class_table();
 
     if (g_fail == 0) {
         std::printf("abi_layout_test: pass=%d fail=0\n", g_pass);

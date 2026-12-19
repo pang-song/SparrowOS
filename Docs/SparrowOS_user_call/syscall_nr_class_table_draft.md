@@ -109,7 +109,13 @@
 ```c
 /* 表在 abi/usercall_abi.h 内以 inline constexpr 共享定义（kernel / user 两端同源） */
 inline constexpr uint32_t SPARROW_SYSCALL_CLASS_TABLE_SIZE = 0x2000;  /* 8 KiB */
-inline constexpr uint8_t  SPARROW_SYSCALL_CLASS_TABLE[SPARROW_SYSCALL_CLASS_TABLE_SIZE];
+/* 实际落地用平凡结构包一层（GCC 不允许 constexpr lambda 直接返回局部数组，
+ * 与 0918e3b2 同坑）；内存布局仍是 rodata 中 0x2000 字节数组，下标写法不变： */
+struct sparrow_syscall_class_table_t {
+    uint8_t entry[SPARROW_SYSCALL_CLASS_TABLE_SIZE];
+    constexpr uint8_t operator[](uint64_t nr) const { return entry[nr]; }
+};
+inline constexpr sparrow_syscall_class_table_t SPARROW_SYSCALL_CLASS_TABLE = /* ... */;
 
 /* 每个表项 1 字节：
  *   bits[1:0] = class (SPARROW_SC_*)

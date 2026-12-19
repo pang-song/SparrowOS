@@ -3,8 +3,8 @@
  *
  * 与 userland/0.0/runtime/runtime.cpp 的 syscall6 同口径：int $227，
  * 参数走 SysV 六寄存器 rdi/rsi/rdx/rcx/r8/r9，rax 进 rax 出。
- * 只暴露 (ctx, flags) 两个实参；调用号 / class 编码来自
- * abi/usercall_abi.h 的 SPARROW_RAX_THREAD_SPAWN（class 1 SHADOW，nr 0x1020）。
+ * 只暴露 (ctx, flags) 两个实参；rax = abi/usercall_abi.h 的
+ * SPARROW_NR_THREAD_SPAWN（纯 nr 0x1020；类型表绑定为 class SHADOW）。
  *
  * 为什么不在 userland/0.0 里加：0.0 的 runtime 是冻结世代，本调用属于 0.1
  * 的能力代（Docs/SparrowOS_user_call/spawn_thread_process_draft.md §2/§8.3）。
@@ -20,7 +20,7 @@ using u64 = unsigned long;
 extern "C" long user_thread_spawn(const struct sparrow_thread_ctx* ctx,
                                    unsigned long flags)
 {
-    register u64 r_rax asm("rax") = (u64)SPARROW_RAX_THREAD_SPAWN;
+    register u64 r_rax asm("rax") = (u64)SPARROW_NR_THREAD_SPAWN;
     register u64 r_rdi asm("rdi") = (u64)ctx;
     register u64 r_rsi asm("rsi") = (u64)flags;
     register u64 r_rdx asm("rdx") = 0;

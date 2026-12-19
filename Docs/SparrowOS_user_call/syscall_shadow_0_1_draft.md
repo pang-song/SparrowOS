@@ -35,7 +35,7 @@
 
 ## 2. 五步配方（与 #PF 同构）
 
-入口 `user_abi_cpp_enter` 解析 class / nr 后，对 `write` 走：
+入口 `user_abi_cpp_enter` 按 `frame->rax` 的完整 nr 查 rodata 调用类型表得到 class 后，对 `write` 走：
 
 1. **临界区内保存 uctx**（此时 `int 227` 刚进来，IF=0）：
    ```cpp

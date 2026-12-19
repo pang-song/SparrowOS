@@ -9,7 +9,7 @@
 
 - 程序：`userland/0.1/apps/uthreads_avx512/main.cpp` → `userland/0.1/build/uthreads_avx512`
 - shim：`userland/0.1/runtime/thread_spawn.cpp` + `userland/0.1/include/user_thread.h`
-  （`int $227`，rax=`SPARROW_RAX_THREAD_SPAWN`，rdi=&ctx，rsi=0）
+  （`int $227`，rax=`SPARROW_NR_THREAD_SPAWN`（纯 nr 0x1020），rdi=&ctx，rsi=0）
 - 打包：`configs/initramfs_config.json` 的 `/tests/uthreads_avx512` 与
   `/scripts/uthreads_avx512.txt`
 - 脚本：`scripts/kshell/uthreads_avx512.txt`（SCRIPT 前端；`fpu` → `uexec` → `fpu`）

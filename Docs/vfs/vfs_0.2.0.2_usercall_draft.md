@@ -296,10 +296,9 @@ inline constexpr uint64_t LINUX_NR_NEWFSTATAT = 262;
 
 配套：
 
-- 每个 nr 一份 `SPARROW_RAX_*` 编码常量（`sparrow_syscall_enc(SPARROW_SC_SHADOW, nr)`），
-  与既有 8 个同形；
-- `tests/host/abi_layout_test.cpp` 补 16 条 `check_u64(SPARROW_RAX_*, enc(SHADOW, nr))`，
-  编码错一位就红；
+- （2026-12-19 更新）`SPARROW_RAX_*` 已整体删除，`rax` 直接传纯 `LINUX_NR_*`，
+  调用类型由 `usercall_abi.h` 内 rodata 表绑定；
+- `tests/host/abi_layout_test.cpp` 补 16 条表项绑定断言（`sparrow_syscall_class_of(nr) == SHADOW`）；
 - `userland/0.0/include/user_runtime.h` 追加 16 个 `UABI_SYS_*` 别名 + 16 个
   `extern "C"` shim 声明；实现落 `userland/0.0/runtime/runtime.cpp`（一律 `syscall6`）。
 
@@ -346,7 +345,7 @@ VFS 用户态测试）、D-i（排在 0.2.1 之前）、D-j（每进程 fd 数�
 
 ### J1 契约冻结 + ABI 追加（不接线）
 
-- **内容**：本文档冻结；`usercall_abi.h` 16 个 nr + 16 个 RAX 编码常量；
+- **内容**：本文档冻结；`usercall_abi.h` 16 个 nr（2026-12-19 起不再有 RAX 编码常量，统一纯 nr + 表绑定）；
   `abi_layout_test` 16 条断言；`uabi_versioning_draft.md` §5.2 追加 0.2.0.2 行
   （按 D-d 修正 §5.2 的 class 归属：元数据类由 BLOCK 改 SHADOW，理由写进该行）；`user_runtime.h` 声明。
 - **文件范围**：`src/include/abi/usercall_abi.h`、`tests/host/abi_layout_test.cpp`、

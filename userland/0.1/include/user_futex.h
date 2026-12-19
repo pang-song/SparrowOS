@@ -6,9 +6,10 @@
  * 与 user_thread.h 同一世代纪律：0.0 的 runtime/ABI 层冻结，futex 只属于
  * 0.1（Docs/SparrowOS_user_call/futex_0_1_draft.md §1）。
  *
- * 调用号 / class 编码不在本文件手抄，来自内核契约头 abi/usercall_abi.h：
- *   futex_wait = class 2 BLOCK，nr 0x1002（SPARROW_RAX_FUTEX_WAIT）
- *   futex_wake = class 1 SHADOW，nr 0x1003（SPARROW_RAX_FUTEX_WAKE）
+ * 调用号不在本文件手抄，来自内核契约头 abi/usercall_abi.h（rax 只传纯 nr，
+ * 调用类型由 rodata 调用类型表按 nr 绑定）：
+ *   futex_wait = nr 0x1002（SPARROW_NR_FUTEX_WAIT → class BLOCK）
+ *   futex_wake = nr 0x1003（SPARROW_NR_FUTEX_WAKE → class SHADOW）
  *
  * 字宽契约：SparrowOS 原生 64 位 futex 字，uaddr 必须 8 字节对齐；expected
  * 按 u64 全宽比较。wake_off_us 是相对微秒偏移，0 = 无限阻塞。

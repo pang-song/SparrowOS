@@ -17,49 +17,49 @@
 #include "abi/usercall_abi.h"
 
 /* 用户侧命名别名（保持既有测试程序可读；值全部来自 usercall_abi.h）。 */
-inline constexpr uint64_t UABI_SYS_MMAP     = SPARROW_RAX_MMAP;
-inline constexpr uint64_t UABI_SYS_MPROTECT = SPARROW_RAX_MPROTECT;
-inline constexpr uint64_t UABI_SYS_MUNMAP   = SPARROW_RAX_MUNMAP;
-inline constexpr uint64_t UABI_SYS_BRK      = SPARROW_RAX_BRK;
-inline constexpr uint64_t UABI_SYS_NANOSLEEP = SPARROW_RAX_NANOSLEEP;
-inline constexpr uint64_t UABI_SYS_WRITE  = SPARROW_RAX_WRITE;
-inline constexpr uint64_t UABI_SYS_EXIT   = SPARROW_RAX_EXIT;
-inline constexpr uint64_t UABI_SYS_EXIT_GROUP = SPARROW_RAX_EXIT_GROUP;
+inline constexpr uint64_t UABI_SYS_MMAP     = LINUX_NR_MMAP;
+inline constexpr uint64_t UABI_SYS_MPROTECT = LINUX_NR_MPROTECT;
+inline constexpr uint64_t UABI_SYS_MUNMAP   = LINUX_NR_MUNMAP;
+inline constexpr uint64_t UABI_SYS_BRK      = LINUX_NR_BRK;
+inline constexpr uint64_t UABI_SYS_NANOSLEEP = LINUX_NR_NANOSLEEP;
+inline constexpr uint64_t UABI_SYS_WRITE  = LINUX_NR_WRITE;
+inline constexpr uint64_t UABI_SYS_EXIT   = LINUX_NR_EXIT;
+inline constexpr uint64_t UABI_SYS_EXIT_GROUP = LINUX_NR_EXIT_GROUP;
 
 /* 0.2.0.1 VFS 六个最小调用（全部 class 1 SHADOW；契约见
  * Docs/vfs/vfs_0.2.0.1_vfs_usercall.md §3）。 */
-inline constexpr uint64_t UABI_SYS_READ   = SPARROW_RAX_READ;
-inline constexpr uint64_t UABI_SYS_CLOSE  = SPARROW_RAX_CLOSE;
-inline constexpr uint64_t UABI_SYS_FSTAT  = SPARROW_RAX_FSTAT;
-inline constexpr uint64_t UABI_SYS_LSEEK  = SPARROW_RAX_LSEEK;
-inline constexpr uint64_t UABI_SYS_OPENAT = SPARROW_RAX_OPENAT;
-inline constexpr uint64_t UABI_SYS_CHDIR  = SPARROW_RAX_CHDIR;
-inline constexpr uint64_t UABI_SYS_GETCWD = SPARROW_RAX_GETCWD;
-inline constexpr uint64_t UABI_SYS_IOCTL  = SPARROW_RAX_IOCTL;
+inline constexpr uint64_t UABI_SYS_READ   = LINUX_NR_READ;
+inline constexpr uint64_t UABI_SYS_CLOSE  = LINUX_NR_CLOSE;
+inline constexpr uint64_t UABI_SYS_FSTAT  = LINUX_NR_FSTAT;
+inline constexpr uint64_t UABI_SYS_LSEEK  = LINUX_NR_LSEEK;
+inline constexpr uint64_t UABI_SYS_OPENAT = LINUX_NR_OPENAT;
+inline constexpr uint64_t UABI_SYS_CHDIR  = LINUX_NR_CHDIR;
+inline constexpr uint64_t UABI_SYS_GETCWD = LINUX_NR_GETCWD;
+inline constexpr uint64_t UABI_SYS_IOCTL  = LINUX_NR_IOCTL;
 
 /* 0.2.2.5 兼容增补（S3）：mknod(133) / msync(26) 均为 class 1 SHADOW。 */
-inline constexpr uint64_t UABI_SYS_MKNOD  = SPARROW_RAX_MKNOD;
-inline constexpr uint64_t UABI_SYS_MSYNC  = SPARROW_RAX_MSYNC;
+inline constexpr uint64_t UABI_SYS_MKNOD  = LINUX_NR_MKNOD;
+inline constexpr uint64_t UABI_SYS_MSYNC  = LINUX_NR_MSYNC;
 
 /* 0.2.0.2 VFS 16 个调用（全部 class 1 SHADOW；契约见
  * Docs/vfs/vfs_0.2.0.2_usercall_draft.md §3/§4）。
  * 本版一律 allow-all（D-a）：mode/uid/gid 不参与权限判定。 */
-inline constexpr uint64_t UABI_SYS_PREAD      = SPARROW_RAX_PREAD;
-inline constexpr uint64_t UABI_SYS_PWRITE     = SPARROW_RAX_PWRITE;
-inline constexpr uint64_t UABI_SYS_FSYNC      = SPARROW_RAX_FSYNC;
-inline constexpr uint64_t UABI_SYS_TRUNCATE   = SPARROW_RAX_TRUNCATE;
-inline constexpr uint64_t UABI_SYS_FTRUNCATE  = SPARROW_RAX_FTRUNCATE;
-inline constexpr uint64_t UABI_SYS_RENAME     = SPARROW_RAX_RENAME;
-inline constexpr uint64_t UABI_SYS_MKDIR      = SPARROW_RAX_MKDIR;
-inline constexpr uint64_t UABI_SYS_RMDIR      = SPARROW_RAX_RMDIR;
-inline constexpr uint64_t UABI_SYS_LINK       = SPARROW_RAX_LINK;
-inline constexpr uint64_t UABI_SYS_UNLINK     = SPARROW_RAX_UNLINK;
-inline constexpr uint64_t UABI_SYS_SYMLINK    = SPARROW_RAX_SYMLINK;
-inline constexpr uint64_t UABI_SYS_READLINK   = SPARROW_RAX_READLINK;
-inline constexpr uint64_t UABI_SYS_STATFS     = SPARROW_RAX_STATFS;
-inline constexpr uint64_t UABI_SYS_GETDENTS64 = SPARROW_RAX_GETDENTS64;
-inline constexpr uint64_t UABI_SYS_FALLOCATE  = SPARROW_RAX_FALLOCATE;
-inline constexpr uint64_t UABI_SYS_NEWFSTATAT = SPARROW_RAX_NEWFSTATAT;
+inline constexpr uint64_t UABI_SYS_PREAD      = LINUX_NR_PREAD;
+inline constexpr uint64_t UABI_SYS_PWRITE     = LINUX_NR_PWRITE;
+inline constexpr uint64_t UABI_SYS_FSYNC      = LINUX_NR_FSYNC;
+inline constexpr uint64_t UABI_SYS_TRUNCATE   = LINUX_NR_TRUNCATE;
+inline constexpr uint64_t UABI_SYS_FTRUNCATE  = LINUX_NR_FTRUNCATE;
+inline constexpr uint64_t UABI_SYS_RENAME     = LINUX_NR_RENAME;
+inline constexpr uint64_t UABI_SYS_MKDIR      = LINUX_NR_MKDIR;
+inline constexpr uint64_t UABI_SYS_RMDIR      = LINUX_NR_RMDIR;
+inline constexpr uint64_t UABI_SYS_LINK       = LINUX_NR_LINK;
+inline constexpr uint64_t UABI_SYS_UNLINK     = LINUX_NR_UNLINK;
+inline constexpr uint64_t UABI_SYS_SYMLINK    = LINUX_NR_SYMLINK;
+inline constexpr uint64_t UABI_SYS_READLINK   = LINUX_NR_READLINK;
+inline constexpr uint64_t UABI_SYS_STATFS     = LINUX_NR_STATFS;
+inline constexpr uint64_t UABI_SYS_GETDENTS64 = LINUX_NR_GETDENTS64;
+inline constexpr uint64_t UABI_SYS_FALLOCATE  = LINUX_NR_FALLOCATE;
+inline constexpr uint64_t UABI_SYS_NEWFSTATAT = LINUX_NR_NEWFSTATAT;
 
 inline constexpr uint64_t UABI_PROT_NONE  = USER_PROT_NONE;
 inline constexpr uint64_t UABI_PROT_READ  = USER_PROT_READ;

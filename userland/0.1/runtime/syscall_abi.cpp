@@ -8,7 +8,7 @@
  *
  * 契约不变：int $227，参数 SysV 六寄存器 rdi/rsi/rdx/rcx/r8/r9，rax 进 rax 出；
  * 成功非负、失败 -errno（调用方按有符号 long/int 判定）。
- * 调用号 / class / ABI 常量来自 abi/usercall_abi.h。
+ * 调用号 / ABI 常量来自 abi/usercall_abi.h（rax 只传纯 nr，不编码 class）。
  */
 
 #include "user_runtime.h"
@@ -30,9 +30,9 @@ extern "C" __attribute__((used)) char uabi_rw_anchor = 0;
 /* ------------------------------------------------------------------ */
 namespace {
 
-/* 六个参数全用：rax 编码里 class 在 [63:62]、nr 在 [61:0]。
- * 用显式寄存器变量，防止编译器把 rcx/r8/r9 挪走（它们同时是
- * 参数寄存器和潜在的临时寄存器）。 */
+/* 六个参数全用：rax[63:0] 就是完整调用号 nr（调用类型由内核 rodata 表按 nr
+ * 绑定，用户侧不再编码 class）。用显式寄存器变量，防止编译器把 rcx/r8/r9
+ * 挪走（它们同时是参数寄存器和潜在的临时寄存器）。 */
 long syscall6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5)
 {
     register u64 r_rax asm("rax") = nr;

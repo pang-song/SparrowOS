@@ -221,7 +221,7 @@ PC_PASS
 - `src/include/abi/usercall_abi.h`：
   - `SPARROW_NR_FUTEX_WAIT = 0x1002`（class 2）；
   - `SPARROW_NR_FUTEX_WAKE = 0x1003`（class 1）；
-  - `SPARROW_RAX_FUTEX_WAIT/WAKE`；
+  - `SPARROW_NR_FUTEX_WAIT/WAKE`（纯 nr；类型由 rodata 表绑定 BLOCK/SHADOW）；
   - `ETIMEDOUT_V = 110`。
 - `userland/0.1/include/user_futex.h`：
   ```c

@@ -28,31 +28,15 @@
  * 六个 nr 见本文件末尾「0.2.0.1 VFS syscall 号」段）。
  *
  * rax 编码（int 227 入口）：
- *     bits[63:62] = class
- *     bits[61:0]  = nr
+ *     rax[63:0] = 完整调用号 nr（不携带 class 位）
+ * 调用类型由本文件末尾的 rodata 调用类型表按 nr 索引绑定（每个 nr 唯一 class）；
+ * 表项 uint8_t：bits[1:0]=class、bits[7:2] 保留全 0，未使用槽位填 3（RSVD）。
  * 参数：SysV 六寄存器 rdi/rsi/rdx/rcx/r8/r9；返回：rax（非负 / -errno）。
  * ════════════════════════════════════════════════════════════════════════ */
 
 #include <stdint.h>
 
-/* ── rax 编码 ── */
-inline constexpr uint32_t SPARROW_SYSCALL_CLASS_SHIFT = 62;
-inline constexpr uint64_t SPARROW_SYSCALL_NR_MASK     = (1ull << 62) - 1;
-
-inline constexpr uint64_t sparrow_syscall_class(uint64_t rax)
-{
-    return rax >> SPARROW_SYSCALL_CLASS_SHIFT;
-}
-inline constexpr uint64_t sparrow_syscall_nr(uint64_t rax)
-{
-    return rax & SPARROW_SYSCALL_NR_MASK;
-}
-inline constexpr uint64_t sparrow_syscall_enc(uint64_t cls, uint64_t nr)
-{
-    return (cls << SPARROW_SYSCALL_CLASS_SHIFT) | (nr & SPARROW_SYSCALL_NR_MASK);
-}
-
-/* ── class 取值（direct_syscall_abi_draft.md §1.1）── */
+/* ── class 取值（direct_syscall_abi_draft.md §1.1；表项 bits[1:0]）── */
 inline constexpr uint64_t SPARROW_SC_FAST   = 0;   // 特权上下文有界快路径
 inline constexpr uint64_t SPARROW_SC_SHADOW = 1;   // 特权影子上下文（v0.0.0 暂不切）
 inline constexpr uint64_t SPARROW_SC_BLOCK  = 2;   // 直接调度器操作（exit / yield / sleep）
@@ -86,8 +70,6 @@ inline constexpr uint64_t LINUX_NR_EXIT_GROUP = 231; // class 2 BLOCK
  * 返回：新线程 tid（>0）/ -errno。
  * FPU 不在结构里：新线程首次触碰 FPU 由内核交付「架构复位态」（§4）。 */
 inline constexpr uint64_t SPARROW_NR_THREAD_SPAWN = 0x1020; // class 1 SHADOW
-inline constexpr uint64_t SPARROW_RAX_THREAD_SPAWN =
-    sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_THREAD_SPAWN);
 
 inline constexpr uint32_t SPARROW_SPAWN_DETACHED = 0x1u;
 /* 0x2 = 入队后立刻启动：内核把新线程挂上目标核 ready_queue 之后，对那颗核补一发
@@ -109,10 +91,6 @@ inline constexpr uint32_t SPARROW_SPAWN_IMMEDIATE = 0x2u;
  */
 inline constexpr uint64_t SPARROW_NR_FUTEX_WAIT = 0x1002;  // class 2 BLOCK
 inline constexpr uint64_t SPARROW_NR_FUTEX_WAKE = 0x1003;  // class 1 SHADOW
-inline constexpr uint64_t SPARROW_RAX_FUTEX_WAIT =
-    sparrow_syscall_enc(SPARROW_SC_BLOCK, SPARROW_NR_FUTEX_WAIT);
-inline constexpr uint64_t SPARROW_RAX_FUTEX_WAKE =
-    sparrow_syscall_enc(SPARROW_SC_SHADOW, SPARROW_NR_FUTEX_WAKE);
 
 /* 线程创建上下文。字段只追加不改；reserved 必须为 0。
  * rflags 不在 ABI：入口恒为 0x202。
@@ -234,24 +212,6 @@ inline constexpr uint64_t SPARROW_PAGE_SIZE = 4096ULL;
 inline constexpr uint64_t SPARROW_PAGE_MASK = SPARROW_PAGE_SIZE - 1;
 
 /* ── 编码后的入口 rax（用户 shim 直接用）── */
-inline constexpr uint64_t SPARROW_RAX_WRITE =
-    sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_WRITE);
-inline constexpr uint64_t SPARROW_RAX_MMAP =
-    sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_MMAP);
-inline constexpr uint64_t SPARROW_RAX_MPROTECT =
-    sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_MPROTECT);
-inline constexpr uint64_t SPARROW_RAX_MUNMAP =
-    sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_MUNMAP);
-inline constexpr uint64_t SPARROW_RAX_BRK =
-    sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_BRK);
-inline constexpr uint64_t SPARROW_RAX_NANOSLEEP =
-    sparrow_syscall_enc(SPARROW_SC_BLOCK, LINUX_NR_NANOSLEEP);
-inline constexpr uint64_t SPARROW_RAX_EXIT =
-    sparrow_syscall_enc(SPARROW_SC_BLOCK, LINUX_NR_EXIT);
-inline constexpr uint64_t SPARROW_RAX_EXIT_GROUP =
-    sparrow_syscall_enc(SPARROW_SC_BLOCK, LINUX_NR_EXIT_GROUP);
-inline constexpr uint64_t SPARROW_RAX_ARCH_PRCTL =
-    sparrow_syscall_enc(SPARROW_SC_FAST, LINUX_NR_ARCH_PRCTL);
 
 /* ════════════════════════════════════════════════════════════════════════
  * VFS UABI（0.2.0 冻结）：三个结构体 + 常量表
@@ -486,18 +446,6 @@ inline constexpr uint64_t LINUX_NR_OPENAT = 257;  // class 1 SHADOW
  * 白名单命令只由具体后端 f_op->ioctl 判定；未知/无回调 -> -ENOTTY。 */
 inline constexpr uint64_t LINUX_NR_IOCTL  = 16;   // class 1 SHADOW
 
-inline constexpr uint64_t SPARROW_RAX_READ =
-    sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_READ);
-inline constexpr uint64_t SPARROW_RAX_CLOSE =
-    sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_CLOSE);
-inline constexpr uint64_t SPARROW_RAX_FSTAT =
-    sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_FSTAT);
-inline constexpr uint64_t SPARROW_RAX_LSEEK =
-    sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_LSEEK);
-inline constexpr uint64_t SPARROW_RAX_OPENAT =
-    sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_OPENAT);
-inline constexpr uint64_t SPARROW_RAX_IOCTL =
-    sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_IOCTL);
 
 /* ── 0.2.0.x D-1：进程 cwd（class 1 SHADOW；只追加、不复用）──
  * chdir(path)  ：rdi=用户路径 VA（绝对或相对 cwd）。
@@ -505,10 +453,6 @@ inline constexpr uint64_t SPARROW_RAX_IOCTL =
 inline constexpr uint64_t LINUX_NR_CHDIR  = 80;   // class 1 SHADOW
 inline constexpr uint64_t LINUX_NR_GETCWD = 79;   // class 1 SHADOW
 
-inline constexpr uint64_t SPARROW_RAX_CHDIR =
-    sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_CHDIR);
-inline constexpr uint64_t SPARROW_RAX_GETCWD =
-    sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_GETCWD);
 
 /* ════════════════════════════════════════════════════════════════════════
  * 0.2.0.2 VFS syscall 号（16 个；**全部 class 1 SHADOW**）
@@ -573,39 +517,95 @@ inline constexpr uint64_t LINUX_NR_FALLOCATE  = 285;  // class 1 SHADOW
  * rsi=用户路径 VA, rdx=用户 sparrow_stat*, rcx=flags（白名单见 D-f）。 */
 inline constexpr uint64_t LINUX_NR_NEWFSTATAT = 262;  // class 1 SHADOW
 
-inline constexpr uint64_t SPARROW_RAX_PREAD =
-    sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_PREAD);
-inline constexpr uint64_t SPARROW_RAX_PWRITE =
-    sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_PWRITE);
-inline constexpr uint64_t SPARROW_RAX_FSYNC =
-    sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_FSYNC);
-inline constexpr uint64_t SPARROW_RAX_MSYNC =
-    sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_MSYNC);
-inline constexpr uint64_t SPARROW_RAX_TRUNCATE =
-    sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_TRUNCATE);
-inline constexpr uint64_t SPARROW_RAX_FTRUNCATE =
-    sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_FTRUNCATE);
-inline constexpr uint64_t SPARROW_RAX_RENAME =
-    sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_RENAME);
-inline constexpr uint64_t SPARROW_RAX_MKDIR =
-    sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_MKDIR);
-inline constexpr uint64_t SPARROW_RAX_MKNOD =
-    sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_MKNOD);
-inline constexpr uint64_t SPARROW_RAX_RMDIR =
-    sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_RMDIR);
-inline constexpr uint64_t SPARROW_RAX_LINK =
-    sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_LINK);
-inline constexpr uint64_t SPARROW_RAX_UNLINK =
-    sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_UNLINK);
-inline constexpr uint64_t SPARROW_RAX_SYMLINK =
-    sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_SYMLINK);
-inline constexpr uint64_t SPARROW_RAX_READLINK =
-    sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_READLINK);
-inline constexpr uint64_t SPARROW_RAX_STATFS =
-    sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_STATFS);
-inline constexpr uint64_t SPARROW_RAX_GETDENTS64 =
-    sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_GETDENTS64);
-inline constexpr uint64_t SPARROW_RAX_FALLOCATE =
-    sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_FALLOCATE);
-inline constexpr uint64_t SPARROW_RAX_NEWFSTATAT =
-    sparrow_syscall_enc(SPARROW_SC_SHADOW, LINUX_NR_NEWFSTATAT);
+/* ════════════════════════════════════════════════════════════════════════
+ * rodata 调用类型表（2026-12-19 ABI 重整）
+ *
+ * 契约：Docs/SparrowOS_user_call/syscall_nr_class_table_draft.md
+ *   · 索引 = 调用号 nr（不做偏移/压缩）；表长固定 8 KiB（0x2000 项，0..0x1FFF）；
+ *     越界 nr 一律 -ENOSYS（查询 helper 返回 RSVD，调用方不得越界读表）。
+ *   · 表项 uint8_t：bits[1:0] = class（SPARROW_SC_*）；bits[7:2] 保留，当前恒 0。
+ *   · 未使用槽位填 SPARROW_SC_RSVD(3) 作保护性哨兵（不能落成默认 0 FAST）。
+ *   · inline constexpr 共享：内核只读引用（落 .rodata），用户侧只做编译期断言。
+ * ════════════════════════════════════════════════════════════════════════ */
+inline constexpr uint32_t SPARROW_SYSCALL_CLASS_TABLE_SIZE = 0x2000;  /* 8 KiB */
+
+/* GCC 的 C++ 前端不允许 constexpr lambda 直接返回局部数组（0918e3b2 同款坑），
+ * 用只含数组的平凡结构包一层：内存布局仍是 rodata 里 0x2000 字节数组，
+ * 下标写法 SPARROW_SYSCALL_CLASS_TABLE[nr] 不变。 */
+struct sparrow_syscall_class_table_t {
+    uint8_t entry[SPARROW_SYSCALL_CLASS_TABLE_SIZE];
+    constexpr uint8_t operator[](uint64_t nr) const { return entry[nr]; }
+};
+
+inline constexpr sparrow_syscall_class_table_t SPARROW_SYSCALL_CLASS_TABLE = [] {
+    sparrow_syscall_class_table_t t{};
+    for (uint32_t i = 0; i < SPARROW_SYSCALL_CLASS_TABLE_SIZE; ++i)
+        t.entry[i] = static_cast<uint8_t>(SPARROW_SC_RSVD);   /* 未使用槽位保护性哨兵 */
+
+    /* Linux x86_64 兼容区 [0, 0x1000] */
+    t.entry[LINUX_NR_READ]         = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_WRITE]        = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_CLOSE]        = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_FSTAT]        = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_LSEEK]        = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_MMAP]         = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_MPROTECT]     = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_MUNMAP]       = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_BRK]          = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_IOCTL]        = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_PREAD]        = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_PWRITE]       = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_MSYNC]        = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_FSYNC]        = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_TRUNCATE]     = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_FTRUNCATE]    = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_GETCWD]       = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_CHDIR]        = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_RENAME]       = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_MKDIR]        = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_MKNOD]        = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_RMDIR]        = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_LINK]         = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_UNLINK]       = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_SYMLINK]      = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_READLINK]     = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_STATFS]       = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_GETDENTS64]   = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_OPENAT]       = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_NEWFSTATAT]   = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_FALLOCATE]    = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[LINUX_NR_ARCH_PRCTL]   = static_cast<uint8_t>(SPARROW_SC_FAST);
+    t.entry[LINUX_NR_NANOSLEEP]    = static_cast<uint8_t>(SPARROW_SC_BLOCK);
+    t.entry[LINUX_NR_EXIT]         = static_cast<uint8_t>(SPARROW_SC_BLOCK);
+    t.entry[LINUX_NR_EXIT_GROUP]   = static_cast<uint8_t>(SPARROW_SC_BLOCK);
+
+    /* SparrowOS 私有区 (0x1000, 0x1FFF] */
+    t.entry[SPARROW_NR_FUTEX_WAIT]  = static_cast<uint8_t>(SPARROW_SC_BLOCK);
+    t.entry[SPARROW_NR_FUTEX_WAKE]  = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    t.entry[SPARROW_NR_THREAD_SPAWN] = static_cast<uint8_t>(SPARROW_SC_SHADOW);
+    return t;
+}();
+
+/* 读侧：越界 nr 安全 fail-closed 为 RSVD，不做越界读表。 */
+inline constexpr uint8_t sparrow_syscall_class_table_entry(uint64_t nr)
+{
+    return nr < SPARROW_SYSCALL_CLASS_TABLE_SIZE
+        ? SPARROW_SYSCALL_CLASS_TABLE[nr]
+        : static_cast<uint8_t>(SPARROW_SC_RSVD);
+}
+
+inline constexpr uint64_t sparrow_syscall_class_of(uint64_t nr)
+{
+    return static_cast<uint64_t>(sparrow_syscall_class_table_entry(nr) & 0x3u);
+}
+
+/* 保留位 [7:2] 当前必须全 0（编译期强制）。 */
+constexpr bool sparrow_syscall_class_table_reserved_zero()
+{
+    for (uint32_t i = 0; i < SPARROW_SYSCALL_CLASS_TABLE_SIZE; ++i) {
+        if ((SPARROW_SYSCALL_CLASS_TABLE[i] & 0xFCu) != 0) return false;
+    }
+    return true;
+}
+static_assert(sparrow_syscall_class_table_reserved_zero(),
+              "syscall class table bits[7:2] must stay zero");

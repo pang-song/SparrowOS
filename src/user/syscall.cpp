@@ -2997,7 +2997,7 @@ inline bool shadow_nr_handled(uint64_t nr) { return shadow_find(nr) != nullptr; 
     }
 
     x64_standard_context_v2* uf = &t->uctx->xtd_ctx;
-    const uint64_t nr = sparrow_syscall_nr(uf->rax);
+    const uint64_t nr = uf->rax;
     obs_note_syscall(t, nr);
 
     int64_t ret;
@@ -3054,9 +3054,8 @@ extern "C" bool user_syscall_shadow_try(x64_standard_context_v2* frame)
 {
     if (frame == nullptr) return false;
 
-    const uint64_t entry_rax = frame->rax;
-    if (sparrow_syscall_class(entry_rax) != SPARROW_SC_SHADOW) return false;
-    const uint64_t nr = sparrow_syscall_nr(entry_rax);
+    const uint64_t nr = frame->rax;
+    if (sparrow_syscall_class_of(nr) != SPARROW_SC_SHADOW) return false;
     /* 门：只放 SHADOW_TABLE 里的 nr 进来（与 shadow_main 的分派同源，§8 R1）。
      * 其余 class 1（brk / thread_spawn）仍走旧直通。 */
     if (!shadow_nr_handled(nr)) return false;
@@ -3200,17 +3199,26 @@ int64_t do_arch_prctl(task* t, x64_standard_context_v2* frame)
 /* ════════════════════════════════════════════════════════════════════════
  * dispatcher 入口
  *
- * 1. 先保存 *frame 到 t->uctx->xtd_ctx 并置 choose=u_ctx（resched / exit 的
+ * 1. rax[63:0] 整体为调用号 nr；按 rodata 调用类型表查 class（每个 nr 绑死一个
+ *    class）。越界 / 表项 class==RSVD 一律 -ENOSYS（旧 class 位编码不再解析，
+ *    也不再有「调用方传错 class -> -EINVAL」）。
+ * 2. 先保存 *frame 到 t->uctx->xtd_ctx 并置 choose=u_ctx（resched / exit 的
  *    基础；本版不切 priv_stack）。
- * 2. 解析 rax[63:62]=class, rax[61:0]=nr。
- * 3. 已知 nr 的 class 不匹配 → -EINVAL；未知 nr → -ENOSYS（限流日志）。
- * 4. 结果写回 frame->rax。
+ * 3. 已知 nr 按其表绑定 class 分流；结果写回 frame->rax。
  * ════════════════════════════════════════════════════════════════════════ */
 extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
 {
-    const uint64_t entry_rax = frame->rax;
-    const uint64_t nr        = sparrow_syscall_nr(entry_rax);
-    const uint64_t cls       = sparrow_syscall_class(entry_rax);
+    const uint64_t nr  = frame->rax;
+    const uint64_t cls = sparrow_syscall_class_of(nr);
+
+    /* 入口统一查表：越界 / 未使用槽位（RSVD）一律 fail-closed 到 -ENOSYS。 */
+    if (cls == SPARROW_SC_RSVD) {
+        pr_warn("[usys] ENOSYS nr=0x%llx (out-of-range or unused slot)\n",
+                (unsigned long long)nr);
+        const int64_t ret = -ENOSYS;
+        frame->rax = (uint64_t)ret;
+        return ret;
+    }
 
     const uint64_t t_raw = read_gs_u64(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX);
     task* t = reinterpret_cast<task*>((uint64_t)t_raw);
@@ -3219,7 +3227,7 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
      * 没有 uctx/proc 就没有进程地址空间可操作，宁可返回错误也不追野指针。 */
     if (t == nullptr || t->uctx == nullptr || t->uctx->proc == nullptr) {
         pr_err("[usys] int227 without user context rax=0x%llx nr=%llu class=%llu\n",
-               (unsigned long long)entry_rax, (unsigned long long)nr,
+               (unsigned long long)frame->rax, (unsigned long long)nr,
                (unsigned long long)cls);
         const int64_t bad = -EINVAL;
         frame->rax = (uint64_t)bad;
@@ -3240,12 +3248,6 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
 
     switch (nr) {
     case LINUX_NR_WRITE:
-        if (cls != SPARROW_SC_SHADOW) {
-            pr_warn("[usys] write wrong class=%llu (expect 1) -> EINVAL\n",
-                    (unsigned long long)cls);
-            ret = -EINVAL;
-            break;
-        }
         /* 0.2.0.x D-3：write 全 fd 走 VFS（0/1/2 也是普通 tmpfs 文件），
          * 这里若拿不到影子态就只能拒——VFS 要拿 kmutex / i_rwsem，IF=0
          * 下睡眠非法。与 read/close/lseek/fstat/openat 同口径。 */
@@ -3256,22 +3258,10 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
         break;
 
     case LINUX_NR_MMAP:
-        if (cls != SPARROW_SC_SHADOW) {
-            pr_warn("[usys] mmap wrong class=%llu (expect 1) -> EINVAL\n",
-                    (unsigned long long)cls);
-            ret = -EINVAL;
-            break;
-        }
         ret = do_mmap(p, frame);
         break;
 
     case LINUX_NR_MPROTECT:
-        if (cls != SPARROW_SC_SHADOW) {
-            pr_warn("[usys] mprotect wrong class=%llu (expect 1) -> EINVAL\n",
-                    (unsigned long long)cls);
-            ret = -EINVAL;
-            break;
-        }
         /* 已迁入 SHADOW_TABLE：正常路径在 priv_stack（IF=1）由 shadow_main 调
          * do_mprotect；到不了这里即缺少影子上下文，不能在 IF=0 做跨核失效。 */
         pr_warn("[usys] mprotect: no shadow context (t=%llu) -> ENOSYS\n",
@@ -3280,24 +3270,12 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
         break;
 
     case LINUX_NR_MUNMAP:
-        if (cls != SPARROW_SC_SHADOW) {
-            pr_warn("[usys] munmap wrong class=%llu (expect 1) -> EINVAL\n",
-                    (unsigned long long)cls);
-            ret = -EINVAL;
-            break;
-        }
         pr_warn("[usys] munmap: no shadow context (t=%llu) -> ENOSYS\n",
                 (unsigned long long)(t != nullptr ? t->get_tid() : 0));
         ret = -ENOSYS;
         break;
 
     case LINUX_NR_MKNOD:
-        if (cls != SPARROW_SC_SHADOW) {
-            pr_warn("[usys] mknod wrong class=%llu (expect 1) -> EINVAL\n",
-                    (unsigned long long)cls);
-            ret = -EINVAL;
-            break;
-        }
         /* VFS 路径会拿睡眠锁，必须由 shadow 入口在 IF=1 执行。 */
         pr_warn("[usys] mknod: no shadow context (t=%llu) -> ENOSYS\n",
                 (unsigned long long)(t != nullptr ? t->get_tid() : 0));
@@ -3305,24 +3283,12 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
         break;
 
     case LINUX_NR_IOCTL:
-        if (cls != SPARROW_SC_SHADOW) {
-            pr_warn("[usys] ioctl wrong class=%llu (expect 1) -> EINVAL\n",
-                    (unsigned long long)cls);
-            ret = -EINVAL;
-            break;
-        }
         pr_warn("[usys] ioctl: no shadow context (t=%llu) -> ENOSYS\n",
                 (unsigned long long)(t != nullptr ? t->get_tid() : 0));
         ret = -ENOSYS;
         break;
 
     case LINUX_NR_MSYNC:
-        if (cls != SPARROW_SC_SHADOW) {
-            pr_warn("[usys] msync wrong class=%llu (expect 1) -> EINVAL\n",
-                    (unsigned long long)cls);
-            ret = -EINVAL;
-            break;
-        }
         /* 回写等块 I/O + PTE D 扫描/TLB shootdown，必须 IF=1 线程态。 */
         pr_warn("[usys] msync: no shadow context (t=%llu) -> ENOSYS\n",
                 (unsigned long long)(t != nullptr ? t->get_tid() : 0));
@@ -3330,91 +3296,44 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
         break;
 
     case LINUX_NR_BRK:
-        if (cls != SPARROW_SC_SHADOW) {
-            pr_warn("[usys] brk wrong class=%llu (expect 1) -> EINVAL\n",
-                    (unsigned long long)cls);
-            ret = -EINVAL;
-            break;
-        }
         ret = do_brk(p, frame);
         break;
 
     case LINUX_NR_NANOSLEEP:
-        if (cls != SPARROW_SC_BLOCK) {
-            pr_warn("[usys] nanosleep wrong class=%llu (expect 2) -> EINVAL\n",
-                    (unsigned long long)cls);
-            ret = -EINVAL;
-            break;
-        }
         ret = do_nanosleep(t, frame);   // 成功 = 已切走，回不到这里
         break;
 
     case LINUX_NR_ARCH_PRCTL:
-        if (cls != SPARROW_SC_FAST) {
-            pr_warn("[usys] arch_prctl wrong class=%llu (expect 0) -> EINVAL\n",
-                    (unsigned long long)cls);
-            ret = -EINVAL;
-            break;
-        }
         ret = do_arch_prctl(t, frame);
         break;
 
     case SPARROW_NR_THREAD_SPAWN:
-        if (cls != SPARROW_SC_SHADOW) {
-            pr_warn("[usys] thread_spawn wrong class=%llu (expect 1) -> EINVAL\n",
-                    (unsigned long long)cls);
-            ret = -EINVAL;
-            break;
-        }
         ret = do_thread_spawn(t, p, frame);
         break;
 
     case LINUX_NR_EXIT:
-        if (cls != SPARROW_SC_BLOCK) {            pr_warn("[usys] exit wrong class=%llu (expect 2) -> EINVAL\n",
-                    (unsigned long long)cls);
-            ret = -EINVAL;
-            break;
-        }
         do_exit(t, p, frame, frame->rdi);   // [[noreturn]]
         break;
 
     case LINUX_NR_EXIT_GROUP:
         /* T1：单线程等价 exit；多线程只退调用线程并 NOTICE（§7.4）。 */
-        if (cls != SPARROW_SC_BLOCK) {
-            pr_warn("[usys] exit_group wrong class=%llu (expect 2) -> EINVAL\n",
-                    (unsigned long long)cls);
-            ret = -EINVAL;
-            break;
-        }
         do_exit_group(t, p, frame, frame->rdi);   // [[noreturn]]
         break;
 
     case SPARROW_NR_FUTEX_WAIT:
-        if (cls != SPARROW_SC_BLOCK) {
-            pr_warn("[usys] futex_wait wrong class=%llu (expect 2) -> EINVAL\n",
-                    (unsigned long long)cls);
-            ret = -EINVAL;
-            break;
-        }
         ret = do_futex_wait(t, frame, frame->rdi, frame->rsi, frame->rdx);
         break;
 
     case SPARROW_NR_FUTEX_WAKE:
-        if (cls != SPARROW_SC_SHADOW) {
-            pr_warn("[usys] futex_wake wrong class=%llu (expect 1) -> EINVAL\n",
-                    (unsigned long long)cls);
-            ret = -EINVAL;
-            break;
-        }
         /* 正常由 shadow 入口接管；这里只作缺 uctx 时的安全回退
          * （do_futex_wake 会按 IF 决定是否 cancel timer）。 */
         ret = do_futex_wake(t, p, frame->rdi, frame->rsi);
         break;
 
     default:
-        /* 未知 nr（含保留段与 class 3）→ -ENOSYS。
-         * v0.0.0 无日志限流设施，直接一条告警；调用频率由用户程序控制。 */
-        pr_warn("[usys] ENOSYS nr=%llu class=%llu\n",
+        /* 表里已绑定 class 但无直通分支的 nr（例如缺少 shadow 上下文的
+         * VFS 调用）→ -ENOSYS。 */
+        pr_warn("[usys] ENOSYS nr=%llu class=%llu (no direct branch)\n",
                 (unsigned long long)nr, (unsigned long long)cls);
         ret = -ENOSYS;
         break;

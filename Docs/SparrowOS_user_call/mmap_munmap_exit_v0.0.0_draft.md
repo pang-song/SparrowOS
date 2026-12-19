@@ -35,8 +35,9 @@
 
 ## 1. 三个调用的入口编码
 
-按 `direct_syscall_abi_draft.md`：`rax[63:62] = class`，`rax[61:0] = nr`；
-参数走 SysV `rdi, rsi, rdx, rcx, r8, r9`；返回 `rax`。
+按 `direct_syscall_abi_draft.md`（2026-12-19 去 class 位）：`rax[63:0]` 为完整 nr，
+调用类型由 rodata 类型表按 nr 绑定；参数走 SysV `rdi, rsi, rdx, rcx, r8, r9`；返回 `rax`。
+> 下表入口值为历史记录（旧高位编码）；现行入口即纯 nr（9 / 11 / 60），旧编码一律 `-ENOSYS`。
 
 | 调用 | 入口 `rax` | 参数 |
 |---|---|---|

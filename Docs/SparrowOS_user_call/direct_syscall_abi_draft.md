@@ -1,6 +1,6 @@
 # SparrowOS 直接系统调用层 ABI 草案
 
-> 草案 — 2026-12-07
+> 草案 — 2026-12-07（2026-12-19 按 `syscall_nr_class_table_draft.md` 同步：去 class 位）
 > **这是 draft，不是契约。** 未过编译 / 未过测试 / 未冷却，随时可被设计方一句话覆盖。
 > 决策上下文在 git log；本文件只写「直接系统调用层」这一层的 ABI 规则。
 >
@@ -25,37 +25,36 @@
 用户源码:   ssize_t r = write(1, buf, n);
                  │  (SysV 函数调用)
                  ▼
-用户 shim:  rax = ENC(class_of(1), 1);   // write 的 class 由 ABI 表固定
+用户 shim:  rax = LINUX_NR_WRITE;        // 1：rax[63:0] 就是完整 nr
             rdi=1; rsi=buf; rdx=n;
             int 227
                  │
                  ▼
-内核:       解析 class/nr → 校验 → 走对应执行路径 → rax = 结果
+内核:       rax=nr → 查 rodata 调用类型表得 class → 走对应执行路径 → rax = 结果
 ```
 
 ---
 
-## 1. `rax` 编码：低 62 位调用号，高 2 位分类
+## 1. `rax` 编码：整个 64 位都是调用号，class 由 rodata 表绑定
 
 ```
- 63      62 61                                              0
-┌──────────┬─────────────────────────────────────────────────┐
-│  class   │              call number (nr)                   │
-│  2 bits  │                 62 bits                         │
-└──────────┴─────────────────────────────────────────────────┘
+ 63                                                              0
+┌─────────────────────────────────────────────────────────────────┐
+│                         call number (nr)                        │
+│                            64 bits                              │
+└─────────────────────────────────────────────────────────────────┘
 ```
 
-```c
-#define SPARROW_SYSCALL_CLASS_SHIFT 62
-#define SPARROW_SYSCALL_NR_MASK     ((1ull << 62) - 1)
+2026-12-19 起 `rax[63:0]` 整体是调用号，不再把 class 塞进高位；调用类型仍保留，
+但变成「每个 nr 绑死一个 class」，由 `abi/usercall_abi.h` 内 `inline constexpr`
+共享的 8 KiB rodata 表按 nr 直接索引：
 
-#define SPARROW_SYSCALL_CLASS(rax)  ((unsigned)((rax) >> SPARROW_SYSCALL_CLASS_SHIFT))
-#define SPARROW_SYSCALL_NR(rax)     ((uint64_t)(rax) & SPARROW_SYSCALL_NR_MASK)
-#define SPARROW_SYSCALL_ENC(cls, nr) \
-    (((uint64_t)(cls) << SPARROW_SYSCALL_CLASS_SHIFT) | (uint64_t)(nr))
-```
-
-> 设计方原话「rax 对 [62:63] 编码大类」按 **bits 63:62 两位**落地；剩余 **bits 61:0** 是调用号。
+- 表项 `uint8_t`：`bits[1:0]` = class；`bits[7:2]` 保留当前恒 0；
+- 未使用槽位填 `3`（`SPARROW_SC_RSVD`）保护，越界 / 保留一律 `-ENOSYS`；
+- 旧编码（高位带 class）不再解析，旧值是巨大 nr → 越界 → `-ENOSYS`；
+- 函数 `sparrow_syscall_class_of(nr)` 只读查询；`SPARROW_RAX_*` 别名与
+  `CLASS_SHIFT/NR_MASK/enc` 已删除，用户 shim 直接用 `LINUX_NR_*` / `SPARROW_NR_*`。
+- 完整契约见 `Docs/SparrowOS_user_call/syscall_nr_class_table_draft.md`。
 
 ### 1.1 分类取值
 
@@ -66,18 +65,17 @@
 | `2` | `SPARROW_SC_BLOCK` | 在特权上下文里**直接操作调度器**：yield / sleep / exit（不经过等待队列） |
 | `3` | reserved | 保留；当前一律 `-ENOSYS` |
 
-### 1.2 编码示例
+### 1.2 入口示例
 
-| 调用 | nr | class | 入口 `rax` |
+| 调用 | nr | class（表绑定） | 入口 `rax` |
 |---|---|---|---|
-| `getpid` | 39 | 0 | `0x0000000000000027` |
-| `mmap` | 9 | 1 | `0x4000000000000009` |
-| `nanosleep` | 35 | 2 | `0x8000000000000023` |
-| reserved | — | 3 | `0xC000...` → `-ENOSYS` |
+| `mmap` | 9 | 1 SHADOW | `0x0000000000000009` |
+| `nanosleep` | 35 | 2 BLOCK | `0x0000000000000023` |
+| `arch_prctl` | 158 | 0 FAST | `0x000000000000009E` |
+| 未使用 / 越界 | — | 3 RSVD | 任意未绑定 nr → `-ENOSYS` |
 
-**关键：class 位是必填的，不是 hint。** 只有 class=0 的调用可以直接 `rax = nr`；
-class 1/2 的调用必须带高位。裸 Linux 编号（`rax=9`）只会被当成 class 0 的 nr=9，
-与该调用的真实 class 不符 → `-EINVAL`。
+**调用方不再编码 class。** 同一个 nr 只有一种合法调用类型，由内核查表得到；
+裸 Linux 编号（如 `rax=9`）现在就是 `mmap` 的正确入口，不存在「传错 class」这一错误类。
 
 ---
 
@@ -101,7 +99,7 @@ class 1/2 的调用必须带高位。裸 Linux 编号（`rax=9`）只会被当�
 - 返回寄存器：`rax`。
 - 成功：非负值（`0 .. INT64_MAX`）。
 - 失败：`-errno`，落在 `[-4095, -1]`（Unix 硬契约）。
-- `rax` **不携带 class**；返回后就是纯结果。要重试必须由 shim 重新编码。
+- `rax` 只承载返回结果（入口也只承载纯 nr）；要重试由 shim 重新填原 nr。
 - `errno` 数值逐字照抄 `asm-generic/errno-base.h` + `errno.h`。
 - 全系统**只有 dispatcher 一处**做 handler 结果到对外 `rax` 的归一化；
   handler 直接返回负 errno（`-EINVAL` 等）并遵守 §2.3 契约注释，不得自造数值码
@@ -112,9 +110,10 @@ class 1/2 的调用必须带高位。裸 Linux 编号（`rax=9`）只会被当�
 
 ## 4. 分类的语义契约
 
-class 是**调用身份的一部分**，不是用户可选的加速开关。dispatcher 表里每个 nr 记录它的
-expected class；`class != expected` → `-EINVAL`（同一 nr 限流记一条日志），绝不「猜一个近似的执行路径」。
-未知 nr（null 槽）→ `-ENOSYS`，同样限流记一条；不因 class 是 0/1/2 就放行。
+class 是**调用身份的一部分**，不是用户可选的加速开关，也不再由 `rax` 传入：
+每个 nr 在 rodata 调用类型表里绑死唯一 class，dispatcher 入口查表一次后分流，
+不存在「调用方传错 class」的 `-EINVAL` 分支。表内未使用槽位为 `RSVD(3)`、越界 nr
+同样 fail-closed 到 `-ENOSYS`；不因某个默认值就放行。
 
 ### 4.1 `SPARROW_SC_FAST`（class 0）
 
@@ -150,8 +149,8 @@ expected class；`class != expected` → `-EINVAL`（同一 nr 限流记一条�
 
 - 保留。当前一律 `-ENOSYS`，限流记一条日志；不得复用为其它语义。
 
-> class 的分配是**编译期 ABI 属性**：用户 shim 与内核用同一张表。运行时没有「查询某个 nr
-> 是哪个 class」的调用；改某个调用的 class = ABI break，必须升 ABI 版本。
+> class 的分配是**编译期 ABI 属性**：表在 `abi/usercall_abi.h` 内共享。用户侧只做
+> 编译期断言、不运行时查表；改某个 nr 的 class = ABI break（按宪法 §9 处理）。
 
 ---
 
@@ -174,15 +173,14 @@ expected class；`class != expected` → `-EINVAL`（同一 nr 限流记一条�
 
 ## 6. 调用号空间
 
-- `nr` 62 位。已实现的调用**沿用 Linux x86_64 编号**作为低 62 位（便于对账/diff）。
+- `nr` 64 位（`rax[63:0]` 全宽）。已实现的调用**沿用 Linux x86_64 编号**（便于对账/diff）。
 - **分区约束（宪法 §9，2026-12-19）**：`nr <= 0x1000` 是刻意 Linux x86_64 兼容区，
   编号取 Linux 原值，常量命名 `LINUX_NR_<NAME>`；`nr > 0x1000` 是 SparrowOS 私有
   新造调用区，常量命名 `SPARROW_NR_<NAME>`。两区不得越界命名或混用。
 - **编号只追加、不复用**；废弃的返回 `-ENOSYS`，不改语义。
-- class 位是 ABI 元数据，不参与「同名同号」——`mmap` 的低位仍是 9，但入口 `rax` 是
-  `0x4000000000000009`。
-- 探测类调用 `sparrow_abi_version`（原建议 `0x1000`；按宪法 §9 若落地需另取 `> 0x1000` 私有号）固定 class 0，可裸调；它返回已实现 nr 位图，
-  **不返回 class**（class 由 ABI 表静态决定）。
+- class 不再是寄存器位；`mmap` 的 nr 是 9、入口 `rax` 就是 `9`，class 由表项绑定为 SHADOW。
+- 探测类调用 `sparrow_abi_version`（原建议 `0x1000`；按宪法 §9 若落地需另取 `> 0x1000` 私有号）固定 class 0；它返回已实现 nr 位图，
+  **不返回 class**（class 由 rodata 表静态决定）。
 
 ---
 
@@ -194,7 +192,7 @@ expected class；`class != expected` → `-EINVAL`（同一 nr 限流记一条�
 | 保存的 RIP | **下一条指令** | **故障指令本身** |
 | 返回行为 | 继续执行 | 重试故障指令 |
 | 重启点 | `frame->rip -= 2`（若需要） | 不需要调整 RIP |
-| class 概念 | rax 高位选择执行路径 | 由 VMA 的 `fault` 回调决定 |
+| class 概念 | rax 纯 nr 查 rodata 类型表得到 class | 由 VMA 的 `fault` 回调决定 |
 
 两者共用 task v3 的「用户→内核竖直切换」与 `priv_ctx`/`priv_stack`，但返回语义相反，必须分开写。
 
