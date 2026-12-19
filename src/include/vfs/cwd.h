@@ -33,16 +33,26 @@ struct vfs_view_t;
  * path_put）。失败：-errno，*out 空。 */
 int vfs_chdir(vfs_view_t* view, const path_t* base, const char* path, path_t* out);
 
-/* 从 cwd 拼绝对路径（含结尾 NUL）写进 buf。
- *   · cwd 为空 / 不属于 view → -ENOENT；
- *   · size 不足 → -ERANGE（*out_len 写所需字节数，含 NUL，便于调用方诊断）；
- *   · 成功 0，*out_len = 写入字节数（含 NUL）。
+/* 路径拼串缓冲描述：data/size 为调用方缓冲与容量，len 为输出。 */
+struct vfs_path_buf {
+    char*    data;  /* 调用方缓冲 */
+    uint64_t size;  /* 输入：容量（字节，含 NUL） */
+    uint64_t len;   /* 输出：成功=写入字节数（含 NUL）；-ERANGE=所需字节数 */
+};
+
+/* 从 cwd 拼绝对路径（含结尾 NUL）写进 out->data。
+ * 成功返回 0，out->len = 写入字节数（含 NUL）；失败负 errno：
+ *   -EINVAL view/out 空、out->data 空或内部不变量破裂；
+ *   -ENOENT cwd 为空 / 不属于 view；
+ *   -ELOOP 父链异常；-ERANGE out->size 不足（out->len 写所需字节数，含 NUL）；
+ * 失败副作用仅 out->len（入口先置 0，量长后写所需值），不越界写 data；
+ * 不可重试需增大容量/修正 view 或路径。
  * 跨子挂载：到 mnt->mnt_root 且 mnt_mountpoint 非空时跳到 mnt_parent 的挂载点继续。 */
-int vfs_getcwd(const vfs_view_t* view, const path_t& cwd, char* buf, uint64_t size,
-               uint64_t* out_len);
+int vfs_getcwd(const vfs_view_t* view, const path_t& cwd,
+               vfs_path_buf* out);
 
 /* 把任意 path_t（目录或文件，正项）拼成 view 内规范绝对路径（含结尾 NUL）。
- * 语义/错误码同 vfs_getcwd：0 / -ENOENT / -ERANGE / -ELOOP / -EINVAL；
- * size 不足时 *out_len 写所需字节数（含 NUL）。调用方保证 path 有引用。 */
+ * 语义/错误码同 vfs_getcwd：0 / -EINVAL / -ENOENT / -ELOOP / -ERANGE；
+ * out->size 不足时 out->len 写所需字节数（含 NUL）。调用方保证 path 有引用。 */
 int vfs_path_to_string(const vfs_view_t* view, const path_t& p,
-                       char* buf, uint64_t size, uint64_t* out_len);
+                       vfs_path_buf* out);

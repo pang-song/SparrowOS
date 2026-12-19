@@ -276,7 +276,9 @@ int cmd_run(const line_t* line, exec_log_slice& out)
     }
 
     uint64_t canon_len = 0;
-    const int sret = vfs_path_to_string(view, resolved, canon, VFS_PATH_MAX, &canon_len);
+    vfs_path_buf canon_buf{canon, VFS_PATH_MAX, 0};
+    const int sret = vfs_path_to_string(view, resolved, &canon_buf);
+    canon_len = canon_buf.len;
     path_put(resolved);
     if (sret < 0) {
         out.print(klog::level::ERROR,

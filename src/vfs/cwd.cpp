@@ -88,10 +88,13 @@ int vfs_chdir(vfs_view_t* view, const path_t* base, const char* path, path_t* ou
 
 /* ══════════════════════════════════ getcwd ══════════════════════════════ */
 
-int vfs_path_to_string(const vfs_view_t* view, const path_t& p, char* buf, uint64_t size,
-                       uint64_t* out_len)
+int vfs_path_to_string(const vfs_view_t* view, const path_t& p,
+                       vfs_path_buf* out)
 {
-    if (out_len) *out_len = 0;
+    if (out == nullptr) return vfs_err(EINVAL);
+    out->len = 0;
+    char* const buf = out->data;
+    const uint64_t size = out->size;
 
     if (!view || !buf) return vfs_err(EINVAL);
     if (p.mnt == nullptr || p.dentry == nullptr) return vfs_err(ENOENT);
@@ -119,7 +122,7 @@ int vfs_path_to_string(const vfs_view_t* view, const path_t& p, char* buf, uint6
     total += (count == 0) ? 1 : count;
     const uint64_t bytes_needed = total + 1;   /* 含结尾 NUL */
 
-    if (out_len) *out_len = bytes_needed;
+    out->len = bytes_needed;
     if (size < bytes_needed) return vfs_err(ERANGE);
 
     /* ── 第二遍：从尾向前填 ──
@@ -153,8 +156,8 @@ int vfs_path_to_string(const vfs_view_t* view, const path_t& p, char* buf, uint6
     return 0;
 }
 
-int vfs_getcwd(const vfs_view_t* view, const path_t& cwd, char* buf, uint64_t size,
-               uint64_t* out_len)
+int vfs_getcwd(const vfs_view_t* view, const path_t& cwd,
+               vfs_path_buf* out)
 {
-    return vfs_path_to_string(view, cwd, buf, size, out_len);
+    return vfs_path_to_string(view, cwd, out);
 }

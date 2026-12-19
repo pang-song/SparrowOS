@@ -2262,7 +2262,10 @@ int cwd_read(vfs_view_t* view, const path_t& cwd, char* buf, uint64_t size,
              uint64_t* out_len)
 {
     *out_len = 0;
-    return vfs_getcwd(view, cwd, buf, size, out_len);
+    vfs_path_buf b{buf, size, 0};
+    const int rc = vfs_getcwd(view, cwd, &b);
+    *out_len = b.len;
+    return rc;
 }
 
 } // namespace

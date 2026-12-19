@@ -80,7 +80,10 @@ int get(char* buf, uint64_t size, uint64_t* out_len)
     if (view == nullptr || view->root == nullptr) return cwd_err(ENOENT);
     if (g_cwd.mnt == nullptr || g_cwd.dentry == nullptr) return cwd_err(ENOENT);
 
-    return vfs_path_to_string(view, g_cwd, buf, size, out_len);
+    vfs_path_buf b{buf, size, 0};
+    const int rc = vfs_path_to_string(view, g_cwd, &b);
+    if (out_len != nullptr) *out_len = b.len;
+    return rc;
 }
 
 void reset()

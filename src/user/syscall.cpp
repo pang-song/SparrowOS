@@ -1784,7 +1784,9 @@ int64_t do_getcwd(process* p, x64_standard_context_v2* frame)
     char kbuf[1024];
     const uint64_t cap = (size < sizeof kbuf) ? size : sizeof kbuf;
     uint64_t len = 0;
-    const int gret = vfs_getcwd(p->view, snap, kbuf, cap, &len);
+    vfs_path_buf cbuf{kbuf, cap, 0};
+    const int gret = vfs_getcwd(p->view, snap, &cbuf);
+    len = cbuf.len;
     path_put(snap);
     if (gret < 0) {
         pr_warn("[usys] getcwd: build path failed (%d) size=%llu\n",
