@@ -68,12 +68,17 @@ int ensure_std_file(vfs_view_t* view, const char* path, uint32_t flags)
 /* 从 boot.cfg 读一个整数旋钮，缺失或非法都回退编译期默认。
  * 非法（键存在但值越界/语法错）额外打一行 WARNING，便于现场定位；
  * 键缺失保持静默（去中心化语义：默认值属于消费点）。 */
-uint64_t read_knob(const char* key, uint64_t def, int lo, int hi,
+struct knob_bounds {
+    int lo;
+    int hi;
+};
+
+uint64_t read_knob(const char* key, uint64_t def, knob_bounds bounds,
                    bool* used_knob = nullptr)
 {
     const blob_parser* cfg = boot_cfg_view();
     int v = 0;
-    if (knob_int(cfg, key, lo, hi, &v)) {
+    if (knob_int(cfg, key, bounds.lo, bounds.hi, &v)) {
         if (used_knob != nullptr) *used_knob = true;
         return static_cast<uint64_t>(v);
     }
@@ -151,7 +156,7 @@ int vfs_kshell_view_root_init()
     bool acclaim_from_knob = false;
     const uint64_t acclaim_pages =
         read_knob("vfs.kshell.max_pages", VFS_KSHELL_ACCLAIM_DEFAULT_PAGES,
-                  1, KNOB_HI, &acclaim_from_knob);
+                  {1, KNOB_HI}, &acclaim_from_knob);
 
     uint64_t initramfs_bytes = 0;
     (void)read_initramfs_bytes(&initramfs_bytes);
@@ -163,7 +168,7 @@ int vfs_kshell_view_root_init()
     opts.max_pages  = initramfs_budget > acclaim_pages
                           ? initramfs_budget : acclaim_pages;
     opts.max_inodes = read_knob("vfs.kshell.max_inodes",
-                                VFS_KSHELL_ROOT_MAX_INODES, 1, KNOB_HI);
+                                VFS_KSHELL_ROOT_MAX_INODES, {1, KNOB_HI});
 
     pr_notice("[vfs] kshell_view: initramfs bytes=%llu pages=%llu "
               "acclaim_pages=%llu(%s) max_pages=%llu\n",
