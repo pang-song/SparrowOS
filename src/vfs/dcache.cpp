@@ -15,10 +15,11 @@
  * 本文件**没有任何 klog 输出**。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include <cerrno>
 #include <new>   /* ::operator new[] 声明（内核由 out_surfaces 提供） */
 
 #include "vfs/vfs.h"
-#include "abi/usercall_abi.h"   /* EINVAL_V */
+#include "abi/usercall_abi.h"   /* EINVAL */
 
 /* wheels.asm 提供的 GPR-only memcmp（宿主测试链接到 libc 同名符号）。 */
 extern "C" int memcmp(const void* a, const void* b, size_t n);
@@ -286,13 +287,13 @@ void dput(dentry_t* d)
 
 int d_move(dentry_t* d, dentry_t* new_parent, char* new_name, uint16_t new_len)
 {
-    if (!d || !new_parent || !new_name || new_len == 0) return -static_cast<int>(EINVAL_V);
-    if (d == new_parent) return -static_cast<int>(EINVAL_V);
+    if (!d || !new_parent || !new_name || new_len == 0) return -static_cast<int>(EINVAL);
+    if (d == new_parent) return -static_cast<int>(EINVAL);
 
     /* 前置检查放在进锁前：失败路径不改任何链，名字仍归调用者。 */
-    if (g_dcache.bucket_count == 0) return -static_cast<int>(EINVAL_V);
-    if (!d->d_sb || !d->d_hash_node.linked || d->d_parent == nullptr) return -static_cast<int>(EINVAL_V);
-    if (new_parent->d_inode == nullptr) return -static_cast<int>(EINVAL_V);
+    if (g_dcache.bucket_count == 0) return -static_cast<int>(EINVAL);
+    if (!d->d_sb || !d->d_hash_node.linked || d->d_parent == nullptr) return -static_cast<int>(EINVAL);
+    if (new_parent->d_inode == nullptr) return -static_cast<int>(EINVAL);
 
     dentry_t* old_parent = d->d_parent;
 

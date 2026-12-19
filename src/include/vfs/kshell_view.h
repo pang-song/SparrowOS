@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cerrno>
+
 /* ────────────────────────────────────────────────────────────────────────
  * vfs/kshell_view.h — kshell 会话级 view：根自动挂载的空 tmpfs（0.2.0.1）
  *

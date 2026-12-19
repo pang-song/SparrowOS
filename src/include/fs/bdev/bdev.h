@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cerrno>
+
 /* ────────────────────────────────────────────────────────────────────────
  * fs/bdev/bdev.h — VFS 全局块设备表 + 共享 bdev inode（0.2.2.5 S2）
  *
@@ -25,8 +27,8 @@
  *      由伪 bdevfs superblock 拥有（不挂用户 view/路径解析），提供稳定 s_dev
  *      与 destroy_inode 回调宿主；表持一个引用 + i_nlink=1。
  *   4) LBS 校验：limits.logical_block_size 必须 <=4096 且 4096 % lbs == 0
- *      （512/1024/2048/4096）；否则 bdev_register 失败（KURD 原因
- *      OS_NOT_SUPPORT，语义对应 -EOPNOTSUPP），不静默按 4K 混用。
+ *      （512/1024/2048/4096）；否则 bdev_register 失败返回 -EOPNOTSUPP，
+ *      不静默按 4K 混用。
  *   5) pin/unpin：注册时保存最小回调（可空安全）；bdev inode 创建（register）
  *      时调用 pin，inode 销毁（unregister 触发的 destroy_inode）时 unpin。
  *      不做通用设备所有权模型。
@@ -39,7 +41,6 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#include "abi/os_error_definitions.h"   /* KURD_t */
 #include "block_device.hpp"             /* kblk::gendisk / block_device */
 #include "lib/Ktemplats.h"              /* ListIntrusive / Node */
 #include "vfs/inode.h"                  /* inode_t / inode_ops / file_ops */
@@ -164,21 +165,23 @@ struct bdev_stats_t {
 /* ── 注册表 API ── */
 /* 注册整盘 bdev：校验 disk/name/LBS/capacity，分配并冻结 minor/rdev，
  * 创建伪 bdevfs 共享 bdev inode（并调用 pin 回调），成功后把 entry 挂表、
- * 把 disk 挂导出 gendisk 链，*out_rdev（若非空）= rdev。
- * 成功返回 KURD_t{}（raw==0，error_kurd==false）；失败返回 FAIL KURD，且不留下
- * 任何表项/链节点/inode/pin。失败原因（via KURD.reason）：
- *   OS_INVALID_PARAMETER   空 disk/name/越界 name/容量 0/乘法溢出
- *   OS_NOT_SUPPORT         LBS 不支持（非 512/1024/2048/4096）或 window 打开失败
- *   OS_RESOURCE_CONFILICT  gendisk 已登记
- *   OS_OUT_OF_RESOURCE     minor 分配耗尽
- *   OS_OUT_OF_MEMORY       对象/inode 分配或发布失败
- *   OS_INVALID_OPERATION   pin 回调失败/并发重复登记竞态 */
-KURD_t bdev_register(kblk::gendisk* disk, const char* name,
-                     const bdev_pin_ops* pin_ops, uint32_t* out_rdev);
-KURD_t bdev_register(kblk::gendisk* disk, const char* name, uint32_t* out_rdev);
-inline KURD_t bdev_register(kblk::gendisk* disk, const char* name,
-                            bdev_pin_fn_t pin_fn, bdev_unpin_fn_t unpin_fn,
-                            void* pin_ctx, uint32_t* out_rdev)
+ * 把 disk 挂导出 gendisk 链，*out_rdev（若非空）= rdev（失败时清 0）。
+ * 返回：
+ *   0          成功
+ *   -EINVAL    disk/name 为空、name 越界、容量 0 或窗口越界/乘法溢出
+ *   -EOPNOTSUPP LBS 不支持（非 512/1024/2048/4096）或窗口打开失败
+ *   -EEXIST    同一 gendisk 的同一窗口已登记
+ *   -ENOSPC    minor 分配耗尽（不可通过重试恢复）
+ *   -ENOMEM    对象/inode 分配或发布失败
+ *   -EBUSY     pin 回调拒绝（控制器 offline 等）；retryable，可稍后再试
+ *   -EIO       并发登记竞态或入链失败
+ * 失败副作用：无（不留下任何表项/链节点/inode/pin）。 */
+int bdev_register(kblk::gendisk* disk, const char* name,
+                  const bdev_pin_ops* pin_ops, uint32_t* out_rdev);
+int bdev_register(kblk::gendisk* disk, const char* name, uint32_t* out_rdev);
+inline int bdev_register(kblk::gendisk* disk, const char* name,
+                         bdev_pin_fn_t pin_fn, bdev_unpin_fn_t unpin_fn,
+                         void* pin_ctx, uint32_t* out_rdev)
 {
     bdev_pin_ops ops{};
     ops.pin = pin_fn;
@@ -193,19 +196,21 @@ inline KURD_t bdev_register(kblk::gendisk* disk, const char* name,
  * pin_ops 与整盘注册同语义（每个 entry 各 pin/unpin 一次）；LBS 仍从
  * disk->get_limits().logical_block_size 取并做 <=4096 && 4096 % lbs == 0
  * 校验；capacity_bytes = nr_lbas * lbs。同一 disk 可同时挂整盘与多个分区
- * entry（同一窗口/完整整盘重复注册 → OS_RESOURCE_CONFILICT）；导出 gendisk
- * 链每个 disk 只出现一次。 */
-KURD_t bdev_register_window(kblk::gendisk* disk, uint64_t start_lba,
-                            uint64_t nr_lbas, const char* name,
-                            const bdev_pin_ops* pin_ops, uint32_t* out_rdev);
-KURD_t bdev_register_window(kblk::gendisk* disk, uint64_t start_lba,
-                            uint64_t nr_lbas, const char* name,
-                            uint32_t* out_rdev);
-inline KURD_t bdev_register_window(kblk::gendisk* disk, uint64_t start_lba,
-                                   uint64_t nr_lbas, const char* name,
-                                   bdev_pin_fn_t pin_fn,
-                                   bdev_unpin_fn_t unpin_fn,
-                                   void* pin_ctx, uint32_t* out_rdev)
+ * entry（同一窗口/完整整盘重复注册 → -EEXIST，见 bdev_register 契约）；
+ * 导出 gendisk 链每个 disk 只出现一次。
+ * 返回：同 bdev_register（0 / -EINVAL / -EOPNOTSUPP / -EEXIST / -ENOSPC /
+ * -ENOMEM / -EBUSY / -EIO；失败无任何残留、*out_rdev 清 0）。 */
+int bdev_register_window(kblk::gendisk* disk, uint64_t start_lba,
+                         uint64_t nr_lbas, const char* name,
+                         const bdev_pin_ops* pin_ops, uint32_t* out_rdev);
+int bdev_register_window(kblk::gendisk* disk, uint64_t start_lba,
+                         uint64_t nr_lbas, const char* name,
+                         uint32_t* out_rdev);
+inline int bdev_register_window(kblk::gendisk* disk, uint64_t start_lba,
+                                uint64_t nr_lbas, const char* name,
+                                bdev_pin_fn_t pin_fn,
+                                bdev_unpin_fn_t unpin_fn,
+                                void* pin_ctx, uint32_t* out_rdev)
 {
     bdev_pin_ops ops{};
     ops.pin = pin_fn;

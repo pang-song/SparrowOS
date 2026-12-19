@@ -12,11 +12,12 @@
  *     锁外 AS scan/TLB 失效 → 回 host.lock 标脏，自身即两段式）。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include <cerrno>
 #include "vfs/writeback.h"
 
 #include <new>
 
-#include "abi/usercall_abi.h"           /* EINVAL_V / EIO_V */
+#include "abi/usercall_abi.h"           /* EINVAL / EIO */
 #include "ummu/ummu.h"                  /* ummu_mark_dirty_from_ptes / fetch err */
 #include "ummu/content_tree.h"
 #include "memory/FreePagesAllocator.h"  /* 锁外释放帧 */

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cerrno>
+
 /* ────────────────────────────────────────────────────────────────────────
  * fs/tmpfs/tmpfs_inode.h — tmpfs 后端 inode 容器 + superblock 私有信息
  *                        （0.2.0，M2-1）

@@ -26,6 +26,7 @@
  * 不取租约、不钉句柄、不参与 P/C；`close()` 即提交点。快照与活环解耦，
  * 写者继续写不会让本次转储撕裂。
  */
+#include <cerrno>
 #include "rfs_log_backend.h"
 
 #include <stdarg.h>
@@ -1000,7 +1001,7 @@ void probe_once()
     finish_mount(*slot, we_mounted);
 }
 
-/// 启动 / 失败重试共用的一行提示（§2.4：状态 + 屏幕一行 + KURD 至少一路）。
+/// 启动 / 失败重试共用的一行提示（§2.4：状态 + 屏幕一行 + 串口日志至少一路）。
 void banner()
 {
     switch (g_status.state) {

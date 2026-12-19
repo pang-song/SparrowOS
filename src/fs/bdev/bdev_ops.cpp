@@ -11,6 +11,7 @@
  *     不回填源页缓存、不碰 tree/flags。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include <cerrno>
 #include "bdev_internal.h"
 
 #include <new>   /* ::operator new（FPA bounce 无 new，但保持统一头） */
@@ -39,7 +40,7 @@ inline bool is_bdev_inode(const inode_t* ino)
 int64_t bdev_fop_read(file_t* file, void* kbuf, uint64_t len)
 {
     if (file == nullptr || file->f_inode == nullptr) {
-        return -static_cast<int>(EINVAL_V);
+        return -static_cast<int>(EINVAL);
     }
     uint64_t off;
     {
@@ -52,7 +53,7 @@ int64_t bdev_fop_read(file_t* file, void* kbuf, uint64_t len)
 int64_t bdev_fop_write(file_t* file, const void* kbuf, uint64_t len)
 {
     if (file == nullptr || file->f_inode == nullptr) {
-        return -static_cast<int>(EINVAL_V);
+        return -static_cast<int>(EINVAL);
     }
     uint64_t off;
     {
@@ -66,7 +67,7 @@ int64_t bdev_fop_write(file_t* file, const void* kbuf, uint64_t len)
 int bdev_flush_inode(inode_t* ino, bool is_release)
 {
     if (!is_bdev_inode(ino)) {
-        return is_release ? 0 : -static_cast<int>(EINVAL_V);
+        return is_release ? 0 : -static_cast<int>(EINVAL);
     }
     bdev_entry_t* e = bdev_i(ino)->entry;
     if (e == nullptr || e->disk == nullptr || !e->whole.bound()) {
@@ -85,12 +86,12 @@ int bdev_flush_inode(inode_t* ino, bool is_release)
 
     const int wk = vfs_host_writeback_range(&ino->host, 0, size);
     if (wk < 0) {
-        return -static_cast<int>(EIO_V);
+        return -static_cast<int>(EIO);
     }
 
     if (e->disk->get_limits().flush_supported) {
         if (e->whole.flush() != kblk::status::ok) {
-            return -static_cast<int>(EIO_V);
+            return -static_cast<int>(EIO);
         }
     }
     return 0;
@@ -99,7 +100,7 @@ int bdev_flush_inode(inode_t* ino, bool is_release)
 int bdev_fop_fsync(file_t* file)
 {
     if (file == nullptr || file->f_inode == nullptr) {
-        return -static_cast<int>(EINVAL_V);
+        return -static_cast<int>(EINVAL);
     }
     return bdev_flush_inode(file->f_inode, /*is_release=*/false);
 }
@@ -116,14 +117,14 @@ int bdev_fop_ioctl(file_t* file, uint32_t cmd, void* kbuf, uint32_t len,
                    uint32_t* out_len)
 {
     if (file == nullptr || file->f_inode == nullptr) {
-        return -static_cast<int>(EINVAL_V);
+        return -static_cast<int>(EINVAL);
     }
     inode_t* ino = file->f_inode;
-    if (!is_bdev_inode(ino)) return -static_cast<int>(ENOTTY_V);
+    if (!is_bdev_inode(ino)) return -static_cast<int>(ENOTTY);
 
     if (cmd == BDEV_IOCTL_BLKSSZGET) {
         if (kbuf == nullptr || len < sizeof(int32_t)) {
-            return -static_cast<int>(EINVAL_V);
+            return -static_cast<int>(EINVAL);
         }
         uint32_t lbs;
         {
@@ -141,7 +142,7 @@ int bdev_fop_ioctl(file_t* file, uint32_t cmd, void* kbuf, uint32_t len,
     }
     if (cmd == BDEV_IOCTL_BLKGETSIZE64) {
         if (kbuf == nullptr || len < sizeof(uint64_t)) {
-            return -static_cast<int>(EINVAL_V);
+            return -static_cast<int>(EINVAL);
         }
         uint64_t size;
         {
@@ -152,7 +153,7 @@ int bdev_fop_ioctl(file_t* file, uint32_t cmd, void* kbuf, uint32_t len,
         if (out_len != nullptr) *out_len = sizeof(uint64_t);
         return 0;
     }
-    return -static_cast<int>(ENOTTY_V);
+    return -static_cast<int>(ENOTTY);
 }
 
 /* read_kernel：C9 无副作用区间读（private_file_t 懒播种/CoW 源读）。
@@ -160,10 +161,10 @@ int bdev_fop_ioctl(file_t* file, uint32_t cmd, void* kbuf, uint32_t len,
  * 不改 flags/atime，不取任何锁（除 i_lock 快照 i_size）。 */
 int64_t bdev_read_kernel(inode_t* ino, uint64_t off, void* kbuf, uint64_t len)
 {
-    if (!is_bdev_inode(ino)) return -static_cast<int>(EINVAL_V);
+    if (!is_bdev_inode(ino)) return -static_cast<int>(EINVAL);
     if (len == 0) return 0;
-    if (kbuf == nullptr) return -static_cast<int>(EINVAL_V);
-    if (off > UINT64_MAX - len) return -static_cast<int>(EFBIG_V);
+    if (kbuf == nullptr) return -static_cast<int>(EINVAL);
+    if (off > UINT64_MAX - len) return -static_cast<int>(EFBIG);
 
     uint64_t size;
     {
@@ -174,7 +175,7 @@ int64_t bdev_read_kernel(inode_t* ino, uint64_t off, void* kbuf, uint64_t len)
 
     bdev_entry_t* e = bdev_i(ino)->entry;
     if (e == nullptr || e->disk == nullptr) {
-        return -static_cast<int>(EIO_V);
+        return -static_cast<int>(EIO);
     }
 
     uint64_t want = size - off;
@@ -183,7 +184,7 @@ int64_t bdev_read_kernel(inode_t* ino, uint64_t off, void* kbuf, uint64_t len)
     phyaddr_t pa = 0;
     int alloc_rc = FreePagesAllocator::alloc(kPageSize, BUDDY_ALLOC_EXACT, page_state_t::user_file, &pa);
     if (pa == 0 || alloc_rc < 0) {
-        return -static_cast<int>(ENOMEM_V);
+        return -static_cast<int>(ENOMEM);
     }
     void* bounce = reinterpret_cast<void*>(
         static_cast<uintptr_t>(PHYACC_VA(pa)));
@@ -201,7 +202,7 @@ int64_t bdev_read_kernel(inode_t* ino, uint64_t off, void* kbuf, uint64_t len)
         const kblk::status st = bdev_disk_read_page_for_read_kernel(
             e, page_off, pa, bounce);
         if (st != kblk::status::ok) {
-            rc = -static_cast<int>(EIO_V);
+            rc = -static_cast<int>(EIO);
             break;
         }
         const uint8_t* src =

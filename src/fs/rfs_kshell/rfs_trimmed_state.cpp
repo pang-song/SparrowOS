@@ -9,6 +9,7 @@
  *
  * 单线程：只有 kshell 线程调用，无锁（草案 §9）。
  */
+#include <cerrno>
 #include "rfs_trimmed_state.h"
 
 #include <new>

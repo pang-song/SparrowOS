@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cerrno>
+
 /* ────────────────────────────────────────────────────────────────────────
  * vfs/readdir.h — 读目录（getdents64 的 VFS 语义层，0.2.0 / M5-2）
  *
@@ -19,7 +21,7 @@
  * 不取 `i_rwsem`（目录数据面由 s_vfs_lock 串行化）。
  * `f_pos` 的推进在 `f_lock` 内完成，是叶锁，不与 s_vfs_lock 嵌套释放顺序冲突。
  *
- * 错误码口径：返回写入字节数（≥ 0）/ -errno，不包 KURD。
+ * 错误码口径：返回写入字节数（≥ 0）/ -errno。
  *   · file / f_inode 为空 → -EINVAL；非目录 → -ENOTDIR；
  *   · 后端没有 getdents → -EOPNOTSUPP；
  *   · 缓冲不足一个条目 → -EINVAL；已写部分条目后不足 → 返回已写字节；

@@ -12,16 +12,17 @@
  * 失败回滚按「与构造相反的顺序」：根 dentry → 根 inode → inode 身份表 → sb
  * （vfs_sb_free 会经 put_super 释放 s_fs_info，tmpfs 不单独 delete info）。
  *
- * 错误码口径：0 / -errno（不包 KURD）。本文件不打印。
+ * 错误码口径：0 / -errno。本文件不打印。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include <cerrno>
 #include <new>   /* ::operator new / ::operator delete 声明 */
 
 #include "fs/tmpfs/tmpfs.h"
 #include "fs/tmpfs/tmpfs_inode.h"
 
 #include "vfs/vfs.h"
-#include "abi/usercall_abi.h"   /* EINVAL_V / ENOMEM_V / sparrow_statfs */
+#include "abi/usercall_abi.h"   /* EINVAL / ENOMEM / sparrow_statfs */
 #include "util/lock.h"          /* spinlock_interrupt_about_guard（s_lock） */
 
 /* 本模块另外两个 TU 提供的后端回调（inode.cpp）。VFS 只经 s_op 看到它们。 */
@@ -49,7 +50,7 @@ void tmpfs_put_super(superblock_t* sb)
  * 天文数字——statfs 是只读汇总，不在这里断言内部不变量。 */
 int tmpfs_statfs(superblock_t* sb, sparrow_statfs* out)
 {
-    if (!sb || !out || !sb->s_fs_info) return -static_cast<int>(EINVAL_V);
+    if (!sb || !out || !sb->s_fs_info) return -static_cast<int>(EINVAL);
 
     tmpfs_sb_info_t* info = sb->s_fs_info;
 
@@ -107,11 +108,11 @@ int vfs_mount_tmpfs(vfs_view_t* view, const char* mountpoint,
 
     /* 显式参数：0 不是「无限」，一律拒（§3.2 / §10-Q2）。 */
     if (!view || !opts || opts->max_pages == 0 || opts->max_inodes == 0) {
-        return -static_cast<int>(EINVAL_V);
+        return -static_cast<int>(EINVAL);
     }
 
     tmpfs_sb_info_t* info = new tmpfs_sb_info_t{};
-    if (!info) return -static_cast<int>(ENOMEM_V);
+    if (!info) return -static_cast<int>(ENOMEM);
     info->ino_next     = 2;      /* root = 1，首次分配 = 2，挂载期内不回卷 */
     info->nr_inodes    = 0;
     info->nr_pages     = 0;
@@ -123,7 +124,7 @@ int vfs_mount_tmpfs(vfs_view_t* view, const char* mountpoint,
                                     TMPFS_MAX_NAME_LEN);
     if (!sb) {
         delete info;
-        return -static_cast<int>(ENOMEM_V);
+        return -static_cast<int>(ENOMEM);
     }
     sb->s_fs_info = info;        /* 释放归 tmpfs_put_super（vfs_sb_free 调用） */
 
@@ -131,7 +132,7 @@ int vfs_mount_tmpfs(vfs_view_t* view, const char* mountpoint,
     inode_t* root_ino = vfs_inode_alloc(sb);
     if (!root_ino) {
         vfs_sb_free(sb);         /* put_super 释放 info */
-        return -static_cast<int>(ENOMEM_V);
+        return -static_cast<int>(ENOMEM);
     }
     root_ino->i_ino   = 1;
     root_ino->i_mode  = static_cast<uint32_t>(S_IFDIR) | 0755u;
@@ -142,7 +143,7 @@ int vfs_mount_tmpfs(vfs_view_t* view, const char* mountpoint,
         root_ino->i_nlink = 0;
         vfs_inode_put(root_ino);
         vfs_sb_free(sb);
-        return -static_cast<int>(EINVAL_V);
+        return -static_cast<int>(EINVAL);
     }
     inode_hash_add(root_ino);
     info->nr_inodes = 1;
@@ -153,7 +154,7 @@ int vfs_mount_tmpfs(vfs_view_t* view, const char* mountpoint,
         root_ino->i_nlink = 0;
         vfs_inode_put(root_ino); /* 先摘身份表，再销毁（vfs_inode_put 内部做） */
         vfs_sb_free(sb);
-        return -static_cast<int>(ENOMEM_V);
+        return -static_cast<int>(ENOMEM);
     }
     d_add(root, root_ino);       /* inode 引用所有权转交 dentry */
     sb->s_root = root;

@@ -267,7 +267,7 @@ void* env_ram_va(void* /*ctx*/, uint64_t pa)
 const phys_window_env_t g_window_env = {nullptr, &env_ram_va};
 
 /* ─────────────── 堆 ───────────────
- * 直接走 kpoolmemmgr 的 KURD 入口，**不经过 operator new**：operator new 在
+ * 直接走 kpoolmemmgr 的负 errno 入口，**不经过 operator new**：operator new 在
  * 内核里失败即 panic_v2，而 ravenfs 核心需要「失败 = 返回 nullptr」才能做
  * 失败原子（prepare/trim、树不动、返回 RC_ERR_STATE）。
  *

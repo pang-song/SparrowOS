@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cerrno>
+
 /* ────────────────────────────────────────────────────────────────────────
  * vfs/namespace.h — 命名空间语义层：rename / link（0.2.0，M4-3/M4-4）
  *
@@ -24,7 +26,7 @@
  *     dentry 状态不变。
  *
  * 错误码口径：0 / -errno（EINVAL/ENOENT/EEXIST/EXDEV/EBUSY/ENOTDIR/
- * EISDIR/EOPNOTSUPP/ENOMEM），不包 KURD。
+ * EISDIR/EOPNOTSUPP/ENOMEM）。
  * ──────────────────────────────────────────────────────────────────────── */
 
 #include <stdint.h>
@@ -50,7 +52,7 @@ int vfs_rename(vfs_view_t* view, const path_t* old_base, const char* old_path,
  *   · 目标已存在（含同一 dentry，即 link /f /f）→ -EEXIST；
  *   · 后端成功后才实例化目标 dentry：它接管源 inode 的一个**额外引用**
  *     （目录条目自己那份引用仍由后端持有）；后端失败时负项保持原样。
- * 错误码口径：0 / -errno，不包 KURD。 */
+ * 错误码口径：0 / -errno。 */
 int vfs_link(vfs_view_t* view, const path_t* old_base, const char* old_path,
              const path_t* new_base, const char* new_path);
 
@@ -66,7 +68,7 @@ int vfs_link(vfs_view_t* view, const path_t* old_base, const char* old_path,
  *   · 父必须是已存在的目录；名字已存在 → -EEXIST；
  *   · 后端分配 LNK inode，目标字节写进 `inode.tree`（与普通文件同一页真相，
  *     `i_size` = 目标长度），成功后由 VFS `d_add` 实例化 dentry。
- * 成功 0；失败 -errno（不包 KURD）。 */
+ * 成功 0；失败 -errno。 */
 int vfs_symlink(vfs_view_t* view, const path_t* base, const char* path,
                 const char* target);
 

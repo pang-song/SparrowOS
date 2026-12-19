@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cerrno>
+
 /* ────────────────────────────────────────────────────────────────────────
  * vfs/namei.h — 路径解析（0.2.0，M2-3a）
  *
@@ -23,7 +25,7 @@
  *   · 不打印、不读用户指针（路径串已由 syscall 层拷进内核）。
  *
  * 错误码口径：`0 / -errno`（`ENOENT/ENOTDIR/ENAMETOOLONG/EINVAL/ELOOP/ENOMEM/
- * EOPNOTSUPP`），不包 KURD。
+ * EOPNOTSUPP`）。
  * ──────────────────────────────────────────────────────────────────────── */
 
 #include <stdint.h>

@@ -25,9 +25,10 @@
  * 另外 rename/link 的全路径解析改带 VFS_WALK_NOFOLLOW：搬的是名字本身，
  * 最终符号链接不展开（与 unlink/rmdir 同口径）。
  *
- * 错误码口径：0 / -errno，不包 KURD。本文件不打印。
+ * 错误码口径：0 / -errno。本文件不打印。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include <cerrno>
 #include "vfs/namespace.h"
 
 #include "vfs/vfs.h"
@@ -59,7 +60,7 @@ int mountpoint_busy(dentry_t* parent, const char* name, uint16_t len)
         count = d->d_mount_count;
     }
     dput(d);
-    return count > 0 ? vfs_err(EBUSY_V) : 0;
+    return count > 0 ? vfs_err(EBUSY) : 0;
 }
 
 /* 名字检查 + 父 sb 快照（不持锁的预检与持锁后的复检共用）。 */
@@ -72,7 +73,7 @@ int resolve_parent_sb(vfs_view_t* view, const path_t* base, const char* path,
 
     if (name_is_dot_or_dotdot(*out_name, *out_len)) {
         path_put(*out_parent);
-        return vfs_err(EINVAL_V);
+        return vfs_err(EINVAL);
     }
     *out_sb = out_parent->mnt->mnt_sb;
     return 0;
@@ -111,7 +112,7 @@ int rename_locked(vfs_view_t* view, const path_t* old_base, const char* old_path
                             &new_len, &new_sb);
     if (ret != 0) goto out;
 
-    if (old_sb != new_sb) { ret = vfs_err(EXDEV_V); goto out; }
+    if (old_sb != new_sb) { ret = vfs_err(EXDEV); goto out; }
 
     /* ── 2. 挂载点保护（源 / 目标都查 parent 侧的 dentry）── */
     ret = mountpoint_busy(opar.dentry, old_name, old_len);
@@ -133,7 +134,7 @@ int rename_locked(vfs_view_t* view, const path_t* old_base, const char* old_path
     old_d = old_p.dentry;
     new_d = new_p.dentry;
     src   = old_d->d_inode;
-    if (src == nullptr) { ret = vfs_err(ENOENT_V); goto out; }
+    if (src == nullptr) { ret = vfs_err(ENOENT); goto out; }
 
     /* 同父同名（同一个 dentry）→ 成功且无副作用。 */
     if (old_d == new_d) { ret = 0; goto out; }
@@ -144,26 +145,26 @@ int rename_locked(vfs_view_t* view, const path_t* old_base, const char* old_path
     if (target != nullptr) {
         const bool target_is_dir = SPARROW_S_ISDIR(target->i_mode);
 
-        if (flags & RENAME_NOREPLACE) { ret = vfs_err(EEXIST_V); goto out; }
+        if (flags & RENAME_NOREPLACE) { ret = vfs_err(EEXIST); goto out; }
 
         /* 硬链接同 inode：rename 成功但不产生变化（两个名字都保留）。 */
         if (target == src && !src_is_dir) { ret = 0; goto out; }
 
-        if (src_is_dir && !target_is_dir) { ret = vfs_err(ENOTDIR_V); goto out; }
-        if (!src_is_dir && target_is_dir) { ret = vfs_err(EISDIR_V); goto out; }
+        if (src_is_dir && !target_is_dir) { ret = vfs_err(ENOTDIR); goto out; }
+        if (!src_is_dir && target_is_dir) { ret = vfs_err(EISDIR); goto out; }
     }
 
     /* ── 4. 目录后代检查：new 的父目录沿 d_parent 链不得走到源 dentry。
      * 覆盖 `rename /a /a/x`（new_dir == /a）与更深的后代。── */
     if (src_is_dir) {
         for (dentry_t* p = npar.dentry; p != nullptr; p = p->d_parent) {
-            if (p == old_d) { ret = vfs_err(EINVAL_V); goto out; }
+            if (p == old_d) { ret = vfs_err(EINVAL); goto out; }
         }
     }
 
     /* ── 5. 后端调用前先分配名字副本：OOM 时真相与 dentry 都未动。── */
     name_buf = new char[static_cast<size_t>(new_len) + 1u];
-    if (!name_buf) { ret = vfs_err(ENOMEM_V); goto out; }
+    if (!name_buf) { ret = vfs_err(ENOMEM); goto out; }
     for (uint16_t i = 0; i < new_len; ++i) name_buf[i] = new_name[i];
     name_buf[new_len] = '\0';
 
@@ -171,7 +172,7 @@ int rename_locked(vfs_view_t* view, const path_t* old_base, const char* old_path
         inode_t* old_dir = opar.dentry->d_inode;
         inode_t* new_dir = npar.dentry->d_inode;
         const inode_ops* iop = old_dir ? old_dir->i_op : nullptr;
-        if (!iop || !iop->rename) { ret = vfs_err(EOPNOTSUPP_V); goto out; }
+        if (!iop || !iop->rename) { ret = vfs_err(EOPNOTSUPP); goto out; }
 
         ret = iop->rename(old_dir, old_d, new_dir, new_d, flags);
         if (ret != 0) goto out;   /* dentry 状态不变；name_buf 在 out 释放 */
@@ -239,7 +240,7 @@ int link_locked(vfs_view_t* view, const path_t* old_base, const char* old_path,
                             &new_len, &new_sb);
     if (ret != 0) goto out;
 
-    if (old_sb != new_sb) { ret = vfs_err(EXDEV_V); goto out; }
+    if (old_sb != new_sb) { ret = vfs_err(EXDEV); goto out; }
 
     /* ── 2. 源：正项、非目录、nlink 未满（NOFOLLOW：link 的是链接本身，
      * Linux `link(2)` 默认不 dereference 符号链接）── */
@@ -248,8 +249,8 @@ int link_locked(vfs_view_t* view, const path_t* old_base, const char* old_path,
 
     old_d = old_p.dentry;
     src   = old_d->d_inode;
-    if (src == nullptr) { ret = vfs_err(ENOENT_V); goto out; }
-    if (SPARROW_S_ISDIR(src->i_mode)) { ret = vfs_err(EPERM_V); goto out; }
+    if (src == nullptr) { ret = vfs_err(ENOENT); goto out; }
+    if (SPARROW_S_ISDIR(src->i_mode)) { ret = vfs_err(EPERM); goto out; }
 
     {
         uint32_t nlink = 0;
@@ -258,7 +259,7 @@ int link_locked(vfs_view_t* view, const path_t* old_base, const char* old_path,
             nlink = src->i_nlink;
         }
         if (nlink == static_cast<uint32_t>(UINT32_MAX)) {
-            ret = vfs_err(EMLINK_V); goto out;
+            ret = vfs_err(EMLINK); goto out;
         }
     }
 
@@ -269,14 +270,14 @@ int link_locked(vfs_view_t* view, const path_t* old_base, const char* old_path,
     if (ret != 0) goto out;
 
     new_d = new_p.dentry;
-    if (new_d->d_inode != nullptr) { ret = vfs_err(EEXIST_V); goto out; }
+    if (new_d->d_inode != nullptr) { ret = vfs_err(EEXIST); goto out; }
 
     /* ── 4. 后端：插入目录条目 + nlink++（失败时目录真相与 dentry 都不变）── */
     {
         inode_t* old_dir = opar.dentry->d_inode;
         inode_t* new_dir = npar.dentry->d_inode;
         const inode_ops* iop = old_dir ? old_dir->i_op : nullptr;
-        if (!iop || !iop->link) { ret = vfs_err(EOPNOTSUPP_V); goto out; }
+        if (!iop || !iop->link) { ret = vfs_err(EOPNOTSUPP); goto out; }
 
         ret = iop->link(old_d, new_dir, new_d);
         if (ret != 0) goto out;   /* 负项保持原样 */
@@ -307,11 +308,11 @@ out:
 int vfs_rename(vfs_view_t* view, const path_t* old_base, const char* old_path,
                const path_t* new_base, const char* new_path, uint32_t flags)
 {
-    if (!view || !old_path || !new_path) return vfs_err(EINVAL_V);
+    if (!view || !old_path || !new_path) return vfs_err(EINVAL);
 
     /* flags 白名单：0 / RENAME_NOREPLACE；EXCHANGE、WHITEOUT 等一律显式拒绝。 */
     if (flags & ~static_cast<uint32_t>(RENAME_NOREPLACE)) {
-        return vfs_err(EOPNOTSUPP_V);
+        return vfs_err(EOPNOTSUPP);
     }
 
     /* 不持锁预检：验证两边的父目录与名字，并挑出命名空间锁所属的 sb。
@@ -334,8 +335,8 @@ int vfs_rename(vfs_view_t* view, const path_t* old_base, const char* old_path,
         if (ret != 0) return ret;
         path_put(npar);
 
-        if (old_sb != new_sb) return vfs_err(EXDEV_V);
-        if (old_sb == nullptr) return vfs_err(ENOENT_V);
+        if (old_sb != new_sb) return vfs_err(EXDEV);
+        if (old_sb == nullptr) return vfs_err(ENOENT);
 
         krwlock_unique_guard g(old_sb->s_vfs_lock);
         return rename_locked(view, old_base, old_path, new_base, new_path, flags);
@@ -347,7 +348,7 @@ int vfs_rename(vfs_view_t* view, const path_t* old_base, const char* old_path,
 int vfs_link(vfs_view_t* view, const path_t* old_base, const char* old_path,
              const path_t* new_base, const char* new_path)
 {
-    if (!view || !old_path || !new_path) return vfs_err(EINVAL_V);
+    if (!view || !old_path || !new_path) return vfs_err(EINVAL);
 
     /* 不持锁预检：父目录 + 名字检查，并挑出命名空间锁所属的 sb。
      * EXDEV 必须在取锁前就判（两个父目录分属不同文件系统）。 */
@@ -369,8 +370,8 @@ int vfs_link(vfs_view_t* view, const path_t* old_base, const char* old_path,
         if (ret != 0) return ret;
         path_put(npar);
 
-        if (old_sb != new_sb) return vfs_err(EXDEV_V);
-        if (old_sb == nullptr) return vfs_err(ENOENT_V);
+        if (old_sb != new_sb) return vfs_err(EXDEV);
+        if (old_sb == nullptr) return vfs_err(ENOENT);
 
         krwlock_unique_guard g(old_sb->s_vfs_lock);
         return link_locked(view, old_base, old_path, new_base, new_path);
@@ -407,17 +408,17 @@ superblock_t* ns_target_sb(vfs_view_t* view, const path_t* base,
 int vfs_symlink(vfs_view_t* view, const path_t* base, const char* path,
                 const char* target)
 {
-    if (!view || !path || !target) return vfs_err(EINVAL_V);
+    if (!view || !path || !target) return vfs_err(EINVAL);
 
     /* 目标长度：0 → -ENOENT（Linux 行为）；超上限 → -ENAMETOOLONG。
      * 在取锁前判：错误不需要任何命名空间状态。 */
     uint32_t tlen = 0;
     while (target[tlen] != '\0') ++tlen;
-    if (tlen == 0) return vfs_err(ENOENT_V);
-    if (tlen > VFS_PATH_MAX - 1) return vfs_err(ENAMETOOLONG_V);
+    if (tlen == 0) return vfs_err(ENOENT);
+    if (tlen > VFS_PATH_MAX - 1) return vfs_err(ENAMETOOLONG);
 
     superblock_t* sb = ns_target_sb(view, base, path);
-    if (!sb) return vfs_err(ENOENT_V);
+    if (!sb) return vfs_err(ENOENT);
 
     krwlock_unique_guard g(sb->s_vfs_lock);
 
@@ -429,12 +430,12 @@ int vfs_symlink(vfs_view_t* view, const path_t* base, const char* path,
 
     if (name_is_dot_or_dotdot(name, nlen)) {
         path_put(par);
-        return vfs_err(EINVAL_V);
+        return vfs_err(EINVAL);
     }
 
     inode_t* pin = par.dentry->d_inode;
     const inode_ops* iop = pin ? pin->i_op : nullptr;
-    if (!iop || !iop->symlink) { path_put(par); return vfs_err(EOPNOTSUPP_V); }
+    if (!iop || !iop->symlink) { path_put(par); return vfs_err(EOPNOTSUPP); }
 
     /* 已存在：缓存正项直接 EEXIST；命中负项不能信（负项只是缓存，§3.5
      * 规则 3），照旧问后端——由后端的 `tmpfs_dir_find` 判重。 */
@@ -443,12 +444,12 @@ int vfs_symlink(vfs_view_t* view, const path_t* base, const char* path,
         if (hit) {
             const bool positive = (hit->d_inode != nullptr);
             dput(hit);
-            if (positive) { path_put(par); return vfs_err(EEXIST_V); }
+            if (positive) { path_put(par); return vfs_err(EEXIST); }
         }
     }
 
     dentry_t* cand = vfs_dentry_alloc(par.dentry->d_sb, par.dentry, name, nlen);
-    if (!cand) { path_put(par); return vfs_err(ENOMEM_V); }
+    if (!cand) { path_put(par); return vfs_err(ENOMEM); }
 
     inode_t* ino = nullptr;
     ret = iop->symlink(pin, cand, target, &ino);
@@ -468,8 +469,8 @@ int vfs_symlink(vfs_view_t* view, const path_t* base, const char* path,
 int vfs_readlink(vfs_view_t* view, const path_t* base, const char* path,
                  char* buf, uint32_t bufsiz)
 {
-    if (!view || !path || !buf) return vfs_err(EINVAL_V);
-    if (bufsiz == 0) return vfs_err(EINVAL_V);
+    if (!view || !path || !buf) return vfs_err(EINVAL);
+    if (bufsiz == 0) return vfs_err(EINVAL);
 
     /* NOFOLLOW：最终符号链接不展开（这正是 readlink 要读的对象）；
      * 中间段照常展开，尾斜杠按目录跟随。路径不存在 → -ENOENT（walk 透传）。 */
@@ -478,13 +479,13 @@ int vfs_readlink(vfs_view_t* view, const path_t* base, const char* path,
     if (ret != 0) return ret;
 
     inode_t* ino = p.dentry->d_inode;
-    if (ino == nullptr) { path_put(p); return vfs_err(ENOENT_V); }
-    if (!SPARROW_S_ISLNK(ino->i_mode)) { path_put(p); return vfs_err(EINVAL_V); }
+    if (ino == nullptr) { path_put(p); return vfs_err(ENOENT); }
+    if (!SPARROW_S_ISLNK(ino->i_mode)) { path_put(p); return vfs_err(EINVAL); }
 
     const inode_ops* iop = ino->i_op;
     if (!iop || !iop->readlink) {
         path_put(p);
-        return vfs_err(EOPNOTSUPP_V);
+        return vfs_err(EOPNOTSUPP);
     }
 
     /* 数据面共享锁（§3.9）：读目标不阻塞其他读者；锁只包后端调用，

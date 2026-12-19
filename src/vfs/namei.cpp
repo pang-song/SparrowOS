@@ -53,8 +53,9 @@
  * 不打印、不读用户指针。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include <cerrno>
 #include "vfs/vfs.h"
-#include "abi/usercall_abi.h"   /* ENOENT_V / ENOTDIR_V / ENAMETOOLONG_V / ELOOP_V ... */
+#include "abi/usercall_abi.h"   /* ENOENT / ENOTDIR / ENAMETOOLONG / ELOOP ... */
 #include "util/lock.h"          /* spinlock_interrupt_about_guard（i_lock 快照 i_size） */
 
 namespace {
@@ -96,10 +97,10 @@ int follow_symlink(vfs_view_t* view, path_t& cur, const char* rest,
 
     inode_t* ino = cur.dentry->d_inode;
     const inode_ops* iop = ino ? ino->i_op : nullptr;
-    if (!iop || !iop->readlink) { ret = vfs_err(EOPNOTSUPP_V); goto out; }
+    if (!iop || !iop->readlink) { ret = vfs_err(EOPNOTSUPP); goto out; }
 
     /* 展开次数上限：40 段链接的链可解析，第 41 次展开 → -ELOOP。 */
-    if (hops >= VFS_MAXSYMLINKS) { ret = vfs_err(ELOOP_V); goto out; }
+    if (hops >= VFS_MAXSYMLINKS) { ret = vfs_err(ELOOP); goto out; }
 
     {
         spinlock_interrupt_about_guard g(ino->i_lock);
@@ -107,19 +108,19 @@ int follow_symlink(vfs_view_t* view, path_t& cur, const char* rest,
     }
     /* 长度为 0 只可能来自损坏的 inode：按超长防御，不返回「0 字节的假成功」。 */
     if (tlen == 0 || tlen >= VFS_PATH_MAX) {
-        ret = vfs_err(ENAMETOOLONG_V);
+        ret = vfs_err(ENAMETOOLONG);
         goto out;
     }
 
     tbuf = new char[static_cast<size_t>(tlen) + 1u];
-    if (!tbuf) { ret = vfs_err(ENOMEM_V); goto out; }
+    if (!tbuf) { ret = vfs_err(ENOMEM); goto out; }
 
     {
         const int n = iop->readlink(cur.dentry, tbuf,
                                     static_cast<uint32_t>(tlen));
         if (n <= 0) {
             /* 后端没读出字节：负值是错误；0 与 i_size 快照矛盾，按超长防御。 */
-            ret = (n < 0) ? n : vfs_err(ENAMETOOLONG_V);
+            ret = (n < 0) ? n : vfs_err(ENAMETOOLONG);
             goto out;
         }
         tlen = static_cast<uint64_t>(n);
@@ -128,12 +129,12 @@ int follow_symlink(vfs_view_t* view, path_t& cur, const char* rest,
 
     while (rest[rest_len] != '\0') ++rest_len;
     if (tlen + rest_len >= VFS_PATH_MAX) {
-        ret = vfs_err(ENAMETOOLONG_V);
+        ret = vfs_err(ENAMETOOLONG);
         goto out;
     }
 
     joined = new char[static_cast<size_t>(tlen) + rest_len + 1u];
-    if (!joined) { ret = vfs_err(ENOMEM_V); goto out; }
+    if (!joined) { ret = vfs_err(ENOMEM); goto out; }
     for (uint64_t i = 0; i < tlen; ++i) joined[i] = tbuf[i];
     for (uint32_t i = 0; i < rest_len; ++i) joined[tlen + i] = rest[i];
     joined[tlen + rest_len] = '\0';
@@ -141,7 +142,7 @@ int follow_symlink(vfs_view_t* view, path_t& cur, const char* rest,
     /* 相对目标以「符号链接所在目录」为基准；绝对目标从 view 根重启。 */
     if (joined[0] != '/') {
         dentry_t* parent = cur.dentry->d_parent;
-        if (parent == nullptr) { ret = vfs_err(EINVAL_V); goto out; }
+        if (parent == nullptr) { ret = vfs_err(EINVAL); goto out; }
         rbase.mnt    = cur.mnt;
         rbase.dentry = parent;
         path_get(rbase);
@@ -166,28 +167,28 @@ out:
 int walk_impl(vfs_view_t* view, const path_t* base, const char* path,
               uint32_t flags, uint32_t hops, path_t* out)
 {
-    if (!view || !path || !out) return vfs_err(EINVAL_V);
+    if (!view || !path || !out) return vfs_err(EINVAL);
 
     uint32_t path_len = 0;
     while (path[path_len] != '\0') ++path_len;
-    if (path_len == 0) return vfs_err(ENOENT_V);   /* 空路径不是「当前目录」 */
+    if (path_len == 0) return vfs_err(ENOENT);   /* 空路径不是「当前目录」 */
 
     const bool trailing_slash = (path[path_len - 1] == '/');
 
     /* ── 起点：绝对路径 / 无 base 都从 view 根起（0.2.0 无 cwd）── */
     path_t cur{};
     if (path[0] == '/' || base == nullptr) {
-        if (view->root == nullptr) return vfs_err(ENOENT_V);   /* no-root */
+        if (view->root == nullptr) return vfs_err(ENOENT);   /* no-root */
         cur.mnt    = view->root;
         cur.dentry = view->root->mnt_root;
     } else {
         if (base->mnt == nullptr || base->dentry == nullptr) {
-            return vfs_err(EINVAL_V);
+            return vfs_err(EINVAL);
         }
         cur.mnt    = base->mnt;
         cur.dentry = base->dentry;
     }
-    if (cur.dentry == nullptr) return vfs_err(ENOENT_V);
+    if (cur.dentry == nullptr) return vfs_err(ENOENT);
 
     /* 解析期间持自己那一组引用；成功时原样转交 *out。 */
     path_get(cur);
@@ -239,13 +240,13 @@ int walk_impl(vfs_view_t* view, const path_t* base, const char* path,
         if ((flags & VFS_WALK_PARENT) && is_last) break;
 
         inode_t* din = cur.dentry->d_inode;
-        if (din == nullptr) { path_put(cur); return vfs_err(ENOENT_V); }
-        if (!SPARROW_S_ISDIR(din->i_mode)) { path_put(cur); return vfs_err(ENOTDIR_V); }
+        if (din == nullptr) { path_put(cur); return vfs_err(ENOENT); }
+        if (!SPARROW_S_ISDIR(din->i_mode)) { path_put(cur); return vfs_err(ENOTDIR); }
 
         superblock_t* sb = din->i_sb;
         if (name_too_long(seg_len, sb)) {
             path_put(cur);
-            return vfs_err(ENAMETOOLONG_V);
+            return vfs_err(ENAMETOOLONG);
         }
         const uint16_t nlen = static_cast<uint16_t>(seg_len);
 
@@ -253,13 +254,13 @@ int walk_impl(vfs_view_t* view, const path_t* base, const char* path,
         dentry_t* child = d_lookup(sb, cur.dentry, seg, nlen);
         if (child == nullptr) {
             dentry_t* cand = vfs_dentry_alloc(sb, cur.dentry, seg, nlen);
-            if (cand == nullptr) { path_put(cur); return vfs_err(ENOMEM_V); }
+            if (cand == nullptr) { path_put(cur); return vfs_err(ENOMEM); }
 
             const inode_ops* iop = din->i_op;
             if (iop == nullptr || iop->lookup == nullptr) {
                 dput(cand);
                 path_put(cur);
-                return vfs_err(EOPNOTSUPP_V);
+                return vfs_err(EOPNOTSUPP);
             }
 
             inode_t* got = nullptr;
@@ -317,8 +318,8 @@ int walk_impl(vfs_view_t* view, const path_t* base, const char* path,
         /* 中间段必须是目录；负项没有 inode，视作不存在。 */
         if (!is_last) {
             inode_t* cin = cur.dentry->d_inode;
-            if (cin == nullptr) { path_put(cur); return vfs_err(ENOENT_V); }
-            if (!SPARROW_S_ISDIR(cin->i_mode)) { path_put(cur); return vfs_err(ENOTDIR_V); }
+            if (cin == nullptr) { path_put(cur); return vfs_err(ENOENT); }
+            if (!SPARROW_S_ISDIR(cin->i_mode)) { path_put(cur); return vfs_err(ENOTDIR); }
         }
     }
 
@@ -330,17 +331,17 @@ int walk_impl(vfs_view_t* view, const path_t* base, const char* path,
         /* 创建语义 + 尾斜杠：路径指向「一个必须是目录的已有对象」，与创建互斥。 */
         if (flags & VFS_WALK_ALLOW_NEGATIVE) {
             path_put(cur);
-            return vfs_err(EISDIR_V);
+            return vfs_err(EISDIR);
         }
-        if (!is_dir) { path_put(cur); return vfs_err(ENOTDIR_V); }
+        if (!is_dir) { path_put(cur); return vfs_err(ENOTDIR); }
     }
 
     if (!have_inode) {
-        if (!(flags & VFS_WALK_ALLOW_NEGATIVE)) { path_put(cur); return vfs_err(ENOENT_V); }
-        if (flags & VFS_WALK_DIRECTORY)        { path_put(cur); return vfs_err(ENOENT_V); }
+        if (!(flags & VFS_WALK_ALLOW_NEGATIVE)) { path_put(cur); return vfs_err(ENOENT); }
+        if (flags & VFS_WALK_DIRECTORY)        { path_put(cur); return vfs_err(ENOENT); }
     } else if ((flags & VFS_WALK_DIRECTORY) && !is_dir) {
         path_put(cur);
-        return vfs_err(ENOTDIR_V);
+        return vfs_err(ENOTDIR);
     }
 
     /* 成功：这一组引用转交调用者（path_put 由调用者成对调用）。 */
@@ -359,7 +360,7 @@ int vfs_path_walk(vfs_view_t* view, const path_t* base, const char* path,
         out->mnt    = nullptr;
         out->dentry = nullptr;
     }
-    if (!view || !path || !out) return vfs_err(EINVAL_V);
+    if (!view || !path || !out) return vfs_err(EINVAL);
     return walk_impl(view, base, path, flags, 0, out);
 }
 
@@ -377,20 +378,20 @@ int vfs_path_parent(vfs_view_t* view, const path_t* base, const char* path,
     if (out_len) *out_len = 0;
 
     if (!view || !path || !out_parent || !out_name || !out_len) {
-        return vfs_err(EINVAL_V);
+        return vfs_err(EINVAL);
     }
 
     uint32_t path_len = 0;
     while (path[path_len] != '\0') ++path_len;
-    if (path_len == 0) return vfs_err(EINVAL_V);
+    if (path_len == 0) return vfs_err(EINVAL);
     /* 末尾斜杠 = 要求「已存在的目录」，与 mkdir/unlink/create 的名字语义互斥。 */
-    if (path[path_len - 1] == '/') return vfs_err(EINVAL_V);
+    if (path[path_len - 1] == '/') return vfs_err(EINVAL);
 
     /* 最后一段：从串尾往前找最后一个 '/'。 */
     uint32_t start = path_len;
     while (start > 0 && path[start - 1] != '/') --start;
     const uint32_t name_len = path_len - start;
-    if (name_len == 0) return vfs_err(EINVAL_V);   /* 全斜杠（理论上已被上面拦住） */
+    if (name_len == 0) return vfs_err(EINVAL);   /* 全斜杠（理论上已被上面拦住） */
 
     /* 父目录：PARENT 标志让 walk 停在最后一段之前（"." / ".." 仍会被规范化）。
      * 中间段的符号链接照常展开；最终段不查，故不会在这里展开。 */
@@ -400,17 +401,17 @@ int vfs_path_parent(vfs_view_t* view, const path_t* base, const char* path,
     inode_t* pin = out_parent->dentry->d_inode;
     if (pin == nullptr) {                      /* 父是负项：不存在 */
         path_put(*out_parent);
-        return vfs_err(ENOENT_V);
+        return vfs_err(ENOENT);
     }
     if (!SPARROW_S_ISDIR(pin->i_mode)) {       /* mkdir under 普通文件 → ENOTDIR */
         path_put(*out_parent);
-        return vfs_err(ENOTDIR_V);
+        return vfs_err(ENOTDIR);
     }
     /* 名字上限是后端能力（tmpfs 255 / RavenFS 552），不是 VFS 常量。
      * 先按 uint32 判，再窄化，避免截断后漏判。 */
     if (name_len > pin->i_sb->s_max_name_len || name_len > 0xFFFFu) {
         path_put(*out_parent);
-        return vfs_err(ENAMETOOLONG_V);
+        return vfs_err(ENAMETOOLONG);
     }
 
     *out_name = path + start;      /* 指向调用者的路径串内部，不拷贝（§冻结接口） */

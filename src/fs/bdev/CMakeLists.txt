@@ -14,7 +14,7 @@
 #   · bdev_ops.cpp       inode_ops（readpage_paddr/read_kernel）与 file_ops
 #                        （read/write/fsync/ioctl/release）
 #
-# 本模块不加 -DPRINT_OUT：不打印，错误经返回值（KURD/负 errno）上抛。
+# 本模块不加 -DPRINT_OUT：不打印，错误经负 errno 返回值上抛。
 # =====================================================
 
 set(Bdev_SOURCE

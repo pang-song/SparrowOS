@@ -41,7 +41,6 @@
 #include "util/uuid.h"
 
 #include "Scheduler/kthread_abi.h"
-#include "abi/os_error_definitions.h"
 #include "ktime.h"
 
 #include <stdarg.h>

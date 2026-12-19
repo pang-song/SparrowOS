@@ -19,6 +19,7 @@
  * 错误码：`0 / -errno`；本文件无 klog 输出。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include <cerrno>
 #include "vfs/vfs.h"
 #include "vfs/cwd.h"
 #include "abi/usercall_abi.h"
@@ -71,13 +72,13 @@ int vfs_chdir(vfs_view_t* view, const path_t* base, const char* path, path_t* ou
         out->mnt    = nullptr;
         out->dentry = nullptr;
     }
-    if (!view || !path || !out) return vfs_err(EINVAL_V);
+    if (!view || !path || !out) return vfs_err(EINVAL);
 
     /* 相对路径的 base 必须属于本 view；否则 cwd 是别的命名空间的东西
      * （进程 view 被换掉 / 调用方传错），按「不存在」处理，防跨 view 走。 */
     if (path[0] != '/' && base != nullptr) {
-        if (base->mnt == nullptr || base->dentry == nullptr) return vfs_err(ENOENT_V);
-        if (base->mnt->mnt_view != view) return vfs_err(ENOENT_V);
+        if (base->mnt == nullptr || base->dentry == nullptr) return vfs_err(ENOENT);
+        if (base->mnt->mnt_view != view) return vfs_err(ENOENT);
     }
 
     /* VFS_WALK_DIRECTORY：终局非目录 → -ENOTDIR；空路径 → -ENOENT；
@@ -92,9 +93,9 @@ int vfs_path_to_string(const vfs_view_t* view, const path_t& p, char* buf, uint6
 {
     if (out_len) *out_len = 0;
 
-    if (!view || !buf) return vfs_err(EINVAL_V);
-    if (p.mnt == nullptr || p.dentry == nullptr) return vfs_err(ENOENT_V);
-    if (p.mnt->mnt_view != view) return vfs_err(ENOENT_V);
+    if (!view || !buf) return vfs_err(EINVAL);
+    if (p.mnt == nullptr || p.dentry == nullptr) return vfs_err(ENOENT);
+    if (p.mnt->mnt_view != view) return vfs_err(ENOENT);
 
     /* ── 第一遍：量长度 ──
      * 绝对路径 = "/" + 分量用 '/' 连接。n 个分量时长度 = Σlen + max(n,1)；
@@ -106,20 +107,20 @@ int vfs_path_to_string(const vfs_view_t* view, const path_t& p, char* buf, uint6
     for (;;) {
         if (!cursor_next(c)) break;
         if (c.dentry->d_name == nullptr || c.dentry->d_name_len == 0) {
-            return vfs_err(EINVAL_V);
+            return vfs_err(EINVAL);
         }
         total += c.dentry->d_name_len;
         ++count;
 
         c.dentry = c.dentry->d_parent;
-        if (c.dentry == nullptr) return vfs_err(ELOOP_V);
+        if (c.dentry == nullptr) return vfs_err(ELOOP);
     }
 
     total += (count == 0) ? 1 : count;
     const uint64_t bytes_needed = total + 1;   /* 含结尾 NUL */
 
     if (out_len) *out_len = bytes_needed;
-    if (size < bytes_needed) return vfs_err(ERANGE_V);
+    if (size < bytes_needed) return vfs_err(ERANGE);
 
     /* ── 第二遍：从尾向前填 ──
      * 游标从 cwd 向上走，正好是路径的逆序；把每个名字写进 pos 之前，再补
@@ -148,7 +149,7 @@ int vfs_path_to_string(const vfs_view_t* view, const path_t& p, char* buf, uint6
         pos = 0;
     }
 
-    if (pos != 0) return vfs_err(EINVAL_V);   /* 内部不变量破裂：不是合法路径 */
+    if (pos != 0) return vfs_err(EINVAL);   /* 内部不变量破裂：不是合法路径 */
     return 0;
 }
 

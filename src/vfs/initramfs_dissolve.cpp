@@ -34,6 +34,7 @@
  * 变为 boot-only / dangling after B4 release，运行期不得再读。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include <cerrno>
 #include "vfs/initramfs_dissolve.h"
 
 #include <new>
@@ -131,7 +132,7 @@ int write_file_contents(file_t* f, const uint8_t* data, uint64_t size)
         if (chunk > kWriteChunk) chunk = kWriteChunk;
         const int64_t n = vfs_write(f, data + done, chunk);
         if (n < 0) return static_cast<int>(n);
-        if (n == 0) return -static_cast<int>(EIO_V);
+        if (n == 0) return -static_cast<int>(EIO);
         done += static_cast<uint64_t>(n);
     }
     return 0;
@@ -175,25 +176,25 @@ int scan_tree(const initramfs_v2_view& v2, char* path,
         uint32_t name_len = 0;
         if (!name_len_checked(name, &name_len)) {
             init_printk("[vfs] initramfs dissolve: invalid/too-long name\n");
-            return -static_cast<int>(ENAMETOOLONG_V);
+            return -static_cast<int>(ENAMETOOLONG);
         }
 
         const uint32_t parent_len = fr.path_len;
         uint32_t child_len = 0;
         if (!build_child_path(path, parent_len, name, name_len, &child_len)) {
             init_printk("[vfs] initramfs dissolve: path exceeds VFS_PATH_MAX\n");
-            return -static_cast<int>(ENAMETOOLONG_V);
+            return -static_cast<int>(ENAMETOOLONG);
         }
 
         if (SPARROW_S_ISDIR(ino.mode)) {
             if (!add_sat_u64(st->dirs, 1, &st->dirs)) {
                 init_printk("[vfs] initramfs dissolve: dir count overflow\n");
-                return -static_cast<int>(EOVERFLOW_V);
+                return -static_cast<int>(EOVERFLOW);
             }
             if (depth >= kMaxDissolveDepth) {
                 init_printk("[vfs] initramfs dissolve: tree depth exceeds %u\n",
                        static_cast<unsigned>(kMaxDissolveDepth));
-                return -static_cast<int>(ENAMETOOLONG_V);
+                return -static_cast<int>(ENAMETOOLONG);
             }
             frames[depth].inode_index = de.inode_index;
             frames[depth].next_child  = 0;
@@ -215,7 +216,7 @@ int scan_tree(const initramfs_v2_view& v2, char* path,
             !add_sat_u64(st->bytes, ino.size, &st->bytes) ||
             !add_sat_u64(st->data_pages, pages, &st->data_pages)) {
             init_printk("[vfs] initramfs dissolve: file/page count overflow\n");
-            return -static_cast<int>(EOVERFLOW_V);
+            return -static_cast<int>(EOVERFLOW);
         }
         path[parent_len] = '\0';
     }
@@ -251,13 +252,13 @@ int create_tree(vfs_view_t* view, const initramfs_v2_view& v2, char* path,
         uint32_t name_len = 0;
         if (!name_len_checked(name, &name_len)) {
             init_printk("[vfs] initramfs dissolve: invalid/too-long name\n");
-            return -static_cast<int>(ENAMETOOLONG_V);
+            return -static_cast<int>(ENAMETOOLONG);
         }
         const uint32_t parent_len = fr.path_len;
         uint32_t child_len = 0;
         if (!build_child_path(path, parent_len, name, name_len, &child_len)) {
             init_printk("[vfs] initramfs dissolve: path exceeds VFS_PATH_MAX\n");
-            return -static_cast<int>(ENAMETOOLONG_V);
+            return -static_cast<int>(ENAMETOOLONG);
         }
 
         const uint32_t perm = ino.mode & INITRAMFS_V1_PERM_MASK;
@@ -277,12 +278,12 @@ int create_tree(vfs_view_t* view, const initramfs_v2_view& v2, char* path,
             }
             if (!add_sat_u64(st->dirs, 1, &st->dirs)) {
                 init_printk("[vfs] initramfs dissolve: dir count overflow\n");
-                return -static_cast<int>(EOVERFLOW_V);
+                return -static_cast<int>(EOVERFLOW);
             }
             if (depth >= kMaxDissolveDepth) {
                 init_printk("[vfs] initramfs dissolve: tree depth exceeds %u\n",
                        static_cast<unsigned>(kMaxDissolveDepth));
-                return -static_cast<int>(ENAMETOOLONG_V);
+                return -static_cast<int>(ENAMETOOLONG);
             }
             frames[depth].inode_index = de.inode_index;
             frames[depth].next_child  = 0;
@@ -325,7 +326,7 @@ int create_tree(vfs_view_t* view, const initramfs_v2_view& v2, char* path,
         if (!add_sat_u64(st->files, 1, &st->files) ||
             !add_sat_u64(st->bytes, ino.size, &st->bytes)) {
             init_printk("[vfs] initramfs dissolve: file/byte count overflow\n");
-            return -static_cast<int>(EOVERFLOW_V);
+            return -static_cast<int>(EOVERFLOW);
         }
         path[parent_len] = '\0';
     }
@@ -338,7 +339,7 @@ int initramfs_dissolve(vfs_view_t* view)
 {
     if (view == nullptr || view->root == nullptr) {
         init_printk("[vfs] initramfs dissolve: view/root is null\n");
-        return -static_cast<int>(EINVAL_V);
+        return -static_cast<int>(EINVAL);
     }
 
     /* 1) 读 movable 资产：base_ppn / 真实 file_size（非页对齐） */
@@ -347,7 +348,7 @@ int initramfs_dissolve(vfs_view_t* view)
         e->kind != ASSET_KIND_MOVABLE_FILE ||
         e->desc_size != sizeof(movable_file_entry_t)) {
         init_printk("[vfs] initramfs dissolve: initramfs asset missing/invalid\n");
-        return -static_cast<int>(EINVAL_V);
+        return -static_cast<int>(EINVAL);
     }
     const movable_file_entry_t file =
         *static_cast<const movable_file_entry_t*>(e->data);
@@ -355,12 +356,12 @@ int initramfs_dissolve(vfs_view_t* view)
         file.base_ppn > (~static_cast<uint64_t>(0) >> 12)) {
         init_printk("[vfs] initramfs dissolve: invalid base_ppn=0x%llx\n",
                static_cast<unsigned long long>(file.base_ppn));
-        return -static_cast<int>(EINVAL_V);
+        return -static_cast<int>(EINVAL);
     }
     if (file.size < sizeof(initramfs_header_v1)) {
         init_printk("[vfs] initramfs dissolve: image size %llu too small\n",
                static_cast<unsigned long long>(file.size));
-        return -static_cast<int>(EINVAL_V);
+        return -static_cast<int>(EINVAL);
     }
 
     const uint64_t base_pa = file.base_ppn << 12;
@@ -372,13 +373,13 @@ int initramfs_dissolve(vfs_view_t* view)
     if (!initramfs_validate(img, file.size, &v2)) {
         init_printk("[vfs] initramfs dissolve: validate failed: %s\n",
                initramfs_last_error());
-        return -static_cast<int>(EINVAL_V);
+        return -static_cast<int>(EINVAL);
     }
     if (v2.header == nullptr || v2.inodes == nullptr ||
         v2.dentries == nullptr || v2.image_base != img ||
         v2.loaded_bytes != file.size) {
         init_printk("[vfs] initramfs dissolve: validate rejected non-v2 image\n");
-        return -static_cast<int>(EINVAL_V);
+        return -static_cast<int>(EINVAL);
     }
 
     /* 根 inode 元数据与 tmpfs 固定根（DIR|0755, uid=0, gid=0）对齐检查：
@@ -398,13 +399,13 @@ int initramfs_dissolve(vfs_view_t* view)
     uint64_t max_inodes = 0;
     if (!vfs_kshell_view_limits(&max_pages, &max_inodes)) {
         init_printk("[vfs] initramfs dissolve: kshell_view limits unavailable\n");
-        return -static_cast<int>(EINVAL_V);
+        return -static_cast<int>(EINVAL);
     }
 
     char* path = new char[VFS_PATH_MAX];
     if (path == nullptr) {
         init_printk("[vfs] initramfs dissolve: path buffer alloc failed\n");
-        return -static_cast<int>(ENOMEM_V);
+        return -static_cast<int>(ENOMEM);
     }
 
     dissolve_stats plan{};
@@ -424,7 +425,7 @@ int initramfs_dissolve(vfs_view_t* view)
         !add_sat_u64(need_inodes, 3, &need_inodes)) {
         init_printk("[vfs] initramfs dissolve: budget overflow\n");
         delete[] path;
-        return -static_cast<int>(EOVERFLOW_V);
+        return -static_cast<int>(EOVERFLOW);
     }
     if (need_inodes > max_inodes || plan.data_pages > max_pages) {
         init_printk("[vfs] initramfs dissolve: budget insufficient "
@@ -435,7 +436,7 @@ int initramfs_dissolve(vfs_view_t* view)
                static_cast<unsigned long long>(plan.data_pages),
                static_cast<unsigned long long>(max_pages));
         delete[] path;
-        return -static_cast<int>(ENOSPC_V);
+        return -static_cast<int>(ENOSPC);
     }
 
     /* 4) 建树（同一套遍历；失败立即返回负 -errno，由调用方 halt） */
@@ -475,7 +476,7 @@ int initramfs_release()
         e->kind != ASSET_KIND_MOVABLE_FILE ||
         e->desc_size != sizeof(movable_file_entry_t)) {
         init_printk("[vfs] initramfs release failed: movable asset missing/invalid\n");
-        return -static_cast<int>(EINVAL_V);
+        return -static_cast<int>(EINVAL);
     }
     const movable_file_entry_t file =
         *static_cast<const movable_file_entry_t*>(e->data);
@@ -483,18 +484,18 @@ int initramfs_release()
         file.base_ppn > (~static_cast<uint64_t>(0) >> 12)) {
         init_printk("[vfs] initramfs release failed: invalid base_ppn=0x%llx\n",
                     static_cast<unsigned long long>(file.base_ppn));
-        return -static_cast<int>(EINVAL_V);
+        return -static_cast<int>(EINVAL);
     }
     if (file.size == 0) {
         init_printk("[vfs] initramfs release failed: empty asset size\n");
-        return -static_cast<int>(EINVAL_V);
+        return -static_cast<int>(EINVAL);
     }
 
     constexpr uint64_t kPage = 4096;
     if (file.size > ~static_cast<uint64_t>(0) - (kPage - 1)) {
         init_printk("[vfs] initramfs release failed: size overflow size=0x%llx\n",
                     static_cast<unsigned long long>(file.size));
-        return -static_cast<int>(EOVERFLOW_V);
+        return -static_cast<int>(EOVERFLOW);
     }
     const uint64_t base_pa = file.base_ppn << 12;
     const uint64_t ramfs_size = (file.size + (kPage - 1)) & ~(kPage - 1);
@@ -503,18 +504,18 @@ int initramfs_release()
                     "base=0x%llx ramfs_size=0x%llx\n",
                     static_cast<unsigned long long>(base_pa),
                     static_cast<unsigned long long>(ramfs_size));
-        return -static_cast<int>(EOVERFLOW_V);
+        return -static_cast<int>(EOVERFLOW);
     }
     const uint64_t img_end = base_pa + ramfs_size;
     if (img_end > ~static_cast<uint64_t>(0) - (kPage - 1)) {
         init_printk("[vfs] initramfs release failed: align_up overflow\n");
-        return -static_cast<int>(EOVERFLOW_V);
+        return -static_cast<int>(EOVERFLOW);
     }
     const uint64_t ramfs_lo = base_pa & ~(kPage - 1);
     const uint64_t ramfs_hi = (img_end + (kPage - 1)) & ~(kPage - 1);
     if (ramfs_hi <= ramfs_lo) {
         init_printk("[vfs] initramfs release failed: empty page range\n");
-        return -static_cast<int>(EINVAL_V);
+        return -static_cast<int>(EINVAL);
     }
     const uint64_t len = ramfs_hi - ramfs_lo;
     const uint64_t pages = len >> 12;
@@ -546,7 +547,7 @@ int initramfs_release()
                     static_cast<unsigned>(actual),
                     static_cast<unsigned long long>(bad_pa),
                     query_ok ? "" : " (state_query failed)");
-        return -static_cast<int>(EIO_V);
+        return -static_cast<int>(EIO);
     }
 
     const uint64_t free_pages_before =
@@ -559,7 +560,7 @@ int initramfs_release()
                     static_cast<unsigned long long>(ramfs_lo),
                     static_cast<unsigned long long>(len),
                     static_cast<unsigned long long>(pages), fk);
-        return -static_cast<int>(EIO_V);
+        return -static_cast<int>(EIO);
     }
     const uint64_t free_pages_after =
         FreePagesAllocator::get_free_bytes() >> 12;
@@ -576,7 +577,7 @@ int initramfs_release()
                         free_pages_after >= free_pages_before
                             ? free_pages_after - free_pages_before : 0),
                     static_cast<unsigned long long>(pages));
-        return -static_cast<int>(EIO_V);
+        return -static_cast<int>(EIO);
     }
 
     init_printk("[vfs] initramfs released: pa=0x%llx pages=%llu bytes=%llu "

@@ -28,6 +28,7 @@
  *   [INFO] kglog: ok path=%s bytes=%llu records=%llu
  *   [ERROR] kglog: reason=%s detail=%s
  */
+#include <cerrno>
 #include "shell/kshell_v2.h"
 #include "log/exec_log_slice.h"
 #include "util/OS_utils.h"            // strlen_in_kernel / strncmp_in_kernel
@@ -168,12 +169,12 @@ void print_flush_result(exec_log_slice& out, const flush_result& r)
               r.detail[0] != '\0' ? r.detail : "-");
 }
 
-KURD_t cmd_log(const line_t* line, exec_log_slice& out)
+int cmd_log(const line_t* line, exec_log_slice& out)
 {
     if (line->token_count < 2) {
         out.print(klog::level::ERROR,
                   "log: usage: log <status|mount|flush>\n");
-        return KURD_t{};
+        return 0;
     }
 
     const token_t& sub = line->tokens[1];
@@ -189,49 +190,49 @@ KURD_t cmd_log(const line_t* line, exec_log_slice& out)
         if (line->token_count != 2) {
             out.print(klog::level::ERROR,
                       "log status: usage: log status\n");
-            return KURD_t{};
+            return 0;
         }
         print_status(out);
-        return KURD_t{};
+        return 0;
     }
 
     if (is_mount) {
         if (line->token_count != 2) {
             out.print(klog::level::ERROR,
                       "log mount: usage: log mount\n");
-            return KURD_t{};
+            return 0;
         }
-        if (refuse_if_dump_active(out, "log mount")) return KURD_t{};
+        if (refuse_if_dump_active(out, "log mount")) return 0;
         const log_state before = status().state;
         mount_now();
         print_mount_result(out, before);
-        return KURD_t{};
+        return 0;
     }
 
     if (is_flush) {
         if (line->token_count != 2) {
             out.print(klog::level::ERROR,
                       "log flush: usage: log flush\n");
-            return KURD_t{};
+            return 0;
         }
-        if (refuse_if_dump_active(out, "log flush")) return KURD_t{};
+        if (refuse_if_dump_active(out, "log flush")) return 0;
         print_flush_result(out, flush_now());
-        return KURD_t{};
+        return 0;
     }
 
     out.print(klog::level::ERROR,
               "log: unknown subcommand (want status|mount|flush)\n");
-    return KURD_t{};
+    return 0;
 }
 
-KURD_t cmd_kglog(const line_t* line, exec_log_slice& out)
+int cmd_kglog(const line_t* line, exec_log_slice& out)
 {
     if (line->token_count > 2) {
         out.print(klog::level::ERROR,
                   "kglog: usage: kglog [<X:><abs path>]\n");
-        return KURD_t{};
+        return 0;
     }
-    if (refuse_if_dump_active(out, "kglog")) return KURD_t{};
+    if (refuse_if_dump_active(out, "kglog")) return 0;
     const char* spec = nullptr;
     if (line->token_count == 2) {
         spec = line->tokens[1].str;
@@ -250,7 +251,7 @@ KURD_t cmd_kglog(const line_t* line, exec_log_slice& out)
                   r.reason[0] != '\0' ? r.reason : "-",
                   r.detail[0] != '\0' ? r.detail : "-");
     }
-    return KURD_t{};
+    return 0;
 }
 
 /**
@@ -262,11 +263,11 @@ KURD_t cmd_kglog(const line_t* line, exec_log_slice& out)
  * `shutdown` 会让人以为它会断电，故改名为 `reset`；日志收尾（drain/commit/
  * umount）不变，仍属本命令的前半段。
  */
-KURD_t cmd_reset(const line_t* line, exec_log_slice& out)
+int cmd_reset(const line_t* line, exec_log_slice& out)
 {
     (void)line;
 
-    if (refuse_if_dump_active(out, "reset")) return KURD_t{};
+    if (refuse_if_dump_active(out, "reset")) return 0;
     const shutdown_result r = shutdown_finalize();
 
     char l_state[192];
@@ -311,16 +312,20 @@ KURD_t cmd_reset(const line_t* line, exec_log_slice& out)
     __builtin_unreachable();
 }
 
+KSH_V2_INT_HANDLER(cmd_log_legacy, cmd_log)
+KSH_V2_INT_HANDLER(cmd_kglog_legacy, cmd_kglog)
+KSH_V2_INT_HANDLER(cmd_reset_legacy, cmd_reset)
+
 const kshell_v2_cmd_t g_rfs_log_v2_command_table[] = {
     {"log",
      "RavenFS kernel log volume <status|mount|flush>",
-     cmd_log, command_risk_level_t::SAFE, false},
+     cmd_log_legacy, command_risk_level_t::SAFE, false},
     {"kglog",
      "Dump kernel ring to <X:>/abs (default_kglog_path when omitted)",
-     cmd_kglog, command_risk_level_t::SAFE, false},
+     cmd_kglog_legacy, command_risk_level_t::SAFE, false},
     {"reset",
      "Finalize kernel log volume, then reset (never returns to kshell)",
-     cmd_reset, command_risk_level_t::DANGEROUS, true},
+     cmd_reset_legacy, command_risk_level_t::DANGEROUS, true},
 };
 
 } // namespace

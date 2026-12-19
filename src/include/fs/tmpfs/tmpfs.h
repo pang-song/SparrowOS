@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cerrno>
+
 /* ────────────────────────────────────────────────────────────────────────
  * fs/tmpfs/tmpfs.h — tmpfs（0.2.0）公共入口：常量 / mount 参数 / 后端能力表
  *
@@ -37,7 +39,7 @@ struct tmpfs_mount_opts_t {
  *   · opts == nullptr / max_pages == 0 / max_inodes == 0 → -EINVAL；
  *   · 非根 mountpoint 由 vfs_mount 统一回 -EOPNOTSUPP（M2 只有根挂载）；
  *   · 成功：*out 是 mount，view->root == *out。
- * 错误码口径：0 / -errno（不包 KURD）。 */
+ * 错误码口径：0 / -errno。 */
 int vfs_mount_tmpfs(vfs_view_t* view, const char* mountpoint,
                     const tmpfs_mount_opts_t* opts, vfsmount_t** out);
 

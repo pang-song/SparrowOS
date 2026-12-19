@@ -8,9 +8,10 @@
 //
 // 全局状态是纯 POD（path_t 两指针）静态零初始化，无 C++ 全局构造函数。
 // ════════════════════════════════════════════════════════════════
+#include <cerrno>
 #include "shell/kshell_cwd.h"
 
-#include "abi/usercall_abi.h"   // EINVAL_V / ENOENT_V
+#include "abi/usercall_abi.h"   // EINVAL / ENOENT
 #include "vfs/cwd.h"            // vfs_chdir / vfs_path_to_string
 #include "vfs/kshell_view.h"    // vfs_kshell_view_borrow
 #include "vfs/view.h"           // vfs_view_t（->root）
@@ -50,11 +51,11 @@ const path_t* borrow()
 
 int chdir(const char* path)
 {
-    if (path == nullptr) return cwd_err(EINVAL_V);
+    if (path == nullptr) return cwd_err(EINVAL);
 
     vfs_view_t* view = vfs_kshell_view_borrow();
-    if (view == nullptr || view->root == nullptr) return cwd_err(ENOENT_V);
-    if (g_cwd.mnt == nullptr || g_cwd.dentry == nullptr) return cwd_err(ENOENT_V);
+    if (view == nullptr || view->root == nullptr) return cwd_err(ENOENT);
+    if (g_cwd.mnt == nullptr || g_cwd.dentry == nullptr) return cwd_err(ENOENT);
 
     /* 锁外解析：base = 当前会话 cwd；成功时 newcwd 自带引用。 */
     path_t newcwd{};
@@ -76,8 +77,8 @@ int get(char* buf, uint64_t size, uint64_t* out_len)
     if (out_len != nullptr) *out_len = 0;
 
     vfs_view_t* view = vfs_kshell_view_borrow();
-    if (view == nullptr || view->root == nullptr) return cwd_err(ENOENT_V);
-    if (g_cwd.mnt == nullptr || g_cwd.dentry == nullptr) return cwd_err(ENOENT_V);
+    if (view == nullptr || view->root == nullptr) return cwd_err(ENOENT);
+    if (g_cwd.mnt == nullptr || g_cwd.dentry == nullptr) return cwd_err(ENOENT);
 
     return vfs_path_to_string(view, g_cwd, buf, size, out_len);
 }

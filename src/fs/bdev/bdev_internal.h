@@ -1,20 +1,14 @@
 #pragma once
 
+#include <cerrno>
+
 /* fs/bdev/bdev_internal.h — bdev 模块内部跨 TU 声明（不对外暴露）
  * 落点：src/fs/bdev/；不属于公共头，不放进 src/include。 */
 
 #include <stdint.h>
+#include <cerrno>
 
-#include "abi/os_error_definitions.h"
 #include "fs/bdev/bdev.h"
-
-/* ── 内部 KURD 失败构造（沿用既有 module_code::VFS + OS_* 通用 reason，
- * 不新增 module/event/reason 拓扑；成功用 KURD_t{} / raw 0）── */
-inline KURD_t bdev_kurd_fail(uint16_t reason)
-{
-    return KURD_t(result_code::FAIL, reason, module_code::VFS, 0, 0,
-                  level_code::ERROR, err_domain::FILE_SYSTEM);
-}
 
 /* ── registry 侧内部辅助 ── */
 void bdev_inode_free_pages(inode_t* ino);

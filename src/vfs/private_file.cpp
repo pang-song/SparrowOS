@@ -25,11 +25,8 @@
  *   · release 不反向重入 host.lock（判定/摘除各取一次短锁，放锁后才调
  *     FPA free / vfs_inode_put / delete）。
  *
- * 失败 KURD（D14 测试期）：
- *   复用现有 UMMU FETCH_PAGE 类 reason（ummu_fetch_page_error），不自造新
- *   module/event/reason 拓扑；源读取负 errno 保留在注释/变量语义中。
- *   TODO(0.2 收尾: KURD 统一编排清算)：届时把源读取负 errno 正式映射为 KURD
- *   并写入日志。
+ * 错误码：统一 0 / 负 errno；页加载失败归并见各函数契约（源读取失败
+ *   归并 -EIO 等），不回写源 inode。
  * ──────────────────────────────────────────────────────────────────────── */
 
 #include <new>   /* ::operator new / ::operator delete（chunk 记录） */
@@ -434,7 +431,7 @@ bool private_file_range_ok(content_host_t* h, uint64_t off, uint64_t len)
  * 旧路径（可写 VMA / 通用）：不创建 BORROWED alias，保持原私有复制；
  * 但命中原有 BORROWED alias 时须验证源仍 RESIDENT 再 pin。
  * 成功返回已 pin 的 chunk，*out_rc = FETCH_PAGE success；
- * 失败返回 nullptr 并写错误 KURD，不产生 pin。 */
+ * 失败返回负 errno（*out 置 nullptr），不产生 pin。 */
 int private_file_chunk_load_or_found(content_host_t* h, uint64_t off,
                                      chunk** out)
 {

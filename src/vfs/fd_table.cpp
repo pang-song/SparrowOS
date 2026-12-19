@@ -16,12 +16,13 @@
  *    rb 节点分配失败 → -ENOMEM（不是 key 已存在）。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include <cerrno>
 #include "vfs/fd_table.h"
 
 #include "Scheduler/process.h"
 #include "vfs/file.h"
 
-#include "abi/usercall_abi.h"   /* EINVAL_V / EBADF_V / EMFILE_V / ENOMEM_V */
+#include "abi/usercall_abi.h"   /* EINVAL / EBADF / EMFILE / ENOMEM */
 
 namespace {
 
@@ -50,7 +51,7 @@ inline bool fd_in_range(int fd)
 int vfs_fd_alloc(process* p, file_t* file, int* out_fd)
 {
     if (p == nullptr || file == nullptr || out_fd == nullptr)
-        return fd_errno(EINVAL_V);
+        return fd_errno(EINVAL);
 
     uint32_t fd = VFS_FD_FIRST;
     {
@@ -61,9 +62,9 @@ int vfs_fd_alloc(process* p, file_t* file, int* out_fd)
             if (fd >= VFS_FD_LIMIT) break;  /* 编号耗尽（理论路径） */
         }
         /* 表空时循环不进；键恰为 0..n-1 时循环走完后 fd = n。 */
-        if (fd >= VFS_FD_LIMIT) return fd_errno(EMFILE_V);
+        if (fd >= VFS_FD_LIMIT) return fd_errno(EMFILE);
         /* 已经确认 fd 空位：失败只可能是节点分配失败 → ENOMEM。 */
-        if (!p->fds.insert(fd, file)) return fd_errno(ENOMEM_V);
+        if (!p->fds.insert(fd, file)) return fd_errno(ENOMEM);
     }
 
     *out_fd = static_cast<int>(fd);
@@ -72,12 +73,12 @@ int vfs_fd_alloc(process* p, file_t* file, int* out_fd)
 
 int vfs_fd_get(process* p, int fd, file_t** out)
 {
-    if (p == nullptr || out == nullptr) return fd_errno(EINVAL_V);
-    if (!fd_in_range(fd)) return fd_errno(EBADF_V);
+    if (p == nullptr || out == nullptr) return fd_errno(EINVAL);
+    if (!fd_in_range(fd)) return fd_errno(EBADF);
 
     kmutex_guard g(p->fd_lock);
     file_t** slot = p->fds.find(static_cast<uint32_t>(fd));
-    if (slot == nullptr || *slot == nullptr) return fd_errno(EBADF_V);
+    if (slot == nullptr || *slot == nullptr) return fd_errno(EBADF);
 
     vfs_file_get(*slot);   /* 锁内只取引用，不 put、不做 I/O */
     *out = *slot;
@@ -86,17 +87,17 @@ int vfs_fd_get(process* p, int fd, file_t** out)
 
 int vfs_fd_close(process* p, int fd)
 {
-    if (p == nullptr) return fd_errno(EINVAL_V);
-    if (!fd_in_range(fd)) return fd_errno(EBADF_V);
+    if (p == nullptr) return fd_errno(EINVAL);
+    if (!fd_in_range(fd)) return fd_errno(EBADF);
 
     file_t* file = nullptr;
     {
         kmutex_guard g(p->fd_lock);
         file_t** slot = p->fds.find(static_cast<uint32_t>(fd));
-        if (slot == nullptr || *slot == nullptr) return fd_errno(EBADF_V);
+        if (slot == nullptr || *slot == nullptr) return fd_errno(EBADF);
 
         file = *slot;
-        if (!p->fds.remove(static_cast<uint32_t>(fd))) return fd_errno(EBADF_V);
+        if (!p->fds.remove(static_cast<uint32_t>(fd))) return fd_errno(EBADF);
     }
 
     /* 0.2.2.5 S3：仅在 f_count 完全归 1（本表项是最后引用）时调用可选

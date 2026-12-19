@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cerrno>
+
 /* ────────────────────────────────────────────────────────────────────────
  * vfs/mount.h — vfsmount_t：挂载点 → sb 的桥（0.2.0，M1-3）
  *
@@ -92,7 +94,7 @@ struct mount_view_hooks {
  *   view 引用）。根挂载的 `mnt_mountpoint` 为 null，故按「根 dentry」查
  *   不到它——调用方按 `view->root->mnt_root` 判根。
  *
- * 错误码口径：VFS 内部统一 `0 / -errno`，不包 KURD。
+ * 错误码口径：VFS 内部统一 `0 / -errno`。
  */
 int         vfs_mount(vfs_view_t* view, const char* mountpoint,
                       superblock_t* sb, vfsmount_t** out);

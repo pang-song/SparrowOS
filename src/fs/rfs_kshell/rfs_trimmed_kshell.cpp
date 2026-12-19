@@ -11,6 +11,7 @@
  * 句柄表 / 64 KiB 静态 I/O 缓冲都在本模块（命令级配额，无锁，只有 kshell 线程）；
  * 文件句柄只是一个 u64：(generation << 10) | slot。
  */
+#include <cerrno>
 #include "shell/kshell_v2.h"
 #include "shell/kshell_commands.h"
 #include "log/exec_log_slice.h"
@@ -386,13 +387,13 @@ void cmd_vol(exec_log_slice& out)
 }
 
 // ── mount ──────────────────────────────────────────────────────────────
-KURD_t cmd_mount(const line_t* line, exec_log_slice& out)
+int cmd_mount(const line_t* line, exec_log_slice& out)
 {
     if (line->token_count < 3) {
         out.print(klog::level::ERROR,
                   "rfs_trimmed mount: usage: rfs_trimmed mount <dev> "
                   "[as X:]\n");
-        return KURD_t{};
+        return 0;
     }
 
     char dev[64];
@@ -400,7 +401,7 @@ KURD_t cmd_mount(const line_t* line, exec_log_slice& out)
         out.print(klog::level::ERROR,
                   "rfs_trimmed mount: %.32s: bad_device_spec\n",
                   line->tokens[2].str);
-        return KURD_t{};
+        return 0;
     }
 
     char letter = 0;
@@ -409,26 +410,26 @@ KURD_t cmd_mount(const line_t* line, exec_log_slice& out)
             out.print(klog::level::ERROR,
                       "rfs_trimmed mount: usage: rfs_trimmed mount "
                       "<dev> [as X:]\n");
-            return KURD_t{};
+            return 0;
         }
         if (!parse_letter_token(line->tokens[4], &letter)) {
             out.print(klog::level::ERROR,
                       "rfs_trimmed mount: %.8s: bad_device_spec "
                       "(want letter X:)\n",
                       line->tokens[4].str);
-            return KURD_t{};
+            return 0;
         }
         if (line->token_count > 5) {
             out.print(klog::level::ERROR,
                       "rfs_trimmed mount: usage: rfs_trimmed mount "
                       "<dev> [as X:]\n");
-            return KURD_t{};
+            return 0;
         }
     }
 
     // 参数先在本地校验完，再问确认：非法拼法不该弹危险命令确认。
     if (!kshell_v2::confirm_subcommand("rfs_trimmed mount")) {
-        return KURD_t{};
+        return 0;
     }
 
     mount_result r = mount_volume(dev, letter);
@@ -441,31 +442,31 @@ KURD_t cmd_mount(const line_t* line, exec_log_slice& out)
             out.print(klog::level::ERROR,
                       "rfs_trimmed mount: %s: %s\n", dev, r.reason);
         }
-        return KURD_t{};
+        return 0;
     }
 
     const volume_slot* s = slot_for_letter(r.letter);
     if (s == nullptr) {
         out.print(klog::level::ERROR,
                   "rfs_trimmed mount: %s: volume_gone\n", dev);
-        return KURD_t{};
+        return 0;
     }
     out.print(klog::level::INFO,
               "rfs_trimmed mount: ok letter=%c win=%s label=%s uuid=%s "
               "lbs=%u lbas=%llu\n",
               s->letter, s->win_name, s->label, s->uuid,
               (unsigned)s->lbs, (unsigned long long)s->capacity_lbas);
-    return KURD_t{};
+    return 0;
 }
 
 // ── mount_uuid：按 UUID 挂载（S1 诊断动词，供日志层上线前验证 D14）────────
-KURD_t cmd_mount_uuid(const line_t* line, exec_log_slice& out)
+int cmd_mount_uuid(const line_t* line, exec_log_slice& out)
 {
     if (line->token_count < 3) {
         out.print(klog::level::ERROR,
                   "rfs_trimmed mount_uuid: usage: rfs_trimmed mount_uuid "
                   "<uuid> [as X:]\n");
-        return KURD_t{};
+        return 0;
     }
 
     char uuid_text[64];
@@ -473,7 +474,7 @@ KURD_t cmd_mount_uuid(const line_t* line, exec_log_slice& out)
         out.print(klog::level::ERROR,
                   "rfs_trimmed mount_uuid: %.40s: bad_uuid\n",
                   line->tokens[2].str);
-        return KURD_t{};
+        return 0;
     }
 
     char letter = 0;
@@ -482,25 +483,25 @@ KURD_t cmd_mount_uuid(const line_t* line, exec_log_slice& out)
             out.print(klog::level::ERROR,
                       "rfs_trimmed mount_uuid: usage: rfs_trimmed mount_uuid "
                       "<uuid> [as X:]\n");
-            return KURD_t{};
+            return 0;
         }
         if (!parse_letter_token(line->tokens[4], &letter)) {
             out.print(klog::level::ERROR,
                       "rfs_trimmed mount_uuid: %.8s: bad_device_spec "
                       "(want letter X:)\n",
                       line->tokens[4].str);
-            return KURD_t{};
+            return 0;
         }
         if (line->token_count > 5) {
             out.print(klog::level::ERROR,
                       "rfs_trimmed mount_uuid: usage: rfs_trimmed mount_uuid "
                       "<uuid> [as X:]\n");
-            return KURD_t{};
+            return 0;
         }
     }
 
     if (!kshell_v2::confirm_subcommand("rfs_trimmed mount_uuid")) {
-        return KURD_t{};
+        return 0;
     }
 
     mount_result r = mount_volume_by_uuid(uuid_text, letter);
@@ -514,21 +515,21 @@ KURD_t cmd_mount_uuid(const line_t* line, exec_log_slice& out)
                       "rfs_trimmed mount_uuid: %s: %s\n",
                       uuid_text, r.reason);
         }
-        return KURD_t{};
+        return 0;
     }
 
     const volume_slot* s = slot_for_letter(r.letter);
     if (s == nullptr) {
         out.print(klog::level::ERROR,
                   "rfs_trimmed mount_uuid: %s: volume_gone\n", uuid_text);
-        return KURD_t{};
+        return 0;
     }
     out.print(klog::level::INFO,
               "rfs_trimmed mount_uuid: ok letter=%c win=%s label=%s uuid=%s "
               "lbs=%u lbas=%llu\n",
               s->letter, s->win_name, s->label, s->uuid,
               (unsigned)s->lbs, (unsigned long long)s->capacity_lbas);
-    return KURD_t{};
+    return 0;
 }
 
 // ── umount ─────────────────────────────────────────────────────────────
@@ -555,13 +556,13 @@ void list_volume_handles(exec_log_slice& out, uint32_t vol_index)
     }
 }
 
-KURD_t cmd_umount(const line_t* line, exec_log_slice& out)
+int cmd_umount(const line_t* line, exec_log_slice& out)
 {
     if (line->token_count < 3) {
         out.print(klog::level::ERROR,
                   "rfs_trimmed umount: usage: rfs_trimmed umount "
                   "<X:> [--force]\n");
-        return KURD_t{};
+        return 0;
     }
 
     char letter = 0;
@@ -572,7 +573,7 @@ KURD_t cmd_umount(const line_t* line, exec_log_slice& out)
                   "rfs_trimmed umount: %.16s: bad_device_spec "
                   "(want letter X:)\n",
                   line->tokens[2].str);
-        return KURD_t{};
+        return 0;
     }
 
     bool force = false;
@@ -581,20 +582,20 @@ KURD_t cmd_umount(const line_t* line, exec_log_slice& out)
             out.print(klog::level::ERROR,
                       "rfs_trimmed umount: usage: rfs_trimmed umount "
                       "<X:> [--force]\n");
-            return KURD_t{};
+            return 0;
         }
         force = true;
         if (line->token_count > 4) {
             out.print(klog::level::ERROR,
                       "rfs_trimmed umount: usage: rfs_trimmed umount "
                       "<X:> [--force]\n");
-            return KURD_t{};
+            return 0;
         }
     }
 
     // 参数校验在确认之前（同 mount）。
     if (!kshell_v2::confirm_subcommand("rfs_trimmed umount")) {
-        return KURD_t{};
+        return 0;
     }
 
     umount_result r = umount_letter(letter, force);
@@ -603,7 +604,7 @@ KURD_t cmd_umount(const line_t* line, exec_log_slice& out)
         if (strcmp_in_kernel(r.reason, "handles_open") == 0) {
             list_volume_handles(out, (uint32_t)(letter - 'A'));
         }
-        return KURD_t{};
+        return 0;
     }
     out.print(klog::level::INFO, "rfs_trimmed umount: ok letter=%c win=%s\n",
               r.letter, r.win_name);
@@ -614,15 +615,15 @@ KURD_t cmd_umount(const line_t* line, exec_log_slice& out)
                   "rfs_trimmed umount: force closed=%u failed=%u\n",
                   (unsigned)r.closed_handles, (unsigned)r.failed_closes);
     }
-    return KURD_t{};
+    return 0;
 }
 
 // ── open / close / handles ─────────────────────────────────────────────
-KURD_t cmd_open(const line_t* line, exec_log_slice& out)
+int cmd_open(const line_t* line, exec_log_slice& out)
 {
     if (line->token_count != 3) {
         print_usage(out, "open", "rfs_trimmed open <X:path>");
-        return KURD_t{};
+        return 0;
     }
 
     char sel[224];
@@ -633,28 +634,28 @@ KURD_t cmd_open(const line_t* line, exec_log_slice& out)
     if (path_token_too_long(line->tokens[2])) {
         print_error(out, "open", sel, "path_too_long",
                     "limit=191 bytes after X:");
-        return KURD_t{};
+        return 0;
     }
     if (!parse_vol_path(line->tokens[2], &letter, path, sizeof(path))) {
         print_error(out, "open", sel, "bad_device_spec",
                     "want X:/absolute/path");
-        return KURD_t{};
+        return 0;
     }
 
     volume_slot* vs = nullptr;
-    if (!fetch_volume(out, "open", sel, letter, &vs)) return KURD_t{};
+    if (!fetch_volume(out, "open", sel, letter, &vs)) return 0;
     if (vs->fs == nullptr) {
         print_error(out, "open", sel, "volume_gone");
-        return KURD_t{};
+        return 0;
     }
 
     // open 可能创建文件 → 写盘动词，参数校验完再问确认。
-    if (!kshell_v2::confirm_subcommand("rfs_trimmed open")) return KURD_t{};
+    if (!kshell_v2::confirm_subcommand("rfs_trimmed open")) return 0;
 
     living_file_t f = vs->fs->open(path);
     if (f.err < 0) {
         print_rc_error(out, "open", sel, f.err);
-        return KURD_t{};
+        return 0;
     }
 
     uint32_t slot_index = 0;
@@ -662,7 +663,7 @@ KURD_t cmd_open(const line_t* line, exec_log_slice& out)
         // 表满：刚打开的句柄必须立刻关掉，否则 entity 里留下孤儿。
         f.fs->close(f);
         print_error(out, "open", sel, "handle_table_full");
-        return KURD_t{};
+        return 0;
     }
 
     uint64_t handle = 0;
@@ -670,7 +671,7 @@ KURD_t cmd_open(const line_t* line, exec_log_slice& out)
                      &handle) != handle_state::ok) {
         f.fs->close(f);
         print_error(out, "open", sel, "handle_table_full");
-        return KURD_t{};
+        return 0;
     }
     ++vs->open_handles;
 
@@ -682,14 +683,14 @@ KURD_t cmd_open(const line_t* line, exec_log_slice& out)
               "path=%s size=%lld\n",
               (unsigned long long)handle, letter, vs->win_name,
               (unsigned long long)f.d_ino, path, (long long)size);
-    return KURD_t{};
+    return 0;
 }
 
-KURD_t cmd_close(const line_t* line, exec_log_slice& out)
+int cmd_close(const line_t* line, exec_log_slice& out)
 {
     if (line->token_count != 3) {
         print_usage(out, "close", "rfs_trimmed close <h>");
-        return KURD_t{};
+        return 0;
     }
 
     char sel[32];
@@ -698,25 +699,25 @@ KURD_t cmd_close(const line_t* line, exec_log_slice& out)
     uint64_t h = 0;
     if (!token_num(line->tokens[2], &h)) {
         print_error(out, "close", sel, "bad_handle");
-        return KURD_t{};
+        return 0;
     }
 
     handle_slot* hs = nullptr;
     volume_slot* vs = nullptr;
-    if (!fetch_handle(out, "close", sel, h, &hs, &vs)) return KURD_t{};
+    if (!fetch_handle(out, "close", sel, h, &hs, &vs)) return 0;
 
     /* 外部钉住的句柄只能由持有者解钉后再 close（v2.2 D13）。 */
     if (hs->hold != hold_owner::none) {
         out.print(klog::level::ERROR,
                   "rfs_trimmed close: %s: handle_held (owner=%s)\n",
                   sel, hold_owner_name(hs->hold));
-        return KURD_t{};
+        return 0;
     }
 
     const int rc = vs->fs->close(hs->file);
     if (rc < 0) {
         print_rc_error(out, "close", sel, rc);
-        return KURD_t{};
+        return 0;
     }
 
     handle_free(h);
@@ -724,7 +725,7 @@ KURD_t cmd_close(const line_t* line, exec_log_slice& out)
 
     out.print(klog::level::INFO, "rfs_trimmed close: ok handle=%llu\n",
               (unsigned long long)h);
-    return KURD_t{};
+    return 0;
 }
 
 void cmd_handles(exec_log_slice& out)
@@ -742,11 +743,11 @@ void cmd_handles(exec_log_slice& out)
 }
 
 // ── stat ───────────────────────────────────────────────────────────────
-KURD_t cmd_stat(const line_t* line, exec_log_slice& out)
+int cmd_stat(const line_t* line, exec_log_slice& out)
 {
     if (line->token_count != 3) {
         print_usage(out, "stat", "rfs_trimmed stat <h>");
-        return KURD_t{};
+        return 0;
     }
 
     char sel[32];
@@ -755,12 +756,12 @@ KURD_t cmd_stat(const line_t* line, exec_log_slice& out)
     uint64_t h = 0;
     if (!token_num(line->tokens[2], &h)) {
         print_error(out, "stat", sel, "bad_handle");
-        return KURD_t{};
+        return 0;
     }
 
     handle_slot* hs = nullptr;
     volume_slot* vs = nullptr;
-    if (!fetch_handle(out, "stat", sel, h, &hs, &vs)) return KURD_t{};
+    if (!fetch_handle(out, "stat", sel, h, &hs, &vs)) return 0;
 
     /* entity 没有 stat：size 由 lseek(cur) → lseek(end) → lseek(set) 换算，
      * 期间会短暂移动游标，最后必须还原到进入时的位置。 */
@@ -768,17 +769,17 @@ KURD_t cmd_stat(const line_t* line, exec_log_slice& out)
     const int64_t cur = f.fs->lseek(f, 0, ravenfs_entity_t::seek_cur);
     if (cur < 0) {
         print_rc_error(out, "stat", sel, (int)cur);
-        return KURD_t{};
+        return 0;
     }
     const int64_t end = f.fs->lseek(f, 0, ravenfs_entity_t::seek_end);
     if (end < 0) {
         f.fs->lseek(f, cur, ravenfs_entity_t::seek_set);  // 尽力还原
         print_rc_error(out, "stat", sel, (int)end);
-        return KURD_t{};
+        return 0;
     }
     if (f.fs->lseek(f, cur, ravenfs_entity_t::seek_set) < 0) {
         print_rc_error(out, "stat", sel, -(int)RC_ERR_STATE);
-        return KURD_t{};
+        return 0;
     }
 
     out.print(klog::level::INFO,
@@ -787,15 +788,15 @@ KURD_t cmd_stat(const line_t* line, exec_log_slice& out)
               (unsigned long long)h, vs->letter, hs->path,
               (unsigned long long)f.d_ino, (long long)end, (long long)cur,
               vol_state_name(vs->state));
-    return KURD_t{};
+    return 0;
 }
 
 // ── read / pread / write / pwrite ──────────────────────────────────────
-KURD_t cmd_read(const line_t* line, exec_log_slice& out)
+int cmd_read(const line_t* line, exec_log_slice& out)
 {
     if (line->token_count != 4) {
         print_usage(out, "read", "rfs_trimmed read <h> <len>");
-        return KURD_t{};
+        return 0;
     }
 
     char sel[32];
@@ -805,37 +806,37 @@ KURD_t cmd_read(const line_t* line, exec_log_slice& out)
     uint64_t len = 0;
     if (!token_num(line->tokens[2], &h)) {
         print_error(out, "read", sel, "bad_handle");
-        return KURD_t{};
+        return 0;
     }
     if (!token_num(line->tokens[3], &len)) {
         print_error(out, "read", sel, "bad_len");
-        return KURD_t{};
+        return 0;
     }
     if (len > kIoBytes) {
         print_error(out, "read", sel, "too_large", "limit=65536");
-        return KURD_t{};
+        return 0;
     }
 
     handle_slot* hs = nullptr;
     volume_slot* vs = nullptr;
-    if (!fetch_handle(out, "read", sel, h, &hs, &vs)) return KURD_t{};
+    if (!fetch_handle(out, "read", sel, h, &hs, &vs)) return 0;
 
     const int64_t n = vs->fs->read(hs->file, g_io, len);
     if (n < 0) {
         print_rc_error(out, "read", sel, (int)n);
-        return KURD_t{};
+        return 0;
     }
     out.print(klog::level::INFO, "rfs_trimmed read: ok handle=%llu bytes=%lld\n",
               (unsigned long long)h, (long long)n);
     dump_hex(out, g_io, (uint64_t)n < kDumpBytes ? (uint64_t)n : kDumpBytes);
-    return KURD_t{};
+    return 0;
 }
 
-KURD_t cmd_pread(const line_t* line, exec_log_slice& out)
+int cmd_pread(const line_t* line, exec_log_slice& out)
 {
     if (line->token_count != 5) {
         print_usage(out, "pread", "rfs_trimmed pread <h> <off> <len>");
-        return KURD_t{};
+        return 0;
     }
 
     char sel[32];
@@ -846,35 +847,35 @@ KURD_t cmd_pread(const line_t* line, exec_log_slice& out)
     uint64_t len = 0;
     if (!token_num(line->tokens[2], &h)) {
         print_error(out, "pread", sel, "bad_handle");
-        return KURD_t{};
+        return 0;
     }
     if (!token_num(line->tokens[3], &off)) {
         print_error(out, "pread", sel, "bad_offset");
-        return KURD_t{};
+        return 0;
     }
     if (!token_num(line->tokens[4], &len)) {
         print_error(out, "pread", sel, "bad_len");
-        return KURD_t{};
+        return 0;
     }
     if (len > kIoBytes) {
         print_error(out, "pread", sel, "too_large", "limit=65536");
-        return KURD_t{};
+        return 0;
     }
 
     handle_slot* hs = nullptr;
     volume_slot* vs = nullptr;
-    if (!fetch_handle(out, "pread", sel, h, &hs, &vs)) return KURD_t{};
+    if (!fetch_handle(out, "pread", sel, h, &hs, &vs)) return 0;
 
     const int64_t n = vs->fs->pread(hs->file, g_io, len, off);
     if (n < 0) {
         print_rc_error(out, "pread", sel, (int)n);
-        return KURD_t{};
+        return 0;
     }
     out.print(klog::level::INFO,
               "rfs_trimmed pread: ok handle=%llu bytes=%lld\n",
               (unsigned long long)h, (long long)n);
     dump_hex(out, g_io, (uint64_t)n < kDumpBytes ? (uint64_t)n : kDumpBytes);
-    return KURD_t{};
+    return 0;
 }
 
 /// write/pwrite 的确定性图案：默认 0x5A，byte 参数 1..255 循环填充。
@@ -894,11 +895,11 @@ void fill_pattern(unsigned char* buf, uint64_t len, unsigned char byte)
     for (uint64_t i = 0; i < len; ++i) buf[i] = byte;
 }
 
-KURD_t cmd_write(const line_t* line, exec_log_slice& out)
+int cmd_write(const line_t* line, exec_log_slice& out)
 {
     if (line->token_count < 4 || line->token_count > 5) {
         print_usage(out, "write", "rfs_trimmed write <h> <len> [byte]");
-        return KURD_t{};
+        return 0;
     }
 
     char sel[32];
@@ -909,44 +910,44 @@ KURD_t cmd_write(const line_t* line, exec_log_slice& out)
     unsigned char pattern = 0x5A;
     if (!token_num(line->tokens[2], &h)) {
         print_error(out, "write", sel, "bad_handle");
-        return KURD_t{};
+        return 0;
     }
     if (!token_num(line->tokens[3], &len)) {
         print_error(out, "write", sel, "bad_len");
-        return KURD_t{};
+        return 0;
     }
     if (!parse_pattern(line, 4, &pattern)) {
         print_error(out, "write", sel, "bad_len", "byte in 1..255");
-        return KURD_t{};
+        return 0;
     }
     if (len > kIoBytes) {
         print_error(out, "write", sel, "too_large", "limit=65536");
-        return KURD_t{};
+        return 0;
     }
 
     handle_slot* hs = nullptr;
     volume_slot* vs = nullptr;
-    if (!fetch_handle(out, "write", sel, h, &hs, &vs)) return KURD_t{};
+    if (!fetch_handle(out, "write", sel, h, &hs, &vs)) return 0;
 
-    if (!kshell_v2::confirm_subcommand("rfs_trimmed write")) return KURD_t{};
+    if (!kshell_v2::confirm_subcommand("rfs_trimmed write")) return 0;
 
     fill_pattern(g_io, len, pattern);
     const int64_t n = vs->fs->write(hs->file, g_io, len);
     if (n < 0) {
         print_rc_error(out, "write", sel, (int)n);
-        return KURD_t{};
+        return 0;
     }
     out.print(klog::level::INFO, "rfs_trimmed write: ok handle=%llu bytes=%lld\n",
               (unsigned long long)h, (long long)n);
-    return KURD_t{};
+    return 0;
 }
 
-KURD_t cmd_pwrite(const line_t* line, exec_log_slice& out)
+int cmd_pwrite(const line_t* line, exec_log_slice& out)
 {
     if (line->token_count < 5 || line->token_count > 6) {
         print_usage(out, "pwrite",
                     "rfs_trimmed pwrite <h> <off> <len> [byte]");
-        return KURD_t{};
+        return 0;
     }
 
     char sel[32];
@@ -958,49 +959,49 @@ KURD_t cmd_pwrite(const line_t* line, exec_log_slice& out)
     unsigned char pattern = 0x5A;
     if (!token_num(line->tokens[2], &h)) {
         print_error(out, "pwrite", sel, "bad_handle");
-        return KURD_t{};
+        return 0;
     }
     if (!token_num(line->tokens[3], &off)) {
         print_error(out, "pwrite", sel, "bad_offset");
-        return KURD_t{};
+        return 0;
     }
     if (!token_num(line->tokens[4], &len)) {
         print_error(out, "pwrite", sel, "bad_len");
-        return KURD_t{};
+        return 0;
     }
     if (!parse_pattern(line, 5, &pattern)) {
         print_error(out, "pwrite", sel, "bad_len", "byte in 1..255");
-        return KURD_t{};
+        return 0;
     }
     if (len > kIoBytes) {
         print_error(out, "pwrite", sel, "too_large", "limit=65536");
-        return KURD_t{};
+        return 0;
     }
 
     handle_slot* hs = nullptr;
     volume_slot* vs = nullptr;
-    if (!fetch_handle(out, "pwrite", sel, h, &hs, &vs)) return KURD_t{};
+    if (!fetch_handle(out, "pwrite", sel, h, &hs, &vs)) return 0;
 
-    if (!kshell_v2::confirm_subcommand("rfs_trimmed pwrite")) return KURD_t{};
+    if (!kshell_v2::confirm_subcommand("rfs_trimmed pwrite")) return 0;
 
     fill_pattern(g_io, len, pattern);
     const int64_t n = vs->fs->pwrite(hs->file, g_io, len, off);
     if (n < 0) {
         print_rc_error(out, "pwrite", sel, (int)n);
-        return KURD_t{};
+        return 0;
     }
     out.print(klog::level::INFO,
               "rfs_trimmed pwrite: ok handle=%llu bytes=%lld\n",
               (unsigned long long)h, (long long)n);
-    return KURD_t{};
+    return 0;
 }
 
 // ── seek / trunc / punch ───────────────────────────────────────────────
-KURD_t cmd_seek(const line_t* line, exec_log_slice& out)
+int cmd_seek(const line_t* line, exec_log_slice& out)
 {
     if (line->token_count < 4 || line->token_count > 5) {
         print_usage(out, "seek", "rfs_trimmed seek <h> <off> [set|cur|end]");
-        return KURD_t{};
+        return 0;
     }
 
     char sel[32];
@@ -1010,11 +1011,11 @@ KURD_t cmd_seek(const line_t* line, exec_log_slice& out)
     uint64_t uoff = 0;
     if (!token_num(line->tokens[2], &h)) {
         print_error(out, "seek", sel, "bad_handle");
-        return KURD_t{};
+        return 0;
     }
     if (!token_num(line->tokens[3], &uoff) || uoff > 0x7FFFFFFFFFFFFFFFull) {
         print_error(out, "seek", sel, "bad_offset");
-        return KURD_t{};
+        return 0;
     }
 
     int whence = ravenfs_entity_t::seek_set;
@@ -1028,30 +1029,30 @@ KURD_t cmd_seek(const line_t* line, exec_log_slice& out)
         } else {
             print_error(out, "seek", sel, "bad_offset",
                         "whence is set|cur|end");
-            return KURD_t{};
+            return 0;
         }
     }
 
     handle_slot* hs = nullptr;
     volume_slot* vs = nullptr;
-    if (!fetch_handle(out, "seek", sel, h, &hs, &vs)) return KURD_t{};
+    if (!fetch_handle(out, "seek", sel, h, &hs, &vs)) return 0;
 
     const int64_t cur = vs->fs->lseek(hs->file, (int64_t)uoff, whence);
     if (cur < 0) {
         print_rc_error(out, "seek", sel, (int)cur);
-        return KURD_t{};
+        return 0;
     }
     out.print(klog::level::INFO,
               "rfs_trimmed seek: ok handle=%llu cursor=%lld\n",
               (unsigned long long)h, (long long)cur);
-    return KURD_t{};
+    return 0;
 }
 
-KURD_t cmd_trunc(const line_t* line, exec_log_slice& out)
+int cmd_trunc(const line_t* line, exec_log_slice& out)
 {
     if (line->token_count != 4) {
         print_usage(out, "trunc", "rfs_trimmed trunc <h> <size>");
-        return KURD_t{};
+        return 0;
     }
 
     char sel[32];
@@ -1061,35 +1062,35 @@ KURD_t cmd_trunc(const line_t* line, exec_log_slice& out)
     uint64_t size = 0;
     if (!token_num(line->tokens[2], &h)) {
         print_error(out, "trunc", sel, "bad_handle");
-        return KURD_t{};
+        return 0;
     }
     if (!token_num(line->tokens[3], &size)) {
         print_error(out, "trunc", sel, "bad_len");
-        return KURD_t{};
+        return 0;
     }
 
     handle_slot* hs = nullptr;
     volume_slot* vs = nullptr;
-    if (!fetch_handle(out, "trunc", sel, h, &hs, &vs)) return KURD_t{};
+    if (!fetch_handle(out, "trunc", sel, h, &hs, &vs)) return 0;
 
-    if (!kshell_v2::confirm_subcommand("rfs_trimmed trunc")) return KURD_t{};
+    if (!kshell_v2::confirm_subcommand("rfs_trimmed trunc")) return 0;
 
     const int rc = vs->fs->truncate(hs->file, size);
     if (rc < 0) {
         print_rc_error(out, "trunc", sel, rc);
-        return KURD_t{};
+        return 0;
     }
     out.print(klog::level::INFO,
               "rfs_trimmed trunc: ok handle=%llu size=%lld\n",
               (unsigned long long)h, (long long)size);
-    return KURD_t{};
+    return 0;
 }
 
-KURD_t cmd_punch(const line_t* line, exec_log_slice& out)
+int cmd_punch(const line_t* line, exec_log_slice& out)
 {
     if (line->token_count != 5) {
         print_usage(out, "punch", "rfs_trimmed punch <h> <off> <len>");
-        return KURD_t{};
+        return 0;
     }
 
     char sel[32];
@@ -1100,41 +1101,41 @@ KURD_t cmd_punch(const line_t* line, exec_log_slice& out)
     uint64_t len = 0;
     if (!token_num(line->tokens[2], &h)) {
         print_error(out, "punch", sel, "bad_handle");
-        return KURD_t{};
+        return 0;
     }
     if (!token_num(line->tokens[3], &off)) {
         print_error(out, "punch", sel, "bad_offset");
-        return KURD_t{};
+        return 0;
     }
     if (!token_num(line->tokens[4], &len)) {
         print_error(out, "punch", sel, "bad_len");
-        return KURD_t{};
+        return 0;
     }
 
     handle_slot* hs = nullptr;
     volume_slot* vs = nullptr;
-    if (!fetch_handle(out, "punch", sel, h, &hs, &vs)) return KURD_t{};
+    if (!fetch_handle(out, "punch", sel, h, &hs, &vs)) return 0;
 
-    if (!kshell_v2::confirm_subcommand("rfs_trimmed punch")) return KURD_t{};
+    if (!kshell_v2::confirm_subcommand("rfs_trimmed punch")) return 0;
 
     const int rc = vs->fs->punch_hole(hs->file, off, len);
     if (rc < 0) {
         print_rc_error(out, "punch", sel, rc);
-        return KURD_t{};
+        return 0;
     }
     out.print(klog::level::INFO,
               "rfs_trimmed punch: ok handle=%llu off=%llu len=%llu\n",
               (unsigned long long)h, (unsigned long long)off,
               (unsigned long long)len);
-    return KURD_t{};
+    return 0;
 }
 
 // ── mkdir / sync ───────────────────────────────────────────────────────
-KURD_t cmd_mkdir(const line_t* line, exec_log_slice& out)
+int cmd_mkdir(const line_t* line, exec_log_slice& out)
 {
     if (line->token_count != 3) {
         print_usage(out, "mkdir", "rfs_trimmed mkdir <X:path>");
-        return KURD_t{};
+        return 0;
     }
 
     char sel[224];
@@ -1145,37 +1146,37 @@ KURD_t cmd_mkdir(const line_t* line, exec_log_slice& out)
     if (path_token_too_long(line->tokens[2])) {
         print_error(out, "mkdir", sel, "path_too_long",
                     "limit=191 bytes after X:");
-        return KURD_t{};
+        return 0;
     }
     if (!parse_vol_path(line->tokens[2], &letter, path, sizeof(path))) {
         print_error(out, "mkdir", sel, "bad_device_spec",
                     "want X:/absolute/path");
-        return KURD_t{};
+        return 0;
     }
 
     volume_slot* vs = nullptr;
-    if (!fetch_volume(out, "mkdir", sel, letter, &vs)) return KURD_t{};
+    if (!fetch_volume(out, "mkdir", sel, letter, &vs)) return 0;
     if (vs->fs == nullptr) {
         print_error(out, "mkdir", sel, "volume_gone");
-        return KURD_t{};
+        return 0;
     }
 
     // 幂等、不删数据 → 无需确认（草案 §6.2）。
     const int rc = vs->fs->mkdir(path);
     if (rc < 0) {
         print_rc_error(out, "mkdir", sel, rc);
-        return KURD_t{};
+        return 0;
     }
     out.print(klog::level::INFO, "rfs_trimmed mkdir: ok win=%s path=%s\n",
               vs->win_name, path);
-    return KURD_t{};
+    return 0;
 }
 
-KURD_t cmd_sync(const line_t* line, exec_log_slice& out)
+int cmd_sync(const line_t* line, exec_log_slice& out)
 {
     if (line->token_count != 3) {
         print_usage(out, "sync", "rfs_trimmed sync <X:>");
-        return KURD_t{};
+        return 0;
     }
 
     char sel[16];
@@ -1184,24 +1185,24 @@ KURD_t cmd_sync(const line_t* line, exec_log_slice& out)
     char letter = 0;
     if (!parse_letter_token(line->tokens[2], &letter)) {
         print_error(out, "sync", sel, "bad_device_spec", "want letter X:");
-        return KURD_t{};
+        return 0;
     }
 
     volume_slot* vs = nullptr;
-    if (!fetch_volume(out, "sync", sel, letter, &vs)) return KURD_t{};
+    if (!fetch_volume(out, "sync", sel, letter, &vs)) return 0;
     if (vs->fs == nullptr) {
         print_error(out, "sync", sel, "volume_gone");
-        return KURD_t{};
+        return 0;
     }
 
     const int rc = vs->fs->sync();
     if (rc < 0) {
         print_rc_error(out, "sync", sel, rc);
-        return KURD_t{};
+        return 0;
     }
     out.print(klog::level::INFO, "rfs_trimmed sync: ok win=%s\n",
               vs->win_name);
-    return KURD_t{};
+    return 0;
 }
 
 // ── dump：整卷转储（独立线程；kshell 只负责生成/观察/收尸）─────────────
@@ -1236,7 +1237,7 @@ void dump_log_line(void* ctx, const char* line)
         c->out->print(klog::level::INFO, "dump| %s\n", line);
 }
 
-KURD_t cmd_dump(const line_t* line, exec_log_slice& out)
+int cmd_dump(const line_t* line, exec_log_slice& out)
 {
     /* 每个 dump 子命令都先尝试收尸：死线程 + 卷租约 + busy 一起清。 */
     const bool reaped = dump_reap_if_finished();
@@ -1247,7 +1248,7 @@ KURD_t cmd_dump(const line_t* line, exec_log_slice& out)
         dump_stats(&sv);
         if (sv.phase == dump_phase::idle && !sv.active) {
             out.print(klog::level::INFO, "rfs_trimmed dump stats: idle (no dump)\n");
-            return KURD_t{};
+            return 0;
         }
         out.print(klog::level::INFO,
                   "rfs_trimmed dump stats: state=%s tid=%llu letter=%c "
@@ -1279,7 +1280,7 @@ KURD_t cmd_dump(const line_t* line, exec_log_slice& out)
                       "（看 nvme 三项是否还在动；不动=完成路径卡住）\n",
                       (unsigned long long)sv.age_ms);
         }
-        return KURD_t{};
+        return 0;
     }
 
     if (line->token_count == 3 && tok_is(line->tokens[2], "log")) {
@@ -1296,7 +1297,7 @@ KURD_t cmd_dump(const line_t* line, exec_log_slice& out)
         if (dump_reap_if_finished())
             out.print(klog::level::INFO,
                       "rfs_trimmed dump log: thread reaped, volume released\n");
-        return KURD_t{};
+        return 0;
     }
 
     if (line->token_count == 3 && tok_is(line->tokens[2], "stop")) {
@@ -1311,13 +1312,13 @@ KURD_t cmd_dump(const line_t* line, exec_log_slice& out)
             out.print(klog::level::ERROR,
                       "rfs_trimmed dump stop: %s\n", reason);
         }
-        return KURD_t{};
+        return 0;
     }
 
     if (line->token_count != 3) {
         print_usage(out, "dump",
                     "rfs_trimmed dump <X:> | dump stats | dump log | dump stop");
-        return KURD_t{};
+        return 0;
     }
 
     char sel[16];
@@ -1325,7 +1326,7 @@ KURD_t cmd_dump(const line_t* line, exec_log_slice& out)
     char letter = 0;
     if (!parse_dump_letter(line->tokens[2], &letter)) {
         print_error(out, "dump", sel, "bad_device_spec", "want letter X: or X");
-        return KURD_t{};
+        return 0;
     }
 
     /* 不弹 confirm：文件名带盐（永不覆盖旧文件）、空间闸门在 open 之前，
@@ -1333,7 +1334,7 @@ KURD_t cmd_dump(const line_t* line, exec_log_slice& out)
     dump_start_result r{};
     if (!dump_start(letter, &r)) {
         print_error(out, "dump", sel, "refused", r.reason);
-        return KURD_t{};
+        return 0;
     }
     out.print(klog::level::INFO,
               "rfs_trimmed dump: spawned tid=%llu letter=%c free=%lluMiB "
@@ -1342,7 +1343,7 @@ KURD_t cmd_dump(const line_t* line, exec_log_slice& out)
               (unsigned long long)r.tid, letter,
               (unsigned long long)(r.free_blocks >> 8),
               (unsigned long long)(r.need_blocks >> 8), (unsigned)r.segs);
-    return KURD_t{};
+    return 0;
 }
 
 // ── 分派 ───────────────────────────────────────────────────────────────
@@ -1362,7 +1363,7 @@ void print_usage_all(exec_log_slice& out)
               "  dump <X:> | dump stats | dump log | dump stop\n");
 }
 
-KURD_t cmd_rfs_trimmed(const line_t* line, exec_log_slice& out)
+int cmd_rfs_trimmed(const line_t* line, exec_log_slice& out)
 {
     /* 任意 rfs_trimmed 命令都顺手收尸：dump 线程已死就释放栈 + 卷租约 +
      * busy 标记，避免忘记跑 `dump log/stop` 时卷永远不可用。 */
@@ -1370,7 +1371,7 @@ KURD_t cmd_rfs_trimmed(const line_t* line, exec_log_slice& out)
 
     if (line->token_count < 2) {
         print_usage_all(out);
-        return KURD_t{};
+        return 0;
     }
     if (tok_is(line->tokens[1], "list")) {
         cmd_list(out);
@@ -1414,15 +1415,17 @@ KURD_t cmd_rfs_trimmed(const line_t* line, exec_log_slice& out)
         out.print(klog::level::ERROR,
                   "rfs_trimmed: unknown subcommand\n");
     }
-    return KURD_t{};
+    return 0;
 }
+
+KSH_V2_INT_HANDLER(cmd_rfs_trimmed_legacy, cmd_rfs_trimmed)
 
 const kshell_v2_cmd_t g_rfs_trimmed_v2_command_table[] = {
     {"rfs_trimmed",
      "RavenFS test scaffold <list|vol|mount|mount_uuid|umount|open|close|"
      "handles|stat|read|pread|write|pwrite|seek|trunc|punch|mkdir|sync|"
      "dump>",
-     cmd_rfs_trimmed, command_risk_level_t::SAFE, false},
+     cmd_rfs_trimmed_legacy, command_risk_level_t::SAFE, false},
 };
 
 } // namespace

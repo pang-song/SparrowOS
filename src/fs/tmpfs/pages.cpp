@@ -31,6 +31,7 @@
  * -ENOSPC（预扫在写任何字节之前判定；helper 单页预占失败也成对回滚，不泄漏）。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include <cerrno>
 #include "fs/tmpfs/tmpfs_pages.h"
 
 #include <new>   /* placement new 需要；new chunk{} 走全局 operator new */
@@ -40,7 +41,7 @@
 #include "vfs/vfs.h"                 /* inode_t（tree.pages / i_size / i_sb） */
 #include "ummu/chunk.h"              /* chunk / ummu::chunk_state */
 #include "ummu/ummu.h"               /* ummu_host_unmap_range（D2/R-06） */
-#include "abi/usercall_abi.h"        /* EINVAL_V / EISDIR_V / ENOSPC_V / ENOMEM_V / EFBIG_V */
+#include "abi/usercall_abi.h"        /* EINVAL / EISDIR / ENOSPC / ENOMEM / EFBIG */
 #include "util/lock.h"               /* spinlock_interrupt_about_guard */
 
 namespace {
@@ -102,7 +103,7 @@ void stamp_mtime_ctime(inode_t* ino)
 /* 查树并 pin；调用方持 host.lock。
  *   · 命中 RESIDENT → pin++，*out = c，返回 0；
  *   · 未命中（洞）   → *out = nullptr，返回 0；
- *   · 命中非驻留     → 返回 -EIO_V（绝不把 real_address 当物理帧暴露）。 */
+ *   · 命中非驻留     → 返回 -EIO（绝不把 real_address 当物理帧暴露）。 */
 int find_pin_locked(inode_t* ino, uint64_t page_off, chunk** out)
 {
     *out = nullptr;
@@ -115,7 +116,7 @@ int find_pin_locked(inode_t* ino, uint64_t page_off, chunk** out)
     }
     /* TODO(H-6: swap-in): SWAPPED → 换入；FAULTING / SWAP_IN / SWAPOUT →
      * 等 page_wait 后重查。H-3 无 swap 状态机，这里统一报错。 */
-    return -EIO_V;
+    return -EIO;
 }
 
 void unpin_page_locked(chunk* c)
@@ -136,16 +137,16 @@ void unpin_page(inode_t* ino, chunk* c)
  * create=false（read / read_kernel）：
  *   · 命中 RESIDENT → pin 后返回 *out_chunk；
  *   · 洞 → 0 且 *out_chunk = nullptr（调用方按洞填零，不分配/不插树/不计费）；
- *   · 非驻留 → -EIO_V（TODO H-6 swap-in）。
+ *   · 非驻留 → -EIO（TODO H-6 swap-in）。
  *
  * create=true（write / fallocate / inode host #PF 页创建）：
  *   · 命中 RESIDENT → 复用，pin 后返回（不清零/不重写/不重复计费）；
  *   · 未命中 → 在 sb->s_lock 下预占 1 个逻辑页名额 → 锁外分配/清零 4K 帧
  *     → 新 chunk{} → host.lock 内二次检查后插入（同键竞争输掉就回滚预占与
- *     帧，改 pin 胜者，不重复计费）；非驻留返回 -EIO_V；
+ *     帧，改 pin 胜者，不重复计费）；非驻留返回 -EIO；
  *   · within_size=true（仅 inode host #PF）：插入前在 `i_lock > host.lock`
  *     内复核 `page_off < i_size`（与 truncate 缩小收敛：truncate 先改 i_size
- *     再回收 chunk），越界返回 -ERANGE_V 并回滚，绝不留下越过新 i_size 的 chunk；
+ *     再回收 chunk），越界返回 -ERANGE 并回滚，绝不留下越过新 i_size 的 chunk；
  *   · 失败路径成对：帧 / chunk 记录 / 预占名额全部回收，不留半页。
  *
  * 锁：调用方不得持任何锁进入。sb->s_lock 预占/回滚是独立短临界区，与
@@ -165,7 +166,7 @@ int tmpfs_chunk_get(inode_t* ino, uint64_t page_off, bool create,
     if (!create) return 0;   /* 洞：不分配 */
 
     /* 预占逻辑容量（D11：新建逻辑页才 +1；失败成对回滚）。 */
-    if (!pages_reserve_one(ino)) return -ENOSPC_V;
+    if (!pages_reserve_one(ino)) return -ENOSPC;
     bool reserved = true;
     auto rollback = [&]() {
         if (reserved) {
@@ -178,13 +179,13 @@ int tmpfs_chunk_get(inode_t* ino, uint64_t page_off, bool create,
     const uint64_t pa = tmpfs_frame_alloc();
     if (pa == 0) {
         rollback();
-        return -ENOMEM_V;
+        return -ENOMEM;
     }
     void* va = tmpfs_frame_map(pa);
     if (!va) {
         tmpfs_frame_free(pa);
         rollback();
-        return -ENOMEM_V;
+        return -ENOMEM;
     }
     __builtin_memset(va, 0, kPageSize);   /* 帧是字节区 */
 
@@ -192,7 +193,7 @@ int tmpfs_chunk_get(inode_t* ino, uint64_t page_off, bool create,
     if (!nc) {
         tmpfs_frame_free(pa);
         rollback();
-        return -ENOMEM_V;
+        return -ENOMEM;
     }
     nc->real_address  = pa;
     nc->set_order(0);
@@ -265,9 +266,9 @@ int tmpfs_chunk_get(inode_t* ino, uint64_t page_off, bool create,
         *out_chunk = winner;   /* 胜者已 pin，无需重复计费 */
         return 0;
     }
-    if (what == ins_t::nonresident) return -EIO_V;
-    if (what == ins_t::bad_size) return -ERANGE_V;
-    return -ENOMEM_V;
+    if (what == ins_t::nonresident) return -EIO;
+    if (what == ins_t::bad_size) return -ERANGE;
+    return -ENOMEM;
 }
 
 /* S3a：源 chunk 释放前守卫。borrow_count>0（仍被 BORROWED alias 借用）或
@@ -465,7 +466,7 @@ int unmap_host_pages(inode_t* ino, uint64_t start_off, uint64_t end_off)
 {
     ummu_unmap_result ur{};
     const int k = ummu_host_unmap_range(&ino->host, start_off, end_off, &ur);
-    if (k < 0) return -static_cast<int>(EIO_V);
+    if (k < 0) return -static_cast<int>(EIO);
     return 0;
 }
 
@@ -475,7 +476,7 @@ int invalidate_borrowed_pages(inode_t* ino, uint64_t start_off,
                               uint64_t end_off)
 {
     const int k = vfs_private_invalidate_borrowed_range(ino, start_off, end_off);
-    if (k < 0) return -static_cast<int>(EIO_V);
+    if (k < 0) return -static_cast<int>(EIO);
     return 0;
 }
 
@@ -514,10 +515,10 @@ int punch_hole(inode_t* ino, uint64_t off, uint64_t end)
 
 int64_t tmpfs_pages_read(inode_t* ino, uint64_t off, void* kbuf, uint64_t len)
 {
-    if (!ino) return -EINVAL_V;
-    if (SPARROW_S_ISDIR(ino->i_mode)) return -EISDIR_V;
+    if (!ino) return -EINVAL;
+    if (SPARROW_S_ISDIR(ino->i_mode)) return -EISDIR;
     if (len == 0) return 0;
-    if (!kbuf) return -EINVAL_V;
+    if (!kbuf) return -EINVAL;
 
     uint64_t size;
     {
@@ -594,11 +595,11 @@ chunk* tmpfs_page_miss_alloc(inode_t* ino, uint64_t page_off, int* out_errno)
 {
     if (out_errno) *out_errno = 0;
     if (!ino || !out_errno || (page_off & kPageMask) != 0) {
-        if (out_errno) *out_errno = -static_cast<int>(EINVAL_V);
+        if (out_errno) *out_errno = -static_cast<int>(EINVAL);
         return nullptr;
     }
     if (SPARROW_S_ISDIR(ino->i_mode)) {
-        *out_errno = -static_cast<int>(EISDIR_V);
+        *out_errno = -static_cast<int>(EISDIR);
         return nullptr;
     }
 
@@ -610,7 +611,7 @@ chunk* tmpfs_page_miss_alloc(inode_t* ino, uint64_t page_off, int* out_errno)
         return nullptr;
     }
     if (c == nullptr) {
-        *out_errno = -static_cast<int>(ENOMEM_V);
+        *out_errno = -static_cast<int>(ENOMEM);
         return nullptr;
     }
     return c;
@@ -624,11 +625,11 @@ chunk* tmpfs_page_miss_alloc(inode_t* ino, uint64_t page_off, int* out_errno)
 int64_t tmpfs_read_kernel(inode_t* ino, uint64_t off, void* kbuf,
                           uint64_t len)
 {
-    if (!ino) return -EINVAL_V;
-    if (SPARROW_S_ISDIR(ino->i_mode)) return -EISDIR_V;
+    if (!ino) return -EINVAL;
+    if (SPARROW_S_ISDIR(ino->i_mode)) return -EISDIR;
     if (len == 0) return 0;
-    if (!kbuf) return -EINVAL_V;
-    if (off > ~0ull - len) return -EFBIG_V;   /* off + len 溢出（防御） */
+    if (!kbuf) return -EINVAL;
+    if (off > ~0ull - len) return -EFBIG;   /* off + len 溢出（防御） */
 
     uint64_t size;
     {
@@ -683,13 +684,13 @@ int64_t tmpfs_read_kernel(inode_t* ino, uint64_t off, void* kbuf,
 int64_t tmpfs_pages_write(inode_t* ino, uint64_t off, const void* kbuf,
                           uint64_t len)
 {
-    if (!ino) return -EINVAL_V;
-    if (SPARROW_S_ISDIR(ino->i_mode)) return -EISDIR_V;
+    if (!ino) return -EINVAL;
+    if (SPARROW_S_ISDIR(ino->i_mode)) return -EISDIR;
     if (len == 0) return 0;
-    if (!kbuf) return -EINVAL_V;
-    if (off > ~0ull - len) return -EFBIG_V;   /* off + len 溢出 */
+    if (!kbuf) return -EINVAL;
+    if (off > ~0ull - len) return -EFBIG;   /* off + len 溢出 */
 
-    if (!ino->i_sb || !ino->i_sb->s_fs_info) return -EINVAL_V;
+    if (!ino->i_sb || !ino->i_sb->s_fs_info) return -EINVAL;
     tmpfs_sb_info_t* info = ino->i_sb->s_fs_info;
 
     const uint64_t end        = off + len;
@@ -709,7 +710,7 @@ int64_t tmpfs_pages_write(inode_t* ino, uint64_t off, const void* kbuf,
                 ++missing;
             } else if (c->state() != ummu::chunk_state::resident ||
                        c->real_address == 0) {
-                return -EIO_V;
+                return -EIO;
             }
             if (po == last_page) break;
             po += kPageSize;
@@ -719,7 +720,7 @@ int64_t tmpfs_pages_write(inode_t* ino, uint64_t off, const void* kbuf,
         spinlock_interrupt_about_guard g(ino->i_sb->s_lock);
         if (info->nr_pages >= info->max_pages ||
             missing > info->max_pages - info->nr_pages) {
-            return -ENOSPC_V;
+            return -ENOSPC;
         }
     }
 
@@ -759,8 +760,8 @@ int64_t tmpfs_pages_write(inode_t* ino, uint64_t off, const void* kbuf,
 
 int tmpfs_truncate(inode_t* ino, uint64_t new_size)
 {
-    if (!ino) return -EINVAL_V;
-    if (SPARROW_S_ISDIR(ino->i_mode)) return -EISDIR_V;
+    if (!ino) return -EINVAL;
+    if (SPARROW_S_ISDIR(ino->i_mode)) return -EISDIR;
 
     uint64_t old_size;
     {
@@ -840,14 +841,14 @@ int tmpfs_truncate(inode_t* ino, uint64_t new_size)
  * 已有 RESIDENT 页复用、不清零/不重写/不重复计费；命中非驻留返回错误（H-6）。 */
 int tmpfs_fallocate(inode_t* ino, uint32_t mode, uint64_t off, uint64_t len)
 {
-    if (!ino) return -EINVAL_V;
-    if (len == 0) return -EINVAL_V;                  /* Linux：len 0 → EINVAL */
-    if (off > ~0ull - len) return -EFBIG_V;          /* off + len 溢出 */
-    if (SPARROW_S_ISDIR(ino->i_mode)) return -EISDIR_V;
+    if (!ino) return -EINVAL;
+    if (len == 0) return -EINVAL;                  /* Linux：len 0 → EINVAL */
+    if (off > ~0ull - len) return -EFBIG;          /* off + len 溢出 */
+    if (SPARROW_S_ISDIR(ino->i_mode)) return -EISDIR;
 
     if (mode & FALLOC_FL_PUNCH_HOLE) {
         if (mode != (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)) {
-            return -EOPNOTSUPP_V;   /* PUNCH 必须带 KEEP_SIZE */
+            return -EOPNOTSUPP;   /* PUNCH 必须带 KEEP_SIZE */
         }
         const int prc = punch_hole(ino, off, off + len);
         if (prc != 0) return prc;
@@ -855,9 +856,9 @@ int tmpfs_fallocate(inode_t* ino, uint32_t mode, uint64_t off, uint64_t len)
         return 0;
     }
 
-    if (mode != 0 && mode != FALLOC_FL_KEEP_SIZE) return -EOPNOTSUPP_V;
+    if (mode != 0 && mode != FALLOC_FL_KEEP_SIZE) return -EOPNOTSUPP;
 
-    if (!ino->i_sb || !ino->i_sb->s_fs_info) return -EINVAL_V;
+    if (!ino->i_sb || !ino->i_sb->s_fs_info) return -EINVAL;
     tmpfs_sb_info_t* info = ino->i_sb->s_fs_info;
 
     const uint64_t end        = off + len;
@@ -879,7 +880,7 @@ int tmpfs_fallocate(inode_t* ino, uint32_t mode, uint64_t off, uint64_t len)
         spinlock_interrupt_about_guard g(ino->i_sb->s_lock);
         if (info->nr_pages >= info->max_pages ||
             missing > info->max_pages - info->nr_pages) {
-            return -ENOSPC_V;
+            return -ENOSPC;
         }
     }
 

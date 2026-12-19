@@ -7,7 +7,7 @@
  *   · readpage_paddr 只做 kblk 整页读（pbuf{pa,4096}；末页按容量截短、
  *     余下字节清零），不持 host.lock；
  *   · sync 按 kWriteback/pin 协议由通用回写驱动调用：锁外 kblk write 一页，
- *     LBA = off / lbs，失败返回错误 KURD；
+ *     LBA = off / lbs，失败返回负 errno；
  *   · evict 复用 S1 通用驱逐驱动（vfs_host_evict_chunk，经 sync 回写脏页）；
  *   · read/write 统一走页缓存（部分页写 read-modify-write；边界按 §2.5），
  *     写后仅在 host.lock 置 kDirty/kAccessed，不立即回写；
@@ -31,7 +31,7 @@
 #include "ummu/chunk.h"
 #include "ummu/content_tree.h"
 #include "ummu/host.h"
-#include "ummu/ummu.h"          /* ummu_chunk_put / fetch KURD */
+#include "ummu/ummu.h"          /* ummu_chunk_put */
 #include "util/lock.h"
 #include "vfs/writeback.h"      /* vfs_host_evict_chunk */
 #include "vfs/vfs_types.h"
@@ -241,24 +241,24 @@ int bdev_readpage_paddr(inode_t* ino, uint64_t page_off, phyaddr_t pa,
                         void* kva)
 {
     if (ino == nullptr || ino->host.klass != CONTENT_BLOCK) {
-        return -static_cast<int>(EINVAL_V);
+        return -static_cast<int>(EINVAL);
     }
     if ((page_off & kPageMask) != 0 || pa == 0 || kva == nullptr) {
-        return -static_cast<int>(EINVAL_V);
+        return -static_cast<int>(EINVAL);
     }
     const uint64_t size = inode_size_snapshot(ino);
-    if (page_off >= size) return -static_cast<int>(EINVAL_V);
+    if (page_off >= size) return -static_cast<int>(EINVAL);
 
     bdev_entry_t* e = bdev_i(ino)->entry;
     if (e == nullptr || e->disk == nullptr) {
-        return -static_cast<int>(EIO_V);
+        return -static_cast<int>(EIO);
     }
 
     bdev_stats_note_readpage_request();
     const kblk::status st = disk_read_page(e, page_off, pa, kva);
     if (st != kblk::status::ok) {
         bdev_stats_note_readpage_error();
-        return -static_cast<int>(EIO_V);
+        return -static_cast<int>(EIO);
     }
     return 0;
 }
@@ -309,10 +309,10 @@ void bdev_inode_free_pages(inode_t* ino)
 int64_t bdev_read(inode_t* ino, uint64_t off, void* kbuf, uint64_t len)
 {
     if (ino == nullptr || ino->host.klass != CONTENT_BLOCK) {
-        return -static_cast<int>(EINVAL_V);
+        return -static_cast<int>(EINVAL);
     }
     if (len == 0) return 0;
-    if (kbuf == nullptr) return -static_cast<int>(EINVAL_V);
+    if (kbuf == nullptr) return -static_cast<int>(EINVAL);
 
     const uint64_t size = inode_size_snapshot(ino);
     if (off >= size) return 0;   /* EOF：起点 >= capacity 返回 0 */
@@ -332,7 +332,7 @@ int64_t bdev_read(inode_t* ino, uint64_t off, void* kbuf, uint64_t len)
         chunk* c = nullptr;
         const int brc = ino->host.ops->chunk_load_or_found(&ino->host, page_off, &c);
         if (brc < 0 || c == nullptr) {
-            return -static_cast<int>(EIO_V);
+            return -static_cast<int>(EIO);
         }
         const uint8_t* src = reinterpret_cast<const uint8_t*>(
             static_cast<uintptr_t>(PHYACC_VA(c->real_address)));
@@ -350,14 +350,14 @@ int64_t bdev_read(inode_t* ino, uint64_t off, void* kbuf, uint64_t len)
 int64_t bdev_write(inode_t* ino, uint64_t off, const void* kbuf, uint64_t len)
 {
     if (ino == nullptr || ino->host.klass != CONTENT_BLOCK) {
-        return -static_cast<int>(EINVAL_V);
+        return -static_cast<int>(EINVAL);
     }
     if (len == 0) return 0;
-    if (kbuf == nullptr) return -static_cast<int>(EINVAL_V);
-    if (off > UINT64_MAX - len) return -static_cast<int>(EFBIG_V);
+    if (kbuf == nullptr) return -static_cast<int>(EINVAL);
+    if (off > UINT64_MAX - len) return -static_cast<int>(EFBIG);
 
     const uint64_t size = inode_size_snapshot(ino);
-    if (off >= size) return -static_cast<int>(ENOSPC_V);
+    if (off >= size) return -static_cast<int>(ENOSPC);
 
     uint64_t want = size - off;
     if (want > len) want = len;   /* 跨末尾短写至 capacity */
@@ -376,7 +376,7 @@ int64_t bdev_write(inode_t* ino, uint64_t off, const void* kbuf, uint64_t len)
         chunk* c = nullptr;
         const int brc = ino->host.ops->chunk_load_or_found(&ino->host, page_off, &c);
         if (brc < 0 || c == nullptr) {
-            return -static_cast<int>(EIO_V);
+            return -static_cast<int>(EIO);
         }
         uint8_t* dst = reinterpret_cast<uint8_t*>(
             static_cast<uintptr_t>(PHYACC_VA(c->real_address)));

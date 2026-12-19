@@ -15,11 +15,12 @@
  *     回滚该条 bdev 注册，绝不 PANIC。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include <cerrno>
 #include "bdev_internal.h"
 
 #include <stdint.h>
 
-#include "abi/usercall_abi.h"                 /* S_IFBLK / EEXIST_V */
+#include "abi/usercall_abi.h"                 /* S_IFBLK / EEXIST */
 #include "arch/x86_64/core_hardwares/NVMe/NVMe_surface.h"
 #include "block_device.hpp"
 #include "fs/bdev/bdev_nodes.h"
@@ -48,7 +49,7 @@ int create_blk_node(vfs_view_t* view, const char* dev_name, uint32_t rdev)
     char path[BDEV_NAME_MAX + 8];
     if (bdev_devnode_path(dev_name, path, sizeof(path)) != 0) {
         pr_err("[bdev] node fixture: bad device name\n");
-        return -1;
+        return -EINVAL;
     }
     const int rc = vfs_mknod(view, nullptr, path,
                              static_cast<uint32_t>(S_IFBLK) | 0660u, rdev);
@@ -56,12 +57,12 @@ int create_blk_node(vfs_view_t* view, const char* dev_name, uint32_t rdev)
         pr_info("[bdev] /dev/%s -> rdev=0x%x\n", dev_name, (unsigned)rdev);
         return 0;
     }
-    if (rc == -static_cast<int>(EEXIST_V)) {
+    if (rc == -static_cast<int>(EEXIST)) {
         pr_info("[bdev] /dev/%s already exists, skip (idempotent)\n", dev_name);
         return 0;
     }
     pr_err("[bdev] mknod /dev/%s failed rc=%d\n", dev_name, rc);
-    return -1;
+    return rc;
 }
 
 void setup_one_disk(vfs_view_t* view, kblk::gendisk* disk,
@@ -85,10 +86,10 @@ void setup_one_disk(vfs_view_t* view, kblk::gendisk* disk,
     }
 
     uint32_t whole_rdev = 0;
-    const KURD_t wk = bdev_register(disk, base_name, &pin_ops, &whole_rdev);
-    if (error_kurd(wk)) {
-        pr_warn("[bdev] register %s failed reason=%u, skip disk\n",
-                base_name, (unsigned)wk.reason);
+    const int wk = bdev_register(disk, base_name, &pin_ops, &whole_rdev);
+    if (wk != 0) {
+        pr_warn("[bdev] register %s failed rc=%d, skip disk\n",
+                base_name, wk);
         return;
     }
     if (create_blk_node(view, base_name, whole_rdev) != 0) {
@@ -127,12 +128,11 @@ void setup_one_disk(vfs_view_t* view, kblk::gendisk* disk,
             continue;
         }
         uint32_t part_rdev = 0;
-        const KURD_t pk = bdev_register_window(
+        const int pk = bdev_register_window(
             disk, span.start_lba, span.nr_lbas, part_name, &pin_ops,
             &part_rdev);
-        if (error_kurd(pk)) {
-            pr_warn("[bdev] register %s failed reason=%u\n", part_name,
-                    (unsigned)pk.reason);
+        if (pk != 0) {
+            pr_warn("[bdev] register %s failed rc=%d\n", part_name, pk);
             continue;
         }
         if (create_blk_node(view, part_name, part_rdev) != 0) {
@@ -175,7 +175,7 @@ void bdev_create_dev_nodes()
     }
 
     const int mrc = vfs_mkdir(view, nullptr, "/dev", 0755u);
-    if (mrc != 0 && mrc != -static_cast<int>(EEXIST_V)) {
+    if (mrc != 0 && mrc != -static_cast<int>(EEXIST)) {
         pr_err("[bdev] mkdir /dev failed rc=%d; fixture skipped\n", mrc);
         vfs_view_put(view);
         delete[] ctrls;

@@ -17,12 +17,13 @@
  * 模块：VFS 侧独立 OBJECT 库 Bdev_module（见 src/fs/bdev/CMakeLists.txt）。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include <cerrno>
 #include "bdev_internal.h"
 
 #include <new>     /* ::operator new / ::operator delete */
 #include <stdint.h>
 
-#include "abi/usercall_abi.h"   /* EINVAL_V/ENODEV_V/ENOSYS_V/EBUSY_V/EINVAL_V/O_TRUNC/S_IFBLK */
+#include "abi/usercall_abi.h"   /* EINVAL/ENODEV/ENOSYS/EBUSY/EINVAL/O_TRUNC/S_IFBLK */
 #include "ummu/content_tree.h"  /* content_host_tree / pages.for_each */
 #include "ummu/chunk.h"         /* ummu::chunk_flags::kDirty */
 #include "util/lock.h"          /* spinlock_interrupt_about_guard */
@@ -110,7 +111,7 @@ void bdevfs_destroy_inode(inode_t* ino)
 
 int bdevfs_statfs(superblock_t* sb, sparrow_statfs* out)
 {
-    if (sb == nullptr || out == nullptr) return -static_cast<int>(EINVAL_V);
+    if (sb == nullptr || out == nullptr) return -static_cast<int>(EINVAL);
     __builtin_memset(out, 0, sizeof *out);
 
     uint64_t nr = 0;
@@ -276,33 +277,33 @@ void bdev_get_stats(bdev_stats_t* out)
 
 namespace {
 
-KURD_t bdev_register_impl(kblk::gendisk* disk, uint64_t start_lba,
+int bdev_register_impl(kblk::gendisk* disk, uint64_t start_lba,
                           uint64_t nr_lbas, const char* name,
                           const bdev_pin_ops* pin_ops, uint32_t* out_rdev)
 {
     if (disk == nullptr || name == nullptr || name[0] == '\0') {
-        return bdev_kurd_fail(OS_INVALID_PARAMETER);
+        return -EINVAL;
     }
 
     uint32_t nlen = 0;
     while (nlen < BDEV_NAME_MAX && name[nlen] != '\0') ++nlen;
     if (nlen == 0 || nlen >= BDEV_NAME_MAX) {
-        return bdev_kurd_fail(OS_INVALID_PARAMETER);
+        return -EINVAL;
     }
 
     const uint32_t lbs = disk->get_limits().logical_block_size;
     if (lbs == 0 || lbs > 4096u || (4096u % lbs) != 0u) {
         /* B-R11：4K 页缓存要求 LBS 整除 4K 且 <=4K；8K/3K/0 一律拒绝。 */
-        return bdev_kurd_fail(OS_NOT_SUPPORT);
+        return -EOPNOTSUPP;
     }
 
     const uint64_t disk_lbas = disk->capacity_lbas();
     if (disk_lbas == 0 || nr_lbas == 0 || start_lba > disk_lbas ||
         nr_lbas > disk_lbas - start_lba) {
-        return bdev_kurd_fail(OS_INVALID_PARAMETER);
+        return -EINVAL;
     }
     if (nr_lbas > (UINT64_MAX / static_cast<uint64_t>(lbs))) {
-        return bdev_kurd_fail(OS_INVALID_PARAMETER);
+        return -EINVAL;
     }
     const uint64_t cap_bytes = nr_lbas * static_cast<uint64_t>(lbs);
 
@@ -313,16 +314,16 @@ KURD_t bdev_register_impl(kblk::gendisk* disk, uint64_t start_lba,
             if (it->disk == disk &&
                 it->whole.start_lba() == start_lba &&
                 it->whole.nr_lbas() == nr_lbas) {
-                return bdev_kurd_fail(OS_RESOURCE_CONFILICT);
+                return -EEXIST;
             }
         }
     }
 
     superblock_t* sb = bdevfs_ensure_sb();
-    if (sb == nullptr) return bdev_kurd_fail(OS_OUT_OF_MEMORY);
+    if (sb == nullptr) return -ENOMEM;
 
     bdev_entry_t* e = new bdev_entry_t{};
-    if (e == nullptr) return bdev_kurd_fail(OS_OUT_OF_MEMORY);
+    if (e == nullptr) return -ENOMEM;
 
     for (uint32_t i = 0; i <= nlen; ++i) e->name[i] = name[i];
     e->disk = disk;
@@ -335,7 +336,7 @@ KURD_t bdev_register_impl(kblk::gendisk* disk, uint64_t start_lba,
         disk->open_window(e->whole, start_lba, nr_lbas, e->name);
     if (wst != kblk::status::ok) {
         delete e;
-        return bdev_kurd_fail(OS_NOT_SUPPORT);
+        return -EOPNOTSUPP;
     }
 
     /* minor 单调分配（原子 CAS；只增不回收；耗尽后失败且无残留）。 */
@@ -344,7 +345,7 @@ KURD_t bdev_register_impl(kblk::gendisk* disk, uint64_t start_lba,
         uint32_t cur = __atomic_load_n(&g_bdev_minor_next, __ATOMIC_ACQUIRE);
         if (cur > BDEV_MINOR_MASK) {
             delete e;
-            return bdev_kurd_fail(OS_OUT_OF_RESOURCE);
+            return -ENOSPC;
         }
         if (__atomic_compare_exchange_n(&g_bdev_minor_next, &cur, cur + 1u,
                                         false, __ATOMIC_ACQ_REL,
@@ -360,7 +361,7 @@ KURD_t bdev_register_impl(kblk::gendisk* disk, uint64_t start_lba,
     inode_t* ino = vfs_inode_alloc(sb);
     if (ino == nullptr) {
         delete e;
-        return bdev_kurd_fail(OS_OUT_OF_MEMORY);
+        return -ENOMEM;
     }
     bdev_inode_t* bi = bdev_i(ino);
     bi->entry = e;
@@ -390,7 +391,7 @@ KURD_t bdev_register_impl(kblk::gendisk* disk, uint64_t start_lba,
         ino->i_nlink = 0;
         vfs_inode_put(ino);   /* destroy_inode：无 pin、无页，delete bdev_inode */
         delete e;
-        return bdev_kurd_fail(OS_OUT_OF_MEMORY);
+        return -ENOMEM;
     }
     inode_hash_add(ino);
 
@@ -403,7 +404,7 @@ KURD_t bdev_register_impl(kblk::gendisk* disk, uint64_t start_lba,
             }
             vfs_inode_put(ino);   /* pinned=false，不调 unpin */
             delete e;
-            return bdev_kurd_fail(OS_INVALID_OPERATION);
+            return -EBUSY;
         }
         e->pinned = true;
     }
@@ -443,30 +444,30 @@ KURD_t bdev_register_impl(kblk::gendisk* disk, uint64_t start_lba,
         }
         vfs_inode_put(ino);   /* destroy_inode：unpin（e->pinned=true）+ delete */
         delete e;
-        return bdev_kurd_fail(OS_INVALID_OPERATION);
+        return -EIO;
     }
 
     if (out_rdev != nullptr) *out_rdev = e->rdev;
-    return KURD_t{};   /* raw==0 成功 */
+    return 0;
 }
 
 } // namespace
 
-KURD_t bdev_register(kblk::gendisk* disk, const char* name,
+int bdev_register(kblk::gendisk* disk, const char* name,
                      const bdev_pin_ops* pin_ops, uint32_t* out_rdev)
 {
     if (out_rdev != nullptr) *out_rdev = 0;
-    if (disk == nullptr) return bdev_kurd_fail(OS_INVALID_PARAMETER);
+    if (disk == nullptr) return -EINVAL;
     return bdev_register_impl(disk, 0, disk->capacity_lbas(), name, pin_ops,
                               out_rdev);
 }
 
-KURD_t bdev_register(kblk::gendisk* disk, const char* name, uint32_t* out_rdev)
+int bdev_register(kblk::gendisk* disk, const char* name, uint32_t* out_rdev)
 {
     return bdev_register(disk, name, nullptr, out_rdev);
 }
 
-KURD_t bdev_register_window(kblk::gendisk* disk, uint64_t start_lba,
+int bdev_register_window(kblk::gendisk* disk, uint64_t start_lba,
                             uint64_t nr_lbas, const char* name,
                             const bdev_pin_ops* pin_ops, uint32_t* out_rdev)
 {
@@ -475,7 +476,7 @@ KURD_t bdev_register_window(kblk::gendisk* disk, uint64_t start_lba,
                               out_rdev);
 }
 
-KURD_t bdev_register_window(kblk::gendisk* disk, uint64_t start_lba,
+int bdev_register_window(kblk::gendisk* disk, uint64_t start_lba,
                             uint64_t nr_lbas, const char* name,
                             uint32_t* out_rdev)
 {
@@ -490,14 +491,14 @@ int bdev_unregister(uint32_t rdev)
         spinlock_interrupt_about_guard g(g_bdev_table_lock);
         for (auto it = g_bdev_list.begin(); it != g_bdev_list.end(); ++it) {
             if (it->rdev == rdev) {
-                if (it->unregistering) return -static_cast<int>(EBUSY_V);
+                if (it->unregistering) return -static_cast<int>(EBUSY);
                 it->unregistering = true;
                 e = &*it;
                 break;
             }
         }
     }
-    if (e == nullptr) return -static_cast<int>(ENOENT_V);
+    if (e == nullptr) return -static_cast<int>(ENOENT);
 
     inode_t* ino = e->bdev_inode;
     bool busy = (ino == nullptr);
@@ -524,7 +525,7 @@ int bdev_unregister(uint32_t rdev)
     if (busy) {
         spinlock_interrupt_about_guard g(g_bdev_table_lock);
         e->unregistering = false;
-        return -static_cast<int>(EBUSY_V);
+        return -static_cast<int>(EBUSY);
     }
 
     bool removed = false;
@@ -547,7 +548,7 @@ int bdev_unregister(uint32_t rdev)
         /* 理论上不可达（unregistering 已挡并发）：保守归还标记。 */
         spinlock_interrupt_about_guard g(g_bdev_table_lock);
         e->unregistering = false;
-        return -static_cast<int>(ENOENT_V);
+        return -static_cast<int>(ENOENT);
     }
 
     /* 丢弃表持有的 inode 引用：nlink=0 → try_destroy 同步完成
@@ -565,7 +566,7 @@ int bdev_unregister(uint32_t rdev)
 
 int bdev_unregister_disk(kblk::gendisk* disk)
 {
-    if (disk == nullptr) return -static_cast<int>(EINVAL_V);
+    if (disk == nullptr) return -static_cast<int>(EINVAL);
 
     uint32_t n = 0;
     {
@@ -577,7 +578,7 @@ int bdev_unregister_disk(kblk::gendisk* disk)
     if (n == 0) return 0;
 
     uint32_t* rdevs = new uint32_t[n];
-    if (rdevs == nullptr) return -static_cast<int>(ENOMEM_V);
+    if (rdevs == nullptr) return -static_cast<int>(ENOMEM);
     uint32_t got = 0;
     {
         spinlock_interrupt_about_guard g(g_bdev_table_lock);
@@ -600,10 +601,10 @@ int bdev_unregister_disk(kblk::gendisk* disk)
 
 int bdev_lookup_inode(uint32_t rdev, inode_t** out)
 {
-    if (out == nullptr) return -static_cast<int>(EINVAL_V);
+    if (out == nullptr) return -static_cast<int>(EINVAL);
     *out = nullptr;
     if (bdev_decode_major(rdev) != BDEV_MAJOR) {
-        return -static_cast<int>(ENODEV_V);
+        return -static_cast<int>(ENODEV);
     }
 
     inode_t* hit = nullptr;
@@ -618,28 +619,28 @@ int bdev_lookup_inode(uint32_t rdev, inode_t** out)
             break;
         }
     }
-    if (hit == nullptr) return -static_cast<int>(ENODEV_V);
+    if (hit == nullptr) return -static_cast<int>(ENODEV);
     *out = hit;
     return 0;
 }
 
 int bdev_open_node(inode_t* node_inode, uint32_t flags, file_t** out)
 {
-    if (out == nullptr) return -static_cast<int>(EINVAL_V);
+    if (out == nullptr) return -static_cast<int>(EINVAL);
     *out = nullptr;
-    if (node_inode == nullptr) return -static_cast<int>(EINVAL_V);
-    if ((flags & O_TRUNC) != 0) return -static_cast<int>(EINVAL_V);
+    if (node_inode == nullptr) return -static_cast<int>(EINVAL);
+    if ((flags & O_TRUNC) != 0) return -static_cast<int>(EINVAL);
 
     inode_t* bino = nullptr;
     const uint32_t rdev = node_inode->i_rdev;
     if (bdev_lookup_inode(rdev, &bino) != 0 || bino == nullptr) {
-        return -static_cast<int>(ENODEV_V);
+        return -static_cast<int>(ENODEV);
     }
 
     file_t* f = vfs_file_alloc(bino, flags, bino->i_fop);
     if (f == nullptr) {
         vfs_inode_put(bino);
-        return -static_cast<int>(ENOMEM_V);
+        return -static_cast<int>(ENOMEM);
     }
     vfs_inode_put(bino);   /* file 已另持 inode 引用；丢掉 lookup 引用 */
     *out = f;

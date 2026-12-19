@@ -10,7 +10,7 @@
  * 0.2.0 **不建全局根**：空 view 是合法状态，`view->root == nullptr` 时所有路径
  * 操作由调用方自己按「no-root」处理。
  *
- * 错误码：VFS 内部统一 `0 / -errno`（不包 KURD），errno 数值取
+ * 错误码：VFS 内部统一 `0 / -errno`，errno 数值取
  * `abi/usercall_abi.h`（Linux x86_64 原值）。
  *
  * 锁：
@@ -25,10 +25,11 @@
  * 本文件**没有任何 klog 输出**。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include <cerrno>
 #include <new>   /* ::operator new / ::operator delete 声明 */
 
 #include "vfs/vfs.h"
-#include "abi/usercall_abi.h"   /* EINVAL_V / EBUSY_V / ENOENT_V / ENOMEM_V */
+#include "abi/usercall_abi.h"   /* EINVAL / EBUSY / ENOENT / ENOMEM */
 
 namespace {
 
@@ -73,7 +74,7 @@ int mount_subtree(vfs_view_t* view, const char* mountpoint, superblock_t* sb,
 {
     /* 绝对路径的起点 sb = view 根挂载的 sb。没有根就没有可解析的命名空间，
      * 与 vfs_path_walk 的 no-root 口径一致（-ENOENT）。 */
-    if (view->root == nullptr) return -static_cast<int>(ENOENT_V);
+    if (view->root == nullptr) return -static_cast<int>(ENOENT);
     superblock_t* sb_mount = view->root->mnt_sb;
 
     /* dev 在挂载时分配：stat.st_dev 透传用，同一 sb 多 view 挂载时保持不变。 */
@@ -94,11 +95,11 @@ int mount_subtree(vfs_view_t* view, const char* mountpoint, superblock_t* sb,
         /* 已经是本 view 的挂载点 → EBUSY（挂载点按 view 判，§6.1 I17）。
          * 根挂载的 mnt_mountpoint 为 null，天然不会误命中。 */
         if (mountpoint_occupied(view, p)) {
-            ret = -static_cast<int>(EBUSY_V);
+            ret = -static_cast<int>(EBUSY);
         } else {
             mnt = new vfsmount_t{};
             if (!mnt) {
-                ret = -static_cast<int>(ENOMEM_V);
+                ret = -static_cast<int>(ENOMEM);
             } else {
                 mnt->mnt_root       = sb->s_root;
                 mnt->mnt_sb         = sb;
@@ -125,7 +126,7 @@ int mount_subtree(vfs_view_t* view, const char* mountpoint, superblock_t* sb,
                     linked = view->mounts.push_back(*mnt);
                 }
                 /* 不改 view->root：子挂载只扩大 mounts 表。 */
-                if (!linked) ret = -static_cast<int>(EBUSY_V);
+                if (!linked) ret = -static_cast<int>(EBUSY);
             }
         }
     }   /* 放 s_vfs_lock：回滚/释放全在锁外 */
@@ -166,11 +167,11 @@ int vfs_mount(vfs_view_t* view, const char* mountpoint,
               superblock_t* sb, vfsmount_t** out)
 {
     if (out) *out = nullptr;
-    if (!view || !sb || !sb->s_root) return -static_cast<int>(EINVAL_V);
+    if (!view || !sb || !sb->s_root) return -static_cast<int>(EINVAL);
 
     /* 非根挂载点：只认绝对路径（0.2.0 无 cwd，相对路径没有解析起点）。 */
     if (!mountpoint_is_root(mountpoint)) {
-        if (mountpoint[0] != '/') return -static_cast<int>(EINVAL_V);
+        if (mountpoint[0] != '/') return -static_cast<int>(EINVAL);
         return mount_subtree(view, mountpoint, sb, out);
     }
 
@@ -179,14 +180,14 @@ int vfs_mount(vfs_view_t* view, const char* mountpoint,
     /* 快速失败（锁外只是预检，权威判定在下面 view->lock 内重做）。 */
     {
         spinlock_interrupt_about_guard g(view->lock);
-        if (view->root != nullptr) return -static_cast<int>(EBUSY_V);
+        if (view->root != nullptr) return -static_cast<int>(EBUSY);
     }
 
     /* dev 在挂载时分配：stat.st_dev 透传用，同一 sb 多 view 挂载时保持不变。 */
     if (sb->s_dev == 0) sb->s_dev = vfs_sb_dev_alloc();
 
     vfsmount_t* mnt = new vfsmount_t{};
-    if (!mnt) return -static_cast<int>(ENOMEM_V);
+    if (!mnt) return -static_cast<int>(ENOMEM);
 
     mnt->mnt_root       = sb->s_root;
     mnt->mnt_sb         = sb;
@@ -217,7 +218,7 @@ int vfs_mount(vfs_view_t* view, const char* mountpoint,
         dentry_t* root = mnt->mnt_root;
         delete mnt;
         dput(root);
-        return -static_cast<int>(EBUSY_V);
+        return -static_cast<int>(EBUSY);
     }
 
     *out = mnt;
@@ -228,24 +229,24 @@ int vfs_mount(vfs_view_t* view, const char* mountpoint,
 
 int vfs_umount(vfs_view_t* view, vfsmount_t* mnt)
 {
-    if (!view || !mnt || mnt->mnt_view != view) return -static_cast<int>(EINVAL_V);
+    if (!view || !mnt || mnt->mnt_view != view) return -static_cast<int>(EINVAL);
 
     /* 已摘链 = 该 mount 已被 umount 过。注意：成功 umount 会 delete mnt，
      * 调用方**不得复用这个裸指针**（那是 UB）；linked 检查只防御「已摘链但
      * 对象仍活」的过渡态（当前实现不产生该状态），以及误传同 view 的其他
      * 已摘 mount。 */
-    if (!mnt->mnt_view_node.linked) return -static_cast<int>(EINVAL_V);
+    if (!mnt->mnt_view_node.linked) return -static_cast<int>(EINVAL);
 
     /* 还有 path / cwd 引用 → 不能卸：先让持有者 path_put。 */
     if (__atomic_load_n(&mnt->mnt_count, __ATOMIC_ACQUIRE) != 1u) {
-        return -static_cast<int>(EBUSY_V);
+        return -static_cast<int>(EBUSY);
     }
 
     {
         spinlock_interrupt_about_guard g(view->lock);
         /* 根挂载只有最后一个才允许卸（§5.2 / §6.3）：还有子挂载时先卸子。 */
         if (view->root == mnt && view->mounts.size() > 1) {
-            return -static_cast<int>(EBUSY_V);
+            return -static_cast<int>(EBUSY);
         }
         view->mounts.erase(*mnt);
         if (view->root == mnt) view->root = nullptr;

@@ -17,12 +17,13 @@
  * 不打印、不分配、不碰用户指针。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include <cerrno>
 #include "vfs/readdir.h"
 
 #include <stddef.h>                    /* offsetof */
 
 #include "vfs/vfs.h"
-#include "abi/usercall_abi.h"          /* EINVAL_V / ENOTDIR_V / EOPNOTSUPP_V /
+#include "abi/usercall_abi.h"          /* EINVAL / ENOTDIR / EOPNOTSUPP /
                                         * SPARROW_S_ISDIR / sparrow_linux_dirent64 */
 #include "Scheduler/sleep_sync.h"      /* krwlock_shared_guard */
 #include "util/lock.h"                 /* spinlock_interrupt_about_guard（f_lock） */
@@ -58,16 +59,16 @@ bool last_dirent_off(const void* kbuf, int n, int64_t* out)
 
 int vfs_getdents(file_t* file, void* kbuf, uint32_t cap)
 {
-    if (!file || !file->f_inode) return vfs_err(EINVAL_V);
+    if (!file || !file->f_inode) return vfs_err(EINVAL);
 
     inode_t* ino = file->f_inode;
-    if (!SPARROW_S_ISDIR(ino->i_mode)) return vfs_err(ENOTDIR_V);
+    if (!SPARROW_S_ISDIR(ino->i_mode)) return vfs_err(ENOTDIR);
 
     const inode_ops* iop = ino->i_op;
-    if (!iop || !iop->getdents) return vfs_err(EOPNOTSUPP_V);
+    if (!iop || !iop->getdents) return vfs_err(EOPNOTSUPP);
 
     superblock_t* sb = ino->i_sb;
-    if (!sb) return vfs_err(EINVAL_V);
+    if (!sb) return vfs_err(EINVAL);
 
     /* 目录真相在 s_vfs_lock(shared) 下读取；改名/删除/创建持写锁。 */
     int n;

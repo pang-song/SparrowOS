@@ -17,6 +17,7 @@
  * root 阶段在 kernel_start 中单线程运行（资产视图、FPA、堆均已就绪）。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include <cerrno>
 #include "vfs/kshell_view.h"
 
 #include "vfs/view.h"            /* vfs_view_t / vfs_view_create / get / put */
@@ -25,7 +26,7 @@
 #include "vfs/open.h"            /* vfs_open（标准文件创建） */
 #include "vfs/file.h"            /* file_t / vfs_file_put */
 #include "fs/tmpfs/tmpfs.h"     /* vfs_mount_tmpfs / tmpfs_mount_opts_t */
-#include "abi/usercall_abi.h"    /* ENOMEM_V / O_* */
+#include "abi/usercall_abi.h"    /* ENOMEM / O_* */
 #include "boot/boot_cfg.h"        /* boot_cfg_view（kernel 侧只读视图） */
 #include "boot/boot_cfg_view.h"   /* knob_int（去中心化取值） */
 #include "boot/asset_view.h"      /* asset_find / asset_view_entry（initramfs 尺寸） */
@@ -137,7 +138,7 @@ int vfs_kshell_view_root_init()
     vfs_view_t* view = vfs_view_create();
     if (view == nullptr) {
         pr_err("[vfs] kshell_view: vfs_view_create failed\n");
-        return -static_cast<int>(ENOMEM_V);
+        return -static_cast<int>(ENOMEM);
     }
 
     /* max_pages 策略：
@@ -200,7 +201,7 @@ int vfs_kshell_view_stdio_init()
     /* root 尚未初始化：无从建标准文件，交给调用方决定语义。 */
     if (g_kshell_view == nullptr || g_kshell_view->root == nullptr) {
         pr_err("[vfs] kshell_view: stdio_init before root_init\n");
-        return -static_cast<int>(EINVAL_V);
+        return -static_cast<int>(EINVAL);
     }
 
     /* ── 标准输入空桩（D1）：只有 `/stdin.txt` 在根下预建 ──

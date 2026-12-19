@@ -17,13 +17,14 @@
  * 分配器走全局 operator new（内核 = kemalloc / 宿主 = libstdc++）。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include <cerrno>
 #include <new>   /* placement new（u.dir 的显式构造） */
 
 #include "fs/tmpfs/tmpfs_inode.h"
 #include "fs/tmpfs/tmpfs_pages.h"   /* M2-2b：页数据面 + tmpfs_truncate */
 
 #include "vfs/vfs.h"            /* inode_hash_add / superblock_t::s_lock */
-#include "abi/usercall_abi.h"   /* EINVAL_V / ENOSPC_V / S_IFDIR */
+#include "abi/usercall_abi.h"   /* EINVAL / ENOSPC / S_IFDIR */
 #include "util/lock.h"          /* spinlock_interrupt_about_guard（s_lock / i_lock） */
 
 /* namei.cpp 提供的 inode_ops 回调（本 TU 只登记函数指针，不实现）。 */
@@ -61,10 +62,10 @@ tmpfs_inode_t::~tmpfs_inode_t()
 
 int tmpfs_inode_init_dir(inode_t* ino)
 {
-    if (!ino) return -static_cast<int>(EINVAL_V);
+    if (!ino) return -static_cast<int>(EINVAL);
 
     tmpfs_inode_t* t = tmpfs_i(ino);
-    if (t->k != tmpfs_inode_t::kind::none) return -static_cast<int>(EINVAL_V);
+    if (t->k != tmpfs_inode_t::kind::none) return -static_cast<int>(EINVAL);
 
     /* placement new 真构造：树/链的构造函数必须跑；随后显式置初值。 */
     new (&t->u.dir) tmpfs_dir_t();
@@ -125,7 +126,7 @@ void tmpfs_destroy_inode(inode_t* ino)
 int tmpfs_inode_new(superblock_t* sb, uint32_t mode, inode_t** out)
 {
     if (out) *out = nullptr;
-    if (!sb || !sb->s_fs_info || !out) return -static_cast<int>(EINVAL_V);
+    if (!sb || !sb->s_fs_info || !out) return -static_cast<int>(EINVAL);
 
     tmpfs_sb_info_t* info = sb->s_fs_info;
 
@@ -133,13 +134,13 @@ int tmpfs_inode_new(superblock_t* sb, uint32_t mode, inode_t** out)
     {
         spinlock_interrupt_about_guard g(sb->s_lock);
         if (info->nr_inodes >= info->max_inodes) {
-            return -static_cast<int>(ENOSPC_V);
+            return -static_cast<int>(ENOSPC);
         }
         ino_no = info->ino_next++;   /* 取出即前进，之后失败也不复用 */
     }
 
     inode_t* ino = vfs_inode_alloc(sb);
-    if (!ino) return -static_cast<int>(ENOMEM_V);
+    if (!ino) return -static_cast<int>(ENOMEM);
 
     const bool is_dir = SPARROW_S_ISDIR(mode);
 
@@ -159,7 +160,7 @@ int tmpfs_inode_new(superblock_t* sb, uint32_t mode, inode_t** out)
     if (is_dir && tmpfs_inode_init_dir(ino) != 0) {
         ino->i_nlink = 0;
         vfs_inode_put(ino);
-        return -static_cast<int>(EINVAL_V);
+        return -static_cast<int>(EINVAL);
     }
 
     inode_hash_add(ino);   /* 只登记身份，不取引用 */
@@ -179,7 +180,7 @@ int tmpfs_inode_new(superblock_t* sb, uint32_t mode, inode_t** out)
         inode_hash_remove(ino);
         ino->i_nlink = 0;
         vfs_inode_put(ino);
-        return -static_cast<int>(ENOMEM_V);
+        return -static_cast<int>(ENOMEM);
     }
 
     *out = ino;
@@ -195,7 +196,7 @@ int tmpfs_inode_new(superblock_t* sb, uint32_t mode, inode_t** out)
  * 页查找/分配/pin/拷页全部下沉到 tmpfs_pages_*。 */
 static int64_t tmpfs_fop_read(file_t* file, void* kbuf, uint64_t len)
 {
-    if (!file || !file->f_inode) return -EINVAL_V;
+    if (!file || !file->f_inode) return -EINVAL;
 
     uint64_t off;
     {
@@ -207,7 +208,7 @@ static int64_t tmpfs_fop_read(file_t* file, void* kbuf, uint64_t len)
 
 static int64_t tmpfs_fop_write(file_t* file, const void* kbuf, uint64_t len)
 {
-    if (!file || !file->f_inode) return -EINVAL_V;
+    if (!file || !file->f_inode) return -EINVAL;
 
     uint64_t off;
     {

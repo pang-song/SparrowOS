@@ -19,10 +19,9 @@
  *     临界区（既有 VFS 锁序），不再先释放 i_lock 再单独拿 host.lock；
  *   · release 由 ummu 在 host.lock 释放之后调用，这里不再持有 host.lock。
  *
- * 失败 KURD（D14 测试期）：复用现有 UMMU FETCH_PAGE 类 reason（见 ummu.h
- * ummu_fetch_page_*），不自造新 module/event/reason 拓扑；
- * TODO(0.2 收尾: KURD 统一编排清算) —— 届时把 readpage 负 errno 映射成正式
- * KURD 并保留原始 errno 进日志（本 TU 无 PRINT_OUT，先以注释记录语义）。
+ * 错误码：统一 0 / 负 errno。page_miss_alloc 的 -ENOSPC/-ENOMEM 归并
+ * -ENOMEM，-ERANGE/-EINVAL 归并 -EINVAL，非驻留归并 -EFAULT，readpage
+ * 失败归并 -EIO（原始错误由后端在其源点记录）。
  * ──────────────────────────────────────────────────────────────────────── */
 
 #include <new>   /* ::operator new / ::operator delete（chunk 记录） */
@@ -34,7 +33,7 @@
 #include "ummu/ummu.h"                  /* ummu_fetch_page_success/error */
 #include "memory/FreePagesAllocator.h"  /* FPA exact 页分配/释放 */
 #include "memory/main_phyaddr_access_window.h"  /* PHYACC_VA */
-#include "abi/usercall_abi.h"           /* ENOSPC_V / ENOMEM_V / ERANGE_V */
+#include "abi/usercall_abi.h"           /* ENOSPC / ENOMEM / ERANGE */
 #include "util/lock.h"                  /* spinlock_interrupt_about_guard */
 
 namespace {
@@ -148,11 +147,11 @@ chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
             return c;
         }
         int rc = -EFAULT;
-        if (err == -static_cast<int>(ENOSPC_V) ||
-            err == -static_cast<int>(ENOMEM_V)) {
+        if (err == -static_cast<int>(ENOSPC) ||
+            err == -static_cast<int>(ENOMEM)) {
             rc = -ENOMEM;
-        } else if (err == -static_cast<int>(ERANGE_V) ||
-                   err == -static_cast<int>(EINVAL_V)) {
+        } else if (err == -static_cast<int>(ERANGE) ||
+                   err == -static_cast<int>(EINVAL)) {
             rc = -EINVAL;
         }
         *out_rc = rc;
@@ -262,8 +261,8 @@ chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
 
 /* ── Inode 页缓存 chunk_load_or_found（§5.4 / §5.6.1）──
  *
- * 成功返回已 pin 的 RESIDENT chunk，*out_rc = FETCH_PAGE success；
- * 失败返回 nullptr 并写错误 KURD，不产生 pin。 */
+ * 返回 0 成功（*out 为已 pin 的 RESIDENT chunk）；失败返回负 errno
+ * （-EINVAL / -EFAULT / -ENOMEM / -EOPNOTSUPP / -EIO）且不产生 pin。 */
 int inode_host_chunk_load_or_found(content_host_t* h, uint64_t off,
                                    chunk** out)
 {

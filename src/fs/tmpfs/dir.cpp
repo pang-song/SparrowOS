@@ -17,6 +17,7 @@
  * `.` / `..` 按 parent_ino 合成，真实条目沿 by_off 从 `d_off > f_pos` 起。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include <cerrno>
 #include <new>   /* ::operator new / new[] 声明（内核由 out_surfaces 提供） */
 
 #include "fs/tmpfs/tmpfs_dir.h"
@@ -24,8 +25,8 @@
 
 #include "vfs/superblock.h"     /* sb->s_max_name_len（名字上限是后端能力） */
 #include "vfs/file.h"           /* file_t::f_pos / f_lock（getdents 快照） */
-#include "abi/usercall_abi.h"   /* EINVAL_V / ENOTDIR_V / ENOENT_V / EEXIST_V /
-                                 * ENAMETOOLONG_V / ENOMEM_V / DT_DIR /
+#include "abi/usercall_abi.h"   /* EINVAL / ENOTDIR / ENOENT / EEXIST /
+                                 * ENAMETOOLONG / ENOMEM / DT_DIR /
                                  * sparrow_linux_dirent64 */
 #include "util/lock.h"          /* spinlock_interrupt_about_guard（i_lock） */
 
@@ -77,16 +78,16 @@ int tmpfs_dir_prepare(inode_t* target, const char* name, uint16_t name_len,
 {
     if (out) *out = nullptr;
     if (!target || !name || name_len == 0 || !out) {
-        return -static_cast<int>(EINVAL_V);
+        return -static_cast<int>(EINVAL);
     }
 
     tmpfs_dirent_t* de = new tmpfs_dirent_t{};
-    if (!de) return -static_cast<int>(ENOMEM_V);
+    if (!de) return -static_cast<int>(ENOMEM);
 
     de->name = new char[static_cast<size_t>(name_len) + 1u];
     if (!de->name) {
         delete de;
-        return -static_cast<int>(ENOMEM_V);
+        return -static_cast<int>(ENOMEM);
     }
     memcpy(de->name, name, name_len);
     de->name[name_len] = '\0';
@@ -102,32 +103,32 @@ int tmpfs_dir_commit(inode_t* dir, tmpfs_dirent_t* de)
 {
     if (!dir || !dir->i_sb || !de || !de->name || de->name_len == 0 ||
         !de->target) {
-        return -static_cast<int>(EINVAL_V);
+        return -static_cast<int>(EINVAL);
     }
 
     tmpfs_inode_t* t = tmpfs_i(dir);
-    if (t->k != tmpfs_inode_t::kind::dir) return -static_cast<int>(ENOTDIR_V);
+    if (t->k != tmpfs_inode_t::kind::dir) return -static_cast<int>(ENOTDIR);
     if (de->name_len > dir->i_sb->s_max_name_len) {
-        return -static_cast<int>(ENAMETOOLONG_V);
+        return -static_cast<int>(ENAMETOOLONG);
     }
 
     /* 键唯一：同名已存在就不插入（不消耗 d_off）。 */
     if (tmpfs_dir_find(dir, de->name, de->name_len) != nullptr) {
-        return -static_cast<int>(EEXIST_V);
+        return -static_cast<int>(EEXIST);
     }
     if (de->by_name.queued || de->by_off.linked) {
-        return -static_cast<int>(EINVAL_V);   /* 逻辑错误：条目已在索引里 */
+        return -static_cast<int>(EINVAL);   /* 逻辑错误：条目已在索引里 */
     }
 
     de->d_off = t->u.dir.next_off;
 
     /* 两条索引：先名字树，再创建序链；insert 不分配，失败只可能来自逻辑错误。 */
     if (!t->u.dir.by_name.insert(*de)) {
-        return -static_cast<int>(ENOMEM_V);
+        return -static_cast<int>(ENOMEM);
     }
     if (!t->u.dir.by_off.push_back(*de)) {
         t->u.dir.by_name.erase(*de);
-        return -static_cast<int>(ENOMEM_V);
+        return -static_cast<int>(ENOMEM);
     }
     ++t->u.dir.next_off;
 
@@ -155,21 +156,21 @@ int tmpfs_dir_rename_take(inode_t* dir, tmpfs_dirent_t* de,
                           char* new_name, uint16_t new_len)
 {
     if (!dir || !dir->i_sb || !de || !new_name || new_len == 0) {
-        return -static_cast<int>(EINVAL_V);
+        return -static_cast<int>(EINVAL);
     }
 
     tmpfs_inode_t* t = tmpfs_i(dir);
-    if (t->k != tmpfs_inode_t::kind::dir) return -static_cast<int>(ENOTDIR_V);
+    if (t->k != tmpfs_inode_t::kind::dir) return -static_cast<int>(ENOTDIR);
     if (new_len > dir->i_sb->s_max_name_len) {
-        return -static_cast<int>(ENAMETOOLONG_V);
+        return -static_cast<int>(ENAMETOOLONG);
     }
     if (!t->u.dir.by_name.is_queued(de->by_name)) {
-        return -static_cast<int>(ENOENT_V);
+        return -static_cast<int>(ENOENT);
     }
 
     /* 新名字已存在（且不是它自己）→ 树不动，名字仍归调用者。 */
     tmpfs_dirent_t* hit = tmpfs_dir_find(dir, new_name, new_len);
-    if (hit != nullptr && hit != de) return -static_cast<int>(EEXIST_V);
+    if (hit != nullptr && hit != de) return -static_cast<int>(EEXIST);
 
     /* 原位改键：先摘名字树，再换名字 / 长度，最后按新键插回。
      * by_off 与 d_off 一概不碰（创建序与 cookie 位置保持稳定）。 */
@@ -185,7 +186,7 @@ int tmpfs_dir_rename_take(inode_t* dir, tmpfs_dirent_t* de,
         de->name     = old_name;
         de->name_len = old_len;
         t->u.dir.by_name.insert(*de);
-        return -static_cast<int>(EINVAL_V);
+        return -static_cast<int>(EINVAL);
     }
 
     delete[] old_name;   /* 成功后才接管并释放旧名字 */
@@ -199,18 +200,18 @@ int tmpfs_dir_add(inode_t* dir, inode_t* target, const char* name,
 {
     if (out) *out = nullptr;
     if (!dir || !dir->i_sb || !target || !name || name_len == 0) {
-        return -static_cast<int>(EINVAL_V);
+        return -static_cast<int>(EINVAL);
     }
     if (name_len > dir->i_sb->s_max_name_len) {
-        return -static_cast<int>(ENAMETOOLONG_V);
+        return -static_cast<int>(ENAMETOOLONG);
     }
 
     tmpfs_inode_t* t = tmpfs_i(dir);
-    if (t->k != tmpfs_inode_t::kind::dir) return -static_cast<int>(ENOTDIR_V);
+    if (t->k != tmpfs_inode_t::kind::dir) return -static_cast<int>(ENOTDIR);
 
     /* 行为与 M2-1 一致：先查重（不分配、不消耗 d_off），再走三段式。 */
     if (tmpfs_dir_find(dir, name, name_len) != nullptr) {
-        return -static_cast<int>(EEXIST_V);
+        return -static_cast<int>(EEXIST);
     }
 
     tmpfs_dirent_t* de = nullptr;
@@ -230,14 +231,14 @@ int tmpfs_dir_add(inode_t* dir, inode_t* target, const char* name,
 /* ════════════════════════════════ del ════════════════════════════════ */
 
 int tmpfs_dir_del(inode_t* dir, tmpfs_dirent_t* de)
-{    if (!dir || !de) return -static_cast<int>(EINVAL_V);
+{    if (!dir || !de) return -static_cast<int>(EINVAL);
 
     tmpfs_inode_t* t = tmpfs_i(dir);
-    if (t->k != tmpfs_inode_t::kind::dir) return -static_cast<int>(ENOTDIR_V);
+    if (t->k != tmpfs_inode_t::kind::dir) return -static_cast<int>(ENOTDIR);
 
     /* 已摘过（幂等保护）：按名字树节点位判，避免二次 erase 后还去放引用。 */
     if (!t->u.dir.by_name.is_queued(de->by_name)) {
-        return -static_cast<int>(ENOENT_V);
+        return -static_cast<int>(ENOENT);
     }
 
     t->u.dir.by_name.erase(*de);
@@ -330,11 +331,11 @@ bool put_dirent(void* kbuf, uint32_t cap, uint32_t& written,
 
 int tmpfs_getdents(inode_t* dir, file_t* file, void* kbuf, uint32_t cap)
 {
-    if (!dir || !file || !kbuf) return -static_cast<int>(EINVAL_V);
-    if (!dir->i_sb) return -static_cast<int>(EINVAL_V);
+    if (!dir || !file || !kbuf) return -static_cast<int>(EINVAL);
+    if (!dir->i_sb) return -static_cast<int>(EINVAL);
 
     tmpfs_inode_t* t = tmpfs_i(dir);
-    if (t->k != tmpfs_inode_t::kind::dir) return -static_cast<int>(ENOTDIR_V);
+    if (t->k != tmpfs_inode_t::kind::dir) return -static_cast<int>(ENOTDIR);
 
     /* f_pos 只取快照：推进归 vfs_getdents（§3.9 的 f_pos 唯一推进点）。 */
     uint64_t pos = 0;
@@ -349,7 +350,7 @@ int tmpfs_getdents(inode_t* dir, file_t* file, void* kbuf, uint32_t cap)
     if (pos < 1u) {
         if (!put_dirent(kbuf, cap, written, dir->i_ino, 1,
                         DT_DIR, ".", 1)) {
-            return -static_cast<int>(EINVAL_V);
+            return -static_cast<int>(EINVAL);
         }
     }
     if (pos < 2u) {
@@ -357,7 +358,7 @@ int tmpfs_getdents(inode_t* dir, file_t* file, void* kbuf, uint32_t cap)
                         DT_DIR, "..", 2)) {
             /* `.` 已放进去：按「已写部分后放不下 → 返回已写字节」口径。 */
             return written > 0 ? static_cast<int>(written)
-                               : -static_cast<int>(EINVAL_V);
+                               : -static_cast<int>(EINVAL);
         }
     }
 
@@ -374,7 +375,7 @@ int tmpfs_getdents(inode_t* dir, file_t* file, void* kbuf, uint32_t cap)
                         static_cast<int64_t>(de.d_off), dtype,
                         de.name, de.name_len)) {
             if (written > 0) return static_cast<int>(written);
-            return -static_cast<int>(EINVAL_V);   /* 一条都放不下 */
+            return -static_cast<int>(EINVAL);   /* 一条都放不下 */
         }
     }
 

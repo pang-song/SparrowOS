@@ -7,6 +7,7 @@
  *   ...
  * `bdevstat reset` 调 bdev_stats_reset()（只清操作计数，不清设备表/minor）。
  */
+#include <cerrno>
 #include "shell/kshell_v2.h"
 #include "shell/kshell_commands.h"
 #include "log/exec_log_slice.h"
@@ -49,25 +50,27 @@ void bdevstat_print(exec_log_slice& out)
     print_one(out, "evict_failures", st.evict_failures);
 }
 
-KURD_t cmd_bdevstat(const line_t* line, exec_log_slice& out)
+int cmd_bdevstat(const line_t* line, exec_log_slice& out)
 {
     if (line->token_count >= 2) {
         if (tok_is(line->tokens[1], "reset")) {
             bdev_stats_reset();
             out.print(klog::level::INFO, "bdevstat reset=ok\n");
-            return KURD_t{};
+            return 0;
         }
         out.print(klog::level::ERROR,
                   "[ERROR] Usage: bdevstat [reset]\n");
-        return KURD_t{};
+        return 0;
     }
     bdevstat_print(out);
-    return KURD_t{};
+    return 0;
 }
+
+KSH_V2_INT_HANDLER(cmd_bdevstat_legacy, cmd_bdevstat)
 
 const kshell_v2_cmd_t g_bdevstat_v2_command_table[] = {
     {"bdevstat", "Read-only bdev counters <bdevstat [reset]>",
-        cmd_bdevstat, command_risk_level_t::SAFE, false},
+        cmd_bdevstat_legacy, command_risk_level_t::SAFE, false},
 };
 
 } // namespace

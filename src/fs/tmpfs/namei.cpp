@@ -23,14 +23,15 @@
  * 计数改写持 `i_lock`，锁内只改计数，不分配、不释放。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include <cerrno>
 #include "fs/tmpfs/tmpfs.h"
 #include "fs/tmpfs/tmpfs_inode.h"
 #include "fs/tmpfs/tmpfs_dir.h"
 
 #include "vfs/vfs.h"            /* inode_t / dentry_t / vfs_inode_get */
-#include "abi/usercall_abi.h"   /* EINVAL_V / ENOTDIR_V / ENOENT_V / EEXIST_V /
-                                 * EISDIR_V / ENOTEMPTY_V / ENAMETOOLONG_V /
-                                 * EOPNOTSUPP_V */
+#include "abi/usercall_abi.h"   /* EINVAL / ENOTDIR / ENOENT / EEXIST /
+                                 * EISDIR / ENOTEMPTY / ENAMETOOLONG /
+                                 * EOPNOTSUPP */
 #include "util/lock.h"          /* spinlock_interrupt_about_guard（i_lock） */
 
 namespace {
@@ -40,10 +41,10 @@ namespace {
  * 放在分配 inode 之前，失败不消耗 ino 号、不建目录条目。 */
 int tmpfs_name_check(inode_t* dir, const char* name, uint16_t name_len)
 {
-    if (!dir || !dir->i_sb) return -static_cast<int>(EINVAL_V);
-    if (!name || name_len == 0) return -static_cast<int>(EINVAL_V);
+    if (!dir || !dir->i_sb) return -static_cast<int>(EINVAL);
+    if (!name || name_len == 0) return -static_cast<int>(EINVAL);
     if (name_len > dir->i_sb->s_max_name_len) {
-        return -static_cast<int>(ENAMETOOLONG_V);
+        return -static_cast<int>(ENAMETOOLONG);
     }
     return 0;
 }
@@ -60,8 +61,8 @@ bool tmpfs_is_dir(const inode_t* ino)
 
 int tmpfs_lookup(inode_t* dir, dentry_t* candidate, inode_t** out_inode)
 {
-    if (!dir || !candidate || !out_inode) return -static_cast<int>(EINVAL_V);
-    if (!tmpfs_is_dir(dir)) return -static_cast<int>(ENOTDIR_V);
+    if (!dir || !candidate || !out_inode) return -static_cast<int>(EINVAL);
+    if (!tmpfs_is_dir(dir)) return -static_cast<int>(ENOTDIR);
 
     /* 未命中是**正常结果**（负项由 VFS 决定），不是错误。 */
     tmpfs_dirent_t* de =
@@ -84,8 +85,8 @@ int tmpfs_create(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
                  inode_t** out_inode)
 {
     if (out_inode) *out_inode = nullptr;
-    if (!dir || !new_dentry || !out_inode) return -static_cast<int>(EINVAL_V);
-    if (!tmpfs_is_dir(dir)) return -static_cast<int>(ENOTDIR_V);
+    if (!dir || !new_dentry || !out_inode) return -static_cast<int>(EINVAL);
+    if (!tmpfs_is_dir(dir)) return -static_cast<int>(ENOTDIR);
 
     const char* name = new_dentry->d_name;
     const uint16_t name_len = new_dentry->d_name_len;
@@ -95,7 +96,7 @@ int tmpfs_create(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
 
     /* 先判重：命中就不分配 inode、不消耗 ino 号。 */
     if (tmpfs_dir_find(dir, name, name_len) != nullptr) {
-        return -static_cast<int>(EEXIST_V);
+        return -static_cast<int>(EEXIST);
     }
 
     inode_t* ino = nullptr;
@@ -125,16 +126,16 @@ int tmpfs_mknod(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
                 uint32_t rdev, inode_t** out_inode)
 {
     if (out_inode) *out_inode = nullptr;
-    if (!dir || !new_dentry || !out_inode) return -static_cast<int>(EINVAL_V);
+    if (!dir || !new_dentry || !out_inode) return -static_cast<int>(EINVAL);
 
     const uint32_t type = mode & static_cast<uint32_t>(S_IFMT);
     if (type != static_cast<uint32_t>(S_IFREG) &&
         type != static_cast<uint32_t>(S_IFCHR) &&
         type != static_cast<uint32_t>(S_IFBLK)) {
-        return -static_cast<int>(EOPNOTSUPP_V);
+        return -static_cast<int>(EOPNOTSUPP);
     }
 
-    if (!tmpfs_is_dir(dir)) return -static_cast<int>(ENOTDIR_V);
+    if (!tmpfs_is_dir(dir)) return -static_cast<int>(ENOTDIR);
 
     const char*    name     = new_dentry->d_name;
     const uint16_t name_len = new_dentry->d_name_len;
@@ -144,7 +145,7 @@ int tmpfs_mknod(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
 
     /* 判重在分配之前：命中就不消耗 ino 号、不建条目。 */
     if (tmpfs_dir_find(dir, name, name_len) != nullptr) {
-        return -static_cast<int>(EEXIST_V);
+        return -static_cast<int>(EEXIST);
     }
 
     inode_t* ino = nullptr;
@@ -173,8 +174,8 @@ int tmpfs_mkdir(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
                 inode_t** out_inode)
 {
     if (out_inode) *out_inode = nullptr;
-    if (!dir || !new_dentry || !out_inode) return -static_cast<int>(EINVAL_V);
-    if (!tmpfs_is_dir(dir)) return -static_cast<int>(ENOTDIR_V);
+    if (!dir || !new_dentry || !out_inode) return -static_cast<int>(EINVAL);
+    if (!tmpfs_is_dir(dir)) return -static_cast<int>(ENOTDIR);
 
     const char* name = new_dentry->d_name;
     const uint16_t name_len = new_dentry->d_name_len;
@@ -183,7 +184,7 @@ int tmpfs_mkdir(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
     if (ret != 0) return ret;
 
     if (tmpfs_dir_find(dir, name, name_len) != nullptr) {
-        return -static_cast<int>(EEXIST_V);
+        return -static_cast<int>(EEXIST);
     }
 
     /* 新目录 inode：`tmpfs_inode_new` 负责 nlink=2 + u.dir 初始化。 */
@@ -217,16 +218,16 @@ int tmpfs_mkdir(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
 
 int tmpfs_unlink(inode_t* dir, dentry_t* dentry)
 {
-    if (!dir || !dentry) return -static_cast<int>(EINVAL_V);
-    if (!tmpfs_is_dir(dir)) return -static_cast<int>(ENOTDIR_V);
+    if (!dir || !dentry) return -static_cast<int>(EINVAL);
+    if (!tmpfs_is_dir(dir)) return -static_cast<int>(ENOTDIR);
 
     tmpfs_dirent_t* de =
         tmpfs_dir_find(dir, dentry->d_name, dentry->d_name_len);
-    if (!de || !de->target) return -static_cast<int>(ENOENT_V);
+    if (!de || !de->target) return -static_cast<int>(ENOENT);
 
     inode_t* target = de->target;
     if (SPARROW_S_ISDIR(target->i_mode)) {
-        return -static_cast<int>(EISDIR_V);   /* 删目录走 rmdir */
+        return -static_cast<int>(EISDIR);   /* 删目录走 rmdir */
     }
 
     /* 临时引用：dir_del 会放掉条目引用；这里保证随后改 nlink 时目标仍活着。 */
@@ -253,21 +254,21 @@ int tmpfs_unlink(inode_t* dir, dentry_t* dentry)
 
 int tmpfs_rmdir(inode_t* dir, dentry_t* dentry)
 {
-    if (!dir || !dentry) return -static_cast<int>(EINVAL_V);
-    if (!tmpfs_is_dir(dir)) return -static_cast<int>(ENOTDIR_V);
+    if (!dir || !dentry) return -static_cast<int>(EINVAL);
+    if (!tmpfs_is_dir(dir)) return -static_cast<int>(ENOTDIR);
 
     tmpfs_dirent_t* de =
         tmpfs_dir_find(dir, dentry->d_name, dentry->d_name_len);
-    if (!de || !de->target) return -static_cast<int>(ENOENT_V);
+    if (!de || !de->target) return -static_cast<int>(ENOENT);
 
     inode_t* target = de->target;
     if (!SPARROW_S_ISDIR(target->i_mode)) {
-        return -static_cast<int>(ENOTDIR_V);  /* 不是目录 */
+        return -static_cast<int>(ENOTDIR);  /* 不是目录 */
     }
 
     /* 空检查只认真相（nr_entries），不数 dentry / 负项（§3.4）。 */
     if (tmpfs_i(target)->u.dir.nr_entries != 0) {
-        return -static_cast<int>(ENOTEMPTY_V);
+        return -static_cast<int>(ENOTEMPTY);
     }
 
     vfs_inode_get(target);
@@ -305,16 +306,16 @@ int tmpfs_rmdir(inode_t* dir, dentry_t* dentry)
 int tmpfs_link(dentry_t* old_dentry, inode_t* new_dir, dentry_t* new_dentry)
 {
     if (!old_dentry || !new_dir || !new_dentry) {
-        return -static_cast<int>(EINVAL_V);
+        return -static_cast<int>(EINVAL);
     }
 
     inode_t* target = old_dentry->d_inode;
-    if (!target) return -static_cast<int>(EINVAL_V);      /* 源不是正项 */
+    if (!target) return -static_cast<int>(EINVAL);      /* 源不是正项 */
     if (SPARROW_S_ISDIR(target->i_mode)) {                /* 目录不能硬链接 */
-        return -static_cast<int>(EPERM_V);
+        return -static_cast<int>(EPERM);
     }
 
-    if (!tmpfs_is_dir(new_dir)) return -static_cast<int>(ENOTDIR_V);
+    if (!tmpfs_is_dir(new_dir)) return -static_cast<int>(ENOTDIR);
 
     const char*    name = new_dentry->d_name;
     const uint16_t name_len = new_dentry->d_name_len;
@@ -324,7 +325,7 @@ int tmpfs_link(dentry_t* old_dentry, inode_t* new_dir, dentry_t* new_dentry)
 
     /* 名字已存在（含与源同名）：EEXIST 在前，不消耗 nr_entries。 */
     if (tmpfs_dir_find(new_dir, name, name_len) != nullptr) {
-        return -static_cast<int>(EEXIST_V);
+        return -static_cast<int>(EEXIST);
     }
 
     /* nlink 满：POSIX 的 EMLINK（UINT32_MAX 是冻结布局的上限）。 */
@@ -334,7 +335,7 @@ int tmpfs_link(dentry_t* old_dentry, inode_t* new_dir, dentry_t* new_dentry)
             spinlock_interrupt_about_guard g(target->i_lock);
             full = (target->i_nlink == static_cast<uint32_t>(UINT32_MAX));
         }
-        if (full) return -static_cast<int>(EMLINK_V);
+        if (full) return -static_cast<int>(EMLINK);
     }
 
     /* 目录条目接管 target 的一个引用（M2-1 契约）。 */
@@ -400,10 +401,10 @@ int tmpfs_rename(inode_t* old_dir, dentry_t* old_dentry,
                  inode_t* new_dir, dentry_t* new_dentry, uint32_t flags)
 {
     if (!old_dir || !old_dentry || !new_dir || !new_dentry) {
-        return -static_cast<int>(EINVAL_V);
+        return -static_cast<int>(EINVAL);
     }
     if (!tmpfs_is_dir(old_dir) || !tmpfs_is_dir(new_dir)) {
-        return -static_cast<int>(ENOTDIR_V);
+        return -static_cast<int>(ENOTDIR);
     }
     (void)flags;   /* flags 由 VFS 语义层解释；后端只做目录真相迁移。 */
 
@@ -418,7 +419,7 @@ int tmpfs_rename(inode_t* old_dir, dentry_t* old_dentry,
     if (ret != 0) return ret;
 
     tmpfs_dirent_t* src = tmpfs_dir_find(old_dir, old_name, old_len);
-    if (!src || !src->target) return -static_cast<int>(ENOENT_V);
+    if (!src || !src->target) return -static_cast<int>(ENOENT);
     inode_t* moving = src->target;
 
     tmpfs_dirent_t* dst = tmpfs_dir_find(new_dir, new_name, new_len);
@@ -435,25 +436,25 @@ int tmpfs_rename(inode_t* old_dir, dentry_t* old_dentry,
         inode_t* target = dst->target;
         if (moving_is_dir) {
             if (!SPARROW_S_ISDIR(target->i_mode)) {
-                return -static_cast<int>(ENOTDIR_V);
+                return -static_cast<int>(ENOTDIR);
             }
             if (!tmpfs_dir_is_empty(target)) {
-                return -static_cast<int>(ENOTEMPTY_V);
+                return -static_cast<int>(ENOTEMPTY);
             }
         } else if (SPARROW_S_ISDIR(target->i_mode)) {
-            return -static_cast<int>(EISDIR_V);
+            return -static_cast<int>(EISDIR);
         }
     }
 
     /* 后端侧的廉价后代保护：`rename /a /a/x` 的 new_dir 就是 moving。
      * 更深的「目标父在 moving 子树里」由 VFS 沿 d_parent 链拒绝（§5.2）。 */
-    if (moving_is_dir && new_dir == moving) return -static_cast<int>(EINVAL_V);
+    if (moving_is_dir && new_dir == moving) return -static_cast<int>(EINVAL);
 
     /* ── 同目录：原位改键（保 d_off / by_off 位置）──
      * 名字副本必须在删目标之前分配好：改名本身不分配。 */
     if (old_dir == new_dir) {
         char* rename_buf = new char[static_cast<size_t>(new_len) + 1u];
-        if (!rename_buf) return -static_cast<int>(ENOMEM_V);
+        if (!rename_buf) return -static_cast<int>(ENOMEM);
         for (uint16_t i = 0; i < new_len; ++i) rename_buf[i] = new_name[i];
         rename_buf[new_len] = '\0';
 
