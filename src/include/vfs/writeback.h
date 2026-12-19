@@ -21,13 +21,13 @@
  *     AddressSpace / 睡眠一律在锁外。
  *   · sync 回调以「c 已 pin、kWriteback 已置、kDirty 已清」的协议调用，且
  *     调用方不持 host.lock；失败恢复 kDirty/清 kWriteback/还 pin，并返回首错。
- *   · 失败返回错误 KURD（优先透传 ops->sync / mark_dirty 的首错；参数错误用
- *     ummu_fetch_page_error 复用既有 VMM/UMMU FETCH_PAGE 拓扑）。
+ *   · 失败返回负 errno（优先透传 ops->sync / mark_dirty 的首错；参数错误
+ *     -EINVAL；首错为 -EIO 时已处理部分保持生效）。
  * ──────────────────────────────────────────────────────────────────────── */
 
 #include <stdint.h>
 
-#include <abi/os_error_definitions.h>   /* KURD_t */
+#include <cerrno>                       /* 标准负 errno 契约 */
 #include "ummu/host.h"                  /* content_host_t / chunk */
 
 /* 按 host 区间 [off_lo, off_hi) 回写脏页：
@@ -39,8 +39,8 @@
  *      kWriteback、恢复 kDirty、pin--，记录首错，继续处理后续候选；
  *   5) 循环分批直到区间扫完，返回首错或成功（无 sync 回调时 no-op 成功）。
  * 区间边界按页向下/向上取整；off_lo >= off_hi 成功空操作。 */
-KURD_t vfs_host_writeback_range(content_host_t* host,
-                                uint64_t off_lo, uint64_t off_hi);
+int vfs_host_writeback_range(content_host_t* host,
+                             uint64_t off_lo, uint64_t off_hi);
 
 /* 单 chunk 驱逐（off 为 page_index key / chunk 基址，4K 对齐）：
  *   · 先对该 chunk 覆盖范围做 PTE D 扫描标脏（ummu_mark_dirty_from_ptes）；
@@ -52,7 +52,7 @@ KURD_t vfs_host_writeback_range(content_host_t* host,
  *   · 干净页（或脏页写回成功后）：复核仍可回收且无新脏/新 pin，host.lock 内
  *     erase(off) 摘树，锁外 FreePagesAllocator::free(pa, bytes, exact=true)
  *     释放帧并 delete chunk；若写回期间又被置脏/被 pin 则保留不丢。 */
-KURD_t vfs_host_evict_chunk(content_host_t* host, uint64_t off);
+int vfs_host_evict_chunk(content_host_t* host, uint64_t off);
 
 /* ── 0.2.2.5 S3：bdev shared 映射 msync / mprotect 标脏 helper ──
  *

@@ -225,11 +225,10 @@ extern "C" void kernel_start()
     {
         int tree_shards = 64;
         (void)knob_int(boot_cfg_view(), "ummu.tree.shards", 1, 4096, &tree_shards);
-        KURD_t reg_kurd = KURD_t();
-        if (error_kurd(ummu_tree_registry_init(
-                static_cast<uint32_t>(tree_shards), reg_kurd))) {
-            init_printk("[FATAL] ummu tree registry init failed kurd=0x%lx",
-                        (unsigned long)kurd_get_raw(reg_kurd));
+        const int reg_rc = ummu_tree_registry_init(
+            static_cast<uint32_t>(tree_shards));
+        if (reg_rc < 0) {
+            init_printk("[FATAL] ummu tree registry init failed rc=%d", reg_rc);
             init_fatal::halt(SRC_LOC());
         }
         init_printk("ummu tree registry online: shards=%u (requested=%d)",

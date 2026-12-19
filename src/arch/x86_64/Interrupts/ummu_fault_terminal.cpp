@@ -21,7 +21,7 @@
 #include "boot/panic_v2.h"
 #include "ummu/process_vm_table.h"              // USER_VA_ARENA_TOP
 #include "log/printk.h"
-#include "abi/os_error_definitions.h"           // kurd_get_raw
+#include "user/uproc.h"                       // errno_name
 #include "user/user_obs.h"                      // #PF resolved / killed 观测
 
 [[noreturn]] void ummu_fault_resume_user(const ummu_fault_ctx_t* ctx)
@@ -69,7 +69,7 @@
              (unsigned long long)rip);
 }
 
-[[noreturn]] void ummu_fault_kill_current(const ummu_fault_ctx_t* ctx, KURD_t why)
+[[noreturn]] void ummu_fault_kill_current(const ummu_fault_ctx_t* ctx, int err)
 {
     if (ctx == nullptr) {
         panic_v2(nullptr,
@@ -82,7 +82,7 @@
         t->fault_depth--;
     }
 
-    pr_err("[USER-FAULT] why=0x%llx\n", (unsigned long long)kurd_get_raw(why));
+    pr_err("[USER-FAULT] why=%d (%s)\n", err, uproc::errno_name(err));
 
     // #PF 恒有错误码；vec=14、cr2 有效。ctx->p 可能为空，
     // 由 from_uctx 统一判空并 panic。

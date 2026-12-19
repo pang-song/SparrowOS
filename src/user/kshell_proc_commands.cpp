@@ -70,45 +70,9 @@
 
 namespace {
 
-constexpr uint16_t PROC_EPERM      = 1;
-constexpr uint16_t PROC_ESRCH      = 3;
-constexpr uint16_t PROC_EIO        = 5;
-constexpr uint16_t PROC_ENOENT     = 2;
-constexpr uint16_t PROC_ENOMEM     = 12;
-constexpr uint16_t PROC_EBUSY      = 16;
-constexpr uint16_t PROC_EINVAL     = 22;
-constexpr uint16_t PROC_ETIMEDOUT  = 110;
-
 /* wait 上限：10 min（与 sleep 的 60 s 不对齐；超上限拒绝不钳位）。 */
 constexpr uint64_t WAIT_MAX_US     = 600000000ull;
 constexpr uint64_t WAIT_POLL_US    = 1000ull;
-
-namespace proc_ev {
-constexpr uint8_t LOOKUP = 1;
-constexpr uint8_t LAUNCH = 7;
-constexpr uint8_t RUN    = 8;
-constexpr uint8_t REAP   = 9;
-constexpr uint8_t WAIT   = 10;
-constexpr uint8_t LIST   = 11;
-constexpr uint8_t LOGS   = 12;
-constexpr uint8_t KILL   = 13;
-}  // namespace proc_ev
-
-KURD_t proc_mk(uint16_t result, uint16_t reason, uint8_t ev, uint8_t level)
-{
-    return KURD_t(result, reason, module_code::USER_KERNEL_ABI, 0,
-                  ev, level, err_domain::USER);
-}
-
-KURD_t proc_fail(uint16_t reason, uint8_t ev)
-{
-    return proc_mk(result_code::FAIL, reason, ev, level_code::ERROR);
-}
-
-KURD_t proc_ok(uint8_t ev)
-{
-    return proc_mk(result_code::SUCCESS, 0, ev, level_code::INFO);
-}
 
 bool token_is(const token_t& tk, const char* lit)
 {
@@ -160,14 +124,14 @@ void dump_tid_stdio(exec_log_slice& out, const char* tag, uint64_t tid)
 }  // namespace
 
 /* ── run <path> [args...] [--mt_cpu_mask 0x<hex>] ────────────── */
-KURD_t cmd_run(const line_t* line, exec_log_slice& out)
+int cmd_run(const line_t* line, exec_log_slice& out)
 {
     const char* usage =
         "usage: run <path> [args...] [--mt_cpu_mask 0x<hex>]\n"
         "       run [--mt_cpu_mask 0x<hex>] <path> [args...]\n";
     if (line == nullptr || line->token_count < 2) {
         out.print(klog::level::ERROR, "%s", usage);
-        return proc_fail(PROC_EINVAL, proc_ev::LOOKUP);
+        return -EINVAL;
     }
 
     const char* path = nullptr;
@@ -185,24 +149,24 @@ KURD_t cmd_run(const line_t* line, exec_log_slice& out)
                 out.print(klog::level::ERROR,
                           "run: unknown option (only --mt_cpu_mask supported)\n");
                 out.print(klog::level::ERROR, "%s", usage);
-                return proc_fail(PROC_EINVAL, proc_ev::LOOKUP);
+                return -EINVAL;
             }
             if (have_mask) {
                 out.print(klog::level::ERROR,
                           "run: --mt_cpu_mask may appear only once\n");
-                return proc_fail(PROC_EINVAL, proc_ev::LOOKUP);
+                return -EINVAL;
             }
             if (i + 1 >= line->token_count) {
                 out.print(klog::level::ERROR,
                           "run: --mt_cpu_mask requires 0x<hex>\n");
-                return proc_fail(PROC_EINVAL, proc_ev::LOOKUP);
+                return -EINVAL;
             }
             const token_t& mv = line->tokens[++i];
             uint64_t mask = 0;
             if (!usys_cmd::parse_hex_mask(mv.str, mv.len, &mask)) {
                 out.print(klog::level::ERROR,
                           "run: bad --mt_cpu_mask (expect 0x<1..16 hex digits>)\n");
-                return proc_fail(PROC_EINVAL, proc_ev::LOOKUP);
+                return -EINVAL;
             }
             mt_cpu_mask = mask;
             have_mask = true;
@@ -217,7 +181,7 @@ KURD_t cmd_run(const line_t* line, exec_log_slice& out)
                 out.print(klog::level::ERROR,
                           "run: path must be non-empty and length <= %u\n",
                           static_cast<unsigned>(VFS_PATH_MAX - 1));
-                return proc_fail(PROC_EINVAL, proc_ev::LOOKUP);
+                return -EINVAL;
             }
             path = tk.str;
             argv[0] = nullptr;     /* 归一化后填 canon */
@@ -231,12 +195,12 @@ KURD_t cmd_run(const line_t* line, exec_log_slice& out)
             out.print(klog::level::ERROR,
                       "run: too many arguments (argv max %u incl. argv[0])\n",
                       static_cast<unsigned>(INIT_STACK_MAX_ARGV));
-            return proc_fail(PROC_EINVAL, proc_ev::LOOKUP);
+            return -EINVAL;
         }
         if (tk.str == nullptr || tk.len == 0 || tk.len > 255) {
             out.print(klog::level::ERROR,
                       "run: argument too long (max 255 bytes) or empty\n");
-            return proc_fail(PROC_EINVAL, proc_ev::LOOKUP);
+            return -EINVAL;
         }
         /* parse_line 已把分隔符原地改成 NUL，token.str 可作 C 串借用。 */
         argv[argc++] = tk.str;
@@ -244,7 +208,7 @@ KURD_t cmd_run(const line_t* line, exec_log_slice& out)
 
     if (!have_path) {
         out.print(klog::level::ERROR, "%s", usage);
-        return proc_fail(PROC_EINVAL, proc_ev::LOOKUP);
+        return -EINVAL;
     }
 
     const uint64_t valid_cpu_mask = scheduler_valid_cpu_mask();
@@ -253,7 +217,7 @@ KURD_t cmd_run(const line_t* line, exec_log_slice& out)
                   "run: mt_cpu_mask=0x%llx out of valid=0x%llx\n",
                   static_cast<unsigned long long>(mt_cpu_mask),
                   static_cast<unsigned long long>(valid_cpu_mask));
-        return proc_fail(PROC_EINVAL, proc_ev::LAUNCH);
+        return -EINVAL;
     }
 
     /* 会话环境表现场快照（借用，仅本次创建调用期间有效）。 */
@@ -268,7 +232,7 @@ KURD_t cmd_run(const line_t* line, exec_log_slice& out)
         } else {
             out.print(klog::level::ERROR, "run: environment snapshot failed\n");
         }
-        return proc_fail(PROC_EINVAL, proc_ev::LOOKUP);
+        return -EINVAL;
     }
 
     /* namespace：取 kshell_view 的一个引用交给进程。 */
@@ -276,7 +240,7 @@ KURD_t cmd_run(const line_t* line, exec_log_slice& out)
     if (view == nullptr) {
         out.print(klog::level::ERROR,
                   "run: no kshell view (vfs_kshell_view_init failed?)\n");
-        return proc_fail(PROC_ENOENT, proc_ev::LOOKUP);
+        return -ENOENT;
     }
 
     /* 规范绝对路径缓冲放堆上：kshell_engine 私有栈 16 KiB，不把 4 KiB 大缓冲
@@ -285,7 +249,7 @@ KURD_t cmd_run(const line_t* line, exec_log_slice& out)
     if (canon == nullptr) {
         out.print(klog::level::ERROR, "run: no memory for resolved path\n");
         vfs_view_put(view);
-        return proc_fail(PROC_ENOMEM, proc_ev::LOOKUP);
+        return -ENOMEM;
     }
 
     /* 会话 cwd 快照（借用指针；单线程下创建期间不会被 cd 改掉；创建路径
@@ -296,33 +260,31 @@ KURD_t cmd_run(const line_t* line, exec_log_slice& out)
                   "run: no session cwd (kshell view not ready)\n");
         delete[] canon;
         vfs_view_put(view);
-        return proc_fail(PROC_ENOENT, proc_ev::LOOKUP);
+        return -ENOENT;
     }
 
     /* 归一化（K4）：先 VFS walk（跟随最终符号链接），再规范绝对串。 */
     path_t resolved{};
     const int wret = vfs_path_walk(view, spawn_cwd, path, 0, &resolved);
     if (wret < 0) {
-        const uint16_t wer = static_cast<uint16_t>(-wret);
         out.print(klog::level::ERROR,
                   "run: resolve %s failed: %s\n",
-                  path, uproc::errno_name(wer));
+                  path, uproc::errno_name(wret));
         delete[] canon;
         vfs_view_put(view);
-        return proc_fail(wer, proc_ev::LOOKUP);
+        return wret;
     }
 
     uint64_t canon_len = 0;
     const int sret = vfs_path_to_string(view, resolved, canon, VFS_PATH_MAX, &canon_len);
     path_put(resolved);
     if (sret < 0) {
-        const uint16_t ser = static_cast<uint16_t>(-sret);
         out.print(klog::level::ERROR,
                   "run: canonicalize %s failed: %s\n",
-                  path, uproc::errno_name(ser));
+                  path, uproc::errno_name(sret));
         delete[] canon;
         vfs_view_put(view);
-        return proc_fail(ser, proc_ev::LOOKUP);
+        return sret;
     }
 
     /* argv[0]/AT_EXECFN/p->path 共享同一串，受初始栈单串 ≤256 B（含 NUL）约束：
@@ -332,7 +294,7 @@ KURD_t cmd_run(const line_t* line, exec_log_slice& out)
                   "run: resolved path too long (max 255 bytes for argv[0])\n");
         delete[] canon;
         vfs_view_put(view);
-        return proc_fail(PROC_EINVAL, proc_ev::LOOKUP);
+        return -EINVAL;
     }
 
     argv[0] = canon;
@@ -350,7 +312,7 @@ KURD_t cmd_run(const line_t* line, exec_log_slice& out)
     pkg.envp       = snap.ptrs;
     pkg.envc       = static_cast<uint32_t>(snap.count);
 
-    KURD_t ck{};
+    int ck = 0;
     const uint64_t tid = creat_user_process_exec(&pkg, &ck);
 
     /* 归还本命令的 view 引用：成功时进程已持自己的引用，失败时未消费。 */
@@ -360,10 +322,8 @@ KURD_t cmd_run(const line_t* line, exec_log_slice& out)
 
     if (tid == INVALID_TID) {
         out.print(klog::level::ERROR,
-                  "[run] create %s failed reason=%u raw=0x%llx\n",
-                  canon,
-                  static_cast<unsigned>(ck.reason),
-                  static_cast<unsigned long long>(kurd_get_raw(ck)));
+                  "[run] create %s failed rc=%d (%s)\n",
+                  canon, ck, uproc::errno_name(ck));
         delete[] canon;
         return ck;
     }
@@ -383,16 +343,16 @@ KURD_t cmd_run(const line_t* line, exec_log_slice& out)
               static_cast<unsigned>(view_id),
               static_cast<unsigned long long>(root_dev));
     delete[] canon;
-    return proc_ok(proc_ev::RUN);
+    return 0;
 }
 
 /* ── wait <tid> <max_us> ───────────────────────────────────────── */
-KURD_t cmd_wait(const line_t* line, exec_log_slice& out)
+int cmd_wait(const line_t* line, exec_log_slice& out)
 {
     const char* usage = "usage: wait <tid> <max_us 0..600000000>\n";
     if (line == nullptr || line->token_count != 3) {
         out.print(klog::level::ERROR, "%s", usage);
-        return proc_fail(PROC_EINVAL, proc_ev::WAIT);
+        return -EINVAL;
     }
 
     uint64_t tid = 0;
@@ -400,14 +360,14 @@ KURD_t cmd_wait(const line_t* line, exec_log_slice& out)
     if (!token_to_uint64(line->tokens[1], &tid) ||
         !token_to_uint64(line->tokens[2], &max_us)) {
         out.print(klog::level::ERROR, "%s", usage);
-        return proc_fail(PROC_EINVAL, proc_ev::WAIT);
+        return -EINVAL;
     }
     if (max_us > WAIT_MAX_US) {
         out.print(klog::level::ERROR,
                   "wait: max_us=%llu exceeds limit %llu (10 min)\n",
                   static_cast<unsigned long long>(max_us),
                   static_cast<unsigned long long>(WAIT_MAX_US));
-        return proc_fail(PROC_EINVAL, proc_ev::WAIT);
+        return -EINVAL;
     }
 
     /* 轮询：zombie_observe + kthread_sleep_hres(min(1ms, remaining))。
@@ -433,7 +393,7 @@ KURD_t cmd_wait(const line_t* line, exec_log_slice& out)
         out.print(klog::level::ERROR,
                   "[wait] TID_NOT_FOUND tid=%llu\n",
                   static_cast<unsigned long long>(tid));
-        return proc_fail(PROC_ESRCH, proc_ev::WAIT);
+        return -ESRCH;
     }
 
     if (zr == ZOMBIE_ALIVE) {
@@ -441,7 +401,7 @@ KURD_t cmd_wait(const line_t* line, exec_log_slice& out)
                   "WAIT timeout tid=%llu after_us=%llu\n",
                   static_cast<unsigned long long>(tid),
                   static_cast<unsigned long long>(after_us));
-        return proc_fail(PROC_ETIMEDOUT, proc_ev::WAIT);
+        return -ETIMEDOUT;
     }
 
     /* ZOMBIE_DEAD：拿 task / PCB 证据。 */
@@ -451,7 +411,7 @@ KURD_t cmd_wait(const line_t* line, exec_log_slice& out)
         out.print(klog::level::ERROR,
                   "[wait] TID_NOT_FOUND tid=%llu rc=%d\n",
                   static_cast<unsigned long long>(tid), fk);
-        return proc_fail(PROC_ESRCH, proc_ev::WAIT);
+        return -ESRCH;
     }
 
     process* p = (t->uctx != nullptr) ? t->uctx->proc : nullptr;
@@ -469,7 +429,7 @@ KURD_t cmd_wait(const line_t* line, exec_log_slice& out)
             out.print(klog::level::ERROR,
                       "[wait] release_kthread failed tid=%llu rc=%d\n",
                       static_cast<unsigned long long>(tid), rk);
-            return proc_fail(PROC_EIO, proc_ev::REAP);
+            return -EIO;
         }
         out.print(klog::level::NOTICE,
                   "[wait] reaped tid=%llu exit=%llu (kthread)\n",
@@ -480,7 +440,7 @@ KURD_t cmd_wait(const line_t* line, exec_log_slice& out)
                   static_cast<unsigned long long>(tid),
                   static_cast<unsigned long long>(code),
                   static_cast<unsigned long long>(after_us));
-        return proc_ok(proc_ev::WAIT);
+        return 0;
     }
 
     /* 用户进程：按 leader tid 从登记树取 PCB。 */
@@ -491,7 +451,7 @@ KURD_t cmd_wait(const line_t* line, exec_log_slice& out)
                   "[wait] TID_NOT_FOUND tid=%llu leader=%llu (not in registry)\n",
                   static_cast<unsigned long long>(tid),
                   static_cast<unsigned long long>(leader_tid));
-        return proc_fail(PROC_ESRCH, proc_ev::WAIT);
+        return -ESRCH;
     }
 
     out.print(klog::level::NOTICE,
@@ -514,7 +474,7 @@ KURD_t cmd_wait(const line_t* line, exec_log_slice& out)
                   static_cast<unsigned long long>(tid), rk,
                   static_cast<unsigned long long>(fpa_pages_before),
                   static_cast<unsigned long long>(fpa_pages_after));
-        return proc_fail(PROC_EIO, proc_ev::REAP);
+        return -EIO;
     }
 
     out.print(klog::level::NOTICE,
@@ -536,27 +496,27 @@ KURD_t cmd_wait(const line_t* line, exec_log_slice& out)
               static_cast<unsigned long long>(tid),
               static_cast<unsigned long long>(code),
               static_cast<unsigned long long>(after_us));
-    return proc_ok(proc_ev::WAIT);
+    return 0;
 }
 
 /* ── procs ─────────────────────────────────────────────────────── */
-KURD_t cmd_procs(const line_t* line, exec_log_slice& out)
+int cmd_procs(const line_t* line, exec_log_slice& out)
 {
     if (line != nullptr && line->token_count != 1) {
         out.print(klog::level::ERROR, "usage: procs\n");
-        return proc_fail(PROC_EINVAL, proc_ev::LIST);
+        return -EINVAL;
     }
 
     const uint32_t total = process_registry_count();
     if (total == 0) {
         out.print(klog::level::INFO, "PROCS count=0\n");
-        return proc_ok(proc_ev::LIST);
+        return 0;
     }
 
     proc_reg_snapshot_t* rows = new proc_reg_snapshot_t[total];
     if (rows == nullptr) {
         out.print(klog::level::ERROR, "[procs] no memory for %u rows\n", total);
-        return proc_fail(PROC_ENOMEM, proc_ev::LIST);
+        return -ENOMEM;
     }
     const uint32_t got = process_registry_snapshot(rows, total);
     const uint64_t now = ktime::get_microsecond_stamp();
@@ -586,32 +546,32 @@ KURD_t cmd_procs(const line_t* line, exec_log_slice& out)
     }
 
     delete[] rows;
-    return proc_ok(proc_ev::LIST);
+    return 0;
 }
 
 /* ── logs <tid> ────────────────────────────────────────────────── */
-KURD_t cmd_logs(const line_t* line, exec_log_slice& out)
+int cmd_logs(const line_t* line, exec_log_slice& out)
 {
     const char* usage = "usage: logs <tid>\n";
     if (line == nullptr || line->token_count != 2) {
         out.print(klog::level::ERROR, "%s", usage);
-        return proc_fail(PROC_EINVAL, proc_ev::LOGS);
+        return -EINVAL;
     }
     uint64_t tid = 0;
     if (!token_to_uint64(line->tokens[1], &tid)) {
         out.print(klog::level::ERROR, "%s", usage);
-        return proc_fail(PROC_EINVAL, proc_ev::LOGS);
+        return -EINVAL;
     }
     if (!vfs_kshell_view_stdio_ready()) {
         out.print(klog::level::ERROR,
                   "[logs] kshell view/stdio not ready\n");
-        return proc_fail(PROC_ENOENT, proc_ev::LOGS);
+        return -ENOENT;
     }
 
     vfs_view_t* view = vfs_kshell_view_acquire();
     if (view == nullptr) {
         out.print(klog::level::ERROR, "[logs] no kshell view\n");
-        return proc_fail(PROC_ENOENT, proc_ev::LOGS);
+        return -ENOENT;
     }
     char stdout_path[64];
     char stderr_path[64];
@@ -620,21 +580,21 @@ KURD_t cmd_logs(const line_t* line, exec_log_slice& out)
     proc_report_dump_std_file(out, "logs", view, "stdout", stdout_path);
     proc_report_dump_std_file(out, "logs", view, "stderr", stderr_path);
     vfs_view_put(view);
-    return proc_ok(proc_ev::LOGS);
+    return 0;
 }
 
 /* ── kill <tid> ────────────────────────────────────────────────── */
-KURD_t cmd_kill(const line_t* line, exec_log_slice& out)
+int cmd_kill(const line_t* line, exec_log_slice& out)
 {
     const char* usage = "usage: kill <tid>\n";
     if (line == nullptr || line->token_count != 2) {
         out.print(klog::level::ERROR, "%s", usage);
-        return proc_fail(PROC_EINVAL, proc_ev::KILL);
+        return -EINVAL;
     }
     uint64_t tid = 0;
     if (!token_to_uint64(line->tokens[1], &tid)) {
         out.print(klog::level::ERROR, "%s", usage);
-        return proc_fail(PROC_EINVAL, proc_ev::KILL);
+        return -EINVAL;
     }
 
     /* 登记树按主线程 tid 查 PCB。process_registry_find 只在锁内查找并返回
@@ -647,13 +607,13 @@ KURD_t cmd_kill(const line_t* line, exec_log_slice& out)
         out.print(klog::level::ERROR,
                   "[kill] TID_NOT_FOUND tid=%llu\n",
                   static_cast<unsigned long long>(tid));
-        return proc_fail(PROC_ESRCH, proc_ev::KILL);
+        return -ESRCH;
     }
     if ((p->proc_flags & PROC_FLAG_KSH_SPAWNED) == 0) {
         out.print(klog::level::ERROR,
                   "[kill] EPERM tid=%llu (not kshell-spawned)\n",
                   static_cast<unsigned long long>(tid));
-        return proc_fail(PROC_EPERM, proc_ev::KILL);
+        return -EPERM;
     }
 
     /* 1) PCB 进程级 kill_pending 置位（threads_lock 保护，草案 §7.1），
@@ -685,23 +645,29 @@ KURD_t cmd_kill(const line_t* line, exec_log_slice& out)
 
     out.print(klog::level::NOTICE, "KILL tid=%llu pending\n",
               static_cast<unsigned long long>(tid));
-    return proc_ok(proc_ev::KILL);
+    return 0;
 }
 
 /* ── 注册 ──────────────────────────────────────────────────────── */
 namespace {
 
+KSH_V2_INT_HANDLER(cmd_run_legacy, cmd_run)
+KSH_V2_INT_HANDLER(cmd_wait_legacy, cmd_wait)
+KSH_V2_INT_HANDLER(cmd_procs_legacy, cmd_procs)
+KSH_V2_INT_HANDLER(cmd_logs_legacy, cmd_logs)
+KSH_V2_INT_HANDLER(cmd_kill_legacy, cmd_kill)
+
 const kshell_v2_cmd_t g_proc_v2_command_table[] = {
     {"run", "Spawn user island asynchronously: run <path> [args...] [--mt_cpu_mask 0x<hex>]",
-     cmd_run, command_risk_level_t::WARNING, false},
+     cmd_run_legacy, command_risk_level_t::WARNING, false},
     {"wait", "Wait for tid, print evidence, reap and dump stdio: wait <tid> <max_us>",
-     cmd_wait, command_risk_level_t::SAFE, false},
+     cmd_wait_legacy, command_risk_level_t::SAFE, false},
     {"procs", "List kshell-spawned islands: tid / path / state / exit / elapsed",
-     cmd_procs, command_risk_level_t::SAFE, false},
+     cmd_procs_legacy, command_risk_level_t::SAFE, false},
     {"logs", "Dump island stdout/stderr by tid: logs <tid>",
-     cmd_logs, command_risk_level_t::SAFE, false},
+     cmd_logs_legacy, command_risk_level_t::SAFE, false},
     {"kill", "Request async stop for kshell-spawned island: kill <tid>",
-     cmd_kill, command_risk_level_t::WARNING, false},
+     cmd_kill_legacy, command_risk_level_t::WARNING, false},
 };
 
 constexpr size_t PROC_V2_CMD_COUNT =

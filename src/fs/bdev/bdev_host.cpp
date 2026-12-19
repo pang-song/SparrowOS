@@ -23,6 +23,7 @@
 
 #include <new>     /* ::operator new / delete（chunk 记录） */
 #include <stdint.h>
+#include <cerrno>
 
 #include "abi/usercall_abi.h"   /* errno V */
 #include "memory/FreePagesAllocator.h"
@@ -111,63 +112,47 @@ bool bdev_host_range_page_ok(content_host_t* h, uint64_t off, uint64_t len)
 }
 
 /* ── chunk_load_or_found：bdev host 复用通用 inode host 慢路径 helper ── */
-chunk* bdev_host_chunk_load_or_found(content_host_t* h, uint64_t off,
-                                     KURD_t* out_kurd)
+int bdev_host_chunk_load_or_found(content_host_t* h, uint64_t off,
+                                  chunk** out)
 {
-    if (out_kurd == nullptr) return nullptr;
-    if (h == nullptr || h->klass != CONTENT_BLOCK) {
-        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_INVALID_PARAM);
-        return nullptr;
-    }
-    if ((off & kPageMask) != 0) {
-        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_BAD_OFFSET);
-        return nullptr;
-    }
+    if (out == nullptr) return -EINVAL;
+    *out = nullptr;
+    if (h == nullptr || h->klass != CONTENT_BLOCK) return -EINVAL;
+    if ((off & kPageMask) != 0) return -EINVAL;
     inode_t* ino = host_as_inode(h);
-    if (off >= inode_size_snapshot(ino)) {
-        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_BAD_OFFSET);
-        return nullptr;
-    }
+    if (off >= inode_size_snapshot(ino)) return -EINVAL;
 
     bdev_stats_note_load_request();
     bool hit = false;
-    chunk* c = vfs_inode_host_page_load_or_found(h, ino, off, out_kurd, &hit);
-    if (c != nullptr) {
-        if (hit) bdev_stats_note_cache_hit();
-        else bdev_stats_note_cache_miss();
-    }
-    return c;
+    int rc = 0;
+    chunk* c = vfs_inode_host_page_load_or_found(h, ino, off, &rc, &hit);
+    if (c == nullptr) return rc;
+    if (hit) bdev_stats_note_cache_hit();
+    else bdev_stats_note_cache_miss();
+    *out = c;
+    return 0;
 }
 
 /* ── chunk_lookup_resident：只查现成 RESIDENT chunk 并 pin（premap 用）── */
-chunk* bdev_host_chunk_lookup_resident(content_host_t* h, uint64_t off,
-                                       KURD_t* out_kurd)
+int bdev_host_chunk_lookup_resident(content_host_t* h, uint64_t off,
+                                    chunk** out)
 {
-    if (out_kurd == nullptr) return nullptr;
-    if (h == nullptr || h->klass != CONTENT_BLOCK) {
-        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_INVALID_PARAM);
-        return nullptr;
-    }
-    if ((off & kPageMask) != 0) {
-        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_BAD_OFFSET);
-        return nullptr;
-    }
+    if (out == nullptr) return -EINVAL;
+    *out = nullptr;
+    if (h == nullptr || h->klass != CONTENT_BLOCK) return -EINVAL;
+    if ((off & kPageMask) != 0) return -EINVAL;
     inode_t* ino = host_as_inode(h);
     spinlock_interrupt_about_guard ig(ino->i_lock);
-    if (off >= ino->i_size) {
-        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_BAD_OFFSET);
-        return nullptr;
-    }
+    if (off >= ino->i_size) return -EINVAL;
     spinlock_interrupt_about_guard g(h->lock);
     chunk* hit = ino->tree.pages.find(off);
     if (hit != nullptr && hit->state() == ummu::chunk_state::resident &&
         hit->real_address != 0) {
         ++hit->pin_count;
-        *out_kurd = ummu_fetch_page_success();
-        return hit;
+        *out = hit;
+        return 0;
     }
-    *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_NOT_BACKED);
-    return nullptr;
+    return -EFAULT;
 }
 
 /* release：refcount 归零仅通知 VFS 重查销毁条件（表持引用/共享 inode 不得
@@ -193,31 +178,25 @@ void bdev_host_note_writable_map(content_host_t* h, uint64_t off, chunk* c,
 
 /* sync：把 off 处这一页写回背衬（调用方：无 host.lock、c 已 pin、
  * kWriteback 已置、kDirty 已清；失败由通用驱动恢复 kDirty）。 */
-KURD_t bdev_host_sync(content_host_t* h, uint64_t off, chunk* c)
+int bdev_host_sync(content_host_t* h, uint64_t off, chunk* c)
 {
-    if (h == nullptr || c == nullptr || (off & kPageMask) != 0) {
-        return ummu_fetch_page_error(UMMU_FETCH_INVALID_PARAM);
-    }
+    if (h == nullptr || c == nullptr || (off & kPageMask) != 0) return -EINVAL;
     inode_t* ino = host_as_inode(h);
     bdev_entry_t* e = bdev_i(ino)->entry;
     if (e == nullptr || e->disk == nullptr || !e->whole.bound() ||
         e->lbs == 0) {
-        return ummu_fetch_page_error(UMMU_FETCH_PAGE_NOT_BACKED);
+        return -EFAULT;
     }
     if (c->state() != ummu::chunk_state::resident || c->real_address == 0 ||
         c->order() != 0) {
-        return ummu_fetch_page_error(UMMU_FETCH_PAGE_NOT_BACKED);
+        return -EFAULT;
     }
-    if (off >= e->capacity_bytes) {
-        return ummu_fetch_page_error(UMMU_FETCH_PAGE_BAD_OFFSET);
-    }
+    if (off >= e->capacity_bytes) return -EINVAL;
 
     uint64_t page_bytes = e->capacity_bytes - off;
     if (page_bytes > kPageSize) page_bytes = kPageSize;
     const uint32_t lbs = e->lbs;
-    if ((page_bytes % lbs) != 0 || page_bytes == 0) {
-        return ummu_fetch_page_error(UMMU_FETCH_PAGE_BAD_OFFSET);
-    }
+    if ((page_bytes % lbs) != 0 || page_bytes == 0) return -EINVAL;
     const uint64_t lbas = page_bytes / lbs;
 
     bdev_stats_note_writeback_attempt();
@@ -228,32 +207,32 @@ KURD_t bdev_host_sync(content_host_t* h, uint64_t off, chunk* c)
     const kblk::status st = e->whole.write(off / lbs, lbas, buf);
     if (st != kblk::status::ok) {
         bdev_stats_note_writeback_error();
-        return ummu_fetch_page_error(UMMU_FETCH_PAGE_NOT_BACKED);
+        return -EIO;
     }
     bdev_stats_note_writeback_success(page_bytes);
-    return ummu_fetch_page_success();
+    return 0;
 }
 
 /* evict：契约槽（调用方可直接调；0.2.2.5 仅测试可调）。按 §3.2 复用 S1
  * 通用驱逐驱动：干净页摘树+释放帧；脏页先 sync 成功再丢；busy/BORROWED
  * 拒绝；失败不丢帧。调用方不得持 host.lock。 */
-KURD_t bdev_host_evict(content_host_t* h, uint64_t off, chunk* c)
+int bdev_host_evict(content_host_t* h, uint64_t off, chunk* c)
 {
     if (h == nullptr || c == nullptr || h->klass != CONTENT_BLOCK ||
         (off & kPageMask) != 0) {
-        return ummu_fetch_page_error(UMMU_FETCH_INVALID_PARAM);
+        return -EINVAL;
     }
     {
         spinlock_interrupt_about_guard g(h->lock);
         uint64_t found_off = 0;
         chunk* live = content_host_tree(h)->pages.find_with_key(off, &found_off);
         if (live == nullptr || found_off != off || live != c) {
-            return ummu_fetch_page_error(UMMU_FETCH_PAGE_BAD_OFFSET);
+            return -EINVAL;
         }
     }
     bdev_stats_note_evict_attempt();
-    const KURD_t k = vfs_host_evict_chunk(h, off);
-    if (error_kurd(k)) bdev_stats_note_evict_error();
+    const int k = vfs_host_evict_chunk(h, off);
+    if (k < 0) bdev_stats_note_evict_error();
     return k;
 }
 
@@ -350,9 +329,9 @@ int64_t bdev_read(inode_t* ino, uint64_t off, void* kbuf, uint64_t len)
         uint64_t n = kPageSize - in_page;
         if (n > want - done) n = want - done;
 
-        KURD_t k{};
-        chunk* c = ino->host.ops->chunk_load_or_found(&ino->host, page_off, &k);
-        if (c == nullptr || error_kurd(k)) {
+        chunk* c = nullptr;
+        const int brc = ino->host.ops->chunk_load_or_found(&ino->host, page_off, &c);
+        if (brc < 0 || c == nullptr) {
             return -static_cast<int>(EIO_V);
         }
         const uint8_t* src = reinterpret_cast<const uint8_t*>(
@@ -394,9 +373,9 @@ int64_t bdev_write(inode_t* ino, uint64_t off, const void* kbuf, uint64_t len)
 
         /* 部分页写 = read-modify-write：miss 时 chunk_load_or_found 必然从盘
          * 读入原页（readpage_paddr），不能像 tmpfs 那样清零新建。 */
-        KURD_t k{};
-        chunk* c = ino->host.ops->chunk_load_or_found(&ino->host, page_off, &k);
-        if (c == nullptr || error_kurd(k)) {
+        chunk* c = nullptr;
+        const int brc = ino->host.ops->chunk_load_or_found(&ino->host, page_off, &c);
+        if (brc < 0 || c == nullptr) {
             return -static_cast<int>(EIO_V);
         }
         uint8_t* dst = reinterpret_cast<uint8_t*>(

@@ -33,6 +33,7 @@
 #include "ummu/ensure.h"
 
 #include <stdint.h>
+#include <cerrno>
 
 #include "memory/FreePagesAllocator.h"
 #include "memory/AddresSpace.h"
@@ -42,80 +43,21 @@
 
 #include "user/user_obs.h"   /* anon 页观测账本（每进程 mem_obs） */
 
-/* ────────────────────────────────────────────────────────────────────────
- * KURD 拓扑（草案，待设计方拍板；当前只保证 module=VMM、同文件内自洽）
- *
- * 位置码 34 是本模块自用，避免与 memory 既有码撞车（1..33 已占用）。
- * reason 只用本命名空间，不借用别模块的 event/reason 枚举。
- * ──────────────────────────────────────────────────────────────────────── */
 namespace {
 
-namespace UMMU_ERR {
-    constexpr uint8_t LOCATION_CODE_UMMU = 34;
+/* ── UMMU 元数据层错误语言：标准负 errno（见 ummu/ummu.h 各接口契约）──
+ * 旧 AddressSpace / FreePagesAllocator 仍返回历史结构，这里用迭代器式
+ * result 字段判失败并统一归并为 -EIO / 跳过分配重试，不在本层重建错误树。 */
+using ummu_alloc_result_t = decltype(Alloc_result::result);
 
-    namespace EVENTS {
-        constexpr uint8_t INIT             = 0;
-        constexpr uint8_t INTERVAL_CREATE  = 1;
-        constexpr uint8_t INTERVAL_DESTROY = 2;
-        constexpr uint8_t PROXY_CREATE     = 3;
-        constexpr uint8_t PROXY_DESTROY    = 4;
-        constexpr uint8_t BIND             = 5;
-        constexpr uint8_t UNBIND           = 6;
-        constexpr uint8_t FETCH_PAGE       = 7;   /* pure_mem_fault */
-        constexpr uint8_t FAULT_EFAULT     = 8;   /* 补页几何/order 异常（与 #PF 默认 handler 同码） */
-        constexpr uint8_t HOST_GET         = 9;   /* 跨锁临时 pin 一个 content_host */
-    }
-
-    namespace REASONS {
-        constexpr uint16_t NOT_INITIALISED      = 0x100;
-        constexpr uint16_t INVALID_PARAM        = 0x101;
-        constexpr uint16_t NO_MEMORY            = 0x102;
-        constexpr uint16_t POOL_EXHAUSTED       = 0x103;
-        constexpr uint16_t BINDINGS_NOT_EMPTY   = 0x104;
-        constexpr uint16_t RMAP_NOT_EMPTY       = 0x105;
-        constexpr uint16_t DUPLICATE_VBASE      = 0x106;
-        constexpr uint16_t OUT_OF_RANGE         = 0x107;
-        constexpr uint16_t REFCOUNT_NOT_ZERO    = 0x108;
-        constexpr uint16_t ALREADY_INITIALISED  = 0x109;
-        /* 取页（fetch）专用；0x108/0x109 已被 destroy/init 占用，故从 0x10a 起。
-         * 草案，待设计方拍板（原任务书给的 0x108..0x10b 与本文件既有码撞车）。 */
-        constexpr uint16_t PAGE_BAD_OFFSET      = 0x10a;
-        constexpr uint16_t PAGE_NOT_BACKED      = 0x10b;
-        constexpr uint16_t PAGE_INODE_UNSUPPORTED = 0x10c;
-        constexpr uint16_t PAGE_ALLOC_FAILED    = 0x10d;
-    }
-}
-
-KURD_t ummu_kurd_base()
+template <typename T>
+inline bool legacy_failed(const T& r)
 {
-    /* 简化版 7 参构造：result, reason, module_code, mod_loc, event, level, domain */
-    return KURD_t(0, 0, module_code::VMM, UMMU_ERR::LOCATION_CODE_UMMU,
-                  0, 0, err_domain::CORE_MODULE);
-}
-
-KURD_t ummu_success(uint8_t evt)
-{
-    KURD_t k = ummu_kurd_base();
-    k.result = result_code::SUCCESS;
-    k.level  = level_code::INFO;
-    k.event_code = evt;
-    return k;
-}
-
-KURD_t ummu_error(uint8_t evt, uint16_t reason)
-{
-    KURD_t k = ummu_kurd_base();
-    k.result = result_code::FAIL;
-    k.level  = level_code::ERROR;
-    k.event_code = evt;
-    k.reason = reason;
-    return k;
+    return r.result >= result_code::FAIL;
 }
 
 /* ── UMMU 初始化状态：POD 标志，不分配任何池 ── */
 bool g_ummu_ready = false;
-
-inline bool kurd_failed(const KURD_t& k) { return error_kurd(k); }
 
 /* 前向声明：定义在本匿名命名空间靠后（registry helper 段）。 */
 bool tree_registry_add(content_tree* t);
@@ -401,8 +343,7 @@ bool tree_registry_ready()
 {
     if (__atomic_load_n(&g_tree_registry, __ATOMIC_ACQUIRE) != nullptr)
         return true;
-    KURD_t k{};
-    (void)ummu_tree_registry_init(kTreeRegistryDefaultShards, k);
+    (void)ummu_tree_registry_init(kTreeRegistryDefaultShards);
     return __atomic_load_n(&g_tree_registry, __ATOMIC_ACQUIRE) != nullptr;
 }
 
@@ -420,25 +361,15 @@ uint8_t g_anon_max_order = 3;
  *   · 不做任何文件背衬/拷贝——H1 image/seed 过渡路径已删除。
  * 装 PTE / rmap 登记不在这里（C11）。
  *
- * 返回值契约（host.h）：成功返回已 pin 的 chunk，失败返回 nullptr 并写
- * *out_kurd；两条路径都必须写 KURD，成功也写（KURD_t() 的 result==SUCCESS，
- * 留默认值会让失败看起来像成功）。 */
-chunk* pure_mem_chunk_load_or_found(content_host_t* h, uint64_t off,
-                                    KURD_t* out_kurd)
+ * 返回值契约（host.h）：成功返回 0 且 *out 为已 pin 的 chunk；失败返回负
+ * errno 且 *out = nullptr（-EINVAL 参数 / -EFAULT 未 backing / -ENOMEM 分配）。 */
+int pure_mem_chunk_load_or_found(content_host_t* h, uint64_t off,
+                                chunk** out)
 {
-    if (out_kurd == nullptr) return nullptr;
-    if (h == nullptr || h->klass != CONTENT_ANON) {
-        *out_kurd = ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
-                               UMMU_ERR::REASONS::INVALID_PARAM);
-        return nullptr;
-    }
-    *out_kurd = ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
-                           UMMU_ERR::REASONS::INVALID_PARAM);
-    if ((off & 0xFFFull) != 0 || off >= h->window_size) {
-        *out_kurd = ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
-                               UMMU_ERR::REASONS::PAGE_BAD_OFFSET);
-        return nullptr;
-    }
+    if (out == nullptr) return -EINVAL;
+    *out = nullptr;
+    if (h == nullptr || h->klass != CONTENT_ANON) return -EINVAL;
+    if ((off & 0xFFFull) != 0 || off >= h->window_size) return -EINVAL;
 
     /* host 是 pure_mem_t 的首成员（偏移 0）：直接回投，不再有 proxy 反指。 */
     pure_mem_t* p = host_as_pure_mem(h);
@@ -459,14 +390,10 @@ chunk* pure_mem_chunk_load_or_found(content_host_t* h, uint64_t off,
         }
     }
     if (hit_chunk != nullptr) {
-        *out_kurd = ummu_success(UMMU_ERR::EVENTS::FETCH_PAGE);
-        return hit_chunk;
+        *out = hit_chunk;
+        return 0;
     }
-    if (saw_nonresident) {
-        *out_kurd = ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
-                               UMMU_ERR::REASONS::PAGE_NOT_BACKED);
-        return nullptr;
-    }
+    if (saw_nonresident) return -EFAULT;
 
     /* 慢路径：order 从大到小试探（默认 3 = 32 KiB）。
      * 降级条件（任一不满足就降一档）：
@@ -494,11 +421,11 @@ chunk* pure_mem_chunk_load_or_found(content_host_t* h, uint64_t off,
             }
         }
 
-        KURD_t alloc_kurd{};
+        ummu_alloc_result_t alloc_err{};
         const phyaddr_t page = FreePagesAllocator::alloc(
-            bytes, BUDDY_ALLOC_EXACT, page_state_t::user_anonymous, alloc_kurd);
+            bytes, BUDDY_ALLOC_EXACT, page_state_t::user_anonymous, alloc_err);
         if (page == 0 || page == FreePagesAllocator::INVALID_ALLOC_BASE ||
-            kurd_failed(alloc_kurd)) {
+            legacy_failed(alloc_err)) {
             continue;   /* 物理不连续 / 碎片：降一档 */
         }
         /* 原始页区 = 字节区，允许 __builtin_memset（§3.4.1 条件 2）。 */
@@ -538,11 +465,7 @@ chunk* pure_mem_chunk_load_or_found(content_host_t* h, uint64_t off,
 
         if (winner == nullptr) {
             (void)FreePagesAllocator::free(page, bytes, /*exact=*/true);
-            if (race_nonresident) {
-                *out_kurd = ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
-                                       UMMU_ERR::REASONS::PAGE_NOT_BACKED);
-                return nullptr;
-            }
+            if (race_nonresident) return -EFAULT;
             continue;   /* 出现相交邻块 → 降一档重试 */
         }
         if (!inserted) {
@@ -551,13 +474,11 @@ chunk* pure_mem_chunk_load_or_found(content_host_t* h, uint64_t off,
         } else {
             obs_anon_alloc(obs_current_process(), 1ull << o);
         }
-        *out_kurd = ummu_success(UMMU_ERR::EVENTS::FETCH_PAGE);
-        return winner;
+        *out = winner;
+        return 0;
     }
 
-    *out_kurd = ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
-                           UMMU_ERR::REASONS::PAGE_ALLOC_FAILED);
-    return nullptr;
+    return -ENOMEM;
 }
 
 /* pure_mem_t 的 ops：get-or-fill + pin / 归零释放 / 窗口范围校验
@@ -590,32 +511,23 @@ uint8_t ummu_anon_max_order_get()
  * 桶数组与每桶锁一次 `new[]` 分配；.bss 只留发布指针 / 分片数 / 掩码 / PRNG。
  * 首次建立时持 `g_registry_init_lock`（IF=0）；内部再调 kemalloc，属
  * LockDiscipline §3.4.1 受控例外（init lock > kemalloc，唯一方向）。 */
-KURD_t ummu_tree_registry_init(uint32_t shards, KURD_t& kurd)
+int ummu_tree_registry_init(uint32_t shards)
 {
     spinlock_interrupt_about_guard g(g_registry_init_lock);
-    if (g_tree_registry != nullptr) {
-        kurd = ummu_success(UMMU_ERR::EVENTS::INIT);
-        return kurd;
-    }
+    if (g_tree_registry != nullptr) return 0;
 
     if (shards == 0) shards = kTreeRegistryDefaultShards;
     if (shards > kTreeRegistryMaxShards) shards = kTreeRegistryMaxShards;
     shards = tree_registry_round_pow2(shards);
 
     tree_registry_bucket* arr = new tree_registry_bucket[shards]();
-    if (arr == nullptr) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::INIT,
-                          UMMU_ERR::REASONS::NO_MEMORY);
-        return kurd;
-    }
+    if (arr == nullptr) return -ENOMEM;
 
     g_tree_registry_shards = shards;
     g_tree_registry_mask   = shards - 1;
     g_tree_registry_rng    = tree_registry_seed();
     __atomic_store_n(&g_tree_registry, arr, __ATOMIC_RELEASE);
-
-    kurd = ummu_success(UMMU_ERR::EVENTS::INIT);
-    return kurd;
+    return 0;
 }
 
 uint32_t ummu_tree_registry_count()
@@ -647,31 +559,6 @@ bool ummu_content_tree_publish(content_tree* t)
 void ummu_content_tree_unpublish(content_tree* t)
 {
     tree_registry_remove(t);
-}
-
-/* ── D14 测试期通用 FETCH_PAGE KURD helper（不改拓扑）──
- * 内部 REASONS 数值与头文件公开常量保持一致（编译期复核）。 */
-static_assert(UMMU_ERR::REASONS::INVALID_PARAM == UMMU_FETCH_INVALID_PARAM,
-              "ummu fetch reason drift: INVALID_PARAM");
-static_assert(UMMU_ERR::REASONS::PAGE_BAD_OFFSET == UMMU_FETCH_PAGE_BAD_OFFSET,
-              "ummu fetch reason drift: PAGE_BAD_OFFSET");
-static_assert(UMMU_ERR::REASONS::PAGE_NOT_BACKED == UMMU_FETCH_PAGE_NOT_BACKED,
-              "ummu fetch reason drift: PAGE_NOT_BACKED");
-static_assert(UMMU_ERR::REASONS::PAGE_INODE_UNSUPPORTED ==
-                  UMMU_FETCH_PAGE_INODE_UNSUPPORTED,
-              "ummu fetch reason drift: PAGE_INODE_UNSUPPORTED");
-static_assert(UMMU_ERR::REASONS::PAGE_ALLOC_FAILED ==
-                  UMMU_FETCH_PAGE_ALLOC_FAILED,
-              "ummu fetch reason drift: PAGE_ALLOC_FAILED");
-
-KURD_t ummu_fetch_page_success()
-{
-    return ummu_success(UMMU_ERR::EVENTS::FETCH_PAGE);
-}
-
-KURD_t ummu_fetch_page_error(uint16_t reason)
-{
-    return ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE, reason);
 }
 
 /* ── 释放 fault 交出的 chunk pin，并把「本次实际新增的 PTE 数」记进 map_count ──
@@ -719,16 +606,15 @@ void ummu_chunk_put(content_host_t* host, chunk* c, uint64_t pte_new)
  *
  * 失败语义：enable 可能已经写入部分 PTE，所以无论返回什么都要 put，
  * pages_new 就是已经落进页表的页面数。 */
-KURD_t ummu_chunk_map(const ummu_chunk_map_req* req,
-                      ummu_chunk_map_result* res)
+int ummu_chunk_map(const ummu_chunk_map_req* req,
+                   ummu_chunk_map_result* res)
 {
     if (res != nullptr) res->pages_new = 0;
 
     if (req == nullptr || req->as == nullptr || req->host == nullptr ||
         req->c == nullptr || req->npages == 0 ||
         (req->vbase & 0xFFFull) != 0 || (req->phys_base & 0xFFFull) != 0) {
-        return ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
-                          UMMU_ERR::REASONS::INVALID_PARAM);
+        return -EINVAL;
     }
 
     vm_interval mi{};
@@ -739,14 +625,15 @@ KURD_t ummu_chunk_map(const ummu_chunk_map_req* req,
 
     /* AddressSpace 自己按 4K/2M/1G 与 512 项边界分段，调用方不用再手工切。 */
     vm_map_stats_t st{};
-    KURD_t k = req->as->enable_low_half_vm_interval(mi, &st);
+    auto en = req->as->enable_low_half_vm_interval(mi, &st);
+    const bool en_failed = legacy_failed(en);
 
     /* D0-1「首次 writable 映射/写」：可写 PTE 落表成功后通知宿主标脏。
      * enable 返回时 AS 写锁已释放；本函数此刻不持 host.lock/i_lock/vm.lock，
      * 且 chunk 仍被调用方的 pin 钉住（紧随其后的 ummu_chunk_put 才解除），
      * 因此回调可安全解引用 c / 短取 host.lock 置 kDirty。回调约定见 host.h；
      * 未提供回调时零行为变化（tmpfs / private CoW 路径不受影响）。 */
-    if (!error_kurd(k) && req->prot.is_writeable &&
+    if (!en_failed && req->prot.is_writeable &&
         req->host->ops != nullptr &&
         req->host->ops->note_writable_map != nullptr) {
         req->host->ops->note_writable_map(req->host, req->host_off, req->c,
@@ -756,27 +643,23 @@ KURD_t ummu_chunk_map(const ummu_chunk_map_req* req,
     /* 成败都消费 pin：失败也可能已经写入部分页表。 */
     ummu_chunk_put(req->host, req->c, st.pte_new);
     if (res != nullptr) res->pages_new = st.pte_new;
-    return k;
+    return en_failed ? -EIO : 0;
 }
 
 /* ── S1：批量扫描宿主现成 RESIDENT chunk ──
  * 锁内只做 for_each_range 快照 + pin；BORROWED / 非驻留跳过并推进 cursor。
  * cursor 只在返回的 chunk 之后（或跳过之后）前进；达到 cap 时停在下一个
  * RESIDENT 条目的基址，下一批从该偏移继续，不重不漏。 */
-uint32_t ummu_host_scan_resident(content_host_t* h,
-                                 uint64_t off_lo, uint64_t off_hi,
-                                 uint64_t* cursor,
-                                 ummu_resident_snap* out, uint32_t cap,
-                                 KURD_t* out_kurd)
+int ummu_host_scan_resident(content_host_t* h,
+                            uint64_t off_lo, uint64_t off_hi,
+                            uint64_t* cursor,
+                            ummu_resident_snap* out, uint32_t cap)
 {
-    if (out_kurd == nullptr) return 0;
     if (h == nullptr || cursor == nullptr || out == nullptr || cap == 0 ||
         off_lo > off_hi || (off_lo & 0xFFFull) != 0 ||
         (off_hi & 0xFFFull) != 0) {
-        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_INVALID_PARAM);
-        return 0;
+        return -EINVAL;
     }
-    *out_kurd = ummu_fetch_page_success();
 
     spinlock_interrupt_about_guard g(h->lock);
 
@@ -828,7 +711,7 @@ uint32_t ummu_host_scan_resident(content_host_t* h,
     });
 
     if (!stopped_cap) *cursor = off_hi;
-    return n;
+    return static_cast<int>(n);
 }
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -943,23 +826,16 @@ void dirty_mark_chunk_at(content_host_t* host, uint64_t off)
 
 } // namespace
 
-KURD_t ummu_mark_dirty_from_ptes(content_host_t* host,
-                                 uint64_t off_lo, uint64_t off_hi)
+int ummu_mark_dirty_from_ptes(content_host_t* host,
+                              uint64_t off_lo, uint64_t off_hi)
 {
-    if (host == nullptr) {
-        return ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
-                          UMMU_ERR::REASONS::INVALID_PARAM);
-    }
-    if (off_lo >= off_hi) {
-        return ummu_success(UMMU_ERR::EVENTS::FETCH_PAGE);
-    }
+    if (host == nullptr) return -EINVAL;
+    if (off_lo >= off_hi) return 0;
     const uint64_t t_lo = off_lo & ~kDirtyScanPageMask;
     const uint64_t t_hi = (off_hi == UINT64_MAX)
                               ? UINT64_MAX
                               : dirty_align_up_sat(off_hi);
-    if (t_lo >= t_hi) {
-        return ummu_success(UMMU_ERR::EVENTS::FETCH_PAGE);
-    }
+    if (t_lo >= t_hi) return 0;
 
     /* 1) 锁内计数 → 锁外分配 → 锁内填快照（期间变化则重试）；不持锁分配。 */
     dirty_binding_snap* snaps = nullptr;
@@ -975,12 +851,9 @@ KURD_t ummu_mark_dirty_from_ptes(content_host_t* host,
                 if (dirty_binding_overlap(node, t_lo, t_hi, &tmp)) ++need;
             }
         }
-        if (need == 0) return ummu_success(UMMU_ERR::EVENTS::FETCH_PAGE);
+        if (need == 0) return 0;
         snaps = new dirty_binding_snap[need];
-        if (snaps == nullptr) {
-            return ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
-                              UMMU_ERR::REASONS::NO_MEMORY);
-        }
+        if (snaps == nullptr) return -ENOMEM;
         bool overflow = false;
         {
             spinlock_interrupt_about_guard g(host->lock);
@@ -992,7 +865,6 @@ KURD_t ummu_mark_dirty_from_ptes(content_host_t* host,
         snaps = nullptr;
     }
 
-    KURD_t first_err{};
     bool failed = false;
     for (uint32_t i = 0; i < nsnaps; ++i) {
         const dirty_binding_snap& s = snaps[i];
@@ -1005,13 +877,10 @@ KURD_t ummu_mark_dirty_from_ptes(content_host_t* host,
             uint32_t got = 0;
             const uint64_t before = cursor;
             /* 2) 锁外调 AS：清 D + 记录脏 vpn（内部出 AS 锁后做 TLB 失效）。 */
-            KURD_t sk = s.as->scan_clear_pte_dirty(
+            auto sk = s.as->scan_clear_pte_dirty(
                 s.vpn, s.npages, vpns, kDirtyScanVpnBatch, &cursor, &got);
-            const bool scan_err = error_kurd(sk);
-            if (scan_err && !failed) {
-                first_err = sk;
-                failed = true;
-            }
+            const bool scan_err = legacy_failed(sk);
+            if (scan_err) failed = true;
             /* 3) 回 host.lock 置对应 chunk 的 kDirty（逐页短锁）。 */
             for (uint32_t j = 0; j < got; ++j) {
                 const uint64_t vpn = vpns[j];
@@ -1027,7 +896,7 @@ KURD_t ummu_mark_dirty_from_ptes(content_host_t* host,
     }
     delete[] snaps;
 
-    return failed ? first_err : ummu_success(UMMU_ERR::EVENTS::FETCH_PAGE);
+    return failed ? -EIO : 0;
 }
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -1072,7 +941,7 @@ void unmap_sub_chunk_map_count(content_host_t* host, uint64_t chunk_off,
  * 不持任何 host/vm 锁；按 PD 边界分段（pte_4kb 单次最多 512 项）。 */
 uint64_t unmap_pte_segment_run(AddressSpace* as, uint64_t vpn, uint64_t ppn,
                                uint64_t npages, pgaccess prot,
-                               KURD_t* first_fail, bool* failed)
+                               bool* failed)
 {
     uint64_t total_cleared = 0;
     while (npages > 0) {
@@ -1087,11 +956,8 @@ uint64_t unmap_pte_segment_run(AddressSpace* as, uint64_t vpn, uint64_t ppn,
         mi.access = prot;
 
         vm_unmap_stats_t st{};
-        KURD_t dk = as->disable_low_half_vm_interval(mi, &st);
-        if (error_kurd(dk) && !*failed) {
-            *first_fail = dk;
-            *failed = true;
-        }
+        auto dk = as->disable_low_half_vm_interval(mi, &st);
+        if (legacy_failed(dk)) *failed = true;
         total_cleared += st.pte_cleared;
         (void)as->invalidate_low_half_range(vpn, seg);
 
@@ -1197,20 +1063,16 @@ uint32_t host_unmap_collect_locked(content_host_t* host,
 
 } // namespace
 
-KURD_t ummu_interval_unmap_range(AddressSpace* as, ummu_interval_t* iv,
-                                 uint64_t va_from, uint64_t va_to,
-                                 ummu_unmap_result* res)
+int ummu_interval_unmap_range(AddressSpace* as, ummu_interval_t* iv,
+                              uint64_t va_from, uint64_t va_to,
+                              ummu_unmap_result* res)
 {
     if (res != nullptr) res->pte_cleared = 0;
-    if (as == nullptr || iv == nullptr) {
-        return ummu_error(UMMU_ERR::EVENTS::UNBIND,
-                          UMMU_ERR::REASONS::INVALID_PARAM);
-    }
+    if (as == nullptr || iv == nullptr) return -EINVAL;
     const uint64_t from = unmap_align_down(va_from);
     const uint64_t to = unmap_align_up_sat(va_to);
-    if (from >= to) return ummu_success(UMMU_ERR::EVENTS::UNBIND);
+    if (from >= to) return 0;
 
-    KURD_t first_fail{};
     bool failed = false;
     uint64_t total_cleared = 0;
 
@@ -1270,7 +1132,7 @@ KURD_t ummu_interval_unmap_range(AddressSpace* as, ummu_interval_t* iv,
                 if (npages == 0) continue;
 
                 const uint64_t cleared = unmap_pte_segment_run(
-                    as, vpn, ppn, npages, iv->prot, &first_fail, &failed);
+                    as, vpn, ppn, npages, iv->prot, &failed);
                 total_cleared += cleared;
                 unmap_sub_chunk_map_count(host, c_lo, cleared);
             }
@@ -1279,31 +1141,28 @@ KURD_t ummu_interval_unmap_range(AddressSpace* as, ummu_interval_t* iv,
     }
 
     if (res != nullptr) res->pte_cleared = total_cleared;
-    return failed ? first_fail : ummu_success(UMMU_ERR::EVENTS::UNBIND);
+    return failed ? -EIO : 0;
 }
 
-KURD_t ummu_host_unmap_range_filtered(content_host_t* host,
-                                      uint64_t host_off_start,
-                                      uint64_t host_off_end,
-                                      ummu_unmap_chunk_filter_t filter,
-                                      ummu_unmap_result* res)
+int ummu_host_unmap_range_filtered(content_host_t* host,
+                                   uint64_t host_off_start,
+                                   uint64_t host_off_end,
+                                   ummu_unmap_chunk_filter_t filter,
+                                   ummu_unmap_result* res)
 {
     if (res != nullptr) res->pte_cleared = 0;
     if (host == nullptr ||
         (filter != UMMU_UNMAP_ALL && filter != UMMU_UNMAP_BORROWED &&
          filter != UMMU_UNMAP_OWNED)) {
-        return ummu_error(UMMU_ERR::EVENTS::UNBIND,
-                          UMMU_ERR::REASONS::INVALID_PARAM);
+        return -EINVAL;
     }
-    if (host_off_start >= host_off_end) {
-        return ummu_success(UMMU_ERR::EVENTS::UNBIND);
-    }
+    if (host_off_start >= host_off_end) return 0;
 
     const uint64_t t_lo = unmap_align_down(host_off_start);
     const uint64_t t_hi = (host_off_end == UINT64_MAX)
                               ? UINT64_MAX
                               : unmap_align_up_sat(host_off_end);
-    if (t_lo >= t_hi) return ummu_success(UMMU_ERR::EVENTS::UNBIND);
+    if (t_lo >= t_hi) return 0;
 
     /* 锁内计数 → 锁外分配 → 锁内填快照（期间变化则扩容重试）。
      * 分配在 host.lock 之外（i_rwsem > kemalloc，不违反 IF=0 临界区纪律）。 */
@@ -1339,12 +1198,9 @@ KURD_t ummu_host_unmap_range_filtered(content_host_t* host,
                 });
             }
         }
-        if (need == 0) return ummu_success(UMMU_ERR::EVENTS::UNBIND);
+        if (need == 0) return 0;
         tasks = new host_unmap_task[need];
-        if (tasks == nullptr) {
-            return ummu_error(UMMU_ERR::EVENTS::UNBIND,
-                              UMMU_ERR::REASONS::NO_MEMORY);
-        }
+        if (tasks == nullptr) return -ENOMEM;
         bool overflow = false;
         {
             spinlock_interrupt_about_guard g(host->lock);
@@ -1356,27 +1212,26 @@ KURD_t ummu_host_unmap_range_filtered(content_host_t* host,
         tasks = nullptr;
     }
 
-    KURD_t first_fail{};
     bool failed = false;
     uint64_t total_cleared = 0;
     for (uint32_t i = 0; i < ntasks; ++i) {
         const host_unmap_task& t = tasks[i];
         if (t.as == nullptr || t.npages == 0) continue;
         const uint64_t cleared = unmap_pte_segment_run(
-            t.as, t.vpn, t.ppn, t.npages, t.prot, &first_fail, &failed);
+            t.as, t.vpn, t.ppn, t.npages, t.prot, &failed);
         total_cleared += cleared;
         unmap_sub_chunk_map_count(host, t.chunk_off, cleared);
     }
     delete[] tasks;
 
     if (res != nullptr) res->pte_cleared = total_cleared;
-    return failed ? first_fail : ummu_success(UMMU_ERR::EVENTS::UNBIND);
+    return failed ? -EIO : 0;
 }
 
-KURD_t ummu_host_unmap_range(content_host_t* host,
-                             uint64_t host_off_start,
-                             uint64_t host_off_end,
-                             ummu_unmap_result* res)
+int ummu_host_unmap_range(content_host_t* host,
+                          uint64_t host_off_start,
+                          uint64_t host_off_end,
+                          ummu_unmap_result* res)
 {
     /* 兼容包装：ALL（RESIDENT + BORROWED）。 */
     return ummu_host_unmap_range_filtered(host, host_off_start, host_off_end,
@@ -1384,23 +1239,15 @@ KURD_t ummu_host_unmap_range(content_host_t* host,
 }
 
 /* S4：mprotect 私有映射可写前置快照（见 ummu.h 契约）。 */
-uint32_t ummu_interval_snapshot_private_bindings(
+int ummu_interval_snapshot_private_bindings(
     ummu_interval_t* iv, uint64_t va_lo, uint64_t va_hi,
-    ummu_private_bind_desc* out, uint32_t cap, KURD_t* out_kurd)
+    ummu_private_bind_desc* out, uint32_t cap)
 {
-    if (out_kurd != nullptr) {
-        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_INVALID_PARAM);
-    }
-    if (iv == nullptr || out == nullptr || out_kurd == nullptr || cap == 0) {
-        return 0;
-    }
-    if (va_lo >= va_hi) {
-        *out_kurd = ummu_fetch_page_success();
-        return 0;
-    }
+    if (iv == nullptr || out == nullptr || cap == 0) return -EINVAL;
+    if (va_lo >= va_hi) return 0;
 
     uint32_t n = 0;
-    KURD_t err{};
+    int err = 0;
     bool failed = false;
     for (auto it = iv->bindings.begin();
          it != iv->bindings.end() && !failed; ++it) {
@@ -1415,13 +1262,13 @@ uint32_t ummu_interval_snapshot_private_bindings(
         const uint64_t hi = b_hi < va_hi ? b_hi : va_hi;
         if (hi <= lo) continue;
         if (n >= cap) {
-            err = ummu_fetch_page_error(UMMU_FETCH_PAGE_ALLOC_FAILED);
+            err = -ENOSPC;
             failed = true;
             break;
         }
-        KURD_t hk{};
-        if (error_kurd(ummu_host_get(node.host, hk))) {
-            err = hk;
+        const int hrc = ummu_host_get(node.host);
+        if (hrc < 0) {
+            err = hrc;
             failed = true;
             break;
         }
@@ -1433,68 +1280,37 @@ uint32_t ummu_interval_snapshot_private_bindings(
 
     if (failed) {
         for (uint32_t i = 0; i < n; ++i) {
-            KURD_t pk{};
-            (void)ummu_host_put(out[i].host, pk);
+            (void)ummu_host_put(out[i].host);
             out[i] = ummu_private_bind_desc{};
         }
-        *out_kurd = err;
-        return 0;
+        return err;
     }
-    *out_kurd = ummu_fetch_page_success();
-    return n;
+    return static_cast<int>(n);
 }
 
 /* ════════════════════════════════════════════════════════════════════════
  * 可返回的补页核心（ensure.h）
  *
  * 设计方 2026-12-14 拍板（P1）：把 #PF 默认 handler 的取页/裁剪/映射段抽成
- * 非 noreturn 的 KURD_t 函数，供 user_mem 的 copy 路径同步补页复用。
+ * 非 noreturn 的 int 函数（0 / 负 errno），供 user_mem 的 copy 路径同步补页复用。
  * 输入全部是锁内快照值，不持有 interval / binding 裸指针。
  * ════════════════════════════════════════════════════════════════════════ */
 
-namespace {
-
-/* 几何异常 / 坏 chunk 的 EFAULT 类 KURD。与 ummu_fault_default.cpp 的
- * fault_efault_kurd 同码（VMM + 34 + event 8 + EFAULT/14 + ERROR/USER），
- * 这样 #PF 路径改成调用本核心后，日志里看到的 KURD 逐位不变。 */
-KURD_t ensure_efault_kurd()
+int ummu_host_get(content_host_t* host)
 {
-    return KURD_t(result_code::FAIL, 14, module_code::VMM,
-                  UMMU_ERR::LOCATION_CODE_UMMU, UMMU_ERR::EVENTS::FAULT_EFAULT,
-                  level_code::ERROR, err_domain::USER);
-}
-
-} // namespace
-
-KURD_t ummu_host_get(content_host_t* host, KURD_t& kurd)
-{
-    if (host == nullptr) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::HOST_GET,
-                          UMMU_ERR::REASONS::INVALID_PARAM);
-        return kurd;
-    }
-    if (!g_ummu_ready) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::HOST_GET,
-                          UMMU_ERR::REASONS::NOT_INITIALISED);
-        return kurd;
-    }
+    if (host == nullptr) return -EINVAL;
+    if (!g_ummu_ready) return -EINVAL;
     /* host_ref 内部只取 host.lock（叶锁），调用方不得已持同一把锁。 */
-    if (!host_ref(host)) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::HOST_GET,
-                          UMMU_ERR::REASONS::INVALID_PARAM);
-        return kurd;
-    }
-    kurd = ummu_success(UMMU_ERR::EVENTS::HOST_GET);
-    return kurd;
+    if (!host_ref(host)) return -EINVAL;
+    return 0;
 }
 
-KURD_t ummu_faultin_page(const ummu_faultin_req* req,
-                         ummu_chunk_map_result* res)
+int ummu_faultin_page(const ummu_faultin_req* req,
+                      ummu_chunk_map_result* res)
 {
     if (res != nullptr) res->pages_new = 0;
     if (req == nullptr || req->as == nullptr || req->host == nullptr) {
-        return ummu_error(UMMU_ERR::EVENTS::FETCH_PAGE,
-                          UMMU_ERR::REASONS::INVALID_PARAM);
+        return -EINVAL;
     }
 
     /* 故障地址 → proxy 窗口内偏移（按页下取整）。快照里的 vbase / vaddr
@@ -1502,7 +1318,7 @@ KURD_t ummu_faultin_page(const ummu_faultin_req* req,
     const uint64_t off =
         (req->vaddr - req->vbase + req->host_off) & ~0xFFFull;
 
-    /* 按需取页：get-or-fill + pin。失败返回 nullptr 且 k 里是错误 KURD。
+    /* 按需取页：get-or-fill + pin。失败返回负 errno（host_rc）。
      * S3b：
      *   · private_file host + write_fault：优先走 chunk_cow_break（owned
      *     命中/借用 alias CoW/P=0 直写播种），并把旧 alias 的只读 present
@@ -1514,7 +1330,7 @@ KURD_t ummu_faultin_page(const ummu_faultin_req* req,
      *     走 chunk_load_or_found。 */
     for (;;) {
     chunk* c = nullptr;
-    KURD_t k{};
+    int host_rc = 0;
     bool had_old_alias = false;
     const bool private_write =
         req->write_fault && req->host->klass == CONTENT_PRIVATE_FILE &&
@@ -1564,27 +1380,26 @@ KURD_t ummu_faultin_page(const ummu_faultin_req* req,
                  * 清掉并 TLB 失效，否则删掉 alias 记录会留下悬空旧 PTE。
                  * 清不干净就中止本次 CoW（alias 记录保留，写 fault 失败）。 */
                 ummu_unmap_result ur{};
-                KURD_t uk = ummu_host_unmap_range_filtered(
+                const int uk = ummu_host_unmap_range_filtered(
                     req->host, off, off + 4096, UMMU_UNMAP_BORROWED, &ur);
-                if (error_kurd(uk)) return uk;
-                if (ur.pte_cleared < old_map_count) return ensure_efault_kurd();
+                if (uk < 0) return uk;
+                if (ur.pte_cleared < old_map_count) return -EFAULT;
             }
         }
-        c = req->host->ops->chunk_cow_break(req->host, off, &k);
+        host_rc = req->host->ops->chunk_cow_break(req->host, off, &c);
     } else if (!req->write_fault && req->host->ops != nullptr &&
                req->host->ops->chunk_load_or_found_ro != nullptr) {
-        c = req->host->ops->chunk_load_or_found_ro(req->host, off, &k);
+        host_rc = req->host->ops->chunk_load_or_found_ro(req->host, off, &c);
     } else {
-        c = req->host->ops->chunk_load_or_found(req->host, off, &k);
+        host_rc = req->host->ops->chunk_load_or_found(req->host, off, &c);
     }
-    if (c == nullptr) {
-        return k;
-    }
+    if (host_rc < 0) return host_rc;
+    if (c == nullptr) return -EFAULT;
 
     /* 防御：order 由分配器给出，超出页表最大粒度就视为坏 chunk。 */
     if (c->order() > 18) {
         ummu_chunk_put(req->host, c, 0);
-        return ensure_efault_kurd();
+        return -EFAULT;
     }
     const uint64_t cbytes = 1ull << (12 + c->order());
     const uint64_t coff   = off & ~(cbytes - 1);
@@ -1593,7 +1408,7 @@ KURD_t ummu_faultin_page(const ummu_faultin_req* req,
     const uint64_t cbase  = chunk_phys_base(*c);
     if (cbase == 0) {
         ummu_chunk_put(req->host, c, 0);
-        return ensure_efault_kurd();
+        return -EFAULT;
     }
     const uint64_t cphys  = cbase & ~(cbytes - 1);
 
@@ -1612,7 +1427,7 @@ KURD_t ummu_faultin_page(const ummu_faultin_req* req,
     if (hi <= lo) {
         /* 不该发生：故障页本身就在 binding 内。按内核 bug 处理，别静默恢复。 */
         ummu_chunk_put(req->host, c, 0);
-        return ensure_efault_kurd();
+        return -EFAULT;
     }
     uint64_t ppn = (cphys + (lo - coff)) >> 12;
 
@@ -1645,7 +1460,8 @@ KURD_t ummu_faultin_page(const ummu_faultin_req* req,
         mi.npages = (hi - lo) >> 12;
         mi.access = mreq.prot;
         vm_map_stats_t est{};
-        KURD_t ek = req->as->enable_low_half_vm_interval(mi, &est);
+        auto ek = req->as->enable_low_half_vm_interval(mi, &est);
+        const bool ek_failed = legacy_failed(ek);
         if (!req->host->ops->borrow_map_commit(req->host, c, est.pte_new)) {
             /* 只撤销本次新写入的 PTE（pte_new>0）；pte_new==0 表示别人已写，
              * 不替其做无记账的 disable，交由源失效的 filtered unmap 清。 */
@@ -1659,11 +1475,11 @@ KURD_t ummu_faultin_page(const ummu_faultin_req* req,
             continue;
         }
         if (res != nullptr) res->pages_new = est.pte_new;
-        return ek;
+        return ek_failed ? -EIO : 0;
     }
 
     ummu_chunk_map_result local{};
-    KURD_t mk = ummu_chunk_map(&mreq, res != nullptr ? res : &local);
+    const int mk = ummu_chunk_map(&mreq, res != nullptr ? res : &local);
     /* S4：写 fault 落到「已 owned 但 PTE 仍只读」的竞态页（无旧 alias 可撤，
      * 例如并发 CoW winner 已提交但其它线程的旧只读 PTE/TLB 仍在）：enable
      * 只重写 PTE 不会自动失效已缓存的只读 TLB 项，必须在锁外补一次定向
@@ -1684,10 +1500,10 @@ KURD_t ummu_faultin_page(const ummu_faultin_req* req,
  * process_vm_table.lock → AddressSpace::lock 的新锁序）。
  * host 用 ummu_host_get 保活跨锁；munmap 竞态由回锁校验 + host pin 兜底。
  */
-KURD_t ummu_ensure_page(process* p, uint64_t vaddr, bool for_write)
+int ummu_ensure_page(process* p, uint64_t vaddr, bool for_write)
 {
     if (p == nullptr || p->vm == nullptr || p->as == nullptr) {
-        return ensure_efault_kurd();
+        return -EFAULT;
     }
 
     const uint64_t va = vaddr & ~0xFFFull;
@@ -1703,12 +1519,10 @@ KURD_t ummu_ensure_page(process* p, uint64_t vaddr, bool for_write)
         spinrwlock_interrupt_about_read_guard g(p->vm->lock);
         ummu_interval_t* iv = p->vm->find_by_vaddr(va);
         if (iv == nullptr || iv->fault == nullptr) {
-            return ensure_efault_kurd();   /* 未映射 / 本 VMA 不可缺页 */
+            return -EFAULT;   /* 未映射 / 本 VMA 不可缺页 */
         }
         binding_t* b = iv->find_binding(va);
-        if (b == nullptr) {
-            return ensure_efault_kurd();
-        }
+        if (b == nullptr) return -EFAULT;
 
         host     = b->host;
         host_off = b->host_off;
@@ -1717,18 +1531,15 @@ KURD_t ummu_ensure_page(process* p, uint64_t vaddr, bool for_write)
         vend     = iv->vend;
         prot     = iv->prot;
 
-        KURD_t hk{};
-        if (error_kurd(ummu_host_get(host, hk))) {
-            return hk;
-        }
+        const int hrc = ummu_host_get(host);
+        if (hrc < 0) return hrc;
     }
 
     /* 写方向：VMA 权限必须可写。只读映射（含未落地的匿名只读页）→ EFAULT，
      * 不补页。与 user_mem 既有「写只读页 = EFAULT」口径一致。 */
     if (for_write && !prot.is_writeable) {
-        KURD_t pk{};
-        (void)ummu_host_put(host, pk);
-        return ensure_efault_kurd();
+        (void)ummu_host_put(host);
+        return -EFAULT;
     }
 
     /* 回锁校验：同一 VA 仍指向同一 binding（vbase / host / host_off /
@@ -1744,9 +1555,8 @@ KURD_t ummu_ensure_page(process* p, uint64_t vaddr, bool for_write)
                            b->host_off == host_off &&
                            b->bytes == bytes);
         if (!same) {
-            KURD_t pk{};
-            (void)ummu_host_put(host, pk);
-            return ensure_efault_kurd();
+            (void)ummu_host_put(host);
+            return -EFAULT;
         }
     }
 
@@ -1761,10 +1571,9 @@ KURD_t ummu_ensure_page(process* p, uint64_t vaddr, bool for_write)
     req.prot        = prot;
     req.write_fault = for_write;
 
-    KURD_t k = ummu_faultin_page(&req, nullptr);
+    const int k = ummu_faultin_page(&req, nullptr);
 
-    KURD_t pk{};
-    (void)ummu_host_put(host, pk);
+    (void)ummu_host_put(host);
     return k;
 }
 
@@ -1779,25 +1588,15 @@ KURD_t ummu_ensure_page(process* p, uint64_t vaddr, bool for_write)
  *   · zero ：ANON，窗口 [0, bytes)，页全部懒分配为零（BSS / 栈 / mmap）。
  * H-5 起 H1 image / seed 入口已淘汰；文件背衬走 Inode / private_file_t。
  * ════════════════════════════════════════════════════════════════════════ */
-content_host_t* ummu_host_zero_create(uint64_t bytes, KURD_t& kurd)
+int ummu_host_zero_create(uint64_t bytes, content_host_t** out)
 {
-    if (!g_ummu_ready) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_CREATE,
-                          UMMU_ERR::REASONS::NOT_INITIALISED);
-        return nullptr;
-    }
-    if (bytes == 0) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_CREATE,
-                          UMMU_ERR::REASONS::INVALID_PARAM);
-        return nullptr;
-    }
+    if (out == nullptr) return -EINVAL;
+    *out = nullptr;
+    if (!g_ummu_ready) return -EINVAL;
+    if (bytes == 0) return -EINVAL;
 
     pure_mem_t* p = host_alloc_raw();
-    if (p == nullptr) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_CREATE,
-                          UMMU_ERR::REASONS::NO_MEMORY);
-        return nullptr;
-    }
+    if (p == nullptr) return -ENOMEM;
 
     p->flags             = UMMU_PROXY_ANON;
     p->host.window_size  = bytes;
@@ -1806,48 +1605,26 @@ content_host_t* ummu_host_zero_create(uint64_t bytes, KURD_t& kurd)
 
     if (!host_publish(p)) {
         delete p;
-        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_CREATE,
-                          UMMU_ERR::REASONS::NO_MEMORY);
-        return nullptr;
+        return -ENOMEM;
     }
-    kurd = ummu_success(UMMU_ERR::EVENTS::PROXY_CREATE);
-    return &p->host;
+    *out = &p->host;
+    return 0;
 }
 
-KURD_t ummu_host_put(content_host_t* host, KURD_t& kurd)
+int ummu_host_put(content_host_t* host)
 {
-    if (host == nullptr) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_DESTROY,
-                          UMMU_ERR::REASONS::INVALID_PARAM);
-        return kurd;
-    }
-    if (!g_ummu_ready) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_DESTROY,
-                          UMMU_ERR::REASONS::NOT_INITIALISED);
-        return kurd;
-    }
+    if (host == nullptr) return -EINVAL;
+    if (!g_ummu_ready) return -EINVAL;
 
     /* 通用宿主释放：不假设具体宿主类型；refcount 递减与归零判定在同一
      * host.lock 临界区内原子完成，归零后先放锁再调 ops->release（锁外）。 */
     bool underflow = false;
     const bool became_zero = host_unref_became_zero(host, &underflow);
-    if (underflow) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_DESTROY,
-                          UMMU_ERR::REASONS::INVALID_PARAM);
-        return kurd;
-    }
-    if (!became_zero) {
-        kurd = ummu_success(UMMU_ERR::EVENTS::PROXY_DESTROY);
-        return kurd;
-    }
-    if (host->ops == nullptr || host->ops->release == nullptr) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::PROXY_DESTROY,
-                          UMMU_ERR::REASONS::INVALID_PARAM);
-        return kurd;
-    }
+    if (underflow) return -EINVAL;
+    if (!became_zero) return 0;
+    if (host->ops == nullptr || host->ops->release == nullptr) return -EINVAL;
     host->ops->release(host);
-    kurd = ummu_success(UMMU_ERR::EVENTS::PROXY_DESTROY);
-    return kurd;
+    return 0;
 }
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -1857,11 +1634,10 @@ KURD_t ummu_host_put(content_host_t* host, KURD_t& kurd)
  *   「置就绪标志」，首次成功后再次调用直接返回成功。
  *   单线程 bring-up 上下文调用；不做并发保护（v0.0.0 约定）。
  * ════════════════════════════════════════════════════════════════════════ */
-KURD_t ummu_init(KURD_t& kurd)
+int ummu_init()
 {
     g_ummu_ready = true;
-    kurd = ummu_success(UMMU_ERR::EVENTS::INIT);
-    return kurd;
+    return 0;
 }
 
 
@@ -1871,55 +1647,37 @@ KURD_t ummu_init(KURD_t& kurd)
  *   create：堆分配 + 真构造；prot 存入 VMA 供 AddressSpace 生成 PTE。
  *   destroy：要求 bindings 已空（先 ummu_unbind_all），否则拒绝，不静默漏节点。
  * ════════════════════════════════════════════════════════════════════════ */
-ummu_interval_t* ummu_interval_create(uint64_t vbase, uint64_t npages,
-                                      pgaccess prot, KURD_t& kurd)
+int ummu_interval_create(uint64_t vbase, uint64_t npages,
+                         pgaccess prot, ummu_interval_t** out)
 {
-    if (npages == 0 || npages > (UINT64_MAX >> 12)) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::INTERVAL_CREATE,
-                          UMMU_ERR::REASONS::INVALID_PARAM);
-        return nullptr;
-    }
+    if (out == nullptr) return -EINVAL;
+    *out = nullptr;
+    if (npages == 0 || npages > (UINT64_MAX >> 12)) return -EINVAL;
     const uint64_t bytes = npages << 12;
-    if (vbase == 0 || vbase > UINT64_MAX - bytes) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::INTERVAL_CREATE,
-                          UMMU_ERR::REASONS::OUT_OF_RANGE);
-        return nullptr;
-    }
+    if (vbase == 0 || vbase > UINT64_MAX - bytes) return -EINVAL;
 
     ummu_interval_t* iv = new ummu_interval_t{};
-    if (iv == nullptr) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::INTERVAL_CREATE,
-                          UMMU_ERR::REASONS::NO_MEMORY);
-        return nullptr;
-    }
+    if (iv == nullptr) return -ENOMEM;
 
     iv->vbase      = vbase;
     iv->vend       = vbase + bytes;
     iv->prot       = prot;
     iv->owner_slot = nullptr;    /* 由 process_vm_table 插入方回填 */
 
-    kurd = ummu_success(UMMU_ERR::EVENTS::INTERVAL_CREATE);
-    return iv;
+    *out = iv;
+    return 0;
 }
 
-KURD_t ummu_interval_destroy(ummu_interval_t* iv, KURD_t& kurd)
+int ummu_interval_destroy(ummu_interval_t* iv)
 {
-    if (iv == nullptr) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::INTERVAL_DESTROY,
-                          UMMU_ERR::REASONS::INVALID_PARAM);
-        return kurd;
-    }
+    if (iv == nullptr) return -EINVAL;
     if (!iv->bindings.empty()) {
         /* 调用方必须先 ummu_unbind_all；否则节点仍挂在 proxy->host.rmap 上，
          * 直接 delete interval 会让那些反查链悬空。 */
-        kurd = ummu_error(UMMU_ERR::EVENTS::INTERVAL_DESTROY,
-                          UMMU_ERR::REASONS::BINDINGS_NOT_EMPTY);
-        return kurd;
+        return -EBUSY;
     }
-
     delete iv;
-    kurd = ummu_success(UMMU_ERR::EVENTS::INTERVAL_DESTROY);
-    return kurd;
+    return 0;
 }
 
 
@@ -1938,25 +1696,17 @@ KURD_t ummu_interval_destroy(ummu_interval_t* iv, KURD_t& kurd)
  *   unbind：从两条链摘除并 delete 节点，再放弃绑定引用（ref--）；归零则
  *   在 host.lock 释放后、锁外调用 host->ops->release（不 cast 具体宿主）。
  * ════════════════════════════════════════════════════════════════════════ */
-KURD_t ummu_bind(ummu_interval_t* iv, content_host_t* host,
-                 uint64_t vbase, uint64_t bytes, uint64_t host_off,
-                 KURD_t& kurd)
+int ummu_bind(ummu_interval_t* iv, content_host_t* host,
+              uint64_t vbase, uint64_t bytes, uint64_t host_off)
 {
-    if (iv == nullptr || host == nullptr || bytes == 0) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::BIND, UMMU_ERR::REASONS::INVALID_PARAM);
-        return kurd;
-    }
+    if (iv == nullptr || host == nullptr || bytes == 0) return -EINVAL;
     /* I2：binding ⊆ interval。 */
     if (vbase < iv->vbase || vbase >= iv->vend ||
         bytes > iv->vend - vbase) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::BIND, UMMU_ERR::REASONS::OUT_OF_RANGE);
-        return kurd;
+        return -EINVAL;
     }
     /* vbase + bytes 不得回绕。 */
-    if (vbase > UINT64_MAX - bytes) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::BIND, UMMU_ERR::REASONS::OUT_OF_RANGE);
-        return kurd;
-    }
+    if (vbase > UINT64_MAX - bytes) return -EINVAL;
     /* I3：binding ⊆ host 窗口。优先走宿主自己的 range_ok（inode 按 i_size，
      * 忽略 window_size）；未提供时回退到溢出安全的 window_size 检查。
      * D1/R-01：range_ok 失败后再尝试可选 range_page_ok（inode host 的页粒度
@@ -1972,25 +1722,13 @@ KURD_t ummu_bind(ummu_interval_t* iv, content_host_t* host,
         host->ops->range_page_ok != nullptr) {
         range_ok = host->ops->range_page_ok(host, host_off, bytes);
     }
-    if (!range_ok) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::BIND, UMMU_ERR::REASONS::OUT_OF_RANGE);
-        return kurd;
-    }
+    if (!range_ok) return -EINVAL;
     /* 映射层按页粒度裁剪（fault / unmap 都从 binding 起点换回 VA），所以
      * vbase / host_off 必须 4K 对齐；bytes 允许是页内尾巴（PT_LOAD 末段）。 */
-    if (((vbase | host_off) & 0xFFFull) != 0) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::BIND, UMMU_ERR::REASONS::INVALID_PARAM);
-        return kurd;
-    }
-    if (!g_ummu_ready) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::BIND, UMMU_ERR::REASONS::NOT_INITIALISED);
-        return kurd;
-    }
+    if (((vbase | host_off) & 0xFFFull) != 0) return -EINVAL;
+    if (!g_ummu_ready) return -EINVAL;
     binding_t* node = new binding_t{};
-    if (node == nullptr) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::BIND, UMMU_ERR::REASONS::NO_MEMORY);
-        return kurd;
-    }
+    if (node == nullptr) return -ENOMEM;
     node->vbase          = vbase;
     node->bytes          = bytes;
     node->host_off      = host_off;
@@ -2000,17 +1738,14 @@ KURD_t ummu_bind(ummu_interval_t* iv, content_host_t* host,
     /* interval->bindings 无自锁：调用方（process_vm_table 写锁）保证串行。 */
     if (!iv->bindings.insert_sorted<binding_vbase_cmp>(*node)) {
         delete node;
-        kurd = ummu_error(UMMU_ERR::EVENTS::BIND,
-                          UMMU_ERR::REASONS::DUPLICATE_VBASE);
-        return kurd;
+        return -EINVAL;
     }
 
     /* 绑定引用 +1（host.lock；与后续 rmap 锁块分开，不递归取锁）。 */
     if (!host_ref(host)) {
         (void)iv->bindings.erase(*node);
         delete node;
-        kurd = ummu_error(UMMU_ERR::EVENTS::BIND, UMMU_ERR::REASONS::INVALID_PARAM);
-        return kurd;
+        return -EINVAL;
     }
 
     bool linked = false;
@@ -2022,20 +1757,14 @@ KURD_t ummu_bind(ummu_interval_t* iv, content_host_t* host,
         (void)iv->bindings.erase(*node);
         (void)host_unref(host);      /* 回滚绑定引用 */
         delete node;
-        kurd = ummu_error(UMMU_ERR::EVENTS::BIND, UMMU_ERR::REASONS::INVALID_PARAM);
-        return kurd;
+        return -EINVAL;
     }
-
-    kurd = ummu_success(UMMU_ERR::EVENTS::BIND);
-    return kurd;
+    return 0;
 }
 
-KURD_t ummu_unbind_node(binding_t* node, KURD_t& kurd)
+int ummu_unbind_node(binding_t* node)
 {
-    if (node == nullptr) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::UNBIND, UMMU_ERR::REASONS::INVALID_PARAM);
-        return kurd;
-    }
+    if (node == nullptr) return -EINVAL;
 
     ummu_interval_t* iv = node->owner_interval;
     content_host_t* h = node->host;
@@ -2051,49 +1780,29 @@ KURD_t ummu_unbind_node(binding_t* node, KURD_t& kurd)
     }
     delete node;
 
-    if (h == nullptr) {
-        kurd = ummu_success(UMMU_ERR::EVENTS::UNBIND);
-        return kurd;
-    }
+    if (h == nullptr) return 0;
 
     /* 放弃一个绑定引用；refcount 递减与归零判定在同一 host.lock 内原子完成
      * （上面 rmap 锁块已退出），归零后的释放经 host->ops->release 在锁外调用。 */
     bool underflow = false;
     const bool became_zero = host_unref_became_zero(h, &underflow);
-    if (underflow) {
-        /* 未持有的引用：refcount==0 还来 unbind，属内部账目错。
-         * KURD 细分（PROXY_REF_UNDERFLOW）待设计方编排，这里先复用现有 reason。 */
-        kurd = ummu_error(UMMU_ERR::EVENTS::UNBIND, UMMU_ERR::REASONS::INVALID_PARAM);
-        return kurd;
-    }
-    if (!became_zero) {
-        kurd = ummu_success(UMMU_ERR::EVENTS::UNBIND);
-        return kurd;
-    }
-    if (h->ops == nullptr || h->ops->release == nullptr) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::UNBIND, UMMU_ERR::REASONS::INVALID_PARAM);
-        return kurd;
-    }
+    if (underflow) return -EINVAL;
+    if (!became_zero) return 0;
+    if (h->ops == nullptr || h->ops->release == nullptr) return -EINVAL;
     h->ops->release(h);
-    kurd = ummu_success(UMMU_ERR::EVENTS::UNBIND);
-    return kurd;
+    return 0;
 }
 
-KURD_t ummu_unbind_all(ummu_interval_t* iv, KURD_t& kurd)
+int ummu_unbind_all(ummu_interval_t* iv)
 {
-    if (iv == nullptr) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::UNBIND, UMMU_ERR::REASONS::INVALID_PARAM);
-        return kurd;
-    }
+    if (iv == nullptr) return -EINVAL;
 
     /* 边摘边取：front() 每次给出当前链首，unbind_node 会把节点摘掉并 delete。 */
     while (binding_t* node = iv->bindings.front()) {
-        KURD_t sub = ummu_unbind_node(node, kurd);
-        if (kurd_failed(sub)) return sub;
+        const int sub = ummu_unbind_node(node);
+        if (sub < 0) return sub;
     }
-
-    kurd = ummu_success(UMMU_ERR::EVENTS::UNBIND);
-    return kurd;
+    return 0;
 }
 
 /* ── interval 切分（单切点）──
@@ -2105,23 +1814,20 @@ KURD_t ummu_unbind_all(ummu_interval_t* iv, KURD_t& kurd)
  *                              绑定引用 +1）。
  * 失败时把已做的搬移/切分逆序回滚，interval 树与两条链保持原状。
  */
-ummu_interval_t* ummu_interval_split(ummu_interval_t* iv, uint64_t X,
-                                     KURD_t& kurd)
+int ummu_interval_split(ummu_interval_t* iv, uint64_t X,
+                        ummu_interval_t** out_right)
 {
+    if (out_right == nullptr) return -EINVAL;
+    *out_right = nullptr;
     if (iv == nullptr || (X & 0xFFFull) != 0 ||
         X <= iv->vbase || X >= iv->vend) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::INTERVAL_CREATE,
-                          UMMU_ERR::REASONS::INVALID_PARAM);
-        return nullptr;
+        return -EINVAL;
     }
 
     const uint64_t right_pages = (iv->vend - X) >> 12;
-    KURD_t ck{};
-    ummu_interval_t* right = ummu_interval_create(X, right_pages, iv->prot, ck);
-    if (right == nullptr) {
-        kurd = ck;
-        return nullptr;
-    }
+    ummu_interval_t* right = nullptr;
+    const int crc = ummu_interval_create(X, right_pages, iv->prot, &right);
+    if (crc < 0) return crc;
     right->fault       = iv->fault;
     right->owner_slot  = iv->owner_slot;
 
@@ -2134,10 +1840,8 @@ ummu_interval_t* ummu_interval_split(ummu_interval_t* iv, uint64_t X,
         right_inserted = iv->owner_slot->insert_interval(*right);
         if (!right_inserted) {
             iv->vend = orig_vend;
-            (void)ummu_interval_destroy(right, ck);
-            kurd = ummu_error(UMMU_ERR::EVENTS::INTERVAL_CREATE,
-                              UMMU_ERR::REASONS::OUT_OF_RANGE);
-            return nullptr;
+            (void)ummu_interval_destroy(right);
+            return -EINVAL;
         }
     }
 
@@ -2154,8 +1858,7 @@ ummu_interval_t* ummu_interval_split(ummu_interval_t* iv, uint64_t X,
         if (right_inserted) {
             (void)iv->owner_slot->erase_interval(*right);
         }
-        KURD_t dk{};
-        (void)ummu_interval_destroy(right, dk);
+        (void)ummu_interval_destroy(right);
     };
 
     /* 1) vbase >= X 的 binding 整体搬到右半。bindings 升序，这些都在尾部。 */
@@ -2169,9 +1872,7 @@ ummu_interval_t* ummu_interval_split(ummu_interval_t* iv, uint64_t X,
             b->owner_interval = iv;
             (void)iv->bindings.insert_sorted<binding_vbase_cmp>(*b);
             rollback();
-            kurd = ummu_error(UMMU_ERR::EVENTS::INTERVAL_CREATE,
-                              UMMU_ERR::REASONS::DUPLICATE_VBASE);
-            return nullptr;
+            return -EINVAL;
         }
     }
 
@@ -2183,9 +1884,7 @@ ummu_interval_t* ummu_interval_split(ummu_interval_t* iv, uint64_t X,
         binding_t* rn = new binding_t{};
         if (rn == nullptr) {
             rollback();
-            kurd = ummu_error(UMMU_ERR::EVENTS::INTERVAL_CREATE,
-                              UMMU_ERR::REASONS::NO_MEMORY);
-            return nullptr;
+            return -ENOMEM;
         }
         rn->vbase          = X;
         rn->bytes          = cross->vbase + cross->bytes - X;
@@ -2198,9 +1897,7 @@ ummu_interval_t* ummu_interval_split(ummu_interval_t* iv, uint64_t X,
         if (!host_ref(cross->host)) {
             delete rn;
             rollback();
-            kurd = ummu_error(UMMU_ERR::EVENTS::INTERVAL_CREATE,
-                              UMMU_ERR::REASONS::NO_MEMORY);
-            return nullptr;
+            return -ENOMEM;
         }
         cross->bytes = left_bytes;
 
@@ -2209,9 +1906,7 @@ ummu_interval_t* ummu_interval_split(ummu_interval_t* iv, uint64_t X,
             (void)host_unref(cross->host);
             delete rn;
             rollback();
-            kurd = ummu_error(UMMU_ERR::EVENTS::INTERVAL_CREATE,
-                              UMMU_ERR::REASONS::DUPLICATE_VBASE);
-            return nullptr;
+            return -EINVAL;
         }
 
         bool linked = false;
@@ -2225,30 +1920,24 @@ ummu_interval_t* ummu_interval_split(ummu_interval_t* iv, uint64_t X,
             (void)host_unref(cross->host);
             delete rn;
             rollback();
-            kurd = ummu_error(UMMU_ERR::EVENTS::INTERVAL_CREATE,
-                              UMMU_ERR::REASONS::INVALID_PARAM);
-            return nullptr;
+            return -EINVAL;
         }
     }
 
-    kurd = ummu_success(UMMU_ERR::EVENTS::INTERVAL_CREATE);
-    return right;
+    *out_right = right;
+    return 0;
 }
 
-KURD_t ummu_interval_teardown(ummu_interval_t* iv, KURD_t& kurd)
+int ummu_interval_teardown(ummu_interval_t* iv)
 {
-    if (iv == nullptr) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::INTERVAL_DESTROY,
-                          UMMU_ERR::REASONS::INVALID_PARAM);
-        return kurd;
-    }
+    if (iv == nullptr) return -EINVAL;
 
     /* 只 unbind：每个绑定 ref--，最后一个引用归零的 proxy 由 unbind 内部释放。
      * 不再按 interval 收集 proxy 去 destroy（草案 §10）。 */
-    KURD_t sub = ummu_unbind_all(iv, kurd);
-    if (kurd_failed(sub)) return sub;
+    const int sub = ummu_unbind_all(iv);
+    if (sub < 0) return sub;
 
-    return ummu_interval_destroy(iv, kurd);
+    return ummu_interval_destroy(iv);
 }
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -2264,13 +1953,9 @@ KURD_t ummu_interval_teardown(ummu_interval_t* iv, KURD_t& kurd)
  * 先做「本 interval 内每个 proxy 的绑定节点数」快照；refcount 严格大于该
  * 数目的 proxy，解绑后必然还剩外部引用，才进入 sweep 名单。
  * ════════════════════════════════════════════════════════════════════════ */
-KURD_t ummu_interval_teardown_sweep(ummu_interval_t* iv, KURD_t& kurd)
+int ummu_interval_teardown_sweep(ummu_interval_t* iv)
 {
-    if (iv == nullptr) {
-        kurd = ummu_error(UMMU_ERR::EVENTS::INTERVAL_DESTROY,
-                          UMMU_ERR::REASONS::INVALID_PARAM);
-        return kurd;
-    }
+    if (iv == nullptr) return -EINVAL;
 
     /* 0.0.2 单 interval 的绑定数很小（PT_LOAD ≤ 3、mmap 1、heap 1~2）；
      * 固定数组避免锁内堆分配。溢出只影响「孤儿回收及时性」，不影响正确性：
@@ -2300,14 +1985,14 @@ KURD_t ummu_interval_teardown_sweep(ummu_interval_t* iv, KURD_t& kurd)
         alive[i] = (survivors[i]->refcount > bind_counts[i]);
     }
 
-    KURD_t sub = ummu_unbind_all(iv, kurd);
-    if (kurd_failed(sub)) return sub;
+    const int sub = ummu_unbind_all(iv);
+    if (sub < 0) return sub;
 
     for (uint32_t i = 0; i < n; ++i) {
         if (alive[i]) ummu_proxy_sweep_holes(survivors[i]);
     }
 
-    return ummu_interval_destroy(iv, kurd);
+    return ummu_interval_destroy(iv);
 }
 
 /* ════════════════════════════════════════════════════════════════════════

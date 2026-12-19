@@ -18,7 +18,7 @@
  *
  * 生命周期：
  *   · 创建返回 content_host_t*（host.refcount == 1 的创建引用），不分配任何
- *     chunk/物理帧、不读文件内容；创建失败返回 nullptr 并写错误 KURD；
+ *     chunk/物理帧、不读文件内容；创建成功 *out 填宿主指针并返回 0；
  *   · 调用方 bind 成功后用 ummu_host_put 放弃创建引用；refcount 归零由
  *     host.ops->release 回收树/帧、摘存活链、vfs_inode_put 源 inode 并 delete。
  *
@@ -31,7 +31,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#include "abi/os_error_definitions.h"   /* KURD_t */
+#include <cerrno>                       /* 标准负 errno 契约 */
 #include "ummu/host.h"                  /* content_host_t / content_host_ops */
 #include "ummu/content_tree.h"          /* content_tree（内联成员） */
 
@@ -112,13 +112,13 @@ struct private_file_src_hooks {
  * mode 显式选择 EOF/尾零语义（见 private_file_mode_t / R-02）：
  *   · ELF loader 既有调用点传 PRIVATE_FILE_ELF_TAIL（行为不变）；
  *   · 用户文件映射传 PRIVATE_FILE_USER_MAP（越文件有效页整页缺页失败）。
- * 成功返回 &pf->host（refcount=1 创建引用）；不分配 chunk/frame、不读内容。
- * 失败返回 nullptr，kurd 写测试期 FETCH_PAGE 类错误码
- * （TODO(0.2 收尾: KURD 统一编排清算)）。 */
-content_host_t* vfs_private_file_create(inode_t* src, uint64_t source_off,
-                                        uint64_t file_bytes,
-                                        uint64_t window_bytes,
-                                        private_file_mode_t mode, KURD_t& kurd);
+ * 返回：0 成功且 *out = &pf->host（refcount=1 创建引用，不分配 chunk/frame、
+ *         不读内容）；-EINVAL 参数/i_size 校验失败；-ENOMEM 对象分配或发布失败。
+ * 失败副作用：*out 置 nullptr，源 inode 引用与对象全部回滚干净。 */
+int vfs_private_file_create(inode_t* src, uint64_t source_off,
+                            uint64_t file_bytes,
+                            uint64_t window_bytes,
+                            private_file_mode_t mode, content_host_t** out);
 
 /* private_file_t 的 content_host_ops 表。 */
 const content_host_ops* vfs_private_file_host_ops();
@@ -131,6 +131,8 @@ const content_host_ops* vfs_private_file_host_ops();
  * 调用方不得持 vm.lock / host.lock；实现内部锁内只快照+pin/记账，锁外调
  * AddressSpace；所有 pin 必消费一次。仅用于只读 MAP_PRIVATE VMA（S3a 写
  * VMA 不调用，保持旧私有复制路径）。 */
-KURD_t vfs_private_premap_resident(private_file_t* pf, AddressSpace* as,
-                                   uint64_t vbase, uint64_t bytes,
-                                   uint64_t vend, pgaccess prot);
+/* 返回：0 成功（含无可映射页/单页 best-effort 跳过）；-EINVAL 参数非法；
+ * 其它负 errno 不向外提升（单块失败只跳过，由后续 #PF 兜底）。 */
+int vfs_private_premap_resident(private_file_t* pf, AddressSpace* as,
+                                uint64_t vbase, uint64_t bytes,
+                                uint64_t vend, pgaccess prot);

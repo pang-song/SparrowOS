@@ -50,8 +50,8 @@ int unmap_interval_pages(AddressSpace* as, ummu_interval_t* iv)
 {
     if (as == nullptr || iv == nullptr) return 0;
     ummu_unmap_result res{};
-    auto dk = ummu_interval_unmap_range(as, iv, iv->vbase, iv->vend, &res);
-    return dk.result >= result_code::FAIL ? -EIO : 0;
+    const int dk = ummu_interval_unmap_range(as, iv, iv->vbase, iv->vend, &res);
+    return dk < 0 ? dk : 0;
 }
 
 /* 释放单个线程的 TCB（uctx / xstate 区 / 内核栈 / 池节点）。
@@ -126,14 +126,11 @@ void process_release_resources(process* p, process_release_report* report)
 
             /* teardown：unbind → destroy proxies（anon 页 exact free）→ destroy interval。
              * 失败也继续下一段：reap 必须尽量把能还的页还掉。 */
-            result_t tk{};
-            (void)ummu_interval_teardown(iv, tk.kernel_result);
-            if (tk.kernel_result.result >= result_code::FAIL) {
-                note(report, -EIO);
-                pr_warn("[reap] interval vbase=0x%llx: teardown failed result=%u reason=%u\n",
-                        static_cast<unsigned long long>(iv->vbase),
-                        static_cast<unsigned>(tk.kernel_result.result),
-                        static_cast<unsigned>(tk.kernel_result.reason));
+            const int tk = ummu_interval_teardown(iv);
+            if (tk < 0) {
+                note(report, tk);
+                pr_warn("[reap] interval vbase=0x%llx: teardown failed rc=%d\n",
+                        static_cast<unsigned long long>(iv->vbase), tk);
             }
         }
     }

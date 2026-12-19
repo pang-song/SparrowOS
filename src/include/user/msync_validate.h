@@ -13,6 +13,7 @@
  * ──────────────────────────────────────────────────────────────────────── */
 
 #include <stdint.h>
+#include <cerrno>
 
 #include "abi/usercall_abi.h"
 #include "ummu/process_vm_table.h"
@@ -25,20 +26,20 @@ inline constexpr uint64_t kPageMask = SPARROW_PAGE_MASK;
 inline int64_t validate_args(uint64_t addr, uint64_t length, uint64_t flags,
                              uint64_t* out_bytes)
 {
-    if (out_bytes == nullptr) return -EINVAL_V;
+    if (out_bytes == nullptr) return -EINVAL;
     *out_bytes = 0;
 
-    if ((addr & kPageMask) != 0) return -EINVAL_V;
-    if (length == 0) return -EINVAL_V;
+    if ((addr & kPageMask) != 0) return -EINVAL;
+    if (length == 0) return -EINVAL;
 
     const uint64_t known = MS_ASYNC | MS_INVALIDATE | MS_SYNC;
-    if ((flags & ~known) != 0) return -EINVAL_V;
-    if ((flags & (MS_SYNC | MS_ASYNC)) == 0) return -EINVAL_V;
+    if ((flags & ~known) != 0) return -EINVAL;
+    if ((flags & (MS_SYNC | MS_ASYNC)) == 0) return -EINVAL;
 
-    if (length > UINT64_MAX - kPageMask) return -ENOMEM_V;
+    if (length > UINT64_MAX - kPageMask) return -ENOMEM;
     const uint64_t bytes = (length + kPageMask) & ~kPageMask;
     if (addr >= USER_VA_ARENA_TOP || bytes > USER_VA_ARENA_TOP - addr)
-        return -ENOMEM_V;
+        return -ENOMEM;
 
     *out_bytes = bytes;
     return 0;

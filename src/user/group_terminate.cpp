@@ -26,7 +26,6 @@
 #include "ktime.h"                              // timer_cancel_sync（摘 deadline 节点）
 #include "Scheduler/futex.h"                    // futex_wake_killed（阻塞在 futex 的兄弟）
 #include "boot/panic_v2.h"
-#include "panic.h"                              // error_kurd
 #include "util/lock.h"
 
 extern "C" char user_syscall_shadow_entry;      // priv shadow 落地 stub（asm）

@@ -23,6 +23,7 @@
 #include "user/syscall.h"
 
 #include <stdint.h>
+#include <cerrno>
 
 #include "user/group_terminate.h"             // 组终止（exit_group / fault 共享核心）
 #include "Scheduler/kill_waiter.h"            // 死亡唤醒：单等待者（terminate §7.4）
@@ -111,9 +112,9 @@ void unmap_interval_ptes(AddressSpace* as, ummu_interval_t* iv,
     if (as == nullptr || iv == nullptr) return;
 
     ummu_unmap_result res{};
-    KURD_t k = ummu_interval_unmap_range(as, iv, from, to, &res);
-    if (error_kurd(k)) {
-        pr_warn("[usys] unmap: disable PTE failed cleared=%llu\n",
+    const int k = ummu_interval_unmap_range(as, iv, from, to, &res);
+    if (k < 0) {
+        pr_warn("[usys] unmap: disable PTE failed rc=%d cleared=%llu\n", k,
                 static_cast<unsigned long long>(res.pte_cleared));
     }
 }
@@ -132,9 +133,9 @@ void destroy_mmap_interval(process* p, ummu_interval_t* iv)
         spinrwlock_interrupt_about_write_guard g(p->vm->lock);
         (void)p->vm->erase_interval(*iv);
     }
-    KURD_t k{};
-    if (error_kurd(ummu_interval_teardown(iv, k))) {
-        pr_err("[usys] mmap rollback: interval teardown failed\n");
+    const int k = ummu_interval_teardown(iv);
+    if (k < 0) {
+        pr_err("[usys] mmap rollback: interval teardown failed rc=%d\n", k);
     }
 }
 
@@ -195,12 +196,13 @@ int64_t mmap_reserve_va(process* p, const mmap_plan& plan,
         spinrwlock_interrupt_about_write_guard g(p->vm->lock);
         vbase = p->vm->alloc_available_space(plan.bytes, PAGE_SIZE_4K);
         if (vbase != 0) {
-            KURD_t ck{};
-            iv = ummu_interval_create(vbase, plan.npages, plan.prot, ck);
-            if (iv != nullptr) {
+            const int ck = ummu_interval_create(vbase, plan.npages, plan.prot, &iv);
+            if (ck < 0) {
+                iv = nullptr;
+            } else if (iv != nullptr) {
                 iv->owner_slot = p->vm;
                 if (!p->vm->insert_interval(*iv)) {
-                    (void)ummu_interval_destroy(iv, ck);
+                    (void)ummu_interval_destroy(iv);
                     iv = nullptr;
                 }
             }
@@ -209,7 +211,7 @@ int64_t mmap_reserve_va(process* p, const mmap_plan& plan,
     if (vbase == 0 || iv == nullptr) {
         pr_warn("[usys] mmap: no VA hole for %llu pages -> ENOMEM\n",
                 (unsigned long long)plan.npages);
-        return -ENOMEM_V;
+        return -ENOMEM;
     }
     *vbase_out = vbase;
     *iv_out = iv;
@@ -232,11 +234,11 @@ int64_t mmap_install(process* p, ummu_interval_t* iv, vaddr_t vbase,
                      const mmap_plan& plan, inode_t* src_inode,
                      uint64_t file_bytes)
 {
-    KURD_t k{};
-    if (error_kurd(ummu_init(k))) {
-        pr_err("[usys] mmap: ummu_init failed -> ENOMEM\n");
+    const int init_rc = ummu_init();
+    if (init_rc < 0) {
+        pr_err("[usys] mmap: ummu_init failed rc=%d -> ENOMEM\n", init_rc);
         destroy_mmap_interval(p, iv);
-        return -ENOMEM_V;
+        return -ENOMEM;
     }
 
     content_host_t* h = nullptr;
@@ -247,7 +249,7 @@ int64_t mmap_install(process* p, ummu_interval_t* iv, vaddr_t vbase,
         if (src_inode == nullptr) {
             pr_err("[usys] mmap: file-backed without source inode\n");
             destroy_mmap_interval(p, iv);
-            return -ENOMEM_V;
+            return -ENOMEM;
         }
         if (plan.core.shared) {
             /* D4 第二刀：MAP_SHARED 直绑 inode 页缓存 host；host_off=offset；
@@ -258,63 +260,60 @@ int64_t mmap_install(process* p, ummu_interval_t* iv, vaddr_t vbase,
             /* D4 第一刀：MAP_PRIVATE 绑 private_file_t 私有窗口。
              * source_off=mmap offset；file_bytes=min(bytes, i_size-offset) 快照；
              * window_bytes=bytes；host_off=0（binding VA 从 vbase 起）。 */
-            h = vfs_private_file_create(src_inode, plan.core.offset, file_bytes,
-                                        plan.bytes, PRIVATE_FILE_USER_MAP, k);
-            if (h == nullptr) {
-                pr_warn("[usys] mmap: private_file create failed off=0x%llx "
-                        "file_bytes=0x%llx pages=%llu -> ENOMEM\n",
+            const int pfrc = vfs_private_file_create(
+                src_inode, plan.core.offset, file_bytes,
+                plan.bytes, PRIVATE_FILE_USER_MAP, &h);
+            if (pfrc < 0 || h == nullptr) {
+                pr_warn("[usys] mmap: private_file create failed rc=%d off=0x%llx "
+                        "file_bytes=0x%llx pages=%llu -> ENOMEM\n", pfrc,
                         (unsigned long long)plan.core.offset,
                         (unsigned long long)file_bytes,
                         (unsigned long long)plan.npages);
                 destroy_mmap_interval(p, iv);
-                return -ENOMEM_V;
+                return -ENOMEM;
             }
             have_create_ref = true;
             private_host = reinterpret_cast<private_file_t*>(h);
         }
     } else {
-        h = ummu_host_zero_create(plan.bytes, k);
-        if (h == nullptr) {
-            pr_warn("[usys] mmap: zero host alloc failed (%llu pages) -> ENOMEM\n",
-                    (unsigned long long)plan.npages);
+        const int zrc = ummu_host_zero_create(plan.bytes, &h);
+        if (zrc < 0 || h == nullptr) {
+            pr_warn("[usys] mmap: zero host alloc failed rc=%d (%llu pages) -> ENOMEM\n",
+                    zrc, (unsigned long long)plan.npages);
             destroy_mmap_interval(p, iv);
-            return -ENOMEM_V;
+            return -ENOMEM;
         }
         have_create_ref = true;
     }
 
-    k = ummu_bind(iv, h, vbase, plan.bytes, host_off, k);
-    if (error_kurd(k)) {
-        pr_err("[usys] mmap: bind failed -> ENOMEM\n");
+    const int bind_rc = ummu_bind(iv, h, vbase, plan.bytes, host_off);
+    if (bind_rc < 0) {
+        pr_err("[usys] mmap: bind failed rc=%d -> ENOMEM\n", bind_rc);
         destroy_mmap_interval(p, iv);   // 无绑定，teardown 只销 interval
         if (have_create_ref) {
-            KURD_t dk{};
-            (void)ummu_host_put(h, dk);    // 放弃创建引用（host 未被 teardown 看到）
+            (void)ummu_host_put(h);    // 放弃创建引用（host 未被 teardown 看到）
         }
-        return -ENOMEM_V;
+        return -ENOMEM;
     }
     /* bind 成功：绑定引用已 +1；只有本函数创建过宿主时才放弃创建引用。 */
     if (have_create_ref) {
-        KURD_t dk{};
-        (void)ummu_host_put(h, dk);
+        (void)ummu_host_put(h);
     }
 
     /* S1：MAP_SHARED 提前映射源 inode 已驻留 RESIDENT chunk（不分配/不读盘）。
      * bind 成功后、返回用户前；prot 用 interval->prot（可写共享页 RW）。
      * best-effort：失败只跳过该块，iv->fault 仍由 #PF 兜底。 */
     if (plan.core.file_backed && plan.core.shared) {
-        KURD_t pk = vfs_inode_premap_resident(
+        (void)vfs_inode_premap_resident(
             p->as, iv, h, host_off, plan.bytes, iv->vend, iv->prot);
-        (void)pk;
     } else if (private_host != nullptr) {
         /* S3b：MAP_PRIVATE（含可写 VMA）提前罩源 inode 现成 RESIDENT 整页为
          * BORROWED alias；vfs_private_premap_resident 强制 PTE 只读（即便
          * VMA prot 可写，PTE 仍 RO 罩源页，写访问由 #PF 走 CoW）。只读/
          * 可写 VMA 均可提前罩；非驻留/partial 跳过留给 #PF。best-effort：
          * 失败留给 #PF，不使 mmap 失败。 */
-        KURD_t pk = vfs_private_premap_resident(
+        (void)vfs_private_premap_resident(
             private_host, p->as, vbase, plan.bytes, iv->vend, iv->prot);
-        (void)pk;
     }
 
     /* 首触由默认 handler 按页补页 + 建 PTE。 */
@@ -333,7 +332,7 @@ int64_t do_mmap(process* p, x64_standard_context_v2* frame)
 
     if (p == nullptr || p->vm == nullptr || p->as == nullptr) {
         pr_err("[usys] mmap: process has no vm/as\n");
-        return -ENOMEM_V;
+        return -ENOMEM;
     }
 
     if (plan.core.file_backed) {
@@ -466,23 +465,23 @@ int64_t do_mprotect(process* p, x64_standard_context_v2* frame)
 
     if (p == nullptr || p->vm == nullptr || p->as == nullptr) {
         pr_err("[usys] mprotect: process has no vm/as\n");
-        return -EINVAL_V;
+        return -EINVAL;
     }
     if ((addr & PAGE_MASK_4K) != 0) {
         pr_warn("[usys] mprotect: unaligned addr=0x%llx -> EINVAL\n",
                 (unsigned long long)addr);
-        return -EINVAL_V;
+        return -EINVAL;
     }
     if (length == 0) return 0;                       /* no-op */
 
     if (length > UINT64_MAX - PAGE_MASK_4K) {
         pr_warn("[usys] mprotect: len overflow -> ENOMEM\n");
-        return -ENOMEM_V;
+        return -ENOMEM;
     }
     const uint64_t bytes = (length + PAGE_MASK_4K) & ~PAGE_MASK_4K;
     if (addr >= USER_VA_ARENA_TOP || bytes > USER_VA_ARENA_TOP - addr) {
         pr_warn("[usys] mprotect: range crosses user half -> ENOMEM\n");
-        return -ENOMEM_V;
+        return -ENOMEM;
     }
     const uint64_t end = addr + bytes;
     const pgaccess newprot = prot_to_pgaccess(prot_bits);
@@ -511,7 +510,7 @@ int64_t do_mprotect(process* p, x64_standard_context_v2* frame)
             if (iv == nullptr) {
                 pr_warn("[usys] mprotect: hole at 0x%llx -> ENOMEM\n",
                         (unsigned long long)cur);
-                return -ENOMEM_V;
+                return -ENOMEM;
             }
             const uint64_t mend = (iv->vend < end) ? iv->vend : end;
 
@@ -519,7 +518,7 @@ int64_t do_mprotect(process* p, x64_standard_context_v2* frame)
             if (seg_count > MAX_PROTECT_RANGES) {
                 pr_warn("[usys] mprotect: too many VMA segments (>%u) -> ENOMEM\n",
                         (unsigned)MAX_PROTECT_RANGES);
-                return -ENOMEM_V;
+                return -ENOMEM;
             }
             if (newprot.is_writeable) {
                 /* 细分 split 不会让单个 binding 在本次范围内产生多于 1 段
@@ -529,12 +528,12 @@ int64_t do_mprotect(process* p, x64_standard_context_v2* frame)
                 if (blk_bind_upper > MAX_PROTECT_BLK_BINDINGS) {
                     pr_warn("[usys] mprotect: too many bdev bindings (>%u) -> ENOMEM\n",
                             (unsigned)MAX_PROTECT_BLK_BINDINGS);
-                    return -ENOMEM_V;
+                    return -ENOMEM;
                 }
                 if (priv_bind_upper > MAX_PROTECT_PRIV_BINDINGS) {
                     pr_warn("[usys] mprotect: too many private bindings (>%u) -> ENOMEM\n",
                             (unsigned)MAX_PROTECT_PRIV_BINDINGS);
-                    return -ENOMEM_V;
+                    return -ENOMEM;
                 }
             }
             cur = mend;
@@ -545,27 +544,27 @@ int64_t do_mprotect(process* p, x64_standard_context_v2* frame)
         while (cur < end) {
             ummu_interval_t* iv = p->vm->find_by_vaddr(cur);
             /* 第一遍已保证非空；这里重查是因为前面的 split 已经改了树。 */
-            if (iv == nullptr) return -ENOMEM_V;
+            if (iv == nullptr) return -ENOMEM;
             const uint64_t mend = (iv->vend < end) ? iv->vend : end;
 
             ummu_interval_t* mid = iv;
             if (mid->vbase < cur) {
-                KURD_t k{};
-                ummu_interval_t* right = ummu_interval_split(mid, cur, k);
-                if (right == nullptr) {
+                ummu_interval_t* right = nullptr;
+                const int split_rc = ummu_interval_split(mid, cur, &right);
+                if (split_rc < 0 || right == nullptr) {
                     pr_err("[usys] mprotect: split@0x%llx failed -> ENOMEM\n",
                            (unsigned long long)cur);
-                    return -ENOMEM_V;
+                    return -ENOMEM;
                 }
                 mid = right;
             }
             if (mid->vend > mend) {
-                KURD_t k{};
-                ummu_interval_t* right = ummu_interval_split(mid, mend, k);
-                if (right == nullptr) {
+                ummu_interval_t* right = nullptr;
+                const int split_rc = ummu_interval_split(mid, mend, &right);
+                if (split_rc < 0 || right == nullptr) {
                     pr_err("[usys] mprotect: split@0x%llx failed -> ENOMEM\n",
                            (unsigned long long)mend);
-                    return -ENOMEM_V;
+                    return -ENOMEM;
                 }
                 /* mid 保持 [cur, mend)，right 是 [mend, ...)。 */
             }
@@ -611,21 +610,21 @@ int64_t do_mprotect(process* p, x64_standard_context_v2* frame)
             }
 
             if (newprot.is_writeable) {
-                KURD_t sk{};
-                const uint32_t got = ummu_interval_snapshot_private_bindings(
-                    mid, cur, mend, &priv[npriv],
-                    MAX_PROTECT_PRIV_BINDINGS - npriv, &sk);
-                if (error_kurd(sk) || got > MAX_PROTECT_PRIV_BINDINGS - npriv) {
+                const uint32_t remain = MAX_PROTECT_PRIV_BINDINGS - npriv;
+                const int got = ummu_interval_snapshot_private_bindings(
+                    mid, cur, mend, &priv[npriv], remain);
+                if (got < 0 || static_cast<uint32_t>(got) > remain) {
                     pr_err("[usys] mprotect: snapshot private bindings "
-                           "va=0x%llx..0x%llx failed -> skip protect\n",
+                           "va=0x%llx..0x%llx failed rc=%d -> skip protect\n",
                            (unsigned long long)cur,
-                           (unsigned long long)mend);
+                           (unsigned long long)mend, got);
                     protect_blocked[seg] = true;
                 } else {
-                    for (uint32_t j = 0; j < got; ++j) {
-                        priv_seg[npriv + j] = static_cast<uint8_t>(seg);
+                    for (int j = 0; j < got; ++j) {
+                        priv_seg[npriv + static_cast<uint32_t>(j)] =
+                            static_cast<uint8_t>(seg);
                     }
-                    npriv += got;
+                    npriv += static_cast<uint32_t>(got);
                 }
             }
             cur = mend;
@@ -639,10 +638,10 @@ int64_t do_mprotect(process* p, x64_standard_context_v2* frame)
     for (uint32_t i = 0; i < MAX_PROTECT_RANGES; ++i) seg_unmap_failed[i] = false;
     for (uint32_t i = 0; i < npriv; ++i) {
         ummu_unmap_result ur{};
-        KURD_t uk = ummu_host_unmap_range_filtered(
+        const int uk = ummu_host_unmap_range_filtered(
             priv[i].host, priv[i].host_off_lo, priv[i].host_off_hi,
             UMMU_UNMAP_BORROWED, &ur);
-        if (error_kurd(uk)) {
+        if (uk < 0) {
             const uint32_t seg = priv_seg[i];
             if (seg < MAX_PROTECT_RANGES) seg_unmap_failed[seg] = true;
             pr_err("[usys] mprotect: unmap borrowed failed seg=%u "
@@ -651,16 +650,15 @@ int64_t do_mprotect(process* p, x64_standard_context_v2* frame)
                    (unsigned long long)priv[i].host_off_lo,
                    (unsigned long long)priv[i].host_off_hi);
         }
-        KURD_t pk{};
-        (void)ummu_host_put(priv[i].host, pk);
+        (void)ummu_host_put(priv[i].host);
     }
 
     /* ── PTE 刷新：放掉 vm 锁之后逐段调 AddressSpace（AS 叶锁，不嵌套）── */
     for (uint32_t i = 0; i < nout; ++i) {
         if (protect_blocked[i] || seg_unmap_failed[i]) continue;
-        KURD_t k = p->as->protect_low_half_range(out[i].vpn, out[i].npages,
-                                                 out[i].prot);
-        if (error_kurd(k)) {
+        auto pk = p->as->protect_low_half_range(out[i].vpn, out[i].npages,
+                                                out[i].prot);
+        if (pk.result >= result_code::FAIL) {
             /* 元数据已是新 prot；这里只影响「已驻留页的即时权限」，未驻留页
              * 将来 #PF 会用新 prot。大页命中的话这里会失败，0.0.2 的懒分配
              * 全是 4K 页，正常不会走到。 */
@@ -723,22 +721,22 @@ int64_t do_munmap(process* p, x64_standard_context_v2* frame)
 
     if (p == nullptr || p->vm == nullptr || p->as == nullptr) {
         pr_err("[usys] munmap: process has no vm/as\n");
-        return -EINVAL_V;
+        return -EINVAL;
     }
     if ((addr & PAGE_MASK_4K) != 0) {
         pr_warn("[usys] munmap: unaligned addr=0x%llx -> EINVAL\n",
                 (unsigned long long)addr);
-        return -EINVAL_V;
+        return -EINVAL;
     }
     if (length == 0) return 0;                       /* no-op */
     if (length > UINT64_MAX - PAGE_MASK_4K) {
         pr_warn("[usys] munmap: len overflow -> ENOMEM\n");
-        return -ENOMEM_V;
+        return -ENOMEM;
     }
     const uint64_t bytes = (length + PAGE_MASK_4K) & ~PAGE_MASK_4K;
     if (addr >= USER_VA_ARENA_TOP || bytes > USER_VA_ARENA_TOP - addr) {
         pr_warn("[usys] munmap: range crosses user half -> EINVAL\n");
-        return -EINVAL_V;
+        return -EINVAL;
     }
     const uint64_t end = addr + bytes;
 
@@ -766,7 +764,7 @@ int64_t do_munmap(process* p, x64_standard_context_v2* frame)
             if (seg_count > MAX_MUNMAP_RANGES) {
                 pr_warn("[usys] munmap: too many VMA segments (>%u) -> ENOMEM\n",
                         (unsigned)MAX_MUNMAP_RANGES);
-                return -ENOMEM_V;
+                return -ENOMEM;
             }
             cur = dend;
         }
@@ -786,22 +784,22 @@ int64_t do_munmap(process* p, x64_standard_context_v2* frame)
 
             ummu_interval_t* mid = iv;
             if (mid->vbase < cur) {
-                KURD_t k{};
-                ummu_interval_t* right = ummu_interval_split(mid, cur, k);
-                if (right == nullptr) {
+                ummu_interval_t* right = nullptr;
+                const int split_rc = ummu_interval_split(mid, cur, &right);
+                if (split_rc < 0 || right == nullptr) {
                     pr_err("[usys] munmap: split@0x%llx failed -> ENOMEM\n",
                            (unsigned long long)cur);
-                    return -ENOMEM_V;
+                    return -ENOMEM;
                 }
                 mid = right;
             }
             if (mid->vend > dend) {
-                KURD_t k{};
-                ummu_interval_t* right = ummu_interval_split(mid, dend, k);
-                if (right == nullptr) {
+                ummu_interval_t* right = nullptr;
+                const int split_rc = ummu_interval_split(mid, dend, &right);
+                if (split_rc < 0 || right == nullptr) {
                     pr_err("[usys] munmap: split@0x%llx failed -> ENOMEM\n",
                            (unsigned long long)dend);
-                    return -ENOMEM_V;
+                    return -ENOMEM;
                 }
             }
             doomed[ndoomed++] = mid;
@@ -819,8 +817,7 @@ int64_t do_munmap(process* p, x64_standard_context_v2* frame)
         spinrwlock_interrupt_about_write_guard g(p->vm->lock);
         for (uint32_t i = 0; i < ndoomed; ++i) {
             (void)p->vm->erase_interval(*doomed[i]);
-            KURD_t k{};
-            if (error_kurd(ummu_interval_teardown_sweep(doomed[i], k))) {
+                        if (ummu_interval_teardown_sweep(doomed[i]) < 0) {
                 pr_err("[usys] munmap: teardown_sweep failed\n");
             }
         }
@@ -857,7 +854,6 @@ int64_t do_munmap(process* p, x64_standard_context_v2* frame)
 
 int64_t brk_grow(process* p, uint64_t addr, uint64_t old_vend, uint64_t need_vend)
 {
-    KURD_t k{};
     {
         spinrwlock_interrupt_about_write_guard g(p->vm->lock);
 
@@ -871,7 +867,7 @@ int64_t brk_grow(process* p, uint64_t addr, uint64_t old_vend, uint64_t need_ven
         if (p->vm->find_by_vaddr(old_vend) != nullptr) {
             pr_warn("[usys] brk: grow to 0x%llx hits VMA at old_vend -> ENOMEM\n",
                     (unsigned long long)need_vend);
-            return -ENOMEM_V;
+            return -ENOMEM;
         }
         {
             ummu_interval_t* next = p->vm->find_first_at_or_after(old_vend);
@@ -879,7 +875,7 @@ int64_t brk_grow(process* p, uint64_t addr, uint64_t old_vend, uint64_t need_ven
                 pr_warn("[usys] brk: grow to 0x%llx overlaps VMA at 0x%llx -> ENOMEM\n",
                         (unsigned long long)need_vend,
                         (unsigned long long)next->vbase);
-                return -ENOMEM_V;
+                return -ENOMEM;
             }
         }
 
@@ -918,42 +914,39 @@ int64_t brk_grow(process* p, uint64_t addr, uint64_t old_vend, uint64_t need_ven
              * 不复用旧 proxy 的窗口（任务口径：window_size = TOP - old_vend，
              * host_off = 0），旧窗口留给旧段继续持有。 */
             const uint64_t span = need_vend - old_vend;
-            ummu_interval_t* niv = ummu_interval_create(
-                old_vend, span >> 12, user_rw_pgaccess(), k);
-            if (niv == nullptr) {
-                pr_err("[usys] brk: interval_create failed -> ENOMEM\n");
-                return -ENOMEM_V;
+            ummu_interval_t* niv = nullptr;
+            const int icrc = ummu_interval_create(
+                old_vend, span >> 12, user_rw_pgaccess(), &niv);
+            if (icrc < 0 || niv == nullptr) {
+                pr_err("[usys] brk: interval_create failed rc=%d -> ENOMEM\n", icrc);
+                return -ENOMEM;
             }
             niv->owner_slot = p->vm;
             if (!p->vm->insert_interval(*niv)) {
-                KURD_t dk{};
-                (void)ummu_interval_destroy(niv, dk);
+                (void)ummu_interval_destroy(niv);
                 pr_err("[usys] brk: interval insert failed -> ENOMEM\n");
-                return -ENOMEM_V;
+                return -ENOMEM;
             }
 
             const uint64_t win = USER_VA_ARENA_TOP - old_vend;
-            content_host_t* hz = ummu_host_zero_create(win, k);
-            if (hz == nullptr) {
+            content_host_t* hz = nullptr;
+            const int zrc = ummu_host_zero_create(win, &hz);
+            if (zrc < 0 || hz == nullptr) {
                 (void)p->vm->erase_interval(*niv);
-                KURD_t dk{};
-                (void)ummu_interval_destroy(niv, dk);
-                pr_err("[usys] brk: zero host create failed -> ENOMEM\n");
-                return -ENOMEM_V;
+                (void)ummu_interval_destroy(niv);
+                pr_err("[usys] brk: zero host create failed rc=%d -> ENOMEM\n", zrc);
+                return -ENOMEM;
             }
-            if (error_kurd(ummu_bind(niv, hz, old_vend, span, 0, k))) {
-                KURD_t dk{};
-                (void)ummu_host_put(hz, dk);
+            const int brc = ummu_bind(niv, hz, old_vend, span, 0);
+            if (brc < 0) {
+                (void)ummu_host_put(hz);
                 (void)p->vm->erase_interval(*niv);
-                (void)ummu_interval_destroy(niv, dk);
-                pr_err("[usys] brk: bind failed -> ENOMEM\n");
-                return -ENOMEM_V;
+                (void)ummu_interval_destroy(niv);
+                pr_err("[usys] brk: bind failed rc=%d -> ENOMEM\n", brc);
+                return -ENOMEM;
             }
             /* bind 成功：绑定引用已在 ummu_bind 内 +1，放弃创建引用。 */
-            {
-                KURD_t dk{};
-                (void)ummu_host_put(hz, dk);
-            }
+            (void)ummu_host_put(hz);
             niv->fault = ummu_fault_default;
         }
 
@@ -984,28 +977,28 @@ int64_t brk_shrink(process* p, uint64_t addr, uint64_t old_vend, uint64_t need_v
             if (iv == nullptr || iv->vbase >= old_vend) break;
 
             if (iv->vbase < need_vend) {
-                KURD_t k{};
-                ummu_interval_t* right = ummu_interval_split(iv, need_vend, k);
-                if (right == nullptr) {
+                ummu_interval_t* right = nullptr;
+                const int split_rc = ummu_interval_split(iv, need_vend, &right);
+                if (split_rc < 0 || right == nullptr) {
                     pr_err("[usys] brk shrink: split@0x%llx failed -> ENOMEM\n",
                            (unsigned long long)need_vend);
-                    return -ENOMEM_V;
+                    return -ENOMEM;
                 }
                 iv = right;
             }
             if (iv->vend > old_vend) {
-                KURD_t k{};
-                ummu_interval_t* right = ummu_interval_split(iv, old_vend, k);
-                if (right == nullptr) {
+                ummu_interval_t* right = nullptr;
+                const int split_rc = ummu_interval_split(iv, old_vend, &right);
+                if (split_rc < 0 || right == nullptr) {
                     pr_err("[usys] brk shrink: split@0x%llx failed -> ENOMEM\n",
                            (unsigned long long)old_vend);
-                    return -ENOMEM_V;
+                    return -ENOMEM;
                 }
             }
             if (ndoomed >= MAX_MUNMAP_RANGES) {
                 pr_warn("[usys] brk shrink: too many segments (>%u) -> ENOMEM\n",
                         (unsigned)MAX_MUNMAP_RANGES);
-                return -ENOMEM_V;
+                return -ENOMEM;
             }
             doomed[ndoomed++] = iv;
             cur = iv->vend;
@@ -1022,8 +1015,7 @@ int64_t brk_shrink(process* p, uint64_t addr, uint64_t old_vend, uint64_t need_v
         spinrwlock_interrupt_about_write_guard g(p->vm->lock);
         for (uint32_t i = 0; i < ndoomed; ++i) {
             (void)p->vm->erase_interval(*doomed[i]);
-            KURD_t k{};
-            if (error_kurd(ummu_interval_teardown_sweep(doomed[i], k))) {
+                        if (ummu_interval_teardown_sweep(doomed[i]) < 0) {
                 pr_err("[usys] brk shrink: teardown_sweep failed\n");
             }
         }
@@ -1042,14 +1034,14 @@ int64_t do_brk(process* p, x64_standard_context_v2* frame)
 
     if (p == nullptr || p->vm == nullptr || p->as == nullptr) {
         pr_err("[usys] brk: process has no vm/as\n");
-        return -ENOMEM_V;
+        return -ENOMEM;
     }
     if (addr == 0) return (int64_t)p->brk;          /* 查询 */
     if (addr < p->start_brk || addr >= USER_VA_ARENA_TOP) {
         pr_warn("[usys] brk: addr=0x%llx out of [0x%llx, TOP) -> ENOMEM\n",
                 (unsigned long long)addr,
                 (unsigned long long)p->start_brk);
-        return -ENOMEM_V;
+        return -ENOMEM;
     }
 
     const uint64_t old_brk  = p->brk;
@@ -1093,8 +1085,8 @@ int64_t do_brk(process* p, x64_standard_context_v2* frame)
      * 本函数在带 clear_child_tid 的普通 exit 路径上由 priv shadow（IF=1）调用；
      * 组终止路径同样已在 priv_stack。 */
     if (t->clear_child_tid != 0) {
-        KURD_t mk = user_mem::write_u64(p, t->clear_child_tid, 0);
-        if (error_kurd(mk)) {
+        const int mk = user_mem::write_u64(p, t->clear_child_tid, 0);
+        if (mk < 0) {
             pr_warn("[usys] exit tid=%llu clear_child_tid=0x%llx write failed\n",
                     (unsigned long long)t->get_tid(),
                     (unsigned long long)t->clear_child_tid);
@@ -1231,7 +1223,7 @@ int64_t do_nanosleep(task* t, x64_standard_context_v2* frame)
         pr_warn("[usys] nanosleep: ns=%llu over cap=%llu -> EINVAL\n",
                 (unsigned long long)ns,
                 (unsigned long long)SPARROW_NANOSLEEP_MAX_NS);
-        return -EINVAL_V;
+        return -EINVAL;
     }
 
     /* 向上取整：1..999 ns 也要睡到下一个 µs，不能退化成「不睡」。 */
@@ -1296,22 +1288,22 @@ inline bool vfs_fd_arg_ok(uint64_t fd)
  * 返回：0 = 已拷入且 NUL 结尾；-EFAULT = 坏指针/坏页；-ENAMETOOLONG = cap 内无 NUL。 */
 int copy_cstr_from_user(process* p, uint64_t uva, char* dst, uint64_t cap)
 {
-    if (p == nullptr || dst == nullptr || cap == 0) return -EFAULT_V;
+    if (p == nullptr || dst == nullptr || cap == 0) return -EFAULT;
 
     uint64_t done = 0;
     while (done < cap) {
         uint64_t chunk = 0x1000ull - ((uva + done) & PAGE_MASK_4K);
         if (chunk > cap - done) chunk = cap - done;
 
-        KURD_t k = user_mem::read_span(p, uva + done, dst + done, chunk);
-        if (error_kurd(k)) return -EFAULT_V;
+        const int k = user_mem::read_span(p, uva + done, dst + done, chunk);
+        if (k < 0) return -EFAULT;
 
         for (uint64_t i = 0; i < chunk; ++i) {
             if (dst[done + i] == '\0') return 0;
         }
         done += chunk;
     }
-    return -ENAMETOOLONG_V;
+    return -ENAMETOOLONG;
 }
 
 /* usys_path_base 的 view 守卫落点。两个调用点的检查顺序不同，这里显式保留：
@@ -1342,25 +1334,25 @@ int usys_path_base(process* p, uint64_t path_uva, const char* tag,
 {
     if (gate == usys_view_gate::before_copy && p->view == nullptr) {
         pr_warn("[usys] %s: process has no view -> ENOENT\n", tag);
-        return -ENOENT_V;
+        return -ENOENT;
     }
 
     const int ck = copy_cstr_from_user(p, path_uva, dst, cap);
     if (ck < 0) {
         pr_warn("[usys] %s: bad path ptr 0x%llx -> %s\n", tag,
                 (unsigned long long)path_uva,
-                (ck == -EFAULT_V) ? "EFAULT" : "ENAMETOOLONG");
+                (ck == -EFAULT) ? "EFAULT" : "ENAMETOOLONG");
         return ck;
     }
 
     if (rel_log && dst[0] != '/' && p->cwd.dentry == nullptr) {
         pr_warn("[usys] %s: relative path without cwd -> ENOENT\n", tag);
-        return -ENOENT_V;
+        return -ENOENT;
     }
 
     if (gate == usys_view_gate::after_copy && p->view == nullptr) {
         pr_warn("[usys] %s: process has no view -> ENOENT\n", tag);
-        return -ENOENT_V;
+        return -ENOENT;
     }
 
     *base     = nullptr;
@@ -1376,7 +1368,7 @@ int usys_path_base(process* p, uint64_t path_uva, const char* tag,
                 *have_snap = true;
             }
         }
-        if (!*have_snap) return -ENOENT_V;
+        if (!*have_snap) return -ENOENT;
         *base = snap;
     }
     return 0;
@@ -1388,8 +1380,8 @@ int usys_path_base(process* p, uint64_t path_uva, const char* tag,
 int usys_path_is_empty(process* p, uint64_t path_uva, bool* empty)
 {
     char c = 0;
-    KURD_t k = user_mem::read_span(p, path_uva, &c, 1);
-    if (error_kurd(k)) return -EFAULT_V;
+    const int k = user_mem::read_span(p, path_uva, &c, 1);
+    if (k < 0) return -EFAULT;
     *empty = (c == '\0');
     return 0;
 }
@@ -1435,7 +1427,7 @@ int usys_dual_path_base(process* p, uint64_t old_uva, const char* old_tag,
         if (ck < 0) {
             pr_warn("[usys] %s: bad ptr 0x%llx -> %s\n", old_tag,
                     (unsigned long long)old_uva,
-                    (ck == -EFAULT_V) ? "EFAULT" : "ENAMETOOLONG");
+                    (ck == -EFAULT) ? "EFAULT" : "ENAMETOOLONG");
             return ck;
         }
     }
@@ -1450,7 +1442,7 @@ int usys_dual_path_base(process* p, uint64_t old_uva, const char* old_tag,
         if (ck < 0) {
             pr_warn("[usys] %s: bad ptr 0x%llx -> %s\n", new_tag,
                     (unsigned long long)new_uva,
-                    (ck == -EFAULT_V) ? "EFAULT" : "ENAMETOOLONG");
+                    (ck == -EFAULT) ? "EFAULT" : "ENAMETOOLONG");
         }
     }
     if (ck < 0) {
@@ -1491,7 +1483,7 @@ int64_t do_openat(process* p, x64_standard_context_v2* frame)
     if (dirfd != AT_FDCWD) {
         pr_warn("[usys] openat: dirfd=%lld (only AT_FDCWD) -> EINVAL\n",
                 (long long)dirfd);
-        return -EINVAL_V;
+        return -EINVAL;
     }
 
     char path[USYS_PATH_MAX];
@@ -1556,7 +1548,7 @@ int64_t do_mknod(process* p, x64_standard_context_v2* frame)
     if (dev > 0xffffffffull) {
         pr_warn("[usys] mknod: dev=0x%llx > 32-bit -> EINVAL\n",
                 (unsigned long long)dev);
-        return -EINVAL_V;
+        return -EINVAL;
     }
 
     char path[USYS_PATH_MAX];
@@ -1693,7 +1685,7 @@ int64_t do_readlink(process* p, x64_standard_context_v2* frame)
 
     if (bufsiz == 0) {
         pr_warn("[usys] readlink: bufsiz=0 -> EINVAL\n");
-        return -EINVAL_V;
+        return -EINVAL;
     }
 
     char path[USYS_PATH_MAX];
@@ -1722,14 +1714,14 @@ int64_t do_readlink(process* p, x64_standard_context_v2* frame)
     if ((uint64_t)n == cap && bufsiz > cap) {
         pr_warn("[usys] readlink: target exceeds %llu B -> ENAMETOOLONG\n",
                 (unsigned long long)cap);
-        return -ENAMETOOLONG_V;
+        return -ENAMETOOLONG;
     }
 
-    KURD_t k = user_mem::write_span(p, buf_uva, kbuf, (uint64_t)n);
-    if (error_kurd(k)) {
+    const int k = user_mem::write_span(p, buf_uva, kbuf, (uint64_t)n);
+    if (k < 0) {
         pr_warn("[usys] readlink: bad user buf 0x%llx len=%d -> EFAULT\n",
                 (unsigned long long)buf_uva, n);
-        return -EFAULT_V;
+        return -EFAULT;
     }
     return n;
 }
@@ -1776,9 +1768,9 @@ int64_t do_getcwd(process* p, x64_standard_context_v2* frame)
 
     if (p->view == nullptr) {
         pr_warn("[usys] getcwd: process has no view -> ENOENT\n");
-        return -ENOENT_V;
+        return -ENOENT;
     }
-    if (size == 0) return -ERANGE_V;
+    if (size == 0) return -ERANGE;
 
     path_t snap{};
     {
@@ -1788,7 +1780,7 @@ int64_t do_getcwd(process* p, x64_standard_context_v2* frame)
             path_get(snap);
         }
     }
-    if (snap.dentry == nullptr) return -ENOENT_V;
+    if (snap.dentry == nullptr) return -ENOENT;
 
     char kbuf[1024];
     const uint64_t cap = (size < sizeof kbuf) ? size : sizeof kbuf;
@@ -1801,11 +1793,11 @@ int64_t do_getcwd(process* p, x64_standard_context_v2* frame)
         return gret;
     }
 
-    KURD_t k = user_mem::write_span(p, uva, kbuf, len);
-    if (error_kurd(k)) {
+    const int k = user_mem::write_span(p, uva, kbuf, len);
+    if (k < 0) {
         pr_warn("[usys] getcwd: bad user buf 0x%llx len=%llu -> EFAULT\n",
                 (unsigned long long)uva, (unsigned long long)len);
-        return -EFAULT_V;
+        return -EFAULT;
     }
     return (int64_t)len;
 }
@@ -1823,7 +1815,7 @@ int64_t do_read(process* p, x64_standard_context_v2* frame)
     if (!vfs_fd_arg_ok(fd)) {
         pr_warn("[usys] read: bad fd=%llu (not in fd table) -> EBADF\n",
                 (unsigned long long)fd);
-        return -EBADF_V;
+        return -EBADF;
     }
 
     file_t* f = nullptr;
@@ -1849,13 +1841,13 @@ int64_t do_read(process* p, x64_standard_context_v2* frame)
         }
         if (got == 0) break;              /* EOF */
 
-        KURD_t k = user_mem::write_span(p, uva + (uint64_t)total, kbuf,
+        const int k = user_mem::write_span(p, uva + (uint64_t)total, kbuf,
                                         (uint64_t)got);
-        if (error_kurd(k)) {
+        if (k < 0) {
             if (total > 0) break;         /* 已拷出的字节保留 */
             pr_warn("[usys] read: bad user buf 0x%llx len=%lld -> EFAULT\n",
                     (unsigned long long)(uva + (uint64_t)total), (long long)got);
-            total = -EFAULT_V;
+            total = -EFAULT;
             break;
         }
 
@@ -1875,7 +1867,7 @@ int64_t do_write_vfs(process* p, uint64_t fd, uint64_t uva, uint64_t len)
     if (!vfs_fd_arg_ok(fd)) {
         pr_warn("[usys] write: bad fd=%llu (not in fd table) -> EBADF\n",
                 (unsigned long long)fd);
-        return -EBADF_V;
+        return -EBADF;
     }
 
     file_t* f = nullptr;
@@ -1893,13 +1885,13 @@ int64_t do_write_vfs(process* p, uint64_t fd, uint64_t uva, uint64_t len)
         uint64_t want = len - (uint64_t)total;
         if (want > USYS_VFS_CHUNK) want = USYS_VFS_CHUNK;
 
-        KURD_t k = user_mem::read_span(p, uva + (uint64_t)total, kbuf, want);
-        if (error_kurd(k)) {
+        const int k = user_mem::read_span(p, uva + (uint64_t)total, kbuf, want);
+        if (k < 0) {
             if (total > 0) break;
             pr_warn("[usys] write: bad user buf 0x%llx len=%llu -> EFAULT\n",
                     (unsigned long long)(uva + (uint64_t)total),
                     (unsigned long long)want);
-            total = -EFAULT_V;
+            total = -EFAULT;
             break;
         }
 
@@ -1924,7 +1916,7 @@ int64_t do_close(process* p, x64_standard_context_v2* frame)
     if (!vfs_fd_arg_ok(fd)) {
         pr_warn("[usys] close: bad fd=%llu (not in fd table) -> EBADF\n",
                 (unsigned long long)fd);
-        return -EBADF_V;
+        return -EBADF;
     }
     return vfs_fd_close(p, (int)fd);
 }
@@ -1939,7 +1931,7 @@ int64_t do_lseek(process* p, x64_standard_context_v2* frame)
     if (!vfs_fd_arg_ok(fd)) {
         pr_warn("[usys] lseek: bad fd=%llu (not in fd table) -> EBADF\n",
                 (unsigned long long)fd);
-        return -EBADF_V;
+        return -EBADF;
     }
 
     file_t* f = nullptr;
@@ -1961,7 +1953,7 @@ int64_t do_fstat(process* p, x64_standard_context_v2* frame)
     if (!vfs_fd_arg_ok(fd)) {
         pr_warn("[usys] fstat: bad fd=%llu (not in fd table) -> EBADF\n",
                 (unsigned long long)fd);
-        return -EBADF_V;
+        return -EBADF;
     }
 
     file_t* f = nullptr;
@@ -1975,12 +1967,12 @@ int64_t do_fstat(process* p, x64_standard_context_v2* frame)
         return sret;
     }
 
-    KURD_t k = user_mem::write_span(p, uva, &st, sizeof st);
+    const int k = user_mem::write_span(p, uva, &st, sizeof st);
     vfs_file_put(f);
-    if (error_kurd(k)) {
+    if (k < 0) {
         pr_warn("[usys] fstat: bad user ptr 0x%llx -> EFAULT\n",
                 (unsigned long long)uva);
-        return -EFAULT_V;
+        return -EFAULT;
     }
     return 0;
 }
@@ -2003,7 +1995,7 @@ int64_t do_statfs(process* p, x64_standard_context_v2* frame)
     }
     if (empty) {
         pr_warn("[usys] statfs: empty path -> ENOENT\n");
-        return -ENOENT_V;
+        return -ENOENT;
     }
 
     char path[USYS_PATH_MAX];
@@ -2023,11 +2015,11 @@ int64_t do_statfs(process* p, x64_standard_context_v2* frame)
         return sret;
     }
 
-    KURD_t k = user_mem::write_span(p, buf_uva, &st, sizeof st);
-    if (error_kurd(k)) {
+    const int k = user_mem::write_span(p, buf_uva, &st, sizeof st);
+    if (k < 0) {
         pr_warn("[usys] statfs: bad user buf 0x%llx -> EFAULT\n",
                 (unsigned long long)buf_uva);
-        return -EFAULT_V;
+        return -EFAULT;
     }
     return 0;
 }
@@ -2055,7 +2047,7 @@ int64_t do_newfstatat(process* p, x64_standard_context_v2* frame)
     if (flags & ~kFlagsAllowed) {
         pr_warn("[usys] newfstatat: unsupported flags=0x%x -> EINVAL\n",
                 (unsigned)flags);
-        return -EINVAL_V;
+        return -EINVAL;
     }
 
     bool empty = false;
@@ -2072,7 +2064,7 @@ int64_t do_newfstatat(process* p, x64_standard_context_v2* frame)
     if (empty) {
         if ((flags & AT_EMPTY_PATH) == 0) {
             pr_warn("[usys] newfstatat: empty path without AT_EMPTY_PATH -> ENOENT\n");
-            return -ENOENT_V;
+            return -ENOENT;
         }
 
         if (dirfd == AT_FDCWD) {
@@ -2092,7 +2084,7 @@ int64_t do_newfstatat(process* p, x64_standard_context_v2* frame)
             if (!vfs_fd_arg_ok((uint64_t)dirfd)) {
                 pr_warn("[usys] newfstatat: bad dirfd=%lld -> EBADF\n",
                         (long long)dirfd);
-                return -EBADF_V;
+                return -EBADF;
             }
             file_t* f = nullptr;
             const int gret = vfs_fd_get(p, (int)dirfd, &f);
@@ -2104,7 +2096,7 @@ int64_t do_newfstatat(process* p, x64_standard_context_v2* frame)
         if (dirfd != AT_FDCWD) {
             pr_warn("[usys] newfstatat: dirfd=%lld (only AT_FDCWD) -> EINVAL\n",
                     (long long)dirfd);
-            return -EINVAL_V;
+            return -EINVAL;
         }
 
         char path[USYS_PATH_MAX];
@@ -2124,11 +2116,11 @@ int64_t do_newfstatat(process* p, x64_standard_context_v2* frame)
         return ret;
     }
 
-    KURD_t k = user_mem::write_span(p, buf_uva, &st, sizeof st);
-    if (error_kurd(k)) {
+    const int k = user_mem::write_span(p, buf_uva, &st, sizeof st);
+    if (k < 0) {
         pr_warn("[usys] newfstatat: bad user buf 0x%llx -> EFAULT\n",
                 (unsigned long long)buf_uva);
-        return -EFAULT_V;
+        return -EFAULT;
     }
     return 0;
 }
@@ -2153,12 +2145,12 @@ int64_t do_getdents64(process* p, x64_standard_context_v2* frame)
     if (count < kDirentHdr) {
         pr_warn("[usys] getdents64: count=%llu < dirent header (%llu) -> EINVAL\n",
                 (unsigned long long)count, (unsigned long long)kDirentHdr);
-        return -EINVAL_V;
+        return -EINVAL;
     }
     if (!vfs_fd_arg_ok(fd)) {
         pr_warn("[usys] getdents64: bad fd=%llu (not in fd table) -> EBADF\n",
                 (unsigned long long)fd);
-        return -EBADF_V;
+        return -EBADF;
     }
 
     file_t* f = nullptr;
@@ -2179,13 +2171,13 @@ int64_t do_getdents64(process* p, x64_standard_context_v2* frame)
         }
         if (n == 0) break;                /* EOF */
 
-        KURD_t k = user_mem::write_span(p, uva + (uint64_t)total, kbuf,
+        const int k = user_mem::write_span(p, uva + (uint64_t)total, kbuf,
                                         (uint64_t)n);
-        if (error_kurd(k)) {
+        if (k < 0) {
             if (total > 0) break;         /* 已拷出的条目保留 */
             pr_warn("[usys] getdents64: bad user buf 0x%llx len=%d -> EFAULT\n",
                     (unsigned long long)(uva + (uint64_t)total), n);
-            total = -EFAULT_V;
+            total = -EFAULT;
             break;
         }
 
@@ -2207,7 +2199,7 @@ int64_t do_fsync(process* p, x64_standard_context_v2* frame)
     if (!vfs_fd_arg_ok(fd)) {
         pr_warn("[usys] fsync: bad fd=%llu (not in fd table) -> EBADF\n",
                 (unsigned long long)fd);
-        return -EBADF_V;
+        return -EBADF;
     }
 
     file_t* f = nullptr;
@@ -2233,7 +2225,7 @@ int64_t do_ioctl(process* p, x64_standard_context_v2* frame)
     if (!vfs_fd_arg_ok(fd)) {
         pr_warn("[usys] ioctl: bad fd=%llu (not in fd table) -> EBADF\n",
                 (unsigned long long)fd);
-        return -EBADF_V;
+        return -EBADF;
     }
 
     file_t* f = nullptr;
@@ -2252,11 +2244,11 @@ int64_t do_ioctl(process* p, x64_standard_context_v2* frame)
     if (ret < 0) return ret;
     if (out_len > klen) out_len = klen;
     if (out_len > 0) {
-        KURD_t k = user_mem::write_span(p, arg, kbuf, out_len);
-        if (error_kurd(k)) {
+        const int k = user_mem::write_span(p, arg, kbuf, out_len);
+        if (k < 0) {
             pr_warn("[usys] ioctl: bad user buf 0x%llx len=%u -> EFAULT\n",
                     (unsigned long long)arg, (unsigned)out_len);
-            return -EFAULT_V;
+            return -EFAULT;
         }
     }
     return 0;
@@ -2284,7 +2276,7 @@ int64_t do_msync(process* p, x64_standard_context_v2* frame)
 
     if (p == nullptr || p->vm == nullptr || p->as == nullptr) {
         pr_err("[usys] msync: process has no vm/as\n");
-        return -EINVAL_V;
+        return -EINVAL;
     }
 
     uint64_t bytes = 0;
@@ -2304,12 +2296,12 @@ int64_t do_msync(process* p, x64_standard_context_v2* frame)
         if (!usys_msync::range_covered(p->vm, addr, bytes)) {
             pr_warn("[usys] msync: range 0x%llx..0x%llx not fully mapped -> ENOMEM\n",
                     (unsigned long long)addr, (unsigned long long)end);
-            return -ENOMEM_V;
+            return -ENOMEM;
         }
         uint64_t cur = addr;
         while (cur < end) {
             ummu_interval_t* iv = p->vm->find_by_vaddr(cur);
-            if (iv == nullptr) return -ENOMEM_V;
+            if (iv == nullptr) return -ENOMEM;
             const uint64_t seg_end = (iv->vend < end) ? iv->vend : end;
             for (auto it = iv->bindings.begin(); it != iv->bindings.end(); ++it) {
                 binding_t& b = *it;
@@ -2320,7 +2312,7 @@ int64_t do_msync(process* p, x64_standard_context_v2* frame)
                 const uint64_t lo = (b.vbase > cur) ? b.vbase : cur;
                 const uint64_t hi = (b_end < seg_end) ? b_end : seg_end;
                 if (hi > lo) {
-                    if (need == UINT32_MAX) return -ENOMEM_V;
+                    if (need == UINT32_MAX) return -ENOMEM;
                     ++need;
                 }
             }
@@ -2330,7 +2322,7 @@ int64_t do_msync(process* p, x64_standard_context_v2* frame)
     if (need == 0) return 0;   /* tmpfs / private / anon：no-op 成功 */
 
     msync_bdev_desc* descs = new msync_bdev_desc[need];
-    if (descs == nullptr) return -ENOMEM_V;
+    if (descs == nullptr) return -ENOMEM;
     uint32_t nd = 0;
 
     /* 第二遍：vm 读锁内快照 binding 几何并取 inode 引用保活；放锁后再处理。 */
@@ -2366,7 +2358,7 @@ int64_t do_msync(process* p, x64_standard_context_v2* frame)
     if (nd != need) {
         for (uint32_t i = 0; i < nd; ++i) vfs_inode_put(descs[i].ino);
         delete[] descs;
-        return -ENOMEM_V;
+        return -ENOMEM;
     }
 
     int64_t ret = 0;
@@ -2420,7 +2412,7 @@ int64_t do_ftruncate(process* p, x64_standard_context_v2* frame)
     if (!vfs_fd_arg_ok(fd)) {
         pr_warn("[usys] ftruncate: bad fd=%llu (not in fd table) -> EBADF\n",
                 (unsigned long long)fd);
-        return -EBADF_V;
+        return -EBADF;
     }
 
     file_t* f = nullptr;
@@ -2445,12 +2437,12 @@ int64_t do_fallocate(process* p, x64_standard_context_v2* frame)
     if (!vfs_fd_arg_ok(fd)) {
         pr_warn("[usys] fallocate: bad fd=%llu (not in fd table) -> EBADF\n",
                 (unsigned long long)fd);
-        return -EBADF_V;
+        return -EBADF;
     }
     if (off < 0) {
         pr_warn("[usys] fallocate: negative off=%lld -> EINVAL\n",
                 (long long)off);
-        return -EINVAL_V;
+        return -EINVAL;
     }
 
     file_t* f = nullptr;
@@ -2476,11 +2468,11 @@ int64_t do_pread(process* p, x64_standard_context_v2* frame)
     if (!vfs_fd_arg_ok(fd)) {
         pr_warn("[usys] pread: bad fd=%llu (not in fd table) -> EBADF\n",
                 (unsigned long long)fd);
-        return -EBADF_V;
+        return -EBADF;
     }
     if (off < 0) {
         pr_warn("[usys] pread: negative off=%lld -> EINVAL\n", (long long)off);
-        return -EINVAL_V;
+        return -EINVAL;
     }
 
     file_t* f = nullptr;
@@ -2501,7 +2493,7 @@ int64_t do_pread(process* p, x64_standard_context_v2* frame)
         /* off 已 >=0；位置不得越过 int64 正半区（否则 vfs_pread 会按负偏移拒）。 */
         if ((uint64_t)off > (uint64_t)INT64_MAX - (uint64_t)total) {
             if (total > 0) break;
-            total = -EFBIG_V;
+            total = -EFBIG;
             break;
         }
         const uint64_t pos = (uint64_t)off + (uint64_t)total;
@@ -2514,13 +2506,13 @@ int64_t do_pread(process* p, x64_standard_context_v2* frame)
         }
         if (got == 0) break;              /* EOF */
 
-        KURD_t k = user_mem::write_span(p, uva + (uint64_t)total, kbuf,
+        const int k = user_mem::write_span(p, uva + (uint64_t)total, kbuf,
                                         (uint64_t)got);
-        if (error_kurd(k)) {
+        if (k < 0) {
             if (total > 0) break;         /* 已拷出的字节保留 */
             pr_warn("[usys] pread: bad user buf 0x%llx len=%lld -> EFAULT\n",
                     (unsigned long long)(uva + (uint64_t)total), (long long)got);
-            total = -EFAULT_V;
+            total = -EFAULT;
             break;
         }
 
@@ -2546,11 +2538,11 @@ int64_t do_pwrite(process* p, x64_standard_context_v2* frame)
     if (!vfs_fd_arg_ok(fd)) {
         pr_warn("[usys] pwrite: bad fd=%llu (not in fd table) -> EBADF\n",
                 (unsigned long long)fd);
-        return -EBADF_V;
+        return -EBADF;
     }
     if (off < 0) {
         pr_warn("[usys] pwrite: negative off=%lld -> EINVAL\n", (long long)off);
-        return -EINVAL_V;
+        return -EINVAL;
     }
 
     file_t* f = nullptr;
@@ -2570,18 +2562,18 @@ int64_t do_pwrite(process* p, x64_standard_context_v2* frame)
 
         if ((uint64_t)off > (uint64_t)INT64_MAX - (uint64_t)total) {
             if (total > 0) break;
-            total = -EFBIG_V;
+            total = -EFBIG;
             break;
         }
         const uint64_t pos = (uint64_t)off + (uint64_t)total;
 
-        KURD_t k = user_mem::read_span(p, uva + (uint64_t)total, kbuf, want);
-        if (error_kurd(k)) {
+        const int k = user_mem::read_span(p, uva + (uint64_t)total, kbuf, want);
+        if (k < 0) {
             if (total > 0) break;
             pr_warn("[usys] pwrite: bad user buf 0x%llx len=%llu -> EFAULT\n",
                     (unsigned long long)(uva + (uint64_t)total),
                     (unsigned long long)want);
-            total = -EFAULT_V;
+            total = -EFAULT;
             break;
         }
 
@@ -2656,15 +2648,15 @@ int64_t do_thread_spawn(task* cur, process* p, x64_standard_context_v2* frame)
 
     if (p == nullptr || p->as == nullptr) {
         pr_err("[usys] thread_spawn: process has no as\n");
-        return -EINVAL_V;
+        return -EINVAL;
     }
 
     sparrow_thread_ctx sc;
-    KURD_t ck = user_mem::read_span(p, ctx_uva, &sc, sizeof sc);
-    if (error_kurd(ck)) {
+    const int ck = user_mem::read_span(p, ctx_uva, &sc, sizeof sc);
+    if (ck < 0) {
         pr_warn("[usys] thread_spawn: read thread_ctx @0x%llx -> EFAULT\n",
                 (unsigned long long)ctx_uva);
-        return -EFAULT_V;
+        return -EFAULT;
     }
 
     /* flags / reserved：v1 认 SPAWN_DETACHED | SPAWN_IMMEDIATE。
@@ -2677,7 +2669,7 @@ int64_t do_thread_spawn(task* cur, process* p, x64_standard_context_v2* frame)
         pr_warn("[usys] thread_spawn: bad flags=0x%llx/0x%x reserved=0x%x -> EINVAL\n",
                 (unsigned long long)flags, (unsigned)sc.flags,
                 (unsigned)sc.reserved);
-        return -EINVAL_V;
+        return -EINVAL;
     }
 
     /* CPU 掩码：只有 [0, logical_processor_count) 位有意义（与
@@ -2687,7 +2679,7 @@ int64_t do_thread_spawn(task* cur, process* p, x64_standard_context_v2* frame)
         pr_warn("[usys] thread_spawn: cpu_mask=0x%llx out of valid=0x%llx -> EINVAL\n",
                 (unsigned long long)sc.cpu_mask,
                 (unsigned long long)valid_cpu_mask);
-        return -EINVAL_V;
+        return -EINVAL;
     }
 
     if (sc.rip == 0 || sc.rsp == 0 ||
@@ -2700,7 +2692,7 @@ int64_t do_thread_spawn(task* cur, process* p, x64_standard_context_v2* frame)
                 (unsigned long long)sc.rip, (unsigned long long)sc.rsp,
                 (unsigned long long)sc.fs_base, (unsigned long long)sc.gs_base,
                 (unsigned long long)sc.clear_child_tid);
-        return -EINVAL_V;
+        return -EINVAL;
     }
 
     /* 进程已宣布 zombie（最后一个线程刚退出）时不允许再拉新线程。 */
@@ -2710,22 +2702,24 @@ int64_t do_thread_spawn(task* cur, process* p, x64_standard_context_v2* frame)
             spinlock_interrupt_about_guard g(p->threads_lock);
             proc_zombie = p->zombie;
         }
-        if (proc_zombie) return -EINVAL_V;
+        if (proc_zombie) return -EINVAL;
     }
 
     u_ctx_t* u = new u_ctx_t{};
     if (u == nullptr) {
         pr_err("[usys] thread_spawn: uctx alloc failed -> ENOMEM\n");
-        return -ENOMEM_V;
+        return -ENOMEM;
     }
 
-    KURD_t sk{};
+    /* 旧页帧分配器仍返回历史结果结构；本轮只消费失败判定，内存 wave 再迁。 */
+    using legacy_alloc_result_t = decltype(__wrapped_pgs_vfree(nullptr, 0));
+    legacy_alloc_result_t sk{};
     vaddr_t stack = stack_alloc(&sk, DEFAULT_PRIVSTACK_PGS_COUNT,
                                 "uthread_priv_stack");
-    if (stack == 0 || error_kurd(sk)) {
+    if (stack == 0 || sk.result >= result_code::FAIL) {
         pr_err("[usys] thread_spawn: priv stack alloc failed -> ENOMEM\n");
         delete u;
-        return -ENOMEM_V;
+        return -ENOMEM;
     }
 
     /* 离线构造完整 task（tid 由 commit 在池锁内分配）。 */
@@ -2767,12 +2761,10 @@ int64_t do_thread_spawn(task* cur, process* p, x64_standard_context_v2* frame)
     if (t == nullptr) {
         pr_err("[usys] thread_spawn: task_pool commit failed -> ENOMEM\n");
         /* tmp 析构负责 name；栈与 uctx 归我们。 */
-        KURD_t vk{};
         (void)__wrapped_pgs_vfree(reinterpret_cast<void*>(stack),
                                   DEFAULT_PRIVSTACK_PGS_COUNT);
-        (void)vk;
         delete u;
-        return -ENOMEM_V;
+        return -ENOMEM;
     }
     tmp.name = nullptr;    // 名字所有权已转给池节点
     const uint64_t tid = t->get_tid();
@@ -2793,12 +2785,10 @@ int64_t do_thread_spawn(task* cur, process* p, x64_standard_context_v2* frame)
     }
     if (!linked) {
         (void)task_pool::release(tid);
-        KURD_t vk{};
         (void)__wrapped_pgs_vfree(reinterpret_cast<void*>(stack),
                                   DEFAULT_PRIVSTACK_PGS_COUNT);
-        (void)vk;
         delete u;
-        return -EINVAL_V;
+        return -EINVAL;
     }
 
     /* 启动策略：SPAWN_IMMEDIATE 要求入队后立刻踢目标核。
@@ -2826,13 +2816,11 @@ int64_t do_thread_spawn(task* cur, process* p, x64_standard_context_v2* frame)
             u->as_ref_held = false;
             p->as->put_ref();
         }
-        KURD_t vk{};
         (void)__wrapped_pgs_vfree(reinterpret_cast<void*>(stack),
                                   DEFAULT_PRIVSTACK_PGS_COUNT);
-        (void)vk;
         delete u;
         (void)task_pool::release(tid);
-        return -ENOMEM_V;
+        return -ENOMEM;
     }
 
     pr_notice("[usys] thread_spawn tid=%llu pid=%llu rip=0x%llx rsp=0x%llx "
@@ -3019,7 +3007,7 @@ inline bool shadow_nr_handled(uint64_t nr) { return shadow_find(nr) != nullptr; 
         /* 不应到达：门只放表里的 nr 进来。到达即说明入口门漏了，属内核 bug 线索。 */
         pr_warn("[usys-shadow] unexpected nr=%llu tid=%llu -> ENOSYS\n",
                 (unsigned long long)nr, (unsigned long long)t->get_tid());
-        ret = -ENOSYS_V;
+        ret = -ENOSYS;
     }
 
     uf->rax = (uint64_t)ret;
@@ -3152,7 +3140,7 @@ int64_t do_arch_prctl(task* t, x64_standard_context_v2* frame)
         if (!is_user_low_addr(arg)) {
             pr_warn("[usys] arch_prctl SET_FS: not a low user addr 0x%llx -> EINVAL\n",
                     (unsigned long long)arg);
-            ret = -EINVAL_V;
+            ret = -EINVAL;
             break;
         }
         wrmsr_func(msr::syscall::IA32_FS_BASE, arg);
@@ -3163,7 +3151,7 @@ int64_t do_arch_prctl(task* t, x64_standard_context_v2* frame)
         if (!is_user_low_addr(arg)) {
             pr_warn("[usys] arch_prctl SET_GS: not a low user addr 0x%llx -> EINVAL\n",
                     (unsigned long long)arg);
-            ret = -EINVAL_V;
+            ret = -EINVAL;
             break;
         }
         // swapgs 之后，用户 GS base 只存在于 KERNEL_GS_BASE（§3 / R1）。
@@ -3173,22 +3161,22 @@ int64_t do_arch_prctl(task* t, x64_standard_context_v2* frame)
 
     case SPARROW_ARCH_GET_FS: {
         const uint64_t v = rdmsr(msr::syscall::IA32_FS_BASE);
-        KURD_t k = user_mem::write_u64(p, arg, v);
-        if (error_kurd(k)) {
+        const int k = user_mem::write_u64(p, arg, v);
+        if (k < 0) {
             pr_warn("[usys] arch_prctl GET_FS: bad user ptr 0x%llx -> EFAULT\n",
                     (unsigned long long)arg);
-            ret = -EFAULT_V;
+            ret = -EFAULT;
         }
         break;
     }
 
     case SPARROW_ARCH_GET_GS: {
         const uint64_t v = rdmsr(msr::syscall::IA32_KERNEL_GS_BASE);
-        KURD_t k = user_mem::write_u64(p, arg, v);
-        if (error_kurd(k)) {
+        const int k = user_mem::write_u64(p, arg, v);
+        if (k < 0) {
             pr_warn("[usys] arch_prctl GET_GS: bad user ptr 0x%llx -> EFAULT\n",
                     (unsigned long long)arg);
-            ret = -EFAULT_V;
+            ret = -EFAULT;
         }
         break;
     }
@@ -3196,7 +3184,7 @@ int64_t do_arch_prctl(task* t, x64_standard_context_v2* frame)
     default:
         pr_warn("[usys] arch_prctl code=0x%llx unsupported -> EINVAL\n",
                 (unsigned long long)code);
-        ret = -EINVAL_V;
+        ret = -EINVAL;
         break;
     }
 
@@ -3232,7 +3220,7 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
         pr_err("[usys] int227 without user context rax=0x%llx nr=%llu class=%llu\n",
                (unsigned long long)entry_rax, (unsigned long long)nr,
                (unsigned long long)cls);
-        const int64_t bad = -EINVAL_V;
+        const int64_t bad = -EINVAL;
         frame->rax = (uint64_t)bad;
         return bad;
     }
@@ -3254,7 +3242,7 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
         if (cls != SPARROW_SC_SHADOW) {
             pr_warn("[usys] write wrong class=%llu (expect 1) -> EINVAL\n",
                     (unsigned long long)cls);
-            ret = -EINVAL_V;
+            ret = -EINVAL;
             break;
         }
         /* 0.2.0.x D-3：write 全 fd 走 VFS（0/1/2 也是普通 tmpfs 文件），
@@ -3263,14 +3251,14 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
         pr_warn("[usys] write: no shadow context (t=%llu fd=%llu) -> ENOSYS\n",
                 (unsigned long long)(t != nullptr ? t->get_tid() : 0),
                 (unsigned long long)frame->rdi);
-        ret = -ENOSYS_V;
+        ret = -ENOSYS;
         break;
 
     case SPARROW_NR_MMAP:
         if (cls != SPARROW_SC_SHADOW) {
             pr_warn("[usys] mmap wrong class=%llu (expect 1) -> EINVAL\n",
                     (unsigned long long)cls);
-            ret = -EINVAL_V;
+            ret = -EINVAL;
             break;
         }
         ret = do_mmap(p, frame);
@@ -3280,71 +3268,71 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
         if (cls != SPARROW_SC_SHADOW) {
             pr_warn("[usys] mprotect wrong class=%llu (expect 1) -> EINVAL\n",
                     (unsigned long long)cls);
-            ret = -EINVAL_V;
+            ret = -EINVAL;
             break;
         }
         /* 已迁入 SHADOW_TABLE：正常路径在 priv_stack（IF=1）由 shadow_main 调
          * do_mprotect；到不了这里即缺少影子上下文，不能在 IF=0 做跨核失效。 */
         pr_warn("[usys] mprotect: no shadow context (t=%llu) -> ENOSYS\n",
                 (unsigned long long)(t != nullptr ? t->get_tid() : 0));
-        ret = -ENOSYS_V;
+        ret = -ENOSYS;
         break;
 
     case SPARROW_NR_MUNMAP:
         if (cls != SPARROW_SC_SHADOW) {
             pr_warn("[usys] munmap wrong class=%llu (expect 1) -> EINVAL\n",
                     (unsigned long long)cls);
-            ret = -EINVAL_V;
+            ret = -EINVAL;
             break;
         }
         pr_warn("[usys] munmap: no shadow context (t=%llu) -> ENOSYS\n",
                 (unsigned long long)(t != nullptr ? t->get_tid() : 0));
-        ret = -ENOSYS_V;
+        ret = -ENOSYS;
         break;
 
     case SPARROW_NR_MKNOD:
         if (cls != SPARROW_SC_SHADOW) {
             pr_warn("[usys] mknod wrong class=%llu (expect 1) -> EINVAL\n",
                     (unsigned long long)cls);
-            ret = -EINVAL_V;
+            ret = -EINVAL;
             break;
         }
         /* VFS 路径会拿睡眠锁，必须由 shadow 入口在 IF=1 执行。 */
         pr_warn("[usys] mknod: no shadow context (t=%llu) -> ENOSYS\n",
                 (unsigned long long)(t != nullptr ? t->get_tid() : 0));
-        ret = -ENOSYS_V;
+        ret = -ENOSYS;
         break;
 
     case SPARROW_NR_IOCTL:
         if (cls != SPARROW_SC_SHADOW) {
             pr_warn("[usys] ioctl wrong class=%llu (expect 1) -> EINVAL\n",
                     (unsigned long long)cls);
-            ret = -EINVAL_V;
+            ret = -EINVAL;
             break;
         }
         pr_warn("[usys] ioctl: no shadow context (t=%llu) -> ENOSYS\n",
                 (unsigned long long)(t != nullptr ? t->get_tid() : 0));
-        ret = -ENOSYS_V;
+        ret = -ENOSYS;
         break;
 
     case SPARROW_NR_MSYNC:
         if (cls != SPARROW_SC_SHADOW) {
             pr_warn("[usys] msync wrong class=%llu (expect 1) -> EINVAL\n",
                     (unsigned long long)cls);
-            ret = -EINVAL_V;
+            ret = -EINVAL;
             break;
         }
         /* 回写等块 I/O + PTE D 扫描/TLB shootdown，必须 IF=1 线程态。 */
         pr_warn("[usys] msync: no shadow context (t=%llu) -> ENOSYS\n",
                 (unsigned long long)(t != nullptr ? t->get_tid() : 0));
-        ret = -ENOSYS_V;
+        ret = -ENOSYS;
         break;
 
     case SPARROW_NR_BRK:
         if (cls != SPARROW_SC_SHADOW) {
             pr_warn("[usys] brk wrong class=%llu (expect 1) -> EINVAL\n",
                     (unsigned long long)cls);
-            ret = -EINVAL_V;
+            ret = -EINVAL;
             break;
         }
         ret = do_brk(p, frame);
@@ -3354,7 +3342,7 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
         if (cls != SPARROW_SC_BLOCK) {
             pr_warn("[usys] nanosleep wrong class=%llu (expect 2) -> EINVAL\n",
                     (unsigned long long)cls);
-            ret = -EINVAL_V;
+            ret = -EINVAL;
             break;
         }
         ret = do_nanosleep(t, frame);   // 成功 = 已切走，回不到这里
@@ -3364,7 +3352,7 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
         if (cls != SPARROW_SC_FAST) {
             pr_warn("[usys] arch_prctl wrong class=%llu (expect 0) -> EINVAL\n",
                     (unsigned long long)cls);
-            ret = -EINVAL_V;
+            ret = -EINVAL;
             break;
         }
         ret = do_arch_prctl(t, frame);
@@ -3374,7 +3362,7 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
         if (cls != SPARROW_SC_SHADOW) {
             pr_warn("[usys] thread_spawn wrong class=%llu (expect 1) -> EINVAL\n",
                     (unsigned long long)cls);
-            ret = -EINVAL_V;
+            ret = -EINVAL;
             break;
         }
         ret = do_thread_spawn(t, p, frame);
@@ -3383,7 +3371,7 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
     case SPARROW_NR_EXIT:
         if (cls != SPARROW_SC_BLOCK) {            pr_warn("[usys] exit wrong class=%llu (expect 2) -> EINVAL\n",
                     (unsigned long long)cls);
-            ret = -EINVAL_V;
+            ret = -EINVAL;
             break;
         }
         do_exit(t, p, frame, frame->rdi);   // [[noreturn]]
@@ -3394,7 +3382,7 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
         if (cls != SPARROW_SC_BLOCK) {
             pr_warn("[usys] exit_group wrong class=%llu (expect 2) -> EINVAL\n",
                     (unsigned long long)cls);
-            ret = -EINVAL_V;
+            ret = -EINVAL;
             break;
         }
         do_exit_group(t, p, frame, frame->rdi);   // [[noreturn]]
@@ -3404,7 +3392,7 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
         if (cls != SPARROW_SC_BLOCK) {
             pr_warn("[usys] futex_wait wrong class=%llu (expect 2) -> EINVAL\n",
                     (unsigned long long)cls);
-            ret = -EINVAL_V;
+            ret = -EINVAL;
             break;
         }
         ret = do_futex_wait(t, frame, frame->rdi, frame->rsi, frame->rdx);
@@ -3414,7 +3402,7 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
         if (cls != SPARROW_SC_SHADOW) {
             pr_warn("[usys] futex_wake wrong class=%llu (expect 1) -> EINVAL\n",
                     (unsigned long long)cls);
-            ret = -EINVAL_V;
+            ret = -EINVAL;
             break;
         }
         /* 正常由 shadow 入口接管；这里只作缺 uctx 时的安全回退
@@ -3427,7 +3415,7 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
          * v0.0.0 无日志限流设施，直接一条告警；调用频率由用户程序控制。 */
         pr_warn("[usys] ENOSYS nr=%llu class=%llu\n",
                 (unsigned long long)nr, (unsigned long long)cls);
-        ret = -ENOSYS_V;
+        ret = -ENOSYS;
         break;
     }
 

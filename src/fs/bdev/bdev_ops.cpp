@@ -83,8 +83,8 @@ int bdev_flush_inode(inode_t* ino, bool is_release)
         size = ino->i_size;
     }
 
-    const KURD_t wk = vfs_host_writeback_range(&ino->host, 0, size);
-    if (error_kurd(wk)) {
+    const int wk = vfs_host_writeback_range(&ino->host, 0, size);
+    if (wk < 0) {
         return -static_cast<int>(EIO_V);
     }
 

@@ -18,8 +18,6 @@
 
 #include <stdint.h>
 
-#include <abi/os_error_definitions.h>   /* KURD_t */
-
 class task;
 struct process;
 class process_vm_table;
@@ -49,8 +47,8 @@ using ummu_fault_fn = void (*)(const ummu_fault_ctx_t* ctx);
 [[noreturn]] void ummu_fault_resume_user(const ummu_fault_ctx_t* ctx);
 
 /* 失败：按 0.0.0.2 的终止语义（process.termination.kind=fault）收割当前进程，
- * 再切到下一个任务。why 只用于留证/日志，不参与控制流。 */
-[[noreturn]] void ummu_fault_kill_current(const ummu_fault_ctx_t* ctx, KURD_t why);
+ * 再切到下一个任务。err 为导致失败的负 errno（只用于留证/日志，不参与控制流）。 */
+[[noreturn]] void ummu_fault_kill_current(const ummu_fault_ctx_t* ctx, int err);
 
 /* 默认 interval handler：find_binding → chunk_load_or_found → ummu_chunk_map
  * → resume/kill。由 mmap / 文件 VMA 安装时写入 interval->fault；特殊 VMA

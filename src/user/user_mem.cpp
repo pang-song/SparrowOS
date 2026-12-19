@@ -20,13 +20,13 @@
 #include "user/user_mem.h"
 
 #include <stdint.h>
+#include <cerrno>
 
 #include "Scheduler/process.h"                    // process / AddressSpace*
 #include "memory/AddresSpace.h"                   // get_root_table_phybase()
 #include "memory/main_phyaddr_access_window.h"    // PHYACC_VA / PHYACC_READU64
 #include "ummu/ensure.h"                          // ummu_ensure_page
 #include "ummu/process_vm_table.h"                // USER_VA_ARENA_TOP
-#include "user/uproc.h"                           // uproc::fail / ev / errno
 
 namespace {
 
@@ -96,8 +96,8 @@ bool walk_or_faultin(process* p, uint64_t va, bool for_write, leaf_pte& out)
          * 借用页 CoW；只读 VMA / 不可补页 VMA 由 ensure_page 返回 EFAULT）。 */
     }
 
-    KURD_t ek = ummu_ensure_page(p, va & ~0xFFFull, for_write);
-    if (error_kurd(ek)) return false;
+    const int ek = ummu_ensure_page(p, va & ~0xFFFull, for_write);
+    if (ek < 0) return false;
 
     if (!walk_user_pte(p->as, va, out)) return false;
     if (!for_write) return true;
@@ -108,55 +108,55 @@ bool walk_or_faultin(process* p, uint64_t va, bool for_write, leaf_pte& out)
 
 namespace user_mem {
 
-KURD_t write_u64(process* p, uint64_t user_va, uint64_t value)
+int write_u64(process* p, uint64_t user_va, uint64_t value)
 {
-    if (p == nullptr) return uproc::fail(uproc::EFAULT, uproc::ev::COPY);
+    if (p == nullptr) return -EFAULT;
     if (!user_range_ok(user_va, sizeof(uint64_t)))
-        return uproc::fail(uproc::EFAULT, uproc::ev::COPY);
+        return -EFAULT;
     if ((user_va & 7ull) != 0 || (user_va & 0xFFFull) > 0xFF8ull)
-        return uproc::fail(uproc::EFAULT, uproc::ev::COPY);   // 不允许跨页
+        return -EFAULT;   // 不允许跨页
 
     leaf_pte pte;
     if (!walk_user_pte(p->as, user_va, pte))
-        return uproc::fail(uproc::EFAULT, uproc::ev::COPY);
+        return -EFAULT;
     if ((pte.raw & PTE_US) == 0 || (pte.raw & PTE_RW) == 0)
-        return uproc::fail(uproc::EFAULT, uproc::ev::COPY);
+        return -EFAULT;
 
     uint64_t* dst = reinterpret_cast<uint64_t*>(
         PHYACC_VA((pte.raw & PTE_ADDR_MASK) + pte.page_off));
     *dst = value;
-    return uproc::ok(uproc::ev::COPY);
+    return 0;
 }
 
-KURD_t read_u64(process* p, uint64_t user_va, uint64_t* kdst)
+int read_u64(process* p, uint64_t user_va, uint64_t* kdst)
 {
     if (p == nullptr || kdst == nullptr)
-        return uproc::fail(uproc::EFAULT, uproc::ev::COPY);
+        return -EFAULT;
     if (!user_range_ok(user_va, sizeof(uint64_t)))
-        return uproc::fail(uproc::EFAULT, uproc::ev::COPY);
+        return -EFAULT;
     if ((user_va & 7ull) != 0 || (user_va & 0xFFFull) > 0xFF8ull)
-        return uproc::fail(uproc::EFAULT, uproc::ev::COPY);   /* 不允许跨页 */
+        return -EFAULT;   /* 不允许跨页 */
 
     leaf_pte pte;
     if (!walk_user_pte(p->as, user_va, pte))
-        return uproc::fail(uproc::EFAULT, uproc::ev::COPY);
+        return -EFAULT;
     if ((pte.raw & PTE_US) == 0)
-        return uproc::fail(uproc::EFAULT, uproc::ev::COPY);
+        return -EFAULT;
 
     /* 单次对齐 8 字节 load：futex expected 比较必须看到用户原子写的完整值，
      * 不能用逐字节拷贝。PHYACC 窗口是恒映射的内核 VA，不会缺页。 */
     const volatile uint64_t* src = reinterpret_cast<const volatile uint64_t*>(
         PHYACC_VA((pte.raw & PTE_ADDR_MASK) + pte.page_off));
     *kdst = *src;
-    return uproc::ok(uproc::ev::COPY);
+    return 0;
 }
 
-KURD_t read_span(process* p, uint64_t user_va, void* kdst, uint64_t n)
+int read_span(process* p, uint64_t user_va, void* kdst, uint64_t n)
 {
     if (p == nullptr || kdst == nullptr)
-        return uproc::fail(uproc::EFAULT, uproc::ev::COPY);
+        return -EFAULT;
     if (!user_range_ok(user_va, n))
-        return uproc::fail(uproc::EFAULT, uproc::ev::COPY);
+        return -EFAULT;
 
     uint8_t* dst = reinterpret_cast<uint8_t*>(kdst);
     uint64_t done = 0;
@@ -164,9 +164,9 @@ KURD_t read_span(process* p, uint64_t user_va, void* kdst, uint64_t n)
         const uint64_t va = user_va + done;
         leaf_pte pte;
         if (!walk_or_faultin(p, va, /*for_write=*/false, pte))
-            return uproc::fail(uproc::EFAULT, uproc::ev::COPY);
+            return -EFAULT;
         if ((pte.raw & PTE_US) == 0)
-            return uproc::fail(uproc::EFAULT, uproc::ev::COPY);
+            return -EFAULT;
 
         uint64_t chunk = 0x1000ull - pte.page_off;
         if (chunk > n - done) chunk = n - done;
@@ -175,15 +175,15 @@ KURD_t read_span(process* p, uint64_t user_va, void* kdst, uint64_t n)
         for (uint64_t i = 0; i < chunk; ++i) dst[done + i] = ((const uint8_t*)src)[i];
         done += chunk;
     }
-    return uproc::ok(uproc::ev::COPY);
+    return 0;
 }
 
-KURD_t write_span(process* p, uint64_t user_va, const void* ksrc, uint64_t n)
+int write_span(process* p, uint64_t user_va, const void* ksrc, uint64_t n)
 {
     if (p == nullptr || ksrc == nullptr)
-        return uproc::fail(uproc::EFAULT, uproc::ev::COPY);
+        return -EFAULT;
     if (!user_range_ok(user_va, n))
-        return uproc::fail(uproc::EFAULT, uproc::ev::COPY);
+        return -EFAULT;
 
     const uint8_t* src = reinterpret_cast<const uint8_t*>(ksrc);
     uint64_t done = 0;
@@ -191,12 +191,12 @@ KURD_t write_span(process* p, uint64_t user_va, const void* ksrc, uint64_t n)
         const uint64_t va = user_va + done;
         leaf_pte pte;
         if (!walk_or_faultin(p, va, /*for_write=*/true, pte))
-            return uproc::fail(uproc::EFAULT, uproc::ev::COPY);
+            return -EFAULT;
         /* 写方向比读多一条 RW：只读页 / CoW 未落地的页一律 EFAULT。
          * 缺页补页时已由 ummu_ensure_page 先看 VMA prot；这里兜住
          * 「PTE 已存在但不可写」的剩余情形。 */
         if ((pte.raw & PTE_US) == 0 || (pte.raw & PTE_RW) == 0)
-            return uproc::fail(uproc::EFAULT, uproc::ev::COPY);
+            return -EFAULT;
 
         uint64_t chunk = 0x1000ull - pte.page_off;
         if (chunk > n - done) chunk = n - done;
@@ -205,7 +205,7 @@ KURD_t write_span(process* p, uint64_t user_va, const void* ksrc, uint64_t n)
         for (uint64_t i = 0; i < chunk; ++i) ((uint8_t*)dst)[i] = src[done + i];
         done += chunk;
     }
-    return uproc::ok(uproc::ev::COPY);
+    return 0;
 }
 
 }  // namespace user_mem

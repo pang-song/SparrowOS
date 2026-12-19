@@ -16,8 +16,6 @@
 
 #include <stdint.h>
 
-#include "abi/os_error_definitions.h"   // KURD_t
-
 struct inode_t;
 struct vfs_view_t;
 
@@ -55,10 +53,17 @@ struct elf_image {
 };
 
 /* 经 view 打开 path（必须是 view 内绝对路径的普通文件）+ 严格校验，一步完成。
- * 成功：out 填满且 out->inode 持一个 VFS 引用（调用方负责转移/释放）；
- * 失败：out 清空、内部已归还 inode，错误按 uproc::fail 语义
- * （ENOENT/ENOEXEC/ENOMEM/EINVAL）。 */
-KURD_t elf_image_load(vfs_view_t* view, const char* path, elf_image* out);
+ * 语义：读取并校验 ELF 元数据，成功时装满 out 并转移一个 VFS inode 引用。
+ * 返回：
+ *   0         成功；out 填满且 out->inode 持一个 VFS 引用（调用方负责释放）
+ *   -EINVAL   参数非法：out/path 为空或 path 非绝对；或 open 报 EINVAL
+ *   -ENOENT   无 view / open 报非 ENOMEM/EINVAL 错误（如路径不存在）
+ *   -ENOMEM   open 报 ENOMEM，或镜像超过 ELF_MAX_IMAGE_BYTES
+ *   -ENOEXEC  文件非普通文件 / 空文件 / ELF 校验失败
+ * 失败副作用：out 被清空（*out = elf_image{}），内部已归还 inode 引用；
+ * 无其它副作用，不可重试（除非文件/参数被修正）。
+ * 失败诊断细节：对系统调用失败/校验拒绝在源点 pr_err 打印具体原因。 */
+int elf_image_load(vfs_view_t* view, const char* path, elf_image* out);
 
 /* 归还装载文件 inode 引用并清空 img（inode == nullptr 时为空操作）。 */
 void elf_image_release(elf_image* img);

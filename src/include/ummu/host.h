@@ -17,7 +17,7 @@
 #include <lib/Ktemplats.h>
 #include <util/lock.h>
 
-#include <abi/os_error_definitions.h>   /* KURD_t（content_host_ops 返回类型） */
+#include <cerrno>                   /* 标准负 errno 回调契约 */
 #include "memory/memory_base.h"    /* phyaddr_t */
 #include "ummu/chunk.h"
 #include "ummu/content_tree.h"
@@ -79,11 +79,14 @@ enum content_class_t : uint8_t {
  * sync / truncate 等换出/回写能力未落地，不保留空桩（有真实实现时再追加）。
  *
  * chunk_load_or_found 语义（2026-12-13 起）：**get-or-fill + pin**。
- *   · 成功：返回页索引里的 chunk 记录，并已对 chunk->pin_count +1；
- *     *out_kurd 必须写成 success（不许留默认值）。
- *   · 失败：返回 nullptr，*out_kurd 写成错误；**不产生 pin**，调用方无需消费。
- *   · nullptr 是唯一失败信号；不存在「成功但 chunk 为空」。
- *   · out_kurd 不得为 nullptr；off 必须 4K 对齐。
+ *   · 返回 0：成功，*out 填页索引里的 chunk 记录，并已对 chunk->pin_count +1。
+ *   · 返回负 errno：失败，*out 置 nullptr；**不产生 pin**，调用方无需消费。
+ *     -EINVAL      h/out 空、off 未 4K 对齐或越界/参数非法
+ *     -EFAULT      页未 backing（非驻留/不可映射）
+ *     -ENOMEM      页/记录分配失败
+ *     -EOPNOTSUPP  宿主不支持该操作
+ *     -EIO         底层读页失败
+ *   · out 不得为 nullptr；off 必须 4K 对齐；成功时不存在 *out 为空。
  *   · 成功返回的 pin 必须由调用方在 PTE 写好之后经 ummu_chunk_map /
  *     ummu_chunk_put 消费一次（同时补 map_count），失败路径同样要消费。
  *   · pin 的目标是「映射窗口内不许换出/回收」，所以调用方可以**不持
@@ -91,8 +94,7 @@ enum content_class_t : uint8_t {
  *   · 装 PTE / map_count 记账仍归 UMMU / #PF（content_tree_draft.md C11）。
  */
 struct content_host_ops {
-    chunk* (*chunk_load_or_found)(content_host_t* h, uint64_t off,
-                                  KURD_t* out_kurd);
+    int (*chunk_load_or_found)(content_host_t* h, uint64_t off, chunk** out);
 
     /* host.refcount 归零时的释放钩子，必须由具体宿主提供（违约则归零
      * 时无法回收）。调用发生在 host.lock 释放之后（锁外），回调不得反向
@@ -120,22 +122,22 @@ struct content_host_ops {
     /* 可选：只查现成 RESIDENT chunk 并 pin（放在结构体末尾保持旧初始化兼容）。
      * 语义（S1 MAP_SHARED 提前映射）：
      *   · 只接受 `state() == ummu::chunk_state::resident && real_address != 0`；
-     *     洞 / 非驻留 / BORROWED 返回 nullptr 并写错误 KURD（PAGE_NOT_BACKED 类）；
+     *     洞 / 非驻留 / BORROWED 返回 -EFAULT（*out=nullptr）；
+     *   · -EINVAL：h/out 空、off 未对齐/越界；
      *   · 绝不分配新页、不读盘、不触发 page_miss_alloc / readpage / swap-in；
-     *   · 成功返回已 pin 的 chunk，调用方必须消费一次（ummu_chunk_map 或
+     *   · 成功（0）返回已 pin 的 chunk，调用方必须消费一次（ummu_chunk_map 或
      *     ummu_chunk_put(..., 0)）；失败不产生 pin；
      *   · 调用方不得持 host.lock；实现内部只做短锁查找/pin；
-     *   · nullptr = 宿主不支持该可选能力（调用方按 miss/不支持降级）。 */
-    chunk* (*chunk_lookup_resident)(content_host_t* h, uint64_t off,
-                                    KURD_t* out_kurd);
+     *   · 槽为 nullptr = 宿主不支持该可选能力（调用方按 miss/不支持降级）。 */
+    int (*chunk_lookup_resident)(content_host_t* h, uint64_t off, chunk** out);
 
     /* 可选：只读私有文件借用加载（S3a，放在末尾保持旧初始化兼容）。
      * 仅当 VMA/请求为只读时由 ummu_faultin_page 优先调用；槽为空回退到
-     * chunk_load_or_found。语义同 chunk_load_or_found（get-or-fill + pin），
-     * 但满足「整页 file_bytes 且源 inode RESIDENT order=0」时可创建
-     * BORROWED alias（不分配私有帧）。可写 VMA 不调用本槽。 */
-    chunk* (*chunk_load_or_found_ro)(content_host_t* h, uint64_t off,
-                                     KURD_t* out_kurd);
+     * chunk_load_or_found。语义同 chunk_load_or_found（get-or-fill + pin，
+     * 返回 0 / 负 errno 且错误集合同该槽），但满足「整页 file_bytes 且源
+     * inode RESIDENT order=0」时可创建 BORROWED alias（不分配私有帧）。
+     * 可写 VMA 不调用本槽。 */
+    int (*chunk_load_or_found_ro)(content_host_t* h, uint64_t off, chunk** out);
 
     /* 可选：退休一个已从宿主树摘下的 BORROWED alias 记录（S3a）。
      * 实现负责按协议归还源 chunk borrow_count 并 delete c，绝不 FPA free
@@ -152,11 +154,12 @@ struct content_host_ops {
      *     alias → owned RESIDENT，源 borrow_count--；
      *   · 未命中（P=0,W=1 直写）：直接从源 resident paddr / read_kernel 播种
      *     私有帧并插入 owned RESIDENT；不强制先建 alias。
-     * 成功返回已 pin（pin_count>=1）的新/现有 owned chunk，由调用方映射并
-     * 消费一次 pin；失败返回 nullptr + 错误 KURD，不产生 pin、不泄漏帧。
+     * 返回 0 时 *out 为已 pin（pin_count>=1）的新/现有 owned chunk，由调用方
+     * 映射并消费一次 pin；返回负 errno（-EINVAL 参数非法 / -EFAULT 未 backing /
+     * -ENOMEM 分配失败 / -EIO 读源失败 / -EOPNOTSUPP 不支持）时 *out=nullptr，
+     * 不产生 pin、不泄漏帧。
      * 调用方不得持 host.lock；内部可分配/复制/读源（不得持任何 host.lock）。 */
-    chunk* (*chunk_cow_break)(content_host_t* h, uint64_t off,
-                              KURD_t* out_kurd);
+    int (*chunk_cow_break)(content_host_t* h, uint64_t off, chunk** out);
 
     /* 可选：BORROWED alias 的 PTE 映射提交门（S4 源失效竞态修复，放在末尾
      * 保持旧初始化兼容）。ummu_faultin_page 对 BORROWED chunk 走两段式：
@@ -198,12 +201,13 @@ struct content_host_ops {
      *   · 回调只做块 I/O 与页内容写出，不得释放 chunk/物理帧、不得反向重入
      *     调用方的批次驱动；可从回调内短取 host.lock 做状态查询，但不得持锁
      *     跨 I/O；
-     *   · 返回错误 KURD/负 errno 时由调用方在回锁后清 kWriteback、恢复 kDirty
-     *     并 pin_count--；成功则只清 kWriteback/pin_count（不动 I/O 期间新置
-     *     的 kDirty）。
+     *   · 返回 0 成功；返回负 errno（-EINVAL 参数非法 / -EFAULT 未 backing /
+     *     -ENOMEM 分配失败 / -EIO 写回失败）时由调用方在回锁后清 kWriteback、
+     *     恢复 kDirty 并 pin_count--；成功则只清 kWriteback/pin_count（不动
+     *     I/O 期间新置的 kDirty）。
      *   · nullptr = 宿主无回写能力（旧 ops 零行为变化）。
      */
-    KURD_t (*sync)(content_host_t* h, uint64_t off, chunk* c);
+    int (*sync)(content_host_t* h, uint64_t off, chunk* c);
 
     /* 可选：回收 off 处这一块 chunk（0.2.3 kswapd 调用；0.2.2.5 只提供实现
      * 与宿主测试，不启动后台驱逐循环）。
@@ -212,10 +216,13 @@ struct content_host_ops {
      *   · 干净页：锁内从 page_index 摘除，锁外释放帧（FPA exact）并 delete；
      *   · 脏页：先按 sync 协议回写，成功后再丢弃；写回失败不得先丢帧/破坏
      *     数据（R-09 顺序）；
+     *   · 返回 0 成功（含不存在/已丢弃等幂等空操作）；负 errno 拒绝：
+     *     -EINVAL 参数非法 / -EFAULT 未 backing 或不可回收（BORROWED/非驻留等）
+     *     / -EOPNOTSUPP 无回写能力 / -EIO 回写失败；失败必须保持树/帧不变。
      *   · 释放帧沿用 FreePagesAllocator::free(pa, bytes, exact=true)；锁内
      *     禁止调用 FPA / 分配 / AddressSpace / 睡眠。
      *   · nullptr = 宿主不支持驱逐。 */
-    KURD_t (*evict)(content_host_t* h, uint64_t off, chunk* c);
+    int (*evict)(content_host_t* h, uint64_t off, chunk* c);
 };
 
 struct content_host_t {

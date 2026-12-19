@@ -82,15 +82,16 @@
 #include "ummu/interval.h"
 #include "ummu/process_vm_table.h"
 
-#include <abi/os_error_definitions.h>   // KURD_t
-
 /* ════════════════════════════════════════════════════════════════════════
  * ummu.cpp 可链接实体接口（v0.0.0）
  *
  * 页表 PTE 仍由 AddressSpace 写；本层只做 interval / proxy / binding 元数据。
- * 所有 `KURD_t&` 输出参数在失败时返回 error_kurd()==true 的 KURD。
+ * 成熟期返回契约统一为 int：0 成功 / 负 errno 失败（带数据接口成功返回非负值）。
  * ════════════════════════════════════════════════════════════════════════ */
-KURD_t ummu_init(KURD_t& kurd);
+
+/* 幂等初始化 UMMU 元数据层（只置就绪标志，不分配池）。
+ * 返回：0 成功（首次或重复调用均成功）。无失败路径、无副作用。 */
+int ummu_init();
 
 /* H1-e（2026-12-13）：content_tree 存活链**提前分桶**。
  *
@@ -98,8 +99,12 @@ KURD_t ummu_init(KURD_t& kurd);
  * 分片数 / 掩码 / PRNG 状态）；shards 缺省 64，1..4096，按 2 的幂向上取整。
  * 幂等：已建立时直接成功，不重建、不换桶数。消费方（kernel_start）从
  * boot.cfg `ummu.tree.shards` 取旋钮值并给默认 64。
- * 未调用本函数时，首次宿主创建会按缺省 64 分片补建桶数组（boot 兜底）。 */
-KURD_t ummu_tree_registry_init(uint32_t shards, KURD_t& kurd);
+ * 未调用本函数时，首次宿主创建会按缺省 64 分片补建桶数组（boot 兜底）。
+ * 返回：
+ *   0        成功（含幂等重复调用）
+ *   -ENOMEM  桶数组 new[] 失败；不改已发布状态（可重试）
+ * 失败副作用：无。 */
+int ummu_tree_registry_init(uint32_t shards);
 
 /* H1-b：全局 content_tree 存活链注册表的 live 计数（自检 / 将来 kswapd 遍历入口）。 */
 uint32_t ummu_tree_registry_count();
@@ -113,21 +118,13 @@ uint32_t ummu_tree_registry_shards();
 bool ummu_content_tree_publish(content_tree* t);
 void ummu_content_tree_unpublish(content_tree* t);
 
-/* ── D14 测试期 FETCH_PAGE 类错误/成功 KURD 最小公有 helper ──
- * 复用现有 VMM 模块 + UMMU 位置码 34 + FETCH_PAGE event 与既有 reason 数值，
- * 不新增 module/event/reason 拓扑。
- * TODO(0.2 收尾: KURD 统一编排清算)：届时把 readpage/read_kernel 的负 errno
- * 正式映射为 KURD 并在日志里保留原始 errno；当前由 host 回调侧先用这些
- * 测试期通用码（inode_host / read kernel 路径通用）。 */
-enum ummu_fetch_reason_t : uint16_t {
-    UMMU_FETCH_INVALID_PARAM          = 0x101,
-    UMMU_FETCH_PAGE_BAD_OFFSET        = 0x10a,
-    UMMU_FETCH_PAGE_NOT_BACKED        = 0x10b,
-    UMMU_FETCH_PAGE_INODE_UNSUPPORTED = 0x10c,
-    UMMU_FETCH_PAGE_ALLOC_FAILED      = 0x10d,
-};
-KURD_t ummu_fetch_page_success();
-KURD_t ummu_fetch_page_error(uint16_t reason);
+/* 取页类错误已归并到标准 errno（UMMU_FETCH_* 事件码删除）：
+ *   -EINVAL      参数非法 / off 未对齐或越界
+ *   -EFAULT      页未 backing（非驻留 / 洞 / 不可映射 chunk）
+ *   -ENOMEM      分配失败
+ *   -EOPNOTSUPP  宿主不支持该能力
+ *   -EIO         底层读页 / 回写失败
+ * 具体语义见各接口与 ummu/host.h 回调契约。 */
 
 /* ── 测试钩子：anon #PF 预取 order 上限 ──
  * 默认 3（32 KiB：一次 #PF 补 8 页）；0 = 退回逐页分配。
@@ -135,9 +132,22 @@ KURD_t ummu_fetch_page_error(uint16_t reason);
 void    ummu_anon_max_order_set(uint8_t order);
 uint8_t ummu_anon_max_order_get();
 
-ummu_interval_t* ummu_interval_create(uint64_t vbase, uint64_t npages,
-                                      pgaccess prot, KURD_t& kurd);
-KURD_t ummu_interval_destroy(ummu_interval_t* iv, KURD_t& kurd);
+/* 创建一段 VMA interval（堆分配 + 真构造，不插入 vm 表）。
+ * 返回：
+ *   0        成功，*out 为新建 interval（owner_slot=nullptr，由插入方回填）
+ *   -EINVAL  参数非法：out 空、npages==0/溢出、vbase==0 或 vbase+bytes 回绕
+ *   -ENOMEM  分配失败
+ * 失败副作用：无（*out 置 nullptr）。 */
+int ummu_interval_create(uint64_t vbase, uint64_t npages, pgaccess prot,
+                         ummu_interval_t** out);
+
+/* 销毁 interval（要求 bindings 已空，调用方先 ummu_unbind_all）。
+ * 返回：
+ *   0        成功并释放 iv
+ *   -EINVAL  iv 空
+ *   -EBUSY   bindings 非空；拒绝销毁且保持原状（不复释放）
+ * 失败副作用：无（iv 未被释放）。 */
+int ummu_interval_destroy(ummu_interval_t* iv);
 
 /* ── content_host 版创建 / 释放（装载/映射用）──
  *
@@ -145,9 +155,22 @@ KURD_t ummu_interval_destroy(ummu_interval_t* iv, KURD_t& kurd);
  *   · zero ：窗口 [0, bytes)，页按 order 3→0 懒分配零页（BSS / 栈 / mmap）。
  * 走 `new pure_mem_t{}`（全局 operator new = kemalloc），返回 host 内嵌指针；
  * 放弃创建引用用 ummu_host_put。文件背衬窗口改用 VFS 的 inode host 或
- * vfs_private_file_create。 */
-content_host_t* ummu_host_zero_create(uint64_t bytes, KURD_t& kurd);
-KURD_t ummu_host_put(content_host_t* host, KURD_t& kurd);
+ * vfs_private_file_create。
+ * 返回：
+ *   0        成功，*out 为新建宿主（refcount=1 创建引用，惰性不分配页）
+ *   -EINVAL  out 空 / bytes==0 / ummu 未初始化
+ *   -ENOMEM  分配或存活链发布失败；无残留
+ * 失败副作用：无（*out 置 nullptr）。 */
+int ummu_host_zero_create(uint64_t bytes, content_host_t** out);
+
+/* 放弃一个宿主引用（创建引用或临时引用）。refcount 归零时在锁外调用
+ * ops->release 释放宿主。
+ * 返回：
+ *   0        成功（引用已递减；归零者已触发 release）
+ *   -EINVAL  host 空 / ummu 未初始化 / refcount 下溢 / 归零时缺 release 回调
+ * 失败副作用：-EINVAL 下溢/缺回调时不触发 release（不递归释放）；正常路径
+ * 归零后 host 指针失效。 */
+int ummu_host_put(content_host_t* host);
 
 /* ── H1.5-e：fault 的 pin 配对释放 / 映射提交 ──
  *
@@ -187,14 +210,20 @@ struct ummu_unmap_result {
     uint64_t pte_cleared = 0;   /* 实际清除的 4K PTE 总数（大页按页折算） */
 };
 
-KURD_t ummu_interval_unmap_range(AddressSpace* as, ummu_interval_t* iv,
-                                 uint64_t va_from, uint64_t va_to,
-                                 ummu_unmap_result* res = nullptr);
+/* 返回：
+ *   0        成功（含空区间/无绑定空操作）；res->pte_cleared 写入实际清除数
+ *   -EINVAL  参数非法（as/iv 空）
+ *   -EIO     至少一次 AddressSpace disable 失败；已处理部分保持生效，
+ *            res->pte_cleared 仍报告实际清除数（部分完成，不可重试保证） */
+int ummu_interval_unmap_range(AddressSpace* as, ummu_interval_t* iv,
+                              uint64_t va_from, uint64_t va_to,
+                              ummu_unmap_result* res = nullptr);
 
-KURD_t ummu_host_unmap_range(content_host_t* host,
-                             uint64_t host_off_start,
-                             uint64_t host_off_end,
-                             ummu_unmap_result* res = nullptr);
+/* 同 ummu_host_unmap_range_filtered(ALL)。 */
+int ummu_host_unmap_range(content_host_t* host,
+                          uint64_t host_off_start,
+                          uint64_t host_off_end,
+                          ummu_unmap_result* res = nullptr);
 
 /* S3a：按 chunk.state 过滤的宿主范围撤 PTE。
  *   · ALL      = 旧 ummu_host_unmap_range 行为（RESIDENT + BORROWED）；
@@ -209,27 +238,40 @@ enum ummu_unmap_chunk_filter_t {
     UMMU_UNMAP_OWNED    = 2,
 };
 
-KURD_t ummu_host_unmap_range_filtered(content_host_t* host,
-                                      uint64_t host_off_start,
-                                      uint64_t host_off_end,
-                                      ummu_unmap_chunk_filter_t filter,
-                                      ummu_unmap_result* res = nullptr);
+/* 按 chunk.state 过滤撤 host 范围 PTE。
+ * 返回：
+ *   0        成功（含空区间/无任务空操作）；res->pte_cleared 已写入
+ *   -EINVAL  host 空或 filter 非法
+ *   -ENOMEM  任务快照数组分配失败（无 PTE 被改动）
+ *   -EIO     至少一次 AddressSpace disable 失败（部分完成，res 仍有效）
+ * 失败副作用：-ENOMEM 无；-EIO 为部分完成（已清 PTE 不回滚）。 */
+int ummu_host_unmap_range_filtered(content_host_t* host,
+                                   uint64_t host_off_start,
+                                   uint64_t host_off_end,
+                                   ummu_unmap_chunk_filter_t filter,
+                                   ummu_unmap_result* res = nullptr);
 
 /* S4：mprotect 私有映射转可写前，快照 interval 在 [va_lo, va_hi) 内命中的
  * CONTENT_PRIVATE_FILE binding 对应的 host 偏移子区间。调用方持 vm 锁
  * （读/写均可）且只做短快照；每项成功时以 ummu_host_get 取了 host 临时引用
  * （嵌套 host.lock，锁序 vm.lock > host.lock，不调用 AS），调用方放掉 vm 锁
  * 后逐项调 ummu_host_unmap_range_filtered(BORROWED)，随后必须用
- * ummu_host_put 归还引用。溢出/失败时本函数回滚已取引用并返回 0 + 错误 KURD。 */
+ * ummu_host_put 归还引用。溢出/失败时本函数回滚已取引用并返回负 errno。 */
 struct ummu_private_bind_desc {
     content_host_t* host = nullptr;
     uint64_t host_off_lo = 0;
     uint64_t host_off_hi = 0;
 };
 
-uint32_t ummu_interval_snapshot_private_bindings(
+/* 快照 [va_lo, va_hi) 内命中的 CONTENT_PRIVATE_FILE binding 子区间，成功时
+ * 每项已对 host 取临时引用（调用方随后必须 ummu_host_put）。
+ * 返回：成功为返回条数（>= 0，含空区间 0）；
+ *   -EINVAL  参数非法（iv/out 空、cap==0）或 host 引用获取失败
+ *   -ENOSPC  命中条数超过 cap；已取引用全部归还、out 清空
+ * 失败副作用：全部回滚，out 项清空，调用方无需 put，无残留引用。 */
+int ummu_interval_snapshot_private_bindings(
     ummu_interval_t* iv, uint64_t va_lo, uint64_t va_hi,
-    ummu_private_bind_desc* out, uint32_t cap, KURD_t* out_kurd);
+    ummu_private_bind_desc* out, uint32_t cap);
 
 /* ── #PF 的主提交入口：把已 pin 的 chunk 映射进 AddressSpace ──
  *
@@ -245,8 +287,12 @@ uint32_t ummu_interval_snapshot_private_bindings(
  *   · req / req->as / req->host / req->c 非空，npages > 0，vbase 与 phys_base
  *     4K 对齐；参数非法返回错误且**不消费 pin**（调用方仍需自行 put）。
  *   · 进入映射阶段后，**无论成败都恰好消费一次 pin**；调用方之后不得再 put。
- *   · 返回的 KURD 与"实际映射结果"同义：partial 失败也返回错误，但 res 里
- *     的 pages_new 已反映真写的页数。 */
+ * 返回：
+ *   0        成功；res->pages_new 为实际新覆盖页数
+ *   -EINVAL  参数非法；**不消费 pin**（调用方仍需自行 put）
+ *   -EIO     进入映射阶段后 AddressSpace enable 失败；pin 已消费，res 的
+ *            pages_new 仍反映已写入的部分页数（部分完成）
+ * 失败副作用：-EINVAL 无；-EIO 可能已写入部分 PTE 并消费 pin。 */
 struct ummu_chunk_map_req {
     AddressSpace*   as        = nullptr;
     content_host_t* host      = nullptr;   /* pin 的宿主，用于记账/解锁 */
@@ -265,8 +311,8 @@ struct ummu_chunk_map_result {
     uint64_t pages_new = 0;   /* 实际新覆盖的 4K 页数（值变化口径） */
 };
 
-KURD_t ummu_chunk_map(const ummu_chunk_map_req* req,
-                      ummu_chunk_map_result* res = nullptr);
+int ummu_chunk_map(const ummu_chunk_map_req* req,
+                   ummu_chunk_map_result* res = nullptr);
 
 /* ── S1：批量扫描宿主现成 RESIDENT chunk（MAP_SHARED 提前映射用）──
  *
@@ -277,22 +323,24 @@ KURD_t ummu_chunk_map(const ummu_chunk_map_req* req,
  *   · off_lo / off_hi：宿主窗口内半开区间（4K 对齐，off_lo <= off_hi）；
  *   · cursor：输入为本次扫描起点（首次传 off_lo），输出为下一批起点；
  *     扫描完时置为 off_hi；
- *   · out/cap：本批最多返回 cap 条；out[i].c 已 pin；
- *   · out_kurd：参数错误写错误；成功写 success（包括 0 条）。
+ *   · out/cap：本批最多返回 cap 条；out[i].c 已 pin。
  *
  * 只返回 `RESIDENT && real_address != 0` 的 chunk；BORROWED / SWAPPED /
- * FAULTING 等非 RESIDENT 条目不返回，但推进 cursor。返回本次实际返回条数。 */
+ * FAULTING 等非 RESIDENT 条目不返回，但推进 cursor。
+ * 返回：成功为本次实际返回条数（>= 0，可能 0）；
+ *   -EINVAL  参数非法（h/cursor/out 空、cap==0、区间未对齐或 off_lo>off_hi）；
+ *            失败时 *cursor 不被修改、不产生 pin。
+ * 失败副作用：无。 */
 struct ummu_resident_snap {
     uint64_t off = 0;      /* host 窗口偏移（chunk 基址，4K 对齐） */
     uint64_t bytes = 0;    /* chunk 覆盖字节数（2^order * 4K） */
     chunk*   c = nullptr;  /* 已 pin 的 chunk，由调用方消费 */
 };
 
-uint32_t ummu_host_scan_resident(content_host_t* h,
-                                 uint64_t off_lo, uint64_t off_hi,
-                                 uint64_t* cursor,
-                                 ummu_resident_snap* out, uint32_t cap,
-                                 KURD_t* out_kurd);
+int ummu_host_scan_resident(content_host_t* h,
+                            uint64_t off_lo, uint64_t off_hi,
+                            uint64_t* cursor,
+                            ummu_resident_snap* out, uint32_t cap);
 
 /* ── 0.2.2.5 D0-1 路径 B：PTE dirty bit 扫描补抓宿主页脏 ──
  *
@@ -310,33 +358,55 @@ uint32_t ummu_host_scan_resident(content_host_t* h,
  * 两段式锁序：禁止持 host.lock 调 AddressSpace / 发 IPI / 睡眠；
  * scan_clear_pte_dirty 要求调用方线程态 IF=1 且不持任何 IF=0 自旋锁。
  * 区间边界按页向下/向上取整；off_lo >= off_hi 为成功空操作。
- * 失败返回首个错误 KURD（已返回的脏 vpn 仍会先标脏）。 */
-KURD_t ummu_mark_dirty_from_ptes(content_host_t* host,
-                                 uint64_t off_lo, uint64_t off_hi);
+ * 返回：
+ *   0        成功（含 off_lo >= off_hi 或无需处理）
+ *   -EINVAL  host 空
+ *   -ENOMEM  快照数组分配失败（未标脏任何页）
+ *   -EIO     至少一个 binding 的 AddressSpace scan_clear_pte_dirty 失败；
+ *            已扫出的脏 vpn 仍已标脏（部分完成）
+ * 失败副作用：-EINVAL/-ENOMEM 无；-EIO 为部分完成（不回滚已置脏位）。 */
+int ummu_mark_dirty_from_ptes(content_host_t* host,
+                              uint64_t off_lo, uint64_t off_hi);
 
 /* bind 支持子窗口：binding 覆盖 [vbase, vbase+bytes) ⊂ interval，
  * 对应 host 窗口 [host_off, host_off+bytes) 由 host->ops->range_ok 校验，
  * 失败后再尝试可选的 range_page_ok（D1/R-01：inode host 的页粒度窗口
  * 校验，不按 i_size 截断；缺省回退 host->window_size）。
- * 调用方持 process_vm_table 写锁。成功时对 host->refcount 增一个「绑定引用」。 */
-KURD_t ummu_bind(ummu_interval_t* iv, content_host_t* host,
-                 uint64_t vbase, uint64_t bytes, uint64_t host_off,
-                 KURD_t& kurd);
+ * 调用方持 process_vm_table 写锁。成功时对 host->refcount 增一个「绑定引用」。
+ * 返回：
+ *   0        绑定成功（host.refcount +1，节点挂入两条链）
+ *   -EINVAL  参数非法/未初始化/vbase 或 host_off 未页对齐/超出 interval 或
+ *            host 窗口（含 range_page_ok 拒绝）/vbase 重复/宿主引用获取失败
+ *   -ENOMEM  binding 节点分配失败
+ * 失败副作用：全部回滚，无残留节点/引用；不修改 interval/host。 */
+int ummu_bind(ummu_interval_t* iv, content_host_t* host,
+              uint64_t vbase, uint64_t bytes, uint64_t host_off);
 
 /* 摘除单个 binding：interval 链 → proxy rmap → delete node → ref--；
- * ref 归零则释放 proxy。调用方持 process_vm_table 写锁。 */
-KURD_t ummu_unbind_node(binding_t* node, KURD_t& kurd);
+ * ref 归零则释放 proxy。调用方持 process_vm_table 写锁。
+ * 返回：
+ *   0        成功（节点已摘除并释放）
+ *   -EINVAL  node 空 / refcount 下溢 / 归零时缺 release 回调
+ * 失败副作用：-EINVAL 下溢/缺回调时节点已摘除并 delete，不再持有引用。 */
+int ummu_unbind_node(binding_t* node);
 
 /* 摘除 interval 的全部 binding（逐个走 ummu_unbind_node），不再在 interval 内
- * 收集 proxy 去 destroy——释放只由 refcount 归零触发。 */
-KURD_t ummu_unbind_all(ummu_interval_t* iv, KURD_t& kurd);
+ * 收集 proxy 去 destroy——释放只由 refcount 归零触发。
+ * 返回：0 成功（bindings 清空）；-EINVAL iv 空或某个 unbind_node 报错
+ * （该报错会被回传，剩余绑定可能未继续摘除）。 */
+int ummu_unbind_all(ummu_interval_t* iv);
 
 /* interval 切分：在页对齐的 X（iv->vbase < X < iv->vend）处一分为二。
  * 右半继承 prot / fault / owner_slot 并插入 owner_slot；vbase >= X 的 binding
  * 移到右半，跨 X 的 binding 切成两个节点（共享 proxy，绑定引用各 +1）。
- * 返回右半指针；失败返回 nullptr 并保持原状。调用方持 vm 写锁。 */
-ummu_interval_t* ummu_interval_split(ummu_interval_t* iv, uint64_t X,
-                                     KURD_t& kurd);
+ * 返回：
+ *   0        成功，*out_right 为右半 interval
+ *   -EINVAL  参数非法 / X 非页对齐或不在 (vbase, vend) / owner_slot 插入失败
+ *   -ENOMEM  interval 或 binding 分配失败
+ * 失败副作用：已做的搬移/切分逆序回滚，interval 树与两条链保持原状；
+ * 失败时 *out_right 置 nullptr。调用方持 vm 写锁。 */
+int ummu_interval_split(ummu_interval_t* iv, uint64_t X,
+                        ummu_interval_t** out_right);
 
 /* 空洞清扫：按 host.rmap 的窗口并集求 [0, window_size) 的补集，把落在
  * 补集里（孤儿）的 chunk 从 pages 擦除并回收：
@@ -347,8 +417,10 @@ ummu_interval_t* ummu_interval_split(ummu_interval_t* iv, uint64_t X,
 void ummu_proxy_sweep_holes(content_host_t* host);
 
 /* 拆一段 interval：ummu_unbind_all（各绑定 ref--，归零者释放）+ destroy interval。
- * 调用方必须先撤掉该 interval 的 PTE；本函数不碰页表。 */
-KURD_t ummu_interval_teardown(ummu_interval_t* iv, KURD_t& kurd);
+ * 调用方必须先撤掉该 interval 的 PTE；本函数不碰页表。
+ * 返回：0 成功（iv 已释放）；-EINVAL iv 空 / unbind 出错（iv 可能保留）；
+ * -EBUSY destroy 时 bindings 非空（异常路径）。失败副作用：见错误语义。 */
+int ummu_interval_teardown(ummu_interval_t* iv);
 
 /* 拆一段 interval，并对「因仍被别的 interval 绑定而存活」的共享 proxy 立刻
  * 做空洞清扫（ummu_proxy_sweep_holes），把本次 unbind 产生的孤儿页释放。
@@ -360,8 +432,11 @@ KURD_t ummu_interval_teardown(ummu_interval_t* iv, KURD_t& kurd);
  *
  * 存活判定在 unbind 之前做快照：统计本 interval 内每个 proxy 的绑定节点数，
  * 若 proxy->refcount > 该数，则解绑后它仍有外部引用、不会在 unbind 内被释放，
- * 可安全 sweep。调用方必须先撤掉该 interval 的 PTE，并持 vm 写锁。 */
-KURD_t ummu_interval_teardown_sweep(ummu_interval_t* iv, KURD_t& kurd);
+ * 可安全 sweep。调用方必须先撤掉该 interval 的 PTE，并持 vm 写锁。
+ * 返回：0 成功（iv 已释放）；-EINVAL iv 空 / unbind 出错；-EBUSY destroy
+ * 时 bindings 非空。失败副作用：同 ummu_interval_teardown（unbind 失败时
+ * 不 sweep、不 destroy，调用方保留 iv）。 */
+int ummu_interval_teardown_sweep(ummu_interval_t* iv);
 
 /* ════════════════════════════════════════════════════════════════════════
  * 设计约束 / 待拍板（与 git log 同步，不在此复述完整推理）

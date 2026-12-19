@@ -27,6 +27,7 @@
 
 #include <new>   /* ::operator new / ::operator delete（chunk 记录） */
 #include <stdint.h>
+#include <cerrno>
 
 #include "vfs/inode.h"
 #include "ummu/chunk.h"                 /* chunk / ummu::chunk_state */
@@ -90,23 +91,23 @@ bool inode_host_range_page_ok(content_host_t* h, uint64_t off, uint64_t len)
  * page_miss_alloc 优先、readpage_paddr 优先、kUptodate 置位），bdev host
  * 以 CONTENT_BLOCK 复用同一 helper。 */
 chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
-                                         uint64_t off, KURD_t* out_kurd,
+                                         uint64_t off, int* out_rc,
                                          bool* out_hit)
 {
     if (out_hit != nullptr) *out_hit = false;
-    if (out_kurd == nullptr) return nullptr;
+    if (out_rc == nullptr) return nullptr;
     if (h == nullptr || ino == nullptr) {
-        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_INVALID_PARAM);
+        *out_rc = -EINVAL;
         return nullptr;
     }
     if ((off & kPageMask) != 0) {
-        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_BAD_OFFSET);
+        *out_rc = -EINVAL;
         return nullptr;
     }
 
     /* 1) i_size 快照（忽略 window_size）。off 必须落在 [0, i_size) 内。 */
     if (off >= inode_size_snapshot(ino)) {
-        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_BAD_OFFSET);
+        *out_rc = -EINVAL;
         return nullptr;
     }
 
@@ -128,11 +129,11 @@ chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
     }
     if (hit_chunk != nullptr) {
         if (out_hit != nullptr) *out_hit = true;
-        *out_kurd = ummu_fetch_page_success();
+        *out_rc = 0;
         return hit_chunk;
     }
     if (saw_nonresident) {
-        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_NOT_BACKED);
+        *out_rc = -EFAULT;
         return nullptr;
     }
 
@@ -143,21 +144,18 @@ chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
         int err = 0;
         chunk* c = ino->i_op->page_miss_alloc(ino, off, &err);
         if (c != nullptr) {
-            *out_kurd = ummu_fetch_page_success();
+            *out_rc = 0;
             return c;
         }
-        uint16_t reason = UMMU_FETCH_PAGE_NOT_BACKED;
+        int rc = -EFAULT;
         if (err == -static_cast<int>(ENOSPC_V) ||
             err == -static_cast<int>(ENOMEM_V)) {
-            reason = UMMU_FETCH_PAGE_ALLOC_FAILED;
+            rc = -ENOMEM;
         } else if (err == -static_cast<int>(ERANGE_V) ||
                    err == -static_cast<int>(EINVAL_V)) {
-            reason = UMMU_FETCH_PAGE_BAD_OFFSET;
+            rc = -EINVAL;
         }
-        /* 原始负 errno = err。TODO(0.2 收尾: KURD 统一编排清算)：届时映射成
-         * 正式 KURD 并把原始 errno 记入日志；当前测试期复用现有 FETCH_PAGE
-         * 通用 reason，不自造新拓扑。 */
-        *out_kurd = ummu_fetch_page_error(reason);
+        *out_rc = rc;
         return nullptr;
     }
 
@@ -170,16 +168,16 @@ chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
     const bool has_readpage =
         (ino->i_op != nullptr && ino->i_op->readpage != nullptr);
     if (!has_readpage_paddr && !has_readpage) {
-        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_INODE_UNSUPPORTED);
+        *out_rc = -EOPNOTSUPP;
         return nullptr;
     }
 
-    KURD_t alloc_kurd{};
+    decltype(Alloc_result::result) alloc_kurd{};
     const phyaddr_t pa = FreePagesAllocator::alloc(
         kPageSize, BUDDY_ALLOC_EXACT, page_state_t::user_file, alloc_kurd);
     if (pa == 0 || pa == FreePagesAllocator::INVALID_ALLOC_BASE ||
         alloc_kurd.result != result_code::SUCCESS) {
-        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_ALLOC_FAILED);
+        *out_rc = -ENOMEM;
         return nullptr;
     }
     void* kva = reinterpret_cast<void*>(static_cast<uintptr_t>(PHYACC_VA(pa)));
@@ -190,10 +188,9 @@ chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
                        ? ino->i_op->readpage_paddr(ino, off, pa, kva)
                        : ino->i_op->readpage(ino, off, kva);
     if (rc < 0) {
-        /* 原始负 errno = rc。TODO(0.2 收尾: KURD 统一编排清算)：届时映射成
-         * 正式 KURD 并把 rc 记入日志；当前测试期统一 FETCH_PAGE/PAGE_NOT_BACKED。 */
+        /* 后端 readpage 失败的原始负 errno 归并 -EIO（见 ops 回调契约）。 */
         free_frame(pa);
-        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_NOT_BACKED);
+        *out_rc = -EIO;
         return nullptr;
     }
 
@@ -201,7 +198,7 @@ chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
     chunk* nc = new chunk{};
     if (nc == nullptr) {
         free_frame(pa);
-        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_ALLOC_FAILED);
+        *out_rc = -ENOMEM;
         return nullptr;
     }
     nc->real_address  = static_cast<uint64_t>(pa);
@@ -243,7 +240,7 @@ chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
     }
 
     if (what == ins_t::inserted) {
-        *out_kurd = ummu_fetch_page_success();
+        *out_rc = 0;
         return winner;
     }
     /* 未入树：记录与帧成对回收（present 时返回已 pin 的胜者）。 */
@@ -251,33 +248,35 @@ chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
     free_frame(pa);
     if (what == ins_t::present) {
         if (out_hit != nullptr) *out_hit = true;
-        *out_kurd = ummu_fetch_page_success();
+        *out_rc = 0;
         return winner;
     }
     if (what == ins_t::bad_size) {
-        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_BAD_OFFSET);
+        *out_rc = -EINVAL;
     } else if (what == ins_t::nonresident) {
-        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_NOT_BACKED);
+        *out_rc = -EFAULT;
     } else {
-        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_ALLOC_FAILED);
+        *out_rc = -ENOMEM;
     }
     return nullptr;
 }
 
 /* ── Inode 页缓存 chunk_load_or_found（§5.4 / §5.6.1）──
  *
- * 成功返回已 pin 的 RESIDENT chunk，*out_kurd = FETCH_PAGE success；
+ * 成功返回已 pin 的 RESIDENT chunk，*out_rc = FETCH_PAGE success；
  * 失败返回 nullptr 并写错误 KURD，不产生 pin。 */
-chunk* inode_host_chunk_load_or_found(content_host_t* h, uint64_t off,
-                                      KURD_t* out_kurd)
+int inode_host_chunk_load_or_found(content_host_t* h, uint64_t off,
+                                   chunk** out)
 {
-    if (out_kurd == nullptr) return nullptr;
-    if (h == nullptr || h->klass != CONTENT_INODE) {
-        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_INVALID_PARAM);
-        return nullptr;
-    }
+    if (out == nullptr) return -EINVAL;
+    *out = nullptr;
+    if (h == nullptr || h->klass != CONTENT_INODE) return -EINVAL;
     inode_t* ino = host_as_inode(h);
-    return vfs_inode_host_page_load_or_found(h, ino, off, out_kurd, nullptr);
+    int rc = 0;
+    chunk* c = vfs_inode_host_page_load_or_found(h, ino, off, &rc, nullptr);
+    if (c == nullptr) return rc;
+    *out = c;
+    return 0;
 }
 
 /* ── S1：只查现成 RESIDENT chunk 并 pin（MAP_SHARED 提前映射）──
@@ -285,35 +284,26 @@ chunk* inode_host_chunk_load_or_found(content_host_t* h, uint64_t off,
  * i_size 与 host.lock 按既有锁序 `i_lock > host.lock` 复核；仅
  * `RESIDENT && real_address != 0` 返回并 pin，洞 / 非驻留 / BORROWED 返回
  * nullptr + PAGE_NOT_BACKED；越 i_size 返回 BAD_OFFSET。失败不产生 pin。 */
-chunk* inode_host_chunk_lookup_resident(content_host_t* h, uint64_t off,
-                                       KURD_t* out_kurd)
+int inode_host_chunk_lookup_resident(content_host_t* h, uint64_t off,
+                                    chunk** out)
 {
-    if (out_kurd == nullptr) return nullptr;
-    if (h == nullptr || h->klass != CONTENT_INODE) {
-        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_INVALID_PARAM);
-        return nullptr;
-    }
-    if ((off & kPageMask) != 0) {
-        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_BAD_OFFSET);
-        return nullptr;
-    }
+    if (out == nullptr) return -EINVAL;
+    *out = nullptr;
+    if (h == nullptr || h->klass != CONTENT_INODE) return -EINVAL;
+    if ((off & kPageMask) != 0) return -EINVAL;
 
     inode_t* ino = host_as_inode(h);
     spinlock_interrupt_about_guard ig(ino->i_lock);
-    if (off >= ino->i_size) {
-        *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_BAD_OFFSET);
-        return nullptr;
-    }
+    if (off >= ino->i_size) return -EINVAL;
     spinlock_interrupt_about_guard g(h->lock);
     chunk* hit = ino->tree.pages.find(off);
     if (hit != nullptr && hit->state() == ummu::chunk_state::resident &&
         hit->real_address != 0) {
         ++hit->pin_count;
-        *out_kurd = ummu_fetch_page_success();
-        return hit;
+        *out = hit;
+        return 0;
     }
-    *out_kurd = ummu_fetch_page_error(UMMU_FETCH_PAGE_NOT_BACKED);
-    return nullptr;
+    return -EFAULT;
 }
 
 /* ── S1：MAP_SHARED 提前映射（扫描 inode 现成 RESIDENT chunk → 装 PTE）──
@@ -323,7 +313,7 @@ chunk* inode_host_chunk_lookup_resident(content_host_t* h, uint64_t off,
  * （AS 叶锁）；不持任何 host.lock / i_lock 调 AddressSpace。映射前在
  * i_lock 下复核当前 i_size（页偏移 < i_size 才映射），避免 truncate 缩边后
  * 把越界页提前装进 PTE；所有跳过/未映射的 pin 都经 ummu_chunk_put(...,0) 归还。 */
-KURD_t vfs_inode_premap_resident(AddressSpace* as, ummu_interval_t* iv,
+int vfs_inode_premap_resident(AddressSpace* as, ummu_interval_t* iv,
                                  content_host_t* host, uint64_t host_off,
                                  uint64_t bytes, uint64_t vend, pgaccess prot)
 {
@@ -334,7 +324,7 @@ KURD_t vfs_inode_premap_resident(AddressSpace* as, ummu_interval_t* iv,
         bytes == 0 ||
         (host_off & kPageMask) != 0 || (bytes & kPageMask) != 0 ||
         (vend & kPageMask) != 0) {
-        return ummu_fetch_page_error(UMMU_FETCH_INVALID_PARAM);
+        return -EINVAL;
     }
 
     /* 只处理本次 bind 建立的 binding（vbase/bytes/host_off 精确匹配）。 */
@@ -347,14 +337,14 @@ KURD_t vfs_inode_premap_resident(AddressSpace* as, ummu_interval_t* iv,
         }
     }
     if (binding == nullptr) {
-        return ummu_fetch_page_error(UMMU_FETCH_INVALID_PARAM);
+        return -EINVAL;
     }
 
     const uint64_t b_va_lo = binding->vbase;
     uint64_t b_va_hi = binding->vbase + binding->bytes;
     if (vend < b_va_hi) b_va_hi = vend;
     if (b_va_hi <= b_va_lo) {
-        return ummu_fetch_page_success();
+        return 0;
     }
     uint64_t eff_bytes = b_va_hi - b_va_lo;
     if (eff_bytes > bytes) eff_bytes = bytes;
@@ -374,7 +364,7 @@ KURD_t vfs_inode_premap_resident(AddressSpace* as, ummu_interval_t* iv,
     const uint64_t host_map_hi = host_off + eff_bytes;
     uint64_t scan_hi = host_map_hi < size_pages_end ? host_map_hi : size_pages_end;
     if (scan_hi <= host_map_lo) {
-        return ummu_fetch_page_success();
+        return 0;
     }
 
     constexpr uint32_t kBatch = 32;
@@ -382,15 +372,12 @@ KURD_t vfs_inode_premap_resident(AddressSpace* as, ummu_interval_t* iv,
     uint64_t cursor = host_map_lo;
 
     for (;;) {
-        KURD_t sk{};
-        const uint32_t n = ummu_host_scan_resident(
-            host, host_map_lo, scan_hi, &cursor, snaps, kBatch, &sk);
-        if (error_kurd(sk)) {
-            return sk;
-        }
+        const int n = ummu_host_scan_resident(
+            host, host_map_lo, scan_hi, &cursor, snaps, kBatch);
+        if (n < 0) return n;
         if (n == 0) break;
 
-        for (uint32_t i = 0; i < n; ++i) {
+        for (uint32_t i = 0; i < static_cast<uint32_t>(n); ++i) {
             chunk* c = snaps[i].c;   /* 已 pin，本路径必须消费一次 */
             if (c->state() != ummu::chunk_state::resident || c->real_address == 0 ||
                 c->order() > 18) {
@@ -448,7 +435,7 @@ KURD_t vfs_inode_premap_resident(AddressSpace* as, ummu_interval_t* iv,
         if (cursor >= scan_hi) break;
     }
 
-    return ummu_fetch_page_success();
+    return 0;
 }
 
 /* ── release：双引用销毁协调（D8）。不能在 host.lock 内调用（ummu 已在锁外）──

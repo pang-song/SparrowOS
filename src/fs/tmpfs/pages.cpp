@@ -464,8 +464,8 @@ uint64_t page_ceil(uint64_t off)
 int unmap_host_pages(inode_t* ino, uint64_t start_off, uint64_t end_off)
 {
     ummu_unmap_result ur{};
-    KURD_t k = ummu_host_unmap_range(&ino->host, start_off, end_off, &ur);
-    if (error_kurd(k)) return -static_cast<int>(EIO_V);
+    const int k = ummu_host_unmap_range(&ino->host, start_off, end_off, &ur);
+    if (k < 0) return -static_cast<int>(EIO_V);
     return 0;
 }
 
@@ -474,8 +474,8 @@ int unmap_host_pages(inode_t* ino, uint64_t start_off, uint64_t end_off)
 int invalidate_borrowed_pages(inode_t* ino, uint64_t start_off,
                               uint64_t end_off)
 {
-    KURD_t k = vfs_private_invalidate_borrowed_range(ino, start_off, end_off);
-    if (error_kurd(k)) return -static_cast<int>(EIO_V);
+    const int k = vfs_private_invalidate_borrowed_range(ino, start_off, end_off);
+    if (k < 0) return -static_cast<int>(EIO_V);
     return 0;
 }
 

@@ -13,6 +13,7 @@
 #include "user/elf_image.h"
 
 #include <stdint.h>
+#include <cerrno>
 #include <elf.h>
 
 #include "ummu/ummu.h"                     // USER_VA_ARENA_BOTTOM / _TOP
@@ -25,15 +26,14 @@
 #include "util/lock.h"                     // spinlock_interrupt_about_guard（i_lock）
 
 #include "log/printk.h"
-#include "user/uproc.h"
 
 namespace {
 
 /* 用 why 记录原因并返回 -ENOEXEC；已有更具体的 why 时不覆盖。 */
-KURD_t reject(const char** why, const char* w)
+int reject(const char** why, const char* w)
 {
     if (why && *why == nullptr) *why = w;
-    return uproc::fail(uproc::ENOEXEC, uproc::ev::ELF);
+    return -ENOEXEC;
 }
 
 /* 从 inode 读 [off, off+len) 完整到 kbuf（按短读循环补齐，EOF/负 errno 一律
@@ -198,7 +198,7 @@ bool layout_ok(const load_seg* segs, uint32_t nload, uint64_t entry, const char*
     return false;
 }
 
-KURD_t validate_inode(inode_t* ino, uint64_t size,
+int validate_inode(inode_t* ino, uint64_t size,
                       load_seg* segs, uint32_t& nload,
                       uint64_t& entry, uint64_t& e_phoff,
                       uint32_t& e_phentsize, uint32_t& e_phnum,
@@ -242,23 +242,23 @@ KURD_t validate_inode(inode_t* ino, uint64_t size,
         }
     }
 
-    return uproc::ok(uproc::ev::ELF);
+    return 0;
 }
 
 }  // namespace
 
-KURD_t elf_image_load(vfs_view_t* view, const char* path, elf_image* out)
+int elf_image_load(vfs_view_t* view, const char* path, elf_image* out)
 {
-    if (out == nullptr) return uproc::fail(uproc::EINVAL, uproc::ev::IMAGE);
+    if (out == nullptr) return -EINVAL;
     *out = elf_image{};
 
     if (path == nullptr || path[0] != '/') {
         pr_err("[uproc] path must be absolute (/...)\n");
-        return uproc::fail(uproc::EINVAL, uproc::ev::LOOKUP);
+        return -EINVAL;
     }
     if (view == nullptr) {
         pr_err("[uproc] %s: no VFS view\n", path);
-        return uproc::fail(uproc::ENOENT, uproc::ev::LOOKUP);
+        return -ENOENT;
     }
 
     /* ── 1. view 内打开目标文件（O_RDONLY，不创建）── */
@@ -266,23 +266,16 @@ KURD_t elf_image_load(vfs_view_t* view, const char* path, elf_image* out)
     const int oret = vfs_open(view, nullptr, path, O_RDONLY, 0, &f);
     if (oret != 0 || f == nullptr || f->f_inode == nullptr) {
         pr_err("[uproc] open %s failed rc=%d\n", path, oret);
-        uint16_t reason = uproc::ENOENT;
-        uint8_t  ev     = uproc::ev::LOOKUP;
-        if (-oret == static_cast<int>(ENOMEM_V)) {
-            reason = uproc::ENOMEM;
-            ev     = uproc::ev::IMAGE;
-        } else if (-oret == static_cast<int>(EINVAL_V)) {
-            reason = uproc::EINVAL;
-            ev     = uproc::ev::LOOKUP;
-        }
-        return uproc::fail(reason, ev);
+        if (-oret == static_cast<int>(ENOMEM)) return -ENOMEM;
+        if (-oret == static_cast<int>(EINVAL)) return -EINVAL;
+        return -ENOENT;
     }
 
     inode_t* ino = f->f_inode;
     if (!SPARROW_S_ISREG(ino->i_mode)) {
         pr_err("[uproc] %s: not a regular file\n", path);
         vfs_file_put(f);
-        return uproc::fail(uproc::ENOEXEC, uproc::ev::IMAGE);
+        return -ENOEXEC;
     }
 
     /* 文件大小取 inode i_size 快照（i_lock）；不白读整个文件。 */
@@ -294,13 +287,13 @@ KURD_t elf_image_load(vfs_view_t* view, const char* path, elf_image* out)
     if (file_size == 0) {
         pr_err("[uproc] %s: empty image\n", path);
         vfs_file_put(f);
-        return uproc::fail(uproc::ENOEXEC, uproc::ev::IMAGE);
+        return -ENOEXEC;
     }
     if (file_size > ELF_MAX_IMAGE_BYTES) {
         pr_err("[uproc] %s too large (%llu bytes)\n", path,
                static_cast<unsigned long long>(file_size));
         vfs_file_put(f);
-        return uproc::fail(uproc::ENOMEM, uproc::ev::IMAGE);
+        return -ENOMEM;
     }
     pr_info("[uproc] path=%s bytes=%llu (vfs)\n", path,
             static_cast<unsigned long long>(file_size));
@@ -314,10 +307,10 @@ KURD_t elf_image_load(vfs_view_t* view, const char* path, elf_image* out)
 
     /* ── 2. 严格 ELF 校验（元数据经 read_kernel 读取）── */
     const char* why = nullptr;
-    KURD_t vk = validate_inode(ino, file_size, out->segs, out->nload,
-                               out->entry, out->e_phoff, out->e_phentsize,
-                               out->e_phnum, out->phdr_addr, &why);
-    if (error_kurd(vk)) {
+    const int vk = validate_inode(ino, file_size, out->segs, out->nload,
+                                  out->entry, out->e_phoff, out->e_phentsize,
+                                  out->e_phnum, out->phdr_addr, &why);
+    if (vk < 0) {
         pr_err("[uproc] strict ELF reject: %s (-ENOEXEC)\n",
                why != nullptr ? why : "(unknown)");
         elf_image_release(out);
@@ -326,7 +319,7 @@ KURD_t elf_image_load(vfs_view_t* view, const char* path, elf_image* out)
     pr_info("[uproc] ELF ok: loads=%u entry=0x%llx\n",
             static_cast<unsigned>(out->nload),
             static_cast<unsigned long long>(out->entry));
-    return uproc::ok(uproc::ev::ELF);
+    return 0;
 }
 
 void elf_image_release(elf_image* img)

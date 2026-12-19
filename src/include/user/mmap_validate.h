@@ -27,6 +27,7 @@
  * ──────────────────────────────────────────────────────────────────────── */
 
 #include <stdint.h>
+#include <cerrno>
 
 #include "abi/usercall_abi.h"
 #include "ummu/process_vm_table.h"   /* USER_VA_ARENA_TOP（用户低半区上界） */
@@ -59,48 +60,48 @@ struct plan {
 /* 纯参数校验：成功返回 0 并填 plan；失败返回负 errno（不写日志）。 */
 inline int64_t validate_args(const args& a, plan* out)
 {
-    if (out == nullptr) return -EINVAL_V;
+    if (out == nullptr) return -EINVAL;
     *out = plan{};
 
-    if (a.length == 0) return -EINVAL_V;
-    if (a.length > UINT64_MAX - kPageMask) return -ENOMEM_V;
+    if (a.length == 0) return -EINVAL;
+    if (a.length > UINT64_MAX - kPageMask) return -ENOMEM;
     const uint64_t npages = (a.length + kPageMask) >> 12;
-    if (npages == 0 || npages > (UINT64_MAX >> 12)) return -ENOMEM_V;
+    if (npages == 0 || npages > (UINT64_MAX >> 12)) return -ENOMEM;
     const uint64_t bytes = npages << 12;
 
     if (a.prot & ~(USER_PROT_READ | USER_PROT_WRITE | USER_PROT_EXEC))
-        return -EINVAL_V;
+        return -EINVAL;
 
     const uint64_t known_flags = USER_MAP_SHARED | USER_MAP_PRIVATE |
                                  USER_MAP_FIXED | USER_MAP_ANONYMOUS |
                                  USER_MAP_NORESERVE;
-    if (a.flags & ~known_flags) return -EINVAL_V;
+    if (a.flags & ~known_flags) return -EINVAL;
 
     const bool want_private = (a.flags & USER_MAP_PRIVATE) != 0;
     const bool want_shared  = (a.flags & USER_MAP_SHARED) != 0;
-    if (want_private == want_shared) return -EINVAL_V;
+    if (want_private == want_shared) return -EINVAL;
 
-    if ((a.offset & kPageMask) != 0) return -EINVAL_V;
+    if ((a.offset & kPageMask) != 0) return -EINVAL;
 
     const bool is_anon = (a.flags & USER_MAP_ANONYMOUS) != 0;
     if (is_anon) {
         if (static_cast<int64_t>(a.fd) != -1 || a.offset != 0)
-            return -EINVAL_V;
+            return -EINVAL;
     } else {
         /* 文件映射：fd 必须是 int 可表示的非负号（-1/负数/越界 → EBADF）。 */
         if (static_cast<int64_t>(a.fd) < 0 || a.fd >= kFdLimit)
-            return -EBADF_V;
+            return -EBADF;
     }
 
-    if (a.flags & USER_MAP_FIXED) return -EOPNOTSUPP_V;
+    if (a.flags & USER_MAP_FIXED) return -EOPNOTSUPP;
     /* anon shared 仍不支持；文件 MAP_SHARED 已开放（绑 inode 页缓存）。 */
-    if (want_shared && is_anon) return -EOPNOTSUPP_V;
+    if (want_shared && is_anon) return -EOPNOTSUPP;
 
     if (a.addr != 0) {
-        if ((a.addr & kPageMask) != 0) return -EINVAL_V;
+        if ((a.addr & kPageMask) != 0) return -EINVAL;
         if (a.addr >= USER_VA_ARENA_TOP ||
             bytes > USER_VA_ARENA_TOP - a.addr)
-            return -ENOMEM_V;
+            return -ENOMEM;
     }
 
     out->npages      = npages;
@@ -119,18 +120,18 @@ inline int64_t check_file(uint32_t i_mode, uint32_t f_flags,
                           uint64_t map_flags, uint64_t prot_bits)
 {
     if (!SPARROW_S_ISREG(i_mode) && !SPARROW_S_ISBLK(i_mode)) {
-        if (SPARROW_S_ISDIR(i_mode)) return -EINVAL_V;
-        return -ENODEV_V;
+        if (SPARROW_S_ISDIR(i_mode)) return -EINVAL;
+        return -ENODEV;
     }
 
     const uint32_t accmode = f_flags & O_ACCMODE;
     const bool readable = (accmode == O_RDONLY) || (accmode == O_RDWR);
     const bool writable = (accmode == O_WRONLY) || (accmode == O_RDWR);
 
-    if ((prot_bits & USER_PROT_READ) && !readable) return -EACCES_V;
+    if ((prot_bits & USER_PROT_READ) && !readable) return -EACCES;
     if ((map_flags & USER_MAP_SHARED) && (prot_bits & USER_PROT_WRITE) &&
         !writable)
-        return -EACCES_V;
+        return -EACCES;
     return 0;
 }
 

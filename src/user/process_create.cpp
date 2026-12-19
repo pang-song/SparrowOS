@@ -21,6 +21,7 @@
 #include "user/process_create.h"
 
 #include <stdint.h>
+#include <cerrno>
 
 #include "Scheduler/task.h"
 #include "Scheduler/process.h"
@@ -39,7 +40,6 @@
 
 #include "user/elf_image.h"
 #include "user/process_map.h"
-#include "user/uproc.h"
 
 #include "vfs/view.h"                      // vfs_view_get（pkg->view 取引用）
 #include "vfs/path.h"                      // path_t / path_get（pkg->cwd 初始 cwd）
@@ -152,7 +152,7 @@ int install_stdio_fds(process* p, vfs_view_t* view)
         if (fd != static_cast<int>(want)) {
             pr_err("[uproc] stdio fd out of order: want=%u got=%d\n",
                    (unsigned)want, fd);
-            return -static_cast<int>(EINVAL_V);   /* 表项已接管引用，回滚统一 close */
+            return -EINVAL;   /* 表项已接管引用，回滚统一 close */
         }
     }
     return 0;
@@ -242,9 +242,11 @@ process* create_process_objects(elf_image& img, const char* task_name,
         process_release_resources(p, nullptr);
         return nullptr;
     }
-    KURD_t sk = p->as->second_stage_init();
-    if (error_kurd(sk)) {
-        pr_err("[uproc] AddressSpace second_stage_init failed\n");
+    auto sk = p->as->second_stage_init();
+    if (sk.result >= result_code::FAIL) {
+        pr_err("[uproc] AddressSpace second_stage_init failed result=%u reason=%u\n",
+               static_cast<unsigned>(sk.result),
+               static_cast<unsigned>(sk.reason));
         process_release_resources(p, nullptr);
         return nullptr;
     }
@@ -274,13 +276,13 @@ process* create_process_objects(elf_image& img, const char* task_name,
 
 /* user_task_init + user_task_launch（= 发布到 launch_pid 的 ready_queue）。
  * rsp 指向初始栈上的 argc 字（16 字节对齐），不再是旧 stack_top。 */
-KURD_t launch_process(process* p, uint64_t entry, uint64_t rsp,
-                      uint32_t launch_pid, bool kick_immediate, uint64_t* tid)
+int launch_process(process* p, uint64_t entry, uint64_t rsp,
+                   uint32_t launch_pid, bool kick_immediate, uint64_t* tid)
 {
     int uk = user_task_init(p->leader, p, entry, rsp);
     if (uk < 0) {
         pr_err("[uproc] user_task_init failed rc=%d\n", uk);
-        return uproc::fail(uproc::ENOMEM, uproc::ev::LAUNCH);
+        return -ENOMEM;
     }
 
     *tid = p->leader->get_tid();
@@ -288,9 +290,9 @@ KURD_t launch_process(process* p, uint64_t entry, uint64_t rsp,
     if (lk < 0) {
         pr_err("[uproc] user_task_launch failed launch_pid=%u rc=%d\n",
                static_cast<unsigned>(launch_pid), lk);
-        return uproc::fail(uproc::ENOMEM, uproc::ev::LAUNCH);
+        return -ENOMEM;
     }
-    return uproc::ok(uproc::ev::LAUNCH);
+    return 0;
 }
 
 }  // namespace
@@ -301,16 +303,16 @@ KURD_t launch_process(process* p, uint64_t entry, uint64_t rsp,
  * 的旧创建接口（用户态不读栈的旧程序行为等价：无显式 args/env 时
  * argc=1、argv[0]=path、envc=0，auxv 按新契约补齐）。
  * ════════════════════════════════════════════════════════════════════════ */
-uint64_t creat_user_process_exec(const user_process_creating_package* pkg, KURD_t* kurd)
+uint64_t creat_user_process_exec(const user_process_creating_package* pkg, int* rc)
 {
-    auto fail = [kurd](KURD_t k) -> uint64_t {
-        if (kurd != nullptr) *kurd = k;
+    auto fail = [rc](int err) -> uint64_t {
+        if (rc != nullptr) *rc = err;
         return INVALID_TID;
     };
 
     if (pkg == nullptr || pkg->path == nullptr || pkg->path[0] != '/') {
         pr_err("[uproc] path must be absolute (/...)\n");
-        return fail(uproc::fail(uproc::EINVAL, uproc::ev::LOOKUP));
+        return fail(-EINVAL);
     }
 
     /* [launch] cwd 快照校验（K3）：非空必须属于 pkg->view，否则 -ENOENT 失败，
@@ -320,7 +322,7 @@ uint64_t creat_user_process_exec(const user_process_creating_package* pkg, KURD_
         if (cwd->mnt == nullptr || cwd->dentry == nullptr ||
             pkg->view == nullptr || cwd->mnt->mnt_view != pkg->view) {
             pr_err("[uproc] cwd does not belong to process view\n");
-            return fail(uproc::fail(uproc::ENOENT, uproc::ev::PROCESS));
+            return fail(-ENOENT);
         }
     }
 
@@ -328,31 +330,30 @@ uint64_t creat_user_process_exec(const user_process_creating_package* pkg, KURD_
     if (pkg->affinity & ~scheduler_valid_cpu_mask()) {
         pr_err("[uproc] affinity mask 0x%llx out of range\n",
                static_cast<unsigned long long>(pkg->affinity));
-        return fail(uproc::fail(uproc::EINVAL, uproc::ev::LAUNCH));
+        return fail(-EINVAL);
     }
 
     /* [launch] 策略位校验：与 creat_kthread 同口径（未定义位拒绝）。 */
     if (pkg->launch_flags & ~Scheduler::LAUNCH_PREEMPT) {
         pr_err("[uproc] launch_flags 0x%x unknown bits\n",
                static_cast<unsigned>(pkg->launch_flags));
-        return fail(uproc::fail(uproc::EINVAL, uproc::ev::LAUNCH));
+        return fail(-EINVAL);
     }
 
     /* ummu 池是全局一次性资源（首次 ummu_init 会 FPA exact 一大块）。 */
     {
-        KURD_t irc{};
-        (void)ummu_init(irc);
-        if (error_kurd(irc)) {
-            pr_err("[uproc] ummu_init failed\n");
-            return fail(uproc::fail(uproc::ENOMEM, uproc::ev::PROCESS));
+        const int irc = ummu_init();
+        if (irc < 0) {
+            pr_err("[uproc] ummu_init failed rc=%d\n", irc);
+            return fail(-ENOMEM);
         }
     }
 
     /* ── 装载：view 内 VFS 打开 + 元数据读取 + 严格校验 ──
      * pkg->view 为空时 elf_image_load 返回 ENOENT（LOOKUP），不 panic。 */
     elf_image img;
-    KURD_t ik = elf_image_load(pkg->view, pkg->path, &img);
-    if (error_kurd(ik)) return fail(ik);
+    const int ik = elf_image_load(pkg->view, pkg->path, &img);
+    if (ik < 0) return fail(ik);
 
     /* ── PCB / task / AS / vm ── */
     char default_name[64];
@@ -366,22 +367,22 @@ uint64_t creat_user_process_exec(const user_process_creating_package* pkg, KURD_
                                         pkg->proc_flags, pkg->view, pkg->cwd);
     if (p == nullptr) {
         /* create_process_objects 已把镜像释放（或转移后由 teardown 释放）。 */
-        return fail(uproc::fail(uproc::ENOMEM, uproc::ev::PROCESS));
+        return fail(-ENOMEM);
     }
     p->leader->affinity = pkg->affinity;   // 必须早于 user_task_launch
 
     /* ── 地址空间铺设：PT_LOAD（inode/private_file/zero 三宿主）+ 用户栈 ──
      * inode 所有权已转移给 p：这里传 p->image_inode（img.inode 已置空）。 */
-    KURD_t mk = process_map_segments(p, img.segs, img.nload, p->image_inode);
-    if (error_kurd(mk)) {
+    const int mk = process_map_segments(p, img.segs, img.nload, p->image_inode);
+    if (mk < 0) {
         process_release_resources(p, nullptr);
         return fail(mk);
     }
 
     uint64_t vma_top = 0;
-    KURD_t sk = process_map_stack(p, &vma_top);
-    if (error_kurd(sk)) {
-        pr_err("[uproc] user stack setup failed -> rollback\n");
+    const int sk = process_map_stack(p, &vma_top);
+    if (sk < 0) {
+        pr_err("[uproc] user stack setup failed rc=%d -> rollback\n", sk);
         process_release_resources(p, nullptr);
         return fail(sk);
     }
@@ -397,21 +398,19 @@ uint64_t creat_user_process_exec(const user_process_creating_package* pkg, KURD_
     stack_spec.envc = pkg->envc;
 
     uint64_t rsp = 0;
-    KURD_t bk = process_build_initial_stack(p, &img, stack_spec, &rsp);
-    if (error_kurd(bk)) {
-        pr_err("[uproc] initial stack build failed reason=%u raw=0x%llx -> rollback\n",
-               static_cast<unsigned>(bk.reason),
-               static_cast<unsigned long long>(kurd_get_raw(bk)));
+    const int bk = process_build_initial_stack(p, &img, stack_spec, &rsp);
+    if (bk < 0) {
+        pr_err("[uproc] initial stack build failed rc=%d -> rollback\n", bk);
         process_release_resources(p, nullptr);
         return fail(bk);
     }
 
     /* ── 发布到目标核 ── */
     uint64_t tid = INVALID_TID;
-    KURD_t lk = launch_process(p, img.entry, rsp, pkg->launch_pid,
-                               (pkg->launch_flags & Scheduler::LAUNCH_PREEMPT) != 0,
-                               &tid);
-    if (error_kurd(lk)) {
+    const int lk = launch_process(p, img.entry, rsp, pkg->launch_pid,
+                                  (pkg->launch_flags & Scheduler::LAUNCH_PREEMPT) != 0,
+                                  &tid);
+    if (lk < 0) {
         process_release_resources(p, nullptr);
         return fail(lk);
     }
@@ -423,6 +422,6 @@ uint64_t creat_user_process_exec(const user_process_creating_package* pkg, KURD_
               static_cast<unsigned long long>(img.entry),
               static_cast<unsigned long long>(rsp));
 
-    if (kurd != nullptr) *kurd = uproc::ok(uproc::ev::LAUNCH);
+    if (rc != nullptr) *rc = 0;
     return tid;
 }

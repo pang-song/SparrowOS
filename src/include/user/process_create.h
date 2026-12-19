@@ -13,7 +13,7 @@
  *
  * 与 creat_kthread 的对称性：
  *   · 返回值    ：成功 = tid；失败 = INVALID_TID（没有任何东西被创建）。
- *   · 出参 KURD ：成功/失败的完整错误编码（调用方传 nullptr 表示不关心）。
+ *   · 出参 rc   ：成功 0，失败为负 errno（调用方传 nullptr 表示不关心）。
  *   · target CPU：包里的 launch_pid，语义同 creat_kthread；affinity 同样在创建期
  *                 写入，0 = 不限制。
  *
@@ -39,8 +39,6 @@
  * ════════════════════════════════════════════════════════════════════════ */
 
 #include <stdint.h>
-
-#include "abi/os_error_definitions.h"   // KURD_t
 
 struct vfs_view_t;
 struct path_t;
@@ -98,13 +96,19 @@ struct user_process_creating_package {
  * 创建期 install_stdio_fds 与 kshell 侧 dump（wait / logs）共用。 */
 void user_stdio_file_path(char* out, uint32_t cap, uint32_t fd, uint64_t tid);
 
-/* 成功返回 tid（> 0），失败返回 INVALID_TID。
- *
- * KURD 拓扑（v0.0.0，待设计方正式编排）：
- *   module_code = USER_KERNEL_ABI，err_domain = USER；
- *   event = LOOKUP/IMAGE/ELF/PROCESS/VMA/STACK/LAUNCH；
- *   reason = errno（2=ENOENT / 8=ENOEXEC / 12=ENOMEM / 22=EINVAL ...）。
- *
+/* 创建用户进程并发布到 launch_pid 的 ready_queue。
+ * 返回：成功返回有效 tid（> 0）且 *rc = 0；失败返回 INVALID_TID 且 *rc 为负
+ * errno。rc 可为 nullptr（调用方不关心失败原因，日志仍在源点打印）。
+ * 错误集合（*rc）：
+ *   -EINVAL   参数非法：pkg/path 空或 path 非绝对、cwd 不属于 view 之外的
+ *             字段非法、affinity 掩码含非法 CPU 位、launch_flags 含未定义位
+ *   -ENOENT   pkg->view/path 无法解析到装载文件（含 cwd 不属于本 view）
+ *   -ENOEXEC  ELF 校验失败或 VMA 插入冲突
+ *   -ENOMEM   内存/配额不足（PCB/AS/VMA/宿主/task 分配失败）
+ *   -EFAULT   初始栈写用户栈或回读自检失败
+ *   -EIO      ummu 初始化失败或底层页表/宿主操作失败
+ * 失败副作用：返回 INVALID_TID 时 inode 引用 / PCB / AS / VMA / 栈 / task 全部
+ * 回滚，调用方无需清理；进程从未进入任何 ready_queue。
  * 成功返回时进程已在 launch_pid 的 ready_queue 上，随时可能在另一核开始执行；
  * 调用方此后不得再触碰构建期对象（PCB 归 scheduler / reaper 所有）。 */
-uint64_t creat_user_process_exec(const user_process_creating_package* pkg, KURD_t* kurd);
+uint64_t creat_user_process_exec(const user_process_creating_package* pkg, int* rc);

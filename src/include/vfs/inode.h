@@ -149,9 +149,11 @@ const content_host_ops* vfs_inode_host_ops();
  *   · 未命中 → 优先 i_op->page_miss_alloc；否则锁外分配 user_file 4K 帧、
  *     清零、调 readpage_paddr（优先）或 readpage，再以 `i_lock > host.lock`
  *     复核 i_size 并插树（kUptodate）；失败成对回收帧/记录，不插树；
- *   · 成功返回已 pin 的 chunk，*out_kurd 写成功 KURD；失败 nullptr + 错误。 */
+ *   · 成功返回已 pin 的 chunk 且 *out_rc = 0；失败 nullptr 且 *out_rc 为负
+ *     errno（-EINVAL 参数/偏移 / -ENOEXEC 非驻留 / -ENOMEM 分配 /
+ *     -EOPNOTSUPP 后端无读页能力 / -EIO 读页失败）。 */
 chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
-                                         uint64_t off, KURD_t* out_kurd,
+                                         uint64_t off, int* out_rc,
                                          bool* out_hit);
 
 /* ── S1：MAP_SHARED 提前映射 ──
@@ -162,9 +164,9 @@ chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
  * 实现：src/vfs/inode_host.cpp。 */
 class AddressSpace;
 struct ummu_interval_t;
-KURD_t vfs_inode_premap_resident(AddressSpace* as, ummu_interval_t* iv,
-                                 content_host_t* host, uint64_t host_off,
-                                 uint64_t bytes, uint64_t vend, pgaccess prot);
+int vfs_inode_premap_resident(AddressSpace* as, ummu_interval_t* iv,
+                              content_host_t* host, uint64_t host_off,
+                              uint64_t bytes, uint64_t vend, pgaccess prot);
 
 /* ── S2：源 inode 失效遍历入口（骨架）──
  * 源 inode 释放/失效前调用：对落在源偏移 [src_off_lo, src_off_hi) 内的
@@ -176,6 +178,6 @@ KURD_t vfs_inode_premap_resident(AddressSpace* as, ummu_interval_t* iv,
  * ummu_host_unmap_range_filtered(BORROWED) 撤 PTE，成功后才删 alias 并
  * 归还源 borrow_count；owned 私有页保留（D4）。
  * 实现：src/vfs/private_file.cpp。 */
-KURD_t vfs_private_invalidate_borrowed_range(inode_t* src,
-                                             uint64_t src_off_lo,
-                                             uint64_t src_off_hi);
+int vfs_private_invalidate_borrowed_range(inode_t* src,
+                                          uint64_t src_off_lo,
+                                          uint64_t src_off_hi);

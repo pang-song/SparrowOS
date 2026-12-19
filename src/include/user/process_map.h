@@ -16,7 +16,6 @@
 
 #include <stdint.h>
 
-#include "abi/os_error_definitions.h"   // KURD_t
 #include "user/elf_image.h"             // load_seg
 
 struct process;
@@ -24,14 +23,27 @@ struct inode_t;
 
 /* 逐 PT_LOAD：interval + 宿主 binding（文件部分 private_file / BSS 尾巴
  * zero），并对 private_file 文件整页做只读借用提前映射；image_inode 是装载
- * 文件的 VFS inode（调用方保活）。 */
-KURD_t process_map_segments(process* p, const load_seg* segs, uint32_t nload,
-                            inode_t* image_inode);
+ * 文件的 VFS inode（调用方保活）。
+ * 返回：
+ *   0         全部段已建 VMA/宿主绑定，brk 起点已设定
+ *   -EINVAL   参数非法（p/vm/as/segs 空，或文件段缺 image_inode）
+ *   -ENOEXEC  VMA 区间重叠 / insert_interval 失败
+ *   -ENOMEM   interval / 宿主创建或绑定分配失败
+ * 失败副作用：已建立的部分 VMA/宿主保留在 p->vm 上，由调用方
+ * process_release_resources 统一回滚；本函数不自行销毁已有段。 */
+int process_map_segments(process* p, const load_seg* segs, uint32_t nload,
+                         inode_t* image_inode);
 
 /* 8 MiB 用户栈：独立 interval + 唯一 anon host，懒分配。
  * 只建 VMA / 宿主，不写任何字节；成功写 *vma_top（栈区间顶端，独占边界）。
- * 初始栈内容由 process_build_initial_stack 另行写入并把 rsp 指向 argc。 */
-KURD_t process_map_stack(process* p, uint64_t* vma_top);
+ * 初始栈内容由 process_build_initial_stack 另行写入并把 rsp 指向 argc。
+ * 返回：
+ *   0         成功，*vma_top 已写入
+ *   -EINVAL   参数非法（p/vm/as/vma_top 空）
+ *   -ENOMEM   interval/host 创建、insert 或 bind 失败（失败段由调用方
+ *             teardown 清理；已创建的 host 创建引用在失败路径已 put）
+ * 失败副作用：见 -ENOMEM；p 上已建立的半成品由调用方统一回收。 */
+int process_map_stack(process* p, uint64_t* vma_top);
 
 /* ── D2（2026-12-18）：Linux x86_64 初始栈契约（argv + envp + auxv）──
  * 上限已拍板：argv ≤ 16 条、envp ≤ 32 条、单串 ≤ 256 B（含 NUL），
@@ -62,7 +74,14 @@ struct initial_stack_spec {
  *   · 写入后自检：rsp%16==0、argc、argv/envp NULL、auxv AT_NULL、所有栈内
  *     指针落在 [rsp, vma_top)；
  *   · 参数超限在写任何用户栈页之前拒绝；失败由调用方统一
- *     process_release_resources 回滚（预置页随 anon 宿主 refcount 归零释放）。 */
-KURD_t process_build_initial_stack(process* p, const elf_image* img,
-                                   const initial_stack_spec& spec,
-                                   uint64_t* rsp_out);
+ *     process_release_resources 回滚（预置页随 anon 宿主 refcount 归零释放）。
+ * 返回：
+ *   0        成功，*rsp_out 已写入
+ *   -EINVAL  参数非法 / path/argv/envp 超上限或长度非法 / 布局自检参数非法
+ *   -ENOMEM  字符串总预算超限或布局放不进栈 VMA
+ *   -EFAULT  写用户栈失败或写后回读自检不一致（可能已部分写入栈顶页，
+ *            由调用方释放整个进程地址空间回收）
+ * 失败副作用：栈顶页可能已预置（由调用方 teardown 回收），无其它副作用。 */
+int process_build_initial_stack(process* p, const elf_image* img,
+                                const initial_stack_spec& spec,
+                                uint64_t* rsp_out);

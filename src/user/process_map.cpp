@@ -10,13 +10,14 @@
  * 装载期在绑定后对 private_file_t 文件整页做预先保护性映射：源 inode 已
  * 驻留页建立只读 BORROWED alias（即便 VMA 可写也先只读罩，写时走 CoW），
  * 非驻留/partial 页留给 #PF 懒加载。不分配新帧、不读盘、不触发源页 miss。
- * 只依赖 PCB 的 as / vm / image_inode 字段；失败返回 KURD，资源由统一
+ * 只依赖 PCB 的 as / vm / image_inode 字段；失败返回负 errno，资源由统一
  * teardown 收。
  * ════════════════════════════════════════════════════════════════════════ */
 
 #include "user/process_map.h"
 
 #include <stdint.h>
+#include <cerrno>
 #include <elf.h>
 
 #include "Scheduler/process.h"
@@ -31,7 +32,6 @@
 #include "arch/x86_64/cpuid_intel.h"   // cpuid_tmp（RDRAND 能力探测）
 
 #include "log/printk.h"
-#include "user/uproc.h"
 #include "user/user_mem.h"             // write_span / read_span（目标 AS 页写入）
 
 namespace {
@@ -58,24 +58,21 @@ pgaccess prot_from_flags(uint32_t flags)
 
 /* bind 一个「装载期创建的宿主」：成功后放弃创建引用（绑定引用由 ummu_bind
  * +1）；失败先 ummu_host_put 放弃创建引用再返回错误（不泄漏）。 */
-KURD_t bind_created_host(ummu_interval_t* iv, content_host_t* h,
-                         uint64_t vbase, uint64_t bytes, uint64_t host_off,
-                         const char* what)
+int bind_created_host(ummu_interval_t* iv, content_host_t* h,
+                      uint64_t vbase, uint64_t bytes, uint64_t host_off,
+                      const char* what)
 {
-    KURD_t k{};
-    if (error_kurd(ummu_bind(iv, h, vbase, bytes, host_off, k))) {
-        KURD_t dk{};
-        (void)ummu_host_put(h, dk);     /* 放弃创建引用 */
-        pr_err("[uproc] %s bind failed vbase=0x%llx bytes=0x%llx\n", what,
+    const int brc = ummu_bind(iv, h, vbase, bytes, host_off);
+    if (brc < 0) {
+        (void)ummu_host_put(h);     /* 放弃创建引用 */
+        pr_err("[uproc] %s bind failed rc=%d vbase=0x%llx bytes=0x%llx\n",
+               what, brc,
                static_cast<unsigned long long>(vbase),
                static_cast<unsigned long long>(bytes));
-        return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
+        return -ENOMEM;
     }
-    {
-        KURD_t dk{};
-        (void)ummu_host_put(h, dk);     /* bind 成功：放弃创建引用 */
-    }
-    return uproc::ok(uproc::ev::VMA);
+    (void)ummu_host_put(h);         /* bind 成功：放弃创建引用 */
+    return 0;
 }
 
 /* ── 单个 PT_LOAD：interval / 宿主窗口切分 + 绑定 + 预先保护性映射 ────────
@@ -107,7 +104,7 @@ KURD_t bind_created_host(ummu_interval_t* iv, content_host_t* h,
  * 装载失败。所有绑定成功后挂 iv->fault = ummu_fault_default。
  * 失败路径：已绑定的宿主由调用方统一 process_release_resources teardown 收；
  * 本函数只负责把「尚未绑定成功的创建引用」put 掉。 */
-KURD_t map_one_segment(process* p, const load_seg& s, inode_t* image_inode)
+int map_one_segment(process* p, const load_seg& s, inode_t* image_inode)
 {
     const uint64_t delta      = s.vaddr & PAGE_MASK_4K;
     const uint64_t map_start  = s.vaddr - delta;
@@ -134,25 +131,25 @@ KURD_t map_one_segment(process* p, const load_seg& s, inode_t* image_inode)
 
     if (span_file > 0 && image_inode == nullptr) {
         pr_err("[uproc] file-backed segment without image inode\n");
-        return uproc::fail(uproc::EINVAL, uproc::ev::VMA);
+        return -EINVAL;
     }
 
-    KURD_t k{};
-    ummu_interval_t* iv = ummu_interval_create(map_start, pages, prot, k);
-    if (iv == nullptr) {
-        pr_err("[uproc] interval_create failed vaddr=0x%llx\n",
-               static_cast<unsigned long long>(s.vaddr));
-        return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
+    ummu_interval_t* iv = nullptr;
+    const int icrc = ummu_interval_create(map_start, pages, prot, &iv);
+    if (icrc < 0 || iv == nullptr) {
+        pr_err("[uproc] interval_create failed rc=%d vaddr=0x%llx\n",
+               icrc, static_cast<unsigned long long>(s.vaddr));
+        return -ENOMEM;
     }
     iv->owner_slot = p->vm;
 
     {
         spinrwlock_interrupt_about_write_guard g(p->vm->lock);
         if (!p->vm->insert_interval(*iv)) {
-            (void)ummu_interval_destroy(iv, k);
+            (void)ummu_interval_destroy(iv);
             pr_err("[uproc] interval overlap/insert failed vaddr=0x%llx\n",
                    static_cast<unsigned long long>(s.vaddr));
-            return uproc::fail(uproc::ENOEXEC, uproc::ev::VMA);
+            return -ENOEXEC;
         }
     }
 
@@ -161,15 +158,16 @@ KURD_t map_one_segment(process* p, const load_seg& s, inode_t* image_inode)
 
     if (s.filesz == 0) {
         /* 纯 BSS：单窗口纯匿名懒零页。 */
-        content_host_t* hz = ummu_host_zero_create(seg_bytes, k);
-        if (hz == nullptr) {
-            pr_err("[uproc] bss zero host create failed bytes=0x%llx\n",
-                   static_cast<unsigned long long>(seg_bytes));
-            return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
+        content_host_t* hz = nullptr;
+        const int zc = ummu_host_zero_create(seg_bytes, &hz);
+        if (zc < 0 || hz == nullptr) {
+            pr_err("[uproc] bss zero host create failed rc=%d bytes=0x%llx\n",
+                   zc, static_cast<unsigned long long>(seg_bytes));
+            return -ENOMEM;
         }
-        KURD_t r = bind_created_host(iv, hz, map_start, seg_bytes, 0,
-                                     "zero(bss)");
-        if (error_kurd(r)) return r;
+        const int r = bind_created_host(iv, hz, map_start, seg_bytes, 0,
+                                        "zero(bss)");
+        if (r < 0) return r;
         pr_info("[uproc]   host=zero(bss) vbase=0x%llx bytes=0x%llx pages=%llu\n",
                 static_cast<unsigned long long>(map_start),
                 static_cast<unsigned long long>(seg_bytes),
@@ -178,17 +176,18 @@ KURD_t map_one_segment(process* p, const load_seg& s, inode_t* image_inode)
         /* ── 只读文件段：文件部分 private_file_t + 纯 BSS 尾巴 zero ── */
         const uint64_t used =
             full_file + ((partial > 0) ? PAGE_SIZE_4K : 0);
-        content_host_t* hp = vfs_private_file_create(
+        content_host_t* hp = nullptr;
+        const int hpc = vfs_private_file_create(
             image_inode, map_off, span_file, used,
-            PRIVATE_FILE_ELF_TAIL, k);
-        if (hp == nullptr) {
-            pr_err("[uproc] private_file(ro) create failed bytes=0x%llx\n",
-                   static_cast<unsigned long long>(used));
-            return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
+            PRIVATE_FILE_ELF_TAIL, &hp);
+        if (hpc < 0 || hp == nullptr) {
+            pr_err("[uproc] private_file(ro) create failed rc=%d bytes=0x%llx\n",
+                   hpc, static_cast<unsigned long long>(used));
+            return -ENOMEM;
         }
-        KURD_t r = bind_created_host(iv, hp, map_start, used, 0,
-                                     "private_file(ro)");
-        if (error_kurd(r)) return r;
+        const int r = bind_created_host(iv, hp, map_start, used, 0,
+                                        "private_file(ro)");
+        if (r < 0) return r;
         premap_pf = reinterpret_cast<private_file_t*>(hp);
         premap_bytes = used;
         pr_info("[uproc]   host=private_file(ro) vbase=0x%llx bytes=0x%llx "
@@ -201,15 +200,16 @@ KURD_t map_one_segment(process* p, const load_seg& s, inode_t* image_inode)
 
         if (seg_bytes > used) {
             const uint64_t tail_bytes = seg_bytes - used;
-            content_host_t* hz = ummu_host_zero_create(tail_bytes, k);
-            if (hz == nullptr) {
-                pr_err("[uproc] ro tail zero host create failed bytes=0x%llx\n",
-                       static_cast<unsigned long long>(tail_bytes));
-                return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
+            content_host_t* hz = nullptr;
+            const int zc = ummu_host_zero_create(tail_bytes, &hz);
+            if (zc < 0 || hz == nullptr) {
+                pr_err("[uproc] ro tail zero host create failed rc=%d bytes=0x%llx\n",
+                       zc, static_cast<unsigned long long>(tail_bytes));
+                return -ENOMEM;
             }
-            KURD_t zr = bind_created_host(iv, hz, map_start + used, tail_bytes,
-                                          0, "zero(ro-tail)");
-            if (error_kurd(zr)) return zr;
+            const int zr = bind_created_host(iv, hz, map_start + used, tail_bytes,
+                                             0, "zero(ro-tail)");
+            if (zr < 0) return zr;
             pr_info("[uproc]   host=zero(ro-tail) vbase=0x%llx bytes=0x%llx "
                     "pages=%llu\n",
                     static_cast<unsigned long long>(map_start + used),
@@ -218,17 +218,18 @@ KURD_t map_one_segment(process* p, const load_seg& s, inode_t* image_inode)
         }
     } else {
         /* ── 可写文件段：整段一个 private_file_t 窗口 ── */
-        content_host_t* hp = vfs_private_file_create(
+        content_host_t* hp = nullptr;
+        const int hpc = vfs_private_file_create(
             image_inode, map_off, span_file, seg_bytes,
-            PRIVATE_FILE_ELF_TAIL, k);
-        if (hp == nullptr) {
-            pr_err("[uproc] private_file(rw) create failed bytes=0x%llx\n",
-                   static_cast<unsigned long long>(seg_bytes));
-            return uproc::fail(uproc::ENOMEM, uproc::ev::VMA);
+            PRIVATE_FILE_ELF_TAIL, &hp);
+        if (hpc < 0 || hp == nullptr) {
+            pr_err("[uproc] private_file(rw) create failed rc=%d bytes=0x%llx\n",
+                   hpc, static_cast<unsigned long long>(seg_bytes));
+            return -ENOMEM;
         }
-        KURD_t r = bind_created_host(iv, hp, map_start, seg_bytes, 0,
-                                     "private_file(rw)");
-        if (error_kurd(r)) return r;
+        const int r = bind_created_host(iv, hp, map_start, seg_bytes, 0,
+                                        "private_file(rw)");
+        if (r < 0) return r;
         premap_pf = reinterpret_cast<private_file_t*>(hp);
         premap_bytes = seg_bytes;
         pr_info("[uproc]   host=private_file(rw) vbase=0x%llx bytes=0x%llx "
@@ -250,22 +251,22 @@ KURD_t map_one_segment(process* p, const load_seg& s, inode_t* image_inode)
 
     /* 全部绑定成功后才挂 handler：半成品 interval 不带可执行策略。 */
     iv->fault = ummu_fault_default;
-    return uproc::ok(uproc::ev::VMA);
+    return 0;
 }
 
 }  // namespace
 
-KURD_t process_map_segments(process* p, const load_seg* segs, uint32_t nload,
-                            inode_t* image_inode)
+int process_map_segments(process* p, const load_seg* segs, uint32_t nload,
+                         inode_t* image_inode)
 {
     if (p == nullptr || p->vm == nullptr || p->as == nullptr || segs == nullptr)
-        return uproc::fail(uproc::EINVAL, uproc::ev::VMA);
+        return -EINVAL;
 
     for (uint32_t i = 0; i < nload; ++i) {
-        KURD_t lk = map_one_segment(p, segs[i], image_inode);
-        if (error_kurd(lk)) {
-            pr_err("[uproc] load segment[%u] failed -> rollback\n",
-                   static_cast<unsigned>(i));
+        const int lk = map_one_segment(p, segs[i], image_inode);
+        if (lk < 0) {
+            pr_err("[uproc] load segment[%u] failed rc=%d -> rollback\n",
+                   static_cast<unsigned>(i), lk);
             return lk;
         }
     }
@@ -294,13 +295,13 @@ KURD_t process_map_segments(process* p, const load_seg* segs, uint32_t nload,
     pr_info("[uproc] brk start=0x%llx (max PT_LOAD vend=0x%llx)\n",
             static_cast<unsigned long long>(p->start_brk),
             static_cast<unsigned long long>(max_vend));
-    return uproc::ok(uproc::ev::VMA);
+    return 0;
 }
 
-KURD_t process_map_stack(process* p, uint64_t* vma_top)
+int process_map_stack(process* p, uint64_t* vma_top)
 {
     if (p == nullptr || p->vm == nullptr || p->as == nullptr || vma_top == nullptr)
-        return uproc::fail(uproc::EINVAL, uproc::ev::STACK);
+        return -EINVAL;
 
     pgaccess prot{};
     prot.is_kernel      = 0;
@@ -310,7 +311,6 @@ KURD_t process_map_stack(process* p, uint64_t* vma_top)
     prot.is_global      = 0;
     prot.cache_strategy = WB;
 
-    KURD_t k{};
     uint64_t vbase = 0;
     ummu_interval_t* iv = nullptr;
 
@@ -326,18 +326,20 @@ KURD_t process_map_stack(process* p, uint64_t* vma_top)
      * 退化为固定地址，但保持同样的一次性插入语义）。 */
     {
         spinrwlock_interrupt_about_write_guard g(p->vm->lock);
-        iv = ummu_interval_create(vbase, USER_STACK_PGS, prot, k);
-        if (iv != nullptr) {
+        const int icrc = ummu_interval_create(vbase, USER_STACK_PGS, prot, &iv);
+        if (icrc < 0) {
+            iv = nullptr;
+        } else if (iv != nullptr) {
             iv->owner_slot = p->vm;
             if (!p->vm->insert_interval(*iv)) {
-                (void)ummu_interval_destroy(iv, k);
+                (void)ummu_interval_destroy(iv);
                 iv = nullptr;
             }
         }
     }
     if (iv == nullptr) {
         pr_err("[uproc] stack: fixed-top interval create/insert failed\n");
-        return uproc::fail(uproc::ENOMEM, uproc::ev::STACK);
+        return -ENOMEM;
     }
 
     p->stack_vbase = vbase;
@@ -345,22 +347,20 @@ KURD_t process_map_stack(process* p, uint64_t* vma_top)
 
     /* 懒分配：host 只登记窗口（window_size = 8 MiB），不建 chunk、不占物理页；
      * 物理页在 #PF 路径由 host.ops->chunk_load_or_found 按需补。 */
-    content_host_t* hz = ummu_host_zero_create(USER_STACK_SZ, k);
-    if (hz == nullptr) {
-        pr_err("[uproc] stack: zero host create failed\n");
-        return uproc::fail(uproc::ENOMEM, uproc::ev::STACK);
+    content_host_t* hz = nullptr;
+    const int zc = ummu_host_zero_create(USER_STACK_SZ, &hz);
+    if (zc < 0 || hz == nullptr) {
+        pr_err("[uproc] stack: zero host create failed rc=%d\n", zc);
+        return -ENOMEM;
     }
-    if (error_kurd(ummu_bind(iv, hz, vbase, USER_STACK_SZ, 0, k))) {
-        KURD_t dk{};
-        (void)ummu_host_put(hz, dk);          /* 放弃创建引用 */
-        pr_err("[uproc] stack: bind failed vbase=0x%llx\n",
+    const int brc = ummu_bind(iv, hz, vbase, USER_STACK_SZ, 0);
+    if (brc < 0) {
+        (void)ummu_host_put(hz);              /* 放弃创建引用 */
+        pr_err("[uproc] stack: bind failed rc=%d vbase=0x%llx\n", brc,
                static_cast<unsigned long long>(vbase));
-        return uproc::fail(uproc::ENOMEM, uproc::ev::STACK);
+        return -ENOMEM;
     }
-    {
-        KURD_t dk{};
-        (void)ummu_host_put(hz, dk);          /* bind 成功：放弃创建引用 */
-    }
+    (void)ummu_host_put(hz);                  /* bind 成功：放弃创建引用 */
 
     /* 8 MiB VMA 从创建时即存在，页按 #PF 懒补；stack_vbase 是硬下限——
      * 往更低地址访问没有 VMA，走 PF-user 斩杀。默认 handler 覆盖整个 8 MiB
@@ -375,7 +375,7 @@ KURD_t process_map_stack(process* p, uint64_t* vma_top)
             static_cast<unsigned long long>(vbase),
             static_cast<unsigned long long>(*vma_top),
             static_cast<unsigned long long>(USER_STACK_PGS));
-    return uproc::ok(uproc::ev::STACK);
+    return 0;
 }
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -393,7 +393,7 @@ KURD_t process_map_stack(process* p, uint64_t* vma_top)
  *      （chunk_load_or_found → ummu_chunk_map → PHYACC_VA 写），只触及
  *      [rsp, vma_top) 覆盖的栈顶页；写完后用 read_span 回读自检。
  *
- * 失败回滚：任何一步失败都返回错误 KURD，调用方走统一的
+ * 失败回滚：任何一步失败都返回负 errno，调用方走统一的
  * process_release_resources；已预置的栈顶页随栈 anon 宿主 refcount 归零释放。
  * ════════════════════════════════════════════════════════════════════════ */
 
@@ -513,38 +513,37 @@ bool init_in_stack(uint64_t addr, uint64_t lo, uint64_t hi)
     return addr >= lo && addr < hi;
 }
 
-KURD_t init_write_bytes(process* p, uint64_t va, const void* src, uint64_t n)
+int init_write_bytes(process* p, uint64_t va, const void* src, uint64_t n)
 {
-    if (n == 0) return uproc::ok(uproc::ev::STACK);
-    KURD_t k = user_mem::write_span(p, va, src, n);
-    if (error_kurd(k)) {
-        pr_err("[uproc] init_stack write va=0x%llx bytes=%llu failed raw=0x%llx\n",
+    if (n == 0) return 0;
+    const int k = user_mem::write_span(p, va, src, n);
+    if (k < 0) {
+        pr_err("[uproc] init_stack write va=0x%llx bytes=%llu failed rc=%d\n",
                static_cast<unsigned long long>(va),
-               static_cast<unsigned long long>(n),
-               static_cast<unsigned long long>(kurd_get_raw(k)));
-        return uproc::fail(uproc::ENOMEM, uproc::ev::STACK);
+               static_cast<unsigned long long>(n), k);
+        return -ENOMEM;
     }
-    return uproc::ok(uproc::ev::STACK);
+    return 0;
 }
 
 bool init_read_bytes(process* p, uint64_t va, void* dst, uint64_t n)
 {
-    return !error_kurd(user_mem::read_span(p, va, dst, n));
+    return user_mem::read_span(p, va, dst, n) == 0;
 }
 
 }  // namespace
 
-KURD_t process_build_initial_stack(process* p, const elf_image* img,
-                                   const initial_stack_spec& spec,
-                                   uint64_t* rsp_out)
+int process_build_initial_stack(process* p, const elf_image* img,
+                                const initial_stack_spec& spec,
+                                uint64_t* rsp_out)
 {
     if (p == nullptr || img == nullptr || rsp_out == nullptr ||
         spec.path == nullptr) {
-        return uproc::fail(uproc::EINVAL, uproc::ev::STACK);
+        return -EINVAL;
     }
     if (p->stack_vbase == 0 || p->stack_pages == 0) {
         pr_err("[uproc] init_stack: stack VMA not mapped\n");
-        return uproc::fail(uproc::EINVAL, uproc::ev::STACK);
+        return -EINVAL;
     }
     const uint64_t vma_base = p->stack_vbase;
     const uint64_t vma_top  = vma_base + p->stack_pages * PAGE_SIZE_4K;
@@ -554,7 +553,7 @@ KURD_t process_build_initial_stack(process* p, const elf_image* img,
     if (!init_str_len(spec.path, &path_len)) {
         pr_err("[uproc] init_stack: path string too long (>%u)\n",
                static_cast<unsigned>(INIT_STACK_MAX_STRING_BYTES));
-        return uproc::fail(uproc::EINVAL, uproc::ev::STACK);
+        return -EINVAL;
     }
 
     uint32_t argc = 0;
@@ -565,7 +564,7 @@ KURD_t process_build_initial_stack(process* p, const elf_image* img,
             pr_err("[uproc] init_stack: argc=%u exceeds max %u\n",
                    static_cast<unsigned>(spec.argc),
                    static_cast<unsigned>(INIT_STACK_MAX_ARGV));
-            return uproc::fail(uproc::EINVAL, uproc::ev::STACK);
+            return -EINVAL;
         }
         argc = spec.argc;
         for (uint32_t i = 0; i < argc; ++i) {
@@ -573,7 +572,7 @@ KURD_t process_build_initial_stack(process* p, const elf_image* img,
             if (!init_str_len(argv_src[i], &argv_len[i])) {
                 pr_err("[uproc] init_stack: argv[%u] null/too long\n",
                        static_cast<unsigned>(i));
-                return uproc::fail(uproc::EINVAL, uproc::ev::STACK);
+                return -EINVAL;
             }
         }
     } else {
@@ -591,7 +590,7 @@ KURD_t process_build_initial_stack(process* p, const elf_image* img,
             pr_err("[uproc] init_stack: envc=%u exceeds max %u\n",
                    static_cast<unsigned>(spec.envc),
                    static_cast<unsigned>(INIT_STACK_MAX_ENVP));
-            return uproc::fail(uproc::EINVAL, uproc::ev::STACK);
+            return -EINVAL;
         }
         envc = spec.envc;
         for (uint32_t i = 0; i < envc; ++i) {
@@ -599,7 +598,7 @@ KURD_t process_build_initial_stack(process* p, const elf_image* img,
             if (!init_str_len(envp_src[i], &envp_len[i])) {
                 pr_err("[uproc] init_stack: envp[%u] null/too long\n",
                        static_cast<unsigned>(i));
-                return uproc::fail(uproc::EINVAL, uproc::ev::STACK);
+                return -EINVAL;
             }
         }
     }
@@ -612,7 +611,7 @@ KURD_t process_build_initial_stack(process* p, const elf_image* img,
         pr_err("[uproc] init_stack: argv+envp bytes=%llu exceeds budget %llu\n",
                static_cast<unsigned long long>(str_budget),
                static_cast<unsigned long long>(INIT_STACK_ARG_ENV_BUDGET));
-        return uproc::fail(uproc::ENOMEM, uproc::ev::STACK);
+        return -ENOMEM;
     }
 
     /* ── 2. 纯算术布局（从 vma_top 向下退；尚不写栈页）── */
@@ -630,7 +629,7 @@ KURD_t process_build_initial_stack(process* p, const elf_image* img,
     if (!execfn_reuse) {
         if (!reserve_down(path_len, &path_addr)) {
             pr_err("[uproc] init_stack: path does not fit stack VMA\n");
-            return uproc::fail(uproc::ENOMEM, uproc::ev::STACK);
+            return -ENOMEM;
         }
     }
 
@@ -638,7 +637,7 @@ KURD_t process_build_initial_stack(process* p, const elf_image* img,
     for (uint32_t i = 0; i < argc; ++i) {
         if (!reserve_down(argv_len[i], &argv_addr[i])) {
             pr_err("[uproc] init_stack: argv strings do not fit stack VMA\n");
-            return uproc::fail(uproc::ENOMEM, uproc::ev::STACK);
+            return -ENOMEM;
         }
     }
 
@@ -646,14 +645,14 @@ KURD_t process_build_initial_stack(process* p, const elf_image* img,
     for (uint32_t i = 0; i < envc; ++i) {
         if (!reserve_down(envp_len[i], &envp_addr[i])) {
             pr_err("[uproc] init_stack: envp strings do not fit stack VMA\n");
-            return uproc::fail(uproc::ENOMEM, uproc::ev::STACK);
+            return -ENOMEM;
         }
     }
 
     uint64_t platform_addr = 0;
     if (!reserve_down(INIT_PLATFORM_LEN, &platform_addr)) {
         pr_err("[uproc] init_stack: platform string does not fit stack VMA\n");
-        return uproc::fail(uproc::ENOMEM, uproc::ev::STACK);
+        return -ENOMEM;
     }
 
     if (execfn_reuse) path_addr = argv_addr[0];
@@ -661,12 +660,12 @@ KURD_t process_build_initial_stack(process* p, const elf_image* img,
     /* AT_RANDOM：向下取整到 16 字节对齐。 */
     if (sp < vma_base + INIT_RANDOM_BYTES) {
         pr_err("[uproc] init_stack: no room for AT_RANDOM\n");
-        return uproc::fail(uproc::ENOMEM, uproc::ev::STACK);
+        return -ENOMEM;
     }
     const uint64_t random_addr = (sp - INIT_RANDOM_BYTES) & ~15ull;
     if (random_addr < vma_base) {
         pr_err("[uproc] init_stack: AT_RANDOM crosses stack base\n");
-        return uproc::fail(uproc::ENOMEM, uproc::ev::STACK);
+        return -ENOMEM;
     }
 
     /* 低位块：argc + argv[] + NULL + envp[] + NULL，紧接着 auxv[]（含
@@ -676,18 +675,18 @@ KURD_t process_build_initial_stack(process* p, const elf_image* img,
     const uint64_t low_bytes   = block_bytes + auxv_bytes;
     if (low_bytes > random_addr - vma_base) {
         pr_err("[uproc] init_stack: low block does not fit stack VMA\n");
-        return uproc::fail(uproc::ENOMEM, uproc::ev::STACK);
+        return -ENOMEM;
     }
     const uint64_t rsp = (random_addr - low_bytes) & ~15ull;
     if (rsp < vma_base || (rsp & 15ull) != 0) {
         pr_err("[uproc] init_stack: bad rsp=0x%llx\n",
                static_cast<unsigned long long>(rsp));
-        return uproc::fail(uproc::ENOMEM, uproc::ev::STACK);
+        return -ENOMEM;
     }
     const uint64_t auxv_addr = rsp + block_bytes;
     if (auxv_addr + auxv_bytes > random_addr) {   /* 防御：对齐下取整后仍成立 */
         pr_err("[uproc] init_stack: layout overlap auxv/random\n");
-        return uproc::fail(uproc::EINVAL, uproc::ev::STACK);
+        return -EINVAL;
     }
 
     /* ── 3. 生成随机副本与辅助向量内容（纯内存，不碰用户栈）── */
@@ -716,7 +715,7 @@ KURD_t process_build_initial_stack(process* p, const elf_image* img,
     aux[ai++] = {AT_EXECFN,   path_addr};
     aux[ai++] = {AT_NULL,     0};
     if (ai != INIT_AUXV_COUNT) {
-        return uproc::fail(uproc::EINVAL, uproc::ev::STACK);
+        return -EINVAL;
     }
 
     uint64_t block[1 + INIT_STACK_MAX_ARGV + 1 + INIT_STACK_MAX_ENVP + 1];
@@ -727,36 +726,45 @@ KURD_t process_build_initial_stack(process* p, const elf_image* img,
     for (uint32_t i = 0; i < envc; ++i) block[bi++] = envp_addr[i];
     block[bi++] = 0;
     if (static_cast<uint64_t>(bi) * 8ull != block_bytes) {
-        return uproc::fail(uproc::EINVAL, uproc::ev::STACK);
+        return -EINVAL;
     }
 
     /* ── 4. 写入目标进程栈（只触及 [rsp, vma_top) 覆盖的栈顶页）── */
-    KURD_t wk{};
     if (!execfn_reuse) {
-        wk = init_write_bytes(p, path_addr, spec.path, path_len);
-        if (error_kurd(wk)) return wk;
+        const int wk = init_write_bytes(p, path_addr, spec.path, path_len);
+        if (wk < 0) return wk;
     }
     for (uint32_t i = 0; i < argc; ++i) {
-        wk = init_write_bytes(p, argv_addr[i], argv_src[i], argv_len[i]);
-        if (error_kurd(wk)) return wk;
+        const int wk = init_write_bytes(p, argv_addr[i], argv_src[i], argv_len[i]);
+        if (wk < 0) return wk;
     }
     for (uint32_t i = 0; i < envc; ++i) {
-        wk = init_write_bytes(p, envp_addr[i], envp_src[i], envp_len[i]);
-        if (error_kurd(wk)) return wk;
+        const int wk = init_write_bytes(p, envp_addr[i], envp_src[i], envp_len[i]);
+        if (wk < 0) return wk;
     }
-    wk = init_write_bytes(p, platform_addr, INIT_PLATFORM_STR, INIT_PLATFORM_LEN);
-    if (error_kurd(wk)) return wk;
-    wk = init_write_bytes(p, random_addr, random16, INIT_RANDOM_BYTES);
-    if (error_kurd(wk)) return wk;
-    wk = init_write_bytes(p, auxv_addr, aux, auxv_bytes);
-    if (error_kurd(wk)) return wk;
-    wk = init_write_bytes(p, rsp, block, block_bytes);
-    if (error_kurd(wk)) return wk;
+    {
+        const int wk = init_write_bytes(p, platform_addr, INIT_PLATFORM_STR,
+                                        INIT_PLATFORM_LEN);
+        if (wk < 0) return wk;
+    }
+    {
+        const int wk = init_write_bytes(p, random_addr, random16,
+                                        INIT_RANDOM_BYTES);
+        if (wk < 0) return wk;
+    }
+    {
+        const int wk = init_write_bytes(p, auxv_addr, aux, auxv_bytes);
+        if (wk < 0) return wk;
+    }
+    {
+        const int wk = init_write_bytes(p, rsp, block, block_bytes);
+        if (wk < 0) return wk;
+    }
 
     /* ── 5. 回读自检（study draft §6.3 不变量）── */
-    auto self_fail = [](const char* why) -> KURD_t {
+    auto self_fail = [](const char* why) -> int {
         pr_err("[uproc] init_stack self-check failed: %s\n", why);
-        return uproc::fail(uproc::EFAULT, uproc::ev::STACK);
+        return -EFAULT;
     };
 
     if ((rsp & 15ull) != 0) return self_fail("rsp % 16 != 0");
@@ -852,5 +860,5 @@ KURD_t process_build_initial_stack(process* p, const elf_image* img,
               static_cast<unsigned>(envc),
               static_cast<unsigned>(INIT_AUXV_COUNT),
               static_cast<unsigned long long>(vma_top - rsp));
-    return uproc::ok(uproc::ev::STACK);
+    return 0;
 }

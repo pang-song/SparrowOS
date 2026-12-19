@@ -116,32 +116,32 @@ void wb_free_chunk_frame_and_record(chunk* c)
 
 } // namespace
 
-KURD_t vfs_host_writeback_range(content_host_t* host,
+int vfs_host_writeback_range(content_host_t* host,
                                 uint64_t off_lo, uint64_t off_hi)
 {
     if (host == nullptr) {
-        return ummu_fetch_page_error(UMMU_FETCH_INVALID_PARAM);
+        return -EINVAL;
     }
     if (off_lo >= off_hi) {
-        return ummu_fetch_page_success();
+        return 0;
     }
     if (host->ops == nullptr || host->ops->sync == nullptr) {
         /* 旧 ops / 无回写能力宿主：零行为变化。 */
-        return ummu_fetch_page_success();
+        return 0;
     }
 
     const uint64_t t_lo = off_lo & ~kPageMask;
     const uint64_t t_hi = (off_hi == UINT64_MAX)
                               ? UINT64_MAX
                               : wb_align_up_sat(off_hi);
-    if (t_lo >= t_hi) return ummu_fetch_page_success();
+    if (t_lo >= t_hi) return 0;
 
-    KURD_t first_err{};
+    int first_err = 0;
     bool failed = false;
 
     /* 1) 路径 B：先扫 PTE dirty 位补标脏（两段式内部自持/释放 host.lock）。 */
-    KURD_t dk = ummu_mark_dirty_from_ptes(host, t_lo, t_hi);
-    if (error_kurd(dk)) {
+    const int dk = ummu_mark_dirty_from_ptes(host, t_lo, t_hi);
+    if (dk < 0) {
         first_err = dk;
         failed = true;
     }
@@ -160,8 +160,8 @@ KURD_t vfs_host_writeback_range(content_host_t* host,
 
         for (uint32_t i = 0; i < n; ++i) {
             chunk* c = batch[i].c;
-            const KURD_t sk = host->ops->sync(host, batch[i].off, c);
-            const bool ok = !error_kurd(sk);
+            const int sk = host->ops->sync(host, batch[i].off, c);
+            const bool ok = sk >= 0;
             wb_finish_one(host, c, ok);
             if (!ok && !failed) {
                 first_err = sk;
@@ -170,13 +170,13 @@ KURD_t vfs_host_writeback_range(content_host_t* host,
         }
     }
 
-    return failed ? first_err : ummu_fetch_page_success();
+    return failed ? first_err : 0;
 }
 
-KURD_t vfs_host_evict_chunk(content_host_t* host, uint64_t off)
+int vfs_host_evict_chunk(content_host_t* host, uint64_t off)
 {
     if (host == nullptr || (off & kPageMask) != 0) {
-        return ummu_fetch_page_error(UMMU_FETCH_INVALID_PARAM);
+        return -EINVAL;
     }
 
     /* 先确定 chunk 覆盖范围（读锁内短拷贝 order；不存在直接成功空操作）。 */
@@ -187,10 +187,10 @@ KURD_t vfs_host_evict_chunk(content_host_t* host, uint64_t off)
         uint64_t found_off = 0;
         chunk* c = content_host_tree(host)->pages.find_with_key(off, &found_off);
         if (c == nullptr || found_off != off) {
-            return ummu_fetch_page_success();
+            return 0;
         }
         if (c->order() > 18) {
-            return ummu_fetch_page_error(UMMU_FETCH_PAGE_BAD_OFFSET);
+            return -EINVAL;
         }
         cbytes = kPageSize << c->order();
         probe = c;
@@ -198,13 +198,13 @@ KURD_t vfs_host_evict_chunk(content_host_t* host, uint64_t off)
     (void)probe;
 
     /* 路径 B：驱逐前先扫该 chunk 覆盖页的 PTE D 位补脏。 */
-    KURD_t dk = ummu_mark_dirty_from_ptes(host, off, wb_add_sat(off, cbytes));
-    if (error_kurd(dk)) return dk;
+    const int dk = ummu_mark_dirty_from_ptes(host, off, wb_add_sat(off, cbytes));
+    if (dk < 0) return dk;
 
     /* 可能经历一次 sync；用循环处理“写回成功后复核”与竞态防护。 */
     for (;;) {
         if (host->ops == nullptr) {
-            return ummu_fetch_page_error(UMMU_FETCH_PAGE_INODE_UNSUPPORTED);
+            return -EOPNOTSUPP;
         }
 
         chunk* target = nullptr;
@@ -212,25 +212,24 @@ KURD_t vfs_host_evict_chunk(content_host_t* host, uint64_t off)
         {
             spinlock_interrupt_about_guard g(host->lock);
             chunk* c = content_host_tree(host)->pages.find_with_key(off, nullptr);
-            if (c == nullptr) return ummu_fetch_page_success();
+            if (c == nullptr) return 0;
 
             if (c->state() == ummu::chunk_state::borrowed) {
-                return ummu_fetch_page_error(UMMU_FETCH_PAGE_NOT_BACKED);
+                return -EFAULT;
             }
             if (c->state() != ummu::chunk_state::resident ||
                 c->real_address == 0) {
-                return ummu_fetch_page_error(UMMU_FETCH_PAGE_NOT_BACKED);
+                return -EFAULT;
             }
             if (c->has_flag(ummu::chunk_flags::kWriteback) ||
                 c->pin_count != 0) {
                 /* busy：拒绝且不改任何状态。 */
-                return ummu_fetch_page_error(UMMU_FETCH_PAGE_NOT_BACKED);
+                return -EFAULT;
             }
 
             if (c->has_flag(ummu::chunk_flags::kDirty)) {
                 if (host->ops->sync == nullptr) {
-                    return ummu_fetch_page_error(
-                        UMMU_FETCH_PAGE_INODE_UNSUPPORTED);
+                    return -EOPNOTSUPP;
                 }
                 c->clear_flag(ummu::chunk_flags::kDirty);
                 c->add_flag(ummu::chunk_flags::kWriteback);
@@ -243,8 +242,8 @@ KURD_t vfs_host_evict_chunk(content_host_t* host, uint64_t off)
         }
 
         if (need_sync) {
-            const KURD_t sk = host->ops->sync(host, off, target);
-            const bool ok = !error_kurd(sk);
+            const int sk = host->ops->sync(host, off, target);
+            const bool ok = sk >= 0;
             wb_finish_one(host, target, ok);
             if (!ok) return sk;   /* 失败不丢帧、dirty 已恢复 */
             /* 写回成功：回环重新校验（期间可能有新写置脏 / 新 pin / 摘除）。 */
@@ -259,22 +258,22 @@ KURD_t vfs_host_evict_chunk(content_host_t* host, uint64_t off)
             chunk* c = content_host_tree(host)->pages.find_with_key(off,
                                                                    &found_off);
             if (c == nullptr || found_off != off) {
-                return ummu_fetch_page_success();
+                return 0;
             }
             if (c->state() != ummu::chunk_state::resident ||
                 c->real_address == 0) {
-                return ummu_fetch_page_error(UMMU_FETCH_PAGE_NOT_BACKED);
+                return -EFAULT;
             }
             if (c->has_flag(ummu::chunk_flags::kWriteback) ||
                 c->pin_count != 0 ||
                 c->has_flag(ummu::chunk_flags::kDirty)) {
                 /* 期间又变脏/被 pin/在途回写：保留，不丢帧。 */
-                return ummu_fetch_page_success();
+                return 0;
             }
             removed = content_host_tree(host)->pages.erase(off);
         }
         wb_free_chunk_frame_and_record(removed);
-        return ummu_fetch_page_success();
+        return 0;
     }
 }
 
@@ -285,46 +284,37 @@ KURD_t vfs_host_evict_chunk(content_host_t* host, uint64_t off)
 int vfs_host_msync_range(content_host_t* host, uint64_t off_lo,
                          uint64_t off_hi, bool invalidate)
 {
-    if (host == nullptr) return -static_cast<int>(EINVAL_V);
+    if (host == nullptr) return -EINVAL;
     if (off_lo >= off_hi) return 0;
 
     /* 路径 B：PTE D 扫描补脏（失败仍继续尝试回写已标脏页，但记录首错）。 */
     bool failed = false;
-    KURD_t first{};
-    const KURD_t dk = ummu_mark_dirty_from_ptes(host, off_lo, off_hi);
-    if (error_kurd(dk)) {
-        failed = true;
-        first = dk;
-    }
-    const KURD_t wk = vfs_host_writeback_range(host, off_lo, off_hi);
-    if (error_kurd(wk) && !failed) {
-        failed = true;
-        first = wk;
-    }
-    if (failed) return -static_cast<int>(EIO_V);
+    const int dk = ummu_mark_dirty_from_ptes(host, off_lo, off_hi);
+    if (dk < 0) failed = true;
+    const int wk = vfs_host_writeback_range(host, off_lo, off_hi);
+    if (wk < 0) failed = true;
+    if (failed) return -EIO;
 
     if (!invalidate) return 0;
 
     /* MS_INVALIDATE：同步成功后先撤该 host 区间的 PTE/TLB（避免丢帧后用户
      * 仍持有指向已释放物理帧的 PTE），再对剩余 resident chunk 逐个 evict。
      * evict 自身对脏页先 sync 成功再丢（失败不丢帧），这里任何失败返回 -EIO。 */
-    const KURD_t uk = ummu_host_unmap_range(host, off_lo, off_hi);
-    if (error_kurd(uk)) return -static_cast<int>(EIO_V);
+    const int uk = ummu_host_unmap_range(host, off_lo, off_hi);
+    if (uk < 0) return -EIO;
 
     constexpr uint32_t kEvictBatch = 16;
     uint64_t cursor = off_lo;
     for (;;) {
         ummu_resident_snap batch[kEvictBatch];
-        KURD_t sk{};
-        const uint32_t n = ummu_host_scan_resident(host, off_lo, off_hi,
-                                                   &cursor, batch,
-                                                   kEvictBatch, &sk);
-        if (error_kurd(sk)) return -static_cast<int>(EIO_V);
+        const int n = ummu_host_scan_resident(host, off_lo, off_hi,
+                                              &cursor, batch, kEvictBatch);
+        if (n < 0) return -EIO;
         if (n == 0) break;
-        for (uint32_t i = 0; i < n; ++i) {
+        for (int i = 0; i < n; ++i) {
             ummu_chunk_put(host, batch[i].c, 0);
-            const KURD_t ek = vfs_host_evict_chunk(host, batch[i].off);
-            if (error_kurd(ek)) return -static_cast<int>(EIO_V);
+            const int ek = vfs_host_evict_chunk(host, batch[i].off);
+            if (ek < 0) return -EIO;
         }
         if (cursor >= off_hi) break;
     }
@@ -348,11 +338,10 @@ void vfs_host_note_writable_range(content_host_t* host, uint64_t off_lo,
     uint64_t cursor = lo;
     for (;;) {
         ummu_resident_snap batch[kBatch];
-        KURD_t sk{};
-        const uint32_t n = ummu_host_scan_resident(host, lo, hi, &cursor,
-                                                   batch, kBatch, &sk);
-        if (error_kurd(sk) || n == 0) break;
-        for (uint32_t i = 0; i < n; ++i) {
+        const int n = ummu_host_scan_resident(host, lo, hi, &cursor,
+                                              batch, kBatch);
+        if (n <= 0) break;
+        for (int i = 0; i < n; ++i) {
             const uint64_t pages =
                 (batch[i].c->order() > 18)
                     ? 1ULL

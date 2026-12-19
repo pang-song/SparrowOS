@@ -27,30 +27,14 @@
 #include "ummu/fault.h"
 
 #include <stdint.h>
+#include <cerrno>
 
 #include "memory/AddresSpace.h"          /* AddressSpace / vm_interval / pgaccess */
 #include "memory/main_phyaddr_access_window.h"   /* PHYACC_VA（文件尾前缀拷贝） */
 #include "ummu/ummu.h"                    /* interval / proxy / fetch_page */
 #include "ummu/ensure.h"                  /* ummu_faultin_page（可返回补页核心） */
-#include "abi/os_error_definitions.h"     /* KURD_t / module_code / result_code */
 
 namespace {
-
-/* ── 「命中 VMA 却无绑定」的 EFAULT 类 KURD（草案，待设计方编入 UMMU 事件表）──
- * module / location 与 src/ummu/ummu.cpp 的 UMMU 拓扑一致（VMM + 34）；
- * event 8 是 fault 路径自用码，reason 直接取 errno EFAULT(14)，
- * 只用于 kill 时留证（ummu_fault_kill_current 只打印 kurd_get_raw）。 */
-constexpr uint8_t  UMMU_LOCATION_CODE = 34;
-constexpr uint8_t  UMMU_EVENT_FAULT   = 8;
-constexpr uint16_t ERRNO_EFAULT       = 14;
-
-KURD_t fault_efault_kurd()
-{
-    /* 7 参构造：result, reason, module_code, mod_loc, event, level, domain */
-    return KURD_t(result_code::FAIL, ERRNO_EFAULT, module_code::VMM,
-                  UMMU_LOCATION_CODE, UMMU_EVENT_FAULT,
-                  level_code::ERROR, err_domain::USER);
-}
 
 /* S3b：present 写 fault 放行后的 handler 验证（draft §3.5）。
  * 只接受 CONTENT_PRIVATE_FILE 绑定下：
@@ -81,7 +65,7 @@ bool present_write_target_valid(content_host_t* h, uint64_t off)
     /* ── 1. 找本次故障地址命中的绑定；没有绑定 = 该 VMA 不可缺页 → EFAULT ── */
     binding_t* b = ctx->interval->find_binding(ctx->vaddr);
     if (b == nullptr) {
-        ummu_fault_kill_current(ctx, fault_efault_kurd());
+        ummu_fault_kill_current(ctx, -EFAULT);
     }
 
     /* ── 2. 快照 binding / interval 的值，交给可返回的补页核心 ──
@@ -95,7 +79,7 @@ bool present_write_target_valid(content_host_t* h, uint64_t off)
         const uint64_t off =
             (ctx->vaddr - b->vbase + b->host_off) & ~0xFFFull;
         if (!present_write_target_valid(b->host, off)) {
-            ummu_fault_kill_current(ctx, fault_efault_kurd());
+            ummu_fault_kill_current(ctx, -EFAULT);
         }
     }
 
@@ -111,8 +95,8 @@ bool present_write_target_valid(content_host_t* h, uint64_t off)
     req.write_fault = write_fault;
 
     ummu_chunk_map_result res{};
-    KURD_t mk = ummu_faultin_page(&req, &res);
-    if (error_kurd(mk)) {
+    const int mk = ummu_faultin_page(&req, &res);
+    if (mk < 0) {
         ummu_fault_kill_current(ctx, mk);
     }
 
