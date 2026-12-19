@@ -45,9 +45,15 @@ struct wb_snap {
     chunk* c = nullptr;
 };
 
-/* 锁内把候选 chunk 从 dirty 快照到 writeback 协议；返回本批数量并推进 cursor。 */
+struct wb_batch {
+    wb_snap  items[kWritebackBatch];
+    uint32_t count;
+};
+
+/* 锁内把候选 chunk 从 dirty 快照到 writeback 协议；返回本批数量并推进 cursor。
+ * 不直接对外返回错误；容量由 wb_batch::items 固定为 kWritebackBatch。 */
 uint32_t wb_collect_locked(content_host_t* host, uint64_t t_hi,
-                           uint64_t* cursor, wb_snap* out, uint32_t cap)
+                           uint64_t* cursor, wb_batch* batch)
 {
     uint32_t n = 0;
     if (*cursor >= t_hi) return 0;
@@ -56,7 +62,7 @@ uint32_t wb_collect_locked(content_host_t* host, uint64_t t_hi,
     const uint64_t len = t_hi - scan_from;
 
     tree->pages.for_each_range(scan_from, len, [&](uint64_t off, chunk& c) {
-        if (n >= cap) return false;
+        if (n >= kWritebackBatch) return false;
         if (off >= t_hi) return false;
         const uint64_t cbytes = (c.order() > 18)
                                     ? kPageSize
@@ -83,11 +89,12 @@ uint32_t wb_collect_locked(content_host_t* host, uint64_t t_hi,
         c.clear_flag(ummu::chunk_flags::kDirty);
         c.add_flag(ummu::chunk_flags::kWriteback);
         ++c.pin_count;
-        out[n].off = off;
-        out[n].c = &c;
+        batch->items[n].off = off;
+        batch->items[n].c = &c;
         ++n;
         return true;
     });
+    batch->count = n;
     return n;
 }
 
@@ -151,17 +158,17 @@ int vfs_host_writeback_range(content_host_t* host,
     uint64_t cursor = t_lo;
     for (;;) {
         if (cursor >= t_hi) break;
-        wb_snap batch[kWritebackBatch];
+        wb_batch batch{};
         uint32_t n = 0;
         {
             spinlock_interrupt_about_guard g(host->lock);
-            n = wb_collect_locked(host, t_hi, &cursor, batch, kWritebackBatch);
+            n = wb_collect_locked(host, t_hi, &cursor, &batch);
         }
         if (n == 0) break;   /* 区间剩余条目全部跳过/无候选 */
 
         for (uint32_t i = 0; i < n; ++i) {
-            chunk* c = batch[i].c;
-            const int sk = host->ops->sync(host, batch[i].off, c);
+            chunk* c = batch.items[i].c;
+            const int sk = host->ops->sync(host, batch.items[i].off, c);
             const bool ok = sk >= 0;
             wb_finish_one(host, c, ok);
             if (!ok && !failed) {
