@@ -1625,8 +1625,8 @@ int64_t do_rename(process* p, x64_standard_context_v2* frame)
     /* 两个 base 各自独立：old 相对 old 的 cwd 快照，new 相对 new 的。
      * 同一 cwd 时就是两份等价快照，不做「同 cwd 只取一份」的优化（D-d 口径：
      * 没有测量数据不加复杂度；两份快照各 2 次原子加，可忽略）。 */
-    const int ret = vfs_rename(p->view, d.base_old, d.path_old,
-                               d.base_new, d.path_new, 0);
+    const int ret = vfs_rename(p->view, {d.base_old, d.path_old},
+                               {d.base_new, d.path_new}, 0);
     usys_dual_release(&d);
     return ret;
 }
@@ -1644,8 +1644,8 @@ int64_t do_link(process* p, x64_standard_context_v2* frame)
                                        new_uva, "link", true, &d);
     if (ck < 0) return ck;
 
-    const int ret = vfs_link(p->view, d.base_old, d.path_old,
-                             d.base_new, d.path_new);
+    const int ret = vfs_link(p->view, {d.base_old, d.path_old},
+                             {d.base_new, d.path_new});
     usys_dual_release(&d);
     return ret;
 }
@@ -1704,7 +1704,7 @@ int64_t do_readlink(process* p, x64_standard_context_v2* frame)
     const uint64_t cap =
         (bufsiz < (uint64_t)sizeof kbuf) ? bufsiz : (uint64_t)sizeof kbuf;
 
-    const int n = vfs_readlink(p->view, base, path, kbuf, (uint32_t)cap);
+    const int n = vfs_readlink(p->view, {base, path}, kbuf, (uint32_t)cap);
     if (have_snap) path_put(cwd_snap);
     if (n < 0) {
         pr_warn("[usys] readlink: vfs_readlink(%s) failed (%d)\n", path, n);

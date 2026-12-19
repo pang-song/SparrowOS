@@ -35,10 +35,14 @@
 
 struct vfs_view_t;
 
-/* old_path 相对 old_base、new_path 相对 new_base（base == nullptr = view 根）。
- * 成功 0；失败 -errno。 */
-int vfs_rename(vfs_view_t* view, const path_t* old_base, const char* old_path,
-               const path_t* new_base, const char* new_path, uint32_t flags);
+/* old_at/new_at 各自的 path 相对 base（base == nullptr = view 根）。
+ * 成功 0，失败负 errno：-EINVAL 参数/名字为 "."/".."/目录后代；-ENOENT 源或父
+ * 不存在；-EEXIST NOREPLACE 命中；-EXDEV 父目录跨 sb；-EBUSY 挂载点；-ENOTDIR/
+ * -EISDIR 类型不匹配；-EOPNOTSUPP flags 非白名单或后端无 rename；-ENOMEM 分配
+ * 名字副本失败；以及后端透传（如 -ENOTEMPTY）。失败时 dentry 状态不变，无副作用。
+ * 不可重试需修正路径/flags。 */
+int vfs_rename(vfs_view_t* view, const vfs_path_at_t& old_at,
+               const vfs_path_at_t& new_at, uint32_t flags);
 
 /* ── 硬链接（M4-4）──
  * old_path 必须是已存在的**非目录正项**；new_path 的最后一段必须不存在。
@@ -53,8 +57,8 @@ int vfs_rename(vfs_view_t* view, const path_t* old_base, const char* old_path,
  *   · 后端成功后才实例化目标 dentry：它接管源 inode 的一个**额外引用**
  *     （目录条目自己那份引用仍由后端持有）；后端失败时负项保持原样。
  * 错误码口径：0 / -errno。 */
-int vfs_link(vfs_view_t* view, const path_t* old_base, const char* old_path,
-             const path_t* new_base, const char* new_path);
+int vfs_link(vfs_view_t* view, const vfs_path_at_t& old_at,
+             const vfs_path_at_t& new_at);
 
 /* ── 符号链接（M5-1）──
  * 契约来源：结构草案 §5.2「symlink / readlink」、§3.4（目标存页树，Q9）。 */
@@ -78,6 +82,9 @@ int vfs_symlink(vfs_view_t* view, const path_t* base, const char* path,
  *   · 最终不是 LNK（含不存在 / 目录 / 普通文件）→ -EINVAL；
  *   · `bufsiz == 0` → -EINVAL；
  *   · 拷贝 `min(i_size, bufsiz)` 字节，**不追加 NUL**；
- *   · 成功返回拷贝字节数（≥ 0），失败 -errno（ENOENT/EINVAL/EOPNOTSUPP）。 */
-int vfs_readlink(vfs_view_t* view, const path_t* base, const char* path,
+ *   · 成功返回拷贝字节数（≥ 0），失败 -errno（-EINVAL 参数/非 LNK、
+ *     -ENOENT 不存在、-ENOTDIR/-ENAMETOOLONG/-ELOOP/-ENOMEM walk 透传、
+ *     -EOPNOTSUPP 后端无 readlink）；失败不写 buf（除后端自己行为），无副作用；
+ *     不可重试需修正路径/缓冲容量。 */
+int vfs_readlink(vfs_view_t* view, const vfs_path_at_t& at,
                  char* buf, uint32_t bufsiz);

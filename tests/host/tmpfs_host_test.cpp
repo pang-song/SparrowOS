@@ -1243,7 +1243,7 @@ static void test_rename()
         dentry_t* d_old = d_lookup(sb, root_d, "a", 1);
         check(d_old != nullptr, "rename: /a cached before rename");
 
-        check(vfs_rename(view, nullptr, "/a", nullptr, "/b", 0) == 0,
+        check(vfs_rename(view, {nullptr, "/a"}, {nullptr, "/b"}, 0) == 0,
               "rename: same-dir /a -> /b -> 0");
         check(rename_walk_inode(view, "/a") == nullptr,
               "rename: old path /a is gone");
@@ -1286,7 +1286,7 @@ static void test_rename()
         if (f) { check(vfs_write(f, "moved", 5) == 5, "rename: write /d1/f");
                  vfs_file_put(f); }
 
-        check(vfs_rename(view, nullptr, "/d1/f", nullptr, "/d2/f", 0) == 0,
+        check(vfs_rename(view, {nullptr, "/d1/f"}, {nullptr, "/d2/f"}, 0) == 0,
               "rename: cross-dir file move -> 0");
         check(rename_walk_inode(view, "/d1/f") == nullptr,
               "rename: /d1/f gone after move");
@@ -1312,7 +1312,7 @@ static void test_rename()
         check(d1 && d1->i_nlink == 3, "rename: /d1 nlink == 3 with subdir");
         check(d2 && d2->i_nlink == 2, "rename: /d2 nlink == 2 before move");
 
-        check(vfs_rename(view, nullptr, "/d1/sub", nullptr, "/d2/sub", 0) == 0,
+        check(vfs_rename(view, {nullptr, "/d1/sub"}, {nullptr, "/d2/sub"}, 0) == 0,
               "rename: cross-dir dir move -> 0");
         d1 = rename_walk_inode(view, "/d1");
         d2 = rename_walk_inode(view, "/d2");
@@ -1337,7 +1337,7 @@ static void test_rename()
         check(vfs_write(d, "dst", 3) == 3, "rename: write dst");
 
         const uint32_t nr_before = info->nr_inodes;
-        check(vfs_rename(view, nullptr, "/d1/src", nullptr, "/d1/dst", 0) == 0,
+        check(vfs_rename(view, {nullptr, "/d1/src"}, {nullptr, "/d1/dst"}, 0) == 0,
               "rename: replace file -> 0");
 
         /* 目标旧 inode 仍被打开 fd 钉住：nlink=0 但不销毁。 */
@@ -1385,7 +1385,7 @@ static void test_rename()
                  vfs_file_put(q); }
 
         const uint32_t nr2 = info->nr_inodes;
-        check(vfs_rename(view, nullptr, "/d2/p", nullptr, "/d2/q", 0) == 0,
+        check(vfs_rename(view, {nullptr, "/d2/p"}, {nullptr, "/d2/q"}, 0) == 0,
               "rename: replace unopened file -> 0");
         check_u64(info->nr_inodes, nr2 - 1,
                   "rename: replaced inode destroyed immediately");
@@ -1402,21 +1402,21 @@ static void test_rename()
               "rename: create /d1/exists");
         if (b) vfs_file_put(b);
 
-        check(vfs_rename(view, nullptr, "/d1/nr", nullptr, "/d1/exists",
-                         RENAME_NOREPLACE) == E_EXIST,
+        check(vfs_rename(view, {nullptr, "/d1/nr"},
+                         {nullptr, "/d1/exists"}, RENAME_NOREPLACE) == E_EXIST,
               "rename: RENAME_NOREPLACE -> -EEXIST");
         check(rename_walk_inode(view, "/d1/nr") != nullptr,
               "rename: NOREPLACE keeps source");
 
-        check(vfs_rename(view, nullptr, "/d1/nr", nullptr, "/d1/exists",
-                         RENAME_EXCHANGE) == E_NOTSUPP,
+        check(vfs_rename(view, {nullptr, "/d1/nr"},
+                         {nullptr, "/d1/exists"}, RENAME_EXCHANGE) == E_NOTSUPP,
               "rename: RENAME_EXCHANGE -> -EOPNOTSUPP");
-        check(vfs_rename(view, nullptr, "/d1/missing", nullptr, "/d1/x", 0)
+        check(vfs_rename(view, {nullptr, "/d1/missing"}, {nullptr, "/d1/x"}, 0)
                   == E_NOENT,
               "rename: missing source -> -ENOENT");
-        check(vfs_rename(view, nullptr, "/d1/.", nullptr, "/d1/x", 0) == E_INVAL,
+        check(vfs_rename(view, {nullptr, "/d1/."}, {nullptr, "/d1/x"}, 0) == E_INVAL,
               "rename: source \".\" -> -EINVAL");
-        check(vfs_rename(view, nullptr, "/d1/nr", nullptr, "/d1/..", 0) == E_INVAL,
+        check(vfs_rename(view, {nullptr, "/d1/nr"}, {nullptr, "/d1/.."}, 0) == E_INVAL,
               "rename: target \"..\" -> -EINVAL");
     }
 
@@ -1424,9 +1424,9 @@ static void test_rename()
     {
         check(vfs_mkdir(view, nullptr, "/d", 0755) == 0, "rename: mkdir /d");
         check(vfs_mkdir(view, nullptr, "/d/sub", 0755) == 0, "rename: mkdir /d/sub");
-        check(vfs_rename(view, nullptr, "/d", nullptr, "/d/sub", 0) == E_INVAL,
+        check(vfs_rename(view, {nullptr, "/d"}, {nullptr, "/d/sub"}, 0) == E_INVAL,
               "rename: dir into own descendant -> -EINVAL");
-        check(vfs_rename(view, nullptr, "/d", nullptr, "/d", 0) == 0,
+        check(vfs_rename(view, {nullptr, "/d"}, {nullptr, "/d"}, 0) == 0,
               "rename: same path -> 0");
         inode_t* d = rename_walk_inode(view, "/d");
         check(d && SPARROW_S_ISDIR(d->i_mode), "rename: /d still a directory");
@@ -1445,14 +1445,14 @@ static void test_rename()
                   "rename: create /x");
             if (x) vfs_file_put(x);
 
-            check(vfs_rename(view, nullptr, "/x", nullptr, "/m/x", 0) == E_XDEV,
+            check(vfs_rename(view, {nullptr, "/x"}, {nullptr, "/m/x"}, 0) == E_XDEV,
                   "rename: root -> submount sb -> -EXDEV");
 
             file_t* mx = nullptr;
             check(vfs_open(view, nullptr, "/m/x", O_CREAT | O_RDWR, 0644, &mx) == 0,
                   "rename: create /m/x");
             if (mx) vfs_file_put(mx);
-            check(vfs_rename(view, nullptr, "/m/x", nullptr, "/x", 0) == E_XDEV,
+            check(vfs_rename(view, {nullptr, "/m/x"}, {nullptr, "/x"}, 0) == E_XDEV,
                   "rename: submount sb -> root -> -EXDEV");
             check(vfs_unlink(view, nullptr, "/m/x") == 0, "rename: unlink /m/x");
 
@@ -1471,14 +1471,14 @@ static void test_rename()
         check(vfs_mkdir(view, nullptr, "/xdir", 0755) == 0,
               "rename: mkdir /xdir");
         if (sub) {
-            check(vfs_rename(view, nullptr, "/xdir", nullptr, "/mp", 0) == E_BUSY,
+            check(vfs_rename(view, {nullptr, "/xdir"}, {nullptr, "/mp"}, 0) == E_BUSY,
                   "rename: target mountpoint -> -EBUSY");
-            check(vfs_rename(view, nullptr, "/mp", nullptr, "/mp2", 0) == E_BUSY,
+            check(vfs_rename(view, {nullptr, "/mp"}, {nullptr, "/mp2"}, 0) == E_BUSY,
                   "rename: source mountpoint -> -EBUSY");
 
             sub->mnt_sb->s_root->d_inode->i_nlink = 0;
             check(vfs_umount(view, sub) == 0, "rename: umount /mp -> 0");
-            check(vfs_rename(view, nullptr, "/xdir", nullptr, "/mp", 0) == 0,
+            check(vfs_rename(view, {nullptr, "/xdir"}, {nullptr, "/mp"}, 0) == 0,
                   "rename: mountpoint name usable after umount");
         }
     }
@@ -1499,11 +1499,11 @@ static void test_rename()
         if (nf) vfs_file_put(nf);
         check(vfs_mkdir(view, nullptr, "/src", 0755) == 0, "rename: mkdir /src");
 
-        check(vfs_rename(view, nullptr, "/file", nullptr, "/dir", 0) == E_ISDIR,
+        check(vfs_rename(view, {nullptr, "/file"}, {nullptr, "/dir"}, 0) == E_ISDIR,
               "rename: file over dir -> -EISDIR");
-        check(vfs_rename(view, nullptr, "/dir", nullptr, "/file", 0) == E_NOTDIR,
+        check(vfs_rename(view, {nullptr, "/dir"}, {nullptr, "/file"}, 0) == E_NOTDIR,
               "rename: dir over file -> -ENOTDIR");
-        check(vfs_rename(view, nullptr, "/src", nullptr, "/nonempty", 0)
+        check(vfs_rename(view, {nullptr, "/src"}, {nullptr, "/nonempty"}, 0)
                   == E_NOTEMPTY,
               "rename: dir over non-empty dir -> -ENOTEMPTY");
     }
@@ -1529,7 +1529,7 @@ static void test_rename()
         if (from) { check(vfs_write(from, "cc", 2) == 2, "rename: write from");
                     vfs_file_put(from); }
 
-        check(vfs_rename(view, nullptr, "/d1/from", nullptr, "/d1/tgt", 0) == 0,
+        check(vfs_rename(view, {nullptr, "/d1/from"}, {nullptr, "/d1/tgt"}, 0) == 0,
               "rename: onto cached negative -> 0");
 
         dentry_t* pos = d_lookup(sb, pd1.dentry, "tgt", 3);
@@ -1643,7 +1643,7 @@ static void test_link()
           "link: /l/g has a negative dentry before link");
 
     // ── 2. link：不分配 inode，目标名原地转正 ──
-    check(vfs_link(view, nullptr, "/l/f", nullptr, "/l/g") == 0,
+    check(vfs_link(view, {nullptr, "/l/f"}, {nullptr, "/l/g"}) == 0,
           "link: /l/f -> /l/g -> 0");
     check_u64(info->nr_inodes, 3, "link: link allocates no inode");
 
@@ -1729,21 +1729,21 @@ static void test_link()
         if (b) vfs_file_put(b);
 
         check(vfs_mkdir(view, nullptr, "/ld", 0755) == 0, "link: mkdir /ld");
-        check(vfs_link(view, nullptr, "/ld", nullptr, "/ld2") == E_PERM,
+        check(vfs_link(view, {nullptr, "/ld"}, {nullptr, "/ld2"}) == E_PERM,
               "link: directory source -> -EPERM");
-        check(vfs_link(view, nullptr, "/l/a", nullptr, "/l/b") == E_EXIST,
+        check(vfs_link(view, {nullptr, "/l/a"}, {nullptr, "/l/b"}) == E_EXIST,
               "link: existing target -> -EEXIST");
-        check(vfs_link(view, nullptr, "/l/a", nullptr, "/l/a") == E_EXIST,
+        check(vfs_link(view, {nullptr, "/l/a"}, {nullptr, "/l/a"}) == E_EXIST,
               "link: same name -> -EEXIST");
-        check(vfs_link(view, nullptr, "/l/nope", nullptr, "/l/x") == E_NOENT,
+        check(vfs_link(view, {nullptr, "/l/nope"}, {nullptr, "/l/x"}) == E_NOENT,
               "link: missing source -> -ENOENT");
-        check(vfs_link(view, nullptr, "/l/a", nullptr, "/nodir/x") == E_NOENT,
+        check(vfs_link(view, {nullptr, "/l/a"}, {nullptr, "/nodir/x"}) == E_NOENT,
               "link: missing new parent -> -ENOENT");
-        check(vfs_link(view, nullptr, "/l/a", nullptr, "/l/.") == E_INVAL,
+        check(vfs_link(view, {nullptr, "/l/a"}, {nullptr, "/l/."}) == E_INVAL,
               "link: target \".\" -> -EINVAL");
-        check(vfs_link(view, nullptr, "/l/a", nullptr, "/l/..") == E_INVAL,
+        check(vfs_link(view, {nullptr, "/l/a"}, {nullptr, "/l/.."}) == E_INVAL,
               "link: target \"..\" -> -EINVAL");
-        check(vfs_link(view, nullptr, "/l/.", nullptr, "/l/x") == E_INVAL,
+        check(vfs_link(view, {nullptr, "/l/."}, {nullptr, "/l/x"}) == E_INVAL,
               "link: source \".\" -> -EINVAL");
 
         // nlink 满：手工把计数顶到上限（宿主可直接改），失败后恢复
@@ -1752,7 +1752,7 @@ static void test_link()
         if (ia) {
             const uint32_t saved = ia->i_nlink;
             ia->i_nlink = static_cast<uint32_t>(UINT32_MAX);
-            check(vfs_link(view, nullptr, "/l/a", nullptr, "/l/full") == E_MLINK,
+            check(vfs_link(view, {nullptr, "/l/a"}, {nullptr, "/l/full"}) == E_MLINK,
                   "link: nlink == UINT32_MAX -> -EMLINK");
             ia->i_nlink = saved;
         }
@@ -1766,7 +1766,7 @@ static void test_link()
         check(vfs_mount_tmpfs(view, "/m", &sopts, &sub) == 0,
               "link: mount /m -> 0");
         if (sub) {
-            check(vfs_link(view, nullptr, "/l/a", nullptr, "/m/a") == E_XDEV,
+            check(vfs_link(view, {nullptr, "/l/a"}, {nullptr, "/m/a"}) == E_XDEV,
                   "link: root file -> submount sb -> -EXDEV");
             sub->mnt_sb->s_root->d_inode->i_nlink = 0;
             check(vfs_umount(view, sub) == 0, "link: umount /m -> 0");
@@ -1841,7 +1841,7 @@ static void test_symlink()
           "sym: symlink /f -> /link");
     {
         char buf[64] = {};
-        const int n = vfs_readlink(view, nullptr, "/link", buf, sizeof(buf));
+        const int n = vfs_readlink(view, {nullptr, "/link"}, buf, sizeof(buf));
         check(n == 2, "sym: readlink /link returns 2 bytes");
         check(n == 2 && std::memcmp(buf, "/f", 2) == 0,
               "sym: readlink /link == \"/f\" (no NUL appended)");
@@ -1866,7 +1866,7 @@ static void test_symlink()
           "sym: symlink ../f -> /d/r");
     {
         char buf[64] = {};
-        const int n = vfs_readlink(view, nullptr, "/d/r", buf, sizeof(buf));
+        const int n = vfs_readlink(view, {nullptr, "/d/r"}, buf, sizeof(buf));
         check(n == 4 && std::memcmp(buf, "../f", 4) == 0,
               "sym: readlink /d/r == \"../f\"");
 
@@ -1930,7 +1930,7 @@ static void test_symlink()
         check(df == nullptr, "sym: dangling open clears *out");
 
         char buf[64] = {};
-        const int n = vfs_readlink(view, nullptr, "/dang", buf, sizeof(buf));
+        const int n = vfs_readlink(view, {nullptr, "/dang"}, buf, sizeof(buf));
         check(n == 5 && std::memcmp(buf, "/nope", 5) == 0,
               "sym: dangling link still readable");
     }
@@ -2028,15 +2028,15 @@ static void test_symlink()
     // ── 6. readlink 错误面 / 短缓冲前缀 ──
     {
         char buf[64] = {};
-        check(vfs_readlink(view, nullptr, "/f", buf, sizeof(buf)) == E_INVAL,
+        check(vfs_readlink(view, {nullptr, "/f"}, buf, sizeof(buf)) == E_INVAL,
               "sym: readlink regular file -> -EINVAL");
-        check(vfs_readlink(view, nullptr, "/link", buf, 0) == E_INVAL,
+        check(vfs_readlink(view, {nullptr, "/link"}, buf, 0) == E_INVAL,
               "sym: readlink bufsiz 0 -> -EINVAL");
-        check(vfs_readlink(view, nullptr, "/nope", buf, sizeof(buf)) == E_NOENT,
+        check(vfs_readlink(view, {nullptr, "/nope"}, buf, sizeof(buf)) == E_NOENT,
               "sym: readlink missing path -> -ENOENT");
 
         char small[1] = {};
-        const int n = vfs_readlink(view, nullptr, "/link", small, 1);
+        const int n = vfs_readlink(view, {nullptr, "/link"}, small, 1);
         check(n == 1 && small[0] == '/',
               "sym: readlink short buffer copies only the prefix");
     }
@@ -2542,7 +2542,7 @@ static void test_getdents()
         check(x_ino != 0, "dir: /x ino");
 
         /* 跨父移动目录：/a -> /x/a，`..` 必须跟到 /x。 */
-        check(vfs_rename(view, nullptr, "/a", nullptr, "/x/a", 0) == 0,
+        check(vfs_rename(view, {nullptr, "/a"}, {nullptr, "/x/a"}, 0) == 0,
               "dir: rename /a -> /x/a");
 
         file_t* m = getdents_open_dir(view, "/x/a");
@@ -2696,7 +2696,7 @@ static void test_cwd()
     }
 
     /* ── 3. 重命名 cwd：/a → /b，cwd 的父链跟着 d_move ── */
-    check(vfs_rename(view, &cwd, "/a", &cwd, "/b", 0) == 0,
+    check(vfs_rename(view, {&cwd, "/a"}, {&cwd, "/b"}, 0) == 0,
           "cwd: rename /a -> /b");
     check(cwd_read(view, cwd, buf, sizeof(buf), &len) == 0,
           "cwd: getcwd after rename -> 0");
@@ -3945,9 +3945,9 @@ static void test_churn()
         check(buf[0] == '\0' && buf[1] == '\0' && buf[2] == 'c' && buf[3] == 'd',
               "churn: punched head is zero, tail survives");
 
-        check(vfs_rename(view, nullptr, "/c/f", nullptr, "/c/g", 0) == 0,
+        check(vfs_rename(view, {nullptr, "/c/f"}, {nullptr, "/c/g"}, 0) == 0,
               "churn: rename /c/f -> /c/g");
-        check(vfs_link(view, nullptr, "/c/g", nullptr, "/c/h") == 0,
+        check(vfs_link(view, {nullptr, "/c/g"}, {nullptr, "/c/h"}) == 0,
               "churn: link /c/g -> /c/h");
         check(vfs_unlink(view, nullptr, "/c/g") == 0, "churn: unlink /c/g");
         check(vfs_unlink(view, nullptr, "/c/h") == 0, "churn: unlink /c/h");

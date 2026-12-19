@@ -485,9 +485,9 @@ int cmd_ls(const line_t* line, exec_log_slice& out)
                                     static_cast<uint32_t>(sizeof(time_str)));
                     bool have_target = false;
                     if (is_link) {
-                        const int tl = vfs_readlink(view, &dirpath, name,
-                                                    link_target,
-                                                    sizeof(link_target) - 1u);
+                        const int tl = vfs_readlink(
+                            view, {&dirpath, name}, link_target,
+                            sizeof(link_target) - 1u);
                         if (tl >= 0) {
                             link_target[tl] = '\0';
                             have_target = true;
