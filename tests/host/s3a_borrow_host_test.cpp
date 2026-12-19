@@ -346,8 +346,7 @@ static long make_tmpfs_file(vfs_view_t* view, const char* path,
                             unsigned seed = 1)
 {
     file_t* fd = nullptr;
-    if (vfs_open(view, nullptr, path, O_CREAT | O_RDWR | O_TRUNC, 0644,
-                 &fd) != 0 || fd == nullptr) {
+    if (vfs_open(view, {nullptr, path}, {O_CREAT | O_RDWR | O_TRUNC, 0644}, &fd) != 0 || fd == nullptr) {
         return -1;
     }
     static uint8_t buf[4096];
@@ -1007,9 +1006,7 @@ static void test_borrow_lifecycle()
                 check_u64(host_fake_as_pte_count(), 3, "punch: 3 borrowed PTEs");
             }
 
-            check(vfs_fallocate(view, nullptr, "/punchsrc",
-                                FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
-                                kPage, kPage) == 0,
+            check(vfs_fallocate(view, {nullptr, "/punchsrc"}, {FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, kPage, kPage}) == 0,
                   "punch: punch page1");
             check_u64(src->i_size, 3 * kPage, "punch: i_size unchanged");
             check_u64(src_borrow_count(p0), 1, "punch: page0 borrow preserved");
@@ -1088,9 +1085,7 @@ static void test_borrow_lifecycle()
             spinlock_interrupt_about_guard sg(src->host.lock);
             ++g1->pin_count;
         }
-        check(vfs_fallocate(view, nullptr, "/guardsrc",
-                            FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
-                            kPage, kPage) == 0,
+        check(vfs_fallocate(view, {nullptr, "/guardsrc"}, {FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, kPage, kPage}) == 0,
               "guard: punch with pinned source succeeds safely");
         check(find_chunk_unlocked(&src->host, kPage) == g1,
               "guard: pinned source chunk not erased");
@@ -1106,9 +1101,7 @@ static void test_borrow_lifecycle()
             spinlock_interrupt_about_guard sg(src->host.lock);
             ++g1->borrow_count;
         }
-        check(vfs_fallocate(view, nullptr, "/guardsrc",
-                            FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
-                            kPage, kPage) == 0,
+        check(vfs_fallocate(view, {nullptr, "/guardsrc"}, {FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, kPage, kPage}) == 0,
               "guard: punch with borrowed source succeeds safely");
         check(find_chunk_unlocked(&src->host, kPage) == g1,
               "guard: borrowed source chunk not erased");
@@ -1119,9 +1112,7 @@ static void test_borrow_lifecycle()
             if (g1->borrow_count > 0) --g1->borrow_count;
         }
         /* 引用归零后再次 punch → 正常释放。 */
-        check(vfs_fallocate(view, nullptr, "/guardsrc",
-                            FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
-                            kPage, kPage) == 0,
+        check(vfs_fallocate(view, {nullptr, "/guardsrc"}, {FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, kPage, kPage}) == 0,
               "guard: final punch frees source page");
         check(find_chunk_unlocked(&src->host, kPage) == nullptr,
               "guard: source chunk erased after guards clear");

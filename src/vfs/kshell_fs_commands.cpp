@@ -402,8 +402,7 @@ int cmd_ls(const line_t* line, exec_log_slice& out)
     }
 
     file_t* f = nullptr;
-    const int rc = vfs_open(view, base, path,
-                            O_RDONLY | O_DIRECTORY, 0, &f);
+    const int rc = vfs_open(view, {base, path}, {O_RDONLY | O_DIRECTORY, 0}, &f);
     if (rc != 0) return fs_cmd_err(out, "ls", path, rc);
 
     /* 目录路径解析（供逐项 stat/readlink 作 base；不跟随最终项已无必要，
@@ -458,8 +457,7 @@ int cmd_ls(const line_t* line, exec_log_slice& out)
 
                 sparrow_stat st{};
                 const bool have_st =
-                    (vfs_stat(view, &dirpath, name,
-                              AT_SYMLINK_NOFOLLOW, &st) == 0);
+                    (vfs_stat(view, {&dirpath, name}, AT_SYMLINK_NOFOLLOW, &st) == 0);
                 const uint32_t mode =
                     have_st ? st.st_mode : ls_mode_from_dtype(de->d_type);
                 const char* color = ls_color_for_mode(mode);
@@ -602,7 +600,7 @@ int cmd_touch(const line_t* line, exec_log_slice& out)
     }
 
     file_t* f = nullptr;
-    const int rc = vfs_open(view, base, path, O_WRONLY | O_CREAT, 0644, &f);
+    const int rc = vfs_open(view, {base, path}, {O_WRONLY | O_CREAT, 0644}, &f);
     if (rc != 0)
         return fs_cmd_err(out, "touch", path, rc);
     vfs_file_put(f);
@@ -649,7 +647,7 @@ int cmd_cat(const line_t* line, exec_log_slice& out)
     }
 
     file_t* f = nullptr;
-    const int orc = vfs_open(view, base, path, O_RDONLY, 0, &f);
+    const int orc = vfs_open(view, {base, path}, {O_RDONLY, 0}, &f);
     if (orc != 0)
         return fs_cmd_err(out, "cat", path, orc);
 

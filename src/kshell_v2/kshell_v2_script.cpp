@@ -760,7 +760,7 @@ const kshell_v2_frontend* kshell_v2_script_frontend(void)
     if (view == nullptr) { state = 2; return nullptr; }
 
     file_t* f = nullptr;
-    const int oret = vfs_open(view, nullptr, path, O_RDONLY, 0, &f);
+    const int oret = vfs_open(view, {nullptr, path}, {O_RDONLY, 0}, &f);
     if (oret != 0 || f == nullptr)
     {
         if (f != nullptr) vfs_file_put(f);

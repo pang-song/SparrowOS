@@ -1496,7 +1496,7 @@ int64_t do_openat(process* p, x64_standard_context_v2* frame)
     if (ck < 0) return ck;
 
     file_t* f = nullptr;
-    const int oret = vfs_open(p->view, base, path, flags, mode, &f);
+    const int oret = vfs_open(p->view, {base, path}, {flags, mode}, &f);
     if (have_snap) path_put(cwd_snap);
     if (oret < 0) return oret;
 
@@ -1560,8 +1560,7 @@ int64_t do_mknod(process* p, x64_standard_context_v2* frame)
                                   usys_view_gate::after_copy, true);
     if (ck < 0) return ck;
 
-    const int ret = vfs_mknod(p->view, base, path, mode,
-                              (uint32_t)dev);
+    const int ret = vfs_mknod(p->view, {base, path}, mode, (uint32_t)dev);
     if (have_snap) path_put(cwd_snap);
     return ret;
 }
@@ -2078,7 +2077,7 @@ int64_t do_newfstatat(process* p, x64_standard_context_v2* frame)
                                           sizeof path, &snap, &base, &have_snap,
                                           usys_view_gate::after_copy, true);
             if (ck < 0) return ck;
-            ret = vfs_stat(p->view, base, "", flags, &st);
+            ret = vfs_stat(p->view, {base, ""}, flags, &st);
             if (have_snap) path_put(snap);
         } else {
             if (!vfs_fd_arg_ok((uint64_t)dirfd)) {
@@ -2107,7 +2106,7 @@ int64_t do_newfstatat(process* p, x64_standard_context_v2* frame)
                                       sizeof path, &snap, &base, &have_snap,
                                       usys_view_gate::after_copy, true);
         if (ck < 0) return ck;
-        ret = vfs_stat(p->view, base, path, flags, &st);
+        ret = vfs_stat(p->view, {base, path}, flags, &st);
         if (have_snap) path_put(snap);
     }
 
@@ -2239,7 +2238,8 @@ int64_t do_ioctl(process* p, x64_standard_context_v2* frame)
     else if (cmd == BLKGETSIZE64) klen = 8;
 
     uint32_t out_len = 0;
-    const int ret = vfs_ioctl_kbuf(f, cmd, kbuf, klen, &out_len);
+    const vfs_ioctl_buf ib{kbuf, klen, &out_len};
+    const int ret = vfs_ioctl_kbuf(f, cmd, &ib);
     vfs_file_put(f);
     if (ret < 0) return ret;
     if (out_len > klen) out_len = klen;

@@ -196,7 +196,7 @@ bool load_fw(r8169_blob_desc* out, phyaddr_t* out_pa,
     }
 
     file_t* f = nullptr;
-    const int oret = vfs_open(view, nullptr, kFwPath, O_RDONLY, 0, &f);
+    const int oret = vfs_open(view, {nullptr, kFwPath}, {O_RDONLY, 0}, &f);
     if (oret != 0 || f == nullptr) {
         if (f != nullptr)
             vfs_file_put(f);

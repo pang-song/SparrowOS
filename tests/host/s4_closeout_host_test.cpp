@@ -193,8 +193,7 @@ static long make_file(vfs_view_t* view, const char* path, unsigned pages,
                       unsigned seed)
 {
     file_t* fd = nullptr;
-    if (vfs_open(view, nullptr, path, O_CREAT | O_RDWR | O_TRUNC, 0644,
-                 &fd) != 0 || fd == nullptr) return -1;
+    if (vfs_open(view, {nullptr, path}, {O_CREAT | O_RDWR | O_TRUNC, 0644}, &fd) != 0 || fd == nullptr) return -1;
     static uint8_t buf[4096];
     for (unsigned p = 0; p < pages; ++p) {
         for (unsigned i = 0; i < kPage; ++i)
@@ -776,9 +775,7 @@ static void test_punch_gate_and_deferred(vfs_view_t* view)
         /* punch page0：invalidate 摘掉 pinned a0 但延迟归还 borrow；源页
          * 因 borrow_count>0 不被 release_range 释放（守卫），但被零化；
          * p1 owned 页保留不撤。 */
-        check(vfs_fallocate(view, nullptr, "/s4_punch",
-                            FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
-                            0, kPage) == 0,
+        check(vfs_fallocate(view, {nullptr, "/s4_punch"}, {FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, kPage}) == 0,
               "punch: punch page0 with pinned alias");
         check_u64(src0->borrow_count, 1,
                   "punch: pinned alias keeps source borrow 1");
@@ -804,9 +801,7 @@ static void test_punch_gate_and_deferred(vfs_view_t* view)
         if (a0) ummu_chunk_put(&pf->host, a0, 0);
         check_u64(src0->borrow_count, 0, "punch: borrow released after unpin");
         check_u64(pf->orphan_borrowed, 0, "punch: orphan drained");
-        check(vfs_fallocate(view, nullptr, "/s4_punch",
-                            FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
-                            0, kPage) == 0,
+        check(vfs_fallocate(view, {nullptr, "/s4_punch"}, {FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, kPage}) == 0,
               "punch: retry punch releases source page");
         check(find_chunk(&src->host, 0) == nullptr,
               "punch: source page0 freed after borrow cleared");

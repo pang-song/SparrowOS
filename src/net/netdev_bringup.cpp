@@ -131,8 +131,7 @@ bool r8169_lookup_firmware(r8169_blob_desc* out, phyaddr_t* out_pa,
     }
 
     file_t* f = nullptr;
-    const int oret = vfs_open(view, nullptr, "/firmware/rtl8168h-2.fw",
-                              O_RDONLY, 0, &f);
+    const int oret = vfs_open(view, {nullptr, "/firmware/rtl8168h-2.fw"}, {O_RDONLY, 0}, &f);
     if (oret != 0 || f == nullptr) {
         if (f != nullptr)
             vfs_file_put(f);

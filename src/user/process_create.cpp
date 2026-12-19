@@ -133,8 +133,7 @@ int install_stdio_fds(process* p, vfs_view_t* view)
 
     for (uint32_t want = 0; want < 3; ++want) {
         file_t* f = nullptr;
-        const int oret = vfs_open(view, nullptr, files[want].path,
-                                  files[want].flags, 0644, &f);
+        const int oret = vfs_open(view, {nullptr, files[want].path}, {files[want].flags, 0644}, &f);
         if (oret < 0) {
             pr_err("[uproc] stdio open %s (fd %u) failed rc=%d\n",
                    files[want].path, (unsigned)want, oret);

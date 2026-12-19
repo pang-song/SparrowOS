@@ -211,7 +211,7 @@ static void test_s2_chain_and_invalidate()
         src_data[i] = static_cast<uint8_t>((i * 29u + 7u) & 0xffu);
     }
     file_t* fd_src = nullptr;
-    check(vfs_open(view, nullptr, "/src", O_CREAT | O_RDWR, 0644, &fd_src) == 0,
+    check(vfs_open(view, {nullptr, "/src"}, {O_CREAT | O_RDWR, 0644}, &fd_src) == 0,
           "s2: open /src");
     if (!fd_src) { vfs_view_put(view); return; }
     inode_t* src = fd_src->f_inode;
@@ -334,7 +334,7 @@ static void test_s2_chain_and_invalidate()
     /* ── D. inode try_destroy 反指链非空防御 ── */
     {
         file_t* fd_v = nullptr;
-        check(vfs_open(view, nullptr, "/victim", O_CREAT | O_RDWR, 0644, &fd_v) == 0,
+        check(vfs_open(view, {nullptr, "/victim"}, {O_CREAT | O_RDWR, 0644}, &fd_v) == 0,
               "s2D: open /victim");
         if (fd_v) {
             inode_t* v = fd_v->f_inode;
@@ -367,7 +367,7 @@ static void test_s2_chain_and_invalidate()
     /* ── F. 幂等摘链：未入链时 erase 返回 false 不报错 ── */
     {
         file_t* fd_i = nullptr;
-        check(vfs_open(view, nullptr, "/idem", O_CREAT | O_RDWR, 0644, &fd_i) == 0,
+        check(vfs_open(view, {nullptr, "/idem"}, {O_CREAT | O_RDWR, 0644}, &fd_i) == 0,
               "s2F: open /idem");
         if (fd_i) {
             inode_t* ino = fd_i->f_inode;
@@ -398,7 +398,7 @@ static void test_s2_chain_and_invalidate()
     /* ── G. tmpfs truncate 回归 + owned 页 D4 保留 ── */
     {
         file_t* fd_t = nullptr;
-        check(vfs_open(view, nullptr, "/trunc", O_CREAT | O_RDWR, 0644, &fd_t) == 0,
+        check(vfs_open(view, {nullptr, "/trunc"}, {O_CREAT | O_RDWR, 0644}, &fd_t) == 0,
               "s2G: open /trunc");
         if (fd_t) {
             inode_t* t = fd_t->f_inode;
@@ -473,7 +473,7 @@ static void test_s2_chain_and_invalidate()
     /* ── H. >批大小（16）的分批快照遍历：20 个 private_file 不漏项 ── */
     {
         file_t* fd_m = nullptr;
-        check(vfs_open(view, nullptr, "/many", O_CREAT | O_RDWR, 0644, &fd_m) == 0,
+        check(vfs_open(view, {nullptr, "/many"}, {O_CREAT | O_RDWR, 0644}, &fd_m) == 0,
               "s2H: open /many");
         if (fd_m) {
             inode_t* m = fd_m->f_inode;

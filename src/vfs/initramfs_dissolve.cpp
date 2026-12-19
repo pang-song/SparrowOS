@@ -144,7 +144,7 @@ int apply_owner(vfs_view_t* view, const char* path,
                 const initramfs_inode_v1& ino)
 {
     if (ino.uid == 0 && ino.gid == 0) return 0;
-    return vfs_set_owner(view, nullptr, path, ino.uid, ino.gid);
+    return vfs_set_owner(view, {nullptr, path}, ino.uid, ino.gid);
 }
 
 /* 预检统计：与建树遍历同一套路径拼接/深度守卫，但只计数。 */
@@ -299,8 +299,7 @@ int create_tree(vfs_view_t* view, const initramfs_v2_view& v2, char* path,
         }
 
         file_t* f = nullptr;
-        int rc = vfs_open(view, nullptr, path,
-                          O_WRONLY | O_CREAT | O_TRUNC, perm, &f);
+        int rc = vfs_open(view, {nullptr, path}, {O_WRONLY | O_CREAT | O_TRUNC, perm}, &f);
         if (rc != 0) {
             init_printk("[vfs] initramfs dissolve: create %s failed rc=%d\n",
                    path, rc);

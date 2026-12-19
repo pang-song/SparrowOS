@@ -206,8 +206,7 @@ static long make_tmpfs_file(vfs_view_t* view, const char* path,
                             unsigned seed = 1)
 {
     file_t* fd = nullptr;
-    if (vfs_open(view, nullptr, path, O_CREAT | O_RDWR | O_TRUNC, 0644,
-                 &fd) != 0 || fd == nullptr) {
+    if (vfs_open(view, {nullptr, path}, {O_CREAT | O_RDWR | O_TRUNC, 0644}, &fd) != 0 || fd == nullptr) {
         return -1;
     }
     static uint8_t buf[4096];

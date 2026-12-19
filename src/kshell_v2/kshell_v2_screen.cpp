@@ -709,7 +709,7 @@ bool path_open_dir(vfs_view_t* view, const path_t* base, const char* dir_path,
                    path_t* dirpath, file_t** out_f)
 {
     file_t* f = nullptr;
-    const int rc = vfs_open(view, base, dir_path, O_RDONLY | O_DIRECTORY, 0, &f);
+    const int rc = vfs_open(view, {base, dir_path}, {O_RDONLY | O_DIRECTORY, 0}, &f);
     if (rc != 0) return false;
     const int wrc = vfs_path_walk(view, {base, dir_path}, 0, dirpath);
     if (wrc != 0) { vfs_file_put(f); return false; }
@@ -754,7 +754,7 @@ void path_list_visit(void* ud, const char* name, int nlen, uint8_t dtype)
     if (!path_name_match(name, nlen, l->base_prefix, l->base_plen)) return;
     sparrow_stat st{};
     const uint32_t mode =
-        (vfs_stat(l->view, l->dirpath, name, AT_SYMLINK_NOFOLLOW, &st) == 0)
+        (vfs_stat(l->view, {l->dirpath, name}, AT_SYMLINK_NOFOLLOW, &st) == 0)
             ? st.st_mode : path_mode_from_dtype(dtype);
     if (l->printed > 0)
         l->pos = l->S->print(l->pos, "  ", 2,
@@ -900,11 +900,11 @@ void complete_path(screen_ctx* c, char* buf, size_t cap,
     {
         bool is_dir = false;
         sparrow_stat st{};
-        if (vfs_stat(view, &dirpath, p.first, AT_SYMLINK_NOFOLLOW, &st) == 0)
+        if (vfs_stat(view, {&dirpath, p.first}, AT_SYMLINK_NOFOLLOW, &st) == 0)
         {
             is_dir = SPARROW_S_ISDIR(st.st_mode);
             if (SPARROW_S_ISLNK(st.st_mode) &&
-                vfs_stat(view, &dirpath, p.first, 0, &st) == 0 &&
+                vfs_stat(view, {&dirpath, p.first}, 0, &st) == 0 &&
                 SPARROW_S_ISDIR(st.st_mode))
                 is_dir = true;
         }

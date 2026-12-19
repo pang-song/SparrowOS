@@ -76,7 +76,7 @@ void proc_report_dump_std_file(exec_log_slice& out, const char* tag,
                                const char* path)
 {
     file_t* f = nullptr;
-    const int oret = vfs_open(view, nullptr, path, O_RDONLY, 0, &f);
+    const int oret = vfs_open(view, {nullptr, path}, {O_RDONLY, 0}, &f);
     if (oret != 0) {
         out.print(klog::level::WARNING, "[%s] dump %s: open %s failed rc=%d\n",
                   tag, label, path, oret);

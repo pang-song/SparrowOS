@@ -103,7 +103,7 @@ void kshell_session_env_load()
     }
 
     file_t* f = nullptr;
-    const int oret = vfs_open(view, nullptr, kSeedPath, O_RDONLY, 0, &f);
+    const int oret = vfs_open(view, {nullptr, kSeedPath}, {O_RDONLY, 0}, &f);
     if (oret != 0) {
         pr_warn("[kshell] env: open %s failed rc=%d; starting empty\n",
                 kSeedPath, oret);

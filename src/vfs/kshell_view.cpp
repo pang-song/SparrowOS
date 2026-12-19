@@ -56,7 +56,7 @@ bool g_stdio_ready = false;
 int ensure_std_file(vfs_view_t* view, const char* path, uint32_t flags)
 {
     file_t* f = nullptr;
-    const int rc = vfs_open(view, nullptr, path, flags, 0644, &f);
+    const int rc = vfs_open(view, {nullptr, path}, {flags, 0644}, &f);
     if (rc != 0) {
         pr_warn("[vfs] kshell_view: create %s failed rc=%d\n", path, rc);
         return rc;

@@ -263,7 +263,7 @@ int elf_image_load(vfs_view_t* view, const char* path, elf_image* out)
 
     /* ── 1. view 内打开目标文件（O_RDONLY，不创建）── */
     file_t* f = nullptr;
-    const int oret = vfs_open(view, nullptr, path, O_RDONLY, 0, &f);
+    const int oret = vfs_open(view, {nullptr, path}, {O_RDONLY, 0}, &f);
     if (oret != 0 || f == nullptr || f->f_inode == nullptr) {
         pr_err("[uproc] open %s failed rc=%d\n", path, oret);
         if (-oret == static_cast<int>(ENOMEM)) return -ENOMEM;

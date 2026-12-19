@@ -33,14 +33,23 @@ struct file_t;
 struct sparrow_stat;
 struct sparrow_statfs;
 
+struct vfs_open_opts {
+    uint32_t flags;   /* O_* 白名单位 */
+    uint32_t mode;    /* 仅 O_CREAT 使用，其余忽略 */
+};
+
 /* ── 打开 ──
- * `path` 相对 `base`；base == nullptr 按 view 根（0.2.0 无 cwd）。
- * `mode` 只在带 O_CREAT 时使用（其余情况忽略，不校验）。
- * 成功：`*out` 是一个带 1 个引用的 file（调用者负责 `vfs_file_put`）。
- * 失败：`*out = nullptr`，返回 -errno。
+ * `at.path` 相对 `at.base`；at.base == nullptr 按 view 根（0.2.0 无 cwd）。
+ * opts.mode 只在带 O_CREAT 时使用（其余情况忽略，不校验）。
+ * 成功：0 且 `*out` 是一个带 1 个引用的 file（调用者负责 `vfs_file_put`）。
+ * 失败：负 errno（-EINVAL 参数/路径参数非法、-EOPNOTSUPP flags 白名单位、
+ *       -ENOENT 无根/路径不存在、-EISDIR/-ENOTDIR 类型/尾斜杠、
+ *       -EEXIST O_CREAT|O_EXCL 已存在、-ELOOP O_NOFOLLOW 命中符号链接、
+ *       -ENODEV 未登记设备、-ENOMEM 分配失败及后端 walk/create/truncate 透传），
+ *       `*out = nullptr`，dentry 无残留变化；不可重试需修正参数/flags。
  * O_APPEND 只记进 file->f_flags；f_pos 保持 0，append 语义在 `vfs_write` 里兑现。 */
-int vfs_open(vfs_view_t* view, const path_t* base, const char* path,
-             uint32_t flags, uint32_t mode, file_t** out);
+int vfs_open(vfs_view_t* view, const vfs_path_at_t& at,
+             const vfs_open_opts& opts, file_t** out);
 
 /* ── 建目录 ──
  * 父目录必须存在且是目录；名字为 "." / ".." → -EINVAL；已存在 → -EEXIST。
@@ -53,7 +62,10 @@ int vfs_mkdir(vfs_view_t* view, const path_t* base, const char* path,
  * → -EOPNOTSUPP。名字语义同 vfs_mkdir（"." / ".." → -EINVAL、已存在 →
  * -EEXIST、父不存在 → -ENOENT）。rdev 原样落进 inode->i_rdev。
  * 成功 0，失败 -errno。设备节点只建 inode；打开由 open 层拒绝（-ENODEV）。 */
-int vfs_mknod(vfs_view_t* view, const path_t* base, const char* path,
+/* 成功 0；失败负 errno（-EINVAL 参数/名字 "."/".."、-EOPNOTSUPP 类型非白名单/
+ * 后端无 mknod、-EEXIST 已存在、-ENOENT 父不存在、-ENOMEM/-ENAMETOOLONG 及
+ * 后端透传）；失败不创建目录条目/节点；不可重试需修正入参。 */
+int vfs_mknod(vfs_view_t* view, const vfs_path_at_t& at,
               uint32_t mode, uint32_t rdev);
 
 /* ── 删名字 ──
@@ -93,7 +105,10 @@ int vfs_fstat(file_t* f, sparrow_stat* out);
  *   · 不取 `s_vfs_lock`（只读、不碰目录真相，与 `vfs_truncate` 同口径）；
  *     `fill_stat` 内部取 `i_lock` 叶锁。
  * 成功 0，失败 -errno。 */
-int vfs_stat(vfs_view_t* view, const path_t* base, const char* path,
+/* 成功 0 并填 *out；失败负 errno（-EINVAL 参数/flags 白名单外/尾斜杠名、
+ * -ENOENT 空路径无 AT_EMPTY_PATH 或不存在、-ENOTDIR/-ENAMETOOLONG/-ELOOP/
+ * -ENOMEM 及后端透传）；失败不写 *out，无副作用；不可重试需修正路径/flags。 */
+int vfs_stat(vfs_view_t* view, const vfs_path_at_t& at,
              uint32_t flags, sparrow_stat* out);
 
 /* ── 按路径设置属主（0.2.1 B3 溶解器最小钩子）──
@@ -102,7 +117,7 @@ int vfs_stat(vfs_view_t* view, const path_t* base, const char* path,
  * 不新增锁、不改变锁序。成功 0，失败 -errno。供 initramfs 溶解器在
  * vfs_mkdir / vfs_open 之后落 image inode 的非零 uid/gid（当前配置恒 0，
  * 但接口保持完整正确）。 */
-int vfs_set_owner(vfs_view_t* view, const path_t* base, const char* path,
+int vfs_set_owner(vfs_view_t* view, const vfs_path_at_t& at,
                   uint32_t uid, uint32_t gid);
 
 /* ── 按路径截断（M2-5）──
@@ -120,8 +135,17 @@ int vfs_truncate(vfs_view_t* view, const path_t* base, const char* path,
  *   · 路径解析**跟随最终符号链接**（同 vfs_truncate）；目录 → -EISDIR；
  *     非 REG（CHR/BLK/…）→ -ENODEV；
  *   · 取 inode 的 i_rwsem(write) 后调 i_op->fallocate；成功 0 / -errno。 */
-int vfs_fallocate(vfs_view_t* view, const path_t* base, const char* path,
-                  uint32_t mode, uint64_t off, uint64_t len);
+struct vfs_falloc_spec {
+    uint32_t mode;    /* FALLOC_FL_* 白名单 */
+    uint64_t off;     /* 起始偏移 */
+    uint64_t len;     /* 长度（>0，off+len 无溢出） */
+};
+
+/* 成功 0；失败负 errno（-EOPNOTSUPP 坏 mode/后端无 fallocate、-EINVAL len==0、
+ * -EFBIG off+len 溢出、-EISDIR 目录、-ENODEV 非 REG、walk/后端透传）；参数
+ * 错误优先于路径解析；失败不改 inode/分配状态；不可重试需修正参数。 */
+int vfs_fallocate(vfs_view_t* view, const vfs_path_at_t& at,
+                  const vfs_falloc_spec& spec);
 
 /* ── fd 版截断 / 预分配（0.2.0.2 J5）──
  * 与路径版共享同一段 inode 校验（truncate_inode / fallocate_inode，open.cpp
@@ -166,6 +190,14 @@ int vfs_fsync(file_t* f);
  * vfs_ioctl：保留旧签名（tmpfs 旧测试/兼容）；f 空 -EINVAL；无回调 -ENOTTY；
  * 有回调时用 8 B 栈 staging 调分派（arg 非 0 时把 out_len 字节拷到 arg 指向
  * 的内核可写缓冲；不用于用户指针）。 */
-int vfs_ioctl_kbuf(file_t* f, uint32_t cmd, void* kbuf, uint32_t len,
-                   uint32_t* out_len);
+struct vfs_ioctl_buf {
+    void*     kbuf;    /* 内核 staging 缓冲 */
+    uint32_t  len;     /* kbuf 可用字节数 */
+    uint32_t* out_len; /* 输出字节数，可 nullptr */
+};
+
+/* 成功返回值由后端给出（0 或后端约定非负，*out_len 写实际字节数）；失败负
+ * errno（-EINVAL f/buf 空或 kbuf 空/len 0、-ENOTTY 无 f_op/ioctl 回调、后端
+ * 透传）；无副作用由后端定义；不可重试需修正参数。 */
+int vfs_ioctl_kbuf(file_t* f, uint32_t cmd, const vfs_ioctl_buf* buf);
 int vfs_ioctl(file_t* f, uint64_t cmd, uint64_t arg);

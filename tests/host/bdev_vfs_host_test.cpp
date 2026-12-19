@@ -201,14 +201,11 @@ void test_mknod_open_fstat()
     uint32_t rdev = 0;
     check(register_ok(fd, "vfsb0", &rdev), "mknod: register disk");
 
-    check(vfs_mknod(view, nullptr, "/b0",
-                    static_cast<uint32_t>(S_IFBLK) | 0660u, rdev) == 0,
+    check(vfs_mknod(view, {nullptr, "/b0"}, static_cast<uint32_t>(S_IFBLK) | 0660u, rdev) == 0,
           "mknod: create /b0 S_IFBLK");
-    check(vfs_mknod(view, nullptr, "/b1",
-                    static_cast<uint32_t>(S_IFBLK) | 0660u, rdev) == 0,
+    check(vfs_mknod(view, {nullptr, "/b1"}, static_cast<uint32_t>(S_IFBLK) | 0660u, rdev) == 0,
           "mknod: create /b1 same rdev");
-    check(vfs_mknod(view, nullptr, "/bad",
-                    static_cast<uint32_t>(S_IFBLK) | 0660u, 0xdeadbeefu) == 0,
+    check(vfs_mknod(view, {nullptr, "/bad"}, static_cast<uint32_t>(S_IFBLK) | 0660u, 0xdeadbeefu) == 0,
           "mknod: create /bad unregistered rdev");
 
     /* 节点 inode：mode/rdev 落入 tmpfs，不 publish bdev 页缓存。 */
@@ -229,11 +226,11 @@ void test_mknod_open_fstat()
     file_t* f0 = nullptr;
     file_t* f0b = nullptr;
     file_t* f1 = nullptr;
-    check_i64(vfs_open(view, nullptr, "/b0", O_RDWR, 0, &f0), 0,
+    check_i64(vfs_open(view, {nullptr, "/b0"}, {O_RDWR, 0}, &f0), 0,
               "open: /b0 RDWR");
-    check_i64(vfs_open(view, nullptr, "/b0", O_RDONLY, 0, &f0b), 0,
+    check_i64(vfs_open(view, {nullptr, "/b0"}, {O_RDONLY, 0}, &f0b), 0,
               "open: /b0 RDONLY second");
-    check_i64(vfs_open(view, nullptr, "/b1", O_RDONLY, 0, &f1), 0,
+    check_i64(vfs_open(view, {nullptr, "/b1"}, {O_RDONLY, 0}, &f1), 0,
               "open: /b1 RDONLY");
     check(f0 && f0b && f1 && f0->f_inode == f0b->f_inode &&
               f0->f_inode == f1->f_inode,
@@ -258,13 +255,13 @@ void test_mknod_open_fstat()
 
     /* 错误面：未登记 rdev / O_TRUNC / O_DIRECTORY。 */
     file_t* tmpf = nullptr;
-    check_i64(vfs_open(view, nullptr, "/bad", O_RDONLY, 0, &tmpf),
+    check_i64(vfs_open(view, {nullptr, "/bad"}, {O_RDONLY, 0}, &tmpf),
               -static_cast<int>(ENODEV_V), "open: unregistered rdev -ENODEV");
     check(tmpf == nullptr, "open: ENODEV clears out");
-    check_i64(vfs_open(view, nullptr, "/b0", O_RDWR | O_TRUNC, 0, &tmpf),
+    check_i64(vfs_open(view, {nullptr, "/b0"}, {O_RDWR | O_TRUNC, 0}, &tmpf),
               -static_cast<int>(EINVAL_V), "open: O_TRUNC bdev -EINVAL");
     check(tmpf == nullptr, "open: O_TRUNC clears out");
-    check_i64(vfs_open(view, nullptr, "/b0", O_RDONLY | O_DIRECTORY, 0, &tmpf),
+    check_i64(vfs_open(view, {nullptr, "/b0"}, {O_RDONLY | O_DIRECTORY, 0}, &tmpf),
               -static_cast<int>(ENOTDIR_V), "open: O_DIRECTORY bdev -ENOTDIR");
     check(tmpf == nullptr, "open: O_DIRECTORY clears out");
 
@@ -323,7 +320,8 @@ void test_mknod_open_fstat()
     if (f0 && f1) {
         uint8_t kb[8] = {};
         uint32_t olen = 0;
-        check_i64(vfs_ioctl_kbuf(f0, BLKSSZGET, kb, 4, &olen), 0,
+        vfs_ioctl_buf ib{kb, 4, &olen};
+        check_i64(vfs_ioctl_kbuf(f0, BLKSSZGET, &ib), 0,
                   "ioctl: BLKSSZGET ok");
         check_u64(olen, 4, "ioctl: BLKSSZGET out_len 4");
         int32_t lbs_out = 0;
@@ -331,15 +329,16 @@ void test_mknod_open_fstat()
         check_i64(lbs_out, 512, "ioctl: BLKSSZGET returns 512");
         memset(kb, 0, sizeof kb);
         olen = 0;
-        check_i64(vfs_ioctl_kbuf(f0, BLKGETSIZE64, kb, 8, &olen), 0,
+        ib.len = 8;
+        check_i64(vfs_ioctl_kbuf(f0, BLKGETSIZE64, &ib), 0,
                   "ioctl: BLKGETSIZE64 ok");
         check_u64(olen, 8, "ioctl: BLKGETSIZE64 out_len 8");
         uint64_t cap_out = 0;
         std::memcpy(&cap_out, kb, 8);
         check_u64(cap_out, fd.bytes, "ioctl: BLKGETSIZE64 capacity");
-        check_i64(vfs_ioctl_kbuf(f0, 0x1234, kb, 8, &olen),
+        check_i64(vfs_ioctl_kbuf(f0, 0x1234, &ib),
                   -static_cast<int>(ENOTTY_V), "ioctl: unknown cmd -ENOTTY");
-        check_i64(vfs_ioctl_kbuf(f0, 0x1269, kb, 8, &olen),
+        check_i64(vfs_ioctl_kbuf(f0, 0x1269, &ib),
                   -static_cast<int>(ENOTTY_V), "ioctl: old-style cmd -ENOTTY");
         uint32_t legacy_out = 0;
         check_i64(vfs_ioctl(f0, BLKSSZGET,
@@ -353,12 +352,13 @@ void test_mknod_open_fstat()
     /* tmpfs 普通文件 / 目录 ioctl 仍 -ENOTTY。 */
     {
         file_t* rf = nullptr;
-        check_i64(vfs_open(view, nullptr, "/plain", O_CREAT | O_RDWR, 0644, &rf),
+        check_i64(vfs_open(view, {nullptr, "/plain"}, {O_CREAT | O_RDWR, 0644}, &rf),
                   0, "ioctl: create tmpfs file");
         if (rf) {
             uint8_t kb[8] = {};
             uint32_t ol = 0;
-            check_i64(vfs_ioctl_kbuf(rf, BLKSSZGET, kb, 4, &ol),
+            const vfs_ioctl_buf ib{kb, 4, &ol};
+            check_i64(vfs_ioctl_kbuf(rf, BLKSSZGET, &ib),
                       -static_cast<int>(ENOTTY_V),
                       "ioctl: tmpfs file -ENOTTY");
             check_i64(vfs_ioctl(rf, 0, 0), -static_cast<int>(ENOTTY_V),
@@ -377,7 +377,7 @@ void test_mknod_open_fstat()
     /* 用 fd 表模拟 dup：两个 fd 共享同一 file。 */
     {
         file_t* ff = nullptr;
-        check_i64(vfs_open(view, nullptr, "/b0", O_RDWR, 0, &ff), 0,
+        check_i64(vfs_open(view, {nullptr, "/b0"}, {O_RDWR, 0}, &ff), 0,
                   "close: open /b0 for dup test");
         if (ff) {
             uint8_t pat[4] = {0x55, 0x66, 0x77, 0x88};
@@ -416,7 +416,7 @@ void test_mknod_open_fstat()
     /* close_all 收尸路径：最后引用 release。 */
     {
         file_t* ff = nullptr;
-        check_i64(vfs_open(view, nullptr, "/b0", O_RDWR, 0, &ff), 0,
+        check_i64(vfs_open(view, {nullptr, "/b0"}, {O_RDWR, 0}, &ff), 0,
                   "close_all: open /b0");
         if (ff) {
             uint8_t pat[4] = {0x12, 0x34, 0x56, 0x78};

@@ -468,7 +468,7 @@ static void test_open_ops()
           "open: mkdir /a again -> -EEXIST");
 
     file_t* f = nullptr;
-    check(vfs_open(view, nullptr, "/a/f", O_CREAT | O_RDWR, 0644, &f) == 0,
+    check(vfs_open(view, {nullptr, "/a/f"}, {O_CREAT | O_RDWR, 0644}, &f) == 0,
           "open: O_CREAT|O_RDWR /a/f -> 0");
     check(f != nullptr, "open: returns file");
     if (!f) {
@@ -499,12 +499,12 @@ static void test_open_ops()
 
     // ── 2. 再打开同一路径：无 CREATE 成功；O_EXCL|O_CREAT -> -EEXIST ──
     file_t* f2 = nullptr;
-    check(vfs_open(view, nullptr, "/a/f", O_RDWR, 0, &f2) == 0,
+    check(vfs_open(view, {nullptr, "/a/f"}, {O_RDWR, 0}, &f2) == 0,
           "open: reopen O_RDWR -> 0");
     if (f2) vfs_file_put(f2);
 
     file_t* fex = reinterpret_cast<file_t*>(0x1);
-    check(vfs_open(view, nullptr, "/a/f", O_CREAT | O_EXCL | O_RDWR, 0644, &fex)
+    check(vfs_open(view, {nullptr, "/a/f"}, {O_CREAT | O_EXCL | O_RDWR, 0644}, &fex)
               == E_EXIST,
           "open: O_CREAT|O_EXCL existing -> -EEXIST");
     check(fex == nullptr, "open: EEXIST clears *out");
@@ -512,18 +512,18 @@ static void test_open_ops()
     // ── 3. 类型错配：O_DIRECTORY 打文件 / O_RDWR 打目录 / 目录 O_RDONLY ──
     {
         file_t* t = reinterpret_cast<file_t*>(0x1);
-        check(vfs_open(view, nullptr, "/a/f", O_RDONLY | O_DIRECTORY, 0, &t)
+        check(vfs_open(view, {nullptr, "/a/f"}, {O_RDONLY | O_DIRECTORY, 0}, &t)
                   == E_NOTDIR,
               "open: O_DIRECTORY on file -> -ENOTDIR");
         check(t == nullptr, "open: ENOTDIR clears *out");
 
-        check(vfs_open(view, nullptr, "/a", O_RDWR, 0, &t) == E_ISDIR,
+        check(vfs_open(view, {nullptr, "/a"}, {O_RDWR, 0}, &t) == E_ISDIR,
               "open: dir with O_RDWR -> -EISDIR");
-        check(vfs_open(view, nullptr, "/a", O_RDONLY | O_TRUNC, 0, &t) == E_ISDIR,
+        check(vfs_open(view, {nullptr, "/a"}, {O_RDONLY | O_TRUNC, 0}, &t) == E_ISDIR,
               "open: dir with O_TRUNC -> -EISDIR");
 
         file_t* dirf = nullptr;
-        check(vfs_open(view, nullptr, "/a", O_RDONLY | O_DIRECTORY, 0, &dirf) == 0,
+        check(vfs_open(view, {nullptr, "/a"}, {O_RDONLY | O_DIRECTORY, 0}, &dirf) == 0,
               "open: dir O_RDONLY|O_DIRECTORY -> 0");
         if (dirf) {
             check(SPARROW_S_ISDIR(dirf->f_inode->i_mode), "open: dir file inode is DIR");
@@ -534,7 +534,7 @@ static void test_open_ops()
 
     // ── 4. O_TRUNC：size 归 0，读回 0 ──
     file_t* ftr = nullptr;
-    check(vfs_open(view, nullptr, "/a/f", O_RDWR | O_TRUNC, 0, &ftr) == 0,
+    check(vfs_open(view, {nullptr, "/a/f"}, {O_RDWR | O_TRUNC, 0}, &ftr) == 0,
           "open: O_TRUNC -> 0");
     if (ftr) {
         sparrow_stat st2{};
@@ -543,13 +543,13 @@ static void test_open_ops()
         check(vfs_read(ftr, buf, 8) == 0, "open: read after trunc -> 0 (EOF)");
         vfs_file_put(ftr);
     }
-    check(vfs_open(view, nullptr, "/a/f", O_RDONLY | O_TRUNC, 0, &ftr) == E_INVAL,
+    check(vfs_open(view, {nullptr, "/a/f"}, {O_RDONLY | O_TRUNC, 0}, &ftr) == E_INVAL,
           "open: O_RDONLY|O_TRUNC -> -EINVAL");
 
     // ── 5. O_APPEND：两次写都落在末尾 ──
     {
         file_t* fa = nullptr;
-        check(vfs_open(view, nullptr, "/a/f", O_WRONLY | O_APPEND, 0, &fa) == 0,
+        check(vfs_open(view, {nullptr, "/a/f"}, {O_WRONLY | O_APPEND, 0}, &fa) == 0,
               "open: O_WRONLY|O_APPEND -> 0");
         if (fa) {
             check(vfs_write(fa, "ab", 2) == 2, "open: append write 1 -> 2");
@@ -567,11 +567,11 @@ static void test_open_ops()
     // ── 6. 非法 flags -> -EOPNOTSUPP ──
     {
         file_t* t = reinterpret_cast<file_t*>(0x1);
-        check(vfs_open(view, nullptr, "/a/f", O_TMPFILE, 0, &t) == E_NOTSUPP,
+        check(vfs_open(view, {nullptr, "/a/f"}, {O_TMPFILE, 0}, &t) == E_NOTSUPP,
               "open: O_TMPFILE -> -EOPNOTSUPP");
-        check(vfs_open(view, nullptr, "/a/f", O_RDONLY | O_DIRECT, 0, &t) == E_NOTSUPP,
+        check(vfs_open(view, {nullptr, "/a/f"}, {O_RDONLY | O_DIRECT, 0}, &t) == E_NOTSUPP,
               "open: O_DIRECT -> -EOPNOTSUPP");
-        check(vfs_open(view, nullptr, "/a/f", O_PATH, 0, &t) == E_NOTSUPP,
+        check(vfs_open(view, {nullptr, "/a/f"}, {O_PATH, 0}, &t) == E_NOTSUPP,
               "open: O_PATH -> -EOPNOTSUPP");
         check(t == nullptr, "open: bad flags leave *out null");
     }
@@ -594,7 +594,7 @@ static void test_open_ops()
         check(vfs_unlink(view, nullptr, "/a/f") == 0, "open: unlink /a/f -> 0");
 
         file_t* g = reinterpret_cast<file_t*>(0x1);
-        check(vfs_open(view, nullptr, "/a/f", O_RDWR, 0, &g) == E_NOENT,
+        check(vfs_open(view, {nullptr, "/a/f"}, {O_RDWR, 0}, &g) == E_NOENT,
               "open: open after unlink -> -ENOENT");
         check(g == nullptr, "open: ENOENT clears *out");
 
@@ -797,7 +797,7 @@ static void test_submount()
     // ── 5. 子挂载内建文件：/m/f 写后读回（跨挂载 lookup 正常）──
     {
         file_t* f = nullptr;
-        check(vfs_open(view, nullptr, "/m/f", O_CREAT | O_RDWR, 0644, &f) == 0,
+        check(vfs_open(view, {nullptr, "/m/f"}, {O_CREAT | O_RDWR, 0644}, &f) == 0,
               "sub: create /m/f via submount");
         if (f) {
             check(vfs_write(f, "sub", 3) == 3, "sub: write /m/f");
@@ -805,7 +805,7 @@ static void test_submount()
             vfs_file_put(f);
 
             file_t* rf = nullptr;
-            check(vfs_open(view, nullptr, "/m/f", O_RDONLY, 0, &rf) == 0,
+            check(vfs_open(view, {nullptr, "/m/f"}, {O_RDONLY, 0}, &rf) == 0,
                   "sub: reopen /m/f");
             if (rf) {
                 char buf[4] = {};
@@ -843,7 +843,7 @@ static void test_submount()
             check(bad == nullptr, "sub: relative path clears *out");
 
             file_t* nf = nullptr;
-            check(vfs_open(view, nullptr, "/plain", O_CREAT | O_RDWR, 0644, &nf)
+            check(vfs_open(view, {nullptr, "/plain"}, {O_CREAT | O_RDWR, 0644}, &nf)
                       == 0,
                   "sub: create /plain");
             if (nf) vfs_file_put(nf);
@@ -925,7 +925,7 @@ static void test_mkdir_rmdir()
 
     {
         file_t* f = nullptr;
-        check(vfs_open(view, nullptr, "/f", O_CREAT | O_RDWR, 0644, &f) == 0,
+        check(vfs_open(view, {nullptr, "/f"}, {O_CREAT | O_RDWR, 0644}, &f) == 0,
               "mkrmdir: create /f");
         if (f) vfs_file_put(f);
         check(vfs_mkdir(view, nullptr, "/f/sub", 0755) == E_NOTDIR,
@@ -1037,7 +1037,7 @@ static void test_unlink()
 
     // ── 1. 建 /u 写 "abc"：root + /u == 2 个 inode ──
     file_t* fd = nullptr;
-    check(vfs_open(view, nullptr, "/u", O_CREAT | O_RDWR, 0644, &fd) == 0,
+    check(vfs_open(view, {nullptr, "/u"}, {O_CREAT | O_RDWR, 0644}, &fd) == 0,
           "unlink: create /u");
     if (!fd) {
         vfs_view_put(view);
@@ -1070,7 +1070,7 @@ static void test_unlink()
     // ── 4. 路径立刻不可再打开（-ENOENT）；lookup 留下负项 ──
     {
         file_t* g = reinterpret_cast<file_t*>(0x1);
-        check(vfs_open(view, nullptr, "/u", O_RDWR, 0, &g) == E_NOENT,
+        check(vfs_open(view, {nullptr, "/u"}, {O_RDWR, 0}, &g) == E_NOENT,
               "unlink: reopen after unlink -> -ENOENT");
         check(g == nullptr, "unlink: ENOENT clears *out");
 
@@ -1081,13 +1081,13 @@ static void test_unlink()
         // 负项还把「不存在」钉在缓存里：再打开仍然 -ENOENT
         if (neg) dput(neg);
         file_t* g2 = reinterpret_cast<file_t*>(0x1);
-        check(vfs_open(view, nullptr, "/u", O_RDWR, 0, &g2) == E_NOENT,
+        check(vfs_open(view, {nullptr, "/u"}, {O_RDWR, 0}, &g2) == E_NOENT,
               "unlink: negative dentry still -> -ENOENT");
     }
 
     // ── 5. 同名重建 → 新 inode；负项被正项替换（不拿旧负项）──
     file_t* nfd = nullptr;
-    check(vfs_open(view, nullptr, "/u", O_CREAT | O_RDWR, 0644, &nfd) == 0,
+    check(vfs_open(view, {nullptr, "/u"}, {O_CREAT | O_RDWR, 0644}, &nfd) == 0,
           "unlink: recreate /u -> 0");
     if (!nfd) {
         vfs_file_put(fd);
@@ -1137,7 +1137,7 @@ static void test_unlink()
     {
         sparrow_stat st{};
         file_t* rd = nullptr;
-        check(vfs_open(view, nullptr, "/u", O_RDONLY, 0, &rd) == 0,
+        check(vfs_open(view, {nullptr, "/u"}, {O_RDONLY, 0}, &rd) == 0,
               "unlink: reopen named /u after fd close -> 0");
         if (rd) {
             check(vfs_fstat(rd, &st) == 0, "unlink: fstat rebuilt file -> 0");
@@ -1233,7 +1233,7 @@ static void test_rename()
     // ── 1. 同目录改名：dentry 对象不变、数据与 inode 保留 ──
     {
         file_t* f = nullptr;
-        check(vfs_open(view, nullptr, "/a", O_CREAT | O_RDWR, 0644, &f) == 0,
+        check(vfs_open(view, {nullptr, "/a"}, {O_CREAT | O_RDWR, 0644}, &f) == 0,
               "rename: create /a");
         if (!f) { vfs_view_put(view); return; }
         check(vfs_write(f, "hello", 5) == 5, "rename: write /a");
@@ -1249,7 +1249,7 @@ static void test_rename()
               "rename: old path /a is gone");
 
         file_t* g = nullptr;
-        check(vfs_open(view, nullptr, "/b", O_RDONLY, 0, &g) == 0,
+        check(vfs_open(view, {nullptr, "/b"}, {O_RDONLY, 0}, &g) == 0,
               "rename: open /b");
         if (g) {
             sparrow_stat st{};
@@ -1281,7 +1281,7 @@ static void test_rename()
         check(vfs_mkdir(view, nullptr, "/d2", 0755) == 0, "rename: mkdir /d2");
 
         file_t* f = nullptr;
-        check(vfs_open(view, nullptr, "/d1/f", O_CREAT | O_RDWR, 0644, &f) == 0,
+        check(vfs_open(view, {nullptr, "/d1/f"}, {O_CREAT | O_RDWR, 0644}, &f) == 0,
               "rename: create /d1/f");
         if (f) { check(vfs_write(f, "moved", 5) == 5, "rename: write /d1/f");
                  vfs_file_put(f); }
@@ -1292,7 +1292,7 @@ static void test_rename()
               "rename: /d1/f gone after move");
 
         file_t* g = nullptr;
-        check(vfs_open(view, nullptr, "/d2/f", O_RDONLY, 0, &g) == 0,
+        check(vfs_open(view, {nullptr, "/d2/f"}, {O_RDONLY, 0}, &g) == 0,
               "rename: open moved /d2/f");
         if (g) {
             sparrow_stat st{};
@@ -1323,14 +1323,14 @@ static void test_rename()
     // ── 3. 替换文件：orphan 时序 + 源内容成为目标内容 ──
     {
         file_t* s = nullptr;
-        check(vfs_open(view, nullptr, "/d1/src", O_CREAT | O_RDWR, 0644, &s) == 0,
+        check(vfs_open(view, {nullptr, "/d1/src"}, {O_CREAT | O_RDWR, 0644}, &s) == 0,
               "rename: create /d1/src");
         const uint64_t ino_src = s ? s->f_inode->i_ino : 0;
         if (s) { check(vfs_write(s, "src", 3) == 3, "rename: write src");
                  vfs_file_put(s); }
 
         file_t* d = nullptr;
-        check(vfs_open(view, nullptr, "/d1/dst", O_CREAT | O_RDWR, 0644, &d) == 0,
+        check(vfs_open(view, {nullptr, "/d1/dst"}, {O_CREAT | O_RDWR, 0644}, &d) == 0,
               "rename: create /d1/dst");
         if (!d) { vfs_view_put(view); return; }
         const uint64_t ino_dst = d->f_inode->i_ino;
@@ -1354,7 +1354,7 @@ static void test_rename()
               "rename: replaced inode keeps old content");
 
         file_t* r = nullptr;
-        check(vfs_open(view, nullptr, "/d1/dst", O_RDONLY, 0, &r) == 0,
+        check(vfs_open(view, {nullptr, "/d1/dst"}, {O_RDONLY, 0}, &r) == 0,
               "rename: open new /d1/dst");
         if (r) {
             sparrow_stat nst{};
@@ -1374,12 +1374,12 @@ static void test_rename()
 
         /* 无打开 fd 的替换：目标 inode 立即销毁。 */
         file_t* p = nullptr;
-        check(vfs_open(view, nullptr, "/d2/p", O_CREAT | O_RDWR, 0644, &p) == 0,
+        check(vfs_open(view, {nullptr, "/d2/p"}, {O_CREAT | O_RDWR, 0644}, &p) == 0,
               "rename: create /d2/p");
         if (p) { check(vfs_write(p, "p", 1) == 1, "rename: write p");
                  vfs_file_put(p); }
         file_t* q = nullptr;
-        check(vfs_open(view, nullptr, "/d2/q", O_CREAT | O_RDWR, 0644, &q) == 0,
+        check(vfs_open(view, {nullptr, "/d2/q"}, {O_CREAT | O_RDWR, 0644}, &q) == 0,
               "rename: create /d2/q");
         if (q) { check(vfs_write(q, "q", 1) == 1, "rename: write q");
                  vfs_file_put(q); }
@@ -1394,11 +1394,11 @@ static void test_rename()
     // ── 4. flags / 名字错误 ──
     {
         file_t* a = nullptr;
-        check(vfs_open(view, nullptr, "/d1/nr", O_CREAT | O_RDWR, 0644, &a) == 0,
+        check(vfs_open(view, {nullptr, "/d1/nr"}, {O_CREAT | O_RDWR, 0644}, &a) == 0,
               "rename: create /d1/nr");
         if (a) vfs_file_put(a);
         file_t* b = nullptr;
-        check(vfs_open(view, nullptr, "/d1/exists", O_CREAT | O_RDWR, 0644, &b) == 0,
+        check(vfs_open(view, {nullptr, "/d1/exists"}, {O_CREAT | O_RDWR, 0644}, &b) == 0,
               "rename: create /d1/exists");
         if (b) vfs_file_put(b);
 
@@ -1441,7 +1441,7 @@ static void test_rename()
               "rename: mount /m -> 0");
         if (sub) {
             file_t* x = nullptr;
-            check(vfs_open(view, nullptr, "/x", O_CREAT | O_RDWR, 0644, &x) == 0,
+            check(vfs_open(view, {nullptr, "/x"}, {O_CREAT | O_RDWR, 0644}, &x) == 0,
                   "rename: create /x");
             if (x) vfs_file_put(x);
 
@@ -1449,7 +1449,7 @@ static void test_rename()
                   "rename: root -> submount sb -> -EXDEV");
 
             file_t* mx = nullptr;
-            check(vfs_open(view, nullptr, "/m/x", O_CREAT | O_RDWR, 0644, &mx) == 0,
+            check(vfs_open(view, {nullptr, "/m/x"}, {O_CREAT | O_RDWR, 0644}, &mx) == 0,
                   "rename: create /m/x");
             if (mx) vfs_file_put(mx);
             check(vfs_rename(view, {nullptr, "/m/x"}, {nullptr, "/x"}, 0) == E_XDEV,
@@ -1486,14 +1486,14 @@ static void test_rename()
     // ── 8. 类型错配 ──
     {
         file_t* file = nullptr;
-        check(vfs_open(view, nullptr, "/file", O_CREAT | O_RDWR, 0644, &file) == 0,
+        check(vfs_open(view, {nullptr, "/file"}, {O_CREAT | O_RDWR, 0644}, &file) == 0,
               "rename: create /file");
         if (file) vfs_file_put(file);
         check(vfs_mkdir(view, nullptr, "/dir", 0755) == 0, "rename: mkdir /dir");
         check(vfs_mkdir(view, nullptr, "/nonempty", 0755) == 0,
               "rename: mkdir /nonempty");
         file_t* nf = nullptr;
-        check(vfs_open(view, nullptr, "/nonempty/f", O_CREAT | O_RDWR, 0644, &nf)
+        check(vfs_open(view, {nullptr, "/nonempty/f"}, {O_CREAT | O_RDWR, 0644}, &nf)
                   == 0,
               "rename: create /nonempty/f");
         if (nf) vfs_file_put(nf);
@@ -1511,7 +1511,7 @@ static void test_rename()
     // ── 9. dcache：目标负项被清掉、新名命中源 dentry ──
     {
         file_t* miss = reinterpret_cast<file_t*>(0x1);
-        check(vfs_open(view, nullptr, "/d1/tgt", O_RDONLY, 0, &miss) == E_NOENT,
+        check(vfs_open(view, {nullptr, "/d1/tgt"}, {O_RDONLY, 0}, &miss) == E_NOENT,
               "rename: first open /d1/tgt -> -ENOENT (negative cached)");
         check(miss == nullptr, "rename: ENOENT clears *out");
 
@@ -1523,7 +1523,7 @@ static void test_rename()
               "rename: /d1/tgt negative dentry present");
 
         file_t* from = nullptr;
-        check(vfs_open(view, nullptr, "/d1/from", O_CREAT | O_RDWR, 0644, &from)
+        check(vfs_open(view, {nullptr, "/d1/from"}, {O_CREAT | O_RDWR, 0644}, &from)
                   == 0,
               "rename: create /d1/from");
         if (from) { check(vfs_write(from, "cc", 2) == 2, "rename: write from");
@@ -1620,7 +1620,7 @@ static void test_link()
 
     // ── 1. 建 /l/f 写 "link"；目标名先留一个负项 ──
     file_t* f = nullptr;
-    check(vfs_open(view, nullptr, "/l/f", O_CREAT | O_RDWR, 0644, &f) == 0,
+    check(vfs_open(view, {nullptr, "/l/f"}, {O_CREAT | O_RDWR, 0644}, &f) == 0,
           "link: create /l/f");
     if (!f) { vfs_view_put(view); return; }
     const uint64_t ino_f = f->f_inode->i_ino;
@@ -1630,7 +1630,7 @@ static void test_link()
 
     {
         file_t* miss = reinterpret_cast<file_t*>(0x1);
-        check(vfs_open(view, nullptr, "/l/g", O_RDONLY, 0, &miss) == E_NOENT,
+        check(vfs_open(view, {nullptr, "/l/g"}, {O_RDONLY, 0}, &miss) == E_NOENT,
               "link: first open /l/g -> -ENOENT (negative cached)");
         check(miss == nullptr, "link: ENOENT clears *out");
     }
@@ -1664,9 +1664,9 @@ static void test_link()
     {
         file_t* a = nullptr;
         file_t* b = nullptr;
-        check(vfs_open(view, nullptr, "/l/f", O_RDONLY, 0, &a) == 0,
+        check(vfs_open(view, {nullptr, "/l/f"}, {O_RDONLY, 0}, &a) == 0,
               "link: open /l/f after link");
-        check(vfs_open(view, nullptr, "/l/g", O_RDONLY, 0, &b) == 0,
+        check(vfs_open(view, {nullptr, "/l/g"}, {O_RDONLY, 0}, &b) == 0,
               "link: open /l/g after link");
         if (a && b) {
             sparrow_stat sa{};
@@ -1698,7 +1698,7 @@ static void test_link()
     check_u64(info->nr_inodes, 3, "link: /l/g keeps inode alive");
     {
         file_t* g = nullptr;
-        check(vfs_open(view, nullptr, "/l/g", O_RDONLY, 0, &g) == 0,
+        check(vfs_open(view, {nullptr, "/l/g"}, {O_RDONLY, 0}, &g) == 0,
               "link: /l/g still opens after /l/f unlink");
         if (g) {
             sparrow_stat st{};
@@ -1721,10 +1721,10 @@ static void test_link()
     {
         file_t* a = nullptr;
         file_t* b = nullptr;
-        check(vfs_open(view, nullptr, "/l/a", O_CREAT | O_RDWR, 0644, &a) == 0,
+        check(vfs_open(view, {nullptr, "/l/a"}, {O_CREAT | O_RDWR, 0644}, &a) == 0,
               "link: create /l/a");
         if (a) vfs_file_put(a);
-        check(vfs_open(view, nullptr, "/l/b", O_CREAT | O_RDWR, 0644, &b) == 0,
+        check(vfs_open(view, {nullptr, "/l/b"}, {O_CREAT | O_RDWR, 0644}, &b) == 0,
               "link: create /l/b");
         if (b) vfs_file_put(b);
 
@@ -1830,7 +1830,7 @@ static void test_symlink()
     // ── 1. /f 写 "abc"；/link -> "/f"；readlink 原始字节；open 读回 ──
     {
         file_t* f = nullptr;
-        check(vfs_open(view, nullptr, "/f", O_CREAT | O_RDWR, 0644, &f) == 0,
+        check(vfs_open(view, {nullptr, "/f"}, {O_CREAT | O_RDWR, 0644}, &f) == 0,
               "sym: create /f");
         if (!f) { vfs_view_put(view); return; }
         check(vfs_write(f, "abc", 3) == 3, "sym: write /f");
@@ -1848,7 +1848,7 @@ static void test_symlink()
     }
     {
         file_t* lf = nullptr;
-        check(vfs_open(view, nullptr, "/link", O_RDONLY, 0, &lf) == 0,
+        check(vfs_open(view, {nullptr, "/link"}, {O_RDONLY, 0}, &lf) == 0,
               "sym: open /link follows to /f");
         if (lf) {
             check(!SPARROW_S_ISLNK(lf->f_inode->i_mode),
@@ -1871,7 +1871,7 @@ static void test_symlink()
               "sym: readlink /d/r == \"../f\"");
 
         file_t* rf = nullptr;
-        check(vfs_open(view, nullptr, "/d/r", O_RDONLY, 0, &rf) == 0,
+        check(vfs_open(view, {nullptr, "/d/r"}, {O_RDONLY, 0}, &rf) == 0,
               "sym: open /d/r (relative target)");
         if (rf) {
             char rb[8] = {};
@@ -1883,7 +1883,7 @@ static void test_symlink()
         check(vfs_symlink(view, nullptr, "/dl", "/d") == 0,
               "sym: symlink /d -> /dl");
         file_t* mf = nullptr;
-        check(vfs_open(view, nullptr, "/dl/r", O_RDONLY, 0, &mf) == 0,
+        check(vfs_open(view, {nullptr, "/dl/r"}, {O_RDONLY, 0}, &mf) == 0,
               "sym: open /dl/r (mid-path + final link)");
         if (mf) {
             char mb[8] = {};
@@ -1903,7 +1903,7 @@ static void test_symlink()
             check(vfs_symlink(view, nullptr, "/m/sl", "/f") == 0,
                   "sym: symlink /f -> /m/sl (inside submount)");
             file_t* af = nullptr;
-            check(vfs_open(view, nullptr, "/m/sl", O_RDONLY, 0, &af) == 0,
+            check(vfs_open(view, {nullptr, "/m/sl"}, {O_RDONLY, 0}, &af) == 0,
                   "sym: open /m/sl resolves absolute target at view root");
             if (af) {
                 check(af->f_inode->i_sb == sb,
@@ -1925,7 +1925,7 @@ static void test_symlink()
           "sym: symlink /nope -> /dang (dangling)");
     {
         file_t* df = reinterpret_cast<file_t*>(0x1);
-        check(vfs_open(view, nullptr, "/dang", O_RDONLY, 0, &df) == E_NOENT,
+        check(vfs_open(view, {nullptr, "/dang"}, {O_RDONLY, 0}, &df) == E_NOENT,
               "sym: open dangling link -> -ENOENT");
         check(df == nullptr, "sym: dangling open clears *out");
 
@@ -1940,7 +1940,7 @@ static void test_symlink()
     check(vfs_symlink(view, nullptr, "/b", "/a") == 0, "sym: symlink /a -> /b");
     {
         file_t* cf = nullptr;
-        check(vfs_open(view, nullptr, "/a", O_RDONLY, 0, &cf) == E_LOOP,
+        check(vfs_open(view, {nullptr, "/a"}, {O_RDONLY, 0}, &cf) == E_LOOP,
               "sym: two-link cycle -> -ELOOP");
         check(cf == nullptr, "sym: ELOOP clears *out");
     }
@@ -1950,8 +1950,7 @@ static void test_symlink()
     {
         /* /chain_target + /c0../c39 共 40 段链接：末段 -> /chain_target。 */
         file_t* tf = nullptr;
-        check(vfs_open(view, nullptr, "/chain_target", O_CREAT | O_RDWR, 0644,
-                       &tf) == 0, "sym: create /chain_target");
+        check(vfs_open(view, {nullptr, "/chain_target"}, {O_CREAT | O_RDWR, 0644}, &tf) == 0, "sym: create /chain_target");
         if (tf) {
             check(vfs_write(tf, "deep", 4) == 4, "sym: write /chain_target");
             vfs_file_put(tf);
@@ -1970,7 +1969,7 @@ static void test_symlink()
                   "sym: build 40-link chain");
         }
         file_t* chain = nullptr;
-        check(vfs_open(view, nullptr, "/c0", O_RDONLY, 0, &chain) == 0,
+        check(vfs_open(view, {nullptr, "/c0"}, {O_RDONLY, 0}, &chain) == 0,
               "sym: 40-link chain resolves");
         if (chain) {
             char cb[8] = {};
@@ -1983,7 +1982,7 @@ static void test_symlink()
         check(vfs_symlink(view, nullptr, "/d0", "/c0") == 0,
               "sym: symlink /c0 -> /d0");
         file_t* over = nullptr;
-        check(vfs_open(view, nullptr, "/d0", O_RDONLY, 0, &over) == E_LOOP,
+        check(vfs_open(view, {nullptr, "/d0"}, {O_RDONLY, 0}, &over) == E_LOOP,
               "sym: 41-link chain -> -ELOOP");
         check(over == nullptr, "sym: 41-link ELOOP clears *out");
 
@@ -1999,20 +1998,20 @@ static void test_symlink()
     // ── 5. O_NOFOLLOW：链接 → -ELOOP；非链接无影响；尾斜杠按目录跟随 ──
     {
         file_t* nf = nullptr;
-        check(vfs_open(view, nullptr, "/link", O_RDONLY | O_NOFOLLOW, 0, &nf)
+        check(vfs_open(view, {nullptr, "/link"}, {O_RDONLY | O_NOFOLLOW, 0}, &nf)
                   == E_LOOP,
               "sym: O_NOFOLLOW on final link -> -ELOOP");
         check(nf == nullptr, "sym: O_NOFOLLOW ELOOP clears *out");
 
         file_t* plain = nullptr;
-        check(vfs_open(view, nullptr, "/f", O_RDONLY | O_NOFOLLOW, 0, &plain) == 0,
+        check(vfs_open(view, {nullptr, "/f"}, {O_RDONLY | O_NOFOLLOW, 0}, &plain) == 0,
               "sym: O_NOFOLLOW on regular file is a no-op");
         if (plain) vfs_file_put(plain);
 
         check(vfs_symlink(view, nullptr, "/sdl", "/d") == 0,
               "sym: symlink /d -> /sdl");
         file_t* sl = nullptr;
-        check(vfs_open(view, nullptr, "/sdl/", O_RDONLY, 0, &sl) == 0,
+        check(vfs_open(view, {nullptr, "/sdl/"}, {O_RDONLY, 0}, &sl) == 0,
               "sym: trailing slash follows link to directory");
         if (sl) {
             check(SPARROW_S_ISDIR(sl->f_inode->i_mode),
@@ -2020,7 +2019,7 @@ static void test_symlink()
             vfs_file_put(sl);
         }
         file_t* bad = nullptr;
-        check(vfs_open(view, nullptr, "/link/", O_RDONLY, 0, &bad) == E_NOTDIR,
+        check(vfs_open(view, {nullptr, "/link/"}, {O_RDONLY, 0}, &bad) == E_NOTDIR,
               "sym: trailing slash on file link -> -ENOTDIR");
         check(bad == nullptr, "sym: ENOTDIR clears *out");
     }
@@ -2217,7 +2216,7 @@ void check_one(const dirent_list& l, int idx, const char* name,
 file_t* getdents_open_dir(vfs_view_t* view, const char* path)
 {
     file_t* f = nullptr;
-    if (vfs_open(view, nullptr, path, O_RDONLY | O_DIRECTORY, 0, &f) != 0) {
+    if (vfs_open(view, {nullptr, path}, {O_RDONLY | O_DIRECTORY, 0}, &f) != 0) {
         return nullptr;
     }
     return f;
@@ -2226,7 +2225,7 @@ file_t* getdents_open_dir(vfs_view_t* view, const char* path)
 bool getdents_make_file(vfs_view_t* view, const char* path)
 {
     file_t* f = nullptr;
-    if (vfs_open(view, nullptr, path, O_CREAT | O_RDWR, 0644, &f) != 0) {
+    if (vfs_open(view, {nullptr, path}, {O_CREAT | O_RDWR, 0644}, &f) != 0) {
         return false;
     }
     vfs_file_put(f);
@@ -2237,7 +2236,7 @@ uint64_t ino_of(vfs_view_t* view, const char* path, bool dir)
 {
     file_t* f = nullptr;
     const uint32_t flags = dir ? (O_RDONLY | O_DIRECTORY) : O_RDONLY;
-    if (vfs_open(view, nullptr, path, flags, 0, &f) != 0) return 0;
+    if (vfs_open(view, {nullptr, path}, {flags, 0}, &f) != 0) return 0;
 
     sparrow_stat st{};
     uint64_t ino = 0;
@@ -2301,7 +2300,7 @@ static void test_vfs_stat()
     /* 夹具：/f = "hello"(5)，/d 目录，/lnk -> /f */
     {
         file_t* f = nullptr;
-        check(vfs_open(view, nullptr, "/f", O_CREAT | O_RDWR, 0644, &f) == 0,
+        check(vfs_open(view, {nullptr, "/f"}, {O_CREAT | O_RDWR, 0644}, &f) == 0,
               "vstat: create /f");
         if (!f) { vfs_view_put(view); return; }
         check(vfs_write(f, "hello", 5) == 5, "vstat: write /f");
@@ -2313,23 +2312,23 @@ static void test_vfs_stat()
     sparrow_stat st{};
 
     /* ── 1. 路径 stat 文件 / 目录 ── */
-    check(vfs_stat(view, nullptr, "/f", 0, &st) == 0 &&
+    check(vfs_stat(view, {nullptr, "/f"}, 0, &st) == 0 &&
               SPARROW_S_ISREG(st.st_mode) && st.st_size == 5,
           "vstat: /f is REG with size 5");
-    check(vfs_stat(view, nullptr, "/d", 0, &st) == 0 &&
+    check(vfs_stat(view, {nullptr, "/d"}, 0, &st) == 0 &&
               SPARROW_S_ISDIR(st.st_mode),
           "vstat: /d is DIR");
 
     /* ── 2. NOFOLLOW：LNK 本身；缺省：跟随到目标 ── */
-    check(vfs_stat(view, nullptr, "/lnk", AT_SYMLINK_NOFOLLOW, &st) == 0 &&
+    check(vfs_stat(view, {nullptr, "/lnk"}, AT_SYMLINK_NOFOLLOW, &st) == 0 &&
               SPARROW_S_ISLNK(st.st_mode),
           "vstat: NOFOLLOW /lnk is LNK");
-    check(vfs_stat(view, nullptr, "/lnk", 0, &st) == 0 &&
+    check(vfs_stat(view, {nullptr, "/lnk"}, 0, &st) == 0 &&
               SPARROW_S_ISREG(st.st_mode) && st.st_size == 5,
           "vstat: default /lnk follows to REG target");
 
     /* ── 3. AT_NO_AUTOMOUNT 接受并忽略 ── */
-    check(vfs_stat(view, nullptr, "/f", AT_NO_AUTOMOUNT, &st) == 0 &&
+    check(vfs_stat(view, {nullptr, "/f"}, AT_NO_AUTOMOUNT, &st) == 0 &&
               SPARROW_S_ISREG(st.st_mode),
           "vstat: AT_NO_AUTOMOUNT accepted and ignored");
 
@@ -2339,25 +2338,25 @@ static void test_vfs_stat()
         check(vfs_path_walk(view, {nullptr, "/d"}, 0, &p) == 0,
               "vstat: walk /d for base");
         if (p.dentry != nullptr) {
-            check(vfs_stat(view, &p, "", AT_EMPTY_PATH, &st) == 0 &&
+            check(vfs_stat(view, {&p, ""}, AT_EMPTY_PATH, &st) == 0 &&
                       SPARROW_S_ISDIR(st.st_mode),
                   "vstat: empty path + AT_EMPTY_PATH stats base /d");
             path_put(p);
         }
     }
-    check(vfs_stat(view, nullptr, "", 0, &st) == E_NOENT,
+    check(vfs_stat(view, {nullptr, ""}, 0, &st) == E_NOENT,
           "vstat: empty path without AT_EMPTY_PATH -> ENOENT");
-    check(vfs_stat(view, nullptr, nullptr, 0, &st) == E_NOENT,
+    check(vfs_stat(view, {nullptr, nullptr}, 0, &st) == E_NOENT,
           "vstat: null path without AT_EMPTY_PATH -> ENOENT");
-    check(vfs_stat(view, nullptr, "", AT_EMPTY_PATH, &st) == E_NOENT,
+    check(vfs_stat(view, {nullptr, ""}, AT_EMPTY_PATH, &st) == E_NOENT,
           "vstat: empty path + AT_EMPTY_PATH without base -> ENOENT");
 
     /* ── 5. 白名单外 flags → EINVAL ── */
-    check(vfs_stat(view, nullptr, "/f", AT_REMOVEDIR, &st) == E_INVAL,
+    check(vfs_stat(view, {nullptr, "/f"}, AT_REMOVEDIR, &st) == E_INVAL,
           "vstat: AT_REMOVEDIR -> EINVAL");
 
     /* ── 6. 不存在 ── */
-    check(vfs_stat(view, nullptr, "/nope", 0, &st) == E_NOENT,
+    check(vfs_stat(view, {nullptr, "/nope"}, 0, &st) == E_NOENT,
           "vstat: missing path -> ENOENT");
 
     /* 收尾 */
@@ -2560,7 +2559,7 @@ static void test_getdents()
     /* ── 6. 错误面：非目录 → ENOTDIR；cap 连一条都放不下 → EINVAL ── */
     {
         file_t* reg = nullptr;
-        check(vfs_open(view, nullptr, "/f1", O_RDONLY, 0, &reg) == 0,
+        check(vfs_open(view, {nullptr, "/f1"}, {O_RDONLY, 0}, &reg) == 0,
               "dir: open /f1 regular");
         if (reg) {
             char small[64];
@@ -2674,7 +2673,7 @@ static void test_cwd()
     /* 相对 open / 相对 walk 都以 cwd 为 base；文件真落到 /a/sub/f。 */
     {
         file_t* f = nullptr;
-        check(vfs_open(view, &cwd, "f", O_RDWR | O_CREAT, 0644, &f) == 0,
+        check(vfs_open(view, {&cwd, "f"}, {O_RDWR | O_CREAT, 0644}, &f) == 0,
               "cwd: open f relative to cwd");
         if (f) {
             check(vfs_write(f, "abc", 3) == 3, "cwd: write via relative fd");
@@ -2920,7 +2919,7 @@ static void test_fallocate()
     /* ── 1. truncate 往返 + I9（缩小后再增长不暴露旧数据）── */
     {
         file_t* t = nullptr;
-        check(vfs_open(view, nullptr, "/t", O_RDWR | O_CREAT, 0644, &t) == 0,
+        check(vfs_open(view, {nullptr, "/t"}, {O_RDWR | O_CREAT, 0644}, &t) == 0,
               "falloc: open /t");
         if (!t) { std::printf("##TMPFS_UNIT_FAIL## falloc /t open\n"); }
         else {
@@ -2960,14 +2959,14 @@ static void test_fallocate()
     /* ── 2. mode 0：预分配缺失页 + 扩展 size，不覆盖已有数据 ── */
     {
         file_t* p = nullptr;
-        check(vfs_open(view, nullptr, "/p", O_RDWR | O_CREAT, 0644, &p) == 0,
+        check(vfs_open(view, {nullptr, "/p"}, {O_RDWR | O_CREAT, 0644}, &p) == 0,
               "falloc: open /p");
         if (!p) { std::printf("##TMPFS_UNIT_FAIL## falloc /p open\n"); }
         else {
             const uint64_t pages0 = info->nr_pages;
             check_u64(falloc_size(p), 0, "falloc: /p empty");
 
-            check(vfs_fallocate(view, nullptr, "/p", 0, 0, 4096) == 0,
+            check(vfs_fallocate(view, {nullptr, "/p"}, {0, 0, 4096}) == 0,
                   "falloc: mode0 [0,4096) -> 0");
             check_u64(falloc_size(p), 4096, "falloc: /p size 4096");
             check_u64(info->nr_pages, pages0 + 1, "falloc: /p nr_pages +1");
@@ -2988,7 +2987,7 @@ static void test_fallocate()
 
             /* 已有页再 fallocate：内容不覆盖、不重复计费。 */
             check(falloc_write_at(p, 0, "hello", 5) == 5, "falloc: write hello");
-            check(vfs_fallocate(view, nullptr, "/p", 0, 0, 4096) == 0,
+            check(vfs_fallocate(view, {nullptr, "/p"}, {0, 0, 4096}) == 0,
                   "falloc: mode0 again -> 0");
             check_u64(info->nr_pages, pages0 + 1,
                       "falloc: existing page not reallocated");
@@ -2998,7 +2997,7 @@ static void test_fallocate()
                   "falloc: existing bytes untouched");
 
             /* 追加预分配：size 推到 8192，第二页 +1。 */
-            check(vfs_fallocate(view, nullptr, "/p", 0, 4096, 4096) == 0,
+            check(vfs_fallocate(view, {nullptr, "/p"}, {0, 4096, 4096}) == 0,
                   "falloc: mode0 [4096,8192) -> 0");
             check_u64(falloc_size(p), 8192, "falloc: /p size 8192");
             check_u64(info->nr_pages, pages0 + 2, "falloc: /p nr_pages +2");
@@ -3010,13 +3009,12 @@ static void test_fallocate()
     /* ── 3. KEEP_SIZE：预分配但不改 size ── */
     {
         file_t* k = nullptr;
-        check(vfs_open(view, nullptr, "/k", O_RDWR | O_CREAT, 0644, &k) == 0,
+        check(vfs_open(view, {nullptr, "/k"}, {O_RDWR | O_CREAT, 0644}, &k) == 0,
               "falloc: open /k");
         if (!k) { std::printf("##TMPFS_UNIT_FAIL## falloc /k open\n"); }
         else {
             const uint64_t pages0 = info->nr_pages;
-            check(vfs_fallocate(view, nullptr, "/k", FALLOC_FL_KEEP_SIZE,
-                                8192, 4096) == 0,
+            check(vfs_fallocate(view, {nullptr, "/k"}, {FALLOC_FL_KEEP_SIZE, 8192, 4096}) == 0,
                   "falloc: KEEP_SIZE [8192,12288) -> 0");
             check_u64(falloc_size(k), 0, "falloc: KEEP_SIZE leaves size 0");
             check_u64(info->nr_pages, pages0 + 1, "falloc: KEEP_SIZE allocates 1");
@@ -3037,15 +3035,13 @@ static void test_fallocate()
     /* ── 4. PUNCH_HOLE|KEEP_SIZE：释放整页 + 零化非对齐边缘，size 不变 ── */
     {
         file_t* h = nullptr;
-        check(vfs_open(view, nullptr, "/h", O_RDWR | O_CREAT, 0644, &h) == 0,
+        check(vfs_open(view, {nullptr, "/h"}, {O_RDWR | O_CREAT, 0644}, &h) == 0,
               "falloc: open /h");
         if (!h) { std::printf("##TMPFS_UNIT_FAIL## falloc /h open\n"); }
         else {
             check(vfs_write(h, "hello world", 11) == 11,
                   "falloc: write hello world");
-            check(vfs_fallocate(view, nullptr, "/h",
-                                FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
-                                0, 5) == 0,
+            check(vfs_fallocate(view, {nullptr, "/h"}, {FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, 5}) == 0,
                   "falloc: punch [0,5) -> 0");
             check_u64(falloc_size(h), 11, "falloc: punch keeps size 11");
             char hb[16];
@@ -3061,7 +3057,7 @@ static void test_fallocate()
     /* 3 页文件打非页对齐中间洞：边缘零化、整页释放、size 不变。 */
     {
         file_t* h3 = nullptr;
-        check(vfs_open(view, nullptr, "/h3", O_RDWR | O_CREAT, 0644, &h3) == 0,
+        check(vfs_open(view, {nullptr, "/h3"}, {O_RDWR | O_CREAT, 0644}, &h3) == 0,
               "falloc: open /h3");
         if (!h3) { std::printf("##TMPFS_UNIT_FAIL## falloc /h3 open\n"); }
         else {
@@ -3071,9 +3067,7 @@ static void test_fallocate()
                 check(vfs_write(h3, pat, 12288) == 12288,
                       "falloc: write 3 pages -> 12288");
                 const uint64_t pages0 = info->nr_pages;
-                check(vfs_fallocate(view, nullptr, "/h3",
-                                    FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
-                                    1000, 10000) == 0,
+                check(vfs_fallocate(view, {nullptr, "/h3"}, {FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 1000, 10000}) == 0,
                       "falloc: punch [1000,11000) -> 0");
                 check_u64(falloc_size(h3), 12288, "falloc: /h3 size unchanged");
                 check_u64(info->nr_pages, pages0 - 1,
@@ -3101,27 +3095,26 @@ static void test_fallocate()
     /* ── 5. 错误面 ── */
     {
         file_t* e1 = nullptr;
-        check(vfs_open(view, nullptr, "/e", O_RDWR | O_CREAT, 0644, &e1) == 0,
+        check(vfs_open(view, {nullptr, "/e"}, {O_RDWR | O_CREAT, 0644}, &e1) == 0,
               "falloc: open /e");
-        check(vfs_fallocate(view, nullptr, "/e", FALLOC_FL_ZERO_RANGE, 0, 4096)
+        check(vfs_fallocate(view, {nullptr, "/e"}, {FALLOC_FL_ZERO_RANGE, 0, 4096})
                   == E_OPNOTSUPP,
               "falloc: ZERO_RANGE -> -EOPNOTSUPP");
-        check(vfs_fallocate(view, nullptr, "/e", FALLOC_FL_PUNCH_HOLE, 0, 4096)
+        check(vfs_fallocate(view, {nullptr, "/e"}, {FALLOC_FL_PUNCH_HOLE, 0, 4096})
                   == E_OPNOTSUPP,
               "falloc: PUNCH without KEEP_SIZE -> -EOPNOTSUPP");
-        check(vfs_fallocate(view, nullptr, "/e",
-                            FALLOC_FL_KEEP_SIZE | FALLOC_FL_ZERO_RANGE, 0, 4096)
+        check(vfs_fallocate(view, {nullptr, "/e"}, {FALLOC_FL_KEEP_SIZE | FALLOC_FL_ZERO_RANGE, 0, 4096})
                   == E_OPNOTSUPP,
               "falloc: KEEP_SIZE|ZERO_RANGE -> -EOPNOTSUPP");
-        check(vfs_fallocate(view, nullptr, "/e", 0, 0, 0) == E_INVAL,
+        check(vfs_fallocate(view, {nullptr, "/e"}, {0, 0, 0}) == E_INVAL,
               "falloc: len 0 -> -EINVAL");
-        check(vfs_fallocate(view, nullptr, "/e", 0, ~0ull - 1, 4) == E_FBIG,
+        check(vfs_fallocate(view, {nullptr, "/e"}, {0, ~0ull - 1, 4}) == E_FBIG,
               "falloc: off+len overflow -> -EFBIG");
-        check(vfs_fallocate(view, nullptr, "/nope", 0, 0, 4096) == E_NOENT,
+        check(vfs_fallocate(view, {nullptr, "/nope"}, {0, 0, 4096}) == E_NOENT,
               "falloc: missing path -> -ENOENT");
 
         check(vfs_mkdir(view, nullptr, "/d", 0755) == 0, "falloc: mkdir /d");
-        check(vfs_fallocate(view, nullptr, "/d", 0, 0, 4096) == E_ISDIR,
+        check(vfs_fallocate(view, {nullptr, "/d"}, {0, 0, 4096}) == E_ISDIR,
               "falloc: directory -> -EISDIR");
 
         if (e1) vfs_file_put(e1);
@@ -3139,16 +3132,16 @@ static void test_fallocate()
             if (mnt2) {
                 tmpfs_sb_info_t* info2 = mnt2->mnt_sb->s_fs_info;
                 file_t* f2 = nullptr;
-                check(vfs_open(v2, nullptr, "/f", O_RDWR | O_CREAT, 0644, &f2) == 0,
+                check(vfs_open(v2, {nullptr, "/f"}, {O_RDWR | O_CREAT, 0644}, &f2) == 0,
                       "falloc: view2 open /f");
                 if (f2) {
-                    check(vfs_fallocate(v2, nullptr, "/f", 0, 0, 12288) == E_NOSPC,
+                    check(vfs_fallocate(v2, {nullptr, "/f"}, {0, 0, 12288}) == E_NOSPC,
                           "falloc: ENOSPC before allocating any page");
                     check_u64(info2->nr_pages, 0,
                               "falloc: ENOSPC leaves nr_pages 0");
                     check_u64(falloc_size(f2), 0, "falloc: ENOSPC leaves size 0");
 
-                    check(vfs_fallocate(v2, nullptr, "/f", 0, 0, 8192) == 0,
+                    check(vfs_fallocate(v2, {nullptr, "/f"}, {0, 0, 8192}) == 0,
                           "falloc: exact budget [0,8192) -> 0");
                     check_u64(info2->nr_pages, 2, "falloc: budget page count == 2");
                     vfs_file_put(f2);
@@ -3164,7 +3157,7 @@ static void test_fallocate()
     /* ── 6b. J5：fd 版助手（ftruncate / fallocate_at / pread / pwrite）── */
     {
         file_t* fd = nullptr;
-        check(vfs_open(view, nullptr, "/fd", O_RDWR | O_CREAT, 0644, &fd) == 0,
+        check(vfs_open(view, {nullptr, "/fd"}, {O_RDWR | O_CREAT, 0644}, &fd) == 0,
               "fdj5: open /fd");
         if (fd) {
             /* ftruncate 与路径版一致：同一文件两种入口得到同一尺寸/内容。 */
@@ -3221,8 +3214,7 @@ static void test_fallocate()
 
         /* pwrite 对 O_APPEND 文件不追加：写 offset 0，size 不变（D-g）。 */
         file_t* ap = nullptr;
-        check(vfs_open(view, nullptr, "/fda", O_RDWR | O_CREAT | O_APPEND,
-                       0644, &ap) == 0, "fdj5: open O_APPEND");
+        check(vfs_open(view, {nullptr, "/fda"}, {O_RDWR | O_CREAT | O_APPEND, 0644}, &ap) == 0, "fdj5: open O_APPEND");
         if (ap) {
             check(vfs_write(ap, "ab", 2) == 2, "fdj5: append write ab");
             const uint64_t end0 = falloc_size(ap);
@@ -3334,13 +3326,13 @@ static void test_statfs()
     std::memset(pg, 0xAB, sizeof pg);
 
     file_t* a = nullptr;
-    check(vfs_open(view, nullptr, "/a", O_RDWR | O_CREAT, 0644, &a) == 0,
+    check(vfs_open(view, {nullptr, "/a"}, {O_RDWR | O_CREAT, 0644}, &a) == 0,
           "statfs: open /a");
     if (a) {
         check(vfs_write(a, pg, 4096) == 4096, "statfs: write one page to /a");
     }
     file_t* b = nullptr;
-    check(vfs_open(view, nullptr, "/b", O_RDWR | O_CREAT, 0644, &b) == 0,
+    check(vfs_open(view, {nullptr, "/b"}, {O_RDWR | O_CREAT, 0644}, &b) == 0,
           "statfs: open /b");
     if (b) vfs_file_put(b);
 
@@ -3364,7 +3356,7 @@ static void test_statfs()
 
     /* ── 3. max_pages 写满：第 16 页成功、第 17 页 -ENOSPC；删一页后再写 ── */
     file_t* full = nullptr;
-    check(vfs_open(view, nullptr, "/full", O_RDWR | O_CREAT, 0644, &full) == 0,
+    check(vfs_open(view, {nullptr, "/full"}, {O_RDWR | O_CREAT, 0644}, &full) == 0,
           "statfs: open /full");
     if (full) {
         bool wrote = true;
@@ -3409,7 +3401,7 @@ static void test_statfs()
     for (int i = 0; i < 7; ++i) {
         char p[16];
         std::snprintf(p, sizeof p, "/i%d", i);
-        check(vfs_open(view, nullptr, p, O_RDWR | O_CREAT, 0644, &many[i]) == 0,
+        check(vfs_open(view, {nullptr, p}, {O_RDWR | O_CREAT, 0644}, &many[i]) == 0,
               "statfs: create inode file");
     }
     for (int i = 0; i < 7; ++i) {
@@ -3424,7 +3416,7 @@ static void test_statfs()
           "statfs: mkdir at inode limit -> -ENOSPC");
     {
         file_t* xf = nullptr;
-        check(vfs_open(view, nullptr, "/xf", O_RDWR | O_CREAT, 0644, &xf)
+        check(vfs_open(view, {nullptr, "/xf"}, {O_RDWR | O_CREAT, 0644}, &xf)
                   == E_NOSPC,
               "statfs: create at inode limit -> -ENOSPC");
         check(xf == nullptr, "statfs: failed create clears *out");
@@ -3520,8 +3512,7 @@ static void test_mknod()
     tmpfs_sb_info_t* info = sb->s_fs_info;
 
     /* ── 1. CHR：建 → 路径 walk 读 mode/rdev → open ENODEV ── */
-    check(vfs_mknod(view, nullptr, "/c",
-                    static_cast<uint32_t>(S_IFCHR) | 0644u, 0x1234u) == 0,
+    check(vfs_mknod(view, {nullptr, "/c"}, static_cast<uint32_t>(S_IFCHR) | 0644u, 0x1234u) == 0,
           "mknod: create CHR /c");
     {
         path_t p{};
@@ -3543,17 +3534,16 @@ static void test_mknod()
     }
     {
         file_t* f = reinterpret_cast<file_t*>(0x1);
-        check(vfs_open(view, nullptr, "/c", O_RDONLY, 0, &f) == E_NODEV,
+        check(vfs_open(view, {nullptr, "/c"}, {O_RDONLY, 0}, &f) == E_NODEV,
               "mknod: open /c RDONLY -> -ENODEV");
         check(f == nullptr, "mknod: failed device open clears *out");
-        check(vfs_open(view, nullptr, "/c", O_RDWR, 0, &f) == E_NODEV,
+        check(vfs_open(view, {nullptr, "/c"}, {O_RDWR, 0}, &f) == E_NODEV,
               "mknod: open /c RDWR -> -ENODEV");
         check(f == nullptr, "mknod: failed device open clears *out (RDWR)");
     }
 
     /* ── 2. BLK：同样可建、open ENODEV、path walk 可见 rdev ── */
-    check(vfs_mknod(view, nullptr, "/b",
-                    static_cast<uint32_t>(S_IFBLK) | 0600u, 0x5678u) == 0,
+    check(vfs_mknod(view, {nullptr, "/b"}, static_cast<uint32_t>(S_IFBLK) | 0600u, 0x5678u) == 0,
           "mknod: create BLK /b");
     {
         path_t p{};
@@ -3573,18 +3563,17 @@ static void test_mknod()
     }
     {
         file_t* f = nullptr;
-        check(vfs_open(view, nullptr, "/b", O_RDONLY, 0, &f) == E_NODEV,
+        check(vfs_open(view, {nullptr, "/b"}, {O_RDONLY, 0}, &f) == E_NODEV,
               "mknod: open /b RDONLY -> -ENODEV");
         check(f == nullptr, "mknod: failed BLK open clears *out");
     }
 
     /* ── 3. REG：mknod 建普通文件，open / 写 / 读正常 ── */
-    check(vfs_mknod(view, nullptr, "/r",
-                    static_cast<uint32_t>(S_IFREG) | 0644u, 0) == 0,
+    check(vfs_mknod(view, {nullptr, "/r"}, static_cast<uint32_t>(S_IFREG) | 0644u, 0) == 0,
           "mknod: create REG /r");
     {
         file_t* f = nullptr;
-        check(vfs_open(view, nullptr, "/r", O_RDWR, 0, &f) == 0,
+        check(vfs_open(view, {nullptr, "/r"}, {O_RDWR, 0}, &f) == 0,
               "mknod: open /r RDWR");
         if (f) {
             check(vfs_write(f, "hi", 2) == 2, "mknod: write /r");
@@ -3610,7 +3599,7 @@ static void test_mknod()
     /* 目录 fd：fsync → 0；ioctl → -ENOTTY。 */
     {
         file_t* dfd = nullptr;
-        check(vfs_open(view, nullptr, "/", O_RDONLY, 0, &dfd) == 0,
+        check(vfs_open(view, {nullptr, "/"}, {O_RDONLY, 0}, &dfd) == 0,
               "mknod: open / as dir fd");
         if (dfd) {
             check(vfs_fsync(dfd) == 0, "mknod: fsync(dir fd) -> 0");
@@ -3623,26 +3612,19 @@ static void test_mknod()
           "mknod: ioctl(nullptr) -> -EINVAL");
 
     /* ── 4. 错误面 ── */
-    check(vfs_mknod(view, nullptr, "/fifo",
-                    static_cast<uint32_t>(S_IFIFO) | 0644u, 0) == E_OPNOTSUPP,
+    check(vfs_mknod(view, {nullptr, "/fifo"}, static_cast<uint32_t>(S_IFIFO) | 0644u, 0) == E_OPNOTSUPP,
           "mknod: FIFO -> -EOPNOTSUPP");
-    check(vfs_mknod(view, nullptr, "/sock",
-                    static_cast<uint32_t>(S_IFSOCK) | 0644u, 0) == E_OPNOTSUPP,
+    check(vfs_mknod(view, {nullptr, "/sock"}, static_cast<uint32_t>(S_IFSOCK) | 0644u, 0) == E_OPNOTSUPP,
           "mknod: SOCK -> -EOPNOTSUPP");
-    check(vfs_mknod(view, nullptr, "/dir",
-                    static_cast<uint32_t>(S_IFDIR) | 0755u, 0) == E_OPNOTSUPP,
+    check(vfs_mknod(view, {nullptr, "/dir"}, static_cast<uint32_t>(S_IFDIR) | 0755u, 0) == E_OPNOTSUPP,
           "mknod: DIR -> -EOPNOTSUPP (mknod 不建目录)");
-    check(vfs_mknod(view, nullptr, "/c",
-                    static_cast<uint32_t>(S_IFCHR) | 0644u, 0) == E_EXIST,
+    check(vfs_mknod(view, {nullptr, "/c"}, static_cast<uint32_t>(S_IFCHR) | 0644u, 0) == E_EXIST,
           "mknod: existing /c -> -EEXIST");
-    check(vfs_mknod(view, nullptr, "/nope/x",
-                    static_cast<uint32_t>(S_IFREG) | 0644u, 0) == E_NOENT,
+    check(vfs_mknod(view, {nullptr, "/nope/x"}, static_cast<uint32_t>(S_IFREG) | 0644u, 0) == E_NOENT,
           "mknod: missing parent -> -ENOENT");
-    check(vfs_mknod(view, nullptr, ".",
-                    static_cast<uint32_t>(S_IFREG) | 0644u, 0) == E_INVAL,
+    check(vfs_mknod(view, {nullptr, "."}, static_cast<uint32_t>(S_IFREG) | 0644u, 0) == E_INVAL,
           "mknod: \".\" -> -EINVAL");
-    check(vfs_mknod(view, nullptr, "..",
-                    static_cast<uint32_t>(S_IFREG) | 0644u, 0) == E_INVAL,
+    check(vfs_mknod(view, {nullptr, ".."}, static_cast<uint32_t>(S_IFREG) | 0644u, 0) == E_INVAL,
           "mknod: \"..\" -> -EINVAL");
 
     /* ── 5. 收尾：删节点、计数归零 ── */
@@ -3693,7 +3675,7 @@ static void prune_make_file(vfs_view_t* view, const char* path, const char* text
     file_t* f = nullptr;
     char label[128];
     std::snprintf(label, sizeof label, "prune: create %s", path);
-    check(vfs_open(view, nullptr, path, O_CREAT | O_RDWR, 0644, &f) == 0, label);
+    check(vfs_open(view, {nullptr, path}, {O_CREAT | O_RDWR, 0644}, &f) == 0, label);
     if (!f) return;
 
     const int64_t n = vfs_write(f, text, std::strlen(text));
@@ -3768,7 +3750,7 @@ static void test_prune()
     /* ── 2. dcache 只是缓存：reopen / getdents / walk / fstat 全部照旧 ── */
     {
         file_t* f = nullptr;
-        check(vfs_open(view, nullptr, "/a/f1", O_RDONLY, 0, &f) == 0,
+        check(vfs_open(view, {nullptr, "/a/f1"}, {O_RDONLY, 0}, &f) == 0,
               "prune: reopen /a/f1 after prune");
         if (f) {
             char buf[4] = {};
@@ -3809,7 +3791,7 @@ static void test_prune()
     }
     {
         file_t* f = reinterpret_cast<file_t*>(0x1);
-        check(vfs_open(view, nullptr, "/nope", O_RDONLY, 0, &f) == E_NOENT,
+        check(vfs_open(view, {nullptr, "/nope"}, {O_RDONLY, 0}, &f) == E_NOENT,
               "prune: prune does not resurrect removed names");
         check(f == nullptr, "prune: failed open clears *out");
     }
@@ -3926,17 +3908,16 @@ static void test_churn()
         check_u64(info->nr_pages, 0, "churn: empty dir holds no page");
 
         file_t* f = nullptr;
-        check(vfs_open(view, nullptr, "/c/f", O_CREAT | O_RDWR, 0644, &f) == 0,
+        check(vfs_open(view, {nullptr, "/c/f"}, {O_CREAT | O_RDWR, 0644}, &f) == 0,
               "churn: create /c/f");
         if (!f) { vfs_view_put(view); return; }
 
         check(vfs_write(f, "abcd", 4) == 4, "churn: write 4 bytes");
         check_u64(info->nr_pages, 1, "churn: write allocates one page");
 
-        check(vfs_fallocate(view, nullptr, "/c/f", 0, 0, 4096) == 0,
+        check(vfs_fallocate(view, {nullptr, "/c/f"}, {0, 0, 4096}) == 0,
               "churn: fallocate one page");
-        check(vfs_fallocate(view, nullptr, "/c/f",
-                            FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, 2) == 0,
+        check(vfs_fallocate(view, {nullptr, "/c/f"}, {FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, 2}) == 0,
               "churn: punch head 2 bytes");
 
         check(vfs_lseek(f, 0, SEEK_SET) == 0, "churn: lseek 0");
@@ -4012,7 +3993,7 @@ static void test_h2_inode_read_and_host()
     check(root_ino->tree.klass == CONTENT_INODE, "h2: dir tree.klass == INODE");
 
     file_t* f = nullptr;
-    check(vfs_open(view, nullptr, "/h2f", O_CREAT | O_RDWR, 0644, &f) == 0,
+    check(vfs_open(view, {nullptr, "/h2f"}, {O_CREAT | O_RDWR, 0644}, &f) == 0,
           "h2: create /h2f");
     if (!f) { vfs_view_put(view); return; }
     inode_t* ino = f->f_inode;
@@ -4185,7 +4166,7 @@ static void test_h4_private_file_host()
         src_data[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xffu);
     }
     file_t* fd_src = nullptr;
-    check(vfs_open(view, nullptr, "/src", O_CREAT | O_RDWR, 0644, &fd_src) == 0,
+    check(vfs_open(view, {nullptr, "/src"}, {O_CREAT | O_RDWR, 0644}, &fd_src) == 0,
           "h4: open /src");
     if (!fd_src) { vfs_view_put(view); return; }
     inode_t* src = fd_src->f_inode;
@@ -4406,7 +4387,7 @@ static void test_h4_private_file_host()
     /* ── D1. C9：源稀疏洞 → private 读出全零，源不分配页/nr_pages 不变 ── */
     {
         file_t* fd_sp = nullptr;
-        check(vfs_open(view, nullptr, "/sparse", O_CREAT | O_RDWR, 0644, &fd_sp)
+        check(vfs_open(view, {nullptr, "/sparse"}, {O_CREAT | O_RDWR, 0644}, &fd_sp)
                   == 0, "h4D1: open /sparse");
         if (fd_sp) {
             inode_t* sp = fd_sp->f_inode;
@@ -4507,7 +4488,7 @@ static void test_h4_private_file_host()
             shr[i] = static_cast<uint8_t>((i * 13u + 7u) & 0xffu);
         }
         file_t* fd_shr = nullptr;
-        check(vfs_open(view, nullptr, "/shr", O_CREAT | O_RDWR, 0644, &fd_shr)
+        check(vfs_open(view, {nullptr, "/shr"}, {O_CREAT | O_RDWR, 0644}, &fd_shr)
                   == 0, "h4E1: open /shr");
         if (fd_shr) {
             inode_t* sh = fd_shr->f_inode;
@@ -4756,7 +4737,7 @@ static void test_h3_lazy_and_capacity()
         inode_t* root_ino = sb->s_root->d_inode;
 
         file_t* f = nullptr;
-        check(vfs_open(view, nullptr, "/sparse", O_CREAT | O_RDWR, 0644, &f) == 0,
+        check(vfs_open(view, {nullptr, "/sparse"}, {O_CREAT | O_RDWR, 0644}, &f) == 0,
               "h3A: open /sparse");
         if (!f) { vfs_view_put(view); return; }
         inode_t* ino = f->f_inode;
@@ -4857,9 +4838,9 @@ static void test_h3_lazy_and_capacity()
 
         file_t* fa = nullptr;
         file_t* fb = nullptr;
-        check(vfs_open(view, nullptr, "/a", O_CREAT | O_RDWR, 0644, &fa) == 0,
+        check(vfs_open(view, {nullptr, "/a"}, {O_CREAT | O_RDWR, 0644}, &fa) == 0,
               "h3B: open /a");
-        check(vfs_open(view, nullptr, "/b", O_CREAT | O_RDWR, 0644, &fb) == 0,
+        check(vfs_open(view, {nullptr, "/b"}, {O_CREAT | O_RDWR, 0644}, &fb) == 0,
               "h3B: open /b");
         if (!fa || !fb) { vfs_view_put(view); return; }
         inode_t* a = fa->f_inode;
@@ -4894,11 +4875,11 @@ static void test_h3_lazy_and_capacity()
         /* write / fallocate 在满容量边界也在落页前 -ENOSPC。 */
         check(tmpfs_pages_write(a, 8192, "x", 1) == E_NOSPC,
               "h3B: write new page at full -> -ENOSPC");
-        check(vfs_fallocate(view, nullptr, "/b", 0, 8192, 4096) == E_NOSPC,
+        check(vfs_fallocate(view, {nullptr, "/b"}, {0, 8192, 4096}) == E_NOSPC,
               "h3B: fallocate new page at full -> -ENOSPC");
         check_u64(info->nr_pages, 3, "h3B: ENOSPC leaves nr_pages == 3");
         /* 已有 RESIDENT 页的 fallocate / write 仍成功且不重复计费。 */
-        check(vfs_fallocate(view, nullptr, "/b", 0, 0, 4096) == 0,
+        check(vfs_fallocate(view, {nullptr, "/b"}, {0, 0, 4096}) == 0,
               "h3B: fallocate existing resident page -> 0");
         check(tmpfs_pages_write(b, 0, "Z", 1) == 1,
               "h3B: overwrite existing page at full -> 1");
@@ -4916,9 +4897,7 @@ static void test_h3_lazy_and_capacity()
         check_u64(info->nr_pages, 2, "h3B: nr_pages == 2 after refill");
 
         /* punch_hole 释放整页 → 计数回落。 */
-        check(vfs_fallocate(view, nullptr, "/b",
-                            FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
-                            4096, 4096) == 0,
+        check(vfs_fallocate(view, {nullptr, "/b"}, {FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 4096, 4096}) == 0,
               "h3B: punch /b page 4096");
         check_u64(info->nr_pages, 1, "h3B: punch releases one page -> 1");
         check_u64(g_frames_outstanding, 1, "h3B: punch releases one frame");
@@ -4948,7 +4927,7 @@ static void test_h3_lazy_and_capacity()
         inode_t* root_ino = sb->s_root->d_inode;
 
         file_t* f = nullptr;
-        check(vfs_open(view, nullptr, "/c", O_CREAT | O_RDWR, 0644, &f) == 0,
+        check(vfs_open(view, {nullptr, "/c"}, {O_CREAT | O_RDWR, 0644}, &f) == 0,
               "h3C: open /c");
         if (!f) { vfs_view_put(view); return; }
         inode_t* cino = f->f_inode;
@@ -4958,7 +4937,7 @@ static void test_h3_lazy_and_capacity()
         check(tmpfs_pages_write(cino, 8192, "b", 1) == 1,
               "h3C: write hole page 8192");
         check_u64(info->nr_pages, 2, "h3C: hole write -> nr_pages 2");
-        check(vfs_fallocate(view, nullptr, "/c", 0, 4096, 4096) == 0,
+        check(vfs_fallocate(view, {nullptr, "/c"}, {0, 4096, 4096}) == 0,
               "h3C: fallocate page 4096");
         check_u64(info->nr_pages, 3, "h3C: fallocate -> nr_pages 3");
         /* 撑大 i_size 到 4 页（稀疏洞），#PF 才能懒分配 page 12288。 */
@@ -5009,7 +4988,7 @@ static void test_h3_lazy_and_capacity()
         inode_t* root_ino = sb->s_root->d_inode;
 
         file_t* f = nullptr;
-        check(vfs_open(view, nullptr, "/g", O_CREAT | O_RDWR, 0644, &f) == 0,
+        check(vfs_open(view, {nullptr, "/g"}, {O_CREAT | O_RDWR, 0644}, &f) == 0,
               "h3D: open /g");
         if (!f) { vfs_view_put(view); return; }
         inode_t* gino = f->f_inode;
@@ -5065,7 +5044,7 @@ static void test_h3_lazy_and_capacity()
         inode_t* root_ino = sb->s_root->d_inode;
 
         file_t* f = nullptr;
-        check(vfs_open(view, nullptr, "/sw", O_CREAT | O_RDWR, 0644, &f) == 0,
+        check(vfs_open(view, {nullptr, "/sw"}, {O_CREAT | O_RDWR, 0644}, &f) == 0,
               "h3E: open /sw");
         if (!f) { vfs_view_put(view); return; }
         inode_t* sino = f->f_inode;
@@ -5170,7 +5149,7 @@ static void test_vfs_022_phase1()
     const int base_frames = g_frames_outstanding;
 
     file_t* f = nullptr;
-    check(vfs_open(view, nullptr, "/f", O_CREAT | O_RDWR, 0644, &f) == 0,
+    check(vfs_open(view, {nullptr, "/f"}, {O_CREAT | O_RDWR, 0644}, &f) == 0,
           "022: create /f");
     if (!f) { vfs_view_put(view); return; }
     inode_t* ino = f->f_inode;
@@ -5278,9 +5257,7 @@ static void test_vfs_022_phase1()
     g_022_free_calls_at_hook = -1;
     g_022_size_at_hook = 0;
     const int free_before_punch = g_tmpfs_frame_free_calls;
-    check(vfs_fallocate(view, nullptr, "/f",
-                        FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
-                        4096, 4096) == 0,
+    check(vfs_fallocate(view, {nullptr, "/f"}, {FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 4096, 4096}) == 0,
           "022: punch page 4096 -> 0");
     check_u64(ino->i_size, 8192, "022: punch keeps i_size == 8192");
     check(g_022_hook_calls > 0, "022: punch invalidated PTE");
@@ -5446,7 +5423,7 @@ static void test_vfs_022_phase2()
     const int base_frames = g_frames_outstanding;
 
     file_t* f = nullptr;
-    check(vfs_open(view, nullptr, "/p", O_CREAT | O_RDWR, 0644, &f) == 0,
+    check(vfs_open(view, {nullptr, "/p"}, {O_CREAT | O_RDWR, 0644}, &f) == 0,
           "022p: create /p");
     if (!f) { vfs_view_put(view); return; }
     inode_t* src = f->f_inode;
@@ -5684,7 +5661,7 @@ static void test_vfs_022_phase2()
     /* 源 truncate 后的未驻留页按当前 i_size 判越 EOF；保留页尾零。 */
     {
         file_t* ft = nullptr;
-        check(vfs_open(view, nullptr, "/pt", O_CREAT | O_RDWR, 0644, &ft) == 0,
+        check(vfs_open(view, {nullptr, "/pt"}, {O_CREAT | O_RDWR, 0644}, &ft) == 0,
               "022p: create /pt");
         if (ft) {
             inode_t* ti = ft->f_inode;
@@ -5768,7 +5745,7 @@ static void test_vfs_022_phase3_shared()
     const int base_frames = g_frames_outstanding;
 
     file_t* f = nullptr;
-    check(vfs_open(view, nullptr, "/s", O_CREAT | O_RDWR, 0644, &f) == 0,
+    check(vfs_open(view, {nullptr, "/s"}, {O_CREAT | O_RDWR, 0644}, &f) == 0,
           "022s: create /s");
     if (!f) { vfs_view_put(view); return; }
     inode_t* ino = f->f_inode;
@@ -5868,9 +5845,7 @@ static void test_vfs_022_phase3_shared()
     }
 
     /* punch_hole 页 1（4096..8192）：清 A/B 两条 binding 的该页 PTE，页 0 不动。 */
-    check(vfs_fallocate(view, nullptr, "/s",
-                        FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
-                        4096, 4096) == 0,
+    check(vfs_fallocate(view, {nullptr, "/s"}, {FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 4096, 4096}) == 0,
           "022s: punch shared page 1");
     check_u64(info->nr_pages, 1, "022s: punched page released");
     check_u64(ino->i_size, 8192, "022s: punch keeps i_size");
@@ -5931,7 +5906,7 @@ static void test_vfs_022_phase3_shared()
      * 缺页加载失败（chunk_load_or_found 的 off>=i_size 拒绝）。 */
     {
         file_t* ef = nullptr;
-        check(vfs_open(view, nullptr, "/e", O_CREAT | O_RDWR, 0644, &ef) == 0,
+        check(vfs_open(view, {nullptr, "/e"}, {O_CREAT | O_RDWR, 0644}, &ef) == 0,
               "022s: create /e empty");
         if (ef) {
             inode_t* ei = ef->f_inode;

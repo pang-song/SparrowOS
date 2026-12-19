@@ -51,8 +51,7 @@ int create_blk_node(vfs_view_t* view, const char* dev_name, uint32_t rdev)
         pr_err("[bdev] node fixture: bad device name\n");
         return -EINVAL;
     }
-    const int rc = vfs_mknod(view, nullptr, path,
-                             static_cast<uint32_t>(S_IFBLK) | 0660u, rdev);
+    const int rc = vfs_mknod(view, {nullptr, path}, static_cast<uint32_t>(S_IFBLK) | 0660u, rdev);
     if (rc == 0) {
         pr_info("[bdev] /dev/%s -> rdev=0x%x\n", dev_name, (unsigned)rdev);
         return 0;

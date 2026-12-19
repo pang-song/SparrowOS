@@ -112,9 +112,11 @@ int open_inode(inode_t* ino, uint32_t flags, file_t** out)
 
 /* ══════════════════════════ open（已持 s_vfs_lock）══════════════════════ */
 
-int open_locked(vfs_view_t* view, const path_t* base, const char* path,
-                uint32_t flags, uint32_t mode, file_t** out)
+int open_locked(vfs_view_t* view, const vfs_path_at_t& at,
+                const vfs_open_opts& opts, file_t** out)
 {
+    const uint32_t flags = opts.flags;
+    const uint32_t mode = opts.mode;
     const uint32_t accmode = flags & O_ACCMODE;
     const bool     want_dir = (flags & O_DIRECTORY) != 0;
 
@@ -127,7 +129,7 @@ int open_locked(vfs_view_t* view, const path_t* base, const char* path,
     if (flags & O_NOFOLLOW)   wflags |= VFS_WALK_NOFOLLOW;
 
     path_t p{};
-    int ret = vfs_path_walk(view, {base, path}, wflags, &p);
+    int ret = vfs_path_walk(view, at, wflags, &p);
     if (ret != 0) return ret;
 
     /* ── 负项：只有 O_CREAT 能走到这里（否则 walk 已返回 -ENOENT）── */
@@ -319,24 +321,24 @@ uint64_t inode_size_snapshot(inode_t* ino)
 
 /* ═══════════════════════════════════ open ═══════════════════════════════ */
 
-int vfs_open(vfs_view_t* view, const path_t* base, const char* path,
-             uint32_t flags, uint32_t mode, file_t** out)
+int vfs_open(vfs_view_t* view, const vfs_path_at_t& at,
+             const vfs_open_opts& opts, file_t** out)
 {
     if (out) *out = nullptr;
-    if (!view || !path || !out) return vfs_err(EINVAL);
-    if (flags & ~kOpenAllowed) return vfs_err(EOPNOTSUPP);
+    if (!view || !at.path || !out) return vfs_err(EINVAL);
+    if (opts.flags & ~kOpenAllowed) return vfs_err(EOPNOTSUPP);
 
-    superblock_t* sb = open_target_sb(view, base, path);
+    superblock_t* sb = open_target_sb(view, at.base, at.path);
     if (!sb) return vfs_err(ENOENT);
 
-    if (flags & O_CREAT) {
+    if (opts.flags & O_CREAT) {
         /* 写锁先取：walk 与 create 在同一临界区，杜绝「查完放锁再创建」的 TOCTOU。 */
         krwlock_unique_guard g(sb->s_vfs_lock);
-        return open_locked(view, base, path, flags, mode, out);
+        return open_locked(view, at, opts, out);
     }
 
     krwlock_shared_guard g(sb->s_vfs_lock);
-    return open_locked(view, base, path, flags, mode, out);
+    return open_locked(view, at, opts, out);
 }
 
 /* ═══════════════════════════════════ mkdir ══════════════════════════════ */
@@ -399,10 +401,10 @@ int vfs_mkdir(vfs_view_t* view, const path_t* base, const char* path,
 /* 0.2.0 空桩：只建 inode（stat / rdev 可见），打开一律 -ENODEV。
  * 事务形状与 vfs_mkdir 完全一致：锁前只判类型（不必进临界区），锁内做
  * path_parent / 名字检查 / 已存在检查 / 后端 mknod / dcache 实例化。 */
-int vfs_mknod(vfs_view_t* view, const path_t* base, const char* path,
+int vfs_mknod(vfs_view_t* view, const vfs_path_at_t& at,
               uint32_t mode, uint32_t rdev)
 {
-    if (!view || !path) return vfs_err(EINVAL);
+    if (!view || !at.path) return vfs_err(EINVAL);
 
     /* 类型白名单：REG / CHR / BLK。FIFO/SOCK（无 pipe/socket 子系统）与
      * 目录（走 mkdir）都拒绝，与 §5.2「mknod（0.2.0 进，空桩）」一致。 */
@@ -411,13 +413,13 @@ int vfs_mknod(vfs_view_t* view, const path_t* base, const char* path,
         return vfs_err(EOPNOTSUPP);
     }
 
-    superblock_t* sb = open_target_sb(view, base, path);
+    superblock_t* sb = open_target_sb(view, at.base, at.path);
     if (!sb) return vfs_err(ENOENT);
 
     krwlock_unique_guard g(sb->s_vfs_lock);
 
     vfs_parent_result par{};
-    int ret = vfs_path_parent(view, {base, path}, &par);
+    int ret = vfs_path_parent(view, at, &par);
     if (ret != 0) return ret;
 
     if (name_is_dot_or_dotdot(par.name, par.name_len)) {
@@ -648,17 +650,17 @@ constexpr uint32_t kStatFlagsAllowed =
 
 /* 只读路径 stat：不取 s_vfs_lock（不改目录真相，与 vfs_truncate 同口径），
  * walk 的引用由本层 path_put；空路径 + AT_EMPTY_PATH 走 base 的 dentry。 */
-int vfs_stat(vfs_view_t* view, const path_t* base, const char* path,
+int vfs_stat(vfs_view_t* view, const vfs_path_at_t& at,
              uint32_t flags, sparrow_stat* out)
 {
     if (!view || !out) return vfs_err(EINVAL);
     if (flags & ~kStatFlagsAllowed) return vfs_err(EINVAL);
 
-    if (path == nullptr || path[0] == '\0') {
+    if (at.path == nullptr || at.path[0] == '\0') {
         if ((flags & AT_EMPTY_PATH) == 0) return vfs_err(ENOENT);
-        if (base == nullptr) return vfs_err(ENOENT);
-        inode_t* ino = (base->dentry != nullptr) ? base->dentry->d_inode
-                                                 : nullptr;
+        if (at.base == nullptr) return vfs_err(ENOENT);
+        inode_t* ino = (at.base->dentry != nullptr)
+                           ? at.base->dentry->d_inode : nullptr;
         if (ino == nullptr) return vfs_err(ENOENT);
         fill_stat(ino, out);
         return 0;
@@ -669,7 +671,7 @@ int vfs_stat(vfs_view_t* view, const path_t* base, const char* path,
     if (flags & AT_SYMLINK_NOFOLLOW) wflags |= VFS_WALK_NOFOLLOW;
 
     path_t p{};
-    const int ret = vfs_path_walk(view, {base, path}, wflags, &p);
+    const int ret = vfs_path_walk(view, at, wflags, &p);
     if (ret != 0) return ret;
 
     inode_t* ino = p.dentry->d_inode;
@@ -685,18 +687,18 @@ int vfs_stat(vfs_view_t* view, const path_t* base, const char* path,
 
 /* ═══════════════════════════ set_owner（0.2.1 B3）═══════════════════════ */
 
-int vfs_set_owner(vfs_view_t* view, const path_t* base, const char* path,
+int vfs_set_owner(vfs_view_t* view, const vfs_path_at_t& at,
                   uint32_t uid, uint32_t gid)
 {
-    if (!view || !path) return vfs_err(EINVAL);
+    if (!view || !at.path) return vfs_err(EINVAL);
 
-    superblock_t* sb = open_target_sb(view, base, path);
+    superblock_t* sb = open_target_sb(view, at.base, at.path);
     if (!sb) return vfs_err(ENOENT);
 
     krwlock_unique_guard g(sb->s_vfs_lock);
 
     path_t p{};
-    const int ret = vfs_path_walk(view, {base, path}, VFS_WALK_NOFOLLOW, &p);
+    const int ret = vfs_path_walk(view, at, VFS_WALK_NOFOLLOW, &p);
     if (ret != 0) return ret;
 
     inode_t* ino = (p.dentry != nullptr) ? p.dentry->d_inode : nullptr;
@@ -806,28 +808,28 @@ int fallocate_inode(inode_t* ino, uint32_t mode, uint64_t off, uint64_t len)
 
 } // namespace
 
-int vfs_fallocate(vfs_view_t* view, const path_t* base, const char* path,
-                  uint32_t mode, uint64_t off, uint64_t len)
+int vfs_fallocate(vfs_view_t* view, const vfs_path_at_t& at,
+                  const vfs_falloc_spec& spec)
 {
-    if (!view || !path) return vfs_err(EINVAL);
+    if (!view || !at.path) return vfs_err(EINVAL);
 
     /* 参数校验留在 walk 之前：坏 mode + 不存在路径仍先报 -EOPNOTSUPP，
      * 与抽函数之前的错误优先级逐字一致（fallocate_inode 内只是复跑防御）。 */
-    const int arg = fallocate_args_check(mode, off, len);
+    const int arg = fallocate_args_check(spec.mode, spec.off, spec.len);
     if (arg != 0) return arg;
 
-    superblock_t* sb = open_target_sb(view, base, path);
+    superblock_t* sb = open_target_sb(view, at.base, at.path);
     if (!sb) return vfs_err(ENOENT);
 
     /* 默认 walk：跟随最终符号链接（Linux fallocate 同 truncate）。 */
     path_t p{};
-    const int wret = vfs_path_walk(view, {base, path}, 0, &p);
+    const int wret = vfs_path_walk(view, at, 0, &p);
     if (wret != 0) return wret;
 
     inode_t* ino = p.dentry->d_inode;
     if (ino == nullptr) { path_put(p); return vfs_err(ENOENT); }
 
-    const int ret = fallocate_inode(ino, mode, off, len);
+    const int ret = fallocate_inode(ino, spec.mode, spec.off, spec.len);
     path_put(p);
     return ret;
 }
@@ -959,14 +961,13 @@ int vfs_fsync(file_t* f)
 
 /* 0.2.2.5 S3：分派 f_op->ioctl；kbuf 为内核 staging、out_len 返回后端实际
  * 写出的字节数。无回调或后端未知 cmd（后端返回 -ENOTTY）统一 -ENOTTY。 */
-int vfs_ioctl_kbuf(file_t* f, uint32_t cmd, void* kbuf, uint32_t len,
-                   uint32_t* out_len)
+int vfs_ioctl_kbuf(file_t* f, uint32_t cmd, const vfs_ioctl_buf* buf)
 {
-    if (!f) return vfs_err(EINVAL);
-    if (out_len != nullptr) *out_len = 0;
+    if (!f || buf == nullptr) return vfs_err(EINVAL);
+    if (buf->out_len != nullptr) *buf->out_len = 0;
     if (!f->f_op || !f->f_op->ioctl) return vfs_err(ENOTTY);
-    if (kbuf == nullptr || len == 0) return vfs_err(EINVAL);
-    return f->f_op->ioctl(f, cmd, kbuf, len, out_len);
+    if (buf->kbuf == nullptr || buf->len == 0) return vfs_err(EINVAL);
+    return f->f_op->ioctl(f, cmd, buf->kbuf, buf->len, buf->out_len);
 }
 
 /* 兼容旧签名：8 B 栈 staging（足够本切片白名单两个命令）；arg 非 0 时按
