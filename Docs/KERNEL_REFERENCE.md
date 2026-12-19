@@ -40,8 +40,7 @@ kernel/
     ├── boot_cfg_parser/        boot.cfg 共享解析核心
     ├── utils/                  纯叶子通用工具（无跨子系统扇出）
     ├── virtualzition_about/    虚拟化相关
-    ├── KImage_Introspection.cpp
-    └── os_error_definitions.cpp
+    └── KImage_Introspection.cpp
 ```
 
 > 注：早期文档中的 `src/fs/` 已不存在（initramfs 相关代码分布在 `include/initramfs/`、
@@ -79,11 +78,10 @@ kernel/
 
 | 文件 | 内容 |
 |------|------|
-| `os_error_definitions.h` | KURD 五层模型：`module_code`, `domain`, `level_code`, `result_code`, `err_domain` 命名空间 |
 | `boot.h` | init.elf → kernel.elf 信息传递结构 |
 | `arch_code.h` | 架构代码标识符 |
 | `bootinfo_abi.h` | boot info ABI（v4 引入） |
-| `src_loc.h` | 源码位置编码（KURD 的 in_module_location 来源） |
+| `src_loc.h` | 源码位置编码（非成熟内部接口 / panic 的 `SRC_LOC()` / `loc_code_t` 来源） |
 | `asset_names.h` / `asset_route.h` | 资产名字表 / 路由（BCB/FPA 资产寻址） |
 | `bcb_handoff.h` | BCB 交接结构 |
 | `kring_soul.h` | kring（日志环）跨世界契约 |
@@ -348,13 +346,13 @@ clang++ -mcmodel=large
 
 ---
 
-## 八、模块错误码分布
+## 八、错误语言现状（2026-12-19 KURD 退役后）
 
-所有内核模块的错误码按 `Docs/ModuleErrorTree.md` 五层模型组织：
-
-```
-module_code ∈ { kernel, init, memory, NVMe, PCIe, x86_arch, i8042, ... }
-```
-
-权威定义：`src/include/abi/os_error_definitions.h` → `namespace module_code`。
-新增模块时由设计方编排拓扑，AI 生成枚举。
+- 旧 KURD 五层错误树、`os_error_definitions.h/.cpp` 与 `Docs/ModuleErrorTree.md`
+  已退役删除；`src/` 不允许再出现 `kurd`（防回潮门禁 `dev_tools/hygiene-check`）。
+- 成熟 / 跨模块 / UABI 接口统一返回 `int`（`0` 成功 / 负标准 errno，`<cerrno>` 的
+  `E*`）；接口声明处写契约注释（成功值、errno 集合、重试性、失败副作用）。
+- 数据/指针接口用 `int rc + 出参`，不用 error pointer。
+- 非成熟 bring-up / 内部接口保留 `SRC_LOC()`/`loc_code_t`（`0` 成功、非 `0`
+  位置码，调用方只判 `!= 0`），定型后升级为负 errno。
+- 统一蓝本与迁移执行记录见 `Docs/error_handling_errno_refactor_draft.md`。

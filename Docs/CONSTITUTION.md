@@ -23,10 +23,10 @@
 | 2 | 零标准库：禁 libc / libc++ / STL | §3.1 |
 | 3 | 禁 RTTI、C++ 异常、全局 C++ 构造函数、TLS、PIC、红区、栈保护 | §3.4 |
 | 4 | 每个子系统 = CMake OBJECT 库，各自注入 kernel.elf / init.elf | §1.3 |
-| 5 | 内核函数一律返回 `KURD_t`（uint64_t 五层编码），不自造错误码 | §3.2 |
+| 5 | 成熟接口返回 `int` 负 errno（标准 `<cerrno>` 的 `E*`），非成熟内部接口可用 `SRC_LOC()`/`loc_code_t`；禁止自造错误码 | §3.2 |
 | 6 | 锁改动必须在同一 commit 内同步 `Docs/LockDiscipline.md`（分法/锁序/登记表） | §3.3 |
 | 7 | 头文件 `#pragma once`，包含路径相对 `src/include/` | §2.2 / §2.4 |
-| 8 | 接口签名、KURD 拓扑、外部依赖由设计方拍板，AI 只出草案 | §5 |
+| 8 | 接口签名、错误语义契约（负 errno 集合/重试/副作用）、外部依赖由设计方拍板，AI 只出草案 | §5 |
 | 9 | 不用 token 压缩类 skill；设计意图与踩坑记录必须落文档/注释 | §6 |
 | 10 | 一次交互一个逻辑变更；重构与功能不混 commit；message 只写 what/why/ref | §7 |
 | 11 | 每一跳 commit 必须可编译，目标过 TCG 摸到运行时（`RESULT=KSHELL`） | §7.4 |
@@ -299,15 +299,23 @@ SparrowOS 是 freestanding 内核，**禁 libc / libc++ / STL**：
 | `<iostream>` | `kout` / `printk` 栈 |
 | 异常 / RTTI | 编译期已禁（§3.4） |
 
-### 3.2 KURD 错误模型
+### 3.2 错误语言：成熟接口负 errno，非成熟接口 SRC_LOC
 
-```
-module_code → in_module_location → event_code → result → reason
-```
-
-内核函数一律返回 `KURD_t`（`uint64_t` 编码）。**模块拓扑由设计方编排，AI 只按拓扑
-生成枚举**，不自造 module_code / event_code / reason。详见 `Docs/ModuleErrorTree.md`
-与 `src/include/abi/os_error_definitions.h`。
+1. **成熟 / 跨模块 / UABI 接口**统一返回 `int`：成功 `0`（带值接口成功返回非负值），
+   失败返回负 errno。数值与符号名唯一锚点为标准 `<cerrno>` 的 `E*`（Linux x86_64 值）；
+   既有 UABI 冻结常量 `E*_V` 保持兼容，内核新写直接用标准 `E*`。
+2. **禁止自造错误码**：不建模块错误树/事件树，不新增 `OS_*` 自造错误表，不用
+   `return -1` 或无契约 errno 穿透；不把 errno 与位置码拼进同一个值。
+3. **接口必须声明契约**：每个成熟接口在头文件注释写明成功值含义、可能返回的每个
+   负 errno 及触发条件、是否可重试/可修正、失败副作用；下层 errno 到上层契约在
+   边界翻译，禁止野 errno 穿透对外契约。
+4. **数据/指针接口**统一 `int rc + 出参`，不使用 error pointer（`ERR_PTR/IS_ERR/PTR_ERR`）。
+5. **非成熟期内部接口**（bring-up / 语义未定型）可返回 `SRC_LOC()`/`loc_code_t`
+   （`0` 成功、非 `0` 位置码）：调用方只判 `!= 0` 或原样上抛，禁止读位置码做语义
+   分支；语义定型后独立 commit 升级为负 errno 并补齐契约注释。panic / 早期 init
+   fatal 路径可继续用 loc 码定位。
+6. 诊断细节不塞返回值：源点 `printk`/`dev_err`/`init_printk` 打上下文，调用方只对
+   契约列出的标准 errno 分支；`errno_name()` 用于日志/kshell 符号输出。
 
 ### 3.3 锁纪律
 
@@ -465,7 +473,7 @@ GCC 本来能抓这类错误（`-Wclass-memaccess`），但它只在**类型可�
 |------|--------|
 | 构建配置、接口签名 | 设计方确认，AI 出草案 |
 | 模块 CMakeLists.txt | AI 生成，设计方审核 |
-| KURD 错误树拓扑 | 设计方编排，AI 生成枚举代码 |
+| 错误语义契约（负 errno 集合 / 重试 / 失败副作用） | 设计方拍板，AI 按契约实现并补测试 |
 | 纪律文档维护 | AI 考古推断 → draft → 设计方确认 → spec（宪法例外：实践驱动，直接修宪） |
 | 外部依赖决策 | 设计方拍板 |
 
@@ -647,7 +655,7 @@ GCC 本来能抓这类错误（`-Wclass-memaccess`），但它只在**类型可�
 | 三端同源远程控制 / 批量（TCG / KVM / 真机） | `dev_tools/spdb`（`frontend=2` = SPDB_NET：`spdbd` + `spdb-run`；QEMU 走 `-netdev socket`，真机走 r8169 ↔ tester 网卡） | `dev_tools/spdb/README.md`、`Docs/kshell_v2/SPDB_TESTER_TOOLSET_DRAFT.md` |
 | 调度器验收（截停后栈检查） | `dev_tools/wraith/stackcheck.sh` | `Docs/Debug/WRAITH/` |
 | 符号表（kshell 符号命令） | `cmake --build build/kernel --target ksym_kernel` → `build/kernel/ksym_kernel.ksym`（v2，kernel-only，格式 `src/include/abi/ksym_file.h`）；检查用 `ksym_inspect` | `Docs/kshell_kernel_symbol_commands_design.md` |
-| KURD `src_loc` 解码 | `host_tools/src_loc_decode.py` | `Docs/ModuleErrorTree.md` |
+| `src_loc` 位置码解码 | `host_tools/src_loc_decode.py` | `src/include/abi/src_loc.h` |
 | 宿主单测 | `tests/host/`（Makefile；宿主编译，产物本地忽略；一次性 0 扇出测试现场生成测完即弃） | 本文 §1.2 第 3 条 / §2.5 |
 | 内核态测试 | `src/tests/`（只放随 `kernel.elf` 编译的测试代码） | 本文 §2.5 |
 | 构建期宿主工具 | `host_tools/`（根 CMake 的 `add_subdirectory(host_tools)` 管辖，target 定义在其子 CMake） | 本文 §1.7 |
