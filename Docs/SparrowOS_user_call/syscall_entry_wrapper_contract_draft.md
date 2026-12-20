@@ -2,7 +2,7 @@
 
 > 草案 — 2026-12-20
 > **这是 draft，不是契约。** 未过编译 / 未过测试 / 未冷却，设计方一句话即可覆盖。
-> 决策上下文进 git log；本文件只记录当前设计结论与待拍板项。
+> 决策上下文进 git log；本文件只记录当前设计结论与已拍板项。
 >
 > 关联：
 > - `Docs/SparrowOS_user_call/direct_syscall_abi_draft.md`（`int 227` / class 语义）
@@ -102,16 +102,15 @@ using syscall_entry_fn_t = void (*)(x64_standard_context_v2* uf);
 struct syscall_entry_t {
     /* 表对象本身 constexpr（落 .rodata）；成员不写 const 以便 constexpr lambda
      * 先整体填空洞再逐项覆盖。direct_fun_entry 是编译期写死的架构级 wrapper，
-     * 所有表项共享同一签名 syscall_entry_fn_t；不再按不同参数格式重解释。 */
-    vaddr_t direct_fun_entry;   // 或改为 syscall_entry_fn_t（见 §7 待拍板）
+     * 成员直接使用统一函数指针类型 syscall_entry_fn_t，由编译器检查表项签名
+     * 一致；不再用 vaddr_t 按不同参数格式重解释。 */
+    syscall_entry_fn_t direct_fun_entry;
     const char* name;
 };
 ```
 
-> 备注：若成员保留 `vaddr_t`，消费点统一
-> `reinterpret_cast<syscall_entry_fn_t>(e->direct_fun_entry)` 一次即可；若改为
-> `syscall_entry_fn_t`，则由编译器强制所有表项类型一致。两种都符合“编译期写死、
-> 统一签名”，待设计方拍板（§7）。
+> 设计方 2026-12-20 拍板：采用类型化函数指针 `syscall_entry_fn_t`，不再保留
+> `vaddr_t`。所有 wrapper 必须是 `void (*)(x64_standard_context_v2*)`。
 
 ### 2.2 `uf` 的语义
 
@@ -120,8 +119,9 @@ struct syscall_entry_t {
 - wrapper 读取调用前寄存器（`uf->rdi / rsi / rdx / rcx / r8 / r9 / rax` 等）；
 - wrapper 把系统调用结果写入 `uf->rax`；需要改变返回目标/其他寄存器时直接改
   `uf` 中对应字段（如未来 `execve`、`rt_sigreturn` 的 iret/FRED 帧）；
-- wrapper 不负责保存、复制、切换上下文（class 2 慢路径的保存由 wrapper 调用的
-  阻塞提交 helper 在切走前完成）；全量恢复由调用链上的入口/调度器完成。
+- wrapper 不负责保存、复制、切换上下文（class 2 慢路径由 `sleep` / `futex`
+  阻塞路径各自直接调用 `kthread_common_save(uf)` 完成保存，再切走）；全量恢复由
+  调用链上的入口/调度器完成。
 
 ### 2.3 可空规则与解析 helper
 
@@ -223,10 +223,10 @@ user_abi_cpp_enter_v2(frame)
   │    dispatcher 原样 return;  // 异常入口 asm iret 同一 frame
   │
   └─ 慢路径：fn 确认必须阻塞（不返回）
-       wrapper/阻塞提交 helper 先确保 frame->rax 已写默认返回码
+       wrapper/阻塞路径先确保 frame->rax 已写默认返回码
        （或保存后在 uctx->xtd_ctx.rax 写入；二者必须一致且无 TOCTOU）
-       把 *frame 保存进 t->uctx->xtd_ctx（kthread_common_save 的 CS.RPL==3 分支），
-       置 t->choose = u_ctx，
+       sleep/futex 阻塞路径各自直接调用 kthread_common_save(uf)（CS.RPL==3 分支），
+       把 *uf 保存进 t->uctx->xtd_ctx、置 t->choose = u_ctx，
        置 blocked + 入等待队列/挂 timer（单认领状态）
        调用 next_task_with_routine()  // 永不返回；原 rsp0 C 续体被放弃
        ── 之后由唤醒者决定是否改写 uctx->xtd_ctx.rax ──
@@ -297,9 +297,11 @@ class 2 的 `void` wrapper 不再向 dispatcher 返回“成功/失败码”；d
    - 再让保存 helper 把包含该值的整帧复制进 `t->uctx->xtd_ctx`。
    这样“保存现场”和“暂存返回值”是同一个原子动作，不会出现两份不同步。
 2. **保存现场并置切换态**  
-   调用保存 helper（可复用 `kthread_common_save(frame, true, t)` 的 CS.RPL==3
-   分支：校验 task running、事件记账、`save_user_frame_to_uctx`、`choose=u_ctx`），
-   保证在任务状态变成 blocked / 进入等待队列之前，`t->uctx->xtd_ctx` 已包含：
+   设计方 2026-12-20 拍板：**不抽统一的 `x64_syscall_block_switch` helper**；
+   由 `sleep` / `futex` 慢路径各自直接调用 `kthread_common_save(uf, true, t)`
+   的 CS.RPL==3 分支（校验 task running、事件记账、`save_user_frame_to_uctx`、
+   `choose=u_ctx`），保证在任务状态变成 blocked / 进入等待队列之前，
+   `t->uctx->xtd_ctx` 已包含：
    - 完整用户 GPR + iret/FRED 帧；
    - 已更新的 `rax`（默认返回码）。
    **关键约束：保存 helper 必须在 blocker 取得“可被唤醒”状态之前完成保存**，
@@ -404,10 +406,11 @@ void x64_sys_write(x64_standard_context_v2* uf)
 wrapper 只是架构胶水；参数个数、类型转换、符号扩展、错误写回都在这里固定。
 `usys_*::do_*` 的业务校验和返回值语义保持原契约，只是参数改为普通类型化参数。
 
-class 2 的阻塞提交需要保存现场（这是架构相关的），推荐把“写默认返回码 +
-`kthread_common_save(uf)` + 阻塞状态迁移 + 切走”封装成 x86 入口侧的阻塞提交
-helper（由 wrapper 调用），通用 `usys_*` 只返回校验/准备结果或调用该 helper 的
-架构无关包装；禁止把 `uf` 层层传进 `usys_mm/usys_vfs/usys_process` 的业务体。
+class 2 的阻塞提交需要保存现场（这是架构相关的）。按设计方拍板：不抽统一的
+`x64_syscall_block_switch` helper；`sleep` / `futex` 的阻塞路径各自直接调用
+`kthread_common_save(uf)` 完成保存、状态迁移和切走。`usys_mm` / `usys_vfs` /
+`usys_process` 的普通业务体仍不接收 `x64_standard_context_v2`；`uf` 只进入架构
+wrapper 以及 `sleep` / `futex` 这类需要保存用户现场以阻塞切走的原语。
 
 ### 5.2 调用表与 class 表
 
@@ -417,8 +420,8 @@ helper（由 wrapper 调用），通用 `usys_*` 只返回校验/准备结果或
 - `SPARROW_SYSCALL_CLASS_TABLE` 保持 8K 项、`bits[1:0]=class`、未用槽位 `3`；
   `bits[7:2]` 继续保留恒 0，不启用参数个数编码；
 - `sparrow_syscall_tables_consistent()` 仍校验 class 表与入口表空洞一致；
-- 静态一致性检查无法代替 C++ 类型系统：统一 `direct_fun_entry` 的签名（推荐直接
-  改为 `syscall_entry_fn_t`）可以让编译器检查表项目标签名。
+- 静态一致性检查无法代替 C++ 类型系统：`direct_fun_entry` 已采用
+  `syscall_entry_fn_t`，由编译器检查表项目标签名一致。
 
 ### 5.3 私有区高速迭代与消费者同步
 
@@ -440,8 +443,9 @@ helper（由 wrapper 调用），通用 `usys_*` 只返回校验/准备结果或
 2. **表与 dispatcher 收敛**：`syscall_entry_fn_t` 统一表项；dispatcher 的
    `SPARROW_SC_FAST` 与 `SPARROW_SC_BLOCK` 同形传 `frame`，`SPARROW_SC_SHADOW`
    的 shadow main 传 `nullptr`；移除旧 `(t,p,frame) -> ret` handler 调用形式。
-3. **class-2 慢路径返回契约收口**：统一慢路径“先写 `frame->rax` 默认返回再
-   `kthread_common_save(uf)` 保存，或同临界区写 `uctx->xtd_ctx.rax`”的顺序；
+3. **class-2 慢路径返回契约收口**：不抽统一 block-switch helper，由 `sleep` /
+   `futex` 阻塞路径各自直接调用 `kthread_common_save(uf)`；统一慢路径“先写
+   `frame->rax` 默认返回再保存，或同临界区写 `uctx->xtd_ctx.rax`”的顺序；
    确保 `futex_timer_expire` 等唤醒覆盖发生在 ready 前；清理 `bq_flush_pending`
    对 class 2 的 `priv_ctx.rax` 误用/注释；`nanosleep` / `futex_wait` 按本稿改写并
    补验收。
@@ -452,19 +456,17 @@ helper（由 wrapper 调用），通用 `usys_*` 只返回校验/准备结果或
 
 ---
 
-## 7. 待设计方拍板项
+## 7. 已拍板项（2026-12-20）
 
-1. **`direct_fun_entry` 成员类型**：继续保留 `vaddr_t`（消费点一次重解释），还是
-   改为 `syscall_entry_fn_t`（编译器检查表项签名一致）？本稿推荐后者。
-2. **class 2 慢路径保存 helper 的归属**：保留 `kthread_common_save(uf)` 供
-   `sleep` / `futex` 直接调用，还是在 x86 入口侧抽统一
-   `x64_syscall_block_switch(t, uf)`（写默认返回码 + 保存 + 置 choose/blocked +
-   切走）供 class 2 wrapper 共用？
-3. **class 2 快路径返回路径确认**：按本稿走“同 class 0：直接改 `rsp0` frame 并
-   返回，asm iret”，不引入 uctx 副本同步；确认无其他路径需要在调用前读取
+1. **`direct_fun_entry` 成员类型**：采用 `syscall_entry_fn_t`（函数指针），由编译器
+   检查所有表项签名一致；不保留 `vaddr_t` 重解释。
+2. **class 2 慢路径保存 helper 归属**：不在 x86 入口侧抽统一
+   `x64_syscall_block_switch(t, uf)`；保留 `kthread_common_save(uf)` 供 `sleep` /
+   `futex` 阻塞路径各自直接调用。
+3. **class 2 快路径返回路径**：同 class 0，直接修改 `rsp0` 上的 `uf` 并返回由异常
+   入口 asm iret；不引入 uctx 副本同步。已确认无其他路径需要在该调用前读取
    `t->uctx->xtd_ctx` 的最新现场。
-4. **空 `uf` 解析失败策略**：确认 GS 取不到 task 或 `uctx == nullptr` 时 panic
-   （fail-loud），不返回错误码。
-5. **用户态私有区版本观测**：私有区高速迭代下，是否需要一个 `sparrow_abi_version`
-   之类的版本/位图探测（class 0）供同仓 userland 做编译期/启动期自检；当前不改变
-   本稿 wrapper 契约，留待另稿。
+4. **空 `uf` 解析失败策略**：GS 取不到当前 task 或 `task->uctx == nullptr` 时立即
+   `panic`（fail-loud），让现场最小腐坏、便于排查；不返回错误码、不静默兜底。
+5. **用户态私有区版本观测**：**不搞** `sparrow_abi_version` 之类的版本/位图探测；
+   私有区高速迭代由同仓 `userland/` 同步重构承担，不额外引入版本观测接口。
