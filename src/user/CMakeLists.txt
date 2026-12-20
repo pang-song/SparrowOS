@@ -1,6 +1,9 @@
-# 用户态系统调用子系统模块（int 227 dispatcher + mmap/munmap/exit）
+# 用户态系统调用子系统模块（x86 强相关入口骨架 + 各域系统调用实现）
 set(User_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/syscall.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/usys_mm.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/usys_vfs.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/usys_process.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/user_mem.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ummu_fault_default.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/uproc.cpp
