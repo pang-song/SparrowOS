@@ -9,7 +9,6 @@
 #include <cerrno>
 
 #include "abi/usercall_abi.h"
-#include "arch/x86_64/abi/pt_regs.h"
 #include "arch/x86_64/cpuid_intel.h"
 #include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"
 #include "log/printk.h"
@@ -48,8 +47,7 @@ namespace usys_proc {
  * 不能自己释放自己）。
  * 本函数永不返回：切走后若调度器返回则是内核 bug → panic。
  * ════════════════════════════════════════════════════════════════════════ */
-[[noreturn]] void do_thread_exit(task* t, process* p, x64_standard_context_v2* frame,
-                                 uint64_t status)
+[[noreturn]] void do_thread_exit(task* t, process* p, uint64_t status)
 {
     /* 退出码：本线程 + 已保存的用户上下文副本（收尸/诊断读）。 */
     t->exit_status       = status;
@@ -77,7 +75,7 @@ namespace usys_proc {
         ok = t->set_zombie();
     }
     if (!ok) {
-        panic_v2(frame, "user syscall exit: set_zombie() rejected state");
+        panic_v2(nullptr, "user syscall exit: set_zombie() rejected state");
     }
 
     /* 死亡统一出口：唤醒「杀了等它死」的等待者（task_lock 已释放）。 */
@@ -127,7 +125,7 @@ namespace usys_proc {
 
     /* 走到这里说明调度器在当前栈上返回了（v0.0.0 不应发生：
      * 切走路径会换栈/换帧）。不能 iretq 回用户态继续跑一个 zombie。 */
-    panic_v2(frame, "user syscall exit: scheduler returned to exit path");
+    panic_v2(nullptr, "user syscall exit: scheduler returned to exit path");
 }
 
 /* exit_group — nr=231 / class=2：组终止（同组所有线程一起死）。
@@ -141,10 +139,8 @@ namespace usys_proc {
  *
  * 因此这里只做「登记自发起状态 + 落 priv shadow」：与 fault 同一条跳板，
  * 由 group_terminate_main 在 priv_stack（IF=1、可安全抢占）上发起广播。 */
-[[noreturn]] void do_exit_group(task* t, process* p, x64_standard_context_v2* frame,
-                                uint64_t status)
+[[noreturn]] void do_exit_group(task* t, process* p, uint64_t status)
 {
-    (void)frame;
     (void)p;
     t->self_exit_status  = status;
     t->self_exit_pending = true;
@@ -153,7 +149,7 @@ namespace usys_proc {
     asm volatile("cli" ::: "memory");   // 切栈前关中断（原子加载桩内亦有 cli 兜底）
     t->atomic_load();   // 不返回；priv 分支 iret 到 user_syscall_shadow_entry
 
-    panic_v2(frame, "exit_group shadow atomic_load returned (status=%llu)",
+    panic_v2(nullptr, "exit_group shadow atomic_load returned (status=%llu)",
              (unsigned long long)status);
 }
 
@@ -162,8 +158,7 @@ namespace usys_proc {
  * 带 clear_child_tid 的普通 exit 必须落到 priv shadow（IF=1）才能安全
  * `timer_cancel_sync`（join 等待者可能带 futex 超时）。没有 clear_child_tid
  * 时保持原直通路径，零额外代价。 */
-[[noreturn]] void do_exit(task* t, process* p, x64_standard_context_v2* frame,
-                          uint64_t status)
+[[noreturn]] void do_exit(task* t, process* p, uint64_t status)
 {
     if (t->clear_child_tid != 0) {
         t->self_thread_exit_status  = status;
@@ -171,30 +166,30 @@ namespace usys_proc {
         user_prepare_thread_exit_redirect(t);
         asm volatile("cli" ::: "memory");   // 切栈前关中断（加载桩内亦有 cli 兜底）
         t->atomic_load();   // 不返回；priv 分支 iret 到 user_syscall_shadow_entry
-        panic_v2(frame, "thread_exit shadow atomic_load returned (status=%llu)",
+        panic_v2(nullptr, "thread_exit shadow atomic_load returned (status=%llu)",
                  (unsigned long long)status);
     }
-    do_thread_exit(t, p, frame, status);
+    do_thread_exit(t, p, status);
 }
 
 /* ════════════════════════════════════════════════════════════════════════
  * nanosleep — nr=35 / class=2（v0.0.0.1）
  *
- * 参数：rdi = 相对纳秒（标量，不读用户内存；见 usercall_abi.h 头注）。
- * 返回：0 = 睡满醒来；> SPARROW_NANOSLEEP_MAX_NS → -EINVAL。
+ * 参数：ns = 相对纳秒（标量，不读用户内存；见 usercall_abi.h 头注）。
+ * 返回：准备层成功 0 并写 *us_out（向上取整的 µs）；> SPARROW_NANOSLEEP_MAX_NS
+ *       → -EINVAL。
  *
- * 执行：dispatcher 已把用户帧存进 uctx 并置 choose=u_ctx；这里只把返回值
- * 写进 frame->rax，再由 user_task_sleep_hres 置 blocked + 挂 deadline 队列
- * 并切走。到点由时钟 ISR 唤醒，sched() 按 choose==u_ctx 从 uctx iret 回
- * 用户态 —— 那就是 int 227 的返回现场，rax 是这里写下的 0。
+ * 拆分：本文件的 nanosleep_prepare 只做校验 / 换算 / 日志，**不阻塞、不切走**；
+ * 真正的 uf->rax = 0 + user_task_sleep_hres(t, uf, us) 由 syscall.cpp 的
+ * block_h_nanosleep 架构薄包装执行。user_task_sleep_hres 保存 *uf 到 uctx、
+ * 置 blocked + 挂 deadline 队列并切走；睡醒后 sched() 从 uctx iret 回用户态。
  *
  * 为什么不直接调 kthread_sleep_hres：那个入口从 context->rdi 取微秒，并把
  * 帧存进 priv_ctx；本路径必须存进 uctx（CS.RPL 分流在共享的
  * sleep_hres_commit -> kthread_common_save 内完成）。
  * ════════════════════════════════════════════════════════════════════════ */
-int64_t do_nanosleep(task* t, x64_standard_context_v2* frame)
+int64_t nanosleep_prepare(task* t, uint64_t ns, uint64_t* us_out)
 {
-    const uint64_t ns = frame->rdi;
     if (ns > SPARROW_NANOSLEEP_MAX_NS) {
         pr_warn("[usys] nanosleep: ns=%llu over cap=%llu -> EINVAL\n",
                 (unsigned long long)ns,
@@ -204,6 +199,7 @@ int64_t do_nanosleep(task* t, x64_standard_context_v2* frame)
 
     /* 向上取整：1..999 ns 也要睡到下一个 µs，不能退化成「不睡」。 */
     const uint64_t us = (ns + (SPARROW_NS_PER_US - 1)) / SPARROW_NS_PER_US;
+    *us_out = us;
 
     /* NOTICE 级：串口只放行 NOTICE 及以上，INFO 会停在环里。
      * now/deadline 是为了事后从日志核对「确实睡满」，不依赖用户态时钟。 */
@@ -211,10 +207,7 @@ int64_t do_nanosleep(task* t, x64_standard_context_v2* frame)
     pr_notice("[usys] nanosleep tid=%llu req_us=%llu now_us=%llu deadline_us=%llu -> block\n",
               (unsigned long long)t->get_tid(), (unsigned long long)us,
               (unsigned long long)now_us, (unsigned long long)(now_us + us));
-
-    frame->rax = 0;                       // 醒来看到的是 uctx 里这一份
-    user_task_sleep_hres(t, frame, us);   // 成功路径永不返回
-    return 0;                             // 不可达：仅给编译器一个出口
+    return 0;
 }
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -244,11 +237,10 @@ inline bool thread_ctx_user_addr(uint64_t v)
     return (v >> 47) == 0;
 }
 
-int64_t do_thread_spawn(task* cur, process* p, x64_standard_context_v2* frame)
+int64_t do_thread_spawn(task* cur, process* p, uint64_t ctx_uva,
+                        uint64_t flags)
 {
     (void)cur;
-    const uint64_t ctx_uva = frame->rdi;
-    const uint64_t flags   = frame->rsi;
 
     if (p == nullptr || p->as == nullptr) {
         pr_err("[usys] thread_spawn: process has no as\n");
@@ -446,5 +438,5 @@ int64_t do_thread_spawn(task* cur, process* p, x64_standard_context_v2* frame)
  * user/group_terminate.cpp（组终止核心）。语义与 do_thread_exit 一致。 */
 [[noreturn]] void user_thread_exit(task* t, process* p, uint64_t status)
 {
-    usys_proc::do_thread_exit(t, p, nullptr, status);
+    usys_proc::do_thread_exit(t, p, status);
 }

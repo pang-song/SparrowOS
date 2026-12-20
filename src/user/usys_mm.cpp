@@ -2,15 +2,14 @@
  * user/usys_mm.cpp — mmap / mprotect / munmap / brk 系统调用业务体
  *
  * 从 syscall.cpp 拆出：只含内存映射与 brk 的实现，不含入口/表/其他域。
- * 参数从保存的用户帧读取，返回值由 syscall.cpp 统一写 frame->rax（除
- * class 2 回调外，本文件全部是返回型调用）。
+ * 参数为普通类型化标量，由 syscall.cpp 的架构薄包装从用户帧解出；
+ * 返回值由 syscall.cpp 统一写回用户帧（本文件全部是返回型调用）。
  * ════════════════════════════════════════════════════════════════════════ */
 
 #include <stdint.h>
 #include <cerrno>
 
 #include "abi/usercall_abi.h"
-#include "arch/x86_64/abi/pt_regs.h"
 #include "log/printk.h"
 #include "util/lock.h"
 #include "Scheduler/task.h"
@@ -279,10 +278,10 @@ int64_t mmap_install(process* p, ummu_interval_t* iv, vaddr_t vbase,
     return (int64_t)vbase;
 }
 
-int64_t do_mmap(process* p, x64_standard_context_v2* frame)
+int64_t do_mmap(process* p, uint64_t addr, uint64_t length, uint64_t prot,
+                uint64_t flags, uint64_t fd, uint64_t offset)
 {
-    const mmap_args a{frame->rdi, frame->rsi, frame->rdx,
-                      frame->rcx, frame->r8, frame->r9};
+    const mmap_args a{addr, length, prot, flags, fd, offset};
 
     mmap_plan plan;
     int64_t rc = mmap_check(a, &plan);
@@ -414,11 +413,9 @@ struct protect_range {
     pgaccess prot;
 };
 
-int64_t do_mprotect(process* p, x64_standard_context_v2* frame)
+int64_t do_mprotect(process* p, uint64_t addr, uint64_t length, uint64_t prot)
 {
-    const uint64_t addr = frame->rdi;
-    const uint64_t length = frame->rsi;
-    const uint64_t prot_bits = frame->rdx &
+    const uint64_t prot_bits = prot &
         (USER_PROT_READ | USER_PROT_WRITE | USER_PROT_EXEC);
 
     if (p == nullptr || p->vm == nullptr || p->as == nullptr) {
@@ -672,11 +669,8 @@ int64_t do_mprotect(process* p, x64_standard_context_v2* frame)
 /* 一次 munmap 最多切出多少个待删区间。超过则整笔 -ENOMEM（改元数据之前判定）。 */
 constexpr uint32_t MAX_MUNMAP_RANGES = 32;
 
-int64_t do_munmap(process* p, x64_standard_context_v2* frame)
+int64_t do_munmap(process* p, uint64_t addr, uint64_t length)
 {
-    const uint64_t addr   = frame->rdi;
-    const uint64_t length = frame->rsi;
-
     if (p == nullptr || p->vm == nullptr || p->as == nullptr) {
         pr_err("[usys] munmap: process has no vm/as\n");
         return -EINVAL;
@@ -986,10 +980,8 @@ int64_t brk_shrink(process* p, uint64_t addr, uint64_t old_vend, uint64_t need_v
     return (int64_t)addr;
 }
 
-int64_t do_brk(process* p, x64_standard_context_v2* frame)
+int64_t do_brk(process* p, uint64_t addr)
 {
-    const uint64_t addr = frame->rdi;
-
     if (p == nullptr || p->vm == nullptr || p->as == nullptr) {
         pr_err("[usys] brk: process has no vm/as\n");
         return -ENOMEM;

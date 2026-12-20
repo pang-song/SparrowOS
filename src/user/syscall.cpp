@@ -36,6 +36,7 @@
 #include "arch/x86_64/Interrupt_system/loacl_processor.h"  // K_cs_idx / K_ds_ss_idx
 #include "Scheduler/task.h"                   // task / u_ctx_t / task_lock
 #include "Scheduler/process.h"                // process PCB
+#include "Scheduler/kthread_abi.h"            // user_task_sleep_hres
 #include "Scheduler/futex.h"                  // futex_wait / futex_wake（薄包装转接）
 #include "Scheduler/scheduler_types.h"        // INIT_DEFAULT_RFLAGS
 #include "util/lock.h"                        // interrupt_guard
@@ -142,12 +143,13 @@ struct syscall_entry_t{
  * 下方 SPARROW_SYSCALL_TABLE，门与 main 都只查那张表。
  * ════════════════════════════════════════════════════════════════════════ */
 int64_t shadow_h_write(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_write(p, uf); }
+{ return usys_vfs::do_write(p, uf->rdi, uf->rsi, uf->rdx); }
 int64_t shadow_h_mmap(task*, process* p, x64_standard_context_v2* uf)
 {
     /* 0.2.2：文件背衬 MAP_PRIVATE 需经 vfs_fd_get 取 fd_lock（kmutex，可睡眠），
      * 不能留在 IF=0 直通路径，故 mmap 进系统调用表并归 class 1 SHADOW（priv_stack、IF=1）。 */
-    return usys_mm::do_mmap(p, uf);
+    return usys_mm::do_mmap(p, uf->rdi, uf->rsi, uf->rdx,
+                            uf->rcx, uf->r8, uf->r9);
 }
 int64_t shadow_h_futex_wake(task* t, process* p, x64_standard_context_v2* uf)
 { return do_futex_wake(t, p, uf->rdi, uf->rsi); }
@@ -155,70 +157,85 @@ int64_t shadow_h_mprotect(task*, process* p, x64_standard_context_v2* uf)
 {
     /* mprotect 刷新 PTE 后需跨核 TLB shootdown（returnable IPI 要求线程态
      * IF=1、不持 IF=0 临界区），故迁入系统调用表（priv_stack、IF=1）。 */
-    return usys_mm::do_mprotect(p, uf);
+    return usys_mm::do_mprotect(p, uf->rdi, uf->rsi, uf->rdx);
 }
 int64_t shadow_h_munmap(task*, process* p, x64_standard_context_v2* uf)
 {
     /* 同 mprotect：撤 PTE 后跨核失效必须在线程态 IF=1 发 IPI/等 ACK，
      * 不能留在 int 227 的 IF=0 直通路径。 */
-    return usys_mm::do_munmap(p, uf);
+    return usys_mm::do_munmap(p, uf->rdi, uf->rsi);
 }
 int64_t shadow_h_brk(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_mm::do_brk(p, uf); }
+{ return usys_mm::do_brk(p, uf->rdi); }
 int64_t shadow_h_thread_spawn(task* t, process* p, x64_standard_context_v2* uf)
-{ return usys_proc::do_thread_spawn(t, p, uf); }
+{ return usys_proc::do_thread_spawn(t, p, uf->rdi, uf->rsi); }
 int64_t shadow_h_read(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_read(p, uf); }
+{ return usys_vfs::do_read(p, uf->rdi, uf->rsi, uf->rdx); }
 int64_t shadow_h_close(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_close(p, uf); }
+{ return usys_vfs::do_close(p, uf->rdi); }
 int64_t shadow_h_lseek(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_lseek(p, uf); }
+{ return usys_vfs::do_lseek(p, uf->rdi, (int64_t)uf->rsi, (int)uf->rdx); }
 int64_t shadow_h_fstat(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_fstat(p, uf); }
+{ return usys_vfs::do_fstat(p, uf->rdi, uf->rsi); }
 int64_t shadow_h_openat(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_openat(p, uf); }
+{
+    return usys_vfs::do_openat(p, (int64_t)uf->rdi, uf->rsi,
+                               (uint32_t)uf->rdx, (uint32_t)uf->rcx);
+}
 int64_t shadow_h_chdir(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_chdir(p, uf); }
+{ return usys_vfs::do_chdir(p, uf->rdi); }
 int64_t shadow_h_getcwd(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_getcwd(p, uf); }
+{ return usys_vfs::do_getcwd(p, uf->rdi, uf->rsi); }
 int64_t shadow_h_mkdir(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_mkdir(p, uf); }
+{ return usys_vfs::do_mkdir(p, uf->rdi, (uint32_t)uf->rsi); }
 int64_t shadow_h_rmdir(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_rmdir(p, uf); }
+{ return usys_vfs::do_rmdir(p, uf->rdi); }
 int64_t shadow_h_unlink(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_unlink(p, uf); }
+{ return usys_vfs::do_unlink(p, uf->rdi); }
 int64_t shadow_h_rename(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_rename(p, uf); }
+{ return usys_vfs::do_rename(p, uf->rdi, uf->rsi); }
 int64_t shadow_h_link(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_link(p, uf); }
+{ return usys_vfs::do_link(p, uf->rdi, uf->rsi); }
 int64_t shadow_h_symlink(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_symlink(p, uf); }
+{ return usys_vfs::do_symlink(p, uf->rdi, uf->rsi); }
 int64_t shadow_h_readlink(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_readlink(p, uf); }
+{ return usys_vfs::do_readlink(p, uf->rdi, uf->rsi, uf->rdx); }
 int64_t shadow_h_statfs(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_statfs(p, uf); }
+{ return usys_vfs::do_statfs(p, uf->rdi, uf->rsi); }
 int64_t shadow_h_getdents64(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_getdents64(p, uf); }
+{ return usys_vfs::do_getdents64(p, uf->rdi, uf->rsi, uf->rdx); }
 int64_t shadow_h_newfstatat(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_newfstatat(p, uf); }
+{
+    return usys_vfs::do_newfstatat(p, (int64_t)uf->rdi, uf->rsi,
+                                   uf->rdx, (uint32_t)uf->rcx);
+}
 int64_t shadow_h_fsync(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_fsync(p, uf); }
+{ return usys_vfs::do_fsync(p, uf->rdi); }
 int64_t shadow_h_mknod(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_mknod(p, uf); }
+{ return usys_vfs::do_mknod(p, uf->rdi, (uint32_t)uf->rsi, uf->rdx); }
 int64_t shadow_h_ioctl(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_ioctl(p, uf); }
+{ return usys_vfs::do_ioctl(p, uf->rdi, (uint32_t)uf->rsi, uf->rdx); }
 int64_t shadow_h_msync(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_msync(p, uf); }
+{ return usys_vfs::do_msync(p, uf->rdi, uf->rsi, uf->rdx); }
 int64_t shadow_h_truncate(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_truncate(p, uf); }
+{ return usys_vfs::do_truncate(p, uf->rdi, uf->rsi); }
 int64_t shadow_h_ftruncate(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_ftruncate(p, uf); }
+{ return usys_vfs::do_ftruncate(p, uf->rdi, uf->rsi); }
 int64_t shadow_h_fallocate(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_fallocate(p, uf); }
+{
+    return usys_vfs::do_fallocate(p, uf->rdi, (uint32_t)uf->rsi,
+                                  (int64_t)uf->rdx, uf->rcx);
+}
 int64_t shadow_h_pread(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_pread(p, uf); }
+{
+    return usys_vfs::do_pread(p, uf->rdi, uf->rsi, uf->rdx,
+                              (int64_t)uf->rcx);
+}
 int64_t shadow_h_pwrite(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_pwrite(p, uf); }
+{
+    return usys_vfs::do_pwrite(p, uf->rdi, uf->rsi, uf->rdx,
+                               (int64_t)uf->rcx);
+}
 
 /* ── 系统调用裸入口表（rodata 静态平铺，8 KiB 项，与 class 表同下标）────────
  *
@@ -232,20 +249,27 @@ int64_t shadow_h_pwrite(task*, process* p, x64_standard_context_v2* uf)
  * ════════════════════════════════════════════════════════════════════════ */
 using syscall_handler_t = int64_t (*)(task*, process*, x64_standard_context_v2*);
 
-int64_t do_arch_prctl(task*, x64_standard_context_v2*);   // 定义在下方 arch_prctl 段
+int64_t do_arch_prctl(task*, uint64_t code, uint64_t arg);   // 定义在下方 arch_prctl 段
 
 int64_t fast_h_arch_prctl(task* t, process*, x64_standard_context_v2* uf)
-{ return do_arch_prctl(t, uf); }
+{ return do_arch_prctl(t, uf->rdi, uf->rsi); }
 
 int64_t block_h_nanosleep(task* t, process*, x64_standard_context_v2* uf)
-{ return usys_proc::do_nanosleep(t, uf); }
+{
+    uint64_t us = 0;
+    const int64_t prep = usys_proc::nanosleep_prepare(t, uf->rdi, &us);
+    if (prep < 0) return prep;
+    uf->rax = 0;                           // 睡满醒来看到的返回值
+    user_task_sleep_hres(t, uf, us);       // 成功路径永不返回
+    return 0;                              // 不可达：沿用旧契约返回 0 给 dispatcher
+}
 int64_t block_h_exit(task* t, process* p, x64_standard_context_v2* uf)
 {
-    usys_proc::do_exit(t, p, uf, uf->rdi);         // [[noreturn]]
+    usys_proc::do_exit(t, p, uf->rdi);         // [[noreturn]]
 }
 int64_t block_h_exit_group(task* t, process* p, x64_standard_context_v2* uf)
 {
-    usys_proc::do_exit_group(t, p, uf, uf->rdi);   // [[noreturn]]
+    usys_proc::do_exit_group(t, p, uf->rdi);   // [[noreturn]]
 }
 int64_t block_h_futex_wait(task* t, process*, x64_standard_context_v2* uf)
 { return do_futex_wait(t, uf, uf->rdi, uf->rsi, uf->rdx); }
@@ -434,12 +458,10 @@ inline bool is_user_low_addr(uint64_t v)
     return (v >> 47) == 0;
 }
 
-int64_t do_arch_prctl(task* t, x64_standard_context_v2* frame)
+int64_t do_arch_prctl(task* t, uint64_t code, uint64_t arg)
 {
     u_ctx_t* u = t->uctx;
     process* p = u->proc;
-    const uint64_t code = frame->rdi;
-    const uint64_t arg  = frame->rsi;
 
     int64_t ret = 0;
     switch (code) {
