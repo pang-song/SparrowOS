@@ -13,9 +13,9 @@
  *
  * int 227 从 TSS.rsp0 进入，IF=0。统一入口 user_abi_cpp_enter_v2 按私有
  * rodata 调用类型表分流：
- *   · class 0 FAST   → 当前特权上下文直通返回；
- *   · class 1 SHADOW → 保存 uctx 后切 priv_stack（IF=1）跑影子业务体；
- *   · class 2 BLOCK  → 保存 uctx 后调调度器回调切走（回调不返回用户）。
+ *   · class 0 FAST   → 传 rsp0 帧，当前特权上下文直通返回；
+ *   · class 1 SHADOW → 保存 uctx 后切 priv_stack（IF=1）跑影子业务体（wrapper 传 nullptr）；
+ *   · class 2 BLOCK  → 同 FAST 传 rsp0 帧；快路径直返，慢路径由 wrapper 保存现场并切走。
  * ════════════════════════════════════════════════════════════════════════ */
 
 #include "abi/usercall_abi.h"          // 唯一契约：class / nr / errno / mmap 常量

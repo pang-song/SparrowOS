@@ -7,16 +7,16 @@
  *
  * 本文件只保留：
  *   · x86 强相关：int 227 入口、class 1 影子落地体、arch_prctl(FS/GS MSR)；
- *   · 主干分发骨架：私有 rodata class 表 + 8K 系统调用裸入口表 + handler 薄包装。
+ *   · 主干分发骨架：私有 rodata class 表 + 8K 系统调用入口表 + x64_sys_* 薄包装。
  * 各系统调用的真实业务体按域拆到：
  *   · src/user/usys_mm.cpp      —— mmap / mprotect / munmap / brk
  *   · src/user/usys_vfs.cpp     —— 路径 / 命名空间 / fd 文件类调用
  *   · src/user/usys_process.cpp —— exit / exit_group / nanosleep / thread_spawn
  *
  * 统一入口从 TSS.rsp0 进入，IF=0。按私有 class 表三路分流：
- *   · class 0 FAST   → 当前特权上下文直通返回；
- *   · class 1 SHADOW → 保存 uctx 后切 priv_stack（IF=1）跑影子业务体；
- *   · class 2 BLOCK  → 保存 uctx 后调调度器回调切走（回调不返回用户）。
+ *   · class 0 FAST   → 传 rsp0 帧，当前特权上下文直通返回；
+ *   · class 1 SHADOW → 保存 uctx 后切 priv_stack（IF=1）跑影子业务体，wrapper 传 nullptr；
+ *   · class 2 BLOCK  → 与 FAST 同形传 rsp0 帧；快路径直返，慢路径由 wrapper 保存现场并切走。
  * ════════════════════════════════════════════════════════════════════════ */
 
 #include "user/syscall.h"
@@ -128,151 +128,370 @@ constexpr bool sparrow_syscall_class_table_reserved_zero()
 }
 static_assert(sparrow_syscall_class_table_reserved_zero(),
               "syscall class table bits[7:2] must stay zero");
-struct syscall_entry_t{
+using syscall_entry_fn_t = void (*)(x64_standard_context_v2* uf);
+
+struct syscall_entry_t {
     /* 表对象本身 constexpr（落 .rodata）；成员不写 const 以便 constexpr lambda
-     * 先整体填空洞再逐项覆盖。direct_fun_entry 故意用 vaddr_t 存裸入口，
-     * 消费时按 handler 签名 reinterpret_cast。 */
-    vaddr_t direct_fun_entry;//系统调用的裸函数入口，故意选这个就是为了重解释成各种参数格式
-    const char*name;
+     * 先整体填空洞再逐项覆盖。direct_fun_entry 编译期写死为架构级 wrapper，
+     * 统一签名 syscall_entry_fn_t，由编译器检查表项签名一致。 */
+    syscall_entry_fn_t direct_fun_entry;
+    const char* name;
 };
+
 /* ════════════════════════════════════════════════════════════════════════
- * shadow handler 薄包装（统一签名）
+ * 当前用户上下文解析（fail-loud）
  *
- * handler 统一成 (task*, process*, frame*) 形态，签名不同的调用（如
- * futex_wake 吃 rdi/rsi 标量）在本层转接；真正的 nr→入口映射统一落在
- * 下方 SPARROW_SYSCALL_TABLE，门与 main 都只查那张表。
+ * 统一规则：
+ *   · uf != nullptr → 直接使用该指针作为用户帧（class 0/2 的 rsp0 原始帧）；
+ *   · uf == nullptr → GS 取当前 task，使用 &task->uctx->xtd_ctx（class 1 影子）；
+ *   · GS 取不到 task、task->uctx == nullptr、或需要 process 时 proc == nullptr
+ *     一律 panic_v2 立即停住，绝不返回错误码/静默兜底。
  * ════════════════════════════════════════════════════════════════════════ */
-int64_t shadow_h_write(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_write(p, uf->rdi, uf->rsi, uf->rdx); }
-int64_t shadow_h_mmap(task*, process* p, x64_standard_context_v2* uf)
+inline task* x64_current_task_from_gs(x64_standard_context_v2* diag)
 {
+    const uint64_t raw = read_gs_u64(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX);
+    task* t = reinterpret_cast<task*>(raw);
+    if (t == nullptr) {
+        panic_v2(diag, "x64 syscall wrapper: GS current task is null");
+    }
+    return t;
+}
+
+inline task* x64_current_user_task(x64_standard_context_v2* diag)
+{
+    task* t = x64_current_task_from_gs(diag);
+    if (t->uctx == nullptr) {
+        panic_v2(diag, "x64 syscall wrapper: task tid=%llx has null uctx",
+                 (unsigned long long)t->get_tid());
+    }
+    return t;
+}
+
+inline process* x64_process_of(task* t, x64_standard_context_v2* diag)
+{
+    if (t->uctx == nullptr) {
+        panic_v2(diag, "x64 syscall wrapper: task tid=%llx has null uctx",
+                 (unsigned long long)t->get_tid());
+    }
+    process* p = t->uctx->proc;
+    if (p == nullptr) {
+        panic_v2(diag, "x64 syscall wrapper: task tid=%llx has null proc",
+                 (unsigned long long)t->get_tid());
+    }
+    return p;
+}
+
+inline process* x64_current_process(x64_standard_context_v2* diag)
+{
+    return x64_process_of(x64_current_task_from_gs(diag), diag);
+}
+
+inline x64_standard_context_v2* x64_current_uctx_frame()
+{
+    task* t = x64_current_task_from_gs(nullptr);
+    if (t->uctx == nullptr) {
+        panic_v2(nullptr, "x64_current_uctx_frame: task tid=%llx has null uctx",
+                 (unsigned long long)t->get_tid());
+    }
+    return &t->uctx->xtd_ctx;
+}
+
+/* class 0/2 传 rsp0 帧；class 1 影子传 nullptr 走 GS 取 uctx->xtd_ctx。 */
+inline x64_standard_context_v2* x64_wrapper_frame(x64_standard_context_v2* uf)
+{
+    return uf != nullptr ? uf : x64_current_uctx_frame();
+}
+
+/* ════════════════════════════════════════════════════════════════════════
+ * x64 syscall wrapper（统一签名 void (*)(x64_standard_context_v2* uf)）
+ *
+ * wrapper 从 GS 取当前 task/process、从用户帧解参调用类型化业务函数，
+ * 把结果写回 f->rax（位模式与旧 int64_t 返回值一致）。真正的 nr→入口映射
+ * 统一落在下方 SPARROW_SYSCALL_TABLE，门与 main 都只查那张表。
+ * ════════════════════════════════════════════════════════════════════════ */
+void x64_sys_write(x64_standard_context_v2* uf)
+{
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    process* p = x64_current_process(f);
+    f->rax = static_cast<uint64_t>(usys_vfs::do_write(p, f->rdi, f->rsi, f->rdx));
+}
+void x64_sys_mmap(x64_standard_context_v2* uf)
+{
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    process* p = x64_current_process(f);
     /* 0.2.2：文件背衬 MAP_PRIVATE 需经 vfs_fd_get 取 fd_lock（kmutex，可睡眠），
      * 不能留在 IF=0 直通路径，故 mmap 进系统调用表并归 class 1 SHADOW（priv_stack、IF=1）。 */
-    return usys_mm::do_mmap(p, uf->rdi, uf->rsi, uf->rdx,
-                            uf->rcx, uf->r8, uf->r9);
+    f->rax = static_cast<uint64_t>(
+        usys_mm::do_mmap(p, f->rdi, f->rsi, f->rdx, f->rcx, f->r8, f->r9));
 }
-int64_t shadow_h_futex_wake(task* t, process* p, x64_standard_context_v2* uf)
-{ return do_futex_wake(t, p, uf->rdi, uf->rsi); }
-int64_t shadow_h_mprotect(task*, process* p, x64_standard_context_v2* uf)
+void x64_sys_futex_wake(x64_standard_context_v2* uf)
 {
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    task* t = x64_current_user_task(f);
+    process* p = x64_process_of(t, f);
+    f->rax = static_cast<uint64_t>(do_futex_wake(t, p, f->rdi, f->rsi));
+}
+void x64_sys_mprotect(x64_standard_context_v2* uf)
+{
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    process* p = x64_current_process(f);
     /* mprotect 刷新 PTE 后需跨核 TLB shootdown（returnable IPI 要求线程态
      * IF=1、不持 IF=0 临界区），故迁入系统调用表（priv_stack、IF=1）。 */
-    return usys_mm::do_mprotect(p, uf->rdi, uf->rsi, uf->rdx);
+    f->rax = static_cast<uint64_t>(
+        usys_mm::do_mprotect(p, f->rdi, f->rsi, f->rdx));
 }
-int64_t shadow_h_munmap(task*, process* p, x64_standard_context_v2* uf)
+void x64_sys_munmap(x64_standard_context_v2* uf)
 {
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    process* p = x64_current_process(f);
     /* 同 mprotect：撤 PTE 后跨核失效必须在线程态 IF=1 发 IPI/等 ACK，
      * 不能留在 int 227 的 IF=0 直通路径。 */
-    return usys_mm::do_munmap(p, uf->rdi, uf->rsi);
+    f->rax = static_cast<uint64_t>(usys_mm::do_munmap(p, f->rdi, f->rsi));
 }
-int64_t shadow_h_brk(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_mm::do_brk(p, uf->rdi); }
-int64_t shadow_h_thread_spawn(task* t, process* p, x64_standard_context_v2* uf)
-{ return usys_proc::do_thread_spawn(t, p, uf->rdi, uf->rsi); }
-int64_t shadow_h_read(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_read(p, uf->rdi, uf->rsi, uf->rdx); }
-int64_t shadow_h_close(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_close(p, uf->rdi); }
-int64_t shadow_h_lseek(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_lseek(p, uf->rdi, (int64_t)uf->rsi, (int)uf->rdx); }
-int64_t shadow_h_fstat(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_fstat(p, uf->rdi, uf->rsi); }
-int64_t shadow_h_openat(task*, process* p, x64_standard_context_v2* uf)
+void x64_sys_brk(x64_standard_context_v2* uf)
 {
-    return usys_vfs::do_openat(p, (int64_t)uf->rdi, uf->rsi,
-                               (uint32_t)uf->rdx, (uint32_t)uf->rcx);
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    process* p = x64_current_process(f);
+    f->rax = static_cast<uint64_t>(usys_mm::do_brk(p, f->rdi));
 }
-int64_t shadow_h_chdir(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_chdir(p, uf->rdi); }
-int64_t shadow_h_getcwd(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_getcwd(p, uf->rdi, uf->rsi); }
-int64_t shadow_h_mkdir(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_mkdir(p, uf->rdi, (uint32_t)uf->rsi); }
-int64_t shadow_h_rmdir(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_rmdir(p, uf->rdi); }
-int64_t shadow_h_unlink(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_unlink(p, uf->rdi); }
-int64_t shadow_h_rename(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_rename(p, uf->rdi, uf->rsi); }
-int64_t shadow_h_link(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_link(p, uf->rdi, uf->rsi); }
-int64_t shadow_h_symlink(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_symlink(p, uf->rdi, uf->rsi); }
-int64_t shadow_h_readlink(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_readlink(p, uf->rdi, uf->rsi, uf->rdx); }
-int64_t shadow_h_statfs(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_statfs(p, uf->rdi, uf->rsi); }
-int64_t shadow_h_getdents64(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_getdents64(p, uf->rdi, uf->rsi, uf->rdx); }
-int64_t shadow_h_newfstatat(task*, process* p, x64_standard_context_v2* uf)
+void x64_sys_thread_spawn(x64_standard_context_v2* uf)
 {
-    return usys_vfs::do_newfstatat(p, (int64_t)uf->rdi, uf->rsi,
-                                   uf->rdx, (uint32_t)uf->rcx);
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    task* t = x64_current_user_task(f);
+    process* p = x64_process_of(t, f);
+    f->rax = static_cast<uint64_t>(
+        usys_proc::do_thread_spawn(t, p, f->rdi, f->rsi));
 }
-int64_t shadow_h_fsync(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_fsync(p, uf->rdi); }
-int64_t shadow_h_mknod(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_mknod(p, uf->rdi, (uint32_t)uf->rsi, uf->rdx); }
-int64_t shadow_h_ioctl(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_ioctl(p, uf->rdi, (uint32_t)uf->rsi, uf->rdx); }
-int64_t shadow_h_msync(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_msync(p, uf->rdi, uf->rsi, uf->rdx); }
-int64_t shadow_h_truncate(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_truncate(p, uf->rdi, uf->rsi); }
-int64_t shadow_h_ftruncate(task*, process* p, x64_standard_context_v2* uf)
-{ return usys_vfs::do_ftruncate(p, uf->rdi, uf->rsi); }
-int64_t shadow_h_fallocate(task*, process* p, x64_standard_context_v2* uf)
+void x64_sys_read(x64_standard_context_v2* uf)
 {
-    return usys_vfs::do_fallocate(p, uf->rdi, (uint32_t)uf->rsi,
-                                  (int64_t)uf->rdx, uf->rcx);
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    process* p = x64_current_process(f);
+    f->rax = static_cast<uint64_t>(usys_vfs::do_read(p, f->rdi, f->rsi, f->rdx));
 }
-int64_t shadow_h_pread(task*, process* p, x64_standard_context_v2* uf)
+void x64_sys_close(x64_standard_context_v2* uf)
 {
-    return usys_vfs::do_pread(p, uf->rdi, uf->rsi, uf->rdx,
-                              (int64_t)uf->rcx);
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    process* p = x64_current_process(f);
+    f->rax = static_cast<uint64_t>(usys_vfs::do_close(p, f->rdi));
 }
-int64_t shadow_h_pwrite(task*, process* p, x64_standard_context_v2* uf)
+void x64_sys_lseek(x64_standard_context_v2* uf)
 {
-    return usys_vfs::do_pwrite(p, uf->rdi, uf->rsi, uf->rdx,
-                               (int64_t)uf->rcx);
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    process* p = x64_current_process(f);
+    f->rax = static_cast<uint64_t>(
+        usys_vfs::do_lseek(p, f->rdi, (int64_t)f->rsi, (int)f->rdx));
+}
+void x64_sys_fstat(x64_standard_context_v2* uf)
+{
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    process* p = x64_current_process(f);
+    f->rax = static_cast<uint64_t>(usys_vfs::do_fstat(p, f->rdi, f->rsi));
+}
+void x64_sys_openat(x64_standard_context_v2* uf)
+{
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    process* p = x64_current_process(f);
+    f->rax = static_cast<uint64_t>(
+        usys_vfs::do_openat(p, (int64_t)f->rdi, f->rsi,
+                            (uint32_t)f->rdx, (uint32_t)f->rcx));
+}
+void x64_sys_chdir(x64_standard_context_v2* uf)
+{
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    process* p = x64_current_process(f);
+    f->rax = static_cast<uint64_t>(usys_vfs::do_chdir(p, f->rdi));
+}
+void x64_sys_getcwd(x64_standard_context_v2* uf)
+{
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    process* p = x64_current_process(f);
+    f->rax = static_cast<uint64_t>(usys_vfs::do_getcwd(p, f->rdi, f->rsi));
+}
+void x64_sys_mkdir(x64_standard_context_v2* uf)
+{
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    process* p = x64_current_process(f);
+    f->rax = static_cast<uint64_t>(
+        usys_vfs::do_mkdir(p, f->rdi, (uint32_t)f->rsi));
+}
+void x64_sys_rmdir(x64_standard_context_v2* uf)
+{
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    process* p = x64_current_process(f);
+    f->rax = static_cast<uint64_t>(usys_vfs::do_rmdir(p, f->rdi));
+}
+void x64_sys_unlink(x64_standard_context_v2* uf)
+{
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    process* p = x64_current_process(f);
+    f->rax = static_cast<uint64_t>(usys_vfs::do_unlink(p, f->rdi));
+}
+void x64_sys_rename(x64_standard_context_v2* uf)
+{
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    process* p = x64_current_process(f);
+    f->rax = static_cast<uint64_t>(usys_vfs::do_rename(p, f->rdi, f->rsi));
+}
+void x64_sys_link(x64_standard_context_v2* uf)
+{
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    process* p = x64_current_process(f);
+    f->rax = static_cast<uint64_t>(usys_vfs::do_link(p, f->rdi, f->rsi));
+}
+void x64_sys_symlink(x64_standard_context_v2* uf)
+{
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    process* p = x64_current_process(f);
+    f->rax = static_cast<uint64_t>(usys_vfs::do_symlink(p, f->rdi, f->rsi));
+}
+void x64_sys_readlink(x64_standard_context_v2* uf)
+{
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    process* p = x64_current_process(f);
+    f->rax = static_cast<uint64_t>(
+        usys_vfs::do_readlink(p, f->rdi, f->rsi, f->rdx));
+}
+void x64_sys_statfs(x64_standard_context_v2* uf)
+{
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    process* p = x64_current_process(f);
+    f->rax = static_cast<uint64_t>(usys_vfs::do_statfs(p, f->rdi, f->rsi));
+}
+void x64_sys_getdents64(x64_standard_context_v2* uf)
+{
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    process* p = x64_current_process(f);
+    f->rax = static_cast<uint64_t>(
+        usys_vfs::do_getdents64(p, f->rdi, f->rsi, f->rdx));
+}
+void x64_sys_newfstatat(x64_standard_context_v2* uf)
+{
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    process* p = x64_current_process(f);
+    f->rax = static_cast<uint64_t>(
+        usys_vfs::do_newfstatat(p, (int64_t)f->rdi, f->rsi,
+                                f->rdx, (uint32_t)f->rcx));
+}
+void x64_sys_fsync(x64_standard_context_v2* uf)
+{
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    process* p = x64_current_process(f);
+    f->rax = static_cast<uint64_t>(usys_vfs::do_fsync(p, f->rdi));
+}
+void x64_sys_mknod(x64_standard_context_v2* uf)
+{
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    process* p = x64_current_process(f);
+    f->rax = static_cast<uint64_t>(
+        usys_vfs::do_mknod(p, f->rdi, (uint32_t)f->rsi, f->rdx));
+}
+void x64_sys_ioctl(x64_standard_context_v2* uf)
+{
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    process* p = x64_current_process(f);
+    f->rax = static_cast<uint64_t>(
+        usys_vfs::do_ioctl(p, f->rdi, (uint32_t)f->rsi, f->rdx));
+}
+void x64_sys_msync(x64_standard_context_v2* uf)
+{
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    process* p = x64_current_process(f);
+    f->rax = static_cast<uint64_t>(usys_vfs::do_msync(p, f->rdi, f->rsi, f->rdx));
+}
+void x64_sys_truncate(x64_standard_context_v2* uf)
+{
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    process* p = x64_current_process(f);
+    f->rax = static_cast<uint64_t>(usys_vfs::do_truncate(p, f->rdi, f->rsi));
+}
+void x64_sys_ftruncate(x64_standard_context_v2* uf)
+{
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    process* p = x64_current_process(f);
+    f->rax = static_cast<uint64_t>(usys_vfs::do_ftruncate(p, f->rdi, f->rsi));
+}
+void x64_sys_fallocate(x64_standard_context_v2* uf)
+{
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    process* p = x64_current_process(f);
+    f->rax = static_cast<uint64_t>(
+        usys_vfs::do_fallocate(p, f->rdi, (uint32_t)f->rsi,
+                               (int64_t)f->rdx, f->rcx));
+}
+void x64_sys_pread(x64_standard_context_v2* uf)
+{
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    process* p = x64_current_process(f);
+    f->rax = static_cast<uint64_t>(
+        usys_vfs::do_pread(p, f->rdi, f->rsi, f->rdx, (int64_t)f->rcx));
+}
+void x64_sys_pwrite(x64_standard_context_v2* uf)
+{
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    process* p = x64_current_process(f);
+    f->rax = static_cast<uint64_t>(
+        usys_vfs::do_pwrite(p, f->rdi, f->rsi, f->rdx, (int64_t)f->rcx));
 }
 
-/* ── 系统调用裸入口表（rodata 静态平铺，8 KiB 项，与 class 表同下标）────────
+/* ── 系统调用入口表（rodata 静态平铺，8 KiB 项，与 class 表同下标）────────
  *
  * 设计：每个已绑定 nr 在 SPARROW_SYSCALL_CLASS_TABLE 里有唯一 class，在本表
- * 里有唯一裸函数入口与诊断名；未使用槽位 direct_fun_entry=0/name=nullptr。
- * 不再用按 nr 的 switch-case 分派，查表后统一重解释成 syscall_handler_t。
+ * 里有唯一架构 wrapper 入口与诊断名；未使用槽位 direct_fun_entry=nullptr/
+ * name=nullptr。不再用按 nr 的 switch-case 分派，查表后直接以
+ * syscall_entry_fn_t 调用。
  *
- * handler 签名统一为 (task*, process*, frame*) -> int64_t（与 kthread_call_table
- * 的「表内一列」同法）；签名不同的底层 do_* 由下方薄 wrapper 转接。
  * 表是私有的，仅本文件消费。
  * ════════════════════════════════════════════════════════════════════════ */
-using syscall_handler_t = int64_t (*)(task*, process*, x64_standard_context_v2*);
+int64_t do_arch_prctl(task* t, uint64_t code, uint64_t arg);   // 定义在下方 arch_prctl 段
 
-int64_t do_arch_prctl(task*, uint64_t code, uint64_t arg);   // 定义在下方 arch_prctl 段
-
-int64_t fast_h_arch_prctl(task* t, process*, x64_standard_context_v2* uf)
-{ return do_arch_prctl(t, uf->rdi, uf->rsi); }
-
-int64_t block_h_nanosleep(task* t, process*, x64_standard_context_v2* uf)
+void x64_sys_arch_prctl(x64_standard_context_v2* uf)
 {
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    task* t = x64_current_user_task(f);
+    (void)x64_process_of(t, f);   // 需要 process 时 proc 必须非空
+    f->rax = static_cast<uint64_t>(do_arch_prctl(t, f->rdi, f->rsi));
+}
+
+void x64_sys_nanosleep(x64_standard_context_v2* uf)
+{
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    task* t = x64_current_user_task(f);
     uint64_t us = 0;
-    const int64_t prep = usys_proc::nanosleep_prepare(t, uf->rdi, &us);
-    if (prep < 0) return prep;
-    uf->rax = 0;                           // 睡满醒来看到的返回值
-    user_task_sleep_hres(t, uf, us);       // 成功路径永不返回
-    return 0;                              // 不可达：沿用旧契约返回 0 给 dispatcher
+    const int64_t prep = usys_proc::nanosleep_prepare(t, f->rdi, &us);
+    if (prep < 0) {
+        f->rax = static_cast<uint64_t>(prep);
+        return;
+    }
+    f->rax = 0;                           // 睡满醒来看到的返回值
+    user_task_sleep_hres(t, f, us);       // 成功路径永不返回
+    panic_v2(f, "nanosleep wrapper returned without switching (tid=%llx)",
+             (unsigned long long)t->get_tid());
 }
-int64_t block_h_exit(task* t, process* p, x64_standard_context_v2* uf)
+void x64_sys_exit(x64_standard_context_v2* uf)
 {
-    usys_proc::do_exit(t, p, uf->rdi);         // [[noreturn]]
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    task* t = x64_current_user_task(f);
+    process* p = x64_process_of(t, f);
+    usys_proc::do_exit(t, p, f->rdi);     // [[noreturn]]
+    panic_v2(f, "exit wrapper returned without exit (tid=%llx)",
+             (unsigned long long)t->get_tid());
 }
-int64_t block_h_exit_group(task* t, process* p, x64_standard_context_v2* uf)
+void x64_sys_exit_group(x64_standard_context_v2* uf)
 {
-    usys_proc::do_exit_group(t, p, uf->rdi);   // [[noreturn]]
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    task* t = x64_current_user_task(f);
+    process* p = x64_process_of(t, f);
+    usys_proc::do_exit_group(t, p, f->rdi);   // [[noreturn]]
+    panic_v2(f, "exit_group wrapper returned without exit (tid=%llx)",
+             (unsigned long long)t->get_tid());
 }
-int64_t block_h_futex_wait(task* t, process*, x64_standard_context_v2* uf)
-{ return do_futex_wait(t, uf, uf->rdi, uf->rsi, uf->rdx); }
+void x64_sys_futex_wait(x64_standard_context_v2* uf)
+{
+    x64_standard_context_v2* f = x64_wrapper_frame(uf);
+    task* t = x64_current_user_task(f);
+    f->rax = static_cast<uint64_t>(
+        do_futex_wait(t, f, f->rdi, f->rsi, f->rdx));
+}
 
 struct sparrow_syscall_table_t {
     syscall_entry_t entry[SPARROW_SYSCALL_CLASS_TABLE_SIZE];
@@ -280,7 +499,7 @@ struct sparrow_syscall_table_t {
 };
 
 #define SPARROW_SYS_ENTRY(nr, fn, nm) \
-    t.entry[(nr)] = syscall_entry_t{ reinterpret_cast<vaddr_t>(&(fn)), (nm) }
+    t.entry[(nr)] = syscall_entry_t{ &(fn), (nm) }
 
 /* GCC -mcmodel=kernel 会把 >64 KiB 的 const 对象放进 .lrodata 孤儿段（当前
  * kld.ld 不收集），显式压回 .rodata 输出段；表仍是静态只读数据。 */
@@ -288,51 +507,51 @@ inline constexpr sparrow_syscall_table_t SPARROW_SYSCALL_TABLE
     __attribute__((section(".rodata"))) = [] {
     sparrow_syscall_table_t t{};
     for (uint32_t i = 0; i < SPARROW_SYSCALL_CLASS_TABLE_SIZE; ++i) {
-        t.entry[i].direct_fun_entry = 0;
+        t.entry[i].direct_fun_entry = nullptr;
         t.entry[i].name = nullptr;
     }
 
     /* Linux x86_64 兼容区 [0, 0x1000] */
-    SPARROW_SYS_ENTRY(LINUX_NR_READ,         shadow_h_read,         "read");
-    SPARROW_SYS_ENTRY(LINUX_NR_WRITE,        shadow_h_write,        "write");
-    SPARROW_SYS_ENTRY(LINUX_NR_CLOSE,        shadow_h_close,        "close");
-    SPARROW_SYS_ENTRY(LINUX_NR_FSTAT,        shadow_h_fstat,        "fstat");
-    SPARROW_SYS_ENTRY(LINUX_NR_LSEEK,        shadow_h_lseek,        "lseek");
-    SPARROW_SYS_ENTRY(LINUX_NR_MMAP,         shadow_h_mmap,         "mmap");
-    SPARROW_SYS_ENTRY(LINUX_NR_MPROTECT,     shadow_h_mprotect,     "mprotect");
-    SPARROW_SYS_ENTRY(LINUX_NR_MUNMAP,       shadow_h_munmap,       "munmap");
-    SPARROW_SYS_ENTRY(LINUX_NR_BRK,          shadow_h_brk,          "brk");
-    SPARROW_SYS_ENTRY(LINUX_NR_IOCTL,        shadow_h_ioctl,        "ioctl");
-    SPARROW_SYS_ENTRY(LINUX_NR_PREAD,        shadow_h_pread,        "pread");
-    SPARROW_SYS_ENTRY(LINUX_NR_PWRITE,       shadow_h_pwrite,       "pwrite");
-    SPARROW_SYS_ENTRY(LINUX_NR_MSYNC,        shadow_h_msync,        "msync");
-    SPARROW_SYS_ENTRY(LINUX_NR_FSYNC,        shadow_h_fsync,        "fsync");
-    SPARROW_SYS_ENTRY(LINUX_NR_TRUNCATE,     shadow_h_truncate,     "truncate");
-    SPARROW_SYS_ENTRY(LINUX_NR_FTRUNCATE,    shadow_h_ftruncate,    "ftruncate");
-    SPARROW_SYS_ENTRY(LINUX_NR_GETCWD,       shadow_h_getcwd,       "getcwd");
-    SPARROW_SYS_ENTRY(LINUX_NR_CHDIR,        shadow_h_chdir,        "chdir");
-    SPARROW_SYS_ENTRY(LINUX_NR_RENAME,       shadow_h_rename,       "rename");
-    SPARROW_SYS_ENTRY(LINUX_NR_MKDIR,        shadow_h_mkdir,        "mkdir");
-    SPARROW_SYS_ENTRY(LINUX_NR_MKNOD,        shadow_h_mknod,        "mknod");
-    SPARROW_SYS_ENTRY(LINUX_NR_RMDIR,        shadow_h_rmdir,        "rmdir");
-    SPARROW_SYS_ENTRY(LINUX_NR_LINK,         shadow_h_link,         "link");
-    SPARROW_SYS_ENTRY(LINUX_NR_UNLINK,       shadow_h_unlink,       "unlink");
-    SPARROW_SYS_ENTRY(LINUX_NR_SYMLINK,      shadow_h_symlink,      "symlink");
-    SPARROW_SYS_ENTRY(LINUX_NR_READLINK,     shadow_h_readlink,     "readlink");
-    SPARROW_SYS_ENTRY(LINUX_NR_STATFS,       shadow_h_statfs,       "statfs");
-    SPARROW_SYS_ENTRY(LINUX_NR_GETDENTS64,   shadow_h_getdents64,   "getdents64");
-    SPARROW_SYS_ENTRY(LINUX_NR_OPENAT,       shadow_h_openat,       "openat");
-    SPARROW_SYS_ENTRY(LINUX_NR_NEWFSTATAT,   shadow_h_newfstatat,   "newfstatat");
-    SPARROW_SYS_ENTRY(LINUX_NR_FALLOCATE,    shadow_h_fallocate,    "fallocate");
-    SPARROW_SYS_ENTRY(LINUX_NR_ARCH_PRCTL,   fast_h_arch_prctl,     "arch_prctl");
-    SPARROW_SYS_ENTRY(LINUX_NR_NANOSLEEP,    block_h_nanosleep,     "nanosleep");
-    SPARROW_SYS_ENTRY(LINUX_NR_EXIT,         block_h_exit,          "exit");
-    SPARROW_SYS_ENTRY(LINUX_NR_EXIT_GROUP,   block_h_exit_group,    "exit_group");
+    SPARROW_SYS_ENTRY(LINUX_NR_READ,         x64_sys_read,         "read");
+    SPARROW_SYS_ENTRY(LINUX_NR_WRITE,        x64_sys_write,        "write");
+    SPARROW_SYS_ENTRY(LINUX_NR_CLOSE,        x64_sys_close,        "close");
+    SPARROW_SYS_ENTRY(LINUX_NR_FSTAT,        x64_sys_fstat,        "fstat");
+    SPARROW_SYS_ENTRY(LINUX_NR_LSEEK,        x64_sys_lseek,        "lseek");
+    SPARROW_SYS_ENTRY(LINUX_NR_MMAP,         x64_sys_mmap,         "mmap");
+    SPARROW_SYS_ENTRY(LINUX_NR_MPROTECT,     x64_sys_mprotect,     "mprotect");
+    SPARROW_SYS_ENTRY(LINUX_NR_MUNMAP,       x64_sys_munmap,       "munmap");
+    SPARROW_SYS_ENTRY(LINUX_NR_BRK,          x64_sys_brk,          "brk");
+    SPARROW_SYS_ENTRY(LINUX_NR_IOCTL,        x64_sys_ioctl,        "ioctl");
+    SPARROW_SYS_ENTRY(LINUX_NR_PREAD,        x64_sys_pread,        "pread");
+    SPARROW_SYS_ENTRY(LINUX_NR_PWRITE,       x64_sys_pwrite,       "pwrite");
+    SPARROW_SYS_ENTRY(LINUX_NR_MSYNC,        x64_sys_msync,        "msync");
+    SPARROW_SYS_ENTRY(LINUX_NR_FSYNC,        x64_sys_fsync,        "fsync");
+    SPARROW_SYS_ENTRY(LINUX_NR_TRUNCATE,     x64_sys_truncate,     "truncate");
+    SPARROW_SYS_ENTRY(LINUX_NR_FTRUNCATE,    x64_sys_ftruncate,    "ftruncate");
+    SPARROW_SYS_ENTRY(LINUX_NR_GETCWD,       x64_sys_getcwd,       "getcwd");
+    SPARROW_SYS_ENTRY(LINUX_NR_CHDIR,        x64_sys_chdir,        "chdir");
+    SPARROW_SYS_ENTRY(LINUX_NR_RENAME,       x64_sys_rename,       "rename");
+    SPARROW_SYS_ENTRY(LINUX_NR_MKDIR,        x64_sys_mkdir,        "mkdir");
+    SPARROW_SYS_ENTRY(LINUX_NR_MKNOD,        x64_sys_mknod,        "mknod");
+    SPARROW_SYS_ENTRY(LINUX_NR_RMDIR,        x64_sys_rmdir,        "rmdir");
+    SPARROW_SYS_ENTRY(LINUX_NR_LINK,         x64_sys_link,         "link");
+    SPARROW_SYS_ENTRY(LINUX_NR_UNLINK,       x64_sys_unlink,       "unlink");
+    SPARROW_SYS_ENTRY(LINUX_NR_SYMLINK,      x64_sys_symlink,      "symlink");
+    SPARROW_SYS_ENTRY(LINUX_NR_READLINK,     x64_sys_readlink,     "readlink");
+    SPARROW_SYS_ENTRY(LINUX_NR_STATFS,       x64_sys_statfs,       "statfs");
+    SPARROW_SYS_ENTRY(LINUX_NR_GETDENTS64,   x64_sys_getdents64,   "getdents64");
+    SPARROW_SYS_ENTRY(LINUX_NR_OPENAT,       x64_sys_openat,       "openat");
+    SPARROW_SYS_ENTRY(LINUX_NR_NEWFSTATAT,   x64_sys_newfstatat,   "newfstatat");
+    SPARROW_SYS_ENTRY(LINUX_NR_FALLOCATE,    x64_sys_fallocate,    "fallocate");
+    SPARROW_SYS_ENTRY(LINUX_NR_ARCH_PRCTL,   x64_sys_arch_prctl,   "arch_prctl");
+    SPARROW_SYS_ENTRY(LINUX_NR_NANOSLEEP,    x64_sys_nanosleep,    "nanosleep");
+    SPARROW_SYS_ENTRY(LINUX_NR_EXIT,         x64_sys_exit,         "exit");
+    SPARROW_SYS_ENTRY(LINUX_NR_EXIT_GROUP,   x64_sys_exit_group,   "exit_group");
 
     /* SparrowOS 私有区 (0x1000, 0x1FFF] */
-    SPARROW_SYS_ENTRY(SPARROW_NR_FUTEX_WAIT,   block_h_futex_wait,   "futex_wait");
-    SPARROW_SYS_ENTRY(SPARROW_NR_FUTEX_WAKE,   shadow_h_futex_wake,  "futex_wake");
-    SPARROW_SYS_ENTRY(SPARROW_NR_THREAD_SPAWN, shadow_h_thread_spawn, "thread_spawn");
+    SPARROW_SYS_ENTRY(SPARROW_NR_FUTEX_WAIT,   x64_sys_futex_wait,   "futex_wait");
+    SPARROW_SYS_ENTRY(SPARROW_NR_FUTEX_WAKE,   x64_sys_futex_wake,   "futex_wake");
+    SPARROW_SYS_ENTRY(SPARROW_NR_THREAD_SPAWN, x64_sys_thread_spawn, "thread_spawn");
     return t;
 }();
 
@@ -344,23 +563,23 @@ inline const syscall_entry_t* syscall_entry_of(uint64_t nr)
     return &SPARROW_SYSCALL_TABLE[nr];
 }
 
-inline syscall_handler_t syscall_handler_of(uint64_t nr)
+inline syscall_entry_fn_t syscall_entry_fn_of(uint64_t nr)
 {
     const syscall_entry_t* e = syscall_entry_of(nr);
-    if (e == nullptr || e->direct_fun_entry == 0) return nullptr;
-    return reinterpret_cast<syscall_handler_t>(e->direct_fun_entry);
+    if (e == nullptr || e->direct_fun_entry == nullptr) return nullptr;
+    return e->direct_fun_entry;
 }
 
 inline bool shadow_nr_handled(uint64_t nr)
 {
-    return syscall_class_of(nr) == SPARROW_SC_SHADOW && syscall_handler_of(nr) != nullptr;
+    return syscall_class_of(nr) == SPARROW_SC_SHADOW && syscall_entry_fn_of(nr) != nullptr;
 }
 
 constexpr bool sparrow_syscall_tables_consistent()
 {
     for (uint32_t i = 0; i < SPARROW_SYSCALL_CLASS_TABLE_SIZE; ++i) {
         const uint8_t cls = SPARROW_SYSCALL_CLASS_TABLE[i] & 0x3u;
-        const bool has_fn   = SPARROW_SYSCALL_TABLE[i].direct_fun_entry != 0;
+        const bool has_fn   = SPARROW_SYSCALL_TABLE[i].direct_fun_entry != nullptr;
         const bool has_name = SPARROW_SYSCALL_TABLE[i].name != nullptr;
         if (cls == SPARROW_SC_RSVD) {
             if (has_fn || has_name) return false;
@@ -402,20 +621,18 @@ static_assert(sparrow_syscall_tables_consistent(),
     const uint64_t nr = uf->rax;
     obs_note_syscall(t, nr);
 
-    int64_t ret;
-    const syscall_handler_t fn =
-        (syscall_class_of(nr) == SPARROW_SC_SHADOW) ? syscall_handler_of(nr) : nullptr;
+    const syscall_entry_fn_t fn =
+        (syscall_class_of(nr) == SPARROW_SC_SHADOW) ? syscall_entry_fn_of(nr) : nullptr;
     if (fn != nullptr) {
-        ret = fn(t, p, uf);
+        fn(nullptr);   // class 1：wrapper 经 GS 解析 &t->uctx->xtd_ctx 并写 uf->rax
     } else {
         /* 不应到达：门只放表里的 nr 进来。到达即说明入口门漏了，属内核 bug 线索。 */
         pr_warn("[usys-shadow] unexpected nr=%llu tid=%llu -> ENOSYS\n",
                 (unsigned long long)nr, (unsigned long long)t->get_tid());
-        ret = -ENOSYS;
+        uf->rax = static_cast<uint64_t>(static_cast<int64_t>(-ENOSYS));
     }
 
-    uf->rax = (uint64_t)ret;
-    /* syscall 返回用户前安全点：handler 已返回、其内部锁守卫全部释放。
+    /* syscall 返回用户前安全点：wrapper 已返回、其内部锁守卫全部释放。
      * 若 victim 在 shadow 内核路径中被抢占期间收到 SIGNAL_TERMINATE，sched
      * 选主不会在 choose=priv 时抽走内核栈（per_processor_scheduler 安全点门），
      * 这里补上交付：pending 时走组终止自裁，否则立即返回。 */
@@ -527,8 +744,9 @@ int64_t do_arch_prctl(task* t, uint64_t code, uint64_t arg)
 
 extern "C" void user_abi_cpp_enter_v2(x64_standard_context_v2 *frame)
 {
-    // int 227 直接系统调用唯一入口（v2）。frame 是真实的用户态上下文：
-    // class 0 的改动直接反映到用户态；class 1/2 先保存到 uctx 再切走。
+    // int 227 直接系统调用唯一入口（v2）。frame 是 rsp0 上的真实用户态上下文：
+    // class 0/2 wrapper 直接改它、正常返回由 asm iret；class 1 保存到 uctx 后
+    // 切 priv_stack 影子，wrapper 以 nullptr 进入、从 uctx 取权威帧。
     // 入口 IF=0；interrupt_guard 保持整个入口临界区 IF=0，正常返回时由
     // asm iret 用用户帧 RFLAGS 恢复用户 IF；切走路径不返回，析构不执行。
     interrupt_guard g;
@@ -550,32 +768,40 @@ extern "C" void user_abi_cpp_enter_v2(x64_standard_context_v2 *frame)
     }
 
     const uint64_t t_raw = read_gs_u64(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX);
-    task* t = reinterpret_cast<task*>((uint64_t)t_raw);
+    task* t = reinterpret_cast<task*>(t_raw);
     if (t == nullptr || t->uctx == nullptr || t->uctx->proc == nullptr) {
         pr_err("[usys-v2] int227 without user context rax=0x%llx nr=%llu class=%u\n",
                (unsigned long long)frame->rax, (unsigned long long)nr,
                (unsigned)sc_t);
-        const int64_t bad = -EINVAL;
-        frame->rax = (uint64_t)bad;
-        return;
+        panic_v2(frame,
+                 "int227 without user context (task=0x%llx uctx=0x%llx proc=0x%llx "
+                 "rax=0x%llx nr=%llu class=%u)",
+                 (unsigned long long)t_raw,
+                 (unsigned long long)(t != nullptr && t->uctx != nullptr
+                                          ? reinterpret_cast<uint64_t>(t->uctx)
+                                          : 0ULL),
+                 (unsigned long long)(t != nullptr && t->uctx != nullptr &&
+                                              t->uctx->proc != nullptr
+                                          ? reinterpret_cast<uint64_t>(t->uctx->proc)
+                                          : 0ULL),
+                 (unsigned long long)frame->rax, (unsigned long long)nr,
+                 (unsigned)sc_t);
     }
-    process* p = t->uctx->proc;
 
     switch (sc_t) {
     case SPARROW_SC_FAST: {
         // class 0：直接在当前特权上下文调用并返回；不保存 uctx、不切影子。
-        const syscall_handler_t fn = syscall_handler_of(nr);
+        const syscall_entry_fn_t fn = syscall_entry_fn_of(nr);
         if (fn == nullptr) {
             pr_warn("[usys-v2] FAST nr=%llu missing entry -> ENOSYS\n",
                     (unsigned long long)nr);
-            frame->rax = (uint64_t)(int64_t)-ENOSYS;
+            frame->rax = static_cast<uint64_t>(static_cast<int64_t>(-ENOSYS));
             return;
         }
         const uint64_t obs_tsc0 = obs_rdtsc();
         obs_note_syscall(t, nr);
-        const int64_t ret = fn(t, p, frame);
+        fn(frame);
         obs_note_syscall_cycles(t, obs_rdtsc() - obs_tsc0);
-        frame->rax = (uint64_t)ret;
         return;
     }
 
@@ -631,33 +857,19 @@ extern "C" void user_abi_cpp_enter_v2(x64_standard_context_v2 *frame)
     }
 
     case SPARROW_SC_BLOCK: {
-        // class 2：保存 uctx 后调用 noreturn 回调，回调直接操作调度器切走。
-        // 回调若在阻塞前校验失败返回负 errno，则把结果写回用户帧后返回用户。
-        asm volatile("cli" ::: "memory");
-        t->uctx->xtd_ctx = *frame;
-        t->choose = task::ctx_choose::u_ctx;
-
-        const syscall_handler_t fn = syscall_handler_of(nr);
+        // class 2：与 FAST 同形，直接传 rsp0 帧；不写 uctx、不改 choose。
+        // wrapper 快路径写 frame->rax 后返回；慢路径由 wrapper 自己保存现场并切走。
+        const syscall_entry_fn_t fn = syscall_entry_fn_of(nr);
         if (fn == nullptr) {
             pr_warn("[usys-v2] BLOCK nr=%llu missing entry -> ENOSYS\n",
                     (unsigned long long)nr);
-            t->uctx->xtd_ctx.rax = (uint64_t)(int64_t)-ENOSYS;
-            frame->rax = (uint64_t)(int64_t)-ENOSYS;
+            frame->rax = static_cast<uint64_t>(static_cast<int64_t>(-ENOSYS));
             return;
         }
         const uint64_t obs_tsc0 = obs_rdtsc();
         obs_note_syscall(t, nr);
-        const int64_t ret = fn(t, p, frame);
-
-        if (ret >= 0) {
-            panic_v2(frame,
-                     "class 2 syscall returned without switching (tid=%llx nr=%llu ret=%lld)",
-                     (unsigned long long)t->get_tid(), (unsigned long long)nr,
-                     (long long)ret);
-        }
+        fn(frame);
         obs_note_syscall_cycles(t, obs_rdtsc() - obs_tsc0);
-        t->uctx->xtd_ctx.rax = (uint64_t)ret;
-        frame->rax = (uint64_t)ret;
         return;
     }
 
