@@ -30,13 +30,17 @@
    ```
 
    `uf` **允许为 `nullptr`**：
-   - class 0（FAST）调用的 `uf` 必然是 `rsp0` 栈上的原始用户帧，**非空**；
-   - class 1（SHADOW）/ class 2（BLOCK）调用传 **`nullptr`**，wrapper 通过 GS
-     取当前 `task*`，再取 `task->uctx->xtd_ctx` 作为权威上下文。
+   - class 0（FAST）调用的 `uf` 指向 `rsp0` 栈上的原始用户帧（非空）；
+   - class 1（SHADOW）调用传 `nullptr`，wrapper 通过 GS 取当前 `task*`，再取
+     `task->uctx->xtd_ctx` 作为权威上下文；
+   - class 2（BLOCK）**照 class 0 的入口形态**：dispatcher 不代存上下文，直接传
+     `rsp0` 上的原始用户帧；快路径像 class 0 一样写帧后立刻返回，慢路径由 wrapper
+     自己保存上下文并切走。
 4. wrapper 返回 `void`，自己的结果写到 `uf`（主要是 `uf->rax`，必要时还包括
    iret/FRED 帧字段）；**全量上下文恢复由调用方/调度器负责**，不是 wrapper 的返回值。
 5. 通用实现 `usys_*::do_*` 彻底不接触 `x64_standard_context_v2`：它们接收架构无关的
-   普通参数（或裸标量参数）；只有架构 wrapper 认识 `uf` 的寄存器布局。
+   普通参数（或裸标量参数）；只有架构 wrapper（及必要的阻塞提交 glue）认识 `uf`
+   的寄存器布局。
 
 ---
 
@@ -76,14 +80,14 @@ wrapper。
 
 ### 1.2 为什么不再需要 `[2:4]` 参数个数
 
-先前的 `SPARROW_SYSCALL_CLASS_TABLE` 草案曾考虑把 `[2:4]` 编码参数个数，由
+先前 `SPARROW_SYSCALL_CLASS_TABLE` 草案曾考虑把 `[2:4]` 编码参数个数，由
 dispatcher 运行时按 argc 动态解释 `direct_fun_entry` 的函数格式。
 
 本稿确定 `direct_fun_entry` 是**编译期写死、统一签名**的架构 wrapper 后：
 - 每个 wrapper 自己知道本 nr 有几个参数、各参数如何从 `uf` 取；
 - 编译器检查所有 wrapper 与 `syscall_entry_fn_t` 类型一致；
 - 不再存在“运行期把裸函数指针 cast 成不同参数个数原型”的 C++ UB 风险；
-- `SPARROW_SYSCALL_CLASS_TABLE` 可以继续保持纯 class 表：
+- `SPARROW_SYSCALL_CLASS_TABLE` 继续保持纯 class 表：
   `bits[1:0] = class`，`bits[7:2]` 保留恒 0（`static_assert` 不变）。
 
 ---
@@ -116,58 +120,65 @@ struct syscall_entry_t {
 - wrapper 读取调用前寄存器（`uf->rdi / rsi / rdx / rcx / r8 / r9 / rax` 等）；
 - wrapper 把系统调用结果写入 `uf->rax`；需要改变返回目标/其他寄存器时直接改
   `uf` 中对应字段（如未来 `execve`、`rt_sigreturn` 的 iret/FRED 帧）；
-- wrapper 不负责保存、复制、切换上下文；全量恢复由调用链上的入口/调度器完成。
+- wrapper 不负责保存、复制、切换上下文（class 2 慢路径的保存由 wrapper 调用的
+  阻塞提交 helper 在切走前完成）；全量恢复由调用链上的入口/调度器完成。
 
 ### 2.3 可空规则与解析 helper
 
 | 调用路径 | 传给 wrapper 的 `uf` | wrapper 内解析结果 | 谁负责最终全量恢复 |
 |---|---|---|---|
 | class 0 FAST | `frame`（`rsp0` 栈上原始用户帧，非空） | 直接使用该栈帧 | 异常入口 asm iret 该栈帧 |
-| class 1 SHADOW | `nullptr` | GS → `current_task` → `&task->uctx->xtd_ctx` | 影子体/chosen scheduler 从 uctx iret |
-| class 2 BLOCK | `nullptr` | GS → `current_task` → `&task->uctx->xtd_ctx` | 快路径回栈帧；慢路径调度器从 uctx iret |
+| class 1 SHADOW | `nullptr` | GS → `current_task` → `&task->uctx->xtd_ctx` | 影子体/调度器从 uctx iret |
+| class 2 BLOCK 快路径 | `frame`（`rsp0` 栈上原始用户帧，非空） | 直接使用该栈帧（同 class 0） | 异常入口 asm iret 该栈帧 |
+| class 2 BLOCK 慢路径 | 同上，进入时仍是该栈帧 | 阻塞提交时保存进 `&task->uctx->xtd_ctx` | 调度器从 uctx iret |
 | 非表内直接调用 | 允许空或有效上下文指针 | 空走 GS 解析；非空按可信内部指针使用 | 由调用方保证与返回路径一致 |
 
-建议集中成一个架构 helper，例如：
+集中成一个架构 helper：
 
 ```cpp
 x64_standard_context_v2* x64_current_uctx_frame();  // GS → task → uctx->xtd_ctx
 
-// wrapper 内部统一用法：
+// wrapper 需要兼容空指针时统一用法（class 1 主要用这条）：
 x64_standard_context_v2* f = uf ? uf : x64_current_uctx_frame();
 ```
 
 失败语义：
 - `current_task == nullptr` 或 `current_task->uctx == nullptr`（例如 kthread 上下文误入）
   必须 **fail-loud panic**，不得静默返回错误或访问空指针；
-- 非空 `uf` 是内核内部受信指针：调用方必须保证它是当前任务的权威用户上下文或当前
-  正在返回的 `rsp0` 栈帧，不在 wrapper 里做用户可控指针校验；
+- 非空 `uf` 是内核内部受信指针：调用方必须保证它是当前任务的当前用户帧或权威
+  用户上下文，不在 wrapper 里做用户可控指针校验；
 - wrapper 需要 `task*` / `process*` 时自行通过 `current_task_from_gs()` 获取
   （`process* p = t->uctx->proc`），通用 `usys_*::do_*` 保持显式接收 `task*` /
   `process*` 或普通参数，便于测试与复用。
 
-### 2.4 class 0 的 `uf` 必然是非空 `rsp0` 栈帧
+### 2.4 class 0 与 class 2 的 `uf` 都是 `rsp0` 栈帧
 
-class 0 在当前的 `int 227` 特权上下文直接执行后原路返回。它没有切影子栈、也不
-放弃 `rsp0` 栈帧，因而 dispatcher 传给 wrapper 的 `uf` 就是 `rsp0` 栈上的原始用户帧：
+class 0 在当前的 `int 227` 特权上下文直接执行后原路返回；class 2 的 dispatcher
+也**不代存用户上下文**，直接把 `rsp0` 栈帧交给 wrapper：
 
-- wrapper 写的 `uf->rax` 等字段，异常入口 asm 返回时直接用于 iret；
-- 不允许把 class 0 的 `uf` 换成 `uctx->xtd_ctx`，否则改动会落在非返回路径使用的
-  副本上；如要统一为 uctx 返回，需整体改 class 0 为“从 uctx 恢复”，属于另一档
-  设计变更，不在本稿默认范围。
+- `user_abi_cpp_enter_v2` 的 `SPARROW_SC_BLOCK` 分支与 `SPARROW_SC_FAST` 同形：
+  - 不写 `t->uctx->xtd_ctx`；
+  - 不改 `t->choose`（运行中的用户任务本来就是 `u_ctx`）；
+  - 直接 `fn(frame)` 传 `rsp0` 帧；
+- wrapper 快路径：像 class 0 一样读 `uf->rdi...`、写 `uf->rax`、正常返回；异常入口
+  asm 用同一个 `frame` iret；
+- wrapper 慢路径：由 wrapper 自己（或其调用的阻塞提交 helper）在切走前把
+  `*uf` 保存成 `t->uctx->xtd_ctx`、置 `t->choose = u_ctx`、完成 blocked/入队后
+  `next_task_with_routine()` 跑飞，永不返回。
 
-### 2.5 class 1 / class 2 的 `uf` 必须为 `nullptr`
+这样 class 2 快路径**不需要任何 uctx 副本同步**，也没有“dispatcher 先存一份、
+修正后又重拷一份”的双写问题。
+
+### 2.5 class 1 的 `uf` 必须为 `nullptr`
 
 class 1 的 dispatcher 已把 `*frame` 保存为唯一用户上下文副本
-`t->uctx->xtd_ctx` 并切到 `priv_stack`（`rsp0` 栈帧随时可能被本核下一次陷入复用）；
-class 2 的 dispatcher 同样先保存 `*frame` 到 `t->uctx->xtd_ctx`，随后可能放弃
-`rsp0` 栈帧并切走。两者都不存在“仍可在返回时使用的 `rsp0` 栈帧”。
-
+`t->uctx->xtd_ctx` 并切到 `priv_stack`（`rsp0` 栈帧随时可能被本核下一次陷入复用），
 因此：
 
-- class 1 / class 2 调用 wrapper 时一律传 `nullptr`；
+- class 1 调用 wrapper 时一律传 `nullptr`；
 - wrapper 通过 GS 取当前 `task*`，使用 `&t->uctx->xtd_ctx`；
 - 这个 `uctx->xtd_ctx` 就是权威上下文，任何返回值/上下文改写都直接落在这里；
-- 绝不能再把 `rsp0` 栈帧指针传给 class 1/2 wrapper 或通用实现。
+- 绝不能再把 `rsp0` 栈帧指针传给 class 1 wrapper 或通用实现。
 
 ---
 
@@ -179,7 +190,7 @@ class 2 的 dispatcher 同样先保存 `*frame` 到 `t->uctx->xtd_ctx`，随后�
 user_abi_cpp_enter_v2(frame)   // frame = rsp0 栈上的原始用户帧
   IF=0; 校验 CS.RPL==3; 取 nr、class
   fn = entry[nr].direct_fun_entry
-  fn(frame)                    // 唯一非空 uf 路径
+  fn(frame)                    // uf = rsp0 栈帧，非空
   // wrapper 已把结果写进 frame->rax
   return;                      // 异常入口 asm iret 同一 frame
 ```
@@ -202,22 +213,22 @@ user_syscall_shadow_main(t)
 
 ### 3.3 class 2 BLOCK
 
-class 2 有两条路径，必须严格区分：
-
 ```
 user_abi_cpp_enter_v2(frame)
-  IF=0; *frame 存进 t->uctx->xtd_ctx；t->choose = u_ctx
-  fn(nullptr)                  // wrapper 内解析 &t->uctx->xtd_ctx
+  IF=0; 校验；不写 uctx、不改 choose
+  fn(frame)                    // uf = rsp0 栈帧，非空
 
-  ├─ 快路径：fn 返回（未阻塞）
-  │    wrapper 已把最终返回值写入 t->uctx->xtd_ctx.rax
-  │    dispatcher 把 uctx 上下文同步回 rsp0 栈帧（或统一改从 uctx iret）
-  │    return;  // 异常入口 asm iret
+  ├─ 快路径：fn 正常返回（未阻塞）
+  │    wrapper 已把最终返回值写入 frame->rax（同 class 0）
+  │    dispatcher 原样 return;  // 异常入口 asm iret 同一 frame
   │
-  └─ 慢路径：fn 成功阻塞（不返回）
-       fn 在切走前把默认返回码写入 t->uctx->xtd_ctx.rax
-       阻塞原语置 blocked + 挂等待队列/定时器 + 切走
-       t->next_task_with_routine()  // 永不返回；原 rsp0 C 续体被放弃
+  └─ 慢路径：fn 确认必须阻塞（不返回）
+       wrapper/阻塞提交 helper 先确保 frame->rax 已写默认返回码
+       （或保存后在 uctx->xtd_ctx.rax 写入；二者必须一致且无 TOCTOU）
+       把 *frame 保存进 t->uctx->xtd_ctx（kthread_common_save 的 CS.RPL==3 分支），
+       置 t->choose = u_ctx，
+       置 blocked + 入等待队列/挂 timer（单认领状态）
+       调用 next_task_with_routine()  // 永不返回；原 rsp0 C 续体被放弃
        ── 之后由唤醒者决定是否改写 uctx->xtd_ctx.rax ──
        调度器选中该 task → choose==u_ctx → 加载 uctx->xtd_ctx → iret 回用户
 ```
@@ -229,14 +240,18 @@ class 2 的 `void` wrapper 不再向 dispatcher 返回“成功/失败码”；d
 
 ---
 
-## 4. class-2 返回契约（核心问题）
+## 4. class-2 返回契约
 
-### 4.1 为什么 class 2 的慢路径返回值是一个真问题
+### 4.1 为什么这样收敛
 
-class 2 在 `int 227` 的 `rsp0` 栈上、`IF=0` 运行。它不能像 class 1 那样在
-`priv_stack` 上被抢占并保留内核续体，因此一旦成功阻塞，唤醒后**不会回到
-“阻塞函数 C 栈帧的下一行”**，而是调度器直接按 `t->uctx->xtd_ctx` 整帧 iret 回
-用户态。当前代码中，返回值实际上被分散写在几处：
+旧路径由 `user_abi_cpp_enter_v2` 在调用 fn 之前先做一次
+`t->uctx->xtd_ctx = *frame; t->choose = u_ctx;`，再由 fn 内部：
+
+- 快路径失败时返回负 errno，dispatcher 再同步写 `frame->rax` 与 `uctx->xtd_ctx.rax`；
+- 慢路径成功时不同的阻塞原语在自己内部用 `kthread_common_save(frame)` 又存一遍
+  uctx，有的先写 `frame->rax` 再存，有的存完再写 `uctx->xtd_ctx.rax`。
+
+具体说，返回值在现实现里分散在几处：
 
 | 路径 | 当前写入位置 | 说明 |
 |---|---|---|
@@ -247,9 +262,11 @@ class 2 在 `int 227` 的 `rsp0` 栈上、`IF=0` 运行。它不能像 class 1 �
 | `futex_wait` 超时唤醒 | `futex_timer_expire` 写 `w->uctx->xtd_ctx.rax = -ETIMEDOUT`，再 `bq_flush_pending` | 超时侧覆盖返回值 |
 | `futex_wait` 正常 wake | `bq_flush_pending` 只写 `priv_ctx.rax = 1`，**不写** uctx 返回帧 | 依赖阻塞前已暂存 0 |
 
-这套“有些写 frame，有些写 uctx；唤醒工具只写 priv_ctx”的隐式约定脆弱且难以扩展。
-新契约应把它收敛为：**`t->uctx->xtd_ctx` 是 class 2 唯一权威返回帧，返回值在切走前
-暂存、在唤醒前按最终结果覆盖。**
+新契约收成两句话：
+
+- **class 2 调用期间，`rsp0` 上的 `frame` 是唯一现场；快路径直接改它并返回。**
+- **一旦进入慢路径，返回链的权威帧变成 `t->uctx->xtd_ctx`；切走前写入默认结果，
+  唤醒侧决定覆盖时在 ready 之前覆盖 `uctx->xtd_ctx.rax`。**
 
 ### 4.2 快路径（未阻塞）契约
 
@@ -259,51 +276,45 @@ class 2 在 `int 227` 的 `rsp0` 栈上、`IF=0` 运行。它不能像 class 1 �
 - 其他在首轮执行就得出最终结果的情况。
 
 动作：
-1. wrapper 负责把最终 `int64_t` 结果转成 `uint64_t` 写入 `uf->rax`（`uf` 已解析为
-   `&t->uctx->xtd_ctx`）；
+1. wrapper 在 `rsp0` 的 `uf` 上校验/准备；若得最终结果，把 `int64_t` 结果写入
+   `uf->rax`；
 2. wrapper 正常返回；
-3. dispatcher 将权威 uctx 上下文同步回 `rsp0` 栈帧（建议全量
-   `*frame = t->uctx->xtd_ctx`，保证 wrapper 可能改动的所有字段一致），然后返回
-   异常入口 asm，由 asm iret 回用户；
-   - 备选：class 2 快路径也走 `t->choose = u_ctx; t->atomic_load()` 从 uctx 全量
-     恢复（与慢路径统一）；但会增加快路径一次切栈/恢复开销，待拍板（§7）。
+3. dispatcher 直接 `return` 给异常入口 asm，asm 用同一个 `rsp0` 帧 iret 回用户。
+   ——与 class 0 完全相同，不需要 `choose`/`uctx`/拷贝。
 
 ### 4.3 慢路径（成功阻塞）契约
 
 进入慢路径前提：调用已通过校验，且必须让当前任务进入 `blocked`（或进入
 `exit`/`exit_group` 这类永不返回的编排）。
 
-步骤（由 class 2 wrapper 与阻塞原语共同保证）：
+步骤（由 class 2 wrapper 与其阻塞提交 helper 共同保证）：
 
-1. **切走前暂存默认返回码**  
-   在释放“让任务可被唤醒”的所有权之前，把默认返回值写入
-   `t->uctx->xtd_ctx.rax`：
-   - `nanosleep` 睡满 = `0`；
-   - `futex_wait` 被正常唤醒 = `0`；
-   - `exit` / `exit_group` 无用户返回，不写返回码，走终止重定向。
-2. **不可再走旧的 `kthread_common_save(frame)` 覆盖路径**  
-   新契约下 class 2 dispatcher 已先把 `*frame` 存进 `t->uctx->xtd_ctx`，wrapper
-   已把 uctx 中的 `uf->rax` 改成默认返回值。若阻塞原语随后仍拿 `rsp0` 栈帧
-   `frame` 调 `kthread_common_save(frame, true, t)`，它会用旧栈帧整结构体覆盖
-   `t->uctx->xtd_ctx`，**把 wrapper 暂存的返回值冲掉**（当前 `sleep_hres_commit` /
-   `futex_block_prepare` 都有这个调用）。
-   
-   必须改为以下二者之一：
-   - 阻塞原语直接接收/使用 `t->uctx->xtd_ctx` 作为已保存权威帧（调用
-     `kthread_common_save(&t->uctx->xtd_ctx, true, t)` 自赋值或拆出
-     `save_user_frame_to_uctx` 的纯状态步骤）；它只负责状态检查、事件记账、
-     `choose=u_ctx` 与阻塞状态迁移，不重新覆盖帧内容；
-   - 或 dispatcher 不再提前存 uctx，由 class 2 阻塞原语在阻塞前统一保存 `*frame`
-     到 uctx，再由 wrapper 写 `uctx->xtd_ctx.rax`；但这样 null `uf` 解析出的 uctx
-     在 wrapper 执行期间尚未含最新用户现场，不能读参数——与“class 2 传 null 靠
-     uctx”冲突，因此**推荐第一条**。
-3. **只把任务置为 `blocked` 并让唤醒方拥有它**  
-   入等待队列/定时器节点、`set_blocked`、`choose = u_ctx` 等按现有锁序完成；
-   wrapper 不返回，调用 `next_task_with_routine()` 切走。原 `rsp0` 栈上的
-   `do_*` / wrapper C 栈帧全部被放弃（不得再被读取或写入）。
+1. **先定默认返回码**  
+   在任务成为可唤醒者之前，修改 `frame->rax` 为默认返回值（例如
+   `nanosleep` 睡满 = `0`、`futex_wait` 正常唤醒 = `0`），或者保存后在同一临界区
+   写 `t->uctx->xtd_ctx.rax`。推荐统一成：
+   - 先写 `frame->rax = default_ret`；
+   - 再让保存 helper 把包含该值的整帧复制进 `t->uctx->xtd_ctx`。
+   这样“保存现场”和“暂存返回值”是同一个原子动作，不会出现两份不同步。
+2. **保存现场并置切换态**  
+   调用保存 helper（可复用 `kthread_common_save(frame, true, t)` 的 CS.RPL==3
+   分支：校验 task running、事件记账、`save_user_frame_to_uctx`、`choose=u_ctx`），
+   保证在任务状态变成 blocked / 进入等待队列之前，`t->uctx->xtd_ctx` 已包含：
+   - 完整用户 GPR + iret/FRED 帧；
+   - 已更新的 `rax`（默认返回码）。
+   **关键约束：保存 helper 必须在 blocker 取得“可被唤醒”状态之前完成保存**，
+   否则唤醒方可能先写 uctx，随后保存 helper 用旧 `frame` 覆盖掉返回值。
+3. **阻塞并切走**  
+   入等待队列/挂 timer、`set_blocked`、释放各锁，调用
+   `next_task_with_routine()` 切走，永不返回。原 `rsp0` 上的 `do_*` / wrapper C
+   栈帧全部被放弃（不得再被读取或写入）。
 4. **唤醒/恢复**  
    调度器选中任务后，`choose == u_ctx` → `area->frame = t->uctx->xtd_ctx` →
    iret 回用户。用户看到的 `rax` 就是 `t->uctx->xtd_ctx.rax` 的当前值。
+
+> 注意：这意味着 class 2 的 wrapper 不再保证“我先返回给 dispatcher，dispatcher
+> 再统一写 uctx”；慢路径中 wrapper 调用的是永不返回的阻塞提交，`frame` 只在保存
+> 之前被 wrapper 读写。
 
 ### 4.4 唤醒侧覆盖返回值规则
 
@@ -327,24 +338,25 @@ class 2 在 `int 227` 的 `rsp0` 栈上、`IF=0` 运行。它不能像 class 1 �
 #### `nanosleep`（class 2）
 
 ```
-wrapper x64_sys_nanosleep(uf):
-    f = resolve(uf)             // null -> &t->uctx->xtd_ctx
-    if ns > MAX -> f->rax = -EINVAL; return;   // 快路径
-    // 慢路径：
-    f->rax = 0                  // 睡满返回 0，先在权威帧暂存
-    do_nanosleep_block(t, us)   // 状态+事件+blocked+deadline，切走；不返回
+wrapper x64_sys_nanosleep(uf):          // uf = rsp0 frame，非空
+    t = current_task_from_gs()
+    if ns > MAX -> uf->rax = -EINVAL; return;   // 快路径，同 class 0
+    uf->rax = 0                                  // 慢路径：默认睡满返回 0
+    user_task_sleep_hres(t, uf, us)              // 保存 *uf -> uctx、blocked、切走；不返回
 ```
 
-当前 `do_nanosleep` 通过 `frame->rax = 0; user_task_sleep_hres(t, frame, us)` 实现
-返回值暂存；改制后改为写 uctx 权威帧，并去掉阻塞提交里对旧栈帧的整结构体重拷。
-若将来支持 `ns == 0` 不阻塞直接成功，则在快路径写 `f->rax = 0` 后返回。
+`user_task_sleep_hres` 内部现有 `sleep_hres_commit` -> `kthread_common_save(uf)`
+会把 `uf->rax = 0` 一并存进 uctx，故无需预先拷贝 `uctx`。`kthread_common_save`
+在锁内完成后才置 blocked/入 timer 队列，满足 §4.3 的“先保存后可见可唤醒”。
+若将来支持 `ns == 0` 不阻塞直接成功，则在快路径写 `uf->rax = 0` 后返回。
 
 #### `futex_wait`（class 2）
 
-- 校验失败（对齐、`-EFAULT`、期望值不等 `-EAGAIN`）：wrapper/通用准备层返回负
-  errno，wrapper 写 `f->rax = rc` 后**返回**（快路径）；
-- 期望值匹配进入阻塞：在桶锁内完成入桶 + `set_blocked` 前，确保
-  `t->uctx->xtd_ctx.rax = 0` 已暂存；然后释放锁、武装 timeout、切走（不返回）；
+- 校验失败（对齐、`-EFAULT`、期望值不等 `-EAGAIN`）：wrapper/准备层返回负 errno，
+  wrapper 写 `uf->rax = rc` 后**返回**（快路径，与 class 0 相同）；
+- 期望值匹配进入阻塞：在桶锁内完成入桶 + `set_blocked` 之前，先把默认返回 `0`
+  放进 `uf->rax`（或保存后在同一桶锁临界区写 `uctx->xtd_ctx.rax = 0`），再让
+  `kthread_common_save(uf)` 保存权威 uctx；之后释放锁、武装 timeout、切走；
 - 超时 ISR 认领成功时先写 `t->uctx->xtd_ctx.rax = -ETIMEDOUT`，再 flush ready；
 - 正常 wake 保持默认 `0`；kill/terminate 走终止路径，不再返回用户。
 
@@ -353,7 +365,10 @@ wrapper x64_sys_nanosleep(uf):
 - `exit` / `exit_group` 是 class 2 的 `[[noreturn]]` 语义，不适用“返回码”；
 - 它们仍通过 wrapper 从 `uf->rdi` 取 `status`，但成功路径要么在 `rsp0` 上直接
   走线程退出/组终止编排（不返回用户），要么重定向到 priv shadow 执行组终止广播；
-  C++ 返回类型是 `void`，实现上必须保证任何路径都不返回；若意外返回由 wrapper/
+- 这些路径不需要保存用户帧到 uctx（任务不会再 iret 回用户；现有
+  `do_thread_exit` 只写已有的 `t->uctx->xtd_ctx.rdi` 供收尸/诊断，不依赖 dispatcher
+  预先拷贝最新 `rsp0` 帧）；
+- C++ 返回类型是 `void`，实现上必须保证任何路径都不返回；若意外返回由 wrapper/
   通用层 panic 收口。
 
 ---
@@ -389,6 +404,11 @@ void x64_sys_write(x64_standard_context_v2* uf)
 wrapper 只是架构胶水；参数个数、类型转换、符号扩展、错误写回都在这里固定。
 `usys_*::do_*` 的业务校验和返回值语义保持原契约，只是参数改为普通类型化参数。
 
+class 2 的阻塞提交需要保存现场（这是架构相关的），推荐把“写默认返回码 +
+`kthread_common_save(uf)` + 阻塞状态迁移 + 切走”封装成 x86 入口侧的阻塞提交
+helper（由 wrapper 调用），通用 `usys_*` 只返回校验/准备结果或调用该 helper 的
+架构无关包装；禁止把 `uf` 层层传进 `usys_mm/usys_vfs/usys_process` 的业务体。
+
 ### 5.2 调用表与 class 表
 
 - `SPARROW_SYSCALL_TABLE` 的 8K 平铺结构和 `syscall_entry_t` 保留；
@@ -414,16 +434,17 @@ wrapper 只是架构胶水；参数个数、类型转换、符号扩展、错误
 
 ## 6. 建议实现拆分（后续 commit，不在本稿本跳落地）
 
-1. **README/接口层先行**：新增 `x64_current_uctx_frame()` / 当前 task helper；
+1. **接口层先行**：新增 `x64_current_uctx_frame()` / 当前 task helper；
    把 `usys_ops.h` 的 frame 参数改为类型化参数；wrapper 层实现解参并写 `uf`；
    业务文件去掉 `pt_regs` 依赖。此跳验证 `usys_*` 不再接触 `x64_standard_context_v2`。
-2. **表与 dispatcher 收敛**：`syscall_entry_fn_t` 统一表项；class 0 传 `frame`，
-   class 1/2 传 `nullptr`；class 1 shadow main 同步传空；移除旧 `(t,p,frame) -> ret`
-   handler 调用形式。
-3. **class-2 慢路径返回契约收口**：将 `kthread_common_save` 的 class 2 调用点改为
-   使用权威 `uctx`（不复写旧栈帧）；明确默认返回码暂存、唤醒侧覆盖时机、
-   `bq_flush_pending` 不承担 class 2 uctx 返回码；`nanosleep` / `futex_wait` 按本稿
-   改写并补验收。
+2. **表与 dispatcher 收敛**：`syscall_entry_fn_t` 统一表项；dispatcher 的
+   `SPARROW_SC_FAST` 与 `SPARROW_SC_BLOCK` 同形传 `frame`，`SPARROW_SC_SHADOW`
+   的 shadow main 传 `nullptr`；移除旧 `(t,p,frame) -> ret` handler 调用形式。
+3. **class-2 慢路径返回契约收口**：统一慢路径“先写 `frame->rax` 默认返回再
+   `kthread_common_save(uf)` 保存，或同临界区写 `uctx->xtd_ctx.rax`”的顺序；
+   确保 `futex_timer_expire` 等唤醒覆盖发生在 ready 前；清理 `bq_flush_pending`
+   对 class 2 的 `priv_ctx.rax` 误用/注释；`nanosleep` / `futex_wait` 按本稿改写并
+   补验收。
 4. **测试与文档**：`make -C tests/host` 既有宿主测试回归；`materials` 编译；
    `fpu-vector-check` 0 命中；run-ci TCG 跑 `ummap_file` / `uvfs_ns` /
    `ubdev_vfs_smoke` / `ubdev_node_smoke` / `ufutex_smoke` / `utls_runtime_selftest` /
@@ -435,14 +456,13 @@ wrapper 只是架构胶水；参数个数、类型转换、符号扩展、错误
 
 1. **`direct_fun_entry` 成员类型**：继续保留 `vaddr_t`（消费点一次重解释），还是
    改为 `syscall_entry_fn_t`（编译器检查表项签名一致）？本稿推荐后者。
-2. **class 2 快路径如何回到用户**：
-   - 方案 A（推荐）：wrapper 写 `uctx->xtd_ctx`，dispatcher 全量同步回 `rsp0` 栈帧后
-     正常返回，异常入口 asm iret；保留当前低开销快路径；
-   - 方案 B：class 2 快路径也 `atomic_load()` 从 uctx 全量恢复，与慢路径统一，
-     但不走 `rsp0` 栈帧返回。
-3. **class 2 阻塞原语接口**：`user_task_sleep_hres` / `futex` 阻塞提交是否统一改为
-   “调用方已保存 uctx 权威帧，原语只做状态迁移+切走”，并新增显式
-   `stage_block_return(task*, int64_t)` / `wake_block_return(task*, int64_t)` helper？
+2. **class 2 慢路径保存 helper 的归属**：保留 `kthread_common_save(uf)` 供
+   `sleep` / `futex` 直接调用，还是在 x86 入口侧抽统一
+   `x64_syscall_block_switch(t, uf)`（写默认返回码 + 保存 + 置 choose/blocked +
+   切走）供 class 2 wrapper 共用？
+3. **class 2 快路径返回路径确认**：按本稿走“同 class 0：直接改 `rsp0` frame 并
+   返回，asm iret”，不引入 uctx 副本同步；确认无其他路径需要在调用前读取
+   `t->uctx->xtd_ctx` 的最新现场。
 4. **空 `uf` 解析失败策略**：确认 GS 取不到 task 或 `uctx == nullptr` 时 panic
    （fail-loud），不返回错误码。
 5. **用户态私有区版本观测**：私有区高速迭代下，是否需要一个 `sparrow_abi_version`
