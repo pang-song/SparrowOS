@@ -40,9 +40,6 @@
 #include "Scheduler/scheduler_types.h"        // INIT_DEFAULT_RFLAGS
 #include "util/lock.h"                        // interrupt_guard
 
-/* priv shadow 的 asm 降落地（arch/x86_64/Interrupts/user_syscall_shadow_entry.asm）。 */
-extern "C" char user_syscall_shadow_entry;
-
 namespace {
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -355,8 +352,11 @@ static_assert(sparrow_syscall_tables_consistent(),
 /* ════════════════════════════════════════════════════════════════════════
  * user_syscall_shadow_main — class 1 SHADOW 影子业务体（priv_stack 上，IF=1）
  *
- * 由 asm 胶水 user_syscall_shadow_entry 调用：rdi = task*，契约 noreturn。
- * 用户现场唯一副本在 t->uctx->xtd_ctx（try 入口已在 IF=0 临界区存好），
+ * 由 user_abi_cpp_enter_v2 的 class 1 分支直接 iret 到这里：rdi = task*，
+ * 契约 noreturn。入口 rsp 按 SysV 函数入口对齐为 %16 == 8（无 call 压入的
+ * 返回地址）；rflags = INIT_DEFAULT_RFLAGS(0x202) 保证 DF=0，因此无需 asm
+ * 胶水的第一拍 cld。
+ * 用户现场唯一副本在 t->uctx->xtd_ctx（入口已在 IF=0 临界区存好），
  * 这里只读它、最后写回 rax，绝不重新保存内核影子帧。
  *
  * M3.0 只接管 write；M3.1 放开全部 class 1；M3-3 起再加 VFS 五个
@@ -580,15 +580,17 @@ extern "C" void user_abi_cpp_enter_v2(x64_standard_context_v2 *frame)
 
         __builtin_memset(&t->priv_ctx, 0, sizeof t->priv_ctx);
         t->priv_ctx.rdi = (uint64_t)t;                          // 第 1 参：task*
-        t->priv_ctx.rsi = (uint64_t)&user_syscall_shadow_main;  // 第 2 参：业务入口
         t->priv_ctx.core_ctx.idtctx.iret.rip =
-            (uint64_t)&user_syscall_shadow_entry;
-        // 栈顶向下留 64 字节余量（asm 胶水还会压 rbp），与 #PF 路径同法。
+            (uint64_t)&user_syscall_shadow_main;                // 直接落到 C 业务体
+        /* 直接 iret 到 C 函数没有 call 压入的返回地址，必须手工满足 SysV
+         * 函数入口对齐：入口 rsp % 16 == 8。priv_stack 顶页对齐（%16==0），
+         * 故取 top - 8；函数 noreturn，不读返回地址。 */
         t->priv_ctx.core_ctx.idtctx.iret.rsp =
-            t->priv_stack_base + ((uint64_t)t->priv_stack_pages << 12) - 64;
+            t->priv_stack_base + ((uint64_t)t->priv_stack_pages << 12) - 8;
         t->priv_ctx.core_ctx.idtctx.iret.cs = (uint64_t)(K_cs_idx << 3);
         t->priv_ctx.core_ctx.idtctx.iret.ss = (uint64_t)(K_ds_ss_idx << 3);
-        t->priv_ctx.core_ctx.idtctx.iret.rflags = INIT_DEFAULT_RFLAGS;  // IF=1
+        /* IF=1 可抢占；DF=0 由帧 RFLAGS 在 iret 时装载，无需 cld 胶水。 */
+        t->priv_ctx.core_ctx.idtctx.iret.rflags = INIT_DEFAULT_RFLAGS;
 
         static bool evidence_logged = false;
         if (!evidence_logged) {
@@ -600,7 +602,7 @@ extern "C" void user_abi_cpp_enter_v2(x64_standard_context_v2 *frame)
 
         asm volatile("cli" ::: "memory");   // 切栈前关中断（加载桩内亦有 cli 兜底）
         t->choose = task::ctx_choose::priv;
-        t->atomic_load();   // 不返回；priv 分支 iret 到 user_syscall_shadow_entry
+        t->atomic_load();   // 不返回；priv 分支 iret 到 user_syscall_shadow_main
 
         panic_v2(frame, "shadow atomic_load returned (tid=%llx nr=%llu)",
                  (unsigned long long)t->get_tid(), (unsigned long long)nr);

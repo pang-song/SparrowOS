@@ -1,16 +1,17 @@
 ; ===================================================================
-; user_syscall_shadow_entry.asm — class 1 SHADOW 系统调用的 priv_stack 降落地
+; user_syscall_shadow_entry.asm — priv_ctx 影子落地 ABI 转接桩
 ;
 ; 定位：本 stub **不是被 call 出来的函数**，而是由 priv_ctx iret 落地的
-;       「入口」。int 227 入口在 IF=0 临界区内把用户现场存进 task->uctx，
-;       配置好 priv_ctx 后 atomic_load() 切到 task 的 priv_stack；这里只做
-;       最后一次 ABI 转接，跳到影子业务函数。
+;       「入口」，供需要「rdi=task* + rsi=业务入口」两参转接的影子跳板
+;       （group_terminate_main / thread_exit_main 等 redirect）使用。
+;       class 1 系统调用本身已由 user_abi_cpp_enter_v2 直接 iret 到
+;       user_syscall_shadow_main，不再经过本桩。
 ;
-; 入口约定（由 user_abi_cpp_enter_v2 的 class 1 分支保证，本 stub 不校验）：
+; 入口约定（由各跳板保证，本 stub 不校验）：
 ;   · rsp = task->priv_stack 顶，**16 字节对齐**（栈顶向下留 64 字节）
 ;   · IF = 1（priv_ctx.rflags = INIT_DEFAULT_RFLAGS，影子内可被抢占）
 ;   · rdi = task*（影子业务第 1 参）
-;   · rsi = 业务入口地址（user_syscall_shadow_main，noreturn）
+;   · rsi = 业务入口地址（noreturn）
 ;
 ; 职责边界：stub 只做 ABI 胶水，**不做任何判决**。业务函数按契约永不
 ;   返回；一旦违约返回，ud2 硬停，绝不带着半截现场去跑后面的随机字节。
