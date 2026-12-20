@@ -159,7 +159,13 @@ constexpr bool sparrow_syscall_class_table_reserved_zero()
 }
 static_assert(sparrow_syscall_class_table_reserved_zero(),
               "syscall class table bits[7:2] must stay zero");
-
+struct syscall_entry_t{
+    /* 表对象本身 constexpr（落 .rodata）；成员不写 const 以便 constexpr lambda
+     * 先整体填空洞再逐项覆盖。direct_fun_entry 故意用 vaddr_t 存裸入口，
+     * 消费时按 handler 签名 reinterpret_cast。 */
+    vaddr_t direct_fun_entry;//系统调用的裸函数入口，故意选这个就是为了重解释成各种参数格式
+    const char*name;
+};
 /* PROT_* → pgaccess：用户页（is_kernel=0）、非 global、WB。
  * 注意 pgaccess 是位域结构体，逐字段赋值，不做 memset（宪法 §3.4）。 */
 pgaccess prot_to_pgaccess(uint64_t prot)
@@ -2925,25 +2931,18 @@ int64_t do_thread_spawn(task* cur, process* p, x64_standard_context_v2* frame)
 }
 
 /* ════════════════════════════════════════════════════════════════════════
- * shadow 门与分派的唯一来源（§8 R1）
- *
- * 改动前 `user_syscall_shadow_try` 的白名单与 `user_syscall_shadow_main`
- * 的 if/else 各写一份 nr 列表：两处漂移会变成「门放行但没分派」→
- * `unexpected nr`，或「分派了但没放行」→ 落 -ENOSYS。现在只有这张表：
- * 门查成员（`shadow_nr_handled`），main 查 handler（`shadow_find`）。
- * 新增/删除一个 nr 只改这一处，门与分派不可能再分叉。
+ * shadow handler 薄包装（统一签名）
  *
  * handler 统一成 (task*, process*, frame*) 形态，签名不同的调用（如
- * futex_wake 吃 rdi/rsi 标量）在本层转接，表本身保持一列。
+ * futex_wake 吃 rdi/rsi 标量）在本层转接；真正的 nr→入口映射统一落在
+ * 下方 SPARROW_SYSCALL_TABLE，门与 main 都只查那张表。
  * ════════════════════════════════════════════════════════════════════════ */
-using shadow_handler_t = int64_t (*)(task*, process*, x64_standard_context_v2*);
-
 int64_t shadow_h_write(task*, process* p, x64_standard_context_v2* uf)
 { return do_write(p, uf); }
 int64_t shadow_h_mmap(task*, process* p, x64_standard_context_v2* uf)
 {
     /* 0.2.2：文件背衬 MAP_PRIVATE 需经 vfs_fd_get 取 fd_lock（kmutex，可睡眠），
-     * 不能留在 IF=0 直通路径，故 mmap 进 SHADOW_TABLE（priv_stack、IF=1）。 */
+     * 不能留在 IF=0 直通路径，故 mmap 进系统调用表并归 class 1 SHADOW（priv_stack、IF=1）。 */
     return do_mmap(p, uf);
 }
 int64_t shadow_h_futex_wake(task* t, process* p, x64_standard_context_v2* uf)
@@ -2951,7 +2950,7 @@ int64_t shadow_h_futex_wake(task* t, process* p, x64_standard_context_v2* uf)
 int64_t shadow_h_mprotect(task*, process* p, x64_standard_context_v2* uf)
 {
     /* mprotect 刷新 PTE 后需跨核 TLB shootdown（returnable IPI 要求线程态
-     * IF=1、不持 IF=0 临界区），故迁入 SHADOW_TABLE（priv_stack、IF=1）。 */
+     * IF=1、不持 IF=0 临界区），故迁入系统调用表（priv_stack、IF=1）。 */
     return do_mprotect(p, uf);
 }
 int64_t shadow_h_munmap(task*, process* p, x64_standard_context_v2* uf)
@@ -3017,55 +3016,134 @@ int64_t shadow_h_pread(task*, process* p, x64_standard_context_v2* uf)
 int64_t shadow_h_pwrite(task*, process* p, x64_standard_context_v2* uf)
 { return do_pwrite(p, uf); }
 
-struct shadow_entry {
-    uint64_t         nr;
-    shadow_handler_t fn;
-};
+/* ── 系统调用裸入口表（rodata 静态平铺，8 KiB 项，与 class 表同下标）────────
+ *
+ * 设计：每个已绑定 nr 在 SPARROW_SYSCALL_CLASS_TABLE 里有唯一 class，在本表
+ * 里有唯一裸函数入口与诊断名；未使用槽位 direct_fun_entry=0/name=nullptr。
+ * 不再用按 nr 的 switch-case 分派，查表后统一重解释成 syscall_handler_t。
+ *
+ * handler 签名统一为 (task*, process*, frame*) -> int64_t（与 kthread_call_table
+ * 的「表内一列」同法）；签名不同的底层 do_* 由下方薄 wrapper 转接。
+ * 表是私有的，仅本文件消费。
+ * ════════════════════════════════════════════════════════════════════════ */
+using syscall_handler_t = int64_t (*)(task*, process*, x64_standard_context_v2*);
 
-const shadow_entry SHADOW_TABLE[] = {
-    { LINUX_NR_WRITE,      shadow_h_write      },
-    { LINUX_NR_MMAP,       shadow_h_mmap       },
-    { LINUX_NR_MPROTECT,   shadow_h_mprotect   },
-    { LINUX_NR_MUNMAP,     shadow_h_munmap     },
-    { LINUX_NR_BRK,        shadow_h_brk        },
-    { SPARROW_NR_THREAD_SPAWN, shadow_h_thread_spawn },
-    { SPARROW_NR_FUTEX_WAKE, shadow_h_futex_wake },
-    { LINUX_NR_READ,       shadow_h_read       },
-    { LINUX_NR_CLOSE,      shadow_h_close      },
-    { LINUX_NR_LSEEK,      shadow_h_lseek      },
-    { LINUX_NR_FSTAT,      shadow_h_fstat      },
-    { LINUX_NR_OPENAT,     shadow_h_openat     },
-    { LINUX_NR_CHDIR,      shadow_h_chdir      },
-    { LINUX_NR_GETCWD,     shadow_h_getcwd     },
-    { LINUX_NR_MKDIR,      shadow_h_mkdir      },
-    { LINUX_NR_RMDIR,      shadow_h_rmdir      },
-    { LINUX_NR_UNLINK,     shadow_h_unlink     },
-    { LINUX_NR_RENAME,     shadow_h_rename     },
-    { LINUX_NR_LINK,       shadow_h_link       },
-    { LINUX_NR_SYMLINK,    shadow_h_symlink    },
-    { LINUX_NR_READLINK,   shadow_h_readlink   },
-    { LINUX_NR_STATFS,     shadow_h_statfs     },
-    { LINUX_NR_GETDENTS64, shadow_h_getdents64 },
-    { LINUX_NR_NEWFSTATAT, shadow_h_newfstatat },
-    { LINUX_NR_FSYNC,      shadow_h_fsync      },
-    { LINUX_NR_MKNOD,      shadow_h_mknod      },
-    { LINUX_NR_IOCTL,      shadow_h_ioctl      },
-    { LINUX_NR_MSYNC,      shadow_h_msync      },
-    { LINUX_NR_TRUNCATE,   shadow_h_truncate   },
-    { LINUX_NR_FTRUNCATE,  shadow_h_ftruncate  },
-    { LINUX_NR_FALLOCATE,  shadow_h_fallocate  },
-    { LINUX_NR_PREAD,      shadow_h_pread      },
-    { LINUX_NR_PWRITE,     shadow_h_pwrite     },
-};
+int64_t do_arch_prctl(task*, x64_standard_context_v2*);   // 定义在下方 arch_prctl 段
 
-const shadow_entry* shadow_find(uint64_t nr)
+int64_t fast_h_arch_prctl(task* t, process*, x64_standard_context_v2* uf)
+{ return do_arch_prctl(t, uf); }
+
+int64_t block_h_nanosleep(task* t, process*, x64_standard_context_v2* uf)
+{ return do_nanosleep(t, uf); }
+int64_t block_h_exit(task* t, process* p, x64_standard_context_v2* uf)
 {
-    for (const shadow_entry& e : SHADOW_TABLE)
-        if (e.nr == nr) return &e;
-    return nullptr;
+    do_exit(t, p, uf, uf->rdi);         // [[noreturn]]
+}
+int64_t block_h_exit_group(task* t, process* p, x64_standard_context_v2* uf)
+{
+    do_exit_group(t, p, uf, uf->rdi);   // [[noreturn]]
+}
+int64_t block_h_futex_wait(task* t, process*, x64_standard_context_v2* uf)
+{ return do_futex_wait(t, uf, uf->rdi, uf->rsi, uf->rdx); }
+
+struct sparrow_syscall_table_t {
+    syscall_entry_t entry[SPARROW_SYSCALL_CLASS_TABLE_SIZE];
+    constexpr const syscall_entry_t& operator[](uint64_t nr) const { return entry[nr]; }
+};
+
+#define SPARROW_SYS_ENTRY(nr, fn, nm) \
+    t.entry[(nr)] = syscall_entry_t{ reinterpret_cast<vaddr_t>(&(fn)), (nm) }
+
+/* GCC -mcmodel=kernel 会把 >64 KiB 的 const 对象放进 .lrodata 孤儿段（当前
+ * kld.ld 不收集），显式压回 .rodata 输出段；表仍是静态只读数据。 */
+inline constexpr sparrow_syscall_table_t SPARROW_SYSCALL_TABLE
+    __attribute__((section(".rodata"))) = [] {
+    sparrow_syscall_table_t t{};
+    for (uint32_t i = 0; i < SPARROW_SYSCALL_CLASS_TABLE_SIZE; ++i) {
+        t.entry[i].direct_fun_entry = 0;
+        t.entry[i].name = nullptr;
+    }
+
+    /* Linux x86_64 兼容区 [0, 0x1000] */
+    SPARROW_SYS_ENTRY(LINUX_NR_READ,         shadow_h_read,         "read");
+    SPARROW_SYS_ENTRY(LINUX_NR_WRITE,        shadow_h_write,        "write");
+    SPARROW_SYS_ENTRY(LINUX_NR_CLOSE,        shadow_h_close,        "close");
+    SPARROW_SYS_ENTRY(LINUX_NR_FSTAT,        shadow_h_fstat,        "fstat");
+    SPARROW_SYS_ENTRY(LINUX_NR_LSEEK,        shadow_h_lseek,        "lseek");
+    SPARROW_SYS_ENTRY(LINUX_NR_MMAP,         shadow_h_mmap,         "mmap");
+    SPARROW_SYS_ENTRY(LINUX_NR_MPROTECT,     shadow_h_mprotect,     "mprotect");
+    SPARROW_SYS_ENTRY(LINUX_NR_MUNMAP,       shadow_h_munmap,       "munmap");
+    SPARROW_SYS_ENTRY(LINUX_NR_BRK,          shadow_h_brk,          "brk");
+    SPARROW_SYS_ENTRY(LINUX_NR_IOCTL,        shadow_h_ioctl,        "ioctl");
+    SPARROW_SYS_ENTRY(LINUX_NR_PREAD,        shadow_h_pread,        "pread");
+    SPARROW_SYS_ENTRY(LINUX_NR_PWRITE,       shadow_h_pwrite,       "pwrite");
+    SPARROW_SYS_ENTRY(LINUX_NR_MSYNC,        shadow_h_msync,        "msync");
+    SPARROW_SYS_ENTRY(LINUX_NR_FSYNC,        shadow_h_fsync,        "fsync");
+    SPARROW_SYS_ENTRY(LINUX_NR_TRUNCATE,     shadow_h_truncate,     "truncate");
+    SPARROW_SYS_ENTRY(LINUX_NR_FTRUNCATE,    shadow_h_ftruncate,    "ftruncate");
+    SPARROW_SYS_ENTRY(LINUX_NR_GETCWD,       shadow_h_getcwd,       "getcwd");
+    SPARROW_SYS_ENTRY(LINUX_NR_CHDIR,        shadow_h_chdir,        "chdir");
+    SPARROW_SYS_ENTRY(LINUX_NR_RENAME,       shadow_h_rename,       "rename");
+    SPARROW_SYS_ENTRY(LINUX_NR_MKDIR,        shadow_h_mkdir,        "mkdir");
+    SPARROW_SYS_ENTRY(LINUX_NR_MKNOD,        shadow_h_mknod,        "mknod");
+    SPARROW_SYS_ENTRY(LINUX_NR_RMDIR,        shadow_h_rmdir,        "rmdir");
+    SPARROW_SYS_ENTRY(LINUX_NR_LINK,         shadow_h_link,         "link");
+    SPARROW_SYS_ENTRY(LINUX_NR_UNLINK,       shadow_h_unlink,       "unlink");
+    SPARROW_SYS_ENTRY(LINUX_NR_SYMLINK,      shadow_h_symlink,      "symlink");
+    SPARROW_SYS_ENTRY(LINUX_NR_READLINK,     shadow_h_readlink,     "readlink");
+    SPARROW_SYS_ENTRY(LINUX_NR_STATFS,       shadow_h_statfs,       "statfs");
+    SPARROW_SYS_ENTRY(LINUX_NR_GETDENTS64,   shadow_h_getdents64,   "getdents64");
+    SPARROW_SYS_ENTRY(LINUX_NR_OPENAT,       shadow_h_openat,       "openat");
+    SPARROW_SYS_ENTRY(LINUX_NR_NEWFSTATAT,   shadow_h_newfstatat,   "newfstatat");
+    SPARROW_SYS_ENTRY(LINUX_NR_FALLOCATE,    shadow_h_fallocate,    "fallocate");
+    SPARROW_SYS_ENTRY(LINUX_NR_ARCH_PRCTL,   fast_h_arch_prctl,     "arch_prctl");
+    SPARROW_SYS_ENTRY(LINUX_NR_NANOSLEEP,    block_h_nanosleep,     "nanosleep");
+    SPARROW_SYS_ENTRY(LINUX_NR_EXIT,         block_h_exit,          "exit");
+    SPARROW_SYS_ENTRY(LINUX_NR_EXIT_GROUP,   block_h_exit_group,    "exit_group");
+
+    /* SparrowOS 私有区 (0x1000, 0x1FFF] */
+    SPARROW_SYS_ENTRY(SPARROW_NR_FUTEX_WAIT,   block_h_futex_wait,   "futex_wait");
+    SPARROW_SYS_ENTRY(SPARROW_NR_FUTEX_WAKE,   shadow_h_futex_wake,  "futex_wake");
+    SPARROW_SYS_ENTRY(SPARROW_NR_THREAD_SPAWN, shadow_h_thread_spawn, "thread_spawn");
+    return t;
+}();
+
+#undef SPARROW_SYS_ENTRY
+
+inline const syscall_entry_t* syscall_entry_of(uint64_t nr)
+{
+    if (nr >= SPARROW_SYSCALL_CLASS_TABLE_SIZE) return nullptr;
+    return &SPARROW_SYSCALL_TABLE[nr];
 }
 
-inline bool shadow_nr_handled(uint64_t nr) { return shadow_find(nr) != nullptr; }
+inline syscall_handler_t syscall_handler_of(uint64_t nr)
+{
+    const syscall_entry_t* e = syscall_entry_of(nr);
+    if (e == nullptr || e->direct_fun_entry == 0) return nullptr;
+    return reinterpret_cast<syscall_handler_t>(e->direct_fun_entry);
+}
+
+inline bool shadow_nr_handled(uint64_t nr)
+{
+    return syscall_class_of(nr) == SPARROW_SC_SHADOW && syscall_handler_of(nr) != nullptr;
+}
+
+constexpr bool sparrow_syscall_tables_consistent()
+{
+    for (uint32_t i = 0; i < SPARROW_SYSCALL_CLASS_TABLE_SIZE; ++i) {
+        const uint8_t cls = SPARROW_SYSCALL_CLASS_TABLE[i] & 0x3u;
+        const bool has_fn   = SPARROW_SYSCALL_TABLE[i].direct_fun_entry != 0;
+        const bool has_name = SPARROW_SYSCALL_TABLE[i].name != nullptr;
+        if (cls == SPARROW_SC_RSVD) {
+            if (has_fn || has_name) return false;
+        } else {
+            if (!has_fn || !has_name) return false;
+        }
+    }
+    return true;
+}
+static_assert(sparrow_syscall_tables_consistent(),
+              "syscall class table and entry table drifted");
 
 /* ════════════════════════════════════════════════════════════════════════
  * user_syscall_shadow_main — class 1 SHADOW 影子业务体（priv_stack 上，IF=1）
@@ -3094,9 +3172,10 @@ inline bool shadow_nr_handled(uint64_t nr) { return shadow_find(nr) != nullptr; 
     obs_note_syscall(t, nr);
 
     int64_t ret;
-    const shadow_entry* ent = shadow_find(nr);
-    if (ent != nullptr) {
-        ret = ent->fn(t, p, uf);
+    const syscall_handler_t fn =
+        (syscall_class_of(nr) == SPARROW_SC_SHADOW) ? syscall_handler_of(nr) : nullptr;
+    if (fn != nullptr) {
+        ret = fn(t, p, uf);
     } else {
         /* 不应到达：门只放表里的 nr 进来。到达即说明入口门漏了，属内核 bug 线索。 */
         pr_warn("[usys-shadow] unexpected nr=%llu tid=%llu -> ENOSYS\n",
@@ -3149,8 +3228,7 @@ extern "C" bool user_syscall_shadow_try(x64_standard_context_v2* frame)
 
     const uint64_t nr = frame->rax;
     if (syscall_class_of(nr) != SPARROW_SC_SHADOW) return false;
-    /* 门：只放 SHADOW_TABLE 里的 nr 进来（与 shadow_main 的分派同源，§8 R1）。
-     * 其余 class 1（brk / thread_spawn）仍走旧直通。 */
+    /* 门：只放系统调用表里已绑定 handler 的 class 1 nr 进来。 */
     if (!shadow_nr_handled(nr)) return false;
 
     /* 与 user_syscall_dispatch 同一条自证：没有 uctx/proc 就没有可托付的现场。
@@ -3338,98 +3416,20 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
     obs_note_syscall(t, nr);
 
     int64_t ret = 0;
-
-    switch (nr) {
-    case LINUX_NR_WRITE:
-        /* 0.2.0.x D-3：write 全 fd 走 VFS（0/1/2 也是普通 tmpfs 文件），
-         * 这里若拿不到影子态就只能拒——VFS 要拿 kmutex / i_rwsem，IF=0
-         * 下睡眠非法。与 read/close/lseek/fstat/openat 同口径。 */
-        pr_warn("[usys] write: no shadow context (t=%llu fd=%llu) -> ENOSYS\n",
-                (unsigned long long)(t != nullptr ? t->get_tid() : 0),
-                (unsigned long long)frame->rdi);
+    if (cls == SPARROW_SC_SHADOW) {
+        /* class 1 正常在影子入口已接管；能落到旧直通说明缺影子上下文，拒绝。 */
+        pr_warn("[usys] SHADOW nr=%llu reached old direct dispatcher -> ENOSYS\n",
+                (unsigned long long)nr);
         ret = -ENOSYS;
-        break;
-
-    case LINUX_NR_MMAP:
-        ret = do_mmap(p, frame);
-        break;
-
-    case LINUX_NR_MPROTECT:
-        /* 已迁入 SHADOW_TABLE：正常路径在 priv_stack（IF=1）由 shadow_main 调
-         * do_mprotect；到不了这里即缺少影子上下文，不能在 IF=0 做跨核失效。 */
-        pr_warn("[usys] mprotect: no shadow context (t=%llu) -> ENOSYS\n",
-                (unsigned long long)(t != nullptr ? t->get_tid() : 0));
-        ret = -ENOSYS;
-        break;
-
-    case LINUX_NR_MUNMAP:
-        pr_warn("[usys] munmap: no shadow context (t=%llu) -> ENOSYS\n",
-                (unsigned long long)(t != nullptr ? t->get_tid() : 0));
-        ret = -ENOSYS;
-        break;
-
-    case LINUX_NR_MKNOD:
-        /* VFS 路径会拿睡眠锁，必须由 shadow 入口在 IF=1 执行。 */
-        pr_warn("[usys] mknod: no shadow context (t=%llu) -> ENOSYS\n",
-                (unsigned long long)(t != nullptr ? t->get_tid() : 0));
-        ret = -ENOSYS;
-        break;
-
-    case LINUX_NR_IOCTL:
-        pr_warn("[usys] ioctl: no shadow context (t=%llu) -> ENOSYS\n",
-                (unsigned long long)(t != nullptr ? t->get_tid() : 0));
-        ret = -ENOSYS;
-        break;
-
-    case LINUX_NR_MSYNC:
-        /* 回写等块 I/O + PTE D 扫描/TLB shootdown，必须 IF=1 线程态。 */
-        pr_warn("[usys] msync: no shadow context (t=%llu) -> ENOSYS\n",
-                (unsigned long long)(t != nullptr ? t->get_tid() : 0));
-        ret = -ENOSYS;
-        break;
-
-    case LINUX_NR_BRK:
-        ret = do_brk(p, frame);
-        break;
-
-    case LINUX_NR_NANOSLEEP:
-        ret = do_nanosleep(t, frame);   // 成功 = 已切走，回不到这里
-        break;
-
-    case LINUX_NR_ARCH_PRCTL:
-        ret = do_arch_prctl(t, frame);
-        break;
-
-    case SPARROW_NR_THREAD_SPAWN:
-        ret = do_thread_spawn(t, p, frame);
-        break;
-
-    case LINUX_NR_EXIT:
-        do_exit(t, p, frame, frame->rdi);   // [[noreturn]]
-        break;
-
-    case LINUX_NR_EXIT_GROUP:
-        /* T1：单线程等价 exit；多线程只退调用线程并 NOTICE（§7.4）。 */
-        do_exit_group(t, p, frame, frame->rdi);   // [[noreturn]]
-        break;
-
-    case SPARROW_NR_FUTEX_WAIT:
-        ret = do_futex_wait(t, frame, frame->rdi, frame->rsi, frame->rdx);
-        break;
-
-    case SPARROW_NR_FUTEX_WAKE:
-        /* 正常由 shadow 入口接管；这里只作缺 uctx 时的安全回退
-         * （do_futex_wake 会按 IF 决定是否 cancel timer）。 */
-        ret = do_futex_wake(t, p, frame->rdi, frame->rsi);
-        break;
-
-    default:
-        /* 表里已绑定 class 但无直通分支的 nr（例如缺少 shadow 上下文的
-         * VFS 调用）→ -ENOSYS。 */
-        pr_warn("[usys] ENOSYS nr=%llu class=%llu (no direct branch)\n",
-                (unsigned long long)nr, (unsigned long long)cls);
-        ret = -ENOSYS;
-        break;
+    } else {
+        const syscall_handler_t fn = syscall_handler_of(nr);
+        if (fn == nullptr) {
+            pr_warn("[usys] ENOSYS nr=%llu class=%llu (no handler entry)\n",
+                    (unsigned long long)nr, (unsigned long long)cls);
+            ret = -ENOSYS;
+        } else {
+            ret = fn(t, p, frame);
+        }
     }
 
     obs_note_syscall_cycles(t, obs_rdtsc() - obs_tsc0);
@@ -3449,46 +3449,6 @@ extern "C" void user_abi_cpp_enter(x64_standard_context_v2 *frame)
     if (user_syscall_shadow_try(frame)) return;
     (void)user_syscall_dispatch(frame);
 }
-namespace {
-
-/* v2 统一入口的 FAST（class 0）分派：当前特权上下文、IF=0、有界直通。
- * 表里标为 class 0 却无处理器的 nr 属表/分派漂移，fail-closed 到 -ENOSYS。 */
-int64_t user_fast_call(task* t, x64_standard_context_v2* frame, uint64_t nr)
-{
-    switch (nr) {
-    case LINUX_NR_ARCH_PRCTL:
-        return do_arch_prctl(t, frame);
-    default:
-        pr_warn("[usys-v2] FAST nr=%llu has no handler -> ENOSYS\n",
-                (unsigned long long)nr);
-        return -ENOSYS;
-    }
-}
-
-/* v2 统一入口的 BLOCK（class 2）分派：回调要么直接操作调度器切走（不返回），
- * 要么在入队/校验失败时返回负 errno（由调用方写回用户帧后返回用户）。 */
-int64_t user_block_call(task* t, process* p, x64_standard_context_v2* frame,
-                        uint64_t nr)
-{
-    switch (nr) {
-    case LINUX_NR_NANOSLEEP:
-        return do_nanosleep(t, frame);
-    case LINUX_NR_EXIT:
-        do_exit(t, p, frame, frame->rdi);       // [[noreturn]]
-    case LINUX_NR_EXIT_GROUP:
-        do_exit_group(t, p, frame, frame->rdi); // [[noreturn]]
-    case SPARROW_NR_FUTEX_WAIT:
-        return do_futex_wait(t, frame, frame->rdi, frame->rsi, frame->rdx);
-    default:
-        pr_warn("[usys-v2] BLOCK nr=%llu has no handler -> ENOSYS\n",
-                (unsigned long long)nr);
-        return -ENOSYS;
-    }
-    return -ENOSYS;
-}
-
-} // namespace
-
 extern "C" void user_abi_cpp_enter_v2(x64_standard_context_v2 *frame)
 {
     // int 227 直接系统调用唯一入口（v2）。frame 是真实的用户态上下文：
@@ -3528,9 +3488,16 @@ extern "C" void user_abi_cpp_enter_v2(x64_standard_context_v2 *frame)
     switch (sc_t) {
     case SPARROW_SC_FAST: {
         // class 0：直接在当前特权上下文调用并返回；不保存 uctx、不切影子。
+        const syscall_handler_t fn = syscall_handler_of(nr);
+        if (fn == nullptr) {
+            pr_warn("[usys-v2] FAST nr=%llu missing entry -> ENOSYS\n",
+                    (unsigned long long)nr);
+            frame->rax = (uint64_t)(int64_t)-ENOSYS;
+            return;
+        }
         const uint64_t obs_tsc0 = obs_rdtsc();
         obs_note_syscall(t, nr);
-        const int64_t ret = user_fast_call(t, frame, nr);
+        const int64_t ret = fn(t, p, frame);
         obs_note_syscall_cycles(t, obs_rdtsc() - obs_tsc0);
         frame->rax = (uint64_t)ret;
         return;
@@ -3592,9 +3559,17 @@ extern "C" void user_abi_cpp_enter_v2(x64_standard_context_v2 *frame)
         t->uctx->xtd_ctx = *frame;
         t->choose = task::ctx_choose::u_ctx;
 
+        const syscall_handler_t fn = syscall_handler_of(nr);
+        if (fn == nullptr) {
+            pr_warn("[usys-v2] BLOCK nr=%llu missing entry -> ENOSYS\n",
+                    (unsigned long long)nr);
+            t->uctx->xtd_ctx.rax = (uint64_t)(int64_t)-ENOSYS;
+            frame->rax = (uint64_t)(int64_t)-ENOSYS;
+            return;
+        }
         const uint64_t obs_tsc0 = obs_rdtsc();
         obs_note_syscall(t, nr);
-        const int64_t ret = user_block_call(t, p, frame, nr);
+        const int64_t ret = fn(t, p, frame);
 
         if (ret >= 0) {
             panic_v2(frame,
