@@ -12,6 +12,8 @@
 > - `src/include/Scheduler/wait_queue.h`（`task_wait_queue`，本稿复用的侵入式器官）
 > - `src/include/Scheduler/kthread_abi.h`（7/8/9 号谓词版）
 > - `src/include/ktime.h`（每核 deadline 红黑树，超时复用）
+>
+> **实现更新（2026-12-21）**：当前实现按 wrapper 契约，`futex_wait` 快路径 wrapper 把负 errno 写 `frame->rax` 返回；慢路径在 `task_lock` 内先 `frame->rax = 0` 再 `kthread_common_save(frame)` 保存整帧，不再保存后补写；超时 ISR 在 ready 前写 `uctx->xtd_ctx.rax = -ETIMEDOUT`；正常 wake 沿用 `0`；`bq_flush_pending` 的 `priv_ctx.rax=1` 只服务 `choose==priv` 内核续体，不写 class 2 uctx。正文旧章节保留为历史记录。
 
 ---
 

@@ -46,7 +46,7 @@
 
 ## 1. 背景：为什么改这个
 
-当前 `src/user/syscall.cpp` 的薄包装族（`shadow_h_*` / `fast_h_*` / `block_h_*`）：
+改造前 `src/user/syscall.cpp` 的薄包装族（`shadow_h_*` / `fast_h_*` / `block_h_*`）：
 
 ```cpp
 int64_t shadow_h_write(task*, process* p, x64_standard_context_v2* uf)
@@ -58,7 +58,7 @@ int64_t shadow_h_write(task*, process* p, x64_standard_context_v2* uf)
 绑死。这与 Linux 的边界相反：Linux 里 `pt_regs` 只出现在架构 wrapper
 （`__x64_sys_*`）中，真正实现 `__do_sys_*` 接收的是声明好的普通 C 参数。
 
-同时，当前调用表的分派路径为：
+同时，改造前调用表的分派路径为：
 
 ```cpp
 using syscall_handler_t = int64_t (*)(task*, process*, x64_standard_context_v2*);
@@ -435,15 +435,16 @@ wrapper 以及 `sleep` / `futex` 这类需要保存用户现场以阻塞切走�
 
 ---
 
-## 6. 建议实现拆分（后续 commit，不在本稿本跳落地）
+## 6. 实现拆分（已落地，2026-12-21）
 
-1. **接口层先行**：新增 `x64_current_uctx_frame()` / 当前 task helper；
-   把 `usys_ops.h` 的 frame 参数改为类型化参数；wrapper 层实现解参并写 `uf`；
-   业务文件去掉 `pt_regs` 依赖。此跳验证 `usys_*` 不再接触 `x64_standard_context_v2`。
-2. **表与 dispatcher 收敛**：`syscall_entry_fn_t` 统一表项；dispatcher 的
+1. **接口层先行**（`ab386f26`）：把 `usys_ops.h` / 三份 `usys_*.cpp` 的 frame
+   参数改为类型化参数；wrapper 层先完成解参传参；业务文件去掉 `pt_regs` 依赖。
+   此跳验证 `usys_*` 不再接触 `x64_standard_context_v2`。
+2. **表与 dispatcher 收敛**（`0fcd133e`）：新增 `x64_current_uctx_frame()` / 当前
+   task/process 解析 helper；`syscall_entry_fn_t` 统一表项；dispatcher 的
    `SPARROW_SC_FAST` 与 `SPARROW_SC_BLOCK` 同形传 `frame`，`SPARROW_SC_SHADOW`
    的 shadow main 传 `nullptr`；移除旧 `(t,p,frame) -> ret` handler 调用形式。
-3. **class-2 慢路径返回契约收口**：不抽统一 block-switch helper，由 `sleep` /
+3. **class-2 慢路径返回契约收口**（`7535f1c9`）：不抽统一 block-switch helper，由 `sleep` /
    `futex` 阻塞路径各自直接调用 `kthread_common_save(uf)`；统一慢路径“先写
    `frame->rax` 默认返回再保存，或同临界区写 `uctx->xtd_ctx.rax`”的顺序；
    确保 `futex_timer_expire` 等唤醒覆盖发生在 ready 前；清理 `bq_flush_pending`
@@ -453,6 +454,14 @@ wrapper 以及 `sleep` / `futex` 这类需要保存用户现场以阻塞切走�
    `fpu-vector-check` 0 命中；run-ci TCG 跑 `ummap_file` / `uvfs_ns` /
    `ubdev_vfs_smoke` / `ubdev_node_smoke` / `ufutex_smoke` / `utls_runtime_selftest` /
    `uthreads_smoke`；同步更新 `syscall_nr_class_table_draft.md` 等关联稿。
+   已通过验收：`materials` 编译、`fpu-vector-check` 0 命中、宿主
+   `abi_layout` / `vfs` / `tmpfs` / `bdev` / `bdev_vfs`、run-ci TCG 顺序 7 个用户测试
+   （`ummap_file` / `uvfs_ns` / `ubdev_vfs_smoke` / `ubdev_node_smoke` / `ufutex_smoke` /
+   `utls_runtime_selftest` / `uthreads_smoke`）`RESULT=PASS`。
+
+> `16bf1ef7`：class-1 直接 iret 到 `user_syscall_shadow_main` 的入口 rsp 改为 `top - 72`，
+> 既满足 SysV `%16==8` 又低于 `kthread_common_save` 的 `top - 64` 栈界，修掉入口头几条
+> 指令被中断命中误报 OOR。
 
 ---
 

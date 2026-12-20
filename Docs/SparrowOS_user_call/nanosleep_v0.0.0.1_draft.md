@@ -2,6 +2,8 @@
 
 > **历史提示（2026-12-18，跳 4）**：kshell `uexec` 命令已退役，由 `run <path> [args...] [--mt_cpu_mask 0x<hex>]` + `wait <tid> <max_us>` 取代；本文中的 `uexec` 命令/日志/内部函数名属于当时的历史记录（含已删除的源码路径与 `uexec_assert.py`），现行设计见 `Docs/SparrowOS_user_call/kshell_archipelago_multiproc_draft.md`。
 
+> **实现更新（2026-12-21）**：当前实现按 `syscall_entry_wrapper_contract_draft.md` 的 wrapper 契约，dispatcher 的 class 2 不预存 uctx、直接传 rsp0 帧；`usys_process::nanosleep_prepare` 只校验/换算，`x64_sys_nanosleep` 在 `user_task_sleep_hres(t, frame, us)` 前把默认返回 `0` 写入 `frame->rax`，`kthread_common_save` 再原子保存整帧到 `uctx->xtd_ctx`。正文旧执行路径属于历史记录。
+
 > 状态：draft（未经编译 + 测试 + 冷却，不得当契约）
 > 范围：只加一个 class 2 调用，验证「切走 → 时钟唤醒 → 从 uctx 回用户态」的恢复路径；
 > 不引入影子栈、不引入用户内存读取、不做信号打断。

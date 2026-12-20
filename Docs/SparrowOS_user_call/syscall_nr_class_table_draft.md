@@ -6,6 +6,7 @@
 >
 > 关联：
 > - `Docs/SparrowOS_user_call/direct_syscall_abi_draft.md`（§1 `rax` 编码、§4 分类语义）
+> - `Docs/SparrowOS_user_call/syscall_entry_wrapper_contract_draft.md`（入口 wrapper 与 class 2 返回契约）
 > - `Docs/SparrowOS_user_call/uabi_versioning_draft.md`（版本纪律）
 > - `Docs/CONSTITUTION.md` §9（调用号分区与 `LINUX_NR_` / `SPARROW_NR_` 命名）
 
@@ -174,7 +175,7 @@ inline constexpr uint64_t syscall_class_of(uint64_t nr)
 
 ### 4.1 dispatcher 入口
 
-`src/user/syscall.cpp` 的 `user_syscall_dispatch`：
+`src/user/syscall.cpp` 的入口 `user_abi_cpp_enter_v2`：
 
 - 删除 `sparrow_syscall_class(entry_rax)` / `sparrow_syscall_nr(entry_rax)` 的旧拆包；
   `nr = frame->rax` 即完整 nr。
@@ -184,26 +185,33 @@ inline constexpr uint64_t syscall_class_of(uint64_t nr)
   - `cls == SPARROW_SC_RSVD` → `-ENOSYS`。
 - 删除所有 `case` 里的 `if (cls != SPARROW_SC_...) -> -EINVAL` 重复校验：
   nr → class 已由表绑死，调用方无法再传错 class。
-- dispatcher 仍按 `cls` 分流执行路径（FAST 当前直通、SHADOW 影子入口、BLOCK 直通），
-  但来源从「寄存器高位」变成「表项低位」。
+- 入口经 `syscall_entry_fn_of(nr)` 取表项 `direct_fun_entry`，按 `cls` 分流执行路径：
+  - class 0（FAST）/ class 2（BLOCK）：直接传 `rsp0` 上的 `frame` 调 `fn(frame)`；
+    wrapper 签名统一为 `syscall_entry_fn_t = void (*)(x64_standard_context_v2*)`
+    （`x64_sys_*` wrapper）；
+  - class 1（SHADOW）：先把 `*frame` 保存为 `uctx->xtd_ctx`，再在影子入口以
+    `fn(nullptr)` 调 wrapper。
+- 分流来源从「寄存器高位」变成「表项低位」。
 - 日志中不再打印调用方传入的 `class`；保留 `nr`，必要时打印 `表查到的 class` 以便诊断。
 
 ### 4.2 SHADOW 入口门
 
-`user_syscall_shadow_try`：
+`shadow_nr_handled(nr)`：
 
 - 旧逻辑：先 `sparrow_syscall_class(entry_rax) != SHADOW` 返回 false，再查
   `SHADOW_TABLE`。
-- 新逻辑：`nr = frame->rax` → 查 class 表得到 `cls`；只有 `cls == SHADOW` 且
-  `shadow_nr_handled(nr)` 才接管。
-- `user_syscall_shadow_main` 中 `nr` 直接取 `uf->rax`（不再掩码）。
+- 新逻辑：`nr` 为纯调用号；`syscall_class_of(nr) == SHADOW` 且表项
+  `syscall_entry_fn_of(nr) != nullptr`（原 `SHADOW_TABLE` 已并入统一入口表）才接管。
+- `user_syscall_shadow_main` 中 `nr` 直接取 `uctx->xtd_ctx.rax`（不再掩码），影子业务体以
+  `fn(nullptr)` 调 `x64_sys_*` wrapper。
 
 ### 4.3 其他内核引用
 
 已确认直接受影响的点（实现时全部同步）：
 
-- `src/user/syscall.cpp`：`SHADOW_TABLE` / `user_syscall_shadow_try` / `shadow_main` /
-  `user_syscall_dispatch` 全部移除高位 class 解析。
+- `src/user/syscall.cpp`：入口 `user_abi_cpp_enter_v2`、`user_syscall_shadow_main`、
+  `syscall_entry_fn_of`、`shadow_nr_handled` 全部按纯 nr 查表（原 `SHADOW_TABLE` /
+  `user_syscall_shadow_try` / `user_syscall_dispatch` 已收口），移除高位 class 解析。
 - `src/include/user/user_obs.h`：只使用 `LINUX_NR_*` / `SPARROW_NR_*` 常量，不受位宽影响，
   但需检查是否还有假定 `rax` 带 class 的地方。
 - 若 `user_abi_cpp_enter` 或 asm 入口有注释/常量提及 `rax[63:62]`，同步更新。
@@ -329,7 +337,7 @@ D1 文档同步 + 归档收口（判定 draft→spec 仍须冷却）
 |---|---|---|---|
 | **W0** | 文档 | 本草案定稿：纯 64 位 nr、8K 表、`inline constexpr` 共享、删 `SPARROW_RAX_*`、保留位全 0、未使用/越界 `-ENOSYS`、版本维持 0.2.2.5 | 设计方拍板项写入 §6；本 WBS 提交 |
 | **W1** | ABI 契约（阻塞） | `src/include/abi/usercall_abi.h`：删除 `CLASS_SHIFT/NR_MASK/sparrow_syscall_class/enc/nr` 与 `SPARROW_RAX_*`，仅保留 `SPARROW_SC_*` 与纯 nr 常量；内核私有表移至 `src/user/syscall.cpp` 匿名命名空间（唯一数据结构，`sparrow_syscall_class_table_t` / `SPARROW_SYSCALL_CLASS_TABLE`，`static_assert` 表项高 6 位为 0）。`tests/host/abi_layout_test.cpp` 改为复核公共常量取值，不引用私有表 | 宿主 `make -C tests/host run_abi_layout` 全绿；`kernel.elf` 中表为 `.rodata` LOCAL OBJECT 8192 B |
-| **K1** | 内核（与 U1 并行） | `src/user/syscall.cpp`：定义私有表与文件内 helper；`user_syscall_dispatch` 以 `frame->rax` 为完整 nr，入口查表（越界/`cls==RSVD` → `-ENOSYS`），删除所有逐 case `cls != ... -> -EINVAL`；`user_syscall_shadow_try` 改为按表 class 判定 SHADOW + 查 `SHADOW_TABLE`；`shadow_main` 直接取 `uf->rax`；同步日志/注释去掉 `rax[63:62]` 描述 | `cmake --build build/kernel --target materials` 通过；无残留 `sparrow_syscall_class/nr/enc` 旧拆包 |
+| **K1** | 内核（与 U1 并行） | `src/user/syscall.cpp`：定义私有表与文件内 helper；入口 `user_abi_cpp_enter_v2` 以 `frame->rax` 为完整 nr，经 `syscall_entry_fn_of` 取 `syscall_entry_fn_t` wrapper，按表 class 分流（越界/`cls==RSVD` → `-ENOSYS`），删除所有逐 case `cls != ... -> -EINVAL`；`shadow_nr_handled` 查 class 表 + 表项；`user_syscall_shadow_main` 以 `fn(nullptr)` 调 wrapper；同步日志/注释去掉 `rax[63:62]` 描述 | `cmake --build build/kernel --target materials` 通过；无残留 `sparrow_syscall_class/nr/enc` 旧拆包 |
 | **U1** | 用户态（与 K1 并行） | `userland/0.1/include/user_runtime.h` 的 `UABI_SYS_*` 直接等于 `LINUX_NR_*` / `SPARROW_NR_*`；`runtime/arch_prctl.cpp`、`futex.cpp`、`thread_spawn.cpp`、`syscall_abi.cpp` 与 `include/user_futex.h` 等改用纯 nr 常量并删除 `SPARROW_RAX_*`/旧 class 注释 | `userland/0.1/build.sh` 全量用户程序编译 + `check_elf.sh` 通过；`grep SPARROW_RAX_` 零命中 |
 | **I1** | 合流 | K1 + U1 + W1 同一原子 commit；记录「调用语义不变、入口编码不向后兼容」 | commit 可编译；内核/用户态编码一致 |
 | **T1** | 验证（宿主/静态） | `make -C tests/host run_abi_layout`；相关宿主回归（`run_vfs_host`、`run_tmpfs_host`、`run_bdev_vfs_host`、`run_bdev_host` 等受影响面）；`dev_tools/fpu-vector-check/check.sh` | 全绿；内核产物 `.rodata` 含表且无向量指令违规 |

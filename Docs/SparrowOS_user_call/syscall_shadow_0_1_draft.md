@@ -2,6 +2,8 @@
 
 > **历史提示（2026-12-18，跳 4）**：kshell `uexec` 命令已退役，由 `run <path> [args...] [--mt_cpu_mask 0x<hex>]` + `wait <tid> <max_us>` 取代；本文中的 `uexec` 命令/日志/内部函数名属于当时的历史记录（含已删除的源码路径与 `uexec_assert.py`），现行设计见 `Docs/SparrowOS_user_call/kshell_archipelago_multiproc_draft.md`。
 
+> **实现更新（2026-12-21）**：当前实现按 `syscall_entry_wrapper_contract_draft.md` 的 wrapper 契约，class 1 入口直接 iret 到 `user_syscall_shadow_main`，入口 rsp = `priv_stack` 顶 - 72；影子业务体以 `fn(nullptr)` 调 `x64_sys_*` wrapper，wrapper 经 GS 取 `&task->uctx->xtd_ctx`；旧 `user_syscall_dispatch` 等名称属历史记录。
+
 > 草案 — 2026-12-10。**不是契约。** 未过完整回归 / 未冷却，设计方一句话即可覆盖。
 > 决策上下文进 git log。
 >
