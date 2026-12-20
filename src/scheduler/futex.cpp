@@ -89,6 +89,10 @@ bool futex_block_prepare(task* t, x64_standard_context_v2* frame,
 
     {
         spinlock_interrupt_about_guard gt(t->task_lock);
+        /* class-2 慢路径默认返回值：在任务变为可被 wake/timeout 认领之前，先写进
+         * rsp0 帧，再让 kthread_common_save 把整帧（含 rax=0）原子地保存进
+         * t->uctx->xtd_ctx。保存后 rsp0 帧即被放弃，不再回写。 */
+        frame->rax = 0;
         kthread_common_save(frame, true, t);
 
         if (t->has_pending(SIGNAL_KILL)) {
@@ -127,9 +131,6 @@ bool futex_block_prepare(task* t, x64_standard_context_v2* frame,
                     panic_v2(frame, "futex_wait: duplicate timer node tid=%llu",
                              static_cast<unsigned long long>(t->get_tid()));
             }
-
-            /* 返回码：class 2 走 uctx 返回，必须在切走前写好。 */
-            if (t->uctx != nullptr) t->uctx->xtd_ctx.rax = 0;
         }
     }
     return killed;

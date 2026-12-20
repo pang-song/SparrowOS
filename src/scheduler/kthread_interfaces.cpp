@@ -421,7 +421,13 @@ static uint64_t sched_timer_wake_task(void* ctx)
 
 /* 把「当前 running 任务」按微秒 deadline 睡下去。调用方必须已经确认：任务
  * 处于 running，且 frame 里的现场就是醒来后要恢复的现场。分流在
- * kthread_common_save 内按 CS.RPL 完成：内核帧 → priv_ctx，用户帧 → uctx。 */
+ * kthread_common_save 内按 CS.RPL 完成：内核帧 → priv_ctx，用户帧 → uctx。
+ *
+ * class-2（CS.RPL==3）返回契约：rsp0 帧 frame 是唯一现场，权威返回帧在保存后
+ * 变为 t->uctx->xtd_ctx。默认返回值由调用方在调用本函数之前写进 frame->rax；
+ * 本函数在 task_lock 内先 kthread_common_save(frame) 保存整帧（含默认 rax），
+ * 之后才置 blocked / 入 timer 队列，任务在被唤醒者认领前 uctx 已完整。
+ * 保存之后原 rsp0 帧被放弃，绝不再回写（不得依赖旧栈帧）。 */
 [[noreturn]] static void sleep_hres_commit(task* sleeper_task,
                                            x64_standard_context_v2* frame,
                                            uint64_t us)
@@ -481,8 +487,12 @@ static uint64_t sched_timer_wake_task(void* ctx)
 
 /* v0.0.0.1 class-2 用户睡眠：与 kthread_sleep_hres 同一条 deadline 队列，
  * 区别只在「保存到哪」—— 用户帧进 uctx，醒来由 sched() 按 choose==u_ctx
- * 直接 iret 回 ring3，不经过本函数的返回路径。 */
-void user_task_sleep_hres(task* t, x64_standard_context_v2* frame, uint64_t us)
+ * 直接 iret 回 ring3，不经过本函数的返回路径。
+ *
+ * 返回契约：权威帧是传入的 rsp0 frame，由 kthread_common_save 保存为
+ * t->uctx->xtd_ctx；默认返回值必须由调用方在调用前写进 frame->rax，保存后
+ * 不再回写旧栈帧。本函数经 sleep_hres_commit 的 noreturn 路径，永不返回。 */
+[[noreturn]] void user_task_sleep_hres(task* t, x64_standard_context_v2* frame, uint64_t us)
 {
     sleep_hres_commit(t, frame, us);
 }

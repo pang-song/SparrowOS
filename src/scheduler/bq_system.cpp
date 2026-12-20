@@ -69,6 +69,9 @@ void bq_flush_pending(blocked_tasks_clamps_t *clamp){
     if (!clamp || clamp->batch_count == 0) return;
 
     // 唤醒返回码：1 = 已阻塞后被唤醒。bit1（= 超时唤醒）已随 5s 兜底删除。
+    // 只服务内核等待原语续体（choose==priv 的 block_if_equal 等）：class-2 用户
+    // 任务 choose==u_ctx，返回值在 uctx->xtd_ctx.rax，由阻塞侧默认值/唤醒侧在
+    // ready 之前处理，本函数绝不覆盖它。
     constexpr uint8_t rax_enc = 0b01;
 
     for (uint32_t i = 0; i < clamp->batch_count; ++i) {
@@ -86,12 +89,14 @@ void bq_flush_pending(blocked_tasks_clamps_t *clamp){
             // [FIX-F4 / MS-1] 该任务仍登记在某个核的 running 登记上（=还没真正切离本栈）：
             // 绝此刻 set_ready/异核入队；改为 wake_pending，交由其拥有核在 sched() 交接点补投。
             t->wake_pending = true;
-            t->wake_pending_rax = rax_enc;
+            if (t->choose == task::ctx_choose::priv)
+                t->wake_pending_rax = rax_enc;
             t->wait_kind = (uint8_t)sync_wait_kind_t::wait_none;
             clamp->arr[i] = nullptr;   // 本项不参与第二轮入队
             continue;
         }
-        t->priv_ctx.rax = rax_enc;
+        if (t->choose == task::ctx_choose::priv)
+            t->priv_ctx.rax = rax_enc;
         t->set_ready();
         t->on_blockers_queue_bit = false;
         t->wait_kind = (uint8_t)sync_wait_kind_t::wait_none;

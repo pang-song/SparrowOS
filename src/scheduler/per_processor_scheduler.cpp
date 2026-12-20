@@ -123,7 +123,11 @@ extern "C" void sched_commit_publish(sched_commit_area* a)
             if (prev->wake_pending) {
                 prev->wake_pending = false;
                 if (prev->get_state() == task_state_t::blocked) {
-                    prev->priv_ctx.rax = prev->wake_pending_rax;
+                    // wake_pending_rax 只携带内核等待续体（priv）的返回码；
+                    // class-2 用户任务的 uctx->xtd_ctx.rax 已由唤醒方在 ready 前
+                    // 处理（写默认值/覆盖），交接点只负责 set_ready + 入队。
+                    if (prev->choose == task::ctx_choose::priv)
+                        prev->priv_ctx.rax = prev->wake_pending_rax;
                     if (!prev->set_ready())
                         panic_state_failed("wake_pending");
                     enqueue = true;

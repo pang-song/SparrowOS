@@ -31,7 +31,13 @@ struct futex_bucket {
     task_wait_queue q;
 };
 
-/* futex_wait（class 2）：成功 = 已阻塞切走、永不返回；返回值为错误码。 */
+/* futex_wait（class 2）返回契约：
+ *   · 快路径（校验失败，如参数非法 / -EFAULT / 期望值不等 -EAGAIN）：返回负 errno；
+ *     wrapper 把它写回 frame->rax 后直接返回，同 class 0。
+ *   · 慢路径（期望值匹配、成功阻塞）：永不返回。默认返回 0 在 task_lock 内先写进
+ *     rsp0 帧 frame->rax，再随 kthread_common_save(frame, true, t) 原子保存到
+ *     t->uctx->xtd_ctx；正常 wake 不写 uctx，沿用已暂存的 0；超时由时钟 ISR
+ *     在 ready 之前覆盖 uctx->xtd_ctx.rax = -ETIMEDOUT；kill/terminate 走终止路径。 */
 int64_t do_futex_wait(task* t, x64_standard_context_v2* frame,
                       uint64_t uaddr, uint64_t expected, uint64_t wake_off_us);
 

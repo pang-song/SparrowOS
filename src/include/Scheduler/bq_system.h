@@ -47,7 +47,10 @@ uint32_t bq_pop_head_n(task_wait_queue* q,
  * 批量唤醒：对 clamp 里的每个 task 做「blocked → ready」并跨核入就绪队列。
  * 必须在队列锁**外**调用；函数内部先整批做状态迁移，再整批跨核入队。
  *
- * 唤醒后 priv_ctx.rax = 1（= 已阻塞后唤醒）。task.h 里曾经还有 bit1「超时唤醒」，
- * 随 5s 超时兜底一起删除；现在本原语没有超时出口，只有「被唤醒」这一条路。
+ * 唤醒后仅对选择 priv 上下文的内核等待续体（choose==priv）写 priv_ctx.rax = 1
+ * （= 已阻塞后唤醒）；class-2 用户任务（choose==u_ctx）的返回值在
+ * uctx->xtd_ctx.rax，由阻塞侧默认值/唤醒侧在 ready 之前决定，本原语不写 uctx。
+ * task.h 里曾经还有 bit1「超时唤醒」，随 5s 超时兜底一起删除；现在本原语没有
+ * 超时出口，只有「被唤醒」这一条路。
  */
 void bq_flush_pending(blocked_tasks_clamps_t* clamp);

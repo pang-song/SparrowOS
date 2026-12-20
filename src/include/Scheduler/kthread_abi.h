@@ -98,9 +98,11 @@ extern "C" {
     // v0.0.0.1 用户 task 的 class-2 nanosleep：把**用户帧**存进 uctx（不碰
     // priv_ctx）、置 blocked、挂同一个 deadline 队列；到点由
     // sched_timer_wake_task 唤醒，调度器按 choose==u_ctx 从 uctx iret 回用户态。
+    // 返回契约：传入的 frame 是 rsp0 权威帧，整帧保存为 t->uctx->xtd_ctx；
+    // 默认返回值由调用方在调用前写进 frame->rax，保存后不再回写旧栈帧。
     // 永不返回（返回 = 调度器在 blocked 路径上折返，就地 panic）。
-    // 调用前提：t 正在 running、frame->CS.RPL==3、*frame 已含最终返回值。
-    void user_task_sleep_hres(task* t, x64_standard_context_v2* frame, uint64_t us);
+    // 调用前提：t 正在 running、frame->CS.RPL==3、frame->rax 已含默认返回值。
+    [[noreturn]] void user_task_sleep_hres(task* t, x64_standard_context_v2* frame, uint64_t us);
     /* 唤醒目标线程。
      * 返回：
      *   0        成功（含目标已 ready/running 的幂等唤醒；或已登记 wake_pending
