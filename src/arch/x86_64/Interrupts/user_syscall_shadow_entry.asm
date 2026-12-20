@@ -6,7 +6,7 @@
 ;       配置好 priv_ctx 后 atomic_load() 切到 task 的 priv_stack；这里只做
 ;       最后一次 ABI 转接，跳到影子业务函数。
 ;
-; 入口约定（由 user_syscall_shadow_try 保证，本 stub 不校验）：
+; 入口约定（由 user_abi_cpp_enter_v2 的 class 1 分支保证，本 stub 不校验）：
 ;   · rsp = task->priv_stack 顶，**16 字节对齐**（栈顶向下留 64 字节）
 ;   · IF = 1（priv_ctx.rflags = INIT_DEFAULT_RFLAGS，影子内可被抢占）
 ;   · rdi = task*（影子业务第 1 参）

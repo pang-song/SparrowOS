@@ -1,7 +1,7 @@
 /* ════════════════════════════════════════════════════════════════════════
  * user/syscall.cpp — v0.0.0 直接系统调用 dispatcher + mmap / munmap / exit
  *
- * 入口：int 227（IDT DPL=3）→ vec_demux → user_abi_cpp_enter()：本文件。
+ * 入口：int 227（IDT DPL=3）→ vec_demux → user_abi_cpp_enter_v2()：本文件。
  * ABI：见 src/include/user/syscall.h 与
  *      Docs/SparrowOS_user_call/{direct_syscall_abi,mmap_munmap_exit_v0.0.0}_draft.md
  *
@@ -1353,7 +1353,7 @@ int64_t do_nanosleep(task* t, x64_standard_context_v2* frame)
  * 为什么这些调用必须是 class 1 SHADOW（不能像 mmap 那样走 IF=0 直通）：
  * VFS 路径会拿 `kmutex`（fd_lock）、`krwlock`、`i_rwsem`，IF=0 下睡眠非法。
  * 它们只在 `user_syscall_shadow_main`（priv_stack、IF=1）里执行；
- * `user_syscall_dispatch` **不为**这些 nr 加直通分支，落在那里按 -ENOSYS。
+ * 统一入口按 class 表分流，class 1 一律切影子，没有 IF=0 直通分支。
  * ════════════════════════════════════════════════════════════════════════ */
 
 /* 用户可见路径上限（含结尾 NUL）：openat 的 path 超过 1024 B 无 NUL →
@@ -3209,71 +3209,6 @@ static_assert(sparrow_syscall_tables_consistent(),
 }
 
 /* ════════════════════════════════════════════════════════════════════════
- * user_syscall_shadow_try — class 1 SHADOW 入口门（M3.0 只放 write）
- *
- * 返回 false = 不走影子，调用方继续走旧直通路径；
- * 返回 true  = 已接管，**永不返回**（critical section 内配置 priv_ctx 后
- *             atomic_load() 切到 priv_stack）。
- *
- * M3.0 gate：write + futex_wake；**M3-3 起再加 read / close / lseek /
- * fstat / openat**（VFS 会睡眠拿锁，必须走影子）。0.2.2 起 **mmap** 也进
- * 影子表（文件 MAP_PRIVATE 需 vfs_fd_get 的 kmutex fd_lock）；2026-12-15
- * 起 **mprotect / munmap** 进影子表（跨核 TLB shootdown 的 returnable IPI
- * 要求线程态 IF=1 且不得持 IF=0 临界区）；class 0/2 与 class 1 的其余 nr
- * （brk / thread_spawn）保持旧直通路径。
- * ════════════════════════════════════════════════════════════════════════ */
-extern "C" bool user_syscall_shadow_try(x64_standard_context_v2* frame)
-{
-    if (frame == nullptr) return false;
-
-    const uint64_t nr = frame->rax;
-    if (syscall_class_of(nr) != SPARROW_SC_SHADOW) return false;
-    /* 门：只放系统调用表里已绑定 handler 的 class 1 nr 进来。 */
-    if (!shadow_nr_handled(nr)) return false;
-
-    /* 与 user_syscall_dispatch 同一条自证：没有 uctx/proc 就没有可托付的现场。
-     * 交回旧路径，由它统一报错。 */
-    const uint64_t t_raw = read_gs_u64(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX);
-    task* t = reinterpret_cast<task*>((uint64_t)t_raw);
-    if (t == nullptr || t->uctx == nullptr || t->uctx->proc == nullptr) {
-        return false;
-    }
-    if (t->priv_stack_base == 0 || t->priv_stack_pages == 0) return false;
-
-    /* 临界区：int 227 entry IF=0，本核正在跑该任务，不会被调度走。
-     * 只做「保存用户帧 → 配置 priv_ctx → atomic_load」，不调 sched()。 */
-    asm volatile("cli" ::: "memory");   // 显式保底：临界区/切栈期间不接中断
-    t->uctx->xtd_ctx = *frame;      // 用户 GPR + iret 帧的唯一副本
-    ++t->obs.shadow_count;          // 观测量：本次写入影子（wait/logs obs 行可见）
-
-    __builtin_memset(&t->priv_ctx, 0, sizeof t->priv_ctx);
-    t->priv_ctx.rdi = (uint64_t)t;                          // 第 1 参：task*
-    t->priv_ctx.rsi = (uint64_t)&user_syscall_shadow_main;  // 第 2 参：业务入口
-    t->priv_ctx.core_ctx.idtctx.iret.rip =
-        (uint64_t)&user_syscall_shadow_entry;
-    /* 栈顶向下留 64 字节余量（asm 胶水还会压 rbp），与 #PF 路径同法。 */
-    t->priv_ctx.core_ctx.idtctx.iret.rsp =
-        t->priv_stack_base + ((uint64_t)t->priv_stack_pages << 12) - 64;
-    t->priv_ctx.core_ctx.idtctx.iret.cs = (uint64_t)(K_cs_idx << 3);
-    t->priv_ctx.core_ctx.idtctx.iret.ss = (uint64_t)(K_ds_ss_idx << 3);
-    t->priv_ctx.core_ctx.idtctx.iret.rflags = INIT_DEFAULT_RFLAGS;  // IF=1
-
-    /* 取证：只在本次 boot 第一次进影子时打一条，不刷爆串口。 */
-    static bool evidence_logged = false;
-    if (!evidence_logged) {
-        evidence_logged = true;
-        pr_notice("[usys-shadow] write entered priv_stack tid=%llu\n",
-                  (unsigned long long)t->get_tid());
-    }
-
-    asm volatile("cli" ::: "memory");   // 切栈前关中断（加载桩内亦有 cli 兜底）
-    t->choose = task::ctx_choose::priv;
-    t->atomic_load();   // 不返回；priv 分支 iret 到 user_syscall_shadow_entry
-
-    panic_v2(frame, "shadow atomic_load returned");
-}
-
-/* ════════════════════════════════════════════════════════════════════════
  * arch_prctl — nr=158 / class=0 FAST（0.1 TLS）
  *
  * 只实现 FS/GS 四个 code；ARCH_SET_CPUID 与其余一切 code → -EINVAL。
@@ -3367,88 +3302,6 @@ int64_t do_arch_prctl(task* t, x64_standard_context_v2* frame)
 
 } // namespace
 
-/* ════════════════════════════════════════════════════════════════════════
- * dispatcher 入口
- *
- * 1. rax[63:0] 整体为调用号 nr；按 rodata 调用类型表查 class（每个 nr 绑死一个
- *    class）。越界 / 表项 class==RSVD 一律 -ENOSYS（旧 class 位编码不再解析，
- *    也不再有「调用方传错 class -> -EINVAL」）。
- * 2. 先保存 *frame 到 t->uctx->xtd_ctx 并置 choose=u_ctx（resched / exit 的
- *    基础；本版不切 priv_stack）。
- * 3. 已知 nr 按其表绑定 class 分流；结果写回 frame->rax。
- * ════════════════════════════════════════════════════════════════════════ */
-extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
-{
-    const uint64_t nr  = frame->rax;
-    const uint64_t cls = syscall_class_of(nr);
-
-    /* 入口统一查表：越界 / 未使用槽位（RSVD）一律 fail-closed 到 -ENOSYS。 */
-    if (cls == SPARROW_SC_RSVD) {
-        pr_warn("[usys] ENOSYS nr=0x%llx (out-of-range or unused slot)\n",
-                (unsigned long long)nr);
-        const int64_t ret = -ENOSYS;
-        frame->rax = (uint64_t)ret;
-        return ret;
-    }
-
-    const uint64_t t_raw = read_gs_u64(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX);
-    task* t = reinterpret_cast<task*>((uint64_t)t_raw);
-
-    /* 防御：int 227 理论上只有 ring3 会发（DPL=3），但内核也能执行 int。
-     * 没有 uctx/proc 就没有进程地址空间可操作，宁可返回错误也不追野指针。 */
-    if (t == nullptr || t->uctx == nullptr || t->uctx->proc == nullptr) {
-        pr_err("[usys] int227 without user context rax=0x%llx nr=%llu class=%llu\n",
-               (unsigned long long)frame->rax, (unsigned long long)nr,
-               (unsigned long long)cls);
-        const int64_t bad = -EINVAL;
-        frame->rax = (uint64_t)bad;
-        return bad;
-    }
-
-    /* 保存用户现场：这是 v0.0.1 影子切换 / resched 回写的共同锚点。 */
-    t->uctx->xtd_ctx = *frame;
-    t->choose = task::ctx_choose::u_ctx;
-    process* p = t->uctx->proc;
-
-    /* 观测：先记次数 + nr 位图；rdtsc 累计只覆盖会返回的调用
-     * （exit / nanosleep 切走后不回来，cycles 不记）。 */
-    const uint64_t obs_tsc0 = obs_rdtsc();
-    obs_note_syscall(t, nr);
-
-    int64_t ret = 0;
-    if (cls == SPARROW_SC_SHADOW) {
-        /* class 1 正常在影子入口已接管；能落到旧直通说明缺影子上下文，拒绝。 */
-        pr_warn("[usys] SHADOW nr=%llu reached old direct dispatcher -> ENOSYS\n",
-                (unsigned long long)nr);
-        ret = -ENOSYS;
-    } else {
-        const syscall_handler_t fn = syscall_handler_of(nr);
-        if (fn == nullptr) {
-            pr_warn("[usys] ENOSYS nr=%llu class=%llu (no handler entry)\n",
-                    (unsigned long long)nr, (unsigned long long)cls);
-            ret = -ENOSYS;
-        } else {
-            ret = fn(t, p, frame);
-        }
-    }
-
-    obs_note_syscall_cycles(t, obs_rdtsc() - obs_tsc0);
-    frame->rax = (uint64_t)ret;
-    return ret;
-}
-extern "C" void user_abi_cpp_enter(x64_standard_context_v2 *frame)
-{
-    // int 227 直接系统调用入口（DPL=3）。asm 侧已完成 swapgs 与 15 GPR 保存，
-    // 这里拿到的是标准帧；dispatcher 把 *frame 存进当前 task 的 uctx 后按
-    // rax[63:0]=完整 nr 查 rodata 调用类型表得到 class，再分派，结果写回
-    // frame->rax，asm iretq 回用户。
-    //
-    // M3.0：class 1 SHADOW 的 write 先过影子门（切 priv_stack，IF=1）；
-    // 门返回 true 时已接管且永不返回。其余（class 0/2、class 1 非 write）
-    // 继续走旧直通路径，由 dispatcher 在 TSS.rsp0 上同步执行。
-    if (user_syscall_shadow_try(frame)) return;
-    (void)user_syscall_dispatch(frame);
-}
 extern "C" void user_abi_cpp_enter_v2(x64_standard_context_v2 *frame)
 {
     // int 227 直接系统调用唯一入口（v2）。frame 是真实的用户态上下文：

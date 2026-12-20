@@ -11,7 +11,6 @@
 #include "boot/panic_v2.h"        // panic_gate()：SMP panic 公共门闩
 #include "Scheduler/task.h"       // task / u_ctx_t：用户 fault 现场只读取 pid
 #include "Scheduler/process.h"    // process::pid（u_ctx->proc 反指）
-#include "user/syscall.h"         // user_syscall_dispatch：int 227 直接系统调用
 #include "arch/x86_64/Interrupt_system/user_fault.h"
 #include "Scheduler/fpu_switch.h"                     // #NM 懒分配：#NM 路由用
 
