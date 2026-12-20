@@ -832,9 +832,11 @@ extern "C" void user_abi_cpp_enter_v2(x64_standard_context_v2 *frame)
             (uint64_t)&user_syscall_shadow_main;                // 直接落到 C 业务体
         /* 直接 iret 到 C 函数没有 call 压入的返回地址，必须手工满足 SysV
          * 函数入口对齐：入口 rsp % 16 == 8。priv_stack 顶页对齐（%16==0），
-         * 故取 top - 8；函数 noreturn，不读返回地址。 */
+         * top - 72 既满足 %16==8，又低于 kthread_common_save 的栈界
+         * top - 64（否则 entry 头几条指令若被中断命中，保存检查会判 OOR）；
+         * 函数 noreturn，不读返回地址。 */
         t->priv_ctx.core_ctx.idtctx.iret.rsp =
-            t->priv_stack_base + ((uint64_t)t->priv_stack_pages << 12) - 8;
+            t->priv_stack_base + ((uint64_t)t->priv_stack_pages << 12) - 72;
         t->priv_ctx.core_ctx.idtctx.iret.cs = (uint64_t)(K_cs_idx << 3);
         t->priv_ctx.core_ctx.idtctx.iret.ss = (uint64_t)(K_ds_ss_idx << 3);
         /* IF=1 可抢占；DF=0 由帧 RFLAGS 在 iret 时装载，无需 cld 胶水。 */
