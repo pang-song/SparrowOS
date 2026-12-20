@@ -68,6 +68,7 @@
 /* priv shadow 的 asm 降落地（arch/x86_64/Interrupts/user_syscall_shadow_entry.asm）。 */
 extern "C" char user_syscall_shadow_entry;
 
+
 namespace {
 
 constexpr uint64_t PAGE_SIZE_4K   = 0x1000ull;
@@ -2959,6 +2960,10 @@ int64_t shadow_h_munmap(task*, process* p, x64_standard_context_v2* uf)
      * 不能留在 int 227 的 IF=0 直通路径。 */
     return do_munmap(p, uf);
 }
+int64_t shadow_h_brk(task*, process* p, x64_standard_context_v2* uf)
+{ return do_brk(p, uf); }
+int64_t shadow_h_thread_spawn(task* t, process* p, x64_standard_context_v2* uf)
+{ return do_thread_spawn(t, p, uf); }
 int64_t shadow_h_read(task*, process* p, x64_standard_context_v2* uf)
 { return do_read(p, uf); }
 int64_t shadow_h_close(task*, process* p, x64_standard_context_v2* uf)
@@ -3022,6 +3027,8 @@ const shadow_entry SHADOW_TABLE[] = {
     { LINUX_NR_MMAP,       shadow_h_mmap       },
     { LINUX_NR_MPROTECT,   shadow_h_mprotect   },
     { LINUX_NR_MUNMAP,     shadow_h_munmap     },
+    { LINUX_NR_BRK,        shadow_h_brk        },
+    { SPARROW_NR_THREAD_SPAWN, shadow_h_thread_spawn },
     { SPARROW_NR_FUTEX_WAKE, shadow_h_futex_wake },
     { LINUX_NR_READ,       shadow_h_read       },
     { LINUX_NR_CLOSE,      shadow_h_close      },
@@ -3428,4 +3435,182 @@ extern "C" int64_t user_syscall_dispatch(x64_standard_context_v2* frame)
     obs_note_syscall_cycles(t, obs_rdtsc() - obs_tsc0);
     frame->rax = (uint64_t)ret;
     return ret;
+}
+extern "C" void user_abi_cpp_enter(x64_standard_context_v2 *frame)
+{
+    // int 227 直接系统调用入口（DPL=3）。asm 侧已完成 swapgs 与 15 GPR 保存，
+    // 这里拿到的是标准帧；dispatcher 把 *frame 存进当前 task 的 uctx 后按
+    // rax[63:0]=完整 nr 查 rodata 调用类型表得到 class，再分派，结果写回
+    // frame->rax，asm iretq 回用户。
+    //
+    // M3.0：class 1 SHADOW 的 write 先过影子门（切 priv_stack，IF=1）；
+    // 门返回 true 时已接管且永不返回。其余（class 0/2、class 1 非 write）
+    // 继续走旧直通路径，由 dispatcher 在 TSS.rsp0 上同步执行。
+    if (user_syscall_shadow_try(frame)) return;
+    (void)user_syscall_dispatch(frame);
+}
+namespace {
+
+/* v2 统一入口的 FAST（class 0）分派：当前特权上下文、IF=0、有界直通。
+ * 表里标为 class 0 却无处理器的 nr 属表/分派漂移，fail-closed 到 -ENOSYS。 */
+int64_t user_fast_call(task* t, x64_standard_context_v2* frame, uint64_t nr)
+{
+    switch (nr) {
+    case LINUX_NR_ARCH_PRCTL:
+        return do_arch_prctl(t, frame);
+    default:
+        pr_warn("[usys-v2] FAST nr=%llu has no handler -> ENOSYS\n",
+                (unsigned long long)nr);
+        return -ENOSYS;
+    }
+}
+
+/* v2 统一入口的 BLOCK（class 2）分派：回调要么直接操作调度器切走（不返回），
+ * 要么在入队/校验失败时返回负 errno（由调用方写回用户帧后返回用户）。 */
+int64_t user_block_call(task* t, process* p, x64_standard_context_v2* frame,
+                        uint64_t nr)
+{
+    switch (nr) {
+    case LINUX_NR_NANOSLEEP:
+        return do_nanosleep(t, frame);
+    case LINUX_NR_EXIT:
+        do_exit(t, p, frame, frame->rdi);       // [[noreturn]]
+    case LINUX_NR_EXIT_GROUP:
+        do_exit_group(t, p, frame, frame->rdi); // [[noreturn]]
+    case SPARROW_NR_FUTEX_WAIT:
+        return do_futex_wait(t, frame, frame->rdi, frame->rsi, frame->rdx);
+    default:
+        pr_warn("[usys-v2] BLOCK nr=%llu has no handler -> ENOSYS\n",
+                (unsigned long long)nr);
+        return -ENOSYS;
+    }
+    return -ENOSYS;
+}
+
+} // namespace
+
+extern "C" void user_abi_cpp_enter_v2(x64_standard_context_v2 *frame)
+{
+    // int 227 直接系统调用唯一入口（v2）。frame 是真实的用户态上下文：
+    // class 0 的改动直接反映到用户态；class 1/2 先保存到 uctx 再切走。
+    // 入口 IF=0；interrupt_guard 保持整个入口临界区 IF=0，正常返回时由
+    // asm iret 用用户帧 RFLAGS 恢复用户 IF；切走路径不返回，析构不执行。
+    interrupt_guard g;
+
+    // 只允许 ring3 发 int 227；CS.RPL 非 3 说明内核自己调了 uabi，属内核 bug。
+    if ((frame->core_ctx.idtctx.iret.cs & 3ull) != 3ull) {
+        panic_v2(frame, "kernel call a uabi");
+    }
+
+    const uint64_t nr = frame->rax;
+    const uint8_t  sc_t = static_cast<uint8_t>(syscall_class_of(nr));
+
+    if (sc_t == SPARROW_SC_RSVD) {
+        pr_warn("[usys-v2] ENOSYS nr=0x%llx (out-of-range or unused slot)\n",
+                (unsigned long long)nr);
+        const int64_t ret = -ENOSYS;
+        frame->rax = (uint64_t)ret;
+        return;
+    }
+
+    const uint64_t t_raw = read_gs_u64(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX);
+    task* t = reinterpret_cast<task*>((uint64_t)t_raw);
+    if (t == nullptr || t->uctx == nullptr || t->uctx->proc == nullptr) {
+        pr_err("[usys-v2] int227 without user context rax=0x%llx nr=%llu class=%u\n",
+               (unsigned long long)frame->rax, (unsigned long long)nr,
+               (unsigned)sc_t);
+        const int64_t bad = -EINVAL;
+        frame->rax = (uint64_t)bad;
+        return;
+    }
+    process* p = t->uctx->proc;
+
+    switch (sc_t) {
+    case SPARROW_SC_FAST: {
+        // class 0：直接在当前特权上下文调用并返回；不保存 uctx、不切影子。
+        const uint64_t obs_tsc0 = obs_rdtsc();
+        obs_note_syscall(t, nr);
+        const int64_t ret = user_fast_call(t, frame, nr);
+        obs_note_syscall_cycles(t, obs_rdtsc() - obs_tsc0);
+        frame->rax = (uint64_t)ret;
+        return;
+    }
+
+    case SPARROW_SC_SHADOW: {
+        // class 1：先保存用户现场为唯一副本，再按 nr 配好 priv_ctx，
+        // 无脑 iret 落到 priv_stack 上的影子业务体（IF=1 可抢占）。
+        if (!shadow_nr_handled(nr)) {
+            pr_warn("[usys-v2] SHADOW nr=%llu has no shadow handler -> ENOSYS\n",
+                    (unsigned long long)nr);
+            const int64_t ret = -ENOSYS;
+            frame->rax = (uint64_t)ret;
+            return;
+        }
+        if (t->priv_stack_base == 0 || t->priv_stack_pages == 0) {
+            panic_v2(frame, "SHADOW syscall without priv_stack (tid=%llx nr=%llu)",
+                     (unsigned long long)t->get_tid(),
+                     (unsigned long long)nr);
+        }
+
+        asm volatile("cli" ::: "memory");   // 临界区/切栈期间不接中断
+        t->uctx->xtd_ctx = *frame;          // 用户 GPR + iret 帧的唯一副本
+        t->choose = task::ctx_choose::u_ctx;
+        ++t->obs.shadow_count;
+
+        __builtin_memset(&t->priv_ctx, 0, sizeof t->priv_ctx);
+        t->priv_ctx.rdi = (uint64_t)t;                          // 第 1 参：task*
+        t->priv_ctx.rsi = (uint64_t)&user_syscall_shadow_main;  // 第 2 参：业务入口
+        t->priv_ctx.core_ctx.idtctx.iret.rip =
+            (uint64_t)&user_syscall_shadow_entry;
+        // 栈顶向下留 64 字节余量（asm 胶水还会压 rbp），与 #PF 路径同法。
+        t->priv_ctx.core_ctx.idtctx.iret.rsp =
+            t->priv_stack_base + ((uint64_t)t->priv_stack_pages << 12) - 64;
+        t->priv_ctx.core_ctx.idtctx.iret.cs = (uint64_t)(K_cs_idx << 3);
+        t->priv_ctx.core_ctx.idtctx.iret.ss = (uint64_t)(K_ds_ss_idx << 3);
+        t->priv_ctx.core_ctx.idtctx.iret.rflags = INIT_DEFAULT_RFLAGS;  // IF=1
+
+        static bool evidence_logged = false;
+        if (!evidence_logged) {
+            evidence_logged = true;
+            pr_notice("[usys-shadow] syscall entered priv_stack tid=%llu nr=%llu\n",
+                      (unsigned long long)t->get_tid(),
+                      (unsigned long long)nr);
+        }
+
+        asm volatile("cli" ::: "memory");   // 切栈前关中断（加载桩内亦有 cli 兜底）
+        t->choose = task::ctx_choose::priv;
+        t->atomic_load();   // 不返回；priv 分支 iret 到 user_syscall_shadow_entry
+
+        panic_v2(frame, "shadow atomic_load returned (tid=%llx nr=%llu)",
+                 (unsigned long long)t->get_tid(), (unsigned long long)nr);
+    }
+
+    case SPARROW_SC_BLOCK: {
+        // class 2：保存 uctx 后调用 noreturn 回调，回调直接操作调度器切走。
+        // 回调若在阻塞前校验失败返回负 errno，则把结果写回用户帧后返回用户。
+        asm volatile("cli" ::: "memory");
+        t->uctx->xtd_ctx = *frame;
+        t->choose = task::ctx_choose::u_ctx;
+
+        const uint64_t obs_tsc0 = obs_rdtsc();
+        obs_note_syscall(t, nr);
+        const int64_t ret = user_block_call(t, p, frame, nr);
+
+        if (ret >= 0) {
+            panic_v2(frame,
+                     "class 2 syscall returned without switching (tid=%llx nr=%llu ret=%lld)",
+                     (unsigned long long)t->get_tid(), (unsigned long long)nr,
+                     (long long)ret);
+        }
+        obs_note_syscall_cycles(t, obs_rdtsc() - obs_tsc0);
+        t->uctx->xtd_ctx.rax = (uint64_t)ret;
+        frame->rax = (uint64_t)ret;
+        return;
+    }
+
+    default: {
+        frame->rax = (uint64_t)(int64_t)-ENOSYS;
+        return;
+    }
+    }
 }

@@ -23,7 +23,7 @@ bool fred_support_catch_bit;//在vec_demux_init (kernel早期 初始向量解复
 logical_idt template_idt[256];
 IDTEntry global_idt[256];
 soft_interrupt_func_t soft_interrupt_functions[256];
-extern "C" void user_abi_cpp_enter(x64_standard_context_v2 *frame);
+extern "C" void user_abi_cpp_enter_v2(x64_standard_context_v2 *frame);
 extern void template_idt_apply_region(uint8_t from_vec, uint8_t to_vec);
 extern uint32_t logical_processor_count;
 extern vm_interval conjucnt_GSs;
@@ -214,7 +214,7 @@ void vec_demux::real_init()
     extern void suprious_interrupt_cpp_enter(x64_standard_context_v2 *frame);
     soft_interrupt_functions[x86_softinterrupt_abi::ASM_PANIC]    = &asm_panic_cpp_enter;
     soft_interrupt_functions[x86_softinterrupt_abi::KTHREAD_CALL] = &kthread_call_cpp_enter;
-    soft_interrupt_functions[x86_softinterrupt_abi::USER_ABI_ENTER] = &user_abi_cpp_enter;
+    soft_interrupt_functions[x86_softinterrupt_abi::USER_ABI_ENTER] = &user_abi_cpp_enter_v2;
 
     //pr_info("[vec_demux] real_init: vectors 32~255 ready\n");
 }

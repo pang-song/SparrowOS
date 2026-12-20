@@ -376,19 +376,6 @@ extern "C" void page_fault_cpp_enter(x64_errcode_exception_frame *frame)
     page_fault_handler((x64_standard_context_v2*)frame, frame->errcode, linear_addr);
 }
 
-extern "C" void user_abi_cpp_enter(x64_standard_context_v2 *frame)
-{
-    // int 227 直接系统调用入口（DPL=3）。asm 侧已完成 swapgs 与 15 GPR 保存，
-    // 这里拿到的是标准帧；dispatcher 把 *frame 存进当前 task 的 uctx 后按
-    // rax[63:0]=完整 nr 查 rodata 调用类型表得到 class，再分派，结果写回
-    // frame->rax，asm iretq 回用户。
-    //
-    // M3.0：class 1 SHADOW 的 write 先过影子门（切 priv_stack，IF=1）；
-    // 门返回 true 时已接管且永不返回。其余（class 0/2、class 1 非 write）
-    // 继续走旧直通路径，由 dispatcher 在 TSS.rsp0 上同步执行。
-    if (user_syscall_shadow_try(frame)) return;
-    (void)user_syscall_dispatch(frame);
-}
 
 void machine_check_cpp_enter(x64_standard_context_v2 *frame)
 {
