@@ -2,7 +2,7 @@
  * vfs/writeback.cpp — 通用 content host 页缓存回写 / 驱逐驱动（0.2.2.5 S1）
  *
  * 被测后端（未来的 bdev host）只需在 content_host_ops 末尾提供 sync（及可选
- * evict）；通用状态机（dirty 快照 / kWriteback / pin / 失败恢复 / evict 摘树
+ * evict）；通用状态机（dirty 快照 / kOnDma+dma_gen+pin / 失败恢复 / evict 摘树
  * 与释放帧）收敛在本文件，不把 bdev 逻辑揉进 inode_host 或 tmpfs。
  *
  * 锁纪律（Docs/LockDiscipline.md §3.2 VFS/UMMU 行）：
@@ -43,6 +43,7 @@ uint64_t wb_add_sat(uint64_t a, uint64_t b)
 struct wb_snap {
     uint64_t off = 0;
     chunk* c = nullptr;
+    uint32_t gen = 0;   /* chunk_dma_begin 分配的 DMA generation */
 };
 
 struct wb_batch {
@@ -81,16 +82,19 @@ uint32_t wb_collect_locked(content_host_t* host, uint64_t t_hi,
             return true;
         }
         if (!c.has_flag(ummu::chunk_flags::kDirty) ||
-            c.has_flag(ummu::chunk_flags::kWriteback)) {
+            c.has_flag(ummu::chunk_flags::kOnDma)) {
             return true;
         }
 
-        /* 锁内快照：清 dirty、置 writeback、pin++；I/O 在锁外。 */
+        /* 锁内快照：置 on_dma(+gen+pin)、清 dirty；I/O 在锁外。 */
+        uint32_t gen = 0;
+        if (!chunk_dma_begin(&c, ummu::chunk_state::resident, &gen)) {
+            return true;
+        }
         c.clear_flag(ummu::chunk_flags::kDirty);
-        c.add_flag(ummu::chunk_flags::kWriteback);
-        ++c.pin_count;
         batch->items[n].off = off;
         batch->items[n].c = &c;
+        batch->items[n].gen = gen;
         ++n;
         return true;
     });
@@ -98,17 +102,17 @@ uint32_t wb_collect_locked(content_host_t* host, uint64_t t_hi,
     return n;
 }
 
-void wb_finish_one(content_host_t* host, chunk* c, bool ok)
+void wb_finish_one(content_host_t* host, chunk* c, bool ok, uint32_t gen)
 {
     spinlock_interrupt_about_guard g(host->lock);
     if (c == nullptr) return;
-    c->clear_flag(ummu::chunk_flags::kWriteback);
     if (!ok) {
         /* 失败恢复 dirty（与 I/O 期间可能的新脏位合并），保证下次重试。 */
         c->add_flag(ummu::chunk_flags::kDirty);
     }
-    /* 成功不清 kDirty：I/O 期间的新写可能已重新置脏。 */
-    if (c->pin_count > 0) --c->pin_count;
+    /* 成功不清 kDirty：I/O 期间的新写可能已重新置脏。
+     * chunk_dma_end 校验 generation 后清 on_dma 并归还内部 DMA pin。 */
+    (void)chunk_dma_end(c, gen);
 }
 
 void wb_free_chunk_frame_and_record(chunk* c)
@@ -170,7 +174,7 @@ int vfs_host_writeback_range(content_host_t* host,
             chunk* c = batch.items[i].c;
             const int sk = host->ops->sync(host, batch.items[i].off, c);
             const bool ok = sk >= 0;
-            wb_finish_one(host, c, ok);
+            wb_finish_one(host, c, ok, batch.items[i].gen);
             if (!ok && !failed) {
                 first_err = sk;
                 failed = true;
@@ -217,6 +221,7 @@ int vfs_host_evict_chunk(content_host_t* host, uint64_t off)
 
         chunk* target = nullptr;
         bool need_sync = false;
+        uint32_t dma_gen = 0;
         {
             spinlock_interrupt_about_guard g(host->lock);
             chunk* c = content_host_tree(host)->pages.find_with_key(off, nullptr);
@@ -229,7 +234,7 @@ int vfs_host_evict_chunk(content_host_t* host, uint64_t off)
                 c->real_address == 0) {
                 return -EFAULT;
             }
-            if (c->has_flag(ummu::chunk_flags::kWriteback) ||
+            if (c->has_flag(ummu::chunk_flags::kOnDma) ||
                 c->pin_count != 0) {
                 /* busy：拒绝且不改任何状态。 */
                 return -EFAULT;
@@ -239,9 +244,11 @@ int vfs_host_evict_chunk(content_host_t* host, uint64_t off)
                 if (host->ops->sync == nullptr) {
                     return -EOPNOTSUPP;
                 }
+                if (!chunk_dma_begin(c, ummu::chunk_state::resident,
+                                           &dma_gen)) {
+                    return -EFAULT;
+                }
                 c->clear_flag(ummu::chunk_flags::kDirty);
-                c->add_flag(ummu::chunk_flags::kWriteback);
-                ++c->pin_count;
                 target = c;
                 need_sync = true;
             } else {
@@ -252,7 +259,7 @@ int vfs_host_evict_chunk(content_host_t* host, uint64_t off)
         if (need_sync) {
             const int sk = host->ops->sync(host, off, target);
             const bool ok = sk >= 0;
-            wb_finish_one(host, target, ok);
+            wb_finish_one(host, target, ok, dma_gen);
             if (!ok) return sk;   /* 失败不丢帧、dirty 已恢复 */
             /* 写回成功：回环重新校验（期间可能有新写置脏 / 新 pin / 摘除）。 */
             continue;
@@ -272,7 +279,7 @@ int vfs_host_evict_chunk(content_host_t* host, uint64_t off)
                 c->real_address == 0) {
                 return -EFAULT;
             }
-            if (c->has_flag(ummu::chunk_flags::kWriteback) ||
+            if (c->has_flag(ummu::chunk_flags::kOnDma) ||
                 c->pin_count != 0 ||
                 c->has_flag(ummu::chunk_flags::kDirty)) {
                 /* 期间又变脏/被 pin/在途回写：保留，不丢帧。 */

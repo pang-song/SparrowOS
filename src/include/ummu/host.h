@@ -196,22 +196,22 @@ struct content_host_ops {
      * 基址）写回背衬。调用上下文契约：
      *   · 调用方**不持 host.lock / i_lock / vm.lock / AddressSpace::lock**，
      *     处于可睡眠上下文（SHADOW syscall / 线程态 IF=1）；
-     *   · 调用方已按回写协议清 kDirty、置 kWriteback 并 pin_count++，c 在
-     *     回调期间不会被释放/换出；
+     *   · 调用方已按回写协议清 kDirty、经 chunk_dma_begin 置 kOnDma(+dma_gen)
+     *     并 pin_count++，c 在回调期间不会被释放/换出；
      *   · 回调只做块 I/O 与页内容写出，不得释放 chunk/物理帧、不得反向重入
      *     调用方的批次驱动；可从回调内短取 host.lock 做状态查询，但不得持锁
      *     跨 I/O；
      *   · 返回 0 成功；返回负 errno（-EINVAL 参数非法 / -EFAULT 未 backing /
-     *     -ENOMEM 分配失败 / -EIO 写回失败）时由调用方在回锁后清 kWriteback、
-     *     恢复 kDirty 并 pin_count--；成功则只清 kWriteback/pin_count（不动
-     *     I/O 期间新置的 kDirty）。
+     *     -ENOMEM 分配失败 / -EIO 写回失败）时由调用方在回锁后经
+     *     chunk_dma_end 清 kOnDma、恢复 kDirty 并还 pin；成功则只清
+     *     kOnDma/pin_count（不动 I/O 期间新置的 kDirty）。
      *   · nullptr = 宿主无回写能力（旧 ops 零行为变化）。
      */
     int (*sync)(content_host_t* h, uint64_t off, chunk* c);
 
     /* 可选：回收 off 处这一块 chunk（0.2.3 kswapd 调用；0.2.2.5 只提供实现
      * 与宿主测试，不启动后台驱逐循环）。
-     *   · 调用方不持 host.lock，可睡眠；kWriteback / pin_count!=0 / BORROWED
+     *   · 调用方不持 host.lock，可睡眠；kOnDma / pin_count!=0 / BORROWED
      *     等不可回收情形应拒绝且不得改变树/帧；
      *   · 干净页：锁内从 page_index 摘除，锁外释放帧（FPA exact）并 delete；
      *   · 脏页：先按 sync 协议回写，成功后再丢弃；写回失败不得先丢帧/破坏

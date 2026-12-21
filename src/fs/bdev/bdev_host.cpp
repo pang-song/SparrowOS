@@ -6,7 +6,7 @@
  *     inode host 页缓存慢路径 helper（vfs_inode_host_page_load_or_found）；
  *   · readpage_paddr 只做 kblk 整页读（pbuf{pa,4096}；末页按容量截短、
  *     余下字节清零），不持 host.lock；
- *   · sync 按 kWriteback/pin 协议由通用回写驱动调用：锁外 kblk write 一页，
+ *   · sync 按 kOnDma/pin 协议由通用回写驱动调用：锁外 kblk write 一页，
  *     LBA = off / lbs，失败返回负 errno；
  *   · evict 复用 S1 通用驱逐驱动（vfs_host_evict_chunk，经 sync 回写脏页）；
  *   · read/write 统一走页缓存（部分页写 read-modify-write；边界按 §2.5），
@@ -176,7 +176,7 @@ void bdev_host_note_writable_map(content_host_t* h, uint64_t off, chunk* c,
 }
 
 /* sync：把 off 处这一页写回背衬（调用方：无 host.lock、c 已 pin、
- * kWriteback 已置、kDirty 已清；失败由通用驱动恢复 kDirty）。 */
+ * kOnDma 已置、kDirty 已清；失败由通用驱动恢复 kDirty）。 */
 int bdev_host_sync(content_host_t* h, uint64_t off, chunk* c)
 {
     if (h == nullptr || c == nullptr || (off & kPageMask) != 0) return -EINVAL;

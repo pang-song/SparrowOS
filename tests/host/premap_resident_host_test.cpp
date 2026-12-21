@@ -470,7 +470,7 @@ void test_chunk_meta_layout()
 
     const uint16_t flags[] = {
         ummu::chunk_flags::kDirty,
-        ummu::chunk_flags::kWriteback,
+        ummu::chunk_flags::kOnDma,
         ummu::chunk_flags::kUptodate,
         ummu::chunk_flags::kAccessed,
         ummu::chunk_flags::kDetached,
@@ -501,6 +501,56 @@ void test_chunk_meta_layout()
                                     ummu::chunk_flags::kReservedMask),
               0x0FFF, "meta: used | reserved == 12-bit full mask");
     check_u64(sizeof(chunk), 32, "meta: sizeof chunk 32");
+
+    /* DMA 在途协议：on_dma 独占 latch + dma_gen 校验 + 内部 pin。 */
+    chunk d{};
+    uint32_t gen = 0;
+    check(!chunk_is_busy(d), "dma: fresh chunk not busy");
+    check(!chunk_dma_begin(nullptr, ummu::chunk_state::resident, &gen),
+          "dma: null chunk rejected");
+    check(!chunk_dma_begin(&d, ummu::chunk_state::resident, nullptr),
+          "dma: null out_gen rejected");
+    check(!chunk_dma_begin(&d, ummu::chunk_state::swapped, &gen),
+          "dma: state mismatch rejected");
+    check_u64(d.dma_gen, 0, "dma: rejected begin leaves dma_gen");
+    check(!d.has_flag(ummu::chunk_flags::kOnDma) && d.pin_count == 0,
+          "dma: rejected begin leaves flags/pin");
+
+    check(chunk_dma_begin(&d, ummu::chunk_state::resident, &gen) && gen == 1,
+          "dma: begin sets generation 1");
+    check(d.has_flag(ummu::chunk_flags::kOnDma) && d.pin_count == 1 &&
+              chunk_is_busy(d),
+          "dma: begin sets on_dma and takes pin");
+    uint32_t gen2 = 0;
+    check(!chunk_dma_begin(&d, ummu::chunk_state::resident, &gen2) && gen2 == 0,
+          "dma: second begin rejected while on_dma");
+    check_u64(d.dma_gen, 1, "dma: duplicate begin keeps generation");
+    check_u64(d.pin_count, 1, "dma: duplicate begin keeps pin count");
+    check(!chunk_dma_end(&d, gen + 1), "dma: wrong generation end rejected");
+    check(d.has_flag(ummu::chunk_flags::kOnDma) && d.pin_count == 1,
+          "dma: wrong generation leaves latch/pin");
+    check(!chunk_dma_end(nullptr, gen), "dma: null end rejected");
+    check(!chunk_dma_end(&d, 0), "dma: zero generation end rejected");
+    check(chunk_dma_end(&d, gen), "dma: matching generation ends");
+    check(!chunk_is_busy(d) && !d.has_flag(ummu::chunk_flags::kOnDma) &&
+              d.pin_count == 0,
+          "dma: end clears on_dma and returns pin");
+    check_u64(d.dma_gen, 1, "dma: end keeps generation for stale detection");
+    check(!chunk_dma_end(&d, gen), "dma: double end rejected");
+
+    d.set_state(ummu::chunk_state::swapped);
+    gen = 0;
+    check(chunk_dma_begin(&d, ummu::chunk_state::swapped, &gen) && gen == 2,
+          "dma: swapped state begin increments generation");
+    check(chunk_dma_end(&d, gen), "dma: swapped end ok");
+    d.dma_gen = 0xFFFFFFFFu;
+    gen = 0;
+    check(chunk_dma_begin(&d, ummu::chunk_state::swapped, &gen) && gen == 1,
+          "dma: generation wrap skips zero");
+    check(chunk_dma_end(&d, gen), "dma: wrap generation end ok");
+    d.set_state(ummu::chunk_state::faulting);
+    check(chunk_is_busy(d), "dma: faulting counts as busy without on_dma");
+    d.set_state(ummu::chunk_state::resident);
 }
 
 }  // namespace

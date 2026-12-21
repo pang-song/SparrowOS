@@ -867,7 +867,7 @@ void test_bh06_bh07_writeback_evict()
     check(std::memcmp(fd.data.data(), page, kPage) == 0,
           "BH06: backing content matches written page");
     check(!c0->has_flag(ummu::chunk_flags::kDirty) &&
-              !c0->has_flag(ummu::chunk_flags::kWriteback) &&
+              !c0->has_flag(ummu::chunk_flags::kOnDma) &&
               c0->pin_count == 0,
           "BH06: success clears dirty/writeback/pin");
     bdev_stats_t st{};
@@ -877,7 +877,7 @@ void test_bh06_bh07_writeback_evict()
     check_u64(st.writeback_bytes, 4096, "BH06: bytes 4096");
     check_u64(st.writeback_failures, 0, "BH06: failures 0");
 
-    /* 回写失败：保留 chunk/恢复 kDirty/清 kWriteback/还 pin，返回错误。 */
+    /* 回写失败：保留 chunk/恢复 kDirty/清 kOnDma/还 pin，返回错误。 */
     uint8_t pat[8];
     for (int i = 0; i < 8; ++i) pat[i] = static_cast<uint8_t>(0xE0 + i);
     check_i64(bdev_write(ino, 16, pat, 8), 8, "BH06: dirty again");
@@ -894,8 +894,8 @@ void test_bh06_bh07_writeback_evict()
     check(c0b == c0, "BH06: failure keeps chunk in tree");
     check(c0b->has_flag(ummu::chunk_flags::kDirty),
           "BH06: failure restores kDirty");
-    check(!c0b->has_flag(ummu::chunk_flags::kWriteback),
-          "BH06: failure clears kWriteback");
+    check(!c0b->has_flag(ummu::chunk_flags::kOnDma),
+          "BH06: failure clears kOnDma");
     check_u64(c0b->pin_count, 0, "BH06: failure returns pin");
     bdev_get_stats(&st);
     check_u64(st.writeback_attempts, 2, "BH06: attempt 2");
@@ -941,7 +941,7 @@ void test_bh06_bh07_writeback_evict()
     fd.d.settle_hook_ctx = nullptr;
     check(cc->has_flag(ummu::chunk_flags::kDirty),
           "BH06: I/O-time new dirty preserved");
-    check(!cc->has_flag(ummu::chunk_flags::kWriteback) &&
+    check(!cc->has_flag(ummu::chunk_flags::kOnDma) &&
               cc->pin_count == 0,
           "BH06: concurrent redirty still clears writeback/pin");
     check(((vfs_host_writeback_range(&ino->host, 0, fd.bytes)) == 0),
@@ -1033,7 +1033,7 @@ void test_bh06_bh07_writeback_evict()
     check(c5 != nullptr, "BH07: failure keeps chunk in tree");
     check(c5 != nullptr && c5->has_flag(ummu::chunk_flags::kDirty),
           "BH07: failure restores kDirty");
-    check(c5 != nullptr && !c5->has_flag(ummu::chunk_flags::kWriteback) &&
+    check(c5 != nullptr && !c5->has_flag(ummu::chunk_flags::kOnDma) &&
               c5->pin_count == 0,
           "BH07: failure clears writeback/pin");
     check(g_host_fpa_frames_outstanding == frames_p5,
@@ -1267,7 +1267,7 @@ void test_bh11_bh12_flags_stats()
               c->has_flag(ummu::chunk_flags::kUptodate) &&
               c->has_flag(ummu::chunk_flags::kAccessed),
           "BH11: expected flags set (dirty/uptodate/accessed)");
-    check(c != nullptr && !c->has_flag(ummu::chunk_flags::kWriteback) &&
+    check(c != nullptr && !c->has_flag(ummu::chunk_flags::kOnDma) &&
               !c->has_flag(ummu::chunk_flags::kDetached),
           "BH11: writeback/detached not set");
 

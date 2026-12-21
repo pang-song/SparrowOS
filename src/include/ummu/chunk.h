@@ -17,6 +17,15 @@
  *   [12:23] flags  = 正交状态位（chunk_flags::*，逻辑 bit 0..11）
  *   [24:63] 保留，必须恒为 0；本轮不得读写
  * 默认值 0 = order 0 / state resident(0) / flags 0。
+ *
+ * DMA 在途协议（2026-12-21 设计方拍板，替代分散的 SWAP_IN/SWAPOUT/kWriteback）：
+ *   · kOnDma 是唯一在途 latch；方向由 state 与请求对象决定：
+ *       resident + on_dma = 写回/换出写（real_address 仍是 paddr）
+ *       swapped  + on_dma = 换入读（real_address 仍是槽编码，目标帧在请求里）
+ *   · 内部 DMA 同时取一个 pin_count（寿命钉）；开始/结束必须持
+ *     content_host_t::lock，通过 chunk_dma_begin/chunk_dma_end 成对维护。
+ *   · dma_gen 在每次 begin 递增（0 保留，不回绕到 0）；请求保存 generation，
+ *     end 时校验匹配才允许清 on_dma，防双 wait/迟到完成误清下一次 DMA。
  * ──────────────────────────────────────────────────────────────────────── */
 
 #include <stdint.h>
@@ -44,19 +53,20 @@ inline constexpr uint64_t kReservedMask  = ~0ull << kReservedShift; // [24:63] m
 namespace ummu {
 enum class chunk_state : uint8_t {
     resident = 0,   /* 驻留；real_address = paddr */
-    swapped  = 1,   /* 已换出；real_address = 槽位编码（待定） */
-    faulting = 2,   /* 正在抓取；等待者阻塞在 state 上 */
-    borrowed = 3,   /* 只读借用别名（private_file_t 树内）；real_address = 源 chunk*，非拥有 */
+    swapped  = 1,   /* 已换出；real_address = 槽位编码（含换入 on_dma 在途） */
+    faulting = 2,   /* 首次抓取、内容尚不可用；等待者阻塞在 busy 上 */
+    borrowed = 3,   /* 只读借用别名（private_file_t 树内）；real_address = 源 chunk*，非拥有；
+                     * 别名自身永不置 kOnDma，操作落到源 chunk */
 };
 
 namespace chunk_flags {
-inline constexpr uint16_t kDirty     = 1u << 0; // 逻辑 bit 0 -> 字位 12
-inline constexpr uint16_t kWriteback = 1u << 1; // 逻辑 bit 1 -> 字位 13
+inline constexpr uint16_t kDirty     = 1u << 0; // 逻辑 bit 0 -> 字位 12（D：相对背衬脏）
+inline constexpr uint16_t kOnDma     = 1u << 1; // 逻辑 bit 1 -> 字位 13（DMA 在途，统一旧 kWriteback/SWAPOUT/SWAP_IN）
 inline constexpr uint16_t kUptodate  = 1u << 2; // 逻辑 bit 2 -> 字位 14
-inline constexpr uint16_t kAccessed  = 1u << 3; // 逻辑 bit 3 -> 字位 15
+inline constexpr uint16_t kAccessed  = 1u << 3; // 逻辑 bit 3 -> 字位 15（A：CLOCK 引用位）
 inline constexpr uint16_t kDetached  = 1u << 4; // 逻辑 bit 4 -> 字位 16
 inline constexpr uint16_t kUsedMask  =
-    kDirty | kWriteback | kUptodate | kAccessed | kDetached;
+    kDirty | kOnDma | kUptodate | kAccessed | kDetached;
 inline constexpr uint16_t kReservedMask =
     static_cast<uint16_t>(0x0FFFu & ~kUsedMask); // 逻辑 bit 5..11 保留，恒 0
 } // namespace chunk_flags
@@ -68,7 +78,8 @@ struct chunk {
      * 布局 [0:5] order, [6:11] state, [12:23] flags, [24:63] 保留=0。 */
     uint64_t raw_meta = 0;
 
-    uint64_t real_address  = 0;   /* RESIDENT=paddr（chunk 基址）；SWAPPED=编码槽位（待定）；
+    uint64_t real_address  = 0;   /* RESIDENT（含 on_dma 写回/换出）=paddr（chunk 基址）；
+                                   * SWAPPED（含 on_dma 换入）=编码槽位（swap.hpp 编解码）；
                                    * BORROWED=源 inode chunk*（非拥有，见 chunk_borrow_source） */
     uint32_t map_count     = 0;   /* 当前映射此页的 PTE 数（按实际新增 PTE 记账，见 ummu_chunk_put）。
                                    * BORROWED 别名只记自己（private host）的 PTE 数，不继承到源 chunk。 */
@@ -76,6 +87,8 @@ struct chunk {
     uint32_t borrow_count  = 0;   /* 源 chunk 的借用引用计数：被 BORROWED 别名引用的次数；
                                    * >0 时不得迁移/回收/换出/释放（源 truncate/punch/reclaim 必须先清 alias）。
                                    * BORROWED 别名自身保持 0（它不计自己的借用引用）。 */
+    uint32_t dma_gen       = 0;   /* 最近一次 chunk_dma_begin 分配的 generation（0=初始保留）；
+                                   * 不复用/不回绕 0；在途与否看 kOnDma，不用 0 判断。 */
 
     constexpr uint8_t order() const noexcept
     {
@@ -139,6 +152,10 @@ static_assert(sizeof(chunk*) <= sizeof(uint64_t),
 static_assert(ummu::chunk_meta::kOrderMask == 0x3Full, "order bit range drift");
 static_assert(ummu::chunk_meta::kStateMask == 0xFC0ull, "state bit range drift");
 static_assert(ummu::chunk_meta::kFlagMask == 0xFFF000ull, "flag bit range drift");
+static_assert(ummu::chunk_flags::kUsedMask == 0x001Full,
+              "used flags must stay 5 bits (bit0..4)");
+static_assert(ummu::chunk_flags::kReservedMask == 0x0FE0u,
+              "reserved flags must stay bit5..11");
 
 /* BORROWED 别名 → 源 chunk 的集中解码入口；real_address 在其它状态下仍是
  * paddr / swap 槽编码，禁止绕过本函数直接把 BORROWED 的 real_address 当
@@ -148,6 +165,47 @@ inline chunk* chunk_borrow_source(const chunk& c) noexcept
     if (c.state() != ummu::chunk_state::borrowed || c.real_address == 0)
         return nullptr;
     return reinterpret_cast<chunk*>(static_cast<uintptr_t>(c.real_address));
+}
+
+/* DMA/fault 在途判据：等待者据此睡 page_wait，回收/换出/摘树据此跳过。
+ * 注意 BORROWED 别名自身不算 busy；调用方应按需要解到源 chunk 再判。 */
+constexpr bool chunk_is_busy(const chunk& c) noexcept
+{
+    return c.has_flag(ummu::chunk_flags::kOnDma) ||
+           c.state() == ummu::chunk_state::faulting;
+}
+
+/* 开始一次内部 DMA（写回/换出写/换入读/首次抓取读）：
+ *   · 调用方必须持 content_host_t::lock，并已校验 expect_state/precondition；
+ *   · kOnDma 必须未置（独占 latch）；成功时置 kOnDma、递增 dma_gen（跳过 0）、
+ *     pin_count++（寿命钉），把本次 generation 写入 *out_gen；
+ *   · 失败返回 false 且不修改任何字段（不产生 pin/flag）。 */
+inline bool chunk_dma_begin(chunk* c, ummu::chunk_state expect_state,
+                            uint32_t* out_gen) noexcept
+{
+    if (c == nullptr || out_gen == nullptr) return false;
+    if (c->state() != expect_state) return false;
+    if (c->has_flag(ummu::chunk_flags::kOnDma)) return false;
+    uint32_t next = c->dma_gen + 1u;
+    if (next == 0u) next = 1u;                 /* 回绕也不占用保留值 0 */
+    c->dma_gen = next;
+    c->add_flag(ummu::chunk_flags::kOnDma);
+    ++c->pin_count;
+    *out_gen = next;
+    return true;
+}
+
+/* 结束一次内部 DMA：校验 kOnDma 与 generation 均匹配后才清位并还 pin。
+ * 调用方必须持 content_host_t::lock。返回 false 表示状态/gen 不匹配（迟到或
+ * 重复 wait），不修改任何字段；调用方不得据 false 再做状态提交。 */
+inline bool chunk_dma_end(chunk* c, uint32_t gen) noexcept
+{
+    if (c == nullptr || gen == 0u) return false;
+    if (!c->has_flag(ummu::chunk_flags::kOnDma) || c->dma_gen != gen)
+        return false;
+    c->clear_flag(ummu::chunk_flags::kOnDma);
+    if (c->pin_count > 0u) --c->pin_count;
+    return true;
 }
 
 /* 返回 chunk 覆盖范围的物理基址；BORROWED 解引用源 chunk（源非 RESIDENT

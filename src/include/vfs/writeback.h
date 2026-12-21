@@ -5,7 +5,7 @@
  *
  * 职责：提供与具体后端解耦的页缓存状态机驱动——
  *   · vfs_host_writeback_range：按 host 偏移区间 [off_lo, off_hi) 扫描 PTE
- *     dirty 位补标脏，再按 sync 协议（kDirty/kWriteback/pin 快照 → 锁外
+ *     dirty 位补标脏，再按 sync 协议（kDirty/kOnDma+dma_gen/pin 快照 → 锁外
  *     ops->sync → 回锁收尾）分批回写；
  *   · vfs_host_evict_chunk：单 chunk 驱逐（干净页摘树 + 释放帧；脏页先按
  *     sync 协议回写成功再丢；busy/BORROWED 拒绝，失败不丢帧）。
@@ -19,8 +19,8 @@
  *     AddressSpace::scan_clear_pte_dirty（TLB shootdown）。
  *   · host.lock 内只做页树查找 / flags / pin 快照与摘树；kblk / FPA 分配释放 /
  *     AddressSpace / 睡眠一律在锁外。
- *   · sync 回调以「c 已 pin、kWriteback 已置、kDirty 已清」的协议调用，且
- *     调用方不持 host.lock；失败恢复 kDirty/清 kWriteback/还 pin，并返回首错。
+ *   · sync 回调以「c 已 pin、kOnDma 已置、kDirty 已清」的协议调用，且
+ *     调用方不持 host.lock；失败恢复 kDirty/清 kOnDma/还 pin，并返回首错。
  *   · 失败返回负 errno（优先透传 ops->sync / mark_dirty 的首错；参数错误
  *     -EINVAL；首错为 -EIO 时已处理部分保持生效）。
  * ──────────────────────────────────────────────────────────────────────── */
@@ -33,10 +33,10 @@
 /* 按 host 区间 [off_lo, off_hi) 回写脏页：
  *   1) 先调 ummu_mark_dirty_from_ptes(host, off_lo, off_hi) 补抓 PTE D 位；
  *   2) host.lock 内分批收集候选（RESIDENT && real_address!=0 && kDirty &&
- *      !kWriteback，且与区间相交）；锁内清 kDirty、置 kWriteback、pin++；
+ *      !kOnDma，且与区间相交）；锁内清 kDirty、置 kOnDma、pin++；
  *   3) 放锁逐个调 host->ops->sync(host, off, c)；
- *   4) 成功回锁清 kWriteback、pin--（不清 I/O 期间新置的 kDirty）；失败清
- *      kWriteback、恢复 kDirty、pin--，记录首错，继续处理后续候选；
+ *   4) 成功回锁清 kOnDma、pin--（不清 I/O 期间新置的 kDirty）；失败清
+ *      kOnDma、恢复 kDirty、pin--，记录首错，继续处理后续候选；
  *   5) 循环分批直到区间扫完，返回首错或成功（无 sync 回调时 no-op 成功）。
  * 区间边界按页向下/向上取整；off_lo >= off_hi 成功空操作。 */
 int vfs_host_writeback_range(content_host_t* host,
@@ -44,10 +44,10 @@ int vfs_host_writeback_range(content_host_t* host,
 
 /* 单 chunk 驱逐（off 为 page_index key / chunk 基址，4K 对齐）：
  *   · 先对该 chunk 覆盖范围做 PTE D 扫描标脏（ummu_mark_dirty_from_ptes）；
- *   · host.lock 内校验：不存在 → 成功空操作；kWriteback / pin_count!=0 /
+ *   · host.lock 内校验：不存在 → 成功空操作；kOnDma / pin_count!=0 /
  *     BORROWED / 非 RESIDENT → 拒绝并返回错误，树/帧/flags 不变；
- *   · 脏页：按回写协议清 kDirty/置 kWriteback/pin++ → 锁外 sync → 成功回锁
- *     清 kWriteback/pin-- 后继续；失败恢复 kDirty/清 kWriteback/pin-- 并返回
+ *   · 脏页：按回写协议清 kDirty/置 kOnDma/pin++ → 锁外 sync → 成功回锁
+ *     清 kOnDma/pin-- 后继续；失败恢复 kDirty/清 kOnDma/pin-- 并返回
  *     错误，绝不先丢帧（R-09）；
  *   · 干净页（或脏页写回成功后）：复核仍可回收且无新脏/新 pin，host.lock 内
  *     erase(off) 摘树，锁外 FreePagesAllocator::free(pa, bytes, exact=true)

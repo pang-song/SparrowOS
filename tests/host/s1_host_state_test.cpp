@@ -6,7 +6,7 @@
 //   B-H05 PTE D 扫描补抓（宿主可编译替身 AS 验证编排）：D vpn 记录/清 D/
 //         TLB 失效被调、host offset 换算置 kDirty、无 D 不误标、批量 cursor、
 //         未映射跳过、大页错误停止并透传；
-//   B-H06 回写状态机：sync 前 kDirty 清/kWriteback/pin、成功清 writeback/pin
+//   B-H06 回写状态机：sync 前 kDirty 清/kOnDma/pin、成功清 writeback/pin
 //         不清 I/O 期间新 dirty、失败恢复 dirty/清 writeback/pin、跳过非 dirty、
 //         多批（>16）循环；
 //   B-H07(evict 部分) 干净丢弃/脏页先 sync 再丢/写回失败不丢/busy(pin,
@@ -157,7 +157,7 @@ int fake_sync(content_host_t* h, uint64_t off, chunk* c)
     g_sync->pin_seen = g_sync->pin_seen || (c->pin_count > 0);
     g_sync->writeback_seen =
         g_sync->writeback_seen ||
-        c->has_flag(ummu::chunk_flags::kWriteback);
+        c->has_flag(ummu::chunk_flags::kOnDma);
     g_sync->dirty_cleared_seen =
         g_sync->dirty_cleared_seen ||
         !c->has_flag(ummu::chunk_flags::kDirty);
@@ -491,11 +491,11 @@ void test_bh06_writeback_state_machine()
           "BH06: success writeback returns ok");
     check_u64(ctx.calls, 1, "BH06: sync called once");
     check(ctx.pin_seen && ctx.writeback_seen && ctx.dirty_cleared_seen,
-          "BH06: sync context pin+kWriteback set, kDirty cleared");
+          "BH06: sync context pin+kOnDma set, kDirty cleared");
     check(!ctx.first_word.empty() && ctx.first_word[0] == magic,
           "BH06: sync sees frame data");
     check(!c0->has_flag(ummu::chunk_flags::kDirty) &&
-              !c0->has_flag(ummu::chunk_flags::kWriteback),
+              !c0->has_flag(ummu::chunk_flags::kOnDma),
           "BH06: success clears dirty/writeback");
     check_u64(c0->pin_count, 0, "BH06: success returns pin to 0");
 
@@ -512,7 +512,7 @@ void test_bh06_writeback_state_machine()
     check_u64(ctx.calls, 2, "BH06: sync called for concurrent dirty");
     check(c0->has_flag(ummu::chunk_flags::kDirty),
           "BH06: new dirty during I/O preserved");
-    check(!c0->has_flag(ummu::chunk_flags::kWriteback),
+    check(!c0->has_flag(ummu::chunk_flags::kOnDma),
           "BH06: writeback cleared after concurrent dirty");
     check_u64(c0->pin_count, 0, "BH06: pin returned after concurrent dirty");
     /* 下一次回写应写回这份新脏。 */
@@ -531,8 +531,8 @@ void test_bh06_writeback_state_machine()
     check_u64(ctx.calls, 4, "BH06: sync called on failure path");
     check(c0->has_flag(ummu::chunk_flags::kDirty),
           "BH06: failure restores kDirty");
-    check(!c0->has_flag(ummu::chunk_flags::kWriteback),
-          "BH06: failure clears kWriteback");
+    check(!c0->has_flag(ummu::chunk_flags::kOnDma),
+          "BH06: failure clears kOnDma");
     check_u64(c0->pin_count, 0, "BH06: failure returns pin to 0");
     ctx.fail = false;
     check(vfs_host_writeback_range(h, 0, kPage) == 0,
@@ -556,7 +556,7 @@ void test_bh06_writeback_state_machine()
     bool all_clean = true;
     for (chunk* c : cs) {
         if (c == nullptr || c->has_flag(ummu::chunk_flags::kDirty) ||
-            c->has_flag(ummu::chunk_flags::kWriteback) ||
+            c->has_flag(ummu::chunk_flags::kOnDma) ||
             c->pin_count != 0) {
             all_clean = false;
         }
@@ -646,7 +646,7 @@ void test_evict()
     check(find_chunk(h, kPage) == c2, "evict: failure keeps same chunk");
     check(c2->has_flag(ummu::chunk_flags::kDirty),
           "evict: failure restores dirty");
-    check(!c2->has_flag(ummu::chunk_flags::kWriteback),
+    check(!c2->has_flag(ummu::chunk_flags::kOnDma),
           "evict: failure clears writeback");
     check_u64(c2->pin_count, 0, "evict: failure returns pin");
     check_u64((uint64_t)g_host_fpa_frames_outstanding, (uint64_t)frames0 + 1,
@@ -658,19 +658,19 @@ void test_evict()
     check_u64((uint64_t)g_host_fpa_frames_outstanding, (uint64_t)frames0,
               "evict: retry frees frame");
 
-    /* 4) busy 跳过：kWriteback / pin_count!=0 拒绝且不改状态。 */
+    /* 4) busy 跳过：kOnDma / pin_count!=0 拒绝且不改状态。 */
     chunk* c3 = load_zero_chunk(h, 0);
     check(c3 != nullptr, "evict: busy chunk loaded");
-    set_flag_under_lock(h, c3, ummu::chunk_flags::kWriteback, true);
+    set_flag_under_lock(h, c3, ummu::chunk_flags::kOnDma, true);
     check(vfs_host_evict_chunk(h, 0) == -EFAULT,
-          "evict: kWriteback busy rejected");
+          "evict: kOnDma busy rejected");
     check(tree_count(h) == 1 && find_chunk(h, 0) == c3,
-          "evict: kWriteback busy keeps chunk");
-    check(c3->has_flag(ummu::chunk_flags::kWriteback),
-          "evict: kWriteback flag untouched on reject");
+          "evict: kOnDma busy keeps chunk");
+    check(c3->has_flag(ummu::chunk_flags::kOnDma),
+          "evict: kOnDma flag untouched on reject");
     check_u64((uint64_t)g_host_fpa_frames_outstanding, (uint64_t)frames0 + 1,
-              "evict: kWriteback reject keeps frame");
-    set_flag_under_lock(h, c3, ummu::chunk_flags::kWriteback, false);
+              "evict: kOnDma reject keeps frame");
+    set_flag_under_lock(h, c3, ummu::chunk_flags::kOnDma, false);
     {
         spinlock_interrupt_about_guard g(h->lock);
         ++c3->pin_count;
@@ -725,14 +725,14 @@ void test_bh11_meta_invariants()
     c.add_flag(ummu::chunk_flags::kAccessed);
     c.add_flag(ummu::chunk_flags::kDetached);
     check(!c.has_flag(ummu::chunk_flags::kDirty) &&
-              !c.has_flag(ummu::chunk_flags::kWriteback),
+              !c.has_flag(ummu::chunk_flags::kOnDma),
           "BH11: dirty/writeback initially clear");
 
     /* 回写状态机使用到的位转换不得破坏 order/state/保留区。 */
     c.add_flag(ummu::chunk_flags::kDirty);
     c.clear_flag(ummu::chunk_flags::kDirty);
-    c.add_flag(ummu::chunk_flags::kWriteback);
-    c.clear_flag(ummu::chunk_flags::kWriteback);
+    c.add_flag(ummu::chunk_flags::kOnDma);
+    c.clear_flag(ummu::chunk_flags::kOnDma);
     c.add_flag(ummu::chunk_flags::kDirty);
     check_u64(c.order(), 3, "BH11: order preserved across flag ops");
     check(c.state() == ummu::chunk_state::resident,
@@ -756,7 +756,7 @@ void test_bh11_meta_invariants()
     c2.set_order(7);
     c2.set_state(ummu::chunk_state::swapped);
     c2.add_flag(ummu::chunk_flags::kDirty |
-                ummu::chunk_flags::kWriteback |
+                ummu::chunk_flags::kOnDma |
                 ummu::chunk_flags::kUptodate |
                 ummu::chunk_flags::kAccessed |
                 ummu::chunk_flags::kDetached);
