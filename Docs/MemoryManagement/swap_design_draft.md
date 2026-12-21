@@ -1,8 +1,21 @@
 # swap 设计草案（对象页模型下的换出/换入）
 
-> 草案 — 2026-12-13 初稿。
+> 草案 — 2026-12-13 初稿；2026-12-21 增补回收策略 / `mem_wiring` 约定。
 > **这是 draft，不是契约。** 未过编译 / 未过测试 / 未冷却，设计方一句话即可覆盖。
 > 决策上下文进 git log；本文件只写「swap 在 content_tree/chunk 模型上怎么长」。
+>
+> 2026-12-21 设计方拍板（与 `content_tree_draft.md` §3 / §8 / §9 / §14 同步）：
+> 1. 每棵 `content_tree` 带 publish 前定值、之后只读的 `reclaim_policy`
+>    （`writeback_drop` / `swapout`），声明本树脏页写回还是换出及 clean 页同行口径；
+>    `content_host_ops` 仍按宿主类型绑定，不按 fs 绑定（tmpfs 与 RavenFS 同
+>    `CONTENT_INODE` class，靠各自树的 policy 区分）。
+> 2. 树级回收统一由 `content_host_ops::mem_wiring(h, budget_pages, out_reclaimed)`
+>    驱动：外部安排压力/预算/生命周期与外围锁、读写信号量；内部用公共 CLOCK 近似
+>    helper 按 policy + 宿主 eligibility 选 victim 并执行换出/丢弃。
+> 3. `private_file_t` 只换出自己拥有的 owned RESIDENT 私有页，**跳过 BORROWED alias**；
+>    源 inode 侧跳过 `borrow_count > 0` 的 chunk，避免换出正被只读借用的源帧。
+> 4. 外部不持 `host.lock` 跨回调，`i_rwsem` 不跨整段换出块 I/O；首版 `map_count > 0`
+>    的映射页直接跳过，等 unmap-first + TLB shootdown 协议落地再放开。
 >
 > 关联：
 > - `Docs/MemoryManagement/content_tree_draft.md`（页元数据唯一真值；C1 / C5 / C11 / §9 遍历口径）
@@ -147,8 +160,12 @@ struct chunk {
 ```c
 struct content_tree {
     ...
+    uint8_t      klass;
+    uint8_t      reclaim_policy; // 草案：writeback_drop / swapout；publish 前定值，之后只读
+    ...
     page_index_t pages;
-    WaitQueue    page_wait;   // 草案：FAULTING / SWAP_IN / SWAPOUT 的等待者
+    WaitQueue    page_wait;      // 草案：FAULTING / SWAP_IN / SWAPOUT 的等待者
+    // 每树 CLOCK 游标（形态待细化，见 content_tree_draft.md §9）
 };
 ```
 
@@ -323,8 +340,9 @@ v5 的 `order_return` 已拒「双重释放 / 还进更大的空闲块 / 还一�
 
 ## 6. 换出（swap-out）与「另一核正在访问」的竞态
 
-`kswapd` 的 shrinker 选中一个 anon chunk 后。**先拆映射、再写盘**（unmap-first）：这样
-写 swap 期间没有任何核能直接碰这块帧。
+宿主 `mem_wiring`（`swapout` 树，由外部 shrinker 经 §9 契约调用）用公共 CLOCK helper
+选中一个 anon chunk 后。**先拆映射、再写盘**（unmap-first）：这样写 swap 期间没有任何核能
+直接碰这块帧。
 
 ```
 1. 锁 host：
@@ -411,37 +429,79 @@ pages.find(off):
 
 ---
 
-## 8. file 页（bdev / RavenFS）复制回收，不占 swap 槽
+## 8. 回收策略与 file 页（bdev / RavenFS）复制回收，不占 swap 槽
 
-| 页类 | 回收动作 | 是否占 slot |
-|---|---|---|
-| anon（pure_mem_t / tmpfs / private_file 播种后） | 换出到 swap | ✅ |
-| bdev 页缓存 / RavenFS（file 页） | 干净 → **丢弃**（删 chunk、放帧，再 fault 重读）；脏 → 先 `sync` 回写背衬，再丢 | ❌ |
+### 8.1 每树策略 `reclaim_policy`（2026-12-21 拍板）
+
+`content_tree` 带 publish 前定值、之后只读的 `reclaim_policy`：
+
+| 宿主 / 后端 | `reclaim_policy` | 回收动作（`mem_wiring` 内） | 是否占 slot |
+|---|---|---|---|
+| `pure_mem_t` / `private_file_t` / tmpfs inode（RAM 背衬） | `swapout` | RESIDENT（clean/dirty）→ 换出到 swap，保留 SWAPPED 记录 | ✅ |
+| bdev 页缓存 / RavenFS inode（文件背衬） | `writeback_drop` | clean → **丢弃**（删 chunk、放帧，再 fault 重读）；dirty → 先 `sync` 回写背衬，再丢 | ❌ |
+
+- `content_host_ops` 仍按宿主类型绑定、不按 fs 绑定；`reclaim_policy` 解决同一
+  `CONTENT_INODE` class 下 tmpfs（swapout）与 RavenFS（writeback_drop）的策略差异。
+  策略字段在树 publish 前由具体后端写一次，之后只读；kswapd 不查 fs 类型。
+- 宿主的 `mem_wiring` 必须按自身 eligibility 过滤：`private_file_t` **只换出 owned
+  RESIDENT 私有页，跳过 `BORROWED` alias**（alias 不拥有帧，`real_address` 是源
+  chunk*，撤销/归还 borrow 归源 inode 失效路径）；源 inode 的 `mem_wiring`（如 tmpfs）
+  跳过 `borrow_count > 0` 的 chunk，避免换出/释放正被只读借用的源帧。
+- 任何宿主都跳过 `pin_count > 0`、在途 `WRITEBACK`/`SWAPOUT`/`SWAP_IN`/`FAULTING`，
+  以及首版未做 unmap-first 时的 `map_count > 0` 映射页。
+
+### 8.2 文件页动作
 
 - file 页没有「槽」：数据本来就在块设备的固定位置，丢弃即可，重 fault 重读。
 - `sync(chunk)`：置 `WRITEBACK` → 放锁 → 写块设备 → 完成清 `DIRTY|WRITEBACK`；state 仍 RESIDENT。
-- `evict(chunk)`：`DIRTY` 时不直接回收（本轮跳过或先 `sync` 下轮再丢）；干净且 `!pin && !WRITEBACK`
-  → 删 chunk + 放帧。
+- `mem_wiring` 对 `writeback_drop` 树：dirty 页先 `sync` 成功后再 drop，失败保留 `kDirty`
+  不丢帧；clean 且 `!pin && !WRITEBACK` → 删 chunk + 放帧。
 
-> 这与 `content_tree_draft.md` 的 C10 一致：`INODE`(RavenFS) 有 `sync`；`ANON/PRIVATE_FILE`
-> 的 `sync` 可为空、`evict` 必须换出。
+> 这与 `content_tree_draft.md` 的 C10 一致：文件背衬（RavenFS/bdev）
+> `reclaim_policy=writeback_drop` 且 `sync` 非空；RAM 背衬（`pure_mem_t` /
+> `private_file_t` / tmpfs）`reclaim_policy=swapout`。旧 `content_host_ops::evict` 槽
+> 不再作为树级回收入口，规划收口为 `mem_wiring` 内部单 chunk helper 或删除。
 
 ---
 
-## 9. kswapd 收缩入口（只挑 victim + 调 ops）
+## 9. kswapd 收缩入口与 `mem_wiring` 契约
 
 ```
-kswapd_shrink(nr):
-  遍历 content_tree 全局存活链（reg_next）
-  → 每 host 取候选链游标，挑 victim chunk
-  → 跳过 SWAPPED / FAULTING / SWAP_IN / SWAPOUT / pin_count>0 / WRITEBACK
-  → host->ops->evict(h, c)     // anon → 换出；file → 丢弃/写回
-  → 每轮预算上限，超预算让出
+外部（kswapd / 压力驱动 / 宿主类型 shrinker）:
+  kswapd_shrink(nr):
+    遍历 content_tree 全局存活链（reg_next，每轮带游标、受总预算约束）
+    → host = tree->host，先取生命周期引用保活
+    → 按宿主类型契约安排外围锁 / 读写信号量（不持 host.lock）
+    → rc = host->ops->mem_wiring(host, budget_pages, &reclaimed)
+    → 释放外围锁；按已回收页数推进预算、超预算让出
+
+宿主 mem_wiring（宿主类型实现 + 公共 CLOCK 近似 helper）:
+  switch (tree.reclaim_policy):
+    swapout:
+      跳过非 RESIDENT / SWAPPED / FAULTING / SWAP_IN / SWAPOUT /
+        pin_count>0 / WRITEBACK / borrow_count>0 / map_count>0（首版）/
+        private_file 自身 BORROWED alias
+      CLOCK 二次机会扫描 kAccessed → 置 SWAPOUT latch → 放锁
+      → 按 §6 换出（unmap-first + shootdown + kblk 写 → 翻 SWAPPED + 放帧）
+    writeback_drop:
+      clean → 摘 chunk + 放帧丢弃；dirty → sync 成功后 drop；在途/失败不丢帧
 ```
 
 - 水位 / 预算 / 单 kswapd 沿用 `content_tree_draft.md` §9 与对象化草案 §6/§13。
-- `evict` 是宿主的事：anon 宿主的 `evict` 调 swap-out；file 宿主的 `evict` 丢弃/写回。
-  kswapd 不关心底层是 swap 还是磁盘。
+- 树级回收是 `mem_wiring` 的事：内部按 `tree.reclaim_policy` + 本宿主 eligibility
+  分派换出或写回/丢弃；kswapd 不关心底层是 swap 还是磁盘，也不按 class 或 fs 猜策略。
+- 公共 CLOCK helper 负责 `kAccessed` 二次机会与 per-tree 游标；各宿主 callback 不复制
+  整套循环。`kAccessed` 需由 fault/map/读写命中等访问路径置位（当前仓库无写者，
+  落地前置项），clock 扫描时清位决定是否降级。
+- **锁 / 读写信号量归属（2026-12-21 拍板）**：外部安排外围锁或读写信号量，
+  `mem_wiring` 内部只在短临界区取 `host.lock`；**外部不持 `host.lock` 跨回调**，
+  回调内不得持 `host.lock` 睡眠或发 I/O。通用 kswapd 不能按 class 硬猜 `i_rwsem`：
+  要么宿主类型提供外围 reclaim lock/unlock 钩子，要么按子系统拆 shrinker（VFS
+  inode shrinker 自己持 `i_rwsem` 调 inode `mem_wiring`，anon/private 不需要 rwsem）。
+  `i_rwsem` 不得跨整段换出块 I/O 长持；外围锁只覆盖候选收集/状态切换窗口，I/O 由
+  chunk pin / `SWAPOUT` latch / `kWriteback` 保护（或 trylock + 版本复核）。
+- 旧 `content_host_ops::evict` 槽不再作为 kswapd 的树级分派入口（语义与文件页 drop /
+  `mem_wiring` 重叠，规划收口）；`sync` 保留为写回机制。
 - 唤醒/停止：低水位唤醒 kswapd，高水位停；口径与 `/proc/meminfo`、kshell `meminfo` 同源。
 
 ---
@@ -486,6 +546,8 @@ kswapd_shrink(nr):
 5. **锁序先成文再写代码**：`swap_area.lock`、`host.lock`、`AddressSpace.lock` 的先后次序
    写进 `Docs/LockDiscipline.md`（锁改动同 commit 同步）。草案方向：
    `host.lock` 与 `swap_area.lock` **不嵌套**（先 host 下 state、放锁，再 area 下位图）。
+   外围锁 / 读写信号量由外部按宿主类型契约安排，**不持 `host.lock` 跨 `mem_wiring` 回调**，
+   `i_rwsem` 不跨整段换出块 I/O 长持；`reclaim_policy` publish 后只读，读取无需锁。
 6. **TLB shootdown 约束**（TLB v4 R1/R3）：只在 kswapd 线程态、不持任何 IF=0 自旋锁、
    等待段 IF=1 时调用；`#PF` / 中断 / panic 路径禁止调。换出流程按 §6 分四段：
    host.lock 收集 → 逐 AS 短临界区拆 PTE → 放全部锁后同步 shootdown → I/O。
@@ -509,6 +571,12 @@ kswapd_shrink(nr):
 7. swap 页不进页缓存；swap 元数据（extent 表、BCB 位图）pin 住不可换出。
 8. `SWAPPED` chunk 记录必须保留在 `pages` 里，直到换入或 teardown。
 9. 锁序变更同 commit 同步 `Docs/LockDiscipline.md`。
+10. 回收策略按 `tree.reclaim_policy` + 宿主类型 `mem_wiring` 分派；不得按 class/fs
+    猜换出还是写回，也不得为 fs 另起 `content_host_ops` 表。
+11. `private_file_t` 的 BORROWED alias 永不参与换出；源 inode 的 chunk `borrow_count>0`
+    时不得换出/释放（撤销借用归源 inode 失效路径）。
+12. `mem_wiring` 是树级唯一外部回收驱动；外部不持 `host.lock` 跨回调，`i_rwsem` 不跨
+    整段换出块 I/O 长持。首版 `map_count>0` 跳过。
 
 ---
 
@@ -529,6 +597,10 @@ kswapd_shrink(nr):
    `pswpin/pswpout` 有数；与 kshell `meminfo` 同源（0.2.7 收口到 `/proc`）。
 7. **边界**：压力止于 swap 容量内，**不触发 OOM**（OOM 0.4）；`swapoff` 不在本刀验。
 8. **回归**：TCG `##KSH_READY##`、无 PANIC、前序切片全绿。
+9. **策略隔离与借用保护**：同一 `CONTENT_INODE` class 下 tmpfs 页（`swapout`）走换出、
+   RavenFS/bdev 页（`writeback_drop`）走丢弃/写回，各按 `tree.reclaim_policy` 生效；
+   `private_file_t` 的 BORROWED alias 不被 swapout，源 inode `borrow_count>0` 的 chunk
+   不被换出；映射页 `map_count>0` 首版不被驱逐。
 
 ---
 
@@ -543,6 +615,13 @@ kswapd_shrink(nr):
 - **构造按「掐头去尾 + 非 2 的幂」处理**：`M=ceil_log2(head+nr_slots)`，区间外叶子置
   occupied，走 `inherit_init → fold_up_from_leaves`，见 §4.5。
 - **释放带护栏**：阶 / 对齐 / 是否落在可用区间 / v5 内部三道防线，缺一不可，见 §4.5。
+- **回收策略与树级入口（2026-12-21）**：`content_tree` 增加 `reclaim_policy`
+  （`writeback_drop` / `swapout`，publish 前定值、之后只读）；`content_host_ops`
+  仍按宿主类型绑定、不按 fs 绑定。树级回收统一 `mem_wiring(h, budget_pages,
+  out_reclaimed)`：外部安排压力/预算/生命周期与外围锁、读写信号量，内部公共
+  CLOCK helper 按 policy + 宿主 eligibility 选 victim；`private_file_t` 跳过
+  BORROWED alias，源 inode 跳过 `borrow_count>0` 的 chunk；`sync` 留作写回机制，
+  旧 `evict` 槽收口。
 
 **仍待拍板**
 
@@ -553,8 +632,10 @@ kswapd_shrink(nr):
    0.2 单区够；更大 swap 要多区吗？
 4. **`swap_area` 头**：是否在槽 0 写 swap magic/version/uuid 防呆（类似 Linux swap
    signature）？0.2 可先靠 boot.cfg 指定窗口、不写头。
-5. **`chunk.flags` / 新 state 落地时机**：按本文改 `chunk.h` + `content_tree.h`（加 wait 字段），
-   还是先在 draft 冻结一轮再动代码。
+5. **`chunk.flags` / 新 state 落地时机**：按本文改 `chunk.h` + `content_tree.h`（加
+   `reclaim_policy`/wait 字段与每树 CLOCK 游标），还是先在 draft 冻结一轮再动代码。
+   仍需细化的实现细节：CLOCK 游标具体字段形态、`kAccessed` 写者/清位精确点位、
+   `mem_wiring` 返回码细分、外部 reclaim lock 钩子与通用 kswapd 的接线形状。
 6. **等待队列粒度**：per-`content_tree`（建议）还是更细。
 7. **swap-in I/O 失败**：panic、返回 `-EIO` 交给 fault 杀掉进程，还是退化为零页（不建议）。
 8. **`swapoff` 何时补**：0.4 多进程/大 swap 时？还是永远只做 teardown 式。

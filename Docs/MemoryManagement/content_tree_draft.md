@@ -31,6 +31,13 @@
 >    `kemalloc`（jemalloc 剪枝移植）分配——小对象走 size-class slab、大对象走页粒度
 >    extent、按需增长，**没有定容池、没有「池耗尽」这个独立问题**（耗尽 = kemalloc
 >    `out_of_memory` → 负 errno）。kemalloc 正是为此前「大租户 chunk」需求移植的。
+> 12. **回收策略分 tree / ops 两层（2026-12-21 设计方拍板）**：`content_host_ops`
+>    仍按**宿主类型**绑定、不按 fs 绑定；每棵树在 `content_tree` 上带 publish 前
+>    定值、之后只读的 `reclaim_policy`（文件背衬 `writeback_drop` / RAM 背衬
+>    `swapout`），同时声明脏页写回还是换出与 clean 页同行口径。树级回收统一由
+>    `content_host_ops::mem_wiring` 驱动（内部用公共 CLOCK 近似 helper 做候选扫描），
+>    外部只负责压力/预算/生命周期与外围锁、读写信号量；`private_file_t` 的
+>    `BORROWED` alias 不参与换出，源 inode 侧跳过 `borrow_count>0` 的 chunk。
 >
 > 关联：
 > - `Docs/MemoryManagement/2026-12-04_对象化页面回收_draft.md`（host / handle / rmap /
@@ -50,8 +57,9 @@
 ## 0. 一句话
 
 > **content host（背衬宿主，以 Inode 为主，不排除其它类型）是「背衬 + 共享 + 反查」的持有者，
-> 独占一棵 content_tree；content_tree 是页元数据的唯一真值，装「对象内偏移 → chunk」，
-> 匿名与文件共用、只靠 class 区分；kswapd 遍历注册表里所有活树，按 host 的 ops 决定换出还是写回；
+> 独占一棵 content_tree；content_tree 是页元数据的唯一真值，装「对象内偏移 → chunk」+
+> 每树 `reclaim_policy`，匿名与文件共用、只靠 class 区分宿主类别；kswapd 遍历注册表里所有活树，
+> 经宿主类型绑定的 `mem_wiring` 按 `reclaim_policy` 执行换出/写回；
 > 一个物理页全局只属于一棵树；VMA 的 binding 直连 host，不再经过 proxy。**
 
 它顶替 Linux `address_space` + `struct page` 中心模型的「对象侧」那一半；
@@ -65,7 +73,7 @@
 |---|---|
 | **content host** | 背衬宿主，**以 `Inode` 为主，不排除其它类型**（`pure_mem_t` 无文件背衬的纯匿名、`private_file_t` 有 inode 背衬的私有）；独占一棵 content_tree，持共享/反查/策略 |
 | **content_tree** | 页元数据树：`object_offset(4K) → chunk`，带 class + host 反指 |
-| **class** | host 种类：`ANON / PRIVATE_FILE / INODE / BLOCK`（§8）；**回收策略看 ops，不看 class** |
+| **class** | host 种类：`ANON / PRIVATE_FILE / INODE / BLOCK`（§8）；**回收策略看 tree.reclaim_policy + host 类型 ops（mem_wiring），不看 class** |
 | **chunk** | 一「块」页记录（可 1 页或多页，见 §3.2）：偏移、物理地址/swap 槽、`order`、state、map_count、pin_count |
 | **binding** | `ummu_interval_t` ↔ host 的一次窗口映射（带 host 内偏移），双侵入链 |
 | **池（注册表）** | content_tree 的全局**存活链注册表**（供 kswapd 遍历）；描述符与 chunk 的内存本身走 **kemalloc** 按需分配（§4） |
@@ -111,7 +119,7 @@
 | 层 | 归属 | 负责 | 不负责 |
 |---|---|---|---|
 | VMA | `ummu_interval_t` | 权限 `prot`、绑定窗口、缺页入口 | 背衬、页状态 |
-| **host** | `Inode` 为主，`pure_mem_t` / `private_file_t` 等 | 背衬身份、**共享**（多 binding）、**反查**（rmap 链）、策略 ops、refcount | 具体页记录 |
+| **host** | `Inode` 为主，`pure_mem_t` / `private_file_t` 等 | 背衬身份、**共享**（多 binding）、**反查**（rmap 链）、宿主类型机制 ops、refcount（每树策略由 `content_tree.reclaim_policy` 声明） | 具体页记录 |
 | **页元数据真值** | **content_tree（池化）** | `object_offset → chunk`、state、map/pin、class、回收候选链 | 物理帧分配、共享/反查 |
 | 物理账本 | `page_frame_state_mgr` | 每 4K 帧的类型（free/kernel/user）与分配状态 | 「这页属于哪个 host」 |
 
@@ -130,7 +138,14 @@ enum content_class_t : uint8_t {
     CONTENT_BLOCK        = 3,  // 块设备 inode 窗口
 };
 
-// 读/换出/写回策略：函数指针表，不用 RTTI / 不做动态分派形状。
+// 每棵树的回收策略（2026-12-21 拍板）：publish 前由宿主/后端写一次，之后只读。
+// 与 class 正交（class 说「宿主是什么」，本字段说「这棵树怎么回收」）。
+enum content_reclaim_policy_t : uint8_t {
+    CONTENT_RECLAIM_WRITEBACK_DROP = 0, // 文件背衬：clean 丢弃；dirty sync 成功后丢弃
+    CONTENT_RECLAIM_SWAPOUT        = 1, // RAM 背衬：RESIDENT(clean/dirty) 换出，保留 SWAPPED 记录
+};
+
+// 机制表：函数指针表，不用 RTTI / 不做动态分派形状；**按宿主类型绑定，不按 fs 绑定**。
 // 命名 = content_host_ops（**不沿用 vm_object_ops**，见 §1.1）。
 struct content_host_ops {
     // 产出/取回 off 所在的 chunk：必要时从背衬读入并填 chunk。
@@ -138,19 +153,27 @@ struct content_host_ops {
     // 2026-12-12 起返回**页索引里的真身指针并 pin_count+1**（get-or-fill + pin），
     // 调用方写完 PTE 后必须 ummu_chunk_put(host, c, pte_new) 补 map_count 并解 pin。
     int (*fault)(content_host_t* h, uint64_t off, chunk** out);
-    // 回收：anon→换出到 swap；file clean→直接丢；脏页交 sync。返回是否已处理。
+    // 树级回收统一入口（2026-12-21 拍板）：外部只安排压力/预算/生命周期与外围锁、
+    // 读写信号量；本回调内部用公共 CLOCK 近似 helper 按 tree.reclaim_policy +
+    // 本宿主类别 eligibility 选 victim，单页动作走 sync/drop 或 swap-out。
+    // 调用方不持 host.lock；可睡眠；返回回收页数（>=0）或负 errno。
+    int (*mem_wiring)(content_host_t* h, uint32_t budget_pages,
+                      uint32_t* out_reclaimed);
+    // 旧 evict 槽（单 chunk 回收）规划收口：语义与 mem_wiring / 文件页 drop 重叠，
+    // 不再作为 kswapd 的树级分派入口；迁移完成后删除或降为 mem_wiring 内部 helper。
     int (*evict)(content_host_t* h, chunk* c);
-    // 写回：file 脏页落盘（RavenFS）；tmpfs 无 writeback（走 evict→swap）。
+    // 写回机制：file 脏页落盘（RavenFS/bdev）；tmpfs 无 writeback（走 swapout）。
     int (*sync)(content_host_t* h, chunk* c);
     int (*truncate)(content_host_t* h, uint64_t start, uint64_t len);
 };
 
-// 描述符：根 + 计数 + class + host 反指。真正重量在 chunk（§4）。
+// 描述符：根 + 计数 + class + 每树策略 + host 反指。真正重量在 chunk（§4）。
 struct content_tree {
     uint64_t        refcount = 0;   // host 持有数（当前恒为 1：host 唯一）
     uint64_t        nr_chunks = 0;
     uint8_t         klass    = CONTENT_ANON;
-    uint8_t         _pad[7];
+    uint8_t         reclaim_policy = CONTENT_RECLAIM_SWAPOUT; // publish 前定值，之后只读
+    uint8_t         _pad[6];
     content_host_t* host = nullptr;   // 非拥有反指：kswapd 据此取 ops（§5 C3）
     // 存活链分桶（§4）：reg_next 是桶内侵入指针，reg_bucket 删除时定位桶。
     content_tree*   reg_next = nullptr;
@@ -158,7 +181,7 @@ struct content_tree {
     // 页索引：object_offset → chunk，**藏在 page_index 接口后面**（§3.1）。
     // H1 阶段 = RBTree；H1.5 已换 Ktemplats::XArray，host / kswapd 只依赖接口。
     page_index_t    pages;
-    // 回收候选链 / 每树游标（形态待拍板，§9）。
+    // 回收候选链 / 每树 CLOCK 游标（形态待细化，§9）。
     spinlock_cpp_t  lock;       // 保护 pages / 候选链 / nr_chunks
 };
 
@@ -208,7 +231,7 @@ struct content_host_t {
     class = `PRIVATE_FILE`。**S2 起** `inode_t` 增加侵入式反指链 `i_private_files`
     （节点为 `private_file_t::i_src_link`，hooks 用 `offsetof` 回投；创建成功后入链、
     release 时幂等摘链、inode 销毁时链非空拒绝销毁）。链复用源 inode 的 `i_lock`
-    保护，供源 truncate / punch / 未来 evict 失效路径经
+    保护，供源 truncate / punch / 回收失效路径经
     `vfs_private_invalidate_borrowed_range` 找到所有私有映射；S2 尚无借用 alias，
     该入口对 owned 私有页为 no-op（D4 宽松政策保留已 CoW 页）。**S3a（2026-12-15）**：
     只读 `MAP_PRIVATE` 可建 `state=BORROWED` 别名（`real_address` 存源 chunk*，
@@ -353,14 +376,19 @@ H1.5 的准入（达不到就不合入，或回退）：
   - host refcount 归零 → 释放 tree（清 chunks、按 state 释放物理页/swap 槽）→ host 回收。
 - **C6 描述符与 chunk 分离**：注册表（+ kemalloc）管「有几棵树」，chunk 存储管「有几块」。
 - **C7 class 稳定**：class 表示 host 种类，一次设定不因换出/换入改变（ANON 换出再换入仍 ANON）；
-  跨类迁移（如 anon 转 file）视为新树，不做原地改类。**回收策略看 ops，不看 class**。
+  跨类迁移（如 anon 转 file）视为新树，不做原地改类。**回收策略看 tree.reclaim_policy 与
+  host 类型 ops（mem_wiring），不看 class**；`reclaim_policy` 在 publish 前定值、之后只读。
 - **C8 非页背衬 host**：BAR / GOP / 纯设备 fops **不建 content_tree（`tree == nullptr`）**，
   但仍**必须有 `rmap` + binding**——它们同样要被 unmap（teardown 靠 rmap 找 PTE），
   只是没有页记录。**`tree` 可空、`rmap` 不可空**。
 - **C9 播种不填源缓存**：`PRIVATE_FILE` 播种单次读、不回填源 inode 页缓存（§7.2，策略）。
-- **C10 class 与 ops 一致性**：class 与 ops 必须由 host 在**同一处**一起设置且互相自洽——
-  `INODE` 必须有 `sync`（写回）；`ANON / PRIVATE_FILE` 的 `sync` 可为空但 `evict` 必须换出；
-  `BLOCK` 首轮可不回收。出现「class=INODE 但 ops->evict 走 swap / ops->sync 为空」即违约。
+- **C10 class / policy / ops 一致性**：class 与 ops 必须由 host 在**同一处**一起设置且互相自洽；
+  `reclaim_policy` 在树 publish 前由具体后端写好、之后只读。文件背衬（RavenFS / bdev）
+  用 `CONTENT_RECLAIM_WRITEBACK_DROP` 且 `sync` 必须非空；RAM 背衬（`pure_mem_t` /
+  `private_file_t` / tmpfs）用 `CONTENT_RECLAIM_SWAPOUT`。同一 `CONTENT_INODE` class 下
+  tmpfs 与 RavenFS 的策略差别只由各自树的 `reclaim_policy` 表达，**不得**按 fs 分裂
+  `content_host_ops` 表或按 class 猜策略；`mem_wiring` 必须是宿主类型自有的执行入口。
+  出现「policy=writeback_drop 但 sync 为空」或「class=INODE 就假定走 swap」即违约。
 - **C11 fault 只产 chunk，不碰 MMU**：`host->ops->fault(off, out)` 只负责**产出/取回**覆盖 off 的
   chunk（可能阻塞做块 I/O 或换入）；**装 PTE、`map_count++`、登记 rmap、TLB** 全部由
   UMMU/#PF 做。host 不反向耦合页表。
@@ -430,17 +458,34 @@ miss 就地生成；RavenFS inode miss 走自己的 extent + 块 I/O + 页缓存
 
 ---
 
-## 8. class 字段（host 种类）
+## 8. class 字段（host 种类）、回收策略与 mem_wiring
 
-| class | host | 背衬 | 回收路径（由 ops 决定） |
+| class | host | 背衬 | 默认 `reclaim_policy`（由树字段决定） |
 |---|---|---|---|
-| `ANON` | pure_mem_t | 无任何文件背衬（纯匿名） | evict → 换出到 swap |
-| `PRIVATE_FILE` | private_file_t | 有 inode 背衬的私有写段（uelf RW），播种后 chunk 为私有 | evict → 换出到 swap |
-| `INODE` | Inode | tmpfs 内存 / RavenFS 磁盘 | tmpfs：evict→swap；RavenFS：clean 丢 / dirty sync 回写 |
-| `BLOCK` | Inode | 块设备窗口 | 一般不回收（首轮） |
+| `ANON` | pure_mem_t | 无任何文件背衬（纯匿名） | `swapout` |
+| `PRIVATE_FILE` | private_file_t | 有 inode 背衬的私有写段（uelf RW），播种后 chunk 为私有 | `swapout`（仅 owned RESIDENT；BORROWED alias 跳过） |
+| `INODE` | Inode | tmpfs 内存 / RavenFS 磁盘 | tmpfs 设 `swapout`；RavenFS 设 `writeback_drop` |
+| `BLOCK` | Inode | 块设备窗口 | `writeback_drop`（首轮可暂不回收） |
 
-- class 定 host 种类；**换出 vs 写回由 `host->ops` 决定**（tmpfs 与 RavenFS 同为 INODE，
-  ops 不同即策略不同——这正是要 host 的原因）。C10 强制 class/ops 自洽。
+- class 定 host 种类，**不用于挑回收策略**；`content_host_ops` 按宿主类型绑定、
+  **不按 fs 绑定**。同一 `CONTENT_INODE` class 下 tmpfs 与 RavenFS 的差别由每棵树
+  `reclaim_policy` 声明：`swapout` 走换出，`writeback_drop` clean 丢弃 / dirty 先
+  `sync` 再丢。C10 强制 class / policy / ops 自洽。
+- `reclaim_policy` 在树 publish 前写一次、之后只读；kswapd 与通用 helper 读它，
+  不反向查 fs 类型或 sb 私有字段。
+- 树级回收统一入口 = `content_host_ops::mem_wiring`：外部只安排压力/预算/生命周期
+  与外围锁、读写信号量；回调内部通过公共 CLOCK 近似 helper 扫 `kAccessed` + per-tree
+  游标选 victim，按 `reclaim_policy` 与宿主 eligibility 执行单页回收（`sync`+drop 或
+  swap-out）。`sync` 保留为写回机制；旧 `evict` 单 chunk 槽与 `mem_wiring` 语义重叠，
+  规划收口（不再作为 kswapd 的树级入口）。
+- 各宿主 eligibility 硬规则：
+  - `private_file_t` 只换出自己真正拥有的 owned RESIDENT 私有页；`BORROWED` alias
+    （`real_address` 为源 chunk*，不拥有帧）一律跳过，撤销/归还 borrow 归源 inode
+    的失效路径；
+  - 源 inode 的 `mem_wiring`（例如 tmpfs）跳过 `borrow_count > 0` 的 chunk，避免
+    换出/释放正被 private alias 只读借用的源帧；
+  - 任何宿主都跳过 `pin_count > 0`、在途 `WRITEBACK`/`SWAPOUT`/`SWAP_IN`/`FAULTING`
+    与 `map_count > 0`（unmap-first + TLB shootdown 协议落地前首版直接跳过映射页）。
 - `PRIVATE_FILE` 单独成 host 类型 + class：它**有 inode 背衬**（源 inode），与无背衬的
   `pure_mem_t` 是两种 host；分开也让 `/proc/meminfo` 能把「私有文件背衬写段」与「纯匿名」
   分开统计，便于验收 eager 播种的代价。
@@ -448,20 +493,48 @@ miss 就地生成；RavenFS inode miss 走自己的 extent + 块 I/O + 页缓存
 
 ---
 
-## 9. kswapd 统一遍历
+## 9. kswapd 统一遍历与 mem_wiring 契约
 
 ```
-for tree in 池.存活链(每轮带游标、受总预算约束):
-    host = tree->host
-    候选 = tree 的回收链（按 map_count / pin_count / state 过滤）
-    选 victim → host->ops->evict(host, c):
-        ANON / PRIVATE_FILE / INODE(tmpfs)  → 换出到 swap
-        INODE(RavenFS) clean → 丢弃；dirty → ops->sync 写回
-        BLOCK → 首轮不回收
-    → 改 rmap 里所有 PTE → 更新 chunk.state
+外部（kswapd / 压力驱动 / 宿主类型 shrinker）:
+  for tree in 池.存活链(每轮带游标、受总预算约束):
+      host = tree->host   // 先取生命周期引用保活
+      安排外围锁 / 读写信号量（按宿主类型契约；不持 host.lock）
+      rc = host->ops->mem_wiring(host, budget_pages, &reclaimed)
+      // 释放外围锁；按已回收页数推进全局/每树预算、必要时让出
+宿主 mem_wiring（宿主类型实现，内部公共 CLOCK helper）:
+  switch (tree.reclaim_policy):
+    CONTENT_RECLAIM_SWAPOUT:
+        候选 eligibility：RESIDENT && real_address!=0 && pin_count==0 &&
+          borrow_count==0 && !SWAPOUT && map_count==0（首版无 unmap-first 时）
+          + 宿主自身规则（private_file 跳过 BORROWED alias）
+        公共 CLOCK 近似扫 kAccessed/per-tree 游标 → 置 SWAPOUT latch → 放锁
+        → swap-out（§6 swap_design_draft）→ 锁内翻 SWAPPED、放帧、wake
+    CONTENT_RECLAIM_WRITEBACK_DROP:
+        clean → 摘 chunk + 放帧丢弃；dirty → sync 回写成功后 drop
+        （在途 WRITEBACK/pin/map_count>0 跳过；失败保留 kDirty 不丢帧）
 ```
 
-- 选候选**不按物理地址线性扫**（那是 `struct page` 的做法），按每树候选链 + host ops 分派。
+- 选候选**不按物理地址线性扫**（那是 `struct page` 的做法），按每树游标 +
+  公共 CLOCK helper 近似 + `mem_wiring` 的宿主 eligibility 过滤；CLOCK / 候选 chain
+  的通用循环不应在各宿主 callback 复制一份，宿主 callback 只负责本类型的过滤规则
+  与单页动作（swapout 或 sync+drop）。
+- **CLOCK 引用位口径**：`kAccessed` 必须由访问路径（fault/map/读写命中等）置位，
+  由公共 CLOCK helper 在二次机会扫描时清除并决定是否降级；当前仓库中 `kAccessed`
+  尚无写者，这是实现前置项，不能只写 `mem_wiring` 而不接置位路径。
+- **锁 / 读写信号量归属（2026-12-21 拍板）**：外部只安排外围锁或读写信号量，
+  `mem_wiring` 内部用短临界区取 `host.lock`；任何情况下 **外部不持 `host.lock`
+  跨回调**，回调内也不持 `host.lock` 睡眠或发 I/O。若外部是通用 kswapd，它不能
+  按 class 硬猜某个宿主需要 `i_rwsem`：要么宿主类型提供外围 reclaim lock/unlock
+  钩子，要么按子系统拆 shrinker（VFS inode shrinker 自己持 `i_rwsem` 调 inode
+  `mem_wiring`，anon/private 不需要 rwsem）。`i_rwsem` 不得跨整段 `mem_wiring`
+  块 I/O 长持；外围锁只覆盖候选收集/状态切换窗口，I/O 由 chunk pin / `kWriteback`
+  / `SWAPOUT` latch 保护（或 trylock+版本复核）。
+- 映射页 `map_count > 0` 不能直接换出/释放帧（会留悬空 PTE → UAF）；unmap-first +
+  TLB shootdown 协议落地前，`mem_wiring` 首版显式跳过映射页，而不是先 free 后报错。
+- 与旧 `evict` 槽的关系：`mem_wiring` 是树级唯一外部回收驱动；`sync` 留作写回机制；
+  现有 `content_host_ops::evict`（当前仅 bdev 实现、语义是文件页 drop）不再作为
+  kswapd 的树级分派入口，规划收口为 `mem_wiring` 内部单 chunk drop helper 或删除。
 - 存活链已分桶（§4）：遍历 = 逐桶扫 `head`，每桶只持本桶锁取快照（或以后换
   RCU），**不把全部桶锁一起拿**；桶数固定，遍历预算仍按「每树游标 + 全局每轮
   上限 + 让出」三件套（对象化草案 R1/R9）。
@@ -513,8 +586,9 @@ for tree in 池.存活链(每轮带游标、受总预算约束):
 
 | 操作 | RavenFS inode | tmpfs inode | pure_mem_t | private_file_t |
 |---|---|---|---|---|
+| `reclaim_policy` | `writeback_drop` | `swapout` | `swapout` | `swapout` |
 | `fault(off)` 取/造 chunk | extent→块 I/O→页缓存 | shmem 命中/生成 | 零页（懒分配） | 未播种块从源 inode 取；已播种返回自有 chunk |
-| `evict` 回收 | clean 丢 / dirty sync | 换出到 swap | 换出到 swap | 换出到 swap |
+| `mem_wiring` 回收 | clean 丢 / dirty sync 后丢 | RESIDENT 换出到 swap；跳过 `borrow_count>0` | 换出到 swap | 仅 owned RESIDENT 换出；BORROWED alias 跳过 |
 | `sync` 写回 | ✅ | 无（返回 0/`-EINVAL`） | 无 | 无（写段是私有副本） |
 | `truncate` | 释放 extent | 释放 chunk | 释放 chunk | 释放 chunk |
 
@@ -537,6 +611,8 @@ for tree in 池.存活链(每轮带游标、受总预算约束):
 | R8 | chunk.state 被 0.4 的共享/只读需求撑爆 | state 预留扩展位，不把编码钉死；0.4 加 shared/read-only 状态 |
 | R9 | `private_file_t` 的源 inode 在 unlink-but-mapped 时悬空 | 0.2 仅「文件未删除」前提成立；无 dentry 存活 inode 留 VFS 后续 |
 | R10 | 多页 chunk 被迫拆分（细粒度 truncate/punch）时 map_count / pin_count 需重分配 | v1 chunk 不拆分、truncate 按整块；出现拆需求 → 该区域改 order=0 或单独立项 |
+| R11 | `reclaim_policy` 与 fs 事实漂移，或实现者又按 class/fs 猜策略 | publish 前由具体后端定值、之后只读；C10 强制 class/policy/ops 自洽；审查发现按 fs 分裂 ops 表或按 class 猜 swap → 停 |
+| R12 | 外部错持 `host.lock`/`i_rwsem` 跨 `mem_wiring` I/O 造成死锁或长阻塞 | 契约写明外部只安排外围锁/读写信号量、`host.lock` 绝不跨回调持有；通用 kswapd 不硬取 `i_rwsem`；块 I/O 只用 chunk pin/latch 保护 |
 
 ---
 
@@ -559,17 +635,21 @@ for tree in 池.存活链(每轮带游标、受总预算约束):
 | 11 | RCU 预留 | H1.5 **不加任何 RCU 字段**；节点 `shift` 发布后不可变、结构变化单指针发布、释放集中到 `retire_node()` |
 | 12 | 存活链分桶（2026-12-13） | **提前分桶**：boot.cfg `ummu.tree.shards`（缺省 64，1..4096，向上取 2 的幂）；桶数组 + 每桶锁在 `kernel_start` 用 `new[]` 分配，`.bss` 只存发布指针；插入随机选桶 + `try_lock` 失败退让到相邻桶；删除按 `reg_bucket` 定位。 |
 | 13 | 树归宿主（2026-12-13） | `content_host_t` **不存 `content_tree*`**；具体宿主内联树（v0: `pure_mem_t::tree`）。`host_alloc_raw` 只接反指，字段填完后 `host_publish` 才挂分桶链；释放时清 `pages` → 摘链 → `delete` 宿主。 |
+| 14 | 回收策略字段（2026-12-21） | `content_tree` 新增 `reclaim_policy`（`writeback_drop` / `swapout`），publish 前定值、之后只读；`content_host_ops` 仍按宿主类型绑定、不按 fs 绑定；tmpfs 与 RavenFS 同 `CONTENT_INODE` class，靠各自树的 policy 区分，不给 tmpfs 单列 class。 |
+| 15 | 树级回收入口 `mem_wiring`（2026-12-21） | `content_host_ops::mem_wiring(h, budget_pages, out_reclaimed)` 为唯一树级回收驱动；内部用公共 CLOCK helper，宿主类型只管 eligibility 与单页动作；外部安排压力/预算/生命周期与外围锁/读写信号量；`sync` 留作写回机制，旧 `evict` 槽收口；`private_file_t` 跳过 BORROWED alias，源 inode 跳过 `borrow_count>0`；`map_count>0` 首版跳过。 |
 
 ### 14.2 待拍板
 
 1. **handle 来源**：删除 proxy 后，`fd→handle` 仅绑定打开文件/inode（匿名无 fd），确认？
-2. **候选链形态**：每树 CLOCK（建议）还是 LRU？`referenced` 位软件近似还是抽检硬件 A 位？
+2. **CLOCK 细节**：已同意用每树 CLOCK 近似 + 公共 helper；仍待定 per-tree 游标字段形态、
+   `kAccessed` 的精确写者/清位点位（当前仓库无写者），以及是否抽检硬件 A 位。
 3. **迁移顺序**：是否按 §10 的第 1–5 步拆跳？阶段编号怎么定？
-4. **tmpfs inode 的 evict**：`INODE` + ops 走 swap，还是给 tmpfs 单独 class 以示与 RavenFS 不同？
-   （本文件倾向：同 class、靠 ops 区分。）
-5. **基数树 H1.5 的量化记录口径**（§3.1）：宿主混沌与 KVM 27/27 已是硬判据；
+4. **基数树 H1.5 的量化记录口径**（§3.1）：宿主混沌与 KVM 27/27 已是硬判据；
    稀疏窗口的节点数 / 内存 / 树高只记录、不设硬门槛，H2 再决定是否上 lazy expansion。
    （2026-12-12 设计方拍板：H1.5 不引入前缀压缩。）
+
+> 原 14.2 第 4 条（tmpfs inode 走 INODE+swap 还是单列 class）已于 2026-12-21
+> 随第 14 条拍板关闭：同 class，策略由每树 `reclaim_policy` 声明。
 
 ---
 
