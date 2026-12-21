@@ -46,6 +46,10 @@ struct vm_unmap_stats_t {
     uint64_t pte_cleared = 0;   /* 实际清除的 4 KiB PTE 数（大页按覆盖页数折算） */
 };
 
+/* PTE A/D 收割结果位掩码（AddressSpace::scan_clear_pte_ad / ummu_harvest_pte_ad，R3.3） */
+inline constexpr uint8_t PTE_AD_ACCESSED = 1u << 0;
+inline constexpr uint8_t PTE_AD_DIRTY    = 1u << 1;
+
 class AddressSpace//到时候进程管理器可以用这个类创建，但是内核空间还是受内核空间管理器管理
 {   
     private:
@@ -157,6 +161,31 @@ class AddressSpace//到时候进程管理器可以用这个类创建，但是内
     int scan_clear_pte_dirty(uint64_t vpn, uint64_t npages,
                              uint64_t* out_vpns, uint32_t cap,
                              uint64_t* cursor, uint32_t* out_count);
+
+    /* 扫描 [vpn, vpn+npages) 的 present 4K PTE 并清除 A 和 D 位（R3.3）：
+     *   · 只处理 4 级页表、低半用户区、present 4K 叶子 PTE；上级表项缺页 =
+     *     未映射跳过；命中 1GB/2MB 大页返回 -EOPNOTSUPP（已处理部分仍记录
+     *     并做 TLB 失效）；
+     *   · 对 A/D 非零的 PTE，在 AS 写锁内用原子 CAS 循环写回 raw & ~(A|D)；
+     *     若硬件并发置 A/D 导致 CAS 失败，重读并合并进 out_bits（不丢位）；
+     *   · out_vpns 升序返回被清位 vpn，out_bits[i] 为 PTE_AD_ACCESSED |
+     *     PTE_AD_DIRTY 组合；cap 满停在「下一条 A 或 D 非零且尚未清位」的
+     *     PTE 上（不清它），cursor 指向该 vpn 供下一批继续；
+     *   · *cursor 输入为起始 vpn（clamp 到 [vpn, vpn+npages]），输出下一次
+     *     起点；*out_count 返回本批记录条数；npages==0 为成功 no-op；
+     *   · 出 AS 写锁后对已清位的连续 vpn 段调用 invalidate_low_half_range
+     *     （本地刷新 + 定向跨核 shootdown 等 ACK；绝不在 AS 锁内发 IPI）；
+     *   · 调用方必须线程态 IF=1、不得持任何 IF=0 自旋锁（含 host.lock）；
+     *   · 零堆分配；大页/TLB 失败返回负 errno，已清位/已记录部分仍生效。
+     * 返回：
+     *   0            成功
+     *   -EINVAL      参数空/cap==0/范围越界或溢出
+     *   -EOPNOTSUPP  5 级页表，或命中 1G/2M 大页（已处理部分仍有效）
+     *   -EIO         TLB 失效失败（已清位保留，部分完成） */
+    int scan_clear_pte_ad(uint64_t vpn, uint64_t npages,
+                          uint64_t* out_vpns, uint8_t* out_bits,
+                          uint32_t cap, uint64_t* cursor,
+                          uint32_t* out_count);
     struct tlb_invalidate_flags{
         uint64_t hardware_addresspace_id;
         uint16_t if_not_currunt_space:1;

@@ -141,6 +141,7 @@ clean:
 	rm -f ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o $(VFS_PRIV_OBJS) ../../src/vfs/dcache.o
 	rm -f ../../src/vfs/view.o ../../src/vfs/mount.o ../../src/vfs/fd_table.o ../../src/ummu/ummu.o
 	rm -f premap_resident_host_test premap_resident_host_test.o
+	rm -f swap_meta_host_test swap_meta_host_test.o
 	rm -f s1_host_state_test s1_host_state_test.o ../../src/vfs/writeback.o
 	rm -f bdev_host_test bdev_host_test.o ../../src/fs/bdev/bdev_registry.o ../../src/fs/bdev/bdev_host.o ../../src/fs/bdev/bdev_ops.o
 	rm -f bdev_vfs_host_test bdev_vfs_host_test.o
@@ -424,6 +425,28 @@ run_writable_map_hook_host: writable_map_hook_host_test
 	./writable_map_hook_host_test
 
 .PHONY: run_writable_map_hook_host
+
+# ────────────────────────────────────────────────────────────────
+# swap_meta_host_test — 0.2.3 阶段 2 元数据/接口/等待探针/A-D 收割编排
+#   覆盖 content_tree 新字段（reclaim_policy/page_seq/page_wait/clock_cursor_off）、
+#   content_host_ops::mem_wiring 槽 + 结果结构、content_host_t::page_state、
+#   chunk 状态不变量/kAccessed helpers、page_wait 谓词+入队同临界区与
+#   content_page_wake_all 时序（bq stub）、fake-AS ummu_harvest_pte_ad 编排
+#   （offset 换算/cursor 批次/大页错误归并/零堆分配）。
+# ────────────────────────────────────────────────────────────────
+SWAP_META_OBJS = swap_meta_host_test.o host_inode_stubs.o \
+                 ../../src/ummu/ummu.o ../../src/utils/lock.o
+
+swap_meta_host_test.o: swap_meta_host_test.cpp $(VFS_HDRS) $(UMMU_HDRS)
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+swap_meta_host_test: $(SWAP_META_OBJS)
+	$(CXX) -o $@ $(SWAP_META_OBJS) $(LDFLAGS)
+
+run_swap_meta_host: swap_meta_host_test
+	./swap_meta_host_test
+
+.PHONY: run_swap_meta_host
 
 # ────────────────────────────────────────────────────────────────
 # s1_host_state_test — 0.2.2.5 S1 状态位 / PTE D 扫描 / 回写驱动验收

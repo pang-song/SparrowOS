@@ -40,8 +40,34 @@
 #include "memory/main_phyaddr_access_window.h"
 
 #include "Scheduler/process.h"   /* ummu_ensure_page：process / vm / as */
+#include "Scheduler/bq_system.h" /* bq_pop_all / bq_flush_pending（page_wait 唤醒） */
 
 #include "user/user_obs.h"   /* anon 页观测账本（每进程 mem_obs） */
+
+/* content_tree::page_wait 完成侧 helper（0.2.3 R2.2 序数法）：
+ * 锁内 bump page_seq 一次 + bq_pop_all，出锁 bq_flush_pending；>64 等待者
+ * 分多批弹出，page_seq 只在首批 bump 一次。调用方线程态 IF=1、不持
+ * host.lock / 任何 IF=0 自旋锁（本函数只用队列锁再出锁 flush）。 */
+void content_page_wake_all(content_tree* tree) noexcept
+{
+    if (tree == nullptr) return;
+    blocked_tasks_clamps_t batch;
+    bool bumped = false;
+    for (;;) {
+        bool more = false;
+        {
+            spinlock_interrupt_about_guard g(tree->page_wait.lock);
+            if (!bumped) {
+                ++tree->page_seq;
+                bumped = true;
+            }
+            bq_pop_all(&tree->page_wait, &batch);
+            more = !tree->page_wait.inner.empty();
+        }
+        bq_flush_pending(&batch);
+        if (!more) break;
+    }
+}
 
 namespace {
 
@@ -887,6 +913,206 @@ int ummu_mark_dirty_from_ptes(content_host_t* host,
         }
     }
     delete[] snaps;
+
+    return failed ? -EIO : 0;
+}
+
+/* ════════════════════════════════════════════════════════════════════════
+ * 0.2.3 R3.3：PTE A/D 收割（ummu_harvest_pte_ad）——零堆分配固定批次
+ *
+ * 两段式同 mark_dirty_from_ptes：host.lock 内只取 binding 值快照（本函数
+ * 用固定栈 batch，不 new[]），放锁后调 AddressSpace::scan_clear_pte_ad，
+ * 再回 host.lock 按 host 偏移更新 chunk 摘要。锁序不新增 host.lock→AS 边。
+ *
+ * 零分配批次：栈上最多 16 个 binding 快照 / 每 binding 32 个 vpn+bits；
+ * 当前用「跳过前 skip 个匹配项」的分批游标（0.2.2 单用户线程模型下 rmap
+ * 稳定；阶段 6 R1 引入 binding.bind_id/AS 回收引用后替换为 bind_id 游标
+ * 并并发复核，见 research R1/R3.3 TODO）。rmap 不暴露出锁指针。
+ * ════════════════════════════════════════════════════════════════════════ */
+namespace {
+
+constexpr uint64_t kAdScanPageSize = 4096ull;
+constexpr uint64_t kAdScanPageMask = kAdScanPageSize - 1;
+constexpr uint32_t kAdBindBatch = 16;
+constexpr uint32_t kAdVpnBatch  = 32;
+
+struct ad_binding_snap {
+    AddressSpace* as = nullptr;
+    uint64_t vbase = 0;
+    uint64_t host_off = 0;
+    uint64_t vpn = 0;
+    uint64_t npages = 0;
+};
+
+uint64_t ad_align_up_sat(uint64_t v)
+{
+    if (v > UINT64_MAX - kAdScanPageMask) return UINT64_MAX;
+    return (v + kAdScanPageMask) & ~kAdScanPageMask;
+}
+
+uint64_t ad_add_sat(uint64_t a, uint64_t b)
+{
+    return (a > UINT64_MAX - b) ? UINT64_MAX : a + b;
+}
+
+bool ad_binding_overlap(const binding_t& node, uint64_t t_lo, uint64_t t_hi,
+                        ad_binding_snap* out)
+{
+    if (node.host == nullptr) return false;
+    ummu_interval_t* iv = node.owner_interval;
+    if (iv == nullptr || iv->owner_slot == nullptr) return false;
+    AddressSpace* as = iv->owner_slot->address_space;
+    if (as == nullptr) return false;
+    if (node.bytes == 0) return false;
+
+    const uint64_t b_lo = node.host_off;
+    const uint64_t b_hi = ad_align_up_sat(ad_add_sat(node.host_off, node.bytes));
+    const uint64_t lo = b_lo > t_lo ? b_lo : t_lo;
+    const uint64_t hi = b_hi < t_hi ? b_hi : t_hi;
+    if (hi <= lo) return false;
+
+    const uint64_t va_lo = node.vbase + (lo - node.host_off);
+    uint64_t va_hi = node.vbase + (hi - node.host_off);
+    const uint64_t bind_va_end = ad_add_sat(node.vbase, node.bytes);
+    if (va_hi > bind_va_end) va_hi = bind_va_end;
+    if (va_hi <= va_lo) return false;
+    va_hi = ad_align_up_sat(va_hi);
+
+    const uint64_t start_vpn = va_lo >> 12;
+    const uint64_t end_vpn = va_hi >> 12;
+    if (end_vpn <= start_vpn) return false;
+
+    out->as = as;
+    out->vbase = node.vbase;
+    out->host_off = node.host_off;
+    out->vpn = start_vpn;
+    out->npages = end_vpn - start_vpn;
+    return true;
+}
+
+/* 调用方持 host.lock：跳过前 skip 个与本区间相交的 matching binding，
+ * 向后收集最多 cap 个值快照；返回本次条数。零分配。 */
+uint32_t ad_bind_collect_locked(content_host_t* host,
+                                uint64_t t_lo, uint64_t t_hi,
+                                uint32_t skip,
+                                ad_binding_snap* out, uint32_t cap)
+{
+    if (host == nullptr || t_lo >= t_hi) return 0;
+    uint32_t matched = 0;
+    uint32_t n = 0;
+    for (auto it = host->rmap.begin(); it != host->rmap.end(); ++it) {
+        const binding_t& node = *it;
+        if (node.host != host) continue;
+        ad_binding_snap snap{};
+        if (!ad_binding_overlap(node, t_lo, t_hi, &snap)) continue;
+        if (matched < skip) {
+            ++matched;
+            continue;
+        }
+        if (n >= cap) break;
+        out[n++] = snap;
+    }
+    return n;
+}
+
+/* 回 host.lock：按 host 偏移找覆盖该页的 live chunk 并写 A/D 摘要。
+ * BORROWED 别名按 alias 自身摘要保留（源回写协议 TODO 阶段5/6 R1）。 */
+void ad_apply_chunk_summary(content_host_t* host, uint64_t off,
+                            bool accessed, bool dirty,
+                            ummu_pte_ad_stat* stat)
+{
+    if (host == nullptr || (!accessed && !dirty)) return;
+    spinlock_interrupt_about_guard g(host->lock);
+    content_tree* tree = content_host_tree(host);
+    uint64_t found_off = 0;
+    chunk* c = tree->pages.find_with_key(off, &found_off);
+    if (c == nullptr) return;
+    if (c->order() > 18) return;
+    const uint64_t cbytes = kAdScanPageSize << c->order();
+    if (off < found_off || off - found_off >= cbytes) return;
+
+    const ummu::chunk_state st = c->state();
+    if (st == ummu::chunk_state::resident) {
+        if (c->real_address == 0) return;
+    } else if (st == ummu::chunk_state::borrowed) {
+        if (chunk_borrow_source(*c) == nullptr) return;
+    } else {
+        return;
+    }
+
+    if (accessed) chunk_mark_accessed(c);
+    if (dirty) c->add_flag(ummu::chunk_flags::kDirty);
+    if (stat != nullptr) ++stat->updated_chunks;
+}
+
+} // namespace
+
+int ummu_harvest_pte_ad(content_host_t* host, uint64_t off_lo, uint64_t off_hi,
+                        ummu_pte_ad_stat* stat)
+{
+    if (stat != nullptr) *stat = ummu_pte_ad_stat{};
+    if (host == nullptr) return -EINVAL;
+    if (off_lo >= off_hi) return 0;
+
+    const uint64_t t_lo = off_lo & ~kAdScanPageMask;
+    const uint64_t t_hi = (off_hi == UINT64_MAX)
+                              ? UINT64_MAX
+                              : ad_align_up_sat(off_hi);
+    if (t_lo >= t_hi) return 0;
+
+    bool failed = false;
+    uint32_t skip = 0;
+    for (;;) {
+        ad_binding_snap snaps[kAdBindBatch];
+        uint32_t nsnaps = 0;
+        {
+            spinlock_interrupt_about_guard g(host->lock);
+            nsnaps = ad_bind_collect_locked(host, t_lo, t_hi, skip,
+                                            snaps, kAdBindBatch);
+        }
+        if (nsnaps == 0) break;
+
+        for (uint32_t i = 0; i < nsnaps; ++i) {
+            const ad_binding_snap& s = snaps[i];
+            if (s.as == nullptr || s.npages == 0) continue;
+
+            uint64_t vpns[kAdVpnBatch];
+            uint8_t bits[kAdVpnBatch];
+            uint64_t cursor = s.vpn;
+            const uint64_t end_vpn = s.vpn + s.npages;
+            for (;;) {
+                uint32_t got = 0;
+                const uint64_t before = cursor;
+                int sk = s.as->scan_clear_pte_ad(
+                    s.vpn, s.npages, vpns, bits, kAdVpnBatch, &cursor, &got);
+                const bool scan_err = sk < 0;
+                if (scan_err) failed = true;
+                if (stat != nullptr && cursor > before) {
+                    stat->scanned_pages += cursor - before;
+                }
+                for (uint32_t j = 0; j < got; ++j) {
+                    const uint64_t vpn = vpns[j];
+                    const uint8_t b = bits[j];
+                    const bool a = (b & PTE_AD_ACCESSED) != 0;
+                    const bool d = (b & PTE_AD_DIRTY) != 0;
+                    if (stat != nullptr) {
+                        if (a) ++stat->accessed_pages;
+                        if (d) ++stat->dirty_pages;
+                    }
+                    const uint64_t va = vpn << 12;
+                    if (va < s.vbase) continue;
+                    const uint64_t off = s.host_off + (va - s.vbase);
+                    ad_apply_chunk_summary(host, off, a, d, stat);
+                }
+                if (scan_err) break;
+                if (got == 0 && cursor <= before) break;   /* 防御：无进展 */
+                if (cursor >= end_vpn) break;
+            }
+        }
+
+        skip += nsnaps;
+        if (nsnaps < kAdBindBatch) break;
+    }
 
     return failed ? -EIO : 0;
 }

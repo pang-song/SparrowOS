@@ -83,6 +83,7 @@ inode_t* vfs_inode_alloc(superblock_t* sb)
     /* H-2：inode 作为 content_host 接线。host.window_size **不使用**（D10：
      * inode host 唯一范围权威是 i_size；保持 0，不在 inode 路径读写它）。 */
     ino->host.klass = CONTENT_INODE;
+    ino->host.page_state = page_state_t::user_file;  /* swapin 帧口径（0.2.3 阶段2） */
     ino->host.ops   = vfs_inode_host_ops();
     ino->tree.klass = static_cast<uint8_t>(CONTENT_INODE);
     ino->tree.host  = &ino->host;   /* 内联树的非拥有反指 */

@@ -368,6 +368,39 @@ int ummu_host_scan_resident(content_host_t* h,
 int ummu_mark_dirty_from_ptes(content_host_t* host,
                               uint64_t off_lo, uint64_t off_hi);
 
+/* ── 0.2.3 R3.3：PTE A/D 收割（零分配固定批次）──
+ *
+ * 对 host 窗口偏移区间 [off_lo, off_hi)：
+ *   1) 固定栈批次快照 host.rmap 中与该区间相交的 binding（不分配堆内存；
+ *      候选按页几何换算到 vpn 区间）；
+ *   2) 放 host.lock 后逐 binding 调 AddressSpace::scan_clear_pte_ad（固定栈
+ *      vpn/bits=32 批 + cursor 续扫；绑定内大页/TLB 错误记首错并停止该绑定）；
+ *   3) 对每个被清位的 vpn 换算 host 偏移 = binding.host_off +
+ *      ((vpn<<12) - binding.vbase)，回 host.lock 找覆盖该页的活 chunk：
+ *      RESIDENT(real_address!=0) 按 A 位置 kAccessed、D 位置 kDirty；
+ *      BORROWED alias 当前按「alias 自身摘要保留」回写（源 chunk 回写协议
+ *      待阶段 5/6 结合 R1 rmap 保活补齐，TODO）；其它 state 跳过；
+ *   4) 调用方线程态 IF=1、不持 host.lock / i_lock / vm.lock / AS 锁；
+ *      零堆分配（无 new/delete/容器增长）。
+ *
+ * 返回：
+ *   0        成功（含 off_lo>=off_hi 或无需处理）
+ *   -EINVAL  host 空
+ *   -EIO     至少一个 binding 的 AS scan_clear_pte_ad 失败（大页
+ *            -EOPNOTSUPP 或 TLB -EIO 在 UMMU 层归并首错为 -EIO）；
+ *            已收割位仍保留并回写 chunk 摘要（部分完成）
+ * 失败副作用：-EINVAL 无；-EIO 为部分完成（不回滚已清 PTE/已置摘要）。
+ * stat 可为 nullptr；非空时入口先清零，退出时填累计量（失败也有效）。 */
+struct ummu_pte_ad_stat {
+    uint64_t scanned_pages = 0;   /* 扫过的 4K 页范围页数（含未映射跳过页） */
+    uint64_t accessed_pages = 0;  /* 收割到 PTE.A=1 的页数 */
+    uint64_t dirty_pages = 0;     /* 收割到 PTE.D=1 的页数 */
+    uint64_t updated_chunks = 0;  /* 回写 kAccessed/kDirty 摘要的页事件数 */
+};
+
+int ummu_harvest_pte_ad(content_host_t* host, uint64_t off_lo, uint64_t off_hi,
+                        ummu_pte_ad_stat* stat = nullptr);
+
 /* bind 支持子窗口：binding 覆盖 [vbase, vbase+bytes) ⊂ interval，
  * 对应 host 窗口 [host_off, host_off+bytes) 由 host->ops->range_ok 校验，
  * 失败后再尝试可选的 range_page_ok（D1/R-01：inode host 的页粒度窗口

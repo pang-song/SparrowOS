@@ -1117,3 +1117,153 @@ int AddressSpace::scan_clear_pte_dirty(uint64_t vpn, uint64_t npages,
     }
     return inv_failed ? inv_err : 0;
 }
+
+/* ════════════════════════════════════════════════════════════════════════
+ * scan_clear_pte_ad — 扫描并清除 4K present PTE 的 A+D 位（0.2.3 R3.3）
+ *
+ * 与 scan_clear_pte_dirty 同一范围/错误口径（4 级页表、低半用户区；
+ * 1G/2M 大页返回 -EOPNOTSUPP，已处理部分仍记录并做 TLB 失效），区别：
+ *   · 同时清 Accessed(bit5) 与 Dirty(bit6)，out_bits[i] 给出被清位位掩码
+ *     （PTE_AD_ACCESSED / PTE_AD_DIRTY 组合；两者皆 0 的 PTE 跳过）；
+ *   · 清位用 PHYACC 直映射上的原子 compare-exchange 循环：若硬件在读取与
+ *     CAS 之间重新置位导致 CAS 失败，重读并把新 A/D 位合并进本次结果，
+ *     不吞掉并发新置位；全程仍在 AS 写锁内完成（不分配、不发 IPI）；
+ *   · 出 AS 写锁后对已清位的连续 vpn 段调 invalidate_low_half_range。
+ * 本原语当前只由 ummu_harvest_pte_ad 未来接入；无调用者时零行为变化。
+ * ════════════════════════════════════════════════════════════════════════ */
+int AddressSpace::scan_clear_pte_ad(uint64_t vpn, uint64_t npages,
+                                     uint64_t* out_vpns, uint8_t* out_bits,
+                                     uint32_t cap, uint64_t* cursor,
+                                     uint32_t* out_count)
+{
+    if (out_count != nullptr) *out_count = 0;
+    if (pglv_4_or_5 != PAGE_TBALE_LV::LV_4) {
+        return -EOPNOTSUPP;
+    }
+    if (cursor == nullptr || out_count == nullptr || out_vpns == nullptr ||
+        out_bits == nullptr || cap == 0) {
+        return -EINVAL;
+    }
+    if (npages == 0) {
+        *cursor = vpn;
+        return 0;
+    }
+    if (vpn > (UINT64_MAX >> 12) || npages > (UINT64_MAX >> 12) - vpn) {
+        return -EINVAL;
+    }
+    const uint64_t start_vaddr = vpn << 12;
+    const uint64_t end_vaddr   = start_vaddr + (npages << 12);
+    if (start_vaddr < ADDR_VM_BOTTOM || end_vaddr > PAGE_LV4_USERSPACE_SIZE) {
+        return -EINVAL;
+    }
+
+    const uint64_t end_vpn = vpn + npages;
+    uint64_t cur = *cursor;
+    if (cur < vpn) cur = vpn;
+    if (cur >= end_vpn) {
+        *cursor = end_vpn;
+        return 0;
+    }
+
+    constexpr uint64_t kAdMask = PageTableEntry::A_MASK | PTE::D_MASK;
+    uint32_t n = 0;
+    bool huge = false;
+    {
+        spinrwlock_interrupt_about_write_guard lock_guard(lock);
+
+        while (cur < end_vpn) {
+            const uint16_t pml4_index  = (cur >> 27) & 0x1FF;
+            const uint16_t pdpte_index = (cur >> 18) & 0x1FF;
+            const uint16_t pde_index   = (cur >> 9)  & 0x1FF;
+            const uint16_t pte_index   =  cur        & 0x1FF;
+
+            const uint64_t pml4_addr =
+                pml4_phybase + pml4_index * sizeof(PageTableEntryUnion);
+            const uint64_t pml4_raw = PHYACC_READU64(pml4_addr);
+            if (!(pml4_raw & PageTableEntry::P_MASK)) { ++cur; continue; }
+            const PageTableEntryUnion pml4e = { .raw = pml4_raw };
+
+            const phyaddr_t pdpt_base =
+                (pml4e.pml4.pdpte_addr << 12) & PHYS_ADDR_MASK;
+            const uint64_t pdpte_addr =
+                pdpt_base + pdpte_index * sizeof(PageTableEntryUnion);
+            const uint64_t pdpte_raw = PHYACC_READU64(pdpte_addr);
+            if (!(pdpte_raw & PageTableEntry::P_MASK)) { ++cur; continue; }
+            if (pdpte_raw & PDPTE::PS_MASK) { huge = true; break; }
+
+            const PageTableEntryUnion pdpte = { .raw = pdpte_raw };
+            const phyaddr_t pde_base =
+                (pdpte.pdpte.PD_addr << 12) & PHYS_ADDR_MASK;
+            const uint64_t pde_addr =
+                pde_base + pde_index * sizeof(PageTableEntryUnion);
+            const uint64_t pde_raw = PHYACC_READU64(pde_addr);
+            if (!(pde_raw & PageTableEntry::P_MASK)) { ++cur; continue; }
+            if (pde_raw & PDE::PS_MASK) { huge = true; break; }
+
+            const PageTableEntryUnion pde = { .raw = pde_raw };
+            const phyaddr_t pt_base =
+                (pde.pde.pt_addr << 12) & PHYS_ADDR_MASK;
+            const uint64_t pte_addr =
+                pt_base + pte_index * sizeof(PageTableEntryUnion);
+            const uint64_t pte_raw = PHYACC_READU64(pte_addr);
+            if (!(pte_raw & PageTableEntry::P_MASK)) { ++cur; continue; }
+            if ((pte_raw & kAdMask) == 0) { ++cur; continue; }
+
+            /* cap 满：停在这条仍有 A/D 且尚未清位的 PTE 上，交给下一批。 */
+            if (n >= cap) break;
+
+            uint64_t* const pte_ptr = reinterpret_cast<uint64_t*>(PHYACC_VA(pte_addr));
+            uint64_t old = __atomic_load_n(pte_ptr, __ATOMIC_RELAXED);
+            uint8_t got_bits = 0;
+            bool cleared = false;
+            for (;;) {
+                if (!(old & PageTableEntry::P_MASK)) break;
+                const uint8_t bits = static_cast<uint8_t>(
+                    ((old & PageTableEntry::A_MASK) ? PTE_AD_ACCESSED : 0u) |
+                    ((old & PTE::D_MASK)            ? PTE_AD_DIRTY    : 0u));
+                if (bits == 0) break;
+                const uint64_t desired = old & ~kAdMask;
+                if (__atomic_compare_exchange_n(pte_ptr, &old, desired, false,
+                                                __ATOMIC_ACQ_REL,
+                                                __ATOMIC_ACQUIRE)) {
+                    got_bits = bits;
+                    cleared = true;
+                    break;
+                }
+                /* CAS 失败：old 已更新为硬件可能重设 A/D 后的新值，重试并
+                 * 把新置位合并进 got_bits，绝不丢并发访问/脏事件。 */
+            }
+            if (cleared) {
+                out_vpns[n] = cur;
+                out_bits[n] = got_bits;
+                ++n;
+            }
+            ++cur;
+        }
+    }
+
+    *out_count = n;
+    *cursor = cur;
+
+    /* 出 AS 写锁：对本次已清位的连续 vpn 区间做 TLB 失效（本地刷新 +
+     * 定向跨核 shootdown 等 ACK）；out_vpns 升序，天然有序。 */
+    int inv_err = 0;
+    bool inv_failed = false;
+    uint32_t i = 0;
+    while (i < n) {
+        const uint64_t r_start = out_vpns[i];
+        uint64_t r_len = 1;
+        while (i + r_len < n && out_vpns[i + r_len] == r_start + r_len) {
+            ++r_len;
+        }
+        int ik = invalidate_low_half_range(r_start, r_len);
+        if (!inv_failed && ik < 0) {
+            inv_err = ik;
+            inv_failed = true;
+        }
+        i += static_cast<uint32_t>(r_len);
+    }
+
+    if (huge) return -EOPNOTSUPP;
+    return inv_failed ? inv_err : 0;
+}

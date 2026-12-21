@@ -72,11 +72,20 @@ enum content_class_t : uint8_t {
     CONTENT_BLOCK        = 3,  // 块设备窗口（后续）
 };
 
+/* ── 树级回收结果（mem_wiring 出参；content_tree_draft §3/§9）──
+ * reclaimed_pages 按 4K 页折算（含 2^order 多页 chunk），严格 <= budget_pages；
+ * scanned_chunks 为本轮检查过的 chunk 数（大而 reclaimed_pages==0 = 空转树，
+ * 外部据此跳过并推进 per-tree CLOCK 游标，见 content_tree::clock_cursor_off）。 */
+struct content_mem_wiring_result {
+    uint32_t reclaimed_pages = 0;
+    uint32_t scanned_chunks  = 0;
+};
+
 /* ── content host（H1-b：从 proxy 里抽出的背衬/共享/反查层）──
  *
- * ops 是函数指针表（非虚函数，禁 RTTI）。当前必填 chunk_load_or_found /
- * release / range_ok 三个成员，末尾可选 range_page_ok（D1/R-01）；evict /
- * sync / truncate 等换出/回写能力未落地，不保留空桩（有真实实现时再追加）。
+ * ops 是函数指针表（非虚函数，禁 RTTI）。必填 chunk_load_or_found /
+ * release / range_ok 三个成员；末尾按需追加可选能力（range_page_ok /
+ * sync / evict / mem_wiring 等），旧初始化兼容。
  *
  * chunk_load_or_found 语义（2026-12-13 起）：**get-or-fill + pin**。
  *   · 返回 0：成功，*out 填页索引里的 chunk 记录，并已对 chunk->pin_count +1。
@@ -209,8 +218,12 @@ struct content_host_ops {
      */
     int (*sync)(content_host_t* h, uint64_t off, chunk* c);
 
-    /* 可选：回收 off 处这一块 chunk（0.2.3 kswapd 调用；0.2.2.5 只提供实现
-     * 与宿主测试，不启动后台驱逐循环）。
+    /* 可选：回收 off 处这一块 chunk（0.2.2.5 只提供实现与宿主测试，不启动
+     * 后台驱逐循环）。
+     * TODO(0.2.3 阶段 5 收口)：旧单 chunk evict 槽与树级 mem_wiring / 文件页
+     * drop 语义重叠，不再作为 kswapd 的树级分派入口；停留在阶段 5 迁移
+     * bdev/VFS 调用者后再删除或降为 mem_wiring 内部 helper。现阶段保留，
+     * 既有 bdev/宿主测试仍调用它。
      *   · 调用方不持 host.lock，可睡眠；kOnDma / pin_count!=0 / BORROWED
      *     等不可回收情形应拒绝且不得改变树/帧；
      *   · 干净页：锁内从 page_index 摘除，锁外释放帧（FPA exact）并 delete；
@@ -223,6 +236,42 @@ struct content_host_ops {
      *     禁止调用 FPA / 分配 / AddressSpace / 睡眠。
      *   · nullptr = 宿主不支持驱逐。 */
     int (*evict)(content_host_t* h, uint64_t off, chunk* c);
+
+    /* 可选（0.2.3 阶段 2 接口骨架；阶段 5 各宿主按 policy 实现）：
+     * 树级回收唯一外部驱动入口（content_tree_draft §9 / swap_design §9）。
+     * 调用方（kswapd / 压力驱动）只安排压力/预算/生命周期与外围锁/读写
+     * 信号量；回调内部用公共 CLOCK helper 按 tree.reclaim_policy + 本宿主
+     * eligibility 选 victim，单页动作走 sync+drop 或 swap-out。
+     *
+     * 契约：
+     *   · 调用方**不持 host.lock / i_lock / vm.lock / AddressSpace::lock**，
+     *     线程态 IF=1、可睡眠；回调内不得持 host.lock 跨 I/O/睡眠/分配，
+     *     也不得发 IPI/等待 shootdown（TLB 失效由外部线程态/公共 helper 走
+     *     既有两段式）。host/out 空返回 -EINVAL，且不修改 *out；out 可为
+     *     非空但 budget_pages==0 的幂等空操作（返回 0，out 清零）。
+     *   · eligibility：跳过 state==BORROWED 的别名记录本身；任何宿主都跳过
+     *     pin_count>0、在途 kOnDma、FAULTING；不按 map_count 跳过（映射页
+     *     走 unmap-first + 同步 shootdown）。源页 borrow_count>0 在 swapout
+     *     候选中最后尝试。swapout 无槽页保持 RESIDENT、不产生半换出。
+     *   · 预算：一次调用最多回收 budget_pages 个 4K 页（多页 chunk 按
+     *     2^order 折算；整块回收须 <= 剩余预算，否则跳过/留到下一批）。
+     *   · 返回 0 成功（含部分回收；实际量写 out->reclaimed_pages，且
+     *     0 <= out->reclaimed_pages <= budget_pages）；out 总是被写入
+     *     （含空转/跳过/部分失败时的已回收量）。
+     *   · 失败返回负标准 errno（不回滚已成功回收页，可在 out 中读到部分量）：
+     *       -EINVAL    h/out 空或 policy/参数非法
+     *       -ENOMEM    swap 槽/帧等真实不足（相关页保持 RESIDENT，可重试）
+     *       -EBUSY     瞬时资源/池占用或锁竞争（外部可排空/重试）
+     *       -EIO       写回/读盘/I/O 或 TLB 失效失败（已回写/回收部分保留）
+     *       -EOPNOTSUPP policy/宿主能力不支持（如 policy=writeback_drop 但
+     *                  sync 缺失；不得默默当 swapout 或丢弃脏数据）
+     *     失败副作用：绝不得破坏 chunk 状态不变量或泄漏槽/帧；per-single-page
+     *     失败（无槽/写回失败）优先保留原状态并记入部分结果，只有整树级/
+     *     基础设施错误才返回上述负 errno。
+     *   · nullptr = 宿主尚未提供树级回收入口（阶段 2 既有宿主仍 nullptr；
+     *     阶段 5 按 reclaim_policy 补齐）。 */
+    int (*mem_wiring)(content_host_t* h, uint32_t budget_pages,
+                      content_mem_wiring_result* out);
 };
 
 struct content_host_t {
@@ -240,6 +289,11 @@ struct content_host_t {
     ummu_rmap_list_t      rmap;
     uint64_t               refcount = 0;
     content_class_t        klass = CONTENT_ANON;
+    /* swapin/帧分配口径（2026-12-21 设计方定，swap_design §14）：
+     * swapin_async 按此字段填页状态，不从 class 猜；pure_mem/private 默认
+     * user_anonymous，文件/inode 宿主（tmpfs/RavenFS/bdev inode）在创建时
+     * 置 user_file。当前阶段只落字段与默认值，尚未接 swap 引擎。 */
+    page_state_t           page_state = page_state_t::user_anonymous;
     const content_host_ops* ops = nullptr;
     spinlock_cpp_t         lock;             /* H1 单锁：保护宿主内联树的 pages + rmap + window_size */
 };

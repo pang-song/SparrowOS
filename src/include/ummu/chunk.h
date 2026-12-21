@@ -221,6 +221,66 @@ inline uint64_t chunk_phys_base(const chunk& c) noexcept
     return c.real_address;
 }
 
+/* ── 状态/标志访问 helpers（0.2.3 阶段 2 骨架）──
+ * 统一 state 判定与 kAccessed 写入口，避免各模块各自手写比较/位操作。
+ * kAccessed 写者/清位者必须持 content_host_t::lock（R3.2：CLOCK helper
+ * 在 host.lock 内清 kAccessed 并跳过二次机会；访问路径在 host.lock 内置位）。 */
+inline bool chunk_is_resident(const chunk& c) noexcept
+{
+    return c.state() == ummu::chunk_state::resident;
+}
+inline bool chunk_is_swapped(const chunk& c) noexcept
+{
+    return c.state() == ummu::chunk_state::swapped;
+}
+inline bool chunk_is_faulting(const chunk& c) noexcept
+{
+    return c.state() == ummu::chunk_state::faulting;
+}
+inline bool chunk_is_borrowed(const chunk& c) noexcept
+{
+    return c.state() == ummu::chunk_state::borrowed;
+}
+
+/* 活树 chunk 的状态不变量（文档 §4.1/§5）：
+ *   · claimed 状态（resident/swapped）的 real_address 非 0（resident=paddr，
+ *     swapped=槽编码；含 on_dma 在途）；
+ *   · borrowed alias 的 real_address 指向合法源 chunk*，且自身永不带 kOnDma；
+ *   · faulting 占位允许 real_address==0（首次抓取尚未拿到帧）；
+ *   · raw_meta/flags 保留位恒 0。
+ * 注意：默认构造的 `chunk{}` 不是活树记录（resident 且 real_address==0），
+ * 不满足本条；插入树前必须按各宿主路径填好字段。 */
+inline bool chunk_state_invariant_ok(const chunk& c) noexcept
+{
+    if ((c.raw_meta & ummu::chunk_meta::kReservedMask) != 0) return false;
+    if ((c.flags() & ummu::chunk_flags::kReservedMask) != 0) return false;
+    switch (c.state()) {
+    case ummu::chunk_state::resident:
+    case ummu::chunk_state::swapped:
+        return c.real_address != 0;
+    case ummu::chunk_state::faulting:
+        return true;
+    case ummu::chunk_state::borrowed:
+        return chunk_borrow_source(c) != nullptr &&
+               !c.has_flag(ummu::chunk_flags::kOnDma);
+    default:
+        return false;
+    }
+}
+
+inline bool chunk_accessed(const chunk& c) noexcept
+{
+    return c.has_flag(ummu::chunk_flags::kAccessed);
+}
+inline void chunk_mark_accessed(chunk* c) noexcept
+{
+    if (c != nullptr) c->add_flag(ummu::chunk_flags::kAccessed);
+}
+inline void chunk_clear_accessed(chunk* c) noexcept
+{
+    if (c != nullptr) c->clear_flag(ummu::chunk_flags::kAccessed);
+}
+
 /* map_count 对称记账辅助（R-05）：
  *   add：ummu_chunk_put 在 PTE 新写成功后按实际新增 4K 页数累加；
  *   sub：所有撤 PTE 出口（munmap / teardown / truncate / punch / rmap 失效）

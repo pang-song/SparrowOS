@@ -154,42 +154,52 @@ struct content_mem_wiring_result {
 
 // 机制表：函数指针表，不用 RTTI / 不做动态分派形状；**按宿主类型绑定，不按 fs 绑定**。
 // 命名 = content_host_ops（**不沿用 vm_object_ops**，见 §1.1）。
+// 实际定义见 src/include/ummu/host.h（`content_mem_wiring_result` 也在 host.h）；
+// mem_wiring 为末尾可选槽（阶段 2 先落槽与 errno 契约，阶段 5 各宿主实现）。
 struct content_host_ops {
     // 产出/取回 off 所在的 chunk：必要时从背衬读入并填 chunk。
-    // **只负责 chunk**——装 PTE、map_count、登记 rmap 是 MMU/#PF 的事（§5 C11）。
+    // 实际旧名 chunk_load_or_found（fault 只是文档简称；**只负责 chunk**——
+    // 装 PTE、map_count、登记 rmap 是 MMU/#PF 的事（§5 C11））。
     // 2026-12-12 起返回**页索引里的真身指针并 pin_count+1**（get-or-fill + pin），
     // 调用方写完 PTE 后必须 ummu_chunk_put(host, c, pte_new) 补 map_count 并解 pin。
-    int (*fault)(content_host_t* h, uint64_t off, chunk** out);
-    // 树级回收统一入口（2026-12-21 拍板）：外部只安排压力/预算/生命周期与外围锁、
-    // 读写信号量；本回调内部用公共 CLOCK 近似 helper 按 tree.reclaim_policy +
-    // 本宿主类别 eligibility 选 victim，单页动作走 sync/drop 或 swap-out。
-    // 调用方不持 host.lock；可睡眠；最多回收 budget_pages 个 4K 页。
+    int (*chunk_load_or_found)(content_host_t* h, uint64_t off, chunk** out);
+    // 树级回收统一入口（2026-12-21 拍板；阶段 2 槽为可选/暂 nullptr）：
+    // 外部只安排压力/预算/生命周期与外围锁、读写信号量；本回调内部用公共
+    // CLOCK 近似 helper 按 tree.reclaim_policy + 本宿主 eligibility 选 victim，
+    // 单页动作走 sync/drop 或 swap-out。调用方不持 host.lock/i_lock/vm.lock/AS；
+    // 线程态可睡眠；最多回收 budget_pages 个 4K 页并在 out 写
+    // reclaimed_pages/scanned_chunks；负 errno 契约见 host.h（-EINVAL/-ENOMEM/
+    // -EBUSY/-EIO/-EOPNOTSUPP，已回收部分保留）。
     int (*mem_wiring)(content_host_t* h, uint32_t budget_pages,
                       content_mem_wiring_result* out);
-    // 旧 evict 槽（单 chunk 回收）规划收口：语义与 mem_wiring / 文件页 drop 重叠，
-    // 不再作为 kswapd 的树级分派入口；迁移完成后删除或降为 mem_wiring 内部 helper。
-    int (*evict)(content_host_t* h, chunk* c);
+    // 旧 evict 槽（单 chunk 回收）：2026-12-22 阶段 2 为兼容既有 bdev/测试保留，
+    // TODO(阶段 5) 迁移调用者后删除或降为 mem_wiring 内部单 chunk drop helper；
+    // 不再作为 kswapd 的树级分派入口。
+    int (*evict)(content_host_t* h, uint64_t off, chunk* c);
     // 写回机制：file 脏页落盘（RavenFS/bdev）；tmpfs 无 writeback（走 swapout）。
-    int (*sync)(content_host_t* h, chunk* c);
-    int (*truncate)(content_host_t* h, uint64_t start, uint64_t len);
+    int (*sync)(content_host_t* h, uint64_t off, chunk* c);
 };
 
-// 描述符：根 + 计数 + class + 每树策略 + host 反指。真正重量在 chunk（§4）。
+// 描述符（**实际布局** src/include/ummu/content_tree.h，2026-12-22 阶段 2）：
+// class + 每树策略 + host 反指 + 页索引 + page_wait/CLOCK 游标。真正重量在 chunk（§4）。
+// content_tree 由宿主内联，无自带树锁：pages/clock_cursor_off 由 host.lock 保护，
+// page_seq/page_wait.inner 由 page_wait.lock（task_wait_queue::lock）保护。
 struct content_tree {
-    uint64_t        refcount = 0;   // host 持有数（当前恒为 1：host 唯一）
-    uint64_t        nr_chunks = 0;
-    uint8_t         klass    = CONTENT_ANON;
-    uint8_t         reclaim_policy = CONTENT_RECLAIM_SWAPOUT; // publish 前定值，之后只读
-    uint8_t         _pad[6];
+    uint64_t nr_chunks = 0;        // H1-a 起不维护（保留字段；新代码用 pages.nr_entries()）
+    uint8_t  klass = CONTENT_ANON; // 宿主种类
+    uint8_t  reclaim_policy = CONTENT_RECLAIM_SWAPOUT; // publish 前定值，之后只读
+    uint8_t  _pad[6];
     content_host_t* host = nullptr;   // 非拥有反指：kswapd 据此取 ops（§5 C3）
     // 存活链分桶（§4）：reg_next 是桶内侵入指针，reg_bucket 删除时定位桶。
-    content_tree*   reg_next = nullptr;
-    uint32_t        reg_bucket = 0;
+    content_tree* reg_next = nullptr;
+    uint32_t reg_bucket = 0;
+    uint32_t _reg_pad = 0;
     // 页索引：object_offset → chunk，**藏在 page_index 接口后面**（§3.1）。
-    // H1 阶段 = RBTree；H1.5 已换 Ktemplats::XArray，host / kswapd 只依赖接口。
-    page_index_t    pages;
-    // 回收候选链 / 每树 CLOCK 游标（形态待细化，§9）。
-    spinlock_cpp_t  lock;       // 保护 pages / 候选链 / nr_chunks
+    page_index_t pages;
+    // 0.2.3 阶段 2（R2/R3）新增；order 与上述既有字段保持偏移不变：
+    uint64_t page_seq = 0;         // 等待谓词代次；page_wait.lock 保护（序数法）
+    uint64_t clock_cursor_off = 0; // per-tree CLOCK 游标：4K 对齐 host 偏移（host.lock）
+    task_wait_queue page_wait;     // per-tree 等待队列；锁实体 = page_wait.lock
 };
 
 // host 基类：Inode 为主，pure_mem_t / private_file_t 等其它背衬也内嵌它（或继承它）。
@@ -200,8 +210,11 @@ struct content_host_t {
     proxy_rmap_list_t      rmap;             // 反查：谁映射了我（侵入链，by_proxy hooks；不是 by_vma）
     uint64_t               refcount = 0;     // binding 持有数
     uint8_t                klass = CONTENT_ANON;
+    // swapin FPA 分配口径（2026-12-22 阶段 2 落地）：默认 user_anonymous，
+    // 文件/inode 宿主创建时置 user_file；swap 引擎按此字段不按 class 猜。
+    page_state_t           page_state = page_state_t::user_anonymous;
     const content_host_ops* ops = nullptr;
-    spinlock_cpp_t         lock;             // 保护宿主内联树的 pages / rmap / window_size
+    spinlock_cpp_t         lock;             // 保护宿主内联树的 pages / clock_cursor_off / rmap / window_size
 };
 ```
 
@@ -482,9 +495,19 @@ miss 就地生成；RavenFS inode miss 走自己的 extent + 块 I/O + 页缓存
   不反向查 fs 类型或 sb 私有字段。
 - 树级回收统一入口 = `content_host_ops::mem_wiring`：外部只安排压力/预算/生命周期
   与外围锁、读写信号量；回调内部通过公共 CLOCK 近似 helper 扫 `kAccessed` + per-tree
-  游标选 victim，按 `reclaim_policy` 与宿主 eligibility 执行单页回收（`sync`+drop 或
-  swap-out）。`sync` 保留为写回机制；旧 `evict` 单 chunk 槽与 `mem_wiring` 语义重叠，
-  规划收口（不再作为 kswapd 的树级入口）。
+  游标（`content_tree::clock_cursor_off`，host.lock 保护）选 victim，按 `reclaim_policy`
+  与宿主 eligibility 执行单页回收（`sync`+drop 或 swap-out）。`sync` 保留为写回机制；
+  旧 `evict` 单 chunk 槽与 `mem_wiring` 语义重叠，阶段 2 暂保留兼容（既有 bdev/测试），
+  阶段 5 收口（不再作为 kswapd 的树级入口）。
+- **阶段 2 已落字段/接口（2026-12-22）**：`content_tree` 增 `reclaim_policy`
+  （`content_reclaim_policy_t`：`CONTENT_RECLAIM_WRITEBACK_DROP=0` /
+  `CONTENT_RECLAIM_SWAPOUT=1`，默认 swapout，publish 前由各宿主定值）、`page_seq`、
+  `page_wait`、`clock_cursor_off`；`content_host_t` 增 `page_state`（默认
+  `user_anonymous`，inode host 置 `user_file`）；`content_host_ops` 末尾增可选
+  `mem_wiring` 槽 + `content_mem_wiring_result{reclaimed_pages, scanned_chunks}`（实际
+  字段名 `scanned_chunks`）；既有宿主阶段 2 尚未填该槽（nullptr），不改变回收行为。
+  `chunk.h` 增状态判定/kAccessed helpers（`chunk_is_*`、`chunk_state_invariant_ok`、
+  `chunk_mark_accessed`/`chunk_clear_accessed`）。0.2.2.5 既有回收流程不变。
 - 各宿主 eligibility 硬规则：
   - `private_file_t` 只换出自己真正拥有的 owned RESIDENT 私有页；`state==BORROWED`
     的 alias 记录（`real_address` 为源 chunk*，不拥有帧）一律跳过，撤销/归还 borrow
@@ -602,6 +625,45 @@ miss 就地生成；RavenFS inode miss 走自己的 extent + 块 I/O + 页缓存
   上限 + 让出」三件套（对象化草案 R1/R9）。
 - 水位、预算、单/多 kswapd 沿用对象化草案 §6/§13（E1 单 kswapd）。
 
+### 9.1 阶段 2 落地字段与接口（2026-12-22；R2/R3 推荐口径）
+
+- **字段（实际名）**：`content_tree::reclaim_policy`（`uint8_t`，枚举
+  `content_reclaim_policy_t`，publish 前定值）、`content_tree::page_seq` +
+  `content_tree::page_wait`（`task_wait_queue`，锁实体 `page_wait.lock`）、
+  `content_tree::clock_cursor_off`（4K 对齐 host 字节偏移，0=从头；
+  `host.lock` 保护）。`content_tree::nr_chunks` 为 H1-a 保留字段，不维护；
+  chunk 数用 `tree.pages.nr_entries()`。
+- **等待/唤醒协议（R2）**：等待者先持 `tree->page_wait.lock` 读 `page_seq` 快照，
+  放锁后在 `host->lock` 查 chunk 状态；busy/SWAPPED+on_dma/FAULTING 时再以
+  `block_if_equal(&tree->page_wait, &tree->page_seq, snap, wait_other)` 进入
+  「判谓词 + 入队」同一临界区（`page_wait.lock` 内）；状态变化方在改变
+  chunk ready/busy 状态后调 `content_page_wake_all(tree)`（已落地于
+  `src/ummu/ummu.cpp`）：锁内 `++page_seq` 一次 + `bq_pop_all`，出锁
+  `bq_flush_pending`（>64 等待者分批），失败回滚路径同样调用。
+  `page_wait.lock` 与 `host.lock`/`vm.lock`/`i_lock`/AS 锁互不嵌套。
+- **`kAccessed` 写者/清位（R3.2）**：`chunk.h` 提供 `chunk_mark_accessed` /
+  `chunk_clear_accessed` / `chunk_accessed` 入口；写者须持 `host.lock`。阶段 2
+  仅落入口与 `ummu_harvest_pte_ad` 的 A/D 摘要回写；fault/读写/换入等访问路径
+  置位接线随阶段 5 rollout（TODO 阶段 5），CLOCK 二次机会在公共 helper 实现时
+  在 `host.lock` 内用 `chunk_clear_accessed` 清位。
+- **PTE A/D 收割（R3.3，已落接口骨架）**：
+  - `AddressSpace::scan_clear_pte_ad(vpn, npages, out_vpns, out_bits, cap,
+    cursor, out_count)`：AS 写锁内以原子 CAS 清 4K present PTE 的 A/D 并合并
+    并发置位；`out_bits` 为 `PTE_AD_ACCESSED(1)` / `PTE_AD_DIRTY(2)`；
+    大页/5 级返回 `-EOPNOTSUPP`（已清部分保留），出锁后 `invalidate_low_half_range`
+    等 ACK；零分配。
+  - `ummu_harvest_pte_ad(host, off_lo, off_hi, stat*)`：
+    `ummu_pte_ad_stat{scanned_pages, accessed_pages, dirty_pages, updated_chunks}`；
+    固定栈批次快照 rmap（不 `new[]`），放 `host.lock` 调 AS，再回 `host.lock`
+    换算 host 偏移写 `kAccessed`（A）/`kDirty`（D）；大页/TLB 错误归并 `-EIO`
+    且部分完成保留；零堆分配。当前阶段 2 对 `BORROWED` alias 先按 alias 自身
+    摘要保留（源 chunk 回写与 R1 保活/`bind_id` 游标留阶段 5/6 TODO）。
+    既有 `ummu_mark_dirty_from_ptes` 暂保持原实现（阶段 5 可改走 D-only 复用）。
+- **`mem_wiring` 契约（host.h）**：`out` 可为非空，`budget_pages==0` 幂等；
+  返回 0 / 负 errno（`-EINVAL/-ENOMEM/-EBUSY/-EIO/-EOPNOTSUPP`）；最多回收
+  `budget_pages` 个 4K 页（多页按 `2^order` 折算），部分完成写入 `out`；
+  `scanned_chunks` 大而 `reclaimed_pages==0` 供外部跳过并推进游标。
+
 ---
 
 ## 10. 与现有模块的衔接 / 迁移
@@ -702,12 +764,16 @@ miss 就地生成；RavenFS inode miss 走自己的 extent + 块 I/O + 页缓存
 | 15 | 树级回收入口 `mem_wiring`（2026-12-21） | `content_host_ops::mem_wiring(h, budget_pages, &res)`（`res: reclaimed_pages/scanned_chunks`）为唯一树级回收驱动；内部用公共 CLOCK helper，宿主类型只管 eligibility 与单页动作；外部安排压力/预算/生命周期与外围锁/读写信号量；`sync` 留作写回机制，旧 `evict` 槽收口；只跳过 `state==BORROWED` 的别名记录，被借用源页 `borrow_count>0` 最后尝试 swapout；`map_count>0` 页照样必须回收（unmap-first + 同步 TLB shootdown，绝不按 map_count 跳过）。 |
 | 16 | 全局预算与停止条件（2026-12-21） | 低水位唤醒、高水位停止，无压力不调用；`target = max(0, high_free - free)`；`budget_pages = min(remaining_target, batch)` 是全局缺口上限不是每树配额；`mem_wiring` 严格不超预算（多页 chunk 按 4K 折算）；分批轮转树并每轮后重采水位。 |
 | 17 | 回收优先级 / 防过度换出（2026-12-21） | 按 `tree.reclaim_policy` 轮次：clean 文件页 drop → dirty 文件页 sync+drop → `swapout` 最后；swap 槽纳入预算（无槽页留 RESIDENT、不杀进程，OOSwap 不是独立 kill 事件，OOM 看 RAM+swap 真耗尽）；per-tree 游标不回头重扫、`kAccessed` 二次机会、`scanned_chunks` 大而回收 0 的树本轮跳过并推进游标。 |
+| 18 | 阶段 2 元数据/接口布局（2026-12-22，按 research R2/R3 推荐） | `content_tree` 增 `uint8_t reclaim_policy`（`CONTENT_RECLAIM_WRITEBACK_DROP=0`/`CONTENT_RECLAIM_SWAPOUT=1`，默认 swapout、publish 前定值）、`uint64_t page_seq`、`task_wait_queue page_wait`、`uint64_t clock_cursor_off`；无自带树锁（pages/cursor 归 `host.lock`，seq/queue 归 `page_wait.lock`）。`page_wait.lock` = `task_wait_queue::lock` 实体，与 host.lock/vm.lock/i_lock/AS 互不嵌套；`content_page_wake_all(tree)` 锁内 bump seq 一次+pop、出锁 flush。`content_host_t` 增 `page_state`（默认 anon，inode 置 user_file）。 |
+| 19 | 阶段 2 `mem_wiring` 槽与旧 `evict`（2026-12-22） | `content_host_ops` 末尾追加可选 `mem_wiring(h, budget_pages, out)`：外部不持 host.lock/可睡眠；跳过 BORROWED 别名/pin/on_dma/FAULTING，不按 map_count 跳过；`out` 写 `reclaimed_pages<=budget_pages`/`scanned_chunks`；负 errno 契约见 host.h（-EINVAL/-ENOMEM/-EBUSY/-EIO/-EOPNOTSUPP，部分保留）。旧 `evict` 继续保留给既有 bdev/测试，阶段 5 收口删除或降为内部 helper（TODO）。 |
+| 20 | 阶段 2 PTE A/D 收割与 kAccessed 入口（2026-12-22，按 research R3） | `AddressSpace::scan_clear_pte_ad(vpn,npages,out_vpns,out_bits,cap,cursor,out_count)`：AS 写锁内原子 CAS 清 A/D（合并并发置位），位掩码 `PTE_AD_ACCESSED=1`/`PTE_AD_DIRTY=2`，大页 `-EOPNOTSUPP`、出锁 TLB 失效、零分配。`ummu_harvest_pte_ad(host,off_lo,off_hi,stat*)`：固定栈零分配 rmap 分批 + AS 扫描 + 摘要回写，错误归并 `-EIO` 部分完成；阶段 2 BORROWED alias 先写自身摘要（源回写/R1 保活留 TODO 阶段5/6）。`chunk.h` 增 `chunk_is_*`/`chunk_state_invariant_ok`/`chunk_mark_accessed`/`chunk_clear_accessed`。 |
 
 ### 14.2 待拍板
 
 1. **handle 来源**：删除 proxy 后，`fd→handle` 仅绑定打开文件/inode（匿名无 fd），确认？
-2. **CLOCK 细节**：已同意用每树 CLOCK 近似 + 公共 helper；仍待定 per-tree 游标字段形态、
-   `kAccessed` 的精确写者/清位点位（当前仓库无写者），以及是否抽检硬件 A 位。
+2. **CLOCK 细节**：字段/接口已按 research R3 收口并落阶段 2（`clock_cursor_off`、
+   `kAccessed` helpers、`scan_clear_pte_ad`/`ummu_harvest_pte_ad`）；访问路径置位接线、
+   `BORROWED` 源摘要回写与 CLOCK 公共 helper 的实际回收轮次留阶段 5/6 实现验证。
 3. **迁移顺序**：是否按 §10 的第 1–5 步拆跳？阶段编号怎么定？
 4. **基数树 H1.5 的量化记录口径**（§3.1）：宿主混沌与 KVM 27/27 已是硬判据；
    稀疏窗口的节点数 / 内存 / 树高只记录、不设硬门槛，H2 再决定是否上 lazy expansion。
