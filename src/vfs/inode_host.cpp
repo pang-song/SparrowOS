@@ -104,154 +104,172 @@ chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
         return nullptr;
     }
 
-    /* 1) i_size 快照（忽略 window_size）。off 必须落在 [0, i_size) 内。 */
-    if (off >= inode_size_snapshot(ino)) {
-        out->rc = -EINVAL;
-        return nullptr;
-    }
-
-    /* 2) host.lock 内查树快路径。 */
-    chunk* hit_chunk = nullptr;
-    bool saw_nonresident = false;
-    {
-        spinlock_interrupt_about_guard g(h->lock);
-        chunk* hit = ino->tree.pages.find(off);
-        if (hit != nullptr) {
-            if (hit->state() == ummu::chunk_state::resident && hit->real_address != 0) {
-                ++hit->pin_count;       /* 交出引用：调用方负责 put */
-                hit_chunk = hit;
-            } else {
-                /* TODO(H-6): SWAPPED / FAULTING / SWAP_IN 的换入/等待分支。 */
-                saw_nonresident = true;
-            }
+    for (;;) {
+        /* 1) i_size 快照（忽略 window_size）。off 必须落在 [0, i_size) 内。 */
+        if (off >= inode_size_snapshot(ino)) {
+            out->rc = -EINVAL;
+            return nullptr;
         }
-    }
-    if (hit_chunk != nullptr) {
-        out->hit = true;
-        out->rc = 0;
-        return hit_chunk;
-    }
-    if (saw_nonresident) {
-        out->rc = -EFAULT;
-        return nullptr;
-    }
 
-    /* 3) H-3：优先走后端可选回调（tmpfs 与 write/fallocate 共用公共 helper，
-     * 负责 max_pages 逻辑容量检查/预占、帧分配清零、插树、失败回滚与 i_size
-     * 复核）；槽为空时回退到通用 readpage_paddr 路径，不阻塞其他后端创建。 */
-    if (ino->i_op != nullptr && ino->i_op->page_miss_alloc != nullptr) {
-        int err = 0;
-        chunk* c = ino->i_op->page_miss_alloc(ino, off, &err);
-        if (c != nullptr) {
-            out->rc = 0;
-            return c;
-        }
-        int rc = -EFAULT;
-        if (err == -static_cast<int>(ENOSPC) ||
-            err == -static_cast<int>(ENOMEM)) {
-            rc = -ENOMEM;
-        } else if (err == -static_cast<int>(ERANGE) ||
-                   err == -static_cast<int>(EINVAL)) {
-            rc = -EINVAL;
-        }
-        out->rc = rc;
-        return nullptr;
-    }
-
-    /* 4) 通用回退（后端没有 page_miss_alloc 槽）：锁外分配一页、清零，
-     * 再锁外调唯一的 readpage_paddr 填充。按现有 tmpfs 文件页约定用
-     * user_file（order=0 exact）。 */
-    const bool has_readpage_paddr =
-        (ino->i_op != nullptr && ino->i_op->readpage_paddr != nullptr);
-    if (!has_readpage_paddr) {
-        out->rc = -EOPNOTSUPP;
-        return nullptr;
-    }
-
-    phyaddr_t pa = 0;
-    int alloc_rc = FreePagesAllocator::alloc(
-        kPageSize, BUDDY_ALLOC_EXACT, page_state_t::user_file, &pa);
-    if (alloc_rc < 0 || pa == 0) {
-        out->rc = -ENOMEM;
-        return nullptr;
-    }
-    void* kva = reinterpret_cast<void*>(static_cast<uintptr_t>(PHYACC_VA(pa)));
-    /* 新分配的帧是字节区：整页清零，readpage_paddr 只允许填 [0, min(4K, size-off))。 */
-    __builtin_memset(kva, 0, kPageSize);
-
-    const int rc = ino->i_op->readpage_paddr(ino, off, pa);
-    if (rc < 0) {
-        /* 后端 readpage_paddr 失败的原始负 errno 归并 -EIO（见 ops 回调契约）。 */
-        free_frame(pa);
-        out->rc = -EIO;
-        return nullptr;
-    }
-
-    /* 5) chunk 记录在锁外先分配（失败即还帧）。 */
-    chunk* nc = new chunk{};
-    if (nc == nullptr) {
-        free_frame(pa);
-        out->rc = -ENOMEM;
-        return nullptr;
-    }
-    nc->real_address  = static_cast<uint64_t>(pa);
-    nc->set_order(0);
-    nc->set_state(ummu::chunk_state::resident);
-    /* 成功插入后页内容已就绪；未能插入的 nc 随之 delete，不影响树。 */
-    nc->add_flag(ummu::chunk_flags::kUptodate);
-
-    /* 6) H-3：复核 i_size 与二次检查插入放在同一 `i_lock > host.lock` 临界区
-     * （既有 VFS 锁序），与 tmpfs_truncate「先改 i_size 再回收」收敛：若期间
-     * 被 truncate 缩到 off 之外，直接丢帧失败，不留下越过 i_size 的 chunk。 */
-    enum class ins_t { inserted, present, nonresident, bad_size, failed };
-    ins_t what = ins_t::failed;
-    chunk* winner = nullptr;
-    {
-        spinlock_interrupt_about_guard ig(ino->i_lock);
-        if (off >= ino->i_size) {
-            what = ins_t::bad_size;
-        } else {
+        /* 2) host.lock 内查树快路径 + R2 状态分派：
+         *    RESIDENT 非 busy → pin 返回；SWAPPED/FAULTING/on_dma → 锁外
+         *    ummu_host_wait_page_ready 换入/等待后重查；BORROWED → -EFAULT。 */
+        chunk* hit_chunk = nullptr;
+        bool need_resolve = false;
+        {
             spinlock_interrupt_about_guard g(h->lock);
-            chunk* again = ino->tree.pages.find(off);
-            if (again != nullptr) {
-                if (again->state() == ummu::chunk_state::resident &&
-                    again->real_address != 0) {
-                    ++again->pin_count;     /* 竞争赢家：pin 它，回收本地帧 */
-                    winner = again;
-                    what = ins_t::present;
+            chunk* hit = ino->tree.pages.find(off);
+            if (hit != nullptr) {
+                if (hit->state() == ummu::chunk_state::resident &&
+                    hit->real_address != 0 &&
+                    !hit->has_flag(ummu::chunk_flags::kOnDma)) {
+                    ++hit->pin_count;       /* 交出引用：调用方负责 put */
+                    chunk_mark_accessed(hit);
+                    hit_chunk = hit;
+                } else if (hit->state() == ummu::chunk_state::borrowed) {
+                    out->rc = -EFAULT;
+                    return nullptr;
                 } else {
-                    what = ins_t::nonresident;
+                    need_resolve = true;
                 }
-            } else if (ino->tree.pages.insert(off, nc)) {
-                nc->pin_count = 1;
-                winner = nc;
-                what = ins_t::inserted;
-                /* 注：无 page_miss_alloc 槽的后端不做逻辑容量记账；tmpfs 已走
-                 * 上面的公共 helper 在 sb->s_lock 下计费。 */
             }
         }
-    }
+        if (hit_chunk != nullptr) {
+            out->hit = true;
+            out->rc = 0;
+            return hit_chunk;
+        }
+        if (need_resolve) {
+            const int wr = ummu_host_wait_page_ready(h, off);
+            if (wr < 0) {
+                out->rc = wr;
+                return nullptr;
+            }
+            continue;   /* 换入/等待完成后重查（SWAPPED/on_dma/FAULTING） */
+        }
 
-    if (what == ins_t::inserted) {
-        out->rc = 0;
-        return winner;
+        /* 3) H-3：优先走后端可选回调（tmpfs 与 write/fallocate 共用公共 helper，
+         * 负责 max_pages 逻辑容量检查/预占、帧分配清零、插树、失败回滚与 i_size
+         * 复核）；槽为空时回退到通用 readpage_paddr 路径，不阻塞其他后端创建。 */
+        if (ino->i_op != nullptr && ino->i_op->page_miss_alloc != nullptr) {
+            int err = 0;
+            chunk* c = ino->i_op->page_miss_alloc(ino, off, &err);
+            if (c != nullptr) {
+                out->rc = 0;
+                return c;
+            }
+            int rc = -EFAULT;
+            if (err == -static_cast<int>(ENOSPC) ||
+                err == -static_cast<int>(ENOMEM)) {
+                rc = -ENOMEM;
+            } else if (err == -static_cast<int>(ERANGE) ||
+                       err == -static_cast<int>(EINVAL)) {
+                rc = -EINVAL;
+            }
+            out->rc = rc;
+            return nullptr;
+        }
+
+        /* 4) 通用回退（后端没有 page_miss_alloc 槽）：锁外分配一页、清零，
+         * 再锁外调唯一的 readpage_paddr 填充。按现有 tmpfs 文件页约定用
+         * user_file（order=0 exact）。 */
+        const bool has_readpage_paddr =
+            (ino->i_op != nullptr && ino->i_op->readpage_paddr != nullptr);
+        if (!has_readpage_paddr) {
+            out->rc = -EOPNOTSUPP;
+            return nullptr;
+        }
+
+        phyaddr_t pa = 0;
+        int alloc_rc = FreePagesAllocator::alloc(
+            kPageSize, BUDDY_ALLOC_EXACT, page_state_t::user_file, &pa);
+        if (alloc_rc < 0 || pa == 0) {
+            out->rc = -ENOMEM;
+            return nullptr;
+        }
+        void* kva = reinterpret_cast<void*>(
+            static_cast<uintptr_t>(PHYACC_VA(pa)));
+        /* 新分配的帧是字节区：整页清零，readpage_paddr 只允许填 [0, min(4K, size-off))。 */
+        __builtin_memset(kva, 0, kPageSize);
+
+        const int rc = ino->i_op->readpage_paddr(ino, off, pa);
+        if (rc < 0) {
+            /* 后端 readpage_paddr 失败的原始负 errno 归并 -EIO（见 ops 回调契约）。 */
+            free_frame(pa);
+            out->rc = -EIO;
+            return nullptr;
+        }
+
+        /* 5) chunk 记录在锁外先分配（失败即还帧）。 */
+        chunk* nc = new chunk{};
+        if (nc == nullptr) {
+            free_frame(pa);
+            out->rc = -ENOMEM;
+            return nullptr;
+        }
+        nc->real_address  = static_cast<uint64_t>(pa);
+        nc->set_order(0);
+        nc->set_state(ummu::chunk_state::resident);
+        /* 成功插入后页内容已就绪；未能插入的 nc 随之 delete，不影响树。 */
+        nc->add_flag(ummu::chunk_flags::kUptodate);
+        nc->add_flag(ummu::chunk_flags::kAccessed);
+
+        /* 6) H-3：复核 i_size 与二次检查插入放在同一 `i_lock > host.lock` 临界区
+         * （既有 VFS 锁序），与 tmpfs_truncate「先改 i_size 再回收」收敛：若期间
+         * 被 truncate 缩到 off 之外，直接丢帧失败，不留下越过 i_size 的 chunk。 */
+        enum class ins_t { inserted, present, nonresident, bad_size, failed };
+        ins_t what = ins_t::failed;
+        chunk* winner = nullptr;
+        {
+            spinlock_interrupt_about_guard ig(ino->i_lock);
+            if (off >= ino->i_size) {
+                what = ins_t::bad_size;
+            } else {
+                spinlock_interrupt_about_guard g(h->lock);
+                chunk* again = ino->tree.pages.find(off);
+                if (again != nullptr) {
+                    if (again->state() == ummu::chunk_state::resident &&
+                        again->real_address != 0 &&
+                        !again->has_flag(ummu::chunk_flags::kOnDma)) {
+                        ++again->pin_count;     /* 竞争赢家：pin 它，回收本地帧 */
+                        chunk_mark_accessed(again);
+                        winner = again;
+                        what = ins_t::present;
+                    } else {
+                        what = ins_t::nonresident;
+                    }
+                } else if (ino->tree.pages.insert(off, nc)) {
+                    nc->pin_count = 1;
+                    winner = nc;
+                    what = ins_t::inserted;
+                    /* 注：无 page_miss_alloc 槽的后端不做逻辑容量记账；tmpfs 已走
+                     * 上面的公共 helper 在 sb->s_lock 下计费。 */
+                }
+            }
+        }
+
+        if (what == ins_t::inserted) {
+            out->rc = 0;
+            return winner;
+        }
+        /* 未入树：记录与帧成对回收（present 时返回已 pin 的胜者）。 */
+        delete nc;
+        free_frame(pa);
+        if (what == ins_t::present) {
+            out->hit = true;
+            out->rc = 0;
+            return winner;
+        }
+        if (what == ins_t::nonresident) {
+            continue;   /* 期间出现非驻留记录：回顶调 wait/swap-in 重查 */
+        }
+        if (what == ins_t::bad_size) {
+            out->rc = -EINVAL;
+        } else {
+            out->rc = -ENOMEM;
+        }
+        return nullptr;
     }
-    /* 未入树：记录与帧成对回收（present 时返回已 pin 的胜者）。 */
-    delete nc;
-    free_frame(pa);
-    if (what == ins_t::present) {
-        out->hit = true;
-        out->rc = 0;
-        return winner;
-    }
-    if (what == ins_t::bad_size) {
-        out->rc = -EINVAL;
-    } else if (what == ins_t::nonresident) {
-        out->rc = -EFAULT;
-    } else {
-        out->rc = -ENOMEM;
-    }
-    return nullptr;
 }
 
 /* ── Inode 页缓存 chunk_load_or_found（§5.4 / §5.6.1）──
@@ -291,7 +309,8 @@ int inode_host_chunk_lookup_resident(content_host_t* h, uint64_t off,
     spinlock_interrupt_about_guard g(h->lock);
     chunk* hit = ino->tree.pages.find(off);
     if (hit != nullptr && hit->state() == ummu::chunk_state::resident &&
-        hit->real_address != 0) {
+        hit->real_address != 0 &&
+        !hit->has_flag(ummu::chunk_flags::kOnDma)) {
         ++hit->pin_count;
         *out = hit;
         return 0;
@@ -444,6 +463,43 @@ void inode_host_release(content_host_t* h)
     vfs_inode_try_destroy(ino);
 }
 
+/* 0.2.3 阶段5：inode 宿主树级回收入口（tmpfs swapout / RavenFS writeback_drop
+ * 由 tree.reclaim_policy 决定；公共 CLOCK/unmap-first/swapout 在 ummu helper）。 */
+int inode_host_mem_wiring(content_host_t* h, uint32_t budget_pages,
+                          content_mem_wiring_result* out)
+{
+    if (h == nullptr || h->klass != CONTENT_INODE) return -EINVAL;
+    return ummu_host_mem_wiring_common(h, budget_pages, out);
+}
+
+/* 源 inode 回收前解除 BORROWED alias：沿用 S4 借闸（i_borrow_hold）覆盖
+ * 「撤借 → 源页换出」窗口，阻止新 alias 绑定；撤借走既有 filtered unmap
+ * （阶段5 已零分配）+ drop_borrowed_range。调用方不持 host.lock，线程态。 */
+int inode_host_reclaim_unborrow(content_host_t* h, uint64_t off_lo,
+                                uint64_t off_hi)
+{
+    if (h == nullptr || h->klass != CONTENT_INODE) return -EINVAL;
+    if (off_lo >= off_hi) return 0;
+    inode_t* ino = host_as_inode(h);
+
+    {
+        spinlock_interrupt_about_guard ig(ino->i_lock);
+        __atomic_add_fetch(&ino->i_borrow_hold, 1u, __ATOMIC_ACQ_REL);
+    }
+    const int rc = vfs_private_invalidate_borrowed_range(ino, off_lo, off_hi);
+    {
+        spinlock_interrupt_about_guard ig(ino->i_lock);
+        uint32_t cur = __atomic_load_n(&ino->i_borrow_hold, __ATOMIC_ACQUIRE);
+        while (cur > 0 &&
+               !__atomic_compare_exchange_n(&ino->i_borrow_hold, &cur,
+                                            cur - 1u, false,
+                                            __ATOMIC_ACQ_REL,
+                                            __ATOMIC_ACQUIRE)) {
+        }
+    }
+    return rc;
+}
+
 namespace {
 const content_host_ops g_inode_host_ops = {
     .chunk_load_or_found = inode_host_chunk_load_or_found,
@@ -451,6 +507,8 @@ const content_host_ops g_inode_host_ops = {
     .range_ok            = inode_host_range_ok,
     .range_page_ok       = inode_host_range_page_ok,
     .chunk_lookup_resident = inode_host_chunk_lookup_resident,
+    .mem_wiring          = inode_host_mem_wiring,
+    .reclaim_unborrow    = inode_host_reclaim_unborrow,
 };
 } // namespace
 

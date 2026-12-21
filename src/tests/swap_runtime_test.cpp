@@ -1,0 +1,605 @@
+/* ────────────────────────────────────────────────────────────────────────
+ * tests/swap_runtime_test.cpp — 0.2.3 阶段5 运行期 kshell 验收命令 `swaptest`
+ *
+ * 运行期只验真耦合（宿主测试已覆盖纯逻辑/失败注入）：
+ *   · 单岛（pure_mem）未映射页 + 映射页（真实 AddressSpace/rmap/PTE/TLB）
+ *     换出→被动换入校验和一致；unmap-first 后 PTE 确实不在，重 fault 重装；
+ *   · 默认使用「碎片化多 interval swap 夹具」（故意切碎打乱的 RAM gendisk
+ *     区间）建立临时 storage，覆盖多 interval 跨段 I/O；若已有 swapon 的
+ *     active storage 则复用该 storage（避免抢占 area 0 的选择顺序）；
+ *   · bdev（同一 RAM gendisk 另一窗口）clean drop / dirty sync+drop：
+ *     再读从 RAM 背衬重读一致，dirty 写入确实落回背衬。
+ *
+ * 所有资源（FPA 页、AddressSpace、interval/binding、host/chunk、swap storage、
+ * bdev entry、临时 gendisk）在正常/失败路径成对回收。命令线程态 IF=1（kshell
+ * 会话线程），不持任何自旋锁调用 ummu/swap/FPA/kblk。
+ * ──────────────────────────────────────────────────────────────────────── */
+#include "shell/kshell_v2.h"
+#include "shell/kshell_commands.h"
+#include "log/exec_log_slice.h"
+#include "log/printk.h"
+
+#include <cerrno>
+#include <cstdint>
+
+#include "block_device.hpp"
+#include "fs/bdev/bdev.h"
+#include "memory/AddresSpace.h"
+#include "memory/FreePagesAllocator.h"
+#include "memory/main_phyaddr_access_window.h"
+#include "ummu/ensure.h"
+#include "ummu/ummu.h"
+#include "ummu/swap.hpp"
+#include "arch/x86_64/core_hardwares/serial_port.h"
+
+namespace {
+
+constexpr uint64_t kPage = 4096;
+constexpr uint32_t kRamPages = 64;
+constexpr uint64_t kRamLbs = 4096; /* 简单：1 lba = 1 页，单 bio <= 4K */
+
+uint32_t page_checksum(const uint8_t* p)
+{
+    uint32_t h = 2166136261u;
+    for (uint64_t i = 0; i < kPage; ++i) {
+        h ^= p[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+void fill_runtime_pattern(uint8_t* p, uint8_t seed)
+{
+    for (uint64_t i = 0; i < kPage; ++i) {
+        p[i] = static_cast<uint8_t>(seed ^ (i & 0xFFu) ^
+                                    static_cast<uint8_t>((i >> 8) & 0xFFu));
+    }
+}
+
+void rt_marker(const char* s)
+{
+    uint64_t n = 0;
+    while (s[n] != '\0') ++n;
+    polling_puts(s, n);
+    polling_puts("\r\n", 2);
+}
+
+/* ── 最小 RAM gendisk（仅 swaptest 使用；同步完成、零异步队列）── */
+class ram_gendisk : public kblk::gendisk {
+public:
+    kblk::limits lim{};
+    phyaddr_t pages[kRamPages] = {};
+    uint32_t next_cid = 0;
+
+    bool setup()
+    {
+        lim.logical_block_size = static_cast<uint32_t>(kRamLbs);
+        lim.dma_alignment = static_cast<uint32_t>(kPage);
+        lim.max_hw_bytes = kPage;
+        lim.max_inflight = 8;
+        for (uint32_t i = 0; i < kRamPages; ++i) {
+            phyaddr_t pa = 0;
+            if (FreePagesAllocator::alloc(kPage, BUDDY_ALLOC_EXACT,
+                                          page_state_t::kernel_pinned,
+                                          &pa) < 0 ||
+                pa == 0) {
+                return false;
+            }
+            pages[i] = pa;
+            __builtin_memset(reinterpret_cast<void*>(
+                                 static_cast<uintptr_t>(PHYACC_VA(pa))),
+                             0, kPage);
+        }
+        return true;
+    }
+
+    void teardown()
+    {
+        for (uint32_t i = 0; i < kRamPages; ++i) {
+            if (pages[i] != 0) {
+                (void)FreePagesAllocator::free(pages[i], kPage, true);
+                pages[i] = 0;
+            }
+        }
+    }
+
+    const char* name() const override { return "swaptest_ram"; }
+    const kblk::limits& get_limits() const override { return lim; }
+    uint64_t capacity_lbas() const override { return kRamPages; }
+
+protected:
+    kblk::issue_result try_queue_one(kblk::bio& b, kblk::piece& p) override
+    {
+        p.cid = ++next_cid;
+        p.st = kblk::status::ok;
+        p.detail = 0;
+        const kblk::op o = b.operation();
+        if (o == kblk::op::flush || p.count == 0) return kblk::issue_result::ok;
+        if (p.lba >= kRamPages || p.count != 1 ||
+            (o != kblk::op::read && o != kblk::op::write &&
+             o != kblk::op::write_zeroes && o != kblk::op::discard)) {
+            p.st = kblk::status::out_of_range;
+            return kblk::issue_result::ok;
+        }
+        uint8_t* dst = reinterpret_cast<uint8_t*>(
+            static_cast<uintptr_t>(PHYACC_VA(pages[p.lba])));
+        if (o == kblk::op::write_zeroes || o == kblk::op::discard) {
+            __builtin_memset(dst, 0, kPage);
+            return kblk::issue_result::ok;
+        }
+        if (b.buffer().pbase == 0 || b.buffer().size < kPage) {
+            p.st = kblk::status::bad_param;
+            return kblk::issue_result::ok;
+        }
+        uint8_t* buf = reinterpret_cast<uint8_t*>(
+            static_cast<uintptr_t>(PHYACC_VA(b.buffer().pbase)));
+        if (o == kblk::op::read) __builtin_memcpy(buf, dst, kPage);
+        else __builtin_memcpy(dst, buf, kPage);
+        return kblk::issue_result::ok;
+    }
+
+    bool try_reap(kblk::bio&, kblk::piece&) override { return true; }
+    void wait_one(kblk::bio&, uint32_t) override {}
+};
+
+struct frag_runtime_spec { uint32_t base_page; uint32_t pages; };
+/* 故意乱序/大小不一，全部落在 RAM 盘 0..31 页内（共 24 页）。 */
+constexpr frag_runtime_spec kFragSpecs[] = {
+    {12, 3}, {0, 1}, {20, 4}, {4, 2}, {16, 4}, {8, 3}, {28, 4}, {24, 2},
+};
+constexpr uint32_t kFragCount = sizeof(kFragSpecs) / sizeof(kFragSpecs[0]);
+
+pgaccess runtime_prot()
+{
+    pgaccess p{};
+    p.is_readable = 1;
+    p.is_writeable = 1;
+    p.cache_strategy = WB;
+    return p;
+}
+
+swap_storage_t* find_active_storage()
+{
+    for (uint32_t i = 0; i < SWAP_MAX_STORAGES; ++i) {
+        swap_storage_t* st = nullptr;
+        {
+            spinlock_interrupt_about_guard g(global_swap_storages_lock);
+            st = global_swap_storages[i];
+        }
+        if (st != nullptr && st->is_active()) return st;
+    }
+    return nullptr;
+}
+
+/* 在 RAM gendisk 0..31 页构造碎片化多 interval storage。 */
+int make_frag_storage(kblk::gendisk* disk, kblk::block_device* win,
+                      swap_storage_t** out)
+{
+    *out = nullptr;
+    const kblk::status wrc = disk->open_window(*win, 0, 32, "swapfrag32");
+    if (wrc != kblk::status::ok) return -EIO;
+    swap_storage_t* st = new swap_storage_t();
+    if (st == nullptr) return -ENOMEM;
+    Ktemplats::list_doubly<swap_interval_t> l;
+    for (uint32_t i = 0; i < kFragCount; ++i) {
+        swap_interval_t iv{};
+        iv.blk = win;
+        iv.pages_count = kFragSpecs[i].pages;
+        iv.in_blk_base_lba = kFragSpecs[i].base_page; /* lbs=4K：1 lba/页 */
+        if (!l.push_back(iv)) {
+            delete st;
+            return -ENOMEM;
+        }
+    }
+    const int rc = st->swapon(l, 16);
+    if (rc != 0) {
+        delete st;
+        return rc;
+    }
+    *out = st;
+    return 0;
+}
+
+/* 未映射页：pure_mem host 3 个 order0 页 swapout → swapin checksum。 */
+int runtime_unmapped_roundtrip(content_host_t* h, uint32_t* out_reclaimed)
+{
+    chunk* cs[3] = {};
+    uint32_t sums[3] = {};
+    for (uint32_t i = 0; i < 3; ++i) {
+        const uint64_t off = static_cast<uint64_t>(i) * kPage;
+        const int rc = h->ops->chunk_load_or_found(h, off, &cs[i]);
+        if (rc != 0 || cs[i] == nullptr) return rc != 0 ? rc : -EIO;
+        uint8_t* p = reinterpret_cast<uint8_t*>(
+            static_cast<uintptr_t>(PHYACC_VA(cs[i]->real_address)));
+        fill_runtime_pattern(p, static_cast<uint8_t>(0x21 + i));
+        sums[i] = page_checksum(p);
+        ummu_chunk_put(h, cs[i], 0);
+        {
+            spinlock_interrupt_about_guard g(h->lock);
+            chunk* live = content_host_tree(h)->pages.find(off);
+            if (live != nullptr) chunk_clear_accessed(live);
+        }
+    }
+    content_mem_wiring_result res{};
+    const int wrc = h->ops->mem_wiring(h, 3, &res);
+    if (wrc != 0) return wrc;
+    if (out_reclaimed != nullptr) *out_reclaimed = res.reclaimed_pages;
+    if (res.reclaimed_pages != 3) return -EIO;
+    for (uint32_t i = 0; i < 3; ++i) {
+        const uint64_t off = static_cast<uint64_t>(i) * kPage;
+        chunk* c = nullptr;
+        {
+            spinlock_interrupt_about_guard g(h->lock);
+            c = content_host_tree(h)->pages.find(off);
+        }
+        if (c == nullptr || c->state() != ummu::chunk_state::swapped)
+            return -EIO;
+    }
+    for (uint32_t i = 0; i < 3; ++i) {
+        const uint64_t off = static_cast<uint64_t>(i) * kPage;
+        chunk* c = nullptr;
+        const int lrc = h->ops->chunk_load_or_found(h, off, &c);
+        if (lrc != 0 || c == nullptr) return lrc != 0 ? lrc : -EIO;
+        if (c->state() != ummu::chunk_state::resident) {
+            ummu_chunk_put(h, c, 0);
+            return -EIO;
+        }
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(
+            static_cast<uintptr_t>(PHYACC_VA(c->real_address)));
+        if (page_checksum(p) != sums[i]) {
+            ummu_chunk_put(h, c, 0);
+            return -EIO;
+        }
+        ummu_chunk_put(h, c, 0);
+    }
+    return 0;
+}
+
+/* 映射页：真实 AddressSpace + rmap + PTE；unmap-first 后 PTE 消失，再 fault
+ * 触发换入 + 重装 PTE，校验和一致。 */
+int runtime_mapped_roundtrip()
+{
+    content_host_t* h = nullptr;
+    int rc = ummu_host_zero_create(2 * kPage, &h);
+    if (rc != 0 || h == nullptr) return rc != 0 ? rc : -ENOMEM;
+
+    AddressSpace* as = new AddressSpace();
+    if (as == nullptr) {
+        ummu_host_put(h);
+        return -ENOMEM;
+    }
+    rc = as->second_stage_init();
+    if (rc != 0) {
+        delete as;
+        ummu_host_put(h);
+        return rc;
+    }
+
+    process_vm_table vm{};
+    vm.address_space = as;
+    ummu_interval_t* iv = nullptr;
+    const uint64_t vbase = 0x400000;
+    rc = ummu_interval_create(vbase, 2, runtime_prot(), &iv);
+    if (rc != 0 || iv == nullptr) {
+        delete as;
+        ummu_host_put(h);
+        return rc != 0 ? rc : -ENOMEM;
+    }
+    iv->owner_slot = &vm;
+    rc = ummu_bind(iv, h, vbase, 2 * kPage, 0);
+    if (rc != 0) {
+        (void)ummu_interval_destroy(iv);
+        delete as;
+        ummu_host_put(h);
+        return rc;
+    }
+
+    uint32_t sums[2] = {};
+    content_mem_wiring_result res{};
+    for (uint32_t i = 0; i < 2; ++i) {
+        const uint64_t va = vbase + static_cast<uint64_t>(i) * kPage;
+        ummu_faultin_req req{};
+        req.as = as;
+        req.host = h;
+        req.vbase = vbase;
+        req.bytes = 2 * kPage;
+        req.host_off = 0;
+        req.vend = vbase + 2 * kPage;
+        req.vaddr = va;
+        req.prot = runtime_prot();
+        req.write_fault = true;
+        rc = ummu_faultin_page(&req, nullptr);
+        if (rc != 0) goto fail;
+        /* 只需确认映射存在；vaddr_to_paddr 的 paddr 数值口径不可作
+         * PHYACC 访问（直接用 RESIDENT chunk 的 real_address 取帧）。 */
+        phyaddr_t pa_chk = 0;
+        if (as->vaddr_to_paddr(va, &pa_chk) != 0) {
+            rc = -EIO;
+            goto fail;
+        }
+        chunk* c0 = nullptr;
+        {
+            spinlock_interrupt_about_guard g(h->lock);
+            c0 = content_host_tree(h)->pages.find(
+                static_cast<uint64_t>(i) * kPage);
+            if (c0 != nullptr && c0->state() == ummu::chunk_state::resident)
+                chunk_clear_accessed(c0);
+        }
+        if (c0 == nullptr || c0->real_address == 0) {
+            rc = -EIO;
+            goto fail;
+        }
+        uint8_t* p = reinterpret_cast<uint8_t*>(
+            static_cast<uintptr_t>(PHYACC_VA(c0->real_address)));
+        fill_runtime_pattern(p, static_cast<uint8_t>(0x51 + i));
+        sums[i] = page_checksum(p);
+    }
+
+    rc = h->ops->mem_wiring(h, 2, &res);
+    if (rc != 0) goto fail;
+    if (res.reclaimed_pages != 2) { rc = -EIO; goto fail; }
+    for (uint32_t i = 0; i < 2; ++i) {
+        phyaddr_t pa = 0;
+        if (as->vaddr_to_paddr(vbase + static_cast<uint64_t>(i) * kPage,
+                               &pa) == 0) {
+            rc = -EIO; /* 映射页换出后 PTE 必须已清 */
+            goto fail;
+        }
+        chunk* c = nullptr;
+        {
+            spinlock_interrupt_about_guard g(h->lock);
+            c = content_host_tree(h)->pages.find(
+                static_cast<uint64_t>(i) * kPage);
+        }
+        if (c == nullptr || c->state() != ummu::chunk_state::swapped) {
+            rc = -EIO;
+            goto fail;
+        }
+    }
+
+    for (uint32_t i = 0; i < 2; ++i) {
+        const uint64_t va = vbase + static_cast<uint64_t>(i) * kPage;
+        ummu_faultin_req req{};
+        req.as = as;
+        req.host = h;
+        req.vbase = vbase;
+        req.bytes = 2 * kPage;
+        req.host_off = 0;
+        req.vend = vbase + 2 * kPage;
+        req.vaddr = va;
+        req.prot = runtime_prot();
+        req.write_fault = true;
+        rc = ummu_faultin_page(&req, nullptr);
+        if (rc != 0) goto fail;
+        phyaddr_t pa_chk = 0;
+        if (as->vaddr_to_paddr(va, &pa_chk) != 0) {
+            rc = -EIO;
+            goto fail;
+        }
+        chunk* c0 = nullptr;
+        {
+            spinlock_interrupt_about_guard g(h->lock);
+            c0 = content_host_tree(h)->pages.find(
+                static_cast<uint64_t>(i) * kPage);
+        }
+        if (c0 == nullptr || c0->state() != ummu::chunk_state::resident) {
+            rc = -EIO;
+            goto fail;
+        }
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(
+            static_cast<uintptr_t>(PHYACC_VA(c0->real_address)));
+        if (page_checksum(p) != sums[i]) {
+            rc = -EIO;
+            goto fail;
+        }
+    }
+
+    {
+        ummu_unmap_result ur{};
+        (void)ummu_host_unmap_range_filtered(h, 0, 2 * kPage,
+                                             UMMU_UNMAP_OWNED, &ur);
+    }
+
+fail:
+    (void)ummu_unbind_all(iv);
+    (void)ummu_interval_destroy(iv);
+    as->purge_pcid_caches_before_destroy();
+    delete as;
+    ummu_host_put(h);
+    return rc;
+}
+
+/* bdev RAM 窗口（页 32..63）clean drop / dirty sync+drop。 */
+int runtime_bdev_roundtrip(ram_gendisk* disk)
+{
+    uint32_t rdev = 0;
+    int rc = bdev_register_window(disk, 32, 32, "swaptest_bdev", &rdev);
+    if (rc != 0 || rdev == 0) return rc != 0 ? rc : -EIO;
+    inode_t* ino = nullptr;
+    rc = bdev_lookup_inode(rdev, &ino);
+    if (rc != 0 || ino == nullptr) {
+        (void)bdev_unregister(rdev);
+        return rc != 0 ? rc : -EIO;
+    }
+
+    /* kshell 线程栈只有 16 KiB：大缓冲放静态区，避免压栈。 */
+    static uint8_t buf[kPage];
+    content_mem_wiring_result res{};
+    content_mem_wiring_result dres{};
+
+    do {
+        /* 在盘上预置 clean 页数据。 */
+        uint8_t* disk_page = reinterpret_cast<uint8_t*>(
+            static_cast<uintptr_t>(PHYACC_VA(disk->pages[32])));
+        fill_runtime_pattern(disk_page, 0x80);
+        const uint32_t orig_sum = page_checksum(disk_page);
+
+        if (bdev_read(ino, 0, buf, kPage) != static_cast<int64_t>(kPage) ||
+            page_checksum(buf) != orig_sum) {
+            rc = -EIO;
+            break;
+        }
+        {
+            spinlock_interrupt_about_guard g(ino->host.lock);
+            chunk* c = content_host_tree(&ino->host)->pages.find(0);
+            if (c != nullptr) chunk_clear_accessed(c);
+        }
+        rc = ino->host.ops->mem_wiring(&ino->host, 1, &res);
+        if (rc != 0) break;
+        if (res.reclaimed_pages != 1 ||
+            ino->tree.pages.nr_entries() != 0) {
+            rc = -EIO;
+            break;
+        }
+        __builtin_memset(buf, 0, kPage);
+        if (bdev_read(ino, 0, buf, kPage) != static_cast<int64_t>(kPage) ||
+            page_checksum(buf) != orig_sum) {
+            rc = -EIO;
+            break;
+        }
+
+        /* dirty：写新页 → mem_wiring sync+drop → 盘背衬更新且重读一致。 */
+        fill_runtime_pattern(buf, 0xC3);
+        const uint32_t new_sum = page_checksum(buf);
+        if (bdev_write(ino, 0, buf, kPage) != static_cast<int64_t>(kPage)) {
+            rc = -EIO;
+            break;
+        }
+        {
+            spinlock_interrupt_about_guard g(ino->host.lock);
+            chunk* c = content_host_tree(&ino->host)->pages.find(0);
+            if (c != nullptr) chunk_clear_accessed(c);
+        }
+        rc = ino->host.ops->mem_wiring(&ino->host, 1, &dres);
+        if (rc != 0) break;
+        if (dres.reclaimed_pages != 1 ||
+            ino->tree.pages.nr_entries() != 0) {
+            rc = -EIO;
+            break;
+        }
+        if (page_checksum(disk_page) != new_sum) {
+            rc = -EIO;
+            break;
+        }
+        __builtin_memset(buf, 0, kPage);
+        if (bdev_read(ino, 0, buf, kPage) != static_cast<int64_t>(kPage) ||
+            page_checksum(buf) != new_sum) {
+            rc = -EIO;
+            break;
+        }
+    } while (false);
+
+    vfs_inode_put(ino);
+    (void)bdev_unregister(rdev);
+    return rc;
+}
+
+int swap_runtime_run(exec_log_slice& out)
+{
+    (void)ummu_init();
+    ram_gendisk* disk = new ram_gendisk();
+    if (disk == nullptr) return -ENOMEM;
+    if (!disk->setup()) {
+        disk->teardown();
+        delete disk;
+        return -ENOMEM;
+    }
+
+    kblk::block_device frag_win{};
+    swap_storage_t* frag_st = nullptr;
+    swap_storage_t* active = find_active_storage();
+    if (active == nullptr) {
+        int rc = make_frag_storage(disk, &frag_win, &frag_st);
+        if (rc != 0) {
+            out.print(klog::level::ERROR,
+                      "swaptest: fragmented swapon failed rc=%d\n", rc);
+            disk->teardown();
+            delete disk;
+            return rc;
+        }
+        active = frag_st;
+    }
+
+    /* 运行时 swap 校验：未映射 + 映射单岛页（强制 order0 逐页夹具）。 */
+    const uint8_t old_order = ummu_anon_max_order_get();
+    ummu_anon_max_order_set(0);
+    content_host_t* h = nullptr;
+    int rc = ummu_host_zero_create(3 * kPage, &h);
+    if (rc == 0 && h != nullptr) {
+        uint32_t reclaimed = 0;
+        rc = runtime_unmapped_roundtrip(h, &reclaimed);
+        if (rc == 0) {
+            out.print(klog::level::INFO,
+                      "swaptest: unmapped_roundtrip ok reclaimed=%u\n",
+                      (unsigned)reclaimed);
+            rt_marker("SWAPTIME_UNMAPPED_OK");
+        }
+        ummu_host_put(h);
+    }
+    if (rc != 0) {
+        ummu_anon_max_order_set(old_order);
+        out.print(klog::level::ERROR,
+                  "swaptest: unmapped swap roundtrip failed rc=%d\n", rc);
+        goto cleanup;
+    }
+
+    rc = runtime_mapped_roundtrip();
+    ummu_anon_max_order_set(old_order);
+    if (rc == 0) {
+        out.print(klog::level::INFO, "swaptest: mapped_roundtrip ok\n");
+        rt_marker("SWAPTIME_MAPPED_OK");
+    } else {
+        out.print(klog::level::ERROR,
+                  "swaptest: mapped swap roundtrip failed rc=%d\n", rc);
+        goto cleanup;
+    }
+
+    rt_marker("SWAPTEST_BDEV_BEGIN");
+    rc = runtime_bdev_roundtrip(disk);
+    if (rc == 0) {
+        out.print(klog::level::INFO, "swaptest: bdev_clean_dirty_drop ok\n");
+        rt_marker("SWAPTEST_BDEV_OK");
+    } else {
+        out.print(klog::level::ERROR,
+                  "swaptest: bdev clean/dirty drop failed rc=%d\n", rc);
+        goto cleanup;
+    }
+
+    out.print(klog::level::INFO, "swaptest: fragmented_fixture=%s\n",
+              (active == frag_st && frag_st != nullptr) ? "ram-fragmented"
+                                                         : "active-storage");
+    rt_marker("SWAP_RUNTIME_ALL_OK");
+
+cleanup:
+    if (frag_st != nullptr) {
+        if (frag_st->is_active()) (void)frag_st->swapoff();
+        delete frag_st;
+    }
+    disk->teardown();
+    delete disk;
+    return rc;
+}
+
+int cmd_swaptest(const line_t* line, exec_log_slice& out)
+{
+    if (line == nullptr || line->token_count != 1) {
+        out.print(klog::level::ERROR, "[ERROR] Usage: swaptest\n");
+        return -EINVAL;
+    }
+    return swap_runtime_run(out);
+}
+
+const kshell_v2_cmd_t g_swap_runtime_command_table[] = {
+    {"swaptest", "0.2.3 phase5 runtime swap/bdev mem_wiring self-test",
+        cmd_swaptest, command_risk_level_t::WARNING, false},
+};
+
+} // namespace
+
+void register_swap_runtime_kshell_commands()
+{
+    kshell_v2::command_register_table(
+        g_swap_runtime_command_table,
+        sizeof(g_swap_runtime_command_table) /
+            sizeof(g_swap_runtime_command_table[0]));
+}

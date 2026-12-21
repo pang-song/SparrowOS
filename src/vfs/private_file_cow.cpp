@@ -64,8 +64,10 @@ pf_cow_hit pf_cow_fast_hit(content_host_t* h, private_file_t* pf,
     spinlock_interrupt_about_guard g(h->lock);
     chunk* cur = pf->tree.pages.find(off);
     if (cur == nullptr) return out;
-    if (cur->state() == ummu::chunk_state::resident && cur->real_address != 0) {
+    if (cur->state() == ummu::chunk_state::resident && cur->real_address != 0 &&
+        !cur->has_flag(ummu::chunk_flags::kOnDma)) {
         ++cur->pin_count;
+        chunk_mark_accessed(cur);
         out.c = cur;
         out.rc = 0;
         out.step = pf_cow_step_t::done;
@@ -105,8 +107,10 @@ void pf_cow_acquire_alias(inode_t* src, private_file_t* pf, uint64_t off,
     spinlock_interrupt_about_guard pg(pf->host.lock);
     chunk* cur = pf->tree.pages.find(off);
     if (cur == nullptr) return;
-    if (cur->state() == ummu::chunk_state::resident && cur->real_address != 0) {
+    if (cur->state() == ummu::chunk_state::resident && cur->real_address != 0 &&
+        !cur->has_flag(ummu::chunk_flags::kOnDma)) {
         ++cur->pin_count;
+        chunk_mark_accessed(cur);
         out->hit.c = cur;
         out->hit.rc = 0;
         out->hit.step = pf_cow_step_t::done;
@@ -359,6 +363,31 @@ chunk* private_file_cow_break_impl(content_host_t* h, uint64_t off,
     if (src == nullptr) {
         *out_rc = -EINVAL;
         return nullptr;
+    }
+
+    /* R2：owned 页 SWAPPED / FAULTING / kOnDma 在途先走被动换入/等待后重查；
+     * BORROWED alias 源状态仍由既有 CoW 路径（classify/acquire_alias）处理。 */
+    for (;;) {
+        bool need_resolve = false;
+        {
+            spinlock_interrupt_about_guard g(h->lock);
+            chunk* cur = pf->tree.pages.find(off);
+            if (cur != nullptr) {
+                if (cur->state() == ummu::chunk_state::swapped ||
+                    cur->state() == ummu::chunk_state::faulting) {
+                    need_resolve = true;
+                } else if (cur->state() == ummu::chunk_state::resident &&
+                           cur->has_flag(ummu::chunk_flags::kOnDma)) {
+                    need_resolve = true;
+                }
+            }
+        }
+        if (!need_resolve) break;
+        const int wr = ummu_host_wait_page_ready(h, off);
+        if (wr < 0) {
+            *out_rc = wr;
+            return nullptr;
+        }
     }
 
     const pf_cow_hit fast = pf_cow_fast_hit(h, pf, off);

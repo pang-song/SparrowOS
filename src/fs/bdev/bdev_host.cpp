@@ -146,7 +146,8 @@ int bdev_host_chunk_lookup_resident(content_host_t* h, uint64_t off,
     spinlock_interrupt_about_guard g(h->lock);
     chunk* hit = ino->tree.pages.find(off);
     if (hit != nullptr && hit->state() == ummu::chunk_state::resident &&
-        hit->real_address != 0) {
+        hit->real_address != 0 &&
+        !hit->has_flag(ummu::chunk_flags::kOnDma)) {
         ++hit->pin_count;
         *out = hit;
         return 0;
@@ -418,6 +419,13 @@ int64_t bdev_write(inode_t* ino, uint64_t off, const void* kbuf, uint64_t len)
     return static_cast<int64_t>(done);
 }
 
+int bdev_host_mem_wiring(content_host_t* h, uint32_t budget_pages,
+                         content_mem_wiring_result* out)
+{
+    if (h == nullptr || h->klass != CONTENT_BLOCK) return -EINVAL;
+    return ummu_host_mem_wiring_common(h, budget_pages, out);
+}
+
 /* ── content_host_ops 表（末尾可选槽追加；旧结构体形状不变）── */
 namespace {
 const content_host_ops g_bdev_host_ops = {
@@ -429,6 +437,7 @@ const content_host_ops g_bdev_host_ops = {
     .note_writable_map   = bdev_host_note_writable_map,
     .sync                = bdev_host_sync,
     .evict               = bdev_host_evict,
+    .mem_wiring          = bdev_host_mem_wiring,
 };
 } // namespace
 

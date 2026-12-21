@@ -31,24 +31,50 @@ chunk* private_file_load_impl(content_host_t* h, uint64_t off,
 
     private_file_t* pf = host_as_private_file(h);
 
-    /* 1) host.lock 内查树快路径（RESIDENT 或仍有效的 BORROWED）。 */
+retry_fast:
+    /* 1) host.lock 内查树快路径 + R2 状态分派：
+     *    RESIDENT && !kOnDma → pin；SWAPPED/FAULTING/on_dma → 锁外换入/等待后
+     *    重查；BORROWED 仅在源仍 RESIDENT order0 时 pin（源 SWAPPED 不建 alias，
+     *    未命中时由 borrow_alias 拒绝并回退私有播种 read_kernel，R2.5）。 */
     chunk* hit_chunk = nullptr;
+    bool need_resolve = false;
     bool saw_nonresident = false;
     {
         spinlock_interrupt_about_guard g(h->lock);
-        const pf_hit_t hk = classify_pf_hit(pf->tree.pages.find(off));
-        if (hk == pf_hit_t::resident || hk == pf_hit_t::borrowed) {
-            chunk* hit = pf->tree.pages.find(off);
-            ++hit->pin_count;   /* 交出引用：调用方负责 put */
-            hit_chunk = hit;
-        } else if (hk == pf_hit_t::bad) {
-            /* 包含 BORROWED 但源已非 RESIDENT：按坏 chunk 报错，不读旧源帧。 */
-            saw_nonresident = true;
+        chunk* hit = pf->tree.pages.find(off);
+        if (hit != nullptr) {
+            if (hit->state() == ummu::chunk_state::resident &&
+                hit->real_address != 0) {
+                if (!hit->has_flag(ummu::chunk_flags::kOnDma)) {
+                    ++hit->pin_count;   /* 交出引用：调用方负责 put */
+                    chunk_mark_accessed(hit);
+                    hit_chunk = hit;
+                } else {
+                    need_resolve = true;
+                }
+            } else if (hit->state() == ummu::chunk_state::swapped ||
+                       hit->state() == ummu::chunk_state::faulting) {
+                need_resolve = true;
+            } else if (classify_pf_hit(hit) == pf_hit_t::borrowed) {
+                ++hit->pin_count;
+                hit_chunk = hit;
+            } else {
+                /* 坏 alias（源非 RESIDENT）：按坏 chunk 报错，不读旧源帧。 */
+                saw_nonresident = true;
+            }
         }
     }
     if (hit_chunk != nullptr) {
         *out_rc = 0;
         return hit_chunk;
+    }
+    if (need_resolve) {
+        const int wr = ummu_host_wait_page_ready(h, off);
+        if (wr < 0) {
+            *out_rc = wr;
+            return nullptr;
+        }
+        goto retry_fast;
     }
     if (saw_nonresident) {
         *out_rc = -EFAULT;
@@ -179,10 +205,9 @@ chunk* private_file_load_impl(content_host_t* h, uint64_t off,
         return winner;
     }
     if (what == ins_t::nonresident) {
-        *out_rc = -EFAULT;
-    } else {
-        *out_rc = -ENOMEM;
+        goto retry_fast;   /* 期间出现 SWAPPED/FAULTING/on_dma：回顶换入/等待 */
     }
+    *out_rc = -ENOMEM;
     return nullptr;
 }
 
@@ -244,7 +269,8 @@ chunk* private_file_lookup_resident_impl(content_host_t* h, uint64_t off,
     spinlock_interrupt_about_guard g(h->lock);
     chunk* hit = pf->tree.pages.find(off);
     if (hit != nullptr && hit->state() == ummu::chunk_state::resident &&
-        hit->real_address != 0) {
+        hit->real_address != 0 &&
+        !hit->has_flag(ummu::chunk_flags::kOnDma)) {
         ++hit->pin_count;
         *out_rc = 0;
         return hit;

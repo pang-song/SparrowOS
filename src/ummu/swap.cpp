@@ -728,6 +728,85 @@ int swap_storage_t::swapoff()
     return urc == 0 ? 0 : -EIO;
 }
 
+/* ── 0.2.3 阶段5：宿主回收/换入同步桥（供 ummu mem_wiring 与访问路径）──
+ * 选 active storage（0.2.3 单 area 典型；多 area 取第一个 active）后走同一
+ * 两阶段 async/wait 契约；不新增 storage 状态机，不分配 swap_bio（栈上壳）。
+ * 线程态 IF=1、调用方不持 host.lock/storage.lock；失败由引擎按契约回滚。 */
+
+extern "C" int swap_engine_swapin_sync(chunk* c, content_host_t* h,
+                                       page_state_t ps)
+{
+    if (c == nullptr || h == nullptr) return -EINVAL;
+
+    uint8_t area = 0xFF;
+    uint8_t order = 0;
+    {
+        spinlock_interrupt_about_guard g(h->lock);
+        if (c->state() != ummu::chunk_state::swapped) return -EINVAL;
+        if (c->has_flag(ummu::chunk_flags::kOnDma)) return -EBUSY;
+        order = c->order();
+        area = swap_decode_area(c->real_address);
+    }
+    if (area >= SWAP_MAX_STORAGES) return -EINVAL;
+
+    swap_storage_t* st = nullptr;
+    {
+        spinlock_interrupt_about_guard g(global_swap_storages_lock);
+        st = global_swap_storages[area];
+    }
+    if (st == nullptr) return -EIO;
+
+    swap_bio bio{};
+    bio.c = c;
+    bio.host = h;
+    bio.dir = swap_bio_dir::in;
+    bio.order = order;
+    bio.page_state = ps;
+    const int arc = st->swapin_async(&bio);
+    if (arc != 0) return arc;
+    return st->swapin_wait(&bio);
+}
+
+extern "C" int swap_engine_swapout_sync(chunk* c, content_host_t* h,
+                                        page_state_t ps)
+{
+    if (c == nullptr || h == nullptr) return -EINVAL;
+
+    uint8_t order = 0;
+    {
+        spinlock_interrupt_about_guard g(h->lock);
+        if (c->state() != ummu::chunk_state::resident) return -EINVAL;
+        if (c->real_address == 0) return -EINVAL;
+        if (c->has_flag(ummu::chunk_flags::kOnDma)) return -EBUSY;
+        order = c->order();
+    }
+
+    /* 快照 active storage 指针（global 叶锁，不与 storage/host.lock 嵌套）。
+     * 0.2.3 不运行 swapoff 带非空 chunk（阶段4 空 storage 才可注销），
+     * storage 生命周期由 swapon 常驻保证；多 area 轮转留阶段7。 */
+    swap_storage_t* st = nullptr;
+    {
+        spinlock_interrupt_about_guard g(global_swap_storages_lock);
+        for (uint32_t i = 0; i < SWAP_MAX_STORAGES; ++i) {
+            if (global_swap_storages[i] != nullptr) {
+                st = global_swap_storages[i];
+                break;
+            }
+        }
+    }
+    if (st == nullptr) return -ENODEV;
+
+    swap_bio bio{};
+    bio.c = c;
+    bio.host = h;
+    bio.dir = swap_bio_dir::out;
+    bio.order = order;
+    bio.page_state = ps;
+    const int arc = st->swapout_async(&bio);
+    if (arc != 0) return arc;
+    return st->swapout_wait(&bio);
+}
+
 /* ── swapout_async / swapout_wait ───────────────────────────────────── */
 
 int swap_storage_t::swapout_async(swap_bio* bio)
@@ -786,8 +865,11 @@ int swap_storage_t::swapout_async(swap_bio* bio)
         }
     }
     if (rc != 0) {
-        spinlock_interrupt_about_guard g(h->lock);
-        (void)chunk_dma_end(c, gen);
+        {
+            spinlock_interrupt_about_guard g(h->lock);
+            (void)chunk_dma_end(c, gen);
+        }
+        content_page_wake_all(content_host_tree(h));
         bio->phase = swap_bio_phase::failed;
         bio->status = rc;
         return rc;
@@ -809,6 +891,7 @@ int swap_storage_t::swapout_async(swap_bio* bio)
             spinlock_interrupt_about_guard g(h->lock);
             (void)chunk_dma_end(c, gen);
         }
+        content_page_wake_all(content_host_tree(h));
         bio->phase = swap_bio_phase::failed;
         bio->status = err;
         return err;
@@ -835,6 +918,7 @@ int swap_storage_t::swapout_async(swap_bio* bio)
             spinlock_interrupt_about_guard g(h->lock);
             (void)chunk_dma_end(c, gen);
         }
+        content_page_wake_all(content_host_tree(h));
         bio->phase = swap_bio_phase::failed;
         bio->status = err;
         return err;
@@ -906,6 +990,7 @@ int swap_storage_t::swapout_wait(swap_bio* bio)
                 c->real_address =
                     swap_encode_slot(area_id_, bio->base_slot);
                 c->set_state(ummu::chunk_state::swapped);
+                chunk_clear_accessed(c);
                 committed = true;
             }
         }
@@ -1006,8 +1091,11 @@ int swap_storage_t::swapin_async(swap_bio* bio)
         }
     }
     if (rc != 0) {
-        spinlock_interrupt_about_guard g(h->lock);
-        (void)chunk_dma_end(c, gen);
+        {
+            spinlock_interrupt_about_guard g(h->lock);
+            (void)chunk_dma_end(c, gen);
+        }
+        content_page_wake_all(content_host_tree(h));
         bio->phase = swap_bio_phase::failed;
         bio->status = rc;
         return rc;
@@ -1027,6 +1115,7 @@ int swap_storage_t::swapin_async(swap_bio* bio)
             spinlock_interrupt_about_guard g(h->lock);
             (void)chunk_dma_end(c, gen);
         }
+        content_page_wake_all(content_host_tree(h));
         bio->phase = swap_bio_phase::failed;
         bio->status = err;
         return err;
@@ -1047,6 +1136,7 @@ int swap_storage_t::swapin_async(swap_bio* bio)
             spinlock_interrupt_about_guard g(h->lock);
             (void)chunk_dma_end(c, gen);
         }
+        content_page_wake_all(content_host_tree(h));
         bio->phase = swap_bio_phase::failed;
         bio->status = err;
         return err;
@@ -1074,6 +1164,7 @@ int swap_storage_t::swapin_async(swap_bio* bio)
             spinlock_interrupt_about_guard g(h->lock);
             (void)chunk_dma_end(c, gen);
         }
+        content_page_wake_all(content_host_tree(h));
         bio->phase = swap_bio_phase::failed;
         bio->status = err;
         return err;
@@ -1128,6 +1219,7 @@ int swap_storage_t::swapin_wait(swap_bio* bio)
                 if (chunk_dma_end(c, bio->dma_gen)) {
                     c->real_address = bio->paddr;
                     c->set_state(ummu::chunk_state::resident);
+                    chunk_mark_accessed(c);
                     committed = true;
                 }
             }

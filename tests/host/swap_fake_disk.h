@@ -191,7 +191,10 @@ private:
     int find_locked(uint32_t cid) const
     {
         if (cid == kblk::CID_INVALID) return -1;
-        for (int i = 0; i < issued_cnt_; ++i) {
+        /* 反向查找最新提交：swap_io_pool 复用同一 bio 槽时旧条目 ptr_[i]
+         * 指向的 piece 地址会被新请求覆写（cid 变新），正查会命中已结案
+         * 的旧条目而跳过 settle_locked（数据不拷贝）。 */
+        for (int i = issued_cnt_ - 1; i >= 0; --i) {
             if (ptr_[i] != nullptr && ptr_[i]->cid == cid) return i;
         }
         return -1;

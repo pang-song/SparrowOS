@@ -45,6 +45,16 @@
 > （RavenFS）`EINVAL`。不自动回收（阶段 5/7 才接 `mem_wiring`/kswapd），不
 > 实现 swapoff 运行期入口（后续切片）。
 
+> 状态更新（0.2.3 阶段 5）：引擎新增宿主同步桥 `swap_engine_swapout_sync` /
+> `swap_engine_swapin_sync`（栈上 `swap_bio` 壳、选 active storage、复用
+> `*_async/*_wait` 与 deferred commit；不改变 engine 状态机/零分配池契约），供
+> `ummu_host_mem_wiring_common` 与 `ummu_host_wait_page_ready` 调用。所有 chunk
+> latch 后的 async 失败路径补齐 `content_page_wake_all`（失败也唤醒 page_wait）；
+> `swapout_wait` 提交清 `kAccessed`，`swapin_wait` 提交置 `kAccessed=1`（R3.2）。
+> 运行期 `swaptest` 命令覆盖单岛 pure 未映射/映射页（真实 AS/PTE/TLB）与碎片化
+> 多 interval RAM gendisk 夹具；宿主 `phase5_mem_wiring_host_test` 覆盖各宿主
+> mem_wiring/unmap-first/借用源最后回收/等待失败唤醒/零分配。
+
 ---
 
 ## 1. 引擎层负责什么、不负责什么

@@ -147,6 +147,7 @@ clean:
 	      ../../src/block/kblk_gendisk_windows.o
 	rm -f phase4_release_host_test phase4_release_host_test.o
 	rm -f phase4_swapon_host_test phase4_swapon_host_test.o
+	rm -f phase5_mem_wiring_host_test phase5_mem_wiring_host_test.o
 	rm -f s1_host_state_test s1_host_state_test.o ../../src/vfs/writeback.o
 	rm -f bdev_host_test bdev_host_test.o ../../src/fs/bdev/bdev_registry.o ../../src/fs/bdev/bdev_host.o ../../src/fs/bdev/bdev_ops.o
 	rm -f bdev_vfs_host_test bdev_vfs_host_test.o
@@ -569,6 +570,44 @@ run_phase4_swapon_host: phase4_swapon_host_test
 	./phase4_swapon_host_test
 
 .PHONY: run_phase4_swapon_host
+
+# ────────────────────────────────────────────────────────────────
+# phase5_mem_wiring_host_test — 0.2.3 阶段5 宿主 mem_wiring + 换出/换入验收
+#   覆盖：各宿主 mem_wiring/policy、unmap-first 映射页回收、碎片化多 interval
+#   夹具、pure/tmpfs/private swapout→swapin、bdev clean/dirty drop、R2 等待
+#   唤醒与 swapin 失败回滚、BORROWED alias 跳过/源页最后回收、零堆分配。
+# ────────────────────────────────────────────────────────────────
+P5_WIRING_OBJS = phase5_mem_wiring_host_test.o host_inode_stubs.o \
+                 ../../src/ummu/chunk_release.o ../../src/ummu/swap.o \
+                 ../../src/ummu/ummu.o ../../src/memory/BCB_fnd_V5.o \
+                 $(SWAP_KBLK_OBJS) \
+                 ../../src/fs/bdev/bdev_registry.o ../../src/fs/bdev/bdev_host.o \
+                 ../../src/fs/bdev/bdev_ops.o \
+                 ../../src/fs/tmpfs/super.o ../../src/fs/tmpfs/inode.o \
+                 ../../src/fs/tmpfs/dir.o ../../src/fs/tmpfs/namei.o \
+                 ../../src/fs/tmpfs/symlink.o ../../src/fs/tmpfs/pages.o \
+                 ../../src/vfs/object.o ../../src/vfs/inode_host.o \
+                 ../../src/vfs/inode_read.o $(VFS_PRIV_OBJS) \
+                 ../../src/vfs/writeback.o \
+                 ../../src/vfs/dcache.o ../../src/vfs/namei.o ../../src/vfs/open.o \
+                 ../../src/vfs/namespace.o ../../src/vfs/inode_hash.o \
+                 ../../src/vfs/view.o ../../src/vfs/mount.o ../../src/vfs/readdir.o \
+                 ../../src/vfs/cwd.o ../../src/vfs/fd_table.o \
+                 ../../src/utils/lock.o ../../src/utils/os_utils_portable_min.o
+
+phase5_mem_wiring_host_test.o: phase5_mem_wiring_host_test.cpp $(VFS_HDRS) $(UMMU_HDRS) \
+                               $(wildcard ../../src/include/fs/bdev/*.h) $(TMPFS_HDRS) \
+                               swap_fake_disk.h swap_fragmented_fixture.h
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+phase5_mem_wiring_host_test: $(P5_WIRING_OBJS)
+	$(CXX) -o $@ $(P5_WIRING_OBJS) $(LDFLAGS)
+
+phase5_mem_wiring_host_test: CXXFLAGS += -std=c++23
+run_phase5_mem_wiring_host: phase5_mem_wiring_host_test
+	./phase5_mem_wiring_host_test
+
+.PHONY: run_phase5_mem_wiring_host
 
 # ────────────────────────────────────────────────────────────────
 # s1_host_state_test — 0.2.2.5 S1 状态位 / PTE D 扫描 / 回写驱动验收

@@ -231,6 +231,13 @@ void private_file_release(content_host_t* h)
     if (finalize) private_file_finalize(pf);
 }
 
+int private_file_mem_wiring(content_host_t* h, uint32_t budget_pages,
+                            content_mem_wiring_result* out)
+{
+    if (h == nullptr || h->klass != CONTENT_PRIVATE_FILE) return -EINVAL;
+    return ummu_host_mem_wiring_common(h, budget_pages, out);
+}
+
 namespace {
 const content_host_ops g_private_file_host_ops = {
     .chunk_load_or_found = private_file_chunk_load_or_found,
@@ -242,6 +249,7 @@ const content_host_ops g_private_file_host_ops = {
     .retire_borrowed        = private_file_retire_borrowed,
     .chunk_cow_break        = private_file_chunk_cow_break,
     .borrow_map_commit      = private_file_borrow_map_commit,
+    .mem_wiring             = private_file_mem_wiring,
 };
 } // namespace
 

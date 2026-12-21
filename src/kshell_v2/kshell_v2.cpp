@@ -339,6 +339,7 @@ void kshell_v2::register_builtin_commands()
     extern void register_proc_kshell_v2_commands();
     // VFS 日常命令 pwd/cd（src/vfs/kshell_fs_commands.cpp，跳 A；跳 B 同表扩展）
     extern void register_fs_kshell_v2_commands();
+    extern void register_swap_runtime_kshell_commands();
 
     register_mem_kshell_v2_commands();
     register_intr_kshell_v2_commands();
@@ -356,6 +357,7 @@ void kshell_v2::register_builtin_commands()
     register_env_kshell_v2_commands();
     register_proc_kshell_v2_commands();
     register_fs_kshell_v2_commands();
+    register_swap_runtime_kshell_commands();
 
     // 0.2.0.1：kshell 会话级 view（空 tmpfs 根），自动挂载。
     // 失败只打一次 ERROR（由 vfs_kshell_view_init 内 pr_err 负责），不阻止

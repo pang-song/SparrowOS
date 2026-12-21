@@ -33,6 +33,9 @@
 #include "memory/main_phyaddr_access_window.h"   /* PHYACC_VA（文件尾前缀拷贝） */
 #include "ummu/ummu.h"                    /* interval / proxy / fetch_page */
 #include "ummu/ensure.h"                  /* ummu_faultin_page（可返回补页核心） */
+#include "boot/boot_cfg.h"                /* boot_cfg_view() */
+#include "boot/boot_cfg_view.h"           /* knob_bool */
+#include "boot/panic_v2.h"                /* panic_v2（dev-mode swap-in I/O 失败） */
 
 namespace {
 
@@ -42,6 +45,16 @@ namespace {
  *   · 或合法 RESIDENT owned（同一页的并发 CoW 已由别的线程提交，复用胜者；
  *     handler 随后走 chunk_cow_break 的 owned 快路径并写回可写 PTE）。
  * 其它状态（无记录/坏 alias/非 private host）返回 false → 原 kill 口径。 */
+/* 开发期策略（swap_design_draft §14 / swap_engine.md §5）：#PF 侧收到 swap-in
+ * I/O 失败（-EIO 且 chunk 仍 SWAPPED）时，可在配置 vm.swap.fault_panic=1 下
+ * 直接 panic 自爆（不杀进程、不退化零页）。默认关闭（0）；缺省/非法均不 panic。 */
+bool swap_fault_panic_configured()
+{
+    bool v = false;
+    if (knob_bool(boot_cfg_view(), "vm.swap.fault_panic", &v)) return v;
+    return false;
+}
+
 bool present_write_target_valid(content_host_t* h, uint64_t off)
 {
     if (h == nullptr || h->klass != CONTENT_PRIVATE_FILE) return false;
@@ -97,6 +110,23 @@ bool present_write_target_valid(content_host_t* h, uint64_t off)
     ummu_chunk_map_result res{};
     const int mk = ummu_faultin_page(&req, &res);
     if (mk < 0) {
+        if (mk == -EIO && swap_fault_panic_configured()) {
+            const uint64_t off =
+                (ctx->vaddr - b->vbase + b->host_off) & ~0xFFFull;
+            bool swap_failed = false;
+            if (b->host != nullptr) {
+                spinlock_interrupt_about_guard g(b->host->lock);
+                chunk* c = content_host_tree(b->host)->pages.find(off);
+                swap_failed = (c != nullptr &&
+                               c->state() == ummu::chunk_state::swapped &&
+                               !c->has_flag(ummu::chunk_flags::kOnDma));
+            }
+            if (swap_failed) {
+                panic_v2(nullptr,
+                         "ummu fault: swap-in I/O failure off=0x%llx rc=-EIO",
+                         static_cast<unsigned long long>(off));
+            }
+        }
         ummu_fault_kill_current(ctx, mk);
     }
 

@@ -1013,6 +1013,33 @@ pages.find(off):
     走）；源页换出前必须经现有 borrow 失效路径解除 alias 映射/引用，不能换出仍被 alias
     映射的源帧（alias 映射遍历/解除与 unmap-first 的配合列入实现前置研究）。
 
+**阶段 5 落地记录（2026-12-22）**
+
+- 宿主 `mem_wiring` 全链路落地（`ummu_host_mem_wiring_common` + 各宿主 ops 槽）：
+  公共 CLOCK/kAccessed 二次机会、PTE A/D 收割（`ummu_harvest_pte_ad`）、映射页
+  硬 unmap-first（零分配 `ummu_host_unmap_range_filtered` → disable + 同步 TLB
+  失效等 ACK → 复核 map_count==0）、swapout（普通页先、`borrow_count>0` 源页最后；
+  换出前 `reclaim_unborrow` 撤 alias PTE/归还 borrow，未清干净安全延迟）、
+  `writeback_drop`（clean drop / dirty sync+drop / 失败保留 kDirty 不丢帧 / 缺 sync
+  返回 `-EOPNOTSUPP`）；回收路径零堆分配，drop/swapout 成功后由 `ummu_chunk_release`
+  释放帧/记录。
+- 引擎同步桥 `swap_engine_swapout_sync` / `swap_engine_swapin_sync` 复用两阶段
+  `async/wait` + deferred commit；所有 latch 后失败路径统一 `content_page_wake_all`
+  （失败也唤醒）；swapout 提交清 `kAccessed`、swapin 提交置 `kAccessed=1`。
+- R2 被动换入/等待接通全部宿主访问路径：`ummu_host_wait_page_ready` 统一分派
+  RESIDENT/`kOnDma`/`FAULTING`/SWAPPED（policy=swapout 走引擎被动换入）/
+  BORROWED（private 语义）；`page_wait` 序数法谓词+入队同临界区、wake_all；
+  IF=0 不睡眠返回 `-EAGAIN`；`FAULTING` 占位插入仍沿用各宿主原有原子插入竞争
+  （R2.3 完整 fetcher 占位状态机留后续硬化，等待路径已按 FAULTING 处理）。
+- `private_file` 源页 SWAPPED 的只读借用按 R2.5：不建 alias，回退私有播种
+  `vfs_inode_read_kernel`（源 inode 被动换入已有逻辑页）。
+- `#PF` 侧 dev-mode panic：`vm.swap.fault_panic=1`（boot.cfg，缺省 0）时，
+  `ummu_faultin_page` 返回 `-EIO` 且故障页 chunk 仍 SWAPPED → `panic_v2` 自爆；
+  未配置则沿用原 kill 口径。
+- 回收路径零堆分配与 TLB 同步失效已由宿主 L1 fake-AS 测试与 TCG 运行期
+  `swaptest` 验证；多 AS/teardown 保活（R1 `bind_id`/`reclaim_refs`）与共享
+  tmpfs 多岛并发换入硬化留阶段 6。
+
 **实现层待办（非设计待拍板）**
 
 - `chunk.h` 已于 2026-12-21 落地 `kOnDma`、`dma_gen`、`chunk_dma_begin/end` 与

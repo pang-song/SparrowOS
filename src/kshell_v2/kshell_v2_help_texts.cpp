@@ -714,6 +714,18 @@ const kshell_v2_help_t g_help_texts[] = {
       "    再逐个 storage.lock 快照字段；不嵌套锁、不分配）。\n"
       "  · 阶段 7 再接 vm_stat 全局计数器与 meminfo VM 段。" },
 
+    // ── 0.2.3 阶段5：swaptest（src/tests/swap_runtime_test.cpp）──
+    { "swaptest",
+      "swaptest\n"
+      "  （无参数）",
+      "运行期阶段5自检（RAM gendisk 隔离夹具，不写真实磁盘）：\n"
+      "  · 单岛 pure_mem 未映射 + 映射页（真实 AS/PTE/TLB）unmap-first\n"
+      "    换出→换入校验和一致，映射页回收后 PTE 不在、重 fault 重装；\n"
+      "  · 无 active storage 时用碎片化多 interval swap 夹具（故意切碎打乱\n"
+      "    的 RAM gendisk 区间）自建 storage；有 active storage 则复用；\n"
+      "  · bdev 窗口 clean drop / dirty sync+drop，重读背衬数据一致。\n"
+      "  · 成功打印 SWAP_RUNTIME_ALL_OK；失败返回负 errno。" },
+
     // ── kshell 日志卷（rfs_log_kshell.cpp）──
     { "log",
       "log status\n"

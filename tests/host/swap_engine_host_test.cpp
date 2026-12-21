@@ -18,6 +18,7 @@
 #include "memory/main_phyaddr_access_window.h"
 #include "block_device.hpp"
 #include "swap_fake_disk.h"
+#include "swap_fragmented_fixture.h"
 
 #include <atomic>
 #include <cerrno>
@@ -981,6 +982,89 @@ void test_swapin_failure_retry_and_invalid()
     check_u64(g_host_fpa_bad_frees, 0, "sif: no bad frees");
 }
 
+/* 2026-12-22 设计方细化：碎片化多 interval swap 夹具（故意切碎/乱序大
+ * bdev 区域）覆盖多 interval 自动拆 bio、逻辑槽映射、跨段 order3 换出/换入
+ * 与槽归还。 */
+void test_fragmented_multi_interval_fixture()
+{
+    env_t e;
+    init_env(e, 2048, 512, 8192, 4096);
+    Ktemplats::list_doubly<swap_interval_t> l;
+    check(swap_frag_fixture::build_intervals(e.dev, l),
+          "frag: build scrambled intervals");
+    check(l.size() == swap_frag_fixture::kSpecCount,
+          "frag: all fixture intervals enqueued");
+    check(new_storage(e) == 0, "frag: alloc storage");
+    check(e.st->swapon(l, 32) == 0, "frag: swapon fragmented intervals");
+    check_u64(e.st->total_slots(), swap_frag_fixture::kTotalPages,
+              "frag: logical slots = fixture total pages");
+    check_u64(e.st->free_slots(), swap_frag_fixture::kTotalPages - 1,
+              "frag: slot0 header reserved");
+    check(e.disk.window_count() == swap_frag_fixture::kSpecCount,
+          "frag: one window claim per interval (not merged)");
+
+    /* order3 8 页 chunk：跨多个碎片 interval，且 max_hw=8K → 4 硬件分段。 */
+    const uint64_t bytes = 8 * kPage;
+    phyaddr_t pa = 0;
+    check(alloc_frame(bytes, page_state_t::user_anonymous, &pa),
+          "frag: alloc order3 frame");
+    for (uint64_t p = 0; p < 8; ++p)
+        fill_pattern(pa + p * kPage, kPage, static_cast<uint8_t>(0x30 + p));
+    chunk c{};
+    c.set_order(3);
+    c.set_state(ummu::chunk_state::resident);
+    c.real_address = pa;
+    swap_bio b{};
+    b.c = &c; b.host = &e.host.host; b.dir = swap_bio_dir::out;
+    b.order = 3; b.page_state = page_state_t::user_anonymous;
+    e.disk.reset_stats();
+    check(e.st->swapout_async(&b) == 0, "frag: order3 swapout_async");
+    check(b.bio_count >= 4, "frag: order3 split across intervals/max_hw");
+    check(e.st->swapout_wait(&b) == 0, "frag: order3 swapout_wait");
+    check(c.state() == ummu::chunk_state::swapped, "frag: chunk swapped");
+    const uint64_t base_slot = swap_decode_base_slot(c.real_address);
+    check((base_slot & 7ull) == 0 && base_slot >= 1,
+          "frag: order3 base slot aligned");
+    bool all_pages = true;
+    for (uint64_t p = 0; p < 8; ++p) {
+        uint64_t disk_page = 0;
+        if (!swap_frag_fixture::slot_to_disk_page(base_slot + p, &disk_page))
+            all_pages = false;
+        const uint64_t byte_off = disk_page * kPage;
+        const uint8_t* got = g_disk_backing + byte_off;
+        for (uint64_t i = 0; i < kPage; ++i) {
+            const uint8_t want = static_cast<uint8_t>(
+                (0x30 + p) ^ (i & 0xFFu) ^ static_cast<uint8_t>(i >> 8));
+            if (got[i] != want) all_pages = false;
+        }
+    }
+    check(all_pages, "frag: pages mapped to scattered disk pages");
+
+    swap_bio bi{};
+    bi.c = &c; bi.host = &e.host.host; bi.dir = swap_bio_dir::in;
+    bi.order = 3; bi.page_state = page_state_t::user_anonymous;
+    e.disk.reset_stats();
+    check(e.st->swapin_async(&bi) == 0, "frag: order3 swapin_async");
+    check(bi.bio_count == b.bio_count, "frag: swapin same bio segments");
+    check(e.st->swapin_wait(&bi) == 0, "frag: order3 swapin_wait");
+    bool data_ok = true;
+    for (uint64_t p = 0; p < 8; ++p) {
+        if (!verify_pattern(bi.paddr + p * kPage, kPage,
+                            static_cast<uint8_t>(0x30 + p))) {
+            data_ok = false;
+        }
+    }
+    check(data_ok, "frag: order3 roundtrip across fragmented intervals");
+    check(e.st->swapped_chunks() == 0, "frag: swapped_chunks restored");
+    check_u64(e.st->free_slots(), swap_frag_fixture::kTotalPages - 1,
+              "frag: 8 slots returned to fragmented allocator");
+
+    free_chunk_frame(c);
+    cleanup_env(e);
+    check(global_table_empty(), "frag: global empty");
+    check_u64(g_host_fpa_outstanding_bytes, 0, "frag: FPA balanced");
+}
+
 void test_swapoff_busy_and_area_reuse()
 {
     env_t e;
@@ -1072,6 +1156,7 @@ int main()
     test_async_submit_failure_and_multibio_success();
     test_pool_exhaustion_ebusy_vs_enomem();
     test_swapin_failure_retry_and_invalid();
+    test_fragmented_multi_interval_fixture();
     test_swapoff_busy_and_area_reuse();
 
     std::printf("##SWAP_ENGINE_HOST_RESULT## pass=%d fail=%d\n", g_pass, g_fail);

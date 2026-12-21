@@ -664,6 +664,51 @@ miss 就地生成；RavenFS inode miss 走自己的 extent + 块 I/O + 页缓存
   `budget_pages` 个 4K 页（多页按 `2^order` 折算），部分完成写入 `out`；
   `scanned_chunks` 大而 `reclaimed_pages==0` 供外部跳过并推进游标。
 
+### 9.2 阶段 5 落地（2026-12-22：宿主 mem_wiring + 换出/换入 + unmap-first）
+
+- **reclaim_policy 定值**：`pure_mem_t`（`host_alloc_raw`/`ummu_host_zero_create`）、
+  `private_file_t`、tmpfs inode 在 publish 前显式写 `swapout`；bdev shared inode
+  （以及后续 RavenFS inode）写 `writeback_drop`；`page_state` 同步定值
+  （pure/private `user_anonymous`，inode/bdev `user_file`）。
+- **公共回收 helper**：`ummu_host_mem_wiring_common(h, budget_pages, out)`（声明于
+  `ummu.h`，各宿主 `mem_wiring` 槽转调）：
+  - 公共 CLOCK：`clk_pick_next_locked` 在 `host.lock` 内按 per-tree
+    `clock_cursor_off` 取下一个条目并推进到 chunk 末尾；到尾部回绕 0 结束本批，
+    下一批从头部继续（不回头重扫同一批）；`kAccessed==1` 二次机会清位并跳过本轮；
+  - 选 victim 前对候选区间调 `ummu_harvest_pte_ad` 收割 PTE A/D（未映射页靠
+    软件摘要）；`BORROWED` 别名记录、`pin_count>0`、`kOnDma`、`FAULTING`
+    一律跳过；**不按 `map_count` 跳过**；
+  - 映射页走硬 unmap-first：`ummu_host_unmap_first` 反复零分配
+    `ummu_host_unmap_range_filtered(OWNED)`（disable → `invalidate_low_half_range`
+    同步等全部 ACK）直到该 chunk `map_count==0`；随后 swapout/engine 或 drop
+    在 `host.lock` 内复核（清除窗口内复发映射/脏位则回滚放弃）；
+  - `swapout`：普通页先扫（phase 0），budget 仍有剩余才扫 `borrow_count>0` 的源页
+    （phase 1，最后尝试）；源页换出前调 `ops->reclaim_unborrow` 关借闸 + 既有
+    `vfs_private_invalidate_borrowed_range` 撤 alias PTE/归还 borrow，复核
+    `borrow_count==0` 才继续（仍有在途 pin/map 时安全延迟，不换出仍被 alias
+    映射的源帧）；无槽/引擎失败保持 RESIDENT（PTE 已拆但下次 fault 重装）；
+  - `writeback_drop`：clean 直接摘树放帧；dirty 经现有 `ops->sync`（`chunk_dma_begin`
+    + 清 kDirty → 锁外 sync → 写回后再收割 PTE D → 仍干净才摘树放帧）；失败恢复
+    kDirty 保留帧/记录；缺 `sync` 返回 `-EOPNOTSUPP`；
+  - 全路径回收零堆分配（固定栈批次 + swap 引擎预分配池；`ummu_chunk_release` 释放）。
+- **被动换入/等待**：`ummu_host_wait_page_ready(host, off)` 按 R2 page_wait 序数法
+  统一分派：RESIDENT&&!kOnDma（置 kAccessed 后返回）/ BORROWED（返回由私有路径
+  处理）/ SWAPPED（policy=swapout 时经 `swap_engine_swapin_sync` 调引擎两阶段
+  async/wait，失败保持 SWAPPED+槽并唤醒；policy≠swapout 防御 `-EFAULT`）/
+  `FAULTING` 或 `kOnDma`（`block_if_equal` 宿 `page_wait` 后重查）；IF=0 返回
+  `-EAGAIN`。`pure_mem`、tmpfs、inode host（含 bdev）、`private_file` 的
+  load/fault/read/write/read_kernel/CoW 路径全部接入；访问/新建/换入成功置
+  `kAccessed`（R3.2 写者）。
+- **私有借用 R2.5**：源页 SWAPPED 时 `private_file_borrow_alias` 不建 alias，读取
+  回退私有播种 `vfs_inode_read_kernel`（源 `tmpfs_read_kernel` 对已有逻辑页被动
+  换入，不占新逻辑容量）；已存在 alias 的源若为坏记录仍 `-EFAULT`。
+- **阶段 5 边界（阶段 6 补齐）**：rmap/unmap-first 快照仍按「单 AS/稳定绑定」口径
+  使用固定栈 skip 游标，未加 R1 `binding.bind_id` / AS 回收引用保活
+  （`as_try_get_reclaim`/`reclaim_refs`/process teardown drain 留阶段 6）；多 AS 并发
+  munmap/truncate/punch/teardown 与共享 tmpfs 多岛并发换入（`kOnDma` latch +
+  `page_wait` 唤醒重查的竞争）仍按阶段 6 压测硬化。测试覆盖见
+  `swap_engine_test_draft.md` §阶段5。
+
 ---
 
 ## 10. 与现有模块的衔接 / 迁移

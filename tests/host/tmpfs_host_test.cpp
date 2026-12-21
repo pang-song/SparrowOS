@@ -4537,7 +4537,7 @@ static void test_h4_private_file_host()
         }
     }
 
-    /* ── E2. release 非驻留：不把槽编码当物理帧 free（TODO H-6）── */
+    /* ── E2. release 非驻留：不把槽编码当物理帧 free（阶段4/5 统一分派）── */
     {
         int k{};
         content_host_t* h = pf_create(
@@ -5051,7 +5051,7 @@ static void test_h3_lazy_and_capacity()
         vfs_view_put(view);
     }
 
-    /* ── E. 非驻留 chunk：H-6 前返回错误且回收不误当物理帧 ── */
+    /* ── E. 非驻留 chunk：无 swap storage 时被动换入失败(-EIO)，回收不误当物理帧 ── */
     {
         vfs_view_t* view = vfs_view_create();
         check(view != nullptr, "h3E: view_create");
@@ -5091,15 +5091,15 @@ static void test_h3_lazy_and_capacity()
 
             uint8_t tb[4] = {};
             check(tmpfs_pages_read(sino, 0, tb, 4) == E_IO,
-                  "h3E: read non-resident -> -EIO (TODO H-6)");
+                  "h3E: read non-resident -> -EIO (swap-in without storage)");
             check(tmpfs_read_kernel(sino, 0, tb, 4) == E_IO,
-                  "h3E: read_kernel non-resident -> -EIO");
+                  "h3E: read_kernel non-resident -> -EIO (swap-in without storage)");
             check(tmpfs_pages_write(sino, 0, "x", 1) == E_IO,
-                  "h3E: write non-resident -> -EIO");
+                  "h3E: write non-resident -> -EIO (swap-in without storage)");
             int k{};
             check(h3_load_page(sino, 0, &k) == nullptr &&
                       k != 0,
-                  "h3E: #PF non-resident -> nullptr + negative errno");
+                  "h3E: #PF non-resident -> nullptr + negative errno (no storage)");
             check_u64(info->nr_pages, 1,
                       "h3E: non-resident still occupies logical capacity");
         }

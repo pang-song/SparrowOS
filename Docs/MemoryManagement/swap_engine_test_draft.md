@@ -340,3 +340,38 @@ static_assert(offsetof(host_fixture_t, tree) == sizeof(content_host_t));
 - **每跳合入**：至少 L0 对应的新契约测试通过；涉及 `swap.cpp` 的提交至少通过 L1 冒烟+
   单操作失败注入；L2 按 `scripts/run/run-ci.sh` 回归节奏跑，不要求每次纯头文件/doc 改动都
   跑完整压力。
+
+---
+
+## 阶段 5 测试落地（2026-12-22）
+
+- 宿主 `tests/host/phase5_mem_wiring_host_test.cpp`（`run_phase5_mem_wiring_host`）：
+  - 各宿主 `mem_wiring` 槽与 policy 定值（pure/private/tmpfs=swapout，
+    bdev/合成 RavenFS INODE=writeback_drop；同 CONTENT_INODE class 策略隔离）；
+  - 碎片化多 interval swap 夹具 `tests/host/swap_fragmented_fixture.h`（12 个乱序
+    大小不一区间、总 50 槽；同时用于 `run_swap_engine_host` 新增用例）：
+    逻辑槽→盘页映射、order3 跨 interval + max_hw 4 段拆 bio 换出/换入、槽归还；
+  - pure_mem 未映射 1 页与映射页（fake AS/rmap binding）unmap-first：
+    CLOCK A 收割二次机会、disable + TLB invalidate 同步、map_count 归零、PTE
+    清除、重 fault 换入数据一致、回收路径零堆分配；
+  - tmpfs / private owned swapout→swapin 数据一致、槽/帧对账；
+  - bdev clean drop（含映射页 unmap-first）、dirty sync+drop、sync 失败保留
+    kDirty/帧、重试成功、背衬重读一致；
+  - R2 等待/唤醒：FAULTING、RESIDENT+kOnDma、SWAPPED+kOnDma（等待后重查真换入）；
+    swapin I/O 失败返回 -EIO、保持 SWAPPED/槽/帧、失败也唤醒 page_wait、重试成功；
+  - BORROWED alias 跳过 + 被借用源页最后尝试（普通页先进 budget）+
+    `reclaim_unborrow` 撤 alias PTE/TLB/删记录/borrow_count 归零后换出；
+    private 读源 SWAPPED 回退私有播种（R2.5）数据一致。
+- 运行期 `src/tests/swap_runtime_test.cpp` 注册 kshell `swaptest`：
+  - 无 active storage 时用 RAM gendisk 上故意切碎打乱的 8 个 interval 自建
+    碎片化 storage；有 swapon active storage 则复用；
+  - pure_mem 3 页未映射 + 2 页真实 AddressSpace/PTE/rmap/TLB 映射页
+    swapout→swapin 校验和一致；映射页换出后 `vaddr_to_paddr` 不再命中，重 fault
+    重装并换入；TLB 同步失效走真实 v4 shootdown 路径；
+  - RAM gendisk bdev 窗口 clean drop / dirty sync+drop，重读背衬一致；
+  - 成功打印 `SWAP_RUNTIME_ALL_OK`（串口 `SWAPTEST_*` 标记）。
+  - TCG 验收：`scripts/run/run-ci.sh --accel tcg --cmd swaptest --cmd 'swapon /dev/nvme0n1p3' --cmd swapstat --cmd swaptest`。
+- 既有断言更新：`tmpfs_host_test` h3E/h4E2 标签/注释改为「无 storage 被动换入
+  -EIO / 阶段4统一分派」保留防御断言；`swap_meta_host_test` load helper 清
+  `kAccessed` 避免阶段5访问置位基线噪声。
+

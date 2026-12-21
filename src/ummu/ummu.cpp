@@ -41,6 +41,15 @@
 
 #include "Scheduler/process.h"   /* ummu_ensure_page：process / vm / as */
 #include "Scheduler/bq_system.h" /* bq_pop_all / bq_flush_pending（page_wait 唤醒） */
+#include "Scheduler/kthread_abi.h" /* block_if_equal（page_wait 序数法） */
+
+/* swap.cpp 定义的强符号；宿主单测可不链接 swap.cpp，弱声明解析为 nullptr。 */
+extern "C" int swap_engine_swapin_sync(chunk* c, content_host_t* h,
+                                       page_state_t ps)
+    __attribute__((weak));
+extern "C" int swap_engine_swapout_sync(chunk* c, content_host_t* h,
+                                        page_state_t ps)
+    __attribute__((weak));
 
 #include "user/user_obs.h"   /* anon 页观测账本（每进程 mem_obs） */
 
@@ -443,110 +452,137 @@ int pure_mem_chunk_load_or_found(content_host_t* h, uint64_t off,
     /* host 是 pure_mem_t 的首成员（偏移 0）：直接回投，不再有 proxy 反指。 */
     pure_mem_t* p = host_as_pure_mem(h);
 
-    chunk* hit_chunk = nullptr;
-    bool saw_nonresident = false;
-    {
-        spinlock_interrupt_about_guard g(p->host.lock);
-        chunk* hit = p->tree.pages.find(off);
-        if (hit != nullptr) {
-            if (hit->state() == ummu::chunk_state::resident && hit->real_address != 0) {
-                ++hit->pin_count;       /* 交出引用：调用方负责 put */
-                hit_chunk = hit;
-            } else {
-                /* FAULTING / SWAPPED：等待者阻塞与换入均未落地（H-6）。 */
-                saw_nonresident = true;
-            }
-        }
-    }
-    if (hit_chunk != nullptr) {
-        *out = hit_chunk;
-        return 0;
-    }
-    if (saw_nonresident) return -EFAULT;
-
-    /* 慢路径：order 从大到小试探（默认 3 = 32 KiB）。
-     * 降级条件（任一不满足就降一档）：
-     *   · 窗口右界：base + 2^(12+order) 越出 host 窗口（尾部余量不足）；
-     *   · 邻块：页索引里 [base, base+bytes) 已有 chunk —— 相邻 chunk
-     *     禁止交集，XArray 的多 index entry 也不接受重叠；
-     *   · 物理：FPA exact 拿不到 2^order 连续页（碎片）。
-     * base 取 off 按 bytes 对齐下取整，所以 chunk 一定覆盖 off；一次
-     * #PF 把整块映射进去，块内后续页不再缺页。 */
-    const uint8_t max_order = g_anon_max_order;
-    /* 窗口上界按页取整：binding.bytes 可能是页内尾巴（小 BSS / PT_LOAD 末段），
-     * 不能因此拒绝整页映射。 */
-    const uint64_t win_pages_end =
-        (h->window_size + 0xFFFull) & ~0xFFFull;
-    for (int o = static_cast<int>(max_order); o >= 0; --o) {
-        const uint64_t bytes = 4096ull << o;
-        const uint64_t base  = off & ~(bytes - 1);
-        if (base >= win_pages_end || bytes > win_pages_end - base) {
-            continue;   /* 尾部余量不足 */
-        }
-        {
-            spinlock_interrupt_about_guard g(p->host.lock);
-            if (p->tree.pages.has_conflict(base, static_cast<unsigned>(o))) {
-                continue;   /* 邻块已占 */
-            }
-        }
-
-        phyaddr_t page = 0;
-        int alloc_rc = FreePagesAllocator::alloc(
-            bytes, BUDDY_ALLOC_EXACT, page_state_t::user_anonymous, &page);
-        if (alloc_rc < 0 || page == 0) {
-            continue;   /* 物理不连续 / 碎片：降一档 */
-        }
-        /* 原始页区 = 字节区，允许 __builtin_memset（§3.4.1 条件 2）。 */
-        __builtin_memset(reinterpret_cast<void*>(PHYACC_VA(page)), 0, bytes);
-
-        /* 回锁复检：可能已有并发 fault 把 off 覆盖了。 */
-        bool inserted = false;
-        bool race_nonresident = false;
-        chunk* winner = nullptr;
+    for (;;) {
+        chunk* hit_chunk = nullptr;
+        bool saw_busy_or_nonresident = false;
         {
             spinlock_interrupt_about_guard g(p->host.lock);
             chunk* hit = p->tree.pages.find(off);
             if (hit != nullptr) {
                 if (hit->state() == ummu::chunk_state::resident &&
-                    hit->real_address != 0) {
-                    ++hit->pin_count;
-                    winner = hit;
+                    hit->real_address != 0 &&
+                    !hit->has_flag(ummu::chunk_flags::kOnDma)) {
+                    ++hit->pin_count;       /* 交出引用：调用方负责 put */
+                    chunk_mark_accessed(hit);
+                    hit_chunk = hit;
+                } else if (hit->state() == ummu::chunk_state::borrowed) {
+                    return -EFAULT;         /* 匿名树不应出现 BORROWED alias */
                 } else {
-                    race_nonresident = true;
-                }
-            } else {
-                /* chunk 记录独立分配；POD 值初始化即真构造。 */
-                chunk* c = new chunk{};
-                c->real_address  = page;
-                c->set_order(static_cast<uint8_t>(o));
-                c->set_state(ummu::chunk_state::resident);
-                inserted = p->tree.pages.insert(base, c);
-                if (inserted) {
-                    c->pin_count = 1;   /* 交出引用：调用方负责 put */
-                    winner = c;
-                } else {
-                    /* 竞争窗口里冒出相交邻块：记录删掉，物理页由下面还。 */
-                    delete c;
+                    saw_busy_or_nonresident = true;
                 }
             }
         }
+        if (hit_chunk != nullptr) {
+            *out = hit_chunk;
+            return 0;
+        }
+        if (saw_busy_or_nonresident) {
+            const int wr = ummu_host_wait_page_ready(&p->host, off);
+            if (wr < 0) return wr;
+            continue;   /* 换入/等待完成后重查快路径（pin） */
+        }
 
-        if (winner == nullptr) {
-            (void)FreePagesAllocator::free(page, bytes, /*exact=*/true);
-            if (race_nonresident) return -EFAULT;
-            continue;   /* 出现相交邻块 → 降一档重试 */
+        /* 慢路径：order 从大到小试探（默认 3 = 32 KiB）。
+         * 降级条件（任一不满足就降一档）：
+         *   · 窗口右界：base + 2^(12+order) 越出 host 窗口（尾部余量不足）；
+         *   · 邻块：页索引里 [base, base+bytes) 已有 chunk —— 相邻 chunk
+         *     禁止交集，XArray 的多 index entry 也不接受重叠；
+         *   · 物理：FPA exact 拿不到 2^order 连续页（碎片）。
+         * base 取 off 按 bytes 对齐下取整，所以 chunk 一定覆盖 off；一次
+         * #PF 把整块映射进去，块内后续页不再缺页。 */
+        const uint8_t max_order = g_anon_max_order;
+        /* 窗口上界按页取整：binding.bytes 可能是页内尾巴（小 BSS / PT_LOAD 末段），
+         * 不能因此拒绝整页映射。 */
+        const uint64_t win_pages_end =
+            (h->window_size + 0xFFFull) & ~0xFFFull;
+        bool retry_resolve = false;
+        for (int o = static_cast<int>(max_order); o >= 0; --o) {
+            const uint64_t bytes = 4096ull << o;
+            const uint64_t base  = off & ~(bytes - 1);
+            if (base >= win_pages_end || bytes > win_pages_end - base) {
+                continue;   /* 尾部余量不足 */
+            }
+            {
+                spinlock_interrupt_about_guard g(p->host.lock);
+                if (p->tree.pages.has_conflict(base, static_cast<unsigned>(o))) {
+                    continue;   /* 邻块已占 */
+                }
+            }
+
+            phyaddr_t page = 0;
+            int alloc_rc = FreePagesAllocator::alloc(
+                bytes, BUDDY_ALLOC_EXACT, page_state_t::user_anonymous, &page);
+            if (alloc_rc < 0 || page == 0) {
+                continue;   /* 物理不连续 / 碎片：降一档 */
+            }
+            /* 原始页区 = 字节区，允许 __builtin_memset（§3.4.1 条件 2）。 */
+            __builtin_memset(reinterpret_cast<void*>(PHYACC_VA(page)), 0, bytes);
+
+            /* 回锁复检：可能已有并发 fault 把 off 覆盖了。 */
+            bool inserted = false;
+            bool race_nonresident = false;
+            chunk* winner = nullptr;
+            {
+                spinlock_interrupt_about_guard g(p->host.lock);
+                chunk* hit = p->tree.pages.find(off);
+                if (hit != nullptr) {
+                    if (hit->state() == ummu::chunk_state::resident &&
+                        hit->real_address != 0 &&
+                        !hit->has_flag(ummu::chunk_flags::kOnDma)) {
+                        ++hit->pin_count;
+                        chunk_mark_accessed(hit);
+                        winner = hit;
+                    } else {
+                        race_nonresident = true;
+                    }
+                } else {
+                    /* chunk 记录独立分配；POD 值初始化即真构造。 */
+                    chunk* c = new chunk{};
+                    c->real_address  = page;
+                    c->set_order(static_cast<uint8_t>(o));
+                    c->set_state(ummu::chunk_state::resident);
+                    c->add_flag(ummu::chunk_flags::kAccessed);
+                    inserted = p->tree.pages.insert(base, c);
+                    if (inserted) {
+                        c->pin_count = 1;   /* 交出引用：调用方负责 put */
+                        winner = c;
+                    } else {
+                        /* 竞争窗口里冒出相交邻块：记录删掉，物理页由下面还。 */
+                        delete c;
+                    }
+                }
+            }
+
+            if (winner == nullptr) {
+                (void)FreePagesAllocator::free(page, bytes, /*exact=*/true);
+                if (race_nonresident) {
+                    retry_resolve = true;
+                    break;
+                }
+                continue;   /* 出现相交邻块 → 降一档重试 */
+            }
+            if (!inserted) {
+                /* 输掉竞争：归还自己这块，返回别人已覆盖 off 的 chunk（已 pin）。 */
+                (void)FreePagesAllocator::free(page, bytes, /*exact=*/true);
+            } else {
+                obs_anon_alloc(obs_current_process(), 1ull << o);
+            }
+            *out = winner;
+            return 0;
         }
-        if (!inserted) {
-            /* 输掉竞争：归还自己这块，返回别人已覆盖 off 的 chunk（已 pin）。 */
-            (void)FreePagesAllocator::free(page, bytes, /*exact=*/true);
-        } else {
-            obs_anon_alloc(obs_current_process(), 1ull << o);
+        if (retry_resolve) {
+            const int wr = ummu_host_wait_page_ready(&p->host, off);
+            if (wr < 0) return wr;
+            continue;
         }
-        *out = winner;
-        return 0;
+        return -ENOMEM;
     }
+}
 
-    return -ENOMEM;
+int pure_mem_mem_wiring(content_host_t* h, uint32_t budget_pages,
+                        content_mem_wiring_result* out)
+{
+    return ummu_host_mem_wiring_common(h, budget_pages, out);
 }
 
 /* pure_mem_t 的 ops：get-or-fill + pin / 归零释放 / 窗口范围校验
@@ -556,6 +592,7 @@ const content_host_ops g_pure_mem_ops = {
     .release             = pure_mem_release,
     .range_ok            = pure_mem_range_ok,
     .range_page_ok       = nullptr,   /* D1/R-01：匿名宿主只按 window_size */
+    .mem_wiring          = pure_mem_mem_wiring,
 };
 
 } // namespace
@@ -1158,6 +1195,500 @@ int ummu_harvest_pte_ad(content_host_t* host, uint64_t off_lo, uint64_t off_hi,
     }
 
     return failed ? -EIO : 0;
+}
+
+/* ════════════════════════════════════════════════════════════════════════
+ * 0.2.3 阶段5：page_wait 被动换入 helper + 公共 CLOCK / mem_wiring
+ * ════════════════════════════════════════════════════════════════════════ */
+
+int ummu_host_wait_page_ready(content_host_t* host, uint64_t off)
+{
+    if (host == nullptr) return -EINVAL;
+    content_tree* tree = content_host_tree(host);
+
+    for (;;) {
+        /* 先取 page_seq 快照（page_wait.lock），再查 chunk 状态；状态变化方
+         * 在 page_wait.lock 内 bump seq + pop，保证判谓词+入队不丢唤醒。 */
+        uint64_t snap = 0;
+        {
+            spinlock_interrupt_about_guard g(tree->page_wait.lock);
+            snap = tree->page_seq;
+        }
+
+        chunk* swapin_c = nullptr;
+        bool need_wait = false;
+        {
+            spinlock_interrupt_about_guard g(host->lock);
+            chunk* cur = tree->pages.find(off);
+            if (cur == nullptr) return 0;
+            if (cur->state() == ummu::chunk_state::borrowed) {
+                /* 私有 alias：由 private_file 访问路径自行处理源状态/CoW。 */
+                return 0;
+            }
+            if (cur->state() == ummu::chunk_state::resident) {
+                if (!cur->has_flag(ummu::chunk_flags::kOnDma)) {
+                    chunk_mark_accessed(cur);
+                    return 0;
+                }
+                need_wait = true;   /* 换出/写回在途：等落地后重查 */
+            } else if (cur->state() == ummu::chunk_state::faulting) {
+                need_wait = true;
+            } else if (cur->state() == ummu::chunk_state::swapped) {
+                if (tree->reclaim_policy != CONTENT_RECLAIM_SWAPOUT) {
+                    return -EFAULT;   /* writeback_drop 树不应出现 SWAPPED */
+                }
+                if (cur->has_flag(ummu::chunk_flags::kOnDma)) {
+                    need_wait = true; /* 已有换入在途，等赢家完成/失败唤醒 */
+                } else if (cur->real_address == 0) {
+                    return -EFAULT;
+                } else {
+                    swapin_c = cur;
+                }
+            } else {
+                return -EFAULT;
+            }
+        }
+
+        if (swapin_c != nullptr) {
+            if (!local_irq_enabled()) return -EAGAIN;
+            int rc = -EIO;
+            if (swap_engine_swapin_sync != nullptr) {
+                rc = swap_engine_swapin_sync(swapin_c, host, host->page_state);
+            }
+            if (rc == 0) {
+                /* 状态已持久化（引擎 deferred commit + wake）；重查拿 pin。 */
+                continue;
+            }
+            if (rc == -EBUSY) {
+                /* 区分「并发换入已 latch」与「瞬时资源 busy」：仅前者等唤醒，
+                 * 后者直接返回 -EBUSY 给调用方，绝不在无变化谓词上睡死。 */
+                bool latched = false;
+                {
+                    spinlock_interrupt_about_guard g(host->lock);
+                    chunk* cur = tree->pages.find(off);
+                    if (cur == nullptr) return 0;
+                    latched = (cur == swapin_c &&
+                               cur->state() == ummu::chunk_state::swapped &&
+                               cur->has_flag(ummu::chunk_flags::kOnDma));
+                }
+                if (!latched) return -EBUSY;
+                if (!local_irq_enabled()) return -EAGAIN;
+                (void)block_if_equal(&tree->page_wait, &tree->page_seq, snap,
+                                     task::event_type_t::wait_other);
+                continue;
+            }
+            /* 失败路径：引擎已回滚（保持 SWAPPED/槽/帧）并 wake_all；
+             * 调用方（#PF/读写）拿到负 errno（如 -EIO/-ENOMEM/-EBUSY）。 */
+            return rc;
+        }
+
+        if (need_wait) {
+            if (!local_irq_enabled()) return -EAGAIN;
+            (void)block_if_equal(&tree->page_wait, &tree->page_seq, snap,
+                                 task::event_type_t::wait_other);
+            continue;
+        }
+    }
+}
+
+int ummu_host_unmap_first(content_host_t* host, uint64_t off_lo,
+                          uint64_t off_hi, ummu_unmap_chunk_filter_t filter)
+{
+    if (host == nullptr || off_lo >= off_hi) return -EINVAL;
+    content_tree* tree = content_host_tree(host);
+
+    int stagnant = 0;
+    for (uint32_t round = 0; round < 32; ++round) {
+        chunk* c = nullptr;
+        uint32_t mapc = 0;
+        {
+            spinlock_interrupt_about_guard g(host->lock);
+            uint64_t found_off = 0;
+            c = tree->pages.find_with_key(off_lo, &found_off);
+            if (c == nullptr || found_off != off_lo) return 0; /* 已摘除/替换 */
+            mapc = c->map_count;
+        }
+        if (mapc == 0) return 0;
+
+        ummu_unmap_result ur{};
+        const int rc = ummu_host_unmap_range_filtered(host, off_lo, off_hi,
+                                                      filter, &ur);
+        if (rc < 0) return rc;
+
+        bool cleared_all = false;
+        {
+            spinlock_interrupt_about_guard g(host->lock);
+            uint64_t found_off = 0;
+            chunk* cur = tree->pages.find_with_key(off_lo, &found_off);
+            if (cur == nullptr || found_off != off_lo) return 0;
+            cleared_all = (cur == c && cur->map_count == 0);
+        }
+        if (cleared_all) return 0;
+
+        /* 无进展（映射有并发重装或快照批次漏项）两轮即按 busy 返回；
+         * 并发重装由 fault 侧 kOnDma latch 在后续 swapout_async 内拒绝。 */
+        if (ur.pte_cleared == 0) {
+            if (++stagnant >= 2) return -EBUSY;
+        } else {
+            stagnant = 0;
+        }
+    }
+    return -EBUSY;
+}
+
+namespace {
+
+struct clk_cand {
+    bool found = false;
+    uint64_t off = 0;
+    uint64_t bytes = 0;
+    uint8_t order = 0;
+    bool accessed = false;
+    bool busy = false;
+    bool borrowed = false;
+    bool resident_valid = false;
+    uint32_t pin = 0;
+    uint32_t borrow = 0;
+    uint32_t map_count = 0;
+};
+
+/* 调用方持 host.lock：按 tree->clock_cursor_off 取下一个条目并推进游标
+ * （游标为 4K 对齐 chunk 末尾；到尾部回绕 0）；不回头重扫、不分配。
+ * 返回 false 表示树空；回绕在 *wrapped 标记（调用方据此判断空转圈）。 */
+bool clk_pick_next_locked(content_host_t* h, clk_cand* out, bool* wrapped)
+{
+    content_tree* tree = content_host_tree(h);
+    const uint64_t cursor = tree->clock_cursor_off & ~0xFFFull;
+
+    bool found = false;
+    uint64_t foff = 0;
+    chunk* fc = nullptr;
+    tree->pages.for_each([&](uint64_t off, chunk& c) {
+        if (off < cursor) return true;
+        foff = off;
+        fc = &c;
+        found = true;
+        return false;
+    });
+    if (!found) {
+        if (cursor != 0) {
+            /* 游标到尾部：回绕 0，结束本批；下一批再从头部开始（R3.1）。 */
+            tree->clock_cursor_off = 0;
+            *wrapped = true;
+        }
+        return false;
+    }
+
+    const uint8_t order = fc->order();
+    const uint64_t bytes =
+        (order > 18) ? kDirtyScanPageSize : (kDirtyScanPageSize << order);
+    uint64_t next = 0;
+    if (foff <= UINT64_MAX - bytes) next = foff + bytes;
+    tree->clock_cursor_off = next;
+
+    *out = clk_cand{};
+    out->found = true;
+    out->off = foff;
+    out->bytes = bytes;
+    out->order = order;
+    out->accessed = fc->has_flag(ummu::chunk_flags::kAccessed);
+    out->busy = chunk_is_busy(*fc);
+    out->borrowed = (fc->state() == ummu::chunk_state::borrowed);
+    out->resident_valid =
+        (fc->state() == ummu::chunk_state::resident &&
+         fc->real_address != 0 && order <= 18);
+    out->pin = fc->pin_count;
+    out->borrow = fc->borrow_count;
+    out->map_count = fc->map_count;
+    return true;
+}
+
+} // namespace
+
+int ummu_host_mem_wiring_common(content_host_t* h, uint32_t budget_pages,
+                                content_mem_wiring_result* out)
+{
+    if (out == nullptr) return -EINVAL;
+    *out = content_mem_wiring_result{};
+    if (h == nullptr) return -EINVAL;
+
+    content_tree* tree = content_host_tree(h);
+    const uint8_t policy = tree->reclaim_policy;
+    if (policy != CONTENT_RECLAIM_SWAPOUT &&
+        policy != CONTENT_RECLAIM_WRITEBACK_DROP) {
+        return -EINVAL;
+    }
+    if (policy == CONTENT_RECLAIM_WRITEBACK_DROP &&
+        (h->ops == nullptr || h->ops->sync == nullptr)) {
+        return -EOPNOTSUPP;
+    }
+    if (budget_pages == 0) return 0;
+
+    int first_err = 0;
+
+    /* swapout 两阶段：先普通页，budget 仍有剩余才允许回收 borrow_count>0 的
+     * 被借用源页（"最后尝试"）；writeback_drop 只有一阶段。 */
+    for (int phase = 0; phase < 2; ++phase) {
+        const bool allow_borrowed = (policy == CONTENT_RECLAIM_SWAPOUT &&
+                                     phase == 1);
+        if (policy != CONTENT_RECLAIM_SWAPOUT && phase == 1) break;
+        if (out->reclaimed_pages >= budget_pages) break;
+        if (first_err == -ENOMEM || first_err == -EOPNOTSUPP) break;
+
+        bool seen_any = false;
+        for (;;) {
+            if (out->reclaimed_pages >= budget_pages) break;
+
+            clk_cand cand{};
+            bool wrapped = false;
+            bool got = false;
+            {
+                spinlock_interrupt_about_guard g(h->lock);
+                got = clk_pick_next_locked(h, &cand, &wrapped);
+            }
+            if (!got) {
+                /* 游标已在尾部：回绕 0 并允许本次从头扫一遍（跨调用轮转）；
+                 * 本轮已扫过条目后的下一次回绕就结束本批（R3.1）。 */
+                if (wrapped && !seen_any) continue;
+                break;
+            }
+            if (wrapped || !cand.found) break;
+            seen_any = true;
+            ++out->scanned_chunks;
+
+            if (cand.borrowed || !cand.resident_valid || cand.busy ||
+                cand.pin != 0) {
+                continue;
+            }
+            if (policy == CONTENT_RECLAIM_SWAPOUT && phase == 0 &&
+                cand.borrow > 0) {
+                continue;   /* 被借用源页最后尝试：不收割 A、不占二次机会 */
+            }
+            if (policy == CONTENT_RECLAIM_SWAPOUT && phase == 1 &&
+                cand.borrow == 0) {
+                continue;   /* 第二阶段只处理被借用源页 */
+            }
+
+            /* CLOCK 选 victim 前收割 PTE A/D（未映射页靠软件摘要）。 */
+            ummu_pte_ad_stat ad{};
+            const int hrc =
+                ummu_harvest_pte_ad(h, cand.off, cand.off + cand.bytes, &ad);
+            if (hrc < 0) {
+                if (first_err == 0) first_err = -EIO;
+                continue;
+            }
+
+            bool accessed = false;
+            bool ready = false;
+            bool has_borrow = false;
+            uint32_t mapc = 0;
+            chunk* victim = nullptr;
+            {
+                spinlock_interrupt_about_guard g(h->lock);
+                uint64_t found_off = 0;
+                chunk* c = tree->pages.find_with_key(cand.off, &found_off);
+                if (c == nullptr || found_off != cand.off) continue;
+                if (c->state() != ummu::chunk_state::resident ||
+                    c->real_address == 0 || chunk_is_busy(*c) ||
+                    c->pin_count != 0 || c->order() > 18) {
+                    continue;
+                }
+                if (policy == CONTENT_RECLAIM_SWAPOUT &&
+                    !allow_borrowed && c->borrow_count > 0) {
+                    continue;
+                }
+                if (c->has_flag(ummu::chunk_flags::kAccessed)) {
+                    chunk_clear_accessed(c);
+                    accessed = true;
+                } else {
+                    ready = true;
+                    has_borrow = (c->borrow_count > 0);
+                    mapc = c->map_count;
+                    victim = c;
+                }
+            }
+            if (accessed) {
+                continue;   /* 二次机会：清 kAccessed 并跳过本轮回收 */
+            }
+            if (!ready) continue;
+
+            const uint64_t pages = 1ull << cand.order;
+            if (pages > budget_pages - out->reclaimed_pages) {
+                continue;   /* 整块回收需 <= 剩余预算 */
+            }
+
+            /* 被借用源页：换出前必须走 borrow 失效/退休路径，撤掉全部 alias
+             * PTE/TLB 并归还 borrow_count；仍有在途 alias 时保守跳过（源保持
+             * RESIDENT，不破坏 alias、绝不换出仍被 alias 映射的源帧）。 */
+            if (policy == CONTENT_RECLAIM_SWAPOUT && has_borrow) {
+                if (h->ops == nullptr ||
+                    h->ops->reclaim_unborrow == nullptr) {
+                    continue;
+                }
+                const int urc = h->ops->reclaim_unborrow(
+                    h, cand.off, cand.off + cand.bytes);
+                if (urc < 0) {
+                    if (first_err == 0) first_err = urc;
+                    continue;
+                }
+                bool unborrowed = false;
+                {
+                    spinlock_interrupt_about_guard g(h->lock);
+                    uint64_t found_off = 0;
+                    chunk* c = tree->pages.find_with_key(cand.off, &found_off);
+                    if (c == victim && found_off == cand.off &&
+                        c->state() == ummu::chunk_state::resident &&
+                        !chunk_is_busy(*c) && c->pin_count == 0 &&
+                        c->borrow_count == 0) {
+                        unborrowed = true;
+                    }
+                }
+                if (!unborrowed) continue;   /* alias 在途：安全延迟 */
+            }
+
+            /* unmap-first 硬流程（map_count>0 不跳过）：清 present PTE +
+             * 同步 TLB shootdown 等全部 ACK，再复核 map_count==0。 */
+            if (mapc > 0) {
+                const int uk = ummu_host_unmap_first(
+                    h, cand.off, cand.off + cand.bytes, UMMU_UNMAP_OWNED);
+                if (uk < 0) {
+                    if (first_err == 0) first_err = uk;
+                    continue;
+                }
+            }
+
+            bool post_ok = false;
+            bool dirty = false;
+            {
+                spinlock_interrupt_about_guard g(h->lock);
+                uint64_t found_off = 0;
+                chunk* c = tree->pages.find_with_key(cand.off, &found_off);
+                if (c != nullptr && c == victim && found_off == cand.off &&
+                    c->state() == ummu::chunk_state::resident &&
+                    c->real_address != 0 && !chunk_is_busy(*c) &&
+                    c->pin_count == 0 && c->map_count == 0) {
+                    if (policy == CONTENT_RECLAIM_SWAPOUT &&
+                        c->borrow_count != 0) {
+                        post_ok = false;
+                    } else {
+                        post_ok = true;
+                        dirty = c->has_flag(ummu::chunk_flags::kDirty);
+                    }
+                }
+            }
+            if (!post_ok) continue;
+
+            if (policy == CONTENT_RECLAIM_SWAPOUT) {
+                if (swap_engine_swapout_sync == nullptr) {
+                    if (first_err == 0) first_err = -EOPNOTSUPP;
+                    continue;
+                }
+                int src = swap_engine_swapout_sync(victim, h, h->page_state);
+                if (src == -ENODEV) src = -ENOMEM;   /* 无 active swap area */
+                if (src == 0) {
+                    out->reclaimed_pages += static_cast<uint32_t>(pages);
+                } else {
+                    if (first_err == 0) first_err = src;
+                    if (src == -ENOMEM || src == -EBUSY) break;
+                }
+                continue;
+            }
+
+            /* writeback_drop：clean 直接 drop；dirty 先 sync 成功后 drop；
+             * 失败保留 kDirty 不丢帧；映射页同样已 unmap-first。 */
+            if (!dirty) {
+                chunk* removed = nullptr;
+                {
+                    spinlock_interrupt_about_guard g(h->lock);
+                    uint64_t found_off = 0;
+                    chunk* c = tree->pages.find_with_key(cand.off, &found_off);
+                    if (c != nullptr && c == victim && found_off == cand.off &&
+                        c->state() == ummu::chunk_state::resident &&
+                        c->real_address != 0 && !chunk_is_busy(*c) &&
+                        c->pin_count == 0 && c->map_count == 0 &&
+                        !c->has_flag(ummu::chunk_flags::kDirty)) {
+                        removed = tree->pages.erase(cand.off);
+                    }
+                }
+                if (removed != nullptr) {
+                    ummu_chunk_release_info info{};
+                    (void)ummu_chunk_release(h, removed, nullptr, &info);
+                    out->reclaimed_pages += static_cast<uint32_t>(pages);
+                }
+                continue;
+            }
+
+            /* 脏文件页：chunk_dma_begin 置 kOnDma(+pin) 并清 kDirty → 锁外
+             * ops->sync → 写回后再收割 D → 无新脏才允许 drop。 */
+            uint32_t gen = 0;
+            chunk* sc = nullptr;
+            {
+                spinlock_interrupt_about_guard g(h->lock);
+                uint64_t found_off = 0;
+                chunk* c = tree->pages.find_with_key(cand.off, &found_off);
+                if (c == victim && found_off == cand.off &&
+                    c->state() == ummu::chunk_state::resident &&
+                    c->real_address != 0 && !chunk_is_busy(*c) &&
+                    c->pin_count == 0 && c->map_count == 0 &&
+                    c->has_flag(ummu::chunk_flags::kDirty)) {
+                    if (chunk_dma_begin(c, ummu::chunk_state::resident, &gen)) {
+                        c->clear_flag(ummu::chunk_flags::kDirty);
+                        sc = c;
+                    }
+                }
+            }
+            if (sc == nullptr) continue;
+
+            const int sk = h->ops->sync(h, cand.off, sc);
+            bool sync_ok = (sk >= 0);
+            ummu_pte_ad_stat ad2{};
+            const int hr2 =
+                ummu_harvest_pte_ad(h, cand.off, cand.off + cand.bytes, &ad2);
+            if (hr2 < 0) sync_ok = false;
+
+            chunk* removed = nullptr;
+            bool still_dirty = false;
+            {
+                spinlock_interrupt_about_guard g(h->lock);
+                uint64_t found_off = 0;
+                chunk* cur = tree->pages.find_with_key(cand.off, &found_off);
+                if (cur != sc || found_off != cand.off) {
+                    /* 期间被摘除/替换（异常）：只清自己 latch（若仍匹配）。 */
+                    if (sc != nullptr) (void)chunk_dma_end(sc, gen);
+                } else if (!sync_ok) {
+                    cur->add_flag(ummu::chunk_flags::kDirty);
+                    (void)chunk_dma_end(cur, gen);
+                } else if (cur->has_flag(ummu::chunk_flags::kDirty) ||
+                           cur->map_count != 0) {
+                    still_dirty = cur->has_flag(ummu::chunk_flags::kDirty);
+                    (void)chunk_dma_end(cur, gen);
+                } else {
+                    (void)chunk_dma_end(cur, gen);
+                    if (!chunk_is_busy(*cur) && cur->map_count == 0 &&
+                        !cur->has_flag(ummu::chunk_flags::kDirty)) {
+                        removed = tree->pages.erase(cand.off);
+                    }
+                }
+            }
+            if (!sync_ok) {
+                if (first_err == 0) {
+                    first_err = (sk < 0) ? sk : -EIO;
+                }
+            } else if (hr2 < 0) {
+                if (first_err == 0) first_err = -EIO;
+            } else if (still_dirty) {
+                /* 回写期间新写置脏：保留页，下一轮重试。 */
+            }
+            if (removed != nullptr) {
+                ummu_chunk_release_info info{};
+                (void)ummu_chunk_release(h, removed, nullptr, &info);
+                out->reclaimed_pages += static_cast<uint32_t>(pages);
+            }
+            content_page_wake_all(tree);
+        }
+    }
+
+    return first_err;
 }
 
 /* ════════════════════════════════════════════════════════════════════════

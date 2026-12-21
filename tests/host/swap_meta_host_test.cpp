@@ -133,6 +133,13 @@ chunk* load_zero_chunk(content_host_t* h, uint64_t off)
     const int rc = h->ops->chunk_load_or_found(h, off, &c);
     if (rc != 0 || c == nullptr) return nullptr;
     ummu_chunk_put(h, c, 0);
+    /* 阶段5 起首次访问路径置 kAccessed（R3.2）；本用例只验 harvest 的
+     * A/D 增量，先清软件摘要避免基线噪声。 */
+    {
+        spinlock_interrupt_about_guard g(h->lock);
+        chunk* live = content_host_tree(h)->pages.find(off);
+        if (live != nullptr) chunk_clear_accessed(live);
+    }
     return c;
 }
 
