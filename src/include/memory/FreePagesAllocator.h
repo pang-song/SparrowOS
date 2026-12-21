@@ -273,8 +273,12 @@ public:
     // 总 FPA 预算：Init 时累计的全部可用内存字节数（g_all_avaliable_mem_accumulate）。
     // 供测试水位线（如 MMU 压测取 75%）使用；必须在 Init 完成后调用。
     static uint64_t get_total_budget_bytes();
-    // 当前空闲字节数（所有 BCB 各阶 free_count 求和）。只读、无锁——只在
-    // 启动期单核调用；跑起来之后多核并发下的瞬时值没有意义。
+    // 总可用物理页数（4K 页；= get_total_budget_bytes() >> 12）。启动 Init 后有效。
+    static uint64_t get_total_pages();
+    // 当前空闲物理页数（4K 页；原子计数，alloc/free/free_range 成功路径同步维护）。
+    // 水位判定 / meminfo / vm_stat 的唯一 free 真值；Init 完成前返回 0。
+    static uint64_t get_free_pages();
+    // 当前空闲字节数（= get_free_pages() << 12；与水位同源的原子快照）。
     static uint64_t get_free_bytes();
     // 打印所有 BCB 的完整统计信息
     static void print_all_bcb_statistics();

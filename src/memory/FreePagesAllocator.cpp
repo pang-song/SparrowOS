@@ -11,6 +11,7 @@
 #ifdef KERNEL_MODE
 #include "memory/kpoolmemmgr.h"
 #endif
+#include "memory/vm_pressure.h"
 #ifdef USER_MODE
 #include "new"
 #include <unistd.h>
@@ -20,6 +21,17 @@ namespace {
 static uint64_t fpa_get_cpu_count()
 {
 return logical_processor_count;
+}
+/* 原子空闲页计数（4K 页）：唯一 free 水位真值。Init 末尾按 BCB 实测赋值；
+ * alloc/free/free_range 成功路径与 BCB 占用/归还页数严格配对更新。 */
+uint64_t g_fpa_free_pages = 0;
+
+uint64_t fpa_scan_free_bytes_no_lock()
+{
+    uint64_t bytes = 0;
+    for (uint64_t i = 0; i < FreePagesAllocator::BCB_count; ++i)
+        bytes += FreePagesAllocator::BCBS[i].free_bytes();
+    return bytes;
 }
 }
 uint64_t FreePagesAllocator::BCB_count;
@@ -325,6 +337,9 @@ int FreePagesAllocator::Init(strategy_t strategy)
                                     ? (g_all_avaliable_mem_accumulate - bcb_total_span) : 0));
 
     page_frame_state_mgr::early_alloc_close();
+    /* 水位/计数基线：BCB 构造 + early_alloc_close 之后，单线程 boot 期与
+     * 各 BCB 位图/账本完全一致。 */
+    g_fpa_free_pages = fpa_scan_free_bytes_no_lock() >> 12;
     return 0;
 }
 uint8_t size_to_order(uint64_t size)
@@ -420,6 +435,15 @@ int FreePagesAllocator::alloc
 
     const uint8_t need_order = size_to_order(size);
     const uint64_t page_count = (size + 4095) >> 12;
+    /* 实际占用的 4K 页数：exact 为向上取整 N 页；buddy 为整块 2^order 页。 */
+    const uint64_t alloc_pages = params.exact_alloc
+                                     ? page_count
+                                     : (1ull << need_order);
+    auto account_alloc = [&]() {
+        __atomic_sub_fetch(&g_fpa_free_pages, alloc_pages, __ATOMIC_ACQ_REL);
+        /* 离开 bcb.lock 后再通知（attempt_one_bcb 返回时 guard 已析构）。 */
+        vm_pressure_notify_if_low();
+    };
     uint8_t* permanant_fail_map = reinterpret_cast<uint8_t*>(__builtin_alloca(BCB_count));
     ksetmem_8(permanant_fail_map, 0, BCB_count);
     uint64_t permanent_fail_count = 0;
@@ -519,6 +543,7 @@ int FreePagesAllocator::alloc
             if (preferred_idx < BCB_count && !permanant_fail_map[preferred_idx]) {
                 int rc = attempt_one_bcb(preferred_idx);
                 if (rc == 0) {
+                    account_alloc();
                     return 0;
                 }
             }
@@ -533,6 +558,7 @@ int FreePagesAllocator::alloc
             }
             int rc = attempt_one_bcb(i);
             if (rc == 0) {
+                account_alloc();
                 return 0;
             }
         }
@@ -641,6 +667,11 @@ int FreePagesAllocator::free(phyaddr_t base, uint64_t size, bool exact)
     }
     if (statistics_arr != nullptr) {
         statistics_arr[pid].free_count++;
+    }
+    {
+        const uint64_t freed_pages =
+            exact ? ((size + 4095) >> 12) : (1ull << size_to_order(size));
+        __atomic_add_fetch(&g_fpa_free_pages, freed_pages, __ATOMIC_ACQ_REL);
     }
     return 0;
 }
@@ -794,6 +825,7 @@ int FreePagesAllocator::free_range(phyaddr_t base, uint64_t size,
                             (unsigned long)cur, (unsigned long)piece_len);
                 return -EIO;
             }
+            __atomic_add_fetch(&g_fpa_free_pages, pages, __ATOMIC_ACQ_REL);
             last_bcb_idx = idx;
             cur = piece_hi;
         }
@@ -825,14 +857,20 @@ uint64_t FreePagesAllocator::get_total_budget_bytes()
     return g_all_avaliable_mem_accumulate;
 }
 
-// 当前空闲字节数。只读、无锁：调用方必须保证此刻没有别的核在并发分配
-// （启动期水位线判定就是这个场景）。跑起来之后多核并发下这个值没有意义。
+uint64_t FreePagesAllocator::get_total_pages()
+{
+    return g_all_avaliable_mem_accumulate >> 12;
+}
+
+uint64_t FreePagesAllocator::get_free_pages()
+{
+    return __atomic_load_n(&g_fpa_free_pages, __ATOMIC_ACQUIRE);
+}
+
+// 当前空闲字节数：与水位同源的原子 free_pages 折算。
 uint64_t FreePagesAllocator::get_free_bytes()
 {
-    uint64_t bytes = 0;
-    for (uint64_t i = 0; i < BCB_count; ++i)
-        bytes += BCBS[i].free_bytes();
-    return bytes;
+    return __atomic_load_n(&g_fpa_free_pages, __ATOMIC_ACQUIRE) << 12;
 }
 
 fpa_stats FreePagesAllocator::get_fpa_stats(uint64_t pid)

@@ -92,6 +92,16 @@ panic.mvp = 0
 #   try_lock 失败退让到相邻桶。活树多时调大可摊开注册表争用。
 #   ummu.tree.shards = 64
 
+# ── 0.2.3 阶段 7：VM 低/高水位（R4；消费点 vm_pressure_init，boot 一次）──
+# 缺省值就地写在消费点（vm.watermark.low_pct=10 / high_pct=20）；值为占 FPA
+# 总可用物理页的百分比（int 1..99）。必须 low_pct < high_pct；键缺失用默认，
+# 键存在但非法/违反约束时打 WARNING 并回退默认 10/20。页数换算：
+#   low_pages  = max(1, total_pages * low_pct / 100)
+#   high_pages = max(low_pages + 1, total_pages * high_pct / 100)
+# 低水位唤醒 kswapd、高水位停止；alloc 失败不递归回收（返回 -ENOMEM/-EBUSY）。
+#   vm.watermark.low_pct  = 10
+#   vm.watermark.high_pct = 20
+
 # ── init 世界 ──────────────────────────────────────────────────
 # init 日志落盘总闸：1 = 把 ring_log / dmesg 写进 RavenFS 卷
 init.leave_with_log = 1

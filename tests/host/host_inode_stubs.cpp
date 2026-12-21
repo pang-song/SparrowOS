@@ -30,10 +30,53 @@
 #include "ummu/ummu.h"
 #include "Scheduler/bq_system.h"
 #include "Scheduler/kthread_abi.h"
+#include "boot/boot_cfg.h"
+#include "boot/boot_cfg_view.h"
 
 #include <cerrno>
 
 uint64_t main_window_vbase = 0;
+
+/* 0.2.3 阶段 7 宿主桩：FPA 原子水位读数（测试直接赋值控制水位；真实 FPA
+ * 在 alloc/free 成功路径维护）。 */
+uint64_t g_host_fpa_free_pages = 0;
+uint64_t g_host_fpa_total_pages = 0;
+
+/* boot.cfg 去中心化旋钮桩：宿主不加载 blob，全部回缺失默认。 */
+const blob_parser* boot_cfg_view()
+{
+    return nullptr;
+}
+
+bool knob_int(const blob_parser* cfg, const char* key, int lo, int hi, int* out)
+{
+    (void)cfg;
+    (void)key;
+    (void)lo;
+    (void)hi;
+    (void)out;
+    return false;
+}
+
+uint64_t FreePagesAllocator::get_free_pages()
+{
+    return __atomic_load_n(&g_host_fpa_free_pages, __ATOMIC_ACQUIRE);
+}
+
+uint64_t FreePagesAllocator::get_total_pages()
+{
+    return __atomic_load_n(&g_host_fpa_total_pages, __ATOMIC_ACQUIRE);
+}
+
+uint64_t FreePagesAllocator::get_total_budget_bytes()
+{
+    return __atomic_load_n(&g_host_fpa_total_pages, __ATOMIC_ACQUIRE) << 12;
+}
+
+uint64_t FreePagesAllocator::get_free_bytes()
+{
+    return __atomic_load_n(&g_host_fpa_free_pages, __ATOMIC_ACQUIRE) << 12;
+}
 
 /* H-4：宿主 FPA 桩的未归还帧计数（private_file_t 懒播种/释放测试用）。 */
 int g_host_fpa_frames_outstanding = 0;

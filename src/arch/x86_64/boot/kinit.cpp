@@ -35,6 +35,7 @@
 #include "ktime.h"   // tsc_fs_per_cycle / fs_per_ns（AP 唤醒时延观测：TSC→ns 换算）
 #include "log/printk.h"
 #include "ummu/ummu.h"            // ummu_tree_registry_init（存活链提前分桶）
+#include "memory/vm_pressure.h"   // R4 水位配置（boot 一次，供 kswapd/观测）
 #include "vfs/kshell_view.h"      // vfs_kshell_view_root_init/stdio_init（0.2.1 B2）
 #include "vfs/initramfs_dissolve.h"  // initramfs_dissolve（0.2.1 B3：v2 镜像→tmpfs 根）
 
@@ -228,6 +229,21 @@ extern "C" void kernel_start()
         }
         init_printk("ummu tree registry online: shards=%u (requested=%d)",
                     (unsigned)ummu_tree_registry_shards(), tree_shards);
+    }
+
+    // ── 0.2.3 阶段 7：FPA 低/高水位配置（R4）──
+    //   boot 一次读取 boot.cfg `vm.watermark.low_pct/high_pct`（缺省 10/20，
+    //   low>=high/非法回退默认），只算固定页数；低水位唤醒等待点由同模块
+    //   在 kswapd 启动时/此处构造。此处位于调度器就绪前、单线程 BSP。
+    vm_pressure_init();
+    {
+        struct vm_watermark_config wm{};
+        vm_pressure_get(&wm);
+        init_printk("vm watermarks: low=%lu high=%lu total=%lu (pct %u/%u)",
+                    (unsigned long)wm.low_pages,
+                    (unsigned long)wm.high_pages,
+                    (unsigned long)wm.total_pages,
+                    (unsigned)wm.low_pct, (unsigned)wm.high_pct);
     }
 
     // 每核调度域（含 per_processor_scheduler sched —— 收归跳 2 已把原每核
