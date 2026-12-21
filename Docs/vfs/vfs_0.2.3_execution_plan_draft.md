@@ -144,7 +144,10 @@
   - `swap_engine_test_draft.md` 的 L0/L1 宿主测试与 fixture（fake disk gate、FPA 替身、
     树/宿主最小 fixture、wake 探针）。
 - 测试：L0 全绿（chunk/编码/interval/header/区间树/allocator）；L1 单线程成功与失败注入、
-  async/wait 两阶段窗口、pool 耗尽 `-EBUSY`/`-ENOMEM` 区分、零分配、可重试成功。
+  async/wait 两阶段窗口、pool 耗尽 `-EBUSY`/`-ENOMEM` 区分、零分配、可重试成功；
+  **碎片化多 interval swap 镜像夹具**（2026-12-22 设计方细化）：故意把一大块 bdev 区域
+  切成大小不一、顺序打乱/交错的多个区间，模拟文件型碎片化 swap 布局，覆盖多 interval
+  自动拆 bio、逻辑槽映射、区间树重叠/不合并、换出/换入归还槽。
   `swapoff` 用例可只保留 L0/L1 设计测试或延后，不接运行期入口。
 - 判据：引擎宿主测试通过；不链接内核也可回归；此阶段不修改内核回收行为。
 
@@ -180,7 +183,9 @@
   - 宿主：各宿主 `mem_wiring`、tmpfs/private/pure 换出→换入数据一致、SWAPPED/faulting/
     on_dma 等待、borrow 源页最后尝试、bdev drop/sync、策略隔离；更新 tmpfs 旧 h4E2/h3E
     断言（保留“不误 free 槽号”防御断言）；
-  - 运行期：单岛未映射 + 映射页交换入出校验和一致；bdev 干净 drop / 脏 sync+drop。
+  - 运行期：单岛未映射 + 映射页交换入出校验和一致；bdev 干净 drop / 脏 sync+drop；
+    **默认使用碎片化多 interval swap 夹具**（故意切碎大 bdev 区域，模拟文件型碎片化
+    swap），验证多区间跨段 I/O 与槽回收。
 - 判据：阶段内机制测试绿；无递归换入/死锁；零分配观测通过；TCG 冒烟通过。
 
 ### 阶段 6：多 AS/多岛并发与 teardown 竞态加固
@@ -218,7 +223,8 @@
   零分配检查；TCG 回归 + KVM 压力；按 `vfs_0.2_draft` §10.9 / `swap_design_draft` §13
   逐项验收；更新 `vfs_stability_ledger_draft`、gap survey 与参考文档。
 - 判据：TCG `##KSH_READY##`、无 PANIC、前序切片全绿；KVM 压力校验和一致、无泄漏/
-  死锁/UAF/丢唤醒、计数器与存储对账一致；`swapoff` 明确不在本刀验收（后续切片）。
+  死锁/UAF/丢唤醒、计数器与存储对账一致；KVM/TCG 混合压力默认跑碎片化多 interval
+  swap 夹具；`swapoff` 明确不在本刀验收（后续切片）。
 
 ### 阶段 9：LpVice 实体机压测（2026-12-22 加塞；kshell over SPDB）
 
@@ -230,9 +236,15 @@
   `scripts/deploy_sparrow_esp.sh lpvice --apply`，复用既有 LpVice 部署链路）。
 - **入口与驱动**：走 **kshell over SPDB**（复用/扩展现有 `lpvice_spdb_shell.sh` 及
   SPDB 执行链路；需要非交互批量驱动时，驱动脚本放 `real_mechain_test`，运行期
-  kshell 命令序列/`.tmt` 按仓库既有约定归档）；在 LpVice 上先准备合法 Linux 兼容
-  swap 分区并由 kshell `swapon` 启用（分区与 mkswap 等实机步骤记录在
-  `real_mechain_test`）。
+  kshell 命令序列/`.tmt` 按仓库既有约定归档）；**复用 LpVice 既有的 Linux swap
+  分区（8G `[SWAP]`）作为 swap 试验场**，由 kshell `swapon` 启用；具体设备名/分区号
+  等机器事实只记在 `real_mechain_test/machines/lpvice/machine.json` 与阶段 9 报告，
+  kernel 仓不写死。如需重建 swap 头/分区，按 `real_mechain_test` 机器流程执行并
+  记录（2026-12-22 设计方细化：实机试验场 = 机器既有 Linux swap 分区）。
+- **碎片化模拟（与 TCG/KVM 同源）**：文件型 swap 的碎片化机制通过「故意把一大块
+  bdev 区域切成大小不一、交错打乱的区间」夹具模拟；TCG/KVM 必须在阶段 3/5/8 就用
+  该碎片化多 interval swap 夹具验收，实机若条件允许也可用多个打散区间叠加验证同一
+  多 interval / bio 拆段路径。
 - **压测形态（群岛式 · 多进程 · 多线程）**：
   - 多个独立用户进程（群岛）各自拉起多线程，混合制造 anon mmap/写入、tmpfs 共享页、
     文件页脏页压力，触达低水位 → kswapd 回收；
@@ -270,6 +282,11 @@
    迁移相关测试必须随实现同 commit 更新，不允许旧断言静默失效。
 6. **锁纪律门禁**：任何锁新增/换类型/保护对象/锁序变化必须同 commit 更新
    `Docs/LockDiscipline.md`（宪法 §3.3）；新代码过 `hygiene-check` / `fpu-vector-check`。
+7. **碎片化多 interval swap 夹具（2026-12-22 设计方细化）**：TCG/KVM 与宿主测试统一
+   构造「大 bdev 区域故意切碎打乱」的多 interval swap 镜像，模拟文件型碎片化 swap；
+   覆盖跨区间拆 bio、区间排序/映射、重叠检查不合并、槽归还，并作为阶段 3/5/8 默认
+   压力夹具。实机阶段 9 复用 LpVice 既有 Linux swap 分区（8G `[SWAP]`），机器事实
+   只落 `real_mechain_test`。
 
 ---
 
