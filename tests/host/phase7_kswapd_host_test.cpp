@@ -247,6 +247,60 @@ void test_registry_scan_rotation_and_liveness()
     destroy_fake(&zero_anon);
 }
 
+
+/* 阶段8 回归：aborted rotation（达到 high 中途返回）后新发布宿主不能被
+ * mid-bucket after 游标漏掉；每个收缩周期必须从当前桶头完整扫一轮。 */
+void test_new_host_not_missed_after_aborted_rotation()
+{
+    vm_pressure_test_reset();
+    g_host_fpa_total_pages = 1000;
+    vm_pressure_init();
+
+    constexpr int kOldEmpty = 24;
+    constexpr int kTrials = 48;
+    static fake_host pool[kOldEmpty + 1];
+    static fake_host hnew{};
+    int missed = 0;
+
+    for (int trial = 0; trial < kTrials; ++trial) {
+        kswapd_test_reset();
+        for (int i = 0; i < kOldEmpty; ++i) {
+            init_fake(&pool[i], static_cast<uint32_t>(100 + trial * 32 + i));
+            pool[i].scanned = 0;
+            pool[i].remaining_reclaim = 0;
+        }
+        init_fake(&pool[kOldEmpty],
+                  static_cast<uint32_t>(200 + trial * 32 + kOldEmpty));
+        pool[kOldEmpty].remaining_reclaim = 1;
+
+        vm_pressure_test_set_watermarks(100, 101);
+        g_host_fpa_free_pages = 100;
+        check(kswapd_shrink_cycle() == 0, "abort: first shrink cycle rc0");
+        check_u64(g_host_fpa_free_pages, 101,
+                  "abort: first cycle reclaimed 1 and stopped mid-rotation");
+
+        for (int i = 0; i <= kOldEmpty; ++i) destroy_fake(&pool[i]);
+
+        /* 不 reset cursor：模拟低水位事件连续、上一周期中途停高水位。 */
+        init_fake(&hnew, static_cast<uint32_t>(900 + trial));
+        hnew.remaining_reclaim = 1;
+        g_host_fpa_free_pages = 100;
+        check(kswapd_shrink_cycle() == 0,
+              "abort: second shrink cycle rc0");
+        if (g_host_fpa_free_pages != 101 || hnew.calls < 1) {
+            ++missed;
+            std::printf("##PHASE7_KSWAPD_FAIL## trial=%d new host missed "
+                        "(free=%llu calls=%u)\n",
+                        trial,
+                        (unsigned long long)g_host_fpa_free_pages,
+                        (unsigned)hnew.calls);
+        }
+        destroy_fake(&hnew);
+    }
+    check_u64(static_cast<uint64_t>(missed), 0,
+              "abort: new host never missed across trials");
+}
+
 } // namespace
 
 int main()
@@ -258,6 +312,7 @@ int main()
     test_rotation_two_hosts();
     test_empty_tree_skip();
     test_registry_scan_rotation_and_liveness();
+    test_new_host_not_missed_after_aborted_rotation();
     std::printf("##PHASE7_KSWAPD_HOST_RESULT## pass=%d fail=%d\n",
                 g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

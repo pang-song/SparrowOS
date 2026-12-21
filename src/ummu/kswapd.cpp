@@ -73,6 +73,14 @@ int kswapd_shrink_cycle()
 
     stat_add(&g_kstat.rounds, 1);
 
+    /* 每次收缩周期从当前桶头开始一轮完整扫描（保留 bucket 轮转起点）：
+     * 上一周期可能因达到 high / 预算提前返回而停在桶中途；若沿用该
+     * mid-bucket after 游标，新发布到已扫描桶的宿主（尤其唯一可回收树）
+     * 会在本周期被漏掉，收缩无产出后回等待，低水位持续却无第二次唤醒。 */
+    g_tree_cursor.after = nullptr;
+    const uint32_t shards = ummu_tree_registry_shards();
+    if (shards != 0) g_tree_cursor.buckets_left = shards;
+
     for (uint32_t rotation = 0; rotation < kMaxRotationsPerCycle; ++rotation) {
         const uint64_t high = vm_pressure_high_pages();
         if (FreePagesAllocator::get_free_pages() >= high) return 0;
