@@ -735,3 +735,14 @@ extern "C" uint64_t block_if_equal(task_wait_queue* q, uint64_t* checker,
     }
     return 1;
 }
+
+/* 0.2.3 阶段 7：kswapd 宿主桩（宿主测试不同步启动线程；直接调用
+ * kswapd_shrink_cycle 验证预算/轮转/水位逻辑）。 */
+uint64_t creat_kthread(kthread_creating_package* p, int* rc)
+{
+    (void)p;
+    if (rc != nullptr) *rc = 0;
+    return 1;
+}
+
+void kthread_yield() {}

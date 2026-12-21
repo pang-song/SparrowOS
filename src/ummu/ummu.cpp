@@ -154,6 +154,7 @@ bool host_publish(pure_mem_t* p)
 bool host_ref(content_host_t* h)
 {
     spinlock_interrupt_about_guard g(h->lock);
+    if (h->dying) return false;
     if (h->refcount == UINT64_MAX) return false;
     /* S4 refcount 0↔回升窗口：ANON/PRIVATE 宿主 refcount==0 表示已进入
      * release 尾声，禁止重新借尸还魂；INODE/BLOCK 宿主 0 是正常活态（由
@@ -694,6 +695,83 @@ bool ummu_content_tree_publish(content_tree* t)
 void ummu_content_tree_unpublish(content_tree* t)
 {
     tree_registry_remove(t);
+}
+
+/* ── 0.2.3 阶段 7：kswapd 逐桶存活链扫描（ref 保活，零分配）──
+ *
+ * 每轮只持当前桶锁，遍历该桶链表并给每个宿主取临时引用（host_ref；
+ * 锁序 g_tree_registry[b].lock > content_host_t::lock，仅短原子 ref，
+ * 无反向边）。已 dying / refcount 0 的 ANON/PRIVATE 由 host_ref 拒绝跳过；
+ * 不持桶锁调 ops/睡眠/分配。cursor 用 (bucket, after, buckets_left) 做
+ * round-robin：一次调用最多扫完一个完整轮次（out_rotation_done=true）。 */
+void ummu_tree_cursor_reset(ummu_tree_cursor* cur)
+{
+    if (cur == nullptr) return;
+    cur->bucket = 0;
+    cur->after = nullptr;
+    cur->buckets_left = 0;
+}
+
+int ummu_tree_registry_scan(ummu_tree_cursor* cur, content_host_t** out_hosts,
+                            uint32_t cap, uint32_t* out_count,
+                            bool* out_rotation_done)
+{
+    if (cur == nullptr || out_hosts == nullptr || out_count == nullptr ||
+        cap == 0) {
+        return -EINVAL;
+    }
+    *out_count = 0;
+    if (out_rotation_done != nullptr) *out_rotation_done = false;
+
+    tree_registry_bucket* arr =
+        __atomic_load_n(&g_tree_registry, __ATOMIC_ACQUIRE);
+    const uint32_t shards = __atomic_load_n(&g_tree_registry_shards,
+                                            __ATOMIC_ACQUIRE);
+    if (arr == nullptr || shards == 0) {
+        if (out_rotation_done != nullptr) *out_rotation_done = true;
+        return 0;
+    }
+    if (cur->bucket >= shards) {
+        cur->bucket = 0;
+        cur->after = nullptr;
+    }
+    if (cur->buckets_left == 0 || cur->buckets_left > shards) {
+        cur->buckets_left = shards;
+    }
+
+    uint32_t n = 0;
+    while (n < cap && cur->buckets_left > 0) {
+        const uint32_t b = cur->bucket;
+        {
+            spintrylock_spin_interrupt_about_guard g(arr[b].lock);
+            content_tree* t = arr[b].head;
+            if (cur->after != nullptr) {
+                content_tree* p = t;
+                while (p != nullptr && p != cur->after) p = p->reg_next;
+                t = (p != nullptr) ? p->reg_next : arr[b].head;
+            }
+            while (t != nullptr && n < cap) {
+                content_tree* next = t->reg_next;
+                content_host_t* h = t->host;
+                if (h != nullptr && host_ref(h)) {
+                    out_hosts[n++] = h;
+                }
+                cur->after = t;
+                t = next;
+            }
+            if (t == nullptr) {
+                cur->after = nullptr;
+                cur->bucket = (b + 1u) % shards;
+                --cur->buckets_left;
+                if (cur->buckets_left == 0) {
+                    if (out_rotation_done != nullptr)
+                        *out_rotation_done = true;
+                }
+            }
+        }
+    }
+    *out_count = n;
+    return 0;
 }
 
 /* ── 释放 fault 交出的 chunk pin，并把「本次实际新增的 PTE 数」记进 map_count ──

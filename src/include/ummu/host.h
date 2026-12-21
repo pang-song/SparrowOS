@@ -328,6 +328,10 @@ struct content_host_t {
      * user_anonymous，文件/inode 宿主（tmpfs/RavenFS/bdev inode）在创建时
      * 置 user_file。当前阶段只落字段与默认值，尚未接 swap 引擎。 */
     page_state_t           page_state = page_state_t::user_anonymous;
+    /* 销毁闸门（保护：host.lock）：vfs_inode_try_destroy 置 I_FREEING 的同一
+     * host.lock 临界区内置 1；此后 host_ref/kswapd 树快照的 0→1 回升全部拒绝，
+     * 封死 INODE/BLOCK 在 unpublish 之前的 refcount 0→1 UAF 窗口。 */
+    uint8_t                dying = 0;
     const content_host_ops* ops = nullptr;
     spinlock_cpp_t         lock;             /* H1 单锁：保护宿主内联树的 pages + rmap + window_size */
 };

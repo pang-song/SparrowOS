@@ -385,6 +385,17 @@ const kshell_v2_help_t g_help_texts[] = {
       "  · 固定 key=<4K pages> 行：pswpin / pswpout / kswapd_steal。\n"
       "  · 数据源唯一 vm_stat_snapshot_read，不扫树、不分配。" },
 
+    { "kswapd",
+      "kswapd [start|stat]\n"
+      "  示例: kswapd start\n"
+      "  示例: kswapd stat",
+      "kswapd 运行期控制/观测（0.2.3 阶段 7）：\n"
+      "  · start：幂等拉起架构无关 kswapd 内核线程（creat_kthread）；\n"
+      "    kshell `swapon` 成功后也会自动调用。\n"
+      "  · stat（或省略参数）：只读打印 running/wakeups/rounds/batches/\n"
+      "    host_calls/reclaimed_pages/empty_skips 与 low/high/total_pages。\n"
+      "  · kswapd 低水位唤醒、高水位停、无压力不调用 mem_wiring。" },
+
     // ── PCIe ECAM 诊断（pcie_kshell_commands.cpp）──
     { "lspci",
       "lspci [-n] [-s <BDF>] [-f raw|parse|both[:len]] [-v|-vv|-vvv] [-B]\n"
@@ -746,6 +757,18 @@ const kshell_v2_help_t g_help_texts[] = {
       "  · 阶段6：多 AS 同页 unmap-first/换入轮次 + 共享 tmpfs 页多 AS/双\n"
       "    kthread island 并发换入（单 latch/page_wait 唤醒）多轮；\n"
       "  · 成功打印 SWAP_RUNTIME_ALL_OK；失败返回负 errno。" },
+
+    { "kswapdtest",
+      "kswapdtest\n"
+      "  （无参数）",
+      "运行期阶段 7 低压力回收自检（RAM gendisk 碎片化多 interval 夹具）：\n"
+      "  · 惰性启动 kswapd，保存水位并把 low/high 调到当前 free 附近；\n"
+      "  · 无压力窗口确认 kswapd 不调用 mem_wiring；两次 FPA alloc 触发低水位\n"
+      "    唤醒 → 等待 free>=high（有界超时）并核对 wakeups/reclaimed/\n"
+      "    kswapd_steal/pswpout；\n"
+      "  · 校验 8 页数据（被换出页触发真实被动换入并验证 pswpin），清理时换回\n"
+      "    临时 storage 全部 SWAPPED 页后 swapoff；成功打印 KSWAPD_LOW_PRESSURE_OK\n"
+      "    与 SWAPTEST_KSWAPD_OK。" },
 
     // ── kshell 日志卷（rfs_log_kshell.cpp）──
     { "log",

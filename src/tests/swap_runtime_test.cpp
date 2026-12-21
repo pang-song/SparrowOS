@@ -26,10 +26,13 @@
 #include "fs/bdev/bdev.h"
 #include "memory/AddresSpace.h"
 #include "memory/FreePagesAllocator.h"
+#include "memory/vm_pressure.h"
+#include "memory/vm_stat.h"
 #include "memory/main_phyaddr_access_window.h"
 #include "ummu/ensure.h"
 #include "ummu/ummu.h"
 #include "ummu/swap.hpp"
+#include "ummu/kswapd.h"
 #include "arch/x86_64/core_hardwares/serial_port.h"
 #include "arch/x86_64/mem_init.h"
 #include "Scheduler/kthread_abi.h"
@@ -991,6 +994,337 @@ cleanup:
     return rc;
 }
 
+/* 阶段 7：把内容树里当前 SWAPPED 的 chunk 全部换回 RESIDENT（仅清理临时
+ * 碎片化 fixture 时需要，便于 swapoff 空 storage 通过）。遍历全局存活链
+ * 逐桶快照 + host 引用保活；只对无在途 DMA 的 swapped chunk 调
+ * chunk_load_or_found（内部单 latch 被动换入）。 */
+int runtime_swapin_all_swapped()
+{
+    ummu_tree_cursor cur{};
+    ummu_tree_cursor_reset(&cur);
+    for (uint32_t guard = 0; guard < 256; ++guard) {
+        content_host_t* hosts[8] = {};
+        uint32_t n = 0;
+        bool done = false;
+        const int src = ummu_tree_registry_scan(&cur, hosts, 8, &n, &done);
+        if (src < 0) return src;
+        for (uint32_t i = 0; i < n; ++i) {
+            content_host_t* h = hosts[i];
+            content_tree* tree = content_host_tree(h);
+            for (uint32_t batch = 0; batch < 32; ++batch) {
+                uint64_t offs[16] = {};
+                uint32_t cnt = 0;
+                {
+                    spinlock_interrupt_about_guard g(h->lock);
+                    tree->pages.for_each([&](uint64_t off, chunk& c) {
+                        if (cnt >= 16) return false;
+                        if (c.state() == ummu::chunk_state::swapped &&
+                            !chunk_is_busy(c)) {
+                            offs[cnt++] = off;
+                        }
+                        return true;
+                    });
+                }
+                if (cnt == 0) break;
+                uint32_t progressed = 0;
+                for (uint32_t k = 0; k < cnt; ++k) {
+                    if (h->ops == nullptr ||
+                        h->ops->chunk_load_or_found == nullptr)
+                        continue;
+                    chunk* c = nullptr;
+                    const int rc = h->ops->chunk_load_or_found(h, offs[k], &c);
+                    if (rc == 0 && c != nullptr) {
+                        ummu_chunk_put(h, c, 0);
+                        ++progressed;
+                    }
+                }
+                if (progressed == 0) break;
+            }
+            (void)ummu_host_put(h);
+        }
+        if (n == 0 && done) break;
+        if (done) break;
+    }
+    return 0;
+}
+
+int runtime_kswapd_low_pressure(exec_log_slice& out)
+{
+    (void)ummu_init();
+    ram_gendisk* disk = new ram_gendisk();
+    if (disk == nullptr) return -ENOMEM;
+    if (!disk->setup()) {
+        disk->teardown();
+        delete disk;
+        return -ENOMEM;
+    }
+
+    int rc = 0;
+    kblk::block_device frag_win{};
+    swap_storage_t* frag_st = nullptr;
+    swap_storage_t* active = nullptr;
+    vm_watermark_config orig{};
+    uint8_t old_order = 0;
+    constexpr uint32_t kHostPages = 8;
+    content_host_t* h = nullptr;
+    uint32_t sums[kHostPages] = {};
+    uint64_t free_base = 0;
+    uint64_t low = 0;
+    uint64_t high = 0;
+    kswapd_stats st_before{};
+    kswapd_stats st_idle{};
+    kswapd_stats st_after{};
+    vm_stat_snapshot vm_before{};
+    vm_stat_snapshot vm_after{};
+    phyaddr_t dummy[2] = {0, 0};
+    bool reached = false;
+    uint64_t steal_delta = 0;
+    uint64_t out_delta = 0;
+    uint32_t swapped_before = 0;
+
+    active = find_active_storage();
+    if (active == nullptr) {
+        const int mrc = make_frag_storage(disk, &frag_win, &frag_st);
+        if (mrc != 0) {
+            out.print(klog::level::ERROR,
+                      "kswapdtest: fragmented swapon failed rc=%d\n", mrc);
+            disk->teardown();
+            delete disk;
+            return mrc;
+        }
+        active = frag_st;
+    }
+    (void)active;
+
+    rc = kswapd_start();
+    if (rc < 0) {
+        out.print(klog::level::ERROR, "kswapdtest: start failed rc=%d\n", rc);
+        goto cleanup;
+    }
+    for (uint32_t i = 0; i < 1000 && !kswapd_running(); ++i)
+        kthread_sleep_hres(1000);
+    if (!kswapd_running()) {
+        out.print(klog::level::ERROR, "kswapdtest: kswapd not running\n");
+        rc = -ETIMEDOUT;
+        goto cleanup;
+    }
+
+    vm_pressure_get(&orig);
+
+    old_order = ummu_anon_max_order_get();
+    ummu_anon_max_order_set(0);
+
+    rc = ummu_host_zero_create(kHostPages * kPage, &h);
+    if (rc != 0 || h == nullptr) {
+        rc = rc != 0 ? rc : -ENOMEM;
+        goto cleanup_all;
+    }
+    for (uint32_t i = 0; i < kHostPages; ++i) {
+        chunk* c = nullptr;
+        rc = h->ops->chunk_load_or_found(h, i * kPage, &c);
+        if (rc != 0 || c == nullptr) {
+            rc = rc != 0 ? rc : -EIO;
+            goto cleanup_all;
+        }
+        uint8_t* p = reinterpret_cast<uint8_t*>(
+            static_cast<uintptr_t>(PHYACC_VA(c->real_address)));
+        fill_runtime_pattern(p, static_cast<uint8_t>(0x71 + i));
+        sums[i] = page_checksum(p);
+        ummu_chunk_put(h, c, 0);
+        {
+            spinlock_interrupt_about_guard g(h->lock);
+            chunk* live = content_host_tree(h)->pages.find(i * kPage);
+            if (live != nullptr) chunk_clear_accessed(live);
+        }
+    }
+
+    free_base = FreePagesAllocator::get_free_pages();
+    if (free_base < 8) { rc = -ENOMEM; goto cleanup_all; }
+    low = free_base - 2;
+    high = free_base + 2;
+    vm_pressure_test_set_watermarks(low, high);
+
+    kswapd_stats_read(&st_before);
+    vm_stat_snapshot_read(&vm_before);
+
+    /* 无压力窗口：free=free_base > low，kswapd 不应调用 mem_wiring。 */
+    kthread_sleep_hres(20000);
+    kswapd_stats_read(&st_idle);
+    if (st_idle.host_calls != st_before.host_calls ||
+        st_idle.reclaimed_pages != st_before.reclaimed_pages) {
+        out.print(klog::level::ERROR,
+                  "kswapdtest: reclaimed without pressure (calls %llu->%llu)\n",
+                  (unsigned long long)st_before.host_calls,
+                  (unsigned long long)st_idle.host_calls);
+        rc = -EIO;
+        goto cleanup_all;
+    }
+
+    /* 两次真实 FPA alloc 把 free 推到 low；第二次 alloc 的 notify 唤醒 kswapd。 */
+    for (uint32_t i = 0; i < 2; ++i) {
+        rc = FreePagesAllocator::alloc(kPage, BUDDY_ALLOC_EXACT,
+                                       page_state_t::kernel_pinned, &dummy[i]);
+        if (rc < 0 || dummy[i] == 0) {
+            rc = rc < 0 ? rc : -ENOMEM;
+            goto cleanup_all;
+        }
+    }
+
+    for (uint32_t i = 0; i < 10000; ++i) {
+        if (FreePagesAllocator::get_free_pages() >= high) {
+            reached = true;
+            break;
+        }
+        kthread_sleep_hres(1000);
+    }
+    if (!reached) {
+        out.print(klog::level::ERROR,
+                  "kswapdtest: timeout waiting high=%llu free=%llu\n",
+                  (unsigned long long)high,
+                  (unsigned long long)FreePagesAllocator::get_free_pages());
+        rc = -ETIMEDOUT;
+        goto cleanup_all;
+    }
+
+    kswapd_stats_read(&st_after);
+    vm_stat_snapshot_read(&vm_after);
+    steal_delta = vm_after.kswapd_steal_pages - vm_before.kswapd_steal_pages;
+    out_delta = vm_after.pswpout_pages - vm_before.pswpout_pages;
+    if (st_after.wakeups <= st_before.wakeups ||
+        st_after.rounds <= st_before.rounds ||
+        st_after.reclaimed_pages - st_before.reclaimed_pages < 4 ||
+        steal_delta < 4) {
+        out.print(klog::level::ERROR,
+                  "kswapdtest: stats mismatch wake=%llu->%llu rounds=%llu->%llu "
+                  "reclaimed=%llu->%llu steal_delta=%llu\n",
+                  (unsigned long long)st_before.wakeups,
+                  (unsigned long long)st_after.wakeups,
+                  (unsigned long long)st_before.rounds,
+                  (unsigned long long)st_after.rounds,
+                  (unsigned long long)st_before.reclaimed_pages,
+                  (unsigned long long)st_after.reclaimed_pages,
+                  (unsigned long long)steal_delta);
+        rc = -EIO;
+        goto cleanup_all;
+    }
+    if (out_delta == 0) {
+        out.print(klog::level::ERROR,
+                  "kswapdtest: no swapout counted by kswapd (steal=%llu)\n",
+                  (unsigned long long)steal_delta);
+        rc = -EIO;
+        goto cleanup_all;
+    }
+
+    /* 校验我们的 8 页：被 kswapd 换出的页触发真实被动换入并校验数据。 */
+    for (uint32_t i = 0; i < kHostPages; ++i) {
+        {
+            spinlock_interrupt_about_guard g(h->lock);
+            chunk* c = content_host_tree(h)->pages.find(i * kPage);
+            if (c != nullptr && c->state() == ummu::chunk_state::swapped)
+                ++swapped_before;
+        }
+    }
+    for (uint32_t i = 0; i < kHostPages; ++i) {
+        chunk* c = nullptr;
+        rc = h->ops->chunk_load_or_found(h, i * kPage, &c);
+        if (rc != 0 || c == nullptr) {
+            rc = rc != 0 ? rc : -EIO;
+            goto cleanup_all;
+        }
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(
+            static_cast<uintptr_t>(PHYACC_VA(c->real_address)));
+        if (page_checksum(p) != sums[i]) {
+            ummu_chunk_put(h, c, 0);
+            rc = -EIO;
+            goto cleanup_all;
+        }
+        ummu_chunk_put(h, c, 0);
+    }
+    if (swapped_before > 0) {
+        vm_stat_snapshot vm_in{};
+        vm_stat_snapshot_read(&vm_in);
+        if (vm_in.pswpin_pages - vm_after.pswpin_pages < swapped_before) {
+            out.print(klog::level::ERROR,
+                      "kswapdtest: pswpin delta %llu < swapped %u\n",
+                      (unsigned long long)(vm_in.pswpin_pages -
+                                           vm_after.pswpin_pages),
+                      (unsigned)swapped_before);
+            rc = -EIO;
+            goto cleanup_all;
+        }
+    } else {
+        /* kswapd 选了别的树：本窗口仍显式验证一次 swapout/换入的 pswpin 更新。 */
+        for (uint32_t round = 0; round < 4; ++round) {
+            spinlock_interrupt_about_guard g(h->lock);
+            content_tree* tree = content_host_tree(h);
+            tree->pages.for_each([&](uint64_t, chunk& c) {
+                chunk_clear_accessed(&c);
+                return true;
+            });
+            content_mem_wiring_result wr{};
+            const int wrc = h->ops->mem_wiring(h, 1, &wr);
+            if (wrc == 0 && wr.reclaimed_pages == 1) break;
+        }
+        for (uint32_t i = 0; i < kHostPages; ++i) {
+            chunk* c = nullptr;
+            rc = h->ops->chunk_load_or_found(h, i * kPage, &c);
+            if (rc != 0 || c == nullptr) {
+                rc = rc != 0 ? rc : -EIO;
+                goto cleanup_all;
+            }
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(
+                static_cast<uintptr_t>(PHYACC_VA(c->real_address)));
+            if (page_checksum(p) != sums[i]) {
+                ummu_chunk_put(h, c, 0);
+                rc = -EIO;
+                goto cleanup_all;
+            }
+            ummu_chunk_put(h, c, 0);
+        }
+        vm_stat_snapshot vm_in{};
+        vm_stat_snapshot_read(&vm_in);
+        if (vm_in.pswpin_pages <= vm_after.pswpin_pages) {
+            out.print(klog::level::ERROR,
+                      "kswapdtest: pswpin did not advance on swapin\n");
+            rc = -EIO;
+            goto cleanup_all;
+        }
+    }
+
+    out.print(klog::level::INFO,
+              "kswapdtest: low_pressure ok wakeups=%llu reclaimed=%llu "
+              "steal=%llu pswpout_delta=%llu swapped_by_kswapd=%u\n",
+              (unsigned long long)(st_after.wakeups - st_before.wakeups),
+              (unsigned long long)(st_after.reclaimed_pages -
+                                   st_before.reclaimed_pages),
+              (unsigned long long)steal_delta,
+              (unsigned long long)out_delta,
+              (unsigned)swapped_before);
+    rt_marker("KSWAPD_LOW_PRESSURE_OK");
+    rt_marker("SWAPTEST_KSWAPD_OK");
+    rc = 0;
+
+cleanup_all:
+    for (uint32_t i = 0; i < 2; ++i) {
+        if (dummy[i] != 0) {
+            (void)FreePagesAllocator::free(dummy[i], kPage, true);
+            dummy[i] = 0;
+        }
+    }
+    vm_pressure_test_set_watermarks(orig.low_pages, orig.high_pages);
+    if (h != nullptr) ummu_host_put(h);
+    ummu_anon_max_order_set(old_order);
+cleanup:
+    if (frag_st != nullptr) {
+        (void)runtime_swapin_all_swapped();
+        if (frag_st->is_active()) (void)frag_st->swapoff();
+        delete frag_st;
+    }
+    disk->teardown();
+    delete disk;
+    return rc;
+}
+
 int swap_runtime_run(exec_log_slice& out)
 {
     (void)ummu_init();
@@ -1121,9 +1455,20 @@ int cmd_swaptest(const line_t* line, exec_log_slice& out)
     return swap_runtime_run(out);
 }
 
+int cmd_kswapdtest(const line_t* line, exec_log_slice& out)
+{
+    if (line == nullptr || line->token_count != 1) {
+        out.print(klog::level::ERROR, "[ERROR] Usage: kswapdtest\n");
+        return -EINVAL;
+    }
+    return runtime_kswapd_low_pressure(out);
+}
+
 const kshell_v2_cmd_t g_swap_runtime_command_table[] = {
     {"swaptest", "0.2.3 phase5/6 runtime swap/bdev mem_wiring/multi-AS concurrency self-test",
         cmd_swaptest, command_risk_level_t::WARNING, false},
+    {"kswapdtest", "0.2.3 phase7 runtime kswapd low-pressure reclaim self-test",
+        cmd_kswapdtest, command_risk_level_t::WARNING, false},
 };
 
 } // namespace

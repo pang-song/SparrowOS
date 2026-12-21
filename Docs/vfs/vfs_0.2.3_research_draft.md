@@ -487,6 +487,26 @@ SHRINK:
 
 ---
 
+### R4.7 阶段 7 落地回填（2026-12-22）
+
+- 已落 `FreePagesAllocator::get_free_pages()/get_total_pages()/get_free_bytes()`
+  （4K 页原子计数，alloc/free/free_range 成功路径维护；Init 末尾以 BCB 实测基线），
+  水位/压力等待模块 `src/memory/vm_pressure.*`（boot.cfg 键 `vm.watermark.low_pct`
+  / `high_pct`，缺省 10/20，约束 low<high 否则回退）。
+- 唤醒：FPA alloc 成功释放 `bcb.lock` 后调 `vm_pressure_notify_if_low()`，仅
+  free<=low 在 `vm_pressure_state::q.lock`（= task_wait_queue::lock）内 bump seq +
+  pop_all、出锁 `bq_flush_pending`（IF=0/IRQ 安全）；kswapd 在 `q.lock` 内读
+  free+seq 后 `block_if_equal`，无丢唤醒。free 不通知；high 由 kswapd 每批重采。
+- kswapd `src/ummu/kswapd.cpp` + 树快照 `ummu_tree_registry_scan`：逐桶持锁 +
+  桶锁内仅 `host_ref` 短取引用（`g_tree_registry[b].lock > host.lock` 唯一短嵌套
+  边，已登记 LockDiscipline）；`host.dying` 在 `vfs_inode_try_destroy` 的
+  `i_lock > host.lock` 内置位，拒绝 0→1 回升。预算 `target=max(0,high-free)`、
+  `budget=min(target,32)` 全局缺口上限、每宿主重采、空转树（scanned>=8 &
+  reclaimed==0）本轮跳过、到 high 停、每宿主 `kthread_yield`、无产出等 seq 变化。
+- 偏差/选型：kswapd 惰性启动（kshell `swapon` 成功或 `kswapd start`），默认无
+  swap boot 不建线程；增加 `vm_pressure_test_set_watermarks` 作为运行期阶段 7
+  低压力测试的水位覆盖钩子（不写 boot.cfg）。
+
 ## R5 — 统一计数器口径
 
 ### R5.1 单一真相模块

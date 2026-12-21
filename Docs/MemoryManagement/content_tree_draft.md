@@ -644,7 +644,7 @@ miss 就地生成；RavenFS inode miss 走自己的 extent + 块 I/O + 页缓存
 - **`kAccessed` 写者/清位（R3.2）**：`chunk.h` 提供 `chunk_mark_accessed` /
   `chunk_clear_accessed` / `chunk_accessed` 入口；写者须持 `host.lock`。阶段 2
   仅落入口与 `ummu_harvest_pte_ad` 的 A/D 摘要回写；fault/读写/换入等访问路径
-  置位接线随阶段 5 rollout（TODO 阶段 5），CLOCK 二次机会在公共 helper 实现时
+  置位接线已在阶段 5/6 完成（见 §9.2/§9.3），CLOCK 二次机会在公共 helper 实现时
   在 `host.lock` 内用 `chunk_clear_accessed` 清位。
 - **PTE A/D 收割（R3.3，已落接口骨架）**：
   - `AddressSpace::scan_clear_pte_ad(vpn, npages, out_vpns, out_bits, cap,
@@ -741,6 +741,46 @@ miss 就地生成；RavenFS inode miss 走自己的 extent + 块 I/O + 页缓存
   其余等待者看到 `on_dma` 后按序数法睡 `page_wait`（`block_if_equal` 判谓词+入队同临界区），
   醒来重查；不会再出现「输家 -EBUSY 误报/lost wake」窗口。`ummu_host_scan_resident` 跳过
   `kOnDma` 防 premap 在换出窗口重装 PTE。
+
+---
+
+### 9.4 阶段 7 落地（2026-12-22：水位 + kswapd + vm_stat，R4/R5）
+
+- **水位/压力源（R4）**：`FreePagesAllocator` 增原子 `g_fpa_free_pages`（4K 页，
+  alloc/free/free_range 成功路径按实际占用/归还页数更新；Init 末尾按 BCB 实测基线）；
+  `get_free_pages()/get_total_pages()/get_free_bytes()` 为唯一 free/水位/观测同源。
+  `memory/vm_pressure` 在 boot（kernel_start 早期）读 boot.cfg 去中心化旋钮
+  `vm.watermark.low_pct` / `vm.watermark.high_pct`（缺省 10/20；1..99；非法或
+  low>=high 回退默认）换算固定页数。FPA alloc 成功**释放 bcb.lock 后**调
+  `vm_pressure_notify_if_low`：仅 free<=low 时在 `vm_pressure_state::q.lock` 内
+  bump seq + `bq_pop_all`、出锁 `bq_flush_pending`（IF=0/IRQ 安全，不睡眠/不分配）。
+  等待者同锁读 free+seq 再 `block_if_equal`，无丢唤醒窗口；free 增加不通知，high
+  停止由 kswapd 每批重采 free 判断。**alloc 失败不递归回收/不睡眠**：返回
+  `-ENOMEM/-EBUSY`；`#PF` raw body 与 IF=0 上下文不调 reclaim/shootdown。
+- **树快照保活**：`ummu_tree_registry_scan`（`ummu.cursor`）逐桶持锁扫描，桶锁内
+  仅做 `host_ref` 短取引用（唯一允许的 `g_tree_registry[b].lock > host.lock` 边；
+  dying/ANON/PRIVATE 0→1 拒绝；INODE/BLOCK 0 活态），放桶锁后调用方处理并
+  `ummu_host_put`。`vfs_inode_try_destroy` 在 `host.lock` 内先置 `host.dying=1`，
+  封死 unpublish 前 0→1 回升 UAF 窗口。`clock_cursor_off` 仍由 `mem_wiring` 在
+  `host.lock` 内推进（不回头重扫）。
+- **kswapd（`src/ummu/kswapd.cpp`）**：架构无关单线程 `creat_kthread("kswapd")`，
+  `vm_pressure_wait_low` 阻塞；`kswapd_shrink_cycle` 每批重采 free，`target=high-free`，
+  `budget=min(target, 32)` 为全局缺口上限非每树配额；一次 batch 快照最多 8 个宿主，
+  逐宿主重采水位并调 `mem_wiring`，失败/空转不 panic；`scanned_chunks>=8 且
+  reclaimed==0` 记本轮跳过；到 high 立即停；每宿主后 `kthread_yield`；一整轮无
+  产出且仍 free<=low 时等下一次压力事件（seq 变化），不忙等/无超时轮询。零分配
+  （栈批 + 预分配 swap 池），不调 FPA alloc，free 不 notify，无自触发循环。
+  **启动策略（偏差/选型）**：不在无 swap 的默认 boot 建线程（不扰动基线启动）；
+  kshell `swapon` 成功后惰性 `kswapd_start()`，并提供 `kswapd start|stat` 运行期
+  控制/观测命令；测试与运行期 `kswapdtest` 显式调用 `kswapd_start`/水位测试钩子
+  `vm_pressure_test_set_watermarks`（不改 boot.cfg）。
+- **vm_stat（R5）**：`memory/vm_stat` 原子计数与 `vm_stat_snapshot_read`；
+  `chunk_account.h` 集中 Cached/Dirty（INODE/BLOCK RESIDENT 计 Cached；Dirty 跨
+  全部内容树）、`chunk_dma_begin/end` 计 RESIDENT 出站 Writeback；swap 引擎同
+  storage.lock 更新 SwapTotal/SwapFree/pswpin/pswpout；`mem_wiring` 成功出口计
+  `kswapd_steal`；`SwapCached` 恒 0（换入即还槽）。`meminfo` 追加 `=== VM ===`
+  （既有三段顺序/键不变），新增 `vmstat` 与 `swapcheck`（BCB 位图/free_slots/
+  inflight/io_pool + vm_stat 对账）。
 
 ---
 

@@ -363,8 +363,7 @@ int swap_global_reconcile(swap_reconcile_result* out)
                         (out->usable_slots >= out->free_slots_sum
                              ? out->usable_slots - out->free_slots_sum : 0);
     out->counters_ok =
-        (out->vm_swap_total_pages >= out->usable_slots) &&
-        (out->vm_swap_total_pages - out->usable_slots == 0) &&
+        (out->vm_swap_total_pages == out->usable_slots) &&
         (out->vm_swap_free_pages == out->free_slots_sum) &&
         (out->vm_pswpin_pages >= out->swap_in_pages_sum) &&
         (out->vm_pswpout_pages >= out->swap_out_pages_sum);

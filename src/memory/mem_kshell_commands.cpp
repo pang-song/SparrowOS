@@ -21,6 +21,8 @@
 #include "memory/AddresSpace.h"
 #include "memory/pgtable_page.h"
 #include "memory/vm_stat.h"
+#include "memory/vm_pressure.h"
+#include "ummu/kswapd.h"
 #include <cerrno>
 
 // ── 辅助 ────────────────────────────────────────────────────────
@@ -837,6 +839,54 @@ int cmd_vmstat(const line_t* line, exec_log_slice& out)
     return 0;
 }
 
+// ── kswapd ────────────────────────────────────────────────────
+// 运行期控制/观测（阶段 7）：`kswapd` / `kswapd stat` 只读打印线程状态、
+// 水位与回收统计；`kswapd start` 幂等拉起内核线程（swapon 成功也会自动拉）。
+int cmd_kswapd(const line_t* line, exec_log_slice& out)
+{
+    if (line == nullptr || line->token_count > 2) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] Usage: kswapd [start|stat]\n");
+        return -EINVAL;
+    }
+    if (line->token_count == 2) {
+        if (tok_eq(line->tokens[1], "start")) {
+            const int rc = kswapd_start();
+            if (rc < 0) {
+                out.print(klog::level::ERROR,
+                          "kswapd start: rc=%d\n", rc);
+                return rc;
+            }
+            out.print(klog::level::INFO, "kswapd start: ok\n");
+            return 0;
+        }
+        if (!tok_eq(line->tokens[1], "stat")) {
+            out.print(klog::level::ERROR,
+                      "[ERROR] Usage: kswapd [start|stat]\n");
+            return -EINVAL;
+        }
+    }
+    kswapd_stats st{};
+    kswapd_stats_read(&st);
+    vm_watermark_config wm{};
+    vm_pressure_get(&wm);
+    out.print(klog::level::INFO,
+              "kswapd running=%u wakeups=%llu rounds=%llu batches=%llu "
+              "host_calls=%llu reclaimed_pages=%llu empty_skips=%llu "
+              "low_pages=%llu high_pages=%llu total_pages=%llu\n",
+              (unsigned)(st.running ? 1u : 0u),
+              (unsigned long long)st.wakeups,
+              (unsigned long long)st.rounds,
+              (unsigned long long)st.batches,
+              (unsigned long long)st.host_calls,
+              (unsigned long long)st.reclaimed_pages,
+              (unsigned long long)st.empty_skips,
+              (unsigned long long)wm.low_pages,
+              (unsigned long long)wm.high_pages,
+              (unsigned long long)wm.total_pages);
+    return 0;
+}
+
 // ── tlbstat ──────────────────────────────────────────────────
 // 用户态 AddressSpace 定向 TLB shootdown 只读观测（tlbstat [reset]）。
 // 稳定 key=value 行，供脚本解析 delta；reset 清零全局 last_* 与每核计数。
@@ -917,6 +967,8 @@ static const kshell_v2_cmd_t g_mem_v2_command_table[] = {
         cmd_meminfo,     command_risk_level_t::SAFE, false},
     {"vmstat",      "Read-only global VM/Swap counters <vmstat>",
         cmd_vmstat,      command_risk_level_t::SAFE, false},
+    {"kswapd",      "kswapd control/status <kswapd [start|stat]>",
+        cmd_kswapd,      command_risk_level_t::WARNING, false},
     {"tlbstat",    "User AS targeted TLB shootdown stats: tlbstat [reset]",
         cmd_tlbstat,     command_risk_level_t::SAFE, false},
 };

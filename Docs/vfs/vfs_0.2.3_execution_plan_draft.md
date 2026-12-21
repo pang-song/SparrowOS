@@ -216,6 +216,13 @@
   TCG 冒烟低压力回收；`meminfo` 兼容性检查。
 - 判据：无压力不调用 `mem_wiring`；小压力只回收到 high；计数一致；无死锁/丢唤醒。
 
+> 阶段 7 状态（2026-12-22）：R4 水位/kswapd、R5 vm_stat/kshell 观测与只读对账、
+> `kswapdtest` 运行期低压力回收已按本阶段落地；kswapd 采用惰性启动（kshell
+> `swapon` 成功或 `kswapd start`，无 swap 默认 boot 不建线程），水位测试钩子与
+> 偏差记录见 `Docs/vfs/vfs_0.2.3_research_draft.md` R4.7 / `Docs/MemoryManagement/
+> content_tree_draft.md` §9.4 / `Docs/MemoryManagement/swap_engine_test_draft.md`
+> 阶段 7 节。
+
 ### 阶段 8：硬化与 0.2.3 验收
 
 - 内容：混合压力（anon + tmpfs + bdev-dirty）；多岛共享 tmpfs + kill/teardown 并发；

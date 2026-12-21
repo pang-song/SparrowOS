@@ -16,6 +16,7 @@
 #include "user/uproc.h"
 #include "fs/bdev/bdev.h"
 #include "ummu/swap.hpp"
+#include "ummu/kswapd.h"
 #include "vfs/kshell_view.h"
 #include "vfs/open.h"
 #include "vfs/view.h"
@@ -111,6 +112,14 @@ int cmd_swapon(const line_t* line, exec_log_slice& out)
         out.print(klog::level::ERROR, "swapon: %s: %s\n", path,
                   uproc::errno_name(-rc));
         return rc;
+    }
+    /* 阶段 7：启用 swap 后惰性拉起 kswapd（无 swap/无压力时默认 boot 不建
+     * 该线程，避免扰动基线启动）；失败只报错不撤销已启用的 storage。 */
+    const int krc = kswapd_start();
+    if (krc < 0) {
+        out.print(klog::level::ERROR,
+                  "swapon: %s: enabled but kswapd start failed rc=%d\n",
+                  path, krc);
     }
     out.print(klog::level::INFO, "swapon: %s: enabled\n", path);
     return 0;

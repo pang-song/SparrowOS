@@ -137,6 +137,9 @@ void vfs_inode_try_destroy(inode_t* ino)
         {
             spinlock_interrupt_about_guard hg(ino->host.lock);
             if (ino->host.refcount != 0) return;
+            /* 销毁闸门：此后 host_ref/kswapd 快照拒绝 0→1，封死 unpublish
+             * 之前的 INODE/BLOCK 回升窗口。 */
+            ino->host.dying = 1;
         }
         ino->i_flags |= I_FREEING;
     }

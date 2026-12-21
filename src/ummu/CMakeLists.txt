@@ -3,6 +3,7 @@ set(Ummu_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/ummu.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/chunk_release.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/swap.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/kswapd.cpp
 )
 
 add_library(Ummu_module OBJECT ${Ummu_SOURCE})

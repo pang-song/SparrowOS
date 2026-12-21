@@ -1009,3 +1009,28 @@ run_phase7_vmstat_host: phase7_vmstat_host_test
 	./phase7_vmstat_host_test
 
 .PHONY: run_phase7_vmstat_host
+
+# ────────────────────────────────────────────────────────────────
+# phase7_kswapd_host_test — 0.2.3 阶段 7 R4/R5：kswapd 预算/轮转/跳过/停止
+#   被测：../../src/ummu/kswapd.cpp + ummu.cpp 的存活链快照扫描 + host_ref
+#   保活/dying 闸门 + vm_pressure 水位；假宿主 mem_wiring 模拟回收推进 FPA。
+# ────────────────────────────────────────────────────────────────
+P7_KSWAPD_OBJS = phase7_kswapd_host_test.o host_inode_stubs.o \
+                 ../../src/ummu/kswapd.o ../../src/ummu/ummu.o \
+                 ../../src/ummu/chunk_release.o \
+                 ../../src/memory/vm_pressure.o ../../src/memory/vm_stat.o \
+                 ../../src/utils/lock.o
+
+../../src/ummu/kswapd.o: ../../src/ummu/kswapd.cpp $(UMMU_HDRS)
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+phase7_kswapd_host_test.o: phase7_kswapd_host_test.cpp $(UMMU_HDRS)
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+phase7_kswapd_host_test: $(P7_KSWAPD_OBJS)
+	$(CXX) -o $@ $(P7_KSWAPD_OBJS) $(LDFLAGS)
+
+run_phase7_kswapd_host: phase7_kswapd_host_test
+	./phase7_kswapd_host_test
+
+.PHONY: run_phase7_kswapd_host

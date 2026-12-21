@@ -1074,6 +1074,29 @@ pages.find(off):
 
 ---
 
+### 阶段 7 落地补记（2026-12-22，R4/R5）
+
+- **水位配置**：`vm.watermark.low_pct` / `vm.watermark.high_pct`（boot.cfg 去中心化
+  消费点；缺省 10/20，1..99，low<high，否则回退 10/20）；`vm_pressure_init()` 在
+  kernel_start 早期（FPA Init 后）计算低/高页数；`vm_pressure_notify_if_low()` 在
+  FPA alloc 成功释放 BCB 锁后调用，free<=low 才 bump seq/pop/flush；等待者
+  `vm_pressure_wait_low` 同锁读 free+seq（无丢唤醒）。free 增加不通知；high 停由
+  kswapd 每批重采 free。
+- **kswapd**：`src/ummu/kswapd.cpp` 惰性启动（kshell `swapon` 成功后或 `kswapd start`；
+  无 swap 默认 boot 不建线程）；预算/轮转/跳过/让出按 §9 与执行规划，空转无产出
+  等下一次压力事件；零分配、不调用 FPA alloc、无 swapin 递归触发。
+- **计数器**：`memory/vm_stat` 单一真相；`SwapTotal/SwapFree` 在 swapon/swapoff/
+  slot alloc/free 同 storage.lock 更新；`pswpin/pswpout` 在 swapin/swapout 成功
+  提交更新；`Cached/Dirty` 经 `chunk_account.h` 集中记账；`Writeback` 在
+  `chunk_dma_begin/end`（仅 RESIDENT）；`kswapd_steal` 在 `mem_wiring` 成功出口；
+  `SwapCached` 恒 0。kshell `meminfo` VM 段 / `vmstat` / `swapcheck` 同源。
+- **偏差/边界**：`swapoff` 运行期入口与 TRIM 仍不做；`swapcheck` 对 pswpin/
+  pswpout 与 active storage 用累计 >= 之和核对（空 storage swapoff 会复位对象内
+  累计），SwapTotal/SwapFree 精确对账。ktrace/宿主测试见 `swap_engine_test_draft.md`
+  阶段 7 节。
+
+---
+
 ## 15. 与 Linux 的对照（为什么这里更简单）
 
 | 维度 | Linux | 本设计 |

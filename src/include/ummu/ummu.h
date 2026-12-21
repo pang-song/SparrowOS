@@ -118,6 +118,24 @@ uint32_t ummu_tree_registry_shards();
 bool ummu_content_tree_publish(content_tree* t);
 void ummu_content_tree_unpublish(content_tree* t);
 
+/* ── 0.2.3 阶段 7：存活链遍历快照（kswapd 专用，零分配）──
+ * 逐桶持 g_tree_registry[b].lock 遍历，命中宿主先在桶锁内短取一份引用
+ * （host_ref，遵守 ANON/PRIVATE 0→1 拒绝与 dying 闸门；INODE/BLOCK 0 活态），
+ * 放桶锁后由调用方处理并逐个 ummu_host_put。不持桶锁调宿主/睡眠/分配。
+ * cursor 轮转字段：bucket / after / buckets_left；一次调用最多返回 cap 个
+ * 宿主，扫完完整一轮 shards 个桶时 *out_rotation_done=true。 */
+struct ummu_tree_cursor {
+    uint32_t      bucket = 0;
+    uint32_t      buckets_left = 0;
+    content_tree* after = nullptr;
+};
+void ummu_tree_cursor_reset(struct ummu_tree_cursor* cur);
+/* 返回：0 成功（out_count 填 0..cap；每个 out_hosts[i] 已持引用）；
+ *       -EINVAL 参数非法；零堆分配。 */
+int ummu_tree_registry_scan(struct ummu_tree_cursor* cur,
+                            content_host_t** out_hosts, uint32_t cap,
+                            uint32_t* out_count, bool* out_rotation_done);
+
 /* 取页类错误已归并到标准 errno（UMMU_FETCH_* 事件码删除）：
  *   -EINVAL      参数非法 / off 未对齐或越界
  *   -EFAULT      页未 backing（非驻留 / 洞 / 不可映射 chunk）

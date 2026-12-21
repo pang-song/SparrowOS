@@ -1,0 +1,264 @@
+// phase7_kswapd_host_test.cpp — 0.2.3 阶段 7 R4：kswapd 预算/轮转/跳过/停止
+//
+// 被测：../../src/ummu/kswapd.cpp + ummu_tree_registry_scan（真实存活链分桶
+// 快照 + host 引用保活）+ vm_pressure 水位。宿主不启动真实调度器：直接调用
+// kswapd_shrink_cycle()，假宿主 mem_wiring 回调模拟回收并推进 FPA free_pages。
+// 覆盖：
+//   · 无压力（free>=high）零 mem_wiring 调用；
+//   · target=high-free / budget=min(target,batch) 为全局缺口上限：先 32 页、
+//     重采后 18 页，精确停到 high 不超收；
+//   · 多树轮转都拿到预算；
+//   · 空转树（scanned 大 & reclaimed 0）本轮跳过且无进度立即回等待（不忙等）；
+//   · ummu_tree_registry_scan 逐桶快照 + host_ref 保活 + cap=1 轮转；
+//   · dying / refcount==0 ANON 宿主快照拒绝（不产生引用）。
+#include <cstdio>
+#include <cstring>
+
+#include "memory/vm_pressure.h"
+#include "ummu/kswapd.h"
+#include "ummu/ummu.h"
+
+extern uint64_t g_host_fpa_free_pages;
+extern uint64_t g_host_fpa_total_pages;
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+void check(bool ok, const char* what)
+{
+    if (ok) ++g_pass;
+    else {
+        ++g_fail;
+        std::printf("##PHASE7_KSWAPD_FAIL## %s\n", what);
+    }
+}
+
+void check_u64(uint64_t got, uint64_t want, const char* what)
+{
+    if (got == want) ++g_pass;
+    else {
+        ++g_fail;
+        std::printf("##PHASE7_KSWAPD_FAIL## %s: got=%llu want=%llu\n", what,
+                    (unsigned long long)got, (unsigned long long)want);
+    }
+}
+
+struct fake_host;
+
+int fake_mem_wiring(content_host_t* h, uint32_t budget_pages,
+                    content_mem_wiring_result* out);
+void fake_release(content_host_t* h)
+{
+    (void)h;
+}
+
+const content_host_ops g_fake_ops = {
+    .chunk_load_or_found = nullptr,
+    .release = fake_release,
+    .range_ok = nullptr,
+    .mem_wiring = fake_mem_wiring,
+};
+
+struct fake_host {
+    content_host_t host;
+    content_tree tree;
+    uint32_t id = 0;
+    uint32_t calls = 0;
+    uint32_t scanned = 0;
+    uint32_t remaining_reclaim = 0;
+    uint32_t budgets[8] = {};
+    bool borrows = false;
+};
+
+int fake_mem_wiring(content_host_t* h, uint32_t budget_pages,
+                    content_mem_wiring_result* out)
+{
+    fake_host* f = reinterpret_cast<fake_host*>(h);
+    if (f->calls < 8) f->budgets[f->calls] = budget_pages;
+    ++f->calls;
+    out->scanned_chunks = f->scanned;
+    uint32_t take = budget_pages;
+    if (take > f->remaining_reclaim) take = f->remaining_reclaim;
+    f->remaining_reclaim -= take;
+    out->reclaimed_pages = take;
+    if (take > 0) {
+        __atomic_add_fetch(&g_host_fpa_free_pages, take, __ATOMIC_ACQ_REL);
+    }
+    return 0;
+}
+
+void init_fake(fake_host* f, uint32_t id)
+{
+    std::memset(reinterpret_cast<void*>(f), 0, sizeof(*f));
+    f->id = id;
+    f->host.refcount = 1;
+    f->host.klass = CONTENT_ANON;
+    f->host.ops = &g_fake_ops;
+    f->tree.host = &f->host;
+    f->tree.klass = static_cast<uint8_t>(CONTENT_ANON);
+    f->tree.reclaim_policy = CONTENT_RECLAIM_SWAPOUT;
+    check(ummu_content_tree_publish(&f->tree), "publish fake host tree");
+}
+
+void destroy_fake(fake_host* f)
+{
+    ummu_content_tree_unpublish(&f->tree);
+    f->host.refcount = 0;
+}
+
+fake_host g_h1{}, g_h2{}, g_h3{};
+
+void test_no_pressure_no_call()
+{
+    kswapd_test_reset();
+    vm_pressure_test_reset();
+    g_host_fpa_total_pages = 1000;
+    vm_pressure_init();
+    vm_pressure_test_set_watermarks(100, 200);
+
+    init_fake(&g_h1, 1);
+    g_h1.remaining_reclaim = 100;
+    g_host_fpa_free_pages = 500; /* > high，无压力 */
+    kswapd_test_reset();
+    check(kswapd_shrink_cycle() == 0, "shrink cycle no-pressure rc0");
+    kswapd_stats st{};
+    kswapd_stats_read(&st);
+    check_u64(st.host_calls, 0, "no pressure => zero mem_wiring calls");
+    check_u64(g_h1.calls, 0, "fake host untouched without pressure");
+    check_u64(g_host_fpa_free_pages, 500, "free unchanged");
+    destroy_fake(&g_h1);
+}
+
+void test_budget_deficit_cap_and_stop_high()
+{
+    kswapd_test_reset();
+    vm_pressure_test_reset();
+    g_host_fpa_total_pages = 1000;
+    vm_pressure_init();
+    vm_pressure_test_set_watermarks(100, 140);
+
+    init_fake(&g_h1, 1);
+    g_h1.remaining_reclaim = 100;
+    g_host_fpa_free_pages = 90; /* <= low；defect high-free=50 */
+    kswapd_test_reset();
+    check(kswapd_shrink_cycle() == 0, "shrink cycle deficit rc0");
+    kswapd_stats st{};
+    kswapd_stats_read(&st);
+    check_u64(g_host_fpa_free_pages, 140, "stops exactly at high watermark");
+    check_u64(st.reclaimed_pages, 50, "reclaimed exactly deficit 50");
+    check(g_h1.calls == 2, "two batches (32 then 18) for deficit 50");
+    check_u64(g_h1.budgets[0], 32, "first budget capped at batch 32");
+    check_u64(g_h1.budgets[1], 18, "re-sampled remaining 18 (global deficit cap)");
+    destroy_fake(&g_h1);
+}
+
+void test_rotation_two_hosts()
+{
+    kswapd_test_reset();
+    vm_pressure_test_reset();
+    g_host_fpa_total_pages = 1000;
+    vm_pressure_init();
+    vm_pressure_test_set_watermarks(100, 164);
+
+    init_fake(&g_h1, 11);
+    init_fake(&g_h2, 22);
+    g_h1.remaining_reclaim = 100;
+    g_h2.remaining_reclaim = 100;
+    g_host_fpa_free_pages = 100;
+    kswapd_test_reset();
+    check(kswapd_shrink_cycle() == 0, "rotation shrink rc0");
+    check_u64(g_host_fpa_free_pages, 164, "rotation stops at high");
+    check(g_h1.calls >= 1 && g_h2.calls >= 1,
+          "both live hosts visited in batch rotation");
+    check_u64(g_h1.budgets[0], 32, "host1 budget 32");
+    check_u64(g_h2.budgets[0], 32, "host2 budget 32");
+    destroy_fake(&g_h1);
+    destroy_fake(&g_h2);
+}
+
+void test_empty_tree_skip()
+{
+    kswapd_test_reset();
+    vm_pressure_test_reset();
+    g_host_fpa_total_pages = 1000;
+    vm_pressure_init();
+    vm_pressure_test_set_watermarks(100, 140);
+
+    init_fake(&g_h3, 33);
+    g_h3.scanned = 10;         /* >= threshold 8 */
+    g_h3.remaining_reclaim = 0; /* reclaimed 0 = 空转树 */
+    g_host_fpa_free_pages = 90;
+    kswapd_test_reset();
+    check(kswapd_shrink_cycle() == 0, "empty shrink rc0");
+    kswapd_stats st{};
+    kswapd_stats_read(&st);
+    check_u64(st.empty_skips, 1, "empty tree counted once (skip round)");
+    check(g_h3.calls >= 1, "empty tree attempted once in rotation");
+    check_u64(g_host_fpa_free_pages, 90, "free unchanged on empty tree");
+    /* 无产出立即结束周期，不忙等：后续调用是新一次显式 cycle。 */
+    check(st.rounds >= 1, "round recorded");
+    destroy_fake(&g_h3);
+}
+
+void test_registry_scan_rotation_and_liveness()
+{
+    kswapd_test_reset();
+    init_fake(&g_h1, 41);
+    init_fake(&g_h2, 42);
+    fake_host dead{};
+    init_fake(&dead, 43);
+    dead.host.dying = 1;       /* dying 应被 host_ref 拒绝 */
+    fake_host zero_anon{};
+    init_fake(&zero_anon, 44);
+    zero_anon.host.refcount = 0; /* ANON refcount 0→1 拒绝 */
+
+    ummu_tree_cursor cur{};
+    ummu_tree_cursor_reset(&cur);
+    uint32_t seen1 = 0, seen2 = 0, seen_dead = 0, seen_zero = 0;
+    bool done = false;
+    for (int guard = 0; guard < 1000 && !done; ++guard) {
+        content_host_t* out[1] = {};
+        uint32_t n = 0;
+        check(ummu_tree_registry_scan(&cur, out, 1, &n, &done) == 0,
+              "scan cap=1 rc0");
+        for (uint32_t i = 0; i < n; ++i) {
+            fake_host* f = reinterpret_cast<fake_host*>(out[i]);
+            if (f == &g_h1) ++seen1;
+            else if (f == &g_h2) ++seen2;
+            else if (f == &dead) ++seen_dead;
+            else if (f == &zero_anon) ++seen_zero;
+            check(out[i]->refcount >= 2, "scan took temporary host ref");
+            (void)ummu_host_put(out[i]);
+            check(out[i]->refcount == 1, "host_put released temp ref");
+        }
+        if (n == 0 && !done) continue;
+    }
+    check(done, "scan rotation completed");
+    check_u64(seen1, 1, "host1 visited once per rotation");
+    check_u64(seen2, 1, "host2 visited once per rotation");
+    check_u64(seen_dead, 0, "dying host refused by scan");
+    check_u64(seen_zero, 0, "anon refcount0 host refused by scan");
+
+    destroy_fake(&g_h1);
+    destroy_fake(&g_h2);
+    destroy_fake(&dead);
+    destroy_fake(&zero_anon);
+}
+
+} // namespace
+
+int main()
+{
+    ummu_init();
+    check(ummu_tree_registry_init(64) == 0, "tree registry init");
+    test_no_pressure_no_call();
+    test_budget_deficit_cap_and_stop_high();
+    test_rotation_two_hosts();
+    test_empty_tree_skip();
+    test_registry_scan_rotation_and_liveness();
+    std::printf("##PHASE7_KSWAPD_HOST_RESULT## pass=%d fail=%d\n",
+                g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

@@ -404,3 +404,36 @@ static_assert(offsetof(host_fixture_t, tree) == sizeof(content_host_t));
   默认或测试构建分支（保留为后续专门破坏性实验项），改为用宿主假 AS 的 disable/
   invalidate 顺序钩子与 TCG 真页表/多 AS 轮次验证同步路径。
 
+
+
+## 阶段 7 测试落地（2026-12-22）
+
+- 宿主 `tests/host/phase7_pressure_host_test.cpp`（`run_phase7_pressure_host`）：
+  `vm_watermark_compute`（10/20、小容量保底、非法 pct/low>=high 拒绝）；
+  `vm_pressure_init` 从 FPA total 计算；notify 仅在 free<=low bump/pop；真实阻塞版
+  `block_if_equal`（cv）验证等待者睡下被 alloc 通知唤醒且无超时；先 notify 后 wait
+  不丢唤醒。
+- 宿主 `tests/host/phase7_vmstat_host_test.cpp`（`run_phase7_vmstat_host`）：
+  chunk_dma_begin/end Writeback（RESIDENT 计、SWAPPED 换入不计）；chunk_account
+  的 Cached/Dirty/swapout/swapin/删除回扣（INODE/BLOCK Cached、ANON 不计 Cached
+  仍计 Dirty）；vm_stat 页/字节换算与 SwapCached=0；碎片化多 interval swap fixture
+  的 swapon SwapTotal/Free、mem_wiring swapout（pswpout/kswapd_steal/SwapFree）、
+  被动换入（pswpin/SwapFree）与 `swap_global_reconcile`（BCB 位图/free_slots/
+  inflight/io_pool/vm_stat 对账）。
+- 宿主 `tests/host/phase7_kswapd_host_test.cpp`（`run_phase7_kswapd_host`）：
+  无压力零 `mem_wiring` 调用；预算全局缺口上限（high-free=50 → 32 再 18 页，
+  精确停 high 不超收）；双树轮转都获预算；空转树（scanned>=8 & reclaimed=0）
+  本轮跳过不忙等；`ummu_tree_registry_scan` cap=1 轮转/引用保活/dying 与 ANON
+  refcount0 拒绝。
+- 运行期 `src/tests/swap_runtime_test.cpp` 新增 kshell `kswapdtest`：
+  惰性 `kswapd_start`（无 active storage 时用 RAM 碎片化多 interval fixture），
+  保存水位后把 low/high 收到当前 free 附近；无压力窗口确认 reclaimed 不变；两次
+  真实 FPA alloc 触发低水位 → 有界等待 free>=high，断言 wakeups/rounds/reclaimed/
+  kswapd_steal/pswpout 增量；校验 8 页数据（被 kswapd 换出的页触发真实被动换入并
+  验 pswpin，未选中本树时显式做一次 swapout/swapin 覆盖 pswpin）；清理时把临时
+  storage 所有 SWAPPED chunk 换回后 swapoff；成功打印 `KSWAPD_LOW_PRESSURE_OK` 与
+  `SWAPTEST_KSWAPD_OK`。TCG 验收命令：
+  `scripts/run/run-ci.sh --accel tcg --cmd kswapdtest --cmd swaptest --cmd vmstat --cmd swapcheck --cmd meminfo`
+  （及 `tcg-trace.sh --timeout 90` 验证无 swap 默认 boot 不变）。
+- 观测：`meminfo` 追加 `=== VM ===` 段（原三段兼容）；`vmstat` 输出 pswpin/
+  pswpout/kswapd_steal；`swapcheck` 只读对账失败返回 -EIO。
