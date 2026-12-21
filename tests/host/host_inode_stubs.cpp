@@ -31,28 +31,60 @@ uint64_t main_window_vbase = 0;
 int g_host_fpa_frames_outstanding = 0;
 uint64_t g_host_fpa_free_calls = 0;
 
+/* 0.2.3 阶段 3 swap 引擎宿主测试：可控失败注入 + 观测（默认不生效）。 */
+int g_host_fpa_fail_at = 0;                 /* 1 起第 N 次 alloc 失败；0=关 */
+int g_host_fpa_fail_rc = -ENOMEM;
+uint64_t g_host_fpa_alloc_calls = 0;
+uint64_t g_host_fpa_outstanding_bytes = 0;
+uint64_t g_host_fpa_bad_frees = 0;
+page_state_t g_host_fpa_last_page_state = page_state_t::free;
+uint64_t g_host_fpa_last_alloc_size = 0;
+uint64_t g_host_fpa_last_free_size = 0;
+uint8_t g_host_fpa_last_exact_alloc = 0;
+uint8_t g_host_fpa_last_exact_free = 0;
+
 int FreePagesAllocator::alloc(uint64_t size, buddy_alloc_params params,
                               page_state_t interval_type, phyaddr_t* out_base)
 {
-    (void)params;
-    (void)interval_type;
     if (out_base == nullptr) return -EINVAL;
     *out_base = 0;
     if (size == 0) return -EINVAL;
+    const uint64_t call = __atomic_add_fetch(&g_host_fpa_alloc_calls, 1,
+                                             __ATOMIC_RELAXED);
+    if (g_host_fpa_fail_at > 0 &&
+        call == static_cast<uint64_t>(g_host_fpa_fail_at)) {
+        return g_host_fpa_fail_rc;
+    }
     void* p = nullptr;
     if (posix_memalign(&p, 4096, static_cast<size_t>(size)) != 0)
         return -ENOMEM;
+    g_host_fpa_last_page_state = interval_type;
+    g_host_fpa_last_alloc_size = size;
+    g_host_fpa_last_exact_alloc = params.exact_alloc ? 1 : 0;
     __atomic_add_fetch(&g_host_fpa_frames_outstanding, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_host_fpa_outstanding_bytes, size, __ATOMIC_RELAXED);
     *out_base = static_cast<phyaddr_t>(reinterpret_cast<uintptr_t>(p));
     return 0;
 }
 
 int FreePagesAllocator::free(phyaddr_t base, uint64_t size, bool exact)
 {
-    (void)size;
-    (void)exact;
     if (base == 0) return 0;
     __atomic_add_fetch(&g_host_fpa_free_calls, 1, __ATOMIC_RELAXED);
+    g_host_fpa_last_free_size = size;
+    g_host_fpa_last_exact_free = exact ? 1 : 0;
+    if (size == 0) {
+        __atomic_add_fetch(&g_host_fpa_bad_frees, 1, __ATOMIC_RELAXED);
+        return -EINVAL;
+    }
+    const uint64_t ob =
+        __atomic_load_n(&g_host_fpa_outstanding_bytes, __ATOMIC_RELAXED);
+    if (ob < size) {
+        __atomic_add_fetch(&g_host_fpa_bad_frees, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_host_fpa_outstanding_bytes, 0, __ATOMIC_RELAXED);
+    } else {
+        __atomic_sub_fetch(&g_host_fpa_outstanding_bytes, size, __ATOMIC_RELAXED);
+    }
     std::free(reinterpret_cast<void*>(static_cast<uintptr_t>(base)));
     __atomic_sub_fetch(&g_host_fpa_frames_outstanding, 1, __ATOMIC_RELAXED);
     return 0;

@@ -1,0 +1,1115 @@
+/*
+ * ummu/swap.cpp — swap 引擎核心（0.2.3 阶段 3，draft）
+ *
+ * 负责：
+ *   · swap_interval_t 排序/校验/连续逻辑槽域映射（slot 0 保留 8B 头）；
+ *   · swap_alloc_engine = BCB_fnd_V5 护栏包装（4K 槽号 <-> BCB offset，槽 0
+ *     与尾部保留、四道释放护栏）；
+ *   · global_swap_storages[64] / area_id 登记/注销；
+ *   · swap_io_pool 预分配 IO 槽 + 外部 swap_bio 两阶段 async/wait；
+ *   · 跨 interval + max_hw_bytes 预分段（每段单片内联，回收路径零堆分配）；
+ *   · gendisk 区间登记树（零分配侵入红黑树，只查重叠、不合并）。
+ *
+ * 锁纪律（同 commit 同步 Docs/LockDiscipline.md）：
+ *   · global_swap_storages_lock / swap_storage_t::lock / gendisk::window_lock
+ *     都是叶锁，互不嵌套；
+ *   · host.lock 与 storage lock 不嵌套：先 host.lock 置/清 latch，放锁后
+ *     再取 storage lock 做槽/池/计数；I/O 提交/wait 与 FPA 一律在锁外；
+ *   · swap*_async/wait 线程态 IF=1；异步接口 fail-fast（不阻塞等池槽），
+ *     池瞬时占用/无连续段返回 -EBUSY，请求本身超池容量返回 -ENOMEM。
+ */
+#include "ummu/swap.hpp"
+#include "ummu/host.h"
+#include "ummu/content_tree.h"
+#include "memory/FreePagesAllocator.h"
+#include "memory/main_phyaddr_access_window.h"
+
+#include <cerrno>
+#include <cstdint>
+#include <new>
+
+static_assert(alignof(kblk::bio) <= alignof(uint64_t),
+              "kblk::bio raw pool must remain 8-byte aligned");
+static_assert(sizeof(ummu::swap_detail::interval_desc_t) > 0,
+              "swap internal header must be visible");
+
+/* ── 全局 storage 表 ─────────────────────────────────────────────────── */
+swap_storage_t* global_swap_storages[SWAP_MAX_STORAGES] = {};
+spinlock_cpp_t global_swap_storages_lock;
+
+namespace {
+
+constexpr uint64_t kSlotBytes = SWAP_SLOT_BYTES; /* 4096 */
+
+inline uint64_t order_bytes(uint8_t order)
+{
+    return kSlotBytes << order;
+}
+
+inline bool valid_order(uint8_t order)
+{
+    return order < 52; /* 2^51 * 4K 仍可放进 uint64；实际受 FPA/BCB 限制 */
+}
+
+inline int kblk_errno(kblk::status st)
+{
+    (void)st;
+    return -EIO;
+}
+
+inline uint64_t pool_words_for_slots(uint32_t slots)
+{
+    return (static_cast<uint64_t>(slots) + 7ull) >> 3;
+}
+
+inline bool pool_bit_get(const uint8_t* bm, uint64_t i)
+{
+    return ((bm[i >> 3] >> (i & 7)) & 1u) != 0;
+}
+
+inline void pool_bit_set(uint8_t* bm, uint64_t i, bool on)
+{
+    const uint8_t mask = static_cast<uint8_t>(1u << (i & 7));
+    if (on)
+        bm[i >> 3] = static_cast<uint8_t>(bm[i >> 3] | mask);
+    else
+        bm[i >> 3] = static_cast<uint8_t>(bm[i >> 3] & ~mask);
+}
+
+inline uint8_t free_area_id_locked()
+{
+    for (uint32_t i = 0; i < SWAP_MAX_STORAGES; ++i) {
+        if (global_swap_storages[i] == nullptr)
+            return static_cast<uint8_t>(i);
+    }
+    return 0xFF;
+}
+
+/* 读/校验/首次写入逻辑槽 0 的 8B 引擎头（位于第一 interval 的起始 LBA）。
+ * 使用一张临时 FPA 页做块层读改写；Linux swap 头由外部 mkswap 生成，
+ * 引擎不触碰 1024/4086 等字段。全 0 才写入引擎头，否则必须匹配。 */
+int prepare_slot0_header(const ummu::swap_detail::interval_desc_t& first)
+{
+    phyaddr_t page = 0;
+    const int arc = FreePagesAllocator::alloc(
+        kSlotBytes, BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, &page);
+    if (arc < 0 || page == 0) return -ENOMEM;
+
+    uint8_t* buf = reinterpret_cast<uint8_t*>(
+        static_cast<uintptr_t>(PHYACC_VA(page)));
+    kblk::pbuf_t pbuf{page, kSlotBytes};
+
+    int ret = 0;
+    kblk::bio rb(*first.blk, kblk::op::read, first.in_blk_base_lba, 1, pbuf);
+    kblk::status st = rb.submit();
+    if (st == kblk::status::ok) st = rb.wait();
+    else (void)rb.wait();
+    if (st != kblk::status::ok) {
+        ret = -EIO;
+        goto done;
+    }
+
+    if (ummu::swap_detail::header_is_zero(buf)) {
+        ummu::swap_detail::header_encode(buf);
+        kblk::bio wb(*first.blk, kblk::op::write, first.in_blk_base_lba, 1, pbuf);
+        st = wb.submit();
+        if (st == kblk::status::ok) st = wb.wait();
+        else (void)wb.wait();
+        if (st != kblk::status::ok) {
+            ret = -EIO;
+            goto done;
+        }
+    } else if (!ummu::swap_detail::header_valid(buf)) {
+        ret = -EINVAL;
+    }
+
+done:
+    (void)FreePagesAllocator::free(page, kSlotBytes, /*exact=*/true);
+    return ret;
+}
+
+} // namespace
+
+/* ── swap_storage_t 生命周期 ─────────────────────────────────────────── */
+
+swap_storage_t::swap_storage_t() = default;
+
+swap_storage_t::~swap_storage_t()
+{
+    /* 契约：析构前必须已 swapoff 且无在途请求。析构只释放自身内存资源，
+     * 不触碰 global_swap_storages / gendisk 登记树等业务状态。 */
+    destroy_io_pool();
+    destroy_alloc_engine();
+    delete[] intervals;
+    delete[] window_regs;
+    intervals = nullptr;
+    window_regs = nullptr;
+    intervals_count = 0;
+    registered_windows_ = 0;
+}
+
+/* ── 槽分配引擎包装 ──────────────────────────────────────────────────── */
+
+int swap_storage_t::build_alloc_engine()
+{
+    if (pages_count_ == 0) return -EINVAL;
+    const uint8_t m = ummu::swap_detail::calc_model_order(pages_count_);
+    if (m >= 63) return -EINVAL;
+    const uint64_t words = ummu::swap_detail::alloc_bitmap_words(m);
+    if (words == 0) return -EINVAL;
+
+    uint64_t* bm = new uint64_t[words];
+    if (bm == nullptr) return -ENOMEM;
+    if (!ummu::swap_detail::init_alloc_bitmap(bm, words, m, pages_count_)) {
+        delete[] bm;
+        return -EINVAL;
+    }
+
+    alloc_engine.fnd.inherit_init(reinterpret_cast<vaddr_t>(bm), m);
+    const loc_code_t lc = alloc_engine.fnd.fold_up_from_leaves();
+    if (lc != 0) {
+        delete[] bm;
+        alloc_engine = swap_alloc_engine{};
+        return -EIO;
+    }
+
+    alloc_engine.bitmap = reinterpret_cast<uint8_t*>(bm);
+    alloc_engine.model_order = m;
+    alloc_engine.usable_lo = 1; /* 逻辑槽 0 保留 */
+    alloc_engine.usable_hi = pages_count_;
+    return 0;
+}
+
+void swap_storage_t::destroy_alloc_engine()
+{
+    if (alloc_engine.bitmap != nullptr) {
+        delete[] reinterpret_cast<uint64_t*>(alloc_engine.bitmap);
+        alloc_engine.bitmap = nullptr;
+    }
+    alloc_engine.fnd = BCB_fnd_V5{};
+    alloc_engine.model_order = 0;
+    alloc_engine.usable_lo = 0;
+    alloc_engine.usable_hi = 0;
+}
+
+int swap_storage_t::alloc_slot(uint8_t order, uint64_t* out_base_slot)
+{
+    /* 调用方持 storage.lock；free_slots_ 与分配器同临界区更新。 */
+    const int rc = ummu::swap_detail::alloc_slot(alloc_engine.fnd,
+                                                 alloc_engine.model_order,
+                                                 alloc_engine.usable_lo,
+                                                 alloc_engine.usable_hi,
+                                                 order, out_base_slot);
+    if (rc != 0) return rc;
+    const uint64_t slots = 1ull << order;
+    if (free_slots_ < slots) {
+        (void)ummu::swap_detail::free_slot(alloc_engine.fnd,
+                                           alloc_engine.model_order,
+                                           alloc_engine.usable_lo,
+                                           alloc_engine.usable_hi,
+                                           order, *out_base_slot);
+        *out_base_slot = 0;
+        return -EIO;
+    }
+    free_slots_ -= slots;
+    return 0;
+}
+
+int swap_storage_t::free_slot(uint8_t order, uint64_t base_slot)
+{
+    const int rc = ummu::swap_detail::free_slot(alloc_engine.fnd,
+                                                alloc_engine.model_order,
+                                                alloc_engine.usable_lo,
+                                                alloc_engine.usable_hi,
+                                                order, base_slot);
+    if (rc != 0) return rc;
+    free_slots_ += (1ull << order);
+    return 0;
+}
+
+int swap_storage_t::resolve_interval(uint64_t slot,
+                                     kblk::block_device** out_blk,
+                                     uint64_t* out_lba,
+                                     uint64_t* out_max_lba)
+{
+    return ummu::swap_detail::resolve_slot(intervals, intervals_count, slot,
+                                           out_blk, out_lba, out_max_lba);
+}
+
+/* ── IO 槽池 ─────────────────────────────────────────────────────────── */
+
+int swap_storage_t::init_io_pool()
+{
+    const uint32_t n = io_pool.bio_pool_size;
+    if (n == 0) return -EINVAL;
+
+    const uint64_t bytes = static_cast<uint64_t>(n) * sizeof(kblk::bio);
+    const uint64_t words = (bytes + 7ull) >> 3;
+    uint64_t* raw = new uint64_t[words];
+    if (raw == nullptr) return -ENOMEM;
+
+    kblk::bio** ptrs = new kblk::bio*[n];
+    if (ptrs == nullptr) {
+        delete[] raw;
+        return -ENOMEM;
+    }
+    const uint64_t bm_bytes = pool_words_for_slots(n);
+    uint8_t* bm = new uint8_t[bm_bytes];
+    if (bm == nullptr) {
+        delete[] ptrs;
+        delete[] raw;
+        return -ENOMEM;
+    }
+    __builtin_memset(bm, 0, bm_bytes);
+
+    io_pool.bio_pool = reinterpret_cast<kblk::bio*>(raw);
+    io_pool.bio_ptrs_pool = ptrs;
+    io_pool.slot_bitmap = bm;
+    for (uint32_t i = 0; i < n; ++i)
+        io_pool.bio_ptrs_pool[i] = &io_pool.bio_pool[i];
+    return 0;
+}
+
+void swap_storage_t::destroy_io_pool()
+{
+    if (io_pool.bio_pool != nullptr) {
+        delete[] reinterpret_cast<uint64_t*>(io_pool.bio_pool);
+        io_pool.bio_pool = nullptr;
+    }
+    if (io_pool.bio_ptrs_pool != nullptr) {
+        delete[] io_pool.bio_ptrs_pool;
+        io_pool.bio_ptrs_pool = nullptr;
+    }
+    if (io_pool.slot_bitmap != nullptr) {
+        delete[] io_pool.slot_bitmap;
+        io_pool.slot_bitmap = nullptr;
+    }
+    io_pool.bio_pool_size = 0;
+}
+
+/* 调用方持 storage.lock。token 编码 (start << 32) | count（count>0 ⇒ 非 0）。 */
+void* swap_storage_t::acquire_io_slot(swap_bio* bio)
+{
+    if (bio == nullptr || io_pool.slot_bitmap == nullptr ||
+        io_pool.bio_ptrs_pool == nullptr || io_pool.bio_pool == nullptr)
+        return nullptr;
+    const uint64_t need = bio->bio_count;
+    const uint64_t cap = io_pool.bio_pool_size;
+    if (need == 0 || need > cap) return nullptr;
+
+    for (uint64_t start = 0; start + need <= cap; ++start) {
+        bool free = true;
+        for (uint64_t k = 0; k < need; ++k) {
+            if (pool_bit_get(io_pool.slot_bitmap, start + k)) {
+                free = false;
+                break;
+            }
+        }
+        if (!free) continue;
+        for (uint64_t k = 0; k < need; ++k)
+            pool_bit_set(io_pool.slot_bitmap, start + k, true);
+        bio->bios = &io_pool.bio_ptrs_pool[start];
+        const uintptr_t tok =
+            (static_cast<uintptr_t>(start) << 32) |
+            static_cast<uintptr_t>(need);
+        bio->io_token = reinterpret_cast<void*>(tok);
+        return bio->io_token;
+    }
+    return nullptr;
+}
+
+/* 调用方持 storage.lock。 */
+void swap_storage_t::release_io_slot(void* slot)
+{
+    if (slot == nullptr || io_pool.slot_bitmap == nullptr) return;
+    const uintptr_t tok = reinterpret_cast<uintptr_t>(slot);
+    const uint64_t start = static_cast<uint64_t>(tok >> 32);
+    const uint64_t count = static_cast<uint64_t>(tok & 0xFFFFFFFFull);
+    const uint64_t cap = io_pool.bio_pool_size;
+    if (count == 0 || start > cap || count > cap - start) return;
+    for (uint64_t k = 0; k < count; ++k)
+        pool_bit_set(io_pool.slot_bitmap, start + k, false);
+}
+
+void swap_storage_t::destroy_bios_(swap_bio* bio)
+{
+    if (bio == nullptr) return;
+    if (bio->bios != nullptr) {
+        for (uint32_t i = 0; i < bio->bio_count; ++i) {
+            if (bio->bios[i] != nullptr)
+                bio->bios[i]->~bio();
+        }
+    }
+    void* tok = bio->io_token;
+    if (tok != nullptr) {
+        spinlock_interrupt_about_guard g(lock);
+        release_io_slot(tok);
+    }
+    bio->io_token = nullptr;
+    bio->bios = nullptr;
+}
+
+/*
+ * 预分段构造全部 kblk::bio 并逐个 submit（锁外调用）。
+ * 任一步失败：排干已提交（含当前失败 bio 的在飞片）后返回 -EIO，调用方负责
+ * destroy_bios_（析构已构造对象 + 归还池槽）、回滚槽/帧/latch。
+ */
+int swap_storage_t::submit_all_(swap_bio* bio)
+{
+    if (bio == nullptr || bio->bios == nullptr || bio->bio_count == 0)
+        return -EIO;
+
+    ummu::swap_detail::segment_cursor_t cur{};
+    int rc = ummu::swap_detail::segment_cursor_init(
+        intervals, intervals_count, bio->base_slot, bio->order,
+        bio->paddr, &cur);
+    if (rc != 0) return -EIO;
+
+    const kblk::op op = (bio->dir == swap_bio_dir::out) ? kblk::op::write
+                                                        : kblk::op::read;
+    uint32_t built = 0;
+    for (;;) {
+        if (built >= bio->bio_count) break;
+        ummu::swap_detail::bio_segment_t seg{};
+        if (!ummu::swap_detail::segment_next(&cur, &seg)) {
+            /* 逻辑上 count_bios 已校验过同一路径；保守地按已构造数清理。 */
+            bio->bio_count = built;
+            return -EIO;
+        }
+        kblk::bio* dst = bio->bios[built];
+        if (dst == nullptr) {
+            bio->bio_count = built;
+            return -EIO;
+        }
+        kblk::pbuf_t pbuf{seg.paddr, seg.bytes};
+        new (dst) kblk::bio(*seg.blk, op, seg.lba, seg.blocks, pbuf);
+        ++built;
+    }
+    if (built != bio->bio_count) {
+        bio->bio_count = built;
+        return -EIO;
+    }
+
+    bio->submitted = 0;
+    for (uint32_t i = 0; i < bio->bio_count; ++i) {
+        const kblk::status st = bio->bios[i]->submit();
+        if (st == kblk::status::ok) {
+            ++bio->submitted;
+            continue;
+        }
+        /* 排干：当前失败 bio 可能仍有已投出的片；之前已提交的也全部 wait。 */
+        (void)bio->bios[i]->wait();
+        for (uint32_t j = 0; j < i; ++j)
+            (void)bio->bios[j]->wait();
+        return kblk_errno(st);
+    }
+    return 0;
+}
+
+int swap_storage_t::wait_all_(swap_bio* bio)
+{
+    if (bio == nullptr || bio->bios == nullptr) return -EINVAL;
+    int first = 0;
+    for (uint32_t i = 0; i < bio->bio_count; ++i) {
+        const kblk::status st = bio->bios[i]->wait();
+        if (st != kblk::status::ok && first == 0)
+            first = kblk_errno(st);
+    }
+    bio->status = first;
+    return first;
+}
+
+/* ── swapon ──────────────────────────────────────────────────────────── */
+
+int swap_storage_t::swapon(const Ktemplats::list_doubly<swap_interval_t>& swap_intervals,
+                           uint32_t bio_pool_size)
+{
+    if (bio_pool_size == 0) return -EINVAL;
+    {
+        spinlock_interrupt_about_guard g(lock);
+        if (active_) return -EINVAL;
+    }
+
+    /* list_doubly 仅提供非 const begin/end；这里只做只读遍历。 */
+    Ktemplats::list_doubly<swap_interval_t>& l =
+        const_cast<Ktemplats::list_doubly<swap_interval_t>&>(swap_intervals);
+    uint32_t n = 0;
+    for (auto it = l.begin(); it != l.end(); ++it) {
+        if (n == 0xFFFFFFFFu) return -EINVAL;
+        ++n;
+    }
+    if (n == 0) return -EINVAL;
+
+    ummu::swap_detail::interval_desc_t* ivs =
+        new ummu::swap_detail::interval_desc_t[n];
+    if (ivs == nullptr) return -ENOMEM;
+    uint32_t i = 0;
+    int rc = 0;
+    for (auto it = l.begin(); it != l.end(); ++it, ++i) {
+        rc = ummu::swap_detail::validate_interval(
+            (*it).blk, (*it).pages_count, (*it).in_blk_base_lba, &ivs[i]);
+        if (rc != 0) {
+            delete[] ivs;
+            return rc;
+        }
+    }
+
+    ummu::swap_detail::sort_intervals(ivs, n);
+    uint64_t total_pages = 0;
+    rc = ummu::swap_detail::finalize_intervals(ivs, n, &total_pages);
+    if (rc != 0) {
+        delete[] ivs;
+        return rc;
+    }
+
+    /* 头校验/写入在资源分配前完成；失败不改任何全局/窗口状态。 */
+    rc = prepare_slot0_header(ivs[0]);
+    if (rc != 0) {
+        delete[] ivs;
+        return rc;
+    }
+
+    intervals = ivs;
+    intervals_count = n;
+    pages_count_ = total_pages;
+    free_slots_ = total_pages > 0 ? total_pages - 1 : 0;
+    in_storage_chunks_ = 0;
+    swap_in_pages_ = 0;
+    swap_out_pages_ = 0;
+    inflight_count_ = 0;
+    io_pool.bio_pool_size = bio_pool_size;
+
+    auto cleanup_partial = [this]() {
+        for (uint32_t k = 0; k < registered_windows_; ++k) {
+            if (intervals != nullptr && window_regs != nullptr &&
+                intervals[k].blk != nullptr &&
+                intervals[k].blk->disk() != nullptr) {
+                (void)intervals[k].blk->disk()->window_unregister(window_regs[k]);
+            }
+        }
+        registered_windows_ = 0;
+        destroy_io_pool();
+        destroy_alloc_engine();
+        delete[] intervals;
+        delete[] window_regs;
+        intervals = nullptr;
+        window_regs = nullptr;
+        intervals_count = 0;
+        pages_count_ = 0;
+        free_slots_ = 0;
+        in_storage_chunks_ = 0;
+        swap_in_pages_ = 0;
+        swap_out_pages_ = 0;
+        inflight_count_ = 0;
+        active_ = false;
+        swapoff_in_progress = false;
+        area_id_ = 0xFF;
+    };
+
+    /* gendisk 区间登记项（一 interval 一项，数组随 storage 存活）。 */
+    window_regs = new kblk::gendisk_window_reg[n]();
+    if (window_regs == nullptr) {
+        cleanup_partial();
+        return -ENOMEM;
+    }
+    for (uint32_t k = 0; k < n; ++k) {
+        window_regs[k].start_lba = intervals[k].disk_start_lba;
+        window_regs[k].nr_lbas = intervals[k].disk_nr_lbas;
+        window_regs[k].kind = kblk::gendisk_window_kind::swap;
+        window_regs[k].owner = this;
+    }
+
+    rc = build_alloc_engine();
+    if (rc != 0) {
+        cleanup_partial();
+        return rc;
+    }
+    rc = init_io_pool();
+    if (rc != 0) {
+        cleanup_partial();
+        return rc;
+    }
+
+    /* 先对全部 interval 做一次无插入的重叠预检（含已有 claim 与输入间冲突）。 */
+    for (uint32_t k = 0; k < n; ++k) {
+        kblk::gendisk* disk = intervals[k].blk->disk();
+        rc = disk->window_check(window_regs[k].start_lba,
+                                window_regs[k].nr_lbas);
+        if (rc != 0) {
+            cleanup_partial();
+            return rc;
+        }
+    }
+    /* 原子登记：任一失败撤销已登记项。 */
+    for (uint32_t k = 0; k < n; ++k) {
+        kblk::gendisk* disk = intervals[k].blk->disk();
+        rc = disk->window_register(window_regs[k]);
+        if (rc != 0) {
+            cleanup_partial();
+            return rc;
+        }
+        ++registered_windows_;
+    }
+
+    /* 分配 area_id 并发布；并发抢同一个 id 时重试有限次。 */
+    bool published = false;
+    for (int tries = 0; tries < 4 && !published; ++tries) {
+        uint8_t id = 0xFF;
+        {
+            spinlock_interrupt_about_guard g(global_swap_storages_lock);
+            id = free_area_id_locked();
+        }
+        if (id == 0xFF) {
+            cleanup_partial();
+            return -EEXIST;
+        }
+        {
+            spinlock_interrupt_about_guard g(lock);
+            area_id_ = id;
+            active_ = true;
+            swapoff_in_progress = false;
+        }
+        bool ok = false;
+        {
+            spinlock_interrupt_about_guard g(global_swap_storages_lock);
+            if (global_swap_storages[id] == nullptr) {
+                global_swap_storages[id] = this;
+                ok = true;
+            }
+        }
+        if (ok) {
+            published = true;
+            break;
+        }
+        {
+            spinlock_interrupt_about_guard g(lock);
+            active_ = false;
+            area_id_ = 0xFF;
+        }
+    }
+    if (!published) {
+        cleanup_partial();
+        return -EEXIST;
+    }
+    return 0;
+}
+
+/* ── swapoff（阶段 3：空 storage 注销路径；全量换入排干后续阶段）────── */
+
+int swap_storage_t::swapoff()
+{
+    ummu::swap_detail::interval_desc_t* ivs = nullptr;
+    kblk::gendisk_window_reg* wins = nullptr;
+    uint32_t count = 0;
+    uint8_t id = 0xFF;
+    {
+        spinlock_interrupt_about_guard g(lock);
+        if (!active_) return -EINVAL;
+        if (swapoff_in_progress) return -EBUSY;
+        swapoff_in_progress = true;
+        if (in_storage_chunks_ != 0 || inflight_count_ != 0) {
+            /* 0.2.3 阶段 3 不落全量换入扫描/延迟提交（执行计划阶段 3 明确
+             * swapoff 暂不支持）；保持 chunk/槽/帧零变化，冻结失败后解冻。 */
+            swapoff_in_progress = false;
+            return -EBUSY;
+        }
+        active_ = false;
+        id = area_id_;
+        area_id_ = 0xFF;
+        count = intervals_count;
+        ivs = intervals;
+        wins = window_regs;
+        intervals = nullptr;
+        window_regs = nullptr;
+        intervals_count = 0;
+        registered_windows_ = 0;
+    }
+
+    if (id < SWAP_MAX_STORAGES) {
+        spinlock_interrupt_about_guard g(global_swap_storages_lock);
+        if (global_swap_storages[id] == this)
+            global_swap_storages[id] = nullptr;
+    }
+
+    int urc = 0;
+    for (uint32_t k = 0; k < count; ++k) {
+        if (ivs != nullptr && wins != nullptr && ivs[k].blk != nullptr &&
+            ivs[k].blk->disk() != nullptr) {
+            const int r = ivs[k].blk->disk()->window_unregister(wins[k]);
+            if (r != 0 && urc == 0) urc = r;
+        }
+    }
+
+    destroy_io_pool();
+    destroy_alloc_engine();
+    delete[] ivs;
+    delete[] wins;
+    {
+        spinlock_interrupt_about_guard g(lock);
+        pages_count_ = 0;
+        free_slots_ = 0;
+        in_storage_chunks_ = 0;
+        swap_in_pages_ = 0;
+        swap_out_pages_ = 0;
+        inflight_count_ = 0;
+        swapoff_in_progress = false;
+    }
+    return urc == 0 ? 0 : -EIO;
+}
+
+/* ── swapout_async / swapout_wait ───────────────────────────────────── */
+
+int swap_storage_t::swapout_async(swap_bio* bio)
+{
+    if (bio == nullptr || bio->c == nullptr || bio->host == nullptr)
+        return -EINVAL;
+    if (bio->dir != swap_bio_dir::out) return -EINVAL;
+    if (!valid_order(bio->order)) return -EINVAL;
+
+    chunk* c = bio->c;
+    content_host_t* h = bio->host;
+
+    {
+        spinlock_interrupt_about_guard g(lock);
+        if (!active_) return -EINVAL;
+        if (swapoff_in_progress) return -EBUSY;
+    }
+
+    uint32_t gen = 0;
+    uint64_t old_paddr = 0;
+    {
+        spinlock_interrupt_about_guard g(h->lock);
+        if (c->order() != bio->order) return -EINVAL;
+        if (c->state() == ummu::chunk_state::faulting) return -EBUSY;
+        if (c->state() == ummu::chunk_state::borrowed) return -EINVAL;
+        if (c->state() != ummu::chunk_state::resident) return -EINVAL;
+        if (c->has_flag(ummu::chunk_flags::kOnDma)) return -EBUSY;
+        if (c->pin_count != 0 || c->map_count != 0 || c->borrow_count != 0)
+            return -EBUSY;
+        if (c->real_address == 0) return -EINVAL;
+        if (!chunk_dma_begin(c, ummu::chunk_state::resident, &gen))
+            return -EBUSY;
+        old_paddr = c->real_address;
+    }
+
+    bio->owner = this;
+    bio->phase = swap_bio_phase::prepared;
+    bio->base_slot = 0;
+    bio->paddr = old_paddr;
+    bio->bio_count = 0;
+    bio->submitted = 0;
+    bio->dma_gen = gen;
+    bio->status = 0;
+    bio->bios = nullptr;
+    bio->io_token = nullptr;
+
+    uint64_t base_slot = 0;
+    int rc = 0;
+    {
+        spinlock_interrupt_about_guard g(lock);
+        if (!active_) rc = -EINVAL;
+        else if (swapoff_in_progress) rc = -EBUSY;
+        else {
+            rc = alloc_slot(bio->order, &base_slot);
+            if (rc == 0) ++inflight_count_;
+        }
+    }
+    if (rc != 0) {
+        spinlock_interrupt_about_guard g(h->lock);
+        (void)chunk_dma_end(c, gen);
+        bio->phase = swap_bio_phase::failed;
+        bio->status = rc;
+        return rc;
+    }
+    bio->base_slot = base_slot;
+
+    uint32_t bio_count = 0;
+    rc = ummu::swap_detail::count_bios(intervals, intervals_count,
+                                       base_slot, bio->order, &bio_count);
+    if (rc != 0 || bio_count == 0 ||
+        bio_count > io_pool.bio_pool_size) {
+        const int err = (rc != 0 || bio_count == 0) ? -EINVAL : -ENOMEM;
+        {
+            spinlock_interrupt_about_guard g(lock);
+            (void)free_slot(bio->order, base_slot);
+            if (inflight_count_ > 0) --inflight_count_;
+        }
+        {
+            spinlock_interrupt_about_guard g(h->lock);
+            (void)chunk_dma_end(c, gen);
+        }
+        bio->phase = swap_bio_phase::failed;
+        bio->status = err;
+        return err;
+    }
+    bio->bio_count = bio_count;
+
+    void* tok = nullptr;
+    {
+        spinlock_interrupt_about_guard g(lock);
+        if (!active_ || swapoff_in_progress) rc = -EBUSY;
+        else {
+            tok = acquire_io_slot(bio);
+            if (tok == nullptr) rc = -EBUSY;
+        }
+    }
+    if (tok == nullptr) {
+        const int err = rc != 0 ? rc : -EBUSY;
+        {
+            spinlock_interrupt_about_guard g(lock);
+            (void)free_slot(bio->order, base_slot);
+            if (inflight_count_ > 0) --inflight_count_;
+        }
+        {
+            spinlock_interrupt_about_guard g(h->lock);
+            (void)chunk_dma_end(c, gen);
+        }
+        bio->phase = swap_bio_phase::failed;
+        bio->status = err;
+        return err;
+    }
+
+    rc = submit_all_(bio);
+    if (rc != 0) {
+        destroy_bios_(bio);
+        {
+            spinlock_interrupt_about_guard g(lock);
+            (void)free_slot(bio->order, base_slot);
+            if (inflight_count_ > 0) --inflight_count_;
+        }
+        {
+            spinlock_interrupt_about_guard g(h->lock);
+            (void)chunk_dma_end(c, gen);
+        }
+        bio->phase = swap_bio_phase::failed;
+        bio->status = rc;
+        content_page_wake_all(content_host_tree(h));
+        return rc;
+    }
+
+    bio->phase = swap_bio_phase::submitted;
+    return 0;
+}
+
+int swap_storage_t::swapout_wait(swap_bio* bio)
+{
+    if (bio == nullptr || bio->owner != this ||
+        bio->phase != swap_bio_phase::submitted ||
+        bio->dir != swap_bio_dir::out)
+        return -EINVAL;
+
+    const int wr = wait_all_(bio);
+    chunk* c = bio->c;
+    content_host_t* h = bio->host;
+
+    if (wr != 0) {
+        /* I/O 失败：保持 RESIDENT/原 real_address，归还预留槽 + 清 latch。 */
+        {
+            spinlock_interrupt_about_guard g(h->lock);
+            (void)chunk_dma_end(c, bio->dma_gen);
+        }
+        {
+            spinlock_interrupt_about_guard g(lock);
+            (void)free_slot(bio->order, bio->base_slot);
+            if (inflight_count_ > 0) --inflight_count_;
+        }
+        destroy_bios_(bio);
+        content_page_wake_all(content_host_tree(h));
+        bio->phase = swap_bio_phase::failed;
+        bio->status = wr;
+        return wr;
+    }
+
+    const uint64_t slots = 1ull << bio->order;
+    const uint64_t bytes = order_bytes(bio->order);
+    /* 延迟提交（deferred commit）：全部 I/O 成功后才在 host.lock 内改
+     * real_address/state 并清 latch；之前 chunk 保持 RESIDENT。 */
+    bool committed = false;
+    {
+        spinlock_interrupt_about_guard g(h->lock);
+        if (c->state() == ummu::chunk_state::resident &&
+            c->has_flag(ummu::chunk_flags::kOnDma) &&
+            c->dma_gen == bio->dma_gen &&
+            c->real_address == bio->paddr) {
+            if (chunk_dma_end(c, bio->dma_gen)) {
+                c->real_address =
+                    swap_encode_slot(area_id_, bio->base_slot);
+                c->set_state(ummu::chunk_state::swapped);
+                committed = true;
+            }
+        }
+    }
+
+    if (!committed) {
+        /* 复核失败（不应发生）：不提交状态，归还预留槽，保留原帧。 */
+        {
+            spinlock_interrupt_about_guard g(lock);
+            (void)free_slot(bio->order, bio->base_slot);
+            if (inflight_count_ > 0) --inflight_count_;
+        }
+        destroy_bios_(bio);
+        content_page_wake_all(content_host_tree(h));
+        bio->phase = swap_bio_phase::failed;
+        bio->status = -EINVAL;
+        return -EINVAL;
+    }
+
+    {
+        spinlock_interrupt_about_guard g(lock);
+        ++in_storage_chunks_;
+        swap_out_pages_ += slots;
+        if (inflight_count_ > 0) --inflight_count_;
+    }
+    destroy_bios_(bio);
+
+    /* 锁外释放原物理帧（exact 配对）并唤醒等待者。 */
+    if (bio->paddr != 0)
+        (void)FreePagesAllocator::free(bio->paddr, bytes, /*exact=*/true);
+    content_page_wake_all(content_host_tree(h));
+    bio->phase = swap_bio_phase::done;
+    bio->status = 0;
+    return 0;
+}
+
+/* ── swapin_async / swapin_wait ──────────────────────────────────────── */
+
+int swap_storage_t::swapin_async(swap_bio* bio)
+{
+    if (bio == nullptr || bio->c == nullptr || bio->host == nullptr)
+        return -EINVAL;
+    if (bio->dir != swap_bio_dir::in) return -EINVAL;
+    if (!valid_order(bio->order)) return -EINVAL;
+
+    chunk* c = bio->c;
+    content_host_t* h = bio->host;
+
+    uint8_t area = 0xFF;
+    uint64_t total_slots = 0;
+    {
+        spinlock_interrupt_about_guard g(lock);
+        if (!active_) return -EINVAL;
+        if (swapoff_in_progress) return -EBUSY;
+        area = area_id_;
+        total_slots = pages_count_;
+    }
+
+    uint32_t gen = 0;
+    uint64_t base_slot = 0;
+    {
+        spinlock_interrupt_about_guard g(h->lock);
+        if (c->order() != bio->order) return -EINVAL;
+        if (c->state() != ummu::chunk_state::swapped) return -EINVAL;
+        if (c->has_flag(ummu::chunk_flags::kOnDma)) return -EBUSY;
+        if (swap_decode_area(c->real_address) != area) return -EINVAL;
+        base_slot = swap_decode_base_slot(c->real_address);
+        const uint64_t slots = 1ull << bio->order;
+        if (base_slot == 0 || base_slot > total_slots ||
+            slots > total_slots - base_slot ||
+            (base_slot & (slots - 1)) != 0)
+            return -EINVAL;
+        if (!chunk_dma_begin(c, ummu::chunk_state::swapped, &gen))
+            return -EBUSY;
+    }
+
+    bio->owner = this;
+    bio->phase = swap_bio_phase::prepared;
+    bio->base_slot = base_slot;
+    bio->paddr = 0;
+    bio->bio_count = 0;
+    bio->submitted = 0;
+    bio->dma_gen = gen;
+    bio->status = 0;
+    bio->bios = nullptr;
+    bio->io_token = nullptr;
+
+    int rc = 0;
+    {
+        spinlock_interrupt_about_guard g(lock);
+        if (!active_) rc = -EINVAL;
+        else if (swapoff_in_progress) rc = -EBUSY;
+        else if (alloc_engine.fnd.is_free(bio->order,
+                                          base_slot >> bio->order))
+            rc = -EINVAL; /* 槽必须仍被该 SWAPPED chunk 占用 */
+        else {
+            ++inflight_count_;
+        }
+    }
+    if (rc != 0) {
+        spinlock_interrupt_about_guard g(h->lock);
+        (void)chunk_dma_end(c, gen);
+        bio->phase = swap_bio_phase::failed;
+        bio->status = rc;
+        return rc;
+    }
+
+    uint32_t bio_count = 0;
+    rc = ummu::swap_detail::count_bios(intervals, intervals_count,
+                                       base_slot, bio->order, &bio_count);
+    if (rc != 0 || bio_count == 0 ||
+        bio_count > io_pool.bio_pool_size) {
+        const int err = (rc != 0 || bio_count == 0) ? -EINVAL : -ENOMEM;
+        {
+            spinlock_interrupt_about_guard g(lock);
+            if (inflight_count_ > 0) --inflight_count_;
+        }
+        {
+            spinlock_interrupt_about_guard g(h->lock);
+            (void)chunk_dma_end(c, gen);
+        }
+        bio->phase = swap_bio_phase::failed;
+        bio->status = err;
+        return err;
+    }
+    bio->bio_count = bio_count;
+
+    /* 目标帧（锁外 FPA exact，按调用方 page_state）。 */
+    phyaddr_t pa = 0;
+    const int arc = FreePagesAllocator::alloc(
+        order_bytes(bio->order), BUDDY_ALLOC_EXACT, bio->page_state, &pa);
+    if (arc < 0 || pa == 0) {
+        const int err = (arc == -EBUSY) ? -EBUSY : -ENOMEM;
+        {
+            spinlock_interrupt_about_guard g(lock);
+            if (inflight_count_ > 0) --inflight_count_;
+        }
+        {
+            spinlock_interrupt_about_guard g(h->lock);
+            (void)chunk_dma_end(c, gen);
+        }
+        bio->phase = swap_bio_phase::failed;
+        bio->status = err;
+        return err;
+    }
+    bio->paddr = pa;
+
+    void* tok = nullptr;
+    {
+        spinlock_interrupt_about_guard g(lock);
+        if (!active_ || swapoff_in_progress) rc = -EBUSY;
+        else {
+            tok = acquire_io_slot(bio);
+            if (tok == nullptr) rc = -EBUSY;
+        }
+    }
+    if (tok == nullptr) {
+        const int err = rc != 0 ? rc : -EBUSY;
+        (void)FreePagesAllocator::free(pa, order_bytes(bio->order),
+                                       /*exact=*/true);
+        {
+            spinlock_interrupt_about_guard g(lock);
+            if (inflight_count_ > 0) --inflight_count_;
+        }
+        {
+            spinlock_interrupt_about_guard g(h->lock);
+            (void)chunk_dma_end(c, gen);
+        }
+        bio->phase = swap_bio_phase::failed;
+        bio->status = err;
+        return err;
+    }
+
+    rc = submit_all_(bio);
+    if (rc != 0) {
+        destroy_bios_(bio);
+        (void)FreePagesAllocator::free(pa, order_bytes(bio->order),
+                                       /*exact=*/true);
+        {
+            spinlock_interrupt_about_guard g(lock);
+            if (inflight_count_ > 0) --inflight_count_;
+        }
+        {
+            spinlock_interrupt_about_guard g(h->lock);
+            (void)chunk_dma_end(c, gen);
+        }
+        bio->phase = swap_bio_phase::failed;
+        bio->status = rc;
+        content_page_wake_all(content_host_tree(h));
+        return rc;
+    }
+
+    bio->phase = swap_bio_phase::submitted;
+    return 0;
+}
+
+int swap_storage_t::swapin_wait(swap_bio* bio)
+{
+    if (bio == nullptr || bio->owner != this ||
+        bio->phase != swap_bio_phase::submitted ||
+        bio->dir != swap_bio_dir::in)
+        return -EINVAL;
+
+    const int wr = wait_all_(bio);
+    chunk* c = bio->c;
+    content_host_t* h = bio->host;
+    const uint64_t slots = 1ull << bio->order;
+    const uint64_t bytes = order_bytes(bio->order);
+
+    if (wr == 0) {
+        const uint8_t area = area_id_;
+        bool committed = false;
+        {
+            spinlock_interrupt_about_guard g(h->lock);
+            if (c->state() == ummu::chunk_state::swapped &&
+                c->has_flag(ummu::chunk_flags::kOnDma) &&
+                c->dma_gen == bio->dma_gen &&
+                swap_decode_area(c->real_address) == area &&
+                swap_decode_base_slot(c->real_address) == bio->base_slot) {
+                if (chunk_dma_end(c, bio->dma_gen)) {
+                    c->real_address = bio->paddr;
+                    c->set_state(ummu::chunk_state::resident);
+                    committed = true;
+                }
+            }
+        }
+        if (committed) {
+            bool slot_freed = false;
+            {
+                spinlock_interrupt_about_guard g(lock);
+                slot_freed = (free_slot(bio->order, bio->base_slot) == 0);
+                if (slot_freed) {
+                    if (in_storage_chunks_ > 0) --in_storage_chunks_;
+                    swap_in_pages_ += slots;
+                }
+                if (inflight_count_ > 0) --inflight_count_;
+            }
+            destroy_bios_(bio);
+            content_page_wake_all(content_host_tree(h));
+            bio->phase = slot_freed ? swap_bio_phase::done
+                                    : swap_bio_phase::failed;
+            bio->status = slot_freed ? 0 : -EIO;
+            return bio->status;
+        }
+        /* 提交复核失败（不应发生）：保留槽与 SWAPPED，释放新帧。 */
+        {
+            spinlock_interrupt_about_guard g(h->lock);
+            (void)chunk_dma_end(c, bio->dma_gen);
+        }
+        (void)FreePagesAllocator::free(bio->paddr, bytes, /*exact=*/true);
+        {
+            spinlock_interrupt_about_guard g(lock);
+            if (inflight_count_ > 0) --inflight_count_;
+        }
+        destroy_bios_(bio);
+        content_page_wake_all(content_host_tree(h));
+        bio->phase = swap_bio_phase::failed;
+        bio->status = -EINVAL;
+        return -EINVAL;
+    }
+
+    /* I/O 失败：释放已分配目标帧，保留 SWAPPED 与槽编码，清 latch 可重试。 */
+    {
+        spinlock_interrupt_about_guard g(h->lock);
+        (void)chunk_dma_end(c, bio->dma_gen);
+    }
+    if (bio->paddr != 0)
+        (void)FreePagesAllocator::free(bio->paddr, bytes, /*exact=*/true);
+    {
+        spinlock_interrupt_about_guard g(lock);
+        if (inflight_count_ > 0) --inflight_count_;
+    }
+    destroy_bios_(bio);
+    content_page_wake_all(content_host_tree(h));
+    bio->phase = swap_bio_phase::failed;
+    bio->status = wr;
+    return wr;
+}

@@ -8,6 +8,7 @@ set(Block_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/kblk_bio.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/kblk_block_device.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/kblk_gendisk_window.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/kblk_gendisk_windows.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/kblk_gendisk_split.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/kblk_gendisk_pump.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/block_kshell_commands.cpp

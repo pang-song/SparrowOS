@@ -142,6 +142,9 @@ clean:
 	rm -f ../../src/vfs/view.o ../../src/vfs/mount.o ../../src/vfs/fd_table.o ../../src/ummu/ummu.o
 	rm -f premap_resident_host_test premap_resident_host_test.o
 	rm -f swap_meta_host_test swap_meta_host_test.o
+	rm -f swap_core_host_test swap_core_host_test.o
+	rm -f swap_engine_host_test swap_engine_host_test.o ../../src/ummu/swap.o \
+	      ../../src/block/kblk_gendisk_windows.o
 	rm -f s1_host_state_test s1_host_state_test.o ../../src/vfs/writeback.o
 	rm -f bdev_host_test bdev_host_test.o ../../src/fs/bdev/bdev_registry.o ../../src/fs/bdev/bdev_host.o ../../src/fs/bdev/bdev_ops.o
 	rm -f bdev_vfs_host_test bdev_vfs_host_test.o
@@ -447,6 +450,60 @@ run_swap_meta_host: swap_meta_host_test
 	./swap_meta_host_test
 
 .PHONY: run_swap_meta_host
+
+# ────────────────────────────────────────────────────────────────
+# swap_core_host_test — 0.2.3 阶段 3 L0：swap 引擎纯逻辑/分配器/区间树
+#   被测：swap_internal.h（编码/头/interval 校验排序映射/预分段/槽分配护栏）、
+#   BCB_fnd_V5.cpp、gendisk 区间登记树 kblk_gendisk_windows.cpp、chunk 编码。
+# ────────────────────────────────────────────────────────────────
+SWAP_KBLK_OBJS = ../../src/block/kblk_status.o ../../src/block/kblk_bio.o \
+                 ../../src/block/kblk_block_device.o ../../src/block/kblk_gendisk_window.o \
+                 ../../src/block/kblk_gendisk_windows.o ../../src/block/kblk_gendisk_split.o \
+                 ../../src/block/kblk_gendisk_pump.o
+
+SWAP_CORE_OBJS = swap_core_host_test.o ../../src/memory/BCB_fnd_V5.o \
+                 $(SWAP_KBLK_OBJS) ../../src/utils/lock.o \
+                 ../../src/utils/os_utils_portable_min.o
+
+swap_core_host_test.o: swap_core_host_test.cpp $(VFS_HDRS) $(UMMU_HDRS) kblk_fake_disk.h \
+                       ../../src/block/kblk_gendisk_windows.cpp
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+swap_core_host_test: $(SWAP_CORE_OBJS)
+	$(CXX) -o $@ $(SWAP_CORE_OBJS) $(LDFLAGS)
+
+swap_core_host_test: CXXFLAGS += -std=c++23
+run_swap_core_host: swap_core_host_test
+	./swap_core_host_test
+
+.PHONY: run_swap_core_host
+
+# ────────────────────────────────────────────────────────────────
+# swap_engine_host_test — 0.2.3 阶段 3 L1：swap 引擎宿主验收
+#   被测：../../src/ummu/swap.cpp + ummu.cpp + BCB_fnd_V5.cpp + kblk 全链；
+#   fixture：swap_fake_disk.h（gate/失败注入/内存背衬）+ host_inode_stubs.cpp
+#   （可控 FPA 失败注入/计数/假 AS/等待队列探针）+ 全局 operator new 计数。
+# ────────────────────────────────────────────────────────────────
+SWAP_ENGINE_OBJS = swap_engine_host_test.o host_inode_stubs.o \
+                   ../../src/ummu/swap.o ../../src/ummu/ummu.o \
+                   ../../src/memory/BCB_fnd_V5.o $(SWAP_KBLK_OBJS) \
+                   ../../src/utils/lock.o ../../src/utils/os_utils_portable_min.o
+
+swap_engine_host_test.o: swap_engine_host_test.cpp $(VFS_HDRS) $(UMMU_HDRS) \
+                         swap_fake_disk.h
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+../../src/ummu/swap.o: ../../src/ummu/swap.cpp $(UMMU_HDRS) $(VFS_HDRS)
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+swap_engine_host_test: $(SWAP_ENGINE_OBJS)
+	$(CXX) -o $@ $(SWAP_ENGINE_OBJS) $(LDFLAGS)
+
+swap_engine_host_test: CXXFLAGS += -std=c++23
+run_swap_engine_host: swap_engine_host_test
+	./swap_engine_host_test
+
+.PHONY: run_swap_engine_host
 
 # ────────────────────────────────────────────────────────────────
 # s1_host_state_test — 0.2.2.5 S1 状态位 / PTE D 扫描 / 回写驱动验收

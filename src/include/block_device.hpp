@@ -112,6 +112,7 @@
 #include <cstdint>
 #include <cstddef>
 #include "lib/Ktemplats.h"
+#include "util/lock.h"
 
 namespace kblk {
 
@@ -326,6 +327,45 @@ struct gendisk_link_base {
     Ktemplats::ListIntrusiveNode disk_link{};
 };
 
+/* ── gendisk 数据占用区间登记（R7.3）：零分配侵入红黑树 ──
+ * 登记项嵌在调用方对象里（swap: swap 的 interval 元数据数组；未来 bdev 页缓存 /
+ * RavenFS 挂载 claim 同理），节点地址稳定。树只按 start_lba 排序、只做重叠
+ * 查询/查重：**不合并相邻区间**（不同 claim 的归属与生命周期不同）。
+ * 坐标 = gendisk LBA（limits.logical_block_size 单位），区间半开
+ * [start_lba, start_lba + nr_lbas)。锁 gendisk::window_lock 为叶锁。 */
+enum class gendisk_window_kind : uint8_t {
+    bdev_cache = 0,
+    ravenfs    = 1,
+    swap       = 2,
+};
+
+struct gendisk_window_reg {
+    Ktemplats::RBIntrusiveNode node{};
+    uint64_t start_lba = 0;
+    uint64_t nr_lbas   = 0;
+    gendisk_window_kind kind = gendisk_window_kind::swap;
+    void* owner = nullptr;
+};
+
+struct gendisk_window_hooks {
+    static Ktemplats::RBIntrusiveNode& node(gendisk_window_reg& r) { return r.node; }
+    static gendisk_window_reg& owner(Ktemplats::RBIntrusiveNode& n) {
+        return *reinterpret_cast<gendisk_window_reg*>(
+            reinterpret_cast<char*>(&n) - offsetof(gendisk_window_reg, node));
+    }
+};
+
+inline int gendisk_window_cmp(const gendisk_window_reg& a,
+                              const gendisk_window_reg& b) {
+    if (a.start_lba < b.start_lba) return -1;
+    if (a.start_lba > b.start_lba) return 1;
+    return 0;
+}
+
+using gendisk_window_tree_t =
+    Ktemplats::RBTreeIntrusive<gendisk_window_reg, gendisk_window_hooks,
+                               gendisk_window_cmp>;
+
 class gendisk : public gendisk_link_base {
 public:
     virtual ~gendisk() = default;
@@ -346,6 +386,18 @@ public:
                        uint64_t nr_lbas, const char* name);
     /// 整盘窗口，等价 open_window(out, 0, capacity, name())。
     block_device whole();
+
+    // ── 数据占用区间登记树（R7.3；锁 = window_lock，叶锁）───────────────
+    /// 只查重叠，不插入。返回：0 无重叠；-EINVAL 参数非法；-EEXIST 完全同
+    /// (start,nr) 已登记；-EBUSY 其它重叠。树不合并相邻区间。
+    int window_check(uint64_t start_lba, uint64_t nr_lbas);
+    /// 原子查重 + 插入；成功 0；重叠/非法返回负 errno（见 window_check）。
+    /// 调用方持有 reg 存储（节点嵌在其中，生命周期 >= 在树期间）；失败不改树。
+    int window_register(gendisk_window_reg& reg);
+    /// 摘除已登记项（幂等失败返回负 errno：-EINVAL 非法/未在树）。
+    int window_unregister(gendisk_window_reg& reg);
+    bool window_overlaps(uint64_t start_lba, uint64_t nr_lbas);
+    uint32_t window_count();
 
     // ── 入口（bio::submit / bio::wait 经 block_device 转发到这里）────────
     /// 分片（唯一分片点）+ 启动泵循环。分片失败时一片都没投。
@@ -376,6 +428,11 @@ private:
     /// 泵循环：投 → 收 → 判定 → 睡 → 重判。
     /// drain=false 只保证「全部投出」（submit 用）；drain=true 投完并排干（wait 用）。
     status pump(bio& b, bool drain);
+
+    /* 数据占用区间登记（R7.3）。window_lock 为叶锁，只护树/节点/旋转；
+     * 不调 kblk、不分配、不睡眠，不与其它锁嵌套。 */
+    gendisk_window_tree_t windows_;
+    spinlock_cpp_t        window_lock;
 };
 
 /* gendisk 导出链的 Hooks（offsetof 标准布局基类回投，零分配；链头在 VFS

@@ -11,8 +11,11 @@
 > 这些仍以 `swap_design_draft.md`、`content_tree_draft.md`、`Docs/LockDiscipline.md` 为准。
 > 与 `swap_design_draft.md` 冲突时由设计方拍板并在同一 commit 更新两处。
 >
-> 状态说明：`swap.hpp` 目前只有声明与契约注释（`swap.cpp` 尚未落地），已做独立头文件的
-> `g++ -std=c++23 -fsyntax-only` 语法检查；**没有**编译进 `kernel.elf`、没有宿主测试/TCG 验证。
+> 状态说明：0.2.3 阶段 3 已落 `src/ummu/swap.cpp`（连同 `ummu/swap_internal.h` 纯逻辑与
+> `block/kblk_gendisk_windows.cpp` 区间登记树），已编进 `kernel.elf`（不改回收行为）；
+> L0/L1 宿主测试见 `tests/host/swap_core_host_test.cpp` / `swap_engine_host_test.cpp`，
+> TCG 冒烟 `BOOT_OK`。`swapoff` 目前仅空 storage 注销路径（有 SWAPPED chunk/in-flight
+> 返回 `-EBUSY`，全量换入扫描/延迟提交按执行计划延后）。
 
 ---
 

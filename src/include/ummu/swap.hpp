@@ -45,6 +45,7 @@
 #include <block_device.hpp>
 #include <util/lock.h>            /* spinlock_cpp_t */
 #include "ummu/chunk.h"
+#include "ummu/swap_internal.h"
 
 struct content_host_t;
 class swap_storage_t;
@@ -324,11 +325,6 @@ public:
     uint64_t swap_out_pages() const { return swap_out_pages_; }
 
 private:
-    struct swap_interval_index {
-        swap_interval_t interval;
-        uint64_t logical_page_base = 0; /* 该 interval 在 storage 逻辑槽域的起始页 */
-    };
-
     /*
      * 槽域分配引擎：BCB_fnd_V5 外层包装（不直接暴露给调用方）。
      *   · bitmap 由 swapon 分配/清零，以 order-0 叶子标出
@@ -383,12 +379,17 @@ private:
     void release_io_slot(void* slot);
     int  submit_all_(swap_bio* bio);
     int  wait_all_(swap_bio* bio);
+    void destroy_bios_(swap_bio* bio);
     int  resolve_interval(uint64_t slot, kblk::block_device** out_blk,
                           uint64_t* out_lba, uint64_t* out_max_lba);
 
     /* ── 数据 ───────────────────────────────────────────────────────── */
-    swap_interval_index* intervals = nullptr;
+    /* 排序后的 interval 元数据（逻辑槽映射 + 设备几何）；swapon 分配，
+     * swapoff/析构释放。逻辑槽 0 为保留 8B 头，usable_lo=1。 */
+    ummu::swap_detail::interval_desc_t* intervals = nullptr;
     uint32_t intervals_count = 0;       /* swapon 输入区间段数（排序后） */
+    kblk::gendisk_window_reg* window_regs = nullptr; /* intervals_count 个登记项 */
+    uint32_t registered_windows_ = 0;   /* 已登记进 gendisk 树的项数 */
     uint64_t in_storage_chunks_ = 0;    /* 当前已 SWAPPED 的 chunk 数（不是页/slot 数） */
     uint64_t pages_count_ = 0;          /* storage 总 order-0 槽数 */
     uint64_t free_slots_ = 0;           /* 当前空闲槽数（供 meminfo/对账） */
@@ -401,6 +402,7 @@ private:
     uint8_t area_id_ = 0xFF;            /* swapon 成功后 0..SWAP_MAX_AREA_ID */
     bool active_ = false;
     bool swapoff_in_progress = false;
+    uint32_t inflight_count_ = 0;       /* 已 latch 但尚未 wait/回滚落地的请求数 */
 
     /* 保护本 storage 的槽域/池/计数器/状态；不与 host.lock 嵌套，不跨 I/O。 */
     spinlock_cpp_t lock;

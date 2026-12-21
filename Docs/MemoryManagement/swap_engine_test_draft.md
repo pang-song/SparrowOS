@@ -6,9 +6,11 @@
 > 测试分层、宿主夹具、用例矩阵与并发测试方法。本文只谈“怎么证明它对”，不重新定义 swap
 > 状态机/槽编码/`swapoff` 流程。
 >
-> 现状前提：`swap.cpp` 尚未实现；`content_tree.page_wait`/`reclaim_policy`/`mem_wiring`、
-> PTE A/D 收割 helper、gendisk 区间登记树、`inode_ops` 的 swapon/swapoff 回调、树注册表遍历
-> API 仍是待实现项；因此 L1/L2 的部分用例依赖这些接口先落地，本文会把前置条件显式标出。
+> 现状前提（0.2.3 阶段 3 更新）：`swap.cpp`、`swap_internal.h` 与 gendisk 区间登记树
+> 已落地并通过 L0/L1 宿主测试（`swap_core_host_test` / `swap_engine_host_test`）；
+> `content_tree.page_wait`/`reclaim_policy`/`mem_wiring`、PTE A/D 收割 helper、
+> `inode_ops` 的 swapon/swapoff 回调、树注册表遍历 API 仍是待实现项；`swapoff` 目前只
+> 落空 storage 注销路径（非空/in-flight 返回 `-EBUSY`），对应 OFF 全量换入用例延后。
 
 ---
 
