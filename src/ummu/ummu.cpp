@@ -101,6 +101,8 @@ pure_mem_t* host_alloc_raw()
     if (p == nullptr) return nullptr;
     p->host.refcount = 1;
     p->tree.host     = &p->host;   /* 非拥有反指；kswapd 据此取 ops */
+    /* 纯匿名树走 swapout（publish 前定值，之后只读）。 */
+    p->tree.reclaim_policy = CONTENT_RECLAIM_SWAPOUT;
     return p;
 }
 
@@ -852,23 +854,28 @@ bool dirty_binding_overlap(const binding_t& node,
     return true;
 }
 
+constexpr uint32_t kDirtyBindBatch = 16;
+
+/* 调用方持 host.lock：跳过前 skip 个匹配 binding，收集最多 cap 个值快照。
+ * 零分配（取代旧 `new dirty_binding_snap[need]`，R1/R3 零分配口径）。 */
 uint32_t dirty_bind_collect_locked(content_host_t* host,
                                    uint64_t t_lo, uint64_t t_hi,
-                                   dirty_binding_snap* out, uint32_t cap,
-                                   bool* overflow)
+                                   uint32_t skip,
+                                   dirty_binding_snap* out, uint32_t cap)
 {
-    *overflow = false;
     if (host == nullptr || t_lo >= t_hi) return 0;
+    uint32_t matched = 0;
     uint32_t n = 0;
     for (auto it = host->rmap.begin(); it != host->rmap.end(); ++it) {
         const binding_t& node = *it;
         if (node.host != host) continue;
         dirty_binding_snap snap{};
         if (!dirty_binding_overlap(node, t_lo, t_hi, &snap)) continue;
-        if (n >= cap) {
-            *overflow = true;
-            break;
+        if (matched < skip) {
+            ++matched;
+            continue;
         }
+        if (n >= cap) break;
         out[n++] = snap;
     }
     return n;
@@ -903,64 +910,52 @@ int ummu_mark_dirty_from_ptes(content_host_t* host,
                               : dirty_align_up_sat(off_hi);
     if (t_lo >= t_hi) return 0;
 
-    /* 1) 锁内计数 → 锁外分配 → 锁内填快照（期间变化则重试）；不持锁分配。 */
-    dirty_binding_snap* snaps = nullptr;
-    uint32_t nsnaps = 0;
-    for (;;) {
-        uint32_t need = 0;
-        {
-            spinlock_interrupt_about_guard g(host->lock);
-            for (auto it = host->rmap.begin(); it != host->rmap.end(); ++it) {
-                const binding_t& node = *it;
-                if (node.host != host) continue;
-                dirty_binding_snap tmp{};
-                if (dirty_binding_overlap(node, t_lo, t_hi, &tmp)) ++need;
-            }
-        }
-        if (need == 0) return 0;
-        snaps = new dirty_binding_snap[need];
-        if (snaps == nullptr) return -ENOMEM;
-        bool overflow = false;
-        {
-            spinlock_interrupt_about_guard g(host->lock);
-            nsnaps = dirty_bind_collect_locked(host, t_lo, t_hi, snaps, need,
-                                               &overflow);
-        }
-        if (!overflow) break;
-        delete[] snaps;
-        snaps = nullptr;
-    }
-
+    /* 1) 零分配固定栈批次快照（跳过前 skip 个匹配项，类似 harvest）：
+     *    阶段5 回收路径同款、单 AS/稳定 rmap 口径；阶段6 换 bind_id 游标。 */
     bool failed = false;
-    for (uint32_t i = 0; i < nsnaps; ++i) {
-        const dirty_binding_snap& s = snaps[i];
-        if (s.as == nullptr || s.npages == 0) continue;
-
-        uint64_t vpns[kDirtyScanVpnBatch];
-        uint64_t cursor = s.vpn;
-        const uint64_t end_vpn = s.vpn + s.npages;
-        for (;;) {
-            uint32_t got = 0;
-            const uint64_t before = cursor;
-            /* 2) 锁外调 AS：清 D + 记录脏 vpn（内部出 AS 锁后做 TLB 失效）。 */
-            int sk = s.as->scan_clear_pte_dirty(
-                s.vpn, s.npages, vpns, kDirtyScanVpnBatch, &cursor, &got);
-            const bool scan_err = sk < 0;
-            if (scan_err) failed = true;
-            /* 3) 回 host.lock 置对应 chunk 的 kDirty（逐页短锁）。 */
-            for (uint32_t j = 0; j < got; ++j) {
-                const uint64_t vpn = vpns[j];
-                const uint64_t va = vpn << 12;
-                if (va < s.vbase) continue;
-                const uint64_t off = s.host_off + (va - s.vbase);
-                dirty_mark_chunk_at(host, off);
-            }
-            if (scan_err) break;
-            if (got == 0 && cursor <= before) break;   /* 防御：无进展 */
-            if (cursor >= end_vpn) break;
+    uint32_t skip = 0;
+    for (;;) {
+        dirty_binding_snap snaps[kDirtyBindBatch];
+        uint32_t nsnaps = 0;
+        {
+            spinlock_interrupt_about_guard g(host->lock);
+            nsnaps = dirty_bind_collect_locked(host, t_lo, t_hi, skip,
+                                               snaps, kDirtyBindBatch);
         }
+        if (nsnaps == 0) break;
+
+        for (uint32_t i = 0; i < nsnaps; ++i) {
+            const dirty_binding_snap& s = snaps[i];
+            if (s.as == nullptr || s.npages == 0) continue;
+
+            uint64_t vpns[kDirtyScanVpnBatch];
+            uint64_t cursor = s.vpn;
+            const uint64_t end_vpn = s.vpn + s.npages;
+            for (;;) {
+                uint32_t got = 0;
+                const uint64_t before = cursor;
+                /* 2) 锁外调 AS：清 D + 记录脏 vpn（内部出 AS 锁后做 TLB 失效）。 */
+                int sk = s.as->scan_clear_pte_dirty(
+                    s.vpn, s.npages, vpns, kDirtyScanVpnBatch, &cursor, &got);
+                const bool scan_err = sk < 0;
+                if (scan_err) failed = true;
+                /* 3) 回 host.lock 置对应 chunk 的 kDirty（逐页短锁）。 */
+                for (uint32_t j = 0; j < got; ++j) {
+                    const uint64_t vpn = vpns[j];
+                    const uint64_t va = vpn << 12;
+                    if (va < s.vbase) continue;
+                    const uint64_t off = s.host_off + (va - s.vbase);
+                    dirty_mark_chunk_at(host, off);
+                }
+                if (scan_err) break;
+                if (got == 0 && cursor <= before) break;   /* 防御：无进展 */
+                if (cursor >= end_vpn) break;
+            }
+        }
+
+        skip += nsnaps;
+        if (nsnaps < kDirtyBindBatch) break;
     }
-    delete[] snaps;
 
     return failed ? -EIO : 0;
 }
@@ -1272,15 +1267,19 @@ uint64_t chunk_unmap_phys_base(const chunk& c)
     return c.real_address;
 }
 
+constexpr uint32_t kUnmapTaskBatch = 16;
+
+/* 调用方持 host.lock：跳过前 skip 个匹配任务，收集最多 cap 个值快照；
+ * 零分配（R1：旧实现在锁外 new host_unmap_task[need]）。 */
 uint32_t host_unmap_collect_locked(content_host_t* host,
                                    uint64_t t_lo, uint64_t t_hi,
                                    ummu_unmap_chunk_filter_t filter,
-                                   host_unmap_task* out, uint32_t cap,
-                                   bool* overflow)
+                                   uint32_t skip,
+                                   host_unmap_task* out, uint32_t cap)
 {
-    *overflow = false;
     if (host == nullptr || t_lo >= t_hi) return 0;
     content_tree* tree = content_host_tree(host);
+    uint32_t matched = 0;
     uint32_t n = 0;
 
     for (auto it = host->rmap.begin(); it != host->rmap.end(); ++it) {
@@ -1309,10 +1308,11 @@ uint32_t host_unmap_collect_locked(content_host_t* host,
             const uint64_t hi = c_hi < bhi ? c_hi : bhi;
             if (hi <= lo) return true;
 
-            if (n >= cap) {
-                *overflow = true;
-                return false;
+            if (matched < skip) {
+                ++matched;
+                return true;
             }
+            if (n >= cap) return false;
             host_unmap_task& t = out[n++];
             t.as = as;
             t.chunk_off = c_lo;
@@ -1322,7 +1322,7 @@ uint32_t host_unmap_collect_locked(content_host_t* host,
             t.prot = prot;
             return true;
         });
-        if (*overflow) break;
+        if (n >= cap) break;
     }
     return n;
 }
@@ -1430,65 +1430,35 @@ int ummu_host_unmap_range_filtered(content_host_t* host,
                               : unmap_align_up_sat(host_off_end);
     if (t_lo >= t_hi) return 0;
 
-    /* 锁内计数 → 锁外分配 → 锁内填快照（期间变化则扩容重试）。
-     * 分配在 host.lock 之外（i_rwsem > kemalloc，不违反 IF=0 临界区纪律）。 */
-    host_unmap_task* tasks = nullptr;
-    uint32_t ntasks = 0;
-    for (;;) {
-        uint32_t need = 0;
-        {
-            spinlock_interrupt_about_guard g(host->lock);
-            content_tree* tree = content_host_tree(host);
-            for (auto it = host->rmap.begin(); it != host->rmap.end(); ++it) {
-                const binding_t& node = *it;
-                if (node.host != host) continue;
-                ummu_interval_t* iv = node.owner_interval;
-                if (iv == nullptr || iv->owner_slot == nullptr) continue;
-                if (iv->owner_slot->address_space == nullptr) continue;
-                const uint64_t b_lo = node.host_off;
-                const uint64_t b_hi =
-                    unmap_align_up_sat(node.host_off + node.bytes);
-                const uint64_t blo = b_lo > t_lo ? b_lo : t_lo;
-                const uint64_t bhi = b_hi < t_hi ? b_hi : t_hi;
-                if (bhi <= blo) continue;
-                tree->pages.for_each([&](uint64_t c_lo, chunk& c) {
-                    if (!chunk_matches_unmap_filter(c, filter)) return true;
-                    if (c.order() > 18) return true;
-                    if (chunk_unmap_phys_base(c) == 0) return true;
-                    const uint64_t c_hi =
-                        c_lo + (kUnmapPageSize << c.order());
-                    const uint64_t lo = c_lo > blo ? c_lo : blo;
-                    const uint64_t hi = c_hi < bhi ? c_hi : bhi;
-                    if (hi > lo) ++need;
-                    return true;
-                });
-            }
-        }
-        if (need == 0) return 0;
-        tasks = new host_unmap_task[need];
-        if (tasks == nullptr) return -ENOMEM;
-        bool overflow = false;
-        {
-            spinlock_interrupt_about_guard g(host->lock);
-            ntasks = host_unmap_collect_locked(host, t_lo, t_hi, filter, tasks,
-                                               need, &overflow);
-        }
-        if (!overflow) break;
-        delete[] tasks;
-        tasks = nullptr;
-    }
-
+    /* 零分配固定栈批次（R1/R3）：锁内只做值快照，放锁后调 AS
+     * disable + 同步 TLB 失效（invalidate_low_half_range 等全部 ACK），
+     * 再回 host.lock 扣 chunk.map_count。阶段5 单 AS/稳定绑定边界：
+     * 快照不保活 AS/interval，阶段6 按 R1 换 bind_id 游标 + 回收引用。 */
     bool failed = false;
     uint64_t total_cleared = 0;
-    for (uint32_t i = 0; i < ntasks; ++i) {
-        const host_unmap_task& t = tasks[i];
-        if (t.as == nullptr || t.npages == 0) continue;
-        const uint64_t cleared = unmap_pte_segment_run(
-            t.as, t.vpn, t.ppn, t.npages, t.prot, &failed);
-        total_cleared += cleared;
-        unmap_sub_chunk_map_count(host, t.chunk_off, cleared);
+    uint32_t skip = 0;
+    for (;;) {
+        host_unmap_task tasks[kUnmapTaskBatch];
+        uint32_t ntasks = 0;
+        {
+            spinlock_interrupt_about_guard g(host->lock);
+            ntasks = host_unmap_collect_locked(host, t_lo, t_hi, filter, skip,
+                                               tasks, kUnmapTaskBatch);
+        }
+        if (ntasks == 0) break;
+
+        for (uint32_t i = 0; i < ntasks; ++i) {
+            const host_unmap_task& t = tasks[i];
+            if (t.as == nullptr || t.npages == 0) continue;
+            const uint64_t cleared = unmap_pte_segment_run(
+                t.as, t.vpn, t.ppn, t.npages, t.prot, &failed);
+            total_cleared += cleared;
+            unmap_sub_chunk_map_count(host, t.chunk_off, cleared);
+        }
+
+        skip += ntasks;
+        if (ntasks < kUnmapTaskBatch) break;
     }
-    delete[] tasks;
 
     if (res != nullptr) res->pte_cleared = total_cleared;
     return failed ? -EIO : 0;
@@ -1867,7 +1837,9 @@ int ummu_host_zero_create(uint64_t bytes, content_host_t** out)
     p->flags             = UMMU_PROXY_ANON;
     p->host.window_size  = bytes;
     p->host.klass        = CONTENT_ANON;
+    p->host.page_state   = page_state_t::user_anonymous;
     p->host.ops          = &g_pure_mem_ops;
+    p->tree.reclaim_policy = CONTENT_RECLAIM_SWAPOUT;
 
     if (!host_publish(p)) {
         delete p;

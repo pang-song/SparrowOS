@@ -272,6 +272,20 @@ struct content_host_ops {
      *     阶段 5 按 reclaim_policy 补齐）。 */
     int (*mem_wiring)(content_host_t* h, uint32_t budget_pages,
                       content_mem_wiring_result* out);
+
+    /* 可选：`swapout` 树回收源页前解除只读借用 alias（0.2.3 阶段 5，放在
+     * 末尾保持旧初始化兼容）。仅被 private_file_t BORROWED alias 引用的源
+     * host（inode_t：tmpfs / RavenFS）需要实现：
+     *   · 覆盖 [off_lo, off_hi) 的源 inode 页，先关借闸（阻止新 alias 建立），
+     *     调现有 `vfs_private_invalidate_borrowed_range` 撤 alias 映射/归还
+     *     borrow_count；返回 0 成功（含无 alias 幂等），负 errno 表示撤借失败；
+     *   · 调用方不持 host.lock，线程态 IF=1，可睡眠/做页表 tlb shootdown；
+     *   · 撤销后调用方在 host.lock 内复核 chunk.borrow_count==0 才允许换出；
+     *     若仍有在途 pin/map 导致 borrow_count>0，调用方安全跳过/延迟（不得
+     *     在 alias PTE 仍映射源帧时换出）。
+     *   · nullptr = 宿主不支持解除借用（若发现源页 borrow_count>0，回收路径
+     *     保守跳过该页，不换出）。 */
+    int (*reclaim_unborrow)(content_host_t* h, uint64_t off_lo, uint64_t off_hi);
 };
 
 struct content_host_t {

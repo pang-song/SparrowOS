@@ -87,6 +87,9 @@ inode_t* vfs_inode_alloc(superblock_t* sb)
     ino->host.ops   = vfs_inode_host_ops();
     ino->tree.klass = static_cast<uint8_t>(CONTENT_INODE);
     ino->tree.host  = &ino->host;   /* 内联树的非拥有反指 */
+    /* 默认 RAM 背衬（tmpfs）→ swapout；文件背衬（RavenFS / bdev）在各自
+     * 创建路径 publish 前显式覆盖为 writeback_drop（策略只在 publish 前写）。 */
+    ino->tree.reclaim_policy = CONTENT_RECLAIM_SWAPOUT;
     return ino;
 }
 

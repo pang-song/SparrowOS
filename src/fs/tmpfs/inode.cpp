@@ -176,6 +176,10 @@ int tmpfs_inode_new(superblock_t* sb, uint32_t mode, inode_t** out)
     const uint32_t type = mode & static_cast<uint32_t>(S_IFMT);
     const bool has_page_cache = (type == static_cast<uint32_t>(S_IFREG) ||
                                  type == static_cast<uint32_t>(S_IFLNK));
+    /* tmpfs 是 RAM 背衬 → swapout；publish 前定值。 */
+    if (has_page_cache) {
+        ino->tree.reclaim_policy = CONTENT_RECLAIM_SWAPOUT;
+    }
     if (has_page_cache && !vfs_inode_publish(ino)) {
         inode_hash_remove(ino);
         ino->i_nlink = 0;

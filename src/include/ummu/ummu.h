@@ -452,6 +452,49 @@ struct ummu_pte_ad_stat {
 int ummu_harvest_pte_ad(content_host_t* host, uint64_t off_lo, uint64_t off_hi,
                         ummu_pte_ad_stat* stat = nullptr);
 
+/* ── 0.2.3 阶段5：公共宿主回收/等待 helper（契约见各实现注释）── */
+
+/* 树级回收公共实现（纯匿名 / tmpfs / private / bdev 的 mem_wiring 回调都
+ * 转调本函数；按 tree.reclaim_policy 分派 swapout / writeback_drop）：
+ *   · 公共 CLOCK 近似 helper：per-tree clock_cursor_off + kAccessed 二次机会
+ *     （选 victim 前对候选 chunk 调 ummu_harvest_pte_ad 收割 PTE A/D）；
+ *   · eligibility：跳过 BORROWED 别名 / pin_count>0 / kOnDma / FAULTING；
+ *     不按 map_count 跳过——映射页先走 unmap-first（零分配 rmap 快照 →
+ *     拆 PTE → invalidate_low_half_range 等全部 ACK → 复核 map_count==0）；
+ *   · swapout：borrow_count>0 的源页排最后尝试（先普通页再借源页），换出前
+ *     调 ops->reclaim_unborrow 撤 alias 并复核 borrow_count==0；随后引擎
+ *     swapout_async/wait 两阶段 deferred commit；无槽/失败保持 RESIDENT；
+ *   · writeback_drop：clean 直接 drop；dirty 经 ops->sync 成功后 drop，
+ *     失败保留 kDirty 不丢帧；缺 sync 返回 -EOPNOTSUPP；
+ *   · 回收路径零堆分配（R1/R3 固定栈批次；swap 引擎零分配）。
+ * 返回 0 / 负 errno 契约同 host.h mem_wiring；out 总是被写入（非空时）。 */
+int ummu_host_mem_wiring_common(content_host_t* h, uint32_t budget_pages,
+                                content_mem_wiring_result* out);
+
+/* 被动换入/等待 helper（R2 page_wait 序数法；host 访问路径统一调用）：
+ *   · 线程态 IF=1、不得持 host.lock / 任何 IF=0 自旋锁；
+ *   · 循环：快照 page_seq → host.lock 查 off 的 chunk：
+ *       RESIDENT && !kOnDma → 置 kAccessed=1，返回 0（caller 重新快路径 pin）；
+ *       不存在 / BORROWED → 返回 0（caller 走 miss / 私有别名分支）；
+ *       SWAPPED && !kOnDma && policy==swapout → 调 swap 引擎同步换入
+ *         （swapin_async/wait；失败保持 SWAPPED、槽不归还、唤醒等待者）；
+ *       SWAPPED 且 policy!=swapout → -EFAULT（防御，文件页不换出）；
+ *       FAULTING / kOnDma（含 SWAPPED+kOnDma）→ 阻塞 page_wait 后重查；
+ *   · 失败/成功状态变更都在 page_wait.lock 内 bump page_seq 并唤醒；失败也
+ *     唤醒（由状态变更方/引擎保证）；无递归换入（helper 只发起本页 swapin，
+ *     引擎不做分配以外的事情）；
+ *   · IF=0 遇到需要睡眠时返回 -EAGAIN（不睡眠）。
+ * 返回：0 可重查/已就绪；负 errno 错误（-EFAULT/-EIO/-ENOMEM/-EBUSY/-EAGAIN）。 */
+int ummu_host_wait_page_ready(content_host_t* host, uint64_t off);
+
+/* 零分配 unmap-first 收敛 helper（内部使用）：对 host 偏移区间内目标 chunk
+ * 反复 `ummu_host_unmap_range_filtered(..., filter)` 直到无 PTE 可清且
+ * map_count 收敛到 0（调用方不持 host.lock；阶段5 单 AS/稳定绑定边界，
+ * 多 AS/teardown 保活引用按 R1 留阶段6）。返回 0 收敛；-EIO unmap/TLB 失败；
+ * -EBUSY 有限轮内未收敛。 */
+int ummu_host_unmap_first(content_host_t* host, uint64_t off_lo,
+                          uint64_t off_hi, ummu_unmap_chunk_filter_t filter);
+
 /* bind 支持子窗口：binding 覆盖 [vbase, vbase+bytes) ⊂ interval，
  * 对应 host 窗口 [host_off, host_off+bytes) 由 host->ops->range_ok 校验，
  * 失败后再尝试可选的 range_page_ok（D1/R-01：inode host 的页粒度窗口

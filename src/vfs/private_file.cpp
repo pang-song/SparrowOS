@@ -294,9 +294,12 @@ int vfs_private_file_create(inode_t* src, const private_file_window& win,
     pf->host.refcount    = 1;                 /* 创建引用 */
     pf->host.window_size = win.window_bytes;
     pf->host.klass       = CONTENT_PRIVATE_FILE;
+    pf->host.page_state  = page_state_t::user_anonymous;
     pf->host.ops         = vfs_private_file_host_ops();
     pf->tree.klass       = static_cast<uint8_t>(CONTENT_PRIVATE_FILE);
     pf->tree.host        = &pf->host;
+    /* RAM 背衬（私有写段/owned 页）→ swapout；publish 前定值。 */
+    pf->tree.reclaim_policy = CONTENT_RECLAIM_SWAPOUT;
     pf->source_inode     = src;
     pf->source_off       = win.source_off;
     pf->file_bytes       = win.file_bytes;

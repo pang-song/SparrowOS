@@ -388,6 +388,8 @@ int bdev_register_impl(kblk::gendisk* disk, uint64_t start_lba,
     ino->host.window_size = 0;
     ino->tree.klass = static_cast<uint8_t>(CONTENT_BLOCK);
     ino->tree.host  = &ino->host;
+    /* 文件背衬（bdev 页缓存）→ writeback_drop；publish 前定值。 */
+    ino->tree.reclaim_policy = CONTENT_RECLAIM_WRITEBACK_DROP;
 
     if (!vfs_inode_publish(ino)) {
         ino->i_nlink = 0;
