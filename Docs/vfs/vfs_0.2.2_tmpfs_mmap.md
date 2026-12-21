@@ -90,7 +90,7 @@
     （TODO H-6 swap，不在 0.2.2）；
   - `inode_t`（INODE）：文件页缓存宿主；`inode_host.cpp` 的 `chunk_load_or_found`
     优先调 `i_op->page_miss_alloc`（tmpfs 稀疏页懒分配 + `max_pages` 记账），
-    否则 `readpage` 回退；`range_ok` 按 `i_size` 快照，**严格** `off+len <= i_size`。
+    否则 `readpage_paddr` 回退；`range_ok` 按 `i_size` 快照，**严格** `off+len <= i_size`。
 - `content_host_ops` 当前只有：`chunk_load_or_found` / `release` / `range_ok`
   （旧稿写的 `fault/evict/sync/truncate` **不是**当前接口）。
 - `binding_t` = `vbase / bytes / host_off / host / owner_interval`；

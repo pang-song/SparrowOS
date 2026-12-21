@@ -124,7 +124,7 @@ struct content_host_ops {
      *   · 只接受 `state() == ummu::chunk_state::resident && real_address != 0`；
      *     洞 / 非驻留 / BORROWED 返回 -EFAULT（*out=nullptr）；
      *   · -EINVAL：h/out 空、off 未对齐/越界；
-     *   · 绝不分配新页、不读盘、不触发 page_miss_alloc / readpage / swap-in；
+     *   · 绝不分配新页、不读盘、不触发 page_miss_alloc / readpage_paddr / swap-in；
      *   · 成功（0）返回已 pin 的 chunk，调用方必须消费一次（ummu_chunk_map 或
      *     ummu_chunk_put(..., 0)）；失败不产生 pin；
      *   · 调用方不得持 host.lock；实现内部只做短锁查找/pin；

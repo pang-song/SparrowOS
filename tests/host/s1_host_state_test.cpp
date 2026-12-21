@@ -768,38 +768,25 @@ void test_bh11_meta_invariants()
 }
 
 /* ══════════════════════════════════════════════════════════════════════
- * inode_host 通用慢路径：readpage_paddr 优先 + kUptodate
+ * inode_host 通用慢路径：唯一 readpage_paddr 槽 + kUptodate
  * ══════════════════════════════════════════════════════════════════════ */
 struct rp_ctx {
-    int readpage_calls = 0;
     int readpage_paddr_calls = 0;
     phyaddr_t got_pa = 0;
-    void* got_kva = nullptr;
     uint64_t got_off = 0;
     int ret = 0;
 };
 rp_ctx* g_rp = nullptr;
 
-int fake_readpage(inode_t* ino, uint64_t off, void* kva)
-{
-    (void)ino; (void)off; (void)kva;
-    if (g_rp) ++g_rp->readpage_calls;
-    return g_rp ? g_rp->ret : 0;
-}
-
-int fake_readpage_paddr(inode_t* ino, uint64_t off, phyaddr_t pa, void* kva)
+int fake_readpage_paddr(inode_t* ino, uint64_t off, phyaddr_t pa)
 {
     (void)ino;
     if (g_rp) {
         ++g_rp->readpage_paddr_calls;
         g_rp->got_off = off;
         g_rp->got_pa = pa;
-        g_rp->got_kva = kva;
     }
-    if (g_rp && g_rp->ret < 0) return g_rp->ret;
-    /* 写一个可识别字节确认 kva 可用。 */
-    if (kva != nullptr) static_cast<uint8_t*>(kva)[0] = 0x5A;
-    return 0;
+    return g_rp ? g_rp->ret : 0;
 }
 
 void init_test_inode(inode_t* ino, const inode_ops* op, uint64_t size)
@@ -833,11 +820,10 @@ void test_readpage_paddr_and_uptodate()
 {
     const int frames0 = g_host_fpa_frames_outstanding;
 
-    /* 1) 两个槽都存在：优先 readpage_paddr，成功插入置 kUptodate。 */
+    /* 1) 唯一槽 readpage_paddr：成功插入置 kUptodate。 */
     {
         inode_t ino{};
         inode_ops op{};
-        op.readpage = fake_readpage;
         op.readpage_paddr = fake_readpage_paddr;
         init_test_inode(&ino, &op, 2 * kPage);
         rp_ctx ctx{};
@@ -846,15 +832,10 @@ void test_readpage_paddr_and_uptodate()
         const int rc = ino.host.ops->chunk_load_or_found(&ino.host, 0, &c);
         check(c != nullptr && rc == 0, "inode: paddr load ok");
         check_u64(static_cast<uint64_t>(ctx.readpage_paddr_calls), 1,
-                  "inode: readpage_paddr preferred");
-        check_u64(static_cast<uint64_t>(ctx.readpage_calls), 0,
-                  "inode: readpage not called when paddr present");
+                  "inode: readpage_paddr called once");
         if (c != nullptr) {
             check(ctx.got_pa == c->real_address,
                   "inode: readpage_paddr got chunk paddr");
-            check(ctx.got_kva == reinterpret_cast<void*>(
-                                     static_cast<uintptr_t>(ctx.got_pa)),
-                  "inode: readpage_paddr got matching PHYACC kva");
             check_u64(ctx.got_off, 0, "inode: readpage_paddr page_off");
             check(c->has_flag(ummu::chunk_flags::kUptodate),
                   "inode: inserted chunk marked kUptodate");
@@ -871,34 +852,24 @@ void test_readpage_paddr_and_uptodate()
     check_u64((uint64_t)g_host_fpa_frames_outstanding, (uint64_t)frames0,
               "inode: paddr path frame reclaimed");
 
-    /* 2) 仅 readpage：回退旧槽并同样置 kUptodate。 */
+    /* 2) 无 readpage_paddr 槽：通用回退拒绝 -EOPNOTSUPP、不插树。 */
     {
         inode_t ino{};
         inode_ops op{};
-        op.readpage = fake_readpage;
         init_test_inode(&ino, &op, kPage);
-        rp_ctx ctx{};
-        g_rp = &ctx;
         chunk* c = nullptr;
         const int rc = ino.host.ops->chunk_load_or_found(&ino.host, 0, &c);
-        check(c != nullptr && rc == 0, "inode: readpage fallback ok");
-        check_u64(static_cast<uint64_t>(ctx.readpage_calls), 1,
-                  "inode: readpage called when paddr absent");
-        check(c != nullptr && c->has_flag(ummu::chunk_flags::kUptodate),
-              "inode: readpage fallback chunk kUptodate");
-        if (c != nullptr) ummu_chunk_put(&ino.host, c, 0);
-        g_rp = nullptr;
-        cleanup_inode_chunk(&ino, 0);
+        check(c == nullptr && rc == -EOPNOTSUPP,
+              "inode: missing readpage_paddr slot rejected");
+        check_u64(tree_count(&ino.host), 0,
+                  "inode: missing slot inserts no chunk");
         ino.tree.pages.clear();
     }
-    check_u64((uint64_t)g_host_fpa_frames_outstanding, (uint64_t)frames0,
-              "inode: readpage fallback frame reclaimed");
 
     /* 3) readpage_paddr 失败：不插树、不泄漏帧、不置 Uptodate。 */
     {
         inode_t ino{};
         inode_ops op{};
-        op.readpage = fake_readpage;
         op.readpage_paddr = fake_readpage_paddr;
         init_test_inode(&ino, &op, kPage);
         rp_ctx ctx{};

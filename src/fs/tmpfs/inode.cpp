@@ -236,7 +236,6 @@ static const inode_ops g_tmpfs_inode_ops = {
     .fallocate = tmpfs_fallocate,
     .getdents  = tmpfs_getdents,
     .stat      = nullptr,
-    .readpage  = tmpfs_readpage,
     .read_kernel = tmpfs_read_kernel,
     .page_miss_alloc = tmpfs_page_miss_alloc,
 };

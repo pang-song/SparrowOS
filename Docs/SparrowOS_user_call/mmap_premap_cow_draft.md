@@ -34,7 +34,7 @@
 | # | 决策 | 口径 |
 |---|---|---|
 | **D1** | `pure_mem_chunk_load_or_found` 的 `order 3→0` 策略不改 | 现有 anon 缺页预取（`Docs/MemoryManagement/anon_prefetch_order_ab_draft.md`）保持原样；本次不动 anon 路径 |
-| **D2** | `MAP_SHARED` 文件映射在 `mmap` 时提前映射 inode 已驻留 chunk | 只映射 inode 页缓存里现成 `RESIDENT` chunk；不分配新页、不读盘、不触发 `page_miss_alloc`/`readpage`；miss 仍由 #PF 兜底 |
+| **D2** | `MAP_SHARED` 文件映射在 `mmap` 时提前映射 inode 已驻留 chunk | 只映射 inode 页缓存里现成 `RESIDENT` chunk；不分配新页、不读盘、不触发 `page_miss_alloc`/`readpage_paddr`；miss 仍由 #PF 兜底 |
 | **D3** | `MAP_PRIVATE` 文件映射采用「源 inode 页只读罩 + 写时 CoW」 | 源 inode 已驻留且整页有效的页：在 `private_file_t` 中以**借用/别名记录**只读映射源帧；首次写触发 CoW，分配私有帧复制一次并改指向私有帧；非驻留/不满足整页条件的页仍走现有 `private_file_t` 懒播种复制路径 |
 | **D4** | **宽松政策（设计方拍板）**：已 CoW 的私有页在源文件 `truncate` 后**遗弃源文件归属但保留** | 源 inode `truncate` 缩小 / `punch_hole` / page-cache 失效时，只撤「未 CoW、仍借用源 inode 帧」的 PTE 并断开借用；**已 CoW 的 `private_file_t` 自有页不撤、不释放、内容保留**，即使源文件已缩短到该页之下。未 CoW 的借用页被撤后再次访问 → 走 #PF，由现有 `private_file_t` EOF 判定拒绝（当前无 SIGBUS，沿用 `ummu_fault_kill_current` 杀进程口径） |
 | **D5** | `inode_t` 增加反指 `private_file_t` 的侵入式链表 | 作为源 inode 失效时找到所有 `private_file_t` 的权威入口；不采用「源 inode 不反查、只靠 #PF」的无反查方案（已确认安全上不可行） |
@@ -272,7 +272,7 @@ struct private_file_t {
 #### 3.3.1 `content_host_ops` 新增非分配 resident 查询
 
 ```cpp
-/* 只查现成 RESIDENT chunk 并 pin（或返回借用引用）；绝不分配 / readpage /
+/* 只查现成 RESIDENT chunk 并 pin（或返回借用引用）；绝不分配 / readpage_paddr /
  * swap-in；洞或非驻留返回 nullptr 并写错误码。
  * 成功返回的 pin 由调用方消费（映射或 ummu_chunk_put(..., 0)）。 */
 chunk* (*chunk_lookup_resident)(content_host_t* h, uint64_t off,
@@ -280,7 +280,7 @@ chunk* (*chunk_lookup_resident)(content_host_t* h, uint64_t off,
 ```
 
 - 实现：
-  - `inode_host_chunk_lookup_resident`：`host.lock` 内 `tree.pages.find(off)`，仅 `RESIDENT && real_address!=0` 才 `pin_count++`，不触碰 `page_miss_alloc`/`readpage`/i_size 分配；
+  - `inode_host_chunk_lookup_resident`：`host.lock` 内 `tree.pages.find(off)`，仅 `RESIDENT && real_address!=0` 才 `pin_count++`，不触碰 `page_miss_alloc`/`readpage_paddr`/i_size 分配；
   - `private_file_host_chunk_lookup_resident`：查 private tree 自己的 RESIDENT/ BORROWED（首版主要给扫描/诊断用；借用源页查的是 inode host）；
 - `g_inode_host_ops` / `g_private_file_host_ops` 初始化更新；可选槽为 `nullptr` 时调用方按「不支持」降级（保持旧 host 兼容）。
 

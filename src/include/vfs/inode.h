@@ -154,13 +154,13 @@ struct vfs_page_load_result {
  *   · 调用方已完成 h/ino 非空与 klass 校验；off 必须 4K 对齐；
  *   · 快路径命中 RESIDENT → pin++ 返回并 out->hit=true；
  *   · 未命中 → 优先 i_op->page_miss_alloc；否则锁外分配 user_file 4K 帧、
- *     清零、调 readpage_paddr（优先）或 readpage，再以 `i_lock > host.lock`
+ *     清零、调 readpage_paddr，再以 `i_lock > host.lock`
  *     复核 i_size 并插树（kUptodate）；失败成对回收帧/记录，不插树；
  *   · 成功返回已 pin 的 chunk 且 out->rc = 0；失败返回 nullptr 且 out->rc 为
  *     负 errno：-EINVAL 参数/对齐/越 i_size（含 page_miss_alloc ERANGE/EINVAL
  *     归并）、-EFAULT 非驻留（含 page_miss_alloc 其它错误归并）、-ENOMEM
  *     分配/构建/插入失败（含 page_miss_alloc ENOSPC/ENOMEM 归并）、
- *     -EOPNOTSUPP 后端无 readpage 能力、-EIO readpage 失败；失败不产生 pin；
+ *     -EOPNOTSUPP 后端无 readpage_paddr 能力、-EIO readpage_paddr 失败；失败不产生 pin；
  *   · out == nullptr 返回 nullptr 且不写；成功返回的 pin 由调用方消费一次。
  * 不可重试：需调用方释放资源/修正参数或等待后端恢复后重试。 */
 chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,

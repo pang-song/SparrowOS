@@ -109,20 +109,6 @@ struct inode_ops {
     int (*getdents)(inode_t* dir, file_t* file, void* kbuf, uint32_t cap);
     int (*stat)(inode_t* ino, struct kstat* out);
 
-    /* ── 页缓存 miss 填充（Inode host 专用，D6 / §5.6.1）──
-     * 把 page_off 这一页的内容填进已分配、已清零的 4K 页 kva（PHYACC_VA）。
-     *   · 返回 0：页已就绪（稀疏洞可原样留零）；
-     *   · 返回负 errno：失败。
-     * 契约：
-     *   - 只填 [0, min(4K, i_size - page_off))；页尾保持 0，不得写脏；
-     *   - 稀疏洞直接返回 0，不得为洞分配额外内存/页缓存记录；
-     *   - **不得**插入/修改 ino->tree.pages、不得改 i_size/时间戳；chunk 记录
-     *     由 inode_host_chunk_load_or_found 在回调成功后插入；
-     *   - 调用方不持 host.lock；允许睡眠（后续块 I/O），但本回调不得持任何
-     *     自旋锁/关中断，不得取 s_vfs_lock / i_rwsem；只用后端自有 I/O 锁
-     *     （按 LockDiscipline.md 登记）；重复执行须安全（幂等）。 */
-    int (*readpage)(inode_t* ino, uint64_t page_off, void* kva);
-
     /* ── 无副作用的内核区间读（loader / private_file 播种源读，D6 / §5.6.2）──
      * 从 off 起最多读 len 字节到 kbuf：
      *   · 返回实际读到的字节数（0..len），到 EOF 可短读；失败返回负 errno；
@@ -148,16 +134,25 @@ struct inode_ops {
      *     不产生 pin、不留半页、不泄漏容量计数；
      *   · 插入前须复核 `off < i_size`（truncate 并发收敛）；
      *   · nullptr = 后端不提供该槽：inode_host 走通用回退路径（分配帧 +
-     *     readpage + 插入，不事后容量计费），不阻塞创建。 */
+     *     readpage_paddr + 插入，不事后容量计费），不阻塞创建。 */
     chunk* (*page_miss_alloc)(inode_t* ino, uint64_t page_off, int* out_errno);
 
-    /* ── 页缓存 miss 填充（带物理基址版本，可选，0.2.2.5 S1 §2.2）──
-     * 同 readpage，但把刚分配的 4K 帧物理基址 pa 一并给出（kblk pbuf_t 需要
-     * DMA 对齐的物理地址；kva == PHYACC_VA(pa)）。字段追加在结构体末尾保持
-     * 旧初始化兼容（缺省 nullptr）。存在时 inode_host 通用回退优先调本槽；
-     * 缺省回退 readpage。成功插入后由 inode_host 置 chunk 的 kUptodate。 */
-    int (*readpage_paddr)(inode_t* ino, uint64_t page_off,
-                          phyaddr_t pa, void* kva);
+    /* ── 页缓存 miss 填充（Inode host 专用，唯一填充槽，0.2.2.5 S1 §2.2）──
+     * 把 page_off 这一页的内容填进刚分配、已清零的 4K 帧 pa（kblk pbuf_t
+     * 需要 DMA 对齐的物理地址；可读写 VA 由回调自行按 PHYACC_VA(pa) 取得，
+     * 不再经参数重复传入）。字段追加在结构体末尾保持旧初始化兼容。
+     *   · 返回 0：页已就绪（稀疏洞可原样留零）；
+     *   · 返回负 errno：失败。
+     * 契约：
+     *   - 只填 [0, min(4K, i_size - page_off))；页尾保持 0，不得写脏；
+     *   - 稀疏洞直接返回 0，不得为洞分配额外内存/页缓存记录；
+     *   - **不得**插入/修改 ino->tree.pages、不得改 i_size/时间戳；chunk 记录
+     *     由 inode_host 在回调成功后插入；
+     *   - 调用方不持 host.lock；允许睡眠（后续块 I/O），但本回调不得持任何
+     *     自旋锁/关中断，不得取 s_vfs_lock / i_rwsem；只用后端自有 I/O 锁
+     *     （按 LockDiscipline.md 登记）；重复执行须安全（幂等）。
+     * 成功插入后由 inode_host 置 chunk 的 kUptodate。 */
+    int (*readpage_paddr)(inode_t* ino, uint64_t page_off, phyaddr_t pa);
 };
 
 struct file_ops {

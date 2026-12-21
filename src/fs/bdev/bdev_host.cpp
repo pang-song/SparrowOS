@@ -235,16 +235,19 @@ int bdev_host_evict(content_host_t* h, uint64_t off, chunk* c)
     return k;
 }
 
-/* ── readpage_paddr：把 page_off 页从 kblk 读入 pa/kva（inode_ops 槽）── */
-int bdev_readpage_paddr(inode_t* ino, uint64_t page_off, phyaddr_t pa,
-                        void* kva)
+/* ── readpage_paddr：把 page_off 页从 kblk 读入 pa（inode_ops 槽）──
+ * 可读写 VA 由 PA 自行经 PHYACC_VA 推出（回调不再重复接收 kva 参数）。 */
+int bdev_readpage_paddr(inode_t* ino, uint64_t page_off, phyaddr_t pa)
 {
     if (ino == nullptr || ino->host.klass != CONTENT_BLOCK) {
         return -static_cast<int>(EINVAL);
     }
-    if ((page_off & kPageMask) != 0 || pa == 0 || kva == nullptr) {
+    if ((page_off & kPageMask) != 0 || pa == 0) {
         return -static_cast<int>(EINVAL);
     }
+    void* kva = reinterpret_cast<void*>(
+        static_cast<uintptr_t>(PHYACC_VA(pa)));
+    if (kva == nullptr) return -static_cast<int>(EINVAL);
     const uint64_t size = inode_size_snapshot(ino);
     if (page_off >= size) return -static_cast<int>(EINVAL);
 
@@ -411,10 +414,9 @@ const content_host_ops* bdev_host_ops()
 }
 
 /* bdev_ops.cpp 用：读页实现暴露给 inode_ops/inode_ops 静态表（内部符号）。 */
-int bdev_readpage_paddr_entry(inode_t* ino, uint64_t page_off, phyaddr_t pa,
-                              void* kva)
+int bdev_readpage_paddr_entry(inode_t* ino, uint64_t page_off, phyaddr_t pa)
 {
-    return bdev_readpage_paddr(ino, page_off, pa, kva);
+    return bdev_readpage_paddr(ino, page_off, pa);
 }
 
 kblk::status bdev_disk_read_page_for_read_kernel(bdev_entry_t* e,

@@ -575,17 +575,6 @@ int64_t tmpfs_pages_read(inode_t* ino, uint64_t off, void* kbuf, uint64_t len)
 
 /* ═══════════════════════════════ H-2/H-3 读接口 ═══════════════════════ */
 
-/* Inode host 页缓存 miss 填充（§5.6.3）：
- * tmpfs 内容都在 tree.pages；miss 只可能是稀疏洞/truncate 后空洞，kva 已由
- * 调用方清零，保持全零直接返回 0，不碰树/不分配/不改 i_size。 */
-int tmpfs_readpage(inode_t* ino, uint64_t page_off, void* kva)
-{
-    (void)ino;
-    (void)page_off;
-    (void)kva;
-    return 0;
-}
-
 /* Inode host 的页缓存 miss 逻辑页创建回调（H-3 / D11）：
  * 与 write / fallocate 共用 tmpfs_chunk_get(create=true)，并在插入前原子
  * 复核 i_size（within_size=true），把「容量预占 + 帧分配 + 插树 + pin」与

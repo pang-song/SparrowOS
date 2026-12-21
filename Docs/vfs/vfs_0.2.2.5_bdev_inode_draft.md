@@ -289,10 +289,10 @@ inode + 伪 bdevfs sb」）；完整设备注册表/发现/命名/生命周期�
 ```cpp
 struct inode_ops {
     ... 现有 ...
-    /* 可选：同 readpage，但把物理基址 pa 一并给出（kblk pbuf_t 需要）。
-     * 存在时通用 inode_host 慢路径优先调用它；缺省回退 readpage。 */
-    int (*readpage_paddr)(inode_t* ino, uint64_t page_off,
-                          phyaddr_t pa, void* kva);
+    /* 页缓存 miss 填充（唯一填充槽）：把 page_off 页内容填进已分配、已清零
+     * 的 4K 帧 pa（可读写 VA 由回调按 PHYACC_VA(pa) 自取；kblk pbuf_t 需要
+     * 物理基址）。通用 inode_host 慢路径在后端无 page_miss_alloc 槽时调用。 */
+    int (*readpage_paddr)(inode_t* ino, uint64_t page_off, phyaddr_t pa);
 };
 
 struct file_ops {
@@ -306,13 +306,14 @@ struct file_ops {
 };
 ```
 
-- bdev `i_op.readpage_paddr`（或 `readpage`）实现：把 `page_off` 页从 kblk 读入
-  `pa`/`kva`；`page_off` 必须页对齐且 `< i_size`；`i_size` 为设备字节容量。
+- bdev `i_op.readpage_paddr` 实现：把 `page_off` 页从 kblk 读入 `pa`
+  （VA 由 `PHYACC_VA(pa)` 推出）；`page_off` 必须页对齐且 `< i_size`；`i_size`
+  为设备字节容量。
 - bdev 页缓存填充统一走 inode host 的慢路径：
   `chunk_load_or_found` 查 tree 快路径 → miss 时用 `page_miss_alloc` 或通用回退（分配
   `user_file` 帧、`memset` 清零、调用 `readpage_paddr` 读盘）→ `i_lock > host.lock` 复核
   容量并插入 chunk；**成功插入后置 `kUptodate`**，失败不插树并释放帧。
-  建议通用回退统一对 `readpage` 成功页置 `kUptodate`（tmpfs 页新建时也置，保持不变量）。
+  通用回退对 `readpage_paddr` 成功页置 `kUptodate`（tmpfs 页新建时也置，保持不变量）。
 - bdev 不实现 `truncate/fallocate`；VFS 现有对非 REG 的拒绝保持不变。
 - bdev `i_fop`：
   - `read` / `write` 走页缓存（见 §2.3），不直接绕过缓存发 kblk；

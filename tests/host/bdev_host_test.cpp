@@ -462,10 +462,8 @@ void test_bh02_fault_hit_readpage_fail()
 
     /* readpage_paddr 参数校验：未对齐 / 越容量都拒绝且不发盘 IO。 */
     const int issued_before = fd.d.issued_cnt;
-    const int64_t rp_bad_align = ino->i_op->readpage_paddr(
-        ino, 1, 12345, reinterpret_cast<void*>(0x1000));
-    const int64_t rp_bad_off = ino->i_op->readpage_paddr(
-        ino, fd.bytes, 12345, reinterpret_cast<void*>(0x1000));
+    const int64_t rp_bad_align = ino->i_op->readpage_paddr(ino, 1, 12345);
+    const int64_t rp_bad_off = ino->i_op->readpage_paddr(ino, fd.bytes, 12345);
     check(rp_bad_align < 0 && rp_bad_off < 0,
           "BH02: readpage_paddr rejects unaligned/out-of-range");
     check(fd.d.issued_cnt == issued_before,

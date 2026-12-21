@@ -3965,11 +3965,10 @@ static void test_churn()
 }
 
 /* ══════════════════════════════════════════════════════════════════════════
- * H-2：inode host 接线 + readpage/read_kernel 读接口宿主验收
+ * H-2：inode host 接线 + read_kernel 读接口宿主验收
  *   覆盖：host.klass / tree.klass / host.ops / tree.host；range_ok 忽略
  *         window_size 按 i_size；read_kernel 对已驻留页 / 洞 / EOF 语义
- *         （不分配源页）；readpage 洞返回 0；vfs_inode_read_kernel 包装
- *         （参数/溢出校验 + 直通）。
+ *         （不分配源页）；vfs_inode_read_kernel 包装（参数/溢出校验 + 直通）。
  * ══════════════════════════════════════════════════════════════════════════ */
 static void test_h2_inode_read_and_host()
 {
@@ -4065,14 +4064,7 @@ static void test_h2_inode_read_and_host()
     check(all_zero, "h2: read_kernel hole bytes are zero");
     check_u64(info->nr_pages, pages_before, "h2: hole read allocates no page");
 
-    /* ── 5. readpage：洞 miss 直接返回 0，不碰树/不分配 ── */
-    uint8_t page[4096];
-    std::memset(page, 0x5A, sizeof page);   /* 调用方契约要求已清零；这里只验返回 0/不分配 */
-    check(ino->i_op->readpage(ino, 4096, page) == 0,
-          "h2: readpage hole -> 0");
-    check_u64(info->nr_pages, pages_before, "h2: readpage allocates no page");
-
-    /* ── 6. 包装层参数校验（不触回调）── */
+    /* ── 5. 包装层参数校验（不触回调）── */
     check(vfs_inode_read_kernel(ino, 0, nullptr, 0) == 0,
           "h2: wrapper len==0 allows null kbuf -> 0");
     check(vfs_inode_read_kernel(ino, 0, nullptr, 1) == -EINVAL_V,
@@ -4701,6 +4693,14 @@ static chunk* h3_load_page(inode_t* ino, uint64_t off, int* out_rc)
     return host_load(&ino->host, off, out_rc);
 }
 
+/* H-3 D 用例用：模拟「有 readpage_paddr、无 page_miss_alloc」的后端。 */
+static int h3_fallback_readpage_paddr(inode_t* ino, uint64_t page_off,
+                                      phyaddr_t pa)
+{
+    (void)ino; (void)page_off; (void)pa;
+    return 0;
+}
+
 static void h3_unpin(inode_t* ino, chunk* c)
 {
     if (!c) return;
@@ -4999,12 +4999,13 @@ static void test_h3_lazy_and_capacity()
 
         inode_ops fallback_ops = *tmpfs_inode_ops();
         fallback_ops.page_miss_alloc = nullptr;
+        fallback_ops.readpage_paddr = h3_fallback_readpage_paddr;
         gino->i_op = &fallback_ops;
 
         int k{};
         chunk* gc = h3_load_page(gino, 4096, &k);
         check(gc != nullptr && k == 0,
-              "h3D: null page_miss_alloc slot falls back to readpage path");
+              "h3D: null page_miss_alloc slot falls back to readpage_paddr path");
         check_u64(h3_tree_chunks(gino), 1, "h3D: fallback inserted chunk");
         check_u64(info->nr_pages, 0,
                   "h3D: fallback backend does no tmpfs capacity accounting");
@@ -6150,8 +6151,8 @@ int main()
           "file_ops: read/write filled (M2-2b)");
     check(iop->truncate == tmpfs_truncate,
           "inode_ops.truncate == tmpfs_truncate (M2-2b)");
-    check(iop->readpage == tmpfs_readpage && iop->readpage != nullptr,
-          "inode_ops.readpage == tmpfs_readpage (H-2)");
+    check(iop->readpage_paddr == nullptr,
+          "inode_ops.readpage_paddr null (tmpfs uses page_miss_alloc)");
     check(iop->read_kernel == tmpfs_read_kernel && iop->read_kernel != nullptr,
           "inode_ops.read_kernel == tmpfs_read_kernel (H-2)");
     check(iop->page_miss_alloc == tmpfs_page_miss_alloc &&

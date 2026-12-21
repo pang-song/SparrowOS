@@ -28,8 +28,7 @@ void bdev_stats_note_evict_attempt();
 void bdev_stats_note_evict_error();
 
 /* ── bdev_host.cpp 暴露给 bdev_ops.cpp 的内部实现 ── */
-int bdev_readpage_paddr_entry(inode_t* ino, uint64_t page_off, phyaddr_t pa,
-                              void* kva);
+int bdev_readpage_paddr_entry(inode_t* ino, uint64_t page_off, phyaddr_t pa);
 kblk::status bdev_disk_read_page_for_read_kernel(bdev_entry_t* e,
                                                  uint64_t page_off,
                                                  phyaddr_t pa, void* kva);

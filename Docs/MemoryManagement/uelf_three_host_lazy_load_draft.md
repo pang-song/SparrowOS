@@ -397,17 +397,17 @@ struct private_file_t {
     `ummu_host_unmap_range` 反查全部 shared binding，先撤 PTE/TLB 后释放帧。
     `CONTENT_INODE` sweep 直接返回（共享页缓存保留）。
 
-**`inode_ops` 新增两个回调（D6，AI 设计；完整契约见 §5.6）**：
+**`inode_ops` 新增回调（D6，AI 设计；完整契约见 §5.6；0.2 收口后只保留 `readpage_paddr` 与 `read_kernel`）**：
 
 ```cpp
 struct inode_ops {
     ...（既有 lookup/create/.../truncate/fallocate/stat）
-    /* 页缓存 miss 填充（Inode host 专用）：把 page_off 这一页的内容填进
-     * 已分配、已清零的 4K 页 kva（kernel 直映射 VA）。
+    /* 页缓存 miss 填充（Inode host 专用，唯一填充槽）：把 page_off 这一页的
+     * 内容填进已分配、已清零的 4K 帧 pa（可读写 VA 由回调按 PHYACC_VA(pa) 自取）。
      *   - 返回 0：页就绪（稀疏洞可原样留零）；
      *   - 返回负 errno：失败。
      * 调用方未持 host.lock；允许睡眠（块 I/O）；不得自己插入 tree.pages。 */
-    int (*readpage)(inode_t* ino, uint64_t page_off, void* kva);
+    int (*readpage_paddr)(inode_t* ino, uint64_t page_off, phyaddr_t pa);
 
     /* 非页缓存副作用的内核区间读（loader / private_file 播种源读用）：
      *   - 从 off 起最多读 len 字节到 kbuf，返回实际读到的字节数（0..len），
@@ -419,11 +419,11 @@ struct inode_ops {
 ```
 
 - `tmpfs_inode_ops`：
-  - `readpage = tmpfs_readpage`：恒返回 0（kva 已清零；tmpfs 内容都在树里，
-    miss 只可能是稀疏洞/truncate 后空洞，页内容即零）；
+  - 不提供 `readpage_paddr`：tmpfs 的页缓存 miss 由 `page_miss_alloc`（H-3）
+    统一收敛，内容全在树里（稀疏洞即零）；
   - `read_kernel = tmpfs_read_kernel`：逐页查源 `tree.pages`，命中 RESIDENT 拷出、
     命中 SWAPPED 只做既有页换入、未命中（洞）填 0；**绝不建新页/插入源树/回写源页**。
-- RavenFS 后续：`readpage` 按 extent 读设备填 `kva`（页缓存页）；`read_kernel`
+- RavenFS 后续：`readpage_paddr` 按 extent 从设备读入 `pa`（页缓存页）；`read_kernel`
   直读 extent 到 `kbuf`，不安装源页缓存记录。
 - `inode_host_chunk_load_or_found(h, off, out_rc)`：
   1. 校验 `off` 对齐、`h->klass==CONTENT_INODE`、`off < i_size` 快照（忽略
@@ -434,7 +434,7 @@ struct inode_ops {
      - 未命中 → 锁外路径。
   3. 未命中（懒分配）：
      - 从 `host.lock` 外分配 1 页（order=0，`user_anonymous`，清零）；
-     - 调 `ino->i_op->readpage(ino, off, PHYACC_VA(pa))`；失败则释放帧、写错误码、
+     - 调 `ino->i_op->readpage_paddr(ino, off, pa)`；失败则释放帧、写错误码、
        返回 nullptr；
      - 锁内二次检查：若已有 RESIDENT chunk → 用胜者（pin++），释放本地帧；
        若仍无 → `new chunk{}` 填 `in_window_off=off, real_address=pa, order=0,
@@ -455,7 +455,7 @@ struct inode_ops {
     `tmpfs_chunk_find_or_create(ino, page_off, create, &chunk, &rc)`）：
     - `create=false`（`read()` 路径）：查树；命中 RESIDENT pin 返回；命中 SWAPPED
       调换入 helper；未命中返回 nullptr（read 按洞填零，不分配，保持现有契约）；
-    - `create=true`（`write()` / `fallocate()` / `#PF` 的 `readpage`-miss 路径）：
+    - `create=true`（`write()` / `fallocate()` / `#PF` 的懒分配路径）：
       未命中则分配清零页、插入 chunk、计费；命中 SWAPPED 先换入；返回 pin；
     - `inode_host_chunk_load_or_found` 与 `tmpfs` write/fallocate 共用 create=true
       的分配/插入/计费逻辑，避免两份树操作；
@@ -488,32 +488,33 @@ struct inode_ops {
 
 ---
 
-## 5.6 `inode_ops::readpage` / `read_kernel` 完整设计（D6，AI 设计稿）
+## 5.6 `inode_ops::readpage_paddr` / `read_kernel` 完整设计（D6，AI 设计稿）
 
 设计目标：把「页缓存的页从哪来」与「不触碰页缓存的区间读」彻底分开，避免把
 快路径（#PF 页缓存填充）与源读（loader / private_file 播种）搅成同一个回调。
 
-### 5.6.1 `readpage`：页缓存 miss 填充（Inode host 专用）
+### 5.6.1 `readpage_paddr`：页缓存 miss 填充（Inode host 专用，唯一填充槽）
 
 ```cpp
-int (*readpage)(inode_t* ino, uint64_t page_off, void* kva);
+int (*readpage_paddr)(inode_t* ino, uint64_t page_off, phyaddr_t pa);
 ```
 
-- **调用者**：`inode_host_chunk_load_or_found` 未命中路径；`ino` 是 `host` 所属
-  inode；`page_off` 4K 对齐且在 `i_size` 窗口内；`kva` = `PHYACC_VA(pa)`，指向
-  调用者刚分配的 **已清零 4K 页**（`obj->host.lock` 未持有）。
+- **调用者**：`inode_host_chunk_load_or_found` 未命中且后端无 `page_miss_alloc`
+  槽的通用回退路径；`ino` 是 `host` 所属 inode；`page_off` 4K 对齐且在 `i_size`
+  窗口内；`pa` 指向调用者刚分配的**已清零 4K 帧**（可读写 VA 由回调自行按
+  `PHYACC_VA(pa)` 取得，不经参数重复传入；`obj->host.lock` 未持有）。
 - **契约**：
-  1. 返回 `0` = 页已填好（`kva` 可保持全零）；返回负 `errno` = 失败（如 `-EIO`）。
+  1. 返回 `0` = 页已填好（帧可保持全零）；返回负 `errno` = 失败（如 `-EIO`）。
   2. 回调只填 `[0, min(4096, i_size - page_off))`；超出当前 `i_size` 的页尾必须保持 0
      （调用者原本已清零，回调不得写脏页尾）。
-  3. 稀疏洞：直接返回 0（例如 tmpfs）；不得为洞分配额外内存/页缓存记录。
+  3. 稀疏洞：直接返回 0；不得为洞分配额外内存/页缓存记录。
   4. **不得**插入/修改 `ino->tree.pages`、不得改 `i_size`/时间；chunk 记录由
      `inode_host_chunk_load_or_found` 在回调成功后插入（`host.lock` 内二次检查）。
   5. 允许睡眠（后续块 I/O），但不得持任何自旋锁/关中断；不得取 `s_vfs_lock` /
      `i_rwsem`（避免与 #PF priv 路径形成新锁序）；只用后端自有 I/O 锁（按
      `Docs/LockDiscipline.md` 登记）。
-  6. 幂等：两个并发 #PF 对同一页可能都调用 `readpage`；回调不得依赖 chunk 已存在，
-     重复执行安全（失败一个丢弃自己的帧即可）。
+  6. 幂等：两个并发 #PF 对同一页可能都调用 `readpage_paddr`；回调不得依赖 chunk
+     已存在，重复执行安全（失败一个丢弃自己的帧即可）。
 - **错误映射（D14）**：host 把负 errno 包成一个**专用测试期通用错误**——复用
   现有 UMMU `FETCH_PAGE` 类通用失败语义（如
   `UMMU_ERR::REASONS::PAGE_NOT_BACKED`），同时在日志里保留原始负 errno 以便定位；
@@ -560,11 +561,9 @@ int64_t vfs_inode_read_kernel(inode_t* ino, uint64_t off,
   包装层不循环补读（长读由调用方按短读循环），保持与 `file_ops.read` 类似但
   **不依赖 file_t/f_pos** 的简洁语义。
 
-### 5.6.3 tmpfs 的两个实现（本期落地）
+### 5.6.3 tmpfs 的实现（本期落地）
 
-- `tmpfs_readpage(ino, page_off, kva)`：
-  - tmpfs 的所有内容都在 `ino->tree.pages`；能走到 miss 说明是稀疏洞或 truncate
-    后的空洞，`kva` 已清零，**直接返回 0**（不碰树、不分配）。
+- tmpfs 不提供 `readpage_paddr`：页缓存 miss 由 `page_miss_alloc`（H-3）统一收敛。
 - `tmpfs_read_kernel(ino, off, kbuf, len)`：
   - 逐页处理 `[off, min(off+len, i_size))`：
     - 锁内查 `tree.pages`：RESIDENT `pin_page` → 锁外 `tmpfs_frame_map` + memcpy →
@@ -576,8 +575,8 @@ int64_t vfs_inode_read_kernel(inode_t* ino, uint64_t off,
 
 ### 5.6.4 RavenFS（后续）
 
-- `readpage`：`page_off` → extent → 块设备读入 `kva`（不足页尾保持 0）；失败返回
-  `-EIO` 等；
+- `readpage_paddr`：`page_off` → extent → 块设备读入 `pa`（不足页尾保持 0）；
+  失败返回 `-EIO` 等；
 - `read_kernel`：`off/len` → 按 extent 直接块 I/O 到 `kbuf`（可跨页/跨 extent），
   不安装源页缓存记录、不回填；是 `private_file_t` 播种与 loader 的正式路径。
 
@@ -683,7 +682,7 @@ find(off):
 - mmap 映射 tmpfs 文件时：
   - binding 覆盖被映射窗口（按 `i_size` 校验），装载期不建页；
   - 首次 `#PF` 命中稀疏洞 → `inode_host_chunk_load_or_found` 未命中分支：
-    `tmpfs_readpage` 返回 0（页保持零）→ 插入 RESIDENT 零页 chunk → `max_pages`
+    `tmpfs_page_miss_alloc` 分配清零零页并插入 RESIDENT chunk → `max_pages`
     计费 +1；
   - 后续访问命中该 chunk 快路径，不再分配；
   - `max_pages` 不足：`chunk_load_or_found` 返回 `-ENOSPC` 错误码，#PF 杀当前进程

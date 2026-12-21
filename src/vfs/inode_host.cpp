@@ -8,19 +8,19 @@
  *       miss → H-3 优先调后端可选回调 i_op->page_miss_alloc（tmpfs 与
  *       write/fallocate 共用公共 chunk helper，含 max_pages 逻辑容量计费）；
  *       槽为空（其他后端）走通用回退：锁外分配 1 页（order=0，exact）并
- *       清零，锁外调 i_op->readpage(ino, off, PHYACC_VA(pa))；再在
+ *       清零，锁外调 i_op->readpage_paddr(ino, off, pa)；再在
  *       `i_lock > host.lock` 内复核 i_size 并二次检查插入 chunk；
  *   · release：host.refcount 归零时只通知 VFS 做双引用销毁检查
  *       vfs_inode_try_destroy(ino)，绝不直接 delete inode。
  *
  * 锁纪律（LockDiscipline §3.2 / §五）：
- *   · host.lock 只做 tree.pages 查/插与 pin_count；分配/清零/readpage 都在
+ *   · host.lock 只做 tree.pages 查/插与 pin_count；分配/清零/readpage_paddr 都在
  *     锁外；H-3 起插入前复核 i_size 与插入在同一 `i_lock > host.lock`
  *     临界区（既有 VFS 锁序），不再先释放 i_lock 再单独拿 host.lock；
  *   · release 由 ummu 在 host.lock 释放之后调用，这里不再持有 host.lock。
  *
  * 错误码：统一 0 / 负 errno。page_miss_alloc 的 -ENOSPC/-ENOMEM 归并
- * -ENOMEM，-ERANGE/-EINVAL 归并 -EINVAL，非驻留归并 -EFAULT，readpage
+ * -ENOMEM，-ERANGE/-EINVAL 归并 -EINVAL，非驻留归并 -EFAULT，readpage_paddr
  * 失败归并 -EIO（原始错误由后端在其源点记录）。
  * ──────────────────────────────────────────────────────────────────────── */
 
@@ -87,7 +87,7 @@ bool inode_host_range_page_ok(content_host_t* h, uint64_t off, uint64_t len)
 /* ── 通用 inode host 页缓存慢路径（0.2.2.5 S2 从原函数原样抽出）──
  * 调用方已完成 h/ino 非空与 klass 校验；off 由本函数做对齐检查。
  * 行为与原 inode_host_chunk_load_or_found 完全一致（含错误 reason 映射、
- * page_miss_alloc 优先、readpage_paddr 优先、kUptodate 置位），bdev host
+ * page_miss_alloc 优先、readpage_paddr、kUptodate 置位），bdev host
  * 以 CONTENT_BLOCK 复用同一 helper。 */
 chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
                                          uint64_t off,
@@ -138,7 +138,7 @@ chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
 
     /* 3) H-3：优先走后端可选回调（tmpfs 与 write/fallocate 共用公共 helper，
      * 负责 max_pages 逻辑容量检查/预占、帧分配清零、插树、失败回滚与 i_size
-     * 复核）；槽为空时回退到通用 readpage 路径，不阻塞其他后端创建。 */
+     * 复核）；槽为空时回退到通用 readpage_paddr 路径，不阻塞其他后端创建。 */
     if (ino->i_op != nullptr && ino->i_op->page_miss_alloc != nullptr) {
         int err = 0;
         chunk* c = ino->i_op->page_miss_alloc(ino, off, &err);
@@ -159,14 +159,11 @@ chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
     }
 
     /* 4) 通用回退（后端没有 page_miss_alloc 槽）：锁外分配一页、清零，
-     * 再锁外调 readpage 填充。按现有 tmpfs 文件页约定用 user_file
-     * （order=0 exact）。0.2.2.5 S1：优先可选 readpage_paddr（同时给 pa/kva），
-     * 槽为空回退旧 readpage。 */
+     * 再锁外调唯一的 readpage_paddr 填充。按现有 tmpfs 文件页约定用
+     * user_file（order=0 exact）。 */
     const bool has_readpage_paddr =
         (ino->i_op != nullptr && ino->i_op->readpage_paddr != nullptr);
-    const bool has_readpage =
-        (ino->i_op != nullptr && ino->i_op->readpage != nullptr);
-    if (!has_readpage_paddr && !has_readpage) {
+    if (!has_readpage_paddr) {
         out->rc = -EOPNOTSUPP;
         return nullptr;
     }
@@ -179,14 +176,12 @@ chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
         return nullptr;
     }
     void* kva = reinterpret_cast<void*>(static_cast<uintptr_t>(PHYACC_VA(pa)));
-    /* 新分配的帧是字节区：整页清零，readpage 只允许填 [0, min(4K, size-off))。 */
+    /* 新分配的帧是字节区：整页清零，readpage_paddr 只允许填 [0, min(4K, size-off))。 */
     __builtin_memset(kva, 0, kPageSize);
 
-    const int rc = has_readpage_paddr
-                       ? ino->i_op->readpage_paddr(ino, off, pa, kva)
-                       : ino->i_op->readpage(ino, off, kva);
+    const int rc = ino->i_op->readpage_paddr(ino, off, pa);
     if (rc < 0) {
-        /* 后端 readpage 失败的原始负 errno 归并 -EIO（见 ops 回调契约）。 */
+        /* 后端 readpage_paddr 失败的原始负 errno 归并 -EIO（见 ops 回调契约）。 */
         free_frame(pa);
         out->rc = -EIO;
         return nullptr;
@@ -278,7 +273,7 @@ int inode_host_chunk_load_or_found(content_host_t* h, uint64_t off,
 }
 
 /* ── S1：只查现成 RESIDENT chunk 并 pin（MAP_SHARED 提前映射）──
- * 不分配新页、不读盘、不触发 page_miss_alloc / readpage。
+ * 不分配新页、不读盘、不触发 page_miss_alloc / readpage_paddr。
  * i_size 与 host.lock 按既有锁序 `i_lock > host.lock` 复核；仅
  * `RESIDENT && real_address != 0` 返回并 pin，洞 / 非驻留 / BORROWED 返回
  * nullptr + PAGE_NOT_BACKED；越 i_size 返回 BAD_OFFSET。失败不产生 pin。 */
