@@ -6,7 +6,7 @@
 // 全局 IDT 资源
 // ═══════════════════════════════════════════════════════════════════════════
 //
-// template_idt / global_idt 定义位于 x86_vecs_deliver_mgr.cpp。
+// template_idt / global_idt 定义位于 x86_vecs_init.cpp。
 // 本文件提供：
 //   1. template_idt_apply_region  — 模板 → 真实 IDT 条目转换
 //   2. global_idtr                 — LIDT 使用的 IDT 寄存器值
@@ -27,7 +27,7 @@
 //         → 初始化 ipi_descrioptors
 // ═══════════════════════════════════════════════════════════════════════════
 
-// ── x86_vecs_deliver_mgr.cpp 提供的全局定义 ────────────────────────────
+// ── x86_vecs_init.cpp 提供的全局定义 ────────────────────────────────
 extern logical_idt template_idt[256];
 extern IDTEntry    global_idt[256];
 
