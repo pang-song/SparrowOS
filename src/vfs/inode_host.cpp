@@ -30,7 +30,8 @@
 
 #include "vfs/inode.h"
 #include "ummu/chunk.h"                 /* chunk / ummu::chunk_state */
-#include "ummu/ummu.h"                  /* ummu_fetch_page_success/error */
+#include "ummu/ummu.h"
+#include "ummu/chunk_account.h"                  /* ummu_fetch_page_success/error */
 #include "memory/FreePagesAllocator.h"  /* FPA exact 页分配/释放 */
 #include "memory/main_phyaddr_access_window.h"  /* PHYACC_VA */
 #include "abi/usercall_abi.h"           /* ENOSPC / ENOMEM / ERANGE */
@@ -239,6 +240,7 @@ chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
                         what = ins_t::nonresident;
                     }
                 } else if (ino->tree.pages.insert(off, nc)) {
+                    ummu::chunk_account::note_inserted(h->klass, nc);
                     nc->pin_count = 1;
                     winner = nc;
                     what = ins_t::inserted;

@@ -182,6 +182,43 @@ struct swap_bio {
  *   · 析构前必须已完成 swapoff() 且无在途 swap_bio（owner 指针悬空即违约）；
  *     swapoff 成功后才从 global_swap_storages 注销。
  */
+/* ── 0.2.3 阶段 7 只读对账（R5/执行计划 §4.3）────────────────────────── */
+struct swap_storage_reconcile {
+    uint8_t  area_id = 0xFF;
+    uint64_t total_slots = 0;          /* pages_count_（含槽 0 头） */
+    uint64_t usable_slots = 0;         /* pages_count_ - 1 */
+    uint64_t free_slots = 0;           /* free_slots_ 字段 */
+    uint64_t bcb_free_slots = 0;       /* 位图 free_count 折算 4K 槽 */
+    uint64_t swapped_chunks = 0;       /* in_storage_chunks_ */
+    uint64_t swap_in_pages = 0;
+    uint64_t swap_out_pages = 0;
+    uint64_t inflight = 0;             /* inflight_count_ */
+    uint64_t io_pool_used = 0;         /* io_pool slot_bitmap 占用槽数 */
+    bool     bcb_valid = false;        /* btree_validation()==0 */
+    bool     slot_ok = false;          /* 槽位图/free_slots/inflight/pool 自洽 */
+};
+
+struct swap_reconcile_result {
+    uint32_t active_storages = 0;
+    uint64_t total_slots = 0;
+    uint64_t usable_slots = 0;
+    uint64_t free_slots_sum = 0;
+    uint64_t bcb_free_slots_sum = 0;
+    uint64_t swapped_chunks_sum = 0;
+    uint64_t swap_in_pages_sum = 0;
+    uint64_t swap_out_pages_sum = 0;
+    uint64_t inflight_sum = 0;
+    uint64_t io_pool_used_sum = 0;
+    uint64_t vm_swap_total_pages = 0;
+    uint64_t vm_swap_free_pages = 0;
+    uint64_t vm_pswpin_pages = 0;
+    uint64_t vm_pswpout_pages = 0;
+    bool     bcb_valid = false;
+    bool     slots_ok = false;
+    bool     counters_ok = false;
+    bool     ok = false;
+};
+
 class swap_storage_t {
 public:
     swap_storage_t();
@@ -343,6 +380,10 @@ public:
      * 拷贝字段，不持锁输出、不分配。 */
     void status_snapshot(struct swap_storage_status_t* out);
 
+    /* 0.2.3 阶段 7：只读对账（内部取 storage.lock；不分配/不打印）。
+     * 返回 0 成功；-EINVAL out 空或 storage 未 active。 */
+    int reconcile(struct swap_storage_reconcile* out);
+
 private:
     /*
      * 槽域分配引擎：BCB_fnd_V5 外层包装（不直接暴露给调用方）。
@@ -447,6 +488,12 @@ struct swap_storage_status_t {
  * -ENOSPC cap 不足以容纳 active 条数（已写部分仍有效）。 */
 int swap_global_status_snapshot(swap_storage_status_t* out, uint32_t cap,
                                 uint32_t* out_count);
+
+/* 全局只读对账：global 表快照指针（叶锁）→ 放锁逐个 storage.reconcile
+ * → 与 vm_stat 全局计数对账（SwapTotal/SwapFree 必须精确等于 active
+ * storage 之和；pswpin/pswpout 为累计值，要求 >= active storage 之和）。
+ * 返回：0 对账通过；-EIO 发现不一致（out 仍填好供诊断）；-EINVAL 参数非法。 */
+int swap_global_reconcile(struct swap_reconcile_result* out);
 
 /* ── 全局 storage 表 ─────────────────────────────────────────────────── */
 

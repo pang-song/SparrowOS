@@ -651,3 +651,18 @@ Phase 6  对账 + 停用
   `src/scheduler/process_teardown.cpp`、`src/fs/tmpfs/pages.cpp`、`src/vfs/private_file*.cpp`
 - 测试现状/入口：`tests/host/`（`kblk_fake_disk.h`、`bdev_host_test`、`tmpfs_host_test` 等）、
   `scripts/run/run-ci.sh`（`--cmd`）、`scripts/run/tcg-trace.sh`
+
+
+## 阶段 7 落地补记（2026-12-22，R4/R5）
+
+- `swap_storage_t` 计数器（`free_slots_`/`in_storage_chunks_`/`swap_in_pages_`/
+  `swap_out_pages_`）继续作为 storage 内部真值；全局 `vm_stat` 的
+  `SwapTotal/SwapFree` 在 swapon/swapoff/槽 alloc/free 同临界区镜像更新，
+  `pswpin/pswpout` 在 swapin_wait/swapout_wait 成功提交点累加（多页 chunk 按
+  `1<<order` 页折算）。`SwapCached` 恒 0（换入即还槽）。
+- 新增只读对账 `swap_storage_t::reconcile` + `swap_global_reconcile`：核对
+  BCB `btree_validation`、位图 `free_count` 折算与 `free_slots_`、`in_storage_chunks_
+  <= 已用槽`、`inflight_count_`/io_pool 位图，以及 vm_stat 的 SwapTotal/SwapFree
+  精确相等（pswpin/pswpout 为累计值 >= active storage 之和）；kshell `swapcheck`。
+- `swapon` 运行期 kshell 入口成功后会启动 kswapd（见阶段 7 kswapd 文档/规划），
+  但本引擎仍不实现 `swapoff` 运行期入口与 TRIM。

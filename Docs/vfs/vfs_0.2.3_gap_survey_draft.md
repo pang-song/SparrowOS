@@ -24,6 +24,11 @@
 > 运行期入口仍留阶段 7+；旧 G4/G5 中「单 AS 跳过映射页」口径已作废，以
 > swap_design_draft/执行规划为准。
 >
+> 2026-12-22 阶段 7 状态补记（R4/R5）：G9 的 FPA 原子 free_pages + low/high 水位
+> 配置/压力等待、G10 的 `vm_stat` 单一真相计数器与 `meminfo` VM 段 / `vmstat` /
+> `swapcheck` 对账已落；`swap_design_draft`/`swap_engine` 同步早期接口口径。kswapd
+> 自动回收与 `swapoff` 运行期入口仍按阶段 7/后续处理（本仓不实现 swapoff/TRIM）。
+>
 > 基准：`HEAD` = `86d75ea7`（2026-12-21，已含 0.2.2.5 S1–S5 与其后的顶层整改、群岛式多进程、
 > 调用号去 class 位、错误语言负 errno 迁移、kthread ABI 去架构绑定，以及 12-21 两份回收设计增补）。
 >

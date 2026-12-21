@@ -29,6 +29,7 @@
  * ──────────────────────────────────────────────────────────────────────── */
 
 #include <stdint.h>
+#include "memory/vm_stat.h"
 
 namespace ummu::chunk_meta {
 inline constexpr uint64_t kOrderShift = 0;
@@ -192,6 +193,11 @@ inline bool chunk_dma_begin(chunk* c, ummu::chunk_state expect_state,
     c->add_flag(ummu::chunk_flags::kOnDma);
     ++c->pin_count;
     *out_gen = next;
+    /* R5 Writeback：RESIDENT 出站 DMA（文件 sync / swapout 写盘）才计；
+     * SWAPPED 换入读不计。调用方持 host.lock。 */
+    if (expect_state == ummu::chunk_state::resident) {
+        vm_stat_writeback_add(1ull << c->order());
+    }
     return true;
 }
 
@@ -203,8 +209,13 @@ inline bool chunk_dma_end(chunk* c, uint32_t gen) noexcept
     if (c == nullptr || gen == 0u) return false;
     if (!c->has_flag(ummu::chunk_flags::kOnDma) || c->dma_gen != gen)
         return false;
+    const bool was_resident =
+        (c->state() == ummu::chunk_state::resident);
     c->clear_flag(ummu::chunk_flags::kOnDma);
     if (c->pin_count > 0u) --c->pin_count;
+    if (was_resident) {
+        vm_stat_writeback_sub(1ull << c->order());
+    }
     return true;
 }
 

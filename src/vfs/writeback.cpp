@@ -18,7 +18,8 @@
 #include <new>
 
 #include "abi/usercall_abi.h"           /* EINVAL / EIO */
-#include "ummu/ummu.h"                  /* ummu_mark_dirty_from_ptes / fetch err */
+#include "ummu/ummu.h"
+#include "ummu/chunk_account.h"                  /* ummu_mark_dirty_from_ptes / fetch err */
 #include "ummu/content_tree.h"
 #include "memory/FreePagesAllocator.h"  /* 锁外释放帧 */
 #include "util/lock.h"                  /* spinlock_interrupt_about_guard */
@@ -91,7 +92,7 @@ uint32_t wb_collect_locked(content_host_t* host, uint64_t t_hi,
         if (!chunk_dma_begin(&c, ummu::chunk_state::resident, &gen)) {
             return true;
         }
-        c.clear_flag(ummu::chunk_flags::kDirty);
+        ummu::chunk_account::set_dirty(&c, false);
         batch->items[n].off = off;
         batch->items[n].c = &c;
         batch->items[n].gen = gen;
@@ -108,7 +109,7 @@ void wb_finish_one(content_host_t* host, chunk* c, bool ok, uint32_t gen)
     if (c == nullptr) return;
     if (!ok) {
         /* 失败恢复 dirty（与 I/O 期间可能的新脏位合并），保证下次重试。 */
-        c->add_flag(ummu::chunk_flags::kDirty);
+        ummu::chunk_account::set_dirty(c, true);
     }
     /* 成功不清 kDirty：I/O 期间的新写可能已重新置脏。
      * chunk_dma_end 校验 generation 后清 on_dma 并归还内部 DMA pin。 */
@@ -244,7 +245,7 @@ int vfs_host_evict_chunk(content_host_t* host, uint64_t off)
                                            &dma_gen)) {
                     return -EFAULT;
                 }
-                c->clear_flag(ummu::chunk_flags::kDirty);
+                ummu::chunk_account::set_dirty(c, false);
                 target = c;
                 need_sync = true;
             } else {

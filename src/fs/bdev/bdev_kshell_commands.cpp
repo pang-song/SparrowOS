@@ -116,6 +116,40 @@ int cmd_swapon(const line_t* line, exec_log_slice& out)
     return 0;
 }
 
+/* 阶段 7：只读对账检查（slot bitmap/free_slots/in_storage_chunks/inflight/
+ * io pool + vm_stat SwapTotal/SwapFree/pswpin/pswpout）。SAFE，无参数。 */
+int cmd_swapcheck(const line_t* line, exec_log_slice& out)
+{
+    if (line == nullptr || line->token_count != 1) {
+        out.print(klog::level::ERROR, "[ERROR] Usage: swapcheck\n");
+        return -EINVAL;
+    }
+    swap_reconcile_result r{};
+    const int rc = swap_global_reconcile(&r);
+    out.print(klog::level::INFO,
+              "swapcheck ok=%u active_storages=%u total_slots=%llu "
+              "usable_slots=%llu free_slots_sum=%llu bcb_free_slots_sum=%llu "
+              "swapped_chunks=%llu inflight=%llu io_pool_used=%llu "
+              "vm_swap_total=%llu vm_swap_free=%llu vm_pswpin=%llu "
+              "vm_pswpout=%llu bcb_valid=%u slots_ok=%u counters_ok=%u\n",
+              (unsigned)(r.ok ? 1u : 0u), (unsigned)r.active_storages,
+              (unsigned long long)r.total_slots,
+              (unsigned long long)r.usable_slots,
+              (unsigned long long)r.free_slots_sum,
+              (unsigned long long)r.bcb_free_slots_sum,
+              (unsigned long long)r.swapped_chunks_sum,
+              (unsigned long long)r.inflight_sum,
+              (unsigned long long)r.io_pool_used_sum,
+              (unsigned long long)r.vm_swap_total_pages,
+              (unsigned long long)r.vm_swap_free_pages,
+              (unsigned long long)r.vm_pswpin_pages,
+              (unsigned long long)r.vm_pswpout_pages,
+              (unsigned)(r.bcb_valid ? 1u : 0u),
+              (unsigned)(r.slots_ok ? 1u : 0u),
+              (unsigned)(r.counters_ok ? 1u : 0u));
+    return rc;
+}
+
 int cmd_swapstat(const line_t* line, exec_log_slice& out)
 {
     if (line == nullptr || line->token_count != 1) {
@@ -155,6 +189,8 @@ const kshell_v2_cmd_t g_bdevstat_v2_command_table[] = {
         cmd_swapon, command_risk_level_t::WARNING, false},
     {"swapstat", "Read-only swap storage status <swapstat>",
         cmd_swapstat, command_risk_level_t::SAFE, false},
+    {"swapcheck", "Read-only swap/storage/vm_stat reconcile check <swapcheck>",
+        cmd_swapcheck, command_risk_level_t::SAFE, false},
 };
 
 } // namespace

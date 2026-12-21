@@ -556,6 +556,26 @@ void vm_stat_snapshot_read(vm_stat_snapshot* out);
 
 ---
 
+### R5.4 阶段 7 落地回填（2026-12-22）
+
+- 已落 `src/include/memory/vm_stat.h` + `src/memory/vm_stat.cpp`（`Mem_module`）：
+  全局原子计数与 `vm_stat_snapshot_read`；`mem_total/mem_free` 直接取
+  `FreePagesAllocator::get_total_pages()/get_free_pages()`（与水位同源）。
+- 更新点接线：FPA alloc/free 成功路径（原子 free_pages）；`swap.cpp`
+  `swapon/swapoff/alloc_slot/free_slot/swapout_wait/swapin_wait`（SwapTotal/
+  SwapFree/pswpin/pswpout，`SwapFree` 与 `free_slots_` 同临界区）；`chunk.h`
+  `chunk_dma_begin/end`（RESIDENT 出站 Writeback）；`chunk_account.h` 集中
+  `Cached/Dirty`（`note_inserted/note_removed/set_dirty/before_swapout_commit/
+  after_swapin_commit`，所有 kDirty 置/清点已切 helper）；`ummu.cpp`
+  `mem_wiring` 成功出口（`kswapd_steal`）。
+- kshell：`meminfo` 追加 `=== VM ===` 段（原三段顺序/键名不变），新增 `vmstat`
+  （pswpin/pswpout/kswapd_steal）与 `swapcheck`（storage BCB 位图/free_slots/
+  in_storage_chunks_/inflight/io_pool + vm_stat 对账，失败 `-EIO`）；
+  `swapstat` 兼容既有输出。
+- 偏差：`swapoff` 仍只允许空 storage（0.2.3 边界）；其 storage 累计
+  `swap_in/out_pages_` 仍随对象复位，因此 `swapcheck` 对 pswpin/pswpout 以
+  「全局累计 >= active storage 之和」核对，SwapTotal/SwapFree 精确相等。
+
 ## R6 — kblk 零分配与 bio 分段验证
 
 ### R6.1 代码真值

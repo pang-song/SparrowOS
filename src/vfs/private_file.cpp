@@ -148,7 +148,8 @@ void pf_release_borrow_cb(void* ctx, chunk* c)
 /* 锁外统一分派：borrow_now 经 retire_borrowed 只归还借用；release_now 经
  * ummu_chunk_release（RESIDENT 放帧、SWAPPED 还槽、BORROWED 防御）。不持
  * private.host.lock / source.host.lock 调用 helper（回调内短暂取源锁）。 */
-void pf_release_dispose_batch(inode_t* src, pf_release_batch* b)
+void pf_release_dispose_batch(inode_t* src, content_host_t* host,
+                              pf_release_batch* b)
 {
     for (unsigned i = 0; i < b->bn; ++i) {
         pf_release_borrow_ctx ctx{src};
@@ -160,7 +161,7 @@ void pf_release_dispose_batch(inode_t* src, pf_release_batch* b)
     }
     for (unsigned i = 0; i < b->rn; ++i) {
         ummu_chunk_release_info info{};
-        (void)ummu_chunk_release(nullptr, b->release_now[i], nullptr, &info);
+        (void)ummu_chunk_release(host, b->release_now[i], nullptr, &info);
     }
 }
 
@@ -193,7 +194,7 @@ void private_file_release(content_host_t* h)
     for (;;) {
         pf_release_batch b{};
         pf_release_detach_batch_locked(pf, &b);
-        if (b.n != 0) pf_release_dispose_batch(src, &b);
+        if (b.n != 0) pf_release_dispose_batch(src, h, &b);
         if (b.saw_busy) {
             uint64_t busy_off = 0;
             bool has_busy = false;

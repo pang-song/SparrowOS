@@ -31,7 +31,8 @@
 #include "ummu/chunk.h"
 #include "ummu/content_tree.h"
 #include "ummu/host.h"
-#include "ummu/ummu.h"          /* ummu_chunk_put */
+#include "ummu/ummu.h"
+#include "ummu/chunk_account.h"          /* ummu_chunk_put */
 #include "util/lock.h"
 #include "vfs/writeback.h"      /* vfs_host_evict_chunk */
 #include "vfs/vfs_types.h"
@@ -172,7 +173,7 @@ void bdev_host_note_writable_map(content_host_t* h, uint64_t off, chunk* c,
     (void)pages;
     if (h == nullptr || c == nullptr) return;
     spinlock_interrupt_about_guard g(h->lock);
-    c->add_flag(ummu::chunk_flags::kDirty);
+    ummu::chunk_account::mark_dirty(c);
     c->add_flag(ummu::chunk_flags::kAccessed);
 }
 
@@ -410,7 +411,7 @@ int64_t bdev_write(inode_t* ino, uint64_t off, const void* kbuf, uint64_t len)
         __builtin_memcpy(dst + in_page, src + done, n);
         {
             spinlock_interrupt_about_guard g(ino->host.lock);
-            c->add_flag(ummu::chunk_flags::kDirty);
+            ummu::chunk_account::mark_dirty(c);
             c->add_flag(ummu::chunk_flags::kAccessed);
         }
         ummu_chunk_put(&ino->host, c, 0);

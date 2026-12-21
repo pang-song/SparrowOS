@@ -30,6 +30,7 @@
  * ════════════════════════════════════════════════════════════════════════ */
 
 #include "ummu/ummu.h"
+#include "ummu/chunk_account.h"
 #include "ummu/ensure.h"
 
 #include <stdint.h>
@@ -977,7 +978,7 @@ void dirty_mark_chunk_at(content_host_t* host, uint64_t off,
     if (c->order() > 18) return;
     const uint64_t cbytes = kDirtyScanPageSize << c->order();
     if (off < found_off || off - found_off >= cbytes) return;
-    c->add_flag(ummu::chunk_flags::kDirty);
+    ummu::chunk_account::mark_dirty(c);
 }
 
 } // namespace
@@ -1167,7 +1168,7 @@ void ad_apply_chunk_summary(content_host_t* host, uint64_t off,
     }
 
     if (accessed) chunk_mark_accessed(c);
-    if (dirty) c->add_flag(ummu::chunk_flags::kDirty);
+    if (dirty) ummu::chunk_account::mark_dirty(c);
     if (stat != nullptr) ++stat->updated_chunks;
 }
 
@@ -1696,6 +1697,7 @@ int ummu_host_mem_wiring_common(content_host_t* h, uint32_t budget_pages,
                 if (src == -ENODEV) src = -ENOMEM;   /* 无 active swap area */
                 if (src == 0) {
                     out->reclaimed_pages += static_cast<uint32_t>(pages);
+                    vm_stat_kswapd_steal_add(pages);
                 } else {
                     if (first_err == 0) first_err = src;
                     if (src == -ENOMEM || src == -EBUSY) break;
@@ -1731,6 +1733,7 @@ int ummu_host_mem_wiring_common(content_host_t* h, uint32_t budget_pages,
                     ummu_chunk_release_info info{};
                     (void)ummu_chunk_release(h, removed, nullptr, &info);
                     out->reclaimed_pages += static_cast<uint32_t>(pages);
+                    vm_stat_kswapd_steal_add(pages);
                     content_page_wake_all(tree);
                 } else {
                     (void)clear_latch(victim, gen);
@@ -1752,7 +1755,7 @@ int ummu_host_mem_wiring_common(content_host_t* h, uint32_t budget_pages,
                     c->state() == ummu::chunk_state::resident &&
                     c->map_count == 0 &&
                     c->has_flag(ummu::chunk_flags::kDirty)) {
-                    c->clear_flag(ummu::chunk_flags::kDirty);
+                    ummu::chunk_account::set_dirty(c, false);
                     dirty_cleared = true;
                 }
             }
@@ -1779,7 +1782,7 @@ int ummu_host_mem_wiring_common(content_host_t* h, uint32_t budget_pages,
                     /* 异常：不在树（不应发生，latch pin 保护）。 */
                     still_dirty = false;
                 } else if (!sync_ok) {
-                    cur->add_flag(ummu::chunk_flags::kDirty);
+                    ummu::chunk_account::set_dirty(cur, true);
                     if (cur->has_flag(ummu::chunk_flags::kOnDma) &&
                         cur->dma_gen == gen) {
                         (void)chunk_dma_end(cur, gen);
@@ -1820,6 +1823,7 @@ int ummu_host_mem_wiring_common(content_host_t* h, uint32_t budget_pages,
                 ummu_chunk_release_info info{};
                 (void)ummu_chunk_release(h, removed, nullptr, &info);
                 out->reclaimed_pages += static_cast<uint32_t>(pages);
+                vm_stat_kswapd_steal_add(pages);
                 content_page_wake_all(tree);
             } else {
                 (void)clear_latch(victim, gen);

@@ -372,8 +372,18 @@ const kshell_v2_help_t g_help_texts[] = {
       "    -v 追加逐堆明细（idx = HCB 数组下标）。\n"
       "  · MMU：gKernelSpace 已映射字节、VM 区间数与跨度、已落地物理区间字节，\n"
       "    以及 kernel.elf 侧页表页 live 数（自 pgtable_page_alloc 起算）。\n"
-      "  · 口径：先采样后打印；FPA free 与堆 used 是无锁快照（输出带 '~'），\n"
-      "    多核运行中只作趋势参考，不作强一致判据。纯只读。" },
+      "  · VM（阶段 7）：=== VM === 段打印 MemTotal/MemFree/SwapTotal/SwapFree/\n"
+      "    SwapCached/Cached/Dirty/Writeback_pages（单位 4K 页，读 vm_stat 快照；\n"
+      "    MemFree 与水位同源）。\n"
+      "  · 口径：先采样后打印；堆 used 是无锁快照（输出带 '~'），\n"
+      "    FPA free 为原子计数快照。纯只读。" },
+
+    { "vmstat",
+      "vmstat\n"
+      "  （无参数）",
+      "只读打印全局累计 VM/Swap 事件（0.2.3 阶段 7，R5）：\n"
+      "  · 固定 key=<4K pages> 行：pswpin / pswpout / kswapd_steal。\n"
+      "  · 数据源唯一 vm_stat_snapshot_read，不扫树、不分配。" },
 
     // ── PCIe ECAM 诊断（pcie_kshell_commands.cpp）──
     { "lspci",
@@ -712,7 +722,16 @@ const kshell_v2_help_t g_help_texts[] = {
       "    area_id=<n> active=1 total_slots=<n> free_slots=<n> swapped_chunks=<n>\n"
       "    swap_in_pages=<n> swap_out_pages=<n>（读取 global_swap_storages 指针快照，\n"
       "    再逐个 storage.lock 快照字段；不嵌套锁、不分配）。\n"
-      "  · 阶段 7 再接 vm_stat 全局计数器与 meminfo VM 段。" },
+      "  · 全局累计 pswpin/pswpout/kswapd_steal 见 vmstat；槽/位图/计数对账见 swapcheck。" },
+
+    { "swapcheck",
+      "swapcheck\n"
+      "  （无参数）",
+      "只读对账检查（0.2.3 阶段 7）：\n"
+      "  · 逐 active storage 核对 BCB 位图 btree_validation、free_slots_ 与位图\n"
+      "    free_count 折算、in_storage_chunks_ <= 已用槽、inflight/io_pool 位图；\n"
+      "  · 汇总与 vm_stat 对账 SwapTotal/SwapFree（精确相等）及 pswpin/pswpout；\n"
+      "  · 输出 ok=1/0 与各字段，失败返回 -EIO 供脚本判红。" },
 
     // ── 0.2.3 阶段5：swaptest（src/tests/swap_runtime_test.cpp）──
     { "swaptest",

@@ -22,6 +22,8 @@
 #include "ummu/host.h"
 #include "ummu/content_tree.h"
 #include "memory/FreePagesAllocator.h"
+#include "memory/vm_stat.h"
+#include "ummu/chunk_account.h"
 #include "memory/main_phyaddr_access_window.h"
 
 #include <cerrno>
@@ -212,6 +214,7 @@ int swap_storage_t::alloc_slot(uint8_t order, uint64_t* out_base_slot)
         return -EIO;
     }
     free_slots_ -= slots;
+    vm_stat_swap_free_sub(slots);
     return 0;
 }
 
@@ -224,6 +227,7 @@ int swap_storage_t::free_slot(uint8_t order, uint64_t base_slot)
                                                 order, base_slot);
     if (rc != 0) return rc;
     free_slots_ += (1ull << order);
+    vm_stat_swap_free_add(1ull << order);
     return 0;
 }
 
@@ -265,6 +269,108 @@ void swap_storage_t::status_snapshot(swap_storage_status_t* out)
     out->swapped_chunks = in_storage_chunks_;
     out->swap_in_pages = swap_in_pages_;
     out->swap_out_pages = swap_out_pages_;
+}
+
+int swap_storage_t::reconcile(swap_storage_reconcile* out)
+{
+    if (out == nullptr) return -EINVAL;
+    *out = swap_storage_reconcile{};
+    spinlock_interrupt_about_guard g(lock);
+    if (!active_) return -EINVAL;
+
+    out->area_id = area_id_;
+    out->total_slots = pages_count_;
+    out->usable_slots = pages_count_ > 0 ? pages_count_ - 1 : 0;
+    out->free_slots = free_slots_;
+    out->swapped_chunks = in_storage_chunks_;
+    out->swap_in_pages = swap_in_pages_;
+    out->swap_out_pages = swap_out_pages_;
+    out->inflight = inflight_count_;
+
+    uint64_t calc = 0;
+    const uint8_t max_ord = alloc_engine.fnd.get_max_order();
+    for (uint8_t o = 0; o <= max_ord && o < 65; ++o) {
+        calc += alloc_engine.fnd.get_free_count(o) << o;
+    }
+    out->bcb_free_slots = calc;
+    out->bcb_valid = (alloc_engine.fnd.btree_validation() == 0);
+
+    uint64_t used_pool = 0;
+    if (io_pool.slot_bitmap != nullptr) {
+        for (uint32_t i = 0; i < io_pool.bio_pool_size; ++i) {
+            if (pool_bit_get(io_pool.slot_bitmap, i)) ++used_pool;
+        }
+    }
+    out->io_pool_used = used_pool;
+
+    const uint64_t used_slots =
+        out->usable_slots >= out->free_slots
+            ? out->usable_slots - out->free_slots : 0;
+    bool ok = out->bcb_valid && (out->free_slots == out->bcb_free_slots) &&
+              (out->swapped_chunks <= used_slots) &&
+              (out->free_slots <= out->usable_slots);
+    if (out->inflight == 0 && used_pool != 0) ok = false;
+    if (out->inflight > 0 && used_pool < out->inflight) ok = false;
+    out->slot_ok = ok;
+    return 0;
+}
+
+int swap_global_reconcile(swap_reconcile_result* out)
+{
+    if (out == nullptr) return -EINVAL;
+    *out = swap_reconcile_result{};
+
+    swap_storage_t* ptrs[SWAP_MAX_STORAGES] = {};
+    uint32_t total = 0;
+    {
+        spinlock_interrupt_about_guard g(global_swap_storages_lock);
+        for (uint32_t i = 0; i < SWAP_MAX_STORAGES; ++i) {
+            if (global_swap_storages[i] != nullptr)
+                ptrs[total++] = global_swap_storages[i];
+        }
+    }
+
+    bool all_slot_ok = true;
+    bool all_bcb_ok = true;
+    for (uint32_t i = 0; i < total; ++i) {
+        swap_storage_reconcile sr{};
+        const int rc = ptrs[i]->reconcile(&sr);
+        if (rc != 0) continue;
+        ++out->active_storages;
+        out->total_slots += sr.total_slots;
+        out->usable_slots += sr.usable_slots;
+        out->free_slots_sum += sr.free_slots;
+        out->bcb_free_slots_sum += sr.bcb_free_slots;
+        out->swapped_chunks_sum += sr.swapped_chunks;
+        out->swap_in_pages_sum += sr.swap_in_pages;
+        out->swap_out_pages_sum += sr.swap_out_pages;
+        out->inflight_sum += sr.inflight;
+        out->io_pool_used_sum += sr.io_pool_used;
+        if (!sr.slot_ok) all_slot_ok = false;
+        if (!sr.bcb_valid) all_bcb_ok = false;
+    }
+
+    vm_stat_snapshot vm{};
+    vm_stat_snapshot_read(&vm);
+    out->vm_swap_total_pages = vm.swap_total_pages;
+    out->vm_swap_free_pages = vm.swap_free_pages;
+    out->vm_pswpin_pages = vm.pswpin_pages;
+    out->vm_pswpout_pages = vm.pswpout_pages;
+    out->bcb_valid = all_bcb_ok;
+    out->slots_ok = all_slot_ok &&
+                    out->free_slots_sum == out->bcb_free_slots_sum &&
+                    out->swapped_chunks_sum <=
+                        (out->usable_slots >= out->free_slots_sum
+                             ? out->usable_slots - out->free_slots_sum : 0);
+    out->counters_ok =
+        (out->vm_swap_total_pages >= out->usable_slots) &&
+        (out->vm_swap_total_pages - out->usable_slots == 0) &&
+        (out->vm_swap_free_pages == out->free_slots_sum) &&
+        (out->vm_pswpin_pages >= out->swap_in_pages_sum) &&
+        (out->vm_pswpout_pages >= out->swap_out_pages_sum);
+    out->ok = all_slot_ok && out->bcb_valid && out->slots_ok &&
+              out->counters_ok;
+    return out->ok ? 0 : -EIO;
 }
 
 int swap_global_status_snapshot(swap_storage_status_t* out, uint32_t cap,
@@ -645,6 +751,10 @@ int swap_storage_t::swapon(const Ktemplats::list_doubly<swap_interval_t>& swap_i
             spinlock_interrupt_about_guard g(global_swap_storages_lock);
             if (global_swap_storages[id] == nullptr) {
                 global_swap_storages[id] = this;
+                /* R5：登记成功才对全局 SwapTotal/SwapFree 入账
+                 * （SwapTotal 不含保留头槽 0，与 free_slots_ 同口径）。 */
+                vm_stat_swap_total_add(pages_count_ > 0 ? pages_count_ - 1 : 0);
+                vm_stat_swap_free_add(free_slots_);
                 ok = true;
             }
         }
@@ -673,6 +783,8 @@ int swap_storage_t::swapoff()
     kblk::gendisk_window_reg* wins = nullptr;
     uint32_t count = 0;
     uint8_t id = 0xFF;
+    uint64_t off_total_usable = 0;
+    uint64_t off_free_slots = 0;
     {
         spinlock_interrupt_about_guard g(lock);
         if (!active_) return -EINVAL;
@@ -687,6 +799,8 @@ int swap_storage_t::swapoff()
         active_ = false;
         id = area_id_;
         area_id_ = 0xFF;
+        off_total_usable = pages_count_ > 0 ? pages_count_ - 1 : 0;
+        off_free_slots = free_slots_;
         count = intervals_count;
         ivs = intervals;
         wins = window_regs;
@@ -698,8 +812,11 @@ int swap_storage_t::swapoff()
 
     if (id < SWAP_MAX_STORAGES) {
         spinlock_interrupt_about_guard g(global_swap_storages_lock);
-        if (global_swap_storages[id] == this)
+        if (global_swap_storages[id] == this) {
             global_swap_storages[id] = nullptr;
+            vm_stat_swap_total_sub(off_total_usable);
+            vm_stat_swap_free_sub(off_free_slots);
+        }
     }
 
     int urc = 0;
@@ -1156,6 +1273,8 @@ int swap_storage_t::swapout_wait(swap_bio* bio)
             c->dma_gen == bio->dma_gen &&
             c->real_address == bio->paddr) {
             if (chunk_dma_end(c, bio->dma_gen)) {
+                /* R5：清残留 kDirty 并扣 Cached（INODE/BLOCK）后再翻 SWAPPED。 */
+                ummu::chunk_account::before_swapout_commit(h->klass, c);
                 c->real_address =
                     swap_encode_slot(area_id_, bio->base_slot);
                 c->set_state(ummu::chunk_state::swapped);
@@ -1183,6 +1302,7 @@ int swap_storage_t::swapout_wait(swap_bio* bio)
         spinlock_interrupt_about_guard g(lock);
         ++in_storage_chunks_;
         swap_out_pages_ += slots;
+        vm_stat_pswpout_add(slots);
         if (inflight_count_ > 0) --inflight_count_;
     }
     destroy_bios_(bio);
@@ -1454,6 +1574,7 @@ int swap_storage_t::swapin_wait(swap_bio* bio)
                     c->real_address = bio->paddr;
                     c->set_state(ummu::chunk_state::resident);
                     chunk_mark_accessed(c);
+                    ummu::chunk_account::after_swapin_commit(h->klass, c);
                     committed = true;
                 }
             }
@@ -1466,6 +1587,7 @@ int swap_storage_t::swapin_wait(swap_bio* bio)
                 if (slot_freed) {
                     if (in_storage_chunks_ > 0) --in_storage_chunks_;
                     swap_in_pages_ += slots;
+                    vm_stat_pswpin_add(slots);
                 }
                 if (inflight_count_ > 0) --inflight_count_;
             }

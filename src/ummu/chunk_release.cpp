@@ -14,6 +14,8 @@
  */
 #include "ummu/ummu.h"
 #include "ummu/swap.hpp"
+#include "ummu/chunk_account.h"
+#include "memory/vm_stat.h"
 
 #include <cerrno>
 
@@ -55,6 +57,10 @@ int ummu_chunk_release(content_host_t* host, chunk* c,
         if (out != nullptr) out->status = ummu_chunk_release_status::deferred_busy;
         return 0;
     }
+
+    /* R5：RESIDENT 记录删除统一回扣 Cached（INODE/BLOCK 才计）与 Dirty；
+     * SWAPPED 已在 swapout 提交扣过，BORROWED 不计。chunk 已摘链独占。 */
+    ummu::chunk_account::note_removed(host != nullptr ? host->klass : 0, *c);
 
     switch (c->state()) {
     case ummu::chunk_state::resident: {

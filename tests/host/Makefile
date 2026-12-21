@@ -465,9 +465,9 @@ SWAP_KBLK_OBJS = ../../src/block/kblk_status.o ../../src/block/kblk_bio.o \
                  ../../src/block/kblk_gendisk_windows.o ../../src/block/kblk_gendisk_split.o \
                  ../../src/block/kblk_gendisk_pump.o
 
-SWAP_CORE_OBJS = swap_core_host_test.o ../../src/memory/BCB_fnd_V5.o \
+SWAP_CORE_OBJS = swap_core_host_test.o host_inode_stubs.o ../../src/memory/BCB_fnd_V5.o \
                  $(SWAP_KBLK_OBJS) ../../src/utils/lock.o \
-                 ../../src/utils/os_utils_portable_min.o
+                 ../../src/utils/os_utils_portable_min.o $(VMSTAT_OBJ)
 
 swap_core_host_test.o: swap_core_host_test.cpp $(VFS_HDRS) $(UMMU_HDRS) kblk_fake_disk.h \
                        ../../src/block/kblk_gendisk_windows.cpp
@@ -985,3 +985,27 @@ run_phase7_pressure_host: phase7_pressure_host_test
 	./phase7_pressure_host_test
 
 .PHONY: run_phase7_pressure_host
+
+# ────────────────────────────────────────────────────────────────
+# phase7_vmstat_host_test — 0.2.3 阶段 7 R5：vm_stat 计数器/更新点/对账
+#   被测：chunk.h 的 DMA Writeback 计数、chunk_account.h 的 Cached/Dirty
+#   记账、swap.cpp 的 SwapTotal/Free/pswpin/pswpout 与 reconcile、
+#   碎片化多 interval swap fixture 的 mem_wiring 回收。
+# ────────────────────────────────────────────────────────────────
+P7_VMSTAT_OBJS = phase7_vmstat_host_test.o host_inode_stubs.o \
+                 ../../src/ummu/chunk_release.o ../../src/ummu/swap.o \
+                 ../../src/ummu/ummu.o ../../src/memory/BCB_fnd_V5.o \
+                 $(SWAP_KBLK_OBJS) ../../src/utils/lock.o \
+                 ../../src/utils/os_utils_portable_min.o $(VMSTAT_OBJ)
+
+phase7_vmstat_host_test.o: phase7_vmstat_host_test.cpp $(UMMU_HDRS) \
+                           swap_fake_disk.h swap_fragmented_fixture.h
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+phase7_vmstat_host_test: $(P7_VMSTAT_OBJS)
+	$(CXX) -o $@ $(P7_VMSTAT_OBJS) $(LDFLAGS)
+
+run_phase7_vmstat_host: phase7_vmstat_host_test
+	./phase7_vmstat_host_test
+
+.PHONY: run_phase7_vmstat_host

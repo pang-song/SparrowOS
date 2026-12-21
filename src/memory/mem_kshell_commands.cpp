@@ -20,6 +20,7 @@
 #include "memory/kpoolmemmgr.h"
 #include "memory/AddresSpace.h"
 #include "memory/pgtable_page.h"
+#include "memory/vm_stat.h"
 #include <cerrno>
 
 // ── 辅助 ────────────────────────────────────────────────────────
@@ -648,6 +649,7 @@ int cmd_vminfo(const line_t* line, exec_log_slice& out) {
 struct mem_sample_t {
     uint64_t    fpa_total;
     uint64_t    fpa_free;
+    vm_stat_snapshot vm;
     fpa_stats   fpa;
     kpool_usage_t heap;
     uint64_t    kernel_occupied;
@@ -661,6 +663,7 @@ void sample_memory(mem_sample_t* s)
 {
     s->fpa_total = FreePagesAllocator::get_total_budget_bytes();
     s->fpa_free  = FreePagesAllocator::get_free_bytes();
+    vm_stat_snapshot_read(&s->vm);
     s->fpa       = FreePagesAllocator::get_fpa_stats_all();
     s->heap      = kpoolmemmgr_t::get_usage();
     s->kernel_occupied = gKernelSpace ? gKernelSpace->get_occupyied_size() : 0;
@@ -790,6 +793,47 @@ int cmd_meminfo(const line_t* line, exec_log_slice& out)
               (unsigned long long)s.pgtable_pages,
               (unsigned long long)(s.pgtable_pages * 4096ull));
 
+    /* R5：VM 段（稳定 key=value，单位 4K 页；与水位/vmstat/swapcheck 同源） */
+    out.print(klog::level::INFO, "=== VM ===\n");
+    out.print(klog::level::INFO,
+              "MemTotal_pages=%llu\n"
+              "MemFree_pages=%llu\n"
+              "SwapTotal_pages=%llu\n"
+              "SwapFree_pages=%llu\n"
+              "SwapCached_pages=%llu\n"
+              "Cached_pages=%llu\n"
+              "Dirty_pages=%llu\n"
+              "Writeback_pages=%llu\n",
+              (unsigned long long)s.vm.mem_total_pages,
+              (unsigned long long)s.vm.mem_free_pages,
+              (unsigned long long)s.vm.swap_total_pages,
+              (unsigned long long)s.vm.swap_free_pages,
+              (unsigned long long)s.vm.swap_cached_pages,
+              (unsigned long long)s.vm.cached_pages,
+              (unsigned long long)s.vm.dirty_pages,
+              (unsigned long long)s.vm.writeback_pages);
+
+    return 0;
+}
+
+// ── vmstat ────────────────────────────────────────────────────
+// 只读全局累计事件（R5）：稳定 key=<4K pages> 行。数据源唯一：
+// vm_stat_snapshot_read；不扫树、不分配（先采样后打印）。
+int cmd_vmstat(const line_t* line, exec_log_slice& out)
+{
+    if (line == nullptr || line->token_count != 1) {
+        out.print(klog::level::ERROR, "[ERROR] Usage: vmstat\n");
+        return -EINVAL;
+    }
+    vm_stat_snapshot s{};
+    vm_stat_snapshot_read(&s);
+    out.print(klog::level::INFO,
+              "pswpin=%llu\n"
+              "pswpout=%llu\n"
+              "kswapd_steal=%llu\n",
+              (unsigned long long)s.pswpin_pages,
+              (unsigned long long)s.pswpout_pages,
+              (unsigned long long)s.kswapd_steal_pages);
     return 0;
 }
 
@@ -869,8 +913,10 @@ static const kshell_v2_cmd_t g_mem_v2_command_table[] = {
         cmd_phymem,      command_risk_level_t::SAFE, false},
     {"vminfo",      "Print VM interval mapping table",
         cmd_vminfo,      command_risk_level_t::SAFE, false},
-    {"meminfo",     "Memory resource snapshot: FPA / heap / MMU [-v for detail]",
+    {"meminfo",     "Memory resource snapshot: FPA / heap / MMU / VM [-v for detail]",
         cmd_meminfo,     command_risk_level_t::SAFE, false},
+    {"vmstat",      "Read-only global VM/Swap counters <vmstat>",
+        cmd_vmstat,      command_risk_level_t::SAFE, false},
     {"tlbstat",    "User AS targeted TLB shootdown stats: tlbstat [reset]",
         cmd_tlbstat,     command_risk_level_t::SAFE, false},
 };

@@ -40,7 +40,8 @@
 #include "fs/tmpfs/tmpfs_inode.h"    /* tmpfs_sb_info_t（nr_pages / max_pages） */
 #include "vfs/vfs.h"                 /* inode_t（tree.pages / i_size / i_sb） */
 #include "ummu/chunk.h"              /* chunk / ummu::chunk_state */
-#include "ummu/ummu.h"               /* ummu_host_unmap_range / ummu_chunk_release（D2/R-06） */
+#include "ummu/ummu.h"
+#include "ummu/chunk_account.h"               /* ummu_host_unmap_range / ummu_chunk_release（D2/R-06） */
 #include "abi/usercall_abi.h"        /* EINVAL / EISDIR / ENOSPC / ENOMEM / EFBIG */
 #include "util/lock.h"               /* spinlock_interrupt_about_guard */
 
@@ -251,6 +252,7 @@ int tmpfs_chunk_get(inode_t* ino, uint64_t page_off, bool create,
                         what = ins_t::nonresident;
                     }
                 } else if (ino->tree.pages.insert(page_off, nc)) {
+                    ummu::chunk_account::note_inserted(ino->host.klass, nc);
                     nc->pin_count = 1;
                     winner = nc;
                     what = ins_t::fresh;
@@ -271,6 +273,7 @@ int tmpfs_chunk_get(inode_t* ino, uint64_t page_off, bool create,
                     what = ins_t::nonresident;
                 }
             } else if (ino->tree.pages.insert(page_off, nc)) {
+                ummu::chunk_account::note_inserted(ino->host.klass, nc);
                 nc->pin_count = 1;
                 winner = nc;
                 what = ins_t::fresh;
