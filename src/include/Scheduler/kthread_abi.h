@@ -4,7 +4,6 @@
 #include "Scheduler/task.h"                  // task::event_type_t（指针版第 4 参）
 #include "Scheduler/wait_queue.h"            // task_wait_queue（指针版 arg0）
 #include "util/lock.h"                       // spinlock_cpp_t（单槽版 arg0）
-#include "arch/x86_64/abi/pt_regs.h"
 struct kthread_creating_package;
 class task;
 struct process;
@@ -95,14 +94,6 @@ extern "C" {
     // 返回：0 = 登记后阻塞、被 victim 的死亡唤醒；1 = 目标已 zombie/dead；
     //       2 = 已有等待者（v1 单等待者，调用方自行决定重试或放弃）。
     uint64_t kthread_wait_task_dead(task* target);
-    // v0.0.0.1 用户 task 的 class-2 nanosleep：把**用户帧**存进 uctx（不碰
-    // priv_ctx）、置 blocked、挂同一个 deadline 队列；到点由
-    // sched_timer_wake_task 唤醒，调度器按 choose==u_ctx 从 uctx iret 回用户态。
-    // 返回契约：传入的 frame 是 rsp0 权威帧，整帧保存为 t->uctx->xtd_ctx；
-    // 默认返回值由调用方在调用前写进 frame->rax，保存后不再回写旧栈帧。
-    // 永不返回（返回 = 调度器在 blocked 路径上折返，就地 panic）。
-    // 调用前提：t 正在 running、frame->CS.RPL==3、frame->rax 已含默认返回值。
-    [[noreturn]] void user_task_sleep_hres(task* t, x64_standard_context_v2* frame, uint64_t us);
     /* 唤醒目标线程。
      * 返回：
      *   0        成功（含目标已 ready/running 的幂等唤醒；或已登记 wake_pending
@@ -176,13 +167,7 @@ extern "C" {
     // bq_pop_all / bq_flush_pending 见 Scheduler/bq_system.h（C++ 链接，非 syscall 入口）
     void common_idle();
     extern char allkthread_true_enter;
-    // [FIX-F3 / MS-2/14] 取消 [[noreturn]]：每核调度门命中时 resched 会直接返回
-    // （让进行中的那次调度在退栈时完成），调用方需处理“返回”分支。
-    void resched(x64_standard_context_v2* frame);
 }
-// raw #PF body → uctx：把已经冻结的 ring3 现场（GPRs + iret 帧）存进
-// task->uctx，并把 choose 切到 u_ctx。懒 #PF upcall 的公共入口：
-// 唯一调用点是 raw #PF body（存现场后切 priv shadow）；
-// ummu_fault_resume_user 只做 choose=u_ctx + atomic_load，不再保存帧。
-// 前置：task 与 uctx 非空；frame 是刚刚的 #PF 现场，不是伪造帧。
-void save_user_frame_to_uctx(task* task_ptr, x64_standard_context_v2* frame);
+// 带 x64 中断帧/用户帧参数的入口声明（resched / save_user_frame_to_uctx /
+// user_task_sleep_hres）已收口到 arch/x86_64/abi/kthread_abi_x64.h；
+// 业务层不因本头文件被迫包含 pt_regs 布局。

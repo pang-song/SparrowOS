@@ -18,7 +18,7 @@
 #include "Scheduler/per_processor_scheduler.h"        // next_task_with_routine
 #include "util/lock.h"                                // task_lock 守卫
 
-#include "Scheduler/kthread_abi.h"                    // save_user_frame_to_uctx
+#include "arch/x86_64/abi/kthread_abi_x64.h"          // save_user_frame_to_uctx
 #include "ummu/process_vm_table.h"                    // find_by_vaddr / vm->lock
 #include "user/user_obs.h"                            // ring3 #PF 观测账本
 #include "arch/x86_64/Interrupt_system/loacl_processor.h" // K_cs_idx / K_ds_ss_idx

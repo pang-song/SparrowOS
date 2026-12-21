@@ -31,7 +31,7 @@
 调用号（`kthread_call_num`）、寄存器传参约定、asm stub（`yield.asm`）与表结构
 **不因本重构改变**：这是纯分层整理，不改 ABI。
 
-本稿尚未覆盖的点见 §6；seam 形式与迁移顺序待设计方拍板。
+2026-12-21 已按本稿完成实现落地（§5 全量表项一次落地，落地记录见 §8）。
 
 ---
 
@@ -164,8 +164,9 @@ struct kthread_ctx_ops {
     void save_current(uint64_t default_ret);
     // 正常返回：把快路径返回值写入调用帧的返回槽（架构层决定是 frame->rax）。
     void return_now(uint64_t ret);
-    // 甩掉当前栈切换下一任务；按契约不应返回（若折返由实现 panic）。
-    [[noreturn]] void switch_out();
+    // 甩掉当前栈切换下一任务。仅 yield 同任务就地落地会正常返回；
+    // 其它调用方若观察到返回，必须自行 panic。
+    void switch_out();
 };
 ```
 
@@ -310,8 +311,7 @@ void x64_kthread_block_if_equal(x64_standard_context_v2* frame)
 
 ## 6. 待设计方拍板项
 
-1. **迁移提交粒度**：按 §5 的“先 7/8/9/11 验证 seam，再 2/4/10/0”拆分，还是
-   一次收完所有表项。
+无。迁移按 2026-12-21 设计方指示一次性收完全部表项（见 §8）。
 
 （seam 形式、core 命名与单源文件落点、`panic_v2(nullptr, ...)` 写法、
 测试策略已于 §7 拍板。）
@@ -330,3 +330,35 @@ void x64_kthread_block_if_equal(x64_standard_context_v2* frame)
 4. **测试策略**：不搞过多测试/额外测试夹具，按平常使用即可测试；
    新接口/命名照常补必要文档注释，不补宿主单测。
 
+
+---
+
+## 8. 实现落地记录（2026-12-21）
+
+- **架构无关业务层**：`src/scheduler/kthread_core.cpp` +
+  `src/include/Scheduler/kthread_core.h`，声明 `kthread_ctx_ops` 与
+  `kthread_exit_core` / `kthread_yield_core` / `kthread_block_core` /
+  `block_if_equal_core` / `block_if_equal_slot_core` / `sleep_hres_core` /
+  `wait_task_dead_core`；不含 `x64_standard_context_v2` / `pt_regs` 类型。
+- **x86_64 架构绑定层**：`src/arch/x86_64/Interrupts/kthread_abi_x64.cpp` +
+  `src/include/arch/x86_64/abi/kthread_abi_x64.h`，含 `kthread_ctx_ops` 的
+  x64 实现、`x64_kthread_*` wrapper、`kthread_call_table` /
+  `kthread_call_cpp_enter` 入口与 `user_task_sleep_hres`；
+  `kthread_common_save` / `resched` / `save_user_frame_to_uctx` 仍在
+  `src/scheduler/kthread_interfaces.cpp`（原保存原语与普通 C 接口不变）。
+- **头文件收口**：`src/include/Scheduler/kthread_abi.h` 去掉 `pt_regs.h`
+  直接包含；带帧参数的 `user_task_sleep_hres` / `resched` /
+  `save_user_frame_to_uctx` 声明移入 `kthread_abi_x64.h`，引用方同步。
+- **返回值一致性**：`kthread_ctx_ops::save_current(default_ret)` 先把默认
+  返回码写入 `frame->rax` 再调 `kthread_common_save`，保持与拆分前逐字节
+  一致的内核调用号 `rax`（`sleep_hres` 内核帧保留 10、用户帧保留调用方预置值）。
+- **`switch_out()` 返回约定**：`yield` 同任务就地落地会正常返回；其它 core
+  在 `switch_out()` 后自行 `panic_v2(nullptr, ...)`。
+- **构建 / 静态检查**：`scripts/build_image.sh` 成功；`fpu-vector-check` 0 命中。
+- **系统测试（TCG + SPDB_NET，`run` + `wait` 顺序）**：
+  - `sleep_hres 1000 10`、`timer_selftest`、`kill_test wait 50000` PASS；
+  - `/tests/ufutex_smoke`：9 场景 PASS，`FS_PASS`，wait exit=7；
+  - `/tests/uthreads_smoke`：`main-exit` / `worker0-exit` / `worker1-exit`，wait exit=0；
+  - `/tests/utls_runtime_selftest`：`UTLS_RUNTIME_SELFTEST_OK`，wait exit=0；
+  - `/tests/ubdev_vfs_smoke`：`UBDEV_VFS_SMOKE_OK`，wait exit=0；
+  - 全程无串口 PANIC。

@@ -5,6 +5,7 @@ set(Interrupts_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/ummu_fault_terminal.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/exc_stats.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/x86_vecs_deliver_mgr.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/kthread_abi_x64.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/interrupt_kshell_commands.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Sysdef_exception_entries.asm
     ${CMAKE_CURRENT_SOURCE_DIR}/ummu_fault_entry.asm

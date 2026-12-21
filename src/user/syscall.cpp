@@ -36,7 +36,7 @@
 #include "arch/x86_64/Interrupt_system/loacl_processor.h"  // K_cs_idx / K_ds_ss_idx
 #include "Scheduler/task.h"                   // task / u_ctx_t / task_lock
 #include "Scheduler/process.h"                // process PCB
-#include "Scheduler/kthread_abi.h"            // user_task_sleep_hres
+#include "arch/x86_64/abi/kthread_abi_x64.h"  // user_task_sleep_hres
 #include "Scheduler/futex.h"                  // futex_wait / futex_wake（薄包装转接）
 #include "Scheduler/scheduler_types.h"        // INIT_DEFAULT_RFLAGS
 #include "util/lock.h"                        // interrupt_guard

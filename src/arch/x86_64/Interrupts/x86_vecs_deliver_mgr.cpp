@@ -4,7 +4,7 @@
 #include "arch/x86_64/core_hardwares/lapic.h"
 #include "debug/kptrace.h"
 #include "log/printk.h"
-#include "Scheduler/kthread_abi.h"
+#include "arch/x86_64/abi/kthread_abi_x64.h"
 #include "memory/all_pages_arr.h"
 #include "arch/x86_64/cpuid_intel.h"
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
