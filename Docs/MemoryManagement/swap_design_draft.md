@@ -1040,6 +1040,29 @@ pages.find(off):
   `swaptest` 验证；多 AS/teardown 保活（R1 `bind_id`/`reclaim_refs`）与共享
   tmpfs 多岛并发换入硬化留阶段 6。
 
+**阶段 6 落地记录（2026-12-22）**
+
+- **R1 保活/版本**：`binding_t` 落 `bind_id/owner_vm/prot`；`AddressSpace` 落无锁原子
+  `reclaim_state`（dying + refs）与 `as_try_get_reclaim/as_put_reclaim/as_begin_destroy`；
+  `ummu_host_rmap_snapshot` 零分配按 `bind_id` 批量 + AS 回收引用；filtered/interval unmap、
+  dirty/ad 收割统一 AS 引用 + TLB ACK 后版本复核 + 身份校验扣 `map_count`；
+  `process_release_resources` 先置 dying、拆完 interval 后在 AS purge/delete 与 vm delete 前
+  无锁 drain refs==0（不再向已释放 AS 发 IPI）。
+- **unmap-first 与 latch 顺序修正**：`mem_wiring` 先取 resident `kOnDma` latch（被借用源页
+  在 `reclaim_unborrow` 借闸窗口内撤 alias + 拿源 latch）再 unmap-first + 同步 shootdown，
+  ACK 后复核 chunk/latch/pin/map_count/borrow 再走 `swap_engine_swapout_latched_sync`；
+  关闭「unmap 与 latch 之间 fault 重装 PTE」窗口。
+- **共享 tmpfs 多岛并发换入**：`ummu_host_wait_page_ready` 在 `host.lock` 内单赢家
+  `chunk_dma_begin(swapped)`，其余等待者睡 `page_wait`（序数法），引擎 latched swapin；
+  失败清 latch + wake_all；共享 tmpfs 同页多 AS 并发 fault 只分配/换入一次。
+- **借用 alias 竞态**：源页 `reclaim_unborrow` 的 `i_borrow_hold` 覆盖撤 alias → 拿源 latch；
+  `borrow_alias`/`classify_pf_hit`/`pf_cow_pin_source` 拒绝源 `kOnDma`；alias pin 在途时源页
+  延迟换出、pin 归零后 retire 归还 borrow_count；不会换出仍被 alias 映射的源帧。
+- 运行期 `swaptest` 增 `runtime_multi_as_rounds`（多 AS 映射页 unmap-first/换入 3 轮）与
+  `runtime_shared_tmpfs_rounds`（多 AS + kthread 双岛并发共享 tmpfs 页换入 3 轮，单次
+  swap_in 校验）；宿主 `phase6_concurrency_host_test` 覆盖快照/顺序/版本重查、屏障
+  munmap/teardown+drain、alias retire、共享 tmpfs 单 latch 成功/失败唤醒与零分配。
+
 **实现层待办（非设计待拍板）**
 
 - `chunk.h` 已于 2026-12-21 落地 `kOnDma`、`dma_gen`、`chunk_dma_begin/end` 与

@@ -807,6 +807,119 @@ extern "C" int swap_engine_swapout_sync(chunk* c, content_host_t* h,
     return st->swapout_wait(&bio);
 }
 
+/* 阶段6：latched 同步桥。调用方已在 host.lock 内取得 kOnDma latch（gen），
+ * 失败路径保证清 latch + wake_all（含参数/查找失败），成功后引擎提交并唤醒。
+ * chunk/base_slot 校验在 *_async_latched 内复核；本层不重复 begin。 */
+namespace {
+bool swap_force_clear_latch(chunk* c, content_host_t* h, uint32_t gen)
+{
+    if (c == nullptr || h == nullptr || gen == 0) return false;
+    bool cleared = false;
+    {
+        spinlock_interrupt_about_guard g(h->lock);
+        if (c->has_flag(ummu::chunk_flags::kOnDma) && c->dma_gen == gen) {
+            cleared = chunk_dma_end(c, gen);
+        }
+    }
+    if (cleared) content_page_wake_all(content_host_tree(h));
+    return cleared;
+}
+} // namespace
+
+extern "C" int swap_engine_swapin_latched_sync(chunk* c, content_host_t* h,
+                                               page_state_t ps, uint32_t gen)
+{
+    if (c == nullptr || h == nullptr || gen == 0) return -EINVAL;
+
+    uint8_t area = 0xFF;
+    uint8_t order = 0;
+    {
+        spinlock_interrupt_about_guard g(h->lock);
+        if (c->state() != ummu::chunk_state::swapped ||
+            !c->has_flag(ummu::chunk_flags::kOnDma) ||
+            c->dma_gen != gen || c->real_address == 0) {
+            return -EINVAL;
+        }
+        order = c->order();
+        area = swap_decode_area(c->real_address);
+    }
+    if (area >= SWAP_MAX_STORAGES) {
+        (void)swap_force_clear_latch(c, h, gen);
+        return -EINVAL;
+    }
+
+    swap_storage_t* st = nullptr;
+    {
+        spinlock_interrupt_about_guard g(global_swap_storages_lock);
+        st = global_swap_storages[area];
+    }
+    if (st == nullptr) {
+        (void)swap_force_clear_latch(c, h, gen);
+        return -EIO;
+    }
+
+    swap_bio bio{};
+    bio.c = c;
+    bio.host = h;
+    bio.dir = swap_bio_dir::in;
+    bio.order = order;
+    bio.page_state = ps;
+    bio.dma_gen = gen;
+    const int arc = st->swapin_async_latched(&bio);
+    if (arc != 0) {
+        (void)swap_force_clear_latch(c, h, gen);
+        return arc;
+    }
+    return st->swapin_wait(&bio);
+}
+
+extern "C" int swap_engine_swapout_latched_sync(chunk* c, content_host_t* h,
+                                                page_state_t ps, uint32_t gen)
+{
+    if (c == nullptr || h == nullptr || gen == 0) return -EINVAL;
+
+    uint8_t order = 0;
+    {
+        spinlock_interrupt_about_guard g(h->lock);
+        if (c->state() != ummu::chunk_state::resident ||
+            c->real_address == 0 ||
+            !c->has_flag(ummu::chunk_flags::kOnDma) ||
+            c->dma_gen != gen) {
+            return -EINVAL;
+        }
+        order = c->order();
+    }
+
+    swap_storage_t* st = nullptr;
+    {
+        spinlock_interrupt_about_guard g(global_swap_storages_lock);
+        for (uint32_t i = 0; i < SWAP_MAX_STORAGES; ++i) {
+            if (global_swap_storages[i] != nullptr) {
+                st = global_swap_storages[i];
+                break;
+            }
+        }
+    }
+    if (st == nullptr) {
+        (void)swap_force_clear_latch(c, h, gen);
+        return -ENODEV;
+    }
+
+    swap_bio bio{};
+    bio.c = c;
+    bio.host = h;
+    bio.dir = swap_bio_dir::out;
+    bio.order = order;
+    bio.page_state = ps;
+    bio.dma_gen = gen;
+    const int arc = st->swapout_async_latched(&bio);
+    if (arc != 0) {
+        (void)swap_force_clear_latch(c, h, gen);
+        return arc;
+    }
+    return st->swapout_wait(&bio);
+}
+
 /* ── swapout_async / swapout_wait ───────────────────────────────────── */
 
 int swap_storage_t::swapout_async(swap_bio* bio)
@@ -853,6 +966,61 @@ int swap_storage_t::swapout_async(swap_bio* bio)
     bio->bios = nullptr;
     bio->io_token = nullptr;
 
+    return swapout_launch_(bio);
+}
+
+/* 阶段6：调用方已持 resident+kOnDma latch 并完成 unmap-first/ACK 复核。 */
+int swap_storage_t::swapout_async_latched(swap_bio* bio)
+{
+    if (bio == nullptr || bio->c == nullptr || bio->host == nullptr)
+        return -EINVAL;
+    if (bio->dir != swap_bio_dir::out) return -EINVAL;
+    if (!valid_order(bio->order)) return -EINVAL;
+    if (bio->dma_gen == 0) return -EINVAL;
+
+    chunk* c = bio->c;
+    content_host_t* h = bio->host;
+
+    {
+        spinlock_interrupt_about_guard g(lock);
+        if (!active_) return -EINVAL;
+        if (swapoff_in_progress) return -EBUSY;
+    }
+
+    uint64_t old_paddr = 0;
+    {
+        spinlock_interrupt_about_guard g(h->lock);
+        if (c->order() != bio->order) return -EINVAL;
+        if (c->state() != ummu::chunk_state::resident) return -EINVAL;
+        if (c->real_address == 0) return -EINVAL;
+        if (!c->has_flag(ummu::chunk_flags::kOnDma) ||
+            c->dma_gen != bio->dma_gen) {
+            return -EBUSY;
+        }
+        if (c->map_count != 0 || c->borrow_count != 0 || c->pin_count != 1) {
+            return -EBUSY;
+        }
+        old_paddr = c->real_address;
+    }
+
+    bio->owner = this;
+    bio->phase = swap_bio_phase::prepared;
+    bio->base_slot = 0;
+    bio->paddr = old_paddr;
+    bio->bio_count = 0;
+    bio->submitted = 0;
+    bio->status = 0;
+    bio->bios = nullptr;
+    bio->io_token = nullptr;
+
+    return swapout_launch_(bio);
+}
+
+int swap_storage_t::swapout_launch_(swap_bio* bio)
+{
+    chunk* c = bio->c;
+    content_host_t* h = bio->host;
+    const uint32_t gen = bio->dma_gen;
     uint64_t base_slot = 0;
     int rc = 0;
     {
@@ -945,6 +1113,7 @@ int swap_storage_t::swapout_async(swap_bio* bio)
     bio->phase = swap_bio_phase::submitted;
     return 0;
 }
+
 
 int swap_storage_t::swapout_wait(swap_bio* bio)
 {
@@ -1078,6 +1247,71 @@ int swap_storage_t::swapin_async(swap_bio* bio)
     bio->bios = nullptr;
     bio->io_token = nullptr;
 
+    return swapin_launch_(bio);
+}
+
+/* 阶段6：调用方已在 host.lock 内取得 SWAPPED+kOnDma latch（win 单赢家）。 */
+int swap_storage_t::swapin_async_latched(swap_bio* bio)
+{
+    if (bio == nullptr || bio->c == nullptr || bio->host == nullptr)
+        return -EINVAL;
+    if (bio->dir != swap_bio_dir::in) return -EINVAL;
+    if (!valid_order(bio->order)) return -EINVAL;
+    if (bio->dma_gen == 0) return -EINVAL;
+
+    chunk* c = bio->c;
+    content_host_t* h = bio->host;
+
+    uint8_t area = 0xFF;
+    uint64_t total_slots = 0;
+    {
+        spinlock_interrupt_about_guard g(lock);
+        if (!active_) return -EINVAL;
+        if (swapoff_in_progress) return -EBUSY;
+        area = area_id_;
+        total_slots = pages_count_;
+    }
+
+    uint64_t base_slot = 0;
+    {
+        spinlock_interrupt_about_guard g(h->lock);
+        if (c->order() != bio->order) return -EINVAL;
+        if (c->state() != ummu::chunk_state::swapped) return -EINVAL;
+        if (!c->has_flag(ummu::chunk_flags::kOnDma) ||
+            c->dma_gen != bio->dma_gen) {
+            return -EBUSY;
+        }
+        if (c->real_address == 0 ||
+            swap_decode_area(c->real_address) != area) {
+            return -EINVAL;
+        }
+        base_slot = swap_decode_base_slot(c->real_address);
+        const uint64_t slots = 1ull << bio->order;
+        if (base_slot == 0 || base_slot > total_slots ||
+            slots > total_slots - base_slot ||
+            (base_slot & (slots - 1)) != 0)
+            return -EINVAL;
+    }
+
+    bio->owner = this;
+    bio->phase = swap_bio_phase::prepared;
+    bio->base_slot = base_slot;
+    bio->paddr = 0;
+    bio->bio_count = 0;
+    bio->submitted = 0;
+    bio->status = 0;
+    bio->bios = nullptr;
+    bio->io_token = nullptr;
+
+    return swapin_launch_(bio);
+}
+
+int swap_storage_t::swapin_launch_(swap_bio* bio)
+{
+    chunk* c = bio->c;
+    content_host_t* h = bio->host;
+    const uint32_t gen = bio->dma_gen;
+    const uint64_t base_slot = bio->base_slot;
     int rc = 0;
     {
         spinlock_interrupt_about_guard g(lock);

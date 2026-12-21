@@ -610,6 +610,44 @@ run_phase5_mem_wiring_host: phase5_mem_wiring_host_test
 .PHONY: run_phase5_mem_wiring_host
 
 # ────────────────────────────────────────────────────────────────
+# phase6_concurrency_host_test — 0.2.3 阶段6 多 AS/多岛并发与 teardown
+#   覆盖 R1 快照保活/版本复核、多 AS unmap-first 顺序、确定性屏障
+#   munmap/teardown+drain、借用 alias 退休 vs 源换出/换入、共享 tmpfs
+#   单 latch page_wait 并发换入（成功/失败唤醒），零分配与碎片化夹具。
+# ────────────────────────────────────────────────────────────────
+P6_CONC_OBJS = phase6_concurrency_host_test.o host_inode_stubs.o \
+               ../../src/ummu/chunk_release.o ../../src/ummu/swap.o \
+               ../../src/ummu/ummu.o ../../src/memory/BCB_fnd_V5.o \
+               $(SWAP_KBLK_OBJS) \
+               ../../src/fs/bdev/bdev_registry.o ../../src/fs/bdev/bdev_host.o \
+               ../../src/fs/bdev/bdev_ops.o \
+               ../../src/fs/tmpfs/super.o ../../src/fs/tmpfs/inode.o \
+               ../../src/fs/tmpfs/dir.o ../../src/fs/tmpfs/namei.o \
+               ../../src/fs/tmpfs/symlink.o ../../src/fs/tmpfs/pages.o \
+               ../../src/vfs/object.o ../../src/vfs/inode_host.o \
+               ../../src/vfs/inode_read.o $(VFS_PRIV_OBJS) \
+               ../../src/vfs/writeback.o \
+               ../../src/vfs/dcache.o ../../src/vfs/namei.o ../../src/vfs/open.o \
+               ../../src/vfs/namespace.o ../../src/vfs/inode_hash.o \
+               ../../src/vfs/view.o ../../src/vfs/mount.o ../../src/vfs/readdir.o \
+               ../../src/vfs/cwd.o ../../src/vfs/fd_table.o \
+               ../../src/utils/lock.o ../../src/utils/os_utils_portable_min.o
+
+phase6_concurrency_host_test.o: phase6_concurrency_host_test.cpp $(VFS_HDRS) $(UMMU_HDRS) \
+                                $(wildcard ../../src/include/fs/bdev/*.h) $(TMPFS_HDRS) \
+                                swap_fake_disk.h swap_fragmented_fixture.h
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+phase6_concurrency_host_test: $(P6_CONC_OBJS)
+	$(CXX) -o $@ $(P6_CONC_OBJS) $(LDFLAGS)
+
+phase6_concurrency_host_test: CXXFLAGS += -std=c++23
+run_phase6_concurrency_host: phase6_concurrency_host_test
+	./phase6_concurrency_host_test
+
+.PHONY: run_phase6_concurrency_host
+
+# ────────────────────────────────────────────────────────────────
 # s1_host_state_test — 0.2.2.5 S1 状态位 / PTE D 扫描 / 回写驱动验收
 #   覆盖 B-H04（writable map 接口层标脏）、B-H05（fake AS scan_clear_pte_dirty
 #   编排：换算/dirty/清 D/TLB/批量 cursor/大页错误）、B-H06（回写状态机）、

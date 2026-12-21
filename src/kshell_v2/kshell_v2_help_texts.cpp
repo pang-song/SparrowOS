@@ -723,7 +723,9 @@ const kshell_v2_help_t g_help_texts[] = {
       "    换出→换入校验和一致，映射页回收后 PTE 不在、重 fault 重装；\n"
       "  · 无 active storage 时用碎片化多 interval swap 夹具（故意切碎打乱\n"
       "    的 RAM gendisk 区间）自建 storage；有 active storage 则复用；\n"
-      "  · bdev 窗口 clean drop / dirty sync+drop，重读背衬数据一致。\n"
+      "  · bdev 窗口 clean drop / dirty sync+drop，重读背衬数据一致；\n"
+      "  · 阶段6：多 AS 同页 unmap-first/换入轮次 + 共享 tmpfs 页多 AS/双\n"
+      "    kthread island 并发换入（单 latch/page_wait 唤醒）多轮；\n"
       "  · 成功打印 SWAP_RUNTIME_ALL_OK；失败返回负 errno。" },
 
     // ── kshell 日志卷（rfs_log_kshell.cpp）──

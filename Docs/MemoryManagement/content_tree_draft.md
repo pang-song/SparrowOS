@@ -702,12 +702,45 @@ miss 就地生成；RavenFS inode miss 走自己的 extent + 块 I/O + 页缓存
 - **私有借用 R2.5**：源页 SWAPPED 时 `private_file_borrow_alias` 不建 alias，读取
   回退私有播种 `vfs_inode_read_kernel`（源 `tmpfs_read_kernel` 对已有逻辑页被动
   换入，不占新逻辑容量）；已存在 alias 的源若为坏记录仍 `-EFAULT`。
-- **阶段 5 边界（阶段 6 补齐）**：rmap/unmap-first 快照仍按「单 AS/稳定绑定」口径
-  使用固定栈 skip 游标，未加 R1 `binding.bind_id` / AS 回收引用保活
-  （`as_try_get_reclaim`/`reclaim_refs`/process teardown drain 留阶段 6）；多 AS 并发
-  munmap/truncate/punch/teardown 与共享 tmpfs 多岛并发换入（`kOnDma` latch +
-  `page_wait` 唤醒重查的竞争）仍按阶段 6 压测硬化。测试覆盖见
-  `swap_engine_test_draft.md` §阶段5。
+- **阶段 5 边界（阶段 6 已补齐，见下 §9.3）**：阶段 5 当时 rmap/unmap-first 快照按
+  「单 AS/稳定绑定」口径使用 skip 游标；阶段 6 已落 R1 `binding.bind_id`/AS 回收引用
+  保活、teardown drain、源页借用别名 gate+latch 与共享 tmpfs 单 latch 并发换入。测试覆盖见
+  `swap_engine_test_draft.md` §阶段5/§阶段6。
+
+### 9.3 阶段 6 落地（2026-12-22：多 AS/多岛并发、teardown 保活、源借用竞态）
+
+- **R1 保活/版本**：`binding_t` 增 `bind_id`（全局单调、0 保留）、不可变 `owner_vm`
+  （回指 `process_vm_table`）与 `prot` 模板；`ummu_bind` / `ummu_interval_split`（跨切点
+  左半缩短+新右节点）/ `ummu_binding_resize`（brk 扩绑）在 `vm.lock(write) > host.lock`
+  内更新几何并递增 `bind_id`。`AddressSpace` 增无锁单字原子 `reclaim_state`
+  （bit63 dying + refs）：`as_try_get_reclaim` / `as_put_reclaim` / `as_begin_destroy` /
+  `as_reclaim_refs`；`process_release_resources` 先置 dying，拆完 interval 后在
+  `purge_pcid_caches_before_destroy`/delete AS 与 delete vm 之前无锁 drain refs==0。
+- **零分配 rmap 快照**：`ummu_host_rmap_snapshot(host, chunk_off, chunk_bytes, filter,
+  cursor, out, cap)` 在 `host.lock` 内按 `bind_id` 升序选/拷贝最多 cap 条（输出项已持 AS
+  回收引用），过滤 chunk 状态/区间交集，`BORROWED` 经 `chunk_phys_base` 解源 ppn；
+  不保留 binding/interval 裸指针。`ummu_host_unmap_range_filtered` / `ummu_interval_unmap_range`
+  / `ummu_mark_dirty_from_ptes` / `ummu_harvest_pte_ad` 改为 `bind_id` 游标 + AS 引用保活；
+  TLB ACK 后复核 binding 版本（`rmap_binding_version_ok_locked`），版本变化多轮重采；
+  `map_count` 扣减校验快照 chunk 身份（绝不扣到替换后的新 chunk）。`ummu_interval_unmap_range`
+  使用 `node->prot` 而非无锁读 interval。
+- **mem_wiring 先 latch 再 unmap-first**：`ummu_host_mem_wiring_common` 选中 victim 后先
+  `chunk_dma_begin(resident)`（被借用源页由 `ops->reclaim_unborrow` 在 `i_borrow_hold`
+  闸门内撤 alias + 直接拿源 latch，返回 `out_dma_gen`；闸门释放前新 alias 复查源 `!kOnDma`），
+  再 `ummu_host_unmap_first`（全部 AS PTE disable + `invalidate_low_half_range` 同步等 ACK）；
+  ACK 后锁内复核同一 chunk/latch/pin==1/map_count==0/borrow==0，再走
+  `swap_engine_swapout_latched_sync`。clean writeback_drop 在 latch 内摘树；dirty 在 latch
+  内清 kDirty→sync→再收割 D→无新脏才摘树释放；失败恢复 kDirty 并清 latch+wake。
+- **源 alias 与 swapin 竞态**：`private_file_borrow_alias` / `classify_pf_hit` /
+  `pf_cow_pin_source` 拒绝源 chunk `kOnDma`；alias 被 pin 时 `drop_borrowed_range` 仍只
+  detach/orphan 保留 borrow_count，`inode_host_reclaim_unborrow` 复核 borrow_count==0 才拿
+  latch 并返回 -EBUSY，源页保持 RESIDENT；pin 归零后 `retire_borrowed` 归还 borrow_count。
+- **共享 tmpfs 并发换入单赢家**：`ummu_host_wait_page_ready` 在 `host.lock` 内对
+  SWAPPED&&!on_dma 直接 `chunk_dma_begin(swapped,&gen)` 抢 latch，赢家调用
+  `swap_engine_swapin_latched_sync`（引擎 latched 入口不重复 begin；失败清 latch+wake_all），
+  其余等待者看到 `on_dma` 后按序数法睡 `page_wait`（`block_if_equal` 判谓词+入队同临界区），
+  醒来重查；不会再出现「输家 -EBUSY 误报/lost wake」窗口。`ummu_host_scan_resident` 跳过
+  `kOnDma` 防 premap 在换出窗口重装 PTE。
 
 ---
 

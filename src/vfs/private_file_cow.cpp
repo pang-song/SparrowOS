@@ -123,7 +123,8 @@ void pf_cow_acquire_alias(inode_t* src, private_file_t* pf, uint64_t off,
     }
     chunk* bsrc = chunk_borrow_source(*cur);
     if (bsrc == nullptr || bsrc->state() != ummu::chunk_state::resident ||
-        bsrc->real_address == 0 || bsrc->order() != 0) {
+        bsrc->real_address == 0 || bsrc->order() != 0 ||
+        bsrc->has_flag(ummu::chunk_flags::kOnDma)) {
         out->hit.rc = -EFAULT;
         out->hit.step = pf_cow_step_t::fail;
         return;
@@ -178,7 +179,8 @@ chunk* pf_cow_pin_source(inode_t* src, uint64_t src_off)
     uint64_t found_off = 0;
     chunk* sc = src->tree.pages.find_with_key(src_off, &found_off);
     if (sc != nullptr && sc->state() == ummu::chunk_state::resident &&
-        sc->real_address != 0 && sc->order() == 0 && found_off == src_off) {
+        sc->real_address != 0 && sc->order() == 0 &&
+        !sc->has_flag(ummu::chunk_flags::kOnDma) && found_off == src_off) {
         ++sc->pin_count;
         return sc;
     }

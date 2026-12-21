@@ -55,6 +55,15 @@
 > 多 interval RAM gendisk 夹具；宿主 `phase5_mem_wiring_host_test` 覆盖各宿主
 > mem_wiring/unmap-first/借用源最后回收/等待失败唤醒/零分配。
 
+> 状态更新（0.2.3 阶段 6）：引擎新增 `swapout_async_latched` / `swapin_async_latched`
+> 与同步桥 `swap_engine_swapout_latched_sync` / `swap_engine_swapin_latched_sync`：
+> 调用方已在 `host.lock` 内完成 `chunk_dma_begin`（单赢家 latch/`dma_gen`）；引擎只复核
+> state/latch/gen/槽编码/order 后继续原两阶段流程，**不重复 begin**；wrapper 在参数/查找/
+> launch 失败时兜底清 latch + `content_page_wake_all`，`*_wait` 失败路径沿用既有清 latch+
+> 唤醒。`swap_storage_t` 状态机、槽/池规模与 deferred commit 不变；运行期 `swaptest`
+> 增阶段6 多 AS/共享 tmpfs 并发轮次，宿主 `phase6_concurrency_host_test` 覆盖单 latch
+> 成功/失败唤醒。`swapoff` 仍不在本刀。
+
 ---
 
 ## 1. 引擎层负责什么、不负责什么

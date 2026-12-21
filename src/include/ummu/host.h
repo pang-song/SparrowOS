@@ -23,17 +23,33 @@
 #include "ummu/content_tree.h"
 
 struct ummu_interval_t;     /* interval.h */
+class process_vm_table;     /* process_vm_table.h */
 struct pure_mem_t;
 
 /* ── 绑定节点 ──
  * 必须逐个分配（kpoolmemmgr），**绝不能放进可扩容数组**——扩容搬移会让两条
- * 侵入链的指针全部悬空。 */
+ * 侵入链的指针全部悬空。
+ *
+ * 0.2.3 阶段6 R1 保活/版本协议字段：
+ *   · owner_vm：创建时从 interval->owner_slot 复制，之后不变（split 搬移
+ *     节点不改）；host.lock 内读 owner_vm->address_space，不依赖会被 split
+ *     改写的 owner_interval；
+ *   · bind_id：全局单调 64 位身份/版本键（vm.lock 内分配，不复用 0）；
+ *     新建节点取新 id；几何首次变更（brk 扩 binding / split 左侧缩短）或
+ *     跨切点新建右节点也取新 id；快照用 bind_id 游标分批并在 TLB ACK 后
+ *     复核该 id/几何仍存在。
+ *   · prot：绑定时的权限模板快照（快照输出可零锁读取）。
+ * 几何字段（vbase/bytes/host_off/prot/bind_id）的变更发生在持 vm.lock 写
+ * 且短取 host.lock 的临界区内，供 host.lock 内的 rmap 快照原子观测。 */
 struct binding_t {
     uint64_t vbase = 0;                 /* 该 proxy 窗口在 interval 里的落点 */
     uint64_t bytes = 0;                 /* 本次绑定覆盖的虚拟字节数：窗口 = [vbase, vbase+bytes) */
     uint64_t host_off = 0;             /* 从 host 窗口哪个偏移起映射（子窗口绑定；I3） */
+    uint64_t bind_id = 0;              /* 全局单调身份/版本键（0=未初始化，不复用） */
     content_host_t* host = nullptr;     /* H1-c：绑定指向背衬层，不再直指 proxy */
+    process_vm_table* owner_vm = nullptr; /* 不可变回指：提供 AddressSpace* 与回收保活 */
     ummu_interval_t* owner_interval = nullptr;    /* 回指 → process_vm_table → AddressSpace */
+    pgaccess prot{};                    /* 创建时的权限模板 */
     Ktemplats::ListIntrusiveNode by_vma{};        /* 值初始化：linked=false */
     Ktemplats::ListIntrusiveNode by_proxy{};
 };
@@ -273,19 +289,23 @@ struct content_host_ops {
     int (*mem_wiring)(content_host_t* h, uint32_t budget_pages,
                       content_mem_wiring_result* out);
 
-    /* 可选：`swapout` 树回收源页前解除只读借用 alias（0.2.3 阶段 5，放在
-     * 末尾保持旧初始化兼容）。仅被 private_file_t BORROWED alias 引用的源
-     * host（inode_t：tmpfs / RavenFS）需要实现：
+    /* 可选：`swapout` 树回收源页前解除只读借用 alias（0.2.3 阶段 5/6）。
+     * 仅被 private_file_t BORROWED alias 引用的源 host（inode_t：tmpfs /
+     * RavenFS）需要实现：
      *   · 覆盖 [off_lo, off_hi) 的源 inode 页，先关借闸（阻止新 alias 建立），
      *     调现有 `vfs_private_invalidate_borrowed_range` 撤 alias 映射/归还
-     *     borrow_count；返回 0 成功（含无 alias 幂等），负 errno 表示撤借失败；
+     *     borrow_count；**闸门保持到源 chunk 的 kOnDma latch 建立之后**才释放
+     *     （阶段6：避免「借闸释放 → 换出 latch 建立」窗口里新建 alias 指向
+     *     即将换出的源帧）；新 alias 建立路径同时复核源 chunk !kOnDma；
+     *   · 成功返回 0 且 *out_dma_gen != 0：宿主已在源 host.lock 内复核 chunk
+     *     仍 RESIDENT/pin==0/borrow_count==0 并完成 chunk_dma_begin（kOnDma +
+     *     pin++），调用方必须沿用该 latch 完成 unmap-first 与 latched swapout；
+     *     latch 失败/仍有 orphan pin 时返回负 errno（不遗留 latch）；
      *   · 调用方不持 host.lock，线程态 IF=1，可睡眠/做页表 tlb shootdown；
-     *   · 撤销后调用方在 host.lock 内复核 chunk.borrow_count==0 才允许换出；
-     *     若仍有在途 pin/map 导致 borrow_count>0，调用方安全跳过/延迟（不得
-     *     在 alias PTE 仍映射源帧时换出）。
      *   · nullptr = 宿主不支持解除借用（若发现源页 borrow_count>0，回收路径
      *     保守跳过该页，不换出）。 */
-    int (*reclaim_unborrow)(content_host_t* h, uint64_t off_lo, uint64_t off_hi);
+    int (*reclaim_unborrow)(content_host_t* h, uint64_t off_lo, uint64_t off_hi,
+                            uint32_t* out_dma_gen);
 };
 
 struct content_host_t {

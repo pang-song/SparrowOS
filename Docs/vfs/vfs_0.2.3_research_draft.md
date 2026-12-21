@@ -127,6 +127,27 @@ int ummu_host_rmap_snapshot(content_host_t* host,
   5. 失败回滚：保持 RESIDENT；borrow 闸门释放后 alias 可重新建立（已丢 alias 的 private_file 下次读会重新 fallback/借用）。禁止仅换出仍被 alias 映射的源帧；BORROWED 别名记录本身永不出现在源树、自身永不 `kOnDma`。
 - 注意：`ummu_host_unmap_range_filtered(BORROWED)` 的源 host 几何来自 private host 的 alias 记录，`chunk_phys_base` 解源 paddr；源页 `map_count` 不继承 alias PTE（alias 记自己 map_count），所以源页回收对 alias 走「撤 alias」而非源 host rmap 扣员。
 
+### R1.4 阶段 6 落地回填（2026-12-22）
+
+- `binding_t` 已落 `bind_id`（全局单调 64-bit，split 跨切点左半/新右节点/brk resize 递增）、
+  不可变 `owner_vm`、`prot` 模板；`ummu_binding_resize` 为 brk 几何变更入口。
+- 与 R1.2 草图差异：几何/bind_id 修改统一在 `vm.lock(write)` 下同时短持 `host.lock(irq-save)`
+  原子更新，因此 rmap 快照/复核实际只需 `host.lock`（不再逐 vm 取 read 锁），与
+  `LockDiscipline.md` 阶段6 行一致；AS 回收引用仍在 `host.lock` 内原子取得。
+- `AddressSpace` 已落无锁原子 `reclaim_state`（bit63 dying + refs）与
+  `as_try_get_reclaim/as_put_reclaim/as_begin_destroy/as_reclaim_refs/as_reclaim_dying`；
+  `process_release_resources` 在第 0 步后置 dying，拆完 interval 后在 AS purge/delete 与
+  vm delete 前无锁 drain refs==0。
+- 零分配 `ummu_host_rmap_snapshot` 已落（`host.lock` 内 bind_id 升序 + AS 回收引用；
+  dying 跳过；`BORROWED` 经 `chunk_phys_base` 解 ppn）；filtered/interval unmap、dirty/ad
+  收割已切到 bind_id 游标 + AS 保活 + ACK 后版本复核。
+- R1(d) 借用协议已落为「`i_borrow_hold` 闸门覆盖撤 alias 到拿源 `kOnDma` latch」：
+  `reclaim_unborrow` 增 `out_dma_gen`，成功时源 chunk 已 latch；新 alias 路径复核源
+  `!kOnDma`；orphan pin 未清时源页延迟不换出。
+- R2 等待契约已补单 latch：`ummu_host_wait_page_ready` 在 `host.lock` 内单赢家取得
+  SWAPPED latch，其余睡 `page_wait`（序数法谓词+入队同临界区）；失败/成功均 wake_all；
+  latched 引擎入口不重复 begin。
+
 ### R1.3 建议新增/修订的锁序（详见文末汇总）
 
 - 保持：`process_vm_table::lock > content_host_t::lock`、`i_rwsem > i_lock > source.host.lock > private.host.lock`、`AddressSpace::lock` 叶锁。

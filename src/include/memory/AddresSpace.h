@@ -75,6 +75,14 @@ class AddressSpace//到时候进程管理器可以用这个类创建，但是内
      * （process_release_resources）在确认 refcount==0 后做——先退出的线程绝
      * 不能把别的核还在跑的 AS 析构掉。gKernelSpace 从不 add/put，恒 0。 */
     uint32_t refcount = 0;
+    /* ── 0.2.3 阶段6 R1：回收路径保活引用（与线程 refcount 分开）──
+     * reclaim_state 打包：bit63 = reclaim_dying，低 63 位 = reclaim_refs。
+     * as_try_get_reclaim 单原子 CAS 同时检查 !dying 并 ++refs（零锁）；
+     * as_begin_destroy 置 dying 后不再有新引用；teardown 必须在 purge/delete
+     * AS 之前线程态 drain reclaim_refs == 0。保护对象：AS 对象本身（及它锚住
+     * 的 process_vm_table），不是页表锁；不建立任何锁序边。 */
+    static constexpr uint64_t kReclaimDyingBit = 1ull << 63;
+    uint64_t reclaim_state = 0;
     static constexpr uint32_t TLB_CPU_MASK_WORDS =
         (MAX_PROCESSORS_COUNT + 63) / 64;
     /* 失效两阶段（调用方持 AddressSpace::lock 写锁时调 prepare，随后
@@ -239,6 +247,17 @@ class AddressSpace//到时候进程管理器可以用这个类创建，但是内
     void add_ref();
     uint32_t put_ref();
     uint32_t ref_count();
+    /* ── 0.2.3 阶段6 R1：回收保活引用（零锁原子，见 reclaim_state 注释）──
+     *   as_try_get_reclaim：dying 后失败；成功时 reclaim_refs+1（调用方配对
+     *     as_put_reclaim）；不得在持任何 IF=0 自旋锁的临界区内睡眠/发 IPI。
+     *   as_begin_destroy：置 dying（幂等）；此后新引用失败。
+     *   as_put_reclaim：归还一个回收引用（原子--）。
+     *   as_reclaim_refs / as_reclaim_dying：只读观测（teardown drain）。 */
+    bool as_try_get_reclaim();
+    void as_put_reclaim();
+    void as_begin_destroy();
+    uint32_t as_reclaim_refs() const;
+    bool as_reclaim_dying() const;
     ~AddressSpace();//如果cr3还装载这这个页表，删除会在堆里释放根表，虽然不会马上报错但是极度危险，最好别这么干
 };
 extern AddressSpace*gKernelSpace;

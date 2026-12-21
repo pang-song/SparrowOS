@@ -17,6 +17,8 @@
 #include "Scheduler/process.h"
 #include "Scheduler/process_registry.h"  // D5：释放 PCB 前从登记树摘除
 #include "Scheduler/scheduler_types.h"
+#include "Scheduler/kthread_abi.h"   // 阶段6：teardown drain reclaim_refs 让出
+#include "util/lock.h"               // local_irq_enabled（drain 线程态判断）
 #include "Scheduler/fpu_switch.h"   // WP2：退出前回收每任务 xstate 区
 
 #include "ummu/ummu.h"
@@ -105,6 +107,12 @@ void process_release_resources(process* p, process_release_report* report)
      * 失败尚未插入时返回 false，不 panic。 */
     (void)process_registry_erase(p);
 
+    /* ── 0.5) R1：置 AS dying，此后回收快照不再取得新的回收引用；已在飞
+     * 的回收引用由 step 1 之后的 drain 等其归还。 ── */
+    if (p->as != nullptr) {
+        p->as->as_begin_destroy();
+    }
+
     /* ── 1) 逐段拆 VMA：pop（持表写锁）→ 锁外撤 PTE → teardown ── */
     if (p->vm != nullptr) {
         for (;;) {
@@ -129,6 +137,20 @@ void process_release_resources(process* p, process_release_report* report)
                 note(report, tk);
                 pr_warn("[reap] interval vbase=0x%llx: teardown failed rc=%d\n",
                         static_cast<unsigned long long>(iv->vbase), tk);
+            }
+        }
+    }
+
+    /* ── 1.5) R1：drain 在飞回收引用 ──
+     * teardown 已置 dying 并拆完所有 interval/rmap；在 purge/delete AS 与
+     * delete vm 之前，线程态等待所有回收快照归还 as_reclaim_refs()==0。
+     * 不持任何锁（回收侧可能正等 TLB ACK/短 AS 锁）；IF=0 路径只自旋。 */
+    if (p->as != nullptr) {
+        while (p->as->as_reclaim_refs() != 0) {
+            if (local_irq_enabled()) {
+                kthread_yield();
+            } else {
+                asm volatile("pause" ::: "memory");
             }
         }
     }

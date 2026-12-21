@@ -289,18 +289,61 @@ enum ummu_unmap_chunk_filter_t {
     UMMU_UNMAP_OWNED    = 2,
 };
 
-/* 按 chunk.state 过滤撤 host 范围 PTE。
+/* 按 chunk.state 过滤撤 host 范围 PTE（0.2.3 R1 升级）。
+ * 阶段6：零分配 rmap 快照（ummu_host_rmap_snapshot，bind_id 游标）逐 chunk
+ * 收集跨多 AS/多 binding；每个快照项先原子 as_try_get_reclaim 保活 AS，
+ * disable PTE + 同步 TLB shootdown 等全部 ACK 后复核绑定版本/扣 map_count，
+ * 再 as_put_reclaim；AS dying 的新快照直接跳过（teardown 自己会清）。
  * 返回：
  *   0        成功（含空区间/无任务空操作）；res->pte_cleared 已写入
  *   -EINVAL  host 空或 filter 非法
- *   -ENOMEM  任务快照数组分配失败（无 PTE 被改动）
- *   -EIO     至少一次 AddressSpace disable 失败（部分完成，res 仍有效）
- * 失败副作用：-ENOMEM 无；-EIO 为部分完成（已清 PTE 不回滚）。 */
+ *   -EIO     至少一次 AddressSpace disable/invalidate 失败（部分完成，res 仍有效）
+ * 失败副作用：-EIO 为部分完成（已清 PTE 不回滚）。零堆分配。 */
 int ummu_host_unmap_range_filtered(content_host_t* host,
                                    uint64_t host_off_start,
                                    uint64_t host_off_end,
                                    ummu_unmap_chunk_filter_t filter,
                                    ummu_unmap_result* res = nullptr);
+
+/* ── 0.2.3 阶段6 R1：零分配 rmap 快照（AS/interval/binding 回收保活）──
+ * 在 host.lock 内扫描 host->rmap，只处理 bind_id > *cursor 且覆盖目标宿主
+ * 区间 [chunk_off, chunk_off+chunk_bytes) 的 binding：
+ *   · 目标区间按页对齐；允许是该 chunk 的子区间，内部用 find_with_key 定位
+ *     覆盖 chunk；chunk 状态按 filter 过滤（ALL/BORROWED/OWNED）；
+ *   · 输出交集页几何（vpn/ppn/npages）与 bind_id/owner_vm/as；成功输出前
+ *     原子 as_try_get_reclaim(as)（dying 失败则跳过该 binding，不产引用）；
+ *     调用方处理完每项必须对 snap.as 调 as_put_reclaim()；
+ *   · 零堆分配、固定批次：每次最多输出 cap 条；不保留 binding/interval 裸
+ *     指针出锁（chunk 仅作身份比较用，不 deref）；*cursor 推进到本批已检查
+ *     的最后 bind_id；返回 0 表示没有更多匹配项（游标已到尾部）。 */
+struct ummu_rmap_snap {
+    AddressSpace*    as        = nullptr;  /* 已持回收引用（caller as_put_reclaim） */
+    process_vm_table* vm       = nullptr;  /* 不可变 owner_vm */
+    uint64_t         bind_id   = 0;        /* 版本/身份复核键 */
+    uint64_t         vbase     = 0;        /* binding VA 基址 */
+    uint64_t         bytes     = 0;        /* binding 覆盖字节数 */
+    uint64_t         host_off  = 0;        /* binding 宿主窗口偏移 */
+    uint64_t         chunk_off = 0;        /* 覆盖 chunk 的页索引键（身份用） */
+    uint64_t         vpn       = 0;        /* 与目标 chunk 交集后的首 VPN */
+    uint64_t         ppn       = 0;        /* 目标交集首 PPN（BORROWED 解源） */
+    uint64_t         npages    = 0;        /* 4K 页数 */
+    pgaccess         prot{};               /* 绑定权限模板 */
+    chunk*           chunk_ptr = nullptr;  /* 仅作身份比较，不得解引用出锁 */
+    uint8_t          is_borrowed = 0;      /* 来源 chunk 是否 BORROWED alias */
+};
+
+/* 返回 >=0 条数；-EINVAL 参数非法（host/out/cursor 空、cap==0、未对齐/
+ * 区间非法）；零堆分配。 */
+int ummu_host_rmap_snapshot(content_host_t* host,
+                            uint64_t chunk_off, uint64_t chunk_bytes,
+                            ummu_unmap_chunk_filter_t filter,
+                            uint64_t* cursor,
+                            ummu_rmap_snap* out, uint32_t cap);
+
+/* 阶段6：binding 几何变更（brk 扩写等，调用方持 owner_slot vm.lock 写）。
+ * 在 host.lock 内更新 bytes 并分配新 bind_id（版本递增），使正在进行的
+ * rmap 快照在 ACK 后复核发现版本变化并重新采集。返回 0/-EINVAL。 */
+int ummu_binding_resize(binding_t* node, uint64_t new_bytes);
 
 /* S4：mprotect 私有映射转可写前，快照 interval 在 [va_lo, va_hi) 内命中的
  * CONTENT_PRIVATE_FILE binding 对应的 host 偏移子区间。调用方持 vm 锁
@@ -459,13 +502,16 @@ int ummu_harvest_pte_ad(content_host_t* host, uint64_t off_lo, uint64_t off_hi,
  *   · 公共 CLOCK 近似 helper：per-tree clock_cursor_off + kAccessed 二次机会
  *     （选 victim 前对候选 chunk 调 ummu_harvest_pte_ad 收割 PTE A/D）；
  *   · eligibility：跳过 BORROWED 别名 / pin_count>0 / kOnDma / FAULTING；
- *     不按 map_count 跳过——映射页先走 unmap-first（零分配 rmap 快照 →
- *     拆 PTE → invalidate_low_half_range 等全部 ACK → 复核 map_count==0）；
- *   · swapout：borrow_count>0 的源页排最后尝试（先普通页再借源页），换出前
- *     调 ops->reclaim_unborrow 撤 alias 并复核 borrow_count==0；随后引擎
- *     swapout_async/wait 两阶段 deferred commit；无槽/失败保持 RESIDENT；
- *   · writeback_drop：clean 直接 drop；dirty 经 ops->sync 成功后 drop，
- *     失败保留 kDirty 不丢帧；缺 sync 返回 -EOPNOTSUPP；
+ *     不按 map_count 跳过——选中后先拿 resident kOnDma latch，再走零分配
+ *     多 AS 快照 unmap-first（拆 PTE → invalidate_low_half_range 等全部 ACK
+ *     → 复核绑定版本/chunk 身份/map_count==0）后才进入换出/丢弃；
+ *   · swapout：borrow_count>0 的源页排最后尝试（先普通页再借源页）；源页在
+ *     ops->reclaim_unborrow 的借闸内撤 alias 并直接拿源 latch（out_dma_gen），
+ *     复核 borrow_count==0/latch 后走 latched 引擎两阶段 deferred commit；
+ *     无槽/失败清 latch 保持 RESIDENT；失败也唤醒 page_wait；
+ *   · writeback_drop：clean 在 latch 内摘树 drop；dirty 在 latch 内清 kDirty
+ *     → ops->sync → 写回后再收割 PTE D 才 drop，失败恢复 kDirty 不丢帧；
+ *     缺 sync 返回 -EOPNOTSUPP；
  *   · 回收路径零堆分配（R1/R3 固定栈批次；swap 引擎零分配）。
  * 返回 0 / 负 errno 契约同 host.h mem_wiring；out 总是被写入（非空时）。 */
 int ummu_host_mem_wiring_common(content_host_t* h, uint32_t budget_pages,
@@ -476,8 +522,9 @@ int ummu_host_mem_wiring_common(content_host_t* h, uint32_t budget_pages,
  *   · 循环：快照 page_seq → host.lock 查 off 的 chunk：
  *       RESIDENT && !kOnDma → 置 kAccessed=1，返回 0（caller 重新快路径 pin）；
  *       不存在 / BORROWED → 返回 0（caller 走 miss / 私有别名分支）；
- *       SWAPPED && !kOnDma && policy==swapout → 调 swap 引擎同步换入
- *         （swapin_async/wait；失败保持 SWAPPED、槽不归还、唤醒等待者）；
+ *       SWAPPED && !kOnDma && policy==swapout → 在 host.lock 内单赢家
+ *         chunk_dma_begin(swapped,&gen) 后调 latched 引擎换入；其它等待者
+ *         看到 kOnDma 睡 page_wait 醒来重查；失败保持 SWAPPED/槽并唤醒；
  *       SWAPPED 且 policy!=swapout → -EFAULT（防御，文件页不换出）；
  *       FAULTING / kOnDma（含 SWAPPED+kOnDma）→ 阻塞 page_wait 后重查；
  *   · 失败/成功状态变更都在 page_wait.lock 内 bump page_seq 并唤醒；失败也
@@ -489,9 +536,8 @@ int ummu_host_wait_page_ready(content_host_t* host, uint64_t off);
 
 /* 零分配 unmap-first 收敛 helper（内部使用）：对 host 偏移区间内目标 chunk
  * 反复 `ummu_host_unmap_range_filtered(..., filter)` 直到无 PTE 可清且
- * map_count 收敛到 0（调用方不持 host.lock；阶段5 单 AS/稳定绑定边界，
- * 多 AS/teardown 保活引用按 R1 留阶段6）。返回 0 收敛；-EIO unmap/TLB 失败；
- * -EBUSY 有限轮内未收敛。 */
+ * map_count 收敛到 0（调用方不持 host.lock；阶段6 用 R1 快照保活跨多 AS，
+ * 每次 ACK 后复核绑定版本/ chunk 身份与 map_count；有限轮未收敛返回 -EBUSY）。 */
 int ummu_host_unmap_first(content_host_t* host, uint64_t off_lo,
                           uint64_t off_hi, ummu_unmap_chunk_filter_t filter);
 

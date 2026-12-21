@@ -17,6 +17,13 @@
 > （`swapoff` 运行期入口与自动回收仍在后续阶段）。G4 换入、G8/G9 回收驱动、
 > G10 全局计数器等仍未落。
 >
+> 2026-12-22 阶段 5/6 状态补记：G4/G5/G13/G16 的多 AS/多岛部分已落——阶段5 宿主
+> `mem_wiring` + 被动换入 + unmap-first/借用源最后回收；阶段6 R1 `bind_id`/AS 回收
+> 引用保活 + teardown drain、先 latch 后 unmap-first、借用 alias gate+latch、共享
+> tmpfs 单 latch page_wait 并发换入。G10 全局水位/计数器、kswapd 自动回收、swapoff
+> 运行期入口仍留阶段 7+；旧 G4/G5 中「单 AS 跳过映射页」口径已作废，以
+> swap_design_draft/执行规划为准。
+>
 > 基准：`HEAD` = `86d75ea7`（2026-12-21，已含 0.2.2.5 S1–S5 与其后的顶层整改、群岛式多进程、
 > 调用号去 class 位、错误语言负 errno 迁移、kthread ABI 去架构绑定，以及 12-21 两份回收设计增补）。
 >

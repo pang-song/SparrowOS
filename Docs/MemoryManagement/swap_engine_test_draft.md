@@ -375,3 +375,32 @@ static_assert(offsetof(host_fixture_t, tree) == sizeof(content_host_t));
   -EIO / 阶段4统一分派」保留防御断言；`swap_meta_host_test` load helper 清
   `kAccessed` 避免阶段5访问置位基线噪声。
 
+## 阶段 6 测试落地（2026-12-22）
+
+- 宿主 `tests/host/phase6_concurrency_host_test.cpp`（`run_phase6_concurrency_host`）：
+  - R1 rmap 快照：双假 AS 的 bind_id 升序/保活引用计数（as_reclaim_refs 1→0）、cap=1
+    游标分批、零堆分配、AS dying 跳过、`ummu_binding_resize` 后版本重采、缩短几何后
+    越界页不再命中；
+  - 多 AS unmap-first：碎片化多 interval swap 夹具 + 两个假 AS 同页映射；钩子验证
+    disable/invalidate 期间 chunk 仍 RESIDENT、两 AS 均同步失效、版本变化触发重采、
+    最终 SWAPPED/map_count0/PTE0/refs0、回收零堆分配；
+  - 确定性屏障（mutex/cv，无 sleep）并发 teardown/munmap：回收线程持 AS 引用暂停在
+    disable 钩子 → 置 dying 拒绝新引用/新快照跳过 → 并发 unbind 删 rmap → drain 线程
+    阻塞到引用释放 → 放行后安全清 PTE、只扣仍 live 同一 chunk map_count、drain 收敛；
+  - 借用 alias retire vs 源页换出：alias 被额外 pin 时源 `mem_wiring` 换出延迟、PTE
+    撤除/alias detach/orphan 保留 borrow_count、无残留 latch；pin 归零 retire 归还
+    borrow_count 后源页成功换出；private 读回退 read_kernel 换入源页数据一致；
+  - 共享 tmpfs 多 AS 并发换入：真实阻塞版 `block_if_equal`（cv，bq_pop_all 唤醒）+
+    磁盘门闩卡住赢家 I/O：赢家仅 1 次换入帧分配、其余 N-1 线程睡 page_wait，开闸后
+    全部成功且 swap_in_pages 只 +1；注入 I/O 失败同样验证等待者先睡、失败清 latch +
+    wake_all 唤醒全部、帧/槽零泄漏、重试成功；
+  - 运行期 `swaptest` 增两阶段：多 AS 同宿主 3 轮 swapout（PTE 全清）→逐 AS 重 fault
+    换入校验和（swap_in 增量为页数）；共享 tmpfs 页两 AS + 双 kthread island 3 轮并发
+    换入（swap_in 每轮只 +1、数据校验和一致、每轮换出前两 AS PTE 被 unmap-first 清掉）。
+  - TCG 验收命令同阶段5（`swaptest` → `swapstat` → `swapon` → `swaptest` → `swapstat`）
+    在碎片化夹具与 active p3 storage 两轮均 PASS；`tcg-trace.sh` BOOT_OK/MATCH。
+- 反证测试边界：shootdown fire-and-forget 正反证只在真实多核 TLB 竞态下可复现，
+  需临时关闭同步 ACK 等待并故意触发 UAF/panic，易污染默认启动/CI；本阶段未加入
+  默认或测试构建分支（保留为后续专门破坏性实验项），改为用宿主假 AS 的 disable/
+  invalidate 顺序钩子与 TCG 真页表/多 AS 轮次验证同步路径。
+

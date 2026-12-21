@@ -268,6 +268,11 @@ public:
      * chunk 状态/槽/帧；调用方不得在失败后调用 wait。
      */
     int swapin_async(swap_bio* bio);
+    /* 阶段6：调用方在 host.lock 内已用 chunk_dma_begin(c, swapped, &gen)
+     * 取得 latch；bio->dma_gen 必须填该 gen。只校验 latch/槽编码/order，
+     * 分配目标帧/IO 槽并提交，不重复 begin；失败按既有契约排干/释放帧/
+     * 清 latch（由调用方 wrapper 兜底确保 latch 释放）。 */
+    int swapin_async_latched(swap_bio* bio);
 
     /*
      * 发起一次 swap-out（RESIDENT -> SWAPPED）。
@@ -286,6 +291,10 @@ public:
      * 调用方不得再调用 wait。
      */
     int swapout_async(swap_bio* bio);
+    /* 阶段6：调用方已在 host.lock 内完成 chunk_dma_begin(c, resident, &gen)
+     * （且已完成 unmap-first + ACK 复核 map_count==0）；bio->dma_gen 必须填
+     * 该 gen。校验 latch/状态后只分配槽 + 提交写 bio，不重复 begin。 */
+    int swapout_async_latched(swap_bio* bio);
 
     /*
      * 等待并完成一次 swap-in。
@@ -390,6 +399,9 @@ private:
     int  submit_all_(swap_bio* bio);
     int  wait_all_(swap_bio* bio);
     void destroy_bios_(swap_bio* bio);
+    /* latch 之后的公共收尾（启动槽/帧/IO 槽并 submit）；两个入口共用。 */
+    int  swapin_launch_(swap_bio* bio);
+    int  swapout_launch_(swap_bio* bio);
     int  resolve_interval(uint64_t slot, kblk::block_device** out_blk,
                           uint64_t* out_lba, uint64_t* out_max_lba);
 

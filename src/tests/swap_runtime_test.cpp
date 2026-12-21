@@ -31,6 +31,16 @@
 #include "ummu/ummu.h"
 #include "ummu/swap.hpp"
 #include "arch/x86_64/core_hardwares/serial_port.h"
+#include "arch/x86_64/mem_init.h"
+#include "Scheduler/kthread_abi.h"
+#include "Scheduler/scheduler_types.h"
+#include "fs/tmpfs/tmpfs.h"
+#include "fs/tmpfs/tmpfs_inode.h"
+#include "fs/tmpfs/tmpfs_pages.h"
+#include "vfs/vfs.h"
+#include "vfs/open.h"
+#include "vfs/inode.h"
+#include "abi/usercall_abi.h"
 
 namespace {
 
@@ -494,6 +504,493 @@ int runtime_bdev_roundtrip(ram_gendisk* disk)
     return rc;
 }
 
+
+/* ════════════════════════════════════════════════════════════════════════
+ * 0.2.3 阶段6：多 AS / 多岛并发与共享 tmpfs 并发换入运行期验收
+ * ════════════════════════════════════════════════════════════════════════ */
+
+uint8_t g_rt_src_page[kPage];
+
+struct rt_shared_ctx_t {
+    inode_t* ino;
+    AddressSpace* as[2];
+    ummu_interval_t* iv[2];
+    uint64_t vbase[2];
+    pgaccess prot;
+    uint32_t n;
+    uint32_t ready;
+    uint32_t go;
+    uint32_t ok;
+    uint32_t fail;
+    uint32_t bad;
+    uint32_t expected_sum;
+};
+rt_shared_ctx_t g_rt_shared_ctx;
+
+/* 多 island 工作线程（kthread）：等主线程统一放行后，在自己的 AddressSpace
+ * 上 fault 共享 tmpfs 页；若 SWAPPED 走 ummu_host_wait_page_ready 单 latch
+ * 并发换入。 */
+void* rt_shared_worker(void* a0, void*, void*, void*, void*)
+{
+    const uint32_t idx = static_cast<uint32_t>(
+        reinterpret_cast<uintptr_t>(a0));
+    rt_shared_ctx_t* c = &g_rt_shared_ctx;
+    if (idx >= c->n) return nullptr;
+    __atomic_add_fetch(&c->ready, 1u, __ATOMIC_ACQ_REL);
+    while (__atomic_load_n(&c->go, __ATOMIC_ACQUIRE) == 0) {
+        kthread_sleep_hres(100);
+    }
+
+    ummu_faultin_req req{};
+    req.as = c->as[idx];
+    req.host = &c->ino->host;
+    req.vbase = c->vbase[idx];
+    req.bytes = kPage;
+    req.host_off = 0;
+    req.vend = c->vbase[idx] + kPage;
+    req.vaddr = c->vbase[idx];
+    req.prot = c->prot;
+    req.write_fault = false;
+    const int rc = ummu_faultin_page(&req, nullptr);
+    if (rc != 0) {
+        __atomic_add_fetch(&c->fail, 1u, __ATOMIC_RELAXED);
+        return nullptr;
+    }
+    chunk* ch = nullptr;
+    {
+        spinlock_interrupt_about_guard g(c->ino->host.lock);
+        ch = content_host_tree(&c->ino->host)->pages.find(0);
+    }
+    if (ch == nullptr || ch->state() != ummu::chunk_state::resident ||
+        ch->real_address == 0) {
+        __atomic_add_fetch(&c->fail, 1u, __ATOMIC_RELAXED);
+        return nullptr;
+    }
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(
+        static_cast<uintptr_t>(PHYACC_VA(ch->real_address)));
+    if (page_checksum(p) != c->expected_sum) {
+        __atomic_add_fetch(&c->bad, 1u, __ATOMIC_RELAXED);
+    } else {
+        __atomic_add_fetch(&c->ok, 1u, __ATOMIC_RELEASE);
+    }
+    return nullptr;
+}
+
+bool rt_join_kthread(uint64_t tid)
+{
+    if (tid == INVALID_TID) return false;
+    for (int i = 0; i < 40000; ++i) {
+        zombie_observe_results_t zr = ZOMBIE_ALIVE;
+        (void)zombie_observe(tid, &zr);
+        if (zr == ZOMBIE_DEAD || zr == ZOMBIE_TID_NOT_FOUND) break;
+        if (i == 39999) return false;
+        kthread_sleep_hres(100);
+    }
+    for (int i = 0; i < 40000; ++i) {
+        const int rc = release_kthread(tid);
+        if (rc == 0) return true;
+        if (rc != -EAGAIN && rc != -EBUSY) return false;
+        kthread_sleep_hres(100);
+    }
+    return false;
+}
+
+/* 多 AS 映射同一 pure_mem 宿主：每轮两 AS 都建立 PTE，mem_wiring unmap-first
+ * 清全部 AS PTE 并换出，再逐 AS 重 fault 换入并校验和；重复多轮。 */
+int runtime_multi_as_rounds(swap_storage_t* st, uint32_t rounds,
+                            uint32_t* out_reclaimed)
+{
+    if (out_reclaimed != nullptr) *out_reclaimed = 0;
+    if (st == nullptr) return -EINVAL;
+    constexpr uint32_t kN = 2;
+    constexpr uint32_t kPages = 2;
+    const uint64_t vbase = 0x400000;
+    content_host_t* h = nullptr;
+    int rc = ummu_host_zero_create(kPages * kPage, &h);
+    if (rc != 0 || h == nullptr) return rc != 0 ? rc : -ENOMEM;
+
+    AddressSpace* as[kN] = {};
+    process_vm_table vm[kN];
+    ummu_interval_t* iv[kN] = {};
+
+    for (uint32_t i = 0; i < kN; ++i) {
+        as[i] = new AddressSpace();
+        if (as[i] == nullptr) { rc = -ENOMEM; goto cleanup; }
+        rc = as[i]->second_stage_init();
+        if (rc != 0) goto cleanup;
+        vm[i].address_space = as[i];
+        rc = ummu_interval_create(vbase, kPages, runtime_prot(), &iv[i]);
+        if (rc != 0 || iv[i] == nullptr) { rc = rc ? rc : -ENOMEM; goto cleanup; }
+        iv[i]->owner_slot = &vm[i];
+        rc = ummu_bind(iv[i], h, vbase, kPages * kPage, 0);
+        if (rc != 0) goto cleanup;
+    }
+
+    for (uint32_t round = 0; round < rounds; ++round) {
+        /* 两个 AS 都建立映射（已 resident；若上轮未清干净此处也能发现）。 */
+        for (uint32_t i = 0; i < kN; ++i) {
+            for (uint32_t p = 0; p < kPages; ++p) {
+                const uint64_t va = vbase + static_cast<uint64_t>(p) * kPage;
+                ummu_faultin_req req{};
+                req.as = as[i];
+                req.host = h;
+                req.vbase = vbase;
+                req.bytes = kPages * kPage;
+                req.host_off = 0;
+                req.vend = vbase + kPages * kPage;
+                req.vaddr = va;
+                req.prot = runtime_prot();
+                req.write_fault = true;
+                rc = ummu_faultin_page(&req, nullptr);
+                if (rc != 0) goto cleanup;
+                phyaddr_t pa = 0;
+                if (as[i]->vaddr_to_paddr(va, &pa) != 0) {
+                    rc = -EIO;
+                    goto cleanup;
+                }
+            }
+        }
+
+        uint32_t sums[kPages] = {};
+        for (uint32_t p = 0; p < kPages; ++p) {
+            chunk* c = nullptr;
+            {
+                spinlock_interrupt_about_guard g(h->lock);
+                c = content_host_tree(h)->pages.find(
+                    static_cast<uint64_t>(p) * kPage);
+                if (c != nullptr) chunk_clear_accessed(c);
+            }
+            if (c == nullptr || c->state() != ummu::chunk_state::resident)
+                { rc = -EIO; goto cleanup; }
+            uint8_t* frame = reinterpret_cast<uint8_t*>(
+                static_cast<uintptr_t>(PHYACC_VA(c->real_address)));
+            fill_runtime_pattern(frame,
+                static_cast<uint8_t>(0x40 + round * 3 + p));
+            sums[p] = page_checksum(frame);
+        }
+
+        content_mem_wiring_result res{};
+        rc = h->ops->mem_wiring(h, kPages, &res);
+        if (rc != 0 || res.reclaimed_pages != kPages) {
+            rc = rc != 0 ? rc : -EIO;
+            goto cleanup;
+        }
+        if (out_reclaimed != nullptr) *out_reclaimed += res.reclaimed_pages;
+
+        /* 两个 AS 的 PTE 必须都被 unmap-first 清除，chunk 转 SWAPPED。 */
+        for (uint32_t i = 0; i < kN; ++i) {
+            for (uint32_t p = 0; p < kPages; ++p) {
+                const uint64_t va = vbase + static_cast<uint64_t>(p) * kPage;
+                phyaddr_t pa = 0;
+                if (as[i]->vaddr_to_paddr(va, &pa) == 0) {
+                    rc = -EIO;
+                    goto cleanup;
+                }
+            }
+        }
+        for (uint32_t p = 0; p < kPages; ++p) {
+            chunk* c = nullptr;
+            {
+                spinlock_interrupt_about_guard g(h->lock);
+                c = content_host_tree(h)->pages.find(
+                    static_cast<uint64_t>(p) * kPage);
+            }
+            if (c == nullptr || c->state() != ummu::chunk_state::swapped ||
+                c->map_count != 0) {
+                rc = -EIO;
+                goto cleanup;
+            }
+        }
+
+        const uint64_t in0 = st->swap_in_pages();
+        for (uint32_t i = 0; i < kN; ++i) {
+            for (uint32_t p = 0; p < kPages; ++p) {
+                const uint64_t va = vbase + static_cast<uint64_t>(p) * kPage;
+                ummu_faultin_req req{};
+                req.as = as[i];
+                req.host = h;
+                req.vbase = vbase;
+                req.bytes = kPages * kPage;
+                req.host_off = 0;
+                req.vend = vbase + kPages * kPage;
+                req.vaddr = va;
+                req.prot = runtime_prot();
+                req.write_fault = true;
+                rc = ummu_faultin_page(&req, nullptr);
+                if (rc != 0) goto cleanup;
+                phyaddr_t pa = 0;
+                if (as[i]->vaddr_to_paddr(va, &pa) != 0) {
+                    rc = -EIO;
+                    goto cleanup;
+                }
+            }
+        }
+        if (st->swap_in_pages() - in0 != kPages) {
+            rc = -EIO;
+            goto cleanup;
+        }
+        for (uint32_t p = 0; p < kPages; ++p) {
+            chunk* c = nullptr;
+            {
+                spinlock_interrupt_about_guard g(h->lock);
+                c = content_host_tree(h)->pages.find(
+                    static_cast<uint64_t>(p) * kPage);
+            }
+            if (c == nullptr || c->state() != ummu::chunk_state::resident)
+                { rc = -EIO; goto cleanup; }
+            const uint8_t* frame = reinterpret_cast<const uint8_t*>(
+                static_cast<uintptr_t>(PHYACC_VA(c->real_address)));
+            if (page_checksum(frame) != sums[p]) { rc = -EIO; goto cleanup; }
+        }
+    }
+    rc = 0;
+
+cleanup:
+    for (uint32_t i = 0; i < kN; ++i) {
+        if (iv[i] != nullptr) {
+            (void)ummu_unbind_all(iv[i]);
+            (void)ummu_interval_destroy(iv[i]);
+            iv[i] = nullptr;
+        }
+        if (as[i] != nullptr) {
+            as[i]->purge_pcid_caches_before_destroy();
+            delete as[i];
+            as[i] = nullptr;
+        }
+    }
+    ummu_host_put(h);
+    return rc;
+}
+
+/* 共享 tmpfs 页多 AS 并发换入：每轮写新数据 → 两 AS 映射(PTE) → 换出 →
+ * 两 kthread island 在各自 AS 上并发 fault 同一页（单 latch 换入，另一 island
+ * 真睡 page_wait）→ 数据校验和一致 + swap_in 只增 1；重复多轮。 */
+int runtime_shared_tmpfs_rounds(swap_storage_t* st, uint32_t rounds,
+                                uint32_t* out_ok_rounds)
+{
+    if (out_ok_rounds != nullptr) *out_ok_rounds = 0;
+    if (st == nullptr) return -EINVAL;
+
+    vfs_view_t* view = vfs_view_create();
+    if (view == nullptr) return -ENOMEM;
+    vfsmount_t* root = nullptr;
+    tmpfs_mount_opts_t opts{ 256, 64 };
+    int rc = vfs_mount_tmpfs(view, "/", &opts, &root);
+    if (rc != 0 || root == nullptr) {
+        if (rc == 0) rc = -EIO;
+        vfs_view_put(view);
+        return rc;
+    }
+    inode_t* root_ino = root->mnt_sb->s_root->d_inode;
+    file_t* f = nullptr;
+    rc = vfs_open(view, {nullptr, "/sh6"}, {O_CREAT | O_RDWR, 0644}, &f);
+    if (rc != 0 || f == nullptr) {
+        if (rc == 0) rc = -EIO;
+        root_ino->i_nlink = 0;
+        (void)vfs_umount(view, root);
+        vfs_view_put(view);
+        return rc;
+    }
+    inode_t* ino = f->f_inode;
+    AddressSpace* as[2] = {};
+    process_vm_table vm[2];
+    ummu_interval_t* iv[2] = {};
+    const uint64_t vbase[2] = { 0x800000, 0x900000 };
+
+    for (uint32_t i = 0; i < 2; ++i) {
+        as[i] = new AddressSpace();
+        if (as[i] == nullptr) { rc = -ENOMEM; goto cleanup; }
+        rc = as[i]->second_stage_init();
+        if (rc != 0) goto cleanup;
+        vm[i].address_space = as[i];
+        rc = ummu_interval_create(vbase[i], 1, runtime_prot(), &iv[i]);
+        if (rc != 0 || iv[i] == nullptr) { rc = rc ? rc : -ENOMEM; goto cleanup; }
+        iv[i]->owner_slot = &vm[i];
+        rc = ummu_bind(iv[i], &ino->host, vbase[i], kPage, 0);
+        if (rc != 0) goto cleanup;
+    }
+
+    for (uint32_t round = 0; round < rounds; ++round) {
+        fill_runtime_pattern(g_rt_src_page,
+                             static_cast<uint8_t>(0x60 + round * 5));
+        const uint32_t sum = page_checksum(g_rt_src_page);
+        int64_t wr = tmpfs_pages_write(ino, 0, g_rt_src_page, kPage);
+        if (wr != static_cast<int64_t>(kPage)) {
+            rc = wr < 0 ? static_cast<int>(wr) : -EIO;
+            goto cleanup;
+        }
+        /* 两个 AS 都先建立 PTE（resident），验证多 AS 映射共享页。 */
+        for (uint32_t i = 0; i < 2; ++i) {
+            ummu_faultin_req req{};
+            req.as = as[i];
+            req.host = &ino->host;
+            req.vbase = vbase[i];
+            req.bytes = kPage;
+            req.host_off = 0;
+            req.vend = vbase[i] + kPage;
+            req.vaddr = vbase[i];
+            req.prot = runtime_prot();
+            req.write_fault = false;
+            rc = ummu_faultin_page(&req, nullptr);
+            if (rc != 0) goto cleanup;
+            phyaddr_t pa = 0;
+            if (as[i]->vaddr_to_paddr(vbase[i], &pa) != 0) {
+                rc = -EIO;
+                goto cleanup;
+            }
+        }
+        {
+            spinlock_interrupt_about_guard g(ino->host.lock);
+            chunk* c = content_host_tree(&ino->host)->pages.find(0);
+            if (c == nullptr || c->state() != ummu::chunk_state::resident) {
+                rc = -EIO;
+                goto cleanup;
+            }
+            chunk_clear_accessed(c);
+        }
+
+        content_mem_wiring_result res{};
+        rc = ino->host.ops->mem_wiring(&ino->host, 1, &res);
+        if (rc != 0 || res.reclaimed_pages != 1) {
+            rc = rc != 0 ? rc : -EIO;
+            goto cleanup;
+        }
+        /* 共享 tmpfs 页换出后两 AS PTE 必须清除、chunk SWAPPED。 */
+        for (uint32_t i = 0; i < 2; ++i) {
+            phyaddr_t pa = 0;
+            if (as[i]->vaddr_to_paddr(vbase[i], &pa) == 0) {
+                rc = -EIO;
+                goto cleanup;
+            }
+        }
+        {
+            spinlock_interrupt_about_guard g(ino->host.lock);
+            chunk* c = content_host_tree(&ino->host)->pages.find(0);
+            if (c == nullptr || c->state() != ummu::chunk_state::swapped) {
+                rc = -EIO;
+                goto cleanup;
+            }
+        }
+
+        rt_shared_ctx_t* c = &g_rt_shared_ctx;
+        c->ino = ino;
+        c->n = 2;
+        c->ready = 0;
+        c->go = 0;
+        c->ok = 0;
+        c->fail = 0;
+        c->bad = 0;
+        c->expected_sum = sum;
+        c->prot = runtime_prot();
+        for (uint32_t i = 0; i < 2; ++i) {
+            c->as[i] = as[i];
+            c->iv[i] = iv[i];
+            c->vbase[i] = vbase[i];
+        }
+
+        const uint64_t in0 = st->swap_in_pages();
+        uint64_t tids[2] = { INVALID_TID, INVALID_TID };
+        uint32_t spawned = 0;
+        bool spawn_failed = false;
+        const uint32_t ncpu = logical_processor_count ? logical_processor_count : 1;
+        for (uint32_t i = 0; i < 2; ++i) {
+            kthread_creating_package pkg{};
+            pkg.func_raw = reinterpret_cast<uint64_t>(&rt_shared_worker);
+            pkg.args[0] = static_cast<uint64_t>(i);
+            pkg.launch_pid = i % ncpu;
+            pkg.name = "swap6_shared";
+            pkg.launch_flags = Scheduler::LAUNCH_PREEMPT;
+            int src = 0;
+            const uint64_t tid = creat_kthread(&pkg, &src);
+            if (tid == INVALID_TID || src < 0) {
+                spawn_failed = true;
+                break;
+            }
+            tids[spawned++] = tid;
+        }
+        if (spawn_failed) {
+            __atomic_store_n(&c->go, 1u, __ATOMIC_RELEASE);
+            for (uint32_t i = 0; i < spawned; ++i)
+                (void)rt_join_kthread(tids[i]);
+            rc = -EIO;
+            goto cleanup;
+        }
+        for (int spin = 0; spin < 40000; ++spin) {
+            if (__atomic_load_n(&c->ready, __ATOMIC_ACQUIRE) >= 2) break;
+            kthread_sleep_hres(100);
+        }
+        if (__atomic_load_n(&c->ready, __ATOMIC_ACQUIRE) < 2) {
+            __atomic_store_n(&c->go, 1u, __ATOMIC_RELEASE);
+            for (uint32_t i = 0; i < 2; ++i) (void)rt_join_kthread(tids[i]);
+            rc = -EIO;
+            goto cleanup;
+        }
+        __atomic_store_n(&c->go, 1u, __ATOMIC_RELEASE);
+        bool joined = true;
+        for (uint32_t i = 0; i < 2; ++i) {
+            if (!rt_join_kthread(tids[i])) joined = false;
+        }
+        if (!joined || __atomic_load_n(&c->ok, __ATOMIC_ACQUIRE) != 2 ||
+            __atomic_load_n(&c->fail, __ATOMIC_RELAXED) != 0 ||
+            __atomic_load_n(&c->bad, __ATOMIC_RELAXED) != 0) {
+            rc = -EIO;
+            goto cleanup;
+        }
+        if (st->swap_in_pages() - in0 != 1) {
+            rc = -EIO;
+            goto cleanup;
+        }
+        for (uint32_t i = 0; i < 2; ++i) {
+            phyaddr_t pa = 0;
+            if (as[i]->vaddr_to_paddr(vbase[i], &pa) != 0) {
+                rc = -EIO;
+                goto cleanup;
+            }
+        }
+        {
+            spinlock_interrupt_about_guard g(ino->host.lock);
+            chunk* ch = content_host_tree(&ino->host)->pages.find(0);
+            if (ch == nullptr || ch->state() != ummu::chunk_state::resident) {
+                rc = -EIO;
+                goto cleanup;
+            }
+            const uint8_t* frame = reinterpret_cast<const uint8_t*>(
+                static_cast<uintptr_t>(PHYACC_VA(ch->real_address)));
+            if (page_checksum(frame) != sum) {
+                rc = -EIO;
+                goto cleanup;
+            }
+        }
+        if (out_ok_rounds != nullptr) ++*out_ok_rounds;
+    }
+    rc = 0;
+
+cleanup:
+    for (uint32_t i = 0; i < 2; ++i) {
+        if (iv[i] != nullptr) {
+            (void)ummu_unbind_all(iv[i]);
+            (void)ummu_interval_destroy(iv[i]);
+            iv[i] = nullptr;
+        }
+        if (as[i] != nullptr) {
+            as[i]->purge_pcid_caches_before_destroy();
+            delete as[i];
+            as[i] = nullptr;
+        }
+    }
+    if (rc == 0) {
+        (void)vfs_truncate(view, nullptr, "/sh6", 0);
+    }
+    vfs_file_put(f);
+    if (rc == 0) {
+        (void)vfs_unlink(view, nullptr, "/sh6");
+    }
+    root_ino->i_nlink = 0;
+    (void)vfs_umount(view, root);
+    vfs_view_put(view);
+    return rc;
+}
+
 int swap_runtime_run(exec_log_slice& out)
 {
     (void)ummu_init();
@@ -568,9 +1065,44 @@ int swap_runtime_run(exec_log_slice& out)
     out.print(klog::level::INFO, "swaptest: fragmented_fixture=%s\n",
               (active == frag_st && frag_st != nullptr) ? "ram-fragmented"
                                                          : "active-storage");
+
+    /* 阶段6：多 AS unmap-first/换入轮次 + 共享 tmpfs 多 island 并发换入。
+     * 跨 AS 测试按 order0 逐页夹具（每页独立 chunk，便于逐 AS/逐页核对
+     * PTE 与 swap_in 增量）。 */
+    ummu_anon_max_order_set(0);
+    {
+        uint32_t multi_reclaimed = 0;
+        rc = runtime_multi_as_rounds(active, 3, &multi_reclaimed);
+        if (rc == 0) {
+            out.print(klog::level::INFO,
+                      "swaptest: multi_as_rounds ok reclaimed=%u\n",
+                      (unsigned)multi_reclaimed);
+            rt_marker("SWAPTIME_MULTI_AS_OK");
+        } else {
+            out.print(klog::level::ERROR,
+                      "swaptest: multi_as_rounds failed rc=%d\n", rc);
+            goto cleanup;
+        }
+        uint32_t shared_rounds = 0;
+        rc = runtime_shared_tmpfs_rounds(active, 3, &shared_rounds);
+        if (rc == 0 && shared_rounds == 3) {
+            out.print(klog::level::INFO,
+                      "swaptest: shared_tmpfs_concurrent_rounds ok rounds=%u\n",
+                      (unsigned)shared_rounds);
+            rt_marker("SWAPTIME_SHARED_TMPFS_OK");
+        } else {
+            out.print(klog::level::ERROR,
+                      "swaptest: shared_tmpfs concurrent failed rc=%d rounds=%u\n",
+                      rc, (unsigned)shared_rounds);
+            if (rc == 0) rc = -EIO;
+            goto cleanup;
+        }
+        ummu_anon_max_order_set(old_order);
+    }
     rt_marker("SWAP_RUNTIME_ALL_OK");
 
 cleanup:
+    ummu_anon_max_order_set(old_order);
     if (frag_st != nullptr) {
         if (frag_st->is_active()) (void)frag_st->swapoff();
         delete frag_st;
@@ -590,7 +1122,7 @@ int cmd_swaptest(const line_t* line, exec_log_slice& out)
 }
 
 const kshell_v2_cmd_t g_swap_runtime_command_table[] = {
-    {"swaptest", "0.2.3 phase5 runtime swap/bdev mem_wiring self-test",
+    {"swaptest", "0.2.3 phase5/6 runtime swap/bdev mem_wiring/multi-AS concurrency self-test",
         cmd_swaptest, command_risk_level_t::WARNING, false},
 };
 

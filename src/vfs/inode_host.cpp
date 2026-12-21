@@ -472,12 +472,21 @@ int inode_host_mem_wiring(content_host_t* h, uint32_t budget_pages,
     return ummu_host_mem_wiring_common(h, budget_pages, out);
 }
 
-/* 源 inode 回收前解除 BORROWED alias：沿用 S4 借闸（i_borrow_hold）覆盖
- * 「撤借 → 源页换出」窗口，阻止新 alias 绑定；撤借走既有 filtered unmap
- * （阶段5 已零分配）+ drop_borrowed_range。调用方不持 host.lock，线程态。 */
+/* 源 inode 回收前解除 BORROWED alias（阶段6）：沿用 S4 借闸（i_borrow_hold）
+ * 覆盖「撤借 → 源页 latch」整窗（只短持 i_lock 增减计数，不跨 I/O）：
+ *   · 关闸后调用 vfs_private_invalidate_borrowed_range 撤全部 alias PTE/TLB
+ *     （R1 快照保活 + 同步 ACK）并退休/归还 borrow_count；
+ *   · 仍在闸门内复核源 chunk 活态、pin==0、borrow_count==0、!busy，取得
+ *     chunk_dma_begin(resident) latch 后才释放闸门并返回 gen；调用方沿用该
+ *     latch 做 unmap-first + latched swapout（新 alias 建立同时复核源 !on_dma）；
+ *   · 若 orphan alias pin 未清导致 borrow_count>0 / chunk 已不适用：返回
+ *     -EBUSY 且不遗留 latch（本轮安全跳过，源页保持 RESIDENT）。
+ * 调用方不持 host.lock，线程态 IF=1。 */
 int inode_host_reclaim_unborrow(content_host_t* h, uint64_t off_lo,
-                                uint64_t off_hi)
+                                uint64_t off_hi, uint32_t* out_dma_gen)
 {
+    if (out_dma_gen == nullptr) return -EINVAL;
+    *out_dma_gen = 0;
     if (h == nullptr || h->klass != CONTENT_INODE) return -EINVAL;
     if (off_lo >= off_hi) return 0;
     inode_t* ino = host_as_inode(h);
@@ -486,7 +495,26 @@ int inode_host_reclaim_unborrow(content_host_t* h, uint64_t off_lo,
         spinlock_interrupt_about_guard ig(ino->i_lock);
         __atomic_add_fetch(&ino->i_borrow_hold, 1u, __ATOMIC_ACQ_REL);
     }
+
     const int rc = vfs_private_invalidate_borrowed_range(ino, off_lo, off_hi);
+
+    bool latched = false;
+    uint32_t gen = 0;
+    if (rc == 0) {
+        spinlock_interrupt_about_guard sg(ino->host.lock);
+        uint64_t found_off = 0;
+        chunk* c = ino->tree.pages.find_with_key(off_lo, &found_off);
+        if (c != nullptr && found_off == off_lo &&
+            c->state() == ummu::chunk_state::resident &&
+            c->real_address != 0 && !chunk_is_busy(*c) &&
+            c->pin_count == 0 && c->borrow_count == 0 &&
+            c->order() <= 18) {
+            if (chunk_dma_begin(c, ummu::chunk_state::resident, &gen)) {
+                latched = true;
+            }
+        }
+    }
+
     {
         spinlock_interrupt_about_guard ig(ino->i_lock);
         uint32_t cur = __atomic_load_n(&ino->i_borrow_hold, __ATOMIC_ACQUIRE);
@@ -497,7 +525,11 @@ int inode_host_reclaim_unborrow(content_host_t* h, uint64_t off_lo,
                                             __ATOMIC_ACQUIRE)) {
         }
     }
-    return rc;
+
+    if (rc < 0) return rc;
+    if (!latched) return -EBUSY;
+    *out_dma_gen = gen;
+    return 0;
 }
 
 namespace {

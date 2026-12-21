@@ -854,8 +854,12 @@ int64_t brk_grow(process* p, uint64_t addr, uint64_t old_vend, uint64_t need_ven
                     if (b->host_off <= b->host->window_size &&
                         newbytes <= b->host->window_size - b->host_off) {
                         top->vend = need_vend;      /* H2 */
-                        b->bytes  = newbytes;       /* H3 */
-                        extended  = true;
+                        /* R1：几何变更在 host.lock 内更新并递增 bind_id。 */
+                        if (ummu_binding_resize(b, newbytes) == 0) {
+                            extended = true;
+                        } else {
+                            top->vend = old_vend;
+                        }
                     }
                 }
             }

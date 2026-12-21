@@ -178,6 +178,48 @@ uint32_t AddressSpace::ref_count()
     return __atomic_load_n(&refcount, __ATOMIC_ACQUIRE);
 }
 
+/* ── 0.2.3 阶段6 R1：AS 回收保活引用（单字原子；dying 后拒绝新引用）──
+ * 保证「回收线程持有 AS 引用期间，teardown 不得 purge/delete AS，也不得
+ * 提前 delete 它锚住的 process_vm_table」。teardown 在置 dying 并拆完
+ * interval/rmap 后 drain as_reclaim_refs()==0（无锁让出），之后才销毁。 */
+bool AddressSpace::as_try_get_reclaim()
+{
+    uint64_t s = __atomic_load_n(&reclaim_state, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if ((s & kReclaimDyingBit) != 0) return false;
+        if ((s & ~kReclaimDyingBit) == ~kReclaimDyingBit) return false;
+        const uint64_t n = s + 1ull;
+        if (__atomic_compare_exchange_n(&reclaim_state, &s, n, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return true;
+        }
+    }
+}
+
+void AddressSpace::as_put_reclaim()
+{
+    const uint64_t old = __atomic_sub_fetch(&reclaim_state, 1ull,
+                                            __ATOMIC_ACQ_REL);
+    (void)old;
+}
+
+void AddressSpace::as_begin_destroy()
+{
+    __atomic_fetch_or(&reclaim_state, kReclaimDyingBit, __ATOMIC_ACQ_REL);
+}
+
+uint32_t AddressSpace::as_reclaim_refs() const
+{
+    const uint64_t s = __atomic_load_n(&reclaim_state, __ATOMIC_ACQUIRE);
+    return static_cast<uint32_t>(s & ~kReclaimDyingBit);
+}
+
+bool AddressSpace::as_reclaim_dying() const
+{
+    const uint64_t s = __atomic_load_n(&reclaim_state, __ATOMIC_ACQUIRE);
+    return (s & kReclaimDyingBit) != 0;
+}
+
 // ─── TLB 存在性位图 CAS 操作 ────────────────────────────
 
 bool AddressSpace::tlb_on_set()

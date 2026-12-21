@@ -22,7 +22,8 @@ pf_hit_t classify_pf_hit(const chunk* c)
     if (c->state() == ummu::chunk_state::borrowed) {
         const chunk* src = chunk_borrow_source(*c);
         if (src != nullptr && src->state() == ummu::chunk_state::resident &&
-            src->real_address != 0 && src->order() == 0) {
+            src->real_address != 0 && src->order() == 0 &&
+            !src->has_flag(ummu::chunk_flags::kOnDma)) {
             return pf_hit_t::borrowed;
         }
         return pf_hit_t::bad;
@@ -70,6 +71,7 @@ chunk* private_file_borrow_alias(private_file_t* pf, uint64_t off,
             chunk* sc = src->tree.pages.find_with_key(src_off, &found_off);
             if (sc != nullptr && sc->state() == ummu::chunk_state::resident &&
                 sc->real_address != 0 && sc->order() == 0 &&
+                !sc->has_flag(ummu::chunk_flags::kOnDma) &&
                 found_off == src_off) {
                 /* 源借用引用 +1：>0 期间源帧不得迁移/回收/释放。 */
                 ++sc->borrow_count;
