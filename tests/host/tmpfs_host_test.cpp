@@ -27,6 +27,7 @@
 #include "memory/AddresSpace.h"
 #include "memory/main_phyaddr_access_window.h"
 #include "ummu/ummu.h"
+#include "ummu/swap.hpp"
 #include "abi/usercall_abi.h"
 
 #include <cstdio>
@@ -98,6 +99,22 @@ extern "C" void* tmpfs_frame_map(uint64_t paddr)
 extern "C" uint64_t tmpfs_time_us()
 {
     return 1234567;   /* 固定时基：1.234567 s，便于断言秒字段 == 1 */
+}
+
+/* 0.2.3 阶段 4：本测试不链 swap.cpp；提供弱桥接的强定义观测 SWAPPED 还槽。 */
+static int g_p4_slot_release_calls = 0;
+static uint8_t g_p4_slot_release_area = 0xFF;
+static uint8_t g_p4_slot_release_order = 0xFF;
+static uint64_t g_p4_slot_release_slot = 0;
+
+extern "C" int swap_engine_release_slot_for_area(uint8_t area_id, uint8_t order,
+                                                 uint64_t base_slot)
+{
+    ++g_p4_slot_release_calls;
+    g_p4_slot_release_area = area_id;
+    g_p4_slot_release_order = order;
+    g_p4_slot_release_slot = base_slot;
+    return 0;
 }
 
 /* host_inode_stubs.cpp 提供的假 AddressSpace / 调用计数（0.2.2 第一阶段）。 */
@@ -5097,6 +5114,138 @@ static void test_h3_lazy_and_capacity()
         check(vfs_unlink(view, nullptr, "/sw") == 0, "h3E: unlink /sw");
         root_ino->i_nlink = 0;
         check(vfs_umount(view, root) == 0, "h3E: umount");
+        vfs_view_put(view);
+    }
+
+    /* ── F. 0.2.3 阶段 4：SWAPPED 有效槽编码 → punch/truncate 归还槽，
+     *       不把槽编码当 paddr；punch 与 truncate 路径都走统一分派。 ── */
+    {
+        vfs_view_t* view = vfs_view_create();
+        check(view != nullptr, "h3F: view_create");
+        if (!view) return;
+        vfsmount_t* root = nullptr;
+        tmpfs_mount_opts_t opts{ 4, 16 };
+        check(vfs_mount_tmpfs(view, "/", &opts, &root) == 0, "h3F: mount");
+        if (!root) { vfs_view_put(view); return; }
+        superblock_t* sb = root->mnt_sb;
+        tmpfs_sb_info_t* info = sb->s_fs_info;
+        inode_t* root_ino = sb->s_root->d_inode;
+
+        g_p4_slot_release_calls = 0;
+        file_t* f = nullptr;
+        check(vfs_open(view, {nullptr, "/sw2"}, {O_CREAT | O_RDWR, 0644}, &f) == 0,
+              "h3F: open /sw2");
+        if (!f) { vfs_view_put(view); return; }
+        inode_t* sino = f->f_inode;
+        check(tmpfs_pages_write(sino, 0, "data", 4) == 4, "h3F: write page 0");
+        chunk* swc = nullptr;
+        {
+            spinlock_interrupt_about_guard g(sino->host.lock);
+            swc = sino->tree.pages.find(0);
+        }
+        check(swc != nullptr, "h3F: find chunk 0");
+        if (swc) {
+            tmpfs_frame_free(swc->real_address);
+            {
+                spinlock_interrupt_about_guard g(sino->host.lock);
+                swc->set_state(ummu::chunk_state::swapped);
+                swc->real_address = swap_encode_slot(1, 5);
+            }
+            check_u64(g_frames_outstanding, 0, "h3F: frame gone on fake swapout");
+            check(vfs_fallocate(view, {nullptr, "/sw2"},
+                                {FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, 4096}) == 0,
+                  "h3F: punch SWAPPED page -> 0");
+            check(g_p4_slot_release_calls == 1,
+                  "h3F: punch releases slot via unified dispatch");
+            check_u64(g_p4_slot_release_area, 1, "h3F: decoded area_id 1");
+            check_u64(g_p4_slot_release_order, 0, "h3F: order 0");
+            check_u64(g_p4_slot_release_slot, 5, "h3F: decoded base_slot 5");
+            check_u64(info->nr_pages, 0, "h3F: punch logical capacity -1");
+            check_u64(g_frames_outstanding, 0, "h3F: no bogus frame free");
+        }
+        check(tmpfs_pages_write(sino, 0, "data", 4) == 4, "h3F: write page for truncate");
+        chunk* c2 = nullptr;
+        {
+            spinlock_interrupt_about_guard g(sino->host.lock);
+            c2 = sino->tree.pages.find(0);
+        }
+        check(c2 != nullptr, "h3F: find second chunk");
+        if (c2) {
+            tmpfs_frame_free(c2->real_address);
+            {
+                spinlock_interrupt_about_guard g(sino->host.lock);
+                c2->set_state(ummu::chunk_state::swapped);
+                c2->real_address = swap_encode_slot(2, 7);
+            }
+        }
+        check_u64(g_frames_outstanding, 0, "h3F: second frame released on fake swapout");
+        check(vfs_truncate(view, nullptr, "/sw2", 0) == 0,
+              "h3F: truncate SWAPPED page -> 0");
+        check(g_p4_slot_release_calls == 2,
+              "h3F: truncate releases slot via unified dispatch");
+        check_u64(g_p4_slot_release_area, 2, "h3F: truncate decoded area 2");
+        check_u64(g_p4_slot_release_slot, 7, "h3F: truncate decoded slot 7");
+        check_u64(info->nr_pages, 0, "h3F: truncate logical capacity 0");
+        check_u64(g_frames_outstanding, 0,
+                  "h3F: truncate never frees slot encoding as frame");
+
+        vfs_file_put(f);
+        check(vfs_unlink(view, nullptr, "/sw2") == 0, "h3F: unlink /sw2");
+        root_ino->i_nlink = 0;
+        check(vfs_umount(view, root) == 0, "h3F: umount");
+        vfs_view_put(view);
+    }
+
+    /* ── G. 在途 kOnDma / FAULTING：truncate 延迟不摘记录/不放帧 ── */
+    {
+        vfs_view_t* view = vfs_view_create();
+        check(view != nullptr, "h3G: view_create");
+        if (!view) return;
+        vfsmount_t* root = nullptr;
+        tmpfs_mount_opts_t opts{ 8, 16 };
+        check(vfs_mount_tmpfs(view, "/", &opts, &root) == 0, "h3G: mount");
+        if (!root) { vfs_view_put(view); return; }
+        superblock_t* sb = root->mnt_sb;
+        tmpfs_sb_info_t* info = sb->s_fs_info;
+        inode_t* root_ino = sb->s_root->d_inode;
+
+        file_t* f = nullptr;
+        check(vfs_open(view, {nullptr, "/swb"}, {O_CREAT | O_RDWR, 0644}, &f) == 0,
+              "h3G: open /swb");
+        if (!f) { vfs_view_put(view); return; }
+        inode_t* bino = f->f_inode;
+        uint8_t two[8192];
+        std::memset(two, 0x5A, sizeof two);
+        check(tmpfs_pages_write(bino, 0, two, sizeof two) == (int64_t)sizeof two,
+              "h3G: write 2 pages");
+        check_u64(info->nr_pages, 2, "h3G: nr_pages 2");
+        check_u64(g_frames_outstanding, 2, "h3G: 2 frames");
+
+        {
+            spinlock_interrupt_about_guard g(bino->host.lock);
+            chunk* c1 = bino->tree.pages.find(4096);
+            check(c1 != nullptr, "h3G: find page 1 chunk");
+            if (c1) c1->add_flag(ummu::chunk_flags::kOnDma);
+        }
+        check(vfs_truncate(view, nullptr, "/swb", 4096) == 0,
+              "h3G: truncate while page 1 busy");
+        check_u64(info->nr_pages, 2, "h3G: busy chunk keeps logical capacity");
+        check_u64(g_frames_outstanding, 2, "h3G: busy chunk frame not freed");
+        {
+            spinlock_interrupt_about_guard g(bino->host.lock);
+            chunk* c1 = bino->tree.pages.find(4096);
+            check(c1 != nullptr, "h3G: busy chunk remains in tree");
+            if (c1) c1->clear_flag(ummu::chunk_flags::kOnDma);
+        }
+        check(vfs_truncate(view, nullptr, "/swb", 0) == 0,
+              "h3G: retry truncate after busy cleared");
+        check_u64(info->nr_pages, 0, "h3G: nr_pages 0 after retry");
+        check_u64(g_frames_outstanding, 0, "h3G: frames freed after retry");
+
+        vfs_file_put(f);
+        check(vfs_unlink(view, nullptr, "/swb") == 0, "h3G: unlink /swb");
+        root_ino->i_nlink = 0;
+        check(vfs_umount(view, root) == 0, "h3G: umount");
         vfs_view_put(view);
     }
 }

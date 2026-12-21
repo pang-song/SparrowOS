@@ -187,6 +187,57 @@ int ummu_host_put(content_host_t* host);
  * enable 可能已经写入了部分页表，pte_new 就是那部分实际新增。 */
 void ummu_chunk_put(content_host_t* host, chunk* c, uint64_t pte_new);
 
+/* ── 0.2.3 阶段 4：统一按 chunk.state 的释放分派（R2.3 / swap_design §10.1）──
+ *
+ * 所有 teardown / truncate / punch / release / sweep / evict 删除 chunk 记录
+ * 的路径统一走本 helper（调用方先把 chunk 从宿主树里摘除，再在锁外调用；
+ * 不得持 host.lock 调用，也不得在持 storage.lock 时调用）。按 state 分派：
+ *   · RESIDENT：释放物理帧（ops->free_resident_frame 优先，缺省 FPA exact）；
+ *     随后 delete 记录；out->released_pages = 1<<order（供 anon obs 记账）；
+ *   · SWAPPED ：经 swap.hpp 的 swap_decode_area/swap_decode_base_slot 解码，
+ *     在锁外查 global_swap_storages[area_id] → 取 storage->lock 归还槽并
+ *     递减 in_storage_chunks_（由 swap_engine_release_slot_for_area 完成）；
+ *     绝不把槽编码当 paddr 交给 FPA；随后 delete 记录；released_pages=0；
+ *   · kOnDma / FAULTING（chunk_is_busy）：**不删除、不释放帧/槽**，返回
+ *     out->status = deferred_busy；调用方跳过/重试，或在线程态 IF=1 先调用
+ *     ummu_chunk_release_wait(host, off) 等 page_wait 后再摘除重试；
+ *   · BORROWED：只归还借用记账并删除 alias 记录（ops->retire_borrowed 优先，
+ *     否则 host->ops->retire_borrowed，再否则仅 delete）；绝不释放源帧/槽。
+ *
+ * 返回：0 成功处理（含 deferred_busy / released_slot_unreturned，检查 out）；
+ *       -EINVAL c 空或状态非法。构造失败等“从未入树”的记录应直接 delete，
+ *       不走本 helper。 */
+enum class ummu_chunk_release_status : uint8_t {
+    released = 0,               /* 记录已删除，帧/槽/借用已按 state 处理 */
+    deferred_busy = 1,          /* in-flight kOnDma/FAULTING：记录原样保留，稍后重试 */
+    released_slot_unreturned = 2, /* SWAPPED 记录已删除但槽无法归还（坏 area/无 storage/护栏拒绝） */
+};
+
+struct ummu_chunk_release_ops {
+    void* ctx = nullptr;
+    /* 可选：覆盖 RESIDENT 帧释放（如 tmpfs 自己的帧钩子）；缺省 FPA exact。 */
+    void (*free_resident_frame)(void* ctx, chunk* c) = nullptr;
+    /* 可选：覆盖 BORROWED 归还借用 + delete（如 private_file 批量上下文）。 */
+    void (*retire_borrowed)(void* ctx, chunk* c) = nullptr;
+};
+
+struct ummu_chunk_release_info {
+    ummu_chunk_release_status status = ummu_chunk_release_status::released;
+    uint64_t released_pages = 0;   /* RESIDENT 释放的 4K 页数；其余状态 0 */
+};
+
+int ummu_chunk_release(content_host_t* host, chunk* c,
+                       const ummu_chunk_release_ops* ops,
+                       ummu_chunk_release_info* out);
+
+/* 等待 host 树内 off 处的 chunk 退出 busy（kOnDma/FAULTING）：
+ *   · 调用方必须线程态 IF=1，且不得持 host.lock / 任何 IF=0 自旋锁；
+ *   · 仅当 off 处仍是 busy chunk 时，用 content_tree.page_wait 的序数法
+ *     （page_seq 与入队同临界区）阻塞；醒来重查（chunk 已被删除也返回 0）；
+ *   · 返回 0：已不 busy 或 chunk 已不在树；-EINVAL host 空；
+ *     -EAGAIN：当前 IF=0（不可睡眠）→ 调用方按 defer 处理。 */
+int ummu_chunk_release_wait(content_host_t* host, uint64_t off);
+
 /* ── R-05 撤 PTE 记账 / R-06 宿主范围失效（0.2.2 第一阶段）──
  *
  * 所有撤 PTE 出口统一读 AddressSpace 的 vm_unmap_stats_t::pte_cleared

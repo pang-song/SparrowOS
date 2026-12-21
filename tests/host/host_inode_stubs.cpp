@@ -22,6 +22,7 @@
 #include "memory/AddresSpace.h"
 #include "ummu/ummu.h"
 #include "Scheduler/bq_system.h"
+#include "Scheduler/kthread_abi.h"
 
 #include <cerrno>
 
@@ -134,6 +135,10 @@ uint32_t g_host_bq_last_flushed = 0;
 void (*g_host_bq_pop_all_hook)(task_wait_queue* q,
                                blocked_tasks_clamps_t* batch) = nullptr;
 void (*g_host_fake_as_disable_hook)(uint64_t vpn, uint64_t npages) = nullptr;
+/* 0.2.3 阶段 4：ummu_chunk_release_wait 的 block_if_equal 宿主桩观测/钩子。 */
+uint64_t g_host_block_if_equal_calls = 0;
+void (*g_host_block_if_equal_hook)(task_wait_queue* q, uint64_t* checker,
+                                   uint64_t token) = nullptr;
 /* 0.2.2.5 S1：假 scan_clear_pte_dirty 的大页模拟点（命中即模拟返回
  * CANT_SPLIT；此前已清/已记录的 vpn 保留，测试 mark_dirty 的错误停止）。 */
 uint64_t g_host_fake_as_scan_huge_vpn = UINT64_MAX;
@@ -166,6 +171,8 @@ void host_fake_as_reset()
     g_host_bq_last_flushed = 0;
     g_host_bq_pop_all_hook = nullptr;
     g_host_fake_as_disable_hook = nullptr;
+    g_host_block_if_equal_calls = 0;
+    g_host_block_if_equal_hook = nullptr;
     g_host_fake_as_fail_vpn = UINT64_MAX;
     g_host_fake_as_scan_huge_vpn = UINT64_MAX;
 }
@@ -478,4 +485,20 @@ void bq_flush_pending(blocked_tasks_clamps_t* clamp)
 {
     ++g_host_bq_flush_pending_calls;
     g_host_bq_last_flushed = clamp != nullptr ? clamp->batch_count : 0;
+}
+
+/* 0.2.3 阶段 4：宿主侧 block_if_equal 桩（不睡眠）。
+ * 记录等待调用；测试可装 hook 在阻塞点清除 busy/latch，模拟完成方唤醒。
+ * 返回 1（“阻塞后被唤醒”）让 ummu_chunk_release_wait 重查谓词。 */
+extern "C" uint64_t block_if_equal(task_wait_queue* q, uint64_t* checker,
+                                   uint64_t block_token,
+                                   task::event_type_t wait_type)
+{
+    (void)checker;
+    (void)wait_type;
+    ++g_host_block_if_equal_calls;
+    if (g_host_block_if_equal_hook != nullptr) {
+        g_host_block_if_equal_hook(q, checker, block_token);
+    }
+    return 1;
 }

@@ -144,38 +144,18 @@ bool host_unref(content_host_t* h)
     return !underflow;
 }
 
-/* 回收一个已从页索引摘下的 chunk：可选释放 anon 物理页，然后 delete 记录。
- * 返回释放的物理页数（0 或 1），供 obs 账本累加。
- * H1.5-c2 起「chunk 记录回收」统一走本函数；H1.5-d 换 XArray 后再为树节点
- * 引入 retire_node。 */
-uint64_t retire_chunk(chunk* c, bool free_physical)
-{
-    if (c == nullptr) return 0;
-    uint64_t freed = 0;
-    /* BORROWED 不拥有物理帧：绝不把 real_address（源 chunk*）当 paddr free。
-     * 源借用引用（borrow_count--）由调用方/宿主回调按协议归还。 */
-    if (free_physical && c->state() == ummu::chunk_state::resident &&
-        c->real_address != 0) {
-        const uint64_t bytes = 4096ull << c->order();
-        (void)FreePagesAllocator::free(c->real_address, bytes, /*exact=*/true);
-        freed = 1ull << c->order();
-    }
-    delete c;
-    return freed;
-}
-
 /* ── pure_mem_t 的释放钩子（host.ops->release；调用前 refcount 必须已是 0）──
  *
- * 顺序（草案 §10 / uelf_three_host_lazy_load_draft §5.5）：逐 chunk 回收 →
- * 删 chunk 记录 → pages.clear() → 出注册表 → delete（归还 kemalloc）。
- * H-5 起 pure_mem_t 是纯匿名宿主：所有 resident chunk 都是自有的 FPA 帧。
+ * 顺序（草案 §10 / uelf_three_host_lazy_load_draft §5.5）：锁内摘 chunk →
+ * 锁外统一状态分派（ummu_chunk_release：RESIDENT 放帧 / SWAPPED 还槽 /
+ * BORROWED 不碰源帧）→ 删记录 → pages.clear → 出注册表 → delete。
+ * 锁内不做 FPA / storage lock / 睡眠；在途 kOnDma/FAULTING 在锁外经
+ * ummu_chunk_release_wait（线程态 IF=1，page_wait 序数法）等待后再重试。
+ * 若调用方处于 IF=0 且有在途 chunk，无法安全睡眠：保守返回保留宿主对象
+ * （宁可泄漏也不 UAF；正常 teardown 均为线程态 IF=1）。
  * rmap 必须已空（refcount==0 正常意味着没有 binding；这里仍显式复核，
  * 不静默吞掉悬空反查链）。
- * 页释放沿用既有 destroy 风格：在 proxy->host.lock 的 IF=0 临界区内做
- * （LockDiscipline §3.4.1 受控例外；FreePagesAllocator 不睡眠）。
- * 本回调由 ummu_host_put / ummu_unbind_node 在 host.lock 释放后、锁外调用，
- * 回调内部不得反向重入 host.lock（本函数只在自己的判定临界区取一次锁）。
- */
+ * 本回调由 ummu_host_put / ummu_unbind_node 在 host.lock 释放后、锁外调用。 */
 void pure_mem_release(content_host_t* h)
 {
     if (h == nullptr) return;
@@ -189,16 +169,84 @@ void pure_mem_release(content_host_t* h)
         /* 契约防御：归零后调用才允许释放；refcount/rmap 非空属调用方违约，
          * 不 delete 对象（与旧 impl 返回错误、保留现场的口径一致）。 */
         if (proxy->host.refcount != 0 || !proxy->host.rmap.empty()) return;
+    }
 
-        /* H1.5-c1：chunk 独立分配，page_index 只存 chunk*。
-         * H1.5-c2：release 统一走 retire_chunk（释放物理页 + delete）。
-         * H1.5-c3：xarray walk 推进 slot 下标，delete chunk 后不解引用旧指针。 */
-        tree.pages.for_each([&](uint64_t off, chunk& c) {
-            (void)off;
-            freed_pages += retire_chunk(&c, /*free_physical=*/true);
-            return true;
-        });
-        /* 页索引无析构：节点必须显式释放（IF=0 内 delete，受控例外）。 */
+    constexpr uint32_t kBatch = 32;
+    for (;;) {
+        chunk* detached[kBatch];
+        uint64_t keys[kBatch];
+        uint32_t n = 0;
+        bool saw_busy = false;
+
+        {
+            spinlock_interrupt_about_guard g(proxy->host.lock);
+            /* XArray for_each 期间禁止 erase：先按 key 收集，再逐条摘除。 */
+            tree.pages.for_each([&](uint64_t off, chunk& c) {
+                if (n >= kBatch) return false;
+                if (chunk_is_busy(c)) {
+                    saw_busy = true;
+                    return true;
+                }
+                keys[n] = off;
+                detached[n] = &c;
+                ++n;
+                return true;
+            });
+            for (uint32_t i = 0; i < n; ++i) {
+                chunk* old = tree.pages.erase(keys[i]);
+                detached[i] = old;
+            }
+        }
+
+        for (uint32_t i = 0; i < n; ++i) {
+            chunk* c = detached[i];
+            if (c == nullptr) continue;
+            ummu_chunk_release_info info{};
+            const int rc = ummu_chunk_release(&proxy->host, c, nullptr, &info);
+            if (rc != 0 || info.status == ummu_chunk_release_status::deferred_busy) {
+                /* 摘链后才发现 busy（并发注入的防御路径）：放回树里留待下一轮 */
+                spinlock_interrupt_about_guard g(proxy->host.lock);
+                (void)tree.pages.insert(keys[i], c);
+                saw_busy = true;
+                continue;
+            }
+            freed_pages += info.released_pages;
+        }
+
+        if (n != 0) continue;   /* 可能还有下一批 */
+
+        if (!saw_busy) {
+            /* 确认已无条目（正常收敛为空）。 */
+            bool empty = false;
+            {
+                spinlock_interrupt_about_guard g(proxy->host.lock);
+                empty = (tree.pages.nr_entries() == 0);
+            }
+            if (empty) break;
+            continue;
+        }
+
+        /* 只剩在途 chunk：找 offset 在锁外等待（线程态 IF=1）。 */
+        uint64_t busy_off = 0;
+        bool has_busy = false;
+        {
+            spinlock_interrupt_about_guard g(proxy->host.lock);
+            tree.pages.for_each([&](uint64_t off, chunk& c) {
+                if (chunk_is_busy(c)) {
+                    busy_off = off;
+                    has_busy = true;
+                    return false;
+                }
+                return true;
+            });
+        }
+        if (!has_busy) continue;
+        const int wr = ummu_chunk_release_wait(&proxy->host, busy_off);
+        if (wr < 0) return;   /* IF=0 不能睡：保留宿主，避免 UAF/删在途记录 */
+    }
+
+    {
+        spinlock_interrupt_about_guard g(proxy->host.lock);
         tree.pages.clear();
     }
 
@@ -476,7 +524,7 @@ int pure_mem_chunk_load_or_found(content_host_t* h, uint64_t off,
                     winner = c;
                 } else {
                     /* 竞争窗口里冒出相交邻块：记录删掉，物理页由下面还。 */
-                    (void)retire_chunk(c, /*free_physical=*/false);
+                    delete c;
                 }
             }
         }
@@ -2251,6 +2299,7 @@ void ummu_proxy_sweep_holes(content_host_t* host)
 
     for (;;) {
         chunk* retired[kBatch];
+        uint64_t retired_keys[kBatch];
         uint32_t n = 0;
         {
             /* 锁内只摘链：先收集孤儿指针，再按 key 擦除。
@@ -2269,6 +2318,8 @@ void ummu_proxy_sweep_holes(content_host_t* host)
                 if (c.map_count != 0) return true;
                 /* 被借用引用的源 chunk 不许回收（异常/并发保护）。 */
                 if (c.borrow_count != 0) return true;
+                /* 0.2.3 阶段 4：kOnDma / FAULTING 在途不摘，延迟到下次 sweep。 */
+                if (chunk_is_busy(c)) return true;
                 if (proxy_rmap_covers(host, off)) return true;
                 victim_keys[vn] = off;
                 victims[vn++] = &c;
@@ -2285,30 +2336,34 @@ void ummu_proxy_sweep_holes(content_host_t* host)
                     if (old->state() == ummu::chunk_state::borrowed) {
                         old->add_flag(ummu::chunk_flags::kDetached);
                     }
+                    retired_keys[n] = victim_keys[i];
                     retired[n++] = old;
                 }
             }
         }
 
-        /* 锁外做重活：物理页 free + delete 记录，与「锁内只摘链、锁外重活」
-         * 的既有模式一致（FreePagesAllocator 不睡眠，但这里避免长临界区）。
-         * BORROWED 绝不 free 源帧：经宿主可选回调归还源 borrow_count 后
-         * delete 记录（旧 host 无回调时仅 delete，同样不 free）。 */
+        /* 锁外做统一状态分派：RESIDENT 放帧、SWAPPED 还槽（绝不当 paddr）、
+         * BORROWED 经宿主 retire_borrowed 归还借用（缺省仅 delete），在途 busy
+         * 不删并延迟（若摘链后才发现 busy 则放回树）。 */
         uint64_t freed = 0;
+        bool deferred = false;
         for (uint32_t i = 0; i < n; ++i) {
             chunk* c = retired[i];
             if (c == nullptr) continue;
-            if (c->state() == ummu::chunk_state::borrowed) {
-                if (host->ops != nullptr &&
-                    host->ops->retire_borrowed != nullptr) {
-                    host->ops->retire_borrowed(host, c);
-                } else {
-                    delete c;
+            ummu_chunk_release_info info{};
+            const int rc = ummu_chunk_release(host, c, nullptr, &info);
+            if (rc != 0 || info.status == ummu_chunk_release_status::deferred_busy) {
+                spinlock_interrupt_about_guard g(host->lock);
+                if (c->state() == ummu::chunk_state::borrowed) {
+                    c->clear_flag(ummu::chunk_flags::kDetached);
                 }
+                (void)tree->pages.insert(retired_keys[i], c);
+                deferred = true;
                 continue;
             }
-            freed += retire_chunk(c, /*free_physical=*/true);
+            freed += info.released_pages;
         }
         if (is_anon) obs_anon_free(obs_current_process(), freed);
+        if (deferred && n == 0) break;
     }
 }

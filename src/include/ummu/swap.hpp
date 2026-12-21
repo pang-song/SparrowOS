@@ -324,6 +324,12 @@ public:
     uint64_t swap_in_pages() const { return swap_in_pages_; }
     uint64_t swap_out_pages() const { return swap_out_pages_; }
 
+    /* 0.2.3 阶段 4：归还一个 SWAPPED chunk 的槽（统一释放分派专用）。
+     * 本方法自行取 storage.lock；复核 free_slot 四道护栏后归还 2^order 槽、
+     * free_slots_ += 2^order、in_storage_chunks_--（下溢防御夹 0 并返回 -EIO）。
+     * 调用方不得持 storage.lock/host.lock；未 active 返回 -EINVAL。 */
+    int release_swapped_slot(uint8_t order, uint64_t base_slot);
+
 private:
     /*
      * 槽域分配引擎：BCB_fnd_V5 外层包装（不直接暴露给调用方）。

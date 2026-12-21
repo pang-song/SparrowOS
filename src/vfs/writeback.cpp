@@ -115,15 +115,11 @@ void wb_finish_one(content_host_t* host, chunk* c, bool ok, uint32_t gen)
     (void)chunk_dma_end(c, gen);
 }
 
-void wb_free_chunk_frame_and_record(chunk* c)
+void wb_free_chunk_frame_and_record(content_host_t* host, chunk* c)
 {
     if (c == nullptr) return;
-    const uint64_t bytes = kPageSize << (c->order() > 18 ? 0 : c->order());
-    const phyaddr_t pa = static_cast<phyaddr_t>(c->real_address);
-    if (pa != 0) {
-        (void)FreePagesAllocator::free(pa, bytes, /*exact=*/true);
-    }
-    delete c;
+    ummu_chunk_release_info info{};
+    (void)ummu_chunk_release(host, c, nullptr, &info);
 }
 
 } // namespace
@@ -287,7 +283,7 @@ int vfs_host_evict_chunk(content_host_t* host, uint64_t off)
             }
             removed = content_host_tree(host)->pages.erase(off);
         }
-        wb_free_chunk_frame_and_record(removed);
+        wb_free_chunk_frame_and_record(host, removed);
         return 0;
     }
 }

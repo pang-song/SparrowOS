@@ -267,7 +267,10 @@ int bdev_readpage_paddr(inode_t* ino, uint64_t page_off, phyaddr_t pa)
 
 } // namespace
 
-/* ── bdev inode 销毁时释放页缓存全部 chunk（锁内摘树、锁外 FPA/delete）── */
+/* ── bdev inode 销毁时释放页缓存全部 chunk（锁内摘树、锁外统一状态分派）──
+ * 0.2.3 阶段 4：RESIDENT 放帧、SWAPPED 还槽（统一 helper，绝不当 paddr），
+ * kOnDma/FAULTING 不摘除，线程态 IF=1 等 page_wait 后再重试（IF=0 保守
+ * 返回保留在途项，避免 UAF）。 */
 void bdev_inode_free_pages(inode_t* ino)
 {
     if (ino == nullptr) return;
@@ -276,16 +279,20 @@ void bdev_inode_free_pages(inode_t* ino)
         uint64_t offs[kBatch];
         chunk* victims[kBatch];
         uint32_t n = 0;
+        bool saw_busy = false;
         {
             spinlock_interrupt_about_guard g(ino->host.lock);
             content_tree* tree = content_host_tree(&ino->host);
             tree->pages.for_each([&](uint64_t off, chunk& c) {
-                (void)c;
                 if (n >= kBatch) return false;
-                offs[n++] = off;
+                if (chunk_is_busy(c)) {
+                    saw_busy = true;
+                    return true;
+                }
+                offs[n] = off;
+                victims[n++] = &c;
                 return true;
             });
-            if (n == 0) break;
             for (uint32_t i = 0; i < n; ++i) {
                 victims[i] = tree->pages.erase(offs[i]);
             }
@@ -293,16 +300,33 @@ void bdev_inode_free_pages(inode_t* ino)
         for (uint32_t i = 0; i < n; ++i) {
             chunk* c = victims[i];
             if (c == nullptr) continue;
-            if (c->state() == ummu::chunk_state::resident &&
-                c->real_address != 0) {
-                const uint64_t bytes =
-                    kPageSize << (c->order() > 18 ? 0 : c->order());
-                (void)FreePagesAllocator::free(
-                    static_cast<phyaddr_t>(c->real_address), bytes,
-                    /*exact=*/true);
-            }
-            delete c;
+            ummu_chunk_release_info info{};
+            (void)ummu_chunk_release(&ino->host, c, nullptr, &info);
         }
+        if (n != 0) continue;
+        if (!saw_busy) {
+            bool empty = false;
+            {
+                spinlock_interrupt_about_guard g(ino->host.lock);
+                empty = (content_host_tree(&ino->host)->pages.nr_entries() == 0);
+            }
+            if (empty) return;
+            continue;
+        }
+        uint64_t busy_off = 0;
+        bool has_busy = false;
+        {
+            spinlock_interrupt_about_guard g(ino->host.lock);
+            content_host_tree(&ino->host)->pages.for_each(
+                [&](uint64_t off, chunk& c) {
+                    if (!chunk_is_busy(c)) return true;
+                    busy_off = off;
+                    has_busy = true;
+                    return false;
+                });
+        }
+        if (!has_busy) continue;
+        if (ummu_chunk_release_wait(&ino->host, busy_off) < 0) return;
     }
 }
 

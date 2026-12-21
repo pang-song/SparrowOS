@@ -725,6 +725,14 @@ pages.find(off):
 `free_slots_ += 1<<order`（统计口径与 swapin 完成归还一致）。不得在持全局锁/`host.lock` 时
 做上述释放或 FPA 操作。
 
+> 阶段 4 落地：统一入口为 `ummu_chunk_release` / `ummu_chunk_release_wait`
+> （`src/ummu/chunk_release.cpp`，契约见 `ummu/ummu.h`）：RESIDENT 放帧（可选宿主
+> 回调，如 tmpfs）、SWAPPED 经 `swap_storage_t::release_swapped_slot` 还槽、BORROWED
+> 只经 `retire_borrowed` 归还借用、`kOnDma`/`FAULTING` 返回 `deferred_busy`（线程态
+> IF=1 可先等 `page_wait`；IF=0 不解锁睡眠）。各 teardown 路径先短持 `host.lock`
+> 摘链，再锁外分派；tmpfs/pure/sweep 对在途项 defer，host 销毁路径（pure/private/
+> bdev）在线程态 IF=1 等 `page_wait` 收敛。`ummu.cpp` 旧 `retire_chunk` 已删除。
+
 ### 10.2 `swapoff`（对象侧释放原则；引擎流程见 `swap_engine.md` §6）
 
 > 2026-12-21 设计方定：`swapoff` **本阶段先不支持**，等 `swapon` + 换出/换入工作路径在

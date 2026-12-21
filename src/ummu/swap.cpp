@@ -227,6 +227,33 @@ int swap_storage_t::free_slot(uint8_t order, uint64_t base_slot)
     return 0;
 }
 
+/* 0.2.3 阶段 4：统一释放分派（SWAPPED 记录）归还槽。调用方不得持本锁。 */
+int swap_storage_t::release_swapped_slot(uint8_t order, uint64_t base_slot)
+{
+    spinlock_interrupt_about_guard g(lock);
+    if (!active_) return -EINVAL;
+    const int rc = free_slot(order, base_slot);
+    if (rc != 0) return rc;
+    if (in_storage_chunks_ == 0) return -EIO; /* 记账违约防御：槽已还，计数不掩盖 */
+    --in_storage_chunks_;
+    return 0;
+}
+
+/* chunk_release.cpp 的弱桥接目标：先 global 查表（叶锁）→ 放锁 → storage
+ * lock 归还；两把叶锁不嵌套，也不与 host.lock 嵌套。 */
+extern "C" int swap_engine_release_slot_for_area(uint8_t area_id, uint8_t order,
+                                                 uint64_t base_slot)
+{
+    if (area_id >= SWAP_MAX_STORAGES) return -EINVAL;
+    swap_storage_t* st = nullptr;
+    {
+        spinlock_interrupt_about_guard g(global_swap_storages_lock);
+        st = global_swap_storages[area_id];
+    }
+    if (st == nullptr) return -ENODEV;
+    return st->release_swapped_slot(order, base_slot);
+}
+
 int swap_storage_t::resolve_interval(uint64_t slot,
                                      kblk::block_device** out_blk,
                                      uint64_t* out_lba,

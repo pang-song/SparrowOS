@@ -139,12 +139,13 @@ clean:
 	rm -f cpu_mask_util_test cpu_mask_util_test.o
 	rm -f vfs_host_test vfs_host_test.o host_inode_stubs.o ../../src/vfs/object.o ../../src/vfs/inode_hash.o
 	rm -f ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o $(VFS_PRIV_OBJS) ../../src/vfs/dcache.o
-	rm -f ../../src/vfs/view.o ../../src/vfs/mount.o ../../src/vfs/fd_table.o ../../src/ummu/ummu.o
+	rm -f ../../src/vfs/view.o ../../src/vfs/mount.o ../../src/vfs/fd_table.o ../../src/ummu/ummu.o ../../src/ummu/chunk_release.o
 	rm -f premap_resident_host_test premap_resident_host_test.o
 	rm -f swap_meta_host_test swap_meta_host_test.o
 	rm -f swap_core_host_test swap_core_host_test.o
-	rm -f swap_engine_host_test swap_engine_host_test.o ../../src/ummu/swap.o \
+	rm -f swap_engine_host_test swap_engine_host_test.o ../../src/ummu/swap.o ../../src/ummu/chunk_release.o \
 	      ../../src/block/kblk_gendisk_windows.o
+	rm -f phase4_release_host_test phase4_release_host_test.o
 	rm -f s1_host_state_test s1_host_state_test.o ../../src/vfs/writeback.o
 	rm -f bdev_host_test bdev_host_test.o ../../src/fs/bdev/bdev_registry.o ../../src/fs/bdev/bdev_host.o ../../src/fs/bdev/bdev_ops.o
 	rm -f bdev_vfs_host_test bdev_vfs_host_test.o
@@ -325,7 +326,7 @@ VFS_OBJS = vfs_host_test.o host_inode_stubs.o \
            $(VFS_PRIV_OBJS) \
            ../../src/vfs/dcache.o ../../src/vfs/inode_hash.o \
            ../../src/vfs/view.o ../../src/vfs/mount.o ../../src/vfs/namei.o ../../src/vfs/fd_table.o \
-           ../../src/vfs/namespace.o ../../src/vfs/readdir.o ../../src/ummu/ummu.o ../../src/utils/lock.o
+           ../../src/vfs/namespace.o ../../src/vfs/readdir.o ../../src/ummu/ummu.o ../../src/ummu/chunk_release.o ../../src/utils/lock.o
 
 # 头文件依赖用 wildcard：改 super_ops 之类的结构宽度时，旧 .o 必须重编
 # （2026-12-13 踩过：只依赖 vfs.h 时 object.o 变宽而 vfs_host_test.o 不重编，
@@ -367,7 +368,7 @@ TMPFS_OBJS = tmpfs_host_test.o host_inode_stubs.o ../../src/fs/tmpfs/super.o ../
              $(VFS_PRIV_OBJS) \
              ../../src/vfs/dcache.o ../../src/vfs/namei.o ../../src/vfs/open.o \
              ../../src/vfs/namespace.o ../../src/vfs/inode_hash.o ../../src/vfs/view.o ../../src/vfs/mount.o \
-             ../../src/vfs/readdir.o ../../src/vfs/cwd.o ../../src/ummu/ummu.o ../../src/utils/lock.o
+             ../../src/vfs/readdir.o ../../src/vfs/cwd.o ../../src/ummu/ummu.o ../../src/ummu/chunk_release.o ../../src/utils/lock.o
 
 # 宿主共用桩依赖（H-2 inode host 接线 + 0.2.2 假 AddressSpace）
 host_inode_stubs.o: host_inode_stubs.cpp $(VFS_HDRS) $(UMMU_HDRS)
@@ -397,7 +398,7 @@ run_tmpfs_host: tmpfs_host_test
 PREMARK_OBJS = premap_resident_host_test.o host_inode_stubs.o \
                ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
                $(VFS_PRIV_OBJS) ../../src/vfs/dcache.o ../../src/vfs/inode_hash.o \
-               ../../src/ummu/ummu.o ../../src/utils/lock.o
+               ../../src/ummu/ummu.o ../../src/ummu/chunk_release.o ../../src/utils/lock.o
 
 premap_resident_host_test.o: premap_resident_host_test.cpp $(VFS_HDRS) $(UMMU_HDRS)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
@@ -416,7 +417,7 @@ run_premap_resident_host: premap_resident_host_test
 #   旧 ops 无回调零行为变化；scan_clear_pte_dirty 由 kernel.elf 编译覆盖。
 # ────────────────────────────────────────────────────────────────
 WMH_OBJS = writable_map_hook_host_test.o host_inode_stubs.o \
-           ../../src/ummu/ummu.o ../../src/utils/lock.o
+           ../../src/ummu/ummu.o ../../src/ummu/chunk_release.o ../../src/utils/lock.o
 
 writable_map_hook_host_test.o: writable_map_hook_host_test.cpp $(UMMU_HDRS)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
@@ -438,7 +439,7 @@ run_writable_map_hook_host: writable_map_hook_host_test
 #   （offset 换算/cursor 批次/大页错误归并/零堆分配）。
 # ────────────────────────────────────────────────────────────────
 SWAP_META_OBJS = swap_meta_host_test.o host_inode_stubs.o \
-                 ../../src/ummu/ummu.o ../../src/utils/lock.o
+                 ../../src/ummu/ummu.o ../../src/ummu/chunk_release.o ../../src/utils/lock.o
 
 swap_meta_host_test.o: swap_meta_host_test.cpp $(VFS_HDRS) $(UMMU_HDRS)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
@@ -485,7 +486,7 @@ run_swap_core_host: swap_core_host_test
 #   （可控 FPA 失败注入/计数/假 AS/等待队列探针）+ 全局 operator new 计数。
 # ────────────────────────────────────────────────────────────────
 SWAP_ENGINE_OBJS = swap_engine_host_test.o host_inode_stubs.o \
-                   ../../src/ummu/swap.o ../../src/ummu/ummu.o \
+                   ../../src/ummu/swap.o ../../src/ummu/ummu.o ../../src/ummu/chunk_release.o \
                    ../../src/memory/BCB_fnd_V5.o $(SWAP_KBLK_OBJS) \
                    ../../src/utils/lock.o ../../src/utils/os_utils_portable_min.o
 
@@ -506,6 +507,31 @@ run_swap_engine_host: swap_engine_host_test
 .PHONY: run_swap_engine_host
 
 # ────────────────────────────────────────────────────────────────
+# phase4_release_host_test — 0.2.3 阶段 4 统一释放分派宿主验收
+#   覆盖：SWAPPED 解码还槽（不把槽编码当 paddr）、in-flight kOnDma/FAULTING
+#   defer 与 page_wait 等待、BORROWED 只归还 borrow 不碰源帧/槽、纯匿名
+#   host release/空洞 sweep 通路。
+# ────────────────────────────────────────────────────────────────
+P4_RELEASE_OBJS = phase4_release_host_test.o host_inode_stubs.o \
+                  ../../src/ummu/chunk_release.o ../../src/ummu/swap.o \
+                  ../../src/ummu/ummu.o ../../src/memory/BCB_fnd_V5.o \
+                  $(SWAP_KBLK_OBJS) ../../src/utils/lock.o \
+                  ../../src/utils/os_utils_portable_min.o
+
+phase4_release_host_test.o: phase4_release_host_test.cpp $(VFS_HDRS) $(UMMU_HDRS) \
+                            swap_fake_disk.h
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+phase4_release_host_test: $(P4_RELEASE_OBJS)
+	$(CXX) -o $@ $(P4_RELEASE_OBJS) $(LDFLAGS)
+
+phase4_release_host_test: CXXFLAGS += -std=c++23
+run_phase4_release_host: phase4_release_host_test
+	./phase4_release_host_test
+
+.PHONY: run_phase4_release_host
+
+# ────────────────────────────────────────────────────────────────
 # s1_host_state_test — 0.2.2.5 S1 状态位 / PTE D 扫描 / 回写驱动验收
 #   覆盖 B-H04（writable map 接口层标脏）、B-H05（fake AS scan_clear_pte_dirty
 #   编排：换算/dirty/清 D/TLB/批量 cursor/大页错误）、B-H06（回写状态机）、
@@ -515,7 +541,7 @@ run_swap_engine_host: swap_engine_host_test
 S1HS_OBJS = s1_host_state_test.o host_inode_stubs.o \
             ../../src/vfs/writeback.o ../../src/vfs/object.o ../../src/vfs/inode_host.o \
             ../../src/vfs/inode_read.o $(VFS_PRIV_OBJS) ../../src/vfs/dcache.o \
-            ../../src/vfs/inode_hash.o ../../src/ummu/ummu.o ../../src/utils/lock.o
+            ../../src/vfs/inode_hash.o ../../src/ummu/ummu.o ../../src/ummu/chunk_release.o ../../src/utils/lock.o
 
 s1_host_state_test.o: s1_host_state_test.cpp $(VFS_HDRS) $(UMMU_HDRS)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
@@ -555,7 +581,7 @@ BDEV_TEST_OBJS = bdev_host_test.o host_inode_stubs.o \
                  $(VFS_PRIV_OBJS) ../../src/vfs/writeback.o ../../src/vfs/dcache.o \
                  ../../src/vfs/namei.o ../../src/vfs/open.o ../../src/vfs/namespace.o \
                  ../../src/vfs/inode_hash.o ../../src/vfs/view.o ../../src/vfs/mount.o \
-                 ../../src/vfs/readdir.o ../../src/vfs/cwd.o ../../src/ummu/ummu.o ../../src/utils/lock.o
+                 ../../src/vfs/readdir.o ../../src/vfs/cwd.o ../../src/ummu/ummu.o ../../src/ummu/chunk_release.o ../../src/utils/lock.o
 
 bdev_host_test: $(BDEV_TEST_OBJS) $(BDEV_HDRS) kblk_fake_disk.h
 	$(CXX) -o $@ $(BDEV_TEST_OBJS) $(LDFLAGS)
@@ -584,7 +610,7 @@ BDEV_VFS_TEST_OBJS = bdev_vfs_host_test.o host_inode_stubs.o \
                  ../../src/vfs/namei.o ../../src/vfs/open.o ../../src/vfs/namespace.o \
                  ../../src/vfs/inode_hash.o ../../src/vfs/view.o ../../src/vfs/mount.o \
                  ../../src/vfs/readdir.o ../../src/vfs/cwd.o ../../src/vfs/fd_table.o \
-                 ../../src/ummu/ummu.o ../../src/utils/lock.o
+                 ../../src/ummu/ummu.o ../../src/ummu/chunk_release.o ../../src/utils/lock.o
 
 bdev_vfs_host_test: $(BDEV_VFS_TEST_OBJS) $(BDEV_HDRS) kblk_fake_disk.h
 	$(CXX) -o $@ $(BDEV_VFS_TEST_OBJS) $(LDFLAGS)
@@ -609,7 +635,7 @@ BDEV_FIX_TEST_OBJS = bdev_nvme_fixture_host_test.o host_inode_stubs.o \
                  $(VFS_PRIV_OBJS) ../../src/vfs/writeback.o ../../src/vfs/dcache.o \
                  ../../src/vfs/namei.o ../../src/vfs/open.o ../../src/vfs/namespace.o \
                  ../../src/vfs/inode_hash.o ../../src/vfs/view.o ../../src/vfs/mount.o \
-                 ../../src/vfs/readdir.o ../../src/vfs/cwd.o ../../src/ummu/ummu.o ../../src/utils/lock.o
+                 ../../src/vfs/readdir.o ../../src/vfs/cwd.o ../../src/ummu/ummu.o ../../src/ummu/chunk_release.o ../../src/utils/lock.o
 
 bdev_nvme_fixture_host_test: $(BDEV_FIX_TEST_OBJS) $(BDEV_HDRS) kblk_fake_disk.h
 	$(CXX) -o $@ $(BDEV_FIX_TEST_OBJS) $(LDFLAGS)
@@ -631,7 +657,7 @@ INODE_PRIV_OBJS = inode_private_link_host_test.o host_inode_stubs.o \
                   ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
                   $(VFS_PRIV_OBJS) ../../src/vfs/dcache.o ../../src/vfs/namei.o ../../src/vfs/open.o \
                   ../../src/vfs/namespace.o ../../src/vfs/inode_hash.o ../../src/vfs/view.o ../../src/vfs/mount.o \
-                  ../../src/vfs/readdir.o ../../src/vfs/cwd.o ../../src/ummu/ummu.o ../../src/utils/lock.o
+                  ../../src/vfs/readdir.o ../../src/vfs/cwd.o ../../src/ummu/ummu.o ../../src/ummu/chunk_release.o ../../src/utils/lock.o
 
 inode_private_link_host_test.o: inode_private_link_host_test.cpp $(TMPFS_HDRS) $(VFS_HDRS) $(UMMU_HDRS)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
@@ -656,7 +682,7 @@ S3A_BORROW_OBJS = s3a_borrow_host_test.o host_inode_stubs.o \
                   ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
                   $(VFS_PRIV_OBJS) ../../src/vfs/dcache.o ../../src/vfs/namei.o ../../src/vfs/open.o \
                   ../../src/vfs/namespace.o ../../src/vfs/inode_hash.o ../../src/vfs/view.o ../../src/vfs/mount.o \
-                  ../../src/vfs/readdir.o ../../src/vfs/cwd.o ../../src/ummu/ummu.o ../../src/utils/lock.o
+                  ../../src/vfs/readdir.o ../../src/vfs/cwd.o ../../src/ummu/ummu.o ../../src/ummu/chunk_release.o ../../src/utils/lock.o
 
 s3a_borrow_host_test.o: s3a_borrow_host_test.cpp $(TMPFS_HDRS) $(VFS_HDRS) $(UMMU_HDRS)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
@@ -682,7 +708,7 @@ S3B_COW_OBJS = s3b_cow_host_test.o host_inode_stubs.o \
                ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
                $(VFS_PRIV_OBJS) ../../src/vfs/dcache.o ../../src/vfs/namei.o ../../src/vfs/open.o \
                ../../src/vfs/namespace.o ../../src/vfs/inode_hash.o ../../src/vfs/view.o ../../src/vfs/mount.o \
-               ../../src/vfs/readdir.o ../../src/vfs/cwd.o ../../src/ummu/ummu.o ../../src/utils/lock.o
+               ../../src/vfs/readdir.o ../../src/vfs/cwd.o ../../src/ummu/ummu.o ../../src/ummu/chunk_release.o ../../src/utils/lock.o
 
 s3b_cow_host_test.o: s3b_cow_host_test.cpp $(TMPFS_HDRS) $(VFS_HDRS) $(UMMU_HDRS)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
@@ -708,7 +734,7 @@ S4_CLOSEOUT_OBJS = s4_closeout_host_test.o host_inode_stubs.o \
                    ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
                    $(VFS_PRIV_OBJS) ../../src/vfs/dcache.o ../../src/vfs/namei.o ../../src/vfs/open.o \
                    ../../src/vfs/namespace.o ../../src/vfs/inode_hash.o ../../src/vfs/view.o ../../src/vfs/mount.o \
-                   ../../src/vfs/readdir.o ../../src/vfs/cwd.o ../../src/ummu/ummu.o ../../src/utils/lock.o
+                   ../../src/vfs/readdir.o ../../src/vfs/cwd.o ../../src/ummu/ummu.o ../../src/ummu/chunk_release.o ../../src/utils/lock.o
 
 s4_closeout_host_test.o: s4_closeout_host_test.cpp $(TMPFS_HDRS) $(VFS_HDRS) $(UMMU_HDRS)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<

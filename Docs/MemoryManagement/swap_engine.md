@@ -16,6 +16,18 @@
 > L0/L1 宿主测试见 `tests/host/swap_core_host_test.cpp` / `swap_engine_host_test.cpp`，
 > TCG 冒烟 `BOOT_OK`。`swapoff` 目前仅空 storage 注销路径（有 SWAPPED chunk/in-flight
 > 返回 `-EBUSY`，全量换入扫描/延迟提交按执行计划延后）。
+>
+> 状态更新（0.2.3 阶段 4）：已落统一 state 释放分派 `ummu_chunk_release` /
+> `ummu_chunk_release_wait`（`src/ummu/chunk_release.cpp`，头文件契约在 `ummu/ummu.h`）；
+> SWAPPED 释放经 `swap_engine_release_slot_for_area` → `swap_storage_t::release_swapped_slot`
+> 归还槽并更新 `free_slots_`/`in_storage_chunks_`（绝不把槽编码交给 FPA）；在途
+> `kOnDma`/`FAULTING` 在锁外 wait/defer（线程态 IF=1 走 `page_wait` 序数法，IF=0 返回
+> deferred/-EAGAIN）；BORROWED 仅经 `retire_borrowed` 归还源 borrow_count 后删除 alias。
+> 已覆盖 `pure_mem_release`（改为锁外分派、锁内只摘链）、`ummu_proxy_sweep_holes`（busy
+> 跳过延迟）、tmpfs release/truncate/punch、private_file release、bdev free、writeback evict。
+> 宿主测试见 `tests/host/phase4_release_host_test.cpp` 与 `tmpfs_host_test.cpp` h3F/h3G；
+> `swapon` 入口与 kshell 命令见阶段 4 后续 commit 的记录。不自动回收（阶段 5/7 才接
+> `mem_wiring`/kswapd）。
 
 ---
 

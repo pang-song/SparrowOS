@@ -40,7 +40,7 @@
 #include "fs/tmpfs/tmpfs_inode.h"    /* tmpfs_sb_info_t（nr_pages / max_pages） */
 #include "vfs/vfs.h"                 /* inode_t（tree.pages / i_size / i_sb） */
 #include "ummu/chunk.h"              /* chunk / ummu::chunk_state */
-#include "ummu/ummu.h"               /* ummu_host_unmap_range（D2/R-06） */
+#include "ummu/ummu.h"               /* ummu_host_unmap_range / ummu_chunk_release（D2/R-06） */
 #include "abi/usercall_abi.h"        /* EINVAL / EISDIR / ENOSPC / ENOMEM / EFBIG */
 #include "util/lock.h"               /* spinlock_interrupt_about_guard */
 
@@ -276,7 +276,11 @@ int tmpfs_chunk_get(inode_t* ino, uint64_t page_off, bool create,
  * 失效/回收操作重试（禁止先 free 后报错/UAF）。 */
 bool chunk_releasable(const chunk& c)
 {
-    return c.borrow_count == 0 && c.pin_count == 0;
+    if (c.borrow_count != 0 || c.pin_count != 0) return false;
+    /* 0.2.3 阶段 4：在途 kOnDma / FAULTING 不摘除；本轮延迟（线程态可等
+     * page_wait 后再重试，truncate/punch 按 defer 语义保留）。 */
+    if (chunk_is_busy(c)) return false;
+    return true;
 }
 
 /* S4：源 inode 失效/回收期间的借闸（i_lock 保护，锁序不变）。
@@ -334,28 +338,41 @@ unsigned erase_chunks_ge(inode_t* ino, uint64_t start_off,
     return n;
 }
 
-/* 公共回收：按 chunk.state 分支（TODO H-6 补 swap 槽归还），并递减逻辑容量。
- * 当前无 swap 状态机，非驻留 chunk 不得把 real_address 当物理帧 free。
- * 调用方**不得**持 host.lock（free 走 FPA 锁，计费走 sb->s_lock）。 */
+/* 0.2.3 阶段 4 释放回调：RESIDENT 帧仍走 tmpfs 的 OS 钩子（宿主单测计数）。 */
+void tmpfs_release_resident_frame(void* ctx, chunk* c)
+{
+    (void)ctx;
+    if (c == nullptr) return;
+    if (c->state() == ummu::chunk_state::resident && c->real_address != 0) {
+        tmpfs_frame_free(c->real_address);
+    }
+}
+
+/* 公共回收：统一按 chunk.state 分派（RESIDENT 走 tmpfs_frame_free；SWAPPED
+ * 解码还槽，绝不把槽编码当物理帧 free；BORROWED 不碰源帧/槽；在途
+ * kOnDma/FAULTING 已由 chunk_releasable 守卫延迟）。随后递减逻辑容量。
+ * 调用方**不得**持 host.lock（release helper 可能取 storage.lock/FPA）。 */
 void release_chunk(inode_t* ino, chunk* c)
 {
     if (!c) return;
-    switch (c->state()) {
-    case ummu::chunk_state::resident:
-        tmpfs_frame_free(c->real_address);
-        break;
-    default:
-        /* TODO(H-6: swap-release): SWAPPED/SWAP_IN → 还 swap 槽（SWAP_IN 先等
-         * 落地）；FAULTING/SWAPOUT → 等在途操作后再回收。绝不能把槽编码当帧 free。 */
-        break;
+    ummu_chunk_release_ops ops{};
+    ops.free_resident_frame = tmpfs_release_resident_frame;
+    ummu_chunk_release_info info{};
+    const int rc = ummu_chunk_release(&ino->host, c, &ops, &info);
+    if (rc != 0 || info.status == ummu_chunk_release_status::deferred_busy) {
+        /* 摘链前已过 chunk_releasable 守卫；并发/异常路径返回 deferred 时
+         * 记录仍被 helper 保留，容量与对象都不动（由调用方/后续 sweep 处理）。 */
+        return;
     }
-    delete c;
     /* D11：逻辑页从有到无（含已换出页）→ 容量 -1。 */
     pages_release_one(ino);
 }
 
-/* 摘 + 释放一批（先把树锁住摘完，再锁外回收，避免 host.lock → FPA/s_lock 嵌套）。 */
-void release_all_ge(inode_t* ino, uint64_t start_off)
+/* 摘 + 释放一批（先把树锁住摘完，再锁外回收，避免 host.lock → FPA/s_lock 嵌套）。
+ * wait_busy=true 用于 inode 销毁收尾：线程态 IF=1 时等待 kOnDma/FAULTING
+ * 落地（page_wait），IF=0 无法睡眠时返回保留在途项（安全 defer）；
+ * truncate/punch 传 false，在途项本轮跳过。 */
+void release_all_ge(inode_t* ino, uint64_t start_off, bool wait_busy = false)
 {
     for (;;) {
         chunk* batch[kEraseBatch];
@@ -364,7 +381,24 @@ void release_all_ge(inode_t* ino, uint64_t start_off)
             spinlock_interrupt_about_guard g(ino->host.lock);
             n = erase_chunks_ge(ino, start_off, batch, kEraseBatch);
         }
-        if (n == 0) return;
+        if (n == 0) {
+            if (!wait_busy) return;
+            uint64_t busy_off = 0;
+            bool has_busy = false;
+            {
+                spinlock_interrupt_about_guard g(ino->host.lock);
+                ino->tree.pages.for_each([&](uint64_t off, chunk& c) {
+                    if (off < start_off) return true;
+                    if (!chunk_is_busy(c)) return true;
+                    busy_off = off;
+                    has_busy = true;
+                    return false;
+                });
+            }
+            if (!has_busy) return;
+            if (ummu_chunk_release_wait(&ino->host, busy_off) < 0) return;
+            continue;
+        }
         for (unsigned i = 0; i < n; ++i) release_chunk(ino, batch[i]);
     }
 }
@@ -900,9 +934,9 @@ void tmpfs_pages_release_all(inode_t* ino)
 {
     if (!ino) return;
     /* S4 reclaim 收口：先关借闸并撤全范围 BORROWED 借用（D4 只撤借用页），
-     * 再释放源帧；invalidate 失败时 release_all_ge 仍按 borrow/pin 守卫
-     * 跳过不可释放 chunk（绝不先 free）。 */
+     * 再释放源帧；在途 kOnDma/FAULTING 由 release_all_ge(wait_busy=true)
+     * 在线程态 IF=1 等 page_wait 落地后再回收。 */
     inode_borrow_gate gate(ino);
     (void)vfs_private_invalidate_borrowed_range(ino, 0, UINT64_MAX);
-    release_all_ge(ino, 0);
+    release_all_ge(ino, 0, /*wait_busy=*/true);
 }

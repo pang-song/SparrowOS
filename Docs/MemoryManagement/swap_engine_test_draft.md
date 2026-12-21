@@ -6,11 +6,14 @@
 > 测试分层、宿主夹具、用例矩阵与并发测试方法。本文只谈“怎么证明它对”，不重新定义 swap
 > 状态机/槽编码/`swapoff` 流程。
 >
-> 现状前提（0.2.3 阶段 3 更新）：`swap.cpp`、`swap_internal.h` 与 gendisk 区间登记树
+> 现状前提（0.2.3 阶段 3/4 更新）：`swap.cpp`、`swap_internal.h` 与 gendisk 区间登记树
 > 已落地并通过 L0/L1 宿主测试（`swap_core_host_test` / `swap_engine_host_test`）；
-> `content_tree.page_wait`/`reclaim_policy`/`mem_wiring`、PTE A/D 收割 helper、
-> `inode_ops` 的 swapon/swapoff 回调、树注册表遍历 API 仍是待实现项；`swapoff` 目前只
-> 落空 storage 注销路径（非空/in-flight 返回 `-EBUSY`），对应 OFF 全量换入用例延后。
+> 阶段 4 落地统一状态释放分派（`chunk_release.cpp`）与对应宿主测试
+> `phase4_release_host_test`（SWAPPED 还槽、in-flight defer/wait、BORROWED 归还、sweep）；
+> tmpfs `h3F/h3G` 补 SWAPPED 有效槽编码与忙页延迟断言。`content_tree.page_wait`/
+> `reclaim_policy`/`mem_wiring`、PTE A/D 收割 helper 已落骨架（阶段 2/5 续）；
+> `swapoff` 目前只落空 storage 注销路径（非空/in-flight 返回 `-EBUSY`），对应 OFF
+> 全量换入用例延后。
 
 ---
 

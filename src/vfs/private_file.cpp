@@ -79,24 +79,37 @@ struct pf_release_batch {
     chunk* chunks[kReleaseBatch];
     uint64_t keys[kReleaseBatch];
     chunk* borrow_now[kReleaseBatch];
-    chunk* free_now[kReleaseBatch];
-    chunk* plain_now[kReleaseBatch];
-    unsigned n = 0, bn = 0, fn = 0, pn = 0;
+    chunk* release_now[kReleaseBatch];
+    unsigned n = 0, bn = 0, rn = 0;
+    bool saw_busy = false;
 };
 
-/* 锁内收集 + erase（for_each 期间禁止 erase）并按 state 分类到本批。 */
+/* 锁内收集 + erase（for_each 期间禁止 erase）并按 state 分类到本批：
+ *   · BORROWED：摘除并按既有 S4 延迟退休协议分类（pin/map=0 → borrow_now；
+ *     否则 orphan_borrowed++，保留源 borrow_count 等归零回调）；
+ *   · kOnDma / FAULTING busy：本轮不摘除，置 saw_busy 交给调用方 wait/defer；
+ *   · 其它（RESIDENT/SWAPPED）：摘除进 release_now，锁外统一
+ *     ummu_chunk_release 分派（RESIDENT 放帧 / SWAPPED 还槽，绝不混用）。 */
 void pf_release_detach_batch_locked(private_file_t* pf, pf_release_batch* b)
 {
     spinlock_interrupt_about_guard g(pf->host.lock);
+    chunk* cand[kReleaseBatch];
+    unsigned cn = 0;
     pf->tree.pages.for_each([&](uint64_t key, chunk& c) {
-        b->keys[b->n] = key;
-        b->chunks[b->n++] = &c;
-        return b->n < kReleaseBatch;
+        if (cn >= kReleaseBatch) return false;
+        if (c.state() != ummu::chunk_state::borrowed && chunk_is_busy(c)) {
+            b->saw_busy = true;
+            return true;
+        }
+        b->keys[cn] = key;
+        cand[cn++] = &c;
+        return true;
     });
-    for (unsigned i = 0; i < b->n; ++i) {
+    for (unsigned i = 0; i < cn; ++i) {
         chunk* c = pf->tree.pages.erase(b->keys[i]);
         b->chunks[i] = c;
         if (c == nullptr) continue;
+        ++b->n;
         if (c->state() == ummu::chunk_state::borrowed) {
             c->add_flag(ummu::chunk_flags::kDetached);
             if (c->pin_count == 0 && c->map_count == 0) {
@@ -105,41 +118,49 @@ void pf_release_detach_batch_locked(private_file_t* pf, pf_release_batch* b)
                 /* 在途 pin / 残留 PTE：保留源 borrow_count，等归零回调。 */
                 ++pf->orphan_borrowed;
             }
-        } else if (c->state() == ummu::chunk_state::resident &&
-                   c->real_address != 0) {
-            b->free_now[b->fn++] = c;
         } else {
-            b->plain_now[b->pn++] = c;
+            b->release_now[b->rn++] = c;
         }
     }
 }
 
-/* 锁外归还 borrow / 释放帧 / delete；不反向重入 private.host.lock。 */
+/* BORROWED 释放回调：归还源 borrow_count 后 delete（绝不 FPA free 源帧/槽）。 */
+struct pf_release_borrow_ctx {
+    inode_t* src = nullptr;
+};
+
+void pf_release_borrow_cb(void* ctx, chunk* c)
+{
+    if (c == nullptr) return;
+    inode_t* src = static_cast<pf_release_borrow_ctx*>(ctx) != nullptr
+                       ? static_cast<pf_release_borrow_ctx*>(ctx)->src
+                       : nullptr;
+    if (src != nullptr && c->state() == ummu::chunk_state::borrowed) {
+        spinlock_interrupt_about_guard sg(src->host.lock);
+        chunk* bsrc = chunk_borrow_source(*c);
+        if (bsrc != nullptr && bsrc->borrow_count > 0) {
+            --bsrc->borrow_count;
+        }
+    }
+    delete c;
+}
+
+/* 锁外统一分派：borrow_now 经 retire_borrowed 只归还借用；release_now 经
+ * ummu_chunk_release（RESIDENT 放帧、SWAPPED 还槽、BORROWED 防御）。不持
+ * private.host.lock / source.host.lock 调用 helper（回调内短暂取源锁）。 */
 void pf_release_dispose_batch(inode_t* src, pf_release_batch* b)
 {
-    if (b->bn > 0) {
-        if (src != nullptr) {
-            spinlock_interrupt_about_guard sg(src->host.lock);
-            for (unsigned i = 0; i < b->bn; ++i) {
-                chunk* bsrc = chunk_borrow_source(*b->borrow_now[i]);
-                if (bsrc != nullptr && bsrc->borrow_count > 0) {
-                    --bsrc->borrow_count;
-                }
-            }
-        }
-        for (unsigned i = 0; i < b->bn; ++i) delete b->borrow_now[i];
+    for (unsigned i = 0; i < b->bn; ++i) {
+        pf_release_borrow_ctx ctx{src};
+        ummu_chunk_release_ops ops{};
+        ops.ctx = &ctx;
+        ops.retire_borrowed = pf_release_borrow_cb;
+        ummu_chunk_release_info info{};
+        (void)ummu_chunk_release(nullptr, b->borrow_now[i], &ops, &info);
     }
-    for (unsigned i = 0; i < b->fn; ++i) {
-        chunk* c = b->free_now[i];
-        (void)FreePagesAllocator::free(
-            c->real_address, kPageSize << c->order(), /*exact=*/true);
-        delete c;
-    }
-    for (unsigned i = 0; i < b->pn; ++i) {
-        /* TODO(H-6: swap-release): SWAPPED/SWAP_IN → 还 swap 槽
-         * （SWAP_IN 先等落地）；FAULTING/SWAPOUT → 等在途操作后再
-         * 回收。绝不能把槽编码当物理帧 free。 */
-        delete b->plain_now[i];
+    for (unsigned i = 0; i < b->rn; ++i) {
+        ummu_chunk_release_info info{};
+        (void)ummu_chunk_release(nullptr, b->release_now[i], nullptr, &info);
     }
 }
 
@@ -165,12 +186,31 @@ void private_file_release(content_host_t* h)
 
     inode_t* src = pf->source_inode;
 
-    /* 分批摘除：锁内收集 + erase（for_each 期间禁止 erase），锁外 free/delete。 */
+    /* 分批摘除：锁内收集 + erase（for_each 期间禁止 erase），锁外统一分派。
+     * 在途 kOnDma/FAULTING 不摘除，经 ummu_chunk_release_wait（线程态 IF=1
+     * 等 page_wait）落地后再重试；IF=0 无法睡眠时返回保留宿主（安全 defer，
+     * 不调用 finalize / 不 UAF）。 */
     for (;;) {
         pf_release_batch b{};
         pf_release_detach_batch_locked(pf, &b);
+        if (b.n != 0) pf_release_dispose_batch(src, &b);
+        if (b.saw_busy) {
+            uint64_t busy_off = 0;
+            bool has_busy = false;
+            {
+                spinlock_interrupt_about_guard g(h->lock);
+                pf->tree.pages.for_each([&](uint64_t off, chunk& c) {
+                    if (!chunk_is_busy(c)) return true;
+                    busy_off = off;
+                    has_busy = true;
+                    return false;
+                });
+            }
+            if (!has_busy) continue;
+            if (ummu_chunk_release_wait(h, busy_off) < 0) return;
+            continue;
+        }
         if (b.n == 0) break;
-        pf_release_dispose_batch(src, &b);
     }
 
     {
