@@ -1097,6 +1097,32 @@ pages.find(off):
 
 ---
 
+### 阶段 8 硬化与 0.2.3 验收补记（2026-12-22）
+
+- **验收结论**：§13 的 0.2.3 范围 1–12 项全部通过（逐项证据见
+  `Docs/vfs/vfs_stability_ledger_draft.md` §5）；`swapoff`/TRIM 仍按边界延后；
+  OOM（0.4）、多 kswapd、32K 槽聚合、swapfile over RavenFS（0.2.6）不在本刀。
+- **新增压力验收**：宿主 `phase8_stress_host_test` + 运行期 kshell `swapstress`
+  （RAM gendisk 碎片化多 interval swap 夹具）：mixed（anon+tmpfs+bdev clean/dirty）
+  3 轮、49 槽耗尽保持 RESIDENT/无半换出/计数零漂移/换入还槽后恢复、借用源页
+  最后回收（alias PTE/TLB 撤除、无悬空、校验和一致）、共享 tmpfs 多岛 swapin+
+  teardown 3 轮、多核并发读写 vs 持续换出/换入 48 轮；每轮 `swap_global_reconcile`
+  对账；宿主覆盖 reclaim/kswapd/swapin `operator new` 零分配观测。
+- **发现并修复**：kswapd 收缩周期沿用上一周期 mid-bucket `after` 游标会漏扫新
+  发布宿主（低水位持续却无二次唤醒）；改为每周期从当前桶头完整扫一轮（保留桶
+  轮转起点），见 `content_tree_draft.md` §9.4 与 commit `49bf0125`。运行期
+  `kswapdtest` 修正校验阶段临时水位未先恢复导致的二次换出抖动，以及回退路径
+  在 `h->lock` 内调 `mem_wiring` 的自锁。
+- **延后项**：fire-and-forget shootdown 破坏性反证（需独立隔离构建/专项实验，
+  避免污染默认 boot/CI）；已以宿主顺序钩子 + TCG/KVM 真页表多 AS 轮次提供正向
+  证据。
+- **证据**：宿主 34 个 `run_*` 全绿；TCG `tcg-trace` BOOT_OK/MATCH、run-ci
+  压力序列 RESULT=PASS（pswpin/pswpout=314/314、kswapd_steal=366、swapcheck
+  ok=1 swapped_chunks=0）；KVM 同序列 swapstress×3 RESULT=PASS（pswpin/pswpout=
+  445/445、kswapd_steal=521、swapcheck ok=1 swapped_chunks=0）。
+
+---
+
 ## 15. 与 Linux 的对照（为什么这里更简单）
 
 | 维度 | Linux | 本设计 |

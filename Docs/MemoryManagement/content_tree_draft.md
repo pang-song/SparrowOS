@@ -781,6 +781,14 @@ miss 就地生成；RavenFS inode miss 走自己的 extent + 块 I/O + 页缓存
   `kswapd_steal`；`SwapCached` 恒 0（换入即还槽）。`meminfo` 追加 `=== VM ===`
   （既有三段顺序/键不变），新增 `vmstat` 与 `swapcheck`（BCB 位图/free_slots/
   inflight/io_pool + vm_stat 对账）。
+- **阶段 8 游标修正（2026-12-22，`49bf0125`）**：`kswapd_shrink_cycle` 每个收缩
+  周期起始把 `g_tree_cursor.after=nullptr` 且 `buckets_left=shards`（保留当前
+  `bucket` 起点做跨周期桶轮转），保证一个版本周期完整走遍全部宿主桶一次。上一
+  周期若因达到 high / 预算提前返回而停在桶中途，旧行为下一周期沿 mid-bucket
+  `after` 只续扫剩余桶，新发布到已扫描桶的宿主（尤其唯一可回收树）会被漏掉，
+  收缩无产出后回等待，导致低水位持续无第二次唤醒。宿主
+  `phase7_kswapd_host_test::test_new_host_not_missed_after_aborted_rotation` 以
+  48 轮中止轮次+新发布宿主回归锁定。
 
 ---
 

@@ -437,3 +437,57 @@ static_assert(offsetof(host_fixture_t, tree) == sizeof(content_host_t));
   （及 `tcg-trace.sh --timeout 90` 验证无 swap 默认 boot 不变）。
 - 观测：`meminfo` 追加 `=== VM ===` 段（原三段兼容）；`vmstat` 输出 pswpin/
   pswpout/kswapd_steal；`swapcheck` 只读对账失败返回 -EIO。
+
+
+## 阶段 8 硬化测试落地（2026-12-22）
+
+- 宿主 `tests/host/phase8_stress_host_test.cpp`（`run_phase8_stress_host`，248 checks）：
+  - 混合压力 3 轮：默认碎片化多 interval swap 夹具，anon（pure_mem）+ tmpfs +
+    bdev（4 clean + 4 dirty）同存；三类按 policy 回收（swapout / writeback_drop）、
+    盘背衬校验、换入/重读校验和一致、Dirty/Writeback 回落、每轮
+    `swap_global_reconcile`；回收与被动换入窗口 `operator new` 计数 0 分配；
+  - swap 槽耗尽边界（49 可用槽 / 56 页）：耗尽返回 `-ENOMEM`、49 SWAPPED + 7
+    RESIDENT、无残留 latch/pin、pswpout/steal == 49、SwapFree 归零、reconcile ok；
+    重试 0 回收零漂移；换入 3 页还槽后恢复恰好 3 页；全量校验和一致；
+  - 借用源页最后回收：普通页先换出，被借用源页在普通页清空后才撤 alias
+    PTE/TLB、归还 borrow_count 并换出；alias 记录移除、无悬空 PTE、private
+    fallback 与源 4 页数据一致；回收窗口零分配；
+  - 共享 tmpfs 多 AS + teardown 确定性屏障 2 轮：回收持 AS 回收引用暂停在
+    disable 钩子 → 另一岛置 dying/解绑/destroy → drain 阻塞到引用释放 → 放行后
+    安全清双岛 PTE 并换出，稳定岛重 fault 换入校验和一致；
+  - kswapd 收缩周期接真实宿主 mem_wiring/swapin：零堆分配、reclaimed/pswpout/
+    steal/pswpout 对账。
+- 宿主 `phase7_kswapd_host_test` 新增 aborted-rotation 回归（48 轮：24 空树 +
+  1 可回收树停在中途后发布新宿主，下一周期必须命中；无修复 25/48 漏扫）。
+- 运行期 `src/tests/swap_runtime_test.cpp` 新增 kshell `swapstress`（RAM gendisk
+  碎片化多 interval 夹具，49 可用槽，独占首 active area）：
+  - mixed 3 轮（anon 4 + tmpfs 4 + bdev 8 clean/dirty）：校验和/背衬/计数器/
+    reconcile；
+  - slot_exhaustion：49 槽用尽 7 页保持 RESIDENT、无半换出、计数零漂移，
+    换入 3 页后恢复 3 页，全 56 页校验和一致；
+  - borrowed_source_last_reclaim：真实 tmpfs+private_file+AddressSpace/PTE，
+    普通页 3 页先走、被借用源页最后；alias PTE 清除、记录移除、fallback 播种
+    与源换入校验和一致；
+  - shared_tmpfs_teardown 3 轮：2 稳定岛 + 1 teardown 岛 3 个 kthread 并发
+    fault 同一 SWAPPED 页（单 swapin），teardown 岛置 dying/撤 PTE/teardown/
+    drain/purge/delete AS，稳定岛 PTE 重装、校验和一致；
+  - concurrent_race 48 轮：2 写读 kthread + 1 持续换出 kthread（同 mem_wiring
+    路径）多核并发，不丢写、校验和一致、swap 计数/槽归还/reconcile 一致。
+- `kswapdtest` 修正：统计采样后先恢复原水位再换入校验（避免临时水位被校验阶段
+  分配触发二次换出）；回退路径锁作用域只包 `for_each` 清访问位（避免在
+  `h->lock` 内调 `mem_wiring` 自锁）。
+- 运行期脚本留档：`scripts/kshell/swap_stress_0_2_3.txt`（`.tmt` 已退役）。
+- 验收命令与结果：
+  - TCG：`scripts/run/run-ci.sh --accel tcg --timeout 90 --keep --outdir
+    /tmp/opencode/run-ci-p8-tcg-final --cmd swapstress --cmd swapstress --cmd
+    swaptest --cmd kswapdtest --cmd 'swapon /dev/nvme0n1p3' --cmd swaptest --cmd
+    kswapdtest --cmd 'kswapd stat' --cmd vmstat --cmd swapstat --cmd swapcheck
+    --cmd meminfo` → `RESULT=PASS ACCEL=tcg`；PANIC=0；swapstress×2 all ok；
+    pswpin=pswpout=314、kswapd_steal=366；swapcheck ok=1 swapped_chunks=0；
+  - KVM 同序列 swapstress×3 → `RESULT=PASS ACCEL=kvm`；PANIC=0；swaps=52/53/55；
+    pswpin=pswpout=445、kswapd_steal=521；swapcheck ok=1 swapped_chunks=0；
+  - `tcg-trace.sh --outdir /tmp/opencode/tcg-trace-p8-final --timeout 90` →
+    `RESULT=BOOT_OK REASON=MATCH`；34 个宿主 `run_*` 全 rc=0；`hygiene-check`
+    PASS；`fpu-vector-check` 0 命中。
+- 延后项：fire-and-forget shootdown 破坏性反证（独立隔离实验，不污染默认
+  boot/CI；正向顺序钩子 + TCG/KVM 多 AS 轮次已验）；`swapoff`/TRIM 不在本刀。

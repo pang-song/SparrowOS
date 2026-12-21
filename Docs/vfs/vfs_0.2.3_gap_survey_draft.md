@@ -30,6 +30,15 @@
 > `vmstat` / `swapcheck` 对账均已落；`swap_design_draft`/`swap_engine`/content_tree
 > 同步接口口径。`swapoff` 运行期入口与 TRIM 仍不在本刀（按规划边界保留契约）。
 >
+> 2026-12-22 阶段 8 状态补记（硬化与验收）：`phase8_stress_host_test` 与运行期
+> `swapstress` 覆盖混合压力（碎片化多 interval swap 夹具）、槽耗尽边界保持
+> RESIDENT/无半换出/恢复、借用源页最后回收、共享 tmpfs 多岛+teardown 并发、
+> 多核写读 vs 持续换出/换入；`swapcheck` 每轮对账通过，TCG/KVM 压力全绿，前序
+> 宿主单测全绿。顺带修复 kswapd 收缩周期 mid-bucket 游标漏扫新发布宿主
+> （`49bf0125`）与 kswapdtest 自锁/临时水位未先恢复。fire-and-forget shootdown
+> 破坏性反证按隔离边界延后；`swapoff`/TRIM 仍不在本刀，阶段 9 实机未开始。
+> 逐项验收证据见 `Docs/vfs/vfs_stability_ledger_draft.md` §5。
+>
 > 基准：`HEAD` = `86d75ea7`（2026-12-21，已含 0.2.2.5 S1–S5 与其后的顶层整改、群岛式多进程、
 > 调用号去 class 位、错误语言负 errno 迁移、kthread ABI 去架构绑定，以及 12-21 两份回收设计增补）。
 >

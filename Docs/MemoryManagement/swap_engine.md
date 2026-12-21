@@ -64,6 +64,13 @@
 > 增阶段6 多 AS/共享 tmpfs 并发轮次，宿主 `phase6_concurrency_host_test` 覆盖单 latch
 > 成功/失败唤醒。`swapoff` 仍不在本刀。
 
+> 状态更新（0.2.3 阶段 8，2026-12-22）：引擎两阶段/槽池/deferred commit 契约不变；
+> 运行期 `swapstress` 在碎片化多 interval 夹具上覆盖混合压力、槽耗尽边界（保持
+> RESIDENT/无半换出/归还后恢复）、借用源页最后回收与多核并发换出/换入竞态，
+> `swapcheck`/`swap_global_reconcile` 对账全过（TCG/KVM）。kswapd 收缩游标修正
+> 属调度层（`49bf0125`），不改引擎接口；验收证据见
+> `Docs/vfs/vfs_stability_ledger_draft.md` §5。
+
 ---
 
 ## 1. 引擎层负责什么、不负责什么

@@ -69,7 +69,7 @@
 | 页索引结构（RB → XArray 之类） | 实验 | 纯性能替换 | live 率 / 性能指标出来 | content_tree §3.1 |
 | 32K 聚合 / 4K 叶子粒度 | 实验 | 双桶收益未证 | live 率指标落地 | 主文档 §5.4 |
 | swap 政策（丢弃 / 换出 / 写回的取舍） | 软 | 同一对象页状态机上的政策，不是并列功能 | 每次 swap 加刀 | 政策取舍 |
-| swap 槽粒度 4K / 32K | 实验（待拍板） | 见主文档 §10.2 | 压力测试数据 | 主文档 §10.9 |
+| swap 槽粒度 4K / 32K | 软（**0.2.3 已验：固定 4K 逻辑槽；32K 聚合留后续优化**） | 见主文档 §10.2 / swap_design §14；阶段8 碎片化夹具全程按 4K 槽验 | 换槽粒度 / 聚合策略变更时 | 主文档 §10.9 |
 | audit 探针运行时形态（std 裁剪 vs `audit-rt`） | 软 | 验证载荷，非 VFS 契约 | 0.2.2.5 实施时 | 主文档 R17 |
 
 ---
@@ -90,3 +90,100 @@
 - 不重复 UABI 的版本纪律（`uabi_versioning_draft.md` §9）与硬契约；
 - 机制不变量的真值在主文档 §5.5 / §10.4 / §12，本文件只引用不重定义；
 - 一句话可覆盖：本文件任何一行都不构成"必须保留"的理由。
+
+
+---
+
+## 5. 0.2.3（内存压力与回收）验收状态 — 阶段 8（2026-12-22）
+
+> 代码/测试 commit：`49bf0125`（kswapd 收缩游标修复 + phase7 回归）、`3715b3c4`
+> （宿主 phase8 stress + 运行期 `swapstress` + kswapdtest 修正 + 脚本/help）。
+> 验收结论：**阶段 8 判绿，`vfs_0_2_draft` §10.9 与 `swap_design_draft` §13 的
+> 0.2.3 范围验收项全部通过**；`swapoff`/TRIM 按规划边界延后（不在本刀），
+> fire-and-forget shootdown 破坏性反证明确延后（理由见 §5.5）。
+
+### 5.1 `vfs_0_2_draft.md` §10.9 逐项
+
+| # | 验收项 | 状态 | 证据（宿主 / 运行期） |
+|---|--------|------|------------------------|
+| 1 | anon（tmpfs + pure_mem）换出→换入校验和一致；槽编码/位图一致；槽归还 | ✅ | `phase5_mem_wiring_host` / `phase8_stress_host`（FPA 帧成对归还、槽位图/计数对账一致）；`swaptest`（ram 碎片化 + active p3 两轮）；`swapstress` mixed/borrow/slot（校验和全一致、teardown/换入归还槽、空 storage swapoff 对账）。非空 `swapoff` 按范围边界不在本刀 |
+| 2 | bdev 干净页丢弃→再 fault 从 kblk 重读一致 | ✅ | `phase5_mem_wiring_host`、`phase8_stress_host` 混合 3 轮（clean 0 槽）、`swaptest` bdev clean/dirty drop、`swapstress` mixed（bdev clean/dirty 背衬重读一致） |
+| 3 | bdev 脏页 sync 写回→drop→重读；Dirty/Writeback 回落 | ✅ | 同上；`swapstress` mixed 断言 `Dirty` 回落/`Writeback=0`；TCG/KVM 末次 `meminfo` 均 `Dirty_pages=0 Writeback_pages=0` |
+| 4 | 混合压力（anon+tmpfs+bdev-dirty 同存，各走 policy，无递归，回收零分配） | ✅ | `phase8_stress_host` 3 轮混合 + `operator new` 计数（回收/换入/kswapd 周期 0 分配）；`swapstress` mixed 3 轮（TCG×2/KVM×3 全过）；真实 kswapd 线程由 `kswapdtest` 覆盖 |
+| 5 | 无递归/无死锁；SMP 并发换出竞态不丢写/校验和一致/无 UAF/PANIC；fire-and-forget 反证 | ✅（反证延后） | `phase6_concurrency_host`（确定性 teardown/借用/共享单 latch）；`swapstress` shared_teardown 3 轮 + concurrent_race 48 轮（TCG swaps=61/51，KVM swaps=52/53/55，全 0 错误）；TCG/KVM 全程 PANIC=0；fire-and-forget 破坏性反证见 §5.5 延后 |
+| 6 | 计数器口径（SwapTotal/Free/Cached、Cached/Dirty/Writeback、pswpin/pswpout）与 vmstat/meminfo 同源 | ✅ | `phase7_vmstat_host`（50 checks）、`phase8_stress_host` 每轮 `swap_global_reconcile`；TCG `swapcheck ok=1 bcb_valid=1 slots_ok=1 counters_ok=1`（pswpin=pswpout=314、steal=366、swapped_chunks=0）；KVM 同（445/445、steal=521、swapped_chunks=0）；`meminfo` VM 段同源 |
+| 7 | 边界：止于 swap 容量内不触发 OOM；槽不足保持 RESIDENT、不杀进程、无半换出 | ✅ | `phase8_stress_host` 49 槽耗尽（49 SWAPPED / 7 RESIDENT、无 latch/pin、计数零漂移、还 3 槽后恢复 3 页）；`swapstress` slot_exhaustion（同边界，TCG/KVM 通过）；`swapoff` 不在本刀 |
+| 8 | 回归：前序切片全绿；TCG `##KSH_READY##` 无 PANIC | ✅ | 宿主 34 个 `run_*` 全 rc=0（phase7 pass=1435、phase8 pass=248）；`build_image.sh` rc=0 无 `.ltext`；`fpu-vector-check` 0 命中；`hygiene-check` PASS；`tcg-trace.sh` `RESULT=BOOT_OK REASON=MATCH`；TCG/KVM `run-ci.sh` RESULT=PASS、`##KSH_READY##`、PANIC=0 |
+
+### 5.2 `swap_design_draft.md` §13 逐项
+
+| # | 验收项 | 状态 | 说明 |
+|---|--------|------|------|
+| 1 | anon 换出/换入、槽归还、teardown、空 storage swapoff 对账 | ✅ | 同 §5.1 #1；`swapstress` 每轮 reconcile + 最终 swapoff |
+| 2 | bdev 干净页丢弃重读 | ✅ | 同 §5.1 #2 |
+| 3 | bdev 脏页写回 drop、Dirty/Writeback 回落 | ✅ | 同 §5.1 #3 |
+| 4 | 混合压力三类页各走 policy、无换入递归、零分配 | ✅ | 同 §5.1 #4；宿主 operator new 计数覆盖 reclaim/swapin/kswapd |
+| 5 | SMP 换出竞态、写访问阻塞换入、连续多轮无 UAF/PANIC、shootdown 反证 | ✅（反证延后） | `phase6` + `phase8` host + `swapstress` concurrent_race 48 轮/轮次（TCG/KVM 多轮）；反证延后见 §5.5 |
+| 6 | 计数器与 meminfo/vmstat 同源 | ✅ | 同 §5.1 #6 |
+| 7 | 边界止于 swap 容量；本阶段不支持 swapoff | ✅ | 槽耗尽保持 RESIDENT；`swapoff` 运行期入口与 TRIM 明确不在本刀 |
+| 8 | 回归/TCG `##KSH_READY##`/无 PANIC/前序切片 | ✅ | 同 §5.1 #8 |
+| 9 | 策略隔离与借用保护（BORROWED 跳过、源页最后、unmap-first/无悬空 PTE） | ✅ | `phase5`/`phase6`/`phase8` host；`swapstress` borrowed_source_last_reclaim（真实 tmpfs+private+AS/PTE：alias 撤除、PTE 不在、private fallback 与源数据一致） |
+| 10 | 不过度换出/不先 OOSwap；预算不超；空转树跳过 | ✅ | `phase7_pressure`/`phase7_kswapd`（预算/轮转/空转/停 high）；`kswapdtest` 无压力窗口不回收、真实低压力只回收到 high；本轮修复中止游标漏扫（`49bf0125`） |
+| 11 | 引擎两阶段/回滚、池耗尽区分、跨段 `bio_count>1`、swapoff 回滚 | ✅ | `swap_engine_host`(346)/`phase4_release`(64)/`phase5`(214)/`phase6`(154)/`phase8`(248) 全绿；碎片化多 interval 默认夹具贯穿；运行期非空 swapoff 不在本刀 |
+| 12 | 入口与窗口（VFS swapon/防呆/gendisk claim/槽 0 头） | ✅ | `phase4_swapon_host`(66)；TCG/KVM `swapon /dev/nvme0n1p3: enabled` + `swapstat` active=1 total_slots=2097152；非空 swapoff 不在本刀 |
+
+### 5.3 阶段 8 运行期验收证据（本机 2026-12-22）
+
+- **宿主**：34 个 `make -C tests/host run_*` 全 rc=0；`run_phase7_kswapd_host`
+  `pass=1435 fail=0`；`run_phase8_stress_host` `pass=248 fail=0`。
+- **构建/门禁**：`scripts/build_image.sh` rc=0，`readelf -SW kernel.elf` 只有 `.text`
+  （无 `.ltext`）；`dev_tools/fpu-vector-check/check.sh` 命中 0；
+  `dev_tools/hygiene-check/check.py` `HYGIENE PASS`；无残留 QEMU。
+- **TCG trace**：`scripts/run/tcg-trace.sh --outdir /tmp/opencode/tcg-trace-p8-final --timeout 90`
+  → `TAG=trace RESULT=BOOT_OK REASON=MATCH ELAPSED=5s`。
+- **TCG 压力回归**（`--accel tcg --timeout 90 --keep`）：
+  `scripts/run/run-ci.sh --accel tcg --timeout 90 --keep --outdir /tmp/opencode/run-ci-p8-tcg-final --cmd swapstress --cmd swapstress --cmd swaptest --cmd kswapdtest --cmd 'swapon /dev/nvme0n1p3' --cmd swaptest --cmd kswapdtest --cmd 'kswapd stat' --cmd vmstat --cmd swapstat --cmd swapcheck --cmd meminfo`
+  → `RESULT=PASS ACCEL=tcg`（12 条命令全 PASS，无 ERROR/PANIC，`##KSH_READY##`）。
+  实测：`swapstress`×2 `all ok`（mixed 3 轮/slot 49 槽/borrow/shared teardown 3 轮/
+  concurrent_race 48 轮 swaps=61、51 且 in==out）；`swaptest` 碎片化 ram/active 两轮全过；
+  `kswapdtest`×2 `reclaimed=4 steal=4 pswpout_delta=4`；`kswapd stat running=1 wakeups=2
+  rounds=2 reclaimed_pages=8`；`vmstat pswpin=314 pswpout=314 kswapd_steal=366`；
+  `swapstat area_id=0 active=1 total_slots=2097152 free_slots=2097151 swapped_chunks=0
+  swap_in_pages=18 swap_out_pages=18`；`swapcheck ok=1 ... bcb_valid=1 slots_ok=1
+  counters_ok=1`；`meminfo Dirty_pages=0 Writeback_pages=0 SwapCached_pages=0`。
+- **KVM 压力回归**（`/dev/kvm` 可用，`--accel kvm --timeout 90 --keep`）：
+  `scripts/run/run-ci.sh --accel kvm --timeout 90 --keep --outdir /tmp/opencode/run-ci-p8-kvm-final --cmd swapstress --cmd swapstress --cmd swapstress --cmd swaptest --cmd kswapdtest --cmd 'swapon /dev/nvme0n1p3' --cmd swaptest --cmd kswapdtest --cmd 'kswapd stat' --cmd vmstat --cmd swapstat --cmd swapcheck --cmd meminfo`
+  → `RESULT=PASS ACCEL=kvm`（13 条命令全 PASS，无 ERROR/PANIC，`##KSH_READY##`）。
+  实测：`swapstress`×3 全 `all ok`（concurrent_race swaps=52、53、55 且 in==out）；
+  `kswapdtest`×2 `reclaimed=4 steal=4 pswpout_delta=4`；`kswapd stat wakeups=2 rounds=2
+  reclaimed_pages=8`；`vmstat pswpin=445 pswpout=445 kswapd_steal=521`；
+  `swapstat active=1 free_slots=2097151 swapped_chunks=0 swap_in_pages=18
+  swap_out_pages=18`；`swapcheck ok=1 ... counters_ok=1`；`meminfo Dirty_pages=0
+  Writeback_pages=0`。
+
+### 5.4 阶段 8 发现并修复的问题
+
+1. **kswapd 收缩周期漏扫新发布宿主**（`49bf0125`，生产 bug）：上一周期中途停 high
+   留下 mid-bucket `after` 游标，下一周期只续扫剩余桶；新宿主落入已扫描桶时本轮
+   零回收并回等待，导致低水位持续却不唤醒（TCG `kswapdtest` `ETIMEDOUT`）。
+   修复：每周期从当前桶头开始完整一轮（保留 bucket 起点轮转）；宿主回归
+   `test_new_host_not_missed_after_aborted_rotation` 无修复 25/48 轮漏扫、修复后 0。
+2. **kswapdtest 两处测试自身问题**（随 `3715b3c4`）：
+   - 校验阶段换入帧分配在临时水位仍生效时把 free 压回 low，触发 kswapd 二次
+     换出/换入抖动；改为统计采样后先恢复原水位再校验/换入；
+   - kswapd 未选中本宿主时的显式 swapout 回退把 `mem_wiring` 误包在 `h->lock`
+     内（自锁）；锁作用域收敛到 `for_each` 清访问位。
+
+### 5.5 明确延后项（不阻塞本刀验收）
+
+- **fire-and-forget shootdown 破坏性反证**（§10.9 #5 / §13 #5）：需在真实多核
+  TLB 竞态下临时把 `invalidate` 降级为 fire-and-forget 以复现 UAF/panic；做成
+  默认/常驻测试构建会污染默认 boot/CI，本轮不加测试分支。已保留正向证据：
+  宿主假 AS disable/invalidate 顺序钩子（期间 chunk 保持 RESIDENT、全部 ACK 后
+  才翻 SWAPPED）+ TCG/KVM 真页表多 AS unmap-first/重 fault 轮次（`swaptest`/
+  `swapstress`）并经 `tcg-trace` 默认 boot 不变验证；该破坏性反证留作专项隔离
+  实验项（如后续用独立 build flag/一次性测试盘专门执行）。
+- **`swapoff` 运行期入口 / TRIM**：按执行规划边界不在 0.2.3 本刀验收（契约保留，
+  空 storage swapoff 与引擎回滚测试已过）。
+- OOM-killer（0.4）、多 kswapd / 多 area 优先级、32K 槽聚合、swapfile over
+  RavenFS（0.2.6）、阶段 9 LpVice 实机压测（后续独立阶段）。

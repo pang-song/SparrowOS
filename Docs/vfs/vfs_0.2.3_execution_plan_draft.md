@@ -233,6 +233,19 @@
   死锁/UAF/丢唤醒、计数器与存储对账一致；KVM/TCG 混合压力默认跑碎片化多 interval
   swap 夹具；`swapoff` 明确不在本刀验收（后续切片）。
 
+> 阶段 8 状态（2026-12-22）：已落地并判绿。新增宿主 `phase8_stress_host_test`
+> （混合压力 3 轮含 anon+tmpfs+bdev clean/dirty、49 槽耗尽边界与恢复、借用源页
+> 最后回收、共享 tmpfs 多 AS+teardown 屏障、kswapd 真宿主零分配）与运行期
+> kshell `swapstress`（RAM gendisk 碎片化多 interval 夹具：mixed/slot_exhaustion/
+> borrowed_source_last_reclaim/shared_tmpfs_teardown 3 轮/concurrent_race 48 轮），
+> 脚本留档 `scripts/kshell/swap_stress_0_2_3.txt`。本轮修复 kswapd 收缩周期沿用
+> mid-bucket `after` 游标漏扫新发布宿主（`49bf0125`，含宿主回归）与 kswapdtest
+> 两处测试自锁/水位抖动。TCG（`tcg-trace` BOOT_OK/MATCH，run-ci swapstress×2/
+> swaptest/kswapdtest/swapon p3/观测全 PASS）与 KVM（swapstress×3 全 PASS）均无
+> PANIC、`swapcheck ok=1`、计数器/槽对账一致。fire-and-forget shootdown 破坏性
+> 反证按隔离边界明确延后（详细证据/逐项验收见 `Docs/vfs/vfs_stability_ledger_draft.md` §5）。
+> `swapoff`/TRIM 仍不在本刀；阶段 9 实机压测未开始。
+
 ### 阶段 9：LpVice 实体机压测（2026-12-22 加塞；kshell over SPDB）
 
 - **定位与仓库分工**：阶段 8 之后加塞的实机验收。实验脚本 / 报告 / 日志 / 原始采样 /

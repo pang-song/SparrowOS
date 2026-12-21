@@ -295,6 +295,18 @@ run_tmpfs_host`（`vfs_host_test.cpp` / `tmpfs_host_test.cpp`，含 0.2.2 022 ph
 `dev_tools/kshell-ci/tmpfs_test_spdb.py` 驱动。契约/收口与判绿记录见
 `Docs/vfs/vfs_0.2.2_tmpfs_mmap.md` §5.4–§5.7。
 
+**0.2.3 内存压力/回收（阶段 8）验收入口**：宿主 `make -C tests/host
+run_swap_meta_host run_swap_core_host run_swap_engine_host run_phase4_release_host
+run_phase4_swapon_host run_phase5_mem_wiring_host run_phase6_concurrency_host
+run_phase7_pressure_host run_phase7_vmstat_host run_phase7_kswapd_host
+run_phase8_stress_host`（共 34 个 `run_*` 全绿）；运行期 kshell `swaptest` /
+`kswapdtest` / `swapstress` + `swapon /dev/nvme0n1p3` + `kswapd stat` / `vmstat` /
+`swapstat` / `swapcheck` / `meminfo` 由 `scripts/run/run-ci.sh --accel tcg|kvm --cmd ...`
+驱动（脚本留档 `scripts/kshell/swap_stress_0_2_3.txt`）；碎片化多 interval RAM
+gendisk 夹具为默认。逐项验收证据/偏差与延后项见
+`Docs/vfs/vfs_stability_ledger_draft.md` §5、`Docs/vfs/vfs_0.2.3_execution_plan_draft.md`
+阶段 8 状态、`Docs/MemoryManagement/swap_engine_test_draft.md` 阶段 8 节。
+
 ### TCG 拓扑回归（2026-11-04，AP 引导 CR0 事故后新增）
 
 AP 引导段曾用 `CPUID.0B.01.EAX` 直接写 CR0（`kernel_entry.asm` 的 `.ap_start_pe`），
