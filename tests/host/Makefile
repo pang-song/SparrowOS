@@ -160,6 +160,7 @@ clean:
 	rm -f kblk_block_device_test kblk_block_device_test.o kblk_block_device_test_b.o
 	rm -f wheels_host_test wheels_host_test.o wheels_host_asm.o wheels_bench_primitive.o
 	rm -f wheels_bench_variants_o0.o wheels_bench_variants_o2.o wheels_bench_variants_o2b.o
+	rm -f phase8_stress_host_test phase8_stress_host_test.o ../../src/ummu/kswapd.o ../../src/memory/vm_pressure.o
 
 # shell_screen_host_test — ShellScreen 用户态验收（RawFB_t 直渲 → PPM → PNG）
 # 依赖：真源 ../../src/console/shell_screen.cpp + primitive_gop.cpp；shims/ 掩盖内核重量级头；
@@ -1034,3 +1035,42 @@ run_phase7_kswapd_host: phase7_kswapd_host_test
 	./phase7_kswapd_host_test
 
 .PHONY: run_phase7_kswapd_host
+
+# ────────────────────────────────────────────────────────────────
+# phase8_stress_host_test — 0.2.3 阶段 8 硬化/压力验收（宿主）
+#   覆盖：混合压力多轮（anon+tmpfs+bdev clean/dirty，碎片化多 interval
+#   swap 夹具）、swap 槽耗尽边界与恢复、借用源页最后回收/alias 失效校验、
+#   共享 tmpfs 多 AS + teardown 并发屏障、kswapd 周期真实宿主零堆分配与
+#   每轮 swap_global_reconcile 对账。
+# ────────────────────────────────────────────────────────────────
+P8_STRESS_OBJS = phase8_stress_host_test.o host_inode_stubs.o \
+                 ../../src/ummu/chunk_release.o ../../src/ummu/swap.o \
+                 ../../src/ummu/ummu.o ../../src/memory/BCB_fnd_V5.o \
+                 $(SWAP_KBLK_OBJS) \
+                 ../../src/fs/bdev/bdev_registry.o ../../src/fs/bdev/bdev_host.o \
+                 ../../src/fs/bdev/bdev_ops.o \
+                 ../../src/fs/tmpfs/super.o ../../src/fs/tmpfs/inode.o \
+                 ../../src/fs/tmpfs/dir.o ../../src/fs/tmpfs/namei.o \
+                 ../../src/fs/tmpfs/symlink.o ../../src/fs/tmpfs/pages.o \
+                 ../../src/vfs/object.o ../../src/vfs/inode_host.o \
+                 ../../src/vfs/inode_read.o $(VFS_PRIV_OBJS) \
+                 ../../src/vfs/writeback.o \
+                 ../../src/vfs/dcache.o ../../src/vfs/namei.o ../../src/vfs/open.o \
+                 ../../src/vfs/namespace.o ../../src/vfs/inode_hash.o \
+                 ../../src/vfs/view.o ../../src/vfs/mount.o ../../src/vfs/readdir.o \
+                 ../../src/vfs/cwd.o ../../src/vfs/fd_table.o \
+                 ../../src/ummu/kswapd.o ../../src/memory/vm_pressure.o \
+                 ../../src/utils/lock.o ../../src/utils/os_utils_portable_min.o $(VMSTAT_OBJ)
+
+phase8_stress_host_test.o: phase8_stress_host_test.cpp $(VFS_HDRS) $(UMMU_HDRS) \
+                           $(wildcard ../../src/include/fs/bdev/*.h) $(TMPFS_HDRS) \
+                           swap_fake_disk.h swap_fragmented_fixture.h
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+phase8_stress_host_test: $(P8_STRESS_OBJS)
+	$(CXX) -o $@ $(P8_STRESS_OBJS) $(LDFLAGS)
+
+run_phase8_stress_host: phase8_stress_host_test
+	./phase8_stress_host_test
+
+.PHONY: run_phase8_stress_host

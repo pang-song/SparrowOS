@@ -770,6 +770,19 @@ const kshell_v2_help_t g_help_texts[] = {
       "    临时 storage 全部 SWAPPED 页后 swapoff；成功打印 KSWAPD_LOW_PRESSURE_OK\n"
       "    与 SWAPTEST_KSWAPD_OK。" },
 
+    { "swapstress",
+      "swapstress\n"
+      "  （无参数）",
+      "运行期阶段 8 硬化/压力自检（RAM gendisk 碎片化多 interval 夹具）：\n"
+      "  · 混合压力 3 轮：anon + tmpfs + bdev(clean/dirty) 同存并回收，\n"
+      "    换出/重读校验和一致，计数器与 swap_global_reconcile 对账；\n"
+      "  · swap 槽耗尽边界：49 槽用尽后剩余页保持 RESIDENT、无半换出、\n"
+      "    计数零漂移，换入还槽后回收恢复；\n"
+      "  · 被借用源页最后回收：撤 alias PTE/TLB、无悬空、校验和一致；\n"
+      "  · 共享 tmpfs 多岛并发换入 + teardown 并发 3 轮；\n"
+      "  · 多核并发读写 vs 持续换出/换入（不丢写、数据一致、无死锁）；\n"
+      "  · 成功打印 SWAPSTRESS_*_OK / SWAPSTRESS_ALL_OK；失败返回负 errno。" },
+
     // ── kshell 日志卷（rfs_log_kshell.cpp）──
     { "log",
       "log status\n"

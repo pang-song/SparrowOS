@@ -1,0 +1,28 @@
+# swap_stress_0_2_3.txt — 0.2.3 阶段8 内存压力/回收运行期验收序列
+#
+# 口径：scripts/run/run-ci.sh 的 --cmd 序列等价（本文件供 kshell SCRIPT 前端 /
+# 人工复现留档；.tmt 驱动 2026-12-19 已退役，不在旧路径复活）。
+# 顺序：先跑无 active storage 的碎片化夹具自建 storage 压力（swapstress 前置要求），
+# 再启用 QEMU A 盘 Linux swap 分区 /dev/nvme0n1p3 验证真实 storage 路径。
+# 判绿：
+#   · 串口 SWAPSTRESS_*_OK / SWAPTEST_*_OK / KSWAPD_LOW_PRESSURE_OK 全出现；
+#   · swapcheck ok=1（bcb_valid/slots_ok/counters_ok 全 1），swapstat 无残留
+#     swapped_chunks/inflight/io_pool_used；
+#   · vmstat pswpin/pswpout/kswapd_steal 非零；meminfo VM 段 Dirty/Writeback 回落；
+#   · 无 PANIC/UAF/死锁/丢唤醒。
+# 等价 run-ci（TCG/KVM 可切）：
+#   scripts/run/run-ci.sh --accel tcg|kvm --cmd swapstress --cmd swaptest \
+#     --cmd kswapdtest --cmd 'swapon /dev/nvme0n1p3' --cmd swaptest \
+#     --cmd kswapdtest --cmd 'kswapd stat' --cmd vmstat --cmd swapstat \
+#     --cmd swapcheck --cmd meminfo
+swapstress
+swaptest
+kswapdtest
+swapon /dev/nvme0n1p3
+swaptest
+kswapdtest
+kswapd stat
+vmstat
+swapstat
+swapcheck
+meminfo
