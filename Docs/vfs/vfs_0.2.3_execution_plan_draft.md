@@ -220,6 +220,38 @@
 - 判据：TCG `##KSH_READY##`、无 PANIC、前序切片全绿；KVM 压力校验和一致、无泄漏/
   死锁/UAF/丢唤醒、计数器与存储对账一致；`swapoff` 明确不在本刀验收（后续切片）。
 
+### 阶段 9：LpVice 实体机压测（2026-12-22 加塞；kshell over SPDB）
+
+- **定位与仓库分工**：阶段 8 之后加塞的实机验收。实验脚本 / 报告 / 日志 / 原始采样 /
+  机器事实只落 `/home/PS/PS_git/OS_pj_uefi/real_mechain_test`（宪法 §7.8）；kernel 仓
+  只保留机制、通用入口与本文规划，不写机器专属数据。
+- **前提**：阶段 8 TCG + KVM 全绿；镜像经机器 profile 管线构建部署（
+  `real_mechain_test/scripts/build_sparrow_image.sh lpvice` →
+  `scripts/deploy_sparrow_esp.sh lpvice --apply`，复用既有 LpVice 部署链路）。
+- **入口与驱动**：走 **kshell over SPDB**（复用/扩展现有 `lpvice_spdb_shell.sh` 及
+  SPDB 执行链路；需要非交互批量驱动时，驱动脚本放 `real_mechain_test`，运行期
+  kshell 命令序列/`.tmt` 按仓库既有约定归档）；在 LpVice 上先准备合法 Linux 兼容
+  swap 分区并由 kshell `swapon` 启用（分区与 mkswap 等实机步骤记录在
+  `real_mechain_test`）。
+- **压测形态（群岛式 · 多进程 · 多线程）**：
+  - 多个独立用户进程（群岛）各自拉起多线程，混合制造 anon mmap/写入、tmpfs 共享页、
+    文件页脏页压力，触达低水位 → kswapd 回收；
+  - 覆盖共享 tmpfs 多岛映射同一页的并发换入（只有一个拿 `kOnDma`，其余睡
+    `page_wait` 唤醒重查）、以及并发 `munmap`/`kill`/进程 teardown/`MS_INVALIDATE`
+    与回收竞态；
+  - 压测程序对换出/换入前后数据做校验和一致性检查，并穿插槽不足边界（保持
+    RESIDENT、不杀进程、无半换出）与被借用源页最后回收场景。
+- **见证与观测**：通过 kshell 的 `meminfo`/`vmstat`/`swapstat`（R5 计数器）确认
+  `SwapTotal`/`SwapFree` 变化与 `pswpout`/`pswpin` 非零（实际发生换出与换入）；
+  同步做槽位图/`in_storage_chunks_`/池占用/计数器只读对账；全程无 PANIC/UAF/
+  死锁/丢唤醒/泄漏，无悬空 alias PTE。
+- **判据**：LpVice 真机连续多轮（建议 ≥ 3 轮，含混合压力轮与并发 teardown 轮）全
+  完成；计数器与 swap 存储对账一致、数据校验和一致；实验报告与原始日志归档到
+  `real_mechain_test`；`swapoff`/TRIM 仍不在本刀验收（后续切片）。实机不可用或
+  部署失败时如实记录「阶段 9 未完成」，不伪造结果、不把实机原始数据回写 kernel 仓。
+- **风险/止损**：实机链路（SSH/SPDB/网卡）异常先停下排查，不带病压测；出现
+  PANIC/UAF 保存现场证据到 `real_mechain_test` 后回退到阶段 8 状态重审。
+
 ---
 
 ## 4. 测试与判据策略（应对“耦合高、宿主难单测”）
