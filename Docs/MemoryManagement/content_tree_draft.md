@@ -145,6 +145,12 @@ enum content_reclaim_policy_t : uint8_t {
     CONTENT_RECLAIM_SWAPOUT        = 1, // RAM 背衬：RESIDENT(clean/dirty) 换出，保留 SWAPPED 记录
 };
 
+// mem_wiring 结果（2026-12-21）：外部据此推进预算、识别空转树/推进游标。
+struct content_mem_wiring_result {
+    uint32_t reclaimed_pages; // 本次实际回收的 4K 页数（含 2^order 折算），严格 <= budget_pages
+    uint32_t scanned_chunks;  // 本次检查过的 chunk 数（scanned 大而 reclaimed=0 = 空转）
+};
+
 // 机制表：函数指针表，不用 RTTI / 不做动态分派形状；**按宿主类型绑定，不按 fs 绑定**。
 // 命名 = content_host_ops（**不沿用 vm_object_ops**，见 §1.1）。
 struct content_host_ops {
@@ -156,9 +162,9 @@ struct content_host_ops {
     // 树级回收统一入口（2026-12-21 拍板）：外部只安排压力/预算/生命周期与外围锁、
     // 读写信号量；本回调内部用公共 CLOCK 近似 helper 按 tree.reclaim_policy +
     // 本宿主类别 eligibility 选 victim，单页动作走 sync/drop 或 swap-out。
-    // 调用方不持 host.lock；可睡眠；返回回收页数（>=0）或负 errno。
+    // 调用方不持 host.lock；可睡眠；最多回收 budget_pages 个 4K 页。
     int (*mem_wiring)(content_host_t* h, uint32_t budget_pages,
-                      uint32_t* out_reclaimed);
+                      content_mem_wiring_result* out);
     // 旧 evict 槽（单 chunk 回收）规划收口：语义与 mem_wiring / 文件页 drop 重叠，
     // 不再作为 kswapd 的树级分派入口；迁移完成后删除或降为 mem_wiring 内部 helper。
     int (*evict)(content_host_t* h, chunk* c);
@@ -497,11 +503,18 @@ miss 就地生成；RavenFS inode miss 走自己的 extent + 块 I/O + 页缓存
 
 ```
 外部（kswapd / 压力驱动 / 宿主类型 shrinker）:
-  for tree in 池.存活链(每轮带游标、受总预算约束):
+  low watermark 唤醒，high watermark 停止；无压力不调用 mem_wiring
+  target = max(0, high_free_pages - free_pages)   // 全局本轮最多只要这么多 4K 页
+  remaining = target
+  while remaining > 0:
+      按回收优先级轮次（见下）选树；每树轮转、一次只给一小批
+      budget = min(remaining, batch_pages)        // 严禁传 tree 页数或固定树配额
       host = tree->host   // 先取生命周期引用保活
       安排外围锁 / 读写信号量（按宿主类型契约；不持 host.lock）
-      rc = host->ops->mem_wiring(host, budget_pages, &reclaimed)
-      // 释放外围锁；按已回收页数推进全局/每树预算、必要时让出
+      rc = host->ops->mem_wiring(host, budget, &res)  // res.reclaimed_pages <= budget
+      // 释放外围锁；remaining -= res.reclaimed_pages；必要时让出
+      重新采样 free_pages；target <= 0 立即停止
+      res.scanned_chunks 大而 reclaimed_pages==0 的树本轮跳过，推进其游标
 宿主 mem_wiring（宿主类型实现，内部公共 CLOCK helper）:
   switch (tree.reclaim_policy):
     CONTENT_RECLAIM_SWAPOUT:
@@ -514,6 +527,47 @@ miss 就地生成；RavenFS inode miss 走自己的 extent + 块 I/O + 页缓存
         clean → 摘 chunk + 放帧丢弃；dirty → sync 回写成功后 drop
         （在途 WRITEBACK/pin/map_count>0 跳过；失败保留 kDirty 不丢帧）
 ```
+
+**全局预算与停止条件（2026-12-21 拍板）**：
+
+- **无压力不调用**：只在低水位触发，回到高水位立即停止；不做空闲期/定时“顺手回收”。
+  `target = max(0, high - free)`（按 4K 页计），一次临时压力只回收缺口那么多，
+  31 GiB DRAM / 16 GiB swap 不可能因某棵树大就把它十几 GiB 冷页全换出去。
+- **`budget_pages` 是全局缺口上限的一部分，不是每树配额**：外部每次传
+  `min(remaining_target, batch)`，`mem_wiring` 严格不超过 `budget_pages`（多页 chunk
+  按 `2^order` 个 4K 页折算；整块回收需 `2^order <=` 剩余预算，否则跳过/下批）。
+  禁止“每树扫一轮能换多少换多少”。
+- **分批轮转**：每树每次给一小批（如 32/64 页）后轮转到下一棵树，换完一轮重采
+  `free` 水位；只有“本轮仅剩这一棵可回收树”时才允许它吃掉剩余预算。
+
+**回收优先级（不花 swap 槽的先做）**：
+
+1. `writeback_drop` 树的 **clean 文件页**：直接 drop（0 写盘、0 swap 槽）；
+2. `writeback_drop` 树的 **dirty 文件页**：`sync` 写回成功后 drop；
+3. `swapout` 树（tmpfs / anon / private owned 页）：最后才换出。
+
+外部按 `tree.reclaim_policy`（树元数据，不查 fs）分轮次即可：先把 `writeback_drop`
+树排在 `swapout` 树之前，树内 clean 先于 dirty 由 `mem_wiring` 自己处理；避免有
+干净/可再生文件页时先把 16 GiB swap 槽用光。
+
+**swap 槽预算与 OOSwap 语义**：
+
+- `mem_wiring` 的 swapout 分支必须把可用 swap 槽纳入预算（建议留低水位余量），
+  一次换出不超过当前可用槽（且按 `2^order` 连续槽检查）。
+- 某 chunk 要不到槽：**页保持 RESIDENT、不产生半换出**；`mem_wiring` 返回已回收的
+  部分结果并把该页记为未回收（内部错误可为 `-ENOSPC` 但不得杀进程）。外部看到
+  swapout 分支持续 0 产出就停止空转换出轮。
+- **OOSwap 不是独立 kill 事件**：swap 满只表示这个页换不出去/匿名回收能力耗尽；
+  真正的 OOM 判定是“RAM free 低于阈值且所有可回收途径（含 swap）都无法满足分配/
+  水位”。0.2.x 暂不实现 OOM-killer，压力测试仍止于 RAM+swap 容量内；但语义上
+  不得出现“先 OOSwap 杀一轮、还没到 OOM”的路径。
+
+**防同一棵树被反复薅**：
+
+- per-tree CLOCK 游标只前进/轮转，**不得每次调用都从 `pages.for_each` 头重扫**；
+- 刚 fault / 刚换入 / 命中的页置 `kAccessed` 取得二次机会（写者前置项见下）；
+- `content_mem_wiring_result.scanned_chunks` 让外部识别“扫很多但回收 0（全被
+  `kAccessed`/pin/borrow/map_count 挡住）”的树，本轮跳过并把游标推进，避免死磕。
 
 - 选候选**不按物理地址线性扫**（那是 `struct page` 的做法），按每树游标 +
   公共 CLOCK helper 近似 + `mem_wiring` 的宿主 eligibility 过滤；CLOCK / 候选 chain
@@ -613,6 +667,7 @@ miss 就地生成；RavenFS inode miss 走自己的 extent + 块 I/O + 页缓存
 | R10 | 多页 chunk 被迫拆分（细粒度 truncate/punch）时 map_count / pin_count 需重分配 | v1 chunk 不拆分、truncate 按整块；出现拆需求 → 该区域改 order=0 或单独立项 |
 | R11 | `reclaim_policy` 与 fs 事实漂移，或实现者又按 class/fs 猜策略 | publish 前由具体后端定值、之后只读；C10 强制 class/policy/ops 自洽；审查发现按 fs 分裂 ops 表或按 class 猜 swap → 停 |
 | R12 | 外部错持 `host.lock`/`i_rwsem` 跨 `mem_wiring` I/O 造成死锁或长阻塞 | 契约写明外部只安排外围锁/读写信号量、`host.lock` 绝不跨回调持有；通用 kswapd 不硬取 `i_rwsem`；块 I/O 只用 chunk pin/latch 保护 |
+| R13 | 低压力下一棵树被过度换出，swap 槽先于 OOM 耗尽（OOSwap） | 只在低/高水位间按 `target=high-free` 回收、`budget` 是全局缺口上限而非每树配额、分批轮转；回收优先级 clean file → dirty file → swapout；swap 槽纳入预算、无槽页留 RESIDENT、OOSwap 不单独杀进程（OOM 只看 RAM+swap 是否真耗尽） |
 
 ---
 
@@ -636,7 +691,9 @@ miss 就地生成；RavenFS inode miss 走自己的 extent + 块 I/O + 页缓存
 | 12 | 存活链分桶（2026-12-13） | **提前分桶**：boot.cfg `ummu.tree.shards`（缺省 64，1..4096，向上取 2 的幂）；桶数组 + 每桶锁在 `kernel_start` 用 `new[]` 分配，`.bss` 只存发布指针；插入随机选桶 + `try_lock` 失败退让到相邻桶；删除按 `reg_bucket` 定位。 |
 | 13 | 树归宿主（2026-12-13） | `content_host_t` **不存 `content_tree*`**；具体宿主内联树（v0: `pure_mem_t::tree`）。`host_alloc_raw` 只接反指，字段填完后 `host_publish` 才挂分桶链；释放时清 `pages` → 摘链 → `delete` 宿主。 |
 | 14 | 回收策略字段（2026-12-21） | `content_tree` 新增 `reclaim_policy`（`writeback_drop` / `swapout`），publish 前定值、之后只读；`content_host_ops` 仍按宿主类型绑定、不按 fs 绑定；tmpfs 与 RavenFS 同 `CONTENT_INODE` class，靠各自树的 policy 区分，不给 tmpfs 单列 class。 |
-| 15 | 树级回收入口 `mem_wiring`（2026-12-21） | `content_host_ops::mem_wiring(h, budget_pages, out_reclaimed)` 为唯一树级回收驱动；内部用公共 CLOCK helper，宿主类型只管 eligibility 与单页动作；外部安排压力/预算/生命周期与外围锁/读写信号量；`sync` 留作写回机制，旧 `evict` 槽收口；`private_file_t` 跳过 BORROWED alias，源 inode 跳过 `borrow_count>0`；`map_count>0` 首版跳过。 |
+| 15 | 树级回收入口 `mem_wiring`（2026-12-21） | `content_host_ops::mem_wiring(h, budget_pages, &res)`（`res: reclaimed_pages/scanned_chunks`）为唯一树级回收驱动；内部用公共 CLOCK helper，宿主类型只管 eligibility 与单页动作；外部安排压力/预算/生命周期与外围锁/读写信号量；`sync` 留作写回机制，旧 `evict` 槽收口；`private_file_t` 跳过 BORROWED alias，源 inode 跳过 `borrow_count>0`；`map_count>0` 首版跳过。 |
+| 16 | 全局预算与停止条件（2026-12-21） | 低水位唤醒、高水位停止，无压力不调用；`target = max(0, high_free - free)`；`budget_pages = min(remaining_target, batch)` 是全局缺口上限不是每树配额；`mem_wiring` 严格不超预算（多页 chunk 按 4K 折算）；分批轮转树并每轮后重采水位。 |
+| 17 | 回收优先级 / 防过度换出（2026-12-21） | 按 `tree.reclaim_policy` 轮次：clean 文件页 drop → dirty 文件页 sync+drop → `swapout` 最后；swap 槽纳入预算（无槽页留 RESIDENT、不杀进程，OOSwap 不是独立 kill 事件，OOM 看 RAM+swap 真耗尽）；per-tree 游标不回头重扫、`kAccessed` 二次机会、`scanned_chunks` 大而回收 0 的树本轮跳过并推进游标。 |
 
 ### 14.2 待拍板
 
