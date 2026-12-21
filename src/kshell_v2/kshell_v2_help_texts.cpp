@@ -687,6 +687,33 @@ const kshell_v2_help_t g_help_texts[] = {
       "    dump 不弹确认（文件名带盐、空间闸门在 open 之前；一条命令即触发）；\n"
       "    list / vol / close / handles / stat / read / pread / seek / mkdir / sync 不需要。" },
 
+    // ── 0.2.3 阶段 4：swapon / swapstat（bdev_kshell_commands.cpp）──
+    { "swapon",
+      "swapon <path>\n"
+      "  示例: swapon /dev/nvme0n1p3",
+      "按 VFS 路径启用一个 Linux 兼容 swap 分区（最小运行期入口，不自动回收）。\n"
+      "  · 路径解析后 S_IFBLK 节点按 i_rdev 重定向到共享 bdev inode，由 bdev\n"
+      "    inode 的 swapon 回调只读校验分区首 4096B：必须为 Linux swap\n"
+      "    （\"SWAPSPACE2\" @4086、version==1 @1024、last_page 合理）；RavenFS v2.0 /\n"
+      "    ext / ntfs / btrfs 等任何非 swap FS 与 tmpfs 普通文件一律拒绝。\n"
+      "  · 成功后构造单 interval 链表调用 swap_storage_t::swapon：写/校验槽 0 的\n"
+      "    8B 引擎头（位于 Linux bootbits 0..7，不碰 Linux 头字段）、分配 area_id、\n"
+      "    向 global_swap_storages 发布并登记 gendisk 区间 claim；重叠/资源失败\n"
+      "    整体回滚（-EBUSY/-EEXIST/-ENOMEM/-EIO/-EINVAL）。\n"
+      "  · 只做启用，不启动 kswapd/自动换出/换入；swapoff 运行期入口后续切片再做。\n"
+      "  · 失败返回负 errno（-ENOENT/-ENODEV/-EINVAL/-EOPNOTSUPP/-EBUSY/-EEXIST 等）。" },
+
+    { "swapstat",
+      "swapstat\n"
+      "  （无参数）",
+      "只读打印 active swap storage 状态（0.2.3 阶段 4 最小观测）。\n"
+      "  · 无 active storage：打印 active=0。\n"
+      "  · 有 active：逐 area 打印\n"
+      "    area_id=<n> active=1 total_slots=<n> free_slots=<n> swapped_chunks=<n>\n"
+      "    swap_in_pages=<n> swap_out_pages=<n>（读取 global_swap_storages 指针快照，\n"
+      "    再逐个 storage.lock 快照字段；不嵌套锁、不分配）。\n"
+      "  · 阶段 7 再接 vm_stat 全局计数器与 meminfo VM 段。" },
+
     // ── kshell 日志卷（rfs_log_kshell.cpp）──
     { "log",
       "log status\n"

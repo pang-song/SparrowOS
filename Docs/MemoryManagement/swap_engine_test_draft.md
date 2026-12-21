@@ -10,6 +10,11 @@
 > 已落地并通过 L0/L1 宿主测试（`swap_core_host_test` / `swap_engine_host_test`）；
 > 阶段 4 落地统一状态释放分派（`chunk_release.cpp`）与对应宿主测试
 > `phase4_release_host_test`（SWAPPED 还槽、in-flight defer/wait、BORROWED 归还、sweep）；
+> swapon 入口/防呆/窗口 claim 由 `phase4_swapon_host_test` 覆盖（VFS `vfs_swapon` →
+> bdev inode 回调 → Linux swap 头校验 → `swap_storage_t::swapon`；拒绝 RavenFS/
+> ext/ntfs/btrfs；重叠/重复回滚；`bdev_unregister` claim busy），TCG 冒烟走
+> `scripts/run/run-ci.sh --cmd 'swapon /dev/nvme0n1p3' --cmd 'swapstat' --cmd
+> 'swapon /dev/nvme0n1p2'`；
 > tmpfs `h3F/h3G` 补 SWAPPED 有效槽编码与忙页延迟断言。`content_tree.page_wait`/
 > `reclaim_policy`/`mem_wiring`、PTE A/D 收割 helper 已落骨架（阶段 2/5 续）；
 > `swapoff` 目前只落空 storage 注销路径（非空/in-flight 返回 `-EBUSY`），对应 OFF

@@ -10,9 +10,15 @@
 #include <cerrno>
 #include "shell/kshell_v2.h"
 #include "shell/kshell_commands.h"
+#include "shell/kshell_cwd.h"
 #include "log/exec_log_slice.h"
 #include "util/OS_utils.h"
+#include "user/uproc.h"
 #include "fs/bdev/bdev.h"
+#include "ummu/swap.hpp"
+#include "vfs/kshell_view.h"
+#include "vfs/open.h"
+#include "vfs/view.h"
 
 namespace {
 
@@ -20,6 +26,15 @@ bool tok_is(const token_t& t, const char* s)
 {
     const size_t n = static_cast<size_t>(strlen_in_kernel(s));
     return t.len == n && strcmp_in_kernel(t.str, s, static_cast<uint32_t>(n)) == 0;
+}
+
+bool copy_token_path(const token_t& tk, char* dst, size_t cap)
+{
+    if (tk.str == nullptr || dst == nullptr || cap == 0) return false;
+    if (tk.len == 0 || tk.len >= cap) return false;
+    for (size_t i = 0; i < tk.len; ++i) dst[i] = tk.str[i];
+    dst[tk.len] = '\0';
+    return true;
 }
 
 void print_one(exec_log_slice& out, const char* key, uint64_t v)
@@ -67,9 +82,79 @@ int cmd_bdevstat(const line_t* line, exec_log_slice& out)
 }
 
 
+/* ── swapon / swapstat（0.2.3 阶段 4 最小运行期入口，research R7.5）──
+ * swapon 走 VFS vfs_swapon：路径解析 → S_IFBLK 重定向到共享 bdev inode →
+ * inode_ops::swapon 做 Linux swap 防呆 → swap_storage_t::swapon 登记
+ * gendisk 区间与 global_swap_storages；失败返回负 errno（handler 契约）。
+ * swapstat 只读 global 快照，无 active storage 打印 active=0。 */
+int cmd_swapon(const line_t* line, exec_log_slice& out)
+{
+    if (line == nullptr || line->token_count != 2) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] Usage: swapon <path>\n");
+        return -EINVAL;
+    }
+    char path[VFS_PATH_MAX];
+    if (!copy_token_path(line->tokens[1], path, sizeof(path))) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] swapon: invalid or too long path\n");
+        return -EINVAL;
+    }
+    vfs_view_t* view = vfs_kshell_view_borrow();
+    if (view == nullptr || view->root == nullptr) {
+        out.print(klog::level::ERROR, "swapon: no kshell view\n");
+        return -ENOENT;
+    }
+    const path_t* base = kshell_cwd::borrow();
+    const int rc = vfs_swapon(view, {base, path}, 0);
+    if (rc != 0) {
+        out.print(klog::level::ERROR, "swapon: %s: %s\n", path,
+                  uproc::errno_name(-rc));
+        return rc;
+    }
+    out.print(klog::level::INFO, "swapon: %s: enabled\n", path);
+    return 0;
+}
+
+int cmd_swapstat(const line_t* line, exec_log_slice& out)
+{
+    if (line == nullptr || line->token_count != 1) {
+        out.print(klog::level::ERROR, "[ERROR] Usage: swapstat\n");
+        return -EINVAL;
+    }
+    swap_storage_status_t st[SWAP_MAX_STORAGES];
+    uint32_t n = 0;
+    const int rc = swap_global_status_snapshot(st, SWAP_MAX_STORAGES, &n);
+    if (rc != 0) {
+        out.print(klog::level::ERROR, "swapstat: snapshot failed rc=%d\n", rc);
+        return rc;
+    }
+    if (n == 0) {
+        out.print(klog::level::INFO, "active=0\n");
+        return 0;
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        out.print(klog::level::INFO,
+                  "area_id=%u active=1 total_slots=%llu free_slots=%llu "
+                  "swapped_chunks=%llu swap_in_pages=%llu swap_out_pages=%llu\n",
+                  (unsigned)st[i].area_id,
+                  (unsigned long long)st[i].total_slots,
+                  (unsigned long long)st[i].free_slots,
+                  (unsigned long long)st[i].swapped_chunks,
+                  (unsigned long long)st[i].swap_in_pages,
+                  (unsigned long long)st[i].swap_out_pages);
+    }
+    return 0;
+}
+
+
 const kshell_v2_cmd_t g_bdevstat_v2_command_table[] = {
     {"bdevstat", "Read-only bdev counters <bdevstat [reset]>",
         cmd_bdevstat, command_risk_level_t::SAFE, false},
+    {"swapon", "Enable Linux swap partition at VFS path <swapon <path>>",
+        cmd_swapon, command_risk_level_t::WARNING, false},
+    {"swapstat", "Read-only swap storage status <swapstat>",
+        cmd_swapstat, command_risk_level_t::SAFE, false},
 };
 
 } // namespace

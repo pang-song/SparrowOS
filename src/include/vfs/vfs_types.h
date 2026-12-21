@@ -153,6 +153,19 @@ struct inode_ops {
      *     （按 LockDiscipline.md 登记）；重复执行须安全（幂等）。
      * 成功插入后由 inode_host 置 chunk 的 kUptodate。 */
     int (*readpage_paddr)(inode_t* ino, uint64_t page_off, phyaddr_t pa);
+
+    /* ── 0.2.3 阶段 4（research R7.1）：启用该 inode 背衬的 swap 窗口 ──
+     * 仅块设备（S_IFBLK 节点由 VFS 按 i_rdev 重定向到共享 bdev inode 后调用
+     * 其 i_op->swapon）或后续 swapfile 后端实现；tmpfs/普通文件 nullptr =
+     * 不支持（VFS 翻 -EOPNOTSUPP）。
+     * 调用上下文：VFS 路径解析后持有有效 inode 引用、线程态 IF=1、不持任何
+     * VFS/自旋锁（回调可睡眠/做 kblk I/O）；flags 预留必须为 0（未定义位
+     * 返回 -EINVAL）。
+     * 返回：0 成功；负 errno（-EINVAL 参数/格式非法；-ENODEV 无块设备窗口；
+     * -EOPNOTSUPP 不支持；-EBUSY/-EEXIST 窗口重叠；-ENOMEM 资源不足；
+     * -EIO 读盘失败）。FS 防呆（只接受 Linux 兼容 swap 分区，拒绝 RavenFS
+     * v2.0/ext/ntfs/btrfs 等）归本回调层，不归 swap 引擎。 */
+    int (*swapon)(inode_t* ino, uint64_t flags);
 };
 
 struct file_ops {

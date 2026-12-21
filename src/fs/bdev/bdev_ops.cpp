@@ -18,9 +18,11 @@
 #include <stdint.h>
 
 #include "abi/usercall_abi.h"   /* errno V */
+#include "fs/bdev/swap_header.h" /* Linux swap 分区头只读校验（R7.4） */
 #include "memory/FreePagesAllocator.h"
 #include "memory/main_phyaddr_access_window.h" /* PHYACC_VA */
 #include "ummu/host.h"
+#include "ummu/swap.hpp"        /* swap_storage_t / swap_interval_t */
 #include "util/lock.h"
 #include "vfs/writeback.h"      /* vfs_host_writeback_range */
 #include "vfs/file.h"
@@ -216,6 +218,79 @@ int64_t bdev_read_kernel(inode_t* ino, uint64_t off, void* kbuf, uint64_t len)
     return static_cast<int64_t>(done);
 }
 
+/* ── 0.2.3 阶段 4（research R7.1）：bdev inode 的 swapon 回调 ──
+ * 防呆 owner：只接受 Linux 兼容 swap 分区（首 4096B magic "SWAPSPACE2" @4086 +
+ * version==1 @1024 + 合理 last_page），显式拒绝 RavenFS v2.0 / ext / ntfs /
+ * btrfs（以及任何非 swap FS）。只读校验，不写 Linux 头、不自动格式化；引擎
+ * 8B 头由 swap_storage_t::swapon 写入/校验。成功后 storage 对象常驻（swapoff
+ * 运行期入口本阶段不做，后续接入时释放；失败删对象无残留）。
+ * 调用上下文：VFS vfs_swapon 路径，线程态 IF=1、不持任何 VFS/自旋锁。 */
+int bdev_swap_swapon(inode_t* ino, uint64_t flags)
+{
+    if (ino == nullptr || ino->host.klass != CONTENT_BLOCK) {
+        return -static_cast<int>(EINVAL);
+    }
+    if (flags != 0) return -static_cast<int>(EINVAL);
+    bdev_entry_t* e = bdev_i(ino)->entry;
+    if (e == nullptr || e->disk == nullptr || !e->whole.bound()) {
+        return -static_cast<int>(ENODEV);
+    }
+    const uint32_t lbs = e->lbs;
+    if (lbs == 0 || lbs > 4096u || (4096u % lbs) != 0u) {
+        return -static_cast<int>(EINVAL);
+    }
+    if (e->capacity_bytes < 2ull * swap_header::kPageBytes ||
+        (e->capacity_bytes & (swap_header::kPageBytes - 1u)) != 0) {
+        return -static_cast<int>(EINVAL);
+    }
+    const uint64_t pages = e->capacity_bytes / swap_header::kPageBytes;
+    const uint64_t read_lbas = swap_header::kPageBytes / lbs;
+
+    phyaddr_t bounce = 0;
+    const int arc = FreePagesAllocator::alloc(
+        swap_header::kPageBytes, BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned,
+        &bounce);
+    if (arc < 0 || bounce == 0) return -static_cast<int>(ENOMEM);
+
+    kblk::pbuf_t pbuf{bounce, swap_header::kPageBytes};
+    const kblk::status st = e->whole.read(0, read_lbas, pbuf);
+    int rc = 0;
+    if (st != kblk::status::ok) {
+        rc = -static_cast<int>(EIO);
+    } else {
+        const uint8_t* page = reinterpret_cast<const uint8_t*>(
+            static_cast<uintptr_t>(PHYACC_VA(bounce)));
+        uint64_t hdr_pages = 0;
+        if (!swap_header::validate_linux_swap(page, swap_header::kPageBytes,
+                                              e->capacity_bytes, &hdr_pages) ||
+            hdr_pages != pages) {
+            rc = -static_cast<int>(EINVAL);
+        }
+    }
+    (void)FreePagesAllocator::free(bounce, swap_header::kPageBytes,
+                                   /*exact=*/true);
+    if (rc != 0) return rc;
+
+    swap_storage_t* stg = new swap_storage_t();
+    if (stg == nullptr) return -static_cast<int>(ENOMEM);
+
+    Ktemplats::list_doubly<swap_interval_t> intervals;
+    swap_interval_t iv{};
+    iv.blk = &e->whole;
+    iv.pages_count = pages;
+    iv.in_blk_base_lba = 0;   /* 窗口内相对 LBA；block_device 提交时平移 start_lba */
+    if (!intervals.push_back(iv)) {
+        delete stg;
+        return -static_cast<int>(ENOMEM);
+    }
+    rc = stg->swapon(intervals, 256);
+    if (rc != 0) {
+        delete stg;
+        return rc;
+    }
+    return 0;
+}
+
 } // namespace
 
 /* ── inode_ops / file_ops 表（追加字段按声明顺序；bdev 不实现 truncate/fallocate）── */
@@ -223,6 +298,7 @@ namespace {
 const inode_ops g_bdev_inode_ops = {
     .read_kernel    = bdev_read_kernel,
     .readpage_paddr = bdev_readpage_paddr_entry,
+    .swapon         = bdev_swap_swapon,
 };
 
 const file_ops g_bdev_file_ops = {

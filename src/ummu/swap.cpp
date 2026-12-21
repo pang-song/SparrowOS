@@ -254,6 +254,50 @@ extern "C" int swap_engine_release_slot_for_area(uint8_t area_id, uint8_t order,
     return st->release_swapped_slot(order, base_slot);
 }
 
+void swap_storage_t::status_snapshot(swap_storage_status_t* out)
+{
+    if (out == nullptr) return;
+    spinlock_interrupt_about_guard g(lock);
+    out->area_id = area_id_;
+    out->active = active_;
+    out->total_slots = pages_count_;
+    out->free_slots = free_slots_;
+    out->swapped_chunks = in_storage_chunks_;
+    out->swap_in_pages = swap_in_pages_;
+    out->swap_out_pages = swap_out_pages_;
+}
+
+int swap_global_status_snapshot(swap_storage_status_t* out, uint32_t cap,
+                                uint32_t* out_count)
+{
+    if (out == nullptr || out_count == nullptr || cap == 0) return -EINVAL;
+    *out_count = 0;
+
+    swap_storage_t* ptrs[SWAP_MAX_STORAGES] = {};
+    uint32_t total = 0;
+    {
+        spinlock_interrupt_about_guard g(global_swap_storages_lock);
+        for (uint32_t i = 0; i < SWAP_MAX_STORAGES; ++i) {
+            if (global_swap_storages[i] != nullptr)
+                ptrs[total++] = global_swap_storages[i];
+        }
+    }
+
+    uint32_t written = 0;
+    for (uint32_t i = 0; i < total; ++i) {
+        swap_storage_status_t st{};
+        ptrs[i]->status_snapshot(&st);
+        if (!st.active) continue;
+        if (written >= cap) {
+            *out_count = written;
+            return -ENOSPC;
+        }
+        out[written++] = st;
+    }
+    *out_count = written;
+    return 0;
+}
+
 int swap_storage_t::resolve_interval(uint64_t slot,
                                      kblk::block_device** out_blk,
                                      uint64_t* out_lba,

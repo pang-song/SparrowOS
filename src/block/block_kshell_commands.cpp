@@ -28,6 +28,7 @@
 #include "util/OS_utils.h"                  // strlen_in_kernel / strcmp_in_kernel
 #include "block_device.hpp"
 #include "gpt.h"                            // kblk::gpt 只读解析（GPT + 分区项）
+#include "fs/bdev/swap_header.h"            // Linux swap 头只读校验（与 bdev swapon 同源）
 #include "arch/x86_64/core_hardwares/NVMe/NVMe_surface.h"
 #include "memory/FreePagesAllocator.h"
 #include "memory/phyaddr_accessor.h"
@@ -39,13 +40,13 @@ constexpr uint64_t kRdMaxLbas  = 64;    ///< 单次读上限（LBA 数），超�
 constexpr uint32_t kDumpBytes  = 64;    ///< 十六进制窗口：前 64 字节
 constexpr uint64_t kPageBytes  = 0x1000;
 
-// Linux swap 头（PAGE_SIZE = 4096 的那套布局）：魔数在 PAGE_SIZE-10。
-constexpr uint64_t kSwapProbeBytes    = 4096;
-constexpr uint32_t kSwapMagicOffset   = 4086;   ///< "SWAPSPACE2"
-constexpr uint32_t kSwapVersionOffset = 1024;
-constexpr uint32_t kSwapLastPageOffset = 1028;
-constexpr uint32_t kSwapUuidOffset    = 1036;
-constexpr uint32_t kSwapUuidBytes     = 16;
+// Linux swap 头（PAGE_SIZE = 4096 的那套布局）：与 bdev swapon 共用同一组偏移。
+constexpr uint64_t kSwapProbeBytes    = swap_header::kPageBytes;
+constexpr uint32_t kSwapMagicOffset   = swap_header::kMagicOffset;
+constexpr uint32_t kSwapVersionOffset = swap_header::kVersionOffset;
+constexpr uint32_t kSwapLastPageOffset = swap_header::kLastPageOffset;
+constexpr uint32_t kSwapUuidOffset    = swap_header::kUuidOffset;
+constexpr uint32_t kSwapUuidBytes     = swap_header::kUuidBytes;
 
 bool tok_is(const token_t& t, const char* s)
 {
@@ -350,22 +351,18 @@ void blk_swap(const line_t* line, exec_log_slice& out)
     }
 
     const uint8_t* buf = (const uint8_t*)PHYACC_VA(pa);
-    static const char kMagic[] = "SWAPSPACE2";
-    bool magic_ok = true;
-    for (uint32_t i = 0; i < 10; ++i) {
-        if (buf[kSwapMagicOffset + i] != (uint8_t)kMagic[i]) { magic_ok = false; break; }
-    }
-    const uint32_t version = le32(buf + kSwapVersionOffset);
-    if (!magic_ok || version != 1u) {
+    const uint32_t version = swap_header::le32(buf + kSwapVersionOffset);
+    if (!swap_header::is_linux_swap_signature(buf, kSwapProbeBytes)) {
         out.print(klog::level::ERROR,
                   "not a linux swap: magic=%s version=%u (lba=%llu)\n",
-                  magic_ok ? "ok" : "missing", (unsigned)version,
+                  version == swap_header::kLinuxVersion ? "ok" : "missing",
+                  (unsigned)version,
                   (unsigned long long)first);
         (void)FreePagesAllocator::free(pa, alloc_bytes);
         return;
     }
 
-    const uint64_t last_page = le32(buf + kSwapLastPageOffset);
+    const uint64_t last_page = swap_header::le32(buf + kSwapLastPageOffset);
     char uuid[33];
     static const char hex[] = "0123456789abcdef";
     for (uint32_t i = 0; i < 16; ++i) {
@@ -447,14 +444,9 @@ swap_probe_t probe_swap_header(kblk::block_device& dev, uint64_t first_lba,
     }
 
     const uint8_t* buf = (const uint8_t*)PHYACC_VA(pa);
-    static const char kMagic[] = "SWAPSPACE2";
-    bool magic_ok = true;
-    for (uint32_t i = 0; i < 10; ++i) {
-        if (buf[kSwapMagicOffset + i] != (uint8_t)kMagic[i]) { magic_ok = false; break; }
-    }
     r.ok = true;
-    r.magic = magic_ok;
-    r.version = le32(buf + kSwapVersionOffset);
+    r.magic = swap_header::is_linux_swap_signature(buf, kSwapProbeBytes);
+    r.version = swap_header::le32(buf + kSwapVersionOffset);
     (void)FreePagesAllocator::free(pa, alloc_bytes);
     return r;
 }

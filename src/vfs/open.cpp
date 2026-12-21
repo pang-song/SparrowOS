@@ -68,6 +68,10 @@
  * -ENODEV（无 bdev 注册表 = 任何 rdev 都未登记）处理。 */
 extern int bdev_open_node(inode_t* node_inode, uint32_t flags, file_t** out)
     __attribute__((weak));
+/* 0.2.3 阶段 4：S_IFBLK swapon 重定向到共享 bdev inode（同上 weak 口径，
+ * 不链 Bdev_module 的 VFS/宿主单测缺省按 -ENODEV）。 */
+extern int bdev_lookup_inode(uint32_t rdev, inode_t** out)
+    __attribute__((weak));
 
 namespace {
 
@@ -945,6 +949,55 @@ int vfs_statfs(vfs_view_t* view, const path_t* base, const char* path,
     ret = sop->statfs(sb, out);
     path_put(p);
     return ret;
+}
+
+/* ═══════════════════════════ swapon（阶段 4）═══════════════════════════ */
+
+int vfs_swapon(vfs_view_t* view, const vfs_path_at_t& at, uint64_t flags)
+{
+    if (view == nullptr || at.path == nullptr || at.path[0] == '\0') {
+        return vfs_err(EINVAL);
+    }
+    if (flags != 0) return vfs_err(EINVAL);
+
+    path_t p{};
+    int ret = vfs_path_walk(view, at, 0, &p);
+    if (ret != 0) return ret;
+    inode_t* ino = p.dentry ? p.dentry->d_inode : nullptr;
+    if (ino == nullptr) {
+        path_put(p);
+        return vfs_err(ENOENT);
+    }
+
+    if (SPARROW_S_ISBLK(ino->i_mode)) {
+        const uint32_t rdev = ino->i_rdev;
+        path_put(p);   /* 只借节点取 rdev；回调走共享 bdev inode */
+        if (bdev_lookup_inode == nullptr) return vfs_err(ENODEV);
+        inode_t* bino = nullptr;
+        const int lr = bdev_lookup_inode(rdev, &bino);
+        if (lr < 0) return lr;
+        if (bino == nullptr) return vfs_err(ENODEV);
+        const inode_ops* iop = bino->i_op;
+        const int rc = (iop != nullptr && iop->swapon != nullptr)
+                           ? iop->swapon(bino, flags)
+                           : vfs_err(EOPNOTSUPP);
+        vfs_inode_put(bino);
+        return rc;
+    }
+
+    if (SPARROW_S_ISREG(ino->i_mode)) {
+        vfs_inode_get(ino);
+        path_put(p);
+        const inode_ops* iop = ino->i_op;
+        const int rc = (iop != nullptr && iop->swapon != nullptr)
+                           ? iop->swapon(ino, flags)
+                           : vfs_err(EOPNOTSUPP);
+        vfs_inode_put(ino);
+        return rc;
+    }
+
+    path_put(p);
+    return vfs_err(EOPNOTSUPP);
 }
 
 /* ═══════════════════════════════ fsync ═══════════════════════════════════ */

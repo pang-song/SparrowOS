@@ -307,7 +307,9 @@ int bdev_register_impl(kblk::gendisk* disk, uint64_t start_lba,
     }
     const uint64_t cap_bytes = nr_lbas * static_cast<uint64_t>(lbs);
 
-    /* 重复登记检查（同一 gendisk 的同一窗口）；分区窗口与整盘窗口可共存。 */
+    /* 注意（research R7.3 / 阶段 4）：/dev 整盘与 GPT 分区 entry 天然窗口重叠，
+     * 因此 bdev_register 只是节点发现条目，**不**向 gendisk 区间登记树写 claim；
+     * 真正的数据占用 claim（swap 等）由使用方在 swapon/挂载点登记。 */
     {
         spinlock_interrupt_about_guard g(g_bdev_table_lock);
         for (auto it = g_bdev_list.begin(); it != g_bdev_list.end(); ++it) {
@@ -520,6 +522,13 @@ int bdev_unregister(uint32_t rdev)
                     });
             }
         }
+    }
+    /* 阶段 4（R7.3）：entry 窗口若被数据占用 claim（如 swap）覆盖，拒绝注销，
+     * 防止释放 bdev_entry_t 后 swap_interval_t.blk 悬空。窗口树是叶锁，在
+     * 放掉 g_bdev_table_lock 后单独检查，不与之嵌套。 */
+    if (!busy && e->disk != nullptr &&
+        e->disk->window_overlaps(e->whole.start_lba(), e->whole.nr_lbas())) {
+        busy = true;
     }
 
     if (busy) {

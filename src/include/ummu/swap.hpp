@@ -330,6 +330,10 @@ public:
      * 调用方不得持 storage.lock/host.lock；未 active 返回 -EINVAL。 */
     int release_swapped_slot(uint8_t order, uint64_t base_slot);
 
+    /* 0.2.3 阶段 4：只读状态快照（kshell swapstat / 对账）；内部取 storage.lock
+     * 拷贝字段，不持锁输出、不分配。 */
+    void status_snapshot(struct swap_storage_status_t* out);
+
 private:
     /*
      * 槽域分配引擎：BCB_fnd_V5 外层包装（不直接暴露给调用方）。
@@ -413,6 +417,24 @@ private:
     /* 保护本 storage 的槽域/池/计数器/状态；不与 host.lock 嵌套，不跨 I/O。 */
     spinlock_cpp_t lock;
 };
+
+/* ── 只读状态观测（0.2.3 阶段 4，swapstat 最小口径）────────────────── */
+struct swap_storage_status_t {
+    uint8_t  area_id = 0xFF;
+    bool     active = false;
+    uint64_t total_slots = 0;       /* pages_count_（含槽 0 保留头） */
+    uint64_t free_slots = 0;
+    uint64_t swapped_chunks = 0;    /* in_storage_chunks_ */
+    uint64_t swap_in_pages = 0;
+    uint64_t swap_out_pages = 0;
+};
+
+/* 快照全部 active storage（最多 cap 条）：先在 global 叶锁内拷指针数组并
+ * 放锁，再逐个取 storage->lock 快照（两把叶锁不嵌套）；不分配、不打印。
+ * 返回：0 成功（out_count 写实际条数，可 0）；-EINVAL 参数非法；
+ * -ENOSPC cap 不足以容纳 active 条数（已写部分仍有效）。 */
+int swap_global_status_snapshot(swap_storage_status_t* out, uint32_t cap,
+                                uint32_t* out_count);
 
 /* ── 全局 storage 表 ─────────────────────────────────────────────────── */
 

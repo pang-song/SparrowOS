@@ -127,6 +127,25 @@ int vfs_set_owner(vfs_view_t* view, const vfs_path_at_t& at,
 int vfs_truncate(vfs_view_t* view, const path_t* base, const char* path,
                  uint64_t size);
 
+/* ── 按路径启用 swap 窗口（0.2.3 阶段 4，research R7.1）──
+ * 解析 path 得到 inode：
+ *   · S_IFBLK 节点：取 i_rdev → weak bdev_lookup_inode(rdev) 取共享 bdev inode
+ *     （不直接调 tmpfs 节点的 i_op），再调 bdev inode 的 i_op->swapon；
+ *     未登记 rdev → -ENODEV；不持任何 VFS/自旋锁调回调（回调可睡眠/kblk）。
+ *   · S_IFREG：直接调该 inode 的 i_op->swapon（tmpfs nullptr → -EOPNOTSUPP；
+ *     swapfile over RavenFS 留 0.2.6）。
+ *   · 其他类型 → -EOPNOTSUPP；flags 非 0 → -EINVAL。
+ * 返回：0 成功；负 errno（路径/参数错误、-ENODEV、-EOPNOTSUPP、后端透传）。
+ * 不启动自动回收、不写 swapoff 运行期入口。 */
+int vfs_swapon(vfs_view_t* view, const vfs_path_at_t& at, uint64_t flags);
+
+/* R7 命名的绝对/相对根路径便利重载（base=nullptr，按 view 根解析）。 */
+inline int vfs_swapon(vfs_view_t* view, const char* path, uint64_t flags)
+{
+    const vfs_path_at_t at{nullptr, path};
+    return vfs_swapon(view, at, flags);
+}
+
 /* ── 按路径预分配 / 打洞（M6-1）──
  * 语义（后续 syscall 用 fd 包一层即可）：
  *   · mode 白名单：0、FALLOC_FL_KEEP_SIZE、FALLOC_FL_PUNCH_HOLE|KEEP_SIZE；

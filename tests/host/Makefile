@@ -146,6 +146,7 @@ clean:
 	rm -f swap_engine_host_test swap_engine_host_test.o ../../src/ummu/swap.o ../../src/ummu/chunk_release.o \
 	      ../../src/block/kblk_gendisk_windows.o
 	rm -f phase4_release_host_test phase4_release_host_test.o
+	rm -f phase4_swapon_host_test phase4_swapon_host_test.o
 	rm -f s1_host_state_test s1_host_state_test.o ../../src/vfs/writeback.o
 	rm -f bdev_host_test bdev_host_test.o ../../src/fs/bdev/bdev_registry.o ../../src/fs/bdev/bdev_host.o ../../src/fs/bdev/bdev_ops.o
 	rm -f bdev_vfs_host_test bdev_vfs_host_test.o
@@ -532,6 +533,44 @@ run_phase4_release_host: phase4_release_host_test
 .PHONY: run_phase4_release_host
 
 # ────────────────────────────────────────────────────────────────
+# phase4_swapon_host_test — 0.2.3 阶段 4 swapon 入口/防呆/窗口 claim 验收
+#   覆盖 vfs_swapon 路径解析、bdev swapon Linux swap 防呆（拒 RavenFS/ext/
+#   ntfs/btrfs）、swap_storage swapon 启用/engine header/status snapshot、
+#   gendisk claim 重叠/重复回滚、bdev_unregister claim busy 保护。
+# ────────────────────────────────────────────────────────────────
+P4_SWAPON_OBJS = phase4_swapon_host_test.o host_inode_stubs.o \
+                 ../../src/ummu/chunk_release.o ../../src/ummu/swap.o \
+                 ../../src/ummu/ummu.o ../../src/memory/BCB_fnd_V5.o \
+                 $(SWAP_KBLK_OBJS) \
+                 ../../src/fs/bdev/bdev_registry.o ../../src/fs/bdev/bdev_host.o \
+                 ../../src/fs/bdev/bdev_ops.o \
+                 ../../src/fs/tmpfs/super.o ../../src/fs/tmpfs/inode.o \
+                 ../../src/fs/tmpfs/dir.o ../../src/fs/tmpfs/namei.o \
+                 ../../src/fs/tmpfs/symlink.o ../../src/fs/tmpfs/pages.o \
+                 ../../src/vfs/object.o ../../src/vfs/inode_host.o \
+                 ../../src/vfs/inode_read.o $(VFS_PRIV_OBJS) \
+                 ../../src/vfs/writeback.o \
+                 ../../src/vfs/dcache.o ../../src/vfs/namei.o ../../src/vfs/open.o \
+                 ../../src/vfs/namespace.o ../../src/vfs/inode_hash.o \
+                 ../../src/vfs/view.o ../../src/vfs/mount.o ../../src/vfs/readdir.o \
+                 ../../src/vfs/cwd.o ../../src/vfs/fd_table.o \
+                 ../../src/utils/lock.o ../../src/utils/os_utils_portable_min.o
+
+phase4_swapon_host_test.o: phase4_swapon_host_test.cpp $(VFS_HDRS) $(UMMU_HDRS) \
+                           $(wildcard ../../src/include/fs/bdev/*.h) $(TMPFS_HDRS) \
+                           kblk_fake_disk.h
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+phase4_swapon_host_test: $(P4_SWAPON_OBJS)
+	$(CXX) -o $@ $(P4_SWAPON_OBJS) $(LDFLAGS)
+
+phase4_swapon_host_test: CXXFLAGS += -std=c++23
+run_phase4_swapon_host: phase4_swapon_host_test
+	./phase4_swapon_host_test
+
+.PHONY: run_phase4_swapon_host
+
+# ────────────────────────────────────────────────────────────────
 # s1_host_state_test — 0.2.2.5 S1 状态位 / PTE D 扫描 / 回写驱动验收
 #   覆盖 B-H04（writable map 接口层标脏）、B-H05（fake AS scan_clear_pte_dirty
 #   编排：换算/dirty/清 D/TLB/批量 cursor/大页错误）、B-H06（回写状态机）、
@@ -573,10 +612,13 @@ bdev_host_test.o: bdev_host_test.cpp $(BDEV_HDRS) $(VFS_HDRS) $(UMMU_HDRS) kblk_
 
 BDEV_KBLK_OBJS = ../../src/block/kblk_status.o ../../src/block/kblk_bio.o \
                  ../../src/block/kblk_block_device.o ../../src/block/kblk_gendisk_window.o \
+                 ../../src/block/kblk_gendisk_windows.o \
                  ../../src/block/kblk_gendisk_split.o ../../src/block/kblk_gendisk_pump.o
+BDEV_SWAP_DEPS = ../../src/ummu/swap.o ../../src/memory/BCB_fnd_V5.o \
+                 ../../src/utils/os_utils_portable_min.o
 BDEV_TEST_OBJS = bdev_host_test.o host_inode_stubs.o \
                  ../../src/fs/bdev/bdev_registry.o ../../src/fs/bdev/bdev_host.o \
-                 ../../src/fs/bdev/bdev_ops.o $(BDEV_KBLK_OBJS) \
+                 ../../src/fs/bdev/bdev_ops.o $(BDEV_SWAP_DEPS) $(BDEV_KBLK_OBJS) \
                  ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
                  $(VFS_PRIV_OBJS) ../../src/vfs/writeback.o ../../src/vfs/dcache.o \
                  ../../src/vfs/namei.o ../../src/vfs/open.o ../../src/vfs/namespace.o \
@@ -602,7 +644,7 @@ bdev_vfs_host_test.o: bdev_vfs_host_test.cpp $(BDEV_HDRS) $(VFS_HDRS) $(UMMU_HDR
 
 BDEV_VFS_TEST_OBJS = bdev_vfs_host_test.o host_inode_stubs.o \
                  ../../src/fs/bdev/bdev_registry.o ../../src/fs/bdev/bdev_host.o \
-                 ../../src/fs/bdev/bdev_ops.o $(BDEV_KBLK_OBJS) \
+                 ../../src/fs/bdev/bdev_ops.o $(BDEV_SWAP_DEPS) $(BDEV_KBLK_OBJS) \
                  ../../src/fs/tmpfs/super.o ../../src/fs/tmpfs/inode.o ../../src/fs/tmpfs/dir.o \
                  ../../src/fs/tmpfs/namei.o ../../src/fs/tmpfs/symlink.o ../../src/fs/tmpfs/pages.o \
                  ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
@@ -630,7 +672,8 @@ bdev_nvme_fixture_host_test.o: bdev_nvme_fixture_host_test.cpp $(BDEV_HDRS) $(VF
 
 BDEV_FIX_TEST_OBJS = bdev_nvme_fixture_host_test.o host_inode_stubs.o \
                  ../../src/fs/bdev/bdev_registry.o ../../src/fs/bdev/bdev_host.o \
-                 ../../src/fs/bdev/bdev_ops.o ../../src/fs/bdev/bdev_nodes.o $(BDEV_KBLK_OBJS) \
+                 ../../src/fs/bdev/bdev_ops.o ../../src/fs/bdev/bdev_nodes.o \
+                 $(BDEV_SWAP_DEPS) $(BDEV_KBLK_OBJS) \
                  ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
                  $(VFS_PRIV_OBJS) ../../src/vfs/writeback.o ../../src/vfs/dcache.o \
                  ../../src/vfs/namei.o ../../src/vfs/open.o ../../src/vfs/namespace.o \

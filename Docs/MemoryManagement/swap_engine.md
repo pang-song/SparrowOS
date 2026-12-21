@@ -25,9 +25,25 @@
 > deferred/-EAGAIN）；BORROWED 仅经 `retire_borrowed` 归还源 borrow_count 后删除 alias。
 > 已覆盖 `pure_mem_release`（改为锁外分派、锁内只摘链）、`ummu_proxy_sweep_holes`（busy
 > 跳过延迟）、tmpfs release/truncate/punch、private_file release、bdev free、writeback evict。
-> 宿主测试见 `tests/host/phase4_release_host_test.cpp` 与 `tmpfs_host_test.cpp` h3F/h3G；
-> `swapon` 入口与 kshell 命令见阶段 4 后续 commit 的记录。不自动回收（阶段 5/7 才接
-> `mem_wiring`/kswapd）。
+> 宿主测试见 `tests/host/phase4_release_host_test.cpp` 与 `tmpfs_host_test.cpp` h3F/h3G。
+>
+> 状态更新（0.2.3 阶段 4 swapon 入口）：VFS 追加 `inode_ops::swapon` 回调 +
+> `vfs_swapon(view, path, flags)`（S_IFBLK 经 `i_rdev` 重定向到共享 bdev inode；
+> REG 直调；tmpfs/目录 `-EOPNOTSUPP`）。`bdev_ops.cpp` 实现防呆回调：只读校验
+> 首 4096B Linux swap 头（`fs/bdev/swap_header.h` 与 `blk swap` 共用），接受
+> magic `"SWAPSPACE2"` + version==1 + last_page 合理，显式拒绝 RavenFS v2.0 /
+> ext / ntfs / btrfs 等非 swap FS；成功后构造单 interval 链表调用
+> `swap_storage_t::swapon`（引擎写/校验 8B 槽 0 头并登记 gendisk 区间 claim /
+> global_swap_storages / area_id）。`bdev_unregister` 在放 `g_bdev_table_lock`
+> 后检查 `gendisk::window_overlaps(e->whole)`，被 swap claim 覆盖的 entry 返回
+> `-EBUSY`；`/dev` 整盘/分区节点注册本身不写 claim（避免重叠夹具自冲突）。
+> kshell 新增 `swapon <path>`（WARNING）与 `swapstat`（只读，`active=0` 或逐
+> area 输出 total/free/swapped_chunks/swap_in/out_pages；实现
+> `swap_global_status_snapshot`）。宿主测试 `phase4_swapon_host_test` 覆盖
+> 合法/非法防呆、claim 重叠/重复回滚、bdev_unregister busy；TCG run-ci 冒烟
+> `swapon /dev/nvme0n1p3` 成功（total_slots=2097152）而 `/dev/nvme0n1p2`
+> （RavenFS）`EINVAL`。不自动回收（阶段 5/7 才接 `mem_wiring`/kswapd），不
+> 实现 swapoff 运行期入口（后续切片）。
 
 ---
 

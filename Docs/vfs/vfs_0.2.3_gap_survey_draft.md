@@ -10,6 +10,13 @@
 > 记录本身；被借用源页 `borrow_count>0` 最后尝试 swapout**。以 swap 设计与执行规划为准。
 > 未过编译 / 未过测试 / 未冷却；设计方一句话即可覆盖。本次为纯文档重写，未改代码，也未因本文重跑验证。
 >
+> 2026-12-22 阶段 4 状态补记：G7（释放分派缺 SWAPPED/busy 归槽）已落统一
+> `ummu_chunk_release`/`ummu_chunk_release_wait`（tmpfs/private/bdev/pure/sweep/
+> teardown 接线）；G14 的 `swapon` 运行期入口已落 VFS `inode_ops::swapon` +
+> `vfs_swapon` + bdev Linux swap 防呆 + gendisk claim + kshell `swapon`/`swapstat`
+> （`swapoff` 运行期入口与自动回收仍在后续阶段）。G4 换入、G8/G9 回收驱动、
+> G10 全局计数器等仍未落。
+>
 > 基准：`HEAD` = `86d75ea7`（2026-12-21，已含 0.2.2.5 S1–S5 与其后的顶层整改、群岛式多进程、
 > 调用号去 class 位、错误语言负 errno 迁移、kthread ABI 去架构绑定，以及 12-21 两份回收设计增补）。
 >
