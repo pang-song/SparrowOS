@@ -37,7 +37,8 @@
 >    `swapout`），同时声明脏页写回还是换出与 clean 页同行口径。树级回收统一由
 >    `content_host_ops::mem_wiring` 驱动（内部用公共 CLOCK 近似 helper 做候选扫描），
 >    外部只负责压力/预算/生命周期与外围锁、读写信号量；`private_file_t` 的
->    `BORROWED` alias 不参与换出，源 inode 侧跳过 `borrow_count>0` 的 chunk。
+>    `BORROWED` alias 记录本身不参与换出（源主会被遍历到）；被借用源页
+>    `borrow_count>0` 与 `map_count>0` 页同样可回收，前者最后尝试 swapout、后者走 unmap-first。
 >
 > 关联：
 > - `Docs/MemoryManagement/2026-12-04_对象化页面回收_draft.md`（host / handle / rmap /
@@ -469,7 +470,7 @@ miss 就地生成；RavenFS inode miss 走自己的 extent + 块 I/O + 页缓存
 | class | host | 背衬 | 默认 `reclaim_policy`（由树字段决定） |
 |---|---|---|---|
 | `ANON` | pure_mem_t | 无任何文件背衬（纯匿名） | `swapout` |
-| `PRIVATE_FILE` | private_file_t | 有 inode 背衬的私有写段（uelf RW），播种后 chunk 为私有 | `swapout`（仅 owned RESIDENT；BORROWED alias 跳过） |
+| `PRIVATE_FILE` | private_file_t | 有 inode 背衬的私有写段（uelf RW），播种后 chunk 为私有 | `swapout`（仅 owned RESIDENT；跳过 `state==BORROWED` 的别名记录） |
 | `INODE` | Inode | tmpfs 内存 / RavenFS 磁盘 | tmpfs 设 `swapout`；RavenFS 设 `writeback_drop` |
 | `BLOCK` | Inode | 块设备窗口 | `writeback_drop`（首轮可暂不回收） |
 
@@ -485,13 +486,15 @@ miss 就地生成；RavenFS inode miss 走自己的 extent + 块 I/O + 页缓存
   swap-out）。`sync` 保留为写回机制；旧 `evict` 单 chunk 槽与 `mem_wiring` 语义重叠，
   规划收口（不再作为 kswapd 的树级入口）。
 - 各宿主 eligibility 硬规则：
-  - `private_file_t` 只换出自己真正拥有的 owned RESIDENT 私有页；`BORROWED` alias
-    （`real_address` 为源 chunk*，不拥有帧）一律跳过，撤销/归还 borrow 归源 inode
-    的失效路径；
-  - 源 inode 的 `mem_wiring`（例如 tmpfs）跳过 `borrow_count > 0` 的 chunk，避免
-    换出/释放正被 private alias 只读借用的源帧；
-  - 任何宿主都跳过 `pin_count > 0`、在途 `WRITEBACK`/`SWAPOUT`/`SWAP_IN`/`FAULTING`
-    与 `map_count > 0`（unmap-first + TLB shootdown 协议落地前首版直接跳过映射页）。
+  - `private_file_t` 只换出自己真正拥有的 owned RESIDENT 私有页；`state==BORROWED`
+    的 alias 记录（`real_address` 为源 chunk*，不拥有帧）一律跳过，撤销/归还 borrow
+    归源 inode 的失效路径；源主会在其自身树中被遍历到；
+  - 源 inode 的 `mem_wiring`（例如 tmpfs）**不跳过** `borrow_count > 0` 的 chunk：
+    被只读借用的源页即使 `map_count != 0` 也必须可回收，只是在 `swapout` 候选中最后
+    尝试；换出前必须解除/失效 alias 的映射与引用（不能回收仍被 alias 映射的源帧）；
+  - 任何宿主都跳过 `pin_count > 0`、在途 `kOnDma`（写回/换出/换入）与 `FAULTING`；
+    **不按 `map_count` 跳过**：`map_count > 0` 页同样必须回收，回收前走 unmap-first +
+    同步 TLB shootdown（rmap 保活 → 拆 PTE → 等 ACK → 再写盘/翻状态/放帧）。
 - `PRIVATE_FILE` 单独成 host 类型 + class：它**有 inode 背衬**（源 inode），与无背衬的
   `pure_mem_t` 是两种 host；分开也让 `/proc/meminfo` 能把「私有文件背衬写段」与「纯匿名」
   分开统计，便于验收 eager 播种的代价。
@@ -518,14 +521,17 @@ miss 就地生成；RavenFS inode miss 走自己的 extent + 块 I/O + 页缓存
 宿主 mem_wiring（宿主类型实现，内部公共 CLOCK helper）:
   switch (tree.reclaim_policy):
     CONTENT_RECLAIM_SWAPOUT:
-        候选 eligibility：RESIDENT && real_address!=0 && pin_count==0 &&
-          borrow_count==0 && !SWAPOUT && map_count==0（首版无 unmap-first 时）
-          + 宿主自身规则（private_file 跳过 BORROWED alias）
-        公共 CLOCK 近似扫 kAccessed/per-tree 游标 → 置 SWAPOUT latch → 放锁
-        → swap-out（§6 swap_design_draft）→ 锁内翻 SWAPPED、放帧、wake
+        候选 eligibility：RESIDENT && real_address!=0 && pin_count==0 && !kOnDma
+          && !FAULTING；只跳过 state==BORROWED 的别名记录；
+          不按 map_count 跳过（映射页必须走 unmap-first + 同步 shootdown）
+          + 宿主自身规则（private_file 跳过 BORROWED alias；被借用源页最后尝试）
+        公共 CLOCK 近似扫 kAccessed/per-tree 游标 → 选 victim → 放锁
+        → unmap-first（若 map_count>0 或存在 alias 映射）→ swapout_async/wait
+        → 锁内翻 SWAPPED、放帧、wake
     CONTENT_RECLAIM_WRITEBACK_DROP:
-        clean → 摘 chunk + 放帧丢弃；dirty → sync 回写成功后 drop
-        （在途 WRITEBACK/pin/map_count>0 跳过；失败保留 kDirty 不丢帧）
+        eligibility 同样跳过 BORROWED 别名 / 在途 kOnDma / pin / FAULTING；
+        clean → 摘 chunk + 放帧丢弃；dirty → sync 回写成功后 drop；
+        映射页同样先 unmap-first，不按 map_count 跳过；失败保留 kDirty 不丢帧
 ```
 
 **全局预算与停止条件（2026-12-21 拍板）**：
@@ -584,8 +590,10 @@ miss 就地生成；RavenFS inode miss 走自己的 extent + 块 I/O + 页缓存
   `mem_wiring`，anon/private 不需要 rwsem）。`i_rwsem` 不得跨整段 `mem_wiring`
   块 I/O 长持；外围锁只覆盖候选收集/状态切换窗口，I/O 由 chunk pin / `kWriteback`
   / `SWAPOUT` latch 保护（或 trylock+版本复核）。
-- 映射页 `map_count > 0` 不能直接换出/释放帧（会留悬空 PTE → UAF）；unmap-first +
-  TLB shootdown 协议落地前，`mem_wiring` 首版显式跳过映射页，而不是先 free 后报错。
+- 映射页 `map_count > 0` **照样必须被回收，不得按 map_count 跳过**；但不能先 free
+  后报错（会留悬空 PTE → UAF）：必须先完成 unmap-first（rmap 收集/保活 → 逐 AS 拆
+  PTE → 同步 TLB shootdown 等全部 ACK）再写盘/翻状态/放帧。唯一跳过的是
+  `state==BORROWED` 的别名记录本身；被借用源页 `borrow_count>0` 最后尝试 swapout。
 - 与旧 `evict` 槽的关系：`mem_wiring` 是树级唯一外部回收驱动；`sync` 留作写回机制；
   现有 `content_host_ops::evict`（当前仅 bdev 实现、语义是文件页 drop）不再作为
   kswapd 的树级分派入口，规划收口为 `mem_wiring` 内部单 chunk drop helper 或删除。
@@ -642,7 +650,7 @@ miss 就地生成；RavenFS inode miss 走自己的 extent + 块 I/O + 页缓存
 |---|---|---|---|---|
 | `reclaim_policy` | `writeback_drop` | `swapout` | `swapout` | `swapout` |
 | `fault(off)` 取/造 chunk | extent→块 I/O→页缓存 | shmem 命中/生成 | 零页（懒分配） | 未播种块从源 inode 取；已播种返回自有 chunk |
-| `mem_wiring` 回收 | clean 丢 / dirty sync 后丢 | RESIDENT 换出到 swap；跳过 `borrow_count>0` | 换出到 swap | 仅 owned RESIDENT 换出；BORROWED alias 跳过 |
+| `mem_wiring` 回收 | clean 丢 / dirty sync 后丢 | RESIDENT 换出到 swap（映射页 unmap-first；被借用源页最后尝试） | 换出到 swap | 仅 owned RESIDENT 换出；跳过 `state==BORROWED` 别名记录 |
 | `sync` 写回 | ✅ | 无（返回 0/`-EINVAL`） | 无 | 无（写段是私有副本） |
 | `truncate` | 释放 extent | 释放 chunk | 释放 chunk | 释放 chunk |
 
@@ -691,7 +699,7 @@ miss 就地生成；RavenFS inode miss 走自己的 extent + 块 I/O + 页缓存
 | 12 | 存活链分桶（2026-12-13） | **提前分桶**：boot.cfg `ummu.tree.shards`（缺省 64，1..4096，向上取 2 的幂）；桶数组 + 每桶锁在 `kernel_start` 用 `new[]` 分配，`.bss` 只存发布指针；插入随机选桶 + `try_lock` 失败退让到相邻桶；删除按 `reg_bucket` 定位。 |
 | 13 | 树归宿主（2026-12-13） | `content_host_t` **不存 `content_tree*`**；具体宿主内联树（v0: `pure_mem_t::tree`）。`host_alloc_raw` 只接反指，字段填完后 `host_publish` 才挂分桶链；释放时清 `pages` → 摘链 → `delete` 宿主。 |
 | 14 | 回收策略字段（2026-12-21） | `content_tree` 新增 `reclaim_policy`（`writeback_drop` / `swapout`），publish 前定值、之后只读；`content_host_ops` 仍按宿主类型绑定、不按 fs 绑定；tmpfs 与 RavenFS 同 `CONTENT_INODE` class，靠各自树的 policy 区分，不给 tmpfs 单列 class。 |
-| 15 | 树级回收入口 `mem_wiring`（2026-12-21） | `content_host_ops::mem_wiring(h, budget_pages, &res)`（`res: reclaimed_pages/scanned_chunks`）为唯一树级回收驱动；内部用公共 CLOCK helper，宿主类型只管 eligibility 与单页动作；外部安排压力/预算/生命周期与外围锁/读写信号量；`sync` 留作写回机制，旧 `evict` 槽收口；`private_file_t` 跳过 BORROWED alias，源 inode 跳过 `borrow_count>0`；`map_count>0` 首版跳过。 |
+| 15 | 树级回收入口 `mem_wiring`（2026-12-21） | `content_host_ops::mem_wiring(h, budget_pages, &res)`（`res: reclaimed_pages/scanned_chunks`）为唯一树级回收驱动；内部用公共 CLOCK helper，宿主类型只管 eligibility 与单页动作；外部安排压力/预算/生命周期与外围锁/读写信号量；`sync` 留作写回机制，旧 `evict` 槽收口；只跳过 `state==BORROWED` 的别名记录，被借用源页 `borrow_count>0` 最后尝试 swapout；`map_count>0` 页照样必须回收（unmap-first + 同步 TLB shootdown，绝不按 map_count 跳过）。 |
 | 16 | 全局预算与停止条件（2026-12-21） | 低水位唤醒、高水位停止，无压力不调用；`target = max(0, high_free - free)`；`budget_pages = min(remaining_target, batch)` 是全局缺口上限不是每树配额；`mem_wiring` 严格不超预算（多页 chunk 按 4K 折算）；分批轮转树并每轮后重采水位。 |
 | 17 | 回收优先级 / 防过度换出（2026-12-21） | 按 `tree.reclaim_policy` 轮次：clean 文件页 drop → dirty 文件页 sync+drop → `swapout` 最后；swap 槽纳入预算（无槽页留 RESIDENT、不杀进程，OOSwap 不是独立 kill 事件，OOM 看 RAM+swap 真耗尽）；per-tree 游标不回头重扫、`kAccessed` 二次机会、`scanned_chunks` 大而回收 0 的树本轮跳过并推进游标。 |
 
