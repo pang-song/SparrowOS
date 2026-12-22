@@ -542,8 +542,6 @@ int __wrapped_pgs_vfree(void* vbase, uint64_t _4kbpgscount)
     if (trans_rc < 0)
         return trans_rc;
 
-    const int free_rc = FreePagesAllocator::free(pbase, _4kbpgscount * 0x1000);
-
     vm_interval interval = {
         .vpn    = reinterpret_cast<vaddr_t>(vbase) >> 12,
         .ppn    = pbase >> 12,
@@ -566,6 +564,9 @@ int __wrapped_pgs_vfree(void* vbase, uint64_t _4kbpgscount)
     int tlb_rc = broadcast_invalidate_tlb(&pak);
     if (tlb_rc < 0)
         return tlb_rc;
+    /* 撤销并等全部核 ACK 后才归还物理页：旧实现先 free 后拆映射，
+     * 其他核若仍持有旧映射就会读到已被复用的帧（静默数据破坏）。 */
+    const int free_rc = FreePagesAllocator::free(pbase, _4kbpgscount * 0x1000);
     return free_rc;
 #endif
 }

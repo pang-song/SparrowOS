@@ -148,8 +148,14 @@ struct lowhalf_enable_ctx {
             return subtb_phybase;
         } else {
             phyaddr_t entry_to_alloc_phybase = 0;
-            int arc = pgtable_page_alloc(
-                kernel_space ? BUDDY_ALLOC_DOWN_4GB : BUDDY_ALLOC_DEFAULT_FLAG, &entry_to_alloc_phybase);
+            /* 页表页分配在缺页/回收并发下会撞 FPA BCB 锁竞争：默认 flag
+             * 只重试 64 轮，-EBUSY 会被折叠成 -ENOMEM→-EIO 并把用户进程
+             * 当作 bad fault 杀掉。页表分配属必须成功的短临界分配，打开
+             * ALWAYS_TRY 直到拿到锁或确认无内存（内核空间仍保留 DOWN_4GB）。 */
+            buddy_alloc_params params =
+                kernel_space ? BUDDY_ALLOC_DOWN_4GB : BUDDY_ALLOC_DEFAULT_FLAG;
+            params.try_lock_always_try = 1;
+            int arc = pgtable_page_alloc(params, &entry_to_alloc_phybase);
             if (arc < 0 || !entry_to_alloc_phybase) return 0;
 
             entry.raw = 0;
@@ -398,6 +404,19 @@ struct lowhalf_clear_ctx {
     bool will_invalidate_soon;
     vm_unmap_stats_t* stats = nullptr;   /* 可选出参：实际清掉的 4K PTE 数 */
 
+    /* 已从父项摘除的空页表页：有 stats 时交给调用方在 TLB shootdown
+     * ACK 后通过 release_deferred_pt_pages 归还；无 stats 的旧调用点
+     * 直接归还（内核态唯一调用方都传 stats；见 AddresSpace.h 契约）。 */
+    void defer_free(phyaddr_t base)
+    {
+        if (stats != nullptr &&
+            stats->deferred_pt_free_count < VM_UNMAP_DEFERRED_PT_MAX) {
+            stats->deferred_pt_free[stats->deferred_pt_free_count++] = base;
+        } else {
+            pgtable_page_free(base);
+        }
+    }
+
     int pte_4kb(phyaddr_t phybase, vaddr_t vaddr_base, uint16_t count)
     {
         if (count == 0 || count > 512) {
@@ -464,8 +483,11 @@ struct lowhalf_clear_ctx {
             }
         }
         if (all_clear) {
-            pgtable_page_free(pte_base);
+            /* 先清父项，再把空页表页交给 deferred（等 TLB shootdown ACK 后
+             * 由调用方 release_deferred_pt_pages 归还 FPA）。颠倒顺序会让
+             * 并发硬件页表行走读到已释放/复用的子页表页 -> 静默错映射。 */
             PHYACC_WRITEU64(pde_base + pde_index * sizeof(PageTableEntryUnion), 0);
+            defer_free(pte_base);
 
             PageTableEntryUnion* pd_arr = (PageTableEntryUnion*)PHYACC_VA(pde_base);
             bool pd_all_clear = true;
@@ -477,8 +499,8 @@ struct lowhalf_clear_ctx {
             }
 
             if (pd_all_clear) {
-                pgtable_page_free(pde_base);
                 PHYACC_WRITEU64(pdpt_base + pdpte_index * sizeof(PageTableEntryUnion), 0);
+                defer_free(pde_base);
 
                 PageTableEntryUnion* pdpt_arr = (PageTableEntryUnion*)PHYACC_VA(pdpt_base);
                 bool pdpt_all_clear = true;
@@ -490,8 +512,8 @@ struct lowhalf_clear_ctx {
                 }
 
                 if (pdpt_all_clear) {
-                    pgtable_page_free(pdpt_base);
                     PHYACC_WRITEU64(pml4_base + pml4_index * sizeof(PageTableEntryUnion), 0);
+                    defer_free(pdpt_base);
                 }
             }
         }
@@ -559,8 +581,9 @@ struct lowhalf_clear_ctx {
         }
         if (!pde_all_empty) return 0;
 
-        pgtable_page_free(pde_base);
+        /* 与 pte_4kb 同序：先清父项，再 deferred 归还空页表页。 */
         PHYACC_WRITEU64(pdpt_base + pdpte_index * sizeof(PageTableEntryUnion), 0);
+        defer_free(pde_base);
 
         PageTableEntryUnion* pdpt_arr = (PageTableEntryUnion*)PHYACC_VA(pdpt_base);
         bool pdpt_all_empty = true;
@@ -572,8 +595,8 @@ struct lowhalf_clear_ctx {
         }
         if (!pdpt_all_empty) return 0;
 
-        pgtable_page_free(pdpt_base);
         PHYACC_WRITEU64(pml4_base + pml4_index * sizeof(PageTableEntryUnion), 0);
+        defer_free(pdpt_base);
         return 0;
     }
 
@@ -626,8 +649,8 @@ struct lowhalf_clear_ctx {
         }
         if (!pdpt_all_empty) return 0;
 
-        pgtable_page_free(pdpt_base);
         PHYACC_WRITEU64(pml4_base + pml4_index * sizeof(PageTableEntryUnion), 0);
+        defer_free(pdpt_base);
         return 0;
     }
 };
@@ -853,6 +876,30 @@ int AddressSpace::disable_low_half_vm_interval(vm_interval interval,
     }
     occupyied_size -= interval.byte_cnt();
     return 0;
+}
+
+void AddressSpace::release_deferred_pt_pages(vm_unmap_stats_t* stats)
+{
+    if (stats == nullptr || stats->deferred_pt_free_count == 0) return;
+
+    /* 即将归还整页表页：先让本 AS 在所有核上的整 PCID 失效（含
+     * paging-structure cache）。execute 的 npages > 精确阈值即走整 PCID。 */
+    uint64_t target_mask[TLB_CPU_MASK_WORDS];
+    uint64_t epoch = 0;
+    {
+        spinrwlock_interrupt_about_write_guard lock_guard(lock);
+        epoch = tlb_invalidate_prepare(target_mask);
+    }
+    tlb_invalidate_execute(0, 4097, epoch, target_mask);
+
+    for (uint32_t i = 0; i < stats->deferred_pt_free_count &&
+                           i < VM_UNMAP_DEFERRED_PT_MAX; ++i) {
+        if (stats->deferred_pt_free[i] != 0) {
+            (void)pgtable_page_free(stats->deferred_pt_free[i]);
+            stats->deferred_pt_free[i] = 0;
+        }
+    }
+    stats->deferred_pt_free_count = 0;
 }
 
 /* ── TLB 失效（R-07）：当前 AS 逐页 invlpg；非当前 AS INVPCID type 3 ──

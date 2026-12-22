@@ -427,6 +427,11 @@ int AddressSpace::enable_low_half_vm_interval(vm_interval interval,
     return ok;
 }
 
+void AddressSpace::release_deferred_pt_pages(vm_unmap_stats_t* stats)
+{
+    if (stats != nullptr) stats->deferred_pt_free_count = 0;
+}
+
 int AddressSpace::disable_low_half_vm_interval(vm_interval interval,
                                                   vm_unmap_stats_t* stats)
 {

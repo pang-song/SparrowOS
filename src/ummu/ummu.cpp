@@ -2017,6 +2017,8 @@ uint64_t unmap_pte_segment_run(AddressSpace* as, uint64_t vpn, uint64_t ppn,
         if (dk < 0) *failed = true;
         total_cleared += st.pte_cleared;
         (void)as->invalidate_low_half_range(vpn, seg);
+        /* 页表页等全部目标核 TLB ACK 之后再归还 FPA（防并发页表行走踩复用页）。 */
+        as->release_deferred_pt_pages(&st);
 
         vpn    += seg;
         ppn    += seg;
@@ -2518,6 +2520,7 @@ int ummu_faultin_page(const ummu_faultin_req* req,
                     }
                 }
                 (void)req->as->invalidate_low_half_range(vpn, 1);
+                req->as->release_deferred_pt_pages(&st);
             } else {
                 /* 同一 alias 有多个 PTE（多绑定/切分）：必须把全部旧 PTE
                  * 清掉并 TLB 失效，否则删掉 alias 记录会留下悬空旧 PTE。
@@ -2612,6 +2615,7 @@ int ummu_faultin_page(const ummu_faultin_req* req,
                 vm_unmap_stats_t ust{};
                 (void)req->as->disable_low_half_vm_interval(mi, &ust);
                 (void)req->as->invalidate_low_half_range(mi.vpn, mi.npages);
+                req->as->release_deferred_pt_pages(&ust);
             }
             ummu_chunk_put(req->host, c, 0);
             asm volatile("pause" ::: "memory");

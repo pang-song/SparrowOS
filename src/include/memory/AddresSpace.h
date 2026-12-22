@@ -42,8 +42,18 @@ struct vm_map_stats_t {
  * 4 KiB PTE 计 1；2 MiB PDE 计 512；1 GiB PDPTE 计 512*512）。供
  * chunk.map_count 对称扣减（R-05）使用；中途一致性失败时已清部分仍保留
  * 在计数里。 */
+inline constexpr uint32_t VM_UNMAP_DEFERRED_PT_MAX = 8;
+
 struct vm_unmap_stats_t {
     uint64_t pte_cleared = 0;   /* 实际清除的 4 KiB PTE 数（大页按覆盖页数折算） */
+    /* 本次 disable 中变空、已清父项但尚未释放的页表页（PT/PD/PDPT）。
+     * 调用方必须在对应的 invalidate_low_half_range 返回（全部 CPU ACK 后）
+     * 调用 release_deferred_pt_pages 再归还 FPA——否则硬件页表
+     * 行走/其他核旧引用仍可能读到被复用页表页，造成静默错误映射。
+     * 容量 8 覆盖「单次 disable ≤ 512 页（一个 PT）」级联释放的上限 3 页
+     * （PT+PD+PDPT）；调用方必须按该粒度切段并传非空 stats。 */
+    uint64_t deferred_pt_free[VM_UNMAP_DEFERRED_PT_MAX] = {};
+    uint32_t deferred_pt_free_count = 0;
 };
 
 /* PTE A/D 收割结果位掩码（AddressSpace::scan_clear_pte_ad / ummu_harvest_pte_ad，R3.3） */
@@ -114,9 +124,20 @@ class AddressSpace//到时候进程管理器可以用这个类创建，但是内
      *   -EOPNOTSUPP  5 级页表未支持或命中大页无法拆分
      *   -EIO         页表项内容与预期不一致（一致性违例）
      * 失败副作用：可能已清掉部分 PTE（stats.pte_cleared 保留已清计数）。
+     * 活页表回收：变空页已清父项并记入 stats.deferred_pt_free（调用方须在
+     * invalidate_low_half_range 等全部 ACK 后调 release_deferred_pt_pages）；
+     * stats==nullptr 为遗留路径，会立即归还空页表页，不得用于并发回收。
      */
     int disable_low_half_vm_interval(vm_interval interval,
                                      vm_unmap_stats_t* stats = nullptr);
+
+    /* 释放 disable_low_half_vm_interval 记入 stats 的 deferred 页表页。
+     * 前置：对应范围的 invalidate_low_half_range 已完成（全部目标核 ACK）。
+     * 页表页被释放前先做一次「整 PCID」TLB + paging-structure cache 失效
+     * （范围 INVLPG/INVPCID type0 只清该地址，同 2MiB 区其它 VA 可能仍缓存
+     * 指向该 PT 页的上一级项 → 复用后静默错映射）；然后才归还 FPA。
+     * 可在任意线程态调用；不持 AS 锁；host 桩实现为只清计数。 */
+    void release_deferred_pt_pages(vm_unmap_stats_t* stats);
 
     /* 失效 [vpn, vpn+npages) 的 TLB（2026-12-15）：持 AS 写锁递增 epoch +
      * 快照 PCID 缓存持有位图，出锁后本核精确刷新 + 定向 returnable IPI 到

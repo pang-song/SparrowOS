@@ -477,9 +477,10 @@ return -EIO;
     }
 
     if (is_full_del) {
-        pgtable_page_free(pt_phyaddr);
-        // 清除PDE项
+        // 先清父项（PDE）再归还空页表页：反序会让并发硬件页表行走
+        // 在父项仍指向已释放/复用页时读到垃圾 PTE（静默错映射）。
         PHYACC_WRITEU64(pde_address, 0);
+        pgtable_page_free(pt_phyaddr);
     }
 
 return 0;
@@ -602,8 +603,9 @@ return -EIO;
     }
 
     if (pd_empty) {
+        // 同 _4lv_pte_4KB_entries_clear：先清上级 PDPTE 再归还 PD 页。
+        pdpte.raw = 0;
         pgtable_page_free(pd_phyaddr);
-        pdpte.raw = 0;  // 清上级 PDPTE
         // 注意：这里不需要递归检查 PDPTE 是否全空，因为内核空间一般不回收整个 512GB 块
     }
 
