@@ -22,6 +22,29 @@ extern "C" void (*__preinit_array_end[])();
 extern "C" void (*__init_array_start[])();
 extern "C" void (*__init_array_end[])();
 
+/* 入口 rsp 快照：_start 第一条指令保存，供 user_argc()/user_argv() 读取
+ * Linux x86_64 初始栈（[rsp]=argc，随后 argv[]/NULL/envp[]/NULL/auxv）。
+ * 只读使用；不改变栈布局/ABI，既有程序不调用本接口时行为不变。 */
+extern "C" unsigned long user_entry_rsp = 0;
+
+extern "C" int user_argc()
+{
+    if (user_entry_rsp == 0) return 0;
+    const unsigned long argc = *(const unsigned long*)user_entry_rsp;
+    if (argc > 1024) return 0;   /* 损坏/非初始栈视为无参数 */
+    return (int)argc;
+}
+
+extern "C" const char* user_argv(int index)
+{
+    if (index < 0) return nullptr;
+    const int argc = user_argc();
+    if (index >= argc) return nullptr;
+    const char* const* argv =
+        (const char* const*)(user_entry_rsp + sizeof(unsigned long));
+    return argv[index];
+}
+
 extern "C" void __user_start()
 {
     /* W5：主线程 TLS 必须在任何 preinit/init 构造器之前就绪（§5.2）。
@@ -45,18 +68,19 @@ extern "C" void __user_start()
 }
 
 /*
- * _start 只做三件事：对齐栈、调 __user_start、兜底 ud2。
+ * _start 只做三件事：保存入口 rsp、对齐栈、调 __user_start（兜底 ud2）。
  * 入口契约（user_elf_abi §2.5）：初始 RSP = stack_vbase + 16K - 16，
  * 已是 16 对齐；这里再 andq 一次，保证 SysV 调用约定成立
  * （call 之后被调方看到 rsp % 16 == 8）。
- * 入口 rsp 不保存：argc/argv/envp/auxv 本轮不做（§8-4 拍板），
- * 将来需要时在此处先 mov %rsp, __entry_rsp 再对齐。
+ * 入口 rsp 在 andq 之前存入 user_entry_rsp，供 user_argc/user_argv 读取
+ * 内核按 Linux 契约压入的 argc/argv（见 include/user_runtime.h）。
  */
 asm(
     ".section .text.start,\"ax\",@progbits\n"
     ".globl _start\n"
     ".type  _start,@function\n"
     "_start:\n"
+    "    movq %rsp, user_entry_rsp(%rip)\n"
     "    andq $-16, %rsp\n"
     "    xorl %ebp, %ebp\n"
     "    call __user_start\n"

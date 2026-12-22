@@ -79,6 +79,13 @@ extern "C" {
 /* 程序入口（每个测试程序自己实现）。 */
 void user_main();
 
+/* 入口初始栈 argc/argv 读取（0.1 runtime，非冻结 UABI）：
+ *   · user_argc()     返回入口 argc（无/损坏返回 0）；
+ *   · user_argv(i)    返回 argv[i]（越界返回 nullptr）。
+ * 内核按 Linux x86_64 契约把 argv/envp/auxv 压入初始栈；本接口只读。 */
+extern "C" int user_argc(void);
+extern "C" const char* user_argv(int index);
+
 /* 裸系统调用 shim：成功返回非负（mmap = 页对齐地址，munmap = 0），
  * 失败返回 -errno（调用方按有符号 long 看）。 */
 long user_mmap(void* addr, unsigned long length, unsigned long prot,
