@@ -288,6 +288,13 @@ static void lock_termination_from_pending(task* t, process* p)
     rec.errcode = t->fault_err;
     rec.address = t->fault_cr2_valid ? t->fault_cr2 : 0;
     rec.rip     = t->fault_rip;
+    {
+        /* kill 诊断由 user_fault_kill / user_fault_kill_from_uctx 在斩杀前
+         * 暂存进 p->termination（threads_lock 保护）；快照带走进权威记录。 */
+        spinlock_interrupt_about_guard g(p->threads_lock);
+        rec.kill_tag = p->termination.kill_tag;
+        rec.kill_why = p->termination.kill_why;
+    }
     const uint64_t status = 128ull + (uint64_t)t->fault_vec;
     do_group_terminate(t, p, status, (uint8_t)termination_kind_t::fault,
                        &rec, status);

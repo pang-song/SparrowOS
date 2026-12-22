@@ -17,6 +17,7 @@
 #include "arch/x86_64/Interrupt_system/exc_stats.h"  // vector_name
 
 #include "user/user_obs.h"                           // obs_feature_mask
+#include "user/uproc.h"                              // uproc::errno_name
 
 #include "vfs/open.h"
 #include "vfs/file.h"
@@ -119,9 +120,13 @@ void proc_report_termination(exec_log_slice& out, const char* tag,
     const termination_record_t& r = p->termination;
 
     if (r.kind == (uint8_t)termination_kind_t::fault) {
+        const char* ktag = (r.kill_tag != nullptr) ? r.kill_tag : "-";
+        const char* kwhy_name = (r.kill_why != 0)
+                                    ? uproc::errno_name((int)r.kill_why)
+                                    : "-";
         out.print(klog::level::NOTICE,
                   "[%s] termination tid=%llu kind=fault vec=%u(%s) err=0x%x "
-                  "addr=0x%llx rip=0x%llx status=%llu\n",
+                  "addr=0x%llx rip=0x%llx status=%llu tag=%s why=%d(%s)\n",
                   tag,
                   static_cast<unsigned long long>(tid),
                   static_cast<unsigned>(r.vector),
@@ -129,7 +134,8 @@ void proc_report_termination(exec_log_slice& out, const char* tag,
                   static_cast<unsigned>(r.errcode),
                   static_cast<unsigned long long>(r.address),
                   static_cast<unsigned long long>(r.rip),
-                  static_cast<unsigned long long>(p->exit_status));
+                  static_cast<unsigned long long>(p->exit_status),
+                  ktag, (int)r.kill_why, kwhy_name);
         return;
     }
 

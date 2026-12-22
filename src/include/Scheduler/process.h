@@ -48,7 +48,22 @@ struct termination_record_t {
     uint32_t errcode  = 0;   // 硬件错误码（#PF/#GP/#TS；无则 0）
     uint64_t address  = 0;   // #PF 的 CR2；其余为 0
     uint64_t rip      = 0;   // 故障指令 RIP
+
+    /* ── 故障 kill 诊断（WP 9B-O，2026-12-22）──
+     * 只用于留证，不参与控制流：
+     *   kill_tag : 斩杀标签的静态字符串字面量（"PF-user" / "PF-retry" /
+     *              "GP-user" / ...）；nullptr = 非 kill 路径或未记录。
+     *              只存字面量指针，不持所有权、不引入动态生命周期。
+     *   kill_why : 负 errno（ummu 补页 handler 返回的失败码）或分类码
+     *              （PF-retry 耗尽 = -EIO，分类拒绝 = -EFAULT）；0 = 无。
+     *   reserved2: 对齐占位，保持 8 字节对齐（sizeof = 40）。 */
+    const char* kill_tag = nullptr;
+    int32_t     kill_why = 0;
+    uint32_t    reserved2 = 0;
 };
+
+static_assert(sizeof(termination_record_t) == 40,
+              "termination_record_t layout is part of the diagnostic contract");
 
 /* 天子门生标记位（D6）：只有 kshell 创生且带此 flag 的岛允许 kshell kill。
  * 常量放这里（与 PCB 的 proc_flags 同处），不另开 process_flags.h。 */

@@ -1,3 +1,5 @@
+#include <cerrno>
+
 #include "arch/x86_64/Interrupt_system/Interrupt.h"
 #include "arch/x86_64/abi/msr_offsets_definitions.h"
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
@@ -143,7 +145,7 @@ static void page_fault_handler(x64_standard_context_v2* frame,uint64_t errcode,v
             t->priv_stack_base == 0 || t->priv_stack_pages == 0) {
             obs_note_pf_killed(t);
             user_fault_kill("PF-user", x86_exceptions::PAGE_FAULT,
-                            frame, errcode, cr2, true);
+                            frame, errcode, cr2, true, -EFAULT);
         }
 
         // 先把用户现场冻结进 uctx：priv shadow 只从 uctx 读，不再碰异常帧。
@@ -170,7 +172,7 @@ static void page_fault_handler(x64_standard_context_v2* frame,uint64_t errcode,v
             // 无 VMA，或 VMA 声明「本区间不可缺页」→ 没有可调用的 handler。
             obs_note_pf_killed(t);
             user_fault_kill("PF-user", x86_exceptions::PAGE_FAULT,
-                            frame, errcode, cr2, true);
+                            frame, errcode, cr2, true, -EFAULT);
         }
 
         const char* tag = classify_ring3_pf(errcode, snap.prot, snap.bound,
@@ -178,13 +180,13 @@ static void page_fault_handler(x64_standard_context_v2* frame,uint64_t errcode,v
         if (tag != nullptr) {
             obs_note_pf_killed(t);
             user_fault_kill(tag, x86_exceptions::PAGE_FAULT,
-                            frame, errcode, cr2, true);
+                            frame, errcode, cr2, true, -EFAULT);
         }
 
         if (pf_retry_tick(t, cr2, IDT_RIP(frame))) {
             obs_note_pf_killed(t);
             user_fault_kill("PF-retry", x86_exceptions::PAGE_FAULT,
-                            frame, errcode, cr2, true);
+                            frame, errcode, cr2, true, -EIO);
         }
 
         // ── 进入 priv shadow（RSP0 → priv_stack，iret 落到 asm 胶水）──

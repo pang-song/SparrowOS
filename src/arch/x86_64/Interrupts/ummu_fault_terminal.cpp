@@ -87,5 +87,5 @@
     // #PF 恒有错误码；vec=14、cr2 有效。ctx->p 可能为空，
     // 由 from_uctx 统一判空并 panic。
     user_fault_kill_from_uctx("PF-user", ctx->t, 14, ctx->errcode,
-                              ctx->vaddr, true);
+                              ctx->vaddr, true, err);
 }

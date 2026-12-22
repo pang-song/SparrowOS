@@ -13,15 +13,17 @@
 struct x64_standard_context_v2;
 class task;
 
-/* tag        : 留证标签（PF-user / GP-user / DE-user / ...）
+/* tag        : 留证标签（PF-user / PF-retry / GP-user / DE-user / ...）
  * vec        : 向量号（日志与遗言都要，方便与 IDT/FRED 表对照）
  * errcode    : 硬件错误码；无错误码向量一律传 0
  * cr2        : 仅 #PF 有效；cr2_valid=false 时忽略
- * cr2_valid  : 仅 #PF 为 true */
+ * cr2_valid  : 仅 #PF 为 true
+ * why        : 故障 kill 诊断码（负 errno 或分类码；0 = 无 errno 语义），
+ *              只用于留证/日志，不参与控制流 */
 [[noreturn]] void user_fault_kill(const char* tag, uint8_t vec,
                                   x64_standard_context_v2* frame,
                                   uint64_t errcode, uint64_t cr2,
-                                  bool cr2_valid);
+                                  bool cr2_valid, int32_t why = 0);
 
 /* 同一终止语义的「无 raw frame」入口（UMMU #PF 上呼）。
  *
@@ -34,7 +36,9 @@ class task;
  * vec        : 向量号（#PF = 14）
  * errcode    : 硬件错误码；无错误码向量一律传 0
  * cr2        : 仅 #PF 有效；cr2_valid=false 时忽略
- * cr2_valid  : 仅 #PF 为 true */
+ * cr2_valid  : 仅 #PF 为 true
+ * why        : 故障 kill 诊断码（负 errno 或分类码；0 = 无 errno 语义），
+ *              只用于留证/日志，不参与控制流 */
 [[noreturn]] void user_fault_kill_from_uctx(const char* tag, task* t, uint8_t vec,
                                             uint64_t errcode, uint64_t cr2,
-                                            bool cr2_valid);
+                                            bool cr2_valid, int32_t why = 0);

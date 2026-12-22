@@ -117,7 +117,25 @@ RBT_OBJS = ring_bind_test.o ../../src/init/util/ring_log.o ../../src/init/util/p
 ring_bind_test: $(RBT_OBJS)
 	$(CXX) -o $@ $(RBT_OBJS) $(LDFLAGS)
 
+# termination_report_host_test — WP 9B-O fault kill 诊断字段 / proc_report 回归
+../../src/user/uproc.o: ../../src/user/uproc.cpp
+	$(CXX) $(CXXFLAGS) -c -o $@ $<
+../../src/user/proc_report.o: ../../src/user/proc_report.cpp
+	$(CXX) $(CXXFLAGS) -c -o $@ $<
+TERM_REPORT_OBJS = termination_report_host_test.o ../../src/user/proc_report.o \
+                   ../../src/user/uproc.o ../../src/log/exec_log_slice.o \
+                   ../../src/log/vprintkv2.o
+termination_report_host_test.o: termination_report_host_test.cpp
+	$(CXX) $(CXXFLAGS) -O0 -c -o $@ $<
+termination_report_host_test: $(TERM_REPORT_OBJS)
+	$(CXX) -o $@ $(TERM_REPORT_OBJS) $(LDFLAGS)
+run_termination_report_host: termination_report_host_test
+	./termination_report_host_test
+.PHONY: run_termination_report_host
+
 clean:
+	rm -f termination_report_host_test termination_report_host_test.o
+	rm -f ../../src/user/proc_report.o ../../src/user/uproc.o
 	rm -f BCB_16g_stress BCB_16g_stress.o BCB_16g_stress_stubs.o
 	rm -f BCB_fold_stress BCB_fold_stress.o
 	rm -f gpt_volume_host_test

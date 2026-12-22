@@ -26,8 +26,27 @@
 #include "Scheduler/per_processor_scheduler.h"   // get_self_scheduler
 #include "arch/x86_64/Interrupt_system/exc_stats.h"
 #include "user/group_terminate.h"      // 组终止：fault 与 exit_group 共享核心
+#include "user/uproc.h"                // uproc::errno_name（kill why 符号名）
 
 namespace {
+
+const char* fault_why_name(int32_t why)
+{
+    return (why != 0) ? uproc::errno_name((int)why) : "-";
+}
+
+/* 故障 kill 诊断暂存进 process->termination（kill_tag / kill_why）。
+ * 只锁先手：termination_locked 之后不覆盖；group_terminate_main 的 fault
+ * 快照会在 threads_lock 内取走这两项并随 rec 写入权威记录。 */
+void record_fault_kill_diag(process* p, const char* tag, int32_t why)
+{
+    if (p == nullptr) return;
+    spinlock_interrupt_about_guard g(p->threads_lock);
+    if (!p->termination_locked) {
+        p->termination.kill_tag = tag;
+        p->termination.kill_why = why;
+    }
+}
 
 /* ────────────────────────────────────────────────────────────────────────
  * ring3 故障的线程级结算（0.1 1 process : N task，T1）
@@ -99,7 +118,7 @@ namespace {
 [[noreturn]] void user_fault_kill(const char* tag, uint8_t vec,
                                          x64_standard_context_v2* frame,
                                          uint64_t errcode, uint64_t cr2,
-                                         bool cr2_valid)
+                                         bool cr2_valid, int32_t why)
 {
     const uint64_t cs   = IDT_CS(frame);
     const uint64_t rip  = IDT_RIP(frame);
@@ -133,13 +152,15 @@ namespace {
     // 2) 串口/屏幕留证：USER-FAULT 前缀是本条纪律的检索锚点。
     //    级别从 FATAL 降为 ERROR：这不是内核致命错误，是进程级事件。
     pr_err("[USER-FAULT] vec=%u err=%llx cr2=%llx rip=%llx rsp=%llx "
-           "cs=%llx ss=%llx rflags=%llx tid=%llx pid=%llu pid_ok=%u\n",
+           "cs=%llx ss=%llx rflags=%llx tid=%llx pid=%llu pid_ok=%u "
+           "tag=%s why=%d(%s)\n",
            (unsigned)vec, (unsigned long long)errcode,
            (unsigned long long)(cr2_valid ? cr2 : ~0ULL),
            (unsigned long long)rip, (unsigned long long)rsp,
            (unsigned long long)cs, (unsigned long long)ss,
            (unsigned long long)rfl, (unsigned long long)tid,
-           (unsigned long long)pid, (unsigned)pid_ok);
+           (unsigned long long)pid, (unsigned)pid_ok,
+           (tag != nullptr) ? tag : "-", (int)why, fault_why_name(why));
 
     if (p == nullptr) {
         // 没有可标死的进程（内核线程 / uctx 已被拆）：不能假装能恢复。
@@ -162,6 +183,7 @@ namespace {
     t->fault_cr2       = cr2;
     t->fault_rip       = rip;
     t->fault_cr2_valid = cr2_valid;
+    record_fault_kill_diag(p, tag, why);
 
     pr_notice("[USER-KILL] tid=%llx pid=%llu vec=%u -> group terminate via shadow\n",
               (unsigned long long)tid, (unsigned long long)pid, (unsigned)vec);
@@ -182,9 +204,8 @@ namespace {
  * ──────────────────────────────────────────────────────────────────────── */
 [[noreturn]] void user_fault_kill_from_uctx(const char* tag, task* t, uint8_t vec,
                                             uint64_t errcode, uint64_t cr2,
-                                            bool cr2_valid)
+                                            bool cr2_valid, int32_t why)
 {
-    (void)tag;   // 首帧留证由 raw #PF body 完成；此处只做文本锚点日志
 
     if (t == nullptr || t->uctx == nullptr) {
         panic_v2(nullptr,
@@ -205,14 +226,16 @@ namespace {
 
     // 1) 串口/屏幕留证：检索锚点与 user_fault_kill 一致。
     pr_err("[USER-FAULT] vec=%u err=%llx cr2=%llx rip=%llx rsp=%llx "
-           "cs=%llx ss=%llx rflags=%llx tid=%llx pid=%llu pid_ok=%u\n",
+           "cs=%llx ss=%llx rflags=%llx tid=%llx pid=%llu pid_ok=%u "
+           "tag=%s why=%d(%s)\n",
            (unsigned)vec, (unsigned long long)errcode,
            (unsigned long long)(cr2_valid ? cr2 : ~0ULL),
            (unsigned long long)rip, (unsigned long long)rsp,
            (unsigned long long)cs, (unsigned long long)ss,
            (unsigned long long)rfl, (unsigned long long)tid,
            (unsigned long long)(p != nullptr ? p->pid : 0),
-           (unsigned)(p != nullptr ? 1 : 0));
+           (unsigned)(p != nullptr ? 1 : 0),
+           (tag != nullptr) ? tag : "-", (int)why, fault_why_name(why));
 
     if (p == nullptr) {
         panic_v2(nullptr,
@@ -232,6 +255,7 @@ namespace {
     t->fault_cr2       = cr2;
     t->fault_rip       = rip;
     t->fault_cr2_valid = cr2_valid;
+    record_fault_kill_diag(p, tag, why);
 
     pr_notice("[USER-KILL] tid=%llx pid=%llu vec=%u -> group terminate via shadow\n",
               (unsigned long long)tid, (unsigned long long)p->pid, (unsigned)vec);
