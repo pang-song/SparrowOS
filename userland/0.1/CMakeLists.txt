@@ -336,6 +336,18 @@ add_custom_command(TARGET ul_${GEN_TAG}_mmap_cow_mt POST_BUILD
             $<TARGET_FILE:ul_${GEN_TAG}_mmap_cow_mt>
     COMMENT "strict ELF ABI check: mmap_cow_mt")
 
+# 2026-12-22 阶段9：群岛 swap 压力程序（swap_islands）。
+#   一个进程 = 一个岛（多线程）：anon + tmpfs MAP_SHARED + private CoW/file
+#   混合压力；配合 kshell run/wait/kill 与真实 swap storage 使用。压测主循环
+#   需要 -O2（公共 0.1 默认 -O0 会把 4K 页 pattern 填充放大一个数量级）。
+ul01_app(swap_islands apps/swap_islands/main.cpp)
+# 公共 ul_0_1_flags 自带 -O0（排在后面）；单独建一个链在其后的 -O2
+# interface 把优化档盖回 -O2（FLAGS 顺序：target options → flags → o2）。
+add_library(ul_${GEN_TAG}_o2_flags INTERFACE)
+target_compile_options(ul_${GEN_TAG}_o2_flags INTERFACE
+    $<$<COMPILE_LANGUAGE:CXX>:-O2>)
+target_link_libraries(ul_${GEN_TAG}_swap_islands PRIVATE ul_${GEN_TAG}_o2_flags)
+
 # 2026-12-17 W2：格式化输出轮子自检（用户态 TCG app，SCRIPT 入口 scripts/kshell/uprintf_selftest.txt）
 ul01_app(uprintf_selftest apps/uprintf_selftest/main.cpp)
 
