@@ -8,7 +8,9 @@
 //   · target=high-free / budget=min(target,batch) 为全局缺口上限：先 32 页、
 //     重采后 18 页，精确停到 high 不超收；
 //   · 多树轮转都拿到预算；
-//   · 空转树（scanned 大 & reclaimed 0）本轮跳过且无进度立即回等待（不忙等）；
+//   · 空转树（scanned 大 & reclaimed 0）本轮跳过；只要确实扫到候选
+//     （CLOCK 二次机会清 Accessed 后本轮 reclaimed 0），下一旋转必须继续
+//     尝试并完成回收（真实压力停分配后不得睡死）；
 //   · ummu_tree_registry_scan 逐桶快照 + host_ref 保活 + cap=1 轮转；
 //   · dying / refcount==0 ANON 宿主快照拒绝（不产生引用）。
 #include <cstdio>
@@ -70,6 +72,7 @@ struct fake_host {
     uint32_t remaining_reclaim = 0;
     uint32_t budgets[8] = {};
     bool borrows = false;
+    uint32_t defer_calls = 0;   /* 前 N 次调用模拟 CLOCK 二次机会：只扫不回收 */
 };
 
 int fake_mem_wiring(content_host_t* h, uint32_t budget_pages,
@@ -79,6 +82,7 @@ int fake_mem_wiring(content_host_t* h, uint32_t budget_pages,
     if (f->calls < 8) f->budgets[f->calls] = budget_pages;
     ++f->calls;
     out->scanned_chunks = f->scanned;
+    if (f->calls <= f->defer_calls) return 0;
     uint32_t take = budget_pages;
     if (take > f->remaining_reclaim) take = f->remaining_reclaim;
     f->remaining_reclaim -= take;
@@ -194,12 +198,43 @@ void test_empty_tree_skip()
     check(kswapd_shrink_cycle() == 0, "empty shrink rc0");
     kswapd_stats st{};
     kswapd_stats_read(&st);
-    check_u64(st.empty_skips, 1, "empty tree counted once (skip round)");
+    check(st.empty_skips >= 1, "empty tree counted (skip round)");
     check(g_h3.calls >= 1, "empty tree attempted once in rotation");
     check_u64(g_host_fpa_free_pages, 90, "free unchanged on empty tree");
-    /* 无产出立即结束周期，不忙等：后续调用是新一次显式 cycle。 */
+    /* 有 scanned>0 时按 CLOCK 二次机会语义最多跑 kMaxRotationsPerCycle
+     * 轮，之后返回等待状态；不无限忙等。 */
+    check(g_h3.calls <= 8, "empty tree attempts bounded by rotation cap");
     check(st.rounds >= 1, "round recorded");
     destroy_fake(&g_h3);
+}
+
+/* 回归（阶段9 实机暴露）：真实写入后的页在第一次 CLOCK 扫描里 A 位已置，
+ * 本轮只清 A（skipped）不改 free；kswapd_shrink_cycle 必须在同一周期内继续
+ * 下一旋转，把二次机会后的页真正换出到 high——否则压力停止分配后 kswapd
+ * 等待 seq_change 永久睡眠，swapout 永不发生。 */
+void test_second_chance_reclaims_in_same_cycle()
+{
+    kswapd_test_reset();
+    vm_pressure_test_reset();
+    g_host_fpa_total_pages = 1000;
+    vm_pressure_init();
+    vm_pressure_test_set_watermarks(100, 140);
+
+    init_fake(&g_h1, 55);
+    g_h1.scanned = 10;
+    g_h1.remaining_reclaim = 100;
+    g_h1.defer_calls = 1;   /* 第一次只扫（清 A），第二次才可回收 */
+    g_host_fpa_free_pages = 90;  /* deficit 50 */
+    kswapd_test_reset();
+    check(kswapd_shrink_cycle() == 0, "second-chance shrink rc0");
+    kswapd_stats st{};
+    kswapd_stats_read(&st);
+    check_u64(g_host_fpa_free_pages, 140,
+              "second-chance cycle reaches high watermark");
+    check_u64(st.reclaimed_pages, 50, "second-chance cycle reclaimed 50");
+    check(g_h1.calls >= 2, "host called again in next rotation");
+    check(st.empty_skips >= 1, "first rotation recorded empty/skip");
+    destroy_fake(&g_h1);
 }
 
 void test_registry_scan_rotation_and_liveness()
@@ -311,6 +346,7 @@ int main()
     test_budget_deficit_cap_and_stop_high();
     test_rotation_two_hosts();
     test_empty_tree_skip();
+    test_second_chance_reclaims_in_same_cycle();
     test_registry_scan_rotation_and_liveness();
     test_new_host_not_missed_after_aborted_rotation();
     std::printf("##PHASE7_KSWAPD_HOST_RESULT## pass=%d fail=%d\n",

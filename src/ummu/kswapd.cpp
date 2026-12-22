@@ -86,6 +86,12 @@ int kswapd_shrink_cycle()
         if (FreePagesAllocator::get_free_pages() >= high) return 0;
 
         bool progress = false;
+        /* 本旋转是否真的扫到了候选 chunk：CLOCK 二次机会会把刚写过的页
+         * 的 Accessed 清掉而本轮 reclaim 0（scanned>0）。这类轮次必须让
+         * 下一旋转接着收割，不能当成"没有可回收目标"直接收摊——否则
+         * 真实压力停止分配后 kswapd 睡死、已 aged 的页永远换不出去。
+         * 只有整轮 scanned=0（无可回收页/全 busy）才提前结束。 */
+        bool scanned_any = false;
         content_host_t* skipped[kSkipCap] = {};
         uint32_t skipped_n = 0;
         bool rotation_done = false;
@@ -149,6 +155,7 @@ int kswapd_shrink_cycle()
                     progress = true;
                     stat_add(&g_kstat.reclaimed_pages, res.reclaimed_pages);
                 }
+                if (res.scanned_chunks > 0) scanned_any = true;
                 if (res.scanned_chunks >= kEmptyScanChunks &&
                     res.reclaimed_pages == 0) {
                     push_skip(h, skipped, &skipped_n);
@@ -171,7 +178,7 @@ int kswapd_shrink_cycle()
             vm_pressure_high_pages()) {
             return 0;
         }
-        if (!progress) break;   /* 一整轮无产出：回等待状态，不忙等 */
+        if (!progress && !scanned_any) break;  /* 一整轮无可扫目标 */
     }
     return 0;
 }
