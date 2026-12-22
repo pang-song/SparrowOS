@@ -431,6 +431,11 @@ H1.5 的准入（达不到就不合入，或回退）：
   非页背衬 host（C8）归零只需清 rmap。
 - **`Inode` 生命周期**：binding 持 host 引用，防止 inode 被回收而 VMA 还挂着；inode 自身的
   VFS 引用（打开、页缓存）与 binding 引用并存，二者都不为零时 inode 不销毁。
+  **2026-12-22 起**销毁受「inode 销毁公共不变量」约束（`src/include/vfs/vfs_types.h`）：
+  gate 后不可再取得 inode/host 引用或新增 pin/borrow；`private_file_t` 计入 `i_count`；
+  进入 `destroy_inode` 前 `tree.pages` 必须收口为空（RESIDENT 帧归还、SWAPPED 槽归还、
+  BORROWED alias 退休），违反即带诊断 assert/panic。推进与缺口见
+  `Docs/vfs/vfs_0.2.3_phase9_lpvice_draft.md` §2 9C-不变量。
 
 ---
 

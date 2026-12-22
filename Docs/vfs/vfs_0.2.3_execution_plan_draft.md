@@ -310,8 +310,9 @@
 > 已真实换出/换入且数据校验通过，但清理后 `swapped_chunks=5180` 断言失败，驱动异常
 > 路径未 reset/拉日志；`Panic_5H9` 根因尚未书面定论。阶段 9 已按
 > `Docs/vfs/vfs_0.2.3_phase9_lpvice_draft.md` 升格为独立阶段（9A–9F），由 PM 指挥、
-> 人类监制逐轮放行，编码/测试/复核分属不同 subagent 会话。证据与机器事实只落
-> `real_mechain_test`。
+> 人类监制逐轮放行，编码/测试/复核分属不同 subagent 会话；另已拍板新增
+> 「inode 销毁公共不变量」（声明于 `src/include/vfs/vfs_types.h`，工作包见
+> 阶段 9 草案 §2 9C-不变量）。证据与机器事实只落 `real_mechain_test`。
 
 ---
 

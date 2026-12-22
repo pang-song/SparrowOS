@@ -112,6 +112,60 @@
 - 完成判据：只读诊断给出归属结论；修复 + 回归测试经测试组独立判绿；或证明
   5180 属驱动断言问题并修正驱动后重跑一致。
 
+#### 9C-不变量：inode 销毁公共不变量（2026-12-22 人类监制拍板）
+
+> 设计方口径：inode unlink/destroy 必须具备原子性与互斥性，销毁 gate 通过后
+> 外部 content_tree 访问不能再把 `pin_count` 翻上去；`private_file_t` 计入
+> inode 级引用计数；unlink 后引用归零进入 destroy 时若 `borrow_count` 不全为 0，
+> 应视为不变量破坏并 assert/panic。契约文本已写入
+> `src/include/vfs/vfs_types.h`（inode 销毁公共不变量）。
+
+**不变量（进入 `destroy_inode` 前必须满足）：**
+
+1. 引用归零且不可复活：`i_count == 0`、`i_nlink == 0`、`i_flags & I_FREEING`、
+   `i_private_files.empty()`、`host.refcount == 0`、`host.dying == 1`；gate 后
+   inode_hash/dentry/file/private_file/kswapd/writeback 等外部入口均不得再取得
+   inode/host 引用或新增 `pin_count/borrow_count`。
+2. `private_file` 计入 inode 级引用：`private_file_t` 创建时 `vfs_inode_get(source)`、
+   finalize 时 `vfs_inode_put(source)`（现状已如此）；`borrow_count > 0` ⇒
+   `i_count > 0`，故 destroy 时全部 chunk `borrow_count == 0`。
+3. content_tree 收口：destroy 结束时 `tree.pages` 为空——RESIDENT 帧归还 FPA、
+   SWAPPED 槽归还 storage、BORROWED alias 已退休；无 `pin_count/borrow_count/busy`
+   残留，无 `released_slot_unreturned` 静默丢槽。
+4. 违反 1–3 = 内核不变量破坏：带诊断 fail-fast（assert/panic），禁止静默
+   delete inode 或丢弃槽位。
+
+**已发现的当前代码缺口（9C 复核，待修）：**
+
+- **引用获取 vs 销毁竞态**：`vfs_inode_try_destroy()` 在 `i_lock` 内检查
+  `i_count==0` 并置 `I_FREEING`，释放 `i_lock` 后才 `inode_hash_remove()`；
+  窗口内 `inode_hash_find()` 可在 `g_inode_hash.lock` 内 `vfs_inode_get(hit)`，
+  而 `vfs_inode_get()` 不检查 `I_FREEING` → `i_count` 0→1 复活，随后 inode
+  被 delete（UAF）。需审计所有 inode/dentry/host 指针获取入口并统一协议
+  （含锁序与 `LockDiscipline.md` 同步）。
+- **SWAPPED 归还失败仍删记录**：`ummu_chunk_release()` 在
+  `swap_engine_release_slot_for_area()` 失败时仍 `delete c` 并返回 0，只标
+  `released_slot_unreturned`；`release_chunk()` 不检查该状态 → 槽静默丢失。
+  需改为 fail-closed（返回负 errno、保留记录，禁止“记录删了槽没还”）。
+- **销毁收口无强制校验**：`tmpfs_pages_release_all()` 返回 void，
+  `release_all_ge()` 不返回剩余数；`-EAGAIN`/残留 pin/borrow/busy 时仍可能
+  继续 `delete inode`。需统一收口接口（如返回 int/remaining），在 destroy
+  前校验 `tree.pages` 为空并按不变量 assert/panic。
+- 9C 复核中“正常路径 pin/borrow 残留导致 5180 泄漏”的判断已按上述不变量
+  纠正：正常不变量下 pin/borrow 必为 0；该检查降级为不变量断言，5180 更
+  支持 root tmpfs 既有页被合法换出 + 驱动全局断言口径错误。
+
+**工作包拆分：**
+
+- **9C-I 复核组**：审计所有 inode/dentry/host 指针获取与引用增加入口
+  （`inode_hash_find`、dcache lookup、file/private_file/kswapd/writeback 等），
+  确认/收窄“引用获取 vs 销毁”竞态范围，给出锁序建议。
+- **9C-II 编码组**：按拍板实现「引用获取与销毁互斥 + 销毁不变量断言/panic +
+  SWAPPED 归还失败 fail-closed + 统一收口接口」；涉及锁序同步
+  `Docs/LockDiscipline.md`；补宿主回归。
+- **9C-III 测试组**：独立补 TCG/KVM 回归（含 SWAPPED 页 tmpfs 文件直接 unlink、
+  并发 lookup/unlink、槽归还失败注入），并复核驱动增量断言口径。
+
 ### 9D 驱动 / 看门狗 / 证据链加固（测试组）
 
 - 内容（全部在 `real_mechain_test`）：

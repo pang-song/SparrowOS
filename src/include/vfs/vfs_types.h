@@ -38,6 +38,31 @@ static constexpr uint32_t I_NEW     = 1u << 0;   /* 刚分配、尚未完整初�
 static constexpr uint32_t I_ORPHAN  = 1u << 1;   /* nlink==0 但仍有引用（已 unlink） */
 static constexpr uint32_t I_FREEING = 1u << 2;   /* 正在销毁，防止重复进入 */
 
+/* ── inode 销毁公共不变量（2026-12-22 设计方拍板，VFS/UMMU/后端共同遵守）──
+ *
+ * 唯一销毁出口 vfs_inode_try_destroy 进入 s_op->destroy_inode 前必须同时满足：
+ *   1) 引用归零且不可复活：i_count == 0、i_nlink == 0、i_flags & I_FREEING、
+ *      i_private_files.empty()、host.refcount == 0、host.dying == 1；销毁 gate
+ *      通过后，任何外部入口（inode_hash/dentry/file/private_file/kswapd/
+ *      writeback）都不得再取得 inode/host 引用或新增 pin_count/borrow_count。
+ *   2) private_file 计入 inode 级引用：每个 private_file_t 在创建时持
+ *      vfs_inode_get(source)、在 finalize 时才 vfs_inode_put(source)；因此
+ *      borrow_count > 0（alias 未退休）=> i_count > 0，destroy 时全部 chunk
+ *      的 borrow_count 必为 0。
+ *   3) content_tree 收口：destroy 结束时 tree.pages 必须为空——RESIDENT 帧已
+ *      归还 FPA、SWAPPED 槽已归还 swap storage、BORROWED alias 已退休；不得
+ *      残留 pin_count/borrow_count/busy chunk，也不得出现「记录已删但槽未还」
+ *      （released_slot_unreturned）的静默丢槽。
+ *   4) 违反 1–3 任一条件 = 内核不变量破坏：带诊断 fail-fast（assert/panic），
+ *      禁止静默 delete inode 或丢弃槽位。
+ *
+ * 设计方反馈原文（2026-12-22）：
+ *   「inode在unlink过程必须保证原子性，互斥性，别的外部content_tree的访问得
+ *    挡住，保证pin_count不翻上去；inode上面盖的private_file得算进inode级别的
+ *    ref_count；unlink发现引用数归0执行destroy的时候发现里面的borrow不全0，
+ *    要不考虑断言panic？……升格为inode的destroy的不变量」
+ * 落地进度与缺口见 Docs/vfs/vfs_0.2.3_phase9_lpvice_draft.md §2 9C/不变量。 */
+
 /* ── dentry 状态位（d_flags）── */
 static constexpr uint32_t DCACHE_NEW      = 1u << 0;   /* 刚 d_alloc，未入哈希/父链 */
 static constexpr uint32_t DCACHE_NEGATIVE = 1u << 1;   /* 负项：d_inode == nullptr */
@@ -62,7 +87,9 @@ static constexpr uint32_t DCACHE_NEGATIVE = 1u << 1;   /* 负项：d_inode == nu
  * ════════════════════════════════════════════════════════════════════════ */
 struct super_ops {
     inode_t* (*alloc_inode)(superblock_t* sb);   /* 后端决定真实尺寸 */
-    void     (*destroy_inode)(inode_t* ino);     /* 先析构，再释放存储 */
+    /* 先析构，再释放存储；进入本回调前必须满足 vfs_types.h 的
+     * 「inode 销毁公共不变量」（tree.pages 收口为空，无 pin/borrow/busy 残留）。 */
+    void     (*destroy_inode)(inode_t* ino);
     int      (*statfs)(superblock_t* sb, struct sparrow_statfs* out); /* 只读汇总 */
     /* 释放后端 s_fs_info；VFS 不解释 s_fs_info，释放归后端。
      * VFS 在 vfs_sb_free 里、delete sb 之前调用（可空 = 后端无私有状态）。 */
