@@ -186,4 +186,5 @@
 - **`swapoff` 运行期入口 / TRIM**：按执行规划边界不在 0.2.3 本刀验收（契约保留，
   空 storage swapoff 与引擎回滚测试已过）。
 - OOM-killer（0.4）、多 kswapd / 多 area 优先级、32K 槽聚合、swapfile over
-  RavenFS（0.2.6）、阶段 9 LpVice 实机压测（后续独立阶段）。
+  RavenFS（0.2.6）、阶段 9 LpVice 实机压测（已升格为独立阶段，进行中；见
+  `Docs/vfs/vfs_0.2.3_phase9_lpvice_draft.md`，未验收）。
