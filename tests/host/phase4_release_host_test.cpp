@@ -492,6 +492,184 @@ void test_sweep_holes_uses_unified_release()
     cleanup_env(e);
 }
 
+void test_sweep_holes_linear_many_chunks()
+{
+    content_host_t* h = nullptr;
+    check(ummu_host_zero_create(1024 * kPage, &h) == 0 && h != nullptr,
+          "sweepN: host create");
+    if (h == nullptr) return;
+    content_tree* tree = content_host_tree(h);
+    const int frames0 = g_host_fpa_frames_outstanding;
+    {
+        spinlock_interrupt_about_guard g(h->lock);
+        for (uint32_t i = 0; i < 1024; ++i) {
+            phyaddr_t pa = 0;
+            if (!alloc_frame(&pa)) {
+                check(false, "sweepN: alloc frame");
+                continue;
+            }
+            chunk* c = new_resident(pa);
+            if (!tree->pages.insert(static_cast<uint64_t>(i) * kPage, c)) {
+                check(false, "sweepN: insert chunk");
+                (void)FreePagesAllocator::free(pa, kPage, true);
+                delete c;
+            }
+        }
+    }
+    {
+        spinlock_interrupt_about_guard g(h->lock);
+        check_u64(tree->pages.nr_entries(), 1024, "sweepN: 1024 chunks indexed");
+    }
+    const uint64_t free_before = g_host_fpa_free_calls;
+    ummu_proxy_sweep_holes(h);
+    {
+        spinlock_interrupt_about_guard g(h->lock);
+        check_u64(tree->pages.nr_entries(), 0,
+                  "sweepN: all >32 batches reclaimed in one sweep");
+    }
+    check_u64(g_host_fpa_free_calls, free_before + 1024,
+              "sweepN: 1024 frames freed");
+    check_u64(static_cast<uint64_t>(g_host_fpa_frames_outstanding),
+              static_cast<uint64_t>(frames0), "sweepN: FPA balanced");
+    check(ummu_host_put(h) == 0, "sweepN: host put destroys empty host");
+}
+
+void test_sweep_holes_rmap_coverage_and_overflow()
+{
+    content_host_t* h = nullptr;
+    const uint64_t kPages = 80;
+    check(ummu_host_zero_create(kPages * kPage, &h) == 0 && h != nullptr,
+          "sweepC: host create");
+    if (h == nullptr) return;
+    content_tree* tree = content_host_tree(h);
+    {
+        spinlock_interrupt_about_guard g(h->lock);
+        for (uint64_t i = 0; i < kPages; ++i) {
+            phyaddr_t pa = 0;
+            if (!alloc_frame(&pa)) {
+                check(false, "sweepC: alloc frame");
+                continue;
+            }
+            chunk* c = new_resident(pa);
+            if (!tree->pages.insert(i * kPage, c)) {
+                check(false, "sweepC: insert chunk");
+                (void)FreePagesAllocator::free(pa, kPage, true);
+                delete c;
+            }
+        }
+    }
+
+    /* 40 个互不相邻的 rmap 窗口（> kMaxSweepCover=32）覆盖偶数页；
+     * 奇数页是孤儿。显式构造以覆盖合并表溢出回退路径。 */
+    ummu_interval_t* iv = nullptr;
+    check(ummu_interval_create(0x100000, kPages, pgaccess{}, &iv) == 0 &&
+              iv != nullptr,
+          "sweepC: interval create");
+    if (iv == nullptr) {
+        (void)ummu_host_put(h);
+        return;
+    }
+    for (uint64_t i = 0; i < kPages; i += 2) {
+        check(ummu_bind(iv, h, 0x100000 + i * kPage, kPage, i * kPage) == 0,
+              "sweepC: bind even window");
+    }
+    const uint64_t free_before = g_host_fpa_free_calls;
+    ummu_proxy_sweep_holes(h);
+    {
+        spinlock_interrupt_about_guard g(h->lock);
+        check_u64(tree->pages.nr_entries(), kPages / 2,
+                  "sweepC: only even covered chunks kept");
+        bool ok = true;
+        for (uint64_t i = 0; i < kPages; ++i) {
+            const bool expect = (i % 2) == 0;
+            const bool present = tree->pages.find(i * kPage) != nullptr;
+            if (present != expect) ok = false;
+        }
+        check(ok, "sweepC: covered/odd page placement exact");
+    }
+    check_u64(g_host_fpa_free_calls, free_before + kPages / 2,
+              "sweepC: 40 odd orphan frames freed");
+    check(ummu_unbind_all(iv) == 0, "sweepC: unbind all");
+    check(ummu_interval_destroy(iv) == 0, "sweepC: destroy interval");
+    check(ummu_host_put(h) == 0, "sweepC: host release frees covered chunks");
+}
+
+void test_teardown_sweep_keepalive_and_hole()
+{
+    content_host_t* h = nullptr;
+    check(ummu_host_zero_create(4 * kPage, &h) == 0 && h != nullptr,
+          "teardownS: host create");
+    if (h == nullptr) return;
+    content_tree* tree = content_host_tree(h);
+    {
+        spinlock_interrupt_about_guard g(h->lock);
+        for (uint64_t i = 0; i < 4; ++i) {
+            phyaddr_t pa = 0;
+            if (!alloc_frame(&pa)) {
+                check(false, "teardownS: alloc frame");
+                continue;
+            }
+            chunk* c = new_resident(pa);
+            if (!tree->pages.insert(i * kPage, c)) {
+                check(false, "teardownS: insert chunk");
+                (void)FreePagesAllocator::free(pa, kPage, true);
+                delete c;
+            }
+        }
+    }
+
+    ummu_interval_t* ivA = nullptr;
+    ummu_interval_t* ivB = nullptr;
+    ummu_interval_t* ivC = nullptr;
+    check(ummu_interval_create(0x200000, 1, pgaccess{}, &ivA) == 0,
+          "teardownS: ivA create");
+    check(ummu_interval_create(0x300000, 2, pgaccess{}, &ivB) == 0,
+          "teardownS: ivB create");
+    check(ummu_interval_create(0x400000, 1, pgaccess{}, &ivC) == 0,
+          "teardownS: ivC create");
+    if (ivA == nullptr || ivB == nullptr || ivC == nullptr) return;
+
+    check(ummu_bind(ivA, h, 0x200000, kPage, 0) == 0,
+          "teardownS: bind A offset 0");
+    /* ivB 同一宿主两条 binding：验证去重只取一次临时引用。 */
+    check(ummu_bind(ivB, h, 0x300000, kPage, kPage) == 0,
+          "teardownS: bind B offset 1");
+    check(ummu_bind(ivB, h, 0x301000, kPage, 2 * kPage) == 0,
+          "teardownS: bind B offset 2");
+    check(ummu_bind(ivC, h, 0x400000, kPage, 3 * kPage) == 0,
+          "teardownS: bind C offset 3");
+    check_u64(host_refcount_load(h), 5,
+              "teardownS: create + A + 2xB + C refs");
+
+    const uint64_t free_before = g_host_fpa_free_calls;
+    check(ummu_interval_teardown_sweep(ivB) == 0,
+          "teardownS: teardown_sweep B");
+    check_u64(host_refcount_load(h), 3,
+              "teardownS: refs after unbind (create + A + C)");
+    {
+        spinlock_interrupt_about_guard g(h->lock);
+        check_u64(tree->pages.nr_entries(), 2,
+                  "teardownS: B hole chunks swept");
+        check(tree->pages.find(0) != nullptr &&
+                  tree->pages.find(3 * kPage) != nullptr,
+              "teardownS: A/C covered chunks kept");
+        check(tree->pages.find(kPage) == nullptr &&
+                  tree->pages.find(2 * kPage) == nullptr,
+              "teardownS: B hole chunks removed");
+    }
+    check_u64(g_host_fpa_free_calls, free_before + 2,
+              "teardownS: 2 orphan frames reclaimed");
+
+    check(ummu_interval_teardown(ivA) == 0, "teardownS: teardown A");
+    check_u64(host_refcount_load(h), 2, "teardownS: A gone (create + C)");
+    check(ummu_interval_teardown_sweep(ivC) == 0,
+          "teardownS: teardown_sweep C");
+    check_u64(host_refcount_load(h), 1, "teardownS: only create ref left");
+    check(ummu_host_put(h) == 0, "teardownS: host release");
+    check_u64(g_host_fpa_free_calls, free_before + 4,
+              "teardownS: all 4 frames reclaimed");
+}
+
 } // namespace
 
 int main()
@@ -500,11 +678,17 @@ int main()
     g_host_block_if_equal_hook = nullptr;
     g_host_block_if_equal_calls = 0;
 
+    check(ummu_init() == 0, "init: ummu_init");
+    check(ummu_tree_registry_init(64) == 0, "init: tree registry");
+
     test_swapped_release_returns_slot_not_frame();
     test_chunk_diag_helper();
     test_inflight_defer_and_wait();
     test_borrowed_release_only_returns_borrow();
     test_sweep_holes_uses_unified_release();
+    test_sweep_holes_linear_many_chunks();
+    test_sweep_holes_rmap_coverage_and_overflow();
+    test_teardown_sweep_keepalive_and_hole();
 
     std::printf("##PHASE4_RELEASE_HOST_RESULT## pass=%d fail=%d\n", g_pass,
                 g_fail);

@@ -62,9 +62,29 @@ extern "C" int out_interrupt_vec_free(uint8_t vec,uint32_t processor_id);
 extern "C" int out_interrupt_vec_get(uint8_t vec,uint32_t processor_id,interrupt_token_t** out);
 extern "C" void broadcast_halt();//广播所有处理器的停机IPI
 extern "C" void halt_on(uint32_t id, bool is_apicid);//is_apicid==true则id是apicid, 否则是processor_id
-//抢占式ipi结果码定义：1为成功 2为抢占失败 3为超时 4为目标不存在 
+// 抢占式ipi结果码定义：1为成功 2为抢占失败 3为超时 4为目标不存在 
 extern "C" uint64_t fly_ipi_send(ipi_package_t*package);//返回ipi结果码
 extern "C" __uint128_t returnable_ipi_send(ipi_package_t*package);//高64bit是函数返回值，低64bit是ipi结果码
+
+/* ── WP9B-2 诊断观测（只读计数，不改 RPC 语义）──
+ * 只统计 returnable_ipi_send 的非成功/超时/清槽 CAS 重试分支（成功与超时
+ * 路径的 slot 读写均经 cmpxchg16b 原子快照，避免 128-bit 撕裂读）；全为
+ * relaxed 原子，无锁、无锁序边。
+ * 消费方：AddresSpace.cpp tlb_invalidate_execute 在 deadline panic 时快照。 */
+struct returnable_ipi_diag_t {
+    uint64_t arm_busy;            /* 抢占 slot 失败（lo=2 BUSY）次数 */
+    uint64_t timeout_total;       /* 进入 100ms 超时分支次数 */
+    uint64_t timeout_late_ack;    /* 超时重检 (a) 见 lo==1 并按成功收尾次数 */
+    uint64_t timeout_cleared;     /* 超时重检 (b) 确认仍是本请求并清槽次数 */
+    uint64_t timeout_unexpected;  /* 超时重检非预期非零态次数（已记录并 CAS 清槽） */
+    uint64_t release_cas_fail;    /* 清槽 CAS 失败重试次数（循环重读重试，不再残留） */
+    uint64_t last_unexpected_lo;  /* 最近一次非预期/清槽失败时 slot 低 64 位 */
+    uint64_t last_unexpected_hi;  /* 最近一次非预期/清槽失败时 slot 高 64 位 */
+    uint32_t last_unexpected_id;  /* 最近一次非预期/清槽失败时目标 id */
+    uint32_t last_unexpected_apic;/* 最近一次目标 id 是否 apicid */
+};
+extern "C" void returnable_ipi_diag_snapshot(returnable_ipi_diag_t* out);
+extern "C" void returnable_ipi_diag_reset();
 // 定向 resched IPI（不等待）：把 processor_id 的调度器踢一次。
 // 跨核唤醒后使用；可在中断上下文调用。重复投递幂等。
 extern "C" void send_resched_ipi(uint32_t processor_id);

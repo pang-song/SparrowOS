@@ -18,6 +18,78 @@ extern "C" bool cmpxchg16b(void* ptr, void* expected, const void* desired);
 extern uint32_t logical_processor_count;
 extern vm_interval conjucnt_GSs;
 
+// ── WP9B-2 诊断计数（无锁 relaxed 原子；只在非成功/异常分支累加）──
+static returnable_ipi_diag_t g_ret_ipi_diag;
+
+/* WP9B-2：用 cmpxchg16b 原子读整个 128-bit slot，避免 `__uint128_t cur =
+ * slot` 被编译成两次 64-bit 普通读（lo/hi 撕裂；例如读到 lo=1 却是旧 hi
+ * 或反之，随后 CAS 必败且槽残留）。
+ * 语义：期望值/目标值都传 0；若槽为 0 CAS 成功且仍是 0；若槽非 0 CAS
+ * 失败并把内存中的完整 128-bit 当前值写回 expected。两条路径都得到原子
+ * 快照，且成功路径的 0→0 写不改变槽状态。 */
+static inline __uint128_t slot_atomic_load(__uint128_t* slot)
+{
+    __uint128_t expected = 0;
+    __uint128_t zero = 0;
+    (void)cmpxchg16b(slot, &expected, &zero);
+    return expected;
+}
+
+static inline void ret_ipi_diag_record_bad(const gs_complex_t* complex,
+                                           const ipi_package_t* package,
+                                           __uint128_t slot)
+{
+    __atomic_store_n(&g_ret_ipi_diag.last_unexpected_lo, (uint64_t)slot,
+                     __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ret_ipi_diag.last_unexpected_hi,
+                     (uint64_t)(slot >> 64), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ret_ipi_diag.last_unexpected_id, package->id,
+                     __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ret_ipi_diag.last_unexpected_apic,
+                     (uint32_t)(package->is_apicid ? 1u : 0u),
+                     __ATOMIC_RELAXED);
+    (void)complex;
+}
+
+extern "C" void returnable_ipi_diag_snapshot(returnable_ipi_diag_t* out)
+{
+    if (out == nullptr) return;
+    __builtin_memset(out, 0, sizeof *out);
+    out->arm_busy = __atomic_load_n(&g_ret_ipi_diag.arm_busy, __ATOMIC_RELAXED);
+    out->timeout_total =
+        __atomic_load_n(&g_ret_ipi_diag.timeout_total, __ATOMIC_RELAXED);
+    out->timeout_late_ack =
+        __atomic_load_n(&g_ret_ipi_diag.timeout_late_ack, __ATOMIC_RELAXED);
+    out->timeout_cleared =
+        __atomic_load_n(&g_ret_ipi_diag.timeout_cleared, __ATOMIC_RELAXED);
+    out->timeout_unexpected =
+        __atomic_load_n(&g_ret_ipi_diag.timeout_unexpected, __ATOMIC_RELAXED);
+    out->release_cas_fail =
+        __atomic_load_n(&g_ret_ipi_diag.release_cas_fail, __ATOMIC_RELAXED);
+    out->last_unexpected_lo =
+        __atomic_load_n(&g_ret_ipi_diag.last_unexpected_lo, __ATOMIC_RELAXED);
+    out->last_unexpected_hi =
+        __atomic_load_n(&g_ret_ipi_diag.last_unexpected_hi, __ATOMIC_RELAXED);
+    out->last_unexpected_id =
+        __atomic_load_n(&g_ret_ipi_diag.last_unexpected_id, __ATOMIC_RELAXED);
+    out->last_unexpected_apic =
+        __atomic_load_n(&g_ret_ipi_diag.last_unexpected_apic, __ATOMIC_RELAXED);
+}
+
+extern "C" void returnable_ipi_diag_reset()
+{
+    __atomic_store_n(&g_ret_ipi_diag.arm_busy, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ret_ipi_diag.timeout_total, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ret_ipi_diag.timeout_late_ack, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ret_ipi_diag.timeout_cleared, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ret_ipi_diag.timeout_unexpected, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ret_ipi_diag.release_cas_fail, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ret_ipi_diag.last_unexpected_lo, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ret_ipi_diag.last_unexpected_hi, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ret_ipi_diag.last_unexpected_id, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ret_ipi_diag.last_unexpected_apic, 0, __ATOMIC_RELAXED);
+}
+
 // ── 辅助：id → gs_complex_t* 解析 ─────────────────────────────────
 static gs_complex_t* resolve_target(uint32_t id, bool is_apicid)
 {
@@ -146,8 +218,10 @@ __uint128_t returnable_ipi_send(ipi_package_t *package)
     __uint128_t expected = 0;
     __uint128_t desired  = package->func
                          | ((__uint128_t)(uint64_t)package->arg << 64);
-    if (!cmpxchg16b(&complex->local_ipi_complex, &expected, &desired))
+    if (!cmpxchg16b(&complex->local_ipi_complex, &expected, &desired)) {
+        __atomic_add_fetch(&g_ret_ipi_diag.arm_busy, 1, __ATOMIC_RELAXED);
         return (__uint128_t)0 << 64 | 2;   // BUSY
+    }
 
     /* 发 IPI */
     uint32_t dest_apicid = package->is_apicid
@@ -155,34 +229,124 @@ __uint128_t returnable_ipi_send(ipi_package_t *package)
         : target_x2apicid(complex);
     x2apic::x2apic_driver::raw_send_ipi(make_ipi_icr(ipi_vecs::IPI_RETURNABLE, dest_apicid));
 
-    /* 轮询结果：lo64 != func → target 已消费并写回 */
+    /* 轮询结果：lo64 == 1 → target 已消费并写回 result_box */
     uint64_t deadline = ktime::get_microsecond_stamp() + 100000;  // 100ms (真机 10ms 太紧)
     if (!ipi_wait_lo(&complex->local_ipi_complex, deadline)) {
+        __atomic_add_fetch(&g_ret_ipi_diag.timeout_total, 1, __ATOMIC_RELAXED);
         // R6 迟到消费重检：
-        //  (a) 若对端在 deadline 后瞬间回写(lo64==1)，按成功处理（不丢这次失效）；
-        //  (b) 否则确认 slot 仍是本次 armed 的 request 再原子释放；
-        //      若既非回写也非本请求，则不强写（避免与 target 回写竞争）——直接放弃。
+        //  (a) 原子读到 result_box(lo64==1)：按成功处理（不丢这次失效），CAS 清槽；
+        //  (b) 原子确认仍是本次 armed request（cur == desired）：CAS 清槽返回超时；
+        //  (c) 0：槽已被清，直接按超时返回；
+        //  (d) 其它非零态（并发/异常残留）：记账并原子清槽，避免后续恒 BUSY；
+        //      CAS 失败说明槽在快照后被改写，一律循环重读重试。
+        bool late_have = false;
+        uint64_t late_result = 0;
+        bool unexpected_recorded = false;
         for (;;) {
-            __uint128_t cur = complex->local_ipi_complex;
-            if ((uint64_t)cur == 1) {                       // (a) 已回写结果
-                uint64_t res = (uint64_t)(cur >> 64);
+            __uint128_t cur = slot_atomic_load(&complex->local_ipi_complex);
+            const uint64_t lo = static_cast<uint64_t>(cur);
+            const uint64_t hi = static_cast<uint64_t>(cur >> 64);
+
+            if (lo == 1) {                                  // (a) 已回写结果
+                late_have = true;
+                late_result = hi;
+                __uint128_t expected = cur;
                 __uint128_t z = 0;
-                cmpxchg16b(&complex->local_ipi_complex, &cur, &z);
-                return (__uint128_t)res << 64 | 1;
+                if (cmpxchg16b(&complex->local_ipi_complex, &expected, &z)) {
+                    __atomic_add_fetch(&g_ret_ipi_diag.timeout_late_ack, 1,
+                                       __ATOMIC_RELAXED);
+                    return (__uint128_t)hi << 64 | 1;
+                }
+                /* 槽在快照与 CAS 间变化（例如目标回写/其它清理）：重读重试。 */
+                __atomic_add_fetch(&g_ret_ipi_diag.release_cas_fail, 1,
+                                   __ATOMIC_RELAXED);
+                continue;
             }
-            if (cur == desired) {                           // (b) 仍是我们的请求 → 释放
+            if (cur == desired) {                           // (b) 仍是本请求 → 释放
+                __uint128_t expected = cur;
                 __uint128_t z = 0;
-                if (cmpxchg16b(&complex->local_ipi_complex, &cur, &z))
+                if (cmpxchg16b(&complex->local_ipi_complex, &expected, &z)) {
+                    __atomic_add_fetch(&g_ret_ipi_diag.timeout_cleared, 1,
+                                       __ATOMIC_RELAXED);
                     return (__uint128_t)0 << 64 | 3;        // 超时
+                }
+                __atomic_add_fetch(&g_ret_ipi_diag.release_cas_fail, 1,
+                                   __ATOMIC_RELAXED);
                 continue;                                   // 竞争：重读
             }
-            return (__uint128_t)0 << 64 | 3;                // 非预期态（try-lock 下不应发生）
+            if (cur == 0) {                                 // (c) 槽已空
+                if (late_have) {
+                    __atomic_add_fetch(&g_ret_ipi_diag.timeout_late_ack, 1,
+                                       __ATOMIC_RELAXED);
+                    return (__uint128_t)late_result << 64 | 1;
+                }
+                __atomic_add_fetch(&g_ret_ipi_diag.timeout_cleared, 1,
+                                   __ATOMIC_RELAXED);
+                return (__uint128_t)0 << 64 | 3;
+            }
+            /* (d) 非预期非零态（WP9B-2 修复：旧实现在此直接返回 3 不清槽，
+             * 导致后续调用恒 BUSY）。诊断只记一次，随后 CAS 清槽；失败重读。 */
+            if (!unexpected_recorded) {
+                unexpected_recorded = true;
+                __atomic_add_fetch(&g_ret_ipi_diag.timeout_unexpected, 1,
+                                   __ATOMIC_RELAXED);
+                ret_ipi_diag_record_bad(complex, package, cur);
+                pr_err("[ipi] returnable timeout unexpected slot=%llx.%llx target=%u apic=%u\n",
+                       (unsigned long long)hi,
+                       (unsigned long long)lo,
+                       (unsigned)package->id,
+                       (unsigned)(package->is_apicid ? 1u : 0u));
+            }
+            __uint128_t expected = cur;
+            __uint128_t z = 0;
+            if (cmpxchg16b(&complex->local_ipi_complex, &expected, &z)) {
+                return (__uint128_t)0 << 64 | 3;
+            }
+            __atomic_add_fetch(&g_ret_ipi_diag.release_cas_fail, 1,
+                               __ATOMIC_RELAXED);
         }
     }
-    __uint128_t val = complex->local_ipi_complex;
-    uint64_t result = (uint64_t)(val >> 64);
-     __uint128_t release_zero=0;
-    cmpxchg16b(&complex->local_ipi_complex, &val, &release_zero);     // 释放槽
+
+    /* 正常成功路径：atomic 快照取 result_box 并 CAS 清槽；若 CAS 失败
+     * （槽在快照后被改写），循环重读重试，绝不留下 result_box 残留。 */
+    uint64_t result = 0;
+    bool have_result = false;
+    for (;;) {
+        __uint128_t cur = slot_atomic_load(&complex->local_ipi_complex);
+        const uint64_t lo = static_cast<uint64_t>(cur);
+        const uint64_t hi = static_cast<uint64_t>(cur >> 64);
+        if (lo == 1) {
+            result = hi;
+            have_result = true;
+            __uint128_t expected = cur;
+            __uint128_t z = 0;
+            if (cmpxchg16b(&complex->local_ipi_complex, &expected, &z)) {
+                break;
+            }
+            __atomic_add_fetch(&g_ret_ipi_diag.release_cas_fail, 1,
+                               __ATOMIC_RELAXED);
+            continue;
+        }
+        if (cur == 0) {
+            if (have_result) break;
+            /* 槽已空但未观测到 result_box（外部清理/异常）：不滞留槽，
+             * 返回当前 result（0），保持成功返回语义。 */
+            break;
+        }
+        /* 非预期非零态：诊断记录并 CAS 清槽重试，避免残留导致恒 BUSY。 */
+        __atomic_add_fetch(&g_ret_ipi_diag.release_cas_fail, 1,
+                           __ATOMIC_RELAXED);
+        ret_ipi_diag_record_bad(complex, package, cur);
+        pr_err("[ipi] returnable release unexpected slot=%llx.%llx target=%u\n",
+               (unsigned long long)hi,
+               (unsigned long long)lo,
+               (unsigned)package->id);
+        __uint128_t expected = cur;
+        __uint128_t z = 0;
+        if (cmpxchg16b(&complex->local_ipi_complex, &expected, &z)) {
+            break;
+        }
+    }
     return (__uint128_t)result << 64 | 1;  // 成功
 }
 

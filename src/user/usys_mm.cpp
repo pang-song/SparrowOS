@@ -764,14 +764,22 @@ int64_t do_munmap(process* p, uint64_t addr, uint64_t length)
         unmap_interval_ptes(p->as, doomed[i], doomed[i]->vbase, doomed[i]->vend);
     }
 
-    /* ── ② 元数据：出表 → unbind → 存活 proxy sweep → destroy D ── */
+    /* ── ② 元数据：先在 vm 写锁内出表（erase 完成后 interval 对树不可达），
+     * 再放锁做 unbind/sweep/destroy ──
+     * WP9B-2：teardown_sweep 的 sweep 是 O(N) 但可能覆盖整段共享 proxy 的
+     * 大量页；绝不能放在 vm 写锁（IF=0 irq-save）临界区内，否则同核无法
+     * 递送 IPI_RETURNABLE，跨核 TLB shootdown 会拖到 deadline panic。
+     * interval 从 vm 表摘除后不再有新的查找者持有它；teardown_sweep 内部
+     * 对每个宿主取临时引用保活，锁外执行的并发语义见 ummu.h 契约。 */
     {
         spinrwlock_interrupt_about_write_guard g(p->vm->lock);
         for (uint32_t i = 0; i < ndoomed; ++i) {
             (void)p->vm->erase_interval(*doomed[i]);
-                        if (ummu_interval_teardown_sweep(doomed[i]) < 0) {
-                pr_err("[usys] munmap: teardown_sweep failed\n");
-            }
+        }
+    }
+    for (uint32_t i = 0; i < ndoomed; ++i) {
+        if (ummu_interval_teardown_sweep(doomed[i]) < 0) {
+            pr_err("[usys] munmap: teardown_sweep failed\n");
         }
     }
 
@@ -966,14 +974,17 @@ int64_t brk_shrink(process* p, uint64_t addr, uint64_t old_vend, uint64_t need_v
         unmap_interval_ptes(p->as, doomed[i], doomed[i]->vbase, doomed[i]->vend);
     }
 
-    /* ② 出表 → unbind → 存活 proxy sweep → destroy。 */
+    /* ② 出表（vm 写锁内）→ 放锁 unbind → 存活 proxy sweep → destroy。
+     * WP9B-2：与 do_munmap 同口径，长清扫不得持 IF=0 vm 写锁。 */
     {
         spinrwlock_interrupt_about_write_guard g(p->vm->lock);
         for (uint32_t i = 0; i < ndoomed; ++i) {
             (void)p->vm->erase_interval(*doomed[i]);
-                        if (ummu_interval_teardown_sweep(doomed[i]) < 0) {
-                pr_err("[usys] brk shrink: teardown_sweep failed\n");
-            }
+        }
+    }
+    for (uint32_t i = 0; i < ndoomed; ++i) {
+        if (ummu_interval_teardown_sweep(doomed[i]) < 0) {
+            pr_err("[usys] brk shrink: teardown_sweep failed\n");
         }
     }
 

@@ -11,7 +11,12 @@
 #include "log/printk.h"
 #include <arch/x86_64/cpuid_intel.h>
 #include "arch/x86_64/abi/GS_complex.h"
+#include "arch/x86_64/abi/GS_Slots_index_definitions.h"
 #include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"
+#include "arch/x86_64/Interrupt_system/fixed_interrupt_vectors.h"
+#include "Scheduler/each_cpu_sched_cmplx.h"
+#include "Scheduler/task.h"
+#include "arch/x86_64/core_hardwares/serial_port.h"
 #include "ktime.h"
 #include "panic.h"
 #include "boot/panic_v2.h"
@@ -638,6 +643,183 @@ bool utlb_apply_local(AddressSpace* as, uint64_t vpn, uint64_t npages,
     return false;
 }
 
+/* ── WP9B-2：deadline 诊断快照（无锁只读；不改 shootdown 语义）── */
+struct utlb_try_diag_t {
+    uint32_t attempts;
+    uint32_t ack;      /* lo==1 */
+    uint32_t busy;     /* lo==2 */
+    uint32_t timeout;  /* lo==3 */
+    uint32_t missing;  /* lo==4 */
+    uint32_t other;
+    uint32_t start_irq253;
+    uint32_t start_handled;
+    uint32_t start_miss;
+    uint8_t  last_lo;
+    uint8_t  pad[3];
+};
+
+static inline bool utlb_kptr_ok(uint64_t p)
+{
+    return p >= 0xFFFF800000000000ULL;
+}
+
+static void utlb_diag_appendf(char* buf, uint32_t cap, uint32_t* off,
+                              const char* fmt, ...)
+{
+    if (*off + 1 >= cap) return;
+    va_list ap;
+    va_start(ap, fmt);
+    const uint64_t packed =
+        klog::vprintkv2(fmt, ap, buf + *off, cap - *off);
+    va_end(ap);
+    const uint32_t n = static_cast<uint32_t>(packed & 0xFFFFFFFFu);
+    if (*off + n >= cap) *off = cap - 1;
+    else *off += n;
+}
+
+static void utlb_diag_append_target(char* buf, uint32_t cap, uint32_t* off,
+                                    AddressSpace* self, uint32_t pid,
+                                    uint64_t epoch,
+                                    uint64_t expected_func,
+                                    uint64_t expected_arg,
+                                    const utlb_try_diag_t* d,
+                                    uint32_t held)
+{
+    const uint32_t ncpu = logical_processor_count;
+    if (pid >= MAX_PROCESSORS_COUNT || pid >= ncpu) {
+        utlb_diag_appendf(buf, cap, off, " | c%u:out-of-range", pid);
+        return;
+    }
+    gs_complex_t* cx = reinterpret_cast<gs_complex_t*>(
+        conjucnt_GSs.vbase() + static_cast<uint64_t>(pid) * GS_COMPLEX_STRIDE);
+
+    const __uint128_t slot = cx->local_ipi_complex;
+    const uint64_t slo = static_cast<uint64_t>(slot);
+    const uint64_t shi = static_cast<uint64_t>(slot >> 64);
+    const __uint128_t expected =
+        static_cast<__uint128_t>(expected_func) |
+        (static_cast<__uint128_t>(expected_arg) << 64);
+    uint32_t slot_state = 3;  /* 3=other/nonzero */
+    if (slot == 0) slot_state = 0;
+    else if (slot == expected) slot_state = 1;
+    else if (slo == 1) slot_state = 2;
+
+    const uint64_t irq253 =
+        __atomic_load_n(&cx->out_interrupt_count[ipi_vecs::IPI_RETURNABLE],
+                        __ATOMIC_RELAXED);
+    const uint64_t handled =
+        __atomic_load_n(&cx->utlb_ipi_handled, __ATOMIC_RELAXED);
+    const uint64_t miss =
+        __atomic_load_n(&cx->utlb_ipi_miss, __ATOMIC_RELAXED);
+    const uint32_t d_irq = static_cast<uint32_t>(irq253) - d->start_irq253;
+    const uint32_t d_h = static_cast<uint32_t>(handled) - d->start_handled;
+    const uint32_t d_m = static_cast<uint32_t>(miss) - d->start_miss;
+
+    int pcid_idx = -1;
+    uint64_t pcid_ep = 0;
+    for (int i = 1; i <= 5; ++i) {
+        if (cx->pcid_complex.entries[i].addrSpace == self) {
+            pcid_idx = i;
+            pcid_ep = cx->pcid_complex.entries[i].tlb_epoch;
+            break;
+        }
+    }
+    const uint32_t now_pcid = cx->pcid_complex.now_using_pcid_idx;
+
+    uint64_t run = 0, leaving = 0, in_sched = 0, idle = 0, slock = 0;
+    uint64_t tid = 0;
+    uint32_t tst = 0xFF;
+    const uint64_t sc_raw = cx->slots[EACH_CPU_SCHED_CMPLX_GS_INDEX];
+    if (utlb_kptr_ok(sc_raw)) {
+        each_cpu_sched_cmplx* sc =
+            reinterpret_cast<each_cpu_sched_cmplx*>(sc_raw);
+        run = reinterpret_cast<uint64_t>(sc->running);
+        leaving = reinterpret_cast<uint64_t>(sc->leaving);
+        in_sched = sc->in_sched ? 1u : 0u;
+        idle = sc->sched.is_idle ? 1u : 0u;
+        slock = sc->sched.sched_lock.is_locked() ? 1u : 0u;
+    }
+    task* t = reinterpret_cast<task*>(run);
+    if (utlb_kptr_ok(run) && t != nullptr) {
+        tid = t->get_tid();
+        tst = static_cast<uint32_t>(t->get_state());
+    }
+
+    utlb_diag_appendf(buf, cap, off,
+        " | c%u:at=%u[%u/%u/%u/%u/%u] l=%u ss=%u sl=%llx.%llx hb=%u "
+        "pc=%d/%u/%llu/%llu irq=%u/%u hm=%u/%u/%u rp=%llx td=%llu ts=%u "
+        "le=%llx sc=%u/%u/%u",
+        pid, d->attempts, d->ack, d->busy, d->timeout, d->missing, d->other,
+        (unsigned)d->last_lo, slot_state,
+        (unsigned long long)shi, (unsigned long long)slo,
+        held, pcid_idx, (unsigned)now_pcid,
+        (unsigned long long)pcid_ep, (unsigned long long)epoch,
+        (unsigned)d_irq, (unsigned)irq253,
+        (unsigned)d_h, (unsigned)d_m, (unsigned)handled,
+        (unsigned long long)run, (unsigned long long)tid, (unsigned)tst,
+        (unsigned long long)leaving, (unsigned)in_sched, (unsigned)idle,
+        (unsigned)slock);
+}
+
+/* WP9B-2：扫描目标核运行任务的内核栈，抓候选返回地址（仅文本段区间），
+ * 用于在 deadline 现场反查目标核卡在哪条内核路径（只读、无锁、panic 前一次）。 */
+static void utlb_diag_scan_stack_range(char* buf, uint32_t cap, uint32_t* off,
+                                       const char* tag, uint64_t base,
+                                       uint64_t top, uint32_t max_shown)
+{
+    if (!utlb_kptr_ok(base) || top <= base || (top - base) > (64ULL << 12))
+        return;
+    const uint64_t tb = reinterpret_cast<uint64_t>(&text_begin);
+    const uint64_t te = reinterpret_cast<uint64_t>(&text_end);
+    utlb_diag_appendf(buf, cap, off, " | stk_%s[", tag);
+    uint32_t shown = 0;
+    for (uint64_t a = (top & ~7ULL) - 8; a >= base + 8 && shown < max_shown; a -= 8) {
+        const uint64_t v =
+            *reinterpret_cast<const volatile uint64_t*>(a);
+        if (v >= tb && v < te) {
+            utlb_diag_appendf(buf, cap, off, "%s%llx", shown ? "," : "",
+                              (unsigned long long)v);
+            ++shown;
+        }
+    }
+    utlb_diag_appendf(buf, cap, off, "]");
+}
+
+static void utlb_diag_append_target_stacks(char* buf, uint32_t cap,
+                                           uint32_t* off, uint32_t pid)
+{
+    if (pid >= logical_processor_count || pid >= MAX_PROCESSORS_COUNT) return;
+    gs_complex_t* cx = reinterpret_cast<gs_complex_t*>(
+        conjucnt_GSs.vbase() + static_cast<uint64_t>(pid) * GS_COMPLEX_STRIDE);
+    const uint64_t sc_raw = cx->slots[EACH_CPU_SCHED_CMPLX_GS_INDEX];
+    uint64_t run = 0;
+    if (utlb_kptr_ok(sc_raw)) {
+        each_cpu_sched_cmplx* sc =
+            reinterpret_cast<each_cpu_sched_cmplx*>(sc_raw);
+        run = reinterpret_cast<uint64_t>(sc->running);
+    }
+    if (utlb_kptr_ok(run)) {
+        task* t = reinterpret_cast<task*>(run);
+        const uint64_t base = t->priv_stack_base;
+        const uint32_t pages = t->priv_stack_pages;
+        if (utlb_kptr_ok(base) && pages > 0 && pages <= 64) {
+            utlb_diag_scan_stack_range(buf, cap, off, "priv", base,
+                                       base + (static_cast<uint64_t>(pages) << 12),
+                                       32);
+        }
+    }
+    const uint64_t sp_raw = reinterpret_cast<uint64_t>(cx->stacks_ptr);
+    if (utlb_kptr_ok(sp_raw)) {
+        const per_processor_hardware_stack_t* sp =
+            reinterpret_cast<const per_processor_hardware_stack_t*>(sp_raw);
+        const uint64_t r0 = reinterpret_cast<uint64_t>(sp->stack_rsp0);
+        if (utlb_kptr_ok(r0)) {
+            utlb_diag_scan_stack_range(buf, cap, off, "rsp0", r0,
+                                       r0 + RSP0_STACKSIZE, 16);
+        }
+    }
+}
+
 }  // namespace
 
 extern "C" uint64_t utlb_invalidate(uspace_tlb_shutdown_infopak* pak)
@@ -708,18 +890,87 @@ void AddressSpace::tlb_invalidate_execute(uint64_t vpn, uint64_t npages,
     pak.npages = npages;
     pak.epoch = epoch;
 
+    /* WP9B-2：本次 shootdown 的按目标尝试统计（仅 pending 目标惰性初始化；
+     * 无锁、无全局原子，成功路径只多几条本地自增）。 */
+    utlb_try_diag_t diag[MAX_PROCESSORS_COUNT];
+    uint64_t diag_inited = 0;
+
     uint64_t deadline = ktime::get_microsecond_stamp() +
                         500000ULL + static_cast<uint64_t>(nproc) * 1000ULL;
     while (any_pending()) {
         if (ktime::get_microsecond_stamp() >= deadline) {
-            panic_v2(nullptr,
-                     "utlb_invalidate: deadline exceeded as=%p vpn=0x%llx "
-                     "pages=%llu epoch=%llu pending=0x%llx",
-                     static_cast<void*>(this),
-                     static_cast<unsigned long long>(vpn << 12),
-                     static_cast<unsigned long long>(npages),
-                     static_cast<unsigned long long>(epoch),
-                     static_cast<unsigned long long>(pending[0]));
+            char dbuf[512];
+            uint32_t off = 0;
+            utlb_diag_appendf(
+                dbuf, sizeof dbuf, &off,
+                "utlb_invalidate: deadline exceeded as=%p vpn=0x%llx "
+                "pages=%llu epoch=%llu pending=0x%llx",
+                static_cast<void*>(this),
+                static_cast<unsigned long long>(vpn << 12),
+                static_cast<unsigned long long>(npages),
+                static_cast<unsigned long long>(epoch),
+                static_cast<unsigned long long>(pending[0]));
+            for (uint32_t w = 0; w < words; ++w) {
+                uint64_t m = pending[w];
+                while (m != 0) {
+                    const uint32_t bit = static_cast<uint32_t>(
+                        __builtin_ctzll(m));
+                    const uint32_t pid = w * 64 + bit;
+                    m &= m - 1;
+                    if (pid >= MAX_PROCESSORS_COUNT || pid >= nproc) continue;
+                    if ((diag_inited & (1ULL << pid)) == 0) {
+                        utlb_diag_appendf(dbuf, sizeof dbuf, &off,
+                                          " | c%u:no-attempt", pid);
+                        continue;
+                    }
+                    const uint64_t bm = __atomic_load_n(
+                        &tlb_holding_bitmap[w], __ATOMIC_RELAXED);
+                    const uint32_t held = (bm & (1ULL << bit)) ? 1u : 0u;
+                    utlb_diag_append_target(
+                        dbuf, sizeof dbuf, &off, this, pid, epoch,
+                        reinterpret_cast<uint64_t>(&utlb_invalidate),
+                        reinterpret_cast<uint64_t>(&pak),
+                        &diag[pid], held);
+                }
+            }
+            returnable_ipi_diag_t rd{};
+            returnable_ipi_diag_snapshot(&rd);
+            utlb_diag_appendf(
+                dbuf, sizeof dbuf, &off,
+                " | g:busy=%llu to=%llu la=%llu cl=%llu un=%llu rel=%llu "
+                "u=%llx.%llx@%u/%u",
+                (unsigned long long)rd.arm_busy,
+                (unsigned long long)rd.timeout_total,
+                (unsigned long long)rd.timeout_late_ack,
+                (unsigned long long)rd.timeout_cleared,
+                (unsigned long long)rd.timeout_unexpected,
+                (unsigned long long)rd.release_cas_fail,
+                (unsigned long long)rd.last_unexpected_hi,
+                (unsigned long long)rd.last_unexpected_lo,
+                (unsigned)rd.last_unexpected_id,
+                (unsigned)rd.last_unexpected_apic);
+            /* 串口详细旁路：panic.elf 的 will 只有 512B，这里直接 polling 输出
+             * 目标核内核栈候选返回地址（供离线 addr2line 反查卡住路径）。 */
+            {
+                char sbuf[2048];
+                uint32_t soff = 0;
+                utlb_diag_appendf(sbuf, sizeof sbuf, &soff,
+                                  "\r\n[utlb-diag] %s", dbuf);
+                for (uint32_t w = 0; w < words; ++w) {
+                    uint64_t m = pending[w];
+                    while (m != 0) {
+                        const uint32_t bit = static_cast<uint32_t>(
+                            __builtin_ctzll(m));
+                        const uint32_t pid = w * 64 + bit;
+                        m &= m - 1;
+                        utlb_diag_append_target_stacks(
+                            sbuf, sizeof sbuf, &soff, pid);
+                    }
+                }
+                utlb_diag_appendf(sbuf, sizeof sbuf, &soff, "\r\n");
+                polling_puts(sbuf, soff);
+            }
+            panic_v2(nullptr, "%s", dbuf);
         }
         bool made_progress = false;
         for (uint32_t pid = 0; pid < nproc; ++pid) {
@@ -727,6 +978,24 @@ void AddressSpace::tlb_invalidate_execute(uint64_t vpn, uint64_t npages,
             const uint32_t w = pid / 64;
             const uint64_t b = 1ULL << (pid % 64);
             if (!(pending[w] & b)) continue;
+
+            if ((diag_inited & (1ULL << pid)) == 0) {
+                diag_inited |= (1ULL << pid);
+                utlb_try_diag_t& dd = diag[pid];
+                dd = utlb_try_diag_t{};
+                const gs_complex_t* tcx =
+                    reinterpret_cast<const gs_complex_t*>(
+                        conjucnt_GSs.vbase() +
+                        static_cast<uint64_t>(pid) * GS_COMPLEX_STRIDE);
+                dd.start_irq253 = static_cast<uint32_t>(__atomic_load_n(
+                    &tcx->out_interrupt_count[ipi_vecs::IPI_RETURNABLE],
+                    __ATOMIC_RELAXED));
+                dd.start_handled = static_cast<uint32_t>(__atomic_load_n(
+                    &tcx->utlb_ipi_handled, __ATOMIC_RELAXED));
+                dd.start_miss = static_cast<uint32_t>(__atomic_load_n(
+                    &tcx->utlb_ipi_miss, __ATOMIC_RELAXED));
+            }
+            utlb_try_diag_t& dd = diag[pid];
 
             ipi_package_t ipi{};
             ipi.arg = &pak;
@@ -736,6 +1005,13 @@ void AddressSpace::tlb_invalidate_execute(uint64_t vpn, uint64_t npages,
             ipi.is_returnable = true;
             __uint128_t result = returnable_ipi_send(&ipi);
             const uint64_t lo = static_cast<uint64_t>(result);
+            ++dd.attempts;
+            dd.last_lo = static_cast<uint8_t>(lo);
+            if (lo == 1) ++dd.ack;
+            else if (lo == 2) ++dd.busy;
+            else if (lo == 3) ++dd.timeout;
+            else if (lo == 4) ++dd.missing;
+            else ++dd.other;
             if (lo == 1 || lo == 4) {
                 /* 1=收到 ACK（远端已执行/脱靶空操作）；4=目标不存在。 */
                 pending[w] &= ~b;

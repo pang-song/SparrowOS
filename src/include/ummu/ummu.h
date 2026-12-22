@@ -657,7 +657,9 @@ int ummu_interval_split(ummu_interval_t* iv, uint64_t X,
  *   · CONTENT_ANON：释放匿名物理帧 + delete 记录 + 回扣 anon obs；
  *   · CONTENT_PRIVATE_FILE：释放私有物理帧（仅 RESIDENT）+ delete 记录
  *     （不做 tmpfs 计费、不回扣 anon obs）；
- *   · CONTENT_INODE：共享页缓存，不动任何 chunk（直接返回）。 */
+ *   · CONTENT_INODE：共享页缓存，不动任何 chunk（直接返回）。
+ * 复杂度：按单调 cursor 单遍扫描 pages，每 chunk 每次 sweep 最多访问一次；
+ * 锁内收集/摘链，锁外 ummu_chunk_release，不持 host.lock 调 FPA/AS/睡眠。 */
 void ummu_proxy_sweep_holes(content_host_t* host);
 
 /* 拆一段 interval：ummu_unbind_all（各绑定 ref--，归零者释放）+ destroy interval。
@@ -674,10 +676,14 @@ int ummu_interval_teardown(ummu_interval_t* iv);
  * 收缩删掉的只是 proxy 的一个子窗口，proxy 本身还活着，必须在解绑后立即
  * sweep（草案 §6 / §7.5），否则孤儿页要等到进程退出才回收。
  *
- * 存活判定在 unbind 之前做快照：统计本 interval 内每个 proxy 的绑定节点数，
- * 若宿主权威计数（host.refcount 指向的计数器）> 该数，则解绑后它仍有外部
- * 引用、不会在 unbind 内被释放，
- * 可安全 sweep。调用方必须先撤掉该 interval 的 PTE，并持 vm 写锁。
+ * 存活判定在 unbind 之前做快照：对本 interval 内每个唯一宿主取临时引用
+ * （ummu_host_get，host.lock 内原子原子化防止并发释放 UAF）；unbind 后
+ * 若引用计数仍大于该临时引用（还有外部绑定/引用）则 sweep，最后归还临时
+ * 引用（归零由 release 在锁外整体回收）。
+ * 调用方必须先撤掉该 interval 的 PTE；若 interval 仍挂在 vm 表中，调用
+ * 方必须持 vm 写锁调用；若已从 vm 表摘除且无其他路径可再取得它，则可
+ * 在释放 vm 写锁后调用（本函数只取 host.lock / ummu_host_* 等叶锁，不取
+ * vm 锁，也不得在持 IF=0 自旋锁的长临界区内做大规模清扫）。
  * 返回：0 成功（iv 已释放）；-EINVAL iv 空 / unbind 出错；-EBUSY destroy
  * 时 bindings 非空。失败副作用：同 ummu_interval_teardown（unbind 失败时
  * 不 sweep、不 destroy，调用方保留 iv）。 */

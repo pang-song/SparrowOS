@@ -353,6 +353,59 @@ bool proxy_rmap_covers(content_host_t* host, uint64_t off)
     return false;
 }
 
+/* ── sweep O(N) 辅助：把 rmap 窗口合并成有序不交区间的覆盖表 ──
+ * 调用方持 host.lock。最多收 kMaxSweepCover 段；超出返回 false 让调用方
+ * 回退到逐条 proxy_rmap_covers（保护正确性，不静默漏判）。窗口按
+ * [host_off, host_off+bytes) 语义，与 binding 校验一致无回绕。 */
+struct sweep_cover_t {
+    uint64_t lo;
+    uint64_t hi;
+};
+constexpr uint32_t kMaxSweepCover = 32;
+
+bool sweep_cover_locked(content_host_t* host,
+                        sweep_cover_t* out, uint32_t* out_n)
+{
+    uint32_t n = 0;
+    for (auto it = host->rmap.begin(); it != host->rmap.end(); ++it) {
+        const binding_t& b = *it;
+        if (b.bytes == 0) continue;
+        const uint64_t lo = b.host_off;
+        uint64_t hi = lo + b.bytes;
+        if (hi < lo) hi = UINT64_MAX;   /* 饱和兜底（绑定校验已排除回绕） */
+
+        uint32_t i = 0;
+        while (i < n && out[i].hi < lo) ++i;
+        if (i < n) {
+            if (lo < out[i].lo) out[i].lo = lo;
+            if (hi > out[i].hi) out[i].hi = hi;
+            uint32_t j = i + 1;
+            while (j < n && out[j].lo <= out[i].hi) {
+                if (out[j].hi > out[i].hi) out[i].hi = out[j].hi;
+                ++j;
+            }
+            for (uint32_t k = j; k < n; ++k) out[i + 1 + (k - j)] = out[k];
+            n -= (j - i - 1);
+            continue;
+        }
+        if (n >= kMaxSweepCover) return false;
+        out[n].lo = lo;
+        out[n].hi = hi;
+        ++n;
+    }
+    *out_n = n;
+    return true;
+}
+
+bool sweep_cover_contains(const sweep_cover_t* covers, uint32_t n, uint64_t off)
+{
+    for (uint32_t i = 0; i < n; ++i) {
+        if (off < covers[i].lo) return false;
+        if (off < covers[i].hi) return true;
+    }
+    return false;
+}
+
 /* ── 全局 content_tree 存活链注册表：分桶（H1-b → 2026-12-13 分桶）──
  *
  * 单条 g_trees_head 链在活树多时让 kswapd 遍历退化为单链扫描，插入/摘除也
@@ -3172,10 +3225,19 @@ int ummu_interval_teardown(ummu_interval_t* iv)
  * 而 PTE 已由调用方撤掉；此时必须立即 sweep，把落在空洞里的 chunk 释放
  * （草案 §7.5：孤儿在产生它的那次操作内回收，永不进 swap）。
  *
- * 存活判定的关键：unbind_all 可能把某个 proxy 的 refcount 打到 0 并当场
- * 释放（pages 清空、槽归还）。释放后再 sweep 就是 use-after-free。所以
- * 先做「本 interval 内每个 proxy 的绑定节点数」快照；refcount 严格大于该
- * 数目的 proxy，解绑后必然还剩外部引用，才进入 sweep 名单。
+ * WP9B-2 并发/耗时修复：
+ *   · 旧实现用「unbind 前快照 refcount > 绑定节点数」判定存活，存在并发
+ *     trans/put 窗口（判定为存活后、真正 sweep 前外部引用可能已释放），
+ *     且整个 teardown+sweep 在调用方 vm 写锁（IF=0）内执行；order0 90MiB
+ *     的 O(N²) 清扫因此把同核 IF=0 卡 >500ms，锁死 IPI_RETURNABLE 递送。
+ *   · 现在先对本 interval 内每个唯一宿主取一个真实临时引用（host_ref /
+ *     ummu_host_get，host.lock 叶锁内原子 +1），保证跨 unbind 与 sweep
+ *     宿主对象绝不 UAF；unbind_all 之后若 refcount 仍 >1（除临时引用外
+ *     还有外部绑定/引用）才 sweep，最后在无锁路径 ummu_host_put 归还
+ *     临时引用（归零时 release 在 host.lock 外执行）。
+ *   · 本函数只在 host.lock 内做宿主树/rmap 操作，不取 vm 锁；调用方把
+ *     interval 从 vm 表摘除后即可在锁外调用（间隔生命周期由调用方保证
+ *     已不可达，见 ummu.h 契约）。
  * ════════════════════════════════════════════════════════════════════════ */
 int ummu_interval_teardown_sweep(ummu_interval_t* iv)
 {
@@ -3183,10 +3245,11 @@ int ummu_interval_teardown_sweep(ummu_interval_t* iv)
 
     /* 0.0.2 单 interval 的绑定数很小（PT_LOAD ≤ 3、mmap 1、heap 1~2）；
      * 固定数组避免锁内堆分配。溢出只影响「孤儿回收及时性」，不影响正确性：
-     * 溢出的 proxy 不 sweep，等它最后一个绑定者 teardown 时再回收。 */
+     * 溢出的 proxy 不取临时引用、不 sweep，等它最后一个绑定者 teardown 时
+     * 由 host 归零释放整体回收。 */
     constexpr uint32_t kMaxProxies = 32;
     content_host_t* survivors[kMaxProxies];
-    uint32_t bind_counts[kMaxProxies];
+    bool held[kMaxProxies];
     uint32_t n = 0;
 
     for (auto it = iv->bindings.begin(); it != iv->bindings.end(); ++it) {
@@ -3194,26 +3257,32 @@ int ummu_interval_teardown_sweep(ummu_interval_t* iv)
         if (h == nullptr) continue;
         uint32_t k = 0;
         while (k < n && survivors[k] != h) ++k;
-        if (k < n) {
-            ++bind_counts[k];
-        } else if (n < kMaxProxies) {
-            survivors[n]   = h;
-            bind_counts[n] = 1;
-            ++n;
-        }
-    }
-
-    /* 在 unbind 之前定下存活名单（此时本 interval 的节点还没扣减 refcount）。 */
-    bool alive[kMaxProxies];
-    for (uint32_t i = 0; i < n; ++i) {
-        alive[i] = (host_refcount_load(survivors[i]) > bind_counts[i]);
+        if (k < n) continue;
+        if (n >= kMaxProxies) continue;   /* 溢出：不保活、不 sweep */
+        survivors[n] = h;
+        held[n] = (ummu_host_get(h) == 0);
+        ++n;
     }
 
     const int sub = ummu_unbind_all(iv);
-    if (sub < 0) return sub;
+    if (sub < 0) {
+        for (uint32_t i = 0; i < n; ++i) {
+            if (held[i]) (void)ummu_host_put(survivors[i]);
+        }
+        return sub;
+    }
 
     for (uint32_t i = 0; i < n; ++i) {
-        if (alive[i]) ummu_proxy_sweep_holes(survivors[i]);
+        if (!held[i]) continue;
+        /* 临时引用占 1：>1 说明还有外部引用/绑定，宿主在解绑后仍存活，
+         * 需要回收本次 unbind 挖出的空洞；==1 时交由 host_put 触发的
+         * release 整体回收（与旧 alive=false 跳 sweep 语义一致）。 */
+        if (host_refcount_load(survivors[i]) > 1) {
+            ummu_proxy_sweep_holes(survivors[i]);
+        }
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        if (held[i]) (void)ummu_host_put(survivors[i]);
     }
 
     return ummu_interval_destroy(iv);
@@ -3229,9 +3298,13 @@ int ummu_interval_teardown_sweep(ummu_interval_t* iv)
  * 收集落在 H 里的 chunk，锁内从 pages 摘链，锁外交给 retire_chunk：
  * anon 释放物理页 + delete 记录，file 只 delete 记录（背衬不归 proxy）。
  *
- * 复杂度：每批扫一遍 pages × 每条 rmap（O(|pages|·|rmap|)）后擦除至多
- * kBatch 个，直到没有新的孤儿；页数很小，接受这种简单实现（XArray 也不能
- * 边遍历边 erase，所以必须先收集副本、再按 key 擦除）。
+ * WP9B-2 复杂度修复：旧实现每批都从 XArray 头重扫全表 + 每条 rmap
+ * （O(|pages|²·|rmap|)）；现在以单调 cursor 用 for_each_range 每张 chunk
+ * 本次 sweep 只访问一次，每批锁内只收集 kBatch 个并原地摘链，锁外统一
+ * 释放；rmap 覆盖在锁内合并成有序区间表（小表 O(M²)/页 O(K)，rmap 超过
+ * kMaxSweepCover 才回退线性覆盖判定）。不持 host.lock 调 release/睡眠。
+ * XArray 不能边遍历边 erase，所以每批先在锁内收集再按 key 擦除，但 cursor
+ * 推进到本批最后一条之后，不再重扫旧键。
  */
 void ummu_proxy_sweep_holes(content_host_t* host)
 {
@@ -3254,36 +3327,62 @@ void ummu_proxy_sweep_holes(content_host_t* host)
     const bool is_anon = (host->klass == CONTENT_ANON);
     content_tree* tree = content_host_tree(host);
     constexpr uint32_t kBatch = 32;
+    /* page_index::for_each_range 内部做 len+0xFFF 防溢出换算，这里留出 4K
+     * 余量，保证从任意 cursor 到键空间末端都能覆盖且不 ulen 回绕。 */
+    const uint64_t kScanLen = UINT64_MAX - 0xFFFull;
+    uint64_t cursor = 0;
 
     for (;;) {
         chunk* retired[kBatch];
         uint64_t retired_keys[kBatch];
         uint32_t n = 0;
+        bool reached_end = false;
+        uint64_t next_cursor = cursor;
+
         {
             /* 锁内只摘链：先收集孤儿指针，再按 key 擦除。
              * 不能边 for_each 边 erase（XArray 遍历游标会失效），所以先收集副本、
              * 再逐个 erase；erase 返回被摘下的 chunk*，即锁外要 retire 的对象。 */
             spinlock_interrupt_about_guard g(host->lock);
+            sweep_cover_t covers[kMaxSweepCover];
+            uint32_t ncover = 0;
+            const bool cover_ok = sweep_cover_locked(host, covers, &ncover);
+
             chunk* victims[kBatch];
             uint64_t victim_keys[kBatch];
             uint32_t vn = 0;
-            tree->pages.for_each([&](uint64_t off, chunk& c) {
-                /* 被 pin 的页（DMA 或 #PF 在途映射）不许回收；本轮跳过，
-                 * unpin 后的下一次 sweep 再判断。 */
-                if (c.pin_count != 0) return true;
-                /* R-05：仍挂着 PTE（map_count != 0）的页同样不许当孤儿回收；
-                 * 正常路径应在撤 PTE 时已精确扣减到 0。 */
-                if (c.map_count != 0) return true;
-                /* 被借用引用的源 chunk 不许回收（异常/并发保护）。 */
-                if (c.borrow_count != 0) return true;
-                /* 0.2.3 阶段 4：kOnDma / FAULTING 在途不摘，延迟到下次 sweep。 */
-                if (chunk_is_busy(c)) return true;
-                if (proxy_rmap_covers(host, off)) return true;
-                victim_keys[vn] = off;
-                victims[vn++] = &c;
-                return vn < kBatch;
+            uint32_t examined = 0;
+            uint64_t last_off = 0;
+            uint64_t last_size = 0;
+            tree->pages.for_each_range(cursor, kScanLen, [&](uint64_t off, chunk& c) {
+                if (off < cursor) return true;
+                last_off = off;
+                const uint64_t csize = 4096ULL << (c.order() & 31u);
+                last_size = csize;
+                ++examined;
+
+                /* 被 pin / 仍挂 PTE / 被借用 / 在途 busy 的页不许回收，
+                 * 本轮跳过，等状态解除后的下一次 sweep 再判断。 */
+                if (c.pin_count == 0 && c.map_count == 0 &&
+                    c.borrow_count == 0 && !chunk_is_busy(c)) {
+                    const bool covered = cover_ok
+                        ? sweep_cover_contains(covers, ncover, off)
+                        : proxy_rmap_covers(host, off);
+                    if (!covered) {
+                        victim_keys[vn] = off;
+                        victims[vn++] = &c;
+                    }
+                }
+                return examined < kBatch;
             });
-            if (vn == 0) break;
+
+            if (examined < kBatch) {
+                reached_end = true;
+            } else if (last_off > UINT64_MAX - last_size) {
+                reached_end = true;
+            } else {
+                next_cursor = last_off + last_size;
+            }
 
             for (uint32_t i = 0; i < vn; ++i) {
                 /* victims[i] 在 erase 前有效；erase 后旧指针作废，用返回的 old。
@@ -3304,7 +3403,6 @@ void ummu_proxy_sweep_holes(content_host_t* host)
          * BORROWED 经宿主 retire_borrowed 归还借用（缺省仅 delete），在途 busy
          * 不删并延迟（若摘链后才发现 busy 则放回树）。 */
         uint64_t freed = 0;
-        bool deferred = false;
         for (uint32_t i = 0; i < n; ++i) {
             chunk* c = retired[i];
             if (c == nullptr) continue;
@@ -3328,12 +3426,13 @@ void ummu_proxy_sweep_holes(content_host_t* host)
                 }
                 if (tree->pages.find(retired_keys[i]) != c)
                     (void)tree->pages.insert(retired_keys[i], c);
-                deferred = true;
                 continue;
             }
             freed += info.released_pages;
         }
         if (is_anon) obs_anon_free(obs_current_process(), freed);
-        if (deferred && n == 0) break;
+
+        if (reached_end) break;
+        cursor = next_cursor;
     }
 }

@@ -117,6 +117,21 @@ RBT_OBJS = ring_bind_test.o ../../src/init/util/ring_log.o ../../src/init/util/p
 ring_bind_test: $(RBT_OBJS)
 	$(CXX) -o $@ $(RBT_OBJS) $(LDFLAGS)
 
+# ────────────────────────────────────────────────────────────────
+# ipi_send_host_test — WP9B-2 returnable_ipi_send slot 原子/超时清理回归
+#   被测：../../src/arch/x86_64/Interrupts/x86_ipi_send.cpp（同源）
+#   宿主桩覆盖 cmpxchg16b（可注入清槽失败）、x2apic IPI 发送、ktime 等。
+# ────────────────────────────────────────────────────────────────
+x86_ipi_send_host.o: ../../src/arch/x86_64/Interrupts/x86_ipi_send.cpp
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -fno-exceptions -c -o $@ $<
+ipi_send_host_test.o: ipi_send_host_test.cpp
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+ipi_send_host_test: ipi_send_host_test.o x86_ipi_send_host.o
+	$(CXX) -o $@ ipi_send_host_test.o x86_ipi_send_host.o $(LDFLAGS)
+run_ipi_send_host: ipi_send_host_test
+	./ipi_send_host_test
+.PHONY: run_ipi_send_host
+
 # termination_report_host_test — WP 9B-O fault kill 诊断字段 / proc_report 回归
 ../../src/user/uproc.o: ../../src/user/uproc.cpp
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
@@ -135,6 +150,7 @@ run_termination_report_host: termination_report_host_test
 
 clean:
 	rm -f termination_report_host_test termination_report_host_test.o
+	rm -f ipi_send_host_test ipi_send_host_test.o x86_ipi_send_host.o
 	rm -f ../../src/user/proc_report.o ../../src/user/uproc.o
 	rm -f BCB_16g_stress BCB_16g_stress.o BCB_16g_stress_stubs.o
 	rm -f BCB_fold_stress BCB_fold_stress.o
