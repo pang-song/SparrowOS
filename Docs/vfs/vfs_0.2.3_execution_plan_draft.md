@@ -312,7 +312,11 @@
 > `Docs/vfs/vfs_0.2.3_phase9_lpvice_draft.md` 升格为独立阶段（9A–9F），由 PM 指挥、
 > 人类监制逐轮放行，编码/测试/复核分属不同 subagent 会话；另已拍板新增
 > 「inode 销毁公共不变量」（声明于 `src/include/vfs/vfs_types.h`，工作包见
-> 阶段 9 草案 §2 9C-不变量）。证据与机器事实只落 `real_mechain_test`。
+> 阶段 9 草案 §2 9C-不变量）。9C 根治已提交 `0a58f933`；9B-O 可观测性已提交
+> `3fe4b098`；9B-2（`utlb_invalidate` deadline）根因修复已提交 `c570c21c` 且
+> KVM A/B 0/9 panic（老 2/9），但 9B-1 运行期数据损坏、实机第一路异常与 9E 验收
+> 仍未完成。**新接手 PM 请先读交接文档
+> `Docs/vfs/vfs_0.2.3_phase9_handoff_draft.md`**。证据与机器事实只落 `real_mechain_test`。
 
 ---
 
