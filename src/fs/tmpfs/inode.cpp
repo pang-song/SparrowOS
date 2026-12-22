@@ -25,6 +25,7 @@
 
 #include "vfs/vfs.h"            /* inode_hash_add / superblock_t::s_lock */
 #include "abi/usercall_abi.h"   /* EINVAL / ENOSPC / S_IFDIR */
+#include "boot/panic_v2.h"      /* inode 销毁不变量 fail-fast（panic_v2） */
 #include "util/lock.h"          /* spinlock_interrupt_about_guard（s_lock / i_lock） */
 
 /* namei.cpp 提供的 inode_ops 回调（本 TU 只登记函数指针，不实现）。 */
@@ -98,10 +99,51 @@ void tmpfs_destroy_inode(inode_t* ino)
      * 非目录（REG / LNK）先释放页数据面：chunk 记录与 4K 帧都不随
      * content_tree 析构自动归还（帧归 FPA、记录独立 new、nr_pages 要回落）。 */
     tmpfs_inode_t* t = tmpfs_i(ino);
+    int rel_rc = 0;
+    uint64_t rel_remaining = 0;
     if (t->k == tmpfs_inode_t::kind::dir) {
         tmpfs_dir_destroy_all(ino);
     } else {
-        tmpfs_pages_release_all(ino);
+        rel_rc = tmpfs_pages_release_all(ino, &rel_remaining);
+    }
+
+    /* inode 销毁公共不变量（vfs_types.h §inode 销毁公共不变量）：进入
+     * destroy_inode 后 tree.pages 必须收口为空，不得残留 pin/borrow/busy。
+     * 违反 = 内核不变量破坏：带诊断 fail-fast，绝不静默 delete inode 或
+     * 丢弃 SWAPPED 槽。 */
+    uint64_t entries = 0, pin_res = 0, borrow_res = 0, busy_res = 0;
+    {
+        spinlock_interrupt_about_guard g(ino->host.lock);
+        ino->tree.pages.for_each([&](uint64_t, chunk& c) {
+            ++entries;
+            if (c.pin_count != 0) ++pin_res;
+            if (c.borrow_count != 0) ++borrow_res;
+            if (chunk_is_busy(c)) ++busy_res;
+            return true;
+        });
+    }
+    if (rel_rc != 0 || rel_remaining != 0 || entries != 0 ||
+        pin_res != 0 || borrow_res != 0 || busy_res != 0) {
+        panic_v2(nullptr,
+                 "tmpfs_destroy_inode invariant violated: ino=%llu mode=0%o "
+                 "nlink=%u i_count=%llu i_flags=0x%x host_ref=%llu dying=%u "
+                 "private_files=%llu entries=%llu remaining=%llu rc=%d "
+                 "pin=%llu borrow=%llu busy=%llu",
+                 static_cast<unsigned long long>(ino->i_ino),
+                 static_cast<unsigned>(ino->i_mode),
+                 static_cast<unsigned>(ino->i_nlink),
+                 static_cast<unsigned long long>(
+                     __atomic_load_n(&ino->i_count, __ATOMIC_ACQUIRE)),
+                 static_cast<unsigned>(ino->i_flags),
+                 static_cast<unsigned long long>(host_refcount_load(&ino->host)),
+                 static_cast<unsigned>(ino->host.dying),
+                 static_cast<unsigned long long>(ino->i_private_files.size()),
+                 static_cast<unsigned long long>(entries),
+                 static_cast<unsigned long long>(rel_remaining),
+                 rel_rc,
+                 static_cast<unsigned long long>(pin_res),
+                 static_cast<unsigned long long>(borrow_res),
+                 static_cast<unsigned long long>(busy_res));
     }
 
     /* 计数配对：tmpfs_inode_new 在 s_lock 内 nr_inodes++，这里销毁时回落。

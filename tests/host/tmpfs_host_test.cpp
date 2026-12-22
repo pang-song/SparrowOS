@@ -34,10 +34,18 @@
 #include <cstdlib>
 #include <cstring>
 #include <cerrno>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
+#include <atomic>
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
+
+/* WP 9C-V：观测未锁 walker 是否确实取得 s_vfs_lock(shared) 的宿主计数
+ * （仅测试桩里累加，不参与语义）。 */
+static std::atomic<uint64_t> g_krw_shared_acqs{0};
 
 /* ── M2-3b：krwlock 的宿主实现 ──
  * open.cpp 要取 `sb->s_vfs_lock` 与 `ino->i_rwsem`（krwlock），而宿主编译
@@ -63,7 +71,11 @@ std::shared_mutex& rw_of(const krwlock* k)
 
 } // namespace
 
-void krwlock::lock_shared()  { rw_of(this).lock_shared(); }
+void krwlock::lock_shared()
+{
+    rw_of(this).lock_shared();
+    g_krw_shared_acqs.fetch_add(1, std::memory_order_relaxed);
+}
 void krwlock::unlock_shared(){ rw_of(this).unlock_shared(); }
 void krwlock::lock()         { rw_of(this).lock(); }
 void krwlock::unlock()       { rw_of(this).unlock(); }
@@ -106,6 +118,7 @@ static int g_p4_slot_release_calls = 0;
 static uint8_t g_p4_slot_release_area = 0xFF;
 static uint8_t g_p4_slot_release_order = 0xFF;
 static uint64_t g_p4_slot_release_slot = 0;
+static int g_p4_slot_release_fail_rc = 0;
 
 extern "C" int swap_engine_release_slot_for_area(uint8_t area_id, uint8_t order,
                                                  uint64_t base_slot)
@@ -114,6 +127,7 @@ extern "C" int swap_engine_release_slot_for_area(uint8_t area_id, uint8_t order,
     g_p4_slot_release_area = area_id;
     g_p4_slot_release_order = order;
     g_p4_slot_release_slot = base_slot;
+    if (g_p4_slot_release_fail_rc != 0) return g_p4_slot_release_fail_rc;
     return 0;
 }
 
@@ -2391,6 +2405,90 @@ static void test_vfs_stat()
     vfs_view_put(view);
 }
 
+/* WP 9C-V：未锁 walker 加 s_vfs_lock(shared) 回归。
+ * 每个入口调用一次，断言宿主 krwlock 桩观测到 shared 取锁计数增加。 */
+static void test_walk_shared_lock_regression()
+{
+    const int E_INVAL = e(EINVAL_V);
+
+    vfs_view_t* view = vfs_view_create();
+    check(view != nullptr, "walklock: view_create");
+    if (!view) return;
+
+    vfsmount_t* mnt = nullptr;
+    tmpfs_mount_opts_t opts{ 1024, 256 };
+    check(vfs_mount_tmpfs(view, "/", &opts, &mnt) == 0, "walklock: mount /");
+    if (!mnt) { vfs_view_put(view); return; }
+    superblock_t* sb = mnt->mnt_sb;
+
+    file_t* f = nullptr;
+    check(vfs_open(view, {nullptr, "/f"}, {O_CREAT | O_RDWR, 0644}, &f) == 0,
+          "walklock: create /f");
+    if (f) vfs_file_put(f);
+    check(vfs_mkdir(view, nullptr, "/d", 0755) == 0, "walklock: mkdir /d");
+    check(vfs_symlink(view, nullptr, "/lnk", "/f") == 0, "walklock: symlink");
+
+    sparrow_stat st{};
+    sparrow_statfs sfs{};
+    char buf[16];
+
+    uint64_t b = g_krw_shared_acqs.load(std::memory_order_relaxed);
+    check(vfs_stat(view, {nullptr, "/f"}, 0, &st) == 0 &&
+              g_krw_shared_acqs.load(std::memory_order_relaxed) > b,
+          "walklock: vfs_stat takes shared s_vfs_lock");
+
+    path_t dp{};
+    check(vfs_path_walk(view, {nullptr, "/d"}, 0, &dp) == 0,
+          "walklock: walk /d for AT_EMPTY_PATH");
+    b = g_krw_shared_acqs.load(std::memory_order_relaxed);
+    check(vfs_stat(view, {&dp, ""}, AT_EMPTY_PATH, &st) == 0 &&
+              g_krw_shared_acqs.load(std::memory_order_relaxed) > b,
+          "walklock: vfs_stat AT_EMPTY_PATH takes shared s_vfs_lock");
+    path_put(dp);
+
+    b = g_krw_shared_acqs.load(std::memory_order_relaxed);
+    check(vfs_truncate(view, nullptr, "/f", 0) == 0 &&
+              g_krw_shared_acqs.load(std::memory_order_relaxed) > b,
+          "walklock: vfs_truncate takes shared s_vfs_lock");
+
+    b = g_krw_shared_acqs.load(std::memory_order_relaxed);
+    check(vfs_fallocate(view, {nullptr, "/f"}, {0, 0, 4096}) == 0 &&
+              g_krw_shared_acqs.load(std::memory_order_relaxed) > b,
+          "walklock: vfs_fallocate takes shared s_vfs_lock");
+
+    b = g_krw_shared_acqs.load(std::memory_order_relaxed);
+    check(vfs_statfs(view, nullptr, "/", &sfs) == 0 &&
+              g_krw_shared_acqs.load(std::memory_order_relaxed) > b,
+          "walklock: vfs_statfs takes shared s_vfs_lock");
+
+    b = g_krw_shared_acqs.load(std::memory_order_relaxed);
+    check(vfs_swapon(view, {nullptr, "/f"}, 0) == -static_cast<int>(EOPNOTSUPP) &&
+              g_krw_shared_acqs.load(std::memory_order_relaxed) > b,
+          "walklock: vfs_swapon takes shared s_vfs_lock");
+
+    b = g_krw_shared_acqs.load(std::memory_order_relaxed);
+    check(vfs_readlink(view, {nullptr, "/lnk"}, buf, sizeof(buf)) == 2 &&
+              g_krw_shared_acqs.load(std::memory_order_relaxed) > b,
+          "walklock: vfs_readlink takes shared s_vfs_lock");
+
+    path_t cp{};
+    b = g_krw_shared_acqs.load(std::memory_order_relaxed);
+    check(vfs_chdir(view, nullptr, "/d", &cp) == 0 &&
+              g_krw_shared_acqs.load(std::memory_order_relaxed) > b,
+          "walklock: vfs_chdir takes shared s_vfs_lock");
+    path_put(cp);
+
+    check(vfs_unlink(view, nullptr, "/lnk") == 0, "walklock: cleanup /lnk");
+    check(vfs_unlink(view, nullptr, "/f") == 0, "walklock: cleanup /f");
+    check(vfs_rmdir(view, nullptr, "/d") == 0, "walklock: cleanup /d");
+    sb->s_root->d_inode->i_nlink = 0;
+    check(vfs_umount(view, mnt) == 0, "walklock: umount /");
+    check_u64(g_dcache.nr_entries, 0, "walklock: dcache drained");
+    check_u64(g_inode_hash.nr_inodes, 0, "walklock: inode_hash drained");
+    vfs_view_put(view);
+    (void)E_INVAL;
+}
+
 static void test_getdents()
 {
     const int E_INVAL  = e(EINVAL_V);
@@ -4147,7 +4245,7 @@ static chunk* h4_load(private_file_t* pf, uint64_t off, int* out_rc)
 
 static void h4_release(private_file_t* pf)
 {
-    pf->host.refcount = 0;
+    pf->own_refcount = 0;
     pf->host.ops->release(&pf->host);
 }
 
@@ -4188,7 +4286,7 @@ static void test_h4_private_file_host()
     check_u64(info->nr_pages, 2, "h4: source occupies 2 tmpfs pages");
     check_u64(g_frames_outstanding, 2, "h4: 2 tmpfs source frames");
 
-    const uint32_t src_ref_base = src->i_count;
+    const uint64_t src_ref_base = src->i_count;
 
     /* ── A. 创建校验：非法参数全部拒绝且不泄漏源引用 ── */
     {
@@ -4229,7 +4327,7 @@ static void test_h4_private_file_host()
             check(h->ops == vfs_private_file_host_ops(),
                   "h4: host.ops == vfs_private_file_host_ops()");
             check_u64(h->window_size, 4096, "h4: host.window_size == window");
-            check_u64(h->refcount, 1, "h4: create refcount == 1");
+            check_u64(host_refcount_load(h), 1, "h4: create refcount == 1");
             check(pf->source_inode == src, "h4: source_inode == src");
             check_u64(pf->source_off, 0, "h4: source_off == 0");
             check_u64(pf->file_bytes, 4096, "h4: file_bytes == 4096");
@@ -4407,7 +4505,7 @@ static void test_h4_private_file_host()
                   "h4D1: truncate sparse to 8192");
             const uint64_t nr_before = info->nr_pages;
             const int frames_before = g_frames_outstanding;
-            const uint32_t sp_ref_base = sp->i_count;
+            const uint64_t sp_ref_base = sp->i_count;
             check_u64(h3_tree_chunks(sp), 0, "h4D1: sparse source tree empty");
 
             int k{};
@@ -5251,6 +5349,232 @@ static void test_h3_lazy_and_capacity()
 }
 
 /* ══════════════════════════════════════════════════════════════════════════
+ * 0.2.3 阶段 9C：inode 销毁公共不变量 / SWAPPED fail-closed 宿主回归
+ *   1) SWAPPED 页直接 unlink → destroy：还槽成功、tree 空、nr_pages 0；
+ *   2) SWAPPED 还槽失败：tmpfs_pages_release_all 返回负 errno + remaining=1，
+ *      记录保留在 tree.pages（不丢槽/不扣容量）；恢复后可重试收口；
+ *   3) truncate 遇还槽失败：返回负 errno、记录保留；
+ *   4) destroy 时残留 pin 违反不变量：panic_v2 fail-fast（子进程 abort）。
+ * ══════════════════════════════════════════════════════════════════════════ */
+static void test_phase9c_closeout()
+{
+    /* 1) SWAPPED 页直接 unlink → destroy 归还槽 */
+    {
+        vfs_view_t* view = vfs_view_create();
+        check(view != nullptr, "9c1: view_create");
+        if (!view) return;
+        vfsmount_t* root = nullptr;
+        tmpfs_mount_opts_t opts{ 8, 16 };
+        check(vfs_mount_tmpfs(view, "/", &opts, &root) == 0, "9c1: mount");
+        if (!root) { vfs_view_put(view); return; }
+        superblock_t* sb = root->mnt_sb;
+        tmpfs_sb_info_t* info = sb->s_fs_info;
+        inode_t* root_ino = sb->s_root->d_inode;
+
+        file_t* f = nullptr;
+        check(vfs_open(view, {nullptr, "/swdel"}, {O_CREAT | O_RDWR, 0644}, &f) == 0,
+              "9c1: open /swdel");
+        if (!f) { vfs_view_put(view); return; }
+        inode_t* sino = f->f_inode;
+        check(tmpfs_pages_write(sino, 0, "data", 4) == 4, "9c1: write page 0");
+        chunk* swc = nullptr;
+        {
+            spinlock_interrupt_about_guard g(sino->host.lock);
+            swc = sino->tree.pages.find(0);
+        }
+        check(swc != nullptr, "9c1: find chunk 0");
+        if (swc) {
+            tmpfs_frame_free(swc->real_address);
+            {
+                spinlock_interrupt_about_guard g(sino->host.lock);
+                swc->set_state(ummu::chunk_state::swapped);
+                swc->real_address = swap_encode_slot(1, 5);
+            }
+        }
+        g_p4_slot_release_calls = 0;
+        g_p4_slot_release_fail_rc = 0;
+        vfs_file_put(f);
+        check(vfs_unlink(view, nullptr, "/swdel") == 0, "9c1: unlink /swdel");
+        check(g_p4_slot_release_calls == 1,
+              "9c1: destroy returns swapped slot exactly once");
+        check_u64(g_p4_slot_release_area, 1, "9c1: decoded area 1");
+        check_u64(g_p4_slot_release_slot, 5, "9c1: decoded slot 5");
+        check_u64(info->nr_pages, 0, "9c1: nr_pages 0 after destroy");
+        check_u64(g_frames_outstanding, 0, "9c1: no frame leak");
+
+        root_ino->i_nlink = 0;
+        check(vfs_umount(view, root) == 0, "9c1: umount");
+        vfs_view_put(view);
+    }
+
+    /* 2) SWAPPED 还槽失败：fail-closed 保留记录/返回错误，恢复后重试成功 */
+    {
+        vfs_view_t* view = vfs_view_create();
+        check(view != nullptr, "9c2: view_create");
+        if (!view) return;
+        vfsmount_t* root = nullptr;
+        tmpfs_mount_opts_t opts{ 8, 16 };
+        check(vfs_mount_tmpfs(view, "/", &opts, &root) == 0, "9c2: mount");
+        if (!root) { vfs_view_put(view); return; }
+        superblock_t* sb = root->mnt_sb;
+        tmpfs_sb_info_t* info = sb->s_fs_info;
+        inode_t* root_ino = sb->s_root->d_inode;
+
+        file_t* f = nullptr;
+        check(vfs_open(view, {nullptr, "/swfail"}, {O_CREAT | O_RDWR, 0644}, &f) == 0,
+              "9c2: open /swfail");
+        if (!f) { vfs_view_put(view); return; }
+        inode_t* sino = f->f_inode;
+        check(tmpfs_pages_write(sino, 0, "data", 4) == 4, "9c2: write page 0");
+        chunk* swc = nullptr;
+        {
+            spinlock_interrupt_about_guard g(sino->host.lock);
+            swc = sino->tree.pages.find(0);
+        }
+        check(swc != nullptr, "9c2: find chunk 0");
+        if (swc) {
+            tmpfs_frame_free(swc->real_address);
+            {
+                spinlock_interrupt_about_guard g(sino->host.lock);
+                swc->set_state(ummu::chunk_state::swapped);
+                swc->real_address = swap_encode_slot(2, 6);
+            }
+        }
+        g_p4_slot_release_calls = 0;
+        g_p4_slot_release_fail_rc = -EIO;
+        uint64_t remaining = 99;
+        const int rc1 = tmpfs_pages_release_all(sino, &remaining);
+        check(rc1 == -EIO, "9c2: release_all returns slot-return error");
+        check_u64(remaining, 1, "9c2: release_all reports remaining 1");
+        check_u64(g_p4_slot_release_calls, 1, "9c2: release attempted once");
+        {
+            spinlock_interrupt_about_guard g(sino->host.lock);
+            chunk* still = sino->tree.pages.find(0);
+            check(still == swc, "9c2: failed record retained in tree");
+            check(still != nullptr &&
+                      still->state() == ummu::chunk_state::swapped &&
+                      still->real_address == swap_encode_slot(2, 6),
+                  "9c2: retained record fields unchanged");
+            check_u64(sino->tree.pages.nr_entries(), 1,
+                      "9c2: tree still has 1 entry");
+        }
+        check_u64(info->nr_pages, 1, "9c2: nr_pages unchanged on failure");
+        check_u64(g_frames_outstanding, 0, "9c2: no frame leak");
+
+        g_p4_slot_release_fail_rc = 0;
+        remaining = 99;
+        const int rc2 = tmpfs_pages_release_all(sino, &remaining);
+        check(rc2 == 0, "9c2: retry release_all succeeds");
+        check_u64(remaining, 0, "9c2: retry remaining 0");
+        check_u64(g_p4_slot_release_calls, 2, "9c2: retry returns slot");
+        {
+            spinlock_interrupt_about_guard g(sino->host.lock);
+            check_u64(sino->tree.pages.nr_entries(), 0,
+                      "9c2: tree empty after retry");
+        }
+        check_u64(info->nr_pages, 0, "9c2: nr_pages 0 after retry");
+
+        vfs_file_put(f);
+        check(vfs_unlink(view, nullptr, "/swfail") == 0, "9c2: unlink /swfail");
+        root_ino->i_nlink = 0;
+        check(vfs_umount(view, root) == 0, "9c2: umount");
+        vfs_view_put(view);
+    }
+
+    /* 3) truncate 遇还槽失败：不吞错误、记录保留 */
+    {
+        vfs_view_t* view = vfs_view_create();
+        check(view != nullptr, "9c3: view_create");
+        if (!view) return;
+        vfsmount_t* root = nullptr;
+        tmpfs_mount_opts_t opts{ 8, 16 };
+        check(vfs_mount_tmpfs(view, "/", &opts, &root) == 0, "9c3: mount");
+        if (!root) { vfs_view_put(view); return; }
+        superblock_t* sb = root->mnt_sb;
+        tmpfs_sb_info_t* info = sb->s_fs_info;
+        inode_t* root_ino = sb->s_root->d_inode;
+
+        file_t* f = nullptr;
+        check(vfs_open(view, {nullptr, "/swtr"}, {O_CREAT | O_RDWR, 0644}, &f) == 0,
+              "9c3: open /swtr");
+        if (!f) { vfs_view_put(view); return; }
+        inode_t* sino = f->f_inode;
+        check(tmpfs_pages_write(sino, 0, "data", 4) == 4, "9c3: write page 0");
+        chunk* swc = nullptr;
+        {
+            spinlock_interrupt_about_guard g(sino->host.lock);
+            swc = sino->tree.pages.find(0);
+        }
+        check(swc != nullptr, "9c3: find chunk 0");
+        if (swc) {
+            tmpfs_frame_free(swc->real_address);
+            {
+                spinlock_interrupt_about_guard g(sino->host.lock);
+                swc->set_state(ummu::chunk_state::swapped);
+                swc->real_address = swap_encode_slot(3, 7);
+            }
+        }
+        g_p4_slot_release_calls = 0;
+        g_p4_slot_release_fail_rc = -EIO;
+        check(vfs_truncate(view, nullptr, "/swtr", 0) == -EIO,
+              "9c3: truncate propagates slot-return error");
+        {
+            spinlock_interrupt_about_guard g(sino->host.lock);
+            check(sino->tree.pages.find(0) == swc,
+                  "9c3: failed truncate retains swapped record");
+        }
+        check_u64(info->nr_pages, 1, "9c3: nr_pages unchanged after failed truncate");
+
+        g_p4_slot_release_fail_rc = 0;
+        /* i_size 已在首次 truncate 生效（0）；用 PUNCH_HOLE 重试回收保留的
+         * SWAPPED 记录（destroy/release_all 同样可收口）。 */
+        check(vfs_fallocate(view, {nullptr, "/swtr"},
+                            {FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, 4096}) == 0,
+              "9c3: retry punch reclaims retained record");
+        check_u64(info->nr_pages, 0, "9c3: nr_pages 0 after retry punch");
+        check_u64(g_p4_slot_release_calls, 2, "9c3: retry returns slot");
+
+        vfs_file_put(f);
+        check(vfs_unlink(view, nullptr, "/swtr") == 0, "9c3: unlink /swtr");
+        root_ino->i_nlink = 0;
+        check(vfs_umount(view, root) == 0, "9c3: umount");
+        vfs_view_put(view);
+    }
+
+    /* 4) destroy 前残留 pin → 不变量 fail-fast（panic_v2 → abort） */
+    {
+        std::fflush(nullptr);
+        const pid_t pid = fork();
+        if (pid == 0) {
+            (void)std::freopen("/dev/null", "w", stderr);
+            vfs_view_t* view = vfs_view_create();
+            if (!view) _exit(2);
+            vfsmount_t* root = nullptr;
+            tmpfs_mount_opts_t opts{ 4, 8 };
+            if (vfs_mount_tmpfs(view, "/", &opts, &root) != 0) _exit(3);
+            file_t* f = nullptr;
+            if (vfs_open(view, {nullptr, "/pin"}, {O_CREAT | O_RDWR, 0644}, &f) != 0)
+                _exit(4);
+            inode_t* ino = f->f_inode;
+            if (tmpfs_pages_write(ino, 0, "x", 1) != 1) _exit(5);
+            {
+                spinlock_interrupt_about_guard g(ino->host.lock);
+                chunk* c = ino->tree.pages.find(0);
+                if (!c) _exit(6);
+                c->pin_count = 1;
+            }
+            vfs_file_put(f);
+            (void)vfs_unlink(view, nullptr, "/pin");   /* destroy → panic */
+            _exit(7);
+        }
+        int st = 0;
+        check(pid > 0 && waitpid(pid, &st, 0) == pid, "9c4: fork/wait child");
+        check(WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT,
+              "9c4: destroy invariant violation aborts via panic_v2");
+    }
+}
+
+/* ══════════════════════════════════════════════════════════════════════════
  * 0.2.2 第一阶段：D2/R-06/R-07 失效顺序 + R-05 map_count 对称 + teardown 计数
  *
  * 覆盖：
@@ -5333,10 +5657,12 @@ static void test_vfs_022_phase1()
     if (!iv) { vfs_file_put(f); vfs_view_put(view); return; }
     iv->owner_slot = &vm;
 
+    const uint64_t ino_ref_base = ino->i_count;
     const int bind_ret = ummu_bind(iv, &ino->host, 0x10000, 3 * 4096, 0);
     check(bind_ret == 0,
           "022: ummu_bind inode host");
-    check_u64(ino->host.refcount, 1, "022: bind takes one host ref");
+    check_u64(host_refcount_load(&ino->host), ino_ref_base + 1,
+              "022: bind takes one host ref");
 
     /* 通过真实 ummu_chunk_map 建立 3 个 PTE（map_count 各 1）。 */
     host_fake_as_reset();
@@ -5503,18 +5829,18 @@ static void test_vfs_022_phase1()
             int r = ummu_bind(tiv, &ino->host, 0x30000, 4096, 16384);
             check(r == 0,
                   "022: bind beyond i_size succeeds via range_page_ok");
-            check_u64(ino->host.refcount, 2,
+            check_u64(host_refcount_load(&ino->host), ino_ref_base + 2,
                       "022: over-EOF bind took a host ref");
             /* 非页对齐 host_off：两个 range 校验都失败。 */
             int badk{};
             int br = ummu_bind(tiv, &ino->host, 0x30000, 4096, 16385);
             check(br != 0,
                   "022: unaligned host_off rejected");
-            check_u64(ino->host.refcount, 2,
+            check_u64(host_refcount_load(&ino->host), ino_ref_base + 2,
                       "022: rejected bind leaves refcount unchanged");
             int ubk{};
             (void)ummu_unbind_all(tiv);
-            check_u64(ino->host.refcount, 1,
+            check_u64(host_refcount_load(&ino->host), ino_ref_base + 1,
                       "022: unbind temp binding drops ref");
             int dk{};
             (void)ummu_interval_destroy(tiv);
@@ -5525,7 +5851,8 @@ static void test_vfs_022_phase1()
     {
         int ubk{};
         (void)ummu_unbind_all(iv);
-        check_u64(ino->host.refcount, 0, "022: unbind main drops ref to 0");
+        check_u64(host_refcount_load(&ino->host), ino_ref_base,
+                  "022: unbind main drops binding ref (file refs remain)");
         int dk{};
         (void)ummu_interval_destroy(iv);
     }
@@ -5606,7 +5933,7 @@ static void test_vfs_022_phase2()
           "022p: private USER_MAP create");
     if (!h) { vfs_file_put(f); vfs_view_put(view); return; }
     private_file_t* pf = reinterpret_cast<private_file_t*>(h);
-    const uint32_t src_ref_with_host = src->i_count;
+    const uint64_t src_ref_with_host = src->i_count;
 
     ummu_interval_t* iv = create_interval(0x20000, 3, prot);
     check(iv != nullptr, "022p: interval create 3 pages");
@@ -5619,7 +5946,7 @@ static void test_vfs_022_phase2()
         int pk{};
         (void)ummu_host_put(h);   /* 放弃创建引用，只剩 binding 引用 */
     }
-    check_u64(h->refcount, 1, "022p: host refcount == 1 after bind");
+    check_u64(host_refcount_load(h), 1, "022p: host refcount == 1 after bind");
 
     /* 3 个 chunk 通过真实 ummu_chunk_map 进 fake PTE 表（map_count=1）。 */
     host_fake_as_reset();
@@ -5665,7 +5992,7 @@ static void test_vfs_022_phase2()
               "022p: right binding host_off 8192");
     check_u64(iv->bindings.front()->bytes, 4096, "022p: left binding bytes 4096");
     check_u64(iv->bindings.front()->host_off, 0, "022p: left binding host_off 0");
-    check_u64(h->refcount, 3, "022p: split adds host refs (3 bindings)");
+    check_u64(host_refcount_load(h), 3, "022p: split adds host refs (3 bindings)");
     {
         uint32_t rn = 0;
         for (auto it = h->rmap.begin(); it != h->rmap.end(); ++it) {
@@ -5703,7 +6030,7 @@ static void test_vfs_022_phase2()
     }
     check_u64(g_host_fake_as_protect_calls, 1, "022p: one protect call");
     check_u64(g_host_fake_as_protect_pages, 1, "022p: one PTE prot updated");
-    check_u64(h->refcount, 3, "022p: mprotect leaves host refcount");
+    check_u64(host_refcount_load(h), 3, "022p: mprotect leaves host refcount");
     mid->prot = prot;   /* 恢复 RW，后续无影响 */
 
     /* 中间段 partial unmap：清 mid PTE → erase → teardown_sweep。 */
@@ -5713,13 +6040,13 @@ static void test_vfs_022_phase2()
           "022p: unmap mid range succeeds");
     check_u64(ur.pte_cleared, 1, "022p: mid range clears 1 PTE");
     check_u64(host_fake_as_pte_count(), 2, "022p: left/right PTEs remain");
-    check_u64(h->refcount, 3, "022p: unmap range does not unbind yet");
+    check_u64(host_refcount_load(h), 3, "022p: unmap range does not unbind yet");
     {
         const int fpa_before = g_host_fpa_frames_outstanding;
         check(vm.erase_interval(*mid), "022p: erase mid interval");
         check(ummu_interval_teardown_sweep(mid) == 0,
               "022p: teardown_sweep mid succeeds");
-        check_u64(h->refcount, 2, "022p: mid unbind leaves 2 bindings");
+        check_u64(host_refcount_load(h), 2, "022p: mid unbind leaves 2 bindings");
         check_u64((uint64_t)g_host_fpa_frames_outstanding,
                   (uint64_t)(fpa_before - 1),
                   "022p: sweep reclaims orphan private frame");
@@ -5779,7 +6106,7 @@ static void test_vfs_022_phase2()
         int tk{};
         check(ummu_interval_teardown(iv) == 0,
               "022p: teardown left");
-        check_u64(h->refcount, 1, "022p: right binding keeps host alive");
+        check_u64(host_refcount_load(h), 1, "022p: right binding keeps host alive");
         check(ummu_interval_teardown(right) == 0,
               "022p: teardown right releases private host");
         check_u64(src->i_count, src_ref_with_host - 1,
@@ -5908,7 +6235,9 @@ static void test_vfs_022_phase3_shared()
     check(vfs_write(f, data, sizeof data) == (int64_t)sizeof data,
           "022s: write 3 pages");
     check_u64(info->nr_pages, 3, "022s: 3 tmpfs pages");
-    check_u64(ino->host.refcount, 0, "022s: inode host refcount starts 0");
+    const uint64_t ino_ref_base = ino->i_count;
+    check_u64(host_refcount_load(&ino->host), ino_ref_base,
+              "022s: inode host refcount == unified i_count (file refs)");
 
     process_vm_table vm{};
     vm.address_space = host_fake_as_ptr();
@@ -5933,7 +6262,8 @@ static void test_vfs_022_phase3_shared()
           "022s: bind A shared inode host");
     check(ummu_bind(ivB, &ino->host, 0x50000, 2 * 4096, 0) == 0,
           "022s: bind B shared inode host");
-    check_u64(ino->host.refcount, 2, "022s: two shared bindings take two host refs");
+    check_u64(host_refcount_load(&ino->host), ino_ref_base + 2,
+              "022s: two shared bindings take two host refs");
     check(ivB->bindings.front()->host_off == 0, "022s: B host_off 0");
 
     /* 同一 chunk 在两个 VA 各建一个 PTE：map_count 应为 2。 */
@@ -6040,10 +6370,12 @@ static void test_vfs_022_phase3_shared()
         int ubk{};
         check(ummu_unbind_all(ivA) == 0,
               "022s: unbind A");
-        check_u64(ino->host.refcount, 1, "022s: unbind A leaves one ref");
+        check_u64(host_refcount_load(&ino->host), ino_ref_base + 1,
+                  "022s: unbind A leaves one binding ref");
         check(ummu_unbind_all(ivB) == 0,
               "022s: unbind B");
-        check_u64(ino->host.refcount, 0, "022s: unbind B drops host ref to 0");
+        check_u64(host_refcount_load(&ino->host), ino_ref_base,
+                  "022s: unbind B drops binding refs (file refs remain)");
         check(ivA->bindings.empty() && ivB->bindings.empty(),
               "022s: bindings emptied");
         check_u64(h3_tree_chunks(ino), 1,
@@ -6341,7 +6673,7 @@ int main()
     {
         dentry_t* d_a2 = vfs_dentry_alloc(sb, root_d, "a", 1);
         inode_t* hit = nullptr;
-        const uint32_t before = a_new->i_count;
+        const uint64_t before = a_new->i_count;
         check(iop->lookup(root, d_a2, &hit) == 0, "lookup a -> 0");
         check(hit == a_new, "lookup a returns same inode");
         check_u64(a_new->i_count, before + 1u, "lookup a takes one ref");
@@ -6671,6 +7003,9 @@ int main()
     // ── 14i-2. 0.2.0.2 J4：vfs_stat（路径版 fstat）──
     test_vfs_stat();
 
+    // ── 14i-3. WP 9C-V：未锁 walker 补 s_vfs_lock(shared) 回归 ──
+    test_walk_shared_lock_regression();
+
     // ── 14j. M5-2：getdents64（. / .. / 创建序 / 分块续读 / parent_ino）──
     test_getdents();
 
@@ -6709,6 +7044,9 @@ int main()
 
     // ── 14v. 0.2.2 第 4 步：文件背衬 MAP_SHARED（绑 inode host）---
     test_vfs_022_phase3_shared();
+
+    // ── 14w. 0.2.3 阶段 9C：inode 销毁不变量 / SWAPPED fail-closed ──
+    test_phase9c_closeout();
 
     // ── 15. view 收尾 ──
     vfs_view_put(view);

@@ -142,6 +142,7 @@ clean:
 	rm -f ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o $(VFS_PRIV_OBJS) ../../src/vfs/dcache.o
 	rm -f ../../src/vfs/view.o ../../src/vfs/mount.o ../../src/vfs/fd_table.o ../../src/ummu/ummu.o ../../src/ummu/chunk_release.o
 	rm -f premap_resident_host_test premap_resident_host_test.o
+	rm -f inode_lifecycle_host_test inode_lifecycle_host_test.o
 	rm -f swap_meta_host_test swap_meta_host_test.o
 	rm -f swap_core_host_test swap_core_host_test.o
 	rm -f swap_engine_host_test swap_engine_host_test.o ../../src/ummu/swap.o ../../src/ummu/chunk_release.o \
@@ -325,7 +326,7 @@ run_cpu_mask_util: cpu_mask_util_test
 #         M1-3：view 初值/refcount、根挂载、umount 释放顺序、path 计数。
 #   ../../src/utils/lock.o 提供 spinlock_cpp_t::lock/unlock（dcache/d_lock 要用）。
 # ────────────────────────────────────────────────────────────────
-VFS_OBJS = vfs_host_test.o host_inode_stubs.o \
+VFS_OBJS = vfs_host_test.o host_inode_stubs.o panic_stub.o \
            ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
            $(VFS_PRIV_OBJS) \
            ../../src/vfs/dcache.o ../../src/vfs/inode_hash.o \
@@ -365,7 +366,7 @@ run_vfs_host: vfs_host_test
 #         find / EEXIST / ENAMETOOLONG / del 计数回落 / umount 后两表归零。
 #   ../../src/utils/lock.o 提供 spinlock_cpp_t::lock/unlock（i_lock / dcache 要用）。
 # ────────────────────────────────────────────────────────────────
-TMPFS_OBJS = tmpfs_host_test.o host_inode_stubs.o ../../src/fs/tmpfs/super.o ../../src/fs/tmpfs/inode.o \
+TMPFS_OBJS = tmpfs_host_test.o host_inode_stubs.o panic_stub.o ../../src/fs/tmpfs/super.o ../../src/fs/tmpfs/inode.o \
              ../../src/fs/tmpfs/dir.o ../../src/fs/tmpfs/namei.o ../../src/fs/tmpfs/symlink.o \
              ../../src/fs/tmpfs/pages.o \
              ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
@@ -399,7 +400,7 @@ run_tmpfs_host: tmpfs_host_test
 #   vfs_inode_premap_resident + 假 AS（按 binding/i_size 裁剪、map_count、
 #   单块失败跳过、pin 配对、免分配/免读盘）。
 # ────────────────────────────────────────────────────────────────
-PREMARK_OBJS = premap_resident_host_test.o host_inode_stubs.o \
+PREMARK_OBJS = premap_resident_host_test.o host_inode_stubs.o panic_stub.o \
                ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
                $(VFS_PRIV_OBJS) ../../src/vfs/dcache.o ../../src/vfs/inode_hash.o \
                ../../src/ummu/ummu.o ../../src/ummu/chunk_release.o ../../src/utils/lock.o $(VMSTAT_OBJ)
@@ -414,6 +415,30 @@ run_premap_resident_host: premap_resident_host_test
 	./premap_resident_host_test
 
 .PHONY: run_premap_resident_host
+
+# ────────────────────────────────────────────────────────────────
+# inode_lifecycle_host_test — 0.2.3 阶段 9C-IV：inode 生命周期根治回归
+#   覆盖：host.refcount 指针绑定与统一计数（inode/pure/private）、
+#   vfs_inode_try_get 遇 I_FREEING 拒绝与 inode_hash_find 不复活、
+#   并发最后归零单次 destroy_inode、ummu_bind 先 ref 后 range_ok 与回滚、
+#   private_file_release dispose 失败 fail-fast panic。
+# ────────────────────────────────────────────────────────────────
+INODE_LIFECYCLE_OBJS = inode_lifecycle_host_test.o host_inode_stubs.o panic_stub.o \
+                       ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
+                       $(VFS_PRIV_OBJS) ../../src/vfs/dcache.o ../../src/vfs/inode_hash.o \
+                       ../../src/ummu/ummu.o ../../src/ummu/chunk_release.o \
+                       ../../src/utils/lock.o $(VMSTAT_OBJ)
+
+inode_lifecycle_host_test.o: inode_lifecycle_host_test.cpp $(VFS_HDRS) $(UMMU_HDRS)
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+inode_lifecycle_host_test: $(INODE_LIFECYCLE_OBJS)
+	$(CXX) -o $@ $(INODE_LIFECYCLE_OBJS) $(LDFLAGS)
+
+run_inode_lifecycle_host: inode_lifecycle_host_test
+	./inode_lifecycle_host_test
+
+.PHONY: run_inode_lifecycle_host
 
 # ────────────────────────────────────────────────────────────────
 # writable_map_hook_host_test — 0.2.2.5 S1 note_writable_map 公共出口验收
@@ -541,7 +566,7 @@ run_phase4_release_host: phase4_release_host_test
 #   ntfs/btrfs）、swap_storage swapon 启用/engine header/status snapshot、
 #   gendisk claim 重叠/重复回滚、bdev_unregister claim busy 保护。
 # ────────────────────────────────────────────────────────────────
-P4_SWAPON_OBJS = phase4_swapon_host_test.o host_inode_stubs.o \
+P4_SWAPON_OBJS = phase4_swapon_host_test.o host_inode_stubs.o panic_stub.o \
                  ../../src/ummu/chunk_release.o ../../src/ummu/swap.o \
                  ../../src/ummu/ummu.o ../../src/memory/BCB_fnd_V5.o \
                  $(SWAP_KBLK_OBJS) \
@@ -579,7 +604,7 @@ run_phase4_swapon_host: phase4_swapon_host_test
 #   夹具、pure/tmpfs/private swapout→swapin、bdev clean/dirty drop、R2 等待
 #   唤醒与 swapin 失败回滚、BORROWED alias 跳过/源页最后回收、零堆分配。
 # ────────────────────────────────────────────────────────────────
-P5_WIRING_OBJS = phase5_mem_wiring_host_test.o host_inode_stubs.o \
+P5_WIRING_OBJS = phase5_mem_wiring_host_test.o host_inode_stubs.o panic_stub.o \
                  ../../src/ummu/chunk_release.o ../../src/ummu/swap.o \
                  ../../src/ummu/ummu.o ../../src/memory/BCB_fnd_V5.o \
                  $(SWAP_KBLK_OBJS) \
@@ -617,7 +642,7 @@ run_phase5_mem_wiring_host: phase5_mem_wiring_host_test
 #   munmap/teardown+drain、借用 alias 退休 vs 源换出/换入、共享 tmpfs
 #   单 latch page_wait 并发换入（成功/失败唤醒），零分配与碎片化夹具。
 # ────────────────────────────────────────────────────────────────
-P6_CONC_OBJS = phase6_concurrency_host_test.o host_inode_stubs.o \
+P6_CONC_OBJS = phase6_concurrency_host_test.o host_inode_stubs.o panic_stub.o \
                ../../src/ummu/chunk_release.o ../../src/ummu/swap.o \
                ../../src/ummu/ummu.o ../../src/memory/BCB_fnd_V5.o \
                $(SWAP_KBLK_OBJS) \
@@ -656,7 +681,7 @@ run_phase6_concurrency_host: phase6_concurrency_host_test
 #   evict（干净/脏/失败/busy/BORROWED）、B-H11（flags/raw_meta 不变量）、
 #   inode_host readpage_paddr 优先 + kUptodate。
 # ────────────────────────────────────────────────────────────────
-S1HS_OBJS = s1_host_state_test.o host_inode_stubs.o \
+S1HS_OBJS = s1_host_state_test.o host_inode_stubs.o panic_stub.o \
             ../../src/vfs/writeback.o ../../src/vfs/object.o ../../src/vfs/inode_host.o \
             ../../src/vfs/inode_read.o $(VFS_PRIV_OBJS) ../../src/vfs/dcache.o \
             ../../src/vfs/inode_hash.o ../../src/ummu/ummu.o ../../src/ummu/chunk_release.o ../../src/utils/lock.o $(VMSTAT_OBJ)
@@ -695,7 +720,7 @@ BDEV_KBLK_OBJS = ../../src/block/kblk_status.o ../../src/block/kblk_bio.o \
                  ../../src/block/kblk_gendisk_split.o ../../src/block/kblk_gendisk_pump.o
 BDEV_SWAP_DEPS = ../../src/ummu/swap.o ../../src/memory/BCB_fnd_V5.o \
                  ../../src/utils/os_utils_portable_min.o
-BDEV_TEST_OBJS = bdev_host_test.o host_inode_stubs.o \
+BDEV_TEST_OBJS = bdev_host_test.o host_inode_stubs.o panic_stub.o \
                  ../../src/fs/bdev/bdev_registry.o ../../src/fs/bdev/bdev_host.o \
                  ../../src/fs/bdev/bdev_ops.o $(BDEV_SWAP_DEPS) $(BDEV_KBLK_OBJS) \
                  ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
@@ -721,7 +746,7 @@ run_bdev_host: bdev_host_test
 bdev_vfs_host_test.o: bdev_vfs_host_test.cpp $(BDEV_HDRS) $(VFS_HDRS) $(UMMU_HDRS) $(TMPFS_HDRS) kblk_fake_disk.h
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
-BDEV_VFS_TEST_OBJS = bdev_vfs_host_test.o host_inode_stubs.o \
+BDEV_VFS_TEST_OBJS = bdev_vfs_host_test.o host_inode_stubs.o panic_stub.o \
                  ../../src/fs/bdev/bdev_registry.o ../../src/fs/bdev/bdev_host.o \
                  ../../src/fs/bdev/bdev_ops.o $(BDEV_SWAP_DEPS) $(BDEV_KBLK_OBJS) \
                  ../../src/fs/tmpfs/super.o ../../src/fs/tmpfs/inode.o ../../src/fs/tmpfs/dir.o \
@@ -749,7 +774,7 @@ run_bdev_vfs_host: bdev_vfs_host_test
 bdev_nvme_fixture_host_test.o: bdev_nvme_fixture_host_test.cpp $(BDEV_HDRS) $(VFS_HDRS) $(UMMU_HDRS) kblk_fake_disk.h
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
-BDEV_FIX_TEST_OBJS = bdev_nvme_fixture_host_test.o host_inode_stubs.o \
+BDEV_FIX_TEST_OBJS = bdev_nvme_fixture_host_test.o host_inode_stubs.o panic_stub.o \
                  ../../src/fs/bdev/bdev_registry.o ../../src/fs/bdev/bdev_host.o \
                  ../../src/fs/bdev/bdev_ops.o ../../src/fs/bdev/bdev_nodes.o \
                  $(BDEV_SWAP_DEPS) $(BDEV_KBLK_OBJS) \
@@ -773,7 +798,7 @@ run_bdev_nvme_fixture_host: bdev_nvme_fixture_host_test
 #   链非空防御、vfs_private_invalidate_borrowed_range 骨架 no-op（owned 页
 #   保留、分批 >16 不漏项）、tmpfs truncate 回归无泄漏。
 # ────────────────────────────────────────────────────────────────
-INODE_PRIV_OBJS = inode_private_link_host_test.o host_inode_stubs.o \
+INODE_PRIV_OBJS = inode_private_link_host_test.o host_inode_stubs.o panic_stub.o \
                   ../../src/fs/tmpfs/super.o ../../src/fs/tmpfs/inode.o ../../src/fs/tmpfs/dir.o \
                   ../../src/fs/tmpfs/namei.o ../../src/fs/tmpfs/symlink.o ../../src/fs/tmpfs/pages.o \
                   ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
@@ -798,7 +823,7 @@ run_inode_private_link_host: inode_private_link_host_test
 #   写路径回退、premap 只读罩、release/sweep 不 free 源帧、invalidate 保留
 #   owned、truncate/punch 接线与 pin/borrow_count 源释放守卫。
 # ────────────────────────────────────────────────────────────────
-S3A_BORROW_OBJS = s3a_borrow_host_test.o host_inode_stubs.o \
+S3A_BORROW_OBJS = s3a_borrow_host_test.o host_inode_stubs.o panic_stub.o \
                   ../../src/fs/tmpfs/super.o ../../src/fs/tmpfs/inode.o ../../src/fs/tmpfs/dir.o \
                   ../../src/fs/tmpfs/namei.o ../../src/fs/tmpfs/symlink.o ../../src/fs/tmpfs/pages.o \
                   ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
@@ -824,7 +849,7 @@ run_s3a_borrow_host: s3a_borrow_host_test
 #   present 写 fault PTE 替换（disable/cleared → invalidate → enable/pte_new、
 #   map_count 对称、TLB 失效）、ummu_ensure_page(for_write) 分派。
 # ────────────────────────────────────────────────────────────────
-S3B_COW_OBJS = s3b_cow_host_test.o host_inode_stubs.o \
+S3B_COW_OBJS = s3b_cow_host_test.o host_inode_stubs.o panic_stub.o \
                ../../src/fs/tmpfs/super.o ../../src/fs/tmpfs/inode.o ../../src/fs/tmpfs/dir.o \
                ../../src/fs/tmpfs/namei.o ../../src/fs/tmpfs/symlink.o ../../src/fs/tmpfs/pages.o \
                ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
@@ -850,7 +875,7 @@ run_s3b_cow_host: s3b_cow_host_test
 #   多线程同借用页竞争、punch 借闸与 pinned orphan/源页零化/owned 保留、
 #   partial/ELF_TAIL 回退与 100B 尾零边界、refcount 0→get 拒绝与无泄漏。
 # ────────────────────────────────────────────────────────────────
-S4_CLOSEOUT_OBJS = s4_closeout_host_test.o host_inode_stubs.o \
+S4_CLOSEOUT_OBJS = s4_closeout_host_test.o host_inode_stubs.o panic_stub.o \
                    ../../src/fs/tmpfs/super.o ../../src/fs/tmpfs/inode.o ../../src/fs/tmpfs/dir.o \
                    ../../src/fs/tmpfs/namei.o ../../src/fs/tmpfs/symlink.o ../../src/fs/tmpfs/pages.o \
                    ../../src/vfs/object.o ../../src/vfs/inode_host.o ../../src/vfs/inode_read.o \
@@ -1043,7 +1068,7 @@ run_phase7_kswapd_host: phase7_kswapd_host_test
 #   共享 tmpfs 多 AS + teardown 并发屏障、kswapd 周期真实宿主零堆分配与
 #   每轮 swap_global_reconcile 对账。
 # ────────────────────────────────────────────────────────────────
-P8_STRESS_OBJS = phase8_stress_host_test.o host_inode_stubs.o \
+P8_STRESS_OBJS = phase8_stress_host_test.o host_inode_stubs.o panic_stub.o \
                  ../../src/ummu/chunk_release.o ../../src/ummu/swap.o \
                  ../../src/ummu/ummu.o ../../src/memory/BCB_fnd_V5.o \
                  $(SWAP_KBLK_OBJS) \

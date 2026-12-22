@@ -66,6 +66,7 @@ const content_host_ops g_fake_ops = {
 struct fake_host {
     content_host_t host;
     content_tree tree;
+    uint64_t own_refcount = 0;
     uint32_t id = 0;
     uint32_t calls = 0;
     uint32_t scanned = 0;
@@ -97,7 +98,8 @@ void init_fake(fake_host* f, uint32_t id)
 {
     std::memset(reinterpret_cast<void*>(f), 0, sizeof(*f));
     f->id = id;
-    f->host.refcount = 1;
+    f->own_refcount = 1;
+    f->host.refcount = &f->own_refcount;
     f->host.klass = CONTENT_ANON;
     f->host.ops = &g_fake_ops;
     f->tree.host = &f->host;
@@ -109,7 +111,7 @@ void init_fake(fake_host* f, uint32_t id)
 void destroy_fake(fake_host* f)
 {
     ummu_content_tree_unpublish(&f->tree);
-    f->host.refcount = 0;
+    f->own_refcount = 0;
 }
 
 fake_host g_h1{}, g_h2{}, g_h3{};
@@ -247,7 +249,7 @@ void test_registry_scan_rotation_and_liveness()
     dead.host.dying = 1;       /* dying 应被 host_ref 拒绝 */
     fake_host zero_anon{};
     init_fake(&zero_anon, 44);
-    zero_anon.host.refcount = 0; /* ANON refcount 0→1 拒绝 */
+    zero_anon.own_refcount = 0; /* ANON refcount 0→1 拒绝 */
 
     ummu_tree_cursor cur{};
     ummu_tree_cursor_reset(&cur);
@@ -264,9 +266,9 @@ void test_registry_scan_rotation_and_liveness()
             else if (f == &g_h2) ++seen2;
             else if (f == &dead) ++seen_dead;
             else if (f == &zero_anon) ++seen_zero;
-            check(out[i]->refcount >= 2, "scan took temporary host ref");
+            check(host_refcount_load(out[i]) >= 2, "scan took temporary host ref");
             (void)ummu_host_put(out[i]);
-            check(out[i]->refcount == 1, "host_put released temp ref");
+            check(host_refcount_load(out[i]) == 1, "host_put released temp ref");
         }
         if (n == 0 && !done) continue;
     }

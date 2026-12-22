@@ -186,7 +186,7 @@ static void test_inode_alloc_put()
     vfs_sb_free(sb);
 }
 
-// ── 3b. H-2：inode 双引用销毁协调（i_count / i_nlink / host.refcount）──
+// ── 3b. H-2 / 9C-IV：inode 统一计数销毁协调（i_count == host.refcount）──
 static void test_h2_inode_dual_ref_destroy()
 {
     superblock_t* sb = vfs_sb_alloc(&g_fake_ops, 0x48, 32);
@@ -195,18 +195,21 @@ static void test_h2_inode_dual_ref_destroy()
     check(ino != nullptr, "h2 destroy: inode alloc");
     if (!ino) { vfs_sb_free(sb); return; }
 
+    check(ino->host.refcount == &ino->i_count,
+          "h2 destroy: host.refcount points to &i_count (unified counter)");
+
     ino->i_nlink = 1;
     vfs_inode_put(ino);   // i_count 0，但 nlink!=0：保留
     check_u64((uint64_t)g_destroyed, (uint64_t)before,
               "h2 destroy: nlink!=0 survives vfs_inode_put");
 
     ino->i_nlink = 0;
-    ino->host.refcount = 1;
+    __atomic_store_n(&ino->i_count, 1ull, __ATOMIC_RELEASE);
     vfs_inode_try_destroy(ino);
     check_u64((uint64_t)g_destroyed, (uint64_t)before,
-              "h2 destroy: host.refcount!=0 survives try_destroy");
+              "h2 destroy: i_count!=0 survives try_destroy");
 
-    ino->host.refcount = 0;
+    __atomic_store_n(&ino->i_count, 0ull, __ATOMIC_RELEASE);
     check(ino->host.ops != nullptr && ino->host.ops->release != nullptr,
           "h2 destroy: inode host ops release present");
     ino->host.ops->release(&ino->host);   // 锁外 release -> try_destroy

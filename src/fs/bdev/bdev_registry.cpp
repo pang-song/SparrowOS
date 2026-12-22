@@ -507,12 +507,15 @@ int bdev_unregister(uint32_t rdev)
     inode_t* ino = e->bdev_inode;
     bool busy = (ino == nullptr);
     if (!busy) {
-        /* 表自身持 1 个 i_count；额外引用（open/file/lookup 未还）→ busy。 */
-        if (__atomic_load_n(&ino->i_count, __ATOMIC_ACQUIRE) != 1u) {
+        /* 统一计数（host.refcount == &i_count）：表自身持 1 个引用；额外引用
+         * （open/file/lookup 未还）或 UMMU binding 引用都会使 i_count != 1。 */
+        if (__atomic_load_n(&ino->i_count, __ATOMIC_ACQUIRE) != 1ull) {
             busy = true;
         } else {
             spinlock_interrupt_about_guard hg(ino->host.lock);
-            if (ino->host.refcount != 0) busy = true;
+            /* 在 host.lock 下复核计数仍为表自身 1（并发 ummu_bind 的 host_ref
+             * 也在 host.lock 下原子 +1，避免“先查后绑”竞态）。 */
+            if (host_refcount_load(&ino->host) != 1ull) busy = true;
             if (!busy) {
                 content_host_tree(&ino->host)->pages.for_each(
                     [&](uint64_t, chunk& c) {
@@ -625,7 +628,7 @@ int bdev_lookup_inode(uint32_t rdev, inode_t** out)
             if (it->unregistering || it->rdev != rdev) continue;
             inode_t* ino = it->bdev_inode;
             if (ino == nullptr) continue;
-            vfs_inode_get(ino);   /* 锁内仅原子 +1，保持 entry/inode 存活 */
+            vfs_inode_get(ino);   /* 锁内取 i_lock（登记边 g_bdev_table_lock > i_lock），保持 entry/inode 存活 */
             hit = ino;
             break;
         }

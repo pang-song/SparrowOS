@@ -55,8 +55,19 @@ int tmpfs_truncate(inode_t* ino, uint64_t new_size);
  * ENOSPC 在分配任何页之前按「缺失页数 vs max_pages - nr_pages」一次判定。 */
 int tmpfs_fallocate(inode_t* ino, uint32_t mode, uint64_t off, uint64_t len);
 
-/* inode 销毁前释放全部 chunk（帧 + 记录 + nr_pages 计费）。 */
-void tmpfs_pages_release_all(inode_t* ino);
+/* inode 销毁前释放全部 chunk（帧 + 记录 + nr_pages 计费）并收口页树。
+ * 统一收口入口（2026-12-22 inode 销毁公共不变量，vfs_types.h）：
+ *   · 先关借闸并撤全范围 BORROWED alias，再按 state 回收：RESIDENT 帧归还
+ *     FPA、SWAPPED 槽经统一释放分派归还 storage、BORROWED alias 已退休；
+ *     在途 kOnDma/FAULTING 线程态 IF=1 等 page_wait 落地后重试；
+ *   · 成功：tree.pages 为空，无 pin/borrow/busy 残留，nr_pages 已回落，
+ *     返回 0（*out_remaining = 0）。
+ *   · fail-closed：SWAPPED 还槽失败时记录保留/放回 tree.pages（不删记录、
+ *     不扣容量），返回负 errno；IF=0 无法等待在途 busy 返回 -EAGAIN；
+ *     pin/borrow/busy 残留未清返回 -EBUSY；*out_remaining（非空）写入残留
+ *     条目数。调用方不得持 host.lock/i_lock/sb->s_lock；线程态应 IF=1。
+ *   · 销毁路径（tmpfs_destroy_inode）据返回与残留校验 fail-fast（panic_v2）。 */
+int tmpfs_pages_release_all(inode_t* ino, uint64_t* out_remaining = nullptr);
 
 /* ── H-2：inode_ops 读接口回调（D6 / §5.6.3）──
  *   · tmpfs_read_kernel：无副作用区间读（loader / private_file 播种源读）。

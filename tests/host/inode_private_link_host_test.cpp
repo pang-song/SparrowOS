@@ -219,7 +219,7 @@ static void test_s2_chain_and_invalidate()
           "s2: write 8192 source bytes");
     check_u64(src->i_size, 8192, "s2: source i_size == 8192");
     check(chain_size(src) == 0, "s2: source chain initially empty");
-    const uint32_t src_ref = src->i_count;
+    const uint64_t src_ref = src->i_count;
 
     /* ── A. 创建失败不入链、不漏源引用、不分配帧 ── */
     {
@@ -345,7 +345,7 @@ static void test_s2_chain_and_invalidate()
                                           "s2D: create pf on victim");
             if (pfv) {
                 check_u64(chain_size(v), 1, "s2D: victim chain size 1");
-                const uint32_t saved_count = v->i_count;
+                const uint64_t saved_count = v->i_count;
                 const uint32_t saved_nlink = v->i_nlink;
                 v->i_count = 0;
                 v->i_nlink = 0;
@@ -371,7 +371,7 @@ static void test_s2_chain_and_invalidate()
               "s2F: open /idem");
         if (fd_i) {
             inode_t* ino = fd_i->f_inode;
-            const uint32_t ref_base = ino->i_count;
+            const uint64_t ref_base = ino->i_count;
             private_file_t* pfi = make_pf(ino, 0, 0, 4096,
                                           PRIVATE_FILE_USER_MAP,
                                           "s2F: create pf on /idem (empty file)");
@@ -404,7 +404,7 @@ static void test_s2_chain_and_invalidate()
             inode_t* t = fd_t->f_inode;
             check(vfs_write(fd_t, src_data, 8192) == 8192,
                   "s2G: write 8192 to /trunc");
-            const uint32_t ref_base = t->i_count;
+            const uint64_t ref_base = t->i_count;
             const uint64_t nr_before = info->nr_pages;
             private_file_t* pft = make_pf(t, 0, 8192, 8192,
                                           PRIVATE_FILE_USER_MAP,
@@ -479,7 +479,7 @@ static void test_s2_chain_and_invalidate()
             inode_t* m = fd_m->f_inode;
             check(vfs_write(fd_m, src_data, 4096) == 4096,
                   "s2H: write 4096 to /many");
-            const uint32_t ref_base = m->i_count;
+            const uint64_t ref_base = m->i_count;
             private_file_t* pfs[20];
             for (int i = 0; i < 20; ++i) {
                 pfs[i] = make_pf(m, 0, 4096, 4096, PRIVATE_FILE_USER_MAP,

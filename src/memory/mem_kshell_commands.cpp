@@ -23,6 +23,8 @@
 #include "memory/vm_stat.h"
 #include "memory/vm_pressure.h"
 #include "ummu/kswapd.h"
+#include "ummu/ummu.h"
+#include "vfs/inode.h"
 #include <cerrno>
 
 // ── 辅助 ────────────────────────────────────────────────────────
@@ -839,6 +841,221 @@ int cmd_vmstat(const line_t* line, exec_log_slice& out)
     return 0;
 }
 
+// ── ummu ──────────────────────────────────────────────────────
+// 0.2.3 阶段 9C：只读 UMMU 诊断（SAFE）。
+//   ummu stat           聚合各 klass 的 host/chunk 计数 + INODE 异常明细
+//   ummu inode [<ino>]  只列 INODE 明细（含 swapped 或 nlink==0；给 ino 时
+//                       精确过滤该 inode，不论是否满足异常条件）
+// 纪律：经 ummu_tree_registry_scan 短快照并持 host 引用（锁序沿用
+// g_tree_registry[b].lock > host.lock），先拷贝到栈上、锁外/put 后打印；
+// 不持任何锁打印、不分配（除 kshell 切片自身）、不睡眠、不改状态。
+struct ummu_klass_agg_t {
+    uint64_t hosts = 0;
+    ummu_chunk_diag chunks{};
+};
+
+struct ummu_inode_diag_t {
+    uint64_t ino = 0;
+    uint32_t mode = 0;
+    uint32_t nlink = 0;
+    uint64_t i_count = 0;
+    uint32_t i_flags = 0;
+    uint64_t i_size = 0;
+    uint64_t host_ref = 0;
+    uint32_t dying = 0;
+    uint64_t private_files = 0;
+    ummu_chunk_diag chunks{};
+};
+
+static bool ummu_snapshot_inode(content_host_t* h, ummu_inode_diag_t* d)
+{
+    if (h == nullptr || d == nullptr || h->klass != CONTENT_INODE) return false;
+    inode_t* ino = reinterpret_cast<inode_t*>(h);
+    {
+        spinlock_interrupt_about_guard g(ino->i_lock);
+        d->ino = ino->i_ino;
+        d->mode = ino->i_mode;
+        d->nlink = ino->i_nlink;
+        d->i_flags = ino->i_flags;
+        d->i_size = ino->i_size;
+        d->private_files = ino->i_private_files.size();
+    }
+    d->i_count = __atomic_load_n(&ino->i_count, __ATOMIC_ACQUIRE);
+    {
+        spinlock_interrupt_about_guard g(ino->host.lock);
+        d->host_ref = host_refcount_load(&ino->host);
+        d->dying = ino->host.dying;
+        ummu_host_chunk_diag_locked(&ino->host, &d->chunks);
+    }
+    return true;
+}
+
+static void ummu_print_inode(exec_log_slice& out, const ummu_inode_diag_t& d)
+{
+    out.print(klog::level::INFO,
+              "ummu inode ino=%llu mode=0%o nlink=%u i_count=%llu i_size=%llu "
+              "host.refcount=%llu dying=%u private_files=%llu "
+              "resident=%llu swapped=%llu busy=%llu faulting=%llu borrowed=%llu "
+              "pin=%llu borrow=%llu map=%llu on_dma=%llu\n",
+              (unsigned long long)d.ino, (unsigned)d.mode,
+              (unsigned)d.nlink, (unsigned long long)d.i_count,
+              (unsigned long long)d.i_size,
+              (unsigned long long)d.host_ref, (unsigned)d.dying,
+              (unsigned long long)d.private_files,
+              (unsigned long long)d.chunks.resident,
+              (unsigned long long)d.chunks.swapped,
+              (unsigned long long)d.chunks.busy,
+              (unsigned long long)d.chunks.faulting,
+              (unsigned long long)d.chunks.borrowed,
+              (unsigned long long)d.chunks.pin_sum,
+              (unsigned long long)d.chunks.borrow_sum,
+              (unsigned long long)d.chunks.map_sum,
+              (unsigned long long)d.chunks.on_dma);
+}
+
+int cmd_ummu(const line_t* line, exec_log_slice& out)
+{
+    if (line == nullptr || line->token_count < 2) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] Usage: ummu stat | ummu inode [<ino>]\n");
+        return -EINVAL;
+    }
+    bool stat_mode = false;
+    bool filter_ino = false;
+    uint64_t want_ino = 0;
+    if (tok_eq(line->tokens[1], "stat") && line->token_count == 2) {
+        stat_mode = true;
+    } else if (tok_eq(line->tokens[1], "inode") &&
+               (line->token_count == 2 || line->token_count == 3)) {
+        if (line->token_count == 3) {
+            if (!token_to_uint64(line->tokens[2], &want_ino)) {
+                out.print(klog::level::ERROR, "[ERROR] ummu inode: invalid ino\n");
+                return -EINVAL;
+            }
+            filter_ino = true;
+        }
+    } else {
+        out.print(klog::level::ERROR,
+                  "[ERROR] Usage: ummu stat | ummu inode [<ino>]\n");
+        return -EINVAL;
+    }
+
+    ummu_klass_agg_t agg[4]{};
+    ummu_tree_cursor cur{};
+    ummu_tree_cursor_reset(&cur);
+    constexpr uint32_t kHostBatch = 16;
+    bool done = false;
+    int scan_err = 0;
+
+    struct host_snap_t {
+        uint8_t klass = 0;
+        bool is_inode = false;
+        ummu_chunk_diag chunks{};
+        ummu_inode_diag_t inode{};
+    };
+    host_snap_t snaps[kHostBatch];
+    ummu_inode_diag_t shown[16];
+    uint32_t shown_n = 0;
+
+    if (stat_mode) {
+        out.print(klog::level::INFO, "=== UMMU content hosts ===\n");
+    } else {
+        out.print(klog::level::INFO, "=== UMMU INODE detail ===\n");
+    }
+
+    while (!done) {
+        content_host_t* hosts[kHostBatch] = {};
+        uint32_t n = 0;
+        const int src = ummu_tree_registry_scan(&cur, hosts, kHostBatch, &n,
+                                                &done);
+        if (src < 0) {
+            scan_err = src;
+            break;
+        }
+        /* 先在宿主锁内快照字段，再归还引用；打印在锁外完成。 */
+        for (uint32_t i = 0; i < n; ++i) {
+            content_host_t* h = hosts[i];
+            snaps[i] = host_snap_t{};
+            if (h == nullptr) continue;
+            snaps[i].klass = static_cast<uint8_t>(h->klass);
+            if (h->klass == CONTENT_INODE) {
+                snaps[i].is_inode = ummu_snapshot_inode(h, &snaps[i].inode);
+            } else {
+                spinlock_interrupt_about_guard g(h->lock);
+                ummu_host_chunk_diag_locked(h, &snaps[i].chunks);
+            }
+        }
+        for (uint32_t i = 0; i < n; ++i) {
+            if (hosts[i] != nullptr) (void)ummu_host_put(hosts[i]);
+        }
+
+        for (uint32_t i = 0; i < n; ++i) {
+            const ummu_chunk_diag& c =
+                snaps[i].is_inode ? snaps[i].inode.chunks : snaps[i].chunks;
+            if (snaps[i].klass < 4) {
+                ++agg[snaps[i].klass].hosts;
+                ummu_chunk_diag& a = agg[snaps[i].klass].chunks;
+                a.chunks += c.chunks;
+                a.resident += c.resident;
+                a.swapped += c.swapped;
+                a.faulting += c.faulting;
+                a.borrowed += c.borrowed;
+                a.pin_sum += c.pin_sum;
+                a.borrow_sum += c.borrow_sum;
+                a.map_sum += c.map_sum;
+                a.on_dma += c.on_dma;
+                a.busy += c.busy;
+            }
+            if (!snaps[i].is_inode) continue;
+            const ummu_inode_diag_t& d = snaps[i].inode;
+            if (filter_ino) {
+                if (d.ino != want_ino) continue;
+            } else if (!(d.chunks.swapped > 0 || d.nlink == 0)) {
+                continue;
+            }
+            if (shown_n < 16) {
+                shown[shown_n++] = d;
+            } else {
+                for (uint32_t k = 0; k < shown_n; ++k) ummu_print_inode(out, shown[k]);
+                shown_n = 0;
+                shown[shown_n++] = d;
+            }
+        }
+    }
+
+    if (stat_mode) {
+        static const char* const kNames[4] = {
+            "anon", "private", "inode", "block"};
+        for (uint32_t k = 0; k < 4; ++k) {
+            const ummu_chunk_diag& c = agg[k].chunks;
+            out.print(klog::level::INFO,
+                      "ummu klass=%s(%u) hosts=%llu chunks=%llu resident=%llu "
+                      "swapped=%llu faulting=%llu borrowed=%llu pin=%llu "
+                      "borrow=%llu map=%llu on_dma=%llu busy=%llu\n",
+                      kNames[k], (unsigned)k,
+                      (unsigned long long)agg[k].hosts,
+                      (unsigned long long)c.chunks,
+                      (unsigned long long)c.resident,
+                      (unsigned long long)c.swapped,
+                      (unsigned long long)c.faulting,
+                      (unsigned long long)c.borrowed,
+                      (unsigned long long)c.pin_sum,
+                      (unsigned long long)c.borrow_sum,
+                      (unsigned long long)c.map_sum,
+                      (unsigned long long)c.on_dma,
+                      (unsigned long long)c.busy);
+        }
+        out.print(klog::level::INFO,
+                  "=== UMMU INODE detail (swapped>0 or nlink==0) ===\n");
+    }
+    for (uint32_t k = 0; k < shown_n; ++k) ummu_print_inode(out, shown[k]);
+    if (filter_ino && shown_n == 0 && scan_err == 0) {
+        out.print(klog::level::NOTICE, "ummu inode %llu: not found\n",
+                  (unsigned long long)want_ino);
+    }
+    return scan_err;
+}
+
 // ── kswapd ────────────────────────────────────────────────────
 // 运行期控制/观测（阶段 7）：`kswapd` / `kswapd stat` 只读打印线程状态、
 // 水位与回收统计；`kswapd start` 幂等拉起内核线程（swapon 成功也会自动拉）。
@@ -967,6 +1184,8 @@ static const kshell_v2_cmd_t g_mem_v2_command_table[] = {
         cmd_meminfo,     command_risk_level_t::SAFE, false},
     {"vmstat",      "Read-only global VM/Swap counters <vmstat>",
         cmd_vmstat,      command_risk_level_t::SAFE, false},
+    {"ummu",        "Read-only UMMU host/chunk diagnostic <ummu stat|inode [ino]>",
+        cmd_ummu,        command_risk_level_t::SAFE, false},
     {"kswapd",      "kswapd control/status <kswapd [start|stat]>",
         cmd_kswapd,      command_risk_level_t::WARNING, false},
     {"tlbstat",    "User AS targeted TLB shootdown stats: tlbstat [reset]",

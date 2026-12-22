@@ -1121,6 +1121,8 @@ void test_policy_isolation()
     inode_t ino{};
     ino.host.klass = CONTENT_INODE;
     ino.host.page_state = page_state_t::user_file;
+    ino.i_count = 1;
+    ino.host.refcount = &ino.i_count;
     static const content_host_ops synth_ops = {
         .chunk_load_or_found = nullptr,
         .release = nullptr,

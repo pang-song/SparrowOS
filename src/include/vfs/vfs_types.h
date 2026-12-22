@@ -41,10 +41,12 @@ static constexpr uint32_t I_FREEING = 1u << 2;   /* 正在销毁，防止重复�
 /* ── inode 销毁公共不变量（2026-12-22 设计方拍板，VFS/UMMU/后端共同遵守）──
  *
  * 唯一销毁出口 vfs_inode_try_destroy 进入 s_op->destroy_inode 前必须同时满足：
- *   1) 引用归零且不可复活：i_count == 0、i_nlink == 0、i_flags & I_FREEING、
- *      i_private_files.empty()、host.refcount == 0、host.dying == 1；销毁 gate
- *      通过后，任何外部入口（inode_hash/dentry/file/private_file/kswapd/
- *      writeback）都不得再取得 inode/host 引用或新增 pin_count/borrow_count。
+ *   1) 引用归零且不可复活：i_count == 0（唯一统一计数；host.refcount 指针
+ *      指向 &ino->i_count，故 host.refcount == 0 与 i_count == 0 同义）、
+ *      i_nlink == 0、i_flags & I_FREEING、i_private_files.empty()、
+ *      host.dying == 1；销毁 gate 通过后，任何外部入口（inode_hash/dentry/
+ *      file/private_file/kswapd/writeback）都不得再取得 inode/host 引用或
+ *      新增 pin_count/borrow_count。
  *   2) private_file 计入 inode 级引用：每个 private_file_t 在创建时持
  *      vfs_inode_get(source)、在 finalize 时才 vfs_inode_put(source)；因此
  *      borrow_count > 0（alias 未退休）=> i_count > 0，destroy 时全部 chunk

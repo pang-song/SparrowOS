@@ -9,8 +9,9 @@
  *     global_swap_storages_lock 只做查表指针快照，放锁后再取 storage->lock，
  *     两把叶锁不嵌套；也不与 host.lock 嵌套；
  *   · wait 走 page_wait（task_wait_queue::lock），与 host.lock 不嵌套；
- *   · 本文件在未链接 swap.cpp 的宿主单测里通过弱符号桥接安全退化（查不到
- *     storage 时仅删除记录并标记 released_slot_unreturned，绝不误 free paddr）。
+ *   · SWAPPED 还槽失败 fail-closed：返回负 errno、保留记录不 delete，绝不
+ *     出现「记录删了槽没还」；未链接 swap.cpp 的宿主单测里弱符号为 nullptr
+ *     时同样返回 -ENODEV 并保留记录（调用方可据此保留现场，绝不误 free paddr）。
  */
 #include "ummu/ummu.h"
 #include "ummu/swap.hpp"
@@ -81,17 +82,28 @@ int ummu_chunk_release(content_host_t* host, chunk* c,
         return 0;
     }
     case ummu::chunk_state::swapped: {
-        /* 槽编码只在 SWAPPED 状态有效；绝不交给 FPA。 */
+        /* 槽编码只在 SWAPPED 状态有效；绝不交给 FPA。
+         * fail-closed：还槽失败不 delete 记录、不改字段，返回负 errno 让调用
+         * 方保留/放回树并上报；只有还槽成功才删记录。 */
         const uint8_t area = swap_decode_area(c->real_address);
         const uint64_t base_slot = swap_decode_base_slot(c->real_address);
-        int rc = -ENODEV;
-        if (area < SWAP_MAX_STORAGES &&
-            swap_engine_release_slot_for_area != nullptr) {
+        int rc = 0;
+        if (area >= SWAP_MAX_STORAGES) {
+            rc = -EINVAL;
+        } else if (swap_engine_release_slot_for_area == nullptr) {
+            rc = -ENODEV;
+        } else {
             rc = swap_engine_release_slot_for_area(area, c->order(), base_slot);
         }
+        if (rc != 0) {
+            if (out != nullptr) {
+                out->status = ummu_chunk_release_status::failed;
+                out->released_pages = 0;
+            }
+            return rc;
+        }
         if (out != nullptr) {
-            out->status = (rc == 0) ? ummu_chunk_release_status::released
-                                    : ummu_chunk_release_status::released_slot_unreturned;
+            out->status = ummu_chunk_release_status::released;
             out->released_pages = 0;
         }
         delete c;

@@ -16,7 +16,8 @@
  * 锁纪律（LockDiscipline §3.2 VFS/UMMU 行 + S2 bdev 表锁）：
  *   · host.lock 临界区只查/插树、改 flags/pin；FPA、kblk、memcpy 全在锁外；
  *   · 不持 host.lock / i_lock 调 kblk 或 FreePagesAllocator；
- *   · bdev 表锁不与 host.lock 嵌套。
+ *   · bdev 表锁不与 host.lock 嵌套（vfs_inode_get 短取 i_lock：登记边
+ *     g_bdev_table_lock > i_lock）。
  * ──────────────────────────────────────────────────────────────────────── */
 
 #include "bdev_internal.h"
@@ -156,8 +157,10 @@ int bdev_host_chunk_lookup_resident(content_host_t* h, uint64_t off,
     return -EFAULT;
 }
 
-/* release：refcount 归零仅通知 VFS 重查销毁条件（表持引用/共享 inode 不得
- * 被误删；inode_host_release 同口径）。 */
+/* release：统一计数归零时只通知 VFS 重查销毁条件（表持引用/共享 inode 不得
+ * 被误删；inode_host_release 同口径）。inode 的 i_count 与 host.refcount 是
+ * 同一计数，最后归零者才会走到这里或 vfs_inode_put；try_destroy 的 I_FREEING
+ * gate 保证恰好一次销毁，不会与 VFS put 双触发。 */
 void bdev_host_release(content_host_t* h)
 {
     if (h == nullptr) return;
@@ -303,7 +306,23 @@ void bdev_inode_free_pages(inode_t* ino)
             chunk* c = victims[i];
             if (c == nullptr) continue;
             ummu_chunk_release_info info{};
-            (void)ummu_chunk_release(&ino->host, c, nullptr, &info);
+            const int rc = ummu_chunk_release(&ino->host, c, nullptr, &info);
+            if (rc != 0) {
+                /* fail-closed：释放失败（记录未删）放回树里并保留，返回保留
+                 * 宿主对象（不静默丢记录/槽）。 */
+                spinlock_interrupt_about_guard g(ino->host.lock);
+                content_tree* tree = content_host_tree(&ino->host);
+                if (tree->pages.find(offs[i]) != c)
+                    (void)tree->pages.insert(offs[i], c);
+                return;
+            }
+            if (info.status != ummu_chunk_release_status::released) {
+                spinlock_interrupt_about_guard g(ino->host.lock);
+                content_tree* tree = content_host_tree(&ino->host);
+                if (tree->pages.find(offs[i]) != c)
+                    (void)tree->pages.insert(offs[i], c);
+                saw_busy = true;
+            }
         }
         if (n != 0) continue;
         if (!saw_busy) {

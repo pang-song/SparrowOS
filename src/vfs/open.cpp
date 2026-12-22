@@ -652,8 +652,14 @@ constexpr uint32_t kStatFlagsAllowed =
 
 } // namespace
 
-/* 只读路径 stat：不取 s_vfs_lock（不改目录真相，与 vfs_truncate 同口径），
- * walk 的引用由本层 path_put；空路径 + AT_EMPTY_PATH 走 base 的 dentry。 */
+/* 只读路径 stat：walk + fill_stat 全程持目标 sb 的 `s_vfs_lock(shared)`，
+ * 与并发的 unlink/rmdir/rename（`s_vfs_lock(write)` + d_drop/tmpfs_dir_del）
+ * 串行，防止 `p.dentry->d_inode` 在读取前被摘空。
+ *
+ * 锁归属与 vfs_open 同口径：绝对路径/无 base 取 view 根挂载的 sb，相对路径
+ * 取 base 的挂载；AT_EMPTY_PATH 走 base 所在挂载的 sb。单 sb 取锁、不嵌套
+ * 多把 sb 锁，故不会 ABBA（跨子挂载的已知边界见 LockDiscipline/报告）。
+ * walk 的引用由本层 path_put。 */
 int vfs_stat(vfs_view_t* view, const vfs_path_at_t& at,
              uint32_t flags, sparrow_stat* out)
 {
@@ -663,6 +669,10 @@ int vfs_stat(vfs_view_t* view, const vfs_path_at_t& at,
     if (at.path == nullptr || at.path[0] == '\0') {
         if ((flags & AT_EMPTY_PATH) == 0) return vfs_err(ENOENT);
         if (at.base == nullptr) return vfs_err(ENOENT);
+        superblock_t* bsb = (at.base->mnt != nullptr)
+                                ? at.base->mnt->mnt_sb : nullptr;
+        if (bsb == nullptr) return vfs_err(ENOENT);
+        krwlock_shared_guard g(bsb->s_vfs_lock);
         inode_t* ino = (at.base->dentry != nullptr)
                            ? at.base->dentry->d_inode : nullptr;
         if (ino == nullptr) return vfs_err(ENOENT);
@@ -670,10 +680,14 @@ int vfs_stat(vfs_view_t* view, const vfs_path_at_t& at,
         return 0;
     }
 
+    superblock_t* sb = open_target_sb(view, at.base, at.path);
+    if (!sb) return vfs_err(ENOENT);
+
     /* AT_NO_AUTOMOUNT 在此自然被忽略：0.2 没有按挂载传播的自动挂载。 */
     uint32_t wflags = 0;
     if (flags & AT_SYMLINK_NOFOLLOW) wflags |= VFS_WALK_NOFOLLOW;
 
+    krwlock_shared_guard g(sb->s_vfs_lock);
     path_t p{};
     const int ret = vfs_path_walk(view, at, wflags, &p);
     if (ret != 0) return ret;
@@ -743,9 +757,10 @@ int truncate_inode(inode_t* ino, uint64_t size)
 
 } // namespace
 
-/* 命名空间侧只 walk + 判类型（不改名字），数据面进 i_rwsem(write) 后调后端。
- * s_vfs_lock 不取：truncate 不改目录真相，与 open 的 O_TRUNC 分支同一口径
- * （那里也在 s_vfs_lock 内，但本层独立的 path truncate 只需对象引用）。 */
+/* 命名空间侧 walk + 判类型后进 i_rwsem(write) 调后端。与 open 的 O_TRUNC
+ * 分支同口径：walk 到数据操作全程持 `s_vfs_lock(shared)`，锁序
+ * `s_vfs_lock > i_rwsem`；namespace 写事务取 `s_vfs_lock(write)`，故 walk
+ * 得到的 dentry/inode 在临界区内不会被 d_drop/tmpfs_dir_del 摘掉。 */
 int vfs_truncate(vfs_view_t* view, const path_t* base, const char* path,
                  uint64_t size)
 {
@@ -754,6 +769,7 @@ int vfs_truncate(vfs_view_t* view, const path_t* base, const char* path,
     superblock_t* sb = open_target_sb(view, base, path);
     if (!sb) return vfs_err(ENOENT);
 
+    krwlock_shared_guard g(sb->s_vfs_lock);
     path_t p{};
     const int wret = vfs_path_walk(view, {base, path}, 0, &p);
     if (wret != 0) return wret;
@@ -825,7 +841,10 @@ int vfs_fallocate(vfs_view_t* view, const vfs_path_at_t& at,
     superblock_t* sb = open_target_sb(view, at.base, at.path);
     if (!sb) return vfs_err(ENOENT);
 
-    /* 默认 walk：跟随最终符号链接（Linux fallocate 同 truncate）。 */
+    /* 默认 walk：跟随最终符号链接（Linux fallocate 同 truncate）。
+     * 与 vfs_truncate 同口径：walk + 数据面操作全程持 s_vfs_lock(shared)，
+     * 锁序 `s_vfs_lock > i_rwsem`，与 namespace 写事务互斥。 */
+    krwlock_shared_guard g(sb->s_vfs_lock);
     path_t p{};
     const int wret = vfs_path_walk(view, at, 0, &p);
     if (wret != 0) return wret;
@@ -915,8 +934,9 @@ int64_t vfs_pwrite(file_t* f, const void* kbuf, uint64_t len, uint64_t off)
 /* ═══════════════════════════════ statfs（按路径）═════════════════════════ */
 
 /* 路径解析跟随最终符号链接（Linux statfs 同 truncate）；跨挂载时 p.mnt 已是
- * 目标 mount，直接取它的 sb。statfs 只读 sb 计数，不碰目录真相，故不取
- * s_vfs_lock；后端自己用 s_lock 做一次计数快照（§5.2）。 */
+ * 目标 mount，直接取它的 sb。walk/取 sb 期间持起点 sb 的 `s_vfs_lock(shared)`，
+ * 与 namespace 写事务串行（与 vfs_open/vfs_stat 同口径）；statfs 计数本身由
+ * 后端用 s_lock 做快照（§5.2）。 */
 int vfs_statfs(vfs_view_t* view, const path_t* base, const char* path,
                sparrow_statfs* out)
 {
@@ -930,6 +950,10 @@ int vfs_statfs(vfs_view_t* view, const path_t* base, const char* path,
         eff_base = nullptr;
     }
 
+    superblock_t* lock_sb = open_target_sb(view, eff_base, eff_path);
+    if (!lock_sb) return vfs_err(ENOENT);
+
+    krwlock_shared_guard g(lock_sb->s_vfs_lock);
     path_t p{};
     int ret = vfs_path_walk(view, {eff_base, eff_path}, 0, &p);
     if (ret != 0) return ret;
@@ -953,6 +977,10 @@ int vfs_statfs(vfs_view_t* view, const path_t* base, const char* path,
 
 /* ═══════════════════════════ swapon（阶段 4）═══════════════════════════ */
 
+/* swapon 分两段：walk + 取对象信息在 `s_vfs_lock(shared)` 内完成；后端
+ * 回调（bdev 校验可睡眠/kblk）必须在锁外执行（见 open.h 调用上下文契约），
+ * 因此锁内只做单字段快照（BLK 的 rdev）或安全取 inode 引用（REG 的
+ * vfs_inode_try_get），出锁后再调回调并归还引用。 */
 int vfs_swapon(vfs_view_t* view, const vfs_path_at_t& at, uint64_t flags)
 {
     if (view == nullptr || at.path == nullptr || at.path[0] == '\0') {
@@ -960,18 +988,39 @@ int vfs_swapon(vfs_view_t* view, const vfs_path_at_t& at, uint64_t flags)
     }
     if (flags != 0) return vfs_err(EINVAL);
 
-    path_t p{};
-    int ret = vfs_path_walk(view, at, 0, &p);
-    if (ret != 0) return ret;
-    inode_t* ino = p.dentry ? p.dentry->d_inode : nullptr;
-    if (ino == nullptr) {
+    superblock_t* sb = open_target_sb(view, at.base, at.path);
+    if (!sb) return vfs_err(ENOENT);
+
+    uint32_t rdev = 0;
+    inode_t* reg_ino = nullptr;
+    enum { kOther, kBlk, kReg } kind = kOther;
+    {
+        krwlock_shared_guard g(sb->s_vfs_lock);
+        path_t p{};
+        const int wret = vfs_path_walk(view, at, 0, &p);
+        if (wret != 0) return wret;
+        inode_t* ino = p.dentry ? p.dentry->d_inode : nullptr;
+        if (ino == nullptr) {
+            path_put(p);
+            return vfs_err(ENOENT);
+        }
+
+        if (SPARROW_S_ISBLK(ino->i_mode)) {
+            rdev = ino->i_rdev;   /* 只借节点取 rdev；回调走共享 bdev inode */
+            kind = kBlk;
+        } else if (SPARROW_S_ISREG(ino->i_mode)) {
+            if (!vfs_inode_try_get(ino)) {
+                path_put(p);
+                return vfs_err(ENOENT);
+            }
+            reg_ino = ino;
+            kind = kReg;
+        }
         path_put(p);
-        return vfs_err(ENOENT);
+        if (kind == kOther) return vfs_err(EOPNOTSUPP);
     }
 
-    if (SPARROW_S_ISBLK(ino->i_mode)) {
-        const uint32_t rdev = ino->i_rdev;
-        path_put(p);   /* 只借节点取 rdev；回调走共享 bdev inode */
+    if (kind == kBlk) {
         if (bdev_lookup_inode == nullptr) return vfs_err(ENODEV);
         inode_t* bino = nullptr;
         const int lr = bdev_lookup_inode(rdev, &bino);
@@ -985,19 +1034,12 @@ int vfs_swapon(vfs_view_t* view, const vfs_path_at_t& at, uint64_t flags)
         return rc;
     }
 
-    if (SPARROW_S_ISREG(ino->i_mode)) {
-        vfs_inode_get(ino);
-        path_put(p);
-        const inode_ops* iop = ino->i_op;
-        const int rc = (iop != nullptr && iop->swapon != nullptr)
-                           ? iop->swapon(ino, flags)
-                           : vfs_err(EOPNOTSUPP);
-        vfs_inode_put(ino);
-        return rc;
-    }
-
-    path_put(p);
-    return vfs_err(EOPNOTSUPP);
+    const inode_ops* iop = reg_ino->i_op;
+    const int rc = (iop != nullptr && iop->swapon != nullptr)
+                       ? iop->swapon(reg_ino, flags)
+                       : vfs_err(EOPNOTSUPP);
+    vfs_inode_put(reg_ino);
+    return rc;
 }
 
 /* ═══════════════════════════════ fsync ═══════════════════════════════════ */

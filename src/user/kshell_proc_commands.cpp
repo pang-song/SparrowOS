@@ -67,8 +67,22 @@
 #include "vfs/path.h"                          // path_t / VFS_PATH_MAX
 #include "vfs/namei.h"                         // vfs_path_walk
 #include "vfs/cwd.h"                           // vfs_path_to_string
+#include "Scheduler/sleep_sync.h"              // krwlock_shared_guard
 
 namespace {
+
+/* walk 命名空间锁归属（与 open_target_sb 同口径：绝对/无 base 挂 view 根，
+ * 相对挂 base 的挂载；单 sb 锁、不嵌套，无 ABBA）。 */
+superblock_t* proc_walk_sb(vfs_view_t* view, const path_t* base,
+                           const char* path)
+{
+    if (path[0] == '/' || base == nullptr) {
+        if (!view->root) return nullptr;
+        return view->root->mnt_sb;
+    }
+    if (!base->mnt) return nullptr;
+    return base->mnt->mnt_sb;
+}
 
 /* wait 上限：10 min（与 sleep 的 60 s 不对齐；超上限拒绝不钳位）。 */
 constexpr uint64_t WAIT_MAX_US     = 600000000ull;
@@ -263,9 +277,25 @@ int cmd_run(const line_t* line, exec_log_slice& out)
         return -ENOENT;
     }
 
-    /* 归一化（K4）：先 VFS walk（跟随最终符号链接），再规范绝对串。 */
-    path_t resolved{};
-    const int wret = vfs_path_walk(view, {spawn_cwd, path}, 0, &resolved);
+    /* 归一化（K4）：先 VFS walk（跟随最终符号链接），再规范绝对串。
+     * 两段都在目标 sb 的 s_vfs_lock(shared) 内完成：kshell 命令虽在单线程
+     * 引擎跑，但其他进程任务仍可并发 unlink/rename；持锁让 walk 与反向拼串
+     * 看到的 dentry 名字/父链一致，不被 d_drop/d_move 中途改写。 */
+    int wret = -ENOENT;
+    int sret = 0;
+    uint64_t canon_len = 0;
+    superblock_t* walk_sb = proc_walk_sb(view, spawn_cwd, path);
+    if (walk_sb != nullptr) {
+        krwlock_shared_guard g(walk_sb->s_vfs_lock);
+        path_t resolved{};
+        wret = vfs_path_walk(view, {spawn_cwd, path}, 0, &resolved);
+        if (wret == 0) {
+            vfs_path_buf canon_buf{canon, VFS_PATH_MAX, 0};
+            sret = vfs_path_to_string(view, resolved, &canon_buf);
+            canon_len = canon_buf.len;
+            path_put(resolved);
+        }
+    }
     if (wret < 0) {
         out.print(klog::level::ERROR,
                   "run: resolve %s failed: %s\n",
@@ -274,12 +304,6 @@ int cmd_run(const line_t* line, exec_log_slice& out)
         vfs_view_put(view);
         return wret;
     }
-
-    uint64_t canon_len = 0;
-    vfs_path_buf canon_buf{canon, VFS_PATH_MAX, 0};
-    const int sret = vfs_path_to_string(view, resolved, &canon_buf);
-    canon_len = canon_buf.len;
-    path_put(resolved);
     if (sret < 0) {
         out.print(klog::level::ERROR,
                   "run: canonicalize %s failed: %s\n",

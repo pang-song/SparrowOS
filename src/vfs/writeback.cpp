@@ -116,11 +116,20 @@ void wb_finish_one(content_host_t* host, chunk* c, bool ok, uint32_t gen)
     (void)chunk_dma_end(c, gen);
 }
 
-void wb_free_chunk_frame_and_record(content_host_t* host, chunk* c)
+int wb_free_chunk_frame_and_record(content_host_t* host, uint64_t off,
+                                   chunk* c)
 {
-    if (c == nullptr) return;
+    if (c == nullptr) return 0;
     ummu_chunk_release_info info{};
-    (void)ummu_chunk_release(host, c, nullptr, &info);
+    const int rc = ummu_chunk_release(host, c, nullptr, &info);
+    if (rc != 0 || info.status != ummu_chunk_release_status::released) {
+        /* fail-closed：记录未删时按原 key 放回树里，不吞错误。 */
+        spinlock_interrupt_about_guard g(host->lock);
+        if (content_host_tree(host)->pages.find(off) != c)
+            (void)content_host_tree(host)->pages.insert(off, c);
+        return rc != 0 ? rc : -EAGAIN;
+    }
+    return 0;
 }
 
 } // namespace
@@ -284,8 +293,8 @@ int vfs_host_evict_chunk(content_host_t* host, uint64_t off)
             }
             removed = content_host_tree(host)->pages.erase(off);
         }
-        wb_free_chunk_frame_and_record(host, removed);
-        return 0;
+        const int frc = wb_free_chunk_frame_and_record(host, off, removed);
+        return frc;
     }
 }
 

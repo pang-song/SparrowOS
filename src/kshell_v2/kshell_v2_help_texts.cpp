@@ -385,6 +385,23 @@ const kshell_v2_help_t g_help_texts[] = {
       "  · 固定 key=<4K pages> 行：pswpin / pswpout / kswapd_steal。\n"
       "  · 数据源唯一 vm_stat_snapshot_read，不扫树、不分配。" },
 
+    { "ummu",
+      "ummu stat\n"
+      "ummu inode [<ino>]\n"
+      "  示例: ummu stat\n"
+      "  示例: ummu inode 42",
+      "只读 UMMU 宿主/页树诊断（0.2.3 阶段 9C，SAFE，不改 ABI/锁）：\n"
+      "  · stat：经 content_tree 存活链短快照（ummu_tree_registry_scan 取宿主\n"
+      "    临时引用）聚合各 klass(anon/private/inode/block) 的 host 数与 chunk\n"
+      "    状态计数（resident/swapped/faulting/borrowed）及 pin/borrow/map/\n"
+      "    on_dma/busy 合计；随后列出 INODE 中含 swapped 页或 nlink==0 的明细。\n"
+      "  · inode [ino]：只列 INODE 明细；不带 ino 时过滤条件同 stat，带 ino 时\n"
+      "    精确匹配该 inode（不满足异常条件也显示；找不到打印 not found）。\n"
+      "  · 明细字段：ino/mode/nlink/i_count/i_size/host.refcount/dying/\n"
+      "    private_files/resident/swapped/busy/faulting/borrowed/pin/borrow/map/on_dma。\n"
+      "  · 锁纪律：遍历/快照持 host.lock 只拷字段，打印在锁外；i_lock 与 host.lock\n"
+      "    不嵌套；不睡眠、不修改任何状态。" },
+
     { "kswapd",
       "kswapd [start|stat]\n"
       "  示例: kswapd start\n"

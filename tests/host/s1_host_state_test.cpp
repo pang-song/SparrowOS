@@ -793,7 +793,8 @@ void init_test_inode(inode_t* ino, const inode_ops* op, uint64_t size)
 {
     ino->host.klass = CONTENT_INODE;
     ino->host.ops = vfs_inode_host_ops();
-    ino->host.refcount = 1;
+    ino->i_count = 1;
+    ino->host.refcount = &ino->i_count;
     ino->tree.klass = static_cast<uint8_t>(CONTENT_INODE);
     ino->tree.host = &ino->host;
     ino->i_size = size;

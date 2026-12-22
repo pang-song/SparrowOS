@@ -7,6 +7,9 @@
  *
  * 锁：g_inode_hash.lock（irq-save）保护全局桶链 + sb->s_inodes + nr_inodes；
  * 与 g_dcache.lock 同级、两者不嵌套；临界区内不分配/不释放内存。
+ * 9C-IV：inode_hash_find 在桶锁内用 vfs_inode_try_get 取引用（内部取
+ * i_lock 查 I_FREEING），登记锁序 g_inode_hash.lock > i_lock；反向边禁止
+ * （try_destroy 先释放 i_lock 才 inode_hash_remove）。
  * 本文件**没有任何 klog 输出**。
  * ──────────────────────────────────────────────────────────────────────── */
 
@@ -95,8 +98,10 @@ inode_t* inode_hash_find(superblock_t* sb, uint64_t ino)
             hit = cur;
             break;
         }
-        /* 命中引用在锁内取：出锁后 inode 可能被并发回收。 */
-        if (hit) vfs_inode_get(hit);
+        /* 命中引用在锁内取：出锁后 inode 可能被并发回收。用 try_get 在
+         * i_lock 下复核 I_FREEING（锁序 g_inode_hash.lock > i_lock）；已进入
+         * 销毁 gate 的 inode 返回 miss，绝不 0→1 复活。 */
+        if (hit && !vfs_inode_try_get(hit)) hit = nullptr;
     }
     return hit;
 }

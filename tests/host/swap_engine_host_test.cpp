@@ -115,6 +115,8 @@ void init_env(env_t& e, uint64_t cap_lbas = 2048, uint32_t lbs = 512,
     check(e.disk.open_window(e.dev, 0, cap_lbas, "w") == kblk::status::ok,
           "env: open window");
     e.host.tree.host = &e.host.host;
+    e.host.host.refcount = &e.host.own_refcount;
+    e.host.own_refcount = 1;
     e.st = nullptr;
     g_host_fpa_fail_at = 0;
     g_host_fpa_fail_rc = -ENOMEM;

@@ -205,7 +205,8 @@ static void test_filtered_unmap()
     inode_t ino{};
     ino.host.klass    = CONTENT_INODE;
     ino.host.ops      = vfs_inode_host_ops();
-    ino.host.refcount = 1;
+    ino.i_count       = 1;
+    ino.host.refcount = &ino.i_count;
     ino.tree.klass    = static_cast<uint8_t>(CONTENT_INODE);
     ino.tree.host     = &ino.host;
     ino.i_size        = 2 * kPage;
@@ -222,7 +223,8 @@ static void test_filtered_unmap()
     private_file_t pf{};
     pf.host.klass       = CONTENT_PRIVATE_FILE;
     pf.host.ops         = vfs_private_file_host_ops();
-    pf.host.refcount    = 1;
+    pf.own_refcount     = 1;
+    pf.host.refcount    = &pf.own_refcount;
     pf.host.window_size = 2 * kPage;
     pf.tree.klass       = static_cast<uint8_t>(CONTENT_PRIVATE_FILE);
     pf.tree.host        = &pf.host;
@@ -440,7 +442,7 @@ static void test_borrow_lifecycle()
         check(fd_l > 0, "rel: create file");
         file_t* fd = reinterpret_cast<file_t*>(fd_l);
         inode_t* src = fd->f_inode;
-        const uint32_t src_ref = src->i_count;
+        const uint64_t src_ref = src->i_count;
         const int tmpfs0 = g_tmpfs_frames;
         chunk* src_c = find_chunk_unlocked(&src->host, 0);
         check(src_c && src_c->state() == ummu::chunk_state::resident,

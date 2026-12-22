@@ -80,6 +80,8 @@ struct env_t {
 bool setup_env(env_t& e, uint64_t pages = 16)
 {
     std::memset(g_disk_backing, 0, sizeof(g_disk_backing));
+    e.host.host.refcount = &e.host.own_refcount;
+    e.host.own_refcount = 1;
     e.host.tree.host = &e.host.host;
     e.host.host.klass = CONTENT_ANON;
     e.host.host.ops = nullptr;
@@ -190,22 +192,104 @@ void test_swapped_release_returns_slot_not_frame()
     check(e.st->swapped_chunks() == 0, "sw: swapped_chunks decremented");
     check(e.st->free_slots() == 15, "sw: slot returned to allocator");
 
-    /* 坏 area/无 storage：安全删除记录，不误 free slot 编码为 paddr。 */
+    /* 坏 area/无 storage：fail-closed —— 返回负 errno、保留记录、不误 free 槽编码。 */
     check_u64(g_host_fpa_free_calls, free_before, "sw: baseline free calls");
     chunk* bad = new chunk{};
     bad->set_order(0);
     bad->set_state(ummu::chunk_state::swapped);
     bad->real_address = swap_encode_slot(63, 1);
     ummu_chunk_release_info bi{};
-    check(ummu_chunk_release(&e.host.host, bad, nullptr, &bi) == 0,
-          "sw: bad area release returns 0");
-    check(bi.status == ummu_chunk_release_status::released_slot_unreturned,
-          "sw: bad area status released_slot_unreturned");
+    check(ummu_chunk_release(&e.host.host, bad, nullptr, &bi) == -ENODEV,
+          "sw: no storage returns -ENODEV");
+    check(bi.status == ummu_chunk_release_status::failed,
+          "sw: no storage status failed");
+    check(bad->state() == ummu::chunk_state::swapped &&
+              bad->real_address == swap_encode_slot(63, 1),
+          "sw: fail-closed retains record unchanged");
     check_u64(g_host_fpa_free_calls, free_before,
               "sw: bad area still never FPA-frees slot value");
+    delete bad;
+
+    /* 引擎归还失败（空闲槽/护栏拒绝）：同样返回负 errno、保留记录、计数不变。 */
+    chunk* unalloc = new chunk{};
+    unalloc->set_order(0);
+    unalloc->set_state(ummu::chunk_state::swapped);
+    unalloc->real_address = swap_encode_slot(0, 2);
+    ummu_chunk_release_info ui{};
+    const int urc = ummu_chunk_release(&e.host.host, unalloc, nullptr, &ui);
+    check(urc < 0, "sw: unallocated slot release returns negative errno");
+    check(ui.status == ummu_chunk_release_status::failed,
+          "sw: unallocated slot status failed");
+    check(unalloc->state() == ummu::chunk_state::swapped &&
+              unalloc->real_address == swap_encode_slot(0, 2),
+          "sw: unallocated slot retains record unchanged");
+    check(e.st->free_slots() == 15 && e.st->swapped_chunks() == 0,
+          "sw: failed return leaves storage counters unchanged");
+    check_u64(g_host_fpa_free_calls, free_before,
+              "sw: failed return never FPA-frees slot value");
+    delete unalloc;
 
     cleanup_env(e);
     check(e.st == nullptr, "sw: env cleaned");
+}
+
+void test_chunk_diag_helper()
+{
+    pure_mem_t h{};
+    h.host.klass = CONTENT_ANON;
+    h.host.ops = nullptr;
+    h.tree.host = &h.host;
+
+    chunk* res = new chunk{};
+    res->set_order(0);
+    res->set_state(ummu::chunk_state::resident);
+    res->real_address = 0x1000;
+    res->pin_count = 1;
+    res->map_count = 2;
+    res->borrow_count = 3;
+
+    chunk* sw = new chunk{};
+    sw->set_order(0);
+    sw->set_state(ummu::chunk_state::swapped);
+    sw->real_address = swap_encode_slot(1, 1);
+    sw->pin_count = 1;
+    sw->add_flag(ummu::chunk_flags::kOnDma);
+
+    chunk* flt = new chunk{};
+    flt->set_order(0);
+    flt->set_state(ummu::chunk_state::faulting);
+
+    chunk* bor = new chunk{};
+    bor->set_order(0);
+    bor->set_state(ummu::chunk_state::borrowed);
+    bor->real_address = reinterpret_cast<uint64_t>(res);
+
+    check(h.tree.pages.insert(0, res), "diag: insert resident");
+    check(h.tree.pages.insert(4096, sw), "diag: insert swapped");
+    check(h.tree.pages.insert(8192, flt), "diag: insert faulting");
+    check(h.tree.pages.insert(12288, bor), "diag: insert borrowed");
+
+    ummu_chunk_diag d{};
+    {
+        spinlock_interrupt_about_guard g(h.host.lock);
+        ummu_host_chunk_diag_locked(&h.host, &d);
+    }
+    check_u64(d.chunks, 4, "diag: total chunks 4");
+    check_u64(d.resident, 1, "diag: resident 1");
+    check_u64(d.swapped, 1, "diag: swapped 1");
+    check_u64(d.faulting, 1, "diag: faulting 1");
+    check_u64(d.borrowed, 1, "diag: borrowed 1");
+    check_u64(d.pin_sum, 2, "diag: pin sum 2");
+    check_u64(d.borrow_sum, 3, "diag: borrow sum 3");
+    check_u64(d.map_sum, 2, "diag: map sum 2");
+    check_u64(d.on_dma, 1, "diag: on_dma 1");
+    check_u64(d.busy, 2, "diag: busy 2 (on_dma + faulting)");
+
+    h.tree.pages.clear();
+    delete res;
+    delete sw;
+    delete flt;
+    delete bor;
 }
 
 void test_inflight_defer_and_wait()
@@ -417,6 +501,7 @@ int main()
     g_host_block_if_equal_calls = 0;
 
     test_swapped_release_returns_slot_not_frame();
+    test_chunk_diag_helper();
     test_inflight_defer_and_wait();
     test_borrowed_release_only_returns_borrow();
     test_sweep_holes_uses_unified_release();

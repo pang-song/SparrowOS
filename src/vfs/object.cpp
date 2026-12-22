@@ -20,6 +20,7 @@
 
 #include "ummu/ummu.h"   /* ummu_content_tree_publish/unpublish */
 #include "util/lock.h"
+#include "boot/panic_v2.h"   /* vfs_inode_get 同域不变量 fail-fast */
 
 /* wheels.asm 提供的 GPR-only memcpy（宿主测试链接到 libc 同名符号）。 */
 extern "C" void* memcpy(void* dst, const void* src, size_t n);
@@ -77,12 +78,15 @@ inode_t* vfs_inode_alloc(superblock_t* sb)
     if (!ino) return nullptr;
 
     ino->i_sb    = sb;
-    ino->i_count = 1;      /* 分配即带一个引用 */
+    ino->i_count = 1;      /* 分配即带一个引用（VFS/UMMU 唯一权威计数） */
     ino->i_nlink = 0;      /* 由后端在建立目录条目时置位 */
 
     /* H-2：inode 作为 content_host 接线。host.window_size **不使用**（D10：
-     * inode host 唯一范围权威是 i_size；保持 0，不在 inode 路径读写它）。 */
+     * inode host 唯一范围权威是 i_size；保持 0，不在 inode 路径读写它）。
+     * 9C-IV 根治法：host.refcount 指向 inode 自己的 i_count，VFS 与 UMMU
+     * 共用同一计数，最后归零者唯一触发销毁。 */
     ino->host.klass = CONTENT_INODE;
+    ino->host.refcount = &ino->i_count;
     ino->host.page_state = page_state_t::user_file;  /* swapin 帧口径（0.2.3 阶段2） */
     ino->host.ops   = vfs_inode_host_ops();
     ino->tree.klass = static_cast<uint8_t>(CONTENT_INODE);
@@ -93,10 +97,36 @@ inode_t* vfs_inode_alloc(superblock_t* sb)
     return ino;
 }
 
+bool vfs_inode_try_get(inode_t* ino)
+{
+    if (!ino) return false;
+    spinlock_interrupt_about_guard g(ino->i_lock);
+    if ((ino->i_flags & I_FREEING) != 0) return false;
+    __atomic_add_fetch(&ino->i_count, 1ull, __ATOMIC_ACQ_REL);
+    return true;
+}
+
 void vfs_inode_get(inode_t* ino)
 {
     if (!ino) return;
-    __atomic_add_fetch(&ino->i_count, 1u, __ATOMIC_ACQ_REL);
+    spinlock_interrupt_about_guard g(ino->i_lock);
+    if ((ino->i_flags & I_FREEING) != 0) {
+        /* 同域调用方已持有效引用，I_FREEING 只可能在引用计数已归零并进入
+         * 销毁 gate 后出现；此时再 get = 复活已销毁 inode（UAF 前兆）。
+         * 按 inode 销毁公共不变量带诊断 fail-fast。 */
+        panic_v2(nullptr,
+                 "vfs_inode_get on I_FREEING inode: ino=%llu mode=0%o "
+                 "i_count=%llu nlink=%u i_flags=0x%x host_ref=%llu dying=%u",
+                 static_cast<unsigned long long>(ino->i_ino),
+                 static_cast<unsigned>(ino->i_mode),
+                 static_cast<unsigned long long>(
+                     __atomic_load_n(&ino->i_count, __ATOMIC_ACQUIRE)),
+                 static_cast<unsigned>(ino->i_nlink),
+                 static_cast<unsigned>(ino->i_flags),
+                 static_cast<unsigned long long>(host_refcount_load(&ino->host)),
+                 static_cast<unsigned>(ino->host.dying));
+    }
+    __atomic_add_fetch(&ino->i_count, 1ull, __ATOMIC_ACQ_REL);
 }
 
 /* ── content_tree 发布/摘除（tmpfs 在 tmpfs_inode_new 字段填完后调用）── */
@@ -127,6 +157,7 @@ void vfs_inode_try_destroy(inode_t* ino)
     {
         spinlock_interrupt_about_guard g(ino->i_lock);
         if ((ino->i_flags & I_FREEING) != 0) return;
+        /* 统一计数：i_count 同时是 host.refcount（指针绑定）。 */
         if (__atomic_load_n(&ino->i_count, __ATOMIC_ACQUIRE) != 0) return;
         if (ino->i_nlink != 0) return;
         /* S2 反指链防御：private_file_t 持源 inode 引用，正常情况下销毁时
@@ -136,7 +167,20 @@ void vfs_inode_try_destroy(inode_t* ino)
         if (!ino->i_private_files.empty()) return;
         {
             spinlock_interrupt_about_guard hg(ino->host.lock);
-            if (ino->host.refcount != 0) return;
+            /* 根治法不变量：inode host 必须把 refcount 绑到 &i_count。未绑定
+             * 或绑错属宿主构造违约，fail-fast 带诊断。 */
+            if (ino->host.refcount != &ino->i_count) {
+                panic_v2(nullptr,
+                         "vfs_inode_try_destroy: inode host.refcount unbound/"
+                         "mismatch ino=%llu host_refptr=%p expected=%p",
+                         static_cast<unsigned long long>(ino->i_ino),
+                         static_cast<const void*>(ino->host.refcount),
+                         static_cast<const void*>(&ino->i_count));
+            }
+            /* host_ref/host_unref 在同一 host.lock 下递增/递减该计数，故这里
+             * 二次复核 *refcount==0 后置 dying，封死并发 host_ref 0→1 窗口。 */
+            if (__atomic_load_n(ino->host.refcount, __ATOMIC_ACQUIRE) != 0)
+                return;
             /* 销毁闸门：此后 host_ref/kswapd 快照拒绝 0→1，封死 unpublish
              * 之前的 INODE/BLOCK 回升窗口。 */
             ino->host.dying = 1;
@@ -145,7 +189,8 @@ void vfs_inode_try_destroy(inode_t* ino)
     }
 
     /* 销毁前先摘全局身份表（未挂也安全）：避免 destroy_inode 释放后仍留在
-     * 桶链上，被 inode_hash_find 捞成悬垂指针。 */
+     * 桶链上，被 inode_hash_find 捞成悬垂指针。i_lock 已释放，不与
+     * g_inode_hash.lock 嵌套（禁止 i_lock → hash.lock 反向边）。 */
     inode_hash_remove(ino);
     vfs_inode_unpublish(ino);
 
@@ -158,8 +203,9 @@ void vfs_inode_try_destroy(inode_t* ino)
 void vfs_inode_put(inode_t* ino)
 {
     if (!ino) return;
-    if (__atomic_sub_fetch(&ino->i_count, 1u, __ATOMIC_ACQ_REL) != 0) return;
-    /* i_nlink / host.refcount 也可能仍非零：统一交给唯一销毁出口判定。 */
+    if (__atomic_sub_fetch(&ino->i_count, 1ull, __ATOMIC_ACQ_REL) != 0) return;
+    /* 统一计数归零：i_nlink / i_private_files 仍可能非零，统一交给唯一
+     * 销毁出口判定；若 host.unref 也竞争同一归零，原子减只会让一方看到 0。 */
     vfs_inode_try_destroy(ino);
 }
 

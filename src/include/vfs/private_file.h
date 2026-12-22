@@ -79,6 +79,9 @@ struct private_file_t {
     uint32_t       orphan_borrowed  = 0;
     bool           release_pending  = false;
     bool           release_active   = false;
+    /* private_file_t 自己的真实生命周期计数器；host.refcount 指向本字段
+     * （vfs_private_file_create 绑定）。 */
+    uint64_t       own_refcount     = 0;
 
     private_file_t() = default;
     private_file_t(const private_file_t&) = delete;

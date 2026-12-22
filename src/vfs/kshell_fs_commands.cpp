@@ -44,6 +44,8 @@
 #include "vfs/path.h"            // VFS_PATH_MAX / path_t / path_put
 #include "vfs/readdir.h"         // vfs_getdents
 #include "vfs/view.h"            // vfs_view_t
+#include "vfs/superblock.h"      // superblock_t（s_vfs_lock）
+#include "Scheduler/sleep_sync.h" // krwlock_shared_guard
 
 #include "ktime.h"                              // macro_tm
 #include "arch/x86_64/core_hardwares/rtc.h"     // epoch_sec_to_macro_tm
@@ -55,6 +57,18 @@ constexpr uint32_t FS_IO_CHUNK = 4096;
 /* 单条 exec_log_slice 记录上限 1024 B；cat 每段最多 511 B（+NUL < 512），
  * 保证长文本行不会被 formatter 截断。 */
 constexpr uint32_t FS_CAT_LINE_MAX = 512;
+
+/* kshell 直接调用 vfs_path_walk 时的 sb 选择（与 open_target_sb 同口径：
+ * 绝对/无 base 挂 view 根，相对挂 base 的挂载；单 sb 取锁，不嵌套无 ABBA）。 */
+superblock_t* fs_walk_sb(vfs_view_t* view, const path_t* base, const char* path)
+{
+    if (path[0] == '/' || base == nullptr) {
+        if (!view->root) return nullptr;
+        return view->root->mnt_sb;
+    }
+    if (!base->mnt) return nullptr;
+    return base->mnt->mnt_sb;
+}
 
 /* token → NUL 结尾本地缓冲；长度必须 < cap（即 ≤ cap-1）。 */
 bool copy_path_token(const token_t& tk, char* dst, size_t cap)
@@ -544,9 +558,18 @@ int cmd_ls(const line_t* line, exec_log_slice& out)
     if (rc != 0) return fs_cmd_err(out, "ls", req.path, rc);
 
     /* 目录路径解析（供逐项 stat/readlink 作 base；不跟随最终项已无必要，
-     * 目标必须是目录，跟随符号链接后使用）。 */
+     * 目标必须是目录，跟随符号链接后使用）。walk 单独持 s_vfs_lock(shared)，
+     * 出 guard 后再进批处理循环：循环内 vfs_stat 会自行取 shared，避免对同
+     * 一把 sb 锁递归嵌套（krwlock 不支持递归）。 */
     path_t dirpath{nullptr, nullptr};
-    const int wrc = vfs_path_walk(view, {base, req.path}, 0, &dirpath);
+    int wrc = 0;
+    superblock_t* walk_sb = fs_walk_sb(view, base, req.path);
+    if (walk_sb == nullptr) {
+        wrc = -ENOENT;
+    } else {
+        krwlock_shared_guard g(walk_sb->s_vfs_lock);
+        wrc = vfs_path_walk(view, {base, req.path}, 0, &dirpath);
+    }
     if (wrc != 0) {
         vfs_file_put(f);
         return fs_cmd_err(out, "ls", req.path, wrc);
@@ -621,17 +644,28 @@ int cmd_rmdir(const line_t* line, exec_log_slice& out)
     if (!parse_required_path(line, ctx, &pa, &reason)) return reason;
     if (!require_view_and_base(ctx, pa.path, &reason)) return reason;
 
-    path_t resolved{nullptr, nullptr};
-    const int wrc = vfs_path_walk(ctx.view, {ctx.base, pa.path},
-                                  VFS_WALK_NOFOLLOW, &resolved);
+    /* walk 持 s_vfs_lock(shared) 后立即放出：后面的 vfs_rmdir 要取同一 sb 的
+     * 写锁，持 shared 再取 unique 会自死锁（krwlock 不支持升级/递归）。 */
+    bool is_session_cwd = false;
+    int wrc = 0;
+    superblock_t* walk_sb = fs_walk_sb(ctx.view, ctx.base, pa.path);
+    if (walk_sb == nullptr) {
+        wrc = -ENOENT;
+    } else {
+        krwlock_shared_guard g(walk_sb->s_vfs_lock);
+        path_t resolved{nullptr, nullptr};
+        wrc = vfs_path_walk(ctx.view, {ctx.base, pa.path},
+                            VFS_WALK_NOFOLLOW, &resolved);
+        if (wrc == 0) {
+            const path_t* cwd = kshell_cwd::borrow();
+            is_session_cwd =
+                (cwd != nullptr && resolved.mnt == cwd->mnt &&
+                 resolved.dentry == cwd->dentry);
+            path_put(resolved);
+        }
+    }
     if (wrc != 0)
         return fs_cmd_err(out, "rmdir", pa.path, wrc);
-
-    const path_t* cwd = kshell_cwd::borrow();
-    const bool is_session_cwd =
-        (cwd != nullptr && resolved.mnt == cwd->mnt &&
-         resolved.dentry == cwd->dentry);
-    path_put(resolved);
 
     if (is_session_cwd) {
         out.print(klog::level::ERROR, "rmdir: %s: %s\n", pa.path,

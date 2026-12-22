@@ -345,13 +345,14 @@ struct inode_borrow_gate {
 };
 
 /* 摘掉页索引键 off >= start_off 的 chunk，最多 cap 条，返回条数；
- * out[] 收到被摘下的 chunk*（仍持有帧，锁外回收）。
+ * out[] 收到被摘下的 chunk*，out_keys[] 收到对应页偏移（释放失败时原键
+ * 放回树里用；仍持有帧，锁外回收）。
  *
  * for_each 遍历期间不得 erase（page_index.h），所以先收集再逐条 erase。
  * 调用方必须持 host.lock；必须已持 i_rwsem(write)（否则遍历中树会被写）。
  * 被借用/钉住的源 chunk 跳过不摘（S3a 安全守卫）。 */
 unsigned erase_chunks_ge(inode_t* ino, uint64_t start_off,
-                         chunk** out, unsigned cap)
+                         uint64_t* out_keys, chunk** out, unsigned cap)
 {
     uint64_t keys[kEraseBatch];
     unsigned n = 0;
@@ -365,6 +366,7 @@ unsigned erase_chunks_ge(inode_t* ino, uint64_t start_off,
     });
 
     for (unsigned i = 0; i < n; ++i) {
+        if (out_keys != nullptr) out_keys[i] = keys[i];
         out[i] = ino->tree.pages.erase(keys[i]);
     }
     return n;
@@ -382,39 +384,57 @@ void tmpfs_release_resident_frame(void* ctx, chunk* c)
 
 /* 公共回收：统一按 chunk.state 分派（RESIDENT 走 tmpfs_frame_free；SWAPPED
  * 解码还槽，绝不把槽编码当物理帧 free；BORROWED 不碰源帧/槽；在途
- * kOnDma/FAULTING 已由 chunk_releasable 守卫延迟）。随后递减逻辑容量。
- * 调用方**不得**持 host.lock（release helper 可能取 storage.lock/FPA）。 */
-void release_chunk(inode_t* ino, chunk* c)
+ * kOnDma/FAULTING 已由 chunk_releasable 守卫延迟）。
+ * 调用方**不得**持 host.lock（release helper 可能取 storage.lock/FPA）。
+ *
+ * fail-closed：ummu_chunk_release 返回负 errno（如 SWAPPED 还槽失败）或
+ * deferred_busy 时记录未被删除——这里必须把记录按原 key 放回树里，保持
+ * 逻辑容量计数不变并返回错误（deferred_busy 归并为 -EAGAIN）；绝不吞掉
+ * 错误或丢记录。成功返回 0 才递减逻辑容量。 */
+int release_chunk(inode_t* ino, uint64_t key, chunk* c)
 {
-    if (!c) return;
+    if (!c) return 0;
     ummu_chunk_release_ops ops{};
     ops.free_resident_frame = tmpfs_release_resident_frame;
     ummu_chunk_release_info info{};
     const int rc = ummu_chunk_release(&ino->host, c, &ops, &info);
-    if (rc != 0 || info.status == ummu_chunk_release_status::deferred_busy) {
-        /* 摘链前已过 chunk_releasable 守卫；并发/异常路径返回 deferred 时
-         * 记录仍被 helper 保留，容量与对象都不动（由调用方/后续 sweep 处理）。 */
-        return;
+    if (rc != 0 || info.status != ummu_chunk_release_status::released) {
+        {
+            spinlock_interrupt_about_guard g(ino->host.lock);
+            if (ino->tree.pages.find(key) != c)
+                (void)ino->tree.pages.insert(key, c);
+        }
+        return rc != 0 ? rc : -EAGAIN;
     }
     /* D11：逻辑页从有到无（含已换出页）→ 容量 -1。 */
     pages_release_one(ino);
+    return 0;
 }
 
 /* 摘 + 释放一批（先把树锁住摘完，再锁外回收，避免 host.lock → FPA/s_lock 嵌套）。
  * wait_busy=true 用于 inode 销毁收尾：线程态 IF=1 时等待 kOnDma/FAULTING
- * 落地（page_wait），IF=0 无法睡眠时返回保留在途项（安全 defer）；
- * truncate/punch 传 false，在途项本轮跳过。 */
-void release_all_ge(inode_t* ino, uint64_t start_off, bool wait_busy = false)
+ * 落地（page_wait），IF=0 无法睡眠时返回 -EAGAIN 并保留在途项；
+ * truncate/punch 传 false，在途/被钉/被借项本轮跳过（返回 0，由后续操作重试）。
+ *
+ * 返回：
+ *   0        收口完成（wait_busy=false 时允许仍有被 pin/borrow/busy 暂留项）；
+ *   负 errno 首个错误：释放失败（SWAPPED 还槽失败等，记录已放回树中）或
+ *            等待失败（IF=0 -EAGAIN）；out_remaining 非空时写入 start_off
+ *            之后树中残留条目数（含失败放回项/暂留项）。 */
+int release_all_ge(inode_t* ino, uint64_t start_off, bool wait_busy,
+                   uint64_t* out_remaining = nullptr)
 {
+    int first_err = 0;
     for (;;) {
+        uint64_t keys[kEraseBatch];
         chunk* batch[kEraseBatch];
         unsigned n;
         {
             spinlock_interrupt_about_guard g(ino->host.lock);
-            n = erase_chunks_ge(ino, start_off, batch, kEraseBatch);
+            n = erase_chunks_ge(ino, start_off, keys, batch, kEraseBatch);
         }
         if (n == 0) {
-            if (!wait_busy) return;
+            if (!wait_busy) break;
             uint64_t busy_off = 0;
             bool has_busy = false;
             {
@@ -427,12 +447,36 @@ void release_all_ge(inode_t* ino, uint64_t start_off, bool wait_busy = false)
                     return false;
                 });
             }
-            if (!has_busy) return;
-            if (ummu_chunk_release_wait(&ino->host, busy_off) < 0) return;
+            if (!has_busy) break;
+            const int wr = ummu_chunk_release_wait(&ino->host, busy_off);
+            if (wr < 0) {
+                first_err = wr;
+                break;
+            }
             continue;
         }
-        for (unsigned i = 0; i < n; ++i) release_chunk(ino, batch[i]);
+        for (unsigned i = 0; i < n; ++i) {
+            const int rc = release_chunk(ino, keys[i], batch[i]);
+            if (rc != 0) {
+                first_err = rc;
+                break;
+            }
+        }
+        if (first_err != 0) break;
     }
+
+    uint64_t remaining = 0;
+    {
+        spinlock_interrupt_about_guard g(ino->host.lock);
+        ino->tree.pages.for_each([&](uint64_t off, chunk&) {
+            if (off >= start_off) ++remaining;
+            return true;
+        });
+    }
+    if (out_remaining != nullptr) *out_remaining = remaining;
+    if (first_err != 0) return first_err;
+    if (wait_busy && remaining != 0) return -EBUSY;
+    return 0;
 }
 
 /* ── M6-1 fallocate 的区间工具 ─────────────────────────────────────────── */
@@ -441,7 +485,7 @@ void release_all_ge(inode_t* ino, uint64_t start_off, bool wait_busy = false)
  * 与 erase_chunks_ge 同一形状：先收集再 erase（for_each 期间禁止 erase）。
  * 调用方必须持 host.lock，且必须已持 i_rwsem(write)。 */
 unsigned erase_chunks_in(inode_t* ino, uint64_t start_off, uint64_t end_off,
-                         chunk** out, unsigned cap)
+                         uint64_t* out_keys, chunk** out, unsigned cap)
 {
     uint64_t keys[kEraseBatch];
     unsigned n = 0;
@@ -455,23 +499,31 @@ unsigned erase_chunks_in(inode_t* ino, uint64_t start_off, uint64_t end_off,
     });
 
     for (unsigned i = 0; i < n; ++i) {
+        if (out_keys != nullptr) out_keys[i] = keys[i];
         out[i] = ino->tree.pages.erase(keys[i]);
     }
     return n;
 }
 
-/* 释放 [start_off, end_off) 内的整页；帧与计费在 host.lock 外回收。 */
-void release_range(inode_t* ino, uint64_t start_off, uint64_t end_off)
+/* 释放 [start_off, end_off) 内的整页；帧与计费在 host.lock 外回收。
+ * 失败（如 SWAPPED 还槽失败）立即返回负 errno，记录已由 release_chunk
+ * 放回树中，不吞错误。 */
+int release_range(inode_t* ino, uint64_t start_off, uint64_t end_off)
 {
     for (;;) {
+        uint64_t keys[kEraseBatch];
         chunk* batch[kEraseBatch];
         unsigned n;
         {
             spinlock_interrupt_about_guard g(ino->host.lock);
-            n = erase_chunks_in(ino, start_off, end_off, batch, kEraseBatch);
+            n = erase_chunks_in(ino, start_off, end_off, keys, batch,
+                                kEraseBatch);
         }
-        if (n == 0) return;
-        for (unsigned i = 0; i < n; ++i) release_chunk(ino, batch[i]);
+        if (n == 0) return 0;
+        for (unsigned i = 0; i < n; ++i) {
+            const int rc = release_chunk(ino, keys[i], batch[i]);
+            if (rc != 0) return rc;
+        }
     }
 }
 
@@ -564,7 +616,8 @@ int punch_hole(inode_t* ino, uint64_t off, uint64_t end)
         if (urc != 0) return urc;
         const int irc = invalidate_borrowed_pages(ino, off, end);
         if (irc != 0) return irc;
-        release_range(ino, first_full, last_full_end);
+        const int rrc = release_range(ino, first_full, last_full_end);
+        if (rrc != 0) return rrc;
     } else {
         /* 区间内没有完整页（可能跨一个页边界）：整段就地零化。
          * 零化也会改源页内容，因此页内借用 alias 也要先撤掉。 */
@@ -847,7 +900,8 @@ int tmpfs_truncate(inode_t* ino, uint64_t new_size)
         const int irc = invalidate_borrowed_pages(ino, keep_end, UINT64_MAX);
         if (irc != 0) return irc;
 
-        release_all_ge(ino, keep_end);
+        const int rrc = release_all_ge(ino, keep_end, /*wait_busy=*/false);
+        if (rrc != 0) return rrc;
 
         /* 页内零化 [new_size, page_end)：否则 truncate 再增长会暴露旧数据。 */
         const uint64_t in_page = new_size & kPageMask;
@@ -959,13 +1013,19 @@ int tmpfs_fallocate(inode_t* ino, uint32_t mode, uint64_t off, uint64_t len)
 
 /* ═════════════════════════════════ 全量释放 ══════════════════════════ */
 
-void tmpfs_pages_release_all(inode_t* ino)
+int tmpfs_pages_release_all(inode_t* ino, uint64_t* out_remaining)
 {
-    if (!ino) return;
+    if (out_remaining != nullptr) *out_remaining = 0;
+    if (!ino) return -EINVAL;
     /* S4 reclaim 收口：先关借闸并撤全范围 BORROWED 借用（D4 只撤借用页），
      * 再释放源帧；在途 kOnDma/FAULTING 由 release_all_ge(wait_busy=true)
-     * 在线程态 IF=1 等 page_wait 落地后再回收。 */
+     * 在线程态 IF=1 等 page_wait 落地后再回收。任何一步失败都 fail-closed：
+     * 记录保留在 tree.pages、容量计数不变，并返回负 errno/残留数。 */
     inode_borrow_gate gate(ino);
-    (void)vfs_private_invalidate_borrowed_range(ino, 0, UINT64_MAX);
-    release_all_ge(ino, 0, /*wait_busy=*/true);
+    const int irc = vfs_private_invalidate_borrowed_range(ino, 0, UINT64_MAX);
+    uint64_t remaining = 0;
+    const int rc = release_all_ge(ino, 0, /*wait_busy=*/true, &remaining);
+    if (out_remaining != nullptr) *out_remaining = remaining;
+    if (irc != 0) return irc;
+    return rc;
 }

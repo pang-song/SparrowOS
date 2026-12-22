@@ -62,7 +62,8 @@ void init_inode(inode_t* ino, uint64_t size)
 {
     ino->host.klass    = CONTENT_INODE;
     ino->host.ops      = vfs_inode_host_ops();
-    ino->host.refcount = 1;   /* 测试侧创建引用，避免 unbind 归零触发销毁 */
+    ino->i_count       = 1;   /* 测试侧创建引用；host.refcount 指向同一计数 */
+    ino->host.refcount = &ino->i_count;
     ino->tree.klass    = static_cast<uint8_t>(CONTENT_INODE);
     ino->tree.host     = &ino->host;
     ino->i_size        = size;
@@ -198,6 +199,8 @@ void test_private_lookup_resident()
     private_file_t pf{};
     pf.host.klass       = CONTENT_PRIVATE_FILE;
     pf.host.ops         = vfs_private_file_host_ops();
+    pf.own_refcount     = 1;
+    pf.host.refcount    = &pf.own_refcount;
     pf.host.window_size = 2 * kPage;
     pf.tree.klass       = static_cast<uint8_t>(CONTENT_PRIVATE_FILE);
     pf.tree.host        = &pf.host;
@@ -334,7 +337,7 @@ void test_premap()
 
     check(ummu_bind(iv, &ino.host, 0x40000, 4 * kPage, 0) == 0,
           "premap: bind shared host");
-    check_u64(ino.host.refcount, 2, "premap: bind took host ref");
+    check_u64(host_refcount_load(&ino.host), 2, "premap: bind took host ref");
 
     host_fake_as_reset();
     int pk = vfs_inode_premap_resident(
@@ -434,7 +437,7 @@ void test_premap()
           "premap: unbind");
     check(ummu_interval_destroy(iv) == 0,
           "premap: destroy");
-    check_u64(ino.host.refcount, 1, "premap: test creation ref remains");
+    check_u64(host_refcount_load(&ino.host), 1, "premap: test creation ref remains");
     clear_tree(&ino);
 }
 

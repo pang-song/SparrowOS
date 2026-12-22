@@ -221,8 +221,8 @@ inline int bdev_register_window(kblk::gendisk* disk, uint64_t start_lba,
 }
 
 /* 注销（测试收尾/设备拆除前最小实现）：
- *   成功 0；未登记 -ENOENT；仍有额外 inode 引用（i_count != 1）/ host 绑定
- *   （host.refcount != 0）/ 存在 dirty chunk 时返回 -EBUSY 且不改任何状态。
+ *   成功 0；未登记 -ENOENT；仍有额外 inode 引用（统一计数 i_count != 1，含
+ *   UMMU binding）/ 存在 dirty chunk 时返回 -EBUSY 且不改任何状态。
  * 成功时摘 bdev 表链与导出 gendisk 链（若该 gendisk 无其他表项），释放表持有
  * 的 bdev inode 引用（触发 destroy_inode：回收干净页缓存帧 + unpin + delete），
  * 再释放 entry。 */

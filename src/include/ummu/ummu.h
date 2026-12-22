@@ -215,20 +215,29 @@ void ummu_chunk_put(content_host_t* host, chunk* c, uint64_t pte_new);
  *   · SWAPPED ：经 swap.hpp 的 swap_decode_area/swap_decode_base_slot 解码，
  *     在锁外查 global_swap_storages[area_id] → 取 storage->lock 归还槽并
  *     递减 in_storage_chunks_（由 swap_engine_release_slot_for_area 完成）；
- *     绝不把槽编码当 paddr 交给 FPA；随后 delete 记录；released_pages=0；
+ *     绝不把槽编码当 paddr 交给 FPA；**fail-closed**：还槽失败时返回负
+ *     errno（area 非法 -EINVAL / 无 storage 或未链接引擎 -ENODEV / 引擎
+ *     归还失败原样上抛），**不 delete 记录、不改 chunk 字段**，调用方必须
+ *     把记录保留/放回树中并处理错误，禁止「记录删了槽没还」的静默丢槽；
+ *     还槽成功才 delete 记录；released_pages=0；
  *   · kOnDma / FAULTING（chunk_is_busy）：**不删除、不释放帧/槽**，返回
  *     out->status = deferred_busy；调用方跳过/重试，或在线程态 IF=1 先调用
  *     ummu_chunk_release_wait(host, off) 等 page_wait 后再摘除重试；
  *   · BORROWED：只归还借用记账并删除 alias 记录（ops->retire_borrowed 优先，
  *     否则 host->ops->retire_borrowed，再否则仅 delete）；绝不释放源帧/槽。
  *
- * 返回：0 成功处理（含 deferred_busy / released_slot_unreturned，检查 out）；
- *       -EINVAL c 空或状态非法。构造失败等“从未入树”的记录应直接 delete，
- *       不走本 helper。 */
+ * 返回：
+ *   0        成功处理（含 deferred_busy，检查 out->status）；RESIDENT/BORROWED
+ *            记录已 delete，SWAPPED 槽已归还且记录已 delete；
+ *   -EINVAL  c 空、状态非法，或 SWAPPED area_id 越界；记录保留；
+ *   -ENODEV  SWAPPED 但无对应 storage（或引擎未链接）；记录保留；
+ *   其它负 errno  SWAPPED 还槽失败（引擎返回）；记录保留。
+ * 失败（负返回）时记录一律不 delete、字段不改，调用方负责保留/放回宿主树。
+ * 构造失败等“从未入树”的记录应直接 delete，不走本 helper。 */
 enum class ummu_chunk_release_status : uint8_t {
-    released = 0,               /* 记录已删除，帧/槽/借用已按 state 处理 */
-    deferred_busy = 1,          /* in-flight kOnDma/FAULTING：记录原样保留，稍后重试 */
-    released_slot_unreturned = 2, /* SWAPPED 记录已删除但槽无法归还（坏 area/无 storage/护栏拒绝） */
+    released = 0,       /* 记录已删除，帧/槽/借用已按 state 处理 */
+    deferred_busy = 1,  /* in-flight kOnDma/FAULTING：记录原样保留，稍后重试 */
+    failed = 2,         /* 释放失败（负 errno 同时返回）：记录原样保留 */
 };
 
 struct ummu_chunk_release_ops {
@@ -247,6 +256,47 @@ struct ummu_chunk_release_info {
 int ummu_chunk_release(content_host_t* host, chunk* c,
                        const ummu_chunk_release_ops* ops,
                        ummu_chunk_release_info* out);
+
+/* ── 只读诊断：宿主页树 chunk 统计（kshell `ummu stat` 与宿主单测共用）──
+ * 调用方必须已持 host->lock；锁内只遍历 tree.pages 汇总计数，不分配、不睡眠、
+ * 不取其它锁。tree 经 content_host_tree(host) 取得。 */
+struct ummu_chunk_diag {
+    uint64_t resident = 0;
+    uint64_t swapped = 0;
+    uint64_t faulting = 0;
+    uint64_t borrowed = 0;
+    uint64_t pin_sum = 0;      /* 所有 chunk 的 pin_count 之和 */
+    uint64_t borrow_sum = 0;   /* 所有 chunk 的 borrow_count 之和 */
+    uint64_t map_sum = 0;      /* 所有 chunk 的 map_count 之和 */
+    uint64_t on_dma = 0;       /* kOnDma 置位的 chunk 数 */
+    uint64_t busy = 0;         /* chunk_is_busy() 为真的 chunk 数（on_dma/faulting） */
+    uint64_t chunks = 0;       /* 条目总数 */
+};
+
+inline void ummu_host_chunk_diag_locked(content_host_t* host,
+                                        ummu_chunk_diag* out)
+{
+    if (out == nullptr) return;
+    *out = ummu_chunk_diag{};
+    if (host == nullptr) return;
+    content_tree* tree = content_host_tree(host);
+    tree->pages.for_each([&](uint64_t, chunk& c) {
+        ++out->chunks;
+        switch (c.state()) {
+        case ummu::chunk_state::resident: ++out->resident; break;
+        case ummu::chunk_state::swapped:  ++out->swapped; break;
+        case ummu::chunk_state::faulting: ++out->faulting; break;
+        case ummu::chunk_state::borrowed: ++out->borrowed; break;
+        default: break;
+        }
+        out->pin_sum += c.pin_count;
+        out->borrow_sum += c.borrow_count;
+        out->map_sum += c.map_count;
+        if (c.has_flag(ummu::chunk_flags::kOnDma)) ++out->on_dma;
+        if (chunk_is_busy(c)) ++out->busy;
+        return true;
+    });
+}
 
 /* 等待 host 树内 off 处的 chunk 退出 busy（kOnDma/FAULTING）：
  *   · 调用方必须线程态 IF=1，且不得持 host.lock / 任何 IF=0 自旋锁；
@@ -563,9 +613,12 @@ int ummu_host_unmap_first(content_host_t* host, uint64_t off_lo,
  * 对应 host 窗口 [host_off, host_off+bytes) 由 host->ops->range_ok 校验，
  * 失败后再尝试可选的 range_page_ok（D1/R-01：inode host 的页粒度窗口
  * 校验，不按 i_size 截断；缺省回退 host->window_size）。
- * 调用方持 process_vm_table 写锁。成功时对 host->refcount 增一个「绑定引用」。
+ * 调用方持 process_vm_table 写锁。先对 host 取一个绑定引用（host_ref），再做
+ * range_ok 窗口校验（避免校验后、取引用前宿主被销毁的 UAF 窗口）；任何失败
+ * 逆序回滚（unref，归零则锁外 release）。成功时该绑定引用计入宿主权威计数
+ * （inode 即统一计数 i_count）。
  * 返回：
- *   0        绑定成功（host.refcount +1，节点挂入两条链）
+ *   0        绑定成功（host 权威计数 +1，节点挂入两条链）
  *   -EINVAL  参数非法/未初始化/vbase 或 host_off 未页对齐/超出 interval 或
  *            host 窗口（含 range_page_ok 拒绝）/vbase 重复/宿主引用获取失败
  *   -ENOMEM  binding 节点分配失败
@@ -622,7 +675,8 @@ int ummu_interval_teardown(ummu_interval_t* iv);
  * sweep（草案 §6 / §7.5），否则孤儿页要等到进程退出才回收。
  *
  * 存活判定在 unbind 之前做快照：统计本 interval 内每个 proxy 的绑定节点数，
- * 若 proxy->refcount > 该数，则解绑后它仍有外部引用、不会在 unbind 内被释放，
+ * 若宿主权威计数（host.refcount 指向的计数器）> 该数，则解绑后它仍有外部
+ * 引用、不会在 unbind 内被释放，
  * 可安全 sweep。调用方必须先撤掉该 interval 的 PTE，并持 vm 写锁。
  * 返回：0 成功（iv 已释放）；-EINVAL iv 空 / unbind 出错；-EBUSY destroy
  * 时 bindings 非空。失败副作用：同 ummu_interval_teardown（unbind 失败时

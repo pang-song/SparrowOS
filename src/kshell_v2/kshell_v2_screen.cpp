@@ -29,6 +29,8 @@
 #include "vfs/path.h"                                      // VFS_PATH_MAX / path_t / path_put
 #include "vfs/readdir.h"                                   // vfs_getdents
 #include "vfs/view.h"                                      // vfs_view_t
+#include "vfs/superblock.h"                                // superblock_t（s_vfs_lock）
+#include "Scheduler/sleep_sync.h"                          // krwlock_shared_guard
 
 #include "shell/shell_screen.h"                            // ShellScreen（四层之三）
 #include "log/exec_log_slice.h"                            // exec_log_slice / exec_log_record
@@ -705,13 +707,34 @@ bool path_scan_entries(file_t* f, void* ud, path_entry_visitor visit)
     return ok;
 }
 
+/* 与 open_target_sb 同口径的 sb 选择（绝对/无 base → view 根；相对 → base）。 */
+superblock_t* screen_walk_sb(vfs_view_t* view, const path_t* base,
+                             const char* path)
+{
+    if (path[0] == '/' || base == nullptr) {
+        if (!view->root) return nullptr;
+        return view->root->mnt_sb;
+    }
+    if (!base->mnt) return nullptr;
+    return base->mnt->mnt_sb;
+}
+
 bool path_open_dir(vfs_view_t* view, const path_t* base, const char* dir_path,
                    path_t* dirpath, file_t** out_f)
 {
     file_t* f = nullptr;
     const int rc = vfs_open(view, {base, dir_path}, {O_RDONLY | O_DIRECTORY, 0}, &f);
     if (rc != 0) return false;
-    const int wrc = vfs_path_walk(view, {base, dir_path}, 0, dirpath);
+    int wrc = 0;
+    superblock_t* sb = screen_walk_sb(view, base, dir_path);
+    if (sb == nullptr) {
+        wrc = -ENOENT;
+    } else {
+        /* walk 单独持 s_vfs_lock(shared)；出 guard 后才进入 readdir/stat 循环
+         * （循环内 vfs_getdents/vfs_stat 各自取 shared，不递归嵌套同锁）。 */
+        krwlock_shared_guard g(sb->s_vfs_lock);
+        wrc = vfs_path_walk(view, {base, dir_path}, 0, dirpath);
+    }
     if (wrc != 0) { vfs_file_put(f); return false; }
     *out_f = f;
     return true;

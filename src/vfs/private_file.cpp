@@ -42,6 +42,7 @@
 #include "memory/FreePagesAllocator.h"  /* FPA exact 页分配/释放 */
 #include "memory/main_phyaddr_access_window.h"  /* PHYACC_VA */
 #include "util/lock.h"                  /* spinlock_interrupt_about_guard */
+#include "boot/panic_v2.h"              /* release 失败 fail-fast 诊断 */
 
 
 #include "private_file_internal.h"
@@ -80,6 +81,7 @@ struct pf_release_batch {
     uint64_t keys[kReleaseBatch];
     chunk* borrow_now[kReleaseBatch];
     chunk* release_now[kReleaseBatch];
+    uint64_t release_keys[kReleaseBatch];
     unsigned n = 0, bn = 0, rn = 0;
     bool saw_busy = false;
 };
@@ -119,6 +121,7 @@ void pf_release_detach_batch_locked(private_file_t* pf, pf_release_batch* b)
                 ++pf->orphan_borrowed;
             }
         } else {
+            b->release_keys[b->rn] = b->keys[i];
             b->release_now[b->rn++] = c;
         }
     }
@@ -147,9 +150,13 @@ void pf_release_borrow_cb(void* ctx, chunk* c)
 
 /* 锁外统一分派：borrow_now 经 retire_borrowed 只归还借用；release_now 经
  * ummu_chunk_release（RESIDENT 放帧、SWAPPED 还槽、BORROWED 防御）。不持
- * private.host.lock / source.host.lock 调用 helper（回调内短暂取源锁）。 */
-void pf_release_dispose_batch(inode_t* src, content_host_t* host,
-                              pf_release_batch* b)
+ * private.host.lock / source.host.lock 调用 helper（回调内短暂取源锁）。
+ *
+ * fail-closed：release_now 返回负 errno（SWAPPED 还槽失败等）或非 released
+ * 时记录未被删除——按原 key 放回 private_file 树并返回负 errno，调用方据此
+ * 保留宿主对象，绝不吞错误或丢槽。 */
+int pf_release_dispose_batch(inode_t* src, content_host_t* host,
+                             pf_release_batch* b)
 {
     for (unsigned i = 0; i < b->bn; ++i) {
         pf_release_borrow_ctx ctx{src};
@@ -157,12 +164,24 @@ void pf_release_dispose_batch(inode_t* src, content_host_t* host,
         ops.ctx = &ctx;
         ops.retire_borrowed = pf_release_borrow_cb;
         ummu_chunk_release_info info{};
-        (void)ummu_chunk_release(nullptr, b->borrow_now[i], &ops, &info);
+        const int rc = ummu_chunk_release(nullptr, b->borrow_now[i], &ops,
+                                          &info);
+        if (rc != 0) return rc;
     }
     for (unsigned i = 0; i < b->rn; ++i) {
+        chunk* c = b->release_now[i];
+        if (c == nullptr) continue;
         ummu_chunk_release_info info{};
-        (void)ummu_chunk_release(host, b->release_now[i], nullptr, &info);
+        const int rc = ummu_chunk_release(host, c, nullptr, &info);
+        if (rc != 0 || info.status != ummu_chunk_release_status::released) {
+            spinlock_interrupt_about_guard g(host->lock);
+            if (host_as_private_file(host)->tree.pages.find(b->release_keys[i]) != c)
+                (void)host_as_private_file(host)->tree.pages.insert(
+                    b->release_keys[i], c);
+            return rc != 0 ? rc : -EAGAIN;
+        }
     }
+    return 0;
 }
 
 /* ── release：host.refcount 归零时由 ummu 在 host.lock 释放后调用 ──
@@ -181,7 +200,8 @@ void private_file_release(content_host_t* h)
      * 不 delete 对象（与 pure_mem_release 口径一致）。 */
     {
         spinlock_interrupt_about_guard g(h->lock);
-        if (pf->host.refcount != 0 || !pf->host.rmap.empty()) return;
+        if (host_refcount_load(&pf->host) != 0 || !pf->host.rmap.empty())
+            return;
         pf->release_active = true;
     }
 
@@ -194,7 +214,36 @@ void private_file_release(content_host_t* h)
     for (;;) {
         pf_release_batch b{};
         pf_release_detach_batch_locked(pf, &b);
-        if (b.n != 0) pf_release_dispose_batch(src, h, &b);
+        if (b.n != 0) {
+            const int drc = pf_release_dispose_batch(src, h, &b);
+            if (drc != 0) {
+                /* fail-closed 记录已放回树，但宿主计数已为 0：PRIVATE host_ref
+                 * 拒绝 0→1，且不存在新的 put 入口来重试 release；静默 return
+                 * 会永久滞留宿主、source inode 引用与未归还的 swap 槽（WIP
+                 * 缺陷）。按 inode 销毁公共不变量 fail-fast：先复位状态再带
+                 * 诊断 panic，绝不静默滞留。 */
+                uint64_t entries = 0;
+                uint32_t orphans = 0;
+                {
+                    spinlock_interrupt_about_guard g(h->lock);
+                    pf->release_active = false;
+                    orphans = pf->orphan_borrowed;
+                    pf->tree.pages.for_each([&](uint64_t, chunk&) {
+                        ++entries;
+                        return true;
+                    });
+                }
+                panic_v2(nullptr,
+                         "private_file_release invariant violated: dispose "
+                         "failed rc=%d host=%p source_ino=%llu entries=%llu "
+                         "orphan_borrowed=%u",
+                         drc, static_cast<void*>(h),
+                         static_cast<unsigned long long>(
+                             src != nullptr ? src->i_ino : 0),
+                         static_cast<unsigned long long>(entries),
+                         static_cast<unsigned>(orphans));
+            }
+        }
         if (b.saw_busy) {
             uint64_t busy_off = 0;
             bool has_busy = false;
@@ -208,7 +257,32 @@ void private_file_release(content_host_t* h)
                 });
             }
             if (!has_busy) continue;
-            if (ummu_chunk_release_wait(h, busy_off) < 0) return;
+            const int wr = ummu_chunk_release_wait(h, busy_off);
+            if (wr < 0) {
+                /* 同 dispose 失败：无法在此上下文等待/重试，归零后无主。
+                 * 复位状态并带诊断 fail-fast，不静默滞留。 */
+                uint64_t entries = 0;
+                uint32_t orphans = 0;
+                {
+                    spinlock_interrupt_about_guard g(h->lock);
+                    pf->release_active = false;
+                    orphans = pf->orphan_borrowed;
+                    pf->tree.pages.for_each([&](uint64_t, chunk&) {
+                        ++entries;
+                        return true;
+                    });
+                }
+                panic_v2(nullptr,
+                         "private_file_release wait failed: rc=%d host=%p "
+                         "source_ino=%llu busy_off=%llu entries=%llu "
+                         "orphan_borrowed=%u",
+                         wr, static_cast<void*>(h),
+                         static_cast<unsigned long long>(
+                             src != nullptr ? src->i_ino : 0),
+                         static_cast<unsigned long long>(busy_off),
+                         static_cast<unsigned long long>(entries),
+                         static_cast<unsigned>(orphans));
+            }
             continue;
         }
         if (b.n == 0) break;
@@ -300,7 +374,8 @@ int vfs_private_file_create(inode_t* src, const private_file_window& win,
         return -ENOMEM;
     }
 
-    pf->host.refcount    = 1;                 /* 创建引用 */
+    pf->host.refcount    = &pf->own_refcount;  /* 绑定到自身真实计数器 */
+    pf->own_refcount     = 1;                 /* 创建引用 */
     pf->host.window_size = win.window_bytes;
     pf->host.klass       = CONTENT_PRIVATE_FILE;
     pf->host.page_state  = page_state_t::user_anonymous;

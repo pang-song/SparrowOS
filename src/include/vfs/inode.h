@@ -10,14 +10,16 @@
  * 在 inode 里（base 不再存 tree 指针），随 inode 一起构造/析构；目录型与
  * 特殊设备 inode 的树恒空。
  *
- * 双引用（D8 / §5.5）：
- *   · host.refcount —— UMMU binding 引用（ummu_bind/unbind 增减；创建/放弃
- *     非绑定引用走通用 ummu_host_put）；
- *   · i_count       —— VFS 对象（dentry/file/path）对本 inode 的引用。
- * inode 的唯一销毁条件：`i_count == 0 && i_nlink == 0 && host.refcount == 0`
- * （且未 I_FREEING），由唯一出口 `vfs_inode_try_destroy` 经后端
- * s_op->destroy_inode 完成。`vfs_inode_put` 与 `inode_host_ops.release` 都只
- * 汇入这个出口；binding 不额外持 vfs_inode_get 引用。
+ * 统一引用（D8 / §5.5；2026-12-22 9C-IV 根治法）：
+ *   · `i_count` 是 inode 的**唯一权威引用计数**（uint64_t，原子访问），同时
+ *     计入 VFS 对象引用（dentry/file/path/private_file）与 UMMU binding /
+ *     临时宿主引用；`host.refcount` 指针绑定为 `&ino->i_count`。
+ *   · 只有最后归零者触发 `vfs_inode_try_destroy`：`vfs_inode_put` 与
+ *     `inode_host_ops.release`/`bdev_host_release` 都汇入同一出口，销毁 gate
+ *     （`i_lock > host.lock` 内复核 `i_count==0 && i_nlink==0 &&
+ *     i_private_files.empty()` 后置 `host.dying=1` + `I_FREEING`）保证恰好一次。
+ *   · 外部入口取引用必须走 `vfs_inode_try_get`（`i_lock` 内查 `I_FREEING`，
+ *     拒绝复活）；同域已持引用者走 `vfs_inode_get`（遇 `I_FREEING` fail-fast）。
  *
  * 本包边界：只做分配 / 引用计数 / 销毁回调。inode_hash、i_dentry_aliases
  * 的实际挂接归 M1-2。
@@ -75,7 +77,8 @@ struct inode_t {
     int64_t               i_ctime_s;   /* [软] */
     uint32_t              i_ctime_ns;  /* [软] */
 
-    uint32_t              i_count;     /* [冻] 活动引用（原子）；dentry/file/path */
+    uint64_t              i_count;     /* [冻] 统一活动引用（原子）；VFS 引用 +
+                                        *      UMMU host.refcount（指针指向本字段） */
     spinlock_cpp_t        i_lock;      /* [软] 保护 i_size/i_nlink/i_flags/时间 */
     krwlock               i_rwsem;     /* [软] 读共享/写独占；串行 read/write/truncate */
 
@@ -121,18 +124,28 @@ struct inode_hash_hooks {
 /* ── 生命期入口（M1-1 / H-2）──
  * vfs_inode_alloc 走 sb->s_op->alloc_inode：后端决定真实尺寸（tmpfs_inode_t
  * 内嵌 inode_t），VFS 不 `new inode_t`、不 memset。分配返回即 i_count = 1；
- * 同时补齐 host/tree 的 klass/ops/host 反指（host.window_size 不使用，
- * inode host 的范围权威是 i_size，D10）。
+ * 同时补齐 host/tree 的 klass/ops/host 反指，并绑定 host.refcount = &i_count
+ * （host.window_size 不使用，inode host 的范围权威是 i_size，D10）。
  * s_op / alloc_inode 缺失 → 返回 nullptr（调用者按 -ENOMEM/内部错误处理）。
- * vfs_inode_get/put 用原子加减；put 归零后汇入 vfs_inode_try_destroy。 */
+ * vfs_inode_try_get/get/put 在 i_lock 下取引用（try_get 遇 I_FREEING 返回
+ * false，get 遇 I_FREEING fail-fast panic）；put 归零后汇入
+ * vfs_inode_try_destroy。 */
 inode_t* vfs_inode_alloc(superblock_t* sb);
+/* 外部入口取引用（如 inode_hash_find）：取 i_lock，若 I_FREEING 返回 false；
+ * 否则原子 +1 返回 true。锁序：调用方若持 g_inode_hash.lock / d_lock /
+ * g_bdev_table_lock 等上层锁，须遵守已登记边（hash > i_lock 等）。 */
+bool     vfs_inode_try_get(inode_t* ino);
+/* 同域取引用（调用方已持有效引用，不可能处于 I_FREEING）：取 i_lock 复核，
+ * 遇 I_FREEING 属不变量破坏，panic_v2 fail-fast；否则原子 +1。 */
 void     vfs_inode_get(inode_t* ino);
 void     vfs_inode_put(inode_t* ino);
 
-/* inode 唯一销毁出口（D8）：仅当 i_count==0 && i_nlink==0 &&
- * host.refcount==0 且未 I_FREEING 时销毁（摘 inode_hash → unpublish tree →
- * s_op->destroy_inode）。锁序 i_lock > host.lock；出锁后做摘链/销毁。
- * 可从 inode_host_ops.release（host.lock 外）或 vfs_inode_put 调用。 */
+/* inode 唯一销毁出口（D8）：仅当统一计数 i_count==0 && i_nlink==0 &&
+ * i_private_files.empty() 且未 I_FREEING 时销毁（摘 inode_hash → unpublish
+ * tree → s_op->destroy_inode）。锁序 i_lock > host.lock：先置 host.dying=1，
+ * 再置 I_FREEING；出锁后做摘链/销毁。可从 inode_host_ops.release
+ * （host.lock 外）或 vfs_inode_put 调用；两者只在各自是最后归零者时进入，
+ * I_FREEING gate 保证唯一胜者。 */
 void     vfs_inode_try_destroy(inode_t* ino);
 
 /* REG/LNK inode 的 content_tree 发布/摘除（转调 UMMU 存活链注册表）。

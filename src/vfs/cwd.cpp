@@ -14,7 +14,10 @@
  * namei 的 `..` 语义一致（§3.2）。
  *
  * 并发：本层只读 (mnt, dentry) 与 dentry 名字；调用方必须先 path_get 快照，
- * 保证走链期间引用不归零。本层不取 `cwd_lock`、不取 `s_vfs_lock`。
+ * 保证走链期间引用不归零。`vfs_chdir` 的 walk 持目标 sb 的 `s_vfs_lock(shared)`
+ * （与 namespace 写事务串行，防止 d_drop/tmpfs_dir_del 摘链竞态）；本层不取
+ * `cwd_lock`。`vfs_path_to_string`/`vfs_getcwd` 的 d_name 反向拼串仍不取
+ * `s_vfs_lock`（其调用方持有 path 引用；rename 并发改名的已知竞态留后续）。
  *
  * 错误码：`0 / -errno`；本文件无 klog 输出。
  * ──────────────────────────────────────────────────────────────────────── */
@@ -62,6 +65,19 @@ bool cursor_next(cwd_cursor& c)
     return false;                    /* 上界到达：当作根，长度由调用方另判 */
 }
 
+/* 与 open.cpp 的 open_target_sb 同口径：绝对路径/无 base 挂 view 根 sb，
+ * 相对路径挂 base 的挂载 sb（单 sb 取锁，不嵌套，无 ABBA）。 */
+superblock_t* cwd_target_sb(vfs_view_t* view, const path_t* base,
+                            const char* path)
+{
+    if (path[0] == '/' || base == nullptr) {
+        if (!view->root) return nullptr;
+        return view->root->mnt_sb;
+    }
+    if (!base->mnt) return nullptr;
+    return base->mnt->mnt_sb;
+}
+
 } // namespace
 
 /* ═══════════════════════════════════ chdir ══════════════════════════════ */
@@ -81,8 +97,13 @@ int vfs_chdir(vfs_view_t* view, const path_t* base, const char* path, path_t* ou
         if (base->mnt->mnt_view != view) return vfs_err(ENOENT);
     }
 
+    superblock_t* sb = cwd_target_sb(view, base, path);
+    if (!sb) return vfs_err(ENOENT);
+
     /* VFS_WALK_DIRECTORY：终局非目录 → -ENOTDIR；空路径 → -ENOENT；
-     * 成功时 *out 已带引用，所有权转交调用者。 */
+     * 成功时 *out 已带引用，所有权转交调用者。walk 持 s_vfs_lock(shared)
+     * 与 unlink/rmdir/rename 的写事务串行。 */
+    krwlock_shared_guard g(sb->s_vfs_lock);
     return vfs_path_walk(view, {base, path}, VFS_WALK_DIRECTORY, out);
 }
 

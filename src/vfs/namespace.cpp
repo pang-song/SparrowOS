@@ -21,7 +21,7 @@
  * VFS（§3.8 dentry 所有权契约）。
  *
  * M5-1 追加在文件尾部：`vfs_symlink`（创建族事务，同 mkdir 形状）与
- * `vfs_readlink`（walk NOFOLLOW + 共享 i_rwsem 读后端）。
+ * `vfs_readlink`（s_vfs_lock 共享下 walk NOFOLLOW + 共享 i_rwsem 读后端）。
  * 另外 rename/link 的全路径解析改带 VFS_WALK_NOFOLLOW：搬的是名字本身，
  * 最终符号链接不展开（与 unlink/rmdir 同口径）。
  *
@@ -446,6 +446,14 @@ int vfs_readlink(vfs_view_t* view, const vfs_path_at_t& at,
 {
     if (!view || !at.path || !buf) return vfs_err(EINVAL);
     if (bufsiz == 0) return vfs_err(EINVAL);
+
+    superblock_t* sb = ns_target_sb(view, at.base, at.path);
+    if (!sb) return vfs_err(ENOENT);
+
+    /* walk + 判类型 + 数据面读取全程持 s_vfs_lock(shared)：与 namespace 写
+     * 事务（unlink/rmdir/rename 的 d_drop/tmpfs_dir_del）串行，锁序
+     * `s_vfs_lock > i_rwsem`。单 sb 取锁、不嵌套多把 sb 锁（无 ABBA）。 */
+    krwlock_shared_guard sg(sb->s_vfs_lock);
 
     /* NOFOLLOW：最终符号链接不展开（这正是 readlink 要读的对象）；
      * 中间段照常展开，尾斜杠按目录跟随。路径不存在 → -ENOENT（walk 透传）。 */

@@ -10,8 +10,8 @@
  *       槽为空（其他后端）走通用回退：锁外分配 1 页（order=0，exact）并
  *       清零，锁外调 i_op->readpage_paddr(ino, off, pa)；再在
  *       `i_lock > host.lock` 内复核 i_size 并二次检查插入 chunk；
- *   · release：host.refcount 归零时只通知 VFS 做双引用销毁检查
- *       vfs_inode_try_destroy(ino)，绝不直接 delete inode。
+ *   · release：统一计数（i_count 与 host.refcount 同一计数）归零时只通知 VFS
+ *       做销毁检查 vfs_inode_try_destroy(ino)，绝不直接 delete inode。
  *
  * 锁纪律（LockDiscipline §3.2 / §五）：
  *   · host.lock 只做 tree.pages 查/插与 pin_count；分配/清零/readpage_paddr 都在
@@ -456,8 +456,10 @@ int vfs_inode_premap_resident(const vfs_inode_premap_req& req, pgaccess prot)
     return 0;
 }
 
-/* ── release：双引用销毁协调（D8）。不能在 host.lock 内调用（ummu 已在锁外）──
- * 不得 delete inode；只通知 VFS 重查 i_count/i_nlink/host.refcount。 */
+/* ── release：统一计数销毁协调（D8 / 9C-IV）。不能在 host.lock 内调用
+ * （ummu 已在锁外）。不得 delete inode；只通知 VFS 重查统一计数 i_count /
+ * i_nlink / private_files / dying。i_count 同时是 host.refcount，只有最后
+ * 归零者走到这里或 vfs_inode_put，I_FREEING gate 保证唯一销毁。 */
 void inode_host_release(content_host_t* h)
 {
     if (h == nullptr) return;

@@ -138,7 +138,8 @@ pure_mem_t* host_alloc_raw()
 
     pure_mem_t* p = new pure_mem_t{};
     if (p == nullptr) return nullptr;
-    p->host.refcount = 1;
+    p->own_refcount  = 1;
+    p->host.refcount = &p->own_refcount;   /* 绑定到自身真实计数器 */
     p->tree.host     = &p->host;   /* 非拥有反指；kswapd 据此取 ops */
     /* 纯匿名树走 swapout（publish 前定值，之后只读）。 */
     p->tree.reclaim_policy = CONTENT_RECLAIM_SWAPOUT;
@@ -153,30 +154,37 @@ bool host_publish(pure_mem_t* p)
 
 bool host_ref(content_host_t* h)
 {
+    if (h == nullptr || h->refcount == nullptr) return false;
     spinlock_interrupt_about_guard g(h->lock);
     if (h->dying) return false;
-    if (h->refcount == UINT64_MAX) return false;
+    /* 统一计数可能被 VFS 侧（INODE/BLOCK）原子增减，这里一律用原子操作。 */
+    const uint64_t cur = __atomic_load_n(h->refcount, __ATOMIC_ACQUIRE);
+    if (cur == UINT64_MAX) return false;
     /* S4 refcount 0↔回升窗口：ANON/PRIVATE 宿主 refcount==0 表示已进入
      * release 尾声，禁止重新借尸还魂；INODE/BLOCK 宿主 0 是正常活态（由
      * VFS i_count/i_nlink 决定生命周期，bdev 共享 inode 同样由表持引用），
      * 允许 MAP_SHARED binding / 快照 0→1（0.2.2.5 S5 真实盘 mmap 验收发现：
      * 原实现只放 INODE，bdev host 首次 ummu_bind 被拒 → mmap ENOMEM）。 */
-    if (h->refcount == 0 && h->klass != CONTENT_INODE &&
+    if (cur == 0 && h->klass != CONTENT_INODE &&
         h->klass != CONTENT_BLOCK) return false;
-    ++h->refcount;
+    __atomic_add_fetch(h->refcount, 1ull, __ATOMIC_ACQ_REL);
     return true;
 }
 
 /* 原子 unref + 归零判定；调用方据此在锁外调用 ops->release。 */
 bool host_unref_became_zero(content_host_t* h, bool* underflow)
 {
-    spinlock_interrupt_about_guard g(h->lock);
-    if (h->refcount == 0) {
+    if (underflow != nullptr) *underflow = false;
+    if (h == nullptr || h->refcount == nullptr) {
         if (underflow != nullptr) *underflow = true;
         return false;
     }
-    --h->refcount;
-    return h->refcount == 0;
+    spinlock_interrupt_about_guard g(h->lock);
+    if (__atomic_load_n(h->refcount, __ATOMIC_ACQUIRE) == 0) {
+        if (underflow != nullptr) *underflow = true;
+        return false;
+    }
+    return __atomic_sub_fetch(h->refcount, 1ull, __ATOMIC_ACQ_REL) == 0;
 }
 
 bool host_unref(content_host_t* h)
@@ -184,6 +192,20 @@ bool host_unref(content_host_t* h)
     bool underflow = false;
     (void)host_unref_became_zero(h, &underflow);
     return !underflow;
+}
+
+/* 放弃一个 host 引用；归零时在 host.lock 外调用 ops->release。
+ * 返回 0 成功（含未归零），-EINVAL 下溢/缺 release 回调。 */
+int host_unref_and_release(content_host_t* h)
+{
+    if (h == nullptr) return -EINVAL;
+    bool underflow = false;
+    const bool became_zero = host_unref_became_zero(h, &underflow);
+    if (underflow) return -EINVAL;
+    if (!became_zero) return 0;
+    if (h->ops == nullptr || h->ops->release == nullptr) return -EINVAL;
+    h->ops->release(h);
+    return 0;
 }
 
 /* ── pure_mem_t 的释放钩子（host.ops->release；调用前 refcount 必须已是 0）──
@@ -210,7 +232,8 @@ void pure_mem_release(content_host_t* h)
         spinlock_interrupt_about_guard g(proxy->host.lock);
         /* 契约防御：归零后调用才允许释放；refcount/rmap 非空属调用方违约，
          * 不 delete 对象（与旧 impl 返回错误、保留现场的口径一致）。 */
-        if (proxy->host.refcount != 0 || !proxy->host.rmap.empty()) return;
+        if (host_refcount_load(&proxy->host) != 0 ||
+            !proxy->host.rmap.empty()) return;
     }
 
     constexpr uint32_t kBatch = 32;
@@ -245,10 +268,19 @@ void pure_mem_release(content_host_t* h)
             if (c == nullptr) continue;
             ummu_chunk_release_info info{};
             const int rc = ummu_chunk_release(&proxy->host, c, nullptr, &info);
-            if (rc != 0 || info.status == ummu_chunk_release_status::deferred_busy) {
+            if (rc != 0) {
+                /* fail-closed（SWAPPED 还槽失败等）：记录未删，放回树里并保留
+                 * 宿主对象；本回调无错误返回，不能 delete 宿主（会丢记录/槽）。 */
+                spinlock_interrupt_about_guard g(proxy->host.lock);
+                if (tree.pages.find(keys[i]) != c)
+                    (void)tree.pages.insert(keys[i], c);
+                return;
+            }
+            if (info.status != ummu_chunk_release_status::released) {
                 /* 摘链后才发现 busy（并发注入的防御路径）：放回树里留待下一轮 */
                 spinlock_interrupt_about_guard g(proxy->host.lock);
-                (void)tree.pages.insert(keys[i], c);
+                if (tree.pages.find(keys[i]) != c)
+                    (void)tree.pages.insert(keys[i], c);
                 saw_busy = true;
                 continue;
             }
@@ -1809,9 +1841,22 @@ int ummu_host_mem_wiring_common(content_host_t* h, uint32_t budget_pages,
                 }
                 if (removed != nullptr) {
                     ummu_chunk_release_info info{};
-                    (void)ummu_chunk_release(h, removed, nullptr, &info);
-                    out->reclaimed_pages += static_cast<uint32_t>(pages);
-                    vm_stat_kswapd_steal_add(pages);
+                    const int rrc = ummu_chunk_release(h, removed, nullptr, &info);
+                    if (rrc != 0 ||
+                        info.status != ummu_chunk_release_status::released) {
+                        /* fail-closed：还槽/释放失败时记录未删，放回树里，
+                         * 不计入 reclaimed/steal，保留错误。 */
+                        {
+                            spinlock_interrupt_about_guard g(h->lock);
+                            if (tree->pages.find(cand.off) != removed)
+                                (void)tree->pages.insert(cand.off, removed);
+                        }
+                        if (first_err == 0)
+                            first_err = rrc != 0 ? rrc : -EAGAIN;
+                    } else {
+                        out->reclaimed_pages += static_cast<uint32_t>(pages);
+                        vm_stat_kswapd_steal_add(pages);
+                    }
                     content_page_wake_all(tree);
                 } else {
                     (void)clear_latch(victim, gen);
@@ -1899,9 +1944,21 @@ int ummu_host_mem_wiring_common(content_host_t* h, uint32_t budget_pages,
                 content_page_wake_all(tree);
             } else if (removed != nullptr) {
                 ummu_chunk_release_info info{};
-                (void)ummu_chunk_release(h, removed, nullptr, &info);
-                out->reclaimed_pages += static_cast<uint32_t>(pages);
-                vm_stat_kswapd_steal_add(pages);
+                const int rrc = ummu_chunk_release(h, removed, nullptr, &info);
+                if (rrc != 0 ||
+                    info.status != ummu_chunk_release_status::released) {
+                    /* fail-closed：记录未删则放回树里，不误记回收量。 */
+                    {
+                        spinlock_interrupt_about_guard g(h->lock);
+                        if (tree->pages.find(cand.off) != removed)
+                            (void)tree->pages.insert(cand.off, removed);
+                    }
+                    if (first_err == 0)
+                        first_err = rrc != 0 ? rrc : -EAGAIN;
+                } else {
+                    out->reclaimed_pages += static_cast<uint32_t>(pages);
+                    vm_stat_kswapd_steal_add(pages);
+                }
                 content_page_wake_all(tree);
             } else {
                 (void)clear_latch(victim, gen);
@@ -2833,14 +2890,14 @@ int ummu_interval_destroy(ummu_interval_t* iv)
 /* ════════════════════════════════════════════════════════════════════════
  * bind / unbind / interval split
  *
- *   bind：逐节点 new（kpool 堆，绝不可放进可扩容数组——双侵入链会悬空）；
- *         先按 vbase 升序插入 interval->bindings，再 host_ref（host.lock），
- *         最后持 proxy.host.lock 把同一节点链进 proxy->host.rmap。失败逆序回滚。
+ *   bind：先做廉价参数/对齐校验，再 host_ref（host.lock，绑定引用 +1），
+ *         然后 range_ok（inode 取 i_lock 快照 i_size；持引用后宿主不会
+ *         在窗口内被销毁），最后逐节点 new 并插 interval 链 + host rmap。
+ *         任何失败按逆序回滚（unref，若归零锁外 release）。
  *
- *   【锁序 / 不嵌套】process_vm_table.lock > pure_mem_t.lock。
- *   host_ref/host_unref 内部只取 host.lock，调用时不得已持同一把锁：
- *   bind 里先 ref（独立临界区）再单独进 rmap 锁块；unbind 里先出 rmap 锁块
- *   再 unref。refcount 增减与 rmap 修改同锁，但不递归取锁。
+ *   【锁序 / 不嵌套】process_vm_table.lock > pure_mem_t.lock，且
+ *   process_vm_table.lock > inode::i_lock；host_ref 与 range_ok 顺序执行、
+ *   各自放锁，host.lock 与 i_lock 不嵌套。unbind 先出 rmap 锁块再 unref。
  *
  *   unbind：从两条链摘除并 delete 节点，再放弃绑定引用（ref--）；归零则
  *   在 host.lock 释放后、锁外调用 host->ops->release（不 cast 具体宿主）。
@@ -2856,6 +2913,17 @@ int ummu_bind(ummu_interval_t* iv, content_host_t* host,
     }
     /* vbase + bytes 不得回绕。 */
     if (vbase > UINT64_MAX - bytes) return -EINVAL;
+    /* 映射层按页粒度裁剪（fault / unmap 都从 binding 起点换回 VA），所以
+     * vbase / host_off 必须 4K 对齐；bytes 允许是页内尾巴（PT_LOAD 末段）。 */
+    if (((vbase | host_off) & 0xFFFull) != 0) return -EINVAL;
+    if (!g_ummu_ready) return -EINVAL;
+
+    /* 9C-IV 顺序：先 host_ref 拿到绑定引用，再做 range_ok。range_ok 对
+     * inode host 会取 i_lock 读 i_size；若先校验后取引用，inode 可能在
+     * 窗口内被销毁（UAF）。持引用期间宿主不会归零销毁；失败按逆序 unref
+     * （若恰好归零则锁外 release，与 ummu_unbind_node 同口径）。 */
+    if (!host_ref(host)) return -EINVAL;
+
     /* I3：binding ⊆ host 窗口。优先走宿主自己的 range_ok（inode 按 i_size，
      * 忽略 window_size）；未提供时回退到溢出安全的 window_size 检查。
      * D1/R-01：range_ok 失败后再尝试可选 range_page_ok（inode host 的页粒度
@@ -2871,13 +2939,16 @@ int ummu_bind(ummu_interval_t* iv, content_host_t* host,
         host->ops->range_page_ok != nullptr) {
         range_ok = host->ops->range_page_ok(host, host_off, bytes);
     }
-    if (!range_ok) return -EINVAL;
-    /* 映射层按页粒度裁剪（fault / unmap 都从 binding 起点换回 VA），所以
-     * vbase / host_off 必须 4K 对齐；bytes 允许是页内尾巴（PT_LOAD 末段）。 */
-    if (((vbase | host_off) & 0xFFFull) != 0) return -EINVAL;
-    if (!g_ummu_ready) return -EINVAL;
+    if (!range_ok) {
+        (void)host_unref_and_release(host);
+        return -EINVAL;
+    }
+
     binding_t* node = new binding_t{};
-    if (node == nullptr) return -ENOMEM;
+    if (node == nullptr) {
+        (void)host_unref_and_release(host);
+        return -ENOMEM;
+    }
     node->vbase          = vbase;
     node->bytes          = bytes;
     node->host_off      = host_off;
@@ -2890,13 +2961,7 @@ int ummu_bind(ummu_interval_t* iv, content_host_t* host,
     /* interval->bindings 无自锁：调用方（process_vm_table 写锁）保证串行。 */
     if (!iv->bindings.insert_sorted<binding_vbase_cmp>(*node)) {
         delete node;
-        return -EINVAL;
-    }
-
-    /* 绑定引用 +1（host.lock；与后续 rmap 锁块分开，不递归取锁）。 */
-    if (!host_ref(host)) {
-        (void)iv->bindings.erase(*node);
-        delete node;
+        (void)host_unref_and_release(host);
         return -EINVAL;
     }
 
@@ -2907,8 +2972,8 @@ int ummu_bind(ummu_interval_t* iv, content_host_t* host,
     }
     if (!linked) {
         (void)iv->bindings.erase(*node);
-        (void)host_unref(host);      /* 回滚绑定引用 */
         delete node;
+        (void)host_unref_and_release(host);   /* 回滚绑定引用 */
         return -EINVAL;
     }
     return 0;
@@ -2936,13 +3001,7 @@ int ummu_unbind_node(binding_t* node)
 
     /* 放弃一个绑定引用；refcount 递减与归零判定在同一 host.lock 内原子完成
      * （上面 rmap 锁块已退出），归零后的释放经 host->ops->release 在锁外调用。 */
-    bool underflow = false;
-    const bool became_zero = host_unref_became_zero(h, &underflow);
-    if (underflow) return -EINVAL;
-    if (!became_zero) return 0;
-    if (h->ops == nullptr || h->ops->release == nullptr) return -EINVAL;
-    h->ops->release(h);
-    return 0;
+    return host_unref_and_release(h);
 }
 
 int ummu_unbind_all(ummu_interval_t* iv)
@@ -3060,7 +3119,7 @@ int ummu_interval_split(ummu_interval_t* iv, uint64_t X,
         }
 
         if (!right->bindings.insert_sorted<binding_vbase_cmp>(*rn)) {
-            (void)host_unref(cross->host);
+            (void)host_unref_and_release(cross->host);
             delete rn;
             rollback();
             return -EINVAL;
@@ -3082,7 +3141,7 @@ int ummu_interval_split(ummu_interval_t* iv, uint64_t X,
         }
         if (!linked) {
             (void)right->bindings.erase(*rn);
-            (void)host_unref(cross->host);
+            (void)host_unref_and_release(cross->host);
             delete rn;
             rollback();
             return -EINVAL;
@@ -3147,7 +3206,7 @@ int ummu_interval_teardown_sweep(ummu_interval_t* iv)
     /* 在 unbind 之前定下存活名单（此时本 interval 的节点还没扣减 refcount）。 */
     bool alive[kMaxProxies];
     for (uint32_t i = 0; i < n; ++i) {
-        alive[i] = (survivors[i]->refcount > bind_counts[i]);
+        alive[i] = (host_refcount_load(survivors[i]) > bind_counts[i]);
     }
 
     const int sub = ummu_unbind_all(iv);
@@ -3251,12 +3310,24 @@ void ummu_proxy_sweep_holes(content_host_t* host)
             if (c == nullptr) continue;
             ummu_chunk_release_info info{};
             const int rc = ummu_chunk_release(host, c, nullptr, &info);
-            if (rc != 0 || info.status == ummu_chunk_release_status::deferred_busy) {
+            if (rc != 0) {
+                /* fail-closed：还槽/释放失败时记录未删，放回树里并保留宿主，
+                 * 不继续本轮 sweep（避免反复失败/丢记录）。 */
                 spinlock_interrupt_about_guard g(host->lock);
                 if (c->state() == ummu::chunk_state::borrowed) {
                     c->clear_flag(ummu::chunk_flags::kDetached);
                 }
-                (void)tree->pages.insert(retired_keys[i], c);
+                if (tree->pages.find(retired_keys[i]) != c)
+                    (void)tree->pages.insert(retired_keys[i], c);
+                return;
+            }
+            if (info.status != ummu_chunk_release_status::released) {
+                spinlock_interrupt_about_guard g(host->lock);
+                if (c->state() == ummu::chunk_state::borrowed) {
+                    c->clear_flag(ummu::chunk_flags::kDetached);
+                }
+                if (tree->pages.find(retired_keys[i]) != c)
+                    (void)tree->pages.insert(retired_keys[i], c);
                 deferred = true;
                 continue;
             }

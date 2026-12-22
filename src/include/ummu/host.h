@@ -125,9 +125,11 @@ struct content_host_ops {
      * 时无法回收）。调用发生在 host.lock 释放之后（锁外），回调不得反向
      * 重入 host.lock。语义：
      *   · pure_mem_t / private_file_t：清树、摘存活链、释放物理帧/swap 槽、
-     *     释放宿主对象；
-     *   · inode_t：不能 delete inode（VFS 持有 i_count），只通知 VFS 做
-     *     销毁检查（见 uelf_three_host_lazy_load_draft.md §5.5 / D8）。 */
+     *     释放宿主对象（各自 refcount 指向自身 own_refcount）；
+     *   · inode_t / bdev inode：不能 delete inode（i_count 是 VFS/UMMU 共用
+     *     计数，host.refcount 指向 &ino->i_count），只通知 VFS 做销毁检查
+     *     （vfs_inode_try_destroy；见 uelf_three_host_lazy_load_draft.md §5.5 /
+     *     D8 与 vfs_types.h「inode 销毁公共不变量」）。 */
     void (*release)(content_host_t* h);
 
     /* 宿主自己的窗口范围校验：off + len 是否落在本宿主的有效窗口内。
@@ -321,7 +323,14 @@ struct content_host_t {
      * 不得回投成 pure_mem_t。 */
     uint64_t               window_size = 0;
     ummu_rmap_list_t      rmap;
-    uint64_t               refcount = 0;
+    /* 权威引用计数**指针**（2026-12-22 9C-IV 根治法）：不再内嵌独立计数器，
+     * 而是指向具体宿主的真实计数器，使 UMMU 引用与宿主自身引用共用同一个
+     * 生命周期计数：
+     *   · INODE/BLOCK（inode_t）→ `&ino->i_count`（VFS/UMMU 唯一计数）；
+     *   · pure_mem_t / private_file_t → 各自结构体内的 `own_refcount`。
+     * 必须在宿主 publish / 对外可见之前绑定非空；访问一律经 host_refcount_load
+     * 或原子操作，禁止绕过指针写本字段。 */
+    uint64_t*              refcount = nullptr;
     content_class_t        klass = CONTENT_ANON;
     /* swapin/帧分配口径（2026-12-21 设计方定，swap_design §14）：
      * swapin_async 按此字段填页状态，不从 class 猜；pure_mem/private 默认
@@ -335,6 +344,15 @@ struct content_host_t {
     const content_host_ops* ops = nullptr;
     spinlock_cpp_t         lock;             /* H1 单锁：保护宿主内联树的 pages + rmap + window_size */
 };
+
+/* 读取宿主权威计数（refcount 指针绑定后）；未绑定/空宿主返回 0。
+ * 供诊断、unbind 存活判定与防御性检查使用；增减必须走 host_ref/host_unref
+ * 或 VFS 侧原子操作（针对 INODE/BLOCK 同一计数）。 */
+inline uint64_t host_refcount_load(const content_host_t* h) noexcept
+{
+    if (h == nullptr || h->refcount == nullptr) return 0;
+    return __atomic_load_n(h->refcount, __ATOMIC_ACQUIRE);
+}
 
 /* 通用宿主页树访问（H-5）：按「host 偏移 0、tree 紧跟其后」的布局约定取树。
  * 只依赖 content_host_t 的尺寸；pure_mem_t / private_file_t / inode_t 各自用
@@ -388,6 +406,9 @@ struct pure_mem_t {
     content_tree tree;
 
     uint64_t flags = 0;            /* ummu_proxy_flag_t（仅匿名） */
+    /* pure_mem_t 自己的真实生命周期计数器；host.refcount 指向本字段
+     * （构造/创建路径绑定，见 ummu.cpp host_alloc_raw）。 */
+    uint64_t own_refcount = 0;
 
     pure_mem_t() = default;
     pure_mem_t(const pure_mem_t&) = delete;
