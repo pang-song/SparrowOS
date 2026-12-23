@@ -1,0 +1,386 @@
+# VFS 0.2.3 阶段 9：9B-1 证据链推导过程（草案 / 学习复核材料）
+
+> 草案 — 2026-12-23。**不是契约、不是最终根因定论；本文是截至 KVM E2-A2 r1 的
+> 证据链推导记录，供人类监制逐条复核。**
+> 原始日志、转储、qcow2、机器事实只存 `real_mechain_test`（宪法 §7.8）；本文只写
+> 通用机制、观测摘要与推导逻辑，证据索引见 §9。
+> 配套总览文档：`vfs_0.2.3_phase9_9b1_diagnosis_draft.md`（实验矩阵与状态）；
+> 失败教训：`vfs_0.2.3_phase9_9b1_investigation_lessons_draft.md`。
+
+---
+
+## 0. 怎么读本文
+
+9B-1 的阴间之处在于：**同一个"数据校验失败"现象，可能来自多个层次**
+（用户态程序、页表/TLB、帧复用/UAF、swap 槽内容、NVMe 命令/PRP、QEMU 设备模型）。
+每次实验只能切掉一层；本文按时间顺序写清：
+
+1. 每一步**观测到了什么**（事实）；
+2. 从事实**能推出什么、不能推出什么**（推理与排除）；
+3. 当时**还缺什么证据**，因此下一步设计了什么实验；
+4. 目前**主假设与未排除的替代假设**，以及如何反证。
+
+重点不是记住结论"swapout 只写了 page0"，而是理解：为什么到 E2-A2 r1 才能说
+"swapout 的 8 页写只有 page0 落盘"，以及这个结论**还没有**确定到 PRP 表、FPA 复用
+还是设备/QEMU 层，下一步怎么切。
+
+---
+
+## 1. 初始现象与基线（为什么不能靠猜）
+
+### 1.1 现象
+`swap_islands`（order3 生产形态：4×90MB anon + shared 3×2048 + cow 256 + threads 4 +
+hold 25s，verify/exit/verify/borrow 四岛）在多岛并发 swap 时偶发：
+
+- `ISLAND_FAIL ..._mismatch`（anon/cow/shared 都有），用户态 `exit_group(7)`；
+- 偶发用户态 PF、无 panic 挂起、`checksum_changed`；
+- 单岛/宿主确定性单线程逐页换出换入全过；`--no-swapon` 全过；
+- 失配形态高度结构化：offset0 常正确，offset1..7 常等于**前一个 8 页 chunk 同偏移页**
+  `pat(page-8)`；偶发整页/跨文件 pattern、全 0、混合页。
+
+### 1.2 基线复测（当前 HEAD `4c066612`，KVM order3）
+- 6 轮：1 PASS / 5 FAIL，0 kernel panic；确认缺陷在当前代码稳定复现。
+- 每轮 `probe help ok`、真实换出/换入（`pswapout/pswpin`、`swapcheck ok=1`）已确认，
+  不是"没跑起来"的假失败。
+- 此时只能确定：**多 AS 并发 swap/fault/kswapd/teardown 交互侧**有问题；不能区分
+  是 TLB、swap 槽、帧复用、NVMe 还是用户态。
+
+### 1.3 设计原则（上一轮失败教训）
+- 先钉死 commit + 镜像指纹（Build ID / sha256）+ boot cfg + 正/阴性对照；
+- 探针必须**观测不变**优先；要改行为/泄漏/毒化的诊断必须配对照并限时；
+- 不能用"串口没打印"反证未触发（运行时 `printk` 是 ring-only，串口只有 `panic_v2`）；
+- 失败现场要保留活 AS，不能在失败瞬间 `exit_group` 把现场销毁。
+
+---
+
+## 2. E1：第一次把"物理帧内容本身错了"与"TLB 旧值"分开
+
+### 2.1 E1 做了什么
+- 诊断 worktree 改 `swap_islands`：失败时不退出，打印 `ISLAND_PARK`（含 id/what/page/
+  word/got/want/va）后全局置 park 标志，所有 worker 尽快停手并 park，保留进程/AS/页表。
+- 新增只读 kshell `ummu peek <tid> <va> [word]`：
+  - 遍历目标 AS 四级页表，打印 PML4E/PDPTE/PDE/PTE 原始值、present/user/rw/nx 等；
+  - 读取当前 PTE 指向的物理帧：前 8 个 u64、指定 word、整页 FNV；
+  - 读取该 VA 对应 chunk 元数据（order/state/flags/map_count/pin/borrow/real_address/
+    swap_area/swap_slot）；
+  - 页表项与物理帧读取前做窗口 + RAM 段校验，坏项 fail-safe 不解引用；
+  - 严格只读：不改 PTE/TLB、不 flush、不分配、不改变水位。
+
+### 2.2 E1 观测（5 轮 2 PASS / 3 FAIL，7 个失败事件）
+| 事件 | 关键观测 | 能推出什么 |
+|---|---|---|
+| r1 island1 anon order3 page=949 word=248 | `ummu peek` 读到物理帧 **word0..247 = page949，word248..511 = page941(page-8)**；整页 FNV 唯一匹配该切分 | **物理帧内容本身已错**（不是用户 TLB 旧值）；且是页内部分覆盖/撕裂，不是整页替换 |
+| r5 四岛 shared tmpfs order0 tag=0xa1 page=1120 | 失败帧整页 FNV 精确等于另一共享文件 tag=0xa0/page25 的 pattern；四岛共享同一物理帧，观测一致 | 错误发生在**共享物理帧内容层**，不是单个 AS 的 TLB；且 order0 4K 帧也中招 |
+| r2 两岛（page=25/page=897 word=0） | PARK got 恰为 `pat(page-8)`；但 `ummu peek` 显示 PTE→正确 chunk、帧 8 words + word0 + 整页 FNV 全等于期望 | **③候选**：可能是 stale TLB，也可能是读时在飞 DMA/帧随后被修正；不能只凭此定性 |
+| 其余 | ① PTE 指向错误 PFN/非本 chunk：0；④ poison/UAF：0；漂移/清理失败/HANG/PANIC：0 | 失败现场稳定、park 机制有效 |
+
+### 2.3 从 E1 到下一步的推理
+- **排除"只是 stale TLB"作为全部根因**：r1/r5 的 `ummu peek` 直接读物理帧也错，
+  TLB 残留无法让物理内存内容改变。
+- **排除"用户态程序自己算错/写错"（基本）**：期望 pattern 可独立复算；同一镜像在
+  `--no-swapon`、单岛 400MB、多轮 PASS 均正确；且 r5 四岛共享同一物理帧看到同一错内容。
+- **仍不能定位阶段**：只知道"读取失败时刻帧内容错误"，不知道错误是在 fill 后、swapout
+  写槽前/中、槽内容、swapin DMA、还是 swapin 后被覆盖。③候选也待解释。
+- 因此设计 E2-A：在 swap 四阶段和 NVMe 提交/完成记录指纹与命令字段，把"哪一阶段
+  首次偏离期望"钉出来。
+
+---
+
+## 3. E2-A：四阶段指纹，第一次看到"结构化错位"
+
+### 3.1 E2-A 做了什么
+- 在 `swap.cpp` 的 OUT_PRE（提交 DMA 前）、OUT_POST（wait 返回后）、IN_PRE（分配目标帧
+  后、提交前）、IN_POST（wait 返回后、提交前）记录：
+  - `area_id/base_slot/order/chunk_pa/状态`、段 `lba/paddr/bytes`；
+  - 每页：整页 FNV + 2×2KiB 子块 FNV + word0（单遍读，FNV 与 `ummu peek` 一致）。
+- 在 NVMe 提交/完成路径记录 `qid/slot/cid/lba/blocks/PRP1/PRP2/PRP list 前 8 项/status`。
+- 按 `(area, base_slot)` 关联四阶段与 out/in 双向 NVMe 绑定摘要。
+- 只读 kshell `ummu xlog <tid> <va> [max]` / `xlog pa` / `xlog self` 查询。
+- 对照：`xlog self ok=1`；`--no-swapon` 无 swap 记录；正常 `swapon` 对照四阶段 FNV/PRP
+  与期望一致。
+
+### 3.2 E2-A 观测（8 轮 3 PASS / 5 FAIL）
+- **r6（关键）**：目标 key `phase_mask=0xc partial_origin=1`，OUT_PRE/OUT_POST 因
+  `evicted_before_in` 缺失；`IN_PRE` 为无关旧内容；`IN_POST` **整个 order3 chunk** 为
+  `[page152, page145..151]`（offset0=本 chunk page152，正确；offset1..7=前一个 chunk
+  同偏移页 page145..151）；in `nvme_bind` LBA/PRP/status/seq 与目标帧自洽。
+- **r2**：目标帧整页精确等于另一岛 `tag0x40/page153` pattern；目标 key 缺失。
+- **r8**：业务上先出现 `checksum_changed` + `borrow_mismatch`；随后 `ummu xlog` 期间
+  kernel `#DF`（RIP 落在 `BCB_fnd_V5::idx_of` 序言写栈帧，cr2 在动态栈 guard 附近）。
+
+### 3.3 从 E2-A 得到的推理
+- **r6 说明错误在 IN_POST 之前已经存在**：IN_POST 是 swapin DMA 完成、提交前读目标帧，
+  已经是 `[152,145..151]`；IN_PRE 不同说明目标帧此前不是这个内容（不是目标帧本来
+  就带旧内容没被写）。
+- **r6 的形态与"slot 复用 + 只覆盖 page0"高度吻合**：如果旧 slot 里是前一个 chunk 的
+  8 页数据（`[144..151]`），而本次 swapout 只把 page0 写成新的 `page152`，slot 就变成
+  `[152,145..151]`；swapin 忠实读回即可。反之若 swapout 写对了 8 页而 swapin 只读
+  回 1 页，需要另解释。
+- **但这一轮不能下结论**，因为：
+  1. OUT 阶段被保留表淘汰（`key_victim_evictions` 大量非 0，根因是 16-way×512 set
+     集合碰撞 + 容量不足 + 完成 key 不回收），看不到 OUT_PRE/OUT_POST 是否已经对；
+  2. `ummu xlog` 在 16 KiB kshell 栈上栈溢出导致 r8 #DF，是**诊断命令 bug**，不是
+     9B-1 数据破坏证据；但它说明"观察者效应"能制造 panic，必须先修；
+  3. key 表丢失目标 key 时无法区分"swapout 前已错 / out DMA 期间错 / swapin 错"。
+- E2-A 的"诊断自身账目"也必须单独审计：
+  - 保留表淘汰 → 证据丢失（假 XLOG_MISS/PARTIAL 风险）；
+  - 并发的 key_index 开放寻址若无 CAS → 丢索引；
+  - bind submit/complete 并发若无 busy 重试 → 同 key 写两条半边记录；
+  - active 影子表 PRE/POST 不对称/并发 → `active_evictions/active_update_fail`。
+  这些都属于**诊断代码正确性问题**，与 9B-1 数据路径根因要分开记录，不能混为一谈。
+
+---
+
+## 4. E2-A2：修好诊断后第一次拿到完整四阶段 + 盘槽实证
+
+### 4.1 E2-A2 修正（都是诊断层，未改 swap/NVMe 业务顺序）
+- 栈修复：`cmd_ummu` 改 32B dispatcher，stat/inode 与 xlog 大 scratch 移静态 BSS；
+  `cmd_ummu_xlog` 896B、`peek` 640B，最坏调用链约 4.0–4.5KiB / 16KiB 栈；压力自检
+  20 次 xlog/peek/stat 全部成功（44–67ms），#DF 未再复现。
+- 保留表：16384 完整 key 池 + 开放寻址索引（CAS `0/2→3 writing` claim、写完 release
+  发布 state=1）、49152 bind 槽；活跃/未完成 key（无 IN_POST）永不淘汰，完成 key 全局
+  LRU；新增 `key_index_write_fail/evidence_risk/bind_retry/bind_split`；key_index 并发
+  CAS 与 bind busy 重试/复核防止分裂。
+- 冲突检查：明确降级为 `advisory=1`（无 release 生命周期 hook，历史复用可能误报），
+  不作为硬门禁。
+- 正常对照（xctl）：28 条门禁全过，四阶段/双向 bind/LBA/PRP/status 全部对拍一致；
+  `active_evictions=0/active_update_fail=0`、`key_victim_evictions=0`、`bind_evictions=0`。
+
+### 4.2 E2-A2 r1 观测（order3，3 岛同时 PARK，因 active 门禁停批）
+目标 key：`idx=13014 gen=13055 area=0 slot=0x5048 order=3 pages=8`，
+`phase_mask=0xf partial_origin=0 out_of_order=0 in_retry=0`，`match=frame_pa`；
+`out_pa=0x8600000`，`in_pa=0x52b8000`，段 `lba=0x85148 blocks=8 bytes=32768`。
+
+四阶段：
+
+| 阶段 | 结果 |
+|---|---|
+| OUT_PRE (gseq 58517) | 8 页全部匹配期望（page0..7 `page_fnv/s0/s1/word0` 全对） |
+| OUT_POST (gseq 58520) | 8 页全部匹配期望（与 OUT_PRE 相同） |
+| IN_PRE (gseq 74950) | 8 页均不匹配期望；page1 指纹等于旧 key idx5610 的 OUT 值（说明是复用帧旧内容） |
+| IN_POST (gseq 74977) | **page0 匹配期望**；**page1..7 全部全零 pattern**（`fnv=0x218035740d3f1b83`, `word0=0`） |
+
+- 当前 `ummu peek`：PTE→`frame_pa=0x52b9000`，present、chunk order3 resident；帧
+  `w0..w7=0`，`word0=0`，fnv=全零页 pattern；与 IN_POST 一致。
+- 双向 `nvme_bind`：
+  - out：qid/slot/lba=`0x85148`/blocks=8/pages=8/list_pages=1，`prp1=0x8600000(=out_pa)`，
+    `prp2` 非 0，`pl0..pl6=0x8601000..0x8607000`（顺序 7 个 list 项），`pl7=0`，
+    sub_seq/cmp_seq 均非 0，sub_status=cmp_status=0；
+  - in：同 LBA/blocks/pages，`prp1=0x52b8000(=in_pa)`，`prp2` 非 0，`pl0..pl6=
+    0x52b9000..0x52bf000`，sub/cmp status=0；
+  - 都 `retained=1`，无半边缺失/`BIND_SPLIT`。
+- 其他门禁：`used=13108`、`key_victim_evictions=0`、`evidence_risk=0`、
+  `key_update_fail=0`、`key_index_write_fail=0`、`bind_update_fail=0`、`bind_split=0`；
+  `active_evictions=1`、`active_update_fail=1`（诊断影子表异常，见 §5）。
+
+### 4.3 独立盘槽核对（复核组只读检查 r1 派生盘 qcow2）
+- 镜像逻辑块大小 4096B；swap 分区起点 LBA `0x80100`；目标 slot `0x5048` 对应
+  `LBA 0x80100 + 0x5048 = 0x85148`，与日志 bind lba 一致。
+- 读取该 LBA 起 8×4KiB：
+  - **page0**：首 qword 精确等于 r1 OUT_PRE/OUT_POST page0 的 `word0`，非零字节 4078；
+  - **page1..page7**：全零（非零字节均为 0）。
+- 与 IN_POST/peek 完全一致：**盘上该槽本身就是 page0 正确、page1..7 全零**。
+
+---
+
+## 5. 证据链逐步推导（r1 现场）
+
+### 5.1 逐步排除
+1. **源帧 fill/用户态写错？**
+   - OUT_PRE 与 OUT_POST 8 页均精确期望，且 fill 后/无 swap 对照正常 → 源帧正确。
+2. **swapout 期间源帧被并发改写？**
+   - OUT_PRE == OUT_POST == 期望，8 页无变化 → 源帧在提交前后未被改。
+3. **swapin 读错槽 / TLB 旧值 / 读时在飞 DMA？**
+   - 盘上目标槽 LBA 本身就是 page0 正确、page1..7 全零；IN_POST 与盘上一致；
+     in bind 的 LBA/PRP/status 自洽 → swapin 读到的是盘上真实内容，不是读错/旧 TLB。
+4. **目标帧被清零/覆盖（swapin 后）？**
+   - 盘上槽 page1..7 已为零，page0 仍正确；不是"目标帧被外部清零"能解释（否则盘上
+     仍应正确）。
+5. **swapout 多页写只落盘 page0？**
+   - 8 页 I/O = `PRP1`（page0）+ `PRP2` 指向 PRP List，list 0..6 指向 page1..7；
+     观测正好是"page0 正确、page1..7 全零"，与 PRP 列表 7 项失效/未见/被清零的结构
+     一一对应。
+   - out bind 中 `pl0..6` 在**提交返回后/完成时**读取是正确的，说明"完成时 list 页
+     内容正确"；但**不能证明设备取命令/取 list 时刻内容正确**（见 §6）。
+6. **slot 被另一写命令覆盖 page1..7？**
+   - 目前未见 LBA 重叠/同槽并发写证据（advisory conflicts=0，且无其他写记录指向该
+     slot 的 page1..7）；不能完全排除，需要下一轮 slot 所有权/写命令记录核对。
+
+### 5.2 与历史案例的统一（谨慎）
+- E2-A r6 `[page152, page145..151]`：若 slot 是复用旧 slot（前一任内容为 page144..151）
+  且本次 swapout 只覆盖 page0=page152 → 正好得到 r6 形态；与 r1"新/零 slot 只覆盖
+  page0 得 page0 正确 + page1..7 零"是同一机制的两种 slot 旧内容形态。
+- E1 r5 整页变成另一共享文件 pattern / E2-A r2 跨岛 page153：也可由 slot 复用后只覆盖
+  page0 或部分页、其余保留前一任内容解释；但"整页另一 pattern"也可能对应其他路径，
+  需 slot/LBA 记录佐证。
+- **E1 r1 页内 word248 分裂**（page949 前 248 字 + page941 后 264 字）**不能**由
+  "只写 page0"解释；它是页内 1984B 切分，仍应保留为独立子观察（可能是 DMA 部分写/
+  并发帧覆盖/UAF 等），不要强行并入主根因后关闭。
+
+### 5.3 当前主假设与强度
+**主假设（强证据，机制未定）**：swapout 的 8 页 NVMe 写命令在设备执行时只实际写入了
+PRP1 指向的 page0，PRP2 列表对应的 page1..7 未被有效写入（写零或未落盘）。
+
+**未区分的子机制**（按下一步如何反证排列）：
+1. **PRP List 页在设备取列表时刻内容不可见/为 0 或被改写**：列表页来自 FPA；虽然代码
+   顺序是 `build_PRP_root` 清零+填项 → `try_cmd_submit` 写 SQ → `sq_dorbell_write`
+   （有编译屏障 + doorbell 后 mfence），但当前记录点在提交返回后，无法证明设备看到
+   列表的瞬间内容；可能是 store 可见性/缓存/编译-QEMU 交互，或列表页被其他路径清零/
+   提前释放复用（UAF/双分配）。需门铃前快照 + 完成前复读 + FPA owner 记录。
+2. **命令提交并发/门铃顺序**：`try_cmd_submit` 在锁内写 SQ 与 tail，**锁外**写
+   doorbell；两个并发提交者可能把较小 tail 后写到 doorbell（tail 回退）或命令/列表
+   生命周期交错。需记录每次 doorbell 值/先后/同 SQ 并发与 SQ entry 前后快照。
+3. **PRP 根表/完成回收竞态**：`try_queue_one` 在 `try_cmd_submit` 返回后才写
+   `prp_table[slot]`；注释假设同一 bio 泵循环只在本线程 reap，但需核实在高并发/中断
+   路径下是否有别的上下文可能更早 reap 并 `destroy_PRP_root` 释放列表页（列表页被
+   清零/复用）。需记录列表页 alloc/free/owner 时间序。
+4. **slot/LBA 分配重叠或后台覆盖**：另一命令/写零覆盖同一 slot 的 page1..7；当前
+   advisory 冲突为 0 无直接证据，但缺生命周期严格过滤；需 slot 所有权/写命令全量核对。
+5. **设备/QEMU 模型 PRP2/多页写处理**：需阳性对照（直接构造 8 页写/读回校验）验证
+   基础命令路径；若门铃前 SQ/PRP 快照与完成前一致而盘仍只写 page0，则指向设备模型
+   或更早的命令字段构造。
+
+### 5.4 active 影子表异常（不是数据根因，但必须分清）
+- `active_pins=5043` 是 key 粒度（无 IN_POST 的活跃/未完成 key 数），不是
+  `g_active_seg[4096]` 的占用量，不能直接和 4096 对账。
+- `active_evictions=1` 表示某次 PRE 插入在 64 探测窗内找不到空/匹配槽，强制覆盖；
+  `active_update_fail=1` 表示某次插入/清除 BUSY/claim 失败或清除未命中。
+- 该影子表只服务 `ummu xlog` 绑定 NVMe 摘要，不参与 swap/NVMe/PTE 数据路径，因此不是
+  盘上数据损坏根因；但它触发派单硬门禁导致 r1 停批，下一轮前需修对称清除（PRE/POST
+  所有失败/回滚路径都清）并输出占用/clear_miss/busy/claim_fail 计数。
+- 本次 r1 因门禁停批，id1/id2 未做独立 peek/xlog，只能作为 id0 现场证据使用。
+
+---
+
+## 6. 相关代码路径（供复核时对照）
+
+> 行号会随提交漂移，以下以函数/文件为准。
+
+- `src/arch/x86_64/core_hardwares/NVMe/PRPs.cpp`
+  - `prp_list_page_zero`：分配 PRP list 页后整页清零；
+  - `prp_list_write_entry`：写 list 项（volatile 直写）；
+  - `build_PRP_root`：≥3 页时分配 list 页、清零、填 page1..N；
+  - `destroy_PRP_root`：完成回收时释放 list 页。
+- `src/arch/x86_64/core_hardwares/NVMe/nvme_gendisk_queue.cpp`
+  - `try_queue_one`：选择 qid、`build_PRP_root`、构造读/写命令（`NLB = count-1`,
+    `PRP1/PRP2`）、调用 `try_cmd_submit`；**提交成功返回后**才把 `prp` 写入
+    `ctrl_->prp_table[...]`。
+- `src/arch/x86_64/core_hardwares/NVMe/NVMe_interrupts.cpp`
+  - `try_cmd_submit`：`sq_lock` 内检查 state/flying、写 `sq_ring[cid]=cmd` + cid、
+    推进 `tail_idx`；**出锁后**调用 `sq_dorbell_write(qid, new_tail)`。
+- `src/arch/x86_64/core_hardwares/NVMe/NVMe_utils.cpp`
+  - `sq_dorbell_write`：编译屏障 → 写 doorbell → `mfence`（注意 mfence 在 doorbell
+    写之后；文档注释写的是"队列写 → 编译屏障 → doorbell → mfence"）。
+- `src/arch/x86_64/core_hardwares/NVMe/nvme_gendisk_reap.cpp`
+  - `try_reap`：检查 block token（完成谓词）、读 CQE/status、取 `prp_table[slot]`、
+    `destroy_PRP_root` 释放列表页、`release_cmd` 清槽。
+- `src/ummu/swap.cpp`（诊断 worktree `wp9b1-e2a2-diag` 中）
+  - `swapout_launch_`/`swapin_launch_` → `submit_all_` → 记录 OUT_PRE/IN_PRE → 提交；
+  - `swapout_wait`/`swapin_wait` → `wait_all_` 后记录 OUT_POST/IN_POST；
+  - `swap_diag_capture_internal`：记录阶段指纹/更新保留表/active 页索引；
+  - key 池/LRU/索引 CAS/bind 并发控制、active 影子表（仅诊断）。
+- 关键代码事实与待证：
+  1. PRP list 写先于 `try_cmd_submit`/doorbell（代码顺序看似正确），但**设备实际
+     看到 list 的时刻**未被记录；
+  2. `mfence` 位于 doorbell 写之后；x86 TSO 通常保证 store-store 序，但 MMIO/UC 与
+     并发门铃/内存可见性是否在 KVM 下存在问题需以门铃前快照实测；
+  3. `prp_table` 在提交返回后写；回收依赖"只有提交线程 reap"，需验证并发/完成时序；
+  4. `try_cmd_submit` doorbell 在 `sq_lock` 外，多个提交者同 SQ 时门铃写顺序理论上
+     可能乱序（tail 回退/交错），是独立的提交层候选。
+
+---
+
+## 7. 目前能写/不能写进结论的内容
+
+### 7.1 已证
+- 失败页在读取时刻的**物理帧内容**可以确实错误（E1 r1/r5 peek 直接读物理帧；E2-A2 r1
+  盘槽与 peek/IN_POST 一致）。
+- E2-A2 r1 目标 chunk：源帧在 swapout 前/提交后均正确；目标 LBA 盘上内容 page0 正确、
+  page1..7 全零；swapin 后目标帧与盘上一致。
+- `ummu xlog` 栈溢出（E2-A r8 #DF）是诊断 bug，不是 9B-1 数据损坏证据；E2-A2 修复后
+  压力自检不再复现。
+- active 影子表异常是诊断表自身事件，非数据路径根因；`active_pins` 与 4096 表无对账关系。
+- 诊断保留表/索引/bind/冲突检查有各自并发/语义坑，必须与数据根因分开记录。
+
+### 7.2 强指向但未最终证明
+- 主假设：swapout 的 8 页 NVMe 写只落盘 page0，PRP2 list 对应 page1..7 未生效/被清零/
+  未写。
+- 尚不能区分：PRP list 可见性/时序、PRP list 页 FPA 生命周期/UAF、SQ 命令/门铃并发、
+  slot/LBA 覆盖、QEMU/设备模型 PRP2 行为。
+
+### 7.3 仍未纳入主链的独立观察
+- E1 r1 页内 word248 分裂（部分写或并发帧覆盖/UAF）。
+- E1 r2 / E2-A 某些“walk+帧正确但 PARK 旧值”的使用态现象（stale TLB vs 延迟完成，候选）。
+- E2-A r2 跨岛 page153 整页（可由 slot 复用+只写 page0 解释，但缺 LBA/slot 记录直接对拍）。
+
+---
+
+## 8. 下一轮如何反证/收敛（E3 草图，尚未放行）
+
+前置：
+1. 修 active 影子表：PRE/POST 对称清除（含失败/回滚路径）、增加 occupancy/clear_miss/
+   busy/claim_fail 计数；`active_pins` 口径说明。
+2. 保留每轮派生盘 qcow2 并提供宿主只读槽位提取脚本（不再依赖 `/tmp` 偶然存在）。
+
+NVMe 诊断增强（仅诊断记录，不改业务顺序）：
+1. **doorbell 前快照**：在 `try_cmd_submit` 写 `sq_ring[cid]` 后、`sq_dorbell_write`
+   前，记录命令 `NLB/PRP1/PRP2/SLBA/NSID` 实际值、PRP list 前 8 项+校验和/哨兵、
+   `list_pa` 及 FPA 分配 owner/seq。
+2. **门铃后/完成前复读**：提交返回后、完成 `try_reap` 前复读该 SQ 槽与 PRP list，
+   比较是否变化（被清零/改写/复用）。
+3. **FPA 4K/32K owner 记录**：覆盖 PRP list 页的 alloc/free/双分配/提前释放（可先做
+   轻量 owner 表或只针对 list 页）。
+4. **同 SQ 并发门铃记录**：记录每次 doorbell 的 `qid/tail 值/顺序/tid/cpu` 与
+   `sq_lock` 内 `tail_idx`；检查是否出现 tail 回退/乱序。
+5. 阳性对照：同镜像直接构造 8 页写→读回校验（不经过 swap）验证基础多页 PRP 路径；
+   xctl 正常对照四阶段/双向 bind/门铃前后快照一致、active 门禁全 0。
+
+判定分支：
+- 门铃前 SQ/PRP 正确且完成前未变，但盘槽仍只写 page0 → 设备/QEMU PRP2/多页写执行问题
+  （可做单变量 `mfence` 位置或命令字段对比，先取证后改行为）；
+- 门铃前正确但完成前 list 被清零/改写 → PRP list 页生命周期/FPA 复用/UAF；
+- 门铃前 SQ NLB/PRP2 或 list 已错 → 命令构造/提交竞态/门铃乱序；
+- 盘槽被另一 LBA/命令覆盖 → slot allocator/LBA 重叠；
+- 每轮仍按 4–8 轮、目标 ≥2 个完整 PARK + 盘槽提取；任何 PANIC/xlog 超时/硬门禁异常
+  立即停手保存现场。
+
+---
+
+## 9. 证据索引（仅路径，不入 git）
+
+- 基线复测：`real_mechain_test/logs/raw/20261223-193902_wp9b1_kvm_baseline_head/`
+- E1：`real_mechain_test/logs/raw/20261223-201332_wp9b1_kvm_e1_diag/`
+- E2-A：`real_mechain_test/logs/raw/20261223-213436_wp9b1_kvm_e2a_diag/`
+- E2-A2：`real_mechain_test/logs/raw/20261223-224857_wp9b1_kvm_e2a2_diag/`
+  - r1 现场：`round_r1/`（PARK 原文、peek、`180_scene_id0_xlog_tid_*.out`、
+    `xlog_gates.log`、driver/serial）；控制：`round_xctl/`、`round_smoke/`
+  - r1 派生盘：`/tmp/opencode/wp9b1-e2a2-r1/A.work.qcow2`（临时路径，后续需归档）
+- 上一轮失败教训：`real_mechain_test/logs/raw/20261222_wp9b1_kvm_*`、
+  `20261223_wp9b1_kvm_*`（见 lessons §4）
+- 诊断 worktree（临时，不入 git，重启可能丢）：
+  `/tmp/opencode/wp9b1-e1-diag`、`/tmp/opencode/wp9b1-e2a-diag`、
+  `/tmp/opencode/wp9b1-e2a2-diag`；对应 diff 已复制进各自证据目录。
+- kernel 文档：`vfs_0.2.3_phase9_9b1_diagnosis_draft.md`（总览/实验矩阵）、
+  `vfs_0.2.3_phase9_9b1_investigation_lessons_draft.md`（失败教训）、
+  `vfs_0.2.3_phase9_anomalies_draft.md`（实机第一路异常）、
+  `vfs_0.2.3_phase9_lpvice_draft.md`（角色/流程）。
+
+---
+
+## 10. 复核清单（给人类监制逐条挑刺用）
+
+1. E1 是否真的排除了"只是 TLB"？r1/r5 的 `peek` 读取路径有没有可能本身读错物理帧？
+   （窗口/RAM 校验、PTE walk 与用户读地址是否同一 AS/tid；E1 报告有链式核对。）
+2. E2-A2 r1 的盘槽读取是否可能读到被 QEMU 缓存/未 flush 的中间态？qcow2 读取时点、
+   文件时间戳、与 QEMU 退出关系是否需要更严格确认？
+3. "page0 正确、page1..7 全零"与 PRP1+PRP2 list 的结构对应是强线索还是巧合？有没有
+   其他机制（slot 被另一命令写零、slot 释放清零、QEMU 异步 flush 顺序）能造出同样形态？
+4. `sq_dorbell_write` 的 mfence 在 doorbell 后是否足够？x86 TSO 下是否仍可能让设备
+   早于 PRP list 看到 doorbell（MMIO/UC、QEMU/KVM 内存模型）？门铃前快照能否证明。
+5. `prp_table` 在提交返回后写是否真安全？是否可能被其余上下文提前 `try_reap`？
+6. `try_cmd_submit` 锁外 doorbell 的并发乱序是否可能导致命令重复/错位？与 r1 形态是否
+   吻合（还是另一个独立 bug）？
+7. active 影子表异常是否可能反向影响业务（本设计声称仅诊断只读影子表，需确认没有写
+   任何业务结构/锁/共享缓存行假共享导致时序扰动）。
+8. 诊断观测本身（FNV 读取 4 次整帧、1–32MiB BSS、每阶段 FNV 循环）是否改变失败率/
+   时序？对照数据（xctl/E1/E2-A/E2-A2 失败率 ~60%）是否足够说明未显著改变？
