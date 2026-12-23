@@ -388,9 +388,12 @@ const kshell_v2_help_t g_help_texts[] = {
     { "ummu",
       "ummu stat\n"
       "ummu inode [<ino>]\n"
+      "ummu peek <tid> <va> [word]\n"
       "  示例: ummu stat\n"
-      "  示例: ummu inode 42",
-      "只读 UMMU 宿主/页树诊断（0.2.3 阶段 9C，SAFE，不改 ABI/锁）：\n"
+      "  示例: ummu inode 42\n"
+      "  示例: ummu peek 1234 0x7f0000000000\n"
+      "  示例: ummu peek 1234 0x7f0000000000 216",
+      "只读 UMMU 宿主/页树/失败现场诊断（0.2.3 阶段 9C，SAFE，不改 ABI/锁）：\n"
       "  · stat：经 content_tree 存活链短快照（ummu_tree_registry_scan 取宿主\n"
       "    临时引用）聚合各 klass(anon/private/inode/block) 的 host 数与 chunk\n"
       "    状态计数（resident/swapped/faulting/borrowed）及 pin/borrow/map/\n"
@@ -399,8 +402,24 @@ const kshell_v2_help_t g_help_texts[] = {
       "    精确匹配该 inode（不满足异常条件也显示；找不到打印 not found）。\n"
       "  · 明细字段：ino/mode/nlink/i_count/i_size/host.refcount/dying/\n"
       "    private_files/resident/swapped/busy/faulting/borrowed/pin/borrow/map/on_dma。\n"
+      "  · peek <tid> <va> [word]（失败现场取证）：按 tid 解析用户进程（打印\n"
+      "    leader/pid），只读输出该 va 的 pml4e/pdpte/pde/pte 原始十六进制项、\n"
+      "    present/large/page_size/bad_table 与 user/rw/nx/pwt/pcd/accessed/dirty/\n"
+      "    global 位；present 时输出 pfn/pa/frame_pa/offset/word，并经内核主窗口\n"
+      "    直映射读该物理帧：w0..w7、指定 word（默认 0，范围 0..511）的 64 位值\n"
+      "    与整页 FNV-1a（u64 混合）；随后输出该 VA 命中的 iv/binding/chunk 只读\n"
+      "    元数据（host_off/chunk_off/order/state/flags/map_count/pin_count/\n"
+      "    borrow_count/real_address；SWAPPED 时附 swap_area/swap_slot）。\n"
+      "    va 必须落在用户低半区；tid 不存在 -ESRCH，非用户任务/参数非法 -EINVAL。\n"
+      "    每级页表读取与物理帧读取都先经 phymem_segments RAM 段判定，越界/\n"
+      "    MMIO/洞不解引用（frame_read=unavailable 或 bad_table=1）。\n"
+      "    页表缺项/大页如实打印 present=0 或 large=1 并返回 0，不崩溃不 panic。\n"
+      "    严格只读：不改 PTE/TLB、不做临时映射、不分配、不唤醒 kswapd。\n"
+      "    仅对存活 / 已 park 或 hold 中 tid 调用（依赖 kshell 串行收尸前提，\n"
+      "    不保证与并发 reap 竞争安全；与 wait/kill 相同边界）。\n"
       "  · 锁纪律：遍历/快照持 host.lock 只拷字段，打印在锁外；i_lock 与 host.lock\n"
-      "    不嵌套；不睡眠、不修改任何状态。" },
+      "    不嵌套；peek 复用 vm.lock(read) > host.lock 既有锁序与 AS 读锁。\n"
+      "    查询不修改任何状态，不睡眠。" },
 
     { "kswapd",
       "kswapd [start|stat]\n"

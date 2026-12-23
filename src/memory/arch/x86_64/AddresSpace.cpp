@@ -8,6 +8,7 @@
 #include "memory/pgtable_page.h"
 #include "linker_symbols.h"
 #include "util/OS_utils.h"
+#include "arch/x86_64/mem_init.h"
 #include "log/printk.h"
 #include <arch/x86_64/cpuid_intel.h>
 #include "arch/x86_64/abi/GS_complex.h"
@@ -251,6 +252,105 @@ bool AddressSpace::tlb_on_clear()
     uint64_t old = __atomic_fetch_and(&tlb_holding_bitmap[w], ~b,
                                       __ATOMIC_SEQ_CST);
     return (old & b) != 0;
+}
+
+int AddressSpace::peek_low_half_va(vaddr_t vaddr, vm_peek_result_t* out)
+{
+    if (out == nullptr) return -EINVAL;
+    *out = vm_peek_result_t{};
+    if (pglv_4_or_5 != PAGE_TBALE_LV::LV_4) return -EOPNOTSUPP;
+    if (vaddr >= PAGE_LV4_USERSPACE_SIZE) return -EINVAL;
+
+    const uint16_t pml4_idx  = (uint16_t)((vaddr >> 39) & 0x1FF);
+    const uint16_t pdpte_idx = (uint16_t)((vaddr >> 30) & 0x1FF);
+    const uint16_t pde_idx   = (uint16_t)((vaddr >> 21) & 0x1FF);
+    const uint16_t pte_idx   = (uint16_t)((vaddr >> 12) & 0x1FF);
+
+    spinrwlock_interrupt_about_read_guard lock_guard(lock);
+
+    const uint64_t win_lo = Kspace_phyaddr_access_window.pbase();
+    const uint64_t win_bytes = Kspace_phyaddr_access_window.byte_cnt();
+    auto safe_read = [&](uint64_t pa, uint64_t* raw_out) -> bool {
+        if (main_window_vbase == 0 || win_bytes < 8 ||
+            pa < win_lo || pa > win_lo + win_bytes - 8) {
+            return false;
+        }
+        /* SHOULD-FIX-2：按既有 RAM 段表确认目标 4K 页落在可直读 RAM 段内；
+         * 越界/MMIO/洞则不解引用，由调用方按坏页表项处理。 */
+        if (!phys_range_is_dumpable_ram(pa & ~0xFFFull, 4096ull))
+            return false;
+        *raw_out = PHYACC_READU64(pa);
+        return true;
+    };
+
+    uint64_t pml4_raw = 0;
+    if (!safe_read(pml4_phybase +
+                       (uint64_t)pml4_idx * sizeof(PageTableEntryUnion),
+                   &pml4_raw)) {
+        out->bad_table = 1;
+        return 0;
+    }
+    out->pml4e = pml4_raw;
+    out->have_pml4e = 1;
+    if ((pml4_raw & PageTableEntry::P_MASK) == 0) return 0;
+
+    const phyaddr_t pdpt_base = pml4_raw & PML4E::ADDR_MASK;
+    uint64_t pdpte_raw = 0;
+    if (!safe_read(pdpt_base +
+                       (uint64_t)pdpte_idx * sizeof(PageTableEntryUnion),
+                   &pdpte_raw)) {
+        out->bad_table = 1;
+        return 0;
+    }
+    out->pdpte = pdpte_raw;
+    out->have_pdpte = 1;
+    if ((pdpte_raw & PageTableEntry::P_MASK) == 0) return 0;
+    if ((pdpte_raw & PDPTE::PS_MASK) != 0) {
+        out->present = 1;
+        out->large = 1;
+        out->page_size_log2 = 30;
+        out->paddr = (pdpte_raw & PDPTE::ADDR_1GB_MASK) |
+                     (vaddr & ((1ull << 30) - 1ull));
+        return 0;
+    }
+
+    const phyaddr_t pd_base = pdpte_raw & PDPTE::ADDR_PD_MASK;
+    uint64_t pde_raw = 0;
+    if (!safe_read(pd_base +
+                       (uint64_t)pde_idx * sizeof(PageTableEntryUnion),
+                   &pde_raw)) {
+        out->bad_table = 1;
+        return 0;
+    }
+    out->pde = pde_raw;
+    out->have_pde = 1;
+    if ((pde_raw & PageTableEntry::P_MASK) == 0) return 0;
+    if ((pde_raw & PDE::PS_MASK) != 0) {
+        out->present = 1;
+        out->large = 1;
+        out->page_size_log2 = 21;
+        out->paddr = (pde_raw & PDE::ADDR_2MB_MASK) |
+                     (vaddr & ((1ull << 21) - 1ull));
+        return 0;
+    }
+
+    const phyaddr_t pt_base = pde_raw & PDE::ADDR_PT_MASK;
+    uint64_t pte_raw = 0;
+    if (!safe_read(pt_base +
+                       (uint64_t)pte_idx * sizeof(PageTableEntryUnion),
+                   &pte_raw)) {
+        out->bad_table = 1;
+        return 0;
+    }
+    out->pte = pte_raw;
+    out->have_pte = 1;
+    if ((pte_raw & PageTableEntry::P_MASK) == 0) return 0;
+
+    out->present = 1;
+    out->large = 0;
+    out->page_size_log2 = 12;
+    out->paddr = (pte_raw & PTE::ADDR_MASK) | (vaddr & 0xFFFull);
+    return 0;
 }
 
 int AddressSpace::vaddr_to_paddr(vaddr_t vaddr, phyaddr_t* out_paddr)

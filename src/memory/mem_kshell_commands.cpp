@@ -22,6 +22,11 @@
 #include "memory/pgtable_page.h"
 #include "memory/vm_stat.h"
 #include "memory/vm_pressure.h"
+#include "memory/main_phyaddr_access_window.h"
+#include "arch/x86_64/mem_init.h"
+#include "Scheduler/task_pool.h"
+#include "Scheduler/task.h"
+#include "Scheduler/process.h"
 #include "ummu/kswapd.h"
 #include "ummu/ummu.h"
 #include "vfs/inode.h"
@@ -913,11 +918,343 @@ static void ummu_print_inode(exec_log_slice& out, const ummu_inode_diag_t& d)
               (unsigned long long)d.chunks.on_dma);
 }
 
-int cmd_ummu(const line_t* line, exec_log_slice& out)
+/* ── ummu peek（只读失败现场取证）───────────────────────────────
+ * `ummu peek <tid> <va> [word]`：解析 tid → 用户进程（leader/pid）→ AS/VM，
+ * 只读快照该 VA 的四级原始页表项、命中物理帧的 8 个 u64 / 指定 word / 整页
+ * FNV，以及（若可得）对应 interval/binding/chunk 元数据。
+ *
+ * 只读/扰动口径：
+ *   · 页表 walk 走 AddressSpace::peek_low_half_va（AS 读锁内快照原始项，
+ *     不改 PTE/TLB、不拍 shootdown、不分配）；
+ *   · 每一级页表读取与物理帧读取都经 phymem_segments 的 RAM 段判定
+ *     （mem_type_is_dumpable_ram），越界/MMIO/洞不解引用；
+ *   · 物理帧读取走内核 [0, dram_top) 主窗口直映射（PHYACC_VA），不做临时映射、
+ *     不动内核 VM 表/页表、不分配；
+ *   · UMMU 元数据在 vm.lock(read) → host.lock 既有锁序内只拷贝字段；
+ *     不取新锁、不调用 FPA/AS/回收路径、不分配；
+ *   · 打印全部在锁外完成；不修改目标进程任何状态。
+ *   · 仅对存活 / 已 park / hold 中 tid 调用（依赖 kshell 串行收尸，复用
+ *     wait/kill 前提；不保证与并发 reap 竞争安全）。
+ */
+struct ummu_peek_meta_t {
+    /* 仅应查询存活 / 已 park / hold 中的 tid：依赖 kshell 串行收尸前提，
+     * 不保证与并发 reap 竞争安全（与 wait/kill 相同边界）。 */
+    uint8_t have_iv = 0;
+    uint8_t have_binding = 0;
+    uint8_t have_chunk = 0;
+    uint64_t iv_vbase = 0;
+    uint64_t iv_vend = 0;
+    pgaccess iv_prot{};
+    uint64_t b_vbase = 0;
+    uint64_t b_bytes = 0;
+    uint64_t b_host_off = 0;
+    pgaccess b_prot{};
+    uint8_t host_klass = 0;
+    uint64_t host_off = 0;
+    uint64_t chunk_off = 0;
+    uint8_t order = 0;
+    uint8_t state = 0;
+    uint16_t flags = 0;
+    uint32_t map_count = 0;
+    uint32_t pin_count = 0;
+    uint32_t borrow_count = 0;
+    uint64_t real_address = 0;
+};
+
+static void ummu_peek_snapshot_meta(process_vm_table* vm, uint64_t va,
+                                    ummu_peek_meta_t* m)
+{
+    if (vm == nullptr || m == nullptr) return;
+    *m = ummu_peek_meta_t{};
+    const uint64_t va_page = va & ~0xFFFull;
+
+    spinrwlock_interrupt_about_read_guard vmg(vm->lock);
+    ummu_interval_t* iv = vm->find_by_vaddr(va);
+    if (iv == nullptr) return;
+
+    m->have_iv = 1;
+    m->iv_vbase = iv->vbase;
+    m->iv_vend = iv->vend;
+    m->iv_prot = iv->prot;
+
+    binding_t* b = iv->find_binding(va);
+    if (b == nullptr || b->host == nullptr) return;
+    m->have_binding = 1;
+    m->b_vbase = b->vbase;
+    m->b_bytes = b->bytes;
+    m->b_host_off = b->host_off;
+    m->b_prot = b->prot;
+
+    content_host_t* host = b->host;
+    m->host_klass = static_cast<uint8_t>(host->klass);
+    m->host_off = b->host_off + (va_page - b->vbase);
+
+    {
+        spinlock_interrupt_about_guard hg(host->lock);
+        uint64_t chunk_off = 0;
+        chunk* c = content_host_tree(host)->pages.find_with_key(m->host_off,
+                                                                &chunk_off);
+        if (c == nullptr) return;
+        m->have_chunk = 1;
+        m->chunk_off = chunk_off;
+        m->order = c->order();
+        m->state = static_cast<uint8_t>(c->state());
+        m->flags = c->flags();
+        m->map_count = c->map_count;
+        m->pin_count = c->pin_count;
+        m->borrow_count = c->borrow_count;
+        m->real_address = c->real_address;
+    }
+}
+
+static int cmd_ummu_peek(const line_t* line, exec_log_slice& out)
+{
+    uint64_t tid = 0;
+    uint64_t va = 0;
+    uint64_t word = 0;
+    if (line == nullptr ||
+        (line->token_count != 4 && line->token_count != 5) ||
+        !token_to_uint64(line->tokens[2], &tid) ||
+        !token_to_uint64(line->tokens[3], &va) ||
+        (line->token_count == 5 && !token_to_uint64(line->tokens[4], &word))) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] Usage: ummu peek <tid> <va> [word]\n");
+        return -EINVAL;
+    }
+    if (word >= 512) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] ummu peek: word=%llu out of 4K page (0..511)\n",
+                  (unsigned long long)word);
+        return -EINVAL;
+    }
+
+    int find_rc = 0;
+    task* t = task_pool::get_by_tid(tid, find_rc);
+    if (t == nullptr) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] ummu peek: tid=%llu not found rc=%d\n",
+                  (unsigned long long)tid, find_rc);
+        return find_rc < 0 ? find_rc : -ESRCH;
+    }
+    process* p = (t->uctx != nullptr) ? t->uctx->proc : nullptr;
+    if (p == nullptr || p->as == nullptr || p->vm == nullptr) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] ummu peek: tid=%llu is not a user process\n",
+                  (unsigned long long)tid);
+        return -EINVAL;
+    }
+    if (va >= USER_VA_ARENA_TOP) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] ummu peek: va=0x%llx outside user low half\n",
+                  (unsigned long long)va);
+        return -EINVAL;
+    }
+
+    const uint64_t leader_tid = p->pid;
+    AddressSpace* as = p->as;
+    process_vm_table* vm = p->vm;
+    const uint64_t page_va = va & ~0xFFFull;
+    const uint64_t page_off = va & 0xFFFull;
+
+    vm_peek_result_t walk{};
+    const int wrc = as->peek_low_half_va(va, &walk);
+    if (wrc < 0) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] ummu peek: page-table walk failed rc=%d\n", wrc);
+        return wrc;
+    }
+
+    ummu_peek_meta_t meta{};
+    ummu_peek_snapshot_meta(vm, va, &meta);
+
+    /* 若命中 present 叶子，经主窗口直映射只读整页 4K：
+     *   · 取 w0..w7 与指定 word（默认 0）；
+     *   · 计算整页 FNV-1a（u64 混合）供与 swap_islands 期望页对拍；
+     *   · RAM 段表 + 主窗口边界双检查，越界/MMIO/洞一律不解引用。 */
+    const uint64_t frame_pa = walk.paddr & ~0xFFFull;
+    uint64_t frame_words[8] = {};
+    uint64_t word_val = 0;
+    uint64_t frame_fnv = 1469598103934665603ull;
+    bool frame_ok = false;
+    if (walk.present) {
+        const uint64_t wlo = Kspace_phyaddr_access_window.pbase();
+        const uint64_t wbytes = Kspace_phyaddr_access_window.byte_cnt();
+        if (main_window_vbase != 0 && wbytes >= 4096 &&
+            frame_pa >= wlo && frame_pa <= wlo + wbytes - 4096 &&
+            phys_range_is_dumpable_ram(frame_pa, 4096)) {
+            const volatile uint64_t* ptr =
+                reinterpret_cast<const volatile uint64_t*>(
+                    main_window_vbase + frame_pa);
+            for (uint32_t i = 0; i < 512; ++i) {
+                const uint64_t v = ptr[i];
+                if (i < 8) frame_words[i] = v;
+                if ((uint64_t)i == word) word_val = v;
+                frame_fnv = (frame_fnv ^ v) * 1099511628211ull;
+            }
+            frame_ok = true;
+        }
+    }
+
+    out.print(klog::level::INFO,
+              "ummu peek tid=%llu leader=%llu pid=%llu as=0x%llx "
+              "root=0x%llx va=0x%llx page_va=0x%llx offset=0x%llx\n",
+              (unsigned long long)tid,
+              (unsigned long long)leader_tid,
+              (unsigned long long)p->pid,
+              (unsigned long long)(uint64_t)as,
+              (unsigned long long)as->get_root_table_phybase(),
+              (unsigned long long)va,
+              (unsigned long long)page_va,
+              (unsigned long long)page_off);
+
+    out.print(klog::level::INFO,
+              "ummu peek tid=%llu pml4e=0x%016llx pdpte=0x%016llx "
+              "pde=0x%016llx pte=0x%016llx\n",
+              (unsigned long long)tid,
+              (unsigned long long)walk.pml4e,
+              (unsigned long long)walk.pdpte,
+              (unsigned long long)walk.pde,
+              (unsigned long long)walk.pte);
+
+    uint64_t leaf_raw = 0;
+    if (walk.present) {
+        if (walk.page_size_log2 == 12) leaf_raw = walk.pte;
+        else if (walk.page_size_log2 == 21) leaf_raw = walk.pde;
+        else if (walk.page_size_log2 == 30) leaf_raw = walk.pdpte;
+    }
+    out.print(klog::level::INFO,
+              "ummu peek tid=%llu present=%u large=%u page_size=%llu "
+              "bad_table=%u levels=%u%u%u%u user=%u rw=%u nx=%u pwt=%u pcd=%u "
+              "accessed=%u dirty=%u global=%u\n",
+              (unsigned long long)tid,
+              (unsigned)walk.present,
+              (unsigned)walk.large,
+              (unsigned long long)(walk.page_size_log2 == 0
+                                       ? 0ull
+                                       : (1ull << walk.page_size_log2)),
+              (unsigned)walk.bad_table,
+              (unsigned)walk.have_pml4e,
+              (unsigned)walk.have_pdpte,
+              (unsigned)walk.have_pde,
+              (unsigned)walk.have_pte,
+              (unsigned)((leaf_raw & PageTableEntry::US_MASK) != 0),
+              (unsigned)((leaf_raw & PageTableEntry::RW_MASK) != 0),
+              (unsigned)((leaf_raw & PageTableEntry::XD_MASK) != 0),
+              (unsigned)((leaf_raw & PageTableEntry::PWT_MASK) != 0),
+              (unsigned)((leaf_raw & PageTableEntry::PCD_MASK) != 0),
+              (unsigned)((leaf_raw & PageTableEntry::A_MASK) != 0),
+              (unsigned)((leaf_raw & PDE::D_MASK) != 0),
+              (unsigned)((leaf_raw & PDE::G_MASK) != 0));
+
+    if (walk.present) {
+        out.print(klog::level::INFO,
+                  "ummu peek tid=%llu pfn=0x%llx pa=0x%llx frame_pa=0x%llx "
+                  "offset=0x%llx word=%llu\n",
+                  (unsigned long long)tid,
+                  (unsigned long long)(walk.paddr >> 12),
+                  (unsigned long long)walk.paddr,
+                  (unsigned long long)frame_pa,
+                  (unsigned long long)page_off,
+                  (unsigned long long)word);
+        if (frame_ok) {
+            out.print(klog::level::INFO,
+                      "ummu peek tid=%llu frame=w0:0x%016llx w1:0x%016llx "
+                      "w2:0x%016llx w3:0x%016llx w4:0x%016llx "
+                      "w5:0x%016llx w6:0x%016llx w7:0x%016llx\n",
+                      (unsigned long long)tid,
+                      (unsigned long long)frame_words[0],
+                      (unsigned long long)frame_words[1],
+                      (unsigned long long)frame_words[2],
+                      (unsigned long long)frame_words[3],
+                      (unsigned long long)frame_words[4],
+                      (unsigned long long)frame_words[5],
+                      (unsigned long long)frame_words[6],
+                      (unsigned long long)frame_words[7]);
+            out.print(klog::level::INFO,
+                      "ummu peek tid=%llu word=%llu word_val=0x%016llx "
+                      "fnv=0x%016llx\n",
+                      (unsigned long long)tid,
+                      (unsigned long long)word,
+                      (unsigned long long)word_val,
+                      (unsigned long long)frame_fnv);
+        } else {
+            out.print(klog::level::WARNING,
+                      "ummu peek tid=%llu frame_pa=0x%llx frame_read=unavailable\n",
+                      (unsigned long long)tid,
+                      (unsigned long long)frame_pa);
+        }
+    }
+
+    if (!meta.have_iv) {
+        out.print(klog::level::INFO,
+                  "ummu peek tid=%llu map=none\n",
+                  (unsigned long long)tid);
+    } else if (!meta.have_binding) {
+        out.print(klog::level::INFO,
+                  "ummu peek tid=%llu iv=0x%llx-0x%llx iv_prot=%u%u%u%u "
+                  "map_binding=none\n",
+                  (unsigned long long)tid,
+                  (unsigned long long)meta.iv_vbase,
+                  (unsigned long long)meta.iv_vend,
+                  (unsigned)meta.iv_prot.is_readable,
+                  (unsigned)meta.iv_prot.is_writeable,
+                  (unsigned)meta.iv_prot.is_executable,
+                  (unsigned)meta.iv_prot.is_kernel);
+    } else if (!meta.have_chunk) {
+        out.print(klog::level::INFO,
+                  "ummu peek tid=%llu iv=0x%llx-0x%llx b=0x%llx-0x%llx "
+                  "b_host_off=0x%llx host_klass=%u host_off=0x%llx chunk=none\n",
+                  (unsigned long long)tid,
+                  (unsigned long long)meta.iv_vbase,
+                  (unsigned long long)meta.iv_vend,
+                  (unsigned long long)meta.b_vbase,
+                  (unsigned long long)(meta.b_vbase + meta.b_bytes),
+                  (unsigned long long)meta.b_host_off,
+                  (unsigned)meta.host_klass,
+                  (unsigned long long)meta.host_off);
+    } else {
+        uint8_t swap_area = 0xFFu;
+        uint64_t swap_slot = 0;
+        if (meta.state == (uint8_t)ummu::chunk_state::swapped) {
+            swap_area = static_cast<uint8_t>((meta.real_address >> 56) & 0xFFu);
+            swap_slot = meta.real_address & ((1ull << 56) - 1ull);
+        }
+        out.print(klog::level::INFO,
+                  "ummu peek tid=%llu iv=0x%llx-0x%llx b=0x%llx-0x%llx "
+                  "b_host_off=0x%llx host_klass=%u host_off=0x%llx "
+                  "chunk_off=0x%llx order=%u state=%u flags=0x%x "
+                  "map_count=%u pin_count=%u borrow_count=%u "
+                  "real_address=0x%llx swap_area=%u swap_slot=%llu\n",
+                  (unsigned long long)tid,
+                  (unsigned long long)meta.iv_vbase,
+                  (unsigned long long)meta.iv_vend,
+                  (unsigned long long)meta.b_vbase,
+                  (unsigned long long)(meta.b_vbase + meta.b_bytes),
+                  (unsigned long long)meta.b_host_off,
+                  (unsigned)meta.host_klass,
+                  (unsigned long long)meta.host_off,
+                  (unsigned long long)meta.chunk_off,
+                  (unsigned)meta.order,
+                  (unsigned)meta.state,
+                  (unsigned)meta.flags,
+                  (unsigned)meta.map_count,
+                  (unsigned)meta.pin_count,
+                  (unsigned)meta.borrow_count,
+                  (unsigned long long)meta.real_address,
+                  (unsigned)swap_area,
+                  (unsigned long long)swap_slot);
+    }
+    return 0;
+}
+
+/* stat/inode 查询体独立成函数：其 ~6.7 KiB 栈帧只在 stat/inode 路径付出，
+ * 不让只读 peek 路径（cmd_ummu_peek 仅 ~0.5 KiB 帧）连带承担。 */
+static int cmd_ummu_query(const line_t* line, exec_log_slice& out)
 {
     if (line == nullptr || line->token_count < 2) {
         out.print(klog::level::ERROR,
-                  "[ERROR] Usage: ummu stat | ummu inode [<ino>]\n");
+                  "[ERROR] Usage: ummu stat | ummu inode [<ino>] | "
+                  "ummu peek <tid> <va> [word]\n");
         return -EINVAL;
     }
     bool stat_mode = false;
@@ -936,7 +1273,8 @@ int cmd_ummu(const line_t* line, exec_log_slice& out)
         }
     } else {
         out.print(klog::level::ERROR,
-                  "[ERROR] Usage: ummu stat | ummu inode [<ino>]\n");
+                  "[ERROR] Usage: ummu stat | ummu inode [<ino>] | "
+                  "ummu peek <tid> <va> [word]\n");
         return -EINVAL;
     }
 
@@ -1054,6 +1392,22 @@ int cmd_ummu(const line_t* line, exec_log_slice& out)
                   (unsigned long long)want_ino);
     }
     return scan_err;
+}
+
+/* ummu 顶层分派：只做参数守卫 + peek/stat-inode 分流，本函数自身不分配
+ * 大局部数组，确保 peek 路径栈峰值独立于 stat/inode 的批量快照数组。 */
+int cmd_ummu(const line_t* line, exec_log_slice& out)
+{
+    if (line == nullptr || line->token_count < 2) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] Usage: ummu stat | ummu inode [<ino>] | "
+                  "ummu peek <tid> <va> [word]\n");
+        return -EINVAL;
+    }
+    if (tok_eq(line->tokens[1], "peek")) {
+        return cmd_ummu_peek(line, out);
+    }
+    return cmd_ummu_query(line, out);
 }
 
 // ── kswapd ────────────────────────────────────────────────────
@@ -1184,7 +1538,7 @@ static const kshell_v2_cmd_t g_mem_v2_command_table[] = {
         cmd_meminfo,     command_risk_level_t::SAFE, false},
     {"vmstat",      "Read-only global VM/Swap counters <vmstat>",
         cmd_vmstat,      command_risk_level_t::SAFE, false},
-    {"ummu",        "Read-only UMMU host/chunk diagnostic <ummu stat|inode [ino]>",
+    {"ummu",        "Read-only UMMU diagnostic <ummu stat|inode [ino]|peek <tid> <va> [word]>",
         cmd_ummu,        command_risk_level_t::SAFE, false},
     {"kswapd",      "kswapd control/status <kswapd [start|stat]>",
         cmd_kswapd,      command_risk_level_t::WARNING, false},

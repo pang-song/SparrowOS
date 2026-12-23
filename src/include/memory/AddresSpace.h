@@ -60,6 +60,46 @@ struct vm_unmap_stats_t {
 inline constexpr uint8_t PTE_AD_ACCESSED = 1u << 0;
 inline constexpr uint8_t PTE_AD_DIRTY    = 1u << 1;
 
+/* 只读页表 walk 快照（kshell `ummu peek` 诊断用）：
+ *   · 一次 AddressSpace 读锁内取出低半 VA 四级原始项与命中页尺寸；
+ *   · 不写 PTE、不做 TLB 失效、不修改占用账目；
+ *   · have_* 表示该级表项实际被读到；present/large/page_size_log2/paddr
+ *     仅描述最终叶子；paddr 在 present 时带页内偏移，否则为 0。 */
+/* 物理地址区间是否落在既有 phymem_segments 的 RAM 段内（只读、无锁、纯遍历）。
+ * 判据复用 mem_type_is_dumpable_ram（与 fullmemdump/panic 恒等窗同源），
+ * 仅对真实 RAM/固件 RAM/内核 RAM 放行；MMIO/设备窗口/洞一律拒绝。
+ * 返回 false 时调用方不得解引用该物理地址。 */
+inline bool phys_range_is_dumpable_ram(phyaddr_t pa, uint64_t bytes)
+{
+    if (bytes == 0 || phymem_segments == nullptr || phymem_segments_count == 0)
+        return false;
+    if (pa > ~0ull - bytes) return false;
+    const phyaddr_t end = pa + bytes;
+    for (uint64_t i = 0; i < phymem_segments_count; ++i) {
+        const phymem_segment& s = phymem_segments[i];
+        if (s.size == 0 || !mem_type_is_dumpable_ram(s.type)) continue;
+        if (s.start > ~0ull - s.size) continue;
+        const phyaddr_t send = s.start + s.size;
+        if (pa >= s.start && end <= send) return true;
+    }
+    return false;
+}
+struct vm_peek_result_t {
+    uint64_t pml4e = 0;
+    uint64_t pdpte = 0;
+    uint64_t pde   = 0;
+    uint64_t pte   = 0;
+    uint8_t  have_pml4e = 0;
+    uint8_t  have_pdpte = 0;
+    uint8_t  have_pde   = 0;
+    uint8_t  have_pte   = 0;
+    uint8_t  present    = 0;
+    uint8_t  large      = 0;
+    uint8_t  page_size_log2 = 0;
+    uint8_t  bad_table  = 0;   /* 下级页表 Phys 地址不在主窗口，停止 walk */
+    uint64_t paddr      = 0;
+};
+
 class AddressSpace//到时候进程管理器可以用这个类创建，但是内核空间还是受内核空间管理器管理
 {   
     private:
@@ -244,6 +284,10 @@ class AddressSpace//到时候进程管理器可以用这个类创建，但是内
      * 失败副作用：无（*out_paddr 置 0）。
      */
     int vaddr_to_paddr(vaddr_t vaddr, phyaddr_t* out_paddr);
+    /* 只读快照四级页表项（诊断；不改 PTE/TLB/占用账目，不分配）：
+     * 持 AS 读锁遍历低半 VA；返回 0（含中间项缺失/large leaf，如实写 out），
+     * -EINVAL 参数非法/高半地址，-EOPNOTSUPP 5 级页表。 */
+    int peek_low_half_va(vaddr_t vaddr, vm_peek_result_t* out);
     phyaddr_t get_root_table_phybase(){
         return pml4_phybase;
     }
