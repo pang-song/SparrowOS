@@ -183,6 +183,54 @@ hold 25s，verify/exit/verify/borrow 四岛）在多岛并发 swap 时偶发：
 
 ---
 
+## 4.4 E3：盘槽 8 页全对，但目标帧混入另一岛 chunk（分支 B）
+
+### 4.4.1 E3 做了什么
+- 在 E2-A2 基础上增强诊断：
+  - active 影子表 16384 槽/128 探针/8 轮、PRE/POST 对称清除与按段 mask、`submit_all_` 早退修 `bio_count`；
+  - NVMe **doorbell 前**（`sq_lock` 内）`SUBMIT_PRE` 实际 SQ 8 qword 快照 + PRP list 前 8 项/16 qword FNV；`SUBMIT_POST`/`COMPLETE` 复读比较 `SQ_CHANGED/PL_CHANGED/PRE_MISMATCH/PT_MISMATCH`；
+  - 每次提交唯一 `e3_token` 存 bind，持久 `e3_summary` 表（24576×400B）保存 PRE/POST/COMPLETE hash/flags/owner；
+  - PRP list 页 FPA `alloc/free` 生命周期 owner 表（`list_dbl_alloc/list_bad_free/list_free_before_complete/...`）；
+  - doorbell 记录器原子 CAS，`dup/rewind/skip/cas_fail` 仅 advisory；
+  - `ummu xlog` 输出 `active/e3_nvme/e3_summary/e3_evt/e3_pl/e3_sq/e3_list_owner/e3_doorbell`。
+
+### 4.4.2 对照与压力自检
+- `xlog self`/阴性/`--no-swapon` 正常；xctl clean 28 条门禁全过（四阶段/双向 bind/E3 summary 对拍一致，list/active 全 0）。
+- 20 次 xlog/peek/stat 压力自检无 #DF/超时（xlog 57–60ms/out_bytes ~10.5KB，行最大 650B<1024）。
+- 但两个 xctl 尝试因诊断容量中止（**诊断缺陷，不是数据失败**）：
+  - abort1：trace ring 8192 被覆盖 → 正常对照 `E3_EVIDENCE_INSUFFICIENT`；
+  - abort2：旧 key `out token=1352` 的 `e3_summary` 被 token 覆盖（24576 直接映射）→ `summary_found=0`。
+  - 说明：trace/summary 容量在 30s 正常轮就处于边缘，E4 必须持久化 per-bind 证据。
+
+### 4.4.3 E3 order3 r1 观测（无 panic，1 个 PARK：id3 borrow page73）
+- 目标 key：`idx=1934 gen=1935 slot=0x9b0 order=3 pages=8`，`out_pa=0x15878000`，`in_pa=0x4d8000`，`lba=0x80ab0 blocks=8`；`phase_mask=0xf`。
+- 四阶段：
+  - OUT_PRE/OUT_POST：8 页全部匹配期望 `tag0x43 pages72..79`；
+  - IN_PRE：8 页均旧帧内容（精确等于旧 order0 keys `3382..3389` 的 OUT 指纹，属正常帧复用历史）；
+  - **IN_POST：page0 = 期望 page72（正确）；page1..7 逐页精确等于另一岛（id1, `tag0x41`）连续 7 页 `page89..95`**——即岛1 order3 chunk `pages88..95` 的 offset1..7。
+  - `peek` 帧（目标 page73）与 IN_POST page1 完全一致（`w0=got`，FNV 同）。
+- 盘槽（qcow2 只读提取，8×4K）：**8 页全部精确等于目标 `tag0x43 pages72..79`**（page73 w0=want，各页 FNV/字节全对）。已存档 `artifacts/r1/A.work.qcow2` 与槽位 bin sha256。
+- 双向 bind：retained=1 无半边缺失；out/in LBA 均 `0x80ab0`，PRP1/PRP list 指向对应 `out_pa`/`in_pa` 8 页，status/detail=0。
+- E3 summary：out/in 均 `summary_found=1 phase_mask=0x7`，`sq_hash_pre==post==cmp`、`list_fnv_pre==post==cmp`；flags 仅含 VALID/OWNER 位，无 `SQ_CHANGED/PL_CHANGED/PRE_MISMATCH/PT_MISMATCH/SQ_ZERO/...`；owner 生命周期正常（`list_dbl_alloc/list_bad_free/list_free_before_complete/list_mark_fail/...=0`）。
+- 完整性计数：active 全 0（used 1→0）、key/bind update fail/victim/evictions/split=0、`evidence_risk=0`；`conflicts=18` 全部是旧 order0 帧历史复用 `pa_overlap` advisory，非 live owner 直接证据。
+- **E3 证据不足**：trace ring 被 order3 流量覆盖 → 目标 `e3_evt_summary target_events_found=0, ring_overwritten=1, evidence_insufficient=1`，无逐事件 PRE/POST/COMPLETE SQ/PRP 行（但 summary hash/flags 可用）。
+- doorbell：`doorbell_rewind=84, skip=158, dup=0, cas_fail=0`（advisory）；异常原始事件未被留存（xlog 只显示最新正常序列），无法定位 qid/时序。
+- 停止条件触发（证据不足 + advisory 非 0），未跑 r2+；清理成功。
+
+### 4.4.4 E3 r1 的推理（与 E2-A2 r1 分叉）
+1. **不是盘槽问题**：槽 8 页全对，排除“写盘只写 page0”这一分支在本例成立。
+2. **不是目标 SQ/PRP 配置问题**：目标 out/in summary 的 SQ 8 qword 解码正确（WRITE/READ、LBA、NLB=7、PRP1/PRP2/list 均正确），三阶段 hash 不变、status=0；单条 READ 只能把目标槽的连续 8 页（`tag0x43 pages72..79`）写入目标帧，不可能产生“page0 目标 + page1..7 岛1 pages89..95”的混合。
+3. **不是 IN_PRE 旧内容残留**：IN_PRE 内容与 IN_POST 不同（旧内容=旧 order0 keys 指纹），说明帧在 swapin 前后被真实写入。
+4. **必然有第二个写者/归属**：page1..7 是岛1 同 offset 对齐的 7 页 pattern，只能是岛1 chunk `[88..95]` 的 swapin/内存写入也落到了同一物理帧区间 `0x4d8000..0x4dff000`，按页竞争后留下混合页。
+5. 机制候选（未定）：FPA/BCB 把已属于目标的 8 页帧再次分配给岛1 chunk；或目标/岛1 chunk 提前释放/双 free 后重分配（UAF）；或岛1 PRP 目标被污染指向重叠区间。需 E4 帧/chunk owner 生命周期追踪区分。
+
+**根因分支**：
+- **Branch B（第一优先，E3 r1 强化）**：帧区间重叠/双重归属/提前释放 → 两个 chunk 共用同一物理帧，按页混合。E2-A r6 `[page152, page145..151]` 形态与 E3 r1 一致，应优先归入 Branch B；E1 r5/r2 跨岛/跨文件形态也可由帧双重归属解释待核实。
+- **Branch A（独立保留，E2-A2 r1）**：盘槽 `page0=正确、page1..7=全零`、盘槽实证；仍需独立查 NVMe 写/PRP list/槽写侧机制。E3 不能关闭 Branch A。
+- 两者是否共享更底层 allocator/free-list 竞态由 E4 验证，但现象层已分立，不应再混为单一假设。
+
+---
+
 ## 5. 证据链逐步推导（r1 现场）
 
 ### 5.1 逐步排除
@@ -315,34 +363,56 @@ PRP1 指向的 page0，PRP2 列表对应的 page1..7 未被有效写入（写零
 
 ---
 
-## 8. 下一轮如何反证/收敛（E3 草图，尚未放行）
+### 7.4 E3 之后的更新（2026-12-24 凌晨）
+- **E3 r1 已证实 Branch B 现象**：盘槽 8 页全对、target SQ/PRP 三阶段 hash 不变/owner 正常，但目标帧 IN_POST 为 `[目标 page72, 岛1 tag0x41 pages89..95]` 的 offset 对齐混合页；`peek` 与 IN_POST 一致。
+- 因此第一根因候选更新为 **帧区间重叠/双重归属/提前释放（Branch B）**；E2-A2 r1 的 **Branch A（写槽/PRP list 只落 page0）** 独立保留。
+- E3 诊断容量缺陷实证：trace ring 8192 在 order3 / 正常 xctl 30s 下会覆盖目标事件；summary 24576 在 abort2 被 token 覆盖导致 `summary_found=0`；conflicts 18 全是 historical order0 帧复用 advisory；doorbell 84/158 缺少异常原始序列。E4 必须先持久化 per-bind E3 证据并扩大/修正查询。
 
-前置：
-1. 修 active 影子表：PRE/POST 对称清除（含失败/回滚路径）、增加 occupancy/clear_miss/
-   busy/claim_fail 计数；`active_pins` 口径说明。
-2. 保留每轮派生盘 qcow2 并提供宿主只读槽位提取脚本（不再依赖 `/tmp` 偶然存在）。
+## 8. 下一轮如何反证/收敛（E4 草案，尚未放行）
 
-NVMe 诊断增强（仅诊断记录，不改业务顺序）：
-1. **doorbell 前快照**：在 `try_cmd_submit` 写 `sq_ring[cid]` 后、`sq_dorbell_write`
-   前，记录命令 `NLB/PRP1/PRP2/SLBA/NSID` 实际值、PRP list 前 8 项+校验和/哨兵、
-   `list_pa` 及 FPA 分配 owner/seq。
-2. **门铃后/完成前复读**：提交返回后、完成 `try_reap` 前复读该 SQ 槽与 PRP list，
-   比较是否变化（被清零/改写/复用）。
-3. **FPA 4K/32K owner 记录**：覆盖 PRP list 页的 alloc/free/双分配/提前释放（可先做
-   轻量 owner 表或只针对 list 页）。
-4. **同 SQ 并发门铃记录**：记录每次 doorbell 的 `qid/tail 值/顺序/tid/cpu` 与
-   `sq_lock` 内 `tail_idx`；检查是否出现 tail 回退/乱序。
-5. 阳性对照：同镜像直接构造 8 页写→读回校验（不经过 swap）验证基础多页 PRP 路径；
-   xctl 正常对照四阶段/双向 bind/门铃前后快照一致、active 门禁全 0。
+E3 已证明目标帧被岛1同 offset chunk 混页；E4 的首要目标是回答：
+**帧区间 `0x4d8000..0x4dff000` 是否同时被目标 chunk 与另一 chunk（疑似岛1 pages88..95）
+分配/释放/持有**。
 
-判定分支：
-- 门铃前 SQ/PRP 正确且完成前未变，但盘槽仍只写 page0 → 设备/QEMU PRP2/多页写执行问题
-  （可做单变量 `mfence` 位置或命令字段对比，先取证后改行为）；
-- 门铃前正确但完成前 list 被清零/改写 → PRP list 页生命周期/FPA 复用/UAF；
-- 门铃前 SQ NLB/PRP2 或 list 已错 → 命令构造/提交竞态/门铃乱序；
-- 盘槽被另一 LBA/命令覆盖 → slot allocator/LBA 重叠；
-- 每轮仍按 4–8 轮、目标 ≥2 个完整 PARK + 盘槽提取；任何 PANIC/xlog 超时/硬门禁异常
-  立即停手保存现场。
+前置/诊断修复（仅诊断 worktree，不得改业务行为）：
+1. **帧/chunk 生命周期 owner 追踪（E2-C 升级为 E4 主线）**：
+   - 在 `swapin_launch_` 帧 alloc、`swapout_wait` 提交后 free、launch/wait 失败回滚 free、
+     `ummu_chunk_release.cpp` resident free / SWAPPED 归槽等点记录
+     `ALLOC/FREE/ROLLBACK_FREE`（gseq/tsc/cpu/pa/size/order/caller/area/slot/key/phase/rc）；
+   - 静态活跃帧区间表：alloc 检查是否与现有 active chunk 区间重叠 → `FRAME_DBL_ALLOC`；
+     free 检查 owner 匹配/重复 free → `FRAME_BAD_FREE/FRAME_DBL_FREE`；保留历史 ring 供按
+     PA 查询 alloc/free 序列；
+   - 不改变分配顺序；若加簿记用纯原子表/极短叶锁并遵循 LockDiscipline，不污染业务锁序。
+2. **持久 per-bind E3 证据**：
+   - 把目标 bind 的 PRE/POST/COMPLETE SQ hash/flags/PRE SQ raw、PRP list 前 8项/FNV、
+     owner token/seq/free、list_pa/list_pages/free_seq 持久随 bind 保留（不靠全局 trace
+     8192 或直接映射 summary 24576 存活到 PARK）；或有效扩大并 pin 目标命令事件；
+   - 修复 xctl abort1/abort2 的容量覆盖（正常 30s 轮不可丢目标/旧 key 摘要）。
+3. **Doorbell 异常环**：保存所有 `flags!=0` 的 doorbell 事件及前后正常值到独立 ring
+   （qid/value/prev/cap/cpu/gseq/tsc/flags），并与 `sq_lock` 内新 tail 序列关联，区分
+   “解锁到 MMIO 前被抢占（真实乱序）”与“MMIO 后记录前被抢占（记录器顺序）”。
+4. **key/chunk 历史与冲突修正**：
+   - 保留 `area/slot/gen` 历史（slot 复用不覆盖旧代关键 out_pa/in_pa/phase），xlog 查目标
+     帧范围历史匹配；默认输出所有 matched keys（或 `all` 模式），避免 `shown=4` 漏岛1 key；
+   - conflict 用真 live owner/chunk 生命周期过滤，不再把旧 OUT-only 历史帧当活跃；明确
+     advisory 与硬证据的区分。
+5. **NVMe 诊断保留**：SQ/PRP pre/post/complete hash/flags 仍保留；Branch A 的写槽清单化
+   仍需后续独立验证（盘槽回读、PRP list 可见性/生命周期）；E4 观测不得改门铃/提交顺序。
+
+E4 运行矩阵：
+- E4-0：`xlog self`/阴性/`--no-swapon`/压力自检 + xctl 正常 36s 轮；确认持久证据不丢、
+  `FRAME_DBL_ALLOC/FRAME_BAD_FREE/FRAME_DBL_FREE=0`、原门禁全 0、无 PANIC/超时。
+- E4-1：同 order3 配方 1 轮验证诊断输出，未复现则跑到 2–4 轮（基线复现率高）；失败后
+  立即保留全部 PARK/peek/xlog/owner 历史/目标槽盘字节 qcow2 并停批。
+- 判定：
+  - 出现 `FRAME_DBL_ALLOC`/`FRAME_BAD_FREE/DOUBLE_FREE` 且涉及目标帧/岛1 chunk →
+    直接证明帧生命周期/分配器根因；
+  - alloc/free 历史正常但目标帧仍混页 → 查所有 in-flight swapin/out 的 PRP 目标物理
+    范围是否与目标帧重叠（另一命令 DMA 目标重叠）；
+  - owner 与 PRP 均无重叠 → 回 NVMe/设备/QEMU/doorbell 假设，设计单变量 A/B（先取证
+    后改行为，需人类监制批准）。
+- 每轮记录判定；失败即停，不写 tmpfs；LpVice 继续暂缓；E2-B 仅在“四阶段/帧正确而
+  PARK 读旧值”型样本出现时启用。
 
 ---
 
@@ -354,7 +424,14 @@ NVMe 诊断增强（仅诊断记录，不改业务顺序）：
 - E2-A2：`real_mechain_test/logs/raw/20261223-224857_wp9b1_kvm_e2a2_diag/`
   - r1 现场：`round_r1/`（PARK 原文、peek、`180_scene_id0_xlog_tid_*.out`、
     `xlog_gates.log`、driver/serial）；控制：`round_xctl/`、`round_smoke/`
-  - r1 派生盘：`/tmp/opencode/wp9b1-e2a2-r1/A.work.qcow2`（临时路径，后续需归档）
+  - r1 派生盘：`artifacts/A.work.qcow2`（持久归档，sha256 见测试证据）
+- E3：`real_mechain_test/logs/raw/20261224-001001_wp9b1_kvm_e3_diag/`
+  - r1 现场：`round_r1/`；控制：`round_xctl/`、`round_xctl_abort1/`、`round_xctl_abort2/`、`round_smoke/`
+  - r1 盘槽/镜像：`artifacts/r1/{A.work.qcow2,slot_lba0x80ab0_8x4k.bin,slot_extract.txt}`
+  - 持久运行 outdir：`/home/PS/PS_git/OS_pj_uefi/worktrees/out/wp9b1-e3-runs/`
+- 诊断 worktree 持久路径（不再是 /tmp）：
+  `/home/PS/PS_git/OS_pj_uefi/worktrees/wp9b1-e3-diag` 等；diff/log 在
+  `/home/PS/PS_git/OS_pj_uefi/worktrees/out/`。
 - 上一轮失败教训：`real_mechain_test/logs/raw/20261222_wp9b1_kvm_*`、
   `20261223_wp9b1_kvm_*`（见 lessons §4）
 - 诊断 worktree（临时，不入 git，重启可能丢）：
