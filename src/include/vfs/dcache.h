@@ -50,9 +50,23 @@ dentry_t* d_lookup(superblock_t* sb, dentry_t* parent,
                    const char* name, uint16_t name_len);
 
 /* 实例化并入缓存：ino 可为 nullptr（负项）。
- * 调用者已把 ino 的所有权交进来（d_add 不再额外取引用）。
- * 已挂（d_hash_node / d_sb_node 任一 linked）→ 直接返回，不重复挂。 */
-void d_add(dentry_t* d, inode_t* ino);
+ *
+ * 同键唯一性：在 g_dcache.lock 内按 (d_sb, d_parent->d_inode->i_ino,
+ * d_name) 复查；若已有同键 dentry（canonical），不发布 d，返回 canonical，
+ * 并为调用者额外取一个 dentry 引用（调用方用完 dput(canonical)）。
+ * 所有权：调用方交进来的 ino 引用始终被 d_add 消费——无冲突时转交 d/alias；
+ * 冲突时若 canonical 是负项且 ino 非空则原地转正（ino 所有权转给 canonical），
+ * 否则在锁外 vfs_inode_put(ino) 释放。冲突时 d 仍保持未入链状态，调用方
+ * 仍需 dput(d)。无冲突返回 d（调用方原有引用不变）。
+ * 已挂（d_hash_node / d_sb_node 任一 linked）→ 直接返回 d，不重复挂。 */
+dentry_t* d_add(dentry_t* d, inode_t* ino);
+
+/* 兜底清理：按 (sb, parent->d_inode->i_ino, name) 摘掉同键的其余 dentry
+ * （keep 可为 nullptr/指定保留项），用于 unlink/rmdir 成功后清理历史重复项。
+ * 只读/摘链在 g_dcache.lock 内完成，dput/vfs_inode_put 在锁外；不改正常唯一键。 */
+void dcache_drop_duplicates(superblock_t* sb, dentry_t* parent,
+                            const char* name, uint16_t name_len,
+                            dentry_t* keep);
 
 /* 负项 / NEW → 正项（M2-3b）：置 d_inode=ino，清 DCACHE_NEGATIVE|DCACHE_NEW，
  * 未挂别名链时补挂 ino->i_dentry_aliases。**接管 ino 的那一个引用**（与

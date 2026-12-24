@@ -271,11 +271,17 @@ int walk_lookup_dcache(path_t& cur, const char* seg, uint32_t seg_len,
             return ret;         /* 透传后端 errno */
         }
 
-        /* d_add 接管 got 的所有权（nullptr = 负项）。候选从 NEW 变
-         * POSITIVE/NEGATIVE 入哈希 + 父链；分配时那一个引用继续由本段持有，
-         * 走到下一段时 dput —— 归零后进 LRU，不释放（§3.5 规则 4）。 */
-        d_add(cand, got);
-        child = cand;
+        /* d_add 接管 got 的所有权（nullptr = 负项），并在 g_dcache.lock 内做
+         * 同键唯一性复查：无冲突发布 cand（本段原有引用继续持有）；若并发
+         * 读者已发布同键 canonical，则 d_add 返回 canonical +1 引用，丢弃
+         * 未入链的 cand（dput 释放）。 */
+        dentry_t* canon = d_add(cand, got);
+        if (canon != cand) {
+            dput(cand);
+            child = canon;
+        } else {
+            child = cand;
+        }
     }
     *out_child = child;
     return 0;

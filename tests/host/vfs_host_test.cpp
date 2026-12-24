@@ -20,11 +20,13 @@
 #include "abi/usercall_abi.h"   /* VFS errno 数值（EINVAL_V/EBUSY_V/...） */
 #include "user/mmap_validate.h" /* 0.2.2：mmap 纯参数/文件模式校验（宿主可测） */
 
+#include <atomic>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <shared_mutex>
+#include <thread>
 #include <unordered_map>
 
 /* ── krwlock 宿主实现 ──
@@ -584,6 +586,357 @@ static void test_dput_zero()
     inode_hash_drain_sb(sb);
     check(sb->s_inodes.empty(), "dput teardown: s_inodes empty");
     vfs_sb_free(sb);
+}
+
+// ── 10b. 同键唯一性：d_add 冲突复用 canonical / 负项转正 / 不同 inode ──
+// 回归 9B-1 dcache 生命周期：并发 shared lookup miss 不能再为同一
+// (sb, parent, name) 发布第二条 dentry/alias。
+static void test_dcache_unique_add()
+{
+    superblock_t* sb = make_sb(0x4445ull);
+    inode_t* root_ino = nullptr;
+    dentry_t* root = make_root(sb, &root_ino);
+    check(root != nullptr, "unique: root dentry");
+    if (!root) { vfs_sb_free(sb); return; }
+
+    inode_t* ino1 = vfs_inode_alloc(sb);
+    check(ino1 != nullptr, "unique: ino1 alloc");
+    if (!ino1) { root_ino->i_nlink = 0; teardown(sb, root); return; }
+    ino1->i_ino = 2;
+    ino1->i_nlink = 1;
+
+    dentry_t* d1 = vfs_dentry_alloc(sb, root, "dup", 3);
+    check(d1 != nullptr, "unique: d1 alloc");
+    if (!d1) {
+        ino1->i_nlink = 0;
+        vfs_inode_put(ino1);
+        root_ino->i_nlink = 0;
+        teardown(sb, root);
+        return;
+    }
+    dentry_t* c1 = d_add(d1, ino1);
+    check(c1 == d1, "unique: first d_add returns candidate");
+    check_u64(g_dcache.nr_entries, 1, "unique: nr_entries == 1");
+    check_u64(ino1->i_count, 1, "unique: first ino ref owned by dentry");
+    check_u64((uint64_t)ino1->i_dentry_aliases.size(), 1, "unique: alias == 1");
+
+    // 并发读者同 inode：模拟 backend lookup 返回额外 ref，再 d_add 同键。
+    vfs_inode_get(ino1);   // backend lookup ref
+    check_u64(ino1->i_count, 2, "unique: lookup ref taken");
+    dentry_t* d2 = vfs_dentry_alloc(sb, root, "dup", 3);
+    check(d2 != nullptr, "unique: d2 alloc");
+    if (d2) {
+        dentry_t* c2 = d_add(d2, ino1);
+        check(c2 == d1, "unique: duplicate d_add returns canonical");
+        check(!d2->d_hash_node.linked && !d2->d_sb_node.linked,
+              "unique: losing candidate not linked");
+        check_u64(ino1->i_count, 1, "unique: duplicate got ref released");
+        check_u64((uint64_t)ino1->i_dentry_aliases.size(), 1,
+                  "unique: alias remains 1");
+        check_u64(d1->d_count, 2, "unique: canonical +1 caller ref");
+        dput(d2);
+        dput(c2);
+        check_u64(d1->d_count, 1, "unique: canonical ref released");
+        check_u64(g_dcache.nr_entries, 1, "unique: nr_entries stays 1");
+    }
+
+    // canonical 在 LRU（d_count 0）时再来 duplicate：应摘 LRU 并返回引用。
+    dput(d1);
+    check(g_dcache.lru.is_linked(*d1), "unique: canonical in lru at count 0");
+    vfs_inode_get(ino1);
+    dentry_t* d3 = vfs_dentry_alloc(sb, root, "dup", 3);
+    check(d3 != nullptr, "unique: d3 alloc");
+    if (d3) {
+        dentry_t* c3 = d_add(d3, ino1);
+        check(c3 == d1, "unique: lru canonical reused");
+        check(!g_dcache.lru.is_linked(*d1),
+              "unique: reused canonical removed from lru");
+        check_u64(d1->d_count, 1, "unique: reused canonical holds caller ref");
+        check_u64(ino1->i_count, 1, "unique: reuse dropped extra ino ref");
+        dput(d3);
+        dput(c3);
+        check_u64(d1->d_count, 0, "unique: reused canonical back to 0");
+    }
+
+    // 同 key 不同 inode：保留已有正项，释放/销毁新 ino（不生成第二条 alias）。
+    const int destroyed_before = g_destroyed;
+    inode_t* ino2 = vfs_inode_alloc(sb);
+    check(ino2 != nullptr, "unique: ino2 alloc");
+    if (ino2) {
+        ino2->i_ino = 3;
+        ino2->i_nlink = 0;   // 丢弃最后一个引用即销毁
+        dentry_t* d4 = vfs_dentry_alloc(sb, root, "dup", 3);
+        check(d4 != nullptr, "unique: d4 alloc");
+        if (d4) {
+            dentry_t* c4 = d_add(d4, ino2);
+            check(c4 == d1, "unique: different-inode conflict keeps canonical");
+            check(!d4->d_hash_node.linked, "unique: different-inode candidate unlinked");
+            check_u64((uint64_t)g_destroyed, (uint64_t)(destroyed_before + 1),
+                      "unique: conflicting new inode released/destroyed");
+            dput(d4);
+            dput(c4);
+        }
+    }
+    check_u64(ino1->i_count, 1, "unique: canonical inode ref unchanged");
+    check_u64((uint64_t)ino1->i_dentry_aliases.size(), 1,
+              "unique: alias still 1 after conflicts");
+    check_u64(g_dcache.nr_entries, 1, "unique: nr_entries still 1");
+
+    dentry_t* hit = d_lookup(sb, root, "dup", 3);
+    check(hit == d1, "unique: lookup resolves single canonical");
+    if (hit) {
+        d_drop(d1);
+        check_u64(ino1->i_count, 0, "unique: d_drop drops canonical inode ref");
+        dput(hit);
+    }
+    check(d_lookup(sb, root, "dup", 3) == nullptr, "unique: dropped key miss");
+
+    vfs_inode_get(ino1);
+    ino1->i_nlink = 0;
+    vfs_inode_put(ino1);
+    check_u64((uint64_t)g_destroyed, (uint64_t)(destroyed_before + 2),
+              "unique: canonical inode destroyed after unlink");
+
+    // 负项重复 + 负项→正项升级
+    dentry_t* n1 = vfs_dentry_alloc(sb, root, "neg", 3);
+    check(n1 != nullptr, "unique: n1 alloc");
+    if (n1) {
+        dentry_t* cn1 = d_add(n1, nullptr);
+        check(cn1 == n1, "unique: negative first add");
+        check_u64(g_dcache.nr_entries, 1, "unique: negative nr_entries == 1");
+        dentry_t* n2 = vfs_dentry_alloc(sb, root, "neg", 3);
+        if (n2) {
+            dentry_t* cn2 = d_add(n2, nullptr);
+            check(cn2 == n1, "unique: duplicate negative reuses canonical");
+            check(!n2->d_hash_node.linked, "unique: duplicate negative unlinked");
+            check_u64(n1->d_count, 2, "unique: negative canonical +1 ref");
+            dput(n2);
+            dput(cn2);
+        }
+        inode_t* ino3 = vfs_inode_alloc(sb);
+        if (ino3) {
+            ino3->i_ino = 12;
+            ino3->i_nlink = 1;
+            dentry_t* n3 = vfs_dentry_alloc(sb, root, "neg", 3);
+            if (n3) {
+                dentry_t* cn3 = d_add(n3, ino3);
+                check(cn3 == n1, "unique: negative->positive reuses canonical");
+                check(!n3->d_hash_node.linked, "unique: upgrade candidate unlinked");
+                check(n1->d_inode == ino3, "unique: canonical upgraded to positive");
+                check((n1->d_flags & (DCACHE_NEGATIVE | DCACHE_NEW)) == 0,
+                      "unique: upgraded flags clear NEG/NEW");
+                check_u64(ino3->i_count, 1, "unique: ino3 owned by upgraded dentry");
+                check_u64((uint64_t)ino3->i_dentry_aliases.size(), 1,
+                          "unique: upgraded alias == 1");
+                check_u64(g_dcache.nr_entries, 1, "unique: upgrade keeps nr_entries 1");
+                dput(n3);
+                dput(cn3);
+            }
+            d_drop(n1);
+            check_u64(ino3->i_count, 0, "unique: upgrade drop drops ino ref");
+            vfs_inode_get(ino3);
+            ino3->i_nlink = 0;
+            vfs_inode_put(ino3);
+            check_u64((uint64_t)g_destroyed, (uint64_t)(destroyed_before + 3),
+                      "unique: ino3 destroyed after unlink");
+        }
+        dput(n1);
+    }
+    check(d_lookup(sb, root, "neg", 3) == nullptr, "unique: negative dropped");
+
+    root_ino->i_nlink = 0;
+    teardown(sb, root);
+    check_u64(g_dcache.nr_entries, 0, "unique teardown: nr_entries == 0");
+}
+
+// ── 10c. 并发同键 d_add：只发布 1 条正项/负项，alias/inode 计数正确 ──
+static void test_dcache_unique_concurrent()
+{
+    superblock_t* sb = make_sb(0x4446ull);
+    inode_t* root_ino = nullptr;
+    dentry_t* root = make_root(sb, &root_ino);
+    check(root != nullptr, "unique_mt: root dentry");
+    if (!root) { vfs_sb_free(sb); return; }
+
+    const int mt_destroyed_before = g_destroyed;
+    inode_t* target = vfs_inode_alloc(sb);
+    check(target != nullptr, "unique_mt: target ino alloc");
+    if (!target) { root_ino->i_nlink = 0; teardown(sb, root); return; }
+    target->i_ino = 5;
+    target->i_nlink = 1;
+
+    static const char* const names[] = {"m0", "m1", "m2"};
+    constexpr int kThreads = 4;
+    constexpr int kIters = 500;
+    std::atomic<int> bad{0};
+    std::thread th[kThreads];
+    for (int t = 0; t < kThreads; ++t) {
+        th[t] = std::thread([&, t]() {
+            for (int i = 0; i < kIters; ++i) {
+                const char* nm = names[(i + t) % 3];
+                vfs_inode_get(target);   // 模拟 backend lookup 返回额外引用
+                dentry_t* cand = vfs_dentry_alloc(sb, root, nm, 2);
+                if (!cand) {
+                    bad.fetch_add(1, std::memory_order_relaxed);
+                    vfs_inode_put(target);
+                    continue;
+                }
+                dentry_t* canon = d_add(cand, target);
+                if (!canon) {
+                    bad.fetch_add(1, std::memory_order_relaxed);
+                    dput(cand);
+                    continue;
+                }
+                if (canon != cand) dput(cand);
+                if (canon->d_inode != target) bad.fetch_add(1, std::memory_order_relaxed);
+                if (canon->d_name_len != 2) bad.fetch_add(1, std::memory_order_relaxed);
+                dput(canon);
+                if ((i & 31) == 0) std::this_thread::yield();
+            }
+        });
+    }
+    for (int t = 0; t < kThreads; ++t) th[t].join();
+
+    check(bad.load() == 0, "unique_mt: all d_add returned valid canonical");
+    check_u64(g_dcache.nr_entries, 3, "unique_mt: exactly 3 keys published");
+    check_u64((uint64_t)target->i_dentry_aliases.size(), 3,
+              "unique_mt: exactly 3 aliases (1 per key)");
+    check_u64(target->i_count, 4, "unique_mt: initial ref + 3 dentry refs");
+
+    for (int k = 0; k < 3; ++k) {
+        dentry_t* hit = d_lookup(sb, root, names[k], 2);
+        check(hit != nullptr, "unique_mt: key lookup hit");
+        if (hit) {
+            check(hit->d_inode == target, "unique_mt: hit points target ino");
+            d_drop(hit);
+            dput(hit);
+        }
+    }
+    check_u64(g_dcache.nr_entries, 0, "unique_mt: dropped all keys");
+    check_u64(target->i_count, 1, "unique_mt: dentry refs released");
+    target->i_nlink = 0;
+    vfs_inode_put(target);   /* 释放测试持有的初始引用 */
+    check_u64((uint64_t)g_destroyed, (uint64_t)(mt_destroyed_before + 1),
+              "unique_mt: target destroyed after unlink");
+
+    // 负项并发：同样只保留每个 key 的一条负项
+    superblock_t* sb2 = make_sb(0x4447ull);
+    inode_t* root2_ino = nullptr;
+    dentry_t* root2 = make_root(sb2, &root2_ino);
+    check(root2 != nullptr, "unique_mt_neg: root");
+    if (root2) {
+        static const char* const nnames[] = {"n0", "n1"};
+        std::atomic<int> badneg{0};
+        std::thread th2[kThreads];
+        for (int t = 0; t < kThreads; ++t) {
+            th2[t] = std::thread([&, t]() {
+                for (int i = 0; i < kIters; ++i) {
+                    const char* nm = nnames[(i + t) & 1];
+                    dentry_t* cand = vfs_dentry_alloc(sb2, root2, nm, 2);
+                    if (!cand) {
+                        badneg.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    dentry_t* canon = d_add(cand, nullptr);
+                    if (!canon || canon->d_inode != nullptr) {
+                        badneg.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    if (canon != cand) dput(cand);
+                    if (canon) dput(canon);
+                    if ((i & 31) == 0) std::this_thread::yield();
+                }
+            });
+        }
+        for (int t = 0; t < kThreads; ++t) th2[t].join();
+        check(badneg.load() == 0, "unique_mt_neg: canonical negative valid");
+        check_u64(g_dcache.nr_entries, 2, "unique_mt_neg: exactly 2 negative keys");
+        for (int k = 0; k < 2; ++k) {
+            dentry_t* hit = d_lookup(sb2, root2, nnames[k], 2);
+            check(hit != nullptr, "unique_mt_neg: negative lookup hit");
+            if (hit) {
+                check(hit->d_inode == nullptr, "unique_mt_neg: hit negative");
+                d_drop(hit);
+                dput(hit);
+            }
+        }
+        check_u64(g_dcache.nr_entries, 0, "unique_mt_neg: drained negative keys");
+        root2_ino->i_nlink = 0;
+        teardown(sb2, root2);
+    }
+    root_ino->i_nlink = 0;
+    teardown(sb, root);
+}
+
+// ── 10d. dput 归零后取得 dcache->lock 前被 d_lookup 复活：不得入 LRU ──
+// 用公开 g_dcache.lock 构造确定性交错：A 减到 0 阻塞等 dcache.lock；
+// 主线程持 dcache.lock 模拟 d_lookup 把 d_count 0→1；释放后 A 必须复核
+// d_count!=0 并放弃入 LRU/摘链。
+static void test_dcache_dput_revive_race()
+{
+    superblock_t* sb = make_sb(0x4448ull);
+    inode_t* root_ino = nullptr;
+    dentry_t* root = make_root(sb, &root_ino);
+    check(root != nullptr, "dput_race: root dentry");
+    if (!root) { vfs_sb_free(sb); return; }
+
+    inode_t* ino = vfs_inode_alloc(sb);
+    check(ino != nullptr, "dput_race: ino alloc");
+    if (!ino) { root_ino->i_nlink = 0; teardown(sb, root); return; }
+    ino->i_ino = 7;
+    ino->i_nlink = 1;
+
+    dentry_t* d = vfs_dentry_alloc(sb, root, "rv", 2);
+    check(d != nullptr, "dput_race: dentry alloc");
+    if (!d) {
+        ino->i_nlink = 0;
+        vfs_inode_put(ino);
+        root_ino->i_nlink = 0;
+        teardown(sb, root);
+        return;
+    }
+    d_add(d, ino);
+    check_u64(d->d_count, 1, "dput_race: initial d_count 1");
+
+    std::atomic<bool> dec_seen{false};
+    std::thread t([&]() { dput(d); });
+
+    {
+        spinlock_interrupt_about_guard g(g_dcache.lock);
+        for (int i = 0; i < 20000000 && !dec_seen.load(); ++i) {
+            spinlock_interrupt_about_guard dg(d->d_lock);
+            if (d->d_count == 0) dec_seen.store(true);
+        }
+        // 仍持 g_dcache.lock：模拟并发 d_lookup 在 dput 释放 d_lock 后
+        // 先拿到锁把引用 0→1（与真实 d_lookup 的 d_lock 内 ++d_count 等价）。
+        {
+            spinlock_interrupt_about_guard dg(d->d_lock);
+            if (d->d_count == 0) ++d->d_count;
+        }
+    }
+    t.join();
+
+    check(dec_seen.load(), "dput_race: dput decremented to 0 before lock wait");
+    check_u64(d->d_count, 1, "dput_race: simulated lookup revived count to 1");
+    check(!g_dcache.lru.is_linked(*d),
+          "dput_race: revived dentry must not enter lru");
+    check(d->d_hash_node.linked, "dput_race: revived dentry still hashed");
+
+    // 正常放掉复活引用：入 LRU；再 lookup/drop 清理
+    dput(d);
+    check(g_dcache.lru.is_linked(*d), "dput_race: zero-count dentry enters lru");
+    dentry_t* hit = d_lookup(sb, root, "rv", 2);
+    check(hit == d, "dput_race: lookup after lru revival hits");
+    d_drop(d);
+    if (hit) dput(hit);
+    check(d_lookup(sb, root, "rv", 2) == nullptr, "dput_race: dropped key miss");
+    check_u64(ino->i_count, 0, "dput_race: inode ref dropped by d_drop");
+    vfs_inode_get(ino);
+    ino->i_nlink = 0;
+    vfs_inode_put(ino);
+
+    root_ino->i_nlink = 0;
+    teardown(sb, root);
+    check_u64(g_dcache.nr_entries, 0, "dput_race teardown: nr_entries == 0");
 }
 
 // ── 11. inode_hash：add / find / remove / drain_sb ──
@@ -1287,6 +1640,9 @@ int main()
     test_dcache_lookup();
     test_dcache_drop();
     test_dput_zero();
+    test_dcache_unique_add();
+    test_dcache_unique_concurrent();
+    test_dcache_dput_revive_race();
     test_inode_hash();
     test_drain_both_tables();
     test_view_mount();

@@ -62,11 +62,49 @@ uint64_t dcache_key_hash(superblock_t* sb, uint64_t parent_ino,
     return h;
 }
 
+/* 同键比较（调用方持 g_dcache.lock）：sb + 父 inode 号 + 名字长度 + 字节。 */
+bool dcache_key_match_locked(dentry_t* cur, superblock_t* sb,
+                             uint64_t parent_ino, const char* name,
+                             uint16_t name_len) noexcept
+{
+    if (cur == nullptr) return false;
+    if (cur->d_sb != sb) return false;
+    if (cur->d_parent == nullptr || cur->d_parent->d_inode == nullptr)
+        return false;
+    if (cur->d_parent->d_inode->i_ino != parent_ino) return false;
+    if (cur->d_name_len != name_len) return false;
+    if (cur->d_name == nullptr || name == nullptr) return false;
+    return memcmp(cur->d_name, name, name_len) == 0;
+}
+
+/* 在桶内找同键 dentry（调用方持 g_dcache.lock；exclude 用于跳过自身）。 */
+dentry_t* dcache_find_key_locked(superblock_t* sb, uint64_t parent_ino,
+                                 const char* name, uint16_t name_len,
+                                 dentry_t* exclude) noexcept
+{
+    if (sb == nullptr || name == nullptr || name_len == 0 ||
+        g_dcache.bucket_count == 0)
+        return nullptr;
+    const uint32_t idx = static_cast<uint32_t>(
+        dcache_key_hash(sb, parent_ino, name, name_len) %
+        g_dcache.bucket_count);
+    for (dentry_t* cur = g_dcache.buckets[idx].front(); cur;
+         cur = g_dcache.buckets[idx].next_of(*cur)) {
+        if (cur == exclude) continue;
+        if (dcache_key_match_locked(cur, sb, parent_ino, name, name_len))
+            return cur;
+    }
+    return nullptr;
+}
+
 /* 把所有侵入链摘干净（哈希桶 / s_dentries / 父 d_subdirs / inode 别名 / LRU），
  * 清 d_inode 并置 DCACHE_NEW；返回被摘下的 inode（调用者在锁外 vfs_inode_put）。
  *
  * 前置：持 g_dcache.lock；d 的 d_count 已是 0（或调用方明确要丢弃）。
- * 全用 linked 位判，未挂的链自然跳过（幂等）。 */
+ * 全用 linked 位判，未挂的链自然跳过（幂等）。
+ *
+ * 别名摘除在同一个 g_dcache.lock 临界区、并持 d_lock 时完成：d_inode 与
+ * d_alias_node.linked 状态一致，绝不把已摘 inode/dentry 留在别名链上。 */
 inode_t* dcache_unlink_all_locked(dentry_t* d)
 {
     if (d->d_hash_node.linked && g_dcache.bucket_count != 0) {
@@ -84,17 +122,17 @@ inode_t* dcache_unlink_all_locked(dentry_t* d)
         d->d_parent->d_subdirs.erase(*d);
     }
 
-    /* d_inode / d_flags 归 d_lock 保护；此处已是内层，可嵌套取。 */
+    /* d_inode / d_flags 归 d_lock 保护；此处已是内层，可嵌套取。
+     * 先摘 inode 别名边再清 d_inode，确保不会留下指向已摘 inode 的脏节点。 */
     inode_t* ino = nullptr;
     {
         spinlock_interrupt_about_guard g(d->d_lock);
         ino = d->d_inode;
+        if (d->d_alias_node.linked && ino) {
+            ino->i_dentry_aliases.erase(*d);
+        }
         d->d_inode = nullptr;
         d->d_flags = static_cast<uint16_t>(DCACHE_NEW);
-    }
-
-    if (d->d_alias_node.linked && ino) {
-        ino->i_dentry_aliases.erase(*d);
     }
 
     if (d->d_lru_node.linked) {
@@ -131,23 +169,11 @@ dentry_t* d_lookup(superblock_t* sb, dentry_t* parent,
     inode_t* parent_ino = parent->d_inode;
     if (!parent_ino) return nullptr;
 
-    const uint32_t idx = static_cast<uint32_t>(
-        dcache_key_hash(sb, parent_ino->i_ino, name, name_len) % g_dcache.bucket_count);
-
     dentry_t* hit = nullptr;
     {
         spinlock_interrupt_about_guard g(g_dcache.lock);
-        for (dentry_t* cur = g_dcache.buckets[idx].front(); cur;
-             cur = g_dcache.buckets[idx].next_of(*cur)) {
-            /* 键比较：sb + 父 inode 号 + 名字长度 + 字节比较。 */
-            if (cur->d_sb != sb) continue;
-            if (!cur->d_parent || !cur->d_parent->d_inode) continue;
-            if (cur->d_parent->d_inode->i_ino != parent_ino->i_ino) continue;
-            if (cur->d_name_len != name_len) continue;
-            if (memcmp(cur->d_name, name, name_len) != 0) continue;
-            hit = cur;
-            break;
-        }
+        hit = dcache_find_key_locked(sb, parent_ino->i_ino, name, name_len,
+                                     nullptr);
         /* 命中引用在锁内取：出锁后 inode/dentry 都可能被并发回收。 */
         if (hit) {
             spinlock_interrupt_about_guard dg(hit->d_lock);
@@ -159,47 +185,89 @@ dentry_t* d_lookup(superblock_t* sb, dentry_t* parent,
 
 /* ═════════════════════════════════ d_add ════════════════════════════ */
 
-void d_add(dentry_t* d, inode_t* ino)
+dentry_t* d_add(dentry_t* d, inode_t* ino)
 {
-    if (!d) return;
+    if (!d) return nullptr;
 
     /* 已挂过：不重复挂（d_hash_node / d_sb_node 任一位可判）。 */
-    if (d->d_hash_node.linked || d->d_sb_node.linked) return;
-    if (g_dcache.bucket_count == 0) return;   /* dcache 未初始化：不发布 */
+    if (d->d_hash_node.linked || d->d_sb_node.linked) return d;
+    if (g_dcache.bucket_count == 0) return d;   /* dcache 未初始化：不发布 */
 
     const bool root = (d->d_parent == nullptr);
     uint64_t hash = 0;
     if (!root) {
         /* 父键缺失 ⇒ 无法形成身份键；不挂桶（也即不发布）。 */
-        if (!d->d_parent->d_inode) return;
+        if (!d->d_parent->d_inode) return d;
         hash = dcache_key_hash(d->d_sb, d->d_parent->d_inode->i_ino,
                                d->d_name, d->d_name_len);
     }
 
-    /* 状态位先置好再发布：此刻 d 还查不到，无需 dcache->lock。 */
+    dentry_t* canonical = d;
+    inode_t* release_ino = nullptr;
     {
-        spinlock_interrupt_about_guard g(d->d_lock);
-        d->d_inode = ino;
-        if (ino) {
-            d->d_flags = static_cast<uint16_t>(d->d_flags &
-                                               static_cast<uint16_t>(~(DCACHE_NEGATIVE | DCACHE_NEW)));
+        spinlock_interrupt_about_guard g(g_dcache.lock);
+
+        /* 同键唯一性复查（与发布同一次 g_dcache.lock 临界区，避免两段非原子）。 */
+        dentry_t* ex = nullptr;
+        if (!root) {
+            ex = dcache_find_key_locked(d->d_sb, d->d_parent->d_inode->i_ino,
+                                        d->d_name, d->d_name_len, d);
+        }
+        if (ex != nullptr) {
+            canonical = ex;
+            if (ex->d_lru_node.linked) g_dcache.lru.erase(*ex);
+            bool ex_positive = false;
+            {
+                spinlock_interrupt_about_guard dg(ex->d_lock);
+                ex_positive = (ex->d_inode != nullptr);
+                /* 返回给调用者的引用（与 normal publish 语义对齐）。 */
+                ++ex->d_count;
+                if (!ex_positive && ino != nullptr) {
+                    ex->d_inode = ino;
+                    ex->d_flags = static_cast<uint16_t>(
+                        ex->d_flags &
+                        static_cast<uint16_t>(~(DCACHE_NEGATIVE | DCACHE_NEW)));
+                }
+            }
+            if (!ex_positive && ino != nullptr) {
+                /* 负项原地转正：ino 所有权转给 canonical（与 d 一样挂别名）。 */
+                ino->i_dentry_aliases.push_back(*ex);
+            } else if (ino != nullptr) {
+                /* canonical 已是正项/负项与 got 冲突：保留 canonical，
+                 * 释放本次新拿到的 ino 引用（锁外 put）。 */
+                release_ino = ino;
+            }
         } else {
-            d->d_flags = static_cast<uint16_t>((d->d_flags | DCACHE_NEGATIVE) &
-                                               static_cast<uint16_t>(~DCACHE_NEW));
+            /* 无冲突：状态位与发布在同一次 g_dcache.lock 内完成，lookup
+             * 不会看到半发布状态。 */
+            {
+                spinlock_interrupt_about_guard dg(d->d_lock);
+                d->d_inode = ino;
+                if (ino) {
+                    d->d_flags = static_cast<uint16_t>(
+                        d->d_flags &
+                        static_cast<uint16_t>(~(DCACHE_NEGATIVE | DCACHE_NEW)));
+                } else {
+                    d->d_flags = static_cast<uint16_t>(
+                        (d->d_flags | DCACHE_NEGATIVE) &
+                        static_cast<uint16_t>(~DCACHE_NEW));
+                }
+            }
+            d->d_hash = hash;
+            if (!root) {
+                const uint32_t idx =
+                    static_cast<uint32_t>(hash % g_dcache.bucket_count);
+                if (g_dcache.buckets[idx].push_back(*d)) ++g_dcache.nr_entries;
+            }
+            if (d->d_sb) d->d_sb->s_dentries.push_back(*d);
+            if (d->d_parent) d->d_parent->d_subdirs.push_back(*d);
+            /* ino 所有权已由调用者交进来，这里只挂别名（不额外取引用）。 */
+            if (ino) ino->i_dentry_aliases.push_back(*d);
         }
     }
 
-    spinlock_interrupt_about_guard g(g_dcache.lock);
-
-    d->d_hash = hash;
-    if (!root) {
-        const uint32_t idx = static_cast<uint32_t>(hash % g_dcache.bucket_count);
-        if (g_dcache.buckets[idx].push_back(*d)) ++g_dcache.nr_entries;
-    }
-    if (d->d_sb) d->d_sb->s_dentries.push_back(*d);
-    if (d->d_parent) d->d_parent->d_subdirs.push_back(*d);
-    /* ino 所有权已由调用者交进来，这里只挂别名（不额外取引用）。 */
-    if (ino) ino->i_dentry_aliases.push_back(*d);
+    if (release_ino) vfs_inode_put(release_ino);
+    return canonical;
 }
 
 /* ════════════════════════════ d_instantiate ══════════════════════════ */
@@ -208,22 +276,45 @@ void d_instantiate(dentry_t* d, inode_t* ino)
 {
     if (!d || !ino) return;
 
-    /* 状态位与 d_inode 同一次 d_lock 内改：并发 lookup 只会看到「负项」或
-     * 「正项」，不会看到 d_inode 已写而 NEGATIVE 还在的中间态。 */
+    dentry_t* drop_dup = nullptr;
+    inode_t* drop_ino = nullptr;
     {
-        spinlock_interrupt_about_guard g(d->d_lock);
-        d->d_inode = ino;
-        d->d_flags = static_cast<uint16_t>(
-            d->d_flags & static_cast<uint16_t>(~(DCACHE_NEGATIVE | DCACHE_NEW)));
+        spinlock_interrupt_about_guard g(g_dcache.lock);
+
+        /* fail-safe 唯一性：若历史/异常状态已经存在同键其它 dentry，
+         * 摘掉重复项（dget 保活后锁外 dput），只保留当前实例化的 d。 */
+        if (d->d_sb && d->d_parent && d->d_parent->d_inode &&
+            d->d_name != nullptr && d->d_name_len != 0 &&
+            g_dcache.bucket_count != 0) {
+            dentry_t* dup = dcache_find_key_locked(
+                d->d_sb, d->d_parent->d_inode->i_ino, d->d_name,
+                d->d_name_len, d);
+            if (dup != nullptr) {
+                drop_dup = dup;
+                {
+                    spinlock_interrupt_about_guard dg(dup->d_lock);
+                    ++dup->d_count;
+                }
+                drop_ino = dcache_unlink_all_locked(dup);
+            }
+        }
+
+        if (d->d_lru_node.linked) g_dcache.lru.erase(*d);
+
+        /* 状态位、d_inode、别名边同一次 g_dcache.lock + d_lock 内改：
+         * 并发 lookup 只会看到「负项」或「正项」，不会看到半实例化状态。 */
+        {
+            spinlock_interrupt_about_guard dg(d->d_lock);
+            d->d_inode = ino;
+            d->d_flags = static_cast<uint16_t>(
+                d->d_flags & static_cast<uint16_t>(~(DCACHE_NEGATIVE | DCACHE_NEW)));
+        }
+        if (!d->d_alias_node.linked)
+            ino->i_dentry_aliases.push_back(*d);
     }
 
-    /* 别名边：d_add(负项) 不挂（ino == nullptr），这里补一次。
-     * push_back 对已 linked 的节点返回 false（不改链），所以本函数可重入；
-     * 挂链在 g_dcache.lock 下做（与 d_add / d_drop 的别名操作同一把锁）。 */
-    if (!d->d_alias_node.linked) {
-        spinlock_interrupt_about_guard g(g_dcache.lock);
-        if (!d->d_alias_node.linked) ino->i_dentry_aliases.push_back(*d);
-    }
+    if (drop_ino) vfs_inode_put(drop_ino);
+    if (drop_dup) dput(drop_dup);
 }
 
 /* ═════════════════════════════════ d_drop ═══════════════════════════ */
@@ -239,6 +330,33 @@ void d_drop(dentry_t* d)
     }
     /* 丢 inode 引用在锁外：put 归零会走 destroy_inode（析构 + 释放存储）。 */
     if (ino) vfs_inode_put(ino);
+}
+
+/* 兜底清理同键重复项（unlink/rmdir 成功后调用；正常唯一性修复后为 no-op）。 */
+void dcache_drop_duplicates(superblock_t* sb, dentry_t* parent,
+                            const char* name, uint16_t name_len,
+                            dentry_t* keep)
+{
+    if (!sb || !parent || !name || name_len == 0) return;
+    if (g_dcache.bucket_count == 0) return;
+    inode_t* pino = parent->d_inode;
+    if (!pino) return;
+    const uint64_t parent_ino = pino->i_ino;
+
+    for (uint32_t round = 0; round < 64; ++round) {
+        dentry_t* dup = nullptr;
+        {
+            spinlock_interrupt_about_guard g(g_dcache.lock);
+            dup = dcache_find_key_locked(sb, parent_ino, name, name_len, keep);
+            if (dup != nullptr) {
+                spinlock_interrupt_about_guard dg(dup->d_lock);
+                ++dup->d_count;   /* 锁外 d_drop/dput 期间保活 */
+            }
+        }
+        if (dup == nullptr) break;
+        d_drop(dup);
+        dput(dup);
+    }
 }
 
 /* ═════════════════════════════ dget / dput ══════════════════════════ */
@@ -268,6 +386,15 @@ void dput(dentry_t* d)
     inode_t* ino   = nullptr;
     {
         spinlock_interrupt_about_guard g(g_dcache.lock);
+        /* 复核 d_count 仍为 0：放下 d_lock 到拿到 dcache->lock 之间，
+         * d_lookup 可能已重新取走引用（d_count 0→1）。此时绝不能把它
+         * 当零引用入 LRU/摘链。锁序 g_dcache.lock > d_lock。 */
+        bool still_zero = false;
+        {
+            spinlock_interrupt_about_guard dg(d->d_lock);
+            still_zero = (d->d_count == 0);
+        }
+        if (!still_zero) return;
         if (d->d_hash_node.linked) {
             /* 已入哈希：留在缓存里，进 LRU 等回收；对象不释放。 */
             if (!d->d_lru_node.linked) g_dcache.lru.push_back(*d);
@@ -300,7 +427,9 @@ int d_move(dentry_t* d, dentry_t* new_parent, char* new_name, uint16_t new_len)
     /* 父引用转移：先取新父（同父也成对，出锁后再放旧父）。 */
     vfs_dentry_get(new_parent);
 
-    char*  old_name = nullptr;
+    char*    old_name = nullptr;
+    dentry_t* drop_dup = nullptr;
+    inode_t*  drop_ino = nullptr;
     {
         spinlock_interrupt_about_guard g(g_dcache.lock);
 
@@ -326,8 +455,19 @@ int d_move(dentry_t* d, dentry_t* new_parent, char* new_name, uint16_t new_len)
             d->d_sb, new_parent->d_inode->i_ino, new_name, new_len);
         d->d_hash = hash;
 
-        /* 4) 重插桶与新父 d_subdirs。哈希键在 VFS 语义层已保证唯一
-         *（目标 dentry 先 d_drop），这里 push_back 只做链操作。 */
+        /* 4) 唯一性 fail-safe：若目标键仍有残余同键 dentry（异常状态），
+         * 先摘除重复项再插入 d；正常 rename 流程目标已 d_drop，不会命中。 */
+        drop_dup = dcache_find_key_locked(
+            d->d_sb, new_parent->d_inode->i_ino, new_name, new_len, d);
+        if (drop_dup != nullptr) {
+            {
+                spinlock_interrupt_about_guard dg(drop_dup->d_lock);
+                ++drop_dup->d_count;
+            }
+            drop_ino = dcache_unlink_all_locked(drop_dup);
+        }
+
+        /* 5) 重插桶与新父 d_subdirs；此时新键唯一。 */
         const uint32_t new_idx = static_cast<uint32_t>(hash % g_dcache.bucket_count);
         if (g_dcache.buckets[new_idx].push_back(*d)) ++g_dcache.nr_entries;
         /* s_dentries 仍归同一个 sb（rename 已过 EXDEV 检查），不动；只迁移
@@ -336,6 +476,8 @@ int d_move(dentry_t* d, dentry_t* new_parent, char* new_name, uint16_t new_len)
     }
 
     delete[] old_name;
+    if (drop_ino) vfs_inode_put(drop_ino);
+    if (drop_dup) dput(drop_dup);
     dput(old_parent);   /* 与进锁前的 vfs_dentry_get(new_parent) 成对 */
     return 0;
 }

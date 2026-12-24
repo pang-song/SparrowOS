@@ -384,7 +384,7 @@ vfs_host_test.o: vfs_host_test.cpp $(VFS_HDRS)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
 vfs_host_test: $(VFS_OBJS)
-	$(CXX) -o $@ $(VFS_OBJS)
+	$(CXX) -o $@ $(VFS_OBJS) $(LDFLAGS)
 
 run_vfs_host: vfs_host_test
 	./vfs_host_test

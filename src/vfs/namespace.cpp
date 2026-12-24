@@ -281,8 +281,9 @@ int link_locked(vfs_view_t* view, const vfs_path_at_t& old_at,
         /* 已缓存的负项：原地转正（身份键不变，补一条别名边）。 */
         d_instantiate(new_d, src);
     } else {
-        /* 新候选：入哈希 + 父链 + 别名链，并置正项状态。 */
-        d_add(new_d, src);
+        /* 新候选：入哈希 + 父链 + 别名链；同键唯一性由 d_add 保证。 */
+        dentry_t* canon = d_add(new_d, src);
+        if (canon != new_d) dput(canon);
     }
 
 out:
@@ -434,8 +435,9 @@ int vfs_symlink(vfs_view_t* view, const path_t* base, const char* path,
         return ret;
     }
 
-    /* 发布：d_add 接管 ino 引用；dput(cand) 归零后进 LRU，缓存持有对象。 */
-    d_add(cand, ino);
+    /* 发布：d_add 接管 ino 引用并保证同键唯一；冲突时返回 canonical +1 引用。 */
+    dentry_t* canon = d_add(cand, ino);
+    if (canon != cand) dput(canon);
     dput(cand);
     path_put(par.parent);
     return 0;

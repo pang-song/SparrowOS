@@ -294,8 +294,14 @@ int remove_locked(vfs_view_t* view, const path_t* base, const char* path,
     if (ret == 0) {
         /* 后端条目已删：dcache 同事务转负项，lookup 立刻看不到正项。
          * d_drop 摘哈希/别名并置新；随后 path_put 的 dput 把它释放干净
-         * （未入哈希的 dentry 在 dput 归零时走 vfs_dentry_free）。 */
+         * （未入哈希的 dentry 在 dput 归零时走 vfs_dentry_free）。
+         * 另按 key 兜底清理同键残余重复 dentry（根因已由 d_add 唯一性阻止）。 */
+        superblock_t* dsb = d->d_sb;
+        dentry_t* dparent = d->d_parent;
+        const char* dname = d->d_name;
+        const uint16_t dname_len = d->d_name_len;
         d_drop(d);
+        dcache_drop_duplicates(dsb, dparent, dname, dname_len, nullptr);
     }
     path_put(p);
     return ret;
@@ -393,8 +399,10 @@ int vfs_mkdir(vfs_view_t* view, const path_t* base, const char* path,
         return ret;
     }
 
-    /* 发布：d_add 接管 ino 引用（负项走同一条，nullptr 不入别名链）。 */
-    d_add(cand, ino);
+    /* 发布：d_add 接管 ino 引用并保证同键唯一；冲突时返回 canonical +1 引用
+     * （如已缓存负项就地转正），丢弃未入链候选并释放 canonical 的临时引用。 */
+    dentry_t* canon = d_add(cand, ino);
+    if (canon != cand) dput(canon);
     dput(cand);                 /* 归零 → 进 LRU；缓存继续持有对象 */
     path_put(par.parent);
     return 0;
@@ -457,7 +465,8 @@ int vfs_mknod(vfs_view_t* view, const vfs_path_at_t& at,
         return ret;
     }
 
-    d_add(cand, ino);           /* 接管 ino 引用 */
+    dentry_t* canon = d_add(cand, ino);   /* 接管 ino 引用；保证同键唯一 */
+    if (canon != cand) dput(canon);
     dput(cand);                 /* 归零 → 进 LRU；缓存继续持有对象 */
     path_put(par.parent);
     return 0;
