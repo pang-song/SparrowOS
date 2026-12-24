@@ -136,13 +136,18 @@ sq.completion_word[cid] = NVMe::entry_block_token;  // 与写 SQE 的先后无�
 sq_ring[cid] = cmd;
 sq_ring[cid].fiedls.cid = cid;
 sq.tail_idx = ...;
-// 出锁
-sq_dorbell_write(qid, new_tail);                    // 门铃必须在复位之后
+sq_dorbell_write(qid, new_tail);                    // 门铃必须在复位之后，且在 sq_lock 内
 ```
 
 顺序理由：**唯一的分界线是门铃**。设备在门铃之前不可能完成，所以"复完成字"与"写 SQE"
 谁先谁后都不影响正确性（现有代码是 SQE 先、谓词后，可以保持，减少 diff）；
 门铃必须最后，保证设备看到的任何 SQE 都对应一个已经复位的完成字。
+
+**doorbell 必须与 tail 分配同处 `sq_lock` 临界区（2026-12-24 9B-1 修复）**：若锁内取好
+tail 后出锁才写 MMIO，同 SQ 的并发提交者可能把较小 tail 晚写到 doorbell（真实 MMIO
+顺序回退）；控制器会重放陈旧 SQ 条目并产生旧 CID 的重复 completion，进而把已复用/释放的
+槽、帧、PRP 页重新写入。锁内顺序为 SQ/谓词/tail 更新 → 编译屏障 → doorbell store → mfence，
+锁序不变（`sq_lock` 仍为 `cq_lock` 内层、短叶锁）。
 
 ### 4.3 中断侧（`cq_interrupt_handler`）
 

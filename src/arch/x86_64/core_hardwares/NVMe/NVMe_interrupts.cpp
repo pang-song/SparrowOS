@@ -24,9 +24,11 @@
  *
  *   [提交] try_cmd_submit
  *     sq_lock → flying_slots.set + sq_ring[cid] + block_tokens[cid] = entry_block_token
- *             → submit_count++ → sq_lock.unlock()
- *     sq_dorbell_write(qid, sq.tail_idx)
+ *             → submit_count++ → tail_idx++ → sq_dorbell_write(qid, new_tail)
+ *             → sq_lock.unlock()
  *     返回 cid
+ *     （doorbell 必须在 sq_lock 内、SQ/tail 更新之后敲：同 SQ 并发提交者的
+ *       tail 分配顺序才与真实 MMIO 顺序一致，不会出现 tail 回退与 stale SQE/CQE 重放）
  *
  *   [等待/释放] cmd_submit_and_process
  *     block_if_equal_slot(&sq.sq_lock, &sq.waiters[cid], &sq.block_tokens[cid],
@@ -143,10 +145,15 @@ bool NVMe_Controller::try_cmd_submit(uint16_t qid, NVMe::command::submit_command
         sq.tail_idx = (sq.tail_idx + 1) % sq.num_of_entries;
         new_tail = sq.tail_idx;
         cid_out = cid;
+
+        /* 修复：doorbell 必须在 sq_lock 内、SQ/tail 更新之后敲，使同 SQ 的
+         * tail 分配顺序与真实 MMIO 顺序严格一致；否则并发提交者可能把较小
+         * tail 晚写到 doorbell（真实回退），控制器会重放陈旧 SQ 条目并产生
+         * 旧 CID 的重复 completion。sq_dorbell_write 内仍保留编译屏障 +
+         * doorbell 后 mfence；此处为短临界区（无新增业务锁）。 */
+        sq_dorbell_write(qid, new_tail);
     }
 
-    // doorbell 在锁外敲：doorbell 值在锁内取好，避免与并发提交争 tail_idx。
-    sq_dorbell_write(qid, new_tail);
     return true;
 }
 
