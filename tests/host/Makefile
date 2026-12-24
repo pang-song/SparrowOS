@@ -1133,3 +1133,15 @@ run_phase8_stress_host: phase8_stress_host_test
 	./phase8_stress_host_test
 
 .PHONY: run_phase8_stress_host
+
+# rbtree_insert_host_test — RBTree::insert(const T&) 浅拷贝析构回归
+rbtree_insert_host_test.o: rbtree_insert_host_test.cpp ../../src/include/lib/Ktemplats.h
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+rbtree_insert_host_test: rbtree_insert_host_test.o
+	$(CXX) -o $@ rbtree_insert_host_test.o $(LDFLAGS)
+
+run_rbtree_insert_host: rbtree_insert_host_test
+	./rbtree_insert_host_test
+
+.PHONY: run_rbtree_insert_host

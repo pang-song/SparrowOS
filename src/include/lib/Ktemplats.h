@@ -713,7 +713,12 @@ public:
 
     RBTree() : root(nullptr) {}
     // 清晰的返回值
-    bool insert(const T value) // 返回是否成功插入（如已存在返回false）
+    // 2026-12-24 根因修复：必须按 const T& 传参。旧签名按值接收 T，对
+    // task 这类含独占 char* name 的浅拷贝类型会创建临时副本；insert
+    // 返回时临时副本 ~T() 释放 name，节点 data 成为悬垂指针（后续收尸
+    // 二次释放复用缓冲 → dentry d_name 损坏/orphan）。内部立即拷贝进
+    // Node::data，不保存引用；临时量实参生命周期覆盖整个调用，安全。
+    bool insert(const T& value) // 返回是否成功插入（如已存在返回false）
     {
         if(root==nullptr){
             root=allocate_node(value);
