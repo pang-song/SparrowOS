@@ -79,10 +79,9 @@
   settle；失败分类（`FAIL_ASSERT/FAIL_RESIDUAL/WATCHDOG_TIMEOUT/SPDB_LOST/PANIC_DETECTED/
   ENV_FAIL`）；`rounds` 状态机化保存部分结果；异常有界 reset 回 Linux/拉日志；
   `SPDB_IFACE` 配置化；清理名单对齐；selftest 9/9。
-- **遗留对齐问题**：驱动 `parse_ummu_ownership` 期望输出含 prefix 或
-  `owned_swapped=...`，但当前 `ummu stat` 明细只有 `ino=...`、无路径/前缀，归属优先
-  解析不会命中（会回退全局增量）；9E 前需对齐（改内核输出或驱动按 `nlink==0`/基线
-  差分解析）。
+- **归属解析对齐（已修）**：驱动 `parse_ummu_ownership` 现解析真实 `ummu inode`
+  明细的 `nlink/swapped`，按 ino 去重，`unlinked_inodes>0` 即 FAIL_RESIDUAL；
+  selftest 15/15（real 仓本地改动，PM 统一收口提交）。
 
 ### 1.4 9B-O：故障可观测性（已提交 `3fe4b098`）
 
@@ -120,14 +119,18 @@
 
 > 新 PM 接手后先与人类监制确认优先级与放行；以下项全部闭环前阶段 9 不判 pass-after。
 
-### P0-1：9B-1 运行期静默数据损坏（**2026-12-24 KVM 已定位并修复；待实机重跑确认**）
+### P0-1：9B-1 运行期静默数据损坏（**2026-12-24 已定位并修复，KVM + LpVice 均已验证**）
 
 > 进展：E4 抓到正常 xctl 即存在真实 MMIO doorbell 回退 + 整环 `CQE_DUP`；E5 将
 > `sq_dorbell_write` 移入 `sq_lock` 后 xctl 两计数归零、order3 8/8 PASS（基线首轮
 > 即 4 岛 PARK）。根因/证据链见 `vfs_0.2.3_phase9_9b1_evidence_chain_draft.md`
 > §4.5–§4.6 与 `vfs_0.2.3_phase9_9b1_diagnosis_draft.md` §4.6–§4.7。
-> 遗留：LpVice 实机重跑验证（与 P0-2/P0-3 合并观察）；PRP list 形状缺陷/CQE 代次校验/
-> slot owner 加固另立 WP。
+> 后续 orphan inode 根因已闭环（E6，§7.6）：task name 缓冲 UAF（`RBTree::insert`
+> 按值拷贝，commit `a31efe4b`）、private_file borrowed alias 延迟退休泄漏（commit
+> `03e31968`）、dcache 同键唯一化/摘链加固（commit `30b71793`）。修复组合 KVM
+> 30/30 完整轮次、LpVice 4/4 轮通过（证据索引见 §9）。
+> 遗留：PRP list 形状缺陷/CQE 代次校验/slot owner 加固另立 WP；KVM 基线偶发 wait
+> hang 另立诊断 WP。
 
 - 现象：
   - KVM 当前 HEAD（`3fe4b098` 及之前）`swap_islands` order3 生产形态 5 轮中 2 轮失败：
@@ -165,15 +168,20 @@
 - 诊断设施保留：`AddresSpace.cpp` 的 `cX:at=...` panic `will` 字段与
   `returnable_ipi_send` 诊断计数；若 B 再 panic 可据此看 BUSY/超时分布。
 
-### P0-4：阶段 9 实机验收（9E）——等 P0-1/P0-2/P0-3 闭环后
+### P0-4：阶段 9 实机验收（9E）——**2026-12-24 实机 4/4 轮 PASS，待人类监制最终签字**
 
 - 判据（执行规划阶段 9）：LpVice 连续 ≥3 轮（含混合压力 + 并发 teardown/kill）全完成；
   最终轮无 PANIC/`panic.reset`、看门狗无挂断超时；`meminfo/vmstat/swapstat/swapcheck`
   对账一致、数据校验和一致、无泄漏/UAF/死锁/丢唤醒；panic 均经 postmortem 打捞分析
   修复回归；报告与原始日志归档 `real_mechain_test`；`swapoff`/TRIM 仍不在本刀。
-- 验收前先解决 `ummu stat` 归属解析对齐（见 1.3 遗留）；验收口径已是「本轮自建对象
-  增量/归属归零」而非全局 `swapped_chunks==0`。
+- 实机结果：主树 `30b71793` 镜像在 LpVice 连续 4 轮（mixed/borrow/exit + kill/teardown）
+  全部 PASS；每轮 cleanup 后 `unlinked_inodes=0/owned_residual=0/inflight=0/io_pool=0`，
+  `swapcheck ok=1`，数据校验一致，无 PANIC/看门狗超时/PF/orphan（证据索引见 §9）。
+- 驱动 `parse_ummu_ownership` 已按真实 `ummu inode nlink/swapped` 明细收紧解析
+  （real 仓 `scripts/lpvice_phase9_swap.py` 及自测，未提交前由 PM 收口）；验收口径为
+  「本轮自建对象增量/归属归零」而非全局 `swapped_chunks==0`。
 - 每轮人类监制放行；失败/panic 先保留证据再修；不得伪造结果。
+- 收尾：real 仓阶段 9 报告/证据索引待归档；kernel 侧执行计划/稳定性台账待更新结果指针。
 
 ### P1：PT 全解 / libipt（可选但已归档证据）
 

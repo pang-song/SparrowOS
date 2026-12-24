@@ -457,6 +457,36 @@ PRP1 指向的 page0，PRP2 列表对应的 page1..7 未被有效写入（写零
 - E4 直接抓到 `doorbell_rewind_real`（真实 `tsc_pre/post` MMIO 回退）+ `cqe_dup` 整 64-slot 扫掠（正常 xctl 亦 3×64）。
 - E5（doorbell 移入 `sq_lock`）单变量 A/B：xctl 两计数归零；order3 8/8 PASS（基线首轮即失败）。**9B-1 根因按 NVMe doorbell 锁外写收口（KVM 证据）**；实机重跑与下游加固项见 §4.6.3。
 
+### 7.6 E6 之后的更新（2026-12-24 夜间）：orphan inode 根因闭环与 LpVice 验收
+- LpVice 修复镜像首次实机跑（r1–r3 PASS）在 r4 cleanup 暴露 `nlink=0` orphan
+  inode（4K sync 文件）；收紧驱动解析 `nlink==0` 后按 `FAIL_RESIDUAL` 停批。KVM
+  r3sync 复现脚本随后多次命中同形态，并出现 cow 1MiB 与 shared 8MiB 形态。
+- 诊断推进（仅诊断 worktree，不入主树）：inodediag（`i_count_eff/rmap/dentry_aliases`）
+  → alias 身份/file_refs → 无锁 pf pending 字段 → `vfs_dentry_free` 陷阱与 alias
+  指针归属字段。命中现场显示 live dentry 的 `d_name` 缓冲内容被其他堆字符串覆盖
+  （`user_priv`/`uthread:*`/`stderr.*.tx` 等），`alias_bucket_matches=0`，而 dentry
+  结构体/链仍存活 → dcache key 失配，unlink 新建另一 dentry 摘条目，旧 dentry 继续
+  以正项 alias 持 inode 引用。
+- **根因一（orphan + alias 名称损坏）**：`Ktemplats::RBTree::insert(const T value)`
+  按值传参；`task_pool::commit(src)` 插入 `task` 时浅拷贝 `char* name`，insert 返回时
+  临时副本 `~task()` 释放刚分配的名字缓冲；收尸 `task_pool::release()` 节点析构再次
+  `delete[]`，把已复用的 dentry `d_name` 缓冲二次释放。修：`insert(const T&)` +
+  回归测试（commit `a31efe4b`）。
+- **根因二（shared 8MiB `borrow=90/other_refs=1`）**：`private_file_release()` 对
+  `map_count>0` 的 detached BORROWED alias 延迟退休，而撤 PTE 扣 `map_count` 路径不
+  触发 `retire_borrowed`；invalidate 未核实 PTE 是否实际清掉即摘树制造孤儿，源 inode
+  引用与源 `borrow_count` 永久滞留。修：pending_borrowed 挂起表 + 撤 PTE 唤醒退休 +
+  invalidate 时序/CoW 条件/finalize 断言（commit `03e31968`）。
+- **dcache 加固**：同键唯一化（`d_add` 返回 canonical）、`d_instantiate/d_move`
+  fail-safe、`dput` 归零复核、alias 摘链一致性与 unlink 兜底去重（commit `30b71793`）。
+- 验证：三修复组合诊断镜像 KVM `r3sync` 累计 **30/30 完整轮次**通过（`nlink=0` 0、
+  PF 0、rm ENOENT 0、alias 名称异常 0、panic 0；仅 1 次既有基线 wait hang，记录后换
+  part 完成）。LpVice 实机按收紧驱动连续 **4/4 轮 PASS**：每轮 cleanup 后
+  `unlinked_inodes=0/Owned_residual=0/inflight=0/io_pool=0`，无 PANIC/看门狗超时/PF/
+  orphan；证据归档 `real_mechain_test/logs/raw/20261224-195933_lpvice_phase9_fix_all/`。
+- 遗留独立观察：KVM 干净基线亦偶发 wait 60s hang（无 panic，岛/mode 不固定），与本次
+  修复无关，另立 WP 抓全 CPU/任务栈；PRP list 形状/CQE 代次/slot owner 加固另立 WP。
+
 ## 8. 下一轮如何反证/收敛（E4 草案，已于 2026-12-24 执行；保留历史设计）
 
 E3 已证明目标帧被岛1同 offset chunk 混页；E4 的首要目标是回答：
@@ -527,6 +557,17 @@ E4 运行矩阵：
   - xctl 断言归零、order3 r1..r8 全 PASS；摘要 `fix1_summary.txt`。
 - 主树干净修复 patch：`worktrees/out/wp9b1-fix1-clean.patch`；诊断 diff/构建日志：
   `worktrees/out/wp9b1-{e4-diag,fix1-diag}-*`（临时，非契约）。
+- E6 orphan/alias 诊断与验证（2026-12-24 夜）：
+  - KVM r3sync 命中/诊断证据（raw，untracked）：
+    `real_mechain_test/logs/raw/20261224_wp9b1_run3_inodediag_15/`、
+    `20261224_wp9b1_run4_dcachefix_30/`、`20261224_wp9b1_run5_dcachefix_diag/`；
+    worktrees 阶段证据：`worktrees/out/wp9b1-r3sync-kvm/run8_aliasdiag2/`、
+    `run18_combodiag_part2/`、`run22_combodiag3_summary/`（combodiag3 30/30）。
+  - 修复 clean patch：`worktrees/out/wp9b1-{taskfix,pffix3,dcachefix}-clean.patch`；
+    诊断组合 diff：`worktrees/out/wp9b1-combodiag3-diff.txt`（临时，非契约）。
+  - LpVice 实机 4/4 验收证据（raw，untracked）：
+    `real_mechain_test/logs/raw/20261224-195933_lpvice_phase9_fix_all/`
+    （`summary.json`/`verdict.txt` 等；机器事实只留该仓）。
 - 诊断 worktree 持久路径（不再是 /tmp）：
   `/home/PS/PS_git/OS_pj_uefi/worktrees/wp9b1-e3-diag` 等；diff/log 在
   `/home/PS/PS_git/OS_pj_uefi/worktrees/out/`。
