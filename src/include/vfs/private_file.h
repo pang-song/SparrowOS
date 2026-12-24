@@ -34,6 +34,7 @@
 #include <cerrno>                       /* 标准负 errno 契约 */
 #include "ummu/host.h"                  /* content_host_t / content_host_ops */
 #include "ummu/content_tree.h"          /* content_tree（内联成员） */
+#include "lib/xarray.h"                 /* S4 detached BORROWED alias 挂起表 */
 
 struct inode_t;
 class AddressSpace;
@@ -82,6 +83,12 @@ struct private_file_t {
     /* private_file_t 自己的真实生命周期计数器；host.refcount 指向本字段
      * （vfs_private_file_create 绑定）。 */
     uint64_t       own_refcount     = 0;
+
+    /* S4 P0：已从 tree.pages 摘除但尚未退休/delete 的 BORROWED alias
+     * 挂起表（键 = chunk* 指针值，值 = chunk*；host.lock 保护）。只存指针
+     * 身份不拥有对象；插入/认领均在本表内完成，锁外 retire/delete。
+     * XArray 节点分配沿用 host.lock > kemalloc 受控例外（与 tree.pages 同）。 */
+    Ktemplats::XArray<chunk> pending_borrowed;
 
     private_file_t() = default;
     private_file_t(const private_file_t&) = delete;

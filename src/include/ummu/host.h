@@ -308,6 +308,17 @@ struct content_host_ops {
      *     保守跳过该页，不换出）。 */
     int (*reclaim_unborrow)(content_host_t* h, uint64_t off_lo, uint64_t off_hi,
                             uint32_t* out_dma_gen);
+
+    /* 可选 S4：detached BORROWED alias 挂起表查询/认领（仅 private_file_t
+     * 提供；调用方必须已持 host->lock）。参数 c 只作指针值身份，不解引用
+     * （可能来自并发退休后的 stale 快照）。
+     *   · borrowed_pending_find_locked：返回挂起表中与 c 同一指针的存活
+     *     chunk*；不在表中返回 nullptr。
+     *   · borrowed_pending_claim_locked：命中挂起表且 pin_count==0 &&
+     *     map_count==0 时，一次性摘表并清 kDetached，返回 c 所有权（调用方
+     *     锁外 retire/delete）；否则 nullptr。 */
+    chunk* (*borrowed_pending_find_locked)(content_host_t* h, const chunk* c);
+    chunk* (*borrowed_pending_claim_locked)(content_host_t* h, const chunk* c);
 };
 
 struct content_host_t {

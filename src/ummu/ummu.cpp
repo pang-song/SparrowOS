@@ -859,6 +859,54 @@ int ummu_tree_registry_scan(ummu_tree_cursor* cur, content_host_t** out_hosts,
     return 0;
 }
 
+namespace {
+
+/* 锁内按指针值身份查询私有宿主 pending 挂起表：绝不解引用 c（c 可能来自
+ * 已被并发退休/delete 的 stale 快照）。返回表中仍存活的 chunk* 或 nullptr。 */
+inline chunk* lookup_pending_borrowed_locked(content_host_t* host,
+                                             const chunk* c)
+{
+    if (host == nullptr || c == nullptr || host->ops == nullptr ||
+        host->ops->borrowed_pending_find_locked == nullptr) {
+        return nullptr;
+    }
+    return host->ops->borrowed_pending_find_locked(host, c);
+}
+
+/* 锁内一次性认领可退休的 detached BORROWED alias（从 host pending 表摘除 +
+ * 清 kDetached）；仅当 pin_count==0 && map_count==0 才成功。私有宿主须提供
+ * pending 表回调；无表宿主保留旧的 kDetached 直判（兼容合成测试 host）。
+ * 返回非空表示调用方必须在放掉 host.lock 后调用 retire_detached_borrowed。 */
+inline chunk* claim_detached_borrowed_orphan_locked(content_host_t* host,
+                                                    chunk* c)
+{
+    if (host == nullptr || c == nullptr) return nullptr;
+    if (host->ops != nullptr &&
+        host->ops->borrowed_pending_claim_locked != nullptr) {
+        return host->ops->borrowed_pending_claim_locked(host, c);
+    }
+    if (c->state() != ummu::chunk_state::borrowed || c->pin_count != 0 ||
+        c->map_count != 0 || !c->has_flag(ummu::chunk_flags::kDetached)) {
+        return nullptr;
+    }
+    c->clear_flag(ummu::chunk_flags::kDetached);
+    return c;
+}
+
+/* 锁外退休回调：归还源 borrow_count 并 delete（不得持 host.lock 调用）。 */
+inline void retire_detached_borrowed(content_host_t* host, chunk* c)
+{
+    if (c == nullptr) return;
+    if (host != nullptr && host->ops != nullptr &&
+        host->ops->retire_borrowed != nullptr) {
+        host->ops->retire_borrowed(host, c);
+    } else {
+        delete c;
+    }
+}
+
+} // namespace
+
 /* ── 释放 fault 交出的 chunk pin，并把「本次实际新增的 PTE 数」记进 map_count ──
  *
  * 调用时序：ops->chunk_load_or_found 返回已 pin 的 chunk* → 写页表 →
@@ -880,20 +928,11 @@ void ummu_chunk_put(content_host_t* host, chunk* c, uint64_t pte_new)
         if (c->pin_count > 0) --c->pin_count;
         /* S4 延迟退休热点：已从宿主树摘除的 BORROWED 别名，最后一个 pin
          * 归零时（且无残留 PTE map_count）交给宿主回调归还源 borrow_count
-         * 并 delete。回调必须在 host.lock 释放后调用（不得锁内 delete/重入）。 */
-        if (c->state() == ummu::chunk_state::borrowed && c->pin_count == 0 &&
-            c->map_count == 0 &&
-            c->has_flag(ummu::chunk_flags::kDetached)) {
-            orphan = c;
-        }
+         * 并 delete。回调必须在 host.lock 释放后调用（不得锁内 delete/重入）。
+         * 通过 claim helper 一次性取走，避免与撤 PTE 扣账路径重复退休。 */
+        orphan = claim_detached_borrowed_orphan_locked(host, c);
     }
-    if (orphan != nullptr) {
-        if (host->ops != nullptr && host->ops->retire_borrowed != nullptr) {
-            host->ops->retire_borrowed(host, orphan);
-        } else {
-            delete orphan;
-        }
-    }
+    if (orphan != nullptr) retire_detached_borrowed(host, orphan);
 }
 
 /* ── #PF 主提交：写页表 + 记账 + 解除 pin，一次完成 ──
@@ -2074,17 +2113,34 @@ uint64_t chunk_unmap_phys_base(const chunk& c)
 }
 
 /* 同一段清除结果里，把实际清掉的页数记回快照时的同一 chunk（调用方不持
- * host.lock）。expected 为快照携带的身份（仅做指针比较，不解引用）；若该
- * offset 已被替换成别的 chunk 则绝不扣新 chunk 的 map_count。 */
+ * host.lock）。expected 为快照携带的身份；若该 offset 已被替换成别的 chunk
+ * 则绝不扣新 chunk 的 map_count。
+ *
+ * S4 retire 唤醒缺口（P0 安全版）：若 expected 是并发被摘树（CoW/失效/
+ * release）的 detached BORROWED alias，它可能已 delete；绝不能解引用
+ * expected。仅在 host.lock 内用其指针值查询 host pending 挂起表，命中则
+ * 引用表中存活 chunk* 扣 map_count，并在 pin/map 同时归零时走锁外
+ * retire_borrowed 收尾；未命中（已退休/被替换）安全 skip。 */
 void unmap_sub_chunk_map_count_checked(content_host_t* host, uint64_t chunk_off,
-                                       chunk* expected, uint64_t cleared)
+                                       chunk* expected, bool expected_borrowed,
+                                       uint64_t cleared)
 {
     if (host == nullptr || cleared == 0) return;
-    spinlock_interrupt_about_guard g(host->lock);
-    chunk* live = content_host_tree(host)->pages.find(chunk_off);
-    if (live == nullptr) return;
-    if (expected != nullptr && live != expected) return;
-    chunk_map_count_sub(live, cleared);
+    chunk* orphan = nullptr;
+    {
+        spinlock_interrupt_about_guard g(host->lock);
+        chunk* live = content_host_tree(host)->pages.find(chunk_off);
+        chunk* target = nullptr;
+        if (live != nullptr && (expected == nullptr || live == expected)) {
+            target = live;
+        } else if (expected_borrowed && expected != nullptr) {
+            target = lookup_pending_borrowed_locked(host, expected);
+        }
+        if (target == nullptr) return;
+        chunk_map_count_sub(target, cleared);
+        orphan = claim_detached_borrowed_orphan_locked(host, target);
+    }
+    if (orphan != nullptr) retire_detached_borrowed(host, orphan);
 }
 
 /* 调用方持 host.lock：bind_id 仍是当前 rmap 中同一几何的 binding（TLB ACK
@@ -2340,16 +2396,32 @@ int unmap_range_filtered_impl(content_host_t* host,
                     total_cleared += cleared;
                     if (cleared != 0) any_cleared = true;
                     bool ver_ok = false;
+                    chunk* orphan = nullptr;
                     {
                         spinlock_interrupt_about_guard g(host->lock);
                         ver_ok = rmap_binding_version_ok_locked(
                             host, s.bind_id, s.vbase, s.bytes, s.host_off);
                         chunk* live =
                             content_host_tree(host)->pages.find(s.chunk_off);
-                        if (live != nullptr && live == s.chunk_ptr)
-                            chunk_map_count_sub(live, cleared);
+                        chunk* target = nullptr;
+                        if (live != nullptr && live == s.chunk_ptr) {
+                            target = live;
+                        } else if (cleared != 0 && s.is_borrowed != 0 &&
+                                   s.chunk_ptr != nullptr) {
+                            /* detached BORROWED alias：只用指针值查 pending
+                             * 挂起表，禁止解引用可能已 delete 的 s.chunk_ptr。 */
+                            target = lookup_pending_borrowed_locked(
+                                host, s.chunk_ptr);
+                        }
+                        if (target != nullptr) {
+                            chunk_map_count_sub(target, cleared);
+                            orphan = claim_detached_borrowed_orphan_locked(
+                                host, target);
+                        }
                     }
                     s.as->as_put_reclaim();
+                    if (orphan != nullptr)
+                        retire_detached_borrowed(host, orphan);
                     if (!ver_ok) {
                         version_changed = true;
                         pass_changed = true;
@@ -2450,8 +2522,9 @@ int ummu_interval_unmap_range(AddressSpace* as, ummu_interval_t* iv,
                 const uint64_t cleared = unmap_pte_segment_run(
                     as, vpn, ppn, npages, node->prot, &failed);
                 total_cleared += cleared;
-                unmap_sub_chunk_map_count_checked(host, c_lo, batch[i].ptr,
-                                                  cleared);
+                unmap_sub_chunk_map_count_checked(
+                    host, c_lo, batch[i].ptr,
+                    c.state() == ummu::chunk_state::borrowed, cleared);
             }
             done_idx += n;
         }
@@ -2623,11 +2696,29 @@ int ummu_faultin_page(const ummu_faultin_req* req,
                 vm_unmap_stats_t st{};
                 (void)req->as->disable_low_half_vm_interval(mi, &st);
                 if (st.pte_cleared > 0) {
-                    spinlock_interrupt_about_guard g(req->host->lock);
-                    chunk* cur = content_host_tree(req->host)->pages.find(off);
-                    if (cur == old_alias && cur->state() == ummu::chunk_state::borrowed) {
-                        chunk_map_count_sub(cur, st.pte_cleared);
+                    chunk* orphan = nullptr;
+                    {
+                        spinlock_interrupt_about_guard g(req->host->lock);
+                        chunk* cur =
+                            content_host_tree(req->host)->pages.find(off);
+                        chunk* target = nullptr;
+                        if (cur == old_alias &&
+                            cur->state() == ummu::chunk_state::borrowed) {
+                            target = cur;
+                        } else if (old_alias != nullptr) {
+                            /* stale 快照可能已 delete：只按指针值查 pending
+                             * 挂起表，禁止解引用 old_alias。 */
+                            target = lookup_pending_borrowed_locked(
+                                req->host, old_alias);
+                        }
+                        if (target != nullptr) {
+                            chunk_map_count_sub(target, st.pte_cleared);
+                            orphan = claim_detached_borrowed_orphan_locked(
+                                req->host, target);
+                        }
                     }
+                    if (orphan != nullptr)
+                        retire_detached_borrowed(req->host, orphan);
                 }
                 (void)req->as->invalidate_low_half_range(vpn, 1);
                 req->as->release_deferred_pt_pages(&st);
@@ -3406,6 +3497,11 @@ void ummu_proxy_sweep_holes(content_host_t* host)
         for (uint32_t i = 0; i < n; ++i) {
             chunk* c = retired[i];
             if (c == nullptr) continue;
+            if (c->state() == ummu::chunk_state::borrowed) {
+                /* direct sweep 退休不属于 private pending orphan：清掉
+                 * kDetached 再进宿主 retire 回调，防止误扣 orphan_borrowed。 */
+                c->clear_flag(ummu::chunk_flags::kDetached);
+            }
             ummu_chunk_release_info info{};
             const int rc = ummu_chunk_release(host, c, nullptr, &info);
             if (rc != 0) {

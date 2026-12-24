@@ -123,12 +123,13 @@ chunk* private_file_borrow_alias(private_file_t* pf, uint64_t off,
  * S4 延迟退休：pin_count>0 的在途别名只从树摘除，仍保留源 borrow_count
  * 引用（orphan_borrowed++）；等最后一个 ummu_chunk_put pin 归零后由
  * retire_borrowed 归还 borrow_count 并 delete，绝不在仍被 pin 时 UAF。 */
-void private_file_drop_borrowed_range(private_file_t* pf, uint64_t lo,
-                                      uint64_t hi)
+int private_file_drop_borrowed_range(private_file_t* pf, uint64_t lo,
+                                     uint64_t hi)
 {
-    if (pf == nullptr || pf->source_inode == nullptr || lo >= hi) return;
+    if (pf == nullptr || pf->source_inode == nullptr || lo >= hi) return 0;
     inode_t* src = pf->source_inode;
     constexpr unsigned kBatch = 16;
+    int err = 0;
 
     for (;;) {
         chunk* victims[kBatch];
@@ -136,12 +137,18 @@ void private_file_drop_borrowed_range(private_file_t* pf, uint64_t lo,
         chunk* retired_now[kBatch];
         unsigned n = 0;
         unsigned rn = 0;
+        bool erased_any = false;
         {
             spinlock_interrupt_about_guard sg(src->host.lock);
             {
                 spinlock_interrupt_about_guard pg(pf->host.lock);
                 pf->tree.pages.for_each([&](uint64_t c_lo, chunk& c) {
                     if (c.state() != ummu::chunk_state::borrowed) return true;
+                    /* S4 invalidate 时序：只有确认 map_count==0 的 alias 才可
+                     * 摘树/置 kDetached。若 AS dying 跳过或 PTE 未实际清掉
+                     * （map_count>0），保留在 pf tree 中，交给后续正常 unmap /
+                     * release 处理，避免制造无法再扣 map_count 的孤儿。 */
+                    if (c.map_count != 0) return true;
                     const uint64_t cbytes =
                         (c.order() > 18) ? kPageSize : (kPageSize << c.order());
                     const uint64_t c_hi =
@@ -156,11 +163,26 @@ void private_file_drop_borrowed_range(private_file_t* pf, uint64_t lo,
                 });
                 for (unsigned i = 0; i < n; ++i) {
                     chunk* c = victims[i];
+                    const bool immediate = (c->pin_count == 0 &&
+                                            c->map_count == 0);
+                    bool pending_added = false;
+                    if (!immediate) {
+                        if (!pf_pending_add_locked(pf, c)) {
+                            victims[i] = nullptr;
+                            err = -ENOMEM;
+                            continue;   /* 留树等下次，不制造无主记录 */
+                        }
+                        pending_added = true;
+                    }
                     victims[i] = pf->tree.pages.erase(keys[i]);
-                    if (victims[i] == nullptr) continue;
-                    /* erase 成功：标记离树不变量（同 host.lock 临界区）。 */
-                    c->add_flag(ummu::chunk_flags::kDetached);
-                    if (c->pin_count == 0 && c->map_count == 0) {
+                    if (victims[i] == nullptr) {
+                        if (pending_added) pf_pending_remove_locked(pf, c);
+                        continue;
+                    }
+                    erased_any = true;
+                    c = victims[i];
+                    if (immediate) {
+                        c->clear_flag(ummu::chunk_flags::kDetached);
                         /* 无在途 pin 且无残留 PTE：可在源锁内立即归还 borrow。 */
                         chunk* bsrc = chunk_borrow_source(*c);
                         if (bsrc != nullptr && bsrc->borrow_count > 0) {
@@ -168,7 +190,9 @@ void private_file_drop_borrowed_range(private_file_t* pf, uint64_t lo,
                         }
                         retired_now[rn++] = c;
                     } else {
-                        /* 在途 pin / 残留 PTE：保留 borrow 引用，交给归零回调。 */
+                        /* 在途 pin / 残留 PTE：挂 pending 表，保留 borrow
+                         * 引用，交给归零/扣账路径统一 claim 退休。 */
+                        c->add_flag(ummu::chunk_flags::kDetached);
                         ++pf->orphan_borrowed;
                     }
                 }
@@ -177,7 +201,11 @@ void private_file_drop_borrowed_range(private_file_t* pf, uint64_t lo,
         if (n == 0) break;
         /* 源锁已释放：只 delete 已归还引用的记录（BORROWED 不拥有物理帧）。 */
         for (unsigned i = 0; i < rn; ++i) delete retired_now[i];
+        /* progress 防护：本轮若 pending add 失败且没有任何 erase 进展，
+         * 绝不空转 for(;;)；alias 留在树中，返回 -ENOMEM 交调用方上报。 */
+        if (!erased_any) break;
     }
+    return err;
 }
 } // namespace private_file_detail
 
@@ -189,6 +217,12 @@ void private_file_retire_borrowed(content_host_t* h, chunk* c)
 {
     if (c == nullptr) return;
     private_file_t* pf = host_as_private_file(h);
+    /* kDetached 在私有 pending claim 路径保留到回调；direct/sweep 等非
+     * pending 退休路径在调用前清掉该标志（见 ummu_proxy_sweep_holes /
+     * drop/cow 立即路径）。只有 pending orphan 才允许递减 orphan_borrowed，
+     * 避免 direct 退休误扣真正 pending 计数。 */
+    const bool from_pending = c->has_flag(ummu::chunk_flags::kDetached);
+    c->clear_flag(ummu::chunk_flags::kDetached);
     if (c->state() == ummu::chunk_state::borrowed) {
         chunk* bsrc = chunk_borrow_source(*c);
         if (pf != nullptr && pf->source_inode != nullptr &&
@@ -203,7 +237,9 @@ void private_file_retire_borrowed(content_host_t* h, chunk* c)
     bool finalize = false;
     {
         spinlock_interrupt_about_guard g(h->lock);
-        if (pf->orphan_borrowed > 0) --pf->orphan_borrowed;
+        if (from_pending) {
+            if (pf->orphan_borrowed > 0) --pf->orphan_borrowed;
+        }
         if (pf->release_pending && !pf->release_active &&
             pf->orphan_borrowed == 0) {
             finalize = true;
@@ -265,8 +301,6 @@ int vfs_private_invalidate_borrowed_range(inode_t* src,
         content_host_t* snap[kSnapBatch];
         unsigned n = 0;
         bool more = false;
-        bool host_get_failed = false;
-        int get_err = 0;
 
         {
             spinlock_interrupt_about_guard ig(src->i_lock);
@@ -274,16 +308,16 @@ int vfs_private_invalidate_borrowed_range(inode_t* src,
                 ? src->i_private_files.next_of(*anchor)
                 : src->i_private_files.front();
             while (it != nullptr && n < kSnapBatch) {
-                const int hrc = ummu_host_get(&it->host);
-                if (hrc < 0) {
-                    host_get_failed = true;
-                    get_err = hrc;
-                    break;
+                private_file_t* next = src->i_private_files.next_of(*it);
+                /* release_pending 的 pf 仍在链上（finalize 才摘链），其
+                 * refcount 已为 0，host_get 语义拒绝 0→1；跳过它继续处理
+                 * 其它 pf，不能因一个正在收尾的宿主中止整个 invalidate。 */
+                if (ummu_host_get(&it->host) == 0) {
+                    snap[n++] = &it->host;
                 }
-                snap[n++] = &it->host;
-                it = src->i_private_files.next_of(*it);
+                it = next;
             }
-            if (!host_get_failed) more = (it != nullptr);
+            more = (it != nullptr);
         }
 
         if (anchor_ref) {
@@ -292,12 +326,6 @@ int vfs_private_invalidate_borrowed_range(inode_t* src,
             anchor_ref = false;
         }
 
-        if (host_get_failed) {
-            for (unsigned i = 0; i < n; ++i) {
-                (void)ummu_host_put(snap[i]);
-            }
-            return get_err;
-        }
         if (n == 0) break;
 
         for (unsigned i = 0; i < n; ++i) {
@@ -327,7 +355,14 @@ int vfs_private_invalidate_borrowed_range(inode_t* src,
                 }
                 continue;
             }
-            private_file_drop_borrowed_range(pf, lo_a, hi_a);
+            /* 不只看 uk==0：若 AS dying 导致快照跳过/PTE 未实际清掉，
+             * alias.map_count 仍 >0；drop helper 只摘 map_count==0 的
+             * alias，其余保留在 pf tree 等后续正常 unmap/release。 */
+            const int drc = private_file_drop_borrowed_range(pf, lo_a, hi_a);
+            if (drc < 0 && !saw_error) {
+                saw_error = true;
+                first_err = drc;
+            }
         }
 
         if (!more) {

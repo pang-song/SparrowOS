@@ -37,6 +37,8 @@
 #include "Scheduler/process.h"
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cerrno>
 #include <cstdlib>
@@ -116,6 +118,8 @@ extern uint64_t g_host_fake_as_protect_pages;
 extern uint64_t g_host_fake_as_fail_vpn;
 extern int g_host_fpa_frames_outstanding;
 extern uint64_t g_host_fpa_free_calls;
+extern void (*g_host_fake_as_disable_hook_as)(AddressSpace* as,
+                                               uint64_t vpn, uint64_t npages);
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -509,9 +513,17 @@ static void test_delayed_retire(vfs_view_t* view)
             inode_t* src2 = fd2->f_inode;
             chunk* s0 = find_chunk(&src2->host, 0);
             const int fpa_before = g_host_fpa_frames_outstanding;
+            const uint64_t src2_cnt_base = src2->i_count;
+            const uint64_t src2_chain_base =
+                src2->i_private_files.size();
             private_file_t* pf2 =
                 make_pf(src2, 0, kPage, kPage, "ret2: create pf");
             if (pf2 && s0) {
+                check_u64(src2->i_count, src2_cnt_base + 1,
+                          "ret2: src ref +1 after create");
+                check_u64(src2->i_private_files.size(),
+                          src2_chain_base + 1,
+                          "ret2: source chain visible after create");
                 chunk* alias = load_ro(pf2, 0);
                 check(alias && alias->pin_count == 1, "ret2: alias pinned");
                 int ck{};
@@ -527,6 +539,13 @@ static void test_delayed_retire(vfs_view_t* view)
                       "ret2: host_put release deferred ok");
                 check(pf2->release_pending && !pf2->release_active,
                       "ret2: release pending on pinned orphan");
+                check_u64(pf2->pending_borrowed.nr_entries(), 1,
+                          "ret2: pending table holds orphan");
+                check_u64(src2->i_count, src2_cnt_base + 1,
+                          "ret2: src ref retained across pending release");
+                check_u64(src2->i_private_files.size(),
+                          src2_chain_base + 1,
+                          "ret2: source chain visible during pending");
                 check_u64(s0->borrow_count, 1,
                           "ret2: borrow retained across deferred release");
                 /* 归还最后一个 pin：回调归还 borrow_count 并 finalize
@@ -534,6 +553,10 @@ static void test_delayed_retire(vfs_view_t* view)
                 ummu_chunk_put(&pf2->host, alias, 0);
                 check_u64(s0->borrow_count, 0,
                           "ret2: borrow released in final callback");
+                check_u64(src2->i_count, src2_cnt_base,
+                          "ret2: src ref released after finalize");
+                check_u64(src2->i_private_files.size(), src2_chain_base,
+                          "ret2: source chain unlinked at finalize");
                 check_u64((uint64_t)g_host_fpa_frames_outstanding,
                           (uint64_t)fpa_before,
                           "ret2: no private frame leak after finalize");
@@ -660,6 +683,17 @@ static void test_mt_same_borrow(vfs_view_t* view)
             chunk* alias = find_chunk(&pf->host, 0);
             check(alias && alias->state() == ummu::chunk_state::borrowed,
                   "mt: alias present");
+            /* 生产路径中 ummu_faultin_page 在调用 chunk_cow_break 前已经
+             * 撤掉旧 alias PTE 并扣 map_count；本用例直接调 cow_break，
+             * 显式模拟这一步，否则 map_count>0 的旧 alias 必须走 orphan
+             * 延迟退休（新契约：pin/map 同时为 0 才可立即归还 borrow）。 */
+            ummu_unmap_result ur_alias{};
+            check(ummu_host_unmap_range_filtered(
+                      &pf->host, 0, kPage, UMMU_UNMAP_BORROWED,
+                      &ur_alias) == 0 &&
+                      ur_alias.pte_cleared == 1 &&
+                      alias->map_count == 0,
+                  "mt: old alias PTE cleared before cow_break");
             /* 多线程竞争 chunk_cow_break：只允许一个私有帧落树，其余复用胜者 */
             constexpr int kThreads = 4;
             chunk* results[kThreads] = {};
@@ -780,6 +814,8 @@ static void test_punch_gate_and_deferred(vfs_view_t* view)
         check_u64(src0->borrow_count, 1,
                   "punch: pinned alias keeps source borrow 1");
         check_u64(pf->orphan_borrowed, 1, "punch: orphan tracked");
+        check_u64(pf->pending_borrowed.nr_entries(), 1,
+                  "punch: orphan registered in pending table");
         check(find_chunk(&pf->host, 0) == nullptr,
               "punch: p0 alias removed from tree");
         chunk* still0 = find_chunk(&src->host, 0);
@@ -801,6 +837,8 @@ static void test_punch_gate_and_deferred(vfs_view_t* view)
         if (a0) ummu_chunk_put(&pf->host, a0, 0);
         check_u64(src0->borrow_count, 0, "punch: borrow released after unpin");
         check_u64(pf->orphan_borrowed, 0, "punch: orphan drained");
+        check_u64(pf->pending_borrowed.nr_entries(), 0,
+                  "punch: pending table drained");
         check(vfs_fallocate(view, {nullptr, "/s4_punch"}, {FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, kPage}) == 0,
               "punch: retry punch releases source page");
         check(find_chunk(&src->host, 0) == nullptr,
@@ -952,6 +990,233 @@ static void test_partial_elf_boundaries(vfs_view_t* view)
     check_u64((uint64_t)g_tmpfs_frames, 0, "100: tmpfs frames freed");
 }
 
+/* ── 8) P0：detached alias pending 表 / stale 快照不 deref / 单次 retire ── */
+static std::mutex g_p0_mu;
+static std::condition_variable g_p0_cv;
+static bool g_p0_reached = false;
+static bool g_p0_release = false;
+
+static void p0_disable_hook(AddressSpace*, uint64_t, uint64_t)
+{
+    std::unique_lock<std::mutex> lk(g_p0_mu);
+    g_p0_reached = true;
+    g_p0_cv.notify_all();
+    g_p0_cv.wait(lk, [] { return g_p0_release; });
+}
+
+static void test_pending_alias_once(vfs_view_t* view)
+{
+    const int fpa0 = g_host_fpa_frames_outstanding;
+    long fd_l = make_file(view, "/s4_p0", 1, 0x77);
+    check(fd_l > 0, "p0: create file");
+    if (fd_l <= 0) return;
+    file_t* fd = reinterpret_cast<file_t*>(fd_l);
+    inode_t* src = fd->f_inode;
+    chunk* src0 = find_chunk(&src->host, 0);
+    check(src0 != nullptr, "p0: source resident");
+    if (src0 == nullptr) { vfs_file_put(fd); return; }
+    private_file_t* pf = make_pf(src, 0, kPage, kPage, "p0: create pf");
+    if (pf == nullptr) { vfs_file_put(fd); return; }
+
+    process_vm_table vm{};
+    vm.address_space = host_fake_as_ptr();
+    const uint64_t va = 0xB0000;
+    ummu_interval_t* iv = make_iv(&vm, va, 1, rw_prot());
+    check(iv != nullptr, "p0: iv");
+    if (iv != nullptr) {
+        check(ummu_bind(iv, &pf->host, va, kPage, 0) == 0, "p0: bind");
+        fault_env e{iv, &pf->host, va, kPage, 0, va + kPage};
+        host_fake_as_reset();
+        check(fault_page(e, va, ro_prot(), false) == 0, "p0: borrow PTE");
+        chunk* alias = find_chunk(&pf->host, 0);
+        check(alias && alias->state() == ummu::chunk_state::borrowed &&
+                  alias->map_count == 1 && alias->pin_count == 0,
+              "p0: alias mapped pin0/map1");
+        check_u64(src0->borrow_count, 1, "p0: source borrow 1");
+
+        /* 暂停 unmap 线程在 AS disable 钩子内（已拍 alias 快照、尚未扣
+         * map_count）；主线程并发 CoW 替换 alias → 进入 pending 表。 */
+        g_p0_reached = false;
+        g_p0_release = false;
+        g_host_fake_as_disable_hook_as = p0_disable_hook;
+        int unm_rc = -999;
+        ummu_unmap_result unm_ur{};
+        std::thread unm([&] {
+            unm_rc = ummu_interval_unmap_range(host_fake_as_ptr(), iv, va,
+                                               va + kPage, &unm_ur);
+        });
+        {
+            std::unique_lock<std::mutex> lk(g_p0_mu);
+            check(g_p0_cv.wait_for(lk, std::chrono::seconds(5),
+                                   [] { return g_p0_reached; }),
+                  "p0: unmap paused in disable hook");
+        }
+        int ck = -999;
+        chunk* owned = cow_break(&pf->host, 0, &ck);
+        check(owned && ck == 0 &&
+                  owned->state() == ummu::chunk_state::resident,
+              "p0: concurrent cow replaced alias");
+        check_u64(pf->orphan_borrowed, 1, "p0: alias pending orphan 1");
+        check_u64(src0->borrow_count, 1, "p0: borrow retained in pending");
+        chunk* pending = nullptr;
+        {
+            spinlock_interrupt_about_guard g(pf->host.lock);
+            pending = pf->host.ops->borrowed_pending_find_locked(
+                &pf->host, alias);
+        }
+        check(pending == alias, "p0: pending table holds alias identity");
+        {
+            std::unique_lock<std::mutex> lk(g_p0_mu);
+            g_p0_release = true;
+            g_p0_cv.notify_all();
+        }
+        unm.join();
+        g_host_fake_as_disable_hook_as = nullptr;
+        check(unm_rc == 0, "p0: paused unmap success");
+        check_u64(unm_ur.pte_cleared, 1, "p0: unmapped 1 alias PTE");
+        check_u64(src0->borrow_count, 0, "p0: borrow released once");
+        check_u64(pf->orphan_borrowed, 0, "p0: orphan drained once");
+        /* stale alias 指针已 delete：只做指针值身份查询，不得再解引用。 */
+        chunk* stale_hit = nullptr;
+        chunk* stale_claim = nullptr;
+        {
+            spinlock_interrupt_about_guard g(pf->host.lock);
+            stale_hit = pf->host.ops->borrowed_pending_find_locked(
+                &pf->host, alias);
+            stale_claim = pf->host.ops->borrowed_pending_claim_locked(
+                &pf->host, alias);
+        }
+        check(stale_hit == nullptr && stale_claim == nullptr,
+              "p0: stale pointer absent from pending (no double retire)");
+        if (owned) ummu_chunk_put(&pf->host, owned, 0);
+        check_u64(host_fake_as_pte_count(), 0, "p0: no PTE remains");
+    }
+    destroy_binding_iv(iv);
+    release_pf(pf, "p0: release pf");
+    vfs_file_put(fd);
+    check(vfs_unlink(view, nullptr, "/s4_p0") == 0, "p0: unlink");
+    check_u64((uint64_t)g_host_fpa_frames_outstanding, (uint64_t)fpa0,
+              "p0: no FPA leak");
+    check_u64((uint64_t)g_tmpfs_frames, 0, "p0: no tmpfs leak");
+}
+
+/* ── 8b) P2：direct sweep 退休 borrowed alias 不误扣 orphan_borrowed ── */
+static void test_direct_retire_keeps_orphan_count(vfs_view_t* view)
+{
+    const int fpa0 = g_host_fpa_frames_outstanding;
+    long fd_l = make_file(view, "/s4_directret", 2, 0x79);
+    check(fd_l > 0, "direct: create file");
+    if (fd_l <= 0) return;
+    file_t* fd = reinterpret_cast<file_t*>(fd_l);
+    inode_t* src = fd->f_inode;
+    chunk* src0 = find_chunk(&src->host, 0);
+    chunk* src1 = find_chunk(&src->host, kPage);
+    private_file_t* pf =
+        (src0 && src1) ? make_pf(src, 0, 2 * kPage, 2 * kPage,
+                                 "direct: create pf")
+                       : nullptr;
+    if (pf && src0 && src1) {
+        /* page0：制造一个 pinned orphan（进 pending 表 + orphan_borrowed=1） */
+        chunk* a0 = load_ro(pf, 0);
+        check(a0 && a0->pin_count == 1, "direct: a0 pinned");
+        int ck = -999;
+        chunk* owned0 = cow_break(&pf->host, 0, &ck);
+        check(owned0 && ck == 0, "direct: p0 cow owned");
+        if (owned0) ummu_chunk_put(&pf->host, owned0, 0);
+        check_u64(pf->orphan_borrowed, 1, "direct: orphan 1");
+        check_u64(pf->pending_borrowed.nr_entries(), 1,
+                  "direct: pending 1");
+
+        /* page1：树内 live borrowed alias（pin 归零、未被 rmap 覆盖） */
+        chunk* a1 = load_ro(pf, kPage);
+        check(a1 && src1->borrow_count == 1, "direct: a1 borrow 1");
+        ummu_chunk_put(&pf->host, a1, 0);
+        a1 = find_chunk(&pf->host, kPage);
+        check(a1 && a1->pin_count == 0, "direct: a1 live pin0");
+
+        /* sweep holes 直接摘除 a1 并经 host retire 退休：不属于 pending
+         * orphan，不得递减 orphan_borrowed 或破坏 pending 表。 */
+        ummu_proxy_sweep_holes(&pf->host);
+        check(find_chunk(&pf->host, kPage) == nullptr,
+              "direct: p1 swept from tree");
+        check_u64(src1->borrow_count, 0, "direct: a1 borrow released");
+        check_u64(src0->borrow_count, 1, "direct: a0 borrow still 1");
+        check_u64(pf->orphan_borrowed, 1,
+                  "direct: sweep did not decrement orphan");
+        check_u64(pf->pending_borrowed.nr_entries(), 1,
+                  "direct: pending table still holds a0");
+
+        ummu_chunk_put(&pf->host, a0, 0);
+        check_u64(pf->orphan_borrowed, 0, "direct: a0 orphan drained");
+        check_u64(pf->pending_borrowed.nr_entries(), 0,
+                  "direct: pending drained");
+        check_u64(src0->borrow_count, 0, "direct: a0 borrow released");
+    }
+    release_pf(pf, "direct: release pf");
+    vfs_file_put(fd);
+    check(vfs_unlink(view, nullptr, "/s4_directret") == 0,
+          "direct: unlink");
+    check_u64((uint64_t)g_host_fpa_frames_outstanding, (uint64_t)fpa0,
+              "direct: no FPA leak");
+    check_u64((uint64_t)g_tmpfs_frames, 0, "direct: no tmpfs leak");
+}
+
+/* ── 9) P0(b)：双线程并发同页 write fault / CoW 替换 ── */
+static void test_mt_write_fault_same_page(vfs_view_t* view)
+{
+    const int fpa0 = g_host_fpa_frames_outstanding;
+    long fd_l = make_file(view, "/s4_mtwf", 1, 0x78);
+    check(fd_l > 0, "mtwf: create file");
+    if (fd_l <= 0) return;
+    file_t* fd = reinterpret_cast<file_t*>(fd_l);
+    inode_t* src = fd->f_inode;
+    chunk* src0 = find_chunk(&src->host, 0);
+    private_file_t* pf =
+        src0 ? make_pf(src, 0, kPage, kPage, "mtwf: create pf") : nullptr;
+    if (src0 && pf) {
+        process_vm_table vm{};
+        vm.address_space = host_fake_as_ptr();
+        const uint64_t va = 0xC0000;
+        ummu_interval_t* iv = make_iv(&vm, va, 1, rw_prot());
+        check(iv != nullptr, "mtwf: iv");
+        if (iv) {
+            check(ummu_bind(iv, &pf->host, va, kPage, 0) == 0,
+                  "mtwf: bind");
+            fault_env e{iv, &pf->host, va, kPage, 0, va + kPage};
+            host_fake_as_reset();
+            check(fault_page(e, va, ro_prot(), false) == 0,
+                  "mtwf: initial borrow");
+            constexpr int kThreads = 2;
+            int rcs[kThreads] = {-99, -99};
+            std::atomic<int> ready{0};
+            std::thread th[kThreads];
+            for (int i = 0; i < kThreads; ++i) {
+                th[i] = std::thread([&, i] {
+                    ready.fetch_add(1, std::memory_order_acq_rel);
+                    while (ready.load(std::memory_order_acquire) < kThreads) {}
+                    rcs[i] = fault_page(e, va, rw_prot(), true);
+                });
+            }
+            for (int i = 0; i < kThreads; ++i) th[i].join();
+            check(rcs[0] == 0 && rcs[1] == 0, "mtwf: both write faults ok");
+            chunk* owned = find_chunk(&pf->host, 0);
+            check(owned && owned->state() == ummu::chunk_state::resident &&
+                      owned->pin_count == 0 && owned->map_count == 1,
+                  "mtwf: single owned winner map1/pin0");
+            check_u64(src0->borrow_count, 0, "mtwf: borrow released once");
+            check_u64(pf->orphan_borrowed, 0, "mtwf: no orphan left");
+            check_u64(host_fake_as_pte_count(), 1, "mtwf: 1 writable PTE");
+        }
+        destroy_binding_iv(iv);
+        release_pf(pf, "mtwf: release pf");
+    }
+    vfs_file_put(fd);
+    check(vfs_unlink(view, nullptr, "/s4_mtwf") == 0, "mtwf: unlink");
+    check_u64((uint64_t)g_host_fpa_frames_outstanding, (uint64_t)fpa0,
+              "mtwf: no FPA leak");
+    check_u64((uint64_t)g_tmpfs_frames, 0, "mtwf: no tmpfs leak");
+}
+
 int main()
 {
     (void)ummu_init();
@@ -970,6 +1235,9 @@ int main()
             test_mt_same_borrow(view);
             test_punch_gate_and_deferred(view);
             test_partial_elf_boundaries(view);
+            test_pending_alias_once(view);
+            test_direct_retire_keeps_orphan_count(view);
+            test_mt_write_fault_same_page(view);
 
             check_u64((uint64_t)g_host_fpa_frames_outstanding, (uint64_t)fpa0,
                       "s4: no FPA frame leak at end");

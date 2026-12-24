@@ -70,6 +70,24 @@ void private_file_finalize(private_file_t* pf)
 {
     if (pf == nullptr) return;
     inode_t* src = pf->source_inode;
+    /* P2 断言：pending 表与 orphan_borrowed 必须在最终销毁前同时收口；
+     * 违反说明漏退休/计数错，fail-closed 带诊断，绝不静默丢弃表项。 */
+    const uint64_t pending_n = pf->pending_borrowed.nr_entries();
+    if (pending_n != 0 || pf->orphan_borrowed != 0) {
+        panic_v2(nullptr,
+                 "private_file_finalize invariant violated: host=%p "
+                 "source_ino=%llu pending=%llu orphan_borrowed=%u",
+                 static_cast<void*>(&pf->host),
+                 static_cast<unsigned long long>(
+                     src != nullptr ? src->i_ino : 0),
+                 static_cast<unsigned long long>(pending_n),
+                 static_cast<unsigned>(pf->orphan_borrowed));
+    }
+    /* S2/S4：release_pending 期间保持源 inode 反指链可见（诊断/reclaim
+     * 一致）；最终销毁前在 put 源 inode 之前幂等摘链，确保
+     * vfs_inode_try_destroy 看到的 i_private_files 已收口。调用上下文
+     * （release 尾部 / retire 回调锁外）不持任何 host 锁，允许取 i_lock。 */
+    private_file_unlink_source_chain(pf);
     ummu_content_tree_unpublish(&pf->tree);
     pf->source_inode = nullptr;
     if (src != nullptr) vfs_inode_put(src);
@@ -84,6 +102,7 @@ struct pf_release_batch {
     uint64_t release_keys[kReleaseBatch];
     unsigned n = 0, bn = 0, rn = 0;
     bool saw_busy = false;
+    bool pending_err = false;
 };
 
 /* 锁内收集 + erase（for_each 期间禁止 erase）并按 state 分类到本批：
@@ -108,16 +127,38 @@ void pf_release_detach_batch_locked(private_file_t* pf, pf_release_batch* b)
         return true;
     });
     for (unsigned i = 0; i < cn; ++i) {
-        chunk* c = pf->tree.pages.erase(b->keys[i]);
-        b->chunks[i] = c;
-        if (c == nullptr) continue;
+        chunk* c = cand[i];
+        const bool is_borrowed =
+            (c != nullptr && c->state() == ummu::chunk_state::borrowed);
+        const bool immediate = is_borrowed && c->pin_count == 0 &&
+                               c->map_count == 0;
+        bool pending_added = false;
+        if (is_borrowed && !immediate) {
+            /* P0：detached-but-not-retired alias 挂起表；插入必须在摘树
+             * 同一 host.lock 临界区内完成，键为 chunk* 身份。 */
+            if (!pf_pending_add_locked(pf, c)) {
+                b->pending_err = true;
+                continue;   /* 保留在树中，不制造无主记录 */
+            }
+            pending_added = true;
+        }
+        chunk* erased = pf->tree.pages.erase(b->keys[i]);
+        b->chunks[i] = erased;
+        if (erased == nullptr) {
+            if (pending_added) pf_pending_remove_locked(pf, c);
+            continue;
+        }
+        c = erased;
         ++b->n;
         if (c->state() == ummu::chunk_state::borrowed) {
-            c->add_flag(ummu::chunk_flags::kDetached);
-            if (c->pin_count == 0 && c->map_count == 0) {
+            if (immediate) {
+                /* 立即退休路径不挂起；清 kDetached 令牌后删。 */
+                c->clear_flag(ummu::chunk_flags::kDetached);
                 b->borrow_now[b->bn++] = c;
             } else {
-                /* 在途 pin / 残留 PTE：保留源 borrow_count，等归零回调。 */
+                /* 在途 pin / 残留 PTE：挂入 pending 表，保留源 borrow_count
+                 * 等 pin/map 归零后由统一 claim 退休。 */
+                c->add_flag(ummu::chunk_flags::kDetached);
                 ++pf->orphan_borrowed;
             }
         } else {
@@ -145,6 +186,7 @@ void pf_release_borrow_cb(void* ctx, chunk* c)
             --bsrc->borrow_count;
         }
     }
+    c->clear_flag(ummu::chunk_flags::kDetached);
     delete c;
 }
 
@@ -214,6 +256,14 @@ void private_file_release(content_host_t* h)
     for (;;) {
         pf_release_batch b{};
         pf_release_detach_batch_locked(pf, &b);
+        if (b.pending_err) {
+            panic_v2(nullptr,
+                     "private_file_release pending table insert failed: "
+                     "host=%p source_ino=%llu",
+                     static_cast<void*>(h),
+                     static_cast<unsigned long long>(
+                         src != nullptr ? src->i_ino : 0));
+        }
         if (b.n != 0) {
             const int drc = pf_release_dispose_batch(src, h, &b);
             if (drc != 0) {
@@ -293,8 +343,9 @@ void private_file_release(content_host_t* h)
         pf->tree.pages.clear();
     }
 
-    /* S2：release 在 put 源 inode / delete pf 之前幂等摘反指链。 */
-    private_file_unlink_source_chain(pf);
+    /* S2/S4：反指链不在此处摘；延迟退休期间保持可见，最终 destroy 前由
+     * private_file_finalize() 幂等摘除（避免 release_pending 窗口内
+     * i_private_files 提前消失导致 reclaim/诊断漏看）。 */
 
     bool finalize = false;
     {
@@ -325,6 +376,8 @@ const content_host_ops g_private_file_host_ops = {
     .chunk_cow_break        = private_file_chunk_cow_break,
     .borrow_map_commit      = private_file_borrow_map_commit,
     .mem_wiring             = private_file_mem_wiring,
+    .borrowed_pending_find_locked  = pf_pending_find_locked,
+    .borrowed_pending_claim_locked = pf_pending_claim_locked,
 };
 } // namespace
 

@@ -240,19 +240,23 @@ chunk* pf_cow_new_owned_chunk(phyaddr_t pa)
     return nc;
 }
 
-/* S4：已摘除的 BORROWED alias 若仍有在途 pin，保留源 borrow_count
- * 与记录直到 ummu_chunk_put 归零回调；pin==0 才立刻归还/锁外 delete。 */
+/* S4：已摘除的 BORROWED alias 只有 pin_count==0 且 map_count==0 才可立即
+ * 归还 borrow_count/delete；任一非零都保留为 orphan，等 pin 归零的
+ * ummu_chunk_put 或撤 PTE 扣 map_count 路径唤醒 retire_borrowed。 */
 void pf_cow_retire_detached_locked(private_file_t* pf, chunk* c,
                                    chunk** retired_alias)
 {
-    c->add_flag(ummu::chunk_flags::kDetached);
     chunk* bsrc = chunk_borrow_source(*c);
-    if (c->pin_count == 0) {
+    if (c->pin_count == 0 && c->map_count == 0) {
+        c->clear_flag(ummu::chunk_flags::kDetached);
         if (bsrc != nullptr && bsrc->borrow_count > 0) {
             --bsrc->borrow_count;
         }
         *retired_alias = c;
     } else {
+        /* 调用方已在摘树前把 c 挂入 pending 表（host.lock 内），此处只标
+         * kDetached 并计 orphan；后续 pin/map 归零由统一 claim 退休。 */
+        c->add_flag(ummu::chunk_flags::kDetached);
         ++pf->orphan_borrowed;
     }
 }
@@ -261,6 +265,11 @@ void pf_cow_retire_detached_locked(private_file_t* pf, chunk* c,
 void pf_cow_commit_same_alias_locked(private_file_t* pf, chunk* cur,
                                      uint64_t off, pf_cow_commit* io)
 {
+    const bool need_pending = (cur->pin_count != 0 || cur->map_count != 0);
+    if (need_pending && !pf_pending_add_locked(pf, cur)) {
+        io->err = -ENOMEM;
+        return;
+    }
     pf->tree.pages.erase(off);
     if (pf->tree.pages.insert(off, io->nc)) {
         io->nc->pin_count = 1;
@@ -270,6 +279,7 @@ void pf_cow_commit_same_alias_locked(private_file_t* pf, chunk* cur,
     } else {
         /* insert 失败：恢复原 alias 记录（不置 kDetached），不归还 borrow_count。 */
         (void)pf->tree.pages.insert(off, cur);
+        if (need_pending) pf_pending_remove_locked(pf, cur);
         io->err = -ENOMEM;
     }
 }
@@ -309,6 +319,11 @@ void pf_cow_commit_borrowed_locked(private_file_t* pf, chunk* cur,
         io->err = -EFAULT;
         return;
     }
+    const bool need_pending = (cur->pin_count != 0 || cur->map_count != 0);
+    if (need_pending && !pf_pending_add_locked(pf, cur)) {
+        io->err = -ENOMEM;
+        return;
+    }
     pf->tree.pages.erase(off);
     if (pf->tree.pages.insert(off, io->nc)) {
         io->nc->pin_count = 1;
@@ -317,6 +332,7 @@ void pf_cow_commit_borrowed_locked(private_file_t* pf, chunk* cur,
         io->committed = true;
     } else {
         (void)pf->tree.pages.insert(off, cur);
+        if (need_pending) pf_pending_remove_locked(pf, cur);
         io->err = -ENOMEM;
     }
 }

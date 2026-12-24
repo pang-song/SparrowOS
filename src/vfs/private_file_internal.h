@@ -44,6 +44,50 @@ inline uint64_t align_up_page_sat(uint64_t v)
     return (v + kPageMask) & ~kPageMask;
 }
 
+/* S4 P0：detached BORROWED alias 挂起表（调用方持 pf->host.lock）。
+ * 键为 chunk* 指针值，不 dereference c，支持 stale 快照指针只做身份比较。 */
+inline uint64_t pf_pending_key(const chunk* c)
+{
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(c));
+}
+
+inline bool pf_pending_add_locked(private_file_t* pf, chunk* c)
+{
+    if (pf == nullptr || c == nullptr) return false;
+    return pf->pending_borrowed.insert(c, pf_pending_key(c), 0);
+}
+
+inline void pf_pending_remove_locked(private_file_t* pf, const chunk* c)
+{
+    if (pf == nullptr || c == nullptr) return;
+    (void)pf->pending_borrowed.erase(pf_pending_key(c));
+}
+
+inline chunk* pf_pending_find_locked(content_host_t* h, const chunk* c)
+{
+    if (h == nullptr || c == nullptr || h->klass != CONTENT_PRIVATE_FILE)
+        return nullptr;
+    private_file_t* pf = host_as_private_file(h);
+    return pf->pending_borrowed.find(pf_pending_key(c));
+}
+
+inline chunk* pf_pending_claim_locked(content_host_t* h, const chunk* c)
+{
+    chunk* p = pf_pending_find_locked(h, c);
+    if (p == nullptr || p != c) return nullptr;
+    if (p->state() != ummu::chunk_state::borrowed || p->pin_count != 0 ||
+        p->map_count != 0) {
+        return nullptr;
+    }
+    private_file_t* pf = host_as_private_file(h);
+    chunk* got = pf->pending_borrowed.erase(pf_pending_key(c));
+    if (got != p) return nullptr;
+    /* 保留 kDetached 到 retire 回调：它是“来自 pending 表的 orphan”精确
+     * 标记，回调据此只对 pending orphan 递减 orphan_borrowed（防止 direct
+     * sweep 退休路径误扣）。一次性所有权仍由“已从 pending 表摘除”保证。 */
+    return p;
+}
+
 /* S3a：私有树里一条 chunk 记录是否可用（调用方持 private_file.host.lock）。
  * BORROWED 必须能解到仍 RESIDENT 的源 chunk，否则视为坏记录报错，绝不把
  * real_address 当 paddr 使用。 */
@@ -67,8 +111,10 @@ chunk* private_file_borrow_alias(private_file_t* pf, uint64_t off,
  * S4 延迟退休：pin_count>0 的在途别名只从树摘除，仍保留源 borrow_count
  * 引用（orphan_borrowed++）；等最后一个 ummu_chunk_put pin 归零后由
  * retire_borrowed 归还 borrow_count 并 delete，绝不在仍被 pin 时 UAF。 */
-void private_file_drop_borrowed_range(private_file_t* pf, uint64_t lo,
-                                      uint64_t hi);
+/* 返回 0 成功（含无可摘项）；-ENOMEM：pending 挂起表登记失败且本轮无
+ * 进展（alias 留在树中，borrow_count 保留，调用方按错误上报）。 */
+int private_file_drop_borrowed_range(private_file_t* pf, uint64_t lo,
+                                     uint64_t hi);
 
 } // namespace private_file_detail
 
