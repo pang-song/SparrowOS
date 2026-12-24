@@ -1,4 +1,4 @@
-/* userland/0.1/apps/ummap_s4_exit/main.cpp — MP-12 进程退出收尸（故意不 munmap）
+/* userland/0.1/apps/ummap_suite/cases/s4_exit.cpp — MP-12 进程退出收尸（故意不 munmap）
  *
  * 创建 4 页文件 → unlink 后仍持有 fd → MAP_PRIVATE 4 页并读借/CoW 混合 →
  * 不 munmap、不 close，直接 user_exit(0)。进程 teardown 必须释放所有 private
@@ -22,7 +22,7 @@ bool emit(const char* s, unsigned long n) { return user_write(1, s, n) == (long)
 }
 } // namespace
 
-void user_main()
+void ummap_suite_s4_exit()
 {
     static unsigned char buf[kPage];
     for (unsigned long i = 0; i < kPage; ++i)

@@ -9,11 +9,11 @@
 #                                    --mt_cpu_mask 0x3f）：每轮 A punch stale、
 #                                    B mprotect R→RW、C private/shared/fstat/pin；
 #                                    全过 MMAP_MT_ALL_OK + reaped exit=0；
-#   · /tests/ummap_mt_trunc_kill  —— 跨核 truncate 后旧 VA 访问，期望
+#   · /tests/ummap_kill mt_trunc  —— 跨核 truncate 后旧 VA 访问，期望
 #                                    termination kind=fault vec=14(PF) status=142
 #                                    + reaped exit=142；
-#   · /tests/ummap_mt_mprotect_kill —— 跨核 mprotect RW→R 后远端写，期望 fault 142；
-#   · /tests/ummap_mt_munmap_kill —— 跨核 munmap 后远端访问，期望 fault 142。
+#   · /tests/ummap_kill mt_mprotect —— 跨核 mprotect RW→R 后远端写，期望 fault 142；
+#   · /tests/ummap_kill mt_munmap —— 跨核 munmap 后远端访问，期望 fault 142。
 #
 # 配置：/tests/mmap_mt.cfg.blob（源 configs/mmap_mt.cfg，构建期由
 # boot_cfg_blob_builder 生成；默认 rounds=8 bring-up，验收改 rounds=200 重打包）。
@@ -25,6 +25,6 @@
 tlbstat reset
 uexec /tests/mmap_mt 120000000 --mt_cpu_mask 0x3f
 tlbstat
-uexec /tests/ummap_mt_trunc_kill 30000000 --mt_cpu_mask 0x3f
-uexec /tests/ummap_mt_mprotect_kill 30000000 --mt_cpu_mask 0x3f
-uexec /tests/ummap_mt_munmap_kill 30000000 --mt_cpu_mask 0x3f
+uexec /tests/ummap_kill 30000000 mt_trunc --mt_cpu_mask 0x3f
+uexec /tests/ummap_kill 30000000 mt_mprotect --mt_cpu_mask 0x3f
+uexec /tests/ummap_kill 30000000 mt_munmap --mt_cpu_mask 0x3f

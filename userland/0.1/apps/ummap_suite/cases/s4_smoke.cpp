@@ -1,4 +1,4 @@
-/* userland/0.1/apps/ummap_s4_smoke/main.cpp — S4 收口矩阵（MP-09/10/11/12 + partial）
+/* userland/0.1/apps/ummap_suite/cases/s4_smoke.cpp — S4 收口矩阵（MP-09/10/11/12 + partial）
  *
  * 覆盖：
  *   1) MP-10 mprotect 私有只读→读写：借 PTE 先撤（不原地可写源页），
@@ -83,7 +83,7 @@ void make_file(int fd, unsigned long pages, unsigned seed)
 
 }  // namespace
 
-void user_main()
+void ummap_suite_s4_smoke()
 {
     if (user_statfs("/", &g_fs0) != 0) fail("statfs_base");
 

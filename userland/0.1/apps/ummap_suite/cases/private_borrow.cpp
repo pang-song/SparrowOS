@@ -1,4 +1,4 @@
-/* userland/0.1/apps/ummap_private_borrow/main.cpp
+/* userland/0.1/apps/ummap_suite/cases/private_borrow.cpp
  * — S3a：MAP_PRIVATE 只读借用罩（BORROWED alias）用户态冒烟
  *
  * 流程：
@@ -73,7 +73,7 @@ static unsigned char g_buf[kPage];
 
 }  // namespace
 
-void user_main()
+void ummap_suite_private_borrow()
 {
     /* ── 1. 64 页只读 MAP_PRIVATE：源全部 resident，应被借用罩 ── */
     {

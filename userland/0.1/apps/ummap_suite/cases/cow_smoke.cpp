@@ -1,4 +1,4 @@
-/* userland/0.1/apps/ummap_cow_smoke/main.cpp
+/* userland/0.1/apps/ummap_suite/cases/cow_smoke.cpp
  * — S3b：MAP_PRIVATE 写时 CoW（MP-03/04/05/06/11/08 + user_mem 写分派）冒烟
  *
  * 覆盖：
@@ -83,7 +83,7 @@ void make_file(int fd, unsigned long pages, unsigned seed)
 
 }  // namespace
 
-void user_main()
+void ummap_suite_cow_smoke()
 {
     /* ── 1. MP-03：只读 MAP_PRIVATE 借用读 ── */
     {

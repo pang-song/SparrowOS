@@ -1,16 +1,16 @@
-/* userland/0.1/apps/ummap_mt_mprotect_kill/main.cpp
- * — 跨核 mprotect RW→R 后写只读页：正确内核应 #PF（PF-wronly, vec=14 status=142）
+/* userland/0.1/apps/ummap_kill/cases/mt_munmap.cpp
+ * — 跨核 munmap 后访问旧 VA：正确内核应 #PF（无 VMA, vec=14 status=142）
  *
  * 流程（8 核 KVM 6 worker pin 核 0..5，同 AS）：
- *   1) /mt_k_mprot 4 页 pattern A，MAP_SHARED RW 映射 SM；
- *   2) 6 线程各自在核 0..5 读 SM 暖 RW TLB → 屏障；
- *   3) mutator（worker0，核 0）mprotect(SM, 4*4K, PROT_READ) → 屏障；
- *   4) worker0 退出（本地核已刷新，不参与写，保证判红只依赖远端陈旧 TLB）；
- *      worker1..5 写 SM 页 0 各自独占字节：
- *        · 正确内核：远端 PTE R（P=1 写只读）→ #PF PF-wronly → fault 142；
- *        · 错误内核：远端旧 RW TLB 放行 → 写成功 → 打印
- *          UMMAP_MT_FAIL mprotect_stale 并 exit_group(5) 判红。
- *   启动先打印 UMMAP_MT_MPROTECT_ARMED。
+ *   1) /mt_k_munmap 4 页 pattern A，MAP_SHARED RW 映射 S；
+ *   2) 6 线程各自在核 0..5 读 S 暖 TLB → 屏障；
+ *   3) mutator（worker0，核 0）munmap(S, 4*4K) → 屏障；
+ *   4) worker0 退出（本地核已刷新，不参与访问，保证判红只依赖远端陈旧 TLB）；
+ *      worker1..5 访问旧 VA S：
+ *        · 正确内核：VMA 撤除 + TLB 跨核失效 → #PF 无 VMA → fault 142；
+ *        · 错误内核：远端旧 TLB 命中 → 读到旧帧 → 打印
+ *          UMMAP_MT_FAIL munmap_stale 并 exit_group(5) 判红。
+ *   启动先打印 UMMAP_MT_MUNMAP_ARMED。
  */
 
 #include "user_runtime.h"
@@ -33,7 +33,7 @@ static u64 g_stacks[kWorkers];
 
 static constexpr u64 kPages = 4;
 static constexpr u64 kLen = kPages * kPage;
-static constexpr u64 kSeed = 0x52ull;
+static constexpr u64 kSeed = 0x53ull;
 
 [[noreturn]] static void fail_stage(const char* stage, int k, long rc)
 {
@@ -59,29 +59,24 @@ static void worker_body(int k)
     if (cpu == (unsigned)-1 || (u64)cpu != (u64)k)
         fail_stage("pin", k, (long)cpu);
 
-    volatile unsigned char* sm =
-        reinterpret_cast<volatile unsigned char*>(g_map);
-    const unsigned char warm = sm[0];
-    asm volatile("" ::: "memory");
-    (void)warm;
+    warm_page(reinterpret_cast<void*>(g_map));
     wait_barrier(k);
 
     if (k == 0) {
-        if (user_mprotect(reinterpret_cast<void*>(g_map), kLen,
-                          UABI_PROT_READ) != 0)
-            fail_stage("mprotect_ro", k, -1);
+        if (user_munmap(reinterpret_cast<void*>(g_map), kLen) != 0)
+            fail_stage("munmap_op", k, -1);
     }
     wait_barrier(k);
 
     if (k == 0) user_exit(0);
 
-    const u64 off = 64ull + (u64)k;
-    sm[off] = static_cast<unsigned char>(0x60u + (unsigned)k);
+    const volatile unsigned char* p =
+        reinterpret_cast<const volatile unsigned char*>(g_map);
+    const unsigned char v = p[0];
     asm volatile("" ::: "memory");
-    const unsigned char got = sm[off];
-    (void)got;
-    /* 写没有触发 #PF = 旧 TLB 放行，判红。 */
-    fail_stage("mprotect_stale", k, 0);
+    (void)v;
+    /* 访问没有触发 #PF = 旧 TLB 放行，判红。 */
+    fail_stage("munmap_stale", k, 0);
 }
 
 #define WORKER_ENTRY(k) \
@@ -100,11 +95,11 @@ void (*const kEntries[kWorkers])() = {
 
 }  // namespace
 
-void user_main()
+void ummap_kill_mt_munmap()
 {
     g_bss[0] = 1;
 
-    g_fd = user_openat(AT_FDCWD, "/mt_k_mprot",
+    g_fd = user_openat(AT_FDCWD, "/mt_k_munmap",
                        O_CREAT | O_RDWR | O_TRUNC, 0644);
     if (g_fd < 3) fail_stage("open", -1, g_fd);
     for (u64 p = 0; p < kPages; ++p) {
@@ -126,7 +121,7 @@ void user_main()
     {
         Out o;
         o.reset();
-        o.str("UMMAP_MT_MPROTECT_ARMED");
+        o.str("UMMAP_MT_MUNMAP_ARMED");
         o.end();
     }
 

@@ -1,6 +1,6 @@
 # vfs_mmap_borrow_smoke.txt — S3a MAP_PRIVATE 只读借用罩验收
 #
-# 被测：/tests/ummap_private_borrow
+# 被测：/tests/ummap_suite private_borrow
 #   · 写 64 页文件（源 inode 页缓存 64 页全部 RESIDENT）；
 #   · mmap(MAP_PRIVATE, PROT_READ) 后立即逐字节读 64 页，内容一致；
 #     S3a 提前罩在 mmap 返回前建 BORROWED alias 并装只读 PTE；
@@ -11,5 +11,5 @@
 # Page Fault user 增量应远小于 64（仅启动/代码/栈等少量缺页）。若借用罩
 # 未生效，64 页读取会新增约 64 次用户 #PF。宿主单测另证借用不分配私有帧。
 excstat reset
-uexec /tests/ummap_private_borrow 2000000
+uexec /tests/ummap_suite 2000000 private_borrow
 excstat

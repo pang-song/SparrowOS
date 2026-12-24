@@ -1,4 +1,4 @@
-/* userland/0.1/apps/ummap_shared_offset_kill/main.cpp — T-MM-09 offset>=i_size kill
+/* userland/0.1/apps/ummap_kill/cases/shared_offset.cpp — T-MM-09 offset>=i_size kill
  *
  * 流程：建 1 页文件 → MAP_SHARED offset=4096（>= i_size）映射 4096 字节
  * （允许建 VMA，不预建 PTE）→ 访问映射首页（页偏移 4096 >= i_size 4096）
@@ -22,7 +22,7 @@ bool emit(const char* s, unsigned long n)
 }
 }  // namespace
 
-void user_main()
+void ummap_kill_shared_offset()
 {
     const long fd = user_openat(AT_FDCWD, "/ks_off",
                                 O_CREAT | O_RDWR | O_TRUNC, 0644);

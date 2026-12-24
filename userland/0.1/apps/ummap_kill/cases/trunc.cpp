@@ -1,4 +1,4 @@
-/* userland/0.1/apps/ummap_trunc_kill/main.cpp — T-MM-10② 截断后访问未播种页应被 kill
+/* userland/0.1/apps/ummap_kill/cases/trunc.cpp — T-MM-10② 截断后访问未播种页应被 kill
  *
  * 流程：建 3 页文件 → MAP_PRIVATE 3 页 → 触达第 3 页 → ftruncate 到 100 字节
  * → 访问第 2 页（未播种，页偏移 4096 >= align_up(100)）→ 缺页失败走
@@ -22,7 +22,7 @@ bool emit(const char* s, unsigned long n)
 }
 }  // namespace
 
-void user_main()
+void ummap_kill_trunc()
 {
     const long fd = user_openat(AT_FDCWD, "/k_trunc",
                                 O_CREAT | O_RDWR | O_TRUNC, 0644);

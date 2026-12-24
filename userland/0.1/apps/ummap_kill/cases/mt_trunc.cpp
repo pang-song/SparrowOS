@@ -1,4 +1,4 @@
-/* userland/0.1/apps/ummap_mt_trunc_kill/main.cpp
+/* userland/0.1/apps/ummap_kill/cases/mt_trunc.cpp
  * — 跨核 truncate 后旧 VA 访问：正确内核应 #PF 斩杀整组（vec=14 status=142）
  *
  * 流程（8 核 KVM 6 worker pin 核 0..5，同 AS）：
@@ -113,7 +113,7 @@ void (*const kEntries[kWorkers])() = {
 
 }  // namespace
 
-void user_main()
+void ummap_kill_mt_trunc()
 {
     g_bss[0] = 1;
 

@@ -1,4 +1,4 @@
-/* userland/0.1/apps/ummap_cow_trunc_kill/main.cpp — S3b MP-07
+/* userland/0.1/apps/ummap_kill/cases/cow_trunc.cpp — S3b MP-07
  *
  * MAP_PRIVATE 只读借用的页被源 ftruncate 缩到页下：S3a/S3b 失效路径撤掉
  * 借 PTE 与 alias；再次访问该页走 #PF，因新 EOF 拒绝补页 → ummu_fault_kill
@@ -22,7 +22,7 @@ bool emit(const char* s, unsigned long n)
 }
 }  // namespace
 
-void user_main()
+void ummap_kill_cow_trunc()
 {
     const long fd = user_openat(AT_FDCWD, "/ks_cow_tk",
                                 O_CREAT | O_RDWR | O_TRUNC, 0644);

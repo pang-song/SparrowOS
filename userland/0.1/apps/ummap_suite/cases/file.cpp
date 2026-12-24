@@ -1,5 +1,5 @@
 /* ════════════════════════════════════════════════════════════════════════
- * userland/0.1/apps/ummap_file/main.cpp — 0.2.2 文件背衬验收
+ * userland/0.1/apps/ummap_suite/cases/file.cpp — 0.2.2 文件背衬验收
  *   MAP_PRIVATE（第 3 步）+ MAP_SHARED（第 4 步）
  *
  * 契约：Docs/vfs/vfs_0.2.2_tmpfs_mmap.md §3/§4/§6 第 3/4 步。
@@ -13,7 +13,7 @@
  *   T-MM-14  参数/边界/打开模式负例（精确 errno）
  *   T-MM-11  PUNCH_HOLE 后映射与 pread 读 0、size 不变、nr_pages 回落（private+shared）
  *   T-MM-12  整段/部分 munmap、同文件两 VA（private 独立 / shared 共享一致）
- *   T-MM-10① truncate 缩小后保留页/尾零正常（被截页 kill 在 ummap_trunc_kill）
+ *   T-MM-10① truncate 缩小后保留页/尾零正常（被截页 kill 在 ummap_kill trunc）
  *   T-MM-13  close / unlink 后映射仍可读（private + shared）；statfs 无泄漏
  *   T-MM-15  mprotect 文件背衬（private + shared）：生效、失败不半改
  *
@@ -170,7 +170,7 @@ void expect_err(long got, long want, const char* stage)
 
 }  // namespace
 
-void user_main()
+void ummap_suite_file()
 {
     if (user_statfs("/", &g_fs0) != 0) FAIL_STAGE("statfs_base");
 

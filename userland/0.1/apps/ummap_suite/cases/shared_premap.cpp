@@ -1,4 +1,4 @@
-/* userland/0.1/apps/ummap_shared_premap/main.cpp
+/* userland/0.1/apps/ummap_suite/cases/shared_premap.cpp
  * — S1 / MP-01：写文件（源页全部 resident）→ mmap MAP_SHARED → 立即读一致
  *
  * 流程：
@@ -45,7 +45,7 @@ static unsigned char g_page[kPage];
 
 }  // namespace
 
-void user_main()
+void ummap_suite_shared_premap()
 {
     const long fd = user_openat(AT_FDCWD, "/ks_premap",
                                 O_CREAT | O_RDWR | O_TRUNC, 0644);

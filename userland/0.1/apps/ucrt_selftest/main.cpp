@@ -1,10 +1,10 @@
 /*
  * userland/0.1/apps/ucrt_selftest/main.cpp —— W4 统一 _start / 析构自检
  *
- * 同一份源码编三个变体（CMake target_compile_definitions UCRT_MODE）：
- *   UCRT_MODE=1 ucrt_selftest       : user_main 正常返回 -> u_exit(0)，跑析构
- *   UCRT_MODE=2 ucrt_selftest_exit7 : user_main 调 u_exit(7)，跑析构且 exit=7
- *   UCRT_MODE=3 ucrt_selftest_raw3  : user_main 调裸 user_exit(3)，不跑析构
+ * 单二进制，运行时按 argv[1] 选模式（旧三变体已合并）：
+ *   mode 1（缺省/argv[1]="1"）: user_main 正常返回 -> u_exit(0)，跑析构
+ *   mode 2（argv[1]="2"）     : user_main 调 u_exit(7)，跑析构且 exit=7
+ *   mode 3（argv[1]="3"）     : user_main 调裸 user_exit(3)，不跑析构
  *
  * 期望 marker 顺序（mode 1/2，跨 main.cpp + globals.cpp 两个 TU）：
  *   ctor MAIN, ctor A, ctor B,
@@ -21,10 +21,6 @@
 #include "user_exit.h"
 #include "user_printf.h"
 
-#ifndef UCRT_MODE
-#define UCRT_MODE 1
-#endif
-
 namespace {
 
 struct UcrtProbe {
@@ -40,6 +36,19 @@ struct UcrtProbe {
 };
 
 UcrtProbe g_main("MAIN");
+
+/* 运行时模式：fini_array 在 _start 收尾阶段读取，故放文件级全局。 */
+int g_ucrt_mode = 1;
+
+int parse_mode()
+{
+    if (user_argc() < 2) return 1;
+    const char* s = user_argv(1);
+    if (s == nullptr) return 1;
+    if (s[0] == '2' && s[1] == '\0') return 2;
+    if (s[0] == '3' && s[1] == '\0') return 3;
+    return 1;
+}
 
 void cb1()
 {
@@ -71,15 +80,16 @@ void noop_void()
 __attribute__((destructor)) void ucrt_fini_main()
 {
     uprintf("[ucrt] fini MAIN\n");
-    uprintf("[ucrt] UCRT_SELFTEST_OK mode=%d\n", UCRT_MODE);
+    uprintf("[ucrt] UCRT_SELFTEST_OK mode=%d\n", g_ucrt_mode);
 }
 
 extern "C" void user_main()
 {
-    uprintf("[ucrt] main enter mode=%d\n", UCRT_MODE);
+    g_ucrt_mode = parse_mode();
+    uprintf("[ucrt] main enter mode=%d\n", g_ucrt_mode);
 
     /* mode 3：裸退出——构造函数已跑，但不得执行任何析构/atexit/fini。 */
-    if (UCRT_MODE == 3) {
+    if (g_ucrt_mode == 3) {
         uprintf("[ucrt] raw_exit_begin mode=3\n");
         user_exit(3);
     }
@@ -110,10 +120,9 @@ extern "C" void user_main()
     }
     uprintf("[ucrt] capacity ok added=%d\n", added);
 
-#if UCRT_MODE == 2
-    uprintf("[ucrt] u_exit_7_begin mode=2\n");
-    u_exit(7);
-#else
+    if (g_ucrt_mode == 2) {
+        uprintf("[ucrt] u_exit_7_begin mode=2\n");
+        u_exit(7);
+    }
     uprintf("[ucrt] main_return mode=1\n");
-#endif
 }

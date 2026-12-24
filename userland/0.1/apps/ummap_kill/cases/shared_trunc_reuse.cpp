@@ -1,4 +1,4 @@
-/* userland/0.1/apps/ummap_shared_trunc_reuse_kill/main.cpp
+/* userland/0.1/apps/ummap_kill/cases/shared_trunc_reuse.cpp
  * — T-MM-10②③ / LF-07：shared truncate 后物理帧复用安全
  *
  * 流程：
@@ -28,7 +28,7 @@ bool emit(const char* s, unsigned long n)
 }
 }  // namespace
 
-void user_main()
+void ummap_kill_shared_trunc_reuse()
 {
     const long fd = user_openat(AT_FDCWD, "/ks_trunc_s",
                                 O_CREAT | O_RDWR | O_TRUNC, 0644);
