@@ -120,7 +120,14 @@
 
 > 新 PM 接手后先与人类监制确认优先级与放行；以下项全部闭环前阶段 9 不判 pass-after。
 
-### P0-1：9B-1 运行期静默数据损坏（未定位，阻塞验收）
+### P0-1：9B-1 运行期静默数据损坏（**2026-12-24 KVM 已定位并修复；待实机重跑确认**）
+
+> 进展：E4 抓到正常 xctl 即存在真实 MMIO doorbell 回退 + 整环 `CQE_DUP`；E5 将
+> `sq_dorbell_write` 移入 `sq_lock` 后 xctl 两计数归零、order3 8/8 PASS（基线首轮
+> 即 4 岛 PARK）。根因/证据链见 `vfs_0.2.3_phase9_9b1_evidence_chain_draft.md`
+> §4.5–§4.6 与 `vfs_0.2.3_phase9_9b1_diagnosis_draft.md` §4.6–§4.7。
+> 遗留：LpVice 实机重跑验证（与 P0-2/P0-3 合并观察）；PRP list 形状缺陷/CQE 代次校验/
+> slot owner 加固另立 WP。
 
 - 现象：
   - KVM 当前 HEAD（`3fe4b098` 及之前）`swap_islands` order3 生产形态 5 轮中 2 轮失败：

@@ -1,6 +1,7 @@
 # VFS 0.2.3 阶段 9：9B-1 运行期静默数据损坏诊断档案（草案）
 
-> 草案 — 2026-12-23。**这是 draft，不是契约、不是根因定论；未过编译/测试/冷却。**
+> 草案 — 2026-12-23（2026-12-24 追加 E4/E5 与根因修复状态）。**这是 draft，不是契约；
+> KVM A/B 已定位根因并落地最小修复，实机尚待重跑验证。**
 > 对象：阶段 9 P0-1 / 9B-1（order3 多 AS 并发 swap 下静默数据损坏）。
 > 本文只记录通用机制、实验设计、判据与证据索引；机器事实、原始日志、转储只存
 > `real_mechain_test`（宪法 §7.8），本文不写 MAC/IP/序列号/分区等机器数据。
@@ -12,13 +13,14 @@
 
 ## 0. 一句话现状
 
-> 9B-1 已从“疑似 TLB 残留”推进到**物理帧内容本身错误**；E3 r1 进一步证明
-> **盘槽 8 页全部正确、目标 SQ/PRP 三阶段 hash 不变**，但目标 order3 帧的 IN_POST 为
-> `[目标 page72 + 另一岛 tag0x41 page89..95]` 的 offset 对齐混页 → 第一根因候选为
-> **物理帧区间重叠/双重归属/提前释放（Branch B）**。E2-A2 r1 的“盘槽 page1..7 全零”
-> 作为独立 **Branch A（写槽/PRP list 部分写）** 保留。诊断容量缺陷（trace ring/summary
-> 覆盖）需 E4 先修。LpVice 实机继续暂缓。
-> 详见证据链推导：`vfs_0.2.3_phase9_9b1_evidence_chain_draft.md`。
+> **2026-12-24 更新（E4/E5）**：根因已在 KVM 上通过单变量 A/B 确认——NVMe
+> `try_cmd_submit` 在 `sq_lock` 外写 doorbell，同 SQ 并发提交导致真实 MMIO tail 回退，
+> 控制器重放陈旧 SQ/产生重复 CQE，旧 READ/WRITE DMA 与提前完成命中已复用/释放的帧、
+> PRP list 页与 swap 槽。最小修复（doorbell 移入 `sq_lock`）后：xctl `CQE_DUP 192→0`、
+> `DOORBELL_REWIND_REAL 9→0`；order3 生产配方 **8/8 PASS**（修复前首轮即 4 岛 PARK）。
+> E4 帧 owner 表全 0，已降级 UMMU swap 帧双分配子假设；PRP list/PTE/slot owner 仍是
+> 未覆盖的下游加固面（PRP list alloc 整块 vs 逐 4K free 形状缺陷另立）。LpVice 实机
+> 尚未用修复镜像重跑（P0-2/P0-3 待监制放行）。详见证据链 §4.5–§4.6。
 
 ---
 
@@ -115,17 +117,20 @@
 
 ---
 
-## 3. 候选根因排序（截至 E3）
+## 3. 候选根因排序（截至 E5，2026-12-24）
 
-> 现象层已分为两个独立分支，不再混为单一结论。
+> **已定位根因（KVM A/B）**：NVMe `try_cmd_submit` 锁外写 doorbell → 同 SQ 真实 MMIO
+> tail 回退 → 控制器重放陈旧 SQ/重复 CQE → 旧 DMA/提前完成污染复用帧、PRP list 页、
+> swap 槽。修复后 xctl 断言归零、order3 8/8 PASS。E4 帧 owner 表全 0，UMMU 帧双分配/
+> 提前 free 降级为未证实；PRP list/PTE/slot owner 与 CQE 代次校验列为后续加固。
 
 | 排名 | 候选 | 证据 | 状态 |
 |---|---|---|---|
-| 1 | **Branch B：物理帧区间重叠/双重归属/提前释放/UAF**（两个 chunk 共用同一 8 页帧区，按页混合） | E3 r1：盘槽全对、SQ/PRP hash 三阶段不变、owner 正常，但 IN_POST=`[目标 page72, 岛1 tag0x41 pages89..95]` 精确 offset 对齐；E2-A r6 `[152,145..151]` 同型；E1 r5/r2 跨岛/跨文件可同源 | 现象层强，机制待 E4 帧 owner 生命周期定位 |
-| 1a | Branch A：swapout 写槽/PRP list 部分写（8 页只落 page0） | E2-A2 r1 盘槽实证 page0 正确、page1..7 全零；OUT_PRE/OUT_POST 源帧正确；out bind PRP/status 自洽但 list 记录在提交后 | 独立保留，待后续专项验证（E3 r1 不属此形态） |
-| 2 | NVMe 提交/doorbell 锁外乱序/重放 | E3 r1 doorbell rewind=84/skip=158 advisory，但异常原始序列缺失；目标 SQ/PRP hash 稳定、盘槽正确，无法单独解释目标帧混页 | 未证；E4 需异常环区分真实乱序 vs 记录器顺序 |
-| 3 | stale TLB / DMA 完成时序 | E1 r2 型“帧正确但 PARK 旧”仍可存在；E3 r1 物理帧已混页、IN_POST 与 peek 一致 | 局部候选；E2-B 仅在对应样本出现时启用 |
-| 4 | 用户态 `swap_islands` 误用 | 正常对照/单岛/`--no-swapon` 全过；期望可独立复算；混页来自另一岛 pattern | 基本排除 |
+| 1 | **NVMe doorbell 锁外写 → tail 回退 → stale SQ/CQE 重放** | E4：正常 xctl `CQE_DUP=192`（3×64）、真实 `tsc_post<tsc_pre` 回退；r1 448/21；E5 修复后 xctl 归零、order3 8/8 PASS | **根因已确认（KVM）；待实机重跑** |
+| 1b | E4 未覆盖的 PRP list/PTE/slot 复用/形状缺陷 | shared 帧残留 PRP list 页样式、盘槽被另一写覆盖；PRP alloc buddy vs 逐 4K free 形状不一致（list_pages>1 真实缺陷） | 下游放大面；后续独立加固 |
+| 2 | Branch B：UMMU swap 帧 FPA 双分配/提前 free | E4 帧 owner 表全 0、owner 历史合法；但旧 CQE 提前完成可致帧被释放后复用 | 子假设降级；保留 E2-B/E4b 观察 |
+| 3 | Branch A：swapout 写槽/PRP list 部分写 | E2-A2 r1 盘槽 page0 正确/page1..7 全零 | 独立保留，后续专项验证（E3/E4 不属此形态） |
+| 4 | stale TLB / 用户态误用 | 正常对照/`--no-swapon`/单岛全过；物理帧内容错 | 局部候选/基本排除 |
 
 旧表（按历史保留）：
 
@@ -206,7 +211,7 @@
   → 槽/LBA/PRP 读错或 DMA 错位；帧释放后仍被 PTE 映射/swapin 使用 → UAF/提前释放。
 - 状态：**未执行**；可与 E2-A2 同轮观察，但需单独诊断改动与复核。
 
-### 4.6 E4（下一轮，待放行）：帧/chunk 生命周期 owner 追踪 + 持久 E3 证据
+### 4.6 E4（**已于 2026-12-24 执行**；保留原设计供追踪）：帧/chunk 生命周期 owner 追踪 + 持久 E3 证据
 - 首要目标：回答目标帧区间是否同时被目标 chunk 与另一 chunk（疑似岛1 pages88..95）
   分配/持有。
 - 诊断改动（仅诊断树）：
@@ -230,6 +235,15 @@
 - Branch A 独立保留：后续用盘槽回读/PRP list pre-post 持久记录专项验证写槽侧。
 - E2-B 仅在“四阶段/帧正确而 PARK 读旧值”型样本出现时启用；E2-C 已并入 E4 主线。
 - LpVice 继续暂缓。
+
+### 4.7 E5（已完成 KVM A/B，2026-12-24）：doorbell 移入 sq_lock 单变量修复
+- 唯一业务改动：`try_cmd_submit` 把 `sq_dorbell_write` 移入 `sq_lock`（不新增锁、不改
+  锁序）；干净生产 patch `worktrees/out/wp9b1-fix1-clean.patch`，主树已落地。
+- KVM A/B（诊断叠加 fix1）：xctl `CQE_DUP 192→0`/`DOORBELL_REWIND_REAL 9→0`，其余
+  assert/帧 owner 全 0；order3 生产配方 8/8 PASS（基线首轮即 4 岛 PARK）。
+- 结果：9B-1 根因在 KVM 证据链闭合；E4 原始证据与 fix1 runs 归档路径见证据链 §9。
+- 后续（非本轮）：LpVice 实机重跑 P0-2/P0-3 确认同源异常消失；PRP list 分配/释放形状
+  对齐、CQE 代次校验、slot owner 长期探针/加固另立 WP。
 
 ---
 

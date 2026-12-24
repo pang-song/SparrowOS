@@ -1,7 +1,7 @@
 # VFS 0.2.3 阶段 9：9B-1 证据链推导过程（草案 / 学习复核材料）
 
-> 草案 — 2026-12-23。**不是契约、不是最终根因定论；本文是截至 KVM E2-A2 r1 的
-> 证据链推导记录，供人类监制逐条复核。**
+> 草案 — 2026-12-23（2026-12-24 追加 E4/E5：根因收敛到 NVMe doorbell 锁外写，已做
+> KVM 单变量 A/B）。**不是契约；本文是截至 E5 的证据链推导记录，供人类监制逐条复核。**
 > 原始日志、转储、qcow2、机器事实只存 `real_mechain_test`（宪法 §7.8）；本文只写
 > 通用机制、观测摘要与推导逻辑，证据索引见 §9。
 > 配套总览文档：`vfs_0.2.3_phase9_9b1_diagnosis_draft.md`（实验矩阵与状态）；
@@ -231,6 +231,90 @@ hold 25s，verify/exit/verify/borrow 四岛）在多岛并发 swap 时偶发：
 
 ---
 
+## 4.5 E4：帧 owner 生命周期 + 持久证据 + 真实门铃/CQE 断言（2026-12-24）
+
+### 4.5.1 E4 诊断新增
+- 帧/chunk owner 生命周期：静态活跃帧区间表 + seqlock 历史环，覆盖 swapin alloc、
+  swapout free、回滚 free、resident/SWAPPED 归槽、anon/inode/CoW/tmpfs chunk alloc；
+  断言 `FRAME_DBL_ALLOC/FRAME_BAD_FREE/FRAME_DBL_FREE/OWNER_MISMATCH/SIZE_MISMATCH`；
+  key 历史环保留 `gen_reset/victim` 旧代 `area/slot/out_pa/in_pa/phase`。
+- 持久 per-bind E3 证据随 `swap_nvme_bind_t` 保留（SQ/PRP 三阶段 hash、flags、PRE SQ/PRP
+  快照、owner/list 生命周期），不再依赖全局 trace ring / direct-map summary 存活；
+  `evidence_insufficient` 以持久 `phase_mask==0x7` 为主。
+- 真实门铃序列：`sq_dorbell_write` MMIO 前后记录 `real_seq/prev_written_tail/tsc_pre/post`，
+  断言 `DOORBELL_REWIND_REAL`；doorbell 异常事件独立环。
+- CQ/PRP 断言：`CQE_DUP/CQE_UNEXPECTED_CID/PRP_FREE_BEFORE_COMPLETE/PRP_REUSE_OVERLAP/
+  PRP_FREE_SHAPE_MISMATCH/PRP_OWNER_MISMATCH`；`SWAPOUT_EARLY_FREE/CHUNK_RELEASE_GUARD_FAIL`。
+- 只读 `ummu xlog` 扩展：`frame_evt/frame_live/e4_frame_ring/e4_assert/e4_assert_summary/
+  key_hist/e3_doorbell_abn/conflict live_only` 等；栈安全静态 scratch。
+- 诊断树仅在 worktree（不入主树）；BSS 84 MiB（相较 E3 44 MiB 增约 40 MiB，运行记录
+  `meminfo` 对照）。
+
+### 4.5.2 E4-0 正常对照（xctl）与 E4-1 r1 观测
+- `xctl` 正常轮：持久证据/新字段/压力自检/swapcheck 全过、`frame owner` 全 0；
+  但 `CQE_DUP=192`（恰好 `3×64` 整环扫掠）、`DOORBELL_REWIND_REAL=9`。
+  - 逐事件 `tsc_pre/tsc_post` 显示至少 3 次**真实 MMIO tail 回退**
+    （如尾写 `tsc_post(22) < tsc_pre(21)` 的 18→17）；每次紧邻一次 64-slot
+    `CQE_DUP` 扫掠。`CQE_DUP` 事件中既有 `fly=0,tok=0`（已释放槽收到陈旧 completion），
+    也有 `fly=1,tok=0`（同槽释放前收到第二次 completion）→ 非探针假阳性。
+- `E4-1 r1`（order3 生产配方，首轮即复现、4 岛 PARK、无 PANIC）：
+  - `FRAME_DBL_ALLOC=FRAME_BAD_FREE=FRAME_DBL_FREE=0`，`e4_assert_summary` 除
+    `CQE_DUP=448→576`、`DOORBELL_REWIND_REAL=21→24` 外全 0；`SWAPOUT_EARLY_FREE/
+    CHUNK_RELEASE_GUARD_FAIL/PIN_AFTER_LATCH` 未命中。
+  - shared 失败帧：owner 历史 `tmpfs_chunk_alloc→swapout_free→swapin_alloc` 连续合法；
+    IN_POST/peek 帧内容为 `0x17020000, 0x17021000..0x17027000, 0`，即
+    `build_PRP_root` 的 PRP list 页样式（不是页表项）；盘槽终态却是同共享文件另一页
+    pattern；期望 OUT 源帧内容正确、IN bind LBA/PRP/status/hash 自洽。
+  - id3 失败帧：owner 为 `key7895 gen7916 slot0x2c30 order3`；失败帧首部为期望
+    `page897` 的前一 chunk 同位页 `page889`（page-8）；按当前 owner LBA 提取的盘槽终态
+    为另一岛 anon chunk（非 id3 期望、也非帧内容）；旧自动匹配选中的 key14816 只是历史
+    OUT-only 槽，保留对照。
+
+### 4.5.3 E4 推理
+- E4 frame owner 表全 0 + owner 历史合法，**降级“UMMU swap 帧被 FPA 双分配/提前 free”**
+  这一 Branch B 子假设；但该表**不覆盖 PRP list 页、PTE 页、swap slot、未走簿记的 FPA
+  分配**，`FRAME_DBL_ALLOC=0` 不能为 Branch B 整体排除。
+- 盘槽被另一写法覆盖 + 帧出现 PRP list 残留/旧 chunk 页，与“陈旧 SQ 描述符被重放、
+  旧 CQE 提前完成”高度一致：目标命令自身 SQ/PRP hash 稳定只能排除自身配置错误，
+  不能排除同一 SQ 上旧命令被控制器重放或旧 completion 落到复用槽/帧/PRP 页。
+- **直接代码缺陷（审计+实测）**：`try_cmd_submit` 在 `sq_lock` 内更新 `tail_idx`，但
+  `sq_dorbell_write(qid,new_tail)` 在**锁外**执行；同 SQ 并发提交者可把较小 tail 晚写
+  到 doorbell，真实 MMIO 顺序回退。xctl 的 `tsc` 顺序与 `3×64` CQE_DUP 构成直接因果链。
+
+---
+
+## 4.6 E5：doorbell 锁内发布单变量修复与 KVM A/B（2026-12-24）
+
+### 4.6.1 修复（唯一业务改动）
+- `try_cmd_submit`：把 `sq_dorbell_write(qid, new_tail)` 移入 `sq_lock` 临界区，紧随
+  SQ/谓词/`tail_idx` 更新之后、guard 析构之前；`sq_dorbell_write` 内编译屏障 →
+  doorbell store → `mfence` 不变；不新增锁、不改 `cq_lock > sq_lock` 锁序。
+  `Docs/LockDiscipline.md` 与 `completion_word_draft.md` 同步说明。
+- A/B 用诊断 worktree 叠加同一修复（保留 E4 断言可比），另导出干净生产 patch
+  （仅业务 1 处改动、无诊断），主树按干净 patch 落地。
+
+### 4.6.2 KVM A/B 结果（同生产 order3 配方，4×90MB、seed778、hold25s、watermark 95/96）
+- `fix1-xctl` 正常对照：`CQE_DUP 192→0`、`DOORBELL_REWIND_REAL 9→0`，其余断言/帧 owner
+  全 0；`swapcheck ok=1`、持久证据/hash 自洽。
+- `fix1-order3`：**8/8 轮 PASS**（4 岛全 `ISLAND_ALL_OK`，无 PARK/PANIC/超时，
+  swapcheck 全 ok）；r7/r8 采到 post-pass xlog，`CQE_DUP=0`、`DOORBELL_REWIND_REAL=0`、
+  `FRAME_DBL_ALLOC/BAD_FREE/DBL_FREE=0`、live conflict=0。
+- 对照 E4 基线（同一配方首轮即 4 岛 PARK + CQE_DUP 448/门铃回退 21）：满足单变量 A/B
+  根因判据。生产干净修复在主树构建 + 相关宿主测试/FPU/hygiene/TCG `BOOT_OK` 通过。
+
+### 4.6.3 9B-1 根因结论与未闭环项
+- **根因（KVM A/B 确认）**：NVMe `try_cmd_submit` 锁外 doorbell → 同 SQ tail 回退 →
+  控制器重放陈旧 SQ 条目/产生旧 CID 重复 completion → 旧 READ/WRITE DMA 与提前完成
+  命中已复用/释放的帧、PRP list 页、swap 槽 → 多岛并发 swap 下静默数据损坏/错页。
+- **E4 frame owner 表未覆盖的下游放大面**：PRP list 页（且 alloc 整块 vs 逐 4K free
+  形状不一致，`list_pages>1` 时真实缺陷）、PTE 页、swap slot owner；本轮未改这些业务
+  路径，作为后续加固项（不得与 doorbell 修复混为一谈）。
+- **未闭环**：LpVice 实机尚未用修复后镜像重跑验证（P0-2/P0-3 仍待监制放行）；
+  实机 `shared_mismatch`、swapstat/swapcheck 计数差、wait 超时需重跑观察是否同源消失；
+  `evidence_risk` 已按容量预警处理（非证据丢失）；修复前 E4 诊断镜像/原始日志归档见 §9。
+
+---
+
 ## 5. 证据链逐步推导（r1 现场）
 
 ### 5.1 逐步排除
@@ -368,7 +452,12 @@ PRP1 指向的 page0，PRP2 列表对应的 page1..7 未被有效写入（写零
 - 因此第一根因候选更新为 **帧区间重叠/双重归属/提前释放（Branch B）**；E2-A2 r1 的 **Branch A（写槽/PRP list 只落 page0）** 独立保留。
 - E3 诊断容量缺陷实证：trace ring 8192 在 order3 / 正常 xctl 30s 下会覆盖目标事件；summary 24576 在 abort2 被 token 覆盖导致 `summary_found=0`；conflicts 18 全是 historical order0 帧复用 advisory；doorbell 84/158 缺少异常原始序列。E4 必须先持久化 per-bind E3 证据并扩大/修正查询。
 
-## 8. 下一轮如何反证/收敛（E4 草案，尚未放行）
+### 7.5 E4/E5 之后的更新（2026-12-24 中午）
+- E4 帧 owner 表全 0 且 owner 历史合法 → UMMU swap 帧 FPA 双分配/提前 free 降级；未覆盖的 PRP list/PTE/slot 与 stale SQE/CQE 为重。
+- E4 直接抓到 `doorbell_rewind_real`（真实 `tsc_pre/post` MMIO 回退）+ `cqe_dup` 整 64-slot 扫掠（正常 xctl 亦 3×64）。
+- E5（doorbell 移入 `sq_lock`）单变量 A/B：xctl 两计数归零；order3 8/8 PASS（基线首轮即失败）。**9B-1 根因按 NVMe doorbell 锁外写收口（KVM 证据）**；实机重跑与下游加固项见 §4.6.3。
+
+## 8. 下一轮如何反证/收敛（E4 草案，已于 2026-12-24 执行；保留历史设计）
 
 E3 已证明目标帧被岛1同 offset chunk 混页；E4 的首要目标是回答：
 **帧区间 `0x4d8000..0x4dff000` 是否同时被目标 chunk 与另一 chunk（疑似岛1 pages88..95）
@@ -429,6 +518,15 @@ E4 运行矩阵：
   - r1 现场：`round_r1/`；控制：`round_xctl/`、`round_xctl_abort1/`、`round_xctl_abort2/`、`round_smoke/`
   - r1 盘槽/镜像：`artifacts/r1/{A.work.qcow2,slot_lba0x80ab0_8x4k.bin,slot_extract.txt}`
   - 持久运行 outdir：`/home/PS/PS_git/OS_pj_uefi/worktrees/out/wp9b1-e3-runs/`
+- E4（帧 owner/持久 bind/真实门铃+CQE 断言）：
+  `real_mechain_test/logs/raw/20261224-120410_wp9b1_kvm_e4_diag/`
+  - xctl `CQE_DUP=192/DOORBELL_REWIND_REAL=9`、r1 4 岛 PARK、artifacts/r1 槽（含正确
+    key7895 LBA0x82d30 槽与 shared 槽对照）、harness/fields 副本。
+- E5 fix1 A/B（doorbell 移入 sq_lock + E4 诊断）：
+  `real_mechain_test/logs/raw/20261224-122317_wp9b1_kvm_fix1_ab/`
+  - xctl 断言归零、order3 r1..r8 全 PASS；摘要 `fix1_summary.txt`。
+- 主树干净修复 patch：`worktrees/out/wp9b1-fix1-clean.patch`；诊断 diff/构建日志：
+  `worktrees/out/wp9b1-{e4-diag,fix1-diag}-*`（临时，非契约）。
 - 诊断 worktree 持久路径（不再是 /tmp）：
   `/home/PS/PS_git/OS_pj_uefi/worktrees/wp9b1-e3-diag` 等；diff/log 在
   `/home/PS/PS_git/OS_pj_uefi/worktrees/out/`。
