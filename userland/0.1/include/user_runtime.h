@@ -3,7 +3,8 @@
  *
  * 2026-12-17 W1：0.0 完全抛弃，本头是 0.1 自有版本（内容承接原 ABI 声明，
  * 路径历史见 Docs/SparrowOS_user_call/userland_runtime_wheels_draft.md）。
- *   - 入口 user_main()（由 0.1 runtime/crt0.cpp 的 _start 调用）；
+ *   - 经典入口 int main(int argc, char** argv)（由 0.1 runtime/crt0.cpp 的
+ *     _start 从初始栈解析 argc/argv 后调用，返回值交给 u_exit 做析构再退出）；
  *   - exit / mmap / munmap / mprotect / brk 等全部 user_* 裸系统调用 shim
  *     （int 227，成功非负、失败 -errno；由 runtime/syscall_abi.cpp 实现）。
  *
@@ -74,17 +75,13 @@ inline constexpr uint64_t UABI_MAP_NORESERVE = USER_MAP_NORESERVE;
 
 inline constexpr uint64_t UABI_PAGE_SIZE = SPARROW_PAGE_SIZE;
 
+/* 经典 C++ 程序入口（每个测试程序自己实现）。
+ * argc/argv 由 0.1 runtime 从内核按 Linux x86_64 初始栈契约压入的
+ * argc/argv/envp/auxv 中读出；main 正常返回的 int 作为退出码走 u_exit
+ * （__cxa_finalize + .fini_array + user_exit）。 */
+int main(int argc, char** argv);
+
 extern "C" {
-
-/* 程序入口（每个测试程序自己实现）。 */
-void user_main();
-
-/* 入口初始栈 argc/argv 读取（0.1 runtime，非冻结 UABI）：
- *   · user_argc()     返回入口 argc（无/损坏返回 0）；
- *   · user_argv(i)    返回 argv[i]（越界返回 nullptr）。
- * 内核按 Linux x86_64 契约把 argv/envp/auxv 压入初始栈；本接口只读。 */
-extern "C" int user_argc(void);
-extern "C" const char* user_argv(int index);
 
 /* 裸系统调用 shim：成功返回非负（mmap = 页对齐地址，munmap = 0），
  * 失败返回 -errno（调用方按有符号 long 看）。 */

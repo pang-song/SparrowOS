@@ -243,7 +243,7 @@ extern "C" [[noreturn]] void thread_body(u64 tid)
     gemm_stream_main((int)tid);
 }
 
-extern "C" void user_main()
+int main(int, char**)
 {
     g_bss_probe[0] = 1;
 

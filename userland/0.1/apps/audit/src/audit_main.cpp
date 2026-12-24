@@ -94,7 +94,7 @@ void load_device_path()
 
 } /* namespace */
 
-void user_main()
+int main(int, char**)
 {
     load_device_path();
     uprintf("[audit-app] device=%s\n", g_dev_path);

@@ -292,7 +292,7 @@ void case9()
 
 }  // namespace
 
-void user_main()
+int main(int, char**)
 {
     case2();
     case3();

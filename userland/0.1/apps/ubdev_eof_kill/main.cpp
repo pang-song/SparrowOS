@@ -14,7 +14,7 @@ namespace {
 constexpr uint64_t kPage = 4096;
 } // namespace
 
-void user_main()
+int main(int, char**)
 {
     char dev[128];
     const int cr = bdev_test_cfg::load_device("bdev.test.device", dev, sizeof(dev));

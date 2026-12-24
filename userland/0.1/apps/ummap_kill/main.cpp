@@ -54,10 +54,10 @@ bool str_eq(const char* a, const char* b)
 
 }  // namespace
 
-void user_main()
+int main(int argc, char** argv)
 {
-    if (user_argc() < 2) usage_fail();
-    const char* c = user_argv(1);
+    if (argc < 2) usage_fail();
+    const char* c = argv[1];
     if (str_eq(c, "trunc")) ummap_kill_trunc();
     if (str_eq(c, "eof")) ummap_kill_eof();
     if (str_eq(c, "shared_eof")) ummap_kill_shared_eof();

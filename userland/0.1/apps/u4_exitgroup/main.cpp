@@ -71,7 +71,7 @@ unsigned long spawn(void (*entry)())
 
 }  // namespace
 
-void user_main()
+int main(int, char**)
 {
     g_bss[0] = 1;
     puts1("main-start\n");

@@ -63,7 +63,7 @@ bool page_touch(void* p)
 
 } /* namespace */
 
-void user_main()
+int main(int, char**)
 {
     /* 1. mknod S_IFBLK + stat --------------------------------------- */
     if (user_mknod("/ubdev_bad", S_IFBLK | 0600u, 0xdeadbeefu) != 0)

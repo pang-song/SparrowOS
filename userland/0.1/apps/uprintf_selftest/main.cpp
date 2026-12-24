@@ -91,7 +91,7 @@ void test_write_all()
 
 }  // namespace
 
-void user_main()
+int main(int, char**)
 {
     test_truncation();
     test_write_all();

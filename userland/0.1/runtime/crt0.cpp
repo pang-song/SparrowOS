@@ -4,10 +4,16 @@
  * W4（Docs/SparrowOS_user_call/userland_runtime_wheels_draft.md §4）：
  *   _start: andq $-16,%rsp -> call __user_start -> ud2
  *   __user_start:
- *     .preinit_array 正序 -> .init_array 正序 -> user_main()
- *     -> 记录返回值(无参 void user_main，正常返回=0) -> u_exit(ret)
+ *     从初始栈取 argc/argv -> .preinit_array 正序 -> .init_array 正序
+ *     -> 经典 C++ 入口 int main(int argc, char** argv)
+ *     -> 用 main 返回值调用 u_exit(ret)
  *   u_exit: __cxa_finalize(NULL) -> .fini_array 逆序 -> user_exit(status)
  * 裸 user_exit/user_exit_group 仍由 syscall_abi.cpp 直接 syscall（双轨）。
+ *
+ * 入口契约（2026-12-24 设计方拍板）：应用入口统一为经典 C++ main
+ * （int main(int argc, char** argv)），不再使用无参 void user_main()。
+ * argv 来自内核按 Linux x86_64 初始栈契约压入的 argc/argv（envp/auxv 紧随
+ * argv[argc]==NULL 之后；本层只向 main 暴露 argc/argv）。
  */
 
 #include "user_runtime.h"
@@ -22,28 +28,16 @@ extern "C" void (*__preinit_array_end[])();
 extern "C" void (*__init_array_start[])();
 extern "C" void (*__init_array_end[])();
 
-/* 入口 rsp 快照：_start 第一条指令保存，供 user_argc()/user_argv() 读取
- * Linux x86_64 初始栈（[rsp]=argc，随后 argv[]/NULL/envp[]/NULL/auxv）。
- * 只读使用；不改变栈布局/ABI，既有程序不调用本接口时行为不变。 */
+/* 入口 rsp 快照：_start 第一条指令保存，供 __user_start 解析 Linux x86_64
+ * 初始栈（[rsp]=argc，随后 argv[]/NULL/envp[]/NULL/auxv）。 */
 extern "C" unsigned long user_entry_rsp = 0;
 
-extern "C" int user_argc()
-{
-    if (user_entry_rsp == 0) return 0;
-    const unsigned long argc = *(const unsigned long*)user_entry_rsp;
-    if (argc > 1024) return 0;   /* 损坏/非初始栈视为无参数 */
-    return (int)argc;
-}
+namespace {
 
-extern "C" const char* user_argv(int index)
-{
-    if (index < 0) return nullptr;
-    const int argc = user_argc();
-    if (index >= argc) return nullptr;
-    const char* const* argv =
-        (const char* const*)(user_entry_rsp + sizeof(unsigned long));
-    return argv[index];
-}
+/* 损坏/非初始栈的兜底 argv：argc=0 且 argv[0]=NULL。 */
+char* const g_empty_argv[1] = { nullptr };
+
+}  /* namespace */
 
 extern "C" void __user_start()
 {
@@ -59,11 +53,23 @@ extern "C" void __user_start()
     for (void (**fn)() = __init_array_start; fn != __init_array_end; ++fn)
         (*fn)();
 
-    user_main();
+    int argc = 0;
+    char** argv = nullptr;
+    if (user_entry_rsp != 0) {
+        const unsigned long raw_argc =
+            *(const unsigned long*)user_entry_rsp;
+        if (raw_argc <= 1024) {   /* 损坏/非初始栈按无参数处理 */
+            argc = (int)raw_argc;
+            argv = reinterpret_cast<char**>(user_entry_rsp +
+                                            sizeof(unsigned long));
+        }
+    }
+    if (argv == nullptr) {
+        argc = 0;
+        argv = const_cast<char**>(g_empty_argv);
+    }
 
-    /* user_main 保持无参 void 签名（§8-4 拍板），正常返回即成功 0；
-     * 测试程序自己调用 user_exit(N) 时走裸退出，不回到这里。 */
-    const int ret = 0;
+    const int ret = main(argc, argv);
     u_exit(ret);
 }
 
@@ -72,8 +78,8 @@ extern "C" void __user_start()
  * 入口契约（user_elf_abi §2.5）：初始 RSP = stack_vbase + 16K - 16，
  * 已是 16 对齐；这里再 andq 一次，保证 SysV 调用约定成立
  * （call 之后被调方看到 rsp % 16 == 8）。
- * 入口 rsp 在 andq 之前存入 user_entry_rsp，供 user_argc/user_argv 读取
- * 内核按 Linux 契约压入的 argc/argv（见 include/user_runtime.h）。
+ * 入口 rsp 在 andq 之前存入 user_entry_rsp，供 __user_start 取内核按
+ * Linux 契约压入的 argc/argv（见 include/user_runtime.h）。
  */
 asm(
     ".section .text.start,\"ax\",@progbits\n"

@@ -146,7 +146,7 @@ long ymm_persist_round(unsigned long ns)
 
 }  /* namespace */
 
-extern "C" void user_main()
+int main(int, char**)
 {
     /* 第一次 FPU 指令就是这条 stmxcsr —— 内核应在此处 #NM 懒分配。 */
     if (read_mxcsr() != 0x1F80u)

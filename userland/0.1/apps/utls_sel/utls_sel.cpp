@@ -94,7 +94,7 @@ inline u64 read_gs_magic()
 
 }  // namespace
 
-void user_main()
+int main(int, char**)
 {
     const u16 fs_sel0 = read_fs_selector();
     const u16 gs_sel0 = read_gs_selector();

@@ -727,7 +727,7 @@ static void setup()
 
 }  // namespace
 
-void user_main()
+int main(int, char**)
 {
     g_bss[0] = 1;
     load_config();

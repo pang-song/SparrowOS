@@ -138,7 +138,7 @@ bool read_back_matches(const char* path)
 
 }  /* namespace */
 
-void user_main()
+int main(int, char**)
 {
     OK_MARK("UVFS_NS_S1_BEGIN");
 

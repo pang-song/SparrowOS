@@ -94,7 +94,7 @@ diff -q src/boot_cfg_praser/boot_blob_praser.cpp          userland/0.1/runtime/b
 
 ## 3. uelf app 如何消费
 
-0.1 runtime 的 app 入口固定为无参 `void user_main()`（无 `argc/argv/envp`）。
+0.1 runtime 的 app 入口为经典 `int main(int argc, char** argv)`（参数来自内核按 Linux x86_64 初始栈契约压入的 `argc/argv/envp/auxv`）。
 配置路径由 app 自己固定（如 `/tests/audit.cfg.blob`），读取方式与实际代码一致
 （S5 各 app 用 openat+read 到静态对齐缓冲；blob 有硬上限 20,928 B，无需 mmap；
 若将来文件更大可用 `user_mmap(... MAP_PRIVATE/ANON)`，但当前实现不依赖 mmap）：

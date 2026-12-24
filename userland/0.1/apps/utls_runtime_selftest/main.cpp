@@ -195,7 +195,7 @@ void check_main_state(u64 tdata, u64 guard, int err_val, int obj_v)
 
 }  // namespace
 
-extern "C" void user_main()
+int main(int, char**)
 {
     /* ── 1. errno 基本契约与常量名 ─────────────────────────────────── */
     int* ep = __errno_location();

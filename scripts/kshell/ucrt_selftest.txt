@@ -1,7 +1,7 @@
 # ucrt_selftest.txt —— W4 统一 _start / 析构/atexit 自检（TCG/KVM 可跑）
 #
 # 单程序（userland/0.1/apps/ucrt_selftest，argv[1]=1/2/3 选 mode）：
-#   /tests/ucrt_selftest 1 : user_main 正常返回 → u_exit(0)，跑析构，exit=0；
+#   /tests/ucrt_selftest 1 : main 正常返回 → u_exit(0)，跑析构，exit=0；
 #   /tests/ucrt_selftest 2 : u_exit(7)，跑析构，exit=7；
 #   /tests/ucrt_selftest 3 : 裸 user_exit(3)，不跑析构，exit=3。
 # 期望 marker 顺序（mode 1/2）：

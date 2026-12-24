@@ -175,7 +175,7 @@ void test_sort()
 
 }  // namespace
 
-void user_main()
+int main(int, char**)
 {
     test_mem();
     test_str();

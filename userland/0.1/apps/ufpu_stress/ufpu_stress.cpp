@@ -43,7 +43,7 @@ using v8d = double __attribute__((vector_size(64), aligned(64)));
 /* 非空 .bss：严格 ELF ABI 自检拒绝 p_memsz == 0 的 RW PT_LOAD。 */
 volatile unsigned long g_bss_probe[2];
 
-/* 三个矩阵：BSS 零初始化，user_main 里再填确定值。 */
+/* 三个矩阵：BSS 零初始化，main 里再填确定值。 */
 alignas(64) double g_A[N2];
 alignas(64) double g_B[N2];
 alignas(64) double g_C[N2];
@@ -121,7 +121,7 @@ bool matrix_matches()
 
 }  /* namespace */
 
-extern "C" void user_main()
+int main(int, char**)
 {
     g_bss_probe[0] = 1;
 

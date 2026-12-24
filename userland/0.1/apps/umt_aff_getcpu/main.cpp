@@ -251,7 +251,7 @@ static inline u32 raw_tsc_aux_rdpid()
 
 }  // namespace
 
-void user_main()
+int main(int, char**)
 {
     g_bss[0] = 1;
     wline("MT_AFF_START");

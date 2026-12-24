@@ -201,7 +201,7 @@ void check_block_node(const found_node& node, bool do_write)
 
 } // namespace
 
-void user_main()
+int main(int, char**)
 {
     scan_dev();
     uprintf("UBDEV_NODE_SCAN whole=%s part=%s\n",

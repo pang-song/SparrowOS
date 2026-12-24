@@ -381,7 +381,7 @@ void worker_guard_abort(void* argp)
 
 }  // namespace
 
-extern "C" void user_main()
+int main(int, char**)
 {
     const u64 required = user_tls_block_required();
 

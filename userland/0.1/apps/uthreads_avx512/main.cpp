@@ -327,7 +327,7 @@ extern "C" [[noreturn]] void thread_body(u64 tid)
 }
 
 /* ── 进程入口（leader = 逻辑线程 0）──────────────────────────────── */
-extern "C" void user_main()
+int main(int, char**)
 {
     g_bss_probe[0] = 1;  /* 落一页真实可写数据，满足 RW PT_LOAD 非空判据 */
 

@@ -45,10 +45,10 @@ bool str_eq(const char* a, const char* b)
 
 }  // namespace
 
-void user_main()
+int main(int argc, char** argv)
 {
-    if (user_argc() < 2) usage_fail();
-    const char* c = user_argv(1);
+    if (argc < 2) usage_fail();
+    const char* c = argv[1];
     if (str_eq(c, "file")) ummap_suite_file();
     if (str_eq(c, "private_borrow")) ummap_suite_private_borrow();
     if (str_eq(c, "cow_smoke")) ummap_suite_cow_smoke();

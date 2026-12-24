@@ -33,7 +33,7 @@ constexpr unsigned short kMaskIM = 0x0001u;
 
 }  /* namespace */
 
-extern "C" void user_main()
+int main(int, char**)
 {
     g_bss_probe[0] = 1;
 

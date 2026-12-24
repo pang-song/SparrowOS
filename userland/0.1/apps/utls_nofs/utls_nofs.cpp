@@ -6,9 +6,9 @@
  *   而不是选择子的隐藏 base / 恒等映射」。
  *
  * W5 迁移（userland_runtime_wheels_draft.md §5.2 / §8-11 旧 app 按需迁移）：
- *   W5 起 0.1 runtime 的 _start 会在进入 user_main 前给主线程建立 TLS 块并
+ *   W5 起 0.1 runtime 的 _start 会在进入 main 前给主线程建立 TLS 块并
  *   设置非零 FS base（early mmap + ARCH_SET_FS）。因此本负例不能再假设
- *   「进 user_main 时 fs_base=0」，必须在开头显式
+ *   「进 main 时 fs_base=0」，必须在开头显式
  *   arch_prctl(ARCH_SET_FS, 0) 把 base 清回 0，再读 %fs:0，才能保持原来的
  *   「base=0 时 %fs:0 触发 #PF 被斩杀」语义。
  *
@@ -36,7 +36,7 @@ volatile unsigned long g_sink;
 
 }  // namespace
 
-void user_main()
+int main(int, char**)
 {
     /* W5：先清掉 runtime 给主线程装的 TLS base，恢复本负例前提。 */
     if (user_arch_prctl(USER_ARCH_SET_FS, 0) != 0)

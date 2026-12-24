@@ -67,7 +67,7 @@ constexpr unsigned long CREAT_MODE  = 0644;
 
 }  /* namespace */
 
-void user_main()
+int main(int, char**)
 {
     /* 建一个带内容的文件（源缓冲是 .rodata 字面量；内核 read_span 同样会
      * 在需要时补页——这本身就是一次懒映射源缓冲的实测）。 */

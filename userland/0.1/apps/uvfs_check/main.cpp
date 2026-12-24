@@ -62,7 +62,7 @@ void pre_touch(void* p) { *static_cast<volatile char*>(p) = 0; }
 
 }  /* namespace */
 
-void user_main()
+int main(int, char**)
 {
     /* 1. openat（只读，不 O_CREAT：文件必须由程序 A 留下）----------- */
     const long fd = user_openat(AT_FDCWD, "/u.txt", O_RDONLY, 0);

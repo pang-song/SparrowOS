@@ -84,7 +84,7 @@ unsigned long spawn(void (*entry)(), uint32_t flags)
 
 }  // namespace
 
-void user_main()
+int main(int, char**)
 {
     g_bss[0] = 1;
     puts1(MSG_MAIN);

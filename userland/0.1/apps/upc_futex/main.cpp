@@ -329,7 +329,7 @@ void consumer_entry()
 
 }  // namespace
 
-void user_main()
+int main(int, char**)
 {
     /* 共享状态复位（静态区零初值，这里显式写有语义的初值） */
     __atomic_store_n(&g.mutex, 1ull, __ATOMIC_RELEASE);

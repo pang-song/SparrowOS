@@ -31,7 +31,7 @@ constexpr unsigned int kMxcsrIM = 1u << 7;
 
 }  /* namespace */
 
-extern "C" void user_main()
+int main(int, char**)
 {
     g_bss_probe[0] = 1;
 

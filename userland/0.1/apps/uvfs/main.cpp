@@ -70,7 +70,7 @@ char          g_cwdbuf[64];
 
 }  /* namespace */
 
-void user_main()
+int main(int, char**)
 {
     /* 1. openat ------------------------------------------------------ */
     const long fd = user_openat(AT_FDCWD, "/u.txt", FLAGS, MODE);

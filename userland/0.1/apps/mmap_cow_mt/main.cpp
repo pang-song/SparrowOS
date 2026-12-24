@@ -856,7 +856,7 @@ static void leave_teardown_mapping()
 
 }  // namespace
 
-void user_main()
+int main(int, char**)
 {
     g_bss[0] = 1;
     load_config();

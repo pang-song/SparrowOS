@@ -7,12 +7,19 @@
 > 未过编译 / 未过测试 / 未冷却，设计方一句话即可覆盖。
 > 决策上下文进 git log，本文件只写「查到了什么、建议怎么做、还缺哪个拍板」。
 >
+> **2026-12-24 设计方修订（覆盖 §8-4 旧决定）**：app 入口统一为经典
+> `int main(int argc, char** argv)`；`_start` 从内核已压入的
+> `argc/argv/envp/auxv` 初始栈读取 `argc/argv` 传给 `main`，返回值经
+> `u_exit(ret)` 收尾（原 `void user_main()` 与 `user_argc/user_argv` 兼容
+> 接口已删除）。
+>
 > **2026-12-17 设计方拍板（已并入本文；§8 列出逐条回答）：**
 > 1. **0.0 完全抛弃**：不再维护、不再复用、不再构建；轮子编写与重构**只针对 0.1 及之后的 uelf**。
 > 2. 本轮复用轮子除 printf / 统一 `_start` 外，**还包括**：`mem*`/`str*` 字符串原语、
 >    **TLS 运行时**（含 `errno`）、**线程/同步封装**。
 > 3. 命名 `u*` 前缀与 `userland/0.1/include/` 位置采纳；新增 `u_exit` 作正经析构退出；
->    `user_main` 保持无参数；printf **必须支持单/双精度浮点**，采用 C99 语义；
+>    `main` 采用经典 `int main(int argc, char** argv)` 入口（2026-12-24 修订）；
+>    printf **必须支持单/双精度浮点**，采用 C99 语义；
 >    TLS 主线程/worker 都用早期 `mmap`，`errno` 走 `__errno_location()` 宏，预留栈保护 TLS 槽；
 >    线程封装由调用方显式给 `stack_size`/`gs_size`（0 套默认 8 MiB / 64 KiB），同步头只作内部 API 并带超时版；
 >    本轮开 `-fthreadsafe-statics` + `__cxa_guard_*`；**暂不做堆分配**；`u_abort` 用 `ud2`；
@@ -60,7 +67,7 @@
 
 ### 1.1 输出：每个 app 自己手写一个 `Out`
 
-- `userland/0.1/apps` 共 **37** 个程序，全部 `void user_main()` 入口。
+- `userland/0.1/apps` 共 **37** 个程序，全部经典 `int main(int argc, char** argv)` 入口。
 - **27 个文件**（26 个 app + `include/mmap_mt_test.h`）各自带了 `struct Out`、
   `write_all`、`write_exact` 或 `bool emit` 的变体：
   `mmap_cow_mt / mmap_mt / ufaultin / ufutex_smoke / ummap_* / umt_aff_getcpu /
@@ -246,7 +253,7 @@ _start(asm)
   ├─ call __user_start
   │    ├─ (可选) .preinit_array 正序
   │    ├─ .init_array 正序                    ← C++ 全局构造
-  │    ├─ 调用用户入口 user_main() / main()
+  │    ├─ 调用用户入口 int main(int argc, char** argv)
   │    ├─ 记录返回值
   │    ├─ __cxa_finalize(NULL) 或 atexit 链   ← C++ 全局析构（LIFO）
   │    ├─ .fini_array 逆序                    ← __attribute__((destructor)) 等
@@ -281,7 +288,7 @@ _start(asm)
 
 - **2026-12-17 拍板**：保持「裸 `user_exit` + 新 `u_exit`」双轨；`u_exit` 才是正经
   （跑析构）退出，`user_exit` 语义不变（裸 syscall，对齐 Linux `_exit`）；
-- 统一 `_start` 的 `user_main` 正常返回路径走 `u_exit(ret)`；
+- 统一 `_start` 的 `main` 正常返回路径走 `u_exit(ret)`；
 - `u_abort()` 按拍板用 **`ud2`**（不直接 `u_exit(134)`）；是否先 `uprintf` 到 fd2 诊断再
   `ud2` 保留（失败断言路径必须有可读诊断）；trap 后由内核按 #UD fault 结算；
 - 既有 app 若调用 `user_exit`（裸退出）无析构；需要析构的 app 改调 `u_exit`；
@@ -316,9 +323,9 @@ _start(asm)
 ### 4.5 验收
 
 1. 测试程序定义 3 个带构造/析构的全局对象（不同翻译单元最佳），构造顺序正序、
-   析构顺序严格逆序，并在析构里用 `uprintf` 打印；`user_main` 正常返回后
+   析构顺序严格逆序，并在析构里用 `uprintf` 打印；`main` 正常返回后
    日志完整；probe 检查退出码。
-2. `user_main` 调 `u_exit(7)` 同样触发析构且 exit=7。
+2. `main` 调 `u_exit(7)` 同样触发析构且 exit=7。
 3. `atexit`/`__cxa_atexit` 注册多个回调，LIFO 执行；容量边界用例明确行为。
 4. `user_exit(3)` 裸退出不跑析构（若采用双轨方案），验证语义边界。
 5. 0.1 全部 app 在新 runtime + 新链接脚本下重新构建通过（严格 ELF ABI 检查仍绿；
@@ -506,7 +513,7 @@ mutex 互斥、cond 不丢唤醒、sem 计数、barrier 多轮复用；多线程
 | **W1** | 0.1 自建 runtime 骨架：切断 `userland/0.1` 对 `userland/0.0` 的全部引用；0.1 `link/user_std.ld`；`syscall_abi.cpp` 承接全部 `user_*` shim 与 `uabi_rw_anchor`；陈旧 `_start` 迁入 `crt0.cpp` | — | 0.1 全部 app 编译/链接/严格 ELF ABI 检查绿；grep 无 0.0 引用 |
 | **W2** | `uwrite_all` + `usnprintf/uvsnprintf` + `uprintf/ueprintf`（**含单/双精度 `%f/%e/%g`、C99 语义**）+ `uassert/uabort`（`u_abort` 用 `ud2`） | W1 | §3.5 的 `uprintf_selftest`（用户态 TCG app）；至少一个既有 app 换用做回归 |
 | **W3** | 轮子 C：`user_string.h` + `mem*/str*` + `strtol/qsort` | W1 | 用户态 TCG 自检 app；替换手写 `same_bytes`/解析循环 |
-| **W4** | 轮子 B：统一 `_start`（`.init_array` → 无参 `user_main` → `__cxa_atexit/atexit` → `.fini_array` 逆序）+ `u_exit`（正经析构） | W1（析构里要能打印则等 W2） | §4.5 用户态 TCG app；0.1 全部 app 重新链接绿 |
+| **W4** | 轮子 B：统一 `_start`（`.init_array` → 经典 `main(argc,argv)` → `__cxa_atexit/atexit` → `.fini_array` 逆序）+ `u_exit`（正经析构） | W1（析构里要能打印则等 W2） | §4.5 用户态 TCG app；0.1 全部 app 重新链接绿 |
 | **W5** | 轮子 D：TLS 运行时 + `errno`（链接脚本 `.tdata/.tbss`；主线程早期 `mmap` TLS 块；`__errno_location()` 宏；预留 `__stack_chk_guard` TLS 槽；worker TLS 契约） | W4（`_start` 先建 TLS） | §5.2 用户态 TCG app；多线程 `thread_local`/`errno` 隔离 |
 | **W6** | 轮子 E：`u_thread`（显式 `stack_size`/`gs_size`，0→8 MiB/64 KiB）+ `u_mutex/u_cond/u_sem/u_barrier`（内部 API，含 `u_cond_timedwait`/`u_sem_timedwait`）+ `__cxa_guard_*` 并开 `-fthreadsafe-statics`（自动建 TLS） | W5（封装线程自动 TLS） | §5.3 用户态 TCG app；静态局部并发初始化只构造一次；替换/对照 `upc_futex` 手写原语 |
 | **W7** | 新 app 直接用轮子；**旧 app 按需迁移**（不一次性改 27 个文件，§8-11） | W2/W3/W5/W6 | 迁移过的 app 输出逐字节一致、行为不回归 |
@@ -525,8 +532,10 @@ refactor commit，不与功能混在一起（宪法 §7.2）。
 3. **printf 首版范围** —— ✅ **必须支持单精度/双精度浮点打印**（`%f/%e/%g` 等，
    0.1 有 FPU）；`usnprintf` 采用 **C99 snprintf 语义**（截断返回本应写入长度）。
    仍不做 `%n` / locale / 宽字符。
-4. **`user_main` 签名** —— ✅ 继续**无参数** `void user_main()`；`argc/argv` 涉及
-   初始栈/auxv 大改，本轮不动。
+4. **入口签名** —— ✅（2026-12-24 修订）采用经典 C++ 入口
+   `int main(int argc, char** argv)`：内核初始栈已传 `argc/argv/envp/auxv`，
+   `_start` 解析 `argc/argv` 后调用 `main`，返回值走 `u_exit(ret)`；
+   不再使用旧 `void user_main()` 与 `user_argc/user_argv`。
 5. **TLS 布局细节** —— ✅ 主线程 TLS 块用**早期 `mmap`**（不用静态 BSS 预留）；
    worker TLS 块由轮子 E 分配（`mmap`）；`errno` 采用
    **`__errno_location()` 宏展开**（非 `__thread int`）；**预留

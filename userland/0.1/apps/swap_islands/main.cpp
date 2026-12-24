@@ -9,7 +9,7 @@
  *   · churn（可选）：压测期间并发 mmap/mprotect/munmap + tmpfs create/write/
  *     truncate/unmap/unlink，与 kswapd 回收竞态。
  *
- * 子命令（参数来自 kshell `run` 的初始栈 argv，经 user_argc/user_argv）：
+ * 子命令（参数来自 kshell `run` 的初始栈 argv，经经典 main 的 argc/argv）：
  *   setup <prefix> <shared_count> <shared_pages> <seed>
  *      建 shared 文件 prefix0..N-1（每文件 pages 页，确定性 pattern A）
  *      与同步文件 prefix_sync（4K，初始 0）。
@@ -386,14 +386,14 @@ static void churn_entry(void* arg)
 }
 
 /* ── setup ───────────────────────────────────────────────────────── */
-[[noreturn]] static void do_setup()
+[[noreturn]] static void do_setup(int argc, char** argv)
 {
-    if (user_argc() != 6) fail_stage("usage_setup", 0);
-    const char* prefix = user_argv(2);
+    if (argc != 6) fail_stage("usage_setup", 0);
+    const char* prefix = argv[2];
     u64 count = 0, pages = 0, seed = 0;
-    if (!parse_u64(user_argv(3), &count) ||
-        !parse_u64(user_argv(4), &pages) ||
-        !parse_u64(user_argv(5), &seed))
+    if (!parse_u64(argv[3], &count) ||
+        !parse_u64(argv[4], &pages) ||
+        !parse_u64(argv[5], &seed))
         fail_stage("setup_args", 0);
     if (count == 0 || count > (u64)kMaxShared || pages == 0 ||
         pages > 65536)
@@ -438,22 +438,22 @@ static void churn_entry(void* arg)
 }
 
 /* ── work ────────────────────────────────────────────────────────── */
-[[noreturn]] static void do_work()
+[[noreturn]] static void do_work(int argc, char** argv)
 {
-    if (user_argc() != 13) fail_stage("usage_work", 0);
+    if (argc != 13) fail_stage("usage_work", 0);
     u64 id = 0, anon_mb = 0, threads = 0, shared_count = 0, shared_pages = 0;
     u64 hold_ms = 0, seed = 0, barrier_expected = 0, cow_pages = 0;
-    const char* prefix = user_argv(5);
-    const char* mode = user_argv(10);
-    if (!parse_u64(user_argv(2), &id) ||
-        !parse_u64(user_argv(3), &anon_mb) ||
-        !parse_u64(user_argv(4), &threads) ||
-        !parse_u64(user_argv(6), &shared_count) ||
-        !parse_u64(user_argv(7), &shared_pages) ||
-        !parse_u64(user_argv(8), &hold_ms) ||
-        !parse_u64(user_argv(9), &seed) ||
-        !parse_u64(user_argv(11), &barrier_expected) ||
-        !parse_u64(user_argv(12), &cow_pages))
+    const char* prefix = argv[5];
+    const char* mode = argv[10];
+    if (!parse_u64(argv[2], &id) ||
+        !parse_u64(argv[3], &anon_mb) ||
+        !parse_u64(argv[4], &threads) ||
+        !parse_u64(argv[6], &shared_count) ||
+        !parse_u64(argv[7], &shared_pages) ||
+        !parse_u64(argv[8], &hold_ms) ||
+        !parse_u64(argv[9], &seed) ||
+        !parse_u64(argv[11], &barrier_expected) ||
+        !parse_u64(argv[12], &cow_pages))
         fail_stage("work_args", 0);
     if (threads == 0 || threads > (u64)kMaxThreads ||
         shared_count > (u64)kMaxShared ||
@@ -704,16 +704,16 @@ static void churn_entry(void* arg)
 
 }  // namespace
 
-void user_main()
+int main(int argc, char** argv)
 {
     g_bss_anchor[0] = 1;
-    if (user_argc() < 2) {
-        ueprintf("ISLAND_FAIL usage_no_subcmd argc=%d\n", user_argc());
+    if (argc < 2) {
+        ueprintf("ISLAND_FAIL usage_no_subcmd argc=%d\n", argc);
         user_exit_group(2);
     }
-    const char* sub = user_argv(1);
-    if (str_eq(sub, "setup")) do_setup();
-    if (str_eq(sub, "work")) do_work();
+    const char* sub = argv[1];
+    if (str_eq(sub, "setup")) do_setup(argc, argv);
+    if (str_eq(sub, "work")) do_work(argc, argv);
     ueprintf("ISLAND_FAIL unknown_subcmd %s\n", sub);
     user_exit_group(2);
 }
