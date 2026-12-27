@@ -12,8 +12,11 @@ cd ~/PS_git/OS_pj_uefi/kernel
 # 取证前：确认 QEMU 带 ioport80 魔法断点补丁（+#PF/#GP 钩子已开启）
 QEMU_BIN=/path/to/patched/qemu-system-x86_64 scripts/run/tcg-trace.sh --selfcheck
 
-# 连跑到抓到异常样本，出官方 vmcore
-scripts/run/tcg-trace.sh --tag w --repeat 40 --timeout 40 --dump-vmcore
+# 连跑取证，出官方 vmcore；自动验收用默认 --strict
+scripts/run/tcg-trace.sh --forensic --tag w --repeat 40 --timeout 40 --dump-vmcore
+
+# 离线测试（不启动 QEMU）
+bash dev_tools/tcg-trace/test-results.sh
 
 # 挑出有价值的样本后再做高质处理：
 dev_tools/tcg-trace/vmcore-mkcore.py w01.vmcore w01.serial --kernel kernel.elf \
@@ -23,7 +26,7 @@ dev_tools/tcg-trace/trace-sym.py w01.trace --start kernel --only-domain kernel -
 gdb kernel.elf w01.core
 ```
 
-结论解析：末行 `grep '^TAG='`（**别用 `tail -1`**）；退出码 `10` = 抓到异常样本。
+结论解析：`grep '^TAG='`（**别用 `tail -1`**），退出码与每轮判据见 ARSENAL §3.1。
 样本落 `$SPARROW_DEBUG_STORE/traces`（默认 `/mnt/huge_data/sparrowos_debug/traces`）。
 
 ## 工具清单（细节见 ARSENAL §3）

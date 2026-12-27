@@ -11,13 +11,17 @@
 #   · 权威文档：Docs/Debug/TCG_TRACE_ARSENAL.md
 #
 # 用法:
-#   scripts/run/tcg-trace.sh [--outdir DIR] [--tag NAME] [--timeout SEC]
+#   scripts/run/tcg-trace.sh [--strict|--forensic] [--outdir DIR] [--tag NAME] [--timeout SEC]
 #       [--cap-gb N] [--stop-on RE] [--fwcfg STR] [--repeat N]
 #       [--dump-always] [--dump-fault-only] [--skip-noise-re RE]
 #       [--dump-vmcore] [--mkcore] [--selfcheck]
 #   环境: SMP / D_CATS / QEMU_BIN / SPARROW_DEBUG_STORE / VMCORE_TIMEOUT
-#   末行: TAG= RESULT= REASON= ELAPSED= TRACE= LINES= SERIAL= VMCORE= CORE=
-#   退出码: 0 正常(BOOT_OK/OTHER/NOISE) / 10 抓到异常样本
+#   --strict (默认): 首个不通过的样本即停。--forensic: 跳过噪声、无锚点、停点不符或提前退出继续采样。
+#   每轮 ^TAG= 行: TAG= RESULT= REASON= ELAPSED= TRACE= LINES= SERIAL= VMCORE= CORE=
+#   验收: 退出 0 且每轮 RESULT=BOOT_OK REASON=MATCH；显式停在 ##KSH_READY## 时为 KSHELL。
+#   退出码: 0 全部通过 / 10 未通过 / 11 取证有跳过 / 2 环境或读写错误 / 1 用法错误
+#   --selfcheck 单独运行 QEMU 探针，SELFCHECK=PASS/FAIL (0/1)，不产生启动结论。
+#   离线回归 (无需 QEMU): bash dev_tools/tcg-trace/test-results.sh
 # =============================================================================
 set -uo pipefail
 
@@ -35,7 +39,7 @@ VM_RES="$REPO/vm_resources"
 MACHINE_CFG="$VM_RES/machine.cfg"
 KERNEL_ELF="$REPO/build/kernel/kernel.elf"
 
-OUTDIR=""; TAG="trace"; TIMEOUT=90; CAP_GB=3
+OUTDIR=""; TAG="trace"; TIMEOUT=90; CAP_GB=3; MODE=strict
 STOP_ON='PANIC|##KSH_ABSENT##|#WF#|#TB#'
 REPEAT=1; DUMP_ALWAYS=0; DUMP_VMCORE=0; DO_MKCORE=0; DUMP_ONLY_FAULT=0; SKIP_NOISE_RE=""
 DO_SELFCHECK=0
@@ -45,6 +49,8 @@ usage() { awk 'NR==1{next} /^set /{exit} {print}' "$0"; exit "${1:-0}"; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --strict) MODE=strict;;
+    --forensic) MODE=forensic;;
     --outdir)  OUTDIR="${2:?}";  shift;;
     --tag)     TAG="${2:?}";     shift;;
     --timeout) TIMEOUT="${2:?}"; shift;;
@@ -98,6 +104,17 @@ selfcheck() {
 }
 if [ "$DO_SELFCHECK" = 1 ]; then selfcheck; exit $?; fi
 
+source "$TCGDIR/trace-result.sh" || exit 2
+# --repeat 0 或 seq 解析失败时，旧循环会在零个样本的情况下返回成功。
+for n in "$REPEAT" "$TIMEOUT" "$CAP_GB"; do
+  [[ $n =~ ^[1-9][0-9]*$ ]] && [ "$n" -gt 0 ] || {
+    echo '--repeat/--timeout/--cap-gb must be positive decimal integers' >&2; exit 1; }
+done
+for re in "$STOP_ON" "$SKIP_NOISE_RE"; do
+  grep -E -- "$re" /dev/null
+  [ $? -le 1 ] || exit 1
+done
+
 # ── 1) build_image（先构建）─────────────────────────────────────
 echo "[tcg-trace] build_image (tcg-trace configs) → $OUT"
 "$REPO/scripts/build_image.sh" \
@@ -119,7 +136,7 @@ if [ -z "$OUTDIR" ]; then
   if [ -d "$(dirname "$STORE")" ]; then OUTDIR="$STORE/traces"
   else OUTDIR="$REPO/out/tcg-trace/traces"; fi
 fi
-mkdir -p "$OUTDIR"
+mkdir -p "$OUTDIR" || exit 2
 
 run_one() {
   local tag="$1" tr="$OUTDIR/$1.trace" ser="$OUTDIR/$1.serial"
@@ -131,7 +148,7 @@ run_one() {
   fi
 
   # 每轮派生独立 A 盘工作副本（母版只读；装本次构建的 initramfs/init/loader）
-  local workdir; workdir="$(mktemp -d /tmp/opencode/tcg-trace.XXXXXX)"
+  local workdir; workdir="$(mktemp -d /tmp/opencode/tcg-trace.XXXXXX)" || return 2
   local adisk="$workdir/A.work.qcow2"
   "$REPO/scripts/vm_stage_disk.sh" --out "$adisk" \
       --initramfs "$OUT/initramfs.img" \
@@ -142,48 +159,44 @@ run_one() {
       --cfg "$MACHINE_CFG" --accel tcg --a-file "$adisk" \
       --set "smp=$SMP") || { rm -rf "$workdir"; return 2; }
 
+  # 同 tag 复跑时，后台进程打开文件前不能读到上轮的成功锚点或 trace 体积。
+  if ! : >"$ser" || ! : >"$tr"; then rm -rf "$workdir"; return 2; fi
   "$QEMU_BIN" "${QARGS[@]}" \
     -serial stdio -display none -monitor none \
     "${FWCFG_ARG[@]}" "${qmp_arg[@]}" \
     -D "$tr" -d "$D_CATS" >"$ser" 2>&1 </dev/null &
-  local pid=$! s=$SECONDS reason="" sz flag="" wpid=""
+  local pid=$! s=$SECONDS reason="" hit="" match_rc sz flag="" wpid=""
   if [ "${#qmp_arg[@]}" -gt 0 ]; then
-    flag="$(mktemp -u /tmp/qemu-stop.XXXXXX.flag)"
+    flag="$workdir/qemu-stop.flag"
     python3 "$TCGDIR/qmp-wait-stop.py" "$qsock" "$flag" $(( TIMEOUT + 20 )) >/dev/null 2>&1 &
     wpid=$!
   fi
   while kill -0 "$pid" 2>/dev/null; do
-    if grep -qE '#WF#|#TB#' "$ser" 2>/dev/null; then reason=MAGICBP; break; fi
-    grep -qE "$STOP_ON" "$ser" 2>/dev/null && { reason=MATCH; break; }
-    if [ -n "$flag" ] && [ -e "$flag" ]; then reason=MAGICBP; break; fi
+    if [[ -e $flag ]] || grep -aqE '#WF#|#TB#' "$ser" 2>/dev/null; then reason=MAGICBP; break; fi
+    hit=$(trace_first_match "$STOP_ON" "$ser")
+    match_rc=$?
+    if (( match_rc > 1 )); then reason=READ_ERROR; break; fi
     [ $((SECONDS - s)) -ge "$TIMEOUT" ] && { reason=TIMEOUT; break; }
     sz=$(stat -c %s "$tr" 2>/dev/null || echo 0)
     [ "$sz" -ge "$cap" ] && { reason=SIZECAP; break; }
+    (( match_rc == 0 )) && { reason=MATCH; break; }
     sleep 0.2
   done
   [ -z "$reason" ] && reason=EXIT
   local el=$((SECONDS - s))
   sleep 1
 
-  local res=OTHER
-  if   [ "$reason" = MAGICBP ]; then res=FAULT
-  elif grep -q '##SYNC_PASS##' "$ser" 2>/dev/null; then res=SYNC_PASS
-  elif grep -q '##SYNC_FAIL'   "$ser" 2>/dev/null; then res=SYNC_FAIL
-  elif grep -q '##KSH_ABSENT##' "$ser" 2>/dev/null; then res=BOOT_OK
-  elif grep -q '##KSH_READY##' "$ser" 2>/dev/null; then res=KSHELL
-  elif grep -q 'PANIC' "$ser" 2>/dev/null; then res=PANIC
-  elif [ "$reason" = TIMEOUT ]; then res=HANG
-  elif [ "$reason" = SIZECAP ]; then res=SIZECAP
-  fi
-  if [ -n "$SKIP_NOISE_RE" ] && grep -qE "$SKIP_NOISE_RE" "$ser" 2>/dev/null; then res=NOISE; fi
-
-  local want_dump=0
-  if   [ "$DUMP_ALWAYS" -gt 0 ]; then want_dump=1
-  elif [ "$DUMP_ONLY_FAULT" -gt 0 ]; then { [ "$res" = FAULT ] && want_dump=1; }
-  elif [ "$res" != BOOT_OK ] && [ "$res" != KSHELL ] && [ "$res" != OTHER ] && [ "$res" != NOISE ]; then want_dump=1
-  fi
-
   if [ -n "$wpid" ]; then kill "$wpid" 2>/dev/null; wait "$wpid" 2>/dev/null; wpid=""; sleep 0.3; fi
+
+  local res rc want_dump=0
+  res=$(trace_classify "$reason" "$hit" "$ser" "$flag" "$tr" "$cap")
+  rc=$?
+  if   [ "$DUMP_ALWAYS" -gt 0 ]; then want_dump=1
+  elif [ "$rc" -eq 11 ]; then want_dump=0
+  elif [ "$DUMP_ONLY_FAULT" -gt 0 ]; then { [ "$res" = FAULT ] && want_dump=1; }
+  elif [[ $rc == 10 ]]; then
+    case $res in NO_ANCHOR|WRONG_STOP|EARLY_EXIT|NOISE) ;; *) want_dump=1;; esac
+  fi
 
   local vmcore="-" core="-"
   if [ "$DUMP_VMCORE" -gt 0 ] && [ "$want_dump" = 1 ]; then
@@ -201,24 +214,18 @@ run_one() {
   fi
 
   kill -TERM "$pid" 2>/dev/null; sleep 0.3; kill -KILL "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
-  [ -n "$wpid" ] && kill "$wpid" 2>/dev/null
-  rm -f "$qsock" "$flag"
+  # 转储/关机窗口仍可能出现 PANIC、冻结标记或超帽。以停止写入后的完整样本判定。
+  res=$(trace_classify "$reason" "$hit" "$ser" "$flag" "$tr" "$cap")
+  rc=$?
+  rm -f "$qsock"
   rm -rf "$workdir"
 
   printf 'TAG=%s RESULT=%s REASON=%s ELAPSED=%ss TRACE=%s LINES=%s SERIAL=%s VMCORE=%s CORE=%s\n' \
     "$tag" "$res" "$reason" "$el" \
-    "$(du -h "$tr" 2>/dev/null | cut -f1)" \
-    "$(wc -l <"$tr" 2>/dev/null || echo 0)" "$ser" "$vmcore" "$core"
-  case "$res" in BOOT_OK|KSHELL|OTHER|NOISE) return 0;; *) return 10;; esac
+    "$(du -h "$tr" 2>/dev/null | cut -f1 || echo -)" \
+    "$(wc -l <"$tr" 2>/dev/null || echo 0)" "$ser" "$vmcore" "$core" || return 2
+  return "$rc"
 }
 
-rc=0
-if [ "$REPEAT" = 1 ]; then
-  run_one "$TAG" || { rc=10; echo ">>> 抓到样本: $TAG"; }
-else
-  for i in $(seq -w 1 "$REPEAT"); do
-    if run_one "${TAG}${i}"; then continue; fi
-    rc=10; echo ">>> 抓到样本: ${TAG}${i}"; break
-  done
-fi
-exit "$rc"
+trace_repeat "$TAG" "$REPEAT"
+exit $?
