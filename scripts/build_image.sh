@@ -25,6 +25,8 @@
 #                    键 audit.device / bdev.test.device，见 draft §5.1）
 #   initramfs 配置 = var/initramfs_config.json（缺失则 configs/initramfs_config.json）
 #   out-dir        = out/human
+#   var/ 默认配置只在未显式传入对应 --*-cfg/--initramfs-config 且文件缺失时物化；
+#   显式 CI 配置不触碰 var/boot.cfg / var/initramfs_config.json（不改写也不新建）。
 #
 set -euo pipefail
 
@@ -36,10 +38,12 @@ EDK2_DIR="$(cd "$REPO/../edk2" 2>/dev/null && pwd -P || true)"
 LOADER_OUT="$EDK2_DIR/PlayOSLoaderPkg/BUILD/DEBUG_GCC5/X64/PlayOSLoaderPkg/PlayOSLoaderPkg/DEBUG/PlayOSLoaderPkg.efi"
 
 BOOT_CFG=""
+BOOT_CFG_EXPLICIT=0
 MMAP_MT_CFG=""
 MMAP_COW_MT_CFG=""
 AUDIT_CFG=""
 INITRAMFS_CONFIG=""
+INITRAMFS_CONFIG_EXPLICIT=0
 OUT_DIR="$OUT_DEFAULT"
 DO_BUILD=1
 
@@ -66,16 +70,16 @@ need_file() {
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --boot-cfg)            BOOT_CFG="${2:?--boot-cfg requires a value}"; shift 2 ;;
-        --boot-cfg=*)          BOOT_CFG="${1#*=}"; shift ;;
+        --boot-cfg)            BOOT_CFG="${2:?--boot-cfg requires a value}"; BOOT_CFG_EXPLICIT=1; shift 2 ;;
+        --boot-cfg=*)          BOOT_CFG="${1#*=}"; BOOT_CFG_EXPLICIT=1; shift ;;
         --mmap-mt-cfg)         MMAP_MT_CFG="${2:?--mmap-mt-cfg requires a value}"; shift 2 ;;
         --mmap-mt-cfg=*)       MMAP_MT_CFG="${1#*=}"; shift ;;
         --mmap-cow-mt-cfg)     MMAP_COW_MT_CFG="${2:?--mmap-cow-mt-cfg requires a value}"; shift 2 ;;
         --mmap-cow-mt-cfg=*)   MMAP_COW_MT_CFG="${1#*=}"; shift ;;
         --audit-cfg)           AUDIT_CFG="${2:?--audit-cfg requires a value}"; shift 2 ;;
         --audit-cfg=*)         AUDIT_CFG="${1#*=}"; shift ;;
-        --initramfs-config)    INITRAMFS_CONFIG="${2:?--initramfs-config requires a value}"; shift 2 ;;
-        --initramfs-config=*)  INITRAMFS_CONFIG="${1#*=}"; shift ;;
+        --initramfs-config)    INITRAMFS_CONFIG="${2:?--initramfs-config requires a value}"; INITRAMFS_CONFIG_EXPLICIT=1; shift 2 ;;
+        --initramfs-config=*)  INITRAMFS_CONFIG="${1#*=}"; INITRAMFS_CONFIG_EXPLICIT=1; shift ;;
         --out-dir)             OUT_DIR="${2:?--out-dir requires a value}"; shift 2 ;;
         --out-dir=*)           OUT_DIR="${1#*=}"; shift ;;
         --no-build)            DO_BUILD=0; shift ;;
@@ -146,12 +150,13 @@ trap 'flock -u "$LOCK_FD" 2>/dev/null || true' EXIT
 
 mkdir -p "$REPO/var" "$OUT_DIR"
 
-# ── var/ 物化：只在缺失时从 configs/ 拷，绝不覆盖 ─────────────
-if [ ! -f "$REPO/var/boot.cfg" ]; then
+# ── var/ 物化：只在调用者未显式指定、走本地默认路径且文件缺失时从
+#    configs/ 拷；绝不覆盖已有本地配置；显式 CI 配置不触碰人类路径默认文件 ──
+if [ "$BOOT_CFG_EXPLICIT" = 0 ] && [ ! -f "$REPO/var/boot.cfg" ]; then
     cp "$REPO/configs/boot.cfg.default" "$REPO/var/boot.cfg"
     log "created var/boot.cfg from configs/boot.cfg.default"
 fi
-if [ ! -f "$REPO/var/initramfs_config.json" ]; then
+if [ "$INITRAMFS_CONFIG_EXPLICIT" = 0 ] && [ ! -f "$REPO/var/initramfs_config.json" ]; then
     cp "$REPO/configs/initramfs_config.json" "$REPO/var/initramfs_config.json"
     log "created var/initramfs_config.json from configs/initramfs_config.json"
 fi
