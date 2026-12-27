@@ -79,9 +79,9 @@ endif()
 set(CMAKE_C_FLAGS   "${CMAKE_C_FLAGS}   -fno-asynchronous-unwind-tables")
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-asynchronous-unwind-tables")
 
-# 语言标准
+# 语言标准：显式旗标是唯一来源，不再设 CMAKE_C_STANDARD / CMAKE_C_EXTENSIONS。
+# 为什么：本工程最低 CMake 3.15，旧版不认 C_STANDARD=23；同时声明 C11 与
+# -std=c23 会让生成器参数顺序决定最终标准，可能把 C23 静默降级为 gnu11。
 set(CMAKE_C_FLAGS   "${CMAKE_C_FLAGS}   -std=c23")
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++23")
-set(CMAKE_C_STANDARD 11)
-set(CMAKE_C_EXTENSIONS ON)
 set(CMAKE_KEEP_BUILD_FILES ON)

@@ -2,7 +2,8 @@
 # build_image.sh —— SparrowOS 唯一构建入口
 #
 # 职责：
-#   · 固定 build/kernel/ + Ninja，编译 kernel.elf / init.elf / panic.elf / ksym_kernel.ksym；
+#   · 固定 build/kernel/ + Ninja（复用缓存前校验生成器/工具链/构建档），
+#     编译 kernel.elf / init.elf / panic.elf / ksym_kernel.ksym；
 #   · 编译 userland（独立 CMake 工程，世代由 SPARROW_USERLAND_GENS 选择）；
 #   · 编译 UEFI loader（../edk2），blob 与 initramfs 打包；
 #   · 把 PlayOSloader.efi / initramfs.img / init.elf 三大件发布到 --out-dir。
@@ -10,6 +11,8 @@
 # 纪律：
 #   · 同一棵项目树同一时刻只允许一个构建（<repo>/.build.lock，flock -n，fail-fast）；
 #   · loader 来自共享的 ../edk2，额外持 <edk2>/.sparrow-loader.lock；
+#     在共享锁内先把 loader 快照到本树 build/loader_snapshot/，解锁后只发布
+#     这份快照；--no-build 只读取既有快照，不读共享输出、也不取 loader 锁；
 #   · 所有路径参数必须绝对；默认值由本脚本合成绝对路径。
 #
 # 用法：
@@ -34,6 +37,8 @@ OUT_DEFAULT="$REPO/out/human"
 BUILDER_V2="$BUILD_DIR/host_tools/initramfs_builder/initramfs-builder-v2"
 EDK2_DIR="$(cd "$REPO/../edk2" 2>/dev/null && pwd -P || true)"
 LOADER_OUT="$EDK2_DIR/PlayOSLoaderPkg/BUILD/DEBUG_GCC5/X64/PlayOSLoaderPkg/PlayOSLoaderPkg/DEBUG/PlayOSLoaderPkg.efi"
+# 本树私有快照：共享锁内从 LOADER_OUT 复制，后续发布只读这里。
+LOADER_SNAPSHOT="$REPO/build/loader_snapshot/PlayOSloader.efi"
 
 BOOT_CFG=""
 MMAP_MT_CFG=""
@@ -48,7 +53,7 @@ warn() { echo "[build_image] warning: $*" >&2; }
 die()  { echo "[build_image] error: $*" >&2; exit 1; }
 
 usage() {
-    sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
+    awk 'NR == 1 { next } /^set -euo pipefail$/ { exit } { sub(/^# ?/, ""); print }' "$0"
 }
 
 need_abs() {
@@ -62,6 +67,86 @@ need_abs() {
 
 need_file() {
     [ -f "$1" ] || die "missing file: $1"
+}
+
+# 读取 CMakeCache.txt 中单个键的值（不 source 缓存，避免执行任意内容）。
+cache_value() {
+    local key="$1" cache="$2" line
+    line=$(grep -m1 "^${key}:" "$cache" 2>/dev/null || true)
+    [ -n "$line" ] || return 1
+    printf '%s\n' "${line#*=}"
+}
+
+canon_path() {
+    readlink -f -- "$1" 2>/dev/null || printf '%s\n' "$1"
+}
+
+die_cache() {
+    die "build/kernel 缓存校验失败：$1
+  缓存文件：$BUILD_DIR/CMakeCache.txt
+  请删除 '$BUILD_DIR' 后重跑本脚本（默认 Ninja + /usr/bin/g++ + Debug）；
+  如需保留 Release 档，重配时传 -G Ninja -DCMAKE_CXX_COMPILER=/usr/bin/g++ -DCMAKE_BUILD_TYPE=Release。"
+}
+
+# ── BLD-05：复用 build/kernel 缓存前复核固定工具链与构建档 ──────
+validate_kernel_cache() {
+    local cache="$BUILD_DIR/CMakeCache.txt"
+    local cache_home cache_dir generator build_type cxx cxx_real gnu_real
+    local cxx_version compiler_file recorded_cxx f
+
+    cache_home=$(cache_value CMAKE_HOME_DIRECTORY "$cache" || true)
+    [ -n "$cache_home" ] || die_cache "缺 CMAKE_HOME_DIRECTORY"
+    [ "$(canon_path "$cache_home")" = "$REPO" ] || \
+        die_cache "CMAKE_HOME_DIRECTORY=$cache_home 与本树源码目录 $REPO 不一致（缓存可能来自别处）"
+
+    cache_dir=$(cache_value CMAKE_CACHEFILE_DIR "$cache" || true)
+    [ -n "$cache_dir" ] || die_cache "缺 CMAKE_CACHEFILE_DIR"
+    [ "$(canon_path "$cache_dir")" = "$BUILD_DIR" ] || \
+        die_cache "CMAKE_CACHEFILE_DIR=$cache_dir 与固定构建目录 $BUILD_DIR 不一致"
+
+    generator=$(cache_value CMAKE_GENERATOR "$cache" || true)
+    [ "$generator" = "Ninja" ] || \
+        die_cache "CMAKE_GENERATOR='${generator:-<空>}'，本工程只接受 Ninja"
+
+    build_type=$(cache_value CMAKE_BUILD_TYPE "$cache" || true)
+    case "$build_type" in
+        Debug|Release) ;;
+        *) die_cache "CMAKE_BUILD_TYPE='${build_type:-<空>}'，只接受 Debug(-O0) 或 Release(-O2)" ;;
+    esac
+
+    cxx=$(cache_value CMAKE_CXX_COMPILER "$cache" || true)
+    [ -n "$cxx" ] || die_cache "缺 CMAKE_CXX_COMPILER"
+    [ -x "$cxx" ] || die_cache "CMAKE_CXX_COMPILER=$cxx 不存在或不可执行"
+    gnu_real=$(canon_path /usr/bin/g++)
+    cxx_real=$(canon_path "$cxx")
+    [ "$cxx_real" = "$gnu_real" ] || \
+        die_cache "CMAKE_CXX_COMPILER=$cxx（实际 $cxx_real）不是 /usr/bin/g++（实际 $gnu_real）"
+    cxx_version=$("$cxx" --version 2>/dev/null | head -n1 || true)
+    case "$cxx_version" in
+        *GCC*) ;;
+        *) die_cache "CMAKE_CXX_COMPILER=$cxx --version 不像 GCC g++：${cxx_version:-<无输出>}" ;;
+    esac
+
+    # 生成器记录的编译器身份也应一致（防止缓存被手工改单边）。
+    compiler_file=""
+    for f in "$BUILD_DIR"/CMakeFiles/*/CMakeCXXCompiler.cmake; do
+        if [ -f "$f" ]; then
+            compiler_file="$f"
+            break
+        fi
+    done
+    if [ -n "$compiler_file" ]; then
+        grep -q '^set(CMAKE_CXX_COMPILER_ID "GNU")' "$compiler_file" || \
+            die_cache "编译器身份记录（$compiler_file）不是 GNU"
+        recorded_cxx=$(sed -n 's/^set(CMAKE_CXX_COMPILER "\(.*\)")$/\1/p' "$compiler_file" | head -n1 || true)
+        if [ -n "$recorded_cxx" ] && [ "$(canon_path "$recorded_cxx")" != "$gnu_real" ]; then
+            die_cache "编译器记录 $recorded_cxx 不是 /usr/bin/g++"
+        fi
+    fi
+
+    KERNEL_BUILD_TYPE="$build_type"
+    KERNEL_CXX_COMPILER="$cxx_real"
+    KERNEL_CXX_VERSION="$cxx_version"
 }
 
 while [ $# -gt 0 ]; do
@@ -172,11 +257,13 @@ if [ "$DO_BUILD" = 1 ]; then
         die "缺少 ninja（Arch: sudo pacman -S ninja）"
 
     if [ ! -f "$BUILD_DIR/CMakeCache.txt" ]; then
-        log "configure build/kernel (Ninja, /usr/bin/g++)"
+        log "configure build/kernel (Ninja, /usr/bin/g++, Debug)"
         cmake -G Ninja -S "$REPO" -B "$BUILD_DIR" \
               -DCMAKE_CXX_COMPILER=/usr/bin/g++ \
               -DCMAKE_BUILD_TYPE=Debug
     fi
+    validate_kernel_cache
+    log "kernel build config: type=$KERNEL_BUILD_TYPE, generator=Ninja, CXX=$KERNEL_CXX_COMPILER ($KERNEL_CXX_VERSION)"
 
     log "build materials (build/kernel)"
     # 单目标聚合：kernel.elf / init.elf / panic.elf / ksym_kernel /
@@ -192,8 +279,18 @@ if [ "$DO_BUILD" = 1 ]; then
     trap 'flock -u "$LOADER_FD" 2>/dev/null || true; flock -u "$LOCK_FD" 2>/dev/null || true' EXIT
     log "build UEFI loader (../edk2)"
     cmake --build "$BUILD_DIR" --target playos_loader
+
+    # 共享输出 ../edk2/... 可能被另一棵树在下一次构建时覆盖；在本树持有的
+    # loader 共享锁内取快照到 build/loader_snapshot/，之后所有发布只认快照。
+    need_file "$LOADER_OUT"
+    mkdir -p "$(dirname "$LOADER_SNAPSHOT")"
+    TMP_LOADER_SNAPSHOT="$LOADER_SNAPSHOT.tmp.$$"
+    cp "$LOADER_OUT" "$TMP_LOADER_SNAPSHOT"
+    mv -f "$TMP_LOADER_SNAPSHOT" "$LOADER_SNAPSHOT"
+    log "snapshot UEFI loader -> $LOADER_SNAPSHOT"
     flock -u "$LOADER_FD"
     exec {LOADER_FD}>&-
+    trap 'flock -u "$LOCK_FD" 2>/dev/null || true' EXIT
 
     # ── userland：独立 CMake 工程（flag 世界与 kernel 隔离）────────
     # 为什么必须在这里构建：initramfs 打包引用 build/userland-<gen>/*，
@@ -213,8 +310,13 @@ for f in "$BUILD_DIR/kernel.elf" "$BUILD_DIR/init.elf" \
          "$BUILD_DIR/panic.elf" "$BUILD_DIR/ksym_kernel.ksym"; do
     need_file "$f"
 done
-[ -n "$EDK2_DIR" ] || die "找不到 ../edk2"
-need_file "$LOADER_OUT"
+if [ ! -f "$LOADER_SNAPSHOT" ]; then
+    if [ "$DO_BUILD" = 1 ]; then
+        die "loader 快照缺失：$LOADER_SNAPSHOT"
+    else
+        die "--no-build 只读取本树既有 loader 快照，但 $LOADER_SNAPSHOT 不存在；先不带 --no-build 跑一次构建"
+    fi
+fi
 
 # ── blob：固定落到 var/boot.cfg.blob，config 必须引用这个路径 ──
 BLOB="$REPO/var/boot.cfg.blob"
@@ -259,7 +361,7 @@ cp "$BUILD_DIR/init.elf" "$TMP_INIT"
 mv -f "$TMP_INIT" "$OUT_DIR/init.elf"
 
 TMP_LOADER="$OUT_DIR/.PlayOSloader.efi.$$"
-cp "$LOADER_OUT" "$TMP_LOADER"
+cp "$LOADER_SNAPSHOT" "$TMP_LOADER"
 mv -f "$TMP_LOADER" "$OUT_DIR/PlayOSloader.efi"
 
 log "done"
