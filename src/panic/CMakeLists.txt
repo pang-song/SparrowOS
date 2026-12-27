@@ -58,6 +58,7 @@ target_link_libraries(panic.elf PRIVATE
     gcc            # libgcc：必须在对象之后（见 cmake/link-options.cmake 注释）
 )
 target_link_options(panic.elf PRIVATE ${PANIC_LINK_OPTS})
+set_property(TARGET panic.elf APPEND PROPERTY LINK_DEPENDS "${PANIC_LINK_SCRIPT}")
 
 # unifont_embed.cpp 用 .incbin 绝对路径（与 kernel.elf 同一份定义）。
 target_compile_definitions(panic.elf PRIVATE
