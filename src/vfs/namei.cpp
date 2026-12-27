@@ -25,7 +25,7 @@
  *     中间段一律展开；最终段：
  *       (NOFOLLOW && is_last && !trailing_slash) → 不展开，走终局返回 LNK 正项
  *       其余                                     → 展开：target + rest 拼成新路径，
- *                                                 递归 walk_impl(hops+1)
+ *                                                 外层循环以 hops+1 重走整条路径
  *     绝对 target 以 view 根为基准；相对 target 以链接所在目录为基准；
  *     hops >= VFS_MAXSYMLINKS → -ELOOP；目标长 0 / 拼接后 >= VFS_PATH_MAX
  *     → -ENAMETOOLONG。
@@ -85,25 +85,20 @@ struct walk_step {
     bool trailing_slash;
 };
 
-struct walk_follow_result {
-    bool followed;
-    int ret;
-};
-
-/* 递归主体：hops = 本条路径已经展开过的符号链接数（公开入口从 0 起）。 */
-int walk_impl(walk_state& st, path_t* out);
-
 /* 展开一次符号链接：`cur` 是刚解析出的 LNK 正项（持 1 组引用），`rest`
  * 指向原路径串里该段之后的 `/...`（或空串，尾斜杠也原样保留在这里）。
  *
- * 本函数**消费** `cur` 的引用：调用方此后不得再碰 `cur`（它已被清空）。
- * 成功时由递归重走整条新路径并把带引用的结果写进 `out`；失败只返回 -errno。
+ * 本函数**消费** `cur` 的引用：无论成功失败，返回后调用方不得再碰 `cur`。
+ * 成功时在 out_joined 分配拼接后的下一路径（调用方 delete[]），相对目标
+ * 另在 out_base 持有链接所在目录的引用（调用方 path_put）；由调用方的
+ * 外层循环继续解析。返回 0 或负 errno。
  *
- * 为什么递归而不是在循环里重试：目标串与剩余路径拼出的新串里可能再有链接，
- * 递归让每一层复用同一个状态机（起点解析 / 中间段目录判定 / 终局尾斜杠），
- * 避免循环版把状态拆成两份互相漂移的实现。
+ * 不使用递归：40 层链接会叠加 40 层 walk_impl/follow_symlink 帧，超过
+ * 16 KiB 内核 priv_stack 会触发 #DF；这里只构造下一轮数据，调用栈恒定。
  */
-int follow_symlink(walk_state& st, path_t& cur, const char* rest, path_t* out)
+int symlink_expand_next(path_t& cur, const char* rest, uint32_t hops,
+                        char** out_joined, path_t* out_base,
+                        bool* out_have_base)
 {
     int     ret       = 0;
     char*   tbuf      = nullptr;
@@ -112,13 +107,19 @@ int follow_symlink(walk_state& st, path_t& cur, const char* rest, path_t* out)
     bool    have_base = false;
     uint64_t tlen      = 0;
     uint32_t rest_len  = 0;
+    if (out_joined != nullptr) *out_joined = nullptr;
+    if (out_have_base != nullptr) *out_have_base = false;
+    if (out_base != nullptr) {
+        out_base->mnt = nullptr;
+        out_base->dentry = nullptr;
+    }
 
     inode_t* ino = cur.dentry->d_inode;
     const inode_ops* iop = ino ? ino->i_op : nullptr;
     if (!iop || !iop->readlink) { ret = vfs_err(EOPNOTSUPP); goto out; }
 
     /* 展开次数上限：40 段链接的链可解析，第 41 次展开 → -ELOOP。 */
-    if (st.hops >= VFS_MAXSYMLINKS) { ret = vfs_err(ELOOP); goto out; }
+    if (hops >= VFS_MAXSYMLINKS) { ret = vfs_err(ELOOP); goto out; }
 
     {
         spinlock_interrupt_about_guard g(ino->i_lock);
@@ -167,19 +168,22 @@ int follow_symlink(walk_state& st, path_t& cur, const char* rest, path_t* out)
         have_base = true;
     }
 
-    /* 递归前释放当前这一组（新起点由 rbase / view 根另行持有）。 */
-    path_put(cur);
-    {
-        walk_state next{st.view, have_base ? &rbase : nullptr, joined,
-                        st.flags, st.hops + 1u};
-        ret = walk_impl(next, out);
+    *out_joined = joined;
+    joined = nullptr;
+    if (have_base) {
+        *out_base = rbase;
+        rbase.mnt = nullptr;
+        rbase.dentry = nullptr;
+        have_base = false;
     }
+    *out_have_base = (out_base->dentry != nullptr);
+    ret = 0;
 
 out:
     delete[] joined;
     delete[] tbuf;
     if (have_base) path_put(rbase);
-    path_put(cur);   /* 已在递归前释放过则为空操作（path_put 顶部清句柄） */
+    path_put(cur);
     return ret;
 }
 
@@ -328,21 +332,6 @@ int walk_lookup_child(vfs_view_t* view, path_t& cur, const char* seg,
     return 0;
 }
 
-/* ── 符号链接（M5-1）：中间段一律展开；最终段只有「NOFOLLOW 且无尾斜杠」
- * 才原样保留。展开会消费 cur 并直接返回递归结果。── */
-walk_follow_result walk_follow_if_link(walk_state& st, path_t& cur,
-                                       const walk_step& step, path_t* out)
-{
-    inode_t* nin = cur.dentry->d_inode;
-    if (nin == nullptr || !SPARROW_S_ISLNK(nin->i_mode)) {
-        return {false, 0};
-    }
-    const bool keep_final =
-        (st.flags & VFS_WALK_NOFOLLOW) && step.is_last && !step.trailing_slash;
-    if (keep_final) return {false, 0};
-    return {true, follow_symlink(st, cur, step.rest, out)};
-}
-
 /* 中间段必须是目录；负项没有 inode，视作不存在。 */
 int walk_check_intermediate_dir(const path_t& cur, bool is_last)
 {
@@ -394,54 +383,106 @@ int walk_impl(walk_state& st, path_t* out)
 {
     if (!st.view || !st.path || !out) return vfs_err(EINVAL);
 
-    uint32_t path_len = 0;
-    while (st.path[path_len] != '\0') ++path_len;
-    if (path_len == 0) return vfs_err(ENOENT);   /* 空路径不是「当前目录」 */
+    vfs_view_t* const view = st.view;
+    const uint32_t flags = st.flags;
+    const path_t* base = st.base;
+    const char* path = st.path;
+    char* owned_path = nullptr;
+    path_t owned_base{};
+    bool have_owned_base = false;
+    uint32_t hops = 0;
+    int ret = 0;
 
-    const bool trailing_slash = (st.path[path_len - 1] == '/');
-
-    /* ── 起点：绝对路径 / 无 base 都从 view 根起（0.2.0 无 cwd）── */
-    path_t cur{};
-    const path_t* start_base =
-        (st.path[0] == '/') ? nullptr : st.base;
-    const int sret = walk_select_start(st.view, start_base, &cur);
-    if (sret != 0) return sret;
-
-    /* 解析期间持自己那一组引用；成功时原样转交 *out。 */
-    path_get(cur);
-
-    const char* p = st.path;
+    /* 符号链接展开用外层循环重跑整条路径，而不是递归 walk_impl。
+     * path 指向的 joined 串与 base 引用的生命周期由本层统一持有，
+     * 每次展开替换为下一轮，函数退出时释放；调用栈不随链接层数增长。 */
     for (;;) {
-        const char* seg = nullptr;
-        uint32_t seg_len = 0;
-        bool is_last = false;
-        if (!walk_next_segment(p, seg, seg_len, is_last)) break;
+        uint32_t path_len = 0;
+        while (path[path_len] != '\0') ++path_len;
+        if (path_len == 0) { ret = vfs_err(ENOENT); break; }
 
-        /* "." —— 不改变 current。 */
-        if (seg_len == 1 && seg[0] == '.') continue;
+        const bool trailing_slash = (path[path_len - 1] == '/');
+        path_t cur{};
+        const path_t* start_base = (path[0] == '/') ? nullptr : base;
+        ret = walk_select_start(view, start_base, &cur);
+        if (ret != 0) break;
 
-        /* ".." —— 不查挂载、不查类型：它是命名空间操作，不是 lookup。 */
-        if (seg_len == 2 && seg[0] == '.' && seg[1] == '.') {
-            walk_apply_dotdot(st, cur);
-            continue;
+        /* 解析期间持自己那一组引用；成功时原样转交 *out。 */
+        path_get(cur);
+
+        walk_state cur_st{view, base, path, flags, hops};
+        const char* p = path;
+        bool restarted = false;
+        for (;;) {
+            const char* seg = nullptr;
+            uint32_t seg_len = 0;
+            bool is_last = false;
+            if (!walk_next_segment(p, seg, seg_len, is_last)) {
+                ret = walk_finalize(cur_st, cur, trailing_slash, out);
+                goto done;
+            }
+
+            /* "." —— 不改变 current。 */
+            if (seg_len == 1 && seg[0] == '.') continue;
+
+            /* ".." —— 不查挂载、不查类型：它是命名空间操作，不是 lookup。 */
+            if (seg_len == 2 && seg[0] == '.' && seg[1] == '.') {
+                walk_apply_dotdot(cur_st, cur);
+                continue;
+            }
+
+            /* VFS_WALK_PARENT：最后一段只做名字分离，不查（vfs_path_parent 复用）。 */
+            if ((flags & VFS_WALK_PARENT) && is_last) {
+                ret = walk_finalize(cur_st, cur, trailing_slash, out);
+                goto done;
+            }
+
+            const int lret = walk_lookup_child(view, cur, seg, seg_len);
+            if (lret != 0) { path_put(cur); ret = lret; goto done; }
+
+            inode_t* nin = cur.dentry->d_inode;
+            const bool is_link = (nin != nullptr && SPARROW_S_ISLNK(nin->i_mode));
+            const bool keep_final =
+                (flags & VFS_WALK_NOFOLLOW) && is_last && !trailing_slash;
+            if (is_link && !keep_final) {
+                const walk_step step{p, is_last, trailing_slash};
+                char* next_path = nullptr;
+                path_t next_base{};
+                bool next_have_base = false;
+                ret = symlink_expand_next(cur, step.rest, hops, &next_path,
+                                          &next_base, &next_have_base);
+                if (ret != 0) goto done;
+
+                delete[] owned_path;
+                owned_path = next_path;
+                if (have_owned_base) {
+                    path_put(owned_base);
+                    owned_base = path_t{};
+                    have_owned_base = false;
+                }
+                if (next_have_base) {
+                    owned_base = next_base;
+                    have_owned_base = true;
+                    base = &owned_base;
+                } else {
+                    base = nullptr;
+                }
+                path = owned_path;
+                ++hops;
+                restarted = true;
+                break;
+            }
+
+            const int dret = walk_check_intermediate_dir(cur, is_last);
+            if (dret != 0) { path_put(cur); ret = dret; goto done; }
         }
-
-        /* VFS_WALK_PARENT：最后一段只做名字分离，不查（vfs_path_parent 复用）。 */
-        if ((st.flags & VFS_WALK_PARENT) && is_last) break;
-
-        const int lret = walk_lookup_child(st.view, cur, seg, seg_len);
-        if (lret != 0) { path_put(cur); return lret; }
-
-        const walk_step step{p, is_last, trailing_slash};
-        const walk_follow_result fr =
-            walk_follow_if_link(st, cur, step, out);
-        if (fr.followed) return fr.ret;
-
-        const int dret = walk_check_intermediate_dir(cur, is_last);
-        if (dret != 0) { path_put(cur); return dret; }
+        if (restarted) continue;
     }
 
-    return walk_finalize(st, cur, trailing_slash, out);
+done:
+    delete[] owned_path;
+    if (have_owned_base) path_put(owned_base);
+    return ret;
 }
 
 } // namespace
