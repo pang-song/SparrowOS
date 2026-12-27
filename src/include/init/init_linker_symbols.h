@@ -1,5 +1,4 @@
-#ifndef INIT_LINKER_SYMBOLS_H
-#define INIT_LINKER_SYMBOLS_H
+#pragma once
 
 #include <cstdint>
 
@@ -66,5 +65,3 @@ extern const uint64_t __init_image_size;
 #ifdef __cplusplus
 }
 #endif
-
-#endif // INIT_LINKER_SYMBOLS_H

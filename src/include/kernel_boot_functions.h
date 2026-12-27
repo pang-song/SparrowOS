@@ -1,3 +1,5 @@
+#pragma once
+
 #include <abi/boot.h>
 #include <boot/info_pkg_link.h>
 #include <boot/asset_view.h>
