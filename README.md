@@ -17,7 +17,7 @@ SparrowOS 是一个面向 UEFI x86_64 的 freestanding 操作系统内核工程�
 |---|---|---|---|
 | `PlayOSloader.efi` + `init.elf` | `_init_entry` | `src/init/init_v4.ld` | UEFI 世界：探硬件、建页表、解析 GPT/NVMe、加载 initramfs 与内核，交棒 kernel.elf |
 | `kernel.elf` | `_kernel_Init` | `src/kld.ld` | 运行时内核：调度器、内存管理、UMMU、VFS、驱动、网络、kshell_v2 |
-| `panic.elf` | 由 kernel panic 路径跳入 | — | 故障收尸/取证世界：串口与卷上 dump、崩溃现场冻结 |
+| `panic.elf` | `_panic_entry` | `src/panic/panic.ld` | 故障收尸/取证世界：串口与卷上 dump、崩溃现场冻结（入口见 `src/panic/entry.asm`） |
 
 启动材料由 `scripts/build_image.sh` 统一装配成三大件：
 
@@ -233,7 +233,7 @@ dev_tools/fpu-vector-check/check.sh
 kernel/
 ├── README.md                      本文件（入口地图）
 ├── CMakeLists.txt                 根构建：模块分发 + kernel.elf / 宿主工具
-├── src/kld.ld / src/init/init_v4.ld  唯一权威链接脚本（kernel.elf / init.elf）
+├── src/kld.ld / src/init/init_v4.ld / src/panic/panic.ld  三份权威链接脚本（kernel.elf / init.elf / panic.elf）
 ├── scripts/
 │   ├── build_image.sh             唯一构建入口
 │   ├── mk_vm_resources.sh         现场生成 vm_resources
