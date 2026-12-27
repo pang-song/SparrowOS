@@ -17,38 +17,45 @@ include_directories("${CMAKE_SOURCE_DIR}/src/include")
 # 构建链必需宿主工具（boot_cfg_blob_builder / initramfs_builder / ksym /
 # src_loc / json_parser）统一由 host_tools/CMakeLists.txt 管辖。
 add_subdirectory(host_tools)
-# 添加gnu-efi作为外部项目
+
+# gnu-efi 4.0.3：make -f 从子模块读规则，TOPDIR 下生成 x86_64/。
+# 默认目标还从 TOPDIR 取头文件和链接脚本，故在构建树中链接 inc/、gnuefi/。
+# lib/Makefile 会在源码旁生成 ms_va_print.c；先在对象目录备好这份副本，
+# 让 make 在搜索 VPATH 前就找到它，避免写入子模块。
 include(ExternalProject)
+set(GNU_EFI_SOURCE_DIR "${CMAKE_SOURCE_DIR}/outsbmodules/gnu-efi")
+set(GNU_EFI_BINARY_DIR "${CMAKE_BINARY_DIR}/gnu-efi")
+set(GNU_EFI_LIBS
+    "${GNU_EFI_BINARY_DIR}/x86_64/lib/libefi.a"
+    "${GNU_EFI_BINARY_DIR}/x86_64/gnuefi/libgnuefi.a"
+)
 ExternalProject_Add(
     gnu-efi
-    SOURCE_DIR ${CMAKE_SOURCE_DIR}/outsbmodules/gnu-efi
-    CONFIGURE_COMMAND ""  # 跳过 configure 阶段
-    BUILD_COMMAND make    # 调用 make 编译
-    INSTALL_COMMAND ""     # 不安装
-    BUILD_IN_SOURCE TRUE   # 在源目录构建
+    SOURCE_DIR "${GNU_EFI_SOURCE_DIR}"
+    BINARY_DIR "${GNU_EFI_BINARY_DIR}"
+    CONFIGURE_COMMAND ${CMAKE_COMMAND} -E create_symlink <SOURCE_DIR>/inc <BINARY_DIR>/inc
+              COMMAND ${CMAKE_COMMAND} -E create_symlink <SOURCE_DIR>/gnuefi <BINARY_DIR>/gnuefi
+    BUILD_COMMAND ${CMAKE_COMMAND} -E make_directory <BINARY_DIR>/x86_64/lib
+          COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                  <SOURCE_DIR>/lib/va_print.c <BINARY_DIR>/x86_64/lib/ms_va_print.c
+          COMMAND make -s -f <SOURCE_DIR>/Makefile TOPDIR=<BINARY_DIR> ARCH=x86_64
+    BUILD_ALWAYS TRUE  # 让上游 make 判断增量，避免 ExternalProject 的完成戳遮住源码变化
+    BUILD_BYPRODUCTS ${GNU_EFI_LIBS}
+    INSTALL_COMMAND ""
 )
 
 # =====================================================
 # PlayOS UEFI Bootloader (EDK2)
 # =====================================================
-set(PLAYOSLOADER_DIR    ${CMAKE_SOURCE_DIR}/../edk2/PlayOSLoaderPkg)
-set(PLAYOSLOADER_OUT
-    ${PLAYOSLOADER_DIR}/BUILD/DEBUG_GCC5/X64/PlayOSLoaderPkg/PlayOSLoaderPkg/DEBUG/PlayOSLoaderPkg.efi)
-
-# 计算 edk2 根目录相对 cmake 源目录的路径（用于 source edksetup.sh）
-get_filename_component(EDK2_DIR ${CMAKE_SOURCE_DIR}/../edk2 ABSOLUTE)
-
-# 用 add_custom_command 将 bootloader 的输出与源文件绑定
-add_custom_command(
-    OUTPUT  ${PLAYOSLOADER_OUT}
-    COMMAND ${CMAKE_SOURCE_DIR}/scripts/build_bootloader.sh ${EDK2_DIR}
-
-    COMMENT "Building PlayOS UEFI bootloader"
-    WORKING_DIRECTORY ${EDK2_DIR}
-)
-
+# build_image.sh 持有树锁和 loader 共享锁后单独请求此目标。
+# 每次交给 EDK2 判断源码增量；共享 EFI 由外部工程管理，不能用它的
+# 存在与否跳过构建，也不能让本树的 clean 删除它。
+get_filename_component(EDK2_DIR "${CMAKE_SOURCE_DIR}/../edk2" ABSOLUTE)
 add_custom_target(playos_loader
-    DEPENDS ${PLAYOSLOADER_OUT}
+    COMMAND "${CMAKE_SOURCE_DIR}/scripts/build_bootloader.sh" "${EDK2_DIR}"
+    COMMENT "Building PlayOS UEFI bootloader"
+    WORKING_DIRECTORY "${EDK2_DIR}"
+    VERBATIM
 )
 
 # ── 内核符号表（ksym v2，kernel-only）──────────────────────────
@@ -66,10 +73,6 @@ add_custom_target(ksym_kernel
 #   · var/ 物化、blob 生成、镜像打包、三大件发布 → scripts/build_image.sh
 #   · CMake 只保留可执行目标与 ksym_kernel / playos_loader 两个产物型 target。
 
-# 获取gnu-efi构建目录路径
-ExternalProject_Get_Property(gnu-efi SOURCE_DIR)
-set(GNU_EFI_SOURCE_DIR ${SOURCE_DIR})
-
 # gnu-efi 头文件接口（纯头文件，不链接 lib）
 add_library(gnu_efi_headers INTERFACE)
 target_include_directories(gnu_efi_headers INTERFACE
@@ -79,10 +82,10 @@ target_include_directories(gnu_efi_headers INTERFACE
 
 # gnu-efi 完整接口（头文件 + lib，仅 init.elf 需要）
 add_library(gnu_efi_iface INTERFACE)
+add_dependencies(gnu_efi_iface gnu-efi)
 target_link_libraries(gnu_efi_iface INTERFACE
     gnu_efi_headers
-    ${GNU_EFI_SOURCE_DIR}/x86_64/lib/libefi.a
-    ${GNU_EFI_SOURCE_DIR}/x86_64/gnuefi/libgnuefi.a
+    ${GNU_EFI_LIBS}
 )
 
 add_subdirectory(src/memory)
@@ -212,6 +215,7 @@ target_link_libraries(kernel.elf PRIVATE
     gcc            # libgcc：必须在对象之后（见 cmake/link-options.cmake 注释）
 )
 target_link_options(kernel.elf PRIVATE ${KERNEL_LINK_OPTS})
+set_property(TARGET kernel.elf APPEND PROPERTY LINK_DEPENDS "${KERNEL_LINK_SCRIPT}")
 # SCREEN 前端/字体 blob：.incbin 绝对路径（font_packer 产物，与 host 测试同源）
 target_compile_definitions(kernel.elf PRIVATE
     UNIFONT_BLOB_DIR="${CMAKE_SOURCE_DIR}/src/console/assets"

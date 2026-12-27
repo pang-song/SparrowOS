@@ -15,20 +15,22 @@ set(COMMON_ELF_LINK_OPTS
     -Wl,--wrap=__stack_chk_fail
 )
 
-# 各目标链接脚本
+# -T 只传路径；各目标的 LINK_DEPENDS 复用同一路径，脚本变更才会触发重链。
+set(KERNEL_LINK_SCRIPT "${CMAKE_SOURCE_DIR}/src/kld.ld")
 set(KERNEL_LINK_OPTS
     ${COMMON_ELF_LINK_OPTS}
     -Wl,--build-id=sha1
-    -T${CMAKE_SOURCE_DIR}/src/kld.ld
+    "-T${KERNEL_LINK_SCRIPT}"
 )
 
 # init.elf 的链接脚本由 src/init/CMakeLists.txt 自行管辖
 # （init.elf 只认 src/init/init_v4.ld；旧 init.ld 已删除）。
 
 # panic.elf：固定地址（64TB）非 PIE，五段 + 显式 guard 洞。
+set(PANIC_LINK_SCRIPT "${CMAKE_SOURCE_DIR}/src/panic/panic.ld")
 set(PANIC_LINK_OPTS
     ${COMMON_ELF_LINK_OPTS}
-    -T${CMAKE_SOURCE_DIR}/src/panic/panic.ld
+    "-T${PANIC_LINK_SCRIPT}"
 )
 
 # Debug 附加链接标志

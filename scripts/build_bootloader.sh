@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # build_bootloader.sh — 构建 PlayOS UEFI bootloader（EDK2 项目）
-# 被 CMake 的 add_custom_command 调用。
+# CMake 的 playos_loader 目标每次调用本脚本，增量判断由 EDK2 的 build 负责。
 # 只接受一个参数：EDK2 项目根目录的绝对路径。
 #
 # 该脚本隐藏 EDK2 的全部内部复杂度（edksetup、工具链等）。

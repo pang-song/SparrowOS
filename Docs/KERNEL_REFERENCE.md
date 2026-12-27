@@ -249,9 +249,9 @@ INIT_HEAP_SIZE = 2M
 
 | 依赖 | 来源 | 管理方式 |
 |------|------|----------|
-| gnu-efi | `outsbmodules/` git submodule | ExternalProject（`Build_IN_SOURCE TRUE`，跳过 configure） |
+| gnu-efi | `outsbmodules/gnu-efi` git submodule | ExternalProject 在 `build/kernel/gnu-efi/` 调用上游 make；`init.elf` 经 `gnu_efi_iface` 依赖 `libefi.a`、`libgnuefi.a`，仅用头文件的目标不依赖静态库 |
 | tinySTL | `outsbmodules/` | 内核独立编译（部分测试用）；疑似不活跃 |
-| EDK2（PlayOS bootloader） | `../edk2/PlayOSLoaderPkg` | `scripts/build_bootloader.sh` 外部脚本编译 |
+| EDK2（PlayOS bootloader） | `../edk2/PlayOSLoaderPkg` | `build_image.sh` 持共享锁单独请求 `playos_loader`；每次经 `scripts/build_bootloader.sh` 让 EDK2 判断增量 |
 
 已知外部引用（从 CMakeLists.txt 可见）：
 

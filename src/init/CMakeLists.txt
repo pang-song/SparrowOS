@@ -120,14 +120,16 @@ target_compile_definitions(init.elf PRIVATE
 # 构建前置：本机升级安装该包（/usr/include/ravenfs/disk_struct_v2.0.h 存在）。
 # init.elf 用 v4 布局（5 PT_LOAD、基址 32T、guard 洞不在任何 PT_LOAD 内）。
 # init.elf 只认本目录下的 init_v4.ld（链接脚本由本文件管辖）。
+set(INIT_LINK_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/init_v4.ld")
 set(INIT_LINK_OPTS
     ${COMMON_ELF_LINK_OPTS}
-    -T${CMAKE_CURRENT_SOURCE_DIR}/init_v4.ld
+    "-T${INIT_LINK_SCRIPT}"
 )
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     list(APPEND INIT_LINK_OPTS -g)
 endif()
 target_link_options(init.elf PRIVATE ${INIT_LINK_OPTS})
+set_property(TARGET init.elf APPEND PROPERTY LINK_DEPENDS "${INIT_LINK_SCRIPT}")
 
 # ── init.elf 的 GPR-only 纪律解除（2026-10-31 设计方拍板）──
 #   init.elf 是一次性 BSP 的独舞：不换上下文、不调度、不保存/恢复任何寄存器
