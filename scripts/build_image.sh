@@ -53,7 +53,7 @@ warn() { echo "[build_image] warning: $*" >&2; }
 die()  { echo "[build_image] error: $*" >&2; exit 1; }
 
 usage() {
-    sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'
+    awk 'NR == 1 { next } /^set -euo pipefail$/ { exit } { sub(/^# ?/, ""); print }' "$0"
 }
 
 need_abs() {
