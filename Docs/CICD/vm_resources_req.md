@@ -197,7 +197,7 @@ A 盘工作副本再启动 QEMU**；每个脚本的 boot.cfg / initramfs json �
 
 | 脚本 | 用途 | 配置（入库） | 输出目录 |
 |---|---|---|---|
-| `scripts/run/run-ci.sh` | 默认 CI：读入 `.tmt` 脚本，走 SPDB_NET + e1000e（与实体机同源），`--accel tcg\|kvm` 自由切换 | `configs/run-ci.boot.cfg`<br>`configs/run-ci.initramfs.json` | `out/run-ci/` |
+| `scripts/run/run-ci.sh` | 默认 CI：SPDB_NET + e1000e 命令面冒烟（`--cmd`，默认 `meminfo`；与实体机同源），`--accel tcg\|kvm` 自由切换 | `configs/run-ci.boot.cfg`<br>`configs/run-ci.initramfs.json` | `out/run-ci/` |
 | `scripts/run/tcg-trace.sh` | TCG 时序取证：默认 `kshell.frontend=0`（不起 kshell），正常完成锚点 `##KSH_ABSENT##` | `configs/tcg-trace.boot.cfg`<br>`configs/tcg-trace.initramfs.json` | `out/tcg-trace/` |
 | `scripts/run/human_launch.sh` | 人类测试路径（原 `../VMtest.sh`）：`Debug` = TCG + gdb 桩，`Release` = KVM/TCG 回退 | `configs/human_launch.boot.cfg`<br>`configs/human_launch.initramfs.json` | `out/human_launch/` |
 
@@ -205,8 +205,20 @@ A 盘工作副本再启动 QEMU**；每个脚本的 boot.cfg / initramfs json �
 run-mmap-mt.sh}`、`dev_tools/tcg-trace/tcg-trace.sh`、`dev_tools/kvm-run/kvm-run.sh`、
 `dev_tools/e1000e-d1/run-d1-qemu.sh`、`dev_tools/spdb/e2e/run-qemu-e2e.sh`、
 `VMtest.sh`、`../VMtest.sh` 已删除（helper python / SpDB 工具保留在 `dev_tools/`）。
-`run-script.sh` 的 SCRIPT 前端路径退役；CI 默认统一走 `run-ci.sh` 的 SPDB
-`.tmt` 路径；补丁 QEMU 的 magic-bp 旧入口不再作为启动脚本保留。
+`run-script.sh` 的 SCRIPT 前端路径退役；补丁 QEMU 的 magic-bp 旧入口不再作为
+启动脚本保留。
+
+2026-12-19 起 `tmpfs_test` 命令与 `.tmt` 驱动/夹具整体退役，`run-ci.sh` 不再接受
+`.tmt` 位置参数，改为 SPDB_NET 命令面冒烟：
+
+- 入口：`scripts/run/run-ci.sh [--accel tcg|kvm] [--cmd '<kshell command>']...`
+  （`--cmd` 可重复，默认 `meminfo`）；
+- 断言：串口出现 `##KSH_READY##` → `spdb-run --strict` 探通 `help` 且输出非空 →
+  逐条 `--cmd` 退出码为 0 → 全程串口无 `PANIC`；末行
+  `RESULT=PASS|FAIL ACCEL=... CMDS=... OUTDIR=...`，退出码 0/1/2；
+- 适用边界：默认冒烟证明启动、SPDB 会话与给定命令面可用，不替代具体功能场景；
+  功能回归用重复 `--cmd` 组织命令序列（`scripts/kshell/*.txt` 为 SCRIPT/人工脚本
+  留档，不由 `run-ci.sh` 自动喂入），宿主回归仍走 `tests/host/`。
 
 三个脚本都默认从 `vm_resources/A.qcow2` 经 `vm_stage_disk.sh` 派生工作副本，
 并在装盘后通过 `vm_qemu_args.py` 生成机器参数；不原地写母版，也不各自手写

@@ -254,7 +254,7 @@ git status --ignored --short src | grep '^!!' | grep -vE '白名单（当前为�
 # 2) 干净树构建
 scripts/build_image.sh
 # 3) 基础运行时验收
-scripts/run/run-ci.sh --accel tcg scripts/kshell/tmpfs/0.2.0/basic.tmt   # 末行 RESULT=PASS
+scripts/run/run-ci.sh --accel tcg   # 默认 SPDB 冒烟，末行 RESULT=PASS
 # 4) 双份 .inc 清零
 find src -name 'check_point.inc' -o -name 'checkpoint.inc' | wc -l     # 期望 2（都在 boot/）
 ```
