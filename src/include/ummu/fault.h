@@ -36,6 +36,7 @@ struct ummu_fault_ctx_t {
     process_vm_table* vm;        /* = p->vm（只读便捷） */
     AddressSpace*     as;        /* = vm->address_space（只读便捷） */
     ummu_interval_t*  interval;  /* vaddr 命中的 VMA；raw body 已保证 fault 非空 */
+    bool              interval_held; /* raw/priv fault 持有的 VMA 生命周期租约 */
 };
 
 /* handler 契约：noreturn。成功/失败由 handler 自己调用 terminal helper 表达，

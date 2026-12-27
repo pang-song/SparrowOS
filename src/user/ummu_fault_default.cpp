@@ -75,36 +75,98 @@ bool present_write_target_valid(content_host_t* h, uint64_t off)
 
 [[noreturn]] void ummu_fault_default(const ummu_fault_ctx_t* ctx)
 {
-    /* ── 1. 找本次故障地址命中的绑定；没有绑定 = 该 VMA 不可缺页 → EFAULT ── */
-    binding_t* b = ctx->interval->find_binding(ctx->vaddr);
-    if (b == nullptr) {
+    if (ctx == nullptr) {
         ummu_fault_kill_current(ctx, -EFAULT);
     }
 
-    /* ── 2. 快照 binding / interval 的值，交给可返回的补页核心 ──
+    /* raw #PF body 取得的 interval 只用作生命周期租约；进入 priv shadow
+     * 后重新查找当前 VA，避免 split / munmap 后继续解引用旧 binding。当前
+     * interval 若与 raw 快照相同就复用原租约，否则为新 interval 取租约。 */
+    ummu_interval_t* original =
+        (ctx->interval_held ? ctx->interval : nullptr);
+    ummu_interval_t* held_iv = nullptr;
+    content_host_t* host = nullptr;
+    uint64_t host_off = 0;
+    uint64_t bytes = 0;
+    uint64_t vbase = 0;
+    uint64_t vend = 0;
+    pgaccess prot{};
+
+    if (ctx->vm == nullptr || ctx->as == nullptr) {
+        if (original != nullptr) ummu_interval_put(original);
+        ummu_fault_ctx_t work = *ctx;
+        work.interval = nullptr;
+        work.interval_held = false;
+        ummu_fault_kill_current(&work, -EFAULT);
+    }
+
+    {
+        spinrwlock_interrupt_about_read_guard g(ctx->vm->lock);
+        ummu_interval_t* iv = ctx->vm->find_by_vaddr(ctx->vaddr);
+        if (iv != nullptr && iv->fault != nullptr) {
+            if (iv == original) {
+                held_iv = iv;
+            } else if (ummu_interval_try_hold(iv)) {
+                held_iv = iv;
+            }
+        }
+        if (held_iv != nullptr) {
+            binding_t* b = held_iv->find_binding(ctx->vaddr);
+            if (b == nullptr || b->host == nullptr ||
+                ummu_host_get(b->host) < 0) {
+                ummu_interval_put(held_iv);
+                held_iv = nullptr;
+            } else {
+                host     = b->host;
+                host_off = b->host_off;
+                bytes    = b->bytes;
+                vbase    = b->vbase;
+                vend     = held_iv->vend;
+                prot     = held_iv->prot;
+            }
+        }
+    }
+    if (original != nullptr && original != held_iv)
+        ummu_interval_put(original);
+    if (held_iv == nullptr || host == nullptr) {
+        ummu_fault_ctx_t work = *ctx;
+        work.interval = nullptr;
+        work.interval_held = false;
+        ummu_fault_kill_current(&work, -EFAULT);
+    }
+
+    ummu_fault_ctx_t work = *ctx;
+    work.interval = held_iv;
+    work.interval_held = true;
+
+    /* ── 1. 快照 binding / interval 的值，交给可返回的补页核心 ──
      * 核心完成 chunk_load_or_found / chunk_cow_break → 几何裁剪 →
      * ummu_chunk_map；#PF 侧只负责把结果翻译成 terminal（resume / kill）。
      * 输入全是快照值，核心不解引用 interval / binding 裸指针。 */
-    const bool write_fault = ummu_pf_is_write(ctx->errcode);
+    const bool write_fault = ummu_pf_is_write(work.errcode);
     if (ummu_pf_is_present(ctx->errcode) && write_fault) {
         /* S3b present 写 fault（PF-cow 放行）：验证确为私有文件借用 alias
          * （或并发 CoW 胜者 owned），失败按原 kill 口径。 */
         const uint64_t off =
-            (ctx->vaddr - b->vbase + b->host_off) & ~0xFFFull;
-        if (!present_write_target_valid(b->host, off)) {
-            ummu_fault_kill_current(ctx, -EFAULT);
+            (work.vaddr - vbase + host_off) & ~0xFFFull;
+        if (!present_write_target_valid(host, off)) {
+            (void)ummu_host_put(host);
+            ummu_interval_put(held_iv);
+            work.interval = nullptr;
+            work.interval_held = false;
+            ummu_fault_kill_current(&work, -EFAULT);
         }
     }
 
     ummu_faultin_req req{};
-    req.as          = ctx->as;
-    req.host        = b->host;
-    req.vbase       = b->vbase;
-    req.bytes       = b->bytes;
-    req.host_off    = b->host_off;
-    req.vend        = ctx->interval->vend;
-    req.vaddr       = ctx->vaddr;
-    req.prot        = ctx->interval->prot;
+    req.as          = work.as;
+    req.host        = host;
+    req.vbase       = vbase;
+    req.bytes       = bytes;
+    req.host_off    = host_off;
+    req.vend        = vend;
+    req.vaddr       = work.vaddr;
+    req.prot        = prot;
     req.write_fault = write_fault;
 
     ummu_chunk_map_result res{};
@@ -112,11 +174,11 @@ bool present_write_target_valid(content_host_t* h, uint64_t off)
     if (mk < 0) {
         if (mk == -EIO && swap_fault_panic_configured()) {
             const uint64_t off =
-                (ctx->vaddr - b->vbase + b->host_off) & ~0xFFFull;
+                (work.vaddr - vbase + host_off) & ~0xFFFull;
             bool swap_failed = false;
-            if (b->host != nullptr) {
-                spinlock_interrupt_about_guard g(b->host->lock);
-                chunk* c = content_host_tree(b->host)->pages.find(off);
+            if (host != nullptr) {
+                spinlock_interrupt_about_guard g(host->lock);
+                chunk* c = content_host_tree(host)->pages.find(off);
                 swap_failed = (c != nullptr &&
                                c->state() == ummu::chunk_state::swapped &&
                                !c->has_flag(ummu::chunk_flags::kOnDma));
@@ -127,9 +189,18 @@ bool present_write_target_valid(content_host_t* h, uint64_t off)
                          static_cast<unsigned long long>(off));
             }
         }
-        ummu_fault_kill_current(ctx, mk);
+        (void)ummu_host_put(host);
+        ummu_interval_put(held_iv);
+        work.interval = nullptr;
+        work.interval_held = false;
+        ummu_fault_kill_current(&work, mk);
     }
 
+    (void)ummu_host_put(host);
+    ummu_interval_put(held_iv);
+    work.interval = nullptr;
+    work.interval_held = false;
+
     /* ── 3. 映射已建立：回用户态重试故障指令（不返回）── */
-    ummu_fault_resume_user(ctx);
+    ummu_fault_resume_user(&work);
 }

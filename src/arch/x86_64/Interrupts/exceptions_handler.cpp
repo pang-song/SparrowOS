@@ -114,6 +114,7 @@ struct pf_vma_snapshot {
     pgaccess         prot{};
     bool             bound = false;  // cr2 落在某个 proxy binding 窗口内
     bool             private_host = false;  // 绑定 host 是 CONTENT_PRIVATE_FILE
+    bool             interval_held = false;
 };
 
 static void page_fault_handler(x64_standard_context_v2* frame,uint64_t errcode,vaddr_t liner_addr){
@@ -157,10 +158,12 @@ static void page_fault_handler(x64_standard_context_v2* frame,uint64_t errcode,v
         {
             spinrwlock_interrupt_about_read_guard g(vm->lock);
             ummu_interval_t* iv = vm->find_by_vaddr(cr2);
-            if (iv != nullptr && iv->fault != nullptr) {
+            if (iv != nullptr && iv->fault != nullptr &&
+                ummu_interval_try_hold(iv)) {
                 snap.iv    = iv;
                 snap.fault = iv->fault;
                 snap.prot  = iv->prot;
+                snap.interval_held = true;
                 binding_t* b = iv->find_binding(cr2);
                 snap.bound = (b != nullptr);
                 snap.private_host = (b != nullptr && b->host != nullptr &&
@@ -178,12 +181,14 @@ static void page_fault_handler(x64_standard_context_v2* frame,uint64_t errcode,v
         const char* tag = classify_ring3_pf(errcode, snap.prot, snap.bound,
                                             snap.private_host);
         if (tag != nullptr) {
+            ummu_interval_put(snap.iv);
             obs_note_pf_killed(t);
             user_fault_kill(tag, x86_exceptions::PAGE_FAULT,
                             frame, errcode, cr2, true, -EFAULT);
         }
 
         if (pf_retry_tick(t, cr2, IDT_RIP(frame))) {
+            ummu_interval_put(snap.iv);
             obs_note_pf_killed(t);
             user_fault_kill("PF-retry", x86_exceptions::PAGE_FAULT,
                             frame, errcode, cr2, true, -EIO);
@@ -191,6 +196,7 @@ static void page_fault_handler(x64_standard_context_v2* frame,uint64_t errcode,v
 
         // ── 进入 priv shadow（RSP0 → priv_stack，iret 落到 asm 胶水）──
         if (t->fault_depth++ != 0) {
+            ummu_interval_put(snap.iv);
             panic_v2(frame,
                      "nested #PF in priv shadow (tid=%llx cr2=%llx rip=%llx)",
                      (unsigned long long)t->get_tid(),
@@ -206,6 +212,7 @@ static void page_fault_handler(x64_standard_context_v2* frame,uint64_t errcode,v
         t->pf_ctx.vm       = vm;
         t->pf_ctx.as       = vm->address_space;
         t->pf_ctx.interval = snap.iv;
+        t->pf_ctx.interval_held = snap.interval_held;
 
         __builtin_memset(&t->priv_ctx, 0, sizeof t->priv_ctx);
         t->priv_ctx.rdi = (uint64_t)&t->pf_ctx;                 // 第 1 参：现场 + 归属链

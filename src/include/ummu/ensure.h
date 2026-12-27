@@ -96,8 +96,7 @@ int ummu_faultin_page(const ummu_faultin_req* req,
  * 失败副作用：可能已补页/写入部分 PTE（取决于下层部分完成）；host 临时引用
  * 始终已配对归还。
  *
- * 并发口径：host 用 ummu_host_get 保活，故不会 UAF；回锁校验排除「同一 VA
- * 已被另一映射替换」的常见竞态。校验出锁与真正写 PTE 之间若并发 munmap，
- * 最多在已拆除的 AddressSpace 上补一页（对象存活，无 UAF），该残留页随
- * AddressSpace 销毁回收；不新增锁、不改锁序。 */
+ * 并发口径：host 用 ummu_host_get 保活，interval 生命周期租约覆盖校验到
+ * faultin 完成；munmap 会先标记/摘树，再等租约清零后撤 PTE。因此补页不会在
+ * teardown 之后留下迟到的 PTE，也不新增锁、不改锁序。 */
 int ummu_ensure_page(process* p, uint64_t vaddr, bool for_write);

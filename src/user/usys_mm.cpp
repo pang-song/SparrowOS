@@ -119,6 +119,7 @@ struct mmap_plan {
     uint64_t npages = 0;
     uint64_t bytes  = 0;
     pgaccess prot{};
+    bool shared_file_writeable = false;
 };
 
 /* 参数校验（纯逻辑在 user/mmap_validate.h，宿主可测）。
@@ -141,10 +142,76 @@ int64_t mmap_check(const mmap_args& a, mmap_plan* plan)
     return 0;
 }
 
-/* VA 先占住：alloc + 建 interval + 插入，同一个 vm 写临界区。
- * alloc_available_space 不自带锁，必须与 insert_interval 原子完成，
- * 否则两次 mmap 会拿到同一段空洞。 */
+/* 宿主先完整构造，随后由 mmap_reserve_va 在同一个 vm 写临界区内完成
+ * interval + binding + fault 发布；因此不会发布半成品 VMA。 */
+struct mmap_host {
+    content_host_t* host = nullptr;
+    private_file_t* private_host = nullptr;
+    bool have_create_ref = false;
+    uint64_t host_off = 0;
+};
+
+int64_t mmap_prepare_host(const mmap_plan& plan, inode_t* src_inode,
+                          uint64_t file_bytes, mmap_host* out)
+{
+    if (out == nullptr) return -ENOMEM;
+    *out = mmap_host{};
+
+    const int init_rc = ummu_init();
+    if (init_rc < 0) {
+        pr_err("[usys] mmap: ummu_init failed rc=%d -> ENOMEM\n", init_rc);
+        return -ENOMEM;
+    }
+
+    if (plan.core.file_backed) {
+        if (src_inode == nullptr) return -ENOMEM;
+        if (plan.core.shared) {
+            out->host = &src_inode->host;
+            out->host_off = plan.core.offset;
+        } else {
+            content_host_t* h = nullptr;
+            const int pfrc = vfs_private_file_create(
+                src_inode, {plan.core.offset, file_bytes, plan.bytes},
+                PRIVATE_FILE_USER_MAP, &h);
+            if (pfrc < 0 || h == nullptr) {
+                pr_warn("[usys] mmap: private_file create failed rc=%d off=0x%llx "
+                        "file_bytes=0x%llx pages=%llu -> ENOMEM\n", pfrc,
+                        (unsigned long long)plan.core.offset,
+                        (unsigned long long)file_bytes,
+                        (unsigned long long)plan.npages);
+                return -ENOMEM;
+            }
+            out->host = h;
+            out->private_host = reinterpret_cast<private_file_t*>(h);
+            out->have_create_ref = true;
+        }
+    } else {
+        content_host_t* h = nullptr;
+        const int zrc = ummu_host_zero_create(plan.bytes, &h);
+        if (zrc < 0 || h == nullptr) {
+            pr_warn("[usys] mmap: zero host alloc failed rc=%d (%llu pages) -> ENOMEM\n",
+                    zrc, (unsigned long long)plan.npages);
+            return -ENOMEM;
+        }
+        out->host = h;
+        out->have_create_ref = true;
+    }
+    return 0;
+}
+
+void mmap_drop_create_ref(mmap_host* host)
+{
+    if (host == nullptr || !host->have_create_ref || host->host == nullptr)
+        return;
+    (void)ummu_host_put(host->host);
+    host->have_create_ref = false;
+}
+
+/* VA 分配、interval 构造、binding 和 fault handler 发布必须在一个 vm 写锁
+ * 临界区内完成。alloc_available_space 不自带锁，不能把 reserve/install 拆开，
+ * 否则并发 munmap 或缺页会看到空 binding 的 interval。 */
 int64_t mmap_reserve_va(process* p, const mmap_plan& plan,
+                        content_host_t* host,
                         vaddr_t* vbase_out, ummu_interval_t** iv_out)
 {
     vaddr_t vbase = 0;
@@ -161,6 +228,20 @@ int64_t mmap_reserve_va(process* p, const mmap_plan& plan,
                 if (!p->vm->insert_interval(*iv)) {
                     (void)ummu_interval_destroy(iv);
                     iv = nullptr;
+                } else {
+                    iv->shared_file = plan.core.file_backed && plan.core.shared;
+                    iv->shared_file_writeable = plan.shared_file_writeable;
+                    const uint64_t host_off =
+                        (plan.core.file_backed && plan.core.shared)
+                            ? plan.core.offset : 0;
+                    if (host == nullptr ||
+                        ummu_bind(iv, host, vbase, plan.bytes, host_off) < 0) {
+                        (void)p->vm->erase_interval(*iv);
+                        (void)ummu_interval_destroy(iv);
+                        iv = nullptr;
+                    } else {
+                        iv->fault = ummu_fault_default;
+                    }
                 }
             }
         }
@@ -188,93 +269,17 @@ int64_t mmap_reserve_va(process* p, const mmap_plan& plan,
  *     在 fd 仍打开时错误触发 release/try_destroy），映射也不再保活 inode。
  *     close/unlink 后映射存活正依赖这一个绑定引用（LF-10/11）。 */
 int64_t mmap_install(process* p, ummu_interval_t* iv, vaddr_t vbase,
-                     const mmap_plan& plan, inode_t* src_inode,
-                     uint64_t file_bytes)
+                     const mmap_plan& plan, mmap_host* prepared)
 {
-    const int init_rc = ummu_init();
-    if (init_rc < 0) {
-        pr_err("[usys] mmap: ummu_init failed rc=%d -> ENOMEM\n", init_rc);
+    if (prepared == nullptr || prepared->host == nullptr) {
         destroy_mmap_interval(p, iv);
         return -ENOMEM;
     }
 
-    content_host_t* h = nullptr;
-    private_file_t* private_host = nullptr;
-    bool have_create_ref = false;
-    uint64_t host_off = 0;
-    if (plan.core.file_backed) {
-        if (src_inode == nullptr) {
-            pr_err("[usys] mmap: file-backed without source inode\n");
-            destroy_mmap_interval(p, iv);
-            return -ENOMEM;
-        }
-        if (plan.core.shared) {
-            /* D4 第二刀：MAP_SHARED 直绑 inode 页缓存 host；host_off=offset；
-             * 不建 private_file_t / 不分配宿主 / 未创建引用。 */
-            h = &src_inode->host;
-            host_off = plan.core.offset;
-        } else {
-            /* D4 第一刀：MAP_PRIVATE 绑 private_file_t 私有窗口。
-             * source_off=mmap offset；file_bytes=min(bytes, i_size-offset) 快照；
-             * window_bytes=bytes；host_off=0（binding VA 从 vbase 起）。 */
-            const int pfrc = vfs_private_file_create(
-                src_inode, {plan.core.offset, file_bytes, plan.bytes},
-                PRIVATE_FILE_USER_MAP, &h);
-            if (pfrc < 0 || h == nullptr) {
-                pr_warn("[usys] mmap: private_file create failed rc=%d off=0x%llx "
-                        "file_bytes=0x%llx pages=%llu -> ENOMEM\n", pfrc,
-                        (unsigned long long)plan.core.offset,
-                        (unsigned long long)file_bytes,
-                        (unsigned long long)plan.npages);
-                destroy_mmap_interval(p, iv);
-                return -ENOMEM;
-            }
-            have_create_ref = true;
-            private_host = reinterpret_cast<private_file_t*>(h);
-        }
-    } else {
-        const int zrc = ummu_host_zero_create(plan.bytes, &h);
-        if (zrc < 0 || h == nullptr) {
-            pr_warn("[usys] mmap: zero host alloc failed rc=%d (%llu pages) -> ENOMEM\n",
-                    zrc, (unsigned long long)plan.npages);
-            destroy_mmap_interval(p, iv);
-            return -ENOMEM;
-        }
-        have_create_ref = true;
-    }
-
-    const int bind_rc = ummu_bind(iv, h, vbase, plan.bytes, host_off);
-    if (bind_rc < 0) {
-        pr_err("[usys] mmap: bind failed rc=%d -> ENOMEM\n", bind_rc);
-        destroy_mmap_interval(p, iv);   // 无绑定，teardown 只销 interval
-        if (have_create_ref) {
-            (void)ummu_host_put(h);    // 放弃创建引用（host 未被 teardown 看到）
-        }
-        return -ENOMEM;
-    }
-    /* bind 成功：绑定引用已 +1；只有本函数创建过宿主时才放弃创建引用。 */
-    if (have_create_ref) {
-        (void)ummu_host_put(h);
-    }
-
-    /* S1：MAP_SHARED 提前映射源 inode 已驻留 RESIDENT chunk（不分配/不读盘）。
-     * bind 成功后、返回用户前；prot 用 interval->prot（可写共享页 RW）。
-     * best-effort：失败只跳过该块，iv->fault 仍由 #PF 兜底。 */
-    if (plan.core.file_backed && plan.core.shared) {
-        (void)vfs_inode_premap_resident(
-            {p->as, iv, h, host_off, plan.bytes, iv->vend}, iv->prot);
-    } else if (private_host != nullptr) {
-        /* S3b：MAP_PRIVATE（含可写 VMA）提前罩源 inode 现成 RESIDENT 整页为
-         * BORROWED alias；vfs_private_premap_resident 强制 PTE 只读（即便
-         * VMA prot 可写，PTE 仍 RO 罩源页，写访问由 #PF 走 CoW）。只读/
-         * 可写 VMA 均可提前罩；非驻留/partial 跳过留给 #PF。best-effort：
-         * 失败留给 #PF，不使 mmap 失败。 */
-        (void)vfs_private_premap_resident(
-            private_host, {p->as, vbase, plan.bytes, iv->vend}, iv->prot);
-    }
-
-    /* 首触由默认 handler 按页补页 + 建 PTE。 */
-    iv->fault = ummu_fault_default;
+    /* mmap_reserve_va 已在 vm 写锁内完成 bind 和 fault 发布。预映射需要
+     * 遍历 interval 的 binding；为避免与并发 mprotect 的 split 形成新的裸
+     * binding 窗口，本次发布路径交给统一缺页 handler 按需装页。 */
+    mmap_drop_create_ref(prepared);
     return (int64_t)vbase;
 }
 
@@ -293,7 +298,7 @@ int64_t do_mmap(process* p, uint64_t addr, uint64_t length, uint64_t prot,
     }
 
     if (plan.core.file_backed) {
-        /* fd 表解析 + inode/打开模式校验。临时引用在 mmap_install 之后
+        /* fd 表解析 + inode/打开模式校验。临时引用在预映射之后
          * 才 put（保证 private_file_create 前 inode 不会被销毁）。 */
         file_t* file = nullptr;
         const int gret = vfs_fd_get(p, plan.core.fd, &file);
@@ -329,15 +334,26 @@ int64_t do_mmap(process* p, uint64_t addr, uint64_t length, uint64_t prot,
             if (file_bytes > plan.bytes) file_bytes = plan.bytes;
         }
 
-        vaddr_t vbase = 0;
-        ummu_interval_t* iv = nullptr;
-        rc = mmap_reserve_va(p, plan, &vbase, &iv);
+        const uint32_t accmode = file->f_flags & O_ACCMODE;
+        plan.shared_file_writeable =
+            accmode == O_WRONLY || accmode == O_RDWR;
+        mmap_host prepared{};
+        rc = mmap_prepare_host(plan, inode, file_bytes, &prepared);
         if (rc < 0) {
             vfs_file_put(file);
             return rc;
         }
 
-        rc = mmap_install(p, iv, vbase, plan, inode, file_bytes);
+        vaddr_t vbase = 0;
+        ummu_interval_t* iv = nullptr;
+        rc = mmap_reserve_va(p, plan, prepared.host, &vbase, &iv);
+        if (rc < 0) {
+            mmap_drop_create_ref(&prepared);
+            vfs_file_put(file);
+            return rc;
+        }
+
+        rc = mmap_install(p, iv, vbase, plan, &prepared);
         vfs_file_put(file);          /* private_file_create 已自取 inode 引用 */
         if (rc < 0) return rc;
 
@@ -353,12 +369,19 @@ int64_t do_mmap(process* p, uint64_t addr, uint64_t length, uint64_t prot,
         return rc;
     }
 
-    vaddr_t vbase = 0;
-    ummu_interval_t* iv = nullptr;
-    rc = mmap_reserve_va(p, plan, &vbase, &iv);
+    mmap_host prepared{};
+    rc = mmap_prepare_host(plan, nullptr, 0, &prepared);
     if (rc < 0) return rc;
 
-    rc = mmap_install(p, iv, vbase, plan, nullptr, 0);
+    vaddr_t vbase = 0;
+    ummu_interval_t* iv = nullptr;
+    rc = mmap_reserve_va(p, plan, prepared.host, &vbase, &iv);
+    if (rc < 0) {
+        mmap_drop_create_ref(&prepared);
+        return rc;
+    }
+
+    rc = mmap_install(p, iv, vbase, plan, &prepared);
     if (rc < 0) return rc;
 
     pr_info("[usys] mmap len=%llu prot=0x%llx flags=0x%llx -> vbase=0x%llx pages=%llu\n",
@@ -468,6 +491,12 @@ int64_t do_mprotect(process* p, uint64_t addr, uint64_t length, uint64_t prot)
                 return -ENOMEM;
             }
             const uint64_t mend = (iv->vend < end) ? iv->vend : end;
+
+            if (newprot.is_writeable && !iv->prot.is_writeable &&
+                iv->shared_file && !iv->shared_file_writeable) {
+                pr_warn("[usys] mprotect: read-only MAP_SHARED file -> EACCES\n");
+                return -EACCES;
+            }
 
             ++seg_count;
             if (seg_count > MAX_PROTECT_RANGES) {
@@ -659,8 +688,9 @@ int64_t do_mprotect(process* p, uint64_t addr, uint64_t length, uint64_t prot)
  *     对存活宿主做空洞 sweep（inode 页缓存保留、private_file 孤儿私有页回收）。
  *
  * 顺序（禁止颠倒，否则留下指向已释放物理页的 PTE）：
- *   ① 撤 D 的 PTE + invlpg（锁外，AS 叶锁）
- *   ② erase D + unbind + 对仍存活的共享 proxy sweep + destroy D（vm 写锁）
+ *   ① 在 vm 写锁内标记 dying 并 erase，封住新的缺页并移交 teardown 所有权；
+ *   ② 锁外等待已有补页租约结束；
+ *   ③ 撤 D 的 PTE + invlpg，再 unbind/sweep/destroy D。
  *
  * 锁：split / erase / unbind 在 vm 写锁内；PTE 撤除必须在放掉 vm 锁之后做，
  * 两段式（LockDiscipline：AS.lock 是叶锁，不得与 vm.lock 嵌套）。
@@ -721,8 +751,9 @@ int64_t do_munmap(process* p, uint64_t addr, uint64_t length)
             cur = dend;
         }
 
-        /* ── 第二遍：切分并收集 D ──
-         * D 保留在树里，等 PTE 撤完再出表；单用户线程 0.0.x 不会有人并发访问。 */
+        /* ── 第二遍：切分、标记并收集 D ──
+         * D 在同一个 vm 写临界区内出表。标记 + erase 是 teardown 所有权的
+         * 一次性交接，后来的 munmap 只能看到空洞，不能重复 unbind。 */
         cur = addr;
         while (cur < end) {
             ummu_interval_t* iv = p->vm->find_by_vaddr(cur);
@@ -757,26 +788,31 @@ int64_t do_munmap(process* p, uint64_t addr, uint64_t length)
             doomed[ndoomed++] = mid;
             cur = dend;
         }
+
+        for (uint32_t i = 0; i < ndoomed; ++i) {
+            ummu_interval_mark_dying(doomed[i]);
+            if (!p->vm->erase_interval(*doomed[i])) {
+                pr_err("[usys] munmap: interval erase lost vbase=0x%llx\n",
+                       (unsigned long long)doomed[i]->vbase);
+            }
+        }
     }
 
-    /* ── ① 撤 PTE（放掉 vm 锁；AS 叶锁）── */
+    /* ── ① 等待已经开始的补页离开锁外阶段。── */
+    for (uint32_t i = 0; i < ndoomed; ++i)
+        ummu_interval_wait_quiescent(doomed[i]);
+
+    /* ── ② 撤 PTE（放掉 vm 锁；AS 叶锁）── */
     for (uint32_t i = 0; i < ndoomed; ++i) {
         unmap_interval_ptes(p->as, doomed[i], doomed[i]->vbase, doomed[i]->vend);
     }
 
-    /* ── ② 元数据：先在 vm 写锁内出表（erase 完成后 interval 对树不可达），
-     * 再放锁做 unbind/sweep/destroy ──
+    /* ── ③ 元数据：interval 已在上面的临界区出表，锁外做 unbind/sweep/destroy ──
      * WP9B-2：teardown_sweep 的 sweep 是 O(N) 但可能覆盖整段共享 proxy 的
      * 大量页；绝不能放在 vm 写锁（IF=0 irq-save）临界区内，否则同核无法
      * 递送 IPI_RETURNABLE，跨核 TLB shootdown 会拖到 deadline panic。
      * interval 从 vm 表摘除后不再有新的查找者持有它；teardown_sweep 内部
      * 对每个宿主取临时引用保活，锁外执行的并发语义见 ummu.h 契约。 */
-    {
-        spinrwlock_interrupt_about_write_guard g(p->vm->lock);
-        for (uint32_t i = 0; i < ndoomed; ++i) {
-            (void)p->vm->erase_interval(*doomed[i]);
-        }
-    }
     for (uint32_t i = 0; i < ndoomed; ++i) {
         if (ummu_interval_teardown_sweep(doomed[i]) < 0) {
             pr_err("[usys] munmap: teardown_sweep failed\n");
@@ -967,21 +1003,26 @@ int64_t brk_shrink(process* p, uint64_t addr, uint64_t old_vend, uint64_t need_v
             doomed[ndoomed++] = iv;
             cur = iv->vend;
         }
+
+        /* 与 munmap 同一所有权协议：先在写锁内封口并出表，不能先清 PTE
+         * 再出表，否则新的 user_mem 补页可能在清表后迟到安装。 */
+        for (uint32_t i = 0; i < ndoomed; ++i) {
+            ummu_interval_mark_dying(doomed[i]);
+            if (!p->vm->erase_interval(*doomed[i])) {
+                pr_err("[usys] brk shrink: interval erase lost vbase=0x%llx\n",
+                       (unsigned long long)doomed[i]->vbase);
+            }
+        }
     }
 
-    /* ① 先撤 PTE（锁外，AS 叶锁）。 */
+    /* ① 等待在飞补页，再撤 PTE（锁外，AS 叶锁）。 */
+    for (uint32_t i = 0; i < ndoomed; ++i)
+        ummu_interval_wait_quiescent(doomed[i]);
     for (uint32_t i = 0; i < ndoomed; ++i) {
         unmap_interval_ptes(p->as, doomed[i], doomed[i]->vbase, doomed[i]->vend);
     }
 
-    /* ② 出表（vm 写锁内）→ 放锁 unbind → 存活 proxy sweep → destroy。
-     * WP9B-2：与 do_munmap 同口径，长清扫不得持 IF=0 vm 写锁。 */
-    {
-        spinrwlock_interrupt_about_write_guard g(p->vm->lock);
-        for (uint32_t i = 0; i < ndoomed; ++i) {
-            (void)p->vm->erase_interval(*doomed[i]);
-        }
-    }
+    /* ② interval 已出表，锁外 teardown。 */
     for (uint32_t i = 0; i < ndoomed; ++i) {
         if (ummu_interval_teardown_sweep(doomed[i]) < 0) {
             pr_err("[usys] brk shrink: teardown_sweep failed\n");

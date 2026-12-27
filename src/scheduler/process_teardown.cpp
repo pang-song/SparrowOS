@@ -120,8 +120,13 @@ void process_release_resources(process* p, process_release_report* report)
             {
                 spinrwlock_interrupt_about_write_guard g(p->vm->lock);
                 iv = p->vm->pop_first_interval();
+                if (iv != nullptr) ummu_interval_mark_dying(iv);
             }
             if (iv == nullptr) break;
+
+            /* 已经从树摘除，先等锁外缺页/补页租约结束，再清页表和释放
+             * interval。否则 reaper 可能与最后一个 user_mem/#PF 映射交叉。 */
+            ummu_interval_wait_quiescent(iv);
 
             int dk = unmap_interval_pages(p->as, iv);
             if (dk < 0) {

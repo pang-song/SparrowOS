@@ -32,6 +32,18 @@ struct ummu_interval_t {
     ummu_binding_list_t bindings;    /* 按 vbase 升序（insert_sorted） */
     process_vm_table* owner_slot = nullptr;   /* 回指进程 VMA 表 */
 
+    /* VMA 生命周期闸门：由 owner_slot->lock 保护状态变更与租约获取。
+     * active_users 覆盖 vm 锁外的缺页/安装阶段；dying 标记后不再接受新租约，
+     * 摘树方在锁外等待租约清零后才可撤 PTE、解绑和 delete。本字段是原子计数，
+     * 不另设锁。 */
+    uint32_t active_users = 0;
+    bool dying = false;
+
+    /* MAP_SHARED 文件的打开模式凭证。只读 fd 建立的映射不能由 mprotect
+     * 升级为可写；匿名 / MAP_PRIVATE 保持 false。由 vm.lock 保护。 */
+    bool shared_file = false;
+    bool shared_file_writeable = false;
+
     /* 唯一缺页回调（ummu/fault.h）。nullptr = 本 VMA 不可缺页：命中即拒绝。
      * 回调是 VMA 策略覆盖点：默认实现按所绑定 proxy 的 flags 分派
      * anon / blob / inode，特殊 VMA（如栈增长）可换成自己的实现。 */
@@ -50,6 +62,13 @@ struct ummu_interval_t {
     ummu_interval_t(const ummu_interval_t&) = delete;
     ummu_interval_t& operator=(const ummu_interval_t&) = delete;
 };
+
+/* 以下生命周期操作的调用约束：try_hold / mark_dying 由调用方持
+ * owner_slot->lock；put 在对应租约完成后调用；wait 不持 vm.lock。 */
+bool ummu_interval_try_hold(ummu_interval_t* iv);
+void ummu_interval_put(ummu_interval_t* iv);
+void ummu_interval_mark_dying(ummu_interval_t* iv);
+void ummu_interval_wait_quiescent(ummu_interval_t* iv);
 
 inline binding_t* ummu_interval_t::find_binding(uint64_t vaddr)
 {

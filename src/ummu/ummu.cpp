@@ -2862,6 +2862,7 @@ int ummu_ensure_page(process* p, uint64_t vaddr, bool for_write)
     uint64_t vbase    = 0;
     uint64_t vend     = 0;
     pgaccess prot{};
+    ummu_interval_t* held_iv = nullptr;
 
     {
         spinrwlock_interrupt_about_read_guard g(p->vm->lock);
@@ -2869,8 +2870,13 @@ int ummu_ensure_page(process* p, uint64_t vaddr, bool for_write)
         if (iv == nullptr || iv->fault == nullptr) {
             return -EFAULT;   /* 未映射 / 本 VMA 不可缺页 */
         }
+        if (!ummu_interval_try_hold(iv)) return -EFAULT;
+        held_iv = iv;
         binding_t* b = iv->find_binding(va);
-        if (b == nullptr) return -EFAULT;
+        if (b == nullptr) {
+            ummu_interval_put(held_iv);
+            return -EFAULT;
+        }
 
         host     = b->host;
         host_off = b->host_off;
@@ -2880,13 +2886,17 @@ int ummu_ensure_page(process* p, uint64_t vaddr, bool for_write)
         prot     = iv->prot;
 
         const int hrc = ummu_host_get(host);
-        if (hrc < 0) return hrc;
+        if (hrc < 0) {
+            ummu_interval_put(held_iv);
+            return hrc;
+        }
     }
 
     /* 写方向：VMA 权限必须可写。只读映射（含未落地的匿名只读页）→ EFAULT，
      * 不补页。与 user_mem 既有「写只读页 = EFAULT」口径一致。 */
     if (for_write && !prot.is_writeable) {
         (void)ummu_host_put(host);
+        ummu_interval_put(held_iv);
         return -EFAULT;
     }
 
@@ -2896,7 +2906,8 @@ int ummu_ensure_page(process* p, uint64_t vaddr, bool for_write)
         spinrwlock_interrupt_about_read_guard g(p->vm->lock);
         ummu_interval_t* iv = p->vm->find_by_vaddr(va);
         binding_t* b = (iv != nullptr) ? iv->find_binding(va) : nullptr;
-        const bool same = (iv != nullptr && b != nullptr &&
+        const bool same = (iv == held_iv && iv != nullptr && !iv->dying &&
+                           b != nullptr &&
                            iv->vend == vend &&
                            b->vbase == vbase &&
                            b->host == host &&
@@ -2904,6 +2915,7 @@ int ummu_ensure_page(process* p, uint64_t vaddr, bool for_write)
                            b->bytes == bytes);
         if (!same) {
             (void)ummu_host_put(host);
+            ummu_interval_put(held_iv);
             return -EFAULT;
         }
     }
@@ -2922,6 +2934,7 @@ int ummu_ensure_page(process* p, uint64_t vaddr, bool for_write)
     const int k = ummu_faultin_page(&req, nullptr);
 
     (void)ummu_host_put(host);
+    ummu_interval_put(held_iv);
     return k;
 }
 
@@ -2977,6 +2990,51 @@ int ummu_host_put(content_host_t* host)
     return 0;
 }
 
+/* ── VMA 生命周期租约 ────────────────────────────────────────────────────
+ *
+ * `active_users` 不是新的锁：try_hold / mark_dying 在 process_vm_table.lock
+ * 内调用，put 使用原子递减，摘除方在放掉 vm.lock 后等待计数归零。这样锁外
+ * AddressSpace 写 PTE 的阶段仍有 interval 对象存活，且 teardown 一定晚于最后
+ * 一个可能写 PTE 的调用。 */
+bool ummu_interval_try_hold(ummu_interval_t* iv)
+{
+    if (iv == nullptr || iv->dying) return false;
+    const uint32_t cur = __atomic_load_n(&iv->active_users, __ATOMIC_ACQUIRE);
+    if (cur == UINT32_MAX) return false;
+    __atomic_add_fetch(&iv->active_users, 1u, __ATOMIC_ACQ_REL);
+    return true;
+}
+
+void ummu_interval_put(ummu_interval_t* iv)
+{
+    if (iv == nullptr) return;
+    uint32_t cur = __atomic_load_n(&iv->active_users, __ATOMIC_ACQUIRE);
+    while (cur != 0) {
+        if (__atomic_compare_exchange_n(&iv->active_users, &cur, cur - 1u,
+                                        false, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE)) {
+            return;
+        }
+    }
+}
+
+void ummu_interval_mark_dying(ummu_interval_t* iv)
+{
+    if (iv != nullptr) iv->dying = true;
+}
+
+void ummu_interval_wait_quiescent(ummu_interval_t* iv)
+{
+    if (iv == nullptr) return;
+    while (__atomic_load_n(&iv->active_users, __ATOMIC_ACQUIRE) != 0) {
+        if (local_irq_enabled()) {
+            kthread_yield();
+        } else {
+            asm volatile("pause" ::: "memory");
+        }
+    }
+}
+
 /* ════════════════════════════════════════════════════════════════════════
  * ummu_init — 幂等初始化
  *
@@ -3021,6 +3079,8 @@ int ummu_interval_create(uint64_t vbase, uint64_t npages,
 int ummu_interval_destroy(ummu_interval_t* iv)
 {
     if (iv == nullptr) return -EINVAL;
+    if (__atomic_load_n(&iv->active_users, __ATOMIC_ACQUIRE) != 0)
+        return -EBUSY;
     if (!iv->bindings.empty()) {
         /* 调用方必须先 ummu_unbind_all；否则节点仍挂在 proxy->host.rmap 上，
          * 直接 delete interval 会让那些反查链悬空。 */
@@ -3185,6 +3245,8 @@ int ummu_interval_split(ummu_interval_t* iv, uint64_t X,
     if (crc < 0) return crc;
     right->fault       = iv->fault;
     right->owner_slot  = iv->owner_slot;
+    right->shared_file = iv->shared_file;
+    right->shared_file_writeable = iv->shared_file_writeable;
 
     const uint64_t orig_vend = iv->vend;
     /* 先缩短左半：树里 iv 的 [vbase, vend) 若仍覆盖 X，插入右半会被判重叠。 */
