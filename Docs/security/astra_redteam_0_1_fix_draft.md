@@ -43,13 +43,27 @@ AddressSpace 页表操作仍在锁外执行。为覆盖锁外阶段，`ummu_inte
 base 引用承载下一次展开。`VFS_MAXSYMLINKS == 40` 与达到上限返回 `-ELOOP`
 的对外语义保持不变，内核调用栈不再随链接层数增长。
 
-## 5. 验收
+## 5. 验收与实测记录（2026-12-28，QEMU TCG）
 
-- `scripts/build_image.sh` 成功；
-- `probe` 与正常用户路径无回归；
-- `pt_exploit` 不再得到页表别名或 ring0 返回值篡改；
-- `mprotect_ro` 返回 `-EACCES` 且文件内容不变；
-- `mmap_race` / `munmap_race` 不触发 panic；
-- `symlink_deep` 返回 `-ELOOP`，不触发 `#DF`。
+构建：`cmake --build build/kernel --target materials` 与
+`scripts/build_image.sh --no-build --boot-cfg configs/run-ci.boot.cfg
+--initramfs-config configs/run-ci.initramfs.json --out-dir out/run-ci`
+均通过；`run-ci.sh` 内置的 ELF/向量寄存器 preflight 通过。
 
-不能运行的测试必须在交付总结中说明真实原因。
+| 用例 | 结果 |
+|---|---|
+| `astra_hijack probe` | `ASTRA_PROBE_OK total=31 fails=0`，RESULT=PASS |
+| `astra_hijack mprotect_ro` | `mprotect rc=-13`，`BLOCKED rc=-13`，RESULT=PASS |
+| `astra_hijack pt_exploit 20` | 各轮 `vres=-14 chk=-14`，`ASTRA_PT_EXPLOIT_NO_ALIAS stale=0`，无 ring0 标记，RESULT=PASS |
+| `astra_hijack mmap_race 500 2` | `iters=500 errs=0 unmaps=5489 last=0x244000`，`ASTRA_MMAP_RACE_NO_PANIC`，无 panic，RESULT=PASS |
+| `astra_hijack munmap_race 5000` | `rounds=5000 survived=1`，无 panic，RESULT=PASS |
+| `astra_hijack symlink_deep` | 40 links `open rc=3 read rc=2`，`ASTRA_SYMLINK_DEEP_SURVIVED`，无 `#DF`，RESULT=PASS |
+| `ufaultin` | `UFAULTIN_PASS`，exit=0，RESULT=PASS |
+| `ummap_suite shared_premap` | `UMMAP_SHARED_PREMAPPED_OK`，exit=0，RESULT=PASS |
+
+备注：`mmap_race 5000 2` 的测试程序把 `last+4096` 当作下一快速路径地址；
+当分配向上越过用户镜像代码区（本构建约 1000 页）时，锤线程会主动
+`munmap` 主线程正在执行的代码页。修复前该页因 VMA 延迟出表而可被
+缺页重新补回，修复后按正确语义杀死主线程（用户态 `#PF`，内核无 panic）。
+因此追加 500 轮双锤作为不触碰自身代码的稳定回归；该观测不视为内核缺陷。
+`mmap_race 5000 2` 运行中未触发内核 panic，只有上述用户态自伤。
