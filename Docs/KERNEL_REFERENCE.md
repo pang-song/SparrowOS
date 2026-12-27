@@ -32,14 +32,13 @@ kernel/
     ├── memory/                 内存管理实现（含 arch/ 子目录）
     ├── panic/                  panic.elf 源码（main / panic_printk / backend_serial / panic.ld）
     ├── scheduler/              调度器实现
-    ├── tests/                  测试（含 assets/、kthreads/、shims/、kemalloc/）
+    ├── tests/                  内核态测试（swap_runtime_test.cpp，随 kernel.elf）
     ├── kshell_v2/              shell 核心 / 前端 / help / 会话环境
     ├── log/                    日志 / formatter / 环形缓冲
     ├── console/                文本控制台 / 屏幕渲染 / 字体嵌入
     ├── debug/                  符号表 / vmcore 转储 / 调试能力探测
     ├── boot_cfg_parser/        boot.cfg 共享解析核心
     ├── utils/                  纯叶子通用工具（无跨子系统扇出）
-    ├── virtualzition_about/    虚拟化相关
     └── KImage_Introspection.cpp
 ```
 
@@ -276,7 +275,7 @@ tests/host/
                                   kshell_v2_framework、shell_screen（含 png/ppm 输出）、
                                   kspace_vm_table、benchmark_triple、test_set_dump
 src/tests/
-└── kthreads/                     内核态测试（key_board_listen.cpp，随 kernel.elf）
+└── swap_runtime_test.cpp         内核态测试（随 kernel.elf；kshell swaptest/kswapdtest/swapstress）
 scripts/kshell/
 ├── tmpfs/0.2.0/*.tmt             SPDB 驱动的运行期验收（.tmt）
 └── *.txt                         打包进 initramfs 的顺序 kshell 脚本
