@@ -345,6 +345,12 @@ AT_PLATFORM/AT_NULL`。完整词表、失败口径与实现接口见
 | **0.2.6** | swap 核心：`swapon/off`、swapfile extent、slot 分配、swap-out/in、kswapd、rmap | 0.2.1–0.2.3 |
 | **0.2.7** | swap 硬化：RavenFS 多 extent、无递归、pin 规则、指标与 `/proc` 联动 | 0.2.6 |
 
+> **进度权威入口（2026-12-27 注）**：上表是 0.2.x 的**建议首次版本**（规划口径，不因实现排期回写）；
+> 当前实际切片排期/验收范围以 `Docs/vfs/vfs_0_2_draft.md` §11「0.2 切片（2026-12-13 重排）」与
+> `Docs/vfs/vfs_stability_ledger_draft.md` §5「0.2.3 验收状态」为准（切片验收口径可能与本表建议版本号不同，
+> 例如 0.2.3 当前切片为内存压力/回收与原盘 swap、RavenFS 只读/完全体后移，0.2.6 为 swap 硬化；
+> 该差异由设计方拍板，**不移动本表“建议首次版本”，也不改任何 ABI 归属**）。
+
 > 顺序理由（2026-12-11 设计方确认）：**tmpfs 先行**，用最便宜的后端把 VFS 契约证伪；
 > **RavenFS 2.0 再征服再咬合运动**随后上场，只读先上、完全体后上；`/dev`、`/proc`
 > 做多样性验证；initramfs 溶解为 tmpfs 根；**swap 收尾**。

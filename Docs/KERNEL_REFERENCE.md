@@ -3,7 +3,7 @@
 > 定位：`Docs/CONSTITUTION.md` 的配套参考。**不注入 system prompt**，需要时按节查阅。
 > 分工：CONSTITUTION 写「必须怎么做」，本文写「现在长什么样」。
 > 来源：CMakeLists.txt / cmake 模块 / linker scripts / include 树 / 代码样本 / git log
-> 快照：2026-10-26。代码演进后本文可能滞后——与代码冲突时以代码为准，并回报更新本文。
+> 快照：2026-12-27（核对基准：`bug-deal` @ `051f3df9` 的受跟踪树；只列当前存在的目录/文件）。代码演进后本文可能滞后——与代码冲突时以代码为准，并回报更新本文。
 
 ---
 
@@ -11,40 +11,52 @@
 
 ```
 kernel/
-├── CMakeLists.txt              顶层：项目配置 + 模块分发 + kernel.elf（init/panic 见各自子档）
-├── toolchain.cmake             编译器/汇编器/链接参数
-
+├── CMakeLists.txt              根 CMake：项目配置 + 模块分发 + kernel.elf + host_tools 子目录
+├── cmake/                      编译选项 / 链接选项 / 工具链 / interface flags
+├── configs/                    入库默认配置（boot.cfg / initramfs json / 机器模板）
+├── scripts/                    仓库编排（build_image.sh / vm_* / run/ 三脚本 / kshell/ 脚本）
+├── host_tools/                 构建链必需宿主工具（受根 CMake 管辖）
+├── dev_tools/                  开发 / 验证 / 取证工具（不参与内核构建）
+├── tests/host/                 宿主单测（Makefile；宿主编译，见 §五）
+├── userland/                   用户态源码（当前 `0.1/` 与 `tools/`）
+├── Docs/                       工程文档中心
+├── outsbmodules/               外部源码：当前仅 `gnu-efi`（git submodule）
 └── src/
     ├── kld.ld                  kernel.elf 链接脚本（活跃）
+    ├── KImage_Introspection.cpp
     ├── arch/x86_64/
-    │   ├── boot/               启动入口（kinit、kernel_entry.asm、mem_init）
-    │   ├── core_hardwares/     硬件驱动（NVMe、PCIe、i8042、x86_arch 子目录）
+    │   ├── boot/               启动入口（kinit、kernel_entry.asm、mem_init、panic_v2/trampoline）
+    │   ├── core_hardwares/     硬件驱动（NVMe、PCIe、i8042、e1000e、r8169、serial、x86_arch、HPET/DMAR/tsc/rtc/lapic/ioapic）
     │   ├── Interrupts/         中断子系统
     │   ├── Processor/          处理器管理
-    │   └── panic.cpp
-    ├── firmware/               ACPI、UEFI RT 服务
-    ├── include/                全局头文件根（详见 §二）
-    ├── init/                   init.elf 源码（含 init_v4.ld 链接脚本）
-    │   ├── core_hardwares/
-    │   ├── Interrupts/
-    │   └── util/
-    ├── kmods/                  内核模块框架
-    ├── memory/                 内存管理实现（含 arch/ 子目录）
-    ├── panic/                  panic.elf 源码（main / panic_printk / backend_serial / panic.ld）
-    ├── scheduler/              调度器实现
-    ├── tests/                  测试（含 assets/、kthreads/、shims/、kemalloc/）
-    ├── kshell_v2/              shell 核心 / 前端 / help / 会话环境
-    ├── log/                    日志 / formatter / 环形缓冲
-    ├── console/                文本控制台 / 屏幕渲染 / 字体嵌入
-    ├── debug/                  符号表 / vmcore 转储 / 调试能力探测
+    │   ├── time.cpp / exec_env_detect.cpp / panic_processor_resources_shift.asm
+    ├── block/                  块层 gendisk / kblk（含窗口登记）
     ├── boot_cfg_parser/        boot.cfg 共享解析核心
-    ├── utils/                  纯叶子通用工具（无跨子系统扇出）
-    ├── virtualzition_about/    虚拟化相关
-    └── KImage_Introspection.cpp
+    ├── console/                文本控制台 / 屏幕渲染 / 字体嵌入（assets/）
+    ├── debug/                  符号表 / fullmemdump / debug_cap
+    ├── firmware/               ACPI、UEFI RT 服务
+    ├── fs/                     磁盘侧文件系统/后端：`bdev/`、`tmpfs/`、`rfs_kshell/`
+    ├── include/                全局头文件根（详见 §二）
+    ├── init/                   init.elf 源码（`init_v4.ld`、phase_3a/3b、init_heap_v3、core_hardwares/、Interrupts/、ravenfs/、util/）
+    ├── kmods/                  内核模块框架
+    ├── kshell_v2/              shell 核心 / 前端 / help / 会话环境
+    ├── log/                    日志 / formatter / 环形缓冲 / debug_tmp_ring_buff
+    ├── memory/                 内存管理实现（含 `arch/x86_64/`、`kemalloc/`）
+    ├── net/                    net_device 装配（`netdev_bringup.cpp`）与 `spdb/` 前端
+    ├── panic/                  panic.elf 源码（entry.asm / main / panic_printk / panic_heap / panic.ld 等）
+    ├── scheduler/              调度器 / kthread / 同步原语（sleep_sync）
+    ├── tests/                  内核态测试（`kthreads/`、`swap_runtime_test.cpp`）
+    ├── ummu/                   UMMU / chunk / content_tree / host / swap / kswapd
+    ├── user/                   用户态 syscall 分发与进程/线程
+    ├── utils/                  纯叶子通用工具（无跨子系统扇出：lock/bitmap/crc32/uuid/…）
+    ├── vfs/                    VFS core / inode / dentry / dcache / fd / private_file
+    └── virtualzition_about/    虚拟化相关
 ```
 
-> 注：早期文档中的 `src/fs/` 已不存在（initramfs 相关代码分布在 `include/initramfs/`、
-> `include/init/` 与 `src/init/`）。新增顶层目录需设计方确认。
+> 注（2026-12-27 核对当前受跟踪树）：`src/fs/` 是**现役目录**（`bdev/`、`tmpfs/`、`rfs_kshell/`，
+> 由根 CMake `add_subdirectory` 编入 kernel.elf，见 README §2.4 与本文 §七）；
+> 早期文档提到的第二套 init 头 `src/include/arch/x86_64/init/` 与 `outsbmodules/tinySTL/`
+> 在当前树中不存在（`outsbmodules/` 只有 `gnu-efi`）。新增顶层目录需设计方确认。
 
 ### 构建布局（2026-11-03 按世界拆分）
 
@@ -103,8 +115,10 @@ kernel/
 | `cpuid_intel.h` | CPUID/MSR 原语 + 处理器 ID 查询（原 `util/arch/x86-64/`） |
 | `core_hardwares/` | NVMe、PCIe、i8042、lapic/ioapic、HPET、DMAR、tsc/rtc、PortDriver（serial 三端共用轮询串口） |
 | `Interrupt_system/` | 中断系统头文件 |
-| `init/` | init.elf 的架构相关头文件（与 `include/init/` 边界模糊，见 §七） |
+| `port_io.h` / `msr_report.h` | 端口 I/O / MSR 报告辅助 |
 | `PCIe/` | PCIe 需在架构层共享的头文件 |
+
+> `src/include/arch/x86_64/init/` 在当前树不存在；init 专用架构头统一在 `src/include/init/`（见下方“其它目录”）。
 
 ### `include/arch/x86_64/core_hardwares/` — 核心硬件
 
@@ -180,17 +194,22 @@ kernel/
 |------|------|
 | `include/debug/` | `kptrace.h`（内核符号表：地址→符号二分；RBP 栈回溯已于 2026-12-06 拆除，现场取证走 `dev_tools/postmortem`）、`wraith_probe.h`（首次爆机取证探针） |
 | `include/util/` | `OS_utils.h`（内存/原子/对齐/格式化原语）、`lock.h`（自旋锁与中断 guard，锁纪律见 `Docs/LockDiscipline.md`）——叶子（无跨模块依赖）；等待队列（侵入式 `task_wait_queue`）已上移到 `Scheduler/wait_queue.h`，util 不再依赖 task |
-
-> 源目录 `src/utils/` 只保留纯叶子通用工具（`util` / `lock` / `bitmap` / `crc32` / `uuid` / `int128_div` / `kintrin` / 宿主测试 shim）；kshell、日志、控制台、调试、boot.cfg、RTC/CPUID、内存底座等非叶子实现已迁入各自语义帐篷（2026-12-18 设计方拍板）。
+| `include/fs/` | `tmpfs/`（tmpfs.h / tmpfs_pages.h / tmpfs_inode.h / tmpfs_dir.h）、`bdev/`（bdev.h / bdev_nodes.h / swap_header.h） |
+| `include/net/` | `net_device.h`、`netdev_bringup.h`、`spdb/`（`spdb_frontend.h` / `spdb_rx.h` / `spdb_rx_slot.h` / `spdb_frame_common.h`） |
+| `include/ummu/` | `ummu.h`、`host.h`、`content_tree.h`、`chunk.h`、`process_vm_table.h`、`swap.hpp`、`kswapd.h`、`chunk_account.h`、`interval.h`、`fault.h` 等 |
+| `include/user/` | syscall 分发/校验/进程创建/线程终止/用户内存与观测头（`syscall.h`、`uproc.h`、`process_create.h`、`user_mem.h`、`group_terminate.h` 等） |
+| `include/vfs/` | VFS 接口头（`vfs.h`、`superblock.h`、`inode.h`、`dentry.h`、`dcache.h`、`file.h`、`fd_table.h`、`private_file.h`、`namespace.h`、`inode_hash.h` 等） |
 | `include/console/` | `textConsole.h` GOP 文本控制台 |
 | `include/firmware/` | ACPI 表解析（APIC/MCFG/XSDT）、`gSTResloveAPIs.h`、UEFI RT 服务 |
 | `include/boot/` | 启动期资产表、boot 配置、执行环境准备、shutdown |
-| `include/init/` | init.elf 专用：heap v3、phase ctx、asset registry、kernel_mmu、page_allocator_v2、occupied_property_table 等 |
+| `include/init/` | init.elf 专用：heap v3、phase ctx、asset registry、kernel_mmu、page_allocator_v2、occupied_property_table、`core_hardwares/`、`Interrupt_system/`、`util/`、`ravenfs/`（`rfs_*` 头）等 |
 | `include/initramfs/` | `fs_format_v2.h` initramfs v2 格式（`header.version == 1`；旧 `fs_format.h` 已随 B6 退役） |
-| `include/panic/` | panic.elf 专用：`panic_printk.h`（vprintkv2 驱动的变参数面 + 后端 sink 分发）、`panic_backends.h`（内置后端声明，目前只有串口） |
+| `include/panic/` | panic.elf 专用：`panic_printk.h`（vprintkv2 驱动的变参数面 + 后端 sink 分发）、`panic_backends.h`（内置后端声明：串口 + GOP 屏幕）、`panic_stack.h` / `panic_pmem.h` / `panic_mmu.h` / `panic_dump.h` 等 |
 | `include/input/` | `keyboard.h` 输入抽象 |
 | `include/kmods/` | 模块元数据、导出符号管理 |
 | `include/uutils/` | `json_parsers.h` 等宿主/工具侧解析器 |
+
+> 源目录 `src/utils/` 只保留纯叶子通用工具（`util` / `lock` / `bitmap` / `crc32` / `uuid` / `int128_div` / `kintrin` / 宿主测试 shim）；kshell、日志、控制台、调试、boot.cfg、RTC/CPUID、内存底座等非叶子实现已迁入各自语义帐篷（2026-12-18 设计方拍板）。
 
 ---
 
@@ -234,14 +253,37 @@ kld.ld 的 `/DISCARD/` 显式拒绝 `.init_array`/`.tdata`/`.gcc_except_table` �
 
 ```
 ENTRY(_init_entry)
-INIT_BASE = 0x100000000 (4GB)
+INIT_BASE       = 0x200000000000   /* 32 TiB */
 INIT_IMAGE_SIZE = 16M
-INIT_STACK_SIZE = 64K
-INIT_HEAP_SIZE = 2M
+INIT_STACK_SIZE = 512K
+INIT_GUARD_SIZE = 4K
+INIT_HEAP_SIZE  = 2M
+INIT_RING_SIZE  = 2M
+INIT_ALIGN      = 4K
 ```
 
-> `init.elf` 只认 `init_v4.ld`（5 PT_LOAD、基址 32T、栈 guard 空洞）；
-> 旧 `init.ld` / `linker_for_kernel.ld` / `pid_module.ld` 已删除。
+段布局（低 → 高，5 个独立 PT_LOAD；guard 是地址空洞、不属任何段）：
+`.text (r-x) → [4K guard] → .stack (rw-, NOLOAD, 512K) → [4K guard] → .rodata (r--) → .data (rw-) → .bss (rw-, NOLOAD；尾部依次为 .heap 2M + .ringlog 2M)`。
+链接期 ASSERT 校验 `INIT_BASE`/4K 对齐/guard 洞精确 4K；`__init_image_size = __init_ringlog_end - ORIGIN(INIT_RAM)`。
+
+> `init.elf` 只认 `init_v4.ld`；旧 `init.ld` / `linker_for_kernel.ld` / `pid_module.ld` 已删除。
+
+### panic.elf（`panic.ld`）
+
+```
+ENTRY(_panic_entry)
+PANIC_BASE       = 0x400000000000  /* 64 TiB */
+PANIC_IMAGE_MAX  = 16M
+PANIC_STACK_SIZE = 16K             /* 起始小栈（stage1 环境准备） */
+PANIC_GUARD_SIZE = 4K
+PANIC_ALIGN      = 4K
+```
+
+5 个独立 PT_LOAD：`.text (r-x) → [4K guard] → .stack (rw-, NOLOAD, 16K) → [4K guard] → .rodata (r--) → .data (rw-) → .bss (rw-, NOLOAD)`。
+入口 `_panic_entry` 在 `src/panic/entry.asm`：`cld` 起步 → `lgdt`/远跳换 CS → `call panic_stage1`（起始小栈做 IDT/GDT/串口/页框账本/堆/MMU 重建）→ 返回非零则切到 `panic_stack.cpp` 的**运行期大业务栈**（先要 512 KiB，阶梯回退 256/128/64K，上下各 4K not-present 洞）→ `call panic_stage2`（`[[noreturn]]`）。链接选项由 `src/panic/CMakeLists.txt` + `cmake/link-options.cmake` 的 `PANIC_LINK_OPTS` 指向本脚本。
+
+> 三份实际链接脚本索引：`kernel.elf`=`src/kld.ld`、`init.elf`=`src/init/init_v4.ld`、`panic.elf`=`src/panic/panic.ld`。
+> 宪法 §1.2 的固定 g++/构建产物纪律只约束 `kernel.elf` / `init.elf`；`panic.elf` 的入口/段布局以 `panic.ld` + `panic/entry.asm` 为准。
 
 ---
 
@@ -249,8 +291,8 @@ INIT_HEAP_SIZE = 2M
 
 | 依赖 | 来源 | 管理方式 |
 |------|------|----------|
-| gnu-efi | `outsbmodules/` git submodule | ExternalProject（`Build_IN_SOURCE TRUE`，跳过 configure） |
-| tinySTL | `outsbmodules/` | 内核独立编译（部分测试用）；疑似不活跃 |
+| gnu-efi | `outsbmodules/gnu-efi` git submodule | ExternalProject（`Build_IN_SOURCE TRUE`，跳过 configure） |
+| ~~tinySTL~~ | `outsbmodules/` | **2026-12-27 核对：当前受跟踪树不存在该目录**（`outsbmodules/` 仅 `gnu-efi`），不再列为依赖/清理项 |
 | EDK2（PlayOS bootloader） | `../edk2/PlayOSLoaderPkg` | `scripts/build_bootloader.sh` 外部脚本编译 |
 
 已知外部引用（从 CMakeLists.txt 可见）：
@@ -264,21 +306,20 @@ INIT_HEAP_SIZE = 2M
 
 测试树分工：宿主单测在 `tests/host/`（`Makefile` 编译，链接**宿主编译器**，不受
 内核工具链与 §1.2 的 g++ 约束）；内核态测试在 `src/tests/`（随 kernel.elf 编译）；
-运行期脚本统一在 `scripts/kshell/`（`.tmt` 与顺序 kshell 命令脚本）。
+运行期脚本统一在 `scripts/kshell/`（顺序 kshell 命令脚本；旧 `.tmt` 驱动已退役）。
 
 ```
 tests/host/
 ├── Makefile                      宿主单测构建入口
 ├── kemalloc/                     kemalloc 用户态单测 / M1 集成测试
-├── shims/                        宿主侧桩（替代内核符号）
-└── *.cpp                         单点测试：BCB 底座/juvenile、init_mem_pipeline、
-                                  printk_ring、vprintkv2、exec_log_slice、
-                                  kshell_v2_framework、shell_screen（含 png/ppm 输出）、
-                                  kspace_vm_table、benchmark_triple、test_set_dump
+├── *.cpp / *.h / *.asm           宿主单测与桩：BCB 压测、init_mem_pipeline、
+│                                  printk/ring、vprintkv2、exec_log_slice、
+│                                  kshell_v2_framework、kspace_vm_table、abi_layout、
+│                                  vfs/tmpfs/bdev/inode、swap phase4–8、kemalloc 等
 src/tests/
-└── kthreads/                     内核态测试（key_board_listen.cpp，随 kernel.elf）
+├── kthreads/key_board_listen.cpp 内核态测试（随 kernel.elf）
+└── swap_runtime_test.cpp         0.2.3 运行期 swap 测试（随 kernel.elf）
 scripts/kshell/
-├── tmpfs/0.2.0/*.tmt             SPDB 驱动的运行期验收（.tmt）
 └── *.txt                         打包进 initramfs 的顺序 kshell 脚本
 src/console/assets/               font_packer.py 与 unifont_{plane0,width}.bin（构建资产）
 ```
@@ -289,11 +330,11 @@ src/console/assets/               font_packer.py 与 unifont_{plane0,width}.bin�
 
 **VFS/tmpfs/mmap（0.2.x）验收入口**：宿主 `make -C tests/host run_abi_layout run_vfs_host
 run_tmpfs_host`（`vfs_host_test.cpp` / `tmpfs_host_test.cpp`，含 0.2.2 022 phase1–3
-失效顺序/map_count/shared 多 binding）；用户态 SCRIPT `dev_tools/kshell-ci/run-script.sh
---script /scripts/vfs_mmap_smoke.txt`（`vfs_ns_smoke`/`vfs_smoke`/`tmpfs_smoke`/
-`ufaultin` 等并列）；SPDB `.tmt` 10 套 `scripts/kshell/tmpfs/0.2.0/*.tmt` 由
-`dev_tools/kshell-ci/tmpfs_test_spdb.py` 驱动。契约/收口与判绿记录见
-`Docs/vfs/vfs_0.2.2_tmpfs_mmap.md` §5.4–§5.7。
+失效顺序/map_count/shared 多 binding）；运行期顺序脚本在 `scripts/kshell/*.txt`
+（`vfs_mmap_smoke.txt` / `vfs_smoke.txt` / `vfs_ns_smoke.txt` / `ufaultin.txt` 等，
+配 `scripts/run/run-ci.sh` 使用）；旧 `.tmt` 驱动与 `tmpfs_test` 已于 2026-12-19 退役
+（见 `scripts/run/run-ci.sh` 头注），不再列 `scripts/kshell/tmpfs/0.2.0/`。
+契约/收口与判绿记录见 `Docs/vfs/vfs_0.2.2_tmpfs_mmap.md` §5.4–§5.7。
 
 **0.2.3 内存压力/回收（阶段 8）验收入口**：宿主 `make -C tests/host
 run_swap_meta_host run_swap_core_host run_swap_engine_host run_phase4_release_host
@@ -349,12 +390,14 @@ clang++ -mcmodel=large
 
 ## 七、技术债务明细
 
+> 核对基准：2026-12-27 / `bug-deal` @ `051f3df9` 受跟踪清单；旧项保留编号并在原处标注当前状态。
+
 1. **`-fno-use-cxa-atexit`** — 禁用全局析构，内核不优雅退出，只有 panic。
 2. **`PRINT_OUT` 宏** — 控制 kout 输出的条件编译开关，某些模块有、某些模块没有，未统一。
 3. **`#include <efi.h>`** — 某些内核模块直接引用 EFI 头，耦合了 init 世界的 ABI。
-5. **`src/include/init/` vs `src/include/arch/x86_64/init/`** — 边界模糊，两边都有同层头文件。
-6. **`outsbmodules/tinySTL`** — 疑似不活跃，待设计方决定是否移除。
-7. **`src/fs/` 已消失但旧文档仍引用** — initramfs 代码实际在 `include/initramfs/` 与 `src/init/`。
+5. **（2026-12-27 核对）init 头位置** — `src/include/init/` 是 init.elf 唯一头目录（含 `core_hardwares/`、`Interrupt_system/`、`util/`、`ravenfs/`）；`src/include/arch/x86_64/init/` 在当前受跟踪树不存在，旧“两套 init 头”说法作废。
+6. **（2026-12-27 核对）`outsbmodules/tinySTL`** — 当前 `outsbmodules/` 仅含 `gnu-efi` submodule，没有 tinySTL 目录，不再列为待移除项。
+7. **（2026-12-27 更正）`src/fs/` 现役** — `src/fs/bdev/`、`src/fs/tmpfs/`、`src/fs/rfs_kshell/` 均受跟踪并编入 kernel.elf（见根 `CMakeLists.txt` 的 `src/fs/*` 子目录）；initramfs 格式/查找代码在 `src/include/initramfs/` 与 `src/init/initramfs_lookup.cpp`。旧“`src/fs/` 已消失”说法作废。
 
 ---
 
