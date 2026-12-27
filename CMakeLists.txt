@@ -47,24 +47,15 @@ ExternalProject_Add(
 # =====================================================
 # PlayOS UEFI Bootloader (EDK2)
 # =====================================================
-set(PLAYOSLOADER_DIR    ${CMAKE_SOURCE_DIR}/../edk2/PlayOSLoaderPkg)
-set(PLAYOSLOADER_OUT
-    ${PLAYOSLOADER_DIR}/BUILD/DEBUG_GCC5/X64/PlayOSLoaderPkg/PlayOSLoaderPkg/DEBUG/PlayOSLoaderPkg.efi)
-
-# 计算 edk2 根目录相对 cmake 源目录的路径（用于 source edksetup.sh）
-get_filename_component(EDK2_DIR ${CMAKE_SOURCE_DIR}/../edk2 ABSOLUTE)
-
-# 用 add_custom_command 将 bootloader 的输出与源文件绑定
-add_custom_command(
-    OUTPUT  ${PLAYOSLOADER_OUT}
-    COMMAND ${CMAKE_SOURCE_DIR}/scripts/build_bootloader.sh ${EDK2_DIR}
-
-    COMMENT "Building PlayOS UEFI bootloader"
-    WORKING_DIRECTORY ${EDK2_DIR}
-)
-
+# build_image.sh 持有树锁和 loader 共享锁后单独请求此目标。
+# 每次交给 EDK2 判断源码增量；共享 EFI 由外部工程管理，不能用它的
+# 存在与否跳过构建，也不能让本树的 clean 删除它。
+get_filename_component(EDK2_DIR "${CMAKE_SOURCE_DIR}/../edk2" ABSOLUTE)
 add_custom_target(playos_loader
-    DEPENDS ${PLAYOSLOADER_OUT}
+    COMMAND "${CMAKE_SOURCE_DIR}/scripts/build_bootloader.sh" "${EDK2_DIR}"
+    COMMENT "Building PlayOS UEFI bootloader"
+    WORKING_DIRECTORY "${EDK2_DIR}"
+    VERBATIM
 )
 
 # ── 内核符号表（ksym v2，kernel-only）──────────────────────────
