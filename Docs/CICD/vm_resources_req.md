@@ -211,3 +211,24 @@ run-mmap-mt.sh}`、`dev_tools/tcg-trace/tcg-trace.sh`、`dev_tools/kvm-run/kvm-r
 三个脚本都默认从 `vm_resources/A.qcow2` 经 `vm_stage_disk.sh` 派生工作副本，
 并在装盘后通过 `vm_qemu_args.py` 生成机器参数；不原地写母版，也不各自手写
 QEMU 设备参数。
+
+### 6.4 启动脚本结果行契约（离线解析）
+
+`run-ci.sh` 与 `tcg-trace.sh` 的职责不同，禁止用同一条规则套两者：`run-ci.sh`
+没有 `--stop-on` 匹配阶段，成功行不写 `REASON`；`tcg-trace.sh` 的 `REASON` 是停止
+判据，只有 `MATCH` 且实际命中预期锚点、无故障/超时才算通过。
+
+| 入口 | 行/退出码 | 必填字段与解析条件 |
+|---|---|---|
+| `run-ci.sh` | 成功：退出 `0` + `^RESULT=PASS ACCEL=(tcg\|kvm) CMDS=.+ OUTDIR=.+$` | `ACCEL`、非空 `CMDS`、非空 `OUTDIR`；无 `REASON` 字段，不得要求 `REASON=MATCH` |
+| `run-ci.sh` | 失败：退出 `1` + `^RESULT=FAIL ACCEL=(tcg\|kvm) REASON=.+ CMDS=.+ OUTDIR=.+$` | `REASON` 为非空说明（可含空格）；退出码与 `RESULT` 不符即拒绝 |
+| `run-ci.sh` | 环境/构建/用法问题 `2`，或用法错误 | 可能没有 `RESULT=` 行；不得把缺行当成功 |
+| `tcg-trace.sh` | 每个完成样本一条 `^TAG=` 行，字段顺序固定：`TAG= RESULT= REASON= ELAPSED= TRACE= LINES= SERIAL= VMCORE= CORE=` | 取 `grep '^TAG='`（失败时后面还有 `>>> 抓到样本:`，别用 `tail -1`）；缺字段拒绝 |
+| `tcg-trace.sh` | 成功：退出 `0` 且全部 `TAG=` 行 `RESULT=BOOT_OK` 或 `KSHELL` 且 `REASON=MATCH` | `KSHELL` 仅在显式 `--stop-on` 命中 `##KSH_READY##` 时成立；仅 `RESULT` 匹配但 `REASON=TIMEOUT` 等一律拒绝 |
+| `tcg-trace.sh` | 失败：退出 `10`（或取证跳过 `11`；环境/读取 `2`）且 `RESULT` 为 `PANIC/FAULT/HANG/SIZECAP/EARLY_EXIT/NOISE/CONFLICT/SYNC_PASS/SYNC_FAIL/NO_ANCHOR/WRONG_STOP/READ_ERROR` | 退出码与 `RESULT` 必须同向；`RESULT=BOOT_OK/KSHELL` 但退出非 `0` 拒绝 |
+| `tcg-trace.sh` | `--selfcheck` 单独运行 | 只输出 `SELFCHECK=PASS/FAIL`（退出 `0/1`），不是启动验收结论 |
+
+离线回归（合成标记/结果行，不启动 QEMU/SpDB）：
+`bash dev_tools/tcg-trace/test-results.sh`（停止判定/退出码）与
+`bash dev_tools/tcg-trace/test-output-contract.sh`（两种入口的结果行解析）。
+`tcg-trace.sh` 的判定优先级与取证模式见 `Docs/Debug/TCG_TRACE_ARSENAL.md` §3.1。

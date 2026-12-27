@@ -51,7 +51,7 @@
 
 | 工具 | 角色 |
 |---|---|
-| `scripts/run/tcg-trace.sh` | 抓取总控：build_image → 装 A 盘工作副本 → 单次/连跑 · 停止判据 · 转储编排 |
+| `scripts/run/tcg-trace.sh` | 抓取总控：build_image → 装 A 盘工作副本 → 单次/连跑 · 停止判据 · 转储编排；`trace-result.sh` 负责判定，`test-results.sh` 离线回归 |
 | `qmp-dump-vmcore.py` | 官方 vmcore（QMP `dump-guest-memory`）→ `.vmcore`(+`.regs`) |
 | `vmcore-mkcore.py` | `.vmcore` → **虚拟视角** `.core`（GDB 可读） |
 | `trace-sym.py` | `.trace` → 符号 + **源码行批注**日志 |
@@ -69,7 +69,7 @@
 再 `scripts/vm_stage_disk.sh` 派生 A 盘工作副本，然后经 `scripts/vm_qemu_args.py`
 读 `vm_resources/machine.cfg` 起 TCG QEMU；叠加 `-D/-d trace`；默认
 `kshell.frontend=0`（不起 kshell），轮询串口，命中停止判据 / 超时 / 超帽即停；
-`--repeat` 连跑到抓到异常样本。
+`--strict`（默认）逐轮严格验收、首个失败即停，`--forensic` 按下方规则跳过非目标轮继续 `--repeat`。
 
 | 参数 | 说明 |
 |---|---|
@@ -77,15 +77,17 @@
 | `--tag NAME` | 样本名（默认 `trace`）|
 | `--timeout SEC` | 单次墙钟上限（默认 90，超时判 `HANG`）|
 | `--cap-gb N` | trace 体积帽（默认 3GB，超帽判 `SIZECAP`）|
-| `--stop-on RE` | 串口命中即停正则（**默认 `PANIC\|##KSH_ABSENT##\|#WF#\|#TB#`**）|
-| `--repeat N` | 连跑 N 次（样本名补零 `tag01…`），抓到**任一异常样本**即停 |
+| `--strict` | 默认。自动验收，每轮都须命中正常终点，首个失败即停 |
+| `--forensic` | 取证。允许跳过非目标样本继续 `--repeat`；有跳过的批次仍返回非零 |
+| `--stop-on RE` | 串口命中即停正则（**默认 `PANIC\|##KSH_ABSENT##\|#WF#\|#TB#`**）；见下方对实际命中文本的要求 |
+| `--repeat N` | 连跑正整数 N 次（多轮样本名补零 `tag01…`） |
 | `--base DIR` | 仓库布局根（默认 `~/PS_git/OS_pj_uefi`）|
 | `--dump-always` | 连正常样本也转储（基线用）|
 | `--dump-fault-only` | 仅对 guest 首爆冻结（`RESULT=FAULT`）转储（避开 AP 类噪声 panic）|
-| `--skip-noise-re RE` | 串口命中该正则的样本判 `NOISE`：**不转储、不算异常、连跑继续**（用于 12× 等高压下顶出的 AP 启动 IPI 超时等假阳性）|
+| `--skip-noise-re RE` | 标记非目标噪声；只有 `--forensic` 可据此跳过并继续采样（如 AP 启动 IPI 超时）。故障分类保留 |
 | `--dump-vmcore` | 异常停止时抓官方 vmcore → `<tag>.vmcore`(+`.vmcore.regs`) |
 | `--mkcore` | 在 vmcore 基础上合成虚拟视角 core → `<tag>.core`(+`.map-report.txt`)（隐含 `--dump-vmcore`）|
-| `--selfcheck` | 只校验 `QEMU_BIN` 是否带 ioport80 魔法断点补丁（不启动 VM）；`SELFCHECK=PASS/FAIL` |
+| `--selfcheck` | 用小型 QEMU 探针校验 ioport80 魔法断点补丁，无需构建 SparrowOS；`SELFCHECK=PASS/FAIL`，退出 0/1 |
 | `-h\|--help` | 用法 |
 
 **环境变量**：`SMP`（默认 6；覆盖 machine.cfg 的 smp）·
@@ -101,22 +103,44 @@ GS/GDT 指纹，故分类/取证照常，只砍大落盘。用于量化「观测
 **停止判据（任一命中即停）**：串口命中 `--stop-on` / 串口 `#WF#` 或 `#TB#`（guest 冻结记号，
 独立于 `--stop-on`；`#WF#` = 异常首爆冻结，`#TB#` = 测试分支计划截停，见 `dev_tools/wraith/`）/
 QMP 观测到 `STOP`（guest 冻结，经 `qmp-wait-stop.py`）/ 超时 / trace 超帽。
-对应 `REASON` = `MATCH` / `MAGICBP` / `MAGICBP` / `TIMEOUT` / `SIZECAP`。
+对应 `REASON` = `MATCH` / `MAGICBP` / `MAGICBP` / `TIMEOUT` / `SIZECAP`；
+QEMU 自行退出为 `EXIT`。`MATCH` 只说明 `--stop-on` 命中，命中 `PANIC` 也会有 `MATCH`。
 
-**`RESULT` 分类**：`BOOT_OK`（默认无 shell 前端正常跑完，串口锚点
-`##KSH_ABSENT##`）· `KSHELL`（若显式覆写到了启用 shell 的配置，正常到提示符）·
-`PANIC` · `FAULT`（guest 冻结：`#WF#`/`#TB#` 经魔法断点，见 §3.4）·
-`HANG`（无 panic 无正常终点）· `SIZECAP`（风暴到帽）·
-`NOISE`（命中 `--skip-noise-re`，非目标）· `OTHER`。
+**启动判定**（`--strict` / `--forensic` 共用）：记录停止轮第一次正则命中的文本，
+转储前预判，QEMU 回收后用完整串口复判。只有 `REASON=MATCH` 且实际命中文本**恰为**
+`##KSH_ABSENT##`（默认 `RESULT=BOOT_OK`）或 `##KSH_READY##`（启用 shell 时显式
+`--stop-on '##KSH_READY##|PANIC'`，`RESULT=KSHELL`），完整串口也含该锚点，且无以下
+否决条件，才能通过。自定义停点之后才打印的锚点不能补票；宽泛正则请留给取证。
+
+| 优先级（从上到下） | `RESULT` |
+|---|---|
+| `MAGICBP`、QMP 停止标志、串口 `#WF#` / `#TB#` | `FAULT` |
+| 串口 `PANIC`、`##SYNC_FAIL` | `PANIC`、`SYNC_FAIL` |
+| `TIMEOUT`、`SIZECAP` 或 trace 达帽 | `HANG`、`SIZECAP` |
+| QEMU 自行退出 | `EARLY_EXIT` |
+| 命中噪声正则 | `NOISE` |
+| 两种启动锚点同时出现、专项同步测试终点 | `CONFLICT`、`SYNC_PASS`（仅记录专项结果） |
+| 无正常启动锚点、实际停点与日志锚点不符（原 `OTHER` 等） | `NO_ANCHOR`、`WRONG_STOP` |
 
 **转储门控**（决定哪种结局才转储）：`--dump-always` ⇒ 一律；
-`--dump-fault-only` ⇒ 仅 `FAULT`；否则 ⇒ 除 `BOOT_OK/KSHELL/OTHER/NOISE` 外都转。
+`--forensic` 跳过的样本不转；`--dump-fault-only` ⇒ 仅 `FAULT`；否则 ⇒ 除
+`BOOT_OK/KSHELL/NO_ANCHOR/WRONG_STOP/EARLY_EXIT/NOISE` 外的异常样本都转。转储决定只依据当时已有的证据。
 ⚠️ `-qmp` 只在 **`--dump-vmcore`** 时才挂（避免给非转储轮多挂一个 chardev 扰动 TCG 交织）。
 
 **产出**：`<tag>.trace`（QEMU `-D`）· `<tag>.serial`（串口）· 视选项另有
 `<tag>.vmcore`(+`.regs`) / `<tag>.core`(+`.map-report.txt`)。
-末行结构化输出：`TAG= RESULT= REASON= ELAPSED= TRACE= LINES= SERIAL= VMCORE= CORE=`。
-**退出码**：`0` = 正常（BOOT_OK/KSHELL/OTHER）；`10` = 抓到异常样本（PANIC/FAULT/HANG/SIZECAP）。
+每个完成的样本在 stdout 输出一条 `^TAG=` 行，成功、失败都含以下字段（顺序固定）：
+`TAG= RESULT= REASON= ELAPSED= TRACE= LINES= SERIAL= VMCORE= CORE=`。`VMCORE`、`CORE`
+未转储时为 `-`。自动验收取脚本自身退出码，要求 **0 且恰好 N 条记录全部符合预期的
+`RESULT` + `REASON=MATCH`**（默认 N=1）。缺行、缺字段、仅有 `SELFCHECK=PASS` 均不通过。
+
+**退出码**：`0` = 全部通过；`10` = 首个未通过的样本，停止连跑；`11` = 仅取证模式，
+至少一轮因 `NO_ANCHOR`、`WRONG_STOP`、`EARLY_EXIT` 或噪声过滤被跳过，继续连跑，后续通过也保留 `11`，
+后续未过滤的失败返回 `10`。过滤命中故障时仍输出具体故障。`2` = 构建、资源或读取错误，
+可能没有样本行；有行时读取错误为 `RESULT=READ_ERROR`（轮询读取失败时 `REASON=READ_ERROR`）。
+用法错误返回 `1`。离线回归（合成标记/结果行，不启动 QEMU）：
+`bash dev_tools/tcg-trace/test-results.sh`（停止判定/退出码）与
+`bash dev_tools/tcg-trace/test-output-contract.sh`（结果行解析契约）。
 
 ### 3.2 `qmp-dump-vmcore.py` —— 官方 vmcore（唯一内存路径）
 
