@@ -211,13 +211,19 @@ scripts/run/run-ci.sh --accel kvm --cmd 'meminfo'
 # TCG 冒烟/取证（默认无 kshell；正常 RESULT=BOOT_OK REASON=MATCH）
 scripts/run/tcg-trace.sh --timeout 60
 
+# 离线判定/结果行解析回归（合成标记，不启动 QEMU/SpDB）
+bash dev_tools/tcg-trace/test-results.sh
+bash dev_tools/tcg-trace/test-output-contract.sh
+
 # FPU/向量指令静态检查
 dev_tools/fpu-vector-check/check.sh
 ```
 
-判据纪律：串口锚点才有权威性——启用 shell 时看 `##KSH_READY##`，
-无 shell 的 TCG 取证看 `##KSH_ABSENT##`；`RESULT=PASS` / `RESULT=BOOT_OK`
-必须配 `REASON=MATCH`。详见 `Docs/CONSTITUTION.md` §八。
+判据纪律：串口锚点才有权威性——`run-ci.sh` 必须通过 `##KSH_READY##`、SpDB
+`help` 探通和全部 `--cmd` 且无 `PANIC`，退出 0 时为 `RESULT=PASS`（无 `REASON`
+字段，不虚构匹配阶段）；`tcg-trace.sh` 自动验收必须退出 0、`RESULT=BOOT_OK|KSHELL`
+且 `REASON=MATCH`（默认锚点 `##KSH_ABSENT##`）。两者字段与退出码契约分别见
+`Docs/CICD/vm_resources_req.md` §6.4 与 `Docs/Debug/TCG_TRACE_ARSENAL.md` §3.1。
 
 ---
 

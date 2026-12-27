@@ -17,6 +17,7 @@ scripts/run/tcg-trace.sh --forensic --tag w --repeat 40 --timeout 40 --dump-vmco
 
 # 离线测试（不启动 QEMU）
 bash dev_tools/tcg-trace/test-results.sh
+bash dev_tools/tcg-trace/test-output-contract.sh
 
 # 挑出有价值的样本后再做高质处理：
 dev_tools/tcg-trace/vmcore-mkcore.py w01.vmcore w01.serial --kernel kernel.elf \

@@ -138,8 +138,9 @@ QEMU 自行退出为 `EXIT`。`MATCH` 只说明 `--stop-on` 命中，命中 `PAN
 至少一轮因 `NO_ANCHOR`、`WRONG_STOP`、`EARLY_EXIT` 或噪声过滤被跳过，继续连跑，后续通过也保留 `11`，
 后续未过滤的失败返回 `10`。过滤命中故障时仍输出具体故障。`2` = 构建、资源或读取错误，
 可能没有样本行；有行时读取错误为 `RESULT=READ_ERROR`（轮询读取失败时 `REASON=READ_ERROR`）。
-用法错误返回 `1`。离线回归（合成标记，不启动 QEMU）：
-`bash dev_tools/tcg-trace/test-results.sh`。
+用法错误返回 `1`。离线回归（合成标记/结果行，不启动 QEMU）：
+`bash dev_tools/tcg-trace/test-results.sh`（停止判定/退出码）与
+`bash dev_tools/tcg-trace/test-output-contract.sh`（结果行解析契约）。
 
 ### 3.2 `qmp-dump-vmcore.py` —— 官方 vmcore（唯一内存路径）
 

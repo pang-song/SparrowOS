@@ -18,8 +18,13 @@
 #                               [--cmd 'kshell command'] [--cmd ...]
 #   环境: SPDB_SOCKET 由脚本内部设置；QEMU_BIN 可覆盖
 #
-# 退出码: 0 PASS / 1 FAIL（命令或串口断言失败）/ 2 环境/构建问题
-# 末行:   RESULT=PASS|FAIL ACCEL=... CMDS=... OUTDIR=...
+# 退出码: 0 PASS / 1 FAIL（命令或串口断言失败）/ 2 环境/构建/用法问题（可能无 RESULT 行）
+# 成功行: RESULT=PASS ACCEL=<tcg|kvm> CMDS=<cmds> OUTDIR=<dir>
+# 失败行: RESULT=FAIL ACCEL=<tcg|kvm> REASON=<原因> CMDS=<cmds> OUTDIR=<dir>
+# 解析:   取 stdout 的 ^RESULT= 行并核对退出码；仅 0 + RESULT=PASS 判通过。
+#         本脚本不做 stop-on 匹配，通过行没有 REASON，不要求也不虚填 REASON=MATCH。
+#         失败行的 REASON 是非空说明文字；缺字段、退出码不符一律拒绝。
+#         离线解析回归: bash dev_tools/tcg-trace/test-output-contract.sh
 # =============================================================================
 set -uo pipefail
 

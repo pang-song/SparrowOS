@@ -13,6 +13,6 @@
 | `postmortem` | 崩溃/pmsg 事后渲染与 pmcore 工具 | `run.sh` / 子目录 README | 无 | `selftest.py` | 主干（取证） |
 | `spdb` | 三端同源远程控制（spdbd / spdb-run / spdb-emu） | `CMakeLists.txt` + `selftest.sh` | g++/CMake | `selftest.sh` | 主干（`run-ci.sh` 构建） |
 | `spdb-tester` | SPDB 对端测试器 | `CMakeLists.txt` + `selftest.sh` | g++/CMake | `selftest.sh` | 专项 |
-| `tcg-trace` | QEMU TCG 时序取证、QMP/vmcore 辅助 | `scripts/run/tcg-trace.sh` 调用 | python3 / QEMU / patched QEMU 视用法 | 无（待补） | 主干（`tcg-trace.sh` 调用） |
+| `tcg-trace` | QEMU TCG 时序取证、QMP/vmcore 辅助；离线判定/结果行契约回归 | `scripts/run/tcg-trace.sh` 调用 | python3 / QEMU / patched QEMU 视用法 | `test-results.sh` / `test-output-contract.sh`（不启动 QEMU） | 主干（`tcg-trace.sh` 调用） |
 | `vmcore-inspect` | vmcore 检视工具 | `CMakeLists.txt` | g++/CMake | 无（待补） | 专项 |
 | `wraith` | 调度器截停后栈检查 | `stackcheck.sh` | python3 | 无（待补） | 专项 |
