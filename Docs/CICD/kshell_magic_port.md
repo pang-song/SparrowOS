@@ -6,7 +6,7 @@
 > ⚠ **2026-12-18 起本文的启动脚本入口已整体退役**（`dev_tools/kshell-ci/run-ci.sh`、
 > `run-script.sh`、`dev_tools/tcg-trace/tcg-trace.sh` 等已删除）。启动脚本只留
 > `kernel/scripts/run/{run-ci.sh,tcg-trace.sh,human_launch.sh}`；默认 CI 走
-> `run-ci.sh` 的 SPDB_NET + e1000e + `.tmt`，human 走 `human_launch.sh`。
+> `run-ci.sh` 的 SPDB_NET + e1000e 命令面冒烟（`--cmd`），human 走 `human_launch.sh`。
 > 本文仅保留 magic-bp 协议/`kshell_ci_driver.py` 与 patched QEMU 的历史说明，
 > 需要逐条 gdb 注入时自行按本文手工组装（不再有现成启动脚本）。
 

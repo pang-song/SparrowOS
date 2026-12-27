@@ -2,7 +2,7 @@
 # =============================================================================
 # scripts/run/human_launch.sh — 人类测试启动路径（前身为 ../VMtest.sh）
 #
-# 固定顺序：build_image → 装进 A 盘工作副本 → 起 QEMU（日志走 stdout）。
+# 固定顺序：build_image → kernel ELF 必检 → 装进 A 盘工作副本 → 起 QEMU（日志走 stdout）。
 #   · 配置硬编码：configs/human_launch.boot.cfg + configs/human_launch.initramfs.json
 #   · 模式：Debug  = TCG (-cpu max,+x2apic) + gdb 桩 (-s -S) + QEMU 日志；
 #           Release= 有 /dev/kvm 则 KVM，否则退回 TCG；不接 gdb。
@@ -38,6 +38,12 @@ echo "[human_launch] build_image (human_launch configs) → $OUT"
 for f in "$OUT/initramfs.img" "$OUT/init.elf" "$OUT/PlayOSloader.efi"; do
     [ -f "$f" ] || { echo "错误: 缺少构建产物 $f" >&2; exit 2; }
 done
+
+# ── 1b) 启动前 kernel.elf 必检（宪法 §1.2 / §3.4.2）──────────────
+echo "[human_launch] kernel ELF preflight"
+if ! "$REPO/dev_tools/elf-preflight/check.sh" "$REPO/build/kernel/kernel.elf"; then
+    echo "[human_launch] kernel ELF preflight failed" >&2; exit 2
+fi
 
 # ── 2) 虚拟机资源（首次自动初始化）─────────────────────────────
 if [ ! -f "$A_BASE" ] || [ ! -f "$MACHINE_CFG" ] || [ ! -f "$VM_RES/OVMF.fd" ]; then

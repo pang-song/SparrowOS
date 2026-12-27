@@ -2,8 +2,8 @@
 # =============================================================================
 # scripts/run/run-ci.sh — 默认 CI 启动器（e1000e + SPDB_NET 命令面冒烟）
 #
-# 固定顺序：卫生检查 → build_image → 装进 A 盘工作副本 → 起 spdbd / QEMU
-# 推送命令并等 RunEnd。
+# 固定顺序：卫生检查 → build_image → kernel ELF 必检 → 装进 A 盘工作副本 →
+# 起 spdbd / QEMU 推送命令并等 RunEnd。
 #   · 配置硬编码：configs/run-ci.boot.cfg + configs/run-ci.initramfs.json
 #   · 默认 CI 手段与实体机同源：SPDB_NET (kshell.frontend=2) + e1000e；
 #     QEMU 侧用 -netdev socket 接到宿主 spdbd，无需 root / 网卡权限。
@@ -82,6 +82,12 @@ echo "[run-ci] build_image (run-ci configs) → $OUT"
 for f in "$OUT/initramfs.img" "$OUT/init.elf" "$OUT/PlayOSloader.efi"; do
   [ -f "$f" ] || { echo "missing build artifact: $f" >&2; exit 2; }
 done
+
+# ── 1b) 启动前 kernel.elf 必检（宪法 §1.2 / §3.4.2）──────────────
+echo "[run-ci] kernel ELF preflight"
+if ! "$REPO/dev_tools/elf-preflight/check.sh" "$REPO/build/kernel/kernel.elf"; then
+  echo "[run-ci] kernel ELF preflight failed" >&2; exit 2
+fi
 
 # ── 2) 虚拟机资源（首次自动初始化）─────────────────────────────
 if [ ! -f "$A_BASE" ] || [ ! -f "$MACHINE_CFG" ] || [ ! -f "$VM_RES/OVMF.fd" ]; then

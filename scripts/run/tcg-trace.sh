@@ -2,7 +2,7 @@
 # =============================================================================
 # scripts/run/tcg-trace.sh — TCG + trace 取证启动器（默认不带 kshell）
 #
-# 固定顺序：build_image → 装进 A 盘工作副本 → 起 TCG QEMU 抓 trace。
+# 固定顺序：build_image → kernel ELF 必检 → 装进 A 盘工作副本 → 起 TCG QEMU 抓 trace。
 #   · 配置硬编码：configs/tcg-trace.boot.cfg + configs/tcg-trace.initramfs.json
 #   · 默认 kshell.frontend=0（不启用 kshell），专抓 TCG 时序相关崩溃/竞态；
 #     正常完成锚点 = 串口 `##KSH_ABSENT##`（kernel 在无 shell 前端时直写 COM1），
@@ -124,6 +124,12 @@ echo "[tcg-trace] build_image (tcg-trace configs) → $OUT"
 for f in "$OUT/initramfs.img" "$OUT/init.elf" "$OUT/PlayOSloader.efi"; do
   [ -f "$f" ] || { echo "missing build artifact: $f" >&2; exit 2; }
 done
+
+# ── 1b) 启动前 kernel.elf 必检（宪法 §1.2 / §3.4.2）──────────────
+echo "[tcg-trace] kernel ELF preflight"
+if ! "$REPO/dev_tools/elf-preflight/check.sh" "$KERNEL_ELF"; then
+  echo "[tcg-trace] kernel ELF preflight failed" >&2; exit 2
+fi
 
 # ── 2) 虚拟机资源（首次自动初始化）─────────────────────────────
 if [ ! -f "$VM_RES/A.qcow2" ] || [ ! -f "$MACHINE_CFG" ] || [ ! -f "$VM_RES/OVMF.fd" ]; then

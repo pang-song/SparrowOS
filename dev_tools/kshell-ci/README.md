@@ -22,6 +22,19 @@
 `scripts/kshell/tmpfs_smoke.txt`）与 `tmpfs_test_spdb.py` 整体退役删除；`run-ci.sh`
 改为通用 SPDB 命令面冒烟（`--cmd`，默认 `meminfo`）。
 
+## 当前验收入口（`.tmt` 退役后）
+
+- **默认冒烟**：`scripts/run/run-ci.sh --accel tcg|kvm`，可重复 `--cmd '<kshell command>'`
+  （默认 `meminfo`），走 SPDB_NET + e1000e；
+- **适用断言**：串口 `##KSH_READY##` → `spdb-run --strict` 探通 `help` 且输出非空 →
+  每条 `--cmd` 的 `spdb-run` 退出码 0 → 串口全程无 `PANIC`；成功末行
+  `RESULT=PASS ACCEL=... CMDS=... OUTDIR=...`（失败 `RESULT=FAIL`，退出码 0/1/2）；
+  它证明启动链路与命令面可用，不替代具体功能场景；
+- **功能回归入口**：用多条 `--cmd` 传入对应功能命令/验收序列（例如
+  `scripts/run/run-ci.sh --accel tcg --cmd 'ls /' --cmd 'meminfo'`）；`scripts/kshell/*.txt`
+  仍是 SCRIPT 前端/人工脚本留档，不由 `run-ci.sh` 自动喂入；纯逻辑回归走
+  `tests/host/` 宿主单测。
+
 ## 旧 magic-bp 驱动提示
 
 `kshell_ci_driver.py` 需要 patched QEMU（`outb(0xDB)` 触发 `vm_stop`）与 gdb 远端桩
