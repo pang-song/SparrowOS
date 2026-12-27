@@ -10,6 +10,8 @@
 # 纪律：
 #   · 同一棵项目树同一时刻只允许一个构建（<repo>/.build.lock，flock -n，fail-fast）；
 #   · loader 来自共享的 ../edk2，额外持 <edk2>/.sparrow-loader.lock；
+#     在共享锁内先把 loader 快照到本树 build/loader_snapshot/，解锁后只发布
+#     这份快照；--no-build 只读取既有快照，不读共享输出、也不取 loader 锁；
 #   · 所有路径参数必须绝对；默认值由本脚本合成绝对路径。
 #
 # 用法：
@@ -34,6 +36,8 @@ OUT_DEFAULT="$REPO/out/human"
 BUILDER_V2="$BUILD_DIR/host_tools/initramfs_builder/initramfs-builder-v2"
 EDK2_DIR="$(cd "$REPO/../edk2" 2>/dev/null && pwd -P || true)"
 LOADER_OUT="$EDK2_DIR/PlayOSLoaderPkg/BUILD/DEBUG_GCC5/X64/PlayOSLoaderPkg/PlayOSLoaderPkg/DEBUG/PlayOSLoaderPkg.efi"
+# 本树私有快照：共享锁内从 LOADER_OUT 复制，后续发布只读这里。
+LOADER_SNAPSHOT="$REPO/build/loader_snapshot/PlayOSloader.efi"
 
 BOOT_CFG=""
 MMAP_MT_CFG=""
@@ -48,7 +52,7 @@ warn() { echo "[build_image] warning: $*" >&2; }
 die()  { echo "[build_image] error: $*" >&2; exit 1; }
 
 usage() {
-    sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 need_abs() {
@@ -192,8 +196,18 @@ if [ "$DO_BUILD" = 1 ]; then
     trap 'flock -u "$LOADER_FD" 2>/dev/null || true; flock -u "$LOCK_FD" 2>/dev/null || true' EXIT
     log "build UEFI loader (../edk2)"
     cmake --build "$BUILD_DIR" --target playos_loader
+
+    # 共享输出 ../edk2/... 可能被另一棵树在下一次构建时覆盖；在本树持有的
+    # loader 共享锁内取快照到 build/loader_snapshot/，之后所有发布只认快照。
+    need_file "$LOADER_OUT"
+    mkdir -p "$(dirname "$LOADER_SNAPSHOT")"
+    TMP_LOADER_SNAPSHOT="$LOADER_SNAPSHOT.tmp.$$"
+    cp "$LOADER_OUT" "$TMP_LOADER_SNAPSHOT"
+    mv -f "$TMP_LOADER_SNAPSHOT" "$LOADER_SNAPSHOT"
+    log "snapshot UEFI loader -> $LOADER_SNAPSHOT"
     flock -u "$LOADER_FD"
     exec {LOADER_FD}>&-
+    trap 'flock -u "$LOCK_FD" 2>/dev/null || true' EXIT
 
     # ── userland：独立 CMake 工程（flag 世界与 kernel 隔离）────────
     # 为什么必须在这里构建：initramfs 打包引用 build/userland-<gen>/*，
@@ -213,8 +227,13 @@ for f in "$BUILD_DIR/kernel.elf" "$BUILD_DIR/init.elf" \
          "$BUILD_DIR/panic.elf" "$BUILD_DIR/ksym_kernel.ksym"; do
     need_file "$f"
 done
-[ -n "$EDK2_DIR" ] || die "找不到 ../edk2"
-need_file "$LOADER_OUT"
+if [ ! -f "$LOADER_SNAPSHOT" ]; then
+    if [ "$DO_BUILD" = 1 ]; then
+        die "loader 快照缺失：$LOADER_SNAPSHOT"
+    else
+        die "--no-build 只读取本树既有 loader 快照，但 $LOADER_SNAPSHOT 不存在；先不带 --no-build 跑一次构建"
+    fi
+fi
 
 # ── blob：固定落到 var/boot.cfg.blob，config 必须引用这个路径 ──
 BLOB="$REPO/var/boot.cfg.blob"
@@ -259,7 +278,7 @@ cp "$BUILD_DIR/init.elf" "$TMP_INIT"
 mv -f "$TMP_INIT" "$OUT_DIR/init.elf"
 
 TMP_LOADER="$OUT_DIR/.PlayOSloader.efi.$$"
-cp "$LOADER_OUT" "$TMP_LOADER"
+cp "$LOADER_SNAPSHOT" "$TMP_LOADER"
 mv -f "$TMP_LOADER" "$OUT_DIR/PlayOSloader.efi"
 
 log "done"
