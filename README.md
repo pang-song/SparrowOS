@@ -201,7 +201,7 @@ scripts/run/human_launch.sh Release
 ## 5. 测试与验证入口
 
 ```bash
-# 宿主单测（宿主编译器；产物在 build*/，不受内核工具链约束）
+# 宿主单测（宿主编译器；对象/依赖/可执行文件在 build/hosttests/，不受内核工具链约束）
 make -C tests/host run_abi_layout run_vfs_host run_tmpfs_host
 
 # TCG/KVM CI（SPDB_NET 命令面冒烟；先跑卫生检查 preflight）
