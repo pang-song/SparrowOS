@@ -6,7 +6,7 @@ BIN_DIR = $(HOST_BUILD_DIR)/bin
 HOST_OBJ_DIR = $(OBJ_DIR)/tests/host
 SRC_OBJ_DIR = $(OBJ_DIR)/src
 HOST_TOOLS_OBJ_DIR = $(OBJ_DIR)/host_tools
-BASE_FLAGS = -g -O2 -pthread -I../../src/include -I/usr/include/efi -Wno-return-type -Wno-multichar -Wno-unused-parameter -Werror=class-memaccess
+BASE_FLAGS = -g -O2 -pthread -I../../src/include -I/usr/include/efi -Wno-return-type -Wno-multichar -Wno-unused-parameter -Werror=class-memaccess -MMD -MP
 CXXFLAGS = $(BASE_FLAGS) -Wno-unused-variable
 VMSTAT_OBJ = $(SRC_OBJ_DIR)/memory/vm_stat.o
 LDFLAGS = -lpthread
@@ -98,7 +98,7 @@ $(BIN_DIR)/vprintkv2_test: $(VK2_OBJS)
 	$(CXX) -o $@ $(VK2_OBJS) $(LDFLAGS)
 
 # exec_log_slice_test — kshell_v2 业务日志切片发烟测试（链表 + vprintkv2）
-# ../../src/log/exec_log_slice.o 走上面的 ../../src/log/%.o 模式规则（CXXFLAGS）
+# $(SRC_OBJ_DIR)/log/exec_log_slice.o 走上面的 $(SRC_OBJ_DIR)/log/%.o 模式规则（CXXFLAGS）
 $(HOST_OBJ_DIR)/exec_log_slice_test.o: exec_log_slice_test.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -O0 -c -o $@ $<
@@ -196,7 +196,7 @@ clean:
 # 依赖：真源 ../../src/console/shell_screen.cpp + primitive_gop.cpp；shims/ 掩盖内核重量级头；
 #       ss_gop_stubs.cpp 补 ksetmem_*；assets/ 由 font_packer.py 生成。
 SS_FLAGS = -g -O2 -pthread -Ishims -I../../src/include -I/usr/include/efi \
-           -Wno-return-type -Wno-multichar -Wno-unused-parameter -Wno-unused-variable
+           -Wno-return-type -Wno-multichar -Wno-unused-parameter -Wno-unused-variable -MMD -MP
 ../../src/console/assets/unifont_plane0.bin:
 	python3 ../../src/console/assets/font_packer.py -o ../../src/console/assets
 $(HOST_OBJ_DIR)/shell_screen_host_test.o: shell_screen_host_test.cpp ../../src/console/assets/unifont_plane0.bin
@@ -341,10 +341,10 @@ run_pcie_type0_bars: $(BIN_DIR)/pcie_type0_bars_test
 #   run_text_cfg_asan   : ASan+UBSan 版（随机变异输入查越界）
 # ────────────────────────────────────────────────────────────────
 TCF_FLAGS = $(CXXFLAGS) -std=c++23 -O1
-$(SRC_OBJ_DIR)/boot_cfg_parser/text_cfg.o: ../../src/boot_cfg_parser/text_cfg.cpp ../../src/include/util/text_cfg.h
+$(SRC_OBJ_DIR)/boot_cfg_parser/text_cfg.o: ../../src/boot_cfg_parser/text_cfg.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(TCF_FLAGS) -c -o $@ $<
-$(HOST_OBJ_DIR)/text_cfg_test.o: text_cfg_test.cpp ../../src/include/util/text_cfg.h
+$(HOST_OBJ_DIR)/text_cfg_test.o: text_cfg_test.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(TCF_FLAGS) -c -o $@ $<
 $(BIN_DIR)/text_cfg_test: $(HOST_OBJ_DIR)/text_cfg_test.o $(SRC_OBJ_DIR)/boot_cfg_parser/text_cfg.o
@@ -379,7 +379,7 @@ run_text_cfg_asan: $(BIN_DIR)/text_cfg_test_asan
 #   并检 rax 编码往返。纯头文件测试，不链任何内核目标代码。
 # ────────────────────────────────────────────────────────────────
 ABI_LAYOUT_FLAGS = $(CXXFLAGS) -std=c++23 -O1
-$(HOST_OBJ_DIR)/abi_layout_test.o: abi_layout_test.cpp ../../src/include/abi/usercall_abi.h
+$(HOST_OBJ_DIR)/abi_layout_test.o: abi_layout_test.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(ABI_LAYOUT_FLAGS) -c -o $@ $<
 $(BIN_DIR)/abi_layout_test: $(HOST_OBJ_DIR)/abi_layout_test.o
@@ -397,7 +397,7 @@ run_abi_layout: $(BIN_DIR)/abi_layout_test
 #   纯头文件测试，不链任何内核目标代码。
 # ────────────────────────────────────────────────────────────────
 CPU_MASK_FLAGS = $(CXXFLAGS) -std=c++23 -O1
-$(HOST_OBJ_DIR)/cpu_mask_util_test.o: cpu_mask_util_test.cpp ../../src/include/user/cpu_mask.h ../../src/include/user/cmd_arg_util.h
+$(HOST_OBJ_DIR)/cpu_mask_util_test.o: cpu_mask_util_test.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CPU_MASK_FLAGS) -c -o $@ $<
 $(BIN_DIR)/cpu_mask_util_test: $(HOST_OBJ_DIR)/cpu_mask_util_test.o
@@ -426,22 +426,20 @@ VFS_OBJS = $(HOST_OBJ_DIR)/vfs_host_test.o $(HOST_OBJ_DIR)/host_inode_stubs.o $(
            $(SRC_OBJ_DIR)/vfs/view.o $(SRC_OBJ_DIR)/vfs/mount.o $(SRC_OBJ_DIR)/vfs/namei.o $(SRC_OBJ_DIR)/vfs/fd_table.o \
            $(SRC_OBJ_DIR)/vfs/namespace.o $(SRC_OBJ_DIR)/vfs/readdir.o $(SRC_OBJ_DIR)/ummu/ummu.o $(SRC_OBJ_DIR)/ummu/chunk_release.o $(SRC_OBJ_DIR)/utils/lock.o $(VMSTAT_OBJ)
 
-# 头文件依赖用 wildcard：改 super_ops 之类的结构宽度时，旧 .o 必须重编
+# 头文件依赖由 -MMD -MP 生成的 .d 精确提供（原先手列 wildcard 已移除）：
+# 改 super_ops 之类的结构宽度时，所有包含该头的 .o 会自动重编，无关目标不重编。
 # （2026-12-13 踩过：只依赖 vfs.h 时 object.o 变宽而 vfs_host_test.o 不重编，
 #  旧对象按老布局读函数指针，跑出 segfault）。
-VFS_HDRS   = $(wildcard ../../src/include/vfs/*.h)
-TMPFS_HDRS = $(wildcard ../../src/include/fs/tmpfs/*.h)
-UMMU_HDRS  = $(wildcard ../../src/include/ummu/*.h) ../../src/include/memory/AddresSpace.h
 
-$(SRC_OBJ_DIR)/vfs/%.o: ../../src/vfs/%.cpp $(VFS_HDRS) ../../src/vfs/private_file_internal.h
+$(SRC_OBJ_DIR)/vfs/%.o: ../../src/vfs/%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
-$(SRC_OBJ_DIR)/ummu/%.o: ../../src/ummu/%.cpp $(UMMU_HDRS) $(VFS_HDRS)
+$(SRC_OBJ_DIR)/ummu/%.o: ../../src/ummu/%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
-$(HOST_OBJ_DIR)/vfs_host_test.o: vfs_host_test.cpp $(VFS_HDRS)
+$(HOST_OBJ_DIR)/vfs_host_test.o: vfs_host_test.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
@@ -473,15 +471,15 @@ TMPFS_OBJS = $(HOST_OBJ_DIR)/tmpfs_host_test.o $(HOST_OBJ_DIR)/host_inode_stubs.
              $(SRC_OBJ_DIR)/vfs/readdir.o $(SRC_OBJ_DIR)/vfs/cwd.o $(SRC_OBJ_DIR)/ummu/ummu.o $(SRC_OBJ_DIR)/ummu/chunk_release.o $(SRC_OBJ_DIR)/utils/lock.o $(VMSTAT_OBJ)
 
 # 宿主共用桩依赖（H-2 inode host 接线 + 0.2.2 假 AddressSpace）
-$(HOST_OBJ_DIR)/host_inode_stubs.o: host_inode_stubs.cpp $(VFS_HDRS) $(UMMU_HDRS)
+$(HOST_OBJ_DIR)/host_inode_stubs.o: host_inode_stubs.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
-$(SRC_OBJ_DIR)/fs/tmpfs/%.o: ../../src/fs/tmpfs/%.cpp $(TMPFS_HDRS) $(VFS_HDRS)
+$(SRC_OBJ_DIR)/fs/tmpfs/%.o: ../../src/fs/tmpfs/%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
-$(HOST_OBJ_DIR)/tmpfs_host_test.o: tmpfs_host_test.cpp $(TMPFS_HDRS) $(VFS_HDRS) $(UMMU_HDRS)
+$(HOST_OBJ_DIR)/tmpfs_host_test.o: tmpfs_host_test.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
@@ -506,7 +504,7 @@ PREMARK_OBJS = $(HOST_OBJ_DIR)/premap_resident_host_test.o $(HOST_OBJ_DIR)/host_
                $(VFS_PRIV_OBJS) $(SRC_OBJ_DIR)/vfs/dcache.o $(SRC_OBJ_DIR)/vfs/inode_hash.o \
                $(SRC_OBJ_DIR)/ummu/ummu.o $(SRC_OBJ_DIR)/ummu/chunk_release.o $(SRC_OBJ_DIR)/utils/lock.o $(VMSTAT_OBJ)
 
-$(HOST_OBJ_DIR)/premap_resident_host_test.o: premap_resident_host_test.cpp $(VFS_HDRS) $(UMMU_HDRS)
+$(HOST_OBJ_DIR)/premap_resident_host_test.o: premap_resident_host_test.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
@@ -532,7 +530,7 @@ INODE_LIFECYCLE_OBJS = $(HOST_OBJ_DIR)/inode_lifecycle_host_test.o $(HOST_OBJ_DI
                        $(SRC_OBJ_DIR)/ummu/ummu.o $(SRC_OBJ_DIR)/ummu/chunk_release.o \
                        $(SRC_OBJ_DIR)/utils/lock.o $(VMSTAT_OBJ)
 
-$(HOST_OBJ_DIR)/inode_lifecycle_host_test.o: inode_lifecycle_host_test.cpp $(VFS_HDRS) $(UMMU_HDRS)
+$(HOST_OBJ_DIR)/inode_lifecycle_host_test.o: inode_lifecycle_host_test.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
@@ -553,7 +551,7 @@ run_inode_lifecycle_host: $(BIN_DIR)/inode_lifecycle_host_test
 WMH_OBJS = $(HOST_OBJ_DIR)/writable_map_hook_host_test.o $(HOST_OBJ_DIR)/host_inode_stubs.o \
            $(SRC_OBJ_DIR)/ummu/ummu.o $(SRC_OBJ_DIR)/ummu/chunk_release.o $(SRC_OBJ_DIR)/utils/lock.o $(VMSTAT_OBJ)
 
-$(HOST_OBJ_DIR)/writable_map_hook_host_test.o: writable_map_hook_host_test.cpp $(UMMU_HDRS)
+$(HOST_OBJ_DIR)/writable_map_hook_host_test.o: writable_map_hook_host_test.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
@@ -577,7 +575,7 @@ run_writable_map_hook_host: $(BIN_DIR)/writable_map_hook_host_test
 SWAP_META_OBJS = $(HOST_OBJ_DIR)/swap_meta_host_test.o $(HOST_OBJ_DIR)/host_inode_stubs.o \
                  $(SRC_OBJ_DIR)/ummu/ummu.o $(SRC_OBJ_DIR)/ummu/chunk_release.o $(SRC_OBJ_DIR)/utils/lock.o $(VMSTAT_OBJ)
 
-$(HOST_OBJ_DIR)/swap_meta_host_test.o: swap_meta_host_test.cpp $(VFS_HDRS) $(UMMU_HDRS)
+$(HOST_OBJ_DIR)/swap_meta_host_test.o: swap_meta_host_test.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
@@ -604,8 +602,7 @@ SWAP_CORE_OBJS = $(HOST_OBJ_DIR)/swap_core_host_test.o $(HOST_OBJ_DIR)/host_inod
                  $(SWAP_KBLK_OBJS) $(SRC_OBJ_DIR)/utils/lock.o \
                  $(SRC_OBJ_DIR)/utils/os_utils_portable_min.o $(VMSTAT_OBJ)
 
-$(HOST_OBJ_DIR)/swap_core_host_test.o: swap_core_host_test.cpp $(VFS_HDRS) $(UMMU_HDRS) kblk_fake_disk.h \
-                       ../../src/block/kblk_gendisk_windows.cpp
+$(HOST_OBJ_DIR)/swap_core_host_test.o: swap_core_host_test.cpp ../../src/block/kblk_gendisk_windows.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
@@ -630,12 +627,11 @@ SWAP_ENGINE_OBJS = $(HOST_OBJ_DIR)/swap_engine_host_test.o $(HOST_OBJ_DIR)/host_
                    $(SRC_OBJ_DIR)/memory/BCB_fnd_V5.o $(SWAP_KBLK_OBJS) \
                    $(SRC_OBJ_DIR)/utils/lock.o $(SRC_OBJ_DIR)/utils/os_utils_portable_min.o $(VMSTAT_OBJ)
 
-$(HOST_OBJ_DIR)/swap_engine_host_test.o: swap_engine_host_test.cpp $(VFS_HDRS) $(UMMU_HDRS) \
-                         swap_fake_disk.h
+$(HOST_OBJ_DIR)/swap_engine_host_test.o: swap_engine_host_test.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
-$(SRC_OBJ_DIR)/ummu/swap.o: ../../src/ummu/swap.cpp $(UMMU_HDRS) $(VFS_HDRS)
+$(SRC_OBJ_DIR)/ummu/swap.o: ../../src/ummu/swap.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
@@ -661,8 +657,7 @@ P4_RELEASE_OBJS = $(HOST_OBJ_DIR)/phase4_release_host_test.o $(HOST_OBJ_DIR)/hos
                   $(SWAP_KBLK_OBJS) $(SRC_OBJ_DIR)/utils/lock.o \
                   $(SRC_OBJ_DIR)/utils/os_utils_portable_min.o $(VMSTAT_OBJ)
 
-$(HOST_OBJ_DIR)/phase4_release_host_test.o: phase4_release_host_test.cpp $(VFS_HDRS) $(UMMU_HDRS) \
-                            swap_fake_disk.h
+$(HOST_OBJ_DIR)/phase4_release_host_test.o: phase4_release_host_test.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
@@ -700,9 +695,7 @@ P4_SWAPON_OBJS = $(HOST_OBJ_DIR)/phase4_swapon_host_test.o $(HOST_OBJ_DIR)/host_
                  $(SRC_OBJ_DIR)/vfs/cwd.o $(SRC_OBJ_DIR)/vfs/fd_table.o \
                  $(SRC_OBJ_DIR)/utils/lock.o $(SRC_OBJ_DIR)/utils/os_utils_portable_min.o $(VMSTAT_OBJ)
 
-$(HOST_OBJ_DIR)/phase4_swapon_host_test.o: phase4_swapon_host_test.cpp $(VFS_HDRS) $(UMMU_HDRS) \
-                           $(wildcard ../../src/include/fs/bdev/*.h) $(TMPFS_HDRS) \
-                           kblk_fake_disk.h
+$(HOST_OBJ_DIR)/phase4_swapon_host_test.o: phase4_swapon_host_test.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
@@ -740,9 +733,7 @@ P5_WIRING_OBJS = $(HOST_OBJ_DIR)/phase5_mem_wiring_host_test.o $(HOST_OBJ_DIR)/h
                  $(SRC_OBJ_DIR)/vfs/cwd.o $(SRC_OBJ_DIR)/vfs/fd_table.o \
                  $(SRC_OBJ_DIR)/utils/lock.o $(SRC_OBJ_DIR)/utils/os_utils_portable_min.o $(VMSTAT_OBJ)
 
-$(HOST_OBJ_DIR)/phase5_mem_wiring_host_test.o: phase5_mem_wiring_host_test.cpp $(VFS_HDRS) $(UMMU_HDRS) \
-                               $(wildcard ../../src/include/fs/bdev/*.h) $(TMPFS_HDRS) \
-                               swap_fake_disk.h swap_fragmented_fixture.h
+$(HOST_OBJ_DIR)/phase5_mem_wiring_host_test.o: phase5_mem_wiring_host_test.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
@@ -780,9 +771,7 @@ P6_CONC_OBJS = $(HOST_OBJ_DIR)/phase6_concurrency_host_test.o $(HOST_OBJ_DIR)/ho
                $(SRC_OBJ_DIR)/vfs/cwd.o $(SRC_OBJ_DIR)/vfs/fd_table.o \
                $(SRC_OBJ_DIR)/utils/lock.o $(SRC_OBJ_DIR)/utils/os_utils_portable_min.o $(VMSTAT_OBJ)
 
-$(HOST_OBJ_DIR)/phase6_concurrency_host_test.o: phase6_concurrency_host_test.cpp $(VFS_HDRS) $(UMMU_HDRS) \
-                                $(wildcard ../../src/include/fs/bdev/*.h) $(TMPFS_HDRS) \
-                                swap_fake_disk.h swap_fragmented_fixture.h
+$(HOST_OBJ_DIR)/phase6_concurrency_host_test.o: phase6_concurrency_host_test.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
@@ -808,7 +797,7 @@ S1HS_OBJS = $(HOST_OBJ_DIR)/s1_host_state_test.o $(HOST_OBJ_DIR)/host_inode_stub
             $(SRC_OBJ_DIR)/vfs/inode_read.o $(VFS_PRIV_OBJS) $(SRC_OBJ_DIR)/vfs/dcache.o \
             $(SRC_OBJ_DIR)/vfs/inode_hash.o $(SRC_OBJ_DIR)/ummu/ummu.o $(SRC_OBJ_DIR)/ummu/chunk_release.o $(SRC_OBJ_DIR)/utils/lock.o $(VMSTAT_OBJ)
 
-$(HOST_OBJ_DIR)/s1_host_state_test.o: s1_host_state_test.cpp $(VFS_HDRS) $(UMMU_HDRS)
+$(HOST_OBJ_DIR)/s1_host_state_test.o: s1_host_state_test.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
@@ -828,16 +817,15 @@ run_s1_host_state: $(BIN_DIR)/s1_host_state_test
 #         + ../../src/block/kblk_*.cpp 全链真实源；fake_gendisk（可选内存背衬）
 #   覆盖 B-H01..H03/H04接口层/H06..H12（见测试文件头注释）。
 # ────────────────────────────────────────────────────────────────
-BDEV_HDRS = $(wildcard ../../src/include/fs/bdev/*.h)
-$(SRC_OBJ_DIR)/fs/bdev/%.o: ../../src/fs/bdev/%.cpp $(BDEV_HDRS) $(VFS_HDRS) $(UMMU_HDRS)
+$(SRC_OBJ_DIR)/fs/bdev/%.o: ../../src/fs/bdev/%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
-$(HOST_OBJ_DIR)/bdev_host_test.o: bdev_host_test.cpp $(BDEV_HDRS) $(VFS_HDRS) $(UMMU_HDRS) kblk_fake_disk.h
+$(HOST_OBJ_DIR)/bdev_host_test.o: bdev_host_test.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
-$(SRC_OBJ_DIR)/block/%.o: ../../src/block/%.cpp ../../src/include/block_device.hpp
+$(SRC_OBJ_DIR)/block/%.o: ../../src/block/%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
@@ -856,7 +844,7 @@ BDEV_TEST_OBJS = $(HOST_OBJ_DIR)/bdev_host_test.o $(HOST_OBJ_DIR)/host_inode_stu
                  $(SRC_OBJ_DIR)/vfs/inode_hash.o $(SRC_OBJ_DIR)/vfs/view.o $(SRC_OBJ_DIR)/vfs/mount.o \
                  $(SRC_OBJ_DIR)/vfs/readdir.o $(SRC_OBJ_DIR)/vfs/cwd.o $(SRC_OBJ_DIR)/ummu/ummu.o $(SRC_OBJ_DIR)/ummu/chunk_release.o $(SRC_OBJ_DIR)/utils/lock.o $(VMSTAT_OBJ)
 
-$(BIN_DIR)/bdev_host_test: $(BDEV_TEST_OBJS) $(BDEV_HDRS) kblk_fake_disk.h
+$(BIN_DIR)/bdev_host_test: $(BDEV_TEST_OBJS)
 	@mkdir -p $(dir $@)
 	$(CXX) -o $@ $(BDEV_TEST_OBJS) $(LDFLAGS)
 
@@ -871,7 +859,7 @@ run_bdev_host: $(BIN_DIR)/bdev_host_test
 #         block kblk 真实源；fake_gendisk 内存背衬。
 #   覆盖：mknod/open/fstat/read/write/ioctl/msync/close release/mmap 校验。
 # ────────────────────────────────────────────────────────────────
-$(HOST_OBJ_DIR)/bdev_vfs_host_test.o: bdev_vfs_host_test.cpp $(BDEV_HDRS) $(VFS_HDRS) $(UMMU_HDRS) $(TMPFS_HDRS) kblk_fake_disk.h
+$(HOST_OBJ_DIR)/bdev_vfs_host_test.o: bdev_vfs_host_test.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
@@ -887,7 +875,7 @@ BDEV_VFS_TEST_OBJS = $(HOST_OBJ_DIR)/bdev_vfs_host_test.o $(HOST_OBJ_DIR)/host_i
                  $(SRC_OBJ_DIR)/vfs/readdir.o $(SRC_OBJ_DIR)/vfs/cwd.o $(SRC_OBJ_DIR)/vfs/fd_table.o \
                  $(SRC_OBJ_DIR)/ummu/ummu.o $(SRC_OBJ_DIR)/ummu/chunk_release.o $(SRC_OBJ_DIR)/utils/lock.o $(VMSTAT_OBJ)
 
-$(BIN_DIR)/bdev_vfs_host_test: $(BDEV_VFS_TEST_OBJS) $(BDEV_HDRS) kblk_fake_disk.h
+$(BIN_DIR)/bdev_vfs_host_test: $(BDEV_VFS_TEST_OBJS)
 	@mkdir -p $(dir $@)
 	$(CXX) -o $@ $(BDEV_VFS_TEST_OBJS) $(LDFLAGS)
 
@@ -901,7 +889,7 @@ run_bdev_vfs_host: $(BIN_DIR)/bdev_vfs_host_test
 #   被测：bdev_registry/bdev_host/bdev_ops/bdev_nodes + VFS core + kblk；
 #   fake_gendisk 模拟同一控制器多 NS/分区。
 # ────────────────────────────────────────────────────────────────
-$(HOST_OBJ_DIR)/bdev_nvme_fixture_host_test.o: bdev_nvme_fixture_host_test.cpp $(BDEV_HDRS) $(VFS_HDRS) $(UMMU_HDRS) kblk_fake_disk.h
+$(HOST_OBJ_DIR)/bdev_nvme_fixture_host_test.o: bdev_nvme_fixture_host_test.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
@@ -915,7 +903,7 @@ BDEV_FIX_TEST_OBJS = $(HOST_OBJ_DIR)/bdev_nvme_fixture_host_test.o $(HOST_OBJ_DI
                  $(SRC_OBJ_DIR)/vfs/inode_hash.o $(SRC_OBJ_DIR)/vfs/view.o $(SRC_OBJ_DIR)/vfs/mount.o \
                  $(SRC_OBJ_DIR)/vfs/readdir.o $(SRC_OBJ_DIR)/vfs/cwd.o $(SRC_OBJ_DIR)/ummu/ummu.o $(SRC_OBJ_DIR)/ummu/chunk_release.o $(SRC_OBJ_DIR)/utils/lock.o $(VMSTAT_OBJ)
 
-$(BIN_DIR)/bdev_nvme_fixture_host_test: $(BDEV_FIX_TEST_OBJS) $(BDEV_HDRS) kblk_fake_disk.h
+$(BIN_DIR)/bdev_nvme_fixture_host_test: $(BDEV_FIX_TEST_OBJS)
 	@mkdir -p $(dir $@)
 	$(CXX) -o $@ $(BDEV_FIX_TEST_OBJS) $(LDFLAGS)
 
@@ -938,7 +926,7 @@ INODE_PRIV_OBJS = $(HOST_OBJ_DIR)/inode_private_link_host_test.o $(HOST_OBJ_DIR)
                   $(SRC_OBJ_DIR)/vfs/namespace.o $(SRC_OBJ_DIR)/vfs/inode_hash.o $(SRC_OBJ_DIR)/vfs/view.o $(SRC_OBJ_DIR)/vfs/mount.o \
                   $(SRC_OBJ_DIR)/vfs/readdir.o $(SRC_OBJ_DIR)/vfs/cwd.o $(SRC_OBJ_DIR)/ummu/ummu.o $(SRC_OBJ_DIR)/ummu/chunk_release.o $(SRC_OBJ_DIR)/utils/lock.o $(VMSTAT_OBJ)
 
-$(HOST_OBJ_DIR)/inode_private_link_host_test.o: inode_private_link_host_test.cpp $(TMPFS_HDRS) $(VFS_HDRS) $(UMMU_HDRS)
+$(HOST_OBJ_DIR)/inode_private_link_host_test.o: inode_private_link_host_test.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
@@ -965,7 +953,7 @@ S3A_BORROW_OBJS = $(HOST_OBJ_DIR)/s3a_borrow_host_test.o $(HOST_OBJ_DIR)/host_in
                   $(SRC_OBJ_DIR)/vfs/namespace.o $(SRC_OBJ_DIR)/vfs/inode_hash.o $(SRC_OBJ_DIR)/vfs/view.o $(SRC_OBJ_DIR)/vfs/mount.o \
                   $(SRC_OBJ_DIR)/vfs/readdir.o $(SRC_OBJ_DIR)/vfs/cwd.o $(SRC_OBJ_DIR)/ummu/ummu.o $(SRC_OBJ_DIR)/ummu/chunk_release.o $(SRC_OBJ_DIR)/utils/lock.o $(VMSTAT_OBJ)
 
-$(HOST_OBJ_DIR)/s3a_borrow_host_test.o: s3a_borrow_host_test.cpp $(TMPFS_HDRS) $(VFS_HDRS) $(UMMU_HDRS)
+$(HOST_OBJ_DIR)/s3a_borrow_host_test.o: s3a_borrow_host_test.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
@@ -993,7 +981,7 @@ S3B_COW_OBJS = $(HOST_OBJ_DIR)/s3b_cow_host_test.o $(HOST_OBJ_DIR)/host_inode_st
                $(SRC_OBJ_DIR)/vfs/namespace.o $(SRC_OBJ_DIR)/vfs/inode_hash.o $(SRC_OBJ_DIR)/vfs/view.o $(SRC_OBJ_DIR)/vfs/mount.o \
                $(SRC_OBJ_DIR)/vfs/readdir.o $(SRC_OBJ_DIR)/vfs/cwd.o $(SRC_OBJ_DIR)/ummu/ummu.o $(SRC_OBJ_DIR)/ummu/chunk_release.o $(SRC_OBJ_DIR)/utils/lock.o $(VMSTAT_OBJ)
 
-$(HOST_OBJ_DIR)/s3b_cow_host_test.o: s3b_cow_host_test.cpp $(TMPFS_HDRS) $(VFS_HDRS) $(UMMU_HDRS)
+$(HOST_OBJ_DIR)/s3b_cow_host_test.o: s3b_cow_host_test.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
@@ -1021,7 +1009,7 @@ S4_CLOSEOUT_OBJS = $(HOST_OBJ_DIR)/s4_closeout_host_test.o $(HOST_OBJ_DIR)/host_
                    $(SRC_OBJ_DIR)/vfs/namespace.o $(SRC_OBJ_DIR)/vfs/inode_hash.o $(SRC_OBJ_DIR)/vfs/view.o $(SRC_OBJ_DIR)/vfs/mount.o \
                    $(SRC_OBJ_DIR)/vfs/readdir.o $(SRC_OBJ_DIR)/vfs/cwd.o $(SRC_OBJ_DIR)/ummu/ummu.o $(SRC_OBJ_DIR)/ummu/chunk_release.o $(SRC_OBJ_DIR)/utils/lock.o $(VMSTAT_OBJ)
 
-$(HOST_OBJ_DIR)/s4_closeout_host_test.o: s4_closeout_host_test.cpp $(TMPFS_HDRS) $(VFS_HDRS) $(UMMU_HDRS)
+$(HOST_OBJ_DIR)/s4_closeout_host_test.o: s4_closeout_host_test.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
@@ -1039,11 +1027,10 @@ run_s4_closeout_host: $(BIN_DIR)/s4_closeout_host_test
 #   被测：../../src/init/initramfs_lookup.cpp —— 与 init.elf / kernel.elf 同一份源。
 #   纯解析器无内核依赖：合法 v2 镜像校验/查表、坏镜像逐类拒绝与错误串。
 # ────────────────────────────────────────────────────────────────
-INITRAMFS_HDRS = $(wildcard ../../src/include/initramfs/*.h) ../../src/include/init/initramfs_lookup.h
-$(SRC_OBJ_DIR)/init/initramfs_lookup.o: ../../src/init/initramfs_lookup.cpp $(INITRAMFS_HDRS)
+$(SRC_OBJ_DIR)/init/initramfs_lookup.o: ../../src/init/initramfs_lookup.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
-$(HOST_OBJ_DIR)/initramfs_parser_test.o: initramfs_parser_test.cpp $(INITRAMFS_HDRS)
+$(HOST_OBJ_DIR)/initramfs_parser_test.o: initramfs_parser_test.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 $(BIN_DIR)/initramfs_parser_test: $(HOST_OBJ_DIR)/initramfs_parser_test.o $(SRC_OBJ_DIR)/init/initramfs_lookup.o
@@ -1060,7 +1047,7 @@ run_initramfs_parser: $(BIN_DIR)/initramfs_parser_test
 #   假 counter 注入 tick 序列，不依赖真实 TSC，结果逐位可复现。
 # ────────────────────────────────────────────────────────────────
 NS_TIMER_FLAGS = $(CXXFLAGS) -std=c++23
-$(HOST_OBJ_DIR)/ns_timer_test.o: ns_timer_test.cpp ../../src/include/util/ns_timer.h
+$(HOST_OBJ_DIR)/ns_timer_test.o: ns_timer_test.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(NS_TIMER_FLAGS) -c -o $@ $<
 $(BIN_DIR)/ns_timer_test: $(HOST_OBJ_DIR)/ns_timer_test.o
@@ -1088,10 +1075,10 @@ KBLK_TEST_OBJS = $(HOST_OBJ_DIR)/kblk_block_device_test.o \
                  $(HOST_OBJ_DIR)/kblk_block_device_test_b.o $(KBLK_OBJS)
 $(HOST_OBJ_DIR)/kblk_block_device_test.o: CXXFLAGS += -std=c++23
 $(HOST_OBJ_DIR)/kblk_block_device_test_b.o: CXXFLAGS += -std=c++23
-$(HOST_OBJ_DIR)/kblk_block_device_test.o: kblk_block_device_test.cpp kblk_fake_disk.h
+$(HOST_OBJ_DIR)/kblk_block_device_test.o: kblk_block_device_test.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
-$(HOST_OBJ_DIR)/kblk_block_device_test_b.o: kblk_block_device_test_b.cpp kblk_fake_disk.h
+$(HOST_OBJ_DIR)/kblk_block_device_test_b.o: kblk_block_device_test_b.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 $(BIN_DIR)/kblk_block_device_test: $(KBLK_TEST_OBJS)
@@ -1163,8 +1150,7 @@ P7_PRESSURE_OBJS = $(HOST_OBJ_DIR)/phase7_pressure_host_test.o $(HOST_OBJ_DIR)/h
                    $(SRC_OBJ_DIR)/memory/vm_pressure.o $(SRC_OBJ_DIR)/memory/vm_stat.o \
                    $(SRC_OBJ_DIR)/utils/lock.o
 
-$(HOST_OBJ_DIR)/phase7_pressure_host_test.o: phase7_pressure_host_test.cpp \
-                             ../../src/include/memory/vm_pressure.h
+$(HOST_OBJ_DIR)/phase7_pressure_host_test.o: phase7_pressure_host_test.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
@@ -1189,8 +1175,7 @@ P7_VMSTAT_OBJS = $(HOST_OBJ_DIR)/phase7_vmstat_host_test.o $(HOST_OBJ_DIR)/host_
                  $(SWAP_KBLK_OBJS) $(SRC_OBJ_DIR)/utils/lock.o \
                  $(SRC_OBJ_DIR)/utils/os_utils_portable_min.o $(VMSTAT_OBJ)
 
-$(HOST_OBJ_DIR)/phase7_vmstat_host_test.o: phase7_vmstat_host_test.cpp $(UMMU_HDRS) \
-                           swap_fake_disk.h swap_fragmented_fixture.h
+$(HOST_OBJ_DIR)/phase7_vmstat_host_test.o: phase7_vmstat_host_test.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
@@ -1214,11 +1199,11 @@ P7_KSWAPD_OBJS = $(HOST_OBJ_DIR)/phase7_kswapd_host_test.o $(HOST_OBJ_DIR)/host_
                  $(SRC_OBJ_DIR)/memory/vm_pressure.o $(SRC_OBJ_DIR)/memory/vm_stat.o \
                  $(SRC_OBJ_DIR)/utils/lock.o
 
-$(SRC_OBJ_DIR)/ummu/kswapd.o: ../../src/ummu/kswapd.cpp $(UMMU_HDRS)
+$(SRC_OBJ_DIR)/ummu/kswapd.o: ../../src/ummu/kswapd.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
-$(HOST_OBJ_DIR)/phase7_kswapd_host_test.o: phase7_kswapd_host_test.cpp $(UMMU_HDRS)
+$(HOST_OBJ_DIR)/phase7_kswapd_host_test.o: phase7_kswapd_host_test.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
@@ -1257,9 +1242,7 @@ P8_STRESS_OBJS = $(HOST_OBJ_DIR)/phase8_stress_host_test.o $(HOST_OBJ_DIR)/host_
                  $(SRC_OBJ_DIR)/ummu/kswapd.o $(SRC_OBJ_DIR)/memory/vm_pressure.o \
                  $(SRC_OBJ_DIR)/utils/lock.o $(SRC_OBJ_DIR)/utils/os_utils_portable_min.o $(VMSTAT_OBJ)
 
-$(HOST_OBJ_DIR)/phase8_stress_host_test.o: phase8_stress_host_test.cpp $(VFS_HDRS) $(UMMU_HDRS) \
-                           $(wildcard ../../src/include/fs/bdev/*.h) $(TMPFS_HDRS) \
-                           swap_fake_disk.h swap_fragmented_fixture.h
+$(HOST_OBJ_DIR)/phase8_stress_host_test.o: phase8_stress_host_test.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
@@ -1273,7 +1256,7 @@ run_phase8_stress_host: $(BIN_DIR)/phase8_stress_host_test
 .PHONY: run_phase8_stress_host
 
 # rbtree_insert_host_test — RBTree::insert(const T&) 浅拷贝析构回归
-$(HOST_OBJ_DIR)/rbtree_insert_host_test.o: rbtree_insert_host_test.cpp ../../src/include/lib/Ktemplats.h
+$(HOST_OBJ_DIR)/rbtree_insert_host_test.o: rbtree_insert_host_test.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
@@ -1338,3 +1321,7 @@ phase7_vmstat_host_test: $(BIN_DIR)/phase7_vmstat_host_test
 phase7_kswapd_host_test: $(BIN_DIR)/phase7_kswapd_host_test
 phase8_stress_host_test: $(BIN_DIR)/phase8_stress_host_test
 rbtree_insert_host_test: $(BIN_DIR)/rbtree_insert_host_test
+
+# 编译器生成的精确头文件依赖（-MMD -MP）；首次构建目录为空时静默跳过。
+DEPS := $(shell find $(OBJ_DIR) -name '*.d' 2>/dev/null)
+-include $(DEPS)
