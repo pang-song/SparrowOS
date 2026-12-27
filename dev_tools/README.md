@@ -6,7 +6,8 @@
 
 | 工具 | 用途 | 入口 | 非 stdlib 依赖 | 自测 | 状态 |
 |---|---|---|---|---|---|
-| `fpu-vector-check` | 扫描 `kernel.elf` 向量寄存器指令（FPU 纪律闸门） | `check.sh <kernel.elf>` | 无（shell） | 无（待补） | 主干（构建/CI 门禁） |
+| `elf-preflight` | 启动前 `kernel.elf` 必检（`.ltext` 红线 + 符号区间 + 向量扫描） | `check.sh [kernel.elf]` | 无（shell + binutils） | `selftest.sh` | 主干（三条启动入口调用） |
+| `fpu-vector-check` | 扫描 `kernel.elf` 向量寄存器指令（FPU 纪律闸门） | `check.sh <kernel.elf>` | 无（shell） | 无（由 `elf-preflight/selftest.sh` 覆盖） | 主干（构建/CI 门禁） |
 | `hygiene-check` | 仓库卫生客观指标检查 | `check.py` | 无 | `selftest.py` | 主干（`run-ci.sh` preflight） |
 | `kshell-ci` | kshell CI 宿主侧 helper（bootcfg 补丁、bdev audit 核对、旧 gdb 驱动） | 见子目录 README | `kshell_ci_driver.py` 需 `gdb` 模块；其余 stdlib | 无（待补） | 专项（`run-ci` 不再调用） |
 | `logtext` | `init_log_<salt>.txt` 环形日志解码 | `logtext.py` | 无 | `selftest.py` | 专项 |
