@@ -213,6 +213,9 @@ ul01_app(umt_aff_getcpu apps/umt_aff_getcpu/main.cpp)
 
 # 0.1 组终止验收（4 线程）：exit_group / #UD / #PF(ummu resume→kill)。
 # 原 u4_ummukill 无脚本引用，已按精简调研删除（u4_terminate 覆盖其余三项）。
+# Astra red-team 0.1 UABI harness (authorized local worktree only).
+ul01_app(astra_hijack apps/astra_hijack/main.cpp)
+
 ul01_app(u4_exitgroup apps/u4_exitgroup/main.cpp)
 ul01_app(u4_fault apps/u4_fault/main.cpp)
 ul01_app(u4_pfault apps/u4_pfault/main.cpp)
