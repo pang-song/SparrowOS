@@ -12,8 +12,9 @@
  * H-3 收敛（uelf_three_host_lazy_load_draft.md §5.4 / §7.3 / §8 / D11）：
  *   · 所有查树 / pin / 建 chunk 统一经 `tmpfs_chunk_get(create, within_size)`；
  *     inode host 的 `page_miss_alloc` 回调与 write / fallocate / read 共用它；
- *   · 非驻留（SWAPPED / FAULTING / SWAP_IN）在 H-6 前一律返回错误，绝不把
- *     real_address 当物理帧地址 map/copy/free（留 TODO(H-6: swap-in)）；
+ *   · 非驻留（SWAPPED / FAULTING / on_dma）经公共 helper 调
+ *     ummu_host_wait_page_ready 被动换入/等待后重查；失败按负 errno 上抛，
+ *     绝不把非驻留的 real_address 当物理帧地址 map/copy/free；BORROWED → -EIO；
  *   · `nr_pages` = 本 sb 所有 REG/LNK content_tree 的**逻辑页**容量（D11：
  *     驻留 + 已换出总和）：新建逻辑 chunk 时在 sb->s_lock 下预占 +1，失败
  *     成对回滚；摘除逻辑 chunk 时 -1；swap-out/in 不动计数（H-6 注释）。
@@ -150,13 +151,15 @@ void unpin_page(inode_t* ino, chunk* c)
  * create=false（read / read_kernel）：
  *   · 命中 RESIDENT → pin 后返回 *out_chunk；
  *   · 洞 → 0 且 *out_chunk = nullptr（调用方按洞填零，不分配/不插树/不计费）；
- *   · 非驻留 → -EIO（TODO H-6 swap-in）。
+ *   · 非驻留（SWAPPED/FAULTING/on_dma）→ 调 ummu_host_wait_page_ready 换入/
+ *     等待后重查；失败上抛负 errno（-EAGAIN/-EFAULT 归并 -EIO）。
  *
  * create=true（write / fallocate / inode host #PF 页创建）：
  *   · 命中 RESIDENT → 复用，pin 后返回（不清零/不重写/不重复计费）；
  *   · 未命中 → 在 sb->s_lock 下预占 1 个逻辑页名额 → 锁外分配/清零 4K 帧
  *     → 新 chunk{} → host.lock 内二次检查后插入（同键竞争输掉就回滚预占与
- *     帧，改 pin 胜者，不重复计费）；非驻留返回 -EIO；
+ *     帧，改 pin 胜者，不重复计费）；重查命中非驻留则释放本次分配与预占，
+ *     回顶等待/换入后重查；
  *   · within_size=true（仅 inode host #PF）：插入前在 `i_lock > host.lock`
  *     内复核 `page_off < i_size`（与 truncate 缩小收敛：truncate 先改 i_size
  *     再回收 chunk），越界返回 -ERANGE 并回滚，绝不留下越过新 i_size 的 chunk；
@@ -666,7 +669,7 @@ int64_t tmpfs_pages_read(inode_t* ino, uint64_t off, void* kbuf, uint64_t len)
         if (n > want - done) n = want - done;
 
         chunk* c = nullptr;
-        /* create=false：洞不分配；命中非驻留返回 -EIO（TODO H-6 swap-in）。 */
+        /* create=false：洞不分配；命中非驻留由 helper 换入/等待后重查。 */
         const int rc = tmpfs_chunk_get(ino, page_off, /*create=*/false,
                                        /*within_size=*/false, &c);
         if (rc != 0) return rc;
@@ -729,7 +732,7 @@ chunk* tmpfs_page_miss_alloc(inode_t* ino, uint64_t page_off, int* out_errno)
 
 /* 无副作用区间读（§5.6.2 / §5.6.3）：
  *   · 只经公共 helper 查/pin RESIDENT 页，洞填 0：不分配源页、不插树、
- *     不动 nr_pages；非驻留返回 -EIO（TODO H-6 只换入已有页）；
+ *     不动 nr_pages；非驻留由 helper 被动换入/等待已有页后重查（不新建逻辑页）；
  *   · 不修改源页内容/状态/时间戳（连 atime 也不更新）；
  *   · 锁纪律同 read：host.lock 内只查树/pin/unpin，memcpy 在锁外。 */
 int64_t tmpfs_read_kernel(inode_t* ino, uint64_t off, void* kbuf,
@@ -944,7 +947,8 @@ int tmpfs_truncate(inode_t* ino, uint64_t new_size)
  * ENOSPC 预判：按 [off, off+len) 数出**逻辑缺失页数**（find(po)==nullptr），
  * 在分配任何页之前与 `max_pages - nr_pages` 一次比较；不足直接 -ENOSPC，
  * 不存在半分配回滚。每页实际分配走公共 helper（创建成功时预占 +1），
- * 已有 RESIDENT 页复用、不清零/不重写/不重复计费；命中非驻留返回错误（H-6）。 */
+ * 已有 RESIDENT 页复用、不清零/不重写/不重复计费；命中非驻留由 helper
+ * 换入/等待后重查复用。 */
 int tmpfs_fallocate(inode_t* ino, uint32_t mode, uint64_t off, uint64_t len)
 {
     if (!ino) return -EINVAL;
@@ -991,7 +995,8 @@ int tmpfs_fallocate(inode_t* ino, uint32_t mode, uint64_t off, uint64_t len)
     }
 
     /* 逐页走公共 helper：缺失页分配清零并计费；已有 RESIDENT 页复用
-     * （pin 后立即 unpin，不清零/不重写/不重复计费）；非驻留返回错误。 */
+     * （pin 后立即 unpin，不清零/不重写/不重复计费）；非驻留由 helper
+     * 换入/等待后重查。 */
     uint64_t po = first_page;
     for (;;) {
         chunk* c = nullptr;

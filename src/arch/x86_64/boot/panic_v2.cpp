@@ -381,6 +381,7 @@ extern "C" [[noreturn]] void panic_v2(x64_standard_context_v2* ctx, const char* 
         bbs->will[0] = '\0';
     }
     for (uint32_t i = 0; i < sizeof(mine->will); ++i) mine->will[i] = bbs->will[i];
+    // 把"发动 panic 的那颗核"写进 bbs；panic_dump 原样搬进 note.executor_x2apic_id。
     bbs->whistle_blowser_x2apic_id = query_x2apicid();
     __atomic_store_n(&mine->flags,
                      (uint8_t)(mine->flags | PANIC_SLOT_FILLED), __ATOMIC_RELEASE);

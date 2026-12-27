@@ -97,7 +97,7 @@ arg0 = vbase + bbs_pa
 **硬约束（编译期钉住）**：`offsetof(panic_bbs_t, panic_stack_top) == 208`，
 `sizeof(panic_bbs_t) <= 0x1000`；蹦床 `mov rsp, [rdi+208]` 与之同源。
 
-**bbs（`panic_bbs_t`，v10）承载什么**：
+**bbs（`panic_bbs_t`，v12）承载什么**：
 
 - 拓扑：`logical_processor_count`、`GS_complex_base`、`whistle_blowser_x2apic_id`
 - 定位：`kernel_4_sges[4]`（kernel 的 .text/.data/.rodata/.bss 物理区间）
@@ -105,6 +105,9 @@ arg0 = vbase + bbs_pa
 - 重建：`panic_partition_*` 台账 + FNV-1a 指纹（panic 侧重算比对）
 - 交互：`will[512]`、屏幕/字库交接、COM1、HPET 基址
 - 配置：`boot_cfg_pa` + `boot_cfg_size`（Phase 2.5 解包区；panic 自己解析文本）
+- 镜像身份：`kernel_id`（v11，build_id + 四段源字节 FNV-1a + image_bytes；全零/
+  `kernel_identity_is_usable()` 为假 = 未知）
+- 启动盐：`boot_salt`（v12，panic 转储命名）
 
 ---
 
@@ -285,7 +288,7 @@ IDT/GDT → bbs 自指校验 → 串口 → 页框账本 → 128 MiB 堆 → MMU
 
 `kernel_id` 的来源链是**一路原样搬运、从不重算**：
 `phase_3a`（加载 kernel.elf 时从 kimg 读 PT_NOTE / 边拷段边算 FNV）
-→ 资产 `kernel_build_id_struct blob 0x70` → `phase_4` 搬进 `panic_bbs_t.kernel_id`（bbs v11）
+→ 资产 `kernel_build_id_struct blob 0x70` → `phase_4` 搬进 `panic_bbs_t.kernel_id`（bbs v11 起）
 → 转储时搬进 `note.kernel_id`。
 
 为什么必须进 note：要读 `.bss` 的 `g_kernel_identity` 得先知道符号地址，也就得先有一份
@@ -316,8 +319,10 @@ gdb 会按寄存器结构解析并报错）。布局用 `static_assert` 双向�
 `.text` 首 64 B 字节比对）。判读矩阵见 `Docs/Postmortem/postmortem_automation_draft.md` §4。
 注：身份指纹已经在运行时闭环——init Phase 3a 把 `NT_GNU_BUILD_ID` + 四段源字节
 FNV 做成资产 `kernel_build_id_struct blob 0x70`（`abi/kernel_identity.h`），
-kernel 认领到 `.bss` 的 `g_kernel_identity`；**但 note desc 里还没有它**，
-所以"dump 自带身份"这条路仍是欠账（见 `Docs/Postmortem/` §6 欠账 1）。
+kernel 认领到 `.bss` 的 `g_kernel_identity`；自 note v2（288 B）起，
+`panic_dump` 也已把 bbs 交接的 `kernel_id` 原样写进 `note.kernel_id`，并在
+转储串口报告 `build_id` 与 `usable=yes/NO`。v1 老 dump 没有该字段，仍按
+"身份未知"降级。
 
 ---
 
@@ -393,10 +398,10 @@ pid 3 的 shootdown：5 个目标赶不上 → 500 ms 全局 deadline → panic
 |---|---|---|
 | 1 | ~~无 ctx 的 panic 不存 `rsp`~~ | 已补 `call_pc` / `call_rsp`（§3.4）；更深帧仍靠 dump 里的栈 + 符号回溯 |
 | 2 | PT 环 128 KiB ≈ 几百 µs；5/22 环无 PSB | 覆盖不到 500 ms 的等待过程；部分核无法冷同步 |
-| 3 | note 无 build-id | 必须靠 `.text` 字节比对认镜像 |
+| 3 | ~~note 无 build-id~~ 已补（note v2 起） | 当前格式 `note.kernel_id` 给出 build_id + 四段源字节 FNV；v1 老 dump 无字段，仍退化为 `.text` 字节比对 |
 | 4 | `init_printk` 无运行期上下文断言 | 本案直接诱因 |
 | 5 | 转储期间（34 GB ≈ 54 s）机器不可用 | 与"快速重启"目标冲突，需接受 |
-| 6 | `panic_dump.cpp` 注释说 kernel 没填 whistle，实际已填 | 注释过期，易误导 |
+| 6 | ~~`panic_dump.cpp` 注释说 kernel 没填 whistle，实际已填~~ 已同步 | 现行注释已说明发起核由 kernel 交接；历史取证叙述保留原时间口径 |
 
 ---
 
