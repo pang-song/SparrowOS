@@ -8,7 +8,8 @@
  *      这是"要不要转"的总闸；后面的闸门都只回答"能不能转"。
  *   ① 闸门：大栈 / 纯物理视图 / 物理访问窗 / 已挂载卷，四样缺一样就记原因
  *      返回 false —— panic 的串口/屏幕出口必须先活着，转储是"能转就转"。
- *   ② note 静态部分：从 bbs 搬 CPU 拓扑、GS 复合体基址、kernel 四段。
+ *   ② note 静态部分：从 bbs 搬 CPU 拓扑、发起核 x2APIC ID、GS 复合体基址、
+ *      kernel 四段与镜像身份。
  *   ③ 组装 fullmemdump_info_t（窗口基址 = g_pa_window_vbase，时间 =
  *      rfs::platform_time_now —— panic 世界唯一的墙钟，与 RFS 元数据同源）。
  *   ④ 把结果摊成 report，供 main 打一行判决。
@@ -117,8 +118,8 @@ bool run(panic_bbs_t* bbs)
     //   kernel_4_sges 的下标就是 SPARROWOS_KSEG_*（见 abi/panic_v2.h 字段注释）。
     SparrowOS_note_struct_t note{};
     note.logical_processor_count = bbs->logical_processor_count;
-    // whistle_blowser 是"发动 panic 的那颗核"；MVP 里 kernel 还没填（0 =
-    // 未知）。这里原样交接，不猜。
+    // whistle_blowser 是"发动 panic 的那颗核"：kernel 赢家在交接前写入
+    // query_x2apicid()；0 = 未填/未知。这里原样交接，不猜。
     note.executor_x2apic_id      = bbs->whistle_blowser_x2apic_id;
     note.GS_complex_base         = bbs->GS_complex_base;
     for (uint32_t i = 0; i < SPARROWOS_KSEG_COUNT; ++i)

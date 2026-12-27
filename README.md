@@ -47,7 +47,7 @@ out/human/
   - NVMe（admin/IO 队列、namespace、生命周期）、GPT 只读解析与分区视图
   - PCIe 枚举、LAPIC/IOAPIC、HPET、DMAR/IOMMU、TSC/RTC、i8042、串口
   - e1000e 与 r8169 网卡驱动、块层 `src/block/`
-- **虚拟化/固件**：`src/firmware/`（ACPI、UEFI Runtime Services）、`src/virtualzition_about/`
+- **虚拟化/固件**：`src/firmware/`（ACPI、UEFI Runtime Services）
 
 ### 2.2 调度器、并发与错误模型
 
@@ -261,8 +261,7 @@ kernel/
 │   ├── utils/                     纯叶子通用工具（lock/bitmap/crc32/uuid/…）
 │   ├── include/                   全局头文件根
 │   ├── kmods/                     模块框架
-│   ├── tests/                     内核态测试（kthreads，随 kernel.elf 编译）
-│   └── virtualzition_about/       虚拟化相关
+│   ├── tests/                     内核态测试（swap_runtime_test.cpp，随 kernel.elf 编译）
 ├── tests/host/                    宿主单测（宿主编译，不受内核工具链约束）
 ├── userland/{0.0,0.1}/            freestanding 用户程序与运行时
 ├── host_tools/                   构建链必需宿主工具：boot_cfg_blob_builder / initramfs_builder / ksym / src_loc / json_parser

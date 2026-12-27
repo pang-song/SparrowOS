@@ -1,5 +1,4 @@
-#ifndef PORT_DRIVER_H
-#define PORT_DRIVER_H
+#pragma once
 #include <stdint.h>
 #include "util/lock.h"
 #include "util/OS_utils.h"
@@ -59,5 +58,3 @@ struct tc_uart_service_local_batch {
     uint32_t count;
     tc_uart_slot items[UART_TC_SERVICE_POP_BATCH];
 };
-
-#endif // PORT_DRIVER_H

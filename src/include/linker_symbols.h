@@ -1,5 +1,4 @@
-#ifndef LINKER_SYMBOLS_H
-#define LINKER_SYMBOLS_H
+#pragma once
 
 #include <cstdint>
 
@@ -50,5 +49,3 @@ extern uint8_t base_kernel_address;
 #ifdef __cplusplus
 }
 #endif
-
-#endif // LINKER_SYMBOLS_H

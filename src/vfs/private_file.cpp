@@ -5,9 +5,11 @@
  *   · vfs_private_file_create：参数/i_size 校验、vfs_inode_get 源 inode、
  *     真构造 private_file_t、填 klass/ops/tree 并发 publish；不分配 chunk/frame、
  *     不读内容；失败成对回滚（put 源引用 + delete）。
- *   · chunk_load_or_found：get-or-fill + pin；
- *       - host.lock 内查 tree.pages 快路径：RESIDENT → pin++ 返回；
- *         非驻留（SWAPPED/FAULTING/SWAP_IN）→ PAGE_NOT_BACKED（TODO H-6）；
+ *   · chunk_load_or_found：get-or-fill + pin（实现见 private_file_load.cpp）；
+ *       - host.lock 内查 tree.pages 快路径：RESIDENT（real_address!=0 且
+ *         非 kOnDma）→ pin++ 返回；
+ *         非驻留（SWAPPED/FAULTING）或 kOnDma → 锁外 ummu_host_wait_page_ready
+ *         被动换入/等待后重查；坏 alias（BORROWED 源非 RESIDENT）→ -EFAULT；
  *       - 未命中：锁外分配 1 页（order=0，user_anonymous，exact）并清零整页；
  *         file_bytes > off 时经 vfs_inode_read_kernel 从源 inode 读入
  *         min(4K, file_bytes - off) 字节（C9：不分配源页、不回填源页缓存，
@@ -15,8 +17,9 @@
  *       - chunk 记录在锁外 new，锁内二次检查后插入并 pin_count=1；竞争输掉
  *         则回收本地帧/记录并 pin 胜者；插入失败成对回收。
  *   · release：由 ummu 在 host.lock 释放后调用；批量摘 chunk（锁内收集/摘除
- *     → 锁外按 state 回收帧并 delete）→ pages.clear → unpublish → put 源 inode
- *     → delete。非驻留当前留 TODO(H-6: swap-release)，不把槽编码当物理帧 free。
+ *     → 锁外按 state 统一走 ummu_chunk_release：RESIDENT 放帧 / SWAPPED 还槽 /
+ *     BORROWED 归还借用并 delete；busy 等 page_wait 后重试）→ pages.clear →
+ *     finalize（摘源反指链 / unpublish / put 源 inode / delete）；失败 fail-closed。
  *   · sync 不实现：私有窗口写只进私有 chunk，绝不回写源 inode。
  *
  * 锁纪律（Docs/LockDiscipline.md / §5.1）：
@@ -227,12 +230,13 @@ int pf_release_dispose_batch(inode_t* src, content_host_t* host,
 }
 
 /* ── release：host.refcount 归零时由 ummu 在 host.lock 释放后调用 ──
- * 顺序：批量摘 chunk（锁内收集/摘除）→ 锁外按 state 回收帧并 delete →
- * pages.clear → 摘反指链 → unpublish → vfs_inode_put(source_inode) → delete。
+ * 顺序：批量摘 chunk（锁内收集/摘除）→ 锁外按 state 走 ummu_chunk_release
+ * （RESIDENT 放帧 / SWAPPED 还槽 / BORROWED 归还借用并 delete）→ pages.clear
+ * → finalize（摘反指链 / unpublish / vfs_inode_put(source_inode) / delete）。
  * S4：BORROWED 别名若有在途 pin_count>0，不立即归还源 borrow_count、不
  * delete 该别名；记入 orphan_borrowed 并延迟最终销毁（release_pending），
  * 由最后一个 pin 归零时的 ummu_chunk_put → retire_borrowed 回调收尾。
- * 不反向重入 host.lock；resolve 非驻留只留 TODO(H-6)，不误 free 槽编码。 */
+ * 不反向重入 host.lock；释放统一按 state 分派，绝不把 SWAPPED 槽编码当物理帧 free。 */
 void private_file_release(content_host_t* h)
 {
     if (h == nullptr) return;
@@ -251,8 +255,8 @@ void private_file_release(content_host_t* h)
 
     /* 分批摘除：锁内收集 + erase（for_each 期间禁止 erase），锁外统一分派。
      * 在途 kOnDma/FAULTING 不摘除，经 ummu_chunk_release_wait（线程态 IF=1
-     * 等 page_wait）落地后再重试；IF=0 无法睡眠时返回保留宿主（安全 defer，
-     * 不调用 finalize / 不 UAF）。 */
+     * 等 page_wait）落地后再重试；等待失败（如 IF=0 返回 -EAGAIN）时宿主
+     * 计数已归零、无主可重试：复位 release_active 后带诊断 panic，绝不静默滞留。 */
     for (;;) {
         pf_release_batch b{};
         pf_release_detach_batch_locked(pf, &b);
