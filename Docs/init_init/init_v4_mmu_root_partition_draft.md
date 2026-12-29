@@ -95,7 +95,7 @@
 // 2026-10-27 修订：init_image_pbase 已废（破坏性分段加载，映像 PA 只从
 // 账本的 ppn 来）；台账源 = loader 交付的 vmintervals（固定 6 条）。
 mmu_root* T1_adopt_init_tmp(phyaddr_t cr3, vaddr_t arg1_window,
-                            const bootinfo_vminterval_t* ivs, uint32_t iv_n,
+                            const bootinfo_vminterval_t* ivs, u32 iv_n,
                             loc_code_t* rc);
 ```
 
@@ -259,19 +259,19 @@ loc_code_t T3_create_panic(phyaddr_t panic_img_pbase, vaddr_t panic_img_vbase,
 ```cpp
 // 权威定义见 src/include/init/kernel_mmu.h；以下只是形状摘要。
 
-enum class world_kind : uint8_t { init, kernel_boot, panic };
+enum class world_kind : u8 { init, kernel_boot, panic };
 
 struct world_cfg {                 // root 级；不含 arena、不含窗口
     world_kind kind;
-    uint16_t   pcid;
+    u16   pcid;
 };
 
 // 运行期物理访问窗口 = 全局变量（boot 期 = arg1；
 // phase 3b 收尾 = phyaddr_window 资产的高半 VA）
 extern vaddr_t g_phy_window_vbase;
 
-enum class slot_state : uint8_t { free, private_owned, foreign };
-using owner_id = uint32_t;         // 0 = invalid
+enum class slot_state : u8 { free, private_owned, foreign };
+using owner_id = u32;         // 0 = invalid
 
 class mmu_root {
     phyaddr_t  pml4_pa_;           // 页表世界的唯一坐标（恒等映射）
@@ -283,15 +283,15 @@ class mmu_root {
 public:
     static mmu_root* adopt(phyaddr_t, const world_cfg&, loc_code_t*);
     static mmu_root* create(const world_cfg&, loc_code_t*);
-    loc_code_t mark_foreign(uint16_t, uint16_t);
+    loc_code_t mark_foreign(u16, u16);
     owner_id   alloc_owner_id();
-    loc_code_t claim_slots(owner_id, uint16_t, uint16_t);
+    loc_code_t claim_slots(owner_id, u16, u16);
     loc_code_t release_slots(owner_id);
     bool       is_using_this_cpu() const;    // 屏蔽 PCID/no-flush
     loc_code_t load_on_this_cpu() const;
 };
 
-enum class mapping_role : uint8_t { image, arena, window, asset, panic, reserved };
+enum class mapping_role : u8 { image, arena, window, asset, panic, reserved };
 
 struct ledger_entry { vm_interval interval; mapping_role role; };
 
@@ -306,7 +306,7 @@ struct clone_filter {              // 按 role 决定继承
     static constexpr clone_filter all() { return {true,true,true,true,true,true}; }
 };
 
-struct anchor_t { uint16_t start_pml4_idx, end_pml4_idx; };
+struct anchor_t { u16 start_pml4_idx, end_pml4_idx; };
 
 class mmu_partition {
     mmu_root*  root_;
@@ -318,12 +318,12 @@ class mmu_partition {
     owner_id   owner_id_;
     bool       sealed_;
 public:
-    static mmu_partition* create_private(mmu_root*, uint16_t, uint16_t, loc_code_t*);
+    static mmu_partition* create_private(mmu_root*, u16, u16, loc_code_t*);
     static mmu_partition* clone(const mmu_partition*, mmu_root*,
                                 const clone_filter&, loc_code_t*);
     loc_code_t map(const vm_interval&, mapping_role);
     loc_code_t adopt_entry(const vm_interval&, mapping_role);  // T1：不建页表
-    loc_code_t reserve(vaddr_t, uint64_t,
+    loc_code_t reserve(vaddr_t, u64,
                        mapping_role = mapping_role::reserved);
     loc_code_t vbase_alloc_map(const vm_interval&, mapping_role, vaddr_t*);
     loc_code_t unmap(vaddr_t);
@@ -331,7 +331,7 @@ public:
     loc_code_t set_arena(vaddr_t, vaddr_t);
     loc_code_t set_alloc_hint(vaddr_t);
     void       seal();
-    static vaddr_t pml4_idx_to_vbase(uint16_t);
+    static vaddr_t pml4_idx_to_vbase(u16);
 };
 ```
 
@@ -459,10 +459,10 @@ init 不生产它，因为单例是 kernel 内部 `.bss`/FPA，只有 kernel 知
 
 ```cpp
 struct kernel_world_handle {
-    uint64_t  magic;
-    uint32_t  version;
+    u64  magic;
+    u32  version;
     phyaddr_t pdpt_pa;        // 1MB 连续，256 页
-    uint16_t  pdpt_pages;     // 256
+    u16  pdpt_pages;     // 256
     vaddr_t   kernel_vaddr_base;  // 0xFFFF800000000000
     vaddr_t   kernel_vaddr_top;   // 已用高水位
 };

@@ -109,7 +109,7 @@ while (ring_buffer_count(rb) < 5) {
 
 ```
 // 任意自定义条件
-uint64_t flag = 0;
+u64 flag = 0;
 // 等待者:
 block_if_equal(&wq, &flag, 0, wait_other);
 // 通知者:

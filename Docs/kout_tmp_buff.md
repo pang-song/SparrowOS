@@ -46,8 +46,8 @@
 建议用 placement new 在单块栈内存上构造：
 
 ```
-constexpr uint32_t N = 64;
-alignas(kio::tmp_buff) uint8_t storage[sizeof(kio::tmp_buff) + sizeof(kio::tmp_buff::entry) * N];
+constexpr u32 N = 64;
+alignas(kio::tmp_buff) u8 storage[sizeof(kio::tmp_buff) + sizeof(kio::tmp_buff::entry) * N];
 
 kio::tmp_buff* buf = new (storage) kio::tmp_buff(N);
 // 构造函数内部把 entry_array 指向 storage + sizeof(tmp_buff)
@@ -85,7 +85,7 @@ kio::tmp_buff* buf = new (storage) kio::tmp_buff(N);
 - `kout` 消费时将 radix 应用于随后的数值条目。
 
 ## 错误码 / 位置码处理
-- 单独保存完整 `uint64_t raw` 或结构体拷贝（取决于后续实现）。
+- 单独保存完整 `u64 raw` 或结构体拷贝（取决于后续实现）。
 - 输出由 `kout` 统一处理 errno / `loc_code_t` 解析。
 
 ## 错误处理建议
@@ -100,8 +100,8 @@ kio::tmp_buff* buf = new (storage) kio::tmp_buff(N);
 
 ## 统计与诊断
 建议在 `tmp_buff` 中保留：
-- `uint32_t dropped_count`：当缓冲满时递增。
-- `uint32_t max_depth`：记录最大 entry_top。
+- `u32 dropped_count`：当缓冲满时递增。
+- `u32 max_depth`：记录最大 entry_top。
 
 ## 兼容性与演进
 - 若未来需要 heap 版本，可新增 `tmp_buff_heap`，但不破坏现有栈上约定。

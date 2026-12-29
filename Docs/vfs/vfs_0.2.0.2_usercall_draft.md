@@ -93,7 +93,7 @@
 
 ### D-j 每进程 fd 数暂定无限（已拍板，2026-12-14）
 
-> 设计方原话：**「`process.h` 里面的 `rb_map<uint32_t, file_t*> fds;` 不需要你的
+> 设计方原话：**「`process.h` 里面的 `rb_map<u32, file_t*> fds;` 不需要你的
 > 0..255 的限制，这个每个进程的 fd 数目暂定无限」**。
 
 落进本版的写法：
@@ -276,22 +276,22 @@
 
 ```cpp
 /* 0.2.0.2 权限不强制批：16 个 nr，全部 class 1 SHADOW。 */
-inline constexpr uint64_t LINUX_NR_PREAD      = 17;
-inline constexpr uint64_t LINUX_NR_PWRITE     = 18;
-inline constexpr uint64_t LINUX_NR_FSYNC      = 74;
-inline constexpr uint64_t LINUX_NR_TRUNCATE   = 76;
-inline constexpr uint64_t LINUX_NR_FTRUNCATE  = 77;
-inline constexpr uint64_t LINUX_NR_RENAME     = 82;
-inline constexpr uint64_t LINUX_NR_MKDIR      = 83;
-inline constexpr uint64_t LINUX_NR_RMDIR      = 84;
-inline constexpr uint64_t LINUX_NR_LINK       = 86;
-inline constexpr uint64_t LINUX_NR_UNLINK     = 87;
-inline constexpr uint64_t LINUX_NR_SYMLINK    = 88;
-inline constexpr uint64_t LINUX_NR_READLINK   = 89;
-inline constexpr uint64_t LINUX_NR_STATFS     = 137;
-inline constexpr uint64_t LINUX_NR_GETDENTS64 = 217;
-inline constexpr uint64_t LINUX_NR_FALLOCATE  = 285;
-inline constexpr uint64_t LINUX_NR_NEWFSTATAT = 262;
+inline constexpr u64 LINUX_NR_PREAD      = 17;
+inline constexpr u64 LINUX_NR_PWRITE     = 18;
+inline constexpr u64 LINUX_NR_FSYNC      = 74;
+inline constexpr u64 LINUX_NR_TRUNCATE   = 76;
+inline constexpr u64 LINUX_NR_FTRUNCATE  = 77;
+inline constexpr u64 LINUX_NR_RENAME     = 82;
+inline constexpr u64 LINUX_NR_MKDIR      = 83;
+inline constexpr u64 LINUX_NR_RMDIR      = 84;
+inline constexpr u64 LINUX_NR_LINK       = 86;
+inline constexpr u64 LINUX_NR_UNLINK     = 87;
+inline constexpr u64 LINUX_NR_SYMLINK    = 88;
+inline constexpr u64 LINUX_NR_READLINK   = 89;
+inline constexpr u64 LINUX_NR_STATFS     = 137;
+inline constexpr u64 LINUX_NR_GETDENTS64 = 217;
+inline constexpr u64 LINUX_NR_FALLOCATE  = 285;
+inline constexpr u64 LINUX_NR_NEWFSTATAT = 262;
 ```
 
 配套：
@@ -315,10 +315,10 @@ inline constexpr uint64_t LINUX_NR_NEWFSTATAT = 262;
 
 | 新助手 | 语义 | 落点 | 说明 |
 |---|---|---|---|
-| `int vfs_ftruncate(file_t* f, uint64_t size)` | 把 `vfs_truncate` 的「路径 → inode」换成「file → inode」 | `src/vfs/open.cpp` + `src/include/vfs/open.h` | 复用同一套校验（REG/目录/`i_rwsem`(write)/`i_op->truncate`），路径版与 fd 版**共享同一段校验函数**，避免两处口径分叉 |
-| `int vfs_fallocate_at(file_t* f, uint32_t mode, uint64_t off, uint64_t len)` | 同上，`vfs_fallocate` 的 fd 版 | 同上 | mode 白名单（0 / KEEP_SIZE / PUNCH_HOLE\|KEEP_SIZE）同一份 |
-| `int vfs_stat(vfs_view_t*, const path_t* base, const char* path, uint32_t flags, sparrow_stat* out)` | 路径 → inode → `sparrow_stat`（`vfs_fstat` 的路径版） | 同上 | `flags` 见 §0 D-f（含 `AT_EMPTY_PATH` 空路径分支）；填充逻辑与 `vfs_fstat` 共享一个 `fill_stat(inode*, sparrow_stat*)` |
-| `int64_t vfs_pread(file_t*, void* kbuf, uint64_t len, uint64_t off)` / `vfs_pwrite(...)` | 显式偏移、**不推进 `f_pos`** | 同上 | 实现路径按 §0 D-e：栈上临时 `file_t` 快照喂 fops，`file_ops` 不动 |
+| `int vfs_ftruncate(file_t* f, u64 size)` | 把 `vfs_truncate` 的「路径 → inode」换成「file → inode」 | `src/vfs/open.cpp` + `src/include/vfs/open.h` | 复用同一套校验（REG/目录/`i_rwsem`(write)/`i_op->truncate`），路径版与 fd 版**共享同一段校验函数**，避免两处口径分叉 |
+| `int vfs_fallocate_at(file_t* f, u32 mode, u64 off, u64 len)` | 同上，`vfs_fallocate` 的 fd 版 | 同上 | mode 白名单（0 / KEEP_SIZE / PUNCH_HOLE\|KEEP_SIZE）同一份 |
+| `int vfs_stat(vfs_view_t*, const path_t* base, const char* path, u32 flags, sparrow_stat* out)` | 路径 → inode → `sparrow_stat`（`vfs_fstat` 的路径版） | 同上 | `flags` 见 §0 D-f（含 `AT_EMPTY_PATH` 空路径分支）；填充逻辑与 `vfs_fstat` 共享一个 `fill_stat(inode*, sparrow_stat*)` |
+| `i64 vfs_pread(file_t*, void* kbuf, u64 len, u64 off)` / `vfs_pwrite(...)` | 显式偏移、**不推进 `f_pos`** | 同上 | 实现路径按 §0 D-e：栈上临时 `file_t` 快照喂 fops，`file_ops` 不动 |
 
 **锁**：新助手沿用既有锁序（`s_vfs_lock` → `i_rwsem` → `f_lock` 叶锁），
 **不新增任何锁**，`Docs/LockDiscipline.md` 本版只在确有保护对象变化时才动
@@ -360,7 +360,7 @@ VFS 用户态测试）、D-i（排在 0.2.1 之前）、D-j（每进程 fd 数�
 - **内容**：
   1. **先一笔 refactor**：把 `do_openat`/`do_chdir` 里重复的「路径拷贝 + 相对路径
      cwd 快照 + view 守卫 + 快照释放」抽成一个内部 helper（如
-     `usys_path_base(process*, uint64_t path_uva, char* dst, path_t* snap, const path_t** base)`），
+     `usys_path_base(process*, u64 path_uva, char* dst, path_t* snap, const path_t** base)`），
      行为逐字不变 —— 纯搬家，单独 commit；
   2. `do_mkdir` / `do_rmdir` / `do_unlink`（复用 helper）；
   3. `shadow_try` 门放行 3 个 nr；`shadow_main` 分派 3 个 nr；

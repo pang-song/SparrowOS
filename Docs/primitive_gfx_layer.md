@@ -35,11 +35,11 @@ struct Vec2i {
 class GfxPrim {
 public: 
     struct Info {
-        uint32_t width;              // horizentalResolution
-        uint32_t height;             // verticalResolution
-        uint32_t pitch_pixels;       // PixelsPerScanLine
-        uint32_t format;             // PixelBlueGreenRedReserved8BitPerColor
-        uint32_t fb_bytes;           // FrameBufferSize
+        u32 width;              // horizentalResolution
+        u32 height;             // verticalResolution
+        u32 pitch_pixels;       // PixelsPerScanLine
+        u32 format;             // PixelBlueGreenRedReserved8BitPerColor
+        u32 fb_bytes;           // FrameBufferSize
         uintptr_t fb_paddr;          // TFG 提供的物理地址
         uintptr_t fb_vaddr;          // 经过重映射的虚拟地址（WC）
         void* backbuffer;            // DRAM 后备缓冲区（WB），大小 == fb_bytes
@@ -57,12 +57,12 @@ public:
     static void FlushRect(Vec2i pos, Vec2i size);
 
     // Pixel / Geometry
-    static void PutPixelUnsafe(Vec2i pos, uint32_t color);
-    static void PutPixel(Vec2i pos, uint32_t color);
-    static void DrawHLine(Vec2i pos, int len, uint32_t color);
-    static void DrawVLine(Vec2i pos, int len, uint32_t color);
-    static void FillRect(Vec2i pos, Vec2i size, uint32_t color);
-    static void MoveUp(Vec2i pos, Vec2i size, int dy, uint32_t fill_color);
+    static void PutPixelUnsafe(Vec2i pos, u32 color);
+    static void PutPixel(Vec2i pos, u32 color);
+    static void DrawHLine(Vec2i pos, int len, u32 color);
+    static void DrawVLine(Vec2i pos, int len, u32 color);
+    static void FillRect(Vec2i pos, Vec2i size, u32 color);
+    static void MoveUp(Vec2i pos, Vec2i size, int dy, u32 fill_color);
 
     // Image blit
     static void Blit(Vec2i pos, const GfxImage* img);
@@ -109,21 +109,21 @@ private:
 - `sfence` 确保可见性。
 
 ### 像素 / 几何
-- `static void GfxPrim::PutPixelUnsafe(Vec2i pos, uint32_t color);`
-- `static void GfxPrim::PutPixel(Vec2i pos, uint32_t color);`
-- `static void GfxPrim::DrawHLine(Vec2i pos, int len, uint32_t color);`
-- `static void GfxPrim::DrawVLine(Vec2i pos, int len, uint32_t color);`
-- `static void GfxPrim::FillRect(Vec2i pos, Vec2i size, uint32_t color);`
-- `static void GfxPrim::MoveUp(Vec2i pos, Vec2i size, int dy, uint32_t fill_color);`
+- `static void GfxPrim::PutPixelUnsafe(Vec2i pos, u32 color);`
+- `static void GfxPrim::PutPixel(Vec2i pos, u32 color);`
+- `static void GfxPrim::DrawHLine(Vec2i pos, int len, u32 color);`
+- `static void GfxPrim::DrawVLine(Vec2i pos, int len, u32 color);`
+- `static void GfxPrim::FillRect(Vec2i pos, Vec2i size, u32 color);`
+- `static void GfxPrim::MoveUp(Vec2i pos, Vec2i size, int dy, u32 fill_color);`
 
 ### 图片 blit
 GOP 层只支持 **单一像素格式**（`PixelBlueGreenRedReserved8BitPerColor`）。调用者应通过 `GetInfo()` 获取像素格式并自行生成图片数据。
 因此 `GfxImage` 不再包含格式字段，`Blit` 以快速拷贝为目标。
 ```
 typedef struct {
-    uint32_t width;
-    uint32_t height;
-    uint32_t stride_bytes;
+    u32 width;
+    u32 height;
+    u32 stride_bytes;
     const void* pixels;
 } GfxImage;
 ```

@@ -69,14 +69,14 @@ void block_if_equal_cppenter(x64_standard_context_v2 *context)
 ```cpp
 void bq_flush_pending(blocked_tasks_clamps_t *clamp, bool is_timeout){
     ...
-    for (uint32_t i = 0; i < clamp->batch_count; ++i) {
+    for (u32 i = 0; i < clamp->batch_count; ++i) {
         task* t = clamp->arr[i];
         spinlock_interrupt_about_guard gt(t->task_lock);
         t->priv_ctx.rax = rax_enc;
         t->set_ready();                       // <<< 不查状态！set_ready() 允许 running→ready
         ...
     }
-    for (uint32_t i = 0; i < clamp->batch_count; ++i) {
+    for (u32 i = 0; i < clamp->batch_count; ++i) {
         per_processor_scheduler* target = get_other_scheduler(t->belonged_processor_id); // <<< 无边界
         spinlock_interrupt_about_guard gs(target->sched_lock);
         int rc = target->insert_ready_task(t, false);   // <<< 进 ready 队列
@@ -95,7 +95,7 @@ void bq_flush_pending(blocked_tasks_clamps_t *clamp, bool is_timeout){
 ```cpp
 task* to_run=[&]()->task*{
     { spinlock(this->sched_lock); if(this->ready_queue.size()){...pop...} }
-    for(uint64_t i=0;i<logical_processor_count;i++){
+    for(u64 i=0;i<logical_processor_count;i++){
         per_processor_scheduler*other=get_other_scheduler(i);
         if(other==this)continue;
         { spinlock(other->sched_lock);                    // <<< 跨核偷别的核 ready 队列
@@ -114,10 +114,10 @@ task* to_run=[&]()->task*{
 `src/arch/x86_64/core_hardwares/NVMe/NVMe_interrupts.cpp:115-122`：
 
 ```cpp
-uint64_t NVMe_Controller::interrupt_handle(interrupt_token_t *token){
+u64 NVMe_Controller::interrupt_handle(interrupt_token_t *token){
     __uint128_t token_private = token->token_private;
     NVMe_Controller* dev = (NVMe_Controller*)token_private;
-    uint16_t cqid = token->token_private >> 64;
+    u16 cqid = token->token_private >> 64;
     dev->cq_interrupt_handler(cqid);          // cqs[cqid] 无边界
     return 1; // TOKEN_FLAG_MASK_TOKEN_SCHEDULE   <<< 恒置位 ⇒ 每个 CQ 中断都跑整段 resched→sched
 }
@@ -174,7 +174,7 @@ dev_tools/tcg-trace/tcg-trace.sh --tag sv --repeat 40 --timeout 40 --cap-gb 1 --
 # 3) 关键变量：SMP=6、-cpu max（TCG）、宿主负载 2~4×yes（12×会把 AP-bringup 超时顶出来，见 WRAITH §8-1）
 ```
 - **对照协议**：`probe_verbose=1`（面包屑全开） vs `=0` vs **无探针基线**，各 N 跑，记录异常率 + 宿主负载。若"全开"把竞态压没，说明探针栈占用（1KB/次）改变了时序 —— 这本身就是"栈深敏感"的旁证。
-- **结构性验证（修，不是探）**：加一个 **`-DWRAITH_ONCPU_GUARD`** 编译开关：给 `task` 加 `volatile uint32_t on_cpu`，在 `sched():293 atomic_load()` 前写"本核"，在 `sleep_tasks_wake` 看见"目标核已在跑该任务却被再次入队"时只是 `WRAITH_LOG` 不 panic。**这是把 §2.A 从"推断"变成"可判"的最短路径**（不改默认行为）。
+- **结构性验证（修，不是探）**：加一个 **`-DWRAITH_ONCPU_GUARD`** 编译开关：给 `task` 加 `volatile u32 on_cpu`，在 `sched():293 atomic_load()` 前写"本核"，在 `sleep_tasks_wake` 看见"目标核已在跑该任务却被再次入队"时只是 `WRAITH_LOG` 不 panic。**这是把 §2.A 从"推断"变成"可判"的最短路径**（不改默认行为）。
 
 ---
 

@@ -58,14 +58,14 @@ FRED 机制提供了向量号递送能力——每个中断入口自动携带向
 ```cpp
 // Interrupt.h
 struct interrupt_token_t {
-    uint64_t flags;           // bit 0: NEED_RESCHED
-    uint64_t token_private;   // O(1) trigger source encoding
+    u64 flags;           // bit 0: NEED_RESCHED
+    u64 token_private;   // O(1) trigger source encoding
     void   (*func)(interrupt_token_t* token);
 };
 
 // GS_complex.h — per-CPU 存储
 struct gs_complex_t {
-    uint64_t slots[256];             // [0x0000, 0x0800)
+    u64 slots[256];             // [0x0000, 0x0800)
     interrupt_token_t tokens[256];   // [0x0800, 0x1800) ← 6144 bytes
     // ... GDT/TSS/FPU/stacks ...
 };
@@ -76,17 +76,17 @@ struct gs_complex_t {
 ```cpp
 class idt_vec_dispatch_mgr {
     static int Init();
-    static uint8_t alloc_vec(interrupt_token_t* token, uint32_t pid, int&);
-    static uint8_t alloc_vec_by_apicid(interrupt_token_t*, uint32_t apicid, int&);
-    static int free_vec(uint8_t vec, uint32_t pid);
-    static interrupt_token_t* get_vec(uint8_t vec, uint32_t pid, int&);
+    static u8 alloc_vec(interrupt_token_t* token, u32 pid, int&);
+    static u8 alloc_vec_by_apicid(interrupt_token_t*, u32 apicid, int&);
+    static int free_vec(u8 vec, u32 pid);
+    static interrupt_token_t* get_vec(u8 vec, u32 pid, int&);
 };
 
 // extern "C" 统一入口，IDT/FRED 切换时只改这里
-uint8_t out_interrupt_vec_alloc(interrupt_token_t*, uint32_t pid, int*);
-uint8_t out_interrupt_vec_alloc_by_apicid(interrupt_token_t*, uint32_t apicid, int*);
-int out_interrupt_vec_free(uint8_t vec, uint32_t pid);
-interrupt_token_t* out_interrupt_vec_get(uint8_t vec, uint32_t pid, int*);
+u8 out_interrupt_vec_alloc(interrupt_token_t*, u32 pid, int*);
+u8 out_interrupt_vec_alloc_by_apicid(interrupt_token_t*, u32 apicid, int*);
+int out_interrupt_vec_free(u8 vec, u32 pid);
+interrupt_token_t* out_interrupt_vec_get(u8 vec, u32 pid, int*);
 ```
 
 ## alloc_vec 验证链

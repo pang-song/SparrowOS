@@ -70,7 +70,7 @@
 - 位置：`blob_praser(const boot_cfg_blob_header*, int*)`、`validate(const boot_cfg_blob_header*, ...)`
 - 问题：实现里从没写过 blob，但**签名允许写**——「只读」目前是注释承诺，
   不是编译期保证。
-- 处置：全部 const 化；成员 `file` 一并改 `const uint8_t*`。
+- 处置：全部 const 化；成员 `file` 一并改 `const u8*`。
   于是解析器**只持有指向 blob 的 const 指针**，连误写都做不到。
 
 ### R3 — `check_res` 声明序垫底 + 构造时机纪律（唯一真正的并发风险）
@@ -112,14 +112,14 @@ AP / 线程都是这些点之后才存在的，「构造完成 → 发布指针 
 // 每端一个 .cpp
 namespace {
 // .bss 生内存（宪法 §3.4 禁全局 C++ 构造函数）
-alignas(blob_praser) static uint8_t g_cfg_store[sizeof(blob_praser)];
+alignas(blob_praser) static u8 g_cfg_store[sizeof(blob_praser)];
 }
 const blob_praser* g_cfg_view = nullptr;   // 最后发布
 
 void boot_cfg_open(...) {                   // 单线程 boot 点调一次
     int rc = 0;
     auto* p = new (g_cfg_store) blob_praser(hdr, &rc);
-    g_cfg_stat.status = (uint8_t)rc;        // 失败也发布：p->ok()==false → find 恒 nullptr
+    g_cfg_stat.status = (u8)rc;        // 失败也发布：p->ok()==false → find 恒 nullptr
     g_cfg_view = p;                         // ← 唯一发布点，必须在最后
 }
 ```

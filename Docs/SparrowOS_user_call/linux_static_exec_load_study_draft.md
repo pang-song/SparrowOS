@@ -858,12 +858,12 @@ vaddr_t map_end    = page_align(seg_end);
 for (vaddr_t va = map_start; va < map_end; va += PAGE) {
     vaddr_t page_end = va + PAGE;
 
-    uint64_t file_bytes = overlap(va, page_end, file_start, file_end);
-    uint64_t seg_bytes  = overlap(va, page_end, seg_start,  seg_end);
+    u64 file_bytes = overlap(va, page_end, file_start, file_end);
+    u64 seg_bytes  = overlap(va, page_end, seg_start,  seg_end);
 
     if (file_bytes == PAGE && seg_bytes == PAGE) {
         // 整页文件：file object
-        uint64_t file_off = (p_offset - (seg_start - map_start)) + (va - map_start);
+        u64 file_off = (p_offset - (seg_start - map_start)) + (va - map_start);
         map_file_page(va, file_off, prot);
     } else if (file_bytes == 0) {
         // 整页 bss / 段前段后 padding：匿名零页

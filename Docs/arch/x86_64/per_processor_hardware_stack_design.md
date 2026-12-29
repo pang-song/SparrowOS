@@ -112,8 +112,8 @@ DF/MC/NMI 从 8~12KB 统一提升到 32KB（与 rsp0 一致）。原因：
 
 ```cpp
 // init_init.cpp Phase 3b — hardware stacks 分配
-uint64_t stack_stride = sizeof(per_processor_hardware_stack_t);  // 含 5 guard 页
-uint64_t total_phys   = logical_processor_count * stack_stride + 4096;  // + 尾 guard
+u64 stack_stride = sizeof(per_processor_hardware_stack_t);  // 含 5 guard 页
+u64 total_phys   = logical_processor_count * stack_stride + 4096;  // + 尾 guard
 
 iv.arch_info.hdstacks_interval_pbase = page_allocator::available_meminterval_probe_keep(...);
 iv.arch_info.hdstacks_interval_vbase = va_alloc_up(total_virt, 12);
@@ -160,16 +160,16 @@ hw_stacks.npages   = arch->hdstacks_4kbpgs_count;
 
 ```cpp
 struct per_processor_hardware_stack_t {
-    uint8_t guard1[4096];                // 0x0000 — 未映射
-    uint8_t stack_rsp0[RSP0_STACKSIZE];  // 0x1000 — CPL3→0 核心栈
-    uint8_t guard2[4096];                // 未映射
-    uint8_t stack_ist1[DF_STACKSIZE];    // Double Fault 栈
-    uint8_t guard3[4096];                // 未映射
-    uint8_t stack_ist2[MC_STACKSIZE];    // Machine Check 栈
-    uint8_t guard4[4096];                // 未映射
-    uint8_t stack_ist3[NMI_STACKSIZE];   // NMI 栈
-    uint8_t guard5[4096];                // 未映射
-    uint8_t stack_ist4[BP_DBG_STACKSIZE];// Breakpoint/Debug 栈
+    u8 guard1[4096];                // 0x0000 — 未映射
+    u8 stack_rsp0[RSP0_STACKSIZE];  // 0x1000 — CPL3→0 核心栈
+    u8 guard2[4096];                // 未映射
+    u8 stack_ist1[DF_STACKSIZE];    // Double Fault 栈
+    u8 guard3[4096];                // 未映射
+    u8 stack_ist2[MC_STACKSIZE];    // Machine Check 栈
+    u8 guard4[4096];                // 未映射
+    u8 stack_ist3[NMI_STACKSIZE];   // NMI 栈
+    u8 guard5[4096];                // 未映射
+    u8 stack_ist4[BP_DBG_STACKSIZE];// Breakpoint/Debug 栈
 };
 ```
 
@@ -224,8 +224,8 @@ struct per_processor_hardware_stack_t {
 #### 栈底计算
 
 ```cpp
-constexpr uint64_t RED_ZONE        = 0x40;
-constexpr uint64_t RSP0_BOTTOM_OFF = RSP0_BASE_OFF + RSP0_STACKSIZE - RED_ZONE;
+constexpr u64 RED_ZONE        = 0x40;
+constexpr u64 RSP0_BOTTOM_OFF = RSP0_BASE_OFF + RSP0_STACKSIZE - RED_ZONE;
 ```
 
 栈在 x86_64 中**向下增长**（向低地址方向）。所以：
@@ -267,10 +267,10 @@ $$\text{RSP}_{\text{init}} = \text{stack\_base} + \text{stack\_size} - \text{RED
 所有 IST 栈使用相同的计算方式：
 
 ```cpp
-constexpr uint64_t IST1_BOTTOM_OFF = IST1_BASE_OFF + DF_STACKSIZE - RED_ZONE;
-constexpr uint64_t IST2_BOTTOM_OFF = IST2_BASE_OFF + MC_STACKSIZE - RED_ZONE;
-constexpr uint64_t IST3_BOTTOM_OFF = IST3_BASE_OFF + NMI_STACKSIZE - RED_ZONE;
-constexpr uint64_t IST4_BOTTOM_OFF = IST4_BASE_OFF + BP_DBG_STACKSIZE - RED_ZONE;
+constexpr u64 IST1_BOTTOM_OFF = IST1_BASE_OFF + DF_STACKSIZE - RED_ZONE;
+constexpr u64 IST2_BOTTOM_OFF = IST2_BASE_OFF + MC_STACKSIZE - RED_ZONE;
+constexpr u64 IST3_BOTTOM_OFF = IST3_BASE_OFF + NMI_STACKSIZE - RED_ZONE;
+constexpr u64 IST4_BOTTOM_OFF = IST4_BASE_OFF + BP_DBG_STACKSIZE - RED_ZONE;
 ```
 
 硬件在 TSS 中加载的 `rsp0` / `ist[N]` 直接指向 `BOTTOM_OFF` 对应的地址，第一压栈帧落在 RED_ZONE 范围内。
@@ -318,8 +318,8 @@ hw_stacks.vbase (页对齐)
 
 ```cpp
 // init_init.cpp Phase 3b
-for (uint32_t p = 0; p < logical_processor_count; p++) {
-    uint64_t  proc_off = p * stack_stride;
+for (u32 p = 0; p < logical_processor_count; p++) {
+    u64  proc_off = p * stack_stride;
     phyaddr_t proc_p   = hdstacks_pbase + proc_off;
     vaddr_t   proc_v   = hdstacks_vbase + proc_off;
 
@@ -346,7 +346,7 @@ for (uint32_t p = 0; p < logical_processor_count; p++) {
 
 ```cpp
 // init_init.cpp Phase 4.5
-for (uint32_t p = 0; p < pcount; p++) {
+for (u32 p = 0; p < pcount; p++) {
     gs_complex_t* cx = (gs_complex_t*)(gs_base + p * GS_COMPLEX_STRIDE);
     per_processor_hardware_stack_t* st = cx->stacks_ptr;
     vaddr_t st_va = (vaddr_t)st;
@@ -388,8 +388,8 @@ CR3 刷新后，Phase 3b 建立的映射丢失。`kimg_affiliate_property_map1` 
 
 ```cpp
 // mem_init.cpp
-for (uint32_t p = 0; p < logical_processor_count; p++) {
-    uint64_t  off    = p * stack_stride;
+for (u32 p = 0; p < logical_processor_count; p++) {
+    u64  off    = p * stack_stride;
     vaddr_t   proc_v = hw_v + off;
     phyaddr_t proc_p = hw_p + off;
 

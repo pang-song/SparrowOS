@@ -47,7 +47,7 @@ SparrowOS 不完全兼容 Linux 的 swap 格式——只复用磁盘布局的 he
 
 **方案 A：Linux 式 bit spinlock**
 
-在 `flags` 字段（uint64_t，只用了低 8 bit）的 bit 0 实现位自旋锁，
+在 `flags` 字段（u64，只用了低 8 bit）的 bit 0 实现位自旋锁，
 复用现有字段，不额外占空间。用 `__atomic_test_and_set` 和 `__atomic_clear_bit`
 实现 `page_trylock`/`page_lock`/`page_unlock`。
 
@@ -72,12 +72,12 @@ struct page_cache_node_t{
     page_v2 meta;                //  8B
     page_cache_node_t* next;     //  8B
     page_cache_node_t* prev;     //  8B
-    uint64_t flags;              //  8B
-    uint64_t offset_of_file;     //  8B
-    uint32_t refcount;           //  4B
-    uint32_t map_count;          //  4B
+    u64 flags;              //  8B
+    u64 offset_of_file;     //  8B
+    u32 refcount;           //  4B
+    u32 map_count;          //  4B
     spinlock_cpp_t pg_lock;      //  1B  ← 取自 reserved[0]
-    uint8_t  reserved_pad[15];   // 15B  ← reserved[2] 被拆
+    u8  reserved_pad[15];   // 15B  ← reserved[2] 被拆
 };
 static_assert(sizeof(page_cache_node_t) == 64);
 ```
@@ -137,8 +137,8 @@ swap 是内存的延伸，断电即废。bitmap 只存在于运行时：
 // 物理设备抽象
 struct swap_device {
     struct block_dev *bdev;      // 块设备
-    uint64_t          slot_count; // 32K 槽总数
-    uint8_t          *bitmap;     // 32KB 比特图（内存驻留，swapon kzalloc，swapoff kfree）
+    u64          slot_count; // 32K 槽总数
+    u8          *bitmap;     // 32KB 比特图（内存驻留，swapon kzalloc，swapoff kfree）
     spinlock_cpp_t    lock;
     // ... LRU 链表头 ...
 };
@@ -234,8 +234,8 @@ struct BuddyControlBlock {
     // ── LRU 链表 ──
     page_cache_node_t* lru_active_head;     // 活跃链表
     page_cache_node_t* lru_inactive_head;   // 非活跃链表
-    uint64_t nr_active;
-    uint64_t nr_inactive;
+    u64 nr_active;
+    u64 nr_inactive;
 };
 ```
 
@@ -291,13 +291,13 @@ for each BCB:
 
 ```cpp
 // 在 page_cache_node_t::flags 中已占用的 bit
-constexpr uint64_t PG_DIRTY      = 1ULL << 0;   // 写入过
-constexpr uint64_t PG_WRITEBACK  = 1ULL << 1;   // 回写 IO 中
-constexpr uint64_t PG_UPTODATE   = 1ULL << 2;   // 内容有效
-constexpr uint64_t PG_SWAPPING   = 1ULL << 3;   // 换出管道中
-constexpr uint64_t PG_REFERENCED = 1ULL << 4;   // 最近访问
-constexpr uint64_t PG_ACTIVE     = 1ULL << 5;   // 活跃 LRU
-constexpr uint64_t PG_RECLAIM    = 1ULL << 6;   // 回收进行中
+constexpr u64 PG_DIRTY      = 1ULL << 0;   // 写入过
+constexpr u64 PG_WRITEBACK  = 1ULL << 1;   // 回写 IO 中
+constexpr u64 PG_UPTODATE   = 1ULL << 2;   // 内容有效
+constexpr u64 PG_SWAPPING   = 1ULL << 3;   // 换出管道中
+constexpr u64 PG_REFERENCED = 1ULL << 4;   // 最近访问
+constexpr u64 PG_ACTIVE     = 1ULL << 5;   // 活跃 LRU
+constexpr u64 PG_RECLAIM    = 1ULL << 6;   // 回收进行中
 // bit 7+ 空闲
 ```
 

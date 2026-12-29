@@ -103,9 +103,9 @@ kshell 不再维护静态 slot 表；**所有用户进程登记在一棵全局�
 struct process {
     // ...
     Ktemplats::RBIntrusiveNode reg_node{};  // 登记树钩子（零分配，内嵌 PCB）
-    uint32_t proc_flags = 0;                // bit0 = PROC_FLAG_KSH_SPAWNED
+    u32 proc_flags = 0;                // bit0 = PROC_FLAG_KSH_SPAWNED
     char*    path = nullptr;                // 深拷贝的 view 内绝对路径（procs 展示）
-    uint64_t launch_us = 0;                 // 创建时刻（procs elapsed）
+    u64 launch_us = 0;                 // 创建时刻（procs elapsed）
 };
 ```
 

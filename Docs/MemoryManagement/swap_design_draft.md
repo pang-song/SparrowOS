@@ -158,11 +158,11 @@ Linux 需要它，是因为 **PTE swap entry 里只有 slot**、`struct page` �
 ### 4.1 `chunk` 字段与 flags（2026-12-21 设计方拍板：统一 `on_dma` + A/D）
 
 `chunk.h` 仍是 32B 紧凑布局：`raw_meta` 位域（order/state/flags）+ `real_address` +
-`map_count`/`pin_count`/`borrow_count`，原先 4B 尾填充显式改成 `uint32_t dma_gen`。
+`map_count`/`pin_count`/`borrow_count`，原先 4B 尾填充显式改成 `u32 dma_gen`。
 `state` 保持四个值，**不再新增 `SWAP_IN`（与 `borrowed=3` 冲突）或 `SWAPOUT` flag**：
 
 ```c
-enum class chunk_state : uint8_t {
+enum class chunk_state : u8 {
     resident = 0,   // 驻留；real_address = paddr（on_dma 写回/换出时仍是 paddr）
     swapped  = 1,   // 已换出；real_address = 槽编码（on_dma 换入时仍是槽）
     faulting = 2,   // 首次抓取、内容尚不可用；等待者阻塞
@@ -197,8 +197,8 @@ kDetached = 1u << 4;  // 既有 borrow/COW 摘链标记
 ```c
 struct content_tree {
     ...
-    uint8_t      klass;
-    uint8_t      reclaim_policy; // 草案：writeback_drop / swapout；publish 前定值，之后只读
+    u8      klass;
+    u8      reclaim_policy; // 草案：writeback_drop / swapout；publish 前定值，之后只读
     ...
     page_index_t pages;
     WaitQueue    page_wait;      // 草案：FAULTING / on_dma 在途的等待者
@@ -235,31 +235,31 @@ real_address = paddr（chunk 基址，不是槽号）
 ```c
 struct swap_interval_t {          // swapon 输入：一段连续 4K 页窗口
     kblk::block_device* blk;      // 长期借用；假设 gendisk 永恒存在、不热拔
-    uint64_t pages_count;         // order-0(4K) 页数，> 0
-    uint64_t in_blk_base_lba;     // 该窗口内起始 LBA（设备 LBS 单位）
+    u64 pages_count;         // order-0(4K) 页数，> 0
+    u64 in_blk_base_lba;     // 该窗口内起始 LBA（设备 LBS 单位）
 };
 
 class swap_storage_t {            // 一次 swapon 实例；area_id 登记到全局表
     swap_interval_index* intervals;   // 排序后的区间 + logical_page_base
-    uint32_t intervals_count;
-    uint64_t pages_count_;            // 总 order-0 槽数（含保留头槽 0）
-    uint64_t free_slots_;             // 当前空闲槽数（不含头槽）
-    uint64_t in_storage_chunks_;      // 当前 SWAPPED chunk 数（多页 chunk 算 1）
-    uint64_t swap_in_pages_, swap_out_pages_; // 累计 4K 页数
+    u32 intervals_count;
+    u64 pages_count_;            // 总 order-0 槽数（含保留头槽 0）
+    u64 free_slots_;             // 当前空闲槽数（不含头槽）
+    u64 in_storage_chunks_;      // 当前 SWAPPED chunk 数（多页 chunk 算 1）
+    u64 swap_in_pages_, swap_out_pages_; // 累计 4K 页数
     swap_alloc_engine alloc_engine;   // BCB_fnd_V5 外层包装（§4.5）
     swap_io_pool io_pool;             // 预分配 IO 槽池（平铺 kblk::bio + 指针表 + 位图）
-    uint8_t area_id_;                 // swapon 分配 0..63；未 active=0xFF
+    u8 area_id_;                 // swapon 分配 0..63；未 active=0xFF
     bool active_, swapoff_in_progress;
     spinlock_cpp_t lock;              // 叶锁：槽/池/计数/状态；不跨 I/O
 };
 
 struct swap_bio {                 // 调用方在外部构造并持有；storage 不分配/回收本体
     chunk* c; content_host_t* host;   // 调用方填：目标 chunk / 宿主
-    swap_bio_dir dir; uint8_t order; page_state_t page_state;
+    swap_bio_dir dir; u8 order; page_state_t page_state;
     swap_storage_t* owner;            // 以下 storage 维护、调用方只读
     swap_bio_phase phase;             // idle/prepared/submitted/waited/done/failed
-    uint64_t base_slot, paddr;
-    uint32_t bio_count, submitted, dma_gen;
+    u64 base_slot, paddr;
+    u32 bio_count, submitted, dma_gen;
     int status;                       // 首个负 errno
     kblk::bio** bios;                 // 指向 io_pool 内连续切片
     void* io_token;

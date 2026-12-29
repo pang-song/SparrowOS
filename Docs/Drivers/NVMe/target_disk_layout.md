@@ -18,14 +18,14 @@
 
 ## 数据布局规则
 
-将整个 LBA 空间视为连续的大端/小端无关的 `uint32_t` 数组。
-每个扇区有 `sector_size / 4 = 1024` 个 `uint32_t` 元素。
+将整个 LBA 空间视为连续的大端/小端无关的 `u32` 数组。
+每个扇区有 `sector_size / 4 = 1024` 个 `u32` 元素。
 
 **核心公式:**
 
 ```
 对于 LBA 起始扇区 n，扇区内字节偏移 o (0 ≤ o < 4096)：
-  uint32_t* data = (uint32_t*)sector_data;
+  u32* data = (u32*)sector_data;
   对 i 从 0 到 1023:
     data[i] = n × 1024 + i
 ```
@@ -45,12 +45,12 @@
 ```c
 // sector_size 由 NVMe Identify Namespace 解析得出（对本盘为 4096）
 // buf 为扇区数据缓冲区，count 为连续 LBA 数量
-bool verify_sequence(void* buf, uint64_t start_lba, uint32_t sector_size, uint32_t count) {
-    uint32_t* p = (uint32_t*)buf;
-    uint32_t u32_per_sector = sector_size / sizeof(uint32_t);  // 4096/4 = 1024
-    uint32_t base = (uint32_t)(start_lba * u32_per_sector);
-    uint32_t total_u32 = count * u32_per_sector;
-    for (uint32_t i = 0; i < total_u32; i++) {
+bool verify_sequence(void* buf, u64 start_lba, u32 sector_size, u32 count) {
+    u32* p = (u32*)buf;
+    u32 u32_per_sector = sector_size / sizeof(u32);  // 4096/4 = 1024
+    u32 base = (u32)(start_lba * u32_per_sector);
+    u32 total_u32 = count * u32_per_sector;
+    for (u32 i = 0; i < total_u32; i++) {
         if (p[i] != base + i)
             return false;  // 第一个不匹配即可判定失败
     }

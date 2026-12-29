@@ -165,7 +165,7 @@ GPR 全 0，`iret.rip=0xffff8000000539a2`、`cs=0x8`、`rflags=0x10202`、
 285     {
 286     spinlock_interrupt_about_guard g1(to_run->task_lock);
 287     if (!to_run->set_running()) ...
-290     gs_u64_write(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX,(uint64_t)to_run);
+290     gs_u64_write(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX,(u64)to_run);
 294     snap = to_run->priv_ctx;                   // F2：锁内快照【源】不撕裂
 ...
 308     }                                          // 释放 to_run->task_lock，IF 恢复
@@ -431,7 +431,7 @@ exit CPU: :340/:341 仍在用这片栈做 iret
 #ifdef SCHED_HANDOFF_TEST_WIDEN
 // 发布已完成；本核仍在旧栈上。cli 下忙等，宿主无法用中断救场，
 // 另一核必然有机会偷走 prev 并在同一片栈上开跑。
-for (volatile uint64_t i = 0; i < SCHED_HANDOFF_TEST_WIDEN; ++i) asm volatile("pause");
+for (volatile u64 i = 0; i < SCHED_HANDOFF_TEST_WIDEN; ++i) asm volatile("pause");
 #endif
 ```
 

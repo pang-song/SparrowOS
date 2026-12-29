@@ -116,7 +116,7 @@ blob_praser pr(reinterpret_cast<const boot_cfg_blob_header*>(g_raw), &rc);
 if (rc != static_cast<int>(blob_praser::prase_status::ok)) {
     /* status_name(rc) 只做错误名；明确失败，不静默回退 */
 }
-const char* v = nullptr; uint32_t vl = 0;
+const char* v = nullptr; u32 vl = 0;
 if (!pr.find("audit.device", &v, &vl) || v == nullptr || vl == 0) {
     /* 缺键/格式错误 -> 打印失败并退出非 0 */
 }

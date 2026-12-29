@@ -34,7 +34,7 @@ PCIe 定位器(locator)  →  设备容器(Facade+Registry)  →  协议 Builder
 
 | 入口 | 位置 | 状态 |
 |---|---|---|
-| `NVMe_Controller::Init(uint64_t flags)` | `NVMe_init_thread.cpp:126` | **无调用者**（全仓 grep 仅定义处）→ 事实死代码 |
+| `NVMe_Controller::Init(u64 flags)` | `NVMe_init_thread.cpp:126` | **无调用者**（全仓 grep 仅定义处）→ 事实死代码 |
 | `nvme_parallel_init_all()` | `NVMe_init_thread.cpp:403`，声明 `NVMe_surface.h:270` | **活路径**，被 `kthread_ymir.cpp:55` 调用 |
 
 两条路径**各自重复了一遍 PCIe 扫描 + 建 `node_array` + spawn 线程**（`:157-195` vs `:114-198`）。这是"该抽总线层"的最强信号。
@@ -51,7 +51,7 @@ PCIe 定位器(locator)  →  设备容器(Facade+Registry)  →  协议 Builder
 
 ### 1.3 定位器与产物
 
-- **定位器**：`NVMe_Controller::node{ pcie_seg, pcie_bus, pcie_dev, pcie_func, ecam_va, controller }`（`NVMe_surface.h:28-35`）+ 全局 `static node* node_array; static uint32_t controllers_count;`（`:165-166`）。
+- **定位器**：`NVMe_Controller::node{ pcie_seg, pcie_bus, pcie_dev, pcie_func, ecam_va, controller }`（`NVMe_surface.h:28-35`）+ 全局 `static node* node_array; static u32 controllers_count;`（`:165-166`）。
 - **产物**：`NSs = new BlockDevice[nn]`（`second_stage_init` `:375-413`），每个带 `ops.read/write/flush/discard` 函数指针 + `private_data` 内 `NVMe_device_private_v2{controller,nsid}`（`block_device.h:14-30`）。
 - **状态机**：`NVMe::ctrl_state_t{ CTRL_UNINIT, CTRL_ENABLING, CTRL_READY, CTRL_FAULT }`（`base.h:9-14`）。
 
@@ -145,8 +145,8 @@ PCIe 定位器(locator)  →  设备容器(Facade+Registry)  →  协议 Builder
 ```cpp
 struct NVMe_build_cfg {
     // 队列/绑核拓扑
-    uint16_t io_sq_count;            // default: logical_processor_count
-    uint16_t io_cq_count;            // default: min(max_msix-1, logical_processor_count)
+    u16 io_sq_count;            // default: logical_processor_count
+    u16 io_cq_count;            // default: min(max_msix-1, logical_processor_count)
     enum bind_policy_t { ONE_CQ_PER_CPU, SQ_CQ_ROUND_ROBIN } bind;
     // 可选能力
     bool     enable_hmb;             // default: true
@@ -176,7 +176,7 @@ public:
     NVMe_Builder& build_namespaces();
 
     // 提交点：成功 = 交还 controller + 块设备列表；失败 = 全量回滚、无副作用
-    int build(NVMe_Controller*& out_ctrl, BlockDevice**& out_ns, uint32_t& out_n);
+    int build(NVMe_Controller*& out_ctrl, BlockDevice**& out_ns, u32& out_n);
 };
 ```
 
@@ -264,8 +264,8 @@ public:
 ```cpp
 // ── 上下文：一次 PCIe 定位 ──
 struct PcieLocator {
-    uint16_t seg;
-    uint8_t  bus, dev, func;
+    u16 seg;
+    u8  bus, dev, func;
     vaddr_t  ecam_va;
 };
 
@@ -273,8 +273,8 @@ struct PcieLocator {
 class IDeviceSink {
 public:
     virtual ~IDeviceSink() = default;
-    virtual int add_block_device(BlockDevice* devs, uint32_t n) = 0;
-    // 未来：virtual int add_net_device(NetDevice* devs, uint32_t n) = 0;
+    virtual int add_block_device(BlockDevice* devs, u32 n) = 0;
+    // 未来：virtual int add_net_device(NetDevice* devs, u32 n) = 0;
 };
 
 // ── 驱动绑定（对齐 UEFI Supported/Start/Stop）──

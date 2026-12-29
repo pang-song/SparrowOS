@@ -294,7 +294,7 @@ e1000e 的「状态机」不是一张图，而是**四层状态叠在一起**：
 按「能单独失败、能单独观测」来切，不照抄 Linux 的 netdev 生命周期：
 
 ```cpp
-enum class phase : uint8_t {
+enum class phase : u8 {
     absent,      // 没有选中/没有匹配设备
     located,     // BDF、BAR、device_id、BAR 版面已确认；设备未被触碰
     quiesced,    // 中断掩码已关、Command 已知、DMA 未开
@@ -418,7 +418,7 @@ N 轮 `online/offline` 后仍为 0（单调配平，不靠单轮巧合）。
 而是 `running` 内部持续变化的**子状态**。建议：
 
 ```cpp
-enum class link_state : uint8_t {
+enum class link_state : u8 {
     unknown,      // 尚未对账 / PHY 掉电 / 固件接管
     down,         // BMSR.LSTATUS=0 且 STATUS.LU=0
     negotiating,  // PHY 上电、自协商进行中
@@ -679,7 +679,7 @@ Address: 00000000fee01058  Data: 0000
 
 **`IMS`/`IMC` 不是赋值语义**：`IMS` 只置位、`IMC` 只清位，写 `0` 到
 `IMS` 不会关掉任何东西。对象接口应按动作命名：
-`irq_mask_set(uint32_t)` / `irq_mask_clear(uint32_t)`，禁止出现
+`irq_mask_set(u32)` / `irq_mask_clear(u32)`，禁止出现
 `IMS = ...` 这种「看起来像赋值」的写法。
 
 #### 4.9.4 我们现在是纯轮询，但 `ICR` 仍然有用

@@ -7,12 +7,12 @@
 1.1 hard_interrupt_func_t → interrupt_token_t
 
   旧:
-    typedef void (*hard_interrupt_func_t)(x64_standard_context_v2*, uint8_t, uint32_t);
+    typedef void (*hard_interrupt_func_t)(x64_standard_context_v2*, u8, u32);
 
   新:
     struct interrupt_token_t {
-        uint64_t flags;           // bit 0: TOKEN_FLAG_NEED_RESCHED
-        uint64_t token_private;   // O(1) 触发源定位（NVMe ctrl×qidx 等）
+        u64 flags;           // bit 0: TOKEN_FLAG_NEED_RESCHED
+        u64 token_private;   // O(1) 触发源定位（NVMe ctrl×qidx 等）
         void   (*func)(interrupt_token_t* token);
     };
 
@@ -46,8 +46,8 @@
   免除 caller 维护 processor_id 的负担。
 
   签名:
-    uint8_t alloc_vec_by_apicid(interrupt_token_t* token, uint32_t apicid, int& rc);
-    extern "C" uint8_t out_interrupt_vec_alloc_by_apicid(...);
+    u8 alloc_vec_by_apicid(interrupt_token_t* token, u32 apicid, int& rc);
+    extern "C" u8 out_interrupt_vec_alloc_by_apicid(...);
 
 1.4 gs_complex_t::tokens[256]
 
@@ -93,14 +93,14 @@
   tid_wait_queue 新增:
     bool m_insert_front;
     void set_insert_front(bool b);
-    void push(uint64_t tid);  // 根据 m_insert_front 头插或尾插
+    void push(u64 tid);  // 根据 m_insert_front 头插或尾插
 
   i8042 相关队列（analyzed / char_buffer / text_input）全部插队。
   NVMe 使用默认尾插。
 
 3.2 wakeup_thread / insert_ready_task 支持 front
 
-  wakeup_thread(uint64_t tid, bool front_insert=false);
+  wakeup_thread(u64 tid, bool front_insert=false);
   insert_ready_task(task* ptr, bool front=false);
   front=true 时 push_front 到 ready_queue 头部，而非尾部。
 

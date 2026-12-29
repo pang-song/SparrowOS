@@ -34,7 +34,7 @@
 | `sched_commit_area commit` | `g_sched_commit[]`，FPA exact + memset | `per_processor_scheduler.cpp:139, 247-258` |
 | `task* volatile running` | **`.bss[4096]`，32 KiB** | `per_processor_scheduler.cpp:89`（声明 `sched_handoff.h:34`） |
 | `task* volatile leaving` | **`.bss[4096]`，32 KiB** | `per_processor_scheduler.cpp:90`（`sched_handoff.h:43`） |
-| `volatile uint8_t in_sched` | **`.bss[4096]`，4 KiB** | `per_processor_scheduler.cpp:91`（`sched_handoff.h:47`） |
+| `volatile u8 in_sched` | **`.bss[4096]`，4 KiB** | `per_processor_scheduler.cpp:91`（`sched_handoff.h:47`） |
 | `g_sched_ncpu`（核数快照） | 全局标量 | `per_processor_scheduler.cpp:92`（`sched_handoff.h:50`） |
 
 ### 1.2 不收（功能边界清晰，不动 —— 设计方 2026-12-09 裁决）
@@ -74,11 +74,11 @@ struct each_cpu_sched_cmplx {
     sched_commit_area         commit;     // ⚠️ frame 必须保持是首字段（见 §9.1）
     task* volatile            running;    // 溶解 g_cpu_running[pid]
     task* volatile            leaving;    // 溶解 g_cpu_leaving[pid]
-    volatile uint8_t          in_sched;   // 溶解 g_cpu_in_sched[pid]
+    volatile u8          in_sched;   // 溶解 g_cpu_in_sched[pid]
 };
 
 static each_cpu_sched_cmplx* g_each_cpu_sched_cmplx;   // .bss 只留指针
-static uint32_t              g_each_cpu_sched_cmplx_ncpu;   // 取代 g_sched_ncpu
+static u32              g_each_cpu_sched_cmplx_ncpu;   // 取代 g_sched_ncpu
 ```
 
 - **`sched_commit_area` 从 `per_processor_scheduler.cpp` 内部挪进本头文件**（它是本结构的
@@ -95,7 +95,7 @@ static uint32_t              g_each_cpu_sched_cmplx_ncpu;   // 取代 g_sched_nc
 // 本核（热路径）：GS 槽 6 → &g_each_cpu_sched_cmplx[fast_get_processor_id()]
 inline each_cpu_sched_cmplx& each_cpu_self();
 // 跨核：上界 = g_each_cpu_sched_cmplx_ncpu，越界直接 panic（0 容忍，见 §7）
-each_cpu_sched_cmplx& each_cpu_at(uint32_t pid);
+each_cpu_sched_cmplx& each_cpu_at(u32 pid);
 ```
 
 **GS 槽位**（`src/include/arch/x86_64/abi/GS_Slots_index_definitions.h`，现用 0~5）：
@@ -118,13 +118,13 @@ each_cpu_sched_cmplx& each_cpu_at(uint32_t pid);
 抄 `kinit.cpp:219-235` / `time.cpp:181-201` 的既有范式：
 
 ```cpp
-const uint64_t bytes = (uint64_t)n * sizeof(each_cpu_sched_cmplx);
-const uint64_t pages = (bytes + 0xFFFull) >> 12;
+const u64 bytes = (u64)n * sizeof(each_cpu_sched_cmplx);
+const u64 pages = (bytes + 0xFFFull) >> 12;
 phyaddr_t pbase = FreePagesAllocator::alloc(pages << 12, BUDDY_ALLOC_EXACT,
                                             page_state_t::kernel_pinned, rc);
 g_each_cpu_sched_cmplx = reinterpret_cast<each_cpu_sched_cmplx*>(PHYACC_VA(pbase));
 __builtin_memset(g_each_cpu_sched_cmplx, 0, pages << 12);   // 只清字节区
-for (uint32_t i = 0; i < n; ++i)
+for (u32 i = 0; i < n; ++i)
     new (&g_each_cpu_sched_cmplx[i]) each_cpu_sched_cmplx();  // 非平凡类型必须真构造
 ```
 

@@ -96,9 +96,9 @@ L4 结算层   命中后执行动作：terminate → do_thread_exit（user） / 
 
 ```cpp
 // 放 task（跟 kill_pending 同址；见 kthread_kill_draft.md §三）
-uint32_t pending_signals = 0;      // 位图；v1 只开 SIGNAL_TERMINATE 一位
-uint64_t pending_status  = 0;      // 退出码 / 信号号语义由 kind 定
-uint8_t  pending_kind    = 0;      // termination_kind_t（exited / killed / ...）
+u32 pending_signals = 0;      // 位图；v1 只开 SIGNAL_TERMINATE 一位
+u64 pending_status  = 0;      // 退出码 / 信号号语义由 kind 定
+u8  pending_kind    = 0;      // termination_kind_t（exited / killed / ...）
 
 // 可选等待者：killer 想「杀了等它死」时登记自己（单等待者，protected by task_lock）。
 // victim 到 zombie 时唤醒它，并清空。v1 只给 exit_group / 未来 uthread_kill 用。

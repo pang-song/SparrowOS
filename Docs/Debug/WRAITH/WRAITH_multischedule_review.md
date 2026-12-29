@@ -38,7 +38,7 @@ set_zombie() : running | blocked | ready → zombie
 set_dead()   : zombie                    → dead
 ```
 
-- `task_state` 是 `uint8_t`，`get_state()`/各 setter **全裸读写**（无 `atomic`），本身就是 data-race。
+- `task_state` 是 `u8`，`get_state()`/各 setter **全裸读写**（无 `atomic`），本身就是 data-race。
 - **没有任何字段表达"这个 task 当前正被哪个核执行 / 是否在队列里"**：`belonged_processor_id`（`task.h:38`）只在 `sched():276` 被赋值，语义是"上次跑的核"，**不是所有权**。
 - ⇒ 只要一个核把某 task 从 `running` 翻成 `ready` 或 `blocked`，**第二个核就立刻获得"可以认领它"的资格**，而第一个核**可能还在它的栈上跑**。
 
@@ -264,7 +264,7 @@ cq_interrupt_handler(>64 waiters):
 
 | 探针 | 位置 | 断言/观测 | 最小可证观测量 |
 |---|---|---|---|
-| **G1 落地核自证** | `sched()` 在 `to_run->task_lock`内、`atomic_load()` 前（`per_processor_scheduler.cpp:272-291`） | 给 task 加 `volatile uint32_t exec_cpu`；此处写"本核"；若上一次写入者 ≠ 本核且未观察到"离栈"→ `WRAITH_LOG("SWT-OCCUPY tid=%llx prev=%u now=%u …")` | 同一 `tid` 在**无中间切走痕迹**下被两核写 `exec_cpu` |
+| **G1 落地核自证** | `sched()` 在 `to_run->task_lock`内、`atomic_load()` 前（`per_processor_scheduler.cpp:272-291`） | 给 task 加 `volatile u32 exec_cpu`；此处写"本核"；若上一次写入者 ≠ 本核且未观察到"离栈"→ `WRAITH_LOG("SWT-OCCUPY tid=%llx prev=%u now=%u …")` | 同一 `tid` 在**无中间切走痕迹**下被两核写 `exec_cpu` |
 | **G2 阻塞侧** | `block_if_equal`/`kthread_sleep`/`kthread_self_blocked`：`set_blocked()` 后、`push_tail`/`insert` 前、`next_task_with_routine()` 前各一条 | `WRAITH_LOG("BLK tid=%llx cpu=%u sbase=%llx rsp=%llx off=0\n")`；离栈前再打 `off=1` | 同一 `tid` 出现 `BLK…off=0`（核 A）→ 随后 `SWT tid=该 tid`（**核 B**）且**看不到 A 的 off=1** |
 | **G3 唤醒侧** | `bq_flush_pending:203-211` / `wakeup_thread:351` 前 | `WRAITH_LOG("WAK tid=%llx from=%u t=%llx")`，并记录 `exec_cpu`（若 G1 已加） | `WAK from=B` 时 `exec_cpu` 显示该 task 仍= A 且 `off=0` |
 | **G4 栈域自证** | `sleep_tasks_wake` W0/W3 已有（`per_processor_scheduler.cpp:150/208`）**补** `priv_stack_base`+`wraith::in_range(rsp_now(),sbase,pages)` | 若"本核 rsp 落在别的 task 栈内"或"本帧槽被非本帧写"→ log | w13 的 `0x2C700` 类槽复现 |

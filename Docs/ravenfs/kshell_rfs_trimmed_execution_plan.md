@@ -33,7 +33,7 @@
 | E5 | `open` 保留"不存在即创建"（entity 现状），帮助文本写明 | P4 拆分留到后续。 |
 | E6 | 盘符/句柄表是 `rfs_kshell` 模块静态状态，**不加锁**（单线程 kshell） | v2.1 D9/§9。 |
 | E7 | 新增测试盘 `rfs-multi.img`：4Kn GPT，p1–p4 为独立 RavenFS v2.0 卷，p5 非 RFS | 覆盖"同盘多分区"与"非 RFS 负例"；整盘 RFS 用现有 `rfs-kernel.img`。 |
-| E8 | ~~kshell 线程私有栈 64 KiB（16 页）~~ **已撤回（2026-11-07，设计方否决）**；kshell 恢复默认 16 KiB，其余 kthread 不变 | 原判断把症状当根因：不是栈分配器少给页，而是 `rfs::inode_read`/`inode_write` 把 **8 KiB inode 片**（`uint8_t piece[piece_bytes]`）放在栈上，与 `mount::boot` 4.2 KiB、`fr_allocator::load` 4.2 KiB 叠加后耗尽 16 KiB。按设计方口径，块暂存一律走 `platform_dma_alloc`：`io::piece_`（8K）与 `io::page_`（4K）随挂载各分配一次，inode RMW 直接对设备 PA 读写；栈不再放大。`stack_alloc` 的账目实测正确：4 页可用 + 1 页 guard。 |
+| E8 | ~~kshell 线程私有栈 64 KiB（16 页）~~ **已撤回（2026-11-07，设计方否决）**；kshell 恢复默认 16 KiB，其余 kthread 不变 | 原判断把症状当根因：不是栈分配器少给页，而是 `rfs::inode_read`/`inode_write` 把 **8 KiB inode 片**（`u8 piece[piece_bytes]`）放在栈上，与 `mount::boot` 4.2 KiB、`fr_allocator::load` 4.2 KiB 叠加后耗尽 16 KiB。按设计方口径，块暂存一律走 `platform_dma_alloc`：`io::piece_`（8K）与 `io::page_`（4K）随挂载各分配一次，inode RMW 直接对设备 PA 读写；栈不再放大。`stack_alloc` 的账目实测正确：4 页可用 + 1 页 guard。 |
 
 ---
 

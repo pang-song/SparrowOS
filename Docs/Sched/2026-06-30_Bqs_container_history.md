@@ -62,7 +62,7 @@ bq_slot 增加 pending 链表
 
 **设计方进一步指出三个 wake 函数的临界区问题：**
 
-> "uint64_t bq_wake_push(bq_id_t qid); uint64_t bq_wake_all(bq_id_t qid); uint64_t bq_wake_timeouts(bq_id_t qid) 却是希望直接在里面全部唤醒，而这三个函数都在 blockqueuelock 的临界区下，撑大了临界区，应该修改那三个函数的语义是吐出相应的数组。"
+> "u64 bq_wake_push(bq_id_t qid); u64 bq_wake_all(bq_id_t qid); u64 bq_wake_timeouts(bq_id_t qid) 却是希望直接在里面全部唤醒，而这三个函数都在 blockqueuelock 的临界区下，撑大了临界区，应该修改那三个函数的语义是吐出相应的数组。"
 
 **修正：wake 三件套只 pop 不唤醒**
 

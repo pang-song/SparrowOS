@@ -39,7 +39,7 @@
 struct alignas(64) sq_complex_t {
     ...
     alignas(64) spinlock_cpp_t sq_lock;      // 环位图 / tail / 谓词 / 等待位 / bank
-    alignas(64) uint64_t block_tokens[DEFAULT_IO_SQ_ENTRY_COUNT];   // 完成谓词（每 cid）
+    alignas(64) u64 block_tokens[DEFAULT_IO_SQ_ENTRY_COUNT];   // 完成谓词（每 cid）
     alignas(64) NVMe::command::complete_command_common
         complete_commands_bank[DEFAULT_IO_SQ_ENTRY_COUNT];          // CQE payload（每 cid）
     alignas(64) task* waiters[DEFAULT_IO_SQ_ENTRY_COUNT];           // 等待位（每 cid）

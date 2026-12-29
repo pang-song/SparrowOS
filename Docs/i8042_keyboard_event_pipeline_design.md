@@ -55,8 +55,8 @@
 建议重定义为固定 16 字节，字段语义明确、无位域 ABI 风险，并使用完整 64-bit 微秒时间戳：
 
 ```cpp
-enum class ps2_key_action : uint8_t { make = 1, break_ = 2, repeat = 3, error = 255 };
-enum class ps2_event_flags : uint16_t {
+enum class ps2_key_action : u8 { make = 1, break_ = 2, repeat = 3, error = 255 };
+enum class ps2_event_flags : u16 {
     none            = 0,
     extended_e0     = 1 << 0,
     synthetic       = 1 << 1, // 例如 PrintScreen/Pause 聚合产生
@@ -65,13 +65,13 @@ enum class ps2_event_flags : uint16_t {
 };
 
 struct ps_2_keyboard_event {
-    uint8_t  key_code;      // 归一化 set1 key code（去掉 break 高位）
-    uint8_t  action;        // ps2_key_action
-    uint8_t  modifiers;     // bit0 shift, bit1 ctrl, bit2 alt, bit3 caps, bit4 num, bit5 scroll
-    uint8_t  reserved0;
-    uint16_t flags;         // ps2_event_flags 位掩码
-    uint16_t reserved1;
-    uint64_t timestamp_us;  // ktime::get_microsecond_stamp()，事件最终成型时采样
+    u8  key_code;      // 归一化 set1 key code（去掉 break 高位）
+    u8  action;        // ps2_key_action
+    u8  modifiers;     // bit0 shift, bit1 ctrl, bit2 alt, bit3 caps, bit4 num, bit5 scroll
+    u8  reserved0;
+    u16 flags;         // ps2_event_flags 位掩码
+    u16 reserved1;
+    u64 timestamp_us;  // ktime::get_microsecond_stamp()，事件最终成型时采样
 };
 static_assert(sizeof(ps_2_keyboard_event) == 16);
 ```
@@ -159,9 +159,9 @@ static_assert(sizeof(ps_2_keyboard_event) == 16);
 3. 事件数据面导出（只读视图）：
    - 导出 `const ps_2_keyboard_event* i8042_event_ring_ro_view`（或等价句柄），其来源必须是 `phyaddr_direct_map` 的只读 WB 映射，而非原写映射地址。
 3. 新消费接口（建议）：
-   - `bool i8042_read_event_by_seq(uint64_t seq, ps_2_keyboard_event* out);`
-   - `void i8042_wait_event(uint64_t last_publish_seq);`
-   - `uint64_t i8042_get_publish_seq();`
+   - `bool i8042_read_event_by_seq(u64 seq, ps_2_keyboard_event* out);`
+   - `void i8042_wait_event(u64 last_publish_seq);`
+   - `u64 i8042_get_publish_seq();`
 4. 订阅者侧接口（建议）：
    - `bool subscriber_consume_next(subscriber_ctx* ctx, ps_2_keyboard_event* out);`
    - 内部逻辑：`if(ctx->read_seq == publish_seq) -> block_if_equal(...)`

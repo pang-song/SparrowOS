@@ -64,10 +64,10 @@
 // rdx = wake_off  (u64；偏移微秒；0 = 无限阻塞)
 // 返回：0 = 被唤醒 / -EAGAIN = 谓词不符未睡 / -EFAULT = 用户页不可读 /
 //       -ETIMEDOUT = 超时 / -EINVAL = 对齐/参数非法（含 wake_off 溢出）
-long futex_wait(uint64_t uaddr, uint64_t expected, uint64_t wake_off);
+long futex_wait(u64 uaddr, u64 expected, u64 wake_off);
 ```
 
-- **futex 字宽 = 64 位**：`*uaddr` 按 `uint64_t` 做单次对齐 8 字节读，`uaddr`
+- **futex 字宽 = 64 位**：`*uaddr` 按 `u64` 做单次对齐 8 字节读，`uaddr`
   必须 **8 字节对齐**，否则 `-EINVAL`。这是 SparrowOS 原生形状，不是 Linux 的
   32 位字；将来做 Linux 兼容层时由 shim 自己适配（拆成 32 位语义）。
 - `wake_off` 是**相对微秒**，内核内部换算为绝对 µs：
@@ -86,7 +86,7 @@ long futex_wait(uint64_t uaddr, uint64_t expected, uint64_t wake_off);
 // rdi = uaddr  (u64)
 // rsi = n      (u64；最多唤醒 n 个同键等待者；~0ull = 全部)
 // 返回：实际唤醒数
-long futex_wake(uint64_t uaddr, uint64_t n);
+long futex_wake(u64 uaddr, u64 n);
 ```
 
 - 归 class 1 的唯一硬理由：唤醒侧要 `ktime::timer_cancel_sync()` 同步取消 victim
@@ -129,7 +129,7 @@ struct futex_bucket {
 };
 
 // 表挂在 AddressSpace 上（线程共享 AS ⇒ 天然共享；等待者持 AS ref ⇒ 表不会先死）
-constexpr uint32_t FUTEX_BUCKETS = 256;   // 2 的幂
+constexpr u32 FUTEX_BUCKETS = 256;   // 2 的幂
 struct AddressSpace { /* ... */ futex_bucket futex_table[FUTEX_BUCKETS]; };
 ```
 
@@ -140,10 +140,10 @@ struct AddressSpace { /* ... */ futex_bucket futex_table[FUTEX_BUCKETS]; };
 ```cpp
 // task 本体（public 字段，事后分析可按 offsetof 读；与 task_sched_links 分开）
 AddressSpace* futex_as     = nullptr;   // 键的一半
-uint64_t      futex_uaddr  = 0;         // 键的另一半
-uint64_t      futex_expect = 0;         // 入队时的 expected（诊断用）
+u64      futex_uaddr  = 0;         // 键的另一半
+u64      futex_expect = 0;         // 入队时的 expected（诊断用）
 futex_bucket* futex_home   = nullptr;   // 非空 ⇔ 在 futex 桶里；killer 靠它找桶
-uint8_t       futex_claim  = 0;         // 0=none 1=queued 2=claimed_wake 3=claimed_timeout
+u8       futex_claim  = 0;         // 0=none 1=queued 2=claimed_wake 3=claimed_timeout
 ```
 
 - `futex_home` 是「在不在 futex 队列」的权威判据，**不要**用 `wait_node.linked` 判，
@@ -231,7 +231,7 @@ futex_wake(uaddr, n):
        放进栈上 clamp
      // clamp 容量是 64（blocked_tasks_clamps_t）。n==~0ull 时按批处理：
      // 每批认领至多 64 个，出锁 flush 完再回去认领下一批，直到桶里没有匹配项。
-     // 不要把 ~0ull 直接塞给 bq_pop_head_n（形参是 uint32_t，会截断）。
+     // 不要把 ~0ull 直接塞给 bq_pop_head_n（形参是 u32，会截断）。
   4) 放锁
   5) 对 clamp 里每个 victim：
        ktime::timer_cancel_sync(&victim->timer_node)   // 必须在桶锁外
@@ -266,7 +266,7 @@ timer 到期（本核时钟 ISR，IF=0）:
 ### 3.5 用户字读取宽度与对齐（已定：64 位）
 
 - futex 字宽 = **64 位**：`uaddr` 必须 **8 字节对齐**，桶锁内用单次对齐 8 字节
-  load（`uint64_t`），与 `expected` 按 u64 全宽比较，不做零扩展/截断。
+  load（`u64`），与 `expected` 按 u64 全宽比较，不做零扩展/截断。
 - 对齐不满足 → `-EINVAL`。
 - 这是 SparrowOS 原生形状；Linux 的 32 位字由未来兼容层 shim 适配，内核不为兼容
   提前改宽度。

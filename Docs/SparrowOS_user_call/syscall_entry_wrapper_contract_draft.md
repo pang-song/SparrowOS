@@ -49,7 +49,7 @@
 改造前 `src/user/syscall.cpp` 的薄包装族（`shadow_h_*` / `fast_h_*` / `block_h_*`）：
 
 ```cpp
-int64_t shadow_h_write(task*, process* p, x64_standard_context_v2* uf)
+i64 shadow_h_write(task*, process* p, x64_standard_context_v2* uf)
 { return usys_vfs::do_write(p, uf); }
 ```
 
@@ -61,7 +61,7 @@ int64_t shadow_h_write(task*, process* p, x64_standard_context_v2* uf)
 同时，改造前调用表的分派路径为：
 
 ```cpp
-using syscall_handler_t = int64_t (*)(task*, process*, x64_standard_context_v2*);
+using syscall_handler_t = i64 (*)(task*, process*, x64_standard_context_v2*);
 ```
 
 `direct_fun_entry` 用 `vaddr_t` 存裸入口，消费时按上述固定 handler 签名重解释；
@@ -276,7 +276,7 @@ class 2 的 `void` wrapper 不再向 dispatcher 返回“成功/失败码”；d
 - 其他在首轮执行就得出最终结果的情况。
 
 动作：
-1. wrapper 在 `rsp0` 的 `uf` 上校验/准备；若得最终结果，把 `int64_t` 结果写入
+1. wrapper 在 `rsp0` 的 `uf` 上校验/准备；若得最终结果，把 `i64` 结果写入
    `uf->rax`；
 2. wrapper 正常返回；
 3. dispatcher 直接 `return` 给异常入口 asm，asm 用同一个 `rsp0` 帧 iret 回用户。
@@ -391,14 +391,14 @@ wrapper 在 `src/user/syscall.cpp`（或后续拆出的 x86 syscall wrapper 文�
 
 ```cpp
 // 示意：类型化通用函数 + x86 解参 wrapper
-int64_t usys_vfs::do_write(process* p, uint64_t fd, uint64_t uva, uint64_t len);
+i64 usys_vfs::do_write(process* p, u64 fd, u64 uva, u64 len);
 
 void x64_sys_write(x64_standard_context_v2* uf)
 {
     x64_standard_context_v2* f = uf ? uf : x64_current_uctx_frame();
     task* t = current_task_from_gs();      // 需要时
     process* p = t->uctx->proc;
-    f->rax = static_cast<uint64_t>(
+    f->rax = static_cast<u64>(
         usys_vfs::do_write(p, f->rdi, f->rsi, f->rdx));
 }
 ```

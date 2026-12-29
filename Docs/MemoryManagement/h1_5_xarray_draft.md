@@ -43,8 +43,8 @@
 
 ```cpp
 struct content_tree {
-    uint64_t nr_chunks = 0;          // 尚未维护
-    uint8_t  klass = 0;
+    u64 nr_chunks = 0;          // 尚未维护
+    u8  klass = 0;
     content_host_t* host = nullptr;
     content_tree* reg_next = nullptr;
     Ktemplats::RBTree<chunk, chunk_cmp> pages;   // 拥有式，一 chunk 一节点
@@ -217,12 +217,12 @@ H1.5 不应该让调用方直接看见 XArray 节点形状。先定义一个薄�
 ```cpp
 // src/include/ummu/page_index.h
 struct page_index_t {
-    chunk* find(uint64_t off) const;                 // 返回覆盖 off 的 chunk（含多页 chunk）
+    chunk* find(u64 off) const;                 // 返回覆盖 off 的 chunk（含多页 chunk）
     bool   insert(chunk* c);                         // key = c->in_window_off，order = c->order
-    chunk* erase(uint64_t off);                      // 删除覆盖 off 的整块，返回被删 entry
+    chunk* erase(u64 off);                      // 删除覆盖 off 的整块，返回被删 entry
     void   clear();                                  // 只摘链/释放节点，不释放 chunk
     template <typename Fn> void for_each(Fn fn);      // 按 in_window_off 升序，每条一次
-    uint64_t nr_entries() const;
+    u64 nr_entries() const;
 };
 ```
 
@@ -336,7 +336,7 @@ H1.5-d 只换后端，调用点不再动。
 
 **唯一需要设计方确认的取舍**：`order` 上限。若未来真的出现 order ≥ 24（64 GiB 级 chunk），
 目标层 `2^(order%6)` 仍最多 64 槽，不会爆炸；限制只来自索引位宽与窗口大小。
-H1.5 建议支持到 `order ≤ 60`（`uint8_t` 字段的合法范围），实际测试覆盖 0 / 3 / 6 / 9 / 12 / 18。
+H1.5 建议支持到 `order ≤ 60`（`u8` 字段的合法范围），实际测试覆盖 0 / 3 / 6 / 9 / 12 / 18。
 
 ---
 
@@ -350,7 +350,7 @@ namespace Ktemplats {
 
 template <typename T, typename KeyOf>
 class XArray {
-    // T* 非拥有；KeyOf::get(const T&) -> uint64_t
+    // T* 非拥有；KeyOf::get(const T&) -> u64
 };
 }
 ```
@@ -370,17 +370,17 @@ template <typename T, typename KeyOf>
 class XArray {
 public:
     static constexpr unsigned kShift = 6;
-    static constexpr uint64_t kFanout = 1ull << kShift;
+    static constexpr u64 kFanout = 1ull << kShift;
 
-    T*       find(uint64_t index) const;          // 覆盖 index 的 entry
-    T*       find_conflict(uint64_t index, unsigned order) const;
+    T*       find(u64 index) const;          // 覆盖 index 的 entry
+    T*       find_conflict(u64 index, unsigned order) const;
     bool     insert(T* entry, unsigned order);    // key 必须 order 对齐；冲突返回 false
-    T*       erase(uint64_t index);               // 删除覆盖 index 的整块
+    T*       erase(u64 index);               // 删除覆盖 index 的整块
     void     clear();                             // 摘链 + 释放全部节点
-    uint64_t nr_entries() const;
+    u64 nr_entries() const;
 
     template <typename Fn> void for_each(Fn fn) const;
-    template <typename Fn> void for_each_range(uint64_t start, uint64_t len, Fn fn) const;
+    template <typename Fn> void for_each_range(u64 start, u64 len, Fn fn) const;
 
     unsigned height() const;                      // 测试/诊断：根 shift / 6
 };
@@ -397,10 +397,10 @@ public:
 ```cpp
 struct Node {
     Node*    parent;
-    uint8_t  shift;     // 本节点每个 slot 覆盖的索引位数；叶子 = 0
-    uint8_t  offset;    // 在父节点里的槽号
-    uint16_t count;     // 非空槽数（node / entry / sibling 都算）
-    uint32_t _pad;
+    u8  shift;     // 本节点每个 slot 覆盖的索引位数；叶子 = 0
+    u8  offset;    // 在父节点里的槽号
+    u16 count;     // 非空槽数（node / entry / sibling 都算）
+    u32 _pad;
     void*    slots[64];
 };
 // sizeof = 8 + 4 + 4 + 512 = 528 B（比 Linux 少 marks / array / rcu_head）
@@ -471,7 +471,7 @@ static void* mk_sibling(unsigned off) { return (void*)(((uintptr_t)off << 2) | 2
 3. **冲突**：重叠 insert 必须 `false` 且树不变；相邻不重叠必须成功。
 4. **擦除**：擦范围内任意索引都删除整块；擦除后 `find` 全范围 null。
 5. **剪枝**：大量插入后删除，`height()` 回落；空树 `height()==0` 且无泄漏。
-6. **迭代**：与 `std::map<uint64_t, T*>` oracle 对拍；每条 entry 只出现一次；
+6. **迭代**：与 `std::map<u64, T*>` oracle 对拍；每条 entry 只出现一次；
    `for_each_range` 与区间过滤一致。
 7. **混沌**：100 万次随机 insert/find/erase/iterate（order 随机 0..12），
    逐 op 对账 + 周期性全树自检；ASAN 零报告。
@@ -487,8 +487,8 @@ static void* mk_sibling(unsigned off) { return (void*)(((uintptr_t)off << 2) | 2
 
 ```cpp
 struct content_tree {
-    uint64_t       nr_chunks = 0;
-    uint8_t        klass = 0;
+    u64       nr_chunks = 0;
+    u8        klass = 0;
     content_host_t* host = nullptr;
     content_tree*  reg_next = nullptr;
     page_index_t   pages;          // 后端可换；H1.5 最终 = XArray<chunk, chunk_key>

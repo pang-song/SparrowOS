@@ -200,7 +200,7 @@ for 每个被改写的 m:
 blob 页不在 `proxy.pages` 里（§10.3）。新增：
 
 ```
-AddressSpace::protect_low_half_range(uint64_t vpn, uint64_t npages, pgaccess access)
+AddressSpace::protect_low_half_range(u64 vpn, u64 npages, pgaccess access)
   - 遍历范围内 present PTE，仅改写权限/缓存位，保留 ppn；
   - 不分配页、不改 VMA；
   - 由调用方决定 flush / shootdown 范围。
@@ -363,7 +363,7 @@ process_release_resources:
 ```cpp
 /* bind 支持子窗口；proxy_off 默认 0 的调用点不变语义 */
 int ummu_bind(ummu_interval_t* iv, mem_access_proxy_t* proxy,
-                 uint64_t vbase, uint64_t bytes, uint64_t proxy_off, int& rc);
+                 u64 vbase, u64 bytes, u64 proxy_off, int& rc);
 
 int ummu_unbind_node(proxy_node_t* node, int& rc);   // 单节点
 int ummu_unbind_all(ummu_interval_t* iv, int& rc);   // 现有，行为改为只 unbind
@@ -376,10 +376,10 @@ int ummu_proxy_put(mem_access_proxy_t* proxy, int& rc);
 void ummu_proxy_sweep_holes(mem_access_proxy_t* proxy);
 
 /* interval 切分：在 X 处一分为二；返回右半（调用方持 vm 写锁） */
-ummu_interval_t* ummu_interval_split(ummu_interval_t* iv, uint64_t X, int& rc);
+ummu_interval_t* ummu_interval_split(ummu_interval_t* iv, u64 X, int& rc);
 
 /* 页表属性范围改写 */
-int AddressSpace::protect_low_half_range(uint64_t vpn, uint64_t npages,
+int AddressSpace::protect_low_half_range(u64 vpn, u64 npages,
                                             pgaccess access);
 ```
 
@@ -499,8 +499,8 @@ start_brk                     brk (= process.brk)
 `process`（或 PCB）新增：
 
 ```cpp
-uint64_t start_brk = 0;   // 页对齐，加载器设定
-uint64_t brk       = 0;   // 用户可见的精确 break（可非页对齐）
+u64 start_brk = 0;   // 页对齐，加载器设定
+u64 brk       = 0;   // 用户可见的精确 break（可非页对齐）
 ```
 
 `process_map_segments` 成功后：`start_brk = brk = align_up(max(segs[i].vend))`。

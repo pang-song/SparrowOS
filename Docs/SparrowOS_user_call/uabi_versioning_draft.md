@@ -156,7 +156,7 @@ major . minor . patch
 
 > **2026-12-15 线程 CPU 掩码 + 取当前核（同代补票，不改调用号/class）**：
 > - `thread_spawn`（nr 0x1020，class 1 SHADOW）的 `sparrow_thread_ctx` 末尾
->   追加 `uint64_t cpu_mask`（偏移 168，`sizeof` 168→176 B）；设计方拍板直接
+>   追加 `u64 cpu_mask`（偏移 168，`sizeof` 168→176 B）；设计方拍板直接
 >   改结构体大小、**不做旧 168 B 兼容 flag**，旧用户程序须重新编译（`{}` 零
 >   初始化自动扩至 176 B）。`cpu_mask` 位 i = 允许 CPU i；0 = 不限制、不继承
 >   leader 掩码；高位出 online 核 → `-EINVAL`；flag 仍只有 `SPAWN_DETACHED=1`

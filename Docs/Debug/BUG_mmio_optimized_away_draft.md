@@ -110,7 +110,7 @@ IOAPIC 契约是**先 IOREGSEL、后 IOWIN**；反序等于把值写进上一次
 源码（构造）：
 
 ```cpp
-for (uint8_t i = 0; i < max_redirection_entries; i++) {
+for (u8 i = 0; i < max_redirection_entries; i++) {
     head->select_reg = 0x10 + i*2;
     head->window_reg = 0x00010000;   // mask
 }
@@ -129,9 +129,9 @@ ret                             ; 循环没了：只屏蔽了最后一个引脚
 ```cpp
 // src/include/arch/x86_64/core_hardwares/ioapic.h:32
 struct regs_head{
-    uint32_t select_reg;   // ← 不是 volatile
-    uint32_t reserved[3];
-    uint32_t window_reg;   // ← 不是 volatile
+    u32 select_reg;   // ← 不是 volatile
+    u32 reserved[3];
+    u32 window_reg;   // ← 不是 volatile
 };
 regs_head* head;           // ← 不是 volatile 指针
 ```
@@ -162,7 +162,7 @@ C++ 的 observable behavior 里没有“写这个地址有硬件副作用”。�
 | 位置 | 问题 |
 |---|---|
 | `NVMe_surface.h:198` `head_regs_t* head_regs` | 非 volatile；控制器寄存器（CC/AQA/ASQ/ACQ/INTMS）可被合并/重排 |
-| `NVMe_surface.h:199` `uint32_t* doorbells` | 非 volatile；`NVMe_utils.cpp:15/21` 的 doorbell 写只跟 `mfence`，可被编译器挪到队列写之前 |
+| `NVMe_surface.h:199` `u32* doorbells` | 非 volatile；`NVMe_utils.cpp:15/21` 的 doorbell 写只跟 `mfence`，可被编译器挪到队列写之前 |
 | `r8169_kernel_msix.cpp:53-55` | 注释明写“顺序靠 mfence 保证，不靠 volatile”——这是错的；MSI-X 表项是普通 UC 内存，仍需要编译屏障 |
 | `<sys/io.h>` 的 `inb/outb` | `asm volatile` 但**无 `"memory"` clobber**；i8042 / 串口的周边内存访问可越过端口 I/O 重排 |
 | `GlobalKernelStatus`（`panic.h:15`） | 非 atomic / 非 volatile，跨 CPU 读；低风险但语义不对 |
@@ -214,7 +214,7 @@ C++ 的 observable behavior 里没有“写这个地址有硬件副作用”。�
 
 **已整改证据（2026-11-21，NVMe）**：`NVMe::head_regs_t` 全部字段 volatile
 （布局/sizeof/offset 不变，static_assert 仍通过；选字段而非指针，避免
-`wait_for_ready` / `get_head_regs` 签名改动），`doorbells` 改 `volatile uint32_t*`，
+`wait_for_ready` / `get_head_regs` 签名改动），`doorbells` 改 `volatile u32*`，
 doorbell 写前加 `asm volatile("" ::: "memory")`（mfence 保留在其后）。O2 kernel.elf
 反汇编 `second_stage_init`：CC(0x14)←EN0、AQA(0x24)、ASQ(0x28)、ACQ(0x30)、
 CC(0x14)←EN1、INTMS(0x0c)←0 六笔全部还在；doorbell 写后 `mfence` 仍在。

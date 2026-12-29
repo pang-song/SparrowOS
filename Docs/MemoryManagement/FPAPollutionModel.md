@@ -29,7 +29,7 @@ FPA 是一个有限状态机，只有两个状态：
 ```
 
 ```cpp
-enum fpa_state_t : uint8_t {
+enum fpa_state_t : u8 {
     FPA_STATE_SEED,    // Init 完成，仅 interval_pollute 可用
     FPA_STATE_ACTIVE   // activate() 后，alloc/free/interval_clean 可用
 };
@@ -59,9 +59,9 @@ MEMMODULE_LOCAIONS::FREEPAGES_ALLOCATOR::CALL_VIOLATION_RESULTS_CODE::FATAL_REAS
 class FreePagesAllocator {
     static fpa_state_t state;          // 当前状态 (SEED/ACTIVE)
     static BuddyControlBlock* BCBS;    // BCB 数组，按 base 单调递增排序
-    static uint64_t BCB_count;         // BCBS 元素数量
+    static u64 BCB_count;         // BCBS 元素数量
     static fpa_stats* statistics_arr;  // Per-CPU 统计数组
-    static uint64_t* processors_preffered_bcb_idx;  // Per-CPU 偏好 BCB 索引
+    static u64* processors_preffered_bcb_idx;  // Per-CPU 偏好 BCB 索引
     static all_pages_arr::free_segs_t* memory_crumbs;  // 碎片池
 };
 ```
@@ -71,7 +71,7 @@ class FreePagesAllocator {
 ```cpp
 class BuddyControlBlock {
 public:
-    uint64_t dirty_count;  // 0=干净, >0=脏（禁止分配）
+    u64 dirty_count;  // 0=干净, >0=脏（禁止分配）
     // ...
 };
 ```
@@ -85,12 +85,12 @@ public:
 
 ```cpp
 struct fpa_stats {
-    uint64_t alloc_count;
-    uint64_t bcb_scan_total;
-    uint64_t bcb_scan_max;    // 单次 alloc 中扫描的 BCB 数峰值
-    uint64_t alloc_fail;
-    uint64_t lock_try_fail;
-    uint64_t free_count;
+    u64 alloc_count;
+    u64 bcb_scan_total;
+    u64 bcb_scan_max;    // 单次 alloc 中扫描的 BCB 数峰值
+    u64 alloc_fail;
+    u64 lock_try_fail;
+    u64 free_count;
 };
 ```
 
@@ -98,10 +98,10 @@ struct fpa_stats {
 
 ```cpp
 struct buddy_alloc_params {
-    uint64_t numa;             // NUMA 节点（未支持，必须为 0）
-    uint64_t try_lock_always_try:1;   // 无限重试标志
-    uint64_t must_down_4gb:1;         // 强制在 4GB 以下分配
-    uint8_t align_log2;               // 对齐 log2（默认 12=4KB）
+    u64 numa;             // NUMA 节点（未支持，必须为 0）
+    u64 try_lock_always_try:1;   // 无限重试标志
+    u64 must_down_4gb:1;         // 强制在 4GB 以下分配
+    u8 align_log2;               // 对齐 log2（默认 12=4KB）
 };
 
 // 预定义常量
@@ -222,9 +222,9 @@ static void interval_clean(phymem_segment seg);
 ### 5.3 can_alloc() 的脏检查
 
 ```cpp
-bool can_alloc(uint8_t order) {
+bool can_alloc(u8 order) {
     if (dirty_count != 0) return false;   // 脏 BCB 跳过
-    for (uint8_t o = order; o <= max_supprt_order; ++o)
+    for (u8 o = order; o <= max_supprt_order; ++o)
         if (statistics.free_count[o] > 0) return true;
     return false;
 }
@@ -262,7 +262,7 @@ int properties_modify_stage1() {
     phymem_segment initramfs = {initramfs_file.pbase, initramfs_file.size};
     initramfs_file.pbase = FreePagesAllocator::alloc(...);
     PhyAddrAccessor::paddr_memcpy(initramfs_file.pbase, initramfs.start, initramfs.size);
-    uint64_t vbase = phyaddr_direct_map(&initramfs_file, &map_rc);
+    u64 vbase = phyaddr_direct_map(&initramfs_file, &map_rc);
     tlb_full_flush();
     FreePagesAllocator::interval_clean(initramfs);  // 归还旧区间
 
@@ -276,7 +276,7 @@ int properties_modify_stage1() {
 ### 6.1 alloc 流程
 
 ```cpp
-phyaddr_t alloc(uint64_t size, buddy_alloc_params params,
+phyaddr_t alloc(u64 size, buddy_alloc_params params,
                 page_state_t interval_type, int& rc);
 ```
 
@@ -303,7 +303,7 @@ phyaddr_t alloc(uint64_t size, buddy_alloc_params params,
 ### 6.2 free 流程
 
 ```cpp
-int free(phyaddr_t base, uint64_t size);
+int free(phyaddr_t base, u64 size);
 ```
 
 1. **状态检查**：`state != ACTIVE` → `Panic::panic(CALL_VIOLATION)`
@@ -323,11 +323,11 @@ AP 启动（`ap_start_pe` in `kernel_entry.asm`）在进入长模式前需要加
 
 ```cpp
 // buddy_alloc_params 新增字段
-uint64_t must_down_4gb:1;
+u64 must_down_4gb:1;
 
 // alloc() attempt_one_bcb 中过滤
 if (params.must_down_4gb) {
-    const uint64_t bcb_span = 1ULL << (bcb.get_max_order() + 12);
+    const u64 bcb_span = 1ULL << (bcb.get_max_order() + 12);
     if (bcb.get_base() + bcb_span > 0x100000000ULL) {
         mark_permanent_fail(idx);
         return INVALID_ALLOC_BASE;
@@ -389,7 +389,7 @@ FreePagesAllocator::activate();
 
 // 3. CR3 切换后的 ACTIVE 态
 // 3a. 从 FPA 分配新物理页
-uint64_t new_pbase = FreePagesAllocator::alloc(size, params, ...);
+u64 new_pbase = FreePagesAllocator::alloc(size, params, ...);
 // 3b. 拷贝数据
 PhyAddrAccessor::paddr_memcpy(new_pbase, old_pbase, size);
 // 3c. 映射新页 + TLB 刷出

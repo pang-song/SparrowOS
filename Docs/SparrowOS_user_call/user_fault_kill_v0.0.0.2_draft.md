@@ -25,18 +25,18 @@ v0.0.0 / 0.0.1 里，用户态 #PF / #GP / #UD / #DE 一律 `panic_v2`，一个�
 ## 2. PCB：终止原因（`process::termination`）
 
 ```cpp
-enum class termination_kind_t : uint8_t {
+enum class termination_kind_t : u8 {
     running = 0,   // 还在跑
     exited  = 1,   // exit(nr=60)
     fault   = 2,   // ring3 硬件异常被斩杀
 };
 
 struct termination_record_t {
-    uint8_t  kind;       // termination_kind_t
-    uint8_t  vector;     // fault 向量号；exited 时为 0
-    uint32_t errcode;    // 硬件错误码（#PF/#GP/#TS；无则 0）
-    uint64_t address;    // #PF 的 CR2；其余为 0
-    uint64_t rip;        // 故障指令 RIP
+    u8  kind;       // termination_kind_t
+    u8  vector;     // fault 向量号；exited 时为 0
+    u32 errcode;    // 硬件错误码（#PF/#GP/#TS；无则 0）
+    u64 address;    // #PF 的 CR2；其余为 0
+    u64 rip;        // 故障指令 RIP
 };
 ```
 
@@ -66,18 +66,18 @@ struct termination_record_t {
 `src/arch/x86_64/Interrupts/exc_stats.cpp`：
 
 ```cpp
-constexpr uint32_t VECTOR_COUNT = 32;
+constexpr u32 VECTOR_COUNT = 32;
 
 // 存储已溶解进每核 gs_complex_t（GS_complex.h）：
 struct exc_stats_t {
-    uint64_t count[32];       // 进入该向量的次数（任意 CPL）
-    uint64_t user_count[32];  // 其中 CS.RPL == 3
-    uint64_t user_kills;      // 用户态异常斩杀总次数
-    uint64_t last_tid;        // 最近一次斩杀：task*
-    uint64_t last_vector;
-    uint64_t last_errcode;
-    uint64_t last_rip;
-    uint64_t last_cr2;
+    u64 count[32];       // 进入该向量的次数（任意 CPL）
+    u64 user_count[32];  // 其中 CS.RPL == 3
+    u64 user_kills;      // 用户态异常斩杀总次数
+    u64 last_tid;        // 最近一次斩杀：task*
+    u64 last_vector;
+    u64 last_errcode;
+    u64 last_rip;
+    u64 last_cr2;
 };
 // gs_complex_t::exc_stats —— 每核一份，取代原 excstats::g_cpu[MAX_PROCESSORS_COUNT]
 ```

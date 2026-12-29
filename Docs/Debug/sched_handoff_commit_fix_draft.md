@@ -76,12 +76,12 @@ to_run->atomic_load_from(&snap);       // ← call 压返回地址到旧栈 + �
 ```cpp
 struct sched_commit_area {
     x64_standard_context_v2 frame;   // 必须是首字段：asm 用 &area 当帧指针
-    uint8_t  stack[2048] __attribute__((aligned(16)));  // 发布函数专用栈
+    u8  stack[2048] __attribute__((aligned(16)));  // 发布函数专用栈
     per_processor_scheduler* sched;
     task*    prev;
     task*    to_run;
-    uint32_t cpu;
-    uint32_t need_publish;
+    u32 cpu;
+    u32 need_publish;
 };
 ```
 

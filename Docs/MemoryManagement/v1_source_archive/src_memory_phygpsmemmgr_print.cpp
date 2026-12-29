@@ -139,7 +139,7 @@ void KernelSpacePgsMemMgr::PrintLevel1Table(lowerlv_PgCBtb* table, int greatGrea
             PrintPageTableEntry(&table->entries[i], 0);
             
             // 计算并打印物理地址
-            uint64_t physicalAddr = CalculatePhysicalAddress(
+            u64 physicalAddr = CalculatePhysicalAddress(
                 greatGreatGrandParentIndex, greatGrandParentIndex, 
                 grandParentIndex, parentIndex, i, 0);
             
@@ -151,20 +151,20 @@ void KernelSpacePgsMemMgr::PrintLevel1Table(lowerlv_PgCBtb* table, int greatGrea
 }
 
 // 辅助函数：计算物理地址
-uint64_t KernelSpacePgsMemMgr::CalculatePhysicalAddress(int index5, int index4, int index3, int index2, int index1, int index0)
+u64 KernelSpacePgsMemMgr::CalculatePhysicalAddress(int index5, int index4, int index3, int index2, int index1, int index0)
 {
-    uint64_t addr = 0;
+    u64 addr = 0;
     
     if (cpu_pglv == 5)
     {
-        addr |= (static_cast<uint64_t>(index5) << 48);
+        addr |= (static_cast<u64>(index5) << 48);
     }
     
-    addr |= (static_cast<uint64_t>(index4) << 39);
-    addr |= (static_cast<uint64_t>(index3) << 30);
-    addr |= (static_cast<uint64_t>(index2) << 21);
-    addr |= (static_cast<uint64_t>(index1) << 12);
-    addr |= (static_cast<uint64_t>(index0));
+    addr |= (static_cast<u64>(index4) << 39);
+    addr |= (static_cast<u64>(index3) << 30);
+    addr |= (static_cast<u64>(index2) << 21);
+    addr |= (static_cast<u64>(index1) << 12);
+    addr |= (static_cast<u64>(index0));
     
     return addr;
 }
@@ -246,7 +246,7 @@ void print_pgflags(pgflags flags) {
     kputsSecure("\n");
     
     kputsSecure("  pg_lv: ");
-    uint8_t pg_lv = flags.pg_lv;
+    u8 pg_lv = flags.pg_lv;
     kpnumSecure(&pg_lv, UNDEC, 1);
     kputsSecure("\n");
 }

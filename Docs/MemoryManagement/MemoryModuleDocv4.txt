@@ -26,7 +26,7 @@ init_to_kernel_info (指针式，不可重定位)
 所有区间（堆、位图、日志缓冲、符号表、页表等）全部塞进 `loaded_VM_interval[]` 数组。kernel 在 `kernel_start()` 中靠一个巨大的 `switch/case` 按 `VM_interval_specifyid` 分拣：
 
 ```cpp
-for (uint64_t i = 0; i < transfer->loaded_VM_interval_count; i++) {
+for (u64 i = 0; i < transfer->loaded_VM_interval_count; i++) {
     switch (transfer->loaded_VM_intervals[i].VM_interval_specifyid) {
         case VM_ID_FIRST_HEAP:         → first_heap
         case VM_ID_FIRST_HEAP_BITMAP:  → first_heap_bitmap
@@ -116,7 +116,7 @@ v3 中，`kspaceUPpdpt`（内核高半 PDTP 页表页）由 init.elf 分配物�
 v4 中，内核高半的 PDPT 页表页在编译期就作为 BSS 数组存在：
 ```cpp
 // KspacMapMgr_pagediretct_operate.cpp 内部
-static uint8_t kspace_up_half[PAGE_SIZE_4KB] __attribute__((aligned(PAGE_SIZE_4KB)));
+static u8 kspace_up_half[PAGE_SIZE_4KB] __attribute__((aligned(PAGE_SIZE_4KB)));
 ```
 `KspacePageTable::Init()` 不再需要任何参数——页表基址在 BSS 中，链接时已确定虚拟地址，通过 `get_phyaddr_for_Kbss` 获取物理地址。
 
@@ -132,14 +132,14 @@ v3 中，kpoolmemmgr 的 first_linked_heap（引导阶段的通用堆分配器�
 v4 中，这两个区间被静态声明为 BSS 数组：
 ```cpp
 // kpoolmemmgr_HCBv2.cpp
-static uint8_t first_heap[default_first_heap_size] __attribute__((aligned(4096)));
+static u8 first_heap[default_first_heap_size] __attribute__((aligned(4096)));
 ```
 位图 `bitmap_controller` 是 `HCB_v2` 的内嵌成员，不再需要独立区间。`first_linekd_heap_Init()` 直接获取 BSS 地址：
 
 ```cpp
 int HCB_v2::first_linekd_heap_Init() {
     bitmap_controller.Init();
-    vbase = (uint64_t)first_heap;           // BSS 地址
+    vbase = (u64)first_heap;           // BSS 地址
     phybase = get_phyaddr_for_Kbss((vaddr_t)first_heap);  // 物理地址
     total_size_in_bytes = default_first_heap_size;
     return OS_SUCCESS;
@@ -221,12 +221,12 @@ loaded_VM_interval* loaded_VM_intervals;  // 物理地址，不可重定位
 v2 改为偏移：
 
 ```cpp
-uint64_t loaded_VM_intervals_offset;  // 相对 header 基址的偏移
+u64 loaded_VM_intervals_offset;  // 相对 header 基址的偏移
 ```
 
 这意味着 kernel.elf 不论被 init.elf 映射到哪个虚拟基址，都可以通过：
 ```cpp
-arr = (loaded_VM_interval*)((uint64_t)transfer + transfer->loaded_VM_intervals_offset);
+arr = (loaded_VM_interval*)((u64)transfer + transfer->loaded_VM_intervals_offset);
 ```
 正确访问。这在 CR3 切换后信息包所在的 VA 改变时尤为关键。
 

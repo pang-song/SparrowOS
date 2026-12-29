@@ -94,7 +94,7 @@
   其中 `kDetached` 已被 BORROWED 延迟退休使用；**其余位尚无消费者**（本跳开始消费）。
 - `page_index_t` 已改为显式键 XArray：
   - `find(off)` / `find_with_key(off,&off)` / `insert(off,chunk*)` / `erase(off)`；
-  - `for_each([&](uint64_t off, chunk& c){...})` 与 `for_each_range` 回调携带 entry 起始字节偏移；
+  - `for_each([&](u64 off, chunk& c){...})` 与 `for_each_range` 回调携带 entry 起始字节偏移；
   - 结论：**新代码不再有 `c.in_window_off()` / `in_window_pfn`**；任何 `chunk*` 回调/快照必须同时带 `off`。
 - `content_host_ops` 现字段：`chunk_load_or_found` / `release` / `range_ok` /
   `range_page_ok` / `chunk_lookup_resident` / `chunk_load_or_found_ro` /
@@ -195,10 +195,10 @@ inode + 伪 bdevfs sb」）；完整设备注册表/发现/命名/生命周期�
   ```cpp
   struct bdev_entry_t; // 内部：gendisk*、block_device whole window、bdev inode_t*、rdev/minor、链节点
   int bdev_register(kblk::gendisk* disk, const char* name,
-                       uint32_t* out_rdev);      // 0.2.2.5：NVMe 就绪后静态登记，分配 minor（枚举体系 0.2.7）
-  void   bdev_unregister(uint32_t rdev);         // 仅测试收尾/设备拆除前；有引用/脏页需先失败或强刷
-  int    bdev_lookup_inode(uint32_t rdev, inode_t** out);  // 带引用返回 bdev inode
-  int    bdev_open_node(inode_t* node_inode, uint32_t flags, file_t** out);
+                       u32* out_rdev);      // 0.2.2.5：NVMe 就绪后静态登记，分配 minor（枚举体系 0.2.7）
+  void   bdev_unregister(u32 rdev);         // 仅测试收尾/设备拆除前；有引用/脏页需先失败或强刷
+  int    bdev_lookup_inode(u32 rdev, inode_t** out);  // 带引用返回 bdev inode
+  int    bdev_open_node(inode_t* node_inode, u32 flags, file_t** out);
   ```
   - **dev_t 编码（已确认，D0-5，2026-12-17 冻结）**：沿用 Linux 32-bit `new_encode_dev`
     风格的 `major/minor` 拆位；首个 block major 固定取 Linux 常用动态块 major（如 259）
@@ -206,7 +206,7 @@ inode + 伪 bdevfs sb」）；完整设备注册表/发现/命名/生命周期�
     分配并保存进 `bdev_entry_t`，绝不用链表下标/遍历顺序/entry 指针编码**——侵入链的
     位置会变化，而一旦暴露 `stat.st_rdev` 就必须保持稳定。0.2.2.5 只增不回收；minor
     回收/复用规则与分区 minor 规划留 0.2.7。`st_rdev` 与 `mknod` 的 `dev` 使用同一编码，
-    节点 inode 的 `i_rdev` 存 `uint32_t`（与现有 `vfs_mknod` 签名一致）；`mknod`/节点
+    节点 inode 的 `i_rdev` 存 `u32`（与现有 `vfs_mknod` 签名一致）；`mknod`/节点
     `i_rdev`/`fstat.st_rdev` 三者必须一致。该编码是 0.2.2.5 临时凑合方案（最小口径），
     完整设备注册表/发现/命名/生命周期归属仍推迟到 0.2.7，本跳不为它提前冻结外部 ABI。
   - **发现/注册时序（0.2.2.5 最小口径）**：不做通用设备发现/udev 等价物；NVMe 的
@@ -258,8 +258,8 @@ inode + 伪 bdevfs sb」）；完整设备注册表/发现/命名/生命周期�
      struct bdev_entry_t {
          Ktemplats::ListIntrusiveNode all_link{}; // 全局导出的 bdev 链
          // 0.2.7 可再加 by_rdev_link{} 等第二链节点，实现哈希桶
-         uint32_t rdev = 0;        // 注册时按 major/minor 编码后冻结，不随链位置变
-         uint32_t minor = 0;       // dev_t 分配单元
+         u32 rdev = 0;        // 注册时按 major/minor 编码后冻结，不随链位置变
+         u32 minor = 0;       // dev_t 分配单元
          kblk::gendisk* disk = nullptr;
          kblk::block_device whole{}; // 整盘窗口；地址稳定（entry 不搬移）
          inode_t* bdev_inode = nullptr; // 共享 bdev inode（由表持引用）
@@ -292,15 +292,15 @@ struct inode_ops {
     /* 页缓存 miss 填充（唯一填充槽）：把 page_off 页内容填进已分配、已清零
      * 的 4K 帧 pa（可读写 VA 由回调按 PHYACC_VA(pa) 自取；kblk pbuf_t 需要
      * 物理基址）。通用 inode_host 慢路径在后端无 page_miss_alloc 槽时调用。 */
-    int (*readpage_paddr)(inode_t* ino, uint64_t page_off, phyaddr_t pa);
+    int (*readpage_paddr)(inode_t* ino, u64 page_off, phyaddr_t pa);
 };
 
 struct file_ops {
     ... 现有 read/write/lseek/fsync ...
     /* 可选：设备 ioctl；kbuf 为内核 staging（syscall 层负责用户拷贝），
      * len 给出可用缓冲大小；返回 0 成功或 -errno；out_len 返回写回字节数。 */
-    int  (*ioctl)(file_t* file, uint32_t cmd, void* kbuf,
-                  uint32_t len, uint32_t* out_len);
+    int  (*ioctl)(file_t* file, u32 cmd, void* kbuf,
+                  u32 len, u32* out_len);
     /* 可选：最后一个 file 引用释放时的关闭动作（bdev 回写脏页；tmpfs 空）。 */
     int  (*release)(file_t* file);
 };
@@ -321,7 +321,7 @@ struct file_ops {
   - `ioctl` 白名单只支持两个（D0-3）：
     - `BLKSSZGET`（`_IO(0x12,104)`）：返回 `int logical_block_size`；
     - `BLKGETSIZE64`（`_IOR(0x12,114,size_t)`）：返回设备容量字节数
-      （`uint64_t capacity_bytes`，x86_64 8 字节）；
+      （`u64 capacity_bytes`，x86_64 8 字节）；
     - 其它 cmd（含 `BLKGETSIZE`、`BLKPBSZGET`、`BLKRRPART`、NVMe passthrough 等）
       一律 `-ENOTTY`，全部推迟到 0.2.7；
   - `release` 在最后一个 fd 引用关闭时回写脏页 + flush（见 §4.4）；
@@ -431,8 +431,8 @@ mmap #PF（shared）┘        │
    ```cpp
    /* 可选：chunk 刚以可写 PTE 映射进某 AS（或 mprotect 首次转可写）时通知宿主。
     * 调用方不得持 host.lock；实现内部短锁置 kDirty（只对确实需要回写的宿主实现）。 */
-   void (*note_writable_map)(content_host_t* h, uint64_t off, chunk* c,
-                             uint64_t pages);
+   void (*note_writable_map)(content_host_t* h, u64 off, chunk* c,
+                             u64 pages);
    ```
    - 调用点必须覆盖：`ummu_chunk_map()` 成功写入可写 PTE 时（`req->prot.is_writeable`）；
      `vfs_inode_premap_resident()` 提前映射（同样走 `ummu_chunk_map`）；
@@ -467,9 +467,9 @@ mmap #PF（shared）┘        │
     *   · 写 PTE 与发布 AS TLB epoch 在 AS 写锁内；出锁后对已清 D 的范围执行
     *     invalidate_low_half_range（本地 invlpg + 跨核 shootdown 等 ACK）；
     *   · 不分配页表、不改 present/ppn/权限/占用账目。 */
-   int scan_clear_pte_dirty(uint64_t vpn, uint64_t npages,
-                               uint64_t* out_vpns, uint32_t cap,
-                               uint64_t* cursor, uint32_t* out_count);
+   int scan_clear_pte_dirty(u64 vpn, u64 npages,
+                               u64* out_vpns, u32 cap,
+                               u64* cursor, u32* out_count);
    ```
    - **清 D 后必须失效 TLB**：x86 处理器可能把 D 位缓存进 TLB；若只改内存 PTE 不失效，
      后续写可能不回写 PTE，脏位就丢了。`invalidate_low_half_range` 已有本地/远端定向
@@ -510,14 +510,14 @@ mmap #PF（shared）┘        │
  * 页内容写到背衬；失败返回负 errno，由调用方按协议恢复 kDirty）。
  * 不得反向重入 host.lock；不得释放 chunk/物理帧；可从回调里再次取 host.lock
  * 做短状态查询，但不得持锁跨 I/O。 */
-int (*sync)(content_host_t* h, uint64_t off, chunk* c);
+int (*sync)(content_host_t* h, u64 off, chunk* c);
 
 /* 可选：回收 off 处的这一块 chunk（0.2.3 kswapd 调用；0.2.2.5 只提供实现与
  * 直接宿主测试，不启动驱逐循环）。语义：
  *   · 调用方无 host.lock；kWriteback/pin_count>1/BORROWED 等不可回收时应拒绝；
  *   · 干净页：摘树/释放帧；脏页：先按 sync 协议回写，成功后再丢弃；
  *   · 失败不得先丢帧/先破坏数据（R-09 顺序）。 */
-int (*evict)(content_host_t* h, uint64_t off, chunk* c);
+int (*evict)(content_host_t* h, u64 off, chunk* c);
 ```
 
 - `evict` 与 `sync` 都在 `off` 上工作；实现内部用 `off` 调用 kblk 计算 LBA，不从 chunk
@@ -584,7 +584,7 @@ int (*evict)(content_host_t* h, uint64_t off, chunk* c);
 - `abi/usercall_abi.h`：
   - 新增 `LINUX_NR_MKNOD = 133`（class 1 SHADOW；Linux `mknod(path, mode, dev)`，
     rdi=path VA, rsi=mode, rdx=dev）；
-  - 现有 `vfs_mknod(..., uint32_t rdev)`：syscall 层把 `dev` 截/验为 32-bit 编码
+  - 现有 `vfs_mknod(..., u32 rdev)`：syscall 层把 `dev` 截/验为 32-bit 编码
     （超范围 `-EINVAL`）；
   - 新增 `SPARROW_S_ISBLK` 判定辅助。
 - `do_mknod`：路径复制（绝对/相对 cwd、view 守卫与 mkdir 同款）→ `vfs_mknod(view, base,
@@ -600,10 +600,10 @@ int (*evict)(content_host_t* h, uint64_t off, chunk* c);
   - `fstat(fd)` 获取 bdev inode 的 `mode=S_IFBLK|perms`、`rdev`、`size=capacity_bytes`、
     `blksize=lbs`。
 - `vfs_ioctl` 接线：
-  - 现有 `int vfs_ioctl(file_t* f, uint64_t cmd, uint64_t arg)` 签名改/扩为带内核
+  - 现有 `int vfs_ioctl(file_t* f, u64 cmd, u64 arg)` 签名改/扩为带内核
     staging 的 fops 分派（或保留原函数 + 新增 `vfs_ioctl_user`；实现时选最小侵入）；
   - `BLKSSZGET`（`_IO(0x12,104)`）：向用户缓冲写 `int lbs`（out_len=4）；
-  - `BLKGETSIZE64`（`_IOR(0x12,114,size_t)`）：向用户缓冲写 `uint64_t capacity_bytes`
+  - `BLKGETSIZE64`（`_IOR(0x12,114,size_t)`）：向用户缓冲写 `u64 capacity_bytes`
     （容量字节数；x86_64 8 字节，out_len=8）；
   - 其它 cmd（含旧 `BLKGETSIZE`）一律 `-ENOTTY`，全部推迟到 0.2.7；tmpfs 普通文件 →
     `-ENOTTY`（保持 0.2.0 空桩口径）。
@@ -769,7 +769,7 @@ int (*evict)(content_host_t* h, uint64_t off, chunk* c);
 | B-H07 evict | 干净页丢弃后帧/树/计数回收、再次 fault 重读一致；脏页 evict 先 sync 再丢；`kWriteback`/`pin_count>0` 跳过；失败不丢帧 |
 | B-H08 msync 区间/标志 | msync 只扫/回写命中 bdev 区间；只读映射 dirty 扫描；非 bdev/private no-op；非法 flags/未对齐 `-EINVAL`；`MS_ASYNC` 默认同步完成 |
 | B-H09 fsync/close | fsync 回写全设备 + 调 fake disk `flush`（若支持）；`f_op->release`/close 最后引用回写，dup 引用未归零不重复刷；无 flush 支持时不报错 |
-| B-H10 ioctl/fstat | `BLKSSZGET` 返回 lbs；`BLKGETSIZE64` 返回容量字节数（`uint64_t capacity_bytes`）；未知 cmd（含旧 `BLKGETSIZE`）`-ENOTTY`；`st_blksize/st_size/st_rdev` 正确 |
+| B-H10 ioctl/fstat | `BLKSSZGET` 返回 lbs；`BLKGETSIZE64` 返回容量字节数（`u64 capacity_bytes`）；未知 cmd（含旧 `BLKGETSIZE`）`-ENOTTY`；`st_blksize/st_size/st_rdev` 正确 |
 | B-H11 chunk flags 不变量 | 新增消费者不触碰保留位；`raw_meta` 保留 `[24:63]=0`；flags 操作不破坏 order/state；`kDetached` 现有测试仍绿；**无 `kLocked`**（已删除，flags 保留 bit 5..11） |
 | B-H12 bdev 观测计数 | 只读计数器在 fake disk/宿主路径递增正确：readpage/load 请求数、page cache 命中数、writeback 次数/字节/失败数、dirty chunk 当前数、msync/fsync 次数等；失败路径计数不误增 |
 

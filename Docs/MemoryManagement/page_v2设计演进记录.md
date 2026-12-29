@@ -54,12 +54,12 @@ mem_map 是 `page[]` 数组，每个物理页框对应 1 字节，只记录页�
 ```cpp
 struct page_v2 {
     struct {
-        uint64_t state:4;           // page_state_t, 最多 16 种
-        uint64_t vaddr_compact:52;  // 内核指针 [55:4], 16B 对齐约束
-        uint64_t order:6;           // 页框阶 (0=4KB, 3=32KB, ...63)
-        uint64_t reserved:2;
+        u64 state:4;           // page_state_t, 最多 16 种
+        u64 vaddr_compact:52;  // 内核指针 [55:4], 16B 对齐约束
+        u64 order:6;           // 页框阶 (0=4KB, 3=32KB, ...63)
+        u64 reserved:2;
     } fields;
-    uint64_t raw;
+    u64 raw;
 };
 ```
 
@@ -242,8 +242,8 @@ struct BuddyControlBlock {
     // ── LRU 链表 ──
     page_cache_node_t* lru_active_head;      // 活跃链表
     page_cache_node_t* lru_inactive_head;    // 非活跃链表
-    uint64_t nr_active;   // 活跃页计数
-    uint64_t nr_inactive; // 非活跃页计数
+    u64 nr_active;   // 活跃页计数
+    u64 nr_inactive; // 非活跃页计数
 };
 ```
 

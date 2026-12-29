@@ -151,17 +151,17 @@ class kfs_blkdev final : public blk::device {
     kblk::block_device win_;          // 值类型：{disk, start_lba, nr_lbas, name}
 public:
     const char* name() const override;              // 窗口名（卷槽持有）
-    uint32_t logical_block_size() const override;   // win_.disk()->get_limits().logical_block_size
-    uint64_t block_count()       const override;    // win_.nr_lbas()
-    uint32_t dma_alignment()     const override;    // limits.dma_alignment (NVMe=MPS)
-    uint64_t max_transfer_bytes()const override;    // limits.max_hw_bytes
+    u32 logical_block_size() const override;   // win_.disk()->get_limits().logical_block_size
+    u64 block_count()       const override;    // win_.nr_lbas()
+    u32 dma_alignment()     const override;    // limits.dma_alignment (NVMe=MPS)
+    u64 max_transfer_bytes()const override;    // limits.max_hw_bytes
     bool flush_supported()       const override;    // limits.flush_supported
     bool discard_supported()     const override;    // limits.discard_supported
-    result read (uint64_t lba, uint64_t count, uint64_t pa) override;   // lba 相对窗口
-    result write(uint64_t lba, uint64_t count, uint64_t pa) override;
+    result read (u64 lba, u64 count, u64 pa) override;   // lba 相对窗口
+    result write(u64 lba, u64 count, u64 pa) override;
     result flush() override;
-    result discard(uint64_t lba, uint64_t count) override;
-    result write_zeroes(uint64_t lba, uint64_t count) override;
+    result discard(u64 lba, u64 count) override;
+    result write_zeroes(u64 lba, u64 count) override;
 };
 ```
 
@@ -216,25 +216,25 @@ src/fs/rfs_kshell/              （实际目录；新目录已由 PM 代行批�
 ### 4.1 盘符槽
 
 ```cpp
-enum class vol_state : uint8_t { free = 0, mounted, dead };
+enum class vol_state : u8 { free = 0, mounted, dead };
 
 struct volume_slot {
     vol_state  state;
     char       letter;              // 'A'..'Z'（free 时为 0）
     char       win_name[32];        // 窗口名，块层 name_ 指向它（生命周期=槽）
     char       disk_name[16];       // "nvme2n1"（整盘名，诊断口径）
-    int32_t    part_index;          // -1 = 整盘；>0 = GPT 分区序号
-    uint32_t   ctrl_idx;            // node_array 下标（仅诊断；不作为身份）
-    uint16_t   pcie_seg; uint8_t bus, dev, func;   // BDF 快照（诊断/重挂对照）
+    i32    part_index;          // -1 = 整盘；>0 = GPT 分区序号
+    u32   ctrl_idx;            // node_array 下标（仅诊断；不作为身份）
+    u16   pcie_seg; u8 bus, dev, func;   // BDF 快照（诊断/重挂对照）
     kblk::block_device win;         // ★ 挂载目标（值拷贝，含 start/nr/name 指针）
-    uint64_t   capacity_lbas; uint32_t lbs;        // 几何快照（窗口单位）
-    uint32_t   fs_version;          // SB 里的 version（v2.0 = 0）
+    u64   capacity_lbas; u32 lbs;        // 几何快照（窗口单位）
+    u32   fs_version;          // SB 里的 version（v2.0 = 0）
     char       label[49];           // SB label（probe 读出，展示用）
     char       uuid[37];            // SB uuid 文本（展示用；机器数据不入代码）
     kfs_blkdev*         dev;        // 适配器；placement new 到槽内存储
     ravenfs_entity_t*   fs;         // placement new 到槽内存储
-    uint32_t   open_handles;        // 该卷当前打开的句柄数（umount 门禁）
-    uint8_t    hold_owner;          // 0=无租约；1=kshell_log（有租约时 umount 拒绝）
+    u32   open_handles;        // 该卷当前打开的句柄数（umount 门禁）
+    u8    hold_owner;          // 0=无租约；1=kshell_log（有租约时 umount 拒绝）
 };
 ```
 
@@ -307,10 +307,10 @@ handle == 0                                     // 无效/保留
 
 ```cpp
 struct handle_slot {
-    uint32_t generation;
+    u32 generation;
     bool     in_use;
-    uint8_t  vol;               // volume_slot 下标（0..25）
-    uint8_t  hold_owner;        // 0=无钉；1=kshell_log（close 拒绝）
+    u8  vol;               // volume_slot 下标（0..25）
+    u8  hold_owner;        // 0=无钉；1=kshell_log（close 拒绝）
     living_file_t file;         // ★ entity.open 的结果，原样保存
     char     path[192];         // 打开时的卷内绝对路径快照（诊断/回显）
 };

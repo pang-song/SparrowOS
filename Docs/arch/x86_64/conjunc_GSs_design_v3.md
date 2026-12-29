@@ -28,7 +28,7 @@
 │  ● slots[256]        ← 结构体拥有           │
 │                      这是唯一可通过 [gs:ofs]  │
 │                      寻址的区域，ABI 保证     │
-│                      固定 256 × uint64_t     │
+│                      固定 256 × u64     │
 │                                              │
 │  ● tokens[256]       ← 中断子系统注入        │
 │  ● gdt[6]            ← GDT/TSS 子系统注入   │
@@ -69,7 +69,7 @@ v2 用 `_pad0[0x10C0 - 0x10A8]`、`_pad1[0x4000 - 0x30C0]` 等手动计算推着
 
 ```cpp
 // init_init.cpp Phase 3b
-uint64_t total_bytes = logical_processor_count * GS_COMPLEX_STRIDE;
+u64 total_bytes = logical_processor_count * GS_COMPLEX_STRIDE;
 iv.arch_info.conjunc_GSs = allocate_probe_keep(...) → 清零 → map → 写入 iv
 ```
 
@@ -190,15 +190,15 @@ ap_bootstrap_init():
 | 子系统 | 注入字段 | 类型 | 用途 |
 |--------|---------|------|------|
 | 中断子系统 | `tokens[256]` | `interrupt_token_t[256]` (32B × 256) | 256 向量中断 token 表 |
-| 中断子系统 | `out_interrupt_count` | `uint64_t[256]` | 每核硬件中断递送计数（公共 demux 点，含 IPI/spurious） |
-| 中断子系统 | `soft_interrupt_count` | `uint64_t[256]` | 每核软中断递送计数（全局 `soft_interrupt_functions` 命中时按核自增） |
+| 中断子系统 | `out_interrupt_count` | `u64[256]` | 每核硬件中断递送计数（公共 demux 点，含 IPI/spurious） |
+| 中断子系统 | `soft_interrupt_count` | `u64[256]` | 每核软中断递送计数（全局 `soft_interrupt_functions` 命中时按核自增） |
 | 中断子系统 | `exc_stats` | `exc_stats_t` (560B) | 每核架构异常向量 0..31 计数 + 用户态斩杀现场（原 `excstats::g_cpu[]`） |
 | GDT/TSS 子系统 | `gdt[6]` | `x64_gdtentry[6]` | 全局描述符表（Kcode/Kdata/Ucode/Udata + TSS 描述符） |
 | GDT/TSS 子系统 | `tss_descriptor` | `TSSDescriptorEntry` | TSS 段描述符（基址 = &tss） |
 | GDT/TSS 子系统 | `tss` | `TSSentry` | 任务状态段（含 IST 栈指针） |
-| FPU 子系统 | `fpu_area` | `uint8_t[XSAVE_SIZE_MAX]` | XSAVE64/XRSTOR64 暂存区 |
+| FPU 子系统 | `fpu_area` | `u8[XSAVE_SIZE_MAX]` | XSAVE64/XRSTOR64 暂存区 |
 | IPI 子系统 | `local_ipi_complex` | `__uint128_t` | 本地 IPI 通信字段 |
-| — | `padding[6]` | `uint64_t[6]` | 填充至 64B 满足 umwait 监视要求 |
+| — | `padding[6]` | `u64[6]` | 填充至 64B 满足 umwait 监视要求 |
 | 硬件栈子系统 | `stacks_ptr` | `per_processor_hardware_stack_t*` | 指向 hdstacks 区间中对应实例 |
 
 ### 4.3 注入约束
@@ -214,9 +214,9 @@ v2 使用 `hard_interrupt_func_t dispatch[256]`（纯函数指针表），v3 改
 
 ```cpp
 struct interrupt_token_t {
-    uint64_t flags;
-    uint64_t token_private;
-    uint64_t (*func)(interrupt_token_t* token);
+    u64 flags;
+    u64 token_private;
+    u64 (*func)(interrupt_token_t* token);
 };
 ```
 
@@ -379,14 +379,14 @@ v3: 结构体布局 ≠ ABI。slots 是 ABI，其他字段通过 C++ 成员访�
 **v2（伪代码 + 手算偏移）**：
 ```cpp
 struct gs_complex_t {
-    uint64_t slots[256];                    // 0x0000 (2 KB)
+    u64 slots[256];                    // 0x0000 (2 KB)
     hard_interrupt_func_t dispatch[256];   // 0x0800 (2 KB)
     x64_gdtentry        gdt[6];             // 0x1000
     TSSDescriptorEntry  tss_descriptor;     // 0x1030
     TSSentry            tss;                // 0x1040
-    uint8_t             _pad0[...];         // 推算填充
-    uint8_t             fpu_area[...];      // 0x10C0
-    uint8_t             _pad1[...];         // 推到 0x4000
+    u8             _pad0[...];         // 推算填充
+    u8             fpu_area[...];      // 0x10C0
+    u8             _pad1[...];         // 推到 0x4000
     per_processor_hardware_stack_t* stacks_ptr;  // 0x4000
 };
 // sizeof ≈ 76 KB, stride = 0x14000
@@ -395,14 +395,14 @@ struct gs_complex_t {
 **v3（实际代码）**：
 ```cpp
 struct __attribute__((packed)) alignas(4096) gs_complex_t {
-    uint64_t slots[256];                     // ABI 部分
+    u64 slots[256];                     // ABI 部分
     interrupt_token_t tokens[256];
     x64_gdtentry        gdt[6];
     TSSDescriptorEntry  tss_descriptor;
     TSSentry            tss;
-    alignas(64) uint8_t fpu_area[XSAVE_SIZE_MAX];
+    alignas(64) u8 fpu_area[XSAVE_SIZE_MAX];
     alignas(64) __uint128_t local_ipi_complex;
-    uint64_t padding[6];
+    u64 padding[6];
     per_processor_hardware_stack_t* stacks_ptr;
 };
 // sizeof % 4096 == 0, GS_COMPLEX_STRIDE = (sizeof + 4095) & ~4095
@@ -467,7 +467,7 @@ v2 时序中 AP 自引用走 `conjunc_GSs.vbase + proc_id × stride` + `wrmsr`�
    gs_complex_t* self = g_gs_by_apicid[x2apicid];          // AP 引导
 
 ❌ 错误做法：
-   *(uint64_t*)(gs_base + 0x1040) = ...;               // 手算偏移
+   *(u64*)(gs_base + 0x1040) = ...;               // 手算偏移
    #define TSS_OFFSET 0x1040                            // 定义 hex 偏移常数
    "[gs:0x800]"                                         // asm 硬编码 offset
 ```

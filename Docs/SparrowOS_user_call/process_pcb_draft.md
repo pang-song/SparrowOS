@@ -78,7 +78,7 @@ class task;
 // v0.0.0 = 1 process : 1 task（main_task 是唯一 TCB）。
 struct process {
     // ── 身份 ──
-    uint64_t pid           = 0;       // v0.0.0: = main_task->get_tid()
+    u64 pid           = 0;       // v0.0.0: = main_task->get_tid()
     task*    main_task     = nullptr; // 唯一 TCB；解绑/回收前始终有效
 
     // ── 地址空间 ──
@@ -88,15 +88,15 @@ struct process {
 
     // ── 解包镜像（文件 proxy 的背衬）──
     phyaddr_t image_pbase  = 0;       // FPA exact 物理基址；PHYACC_VA 访问
-    uint64_t  image_size   = 0;       // 文件字节数
-    uint64_t  image_pages  = 0;       // 4K 页数（exact 释放用）
+    u64  image_size   = 0;       // 文件字节数
+    u64  image_pages  = 0;       // 4K 页数（exact 释放用）
 
     // ── 用户栈（独立 16 KiB interval + 唯一 anon proxy）──
     vaddr_t  stack_vbase   = 0;       // [stack_vbase, stack_vbase + 16K)
-    uint64_t stack_pages   = 0;       // v0.0.0 固定 4
+    u64 stack_pages   = 0;       // v0.0.0 固定 4
 
     // ── 退出 ──
-    uint64_t exit_status   = 0;       // exit(rdi)；低 8 位为 wait 可见状态
+    u64 exit_status   = 0;       // exit(rdi)；低 8 位为 wait 可见状态
 };
 ```
 
@@ -163,11 +163,11 @@ process->vm->address_space == process->as
 
 ```cpp
 // src/include/ummu/process_vm_table.h
-inline constexpr uint64_t USER_VA_ARENA_BOTTOM = 0x0000000000010000ull; // 64 KiB
-inline constexpr uint64_t USER_VA_ARENA_TOP    = 0x0000800000000000ull; // 低半区顶（不含）
+inline constexpr u64 USER_VA_ARENA_BOTTOM = 0x0000000000010000ull; // 64 KiB
+inline constexpr u64 USER_VA_ARENA_TOP    = 0x0000800000000000ull; // 低半区顶（不含）
 
 // 不自带锁：调用方持本表写锁，并在同一临界区完成 insert_interval。
-uint64_t alloc_available_space(uint64_t size, uint64_t align = 0x1000);
+u64 alloc_available_space(u64 size, u64 align = 0x1000);
 ```
 
 算法照 `kspace_vm_table_t::alloc_available_space` 的思路：

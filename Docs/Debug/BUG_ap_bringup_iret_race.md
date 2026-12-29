@@ -107,9 +107,9 @@ RAVENFS_NS=~/PS_git/OS_pj_uefi/VMresources/ravenfs-data-rfsport.img \
 
 ```cpp
 rfs::platform_log("ravenfs sink: DIAG spin begin");
-volatile uint64_t spin = 0;
-const uint64_t kN = 42000000ull;              /* ≈160ms 虚拟时间（见 §3 标定） */
-for (uint64_t i = 0; i < kN; ++i) spin = spin + i;
+volatile u64 spin = 0;
+const u64 kN = 42000000ull;              /* ≈160ms 虚拟时间（见 §3 标定） */
+for (u64 i = 0; i < kN; ++i) spin = spin + i;
 if (spin == 0xFFFFFFFFFFFFFFFFull)
     rfs::platform_log("ravenfs sink: DIAG spin %lu", (unsigned long)spin);
 rfs::platform_log("ravenfs sink: DIAG spin end");

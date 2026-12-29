@@ -40,7 +40,7 @@ Block queue 通过全局 `rb_map<bq_id_t, block_queue*>` 管理。
 ```
 
 ```cpp
-typedef uint64_t bq_id_t;
+typedef u64 bq_id_t;
 constexpr bq_id_t  BQ_ID_INVALID = ~0u;
 
 bq_id_t  bq_alloc(block_queue* q);          // 注册预分配的 BQ，返回句柄
@@ -63,7 +63,7 @@ void bq_flush_pending(blocked_tasks_clamps_t* clamp); // 出锁后批量 set_rea
 
 ```cpp
 struct blocked_tasks_clamps_t {
-    uint8_t batch_count;          // 当前 batch 中 task 数
+    u8 batch_count;          // 当前 batch 中 task 数
     bool    is_queue_empty;       // 源队列是否已空
     task*   arr[64];              // 固定 64 槽
 };
@@ -219,10 +219,10 @@ container_lock  >  qlock  >  task_lock  >  sched_lock
 ```cpp
 void block_if_equal(
     bq_id_t             qid,
-    uint64_t*           checker,     // nullptr 等价无条件阻塞
-    uint64_t            expected,    // *checker == expected 时阻塞；checker=NULL 时忽略
+    u64*           checker,     // nullptr 等价无条件阻塞
+    u64            expected,    // *checker == expected 时阻塞；checker=NULL 时忽略
     task::event_type_t  wait_type,   // 记入 accumulates_bank 的桶 (wait_io/wait_other/wait_mutex)
-    uint64_t            timeout_us   // 0 = 不限时，实际限制 ≤ MAX_BLOCK_TIME
+    u64            timeout_us   // 0 = 不限时，实际限制 ≤ MAX_BLOCK_TIME
 );
 ```
 
@@ -301,8 +301,8 @@ O(n) 复杂度在以下场景可接受：
 使用调用 `bq_timeout_scan_rand` 的路径中**已经测量过的微秒时间戳**，不额外触发 TSC 读或 MMIO 读。熵量足够在 2^n 个 BQ 中做均匀分布。
 
 ```
-uint32_t entropy = (uint32_t)(micro_stamp ^ (micro_stamp >> 16));
-uint32_t bq_idx = entropy & (bq_count - 1);    // bq_count 需为 2 的幂
+u32 entropy = (u32)(micro_stamp ^ (micro_stamp >> 16));
+u32 bq_idx = entropy & (bq_count - 1);    // bq_count 需为 2 的幂
 ```
 
 ### 7.4 sched() 前的完整扫描顺序
@@ -329,7 +329,7 @@ sched() 调用前：
 ### NVMe 中断处理
 
 ```cpp
-void cq_interrupt_handler(uint16_t cq_id) {
+void cq_interrupt_handler(u16 cq_id) {
     cq_complex& cq = cqs[cq_id];
 
     block_queue* q = get_lock(cq.cq_bq_id);   // 查容器拿 BQ 指针

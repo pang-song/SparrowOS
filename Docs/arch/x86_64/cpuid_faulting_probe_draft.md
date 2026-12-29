@@ -78,9 +78,9 @@ note 是 `flags regs=0`）。帧的获取有三条互相独立的冗余路径：
 
 ```cpp
 // :36
-static void general_protection_handler(x64_standard_context_v2* frame, uint64_t errcode) {
-    const uint64_t cs = IDT_CS(frame);
-    const uint8_t  lo = (uint8_t)(cs & 0x3);
+static void general_protection_handler(x64_standard_context_v2* frame, u64 errcode) {
+    const u64 cs = IDT_CS(frame);
+    const u8  lo = (u8)(cs & 0x3);
     if (lo == 0x3) {
         // 用户态,根据错误码处理
         // TODO: 实现用户态 GPF 处理      // :39-42 ← 空分支，直接 return

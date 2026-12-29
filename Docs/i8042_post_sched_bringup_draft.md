@@ -81,7 +81,7 @@
 ### 3.3 ymir 的启动流水线
 
 ```cpp
-uint64_t i8042_tid = spawn_i8042_bringup();   // launch_pid=0 仅初始落点；affinity=0 允许迁移（不 pin）
+u64 i8042_tid = spawn_i8042_bringup();   // launch_pid=0 仅初始落点；affinity=0 允许迁移（不 pin）
 nvme_parallel_init_all();                     // 与 i8042 并行
 wait_i8042_zombie(i8042_tid);                 // observe_zombie + release
 spawn_kshell_frontend();

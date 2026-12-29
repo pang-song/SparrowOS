@@ -28,7 +28,7 @@
 
 | # | 决策 | 口径 |
 |---|---|---|
-| D1 | `thread_spawn` 加 u64 CPU 掩码 | `sparrow_thread_ctx` 末尾直接追加 `uint64_t cpu_mask`（`sizeof` 168→176），**不加兼容 flag**；受影响的静态断言/调用点/文档全部改掉 |
+| D1 | `thread_spawn` 加 u64 CPU 掩码 | `sparrow_thread_ctx` 末尾直接追加 `u64 cpu_mask`（`sizeof` 168→176），**不加兼容 flag**；受影响的静态断言/调用点/文档全部改掉 |
 | D2 | 掩码语义 | 完全复用 `task::affinity` / `creat_kthread` / `creat_user_process`：`0` = 不限制、**不继承 leader 掩码**；高位出 `[0, logical_processor_count)` → `-EINVAL`；`launch_pid` 必须落在掩码内（非 0 掩码：当前核在掩码内用当前核，否则最低置位核） |
 | D3 | `uexec --mt_cpu_mask` | `uexec <path> <timeout_us> --mt_cpu_mask 0x<hex>` 或 `uexec --mt_cpu_mask 0x<hex> <path> <timeout_us>`（位置前后都接受）；**必须 `0x`/`0X` 前缀，不允许裸串**；`0` = 不限制；校验/落点同 D2 |
 | D4 | 取当前核：架构绑定，无 getcpu syscall | 内核在 BSP/AP 启动路径把逻辑 CPU 号写入 `IA32_TSC_AUX`（MSR `0xC0000103`）；用户态 shim 用 `RDPID` 读（CPUID 不支持时回退 `RDTSCP`）。**取消原 class 0 getcpu(309) 方案**；不新增 syscall/nr、不需要 user_mem strict 写 |
@@ -40,8 +40,8 @@
 
 ### 1.1 `thread_spawn` 与 `task::affinity`
 
-- `sparrow_thread_ctx`（`src/include/abi/usercall_abi.h:111`）是 21 个 `uint64_t`
-  == 168 B，末尾 `uint32_t flags; uint32_t reserved;`；**无 CPU 掩码**。
+- `sparrow_thread_ctx`（`src/include/abi/usercall_abi.h:111`）是 21 个 `u64`
+  == 168 B，末尾 `u32 flags; u32 reserved;`；**无 CPU 掩码**。
 - `do_thread_spawn`（`src/user/syscall.cpp`）只读 168 B，接受
   `SPARROW_SPAWN_DETACHED (0x1)` / `SPARROW_SPAWN_IMMEDIATE (0x2)`；
   `task tmp` 不设 `affinity`（默认 0）；固定
@@ -93,11 +93,11 @@
 ```c
 struct sparrow_thread_ctx {
     /* ...既有 20 个 u64 不变... */
-    uint32_t flags;
-    uint32_t reserved;
-    uint64_t cpu_mask;   /* 新增：偏移 168；sizeof == 22 * sizeof(uint64_t) */
+    u32 flags;
+    u32 reserved;
+    u64 cpu_mask;   /* 新增：偏移 168；sizeof == 22 * sizeof(u64) */
 };
-static_assert(sizeof(sparrow_thread_ctx) == 22 * sizeof(uint64_t),
+static_assert(sizeof(sparrow_thread_ctx) == 22 * sizeof(u64),
               "sparrow_thread_ctx layout is ABI");
 ```
 
@@ -178,7 +178,7 @@ uexec --mt_cpu_mask 0x81 /tests/umt_aff 5000000
 ### 3.2 内核侧透传
 
 - `user_uexec_run` 增加掩码参数（旧两参调用兼容，例如默认参数
-  `uint64_t mt_cpu_mask = 0` 或新增 `_masked` 包装；实现任选，不破坏现有调用点）。
+  `u64 mt_cpu_mask = 0` 或新增 `_masked` 包装；实现任选，不破坏现有调用点）。
 - `cmd_uexec` 解析出 mask 后传入；创建前可自行或依赖 `creat_user_process` 校验
   `mask & ~scheduler_valid_cpu_mask()` → 失败 EINVAL。
 - 落点：
@@ -206,7 +206,7 @@ uexec --mt_cpu_mask 0x81 /tests/umt_aff 5000000
 值统一为 **逻辑 CPU 号**（与 `fast_get_processor_id()` 相同，BSP=0，AP=1..N-1）。
 
 - 辅助函数（建议 `arch/x86_64` 共享）：
-  `void tsc_aux_set_logical_cpu(uint32_t cpu)` → `wrmsr_func(IA32_TSC_AUX, cpu)`。
+  `void tsc_aux_set_logical_cpu(u32 cpu)` → `wrmsr_func(IA32_TSC_AUX, cpu)`。
   需先确认 CPU 支持 `RDPID`（CPUID.7.0:ECX[22]）或 `RDTSCP`
   （CPUID.80000001H:EDX[27]）；两者都无时不写该 MSR（避免 #GP），
   并在启动 banner 标明能力。
@@ -353,7 +353,7 @@ unsigned user_cpu_id(void);
    GPR），否则 `rdtscp` 取 ECX，都无返回 `(unsigned)-1`。0.0 runtime 未动；
    **未新增 syscall/nr/class**（`getcpu`/309/`write_u32` 均不存在）。
 4. **`thread_spawn` 掩码**：
-   - `src/include/abi/usercall_abi.h`：`sparrow_thread_ctx` 末尾 `uint64_t cpu_mask`
+   - `src/include/abi/usercall_abi.h`：`sparrow_thread_ctx` 末尾 `u64 cpu_mask`
      （偏移 168，`sizeof == 22 * 8 == 176 B`，两条 static_assert）；flag 只有
      `SPAWN_DETACHED=0x1` / `SPAWN_IMMEDIATE=0x2`，无兼容 flag。
    - `src/user/syscall.cpp::do_thread_spawn`：读完整 `sizeof(sparrow_thread_ctx)`，
@@ -368,7 +368,7 @@ unsigned user_cpu_id(void);
    （`parse_hex_mask`/`parse_args`：前后位置、重复 flag/未知 `--` 拒绝、必须
    `0x`/`0X` 前缀 1..16 位 hex、0 合法）；`sched_kshell_commands.cpp::cmd_uexec`
    接入并把 usage/命令帮助表改成可选参数形式；`user_uexec_run` 增加默认参数
-   `uint64_t mt_cpu_mask = 0`（旧两参调用兼容），`pkg.affinity=mt_cpu_mask`，
+   `u64 mt_cpu_mask = 0`（旧两参调用兼容），`pkg.affinity=mt_cpu_mask`，
    launch_pid 按 `pick_uexec_cpu` 选择；成功日志
    `[uexec] launched tid=... cpu=... affinity=0x%llx`。纯逻辑统一在
    `src/include/user/cpu_mask.h`（`mask_valid`/`pick_cpu`/落点包装）。

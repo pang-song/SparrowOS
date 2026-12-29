@@ -23,9 +23,9 @@
 ## 2. 代码（`src/memory/kpoolmemmgr_HCBv2.cpp`）
 
 ```cpp
-uint64_t batch = end - i;
+u64 batch = end - i;
 if (batch > 64 - bi) batch = 64 - bi;
-uint64_t mask = ((1ULL << batch) - 1) << bi;   // ← batch==64 时 UB / mask=0
+u64 mask = ((1ULL << batch) - 1) << bi;   // ← batch==64 时 UB / mask=0
 words[wi] |= mask;                             // bitmap_clear 是 &= ~mask
 i += batch;
 ```
@@ -102,7 +102,7 @@ M2c 的场景正好把这个洞踩爆：
 ## 6. 修法
 
 ```cpp
-uint64_t mask = (batch == 64) ? ~0ull
+u64 mask = (batch == 64) ? ~0ull
                               : (((1ull << batch) - 1) << bi);
 ```
 

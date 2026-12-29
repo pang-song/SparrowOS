@@ -136,8 +136,8 @@ kernel 侧读取前同样校验 `pa + size <= bbs->dram_top`，越界即按未�
 // Phase 2.5 解包出来的专属页；运行期唯一事实源。
 // 0 = 未提供（缺失 / 非法 / 分配失败），三端一律走编译期默认。
 phyaddr_t boot_cfg_pa;
-uint32_t  boot_cfg_size;      // 实际字节数（0..TEXT_CFG_MAX_BYTES）
-uint32_t  boot_cfg_reserved;  // 对齐保留，写 0
+u32  boot_cfg_size;      // 实际字节数（0..TEXT_CFG_MAX_BYTES）
+u32  boot_cfg_reserved;  // 对齐保留，写 0
 ```
 
 - 删除 v9 的 `panic_dump_volume_uuid[16]`：panic 自己从文本解析
@@ -158,8 +158,8 @@ uint32_t  boot_cfg_reserved;  // 对齐保留，写 0
 ```cpp
 // 解析 + 按 schema 落地。所有键的 apply 分支只在这里存在一份。
 // owner_mask 决定本映像消费哪些键（其余计 foreign）。
-uint32_t boot_cfg_apply_text(const char* text, uint32_t size,
-                             uint8_t owner_mask,
+u32 boot_cfg_apply_text(const char* text, u32 size,
+                             u8 owner_mask,
                              boot_cfg_t* out, boot_cfg_stat* stat);
 ```
 

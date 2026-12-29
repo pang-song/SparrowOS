@@ -177,8 +177,8 @@ v1 建议：空环境（只写 NULL）。真环境变量留给 `process_spawn`�
 
 ```c
 typedef struct {
-    uint64_t a_type;   // AT_* 类型码
-    uint64_t a_val;    // 值（整数或用户态绝对地址）
+    u64 a_type;   // AT_* 类型码
+    u64 a_val;    // 值（整数或用户态绝对地址）
 } Elf64_auxv_t;
 ```
 
@@ -260,7 +260,7 @@ typedef struct {
 // 输入：vma_top（栈 VMA 顶端，独占）、argc、argv 字符串、env 字符串
 // 输出：rsp
 
-uint64_t sp = vma_top;
+u64 sp = vma_top;
 
 // 1) 字符串区：从顶往下依次写，记录每个串的运行时地址
 for (i = 0; i < argc; ++i) {
@@ -282,7 +282,7 @@ sp -= (auxc + 1) * 16;
 write_auxv(sp, ...);
 
 // 4) 指针数组 + argc 整块，最后向下取整到 16
-uint64_t block = 8 /*argc*/ + (argc + 1) * 8 /*argv+NULL*/
+u64 block = 8 /*argc*/ + (argc + 1) * 8 /*argv+NULL*/
                + (envc + 1) * 8 /*envp+NULL*/;
 sp = (sp - block) & ~15ull;
 rsp = sp;
@@ -329,7 +329,7 @@ for each PT_LOAD seg:
 |---|---|
 | `argc + envc` 上限（Linux `MAX_ARG_STRINGS` = 0x7FFFFFFF） | 防恶意/损坏的 ELF 元数据 |
 | 字符串总字节上限 | 防止把 8 MiB 栈塞满，`ENOMEM` |
-| 指针运算用 `uint64_t` 且检查回绕 | 低于 `vma_base` 即失败 |
+| 指针运算用 `u64` 且检查回绕 | 低于 `vma_base` 即失败 |
 | `e_phoff`/`e_phnum` 合法 | 已由 `elf_validate` 保证（`src/user/elf_image.cpp:55-57`） |
 
 ---
@@ -436,17 +436,17 @@ _start:
 struct initial_stack_spec {
     const char* path;              // argv[0] + AT_EXECFN
     const char* const* argv;       // 可空 → 默认 {path}
-    uint32_t argc;
+    u32 argc;
     const char* const* envp;       // 可空 → 空环境
-    uint32_t envc;
-    uint64_t at_phdr;              // elf 侧算好传入
-    uint64_t at_entry;
-    uint32_t at_phnum;
+    u32 envc;
+    u64 at_phdr;              // elf 侧算好传入
+    u64 at_entry;
+    u32 at_phnum;
 };
 
 int process_build_initial_stack(process* p,
                                    const initial_stack_spec& spec,
-                                   uint64_t* stack_top_out);
+                                   u64* stack_top_out);
 ```
 
 调用点：`src/user/process_create.cpp:191` 之后、`launch_process` 之前。

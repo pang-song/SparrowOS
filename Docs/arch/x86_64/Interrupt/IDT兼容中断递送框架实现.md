@@ -103,14 +103,14 @@ vec_delivery_%+__vec%+_bare_enter:
 ### 两路分发逻辑：all_vec_delivery
 
 ```cpp
-extern "C" void all_vec_delivery(x64_standard_context *frame, uint8_t vec)
+extern "C" void all_vec_delivery(x64_standard_context *frame, u8 vec)
 {
     if (vec < 32) {
         panic("BAD_VEC_RECIEVED");
         return;
     }
 
-    uint32_t pid = fast_get_processor_id();
+    u32 pid = fast_get_processor_id();
 
     /* ── 1. 软中断表 (全局, 同步, 带 frame) ── */
     if (soft_interrupt_functions[vec]) {
@@ -130,7 +130,7 @@ extern "C" void all_vec_delivery(x64_standard_context *frame, uint8_t vec)
     }
 
     /* ── 3. 未匹配 → 虚假中断 ── */
-    bsp_kout << "[WARNING] no handler for vec " << (uint32_t)vec
+    bsp_kout << "[WARNING] no handler for vec " << (u32)vec
              << " on processor " << pid << kendl;
 }
 ```
@@ -150,8 +150,8 @@ extern "C" void all_vec_delivery(x64_standard_context *frame, uint8_t vec)
 typedef void (*soft_interrupt_func_t)(x64_standard_context_v2* context);
 
 struct interrupt_token_t {
-    uint64_t flags;           // bit 0: TOKEN_FLAG_NEED_RESCHED
-    uint64_t token_private;   // O(1) 触发源定位，由注册者编码
+    u64 flags;           // bit 0: TOKEN_FLAG_NEED_RESCHED
+    u64 token_private;   // O(1) 触发源定位，由注册者编码
     void   (*func)(interrupt_token_t* token);
 };
 ```
@@ -179,7 +179,7 @@ per-CPU 存储于 `gs_complex_t::tokens[256]`，`rdmsr(IA32_GS_BASE)` 获得基�
 
 ```cpp
 struct gs_complex_t {
-    uint64_t slots[256];             // [0x0000, 0x0800)
+    u64 slots[256];             // [0x0000, 0x0800)
     interrupt_token_t tokens[256];   // [0x0800, 0x1800)
     // ... GDT/TSS/FPU/stacks ...
 };
@@ -188,7 +188,7 @@ struct gs_complex_t {
 ### logical_idt → IDTEntry 翻译
 
 ```cpp
-void template_idt_apply_region(uint8_t from_vec, uint8_t to_vec);
+void template_idt_apply_region(u8 from_vec, u8 to_vec);
 // type = 0xE (64-bit 中断门), ist_index=0, dpl 透传
 ```
 
@@ -251,10 +251,10 @@ BSP 调用 `exceptions_init()` → `template_idt_apply_region(0, 31)`，
 提供给其他模块的统一入口，IDT/FRED 切换时只改这里：
 
 ```cpp
-uint8_t out_interrupt_vec_alloc(interrupt_token_t* token, uint32_t pid, int*);
-uint8_t out_interrupt_vec_alloc_by_apicid(interrupt_token_t*, uint32_t apicid, int*);
-int  out_interrupt_vec_free(uint8_t vec, uint32_t pid);
-interrupt_token_t* out_interrupt_vec_get(uint8_t vec, uint32_t pid, int*);
+u8 out_interrupt_vec_alloc(interrupt_token_t* token, u32 pid, int*);
+u8 out_interrupt_vec_alloc_by_apicid(interrupt_token_t*, u32 apicid, int*);
+int  out_interrupt_vec_free(u8 vec, u32 pid);
+interrupt_token_t* out_interrupt_vec_get(u8 vec, u32 pid, int*);
 ```
 
 ---

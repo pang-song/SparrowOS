@@ -118,7 +118,7 @@ QEMU 日志与反汇编对出来的账目：
 | `panic_main` 自身帧 + 调用开销 | ~300 | 当时的单函数入口 |
 | `panic_rfs::probe` 帧 | 4224 | 当时栈上有 `RavenSuperblock sb{}`（**已改成只拿指针**） |
 | `rfs::mount::boot` 帧 | 4552 | `sub $0x11c8`：`RavenSuperblock tmp = sb`（4 KiB）+ 局部量 |
-| `rfs::inode_read` 帧 | 8240 | `sub $0x2030`：`uint8_t piece[piece_bytes]`，piece_bytes = **8192** |
+| `rfs::inode_read` 帧 | 8240 | `sub $0x2030`：`u8 piece[piece_bytes]`，piece_bytes = **8192** |
 | 合计 | ≈17392 | 16 KiB 栈只剩 7232 → **超 1008 B** |
 
 `rsp` 进 `inode_read` 时是 `0x3bc40`（栈顶 `0x3e000`，已用 9152），再
@@ -127,7 +127,7 @@ QEMU 日志与反汇编对出来的账目：
 
 最大的那一笔是 `inode_read` / `inode_write` 的 8 KiB 片缓冲（读一个 256B inode
 要先整片读入 8 KiB）。`rfs_extent.cpp` 对 8 KiB 节点的规矩是
-`new uint8_t[8192]`，`rfs_mount.cpp` 这两处留在栈上 —— 于是"16 KiB 小栈"被
+`new u8[8192]`，`rfs_mount.cpp` 这两处留在栈上 —— 于是"16 KiB 小栈"被
 一击打穿。现在业务阶段整体搬到 512 KiB 大栈（实测挂载路径高水位 14768 B），
 不再靠调 `.stack` 常量兜底；共享核心里的 8 KiB 片缓冲是否挪堆，另立重构批次。
 

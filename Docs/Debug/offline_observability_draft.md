@@ -58,9 +58,9 @@ lspci [-n] [-s <BDF>] [-f raw|parse|both[:<len>]] [-v|-vv|-vvv] [-B]
 
 | 结构体 | 修正 |
 |---|---|
-| `pci_header_pci_bridge_t` | `uint32_t revision_id:8` → `uint8_t revision_id`，不再依赖 packed 压位域 |
+| `pci_header_pci_bridge_t` | `u32 revision_id:8` → `u8 revision_id`，不再依赖 packed 压位域 |
 | `pci_pm_cap_t` | PMCSR 位域原为 24 位（溢出成 4B）→ 重排为 16 位；补 `pmcsr_bse/data`，`sizeof==8` |
-| `pci_express_cap_t` | `dev_cap` 位域基类型 `uint16_t` → `uint32_t`（32 位寄存器），补偏移断言 |
+| `pci_express_cap_t` | `dev_cap` 位域基类型 `u16` → `u32`（32 位寄存器），补偏移断言 |
 | `pci_msi_32/64_cap_t` | `data_up16` → `reserved_pad` / `address_low/high` 明确语义；补 mask/pending 偏移断言 |
 
 所有结构体补 `sizeof` / `offsetof` 静态断言。这是纯重构：`PCIe.cpp` 现有打印行为

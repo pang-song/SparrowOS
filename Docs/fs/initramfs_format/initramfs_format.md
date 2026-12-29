@@ -174,24 +174,24 @@ data_size       = Σ size_j
 `src/include/initramfs/fs_format.h`：
 
 ```cpp
-constexpr uint64_t INITRAMFS_MAGIC = 0x34a6346adb9e0fe2;
-constexpr uint64_t version = 0;
+constexpr u64 INITRAMFS_MAGIC = 0x34a6346adb9e0fe2;
+constexpr u64 version = 0;
 
 struct file_entry {
-    uint64_t file_size;
-    uint64_t file_path_in_metadata_offset;
-    uint64_t file_in_dataseg_offset;
+    u64 file_size;
+    u64 file_path_in_metadata_offset;
+    u64 file_in_dataseg_offset;
 };
 
 struct initramfs_header {
-    uint64_t magic;
-    uint64_t version;
-    uint64_t flags;
-    uint64_t file_entry_count;
-    uint64_t metadata_seg_offset;
-    uint64_t metadata_seg_size;
-    uint64_t data_seg_offset;
-    uint64_t data_seg_size;
+    u64 magic;
+    u64 version;
+    u64 flags;
+    u64 file_entry_count;
+    u64 metadata_seg_offset;
+    u64 metadata_seg_size;
+    u64 data_seg_offset;
+    u64 data_seg_size;
 };
 ```
 
@@ -209,7 +209,7 @@ struct initramfs_header {
 | `0x38` | `data_seg_size` | u64 | 所有文件字节数之和 |
 
 - `sizeof(initramfs_header) == 64`，`sizeof(file_entry) == 24`；
-- 全部是 `uint64_t`，没有隐式 padding；
+- 全部是 `u64`，没有隐式 padding；
 - 没有 checksum / 签名 / 压缩标志；
 - 没有 `header_size` 字段，解析器直接按固定 64 字节读；
 - `flags` 目前恒 0，严格解析器应对非 0 值报“未知 flag”，不要静默忽略。
@@ -239,9 +239,9 @@ meta_base = base + header.metadata_seg_offset;
 
 ```cpp
 struct file_entry {
-    uint64_t file_size;                    // 文件字节数
-    uint64_t file_path_in_metadata_offset; // 相对 meta_base 的路径偏移
-    uint64_t file_in_dataseg_offset;       // 相对 data_base 的数据偏移
+    u64 file_size;                    // 文件字节数
+    u64 file_path_in_metadata_offset; // 相对 meta_base 的路径偏移
+    u64 file_in_dataseg_offset;       // 相对 data_base 的数据偏移
 };
 ```
 
@@ -517,8 +517,8 @@ if __name__ == "__main__":
 ```cpp
 const auto* hdr = reinterpret_cast<const initramfs_header*>(
     static_cast<uintptr_t>(PHYACC_VA(file.base_ppn << 12)));
-uint64_t size = 0;
-uint64_t va = initramfs_lookup(hdr, path, &size);
+u64 size = 0;
+u64 va = initramfs_lookup(hdr, path, &size);
 // va 已经是 VA，不要再 PHYACC_VA(va)
 ```
 

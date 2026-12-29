@@ -28,10 +28,10 @@
 
 ```
 struct rx_desc {          // 16B「正常」描述符（不是 jumbo 描述符）
-    uint32_t opts1;       // :583-586  DescOwn=bit31, RingEnd=bit30,
+    u32 opts1;       // :583-586  DescOwn=bit31, RingEnd=bit30,
                           //           FirstFrag=bit29, LastFrag=bit28, 长度=bit13:0
-    uint32_t opts2;       // VLAN tag / 标记位；归还时清 0
-    uint64_t addr;        // 缓冲物理地址（64 位）
+    u32 opts2;       // VLAN tag / 标记位；归还时清 0
+    u64 addr;        // 缓冲物理地址（64 位）
 };
 ```
 

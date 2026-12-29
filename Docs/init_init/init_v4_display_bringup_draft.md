@@ -108,8 +108,8 @@ struct display_result {
     GlobalBasicGraphicInfoType info;   // 32B，布局见 primitive_gop_types.h
     vaddr_t  fb_va;                    // init 页表里的 WC 映射 VA
     bool     valid;
-    uint8_t  port_kind;                // internal / external / firmware_fallback / none
-    uint8_t  log_lines;                // 决策横幅行数（观测用）
+    u8  port_kind;                // internal / external / firmware_fallback / none
+    u8  log_lines;                // 决策横幅行数（观测用）
 };
 
 // 在 Phase 1 "MMIO 自映射" 之后、InitGop::Init 之前调用。
@@ -211,11 +211,11 @@ const GlobalBasicGraphicInfoType* gfx = display_result_info_or_passthrough(heade
 ### L1 寄存器原语（`display_regs.h`）
 
 ```cpp
-uint32_t dreg_rd(uint32_t off);
-void     dreg_wr(uint32_t off, uint32_t v);
-void     dreg_wr_masked(uint32_t off, uint32_t mask, uint32_t v);
-bool     dreg_wait_bits(uint32_t off, uint32_t mask, uint32_t want,
-                        uint32_t timeout_us);   // 失败返回 false，绝不死等
+u32 dreg_rd(u32 off);
+void     dreg_wr(u32 off, u32 v);
+void     dreg_wr_masked(u32 off, u32 mask, u32 v);
+bool     dreg_wait_bits(u32 off, u32 mask, u32 want,
+                        u32 timeout_us);   // 失败返回 false，绝不死等
 ```
 
 纪律：每个 wait 都有超时；超时返回 false 由上层决定回退，**禁止 while(true)**。
@@ -244,7 +244,7 @@ bool     dreg_wait_bits(uint32_t off, uint32_t mask, uint32_t want,
 ```cpp
 struct display_port_ops {
     bool (*probe)(port*);          // EDID 可读？HPD？
-    bool (*read_edid)(port*, uint8_t buf[128]);
+    bool (*read_edid)(port*, u8 buf[128]);
     bool (*set_mode)(port*, const mode*);
     void (*disable)(port*);
 };
@@ -259,7 +259,7 @@ struct display_port_ops {
 ```cpp
 struct probe_item { port_kind kind; bool present; edid_summary edid; };
 display_decision decide(const display_cfg* cfg,
-                        const probe_item* items, uint32_t n);
+                        const probe_item* items, u32 n);
 ```
 
 决策顺序（示例 `external_first`）：

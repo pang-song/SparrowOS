@@ -52,8 +52,8 @@ public:
     static int Init(
         const unsigned char* font_bitmap,
         Vec2i cell_size,
-        uint32_t font_color,
-        uint32_t background_color
+        u32 font_color,
+        u32 background_color
     );
 
     // 切换到缓存渲染模式：申请 glyph_cache 并预渲染字符
@@ -61,7 +61,7 @@ public:
 
     static bool Ready();
     static void PutChar(char ch);
-    static void PutString(const char* s, uint64_t len);
+    static void PutString(const char* s, u64 len);
     static void Clear();
 
 private:
@@ -69,10 +69,10 @@ private:
     static TextViewport view;
     static TextCursor cursor;
     static const unsigned char* font_bitmap;
-    static uint32_t font_color;
-    static uint32_t background_color;
+    static u32 font_color;
+    static u32 background_color;
     static void* glyph_cache;           // 缓存渲染模式下有效
-    static uint16_t glyph_index[256];
+    static u16 glyph_index[256];
     static bool ready;
     static bool is_font_rendered;       // true: 缓存渲染模式，false: 直接位图渲染模式
 };

@@ -72,7 +72,7 @@ kernel.elf 接手后，从 `kinit.cpp` 到 `multi_heap_enable` 之间有十几�
 
 ---
 
-## 3. logical_processor_count：一个 uint32_t 的架构重量
+## 3. logical_processor_count：一个 u32 的架构重量
 
 ### 3.1 传递链
 

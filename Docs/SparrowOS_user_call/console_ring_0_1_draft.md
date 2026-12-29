@@ -91,42 +91,42 @@
 ```c
 // src/include/Scheduler/out_ring.h（建议位置；也可放 user/）
 
-constexpr uint32_t OUT_DESC_DATA_MAX = 8192;   // 单条 desc 数据上限（固定）
-constexpr uint32_t OUT_RING_DEPTH    = 256;    // 每条环的 desc 数
+constexpr u32 OUT_DESC_DATA_MAX = 8192;   // 单条 desc 数据上限（固定）
+constexpr u32 OUT_RING_DEPTH    = 256;    // 每条环的 desc 数
 
 // fd 1 / 2 → 环下标
-inline constexpr uint32_t OUT_FD_STDOUT = 1;
-inline constexpr uint32_t OUT_FD_STDERR = 2;
-inline constexpr uint32_t OUT_RING_COUNT = 2;
+inline constexpr u32 OUT_FD_STDOUT = 1;
+inline constexpr u32 OUT_FD_STDERR = 2;
+inline constexpr u32 OUT_RING_COUNT = 2;
 
 struct out_desc {
-    uint64_t seq;       // per-ring 单调递增，+1/条；回绕不处理（评测量级到不了）
-    uint64_t t_us;      // ktime::get_microsecond_stamp()，µs
-    uint32_t len;       // 本条实际字节数（≤ 8192）
-    uint16_t fd;        // 1 或 2（冗余记录，便于消费者打印）
-    uint16_t flags;     // bit0 = 被截断（0.1 不用，留位）；bit1 = 进程退出前最后一条
+    u64 seq;       // per-ring 单调递增，+1/条；回绕不处理（评测量级到不了）
+    u64 t_us;      // ktime::get_microsecond_stamp()，µs
+    u32 len;       // 本条实际字节数（≤ 8192）
+    u16 fd;        // 1 或 2（冗余记录，便于消费者打印）
+    u16 flags;     // bit0 = 被截断（0.1 不用，留位）；bit1 = 进程退出前最后一条
 };
 
 struct out_ring {
     out_desc descs[OUT_RING_DEPTH];    // 256 × 16B = 4 KiB
-    uint8_t* data;                     // 预分配：OUT_RING_DEPTH × 8192 = 2 MiB，连续
+    u8* data;                     // 预分配：OUT_RING_DEPTH × 8192 = 2 MiB，连续
                                        // 第 i 槽数据 = data + i*OUT_DESC_DATA_MAX
 
-    uint32_t head;                     // 生产者下一个可写槽
-    uint32_t tail;                     // 消费者下一个可读槽
-    uint64_t seq_next;                 // 下一条 desc 的 seq
-    uint64_t space_gen;                // 空间代际，唤醒 token（§6）
+    u32 head;                     // 生产者下一个可写槽
+    u32 tail;                     // 消费者下一个可读槽
+    u64 seq_next;                 // 下一条 desc 的 seq
+    u64 space_gen;                // 空间代际，唤醒 token（§6）
 
     spinlock_t lock;                   // 保护 head/tail/descs/数据；IF=0 临界区
     task_wait_queue* waiters;  // 环满时阻塞的生产者
 
     // 观测
-    uint64_t stat_writes;              // write 次数（按 desc 计）
-    uint64_t stat_bytes;               // 接受的字节数
-    uint64_t stat_blocks;              // 因环满阻塞的次数
-    uint64_t stat_dropped;             // 硬丢弃字节数（0.1 不使用，留字段）
+    u64 stat_writes;              // write 次数（按 desc 计）
+    u64 stat_bytes;               // 接受的字节数
+    u64 stat_blocks;              // 因环满阻塞的次数
+    u64 stat_dropped;             // 硬丢弃字节数（0.1 不使用，留字段）
 
-    uint64_t created_us;
+    u64 created_us;
 };
 
 // PCB 持有两条环（指针；创建进程时一次性建好）
@@ -180,9 +180,9 @@ struct process {
 
 ```c
 // 返回负 errno；失败统一 -EFAULT
-int user_read_span(uint64_t user_va, void* kdst, uint64_t n);
-int user_write_span(uint64_t user_va, const void* ksrc, uint64_t n);
-int user_write_u64(uint64_t user_va, uint64_t value);
+int user_read_span(u64 user_va, void* kdst, u64 n);
+int user_write_span(u64 user_va, const void* ksrc, u64 n);
+int user_write_u64(u64 user_va, u64 value);
 ```
 
 实现要点：
@@ -307,7 +307,7 @@ block_until_space(ring, token):
 
 ### 6.3 `space_gen` 的单调性
 
-`uint64_t` 自增，回绕只在 2^64 次释放后发生，不处理。
+`u64` 自增，回绕只在 2^64 次释放后发生，不处理。
 
 ---
 

@@ -102,7 +102,7 @@
 namespace kshell_cwd {
 
 /* 缓冲区口径：VFS_PATH_MAX(4096) + 结尾 NUL = 4097。 */
-inline constexpr uint64_t BUF_MAX = 4096 + 1;
+inline constexpr u64 BUF_MAX = 4096 + 1;
 
 /* 会话初始化：在 vfs_kshell_view_init() 成功之后调用一次；
  * 初始 cwd = view 根 `/`（path_get 持引用）。view 根不可用时保持 invalid，
@@ -118,7 +118,7 @@ const path_t* borrow();
 int chdir(const char* path);
 
 /* 等价 getcwd：把当前 cwd 写成 NUL 结尾绝对路径。返回 0 / -errno。 */
-int get(char* buf, uint64_t size, uint64_t* out_len);
+int get(char* buf, u64 size, u64* out_len);
 
 /* 会话收尾/测试复位用（正常 kshell 永不销毁）；幂等。 */
 void reset();
@@ -175,7 +175,7 @@ pwd
  * 语义/错误码同 vfs_getcwd：0 / -ENOENT / -ERANGE / -ELOOP / -EINVAL；
  * size 不足时 *out_len 写所需字节数（含 NUL）。调用方保证 path 有引用。 */
 int vfs_path_to_string(const vfs_view_t* view, const path_t& p,
-                       char* buf, uint64_t size, uint64_t* out_len);
+                       char* buf, u64 size, u64* out_len);
 ```
 
 - `src/vfs/cwd.cpp` 把现有 `vfs_getcwd` 主体搬进 `vfs_path_to_string`，`vfs_getcwd` 改为薄转发（行为不变，既有测试零变化）。

@@ -27,8 +27,8 @@
 
 ```cpp
 struct {
-    int32_t  err;
-    uint32_t reserved;
+    i32  err;
+    u32 reserved;
 } __attribute__((packed)) err_fields;
 ```
 
@@ -66,7 +66,7 @@ struct {
 
 | 字段 | 语义 |
 |------|------|
-| `err_fields.err` | 显式负 errno（`int32_t`，约定 `< 0`） |
+| `err_fields.err` | 显式负 errno（`i32`，约定 `< 0`） |
 | `status` | 未定义 |
 
 ---
@@ -113,7 +113,7 @@ return NVMe::command_result_t{
 inline bool command_result_is_error(const command_result_t& r)
 {
     return r.fields.result_type != command_result_types::command_executed ||
-           status::is_error(static_cast<uint16_t>(r.fields.status));
+           status::is_error(static_cast<u16>(r.fields.status));
 }
 
 // 把失败结果归一化为负 errno；成功返回 0。
@@ -125,7 +125,7 @@ inline int command_result_errno(const command_result_t& r)
         return -ETIMEDOUT;
     if (r.fields.result_type != command_result_types::command_executed)
         return -EIO;
-    if (status::is_error(static_cast<uint16_t>(r.fields.status)))
+    if (status::is_error(static_cast<u16>(r.fields.status)))
         return -EIO;
     return 0;
 }

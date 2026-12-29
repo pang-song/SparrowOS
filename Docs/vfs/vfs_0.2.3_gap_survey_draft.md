@@ -161,7 +161,7 @@ anon/tmpfs/private 换出与被动换入、以及共享 tmpfs 在多岛并发下
 现状（`src/include/ummu/chunk.h`）：
 
 ```cpp
-enum class chunk_state : uint8_t {
+enum class chunk_state : u8 {
     resident = 0, swapped = 1, faulting = 2, borrowed = 3
 };
 flags 逻辑位：kDirty(0) kWriteback(1) kUptodate(2) kAccessed(3) kDetached(4)

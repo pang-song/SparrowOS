@@ -127,7 +127,7 @@ idx       = pbase_to_idx(candidate)                 // 需要一张 pbase→idx 
   （窗口 = `align_up(dram_top, 1GB)`，就是 `PHYACC_VA` 的合法域；按它开表
   比 `dram_top>>21` 多出至多 512 项，可接受且免维护 `dram_top`）。直接下标，
   不做 `next_pow2` 掩码（键本身就是紧凑索引，取整只会多占内存）。
-- **取值宽度**：`uint16_t`（`idx+1`，0=空），§9 已拍板。上限 65534 个堆 ⇒
+- **取值宽度**：`u16`（`idx+1`，0=空），§9 已拍板。上限 65534 个堆 ⇒
   `logical_processor_count × 16 < 65535`；在 `multi_heap_enable` 里写成显式闸门，
   超限 fail-closed（不留「悄悄截断」）。
 - **表自身的内存**：FPA `kernel_pinned` 分配、经 `PHYACC_VA` 访问，大小
@@ -306,7 +306,7 @@ idx       = pbase_to_idx(candidate)                 // 需要一张 pbase→idx 
 
 ### 由拍板展开的硬性必须项
 
-- 接口：`HCB_v2::online(uint32_t size)`，不再接收 VA 形参；`alloc_heap(idx)`
+- 接口：`HCB_v2::online(u32 size)`，不再接收 VA 形参；`alloc_heap(idx)`
   只把 `idx` 传给反查表插入，不再算 `data_va` / `bitmap_va`。
 - `multi_heap_enable()` 中反查表**先建**、`HCB_ARRAY` 后建；任一步失败按逆序
   回滚已分的 FPA 页（含 `HCB_ARRAY` 页；现状 `multi_heap_enable` 无回滚，顺手补）。
@@ -324,7 +324,7 @@ idx       = pbase_to_idx(candidate)                 // 需要一张 pbase→idx 
   同口径；不选「返回错误继续释放」。
 - **R2 · 堆尾哨兵页 → 不做**。理由：堆指针由程序计算，飘向不可预判；`2MB` 末尾
   哨兵只兜一个方向，不是栈那种确定性相邻页形状，性价比不足。本批只做 canary 真检查。
-- **R3 · 表项宽度 → `uint16_t`**（连同核数上限闸门）。
+- **R3 · 表项宽度 → `u16`**（连同核数上限闸门）。
 
 > 至此 §9 无未决项。下一步按 §7 第 1 跳动手。
 

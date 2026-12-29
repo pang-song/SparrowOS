@@ -126,7 +126,7 @@
 目的：离线碎片缓解时让数据往大空洞里堆、把小碎片往后留（顺序写沿同一大段头部推进、
 容易融合）。
 
-⇒ **本轮不移植**：等于"一个 `uint8_t mode_` + 一个三目分支 + 片数推导处一个 if"，不是轮子；
+⇒ **本轮不移植**：等于"一个 `u8 mode_` + 一个三目分支 + 片数推导处一个 if"，不是轮子；
 内核侧先只做 `RUNTIME`。哪天要用，加模式位即可，无需新容器。
 
 #### ③ 软分配跨片 — "一次请求凑多段不连续"
@@ -541,7 +541,7 @@ g++ -std=c++23 -O2 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
 |---|---|---|---|
 | 1 | `fs_allocator.cpp:126-144` `mgr_slice_t::enable_slice` | 建片双树 | `clear_both()` + 计数归零，**片保持未使能** |
 | 2 | `fs_allocator_router.cpp:89` `setup_slices` | `new mgr_slice_t[n]` | 指针置空 |
-| 3 | `fs_allocator_router.cpp:202` ctor | `new uint32_t[cpu_slots_]` | `teardown_slices` |
+| 3 | `fs_allocator_router.cpp:202` ctor | `new u32[cpu_slots_]` | `teardown_slices` |
 | 4 | `fs_allocator.cpp:615-628` `inode_data_plane_t::init` | extent 树插入 | `extents_.clear()` |
 | 5 | 同上 `:635-655` | fr 双树逐条插入 | `goto fr_fail` 清双树 |
 | 6 | `fs_allocator.cpp:711-732` `grow_locked` | extent 扩尾插入 | `block_free(blk, 2k)` **退片** |

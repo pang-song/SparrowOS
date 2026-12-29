@@ -309,8 +309,8 @@ stdout；**stdout 之后再重定向到哪里，由设计方另行决定**。
 `shell_screen.h/.cpp` 新增：
 
 ```cpp
-void fill_cells(Vec2i from, int cols, uint32_t cp, uint32_t fg, uint32_t bg);
-void clear_to_eol(Vec2i from, uint32_t bg);   // = fill_cells(from, cell_width-from.x, ' ', bg, bg)
+void fill_cells(Vec2i from, int cols, u32 cp, u32 fg, u32 bg);
+void clear_to_eol(Vec2i from, u32 bg);   // = fill_cells(from, cell_width-from.x, ' ', bg, bg)
 ```
 
 - **碾过哨兵**（含全角右槽 `~0`）；两端切断的全角配对由私有 `break_wide_pair()`

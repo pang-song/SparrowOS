@@ -153,15 +153,15 @@ d->opts1 = DescOwn | eor | R8169_RX_BUF_SIZE;   // 最后交 OWN
 
 ```cpp
 struct rx_slot_ring_t {
-    uint8_t*  buf;        // 逐槽申请，每槽 16 KiB
+    u8*  buf;        // 逐槽申请，每槽 16 KiB
     phyaddr_t buf_pa;     // 释放用
-    uint16_t* meta;       // 每槽 u16 len（元数据与缓冲两套数组）
+    u16* meta;       // 每槽 u16 len（元数据与缓冲两套数组）
     phyaddr_t meta_pa;
-    uint32_t  depth;      // 1024
-    uint32_t  stride;     // 16384
-    uint64_t  head, tail; // u64 单调游标（D2 的 block_if_equal_slot 要 u64*）
-    uint64_t  enqueued, consumed, dropped, oversize;
-    uint64_t  wait_calls, wait_wakes, wake_calls, wake_safety;
+    u32  depth;      // 1024
+    u32  stride;     // 16384
+    u64  head, tail; // u64 单调游标（D2 的 block_if_equal_slot 要 u64*）
+    u64  enqueued, consumed, dropped, oversize;
+    u64  wait_calls, wait_wakes, wake_calls, wake_safety;
     task*     consumer;   // D1 恒 nullptr；D2 单槽
     spinlock_cpp_t lock;
 };

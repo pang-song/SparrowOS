@@ -34,13 +34,13 @@ v2 未解决：
 ```cpp
 // GS_complex.h
 struct __attribute__((packed)) alignas(4096) gs_complex_t {
-    uint64_t slots[256];                    // @0x0000
+    u64 slots[256];                    // @0x0000
     interrupt_token_t tokens[256];          // @0x0800
     x64_gdtentry        gdt[6];             // @0x2000
     TSSDescriptorEntry  tss_descriptor;     // @0x2030
     TSSentry            tss;                // @0x2040
     alignas(64) __uint128_t local_ipi_complex; // @0x20C0 — 16B 原子槽
-    uint64_t padding[6];                    // 填满 64B 缓存线
+    u64 padding[6];                    // 填满 64B 缓存线
     per_processor_hardware_stack_t* stacks_ptr; // @0x2100
 };
 ```
@@ -53,7 +53,7 @@ struct __attribute__((packed)) alignas(4096) gs_complex_t {
 
 **关键差异（对比原始 v3 文档）**：
 - `alignas(16)` → `alignas(64)` 缓存线对齐，适配 UMONITOR
-- 释放到 `{0, 1}` 而非 `0` —— sender 靠 `(uint64_t)slot != func` 判断而非 `== 0`
+- 释放到 `{0, 1}` 而非 `0` —— sender 靠 `(u64)slot != func` 判断而非 `== 0`
 - 返回值编码：`hi64=ret, lo64=1`（`lo64` 永远非 0，避免 `ret=0` 时歧义）
 
 ### 向量分配
@@ -114,8 +114,8 @@ FRED 自动 EOI，handler 中不调用 `write_eoi()`。逻辑与 IDT 路径相�
 // ipi_package_t 统一参数包
 struct ipi_package_t {
     void*    arg;           // 函数参数
-    uint64_t func;          // 函数指针（整数化，避类型系统干预）
-    uint32_t id;            // x2APIC ID 或 logical processor ID
+    u64 func;          // 函数指针（整数化，避类型系统干预）
+    u32 id;            // x2APIC ID 或 logical processor ID
     bool     is_apicid;     // true=id 是 APIC ID, false=processor_id
     bool     is_returnable; // true=RETURNABLE, false=RUNAWAY
 };
@@ -125,11 +125,11 @@ struct ipi_package_t {
 __uint128_t ret_ipi_send(ipi_package_t* package);
 
 // 跑飞型：lo64=结果码
-uint64_t fly_ipi_send(ipi_package_t* package);
+u64 fly_ipi_send(ipi_package_t* package);
 
 // 停机
 void broadcast_halt();      // 广播 ALL_EXCLUDING_SELF
-void halt_on(uint32_t id, bool is_apicid);  // 定向
+void halt_on(u32 id, bool is_apicid);  // 定向
 ```
 
 ### ret_ipi_send 发端时序
@@ -143,7 +143,7 @@ ret_ipi_send(package):
 
   loop:
     val = *slot
-    if (uint64_t)val != func:     🠔 lo64 已变 → target 消费
+    if (u64)val != func:     🠔 lo64 已变 → target 消费
       result = val >> 64
       *slot = 0                   🠔 释放
       return {result, SUCCESS}
@@ -163,7 +163,7 @@ fly_ipi_send(package):
   cmpxchg16b(slot, 0→{func, arg})
   raw_send_ipi(ICR, IPI_RUNAWAY, dest_apicid)
   loop:
-    if (uint64_t)*slot == 1:     🠔 target 已置 lo64=1
+    if (u64)*slot == 1:     🠔 target 已置 lo64=1
       *slot = 0
       return SUCCESS
     if timeout: *slot=0; return TIMEOUT
@@ -210,8 +210,8 @@ MSR 0xE1:
 
 ```cpp
 // fast_get_ids.asm — NASM 裸汇编
-uint32_t fast_get_processor_id();    // mov rax, [gs:8]; and eax, 0xFFFFFFFF
-uint32_t fast_get_x2apic_id();       // mov rax, [gs:8]; shr rax, 32
+u32 fast_get_processor_id();    // mov rax, [gs:8]; and eax, 0xFFFFFFFF
+u32 fast_get_x2apic_id();       // mov rax, [gs:8]; shr rax, 32
 
 // GS_slots[1] 编码: [31:0]=logical processor id, [63:32]=x2APIC id
 // APs_bringup.cpp 写入:

@@ -121,7 +121,7 @@
 与 `content_tree_draft.md` §3 / §8 对齐，数值固定：
 
 ```cpp
-enum content_class_t : uint8_t {
+enum content_class_t : u8 {
     CONTENT_ANON         = 0,  // pure_mem_t：无文件背衬纯匿名
     CONTENT_PRIVATE_FILE = 1,  // private_file_t：有 inode 背衬的私有写段/私有尾页
     CONTENT_INODE        = 2,  // inode_t：文件页缓存（tmpfs / RavenFS）
@@ -147,7 +147,7 @@ struct content_host_ops {
      * off 必须 4K 对齐且落在该宿主自己的窗口内
      * （pure/private 看 window_size；inode 看 i_size，忽略 window_size）。
      * 允许在用户进程上下文睡眠（后续块 I/O / 换入），但不得持 host.lock 睡眠。 */
-    chunk* (*chunk_load_or_found)(content_host_t* h, uint64_t off,
+    chunk* (*chunk_load_or_found)(content_host_t* h, u64 off,
                                   int* out_rc);
 
     /* 以下为后续切片（有真实实现才填，不填空桩）：
@@ -168,13 +168,13 @@ struct content_host_ops {
      *   · inode_t：忽略 host->window_size，按 inode->i_size 快照校验；
      * ummu_bind 与 find_binding 不直接读 host->window_size，而是经此处
      * （或由 host 的 chunk_load_or_found 在缺页时复核）判定越界。 */
-    bool (*range_ok)(content_host_t* h, uint64_t off, uint64_t len);
+    bool (*range_ok)(content_host_t* h, u64 off, u64 len);
 
     /* 0.2.2 追加（D1/R-01，可选，结构体末尾）：页粒度窗口校验，只由
      * inode_t 提供——仅查 off 4K 对齐与 off+len 无溢出，**不按 i_size 截断**
      * （允许映射最后部分页/超过文件最后页；越 EOF 页由缺页拒绝）。ummu_bind
      * 在 range_ok 失败后回退到本回调；private_file_t 不提供。 */
-    bool (*range_page_ok)(content_host_t* h, uint64_t off, uint64_t len);
+    bool (*range_page_ok)(content_host_t* h, u64 off, u64 len);
 };
 ```
 
@@ -317,15 +317,15 @@ struct private_file_t {
     content_host_t host;          // 偏移 0；klass = CONTENT_PRIVATE_FILE
     content_tree   tree;          // 私有页真相；publish 到存活链
     inode_t*       source_inode;  // 持有 VFS 引用（vfs_inode_get），release 时 put
-    uint64_t       source_off;    // 源 inode 内起始字节偏移（页对齐）
-    uint64_t       file_bytes;    // 窗口开头多少字节来自源 inode（span_file / partial）
+    u64       source_off;    // 源 inode 内起始字节偏移（页对齐）
+    u64       file_bytes;    // 窗口开头多少字节来自源 inode（span_file / partial）
     // host.window_size = 窗口总字节数（seg_bytes 或 4K）
     // ops = &g_private_file_ops
 };
 ```
 
-- 创建：`ummu_host_private_file_create(inode_t* src, uint64_t source_off,
-  uint64_t file_bytes, uint64_t window_bytes, int&)`：
+- 创建：`ummu_host_private_file_create(inode_t* src, u64 source_off,
+  u64 file_bytes, u64 window_bytes, int&)`：
   - 校验 `source_off + file_bytes <= src->i_size`（按 i_lock 读快照）与
     `file_bytes <= window_bytes`；
   - `vfs_inode_get(src)`；分配并真构造 `private_file_t`（`new private_file_t{}`）；
@@ -407,14 +407,14 @@ struct inode_ops {
      *   - 返回 0：页就绪（稀疏洞可原样留零）；
      *   - 返回负 errno：失败。
      * 调用方未持 host.lock；允许睡眠（块 I/O）；不得自己插入 tree.pages。 */
-    int (*readpage_paddr)(inode_t* ino, uint64_t page_off, phyaddr_t pa);
+    int (*readpage_paddr)(inode_t* ino, u64 page_off, phyaddr_t pa);
 
     /* 非页缓存副作用的内核区间读（loader / private_file 播种源读用）：
      *   - 从 off 起最多读 len 字节到 kbuf，返回实际读到的字节数（0..len），
      *     失败返回负 errno；到 EOF 可短读；
      *   - 不分配源 inode 页树、不回填/修改源页缓存（C9 两个都是，D13）；
      *   - 允许睡眠（RavenFS 块 I/O）；调用方不持 host.lock。 */
-    int64_t (*read_kernel)(inode_t* ino, uint64_t off, void* kbuf, uint64_t len);
+    i64 (*read_kernel)(inode_t* ino, u64 off, void* kbuf, u64 len);
 };
 ```
 
@@ -496,7 +496,7 @@ struct inode_ops {
 ### 5.6.1 `readpage_paddr`：页缓存 miss 填充（Inode host 专用，唯一填充槽）
 
 ```cpp
-int (*readpage_paddr)(inode_t* ino, uint64_t page_off, phyaddr_t pa);
+int (*readpage_paddr)(inode_t* ino, u64 page_off, phyaddr_t pa);
 ```
 
 - **调用者**：`inode_host_chunk_load_or_found` 未命中且后端无 `page_miss_alloc`
@@ -529,7 +529,7 @@ int (*readpage_paddr)(inode_t* ino, uint64_t page_off, phyaddr_t pa);
 ### 5.6.2 `read_kernel`：无副作用的内核区间读（loader / 播种源读）
 
 ```cpp
-int64_t (*read_kernel)(inode_t* ino, uint64_t off, void* kbuf, uint64_t len);
+i64 (*read_kernel)(inode_t* ino, u64 off, void* kbuf, u64 len);
 ```
 
 - **调用者**：`vfs_inode_read_kernel()` 包装（见下）；用于：
@@ -554,8 +554,8 @@ int64_t (*read_kernel)(inode_t* ino, uint64_t off, void* kbuf, uint64_t len);
 ```cpp
 /* 校验 ino/i_op/read_kernel 非空；参数/溢出检查；直通 i_op->read_kernel。
  * 失败返回负 errno；成功返回读到的字节数（可能短读）。 */
-int64_t vfs_inode_read_kernel(inode_t* ino, uint64_t off,
-                              void* kbuf, uint64_t len);
+i64 vfs_inode_read_kernel(inode_t* ino, u64 off,
+                              void* kbuf, u64 len);
 ```
 
   包装层不循环补读（长读由调用方按短读循环），保持与 `file_ops.read` 类似但

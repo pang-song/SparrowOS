@@ -39,12 +39,12 @@ public:
     result init(platform& host, const pci_device& device);
     void   shutdown();                                   // 幂等
 
-    const uint8_t* mac() const;
+    const u8* mac() const;
     bool ready() const;
     bool rx_armed() const;                               // 环就绪；RCTL.EN 仍为 0
 
-    result send_frame(const void* frame, uint16_t length,
-                      uint32_t timeout_us = 100'000);
+    result send_frame(const void* frame, u16 length,
+                      u32 timeout_us = 100'000);
 };
 
 }
@@ -62,11 +62,11 @@ public:
 错误用小型 `status` + `stage`：
 
 ```cpp
-enum class status : uint8_t {
+enum class status : u8 {
     ok, invalid_param, not_found, no_resource, no_mac,
     not_ready, too_large, timeout, hardware_fault,
 };
-enum class stage : uint8_t {
+enum class stage : u8 {
     none, pci_enable, bar_map, mac_read, quiesce,
     tx_alloc, rx_alloc, tx_setup, rx_setup, tx_send, shutdown,
 };

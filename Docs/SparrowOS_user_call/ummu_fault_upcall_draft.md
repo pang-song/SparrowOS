@@ -128,8 +128,8 @@ atomic_load() ── iret（不是 call）──▶ entry stub ── call ─�
 ```cpp
 struct ummu_fault_ctx_t {
     /* ── 现场事实 ── */
-    uint64_t vaddr;      /* CR2；故障线性地址 */
-    uint64_t errcode;    /* 原始 #PF error code，不预解码；handler 自己拆位 */
+    u64 vaddr;      /* CR2；故障线性地址 */
+    u64 errcode;    /* 原始 #PF error code，不预解码；handler 自己拆位 */
 
     /* ── 归属链 ── */
     task*             t;         /* 当前用户任务（TCB；用户帧在 t->uctx） */
@@ -172,7 +172,7 @@ using ummu_fault_fn = void (*)(const ummu_fault_ctx_t* ctx);
 struct ummu_interval_t {
     // ... 现有字段 ...
     ummu_fault_fn fault = nullptr;   /* nullptr = 本 VMA 不可缺页：命中即拒绝 */
-    proxy_node_t* find_binding(uint64_t vaddr);   // 见 interval.h 内联实现
+    proxy_node_t* find_binding(u64 vaddr);   // 见 interval.h 内联实现
 };
 ```
 
@@ -190,8 +190,8 @@ anon / blob / inode；纯匿名段复用同一个；将来栈增长等特殊 VMA
  * 不碰页表、不决定 prot、不决定杀不杀；out_cache 仅作默认提示。
  * write 只作为 anon 清零 / 文件 COW 预判的输入。 */
 int ummu_proxy_fetch_page(mem_access_proxy_t* proxy,
-                             uint64_t in_window_off, bool write,
-                             uint64_t* out_paddr,
+                             u64 in_window_off, bool write,
+                             u64* out_paddr,
                              cache_strategy_t* out_cache);
 ```
 
@@ -306,11 +306,11 @@ page_fault_cpp_enter(raw_frame):
 
   // 4) 入口帧：handler 是 iret 落点；rsi 传 handler 地址（给 asm stub 用）
   __builtin_memset(&t->priv_ctx, 0, sizeof t->priv_ctx)
-  t->priv_ctx.rdi        = (uint64_t)&t->pf_ctx
-  t->priv_ctx.rsi        = (uint64_t)iv->fault
-  t->priv_ctx.core_ctx.idtctx.iret.rip    = (uint64_t)&ummu_fault_entry_stub
+  t->priv_ctx.rdi        = (u64)&t->pf_ctx
+  t->priv_ctx.rsi        = (u64)iv->fault
+  t->priv_ctx.core_ctx.idtctx.iret.rip    = (u64)&ummu_fault_entry_stub
   t->priv_ctx.core_ctx.idtctx.iret.rsp    = t->priv_stack_base
-                                            + ((uint64_t)t->priv_stack_pages << 12) - 64
+                                            + ((u64)t->priv_stack_pages << 12) - 64
   t->priv_ctx.core_ctx.idtctx.iret.cs     = K_cs_idx << 3
   t->priv_ctx.core_ctx.idtctx.iret.ss     = K_ds_ss_idx << 3
   t->priv_ctx.core_ctx.idtctx.iret.rflags = INIT_DEFAULT_RFLAGS   // 0x202: IF=1, DF=0

@@ -37,7 +37,7 @@
 
 | # | 决策 | 说明 |
 |---|------|------|
-| 1 | `block_tokens[]` 升级为 `completion_word[]`，仍是 `uint64_t` | 语义变了，名字跟着变；容量/对齐不变 |
+| 1 | `block_tokens[]` 升级为 `completion_word[]`，仍是 `u64` | 语义变了，名字跟着变；容量/对齐不变 |
 | 2 | **哨兵保持全 1**（`NVMe::entry_block_token = ~0ull`） | 提交写哨兵、完成写非哨兵；`block_if_equal` 与所有现有比较一行不改 |
 | 3 | `SRC` **4 位**，位于 `[18:15]` | 预留 16 个取值；当前只定义 0~3，常量放 `NVMe_surface.h`（kernel 侧；`base.h` 被 init/panic 共用，不放这里） |
 | 4 | `STATUS` 15 位原样，位于 `[14:0]` | 等于 CQE DW3[31:17]，与现在的 `p.detail` 完全一致，不做二次编码 |
@@ -99,10 +99,10 @@
 ```cpp
 // NVMe_surface.h —— kernel.elf 专有；init/panic 的轮询驱动不需要
 namespace NVMe::src {
-    constexpr uint8_t INVALID              = 0;
-    constexpr uint8_t DEVICE               = 1;
-    constexpr uint8_t HOST_ABORT_OFFLINE   = 2;
-    constexpr uint8_t HOST_ABORT_TIMEOUT   = 3;
+    constexpr u8 INVALID              = 0;
+    constexpr u8 DEVICE               = 1;
+    constexpr u8 HOST_ABORT_OFFLINE   = 2;
+    constexpr u8 HOST_ABORT_TIMEOUT   = 3;
 }
 ```
 
@@ -160,7 +160,7 @@ if (cmd_id >= AER_base_cid) {
     if (sqs[sq_id].cqe_needed_bit(cmd_id))                    // 阶段 2 才有，见 §5
         sqs[sq_id].cqe_spcify[cmd_id] = entry.fields.cmd_spcify;
     __atomic_store_n(&sqs[sq_id].completion_word[cmd_id],
-                     ((uint64_t)NVMe::src::DEVICE << 15) | entry.fields.status,
+                     ((u64)NVMe::src::DEVICE << 15) | entry.fields.status,
                      __ATOMIC_RELEASE);                       // 最后一步发布
     sqs[sq_id].accumulated_processed_cmds_count++;
 }
@@ -177,9 +177,9 @@ if (cmd_id >= AER_base_cid) {
 
 ```cpp
 // 通用
-inline bool completed(uint64_t w)      { return w != NVMe::entry_block_token; }
-inline uint8_t  src_of(uint64_t w)     { return (uint8_t)((w >> 15) & 0xF); }
-inline uint16_t status_of(uint64_t w)  { return (uint16_t)(w & 0x7FFF); }
+inline bool completed(u64 w)      { return w != NVMe::entry_block_token; }
+inline u8  src_of(u64 w)     { return (u8)((w >> 15) & 0xF); }
+inline u16 status_of(u64 w)  { return (u16)(w & 0x7FFF); }
 ```
 
 `cmd_submit_and_process`：
@@ -190,7 +190,7 @@ while (!completed(__atomic_load_n(&sq.completion_word[cid], __ATOMIC_ACQUIRE)))
                         &sq.completion_word[cid],
                         NVMe::entry_block_token, task::event_type_t::wait_io);
 
-uint64_t w = __atomic_load_n(&sq.completion_word[cid], __ATOMIC_ACQUIRE);
+u64 w = __atomic_load_n(&sq.completion_word[cid], __ATOMIC_ACQUIRE);
 NVMe::command_result_t r{};
 r.fields.result_type = NVMe::command_result_types::command_executed;
 r.fields.src         = src_of(w);                 // 忠实透传，见 §9.2
@@ -247,7 +247,7 @@ Create/Delete I/O SQ/CQ、Keep Alive、Get Log Page）一律不需要。
    任何"这个槽位是否在飞/归谁"的判断必须先看 `flying_slots`（或 `num_of_entries` / `sq_ring`）；
    完成字只回答"这笔到没到"。
 2. **单写者 + 单次 8 字节原子写。**
-   完成字 8 字节对齐（`uint64_t` 数组），x86-64 上单 store 原子；
+   完成字 8 字节对齐（`u64` 数组），x86-64 上单 store 原子；
    写侧用 `__ATOMIC_RELEASE`，读侧（含 `try_reap` 的轮询）用 `__ATOMIC_ACQUIRE`，
    把"先 cqe_spcify、后完成字"的顺序写进原子语义，不依赖 TSO 的隐式推断。
 3. **`sq_lock` 仍然是提交/发布的一致性锁**：置 `flying_slots`、写 SQE、复位完成字、
@@ -358,7 +358,7 @@ cmd_spcify [63:0] / result_type [67:64] / reserved [68:112] / status [113:127]
 
 ### 9.3 块层映射（`NVMe_gendisk::try_reap`）
 
-`piece::detail` 是 `uint16_t`，而设备 status 只有 15 位——bit15 天然空着，用它区分来源：
+`piece::detail` 是 `u16`，而设备 status 只有 15 位——bit15 天然空着，用它区分来源：
 
 | `detail` | 含义 |
 |---|---|
@@ -380,7 +380,7 @@ cmd_spcify [63:0] / result_type [67:64] / reserved [68:112] / status [113:127]
 
 ### 9.4 `wait_one` 的基类签名（建议不改，待拍板）
 
-现状：`virtual void wait_one(bio&, uint32_t cid) = 0;`。
+现状：`virtual void wait_one(bio&, u32 cid) = 0;`。
 
 **建议保持 `void`。** 证据在泵循环（`src/block/kblk_gendisk_pump.cpp:28-49`）：
 
@@ -399,7 +399,7 @@ wait_one 只负责"睡到至少一片结案"，醒来后必定回到同一套全
 
 | 项 | 内容 |
 |---|---|
-| 签名 | `virtual kblk::status wait_one(bio&, uint32_t cid) = 0;` |
+| 签名 | `virtual kblk::status wait_one(bio&, u32 cid) = 0;` |
 | 语义 | 只能是"本次唤醒观测到的该片结果"，且**必须与随后 `try_reap` 一致**，否则出现第二个状态源 |
 | 波及 | `block_device.hpp` 契约、`nvme_gendisk.h/.cpp`、`tests/host/kblk_fake_disk.h`、pump 两个调用点 |
 | 收益 | 0（pump 仍必须全量 reap 才能 `release_cmd`、释放驱动槽位） |

@@ -19,7 +19,7 @@
 由内核 **`src/user/syscall.cpp` 内私有**的 `.rodata` 表（唯一数据结构）按 nr 直接索引查得：
 
 - 表索引 = 调用号 `nr`（不是压缩序号）；
-- 表项 = `uint8_t`，1 字节：
+- 表项 = `u8`，1 字节：
   - `bits[1:0]`：调用类型（class）；
   - `bits[7:2]`：暂时保留，当前恒为 0，后续扩展用；
 - 未使用的 nr 一律填 `3`（`SPARROW_SC_RSVD`）作保护性哨兵，不能落成默认 `0`（`FAST`）。
@@ -111,29 +111,29 @@
 /* 定义在 src/user/syscall.cpp 文件内匿名命名空间（私有、唯一数据结构）：
  * 类型名与对象名固定为 sparrow_syscall_class_table_t / SPARROW_SYSCALL_CLASS_TABLE，
  * 不放入 abi/usercall_abi.h，不由内核其他模块引用，也不暴露给用户侧。 */
-inline constexpr uint32_t SPARROW_SYSCALL_CLASS_TABLE_SIZE = 0x2000;  /* 8 KiB */
+inline constexpr u32 SPARROW_SYSCALL_CLASS_TABLE_SIZE = 0x2000;  /* 8 KiB */
 
 /* GCC C++ 前端不允许 constexpr lambda 直接返回局部数组（0918e3b2 同坑），
  * 用只含数组的平凡结构包一层；内存布局仍是 rodata 中 0x2000 字节数组
  * （kernel.elf 中为 LOCAL OBJECT），下标写法 SPARROW_SYSCALL_CLASS_TABLE[nr] 不变。 */
 struct sparrow_syscall_class_table_t {
-    uint8_t entry[SPARROW_SYSCALL_CLASS_TABLE_SIZE];
-    constexpr uint8_t operator[](uint64_t nr) const { return entry[nr]; }
+    u8 entry[SPARROW_SYSCALL_CLASS_TABLE_SIZE];
+    constexpr u8 operator[](u64 nr) const { return entry[nr]; }
 };
 
 inline constexpr sparrow_syscall_class_table_t SPARROW_SYSCALL_CLASS_TABLE = [] {
     sparrow_syscall_class_table_t t{};
-    for (uint32_t i = 0; i < SPARROW_SYSCALL_CLASS_TABLE_SIZE; ++i)
-        t.entry[i] = static_cast<uint8_t>(SPARROW_SC_RSVD);   /* 未使用槽位保护性哨兵 */
+    for (u32 i = 0; i < SPARROW_SYSCALL_CLASS_TABLE_SIZE; ++i)
+        t.entry[i] = static_cast<u8>(SPARROW_SC_RSVD);   /* 未使用槽位保护性哨兵 */
     /* ... 已定义 nr 逐项覆盖为真实 class ... */
     return t;
 }();
 
 /* 仅本文件消费：越界 nr 安全 fail-closed 为 RSVD，不越界读表。 */
-inline constexpr uint64_t syscall_class_of(uint64_t nr)
+inline constexpr u64 syscall_class_of(u64 nr)
 {
     if (nr >= SPARROW_SYSCALL_CLASS_TABLE_SIZE) return SPARROW_SC_RSVD;
-    return static_cast<uint64_t>(SPARROW_SYSCALL_CLASS_TABLE[nr] & 0x3u);
+    return static_cast<u64>(SPARROW_SYSCALL_CLASS_TABLE[nr] & 0x3u);
 }
 ```
 

@@ -65,8 +65,8 @@
 // 运行期视图：定长、码点索引的常量字形库（借用，不拥有；生命周期归构造者）
 struct bitmap_layout_t {
     const void* data;            // blob 基址；字形 = data + 码点 * bytes_per_char
-    uint16_t    px_w, px_h;      // 字形格（px_w 为 8 的倍数）
-    uint16_t    bytes_per_char;  // = px_w * px_h / 8
+    u16    px_w, px_h;      // 字形格（px_w 为 8 的倍数）
+    u16    bytes_per_char;  // = px_w * px_h / 8
     bool        msb_first;       // 位序（packer 归一，通常 true）
     bool        row_major;       // 行主序（packer 归一，通常 true）
     // 码点即索引：base = 0，count = 0x10000（BMP）—— 硬约定，不入结构（D3）

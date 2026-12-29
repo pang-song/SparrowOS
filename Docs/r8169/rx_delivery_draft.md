@@ -108,7 +108,7 @@ RX 的"等"只发生在**消费者**（kshell 以太网前端、未来的协议�
 
 ```cpp
 struct tx_entry {
-    volatile uint64_t block_token;   // FREE / BUSY
+    volatile u64 block_token;   // FREE / BUSY
     tx_cookie*        owner;         // 在飞时指向调用方的 cookie
     task_wait_queue waitq;        // 本条描述符的专用队列
 };
@@ -116,14 +116,14 @@ struct tx_entry {
 struct tx_ring {
     tx_desc   desc[256];             // 4 KiB
     tx_entry  entry[256];
-    uint32_t  cur, dirty;            // cur=已提交尾，dirty=MAC 已消费头
+    u32  cur, dirty;            // cur=已提交尾，dirty=MAC 已消费头
     spinlock_cpp_t ring_lock;
 };
 
 struct tx_cookie {                   // 调用方分配，一个 MAC 帧一个
-    volatile uint64_t done;          // 0=在飞；1=完成（等待谓词字）
-    volatile uint64_t status;        // 完成码
-    uint32_t          entry;         // 提交时由驱动回填
+    volatile u64 done;          // 0=在飞；1=完成（等待谓词字）
+    volatile u64 status;        // 完成码
+    u32          entry;         // 提交时由驱动回填
 };
 ```
 
@@ -321,9 +321,9 @@ kernel.elf 实现 L1 时必须补这个"严格化"层。
 
 ```cpp
 struct rx_event {
-    uint64_t seq;        // 单调递增，等于 publish_seq
-    uint32_t len;        // 含/不含 FCS 要写死（建议不含，交付前减 4）
-    uint32_t status;     // 原始 RxStatusDesc 位，供上层计错
+    u64 seq;        // 单调递增，等于 publish_seq
+    u32 len;        // 含/不含 FCS 要写死（建议不含，交付前减 4）
+    u32 status;     // 原始 RxStatusDesc 位，供上层计错
     frame_ref buf;       // 见 §4：v1 = 池内副本；v2 = DMA 缓冲所有权
 };
 
@@ -344,11 +344,11 @@ struct rx_event {
 kshell 以太网前端（伪代码）：
 
 ```cpp
-uint64_t cur = 0;
+u64 cur = 0;
 for (;;) {
     rx_wait(&cur);                       // block_if_equal(publish_seq)
     rx_event ev[8];
-    uint32_t n = rx_read(&cur, ev, 8);   // 按 cursor 批量取
+    u32 n = rx_read(&cur, ev, 8);   // 按 cursor 批量取
     for (i in 0..n)
         if (ev[i].status & err_mask)  { count; continue; }
         if (ev[i].len >= 14 && ethertype(ev[i]) == MY_PROTO)

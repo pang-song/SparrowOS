@@ -49,7 +49,7 @@
 但变成「每个 nr 绑死一个 class」，由 `src/user/syscall.cpp` **私有**的 8 KiB
 rodata 表（唯一数据结构，仅该文件 dispatcher/影子门消费）按 nr 直接索引：
 
-- 表项 `uint8_t`：`bits[1:0]` = class；`bits[7:2]` 保留当前恒 0；
+- 表项 `u8`：`bits[1:0]` = class；`bits[7:2]` 保留当前恒 0；
 - 未使用槽位填 `3`（`SPARROW_SC_RSVD`）保护，越界 / 保留一律 `-ENOSYS`；
 - 旧编码（高位带 class）不再解析，旧值是巨大 nr → 越界 → `-ENOSYS`；
 - 查表由 `syscall.cpp` 文件内私有 helper 完成；表类型/对象与 helper 不进入

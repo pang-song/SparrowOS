@@ -64,16 +64,16 @@ WP7 三组环境验证 + 实机报告             （依赖 WP1-6）
 
 ```c
 namespace fpu {
-enum class save_kind : uint32_t { XSAVE = 0, XSAVEOPT = 1, XSAVES = 2 };
+enum class save_kind : u32 { XSAVE = 0, XSAVEOPT = 1, XSAVES = 2 };
 
 struct global_t {
-    uint64_t xcr0;          // 剪枝后的有效位（P2=0x7 / P3=0xE7）
-    uint32_t area_size;     // 每任务区容量：XSAVES=cmp_size，否则 std_size
-    uint32_t std_size;      // CPUID.0D.0:EBX
-    uint32_t cmp_size;      // 按剪枝掩码累加
-    uint32_t save_kind;     // enum save_kind
-    uint8_t  ready;         // BSP 发布标志（release）
-    uint8_t* template_area; // 64 B 对齐，area_size 字节
+    u64 xcr0;          // 剪枝后的有效位（P2=0x7 / P3=0xE7）
+    u32 area_size;     // 每任务区容量：XSAVES=cmp_size，否则 std_size
+    u32 std_size;      // CPUID.0D.0:EBX
+    u32 cmp_size;      // 按剪枝掩码累加
+    u32 save_kind;     // enum save_kind
+    u8  ready;         // BSP 发布标志（release）
+    u8* template_area; // 64 B 对齐，area_size 字节
 };
 
 extern global_t g_fpu;                 // kernel .bss，BSP 唯一写者

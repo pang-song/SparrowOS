@@ -8,7 +8,7 @@
 
 ## 0. 当前基线与本模块命中总览
 
-当前 HEAD 已包含全仓错误语言迁移：成熟接口统一返回 `int` 负 errno（`<cerrno>` 标准 `E*`；既有 UABI `E*_V` 仅兼容保留），`int64_t` 接口返回字节数或负 errno；非成熟内部接口可用 `SRC_LOC()`/`loc_code_t`；禁止自造错误码。VFS 当前源码内**已无 `KURD_t` / `OS_*` / `os_error_definitions.h` / `vfsmodule_err_definitions.h`**；`src/include/vfs/` 下无 `vfsmodule_err_definitions.h`，旧 `vfs_cmd_fail`、KURD reason 映射均已删除。
+当前 HEAD 已包含全仓错误语言迁移：成熟接口统一返回 `int` 负 errno（`<cerrno>` 标准 `E*`；既有 UABI `E*_V` 仅兼容保留），`i64` 接口返回字节数或负 errno；非成熟内部接口可用 `SRC_LOC()`/`loc_code_t`；禁止自造错误码。VFS 当前源码内**已无 `KURD_t` / `OS_*` / `os_error_definitions.h` / `vfsmodule_err_definitions.h`**；`src/include/vfs/` 下无 `vfsmodule_err_definitions.h`，旧 `vfs_cmd_fail`、KURD reason 映射均已删除。
 
 按最新 `/tmp/opencode/functions2.json` 与 `batch1` 清单（文件 617、函数 4729）：
 
@@ -32,7 +32,7 @@
 | 原规划项 | 当前状态 |
 |---|---|
 | 全模块 `KURD_t` / `OS_*` 返回与 `vfsmodule_err_definitions.h` reason 映射 | **已落地退役**：VFS 错误语言统一为负 errno；`kshell_fs_commands.cpp` 去掉 KURD reason 映射与 `vfs_cmd_fail`，handler 返回 `int` 负 errno；`private_file`/`inode_host`/`writeback` 回调改为 `int rc + out` 形态。报告不再把旧错误码结构当作整改对象 |
-| `kshell_fs_commands.cpp` `fs_cmd_err`（原 5 参数） | **已消除**：现行签名 `int fs_cmd_err(exec_log_slice&, const char* cmd, const char* path, int64_t rc_neg)`（4 参数合规，打印 `<cmd>: <path>: <errno_name>` 并返回负 errno，非负输入兜底 `-EIO`）。本报告不再将其列为硬性整改项；不为凑结构体强行改签名 |
+| `kshell_fs_commands.cpp` `fs_cmd_err`（原 5 参数） | **已消除**：现行签名 `int fs_cmd_err(exec_log_slice&, const char* cmd, const char* path, i64 rc_neg)`（4 参数合规，打印 `<cmd>: <path>: <errno_name>` 并返回负 errno，非负输入兜底 `-EIO`）。本报告不再将其列为硬性整改项；不为凑结构体强行改签名 |
 | `private_file_chunk_cow_break`（原 304 行 / 75 分支） | **形态变化**：负 errno 迁移后拆成内部实现 `private_file_cow_break_impl(h, off, int* out_rc)`（300 行 / 74 分支 / 嵌套 5 / 3 参数）+ 公共 ops 包装 `private_file_chunk_cow_break(h, off, chunk** out)`（均在 `private_file.cpp`）。前者仍是本模块唯一超 200 行/超分支/超嵌套函数，整改对象改名 |
 | `private_file` 生命周期/加载/CoW 错误返回 | **形态变化**：`private_file_load_impl`、`private_file_cow_break_impl` 用 `int* out_rc` 负 errno 输出；`private_file_chunk_load_or_found` / `_ro` / `lookup_resident` / `chunk_cow_break` 为 `int(h, off, chunk** out)`；`vfs_private_file_create` 为 `int(..., content_host_t** out)`；`vfs_private_invalidate_borrowed_range` / `vfs_private_premap_resident` 返回 `int` 负 errno。拆分与重构必须保留各分支的精确 errno 与 `*out=nullptr`/回滚副作用 |
 | `inode_host.cpp vfs_inode_premap_resident` 嵌套 | **已收敛为 3 层**（分支 38，124 行），不再命中嵌套 >4；仍命中参数 7。无需再做“降嵌套”专项，只做参数收敛，若后续增长跨阈值再考虑提取 helper |
@@ -84,15 +84,15 @@
 按现行源码阶段与提取建议：
 
 1. **校验 + 阶段 0 快路径（line 693–735）** → 校验保留在主入口；快路径提取为
-   `pf_cow_fast_hit(content_host_t* h, private_file_t* pf, uint64_t off, pf_cow_result* out)`（或返回小结构体 `{chunk* c; int rc; pf_cow_step_t step;}`，≤4 参数）。现有两处 `-EFAULT`（坏 borrowed / 非 resident）、`-EINVAL`（参数）与成功 pin 返回值必须逐分支保持。
+   `pf_cow_fast_hit(content_host_t* h, private_file_t* pf, u64 off, pf_cow_result* out)`（或返回小结构体 `{chunk* c; int rc; pf_cow_step_t step;}`，≤4 参数）。现有两处 `-EFAULT`（坏 borrowed / 非 resident）、`-EINVAL`（参数）与成功 pin 返回值必须逐分支保持。
 2. **阶段 1 源 EOF 快照（line 736–748）** → `pf_cow_seed_bytes(inode_t* src, private_file_t* pf)`（2 参数；`i_lock` 短快照与 `USER_MAP` 裁剪不变）。
-3. **阶段 2 alias/源临时 pin 获取（line 749–789）** → `pf_cow_acquire_alias(inode_t* src, private_file_t* pf, uint64_t off, pf_cow_alias* out)`，`struct pf_cow_alias { chunk* alias; chunk* sc_pinned; int rc; pf_cow_step_t step; }`。注意现有“快路径双检 + 源 pin + 错误 reason”顺序；EOF 校验（line 783–788）单独 `pf_cow_check_eof_alias` 或并入 helper，保持 `-EINVAL`。
+3. **阶段 2 alias/源临时 pin 获取（line 749–789）** → `pf_cow_acquire_alias(inode_t* src, private_file_t* pf, u64 off, pf_cow_alias* out)`，`struct pf_cow_alias { chunk* alias; chunk* sc_pinned; int rc; pf_cow_step_t step; }`。注意现有“快路径双检 + 源 pin + 错误 reason”顺序；EOF 校验（line 783–788）单独 `pf_cow_check_eof_alias` 或并入 helper，保持 `-EINVAL`。
 4. **阶段 3 分配/复制（line 790–867）**：
    - 把 `release_sc` lambda **匿名函数转正**为 `pf_cow_release_sc(inode_t* src, chunk** sc_pinned)`（2 参数，要求调用方不在锁内调用；内部 `src->host.lock` 归还 pin）；
    - 拆 `pf_cow_alloc_page()` 返回 `{phyaddr_t pa; void* kva;}`（失败由调用方写 `-ENOMEM`）；
-   - 拆 `pf_cow_copy_alias(void* kva, private_file_t* pf, uint64_t off, chunk* sc_pinned)` 与 `pf_cow_copy_source(void* kva, inode_t* src, private_file_t* pf, uint64_t off)`；后者内部再拆 `pf_copy_resident_chunk` / `pf_read_kernel_seed`，把 `while (got < n)` 与字段错误回收压平。源 `read_kernel` 失败原写 `-EIO` 并 `free_frame(pa) + release_sc()`，必须保留。
+   - 拆 `pf_cow_copy_alias(void* kva, private_file_t* pf, u64 off, chunk* sc_pinned)` 与 `pf_cow_copy_source(void* kva, inode_t* src, private_file_t* pf, u64 off)`；后者内部再拆 `pf_copy_resident_chunk` / `pf_read_kernel_seed`，把 `while (got < n)` 与字段错误回收压平。源 `read_kernel` 失败原写 `-EIO` 并 `free_frame(pa) + release_sc()`，必须保留。
 5. **阶段 4 构造记录 + 提交（line 868–967）** → 拆 `pf_cow_new_owned_chunk(phyaddr_t pa)`（失败 `-ENOMEM`）；提交用语义结构
-   `struct pf_cow_commit { chunk* nc; chunk* alias; chunk* winner; chunk* retired_alias; bool committed; int err; }`，helper `pf_cow_commit_locked(inode_t* src, private_file_t* pf, uint64_t off, pf_cow_commit* io)`（4 参数）。锁序严格保持 `src->i_lock > src->host.lock > pf->host.lock`。
+   `struct pf_cow_commit { chunk* nc; chunk* alias; chunk* winner; chunk* retired_alias; bool committed; int err; }`，helper `pf_cow_commit_locked(inode_t* src, private_file_t* pf, u64 off, pf_cow_commit* io)`（4 参数）。锁序严格保持 `src->i_lock > src->host.lock > pf->host.lock`。
    - **匿名 lambda `retire_detached_alias_locked`（line 892）转正**为 `pf_cow_retire_detached_locked(private_file_t* pf, chunk* c, chunk** retired_alias)`（3 参数），保持 `kDetached`、`pin_count==0` 归还源 `borrow_count` / 否则 `orphan_borrowed++`。
    - commit 的 4 个分支（同 alias 替换 / 无 alias 插入并复核 EOF / 竞争 owned / 竞争 borrowed）可拆为独立小函数，分别返回 `{bool committed; bool winner; int err;}` 小结果结构；`-ENOMEM` / `-EINVAL` / `-EFAULT` 与原位置一一对应（注意当前两处 else 分支 `commit_err = -ENOMEM`，EOF 失败 `-EINVAL`，坏 borrowed `-EFAULT`）。
 6. **最终回收（line 968–992）** → `pf_cow_finish(pf_cow_commit& io, phyaddr_t pa, int* out_rc)`（3 参数）：锁外 `delete retired_alias`、`pf_cow_release_sc`；committed→成功返回 winner；竞争 winner→回收 `nc`/`free_frame` 返回 0 + winner；否则回收并写 `io.err < 0 ? io.err : -ENOMEM`。保持当前错误优先级。
@@ -104,7 +104,7 @@
 #### (2) `private_file_release`（94 行 / 分支 21 / 嵌套 5 / 参数 1，line 528）
 
 **策略：行为等价重构（早返回 + 提取批量摘除/回收 helper）**：
-- 新增本文件内 `struct pf_release_batch { chunk* chunks[kReleaseBatch]; uint64_t keys[kReleaseBatch]; chunk* borrow_now[kReleaseBatch]; chunk* free_now[kReleaseBatch]; chunk* plain_now[kReleaseBatch]; unsigned n, bn, fn, pn; };`（或分两个结构，避免“大而全”过度；至少把数组组+计数内聚，不跨模块传播）。
+- 新增本文件内 `struct pf_release_batch { chunk* chunks[kReleaseBatch]; u64 keys[kReleaseBatch]; chunk* borrow_now[kReleaseBatch]; chunk* free_now[kReleaseBatch]; chunk* plain_now[kReleaseBatch]; unsigned n, bn, fn, pn; };`（或分两个结构，避免“大而全”过度；至少把数组组+计数内聚，不跨模块传播）。
 - 提取 `pf_release_detach_batch_locked(private_file_t* pf, inode_t* src, pf_release_batch* b)`（锁内收集 + erase + 分类，保持 `for_each` 期间不 erase）与 `pf_release_dispose_batch(private_file_t* pf, inode_t* src, pf_release_batch* b)`（锁外归还 borrow、FPA free + delete、plain delete）。
 - 主函数保留：refcount/rmap 契约防御（不 delete 违约对象）、`release_active` 置位、分批循环、pages.clear、`private_file_unlink_source_chain`、`release_pending` / `finalize` 判定；不反向重入 `host.lock`，不在 `source.host.lock` 内 delete。
 - 目标嵌套 ≤3（原 5）。
@@ -112,7 +112,7 @@
 #### (3) `vfs_private_premap_resident`（109 行 / 分支 39 / 嵌套 5 / 参数 6，line 1215）
 
 **策略：行为等价重构 + 参数收敛**：
-- 提取 `pf_premap_eligible(const chunk* sc, uint64_t c_off, const pf_premap_range& rg)`（3 参数；`pf_premap_range { uint64_t scan_lo; uint64_t scan_hi; uint64_t source_off; uint64_t eff_bytes; uint64_t full_file; }` 仅内部派生上界，避免 >4 参数）判断 resident/real_address/order/边界/`pf_off <= …`；
+- 提取 `pf_premap_eligible(const chunk* sc, u64 c_off, const pf_premap_range& rg)`（3 参数；`pf_premap_range { u64 scan_lo; u64 scan_hi; u64 source_off; u64 eff_bytes; u64 full_file; }` 仅内部派生上界，避免 >4 参数）判断 resident/real_address/order/边界/`pf_off <= …`；
 - 提取 `pf_premap_map_one(private_file_t* pf, AddressSpace* as, chunk* alias, const pf_premap_slot& slot, pgaccess prot)`：负责 phys 校验、`ro.is_writeable=0`、`ummu_chunk_map_req` 填充与 `ummu_chunk_map`（保持单页失败 best-effort 跳过、pin 恰好消费一次）；
 - 主循环保留：参数校验 → `eff_bytes/full_file/src_avail` 裁剪 → `ummu_host_scan_resident` 分批 → 每项 eligibility/borrow → 归还扫描 pin → map one。注意扫描错误当前直接 `return n`（负 errno），与头文件“其它负 errno 不向外提升”注释不一致，**重构不改行为**，在 C3 提交时把契约注释改为真实行为（或另开行为变更 commit）。
 - 参数收敛见 §1.4。
@@ -124,27 +124,27 @@
 ### 1.4 参数收敛（public）
 
 - `vfs_private_file_create` 当前 6 参数：
-  `int vfs_private_file_create(inode_t* src, uint64_t source_off, uint64_t file_bytes, uint64_t window_bytes, private_file_mode_t mode, content_host_t** out)`
+  `int vfs_private_file_create(inode_t* src, u64 source_off, u64 file_bytes, u64 window_bytes, private_file_mode_t mode, content_host_t** out)`
   → 4 参数：
   ```cpp
   struct private_file_window {
-      uint64_t source_off;    // 源 inode 内起始字节偏移（4K 对齐）
-      uint64_t file_bytes;    // 窗口开头来自源 inode 的字节数
-      uint64_t window_bytes;  // 窗口总字节数（>0 且 4K 对齐）
+      u64 source_off;    // 源 inode 内起始字节偏移（4K 对齐）
+      u64 file_bytes;    // 窗口开头来自源 inode 的字节数
+      u64 window_bytes;  // 窗口总字节数（>0 且 4K 对齐）
   };
   int vfs_private_file_create(inode_t* src, const private_file_window& win,
                               private_file_mode_t mode, content_host_t** out);
   ```
   `mode` 单独保留（两种语义模式），`out` 保留为出参；`src + window` 不合并，避免把源与几何揉进大结构。契约注释（`private_file.h`）：成功 0 且 `*out=&pf->host`（refcount=1、零 chunk/frame、不读源内容）；失败 `-EINVAL`（src 空/模式非法/对齐/越界/i_size 校验失败）或 `-ENOMEM`（对象分配/发布/反指链失败），失败时 `*out=nullptr` 且源 inode 引用/对象成对回滚；不可重试需调用方修正入参或内存压力，副作用无残留。
 - `vfs_private_premap_resident` 当前 6 参数：
-  `int vfs_private_premap_resident(private_file_t* pf, AddressSpace* as, uint64_t vbase, uint64_t bytes, uint64_t vend, pgaccess prot)`
+  `int vfs_private_premap_resident(private_file_t* pf, AddressSpace* as, u64 vbase, u64 bytes, u64 vend, pgaccess prot)`
   → 3 参数：
   ```cpp
   struct vfs_premap_window {
       AddressSpace* as;      // 目标地址空间
-      uint64_t      vbase;   // 映射起始 VA（4K 对齐）
-      uint64_t      bytes;   // 映射字节数（4K 对齐）
-      uint64_t      vend;    // 区间上界（不含，4K 对齐）
+      u64      vbase;   // 映射起始 VA（4K 对齐）
+      u64      bytes;   // 映射字节数（4K 对齐）
+      u64      vend;    // 区间上界（不含，4K 对齐）
   };
   int vfs_private_premap_resident(private_file_t* pf,
                                   const vfs_premap_window& win, pgaccess prot);
@@ -182,8 +182,8 @@ struct walk_state {
     vfs_view_t* view;
     const path_t* base;
     const char* path;
-    uint32_t flags;
-    uint32_t hops;
+    u32 flags;
+    u32 hops;
 };
 ```
 
@@ -198,9 +198,9 @@ struct walk_state {
 | 提取 helper | 职责 | 备注 |
 |---|---|---|
 | `walk_select_start(vfs_view_t* view, const path_t* base, path_t* out)` | 绝对/无 base 取 root，相对取 base 并校验非空 | 只设初值，不取引用；保持 `-ENOENT`/`-EINVAL` |
-| `walk_next_segment(const char*& p, const char*& seg, uint32_t& seg_len, bool& is_last)` | 折叠连续 `/`、切分当前段、预看 `is_last` | 压平 [197–207] 嵌套 |
+| `walk_next_segment(const char*& p, const char*& seg, u32& seg_len, bool& is_last)` | 折叠连续 `/`、切分当前段、预看 `is_last` | 压平 [197–207] 嵌套 |
 | `walk_apply_dotdot(walk_state& st, path_t& cur)` | `..` 同挂载/跨挂载处理 | 2 参数；引用先取后放不变 |
-| `walk_lookup_child(vfs_view_t* view, path_t& cur, const char* seg, uint16_t nlen, path_t* out)` | `din` 非空/目录校验 + 名字长度 + dcache 命中/候选 lookup/d_add + 跨挂载切换 | 内部再拆 `walk_dcache_lookup` 与 `walk_cross_mount`，错误码透传与原顺序一致 |
+| `walk_lookup_child(vfs_view_t* view, path_t& cur, const char* seg, u16 nlen, path_t* out)` | `din` 非空/目录校验 + 名字长度 + dcache 命中/候选 lookup/d_add + 跨挂载切换 | 内部再拆 `walk_dcache_lookup` 与 `walk_cross_mount`，错误码透传与原顺序一致 |
 | `walk_follow_if_link(walk_state& st, path_t& cur, const char* rest, bool is_last, bool trailing_slash, path_t* out, bool* followed)` | 判定中间/最终 LNK 展开并转调 `follow_symlink` | 避免递归调用散落主循环；若嫌参数 >4，把 `is_last/trailing_slash` 收进 `walk_step` 小结构或拆成 `walk_is_link_keep_final` 判定 helper |
 | `walk_check_intermediate_dir(const path_t& cur, bool is_last)` | 非最后段必须目录/非负项 | 3 参数 |
 | `walk_finalize(walk_state& st, path_t& cur, bool trailing_slash, path_t* out)` | 终局尾斜杠/ALLOW_NEGATIVE/DIRECTORY 判定与成功转交 | 原 [326–349]；保持 `-EISDIR/-ENOTDIR/-ENOENT` 优先级 |
@@ -218,13 +218,13 @@ struct vfs_path_at_t {
 };
 ```
 
-- `int vfs_path_walk(vfs_view_t* view, const vfs_path_at_t& at, uint32_t flags, path_t* out)`：5 → 4；保持成功 `*out` 带 mnt+dentry 各 1 引用、失败 `*out` 清空（函数入口清零，与现行为一致）。
+- `int vfs_path_walk(vfs_view_t* view, const vfs_path_at_t& at, u32 flags, path_t* out)`：5 → 4；保持成功 `*out` 带 mnt+dentry 各 1 引用、失败 `*out` 清空（函数入口清零，与现行为一致）。
 - `vfs_path_parent` 输出结果结构：
   ```cpp
   struct vfs_parent_result {
       path_t      parent;    // 成功带引用
       const char* name;      // 指向 at.path 内部，不拷贝
-      uint16_t    name_len;
+      u16    name_len;
   };
   int vfs_path_parent(vfs_view_t* view, const vfs_path_at_t& at,
                       vfs_parent_result* out);
@@ -242,7 +242,7 @@ struct vfs_path_at_t {
 
 ## 3. `src/vfs/kshell_fs_commands.cpp`（730 行：`cmd_ls` 190 行 / 分支 45 / 嵌套 6；2 个 helper 参数 6）
 
-当前文件错误语言已迁移为负 errno：handler 返回 `int`（0 成功 / `<0` 失败，标准 `-EINVAL/-ENOENT/-ENAMETOOLONG/-ENOMEM/-EBUSY/-EIO` 或 VFS 层透传），失败打印 `cmd: ...: <errno_name>`；不再有 KURD event/reason 拓扑、`vfs_cmd_fail` 或 `vfsmodule_err_definitions.h`。`fs_cmd_err` 已因迁移降至 4 参数合规（`int fs_cmd_err(exec_log_slice&, const char* cmd, const char* path, int64_t rc_neg)`，打印并返回负 errno，非负输入兜底 `-EIO`），**不再列为整改项**，也建议保持原样避免无谓 churn。
+当前文件错误语言已迁移为负 errno：handler 返回 `int`（0 成功 / `<0` 失败，标准 `-EINVAL/-ENOENT/-ENAMETOOLONG/-ENOMEM/-EBUSY/-EIO` 或 VFS 层透传），失败打印 `cmd: ...: <errno_name>`；不再有 KURD event/reason 拓扑、`vfs_cmd_fail` 或 `vfsmodule_err_definitions.h`。`fs_cmd_err` 已因迁移降至 4 参数合规（`int fs_cmd_err(exec_log_slice&, const char* cmd, const char* path, i64 rc_neg)`，打印并返回负 errno，非负输入兜底 `-EIO`），**不再列为整改项**，也建议保持原样避免无谓 churn。
 
 ### 3.1 `cmd_ls` 行为等价重构（不拆文件）
 
@@ -250,7 +250,7 @@ struct vfs_path_at_t {
 
 1. **参数解析**：新增 `struct ls_request { ls_options_t opt; char path[VFS_PATH_MAX]; };`；`bool ls_parse_request(const line_t* line, ls_request* req, exec_log_slice& out, int* err_out)`（4 参数）——把选项合并/`--`/非法选项/路径 token 拷贝/usage 错误从 [346–440] 搬入，保持所有输出文案与返回负 errno（`-EINVAL` / `-ENAMETOOLONG`）。
 2. **目录项缓冲遍历**：`int ls_scan_buffer(ls_print_ctx& ctx, const char* dbuf, int n, char* name_buf)`（4 参数）——搬出 [441–520] 的 `while (off + hdr <= n)` 与 `reclen` 防御/名字拷贝/条目过滤循环；返回 `0` 或首个负 errno；主函数只负责 `vfs_getdents` 循环、`fail_ret`/`failed` 首错记录与统一清理。
-3. **输出上下文**：新增 `struct ls_print_ctx { vfs_view_t* view; const path_t* dirpath; exec_log_slice* out; ls_options_t opt; char link_target[512]; };`（仅本 TU 内聚，非公共结构）。拆 `ls_emit_entry(ls_print_ctx& ctx, const char* name, const sparrow_stat* st, uint32_t fallback_mode)`（4 参数）与 `ls_emit_long(ls_print_ctx& ctx, const char* name, const sparrow_stat& st)`（3 参数）；`vfs_readlink` 现返回 `int`（成功字节数 / 负 errno），保持 `tl >= 0` 判定与 SGR/长格式输出逐字一致；把嵌套从 6 压到 ≤3。
+3. **输出上下文**：新增 `struct ls_print_ctx { vfs_view_t* view; const path_t* dirpath; exec_log_slice* out; ls_options_t opt; char link_target[512]; };`（仅本 TU 内聚，非公共结构）。拆 `ls_emit_entry(ls_print_ctx& ctx, const char* name, const sparrow_stat* st, u32 fallback_mode)`（4 参数）与 `ls_emit_long(ls_print_ctx& ctx, const char* name, const sparrow_stat& st)`（3 参数）；`vfs_readlink` 现返回 `int`（成功字节数 / 负 errno），保持 `tl >= 0` 判定与 SGR/长格式输出逐字一致；把嵌套从 6 压到 ≤3。
 4. **主流程**：解析请求 → `require_view_and_base` → `vfs_open` → `vfs_path_walk` → 堆 scratch → `vfs_getdents` 循环 `ls_scan_buffer` → 统一 `delete[] scratch` / `path_put(dirpath)` / `vfs_file_put(f)`；`fs_cmd_err` 打印与返回负 errno 的语义不变。
 
 ### 3.2 命令层 helper 参数收敛（仅剩 2 项硬性超限）
@@ -291,18 +291,18 @@ struct fs_path_arg { char path[VFS_PATH_MAX]; };
 
 ```cpp
 struct vfs_open_opts {
-    uint32_t flags;   // O_* 白名单位
-    uint32_t mode;    // 仅 O_CREAT 使用，其余忽略
+    u32 flags;   // O_* 白名单位
+    u32 mode;    // 仅 O_CREAT 使用，其余忽略
 };
 struct vfs_falloc_spec {
-    uint32_t mode;    // FALLOC_FL_* 白名单
-    uint64_t off;     // 起始偏移
-    uint64_t len;     // 长度（>0，off+len 无溢出）
+    u32 mode;    // FALLOC_FL_* 白名单
+    u64 off;     // 起始偏移
+    u64 len;     // 长度（>0，off+len 无溢出）
 };
 struct vfs_ioctl_buf {
     void*     kbuf;    // 内核 staging 缓冲
-    uint32_t  len;     // kbuf 可用字节数
-    uint32_t* out_len; // 输出字节数，可 nullptr
+    u32  len;     // kbuf 可用字节数
+    u32* out_len; // 输出字节数，可 nullptr
 };
 ```
 
@@ -310,11 +310,11 @@ struct vfs_ioctl_buf {
 |---|---|---|---|
 | `vfs_open(view, base, path, flags, mode, out)` (6, line 324) | `int vfs_open(vfs_view_t* view, const vfs_path_at_t& at, const vfs_open_opts& opts, file_t** out)` (4) | `at.base/at.path`；`opts.flags/mode`（`mode` 仍仅 O_CREAT 用） | 成功 0 且 `*out` 带 1 引用；失败负 errno（`-EINVAL/-EOPNOTSUPP/-ENOENT/-EISDIR/-ENOTDIR/-EEXIST/-ELOOP/-ENODEV/-ENOMEM` 及后端透传），`*out=nullptr`、无 dentry 残留变化；**调用面最大**：约 161 引用 / 23 文件（`src/user/*`、`src/kshell_v2/*`、`src/vfs/*`、`src/fs/bdev/*`、`src/net/*`、`src/arch/...` 固件读、`tests/host/*`），全部机械改 `{base, path}` 与 `{flags, mode}` |
 | `open_locked(view, base, path, flags, mode, out)` (6, line 115，内部) | `int open_locked(vfs_view_t* view, const vfs_path_at_t& at, const vfs_open_opts& opts, file_t** out)` (4) | 同上 | 仅 `open.cpp` 内 3 处引用；保持调用时已持 `s_vfs_lock` 的前置契约 |
-| `vfs_mknod(view, base, path, mode, rdev)` (5, line 405) | `int vfs_mknod(vfs_view_t* view, const vfs_path_at_t& at, uint32_t mode, uint32_t rdev)` (4) | 只合并 base/path | 成功 0；失败负 errno（类型白名单 `-EOPNOTSUPP`、名字/存在性/后端透传）；`src/user/syscall.cpp`(1)、`src/fs/bdev/bdev_devnodes.cpp`(1)、`tests/host/{tmpfs_host_test,bdev_vfs_host_test}.cpp` |
-| `vfs_stat(view, base, path, flags, out)` (5, line 655) | `int vfs_stat(vfs_view_t* view, const vfs_path_at_t& at, uint32_t flags, sparrow_stat* out)` (4) | 只合并 base/path；`at.path` 可为 `nullptr`/`""`（AT_EMPTY_PATH 语义） | 成功 0 且填 `*out`；失败负 errno（`-EINVAL/-ENOENT/-ENOTDIR/-ENAMETOOLONG/-ELOOP` 等）；`src/user/syscall.cpp`(2)、`src/vfs/kshell_fs_commands.cpp`(2)、`src/kshell_v2/kshell_v2_screen.cpp`(4)、`tests/host/tmpfs_host_test.cpp` |
-| `vfs_set_owner(view, base, path, uid, gid)` (5, line 692) | `int vfs_set_owner(vfs_view_t* view, const vfs_path_at_t& at, uint32_t uid, uint32_t gid)` (4) | 只合并 base/path | 成功 0；失败负 errno（`-EINVAL/-ENOENT` 及 walk 透传）；`src/vfs/initramfs_dissolve.cpp`(5) |
+| `vfs_mknod(view, base, path, mode, rdev)` (5, line 405) | `int vfs_mknod(vfs_view_t* view, const vfs_path_at_t& at, u32 mode, u32 rdev)` (4) | 只合并 base/path | 成功 0；失败负 errno（类型白名单 `-EOPNOTSUPP`、名字/存在性/后端透传）；`src/user/syscall.cpp`(1)、`src/fs/bdev/bdev_devnodes.cpp`(1)、`tests/host/{tmpfs_host_test,bdev_vfs_host_test}.cpp` |
+| `vfs_stat(view, base, path, flags, out)` (5, line 655) | `int vfs_stat(vfs_view_t* view, const vfs_path_at_t& at, u32 flags, sparrow_stat* out)` (4) | 只合并 base/path；`at.path` 可为 `nullptr`/`""`（AT_EMPTY_PATH 语义） | 成功 0 且填 `*out`；失败负 errno（`-EINVAL/-ENOENT/-ENOTDIR/-ENAMETOOLONG/-ELOOP` 等）；`src/user/syscall.cpp`(2)、`src/vfs/kshell_fs_commands.cpp`(2)、`src/kshell_v2/kshell_v2_screen.cpp`(4)、`tests/host/tmpfs_host_test.cpp` |
+| `vfs_set_owner(view, base, path, uid, gid)` (5, line 692) | `int vfs_set_owner(vfs_view_t* view, const vfs_path_at_t& at, u32 uid, u32 gid)` (4) | 只合并 base/path | 成功 0；失败负 errno（`-EINVAL/-ENOENT` 及 walk 透传）；`src/vfs/initramfs_dissolve.cpp`(5) |
 | `vfs_fallocate(view, base, path, mode, off, len)` (6, line 813) | `int vfs_fallocate(vfs_view_t* view, const vfs_path_at_t& at, const vfs_falloc_spec& spec)` (3) | `spec` 对应已有 `fallocate_args_check(mode,off,len)` 参数组 | 成功 0；失败参数 `-EOPNOTSUPP/-EINVAL/-EFBIG`、类型/后端 `-EISDIR/-ENODEV/-EOPNOTSUPP` 及 walk 透传；`tests/host/{tmpfs_host_test,s3a_borrow_host_test,s4_closeout_host_test}.cpp` 约 32 引用；src 当前无直接调用（syscall 走 `vfs_fallocate_at`，fd 版 4 参数合规不改） |
-| `vfs_ioctl_kbuf(f, cmd, kbuf, len, out_len)` (5, line 966) | `int vfs_ioctl_kbuf(file_t* f, uint32_t cmd, const vfs_ioctl_buf& buf)` (3)（或 `vfs_ioctl_buf*`） | `buf.kbuf/len/out_len`；`out_len` 可空 | 成功由后端返回 0（或后端约定非负）/失败负 errno；参数 `-EINVAL`、无回调 `-ENOTTY`；`src/user/syscall.cpp`(1)、`tests/host/bdev_vfs_host_test.cpp`(6) |
+| `vfs_ioctl_kbuf(f, cmd, kbuf, len, out_len)` (5, line 966) | `int vfs_ioctl_kbuf(file_t* f, u32 cmd, const vfs_ioctl_buf& buf)` (3)（或 `vfs_ioctl_buf*`） | `buf.kbuf/len/out_len`；`out_len` 可空 | 成功由后端返回 0（或后端约定非负）/失败负 errno；参数 `-EINVAL`、无回调 `-ENOTTY`；`src/user/syscall.cpp`(1)、`tests/host/bdev_vfs_host_test.cpp`(6) |
 
 - 契约注释：各头文件声明处补充/更新成功值、负 errno 集合、失败副作用（`vfs_open` `*out=nullptr`；`vfs_stat/set_owner` 失败不写 out / 不改 owner；不新增可重试承诺，仅写现有语义）；不改任何 errno 取值或优先级。
 - `vfs_ioctl_kbuf` 用 `vfs_ioctl_buf*` 更自然（原实现判断 `out_len != nullptr`）；传指针时 `out_len` 仍可为空，语义不变；若用 const 值传，`void* kbuf` 仍可变但 `out_len` 指针可变，C++ 下值传递也可编译，推荐指针版本与可变出参风格一致。
@@ -332,13 +332,13 @@ struct vfs_ioctl_buf {
 语义集中（rename/link/symlink/readlink 事务），不拆文件；错误语言已是负 errno。配合 `vfs_path_at_t`：
 
 - 内部输出结构：`struct ns_parent_ref { vfs_parent_result parent; superblock_t* sb; };`
-- `resolve_parent_sb(vfs_view_t* view, const path_t* base, const char* path, path_t* out_parent, const char** out_name, uint16_t* out_len, superblock_t** out_sb)`（line 67，7）
+- `resolve_parent_sb(vfs_view_t* view, const path_t* base, const char* path, path_t* out_parent, const char** out_name, u16* out_len, superblock_t** out_sb)`（line 67，7）
   → `int resolve_parent_sb(vfs_view_t* view, const vfs_path_at_t& at, ns_parent_ref* out)`（3）；内部仍调 `vfs_path_parent(view, at, &out->parent)`，"."/".." → `-EINVAL` 并 `path_put`，与 `out->sb = out->parent.parent.mnt->mnt_sb` 顺序不变。
-- `rename_locked`（line 83，6）→ `int rename_locked(vfs_view_t* view, const vfs_path_at_t& old_at, const vfs_path_at_t& new_at, uint32_t flags)`（4）；成功 0 或负 errno（`-EINVAL/-ENOENT/-EEXIST/-EXDEV/-EBUSY/-ENOTDIR/-EISDIR/-EOPNOTSUPP/-ENOMEM` 等），失败不改 dentry；`d_move` 名字副本所有权转移语义不变。
+- `rename_locked`（line 83，6）→ `int rename_locked(vfs_view_t* view, const vfs_path_at_t& old_at, const vfs_path_at_t& new_at, u32 flags)`（4）；成功 0 或负 errno（`-EINVAL/-ENOENT/-EEXIST/-EXDEV/-EBUSY/-ENOTDIR/-EISDIR/-EOPNOTSUPP/-ENOMEM` 等），失败不改 dentry；`d_move` 名字副本所有权转移语义不变。
 - `link_locked`（line 214，5）→ `int link_locked(vfs_view_t* view, const vfs_path_at_t& old_at, const vfs_path_at_t& new_at)`（3）；错误集 `-ENOENT/-EEXIST/-EPERM/-EMLINK/-EXDEV/-EINVAL/-ENOMEM/-EOPNOTSUPP` 等。
-- 公共 `vfs_rename`（line 308，6）→ `int vfs_rename(vfs_view_t* view, const vfs_path_at_t& old_at, const vfs_path_at_t& new_at, uint32_t flags)`（4）；
+- 公共 `vfs_rename`（line 308，6）→ `int vfs_rename(vfs_view_t* view, const vfs_path_at_t& old_at, const vfs_path_at_t& new_at, u32 flags)`（4）；
 - 公共 `vfs_link`（line 348，5）→ `int vfs_link(vfs_view_t* view, const vfs_path_at_t& old_at, const vfs_path_at_t& new_at)`（3）；
-- 公共 `vfs_readlink`（line 469，5）→ `int vfs_readlink(vfs_view_t* view, const vfs_path_at_t& at, char* buf, uint32_t bufsiz)`（4）；成功返回拷贝字节数（≥0，不追加 NUL），失败负 errno（`-EINVAL/-ENOENT/-ELOOP/-EOPNOTSUPP` 等）。
+- 公共 `vfs_readlink`（line 469，5）→ `int vfs_readlink(vfs_view_t* view, const vfs_path_at_t& at, char* buf, u32 bufsiz)`（4）；成功返回拷贝字节数（≥0，不追加 NUL），失败负 errno（`-EINVAL/-ENOENT/-ELOOP/-EOPNOTSUPP` 等）。
 - 保持：rename 两侧父目录预检/复检、挂载点保护、`d_drop` + `d_move` 所有权转移；`link_locked` 的 `vfs_inode_get` + `d_instantiate/d_add` 顺序；`vfs_symlink` 当前 4 参数合规，本批不改签名（记录为后续统一候选项）。
 
 **Commit**：C6（参数收敛）`vfs/namespace: rename/link/readlink 及内部事务参数收敛为 vfs_path_at_t`。同步 `src/include/vfs/namespace.h`、`src/user/syscall.cpp`（rename/link/readlink 各 1~3 处）、`tests/host/tmpfs_host_test.cpp` 约 24+12+7 引用。
@@ -354,15 +354,15 @@ struct vfs_ioctl_buf {
 ```cpp
 struct vfs_path_buf {
     char*    data;  // 调用方缓冲
-    uint64_t size;  // 输入：容量（字节，含 NUL）
-    uint64_t len;   // 输出：成功=写入字节数（含 NUL）；-ERANGE=所需字节数
+    u64 size;  // 输入：容量（字节，含 NUL）
+    u64 len;   // 输出：成功=写入字节数（含 NUL）；-ERANGE=所需字节数
 };
 ```
 
 - `int vfs_path_to_string(const vfs_view_t* view, const path_t& p, vfs_path_buf* out)`：5 → 3；
 - `int vfs_getcwd(const vfs_view_t* view, const path_t& cwd, vfs_path_buf* out)`：5 → 3（薄转发不变）。
 - 语义/契约：成功 0，`out->len`=写入字节数（含 NUL）；失败负 errno：`-EINVAL`（view/buf/out 空或内部不变量破裂）、`-ENOENT`（路径空或不属于 view）、`-ELOOP`（父链异常）、`-ERANGE`（`data` 容量不足，`out->len` 写所需字节数含 NUL）；失败副作用仅 `out->len`（成功前初值 0，量长后 ERANGE 写所需值），不修改 `data` 超过容量。原 `out_len` 可 nullptr，改结构后 `out` 必填指针（调用方均传真实缓冲），实现需保留 `out->data` 空值 `-EINVAL`。
-- 调用点影响：`src/include/vfs/cwd.h`、`src/vfs/cwd.cpp`、`src/vfs/kshell_cwd.cpp`（`get()` 内部打包并把结果 `out.len` 回写 `*out_len`，保持 `kshell_cwd::get(char*, uint64_t, uint64_t*)` 上层签名不变）、`src/user/syscall.cpp`（`do_getcwd` 1 处）、`src/user/kshell_proc_commands.cpp`（1 处）、`tests/host/tmpfs_host_test.cpp`（wrapper 2 处）。`vfs_chdir` 4 参数合规，不改。
+- 调用点影响：`src/include/vfs/cwd.h`、`src/vfs/cwd.cpp`、`src/vfs/kshell_cwd.cpp`（`get()` 内部打包并把结果 `out.len` 回写 `*out_len`，保持 `kshell_cwd::get(char*, u64, u64*)` 上层签名不变）、`src/user/syscall.cpp`（`do_getcwd` 1 处）、`src/user/kshell_proc_commands.cpp`（1 处）、`tests/host/tmpfs_host_test.cpp`（wrapper 2 处）。`vfs_chdir` 4 参数合规，不改。
 
 **Commit**：C12（参数收敛）`vfs/cwd: 路径拼串接口收敛为 vfs_path_buf`。  
 **验证**：`run_tmpfs_host` + `run_bdev_vfs_host` + build + TCG；重点 getcwd 跨子挂载、`-ERANGE` 所需长度、根路径 `/` 分支。
@@ -379,7 +379,7 @@ struct vfs_path_buf {
       bool hit;  // 快路径/竞争胜者命中
   };
   chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
-                                            uint64_t off, vfs_page_load_result* out);
+                                            u64 off, vfs_page_load_result* out);
   ```
   5 → 4。放 `src/include/vfs/inode.h`（紧邻声明）；契约注释更新为现行负 errno 集合（`-EINVAL` 参数/对齐/越 i_size、`-EFAULT` 非驻留、`-ENOMEM` 分配/构建/插入失败、`-EOPNOTSUPP` 后端无 readpage 能力、`-EIO` readpage 失败；成功返回已 pin 的 RESIDENT chunk；失败不产生 pin；`page_miss_alloc` 的 `-ENOSPC/-ENOMEM` 归并 `-ENOMEM`、`-ERANGE/-EINVAL` 归并 `-EINVAL`、其余归并 `-EFAULT`）。调用点仅 `src/vfs/inode_host.cpp`（`inode_host_chunk_load_or_found` 1 处）与 `src/fs/bdev/bdev_host.cpp`（line 128，1 处）；`out` 可要求非空或保留 nullptr 防御（建议 `out==nullptr` 返回 `nullptr` 且不写；调用方传栈上结果）。
 - `vfs_inode_premap_resident(as, iv, host, host_off, bytes, vend, prot)`（line 314，7 参数；124 行 / 分支 38 / 嵌套 3）
@@ -389,9 +389,9 @@ struct vfs_path_buf {
       AddressSpace*    as;        // 目标地址空间
       ummu_interval_t* iv;        // 本次 bind 的 interval（按 host/host_off/bytes 匹配 binding）
       content_host_t*  host;      // CONTENT_INODE 或 CONTENT_BLOCK 宿主
-      uint64_t         host_off;  // binding 起始 host 偏移（4K 对齐）
-      uint64_t         bytes;     // binding 字节数（4K 对齐）
-      uint64_t         vend;      // 区间上界（4K 对齐）
+      u64         host_off;  // binding 起始 host 偏移（4K 对齐）
+      u64         bytes;     // binding 字节数（4K 对齐）
+      u64         vend;      // 区间上界（4K 对齐）
   };
   int vfs_inode_premap_resident(const vfs_inode_premap_req& req, pgaccess prot);
   ```
@@ -406,10 +406,10 @@ struct vfs_path_buf {
 
 ## 8. `src/vfs/initramfs_dissolve.cpp`（591 行：`build_child_path` 5 参数）
 
-`build_child_path(char* path, uint32_t parent_len, const char* name, uint32_t name_len, uint32_t* out_len)`（line 107）为文件内匿名 namespace helper，仅 `scan_tree` / `create_tree` 两处调用；错误均由调用点映射为负 errno（`-ENAMETOOLONG/-EOVERFLOW/-ENOSPC/-EINVAL/-ENOMEM/-EIO`）。
+`build_child_path(char* path, u32 parent_len, const char* name, u32 name_len, u32* out_len)`（line 107）为文件内匿名 namespace helper，仅 `scan_tree` / `create_tree` 两处调用；错误均由调用点映射为负 errno（`-ENAMETOOLONG/-EOVERFLOW/-ENOSPC/-EINVAL/-ENOMEM/-EIO`）。
 
-- 引入同文件内小结构 `struct dissolve_name { const char* ptr; uint32_t len; };`（`name_len_checked` 可保持产出 `uint32_t` 再构造，或顺手改为产出 `dissolve_name`，若改动 `name_len_checked` 签名注意仍 ≤4 参数）；
-- 签名改 `bool build_child_path(char* path, uint32_t parent_len, dissolve_name name, uint32_t* out_len)`（4 参数）。保留 `path` 堆缓冲、`parent_len`（调用方回溯写 `path[parent_len]='\0'`）与 `out_len`（child_len），语义不混；
+- 引入同文件内小结构 `struct dissolve_name { const char* ptr; u32 len; };`（`name_len_checked` 可保持产出 `u32` 再构造，或顺手改为产出 `dissolve_name`，若改动 `name_len_checked` 签名注意仍 ≤4 参数）；
+- 签名改 `bool build_child_path(char* path, u32 parent_len, dissolve_name name, u32* out_len)`（4 参数）。保留 `path` 堆缓冲、`parent_len`（调用方回溯写 `path[parent_len]='\0'`）与 `out_len`（child_len），语义不混；
 - 同步 `scan_tree` / `create_tree` 调用点；根路径 "/" 特判、`VFS_PATH_MAX` 溢出守卫、NUL 写入顺序与失败返回 `false` 不变；
 - `initramfs_dissolve` / `initramfs_release` 参数均 1 合规，不拆文件；当前均返回标准负 errno，不改错误分支。
 
@@ -420,10 +420,10 @@ struct vfs_path_buf {
 
 ## 9. `src/vfs/kshell_view.cpp`（261 行：`read_knob` 5 参数）
 
-`read_knob(const char* key, uint64_t def, int lo, int hi, bool* used_knob = nullptr)`（line 71）仅本文件 2 处调用；`vfs_kshell_view_root_init` / `_stdio_init` / `_init` 已返回负 errno（`-ENOMEM/-EINVAL` 等）。
+`read_knob(const char* key, u64 def, int lo, int hi, bool* used_knob = nullptr)`（line 71）仅本文件 2 处调用；`vfs_kshell_view_root_init` / `_stdio_init` / `_init` 已返回负 errno（`-ENOMEM/-EINVAL` 等）。
 
 - 引入 `struct knob_bounds { int lo; int hi; };`（语义：boot.cfg 旋钮合法范围）；
-- 签名 `uint64_t read_knob(const char* key, uint64_t def, knob_bounds bounds, bool* used_knob = nullptr)`（4 参数）；
+- 签名 `u64 read_knob(const char* key, u64 def, knob_bounds bounds, bool* used_knob = nullptr)`（4 参数）；
 - 调用点：`vfs.kshell.max_pages` 传 `{1, KNOB_HI}` + `&acclaim_from_knob`；`max_inodes` 传 `{1, KNOB_HI}`；非法值 WARNING 与缺省回退逐字不变；
 - 其余函数参数/长度合规，不拆文件。
 
@@ -434,17 +434,17 @@ struct vfs_path_buf {
 
 ## 10. `src/vfs/writeback.cpp`（357 行：`wb_collect_locked` 5 参数）
 
-`wb_collect_locked(content_host_t* host, uint64_t t_hi, uint64_t* cursor, wb_snap* out, uint32_t cap)`（line 49）是匿名 namespace 内部 helper，仅 `vfs_host_writeback_range` 1 处调用；`vfs_host_*` 接口已返回负 errno（`-EINVAL/-EIO/-EFAULT/-EOPNOTSUPP` 等）且有契约注释。
+`wb_collect_locked(content_host_t* host, u64 t_hi, u64* cursor, wb_snap* out, u32 cap)`（line 49）是匿名 namespace 内部 helper，仅 `vfs_host_writeback_range` 1 处调用；`vfs_host_*` 接口已返回负 errno（`-EINVAL/-EIO/-EFAULT/-EOPNOTSUPP` 等）且有契约注释。
 
 - 定义本文件内批量快照结构：
   ```cpp
   struct wb_batch {
       wb_snap  items[kWritebackBatch];
-      uint32_t count;
+      u32 count;
   };
   ```
-- 签名改 `uint32_t wb_collect_locked(content_host_t* host, uint64_t t_hi, uint64_t* cursor, wb_batch* batch)`（4 参数；`cap` 唯一实参就是 `kWritebackBatch`，由结构容量固定）。
-- 调用点改栈上 `wb_batch batch{};` → `uint32_t n = wb_collect_locked(host, t_hi, &cursor, &batch);`；`c.order()>18`、`real_address==0`、dirty/writeback 过滤、pin++、cursor 前进与早停语义逐字不变；
+- 签名改 `u32 wb_collect_locked(content_host_t* host, u64 t_hi, u64* cursor, wb_batch* batch)`（4 参数；`cap` 唯一实参就是 `kWritebackBatch`，由结构容量固定）。
+- 调用点改栈上 `wb_batch batch{};` → `u32 n = wb_collect_locked(host, t_hi, &cursor, &batch);`；`c.order()>18`、`real_address==0`、dirty/writeback 过滤、pin++、cursor 前进与早停语义逐字不变；
 - 其余 `vfs_host_evict_chunk` / `vfs_host_writeback_range` / `msync` / `note_writable` 参数 ≤4 且无长度/嵌套违规，不重构。
 
 **Commit**：C11（参数收敛）`vfs/writeback: wb_collect_locked 收敛批量快照结构`。  

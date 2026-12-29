@@ -18,12 +18,12 @@ Phase 3b 的典型工作单元：
 ```cpp
 // conjunc_GSs — 10 行
 {
-    uint64_t total_bytes = header->logical_processor_count * GS_COMPLEX_STRIDE;
-    uint64_t npg = total_bytes >> 12;
+    u64 total_bytes = header->logical_processor_count * GS_COMPLEX_STRIDE;
+    u64 npg = total_bytes >> 12;
     phyaddr_t pbase = page_allocator::available_meminterval_probe_keep(npg, 12);
     // 此处可能漏 pages_set ← 真发生了
     vaddr_t vbase = va_alloc_up(total_bytes, 12);
-    ksetmem_8((void*)(uint64_t)pbase, 0, total_bytes);
+    ksetmem_8((void*)(u64)pbase, 0, total_bytes);
     iv.arch_info.conjunc_GSs = { ... };
     kmmu->map({vbase, pbase, total_bytes}, KSPACE_RW_ACCESS);
 }
@@ -51,9 +51,9 @@ probe_keep → pages_set(kernel_persisit) → map → 返回 vm_interval
 // 每条 = 一个要持久分配并映射的物理区间
 struct init_resource_entry {
     const char*     name;           // 调试/日志用
-    uint64_t        npages;         // 页数
-    uint8_t         align_log2;     // 对齐（通常 12）
-    uint64_t        access;         // KSPACE_RW_ACCESS / KSPACE_RX_ACCESS
+    u64        npages;         // 页数
+    u8         align_log2;     // 对齐（通常 12）
+    u64        access;         // KSPACE_RW_ACCESS / KSPACE_RX_ACCESS
     bool            need_clear;     // 是否需要 memset 清零
     bool            need_zero_va;   // 提前知道 VA？
     vaddr_t         fixed_va;       // 固定 VA（need_zero_va=true 时有效）
@@ -83,7 +83,7 @@ void phase_3b_alloc_all(kernel_mmu* kmmu, const init_resource_entry table[], int
         page_allocator::pages_set({pa, e->npages << 12}, kernel_persisit);  // ← 框架保证
         vaddr_t va = e->fixed_va ? e->fixed_va : va_alloc_up(e->npages << 12, e->align_log2);
         kmmu->map({pa, va, e->npages << 12}, e->access);
-        if (e->need_clear) ksetmem_8((void*)(uint64_t)pa, 0, e->npages << 12);
+        if (e->need_clear) ksetmem_8((void*)(u64)pa, 0, e->npages << 12);
         *e->out = vm_interval(va >> 12, pa >> 12, e->npages, e->access);
         bsp_kout << "[R3B] " << e->name << ": pa=" << pa << " va=" << va << kendl;
     }
@@ -135,13 +135,13 @@ Phase 4.5 (自裁+CR3+GDT)   → 需要程序化逻辑
 ```cpp
 // 最小分配抽象：probe_keep + pages_set + map 打包
 vm_interval alloc_and_map(
-    kernel_mmu* kmmu, uint64_t npages, uint32_t align_log2,
-    vaddr_t vbase, uint64_t access, bool need_clear)
+    kernel_mmu* kmmu, u64 npages, u32 align_log2,
+    vaddr_t vbase, u64 access, bool need_clear)
 {
     phyaddr_t pbase = page_allocator::available_meminterval_probe_keep(npages, align_log2);
     page_allocator::pages_set({pbase, npages << 12}, page_state_t::kernel_persisit);
     kmmu->map({pbase, vbase, npages << 12}, access);
-    if (need_clear) ksetmem_8((void*)(uint64_t)pbase, 0, npages << 12);
+    if (need_clear) ksetmem_8((void*)(u64)pbase, 0, npages << 12);
     return { .vpn = vbase >> 12, .ppn = pbase >> 12, .npages = npages, .access = access };
 }
 ```
@@ -152,7 +152,7 @@ Phase 3b 从：
 phyaddr_t pbase = page_allocator::available_meminterval_probe_keep(npg, 12);
 // pages_set 容易忘
 vaddr_t vbase = va_alloc_up(total_bytes, 12);
-ksetmem_8((void*)(uint64_t)pbase, 0, total_bytes);
+ksetmem_8((void*)(u64)pbase, 0, total_bytes);
 iv.arch_info.conjunc_GSs = { .vpn = vbase >> 12, .ppn = pbase >> 12, .npages = npg, .access =  KSPACE_RW_ACCESS };
 kmmu->map({vbase, pbase, total_bytes}, KSPACE_RW_ACCESS);
 ```

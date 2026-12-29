@@ -36,7 +36,7 @@
 | # | 内容 |
 |---|---|
 | 1 | `rx_slot_ring_t` 增加 `task* consumer`（单消费者等待槽） |
-| 2 | `head/tail` 从 `uint32_t` 升为 `uint64_t`（`block_if_equal_slot` 的谓词是 `uint64_t*`，且单调游标不担心回绕） |
+| 2 | `head/tail` 从 `u32` 升为 `u64`（`block_if_equal_slot` 的谓词是 `u64*`，且单调游标不担心回绕） |
 | 3 | `rx_slot_wait()`：锁内判空 → `block_if_equal_slot(&lock, &consumer, &head, tail, wait_other)` |
 | 4 | `rx_drain()`：入槽成功时在**同一把锁**内取走 `consumer`，出锁后 `bq_flush_pending` |
 | 5 | ISR：`rx_drain` 报告「唤醒了消费者」→ 返回调度 token（与 TXDW 回收同路径） |
@@ -58,8 +58,8 @@
 ```cpp
 struct rx_slot_ring_t {
     // … D1 的 meta[] / buf[] / depth / stride / 计数 …
-    uint64_t head;        // 生产者（ISR）单调游标
-    uint64_t tail;        // 消费者（作业线程）单调游标
+    u64 head;        // 生产者（ISR）单调游标
+    u64 tail;        // 消费者（作业线程）单调游标
     task*    consumer;    // D2：唯一等待者；D1 恒 nullptr
     spinlock_cpp_t lock;  // 保护槽内容 + head/tail + 计数 + consumer
 };

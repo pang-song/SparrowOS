@@ -68,20 +68,20 @@ r8169_device_v1_t：5 个 sink 槽（arp / ipv4 / ipv6 / spdb / other）
 
 ```cpp
 namespace net {
-struct rx_frame_view_t { const uint8_t* data; uint16_t len; uint16_t ethertype;
-                         uint16_t vlan_tci; uint8_t flags; };
-enum class rx_class_t : uint8_t { arp, ipv4, ipv6, spdb, other, count };
-struct rx_sink_ops { uint32_t (*deliver)(void*, const rx_frame_view_t*);
+struct rx_frame_view_t { const u8* data; u16 len; u16 ethertype;
+                         u16 vlan_tci; u8 flags; };
+enum class rx_class_t : u8 { arp, ipv4, ipv6, spdb, other, count };
+struct rx_sink_ops { u32 (*deliver)(void*, const rx_frame_view_t*);
                      void (*quiesce)(void*); };
-struct frame_descriptor_t { phyaddr_t frame_base; uint16_t len; };
+struct frame_descriptor_t { phyaddr_t frame_base; u16 len; };
 
 class device {
 public:
     virtual const char* name() const = 0;
     virtual bool ready() const = 0;
-    virtual bool station_mac(uint8_t out[6]) const = 0;
+    virtual bool station_mac(u8 out[6]) const = 0;
     virtual bool link_up() const = 0;
-    virtual uint32_t link_speed_mbps() const = 0;
+    virtual u32 link_speed_mbps() const = 0;
     virtual bool link_full_duplex() const = 0;
 
     virtual loc_code_t rx_start() = 0;
@@ -90,10 +90,10 @@ public:
     virtual loc_code_t rx_sink_register(rx_class_t, const rx_sink_ops*, void*) = 0;
     virtual loc_code_t rx_sink_unregister(rx_class_t) = 0;
 
-    virtual loc_code_t send_frame_async(frame_descriptor_t*, uint16_t,
-                                        uint64_t* out_token) = 0;
-    virtual loc_code_t tx_wait_on(uint64_t token) = 0;
-    virtual uint16_t tx_free_slots() = 0;
+    virtual loc_code_t send_frame_async(frame_descriptor_t*, u16,
+                                        u64* out_token) = 0;
+    virtual loc_code_t tx_wait_on(u64 token) = 0;
+    virtual u16 tx_free_slots() = 0;
 };
 }
 ```
@@ -112,8 +112,8 @@ namespace r8169_rx {   // 兼容壳：全部是 net:: 的别名
 using rx_class_t      = net::rx_class_t;
 using rx_frame_view_t = net::rx_frame_view_t;
 using rx_sink_ops     = net::rx_sink_ops;
-inline constexpr uint32_t kRxClassCount = net::kRxClassCount;
-inline constexpr uint32_t kRxSinkWoke   = net::kRxSinkWoke;
+inline constexpr u32 kRxClassCount = net::kRxClassCount;
+inline constexpr u32 kRxSinkWoke   = net::kRxSinkWoke;
 }
 
 loc_code_t r8169_rx_sink_register(r8169_rx::rx_class_t,
@@ -123,7 +123,7 @@ loc_code_t r8169_rx_sink_unregister(r8169_rx::rx_class_t);
 // 设备对象
 loc_code_t rx_start();
 loc_code_t rx_stop();
-uint32_t   rx_drain(bool* woke_out = nullptr);   // ISR 专用
+u32   rx_drain(bool* woke_out = nullptr);   // ISR 专用
 ```
 
 ### 2.2 历史名字怎么处理

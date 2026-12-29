@@ -77,27 +77,27 @@ borrow_count   u32  4
 
 ```cpp
 namespace ummu::chunk_meta {
-inline constexpr uint64_t kOrderShift = 0;
-inline constexpr uint64_t kOrderBits  = 6;
-inline constexpr uint64_t kOrderMask  =
+inline constexpr u64 kOrderShift = 0;
+inline constexpr u64 kOrderBits  = 6;
+inline constexpr u64 kOrderMask  =
     ((1ull << kOrderBits) - 1) << kOrderShift;          // [0:5]
 
-inline constexpr uint64_t kStateShift = 6;
-inline constexpr uint64_t kStateBits  = 6;
-inline constexpr uint64_t kStateMask  =
+inline constexpr u64 kStateShift = 6;
+inline constexpr u64 kStateBits  = 6;
+inline constexpr u64 kStateMask  =
     ((1ull << kStateBits) - 1) << kStateShift;          // [6:11]
 
-inline constexpr uint64_t kFlagShift  = 12;
-inline constexpr uint64_t kFlagBits   = 12;
-inline constexpr uint64_t kFlagMask   =
+inline constexpr u64 kFlagShift  = 12;
+inline constexpr u64 kFlagBits   = 12;
+inline constexpr u64 kFlagMask   =
     ((1ull << kFlagBits) - 1) << kFlagShift;            // [12:23]
 
-inline constexpr uint64_t kReservedShift = 24;
-inline constexpr uint64_t kReservedMask  = ~0ull << kReservedShift; // [24:63] must stay 0
+inline constexpr u64 kReservedShift = 24;
+inline constexpr u64 kReservedMask  = ~0ull << kReservedShift; // [24:63] must stay 0
 } // namespace ummu::chunk_meta
 
 namespace ummu {
-enum class chunk_state : uint8_t {
+enum class chunk_state : u8 {
     resident = 0,
     swapped  = 1,
     faulting = 2,
@@ -105,15 +105,15 @@ enum class chunk_state : uint8_t {
 };
 
 namespace chunk_flags {
-inline constexpr uint16_t kDirty     = 1u << 0; // 逻辑 bit 0 -> 字位 12
-inline constexpr uint16_t kWriteback = 1u << 1; // 逻辑 bit 1 -> 字位 13
-inline constexpr uint16_t kUptodate  = 1u << 2; // 逻辑 bit 2 -> 字位 14
-inline constexpr uint16_t kAccessed  = 1u << 3; // 逻辑 bit 3 -> 字位 15
-inline constexpr uint16_t kDetached  = 1u << 4; // 逻辑 bit 4 -> 字位 16
-inline constexpr uint16_t kUsedMask  =
+inline constexpr u16 kDirty     = 1u << 0; // 逻辑 bit 0 -> 字位 12
+inline constexpr u16 kWriteback = 1u << 1; // 逻辑 bit 1 -> 字位 13
+inline constexpr u16 kUptodate  = 1u << 2; // 逻辑 bit 2 -> 字位 14
+inline constexpr u16 kAccessed  = 1u << 3; // 逻辑 bit 3 -> 字位 15
+inline constexpr u16 kDetached  = 1u << 4; // 逻辑 bit 4 -> 字位 16
+inline constexpr u16 kUsedMask  =
     kDirty | kWriteback | kUptodate | kAccessed | kDetached;
-inline constexpr uint16_t kReservedMask =
-    static_cast<uint16_t>(0x0FFFu & ~kUsedMask); // 逻辑 bit 5..11 保留，恒 0
+inline constexpr u16 kReservedMask =
+    static_cast<u16>(0x0FFFu & ~kUsedMask); // 逻辑 bit 5..11 保留，恒 0
 } // namespace chunk_flags
 } // namespace ummu
 
@@ -121,23 +121,23 @@ struct chunk {
     /* 元数据字。仅允许本结构的访问器读写；调用方禁止直接碰 raw_meta。
      * 默认值 0 = order 0 / state resident(0) / flags 0。
      * 布局 [0:5] order, [6:11] state, [12:23] flags, [24:63] 保留=0。 */
-    uint64_t raw_meta = 0;
+    u64 raw_meta = 0;
 
-    uint64_t real_address = 0;
-    uint32_t map_count    = 0;
-    uint32_t pin_count    = 0;
-    uint32_t borrow_count = 0;
+    u64 real_address = 0;
+    u32 map_count    = 0;
+    u32 pin_count    = 0;
+    u32 borrow_count = 0;
 
-    constexpr uint8_t order() const noexcept
+    constexpr u8 order() const noexcept
     {
-        return static_cast<uint8_t>(
+        return static_cast<u8>(
             (raw_meta & ummu::chunk_meta::kOrderMask) >>
             ummu::chunk_meta::kOrderShift);
     }
-    constexpr void set_order(uint8_t order) noexcept
+    constexpr void set_order(u8 order) noexcept
     {
         raw_meta = (raw_meta & ~ummu::chunk_meta::kOrderMask) |
-                   ((static_cast<uint64_t>(order) <<
+                   ((static_cast<u64>(order) <<
                      ummu::chunk_meta::kOrderShift) &
                     ummu::chunk_meta::kOrderMask);
     }
@@ -151,41 +151,41 @@ struct chunk {
     constexpr void set_state(ummu::chunk_state s) noexcept
     {
         raw_meta = (raw_meta & ~ummu::chunk_meta::kStateMask) |
-                   ((static_cast<uint64_t>(s) <<
+                   ((static_cast<u64>(s) <<
                      ummu::chunk_meta::kStateShift) &
                     ummu::chunk_meta::kStateMask);
     }
 
-    constexpr uint16_t flags() const noexcept
+    constexpr u16 flags() const noexcept
     {
-        return static_cast<uint16_t>(
+        return static_cast<u16>(
             (raw_meta & ummu::chunk_meta::kFlagMask) >>
             ummu::chunk_meta::kFlagShift);
     }
-    constexpr bool has_flag(uint16_t flag) const noexcept
+    constexpr bool has_flag(u16 flag) const noexcept
     {
         return (flags() & flag) != 0;
     }
-    constexpr void add_flag(uint16_t flag) noexcept
+    constexpr void add_flag(u16 flag) noexcept
     {
-        raw_meta |= (static_cast<uint64_t>(flag) <<
+        raw_meta |= (static_cast<u64>(flag) <<
                      ummu::chunk_meta::kFlagShift) &
                     ummu::chunk_meta::kFlagMask;
     }
-    constexpr void clear_flag(uint16_t flag) noexcept
+    constexpr void clear_flag(u16 flag) noexcept
     {
-        raw_meta &= ~((static_cast<uint64_t>(flag) <<
+        raw_meta &= ~((static_cast<u64>(flag) <<
                        ummu::chunk_meta::kFlagShift) &
                       ummu::chunk_meta::kFlagMask);
     }
-    constexpr void set_flag(uint16_t flag, bool on) noexcept
+    constexpr void set_flag(u16 flag, bool on) noexcept
     {
         if (on) add_flag(flag); else clear_flag(flag);
     }
 };
 
 static_assert(sizeof(chunk) == 32, "chunk packed layout changed");
-static_assert(sizeof(chunk*) <= sizeof(uint64_t),
+static_assert(sizeof(chunk*) <= sizeof(u64),
               "chunk.real_address cannot hold a source chunk pointer");
 static_assert(ummu::chunk_meta::kOrderMask == 0x3Full, "order bit range drift");
 static_assert(ummu::chunk_meta::kStateMask == 0xFC0ull, "state bit range drift");
@@ -237,23 +237,23 @@ template <typename T>
 class XArray {
 public:
     // 显式键插入；key 单位为树索引（page_index 负责把字节偏移 >> 12）。
-    bool insert(T* entry, uint64_t key, unsigned order);
+    bool insert(T* entry, u64 key, unsigned order);
 
     // 查找覆盖 index 的 entry；out_key 返回该 entry 的起始 key（多 order 为起点）。
-    T* find(uint64_t index) const;
-    T* find_with_key(uint64_t index, uint64_t* out_key) const;
+    T* find(u64 index) const;
+    T* find_with_key(u64 index, u64* out_key) const;
 
     // 按起点 key 删整块；返回被摘下的 entry。
-    T* erase(uint64_t index);
+    T* erase(u64 index);
 
     template <typename Fn>
-    void for_each(Fn fn) const;              // fn(uint64_t entry_start_key, T&)
+    void for_each(Fn fn) const;              // fn(u64 entry_start_key, T&)
 
     template <typename Fn>
-    void for_each_range(uint64_t start, uint64_t len, Fn fn) const; // 同上
+    void for_each_range(u64 start, u64 len, Fn fn) const; // 同上
 
     void clear();
-    uint64_t nr_entries() const;
+    u64 nr_entries() const;
     bool empty() const;
     unsigned height() const;
 };
@@ -265,7 +265,7 @@ public:
 - `for_each` 回调收到的 key 是 entry 的**起始索引**（`walk()` 里现有 `entry_start` 变量）；多 order 的 sibling 槽不会重复回调；`for_each_range` 命中范围内任意索引时，回调仍传 entry 起始 key（不是请求的 start）。
 - 回调允许在内部 delete entry（现有 XArray 契约）；回调返回后不再解引用 entry；key 按值传递，删除 entry 不影响 key。
 - `find_with_key` 必须返回 entry 起始索引；沿路径下降时记录 `base`，若命中 sibling 用 head 槽计算 `entry_start = base + (head << node->shift)`。找不到返回 `nullptr`，且不修改 `*out_key`（或设为 0，二选一并写注释；调用方不得依赖 miss 时的值）。
-- `xarray_test.cpp` 迁移为 `XArray<rec>`：所有 `insert(&r, order)` 改为 `insert(&r, r.key, order)`；回调签名改为 `(uint64_t key, rec& r)`（用不到 key 也要显式接收）；原有测试断言全绿。
+- `xarray_test.cpp` 迁移为 `XArray<rec>`：所有 `insert(&r, order)` 改为 `insert(&r, r.key, order)`；回调签名改为 `(u64 key, rec& r)`（用不到 key 也要显式接收）；原有测试断言全绿。
 
 ### 3.3 目标 `page_index_t` API
 
@@ -273,32 +273,32 @@ public:
 
 ```cpp
 struct page_index_t {
-    chunk* find(uint64_t off);
-    const chunk* find(uint64_t off) const;
+    chunk* find(u64 off);
+    const chunk* find(u64 off) const;
 
     /* 返回覆盖 off 的 chunk，并把该 entry 的实际起始字节偏移写入 *out_off。
      * off 参数与 out_off 均为字节偏移；out_off 指向 chunk 基址（4K 对齐）。 */
-    chunk* find_with_key(uint64_t off, uint64_t* out_off);
-    const chunk* find_with_key(uint64_t off, uint64_t* out_off) const;
+    chunk* find_with_key(u64 off, u64* out_off);
+    const chunk* find_with_key(u64 off, u64* out_off) const;
 
     /* 插入：off 必须是 4K 对齐的 chunk 基址；c->order() 参与多 index 覆盖。
      * 失败（键冲突/分配失败/非法对齐）返回 false，树不变。 */
-    bool insert(uint64_t off, chunk* c);
+    bool insert(u64 off, chunk* c);
 
-    chunk* erase(uint64_t off);
+    chunk* erase(u64 off);
     void clear();
-    uint64_t nr_entries() const;
+    u64 nr_entries() const;
 
     /* 回调参数：chunk 起始字节偏移（已由 key << 12 换算），chunk&。返回 false 提前停止。 */
     template <typename Fn> void for_each(Fn fn);
-    template <typename Fn> void for_each_range(uint64_t start, uint64_t len, Fn fn);
-    bool has_conflict(uint64_t off, unsigned order) const;
+    template <typename Fn> void for_each_range(u64 start, u64 len, Fn fn);
+    bool has_conflict(u64 off, unsigned order) const;
 };
 ```
 
 注意：
 
-- `for_each` / `for_each_range` 所有现有调用方都必须改成新回调签名 `(uint64_t off, chunk& c)`；不要保留旧单参数重载，避免遗漏或默默丢 key。
+- `for_each` / `for_each_range` 所有现有调用方都必须改成新回调签名 `(u64 off, chunk& c)`；不要保留旧单参数重载，避免遗漏或默默丢 key。
 - 插入后再修改 `c->order()` 是禁止的（XArray 键覆盖范围会与树槽不符）；需要改 order 必须先 erase 再 insert。
 - `content_host_tree()` 布局约定与 `content_tree` 内联不变；`page_index_t` 仍不自带锁，调用方持 `content_host_t::lock`。
 - 可保留 `find(off)` 为 `find_with_key(off, nullptr)` 的薄包装。
@@ -311,9 +311,9 @@ struct page_index_t {
 
 1. `c->state` / `c.state` 读 → `c->state()` / `c.state()`。
 2. `c->state = x` → `c->set_state(ummu::chunk_state::x)`；旧枚举 `UMMU_CHUNK_RESIDENT / SWAPPED / FAULTING / BORROWED` 分别换成 `ummu::chunk_state::resident / swapped / faulting / borrowed`。
-3. `c->order` / `c.order` 读 → `c->order()` / `c.order()`；赋值 → `c->set_order(0)` / `c->set_order(static_cast<uint8_t>(o))` 等。
+3. `c->order` / `c.order` 读 → `c->order()` / `c.order()`；赋值 → `c->set_order(0)` / `c->set_order(static_cast<u8>(o))` 等。
 4. `nc->set_in_window_off(off); ... pages.insert(nc);` → 删除 set 调用，改为 `pages.insert(off, nc);`。
-5. `pages.for_each([&](chunk& c) { ... })` → `pages.for_each([&](uint64_t off, chunk& c) { ... })`；`erase(c.in_window_off())` 改为收集/使用 `off`（或 `keys[i]`）。
+5. `pages.for_each([&](chunk& c) { ... })` → `pages.for_each([&](u64 off, chunk& c) { ... })`；`erase(c.in_window_off())` 改为收集/使用 `off`（或 `keys[i]`）。
 6. `chunk_cmp` / `chunk_key` / `in_window_pfn` / `in_window_off` / `set_in_window_off` 全仓最终零残留（`grep` 验收见 §9）。
 7. 不得顺手改其他无关字段类型/命名；不改 `real_address` / `map_count` / `pin_count` / `borrow_count` 语义。
 
@@ -334,27 +334,27 @@ struct page_index_t {
 当前关键位置与改法（按符号定位，行号会随改动漂移）：
 
 - `retire_chunk()`：`c->state == UMMU_CHUNK_RESIDENT` → `c->state() == ummu::chunk_state::resident`；`c->order` 两次读 → `c->order()`。
-- `pure_mem_release()`：`tree.pages.for_each([&](chunk& c) { ... })` → 新回调 `(uint64_t off, chunk& c)`（off 不使用，显式 `(void)off;` 防警告）；`retire_chunk(&c, true)` 在回调里 delete c 是现有允许行为；key 是值，不影响删除安全。
+- `pure_mem_release()`：`tree.pages.for_each([&](chunk& c) { ... })` → 新回调 `(u64 off, chunk& c)`（off 不使用，显式 `(void)off;` 防警告）；`retire_chunk(&c, true)` 在回调里 delete c 是现有允许行为；key 是值，不影响删除安全。
 - `pure_mem_chunk_load_or_found()`：
   - `hit->state` → `hit->state()`；
-  - `new chunk{}` 后删除 `set_in_window_off(base)`；`c->set_order(static_cast<uint8_t>(o)); c->set_state(ummu::chunk_state::resident);`
+  - `new chunk{}` 后删除 `set_in_window_off(base)`；`c->set_order(static_cast<u8>(o)); c->set_state(ummu::chunk_state::resident);`
   - `p->tree.pages.insert(c)` → `p->tree.pages.insert(base, c)`。
 - `ummu_chunk_put()`（**关键语义点**）：
   - 当前靠 `pages.find(c->in_window_off())` 判断 BORROWED alias 是否已从树摘除；
   - 改为检查 `c->has_flag(ummu::chunk_flags::kDetached)`（见 §6）。条件变为：`c->state()==borrowed && pin_count==0 && map_count==0 && c->has_flag(kDetached)`。
   - 不允许再通过 chunk 自身取 offset 查树。
 - `ummu_faultin_page()`：`c->order` → `c->order()`；`c->state` → `c->state()`；`req->c` 等字段不变；对 `borrow_map_commit` 回调签名保持现状（实现侧改用 detached flag，见 §6）。
-- `ummu_host_scan_resident()`：`pages.for_each_range(scan_from, off_hi - scan_from, [&](uint64_t off, chunk& c) { ... })`；删除 `const uint64_t off = c.in_window_off();`，直接使用回调的 `off`；`c.order`/`c.state` 用访问器；`out[n].off = off` 语义不变。
-- `host_unmap_collect_locked()`：回调 `(uint64_t c_lo, chunk& c)`，几何用 `c_lo` / `c.order()` / `c.state()`；写入 `t.chunk_off = c_lo`。
+- `ummu_host_scan_resident()`：`pages.for_each_range(scan_from, off_hi - scan_from, [&](u64 off, chunk& c) { ... })`；删除 `const u64 off = c.in_window_off();`，直接使用回调的 `off`；`c.order`/`c.state` 用访问器；`out[n].off = off` 语义不变。
+- `host_unmap_collect_locked()`：回调 `(u64 c_lo, chunk& c)`，几何用 `c_lo` / `c.order()` / `c.state()`；写入 `t.chunk_off = c_lo`。
 - `ummu_host_unmap_range_filtered()` 的计数 lambda（约在 1114 附近）：同样用回调 key 做 `c_lo` 与 `c.order()`。
 - `ummu_interval_unmap_range()`：这里当前把 `chunk` **按值拷贝**到 `chunk batch[]`（用于锁外快照）。去掉自带 offset 后，必须改成带键快照，例如：
   ```cpp
-  struct interval_chunk_snap { uint64_t off; chunk c; };
+  struct interval_chunk_snap { u64 off; chunk c; };
   interval_chunk_snap batch[kIntervalChunkBatch];
-  tree->pages.for_each([&](uint64_t off, chunk& c) { ... batch[n++] = {off, c}; ... });
+  tree->pages.for_each([&](u64 off, chunk& c) { ... batch[n++] = {off, c}; ... });
   ```
   geometry 用 `batch[i].off` 和 `batch[i].c.order()`；`unmap_sub_chunk_map_count(host, c_lo, cleared)` 仍用 `c_lo`（现为 key）。
-- `ummu_proxy_sweep_holes()`：遍历回调 `(uint64_t off, chunk& c)`；收集 `victims` 同时收集 `victim_keys`；`proxy_rmap_covers(host, off)`；erase 用对应 key；如摘除的是 BORROWED，按 §6 在锁内置 `kDetached`（即便随后锁外走 `retire_borrowed` 也保持不变量）。
+- `ummu_proxy_sweep_holes()`：遍历回调 `(u64 off, chunk& c)`；收集 `victims` 同时收集 `victim_keys`；`proxy_rmap_covers(host, off)`；erase 用对应 key；如摘除的是 BORROWED，按 §6 在锁内置 `kDetached`（即便随后锁外走 `retire_borrowed` 也保持不变量）。
 
 ### 4.5 `src/vfs/private_file.cpp`
 
@@ -367,13 +367,13 @@ struct page_index_t {
   - `pf->tree.pages.insert(alias)` → `insert(off, alias)`。
   - `alias->borrow_count = 0; map_count = 0; pin_count = 0;` 保留（flags 默认 0）。
 - `private_file_drop_borrowed_range()`：
-  - 遍历回调 `(uint64_t c_lo, chunk& c)`，`c.order()`；收集 `victims[]` 时同时收集 `keys[]`；`erase(keys[i])`。
+  - 遍历回调 `(u64 c_lo, chunk& c)`，`c.order()`；收集 `victims[]` 时同时收集 `keys[]`；`erase(keys[i])`。
   - 对 `pin_count != 0 || map_count != 0` 的延迟退休 alias，在锁内 `c->add_flag(ummu::chunk_flags::kDetached)`（必须在 host.lock 内）；立即归还/删除的 alias 加不加均可，为统一也可加。
 - `private_file_load_impl()`：
   - 删除 `nc->set_in_window_off(off)`，改 `nc->set_state(resident); nc->set_order(0);`
   - `pf->tree.pages.insert(nc)` → `insert(off, nc)`。
 - `private_file_release()`：
-  - 遍历回调 `(uint64_t key, chunk& c)`，收集 `batch[]` 与 `batch_keys[]`；erase 用 `batch_keys[i]`。
+  - 遍历回调 `(u64 key, chunk& c)`，收集 `batch[]` 与 `batch_keys[]`；erase 用 `batch_keys[i]`。
   - 延迟退休 BORROWED（pin/map 非零）锁内置 `kDetached`；释放 RESIDENT 计算 `kPageSize << c->order()`。
   - 注意 `pf->tree.pages.clear()` 前所有 chunk 已摘；不依赖 chunk 偏移。
 - `private_file_retire_borrowed()`：状态用访问器；不需要 offset；不变更 detached 语义（记录随后 delete）。
@@ -386,7 +386,7 @@ struct page_index_t {
   - `nc->set_state(resident); nc->set_order(0);`；`pf->tree.pages.insert(off, nc)`。
   - **回滚细节**：提交路径先 `erase(off)` 再 `insert(nc)`；若 `insert(nc)` 失败要 `insert(cur)` 把 alias 放回，此时不得给 `cur` 置 `kDetached`；只有在 `insert(nc)` 成功、alias 真正离树后才在锁内按延迟退休路径给 `cur` 置 `kDetached`（见 `retire_detached_alias_locked` 改造）。
 - `private_file_premap_borrow()`（约 1264 行）：
-  - 原用 `sc->in_window_off()` 计算 `c_lo`；`ummu_resident_snap` 已有 `snaps[i].off`（`ummu.h:281`），改为 `const uint64_t c_lo = snaps[i].off;`；`sc->state()/order()`。
+  - 原用 `sc->in_window_off()` 计算 `c_lo`；`ummu_resident_snap` 已有 `snaps[i].off`（`ummu.h:281`），改为 `const u64 c_lo = snaps[i].off;`；`sc->state()/order()`。
   - `ummu_chunk_put` 消费扫描 pin 的路径不变。
 - 其余 `find()` 调用：`find()` 仍返回覆盖 off 的 `chunk*`，状态访问器替换即可；若需要精确起点（当前仅上述两处）用 `find_with_key`。
 
@@ -403,8 +403,8 @@ struct page_index_t {
 - 所有 `state`/`order` 访问器替换；`find_pin_locked`、`tmpfs_chunk_get`、`release_chunk`、`pages_write` 状态检查。
 - `tmpfs_chunk_get()`：删除 `nc->set_in_window_off(page_off)`；`nc->set_order(0); nc->set_state(resident);`；`ino->tree.pages.insert(nc)`（within_size 与普通分支两处）→ `insert(page_off, nc)`。
 - `erase_chunks_ge()` / `erase_chunks_in()`：
-  - 回调 `(uint64_t off, chunk& c)`；比较 `off < start_off` / `off ∈ [start,end)`；
-  - 增加本地 `uint64_t keys[kEraseBatch/ cap]`，收集 `out[i]=&c`, `keys[i]=off`；随后 `out[i] = ino->tree.pages.erase(keys[i])`（函数签名目前返回 chunk*，保持；调用方只在 out 里用 chunk*）。注意 cap 是参数，可用固定局部数组并断言 cap ≤ kEraseBatch/相应上限；或改签名同时输出 keys；选择最小改动且不越界，文档要求明确：使用 `uint64_t key` 数组大小与 out/ cap 一致（按调用点 cap 最大 `kEraseBatch=16`）。
+  - 回调 `(u64 off, chunk& c)`；比较 `off < start_off` / `off ∈ [start,end)`；
+  - 增加本地 `u64 keys[kEraseBatch/ cap]`，收集 `out[i]=&c`, `keys[i]=off`；随后 `out[i] = ino->tree.pages.erase(keys[i])`（函数签名目前返回 chunk*，保持；调用方只在 out 里用 chunk*）。注意 cap 是参数，可用固定局部数组并断言 cap ≤ kEraseBatch/相应上限；或改签名同时输出 keys；选择最小改动且不越界，文档要求明确：使用 `u64 key` 数组大小与 out/ cap 一致（按调用点 cap 最大 `kEraseBatch=16`）。
 - `zero_range` / `tmpfs_read/write` 等只按 `page_off` find，不依赖 chunk offset；只需访问器替换。
 - `tmpfs_fallocate` / `tmpfs_truncate` 等状态访问器替换。
 
@@ -449,7 +449,7 @@ struct page_index_t {
 | `src/ummu/ummu.cpp`（`ummu_chunk_put`） | `find(c->in_window_off())` 判 orphan | 检查 `kDetached` flag |
 | `src/ummu/ummu.cpp`（`ummu_host_scan_resident`） | 回调里 `c.in_window_off()` 赋 `out[n].off` | 直接用遍历 key `off` |
 | `src/ummu/ummu.cpp`（`host_unmap_collect_locked`、filtered count） | `c.in_window_off()` 算 `c_lo` | 直接用遍历 key |
-| `src/ummu/ummu.cpp`（`ummu_interval_unmap_range`） | 按值 `chunk batch[]` + `c.in_window_off()` | 改为 `{uint64_t off; chunk c;}` 快照结构 |
+| `src/ummu/ummu.cpp`（`ummu_interval_unmap_range`） | 按值 `chunk batch[]` + `c.in_window_off()` | 改为 `{u64 off; chunk c;}` 快照结构 |
 | `src/ummu/ummu.cpp`（`ummu_proxy_sweep_holes`） | `proxy_rmap_covers(c.in_window_off())` + erase | 遍历 key + keys 数组 |
 | `tests/host/premap_resident_host_test.cpp` / `s3a_borrow_host_test.cpp` | 测试遍历/erase | 同上按 key |
 

@@ -187,8 +187,8 @@ struct phy_ctx;                      // mdic 句柄 + page 缓存 + phy_addr + S
 
 struct family_ops {
     // 分页读/写：PCH 的实现内部持 SWFLAG，82574 直接 MDIC
-    loc_code_t (*read_reg)(phy_ctx&, uint32_t page, uint32_t reg, uint16_t*);
-    loc_code_t (*write_reg)(phy_ctx&, uint32_t page, uint32_t reg, uint16_t);
+    loc_code_t (*read_reg)(phy_ctx&, u32 page, u32 reg, u16*);
+    loc_code_t (*write_reg)(phy_ctx&, u32 page, u32 reg, u16);
     // 生命周期
     loc_code_t (*prepare)(phy_ctx&);        // PCH: gate/ULP/SMBus/LANPHYPC/K1；82574: 空
     loc_code_t (*reset)(phy_ctx&);          // pulse + cfg_done；82574 只需延时
@@ -196,9 +196,9 @@ struct family_ops {
 };
 
 struct family_profile {
-    uint16_t              device_ids[4];
+    u16              device_ids[4];
     device::mac_type      mac;
-    uint32_t              phy_ids[3];   // 82574: 0x01410CB1；PCH: 0x015400A0
+    u32              phy_ids[3];   // 82574: 0x01410CB1；PCH: 0x015400A0
     const family_ops*     ops;
 };
 ```

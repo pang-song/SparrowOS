@@ -150,9 +150,9 @@ dev_tools/spdb/
 struct link {
     virtual int  fd() const = 0;
     virtual bool open(std::string* err) = 0;
-    virtual int  recv(uint8_t* buf, size_t cap) = 0;      // >0 字节数，0 = 无帧
-    virtual int  send(const uint8_t* buf, size_t len) = 0;
-    virtual bool local_mac(uint8_t out[6]) = 0;           // 不可知 → false
+    virtual int  recv(u8* buf, size_t cap) = 0;      // >0 字节数，0 = 无帧
+    virtual int  send(const u8* buf, size_t len) = 0;
+    virtual bool local_mac(u8 out[6]) = 0;           // 不可知 → false
     virtual int  mtu() const = 0;                         // 0 = 未知
     virtual bool carrier() const = 0;                     // 本机侧物理链路（可选）
 };

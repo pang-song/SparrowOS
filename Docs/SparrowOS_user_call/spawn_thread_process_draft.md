@@ -28,7 +28,7 @@
 | D4 | **exit(60) 先落地线程语义** | 只把**调用线程**置 zombie；退出码记在该线程；**最后一个线程退出**才宣布 `process` zombie（§7） |
 | D5 | **exit_group(231) 走 terminate 骨架** | 单线程等价 `exit`；多线程向同组广播 terminate pending（机制见 `user_terminate_signal_draft.md`，§7.4）；完整 signal 仍属后续能力代 |
 | D6 | **调用号 0x1020** | class 1 SHADOW；不借废弃号、不用超大号（§2） |
-| D7 | **签名冻结** | `int sparrow_thread_spawn(const struct thread_ctx*, uint32_t flags)` 不变；只追加字段 |
+| D7 | **签名冻结** | `int sparrow_thread_spawn(const struct thread_ctx*, u32 flags)` 不变；只追加字段 |
 
 ---
 
@@ -51,7 +51,7 @@
 
 ```c
 // nr = 0x1020, class 1 SHADOW
-int sparrow_thread_spawn(const struct thread_ctx* ctx, uint32_t flags);
+int sparrow_thread_spawn(const struct thread_ctx* ctx, u32 flags);
 ```
 
 - **旧进程原语**（`0x1021 sparrow_process_spawn`）本轮不动，仍按后面的能力代推进。
@@ -82,16 +82,16 @@ clear_child_tid`，且会随内部重构变成 ABI break。**定义稳定结构�
 
 ```c
 struct thread_ctx {
-    uint64_t rip;              // 必填，user canonical
-    uint64_t rsp;              // 必填，user canonical 且落在已映射区
-    uint64_t fs_base;          // TLS；0 合法；非 0 在 user 区
-    uint64_t gs_base;          // 用户 GS base；0 合法；非 0 在 user 区（0.1 已支持）
-    uint64_t clear_child_tid;  // 0 = 无；线程退出时清零 + futex 唤醒
-    uint64_t rax, rbx, rcx, rdx, rsi, rdi, rbp;
-    uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
-    uint32_t flags;            // SPAWN_DETACHED / SPAWN_IMMEDIATE（§3.7）
-    uint32_t reserved;         // 必须 0
-    uint64_t cpu_mask;         // 创建期 CPU 亲和掩码（偏移 168；0 = 不限制）
+    u64 rip;              // 必填，user canonical
+    u64 rsp;              // 必填，user canonical 且落在已映射区
+    u64 fs_base;          // TLS；0 合法；非 0 在 user 区
+    u64 gs_base;          // 用户 GS base；0 合法；非 0 在 user 区（0.1 已支持）
+    u64 clear_child_tid;  // 0 = 无；线程退出时清零 + futex 唤醒
+    u64 rax, rbx, rcx, rdx, rsi, rdi, rbp;
+    u64 r8, r9, r10, r11, r12, r13, r14, r15;
+    u32 flags;            // SPAWN_DETACHED / SPAWN_IMMEDIATE（§3.7）
+    u32 reserved;         // 必须 0
+    u64 cpu_mask;         // 创建期 CPU 亲和掩码（偏移 168；0 = 不限制）
 };
 ```
 
@@ -224,12 +224,12 @@ FPU 状态是**执行产物**，不是创建参数。用户态没有合法理由
 ```c
 struct process {
     // 身份
-    uint64_t pid;              // = leader 的 tid（保留旧语义）
-    uint64_t tgid;             // 线程组 id；v1 等于 pid
+    u64 pid;              // = leader 的 tid（保留旧语义）
+    u64 tgid;             // 线程组 id；v1 等于 pid
     task*    leader;           // 原 main_task；线程组首线程
     // 线程集合
     task*    threads;          // 侵入式链表（或固定上限数组，见 §11）
-    uint32_t thread_count;     // 原子；0 → process zombie
+    u32 thread_count;     // 原子；0 → process zombie
     // 地址空间
     AddressSpace* as;          // 引用计数由线程持有（§5.3）
     ...

@@ -32,9 +32,9 @@ warm reset (0xCF9, bit1=0) 后，DRAM 内容是否保持不变？
 ```c
 // 位于物理地址 0x500
 struct panic_mailbox {
-    uint64_t signature;           // "SPRW_PN\0"
-    uint32_t chain_head_page;     // 链表首节点所在的 4K 页号
-    uint32_t chain_node_count;    // 链表节点总数
+    u64 signature;           // "SPRW_PN\0"
+    u32 chain_head_page;     // 链表首节点所在的 4K 页号
+    u32 chain_node_count;    // 链表节点总数
 };
 ```
 
@@ -46,15 +46,15 @@ panic 时从 pages_arr 扫描 FREE 状态的物理页，写入节点结构。每
 
 ```c
 struct panic_chain_node {
-    uint64_t signature;           // "CHAIN_NODE" 魔数
-    uint32_t next_page;          // 下一个节点的 4K 页号（0=末尾）
-    uint32_t cpu_id;             // 这个节点描述的 PT buffer 所属 CPU
-    uint64_t pt_buf_phys;        // PT buffer 的物理基址
-    uint64_t pt_buf_size;        // PT buffer 分配大小
-    uint64_t pt_write_offset;    // Panic 时 PT 写到了 buffer 的哪个偏移
-    uint64_t pt_status;          // IA32_RTIT_STATUS 的快照
-    uint64_t tsc_at_panic;       // Panic 时刻的 TSC
-    uint8_t  reserved[3968];     // 填满整个 4K 页
+    u64 signature;           // "CHAIN_NODE" 魔数
+    u32 next_page;          // 下一个节点的 4K 页号（0=末尾）
+    u32 cpu_id;             // 这个节点描述的 PT buffer 所属 CPU
+    u64 pt_buf_phys;        // PT buffer 的物理基址
+    u64 pt_buf_size;        // PT buffer 分配大小
+    u64 pt_write_offset;    // Panic 时 PT 写到了 buffer 的哪个偏移
+    u64 pt_status;          // IA32_RTIT_STATUS 的快照
+    u64 tsc_at_panic;       // Panic 时刻的 TSC
+    u8  reserved[3968];     // 填满整个 4K 页
 } __attribute__((packed));
 ```
 
@@ -67,7 +67,7 @@ struct panic_chain_node {
 `src/include/memory/all_pages_arr.h` 定义的 `page_state_t` 需要新增两个状态：
 
 ```c
-enum page_state_t : uint8_t {
+enum page_state_t : u8 {
     // ... 现有状态 ...
 
     PAGE_STATE_PT_TRACE   = 0x0A,  // 正常运行时 FPA 分配 PT buffer 的页
@@ -114,8 +114,8 @@ void pt_trace_init() {
     }
 
     // 2. 在 FREE 页上构建链表
-    uint16_t node_count = cpu_count + 1; // CPU buffer 节点 + 一个总元数据节点
-    uint32_t head_page = scan_free_pages_and_write_chain(pt_bufs, cpu_count);
+    u16 node_count = cpu_count + 1; // CPU buffer 节点 + 一个总元数据节点
+    u32 head_page = scan_free_pages_and_write_chain(pt_bufs, cpu_count);
 
     // 3. 将 pages_arr 中 PT_TRACE 页改为 PT_SAVED
     //    (可选：标记已回收，防下次 panic 新数据覆盖)
@@ -140,18 +140,18 @@ void pt_trace_init() {
 #### `scan_free_pages_and_write_chain` 细节
 
 ```c
-uint32_t scan_free_pages_and_write_chain(
-    pt_buf_info* bufs, uint16_t cpu_count)
+u32 scan_free_pages_and_write_chain(
+    pt_buf_info* bufs, u16 cpu_count)
 {
-    uint32_t prev_page = 0;
-    uint32_t head_page = 0;
+    u32 prev_page = 0;
+    u32 head_page = 0;
 
     // 先写总元数据节点（CPU0 PT buffer 信息 + panic 上下文切换）
     // 然后写每个 CPU 的节点
 
     for (int i = 0; i < cpu_count + 1; i++) {
         // 从 pages_arr 找一个 FREE 页
-        uint64_t free_pa = find_free_page();
+        u64 free_pa = find_free_page();
         if (free_pa == 0) break; // 没有 FREE 页了 → 中断链
 
         auto* node = (panic_chain_node*)PA(free_pa);
@@ -208,7 +208,7 @@ void check_and_rescue_panic() {
     console_printf("=== Previous Panic Detected! Rescuing PT Trace... ===\n");
 
     // 2. 遍历链表
-    uint32_t page = mb->chain_head_page;
+    u32 page = mb->chain_head_page;
     for (int i = 0; i < mb->chain_node_count && page; i++) {
         auto* node = (panic_chain_node*)PA(page << 12);
         if (node->signature != 0x434841494E5F4E44)

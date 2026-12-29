@@ -8,7 +8,7 @@
 
 KernelSpacePgsMemMgr gKspacePgsMemMgr;
 
-extern "C" uint8_t _pgtb_heap_lma;
+extern "C" u8 _pgtb_heap_lma;
 /**
  * @brief 
  * 
@@ -54,7 +54,7 @@ void KernelSpacePgsMemMgr::pgtb_heap_mgr_t::free(phyaddr_t addr)
     if(addr&PAGE_OFFSET_MASK[0]){
         kputsSecure("KernelSpacePgsMemMgr::pgtb_heap_mgr_t::free:not aligned addr");
     }
-    uint64_t index=(addr-heap_base)>>12;
+    u64 index=(addr-heap_base)>>12;
     if((index>>9)>255)kputsSecure("KernelSpacePgsMemMgr::pgtb_heap_mgr_t::free:out_of_range");
     setbit_entry1bit_width(&maps[index>>9],false,index&511ULL);
 }
@@ -66,7 +66,7 @@ void KernelSpacePgsMemMgr::pgtb_heap_mgr_t::clear(phyaddr_t addr)
 
 void KernelSpacePgsMemMgr::Init()
 {
-    uint64_t cr4_tmp;
+    u64 cr4_tmp;
     PgCBtb_query_func[0] = &KernelSpacePgsMemMgr::PgCBtb_lv0_entry_query;
 PgCBtb_query_func[1] = &KernelSpacePgsMemMgr::PgCBtb_lv1_entry_query;
 PgCBtb_query_func[2] = &KernelSpacePgsMemMgr::PgCBtb_lv2_entry_query;
@@ -92,7 +92,7 @@ PgCBtb_construct_func[4] = &KernelSpacePgsMemMgr::PgCBtb_lv4_entry_construct;
      else rootlv4PgCBtb=new PgControlBlockHeader;
      pgtb_heap_ptr=new pgtb_heap_mgr_t;
      phy_memDescriptor* phy_memDesTb=gBaseMemMgr.getGlobalPhysicalMemoryInfo();
-     uint64_t entryCount=gBaseMemMgr.getRootPhysicalMemoryDescriptorTableEntryCount();
+     u64 entryCount=gBaseMemMgr.getRootPhysicalMemoryDescriptorTableEntryCount();
     cache_strategy_table.value=0x407050600070106;
     kernel_sapce_PCID=0;
      for(int i=0;i<entryCount;i++)
@@ -154,7 +154,7 @@ remap_op:
      }
      
 }
-const inline   uint16_t pagesnum_to_max_entry_count(uint64_t num_of_4kbpgs)
+const inline   u16 pagesnum_to_max_entry_count(u64 num_of_4kbpgs)
 {
     return num_of_4kbpgs>4096?4096:num_of_4kbpgs;
 }
@@ -178,7 +178,7 @@ KernelSpacePgsMemMgr::phymemSegsSubMgr_t::phymemSegsSubMgr_t()
 
                 phyaddr_t seg_base = (scan_index==scan_start) ? 0x100000 : scan_index->PhysicalStart;
                 phyaddr_t seg_end = scan_index->PhysicalStart + scan_index->NumberOfPages * 0x1000;
-                uint64_t seg_size = (seg_end - seg_base) >> 12;
+                u64 seg_size = (seg_end - seg_base) >> 12;
                 
                 allocatable_mem_seg[allocatable_mem_seg_count].base = seg_base;
                 allocatable_mem_seg[allocatable_mem_seg_count].size_in_numof4kbpgs = seg_size;
@@ -226,7 +226,7 @@ void KernelSpacePgsMemMgr::phymemSegsSubMgr_t::Init()
 
                 phyaddr_t seg_base = (scan_index==scan_start) ? 0x100000 : scan_index->PhysicalStart;
                 phyaddr_t seg_end = scan_index->PhysicalStart + scan_index->NumberOfPages * 0x1000;
-                uint64_t seg_size = (seg_end - seg_base) >> 12;
+                u64 seg_size = (seg_end - seg_base) >> 12;
                 
                 allocatable_mem_seg[allocatable_mem_seg_count].base = seg_base;
                 allocatable_mem_seg[allocatable_mem_seg_count].size_in_numof4kbpgs = seg_size;
@@ -257,7 +257,7 @@ void KernelSpacePgsMemMgr::phymemSegsSubMgr_t::Init()
 int KernelSpacePgsMemMgr::PgCBtb_lv4_entry_construct(phyaddr_t addr, pgflags flags, phyaddr_t mapped_phyaddr)
 {
     int status=0;
-    uint64_t lv4_index=(addr&lineaddr_index_filters::PML5_INDEX_MASK_lv4)>>48;
+    u64 lv4_index=(addr&lineaddr_index_filters::PML5_INDEX_MASK_lv4)>>48;
     lv4_index=cpu_pglv==5?lv4_index:0;
     flags.pg_lv=4;
     rootlv4PgCBtb[lv4_index].flags = flags;
@@ -280,8 +280,8 @@ int KernelSpacePgsMemMgr::PgCBtb_lv4_entry_construct(phyaddr_t addr, pgflags fla
 int KernelSpacePgsMemMgr::PgCBtb_lv3_entry_construct(phyaddr_t addr, pgflags flags,phyaddr_t mapped_phyaddr)
 {
 
-    uint16_t lv3_index=(addr&lineaddr_index_filters:: PML4_INDEX_MASK_lv3)>>39;
-    uint64_t lv4_index=(addr&lineaddr_index_filters:: PML5_INDEX_MASK_lv4)>>48;
+    u16 lv3_index=(addr&lineaddr_index_filters:: PML4_INDEX_MASK_lv3)>>39;
+    u64 lv4_index=(addr&lineaddr_index_filters:: PML5_INDEX_MASK_lv4)>>48;
     PgCBlv4header* lv4_PgCBHeader = cpu_pglv == 5 ? &rootlv4PgCBtb[lv4_index] : rootlv4PgCBtb;
     pgflags higher_uninitialized_entry_flags;
     higher_uninitialized_entry_flags.is_exist=1;
@@ -321,9 +321,9 @@ int KernelSpacePgsMemMgr::PgCBtb_lv3_entry_construct(phyaddr_t addr, pgflags fla
 int KernelSpacePgsMemMgr::PgCBtb_lv2_entry_construct(phyaddr_t addr, pgflags flags,phyaddr_t mapped_phyaddr)
 {
 
-    uint16_t lv2_index=(addr&lineaddr_index_filters:: PDPT_INDEX_MASK_lv2)>>30;
-    uint16_t lv3_index=(addr&lineaddr_index_filters:: PML4_INDEX_MASK_lv3)>>39;
-    uint64_t lv4_index=(addr&lineaddr_index_filters:: PML5_INDEX_MASK_lv4)>>48;
+    u16 lv2_index=(addr&lineaddr_index_filters:: PDPT_INDEX_MASK_lv2)>>30;
+    u16 lv3_index=(addr&lineaddr_index_filters:: PML4_INDEX_MASK_lv3)>>39;
+    u64 lv4_index=(addr&lineaddr_index_filters:: PML5_INDEX_MASK_lv4)>>48;
     int status=0;
     PgCBlv4header* lv4_PgCBHeader = cpu_pglv == 5 ? &rootlv4PgCBtb[lv4_index] : rootlv4PgCBtb;
     pgflags higher_uninitialized_entry_flags;
@@ -383,10 +383,10 @@ int KernelSpacePgsMemMgr::PgCBtb_lv2_entry_construct(phyaddr_t addr, pgflags fla
 int KernelSpacePgsMemMgr::PgCBtb_lv1_entry_construct(phyaddr_t addr, pgflags flags,phyaddr_t mapped_phyaddr)
 {
 
-    uint16_t lv1_index=(addr&lineaddr_index_filters:: PD_INDEX_MASK_lv1)>>21;
-    uint16_t lv2_index=(addr&lineaddr_index_filters:: PDPT_INDEX_MASK_lv2)>>30;
-    uint16_t lv3_index=(addr&lineaddr_index_filters:: PML4_INDEX_MASK_lv3)>>39;
-    uint64_t lv4_index=(addr&lineaddr_index_filters:: PML5_INDEX_MASK_lv4)>>48;
+    u16 lv1_index=(addr&lineaddr_index_filters:: PD_INDEX_MASK_lv1)>>21;
+    u16 lv2_index=(addr&lineaddr_index_filters:: PDPT_INDEX_MASK_lv2)>>30;
+    u16 lv3_index=(addr&lineaddr_index_filters:: PML4_INDEX_MASK_lv3)>>39;
+    u64 lv4_index=(addr&lineaddr_index_filters:: PML5_INDEX_MASK_lv4)>>48;
     int status=0;
     PgCBlv4header* lv4_PgCBHeader = cpu_pglv == 5 ? &rootlv4PgCBtb[lv4_index] : rootlv4PgCBtb;
     pgflags higher_uninitialized_entry_flags;
@@ -462,11 +462,11 @@ int KernelSpacePgsMemMgr::PgCBtb_lv1_entry_construct(phyaddr_t addr, pgflags fla
 int KernelSpacePgsMemMgr::PgCBtb_lv0_entry_construct(phyaddr_t addr, pgflags flags,phyaddr_t mapped_phyaddr)
 {
     int status=0;
-    uint16_t lv0_index=(addr&lineaddr_index_filters:: PT_INDEX_MASK_lv0)>>12;
-    uint16_t lv1_index=(addr&lineaddr_index_filters:: PD_INDEX_MASK_lv1)>>21;
-    uint16_t lv2_index=(addr&lineaddr_index_filters:: PDPT_INDEX_MASK_lv2)>>30;
-    uint16_t lv3_index=(addr&lineaddr_index_filters:: PML4_INDEX_MASK_lv3)>>39;
-    uint64_t lv4_index=(addr&lineaddr_index_filters:: PML5_INDEX_MASK_lv4)>>48;
+    u16 lv0_index=(addr&lineaddr_index_filters:: PT_INDEX_MASK_lv0)>>12;
+    u16 lv1_index=(addr&lineaddr_index_filters:: PD_INDEX_MASK_lv1)>>21;
+    u16 lv2_index=(addr&lineaddr_index_filters:: PDPT_INDEX_MASK_lv2)>>30;
+    u16 lv3_index=(addr&lineaddr_index_filters:: PML4_INDEX_MASK_lv3)>>39;
+    u64 lv4_index=(addr&lineaddr_index_filters:: PML5_INDEX_MASK_lv4)>>48;
     pgflags higher_uninitialized_entry_flags;
     higher_uninitialized_entry_flags.is_exist=1;
     higher_uninitialized_entry_flags.is_atom=0;
@@ -558,8 +558,8 @@ int KernelSpacePgsMemMgr::construct_pgsbasedon_phy_memDescriptor(phy_memDescript
     int status;
     PHY_MEM_TYPE type = (PHY_MEM_TYPE)memDescriptor.Type;
     phyaddr_t base = memDescriptor.PhysicalStart;
-    uint64_t numof_4kbgs = memDescriptor.NumberOfPages;
-    uint64_t seg_flags = memDescriptor.Attribute;
+    u64 numof_4kbgs = memDescriptor.NumberOfPages;
+    u64 seg_flags = memDescriptor.Attribute;
     phyaddr_t end_addr = base + numof_4kbgs * PAGE_SIZE_IN_LV[0] ; // 结束地址是最后一个字节的地址
     phyaddr_t scan_addr;
     phymem_pgs_queue* queue =KernelSpacePgsMemMgr:: seg_to_queue(base,numof_4kbgs * PAGE_SIZE_IN_LV[0]);

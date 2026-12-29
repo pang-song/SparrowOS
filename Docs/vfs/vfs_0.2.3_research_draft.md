@@ -53,12 +53,12 @@
 #### (a) 引用对象与生命周期（零锁原子，新增字段）
 
 1. **`AddressSpace` 增加回收引用**（与线程 `refcount` 分开，避免把 kswapd 计入线程数）：
-   - `uint32_t reclaim_refs`（atomic）+ `bool reclaim_dying`（atomic，或单 bit 与 refs 打包）。
+   - `u32 reclaim_refs`（atomic）+ `bool reclaim_dying`（atomic，或单 bit 与 refs 打包）。
    - `bool as_try_get_reclaim(AddressSpace* as)`：CAS 检查 `!dying` 后 `reclaim_refs++`；`void as_put_reclaim(AddressSpace* as)`：原子 `--`。
    - `as_begin_destroy(AddressSpace* as)`：置 `dying=true`，此后新回收引用失败。
    - `process_release_resources` 在 step 0（摘登记树之后）置 `dying`；在 step 1 逐 interval 拆除之后、step 2 `purge/delete AS` 之前，线程态等待 `reclaim_refs == 0`（`kthread_yield()` 有界让出，不持任何锁）。因为现有顺序是先删 AS 再删 vm，**把 vm 的 delete 留到 AS 的 drain 之后且仍在 AS 引用存在期间不销毁 vm**，回收引用同时锚住 AS 与 vm。
 2. **`process_vm_table` 与 `binding_t` 不可变回指**：
-   - `binding_t` 增加 `process_vm_table* owner_vm`（在 bind/split 创建节点时填，之后不变；split 右节点继承同一个 `owner_slot`）与 `uint64_t bind_id`（全局单调 64 位，`vm.lock` 内分配，不复用；split 新建右节点取新 id、整体搬移节点保留/更新几何时递增一个版本也可）。
+   - `binding_t` 增加 `process_vm_table* owner_vm`（在 bind/split 创建节点时填，之后不变；split 右节点继承同一个 `owner_slot`）与 `u64 bind_id`（全局单调 64 位，`vm.lock` 内分配，不复用；split 新建右节点取新 id、整体搬移节点保留/更新几何时递增一个版本也可）。
    - 这样 `host.lock` 内读 `binding.owner_vm` 不依赖 `owner_interval`（split 会改 `owner_interval`，不能在只持 host.lock 时读）。`owner_vm->address_space` 在进程创建后不再变。
    - 采集时在 `host.lock` 内观察到 `binding` 仍在 `rmap`，即可安全读取 `owner_vm` 并原子 `as_try_get_reclaim(vm->address_space)`：因为 teardown 只有在 `ummu_unbind_all` 从 `rmap` 摘掉该节点之后才会走到 AS/vm 销毁；若已置 `dying` 则 `as_try_get_reclaim` 直接失败并跳过。
 3. **宿主/页保活**：
@@ -75,23 +75,23 @@
 struct ummu_rmap_snap {
     AddressSpace*    as        = nullptr;
     process_vm_table* vm       = nullptr;  // 已持有 AS 回收引用
-    uint64_t         bind_id   = 0;        // 版本/身份复核键
-    uint64_t         vbase     = 0;
-    uint64_t         host_off  = 0;
-    uint64_t         bytes     = 0;
-    uint64_t         vpn       = 0;        // 与目标 chunk 子区间交集后的首 vpn
-    uint64_t         ppn       = 0;        // RESIDENT real_address / BORROWED chunk_phys_base
-    uint64_t         npages    = 0;        // 4K 页数
+    u64         bind_id   = 0;        // 版本/身份复核键
+    u64         vbase     = 0;
+    u64         host_off  = 0;
+    u64         bytes     = 0;
+    u64         vpn       = 0;        // 与目标 chunk 子区间交集后的首 vpn
+    u64         ppn       = 0;        // RESIDENT real_address / BORROWED chunk_phys_base
+    u64         npages    = 0;        // 4K 页数
     pgaccess         prot{};               // interval 权限模板
-    uint8_t          is_borrowed = 0;      // UMMU_UNMAP_BORROWED/OWNED/ALL 分类来源
+    u8          is_borrowed = 0;      // UMMU_UNMAP_BORROWED/OWNED/ALL 分类来源
 };
 // 返回 >=0 条数；*cursor 输入/输出为“上一批最后 bind_id”（首批传 0）；
 // cap==0 或 host/out 空 -EINVAL；不分配任何堆内存。
 int ummu_host_rmap_snapshot(content_host_t* host,
-                            uint64_t chunk_off, uint64_t chunk_bytes,
+                            u64 chunk_off, u64 chunk_bytes,
                             ummu_unmap_chunk_filter_t filter,
-                            uint64_t* cursor,
-                            ummu_rmap_snap* out, uint32_t cap);
+                            u64* cursor,
+                            ummu_rmap_snap* out, u32 cap);
 ```
 
 实现语义：
@@ -169,10 +169,10 @@ int ummu_host_rmap_snapshot(content_host_t* host,
 ```cpp
 struct content_tree {
     // ... 既有字段 ...
-    uint8_t      reclaim_policy = 0;   // 0=未定；publish 前定值，之后只读
-    uint64_t     page_seq = 0;         // 等待谓词代次；由 page_wait.lock 保护
+    u8      reclaim_policy = 0;   // 0=未定；publish 前定值，之后只读
+    u64     page_seq = 0;         // 等待谓词代次；由 page_wait.lock 保护
     task_wait_queue page_wait;         // 每树一把等待队列；锁实体名 = page_wait.lock
-    uint64_t     clock_cursor_off = 0; // R3：4K 对齐 host 偏移
+    u64     clock_cursor_off = 0; // R3：4K 对齐 host 偏移
 };
 ```
 
@@ -187,7 +187,7 @@ struct content_tree {
 ```cpp
 // 等待者（线程态，可睡眠；调用方不得持 host.lock / 任何 IF=0 锁）
 for (;;) {
-    uint64_t snap;
+    u64 snap;
     {
         spinlock_interrupt_about_guard g(tree->page_wait.lock);
         snap = tree->page_seq;
@@ -281,7 +281,7 @@ for (;;) {
 ### R3.1 游标字段与 XArray 语义
 
 - `page_index_t` 后端是 `Ktemplats::XArray<chunk>`，键 = 页号（`off>>12`），多页 entry 覆盖 `[key, key+2^order)`，`for_each_range(start, len)` 交出 entry 起始字节偏移（`page_index.h:91-101`）。XArray 遍历期间**不得 insert/erase**（`xarray.h` 头注），所有树操作由 `host.lock` 串行。
-- 建议 `content_tree` 新增 **`uint64_t clock_cursor_off`（4K 对齐 host 字节偏移，0 表示从头）**；在 `host.lock` 内由公共 CLOCK helper 读写，不另设锁（`host.lock` 已保护）。可选保留 `uint32_t clock_round`/`bool` 用于空转判定，但不是必须：每轮扫描返回 `scanned_chunks/reclaimed_pages` 给外部决定跳树。
+- 建议 `content_tree` 新增 **`u64 clock_cursor_off`（4K 对齐 host 字节偏移，0 表示从头）**；在 `host.lock` 内由公共 CLOCK helper 读写，不另设锁（`host.lock` 已保护）。可选保留 `u32 clock_round`/`bool` 用于空转判定，但不是必须：每轮扫描返回 `scanned_chunks/reclaimed_pages` 给外部决定跳树。
 - **前进语义**（并发 erase/insert 下）：
   - helper 从 `tree->clock_cursor_off` 开始调用 `pages.for_each_range(cursor, UINT64_MAX - cursor)`（XArray 用饱和 end；实际范围亦可截到宿主窗口/最大页号）。
   - 对每个访问到的 chunk：先检查 `c_hi = c_lo + (4096<<order) <= cursor` 的旧覆盖项直接跳过；一轮处理至多 `batch_chunks` 个；无论跳过/选中/跳过 busy，游标都推进到 `max(cursor, c_hi)`（**绝不停在同一 entry 造成死循环**）；若本批在游标后无更多 entry，置 `clock_cursor_off = 0` 回到头（下一轮）。
@@ -315,8 +315,8 @@ for (;;) {
 
 ```cpp
 // 每页 A/D 结果位，out_bits[i]:
-inline constexpr uint8_t PTE_AD_ACCESSED = 1u << 0;
-inline constexpr uint8_t PTE_AD_DIRTY    = 1u << 1;
+inline constexpr u8 PTE_AD_ACCESSED = 1u << 0;
+inline constexpr u8 PTE_AD_DIRTY    = 1u << 1;
 
 // 扫描 [vpn, vpn+npages) 中 present 4K leaf PTE，清除 A 和/或 D 位，
 // 记录被清位的 vpn 与位掩码。cap 满停在“下一条有 A 或 D 的 PTE”之前
@@ -327,10 +327,10 @@ inline constexpr uint8_t PTE_AD_DIRTY    = 1u << 1;
 // 出 AS 写锁后对已清位的连续 vpn 区间调用 invalidate_low_half_range
 // （本地刷新 + 定向 shootdown 等全部 ACK）；调用方线程态 IF=1、不得持
 // 任何 IF=0 自旋锁（含 host.lock）。
-int AddressSpace::scan_clear_pte_ad(uint64_t vpn, uint64_t npages,
-                                    uint64_t* out_vpns, uint8_t* out_bits,
-                                    uint32_t cap, uint64_t* cursor,
-                                    uint32_t* out_count);
+int AddressSpace::scan_clear_pte_ad(u64 vpn, u64 npages,
+                                    u64* out_vpns, u8* out_bits,
+                                    u32 cap, u64* cursor,
+                                    u32* out_count);
 ```
 
 语义要点：
@@ -344,10 +344,10 @@ int AddressSpace::scan_clear_pte_ad(uint64_t vpn, uint64_t npages,
 
 ```cpp
 struct ummu_pte_ad_stat {
-    uint64_t scanned_pages = 0;   // 扫过的 present 4K PTE 页数
-    uint64_t accessed_pages = 0;  // 收割到 A=1 的页数（含已合并但重复置位）
-    uint64_t dirty_pages = 0;     // 收割到 D=1 的页数
-    uint64_t updated_chunks = 0;  // 回写 kAccessed/kDirty 的 chunk 次数
+    u64 scanned_pages = 0;   // 扫过的 present 4K PTE 页数
+    u64 accessed_pages = 0;  // 收割到 A=1 的页数（含已合并但重复置位）
+    u64 dirty_pages = 0;     // 收割到 D=1 的页数
+    u64 updated_chunks = 0;  // 回写 kAccessed/kDirty 的 chunk 次数
 };
 
 // 对 host 偏移区间 [off_lo, off_hi)：
@@ -361,7 +361,7 @@ struct ummu_pte_ad_stat {
 //  4) 返回 0 或首错：-EINVAL 参数；大页/AS 错误归并 -EIO（已收割位保留，部分完成）；
 //     -EIO TLB 失效失败。不分配任何堆内存（无 -ENOMEM 路径）。
 // 调用方：线程态 IF=1，不持 host.lock/i_lock/vm.lock/AS 锁；可在 kswapd/mem_wiring 调。
-int ummu_harvest_pte_ad(content_host_t* host, uint64_t off_lo, uint64_t off_hi,
+int ummu_harvest_pte_ad(content_host_t* host, u64 off_lo, u64 off_hi,
                         ummu_pte_ad_stat* stat = nullptr);
 
 // 兼容路径：现有 ummu_mark_dirty_from_ptes 可保留签名，内部复用
@@ -370,7 +370,7 @@ int ummu_harvest_pte_ad(content_host_t* host, uint64_t off_lo, uint64_t off_hi,
 ```
 
 零分配实现约束：
-- `ummu_harvest_pte_ad` 内**不得**出现 `new[]`/`operator new`/容器分配；使用固定栈数组（如 `binding_snap snaps[16]`、`uint64_t vpns[32]`、`uint8_t bits[32]`）与 `bind_id` 游标分批；rmap 变化（munmap/split）由 `vm.lock`/`host.lock` 快照与 R1 引用协议保护，不能保留 `binding_t*` 出锁。
+- `ummu_harvest_pte_ad` 内**不得**出现 `new[]`/`operator new`/容器分配；使用固定栈数组（如 `binding_snap snaps[16]`、`u64 vpns[32]`、`u8 bits[32]`）与 `bind_id` 游标分批；rmap 变化（munmap/split）由 `vm.lock`/`host.lock` 快照与 R1 引用协议保护，不能保留 `binding_t*` 出锁。
 - `BORROWED` 别名映射的 A/D 属于**源 chunk**：收割到 alias PTE 时不能只改 alias 自己；需解析 `chunk_borrow_source`，在符合既有锁序 `source.host.lock > private.host.lock` 下复核 alias 仍在树且指向同一源 chunk，再置源 chunk 的 `kAccessed/kDirty`（源 `borrow_count>0` 保活源记录；若 alias 已被并发摘除则忽略该事件）。若实现复杂，0.2.3 可在 alias 上同步保留摘要并由源回收前强制收割 alias rmap；但建议按上述源回写，避免 CLOCK 只看源树漏掉只读别名的访问。
 - 测试点（L1 假 AS）：fake AddressSpace 记录 vpn/bits/TLB 失效范围与顺序；零分配可统计 `operator new`（宿主测试桩）；大页返回 `-EOPNOTSUPP`/包装 `-EIO` 且已清位保留；cap 边界不重复不漏；并发 insert/erase 游标不回头；harvest 后 `kAccessed/kDirty` 合并与 CLOCK 清位闭环。
 
@@ -398,11 +398,11 @@ int ummu_harvest_pte_ad(content_host_t* host, uint64_t off_lo, uint64_t off_hi,
 
 ```cpp
 // 当前空闲物理页数（4K 页；原子，供水位与 meminfo 同源）
-static uint64_t get_free_pages();
-static uint64_t get_total_pages(); // = get_total_budget_bytes() >> 12
+static u64 get_free_pages();
+static u64 get_total_pages(); // = get_total_budget_bytes() >> 12
 ```
 
-- 内部 `uint64_t g_free_pages`（`__atomic_load/add/sub`，单位 4K 页）。
+- 内部 `u64 g_free_pages`（`__atomic_load/add/sub`，单位 4K 页）。
 - **初始化**：`Init()` 完成 BCB 构造、`early_alloc_close()` 后，令 `g_free_pages = get_free_bytes() >> 12`（此时 boot 单线程、与 BCB 叶子位图/账本一致）。`g_total_pages = g_all_avaliable_mem_accumulate >> 12`。
 - **更新点（必须与 BCB 实际占用/归还页数一致，而不是仅请求 size）**：
   - `alloc` 成功（`attempt_one_bcb` 返回 0 处）：`exact_alloc` 占 `(size+4095)>>12` 页；非 exact（buddy）按 `1ull << need_order` 页占整块（`size_to_order` 向上取整到 2 的幂）；成功后 `__atomic_sub_fetch` 相应页数。
@@ -421,7 +421,7 @@ static uint64_t get_total_pages(); // = get_total_budget_bytes() >> 12
 | `vm.watermark.high_pct` | int，1..99 | 20（建议值） | 同上 |
 | （约束） | 必须 `low_pct < high_pct`；若配置违反则两者都回退默认（避免 low≥high 造成抖动/不唤醒） | — | — |
 
-- 配置消费点本地计算：`low_pages = max(1, total_pages * low_pct / 100)`, `high_pages = max(low_pages+1, total_pages * high_pct / 100)`，存全局 `vm_watermark`（`uint64_t low_pages/high_pages`，只读）。若设计方要求固定页数或不同百分比，仅改两个键语义与公式，机制不变；键名/默认值列入 Open items 请设计方确认。
+- 配置消费点本地计算：`low_pages = max(1, total_pages * low_pct / 100)`, `high_pages = max(low_pages+1, total_pages * high_pct / 100)`，存全局 `vm_watermark`（`u64 low_pages/high_pages`，只读）。若设计方要求固定页数或不同百分比，仅改两个键语义与公式，机制不变；键名/默认值列入 Open items 请设计方确认。
 
 ### R4.4 FPA 低水位唤醒协议（不在 ISR 睡眠、不持 BCB 锁）
 
@@ -430,8 +430,8 @@ static uint64_t get_total_pages(); // = get_total_budget_bytes() >> 12
 ```cpp
 struct vm_pressure_wait {
     task_wait_queue q;          // 锁实体 q.lock = task_wait_queue::lock
-    uint64_t        seq = 0;    // protected by q.lock；谓词代次
-    uint64_t        low_pages, high_pages;
+    u64        seq = 0;    // protected by q.lock；谓词代次
+    u64        low_pages, high_pages;
 };
 ```
 
@@ -515,15 +515,15 @@ SHRINK:
 
 ```cpp
 struct vm_stat_snapshot {
-    uint64_t mem_total_bytes, mem_free_bytes, mem_available_bytes; // available 暂同 free（无 reclaimable 估算）
-    uint64_t swap_total_bytes, swap_free_bytes, swap_cached_bytes;
-    uint64_t cached_bytes, dirty_bytes, writeback_bytes;
-    uint64_t pswpin_pages, pswpout_pages, kswapd_steal_pages; // 4K 页累计
+    u64 mem_total_bytes, mem_free_bytes, mem_available_bytes; // available 暂同 free（无 reclaimable 估算）
+    u64 swap_total_bytes, swap_free_bytes, swap_cached_bytes;
+    u64 cached_bytes, dirty_bytes, writeback_bytes;
+    u64 pswpin_pages, pswpout_pages, kswapd_steal_pages; // 4K 页累计
 };
 void vm_stat_snapshot_read(vm_stat_snapshot* out);
 ```
 
-- 计数内部用 `uint64_t` 原子（`__atomic_fetch_add/sub`），写入点在持有相应子系统锁（`host.lock` / `swap_storage_t::lock` / `g_swap_table_lock`）的同一临界区完成；**同一字段只有一个写入口 helper**，消费侧只读快照。
+- 计数内部用 `u64` 原子（`__atomic_fetch_add/sub`），写入点在持有相应子系统锁（`host.lock` / `swap_storage_t::lock` / `g_swap_table_lock`）的同一临界区完成；**同一字段只有一个写入口 helper**，消费侧只读快照。
 - `mem_free_bytes` / `mem_total_bytes` 直接取 R4 的 `FreePagesAllocator::get_free_pages()*4096` / `get_total_budget_bytes()`（水位与 meminfo 同源，不在 vm_stat 另存一份 free）。
 - `SwapTotal/SwapFree` 可维护在 vm_stat 原子并在 storage 构造/分配/归还/销毁点同步更新（并用宿主测试与 storage 字段对账）；或查询时在 `global_swap_storages_lock` 下快照 active storage 的 `pages_count_/free_slots_`（`storage->lock` 不嵌套 global？两者皆 leaf，规则要求不嵌套；可用全局原子，避免嵌套）。建议**全局原子 + 每 storage 字段双向对账**：`SwapTotal`/`SwapFree` 的更新点在 storage 的生命周期/槽分配/归还 commit 处，测试断言等于各 storage 字段之和。
 
@@ -654,21 +654,21 @@ void vm_stat_snapshot_read(vm_stat_snapshot* out);
    * 调用方：VFS 路径解析后，线程态 IF=1，不持任何 VFS/自旋锁（回调可睡眠/做 kblk I/O）；
    * ino 带有效 VFS 引用；返回 0 成功，负 errno（-EINVAL/-ENODEV/-EOPNOTSUPP/-EBUSY/-ENOMEM/-EIO）。
    * nullptr = 该文件系统不支持 swapon（VFS 翻 -EOPNOTSUPP）。 */
-  int (*swapon)(inode_t* ino, uint64_t flags);
+  int (*swapon)(inode_t* ino, u64 flags);
   /* 0.2.3 swapoff 切片末尾追加（紧接 swapon，保持 designated initializer 兼容）：
    * 停用该 inode 背衬的 swap 窗口（全量排干换入 + 还槽 + 注销 claim）。
    * 线程态 IF=1，不持 VFS/自旋锁；flags 预留必须为 0（否则 -EINVAL）；
    * 成功 0；负 errno：-EINVAL 未启用/参数非法、-ENOMEM 预分配不足无状态改动、
    * -EBUSY 在途/并发/重试耗尽、-EIO I/O 失败已整体回滚；nullptr = 不支持（VFS 翻
    * -EOPNOTSUPP；tmpfs REG 与 swapfile over RavenFS 留 0.2.6）。 */
-  int (*swapoff)(inode_t* ino, uint64_t flags);
+  int (*swapoff)(inode_t* ino, u64 flags);
   ```
   `flags` 预留（0；未定义位 `-EINVAL`）。同步新增 `vfs_swapoff(view, path, flags)`（声明与
   inline 重载在 `open.h`，实现紧邻 `vfs_swapon`）：`s_vfs_lock(shared)` 内 walk + 取
   `i_rdev`/REG inode 引用，锁外对 `S_IFBLK` 经 `bdev_lookup_inode(i_rdev)` 取共享 bdev inode
   调 `i_op->swapoff`，对 `S_IFREG` 直调（tmpfs nullptr → `-EOPNOTSUPP`），其他类型
   `-EOPNOTSUPP`；路径不存在 `-ENOENT`、未登记 rdev `-ENODEV`、flags≠0 `-EINVAL`。
-- **路径入口**：新增 VFS 辅助 `vfs_swapon(vfs_view_t* view, const char* path, uint64_t flags)`（以及 `vfs_swapon` 内部用现有 namei/path 解析得到 dentry/inode，持有 inode 引用，不持 `i_rwsem` 调回调）。对解析结果为：
+- **路径入口**：新增 VFS 辅助 `vfs_swapon(vfs_view_t* view, const char* path, u64 flags)`（以及 `vfs_swapon` 内部用现有 namei/path 解析得到 dentry/inode，持有 inode 引用，不持 `i_rwsem` 调回调）。对解析结果为：
   - `S_IFBLK` 节点（如 `/dev/nvmexnyp3`，tmpfs mknod 节点本身 `i_op` 是 `tmpfs_inode_ops`，**不能直接调节点的 `i_op->swapon`**）：按现有 `open.cpp:189` 同路径，用节点 `i_rdev` → `bdev_lookup_inode(rdev)` 取共享 bdev inode（`bdev_inode_ops()`），再调该 inode 的 `i_op->swapon`；回调通过 `bdev_i(ino)->entry` 拿 `bdev_entry_t`/窗口。若未登记 rdev → `-ENODEV`。
   - `S_IFREG`：直接调该 inode `i_op->swapon`；0.2.3 tmpfs 未实现（nullptr → `-EOPNOTSUPP`；swapfile over RavenFS 留 0.2.6）。
   - 其他类型 → `-EINVAL/-EOPNOTSUPP`。
@@ -692,11 +692,11 @@ void vm_stat_snapshot_read(vm_stat_snapshot* out);
 - **目的**：同一 `gendisk` 坐标（LBA 单位 = `limits.logical_block_size`）下，禁止 swap 窗口与 bdev 页缓存 / RavenFS 区域/另一 swap 窗口重叠（设计 §11.7；`swap_engine.md` §8.8 方向）。
 - **结构**（零分配，侵入红黑树，节点嵌在登记项；只查重叠，**不合并区间**）：
   ```cpp
-  enum class gendisk_window_kind : uint8_t { bdev_cache=0, ravenfs=1, swap=2 };
+  enum class gendisk_window_kind : u8 { bdev_cache=0, ravenfs=1, swap=2 };
   struct gendisk_window_reg {
       Ktemplats::RBIntrusiveNode node{}; // 标准布局节点；见 RBTreeIntrusive 用法
-      uint64_t start_lba = 0;
-      uint64_t nr_lbas   = 0;
+      u64 start_lba = 0;
+      u64 nr_lbas   = 0;
       gendisk_window_kind kind = gendisk_window_kind::swap;
       void* owner = nullptr;             // bdev_entry_t*/swap_interval_index*/ravenfs mount
   };

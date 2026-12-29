@@ -37,8 +37,8 @@
 0.2.0 必须尽早有 `file_t`，因为 `file_ops` 的签名是：
 
 ```cpp
-int64_t (*read)(file_t* file, void* kbuf, uint64_t len);
-int64_t (*write)(file_t* file, const void* kbuf, uint64_t len);
+i64 (*read)(file_t* file, void* kbuf, u64 len);
+i64 (*write)(file_t* file, const void* kbuf, u64 len);
 ```
 
 没有 `file_t`，`file_ops` 无法定契约；而 `open/read/write/close` 又是 0.2.0
@@ -161,16 +161,16 @@ tmpfs_test mount / <max_pages> <max_inodes>
 ### 4.1 上下文结构
 
 ```cpp
-inline constexpr uint32_t TMPFS_TEST_MAX_FDS = 256;
+inline constexpr u32 TMPFS_TEST_MAX_FDS = 256;
 
 struct tmpfs_test_ctx {
     vfs_view_t*  view;          // 私有 view；null = 未初始化
     vfsmount_t*  root_mnt;      // 私有 view 的根挂载
     path_t       cwd;           // 命令自己的 cwd；mount / 时设为根
     file_t*      files[TMPFS_TEST_MAX_FDS]; // 下标 = fd；null = 空槽
-    uint32_t     nr_open;       // 已占用槽数
+    u32     nr_open;       // 已占用槽数
     bool         initialized;   // 根是否已显式 mount
-    uint64_t     cmd_seq;       // 调试：命令序号
+    u64     cmd_seq;       // 调试：命令序号
 };
 ```
 

@@ -76,7 +76,7 @@ boff = (1 << N) + idx;
 val = (bitmap[boff >> 6] >> (boff & 63)) & 1;
 ```
 
-注：`idx * 2` 的 bit 偏移恒为偶数（0, 2, 4, …, 62），2bit 永不跨 uint64_t 边界。
+注：`idx * 2` 的 bit 偏移恒为偶数（0, 2, 4, …, 62），2bit 永不跨 u64 边界。
 
 ---
 
@@ -127,7 +127,7 @@ order0 节点（1bit）不参与上述约束的后代检查，本身即为最细
 ### find_candidate — DFS 只读搜索
 
 ```cpp
-uint64_t find_candidate(uint8_t& base_order, int& rc);
+u64 find_candidate(u8& base_order, int& rc);
 ```
 
 DFS 从根出发，找到第一个 ≥ `base_order` 的 `NODE_FREE` 节点。**只读不写**。
@@ -143,7 +143,7 @@ DFS 从根出发，找到第一个 ≥ `base_order` 的 `NODE_FREE` 节点。**�
 ### split — 分裂
 
 ```cpp
-int split(uint8_t order, uint64_t offset, uint8_t target_order);
+int split(u8 order, u64 offset, u8 target_order);
 ```
 
 将一个 `NODE_FREE` 节点分裂到 `target_order`。**右路保留空闲**（供调用方缓存），左路递归减小 order。
@@ -160,7 +160,7 @@ while (order > target_order):
 ### order_occupy_try — 占用
 
 ```cpp
-int order_occupy_try(uint8_t order, uint64_t offset);
+int order_occupy_try(u8 order, u64 offset);
 ```
 
 将 `NODE_FREE` 节点标记为 `NODE_OCCUPIED`（或叶子 1→0）。**可重入安全**（二次调用失败）。
@@ -170,7 +170,7 @@ int order_occupy_try(uint8_t order, uint64_t offset);
 ### order_return — 归还 + 合并
 
 ```cpp
-uint8_t order_return(uint8_t order, uint64_t offset, int& rc);
+u8 order_return(u8 order, u64 offset, int& rc);
 ```
 
 归还一个已占用的块，标记为空闲，然后向上合并（Coalescing）。返回折叠后的最终 order。
@@ -182,7 +182,7 @@ uint8_t order_return(uint8_t order, uint64_t offset, int& rc);
 ### order_exist_check — 快速预判
 
 ```cpp
-bool order_exist_check(uint8_t order) const;
+bool order_exist_check(u8 order) const;
 ```
 
 O(1) free_count 查询，用于调用方快速过滤不可用的 BCB。
@@ -190,7 +190,7 @@ O(1) free_count 查询，用于调用方快速过滤不可用的 BCB。
 ### is_free — 快速验证
 
 ```cpp
-bool is_free(uint8_t order, uint64_t offset) const;
+bool is_free(u8 order, u64 offset) const;
 ```
 
 O(1) 位图读，检查 (order, offset) 处节点是否为 `NODE_FREE`。供上层缓存层做低成本命中验证。

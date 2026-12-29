@@ -89,11 +89,11 @@ struct RBIntrusiveNode {
 ```cpp
 struct timer_node {
     Ktemplats::RBIntrusiveNode rb;   // 32 B
-    uint64_t ddline_us;              // 排序主键（绝对 µs；0 只用于「未武装」的槽位）
-    uint64_t seq;                    // 排序次键（同 ddline 的 FIFO）
-    uint64_t (*func)(void*);         // 到点动作；nullptr = 占位（时间片槽位未武装）
+    u64 ddline_us;              // 排序主键（绝对 µs；0 只用于「未武装」的槽位）
+    u64 seq;                    // 排序次键（同 ddline 的 FIFO）
+    u64 (*func)(void*);         // 到点动作；nullptr = 占位（时间片槽位未武装）
     void*    ctx;                    // token
-    uint8_t  kind;                   // wake_task / timeslice / generic
+    u8  kind;                   // wake_task / timeslice / generic
     timer_node* next_due;            // 仅「已离树、尚未归还属主」期间有效（ISR 快照链）
 };
 ```
@@ -122,11 +122,11 @@ public:
 struct per_cpu_timer_base {
     deadline_queue  q;
     timer_node*     slice;        // 时间片槽位（不参与 q 的 kind 判断时可为 nullptr）
-    uint64_t        armed_us;     // 软件镜像（TSC-deadline MSR 架构上不可回读）
-    uint64_t        seq_next;
+    u64        armed_us;     // 软件镜像（TSC-deadline MSR 架构上不可回读）
+    u64        seq_next;
     // 以下为 hang 检测
-    uint32_t        nr_retries;
-    uint32_t        max_hang_us;
+    u32        nr_retries;
+    u32        max_hang_us;
 };
 
 per_cpu_timer_base& timer_base();          // 按 fast_get_processor_id() 取本核
@@ -218,10 +218,10 @@ B2 退役时一并消失。
 ## 六、C 笔：ISR 点火流程
 
 ```cpp
-uint64_t ktime::timer_isr(void* ctx)          // 注册到 local_tok.func
+u64 ktime::timer_isr(void* ctx)          // 注册到 local_tok.func
 {
     per_cpu_timer_base& b = timer_base();
-    const uint64_t now = get_microsecond_stamp();
+    const u64 now = get_microsecond_stamp();
 
     // ① 快照摘链：全部到期节点先离开树（回调期间树一致；回调可自由 insert）
     timer_node* due = nullptr;
@@ -244,8 +244,8 @@ uint64_t ktime::timer_isr(void* ctx)          // 注册到 local_tok.func
     }
 
     // ③ 重新武装 + 重试/hang 兜底
-    const uint64_t now2 = get_microsecond_stamp();
-    uint64_t next = b.next_deadline();     // min(slice->ddline_us, earliest->ddline_us)
+    const u64 now2 = get_microsecond_stamp();
+    u64 next = b.next_deadline();     // min(slice->ddline_us, earliest->ddline_us)
     if (next == 0)                        { b.cancel(); return need_resched ? SCHED : 0; }
     if (next < now2 + 10) next = now2 + 10;              // 下限
     b.arm_if_needed(next, now2);                         // 5 µs 死区

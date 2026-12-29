@@ -4,14 +4,14 @@
 2.头部结构定义：
     起始于base
     struct initramfs_header{
-    uint64_t magic;
-    uint64_t version;
-    uint64_t flags;
-    uint64_t file_entry_count;
-    uint64_t metadata_seg_offset;
-    uint64_t metadata_seg_size;
-    uint64_t data_seg_offset;
-    uint64_t data_seg_size;
+    u64 magic;
+    u64 version;
+    u64 flags;
+    u64 file_entry_count;
+    u64 metadata_seg_offset;
+    u64 metadata_seg_size;
+    u64 data_seg_offset;
+    u64 data_seg_size;
 };
     定义这个为header指针
 3.元数据结构定义：
@@ -19,9 +19,9 @@
     meta_base=base + header->metadata_seg_offset;从这个段开始的就是文件表
     格式为
     struct file_entry{
-    uint64_t file_size;
-    uint64_t file_path_in_metadata_offset;
-    uint64_t file_in_dataseg_offset;
+    u64 file_size;
+    u64 file_path_in_metadata_offset;
+    u64 file_in_dataseg_offset;
 };
 其中这个数组的项数为header->file_entry_count个
     对于任意文件表的路径，设这个文件的项为file[a],则路径的文本为
@@ -30,5 +30,5 @@
     数据段的起始位置为
     data_base=base + header->data_seg_offset;
     还是file[a],其绝对物理基址为
-    uint64_t file_base=data_base + file[a].file_in_dataseg_offset;
+    u64 file_base=data_base + file[a].file_in_dataseg_offset;
     占领[file_base,file_base+file[a].file_size)的物理地址区间

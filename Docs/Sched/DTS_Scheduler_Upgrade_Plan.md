@@ -45,9 +45,9 @@
 
 ```c
 struct {
-    uint32_t dts_timeslice_us;      // 当前分配的时间片 (μs)
-    uint8_t  cpu_stickiness;        // CPU 粘性分 (0~255, EMA)
-    uint64_t dts_sched_stamp;       // 本次开始运行的时间戳
+    u32 dts_timeslice_us;      // 当前分配的时间片 (μs)
+    u8  cpu_stickiness;        // CPU 粘性分 (0~255, EMA)
+    u64 dts_sched_stamp;       // 本次开始运行的时间戳
 };
 ```
 
@@ -316,13 +316,13 @@ vec_demux dispatch 读到 token 返回值:
 
 ```c
 struct dts_gantt_entry {
-    uint64_t tsc;                 // rdtsc
-    uint32_t tid;
-    uint16_t dts_timeslice_us;
-    uint8_t  reason : 4;          // TIMER / YIELD / BLOCK / IO_WAKE
-    uint8_t  preempt_cnt : 2;
-    uint8_t  voluntary_cnt : 2;
-    uint8_t  io_urgency : 2;
+    u64 tsc;                 // rdtsc
+    u32 tid;
+    u16 dts_timeslice_us;
+    u8  reason : 4;          // TIMER / YIELD / BLOCK / IO_WAKE
+    u8  preempt_cnt : 2;
+    u8  voluntary_cnt : 2;
+    u8  io_urgency : 2;
 };  // 16 bytes
 ```
 

@@ -44,7 +44,7 @@ class rb_map {
     V*      first();                  // 最小 key
     V*      next(V* current);         // 中序后继
     V*      last();                   // 最大 key
-    uint64_t size() const;
+    u64 size() const;
 
     // ── 特殊 ──
     K       min_key();                // 当前最小 key（用于 tid 分配策略）
@@ -87,7 +87,7 @@ wq_wake_one(qid):
 
 ```
 当前方案：    两级数组 + 位图扫描 + slot version
-RB 方案：     rb_map<uint64_t, task*> tid_map
+RB 方案：     rb_map<u64, task*> tid_map
 
 alloc_tid():
   // 方案 A：简单递增，插入映射
@@ -116,7 +116,7 @@ release_tid(tid):
 | 固定成本 | 512KB 根表常驻 | 0 |
 | 每 task 成本 | sub_table slot（64K 粒度假设） | RB node 约 32B |
 | 安全性 | slot version 防 UAF | 无 version（find 返回 nullptr） |
-| 用户态传递 | tid（uint64_t） | tid（uint64_t）不变 |
+| 用户态传递 | tid（u64） | tid（u64）不变 |
 
 **key insight：** 当前 `task_pool` 的 `get_by_tid` 是 O(1) 数组访问，RB tree 会是 O(log N)。这个函数在调度器热路径上（`wakeup_thread`、`kthread_wait` 等每步都调）。如果系统有 1000 个 task，log(1000) ≈ 10 次比较 vs 2 次数组访问——数组快但 RB tree 也不是慢得不可接受。
 
@@ -175,7 +175,7 @@ Phase 2 — wq 句柄化
   block_if_equal 参数改为 wq_id_t
 
 Phase 3 — task_pool 替换（可选）
-  rb_map<uint64_t, task*> 替代两级数组
+  rb_map<u64, task*> 替代两级数组
   砍掉 task_pool::bitmap / slot_version / subtable
   alloc_tid 变为 next_tid++ 递增
   注意：这是个大手术，不急于 Phase 3

@@ -84,7 +84,7 @@ exit_cppenter(frame):
 新函数：
 
 ```cpp
-int release_user_process(uint64_t tid);
+int release_user_process(u64 tid);
 ```
 
 语义与现有 `release_kthread(tid)`（`kthread_interfaces.cpp:714`）同形，但多释放用户资源。

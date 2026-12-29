@@ -71,10 +71,10 @@ bool         claimed(const char* driver);    // 前端已占用该驱动实例
 loc_code_t spdb_rx_slot_start(net::device* dev);
 loc_code_t spdb_rx_slot_stop();
 bool       spdb_rx_slot_ready();
-void       spdb_rx_slot_expect(uint16_t subtype);      // 0xFFFF = 不收
+void       spdb_rx_slot_expect(u16 subtype);      // 0xFFFF = 不收
 bool       spdb_rx_slot_wait();                        // 阻塞到有帧 / quiesce
 bool       spdb_rx_slot_take(spdb_frame_view_t* out);  // 非阻塞；有帧才 true
-uint32_t   spdb_rx_slot_take_busy();                   // 读走并清零
+u32   spdb_rx_slot_take_busy();                   // 读走并清零
 void       spdb_rx_slot_finish_cmd();
 spdb_rx_slot_stats_t spdb_rx_slot_stats();
 ```

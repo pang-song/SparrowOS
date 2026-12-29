@@ -256,7 +256,7 @@ gdb -q -batch -x w22_01.gdb kernel.elf w22_01.core \
 default:{
     interrupt_token_t local_tok; { ... local_tok = self->tokens[vec]; }
     if (local_tok.func) {
-        uint64_t res = local_tok.func(&local_tok);
+        u64 res = local_tok.func(&local_tok);
         x2apic::x2apic_driver::write_eoi();
         if (res & TOKEN_FLAG_MASK_TOKEN_SCHEDULE)
             resched(raw_frame);          // <<< 中断里直接 resched
@@ -268,7 +268,7 @@ default:{
 `src/arch/x86_64/core_hardwares/NVMe/NVMe_interrupts.cpp:115-122`：
 
 ```c
-uint64_t NVMe_Controller::interrupt_handle(interrupt_token_t *token){
+u64 NVMe_Controller::interrupt_handle(interrupt_token_t *token){
     ...
     dev->cq_interrupt_handler(cqid);
     return 1;                            // 1 == TOKEN_FLAG_MASK_TOKEN_SCHEDULE

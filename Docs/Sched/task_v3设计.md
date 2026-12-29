@@ -121,8 +121,8 @@ v2 认为:  内核线程 → iretq → 用户态 → 中断 → 回来继续
 class task {
     // ── 调度核心字段 ──
     task_state_t            task_state;
-    uint32_t                belonged_processor_id;
-    uint64_t                tid;
+    u32                belonged_processor_id;
+    u64                tid;
     reentrant_spinlock_cpp_t task_lock;
     task_blocked_reason_t   blocked_reason;
 
@@ -151,7 +151,7 @@ class task {
     // inline：每个 task 必然有 priv_ctx，独立分配无意义
     x64_standard_context_v2 priv_ctx;
     vaddr_t                  priv_stack_base;   // __wrapped_pgs_alloc(pages)，4K对齐，即栈顶
-    uint32_t                 priv_stack_pages;  // 总页数（含 guard page）
+    u32                 priv_stack_pages;  // 总页数（含 guard page）
     // 栈布局（高位→低位）：
     //   priv_stack_base                                              — 栈顶
     //   [priv_stack_base - 4K, priv_stack_base)                        — guard page（未映射，#PF not-present）
@@ -189,7 +189,7 @@ void task::task_event_shift(event_type_t new_event)
         return;
 
     miusecond_time_stamp_t now = ktime::get_microsecond_stamp();
-    uint64_t elapsed = now - this->current_event_start_stamp;
+    u64 elapsed = now - this->current_event_start_stamp;
 
     // ① 归帐：旧事件下台，时段写入 accumulates_bank
     this->accumulates_bank[this->current_event] += elapsed;
@@ -251,15 +251,15 @@ struct u_ctx_t {
 
     // 以下字段由内核严格管控——没有"保存"只有"加载"
     AddressSpace*           as;          // 页表（load_cr3）
-    uint32_t                xcr0_mask;
-    uint64_t                cr4_mask;
-    uint64_t                drs[8];      // DR0-DR7
+    u32                xcr0_mask;
+    u64                cr4_mask;
+    u64                drs[8];      // DR0-DR7
     vaddr_t                 gs_base;     // wrmsr(MSR_GS_BASE)
     vaddr_t                 fs_base;     // wrmsr(MSR_FS_BASE)
 
     // 以下字段是真正的"用户状态"——需要惰性保存
     void*                   xsave_area;  // new 或 __wrapped_pgs_alloc
-    uint64_t                xsave_size;
+    u64                xsave_size;
 };
 ```
 
@@ -282,10 +282,10 @@ struct vcpu_ctx_t {
 
     // 需要 VMM 手动 save/restore 的（VMCS 不自动管理）：
     void*                   guest_xsave_area;  // FPU → 惰性 XSAVEC
-    uint64_t                xsave_size;
-    uint32_t                guest_xcr0;        // XSETBV 必 VM-exit, 但需手动管
-    uint32_t                host_xcr0;
-    uint64_t                guest_kernel_gs_base; // IA32_KERNEL_GS_BASE
+    u64                xsave_size;
+    u32                guest_xcr0;        // XSETBV 必 VM-exit, 但需手动管
+    u32                host_xcr0;
+    u64                guest_kernel_gs_base; // IA32_KERNEL_GS_BASE
 
     // VM-entry/exit MSR load/store lists（见 VMCS）
     // ...
@@ -452,8 +452,8 @@ v3: 入口 → 立即搬用户帧到 uctx
 
 ```cpp
 struct {
-    uint64_t owner_tid;      // FPU 当前属于哪个 task
-    uint8_t  owner_type;     // U_CTX | VCPU | KERNEL | NONE
+    u64 owner_tid;      // FPU 当前属于哪个 task
+    u8  owner_type;     // U_CTX | VCPU | KERNEL | NONE
     bool     dirty;          // FPU ≠ 内存副本
 } fpu_state;
 ```
@@ -599,7 +599,7 @@ block_if_equal 超时 → block_queue（FIFO + sched() 前随机轮转 BQ 扫描
 ### 10.2 MAX_BLOCK_TIME 全局兜底
 
 ```cpp
-constexpr uint64_t MAX_BLOCK_TIME_US = 5_000_000;  // 5000ms
+constexpr u64 MAX_BLOCK_TIME_US = 5_000_000;  // 5000ms
 ```
 
 `block_if_equal` 的 `timeout_us` 实际生效值：
@@ -626,8 +626,8 @@ sched() 调用前：
 
 ```
 1. 熵源 = 调用者已测得的微秒时间戳（不额外 TSC/MMIO 读）
-   uint32_t entropy = (uint32_t)(micro_stamp ^ (micro_stamp >> 16));
-   uint32_t bq_idx = entropy & (global_bq_count - 1);  // 2^n 约束
+   u32 entropy = (u32)(micro_stamp ^ (micro_stamp >> 16));
+   u32 bq_idx = entropy & (global_bq_count - 1);  // 2^n 约束
 
 2. lock = get_lock(global_bq_table[bq_idx])
 3. if lock == NULL: return

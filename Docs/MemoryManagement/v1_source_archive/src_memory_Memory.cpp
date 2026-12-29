@@ -12,11 +12,11 @@ GlobalMemoryPGlevelMgr_t gBaseMemMgr;
 //efi内存描述符表id为0,操作系统自己维护的内存描述符表id为1
 // 默认构造函数
 
-extern uint64_t kernel_load_addr;
+extern u64 kernel_load_addr;
 
 
 
-void GlobalMemoryPGlevelMgr_t::Init(EFI_MEMORY_DESCRIPTORX64* gEfiMemdescriptromap, uint64_t entryCount)
+void GlobalMemoryPGlevelMgr_t::Init(EFI_MEMORY_DESCRIPTORX64* gEfiMemdescriptromap, u64 entryCount)
 /**
  * 
  */
@@ -30,7 +30,7 @@ void GlobalMemoryPGlevelMgr_t::Init(EFI_MEMORY_DESCRIPTORX64* gEfiMemdescriptrom
         entryCount*sizeof(EFI_MEMORY_DESCRIPTORX64)
     );
     fillMemoryHolesInEfiMap();
-    for(uint64_t i=EfiMemMapEntryCount-1; i >= 0; i--)
+    for(u64 i=EfiMemMapEntryCount-1; i >= 0; i--)
     {
         if(EfiMemMap[i-1].Type==EFI_RESERVED_MEMORY_TYPE)
         {
@@ -44,7 +44,7 @@ void GlobalMemoryPGlevelMgr_t::Init(EFI_MEMORY_DESCRIPTORX64* gEfiMemdescriptrom
     */
    int rootMapIndex = 0;
    phy_memDescriptor being_constructed_entry;
-   for(uint64_t i = 0; i < EfiMemMapEntryCount; i++)
+   for(u64 i = 0; i < EfiMemMapEntryCount; i++)
    {PHY_MEM_TYPE tmp_converted_type;
 switch (EfiMemMap[i].Type)
     {
@@ -108,11 +108,11 @@ phy_memDescriptor *GlobalMemoryPGlevelMgr_t::getGlobalPhysicalMemoryInfo()
 {
     return rootPhyMemDscptTbBsPtr;
 }
-uint64_t GlobalMemoryPGlevelMgr_t::getRootPhysicalMemoryDescriptorTableEntryCount()
+u64 GlobalMemoryPGlevelMgr_t::getRootPhysicalMemoryDescriptorTableEntryCount()
 {
     return rootPhymemTbentryCount;
 }
-phy_memDescriptor *GlobalMemoryPGlevelMgr_t::queryPhysicalMemoryUsage(uint64_t addr)
+phy_memDescriptor *GlobalMemoryPGlevelMgr_t::queryPhysicalMemoryUsage(u64 addr)
 {
     for(int i = 0; i < rootPhymemTbentryCount; i++)
     {
@@ -135,7 +135,7 @@ phy_memDescriptor *GlobalMemoryPGlevelMgr_t::queryPhysicalMemoryUsage(uint64_t a
  * @param tbid
 
  */
-inline bool GlobalMemoryPGlevelMgr_t::Ismemspaceneighbors(uint16_t index_a, uint16_t index_b, uint64_t tbid)
+inline bool GlobalMemoryPGlevelMgr_t::Ismemspaceneighbors(u16 index_a, u16 index_b, u64 tbid)
 {
     switch (tbid)
     {
@@ -185,8 +185,8 @@ static int compareEfiDescriptors(const void* a, const void* b) {
 }
 void GlobalMemoryPGlevelMgr_t::sortEfiMemoryMapByPhysicalStart() {
     // 使用简单的冒泡排序，因为EFI内存表通常不会太大
-    for (uint64_t i = 0; i < EfiMemMapEntryCount - 1; i++) {
-        for (uint64_t j = 0; j < EfiMemMapEntryCount - i - 1; j++) {
+    for (u64 i = 0; i < EfiMemMapEntryCount - 1; i++) {
+        for (u64 j = 0; j < EfiMemMapEntryCount - i - 1; j++) {
             if (EfiMemMap[j].PhysicalStart > EfiMemMap[j + 1].PhysicalStart) {
                 // 交换两个描述符
                 EFI_MEMORY_DESCRIPTORX64 temp = EfiMemMap[j];
@@ -202,15 +202,15 @@ void GlobalMemoryPGlevelMgr_t::fillMemoryHolesInEfiMap() {
     sortEfiMemoryMapByPhysicalStart();
     
     // 检测内存空洞并插入Reserved类型的描述符
-    for (uint64_t i = 0; i < EfiMemMapEntryCount - 1; i++) {
-        uint64_t currentEnd = EfiMemMap[i].PhysicalStart + 
+    for (u64 i = 0; i < EfiMemMapEntryCount - 1; i++) {
+        u64 currentEnd = EfiMemMap[i].PhysicalStart + 
                              (EfiMemMap[i].NumberOfPages * EFI_PAGE_SIZE);
-        uint64_t nextStart = EfiMemMap[i + 1].PhysicalStart;
+        u64 nextStart = EfiMemMap[i + 1].PhysicalStart;
         
         // 检查是否存在空洞
         if (currentEnd < nextStart) {
             // 计算空洞大小（以页为单位）
-            uint64_t holePages = (nextStart - currentEnd) / EFI_PAGE_SIZE;
+            u64 holePages = (nextStart - currentEnd) / EFI_PAGE_SIZE;
             
             // 创建Reserved类型的描述符
             EFI_MEMORY_DESCRIPTORX64 holeDesc ;
@@ -238,7 +238,7 @@ void GlobalMemoryPGlevelMgr_t::fillMemoryHolesInEfiMap() {
 
 int GlobalMemoryPGlevelMgr_t::FixedPhyaddPgallocate(
     IN phyaddr_t addr,
-    IN uint64_t size,
+    IN u64 size,
     IN PHY_MEM_TYPE type)
 {
     if (flags.is_alloc_service_enabled==0)
@@ -246,7 +246,7 @@ int GlobalMemoryPGlevelMgr_t::FixedPhyaddPgallocate(
        return -EINVAL;
     }
     
-    const uint64_t requiredPages = (size + PAGE_SIZE_4KB - 1) / PAGE_SIZE_4KB;
+    const u64 requiredPages = (size + PAGE_SIZE_4KB - 1) / PAGE_SIZE_4KB;
     
     // 验证地址对齐
     if (addr % PAGE_SIZE_4KB != 0) {
@@ -258,15 +258,15 @@ int GlobalMemoryPGlevelMgr_t::FixedPhyaddPgallocate(
         return -ENOMEM;
     }
     
-    const uint64_t endAddr = addr + requiredPages * PAGE_SIZE_4KB;
-    const uint64_t descEnd = desc->PhysicalStart + desc->NumberOfPages * PAGE_SIZE_4KB;
+    const u64 endAddr = addr + requiredPages * PAGE_SIZE_4KB;
+    const u64 descEnd = desc->PhysicalStart + desc->NumberOfPages * PAGE_SIZE_4KB;
     
     if (endAddr > descEnd) {
         return -ENOMEM;
     }
     
-    const uint64_t beforePages = (addr - desc->PhysicalStart) / PAGE_SIZE_4KB;
-    const uint64_t afterPages = (descEnd - endAddr) / PAGE_SIZE_4KB;
+    const u64 beforePages = (addr - desc->PhysicalStart) / PAGE_SIZE_4KB;
+    const u64 afterPages = (descEnd - endAddr) / PAGE_SIZE_4KB;
     
     if (beforePages > 0 && afterPages > 0) {
         // ==== 修复1：正确分裂为三个区域 ====
@@ -352,17 +352,17 @@ int GlobalMemoryPGlevelMgr_t::FixedPhyaddPgallocate(
 
 int GlobalMemoryPGlevelMgr_t::defaultPhyaddPgallocate(
     IN OUT phyaddr_t& addr,  // 通过引用修改addr
-    IN uint64_t size,
+    IN u64 size,
     IN PHY_MEM_TYPE type)
 {
         if (flags.is_alloc_service_enabled==0)
     {
        return -EINVAL;
     }
-    const uint64_t requiredPages = (size + PAGE_SIZE_4KB - 1) / PAGE_SIZE_4KB;
+    const u64 requiredPages = (size + PAGE_SIZE_4KB - 1) / PAGE_SIZE_4KB;
     
     // 遍历查找合适的空闲块
-    for (uint64_t i = 0; i < rootPhymemTbentryCount; ++i) {
+    for (u64 i = 0; i < rootPhymemTbentryCount; ++i) {
         phy_memDescriptor* desc = &rootPhyMemDscptTbBsPtr[i];
         
         if (desc->Type == freeSystemRam && 
@@ -394,10 +394,10 @@ int GlobalMemoryPGlevelMgr_t::pageRecycle(phyaddr_t EntryStartphyaddr)
     
     // 查找匹配的内存描述符项
     phy_memDescriptor* targetDesc = nullptr;
-    uint64_t targetIndex = 0;
+    u64 targetIndex = 0;
     
     // 线性查找匹配的物理地址（注释中提到可以使用二分查找优化）
-    for (uint64_t i = 0; i < rootPhymemTbentryCount; i++) {
+    for (u64 i = 0; i < rootPhymemTbentryCount; i++) {
         if (rootPhyMemDscptTbBsPtr[i].PhysicalStart == EntryStartphyaddr) {
             targetDesc = &rootPhyMemDscptTbBsPtr[i];
             targetIndex = i;
@@ -427,7 +427,7 @@ int GlobalMemoryPGlevelMgr_t::pageRecycle(phyaddr_t EntryStartphyaddr)
             // 合并到前一个表项
             prevDesc->NumberOfPages += targetDesc->NumberOfPages;
             // 将当前项标记为无效（通过将后续项前移来"删除"它）
-            for (uint64_t i = targetIndex; i < rootPhymemTbentryCount - 1; i++) {
+            for (u64 i = targetIndex; i < rootPhymemTbentryCount - 1; i++) {
                 rootPhyMemDscptTbBsPtr[i] = rootPhyMemDscptTbBsPtr[i + 1];
             }
             rootPhymemTbentryCount--;
@@ -443,7 +443,7 @@ int GlobalMemoryPGlevelMgr_t::pageRecycle(phyaddr_t EntryStartphyaddr)
             // 合并到当前表项
             targetDesc->NumberOfPages += nextDesc->NumberOfPages;
             // 将后续项前移来"删除"后一个表项
-            for (uint64_t i = targetIndex + 1; i < rootPhymemTbentryCount - 1; i++) {
+            for (u64 i = targetIndex + 1; i < rootPhymemTbentryCount - 1; i++) {
                 rootPhyMemDscptTbBsPtr[i] = rootPhyMemDscptTbBsPtr[i + 1];
             }
             rootPhymemTbentryCount--;
@@ -453,12 +453,12 @@ int GlobalMemoryPGlevelMgr_t::pageRecycle(phyaddr_t EntryStartphyaddr)
     return OS_SUCCESS; // 回收成功
 }
 
-void GlobalMemoryPGlevelMgr_t::pageSetValue(phyaddr_t EntryStartphyaddr, uint64_t value)
+void GlobalMemoryPGlevelMgr_t::pageSetValue(phyaddr_t EntryStartphyaddr, u64 value)
 {
     
     phy_memDescriptor* Entry = queryPhysicalMemoryUsage(EntryStartphyaddr);
     if(Entry)
-    {uint64_t* p = (uint64_t*)Entry->PhysicalStart;
+    {u64* p = (u64*)Entry->PhysicalStart;
         for (int i = 0; i < Entry->NumberOfPages*512; i++)
         {
             p[i]=value;
@@ -549,7 +549,7 @@ GlobalMemoryPGlevelMgr_t::GlobalMemoryPGlevelMgr_t()
 {
 }
 
-GlobalMemoryPGlevelMgr_t::GlobalMemoryPGlevelMgr_t(EFI_MEMORY_DESCRIPTORX64 *gEfiMemdescriptromap, uint64_t entryCount)
+GlobalMemoryPGlevelMgr_t::GlobalMemoryPGlevelMgr_t(EFI_MEMORY_DESCRIPTORX64 *gEfiMemdescriptromap, u64 entryCount)
 {
 }
 
@@ -673,7 +673,7 @@ int GlobalMemoryPGlevelMgr_t::descriptor_remapped_dec(phyaddr_t base) {
  * 或一部分在Reserved,另一部分高于最大物理地址范围
  * 或完全高于最大物理地址范围时，才允许进行分配
  */
-int GlobalMemoryPGlevelMgr_t::registMMIO(IN phyaddr_t addr, IN uint64_t numof_4kbpgs) {
+int GlobalMemoryPGlevelMgr_t::registMMIO(IN phyaddr_t addr, IN u64 numof_4kbpgs) {
 
     
     // 验证地址对齐
@@ -681,8 +681,8 @@ int GlobalMemoryPGlevelMgr_t::registMMIO(IN phyaddr_t addr, IN uint64_t numof_4k
         return -EINVAL;
     }
     
-    const uint64_t requiredPages = numof_4kbpgs;
-    const uint64_t endAddr = addr + requiredPages * PAGE_SIZE_4KB;
+    const u64 requiredPages = numof_4kbpgs;
+    const u64 endAddr = addr + requiredPages * PAGE_SIZE_4KB;
     
     // 检查地址范围是否有效
     // 如果完全在物理内存范围内，需要检查是否全部为Reserved类型
@@ -755,7 +755,7 @@ int GlobalMemoryPGlevelMgr_t::registMMIO(IN phyaddr_t addr, IN uint64_t numof_4k
         
         // 在适当位置插入新描述符
         // 找到插入位置
-        uint64_t insertIndex = 0;
+        u64 insertIndex = 0;
         for (insertIndex = 0; insertIndex < rootPhymemTbentryCount; insertIndex++) {
             if (rootPhyMemDscptTbBsPtr[insertIndex].PhysicalStart > addr) {
                 break;
@@ -772,14 +772,14 @@ int GlobalMemoryPGlevelMgr_t::registMMIO(IN phyaddr_t addr, IN uint64_t numof_4k
         );
     } else {
         // 修改现有描述符（在物理内存范围内的部分）
-        const uint64_t descEnd = desc->PhysicalStart + desc->NumberOfPages * PAGE_SIZE_4KB;
+        const u64 descEnd = desc->PhysicalStart + desc->NumberOfPages * PAGE_SIZE_4KB;
         
         if (endAddr > descEnd) {
             return -ENOMEM; // 超出当前描述符范围
         }
         
-        const uint64_t beforePages = (addr - desc->PhysicalStart) / PAGE_SIZE_4KB;
-        const uint64_t afterPages = (descEnd - endAddr) / PAGE_SIZE_4KB;
+        const u64 beforePages = (addr - desc->PhysicalStart) / PAGE_SIZE_4KB;
+        const u64 afterPages = (descEnd - endAddr) / PAGE_SIZE_4KB;
         
         if (beforePages > 0 && afterPages > 0) {
             // 分裂为三个区域
@@ -863,10 +863,10 @@ int GlobalMemoryPGlevelMgr_t::registMMIO(IN phyaddr_t addr, IN uint64_t numof_4k
 int GlobalMemoryPGlevelMgr_t::unregistMMIO(IN phyaddr_t addr) {
     // 查找匹配的内存描述符项
     phy_memDescriptor* targetDesc = nullptr;
-    uint64_t targetIndex = 0;
+    u64 targetIndex = 0;
     
     // 线性查找匹配的物理地址
-    for (uint64_t i = 0; i < rootPhymemTbentryCount; i++) {
+    for (u64 i = 0; i < rootPhymemTbentryCount; i++) {
         if (rootPhyMemDscptTbBsPtr[i].PhysicalStart == addr) {
             targetDesc = &rootPhyMemDscptTbBsPtr[i];
             targetIndex = i;
@@ -887,7 +887,7 @@ int GlobalMemoryPGlevelMgr_t::unregistMMIO(IN phyaddr_t addr) {
     // 只有完全高于最大物理地址范围时，而且重映射数目为0时，才允许进行释放
     if (addr >= max_phy_addr && targetDesc->remapped_count == 0) {
         // 删除该项
-        for (uint64_t i = targetIndex; i < rootPhymemTbentryCount - 1; i++) {
+        for (u64 i = targetIndex; i < rootPhymemTbentryCount - 1; i++) {
             rootPhyMemDscptTbBsPtr[i] = rootPhyMemDscptTbBsPtr[i + 1];
         }
         rootPhymemTbentryCount--;

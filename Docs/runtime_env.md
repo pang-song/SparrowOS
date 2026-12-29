@@ -18,7 +18,7 @@ SparrowOS 各功能（IPI 等待策略、TSC-deadline timer、UMONITOR/UMWAIT �
 ## 三态枚举
 
 ```cpp
-enum runtime_env : uint8_t {
+enum runtime_env : u8 {
     ENV_BARE_METAL = 0,   // 物理机
     ENV_KVM        = 1,   // QEMU + KVM 加速
     ENV_TCG        = 2,   // QEMU TCG 模拟（无加速）

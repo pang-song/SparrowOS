@@ -168,7 +168,7 @@ free 对称：tcache 满 → 批量 flush 回 bin。
   （`sc.c:60`）。查表快路径上限 `SC_LOOKUP_MAXCLASS = 4 KB`。
 - `slab_size()`：**page 与 reg_size 的最小公倍数页数**，
   保证 slab 内无尾部浪费（每档最多迭代 7 次收敛）。
-- size→index：≤4 KB 查 `uint8_t` 表，以上纯算术（`sz.h:165/206/220`）。
+- size→index：≤4 KB 查 `u8` 表，以上纯算术（`sz.h:165/206/220`）。
 - **表的生成**：`sc_boot()` 运行期算一次填 3 张查表；
   同一套公式同时用宏（编译期）展开并 `assert` 两者相等（`sc.c:228-243`）。
 
@@ -716,7 +716,7 @@ FPA 预留。
 - 巨型 / 物理连续 / 特殊对齐分配（framebuffer、DMA）适合显式 FPA 控制，
   kemalloc 记账不划算；4 MiB 覆盖常规单次大分配，再大请显式走 FPA API。
 - 另注：kemalloc 删除每分配头后，尺寸由 slab/edata 元数据提供；
-  4 MiB 仍是更实用的人为护栏（现有 `total_size_` 等 `uint32_t` 字段的
+  4 MiB 仍是更实用的人为护栏（现有 `total_size_` 等 `u32` 字段的
   4 GiB 限制不再是参考点）。
 
 **指针归属纪律（A 方案下尤其重要）**：
@@ -764,7 +764,7 @@ FPA 预留。
 ```cpp
 namespace kemalloc {
     int enable();                   // 主干：exec_env_prepare
-    int per_cpu_init(uint32_t cpu); // per-CPU cache：BSP / AP bring-up
+    int per_cpu_init(u32 cpu); // per-CPU cache：BSP / AP bring-up
     int start_background();         // sweeper：kthread_ymir
     bool   is_enabled();
 }

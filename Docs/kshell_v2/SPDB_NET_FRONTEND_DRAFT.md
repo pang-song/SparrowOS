@@ -492,22 +492,22 @@ hello(v=1, nonce=N) ──单播──> tester
 ```cpp
 // 候选落点：src/net/spdb/spdb_rx_slot.h（静态存储，不分配、不映射 DMA）
 struct spdb_rx_slot_stats_t {
-    uint64_t stored;         // 进槽
-    uint64_t taken;          // 被消费者取走
-    uint64_t bad_frame;      // spdb_parse 失败（魔数/版本/子头越界）
-    uint64_t wrong_subtype;  // 不在期待里（方向反了 / 未实现 / 未期待）
-    uint64_t busy_cmd;       // 忙时丢弃的 cmd（汇总进 busy 帧）
-    uint64_t duplicate;      // 期待的帧重复到达（非 cmd）
+    u64 stored;         // 进槽
+    u64 taken;          // 被消费者取走
+    u64 bad_frame;      // spdb_parse 失败（魔数/版本/子头越界）
+    u64 wrong_subtype;  // 不在期待里（方向反了 / 未实现 / 未期待）
+    u64 busy_cmd;       // 忙时丢弃的 cmd（汇总进 busy 帧）
+    u64 duplicate;      // 期待的帧重复到达（非 cmd）
 };
 
 loc_code_t spdb_rx_slot_start(net::device* dev);   // 注册 spdb sink
 loc_code_t spdb_rx_slot_stop();                    // 注销 + 清槽
 bool       spdb_rx_slot_ready();
 
-void spdb_rx_slot_expect(uint16_t subtype);        // 设置唯一期待的类型
+void spdb_rx_slot_expect(u16 subtype);        // 设置唯一期待的类型
 bool spdb_rx_slot_wait();                          // 阻塞到「有帧」或 quiesce
 bool spdb_rx_slot_take(spdb_frame_view_t* out);    // 有帧即取；expect 清空
-uint32_t spdb_rx_slot_take_busy();                 // 读走并清零 busy 计数
+u32 spdb_rx_slot_take_busy();                 // 读走并清零 busy 计数
 void spdb_rx_slot_finish_cmd();                    // 重新期待 cmd
 spdb_rx_slot_stats_t spdb_rx_slot_stats();
 ```
@@ -516,13 +516,13 @@ spdb_rx_slot_stats_t spdb_rx_slot_stats();
 
 ```cpp
 struct spdb_rx_slot_t {
-    uint8_t  frame[9014];        // kSpdbMaxL2；驱动已去 FCS
-    uint16_t len;
-    uint16_t expect;             // 0xFFFF = 不收
+    u8  frame[9014];        // kSpdbMaxL2；驱动已去 FCS
+    u16 len;
+    u16 expect;             // 0xFFFF = 不收
     bool     filled;
     bool     cmd_in_flight;
     task*    consumer;
-    uint64_t /* stored/taken/bad/... 见上 */;
+    u64 /* stored/taken/bad/... 见上 */;
     spinlock_cpp_t lock;
 };
 ```

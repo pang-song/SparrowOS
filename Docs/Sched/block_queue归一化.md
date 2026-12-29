@@ -97,10 +97,10 @@ task_event_shift(run_kthread);
 // 唤醒后调用方自行 task_event_shift(run_*) / 重检 checker
 void block_if_equal(
     tid_wait_queue* wq,
-    uint64_t*       checker,
-    uint64_t        expected,
+    u64*       checker,
+    u64        expected,
     event_type_t    wait_type = wait_other,  // 记录到哪个 accumulate 桶
-    uint64_t        timeout_us = 0
+    u64        timeout_us = 0
 );
 
 // 定时睡眠（特殊化，靠 timer 自唤醒）

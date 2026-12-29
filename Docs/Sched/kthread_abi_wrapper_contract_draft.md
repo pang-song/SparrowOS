@@ -161,9 +161,9 @@ class 2 一致的是“**快路径返回、慢路径保存并切走后永不返�
 struct kthread_ctx_ops {
     // 把当前执行现场（由架构层持有）连同默认返回码保存到当前任务的
     // priv_ctx（内核帧）或 uctx（用户帧），幂等于 task->choose 切换。
-    void save_current(uint64_t default_ret);
+    void save_current(u64 default_ret);
     // 正常返回：把快路径返回值写入调用帧的返回槽（架构层决定是 frame->rax）。
-    void return_now(uint64_t ret);
+    void return_now(u64 ret);
     // 甩掉当前栈切换下一任务。仅 yield 同任务就地落地会正常返回；
     // 其它调用方若观察到返回，必须自行 panic。
     void switch_out();
@@ -179,10 +179,10 @@ struct kthread_ctx_ops {
 ```cpp
 // src/scheduler/ 业务层：无 pt_regs / frame 类型
 void block_if_equal_core(task_wait_queue* q,
-                         uint64_t* check_address,
-                         uint64_t block_token,
+                         u64* check_address,
+                         u64 block_token,
                          task::event_type_t wait_type,
-                         uint8_t wait_kind,
+                         u8 wait_kind,
                          kthread_ctx_ops& ctx)
 {
     task* self = kthread_current_task();   // 架构无关的当前任务访问器
@@ -225,10 +225,10 @@ void x64_kthread_block_if_equal(x64_standard_context_v2* frame)
 {
     kthread_ctx_ops ctx = x64_make_kthread_ctx(frame);   // 内部仅保存 frame 指针
     block_if_equal_core((task_wait_queue*)frame->rdi,
-                        (uint64_t*)frame->rsi,
+                        (u64*)frame->rsi,
                         frame->rdx,
                         (task::event_type_t)frame->rcx,
-                        (uint8_t)sync_wait_kind_t::wait_generic,
+                        (u8)sync_wait_kind_t::wait_generic,
                         ctx);
 }
 ```

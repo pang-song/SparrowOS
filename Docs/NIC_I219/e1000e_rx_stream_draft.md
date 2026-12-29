@@ -133,14 +133,14 @@
 
 ```cpp
 struct spdb_slot_ring {
-    uint8_t*  base;          // FPA 物理页 → PHYACC_VA
-    uint32_t  stride;        // 本测试的槽步长 = 协商 len（§6）
-    uint32_t  depth;         // 1024
-    uint64_t  head;          // 生产者（ISR）游标
-    uint64_t  tail;          // 消费者游标
+    u8*  base;          // FPA 物理页 → PHYACC_VA
+    u32  stride;        // 本测试的槽步长 = 协商 len（§6）
+    u32  depth;         // 1024
+    u64  head;          // 生产者（ISR）游标
+    u64  tail;          // 消费者游标
     task*     consumer;      // 单消费者；null = 无人消费（D1 恒 null）
-    uint64_t  dropped;       // 环满丢帧计数
-    uint64_t  oversize;      // 帧长 > stride
+    u64  dropped;       // 环满丢帧计数
+    u64  oversize;      // 帧长 > stride
     spinlock_cpp_t lock;
 };
 ```
@@ -420,20 +420,20 @@ rxtest stop     置 abort 旗标 → 有界等 zombie → release_kthread
 
 ```cpp
 struct rxtest_report {
-    uint32_t state;            // running / done / aborted / failed
-    uint32_t len, id_limit;
-    uint64_t expected, received, missing, duplicate, out_of_range;
-    uint64_t bad_len;          // 帧长 != 协商 len
-    uint64_t ring_dropped, oversize_for_slot, spdb_other_op;
-    uint64_t arp, ipv4, ipv6, other, vlan_seen;
-    uint64_t bad_frame, runt, oversize, non_eop;
-    uint64_t tester_sent, tester_last_seq;
-    uint32_t end_received;     // 1 = 收到 rx_end；0 = 只能靠 received/deadline 判完
-    uint32_t end_missing;      // 1 = 判据走的是超时路径（rx_end 没来）
-    uint32_t missing_ranges;   // 首 16 段，其余只给计数
-    struct { uint32_t first, count; } range[16];
-    struct { uint64_t gprc, mpc, rnbc, crcerrs, ruc, roc; } hw_delta;
-    uint8_t  mac[6], tester_mac[6];
+    u32 state;            // running / done / aborted / failed
+    u32 len, id_limit;
+    u64 expected, received, missing, duplicate, out_of_range;
+    u64 bad_len;          // 帧长 != 协商 len
+    u64 ring_dropped, oversize_for_slot, spdb_other_op;
+    u64 arp, ipv4, ipv6, other, vlan_seen;
+    u64 bad_frame, runt, oversize, non_eop;
+    u64 tester_sent, tester_last_seq;
+    u32 end_received;     // 1 = 收到 rx_end；0 = 只能靠 received/deadline 判完
+    u32 end_missing;      // 1 = 判据走的是超时路径（rx_end 没来）
+    u32 missing_ranges;   // 首 16 段，其余只给计数
+    struct { u32 first, count; } range[16];
+    struct { u64 gprc, mpc, rnbc, crcerrs, ruc, roc; } hw_delta;
+    u8  mac[6], tester_mac[6];
 };
 ```
 

@@ -182,7 +182,7 @@ Magic 值 0xDB：OVMF 不走此口（UEFI 调试用串口），SeaBIOS POST code
 只改 `hw/i386/pc.c`：
 
 ```c
-static void ioport80_write(void *opaque, hwaddr addr, uint64_t data, unsigned size)
+static void ioport80_write(void *opaque, hwaddr addr, u64 data, unsigned size)
 {
     if (data == DBUG_BREAK) {
         bql_lock();

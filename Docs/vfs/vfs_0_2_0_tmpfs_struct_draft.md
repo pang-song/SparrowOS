@@ -203,12 +203,12 @@ RavenFS 走**同一条 VFS 路径**（miss → 后端 lookup → 回填、rename
 
 ```cpp
 struct superblock_t {
-    uint64_t              s_dev;          // [冻] stat.st_dev；每个 sb 唯一
-    uint64_t              s_magic;        // [软] 文件系统类型 magic（调试/statfs.f_type）
-    uint32_t              s_flags;        // [软] SB_RDONLY 等；0.2.0 恒 0
-    uint32_t              s_max_name_len; // [冻] 后端最大名字字节数；tmpfs=255, RavenFS=552
-    uint32_t              s_mount_count;  // [软] 有多少个 vfsmount 引用本 sb；归零才销毁
-    uint32_t              _pad;
+    u64              s_dev;          // [冻] stat.st_dev；每个 sb 唯一
+    u64              s_magic;        // [软] 文件系统类型 magic（调试/statfs.f_type）
+    u32              s_flags;        // [软] SB_RDONLY 等；0.2.0 恒 0
+    u32              s_max_name_len; // [冻] 后端最大名字字节数；tmpfs=255, RavenFS=552
+    u32              s_mount_count;  // [软] 有多少个 vfsmount 引用本 sb；归零才销毁
+    u32              _pad;
     const super_ops*      s_op;           // [实验] alloc_inode/destroy_inode/statfs
     struct dentry_t*      s_root;         // [冻] 根 dentry，mount 期间恒钉住
     struct tmpfs_sb_info* s_fs_info;      // [软] 后端私有；VFS 不解释
@@ -226,7 +226,7 @@ struct superblock_t {
   sb 只持 `s_dentries`/`s_inodes` 两条拥有链，umount 时沿链清条目，
   不维护 per-sb 哈希桶。见 §3.5 / §4.4。
 - `s_max_name_len` 放在 sb 而不是 VFS 常量：**tmpfs 255 / RavenFS 552 是后端能力**，
-  不是 VFS 契约；`dentry` 的 `name_len` 用 `uint16_t` 承载。
+  不是 VFS 契约；`dentry` 的 `name_len` 用 `u16` 承载。
 - `s_dev` 由 VFS 在 mount 时分配（全局单调），不写死；`stat.st_dev` 直接透传。
 - `s_op->alloc_inode` / `destroy_inode` 让后端决定 inode 的真实分配尺寸
   （`tmpfs_inode_t` 内嵌 `inode_t`），VFS 不 `new inode_t`。
@@ -235,18 +235,18 @@ struct superblock_t {
 
 ```cpp
 struct tmpfs_sb_info_t {
-    uint64_t ino_next;       // [软] 下一个 inode 号；root=1，首次分配=2，不回卷
-    uint64_t nr_inodes;      // [软] 当前 inode 数
-    uint64_t max_inodes;     // [冻] mount 参数；不传 → -EINVAL
-    uint64_t nr_pages;       // [软] 当前计费页数（4K）
-    uint64_t max_pages;      // [冻] mount 参数；不传 → -EINVAL
-    uint64_t mount_time_s;   // [实验] 时间戳，当前只用于 statfs/调试
+    u64 ino_next;       // [软] 下一个 inode 号；root=1，首次分配=2，不回卷
+    u64 nr_inodes;      // [软] 当前 inode 数
+    u64 max_inodes;     // [冻] mount 参数；不传 → -EINVAL
+    u64 nr_pages;       // [软] 当前计费页数（4K）
+    u64 max_pages;      // [冻] mount 参数；不传 → -EINVAL
+    u64 mount_time_s;   // [实验] 时间戳，当前只用于 statfs/调试
 };
 
 // mount 时显式传入；没有隐式默认（2026-12-13 拍板）
 struct tmpfs_mount_opts_t {
-    uint64_t max_pages;
-    uint64_t max_inodes;
+    u64 max_pages;
+    u64 max_inodes;
 };
 ```
 
@@ -265,9 +265,9 @@ struct tmpfs_mount_opts_t {
 struct vfs_view_t {
     struct vfsmount_t*  root;        // [冻] 绝对路径的起点；mount 时设置
     Ktemplats::ListIntrusive<vfsmount_t, mount_view_hooks> mounts; // [软] 本视图全部挂载
-    uint32_t            refcount;    // [软] 原子；谁持有 view
-    uint32_t            flags;       // [软] 0.2.0 恒 0（留给 private/shared 标记）
-    uint32_t            view_id;     // [实验] 调试/日志
+    u32            refcount;    // [软] 原子；谁持有 view
+    u32            flags;       // [软] 0.2.0 恒 0（留给 private/shared 标记）
+    u32            view_id;     // [实验] 调试/日志
     spinlock_cpp_t      lock;        // [软] 保护 mounts / root
 };
 
@@ -277,8 +277,8 @@ struct vfsmount_t {
     struct vfs_view_t*  mnt_view;       // [冻] 所属 view；`..` 到根时用
     struct vfsmount_t*  mnt_parent;     // [软] 同一 view 内的父挂载；根挂载为 null
     struct dentry_t*    mnt_mountpoint; // [软] 父挂载里的挂载点 dentry；根挂载为 null
-    uint32_t            mnt_count;      // [软] 引用计数
-    uint32_t            mnt_flags;      // [软] 0.2.0 恒 0
+    u32            mnt_count;      // [软] 引用计数
+    u32            mnt_flags;      // [软] 0.2.0 恒 0
     Ktemplats::ListIntrusiveNode mnt_view_node; // [软] view->mounts 链节点
 };
 
@@ -336,28 +336,28 @@ struct inode_t {
                                        //       见 ummu/content_tree.h 所有权注释）；
                                        //       目录型以及特殊设备文件 inode 恒空
 
-    uint64_t              i_ino;       // [冻] 与 sb 组成身份键
+    u64              i_ino;       // [冻] 与 sb 组成身份键
     superblock_t*         i_sb;        // [冻]
     const inode_ops*      i_op;        // [实验] 后端能力表
     const file_ops*       i_fop;       // [实验] 默认打开文件的操作表
 
-    uint32_t              i_mode;      // [冻] S_IFMT | 权限位（Linux 编码）
-    uint32_t              i_uid;       // [软] 0.2.0 恒 0（无凭据）
-    uint32_t              i_gid;       // [软] 0.2.0 恒 0
-    uint32_t              i_nlink;     // [冻] REG/LNK=名字数；DIR=2+直属子目录数
-    uint32_t              i_flags;     // [软] I_NEW / I_ORPHAN / I_FREEING
-    uint32_t              i_rdev;      // [软] CHR/BLK 设备号；其余 0
-    uint32_t              _pad;
+    u32              i_mode;      // [冻] S_IFMT | 权限位（Linux 编码）
+    u32              i_uid;       // [软] 0.2.0 恒 0（无凭据）
+    u32              i_gid;       // [软] 0.2.0 恒 0
+    u32              i_nlink;     // [冻] REG/LNK=名字数；DIR=2+直属子目录数
+    u32              i_flags;     // [软] I_NEW / I_ORPHAN / I_FREEING
+    u32              i_rdev;      // [软] CHR/BLK 设备号；其余 0
+    u32              _pad;
 
-    uint64_t              i_size;      // [冻] 字节数；目录=条目数（后端定义，见下）
-    int64_t               i_atime_s;   // [软]
-    uint32_t              i_atime_ns;  // [软]
-    int64_t               i_mtime_s;   // [软]
-    uint32_t              i_mtime_ns;  // [软]
-    int64_t               i_ctime_s;   // [软]
-    uint32_t              i_ctime_ns;  // [软]
+    u64              i_size;      // [冻] 字节数；目录=条目数（后端定义，见下）
+    i64               i_atime_s;   // [软]
+    u32              i_atime_ns;  // [软]
+    i64               i_mtime_s;   // [软]
+    u32              i_mtime_ns;  // [软]
+    i64               i_ctime_s;   // [软]
+    u32              i_ctime_ns;  // [软]
 
-    uint32_t              i_count;     // [冻] 活动引用（原子）；dentry/file/path
+    u32              i_count;     // [冻] 活动引用（原子）；dentry/file/path
     spinlock_cpp_t        i_lock;      // [软] 保护 i_size/i_nlink/i_flags/时间
     krwlock               i_rwsem;     // [软] 读共享/写独占；串行 read/write/truncate
 
@@ -417,8 +417,8 @@ struct tmpfs_inode_t {
 ```cpp
 struct inode_hash_t {
     Ktemplats::ListIntrusive<inode_t, inode_hash_hooks>* buckets; // [软] 全局桶数组
-    uint32_t bucket_count;   // [软] 建议 64/256
-    uint32_t nr_inodes;      // [软] 泄漏测试用
+    u32 bucket_count;   // [软] 建议 64/256
+    u32 nr_inodes;      // [软] 泄漏测试用
     spinlock_cpp_t lock;     // [软] 保护全局桶链
 };
 // 全局实例：extern inode_hash_t g_inode_hash;
@@ -439,9 +439,9 @@ dcache 失效测试就失去意义。
 
 ```cpp
 struct tmpfs_dirent_t {
-    uint64_t  d_off;        // [软] 本条目在目录内的稳定 cookie（getdents 用）
+    u64  d_off;        // [软] 本条目在目录内的稳定 cookie（getdents 用）
     inode_t*  target;       // [冻] 指向目标 inode；目录条目持有目标 inode 的引用
-    uint16_t  name_len;     // [冻] 字节数（不含 NUL）；0 非法
+    u16  name_len;     // [冻] 字节数（不含 NUL）；0 非法
     char*     name;         // [冻] 后端拥有的名字副本（NUL 结尾，便于调试）
     Ktemplats::RBIntrusiveNode by_name; // [软] 名字树节点
     Ktemplats::ListIntrusiveNode by_off; // [软] 创建序链节点（getdents 顺序）
@@ -451,9 +451,9 @@ struct tmpfs_dir_t {
     Ktemplats::RBTreeIntrusive<tmpfs_dirent_t, tmpfs_dirent_name_hooks,
                                tmpfs_dirent_name_cmp> by_name; // 名字真相
     Ktemplats::ListIntrusive<tmpfs_dirent_t, tmpfs_dirent_off_hooks> by_off; // 创建序
-    uint64_t  next_off;     // [软] 下一个 d_off；从 3 起（1/2 留给 . 和 ..）
-    uint32_t  nr_entries;   // [软] 当前条目数（= inode.i_size）
-    uint64_t  parent_ino;   // [软] `..` 的 d_ino（M5-2）；根目录 = 自己
+    u64  next_off;     // [软] 下一个 d_off；从 3 起（1/2 留给 . 和 ..）
+    u32  nr_entries;   // [软] 当前条目数（= inode.i_size）
+    u64  parent_ino;   // [软] `..` 的 d_ino（M5-2）；根目录 = 自己
 };
 ```
 
@@ -468,7 +468,7 @@ struct tmpfs_dir_t {
 | `rmdir` 空检查 | `nr_entries == 0` | 只认真相，不数 dentry（负项不算条目） |
 
 - **名字上限**：由 `sb->s_max_name_len` 决定；tmpfs 255，RavenFS 552。`tmpfs_dirent_t`
-  的 `name_len` 用 `uint16_t`，不假设 255。
+  的 `name_len` 用 `u16`，不假设 255。
 - **`d_off` 语义**：目录内单调、不复用；`.` 固定 1、`..` 固定 2，真实条目从 3 起。
   `getdents64` 从「第一个 `d_off > file->f_pos` 的真实条目」开始；`.`/`..` 按 1/2
   合成。cookie 对用户是 opaque；不承诺与 Linux 的「下一项偏移」完全同构（见 §7.4）。
@@ -487,16 +487,16 @@ struct tmpfs_dir_t {
 
 ```cpp
 struct dentry_t {
-    uint64_t  d_hash;        // [软] VFS 名字哈希（FNV-1a，不是 RavenFS XXH64）
-    uint16_t  d_name_len;    // [冻]
-    uint16_t  d_flags;       // [软] DCACHE_NEW / DCACHE_NEGATIVE；是否入哈希看 d_hash_node 链，不另设标志
+    u64  d_hash;        // [软] VFS 名字哈希（FNV-1a，不是 RavenFS XXH64）
+    u16  d_name_len;    // [冻]
+    u16  d_flags;       // [软] DCACHE_NEW / DCACHE_NEGATIVE；是否入哈希看 d_hash_node 链，不另设标志
     char*     d_name;        // [冻] 缓存自己的名字副本（NUL 结尾）
     struct dentry_t* d_parent;   // [冻] 强引用：子持有父，保证路径可回溯
     struct inode_t*  d_inode;    // [冻] 正项非空；负项为 null
     struct superblock_t* d_sb;   // [冻] 所属 sb（哈希表/回收用）
 
-    uint32_t  d_count;       // [冻] 活动引用（path/cwd/mount）；dcache 本身不计
-    uint32_t  d_mount_count; // [软] 跨所有 view，以本 dentry 为挂载点的 mount 数
+    u32  d_count;       // [冻] 活动引用（path/cwd/mount）；dcache 本身不计
+    u32  d_mount_count; // [软] 跨所有 view，以本 dentry 为挂载点的 mount 数
     spinlock_cpp_t d_lock;   // [软] 保护 d_count/d_mount_count/d_flags/d_inode
 
     Ktemplats::ListIntrusiveNode d_hash_node;   // [软] 全局哈希桶链
@@ -511,8 +511,8 @@ struct dentry_t {
 ```cpp
 struct dcache_t {
     Ktemplats::ListIntrusive<dentry_t, dentry_hash_hooks>* buckets; // [软] 全局桶数组
-    uint32_t bucket_count;      // [软] 建议 256/512，纯索引形态，可换
-    uint32_t nr_entries;        // [软] 当前缓存 dentry 数（泄漏测试用）
+    u32 bucket_count;      // [软] 建议 256/512，纯索引形态，可换
+    u32 nr_entries;        // [软] 当前缓存 dentry 数（泄漏测试用）
     Ktemplats::ListIntrusive<dentry_t, dentry_lru_hooks> lru; // [软] 全局未使用链
     spinlock_cpp_t lock;        // [软] 保护桶 + LRU + 计数
 };
@@ -551,10 +551,10 @@ struct dcache_t {
 
 ```cpp
 struct file_t {
-    uint64_t  f_handle;    // [冻] 全局唯一、永不复用；由 fd→handle 契约来
-    uint32_t  f_count;     // [冻] 活动 fd 引用 + 临时引用（原子）
-    uint32_t  f_flags;     // [软] O_* 子集；O_APPEND/O_NONBLOCK 等
-    uint64_t  f_pos;       // [冻] 文件偏移；f_lock 保护
+    u64  f_handle;    // [冻] 全局唯一、永不复用；由 fd→handle 契约来
+    u32  f_count;     // [冻] 活动 fd 引用 + 临时引用（原子）
+    u32  f_flags;     // [软] O_* 子集；O_APPEND/O_NONBLOCK 等
+    u64  f_pos;       // [冻] 文件偏移；f_lock 保护
     inode_t*  f_inode;     // [冻] 强引用；**禁止 null**（Q3）；0.2.0 不持 dentry
     const file_ops* f_op;  // [实验]
     void*     f_private;   // [软] 后端/console 私有；0.2.0 仅 console 用
@@ -564,15 +564,15 @@ struct file_t {
 
 struct handle_table_t {
     Ktemplats::ListIntrusive<file_t, file_hash_hooks>* buckets; // [软] 桶数组
-    uint32_t bucket_count;   // [软] 建议 128/256
-    uint32_t nr_files;       // [软] 泄漏测试用
+    u32 bucket_count;   // [软] 建议 128/256
+    u32 nr_files;       // [软] 泄漏测试用
     spinlock_cpp_t lock;     // [软] 桶链
 };
 
 struct fd_table_t {
-    uint64_t*      slots;    // [软] 每槽一个 handle；0 = 空
-    uint32_t       max_fds;  // [软] 0.2.0 建议 64/256，固定不扩容
-    uint32_t       nr_open;  // [软] 已占用槽数
+    u64*      slots;    // [软] 每槽一个 handle；0 = 空
+    u32       max_fds;  // [软] 0.2.0 建议 64/256，固定不扩容
+    u32       nr_open;  // [软] 已占用槽数
     spinlock_cpp_t lock;     // [软] 槽位分配/释放
 };
 ```
@@ -587,7 +587,7 @@ struct fd_table_t {
   （splitmix64 是双射，只有一个输入映射到 0，不会破坏唯一性）。
 - **handle 表**：固定桶 hash（`handle & mask`）挂 `file_t` 链；`handle → file*`。
   fd 表只存 handle，不存裸指针，避免 `close` 后 use-after-free 的 ABA。
-- **fd 表**：每进程定长数组（建议 64 或 256），元素为 `uint64_t handle`；
+- **fd 表**：每进程定长数组（建议 64 或 256），元素为 `u64 handle`；
   `0` = 空。`open` 返回最小可用 fd；超过 `max_fds` → `-EMFILE`。
   0.2.0 不做动态扩容。
 - **测试夹具例外**：`tmpfs_test` 命令不走这套 handle 表，而是在命令上下文里持一个
@@ -623,8 +623,8 @@ struct process {
 struct nameidata_t {
     path_t    base;        // [软] 起点（root 或 cwd）
     path_t    current;     // [软] 当前解析到的目录/最终对象
-    uint32_t  flags;       // [软] LOOKUP_DIRECTORY / LOOKUP_NOFOLLOW / LOOKUP_CREATE
-    uint32_t  symlink_hops; // [软] 已展开的符号链接数；超过 MAXSYMLINKS → ELOOP
+    u32  flags;       // [软] LOOKUP_DIRECTORY / LOOKUP_NOFOLLOW / LOOKUP_CREATE
+    u32  symlink_hops; // [软] 已展开的符号链接数；超过 MAXSYMLINKS → ELOOP
     const char* name;      // [软] 指向内核路径副本的当前段
 };
 ```
@@ -670,12 +670,12 @@ struct inode_ops {
     //             （NEW）。后端**只读 name**，不改其状态；返回新 inode 后由 VFS
     //             原地 instantiate。
     // out_inode:  新 inode（带一个引用，所有权转交 VFS）。
-    int (*create)(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
+    int (*create)(inode_t* dir, dentry_t* new_dentry, u32 mode,
                   inode_t** out_inode);
-    int (*mkdir)(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
+    int (*mkdir)(inode_t* dir, dentry_t* new_dentry, u32 mode,
                  inode_t** out_inode);
-    int (*mknod)(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
-                 uint32_t rdev, inode_t** out_inode);
+    int (*mknod)(inode_t* dir, dentry_t* new_dentry, u32 mode,
+                 u32 rdev, inode_t** out_inode);
     int (*symlink)(inode_t* dir, dentry_t* new_dentry, const char* target,
                    inode_t** out_inode);
 
@@ -685,7 +685,7 @@ struct inode_ops {
     int (*unlink)(inode_t* dir, dentry_t* dentry);
     int (*rmdir)(inode_t* dir, dentry_t* dentry);
     int (*rename)(inode_t* old_dir, dentry_t* old_dentry,
-                  inode_t* new_dir, dentry_t* new_dentry, uint32_t flags);
+                  inode_t* new_dir, dentry_t* new_dentry, u32 flags);
 
     // ── 硬链接 ──
     // old_dentry 正项；new_dentry 负项。后端插入目录条目 + nlink++；
@@ -693,18 +693,18 @@ struct inode_ops {
     int (*link)(dentry_t* old_dentry, inode_t* new_dir, dentry_t* new_dentry);
 
     // ── 其余 ──
-    int (*readlink)(dentry_t* dentry, char* buf, uint32_t bufsiz);
-    int (*truncate)(inode_t* ino, uint64_t new_size);
-    int (*fallocate)(inode_t* ino, uint32_t mode, uint64_t off, uint64_t len);
-    int (*getdents)(inode_t* dir, file_t* file, void* kbuf, uint32_t cap);
+    int (*readlink)(dentry_t* dentry, char* buf, u32 bufsiz);
+    int (*truncate)(inode_t* ino, u64 new_size);
+    int (*fallocate)(inode_t* ino, u32 mode, u64 off, u64 len);
+    int (*getdents)(inode_t* dir, file_t* file, void* kbuf, u32 cap);
     int (*stat)(inode_t* ino, struct kstat* out);
 };
 
 struct file_ops {
     // kbuf 是内核 staging 块；fops 不碰用户指针，不推进 f_pos。
-    int64_t (*read)(file_t* file, void* kbuf, uint64_t len);
-    int64_t (*write)(file_t* file, const void* kbuf, uint64_t len);
-    int64_t (*lseek)(file_t* file, int64_t off, int whence);
+    i64 (*read)(file_t* file, void* kbuf, u64 len);
+    i64 (*write)(file_t* file, const void* kbuf, u64 len);
+    i64 (*lseek)(file_t* file, i64 off, int whence);
     int     (*fsync)(file_t* file);
 };
 ```
@@ -992,7 +992,7 @@ fops（tmpfs）     只接收内核 staging 块；做页查找/分配/pin/拷页
 | `st_ino = idx + 1`，根 idx=0 | `i_ino` 透传 | tmpfs 自己编号（root=1） | 通过：VFS 不重编号 |
 | 目录 `link_count = 2 + 直属子目录数`（D-12） | `i_nlink` | 同规则 | **必须一致**，作为契约测试 |
 | 目录 `size = 条目数` | `i_size` | 同规则 | 通过；VFS 不当字节 |
-| 名字 ≤ 552B（40B 内联 + 外置） | `dentry`/`tmpfs_dirent` 的 `name_len` 为 `uint16_t`，上限由 `s_max_name_len` 给 | tmpfs 255 | 通过：VFS 不写死 255 |
+| 名字 ≤ 552B（40B 内联 + 外置） | `dentry`/`tmpfs_dirent` 的 `name_len` 为 `u16`，上限由 `s_max_name_len` 给 | tmpfs 255 | 通过：VFS 不写死 255 |
 | dentry B+ 树 `(hash, name)` | `tmpfs_dir.by_name` 只按名字；dcache 自己的哈希 | tmpfs 用名字树 | 通过：VFS 不借用 RavenFS 的 XXH64 |
 | 文件四形态 inline/direct/extent（D-5） | `i_size` + 后端 `data_root` 语义 | tmpfs 只有「页 / 洞」 | 通过：VFS 只认「offset → 页」，形态归后端 |
 | 文件 `size <= 160` 为 inline | 不映射到 VFS 字段 | tmpfs 无 inline | 通过：这是后端私有判定 |
@@ -1106,7 +1106,7 @@ fops（tmpfs）     只接收内核 staging 块；做页查找/分配/pin/拷页
 
 #### lseek
 
-- `SEEK_SET/CUR/END`；结果 `< 0` → `-EINVAL`；允许越过 EOF；`f_pos` 用 `uint64_t`，
+- `SEEK_SET/CUR/END`；结果 `< 0` → `-EINVAL`；允许越过 EOF；`f_pos` 用 `u64`，
   但 `lseek` 的负偏移检查在转换前做。
 
 #### fstat / stat 字段

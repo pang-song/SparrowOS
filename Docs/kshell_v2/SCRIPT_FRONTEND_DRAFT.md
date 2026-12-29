@@ -115,7 +115,7 @@
 ### 2.3 解析规则（所有 token 共用）
 
 - 有界比较、**ASCII 大小写不敏感**（`screen` 与 `SCREEN` 等价）；规范写法是大写。
-- 字符串→枚举在 `boot_cfg` 消费端完成，`boot_cfg_t` 里存枚举（`uint8_t`），不存文本。
+- 字符串→枚举在 `boot_cfg` 消费端完成，`boot_cfg_t` 里存枚举（`u8`），不存文本。
 - 未知 token 的落点按 key 分别定义：
   - `echo` / `review` → `NONE`（不打印，绝不强转）；
   - `finish` → `RESET`（只有它保证 fs 卸载 + 日志平稳落地，见 §2.2）。
@@ -252,10 +252,10 @@ struct kshell_v2_frontend
 struct script_ctx
 {
     const char*     path;        // 配置里的路径（静态生命周期）
-    const uint8_t*  base;        // initramfs 文件首字节
-    const uint8_t*  end;         // base + size（不含）
-    const uint8_t*  cur;         // 下一行起点
-    uint32_t        line_no;     // 最近一次交付的物理行号（1 起）
+    const u8*  base;        // initramfs 文件首字节
+    const u8*  end;         // base + size（不含）
+    const u8*  cur;         // 下一行起点
+    u32        line_no;     // 最近一次交付的物理行号（1 起）
     bool            started;     // ##SCRIPT_BEGIN## 是否已打
     bool            eof;         // 游标耗尽
     bool            fatal;       // 不可继续（行长超限等）
@@ -353,31 +353,31 @@ Layer 2  offsets[MAX_RECORDS]  记录定位表（record_seq % MAX_RECORDS → �
 
 ```cpp
 struct run_header {                 // 48B，定长
-    uint64_t ts_us;                 // 数据（开始时间），不是键
-    uint64_t arena_pos;             // 本 run 第一条记录的 arena 线性位置（淘汰时用它推进 head）
-    uint32_t run_seq;               // 键：会话内单调，slot = run_seq % MAX_RUNS
-    uint32_t script_id;             // 工厂分配（同一路径只有一份）
-    uint32_t line_no;               // 脚本物理行
-    uint32_t rec_first;             // 本 run 第一条记录 seq
-    uint32_t rec_count;
-    uint32_t rec_dropped;           // 本 run 因单 run 超限被丢的记录数
-    uint8_t  status;                // OK / FAIL / UNKNOWN
-    uint8_t  risk;
-    uint16_t flags;                 // bit0 = truncated_tail；其余保留
+    u64 ts_us;                 // 数据（开始时间），不是键
+    u64 arena_pos;             // 本 run 第一条记录的 arena 线性位置（淘汰时用它推进 head）
+    u32 run_seq;               // 键：会话内单调，slot = run_seq % MAX_RUNS
+    u32 script_id;             // 工厂分配（同一路径只有一份）
+    u32 line_no;               // 脚本物理行
+    u32 rec_first;             // 本 run 第一条记录 seq
+    u32 rec_count;
+    u32 rec_dropped;           // 本 run 因单 run 超限被丢的记录数
+    u8  status;                // OK / FAIL / UNKNOWN
+    u8  risk;
+    u16 flags;                 // bit0 = truncated_tail；其余保留
 };
 
 struct rec_header {                 // 24B，body 紧随其后
-    uint64_t ts_us;
-    uint32_t seq;                   // = exec_log_record.seq
-    uint32_t run_seq;
-    uint16_t len;
-    uint8_t  level;
-    uint8_t  flags;                 // bit0 = 合成的"命令行"记录
+    u64 ts_us;
+    u32 seq;                   // = exec_log_record.seq
+    u32 run_seq;
+    u16 len;
+    u8  level;
+    u8  flags;                 // bit0 = 合成的"命令行"记录
 };
 ```
 
 `arena` 的实测形态（2026-11-25 落地时确定）：**线性位置 + 取模**的字节环。
-`offsets[]` 存的是**线性位置**（`uint64_t`），不是仓内下标：
+`offsets[]` 存的是**线性位置**（`u64`），不是仓内下标：
 
 - 记录绝不跨环尾：放不下就 `arena_next += MAX_BYTES - (arena_next % MAX_BYTES)`，
   跳到下一圈起点；
@@ -409,24 +409,24 @@ struct rec_header {                 // 24B，body 紧随其后
 ```cpp
 // 实际落地的能力（同一 TU 内）
 struct counters_t {             // 字段名即代码里的 log_counters
-    uint64_t runs_appended;
-    uint64_t records_appended;
-    uint64_t runs_evicted;      // 整段淘汰的命令数
-    uint64_t records_evicted;
-    uint64_t bytes_evicted;
-    uint64_t records_dropped;   // 单 run 超限 / 单条超限
+    u64 runs_appended;
+    u64 records_appended;
+    u64 runs_evicted;      // 整段淘汰的命令数
+    u64 records_evicted;
+    u64 bytes_evicted;
+    u64 records_dropped;   // 单 run 超限 / 单条超限
 };
 
 struct run_desc {               // 前端在 emit 时填
-    uint32_t script_id;
-    uint32_t line_no;
+    u32 script_id;
+    u32 line_no;
     const char* cmd;            // 该行原文（ctx.line_buf，emit 期有效）
-    uint16_t cmd_len;
+    u16 cmd_len;
     // status：不需要改前端 ABI。execute() 在 commit_and_emit() 之前已经累加
     //   stats().commands_failed / unknown_commands，前端在 emit 时与上一次快照
     //   做差即可判 OK / FAIL / UNKNOWN（解析失败不产生 run，只在 DONE 里计数）。
-    uint8_t  status;
-    uint8_t  risk;
+    u8  status;
+    u8  risk;
 };
 
 void append_run(store&, const exec_log_slice& run, const run_desc& d);
@@ -481,7 +481,7 @@ handler → s_slice ──commit_slice_to_ring()──→ 会话环 → rfs_log�
 - **展开后的命令行**：`rec_header.flags.bit0` 的那条记录就是落点；将来解释器把
   `run_desc.cmd` 换成展开后的文本即可，结构不变。
 - **执行深度 / 父 run**：预留的 `run_header.flags` 与 `rec_header.flags` 位域足够；
-  真要记树形结构时加两个 `uint32_t`（parent_run_seq / depth），环布局不用改。
+  真要记树形结构时加两个 `u32`（parent_run_seq / depth），环布局不用改。
 - **并发执行**（真出现了再说）：放弃"一个 run 的记录连续"假设，审查时按
   `rec_header.run_seq` 过滤聚合；仍然不需要树。
 
@@ -658,7 +658,7 @@ const kshell_v2_frontend* kshell_v2_script_frontend(void);
 选择链：`kshell_v2_frontends.cpp`
 
 ```cpp
-enum class kshell_v2_frontend_id_t : uint8_t {
+enum class kshell_v2_frontend_id_t : u8 {
     NONE = 0, SCREEN = 1, SPDB_NET = 2, CI_MAGICBP = 3,
     SCRIPT = 4,          // 新增
 };

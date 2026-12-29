@@ -73,7 +73,7 @@
 | 事实 | 代码依据 |
 |---|---|
 | `thread_spawn`（nr `0x1020`，class 1 SHADOW）创建真内核线程，共享 `process::as`，每线程持 AS 引用（`u_ctx_t::as_ref_held`） | `src/user/syscall.cpp::do_thread_spawn` |
-| `sparrow_thread_ctx` 当前 176 B（22×u64），末尾 `uint64_t cpu_mask`（偏移 168）；`0`=不限制、不继承 leader | `src/include/abi/usercall_abi.h` |
+| `sparrow_thread_ctx` 当前 176 B（22×u64），末尾 `u64 cpu_mask`（偏移 168）；`0`=不限制、不继承 leader | `src/include/abi/usercall_abi.h` |
 | `thread_spawn` 掩码校验高位（`scheduler_valid_cpu_mask`），写入 `task::affinity`；mask==0 落 CPU0，非 0 选当前核（若在掩码内）否则最低置位核；`SPAWN_IMMEDIATE` 只控制入队后踢核 | `src/user/syscall.cpp`、`src/include/user/cpu_mask.h` |
 | 调度器按 `task::affinity` 硬约束入队/偷取；**创建后不可改**（无运行期 setaffinity） | `src/scheduler/per_processor_scheduler.cpp` |
 | `thread` 退出：`exit(60)` 线程级；最后一线程退出把 process 置 zombie；ring3 致命 fault/`exit_group` 走 `do_group_terminate` 整组终止 | `src/user/syscall.cpp`、`src/user/group_terminate.cpp` |

@@ -18,10 +18,10 @@
 
 ```cpp
 struct text_input_event{
-    uint8_t event_type;  // 0:普通字符事件；1：文本控制事件
-    uint8_t reserved0;
-    uint16_t data;       // type=0: Unicode code point；type=1: control code
-    uint64_t decisive_event_seq; // 来源键盘事件序号（用于回溯）
+    u8 event_type;  // 0:普通字符事件；1：文本控制事件
+    u8 reserved0;
+    u16 data;       // type=0: Unicode code point；type=1: control code
+    u64 decisive_event_seq; // 来源键盘事件序号（用于回溯）
 };
 static_assert(sizeof(text_input_event) == 16);
 ```
@@ -37,20 +37,20 @@ static_assert(sizeof(text_input_event) == 16);
 
 ```cpp
 // data 值（event_type == 1）
-constexpr uint16_t TEXT_CTRL_UP       = 0x0001;
-constexpr uint16_t TEXT_CTRL_DOWN     = 0x0002;
-constexpr uint16_t TEXT_CTRL_LEFT     = 0x0003;
-constexpr uint16_t TEXT_CTRL_RIGHT    = 0x0004;
-constexpr uint16_t TEXT_CTRL_HOME     = 0x0005;
-constexpr uint16_t TEXT_CTRL_END      = 0x0006;
-constexpr uint16_t TEXT_CTRL_PGUP     = 0x0007;
-constexpr uint16_t TEXT_CTRL_PGDN     = 0x0008;
-constexpr uint16_t TEXT_CTRL_INSERT   = 0x0009;
-constexpr uint16_t TEXT_CTRL_DELETE   = 0x000A;  // Forward delete
-constexpr uint16_t TEXT_CTRL_ESCAPE   = 0x000B;
-constexpr uint16_t TEXT_CTRL_TAB      = 0x000C;
-constexpr uint16_t TEXT_CTRL_ENTER    = 0x000D;
-constexpr uint16_t TEXT_CTRL_BACKSPACE= 0x000E;
+constexpr u16 TEXT_CTRL_UP       = 0x0001;
+constexpr u16 TEXT_CTRL_DOWN     = 0x0002;
+constexpr u16 TEXT_CTRL_LEFT     = 0x0003;
+constexpr u16 TEXT_CTRL_RIGHT    = 0x0004;
+constexpr u16 TEXT_CTRL_HOME     = 0x0005;
+constexpr u16 TEXT_CTRL_END      = 0x0006;
+constexpr u16 TEXT_CTRL_PGUP     = 0x0007;
+constexpr u16 TEXT_CTRL_PGDN     = 0x0008;
+constexpr u16 TEXT_CTRL_INSERT   = 0x0009;
+constexpr u16 TEXT_CTRL_DELETE   = 0x000A;  // Forward delete
+constexpr u16 TEXT_CTRL_ESCAPE   = 0x000B;
+constexpr u16 TEXT_CTRL_TAB      = 0x000C;
+constexpr u16 TEXT_CTRL_ENTER    = 0x000D;
+constexpr u16 TEXT_CTRL_BACKSPACE= 0x000E;
 ```
 
 说明：
@@ -85,9 +85,9 @@ i8042 IRQ → ps_2_keyboard_event ring (已有)
 
 ```cpp
 struct text_input_subscriber_ctx {
-    uint64_t event_read_seq;        // 读取 i8042_event_publish_seq 的游标
-    uint64_t input_publish_local;   // 产出计数（调试）
-    uint64_t event_drop_recover;    // 掉队恢复计数
+    u64 event_read_seq;        // 读取 i8042_event_publish_seq 的游标
+    u64 input_publish_local;   // 产出计数（调试）
+    u64 event_drop_recover;    // 掉队恢复计数
 };
 ```
 
@@ -95,10 +95,10 @@ struct text_input_subscriber_ctx {
 
 ```cpp
 void* i8042_text_input_subscriber_main(void*) {
-    uint64_t read_seq = i8042_get_publish_seq();
+    u64 read_seq = i8042_get_publish_seq();
 
     while (true) {
-        uint64_t pub = i8042_get_publish_seq();
+        u64 pub = i8042_get_publish_seq();
         if (read_seq == pub) {
             i8042_wait_event(read_seq);
             continue;
@@ -158,11 +158,11 @@ void* i8042_text_input_subscriber_main(void*) {
 text_input_event ev;
 ev.event_type = 0;
 ev.reserved0 = 0;
-ev.data = static_cast<uint16_t>(ch);   // Unicode 码点
+ev.data = static_cast<u16>(ch);   // Unicode 码点
 ev.decisive_event_seq = seq;
 ```
 
-- `data` 字段使用 `uint16_t`，为 UTF-16 BMP（U+0000 ~ U+FFFF）预留。
+- `data` 字段使用 `u16`，为 UTF-16 BMP（U+0000 ~ U+FFFF）预留。
 - 当前实现只映射 ASCII，后续可扩展。
 
 ### 4.4 ESC 键的特殊处理
@@ -174,7 +174,7 @@ Esc（`0x01`）在 Set1 中同时是单个按键和部分扩展序列的前导�
 ### 5.1 元数据
 
 ```cpp
-constexpr uint16_t text_input_ring_size = 1024;
+constexpr u16 text_input_ring_size = 1024;
 alignas(4096) static text_input_event
     text_input_ring[text_input_ring_size];
 
@@ -206,13 +206,13 @@ extern const text_input_event* text_input_ring_readonly_view;
 
 ```cpp
 // 获取当前发布序号
-extern "C" uint64_t text_input_get_publish_seq();
+extern "C" u64 text_input_get_publish_seq();
 
 // 按序号读取单个事件（带 seq-publish_seq 一致性校验）
-extern "C" bool text_input_read_event_by_seq(uint64_t seq, text_input_event* out);
+extern "C" bool text_input_read_event_by_seq(u64 seq, text_input_event* out);
 
 // 阻塞等待新事件（基于全局 publish_seq）
-extern "C" void text_input_wait_event(uint64_t last_publish_seq);
+extern "C" void text_input_wait_event(u64 last_publish_seq);
 ```
 
 适用场景：调试工具、简单转发、单事件循环。
@@ -226,38 +226,38 @@ extern "C" void text_input_wait_event(uint64_t last_publish_seq);
  * @param start_seq      起始 seq
  * @param out_events     输出缓冲区
  * @param max_count      最大读取数
- * @return uint32_t      实际读取数（可能为 0）
+ * @return u32      实际读取数（可能为 0）
  *
  * @note 处理 ring 回绕：如有环回绕，分两次拷贝
  * @note 不阻塞，只是尽量从中心 ring 读取
  */
-extern "C" uint32_t text_input_batch_read(
-    uint64_t start_seq,
+extern "C" u32 text_input_batch_read(
+    u64 start_seq,
     text_input_event* out_events,
-    uint32_t max_count);
+    u32 max_count);
 ```
 
 实现要点：
 
 ```cpp
-uint32_t text_input_batch_read(
-    uint64_t start_seq,
+u32 text_input_batch_read(
+    u64 start_seq,
     text_input_event* out_events,
-    uint32_t max_count)
+    u32 max_count)
 {
-    uint64_t pub = text_input_publish_seq.load(acquire);
+    u64 pub = text_input_publish_seq.load(acquire);
     if (start_seq >= pub) return 0;
 
-    uint64_t avail = pub - start_seq;
+    u64 avail = pub - start_seq;
     if (avail > text_input_ring_size) {
         // 掉队：只读最新 ring_size 个
         start_seq = pub - text_input_ring_size;
         avail = text_input_ring_size;
     }
 
-    uint32_t to_read = (avail < max_count) ? (uint32_t)avail : max_count;
-    uint32_t idx = (uint32_t)(start_seq % text_input_ring_size);
-    uint32_t first_seg = text_input_ring_size - idx;
+    u32 to_read = (avail < max_count) ? (u32)avail : max_count;
+    u32 idx = (u32)(start_seq % text_input_ring_size);
+    u32 first_seg = text_input_ring_size - idx;
     if (first_seg > to_read) first_seg = to_read;
 
     // 第一段：从 idx 到 ring 尾部
@@ -265,7 +265,7 @@ uint32_t text_input_batch_read(
 
     // 第二段：从 ring 头部（如果有回绕）
     if (first_seg < to_read) {
-        uint32_t second_seg = to_read - first_seg;
+        u32 second_seg = to_read - first_seg;
         memcpy(out_events + first_seg, text_input_ring,
                second_seg * sizeof(text_input_event));
     }
@@ -278,7 +278,7 @@ uint32_t text_input_batch_read(
 
 ```cpp
 // 消费者线程主循环（自管 read_seq）
-static uint64_t my_read_seq = 0;
+static u64 my_read_seq = 0;
 
 void consumer_main() {
     // 首次：对齐到当前发布序号
@@ -287,14 +287,14 @@ void consumer_main() {
 
     while (true) {
         text_input_event batch[64];
-        uint32_t n = text_input_batch_read(my_read_seq, batch, 64);
+        u32 n = text_input_batch_read(my_read_seq, batch, 64);
 
         if (n == 0) {
             text_input_wait_event(my_read_seq);
             continue;
         }
 
-        for (uint32_t i = 0; i < n; i++) {
+        for (u32 i = 0; i < n; i++) {
             // 处理 batch[i]
         }
         my_read_seq += n;
@@ -339,16 +339,16 @@ extern u64ka text_input_publish_seq;
 extern u64ka text_input_drop_count;
 extern tid_wait_queue* text_input_subscribers_queue;
 
-extern "C" bool   text_input_read_event_by_seq(uint64_t seq, text_input_event* out);
-extern "C" uint64_t text_input_get_publish_seq();
-extern "C" void   text_input_wait_event(uint64_t last_publish_seq);
+extern "C" bool   text_input_read_event_by_seq(u64 seq, text_input_event* out);
+extern "C" u64 text_input_get_publish_seq();
+extern "C" void   text_input_wait_event(u64 last_publish_seq);
 extern "C" void   text_input_subscriber_init();
 
 // Level 2：批量
-extern "C" uint32_t text_input_batch_read(
-    uint64_t start_seq,
+extern "C" u32 text_input_batch_read(
+    u64 start_seq,
     text_input_event* out_events,
-    uint32_t max_count);
+    u32 max_count);
 ```
 
 ### 7.3 文件落地

@@ -13,7 +13,7 @@
  */
 
 phyaddr_t KernelSpacePgsMemMgr::Inner_fixed_addr_manage(
-uint64_t linear_base, 
+u64 linear_base, 
 phymem_pgs_queue queue, 
 pgaccess access,
 phyaddr_t mapped_phybase,
@@ -50,7 +50,7 @@ bool modify_pgtb
     flag_of_pg.is_executable=access.is_executable;
     for(int i=0;i<queue.entry_count;i++)
     {
-        uint8_t lv=queue.entry[i].pgs_lv;
+        u8 lv=queue.entry[i].pgs_lv;
         flag_of_pg.pg_lv=lv;
         for(int j=0;j<queue.entry[i].pgs_count;j++)
         {
@@ -84,14 +84,14 @@ bool modify_pgtb
  * 处理PTE级别（最后一级）的页表项
  */
 int KernelSpacePgsMemMgr::process_pte_level(
-    uint64_t* pt_base, 
+    u64* pt_base, 
     lowerlv_PgCBtb* pt_PgCBtb, 
-    uint64_t& scan_addr, 
-    uint64_t endaddr,
-    uint64_t pml4_index, 
-    uint64_t pdpt_index, 
-    uint64_t pd_index,
-    uint64_t start_pt_index
+    u64& scan_addr, 
+    u64 endaddr,
+    u64 pml4_index, 
+    u64 pdpt_index, 
+    u64 pd_index,
+    u64 start_pt_index
 ) {
     for (int l = start_pt_index; l < 512; l++) {
         pgflags tmp_flags = pt_PgCBtb->entries[l].flags;
@@ -118,13 +118,13 @@ int KernelSpacePgsMemMgr::process_pte_level(
  * 处理PDE级别（第三级）的页表项
  */
 int KernelSpacePgsMemMgr::process_pde_level(
-    uint64_t* pd_base, 
+    u64* pd_base, 
     lowerlv_PgCBtb* pd_PgCBtb, 
-    uint64_t& scan_addr, 
-    uint64_t endaddr,
-    uint64_t pml4_index, 
-    uint64_t pdpt_index,
-    uint64_t start_pd_index
+    u64& scan_addr, 
+    u64 endaddr,
+    u64 pml4_index, 
+    u64 pdpt_index,
+    u64 start_pd_index
 ) {
     for (int k = start_pd_index; k < 512; k++) {
         pgflags tmp_flags = pd_PgCBtb->entries[k].flags;
@@ -148,11 +148,11 @@ int KernelSpacePgsMemMgr::process_pde_level(
                 }
             } else {
                 // 处理指向PT的普通PDE
-                uint64_t* pt_base;
+                u64* pt_base;
                 lowerlv_PgCBtb* pt_PgCBtb = pd_PgCBtb->entries[k].base.lowerlvPgCBtb;
                 
                 if ((pd_base[k] & PageTableEntry::P_MASK) == 0) {
-                    pt_base = (uint64_t*)pgtb_heap_ptr->pgalloc();
+                    pt_base = (u64*)pgtb_heap_ptr->pgalloc();
                     if (pt_base == nullptr) {
                         kputsSecure("modify_pgtb_in_4lv:pgalloc failed for pt_base\n");
                         return OS_OUT_OF_MEMORY;
@@ -164,11 +164,11 @@ int KernelSpacePgsMemMgr::process_pde_level(
                         return result;
                     }
                 } else {
-                    pt_base = (uint64_t*)(pd_base[k] & PDE::ADDR_PT_MASK);
+                    pt_base = (u64*)(pd_base[k] & PDE::ADDR_PT_MASK);
                 }
                 
                 // 处理PTE级别
-                uint64_t start_pt_index = (scan_addr & lineaddr_index_filters::PT_INDEX_MASK_lv0) >> 12;
+                u64 start_pt_index = (scan_addr & lineaddr_index_filters::PT_INDEX_MASK_lv0) >> 12;
                 int result = process_pte_level(pt_base, pt_PgCBtb, scan_addr, endaddr, 
                                               pml4_index, pdpt_index, k, start_pt_index);
                 
@@ -187,12 +187,12 @@ int KernelSpacePgsMemMgr::process_pde_level(
  * 处理PDPTE级别（第二级）的页表项
  */
 int KernelSpacePgsMemMgr::process_pdpte_level(
-    uint64_t* pdpt_base, 
+    u64* pdpt_base, 
     lowerlv_PgCBtb* pdpt_PgCBtb, 
-    uint64_t& scan_addr, 
-    uint64_t endaddr,
-    uint64_t pml4_index,
-    uint64_t start_pdpt_index
+    u64& scan_addr, 
+    u64 endaddr,
+    u64 pml4_index,
+    u64 start_pdpt_index
 ) {
     for (int j = start_pdpt_index; j < 512; j++) {
         pgflags tmp_flags = pdpt_PgCBtb->entries[j].flags;
@@ -216,11 +216,11 @@ int KernelSpacePgsMemMgr::process_pdpte_level(
                 }
             } else {
                 // 处理指向PD的普通PDPTE
-                uint64_t* pd_base;
+                u64* pd_base;
                 lowerlv_PgCBtb* pd_PgCBtb = pdpt_PgCBtb->entries[j].base.lowerlvPgCBtb;
                 
                 if ((pdpt_base[j] & PageTableEntry::P_MASK) == 0) {
-                    pd_base = (uint64_t*)pgtb_heap_ptr->pgalloc();
+                    pd_base = (u64*)pgtb_heap_ptr->pgalloc();
                     if (pd_base == nullptr) {
                         kputsSecure("modify_pgtb_in_4lv:pgalloc failed for pd_base\n");
                         return OS_OUT_OF_MEMORY;
@@ -232,11 +232,11 @@ int KernelSpacePgsMemMgr::process_pdpte_level(
                         return result;
                     }
                 } else {
-                    pd_base = (uint64_t*)(pdpt_base[j] & PDPTE::ADDR_PD_MASK);
+                    pd_base = (u64*)(pdpt_base[j] & PDPTE::ADDR_PD_MASK);
                 }
                 
                 // 处理PDE级别
-                uint64_t start_pd_index = (scan_addr & lineaddr_index_filters::PD_INDEX_MASK_lv1) >> 21;
+                u64 start_pd_index = (scan_addr & lineaddr_index_filters::PD_INDEX_MASK_lv1) >> 21;
                 int result = process_pde_level(pd_base, pd_PgCBtb, scan_addr, endaddr, 
                                               pml4_index, j, start_pd_index);
                 
@@ -255,23 +255,23 @@ int KernelSpacePgsMemMgr::process_pdpte_level(
  * 处理PML4E级别（第一级）的页表项
  */
 int KernelSpacePgsMemMgr::process_pml4e_level(
-    uint64_t* rootPgtb, 
+    u64* rootPgtb, 
     lowerlv_PgCBtb* root_PgCBtb, 
-    uint64_t& scan_addr, 
-    uint64_t endaddr,
-    uint64_t start_pml4_index
+    u64& scan_addr, 
+    u64 endaddr,
+    u64 start_pml4_index
 ) {
-    for (uint16_t i = start_pml4_index; i < 512; i++) {
+    for (u16 i = start_pml4_index; i < 512; i++) {
         pgflags tmp_flags = root_PgCBtb->entries[i].flags;
         if (tmp_flags.is_exist) {
             if (tmp_flags.is_atom) {
                 kputsSecure("modify_pgtb_in_4lv:atom entry in Pml4 not support\n");
                 return OS_BAD_FUNCTION;
             } else {
-                uint64_t* pdpt_base;
+                u64* pdpt_base;
                 
                 if ((rootPgtb[i] & PageTableEntry::P_MASK) == 0) {
-                    pdpt_base = (uint64_t*)pgtb_heap_ptr->pgalloc();
+                    pdpt_base = (u64*)pgtb_heap_ptr->pgalloc();
                     if (pdpt_base == nullptr) {
                         kputsSecure("modify_pgtb_in_4lv:pgalloc failed for pdpt_base\n");
                         return OS_OUT_OF_MEMORY;
@@ -283,13 +283,13 @@ int KernelSpacePgsMemMgr::process_pml4e_level(
                         return result;
                     }
                 } else {
-                    pdpt_base = (uint64_t*)(rootPgtb[i] & PML4E::ADDR_MASK);
+                    pdpt_base = (u64*)(rootPgtb[i] & PML4E::ADDR_MASK);
                 }
                 
                 lowerlv_PgCBtb* pdpt_PgCBtb = root_PgCBtb->entries[i].base.lowerlvPgCBtb;
                 
                 // 处理PDPTE级别
-                uint64_t start_pdpt_index = (scan_addr & lineaddr_index_filters::PDPT_INDEX_MASK_lv2) >> 30;
+                u64 start_pdpt_index = (scan_addr & lineaddr_index_filters::PDPT_INDEX_MASK_lv2) >> 30;
                 int result = process_pdpte_level(pdpt_base, pdpt_PgCBtb, scan_addr, endaddr, i, start_pdpt_index);
                 
                 if (result == OS_EARLY_RETURN) {
@@ -303,23 +303,23 @@ int KernelSpacePgsMemMgr::process_pml4e_level(
     return OS_SUCCESS;
 }
 int KernelSpacePgsMemMgr::process_pml5e_level(
-    uint64_t* rootPgtb, 
+    u64* rootPgtb, 
     lowerlv_PgCBtb* root_PgCBtb, 
-    uint64_t& scan_addr, 
-    uint64_t endaddr,
-    uint64_t start_pml5_index
+    u64& scan_addr, 
+    u64 endaddr,
+    u64 start_pml5_index
 ) {
-    for (uint16_t i = start_pml5_index; i < 512; i++) {
+    for (u16 i = start_pml5_index; i < 512; i++) {
         pgflags tmp_flags = root_PgCBtb->entries[i].flags;
         if (tmp_flags.is_exist) {
             if (tmp_flags.is_atom) {
                 kputsSecure("modify_pgtb_in_5lvpg:atom entry in Pml5 not support\n");
                 return OS_BAD_FUNCTION;
             } else {
-                uint64_t* pml4_base;
+                u64* pml4_base;
                 
                 if ((rootPgtb[i] & PageTableEntry::P_MASK) == 0) {
-                    pml4_base = (uint64_t*)pgtb_heap_ptr->pgalloc();
+                    pml4_base = (u64*)pgtb_heap_ptr->pgalloc();
                     if (pml4_base == nullptr) {
                         kputsSecure("modify_pgtb_in_5lvpg:pgalloc failed for pml4_base\n");
                         return OS_OUT_OF_MEMORY;
@@ -331,13 +331,13 @@ int KernelSpacePgsMemMgr::process_pml5e_level(
                         return result;
                     }
                 } else {
-                    pml4_base = (uint64_t*)(rootPgtb[i] & PML5E::ADDR_MASK);
+                    pml4_base = (u64*)(rootPgtb[i] & PML5E::ADDR_MASK);
                 }
                 
                 lowerlv_PgCBtb* pml4_PgCBtb = root_PgCBtb->entries[i].base.lowerlvPgCBtb;
                 
                 // 处理PML4E级别
-                uint64_t start_pml4_index = (scan_addr & lineaddr_index_filters::PML4_INDEX_MASK_lv3) >> 39;
+                u64 start_pml4_index = (scan_addr & lineaddr_index_filters::PML4_INDEX_MASK_lv3) >> 39;
                 int result = process_pml4e_level(pml4_base, pml4_PgCBtb, scan_addr, endaddr,start_pml4_index);
                 
                 if (result == OS_EARLY_RETURN) {
@@ -356,37 +356,37 @@ int KernelSpacePgsMemMgr::process_pml5e_level(
  * 返回值为OS_SUCCESS或OS_EARLY_RETURN表示成功，其他值表示失败
  * OS_OUT_OF_MEMORY表示特殊堆内存耗尽
  */
-int KernelSpacePgsMemMgr::modify_pgtb_in_4lv(uint64_t base, uint64_t endaddr) {
+int KernelSpacePgsMemMgr::modify_pgtb_in_4lv(u64 base, u64 endaddr) {
     lowerlv_PgCBtb* root_PgCBtb = rootlv4PgCBtb->base.lowerlvPgCBtb;
-    uint64_t* rootPgtb = pgtb_heap_ptr->pgtb_root_phyaddr;
-    uint64_t scan_addr = base;
+    u64* rootPgtb = pgtb_heap_ptr->pgtb_root_phyaddr;
+    u64 scan_addr = base;
     
     // 计算起始PML4索引
-    uint64_t start_pml4_index = (scan_addr & lineaddr_index_filters::PML4_INDEX_MASK_lv3) >> 39;
+    u64 start_pml4_index = (scan_addr & lineaddr_index_filters::PML4_INDEX_MASK_lv3) >> 39;
     
     // 从PML4级别开始处理
     return process_pml4e_level(rootPgtb, root_PgCBtb, scan_addr, endaddr, start_pml4_index);
 }
-int KernelSpacePgsMemMgr::modify_pgtb_in_5lv(phyaddr_t base, uint64_t endaddr)
+int KernelSpacePgsMemMgr::modify_pgtb_in_5lv(phyaddr_t base, u64 endaddr)
 {
     lowerlv_PgCBtb* rootlv4PgCBtb;
-    uint64_t* rootPgtb = pgtb_heap_ptr->pgtb_root_phyaddr;
-    uint64_t scan_addr = base;
+    u64* rootPgtb = pgtb_heap_ptr->pgtb_root_phyaddr;
+    u64 scan_addr = base;
     // 计算起始PML5索引
-    uint64_t start_pml5_index = (scan_addr & lineaddr_index_filters::PML5_INDEX_MASK_lv4) >> 48;
+    u64 start_pml5_index = (scan_addr & lineaddr_index_filters::PML5_INDEX_MASK_lv4) >> 48;
     
     // 从PML5级别开始处理
     return process_pml5e_level(rootPgtb, rootlv4PgCBtb, scan_addr, endaddr, start_pml5_index);
 }
 
-void *KernelSpacePgsMemMgr::pgs_allocate(uint64_t size_in_byte, pgaccess access, uint8_t align_require)
+void *KernelSpacePgsMemMgr::pgs_allocate(u64 size_in_byte, pgaccess access, u8 align_require)
 {
 
     if(size_in_byte==0)return nullptr;
     phyaddr_t scan_addr = 0x100000;
     size_in_byte += PAGE_OFFSET_MASK[0];
     size_in_byte &= ~PAGE_OFFSET_MASK[0];
-    uint64_t align_require_mask = (1ULL << align_require) - 1;
+    u64 align_require_mask = (1ULL << align_require) - 1;
     phy_memDescriptor*usage_query_result=nullptr;
     while(true){
     usage_query_result = queryPhysicalMemoryUsage(scan_addr,size_in_byte);
@@ -435,8 +435,8 @@ void *KernelSpacePgsMemMgr::pgs_allocate(uint64_t size_in_byte, pgaccess access,
 void *KernelSpacePgsMemMgr::pgs_remapp(phyaddr_t addr, pgflags flags, vaddr_t vbase)
 {
     // 根据物理基址addr使用phymemSubMgr子系统中物理内存段增减引用数
-    int remap_result = phymemSubMgr.remap_inc(addr);uint64_t size_in_byte;
-    uint64_t numof_4kbpgs;
+    int remap_result = phymemSubMgr.remap_inc(addr);u64 size_in_byte;
+    u64 numof_4kbpgs;
     
     // 若是失败再尝试使用gBaseMemMgr的物理内存段增减引用数接口
     if (remap_result != 0) {
@@ -570,12 +570,12 @@ void *KernelSpacePgsMemMgr::pgs_remapp(phyaddr_t addr, pgflags flags, vaddr_t vb
     }
 }
 
-void *KernelSpacePgsMemMgr::phy_pgs_allocate(uint64_t size_in_byte, uint8_t align_require)
+void *KernelSpacePgsMemMgr::phy_pgs_allocate(u64 size_in_byte, u8 align_require)
 {
     
     return phymemSubMgr.alloc((size_in_byte+4095)>>12,align_require);
 }
-int KernelSpacePgsMemMgr::fixedaddr_phy_pgs_allocate(phyaddr_t addr, uint64_t size_in_byte)
+int KernelSpacePgsMemMgr::fixedaddr_phy_pgs_allocate(phyaddr_t addr, u64 size_in_byte)
 {
     return phymemSubMgr.fixedaddr_allocate(addr,(size_in_byte+4095)>>12);
 }
@@ -648,8 +648,8 @@ int KernelSpacePgsMemMgr::pgs_free(phyaddr_t addr, size_t size_in_byte)
  }
 
 
- KernelSpacePgsMemMgr::phymem_pgs_queue *KernelSpacePgsMemMgr::seg_to_queue(phyaddr_t base,uint64_t size_in_bytes){
-    uint64_t end_addr = base + size_in_bytes;
+ KernelSpacePgsMemMgr::phymem_pgs_queue *KernelSpacePgsMemMgr::seg_to_queue(phyaddr_t base,u64 size_in_bytes){
+    u64 end_addr = base + size_in_bytes;
     end_addr+=PAGE_SIZE_IN_LV[0]-1;
     end_addr&=~PAGE_OFFSET_MASK[0];
     phymem_pgs_queue* queue = new phymem_pgs_queue;

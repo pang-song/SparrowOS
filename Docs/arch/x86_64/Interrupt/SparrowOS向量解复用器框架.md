@@ -71,9 +71,9 @@ struct ipi_descrioptor_t {
 };
 
 struct interrupt_token_t {
-    uint64_t flags;                   // bit 0: TOKEN_FLAG_MASK_TOKEN_SCHEDULE
-    uint64_t token_private;           // O(1) 触发源编码
-    uint64_t (*func)(interrupt_token_t* token);  // 必须返回
+    u64 flags;                   // bit 0: TOKEN_FLAG_MASK_TOKEN_SCHEDULE
+    u64 token_private;           // O(1) 触发源编码
+    u64 (*func)(interrupt_token_t* token);  // 必须返回
 };
 ```
 
@@ -127,9 +127,9 @@ Trampoline 在 GPR 与 iretq 之间插入了 vec, 导致栈布局与 `x64_standa
 
 ```cpp
 struct x64_vec_demux_frame {
-    uint64_t rax, rbx, rcx, rdx, rsi, rdi;
-    uint64_t r8, r9, r10, r11, r12, r13, r14, r15, rbp;
-    uint64_t vec;
+    u64 rax, rbx, rcx, rdx, rsi, rdi;
+    u64 r8, r9, r10, r11, r12, r13, r14, r15, rbp;
+    u64 vec;
     iret_complex_context iret;
 };
 ```
@@ -269,10 +269,10 @@ FRED MSR 也是 per-CPU (thread-scoped), 各 CPU 填入自己的栈顶地址即�
 
 ```cpp
 // 统一外部接口 (IDT/FRED 共用, 实现在 vec_demux 方法之上)
-uint8_t out_interrupt_vec_alloc(interrupt_token_t*, uint32_t pid, int*);
-uint8_t out_interrupt_vec_alloc_by_apicid(interrupt_token_t*, uint32_t apicid, int*);
-int  out_interrupt_vec_free(uint8_t vec, uint32_t pid);
-interrupt_token_t* out_interrupt_vec_get(uint8_t vec, uint32_t pid, int*);
+u8 out_interrupt_vec_alloc(interrupt_token_t*, u32 pid, int*);
+u8 out_interrupt_vec_alloc_by_apicid(interrupt_token_t*, u32 apicid, int*);
+int  out_interrupt_vec_free(u8 vec, u32 pid);
+interrupt_token_t* out_interrupt_vec_get(u8 vec, u32 pid, int*);
 ```
 
 alloc_vec 扫描跳过条件:

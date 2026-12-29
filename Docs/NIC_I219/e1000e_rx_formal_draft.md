@@ -54,25 +54,25 @@ e1000e_device_v1_t：4 个 sink 槽
 ## 2. 驱动接口
 
 ```cpp
-enum class rx_class_t : uint8_t { arp = 0, ipv4, ipv6, spdb, other };
+enum class rx_class_t : u8 { arp = 0, ipv4, ipv6, spdb, other };
 
 struct rx_frame_view_t {
-    const uint8_t* data;      // 14 B 以太头起；回调返回后失效
-    uint16_t len;             // 不含 FCS
-    uint16_t ethertype;       // VLAN 已剥到内层
-    uint16_t vlan_tci;        // 有标签时有效
-    uint8_t  flags;           // bit0 = 有 VLAN
+    const u8* data;      // 14 B 以太头起；回调返回后失效
+    u16 len;             // 不含 FCS
+    u16 ethertype;       // VLAN 已剥到内层
+    u16 vlan_tci;        // 有标签时有效
+    u8  flags;           // bit0 = 有 VLAN
 };
 
 struct rx_sink_ops {
-    uint32_t (*deliver)(void* ctx, const rx_frame_view_t* f);
+    u32 (*deliver)(void* ctx, const rx_frame_view_t* f);
     void     (*quiesce)(void* ctx);   // rx_stop 时叫醒前端等待者
 };
 
 loc_code_t rx_sink_register(rx_class_t c, const rx_sink_ops* ops, void* ctx);
 loc_code_t rx_sink_unregister(rx_class_t c);
 
-loc_code_t rx_start(uint32_t buf_bytes);
+loc_code_t rx_start(u32 buf_bytes);
 loc_code_t rx_stop();
 ```
 
@@ -117,19 +117,19 @@ arm/disarm。
 
 ```cpp
 struct spdb_rx_ring {
-    uint8_t*  buf;        // depth × stride
-    uint16_t* len;        // 每槽长度
-    uint32_t  depth, stride;
-    uint64_t  head, tail;
-    uint64_t  enqueued, consumed, dropped, oversize;
-    uint64_t  wait_calls, wait_wakes, wake_calls, wake_safety;
+    u8*  buf;        // depth × stride
+    u16* len;        // 每槽长度
+    u32  depth, stride;
+    u64  head, tail;
+    u64  enqueued, consumed, dropped, oversize;
+    u64  wait_calls, wait_wakes, wake_calls, wake_safety;
     task*     consumer;
     spinlock_cpp_t lock;
 };
 
-loc_code_t spdb_rx_start(uint32_t depth, uint32_t stride);
+loc_code_t spdb_rx_start(u32 depth, u32 stride);
 loc_code_t spdb_rx_stop();
-bool spdb_rx_take(uint8_t* dst, uint32_t cap, uint32_t* len_out);
+bool spdb_rx_take(u8* dst, u32 cap, u32* len_out);
 void spdb_rx_wait();
 ```
 

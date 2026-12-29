@@ -108,7 +108,7 @@
 // src/include/Scheduler/process.h（形状冻结）
 struct process {
     ...
-    rb_map<uint32_t, file_t*> fds;  // fd(0..255) → file_t*；节点 = kv_entry{key=fd, value=file_t*}
+    rb_map<u32, file_t*> fds;  // fd(0..255) → file_t*；节点 = kv_entry{key=fd, value=file_t*}
     kmutex                    fd_lock; // 保护 fds；允许锁内分配 rb 节点
 };
 ```

@@ -170,8 +170,8 @@
 ```cpp
 struct rfs_mem_source {
     void*  ctx;
-    void*  (*alloc)(void* ctx, uint64_t bytes, uint64_t align);
-    void   (*free)(void* ctx, void* p, uint64_t bytes);
+    void*  (*alloc)(void* ctx, u64 bytes, u64 align);
+    void   (*free)(void* ctx, void* p, u64 bytes);
 };
 ```
 
@@ -198,7 +198,7 @@ env 回调**不承诺线程安全**；串行化由调用方负责（FS 用 `fr >
 ### 3.5 ABI
 
 树内静态链接，暂不做版本号；但字段**只允许尾部追加**，不重排。若将来跨镜像/插件，
-再加 `uint32_t abi_version` 与 `uint32_t struct_size`（放在最前）。
+再加 `u32 abi_version` 与 `u32 struct_size`（放在最前）。
 
 ---
 
@@ -255,7 +255,7 @@ E1 期间允许 `platform_*` 与 `env` 并存；**E1 结束时**，核心 TU 里
 
 | 方案 | 做法 | 代价 |
 |---|---|---|
-| a | env 给 `alignas(64) uint8_t storage[128]` + ops 表 | env 里出现存储几何；每个世界（含每个宿主测试）都要填一张表 |
+| a | env 给 `alignas(64) u8 storage[128]` + ops 表 | env 里出现存储几何；每个世界（含每个宿主测试）都要填一张表 |
 | b | **链接期钩子**：本层给存储，每个镜像链接恰好一份实现 TU | 按世界分叉，但只在锁这一处；漏 TU 是链接期错误 |
 | c | 锁对象走 `env->meta_alloc` | 每片多一次分配 + 多一个失败面；片锁在 init 期拿，可接受 |
 

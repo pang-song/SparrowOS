@@ -156,20 +156,20 @@ The v4 foundation allocator uses 3·2^N bits total, divided into two regions:
 
 ```cpp
 // Non-order0 node (2-bit):
-uint8_t node_read(uint64_t heap_idx) {
-    uint64_t boff = heap_idx << 1;                    // always even
+u8 node_read(u64 heap_idx) {
+    u64 boff = heap_idx << 1;                    // always even
     return (bitmap[boff >> 6] >> (boff & 63)) & 0b11;
 }
-void node_write(uint64_t heap_idx, uint8_t val) {
-    uint64_t boff = heap_idx << 1;
-    uint64_t& w = bitmap[boff >> 6];
-    uint8_t   sh = boff & 63;
-    w = (w & ~(0b11ull << sh)) | ((uint64_t)(val & 0b11) << sh);
+void node_write(u64 heap_idx, u8 val) {
+    u64 boff = heap_idx << 1;
+    u64& w = bitmap[boff >> 6];
+    u8   sh = boff & 63;
+    w = (w & ~(0b11ull << sh)) | ((u64)(val & 0b11) << sh);
 }
 
 // Order0 leaf (1-bit):
-bool leaf_read(uint64_t leaf_idx) {
-    uint64_t boff = (1ull << N) + leaf_idx;
+bool leaf_read(u64 leaf_idx) {
+    u64 boff = (1ull << N) + leaf_idx;
     return (bitmap[boff >> 6] >> (boff & 63)) & 1;
 }
 ```

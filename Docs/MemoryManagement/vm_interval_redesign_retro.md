@@ -44,15 +44,15 @@ if (interval.size % 0x1000 != 0) return FAIL;  // 必须是页对齐
 
 ```cpp
 struct vm_interval {
-    uint64_t vpn;      // Virtual Page Number: (vaddr >> 12)
-    uint64_t ppn;      // Physical Page Number: (paddr >> 12)
-    uint64_t npages;   // Number of 4KB pages
+    u64 vpn;      // Virtual Page Number: (vaddr >> 12)
+    u64 ppn;      // Physical Page Number: (paddr >> 12)
+    u64 npages;   // Number of 4KB pages
     pgaccess access;
 
     // 辅助方法
     vaddr_t   vbase()    const;   // 右对齐提取低 52bit 后左移 12
     phyaddr_t pbase()    const;   // 同上
-    uint64_t  byte_cnt() const;   // npages << 12
+    u64  byte_cnt() const;   // npages << 12
 
     bool is_kernel_address() const;
     bool vaddr_belong(vaddr_t addr) const;
@@ -106,14 +106,14 @@ struct vm_interval {
 
 ```cpp
 struct vm_interval {
-    uint64_t vpn;    // Virtual Page Number: (vaddr >> 12)
-    uint64_t ppn;    // Physical Page Number: (paddr >> 12)
-    uint64_t npages; // Number of 4KB pages
+    u64 vpn;    // Virtual Page Number: (vaddr >> 12)
+    u64 ppn;    // Physical Page Number: (paddr >> 12)
+    u64 npages; // Number of 4KB pages
     pgaccess access;
     // 辅助方法
     vaddr_t   vbase()    const;
     phyaddr_t pbase()    const;
-    uint64_t  byte_cnt() const;
+    u64  byte_cnt() const;
 };
 ```
 
@@ -224,8 +224,8 @@ struct vm_interval {
 ```cpp
 struct movable_file_entry_t {
     vm_interval interval;  // 物理/虚拟区间（页对齐）
-    uint64_t offset;       // 文件在区间内的偏移量
-    uint64_t size;         // 文件原始字节数（可非对齐）
+    u64 offset;       // 文件在区间内的偏移量
+    u64 size;         // 文件原始字节数（可非对齐）
 };
 ```
 
@@ -237,7 +237,7 @@ struct movable_file_entry_t {
 ```cpp
 struct vm_interval_payload {
     vm_interval interval;
-    uint64_t is_fixed_property:1;
+    u64 is_fixed_property:1;
 };
 ```
 
@@ -249,7 +249,7 @@ struct vm_interval_payload {
 struct vphypair_t {
     vaddr_t   vaddr;
     phyaddr_t paddr;
-    uint32_t  size;
+    u32  size;
 };
 ```
 

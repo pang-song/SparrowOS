@@ -44,9 +44,9 @@
 
 ```cpp
 struct kbd_char_subscriber_ctx {
-    uint64_t event_read_seq;      // 读取 i8042_event_publish_seq 的游标
-    uint64_t char_publish_local;  // 本线程产出字符计数（调试/统计）
-    uint64_t event_drop_recover;  // 事件层掉队恢复次数
+    u64 event_read_seq;      // 读取 i8042_event_publish_seq 的游标
+    u64 char_publish_local;  // 本线程产出字符计数（调试/统计）
+    u64 event_drop_recover;  // 事件层掉队恢复次数
 };
 ```
 
@@ -98,7 +98,7 @@ struct kbd_char_subscriber_ctx {
 ### 6.1 事件结构
 
 ```cpp
-enum kbd_char_flags : uint16_t {
+enum kbd_char_flags : u16 {
     kbd_char_flag_none         = 0,
     kbd_char_flag_repeat       = 1 << 0,
     kbd_char_flag_from_keypad  = 1 << 1,
@@ -107,10 +107,10 @@ enum kbd_char_flags : uint16_t {
 
 struct kbd_char_event {
     char     ch;            // 当前先用 ASCII
-    uint8_t  reserved0;
-    uint16_t flags;
-    uint32_t source_key;    // 来源 key_code + 扩展位（调试/回溯）
-    uint64_t decisive_event_seq; // 该字符最终成型所依赖的决定性键盘事件序号
+    u8  reserved0;
+    u16 flags;
+    u32 source_key;    // 来源 key_code + 扩展位（调试/回溯）
+    u64 decisive_event_seq; // 该字符最终成型所依赖的决定性键盘事件序号
 };
 static_assert(sizeof(kbd_char_event) == 16);
 ```
@@ -118,7 +118,7 @@ static_assert(sizeof(kbd_char_event) == 16);
 ### 6.2 ring 元数据
 
 ```cpp
-constexpr uint16_t kbd_char_ring_size = 1024; // 可按压测调大
+constexpr u16 kbd_char_ring_size = 1024; // 可按压测调大
 alignas(4096) static kbd_char_event kbd_char_ring[kbd_char_ring_size];
 
 u16ka kbd_char_tail_idx;        // 下一个写槽
@@ -154,9 +154,9 @@ tid_wait_queue* kbd_char_subscribers_queue;
 
 字符层提供与 i8042 层同构接口：
 
-1. `uint64_t kbd_char_get_publish_seq()`
-2. `bool kbd_char_read_event_by_seq(uint64_t seq, kbd_char_event* out)`
-3. `void kbd_char_wait_event(uint64_t last_publish_seq)`
+1. `u64 kbd_char_get_publish_seq()`
+2. `bool kbd_char_read_event_by_seq(u64 seq, kbd_char_event* out)`
+3. `void kbd_char_wait_event(u64 last_publish_seq)`
 
 消费者范式：
 

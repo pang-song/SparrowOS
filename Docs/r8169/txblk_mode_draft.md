@@ -93,7 +93,7 @@
 { "r8169.mode", BOOT_CFG_VAL_U64, BOOT_CFG_OWNER_KERNEL },
 
 /* 取值落地 */
-enum class r8169_mode_t : uint8_t {
+enum class r8169_mode_t : u8 {
     WORK  = 0,   // 业务：TX+RX 全权能
     TXLAB = 1,   // 非阻塞 TX 实验：自旋档（见 txlab_mode_draft.md）
     TXBLK = 2,   // 阻塞 TX 实验：阻塞提交 + ISR 唤醒 + 兜底线程（本文）
@@ -235,15 +235,15 @@ w16(IntrStatus, status)          // W1C 最后
 
 ```cpp
 struct txblk_slot {
-    volatile uint64_t block_token;   // FREE / BUSY（等空槽的谓词）
-    volatile uint64_t done;          // 0=在飞 1=完成 2=废弃（等完成的谓词）
-    volatile uint64_t submit_tsc;    // fill 时刻 —— 超时扫描的判据源
-    volatile uint64_t complete_tsc;  // 回收时刻（ISR 或兜底写入）
-    uint64_t          epoch;
-    uint32_t          id;
-    uint32_t          len;
-    uint32_t          flags;
-    uint32_t          reaped_by;     // 0=未收 1=ISR 2=兜底（诊断位）
+    volatile u64 block_token;   // FREE / BUSY（等空槽的谓词）
+    volatile u64 done;          // 0=在飞 1=完成 2=废弃（等完成的谓词）
+    volatile u64 submit_tsc;    // fill 时刻 —— 超时扫描的判据源
+    volatile u64 complete_tsc;  // 回收时刻（ISR 或兜底写入）
+    u64          epoch;
+    u32          id;
+    u32          len;
+    u32          flags;
+    u32          reaped_by;     // 0=未收 1=ISR 2=兜底（诊断位）
     task_wait_queue waitq;   // 本槽等待者
 };
 ```
@@ -462,22 +462,22 @@ r8169 offline
 
 ```cpp
 struct txblk_stats {
-    uint64_t submitted;      // 提交线程成功交给 NIC 的帧数
-    uint64_t completed;      // 完成总数（= isr_reap + fb_reap）
-    uint64_t isr_reap;       // 由 ISR 回收
-    uint64_t fb_reap;        // 由兜底线程回收（丢中断的直接计数）
-    uint64_t fb_kick;        // 兜底补敲门铃次数（丢门铃）
-    uint64_t fb_abort;       // 判死劝退次数（描述符卡死）
-    uint64_t isr_empty;      // ISR 进了但一条没收到（边沿虚警/合并的诊断量）
-    uint64_t spurious;       // status==0xFFFF 或不在 kTxBits
-    uint64_t full_waits;     // 因目标槽 BUSY 阻塞的次数
-    uint64_t ticks;          // 兜底线程 tick 数
-    uint64_t cur_seq;        // 已提交尾（单调）
-    uint64_t dirty_seq;      // 已回收头（单调）
-    uint32_t in_flight;
-    uint32_t last_class;     // 上一 tick 的分诊结果
-    uint32_t hard_stall;     // 一旦置 1，本档进入收场
-    uint32_t ready;
+    u64 submitted;      // 提交线程成功交给 NIC 的帧数
+    u64 completed;      // 完成总数（= isr_reap + fb_reap）
+    u64 isr_reap;       // 由 ISR 回收
+    u64 fb_reap;        // 由兜底线程回收（丢中断的直接计数）
+    u64 fb_kick;        // 兜底补敲门铃次数（丢门铃）
+    u64 fb_abort;       // 判死劝退次数（描述符卡死）
+    u64 isr_empty;      // ISR 进了但一条没收到（边沿虚警/合并的诊断量）
+    u64 spurious;       // status==0xFFFF 或不在 kTxBits
+    u64 full_waits;     // 因目标槽 BUSY 阻塞的次数
+    u64 ticks;          // 兜底线程 tick 数
+    u64 cur_seq;        // 已提交尾（单调）
+    u64 dirty_seq;      // 已回收头（单调）
+    u32 in_flight;
+    u32 last_class;     // 上一 tick 的分诊结果
+    u32 hard_stall;     // 一旦置 1，本档进入收场
+    u32 ready;
 };
 ```
 

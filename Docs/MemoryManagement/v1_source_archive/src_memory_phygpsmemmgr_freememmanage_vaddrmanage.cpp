@@ -12,13 +12,13 @@
  * 要从前向后扫描一个空闲虚拟地址空间
  * 以及最后使用Inner_fixed_addr_manage分配
 */
-void *KernelSpacePgsMemMgr::pgs_allocate_remapped(size_t size_in_byte, pgflags flags, uint8_t align_require)
+void *KernelSpacePgsMemMgr::pgs_allocate_remapped(size_t size_in_byte, pgflags flags, u8 align_require)
 {
     if(size_in_byte==0)return nullptr;
     size_in_byte+=PAGE_OFFSET_MASK[0];
     size_in_byte&=~PAGE_OFFSET_MASK[0];
     vaddr_t vend;
-    uint64_t numof_4kbpgs=size_in_byte>>12;
+    u64 numof_4kbpgs=size_in_byte>>12;
     if(align_require<12)align_require=12;
     // 修改：从前向后扫描空闲虚拟地址空间，而不是直接在vaddrobj_count处分配
     // 查找第一个合适的空闲虚拟地址空间
@@ -84,7 +84,7 @@ void *KernelSpacePgsMemMgr::pgs_allocate_remapped(size_t size_in_byte, pgflags f
         if(orient_seg.subtb==nullptr)return nullptr;
         orient_seg.num_of_subtb_entries=orient_seg.max_num_of_subtb_entries;
         vaddr_t scan_addr=vbase;
-        for(uint64_t i=0;i<orient_seg.max_num_of_subtb_entries;i++)
+        for(u64 i=0;i<orient_seg.max_num_of_subtb_entries;i++)
         {
             phymem_pgs_queue*pacage=seg_to_queue(scan_addr,orient_seg.subtb[i].num_of_4kbpgs*PAGE_SIZE_IN_LV[0]);
             if(pacage==nullptr)
@@ -159,7 +159,7 @@ void* KernelSpacePgsMemMgr::v_to_phyaddrtraslation(vaddr_t vaddr) {
                     // 检查虚拟地址是否在当前子段范围内
                     if (vaddr >= current_base && vaddr < sub_seg_end) {
                         // 计算在当前子段中的偏移量
-                        uint64_t offset = vaddr - current_base;
+                        u64 offset = vaddr - current_base;
                         return (void*)(sub_seg.phybase + offset);
                     }
                     
@@ -167,7 +167,7 @@ void* KernelSpacePgsMemMgr::v_to_phyaddrtraslation(vaddr_t vaddr) {
                 }
             } else {
                 // 连续分配情况：直接计算偏移量
-                uint64_t offset = vaddr - seg.base;
+                u64 offset = vaddr - seg.base;
                 if (seg.subtb != nullptr) {
                     return (void*)(seg.subtb[0].phybase + offset);
                 }
@@ -180,7 +180,7 @@ void* KernelSpacePgsMemMgr::v_to_phyaddrtraslation(vaddr_t vaddr) {
     // 未找到包含该虚拟地址的段，尝试通过页表查询
     PgControlBlockHeader& lv1_entry = PgCBtb_lv1_entry_query(vaddr);
     if (lv1_entry.flags.is_exist && !lv1_entry.flags.is_atom) {
-        uint16_t lv0_index = (vaddr & 0x1FF000) >> 12;  // PT_INDEX_MASK_lv0
+        u16 lv0_index = (vaddr & 0x1FF000) >> 12;  // PT_INDEX_MASK_lv0
         PgControlBlockHeader& lv0_entry = lv1_entry.base.lowerlvPgCBtb->entries[lv0_index];
         if (lv0_entry.flags.is_exist && lv0_entry.flags.is_atom) {
             phyaddr_t phy_addr = lv0_entry.base.base_phyaddr;
@@ -208,7 +208,7 @@ void* KernelSpacePgsMemMgr::pgs_fixedaddr_allocate_remapped(IN phyaddr_t addr, I
     // 对齐大小到页边界
     size_in_byte += PAGE_OFFSET_MASK[0];
     size_in_byte &= ~PAGE_OFFSET_MASK[0];
-    uint64_t numof_4kbpgs = size_in_byte >> 12;
+    u64 numof_4kbpgs = size_in_byte >> 12;
     
     // 尝试使用固定物理地址分配器分配物理内存
     int alloc_result = phymemSubMgr.fixedaddr_allocate(addr, size_in_byte);
@@ -304,13 +304,13 @@ void* KernelSpacePgsMemMgr::pgs_fixedaddr_allocate_remapped(IN phyaddr_t addr, I
 int KernelSpacePgsMemMgr::pgs_remapped_free(vaddr_t addr)
 {
     // 查找虚拟地址段
-    for (uint16_t i = 0; i < vaddrobj_count; i++) {
+    for (u16 i = 0; i < vaddrobj_count; i++) {
         vaddr_seg_t& seg = vaddr_objs[i];
         
         // 检查地址是否在该段中
         if (addr == seg.base ) {
             // 找到对应的虚拟地址段，开始释放物理内存
-            for (uint16_t j = 0; j < seg.num_of_subtb_entries; j++) {
+            for (u16 j = 0; j < seg.num_of_subtb_entries; j++) {
                 vaddr_seg_subtb_t& sub_seg = seg.subtb[j];
                 // 减少物理内存段的引用计数
                 int remap_result = phymemSubMgr.remap_dec(sub_seg.phybase);
@@ -334,7 +334,7 @@ int KernelSpacePgsMemMgr::pgs_remapped_free(vaddr_t addr)
             
             // 使用线性表删除函数删除虚拟地址空间
             linearTBSerialDelete(
-                (uint64_t*)&vaddrobj_count,
+                (u64*)&vaddrobj_count,
                 i, i,
                 vaddr_objs,
                 sizeof(vaddr_seg_t)

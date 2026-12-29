@@ -37,7 +37,7 @@ void delay(unsigned int milliseconds) {
     }
 }
 EFI_TIME global_time;
-uint32_t efi_map_ver;
+u32 efi_map_ver;
 /*
 注意，这个函数刚进入时还使用的是bootloader的栈
 在特定几个函数初始化好后才能使用切换到映像的栈

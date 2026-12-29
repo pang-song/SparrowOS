@@ -40,13 +40,13 @@ addr = vbase_ + (offset << order) * BYTES_PER_ORDER0 + sizeof(buddy_meta);
 
 ```cpp
 // 旧 — ptr_to_offset 无 order 参数，返回 flat byte offset
-uint64_t ptr_to_offset(void* ptr) const {
-    return ((uint64_t)ptr - 16 - vbase_) / 32;  // 总是除以 32
+u64 ptr_to_offset(void* ptr) const {
+    return ((u64)ptr - 16 - vbase_) / 32;  // 总是除以 32
 }
 
 // 新 — 接受 order 参数，按块大小缩放
-uint64_t ptr_to_offset(void* ptr, uint8_t order) const {
-    return ((uint64_t)ptr - 16 - vbase_) >> (order + 5);  // ÷ (32 << order)
+u64 ptr_to_offset(void* ptr, u8 order) const {
+    return ((u64)ptr - 16 - vbase_) >> (order + 5);  // ÷ (32 << order)
 }
 ```
 
@@ -200,8 +200,8 @@ Phase 2: 其他 CPU 的 HCB，try_lock，偷取
 具体实现见 kpoolmemmgr.cpp `kpoolmemmgr_t::kalloc()`。
 
 ```cpp
-uint32_t hotspot_start = id << PER_PROCESSOR_MAX_HCB_COUNT_ALIGN2;  // id × 4
-uint32_t hotspot_end   = hotspot_start + (1 << PER_PROCESSOR_MAX_HCB_COUNT_ALIGN2);
+u32 hotspot_start = id << PER_PROCESSOR_MAX_HCB_COUNT_ALIGN2;  // id × 4
+u32 hotspot_end   = hotspot_start + (1 << PER_PROCESSOR_MAX_HCB_COUNT_ALIGN2);
 ```
 
 每个 CPU 的 4 个热点 HCB 以 try_lock 方式竞争，不互斥等待，

@@ -65,10 +65,10 @@ L0  端口原语          read/write status/data/command + wait_read/wait_write
 **L0 端口原语**（新，替换现 `wait_until_in_buff_clear/out_buff_ready`）
 
 ```cpp
-static uint8_t i8042_read_status();          // inb(0x64)
-static uint8_t i8042_read_data();            // inb(0x60)
-static void    i8042_write_data(uint8_t);    // outb(v,0x60)
-static void    i8042_write_command(uint8_t); // outb(v,0x64)
+static u8 i8042_read_status();          // inb(0x64)
+static u8 i8042_read_data();            // inb(0x60)
+static void    i8042_write_data(u8);    // outb(v,0x60)
+static void    i8042_write_command(u8); // outb(v,0x64)
 static bool    i8042_wait_write();           // 等 IBF=0，超时 10000×50us
 static bool    i8042_wait_read();            // 等 OBF=1，超时 10000×50us
 ```
@@ -84,7 +84,7 @@ static bool    i8042_wait_read();            // 等 OBF=1，超时 10000×50us
 #define I8042_CMD_KBD_ENABLE  0x00ae
 #define I8042_CMD_KBD_DISABLE 0x00ad
 #define I8042_RET_CTL_TEST    0x55
-static bool i8042_command(uint8_t* param, uint16_t cmd);
+static bool i8042_command(u8* param, u16 cmd);
 ```
 
 **L2 控制器级**
@@ -98,9 +98,9 @@ static bool i8042_command(uint8_t* param, uint16_t cmd);
 
 **L3 键盘设备级**
 
-- `i8042_kbd_write(uint8_t)`：`wait_write` 后写 `0x60`（键盘命令的**数据**通道）。
+- `i8042_kbd_write(u8)`：`wait_write` 后写 `0x60`（键盘命令的**数据**通道）。
 - `i8042_kbd_typematic(rate,delay)`：`0xF3`（可选，保固件默认亦可）。
-- `i8042_set_leds(uint8_t mask)`：`0xED` + mask，**逐字节校验 ACK**。
+- `i8042_set_leds(u8 mask)`：`0xED` + mask，**逐字节校验 ACK**。
 
 **L4 LED 子系统**：见第 6 节。
 
@@ -143,10 +143,10 @@ static bool i8042_command(uint8_t* param, uint16_t cmd);
 ## 7. 中断路径改造
 
 ```cpp
-extern "C" uint64_t i8042_cpp_enter(interrupt_token_t* token){
-    uint8_t status = inb(0x64);
+extern "C" u64 i8042_cpp_enter(interrupt_token_t* token){
+    u8 status = inb(0x64);
     if(!(status & 0x01)) return 0;              // OBF 未置：无数据
-    uint8_t data = inb(0x60);
+    u8 data = inb(0x60);
     if(status & (0x80 | 0x40)){ /* PARITY|TIMEOUT */ i8042_parser_error_count++; return 0; }
     if(status & 0x20) return 0;                 // AUXDATA：KBD-only，忽略
     if(i8042_ack_capture_active){ i8042_deliver_ack(data); return 0; }
@@ -237,7 +237,7 @@ i8042 缺了就按 A 类降级；只有写了 `require_i8042=1`，i8042 失败�
 - value：bool（0/1）。
 
 ```cpp
-enum : uint16_t {
+enum : u16 {
     // A. 行为控制  0x0001..0x00FF（现有）
     BOOT_CFG_KEY_LOG_UART = 1, ... BOOT_CFG_KEY_KSHELL_FRONTEND = 5,
     // B. 硬性要求  0x0100..
@@ -254,7 +254,7 @@ struct boot_cfg_t {
     // A. 行为控制
     bool        log_uart, log_gop;
     ymir_mode_t ymir;
-    uint8_t     kshell_frontend;
+    u8     kshell_frontend;
     // B. 硬性要求（一个要求一个 bool；不进 blob，只在 kernel 内存）
     bool        require_i8042;
     bool        require_gop;

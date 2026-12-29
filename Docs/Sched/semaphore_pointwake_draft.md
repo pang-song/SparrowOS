@@ -146,7 +146,7 @@ NVMe `cq_interrupt_handler` 用 `pop_all()` 广播唤醒整条 CQ 等待队列�
 ### A.2 「哪个命令」由硬件回答，不是 block_token
 
 ```cpp
-uint16_t cmd_id = entry.fields.cmd_id;   // CQE DW3[15:0]，硬件回填 submit 时给的 cid
+u16 cmd_id = entry.fields.cmd_id;   // CQE DW3[15:0]，硬件回填 submit 时给的 cid
 sqs[sq_id].complete_commands_bank[cmd_id] = entry;
 sqs[sq_id].block_tokens[cmd_id] = 0;     // 谓词翻面
 ```

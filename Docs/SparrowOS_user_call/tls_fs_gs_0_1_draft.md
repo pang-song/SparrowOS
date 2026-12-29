@@ -305,7 +305,7 @@ CR4.FSGSBASE 关闭后，`arch_prctl` 是 base 的唯一写入路径，所以在
 
 ```c
 // bit47 == 0  ⇒  0x0000_0000_0000_0000 .. 0x0000_7FFF_FFFF_FFFF
-inline bool is_user_low_addr(uint64_t v) { return (v >> 47) == 0; }
+inline bool is_user_low_addr(u64 v) { return (v >> 47) == 0; }
 ```
 
 - 拒绝内核高半区（bit47=1）与所有非规范值 → `-EINVAL`；
@@ -323,8 +323,8 @@ inline bool is_user_low_addr(uint64_t v) { return (v >> 47) == 0; }
 0.1 先落一个最小原语（与 `write` 共用，见 `console_ring_0_1_draft.md` §4）：
 
 ```
-int user_mem::write_u64(process* p, uint64_t user_va, uint64_t value);   // 单 8 字节
-int user_mem::read_span(process* p, uint64_t user_va, void* kdst, uint64_t n);
+int user_mem::write_u64(process* p, u64 user_va, u64 value);   // 单 8 字节
+int user_mem::read_span(process* p, u64 user_va, void* kdst, u64 n);
 ```
 
 实现（`src/user/user_mem.cpp`）：检查 `va < USER_VA_ARENA_TOP`，按**本进程 AS 根**

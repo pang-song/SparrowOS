@@ -65,16 +65,16 @@ task_state_t:
 
 ```cpp
 // 1. 改动 create_kthread：增加 park 变体
-uint64_t create_kthread(void *(*entry)(void *), void *arg, int *out_rc);
+u64 create_kthread(void *(*entry)(void *), void *arg, int *out_rc);
   → 保持原语义不变（兼容旧代码）
 
-uint64_t create_kthread_parked(int *out_rc);
+u64 create_kthread_parked(int *out_rc);
   → 新：分配资源但不设 entry/arg，不 set_ready
      task 状态 = blocked(no_job)
      栈保留，TCB 保留
 
 // 2. 唤醒时注入入口
-uint64_t wakeup_with_entry(uint64_t tid, void *(*entry)(void *), void *arg, bool front);
+u64 wakeup_with_entry(u64 tid, void *(*entry)(void *), void *arg, bool front);
   → 类似现有 wakeup_thread()，但额外设置 entry/arg
   → 若 tid 对应的 task 不是 blocked(no_job)，返回错误
 
@@ -128,10 +128,10 @@ struct kthread_worker_pool {
     intrusive_list_node<task> idle_list;
 
     // 总 worker 数（固定，boot 时定）
-    uint32_t total_workers;
+    u32 total_workers;
 
     // 当前忙的 worker 数
-    uint32_t busy_count;
+    u32 busy_count;
 
     // 待提交的任务队列（池子满时排队）
     struct pending_job {
@@ -147,16 +147,16 @@ struct kthread_worker_pool {
 
 ```cpp
 // boot 时：创建 N 个 park 好的线程
-void worker_pool_init(uint32_t count);
+void worker_pool_init(u32 count);
 
 // 提交任务：有空闲 worker 直接唤醒，否则入 pending_queue
-uint64_t worker_pool_submit(void *(*entry)(void *), void *arg);
+u64 worker_pool_submit(void *(*entry)(void *), void *arg);
 
 // worker 内部：跑完后自动回池
 [[noreturn]] void worker_return_to_pool();
 
 // 提交扇出：一对多
-uint64_t worker_pool_broadcast(void *(*entry)(void *), void *arg);
+u64 worker_pool_broadcast(void *(*entry)(void *), void *arg);
 ```
 
 ### 3.3 配额控制

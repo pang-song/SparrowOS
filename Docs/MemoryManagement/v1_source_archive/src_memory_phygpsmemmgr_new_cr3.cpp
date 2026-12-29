@@ -7,15 +7,15 @@
 #include "pgtable45.h"
 #include "processor_self_manage.h"
 #include "linker_symbols.h"
-static inline void bitset64bits_set(uint64_t&bitset,uint64_t bitpos)
+static inline void bitset64bits_set(u64&bitset,u64 bitpos)
 {
     bitset|=1ULL<<bitpos;
 }
-static inline void bitset64bits_clear(uint64_t&bitset,uint64_t bitpos)
+static inline void bitset64bits_clear(u64&bitset,u64 bitpos)
 {
     bitset&=~(1ULL<<bitpos);
 }
-static inline void bitset64bits_write(uint64_t&bitset,uint64_t bitpos,bool value){
+static inline void bitset64bits_write(u64&bitset,u64 bitpos,bool value){
     if (value)
     {
         bitset64bits_set(bitset,bitpos);
@@ -24,11 +24,11 @@ static inline void bitset64bits_write(uint64_t&bitset,uint64_t bitpos,bool value
     }
     
 }
-int KernelSpacePgsMemMgr::pgtb_entry_convert(uint64_t&pgtb_entry,
+int KernelSpacePgsMemMgr::pgtb_entry_convert(u64&pgtb_entry,
     PgControlBlockHeader PgCB,
     phyaddr_t alloced_loweraddr )
 {   
-    uint8_t cache_strategy_index;
+    u8 cache_strategy_index;
     if(PgCB.flags.is_exist==0)
     {
         bitset64bits_write(pgtb_entry,PageTableEntry::P_BIT,false);
@@ -118,9 +118,9 @@ int KernelSpacePgsMemMgr::pgtb_entry_convert(uint64_t&pgtb_entry,
     return OS_SUCCESS;
 }
 // 处理PTE级别（最后一级）页表的函数
-int KernelSpacePgsMemMgr::process_pte_level(lowerlv_PgCBtb* pt_PgCBtb, uint64_t* pt_base, uint64_t base_vaddr) {
+int KernelSpacePgsMemMgr::process_pte_level(lowerlv_PgCBtb* pt_PgCBtb, u64* pt_base, u64 base_vaddr) {
     pgflags tmp_flags;
-    for (uint64_t l = 0; l < 512; l++) {
+    for (u64 l = 0; l < 512; l++) {
         tmp_flags = pt_PgCBtb->entries[l].flags;
         if (tmp_flags.is_exist) {
             // 处理4KB页
@@ -136,9 +136,9 @@ int KernelSpacePgsMemMgr::process_pte_level(lowerlv_PgCBtb* pt_PgCBtb, uint64_t*
 }
 
 // 处理PD级别页表的函数
-int KernelSpacePgsMemMgr::process_pd_level(lowerlv_PgCBtb* pd_PgCBtb, uint64_t* pd_base, uint64_t base_vaddr, bool is_5level) {
+int KernelSpacePgsMemMgr::process_pd_level(lowerlv_PgCBtb* pd_PgCBtb, u64* pd_base, u64 base_vaddr, bool is_5level) {
     pgflags tmp_flags;
-    for (uint64_t k = 0; k < 512; k++) {
+    for (u64 k = 0; k < 512; k++) {
         tmp_flags = pd_PgCBtb->entries[k].flags;
         if (tmp_flags.is_exist) {
             if (tmp_flags.is_atom) {
@@ -150,7 +150,7 @@ int KernelSpacePgsMemMgr::process_pd_level(lowerlv_PgCBtb* pd_PgCBtb, uint64_t* 
                 }
             } else {
                 // 分配PT表
-                uint64_t* pt_base = (uint64_t*)pgtb_heap_ptr->pgalloc();
+                u64* pt_base = (u64*)pgtb_heap_ptr->pgalloc();
                 if (pt_base == nullptr) {
                     kputsSecure("pgalloc failed for pt_base\n");
                     return OS_OUT_OF_MEMORY;
@@ -167,7 +167,7 @@ int KernelSpacePgsMemMgr::process_pd_level(lowerlv_PgCBtb* pd_PgCBtb, uint64_t* 
                 }
                 
                 lowerlv_PgCBtb* pt_PgCBtb = pd_PgCBtb->entries[k].base.lowerlvPgCBtb;
-                uint64_t next_base_vaddr = base_vaddr + (k << 21);
+                u64 next_base_vaddr = base_vaddr + (k << 21);
                 result = process_pte_level(pt_PgCBtb, pt_base, next_base_vaddr);
                 if (result != OS_SUCCESS) {
                     pgtb_heap_ptr->free((phyaddr_t)pt_base);
@@ -180,9 +180,9 @@ int KernelSpacePgsMemMgr::process_pd_level(lowerlv_PgCBtb* pd_PgCBtb, uint64_t* 
 }
 
 // 处理PDPT级别页表的函数
-int KernelSpacePgsMemMgr::process_pdpt_level(lowerlv_PgCBtb* pdpt_PgCBtb, uint64_t* pdpt_base, uint64_t base_vaddr, bool is_5level) {
+int KernelSpacePgsMemMgr::process_pdpt_level(lowerlv_PgCBtb* pdpt_PgCBtb, u64* pdpt_base, u64 base_vaddr, bool is_5level) {
     pgflags tmp_flags;
-    for (uint64_t j = 0; j < 512; j++) {
+    for (u64 j = 0; j < 512; j++) {
         tmp_flags = pdpt_PgCBtb->entries[j].flags;
         if (tmp_flags.is_exist) {
             if (tmp_flags.is_atom) {
@@ -194,7 +194,7 @@ int KernelSpacePgsMemMgr::process_pdpt_level(lowerlv_PgCBtb* pdpt_PgCBtb, uint64
                 }
             } else {
                 // 分配PD表
-                uint64_t* pd_base = (uint64_t*)pgtb_heap_ptr->pgalloc();
+                u64* pd_base = (u64*)pgtb_heap_ptr->pgalloc();
                 if (pd_base == nullptr) {
                     kputsSecure("pgalloc failed for pd_base\n");
                     return OS_OUT_OF_MEMORY;
@@ -211,7 +211,7 @@ int KernelSpacePgsMemMgr::process_pdpt_level(lowerlv_PgCBtb* pdpt_PgCBtb, uint64
                 }
                 
                 lowerlv_PgCBtb* pd_PgCBtb = pdpt_PgCBtb->entries[j].base.lowerlvPgCBtb;
-                uint64_t next_base_vaddr = base_vaddr + (j << 30);
+                u64 next_base_vaddr = base_vaddr + (j << 30);
                 result = process_pd_level(pd_PgCBtb, pd_base, next_base_vaddr, is_5level);
                 if (result != OS_SUCCESS) {
                     pgtb_heap_ptr->free((phyaddr_t)pd_base);
@@ -224,9 +224,9 @@ int KernelSpacePgsMemMgr::process_pdpt_level(lowerlv_PgCBtb* pdpt_PgCBtb, uint64
 }
 
 // 处理PML4级别页表的函数
-int KernelSpacePgsMemMgr::process_pml4_level(lowerlv_PgCBtb* pml4_PgCBtb, uint64_t* pml4_base, uint64_t base_vaddr, bool is_5level) {
+int KernelSpacePgsMemMgr::process_pml4_level(lowerlv_PgCBtb* pml4_PgCBtb, u64* pml4_base, u64 base_vaddr, bool is_5level) {
     pgflags tmp_flags;
-    for (uint64_t i = 0; i < 512; i++) {
+    for (u64 i = 0; i < 512; i++) {
         tmp_flags = pml4_PgCBtb->entries[i].flags;
         if (tmp_flags.is_exist) {
             if (tmp_flags.is_atom) {
@@ -234,7 +234,7 @@ int KernelSpacePgsMemMgr::process_pml4_level(lowerlv_PgCBtb* pml4_PgCBtb, uint64
                 return OS_BAD_FUNCTION;
             } else {
                 // 分配PDPT表
-                uint64_t* pdpt_base = (uint64_t*)pgtb_heap_ptr->pgalloc();
+                u64* pdpt_base = (u64*)pgtb_heap_ptr->pgalloc();
                 if (pdpt_base == nullptr) {
                     kputsSecure("pgalloc failed for pdpt_base\n");
                     return OS_OUT_OF_MEMORY;
@@ -251,7 +251,7 @@ int KernelSpacePgsMemMgr::process_pml4_level(lowerlv_PgCBtb* pml4_PgCBtb, uint64
                 }
                 
                 lowerlv_PgCBtb* pdpt_PgCBtb = pml4_PgCBtb->entries[i].base.lowerlvPgCBtb;
-                uint64_t next_base_vaddr = base_vaddr + (i << (is_5level ? 39 : 30));
+                u64 next_base_vaddr = base_vaddr + (i << (is_5level ? 39 : 30));
                 result = process_pdpt_level(pdpt_PgCBtb, pdpt_base, next_base_vaddr, is_5level);
                 if (result != OS_SUCCESS) {
                     pgtb_heap_ptr->free((phyaddr_t)pdpt_base);
@@ -264,9 +264,9 @@ int KernelSpacePgsMemMgr::process_pml4_level(lowerlv_PgCBtb* pml4_PgCBtb, uint64
 }
 
 // 处理PML5级别页表的函数
-int KernelSpacePgsMemMgr::process_pml5_level(PgControlBlockHeader* pml5_PgCBtb, uint64_t* pml5_base, bool is_5level) {
+int KernelSpacePgsMemMgr::process_pml5_level(PgControlBlockHeader* pml5_PgCBtb, u64* pml5_base, bool is_5level) {
     pgflags tmp_flags;
-    for (uint64_t i = 0; i < 512; i++) {
+    for (u64 i = 0; i < 512; i++) {
         tmp_flags = pml5_PgCBtb[i].flags;
         if (tmp_flags.is_exist) {
             if (tmp_flags.is_atom) {
@@ -274,7 +274,7 @@ int KernelSpacePgsMemMgr::process_pml5_level(PgControlBlockHeader* pml5_PgCBtb, 
                 return OS_BAD_FUNCTION;
             } else {
                 // 分配PML4表
-                uint64_t* pml4_base = (uint64_t*)pgtb_heap_ptr->pgalloc();
+                u64* pml4_base = (u64*)pgtb_heap_ptr->pgalloc();
                 if (pml4_base == nullptr) {
                     kputsSecure("pgalloc failed for pml4_base\n");
                     return OS_OUT_OF_MEMORY;
@@ -288,7 +288,7 @@ int KernelSpacePgsMemMgr::process_pml5_level(PgControlBlockHeader* pml5_PgCBtb, 
                 }
                 
                 lowerlv_PgCBtb* pml4_PgCBtb = pml5_PgCBtb[i].base.lowerlvPgCBtb;
-                uint64_t next_base_vaddr = static_cast<uint64_t>(i) << 48;
+                u64 next_base_vaddr = static_cast<u64>(i) << 48;
                 result = process_pml4_level(pml4_PgCBtb, pml4_base, next_base_vaddr, is_5level);
                 if (result != OS_SUCCESS) {
                     pgtb_heap_ptr->free((phyaddr_t)pml4_base);
@@ -304,7 +304,7 @@ int KernelSpacePgsMemMgr::process_pml5_level(PgControlBlockHeader* pml5_PgCBtb, 
 int KernelSpacePgsMemMgr::pgtb_lowaddr_equalmap_construct_4lvpg() {
     // 获取PML4级别的控制块表
     lowerlv_PgCBtb *root_PgCBtb = rootlv4PgCBtb->base.lowerlvPgCBtb;
-    uint64_t* rootPgtb = (uint64_t*)pgtb_heap_ptr->pgalloc();
+    u64* rootPgtb = (u64*)pgtb_heap_ptr->pgalloc();
     pgtb_heap_ptr->pgtb_root_phyaddr =rootPgtb;
     if (rootPgtb == nullptr) {
         kputsSecure("pgtb_lowaddr_equalmap_construct_4lvpg:pgalloc failed for rootPgtb\n");
@@ -327,7 +327,7 @@ int KernelSpacePgsMemMgr::pgtb_lowaddr_equalmap_construct_4lvpg() {
 int KernelSpacePgsMemMgr::pgtb_lowaddr_equalmap_construct_5lvpg() {
     // 获取PML5级别的控制块表
     PgControlBlockHeader* root_PgCBtb = rootlv4PgCBtb;
-    uint64_t* rootPgtb = (uint64_t*)pgtb_heap_ptr->pgalloc();
+    u64* rootPgtb = (u64*)pgtb_heap_ptr->pgalloc();
     
     if (rootPgtb == nullptr) {
         kputsSecure("pgtb_lowaddr_equalmap_construct_5lvpg:pgalloc failed for rootPgtb\n");
@@ -356,7 +356,7 @@ void KernelSpacePgsMemMgr::enable_new_cr3() {
         default:
             return;
     }
-    uint8_t* status;
+    u8* status;
         pgflags tmp_flags;
         tmp_flags.is_exist=1;
         tmp_flags.is_kernel=1;
@@ -371,11 +371,11 @@ void KernelSpacePgsMemMgr::enable_new_cr3() {
     分配并映射内核代码段
     */
     fixedaddr_phy_pgs_allocate(
-        (phyaddr_t)&KImgphybase,(uint64_t)(&text_end-&text_begin)
+        (phyaddr_t)&KImgphybase,(u64)(&text_end-&text_begin)
     );
     tmp_flags.is_writable=0;
     tmp_flags.is_executable=1;
-    status=(uint8_t*)pgs_remapp((phyaddr_t)&KImgphybase,tmp_flags,(vaddr_t)&text_begin);
+    status=(u8*)pgs_remapp((phyaddr_t)&KImgphybase,tmp_flags,(vaddr_t)&text_begin);
     if(status!=&text_begin)
     {
         kputsSecure("remap kernel text segment failed\n");
@@ -386,11 +386,11 @@ void KernelSpacePgsMemMgr::enable_new_cr3() {
     分配并映射内核数据段
     */
     fixedaddr_phy_pgs_allocate(
-        (phyaddr_t)&_data_lma, (uint64_t)(&_data_end - &_data_start)
+        (phyaddr_t)&_data_lma, (u64)(&_data_end - &_data_start)
     );
     tmp_flags.is_writable=1;
     tmp_flags.is_executable=0;
-    status=(uint8_t*)pgs_remapp((phyaddr_t)&_data_lma, tmp_flags, (vaddr_t)&_data_start);
+    status=(u8*)pgs_remapp((phyaddr_t)&_data_lma, tmp_flags, (vaddr_t)&_data_start);
     if(status!=&_data_start)
     {
         kputsSecure("remap kernel data segment failed\n");
@@ -401,11 +401,11 @@ void KernelSpacePgsMemMgr::enable_new_cr3() {
     分配并映射内核只读数据段
     */
     fixedaddr_phy_pgs_allocate(
-        (phyaddr_t)&_rodata_lma, (uint64_t)(&_rodata_end - &_rodata_start)
+        (phyaddr_t)&_rodata_lma, (u64)(&_rodata_end - &_rodata_start)
     );
     tmp_flags.is_writable=0;
     tmp_flags.is_executable=0;
-    status=(uint8_t*)pgs_remapp((phyaddr_t)&_rodata_lma, tmp_flags, (vaddr_t)&_rodata_start);
+    status=(u8*)pgs_remapp((phyaddr_t)&_rodata_lma, tmp_flags, (vaddr_t)&_rodata_start);
     if(status!=&_rodata_start)
     {
         kputsSecure("remap kernel rodata segment failed\n");
@@ -416,11 +416,11 @@ void KernelSpacePgsMemMgr::enable_new_cr3() {
     分配并映射内核栈段
     */
     fixedaddr_phy_pgs_allocate(
-        (phyaddr_t)&_stack_lma, (uint64_t)(&_stack_top - &_stack_bottom)
+        (phyaddr_t)&_stack_lma, (u64)(&_stack_top - &_stack_bottom)
     );
     tmp_flags.is_writable=1;
     tmp_flags.is_executable=0;
-    status=(uint8_t*)pgs_remapp((phyaddr_t)&_stack_lma, tmp_flags, (vaddr_t)&_stack_bottom);
+    status=(u8*)pgs_remapp((phyaddr_t)&_stack_lma, tmp_flags, (vaddr_t)&_stack_bottom);
     if(status!=&_stack_bottom)
     {
         kputsSecure("remap kernel stack segment failed\n");
@@ -431,11 +431,11 @@ void KernelSpacePgsMemMgr::enable_new_cr3() {
     分配并映射内核堆段
     */
     fixedaddr_phy_pgs_allocate(
-        (phyaddr_t)&_heap_lma, (uint64_t)(&__heap_end - &__heap_start)
+        (phyaddr_t)&_heap_lma, (u64)(&__heap_end - &__heap_start)
     );
     tmp_flags.is_writable=1;
     tmp_flags.is_executable=0;
-    status=(uint8_t*)pgs_remapp((phyaddr_t)&_heap_lma, tmp_flags, (vaddr_t)&__heap_start);
+    status=(u8*)pgs_remapp((phyaddr_t)&_heap_lma, tmp_flags, (vaddr_t)&__heap_start);
     if(status!=&__heap_start)
     {
         kputsSecure("remap kernel heap segment failed\n");
@@ -446,11 +446,11 @@ void KernelSpacePgsMemMgr::enable_new_cr3() {
     分配并映射内核页表堆段
     */
     fixedaddr_phy_pgs_allocate(
-        (phyaddr_t)&_pgtb_heap_lma, (uint64_t)(&__pgtbhp_end - &__pgtbhp_start)
+        (phyaddr_t)&_pgtb_heap_lma, (u64)(&__pgtbhp_end - &__pgtbhp_start)
     );
     tmp_flags.is_writable=1;
     tmp_flags.is_executable=0;
-    status=(uint8_t*)pgs_remapp((phyaddr_t)&_pgtb_heap_lma, tmp_flags, (vaddr_t)&__pgtbhp_start);
+    status=(u8*)pgs_remapp((phyaddr_t)&_pgtb_heap_lma, tmp_flags, (vaddr_t)&__pgtbhp_start);
     if(status!=&__pgtbhp_start)
     {
         kputsSecure("remap kernel pgtb heap segment failed\n");
@@ -461,19 +461,19 @@ void KernelSpacePgsMemMgr::enable_new_cr3() {
     分配并映射内核日志段
     */
     fixedaddr_phy_pgs_allocate(
-        (phyaddr_t)&_klog_lma, (uint64_t)(&__klog_end - &__klog_start)
+        (phyaddr_t)&_klog_lma, (u64)(&__klog_end - &__klog_start)
     );
     tmp_flags.is_writable=1;
     tmp_flags.is_executable=0;
-    status=(uint8_t*)pgs_remapp((phyaddr_t)&_klog_lma, tmp_flags, (vaddr_t)&__klog_start);
+    status=(u8*)pgs_remapp((phyaddr_t)&_klog_lma, tmp_flags, (vaddr_t)&__klog_start);
     if(status!=&__klog_start)
     {
         kputsSecure("remap kernel log segment failed\n");
         return;
     }
     LocalCPU localcpu;
-    uint64_t new_cr3=0;
-    new_cr3=(uint64_t)pgtb_heap_ptr->pgtb_root_phyaddr;
+    u64 new_cr3=0;
+    new_cr3=(u64)pgtb_heap_ptr->pgtb_root_phyaddr;
     new_cr3|=kernel_sapce_PCID;
     localcpu.set_cr3(new_cr3);
     localcpu.load_cr3();

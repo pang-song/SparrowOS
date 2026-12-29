@@ -69,7 +69,7 @@ kernel 的低半段（0x4000..0x7FFF 的 ap_bootstrap/realmode/IDT 表）【不�
 · 现状问题：dram_top 一直是【隐式推定】——init 在 basic_allocator::Init 清洗后
   取 freeSystemRam 段的最高末尾；loader 建窗口时则有自己的口径，两边没有任何
   对账机制，差一截就出现“窗口有洞 / kernel 窗口覆盖不到”。
-· 新契约：v2 头补一个 `uint64_t dram_top`（见 ABI 头）。
+· 新契约：v2 头补一个 `u64 dram_top`（见 ABI 头）。
   - loader：ExitBootServices 之后【只读不改】内存表，按 init 的同一口径推算
     最高末尾（freeSystemRam ∪ 会被清洗成 freeSystemRam 的类型，即真 DRAM 上界），
     写进字段；

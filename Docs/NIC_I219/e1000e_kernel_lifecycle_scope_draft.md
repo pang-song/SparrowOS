@@ -79,7 +79,7 @@
 ### 2.1 phase 枚举
 
 ```cpp
-enum class phase : uint8_t {
+enum class phase : u8 {
     absent,      // 没有选中/匹配设备
     located,     // BDF、BAR、device_id 确认；设备未被触碰
     quiesced,    // 中断已关、TX/RX 已停、环基址已零化并回读
@@ -97,7 +97,7 @@ enum class phase : uint8_t {
 条件**——稳定判据只在 `online` 里执行一次）：
 
 ```cpp
-enum class link_state : uint8_t { unknown, down, up };
+enum class link_state : u8 { unknown, down, up };
 ```
 
 ### 2.2 迁移图

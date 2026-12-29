@@ -47,12 +47,12 @@
 
 2. **配置 priv_ctx**（整个结构体先 `__builtin_memset` 清零，再填）：
    ```cpp
-   t->priv_ctx.rdi = (uint64_t)t;                          // 第 1 参：task*
-   t->priv_ctx.rsi = (uint64_t)&user_syscall_shadow_main;   // 第 2 参：入口
+   t->priv_ctx.rdi = (u64)t;                          // 第 1 参：task*
+   t->priv_ctx.rsi = (u64)&user_syscall_shadow_main;   // 第 2 参：入口
    t->priv_ctx.core_ctx.idtctx.iret.rip =
-       (uint64_t)&user_syscall_shadow_entry;               // asm 胶水
+       (u64)&user_syscall_shadow_entry;               // asm 胶水
    t->priv_ctx.core_ctx.idtctx.iret.rsp =
-       t->priv_stack_base + ((uint64_t)t->priv_stack_pages << 12) - 64;
+       t->priv_stack_base + ((u64)t->priv_stack_pages << 12) - 64;
    t->priv_ctx.core_ctx.idtctx.iret.cs = K_cs_idx << 3;
    t->priv_ctx.core_ctx.idtctx.iret.ss = K_ds_ss_idx << 3;
    t->priv_ctx.core_ctx.idtctx.iret.rflags = INIT_DEFAULT_RFLAGS;  // IF=1
@@ -72,7 +72,7 @@
 
 5. **影子内部不返回，直接恢复 uctx**（在 `user_syscall_shadow_main` 末尾）：
    ```cpp
-   t->uctx->xtd_ctx.rax = (uint64_t)ret;
+   t->uctx->xtd_ctx.rax = (u64)ret;
    t->choose = task::ctx_choose::u_ctx;
    t->atomic_load();   // u_ctx 分支：shift_addresSpace(user AS) + iret
    panic_v2(...);      // 违约返回

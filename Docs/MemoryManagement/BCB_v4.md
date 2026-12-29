@@ -104,11 +104,11 @@ BCB_v4:
 `can_alloc(0)` 均返回 false，导致每个 BCB 被永久标记→`NO_AVALIABLE_BCB`。
 
 ```diff
- bool can_alloc(uint8_t order)
+ bool can_alloc(u8 order)
  {
      if (dirty_count != 0) return false;
 -    return fnd.order_exist_check(order);
-+    for (uint8_t o = order; o <= max_supprt_order; o++) {
++    for (u8 o = order; o <= max_supprt_order; o++) {
 +        if (fnd.order_exist_check(o)) return true;
 +    }
 +    return false;

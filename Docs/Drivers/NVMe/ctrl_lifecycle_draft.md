@@ -83,10 +83,10 @@ SHUTDOWN --shutdown--> SHUTDOWN
 
 ```cpp
 static NVMe::ctrl_state_t load_state(const NVMe::ctrl_state_t* p) {
-    return (NVMe::ctrl_state_t)__atomic_load_n((const uint8_t*)p, __ATOMIC_ACQUIRE);
+    return (NVMe::ctrl_state_t)__atomic_load_n((const u8*)p, __ATOMIC_ACQUIRE);
 }
 static void store_state(NVMe::ctrl_state_t* p, NVMe::ctrl_state_t v) {
-    __atomic_store_n((uint8_t*)p, (uint8_t)v, __ATOMIC_RELEASE);
+    __atomic_store_n((u8*)p, (u8)v, __ATOMIC_RELEASE);
 }
 ```
 
@@ -137,11 +137,11 @@ BAR，这个使用者立刻悬垂，且**无法在提交路径上拒绝**（它�
 不是命令）。所以在控制器上放一本引用计数账：
 
 ```cpp
-uint32_t fs_pin_count;                       // 原子读写；只在 READY 时可 +1
+u32 fs_pin_count;                       // 原子读写；只在 READY 时可 +1
 
 bool try_pin_fs();                           // 挂载者：钉住
 void unpin_fs();                             // 卸载者：放钉（下溢只报错，不改账）
-uint32_t get_fs_pin_count() const;           // 诊断/闸门共用口径
+u32 get_fs_pin_count() const;           // 诊断/闸门共用口径
 ```
 
 **顺序（唯一正确写法，双方都按这个来）**：

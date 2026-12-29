@@ -319,7 +319,7 @@ S5 段，矩阵不变）。只依赖已有 syscall shim，不引 libc/STL；失�
 > 对应 §6 第 2 步：宿主契约 + 失效基础，**不接 syscall 的 file-backed mmap**。
 
 - **R-01 `range_page_ok`**：`content_host_ops` 末尾新增可选
-  `bool (*range_page_ok)(content_host_t*, uint64_t off, uint64_t len)`；
+  `bool (*range_page_ok)(content_host_t*, u64 off, u64 len)`；
   `pure_mem_t` / `private_file_t` 显式置空；仅 `inode_t` 实现（只查 `off` 4K
   对齐与 `off+len` 无溢出，不按 `i_size` 截断）。`ummu_bind` 先走 `range_ok`，
   失败后再试 `range_page_ok`，均失败仍返回原契约的负 errno（越界）。

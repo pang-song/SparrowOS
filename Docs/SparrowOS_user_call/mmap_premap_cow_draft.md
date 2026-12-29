@@ -204,8 +204,8 @@ struct private_file_t {
     content_host_t host;
     content_tree   tree;
     struct inode_t* source_inode;
-    uint64_t        source_off;
-    uint64_t        file_bytes;
+    u64        source_off;
+    u64        file_bytes;
     private_file_mode_t mode;
 
     /* 挂在 source_inode->i_private_files 上的节点 */
@@ -230,16 +230,16 @@ struct private_file_t {
   ```cpp
   UMMU_CHUNK_BORROWED = 3,   /* private_file_t 借用源 inode 页（只读别名） */
   ```
-- `real_address` 语义扩展：`BORROWED` 时**存源 inode chunk 指针**（`uint64_t` 装指针，非拥有反指），不再存 paddr；其它状态口径不变（`RESIDENT=paddr`、`SWAPPED=槽位编码待定`）；
+- `real_address` 语义扩展：`BORROWED` 时**存源 inode chunk 指针**（`u64` 装指针，非拥有反指），不再存 paddr；其它状态口径不变（`RESIDENT=paddr`、`SWAPPED=槽位编码待定`）；
 - `struct chunk` 新增独立字段：
   ```cpp
-  uint32_t borrow_count = 0;   /* 源 chunk 的借用引用计数 */
+  u32 borrow_count = 0;   /* 源 chunk 的借用引用计数 */
   ```
   `sizeof(chunk)` 从 24B 增至 32B；同步 `static_assert(sizeof(chunk) == 32)` 与指针宽度断言；所有 `new chunk{}` 值初始化，构造纪律不变；
 - 集中解码辅助（禁止调用点直接按 `BORROWED` 状态 cast `real_address`）：
   ```cpp
   inline chunk* chunk_borrow_source(const chunk& c) noexcept;
-  inline uint64_t chunk_phys_base(const chunk& c) noexcept;
+  inline u64 chunk_phys_base(const chunk& c) noexcept;
   ```
   - `chunk_borrow_source`：仅 `BORROWED` 且 `real_address != 0` 时返回源 `chunk*`，否则 `nullptr`；
   - `chunk_phys_base`：`BORROWED` 时解到源 chunk；源非 `RESIDENT` 返回 0（调用方按坏 chunk 处理）；其它状态返回 `real_address`。
@@ -275,7 +275,7 @@ struct private_file_t {
 /* 只查现成 RESIDENT chunk 并 pin（或返回借用引用）；绝不分配 / readpage_paddr /
  * swap-in；洞或非驻留返回 nullptr 并写错误码。
  * 成功返回的 pin 由调用方消费（映射或 ummu_chunk_put(..., 0)）。 */
-chunk* (*chunk_lookup_resident)(content_host_t* h, uint64_t off,
+chunk* (*chunk_lookup_resident)(content_host_t* h, u64 off,
                                 int* out_rc);
 ```
 
@@ -290,17 +290,17 @@ chunk* (*chunk_lookup_resident)(content_host_t* h, uint64_t off,
 
 ```cpp
 struct ummu_resident_snap {
-    uint64_t off;      /* host 窗口偏移（4K 对齐） */
-    uint64_t bytes;    /* chunk 覆盖字节数（2^order * 4K） */
+    u64 off;      /* host 窗口偏移（4K 对齐） */
+    u64 bytes;    /* chunk 覆盖字节数（2^order * 4K） */
     chunk*   c;        /* 已 pin 的 chunk，由调用方消费 */
 };
 
 /* 锁内扫描 [off_lo, off_hi) 的 RESIDENT chunk，最多 cap 条；
  * 返回本次条数；c 已 pin；cursor 用于分批继续。 */
-uint32_t ummu_host_scan_resident(content_host_t* h,
-                                 uint64_t off_lo, uint64_t off_hi,
-                                 uint64_t* cursor,
-                                 ummu_resident_snap* out, uint32_t cap,
+u32 ummu_host_scan_resident(content_host_t* h,
+                                 u64 off_lo, u64 off_hi,
+                                 u64* cursor,
+                                 ummu_resident_snap* out, u32 cap,
                                  int* out_rc);
 ```
 
@@ -322,7 +322,7 @@ enum ummu_unmap_chunk_filter_t {
 };
 
 int ummu_host_unmap_range_filtered(content_host_t* host,
-                                      uint64_t off_lo, uint64_t off_hi,
+                                      u64 off_lo, u64 off_hi,
                                       ummu_unmap_chunk_filter_t filter,
                                       ummu_unmap_result* res);
 ```
@@ -340,7 +340,7 @@ int ummu_host_unmap_range_filtered(content_host_t* host,
  * 成功返回新的私有 RESIDENT chunk（已 pin，映射后由调用方消费）；
  * 失败返回 nullptr + 错误码（不产生 pin）。
  * 调用方不持 host.lock；内部可分配/复制/睡眠。 */
-chunk* (*chunk_cow_break)(content_host_t* h, uint64_t off,
+chunk* (*chunk_cow_break)(content_host_t* h, u64 off,
                           int* out_rc);
 ```
 
@@ -360,8 +360,8 @@ chunk* (*chunk_cow_break)(content_host_t* h, uint64_t off,
  * 撤借 PTE + 删除 alias；COW 自有页一律保留（D4 宽松政策）。
  * 调用方已改好源 i_size/洞几何，且在任何源帧 free/release 之前调用。 */
 int vfs_private_invalidate_borrowed_range(inode_t* src,
-                                             uint64_t src_off_lo,
-                                             uint64_t src_off_hi);
+                                             u64 src_off_lo,
+                                             u64 src_off_hi);
 ```
 
 内部对 `src->i_private_files` 快照遍历，每个 `private_file_t`：
@@ -377,8 +377,8 @@ int vfs_private_invalidate_borrowed_range(inode_t* src,
  * 非驻留/partial 页跳过（留给 #PF 懒路径）。 */
 int vfs_private_premap_resident(private_file_t* pf,
                                    AddressSpace* as,
-                                   uint64_t vbase, uint64_t bytes,
-                                   uint64_t vend, pgaccess prot);
+                                   u64 vbase, u64 bytes,
+                                   u64 vend, pgaccess prot);
 ```
 
 3. **`MAP_SHARED` 提前映射**（供 `mmap_install` 调，放 `user/syscall.cpp` 或 `vfs` helper）：
@@ -387,8 +387,8 @@ int vfs_private_premap_resident(private_file_t* pf,
 /* 扫描 inode host 现成 RESIDENT chunk，在 binding 窗口内提前装 PTE。
  * 不分配/不读盘；单页失败跳过，由 #PF 兜底。 */
 int vfs_inode_premap_resident(AddressSpace* as, ummu_interval_t* iv,
-                                 content_host_t* host, uint64_t host_off,
-                                 uint64_t bytes, uint64_t vend, pgaccess prot);
+                                 content_host_t* host, u64 host_off,
+                                 u64 bytes, u64 vend, pgaccess prot);
 ```
 
 ### 3.5 故障路径与 `ummu_faultin_page`

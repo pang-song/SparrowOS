@@ -13,7 +13,7 @@
 显然，初分配内存段的重映射数会为0
 若失败返回nullptr
 */
-void *KernelSpacePgsMemMgr::phymemSegsSubMgr_t::alloc(uint64_t num_of_4kbpgs, uint8_t align_require)
+void *KernelSpacePgsMemMgr::phymemSegsSubMgr_t::alloc(u64 num_of_4kbpgs, u8 align_require)
 {
     // 计算对齐要求（2的幂次）
     phyaddr_t alignment = 1ULL << align_require;
@@ -125,14 +125,14 @@ void *KernelSpacePgsMemMgr::phymemSegsSubMgr_t::alloc(uint64_t num_of_4kbpgs, ui
     }
     return nullptr;
 }
-minimal_phymem_seg_t* KernelSpacePgsMemMgr::phymemSegsSubMgr_t::memsegs_usage_query(phyaddr_t base,uint64_t offset,uint64_t&result_entry_count){
+minimal_phymem_seg_t* KernelSpacePgsMemMgr::phymemSegsSubMgr_t::memsegs_usage_query(phyaddr_t base,u64 offset,u64&result_entry_count){
     phyaddr_t query_start = base;
     phyaddr_t query_end = base + offset;
     result_entry_count = 0;
     
     // 首先计算需要的段数量上限
     // 最坏情况下，每个可分配段及其所有子段都可能产生多个结果段
-    uint64_t max_segments = 1; // 至少一个段
+    u64 max_segments = 1; // 至少一个段
     for(int i = 0; i < allocatable_mem_seg_count; i++) {
         allocatable_mem_seg_t& seg = allocatable_mem_seg[i];
         // 每个可分配段最多可能产生: 1(段本身) + 子段数 + 1(最后一个子段后的空隙)
@@ -145,7 +145,7 @@ minimal_phymem_seg_t* KernelSpacePgsMemMgr::phymemSegsSubMgr_t::memsegs_usage_qu
         return nullptr;
     }
     
-    uint64_t result_index = 0;
+    u64 result_index = 0;
     
     // 遍历所有可分配内存段
     for(int i = 0; i < allocatable_mem_seg_count; i++) {
@@ -188,7 +188,7 @@ minimal_phymem_seg_t* KernelSpacePgsMemMgr::phymemSegsSubMgr_t::memsegs_usage_qu
         }
         
         // 遍历子段，处理占用和空闲区域
-        for(uint64_t j = 0; j < seg.num_of_subtb_entries; j++) {
+        for(u64 j = 0; j < seg.num_of_subtb_entries; j++) {
             minimal_phymem_seg_t& sub_seg = seg.subtb[j];
             phyaddr_t sub_seg_start = sub_seg.base;
             phyaddr_t sub_seg_end = sub_seg.base + sub_seg.num_of_4kbpgs * PAGE_SIZE_IN_LV[0];
@@ -408,7 +408,7 @@ int KernelSpacePgsMemMgr::phymemSegsSubMgr_t::free(phyaddr_t base)
  * 反之返回空指针
  */
 vaddr_seg_subtb_t* KernelSpacePgsMemMgr::phymemSegsSubMgr_t::fragments_alloc
-(uint64_t numof_4kbpgs,OUT uint16_t& allocated_count)
+(u64 numof_4kbpgs,OUT u16& allocated_count)
 {
     // 如果请求数量为0，直接返回空指针
     if (numof_4kbpgs == 0) {
@@ -416,12 +416,12 @@ vaddr_seg_subtb_t* KernelSpacePgsMemMgr::phymemSegsSubMgr_t::fragments_alloc
     }
 
     // 创建结果数组，使用固定大小（最多支持4096个碎片）
-    const uint64_t MAX_FRAGMENTS = 4096;
+    const u64 MAX_FRAGMENTS = 4096;
     vaddr_seg_subtb_t* result = new vaddr_seg_subtb_t[MAX_FRAGMENTS];
     if (result == nullptr) {
         return nullptr;
     }
-    uint64_t remaining_pages = numof_4kbpgs;
+    u64 remaining_pages = numof_4kbpgs;
 
     // 遍历所有可分配内存段
     for (int i = 0; i < allocatable_mem_seg_count && remaining_pages > 0; i++) {
@@ -435,7 +435,7 @@ vaddr_seg_subtb_t* KernelSpacePgsMemMgr::phymemSegsSubMgr_t::fragments_alloc
         // 检查第一个空隙（在第一个已分配段之前）
         if (seg.num_of_subtb_entries > 0) {
             phyaddr_t available_size = seg.subtb[0].base - seg.base;
-            uint64_t pages_in_gap = available_size >> 12; // 除以PAGE_SIZE_IN_LV[0](4096)
+            u64 pages_in_gap = available_size >> 12; // 除以PAGE_SIZE_IN_LV[0](4096)
             
             if (pages_in_gap > 0) {
                 // 检查是否超出固定数组容量
@@ -446,7 +446,7 @@ vaddr_seg_subtb_t* KernelSpacePgsMemMgr::phymemSegsSubMgr_t::fragments_alloc
                 
                 // 如果空隙大小大于等于剩余需分配的页数，则只分配剩余页数
                 // 否则分配整个空隙
-                uint64_t pages_to_alloc = (pages_in_gap < remaining_pages) ? 
+                u64 pages_to_alloc = (pages_in_gap < remaining_pages) ? 
                                           pages_in_gap : remaining_pages;
                 
                 // 在物理内存管理器中记录分配
@@ -467,7 +467,7 @@ vaddr_seg_subtb_t* KernelSpacePgsMemMgr::phymemSegsSubMgr_t::fragments_alloc
             }
         } else {
             // 如果没有已分配段，检查整个段的大小
-            uint64_t pages_in_seg = seg.size_in_numof4kbpgs;
+            u64 pages_in_seg = seg.size_in_numof4kbpgs;
             
             if (pages_in_seg > 0) {
                 // 检查是否超出固定数组容量
@@ -478,7 +478,7 @@ vaddr_seg_subtb_t* KernelSpacePgsMemMgr::phymemSegsSubMgr_t::fragments_alloc
                 
                 // 如果段大小大于等于剩余需分配的页数，则只分配剩余页数
                 // 否则分配整个段
-                uint64_t pages_to_alloc = (pages_in_seg < remaining_pages) ? 
+                u64 pages_to_alloc = (pages_in_seg < remaining_pages) ? 
                                           pages_in_seg : remaining_pages;
                 
                 // 在物理内存管理器中记录分配
@@ -504,8 +504,8 @@ vaddr_seg_subtb_t* KernelSpacePgsMemMgr::phymemSegsSubMgr_t::fragments_alloc
             for (int j = 0; j < seg.num_of_subtb_entries - 1 && remaining_pages > 0; j++) {
                 phyaddr_t gap_start = seg.subtb[j].base + (seg.subtb[j].num_of_4kbpgs << 12);
                 phyaddr_t gap_end = seg.subtb[j + 1].base;
-                uint64_t gap_size = gap_end - gap_start;
-                uint64_t pages_in_gap = gap_size >> 12;
+                u64 gap_size = gap_end - gap_start;
+                u64 pages_in_gap = gap_size >> 12;
                 
                 if (pages_in_gap > 0) {
                     // 检查是否超出固定数组容量
@@ -516,7 +516,7 @@ vaddr_seg_subtb_t* KernelSpacePgsMemMgr::phymemSegsSubMgr_t::fragments_alloc
                     
                     // 如果空隙大小大于等于剩余需分配的页数，则只分配剩余页数
                     // 否则分配整个空隙
-                    uint64_t pages_to_alloc = (pages_in_gap < remaining_pages) ? 
+                    u64 pages_to_alloc = (pages_in_gap < remaining_pages) ? 
                                               pages_in_gap : remaining_pages;
                     
                     // 在物理内存管理器中记录分配
@@ -543,7 +543,7 @@ vaddr_seg_subtb_t* KernelSpacePgsMemMgr::phymemSegsSubMgr_t::fragments_alloc
             minimal_phymem_seg_t& last_seg = seg.subtb[seg.num_of_subtb_entries - 1];
             phyaddr_t last_seg_end = last_seg.base + (last_seg.num_of_4kbpgs << 12);
             phyaddr_t seg_end = seg.base + (seg.size_in_numof4kbpgs << 12);
-            uint64_t pages_after_last = (seg_end - last_seg_end) >> 12;
+            u64 pages_after_last = (seg_end - last_seg_end) >> 12;
             
             if (pages_after_last > 0) {
                 // 检查是否超出固定数组容量
@@ -554,7 +554,7 @@ vaddr_seg_subtb_t* KernelSpacePgsMemMgr::phymemSegsSubMgr_t::fragments_alloc
                 
                 // 如果空隙大小大于等于剩余需分配的页数，则只分配剩余页数
                 // 否则分配整个空隙
-                uint64_t pages_to_alloc = (pages_after_last < remaining_pages) ? 
+                u64 pages_to_alloc = (pages_after_last < remaining_pages) ? 
                                           pages_after_last : remaining_pages;
                 
                 // 在物理内存管理器中记录分配

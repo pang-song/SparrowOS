@@ -238,10 +238,10 @@ kernel `.bss` 结构；`mem_init()` 后立即初始化。
      ```cpp
      struct ksym_private_file_t {
          phyaddr_t pbase;   // 私有区间物理基址
-         uint64_t  bytes;   // 原始文件字节数
+         u64  bytes;   // 原始文件字节数
          vaddr_t   vbase;   // 经主窗口映射的 VA（可选）
-         uint32_t  state;   // 0=未就绪 1=已校验就绪
-         uint32_t  reserved;
+         u32  state;   // 0=未就绪 1=已校验就绪
+         u32  reserved;
      };
      ```
      （字段名/形式可调整，但必须是零初始化 `.bss` 对象，不依赖全局构造。）
@@ -517,15 +517,15 @@ dev_tools/kshell-ci/run-script.sh
 
 ```cpp
 struct kernel_low_segment_desc {
-    uint64_t vaddr;
-    uint64_t paddr;
-    uint64_t npages;
-    uint32_t flags;      // PF_R/W/X 映射语义或 pgaccess 位
-    uint32_t reserved;
+    u64 vaddr;
+    u64 paddr;
+    u64 npages;
+    u32 flags;      // PF_R/W/X 映射语义或 pgaccess 位
+    u32 reserved;
 };
 struct kernel_low_segments {
-    uint32_t count;
-    uint32_t reserved;
+    u32 count;
+    u32 reserved;
     kernel_low_segment_desc segs[8]; // 当前 5 段（4 ap + trampoline），上限留余量
 };
 ```
@@ -535,8 +535,8 @@ struct kernel_low_segments {
 
 ### 6.2 font 元数据资产（A1/A4）
 
-建议结构 `{uint64_t plane_pa; uint64_t plane_bytes; uint64_t width_pa;
-uint64_t width_bytes; uint32_t valid; uint32_t reserved;}`（或 VA/size 由 Phase 4
+建议结构 `{u64 plane_pa; u64 plane_bytes; u64 width_pa;
+u64 width_bytes; u32 valid; u32 reserved;}`（或 VA/size 由 Phase 4
 换算）；Phase 3a 填好，Phase 4 `handover_font` 只做覆盖检查并填 bbs。
 
 ### 6.3 ksym 私有结构（A2/B）

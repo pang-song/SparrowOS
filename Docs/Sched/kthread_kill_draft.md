@@ -60,7 +60,7 @@ killer（内核实体） --置位--> target.kill_pending --victim 到调度点�
 // 执行实体身份：创建时由创建者声明，终生只读。
 // 与 uctx 正交——用户实体可以借用内核执行上下文（uctx==nullptr），
 // 身份仍是 user；kill 策略只认本字段，绝不看 uctx。
-enum class task_class_t : uint8_t {
+enum class task_class_t : u8 {
     unset  = 0,   // 未声明 → 视为不可杀（fail-safe）
     kernel = 1,   // 内核执行实体（驱动线程、内核守护）
     user   = 2,   // 用户执行实体（哪怕当前用内核上下文跑）
@@ -69,7 +69,7 @@ task_class_t task_class = task_class_t::unset;
 
 // 远程斩杀请求。唯一写者是 killer，唯一读者是 victim 自己（拥有核）在调度点自检。
 // 2026-12-10 起已并入统一位图（不再单独占 bool）：
-uint32_t pending_signals = 0;   // bit1 = SIGNAL_KILL（Scheduler/pending_signal.h）
+u32 pending_signals = 0;   // bit1 = SIGNAL_KILL（Scheduler/pending_signal.h）
 ```
 
 > **已落地（2026-12-10，terminate 草案 §10 c1）**：`kill_pending` 已并入

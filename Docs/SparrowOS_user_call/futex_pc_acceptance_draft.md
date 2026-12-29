@@ -278,7 +278,7 @@ PC_PASS
 - `claim` 状态机：`queued → claimed_wake`，摘链、清 `futex_home`；
 - 出锁后逐个 `timer_cancel_sync`；再复用 `bq_flush_pending` 的调度部分
   （它写 `priv_ctx.rax`，对 class 2 的 uctx 返回帧无害，但返回码已提前写好）；
-- `n == ~0ull` 时按 64 一批循环，不把 `~0ull` 塞进 `uint32_t` 形参。
+- `n == ~0ull` 时按 64 一批循环，不把 `~0ull` 塞进 `u32` 形参。
 
 **判据**：多等待者 wake(1)/wake(~0ull)；同桶不同地址不误伤。
 

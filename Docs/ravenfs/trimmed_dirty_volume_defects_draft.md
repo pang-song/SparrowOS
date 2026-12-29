@@ -296,9 +296,9 @@ space: free=4146 blocks (16.2 MiB) largest_run=4130 blocks (16.1 MiB)
 `src/init/ravenfs/rfs_alloc.cpp`（HEAD L59–63）：
 
 ```cpp
-const uint64_t floor = (m->g.inode_plane_end != 0) ? m->g.inode_plane_end : 1;
-uint64_t ds = floor;
-const uint64_t fr_end = m->fr_alloc_.region_base() + m->fr_alloc_.region_blocks();
+const u64 floor = (m->g.inode_plane_end != 0) ? m->g.inode_plane_end : 1;
+u64 ds = floor;
+const u64 fr_end = m->fr_alloc_.region_base() + m->fr_alloc_.region_blocks();
 if (fr_end > ds) ds = fr_end;                /* 当前 fr 区：扫描起点保守上界 */
 if (ds < m->g.root_dentry_blk + 2) ds = m->g.root_dentry_blk + 2;
 ```

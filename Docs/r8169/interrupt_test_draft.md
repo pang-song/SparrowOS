@@ -116,7 +116,7 @@ kshell 在测试阶段只轮询共享画板、按阶段预算判超时、abort�
 ### 3.1 状态
 
 ```cpp
-enum class r8169_state : uint32_t {
+enum class r8169_state : u32 {
     OFFLINE = 0,
     ONLINE_POLL,        // online 成功，但未初始化中断
     ONLINE_INTR,        // online 成功，中断已初始化，rx_worker 在跑
@@ -367,17 +367,17 @@ for (;;) {
 
 ```cpp
 struct rx_event {
-    uint64_t seq;          // = publish_seq
-    uint32_t len;          // 不含 FCS
-    uint32_t status;       // 原始 RxStatusDesc 位
-    uint16_t ethertype;
-    uint16_t flags;
-    uint8_t  head[64];     // 帧头快照（含目的 MAC / EtherType / probe magic）
+    u64 seq;          // = publish_seq
+    u32 len;          // 不含 FCS
+    u32 status;       // 原始 RxStatusDesc 位
+    u16 ethertype;
+    u16 flags;
+    u8  head[64];     // 帧头快照（含目的 MAC / EtherType / probe magic）
 };
 
 struct rx_delivery {
     rx_event ring[64];
-    volatile uint64_t publish_seq;
+    volatile u64 publish_seq;
     task_wait_queue waitq;
 };
 ```
@@ -438,22 +438,22 @@ for (;;) {
 
 ```cpp
 struct tx_entry {
-    volatile uint64_t block_token;   // FREE / BUSY（等待谓词字）
+    volatile u64 block_token;   // FREE / BUSY（等待谓词字）
     tx_cookie*        owner;         // 在飞时指向调用方 cookie
     task_wait_queue waitq;  // 本条描述符专用队列
 };
 
 struct tx_ring_state {
     tx_entry entry[256];
-    volatile uint64_t cur;           // 已提交尾（单调）
-    volatile uint64_t dirty;         // MAC 已消费头（单调）
+    volatile u64 cur;           // 已提交尾（单调）
+    volatile u64 dirty;         // MAC 已消费头（单调）
     spinlock_cpp_t ring_lock;        // desc 写入 + cur/dirty/token/owner
 };
 
 struct tx_cookie {                   // 调用方分配，一帧一个
-    volatile uint64_t done;          // 0=在飞 / 1=完成（等待谓词）
-    volatile uint64_t status;        // 完成码
-    uint32_t          entry;         // 提交时由驱动回填
+    volatile u64 done;          // 0=在飞 / 1=完成（等待谓词）
+    volatile u64 status;        // 完成码
+    u32          entry;         // 提交时由驱动回填
 };
 ```
 
@@ -645,36 +645,36 @@ static r8169_board* g_board = nullptr;   // BSS 里只有这一个指针
 
 ```cpp
 struct it_group_state {
-    volatile uint32_t phase;
-    volatile uint32_t hb;
-    volatile uint32_t wake_count;
-    volatile uint32_t park_count;
-    volatile uint64_t phase_enter_us;
-    volatile uint64_t max_block_us;
-    volatile uint32_t done;
-    volatile uint32_t ok;
-    volatile uint32_t err;
-    volatile uint32_t tid;
+    volatile u32 phase;
+    volatile u32 hb;
+    volatile u32 wake_count;
+    volatile u32 park_count;
+    volatile u64 phase_enter_us;
+    volatile u64 max_block_us;
+    volatile u32 done;
+    volatile u32 ok;
+    volatile u32 err;
+    volatile u32 tid;
     // TX: sent / aborted；RX: got / lost / last_seq
 };
 
 struct interrupt_test_board {
-    volatile uint32_t run_state;     // FREE/RUNNING/DONE/ORPHANED
-    volatile uint32_t generation;
-    volatile uint32_t start;         // 统一下发开闸
-    volatile uint32_t abort;
-    volatile uint32_t abort_reason;
-    volatile uint32_t fatal;
-    volatile uint32_t test_epoch;
+    volatile u32 run_state;     // FREE/RUNNING/DONE/ORPHANED
+    volatile u32 generation;
+    volatile u32 start;         // 统一下发开闸
+    volatile u32 abort;
+    volatile u32 abort_reason;
+    volatile u32 fatal;
+    volatile u32 test_epoch;
 
     // 驱动侧
-    volatile uint32_t state;         // r8169_state
-    volatile uint32_t intr_active;
-    volatile uint32_t vec, cpu;
-    volatile uint32_t isr_count, isr_spurious;
-    volatile uint32_t tx_irq_count, rx_irq_count, link_irq_count;
-    volatile uint64_t rx_wake_seq;   // ISR/offline 共用
-    volatile uint64_t published;     // L2 publish_seq 镜像
+    volatile u32 state;         // r8169_state
+    volatile u32 intr_active;
+    volatile u32 vec, cpu;
+    volatile u32 isr_count, isr_spurious;
+    volatile u32 tx_irq_count, rx_irq_count, link_irq_count;
+    volatile u64 rx_wake_seq;   // ISR/offline 共用
+    volatile u64 published;     // L2 publish_seq 镜像
     it_group_state    rx_worker;     // 只读观测（驱动所有）
 
     // 测试组
@@ -682,14 +682,14 @@ struct interrupt_test_board {
     it_group_state rx[kMaxRxSubscribers];
 
     // 结果
-    volatile uint32_t link_up, fw_ok;
-    volatile uint32_t rx_b, rx_l, rx_j;
-    volatile uint32_t rx_bad, rx_gap, rx_dup, rx_err;
-    volatile uint32_t orphaned;
+    volatile u32 link_up, fw_ok;
+    volatile u32 rx_b, rx_l, rx_j;
+    volatile u32 rx_bad, rx_gap, rx_dup, rx_err;
+    volatile u32 orphaned;
 
     // 日志环
     spinlock_cpp_t log_lock;
-    uint32_t log_head, log_tail;
+    u32 log_head, log_tail;
     char log_buf[64][160];
 };
 ```
@@ -731,8 +731,8 @@ struct interrupt_test_board {
 ### 9.2 收尸
 
 ```cpp
-bool reap_one(uint64_t tid, uint64_t budget_us) {
-    const uint64_t end = ktime::get_microsecond_stamp() + budget_us;
+bool reap_one(u64 tid, u64 budget_us) {
+    const u64 end = ktime::get_microsecond_stamp() + budget_us;
     for (;;) {
         zombie_observe_results_t zr;
         (void)zombie_observe(tid, &zr);
@@ -883,18 +883,18 @@ kshell 线程（sub stats / sub stop）
 #### 环结构（示意）
 
 ```cpp
-constexpr uint32_t kRxLineBytes    = 256;
-constexpr uint32_t kRxLineCapacity = 128;   // 每订阅者
+constexpr u32 kRxLineBytes    = 256;
+constexpr u32 kRxLineCapacity = 128;   // 每订阅者
 
 struct rx_text_line {
-    uint16_t len;
+    u16 len;
     char     text[kRxLineBytes];
 };
 
 struct rx_text_ring {
-    volatile uint64_t head = 0;   // 生产者
-    volatile uint64_t tail = 0;   // 消费者
-    uint64_t          dropped = 0;
+    volatile u64 head = 0;   // 生产者
+    volatile u64 tail = 0;   // 消费者
+    u64          dropped = 0;
     rx_text_line      lines[kRxLineCapacity];
 };
 ```

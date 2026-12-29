@@ -58,8 +58,8 @@
 
 - 不变量声明：`src/include/vfs/vfs_types.h`（gate 后不可复活/新增 pin/borrow；
   private_file 计入 `i_count`；destroy 前 `tree.pages` 收口为空；违反带诊断 panic）。
-- 统一计数：`content_host_t::refcount` 改 `uint64_t*`；INODE/BLOCK 指向 `inode_t::i_count`
-  （uint64_t），`pure_mem_t`/`private_file_t` 指向自身 `own_refcount`；最后归零者唯一
+- 统一计数：`content_host_t::refcount` 改 `u64*`；INODE/BLOCK 指向 `inode_t::i_count`
+  （u64），`pure_mem_t`/`private_file_t` 指向自身 `own_refcount`；最后归零者唯一
   触发销毁；`vfs_inode_try_get` 防 `I_FREEING` 复活；`inode_hash_find` 改 try_get；
   `vfs_inode_get` 遇 I_FREEING panic。
 - fail-closed：`ummu_chunk_release` SWAPPED 还槽失败返回负 errno 保留记录（移除

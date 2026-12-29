@@ -191,7 +191,7 @@ struct x86_specify_init_to_kernel_info {
     vm_interval hpet_mmio;
     vm_interval conjunc_GSs;                    // gs_complex_t 实例
     phyaddr_t   hdstacks_interval_pbase;        // 新增
-    uint64_t    hdstacks_4kbpgs_count;          // 新增
+    u64    hdstacks_4kbpgs_count;          // 新增
     vaddr_t     hdstacks_interval_vbase;        // 新增
     GlobalBasicGraphicInfoType gop_info;
     vaddr_t Gop_vbase;

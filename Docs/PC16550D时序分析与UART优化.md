@@ -143,7 +143,7 @@ FIFO 在 QEMU 里是"无延迟 drain"的。
 
 ```c
 static char g_tx_buf[16];       // 匹配 16550 XMIT FIFO 深度
-static uint8_t g_tx_buf_count;
+static u8 g_tx_buf_count;
 
 serial_tx_buf_putc(char c):
   buf[count++] = c

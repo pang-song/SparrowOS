@@ -273,7 +273,7 @@ int foo(...);
 | 范畴 | 位置 | 备注 |
 |---|---|---|
 | 旧错误定义与类型 | `src/include/abi/os_error_definitions.h`、`src/os_error_definitions.cpp` | 57 处 include，分阶段归零后已删除 |
-| 旧错误树头/命名空间 | `include/Scheduler/scheduler_types.h`、`include/memory/*.h`、`include/vfs/vfsmodule_err_definitions.h`、`include/arch/...` 各硬件头 | 含大量 `constexpr uint16_t` reason，已删除 |
+| 旧错误树头/命名空间 | `include/Scheduler/scheduler_types.h`、`include/memory/*.h`、`include/vfs/vfsmodule_err_definitions.h`、`include/arch/...` 各硬件头 | 含大量 `constexpr u16` reason，已删除 |
 | 旧描述符签名主体 | 150 个文件、~401 处返回旧描述符/raw | 已按子系统迁移为负 errno / 位置码 |
 | kshell handler | 95 处 handler + `kshell_v2.h` `kshell_v2_handler_t` | 已改为 `int` 返回（0 成功 / 负 errno） |
 | 旧描述符载荷通道 | NVMe `command_result_t`、调度器 raw 返回 / `free_to_use` | 已迁移 |
