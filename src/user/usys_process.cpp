@@ -326,7 +326,7 @@ int64_t do_thread_spawn(task* cur, process* p, uint64_t ctx_uva,
         for (uint32_t i = 0; prefix[i] != '\0' && n + 1 < sizeof(namebuf); ++i)
             namebuf[n++] = prefix[i];
         n += (uint32_t)format_num_to_buffer(namebuf + n, p->pid,
-                                            num_format_t::u64,
+                                            num_format_t::u64_fmt,
                                             numer_system_select::DEC);
         namebuf[n] = '\0';
     }

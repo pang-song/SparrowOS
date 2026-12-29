@@ -60,14 +60,14 @@ uint64_t format_num_to_buffer(char* out, uint64_t raw, num_format_t format, nume
     uint8_t len_in_bytes = 8;
     bool is_signed = false;
     switch (format) {
-        case num_format_t::u8:  len_in_bytes = 1; is_signed = false; break;
-        case num_format_t::s8:  len_in_bytes = 1; is_signed = true;  break;
-        case num_format_t::u16: len_in_bytes = 2; is_signed = false; break;
-        case num_format_t::s16: len_in_bytes = 2; is_signed = true;  break;
-        case num_format_t::u32: len_in_bytes = 4; is_signed = false; break;
-        case num_format_t::s32: len_in_bytes = 4; is_signed = true;  break;
-        case num_format_t::u64: len_in_bytes = 8; is_signed = false; break;
-        case num_format_t::s64: len_in_bytes = 8; is_signed = true;  break;
+        case num_format_t::u8_fmt:  len_in_bytes = 1; is_signed = false; break;
+        case num_format_t::s8_fmt:  len_in_bytes = 1; is_signed = true;  break;
+        case num_format_t::u16_fmt: len_in_bytes = 2; is_signed = false; break;
+        case num_format_t::s16_fmt: len_in_bytes = 2; is_signed = true;  break;
+        case num_format_t::u32_fmt: len_in_bytes = 4; is_signed = false; break;
+        case num_format_t::s32_fmt: len_in_bytes = 4; is_signed = true;  break;
+        case num_format_t::u64_fmt: len_in_bytes = 8; is_signed = false; break;
+        case num_format_t::s64_fmt: len_in_bytes = 8; is_signed = true;  break;
         default: break;
     }
 

@@ -10,14 +10,14 @@ enum numer_system_select : uint8_t
     HEX
 };
 enum num_format_t : uint8_t {
-    u8,
-    s8,
-    u16,
-    s16,
-    u32,
-    s32,
-    u64,
-    s64,
+    u8_fmt,
+    s8_fmt,
+    u16_fmt,
+    s16_fmt,
+    u32_fmt,
+    s32_fmt,
+    u64_fmt,
+    s64_fmt,
 };
 
 enum class atomic_memory_order : int {

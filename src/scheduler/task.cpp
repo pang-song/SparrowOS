@@ -138,7 +138,7 @@ void task::idle_specified_constructor(task* task_ptr, uint32_t processor_id)
         ++n;
     }
     n += format_num_to_buffer(buf + n, processor_id,
-                              num_format_t::u64, numer_system_select::DEC);
+                              num_format_t::u64_fmt, numer_system_select::DEC);
     buf[n] = '\0';
     task_ptr->name = task_name_dup(buf);
 }

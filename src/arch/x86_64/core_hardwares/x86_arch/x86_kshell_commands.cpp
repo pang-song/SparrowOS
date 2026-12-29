@@ -38,7 +38,7 @@ static void buf_append(char* buf, size_t cap, size_t& len, const char* s) {
 static void buf_append_num(char* buf, size_t cap, size_t& len,
                            uint64_t v, numer_system_select radix) {
     char tmp[72];
-    uint64_t n = format_num_to_buffer(tmp, v, num_format_t::u64, radix);
+    uint64_t n = format_num_to_buffer(tmp, v, num_format_t::u64_fmt, radix);
     for (uint64_t i = 0; i < n && len + 1 < cap; ++i) buf[len++] = tmp[i];
     buf[len] = '\0';
 }
