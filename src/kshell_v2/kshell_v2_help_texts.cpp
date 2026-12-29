@@ -757,8 +757,22 @@ const kshell_v2_help_t g_help_texts[] = {
       "    8B 引擎头（位于 Linux bootbits 0..7，不碰 Linux 头字段）、分配 area_id、\n"
       "    向 global_swap_storages 发布并登记 gendisk 区间 claim；重叠/资源失败\n"
       "    整体回滚（-EBUSY/-EEXIST/-ENOMEM/-EIO/-EINVAL）。\n"
-      "  · 只做启用，不启动 kswapd/自动换出/换入；swapoff 运行期入口后续切片再做。\n"
+      "  · 只做启用，不启动自动换出/换入（kswapd 由命令层惰性拉起）。\n"
       "  · 失败返回负 errno（-ENOENT/-ENODEV/-EINVAL/-EOPNOTSUPP/-EBUSY/-EEXIST 等）。" },
+
+    { "swapoff",
+      "swapoff <path>\n"
+      "  示例: swapoff /dev/nvme0n1p3",
+      "按 VFS 路径停用一个 Linux 兼容 swap 分区（0.2.3 运行期入口）。\n"
+      "  · 路径解析后 S_IFBLK 节点按 i_rdev 重定向到共享 bdev inode，由 bdev\n"
+      "    inode 的 swapoff 回调定位该窗口已启用的 storage；校验 flags==0、\n"
+      "    entry/disk/whole/LBS/capacity 后调用 swap_storage_t::swapoff 全量排干并\n"
+      "    换入所有已换出页，成功后摘全局表/注销 gendisk claim/释放 storage。\n"
+      "  · 成功输出 \"swapoff: <path>: disabled\"；失败输出 errno_name 并返回负\n"
+      "    errno（-EINVAL 未启用/参数非法、-ENODEV 未登记、-EOPNOTSUPP 非块设备、\n"
+      "    -EBUSY 并发 swapoff 或在途、-ENOMEM/-EIO 引擎回滚后可重试）。\n"
+      "  · 失败保留原 storage，可重试；不停止 kswapd（无 active storage 时不再\n"
+      "    唤醒）；保留分区上的 Linux swap 头，不做 TRIM/清零。" },
 
     { "swapstat",
       "swapstat\n"

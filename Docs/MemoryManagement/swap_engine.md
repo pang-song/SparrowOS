@@ -14,8 +14,8 @@
 > 状态说明：0.2.3 阶段 3 已落 `src/ummu/swap.cpp`（连同 `ummu/swap_internal.h` 纯逻辑与
 > `block/kblk_gendisk_windows.cpp` 区间登记树），已编进 `kernel.elf`（不改回收行为）；
 > L0/L1 宿主测试见 `tests/host/swap_core_host_test.cpp` / `swap_engine_host_test.cpp`，
-> TCG 冒烟 `BOOT_OK`。`swapoff` 目前仅空 storage 注销路径（有 SWAPPED chunk/in-flight
-> 返回 `-EBUSY`，全量换入扫描/延迟提交按执行计划延后）。
+> TCG 冒烟 `BOOT_OK`。（阶段 3 基线时 `swapoff` 仅空 storage 注销；0.2.3 swapoff 切片
+> 已扩为全量排干，见下方 2026-12-29 状态更新。）
 >
 > 状态更新（0.2.3 阶段 4）：已落统一 state 释放分派 `ummu_chunk_release` /
 > `ummu_chunk_release_wait`（`src/ummu/chunk_release.cpp`，头文件契约在 `ummu/ummu.h`）；
@@ -62,7 +62,7 @@
 > launch 失败时兜底清 latch + `content_page_wake_all`，`*_wait` 失败路径沿用既有清 latch+
 > 唤醒。`swap_storage_t` 状态机、槽/池规模与 deferred commit 不变；运行期 `swaptest`
 > 增阶段6 多 AS/共享 tmpfs 并发轮次，宿主 `phase6_concurrency_host_test` 覆盖单 latch
-> 成功/失败唤醒。`swapoff` 仍不在本刀。
+> 成功/失败唤醒。（阶段 6 当刀未含 `swapoff`；0.2.3 swapoff 切片见下方状态更新。）
 
 > 状态更新（0.2.3 阶段 8，2026-12-22）：引擎两阶段/槽池/deferred commit 契约不变；
 > 运行期 `swapstress` 在碎片化多 interval 夹具上覆盖混合压力、槽耗尽边界（保持
@@ -70,6 +70,24 @@
 > `swapcheck`/`swap_global_reconcile` 对账全过（TCG/KVM）。kswapd 收缩游标修正
 > 属调度层（`49bf0125`），不改引擎接口；验收证据见
 > `Docs/vfs/vfs_stability_ledger_draft.md` §5。
+>
+> 状态更新（0.2.3 swapoff 切片，2026-12-29，draft — 实现落点，待统一构建/测试由
+> 测试组与 PM 回填证据）：`swap_storage_t::swapoff()` 由旧的「仅空 storage 注销」
+> 扩为 `swap_engine.md §6` 的 Phase 0–6 全量排干（冻结/排干在途 → 存活树扫描 +
+> `chunk_dma_begin(swapped)` latch → early reject + order 降序 FPA exact 全量预分配
+> → swapoff 私有 batch bio 小批 I/O（不占 `io_pool`）→ 全部成功后 deferred commit
+> → 对账后摘表/等 lookup pin 归零/注销 gendisk window/释放资源）；失败整体回滚，
+> chunk/槽/`real_address`/vm_stat 零变化。新增跨 TU 桥
+> `swap_engine_area_swapping_off(area_id, out)`（两次叶锁不嵌套，未链接时弱符号
+> nullptr 视为未冻结）；storage 查找/保活增 `lookup_refs_` 计数（global 锁内 pin/
+> put，Phase6 摘表后等归零再删）；`ummu_host_wait_page_ready` 在 SWAPPED&&!kOnDma
+> 放 host.lock 查冻结、latched sync `-EBUSY` 回 `page_wait` 重查；tmpfs
+> truncate/punch 对非 RESIDENT busy（swapoff latch）在锁外等落地后重试；sync 桥
+> 选 storage 跳过冻结项。`vm_stat.pswpin` 与 `swap_in_pages_` 均按 Phase5 成功提交
+> 页数 `+= 2^order`；`SwapFree` 随 `free_slot` 递增、Phase6 摘表减剩余（净归零）。
+> 本切片**不做 TRIM/discard、不清零 Linux swap 头或槽 0 的 8B 引擎头**（保留
+> `mkswap` 内容；同一窗口可再次 swapon）；运行期入口 `vfs_swapoff`/`inode_ops::swapoff`/
+> bdev 回调/kshell `swapoff <path>` 同步接入。测试结果不在本文宣称，由测试组/PM 回填。
 
 ---
 
@@ -395,10 +413,10 @@ Phase 0  冻结
   - 任何时刻不得持 global_swap_storages_lock / host.lock 睡眠。
 
 Phase 1  枚举 + 锁存（plan）
-  - storage.lock 内取 in_storage_chunks_ 快照作为元数据上界；放锁后在
-    kpoolmemmgr 中预分配 swapoff 自己的 plan / swap_bio 数组（调用方外部持有，
-    不属于 storage io_pool；swapoff 属管理员线程态，允许这次一次性堆分配；失败
-    返回 -ENOMEM，无任何状态改动）。
+  - storage.lock 内取 in_storage_chunks_ 快照作为元数据上界；放锁后一次性
+    `new[]` 预分配 swapoff 自己的 plan / held_hosts / 私有 batch bio 原始存储
+    （管理员线程态允许这次一次性元数据分配，**不占 `io_pool`、不改变回收热路径
+    零分配**；失败返回 -ENOMEM，无任何状态改动；Phase 4/5 循环期间不再分配）。
   - 逐桶扫存活树，host.lock 内收集 SWAPPED 且 area_id==本 area 的 chunk；
   - 收集时置 latch：对 `SWAPPED` 且 `!on_dma` 的 chunk 调 `chunk_dma_begin(c, swapped, &gen)`
     阻止并发 swap-in/teardown/truncate 删除或改写该 chunk；
@@ -431,14 +449,16 @@ Phase 3  全量预分配物理帧（大资源，资源先行核心）
     “全有或全无”的回滚；并发分配者可能让本次 swapoff 失败，但不会留下
     半状态。
 
-Phase 4  分批构造 + submit + wait 全部请求（小池分批 I/O）
+Phase 4  分批构造 + submit + wait 全部请求（私有小批 I/O，不占 io_pool）
   - 按 §5 的换入 bios 构造规则填每个 swap_bio（此时已持有预分配 paddr，
-    不再 alloc 帧）；**不要求一次全量 bio 在途**：按 io_pool 容量分批
-    submit/wait（每批仍需保持全部 chunk latch 与槽不动），降低池容量与队列压力；
+    不再 alloc 帧）；**不占 `io_pool`**：用 Phase 1/2 一次性分配的 swapoff
+    私有 `kblk::bio` 原始存储 + 指针数组（`batch_cap = max(max_bio_count, 64)`，
+    `io_token=nullptr`，复用 `submit_all_/wait_all_/destroy_bios_`），按批
+    submit/wait（每批仍需保持全部 chunk latch 与槽不动）；
   - 任一批 submit 失败 → 排干该批已提交 bio，进入失败回滚；
   - 全部批次 wait 完成后收集首个错误；任一批 I/O 失败 → 丢弃全部预分配帧、
     清全部 latch、释放元数据，不提交任何 chunk（chunk 仍 SWAPPED、槽仍占用），
-    返回首个错误（-EIO/-EBUSY）。
+    返回首个错误（-EIO/-EBUSY）；**本切片不发送 discard/TRIM，不改写槽 0/Linux 头**。
 
 Phase 5  延迟提交（deferred commit）
   - 仅在全部 plan 的 I/O 都成功后执行：
@@ -450,10 +470,18 @@ Phase 5  延迟提交（deferred commit）
     不留下“部分 RESIDENT、部分 SWAPPED”的混合状态。
 
 Phase 6  对账 + 停用
-  - 校验 swap_alloc_engine 槽全部空闲（free_count/位图与 pages_count 一致）、
-    in_storage_chunks==0、无在途 swap_bio；不满足则记录错误并返回 -EBUSY/-EIO，不摘表；
-  - 成功则 storage->lock 清 swapoff_in_progress/active，摘 global_swap_storages[area_id]；
-  - 释放 plan/额外池、bitmap、intervals；析构 storage（调用方按约定析构对象）。
+  - 校验 swap_alloc_engine 槽全部空闲（仅槽 0 保留、free_count/位图与 pages_count
+    一致）、in_storage_chunks==0、无在途 swap_bio；不满足则记录错误并返回 -EBUSY/-EIO，
+    不摘表（保持 active/可重试并 wake）；
+  - 对账通过后在 global_swap_storages_lock 内确认 global_swap_storages[id]==this
+    并置空摘表（扣 SwapTotal/剩余 SwapFree），放锁后线程态等待 lookup_refs_==0
+    （不得持锁自旋/睡眠）；
+  - 逐 interval 注销 gendisk window claim、清 active_/swapoff_in_progress/area_id_、
+    释放 plan/held_hosts/私有 batch/io_pool/alloc_engine/intervals/window_regs；
+    `swapoff()` 不 delete this，成功返回后由调用方（bdev 回调）在锁外 delete storage；
+  - 失败回滚（Phase 0–5）：先清全部 latch → 解冻 → 锁外按 host 去重
+    `content_page_wake_all` → 逆序 exact free 预分配帧 → 归还 host 引用/释放元数据；
+    chunk/槽/`real_address`/vm_stat 零变化。
 ```
 
 ### 6.3 为什么采用「全量预分配 + 小池分批 I/O + deferred commit」
@@ -476,9 +504,10 @@ Phase 6  对账 + 停用
 合流法的具体口径：
 
 1. **`in_storage_chunks_` 作为元数据上界**：Phase 0 冻结并排干后，计数只减不增；在
-   `storage.lock` 内取快照用于预分配 plan / `swap_bio[]`（swapoff 是低频线程态操作，
-   允许这一次性堆分配；扫描后校验实际数 `<=` 快照）。注意 `swap_bio[]` 只是请求壳，
-   还必须有 plan 项、`bios`/`kblk::bio` 池和 host 引用保活。
+   `storage.lock` 内取快照用于一次性 `new[]` 预分配 plan / held_hosts / 私有 batch
+   bio 存储（swapoff 是低频线程态操作，允许这一次性堆分配；不占 `io_pool`；扫描后
+   校验实际数 `<=` 快照）。`swap_bio[]` 只是请求壳，还必须有 plan 项、私有
+   `kblk::bio` 原始存储与 host 引用保活。
 2. **`mem_info` / `get_free_bytes()` 只作 early reject**：该值是无锁近似，总字节够不代表
    单 BCB/单 order 有连续块，且未计 `kpoolmemmgr`/slab 开销与并发分配；1 MiB 余量只能
    作为经验值写进实现常量，不作为正确性依据。预检失败直接返回 `-ENOMEM`、不触碰状态。
@@ -505,14 +534,33 @@ Phase 6  对账 + 停用
   失败 -> 仍 SWAPPED 可重试），不能永久丢唤醒；完成提交用 `chunk_dma_end(c, gen)` 后唤醒。
 - `global_swap_storages` 表项在 Phase 6 之前保持有效；在途 `swap_bio` 通过 `owner` 指针使用
   storage，storage 析构前必须无在途请求（由 Phase 5/6 保证）。
+- **冻结查询与等待接线（0.2.3 swapoff 切片实现）**：`swap_engine_area_swapping_off`
+  供 `ummu_host_wait_page_ready` 等查询冻结；`ummu_host_wait_page_ready` 在
+  `SWAPPED && !kOnDma` 时先放 `host.lock` 查询，冻结则按 `page_seq` 序数法睡
+  `page_wait`，未冻结再重取 `host.lock` 复核同一 chunk 并 `chunk_dma_begin(swapped)`；
+  latched sync 返回 `-EBUSY` 时继续循环重查（真实 `-EIO/-ENOMEM` 保持上抛，IF=0 返回
+  `-EAGAIN` 不睡眠）。所有 swapoff latch/提交/回滚后按 host 去重、锁外
+  `content_page_wake_all`（先清 latch、失败再解冻、最后 wake，顺序不可颠倒）。
+- **storage 查找/保活（lookup pin）**：`swap_storage_t` 增 `lookup_refs_` 计数；按
+  area 取指针的全局表查找/快照/reconcile/sync 桥/release_slot 全部走 pin/put 两段式
+  （global 锁内 pin → 放锁后 storage.lock 访问 → put）；Phase 6 摘表后等 pin 归零
+  才允许调用方 `delete`。sync 桥选 storage 跳过 `swapoff_in_progress` 项（单 area 全冻结
+  返回 `-EBUSY`）。
+- **对象侧并发**：tmpfs `truncate`/`punch_hole` 对非 RESIDENT busy（swapoff latch 的
+  `SWAPPED+kOnDma`/`FAULTING`）在可睡眠线程态锁外经 `ummu_chunk_release_wait` 等
+  落地重试（IF=0 不睡眠；pin/borrow 与 RESIDENT+kOnDma 仍 defer/skip）；
+  `ummu_proxy_sweep_holes` 对 busy 接受延迟退休（IF=0 不睡眠；`deferred_busy` 由
+  `ummu_chunk_release` 放回原 key，不丢槽/帧）。
 
 ---
 
 ## 7. 锁、上下文与错误
 
-### 7.1 锁序（待登记 `Docs/LockDiscipline.md`）
+### 7.1 锁序（已登记 `Docs/LockDiscipline.md` §三/§五 UMMU 0.2.3 行与 swap 锁行）
 
-本文新增/涉及的锁（必须在 0.2.3 首个实现 commit 同步登记）：
+本文新增/涉及的锁（0.2.3 实现 commit 已同步登记；swapoff 切片无新增锁类型/层级，
+补充 lookup pin 两段式、冻结查询桥两叶锁不嵌套、`g_bdev_table_lock` 扩 `swap_storage/
+swapoff_busy`、`window_lock` 注销时机、`s_vfs_lock` 下的 `vfs_swapoff`）：
 
 | 锁/原语 | 规则 |
 |---|---|
@@ -567,9 +615,9 @@ Phase 6  对账 + 停用
    先填 `swap_bio` 字段，再准备 `bios[bio_count]` 指针数组（来自 `io_pool` 连续 IO 槽切片，
    不是临时堆分配），每个 bio 的 placement new 构造与 submit 在 `*_async` 内处理；池 sizing
    需覆盖并发请求的最坏跨段数。
-3. **`swapoff` 全量预分配的规模/策略（2026-12-21 合流法定稿；本阶段先不支持）**：
-   设计方定：`swapoff` 先不支持，先打通 `swapon` 与换出/换入工作路径，待 KVM + 实体机系统
-   高并发测试过关后再落 `swapoff` 接入路径；以下合流法保留为后续实现依据。
+3. **`swapoff` 全量预分配的规模/策略（2026-12-21 合流法定稿；2026-12-29 swapoff 切片已按此实现，待统一构建/测试验证）**：
+   原 2026-12-21 的「先不支持」节奏已被 0.2.3 swapoff 切片取代（接口/Phase 0–6 落地，
+   测试证据由测试组/PM 回填）；以下合流法即为实现依据。
    口径为“内存容得下才排干，
    失败不改变任何 chunk/槽”，采用「资源先行 + 小池分批 I/O + deferred commit」，不采用
    “逐块 swapin 提交、失败再 swapout 回滚”的乐观补偿方案（峰值同为 `Σ 2^order`、补偿
@@ -610,8 +658,11 @@ Phase 6  对账 + 停用
    `[0:5]` 设备 id + `[12:63]` 地址布局；64 storage 上限固定，不做多区优先级扩展。
 7. **`swapoff` 与 kswapd/mem_wiring/PageWait 的接线**：本引擎只做存储层；`mem_wiring` 调用
    `swapout_async`/`wait` 的接口按两阶段契约（遇 `-EBUSY` 排空/重试或批量 helper）。
-   `swapoff` 本阶段先不支持，其入口（kshell 钩子/`SPARROW_NR_*`）、`swapoff_in_progress`
-   与 `reclaim_policy` 的协同待后续切片与 `content_tree_draft.md` §9 一并定。
+   0.2.3 swapoff 切片已补 `swap_engine_area_swapping_off` 冻结查询桥与
+   `ummu_host_wait_page_ready` 的 `-EBUSY` 重查/`page_wait` 等待；`swapoff_in_progress`
+   冻结时 sync 桥跳过冻结 storage（单 area 全冻结返回 `-EBUSY`）；运行期入口走
+   `vfs_swapoff`/`inode_ops::swapoff`/bdev 回调/kshell `swapoff <path>`（不新增
+   `SPARROW_NR_*`）；TRIM/discard 明确不在本切片。
 8. **swap 生命周期假设、入口与窗口登记（2026-12-21 设计方定稿方向）**：
    - **设备生命周期剪枝**：假设 `kblk::block_device`/`gendisk` 永恒存在、不会坏、不热拔；不做
      `pin/unpin`/refcount/租约，也不设计 offline/shutdown 协调。`swap_interval_t.blk` 长期借用
@@ -671,5 +722,7 @@ Phase 6  对账 + 停用
   BCB `btree_validation`、位图 `free_count` 折算与 `free_slots_`、`in_storage_chunks_
   <= 已用槽`、`inflight_count_`/io_pool 位图，以及 vm_stat 的 SwapTotal/SwapFree
   精确相等（pswpin/pswpout 为累计值 >= active storage 之和）；kshell `swapcheck`。
-- `swapon` 运行期 kshell 入口成功后会启动 kswapd（见阶段 7 kswapd 文档/规划），
-  但本引擎仍不实现 `swapoff` 运行期入口与 TRIM。
+- `swapon` 运行期 kshell 入口成功后会启动 kswapd（见阶段 7 kswapd 文档/规划）。
+  阶段 7 当时尚未实现 `swapoff` 运行期入口与 TRIM；0.2.3 swapoff 切片已补
+  `swapoff` 全量排干与 `vfs_swapoff`/kshell 入口，**TRIM/discard 仍不做**（保留
+  Linux swap 头与槽 0 8B 引擎头）。

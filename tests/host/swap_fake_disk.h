@@ -65,6 +65,10 @@ public:
         queue_calls_ = 0;
         reject_on_call_ = 0;
         full_on_call_ = 0;
+        read_issues_ = 0;
+        write_issues_ = 0;
+        discard_issues_ = 0;
+        flush_issues_ = 0;
         for (int i = 0; i < MAXP; ++i) {
             ptr_[i] = nullptr;
             bios_[i] = nullptr;
@@ -122,6 +126,45 @@ public:
             if (!settled_[i]) ++n;
         return n;
     }
+    int read_issues() const
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        return read_issues_;
+    }
+    int write_issues() const
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        return write_issues_;
+    }
+    int discard_issues() const
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        return discard_issues_;
+    }
+    int flush_issues() const
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        return flush_issues_;
+    }
+    /* 有界等待已投出片数达到 n（确定性门闩：不 sleep 赌时序）。 */
+    bool wait_for_issued_at_least(int n, int timeout_ms = 5000)
+    {
+        std::unique_lock<std::mutex> lk(mu_);
+        return issue_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                                  [&] { return issued_cnt_ >= n; });
+    }
+    /* 多失败脚本：给 [first, first+count) 投出序号全部注入同一错误。 */
+    void set_fail_range(int first, int count, kblk::status st,
+                        uint16_t detail = 0)
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (int i = first; i < first + count && i < MAXP; ++i) {
+            if (i < 0) continue;
+            failed_[i] = true;
+            fail_st_[i] = st;
+            fail_detail_[i] = detail;
+        }
+    }
 
 protected:
     kblk::issue_result try_queue_one(kblk::bio& b, kblk::piece& p) override
@@ -138,6 +181,14 @@ protected:
         ptr_[idx] = &p;
         bios_[idx] = &b;
         settled_[idx] = false;
+        switch (b.operation()) {
+        case kblk::op::read: ++read_issues_; break;
+        case kblk::op::write: ++write_issues_; break;
+        case kblk::op::discard: ++discard_issues_; break;
+        case kblk::op::flush: ++flush_issues_; break;
+        default: break;
+        }
+        issue_cv_.notify_all();
         return kblk::issue_result::ok;
     }
 
@@ -171,7 +222,12 @@ protected:
 private:
     mutable std::mutex mu_;
     std::condition_variable gate_cv_;
+    std::condition_variable issue_cv_;
     bool gate_open_ = true;
+    int read_issues_ = 0;
+    int write_issues_ = 0;
+    int discard_issues_ = 0;
+    int flush_issues_ = 0;
 
     kblk::piece* ptr_[MAXP]{};
     kblk::bio* bios_[MAXP]{};

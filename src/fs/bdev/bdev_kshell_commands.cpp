@@ -125,6 +125,39 @@ int cmd_swapon(const line_t* line, exec_log_slice& out)
     return 0;
 }
 
+/* 0.2.3 swapoff：走 VFS vfs_swapoff（flags=0）→ 路径解析 → S_IFBLK 重定向到
+ * 共享 bdev inode → inode_ops::swapoff 全量换入/停用/释放 storage。
+ * 成功输出 "swapoff: <path>: disabled"；失败输出 errno_name 并透传负 errno。
+ * 不停止 kswapd（惰性线程无压力时不再唤醒）。 */
+int cmd_swapoff(const line_t* line, exec_log_slice& out)
+{
+    if (line == nullptr || line->token_count != 2) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] Usage: swapoff <path>\n");
+        return -EINVAL;
+    }
+    char path[VFS_PATH_MAX];
+    if (!copy_token_path(line->tokens[1], path, sizeof(path))) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] swapoff: invalid or too long path\n");
+        return -EINVAL;
+    }
+    vfs_view_t* view = vfs_kshell_view_borrow();
+    if (view == nullptr || view->root == nullptr) {
+        out.print(klog::level::ERROR, "swapoff: no kshell view\n");
+        return -ENOENT;
+    }
+    const path_t* base = kshell_cwd::borrow();
+    const int rc = vfs_swapoff(view, {base, path}, 0);
+    if (rc != 0) {
+        out.print(klog::level::ERROR, "swapoff: %s: %s\n", path,
+                  uproc::errno_name(-rc));
+        return rc;
+    }
+    out.print(klog::level::INFO, "swapoff: %s: disabled\n", path);
+    return 0;
+}
+
 /* 阶段 7：只读对账检查（slot bitmap/free_slots/in_storage_chunks/inflight/
  * io pool + vm_stat SwapTotal/SwapFree/pswpin/pswpout）。SAFE，无参数。 */
 int cmd_swapcheck(const line_t* line, exec_log_slice& out)
@@ -196,6 +229,8 @@ const kshell_v2_cmd_t g_bdevstat_v2_command_table[] = {
         cmd_bdevstat, command_risk_level_t::SAFE, false},
     {"swapon", "Enable Linux swap partition at VFS path <swapon <path>>",
         cmd_swapon, command_risk_level_t::WARNING, false},
+    {"swapoff", "Disable Linux swap partition at VFS path <swapoff <path>>",
+        cmd_swapoff, command_risk_level_t::WARNING, false},
     {"swapstat", "Read-only swap storage status <swapstat>",
         cmd_swapstat, command_risk_level_t::SAFE, false},
     {"swapcheck", "Read-only swap/storage/vm_stat reconcile check <swapcheck>",

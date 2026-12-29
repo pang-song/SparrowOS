@@ -85,6 +85,12 @@ uint64_t g_host_fpa_free_calls = 0;
 /* 0.2.3 阶段 3 swap 引擎宿主测试：可控失败注入 + 观测（默认不生效）。 */
 int g_host_fpa_fail_at = 0;                 /* 1 起第 N 次 alloc 失败；0=关 */
 int g_host_fpa_fail_rc = -ENOMEM;
+/* 0.2.3 swapoff 测试扩展（默认 0 保持旧语义）：
+ *   g_host_fpa_fail_repeat：0/1 = 仅 fail_at 这一次；N>1 = fail_at..fail_at+N-1
+ *     连续失败；<0 = 从 fail_at 起一直失败直到清除。
+ *   g_host_fpa_fail_size：0=不限；否则仅 size 匹配的分配才命中注入。 */
+int g_host_fpa_fail_repeat = 0;
+uint64_t g_host_fpa_fail_size = 0;
 uint64_t g_host_fpa_alloc_calls = 0;
 uint64_t g_host_fpa_outstanding_bytes = 0;
 uint64_t g_host_fpa_bad_frees = 0;
@@ -94,6 +100,28 @@ uint64_t g_host_fpa_last_free_size = 0;
 uint8_t g_host_fpa_last_exact_alloc = 0;
 uint8_t g_host_fpa_last_exact_free = 0;
 
+/* 成功 alloc/free 顺序日志（swapoff 降序分配/逆序精确释放断言）。 */
+struct host_fpa_alloc_log_entry {
+    uint64_t size;
+    uint64_t bytes;
+    page_state_t page_state;
+    uint8_t exact;
+};
+struct host_fpa_free_log_entry {
+    uint64_t size;
+    uint8_t exact;
+};
+host_fpa_alloc_log_entry g_host_fpa_alloc_log[512];
+uint32_t g_host_fpa_alloc_log_count = 0;
+host_fpa_free_log_entry g_host_fpa_free_log[512];
+uint32_t g_host_fpa_free_log_count = 0;
+
+void host_fpa_test_reset_logs()
+{
+    g_host_fpa_alloc_log_count = 0;
+    g_host_fpa_free_log_count = 0;
+}
+
 int FreePagesAllocator::alloc(uint64_t size, buddy_alloc_params params,
                               page_state_t interval_type, phyaddr_t* out_base)
 {
@@ -102,16 +130,36 @@ int FreePagesAllocator::alloc(uint64_t size, buddy_alloc_params params,
     if (size == 0) return -EINVAL;
     const uint64_t call = __atomic_add_fetch(&g_host_fpa_alloc_calls, 1,
                                              __ATOMIC_RELAXED);
+    bool inject_fail = false;
     if (g_host_fpa_fail_at > 0 &&
-        call == static_cast<uint64_t>(g_host_fpa_fail_at)) {
-        return g_host_fpa_fail_rc;
+        call >= static_cast<uint64_t>(g_host_fpa_fail_at) &&
+        (g_host_fpa_fail_size == 0 || size == g_host_fpa_fail_size)) {
+        const int rep = g_host_fpa_fail_repeat;
+        if (rep <= 1) {
+            inject_fail = (call == static_cast<uint64_t>(g_host_fpa_fail_at));
+        } else if (rep < 0) {
+            inject_fail = true;
+        } else {
+            inject_fail =
+                (call < static_cast<uint64_t>(g_host_fpa_fail_at) +
+                            static_cast<uint64_t>(rep));
+        }
     }
+    if (inject_fail) return g_host_fpa_fail_rc;
     void* p = nullptr;
     if (posix_memalign(&p, 4096, static_cast<size_t>(size)) != 0)
         return -ENOMEM;
     g_host_fpa_last_page_state = interval_type;
     g_host_fpa_last_alloc_size = size;
     g_host_fpa_last_exact_alloc = params.exact_alloc ? 1 : 0;
+    if (g_host_fpa_alloc_log_count < 512) {
+        host_fpa_alloc_log_entry& e =
+            g_host_fpa_alloc_log[g_host_fpa_alloc_log_count++];
+        e.size = size;
+        e.bytes = size;
+        e.page_state = interval_type;
+        e.exact = params.exact_alloc ? 1 : 0;
+    }
     __atomic_add_fetch(&g_host_fpa_frames_outstanding, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_host_fpa_outstanding_bytes, size, __ATOMIC_RELAXED);
     *out_base = static_cast<phyaddr_t>(reinterpret_cast<uintptr_t>(p));
@@ -124,6 +172,12 @@ int FreePagesAllocator::free(phyaddr_t base, uint64_t size, bool exact)
     __atomic_add_fetch(&g_host_fpa_free_calls, 1, __ATOMIC_RELAXED);
     g_host_fpa_last_free_size = size;
     g_host_fpa_last_exact_free = exact ? 1 : 0;
+    if (g_host_fpa_free_log_count < 512) {
+        host_fpa_free_log_entry& e =
+            g_host_fpa_free_log[g_host_fpa_free_log_count++];
+        e.size = size;
+        e.exact = exact ? 1 : 0;
+    }
     if (size == 0) {
         __atomic_add_fetch(&g_host_fpa_bad_frees, 1, __ATOMIC_RELAXED);
         return -EINVAL;

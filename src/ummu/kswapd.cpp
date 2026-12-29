@@ -149,6 +149,11 @@ int kswapd_shrink_cycle()
                     rc = h->ops->mem_wiring(h, budget, &res);
                 }
                 stat_add(&g_kstat.host_calls, 1);
+                /* swapoff 冻结期：mem_wiring 只选 !chunk_is_busy 的 RESIDENT
+                 * 页，不会碰被 swapoff latch 的 SWAPPED chunk；若其后引擎同步
+                 * 桥因 swapoff_in_progress 返回 -EBUSY，mem_wiring 已清 latch
+                 * 并唤醒 page_wait（Chunk 保持 RESIDENT、未占新槽），kswapd
+                 * 视本轮无回收继续，不当作硬错误/不停止线程。 */
                 (void)rc;
 
                 if (res.reclaimed_pages > 0) {

@@ -54,6 +54,10 @@ int ummu_chunk_release(content_host_t* host, chunk* c,
     if (c == nullptr) return -EINVAL;
     if (out != nullptr) *out = ummu_chunk_release_info{};
 
+    /* 在途 latch（含 swapoff Phase1 对 SWAPPED chunk 置的 kOnDma/kOnDma+pin）
+     * 一律推迟退休：返回 deferred_busy 不删记录、不放帧、不还槽、不扣 Cached；
+     * 调用方保留记录，等 swapoff 成功提交或失败回滚清 latch + wake_all 后
+     * 由下一次释放/等待（ummu_chunk_release_wait）收口。 */
     if (chunk_is_busy(*c)) {
         if (out != nullptr) out->status = ummu_chunk_release_status::deferred_busy;
         return 0;
@@ -159,7 +163,9 @@ int ummu_chunk_release_wait(content_host_t* host, uint64_t off)
         if (!present || !busy) return 0;
 
         /* 序数法：page_seq != snap（状态已变）时不入队直接重查；否则睡到
-         * 完成方 content_page_wake_all bump seq + pop。 */
+         * 完成方 content_page_wake_all bump seq + pop。swapoff 成功提交与
+         * 失败回滚清 latch 后都必须在锁外 content_page_wake_all（含本树），
+         * 否则这里的等待者会丢唤醒。 */
         (void)block_if_equal(&tree->page_wait, &tree->page_seq, snap,
                              task::event_type_t::wait_other);
     }

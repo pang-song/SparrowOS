@@ -312,8 +312,10 @@ int tmpfs_chunk_get(inode_t* ino, uint64_t page_off, bool create,
 bool chunk_releasable(const chunk& c)
 {
     if (c.borrow_count != 0 || c.pin_count != 0) return false;
-    /* 0.2.3 阶段 4：在途 kOnDma / FAULTING 不摘除；本轮延迟（线程态可等
-     * page_wait 后再重试，truncate/punch 按 defer 语义保留）。 */
+    /* 0.2.3 阶段 4：在途 kOnDma / FAULTING 不摘除。truncate/punch 在锁外
+     * 对非 RESIDENT busy（swapoff latch 的 SWAPPED+kOnDma / FAULTING）走
+     * ummu_chunk_release_wait 等落地后重试；IF=0 与 RESIDENT+kOnDma 写回/
+     * 换出在途仍按 defer 语义保留，pin/borrow 始终跳过。 */
     if (chunk_is_busy(c)) return false;
     return true;
 }
@@ -414,17 +416,57 @@ int release_chunk(inode_t* ino, uint64_t key, chunk* c)
     return 0;
 }
 
+/* release_all_ge / release_range 的 in-flight 等待策略。
+ *
+ * · wait_swapped_busy（truncate / punch_hole）：只等待**非 RESIDENT** 的 busy
+ *   项——尤其是 swapoff Phase1 对 SWAPPED chunk 置的 kOnDma latch（以及换入/
+ *   FAULTING 在途）。这些项在操作返回后才落地会变成新的 RESIDENT/SWAPPED 记录，
+ *   若本轮跳过就会在 swapoff 提交后残留 RESIDENT 页（超出 i_size / 已打洞区间）
+ *   且无人回收。线程态 IF=1 时锁外走 ummu_chunk_release_wait（page_wait 序数法）
+ *   等落地后重试释放；IF=0 无法睡眠时只能延迟（保留旧 defer 语义）。
+ *   被 pin / 被借用、以及 RESIDENT+kOnDma（写回/换出在途）仍按既有语义本轮
+ *   跳过，不阻塞调用方（h3G 口径）。
+ * · wait_all_busy（inode 销毁收尾）：等待任意 chunk_is_busy，IF=0 返回 -EAGAIN；
+ *   收尾仍有 pin/borrow/busy 残留时返回 -EBUSY。 */
+enum class release_busy_mode : uint8_t {
+    wait_swapped_busy = 0,
+    wait_all_busy = 1,
+};
+
+/* 在 [start_off, end_off) 内找第一个需要按 mode 等待的 busy chunk（只短持
+ * host.lock 快照，调用方锁外等待）。 */
+bool find_waitable_busy_off(inode_t* ino, uint64_t start_off, uint64_t end_off,
+                            release_busy_mode mode, uint64_t* out_off)
+{
+    uint64_t found_off = 0;
+    bool found = false;
+    {
+        spinlock_interrupt_about_guard g(ino->host.lock);
+        ino->tree.pages.for_each([&](uint64_t off, chunk& c) {
+            if (off < start_off || off >= end_off) return true;
+            if (!chunk_is_busy(c)) return true;
+            if (mode == release_busy_mode::wait_swapped_busy &&
+                c.state() == ummu::chunk_state::resident) {
+                return true;   /* RESIDENT+kOnDma 写回/换出在途：保留既有 defer */
+            }
+            found_off = off;
+            found = true;
+            return false;
+        });
+    }
+    if (found && out_off != nullptr) *out_off = found_off;
+    return found;
+}
+
 /* 摘 + 释放一批（先把树锁住摘完，再锁外回收，避免 host.lock → FPA/s_lock 嵌套）。
- * wait_busy=true 用于 inode 销毁收尾：线程态 IF=1 时等待 kOnDma/FAULTING
- * 落地（page_wait），IF=0 无法睡眠时返回 -EAGAIN 并保留在途项；
- * truncate/punch 传 false，在途/被钉/被借项本轮跳过（返回 0，由后续操作重试）。
+ * 等待策略见 release_busy_mode：等待一律在 host.lock 之外做。
  *
  * 返回：
- *   0        收口完成（wait_busy=false 时允许仍有被 pin/borrow/busy 暂留项）；
+ *   0        收口完成（wait_swapped_busy 允许仍有被 pin/borrow/RESIDENT-busy 暂留项）；
  *   负 errno 首个错误：释放失败（SWAPPED 还槽失败等，记录已放回树中）或
- *            等待失败（IF=0 -EAGAIN）；out_remaining 非空时写入 start_off
- *            之后树中残留条目数（含失败放回项/暂留项）。 */
-int release_all_ge(inode_t* ino, uint64_t start_off, bool wait_busy,
+ *            等待失败（wait_all_busy 下 IF=0 -EAGAIN）；out_remaining 非空时写入
+ *            start_off 之后树中残留条目数（含失败放回项/暂留项）。 */
+int release_all_ge(inode_t* ino, uint64_t start_off, release_busy_mode mode,
                    uint64_t* out_remaining = nullptr)
 {
     int first_err = 0;
@@ -437,20 +479,15 @@ int release_all_ge(inode_t* ino, uint64_t start_off, bool wait_busy,
             n = erase_chunks_ge(ino, start_off, keys, batch, kEraseBatch);
         }
         if (n == 0) {
-            if (!wait_busy) break;
             uint64_t busy_off = 0;
-            bool has_busy = false;
-            {
-                spinlock_interrupt_about_guard g(ino->host.lock);
-                ino->tree.pages.for_each([&](uint64_t off, chunk& c) {
-                    if (off < start_off) return true;
-                    if (!chunk_is_busy(c)) return true;
-                    busy_off = off;
-                    has_busy = true;
-                    return false;
-                });
+            if (!find_waitable_busy_off(ino, start_off, UINT64_MAX, mode,
+                                        &busy_off)) {
+                break;
             }
-            if (!has_busy) break;
+            if (mode == release_busy_mode::wait_swapped_busy &&
+                !local_irq_enabled()) {
+                break;   /* IF=0：不得睡眠，按延迟语义保留 */
+            }
             const int wr = ummu_chunk_release_wait(&ino->host, busy_off);
             if (wr < 0) {
                 first_err = wr;
@@ -478,7 +515,9 @@ int release_all_ge(inode_t* ino, uint64_t start_off, bool wait_busy,
     }
     if (out_remaining != nullptr) *out_remaining = remaining;
     if (first_err != 0) return first_err;
-    if (wait_busy && remaining != 0) return -EBUSY;
+    if (mode == release_busy_mode::wait_all_busy && remaining != 0) {
+        return -EBUSY;
+    }
     return 0;
 }
 
@@ -510,7 +549,12 @@ unsigned erase_chunks_in(inode_t* ino, uint64_t start_off, uint64_t end_off,
 
 /* 释放 [start_off, end_off) 内的整页；帧与计费在 host.lock 外回收。
  * 失败（如 SWAPPED 还槽失败）立即返回负 errno，记录已由 release_chunk
- * 放回树中，不吞错误。 */
+ * 放回树中，不吞错误。
+ *
+ * punch 与 truncate 同口径：对本区间的非 RESIDENT busy（swapoff latch 的
+ * SWAPPED+kOnDma / FAULTING）在锁外等 page_wait 落地后重试，避免 swapoff
+ * 提交后留下 RESIDENT 残留页；IF=0 不睡眠（延迟跳过）。pin/borrow 与
+ * RESIDENT+kOnDma 仍按既有语义跳过。 */
 int release_range(inode_t* ino, uint64_t start_off, uint64_t end_off)
 {
     for (;;) {
@@ -522,7 +566,18 @@ int release_range(inode_t* ino, uint64_t start_off, uint64_t end_off)
             n = erase_chunks_in(ino, start_off, end_off, keys, batch,
                                 kEraseBatch);
         }
-        if (n == 0) return 0;
+        if (n == 0) {
+            uint64_t busy_off = 0;
+            if (!find_waitable_busy_off(ino, start_off, end_off,
+                                        release_busy_mode::wait_swapped_busy,
+                                        &busy_off)) {
+                return 0;
+            }
+            if (!local_irq_enabled()) return 0;   /* IF=0：不得睡眠 */
+            const int wr = ummu_chunk_release_wait(&ino->host, busy_off);
+            if (wr != 0) return wr;
+            continue;
+        }
         for (unsigned i = 0; i < n; ++i) {
             const int rc = release_chunk(ino, keys[i], batch[i]);
             if (rc != 0) return rc;
@@ -903,7 +958,8 @@ int tmpfs_truncate(inode_t* ino, uint64_t new_size)
         const int irc = invalidate_borrowed_pages(ino, keep_end, UINT64_MAX);
         if (irc != 0) return irc;
 
-        const int rrc = release_all_ge(ino, keep_end, /*wait_busy=*/false);
+        const int rrc = release_all_ge(
+            ino, keep_end, release_busy_mode::wait_swapped_busy);
         if (rrc != 0) return rrc;
 
         /* 页内零化 [new_size, page_end)：否则 truncate 再增长会暴露旧数据。 */
@@ -1023,13 +1079,14 @@ int tmpfs_pages_release_all(inode_t* ino, uint64_t* out_remaining)
     if (out_remaining != nullptr) *out_remaining = 0;
     if (!ino) return -EINVAL;
     /* S4 reclaim 收口：先关借闸并撤全范围 BORROWED 借用（D4 只撤借用页），
-     * 再释放源帧；在途 kOnDma/FAULTING 由 release_all_ge(wait_busy=true)
+     * 再释放源帧；在途 kOnDma/FAULTING 由 release_all_ge(wait_all_busy)
      * 在线程态 IF=1 等 page_wait 落地后再回收。任何一步失败都 fail-closed：
      * 记录保留在 tree.pages、容量计数不变，并返回负 errno/残留数。 */
     inode_borrow_gate gate(ino);
     const int irc = vfs_private_invalidate_borrowed_range(ino, 0, UINT64_MAX);
     uint64_t remaining = 0;
-    const int rc = release_all_ge(ino, 0, /*wait_busy=*/true, &remaining);
+    const int rc = release_all_ge(
+        ino, 0, release_busy_mode::wait_all_busy, &remaining);
     if (out_remaining != nullptr) *out_remaining = remaining;
     if (irc != 0) return irc;
     return rc;

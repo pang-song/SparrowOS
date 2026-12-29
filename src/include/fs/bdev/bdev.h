@@ -43,8 +43,15 @@
 
 #include "block_device.hpp"             /* kblk::gendisk / block_device */
 #include "lib/Ktemplats.h"              /* ListIntrusive / Node */
+#include "util/lock.h"                  /* spinlock_cpp_t */
 #include "vfs/inode.h"                  /* inode_t / inode_ops / file_ops */
 #include "vfs/vfs_types.h"
+
+/* 全局 bdev 表锁（定义在 bdev_registry.cpp）。短 IF=0 叶锁，保护表链/导出链/
+ * 伪 bdevfs sb 发布指针以及 bdev_entry_t 的 swap_storage/swapoff_busy；临界区
+ * 不调 kblk/不分配/不取 window_lock/host.lock，见 Docs/LockDiscipline.md。 */
+class swap_storage_t;
+extern spinlock_cpp_t g_bdev_table_lock;
 
 /* ── dev_t 编码（Linux 32-bit new_encode_dev 风格，0.2.2.5 冻结）──
  *   encode: (minor & 0xff) | ((major & 0xfff) << 8) | ((minor & 0xfff00) << 12)
@@ -111,7 +118,12 @@ struct bdev_entry_t {
     bdev_pin_ops pin_ops{};                  /* 最小 pin/unpin 回调 */
     bool pinned = false;                     /* pin 回调已成功调用、待 unpin */
     bool unregistering = false;              /* 摘链中标记（lookup 跳过） */
+    bool swapoff_busy = false;               /* swapoff 进行中认领（g_bdev_table_lock 保护） */
     char name[BDEV_NAME_MAX] = {};           /* 稳定名字存储（whole.name_ 指向此） */
+    /* 0.2.3 swapoff：本窗口当前启用的 swap 实例（bdev 回调拥有；成功 swapoff
+     * 后清空并 delete）。指针读写只在 g_bdev_table_lock 短临界区内（不得持该
+     * 锁调 engine/I/O/睡眠）；bdev_unregister busy 判据包含它。 */
+    swap_storage_t* swap_storage = nullptr;
 };
 
 struct bdev_list_hooks {

@@ -15,6 +15,11 @@
 >   32K 槽聚合、swap 加密/压缩、hibernation、`/proc` 文件系统（0.2.7）。
 > - 槽粒度固定 4K，`SWAP_MAX_STORAGES = 64`，槽编码 `[63:56] area_id / [55:0] base_slot`，
 >   多 interval 自动拆 bio，`swapoff` 不实现但契约保留。
+>
+> **2026-12-29 更新**：上述「本阶段不做 swapoff/TRIM」是阶段 0–8 的历史边界；按
+> `/tmp/opencode/swapoff-FROZEN.md` 冻结口径，**swapoff 切片已另行实现**（见下文
+> 「swapoff 切片」节与 `vfs_stability_ledger_draft.md` §5.6），**最终验收包含 LpVice
+> 实体机**；TRIM/discard 仍不做，不新增 UABI/syscall。
 
 ---
 
@@ -317,6 +322,68 @@
 > KVM A/B 0/9 panic（老 2/9），但 9B-1 运行期数据损坏、实机第一路异常与 9E 验收
 > 仍未完成。**新接手 PM 请先读交接文档
 > `Docs/vfs/vfs_0.2.3_phase9_handoff_draft.md`**。证据与机器事实只落 `real_mechain_test`。
+
+### swapoff 切片（2026-12-29 加塞；已验收 PASS）
+
+> 依据：`/tmp/opencode/swapoff-FROZEN.md`（PM 冻结约束，含 §3.5 LpVice 最终验收硬要求）
+> 与 `Docs/MemoryManagement/swap_engine.md` §6/§7、`swap_design_draft.md` §10.2。
+> 宿主/TCG/KVM/LpVice 结果已回填；证据索引见 `vfs_stability_ledger_draft.md` §5.6。
+
+- **范围（只做 swapoff）**：
+  - 引擎 `swap_storage_t::swapoff()`：Phase 0–6 全量排干（冻结/排干 inflight、存活树
+    扫描 + `chunk_dma_begin(swapped)` latch、`in_storage_chunks_` 快照后一次性 plan/
+    held_hosts/私有 batch bio 分配、FPA exact 全量预分配失败整体回滚、按小批私有 bio
+    submit/wait 不占 `io_pool`、全部成功 deferred commit、槽/计数对账后摘
+    `global_swap_storages`、等 `lookup_refs_ == 0`、注销 gendisk window、释放资源）；
+    失败 Phase 0–5 全量回滚，chunk/槽/`real_address`/vm_stat 零变化、可重试。
+  - VFS/bdev/kshell：`inode_ops` 末尾追加 `swapoff`；`vfs_swapoff` 与 `vfs_swapon`
+    同锁口径；bdev 回调校验 + `g_bdev_table_lock` 短保护 `swap_storage/swapoff_busy`
+    并在锁外 `stg->swapoff()`/`delete stg`；`bdev_unregister` busy 增加二者；
+    kshell `swapoff <path>`（成功 `swapoff: <path>: disabled`，失败 errno_name）。
+  - 并发修补：`ummu_host_wait_page_ready` 冻结查询/`-EBUSY` 重查不睡眠；tmpfs
+    `truncate`/`punch_hole` 对非 RESIDENT busy 线程态锁外等待重试；sweep 遇 busy
+    延迟退休；锁档案 `Docs/LockDiscipline.md` 同 commit 同步（UMMU 0.2.3 swapoff 行
+    与相关锁表）。
+- **明确不做**：TRIM/discard（不调 discard/write_zeroes、不清零 Linux/8B 头，保留
+  `mkswap` 内容）、OOM-killer、用户态 syscall/UABI（不新增 `SPARROW_NR_*`/不动
+  `usercall_abi.h`/`syscall.cpp`）、多 area 策略、swapfile over RavenFS、多 kswapd、
+  `/proc`、RavenFS/tmpfs 普通文件 swapon。
+- **验收轮次（最终必须上 LpVice 实体机；前置：宿主+TCG+KVM 全绿 + PM 最终构建）**：
+  1. 宿主/TCG/KVM：引擎全量排干成功/失败注入回滚（FPA/I/O/EBUSY）、全量预分配与
+     deferred commit、swapoff 访问数据校验、`swapstat active=0`/`swapcheck ok=1` 且
+     active_storages=0 全零/SwapTotal/Free 归零/pswpin 增量符合、并发 fault/teardown
+     与再 swapon 复用；宿主 `run_swapoff_host` 1643/0、全量宿主 39/39 全绿；
+     TCG 14/14 `RESULT=PASS ACCEL=tcg`、KVM 16/16 `RESULT=PASS ACCEL=kvm`、
+     `tcg-trace` `BOOT_OK/REASON=MATCH`（证据 `/tmp/opencode/swapoff-{tcg-final,kvm-final,trace-final}`），
+     **已通过**。
+  2. LpVice 实体机（人类监制放行/可人工复位；沿用既有 Linux swap 分区，不 mkswap/
+     不重建/不做 TRIM）：
+     - 镜像经机器 profile 管线
+       `real_mechain_test/scripts/build_sparrow_image.sh lpvice` →
+       `scripts/deploy_sparrow_esp.sh lpvice --apply`；
+     - 驱动/配置/自测落 `real_mechain_test`：
+       `scripts/lpvice_swapoff_accept.py`、`scripts/test_lpvice_swapoff_selftest.py`、
+       `machines/lpvice/swapoff_accept.json`（复用 phase9 的 SPDB/kshell/看门狗/
+       失败分类/reset 回 Linux/证据框架；机器事实只在 real 仓）；
+     - 轮次：swapon → swap_islands 制造 SWAPPED（anon/tmpfs shared/private CoW +
+       borrow/churn/exit/kill 并发 teardown）→ 记录 swapstat/swapcheck/vmstat/meminfo
+       → `swapoff <path>` → wait 岛校验全部数据校验和一致 → swapstat active=0 /
+       swapcheck ok=1 全零 / SwapTotal/SwapFree 归零 / pswpin 增量符合 → cleanup 后
+       残留归属（`ummu stat` unlinked_inodes=0）→ reuse profile 再 swapon→换出→swapoff；
+       全程无 PANIC/看门狗超时；回 Linux 后 swap 头页首 4K sha256 前后一致；
+     - 失败分类/退出码：0 PASS；2 FAIL_ASSERT/FAIL_RESIDUAL；3 WATCHDOG_TIMEOUT/
+       SPDB_LOST；4 ENV_FAIL；42 PANIC_DETECTED（保留 vmcore/日志先归档再修）；
+     - LpVice 轮次结果：**全部 PASS（人类监制逐轮放行）**——mixed（peak
+       swapped_chunks=2427/pswpin_delta=3043/swapoff 0.09s）、kill_teardown
+       （5514/7867/0.54s）、reuse 两 cycle（c1 4871/6531/0.26s，c2 434/434/0.01s）；
+       三轮 swapstat active=0、swapcheck ok=1 全零、数据校验一致、无 PANIC/vmcore、
+       回 Linux 后 swap 头页 sha256 前后一致；证据目录（仅 real 仓）
+       `logs/raw/20261229-200936_lpvice_phase9_swap`、
+       `logs/raw/20261229-201211_lpvice_phase9_swap`、
+       `logs/raw/20261229-201735_lpvice_phase9_swap`；驱动脱机自测 `SELFTEST tests=14 failed=0`。
+- **状态**：**已验收 PASS（2026-12-29）**。实现与测试已汇总；阶段 9 既有历史记录
+  保持不变（其「`swapoff`/TRIM 不在本刀」是阶段 9 当时边界）；本切片验收单独列账，
+  不改写阶段 9 历史。
 
 ---
 

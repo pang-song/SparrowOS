@@ -36,8 +36,23 @@
 > 多核写读 vs 持续换出/换入；`swapcheck` 每轮对账通过，TCG/KVM 压力全绿，前序
 > 宿主单测全绿。顺带修复 kswapd 收缩周期 mid-bucket 游标漏扫新发布宿主
 > （`49bf0125`）与 kswapdtest 自锁/临时水位未先恢复。fire-and-forget shootdown
-> 破坏性反证按隔离边界延后；`swapoff`/TRIM 仍不在本刀，阶段 9 实机未开始。
+> 破坏性反证按隔离边界延后；`swapoff`/TRIM 当时不在本刀，阶段 9 实机未开始。
 > 逐项验收证据见 `Docs/vfs/vfs_stability_ledger_draft.md` §5。
+>
+> 2026-12-29 swapoff 切片状态补记（已实现并验收 PASS）：G7/G14 的
+> `swapoff` 全量排干已按 `swap_engine.md` §6 Phase 0–6 接入——引擎
+> `swap_storage_t::swapoff()` 冻结/存活树 latch 扫描/FPA exact 预分配/
+> 私有 batch bio/deferred commit/槽与计数对账/摘表等 `lookup_refs_` 归零/注销
+> gendisk 窗口；VFS 新增 `vfs_swapoff` + `inode_ops::swapoff` 末尾追加，bdev
+> 回调经 `g_bdev_table_lock` 短保护 `swap_storage/swapoff_busy`，kshell 新增
+> `swapoff <path>`（成功输出 `swapoff: <path>: disabled`）；`ummu_host_wait_page_ready`
+> 冻结查询/-EBUSY 重查、tmpfs truncate/punch 的 busy 锁外等待、sweep 延迟退休等
+> 并发修补同步落地；锁档案见 `Docs/LockDiscipline.md` UMMU 0.2.3 swapoff 行。
+> **范围边界不变**：不做 TRIM/discard、不清零 Linux 头或槽 0 8B 引擎头、不新增
+> UABI/syscall。**最终验收包含 LpVice 实体机**（`/tmp/opencode/swapoff-FROZEN.md`
+> §3.5）：宿主/TCG/KVM 证据与 LpVice 轮次证据均由测试组/PM 回填到
+> `vfs_stability_ledger_draft.md` §5.6 与 `vfs_0.2.3_execution_plan_draft.md`
+> 「swapoff 切片」节；本文不宣称未跑出的结果。TRIM/discard 仍明确延后。
 >
 > 基准：`HEAD` = `86d75ea7`（2026-12-21，已含 0.2.2.5 S1–S5 与其后的顶层整改、群岛式多进程、
 > 调用号去 class 位、错误语言负 errno 迁移、kthread ABI 去架构绑定，以及 12-21 两份回收设计增补）。
@@ -739,6 +754,13 @@ HEAD 已落地的群岛框架事实：
 | 10 不过度换出/不先 OOSwap：小压力只回收到 high watermark；有 clean/dirty 文件页时优先 drop/sync，swapout 接近 0；swap 槽不足时页留 RESIDENT、不杀进程；`mem_wiring` 不超 `budget_pages`；`scanned_chunks` 大而回收 0 的树被轮转跳过 | G8/G9/G10/G15 |
 | 回归：TCG `##KSH_READY##`、无 PANIC、前序切片全绿；多岛 `run/wait` 回归；宿主单测全绿 | G15/G16 |
 
+> 2026-12-29 swapoff 切片补记：上表为阶段 8 当时的调研/缺口语境，保留作历史。
+> `swapoff` 全量排干与 VFS/bdev/kshell 入口已实现（见顶部补记与
+> `vfs_0.2.3_execution_plan_draft.md` 新增「swapoff 切片」节），其验收项
+> （宿主/TCG/KVM + LpVice 实体机轮次、数据校验、槽/计数/帧归零与复用）以
+> `vfs_stability_ledger_draft.md` §5.6 为准（宿主 39/39、TCG 14/14、KVM 16/16、
+> LpVice mixed/kill_teardown/reuse 三轮均 PASS）；TRIM/discard 仍不在范围。
+
 ---
 
 ## 7. 明确不在本刀（避免范围膨胀）
@@ -746,7 +768,9 @@ HEAD 已落地的群岛框架事实：
 - **OOM-killer**（0.4；依赖多进程 + RSS 记账；0.2.3 压力测试止于 swap 容量内，不杀进程）；
 - **fork/clone/execve、进程间父子/wait4/reparent**（0.4 群岛真正多进程代号；当前只有 kshell 造岛/收岛）；
 - **跨进程 futex（`FUTEX_SHARED`）**（`futex_0_1_draft.md` 将来项；压力测试不得依赖）；
-- **`swapoff` / 主动批量换回 / TRIM/discard**（0.2 不做；以 teardown 归还槽与 BCB 对账代替）；
+- **TRIM/discard**（0.2.3 swapoff 切片 2026-12-29 已实现 `swapoff` 全量排干/入口，
+  但明确**不做 TRIM/discard**、不清零 Linux/8B 头；旧「`swapoff` 不做」口径仅保留为
+  阶段 8 历史；主动批量换回仅限 `swapoff` 切片定义的合流法）；
 - **32K 槽聚合**（先 4K 正确性；32K 作为后续 patch，且要写清 4K 物理页如何映射进 32K 槽）；
 - **swapfile over RavenFS**（0.2.6 第二刀；extent 预解析/零分配/pin/无递归）；
 - **`/proc` 文件系统本身**（0.2.7；0.2.3 只保证计数器单一数据源、kshell `meminfo`/vmstat 可用）；

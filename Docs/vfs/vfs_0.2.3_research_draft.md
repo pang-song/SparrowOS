@@ -533,13 +533,13 @@ void vm_stat_snapshot_read(vm_stat_snapshot* out);
 
 | 计数器 | 精确口径 | 更新点（事件） |
 |---|---|---|
-| `SwapTotal` | 所有 active `swap_storage_t` 的**可分配槽**总容量：`Σ (pages_count_ - 1) * 4096`（不含逻辑槽 0 保留头；与 `free_slots_` 初始值同口径） | `swapon` 成功登记后 `+= (pages_count_-1)` 页；`swapoff`（后续）成功摘表后 `-=` 同值；`swapon` 失败无变化 |
-| `SwapFree` | 所有 active storage 当前未分配（`free_slots_`）的 4K 槽数 ×4096 | 与 `free_slots_` 同点更新（唯一口径：storage 字段）：`alloc_slot` 成功预留槽后 `-=` 页数（若实现把 `free_slots_` 更新延后到 `swapout_wait` 提交，则此处同步延后，二选一以 `free_slots_` 为准）；`swapout_async` 失败回滚/`swapout_wait` 失败还槽 `+=`；`swapin_wait` 成功还槽 `+=`；SWAPPED chunk teardown/release 还槽 `+=`；storage swapon/swaponoff 初始/注销按总量加减。验收断言等于 `Σ free_slots_*4096` |
+| `SwapTotal` | 所有 active `swap_storage_t` 的**可分配槽**总容量：`Σ (pages_count_ - 1) * 4096`（不含逻辑槽 0 保留头；与 `free_slots_` 初始值同口径） | `swapon` 成功登记后 `+= (pages_count_-1)` 页；`swapoff` Phase6 摘 `global_swap_storages[area]` 时 `-=` 同值（仅身份匹配时；失败/回滚不变）；`swapon` 失败无变化 |
+| `SwapFree` | 所有 active storage 当前未分配（`free_slots_`）的 4K 槽数 ×4096 | 与 `free_slots_` 同点更新（唯一口径：storage 字段）：`alloc_slot` 成功预留槽后 `-=` 页数（若实现把 `free_slots_` 更新延后到 `swapout_wait` 提交，则此处同步延后，二选一以 `free_slots_` 为准）；`swapout_async` 失败回滚/`swapout_wait` 失败还槽 `+=`；`swapin_wait` 成功还槽 `+=`；SWAPPED chunk teardown/release 还槽 `+=`；`swapoff` Phase5 每个成功提交项 `free_slot` 时 `+= 2^order`（与 `free_slots_` 同 `storage.lock` 临界区），Phase6 摘表时 `-= free_slots_`（此时余值=可分配总槽，净使该 storage 贡献归零）；storage swapon/swaponoff 初始/注销按总量加减。验收断言等于 `Σ free_slots_*4096` |
 | `SwapCached` | 同时驻留 RAM 且仍占 swap 槽的页数；本设计「换入即还槽」（`swapin_wait` 成功同刻 `state=RESIDENT` 并 `free_slot`），磁盘副本作废，因此**恒为 0**；保留字段/输出以对齐 Linux `/proc/meminfo` 键，文档注明差异 | 无（保持 0）；若未来改延迟还槽，在「换入完成且槽未还」窗口加减，届时同步改本表 |
 | `Cached` | 文件页缓存驻留 4K 页：`CONTENT_INODE`（tmpfs、RavenFS）与 `CONTENT_BLOCK`（bdev）树中 `state==RESIDENT && real_address!=0` 的 chunk 按 `2^order` 页计；不含 `BORROWED` alias、`SWAPPED`、pure_mem/private_file（私有写段不计入 Cached，与 pure anon 分开） | chunk 插入 INODE/BLOCK 树且 RESIDENT → `+= pages`；swapout 提交转 SWAPPED 成功（保留记录但移出内存）→ `-= pages`；swapin 提交转 RESIDENT → `+= pages`；drop/erase/release 删除 RESIDENT chunk → `-= pages`；rename/truncate 逻辑页不变不额外改（以树中状态为准）。所有点在同一 `host.lock` 临界区内更新 |
 | `Dirty` | 当前 `RESIDENT` 且带 `kDirty` 摘要标志的 4K 页（跨所有内容树；当前实现只有 bdev 写/可写映射标脏；swapout 页不靠 D 决定换出） | 用统一 helper `vm_stat_note_dirty_change(c, old_dirty, new_dirty)` 在 `host.lock` 内所有 `kDirty` 置/清位点调用：`kDirty 0→1` `+= pages`，`1→0` `-= pages`；chunk 从树摘除/回收且带 `kDirty` 时 `-= pages`；`swapout_wait` 提交 SWAPPED 时若仍 `kDirty` 清位并扣（SWAPPED 无 page cache dirty 意义）；`sync` 清 `kDirty` 扣、I/O 期间新置位加；失败恢复 `kDirty` 加回。禁止直接 `add_flag/clear_flag(kDirty)` 绕过 helper（复用 `chunk.h` 封装或 grep 审计报告） |
 | `Writeback` | 当前 `state==RESIDENT && kOnDma` 的出站 DMA 4K 页（文件 `sync` 写回与 `swapout_async` 的 resident 写盘）；`SWAPPED+on_dma` 是换入读、不计入 Writeback（其槽仍占，计在 SwapFree 已扣） | 在 `chunk_dma_begin(c, resident, &gen)` 成功（内部置 `kOnDma` + `pin++`）→ `+= pages`；`chunk_dma_end(c, gen)` 成功且该次是出站（调用方按 begin 时状态/方向传 helper）→ `-= pages`；失败回滚同样在 end/rollback 扣；`chunk_dma_begin(swapped)` 不加；确保 `Writeback` 与 `kOnDma` 的 RESIDENT 集合一致（验收对账） |
-| `pswpin` | 累计成功换入的 4K 页数（global；与各 storage `swap_in_pages_` 之和同值） | `swapin_wait` 全部 bio 成功、提交 chunk 为 RESIDENT 且归还槽时 `+= 1<<order`；失败/回滚/重复 wait 不加；`swapoff` 批量换入若后续实现走同一成功提交路径则同样加 |
+| `pswpin` | 累计成功换入的 4K 页数（global；active storage 的 `swap_in_pages_` 之和 <= 全局累计） | `swapin_wait` 全部 bio 成功、提交 chunk 为 RESIDENT 且归还槽时 `+= 1<<order`；失败/回滚/重复 wait 不加；**`swapoff` 批量换入按页累计**：Phase5 全部 I/O 成功后逐项 deferred commit 时 `swap_in_pages_ += 2^order` 且 `vm_stat_pswpin_add(2^order)`（与 `swapin_wait` 同口径；失败/回滚零改动） |
 | `pswpout` | 累计成功换出的 4K 页数 | `swapout_wait` 全部 bio 成功、提交 chunk 为 SWAPPED 时 `+= 1<<order`；失败/async 回滚不加；`swapoff` 等不增加 |
 | `kswapd_steal` | kswapd/`mem_wiring` 实际从内存回收成功的 4K 页数（含 `writeback_drop` 的 clean/dirty drop 与 `swapout` 成功；不含 munmap/truncate/teardown 普通释放，不含失败/跳过，不含 kswapd 自身元数据） | 公共 `mem_wiring` 单页动作成功后（chunk 成功 drop/erase 或 swapout_wait 成功提交）`+= 1<<order`；外部调用者若未来有 direct reclaim？0.2.3 无 direct reclaim（只有 kswapd），统一从 `mem_wiring` 成功出口计数即可；空转/skip 不加 |
 
@@ -592,9 +592,13 @@ void vm_stat_snapshot_read(vm_stat_snapshot* out);
   （pswpin/pswpout/kswapd_steal）与 `swapcheck`（storage BCB 位图/free_slots/
   in_storage_chunks_/inflight/io_pool + vm_stat 对账，失败 `-EIO`）；
   `swapstat` 兼容既有输出。
-- 偏差：`swapoff` 仍只允许空 storage（0.2.3 边界）；其 storage 累计
-  `swap_in/out_pages_` 仍随对象复位，因此 `swapcheck` 对 pswpin/pswpout 以
-  「全局累计 >= active storage 之和」核对，SwapTotal/SwapFree 精确相等。
+- 偏差（阶段 7 当时）：`swapoff` 仅允许空 storage；0.2.3 swapoff 切片已扩为全量排干
+  （见下方 R7.6 与 `swap_engine.md` §6）：Phase5 逐项提交按页累计 `swap_in_pages_` 与
+  `vm_stat.pswpin`（`+= 2^order`，失败回滚零变化），`SwapTotal` 在 Phase6 摘表减、
+  `SwapFree` 随 Phase5 `free_slot` 增并在 Phase6 减剩余（净归零）；`swap_storage_t`
+  随成功 swapoff 被回调 `delete` 后其对象内累计归零，因此 `swapcheck` 对 pswpin/pswpout
+  仍以「全局累计 >= active storage 之和」核对，SwapTotal/SwapFree 精确相等。
+  本切片不做 TRIM/discard，保留 Linux swap 头与槽 0 8B 引擎头。测试结果由测试组/PM 回填。
 
 ## R6 — kblk 零分配与 bio 分段验证
 
@@ -646,13 +650,24 @@ void vm_stat_snapshot_read(vm_stat_snapshot* out);
 
 - 在 `struct inode_ops`（`src/include/vfs/vfs_types.h:72`）**末尾追加**（保持既有初始化兼容）：
   ```cpp
-  /* 启用该 inode 背衬的 swap 窗口（0.2.3 仅块设备/特殊 inode；swapoff 后续另加）。
+  /* 启用该 inode 背衬的 swap 窗口（0.2.3 仅块设备/特殊 inode）。
    * 调用方：VFS 路径解析后，线程态 IF=1，不持任何 VFS/自旋锁（回调可睡眠/做 kblk I/O）；
    * ino 带有效 VFS 引用；返回 0 成功，负 errno（-EINVAL/-ENODEV/-EOPNOTSUPP/-EBUSY/-ENOMEM/-EIO）。
    * nullptr = 该文件系统不支持 swapon（VFS 翻 -EOPNOTSUPP）。 */
   int (*swapon)(inode_t* ino, uint64_t flags);
+  /* 0.2.3 swapoff 切片末尾追加（紧接 swapon，保持 designated initializer 兼容）：
+   * 停用该 inode 背衬的 swap 窗口（全量排干换入 + 还槽 + 注销 claim）。
+   * 线程态 IF=1，不持 VFS/自旋锁；flags 预留必须为 0（否则 -EINVAL）；
+   * 成功 0；负 errno：-EINVAL 未启用/参数非法、-ENOMEM 预分配不足无状态改动、
+   * -EBUSY 在途/并发/重试耗尽、-EIO I/O 失败已整体回滚；nullptr = 不支持（VFS 翻
+   * -EOPNOTSUPP；tmpfs REG 与 swapfile over RavenFS 留 0.2.6）。 */
+  int (*swapoff)(inode_t* ino, uint64_t flags);
   ```
-  `flags` 预留（0；未定义位 `-EINVAL`）。
+  `flags` 预留（0；未定义位 `-EINVAL`）。同步新增 `vfs_swapoff(view, path, flags)`（声明与
+  inline 重载在 `open.h`，实现紧邻 `vfs_swapon`）：`s_vfs_lock(shared)` 内 walk + 取
+  `i_rdev`/REG inode 引用，锁外对 `S_IFBLK` 经 `bdev_lookup_inode(i_rdev)` 取共享 bdev inode
+  调 `i_op->swapoff`，对 `S_IFREG` 直调（tmpfs nullptr → `-EOPNOTSUPP`），其他类型
+  `-EOPNOTSUPP`；路径不存在 `-ENOENT`、未登记 rdev `-ENODEV`、flags≠0 `-EINVAL`。
 - **路径入口**：新增 VFS 辅助 `vfs_swapon(vfs_view_t* view, const char* path, uint64_t flags)`（以及 `vfs_swapon` 内部用现有 namei/path 解析得到 dentry/inode，持有 inode 引用，不持 `i_rwsem` 调回调）。对解析结果为：
   - `S_IFBLK` 节点（如 `/dev/nvmexnyp3`，tmpfs mknod 节点本身 `i_op` 是 `tmpfs_inode_ops`，**不能直接调节点的 `i_op->swapon`**）：按现有 `open.cpp:189` 同路径，用节点 `i_rdev` → `bdev_lookup_inode(rdev)` 取共享 bdev inode（`bdev_inode_ops()`），再调该 inode 的 `i_op->swapon`；回调通过 `bdev_i(ino)->entry` 拿 `bdev_entry_t`/窗口。若未登记 rdev → `-ENODEV`。
   - `S_IFREG`：直接调该 inode `i_op->swapon`；0.2.3 tmpfs 未实现（nullptr → `-EOPNOTSUPP`；swapfile over RavenFS 留 0.2.6）。
@@ -663,7 +678,7 @@ void vm_stat_snapshot_read(vm_stat_snapshot* out);
   3. 校验 Linux swap 头：`buf[4086..4095] == "SWAPSPACE2"` 且 `le32(buf+1024) == 1`（与现有 `blk_swap` 完全同口径；可选 `last_page` 不超过窗口可覆盖页数）；不匹配返回 `-EINVAL` 并打日志。**白名单严格检查**即拒绝 RavenFS v2.0 / ext / ntfs / btrfs / 裸垃圾（现有 `blk swap` 只读校验可复用到公共 helper，避免两份解析漂移）；
   4. 构造 `Ktemplats::list_doubly<swap_interval_t>`（本跳单段即可）：`swap_interval_t{ blk=&e->whole, pages_count = capacity_bytes / 4096（整除/向下取整并校验尾部），in_blk_base_lba = 0（窗口内相对 LBA；e->whole.start_lba() 由 block_device 在 submit 时自动平移） }`；若 `pages_count <= 1` 拒绝（需要至少槽 0 头 + 1 可用槽）。调用 `swap_storage_t::swapon(intervals, bio_pool_size)`（或由回调从 vm 模块取默认/可配置池大小；0.2.3 默认 256）；
   5. 成功返回 0；失败释放链表/临时资源并返回引擎负 errno（`-EINVAL/-ENOMEM/-EEXIST/-EIO`）。引擎不解析 FS，不读分区表/GPT，只消费解析好的 interval。
-- 注意：`bdev_entry_t` 现在是 `bdev_registry.cpp` 堆对象，`swap_interval_t.blk` 长期借用 `&e->whole`；`bdev_unregister` 需把「该窗口被 swap claim」加入 busy 判据（见 R7.3 区间登记）或本跳依赖静态 `/dev` 夹具不注销；把这一生命周期缺口登记到 Lock/实现约束。
+- 注意：`bdev_entry_t` 现在是 `bdev_registry.cpp` 堆对象，`swap_interval_t.blk` 长期借用 `&e->whole`；`bdev_unregister` 需把「该窗口被 swap claim」加入 busy 判据（见 R7.3 区间登记；0.2.3 swapoff 切片已在 `g_bdev_table_lock` 内检查 `entry->swap_storage != nullptr || swapoff_busy` 并保留 `window_overlaps` 双保险，见 R7.6）；把这一生命周期缺口登记到 Lock/实现约束。
 
 ### R7.2 `/dev` 节点如何取得 `kblk::block_device` 窗口
 
@@ -694,7 +709,7 @@ void vm_stat_snapshot_read(vm_stat_snapshot* out);
   - swap：`swapon` 将每个 interval 换算到 gendisk 坐标 `[blk->start_lba()+in_blk_base_lba, + pages_count*4096/lbs)`；在 `swap_storage_t::swapon` 资源/校验准备完成后、最终激活/登记全局表前，统一对涉及的 disk 查重并插入；若后续任一步失败，摘除已插项并回滚；`swapoff`/失败路径摘除。多 interval/多 gendisk 时按确定性顺序（如按 gendisk 指针/名称排序）加锁，或 0.2.3 限制单 storage 单 gendisk 典型路径避免 ABBA；失败原子回滚到注册前。
   - RavenFS/bdev 缓存：未来挂载/数据面使用时登记；**当前冲突点**：现有 `/dev` 夹具同时注册整盘 bdev 和所有 GPT 分区 bdev（窗口重叠）；若把 `bdev_register*` 本身当占用登记，会在启动时自冲突。结论：**登记树登记的是“数据占用 claim”（挂载/swap/页缓存启用），不是 `/dev` 节点发现条目**；`bdev_entry_t` 的页缓存 claim 应在 bdev inode 首次建立 host/缓存使用（或明确 open/mmap 挂载点）时登记其窗口，整盘节点 claim 与分区 claim 冲突时拒绝后者/前者；若不希望改变当前 `/dev` 夹具，则 0.2.3 至少登记 swap + RavenFS 挂载窗口，bdev cache claim 留钩子并同步测试。此项列入 Open items 请设计方确认登记范围。
 - **锁**：`gendisk::window_lock` 为**叶锁**（`spinlock_interrupt_about_guard`），只保护树根/节点/旋转与查重；临界区内不调 kblk、不分配、不睡眠、不取 `swap_storage_t::lock`/`g_bdev_table_lock`/`host.lock`/`i_rwsem`；`insert/remove` 短持有；`swapon` 的 kblk 头校验/读盘在取窗口锁前完成；`window_lock` 不得在 `g_bdev_table_lock` 内取（`bdev_unregister` 查 claim 时先出 `g_bdev_table_lock` 再读窗口树或同锁顺序成文）。
-- **bdev unregister busy**：`bdev_unregister` 的 busy 检查应增加「entry 窗口上存在 swap claim（或其它 claim）」→ `-EBUSY`，防止释放 `bdev_entry_t` 后 `swap_interval_t.blk` 悬空；在 `window_lock` 查树（不持 g_bdev_table_lock）。
+- **bdev unregister busy**：`bdev_unregister` 的 busy 检查应增加「entry 窗口上存在 swap claim（或其它 claim）」→ `-EBUSY`，防止释放 `bdev_entry_t` 后 `swap_interval_t.blk` 悬空；在 `window_lock` 查树（不持 g_bdev_table_lock）。0.2.3 swapoff 切片实现：`g_bdev_table_lock` 内检查 `entry->swap_storage != nullptr || swapoff_busy`（与 `unregistering` 同锁），放表锁后再取 `window_lock` 查 `window_overlaps`（两叶锁不嵌套，见 R7.6）。
 
 ### R7.4 头格式最终选择（归属/尺寸/写入）
 
@@ -704,14 +719,53 @@ void vm_stat_snapshot_read(vm_stat_snapshot* out);
 - **最终选择**：
   1. **分区/窗口首 4096B 的 Linux swap 头由外部 `mkswap` 生成，内核 swapon 回调只做只读校验（不写 Linux 头、不自动格式化）**；不匹配/非 Linux swap（RavenFS/ext/ntfs/btrfs 等）直接 `-EINVAL`。这满足「只接受 Linux 兼容 swap 分区、显式防呆」。
   2. **引擎逻辑槽 0 的 8B 固定头放在同一页的偏移 0..7（Linux `bootbits` 前 8 字节）**，与 Linux 头字段（1024/4086）不重叠；`swap_storage_t::swapon` 负责校验/写入这 8B（字段编码 magic/version/area_id 等由实现阶段定，仅 4K 逻辑槽 0 保留）。建议规则：若 8B 区域全 0（新 `mkswap` 盘）则**写入**引擎 magic/version；若已非 0 则**校验**匹配，不匹配（别的 magic/旧格式）返回 `-EINVAL` 且不改盘；Linux 头校验在回调层先做，因此 8B 校验失败不会破坏 Linux 头。该页永不分配给 swap 数据（`usable_lo=1`）。若设计方要求「只校验不写入」，则要求磁盘镜像制作流程预写 8B（与现 `mkswap` 流程不一致），故列为 Open item 待确认，但推荐上述兼容写入。
-  3. 引擎不依赖 8B 头做 FS 识别（设计明确分区防呆归 inode 回调层）；`swapoff` 后续不做 TRIM/清零 Linux 头（保留 `mkswap` 头；只还槽/注销登记）。
+  3. 引擎不依赖 8B 头做 FS 识别（设计明确分区防呆归 inode 回调层）；**0.2.3 swapoff 切片不做 TRIM/discard、不清零 Linux 头或槽 0 的 8B 引擎头**（保留 `mkswap` 头/内容；swapoff 只全量换入、还槽、注销登记；TRIM 留独立 WP）。
 
 ### R7.5 0.2.3 入口选择：kshell 还是 `SPARROW_NR_*` syscall
 
 - **结论：0.2.3 用 kshell 命令入口（如 `swapon <path>` + `swapstat`），不新增 `SPARROW_NR_*` syscall。**
   - 理由：0.2.3 验收与运维面在 kshell（`run-ci.sh --cmd`），无用户态 swap 调用需求；避免占用 UABI 调用号、修改 `usercall_abi.h`/`syscall.cpp` 8K 私有 class 表/用户态 shim 与版本纪律面；`vfs_0_2_draft` §10.9 明确第一刀用 kshell 核对，`/proc` 0.2.7 再收口；设计 `swap_engine.md` §7.2 允许 kshell 钩子/内核 API。
   - kshell 命令走 VFS `vfs_swapon`（path 解析 → S_IFBLK 重定向到 bdev inode → `inode_ops::swapon` 回调），保证「入口路径与 VFS/inode 回调一致」，不是 kshell 直接摸 NVMe 队列/裸 LBA。
-  - 若后续用户态要求 syscall：按宪法 §9 新调用号必须 `SPARROW_NR_SWAPON`（>0x1000，不能放 Linux 兼容区），`usercall_abi.h` + `syscall.cpp` class 表/入口表 + shim 同 commit；`swapon` 会睡眠/kblk I/O，入口 wrapper 需在可睡眠 SHADOW/线程态调用（不能走 BLOCK 原子路径）；具体 class/号留待设计方在需要时拍板。
+  - **0.2.3 swapoff 切片入口**：kshell 新增 `swapoff <path>`（WARNING，flags=0；成功输出 `swapoff: <path>: disabled`、失败输出 `errno_name` 并返回负 errno；无参用法错误），经 `vfs_swapoff` 走同一 VFS/inode 回调链；不新增 `SPARROW_NR_*`/不动 `usercall_abi.h`/`syscall.cpp`/UABI 版本号，不停止 kswapd。
+  - 若后续用户态要求 syscall：按宪法 §9 新调用号必须 `SPARROW_NR_SWAPON`/`SPARROW_NR_SWAPOFF`（>0x1000，不能放 Linux 兼容区），`usercall_abi.h` + `syscall.cpp` class 表/入口表 + shim 同 commit；两者会睡眠/kblk I/O，入口 wrapper 需在可睡眠 SHADOW/线程态调用（不能走 BLOCK 原子路径）；具体 class/号留待设计方在需要时拍板。
+
+### R7.6 0.2.3 swapoff 切片（入口/对象生命周期/引擎/锁，实现落点）
+
+> draft — 记录 2026-12-29 冻结切片实现落点；测试/验收证据由测试组与 PM 回填，本文不宣称通过。
+
+- **引擎**：`swap_storage_t::swapoff()` 签名不变，实现 `swap_engine.md` §6 Phase 0–6 全量排干
+  （冻结/排干在途 → 存活树扫描 `chunk_dma_begin(swapped)` latch → early reject + order 降序 FPA
+  exact 全量预分配 → swapoff 私有 batch bio 小批 I/O（不占 `io_pool`）→ 全部成功后 deferred
+  commit → 对账后摘表/等 lookup pin 归零/注销 gendisk window/释放资源）；失败整体回滚零状态
+  改动；不 `delete this`。新增跨 TU 桥 `swap_engine_area_swapping_off(area_id, out)`（两次叶锁
+  不嵌套；`ummu.cpp` weak 声明，未链接 nullptr 视为未冻结）。storage 查找/保活增
+  `lookup_refs_`（`global_swap_storages_lock` 内 pin/put，`swap_storage_lookup_access`
+  只在该锁内增减；Phase6 摘表后线程态等归零，不持锁睡眠）。
+  `pswpin`/`swap_in_pages_` 按 Phase5 成功提交页数 `+= 2^order`；`SwapTotal` Phase6 摘表减、
+  `SwapFree` Phase5 `free_slot` 增 + Phase6 摘表减剩余（净归零）；失败零改动。
+- **VFS/bdev/kshell**：`inode_ops` 末尾追加 `swapoff`；`vfs_swapoff` 与 `vfs_swapon` 同两段式锁
+  （`s_vfs_lock(shared)` 内 walk，回调锁外）；`bdev_entry_t` 增
+  `swap_storage_t* swap_storage = nullptr; bool swapoff_busy = false;` 由
+  `g_bdev_table_lock` 短保护；`bdev_swap_swapon` 成功后保存指针，`bdev_swap_swapoff` 校验
+  gross inode/entry/disk/`whole.bound()`/LBS/capacity/flags==0，表锁内置 `swapoff_busy`
+  → 锁外 `stg->swapoff()` → 锁内清标志/成功清指针 → 锁外 `delete stg`（失败保留可重试）；
+  `bdev_unregister` busy 检查加 `swap_storage != nullptr || swapoff_busy`（保留既有 window
+  claim 检查；表锁内短查 + 放锁后 `window_overlaps`，不嵌套）；kshell `swapoff <path>` 与
+  help/命令表接入。
+- **并发修补**：`ummu_host_wait_page_ready` 对 `SWAPPED && !kOnDma` 先放 `host.lock` 调
+  `swap_engine_area_swapping_off` 查冻结（未冻结再重取 host.lock 复核同一 chunk 并取 latch；
+  冻结则按 `page_seq` 序数法睡 `page_wait`）；latched sync 返回 `-EBUSY` 时 `continue` 重查
+  （真实 `-EIO/-ENOMEM` 保持上抛；IF=0 返回 `-EAGAIN` 不睡眠）。swapoff latch/成功提交/失败
+  回滚后按 host 去重、锁外 `content_page_wake_all`（失败顺序：清 latch → 解冻 → wake）。
+  tmpfs `truncate`/`punch_hole` 对非 RESIDENT busy（swapoff latch 的 `SWAPPED+kOnDma` /
+  `FAULTING`）在可睡眠线程态锁外 `ummu_chunk_release_wait` 等落地后重试，IF=0 不睡眠；
+  RESIDENT+kOnDma、pin/borrow 仍按既有 defer/skip。`ummu_proxy_sweep_holes` 对 busy 接受
+  延迟退休（IF=0 不睡眠；`deferred_busy` fail-closed 放回原 key，不丢槽/帧）。
+  `ummu_chunk_release` 对 `chunk_is_busy` 返回 `deferred_busy` 不释放；kswapd 遇 swapoff
+  冻结导致的引擎 `-EBUSY` 视本轮无回收继续，不产生新 SWAPPED 槽。
+- **范围边界**：本切片只做 swapoff 路径；**不做 TRIM/discard、不清零 Linux header/槽 0 8B
+  引擎头**；不做 OOM-killer、`SPARROW_NR_*`、多 area 优先级/轮转、swapfile over RavenFS、
+  多 kswapd、`/proc`。锁档案同步见 `Docs/LockDiscipline.md` UMMU 0.2.3 swapoff 行与相关锁表。
 
 ---
 

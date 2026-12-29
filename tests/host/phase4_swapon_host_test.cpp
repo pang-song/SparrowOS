@@ -26,6 +26,7 @@
 #include "vfs/open.h"
 #include "vfs/fd_table.h"
 #include "fs/tmpfs/tmpfs.h"
+#include "fs/tmpfs/tmpfs_pages.h"
 #include "abi/usercall_abi.h"
 #include "Scheduler/process.h"
 #include "Scheduler/sleep_sync.h"
@@ -35,9 +36,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#include <atomic>
+#include <chrono>
 #include <mutex>
 #include <shared_mutex>
+#include <thread>
 #include <unordered_map>
+#include <functional>
+#include "swap_fake_disk.h"
 
 /* ── 宿主 krwlock / kmutex 桩（与 bdev_vfs_host_test 同款）── */
 namespace {
@@ -73,16 +79,22 @@ bool     kmutex::try_lock()   { return mx_of(this).try_lock(); }
 void     kmutex::unlock()     { mx_of(this).unlock(); }
 uint32_t kmutex::waiter_count(){ return 0; }
 
-/* tmpfs 页数据面 OS 钩子（宿主桩；本测试不写 tmpfs 页，仅供链接）。 */
+/* tmpfs 页数据面 OS 钩子：走共享 FPA 宿主桩，保证与 swap 引擎/frame 对账一致。 */
 extern "C" uint64_t tmpfs_frame_alloc()
 {
-    void* p = std::malloc(4096);
-    return p ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p)) : 0;
+    phyaddr_t pa = 0;
+    if (FreePagesAllocator::alloc(4096, BUDDY_ALLOC_EXACT,
+                                  page_state_t::user_file, &pa) < 0) {
+        return 0;
+    }
+    return static_cast<uint64_t>(pa);
 }
 extern "C" void tmpfs_frame_free(uint64_t paddr)
 {
-    if (paddr != 0)
-        std::free(reinterpret_cast<void*>(static_cast<uintptr_t>(paddr)));
+    if (paddr != 0) {
+        (void)FreePagesAllocator::free(static_cast<phyaddr_t>(paddr), 4096,
+                                       /*exact=*/true);
+    }
 }
 extern "C" void* tmpfs_frame_map(uint64_t paddr)
 {
@@ -92,6 +104,18 @@ extern "C" uint64_t tmpfs_time_us() { return 1234567; }
 
 extern int g_host_fpa_frames_outstanding;
 extern uint64_t g_host_fpa_free_calls;
+extern uint64_t g_host_fpa_bad_frees;
+extern uint64_t g_host_fpa_outstanding_bytes;
+extern uint64_t g_host_fpa_alloc_calls;
+extern int g_host_fpa_fail_at;
+extern int g_host_fpa_fail_rc;
+extern int g_host_fpa_fail_repeat;
+extern uint64_t g_host_fpa_free_pages;
+extern uint64_t g_host_fpa_total_pages;
+extern bool g_host_block_if_equal_blocking;
+extern uint64_t g_host_bq_pop_all_calls;
+extern uint64_t g_host_block_if_equal_sleep_entries;
+extern uint64_t g_host_block_if_equal_timeouts;
 extern void host_fake_as_reset();
 
 namespace {
@@ -264,11 +288,33 @@ void test_swapon_entry()
     for (part_t& p : parts) {
         check(make_node(view, p.name, p.rdev), "fixture: mknod partition node");
     }
+    check(make_node(view, "unreg", 0),
+          "fixture: mknod unregistered block node");
     file_t* plain = nullptr;
     check(vfs_open(view, {nullptr, "/dev/plain"},
                    {O_CREAT | O_RDWR, 0644}, &plain) == 0 && plain != nullptr,
           "fixture: create tmpfs regular file");
     if (plain) vfs_file_put(plain);
+
+    /* ── 0. vfs_swapoff 路径解析/防呆（与 swapon 对称）── */
+    check_i64(vfs_swapoff(view, {nullptr, "/dev/plain"}, 0),
+              -static_cast<int>(EOPNOTSUPP),
+              "swapoff: tmpfs regular -EOPNOTSUPP");
+    check_i64(vfs_swapoff(view, {nullptr, "/dev"}, 0),
+              -static_cast<int>(EOPNOTSUPP),
+              "swapoff: directory -EOPNOTSUPP");
+    check_i64(vfs_swapoff(view, {nullptr, "/dev/missing"}, 0),
+              -static_cast<int>(ENOENT),
+              "swapoff: missing path -ENOENT");
+    check_i64(vfs_swapoff(view, {nullptr, "/dev/swap_ok"}, 1),
+              -static_cast<int>(EINVAL),
+              "swapoff: nonzero flags -EINVAL");
+    check_i64(vfs_swapoff(view, {nullptr, "/dev/swap_ok"}, 0),
+              -static_cast<int>(EINVAL),
+              "swapoff: not-enabled bdev -EINVAL");
+    check_i64(vfs_swapoff(view, {nullptr, "/dev/unreg"}, 0),
+              -static_cast<int>(ENODEV),
+              "swapoff: unregistered rdev -ENODEV");
 
     /* ── 1. 防呆：非 Linux swap 一律 -EINVAL，无残留 ── */
     check_i64(vfs_swapon(view, {nullptr, "/dev/raven"}, 0),
@@ -350,10 +396,113 @@ void test_swapon_entry()
     check_i64(bdev_unregister(parts[1].rdev), 0,
               "unregister: non-overlapping partition succeeds");
 
-    /* ── 5. 清理：swapoff 空 storage 清 claim；再注销全部 bdev ── */
-    if (stg != nullptr) {
-        check_i64(stg->swapoff(), 0, "cleanup: empty storage swapoff");
-        delete stg;
+    /* ── 5. 运行期路径 swapoff：非空排干 + 失败回滚可重试 + 对象释放 ── */
+    {
+        content_host_t* h = nullptr;
+        check(ummu_host_zero_create(kPage, &h) == 0 && h != nullptr,
+              "swapoff-path: create pure host");
+        chunk* c = nullptr;
+        if (h != nullptr) {
+            check(h->ops->chunk_load_or_found(h, 0, &c) == 0 && c != nullptr,
+                  "swapoff-path: load resident chunk");
+        }
+        if (h != nullptr && c != nullptr) {
+            uint8_t* p = reinterpret_cast<uint8_t*>(
+                static_cast<uintptr_t>(PHYACC_VA(c->real_address)));
+            for (uint64_t i = 0; i < kPage; ++i)
+                p[i] = static_cast<uint8_t>(0x6C ^ (i & 0xFFu) ^
+                                            static_cast<uint8_t>(i >> 8));
+            ummu_chunk_put(h, c, 0);
+
+            swap_bio b{};
+            b.c = c; b.host = h; b.dir = swap_bio_dir::out;
+            b.order = 0; b.page_state = h->page_state;
+            check(stg != nullptr && stg->swapout_async(&b) == 0 &&
+                      stg->swapout_wait(&b) == 0,
+                  "swapoff-path: swapout chunk to disk");
+            const uint64_t slot_enc = c->real_address;
+            check(c->state() == ummu::chunk_state::swapped &&
+                      stg != nullptr && stg->free_slots() == 14 &&
+                      stg->swapped_chunks() == 1,
+                  "swapoff-path: chunk SWAPPED occupies 1 slot");
+
+            /* 失败注入：FPA 首帧分配 -ENOMEM → 入口回滚，entry 保留可重试。 */
+            check(g_host_fpa_fail_at == 0, "swapoff-path: FPA injection clear");
+            g_host_fpa_fail_at =
+                static_cast<int>(g_host_fpa_alloc_calls + 1);
+            g_host_fpa_fail_rc = -static_cast<int>(ENOMEM);
+            g_host_fpa_fail_repeat = 0;
+            const int frc = vfs_swapoff(view, {nullptr, "/dev/swap_ok"}, 0);
+            g_host_fpa_fail_at = 0;
+            g_host_fpa_fail_rc = -static_cast<int>(ENOMEM);
+            check_i64(frc, -static_cast<int>(ENOMEM),
+                      "swapoff-path: FPA fail returns -ENOMEM");
+            check(stg != nullptr && stg->is_active() &&
+                      stg->swapped_chunks() == 1 &&
+                      stg->free_slots() == 14 &&
+                      c->state() == ummu::chunk_state::swapped &&
+                      c->real_address == slot_enc &&
+                      !c->has_flag(ummu::chunk_flags::kOnDma) &&
+                      c->pin_count == 0,
+                  "swapoff-path: failed swapoff leaves storage/chunk intact");
+            check(active_storage_count() == 1 &&
+                      global_swap_storages[0] == stg &&
+                      fd.d.window_count() == 1,
+                  "swapoff-path: failed swapoff keeps global/window");
+            inode_t* bino = nullptr;
+            check(bdev_lookup_inode(parts[0].rdev, &bino) == 0 &&
+                      bino != nullptr,
+                  "swapoff-path: lookup bdev inode for entry check");
+            if (bino != nullptr) {
+                bdev_entry_t* be = bdev_i(bino)->entry;
+                check(be != nullptr && be->swap_storage == stg &&
+                          !be->swapoff_busy,
+                      "swapoff-path: failed swapoff keeps entry pointer, clears busy");
+                vfs_inode_put(bino);
+            }
+            check_i64(bdev_unregister(parts[0].rdev),
+                      -static_cast<int>(EBUSY),
+                      "swapoff-path: unregister still -EBUSY after failure");
+
+            /* 清除注入后重试成功：全量换入、清 entry、释放 storage。 */
+            check_i64(vfs_swapoff(view, {nullptr, "/dev/swap_ok"}, 0), 0,
+                      "swapoff-path: retry succeeds non-empty drain");
+            check_u64(active_storage_count(), 0,
+                      "swapoff-path: global table empty after path swapoff");
+            check(fd.d.window_count() == 0,
+                      "swapoff-path: gendisk claims removed after path swapoff");
+            check(c->state() == ummu::chunk_state::resident &&
+                      c->real_address != slot_enc &&
+                      !c->has_flag(ummu::chunk_flags::kOnDma) &&
+                      c->pin_count == 0,
+                  "swapoff-path: chunk restored RESIDENT with new paddr");
+            bool data_ok = true;
+            const uint8_t* q = reinterpret_cast<const uint8_t*>(
+                static_cast<uintptr_t>(PHYACC_VA(c->real_address)));
+            for (uint64_t i = 0; i < kPage; ++i) {
+                const uint8_t want = static_cast<uint8_t>(
+                    0x6C ^ (i & 0xFFu) ^ static_cast<uint8_t>(i >> 8));
+                if (q[i] != want) { data_ok = false; break; }
+            }
+            check(data_ok, "swapoff-path: swapin data matches pattern");
+            inode_t* bino2 = nullptr;
+            check(bdev_lookup_inode(parts[0].rdev, &bino2) == 0 &&
+                      bino2 != nullptr,
+                  "swapoff-path: lookup bdev inode after success");
+            if (bino2 != nullptr) {
+                bdev_entry_t* be = bdev_i(bino2)->entry;
+                check(be != nullptr && be->swap_storage == nullptr &&
+                          !be->swapoff_busy,
+                      "swapoff-path: entry pointer cleared, no dangling storage");
+                vfs_inode_put(bino2);
+            }
+            check_i64(vfs_swapoff(view, {nullptr, "/dev/swap_ok"}, 0),
+                      -static_cast<int>(EINVAL),
+                      "swapoff-path: repeat swapoff -EINVAL");
+            stg = nullptr;
+        }
+        if (h != nullptr) check(ummu_host_put(h) == 0, "swapoff-path: release host");
+        check_u64(g_host_fpa_bad_frees, 0, "swapoff-path: no bad frees");
     }
     check_u64(active_storage_count(), 0, "cleanup: global table empty");
     check(fd.d.window_count() == 0, "cleanup: gendisk claims removed");
@@ -372,6 +521,282 @@ void test_swapon_entry()
     vfs_view_put(view);
 }
 
+/* OFF-E-02/03 并发面：bdev swapoff_busy 认领 + 重复 swapoff -EBUSY +
+ * unregister busy + gated 非空排干成功，验证 entry 不残留悬空指针。 */
+void test_swapoff_entry_concurrent_busy()
+{
+    const int base_frames = g_host_fpa_frames_outstanding;
+    vfsmount_t* mnt = nullptr;
+    vfs_view_t* view = make_view(&mnt);
+    if (!view || !mnt) return;
+
+    std::vector<uint8_t> gback(2048 * 512, 0);
+    kblk_test::gated_fake_disk gd;
+    gd.cap = 2048;
+    gd.lim = kblk::limits{};
+    gd.lim.logical_block_size = 512;
+    gd.lim.max_hw_bytes = 8192;
+    gd.lim.dma_alignment = 4096;
+    gd.lim.max_inflight = 16;
+    gd.backing = gback.data();
+    gd.backing_bytes = gback.size();
+    gd.open_gate();
+    gd.reset_stats();
+
+    const uint64_t pages = 16;
+    const uint64_t nr_lbas = pages * 8; /* 16 x 4K @ lbs512 */
+    craft_linux_swap(gback, 0, pages * kPage);
+    uint32_t rdev = 0;
+    check(bdev_register_window(&gd, 0, nr_lbas, "gate", &rdev) == 0 &&
+              rdev != 0,
+          "entry-busy: register gated swap window");
+    check(vfs_mkdir(view, nullptr, "/dev", 0755u) == 0,
+          "entry-busy: mkdir /dev");
+    check(make_node(view, "gate", rdev), "entry-busy: mknod /dev/gate");
+
+    check_i64(vfs_swapon(view, {nullptr, "/dev/gate"}, 0), 0,
+              "entry-busy: swapon gated window");
+    swap_storage_t* stg = global_swap_storages[0];
+    check(stg != nullptr && stg->area_id() == 0 && gd.window_count() == 1,
+          "entry-busy: storage active area0 + claim");
+
+    content_host_t* h = nullptr;
+    check(ummu_host_zero_create(kPage, &h) == 0 && h != nullptr,
+          "entry-busy: host create");
+    chunk* c = nullptr;
+    if (h != nullptr) {
+        check(h->ops->chunk_load_or_found(h, 0, &c) == 0 && c != nullptr,
+              "entry-busy: chunk load");
+    }
+    if (h != nullptr && c != nullptr && stg != nullptr) {
+        uint8_t* p = reinterpret_cast<uint8_t*>(
+            static_cast<uintptr_t>(PHYACC_VA(c->real_address)));
+        for (uint64_t i = 0; i < kPage; ++i)
+            p[i] = static_cast<uint8_t>(0x5E ^ (i & 0xFFu) ^
+                                        static_cast<uint8_t>(i >> 8));
+        ummu_chunk_put(h, c, 0);
+        swap_bio b{};
+        b.c = c; b.host = h; b.dir = swap_bio_dir::out; b.order = 0;
+        b.page_state = h->page_state;
+        check(stg->swapout_async(&b) == 0 && stg->swapout_wait(&b) == 0,
+              "entry-busy: swapout chunk");
+        const uint64_t slot = c->real_address;
+
+        /* 直接 inode_ops 面：flags!=0 -> -EINVAL，无状态改动。 */
+        inode_t* bino = nullptr;
+        check(bdev_lookup_inode(rdev, &bino) == 0 && bino != nullptr &&
+                  bino->i_op != nullptr && bino->i_op->swapoff != nullptr,
+              "entry-busy: lookup bdev inode_ops::swapoff");
+        if (bino != nullptr) {
+            check_i64(bino->i_op->swapoff(bino, 1),
+                      -static_cast<int>(EINVAL),
+                      "entry-busy: inode_ops flags!=0 -EINVAL");
+            check(stg->is_active() && c->state() == ummu::chunk_state::swapped &&
+                      c->real_address == slot,
+                  "entry-busy: flags reject leaves state unchanged");
+            vfs_inode_put(bino);
+        }
+
+        gd.reset_stats();
+        gd.close_gate();
+        int rc_first = -999;
+        std::thread ta([&] {
+            rc_first = vfs_swapoff(view, {nullptr, "/dev/gate"}, 0);
+        });
+        check(gd.wait_for_issued_at_least(1, 5000),
+              "entry-busy: first vfs_swapoff in gated I/O");
+        check_i64(vfs_swapoff(view, {nullptr, "/dev/gate"}, 0),
+                  -static_cast<int>(EBUSY),
+                  "entry-busy: concurrent vfs_swapoff -EBUSY");
+        check_i64(bdev_unregister(rdev), -static_cast<int>(EBUSY),
+                  "entry-busy: unregister -EBUSY while busy");
+        inode_t* bino2 = nullptr;
+        check(bdev_lookup_inode(rdev, &bino2) == 0 && bino2 != nullptr,
+              "entry-busy: lookup during busy");
+        if (bino2 != nullptr) {
+            bdev_entry_t* be = bdev_i(bino2)->entry;
+            check(be != nullptr && be->swapoff_busy &&
+                      be->swap_storage == stg,
+                  "entry-busy: entry swapoff_busy=true, pointer intact");
+            vfs_inode_put(bino2);
+        }
+        check(c->state() == ummu::chunk_state::swapped &&
+                  c->real_address == slot &&
+                  c->has_flag(ummu::chunk_flags::kOnDma),
+              "entry-busy: gated swapoff deferred commit");
+
+        gd.open_gate();
+        ta.join();
+        check_i64(rc_first, 0, "entry-busy: first vfs_swapoff succeeds");
+        check(active_storage_count() == 0 && gd.window_count() == 0,
+              "entry-busy: global/window cleared");
+        check(c->state() == ummu::chunk_state::resident,
+              "entry-busy: chunk resident after commit");
+        bool data_ok = true;
+        const uint8_t* q = reinterpret_cast<const uint8_t*>(
+            static_cast<uintptr_t>(PHYACC_VA(c->real_address)));
+        for (uint64_t i = 0; i < kPage; ++i) {
+            const uint8_t want = static_cast<uint8_t>(
+                0x5E ^ (i & 0xFFu) ^ static_cast<uint8_t>(i >> 8));
+            if (q[i] != want) { data_ok = false; break; }
+        }
+        check(data_ok, "entry-busy: data matches pattern");
+        inode_t* bino3 = nullptr;
+        check(bdev_lookup_inode(rdev, &bino3) == 0 && bino3 != nullptr,
+              "entry-busy: lookup after success");
+        if (bino3 != nullptr) {
+            bdev_entry_t* be = bdev_i(bino3)->entry;
+            check(be != nullptr && be->swap_storage == nullptr &&
+                      !be->swapoff_busy,
+                  "entry-busy: entry cleared after success");
+            vfs_inode_put(bino3);
+        }
+        check_i64(vfs_swapoff(view, {nullptr, "/dev/gate"}, 0),
+                  -static_cast<int>(EINVAL),
+                  "entry-busy: repeat swapoff -EINVAL");
+        check_i64(bdev_unregister(rdev), 0,
+                  "entry-busy: unregister succeeds after swapoff");
+    }
+    if (h != nullptr) (void)ummu_host_put(h);
+    check_u64(static_cast<uint64_t>(g_host_fpa_frames_outstanding),
+              static_cast<uint64_t>(base_frames),
+              "entry-busy: FPA balanced");
+    vfs_view_put(view);
+}
+
+/* C-OFF-04 / tmpfs truncate busy 等待：swapoff Phase1 latch SWAPPED chunk 期间
+ * vfs_truncate 必须在锁外 page_wait 等落地后删页，不残留 RESIDENT 页/不漏帧。 */
+void test_tmpfs_truncate_waits_for_swapoff()
+{
+    const int base_frames = g_host_fpa_frames_outstanding;
+    vfsmount_t* mnt = nullptr;
+    vfs_view_t* view = make_view(&mnt);
+    if (!view || !mnt) return;
+
+    std::vector<uint8_t> gback(2048 * 512, 0);
+    kblk_test::gated_fake_disk gd;
+    gd.cap = 2048;
+    gd.lim = kblk::limits{};
+    gd.lim.logical_block_size = 512;
+    gd.lim.max_hw_bytes = 8192;
+    gd.lim.dma_alignment = 4096;
+    gd.lim.max_inflight = 16;
+    gd.backing = gback.data();
+    gd.backing_bytes = gback.size();
+    gd.open_gate();
+    gd.reset_stats();
+
+    const uint64_t pages = 16;
+    craft_linux_swap(gback, 0, pages * kPage);
+    uint32_t rdev = 0;
+    check(bdev_register_window(&gd, 0, pages * 8, "tg", &rdev) == 0 &&
+              rdev != 0,
+          "tmpfs-off: register gated swap window");
+    check(vfs_mkdir(view, nullptr, "/dev", 0755u) == 0,
+          "tmpfs-off: mkdir /dev");
+    check(make_node(view, "tg", rdev), "tmpfs-off: mknod /dev/tg");
+    check_i64(vfs_swapon(view, {nullptr, "/dev/tg"}, 0), 0,
+              "tmpfs-off: swapon");
+
+    file_t* f = nullptr;
+    check(vfs_open(view, {nullptr, "/trunc"},
+                   {O_CREAT | O_RDWR, 0644}, &f) == 0 && f != nullptr,
+          "tmpfs-off: create /trunc");
+    inode_t* ino = f ? f->f_inode : nullptr;
+    bool ok = (ino != nullptr);
+    if (ok) {
+        uint8_t wbuf[4096];
+        for (uint64_t i = 0; i < sizeof wbuf; ++i)
+            wbuf[i] = static_cast<uint8_t>(0x2D ^ (i & 0xFFu) ^
+                                           static_cast<uint8_t>(i >> 8));
+        ok = (tmpfs_pages_write(ino, 0, wbuf, sizeof wbuf) == 4096);
+    }
+    chunk* c = nullptr;
+    if (ok) {
+        spinlock_interrupt_about_guard g(ino->host.lock);
+        c = content_host_tree(&ino->host)->pages.find(0);
+        if (c != nullptr) chunk_clear_accessed(c);
+    }
+    content_mem_wiring_result wr{};
+    ok = ok && c != nullptr && ino->host.ops->mem_wiring != nullptr &&
+         ino->host.ops->mem_wiring(&ino->host, 1, &wr) == 0 &&
+         wr.reclaimed_pages == 1 &&
+         c->state() == ummu::chunk_state::swapped;
+    check(ok, "tmpfs-off: tmpfs page swapped out");
+    check(global_swap_storages[0] != nullptr &&
+              global_swap_storages[0]->swapped_chunks() == 1,
+          "tmpfs-off: storage sees 1 swapped chunk");
+    if (!ok || c == nullptr) {
+        if (f) vfs_file_put(f);
+        vfs_view_put(view);
+        return;
+    }
+
+    g_host_block_if_equal_blocking = true;
+    g_host_block_if_equal_sleep_entries = 0;
+    g_host_block_if_equal_timeouts = 0;
+    const uint64_t bq0 = g_host_bq_pop_all_calls;
+    gd.reset_stats();
+    gd.close_gate();
+    int rc_off = -999;
+    std::thread toff([&] {
+        rc_off = vfs_swapoff(view, {nullptr, "/dev/tg"}, 0);
+    });
+    check(gd.wait_for_issued_at_least(1, 5000),
+          "tmpfs-off: swapoff reached gated Phase4 I/O");
+    check(c->state() == ummu::chunk_state::swapped &&
+              c->has_flag(ummu::chunk_flags::kOnDma) &&
+              c->pin_count == 1,
+          "tmpfs-off: chunk latched by swapoff");
+
+    int rc_trunc = -999;
+    std::thread ttr([&] {
+        rc_trunc = vfs_truncate(view, nullptr, "/trunc", 0);
+    });
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::seconds(5);
+    bool slept = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (__atomic_load_n(&g_host_block_if_equal_sleep_entries,
+                            __ATOMIC_ACQUIRE) >= 1) {
+            slept = true;
+            break;
+        }
+        std::this_thread::yield();
+    }
+    check(slept, "tmpfs-off: truncate waits on page_wait for busy SWAPPED");
+    check(c->state() == ummu::chunk_state::swapped &&
+              c->has_flag(ummu::chunk_flags::kOnDma),
+          "tmpfs-off: truncate did not skip/erase latched record");
+    gd.open_gate();
+    toff.join();
+    ttr.join();
+    check_i64(rc_off, 0, "tmpfs-off: swapoff succeeds");
+    check_i64(rc_trunc, 0, "tmpfs-off: truncate succeeds after wake");
+    check_u64(g_host_block_if_equal_timeouts, 0,
+              "tmpfs-off: no page_wait timeout");
+    check(g_host_bq_pop_all_calls > bq0,
+          "tmpfs-off: swapoff wake_page_wait fired");
+    bool gone = false;
+    {
+        spinlock_interrupt_about_guard g(ino->host.lock);
+        gone = (content_host_tree(&ino->host)->pages.find(0) == nullptr &&
+                content_host_tree(&ino->host)->pages.nr_entries() == 0);
+    }
+    check(gone, "tmpfs-off: truncate removed swapped-in page (no residue)");
+    check(active_storage_count() == 0 && gd.window_count() == 0,
+          "tmpfs-off: swapoff deactivated clean");
+    check_u64(static_cast<uint64_t>(g_host_fpa_frames_outstanding),
+              static_cast<uint64_t>(base_frames),
+              "tmpfs-off: FPA balanced after truncate wake");
+
+    g_host_block_if_equal_blocking = false;
+    vfs_file_put(f);
+    check(vfs_unlink(view, nullptr, "/trunc") == 0, "tmpfs-off: unlink");
+    check_i64(bdev_unregister(rdev), 0, "tmpfs-off: unregister");
+    vfs_view_put(view);
+}
+
 } // namespace
 
 int main()
@@ -381,8 +806,15 @@ int main()
     inode_hash_init(64);
     ummu_anon_max_order_set(0);
     host_fake_as_reset();
+    g_host_fpa_total_pages = 2048;
+    g_host_fpa_free_pages = 1024;
+    g_host_fpa_fail_at = 0;
+    g_host_fpa_fail_repeat = 0;
+    g_host_fpa_fail_rc = -static_cast<int>(ENOMEM);
 
     test_swapon_entry();
+    test_swapoff_entry_concurrent_busy();
+    test_tmpfs_truncate_waits_for_swapoff();
 
     std::printf("##PHASE4_SWAPON_HOST_RESULT## pass=%d fail=%d\n", g_pass,
                 g_fail);

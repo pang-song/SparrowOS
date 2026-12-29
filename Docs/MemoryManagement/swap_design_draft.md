@@ -81,10 +81,11 @@ RAM 背衬页（anon / tmpfs / pure_mem_t）；块背衬页（bdev / RavenFS）�
 ### 1.2 不是什么（0.2 明确不做）
 
 - **不扛 OOM**：OOM-killer 依赖多进程 + RSS 记账，放 0.4。swap 的压力测试止于容量内。
-- **`swapoff` 先不支持（2026-12-21 设计方答疑）**：先打通 `swapon` 与换出/换入工作路径，
-  待 KVM + 实体机系统高并发测试过关后再落 `swapoff` 接入路径；其引擎层契约（无
-  `swap_slot_table`、资源先行、小池分批 I/O、deferred commit 整体回滚）保留在
-  `swap_engine.md` §6 作为后续实现依据，本文 §10.2 只保留对象侧释放原则。
+- **`swapoff` 范围（2026-12-21 先延后 → 0.2.3 swapoff 切片按冻结口径接入）**：
+  引擎层契约（无 `swap_slot_table`、资源先行、私有 batch bio 小批 I/O、deferred commit
+  整体回滚）见 `swap_engine.md` §6（Phase 0–6 已按该口径落地接口/实现，测试证据由测试组/
+  PM 回填）；本文 §10.2 只讲对象侧释放原则。**本切片不做 TRIM/discard、不清零 Linux swap
+  头与槽 0 8B 引擎头**（保留 `mkswap` 内容；TRIM 另开 WP）。
 - **不做 swap 加密 / 压缩（zswap/zram）**、**不做 hibernation**、**不做多 swap area 优先级**。
 - **不把 swap 页放进页缓存**：swap I/O 走直接块 I/O 旁路，否则「为了换出一页而缓存一页」，
   还会递归。
@@ -147,7 +148,8 @@ Linux 需要它，是因为 **PTE swap entry 里只有 slot**、`struct page` �
 
 > 一句话：**身份用 offset 找，位置用 chunk 记，I/O 用 `swap_bio`（携带 `chunk*`）回填。** 三处都不用全局反向映射。
 
-`swapoff` 是唯一「需要枚举已换出页」的操作，降级为可选、低频、0.2 不做（§10.2）。
+`swapoff` 是唯一「需要枚举已换出页」的操作，降级为可选、低频；0.2.3 swapoff 切片按
+存活树遍历 + 全量排干落地（§10.2 / `swap_engine.md` §6）。
 
 ---
 
@@ -735,31 +737,45 @@ pages.find(off):
 
 ### 10.2 `swapoff`（对象侧释放原则；引擎流程见 `swap_engine.md` §6）
 
-> 2026-12-21 设计方定：`swapoff` **本阶段先不支持**，等 `swapon` + 换出/换入工作路径在
-> KVM + 实体机高并发测试过关后再落接入路径；以下保留为后续设计依据。
-> TRIM 也在 `swapoff` 时做，普通释放不 trim。
+> 0.2.3 swapoff 切片（2026-12-29，draft）按冻结口径接入：引擎 Phase 0–6 全量排干 +
+> VFS `vfs_swapoff`/`inode_ops::swapoff`/bdev 回调/kshell `swapoff <path>`；实现描述见下，
+> 测试结果由测试组/PM 回填。
+> **TRIM 口径（覆盖旧句）**：本切片**不做 TRIM/discard**，普通释放也不 trim；不清零
+> Linux swap 头（`mkswap` 内容）与槽 0 的 8B 引擎头（保留后同窗口可再次 `swapon`），
+> TRIM 留待独立 WP。
 
 这是**唯一**「主动把已换出页批量搬回」的需求（对应 Linux `try_to_unuse`）。
 
-- 不建 `swap_slot_table`；通过全局 `content_tree` 存活链遍历 `pages`（需新增逐桶快照 +
-  宿主引用保活的遍历 API，与 kswapd 共用；持桶锁时不调锁外/不睡眠），收集
-  `state==SWAPPED && area_id==本 storage` 的 chunk。
+- 不建 `swap_slot_table`；通过全局 `content_tree` 存活链遍历 `pages`（逐桶快照 +
+  `host_ref` 保活的 `ummu_tree_registry_scan`/游标，与 kswapd 共用；持桶锁只做 `host_ref`、
+  不睡眠/不分配），收集 `state==SWAPPED && area_id==本 storage` 的 chunk（`BORROWED`
+  别名/其他 area 不触碰）。
 - 入口是 `swap_storage_t::swapoff()`，引擎层 `swap_engine.md` §6 定义全量排干（合流法）：
-  - Phase 0 置 `swapoff_in_progress` 冻结新换出、排干在途 `on_dma`；
-  - Phase 1 按 `in_storage_chunks_` 快照预分配 plan/`swap_bio[]` 元数据上界，扫描并对每个
-    SWAPPED chunk `chunk_dma_begin(c, swapped, &gen)` 锁存；校验实际收集数 `<=` 快照；
+  - Phase 0 置 `swapoff_in_progress` 冻结新换出/换入（新请求返 `-EBUSY`；sync 桥选 storage
+    跳过冻结项），排干在途 `inflight_count_`；`active_` 保持到 Phase6 对账通过；
+  - Phase 1 按 `in_storage_chunks_` 快照一次性 `new[]` 预分配 plan/held_hosts/私有 batch
+    bio 元数据（不占 `io_pool`），扫描并对每个 SWAPPED chunk
+    `chunk_dma_begin(c, swapped, &gen)` 锁存；校验实际收集数 `<=` 快照；
   - Phase 2 用 `get_free_bytes()`/`mem_info` 做 early reject（只作启发式），plan 按 order
     降序排序；
   - Phase 3 逐项 FPA exact 预分配 `2^order` 连续帧（`page_state` 按 plan/host 字段）；
     任一失败逆序 free 全部已分配帧/元数据/清 latch，chunk/槽/`real_address` 零变化；
-  - Phase 4 小 `io_pool` 容量分批 submit/wait（帧全程持有、槽不动）；任一批失败丢弃全部帧、
-    清 latch、不提交任何 chunk；
-  - Phase 5 全部成功后 deferred commit（置 RESIDENT、`real_address=paddr`、`chunk_dma_end`、
-    归还槽、更新 `in_storage_chunks_`/统计、wake_all）；提交是纯内存/锁内不可失败；
-  - Phase 6 对账（槽全空仅剩槽 0 头、`in_storage_chunks_==0`、无在途）→ 摘
-    `global_swap_storages[area_id]` → 释放引擎资源；不满足则不摘表返回 `-EBUSY/-EIO`。
+  - Phase 4 用 swapoff 私有 batch bio 小批 submit/wait（不占 `io_pool`，帧全程持有、槽
+    不动）；任一批失败丢弃全部帧、清 latch、不提交任何 chunk；
+  - Phase 5 全部成功后 deferred commit（`host.lock` 内置 RESIDENT、`real_address=paddr`、
+    `chunk_dma_end`、`chunk_mark_accessed`、`after_swapin_commit`；锁外 `storage.lock` 内
+    归还槽、更新 `in_storage_chunks_--`/`swap_in_pages_ += 2^order`/`vm_stat_pswpin_add(2^order)`
+    及 `SwapFree`；按 host 去重 `content_page_wake_all`）；提交是纯内存/锁内不可失败；
+  - Phase 6 对账（槽全空仅剩槽 0 头、`in_storage_chunks_==0`、无在途）→ storage.lock 清
+    active/标志 → `global_swap_storages_lock` 摘 `global_swap_storages[area_id]`（扣
+    `SwapTotal`/剩余 `SwapFree`）→ 锁外线程态等 `lookup_refs_ == 0`（不持锁睡眠）→ 注销
+    gendisk window claim → 释放引擎资源；不满足则返回 `-EBUSY/-EIO` 不摘表。`swapoff()`
+    不 `delete this`，由 bdev 回调在成功返回后锁外 delete。
 - 对象侧约束：`on_dma` 在途 chunk 必须先等落地；teardown/truncate 不得删正在 swapoff
-  latch 中的 chunk；swapoff 失败回滚后所有 chunk 仍 SWAPPED、槽仍占用、可重试。
+  latch 中的 chunk（tmpfs truncate/punch 对非 RESIDENT busy 在可睡眠线程态锁外等落地重试；
+  `ummu_proxy_sweep_holes` 在 IF=0 路径接受延迟退休且不丢槽/帧）；`ummu_host_wait_page_ready`
+  遇冻结先放 `host.lock` 查询，冻结/`-EBUSY` 走 `page_wait` 重查而非上抛；swapoff 失败
+  回滚后所有 chunk 仍 SWAPPED、槽仍占用、可重试。
 
 ---
 
@@ -865,9 +881,10 @@ pages.find(off):
    - 反证：把 shootdown 临时降级成 fire-and-forget（仅测试分支）应能复现崩，证明 ACK 是必需项。
 6. **计数器**：`SwapTotal/SwapFree/SwapCached`、`Cached/Dirty/Writeback` 与实际一致；
    `pswpin/pswpout` 有数；与 kshell `meminfo` 同源（0.2.7 收口到 `/proc`）。
-7. **边界**：压力止于 swap 容量内，**不触发 OOM**（OOM 0.4）；**本阶段不支持 `swapoff`**
-   （等 `swapon` 与换出/换入路径通过 KVM + 实体机高并发测试后再落，按
-   `swap_engine.md` §6 / 测试矩阵 §8.9 单独验全量预分配、deferred commit、失败零变化）。
+7. **边界**：压力止于 swap 容量内，**不触发 OOM**（OOM 0.4）；0.2.3 swapoff 切片已接入
+   `swapoff` 全量排干（按 `swap_engine.md` §6 验全量预分配、deferred commit、失败零变化与
+   对象侧并发；测试结果由测试组/PM 回填）；**TRIM/discard 仍不在本切片**（保留 Linux swap
+   头与槽 0 8B 引擎头）。
 8. **回归**：TCG `##KSH_READY##`、无 PANIC、前序切片全绿。
 9. **策略隔离与借用保护**：同一 `CONTENT_INODE` class 下 tmpfs 页（`swapout`）走换出、
    RavenFS/bdev 页（`writeback_drop`）走丢弃/写回，各按 `tree.reclaim_policy` 生效；
@@ -980,12 +997,15 @@ pages.find(off):
 4. **swap-in I/O 失败**：引擎仍按契约返回 `-EIO` 并回滚（保持 SWAPPED 与槽、可重试）；但在
    当前开发期，同样 QEMU 设备模型/硅片上 Linux 正常、本内核失败时应优先怀疑内核 bug，
    **fault 侧对 swap-in I/O 失败选择最暴烈处置：直接 panic 自爆**（不杀进程、不退化零页）。
-5. **`swapoff` 落地节奏**：**先不支持 `swapoff`**，先打通 `swapon` 与换出/换入工作路径；
-   待 KVM + 实体机系统高并发测试过关后，再落 `swapoff` 的接入路径（合流法契约与
-   `swap_engine.md` §6 保留为后续实现依据，不作为本切片验收项）。
+5. **`swapoff` 落地节奏（2026-12-21 原定先不支持；2026-12-29 swapoff 切片按冻结口径接入）**：
+   0.2.3 swapoff 切片已落 `swap_storage_t::swapoff()` Phase 0–6 全量排干与
+   `vfs_swapoff`/`inode_ops::swapoff`/bdev 回调/kshell `swapoff <path>` 入口；实现对齐
+   `swap_engine.md` §6，测试验收证据由测试组/PM 回填。
 6. **`map_count` 语义**：永远按 **present PTE** 计数；换出拆 PTE 后归零、换入重装再计；
    回收决策只用 `pin_count`，不靠 `map_count`；记账继续用 `chunk_map_count_add/sub` 对称维护。
-7. **TRIM 时机**：**释放不 trim，`swapoff` 时 trim**（`order_return` 不额外发 discard）。
+7. **TRIM 时机（口径更新，2026-12-29 冻结）**：**释放不 trim；本切片 `swapoff` 也不做
+   TRIM/discard**（不调 discard/`write_zeroes`、不清零 Linux swap 头或槽 0 8B 引擎头，
+   保留 `mkswap` 内容；旧「`swapoff` 时 trim」留作后续独立 WP，不再作为本切片验收项）。
 8. **`swap_alloc_engine` 无 cache 实测**：不需要再单独测——BCB_v5 无缓存层已有压测；瓶颈
    预计在 I/O，不做过度优化。
 9. **`swap_io_pool` 耗尽语义（定稿）**：
@@ -999,8 +1019,8 @@ pages.find(off):
       批量 helper（调用方传栈上/自己持有的 `swap_bio[]`，内部循环 async、遇 `-EBUSY` 回收
       已提交请求后继续、最后 wait 剩余），逐 bio 独立提交/回滚（允许部分成功），不新增存储
       状态机，不改变 `swap_bio` 由调用方持有、`io_pool` 不分配 `swap_bio` 的约定。
-    - `swapoff` 不使用 per-bio 立即提交的批量 helper，后续实现仍走 §10.2 合流法（全量预分配帧 +
-      小池分批 submit/wait + deferred commit）。
+    - `swapoff` 不使用 per-bio 立即提交的批量 helper，走 §10.2 合流法（全量预分配帧 +
+      swapoff 私有 batch bio 小批 submit/wait（不占 `io_pool`）+ deferred commit）。
 10. **gendisk 区间登记树**：采用侵入式红黑树节点（嵌在登记项中，零分配），**只做窗口重叠
     查询/查重，不合并区间**——不同 A/B 文件的区间可能交错相邻，合并会破坏归属与语义。
     `swapon` 先换算 gendisk 坐标做全量交集检查再登记，失败回退；区间树锁/锁序与排序键等
@@ -1090,17 +1110,19 @@ pages.find(off):
   提交更新；`Cached/Dirty` 经 `chunk_account.h` 集中记账；`Writeback` 在
   `chunk_dma_begin/end`（仅 RESIDENT）；`kswapd_steal` 在 `mem_wiring` 成功出口；
   `SwapCached` 恒 0。kshell `meminfo` VM 段 / `vmstat` / `swapcheck` 同源。
-- **偏差/边界**：`swapoff` 运行期入口与 TRIM 仍不做；`swapcheck` 对 pswpin/
-  pswpout 与 active storage 用累计 >= 之和核对（空 storage swapoff 会复位对象内
-  累计），SwapTotal/SwapFree 精确对账。ktrace/宿主测试见 `swap_engine_test_draft.md`
-  阶段 7 节。
+- **偏差/边界**：阶段 7 当时 `swapoff` 运行期入口与 TRIM 未做；0.2.3 swapoff 切片已接
+  运行期入口与全量排干（`pswpin` 与 `swap_in_pages_` 按 Phase5 成功提交页数 `+= 2^order`
+  累计；`SwapTotal` Phase6 摘表减、`SwapFree` 随 `free_slot` 递增并在摘表减剩余，净归零），
+  **TRIM 仍不做**；`swapcheck` 对 pswpin/pswpout 与 active storage 用累计 >= 之和核对，
+  SwapTotal/SwapFree 精确对账。ktrace/宿主测试见 `swap_engine_test_draft.md` 阶段 7 节。
 
 ---
 
 ### 阶段 8 硬化与 0.2.3 验收补记（2026-12-22）
 
 - **验收结论**：§13 的 0.2.3 范围 1–12 项全部通过（逐项证据见
-  `Docs/vfs/vfs_stability_ledger_draft.md` §5）；`swapoff`/TRIM 仍按边界延后；
+  `Docs/vfs/vfs_stability_ledger_draft.md` §5）；阶段 8 当时 `swapoff`/TRIM 按边界延后
+  （0.2.3 swapoff 切片已补 swapoff 全量排干与入口，**TRIM 仍延后**）；
   OOM（0.4）、多 kswapd、32K 槽聚合、swapfile over RavenFS（0.2.6）不在本刀。
 - **新增压力验收**：宿主 `phase8_stress_host_test` + 运行期 kshell `swapstress`
   （RAM gendisk 碎片化多 interval swap 夹具）：mixed（anon+tmpfs+bdev clean/dirty）

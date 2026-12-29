@@ -183,8 +183,62 @@
   才翻 SWAPPED）+ TCG/KVM 真页表多 AS unmap-first/重 fault 轮次（`swaptest`/
   `swapstress`）并经 `tcg-trace` 默认 boot 不变验证；该破坏性反证留作专项隔离
   实验项（如后续用独立 build flag/一次性测试盘专门执行）。
-- **`swapoff` 运行期入口 / TRIM**：按执行规划边界不在 0.2.3 本刀验收（契约保留，
-  空 storage swapoff 与引擎回滚测试已过）。
+- **`swapoff` 运行期入口 / TRIM**：按阶段 8 执行规划边界当时不在 0.2.3 本刀验收
+  （契约保留，空 storage swapoff 与引擎回滚测试已过）。**2026-12-29 更新**：`swapoff`
+  切片已另行实现，其验收与结果占位见 §5.6；TRIM/discard 仍明确延后、不在本切片。
 - OOM-killer（0.4）、多 kswapd / 多 area 优先级、32K 槽聚合、swapfile over
   RavenFS（0.2.6）、阶段 9 LpVice 实机压测（已升格为独立阶段，进行中；见
   `Docs/vfs/vfs_0.2.3_phase9_lpvice_draft.md`，未验收）。
+
+---
+
+## 5.6 0.2.3 swapoff 切片验收状态（2026-12-29，已验收 PASS）
+
+> 依据：`/tmp/opencode/swapoff-FROZEN.md`（含 §3.5 LpVice 最终验收硬要求）、
+> `Docs/MemoryManagement/swap_engine.md` §6/§7、`swap_design_draft.md` §10.2、
+> `Docs/LockDiscipline.md` UMMU 0.2.3 swapoff 行。宿主/TCG/KVM 与 LpVice 三轮
+> 均已完成并 PASS；机器事实、原始日志、vmcore、报告只落 `real_mechain_test`，
+> 本文件只留机制口径与通用证据指针。
+
+### 5.6.1 范围与明确不做
+
+- 已实现范围：引擎 `swap_storage_t::swapoff()` Phase 0–6 全量排干（冻结/排干在途、
+  存活树 latch 扫描、一次性 plan/held_hosts/私有 batch bio 分配、FPA exact 全量
+  预分配失败整体回滚、私有小批 bio submit/wait 不占 `io_pool`、全部成功 deferred
+  commit、槽/计数对账后摘 `global_swap_storages`、等 `lookup_refs_` 归零、注销
+  gendisk window、释放存储）；VFS `vfs_swapoff` + `inode_ops::swapoff`、bdev
+  `bdev_swap_swapoff`/`swapoff_busy`/`bdev_unregister` busy、kshell `swapoff <path>`
+  （成功 `swapoff: <path>: disabled`）；配套并发修补（`ummu_host_wait_page_ready`
+  冻结查询/`-EBUSY` 重查、tmpfs truncate/punch busy 锁外等待重试、sweep 延迟退休）。
+- 明确不做（非验收项）：**TRIM/discard**、不清零 Linux swap 头/槽 0 8B 引擎头
+  （保留 `mkswap` 内容）、OOM-killer、UABI/syscall（不新增 `SPARROW_NR_*`）、多 area
+  策略、swapfile over RavenFS、多 kswapd、`/proc`。
+
+### 5.6.2 验收项与结果（2026-12-29 已回填）
+
+| # | 验收项 | 状态 | 证据（宿主/TCG/KVM/LpVice） |
+|---|--------|------|-----------------------------|
+| 1 | 引擎 Phase 0–6 全量排干成功路径：FPA exact 预分配、私有小批 bio、deferred commit、槽/计数对账后仅剩槽 0 头、`in_storage_chunks_==0`、无在途、lookup_refs 归零后摘表/注销窗口；swapoff 后访问数据校验和一致 | ✅ PASS | 宿主 `run_swapoff_host` pass=1643 fail=0（含 order0/1/3、碎片化 12 interval、多 host、双 area、数据校验/对账）；TCG 14/14、KVM 16/16 运行期 `swapofftest`/`swapofftest <path>` 数据校验通过 |
+| 2 | 失败注入（FPA `-ENOMEM`/`-EBUSY`、I/O 失败、Phase6 对账失败）全量回滚：chunk 仍 SWAPPED/槽/real_address/vm_stat 零变化，先清 latch 再解冻再锁外 wake，可重试 | ✅ PASS | `run_swapoff_host` 覆盖 early reject、FPA 首/中/末失败、`-EBUSY` 重试耗尽、分批 I/O wait/submit 失败、Phase1 元数据分配失败，均做四段断言（错误/零变化/零泄漏/重试成功）；发现并修复排序方向与元数据非 panic 分配两处问题后全绿 |
+| 3 | 入口/生命周期：`inode_ops::swapoff` 追加兼容；`vfs_swapoff` 与 `vfs_swapon` 同锁口径；bdev 重复/并发 swapoff `-EINVAL`/`-EBUSY`、失败保留可重试、成功锁外 delete；`bdev_unregister` 遇 swap_storage/swapoff_busy 拒 `-EBUSY`；kshell `swapoff` 成功/失败/用法输出 | ✅ PASS | 宿主 `run_phase4_swapon_host` pass=143 fail=0（含 OFF-E 入口/生命周期/并发/busy/unregister）；TCG/KVM `swapoff /dev/nvme0n1p3: disabled` 与负向命令内部断言通过 |
+| 4 | 并发修补：swapoff 冻结期间新 swapout/swapin 返回 `-EBUSY`；`ummu_host_wait_page_ready` 冻结等待重查不丢唤醒不睡眠 IF=0；tmpfs truncate/punch 非 RESIDENT busy 等落地重试；sweep busy 延迟退休不丢槽/帧 | ✅ PASS | `run_swapoff_host` 20 轮并发 swapoff/fault/truncate/deferred commit/lookup hammer 无 flaky；`run_tmpfs_host`/`run_phase6_concurrency_host`/`run_phase8_stress_host` 全绿；TCG/KVM 与 LpVice 并发 teardown/kill/borrow 轮次无丢唤醒/无 panic |
+| 5 | 运行期对账（TCG/KVM）：swapon→换出（anon/tmpfs shared/private CoW）→`swapoff`→访问校验一致；`swapstat active=0`、`swapcheck ok=1 active_storages=0` 全零、`SwapTotal/SwapFree=0`、`pswpin` 增量符合；cleanup 无残留；再 swapon→换出→swapoff 复用；无 PANIC/看门狗超时 | ✅ PASS | TCG 14/14 `RESULT=PASS ACCEL=tcg`；KVM 16/16 `RESULT=PASS ACCEL=kvm`（含 `swapofftest`×2、`swapstress`、p3 `swapon/swaptest/swapofftest/swapoff` 复用与观测零值）；`tcg-trace.sh` `RESULT=BOOT_OK REASON=MATCH`；证据 `/tmp/opencode/swapoff-{tcg-final,kvm-final,trace-final}` |
+| 6 | **LpVice 实体机最终验收（硬要求）**：宿主/TCG/KVM 全绿 + PM 最终构建；profile 管线 `build_sparrow_image.sh lpvice` → `deploy_sparrow_esp.sh lpvice --apply`；驱动 `scripts/lpvice_swapoff_accept.py`（配置 `machines/lpvice/swapoff_accept.json`，脱机自测 14/14）逐轮人类监制放行；覆盖 swapon→换出（anon/tmpfs/private+borrow/churn/exit/kill）→`swapoff <path>`→数据校验→全零/pswpin 对账→cleanup 归属归零→reuse 再 swapon→换出→swapoff；不做 TRIM/mkswap；回 Linux 后头页只读校验一致 | ✅ PASS | LpVice 三轮均 PASS（无 PANIC/vmcore/看门狗超时，回 Linux 后 swap 头页 sha256 前后一致）：mixed `swapped_chunks=2427 pswpin_delta=3043 swapoff 0.09s`，证据 `real_mechain_test/logs/raw/20261229-200936_lpvice_phase9_swap`；kill_teardown `swapped_chunks=5514 pswpin_delta=7867 swapoff 0.54s`，证据 `.../20261229-201211_lpvice_phase9_swap`；reuse 两 cycle（c1 `swapped_chunks=4871 pswpin_delta=6531 swapoff 0.26s`，c2 `434/434 swapoff 0.01s`），证据 `.../20261229-201735_lpvice_phase9_swap`。reuse 首次因驱动只起 2 岛未越过水位而未触发换出，已修正驱动为 4 岛（与 mixed 同压力量级）并重跑 PASS；非产品缺陷 |
+| 7 | 锁与门禁：锁改动同 commit 同步 `Docs/LockDiscipline.md`；构建/宿主测试/`fpu-vector-check`/`hygiene-check` 通过 | ✅ PASS | `scripts/build_image.sh --out-dir /tmp/opencode/swapoff-build` rc=0（g++/Ninja，无 `.ltext`）；宿主 39/39 `run_*` 全绿（依序执行，含 `run_swapoff_host` 1643/0）；`fpu-vector-check` 0 命中；`elf-preflight` OK；`hygiene-check` HYGIENE PASS；`Docs/LockDiscipline.md` 已同步 UMMU 0.2.3 swapoff 行及 bdev/global/storage/window/s_vfs 锁条目 |
+| 8 | 明确不做项未被引入：无 TRIM/discard、无 Linux/8B 头清零、无新增 UABI/syscall | ✅ PASS | 宿主/运行期断言 swapoff 期间 `discard/write_zeroes/write` 计数为 0、头保留；LpVice 回 Linux 后头页 sha256 前后一致；未改 `usercall_abi.h`/`syscall.cpp`；`uapi`/UABI 无新增 |
+
+### 5.6.3 失败分类、证据与状态
+
+- 退出码约定（real 仓驱动）：0 PASS；2 FAIL_ASSERT/FAIL_RESIDUAL；3
+  WATCHDOG_TIMEOUT/SPDB_LOST；4 ENV_FAIL；42 PANIC_DETECTED（先归档 vmcore/日志再
+  打捞分析修复回归）。
+- 证据路径（原始日志/转储/机器事实仅落 real 仓，不入 kernel 仓）：
+  `real_mechain_test/logs/raw/20261229-200936_lpvice_phase9_swap`（mixed）、
+  `real_mechain_test/logs/raw/20261229-201211_lpvice_phase9_swap`（kill_teardown）、
+  `real_mechain_test/logs/raw/20261229-201735_lpvice_phase9_swap`（reuse）；驱动/配置/
+  自测为 `scripts/lpvice_swapoff_accept.py`、`machines/lpvice/swapoff_accept.json`、
+  `scripts/test_lpvice_swapoff_selftest.py`（脱机 `SELFTEST tests=14 failed=0`，
+  既有 phase9 自测 15/15 不回归）。
+- 状态：**PASS（2026-12-29）**。宿主 39/39、TCG 14/14、KVM 16/16、tcg-trace、
+  LpVice mixed/kill_teardown/reuse 三轮全部通过且人类监制逐轮放行；无未闭环失败。
+  阶段 9 的既有历史验收记录保持不变。

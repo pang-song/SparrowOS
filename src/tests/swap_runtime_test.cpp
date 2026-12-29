@@ -44,6 +44,8 @@
 #include "vfs/open.h"
 #include "vfs/inode.h"
 #include "vfs/private_file.h"
+#include "vfs/kshell_view.h"
+#include "shell/kshell_cwd.h"
 #include "abi/usercall_abi.h"
 
 namespace {
@@ -84,6 +86,11 @@ public:
     kblk::limits lim{};
     phyaddr_t pages[kRamPages] = {};
     uint32_t next_cid = 0;
+    /* 观测计数器（仅测试夹具；swapoff 不得发写/discard/write_zeroes）。 */
+    uint32_t read_ops = 0;
+    uint32_t write_ops = 0;
+    uint32_t discard_ops = 0;
+    uint32_t write_zeroes_ops = 0;
 
     bool setup()
     {
@@ -137,6 +144,10 @@ protected:
         }
         uint8_t* dst = reinterpret_cast<uint8_t*>(
             static_cast<uintptr_t>(PHYACC_VA(pages[p.lba])));
+        if (o == kblk::op::read) ++read_ops;
+        else if (o == kblk::op::write) ++write_ops;
+        else if (o == kblk::op::discard) ++discard_ops;
+        else if (o == kblk::op::write_zeroes) ++write_zeroes_ops;
         if (o == kblk::op::write_zeroes || o == kblk::op::discard) {
             __builtin_memset(dst, 0, kPage);
             return kblk::issue_result::ok;
@@ -2783,6 +2794,1021 @@ int cmd_kswapdtest(const line_t* line, exec_log_slice& out)
     return runtime_kswapd_low_pressure(out);
 }
 
+/* ════════════════════════════════════════════════════════════════════════
+ * 0.2.3 swapoff 运行期验收命令 `swapofftest`
+ *   · 无参数（默认模式 A，要求当前无 active storage）：自建碎片化 RAM
+ *     gendisk storage，制造多宿主/多 order 的 SWAPPED chunk，直接调用引擎
+ *     swap_storage_t::swapoff() 全量排干，验证数据换回、槽/计数归零、
+ *     pswpin 累加、无写/discard、重复 swapoff -EINVAL、同窗口复用与空
+ *     storage 回归；负向路径（普通文件/不存在/flags≠0）在命令内部断言。
+ *   · `swapofftest <path>`（模式 B）：要求已有 active storage（例如 kshell
+ *     `swapon <path>` 之后），在 active storage 上制造 SWAPPED chunk，经真实
+ *     入口 vfs_swapoff(view,path,0)（与 kshell `swapoff <path>` 同路径）全量
+ *     排干，并断言重复路径 swapoff -EINVAL 与全局/数据对账。
+ *   · 所有负向断言均在命令内部吞并校验（rc 仍为 0），不把预期失败命令交给
+ *     --cmd；不硬编码任何机器/分区路径。
+ * ════════════════════════════════════════════════════════════════════════ */
+
+constexpr uint32_t kSwoffH3Pages = 8;
+constexpr uint32_t kSwoffH0Pages = 4;
+constexpr uint32_t kSwoffMappedPages = 2;
+constexpr uint32_t kSwoffTmpfsPages = 2;
+constexpr uint64_t kSwoffMappedVbase = 0x400000;
+
+struct swapoff_fixture {
+    content_host_t* h3 = nullptr;
+    uint8_t ord3 = 0;
+    uint32_t pages3 = 0;
+    uint32_t sums3[kSwoffH3Pages] = {};
+    content_host_t* h0 = nullptr;
+    uint32_t sums0[kSwoffH0Pages] = {};
+    AddressSpace* as = nullptr;
+    process_vm_table vm{};
+    ummu_interval_t* iv = nullptr;
+    content_host_t* mh = nullptr;
+    uint32_t msums[kSwoffMappedPages] = {};
+    vfs_view_t* view = nullptr;
+    vfsmount_t* root = nullptr;
+    inode_t* root_ino = nullptr;
+    file_t* tf = nullptr;
+    inode_t* tino = nullptr;
+    uint32_t tsums[kSwoffTmpfsPages] = {};
+    uint32_t total_chunks = 0;
+    uint32_t total_pages = 0;
+};
+
+void swapoff_fixture_cleanup(swapoff_fixture* fx)
+{
+    if (fx == nullptr) return;
+    if (fx->iv != nullptr) {
+        (void)ummu_unbind_all(fx->iv);
+        (void)ummu_interval_destroy(fx->iv);
+        fx->iv = nullptr;
+    }
+    if (fx->as != nullptr) {
+        fx->as->purge_pcid_caches_before_destroy();
+        delete fx->as;
+        fx->as = nullptr;
+    }
+    if (fx->mh != nullptr) {
+        ummu_host_put(fx->mh);
+        fx->mh = nullptr;
+    }
+    if (fx->h0 != nullptr) {
+        ummu_host_put(fx->h0);
+        fx->h0 = nullptr;
+    }
+    if (fx->h3 != nullptr) {
+        ummu_host_put(fx->h3);
+        fx->h3 = nullptr;
+    }
+    if (fx->tf != nullptr) {
+        vfs_file_put(fx->tf);
+        fx->tf = nullptr;
+    }
+    if (fx->view != nullptr && fx->root != nullptr && fx->root_ino != nullptr) {
+        (void)vfs_truncate(fx->view, nullptr, "/swofftmp", 0);
+        (void)vfs_unlink(fx->view, nullptr, "/swofftmp");
+        fx->root_ino->i_nlink = 0;
+        (void)vfs_umount(fx->view, fx->root);
+    }
+    if (fx->view != nullptr) {
+        vfs_view_put(fx->view);
+        fx->view = nullptr;
+    }
+    fx->root = nullptr;
+    fx->root_ino = nullptr;
+    fx->tino = nullptr;
+}
+
+/* 在 active storage 上制造 SWAPPED chunk：order3（尽量）/ order0 / 映射页 /
+ * tmpfs 页；记录每页校验和。调用方保证当前唯一 active storage 为本测试使用。 */
+int swapoff_fixture_prepare(swapoff_fixture* fx, exec_log_slice& out)
+{
+    if (fx == nullptr) return -EINVAL;
+    int rc = 0;
+    const uint8_t old_order = ummu_anon_max_order_get();
+    static uint8_t wbuf[kPage];
+
+    /* ── h3：pure_mem 8 页，默认最大 order 3（FPA 连续不足时允许降档）。 ── */
+    ummu_anon_max_order_set(3);
+    rc = ummu_host_zero_create(kSwoffH3Pages * kPage, &fx->h3);
+    if (rc != 0 || fx->h3 == nullptr) {
+        rc = rc != 0 ? rc : -ENOMEM;
+        out.print(klog::level::ERROR,
+                  "swapofftest: h3 host create rc=%d\n", rc);
+        goto done;
+    }
+    {
+        chunk* c = nullptr;
+        rc = fx->h3->ops->chunk_load_or_found(fx->h3, 0, &c);
+        if (rc != 0 || c == nullptr) {
+            rc = rc != 0 ? rc : -EIO;
+            out.print(klog::level::ERROR,
+                      "swapofftest: h3 load rc=%d\n", rc);
+            goto done;
+        }
+        fx->ord3 = c->order();
+        if (fx->ord3 > 3) fx->ord3 = 3;
+        fx->pages3 = 1u << fx->ord3;
+        uint8_t* base = reinterpret_cast<uint8_t*>(
+            static_cast<uintptr_t>(PHYACC_VA(c->real_address)));
+        for (uint32_t p = 0; p < fx->pages3; ++p) {
+            fill_runtime_pattern(base + p * kPage,
+                                 static_cast<uint8_t>(0x31 + p));
+            fx->sums3[p] = page_checksum(base + p * kPage);
+        }
+        ummu_chunk_put(fx->h3, c, 0);
+        spinlock_interrupt_about_guard g(fx->h3->lock);
+        chunk* live = content_host_tree(fx->h3)->pages.find(0);
+        if (live != nullptr) chunk_clear_accessed(live);
+    }
+
+    /* ── h0：pure_mem 4 页，强制 order0。 ── */
+    ummu_anon_max_order_set(0);
+    rc = ummu_host_zero_create(kSwoffH0Pages * kPage, &fx->h0);
+    if (rc != 0 || fx->h0 == nullptr) {
+        rc = rc != 0 ? rc : -ENOMEM;
+        out.print(klog::level::ERROR,
+                  "swapofftest: h0 host create rc=%d\n", rc);
+        goto done;
+    }
+    for (uint32_t i = 0; i < kSwoffH0Pages; ++i) {
+        chunk* c = nullptr;
+        rc = fx->h0->ops->chunk_load_or_found(fx->h0, i * kPage, &c);
+        if (rc != 0 || c == nullptr) {
+            rc = rc != 0 ? rc : -EIO;
+            out.print(klog::level::ERROR,
+                      "swapofftest: h0 load[%u] rc=%d\n", (unsigned)i, rc);
+            goto done;
+        }
+        if (c->order() != 0) {
+            ummu_chunk_put(fx->h0, c, 0);
+            rc = -EIO;
+            out.print(klog::level::ERROR,
+                      "swapofftest: h0 chunk order=%u not 0\n",
+                      (unsigned)c->order());
+            goto done;
+        }
+        uint8_t* p = reinterpret_cast<uint8_t*>(
+            static_cast<uintptr_t>(PHYACC_VA(c->real_address)));
+        fill_runtime_pattern(p, static_cast<uint8_t>(0x21 + i));
+        fx->sums0[i] = page_checksum(p);
+        ummu_chunk_put(fx->h0, c, 0);
+        {
+            spinlock_interrupt_about_guard g(fx->h0->lock);
+            chunk* live = content_host_tree(fx->h0)->pages.find(i * kPage);
+            if (live != nullptr) chunk_clear_accessed(live);
+        }
+    }
+
+    /* ── 映射页：真实 AddressSpace + PTE，order0 2 页。 ── */
+    rc = ummu_host_zero_create(kSwoffMappedPages * kPage, &fx->mh);
+    if (rc != 0 || fx->mh == nullptr) {
+        rc = rc != 0 ? rc : -ENOMEM;
+        out.print(klog::level::ERROR,
+                  "swapofftest: mapped host create rc=%d\n", rc);
+        goto done;
+    }
+    fx->as = new AddressSpace();
+    if (fx->as == nullptr) { rc = -ENOMEM; goto done; }
+    rc = fx->as->second_stage_init();
+    if (rc != 0) goto done;
+    fx->vm.address_space = fx->as;
+    rc = ummu_interval_create(kSwoffMappedVbase, kSwoffMappedPages,
+                              runtime_prot(), &fx->iv);
+    if (rc != 0 || fx->iv == nullptr) {
+        rc = rc != 0 ? rc : -ENOMEM;
+        goto done;
+    }
+    fx->iv->owner_slot = &fx->vm;
+    rc = ummu_bind(fx->iv, fx->mh, kSwoffMappedVbase,
+                   kSwoffMappedPages * kPage, 0);
+    if (rc != 0) goto done;
+    for (uint32_t i = 0; i < kSwoffMappedPages; ++i) {
+        const uint64_t va = kSwoffMappedVbase + static_cast<uint64_t>(i) * kPage;
+        ummu_faultin_req req{};
+        req.as = fx->as;
+        req.host = fx->mh;
+        req.vbase = kSwoffMappedVbase;
+        req.bytes = kSwoffMappedPages * kPage;
+        req.host_off = 0;
+        req.vend = kSwoffMappedVbase + kSwoffMappedPages * kPage;
+        req.vaddr = va;
+        req.prot = runtime_prot();
+        req.write_fault = true;
+        rc = ummu_faultin_page(&req, nullptr);
+        if (rc != 0) goto done;
+        phyaddr_t pa_chk = 0;
+        if (fx->as->vaddr_to_paddr(va, &pa_chk) != 0) { rc = -EIO; goto done; }
+        spinlock_interrupt_about_guard g(fx->mh->lock);
+        chunk* c = content_host_tree(fx->mh)->pages.find(i * kPage);
+        if (c == nullptr || c->state() != ummu::chunk_state::resident ||
+            c->real_address == 0) {
+            rc = -EIO;
+            goto done;
+        }
+        uint8_t* p = reinterpret_cast<uint8_t*>(
+            static_cast<uintptr_t>(PHYACC_VA(c->real_address)));
+        fill_runtime_pattern(p, static_cast<uint8_t>(0x51 + i));
+        fx->msums[i] = page_checksum(p);
+        chunk_clear_accessed(c);
+    }
+
+    /* ── tmpfs：inode host 2 页（零分配既有工程夹具）。 ── */
+    fx->view = vfs_view_create();
+    if (fx->view == nullptr) { rc = -ENOMEM; goto done; }
+    {
+        tmpfs_mount_opts_t opts{ 256, 64 };
+        rc = vfs_mount_tmpfs(fx->view, "/", &opts, &fx->root);
+        if (rc != 0 || fx->root == nullptr) {
+            rc = rc != 0 ? rc : -EIO;
+            goto done;
+        }
+        fx->root_ino = fx->root->mnt_sb->s_root->d_inode;
+        rc = vfs_open(fx->view, {nullptr, "/swofftmp"},
+                      {O_CREAT | O_RDWR, 0644}, &fx->tf);
+        if (rc != 0 || fx->tf == nullptr) {
+            rc = rc != 0 ? rc : -EIO;
+            goto done;
+        }
+        fx->tino = fx->tf->f_inode;
+    }
+    for (uint32_t i = 0; i < kSwoffTmpfsPages; ++i) {
+        fill_runtime_pattern(wbuf, static_cast<uint8_t>(0x61 + i));
+        fx->tsums[i] = page_checksum(wbuf);
+        const int64_t wr = tmpfs_pages_write(fx->tino, i * kPage, wbuf, kPage);
+        if (wr != static_cast<int64_t>(kPage)) {
+            rc = wr < 0 ? static_cast<int>(wr) : -EIO;
+            goto done;
+        }
+        spinlock_interrupt_about_guard g(fx->tino->host.lock);
+        chunk* live = content_host_tree(&fx->tino->host)->pages.find(i * kPage);
+        if (live != nullptr) chunk_clear_accessed(live);
+    }
+
+    /* ── 四组全部换出（SWAPPED），页面留在盘槽、帧已释放。 ── */
+    {
+        content_mem_wiring_result r3{};
+        rc = fx->h3->ops->mem_wiring(fx->h3, fx->pages3, &r3);
+        if (rc != 0 || r3.reclaimed_pages != fx->pages3) {
+            rc = rc != 0 ? rc : -EIO;
+            out.print(klog::level::ERROR,
+                      "swapofftest: h3 swapout rc=%d reclaimed=%u/%u\n",
+                      rc, (unsigned)r3.reclaimed_pages, (unsigned)fx->pages3);
+            goto done;
+        }
+        content_mem_wiring_result r0{};
+        rc = fx->h0->ops->mem_wiring(fx->h0, kSwoffH0Pages, &r0);
+        if (rc != 0 || r0.reclaimed_pages != kSwoffH0Pages) {
+            rc = rc != 0 ? rc : -EIO;
+            out.print(klog::level::ERROR,
+                      "swapofftest: h0 swapout rc=%d reclaimed=%u/%u\n",
+                      rc, (unsigned)r0.reclaimed_pages,
+                      (unsigned)kSwoffH0Pages);
+            goto done;
+        }
+        content_mem_wiring_result rm{};
+        rc = fx->mh->ops->mem_wiring(fx->mh, kSwoffMappedPages, &rm);
+        if (rc != 0 || rm.reclaimed_pages != kSwoffMappedPages) {
+            rc = rc != 0 ? rc : -EIO;
+            out.print(klog::level::ERROR,
+                      "swapofftest: mapped swapout rc=%d reclaimed=%u/%u\n",
+                      rc, (unsigned)rm.reclaimed_pages,
+                      (unsigned)kSwoffMappedPages);
+            goto done;
+        }
+        content_mem_wiring_result rt{};
+        rc = fx->tino->host.ops->mem_wiring(&fx->tino->host,
+                                            kSwoffTmpfsPages, &rt);
+        if (rc != 0 || rt.reclaimed_pages != kSwoffTmpfsPages) {
+            rc = rc != 0 ? rc : -EIO;
+            out.print(klog::level::ERROR,
+                      "swapofftest: tmpfs swapout rc=%d reclaimed=%u/%u\n",
+                      rc, (unsigned)rt.reclaimed_pages,
+                      (unsigned)kSwoffTmpfsPages);
+            goto done;
+        }
+    }
+
+    /* 换出后断言：各 chunk 均 SWAPPED；映射页 PTE 已清。 */
+    {
+        bool all_swapped = true;
+        {
+            spinlock_interrupt_about_guard g(fx->h3->lock);
+            chunk* c = content_host_tree(fx->h3)->pages.find(0);
+            if (c == nullptr || c->state() != ummu::chunk_state::swapped)
+                all_swapped = false;
+        }
+        for (uint32_t i = 0; i < kSwoffH0Pages; ++i) {
+            spinlock_interrupt_about_guard g(fx->h0->lock);
+            chunk* c = content_host_tree(fx->h0)->pages.find(i * kPage);
+            if (c == nullptr || c->state() != ummu::chunk_state::swapped)
+                all_swapped = false;
+        }
+        for (uint32_t i = 0; i < kSwoffMappedPages; ++i) {
+            spinlock_interrupt_about_guard g(fx->mh->lock);
+            chunk* c = content_host_tree(fx->mh)->pages.find(i * kPage);
+            if (c == nullptr || c->state() != ummu::chunk_state::swapped)
+                all_swapped = false;
+        }
+        for (uint32_t i = 0; i < kSwoffTmpfsPages; ++i) {
+            spinlock_interrupt_about_guard g(fx->tino->host.lock);
+            chunk* c = content_host_tree(&fx->tino->host)->pages.find(i * kPage);
+            if (c == nullptr || c->state() != ummu::chunk_state::swapped)
+                all_swapped = false;
+        }
+        if (!all_swapped) {
+            rc = -EIO;
+            out.print(klog::level::ERROR,
+                      "swapofftest: fixture chunks not all SWAPPED\n");
+            goto done;
+        }
+        for (uint32_t i = 0; i < kSwoffMappedPages; ++i) {
+            phyaddr_t pa_chk = 0;
+            if (fx->as->vaddr_to_paddr(kSwoffMappedVbase +
+                                       static_cast<uint64_t>(i) * kPage,
+                                       &pa_chk) == 0) {
+                rc = -EIO;
+                out.print(klog::level::ERROR,
+                          "swapofftest: mapped PTE still present after swapout\n");
+                goto done;
+            }
+        }
+    }
+
+    fx->total_chunks = 1u + kSwoffH0Pages + kSwoffMappedPages +
+                       kSwoffTmpfsPages;
+    fx->total_pages = fx->pages3 + kSwoffH0Pages + kSwoffMappedPages +
+                      kSwoffTmpfsPages;
+    rc = 0;
+
+done:
+    ummu_anon_max_order_set(old_order);
+    return rc;
+}
+
+int swapoff_verify_chunk_resident(exec_log_slice& out, content_host_t* h,
+                                  uint64_t off, uint8_t expect_order,
+                                  const uint32_t* sums, uint32_t pages,
+                                  const char* tag)
+{
+    if (h == nullptr || sums == nullptr) return -EINVAL;
+    chunk* c = nullptr;
+    phyaddr_t ra = 0;
+    uint8_t ord = 0;
+    bool busy = false;
+    bool state_ok = false;
+    {
+        spinlock_interrupt_about_guard g(h->lock);
+        c = content_host_tree(h)->pages.find(off);
+        if (c != nullptr) {
+            ord = c->order();
+            ra = c->real_address;
+            busy = chunk_is_busy(*c);
+            state_ok = (c->state() == ummu::chunk_state::resident);
+        }
+    }
+    if (c == nullptr || !state_ok || ra == 0 || busy ||
+        ord != expect_order || (1u << ord) != pages) {
+        out.print(klog::level::ERROR,
+                  "swapofftest: %s chunk off=%llu invalid (state_res=%u "
+                  "ra=%llu busy=%u ord=%u/%u pages=%u/%u)\n",
+                  tag, (unsigned long long)off, (unsigned)state_ok,
+                  (unsigned long long)ra, (unsigned)busy,
+                  (unsigned)ord, (unsigned)expect_order,
+                  (unsigned)(1u << ord), (unsigned)pages);
+        return -EIO;
+    }
+    const uint8_t* base = reinterpret_cast<const uint8_t*>(
+        static_cast<uintptr_t>(PHYACC_VA(ra)));
+    for (uint32_t p = 0; p < pages; ++p) {
+        if (page_checksum(base + p * kPage) != sums[p]) {
+            out.print(klog::level::ERROR,
+                      "swapofftest: %s chunk off=%llu page=%u data checksum "
+                      "mismatch\n",
+                      tag, (unsigned long long)off, (unsigned)p);
+            return -EIO;
+        }
+    }
+    return 0;
+}
+
+/* swapoff 后：chunk 数据/状态校验 + 映射页重 fault 校验 + tmpfs 读回校验。 */
+int swapoff_verify_chunks(exec_log_slice& out, swapoff_fixture* fx)
+{
+    if (fx == nullptr) return -EINVAL;
+    int rc = swapoff_verify_chunk_resident(out, fx->h3, 0, fx->ord3,
+                                           fx->sums3, fx->pages3, "h3");
+    if (rc != 0) return rc;
+    for (uint32_t i = 0; i < kSwoffH0Pages; ++i) {
+        rc = swapoff_verify_chunk_resident(out, fx->h0, i * kPage, 0,
+                                           &fx->sums0[i], 1, "h0");
+        if (rc != 0) return rc;
+    }
+    for (uint32_t i = 0; i < kSwoffMappedPages; ++i) {
+        rc = swapoff_verify_chunk_resident(out, fx->mh, i * kPage, 0,
+                                           &fx->msums[i], 1, "mapped");
+        if (rc != 0) return rc;
+        phyaddr_t pa_chk = 0;
+        if (fx->as->vaddr_to_paddr(kSwoffMappedVbase +
+                                   static_cast<uint64_t>(i) * kPage,
+                                   &pa_chk) == 0) {
+            out.print(klog::level::ERROR,
+                      "swapofftest: mapped PTE unexpectedly present\n");
+            return -EIO;
+        }
+    }
+    /* swapoff 后再次 fault：应把已 RESIDENT 的页重新映射 PTE 且数据一致。 */
+    for (uint32_t i = 0; i < kSwoffMappedPages; ++i) {
+        const uint64_t va = kSwoffMappedVbase + static_cast<uint64_t>(i) * kPage;
+        ummu_faultin_req req{};
+        req.as = fx->as;
+        req.host = fx->mh;
+        req.vbase = kSwoffMappedVbase;
+        req.bytes = kSwoffMappedPages * kPage;
+        req.host_off = 0;
+        req.vend = kSwoffMappedVbase + kSwoffMappedPages * kPage;
+        req.vaddr = va;
+        req.prot = runtime_prot();
+        req.write_fault = true;
+        rc = ummu_faultin_page(&req, nullptr);
+        if (rc != 0) {
+            out.print(klog::level::ERROR,
+                      "swapofftest: mapped refault rc=%d\n", rc);
+            return rc;
+        }
+        phyaddr_t pa_chk = 0;
+        if (fx->as->vaddr_to_paddr(va, &pa_chk) != 0) {
+            out.print(klog::level::ERROR,
+                      "swapofftest: mapped PTE not restored after refault\n");
+            return -EIO;
+        }
+        rc = swapoff_verify_chunk_resident(out, fx->mh, i * kPage, 0,
+                                           &fx->msums[i], 1, "mapped");
+        if (rc != 0) return rc;
+    }
+    static uint8_t rbuf[kPage];
+    for (uint32_t i = 0; i < kSwoffTmpfsPages; ++i) {
+        rc = swapoff_verify_chunk_resident(out, &fx->tino->host, i * kPage, 0,
+                                           &fx->tsums[i], 1, "tmpfs");
+        if (rc != 0) return rc;
+        __builtin_memset(rbuf, 0, kPage);
+        const int64_t rd = tmpfs_pages_read(fx->tino, i * kPage, rbuf, kPage);
+        if (rd != static_cast<int64_t>(kPage) ||
+            page_checksum(rbuf) != fx->tsums[i]) {
+            out.print(klog::level::ERROR,
+                      "swapofftest: tmpfs read[%u] rd=%lld mismatch\n",
+                      (unsigned)i, (long long)rd);
+            return -EIO;
+        }
+    }
+    return 0;
+}
+
+/* swapoff 后全局对账：无 active storage、SwapTotal/Free=0、pswpin 精确
+ * 累加 drained_pages、pswpout/kswapd_steal 不因 swapoff 增加。 */
+int swapoff_verify_global_post(exec_log_slice& out,
+                               const vm_stat_snapshot& vb,
+                               uint32_t expect_pages)
+{
+    swap_storage_status_t snaps[SWAP_MAX_STORAGES];
+    uint32_t n = 0xFFFFFFFFu;
+    int rc = swap_global_status_snapshot(snaps, SWAP_MAX_STORAGES, &n);
+    if (rc != 0 || n != 0) {
+        out.print(klog::level::ERROR,
+                  "swapofftest: status snapshot rc=%d n=%u (expected 0)\n",
+                  rc, (unsigned)n);
+        return -EIO;
+    }
+    swap_reconcile_result rr{};
+    rc = swap_global_reconcile(&rr);
+    if (rc != 0 || !rr.ok || rr.active_storages != 0 || rr.total_slots != 0 ||
+        rr.usable_slots != 0 || rr.free_slots_sum != 0 ||
+        rr.bcb_free_slots_sum != 0 || rr.swapped_chunks_sum != 0 ||
+        rr.inflight_sum != 0 || rr.io_pool_used_sum != 0 ||
+        rr.vm_swap_total_pages != 0 || rr.vm_swap_free_pages != 0 ||
+        !rr.bcb_valid || !rr.slots_ok || !rr.counters_ok) {
+        out.print(klog::level::ERROR,
+                  "swapofftest: reconcile rc=%d ok=%u active=%u slots=%llu "
+                  "free=%llu swapped=%llu inflight=%u pool=%llu total=%llu "
+                  "vm_free=%llu bcb=%u slots_ok=%u counters_ok=%u\n",
+                  rc, (unsigned)rr.ok, (unsigned)rr.active_storages,
+                  (unsigned long long)rr.total_slots,
+                  (unsigned long long)rr.free_slots_sum,
+                  (unsigned long long)rr.swapped_chunks_sum,
+                  (unsigned)rr.inflight_sum,
+                  (unsigned long long)rr.io_pool_used_sum,
+                  (unsigned long long)rr.vm_swap_total_pages,
+                  (unsigned long long)rr.vm_swap_free_pages,
+                  (unsigned)rr.bcb_valid, (unsigned)rr.slots_ok,
+                  (unsigned)rr.counters_ok);
+        return -EIO;
+    }
+    vm_stat_snapshot va{};
+    vm_stat_snapshot_read(&va);
+    const bool pin_ok = va.pswpin_pages >= vb.pswpin_pages &&
+        (va.pswpin_pages - vb.pswpin_pages) == expect_pages;
+    if (va.swap_total_pages != 0 || va.swap_free_pages != 0 || !pin_ok ||
+        va.pswpout_pages != vb.pswpout_pages ||
+        va.kswapd_steal_pages != vb.kswapd_steal_pages) {
+        out.print(klog::level::ERROR,
+                  "swapofftest: vm_stat mismatch total=%llu free=%llu "
+                  "pswpin=%llu->%llu expect_delta=%u pswpout=%llu->%llu "
+                  "steal=%llu->%llu\n",
+                  (unsigned long long)va.swap_total_pages,
+                  (unsigned long long)va.swap_free_pages,
+                  (unsigned long long)vb.pswpin_pages,
+                  (unsigned long long)va.pswpin_pages,
+                  (unsigned)expect_pages,
+                  (unsigned long long)vb.pswpout_pages,
+                  (unsigned long long)va.pswpout_pages,
+                  (unsigned long long)vb.kswapd_steal_pages,
+                  (unsigned long long)va.kswapd_steal_pages);
+        return -EIO;
+    }
+    return 0;
+}
+
+/* 准备阶段的 active storage 前置断言（唯一 active、基线 swapped=0、槽扣减）。 */
+int swapoff_verify_pre_state(exec_log_slice& out, swap_storage_t* st,
+                             const swapoff_fixture& fx,
+                             uint64_t free_before, uint64_t swapped_before)
+{
+    if (st == nullptr || !st->is_active()) return -EINVAL;
+    if (st->swapped_chunks() - swapped_before != fx.total_chunks ||
+        st->free_slots() + fx.total_pages != free_before) {
+        out.print(klog::level::ERROR,
+                  "swapofftest: pre-state mismatch swapped=%llu->%llu(+%u) "
+                  "free=%llu->%llu(-%u)\n",
+                  (unsigned long long)swapped_before,
+                  (unsigned long long)st->swapped_chunks(),
+                  (unsigned)fx.total_chunks,
+                  (unsigned long long)free_before,
+                  (unsigned long long)st->free_slots(),
+                  (unsigned)fx.total_pages);
+        return -EIO;
+    }
+    swap_storage_status_t snaps[SWAP_MAX_STORAGES];
+    uint32_t n = 0;
+    int rc = swap_global_status_snapshot(snaps, SWAP_MAX_STORAGES, &n);
+    if (rc != 0 || n != 1 || !snaps[0].active ||
+        snaps[0].swapped_chunks != st->swapped_chunks()) {
+        out.print(klog::level::ERROR,
+                  "swapofftest: pre status rc=%d n=%u active=%u swapped=%llu\n",
+                  rc, (unsigned)n, n > 0 ? (unsigned)snaps[0].active : 0u,
+                  n > 0 ? (unsigned long long)snaps[0].swapped_chunks : 0ull);
+        return -EIO;
+    }
+    swap_reconcile_result rr{};
+    rc = swap_global_reconcile(&rr);
+    if (rc != 0 || !rr.ok) {
+        out.print(klog::level::ERROR,
+                  "swapofftest: pre reconcile rc=%d ok=%u\n",
+                  rc, (unsigned)rr.ok);
+        return -EIO;
+    }
+    return 0;
+}
+
+/* 模式 A：无 active storage 时用 RAM 碎片化夹具验证引擎 swapoff 全链路。 */
+int runtime_swapoff_engine(exec_log_slice& out)
+{
+    (void)ummu_init();
+    if (find_active_storage() != nullptr) {
+        out.print(klog::level::ERROR,
+                  "swapofftest: active swap storage present; run swapoff first "
+                  "(or pass <path> for entry mode)\n");
+        return -EBUSY;
+    }
+    ram_gendisk* disk = new ram_gendisk();
+    if (disk == nullptr) return -ENOMEM;
+    if (!disk->setup()) {
+        disk->teardown();
+        delete disk;
+        return -ENOMEM;
+    }
+
+    kblk::block_device frag_win{};
+    swap_storage_t* st = nullptr;
+    swapoff_fixture fx{};
+    int rc = 0;
+    uint32_t order3_seen = 0;
+    uint32_t drained_chunks = 0;
+    uint32_t drained_pages = 0;
+
+    /* ── 第 1 轮：非空碎片化 storage，引擎 swapoff 全量排干。 ── */
+    rc = make_stress_frag_storage(disk, &frag_win, &st);
+    if (rc != 0 || st == nullptr) {
+        out.print(klog::level::ERROR,
+                  "swapofftest: fragmented swapon failed rc=%d\n", rc);
+        rc = rc != 0 ? rc : -ENOMEM;
+        goto cleanup;
+    }
+    if (st->total_slots() != kStressSlotsTotal ||
+        st->free_slots() != kStressSlotsUsable) {
+        out.print(klog::level::ERROR,
+                  "swapofftest: fixture slots total=%llu free=%llu\n",
+                  (unsigned long long)st->total_slots(),
+                  (unsigned long long)st->free_slots());
+        rc = -EIO;
+        goto cleanup;
+    }
+    {
+        const uint64_t free0 = st->free_slots();
+        const uint64_t sw0 = st->swapped_chunks();
+        if (sw0 != 0) {
+            out.print(klog::level::ERROR,
+                      "swapofftest: new storage swapped_chunks=%llu\n",
+                      (unsigned long long)sw0);
+            rc = -EIO;
+            goto cleanup;
+        }
+        rc = swapoff_fixture_prepare(&fx, out);
+        if (rc != 0) goto cleanup;
+        rc = swapoff_verify_pre_state(out, st, fx, free0, sw0);
+        if (rc != 0) goto cleanup;
+        order3_seen = fx.ord3 == 3 ? 1u : 0u;
+        drained_chunks = fx.total_chunks;
+        drained_pages = fx.total_pages;
+
+        vm_stat_snapshot vb{};
+        vm_stat_snapshot_read(&vb);
+        const uint32_t rd0 = disk->read_ops;
+        const uint32_t wr0 = disk->write_ops;
+        const uint32_t dc0 = disk->discard_ops;
+        const uint32_t wz0 = disk->write_zeroes_ops;
+        const int offrc = st->swapoff();
+        if (offrc != 0) {
+            rc = offrc;
+            out.print(klog::level::ERROR,
+                      "swapofftest: engine swapoff failed rc=%d\n", offrc);
+            goto cleanup;
+        }
+        if (disk->write_ops != wr0 || disk->discard_ops != dc0 ||
+            disk->write_zeroes_ops != wz0) {
+            out.print(klog::level::ERROR,
+                      "swapofftest: swapoff issued write/discard/zeroes "
+                      "(wr %u->%u dc %u->%u wz %u->%u)\n",
+                      (unsigned)wr0, (unsigned)disk->write_ops,
+                      (unsigned)dc0, (unsigned)disk->discard_ops,
+                      (unsigned)wz0, (unsigned)disk->write_zeroes_ops);
+            rc = -EIO;
+            goto cleanup;
+        }
+        if (disk->read_ops == rd0) {
+            out.print(klog::level::ERROR,
+                      "swapofftest: swapoff issued no read I/O\n");
+            rc = -EIO;
+            goto cleanup;
+        }
+        if (st->is_active() || find_active_storage() != nullptr) {
+            out.print(klog::level::ERROR,
+                      "swapofftest: storage still active after swapoff\n");
+            rc = -EIO;
+            goto cleanup;
+        }
+        rc = swapoff_verify_global_post(out, vb, fx.total_pages);
+        if (rc != 0) goto cleanup;
+        rc = swapoff_verify_chunks(out, &fx);
+        if (rc != 0) goto cleanup;
+
+        /* 负向：重复引擎 swapoff → -EINVAL，无状态变化。 */
+        const int second = st->swapoff();
+        if (second != -EINVAL) {
+            out.print(klog::level::ERROR,
+                      "swapofftest: repeat swapoff rc=%d expected -EINVAL\n",
+                      second);
+            rc = -EIO;
+            goto cleanup;
+        }
+        /* 负向路径（在夹具 tmpfs view 上）：普通文件 / 不存在 / flags≠0。 */
+        const int fprc = vfs_swapoff(fx.view, {nullptr, "/swofftmp"}, 0);
+        if (fprc != -EOPNOTSUPP) {
+            out.print(klog::level::ERROR,
+                      "swapofftest: swapoff regular file rc=%d expected "
+                      "-EOPNOTSUPP\n", fprc);
+            rc = -EIO;
+            goto cleanup;
+        }
+        const int nprc = vfs_swapoff(fx.view, {nullptr, "/swoff_missing"}, 0);
+        if (nprc != -ENOENT) {
+            out.print(klog::level::ERROR,
+                      "swapofftest: swapoff missing path rc=%d expected "
+                      "-ENOENT\n", nprc);
+            rc = -EIO;
+            goto cleanup;
+        }
+        const int bfrc = vfs_swapoff(fx.view, {nullptr, "/swofftmp"}, 1);
+        if (bfrc != -EINVAL) {
+            out.print(klog::level::ERROR,
+                      "swapofftest: swapoff flags!=0 rc=%d expected -EINVAL\n",
+                      bfrc);
+            rc = -EIO;
+            goto cleanup;
+        }
+    }
+    out.print(klog::level::INFO,
+              "swapofftest: fragmented_ram ok slots=%u drained_chunks=%u "
+              "drained_pages=%u order3=%u\n",
+              (unsigned)kStressSlotsTotal, (unsigned)drained_chunks,
+              (unsigned)drained_pages, (unsigned)order3_seen);
+    rt_marker("SWAPOFFTEST_DRAIN_OK");
+
+    /* 释放本轮对象；继续同窗口复用与空 storage 回归。 */
+    delete st;
+    st = nullptr;
+    swapoff_fixture_cleanup(&fx);
+
+    /* ── 第 2 轮：同窗口/同 area 复用（8B 头/Linux 头保留反证）。 ── */
+    {
+        kblk::block_device win2{};
+        swap_storage_t* st2 = nullptr;
+        swapoff_fixture fx2{};
+        rc = make_stress_frag_storage(disk, &win2, &st2);
+        if (rc != 0 || st2 == nullptr) {
+            out.print(klog::level::ERROR,
+                      "swapofftest: reuse swapon failed rc=%d\n", rc);
+            rc = rc != 0 ? rc : -ENOMEM;
+            goto cleanup;
+        }
+        if (st2->total_slots() != kStressSlotsTotal ||
+            st2->free_slots() != kStressSlotsUsable) {
+            out.print(klog::level::ERROR,
+                      "swapofftest: reuse fixture slots total=%llu free=%llu\n",
+                      (unsigned long long)st2->total_slots(),
+                      (unsigned long long)st2->free_slots());
+            (void)st2->swapoff();
+            delete st2;
+            rc = -EIO;
+            goto cleanup;
+        }
+        const uint64_t free0 = st2->free_slots();
+        rc = swapoff_fixture_prepare(&fx2, out);
+        if (rc != 0) {
+            if (st2->is_active()) {
+                (void)runtime_swapin_all_swapped();
+                (void)st2->swapoff();
+            }
+            delete st2;
+            swapoff_fixture_cleanup(&fx2);
+            goto cleanup;
+        }
+        rc = swapoff_verify_pre_state(out, st2, fx2, free0, 0);
+        if (rc != 0) {
+            if (st2->is_active()) {
+                (void)runtime_swapin_all_swapped();
+                (void)st2->swapoff();
+            }
+            delete st2;
+            swapoff_fixture_cleanup(&fx2);
+            goto cleanup;
+        }
+        vm_stat_snapshot vb2{};
+        vm_stat_snapshot_read(&vb2);
+        const int offrc2 = st2->swapoff();
+        if (offrc2 != 0) {
+            out.print(klog::level::ERROR,
+                      "swapofftest: reuse swapoff failed rc=%d\n", offrc2);
+            if (st2->is_active()) {
+                (void)runtime_swapin_all_swapped();
+                (void)st2->swapoff();
+            }
+            delete st2;
+            swapoff_fixture_cleanup(&fx2);
+            rc = offrc2;
+            goto cleanup;
+        }
+        if (st2->is_active() || find_active_storage() != nullptr) {
+            delete st2;
+            swapoff_fixture_cleanup(&fx2);
+            rc = -EIO;
+            out.print(klog::level::ERROR,
+                      "swapofftest: reuse storage still active\n");
+            goto cleanup;
+        }
+        rc = swapoff_verify_global_post(out, vb2, fx2.total_pages);
+        if (rc == 0) rc = swapoff_verify_chunks(out, &fx2);
+        delete st2;
+        swapoff_fixture_cleanup(&fx2);
+        if (rc != 0) goto cleanup;
+    }
+    rt_marker("SWAPOFFTEST_REUSE_OK");
+
+    /* ── 第 3 轮：空 storage swapoff 回归。 ── */
+    {
+        kblk::block_device win3{};
+        swap_storage_t* st3 = nullptr;
+        rc = make_stress_frag_storage(disk, &win3, &st3);
+        if (rc != 0 || st3 == nullptr) {
+            out.print(klog::level::ERROR,
+                      "swapofftest: empty swapon failed rc=%d\n", rc);
+            rc = rc != 0 ? rc : -ENOMEM;
+            goto cleanup;
+        }
+        vm_stat_snapshot vb3{};
+        vm_stat_snapshot_read(&vb3);
+        const int offrc3 = st3->swapoff();
+        if (offrc3 != 0) {
+            out.print(klog::level::ERROR,
+                      "swapofftest: empty swapoff failed rc=%d\n", offrc3);
+            delete st3;
+            rc = offrc3;
+            goto cleanup;
+        }
+        const int active_ok = st3->is_active() ||
+                              find_active_storage() != nullptr;
+        delete st3;
+        if (active_ok) {
+            out.print(klog::level::ERROR,
+                      "swapofftest: empty storage still active\n");
+            rc = -EIO;
+            goto cleanup;
+        }
+        rc = swapoff_verify_global_post(out, vb3, 0);
+        if (rc != 0) goto cleanup;
+    }
+    rt_marker("SWAPOFFTEST_EMPTY_OK");
+
+    /* ── 负向：从未 active 的对象 swapoff → -EINVAL。 ── */
+    {
+        swap_storage_t* fresh = new swap_storage_t();
+        if (fresh == nullptr) { rc = -ENOMEM; goto cleanup; }
+        const int frc = fresh->swapoff();
+        delete fresh;
+        if (frc != -EINVAL) {
+            out.print(klog::level::ERROR,
+                      "swapofftest: inactive object swapoff rc=%d expected "
+                      "-EINVAL\n", frc);
+            rc = -EIO;
+            goto cleanup;
+        }
+    }
+    rc = 0;
+    out.print(klog::level::INFO, "swapofftest: all ok\n");
+    rt_marker("SWAPOFFTEST_ALL_OK");
+
+cleanup:
+    if (st != nullptr) {
+        if (st->is_active()) {
+            (void)runtime_swapin_all_swapped();
+            (void)st->swapoff();
+        }
+        delete st;
+        st = nullptr;
+    }
+    swapoff_fixture_cleanup(&fx);
+    disk->teardown();
+    delete disk;
+    if (rc != 0) {
+        out.print(klog::level::ERROR, "swapofftest: failed rc=%d\n", rc);
+    }
+    return rc;
+}
+
+/* 模式 B：active storage 上制造 SWAPPED chunk，经真实 vfs_swapoff 路径入口
+ * 全量排干（与 kshell `swapoff <path>` 同路径；bdev entry 持有并释放 storage）。 */
+int runtime_swapoff_path(const char* path, exec_log_slice& out)
+{
+    if (path == nullptr || path[0] == '\0') return -EINVAL;
+    (void)ummu_init();
+    swap_storage_t* st = find_active_storage();
+    if (st == nullptr) {
+        out.print(klog::level::ERROR,
+                  "swapofftest: %s: no active swap storage (run swapon first)\n",
+                  path);
+        return -EINVAL;
+    }
+    vfs_view_t* view = vfs_kshell_view_borrow();
+    if (view == nullptr || view->root == nullptr) {
+        out.print(klog::level::ERROR, "swapofftest: no kshell view\n");
+        return -ENOENT;
+    }
+    const path_t* base = kshell_cwd::borrow();
+    swapoff_fixture fx{};
+    int rc = 0;
+    uint32_t order3_seen = 0;
+    uint32_t drained_chunks = 0;
+    uint32_t drained_pages = 0;
+    vm_stat_snapshot vb{};
+    int offrc = 0;
+    const uint64_t free0 = st->free_slots();
+    const uint64_t sw0 = st->swapped_chunks();
+    if (sw0 != 0) {
+        out.print(klog::level::ERROR,
+                  "swapofftest: path mode requires fresh storage (swapped=%llu)\n",
+                  (unsigned long long)sw0);
+        return -EBUSY;
+    }
+
+    rc = swapoff_fixture_prepare(&fx, out);
+    if (rc != 0) goto cleanup;
+    rc = swapoff_verify_pre_state(out, st, fx, free0, sw0);
+    if (rc != 0) goto cleanup;
+    order3_seen = fx.ord3 == 3 ? 1u : 0u;
+    drained_chunks = fx.total_chunks;
+    drained_pages = fx.total_pages;
+
+    /* flags≠0 在路径入口先拒绝且不影响 active storage。 */
+    {
+        const int bfrc = vfs_swapoff(view, {base, path}, 1);
+        if (bfrc != -EINVAL) {
+            out.print(klog::level::ERROR,
+                      "swapofftest: path flags!=0 rc=%d expected -EINVAL\n",
+                      bfrc);
+            rc = -EIO;
+            goto cleanup;
+        }
+        if (!st->is_active() || st->swapped_chunks() != fx.total_chunks ||
+            st->free_slots() + fx.total_pages != free0) {
+            out.print(klog::level::ERROR,
+                      "swapofftest: flags!=0 mutated state\n");
+            rc = -EIO;
+            goto cleanup;
+        }
+    }
+
+    vm_stat_snapshot_read(&vb);
+    offrc = vfs_swapoff(view, {base, path}, 0);
+    if (offrc != 0) {
+        rc = offrc;
+        out.print(klog::level::ERROR,
+                  "swapofftest: vfs_swapoff(%s) failed rc=%d\n", path, offrc);
+        goto cleanup;
+    }
+    /* bdev_swap_swapoff 成功已 delete storage；不得再解引用 st。 */
+    st = nullptr;
+    if (find_active_storage() != nullptr) {
+        out.print(klog::level::ERROR,
+                  "swapofftest: active storage remains after path swapoff\n");
+        rc = -EIO;
+        goto cleanup;
+    }
+    rc = swapoff_verify_global_post(out, vb, fx.total_pages);
+    if (rc != 0) goto cleanup;
+    rc = swapoff_verify_chunks(out, &fx);
+    if (rc != 0) goto cleanup;
+
+    /* 负向：同一路径重复 swapoff → -EINVAL，全局仍空。 */
+    {
+        const int again = vfs_swapoff(view, {base, path}, 0);
+        if (again != -EINVAL) {
+            out.print(klog::level::ERROR,
+                      "swapofftest: repeat path swapoff rc=%d expected "
+                      "-EINVAL\n", again);
+            rc = -EIO;
+            goto cleanup;
+        }
+        rc = swapoff_verify_global_post(out, vb, fx.total_pages);
+        if (rc != 0) goto cleanup;
+    }
+    out.print(klog::level::INFO,
+              "swapofftest: path_entry ok drained_chunks=%u drained_pages=%u "
+              "order3=%u\n",
+              (unsigned)drained_chunks, (unsigned)drained_pages,
+              (unsigned)order3_seen);
+    rt_marker("SWAPOFFTEST_PATH_OK");
+    out.print(klog::level::INFO, "swapofftest: all ok\n");
+    rt_marker("SWAPOFFTEST_ALL_OK");
+    rc = 0;
+
+cleanup:
+    if (rc != 0) {
+        (void)runtime_swapin_all_swapped();
+    }
+    swapoff_fixture_cleanup(&fx);
+    if (rc != 0) {
+        out.print(klog::level::ERROR, "swapofftest: failed rc=%d\n", rc);
+    }
+    return rc;
+}
+
+bool swoff_copy_path(const token_t& tk, char* dst, size_t cap)
+{
+    if (tk.str == nullptr || dst == nullptr || cap == 0) return false;
+    if (tk.len == 0 || tk.len >= cap) return false;
+    for (size_t i = 0; i < tk.len; ++i) dst[i] = tk.str[i];
+    dst[tk.len] = '\0';
+    return true;
+}
+
+int cmd_swapofftest(const line_t* line, exec_log_slice& out)
+{
+    if (line == nullptr || line->token_count == 0 || line->token_count > 2) {
+        out.print(klog::level::ERROR,
+                  "[ERROR] Usage: swapofftest [<path>]\n");
+        return -EINVAL;
+    }
+    if (line->token_count == 1) return runtime_swapoff_engine(out);
+    char path[VFS_PATH_MAX];
+    if (!swoff_copy_path(line->tokens[1], path, sizeof(path))) {
+        out.print(klog::level::ERROR,
+                  "swapofftest: invalid or too long path\n");
+        return -EINVAL;
+    }
+    return runtime_swapoff_path(path, out);
+}
+
 const kshell_v2_cmd_t g_swap_runtime_command_table[] = {
     {"swaptest", "0.2.3 phase5/6 runtime swap/bdev mem_wiring/multi-AS concurrency self-test",
         cmd_swaptest, command_risk_level_t::WARNING, false},
@@ -2790,6 +3816,8 @@ const kshell_v2_cmd_t g_swap_runtime_command_table[] = {
         cmd_kswapdtest, command_risk_level_t::WARNING, false},
     {"swapstress", "0.2.3 phase8 runtime mixed/slot-exhaustion/borrow/concurrency stress self-test",
         cmd_swapstress, command_risk_level_t::WARNING, false},
+    {"swapofftest", "0.2.3 swapoff runtime drain/reuse/path-entry self-test <swapofftest [<path>]>",
+        cmd_swapofftest, command_risk_level_t::WARNING, false},
 };
 
 } // namespace

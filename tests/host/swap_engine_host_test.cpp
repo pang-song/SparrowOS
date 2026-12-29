@@ -9,7 +9,7 @@
 //   · 池耗尽 -EBUSY（瞬时占用）vs 请求超池容量 -ENOMEM；
 //   · 多 interval 跨段自动拆 bio、order>0 多页 chunk、max_hw_bytes 预分段；
 //   · 零堆分配窗口（operator new 计数在 async/wait 期间为 0）；
-//   · swapoff 空 storage 注销/非空或 in-flight 拒绝；area_id 复用。
+//   · swapoff 空 storage 注销 / in-flight 等待耗尽拒绝；area_id 复用。
 
 #include "ummu/chunk.h"
 #include "ummu/host.h"
@@ -1100,24 +1100,17 @@ void test_swapoff_busy_and_area_reuse()
     check(c.state() == ummu::chunk_state::swapped,
           "off: chunk swapped");
 
-    /* 有 SWAPPED chunk 时（阶段 3 不落全量换入扫描）swapoff → -EBUSY 零变化。 */
+    /* 显式换入回 RESIDENT（空 storage 回归；非空全量排干由专属
+     * swapoff_host_test 验收，不再保留“有 SWAPPED 必 -EBUSY”旧断言）。 */
     const uint64_t slot_enc = c.real_address;
-    const uint64_t free_before = e.st->free_slots();
-    check(e.st->swapoff() == -EBUSY, "off: swapoff with swapped chunks -EBUSY");
-    check(e.st->is_active() && e.st->swapped_chunks() == 1 &&
-              e.st->free_slots() == free_before &&
-              c.state() == ummu::chunk_state::swapped &&
-              c.real_address == slot_enc,
-          "off: busy swapoff leaves chunk/slot/counters unchanged");
-    check(global_swap_storages[0] == e.st && e.disk.window_count() == 1,
-          "off: busy swapoff keeps global/window");
-
-    /* 换入后空 storage 才能注销。 */
     swap_bio bi{};
     bi.c = &c; bi.host = &e.host.host; bi.dir = swap_bio_dir::in;
     bi.order = 0; bi.page_state = page_state_t::user_anonymous;
     check(e.st->swapin_async(&bi) == 0 && e.st->swapin_wait(&bi) == 0,
           "off: swapin back resident");
+    check(c.state() == ummu::chunk_state::resident &&
+              c.real_address != slot_enc,
+          "off: chunk restored RESIDENT after swapin");
     check(e.st->swapoff() == 0, "off: empty swapoff after swapin success");
     check(!e.st->is_active() && global_swap_storages[0] == nullptr &&
               e.disk.window_count() == 0,

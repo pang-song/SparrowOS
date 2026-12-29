@@ -1051,6 +1051,72 @@ int vfs_swapon(vfs_view_t* view, const vfs_path_at_t& at, uint64_t flags)
     return rc;
 }
 
+/* ═══════════════════════════ swapoff（0.2.3）═══════════════════════════ */
+
+/* 与 vfs_swapon 同构的两段式：`s_vfs_lock(shared)` 内只做 walk + 单字段
+ * 快照（BLK 的 rdev）或安全取 inode 引用（REG 的 vfs_inode_try_get），锁外
+ * 调后端回调并归还引用（回调可睡眠/等 I/O/FPA，不得持 VFS/自旋锁）。 */
+int vfs_swapoff(vfs_view_t* view, const vfs_path_at_t& at, uint64_t flags)
+{
+    if (view == nullptr || at.path == nullptr || at.path[0] == '\0') {
+        return vfs_err(EINVAL);
+    }
+    if (flags != 0) return vfs_err(EINVAL);
+
+    superblock_t* sb = open_target_sb(view, at.base, at.path);
+    if (!sb) return vfs_err(ENOENT);
+
+    uint32_t rdev = 0;
+    inode_t* reg_ino = nullptr;
+    enum { kOther, kBlk, kReg } kind = kOther;
+    {
+        krwlock_shared_guard g(sb->s_vfs_lock);
+        path_t p{};
+        const int wret = vfs_path_walk(view, at, 0, &p);
+        if (wret != 0) return wret;
+        inode_t* ino = p.dentry ? p.dentry->d_inode : nullptr;
+        if (ino == nullptr) {
+            path_put(p);
+            return vfs_err(ENOENT);
+        }
+
+        if (SPARROW_S_ISBLK(ino->i_mode)) {
+            rdev = ino->i_rdev;   /* 只借节点取 rdev；回调走共享 bdev inode */
+            kind = kBlk;
+        } else if (SPARROW_S_ISREG(ino->i_mode)) {
+            if (!vfs_inode_try_get(ino)) {
+                path_put(p);
+                return vfs_err(ENOENT);
+            }
+            reg_ino = ino;
+            kind = kReg;
+        }
+        path_put(p);
+        if (kind == kOther) return vfs_err(EOPNOTSUPP);
+    }
+
+    if (kind == kBlk) {
+        if (bdev_lookup_inode == nullptr) return vfs_err(ENODEV);
+        inode_t* bino = nullptr;
+        const int lr = bdev_lookup_inode(rdev, &bino);
+        if (lr < 0) return lr;
+        if (bino == nullptr) return vfs_err(ENODEV);
+        const inode_ops* iop = bino->i_op;
+        const int rc = (iop != nullptr && iop->swapoff != nullptr)
+                           ? iop->swapoff(bino, flags)
+                           : vfs_err(EOPNOTSUPP);
+        vfs_inode_put(bino);
+        return rc;
+    }
+
+    const inode_ops* iop = reg_ino->i_op;
+    const int rc = (iop != nullptr && iop->swapoff != nullptr)
+                       ? iop->swapoff(reg_ino, flags)
+                       : vfs_err(EOPNOTSUPP);
+    vfs_inode_put(reg_ino);
+    return rc;
+}
+
 /* ═══════════════════════════════ fsync ═══════════════════════════════════ */
 
 int vfs_fsync(file_t* f)

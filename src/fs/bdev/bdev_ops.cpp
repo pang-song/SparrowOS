@@ -288,7 +288,83 @@ int bdev_swap_swapon(inode_t* ino, uint64_t flags)
         delete stg;
         return rc;
     }
+
+    /* 0.2.3 swapoff：成功后把 storage 指针挂到 entry，供路径 swapoff 定位。
+     * 指针写只在 g_bdev_table_lock 短临界区内；期间不得调 engine/I/O/睡眠。
+     * 复核失败（并发 unregister/重复启用）则回滚空 storage 并返回 -EBUSY，
+     * 不覆盖既有指针、不泄漏。 */
+    bool published = false;
+    {
+        spinlock_interrupt_about_guard g(g_bdev_table_lock);
+        if (!e->unregistering && e->swap_storage == nullptr) {
+            e->swap_storage = stg;
+            published = true;
+        }
+    }
+    if (!published) {
+        const int rrc = stg->swapoff();
+        if (rrc == 0) delete stg;
+        return -static_cast<int>(EBUSY);
+    }
     return 0;
+}
+
+/* ── 0.2.3 swapoff：bdev inode 的 swapoff 回调 ──
+ * 防呆与 bdev_swap_swapon 同几何（inode/flags/entry/disk/whole/LBS/capacity）。
+ * 在 g_bdev_table_lock 内检查 entry 有 swap_storage 且非 busy 后置
+ * swapoff_busy=true（并发 swapoff 得 -EBUSY，未启用/重复得 -EINVAL），放锁调
+ * stg->swapoff()（线程态 IF=1、不持任何锁，可睡眠/I/O/FPA）。返回后锁内清
+ * swapoff_busy：成功则清 entry 指针并锁外 delete stg；失败保留指针可重试。
+ * 调用上下文：VFS vfs_swapoff 路径，持 bdev inode 引用（挡 unregister）。 */
+int bdev_swap_swapoff(inode_t* ino, uint64_t flags)
+{
+    if (ino == nullptr || ino->host.klass != CONTENT_BLOCK) {
+        return -static_cast<int>(EINVAL);
+    }
+    if (flags != 0) return -static_cast<int>(EINVAL);
+    bdev_entry_t* e = bdev_i(ino)->entry;
+    if (e == nullptr || e->disk == nullptr || !e->whole.bound()) {
+        return -static_cast<int>(ENODEV);
+    }
+    const uint32_t lbs = e->lbs;
+    if (lbs == 0 || lbs > 4096u || (4096u % lbs) != 0u) {
+        return -static_cast<int>(EINVAL);
+    }
+    if (e->capacity_bytes < 2ull * swap_header::kPageBytes ||
+        (e->capacity_bytes & (swap_header::kPageBytes - 1u)) != 0) {
+        return -static_cast<int>(EINVAL);
+    }
+
+    swap_storage_t* stg = nullptr;
+    {
+        spinlock_interrupt_about_guard g(g_bdev_table_lock);
+        if (e->unregistering) return -static_cast<int>(EBUSY);
+        if (e->swapoff_busy) return -static_cast<int>(EBUSY);
+        stg = e->swap_storage;
+        if (stg == nullptr) return -static_cast<int>(EINVAL);
+        e->swapoff_busy = true;
+    }
+
+    const int rc = stg->swapoff();
+
+    bool release_stg = false;
+    {
+        spinlock_interrupt_about_guard g(g_bdev_table_lock);
+        e->swapoff_busy = false;
+        if (rc == 0 && e->swap_storage == stg) {
+            e->swap_storage = nullptr;
+            release_stg = true;
+        }
+    }
+    if (release_stg) {
+        delete stg;
+        return 0;
+    }
+    if (rc == 0) {
+        /* 防御性：成功但 entry 指针已被并发改动 = 不变量违约，不二次 delete。 */
+        return -static_cast<int>(EBUSY);
+    }
+    return rc;
 }
 
 } // namespace
@@ -299,6 +375,7 @@ const inode_ops g_bdev_inode_ops = {
     .read_kernel    = bdev_read_kernel,
     .readpage_paddr = bdev_readpage_paddr_entry,
     .swapon         = bdev_swap_swapon,
+    .swapoff        = bdev_swap_swapoff,
 };
 
 const file_ops g_bdev_file_ops = {

@@ -146,6 +146,24 @@ inline int vfs_swapon(vfs_view_t* view, const char* path, uint64_t flags)
     return vfs_swapon(view, at, flags);
 }
 
+/* ── 按路径停用 swap 窗口（0.2.3）──
+ * 与 vfs_swapon 同构：`s_vfs_lock(shared)` 内 walk 并取 rdev / inode 引用，
+ * 锁外调用后端回调（回调可睡眠/做 kblk/FPA）：
+ *   · S_IFBLK 节点：取 i_rdev → weak bdev_lookup_inode(rdev) 取共享 bdev
+ *     inode，再调其 i_op->swapoff；未登记 rdev → -ENODEV；
+ *   · S_IFREG：直接调该 inode 的 i_op->swapoff（tmpfs nullptr →
+ *     -EOPNOTSUPP；swapfile over RavenFS 留后续切片）；
+ *   · 其他类型 → -EOPNOTSUPP；flags 非 0 → -EINVAL；路径不存在 → -ENOENT。
+ * 返回：0 成功；负 errno（路径/参数错误、-ENODEV、-EOPNOTSUPP、后端透传）。
+ * 不停止 kswapd。 */
+int vfs_swapoff(vfs_view_t* view, const vfs_path_at_t& at, uint64_t flags);
+
+inline int vfs_swapoff(vfs_view_t* view, const char* path, uint64_t flags)
+{
+    const vfs_path_at_t at{nullptr, path};
+    return vfs_swapoff(view, at, flags);
+}
+
 /* ── 按路径预分配 / 打洞（M6-1）──
  * 语义（后续 syscall 用 fd 包一层即可）：
  *   · mode 白名单：0、FALLOC_FL_KEEP_SIZE、FALLOC_FL_PUNCH_HOLE|KEEP_SIZE；

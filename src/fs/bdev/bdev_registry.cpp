@@ -32,15 +32,19 @@
 #include "vfs/vfs.h"            /* inode_t / file_t / vfs_file_alloc */
 #include "Scheduler/sleep_sync.h" /* krwlock 完整类型（file/vfs header 可能已含） */
 
+/* ── 全局表锁（外部链接：bdev_ops.cpp 读写 entry 的 swap_storage/
+ * swapoff_busy 时使用同一把锁；声明见 fs/bdev/bdev.h）。常量初始化：
+ * spinlock constexpr UNLOCKED。 ── */
+spinlock_cpp_t g_bdev_table_lock{};
+
 namespace {
 
 inline constexpr uint64_t BDEVFS_MAGIC = 0x62646576ull; /* "bdev" */
 inline constexpr uint32_t BDEVFS_MAX_NAME_LEN = 255u;
 
-/* ── 全局表与锁（常量初始化：指针/计数清零、spinlock constexpr UNLOCKED）── */
+/* ── 全局表（常量初始化：指针/计数清零）── */
 Ktemplats::ListIntrusive<bdev_entry_t, bdev_list_hooks> g_bdev_list{};
 kblk::exported_disk_list_t g_exported_disks{};
-spinlock_cpp_t g_bdev_table_lock{};
 
 /* bdevfs 伪 sb：发布用原子 acquire/release，避免热点读锁。 */
 superblock_t* g_bdevfs_sb = nullptr;
@@ -496,6 +500,13 @@ int bdev_unregister(uint32_t rdev)
         for (auto it = g_bdev_list.begin(); it != g_bdev_list.end(); ++it) {
             if (it->rdev == rdev) {
                 if (it->unregistering) return -static_cast<int>(EBUSY);
+                /* 0.2.3 swapoff：窗口上仍有启用/停用认领的 swap storage 时
+                 * 拒绝注销（与 window_overlaps 双保险；指针读在表锁内，不
+                 * 与 window_lock 嵌套）。与 bdev_swap_swapoff 的认领互斥：
+                 * 置 unregistering 后 swapoff 在表锁内看到它即拒绝。 */
+                if (it->swap_storage != nullptr || it->swapoff_busy) {
+                    return -static_cast<int>(EBUSY);
+                }
                 it->unregistering = true;
                 e = &*it;
                 break;

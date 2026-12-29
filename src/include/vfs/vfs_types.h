@@ -195,6 +195,20 @@ struct inode_ops {
      * -EIO 读盘失败）。FS 防呆（只接受 Linux 兼容 swap 分区，拒绝 RavenFS
      * v2.0/ext/ntfs/btrfs 等）归本回调层，不归 swap 引擎。 */
     int (*swapon)(inode_t* ino, uint64_t flags);
+
+    /* ── 0.2.3 swapoff：停用该 inode 背衬的 swap 窗口 ──
+     * 追加在结构体末尾，保持既有 designated initializer 兼容；nullptr =
+     * 不支持（VFS 翻 -EOPNOTSUPP）。仅块设备（S_IFBLK 节点由 VFS 按 i_rdev
+     * 重定向到共享 bdev inode 后调用其 i_op->swapoff）；swapfile over
+     * RavenFS/tmpfs 留后续切片。
+     * 调用上下文：VFS 路径解析后持有有效 inode 引用、线程态 IF=1、不持任何
+     * VFS/自旋锁（回调可睡眠/等 I/O/做 FPA）；flags 预留必须为 0（否则
+     * -EINVAL）。
+     * 返回：0 成功（全量换入完成、槽全空、全局表/window claim 已注销、
+     * storage 已释放）；负 errno（-EINVAL 未启用/参数非法；-ENOMEM 帧预分配
+     * 不足无状态改动；-EBUSY 在途/并发 swapoff/重试耗尽；-EIO I/O 失败已
+     * 整体回滚；-ENODEV 无块设备窗口）。失败后原 storage 保持可重试。 */
+    int (*swapoff)(inode_t* ino, uint64_t flags);
 };
 
 struct file_ops {

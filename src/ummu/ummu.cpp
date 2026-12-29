@@ -32,6 +32,7 @@
 #include "ummu/ummu.h"
 #include "ummu/chunk_account.h"
 #include "ummu/ensure.h"
+#include "ummu/swap.hpp"   /* swap_decode_area（0.2.3 swapoff 冻结查询前解 area） */
 
 #include <stdint.h>
 #include <cerrno>
@@ -58,6 +59,11 @@ extern "C" int swap_engine_swapin_latched_sync(chunk* c, content_host_t* h,
     __attribute__((weak));
 extern "C" int swap_engine_swapout_latched_sync(chunk* c, content_host_t* h,
                                                 page_state_t ps, uint32_t gen)
+    __attribute__((weak));
+/* 0.2.3 swapoff 冻结查询桥：返回 0 时 *out_swapping 表示该 area 是否正在
+ * swapoff（两次短叶锁 global→storage，互不嵌套）；宿主单测未链接 swap.cpp 时
+ * 弱符号解析为 nullptr → 视为未冻结，保持既有行为。 */
+extern "C" int swap_engine_area_swapping_off(uint8_t area_id, bool* out_swapping)
     __attribute__((weak));
 
 #include "user/user_obs.h"   /* anon 页观测账本（每进程 mem_obs） */
@@ -1465,6 +1471,10 @@ int ummu_host_wait_page_ready(content_host_t* host, uint64_t off)
         chunk* latched = nullptr;
         uint32_t gen = 0;
         bool need_wait = false;
+        /* 候选（SWAPPED && !kOnDma）：冻结查询必须在 host.lock 外做，若未冻结
+         * 再重取 host.lock 复核同一 chunk 并原子拿 latch。 */
+        chunk* candidate = nullptr;
+        uint8_t cand_area = 0xFF;
         /* local_irq_enabled 必须在取 host.lock 之前读：guard 会先关中断，
          * 锁内读到的恒为 IF=0。 */
         const bool if_enabled = local_irq_enabled();
@@ -1489,21 +1499,56 @@ int ummu_host_wait_page_ready(content_host_t* host, uint64_t off)
                     return -EFAULT;   /* writeback_drop 树不应出现 SWAPPED */
                 }
                 if (cur->has_flag(ummu::chunk_flags::kOnDma)) {
-                    need_wait = true; /* 已有换入在途，等赢家完成/失败唤醒 */
+                    need_wait = true; /* 已有换入/swapoff 在途，等完成/失败唤醒 */
                 } else if (cur->real_address == 0) {
                     return -EFAULT;
                 } else if (!if_enabled) {
                     return -EAGAIN;
-                } else if (!chunk_dma_begin(cur, ummu::chunk_state::swapped,
-                                            &gen)) {
-                    need_wait = true;
                 } else {
-                    /* 单赢家：kOnDma latch 在同一 host.lock 临界区原子取得，
-                     * 其余等待者只能看到 on_dma 并睡 page_wait。 */
-                    latched = cur;
+                    candidate = cur;
+                    cand_area = swap_decode_area(cur->real_address);
                 }
             } else {
                 return -EFAULT;
+            }
+        }
+
+        if (candidate != nullptr) {
+            /* swapoff 冻结期不得由 fault 抢 latch 触发 swapin（引擎会以
+             * -EBUSY 拒绝并反复唤醒）；先放 host.lock 查询 area 冻结状态。
+             * 查询只用两把叶锁（global→storage，互不嵌套），不睡眠/不分配。 */
+            bool frozen = false;
+            if (swap_engine_area_swapping_off != nullptr) {
+                bool f = false;
+                if (swap_engine_area_swapping_off(cand_area, &f) == 0 && f) {
+                    frozen = true;
+                }
+            }
+            if (frozen) {
+                need_wait = true;   /* 按循环顶部 snap 睡 page_wait，等 swapoff wake 后重查 */
+            } else {
+                /* 放锁期间 chunk 可能已被换入/换出/摘除或另有人拿 latch：
+                 * 重新持 host.lock 复核同一 chunk 再原子 chunk_dma_begin。
+                 * 失败（状态已变/latch 被抢）回到循环顶部重取 snap 重查。 */
+                bool ok = false;
+                {
+                    spinlock_interrupt_about_guard g(host->lock);
+                    chunk* cur = tree->pages.find(off);
+                    if (cur == nullptr) return 0;
+                    if (cur == candidate &&
+                        cur->state() == ummu::chunk_state::swapped &&
+                        !cur->has_flag(ummu::chunk_flags::kOnDma) &&
+                        cur->real_address != 0 &&
+                        swap_decode_area(cur->real_address) == cand_area &&
+                        chunk_dma_begin(cur, ummu::chunk_state::swapped,
+                                        &gen)) {
+                        /* 单赢家：kOnDma latch 在同一 host.lock 临界区
+                         * 原子取得，其余等待者只能看到 on_dma 并睡 page_wait。 */
+                        latched = cur;
+                        ok = true;
+                    }
+                }
+                if (!ok) continue;
             }
         }
 
@@ -1523,8 +1568,14 @@ int ummu_host_wait_page_ready(content_host_t* host, uint64_t off)
                 rc = -EIO;
             }
             if (rc == 0) continue;   /* 已提交 RESIDENT：重查并交给调用方 pin */
-            /* 失败路径引擎已回滚（保持 SWAPPED/槽/帧释放）并 wake_all；
-             * 返回负 errno（-EIO/-ENOMEM/-EBUSY）。 */
+            if (rc == -EBUSY) {
+                /* swapoff 冻结/瞬时 busy：引擎 wrapper 已清 latch 并
+                 * content_page_wake_all；回到循环顶部重取 snap 重查，若仍冻结
+                 * 会命中上面的 frozen 分支睡 page_wait，而不是当作页错误上抛。 */
+                continue;
+            }
+            /* 真实失败（-EIO/-ENOMEM 等）引擎已回滚（保持 SWAPPED/槽/帧释放）
+             * 并 wake_all；保持原语义上抛。 */
             return rc;
         }
 
@@ -1902,6 +1953,9 @@ int ummu_host_mem_wiring_common(content_host_t* h, uint32_t budget_pages,
                     vm_stat_kswapd_steal_add(pages);
                 } else {
                     if (first_err == 0) first_err = src;
+                    /* -EBUSY 含 swapoff 冻结（swapoff_in_progress）与瞬时忙：
+                     * latched 引擎 wrapper 已清本 chunk latch 并唤醒 page_wait，
+                     * 未占用新槽、chunk 仍 RESIDENT；本树本轮停，kswapd/上层重试。 */
                     if (src == -ENOMEM || src == -EBUSY) break;
                 }
                 continue;
@@ -3515,7 +3569,13 @@ void ummu_proxy_sweep_holes(content_host_t* host)
                 ++examined;
 
                 /* 被 pin / 仍挂 PTE / 被借用 / 在途 busy 的页不许回收，
-                 * 本轮跳过，等状态解除后的下一次 sweep 再判断。 */
+                 * 本轮跳过，等状态解除后的下一次 sweep 再判断。
+                 * busy 含 swapoff Phase1 对 SWAPPED chunk 置的 kOnDma latch：
+                 * 本路径可能处于 IF=0（teardown 扫洞），不得睡眠等待，按冻结
+                 * 口径接受延迟退休——跳过不摘链，记录/槽/帧都留在树里；若竞态
+                 * 下摘链后才在 ummu_chunk_release 看到 deferred_busy，下方会
+                 * 把记录原样插回原 key（fail-closed，不丢槽、不丢帧），待
+                 * swapoff 提交/回滚 wake 后的下一次 sweep/宿主销毁回收。 */
                 if (c.pin_count == 0 && c.map_count == 0 &&
                     c.borrow_count == 0 && !chunk_is_busy(c)) {
                     const bool covered = cover_ok

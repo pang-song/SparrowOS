@@ -49,6 +49,7 @@
 
 struct content_host_t;
 class swap_storage_t;
+struct swap_storage_lookup_access;
 
 /* ── 基本常量 ─────────────────────────────────────────────────────────── */
 
@@ -265,14 +266,24 @@ public:
      *      （try_lock_always_try=0：-EBUSY 有限重试，-ENOMEM 真实不足）；
      *      任何最终失败 → 逆序释放全部已分配帧/元数据/清 latch，chunk 与槽
      *      全部保持不变，返回 -ENOMEM/-EBUSY（上层可有限重试或先触发 kswapd）。
-     *   4. 填好 plan 请求，按小 io_pool 容量分批 submit/wait（无需一次全量
-     *      在途）；全部批次成功前不得修改 chunk.real_address/state，也不得
-     *      归还任何槽（deferred commit）。任一批失败 → 丢弃全部预分配帧、
-     *      清 latch、释放元数据，所有 chunk 保持 SWAPPED、所有槽保持占用。
-     *   5. 全部 I/O 成功后统一提交：逐个 chunk 置 RESIDENT、real_address=
-     *      预分配 paddr、归还槽、wake page_wait；随后对账（槽全空/无在途），
-     *      摘除 global_swap_storages[area_id]，释放引擎资源并置 inactive。
-     *      提交动作是纯内存/锁内且不可失败。
+     *   4. 填好 plan 请求，按小批（batch_cap = max(max_bio_count, 64)）使用
+     *      swapoff 私有临时 bio 原始存储分批 submit/wait（不占用 io_pool、
+     *      不影响回收热路径零分配）；全部批次成功前不得修改
+     *      chunk.real_address/state，也不得归还任何槽（deferred commit）。
+     *      任一批失败 → 排干已提交 bio、丢弃全部预分配帧、清 latch、释放
+     *      元数据，所有 chunk 保持 SWAPPED、所有槽保持占用。
+     *   5. 全部 I/O 成功后统一提交（deferred commit）：先全量复核槽/计数/
+     *      host 树身份与 latch，再逐个 host.lock 内 chunk_dma_end、写
+     *      real_address=paddr、state=RESIDENT、mark_accessed、
+     *      after_swapin_commit；放锁后 storage.lock 内 free_slot、
+     *      in_storage_chunks_--、swap_in_pages_ += slots、pswpin += slots；
+     *      全部提交后按 host 去重、锁外 content_page_wake_all。
+     *   6. 对账（槽全空仅剩槽 0、in_storage_chunks_==0、无在途、BCB/池一致）
+     *      通过后才摘除 global_swap_storages[area_id] 并扣 SwapTotal/SwapFree
+     *      剩余量；等待 global 表 lookup pin 归零后再置 inactive、注销
+     *      gendisk window、释放 plan/batch/io_pool/alloc_engine。提交动作是
+     *      纯内存/锁内且不可失败；失败路径按「清 latch → 解冻 → wake」回滚，
+     *      不摘表、不改 chunk/槽，可重试（Phase6 对账防御失败保持 active 可重试）。
      *
      * 返回：
      *   0        成功，storage 已停用且所有槽已归还/对账通过。
@@ -385,6 +396,8 @@ public:
     int reconcile(struct swap_storage_reconcile* out);
 
 private:
+    friend struct swap_storage_lookup_access;
+
     /*
      * 槽域分配引擎：BCB_fnd_V5 外层包装（不直接暴露给调用方）。
      *   · bitmap 由 swapon 分配/清零，以 order-0 叶子标出
@@ -466,6 +479,9 @@ private:
     bool active_ = false;
     bool swapoff_in_progress = false;
     uint32_t inflight_count_ = 0;       /* 已 latch 但尚未 wait/回滚落地的请求数 */
+    /* 全局表 lookup 保活计数（global_swap_storages_lock 保护）：经全局表取
+     * 裸指针的路径必须 pin/unpin；Phase6 摘表后等待归零再释放/置 inactive。 */
+    uint32_t lookup_refs_ = 0;
 
     /* 保护本 storage 的槽域/池/计数器/状态；不与 host.lock 嵌套，不跨 I/O。 */
     spinlock_cpp_t lock;
@@ -504,3 +520,10 @@ int swap_global_reconcile(struct swap_reconcile_result* out);
  */
 extern swap_storage_t* global_swap_storages[SWAP_MAX_STORAGES];
 extern spinlock_cpp_t global_swap_storages_lock;
+
+/* ── swapoff 冻结查询桥（ummu.cpp 等待/故障路径弱声明使用）──
+ * 查询 area 当前是否处于 swapoff 冻结窗口；内部经全局表 lookup pin 保活，
+ * 两把叶锁（global / storage）不嵌套、不分配、不睡眠。调用方不得持
+ * host.lock / 任何 IF=0 自旋锁。
+ * 返回：0 成功（*out_swapping 写入）；-EINVAL area_id 越界或 out 空。 */
+extern "C" int swap_engine_area_swapping_off(uint8_t area_id, bool* out_swapping);

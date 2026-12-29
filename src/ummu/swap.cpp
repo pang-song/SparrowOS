@@ -21,10 +21,16 @@
 #include "ummu/swap.hpp"
 #include "ummu/host.h"
 #include "ummu/content_tree.h"
+#include "ummu/ummu.h"
 #include "memory/FreePagesAllocator.h"
 #include "memory/vm_stat.h"
 #include "ummu/chunk_account.h"
 #include "memory/main_phyaddr_access_window.h"
+#include "Scheduler/kthread_abi.h"
+#include "util/lock.h"
+#ifdef KERNEL_MODE
+#include "memory/kpoolmemmgr.h"
+#endif
 
 #include <cerrno>
 #include <cstdint>
@@ -38,6 +44,61 @@ static_assert(sizeof(ummu::swap_detail::interval_desc_t) > 0,
 /* ── 全局 storage 表 ─────────────────────────────────────────────────── */
 swap_storage_t* global_swap_storages[SWAP_MAX_STORAGES] = {};
 spinlock_cpp_t global_swap_storages_lock;
+
+/* 全局表 lookup 保活：swap_storage_t 私有 friend（见 swap.hpp）。
+ * lookup_refs_ 只在本锁内增/减；Phase6 摘表后等待归零再置 inactive。 */
+struct swap_storage_lookup_access {
+    static swap_storage_t* pin(uint8_t area_id)
+    {
+        if (area_id >= SWAP_MAX_STORAGES) return nullptr;
+        spinlock_interrupt_about_guard g(global_swap_storages_lock);
+        swap_storage_t* st = global_swap_storages[area_id];
+        if (st != nullptr) ++st->lookup_refs_;
+        return st;
+    }
+
+    static void unpin(swap_storage_t* st)
+    {
+        if (st == nullptr) return;
+        spinlock_interrupt_about_guard g(global_swap_storages_lock);
+        if (st->lookup_refs_ > 0) --st->lookup_refs_;
+    }
+
+    static uint32_t refs(swap_storage_t* st)
+    {
+        if (st == nullptr) return 0;
+        spinlock_interrupt_about_guard g(global_swap_storages_lock);
+        return st->lookup_refs_;
+    }
+
+    static uint32_t pin_all(swap_storage_t** out)
+    {
+        uint32_t n = 0;
+        spinlock_interrupt_about_guard g(global_swap_storages_lock);
+        for (uint32_t i = 0; i < SWAP_MAX_STORAGES; ++i) {
+            swap_storage_t* st = global_swap_storages[i];
+            if (st != nullptr) {
+                ++st->lookup_refs_;
+                out[n++] = st;
+            }
+        }
+        return n;
+    }
+
+    static bool active_unfrozen(swap_storage_t* st)
+    {
+        if (st == nullptr) return false;
+        spinlock_interrupt_about_guard g(st->lock);
+        return st->active_ && !st->swapoff_in_progress;
+    }
+
+    static bool swapping_off(swap_storage_t* st)
+    {
+        if (st == nullptr) return false;
+        spinlock_interrupt_about_guard g(st->lock);
+        return st->swapoff_in_progress;
+    }
+};
 
 namespace {
 
@@ -128,6 +189,56 @@ int prepare_slot0_header(const ummu::swap_detail::interval_desc_t& first)
 done:
     (void)FreePagesAllocator::free(page, kSlotBytes, /*exact=*/true);
     return ret;
+}
+
+/* ── swapoff 私有 plan / 批次元数据（仅管理员线程 swapoff() 使用）────────
+ * 全部一次性堆分配，不进入 storage io_pool；不改变回收热路径零分配前提。 */
+struct swapoff_plan_item {
+    swap_bio bio{};
+    uint64_t tree_off = 0;   /* chunk 在 content_tree.pages 中的起始字节偏移 */
+    uint64_t slots = 0;      /* 1ull << order */
+    uint8_t  stage = 0;      /* 0=empty 1=latched 2=frames_ready 3=io_done 4=committed */
+};
+
+struct swapoff_batch_ctx {
+    uint64_t*   raw_words = nullptr; /* 私有 bio 原始存储（uint64_t 数组） */
+    kblk::bio*  raw_bios = nullptr;  /* 指向 raw_words 的 bio 存储视图 */
+    kblk::bio** bio_ptrs = nullptr;  /* 单批 bio 指针表 */
+    uint32_t    bio_cap = 0;         /* 单批最大 bio 数 */
+};
+
+constexpr uint32_t kSwapoffDrainMaxAttempts = 200000;
+constexpr uint32_t kSwapoffMaxStablePasses = 8;
+constexpr uint32_t kSwapoffBatchTargetBios = 64;
+constexpr uint32_t kSwapoffFpaBusyRetries = 8;
+constexpr uint64_t kSwapoffFreeMarginBytes = 1ull << 20;
+
+/* swapoff Phase1/Phase2 元数据分配：必须是可失败返回 nullptr 的非 panic 路径。
+ *   · 内核：直接走 __wrapped_heap_alloc（kpoolmemmgr 失败返负 errno，不 panic；
+ *     全局 operator new 在 OOM 时 panic，无法支撑 -ENOMEM 回滚契约）；
+ *   · 宿主测试：直接标量 ::operator new(bytes)（测试替换全局 operator new
+ *     注入 nullptr），配对 ::operator delete。 */
+void* swapoff_meta_alloc(uint64_t bytes)
+{
+    if (bytes == 0) return nullptr;
+#ifdef KERNEL_MODE
+    void* p = nullptr;
+    const int rc = __wrapped_heap_alloc(bytes, &p, default_flags);
+    if (rc < 0 || p == nullptr) return nullptr;
+    return p;
+#else
+    return ::operator new(static_cast<size_t>(bytes));
+#endif
+}
+
+void swapoff_meta_free(void* p)
+{
+    if (p == nullptr) return;
+#ifdef KERNEL_MODE
+    __wrapped_heap_free(p);
+#else
+    ::operator delete(p);
+#endif
 }
 
 } // namespace
@@ -249,13 +360,11 @@ extern "C" int swap_engine_release_slot_for_area(uint8_t area_id, uint8_t order,
                                                  uint64_t base_slot)
 {
     if (area_id >= SWAP_MAX_STORAGES) return -EINVAL;
-    swap_storage_t* st = nullptr;
-    {
-        spinlock_interrupt_about_guard g(global_swap_storages_lock);
-        st = global_swap_storages[area_id];
-    }
+    swap_storage_t* st = swap_storage_lookup_access::pin(area_id);
     if (st == nullptr) return -ENODEV;
-    return st->release_swapped_slot(order, base_slot);
+    const int rc = st->release_swapped_slot(order, base_slot);
+    swap_storage_lookup_access::unpin(st);
+    return rc;
 }
 
 void swap_storage_t::status_snapshot(swap_storage_status_t* out)
@@ -321,20 +430,14 @@ int swap_global_reconcile(swap_reconcile_result* out)
     *out = swap_reconcile_result{};
 
     swap_storage_t* ptrs[SWAP_MAX_STORAGES] = {};
-    uint32_t total = 0;
-    {
-        spinlock_interrupt_about_guard g(global_swap_storages_lock);
-        for (uint32_t i = 0; i < SWAP_MAX_STORAGES; ++i) {
-            if (global_swap_storages[i] != nullptr)
-                ptrs[total++] = global_swap_storages[i];
-        }
-    }
+    const uint32_t total = swap_storage_lookup_access::pin_all(ptrs);
 
     bool all_slot_ok = true;
     bool all_bcb_ok = true;
     for (uint32_t i = 0; i < total; ++i) {
         swap_storage_reconcile sr{};
         const int rc = ptrs[i]->reconcile(&sr);
+        swap_storage_lookup_access::unpin(ptrs[i]);
         if (rc != 0) continue;
         ++out->active_storages;
         out->total_slots += sr.total_slots;
@@ -379,21 +482,17 @@ int swap_global_status_snapshot(swap_storage_status_t* out, uint32_t cap,
     *out_count = 0;
 
     swap_storage_t* ptrs[SWAP_MAX_STORAGES] = {};
-    uint32_t total = 0;
-    {
-        spinlock_interrupt_about_guard g(global_swap_storages_lock);
-        for (uint32_t i = 0; i < SWAP_MAX_STORAGES; ++i) {
-            if (global_swap_storages[i] != nullptr)
-                ptrs[total++] = global_swap_storages[i];
-        }
-    }
+    const uint32_t total = swap_storage_lookup_access::pin_all(ptrs);
 
     uint32_t written = 0;
     for (uint32_t i = 0; i < total; ++i) {
         swap_storage_status_t st{};
         ptrs[i]->status_snapshot(&st);
+        swap_storage_lookup_access::unpin(ptrs[i]);
         if (!st.active) continue;
         if (written >= cap) {
+            for (uint32_t j = i + 1; j < total; ++j)
+                swap_storage_lookup_access::unpin(ptrs[j]);
             *out_count = written;
             return -ENOSPC;
         }
@@ -749,6 +848,7 @@ int swap_storage_t::swapon(const Ktemplats::list_doubly<swap_interval_t>& swap_i
         {
             spinlock_interrupt_about_guard g(global_swap_storages_lock);
             if (global_swap_storages[id] == nullptr) {
+                lookup_refs_ = 0; /* 新发布实例无旧 lookup 持有者 */
                 global_swap_storages[id] = this;
                 /* R5：登记成功才对全局 SwapTotal/SwapFree 入账
                  * （SwapTotal 不含保留头槽 0，与 free_slots_ 同口径）。 */
@@ -774,33 +874,723 @@ int swap_storage_t::swapon(const Ktemplats::list_doubly<swap_interval_t>& swap_i
     return 0;
 }
 
-/* ── swapoff（阶段 3：空 storage 注销路径；全量换入排干后续阶段）────── */
-
+/* ── swapoff：swap_engine.md §6 全量排干 Phase 0-6 ───────────────────────
+ * 错误集合：0 / -EINVAL（未 active）/ -ENOMEM（预分配真实不足）/ -EIO（I/O
+ * 或内部不一致）/ -EBUSY（并发 swapoff、在途排干/扫描重试耗尽、计数不一致）。
+ * 失败 Phase0-5 整体回滚：先清全部 latch → 解冻 → 锁外 wake → 逆序释放帧
+ * 与元数据；chunk/槽/real_address/vm_stat 零变化，可重试。
+ * 锁纪律：host.lock / storage.lock / global 表锁 / window_lock 互不嵌套；
+ * chunk_dma_* 仅在 host.lock 内；FPA / kblk I/O / 元数据分配 / yield / wake
+ * 全部在无自旋锁、IF=1 下执行。 */
 int swap_storage_t::swapoff()
 {
-    ummu::swap_detail::interval_desc_t* ivs = nullptr;
-    kblk::gendisk_window_reg* wins = nullptr;
+    if (!local_irq_enabled()) return -EBUSY;
+
+    swapoff_plan_item* plan = nullptr;
+    content_host_t** held = nullptr;
+    swapoff_batch_ctx batch{};
     uint32_t count = 0;
-    uint8_t id = 0xFF;
-    uint64_t off_total_usable = 0;
-    uint64_t off_free_slots = 0;
+    uint32_t held_count = 0;
+    uint32_t plan_cap = 0;
+    uint64_t snapshot = 0;
+    uint8_t area = 0xFF;
+    uint64_t total_pages = 0;
+    uint64_t usable = 0;
+
+    auto free_meta = [&]() {
+        if (plan != nullptr) {
+            for (uint32_t i = 0; i < plan_cap; ++i)
+                plan[i].~swapoff_plan_item();
+        }
+        swapoff_meta_free(plan);
+        plan = nullptr;
+        plan_cap = 0;
+        swapoff_meta_free(held);
+        held = nullptr;
+        swapoff_meta_free(batch.bio_ptrs);
+        batch.bio_ptrs = nullptr;
+        swapoff_meta_free(batch.raw_words);
+        batch.raw_words = nullptr;
+        batch.raw_bios = nullptr;
+        batch.bio_cap = 0;
+    };
+
+    auto wake_live_excluding = [&](content_host_t* const* exclude,
+                                   uint32_t exclude_count) {
+        ummu_tree_cursor cur{};
+        ummu_tree_cursor_reset(&cur);
+        for (;;) {
+            content_host_t* hs[8];
+            uint32_t n = 0;
+            bool done = false;
+            const int src = ummu_tree_registry_scan(&cur, hs, 8, &n, &done);
+            if (src < 0) break;
+            for (uint32_t i = 0; i < n; ++i) {
+                content_host_t* h = hs[i];
+                bool skip = false;
+                if (exclude != nullptr) {
+                    for (uint32_t k = 0; k < exclude_count; ++k) {
+                        if (exclude[k] == h) { skip = true; break; }
+                    }
+                }
+                if (!skip) content_page_wake_all(content_host_tree(h));
+                (void)ummu_host_put(h);
+            }
+            if (done) break;
+        }
+    };
+
+    /* 统一回滚（Phase0-5 任意失败 / Phase5 防御性部分失败）：
+     * 清未提交项 poll 的 latch → 解冻 → wake（held 去重 + 必要时全局活树）
+     * → 逆序释放未提交换入帧 → 归还 held 引用 → 释放 plan/held/batch。
+     * stage==4 的已提交项（理论不可达）不释放帧。 */
+    auto rollback_all = [&](bool collection_complete) {
+        for (uint32_t i = 0; i < count; ++i) {
+            swapoff_plan_item& it = plan[i];
+            if (it.stage >= 1 && it.stage < 4 && it.bio.c != nullptr &&
+                it.bio.host != nullptr) {
+                spinlock_interrupt_about_guard g(it.bio.host->lock);
+                if (it.bio.c->state() == ummu::chunk_state::swapped &&
+                    it.bio.c->has_flag(ummu::chunk_flags::kOnDma) &&
+                    it.bio.c->dma_gen == it.bio.dma_gen) {
+                    (void)chunk_dma_end(it.bio.c, it.bio.dma_gen);
+                }
+            }
+        }
+        {
+            spinlock_interrupt_about_guard g(lock);
+            swapoff_in_progress = false;
+        }
+        for (uint32_t i = 0; i < held_count; ++i)
+            content_page_wake_all(content_host_tree(held[i]));
+        if (!collection_complete)
+            wake_live_excluding(held, held_count);
+        for (int32_t i = static_cast<int32_t>(count) - 1; i >= 0; --i) {
+            swapoff_plan_item& it = plan[i];
+            if (it.stage >= 2 && it.stage < 4 && it.bio.paddr != 0) {
+                (void)FreePagesAllocator::free(it.bio.paddr,
+                                               order_bytes(it.bio.order),
+                                               /*exact=*/true);
+                it.bio.paddr = 0;
+            }
+        }
+        for (uint32_t i = 0; i < held_count; ++i) {
+            (void)ummu_host_put(held[i]);
+            held[i] = nullptr;
+        }
+        held_count = 0;
+        free_meta();
+    };
+
+    auto reconcile_locked = [this](swap_storage_reconcile* out) {
+        *out = swap_storage_reconcile{};
+        out->area_id = area_id_;
+        out->total_slots = pages_count_;
+        out->usable_slots = pages_count_ > 0 ? pages_count_ - 1 : 0;
+        out->free_slots = free_slots_;
+        out->swapped_chunks = in_storage_chunks_;
+        out->swap_in_pages = swap_in_pages_;
+        out->swap_out_pages = swap_out_pages_;
+        out->inflight = inflight_count_;
+
+        uint64_t calc = 0;
+        const uint8_t max_ord = alloc_engine.fnd.get_max_order();
+        for (uint8_t o = 0; o <= max_ord && o < 65; ++o)
+            calc += alloc_engine.fnd.get_free_count(o) << o;
+        out->bcb_free_slots = calc;
+        out->bcb_valid = (alloc_engine.fnd.btree_validation() == 0);
+
+        uint64_t used_pool = 0;
+        if (io_pool.slot_bitmap != nullptr) {
+            for (uint32_t i = 0; i < io_pool.bio_pool_size; ++i) {
+                if (pool_bit_get(io_pool.slot_bitmap, i)) ++used_pool;
+            }
+        }
+        out->io_pool_used = used_pool;
+
+        const uint64_t used_slots =
+            out->usable_slots >= out->free_slots
+                ? out->usable_slots - out->free_slots : 0;
+        bool ok = out->bcb_valid && (out->free_slots == out->bcb_free_slots) &&
+                  (out->swapped_chunks <= used_slots) &&
+                  (out->free_slots <= out->usable_slots);
+        if (out->inflight == 0 && used_pool != 0) ok = false;
+        if (out->inflight > 0 && used_pool < out->inflight) ok = false;
+        out->slot_ok = ok;
+    };
+
+    /* ── Phase 0：冻结 + 排干在途请求 ─────────────────────────────── */
     {
         spinlock_interrupt_about_guard g(lock);
         if (!active_) return -EINVAL;
         if (swapoff_in_progress) return -EBUSY;
         swapoff_in_progress = true;
-        if (in_storage_chunks_ != 0 || inflight_count_ != 0) {
-            /* 0.2.3 阶段 3 不落全量换入扫描/延迟提交（执行计划阶段 3 明确
-             * swapoff 暂不支持）；保持 chunk/槽/帧零变化，冻结失败后解冻。 */
-            swapoff_in_progress = false;
+        area = area_id_;
+        total_pages = pages_count_;
+        usable = pages_count_ > 0 ? pages_count_ - 1 : 0;
+    }
+
+    for (uint32_t i = 0;; ++i) {
+        uint32_t inflight = 0;
+        {
+            spinlock_interrupt_about_guard g(lock);
+            inflight = inflight_count_;
+        }
+        if (inflight == 0) break;
+        if (i >= kSwapoffDrainMaxAttempts) {
+            rollback_all(false);
             return -EBUSY;
         }
-        active_ = false;
-        id = area_id_;
-        area_id_ = 0xFF;
-        off_total_usable = pages_count_ > 0 ? pages_count_ - 1 : 0;
-        off_free_slots = free_slots_;
-        count = intervals_count;
+        if (local_irq_enabled()) kthread_yield();
+    }
+
+    /* ── Phase 1：快照 / 一次性元数据 / 扫描锁存直到稳定 ───────────── */
+    {
+        spinlock_interrupt_about_guard g(lock);
+        snapshot = in_storage_chunks_;
+    }
+    if (snapshot > 0) {
+        if (snapshot > UINT32_MAX) {
+            rollback_all(false);
+            return -EBUSY;
+        }
+        const uint32_t cap = static_cast<uint32_t>(snapshot);
+        void* const plan_raw = swapoff_meta_alloc(
+            static_cast<uint64_t>(cap) * sizeof(swapoff_plan_item));
+        void* const held_raw =
+            plan_raw != nullptr
+                ? swapoff_meta_alloc(static_cast<uint64_t>(cap) *
+                                     sizeof(content_host_t*))
+                : nullptr;
+        if (plan_raw == nullptr || held_raw == nullptr) {
+            swapoff_meta_free(plan_raw);
+            swapoff_meta_free(held_raw);
+            rollback_all(false);
+            return -ENOMEM;
+        }
+        plan = static_cast<swapoff_plan_item*>(plan_raw);
+        plan_cap = cap;
+        for (uint32_t i = 0; i < cap; ++i)
+            new (&plan[i]) swapoff_plan_item();
+        held = static_cast<content_host_t**>(held_raw);
+        for (uint32_t i = 0; i < cap; ++i)
+            held[i] = nullptr;
+    }
+
+    auto plan_contains = [&](const chunk* c) -> bool {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (plan[i].bio.c == c) return true;
+        }
+        return false;
+    };
+
+    bool stable = false;
+    for (uint32_t pass = 0; pass < kSwapoffMaxStablePasses; ++pass) {
+        uint32_t added = 0;
+        bool pending_busy = false;
+        int plan_error = 0;
+        ummu_tree_cursor cur{};
+        ummu_tree_cursor_reset(&cur);
+        for (;;) {
+            content_host_t* hosts[8];
+            uint32_t n = 0;
+            bool done = false;
+            const int src = ummu_tree_registry_scan(&cur, hosts, 8, &n, &done);
+            if (src < 0) {
+                plan_error = -EIO;
+                break;
+            }
+            for (uint32_t i = 0; i < n; ++i) {
+                content_host_t* h = hosts[i];
+                bool took_any = false;
+                if (plan_error == 0) {
+                    content_tree* tree = content_host_tree(h);
+                    spinlock_interrupt_about_guard g(h->lock);
+                    tree->pages.for_each([&](uint64_t off, chunk& c) -> bool {
+                        if (c.state() != ummu::chunk_state::swapped) return true;
+                        if (swap_decode_area(c.real_address) != area) return true;
+                        if (plan_contains(&c)) return true;
+                        if (c.has_flag(ummu::chunk_flags::kOnDma) ||
+                            c.pin_count != 0 || c.map_count != 0 ||
+                            c.borrow_count != 0) {
+                            pending_busy = true;
+                            return true;
+                        }
+                        if (count >= snapshot) {
+                            plan_error = -EBUSY;
+                            return false;
+                        }
+                        const uint8_t ord = c.order();
+                        if (!valid_order(ord) || c.real_address == 0) {
+                            plan_error = -EIO;
+                            return false;
+                        }
+                        const uint64_t base = swap_decode_base_slot(c.real_address);
+                        const uint64_t slots = 1ull << ord;
+                        if (base == 0 || base > total_pages ||
+                            slots > total_pages - base ||
+                            (base & (slots - 1)) != 0 ||
+                            c.real_address != swap_encode_slot(area, base)) {
+                            plan_error = -EIO;
+                            return false;
+                        }
+                        uint32_t gen = 0;
+                        if (!chunk_dma_begin(&c, ummu::chunk_state::swapped,
+                                             &gen)) {
+                            pending_busy = true;
+                            return true;
+                        }
+                        swapoff_plan_item& it = plan[count++];
+                        it.tree_off = off;
+                        it.slots = slots;
+                        it.stage = 1;
+                        it.bio.c = &c;
+                        it.bio.host = h;
+                        it.bio.dir = swap_bio_dir::in;
+                        it.bio.order = ord;
+                        it.bio.page_state = h->page_state;
+                        it.bio.owner = this;
+                        it.bio.phase = swap_bio_phase::idle;
+                        it.bio.base_slot = base;
+                        it.bio.paddr = 0;
+                        it.bio.bio_count = 0;
+                        it.bio.submitted = 0;
+                        it.bio.dma_gen = gen;
+                        it.bio.status = 0;
+                        it.bio.bios = nullptr;
+                        it.bio.io_token = nullptr;
+                        took_any = true;
+                        ++added;
+                        return true;
+                    });
+                }
+                if (took_any) {
+                    bool dup = false;
+                    for (uint32_t k = 0; k < held_count; ++k) {
+                        if (held[k] == h) { dup = true; break; }
+                    }
+                    if (!dup) held[held_count++] = h;
+                    else (void)ummu_host_put(h);
+                } else {
+                    (void)ummu_host_put(h);
+                }
+                if (plan_error != 0) {
+                    for (uint32_t k = i + 1; k < n; ++k)
+                        (void)ummu_host_put(hosts[k]);
+                    break;
+                }
+            }
+            if (plan_error != 0) break;
+            if (done) break;
+        }
+        if (plan_error != 0) {
+            const int rc = plan_error;
+            rollback_all(false);
+            return rc;
+        }
+        if (added == 0 && !pending_busy) {
+            bool inflight_zero = false;
+            {
+                spinlock_interrupt_about_guard g(lock);
+                inflight_zero = (inflight_count_ == 0);
+            }
+            if (inflight_zero) {
+                stable = true;
+                break;
+            }
+        }
+        if (pass + 1 == kSwapoffMaxStablePasses) {
+            rollback_all(false);
+            return -EBUSY;
+        }
+        if (local_irq_enabled()) kthread_yield();
+    }
+    if (!stable) {
+        rollback_all(false);
+        return -EBUSY;
+    }
+
+    /* 计数/槽账/BCB 对账 */
+    uint64_t plan_slots = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (plan_slots > UINT64_MAX - plan[i].slots) {
+            rollback_all(true);
+            return -EIO;
+        }
+        plan_slots += plan[i].slots;
+    }
+    int acct_rc = 0;
+    {
+        spinlock_interrupt_about_guard g(lock);
+        if (inflight_count_ != 0 || in_storage_chunks_ != count) {
+            acct_rc = -EBUSY;
+        } else if (free_slots_ > usable) {
+            acct_rc = -EIO;
+        } else if (usable - free_slots_ != plan_slots) {
+            acct_rc = -EBUSY;
+        } else {
+            swap_storage_reconcile sr{};
+            reconcile_locked(&sr);
+            if (!sr.bcb_valid || sr.bcb_free_slots != free_slots_)
+                acct_rc = -EIO;
+        }
+    }
+    if (acct_rc != 0) {
+        rollback_all(true);
+        return acct_rc;
+    }
+
+    /* latch 建立后按 host 去重、锁外 IF=1 唤醒：让已在等待的 fault/释放
+     * 重新检查 SWAPPED+kOnDma（序数法不丢唤醒；提交/回滚还会再次 wake）。 */
+    for (uint32_t i = 0; i < held_count; ++i)
+        content_page_wake_all(content_host_tree(held[i]));
+
+    /* ── Phase 2：预算 / early reject / order 降序 / 私有 batch 存储 ── */
+    if (count > 0) {
+        uint64_t need_bytes = 0;
+        uint32_t max_bio = 0;
+        int prep_rc = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            swapoff_plan_item& it = plan[i];
+            const uint64_t bytes = order_bytes(it.bio.order);
+            if (need_bytes > UINT64_MAX - bytes) {
+                prep_rc = -ENOMEM;
+                break;
+            }
+            need_bytes += bytes;
+            uint32_t nb = 0;
+            const int crc = ummu::swap_detail::count_bios(
+                intervals, intervals_count, it.bio.base_slot, it.bio.order, &nb);
+            if (crc != 0 || nb == 0) {
+                prep_rc = -EIO;
+                break;
+            }
+            it.bio.bio_count = nb;
+            if (nb > max_bio) max_bio = nb;
+        }
+        if (prep_rc != 0) {
+            rollback_all(true);
+            return prep_rc;
+        }
+        uint64_t required = need_bytes;
+        if (required > UINT64_MAX - kSwapoffFreeMarginBytes)
+            required = UINT64_MAX;
+        else
+            required += kSwapoffFreeMarginBytes;
+        if (FreePagesAllocator::get_free_bytes() < required) {
+            rollback_all(true);
+            return -ENOMEM;
+        }
+
+        /* 原地 heapsort（min-heap + 尾部提取）：按 order 降序（O(n log n)，
+         * 零额外分配）。min-heap 每次把最小 order 换到尾部，最终 plan[0]
+         * 为最大 order（order3 → order0）。 */
+        auto swap_item = [&](uint32_t a, uint32_t b) {
+            if (a == b) return;
+            swapoff_plan_item tmp = plan[a];
+            plan[a] = plan[b];
+            plan[b] = tmp;
+        };
+        auto sift_down = [&](uint32_t root, uint32_t end) {
+            for (;;) {
+                uint32_t child = root * 2u + 1u;
+                if (child >= end) break;
+                if (child + 1u < end &&
+                    plan[child].bio.order > plan[child + 1u].bio.order)
+                    ++child;
+                if (plan[root].bio.order <= plan[child].bio.order) break;
+                swap_item(root, child);
+                root = child;
+            }
+        };
+        for (int32_t start = static_cast<int32_t>(count / 2) - 1;
+             start >= 0; --start)
+            sift_down(static_cast<uint32_t>(start), count);
+        for (uint32_t end = count; end > 1; --end) {
+            swap_item(0, end - 1);
+            sift_down(0, end - 1);
+        }
+
+        uint32_t batch_cap = max_bio > kSwapoffBatchTargetBios
+                                 ? max_bio : kSwapoffBatchTargetBios;
+        uint64_t raw_bytes =
+            static_cast<uint64_t>(batch_cap) * sizeof(kblk::bio);
+        if (raw_bytes == 0 || raw_bytes > UINT64_MAX - 7ull) {
+            rollback_all(true);
+            return -ENOMEM;
+        }
+        const uint64_t words = (raw_bytes + 7ull) >> 3;
+        batch.bio_cap = batch_cap;
+        void* const raw_words_raw =
+            swapoff_meta_alloc(words * sizeof(uint64_t));
+        void* const bio_ptrs_raw =
+            raw_words_raw != nullptr
+                ? swapoff_meta_alloc(static_cast<uint64_t>(batch_cap) *
+                                     sizeof(kblk::bio*))
+                : nullptr;
+        if (raw_words_raw == nullptr || bio_ptrs_raw == nullptr) {
+            swapoff_meta_free(raw_words_raw);
+            swapoff_meta_free(bio_ptrs_raw);
+            rollback_all(true);
+            return -ENOMEM;
+        }
+        batch.raw_words = static_cast<uint64_t*>(raw_words_raw);
+        batch.raw_bios = reinterpret_cast<kblk::bio*>(batch.raw_words);
+        batch.bio_ptrs = static_cast<kblk::bio**>(bio_ptrs_raw);
+        for (uint32_t i = 0; i < batch_cap; ++i)
+            batch.bio_ptrs[i] = nullptr;
+    }
+
+    /* ── Phase 3：FPA exact 全量预分配（order 降序）────────────────── */
+    for (uint32_t i = 0; i < count; ++i) {
+        swapoff_plan_item& it = plan[i];
+        const uint64_t bytes = order_bytes(it.bio.order);
+        int arc = -EBUSY;
+        for (uint32_t t = 0; t < kSwapoffFpaBusyRetries; ++t) {
+            phyaddr_t pa = 0;
+            arc = FreePagesAllocator::alloc(bytes, BUDDY_ALLOC_EXACT,
+                                            it.bio.page_state, &pa);
+            if (arc == 0 && pa != 0) {
+                it.bio.paddr = pa;
+                it.stage = 2;
+                arc = 0;
+                break;
+            }
+            if (arc == 0) arc = -ENOMEM;
+            if (arc != -EBUSY) break;
+            if (local_irq_enabled()) kthread_yield();
+        }
+        if (it.stage != 2) {
+            rollback_all(true);
+            return (arc == -EBUSY) ? -EBUSY : -ENOMEM;
+        }
+    }
+
+    /* ── Phase 4：私有 batch bio 分批 submit/wait（不占 io_pool）───── */
+    {
+        uint32_t idx = 0;
+        while (idx < count) {
+            uint32_t b_end = idx;
+            uint32_t used_bios = 0;
+            while (b_end < count &&
+                   used_bios + plan[b_end].bio.bio_count <= batch.bio_cap) {
+                used_bios += plan[b_end].bio.bio_count;
+                ++b_end;
+            }
+            if (b_end == idx) {
+                rollback_all(true);
+                return -EIO;
+            }
+
+            uint32_t slot_cursor = 0;
+            uint32_t submitted_end = idx;
+            int first_err = 0;
+            for (uint32_t j = idx; j < b_end; ++j) {
+                swapoff_plan_item& it = plan[j];
+                const uint32_t orig_count = it.bio.bio_count;
+                for (uint32_t k = 0; k < orig_count; ++k)
+                    batch.bio_ptrs[slot_cursor + k] =
+                        &batch.raw_bios[slot_cursor + k];
+                it.bio.bios = &batch.bio_ptrs[slot_cursor];
+                it.bio.io_token = nullptr;
+                it.bio.owner = this;
+                it.bio.dir = swap_bio_dir::in;
+                it.bio.phase = swap_bio_phase::prepared;
+                it.bio.submitted = 0;
+                it.bio.status = 0;
+                const int s = submit_all_(&it.bio);
+                if (s != 0) {
+                    destroy_bios_(&it.bio);
+                    it.bio.phase = swap_bio_phase::failed;
+                    it.bio.status = s;
+                    first_err = s;
+                    break;
+                }
+                it.bio.phase = swap_bio_phase::submitted;
+                ++submitted_end;
+                slot_cursor += orig_count;
+            }
+
+            for (uint32_t j = idx; j < submitted_end; ++j) {
+                swapoff_plan_item& it = plan[j];
+                const int w = wait_all_(&it.bio);
+                destroy_bios_(&it.bio);
+                if (w != 0) {
+                    it.bio.phase = swap_bio_phase::failed;
+                    it.bio.status = w;
+                    if (first_err == 0) first_err = w;
+                } else {
+                    it.bio.phase = swap_bio_phase::done;
+                    it.bio.status = 0;
+                    if (first_err == 0) it.stage = 3;
+                }
+            }
+            if (first_err != 0) {
+                rollback_all(true);
+                return -EIO;
+            }
+            idx = b_end;
+        }
+    }
+
+    /* ── Phase 5：pre-commit 全量复核 → deferred commit → wake ─────── */
+    int pre_rc = 0;
+    {
+        spinlock_interrupt_about_guard g(lock);
+        if (inflight_count_ != 0 || in_storage_chunks_ != count) {
+            pre_rc = -EBUSY;
+        } else if (free_slots_ > usable || usable - free_slots_ != plan_slots) {
+            pre_rc = -EIO;
+        } else {
+            for (uint32_t i = 0; i < count; ++i) {
+                const swapoff_plan_item& it = plan[i];
+                const uint8_t ord = it.bio.order;
+                const uint64_t base = it.bio.base_slot;
+                if (ord > alloc_engine.model_order || base == 0 ||
+                    base > pages_count_ || it.slots > pages_count_ - base ||
+                    (base & (it.slots - 1)) != 0 ||
+                    alloc_engine.fnd.is_free(ord, base >> ord) ||
+                    !alloc_engine.fnd.can_return_block(ord, base >> ord)) {
+                    pre_rc = -EIO;
+                    break;
+                }
+            }
+            if (pre_rc == 0) {
+                swap_storage_reconcile sr{};
+                reconcile_locked(&sr);
+                if (!sr.bcb_valid || sr.bcb_free_slots != free_slots_)
+                    pre_rc = -EIO;
+            }
+        }
+    }
+    if (pre_rc == 0) {
+        for (uint32_t i = 0; i < count; ++i) {
+            const swapoff_plan_item& it = plan[i];
+            content_host_t* h = it.bio.host;
+            chunk* c = it.bio.c;
+            bool ok = false;
+            {
+                spinlock_interrupt_about_guard g(h->lock);
+                content_tree* tree = content_host_tree(h);
+                uint64_t found_off = 0;
+                chunk* found = tree->pages.find_with_key(it.tree_off,
+                                                         &found_off);
+                if (found == c && found_off == it.tree_off &&
+                    c->state() == ummu::chunk_state::swapped &&
+                    c->has_flag(ummu::chunk_flags::kOnDma) &&
+                    c->dma_gen == it.bio.dma_gen &&
+                    c->pin_count == 1 && c->map_count == 0 &&
+                    c->borrow_count == 0 && c->order() == it.bio.order &&
+                    swap_decode_area(c->real_address) == area &&
+                    swap_decode_base_slot(c->real_address) == it.bio.base_slot)
+                    ok = true;
+            }
+            if (!ok) {
+                pre_rc = -EIO;
+                break;
+            }
+        }
+    }
+    if (pre_rc != 0) {
+        rollback_all(true);
+        return pre_rc;
+    }
+
+    int commit_rc = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        swapoff_plan_item& it = plan[i];
+        content_host_t* h = it.bio.host;
+        chunk* c = it.bio.c;
+        bool committed = false;
+        {
+            spinlock_interrupt_about_guard g(h->lock);
+            if (c->state() == ummu::chunk_state::swapped &&
+                c->has_flag(ummu::chunk_flags::kOnDma) &&
+                c->dma_gen == it.bio.dma_gen &&
+                c->pin_count == 1 && c->map_count == 0 &&
+                c->borrow_count == 0 &&
+                swap_decode_area(c->real_address) == area &&
+                swap_decode_base_slot(c->real_address) == it.bio.base_slot) {
+                if (chunk_dma_end(c, it.bio.dma_gen)) {
+                    c->real_address = it.bio.paddr;
+                    c->set_state(ummu::chunk_state::resident);
+                    chunk_mark_accessed(c);
+                    ummu::chunk_account::after_swapin_commit(h->klass, c);
+                    committed = true;
+                }
+            }
+        }
+        if (!committed) {
+            commit_rc = -EIO;
+            break;
+        }
+        int frc = 0;
+        {
+            spinlock_interrupt_about_guard g(lock);
+            frc = free_slot(it.bio.order, it.bio.base_slot);
+            if (frc == 0) {
+                if (in_storage_chunks_ > 0) --in_storage_chunks_;
+                swap_in_pages_ += it.slots;
+                vm_stat_pswpin_add(it.slots);
+            }
+        }
+        it.stage = 4;
+        it.bio.phase = swap_bio_phase::done;
+        it.bio.status = 0;
+        if (frc != 0) {
+            commit_rc = -EIO;
+            break;
+        }
+    }
+    if (commit_rc != 0) {
+        rollback_all(true);
+        return commit_rc;
+    }
+
+    /* 提交成功后按 host 去重（held[] 已去重）、锁外 IF=1 唤醒等待者。 */
+    for (uint32_t i = 0; i < held_count; ++i)
+        content_page_wake_all(content_host_tree(held[i]));
+
+    /* ── Phase 6：对账 + 摘表 + 等 lookup pin 归零 + 注销/释放 ─────── */
+    int fin_rc = 0;
+    {
+        spinlock_interrupt_about_guard g(lock);
+        swap_storage_reconcile sr{};
+        reconcile_locked(&sr);
+        if (!sr.bcb_valid || sr.swapped_chunks != 0 || sr.inflight != 0 ||
+            sr.free_slots != usable || sr.bcb_free_slots != usable ||
+            sr.io_pool_used != 0 || !sr.slot_ok) {
+            fin_rc = -EIO;
+        }
+    }
+    if (fin_rc != 0) {
+        /* 提交已完成不可逆：不摘表、不释放引擎，保持 active 可重试；
+         * 解冻并再次唤醒涉及树，释放本次 plan/held/batch 元数据。 */
+        {
+            spinlock_interrupt_about_guard g(lock);
+            swapoff_in_progress = false;
+        }
+        for (uint32_t i = 0; i < held_count; ++i)
+            content_page_wake_all(content_host_tree(held[i]));
+        for (uint32_t i = 0; i < held_count; ++i) {
+            (void)ummu_host_put(held[i]);
+            held[i] = nullptr;
+        }
+        held_count = 0;
+        free_meta();
+        return -EIO;
+    }
+
+    const uint8_t id = area;
+    uint64_t off_usable = pages_count_ > 0 ? pages_count_ - 1 : 0;
+    uint64_t off_free = 0;
+    uint32_t iv_count = 0;
+    ummu::swap_detail::interval_desc_t* ivs = nullptr;
+    kblk::gendisk_window_reg* wins = nullptr;
+    {
+        spinlock_interrupt_about_guard g(lock);
+        off_free = free_slots_;
+        iv_count = intervals_count;
         ivs = intervals;
         wins = window_regs;
         intervals = nullptr;
@@ -813,13 +1603,27 @@ int swap_storage_t::swapoff()
         spinlock_interrupt_about_guard g(global_swap_storages_lock);
         if (global_swap_storages[id] == this) {
             global_swap_storages[id] = nullptr;
-            vm_stat_swap_total_sub(off_total_usable);
-            vm_stat_swap_free_sub(off_free_slots);
+            vm_stat_swap_total_sub(off_usable);
+            vm_stat_swap_free_sub(off_free);
         }
     }
 
+    /* 摘表后新 lookup 不再命中；等已取得的 pin 全部归还后再置 inactive。 */
+    for (;;) {
+        if (swap_storage_lookup_access::refs(this) == 0) break;
+        if (local_irq_enabled()) kthread_yield();
+        else asm volatile("pause" ::: "memory");
+    }
+
+    {
+        spinlock_interrupt_about_guard g(lock);
+        active_ = false;
+        swapoff_in_progress = false;
+        area_id_ = 0xFF;
+    }
+
     int urc = 0;
-    for (uint32_t k = 0; k < count; ++k) {
+    for (uint32_t k = 0; k < iv_count; ++k) {
         if (ivs != nullptr && wins != nullptr && ivs[k].blk != nullptr &&
             ivs[k].blk->disk() != nullptr) {
             const int r = ivs[k].blk->disk()->window_unregister(wins[k]);
@@ -827,6 +1631,12 @@ int swap_storage_t::swapoff()
         }
     }
 
+    for (uint32_t i = 0; i < held_count; ++i) {
+        (void)ummu_host_put(held[i]);
+        held[i] = nullptr;
+    }
+    held_count = 0;
+    free_meta();
     destroy_io_pool();
     destroy_alloc_engine();
     delete[] ivs;
@@ -839,7 +1649,9 @@ int swap_storage_t::swapoff()
         swap_in_pages_ = 0;
         swap_out_pages_ = 0;
         inflight_count_ = 0;
+        active_ = false;
         swapoff_in_progress = false;
+        area_id_ = 0xFF;
     }
     return urc == 0 ? 0 : -EIO;
 }
@@ -865,11 +1677,7 @@ extern "C" int swap_engine_swapin_sync(chunk* c, content_host_t* h,
     }
     if (area >= SWAP_MAX_STORAGES) return -EINVAL;
 
-    swap_storage_t* st = nullptr;
-    {
-        spinlock_interrupt_about_guard g(global_swap_storages_lock);
-        st = global_swap_storages[area];
-    }
+    swap_storage_t* st = swap_storage_lookup_access::pin(area);
     if (st == nullptr) return -EIO;
 
     swap_bio bio{};
@@ -879,8 +1687,9 @@ extern "C" int swap_engine_swapin_sync(chunk* c, content_host_t* h,
     bio.order = order;
     bio.page_state = ps;
     const int arc = st->swapin_async(&bio);
-    if (arc != 0) return arc;
-    return st->swapin_wait(&bio);
+    const int rc = (arc != 0) ? arc : st->swapin_wait(&bio);
+    swap_storage_lookup_access::unpin(st);
+    return rc;
 }
 
 extern "C" int swap_engine_swapout_sync(chunk* c, content_host_t* h,
@@ -897,20 +1706,20 @@ extern "C" int swap_engine_swapout_sync(chunk* c, content_host_t* h,
         order = c->order();
     }
 
-    /* 快照 active storage 指针（global 叶锁，不与 storage/host.lock 嵌套）。
-     * 0.2.3 不运行 swapoff 带非空 chunk（阶段4 空 storage 才可注销），
-     * storage 生命周期由 swapon 常驻保证；多 area 轮转留阶段7。 */
+    /* 全局表 pin 快照（叶锁内只增 ref），放锁后逐个查 storage.lock：
+     * 跳过 swapoff 冻结项；单 area 全部冻结返回 -EBUSY。多 area 轮转留后继。 */
+    swap_storage_t* cand[SWAP_MAX_STORAGES] = {};
+    const uint32_t ncand = swap_storage_lookup_access::pin_all(cand);
     swap_storage_t* st = nullptr;
-    {
-        spinlock_interrupt_about_guard g(global_swap_storages_lock);
-        for (uint32_t i = 0; i < SWAP_MAX_STORAGES; ++i) {
-            if (global_swap_storages[i] != nullptr) {
-                st = global_swap_storages[i];
-                break;
-            }
+    for (uint32_t i = 0; i < ncand; ++i) {
+        if (st == nullptr &&
+            swap_storage_lookup_access::active_unfrozen(cand[i])) {
+            st = cand[i];
+        } else {
+            swap_storage_lookup_access::unpin(cand[i]);
         }
     }
-    if (st == nullptr) return -ENODEV;
+    if (st == nullptr) return ncand != 0 ? -EBUSY : -ENODEV;
 
     swap_bio bio{};
     bio.c = c;
@@ -919,8 +1728,9 @@ extern "C" int swap_engine_swapout_sync(chunk* c, content_host_t* h,
     bio.order = order;
     bio.page_state = ps;
     const int arc = st->swapout_async(&bio);
-    if (arc != 0) return arc;
-    return st->swapout_wait(&bio);
+    const int rc = (arc != 0) ? arc : st->swapout_wait(&bio);
+    swap_storage_lookup_access::unpin(st);
+    return rc;
 }
 
 /* 阶段6：latched 同步桥。调用方已在 host.lock 内取得 kOnDma latch（gen），
@@ -964,11 +1774,7 @@ extern "C" int swap_engine_swapin_latched_sync(chunk* c, content_host_t* h,
         return -EINVAL;
     }
 
-    swap_storage_t* st = nullptr;
-    {
-        spinlock_interrupt_about_guard g(global_swap_storages_lock);
-        st = global_swap_storages[area];
-    }
+    swap_storage_t* st = swap_storage_lookup_access::pin(area);
     if (st == nullptr) {
         (void)swap_force_clear_latch(c, h, gen);
         return -EIO;
@@ -984,9 +1790,12 @@ extern "C" int swap_engine_swapin_latched_sync(chunk* c, content_host_t* h,
     const int arc = st->swapin_async_latched(&bio);
     if (arc != 0) {
         (void)swap_force_clear_latch(c, h, gen);
+        swap_storage_lookup_access::unpin(st);
         return arc;
     }
-    return st->swapin_wait(&bio);
+    const int rc = st->swapin_wait(&bio);
+    swap_storage_lookup_access::unpin(st);
+    return rc;
 }
 
 extern "C" int swap_engine_swapout_latched_sync(chunk* c, content_host_t* h,
@@ -1006,19 +1815,20 @@ extern "C" int swap_engine_swapout_latched_sync(chunk* c, content_host_t* h,
         order = c->order();
     }
 
+    swap_storage_t* cand[SWAP_MAX_STORAGES] = {};
+    const uint32_t ncand = swap_storage_lookup_access::pin_all(cand);
     swap_storage_t* st = nullptr;
-    {
-        spinlock_interrupt_about_guard g(global_swap_storages_lock);
-        for (uint32_t i = 0; i < SWAP_MAX_STORAGES; ++i) {
-            if (global_swap_storages[i] != nullptr) {
-                st = global_swap_storages[i];
-                break;
-            }
+    for (uint32_t i = 0; i < ncand; ++i) {
+        if (st == nullptr &&
+            swap_storage_lookup_access::active_unfrozen(cand[i])) {
+            st = cand[i];
+        } else {
+            swap_storage_lookup_access::unpin(cand[i]);
         }
     }
     if (st == nullptr) {
         (void)swap_force_clear_latch(c, h, gen);
-        return -ENODEV;
+        return ncand != 0 ? -EBUSY : -ENODEV;
     }
 
     swap_bio bio{};
@@ -1031,9 +1841,24 @@ extern "C" int swap_engine_swapout_latched_sync(chunk* c, content_host_t* h,
     const int arc = st->swapout_async_latched(&bio);
     if (arc != 0) {
         (void)swap_force_clear_latch(c, h, gen);
+        swap_storage_lookup_access::unpin(st);
         return arc;
     }
-    return st->swapout_wait(&bio);
+    const int rc = st->swapout_wait(&bio);
+    swap_storage_lookup_access::unpin(st);
+    return rc;
+}
+
+/* 0.2.3 swapoff 冻结查询桥（ummu.cpp 等待/故障路径弱声明；两把叶锁不嵌套）。 */
+extern "C" int swap_engine_area_swapping_off(uint8_t area_id, bool* out_swapping)
+{
+    if (area_id >= SWAP_MAX_STORAGES || out_swapping == nullptr) return -EINVAL;
+    *out_swapping = false;
+    swap_storage_t* st = swap_storage_lookup_access::pin(area_id);
+    if (st == nullptr) return 0;
+    *out_swapping = swap_storage_lookup_access::swapping_off(st);
+    swap_storage_lookup_access::unpin(st);
+    return 0;
 }
 
 /* ── swapout_async / swapout_wait ───────────────────────────────────── */

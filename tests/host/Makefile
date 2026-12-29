@@ -631,6 +631,10 @@ $(HOST_OBJ_DIR)/swap_engine_host_test.o: swap_engine_host_test.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
 
+# -fcheck-new：宿主 swapoff_host_test 用替换 operator new 注入 Phase1
+# 元数据分配失败；没有它时 new T[n] 在 operator new 返回 null 后仍初始化元素
+# （语言 UB），无法安全验证 swapoff 的 null 检查回滚路径。
+$(SRC_OBJ_DIR)/ummu/swap.o: CXXFLAGS += -fcheck-new
 $(SRC_OBJ_DIR)/ummu/swap.o: ../../src/ummu/swap.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
@@ -1255,6 +1259,30 @@ run_phase8_stress_host: $(BIN_DIR)/phase8_stress_host_test
 
 .PHONY: run_phase8_stress_host
 
+# ────────────────────────────────────────────────────────────────
+# swapoff_host_test — VFS 0.2.3 swapoff 路径宿主验收（L1）
+#   覆盖空/非空多 host/多 order/碎片化全量排干、FPA/early reject/Phase1
+#   元数据/分批 I/O 失败回滚可重试、并发/冻结/page_wait、O(1) 堆分配与对账。
+# ────────────────────────────────────────────────────────────────
+SWAPOFF_HOST_OBJS = $(HOST_OBJ_DIR)/swapoff_host_test.o $(HOST_OBJ_DIR)/host_inode_stubs.o \
+                    $(SRC_OBJ_DIR)/ummu/swap.o $(SRC_OBJ_DIR)/ummu/ummu.o \
+                    $(SRC_OBJ_DIR)/ummu/chunk_release.o $(SRC_OBJ_DIR)/memory/BCB_fnd_V5.o \
+                    $(SWAP_KBLK_OBJS) $(SRC_OBJ_DIR)/utils/lock.o \
+                    $(SRC_OBJ_DIR)/utils/os_utils_portable_min.o $(VMSTAT_OBJ)
+
+$(HOST_OBJ_DIR)/swapoff_host_test.o: swapoff_host_test.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -std=c++23 -O1 -c -o $@ $<
+
+$(BIN_DIR)/swapoff_host_test: $(SWAPOFF_HOST_OBJS)
+	@mkdir -p $(dir $@)
+	$(CXX) -o $@ $(SWAPOFF_HOST_OBJS) $(LDFLAGS)
+
+run_swapoff_host: $(BIN_DIR)/swapoff_host_test
+	$(BIN_DIR)/swapoff_host_test
+
+.PHONY: run_swapoff_host
+
 # rbtree_insert_host_test — RBTree::insert(const T&) 浅拷贝析构回归
 $(HOST_OBJ_DIR)/rbtree_insert_host_test.o: rbtree_insert_host_test.cpp
 	@mkdir -p $(dir $@)
@@ -1270,7 +1298,7 @@ run_rbtree_insert_host: $(BIN_DIR)/rbtree_insert_host_test
 .PHONY: run_rbtree_insert_host
 
 # 兼容旧入口：二进制已移入 $(BIN_DIR)，原名称作为 phony 构建别名保留。
-.PHONY: BCB_16g_stress BCB_fold_stress BCB_ctor_stress printk_ring_test vprintkv2_test exec_log_slice_test ring_v2_test kshell_v2_framework_test init_printk_test ring_bind_test ipi_send_host_test termination_report_host_test shell_screen_host_test init_mem_pipeline_test panic_pmem_test gpt_volume_host_test pcie_type0_bars_test text_cfg_test text_cfg_test_asan abi_layout_test cpu_mask_util_test vfs_host_test tmpfs_host_test premap_resident_host_test inode_lifecycle_host_test writable_map_hook_host_test swap_meta_host_test swap_core_host_test swap_engine_host_test phase4_release_host_test phase4_swapon_host_test phase5_mem_wiring_host_test phase6_concurrency_host_test s1_host_state_test bdev_host_test bdev_vfs_host_test bdev_nvme_fixture_host_test inode_private_link_host_test s3a_borrow_host_test s3b_cow_host_test s4_closeout_host_test initramfs_parser_test ns_timer_test kblk_block_device_test wheels_host_test phase7_pressure_host_test phase7_vmstat_host_test phase7_kswapd_host_test phase8_stress_host_test rbtree_insert_host_test
+.PHONY: BCB_16g_stress BCB_fold_stress BCB_ctor_stress printk_ring_test vprintkv2_test exec_log_slice_test ring_v2_test kshell_v2_framework_test init_printk_test ring_bind_test ipi_send_host_test termination_report_host_test shell_screen_host_test init_mem_pipeline_test panic_pmem_test gpt_volume_host_test pcie_type0_bars_test text_cfg_test text_cfg_test_asan abi_layout_test cpu_mask_util_test vfs_host_test tmpfs_host_test premap_resident_host_test inode_lifecycle_host_test writable_map_hook_host_test swap_meta_host_test swap_core_host_test swap_engine_host_test phase4_release_host_test phase4_swapon_host_test phase5_mem_wiring_host_test phase6_concurrency_host_test s1_host_state_test bdev_host_test bdev_vfs_host_test bdev_nvme_fixture_host_test inode_private_link_host_test s3a_borrow_host_test s3b_cow_host_test s4_closeout_host_test initramfs_parser_test ns_timer_test kblk_block_device_test wheels_host_test phase7_pressure_host_test phase7_vmstat_host_test phase7_kswapd_host_test phase8_stress_host_test swapoff_host_test rbtree_insert_host_test
 BCB_16g_stress: $(BIN_DIR)/BCB_16g_stress
 BCB_fold_stress: $(BIN_DIR)/BCB_fold_stress
 BCB_ctor_stress: $(BIN_DIR)/BCB_ctor_stress
@@ -1320,6 +1348,7 @@ phase7_pressure_host_test: $(BIN_DIR)/phase7_pressure_host_test
 phase7_vmstat_host_test: $(BIN_DIR)/phase7_vmstat_host_test
 phase7_kswapd_host_test: $(BIN_DIR)/phase7_kswapd_host_test
 phase8_stress_host_test: $(BIN_DIR)/phase8_stress_host_test
+swapoff_host_test: $(BIN_DIR)/swapoff_host_test
 rbtree_insert_host_test: $(BIN_DIR)/rbtree_insert_host_test
 
 # 编译器生成的精确头文件依赖（-MMD -MP）；首次构建目录为空时静默跳过。

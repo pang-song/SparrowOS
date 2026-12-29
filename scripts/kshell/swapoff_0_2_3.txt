@@ -1,0 +1,49 @@
+# swapoff_0_2_3.txt — 0.2.3 swapoff 路径运行期验收序列
+#
+# 口径：scripts/run/run-ci.sh 的 --cmd 序列等价（本文件供 kshell SCRIPT 前端 /
+# 人工复现留档；.tmt 驱动 2026-12-19 已退役，不在旧路径复活）。
+# 顺序：
+#   1) 无 active storage 时先跑 swapofftest（默认模式 A）：RAM 碎片化多 interval
+#      storage，order3/order0/映射页/tmpfs 四类 SWAPPED chunk → 引擎全量排干 →
+#      数据回读校验、SwapTotal/SwapFree 归零、pswpin 按页累加、无写/discard、
+#      重复 swapoff -EINVAL、同窗口复用、空 storage 回归、负向路径断言。
+#   2) swapon 真实 CI swap 分区后跑 `swapofftest <path>`（模式 B）：在 active
+#      storage 上制造 SWAPPED chunk，经 vfs_swapoff 路径入口全量排干并断言。
+#   3) 观测命令对账（swapstat/swapcheck/meminfo/vmstat），再 swapon 同路径复用
+#      + swaptest 回归 + kshell `swapoff <path>` 入口停用。
+# 判绿：
+#   · 串口 SWAPOFFTEST_DRAIN_OK / SWAPOFFTEST_REUSE_OK / SWAPOFFTEST_EMPTY_OK /
+#     SWAPOFFTEST_PATH_OK / SWAPOFFTEST_ALL_OK 全出现；
+#   · swapofftest 输出 `fragmented_ram ok ... order3=1` / `path_entry ok ...`；
+#   · swapoff 后 swapstat active=0；swapcheck ok=1 active_storages=0 total_slots=0
+#     free_slots_sum=0 swapped_chunks=0 inflight=0 io_pool_used=0
+#     vm_swap_total=0 vm_swap_free=0 bcb_valid=1 slots_ok=1 counters_ok=1；
+#   · meminfo VM 段 SwapTotal_pages=0 SwapFree_pages=0 SwapCached_pages=0；
+#   · vmstat pswpin 按换入页数累加、pswpout/kswapd_steal 不因 swapoff 增加；
+#   · 无 PANIC/UAF/死锁/丢唤醒。
+#
+# 等价 run-ci（TCG/KVM 可切）：
+#   scripts/run/run-ci.sh --accel tcg|kvm --timeout 180 --keep \
+#     --outdir /tmp/opencode/swapoff-run \
+#     --cmd swapofftest \
+#     --cmd 'swapon /dev/nvme0n1p3' \
+#     --cmd 'swapofftest /dev/nvme0n1p3' \
+#     --cmd swapstat --cmd swapcheck --cmd meminfo --cmd vmstat \
+#     --cmd 'swapon /dev/nvme0n1p3' \
+#     --cmd swaptest \
+#     --cmd 'swapoff /dev/nvme0n1p3' \
+#     --cmd swapstat --cmd swapcheck --cmd meminfo --cmd vmstat
+swapofftest
+swapon /dev/nvme0n1p3
+swapofftest /dev/nvme0n1p3
+swapstat
+swapcheck
+meminfo
+vmstat
+swapon /dev/nvme0n1p3
+swaptest
+swapoff /dev/nvme0n1p3
+swapstat
+swapcheck
+meminfo
+vmstat
