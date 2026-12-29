@@ -50,7 +50,7 @@
  * ════════════════════════════════════════════════════════════════
  * I/O 数据地址契约
  * ════════════════════════════════════════════════════════════════
- *   · namespace_device::read/write 收的是**物理地址**（uint64_t pa），
+ *   · namespace_device::read/write 收的是**物理地址**（u64 pa），
  *     不是虚拟地址；驱动不提供任何 VA→PA 翻译，调用方自己准备
  *     已知 PA 的物理连续缓冲（page_allocator_v2 + PHYACC_VA）；
  *   · 物理连续，起点按 MPS 对齐，长度按 MPS 取整（4K MPS 时即 4K 对齐）；
@@ -61,7 +61,7 @@
  *   · 分片串行、LBA 升序；某片失败即返回，已完成分片不回滚；
  *   · 不做 bounce buffer：对齐/长度不满足契约直接返回 status::bad_param。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "arch/x86_64/core_hardwares/NVMe/base.h"
 #include "arch/x86_64/core_hardwares/NVMe/Identify_structues.h"
 #include "init/core_hardwares/block_device.h"
@@ -73,18 +73,18 @@ namespace nvme {
 
 // 一个控制器最多暴露多少个命名空间对象。
 // panic/init 场景通常只有 1 个；16 足够覆盖常见开发机，且内存占用固定。
-inline constexpr uint32_t MAX_NAMESPACES = 16;
+inline constexpr u32 MAX_NAMESPACES = 16;
 
 // 命令超时（微秒）。
 // Admin 命令用于 bring-up；I/O 命令给 panic 场景留更宽裕的余量。
-inline constexpr uint32_t ADMIN_COMMAND_TIMEOUT_US = 5'000'000;
-inline constexpr uint32_t IO_COMMAND_TIMEOUT_US    = 30'000'000;
+inline constexpr u32 ADMIN_COMMAND_TIMEOUT_US = 5'000'000;
+inline constexpr u32 IO_COMMAND_TIMEOUT_US    = 30'000'000;
 
 // CAP.TO == 0 时的控制器就绪等待兜底值（规范建议 500ms 起步，这里取 5s）。
-inline constexpr uint64_t READY_TIMEOUT_FALLBACK_US = 5'000'000;
+inline constexpr u64 READY_TIMEOUT_FALLBACK_US = 5'000'000;
 
 /// init() 失败时回填到 blk::result.stage，便于日志定位。
-enum class init_stage : uint8_t {
+enum class init_stage : u8 {
     none = 0,
     pci_enable,
     bar_map,
@@ -100,10 +100,10 @@ enum class init_stage : uint8_t {
 
 /// 便于日志/取证的可读身份（从 Identify Controller 拷贝并去尾空格）。
 struct controller_identity {
-    uint16_t vid = 0;
-    uint16_t ssvid = 0;
-    uint16_t cntlid = 0;
-    uint32_t version = 0;
+    u16 vid = 0;
+    u16 ssvid = 0;
+    u16 cntlid = 0;
+    u32 version = 0;
     char serial[21] = {};
     char model[41] = {};
     char firmware[9] = {};
@@ -123,27 +123,27 @@ public:
 
     // ── blk::device ──────────────────────────────────────────
     const char* name() const override { return name_; }
-    uint32_t logical_block_size() const override { return sector_size_; }
-    uint64_t block_count() const override { return sector_count_; }
-    uint32_t dma_alignment() const override { return dma_alignment_; }
-    uint64_t max_transfer_bytes() const override { return max_transfer_bytes_; }
+    u32 logical_block_size() const override { return sector_size_; }
+    u64 block_count() const override { return sector_count_; }
+    u32 dma_alignment() const override { return dma_alignment_; }
+    u64 max_transfer_bytes() const override { return max_transfer_bytes_; }
     bool flush_supported() const override { return true; }
     bool discard_supported() const override { return discard_supported_; }
 
-    blk::result read(uint64_t lba, uint64_t count, uint64_t pa) override;
-    blk::result write(uint64_t lba, uint64_t count, uint64_t pa) override;
+    blk::result read(u64 lba, u64 count, u64 pa) override;
+    blk::result write(u64 lba, u64 count, u64 pa) override;
     blk::result flush() override;
-    blk::result discard(uint64_t lba, uint64_t count) override;
-    blk::result write_zeroes(uint64_t lba, uint64_t count) override;
+    blk::result discard(u64 lba, u64 count) override;
+    blk::result write_zeroes(u64 lba, u64 count) override;
 
-    uint32_t nsid() const { return nsid_; }
+    u32 nsid() const { return nsid_; }
 
 private:
     friend class controller;
 
-    void bind(controller* owner, uint32_t nsid,
-              uint32_t sector_size, uint64_t sector_count,
-              uint64_t max_transfer_bytes, uint32_t dma_alignment,
+    void bind(controller* owner, u32 nsid,
+              u32 sector_size, u64 sector_count,
+              u64 max_transfer_bytes, u32 dma_alignment,
               bool discard_supported, bool write_zeroes_supported,
               const char* name)
     {
@@ -156,9 +156,9 @@ private:
         discard_supported_ = discard_supported;
         write_zeroes_supported_ = write_zeroes_supported;
 
-        uint32_t i = 0;
+        u32 i = 0;
         if (name != nullptr) {
-            for (; name[i] != '\0' && (i + 1u) < (uint32_t)sizeof(name_); ++i) {
+            for (; name[i] != '\0' && (i + 1u) < (u32)sizeof(name_); ++i) {
                 name_[i] = name[i];
             }
         }
@@ -166,11 +166,11 @@ private:
     }
 
     controller* owner_ = nullptr;
-    uint32_t nsid_ = 0;
-    uint32_t sector_size_ = 0;
-    uint64_t sector_count_ = 0;
-    uint64_t max_transfer_bytes_ = 0;
-    uint32_t dma_alignment_ = 0;
+    u32 nsid_ = 0;
+    u32 sector_size_ = 0;
+    u64 sector_count_ = 0;
+    u64 max_transfer_bytes_ = 0;
+    u32 dma_alignment_ = 0;
     bool discard_supported_ = false;
     bool write_zeroes_supported_ = false;
     char name_[16] = {};
@@ -220,46 +220,46 @@ public:
     const char* name() const { return name_; }
     const controller_identity& identity() const { return identity_; }
 
-    uint32_t namespace_count() const { return namespace_count_; }
-    namespace_device* namespace_at(uint32_t index)
+    u32 namespace_count() const { return namespace_count_; }
+    namespace_device* namespace_at(u32 index)
     {
         return index < namespace_count_ ? &namespaces_[index] : nullptr;
     }
-    namespace_device* find_namespace(uint32_t nsid)
+    namespace_device* find_namespace(u32 nsid)
     {
-        for (uint32_t i = 0; i < namespace_count_; ++i) {
+        for (u32 i = 0; i < namespace_count_; ++i) {
             if (namespaces_[i].nsid() == nsid) return &namespaces_[i];
         }
         return nullptr;
     }
-    blk::device* block_device_at(uint32_t index)
+    blk::device* block_device_at(u32 index)
     {
         return namespace_at(index);
     }
 
     /// 设备页框大小（字节），即 CC.MPS 解码值；也是 I/O 数据区的 DMA 颗粒度。
-    uint32_t mps_bytes() const { return 1u << mps_shift_; }
+    u32 mps_bytes() const { return 1u << mps_shift_; }
 
     /// 单条 I/O 命令的数据上限（内部实现细节），init() 完成后才有效（之前为 0）。
     /// 现场计算：min(MDTS 折算值, PRP List 容量)；MDTS=0 时只受 PRP 容量限制。
     /// namespace_device 用它把「不限长度」的上层请求切成单命令能装下的片。
-    uint64_t max_io_bytes() const { return max_io_bytes_; }
+    u64 max_io_bytes() const { return max_io_bytes_; }
 
     /// 最近一次 bring-up 停在哪一步（0 = 尚未开始 / 已成功完成）。
-    uint8_t last_stage() const { return last_stage_; }
+    u8 last_stage() const { return last_stage_; }
 
     // ── 单命令出口（namespace_device 调用；也可用于诊断）──────
     // 这里只处理**一条**命令：blocks 不得超过 NLB 编码上限（65536）与
     // max_io_bytes()/block_bytes；分片是 namespace_device 的职责。
     // block_bytes 是该 namespace 的逻辑块大小；data_pa 是物理地址。
     // 上层必须保证 blocks * block_bytes 是 MPS 的整数倍、data_pa 按 MPS 对齐。
-    blk::result read(uint32_t nsid, uint32_t block_bytes,
-                     uint64_t lba, uint32_t blocks, uint64_t data_pa);
-    blk::result write(uint32_t nsid, uint32_t block_bytes,
-                      uint64_t lba, uint32_t blocks, uint64_t data_pa);
-    blk::result flush(uint32_t nsid);
-    blk::result discard(uint32_t nsid, uint64_t lba, uint32_t blocks);
-    blk::result write_zeroes(uint32_t nsid, uint64_t lba, uint32_t blocks);
+    blk::result read(u32 nsid, u32 block_bytes,
+                     u64 lba, u32 blocks, u64 data_pa);
+    blk::result write(u32 nsid, u32 block_bytes,
+                      u64 lba, u32 blocks, u64 data_pa);
+    blk::result flush(u32 nsid);
+    blk::result discard(u32 nsid, u64 lba, u32 blocks);
+    blk::result write_zeroes(u32 nsid, u64 lba, u32 blocks);
 
 private:
     /**
@@ -269,9 +269,9 @@ private:
     struct queue_pair {
         dma_buffer sq{};
         dma_buffer cq{};
-        uint16_t qid = 0;
-        uint16_t sq_tail = 0;
-        uint16_t cq_head = 0;
+        u16 qid = 0;
+        u16 sq_tail = 0;
+        u16 cq_head = 0;
         bool cq_phase = true;   ///< 期望的 Phase Tag，初始为 1
     };
 
@@ -288,22 +288,22 @@ private:
     blk::result identify_namespaces();
 
     // ── Admin 命令封装 ───────────────────────────────────────
-    blk::result admin_identify(uint8_t cns, uint32_t nsid);
-    blk::result set_number_of_queues(uint16_t sq_count, uint16_t cq_count);
-    blk::result create_io_cq(uint16_t qid, uint16_t entries);
-    blk::result create_io_sq(uint16_t qid, uint16_t entries, uint16_t cqid);
-    blk::result delete_io_sq(uint16_t qid);
-    blk::result delete_io_cq(uint16_t qid);
+    blk::result admin_identify(u8 cns, u32 nsid);
+    blk::result set_number_of_queues(u16 sq_count, u16 cq_count);
+    blk::result create_io_cq(u16 qid, u16 entries);
+    blk::result create_io_sq(u16 qid, u16 entries, u16 cqid);
+    blk::result delete_io_sq(u16 qid);
+    blk::result delete_io_cq(u16 qid);
 
     // ── 命令提交/完成（同步、轮询）───────────────────────────
     blk::result execute(queue_pair& queue,
                         NVMe::command::submit_command_common& cmd,
-                        uint32_t timeout_us,
+                        u32 timeout_us,
                         NVMe::command::complete_command_common* cqe_out = nullptr);
 
-    blk::result wait_ready(bool target, uint64_t timeout_us);
-    blk::result io_transfer(bool is_write, uint32_t nsid, uint32_t block_bytes,
-                            uint64_t lba, uint32_t blocks, uint64_t data_pa);
+    blk::result wait_ready(bool target, u64 timeout_us);
+    blk::result io_transfer(bool is_write, u32 nsid, u32 block_bytes,
+                            u64 lba, u32 blocks, u64 data_pa);
 
     void ring_sq_doorbell(const queue_pair& queue);
     void ring_cq_doorbell(const queue_pair& queue);
@@ -311,12 +311,12 @@ private:
     void release_host_resources();
     void build_identity(const NVMe::identify_ctrl_t& id);
     void set_name(const char* name);
-    void format_namespace_name(char* out, uint32_t capacity, uint32_t nsid) const;
+    void format_namespace_name(char* out, u32 capacity, u32 nsid) const;
 
     static blk::result failure(init_stage stage, blk::status code,
-                               uint16_t detail = 0)
+                               u16 detail = 0)
     {
-        return blk::result(code, detail, (uint8_t)stage);
+        return blk::result(code, detail, (u8)stage);
     }
 
     // ── 外部世界 ─────────────────────────────────────────────
@@ -325,14 +325,14 @@ private:
 
     // ── 设备窗口 ─────────────────────────────────────────────
     // 寄存器布局的唯一权威是 base.h 的 NVMe::head_regs_t（BAR0 0x0000-0x0FFF）。
-    // doorbells_ 指向 BAR0 + 0x1000，按 uint32_t 索引。
+    // doorbells_ 指向 BAR0 + 0x1000，按 u32 索引。
     volatile NVMe::head_regs_t* regs_ = nullptr;
-    volatile uint32_t* doorbells_ = nullptr;
-    uint64_t bar0_bytes_ = 0;
-    uint32_t doorbell_stride_ = 4;
-    uint32_t mps_shift_ = 12;              // CC.MPS 固化值（12 => 4 KiB）
-    uint64_t mdts_bytes_ = 0;              // 0 表示 MDTS=0（无显式限制）
-    uint64_t max_io_bytes_ = 0;            // init 内按 MDTS + PRP 容量现场计算
+    volatile u32* doorbells_ = nullptr;
+    u64 bar0_bytes_ = 0;
+    u32 doorbell_stride_ = 4;
+    u32 mps_shift_ = 12;              // CC.MPS 固化值（12 => 4 KiB）
+    u64 mdts_bytes_ = 0;              // 0 表示 MDTS=0（无显式限制）
+    u64 max_io_bytes_ = 0;            // init 内按 MDTS + PRP 容量现场计算
 
     // ── 主机侧 DMA 资源 ──────────────────────────────────────
     queue_pair admin_{};
@@ -344,10 +344,10 @@ private:
     // ── 状态与产物 ───────────────────────────────────────────
     NVMe::ctrl_state_t state_ = NVMe::CTRL_UNINIT;
     controller_identity identity_{};
-    uint32_t namespace_count_ = 0;
+    u32 namespace_count_ = 0;
     namespace_device namespaces_[MAX_NAMESPACES]{};
     char name_[16] = {};
-    uint8_t last_stage_ = (uint8_t)init_stage::none;
+    u8 last_stage_ = (u8)init_stage::none;
 };
 
 } // namespace nvme

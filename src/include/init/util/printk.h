@@ -1,4 +1,5 @@
 #pragma once
+#include "abi/base_types.h"
 /**
  * printk（init.elf 专用）—— 与 kernel.elf 的 log/printk.h【完全独立】，只共享格式化核心。
  *
@@ -57,11 +58,11 @@ bool init_printk_uart_enabled();
 
 // 便利：printf → 调用方缓冲区（用于循环拼一行等多段组装），返回写入字节数。
 // 与 init_printk 共用同一 formatter；不落环、不广播。
-inline uint32_t init_format(char* out, uint32_t cap, const char* fmt, ...)
+inline u32 init_format(char* out, u32 cap, const char* fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    uint64_t r = klog::vprintkv2(fmt, ap, out, cap);
+    u64 r = klog::vprintkv2(fmt, ap, out, cap);
     va_end(ap);
-    return (uint32_t)(r & 0xFFFFFFFFu);
+    return (u32)(r & 0xFFFFFFFFu);
 }

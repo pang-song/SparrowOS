@@ -1,4 +1,5 @@
 #pragma once
+#include "abi/base_types.h"
 // ============================================================================
 // init_v4_adopt.h — T1 adopt（loader → init 的 init_tmp_table 收养）辅助面
 //
@@ -41,7 +42,7 @@ struct init_ledger_t {
 extern init_ledger_t g_init_ledger;
 
 struct init_pgtable_dfs_info_t {
-    uint64_t  page_count;   // DFS 收集到的页表页数（含根页）
+    u64  page_count;   // DFS 收集到的页表页数（含根页）
     phyaddr_t pa_min;       // inclusive
     phyaddr_t pa_max;       // exclusive（按页对齐）
 };
@@ -89,4 +90,4 @@ phyaddr_t init_va_to_pa(vaddr_t va);
  * 看不到这棵树，所以必须 init 自己释放。返回释放页数。
  * 前置：page_allocator_v2 已 init；调用点已在新根上（窗口仍可译旧树页）。
  */
-uint64_t init_tmptable_release(phyaddr_t old_root_pa);
+u64 init_tmptable_release(phyaddr_t old_root_pa);

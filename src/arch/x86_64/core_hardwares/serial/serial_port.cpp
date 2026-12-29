@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "arch/x86_64/core_hardwares/serial_port.h"
 #include "arch/x86_64/port_io.h"
 
@@ -21,27 +22,27 @@
 
 // 定义（声明在头文件里带 C 链接；全局标量本来就不改名，异常入口汇编直接读
 // 裸符号 g_uart_base_port 的低 16 位当 I/O 端口）。
-uint32_t g_uart_base_port = 0;
+u32 g_uart_base_port = 0;
 
 namespace {
 
 // 16550 寄存器偏移（DLAB=1 时 +0/+1 变 DLL/DLM，此处按编程期标注）
-constexpr uint16_t UART_THR_RBR = 0;   // 写：THR；读：RBR
-constexpr uint16_t UART_DLL     = 0;   // DLAB=1 时
-constexpr uint16_t UART_IER_DLM = 1;   // IER；DLAB=1 时是 DLM
-constexpr uint16_t UART_FCR     = 2;   // 只写
-constexpr uint16_t UART_LCR     = 3;
-constexpr uint16_t UART_MCR     = 4;
-constexpr uint16_t UART_LSR     = 5;
+constexpr u16 UART_THR_RBR = 0;   // 写：THR；读：RBR
+constexpr u16 UART_DLL     = 0;   // DLAB=1 时
+constexpr u16 UART_IER_DLM = 1;   // IER；DLAB=1 时是 DLM
+constexpr u16 UART_FCR     = 2;   // 只写
+constexpr u16 UART_LCR     = 3;
+constexpr u16 UART_MCR     = 4;
+constexpr u16 UART_LSR     = 5;
 
-constexpr uint8_t LSR_THRE = 0x20;     // 发送保持寄存器空
+constexpr u8 LSR_THRE = 0x20;     // 发送保持寄存器空
 
 // 每次现取，不缓存：基址可能在第一条日志之前才落账（init 早期）。
-inline uint16_t base_port() { return (uint16_t)g_uart_base_port; }
+inline u16 base_port() { return (u16)g_uart_base_port; }
 
 }  // namespace
 
-extern "C" void serial_set_base_port(uint32_t port)
+extern "C" void serial_set_base_port(u32 port)
 {
     // 裁决 C（loader 包字段是唯一权威）：0 或 1..0xFFFF 合法；其余 = 无串口。
     // PC 上不存在合法 UART@0，宁可不写也绝不去轮询不存在端口的 LSR 位。
@@ -50,47 +51,47 @@ extern "C" void serial_set_base_port(uint32_t port)
 
 extern "C" void serial_port_init()
 {
-    const uint16_t base = base_port();
+    const u16 base = base_port();
     if (base == 0) return;   // 无串口：不碰任何端口
 
     // [1] 关掉所有 UART 中断（IER）
-    outb(0x00, (uint16_t)(base + UART_IER_DLM));
+    outb(0x00, (u16)(base + UART_IER_DLM));
 
     // [2] 除数 = 1 → 115200（DLAB=1 期间写 DLL/DLM）
-    outb(0x80, (uint16_t)(base + UART_LCR));   // LCR.DLAB = 1
-    outb(0x01, (uint16_t)(base + UART_DLL));
-    outb(0x00, (uint16_t)(base + UART_IER_DLM));
+    outb(0x80, (u16)(base + UART_LCR));   // LCR.DLAB = 1
+    outb(0x01, (u16)(base + UART_DLL));
+    outb(0x00, (u16)(base + UART_IER_DLM));
 
     // [3] 8 位数据 / 无校验 / 1 停止位，DLAB=0
-    outb(0x03, (uint16_t)(base + UART_LCR));
+    outb(0x03, (u16)(base + UART_LCR));
 
     // [4] FIFO：使能 + 清收发 + 1 字节触发
-    outb(0x07, (uint16_t)(base + UART_FCR));
+    outb(0x07, (u16)(base + UART_FCR));
 
     // [5] Modem：DTR|RTS，OUT2=0（轮询模式，无中断）
-    outb(0x03, (uint16_t)(base + UART_MCR));
+    outb(0x03, (u16)(base + UART_MCR));
 
     // [6] 清残留：LSR 错误位 + 一个残留接收字节
-    (void)inb((uint16_t)(base + UART_LSR));
-    (void)inb((uint16_t)(base + UART_THR_RBR));
+    (void)inb((u16)(base + UART_LSR));
+    (void)inb((u16)(base + UART_THR_RBR));
 }
 
 extern "C" void polling_putc(char c)
 {
-    const uint16_t base = base_port();
+    const u16 base = base_port();
     if (base == 0) return;                        // 无串口：no-op
-    while ((inb((uint16_t)(base + UART_LSR)) & LSR_THRE) == 0) {
+    while ((inb((u16)(base + UART_LSR)) & LSR_THRE) == 0) {
         // 等 THRE。端口合法性由 loader 保证（LSR 非浮空且 THRE=1 才交接），
         // 故此处不设超时——超时会让"日志慢"和"串口死"变成同一种静默。
     }
-    outb((uint8_t)c, (uint16_t)(base + UART_THR_RBR));
+    outb((u8)c, (u16)(base + UART_THR_RBR));
 }
 
-extern "C" void polling_puts(const char* str, uint64_t len)
+extern "C" void polling_puts(const char* str, u64 len)
 {
     if (str == nullptr || len == 0) return;
     if (base_port() == 0) return;                 // 无串口：整段跳过
-    for (uint64_t i = 0; i < len; ++i) {
+    for (u64 i = 0; i < len; ++i) {
         if (str[i]) polling_putc(str[i]);
     }
 }

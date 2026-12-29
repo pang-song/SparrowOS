@@ -1,4 +1,5 @@
 #pragma once
+#include "abi/base_types.h"
 #include "abi/platform_facts.h"
 #include "abi/boot_salt.h"
 
@@ -23,10 +24,10 @@
 
 struct platform_facts_cache_t {
     platform_facts_t facts;
-    uint64_t         smbios_version;   // (major<<16)|(minor<<8)|docrev
-    uint64_t         smbios_flags;     // SMBIOS_FLAG_*
-    uint8_t          ready;            // 1 = 已从资产表认领过
-    uint8_t          reserved[7];
+    u64         smbios_version;   // (major<<16)|(minor<<8)|docrev
+    u64         smbios_flags;     // SMBIOS_FLAG_*
+    u8          ready;            // 1 = 已从资产表认领过
+    u8          reserved[7];
 };
 
 /**

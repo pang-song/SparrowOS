@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "panic/panic_printk.h"
 #include "log/vprintkv2.h"        // klog::vprintkv2 / klog::LOG_LINE_MAX
 
@@ -18,14 +19,14 @@ namespace panic_log {
 namespace {
 
 sink_t   g_sinks[MAX_SINKS] = {};
-uint32_t g_sink_count       = 0;
+u32 g_sink_count       = 0;
 
 }  // namespace
 
 bool attach(sink_t sink)
 {
     if (sink == nullptr) return false;
-    for (uint32_t i = 0; i < g_sink_count; ++i) {
+    for (u32 i = 0; i < g_sink_count; ++i) {
         if (g_sinks[i] == sink) return true;          // 幂等
     }
     if (g_sink_count >= MAX_SINKS) return false;      // 满员：拒绝，不覆盖
@@ -35,7 +36,7 @@ bool attach(sink_t sink)
 
 bool detach(sink_t sink)
 {
-    for (uint32_t i = 0; i < g_sink_count; ++i) {
+    for (u32 i = 0; i < g_sink_count; ++i) {
         if (g_sinks[i] != sink) continue;
         // 顺序无关紧要（输出顺序在注册时定），用尾元素填洞，保持紧凑
         g_sinks[i] = g_sinks[--g_sink_count];
@@ -45,29 +46,29 @@ bool detach(sink_t sink)
     return false;
 }
 
-uint64_t vprintk(const char* fmt, va_list ap)
+u64 vprintk(const char* fmt, va_list ap)
 {
     if (g_sink_count == 0) return 0;                  // 没后端：不白格式化
 
     // 栈缓冲，容量 = vprintkv2 头文件约定的"调用侧惯用容量"（1024，含 NUL）。
     char line[klog::LOG_LINE_MAX];
 
-    const uint64_t packed =
-        klog::vprintkv2(fmt, ap, line, (uint32_t)sizeof(line));
-    const uint64_t len = packed & 0xFFFFFFFFull;
+    const u64 packed =
+        klog::vprintkv2(fmt, ap, line, (u32)sizeof(line));
+    const u64 len = packed & 0xFFFFFFFFull;
     if (len == 0) return packed;                      // 空串：不惊动后端
 
-    for (uint32_t i = 0; i < g_sink_count; ++i) {
+    for (u32 i = 0; i < g_sink_count; ++i) {
         if (g_sinks[i] != nullptr) g_sinks[i](line, len);
     }
     return packed;
 }
 
-uint64_t printk(const char* fmt, ...)
+u64 printk(const char* fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    const uint64_t packed = vprintk(fmt, ap);
+    const u64 packed = vprintk(fmt, ap);
     va_end(ap);
     return packed;
 }

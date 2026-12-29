@@ -1,14 +1,14 @@
 #pragma once
 #include "lib/Ktemplats.h"
 #include "abi/boot.h"
-#include <stdint.h>
+#include "abi/base_types.h"
 
 
 struct mem_interval {
-    uint64_t start;
-    uint64_t size;
+    u64 start;
+    u64 size;
 };
-using phyaddr_t = uint64_t;
+using phyaddr_t = u64;
 
 // phase 2 的占用声明单（init/occupied_property_table.h）。
 // 只以引用形式出现，前向声明足够——不把树/容器依赖带进本头。
@@ -26,7 +26,7 @@ class basic_allocator {
 private:
     static Ktemplats::list_doubly<EFI_MEMORY_DESCRIPTORX64>* memory_map;
     static phymem_segment*pure_mem_view;
-    static uint64_t pure_view_entry_count;
+    static u64 pure_view_entry_count;
     /**
      * @brief 按物理地址升序排序 (冒泡排序)
      */
@@ -53,7 +53,7 @@ private:
     static void reclaim_loader_and_boot_services();
     
 public:
-    static uint64_t privious_alloc_end; 
+    static u64 privious_alloc_end; 
     /**
      * @brief 初始化内存分配器
      * 
@@ -64,9 +64,9 @@ public:
      *         - -1: 参数错误 (空指针或 entry_count=0)
      *         - -2: 内存分配失败
      */
-    static int Init(EFI_MEMORY_DESCRIPTORX64* memory_map_ptr, uint64_t entry_count);
+    static int Init(EFI_MEMORY_DESCRIPTORX64* memory_map_ptr, u64 entry_count);
     static int pages_set(mem_interval interval, PHY_MEM_TYPE type);
-    static phyaddr_t pages_alloc(uint64_t size,uint8_t align_log2=12);
+    static phyaddr_t pages_alloc(u64 size,u8 align_log2=12);
     
     /**
      * @brief 获取纯净内存视图数组
@@ -78,7 +78,7 @@ public:
      * @return phymem_segment* 纯净内存视图数组指针，失败返回 nullptr
      */
     static  void print_now_segs();
-    static phymem_segment* get_pure_memory_view(uint64_t* entry_count_ptr);
+    static phymem_segment* get_pure_memory_view(u64* entry_count_ptr);
 
     // ════════════════════════════════════════════════════════════════════
     // 消费接口：占用声明单 → EFI 链表（basic_allocator 侧的唯一读者）

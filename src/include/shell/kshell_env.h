@@ -24,7 +24,7 @@
  * ──────────────────────────────────────────────────────────────────────── */
 
 #include <stddef.h>
-#include <stdint.h>
+#include "abi/base_types.h"
 
 namespace kshell_env {
 
@@ -36,7 +36,7 @@ inline constexpr size_t SPAWN_ENVP_MAX  = 32;    // run 时 envp 上限（§6.3/
  * 完整 "KEY=VALUE" 原串；有效区 [0, count) 按 key 字典序升序。 */
 struct env_table {
     char     entries[MAX_ENTRIES][MAX_ENTRY_BYTES];
-    uint32_t count;
+    u32 count;
 };
 
 enum class op_result {
@@ -96,12 +96,12 @@ inline void copy_bytes(char* dst, const char* src, size_t len)
 }
 
 /* 在有序表中找 key，返回下标；未找到返回 count（插入点也由 lower_bound 给出）。 */
-inline uint32_t lower_bound_key(const env_table& t, const char* key, size_t klen)
+inline u32 lower_bound_key(const env_table& t, const char* key, size_t klen)
 {
-    uint32_t lo = 0;
-    uint32_t hi = t.count;
+    u32 lo = 0;
+    u32 hi = t.count;
     while (lo < hi) {
-        const uint32_t mid = lo + (hi - lo) / 2;
+        const u32 mid = lo + (hi - lo) / 2;
         const char* e = t.entries[mid];
         const int c = byte_cmp(e, entry_key_len(e), key, klen);
         if (c < 0) lo = mid + 1;
@@ -114,7 +114,7 @@ inline uint32_t lower_bound_key(const env_table& t, const char* key, size_t klen
 inline const char* find_entry(const env_table& t, const char* key, size_t klen)
 {
     if (!valid_key(key, klen)) return nullptr;
-    const uint32_t pos = lower_bound_key(t, key, klen);
+    const u32 pos = lower_bound_key(t, key, klen);
     if (pos >= t.count) return nullptr;
     const char* e = t.entries[pos];
     if (byte_cmp(e, entry_key_len(e), key, klen) != 0) return nullptr;
@@ -138,15 +138,15 @@ inline op_result set_entry(env_table& t, const char* line, size_t len)
     }
     if (!valid_key(line, eq)) return op_result::invalid_format;
 
-    const uint32_t pos = lower_bound_key(t, line, eq);
-    uint32_t dst = pos;
+    const u32 pos = lower_bound_key(t, line, eq);
+    u32 dst = pos;
     if (pos < t.count) {
         const char* e = t.entries[pos];
         if (byte_cmp(e, entry_key_len(e), line, eq) == 0) {
             dst = pos;   // 同 key：原地替换
         } else {
             if (t.count >= MAX_ENTRIES) return op_result::full;
-            for (uint32_t i = t.count; i > pos; --i) {
+            for (u32 i = t.count; i > pos; --i) {
                 copy_bytes(t.entries[i], t.entries[i - 1], MAX_ENTRY_BYTES);
             }
             ++t.count;
@@ -168,11 +168,11 @@ inline op_result unset_entry(env_table& t, const char* key, size_t klen)
 {
     if (key == nullptr || klen == 0) return op_result::invalid_format;
     if (!valid_key(key, klen)) return op_result::invalid_format;
-    const uint32_t pos = lower_bound_key(t, key, klen);
+    const u32 pos = lower_bound_key(t, key, klen);
     if (pos >= t.count) return op_result::not_found;
     const char* e = t.entries[pos];
     if (byte_cmp(e, entry_key_len(e), key, klen) != 0) return op_result::not_found;
-    for (uint32_t i = pos + 1; i < t.count; ++i) {
+    for (u32 i = pos + 1; i < t.count; ++i) {
         copy_bytes(t.entries[i - 1], t.entries[i], MAX_ENTRY_BYTES);
     }
     --t.count;

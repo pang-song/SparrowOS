@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "arch/x86_64/abi/GS_complex.h"
 #include "arch/x86_64/Interrupt_system/loacl_processor.h"
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
@@ -10,10 +11,10 @@
 struct load_resources_struct {
     GDTR* gdtr;                 // 0x00
     IDTR* idtr;                 // 0x08（当前未使用）
-    uint64_t K_CS_selector;     // 0x10
-    uint64_t K_DS_selector;     // 0x18（DS/ES/SS 共用）
-    uint64_t FS_selector;       // 0x20（0.1 TLS 实验：A/B/C 三档）
-    uint64_t TSS_selector;      // 0x28
+    u64 K_CS_selector;     // 0x10
+    u64 K_DS_selector;     // 0x18（DS/ES/SS 共用）
+    u64 FS_selector;       // 0x20（0.1 TLS 实验：A/B/C 三档）
+    u64 TSS_selector;      // 0x28
 };
 
 // 低层 asm 原语：LGDT + 远跳转重载 CS + 数据段 + LTR
@@ -34,8 +35,8 @@ extern "C" void gs_complex_load_gdt_tss(gs_complex_t* complex) {
     // ── 构造 GDTR ────────────────────────────────────────────────────────
     // GDT 区域覆盖 gdt[6] + tss_descriptor，连续位于 gs_complex_t 内
     GDTR gdtr;
-    gdtr.base = reinterpret_cast<uint64_t>(&complex->gdt);
-    gdtr.limit = static_cast<uint16_t>(
+    gdtr.base = reinterpret_cast<u64>(&complex->gdt);
+    gdtr.limit = static_cast<u16>(
         offsetof(gs_complex_t, tss_descriptor) + sizeof(TSSDescriptorEntry)
         - offsetof(gs_complex_t, gdt) - 1);
 

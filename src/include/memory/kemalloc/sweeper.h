@@ -17,7 +17,7 @@
 //
 // sweep_step(now_us) 是纯函数入口，不创建线程；宿主用喂时间戳单测。
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "memory/kemalloc/kemalloc.h"
 
@@ -25,11 +25,11 @@ namespace kemalloc {
 namespace sweeper {
 
 struct step_result {
-    uint64_t reclaimed;        // flush 回 bin 的 region 数
-    uint64_t extent_spans;     // 老化归还的 extent 个数
-    uint64_t extent_pages;     // 老化归还的 extent 页数
-    uint64_t duration_us;
-    uint64_t lock_wait_us;
+    u64 reclaimed;        // flush 回 bin 的 region 数
+    u64 extent_spans;     // 老化归还的 extent 个数
+    u64 extent_pages;     // 老化归还的 extent 页数
+    u64 duration_us;
+    u64 lock_wait_us;
 };
 
 status start_background();
@@ -37,14 +37,14 @@ status stop_background();
 bool background_active();
 
 // 运行期可写策略参数（原子变量）。
-void set_sweep_period_us(uint64_t us);
-void set_cold_idle_us(uint64_t us);
-void set_low_watermark_bytes(uint64_t bytes);
-void set_extent_idle_us(uint64_t us);
-uint64_t sweep_period_us();
-uint64_t cold_idle_us();
-uint64_t low_watermark_bytes();
-uint64_t extent_idle_us();
+void set_sweep_period_us(u64 us);
+void set_cold_idle_us(u64 us);
+void set_low_watermark_bytes(u64 bytes);
+void set_extent_idle_us(u64 us);
+u64 sweep_period_us();
+u64 cold_idle_us();
+u64 low_watermark_bytes();
+u64 extent_idle_us();
 
 // 压力信号：合并 pending 后唤醒 sweeper（无周期、无超时）。
 void notify_pressure();
@@ -54,17 +54,17 @@ void notify_pressure();
 void maybe_notify_slow_path();
 
 // 执行一次扫描；now_us 由调用方给（宿主测试直接喂）。
-step_result sweep_step(uint64_t now_us);
+step_result sweep_step(u64 now_us);
 
 struct stats_t {
-    uint64_t duration_total_us;
-    uint64_t duration_max_us;
-    uint64_t duration_last_us;
-    uint64_t lock_wait_total_us;
-    uint64_t lock_wait_ratio_ppm;  // 百万分比，避免浮点
-    uint64_t alloc_fail_after_sweep;
-    uint64_t reclaimed;
-    uint64_t extent_reclaimed;
+    u64 duration_total_us;
+    u64 duration_max_us;
+    u64 duration_last_us;
+    u64 lock_wait_total_us;
+    u64 lock_wait_ratio_ppm;  // 百万分比，避免浮点
+    u64 alloc_fail_after_sweep;
+    u64 reclaimed;
+    u64 extent_reclaimed;
 };
 stats_t stats();
 

@@ -20,7 +20,7 @@
 
 #include "user/process_create.h"
 
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <cerrno>
 
 #include "Scheduler/task.h"
@@ -50,10 +50,10 @@
 
 /* D1：stdin/stdout/stderr 的 view 内规范路径（共享 helper，见 process_create.h）。
  * 手工拼十进制 tid，避免引入格式化重依赖；cap 足够（/stdout.<u64>.txt ≤ 32B）。 */
-void user_stdio_file_path(char* out, uint32_t cap, uint32_t fd, uint64_t tid)
+void user_stdio_file_path(char* out, u32 cap, u32 fd, u64 tid)
 {
     if (out == nullptr || cap == 0) return;
-    uint32_t n = 0;
+    u32 n = 0;
     auto putc = [&](char c) {
         if (n + 1 < cap) out[n++] = c;
     };
@@ -66,8 +66,8 @@ void user_stdio_file_path(char* out, uint32_t cap, uint32_t fd, uint64_t tid)
     } else {
         puts(fd == 1 ? "/stdout." : "/stderr.");
         char digits[20];
-        uint32_t nd = 0;
-        uint64_t v = tid;
+        u32 nd = 0;
+        u64 v = tid;
         do {
             digits[nd++] = static_cast<char>('0' + (v % 10u));
             v /= 10u;
@@ -81,13 +81,13 @@ void user_stdio_file_path(char* out, uint32_t cap, uint32_t fd, uint64_t tid)
 namespace {
 
 /* 默认 task 名 "uproc:<path 截断>"（最多 63 字符 + NUL）。 */
-void build_task_name(const char* path, char* out, uint32_t cap)
+void build_task_name(const char* path, char* out, u32 cap)
 {
     const char prefix[] = "uproc:";
-    uint32_t n = 0;
-    for (uint32_t i = 0; prefix[i] != '\0' && n + 1 < cap; ++i) out[n++] = prefix[i];
+    u32 n = 0;
+    for (u32 i = 0; prefix[i] != '\0' && n + 1 < cap; ++i) out[n++] = prefix[i];
     if (path != nullptr) {
-        for (uint32_t i = 0; path[i] != '\0' && n + 1 < cap; ++i) out[n++] = path[i];
+        for (u32 i = 0; path[i] != '\0' && n + 1 < cap; ++i) out[n++] = path[i];
     }
     out[n] = '\0';
 }
@@ -96,11 +96,11 @@ void build_task_name(const char* path, char* out, uint32_t cap)
 char* dup_process_path(const char* path)
 {
     if (path == nullptr) return nullptr;
-    uint64_t len = 0;
+    u64 len = 0;
     while (path[len] != '\0') ++len;
     char* copy = new char[len + 1];
     if (copy == nullptr) return nullptr;
-    for (uint64_t i = 0; i <= len; ++i) copy[i] = path[i];
+    for (u64 i = 0; i <= len; ++i) copy[i] = path[i];
     return copy;
 }
 
@@ -119,7 +119,7 @@ int install_stdio_fds(process* p, vfs_view_t* view)
 {
     struct std_file {
         char        path[64];
-        uint32_t    flags;
+        u32    flags;
     };
     /* 数组顺序即 fd 号。tid 单调不复用，因此输出文件不会被下一任覆盖；
      * O_CREAT|O_TRUNC 保证首次建立为空、历史文件保持不动（名称按 tid 唯一）。 */
@@ -131,7 +131,7 @@ int install_stdio_fds(process* p, vfs_view_t* view)
     files[1].flags = O_WRONLY | O_CREAT | O_TRUNC;
     files[2].flags = O_WRONLY | O_CREAT | O_TRUNC;
 
-    for (uint32_t want = 0; want < 3; ++want) {
+    for (u32 want = 0; want < 3; ++want) {
         file_t* f = nullptr;
         const int oret = vfs_open(view, {nullptr, files[want].path}, {files[want].flags, 0644}, &f);
         if (oret < 0) {
@@ -161,7 +161,7 @@ int install_stdio_fds(process* p, vfs_view_t* view)
  * 成功返回 PCB；失败返回 nullptr，且镜像与部分对象已释放（零残留）。
  * view 借用：成功时进程取 1 个引用（收尸时 process_release_resources put）。 */
 process* create_process_objects(elf_image& img, const char* task_name,
-                                const char* path, uint32_t proc_flags,
+                                const char* path, u32 proc_flags,
                                 vfs_view_t* view, const path_t* cwd)
 {
     process* p = new process{};
@@ -273,8 +273,8 @@ process* create_process_objects(elf_image& img, const char* task_name,
 
 /* user_task_init + user_task_launch（= 发布到 launch_pid 的 ready_queue）。
  * rsp 指向初始栈上的 argc 字（16 字节对齐），不再是旧 stack_top。 */
-int launch_process(process* p, uint64_t entry, uint64_t rsp,
-                   uint32_t launch_pid, bool kick_immediate, uint64_t* tid)
+int launch_process(process* p, u64 entry, u64 rsp,
+                   u32 launch_pid, bool kick_immediate, u64* tid)
 {
     int uk = user_task_init(p->leader, p, entry, rsp);
     if (uk < 0) {
@@ -300,9 +300,9 @@ int launch_process(process* p, uint64_t entry, uint64_t rsp,
  * 的旧创建接口（用户态不读栈的旧程序行为等价：无显式 args/env 时
  * argc=1、argv[0]=path、envc=0，auxv 按新契约补齐）。
  * ════════════════════════════════════════════════════════════════════════ */
-uint64_t creat_user_process_exec(const user_process_creating_package* pkg, int* rc)
+u64 creat_user_process_exec(const user_process_creating_package* pkg, int* rc)
 {
-    auto fail = [rc](int err) -> uint64_t {
+    auto fail = [rc](int err) -> u64 {
         if (rc != nullptr) *rc = err;
         return INVALID_TID;
     };
@@ -376,7 +376,7 @@ uint64_t creat_user_process_exec(const user_process_creating_package* pkg, int* 
         return fail(mk);
     }
 
-    uint64_t vma_top = 0;
+    u64 vma_top = 0;
     const int sk = process_map_stack(p, &vma_top);
     if (sk < 0) {
         pr_err("[uproc] user stack setup failed rc=%d -> rollback\n", sk);
@@ -394,7 +394,7 @@ uint64_t creat_user_process_exec(const user_process_creating_package* pkg, int* 
     stack_spec.envp = pkg->envp;
     stack_spec.envc = pkg->envc;
 
-    uint64_t rsp = 0;
+    u64 rsp = 0;
     const int bk = process_build_initial_stack(p, &img, stack_spec, &rsp);
     if (bk < 0) {
         pr_err("[uproc] initial stack build failed rc=%d -> rollback\n", bk);
@@ -403,7 +403,7 @@ uint64_t creat_user_process_exec(const user_process_creating_package* pkg, int* 
     }
 
     /* ── 发布到目标核 ── */
-    uint64_t tid = INVALID_TID;
+    u64 tid = INVALID_TID;
     const int lk = launch_process(p, img.entry, rsp, pkg->launch_pid,
                                   (pkg->launch_flags & Scheduler::LAUNCH_PREEMPT) != 0,
                                   &tid);

@@ -24,7 +24,7 @@
  * `nvme_pci_scan.cpp`，init 与 panic.elf 共用同一份实现；本文件只剩
  * "init 侧平台绑定 + 控制器生命周期 + 找 RavenFS"。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "init/core_hardwares/nvme/nvme_controller.h"
 #include "init/core_hardwares/nvme/nvme_pci_scan.h"
 #include "init/core_hardwares/block_device.h"
@@ -50,27 +50,27 @@ class init_platform final : public platform, public scan_platform {
 public:
     explicit init_platform(mmu_partition& mmio_partition);
 
-    dma_buffer dma_alloc(uint64_t bytes, uint32_t align) override;
+    dma_buffer dma_alloc(u64 bytes, u32 align) override;
     void dma_free(dma_buffer buffer) override;
 
-    volatile void* map_mmio(uint64_t pa, uint64_t bytes) override;
-    void unmap_mmio(volatile void* va, uint64_t bytes) override;
+    volatile void* map_mmio(u64 pa, u64 bytes) override;
+    void unmap_mmio(volatile void* va, u64 bytes) override;
 
-    uint64_t now_us() override;
-    void delay_us(uint64_t us) override;
+    u64 now_us() override;
+    void delay_us(u64 us) override;
 
     void log(log_level level, const char* fmt, ...) override;
 
     // ECAM / DMAR 等“平台自己用”的区间：返回映射基址（用于 unmap_region）。
-    uint64_t map_region(uint64_t pa, uint64_t bytes, uint64_t* base_out) override;
-    void unmap_region(uint64_t base) override;
+    u64 map_region(u64 pa, u64 bytes, u64* base_out) override;
+    void unmap_region(u64 base) override;
 
     // ACPI 表所在的 RAM：init 世界走 PHYACC_VA 窗口。
-    void* ram_va(uint64_t pa) override;
+    void* ram_va(u64 pa) override;
 
 private:
     mmu_partition& mmio_;
-    uint64_t fake_us_ = 0;
+    u64 fake_us_ = 0;
     bool hpet_ok_ = false;
 };
 
@@ -92,8 +92,8 @@ public:
     bool startup();
     void shutdown();
 
-    uint32_t controller_count() const { return ctrl_count_; }
-    controller* controller_at(uint32_t i)
+    u32 controller_count() const { return ctrl_count_; }
+    controller* controller_at(u32 i)
     {
         return i < ctrl_count_ ? ctrls_[i] : nullptr;
     }
@@ -114,11 +114,11 @@ private:
     bool init_controllers();
     void release_ecam();
 
-    static constexpr uint32_t MAX_CONTROLLERS = scan_result::MAX_DEVICES;
+    static constexpr u32 MAX_CONTROLLERS = scan_result::MAX_DEVICES;
 
     init_platform      platform_;
     controller*        ctrls_[MAX_CONTROLLERS] = {};
-    uint32_t           ctrl_count_ = 0;
+    u32           ctrl_count_ = 0;
 
     // GPT 分区视图：栈上固定数组，不 new；命中后指针要活到 env 析构。
     blk::partition_device partitions_[gpt::MAX_ENTRIES];

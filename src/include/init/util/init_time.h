@@ -25,7 +25,7 @@
  * 一次 `init_time_now()` 返回一个相干瞬间（同一平台时钟、同一调用），
  * 调用方不需要也不允许自己拼秒和纳秒。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "util/wall_clock.h"   // wall_clock_point_t（秒 + 纳秒，跨子系统同源）
 
 /**
@@ -43,12 +43,12 @@ void init_time_now(wall_clock_point_t* out);
 
 /// 一次探测的结果快照（POD，打日志/落资产时整份带走）。
 struct init_tsc_caps {
-    uint8_t     env;           ///< 0=bare 1=KVM 2=TCG（与 exec_env_detect 同序）
+    u8     env;           ///< 0=bare 1=KVM 2=TCG（与 exec_env_detect 同序）
     bool        invariant;     ///< CPUID.80000007H:EDX[8]：TSC 恒速（可当时间用）
     bool        tsc_deadline;  ///< CPUID.1H:ECX[24]：TSC-deadline 定时器（本世界未用）
     bool        usable;        ///< 非 TCG + invariant + 已标定 → 才能当时间用
-    uint64_t    fs_per_tick;   ///< 实测标定（每 tick 飞秒）；usable=false 时仅供参考
-    uint64_t    hz;            ///< TSC 频率（Hz，取整前）；0 = 未知
+    u64    fs_per_tick;   ///< 实测标定（每 tick 飞秒）；usable=false 时仅供参考
+    u64    hz;            ///< TSC 频率（Hz，取整前）；0 = 未知
     const char* source;        ///< "cpuid15" / "hpet_cal" / "none"
 };
 
@@ -74,7 +74,7 @@ bool init_tsc_trusted();
  * x2APIC 已启用（IA32_APIC_BASE[10]）读 MSR 0x802；否则退 CPUID.1.EBX[31:24]。
  * 不碰 LAPIC MMIO——init 窗口只覆盖 DRAM，读未映射的 MMIO 会 #PF。
  */
-uint32_t init_time_x2apic_id();
+u32 init_time_x2apic_id();
 
 /* ────────────────────────────────────────────────────────────────
  * 原始 TSC 口径（高性能测量的唯一时基）
@@ -93,17 +93,17 @@ uint32_t init_time_x2apic_id();
  * 被测的 MMIO 读之前，测量时间戳就成了假的（范式：lfence; rdtsc +
  * memory clobber）。开销是每条 lfence，可忽略。
  */
-uint64_t init_tsc_now();
+u64 init_tsc_now();
 
 /**
  * 每 tick 多少飞秒（= 1e15 / TSC_Hz）；0 = 本环境 TSC 不可用（TCG，或
  * 既无 CPUID 0x15 又无 HPET 可校准）。
  * 会触发首次探测（幂等），所以**必须在 HPET 起来之后**调用。
  */
-uint64_t init_tsc_fs_per_tick();
+u64 init_tsc_fs_per_tick();
 
 /**
  * ticks → 纳秒，用的就是 init_time_now 内部那一份换算（两段式，避免
  * __uint128_t 除法拖 __udivti3）。fs_per_tick==0 时返回 0。
  */
-uint64_t init_tsc_to_ns(uint64_t ticks);
+u64 init_tsc_to_ns(u64 ticks);

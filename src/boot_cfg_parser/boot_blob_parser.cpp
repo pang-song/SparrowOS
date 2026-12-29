@@ -16,6 +16,7 @@
 //     而不是等调用方读到一半才发现。**因此构造必须落在单线程 boot 点**，
 //     不要在查询点懒构造（R4）。
 // ════════════════════════════════════════════════════════════════
+#include "abi/base_types.h"
 #include "boot_blob_parser.hpp"
 
 #include "util/text_cfg.h"
@@ -24,21 +25,21 @@ namespace {
 
 // ── FNV-1a 64 ────────────────────────────────────────────────────
 struct fnv1a64 {
-    uint64_t h = BOOT_CFG_BLOB_CHECKSUM_OFFSET_BASIS;
+    u64 h = BOOT_CFG_BLOB_CHECKSUM_OFFSET_BASIS;
 
-    void add(uint8_t b)
+    void add(u8 b)
     {
         h ^= b;
         h *= BOOT_CFG_BLOB_CHECKSUM_PRIME;
     }
 };
 
-uint32_t read_u32_le(const uint8_t* p)
+u32 read_u32_le(const u8* p)
 {
-    return static_cast<uint32_t>(p[0]) |
-           (static_cast<uint32_t>(p[1]) << 8) |
-           (static_cast<uint32_t>(p[2]) << 16) |
-           (static_cast<uint32_t>(p[3]) << 24);
+    return static_cast<u32>(p[0]) |
+           (static_cast<u32>(p[1]) << 8) |
+           (static_cast<u32>(p[2]) << 16) |
+           (static_cast<u32>(p[3]) << 24);
 }
 
 bool is_key_char(char c)
@@ -61,17 +62,17 @@ int hex_nibble(char c)
     return -1;
 }
 
-constexpr uint32_t kHeaderBytes = BOOT_CFG_BLOB_HEADER_BYTES;
-constexpr uint32_t kChecksumOff =
-    static_cast<uint32_t>(offsetof(boot_cfg_blob_header, key_off_table_checksum));
-constexpr uint32_t kChecksumEnd =
-    static_cast<uint32_t>(offsetof(boot_cfg_blob_header, reserved));
+constexpr u32 kHeaderBytes = BOOT_CFG_BLOB_HEADER_BYTES;
+constexpr u32 kChecksumOff =
+    static_cast<u32>(offsetof(boot_cfg_blob_header, key_off_table_checksum));
+constexpr u32 kChecksumEnd =
+    static_cast<u32>(offsetof(boot_cfg_blob_header, reserved));
 
 }  // namespace
 
 blob_parser::blob_parser(const boot_cfg_blob_header* fvbase, int* res)
     : base(fvbase),
-      file(reinterpret_cast<const uint8_t*>(fvbase)),
+      file(reinterpret_cast<const u8*>(fvbase)),
       file_bytes(0),
       key_count(0),
       table_off(0),
@@ -82,7 +83,7 @@ blob_parser::blob_parser(const boot_cfg_blob_header* fvbase, int* res)
 {
     int rc = static_cast<int>(parse_status::err_argument);
     if (fvbase != nullptr) {
-        uint32_t fb = 0;
+        u32 fb = 0;
         rc = validate(fvbase, &fb);
         if (rc == static_cast<int>(parse_status::ok)) {
             file_bytes = fb;
@@ -99,7 +100,7 @@ blob_parser::blob_parser(const boot_cfg_blob_header* fvbase, int* res)
 }
 
 int blob_parser::validate(const boot_cfg_blob_header* base,
-                          uint32_t* out_file_bytes)
+                          u32* out_file_bytes)
 {
     if (out_file_bytes != nullptr) *out_file_bytes = 0;
     if (base == nullptr) return static_cast<int>(parse_status::err_argument);
@@ -115,7 +116,7 @@ int blob_parser::validate(const boot_cfg_blob_header* base,
     // 偏移表/文本偏移都是 u32；file_bytes 超出 u32 直接拒绝。
     if (h.file_bytes > 0xFFFFFFFFull)
         return static_cast<int>(parse_status::err_file_size);
-    const uint32_t fb = static_cast<uint32_t>(h.file_bytes);
+    const u32 fb = static_cast<u32>(h.file_bytes);
     if (fb < kHeaderBytes)
         return static_cast<int>(parse_status::err_file_size);
 
@@ -126,8 +127,8 @@ int blob_parser::validate(const boot_cfg_blob_header* base,
     if (h.key_count > 0xFFFFFFFFu / BOOT_CFG_BLOB_KEY_OFF_BYTES)
         return static_cast<int>(parse_status::err_table);
 
-    const uint32_t tb =
-        h.key_count * static_cast<uint32_t>(BOOT_CFG_BLOB_KEY_OFF_BYTES);
+    const u32 tb =
+        h.key_count * static_cast<u32>(BOOT_CFG_BLOB_KEY_OFF_BYTES);
     if (h.key_off_table_bytes != tb)
         return static_cast<int>(parse_status::err_table);
     if (h.key_off_table_off > fb || tb > fb - h.key_off_table_off)
@@ -136,10 +137,10 @@ int blob_parser::validate(const boot_cfg_blob_header* base,
         return static_cast<int>(parse_status::err_table);
 
     // ── 故意把整段文件读一遍（趟雷 #PF），同时算整文件校验 ──
-    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(base);
+    const u8* bytes = reinterpret_cast<const u8*>(base);
     fnv1a64 file_sum;
-    for (uint32_t i = 0; i < fb; ++i) {
-        uint8_t b = bytes[i];
+    for (u32 i = 0; i < fb; ++i) {
+        u8 b = bytes[i];
         if (i >= kChecksumOff && i < kChecksumEnd) b = 0;
         file_sum.add(b);
     }
@@ -147,7 +148,7 @@ int blob_parser::validate(const boot_cfg_blob_header* base,
         return static_cast<int>(parse_status::err_file_checksum);
 
     fnv1a64 table_sum;
-    for (uint32_t i = 0; i < tb; ++i)
+    for (u32 i = 0; i < tb; ++i)
         table_sum.add(bytes[h.key_off_table_off + i]);
     if (table_sum.h != h.key_off_table_checksum)
         return static_cast<int>(parse_status::err_table_checksum);
@@ -162,11 +163,11 @@ int blob_parser::validate(const boot_cfg_blob_header* base,
     return static_cast<int>(parse_status::ok);
 }
 
-int blob_parser::validate_text(const uint8_t* file,
+int blob_parser::validate_text(const u8* file,
                                const boot_cfg_blob_header& h)
 {
-    const uint32_t fb = static_cast<uint32_t>(h.file_bytes);
-    const uint32_t tb = fb - h.text_off;
+    const u32 fb = static_cast<u32>(h.file_bytes);
+    const u32 tb = fb - h.text_off;
 
     if (h.key_count == 0)
         return tb == 0 ? static_cast<int>(parse_status::ok)
@@ -176,26 +177,26 @@ int blob_parser::validate_text(const uint8_t* file,
     if (file[fb - 1] != '\n')
         return static_cast<int>(parse_status::err_text);
 
-    for (uint32_t i = h.text_off; i < fb; ++i) {
+    for (u32 i = h.text_off; i < fb; ++i) {
         if (file[i] == 0)
             return static_cast<int>(parse_status::err_text);
     }
     return static_cast<int>(parse_status::ok);
 }
 
-int blob_parser::validate_key_records(const uint8_t* file,
+int blob_parser::validate_key_records(const u8* file,
                                       const boot_cfg_blob_header& h)
 {
     if (h.key_count == 0) return static_cast<int>(parse_status::ok);
 
     const char* const text = reinterpret_cast<const char*>(file);
     const char* const end  = text + h.file_bytes;
-    uint32_t pos = h.text_off;
+    u32 pos = h.text_off;
     const char* prev_key = nullptr;
-    uint32_t prev_len = 0;
+    u32 prev_len = 0;
 
-    for (uint32_t i = 0; i < h.key_count; ++i) {
-        const uint32_t off = read_u32_le(
+    for (u32 i = 0; i < h.key_count; ++i) {
+        const u32 off = read_u32_le(
             file + h.key_off_table_off + i * BOOT_CFG_BLOB_KEY_OFF_BYTES);
 
         // 记录必须首尾相接：第 i 个 offset 必须等于上一条记录结束后的位置。
@@ -212,10 +213,10 @@ int blob_parser::validate_key_records(const uint8_t* file,
         if (p >= end || *p != '=')
             return static_cast<int>(parse_status::err_value_syntax);
 
-        const uint32_t klen = static_cast<uint32_t>(p - rec);
+        const u32 klen = static_cast<u32>(p - rec);
         if (klen == 0 || klen > TEXT_CFG_MAX_KEY)
             return static_cast<int>(parse_status::err_value_syntax);
-        for (uint32_t k = 0; k < klen; ++k) {
+        for (u32 k = 0; k < klen; ++k) {
             if (!is_key_char(rec[k]))
                 return static_cast<int>(parse_status::err_value_syntax);
         }
@@ -227,10 +228,10 @@ int blob_parser::validate_key_records(const uint8_t* file,
         if (ve >= end)
             return static_cast<int>(parse_status::err_text);
 
-        const uint32_t vlen = static_cast<uint32_t>(ve - vs);
+        const u32 vlen = static_cast<u32>(ve - vs);
         if (vlen > TEXT_CFG_MAX_VAL)
             return static_cast<int>(parse_status::err_value_syntax);
-        for (uint32_t k = 0; k < vlen; ++k) {
+        for (u32 k = 0; k < vlen; ++k) {
             if (!is_printable(vs[k]))
                 return static_cast<int>(parse_status::err_value_syntax);
         }
@@ -241,7 +242,7 @@ int blob_parser::validate_key_records(const uint8_t* file,
 
         prev_key = rec;
         prev_len = klen;
-        pos = static_cast<uint32_t>(ve - text) + 1;
+        pos = static_cast<u32>(ve - text) + 1;
     }
 
     if (pos != h.file_bytes)
@@ -255,17 +256,17 @@ const char* blob_parser::find_by_key(const char* key) const
     if (check_res != static_cast<int>(parse_status::ok) || key == nullptr)
         return nullptr;
 
-    const uint32_t want_len = cstr_len(key);
+    const u32 want_len = cstr_len(key);
     if (want_len == 0 || want_len > TEXT_CFG_MAX_KEY) return nullptr;
 
-    uint32_t lo = 0;
-    uint32_t hi = key_count;
+    u32 lo = 0;
+    u32 hi = key_count;
     while (lo < hi) {
-        const uint32_t mid = lo + (hi - lo) / 2;
+        const u32 mid = lo + (hi - lo) / 2;
         const char* const rec = key_record_begin(mid);
         if (rec == nullptr) return nullptr;
 
-        const uint32_t rec_len = key_len_until_equal(
+        const u32 rec_len = key_len_until_equal(
             rec, reinterpret_cast<const char*>(file) + file_bytes);
         if (rec_len == 0) return nullptr;
 
@@ -281,7 +282,7 @@ const char* blob_parser::find_by_key(const char* key) const
 }
 
 bool blob_parser::find(const char* key, const char** value,
-                       uint32_t* value_len) const
+                       u32* value_len) const
 {
     const char* const v = find_by_key(key);
     if (v == nullptr) return false;
@@ -294,7 +295,7 @@ bool blob_parser::find(const char* key, const char** value,
     if (p >= limit) return false;
 
     if (value != nullptr) *value = v;
-    if (value_len != nullptr) *value_len = static_cast<uint32_t>(p - v);
+    if (value_len != nullptr) *value_len = static_cast<u32>(p - v);
     return true;
 }
 
@@ -327,14 +328,14 @@ bool blob_parser::ok() const
     return check_res == static_cast<int>(parse_status::ok);
 }
 
-uint32_t blob_parser::count() const
+u32 blob_parser::count() const
 {
     return ok() ? key_count : 0;
 }
 
-bool blob_parser::entry_at(uint32_t index, const char** key,
-                           uint32_t* key_len, const char** value,
-                           uint32_t* value_len) const
+bool blob_parser::entry_at(u32 index, const char** key,
+                           u32* key_len, const char** value,
+                           u32* value_len) const
 {
     if (!ok() || index >= key_count) return false;
 
@@ -344,7 +345,7 @@ bool blob_parser::entry_at(uint32_t index, const char** key,
     const char* const end = reinterpret_cast<const char*>(file) + file_bytes;
 
     // key：记录起点到第一个 '='。
-    uint32_t klen = key_len_until_equal(rec, end);
+    u32 klen = key_len_until_equal(rec, end);
     if (klen == 0) return false;
 
     // value：'=' 后到下一个 '\n'；构造期已保证 '\n' 存在。
@@ -356,7 +357,7 @@ bool blob_parser::entry_at(uint32_t index, const char** key,
     if (key != nullptr) *key = rec;
     if (key_len != nullptr) *key_len = klen;
     if (value != nullptr) *value = vs;
-    if (value_len != nullptr) *value_len = static_cast<uint32_t>(ve - vs);
+    if (value_len != nullptr) *value_len = static_cast<u32>(ve - vs);
     return true;
 }
 
@@ -379,25 +380,25 @@ const char* blob_parser::status_name(int status)
     return "err_unknown";
 }
 
-const uint8_t* blob_parser::key_record_at(uint32_t index) const
+const u8* blob_parser::key_record_at(u32 index) const
 {
     if (index >= key_count) return nullptr;
     if (table_off > file_bytes) return nullptr;
     if (index * BOOT_CFG_BLOB_KEY_OFF_BYTES > table_bytes) return nullptr;
 
-    const uint32_t off = read_u32_le(
+    const u32 off = read_u32_le(
         file + table_off + index * BOOT_CFG_BLOB_KEY_OFF_BYTES);
     if (off >= file_bytes) return nullptr;
     return file + off;
 }
 
-const char* blob_parser::key_record_begin(uint32_t index) const
+const char* blob_parser::key_record_begin(u32 index) const
 {
-    const uint8_t* const p = key_record_at(index);
+    const u8* const p = key_record_at(index);
     return p == nullptr ? nullptr : reinterpret_cast<const char*>(p);
 }
 
-const char* blob_parser::value_begin(uint32_t index) const
+const char* blob_parser::value_begin(u32 index) const
 {
     const char* const rec = key_record_begin(index);
     return rec == nullptr ? nullptr : value_begin_of_record(rec);
@@ -412,19 +413,19 @@ const char* blob_parser::value_begin_of_record(const char* key_record)
     return p + 1;
 }
 
-uint32_t blob_parser::cstr_len(const char* s)
+u32 blob_parser::cstr_len(const char* s)
 {
     if (s == nullptr) return 0;
-    uint32_t n = 0;
+    u32 n = 0;
     while (s[n] != '\0') ++n;
     return n;
 }
 
-int blob_parser::key_compare(const char* a, uint32_t a_len,
-                             const char* b, uint32_t b_len)
+int blob_parser::key_compare(const char* a, u32 a_len,
+                             const char* b, u32 b_len)
 {
-    const uint32_t n = a_len < b_len ? a_len : b_len;
-    for (uint32_t i = 0; i < n; ++i) {
+    const u32 n = a_len < b_len ? a_len : b_len;
+    for (u32 i = 0; i < n; ++i) {
         const unsigned char ca = static_cast<unsigned char>(a[i]);
         const unsigned char cb = static_cast<unsigned char>(b[i]);
         if (ca != cb) return ca < cb ? -1 : 1;
@@ -433,7 +434,7 @@ int blob_parser::key_compare(const char* a, uint32_t a_len,
     return a_len < b_len ? -1 : 1;
 }
 
-uint32_t blob_parser::key_len_until_equal(const char* key_record,
+u32 blob_parser::key_len_until_equal(const char* key_record,
                                           const char* limit)
 {
     if (key_record == nullptr || limit == nullptr || key_record >= limit)
@@ -442,7 +443,7 @@ uint32_t blob_parser::key_len_until_equal(const char* key_record,
     const char* p = key_record;
     while (p < limit && *p != '=') ++p;
     if (p >= limit) return 0;
-    return static_cast<uint32_t>(p - key_record);
+    return static_cast<u32>(p - key_record);
 }
 
 bool blob_parser::parse_int_value(const char* value, const char* limit, int* out)
@@ -459,12 +460,12 @@ bool blob_parser::parse_int_value(const char* value, const char* limit, int* out
     }
     if (p >= limit || *p == '\n') return false;
 
-    uint64_t mag = 0;
+    u64 mag = 0;
     bool any = false;
     while (p < limit && *p != '\n') {
         const char c = *p++;
         if (c < '0' || c > '9') return false;
-        const uint64_t d = static_cast<uint64_t>(c - '0');
+        const u64 d = static_cast<u64>(c - '0');
         if (mag > (0xFFFFFFFFFFFFFFFFull - d) / 10ull) return false;
         mag = mag * 10ull + d;
         any = true;
@@ -490,10 +491,10 @@ bool blob_parser::parse_uuid_value(const char* value, const char* limit,
         return false;
 
     const char* p = value;
-    uint32_t produced = 0;
+    u32 produced = 0;
 
     // 规范形态：8-4-4-4-12，共 36 字符。
-    for (uint32_t i = 0; i < 36;) {
+    for (u32 i = 0; i < 36;) {
         if (i == 8 || i == 13 || i == 18 || i == 23) {
             if (p >= limit || *p != '-') return false;
             ++p;
@@ -506,7 +507,7 @@ bool blob_parser::parse_uuid_value(const char* value, const char* limit,
         if (hi < 0 || lo < 0) return false;
         if (produced >= 16) return false;
         out->bytes[produced++] =
-            static_cast<uint8_t>((hi << 4) | lo);
+            static_cast<u8>((hi << 4) | lo);
         p += 2;
         i += 2;
     }

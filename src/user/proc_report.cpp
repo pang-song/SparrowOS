@@ -7,7 +7,7 @@
 
 #include "user/proc_report.h"
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "Scheduler/task.h"
 #include "Scheduler/task_pool.h"
@@ -25,7 +25,7 @@
 
 namespace {
 
-const char* task_event_name(uint8_t e)
+const char* task_event_name(u8 e)
 {
     switch (e) {
     case task::event_type_t::init:        return "init";
@@ -41,18 +41,18 @@ const char* task_event_name(uint8_t e)
     }
 }
 
-const char* termination_kind_name(uint8_t kind)
+const char* termination_kind_name(u8 kind)
 {
     switch (kind) {
-    case (uint8_t)termination_kind_t::running: return "running";
-    case (uint8_t)termination_kind_t::exited:  return "exited";
-    case (uint8_t)termination_kind_t::fault:   return "fault";
-    case (uint8_t)termination_kind_t::killed:  return "killed";
+    case (u8)termination_kind_t::running: return "running";
+    case (u8)termination_kind_t::exited:  return "exited";
+    case (u8)termination_kind_t::fault:   return "fault";
+    case (u8)termination_kind_t::killed:  return "killed";
     default:                                   return "?";
     }
 }
 
-const char* thread_state_name(uint8_t s)
+const char* thread_state_name(u8 s)
 {
     switch (s) {
     case task_state_t::init:    return "init";
@@ -86,7 +86,7 @@ void proc_report_dump_std_file(exec_log_slice& out, const char* tag,
 
     char   buf[512];
     char   emit[512];
-    uint32_t emit_len = 0;
+    u32 emit_len = 0;
     bool   header = false;
     auto flush_emit = [&]() {
         if (emit_len == 0) return;
@@ -95,13 +95,13 @@ void proc_report_dump_std_file(exec_log_slice& out, const char* tag,
         emit_len = 0;
     };
     for (;;) {
-        const int64_t n = vfs_read(f, buf, sizeof(buf) - 1);
+        const i64 n = vfs_read(f, buf, sizeof(buf) - 1);
         if (n <= 0) break;
         if (!header) {
             header = true;
             out.print(klog::level::NOTICE, "[%s] %s:\n", tag, label);
         }
-        for (int64_t i = 0; i < n; ++i) {
+        for (i64 i = 0; i < n; ++i) {
             const char ch = buf[i];
             emit[emit_len++] = ch;
             if (ch == '\n' || emit_len == sizeof(emit) - 1)
@@ -114,12 +114,12 @@ void proc_report_dump_std_file(exec_log_slice& out, const char* tag,
 }
 
 void proc_report_termination(exec_log_slice& out, const char* tag,
-                             uint64_t tid, const process* p)
+                             u64 tid, const process* p)
 {
     if (p == nullptr) return;
     const termination_record_t& r = p->termination;
 
-    if (r.kind == (uint8_t)termination_kind_t::fault) {
+    if (r.kind == (u8)termination_kind_t::fault) {
         const char* ktag = (r.kill_tag != nullptr) ? r.kill_tag : "-";
         const char* kwhy_name = (r.kill_why != 0)
                                     ? uproc::errno_name((int)r.kill_why)
@@ -147,7 +147,7 @@ void proc_report_termination(exec_log_slice& out, const char* tag,
               static_cast<unsigned long long>(p->exit_status));
 }
 
-void proc_report_obs(exec_log_slice& out, const char* tag, uint64_t tid,
+void proc_report_obs(exec_log_slice& out, const char* tag, u64 tid,
                      const process* p)
 {
     int fk = 0;
@@ -191,7 +191,7 @@ void proc_report_obs(exec_log_slice& out, const char* tag, uint64_t tid,
 }
 
 void proc_report_task_time_bank(exec_log_slice& out, const char* tag,
-                                uint64_t tid)
+                                u64 tid)
 {
     task_time_bank_t bank{};
     int bk = task_pool::time_bank(tid, &bank);
@@ -204,14 +204,14 @@ void proc_report_task_time_bank(exec_log_slice& out, const char* tag,
     }
 
     char buf[256];
-    uint32_t n = 0;
+    u32 n = 0;
     buf[0] = '\0';
-    for (uint32_t i = 0; i < (uint32_t)task::event_type_COUNT; ++i) {
+    for (u32 i = 0; i < (u32)task::event_type_COUNT; ++i) {
         if (bank.time_us[i] == 0 && bank.counters[i] == 0) continue;
         if (n + 1 >= sizeof(buf)) break;
-        n += klog::format_to(buf + n, (uint32_t)(sizeof(buf) - n),
+        n += klog::format_to(buf + n, (u32)(sizeof(buf) - n),
                              " %s=%lluus/%llu",
-                             task_event_name((uint8_t)i),
+                             task_event_name((u8)i),
                              static_cast<unsigned long long>(bank.time_us[i]),
                              static_cast<unsigned long long>(bank.counters[i]));
     }
@@ -227,12 +227,12 @@ void proc_report_task_time_bank(exec_log_slice& out, const char* tag,
 void proc_report_threads(exec_log_slice& out, const char* tag, process* p)
 {
     if (p == nullptr) return;
-    constexpr uint32_t MAX_THREAD_SNAPSHOT = 32;
+    constexpr u32 MAX_THREAD_SNAPSHOT = 32;
 
-    struct snapshot { uint64_t tid; uint8_t state; uint64_t exit; };
+    struct snapshot { u64 tid; u8 state; u64 exit; };
     snapshot snaps[MAX_THREAD_SNAPSHOT];
-    uint32_t n = 0;
-    uint32_t total = 0;
+    u32 n = 0;
+    u32 total = 0;
     bool truncated = false;
     {
         spinlock_interrupt_about_guard g(p->threads_lock);
@@ -240,7 +240,7 @@ void proc_report_threads(exec_log_slice& out, const char* tag, process* p)
             ++total;
             if (n < MAX_THREAD_SNAPSHOT) {
                 snaps[n].tid   = t->get_tid();
-                snaps[n].state = static_cast<uint8_t>(t->get_state());
+                snaps[n].state = static_cast<u8>(t->get_state());
                 snaps[n].exit  = t->exit_status;
                 ++n;
             } else {
@@ -249,9 +249,9 @@ void proc_report_threads(exec_log_slice& out, const char* tag, process* p)
         }
     }
 
-    uint32_t zombie = 0;
-    for (uint32_t i = 0; i < n; ++i) {
-        if (snaps[i].state == static_cast<uint8_t>(task_state_t::zombie)) ++zombie;
+    u32 zombie = 0;
+    for (u32 i = 0; i < n; ++i) {
+        if (snaps[i].state == static_cast<u8>(task_state_t::zombie)) ++zombie;
         out.print(klog::level::NOTICE,
                   "[%s] thread tid=%llu state=%s exit=%llu\n",
                   tag,

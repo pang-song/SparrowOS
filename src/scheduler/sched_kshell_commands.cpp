@@ -11,6 +11,7 @@
 //     （释放路径会等 sched_owner_cpu 清空），因此这里直接读字段安全；
 //     读到 nullptr 表示该核尚无登记（启动早期或空闲）。
 // ════════════════════════════════════════════════════════════════
+#include "abi/base_types.h"
 #include <cerrno>
 #include "shell/kshell_v2.h"
 #include "log/exec_log_slice.h"
@@ -33,7 +34,7 @@ extern "C" void  e1000e_killtest_queue_release_tx();
 
 namespace {
 
-const char* task_state_name(uint8_t s)
+const char* task_state_name(u8 s)
 {
     switch (static_cast<task_state_t>(s)) {
     case task_state_t::init:    return "init";
@@ -46,7 +47,7 @@ const char* task_state_name(uint8_t s)
     return "?";
 }
 
-const char* ctx_name(uint8_t c)
+const char* ctx_name(u8 c)
 {
     switch (static_cast<task::ctx_choose>(c)) {
     case task::ctx_choose::priv:  return "priv";
@@ -102,11 +103,11 @@ int cmd_ps(const line_t* /*line*/, exec_log_slice& out)
 {
     // ── 每核当前执行者 ──
     out.print(klog::level::INFO, "== running per cpu ==\n");
-    const uint32_t ncpu = g_each_cpu_sched_cmplx_ncpu;
+    const u32 ncpu = g_each_cpu_sched_cmplx_ncpu;
     if (ncpu == 0) {
         out.print(klog::level::INFO, "  (sched_handoff not initialized)\n");
     } else {
-        for (uint32_t c = 0; c < ncpu; ++c) {
+        for (u32 c = 0; c < ncpu; ++c) {
             task* t = each_cpu_at(c).running;
             if (t == nullptr) {
                 out.print(klog::level::INFO, "  cpu%-2u  (no registration)\n", c);
@@ -119,7 +120,7 @@ int cmd_ps(const line_t* /*line*/, exec_log_slice& out)
     }
 
     // ── task_pool 全量快照 ──
-    const uint32_t total = task_pool::snapshot(nullptr, 0);
+    const u32 total = task_pool::snapshot(nullptr, 0);
     out.print(klog::level::INFO, "\n== tasks (%u) ==\n", total);
     if (total == 0) {
         out.print(klog::level::INFO, "  (empty)\n");
@@ -132,9 +133,9 @@ int cmd_ps(const line_t* /*line*/, exec_log_slice& out)
         return -ENOMEM;
     }
 
-    const uint32_t got = task_pool::snapshot(rows, total);
+    const u32 got = task_pool::snapshot(rows, total);
     out.print(klog::level::INFO, "  tid    state    cpu  ctx    name\n");
-    for (uint32_t i = 0; i < got; ++i) {
+    for (u32 i = 0; i < got; ++i) {
         const task_pool_snapshot_t& r = rows[i];
         out.print(klog::level::INFO, "  %5llu  %-7s  %3u  %-5s  %s\n",
                   (unsigned long long)r.tid,
@@ -162,8 +163,8 @@ int cmd_ps(const line_t* /*line*/, exec_log_slice& out)
 // 用法：sleep_hres [req_us=1000] [iters=20]
 int cmd_sleep_hres(const line_t* line, exec_log_slice& out)
 {
-    uint64_t req_us = 1000;
-    uint64_t iters  = 20;
+    u64 req_us = 1000;
+    u64 iters  = 20;
     if (line != nullptr && line->token_count >= 2 &&
         !token_to_uint64(line->tokens[1], &req_us)) {
         out.print(klog::level::ERROR, "usage: sleep_hres [req_us 1..1000000] [iters 1..1000]\n");
@@ -179,18 +180,18 @@ int cmd_sleep_hres(const line_t* line, exec_log_slice& out)
     if (iters == 0)       iters  = 1;
     if (iters > 1000)     iters  = 1000;
 
-    uint64_t min_ov = ~0ull, max_ov = 0, sum_ov = 0;
-    for (uint64_t i = 0; i < iters; ++i) {
-        const uint64_t t0 = ktime::get_microsecond_stamp();
+    u64 min_ov = ~0ull, max_ov = 0, sum_ov = 0;
+    for (u64 i = 0; i < iters; ++i) {
+        const u64 t0 = ktime::get_microsecond_stamp();
         kthread_sleep_hres(req_us);
-        const uint64_t t1 = ktime::get_microsecond_stamp();
-        const uint64_t el = (t1 >= t0) ? (t1 - t0) : 0;
-        const uint64_t ov = (el >= req_us) ? (el - req_us) : 0;
+        const u64 t1 = ktime::get_microsecond_stamp();
+        const u64 el = (t1 >= t0) ? (t1 - t0) : 0;
+        const u64 ov = (el >= req_us) ? (el - req_us) : 0;
         if (ov < min_ov) min_ov = ov;
         if (ov > max_ov) max_ov = ov;
         sum_ov += ov;
     }
-    const uint64_t avg_ov = sum_ov / iters;
+    const u64 avg_ov = sum_ov / iters;
     /* 与 20 ms 兜底对比：avg 明显更小 = 唤醒确实来自 deadline 队列本身。 */
     const bool hres = (avg_ov < 5000);
 
@@ -224,7 +225,7 @@ int cmd_sleep(const line_t* line, exec_log_slice& out)
         return sched_cmd_fail();
     }
 
-    uint64_t us = 0;
+    u64 us = 0;
     if (!token_to_uint64(line->tokens[1], &us)) {
         out.print(klog::level::ERROR, usage);
         return sched_cmd_fail();
@@ -239,9 +240,9 @@ int cmd_sleep(const line_t* line, exec_log_slice& out)
         return 0;
     }
 
-    const uint64_t t0 = ktime::get_microsecond_stamp();
+    const u64 t0 = ktime::get_microsecond_stamp();
     kthread_sleep_hres(us);
-    const uint64_t t1 = ktime::get_microsecond_stamp();
+    const u64 t1 = ktime::get_microsecond_stamp();
     out.print(klog::level::INFO, "SLEEP done us=%llu\n",
               (unsigned long long)(t1 - t0));
     return 0;
@@ -256,19 +257,19 @@ int cmd_sleep(const line_t* line, exec_log_slice& out)
 // 回调跑在时钟 ISR 里：只写内存、不打印、不取锁（契约见 ktime.h）。
 namespace {
 
-constexpr uint32_t TS_N = 4;
+constexpr u32 TS_N = 4;
 
 ktime::timer_node g_ts_node[TS_N];
-uint64_t          g_ts_deadline[TS_N];
-uint64_t          g_ts_fire[TS_N];
-uint32_t          g_ts_fired;
+u64          g_ts_deadline[TS_N];
+u64          g_ts_fire[TS_N];
+u32          g_ts_fired;
 
 ktime::timer_node g_ts_cancel_node;
-uint32_t          g_ts_cancel_fired;
+u32          g_ts_cancel_fired;
 
-uint64_t ts_fire_cb(void* ctx)
+u64 ts_fire_cb(void* ctx)
 {
-    const uint32_t i = (uint32_t)(uintptr_t)ctx;
+    const u32 i = (u32)(uintptr_t)ctx;
     if (i < TS_N) {
         g_ts_fire[i] = ktime::get_microsecond_stamp();
         __atomic_fetch_add(&g_ts_fired, 1, __ATOMIC_RELAXED);
@@ -276,7 +277,7 @@ uint64_t ts_fire_cb(void* ctx)
     return 0;
 }
 
-uint64_t ts_cancel_cb(void* /*ctx*/)
+u64 ts_cancel_cb(void* /*ctx*/)
 {
     __atomic_fetch_add(&g_ts_cancel_fired, 1, __ATOMIC_RELAXED);
     return 0;
@@ -288,11 +289,11 @@ int cmd_timer_selftest(const line_t* /*line*/, exec_log_slice& out)
 {
     g_ts_fired        = 0;
     g_ts_cancel_fired = 0;
-    for (uint32_t i = 0; i < TS_N; ++i) g_ts_fire[i] = 0;
+    for (u32 i = 0; i < TS_N; ++i) g_ts_fire[i] = 0;
 
-    const uint64_t now = ktime::get_microsecond_stamp();
+    const u64 now = ktime::get_microsecond_stamp();
 
-    for (uint32_t i = 0; i < TS_N; ++i) {
+    for (u32 i = 0; i < TS_N; ++i) {
         g_ts_deadline[i] = now + 1000ull * (i + 1);
         if (!ktime::timer_register(g_ts_node[i], g_ts_deadline[i], ts_fire_cb,
                                    (void*)(uintptr_t)i)) {
@@ -313,7 +314,7 @@ int cmd_timer_selftest(const line_t* /*line*/, exec_log_slice& out)
     kthread_sleep_hres(20000);
 
     bool order_ok = true;
-    for (uint32_t i = 0; i < TS_N; ++i) {
+    for (u32 i = 0; i < TS_N; ++i) {
         if (g_ts_fire[i] < g_ts_deadline[i]) order_ok = false;
         if (i > 0 && g_ts_fire[i] < g_ts_fire[i - 1]) order_ok = false;
     }
@@ -397,13 +398,13 @@ int cmd_kill_test(const line_t* line, exec_log_slice& out)
     for (size_t i = 0; i < scene_len; ++i) scene_name[i] = scene.str[i];
     scene_name[scene_len] = '\0';
 
-    uint64_t arm_us = 0;
+    u64 arm_us = 0;
     if (!token_to_uint64(line->tokens[2], &arm_us)) {
         out.print(klog::level::ERROR, usage);
         return sched_cmd_fail();
     }
 
-    uint64_t poll_us = 2000;
+    u64 poll_us = 2000;
     if (line->token_count >= 4) {
         if (!token_to_uint64(line->tokens[3], &poll_us) || poll_us == 0) {
             poll_us = 2000;
@@ -419,7 +420,7 @@ int cmd_kill_test(const line_t* line, exec_log_slice& out)
     }
 
     kthread_creating_package pkg{};
-    pkg.func_raw   = (uint64_t)victim_fn;
+    pkg.func_raw   = (u64)victim_fn;
     pkg.launch_pid = fast_get_processor_id();
     pkg.name       = is_queue ? "kill_test_queue"
                              : (is_if0 ? "kill_test_if0"
@@ -436,8 +437,8 @@ int cmd_kill_test(const line_t* line, exec_log_slice& out)
                       (unsigned)logical_processor_count);
             return sched_cmd_fail();
         }
-        const uint32_t cur   = fast_get_processor_id();
-        const uint32_t other = (cur + 1) % logical_processor_count;
+        const u32 cur   = fast_get_processor_id();
+        const u32 other = (cur + 1) % logical_processor_count;
         pkg.affinity   = 1ull << other;
         pkg.launch_pid = other;
         // 跨核首发：请求入队后立刻踢 other 核（它多半正 hlt 在 common_idle）。
@@ -446,7 +447,7 @@ int cmd_kill_test(const line_t* line, exec_log_slice& out)
         pkg.launch_flags = Scheduler::LAUNCH_PREEMPT;
     }
     int spawn_rc = 0;
-    const uint64_t tid = creat_kthread(&pkg, &spawn_rc);
+    const u64 tid = creat_kthread(&pkg, &spawn_rc);
     if (tid == INVALID_TID || spawn_rc < 0) {
         out.print(klog::level::ERROR,
                   "kill_test: spawn failed rc=%d\n", spawn_rc);
@@ -480,14 +481,14 @@ int cmd_kill_test(const line_t* line, exec_log_slice& out)
     if (is_queue) e1000e_killtest_queue_release_tx();
 
     // 轮询只认 zr，绝不读 zombie_observe 的返回值（zombie 时那是 exit code）。
-    constexpr uint64_t TIMEOUT_US = 2000000;  // 2 s
-    const uint64_t t0 = ktime::get_microsecond_stamp();
+    constexpr u64 TIMEOUT_US = 2000000;  // 2 s
+    const u64 t0 = ktime::get_microsecond_stamp();
     zombie_observe_results_t zr = ZOMBIE_ALIVE;
     bool dead = false;
 
     if (is_wait) {
         // kill_waiter 路径：不睡不轮询，登记后阻塞到 victim 死亡唤醒。
-        const uint64_t wr = kthread_wait_task_dead(target);
+        const u64 wr = kthread_wait_task_dead(target);
         (void)zombie_observe(tid, &zr);
         dead = (zr == ZOMBIE_DEAD || zr == ZOMBIE_TID_NOT_FOUND);
         if (wr == 2) {
@@ -511,7 +512,7 @@ int cmd_kill_test(const line_t* line, exec_log_slice& out)
             kthread_sleep_hres(poll_us);
         }
     }
-    const uint64_t after_us = ktime::get_microsecond_stamp() - t0;
+    const u64 after_us = ktime::get_microsecond_stamp() - t0;
 
     if (!dead) {
         out.print(klog::level::ERROR,
@@ -527,7 +528,7 @@ int cmd_kill_test(const line_t* line, exec_log_slice& out)
     // -EBUSY（retryable）时有界重试（最多 ~50 次 × 2 ms）。
     bool released = false;
     int rel_rc = 0;
-    for (uint32_t attempt = 0; attempt < 50; ++attempt) {
+    for (u32 attempt = 0; attempt < 50; ++attempt) {
         rel_rc = release_kthread(tid);
         if (rel_rc == 0) {
             released = true;

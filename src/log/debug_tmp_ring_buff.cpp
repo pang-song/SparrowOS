@@ -5,6 +5,7 @@
 // 一次 print = 一段文本追加。唯一外部依赖是格式化核心 klog::vprintkv2（freestanding）。
 // 锁【不在此取】—— 调用方编排（见头文件）；本 TU 不做任何加锁 / 关中断。
 // ════════════════════════════════════════════════════════════════
+#include "abi/base_types.h"
 #include "log/debug_tmp_ring_buff.h"
 #include "log/vprintkv2.h"   // klog::vprintkv2 / klog::LOG_LINE_MAX
 #include <cstdarg>
@@ -16,15 +17,15 @@ debug_tmp_ring_buff* interrupt_log_ring = nullptr;
 // ── WRAITH 探针面包屑总开关（见 util/wraith_probe.h）──
 // 默认 1（开）。排障中若要消融面包屑的环锁/带宽观测效应，改 1→0 重编即可
 // （「命中即 panic」的断言不受此开关影响，仍全程生效）。
-namespace wraith { uint32_t probe_verbose = 1; }
+namespace wraith { u32 probe_verbose = 1; }
 
 namespace
 {
-inline void ring_copy(void* dst, const void* src, uint64_t n)
+inline void ring_copy(void* dst, const void* src, u64 n)
 {
-    uint8_t*       d = (uint8_t*)dst;
-    const uint8_t* s = (const uint8_t*)src;
-    for (uint64_t i = 0; i < n; ++i) d[i] = s[i];
+    u8*       d = (u8*)dst;
+    const u8* s = (const u8*)src;
+    for (u64 i = 0; i < n; ++i) d[i] = s[i];
 }
 }  // namespace
 
@@ -52,10 +53,10 @@ void debug_tmp_ring_buff::print(const char* fmt, ...)
     char buf[klog::LOG_LINE_MAX];
     va_list ap;
     va_start(ap, fmt);
-    uint64_t r = klog::vprintkv2(fmt, ap, buf, klog::LOG_LINE_MAX);
+    u64 r = klog::vprintkv2(fmt, ap, buf, klog::LOG_LINE_MAX);
     va_end(ap);
 
-    uint64_t n = (uint32_t)(r & 0xFFFFFFFFu);   // 实写字节（不含结尾 NUL）
+    u64 n = (u32)(r & 0xFFFFFFFFu);   // 实写字节（不含结尾 NUL）
     if (n == 0) return;                          // 空写：游标 / 计数都不动
 
     const char* src = buf;
@@ -65,17 +66,17 @@ void debug_tmp_ring_buff::print(const char* fmt, ...)
         n    = working_soul.buffSize;
     }
 
-    uint64_t pos       = working_soul.accumulate_mileage % working_soul.buffSize;
-    uint64_t remaining = working_soul.buffSize - pos;
+    u64 pos       = working_soul.accumulate_mileage % working_soul.buffSize;
+    u64 remaining = working_soul.buffSize - pos;
 
     if (n <= remaining)
     {
-        ring_copy((uint8_t*)working_soul.buff + pos, src, n);
+        ring_copy((u8*)working_soul.buff + pos, src, n);
     }
     else
     {
-        ring_copy((uint8_t*)working_soul.buff + pos, src, remaining);
-        ring_copy((uint8_t*)working_soul.buff, src + remaining, n - remaining);
+        ring_copy((u8*)working_soul.buff + pos, src, remaining);
+        ring_copy((u8*)working_soul.buff, src + remaining, n - remaining);
     }
 
     working_soul.accumulate_mileage      += n;

@@ -16,6 +16,7 @@
  * `device_v1_mmio.cpp`。
  */
 
+#include "abi/base_types.h"
 #include "arch/x86_64/core_hardwares/e1000e/device_v1.hpp"
 
 #include "arch/x86_64/core_hardwares/e1000e/csr_bits.hpp"   // STATUS 的 LU/SPEED/FD
@@ -44,19 +45,19 @@ namespace phyacc = e1000e_phy;                          // family_ops / phy_ctx 
 //     10M 时 LPA 位尚未生效，读到 0x0000），继续等、每次 LU=1 重读，
 //     期间不判 stable，直到 20 s 上界兜底。
 // 超时只记 down/unstable，不是失败（计划 §0.3）。
-constexpr uint64_t kLinkPollIntervalUs = 100'000;
-constexpr uint64_t kLinkStableTimeoutUs = 20'000'000;
-constexpr uint32_t kLinkStableSamples   = 3;
-constexpr uint32_t kLinkStable1000Samples = 10;
+constexpr u64 kLinkPollIntervalUs = 100'000;
+constexpr u64 kLinkStableTimeoutUs = 20'000'000;
+constexpr u32 kLinkStableSamples   = 3;
+constexpr u32 kLinkStable1000Samples = 10;
 // link_up 失败后（同一 (speed,fd)）每 1 s 重试一次；随 20 s 上界自然收敛。
-constexpr uint64_t kLinkUpRetryUs = 1'000'000;
+constexpr u64 kLinkUpRetryUs = 1'000'000;
 
 // MII_STAT1000（reg 10）的 LPA 位（Linux mii.h）：
 //   LPA_1000FULL = 0x0800，LPA_1000HALF = 0x0400（0x0400 **不是** full），
 //   0x8000 = LPA_1000MSFAIL，0x4000 = LPA_1000MSRES（协商结果，不是能力）。
 // 「对端是否支持 1000」= (LPA_1000FULL | LPA_1000HALF) 任一置位。
-constexpr uint16_t kStat1000LpaFull = 0x0800;
-constexpr uint16_t kStat1000LpaHalf = 0x0400;
+constexpr u16 kStat1000LpaFull = 0x0800;
+constexpr u16 kStat1000LpaHalf = 0x0400;
 
 /**
  * 对端 1000BASE-T 能力四态。
@@ -66,7 +67,7 @@ constexpr uint16_t kStat1000LpaHalf = 0x0400;
  * 随后协商到 1G）或读失败都不能据此判定对端没有 1000 能力。未知时继续等，
  * 每次 LU=1 重读，直到看到明确的 1000 位或回退到「读到非 0 且无 1000 位」。
  */
-enum class partner_1000_t : uint8_t { unknown, none, half, full };
+enum class partner_1000_t : u8 { unknown, none, half, full };
 
 inline const char* partner_1000_name(partner_1000_t p)
 {
@@ -78,7 +79,7 @@ inline const char* partner_1000_name(partner_1000_t p)
     }
 }
 
-inline partner_1000_t classify_partner_1000(loc_code_t rc, uint16_t stat1000)
+inline partner_1000_t classify_partner_1000(loc_code_t rc, u16 stat1000)
 {
     if (rc != 0 || stat1000 == 0)
         return partner_1000_t::unknown;
@@ -94,15 +95,15 @@ inline partner_1000_t classify_partner_1000(loc_code_t rc, uint16_t stat1000)
 // IEEE 802.3 clause 22 寄存器号（Linux e1000e phy.h：MII_BMCR / MII_BMSR /
 // MII_PHYSID1 / MII_PHYSID2）。page 0 的 MDIO 地址按家族取：82574 = 1，
 // I219（PCH HV）= 2（family_profile::page0_addr）；这里是未知家族的缺省值。
-constexpr uint16_t kPhyMdioAddr    = 1;
-constexpr uint32_t kMiiBmcr        = 0x00;
-constexpr uint32_t kMiiBmsr        = 0x01;
-constexpr uint32_t kMiiPhysId1     = 0x02;
-constexpr uint32_t kMiiPhysId2     = 0x03;
-constexpr uint32_t kMiiAdvertise   = 0x04;     // MII_ADVERTISE（只用于回读日志）
-constexpr uint32_t kMiiCtrl1000    = 0x09;     // MII_CTRL1000（只用于回读日志）
-constexpr uint32_t kMiiStat1000    = 0x0A;     // MII_STAT1000（对端 1000BASE-T 能力）
-constexpr uint16_t kBmsrLstatus    = 0x0004;   // BMSR_LSTATUS（Linux mii.h）
+constexpr u16 kPhyMdioAddr    = 1;
+constexpr u32 kMiiBmcr        = 0x00;
+constexpr u32 kMiiBmsr        = 0x01;
+constexpr u32 kMiiPhysId1     = 0x02;
+constexpr u32 kMiiPhysId2     = 0x03;
+constexpr u32 kMiiAdvertise   = 0x04;     // MII_ADVERTISE（只用于回读日志）
+constexpr u32 kMiiCtrl1000    = 0x09;     // MII_CTRL1000（只用于回读日志）
+constexpr u32 kMiiStat1000    = 0x0A;     // MII_STAT1000（对端 1000BASE-T 能力）
+constexpr u16 kBmsrLstatus    = 0x0004;   // BMSR_LSTATUS（Linux mii.h）
 
 }  // namespace
 
@@ -143,14 +144,14 @@ loc_code_t e1000e_device_v1_t::read_phy_report(phy_report_t* out)
 
     // RAR0：RAL0 是 MAC[0..3]（小端），RAH0 低 16 位是 MAC[4..5]。
     // 真机 I219 的硬件预载值就是线上 src 的权威来源（H3 直接用它）。
-    const uint32_t ral = read_reg(regs::RAL(0));
-    const uint32_t rah = read_reg(regs::RAH(0));
-    out->rar[0] = static_cast<uint8_t>(ral);
-    out->rar[1] = static_cast<uint8_t>(ral >> 8);
-    out->rar[2] = static_cast<uint8_t>(ral >> 16);
-    out->rar[3] = static_cast<uint8_t>(ral >> 24);
-    out->rar[4] = static_cast<uint8_t>(rah);
-    out->rar[5] = static_cast<uint8_t>(rah >> 8);
+    const u32 ral = read_reg(regs::RAL(0));
+    const u32 rah = read_reg(regs::RAH(0));
+    out->rar[0] = static_cast<u8>(ral);
+    out->rar[1] = static_cast<u8>(ral >> 8);
+    out->rar[2] = static_cast<u8>(ral >> 16);
+    out->rar[3] = static_cast<u8>(ral >> 24);
+    out->rar[4] = static_cast<u8>(rah);
+    out->rar[5] = static_cast<u8>(rah >> 8);
 
     // ── PHY 侧：page 0 的 MDIO 地址来自家族 profile（H2a）────────
     // 82574 是 addr 1；I219（PCH HV）是 addr 2（Linux
@@ -171,8 +172,8 @@ loc_code_t e1000e_device_v1_t::read_phy_report(phy_report_t* out)
 
     e1000e_phy::mdic_detail d1{};
     e1000e_phy::mdic_detail d2{};
-    uint16_t id1 = 0;
-    uint16_t id2 = 0;
+    u16 id1 = 0;
+    u16 id2 = 0;
     (void)e1000e_phy::mdic_read(mdic_ctx, kMiiPhysId1, &id1, &d1);
     (void)e1000e_phy::mdic_read(mdic_ctx, kMiiPhysId2, &id2, &d2);
 
@@ -181,13 +182,13 @@ loc_code_t e1000e_device_v1_t::read_phy_report(phy_report_t* out)
     out->mdic_echo_ok = d1.echo_ok && d2.echo_ok;
     // Linux e1000e_get_phy_id：PHY_ID1（reg 2）是高 16 位，PHY_ID2（reg 3）
     // 是低 16 位（低 4 位是 revision，id 里保留原样，和 Linux 打印口径一致）。
-    out->phy_id       = (static_cast<uint32_t>(id1) << 16) | id2;
+    out->phy_id       = (static_cast<u32>(id1) << 16) | id2;
     out->id_ok        = out->mdic_ready && !out->mdic_error && out->mdic_echo_ok;
 
     // ID 失败也继续读 BMCR/BMSR：读不到就是 0，报告里能看出「PHY 不可达」
     // 而 MAC 侧快照仍然完整（H2 从这里判断是 SMBus/ULP 还是别的）。
-    uint16_t bmcr = 0;
-    uint16_t bmsr = 0;
+    u16 bmcr = 0;
+    u16 bmsr = 0;
     (void)e1000e_phy::mdic_read(mdic_ctx, kMiiBmcr, &bmcr, nullptr);
     (void)e1000e_phy::mdic_read(mdic_ctx, kMiiBmsr, &bmsr, nullptr);
     out->bmcr = bmcr;
@@ -203,7 +204,7 @@ loc_code_t e1000e_device_v1_t::read_phy_report(phy_report_t* out)
 // PHY 分页读 / 写（H1：`e1000e phyrd` / `e1000e phywr` 的底座）
 // ════════════════════════════════════════════════════════════════
 
-loc_code_t e1000e_device_v1_t::phy_read(uint32_t page, uint32_t reg, uint16_t* out)
+loc_code_t e1000e_device_v1_t::phy_read(u32 page, u32 reg, u16* out)
 {
     if (out == nullptr || profile_ == nullptr || profile_->ops == nullptr ||
         profile_->ops->read_reg == nullptr)
@@ -231,7 +232,7 @@ loc_code_t e1000e_device_v1_t::phy_read(uint32_t page, uint32_t reg, uint16_t* o
     return rc;
 }
 
-loc_code_t e1000e_device_v1_t::phy_write(uint32_t page, uint32_t reg, uint16_t value)
+loc_code_t e1000e_device_v1_t::phy_write(u32 page, u32 reg, u16 value)
 {
     if (profile_ == nullptr || profile_->ops == nullptr ||
         profile_->ops->write_reg == nullptr)
@@ -268,7 +269,7 @@ loc_code_t e1000e_device_v1_t::phy_write(uint32_t page, uint32_t reg, uint16_t v
  *   · 没有 sink → `klog::printk(level, "%s", body)`：落持久环（实机 log flush 用）。
  * 两条路径的正文完全一致，前缀 `[e1000e] ` 由调用点的格式串提供。
  */
-void e1000e_device_v1_t::log_line(uint8_t level, const char* fmt, ...)
+void e1000e_device_v1_t::log_line(u8 level, const char* fmt, ...)
 {
     if (fmt == nullptr)
         return;
@@ -276,12 +277,12 @@ void e1000e_device_v1_t::log_line(uint8_t level, const char* fmt, ...)
     char body[klog::LOG_LINE_MAX];
     va_list ap;
     va_start(ap, fmt);
-    const uint64_t packed = klog::vprintkv2(fmt, ap, body, (uint32_t)sizeof(body));
+    const u64 packed = klog::vprintkv2(fmt, ap, body, (u32)sizeof(body));
     va_end(ap);
 
-    uint32_t n = static_cast<uint32_t>(packed & 0xFFFFFFFFull);
-    if (n >= static_cast<uint32_t>(sizeof(body)))
-        n = static_cast<uint32_t>(sizeof(body)) - 1u;
+    u32 n = static_cast<u32>(packed & 0xFFFFFFFFull);
+    if (n >= static_cast<u32>(sizeof(body)))
+        n = static_cast<u32>(sizeof(body)) - 1u;
     body[n] = '\0';
 
     if (log_sink_.print != nullptr)
@@ -330,7 +331,7 @@ loc_code_t e1000e_device_v1_t::phy_bringup()
 
     // ③ PHY ID 必须命中 profile 的型号表：读不到/型号不符都不继续。
     log_line(klog::level::INFO, "[e1000e] phy: id begin\n");
-    uint32_t id = 0;
+    u32 id = 0;
     if (phyacc::phy_read_id(ctx, ops, &id) != 0) {
         log_line(klog::level::ERROR, "[e1000e] phy: id read failed\n");
         return SRC_LOC();
@@ -349,7 +350,7 @@ loc_code_t e1000e_device_v1_t::phy_bringup()
         log_line(klog::level::ERROR, "[e1000e] phy: power-up failed\n");
         return SRC_LOC();
     }
-    uint16_t bmcr = 0;
+    u16 bmcr = 0;
     (void)ops.read_reg(ctx, 0, kMiiBmcr, &bmcr);
     log_line(klog::level::INFO, "[e1000e] phy: power-up ok bmcr=0x%04x\n",
              (unsigned)bmcr);
@@ -360,8 +361,8 @@ loc_code_t e1000e_device_v1_t::phy_bringup()
         log_line(klog::level::ERROR, "[e1000e] phy: copper_setup failed\n");
         return SRC_LOC();
     }
-    uint16_t adv = 0;
-    uint16_t ctrl1000 = 0;
+    u16 adv = 0;
+    u16 ctrl1000 = 0;
     if (ops.read_reg(ctx, 0, kMiiAdvertise, &adv) == 0 &&
         ops.read_reg(ctx, 0, kMiiCtrl1000, &ctrl1000) == 0) {
         log_line(klog::level::INFO,
@@ -436,15 +437,15 @@ void e1000e_device_v1_t::observe_link(e1000e_phy::phy_ctx& ctx)
     //   · 中途 down 继续等，不算失败。link 仍不是 online 的成败条件。
     log_line(klog::level::INFO, "[e1000e] phy: link poll begin\n");
     const phyacc::family_ops& ops = *profile_->ops;
-    const uint64_t start_us = ktime::get_microsecond_stamp();
-    uint64_t waited_us = 0;
+    const u64 start_us = ktime::get_microsecond_stamp();
+    u64 waited_us = 0;
 
     // 对端 1000BASE-T 能力：page 0 reg 10 的 LPA 位是**对端通告**的镜像
     // （本侧 advertise 在 copper_setup 里已写）。LPA 在自协商完成后才有效，
     // 所以这里只是「开场快照」，每次 LU=1 的采样都会刷新（见循环内）：
     // 读到 0 / 读失败 = unknown（继续等），出现 1000 位 = full/half，
     // 只有读到**非 0 且无 1000 位**才判定对端确实不支持 1000。
-    uint16_t stat1000 = 0;
+    u16 stat1000 = 0;
     loc_code_t last_stat1000_rc = ops.read_reg(ctx, 0, kMiiStat1000, &stat1000);
     partner_1000_t partner = classify_partner_1000(last_stat1000_rc, stat1000);
     if (last_stat1000_rc != 0)
@@ -457,28 +458,28 @@ void e1000e_device_v1_t::observe_link(e1000e_phy::phy_ctx& ctx)
              partner_1000_name(partner), (unsigned)stat1000,
              (int)last_stat1000_rc);
 
-    uint16_t bmsr = 0;
-    uint32_t status = 0;
+    u16 bmsr = 0;
+    u32 status = 0;
     bool up = false;
     bool stable = false;
-    uint32_t samples = 0;
-    uint32_t observed_speed = 0;
+    u32 samples = 0;
+    u32 observed_speed = 0;
     bool observed_fd = false;
 
     // 上一次成功「应用 workaround」的 (speed,fd)。down 后清掉，重新 up 时
     // 重新应用（掉链期间硬件可能改过 K1/PLL 相关状态）。
     bool have_applied = false;
-    uint32_t applied_speed = 0;
+    u32 applied_speed = 0;
     bool applied_fd = false;
     bool applied_ok = false;        // 该 (speed,fd) 上的 link_up 是否成功
-    uint64_t last_link_up_us = 0;   // 上一次调用 link_up 的时刻（重试用）
-    uint32_t stable_run = 0;
+    u64 last_link_up_us = 0;   // 上一次调用 link_up 的时刻（重试用）
+    u32 stable_run = 0;
 
     for (;;) {
         // BMSR.LSTATUS 是「link 掉过就锁低」的位：连读两次取第二次
         // （Linux 的 read-once-then-check 同形）。读不到就记 unknown，不猜。
-        uint16_t bmsr_first = 0;
-        uint16_t bmsr_now = 0;
+        u16 bmsr_first = 0;
+        u16 bmsr_now = 0;
         if (ops.read_reg(ctx, 0, kMiiBmsr, &bmsr_first) != 0 ||
             ops.read_reg(ctx, 0, kMiiBmsr, &bmsr_now) != 0) {
             log_line(klog::level::WARNING,
@@ -493,7 +494,7 @@ void e1000e_device_v1_t::observe_link(e1000e_phy::phy_ctx& ctx)
         const bool lstatus = (bmsr & kBmsrLstatus) != 0;
         up = lu || lstatus;
 
-        uint32_t speed = 0;
+        u32 speed = 0;
         bool fd = false;
         if (lu) {
             switch (status & cbits::status::SPEED_MASK) {
@@ -507,7 +508,7 @@ void e1000e_device_v1_t::observe_link(e1000e_phy::phy_ctx& ctx)
             // LPA 只在自协商完成后有效：每次 LU=1 都刷新对端 1000 能力。
             // 读失败按 unknown 处理（打一行 WARNING，不静默当 0），但不把
             // 已经确认过的 full/half 降级——一次 MDIC 抖动不算「对端降级」。
-            uint16_t stat1000_now = 0;
+            u16 stat1000_now = 0;
             const loc_code_t rc_now =
                 ops.read_reg(ctx, 0, kMiiStat1000, &stat1000_now);
             const partner_1000_t now_state =
@@ -559,7 +560,7 @@ void e1000e_device_v1_t::observe_link(e1000e_phy::phy_ctx& ctx)
             have_applied = false;
             applied_ok = false;
         } else if (lu) {
-            const uint64_t now_us = ktime::get_microsecond_stamp();
+            const u64 now_us = ktime::get_microsecond_stamp();
             const bool pair_changed =
                 !have_applied || speed != applied_speed || fd != applied_fd;
             // 同一 (speed,fd) 上 link_up 失败过 → 每 1 s 再试一次；上界
@@ -607,7 +608,7 @@ void e1000e_device_v1_t::observe_link(e1000e_phy::phy_ctx& ctx)
         waited_us = ktime::get_microsecond_stamp() - start_us;
         const bool prefer_1000 =
             (partner == partner_1000_t::full || partner == partner_1000_t::half);
-        const uint32_t need_samples =
+        const u32 need_samples =
             (partner == partner_1000_t::none) ? kLinkStableSamples
                                               : kLinkStable1000Samples;
         if (up && lu && stable_run >= need_samples) {

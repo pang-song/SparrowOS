@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "abi/boot.h"
 #include "abi/src_loc.h"
 #include "init/init_asset_registry.h"
@@ -44,7 +45,7 @@ static void dump_header_v2(const init_to_kernel_header_v2* h, vaddr_t pkt_va) {
     if (h->phymem_segment_count) {
         const phymem_segment* map = (const phymem_segment*)(pkt_va + h->phymem_segments);
         init_printk("  -- phymem_segments (%lx) --", (unsigned long)h->phymem_segment_count);
-        for (uint64_t i = 0; i < h->phymem_segment_count; i++)
+        for (u64 i = 0; i < h->phymem_segment_count; i++)
             init_printk("    [%lx] 0x%lx +0x%lx %s", (unsigned long)i,
                         (unsigned long)map[i].start, (unsigned long)map[i].size,
                         memtype_str(map[i].type));
@@ -54,10 +55,10 @@ static void dump_header_v2(const init_to_kernel_header_v2* h, vaddr_t pkt_va) {
     if (h->properties_count) {
         const asset_entry_t* props = (const asset_entry_t*)(pkt_va + h->properties_table);
         init_printk("  -- properties (%lx) --", (unsigned long)h->properties_count);
-        for (uint64_t i = 0; i < h->properties_count; i++)
+        for (u64 i = 0; i < h->properties_count; i++)
             init_printk("    [%lx] '%s' data@off 0x%lx", (unsigned long)i,
-                        (const char*)(pkt_va + (uint64_t)props[i].name),
-                        (unsigned long)(uint64_t)props[i].data);
+                        (const char*)(pkt_va + (u64)props[i].name),
+                        (unsigned long)(u64)props[i].data);
     }
 
     // free_segs（free_seg_descriptor_t 解包：索引式，无需重定位——
@@ -65,7 +66,7 @@ static void dump_header_v2(const init_to_kernel_header_v2* h, vaddr_t pkt_va) {
     if (h->free_segs_count) {
         const free_seg_descriptor_t* descs = (const free_seg_descriptor_t*)(pkt_va + h->free_segs_descriptors_table);
         init_printk("  -- free_segs_descriptors_table (%lx) --", (unsigned long)h->free_segs_count);
-        for (uint64_t i = 0; i < h->free_segs_count; i++) {
+        for (u64 i = 0; i < h->free_segs_count; i++) {
             init_printk("    [%lx] pure_memview_idx=%lx baseidx_in_memmap=%lx",
                         (unsigned long)i, (unsigned long)descs[i].in_pure_memview_idx,
                         (unsigned long)descs[i].baseidx_in_memmap);
@@ -115,41 +116,41 @@ static void dump_header_v2(const init_to_kernel_header_v2* h, vaddr_t pkt_va) {
 //
 phyaddr_t build_init_to_kernel_header(
     phyaddr_t                pkt_pbase,
-    uint64_t                 pkt_pages,
+    u64                 pkt_pages,
     const BootInfoHeader_v2* header,
     phymem_segment*          seg_view,
-    uint64_t                 seg_count)
+    u64                 seg_count)
 {
-    uint8_t* base = reinterpret_cast<uint8_t*>(PHYACC_VA(pkt_pbase));
+    u8* base = reinterpret_cast<u8*>(PHYACC_VA(pkt_pbase));
 
-    const uint64_t props_count = g_asset_registry ? g_asset_registry->size() : 0;
-    const uint64_t free_segs_count = page_allocator_v2::get_free_segs_count();
+    const u64 props_count = g_asset_registry ? g_asset_registry->size() : 0;
+    const u64 free_segs_count = page_allocator_v2::get_free_segs_count();
     free_seg_descriptor_t* free_segs = page_allocator_v2::get_free_segs();
 
-    const uint64_t hdr_sz = sizeof(init_to_kernel_header_v2);
-    const uint64_t seg_sz = seg_count * sizeof(phymem_segment);
-    const uint64_t freeseg_sz = free_segs_count * sizeof(free_seg_descriptor_t);
-    const uint64_t ent_sz = props_count * sizeof(asset_entry_t);
+    const u64 hdr_sz = sizeof(init_to_kernel_header_v2);
+    const u64 seg_sz = seg_count * sizeof(phymem_segment);
+    const u64 freeseg_sz = free_segs_count * sizeof(free_seg_descriptor_t);
+    const u64 ent_sz = props_count * sizeof(asset_entry_t);
 
     // ---- 第一遍：name 区 / blob 区 累计，逐资产记 name_off + blob_sz ----
-    struct prop_plan_t { uint64_t name_off; uint64_t blob_sz; };
+    struct prop_plan_t { u64 name_off; u64 blob_sz; };
     prop_plan_t* plan = nullptr;
     if (props_count) plan = new prop_plan_t[props_count];
 
-    uint64_t names_cursor = align_up(hdr_sz, 8);
-    uint64_t blobs_total  = 0;
+    u64 names_cursor = align_up(hdr_sz, 8);
+    u64 blobs_total  = 0;
     {
-        uint64_t i = 0;
+        u64 i = 0;
         if (g_asset_registry) {
             for (auto it = g_asset_registry->begin(); it != g_asset_registry->end(); ++it, ++i) {
-                const uint64_t bsz = asset_desc_size(*it);
+                const u64 bsz = asset_desc_size(*it);
                 if (!it->name || !it->data || bsz == 0) {
                     init_printk("BUILD_HEADER FATAL: bad asset '%s'",
                                 it->name ? it->name : "(null)");
                     if (plan) delete[] plan;
                     return SRC_LOC();
                 }
-                const uint64_t name_off = align_up(names_cursor, 8);
+                const u64 name_off = align_up(names_cursor, 8);
                 names_cursor = name_off + strlen_in_kernel(it->name) + 1;
                 plan[i] = { name_off, bsz };
                 blobs_total += align_up(bsz, 8);
@@ -157,13 +158,13 @@ phyaddr_t build_init_to_kernel_header(
         }
     }
 
-    const uint64_t entries_off = align_up(names_cursor, 8);
-    const uint64_t blobs_off   = align_up(entries_off + ent_sz, 8);
-    const uint64_t segs_off    = align_up(blobs_off + blobs_total, 8);
-    const uint64_t freesegs_off = align_up(segs_off + seg_sz, 8);
-    const uint64_t total       = freesegs_off + freeseg_sz;
+    const u64 entries_off = align_up(names_cursor, 8);
+    const u64 blobs_off   = align_up(entries_off + ent_sz, 8);
+    const u64 segs_off    = align_up(blobs_off + blobs_total, 8);
+    const u64 freesegs_off = align_up(segs_off + seg_sz, 8);
+    const u64 total       = freesegs_off + freeseg_sz;
 
-    const uint64_t allocated = pkt_pages * 4096;
+    const u64 allocated = pkt_pages * 4096;
     if (total > allocated) {
         init_printk("BUILD_HEADER FATAL: pkt too small: need 0x%lx but have 0x%lx",
                     (unsigned long)total, (unsigned long)allocated);
@@ -199,13 +200,13 @@ phyaddr_t build_init_to_kernel_header(
 
     // ---- properties：name 串 + entries + desc blob（name/data 存包内偏移） ----
     if (props_count && g_asset_registry) {
-        uint64_t i = 0;
-        uint64_t blob_cursor = blobs_off;
+        u64 i = 0;
+        u64 blob_cursor = blobs_off;
         asset_entry_t* dst_ent = reinterpret_cast<asset_entry_t*>(base + entries_off);
         for (auto it = g_asset_registry->begin(); it != g_asset_registry->end(); ++it, ++i) {
-            const uint64_t name_off = plan[i].name_off;
-            const uint64_t blob_off = blob_cursor;
-            const uint64_t bsz      = plan[i].blob_sz;
+            const u64 name_off = plan[i].name_off;
+            const u64 blob_off = blob_cursor;
+            const u64 bsz      = plan[i].blob_sz;
 
             memmove(base + name_off, it->name, strlen_in_kernel(it->name) + 1);
             memmove(base + blob_off, it->data, bsz);

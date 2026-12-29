@@ -9,7 +9,7 @@
 // ════════════════════════════════════════════════════════════════════
 #include "arch/x86_64/msr_report.h"
 
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "arch/x86_64/cpuid_intel.h"     // cpuid / rdmsr / fast_get_processor_id
 #include "log/init_printk.h"             // init_printk（环 + UART，AP 可调用）
 
@@ -19,7 +19,7 @@ namespace
 // 门禁位：来自 SDM 的 CPUID 枚举，不是猜的。
 //   CPUID.06H:ECX[3] = ENERGY_PERF_BIAS 支持 ⇒ 1B0H 存在
 //   CPUID.06H:EAX[7] = HWP 基线 ⇒ 770H / 774H 存在
-enum : uint8_t {
+enum : u8 {
     GATE_NONE = 0,
     GATE_HWP  = 1,   // 需要 CPUID.06H:EAX[7]
     GATE_EPB  = 2,   // 需要 CPUID.06H:ECX[3]
@@ -27,9 +27,9 @@ enum : uint8_t {
 
 struct msr_probe
 {
-    uint16_t    addr;
+    u16    addr;
     const char* name;
-    uint8_t     gate;
+    u8     gate;
 };
 
 // 顺序刻意固定：崩溃时"最后一个成功打印的 addr"就是定位依据，
@@ -47,20 +47,20 @@ constexpr msr_probe kProbes[] = {
     { 0x774, "IA32_HWP_REQUEST",       GATE_HWP  },
     { 0x0E2, "PKG_CST_CONFIG_CONTROL", GATE_NONE },
 };
-constexpr uint32_t kProbeCount = sizeof(kProbes) / sizeof(kProbes[0]);
+constexpr u32 kProbeCount = sizeof(kProbes) / sizeof(kProbes[0]);
 
 } // namespace
 
 void msr_report_emit(const char* role)
 {
     // CPUID.06H 一次取全：EAX[7] = HWP，ECX[3] = EPB。
-    uint32_t eax = 6, ebx = 0, ecx = 0, edx = 0;
+    u32 eax = 6, ebx = 0, ecx = 0, edx = 0;
     cpuid(&eax, &ebx, &ecx, &edx);
     const bool has_hwp = (eax & (1u << 7)) != 0;
     const bool has_epb = (ecx & (1u << 3)) != 0;
 
-    const uint32_t cpu    = fast_get_processor_id();
-    const uint32_t apicid = fast_get_x2apic_id();
+    const u32 cpu    = fast_get_processor_id();
+    const u32 apicid = fast_get_x2apic_id();
 
     // 核头一行：即使第一条 MSR 就炸，也知道是谁、在什么角色下炸的。
     init_printk("[msr] ---- cpu=%u apic=0x%x role=%s ----",
@@ -74,7 +74,7 @@ void msr_report_emit(const char* role)
     //   Linux 的判据同构：intel_pstate_hwp_is_enabled() = rdmsr(MSR_PM_ENABLE) & 1。
     bool hwp_on = false;
 
-    for (uint32_t i = 0; i < kProbeCount; ++i) {
+    for (u32 i = 0; i < kProbeCount; ++i) {
         const msr_probe& p = kProbes[i];
 
         if (p.gate == GATE_HWP && !has_hwp) {
@@ -95,7 +95,7 @@ void msr_report_emit(const char* role)
             continue;
         }
 
-        const uint64_t v = rdmsr(p.addr);
+        const u64 v = rdmsr(p.addr);
         if (p.addr == 0x770) hwp_on = (v & 1ULL) != 0;
         init_printk("[msr] cpu=%u %03x=0x%016llx (%s)",
                     (unsigned)cpu, (unsigned)p.addr,

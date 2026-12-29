@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "panic/panic_heap.h"
 #include "init/init_heap_v3.h"       // 与 init.elf 同一份分配器算法（类名带 init 是历史）
 #include "panic/panic_pmem.h"        // 数据面 + 位图的页框来源
@@ -33,19 +34,19 @@ extern vaddr_t g_pa_window_vbase;
 
 namespace {
 
-constexpr uint32_t kDataMiB     = 128u;                   // RavenFS 大卷位图预算
-constexpr uint32_t kDataBytes   = kDataMiB * 1024u * 1024u; // 128 MiB
+constexpr u32 kDataMiB     = 128u;                   // RavenFS 大卷位图预算
+constexpr u32 kDataBytes   = kDataMiB * 1024u * 1024u; // 128 MiB
 // init_heap 的 bitmap 粒度为 1 bit = 8 字节 ⇒ 位图字节 = 数据面 / 64。
-constexpr uint32_t kBitmapBytes = kDataBytes / 64;       // 2 MiB
-constexpr uint64_t kPageBytes   = 0x1000;
-constexpr uint8_t  kDataAlignLog2 = 12;                  // 4K 对齐：不额外抬高碎片门槛
+constexpr u32 kBitmapBytes = kDataBytes / 64;       // 2 MiB
+constexpr u64 kPageBytes   = 0x1000;
+constexpr u8  kDataAlignLog2 = 12;                  // 4K 对齐：不额外抬高碎片门槛
 
 init_heap g_panic_heap;     // BSS；常量初始化，无全局 C++ 构造
 bool      g_ready = false;
-uint64_t  g_data_pa = 0;
-uint64_t  g_data_va = 0;
+u64  g_data_pa = 0;
+u64  g_data_va = 0;
 
-[[noreturn]] void heap_halt(const char* why, uint64_t need)
+[[noreturn]] void heap_halt(const char* why, u64 need)
 {
     panic_log::printk("panic_heap: %s need=%lu size=%lu used=%lu free=%lu — halted\n",
                       why,
@@ -61,7 +62,7 @@ uint64_t  g_data_va = 0;
 // ════════════════════════════════════════════════════════════════
 // 建堆：MM（页框级）就绪后的第一条动作
 // ════════════════════════════════════════════════════════════════
-bool panic_heap_init(uint64_t vbase, uint64_t pa_limit)
+bool panic_heap_init(u64 vbase, u64 pa_limit)
 {
     if (g_ready) return true;
     if (vbase == 0) {
@@ -70,8 +71,8 @@ bool panic_heap_init(uint64_t vbase, uint64_t pa_limit)
     }
 
     // 数据面与位图一次要下来：一条 journal 记录，取证时一眼看到边界。
-    const uint64_t bytes = (uint64_t)kDataBytes + kBitmapBytes;
-    const uint64_t npg   = (bytes + kPageBytes - 1) / kPageBytes;
+    const u64 bytes = (u64)kDataBytes + kBitmapBytes;
+    const u64 npg   = (bytes + kPageBytes - 1) / kPageBytes;
     const phyaddr_t pa   = panic_pmem_alloc(npg, kDataAlignLog2,
                                             page_state_t::panic_property);
     if (pa == 0) {
@@ -111,9 +112,9 @@ bool panic_heap_init(uint64_t vbase, uint64_t pa_limit)
 
 bool panic_heap_ready() { return g_ready; }
 
-uint64_t panic_heap_capacity()   { return g_panic_heap.total_size(); }
-uint64_t panic_heap_free_bytes() { return g_panic_heap.free_bytes(); }
-uint64_t panic_heap_used_bytes() { return g_panic_heap.used_bytes(); }
+u64 panic_heap_capacity()   { return g_panic_heap.total_size(); }
+u64 panic_heap_free_bytes() { return g_panic_heap.free_bytes(); }
+u64 panic_heap_used_bytes() { return g_panic_heap.used_bytes(); }
 
 // ════════════════════════════════════════════════════════════════
 // 全局 operator new/delete — 只接 panic 世界的堆
@@ -123,7 +124,7 @@ uint64_t panic_heap_used_bytes() { return g_panic_heap.used_bytes(); }
 void* operator new(size_t n)
 {
     if (n > 0xFFFFFFFFull) heap_halt("request exceeds 4GiB", n);
-    void* p = g_panic_heap.alloc((uint32_t)n);
+    void* p = g_panic_heap.alloc((u32)n);
     if (p == nullptr) heap_halt(g_ready ? "OOM" : "heap not ready", n);
     return p;
 }
@@ -133,10 +134,10 @@ void* operator new[](size_t n) { return ::operator new(n); }
 /* ── 可失败入口（ravenfs 环境注入用；OOM 不停机）────────────────────
  * 与 operator new 共用同一块堆与同一条 free 路径，只是把失败翻译成 nullptr。
  * 注意：size 超 4GiB 也按失败处理（init_heap 的尺寸域是 u32）。 */
-void* panic_heap_try_alloc(uint64_t size)
+void* panic_heap_try_alloc(u64 size)
 {
     if (!g_ready || size == 0 || size > 0xFFFFFFFFull) return nullptr;
-    return g_panic_heap.alloc((uint32_t)size);
+    return g_panic_heap.alloc((u32)size);
 }
 
 void panic_heap_free(void* p)

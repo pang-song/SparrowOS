@@ -1,4 +1,5 @@
 #pragma once
+#include "abi/base_types.h"
 
 /* ════════════════════════════════════════════════════════════════════════
  * ummu/ummu.h — 用户态 MMU 元数据层（伞头；草案，非契约）
@@ -104,13 +105,13 @@ int ummu_init();
  *   0        成功（含幂等重复调用）
  *   -ENOMEM  桶数组 new[] 失败；不改已发布状态（可重试）
  * 失败副作用：无。 */
-int ummu_tree_registry_init(uint32_t shards);
+int ummu_tree_registry_init(u32 shards);
 
 /* H1-b：全局 content_tree 存活链注册表的 live 计数（自检 / 将来 kswapd 遍历入口）。 */
-uint32_t ummu_tree_registry_count();
+u32 ummu_tree_registry_count();
 
 /* H1-e：当前实际分片数（未初始化时为 0）。用于启动日志 / 自检核对取整结果。 */
-uint32_t ummu_tree_registry_shards();
+u32 ummu_tree_registry_shards();
 
 /* H-2：VFS inode host 的树发布/摘除（复用内置 tree_registry_add/remove）。
  * 仅 REG/LNK inode 在初始化完成后 publish；目录/设备不 publish。
@@ -125,16 +126,16 @@ void ummu_content_tree_unpublish(content_tree* t);
  * cursor 轮转字段：bucket / after / buckets_left；一次调用最多返回 cap 个
  * 宿主，扫完完整一轮 shards 个桶时 *out_rotation_done=true。 */
 struct ummu_tree_cursor {
-    uint32_t      bucket = 0;
-    uint32_t      buckets_left = 0;
+    u32      bucket = 0;
+    u32      buckets_left = 0;
     content_tree* after = nullptr;
 };
 void ummu_tree_cursor_reset(struct ummu_tree_cursor* cur);
 /* 返回：0 成功（out_count 填 0..cap；每个 out_hosts[i] 已持引用）；
  *       -EINVAL 参数非法；零堆分配。 */
 int ummu_tree_registry_scan(struct ummu_tree_cursor* cur,
-                            content_host_t** out_hosts, uint32_t cap,
-                            uint32_t* out_count, bool* out_rotation_done);
+                            content_host_t** out_hosts, u32 cap,
+                            u32* out_count, bool* out_rotation_done);
 
 /* 取页类错误已归并到标准 errno（UMMU_FETCH_* 事件码删除）：
  *   -EINVAL      参数非法 / off 未对齐或越界
@@ -147,8 +148,8 @@ int ummu_tree_registry_scan(struct ummu_tree_cursor* cur,
 /* ── 测试钩子：anon #PF 预取 order 上限 ──
  * 默认 3（32 KiB：一次 #PF 补 8 页）；0 = 退回逐页分配。
  * 仅宿主单测调用（确定性逐页语义），不暴露为 kshell 命令。 */
-void    ummu_anon_max_order_set(uint8_t order);
-uint8_t ummu_anon_max_order_get();
+void    ummu_anon_max_order_set(u8 order);
+u8 ummu_anon_max_order_get();
 
 /* 创建一段 VMA interval（堆分配 + 真构造，不插入 vm 表）。
  * 返回：
@@ -156,7 +157,7 @@ uint8_t ummu_anon_max_order_get();
  *   -EINVAL  参数非法：out 空、npages==0/溢出、vbase==0 或 vbase+bytes 回绕
  *   -ENOMEM  分配失败
  * 失败副作用：无（*out 置 nullptr）。 */
-int ummu_interval_create(uint64_t vbase, uint64_t npages, pgaccess prot,
+int ummu_interval_create(u64 vbase, u64 npages, pgaccess prot,
                          ummu_interval_t** out);
 
 /* 销毁 interval（要求 bindings 已空，调用方先 ummu_unbind_all）。
@@ -179,7 +180,7 @@ int ummu_interval_destroy(ummu_interval_t* iv);
  *   -EINVAL  out 空 / bytes==0 / ummu 未初始化
  *   -ENOMEM  分配或存活链发布失败；无残留
  * 失败副作用：无（*out 置 nullptr）。 */
-int ummu_host_zero_create(uint64_t bytes, content_host_t** out);
+int ummu_host_zero_create(u64 bytes, content_host_t** out);
 
 /* 放弃一个宿主引用（创建引用或临时引用）。refcount 归零时在锁外调用
  * ops->release 释放宿主。
@@ -203,7 +204,7 @@ int ummu_host_put(content_host_t* host);
  *   · pin_count--（钉住解除，chunk 自此可被未来的换出/回收路径处理）。
  * 必须在 PTE 写入之后调用；失败路径（enable 返回错误）同样要调，因为
  * enable 可能已经写入了部分页表，pte_new 就是那部分实际新增。 */
-void ummu_chunk_put(content_host_t* host, chunk* c, uint64_t pte_new);
+void ummu_chunk_put(content_host_t* host, chunk* c, u64 pte_new);
 
 /* ── 0.2.3 阶段 4：统一按 chunk.state 的释放分派（R2.3 / swap_design §10.1）──
  *
@@ -234,7 +235,7 @@ void ummu_chunk_put(content_host_t* host, chunk* c, uint64_t pte_new);
  *   其它负 errno  SWAPPED 还槽失败（引擎返回）；记录保留。
  * 失败（负返回）时记录一律不 delete、字段不改，调用方负责保留/放回宿主树。
  * 构造失败等“从未入树”的记录应直接 delete，不走本 helper。 */
-enum class ummu_chunk_release_status : uint8_t {
+enum class ummu_chunk_release_status : u8 {
     released = 0,       /* 记录已删除，帧/槽/借用已按 state 处理 */
     deferred_busy = 1,  /* in-flight kOnDma/FAULTING：记录原样保留，稍后重试 */
     failed = 2,         /* 释放失败（负 errno 同时返回）：记录原样保留 */
@@ -250,7 +251,7 @@ struct ummu_chunk_release_ops {
 
 struct ummu_chunk_release_info {
     ummu_chunk_release_status status = ummu_chunk_release_status::released;
-    uint64_t released_pages = 0;   /* RESIDENT 释放的 4K 页数；其余状态 0 */
+    u64 released_pages = 0;   /* RESIDENT 释放的 4K 页数；其余状态 0 */
 };
 
 int ummu_chunk_release(content_host_t* host, chunk* c,
@@ -261,16 +262,16 @@ int ummu_chunk_release(content_host_t* host, chunk* c,
  * 调用方必须已持 host->lock；锁内只遍历 tree.pages 汇总计数，不分配、不睡眠、
  * 不取其它锁。tree 经 content_host_tree(host) 取得。 */
 struct ummu_chunk_diag {
-    uint64_t resident = 0;
-    uint64_t swapped = 0;
-    uint64_t faulting = 0;
-    uint64_t borrowed = 0;
-    uint64_t pin_sum = 0;      /* 所有 chunk 的 pin_count 之和 */
-    uint64_t borrow_sum = 0;   /* 所有 chunk 的 borrow_count 之和 */
-    uint64_t map_sum = 0;      /* 所有 chunk 的 map_count 之和 */
-    uint64_t on_dma = 0;       /* kOnDma 置位的 chunk 数 */
-    uint64_t busy = 0;         /* chunk_is_busy() 为真的 chunk 数（on_dma/faulting） */
-    uint64_t chunks = 0;       /* 条目总数 */
+    u64 resident = 0;
+    u64 swapped = 0;
+    u64 faulting = 0;
+    u64 borrowed = 0;
+    u64 pin_sum = 0;      /* 所有 chunk 的 pin_count 之和 */
+    u64 borrow_sum = 0;   /* 所有 chunk 的 borrow_count 之和 */
+    u64 map_sum = 0;      /* 所有 chunk 的 map_count 之和 */
+    u64 on_dma = 0;       /* kOnDma 置位的 chunk 数 */
+    u64 busy = 0;         /* chunk_is_busy() 为真的 chunk 数（on_dma/faulting） */
+    u64 chunks = 0;       /* 条目总数 */
 };
 
 inline void ummu_host_chunk_diag_locked(content_host_t* host,
@@ -280,7 +281,7 @@ inline void ummu_host_chunk_diag_locked(content_host_t* host,
     *out = ummu_chunk_diag{};
     if (host == nullptr) return;
     content_tree* tree = content_host_tree(host);
-    tree->pages.for_each([&](uint64_t, chunk& c) {
+    tree->pages.for_each([&](u64, chunk& c) {
         ++out->chunks;
         switch (c.state()) {
         case ummu::chunk_state::resident: ++out->resident; break;
@@ -304,7 +305,7 @@ inline void ummu_host_chunk_diag_locked(content_host_t* host,
  *     （page_seq 与入队同临界区）阻塞；醒来重查（chunk 已被删除也返回 0）；
  *   · 返回 0：已不 busy 或 chunk 已不在树；-EINVAL host 空；
  *     -EAGAIN：当前 IF=0（不可睡眠）→ 调用方按 defer 处理。 */
-int ummu_chunk_release_wait(content_host_t* host, uint64_t off);
+int ummu_chunk_release_wait(content_host_t* host, u64 off);
 
 /* ── R-05 撤 PTE 记账 / R-06 宿主范围失效（0.2.2 第一阶段）──
  *
@@ -326,7 +327,7 @@ int ummu_chunk_release_wait(content_host_t* host, uint64_t off);
  * 删除 binding 的极端竞争（快照只复制值，不保留 binding_t*）。清 PTE 后
  * chunk 仍在树中，由调用方在失效成功后决定 release 帧。 */
 struct ummu_unmap_result {
-    uint64_t pte_cleared = 0;   /* 实际清除的 4K PTE 总数（大页按页折算） */
+    u64 pte_cleared = 0;   /* 实际清除的 4K PTE 总数（大页按页折算） */
 };
 
 /* 返回：
@@ -335,13 +336,13 @@ struct ummu_unmap_result {
  *   -EIO     至少一次 AddressSpace disable 失败；已处理部分保持生效，
  *            res->pte_cleared 仍报告实际清除数（部分完成，不可重试保证） */
 int ummu_interval_unmap_range(AddressSpace* as, ummu_interval_t* iv,
-                              uint64_t va_from, uint64_t va_to,
+                              u64 va_from, u64 va_to,
                               ummu_unmap_result* res = nullptr);
 
 /* 同 ummu_host_unmap_range_filtered(ALL)。 */
 int ummu_host_unmap_range(content_host_t* host,
-                          uint64_t host_off_start,
-                          uint64_t host_off_end,
+                          u64 host_off_start,
+                          u64 host_off_end,
                           ummu_unmap_result* res = nullptr);
 
 /* S3a：按 chunk.state 过滤的宿主范围撤 PTE。
@@ -368,8 +369,8 @@ enum ummu_unmap_chunk_filter_t {
  *   -EIO     至少一次 AddressSpace disable/invalidate 失败（部分完成，res 仍有效）
  * 失败副作用：-EIO 为部分完成（已清 PTE 不回滚）。零堆分配。 */
 int ummu_host_unmap_range_filtered(content_host_t* host,
-                                   uint64_t host_off_start,
-                                   uint64_t host_off_end,
+                                   u64 host_off_start,
+                                   u64 host_off_end,
                                    ummu_unmap_chunk_filter_t filter,
                                    ummu_unmap_result* res = nullptr);
 
@@ -387,31 +388,31 @@ int ummu_host_unmap_range_filtered(content_host_t* host,
 struct ummu_rmap_snap {
     AddressSpace*    as        = nullptr;  /* 已持回收引用（caller as_put_reclaim） */
     process_vm_table* vm       = nullptr;  /* 不可变 owner_vm */
-    uint64_t         bind_id   = 0;        /* 版本/身份复核键 */
-    uint64_t         vbase     = 0;        /* binding VA 基址 */
-    uint64_t         bytes     = 0;        /* binding 覆盖字节数 */
-    uint64_t         host_off  = 0;        /* binding 宿主窗口偏移 */
-    uint64_t         chunk_off = 0;        /* 覆盖 chunk 的页索引键（身份用） */
-    uint64_t         vpn       = 0;        /* 与目标 chunk 交集后的首 VPN */
-    uint64_t         ppn       = 0;        /* 目标交集首 PPN（BORROWED 解源） */
-    uint64_t         npages    = 0;        /* 4K 页数 */
+    u64         bind_id   = 0;        /* 版本/身份复核键 */
+    u64         vbase     = 0;        /* binding VA 基址 */
+    u64         bytes     = 0;        /* binding 覆盖字节数 */
+    u64         host_off  = 0;        /* binding 宿主窗口偏移 */
+    u64         chunk_off = 0;        /* 覆盖 chunk 的页索引键（身份用） */
+    u64         vpn       = 0;        /* 与目标 chunk 交集后的首 VPN */
+    u64         ppn       = 0;        /* 目标交集首 PPN（BORROWED 解源） */
+    u64         npages    = 0;        /* 4K 页数 */
     pgaccess         prot{};               /* 绑定权限模板 */
     chunk*           chunk_ptr = nullptr;  /* 仅作身份比较，不得解引用出锁 */
-    uint8_t          is_borrowed = 0;      /* 来源 chunk 是否 BORROWED alias */
+    u8          is_borrowed = 0;      /* 来源 chunk 是否 BORROWED alias */
 };
 
 /* 返回 >=0 条数；-EINVAL 参数非法（host/out/cursor 空、cap==0、未对齐/
  * 区间非法）；零堆分配。 */
 int ummu_host_rmap_snapshot(content_host_t* host,
-                            uint64_t chunk_off, uint64_t chunk_bytes,
+                            u64 chunk_off, u64 chunk_bytes,
                             ummu_unmap_chunk_filter_t filter,
-                            uint64_t* cursor,
-                            ummu_rmap_snap* out, uint32_t cap);
+                            u64* cursor,
+                            ummu_rmap_snap* out, u32 cap);
 
 /* 阶段6：binding 几何变更（brk 扩写等，调用方持 owner_slot vm.lock 写）。
  * 在 host.lock 内更新 bytes 并分配新 bind_id（版本递增），使正在进行的
  * rmap 快照在 ACK 后复核发现版本变化并重新采集。返回 0/-EINVAL。 */
-int ummu_binding_resize(binding_t* node, uint64_t new_bytes);
+int ummu_binding_resize(binding_t* node, u64 new_bytes);
 
 /* S4：mprotect 私有映射转可写前，快照 interval 在 [va_lo, va_hi) 内命中的
  * CONTENT_PRIVATE_FILE binding 对应的 host 偏移子区间。调用方持 vm 锁
@@ -421,8 +422,8 @@ int ummu_binding_resize(binding_t* node, uint64_t new_bytes);
  * ummu_host_put 归还引用。溢出/失败时本函数回滚已取引用并返回负 errno。 */
 struct ummu_private_bind_desc {
     content_host_t* host = nullptr;
-    uint64_t host_off_lo = 0;
-    uint64_t host_off_hi = 0;
+    u64 host_off_lo = 0;
+    u64 host_off_hi = 0;
 };
 
 /* 快照 [va_lo, va_hi) 内命中的 CONTENT_PRIVATE_FILE binding 子区间，成功时
@@ -432,8 +433,8 @@ struct ummu_private_bind_desc {
  *   -ENOSPC  命中条数超过 cap；已取引用全部归还、out 清空
  * 失败副作用：全部回滚，out 项清空，调用方无需 put，无残留引用。 */
 int ummu_interval_snapshot_private_bindings(
-    ummu_interval_t* iv, uint64_t va_lo, uint64_t va_hi,
-    ummu_private_bind_desc* out, uint32_t cap);
+    ummu_interval_t* iv, u64 va_lo, u64 va_hi,
+    ummu_private_bind_desc* out, u32 cap);
 
 /* ── #PF 的主提交入口：把已 pin 的 chunk 映射进 AddressSpace ──
  *
@@ -459,18 +460,18 @@ struct ummu_chunk_map_req {
     AddressSpace*   as        = nullptr;
     content_host_t* host      = nullptr;   /* pin 的宿主，用于记账/解锁 */
     chunk*          c         = nullptr;   /* chunk_load_or_found 交出的真身 */
-    uint64_t        vbase     = 0;         /* 目标虚拟基址（4K 对齐） */
-    uint64_t        phys_base = 0;         /* vbase 对应的物理基址（4K 对齐） */
-    uint64_t        npages    = 0;         /* 4K 页数 */
+    u64        vbase     = 0;         /* 目标虚拟基址（4K 对齐） */
+    u64        phys_base = 0;         /* vbase 对应的物理基址（4K 对齐） */
+    u64        npages    = 0;         /* 4K 页数 */
     pgaccess        prot{};                /* 本次映射权限（interval->prot） */
     /* 本次映射起始页在宿主窗口内的字节偏移（4K 对齐）。仅用于
      * content_host_ops::note_writable_map 通知宿主；chunk 去自描述化后不能
      * 从 chunk 反推偏移，调用方必须显式填。 */
-    uint64_t        host_off  = 0;
+    u64        host_off  = 0;
 };
 
 struct ummu_chunk_map_result {
-    uint64_t pages_new = 0;   /* 实际新覆盖的 4K 页数（值变化口径） */
+    u64 pages_new = 0;   /* 实际新覆盖的 4K 页数（值变化口径） */
 };
 
 int ummu_chunk_map(const ummu_chunk_map_req* req,
@@ -494,15 +495,15 @@ int ummu_chunk_map(const ummu_chunk_map_req* req,
  *            失败时 *cursor 不被修改、不产生 pin。
  * 失败副作用：无。 */
 struct ummu_resident_snap {
-    uint64_t off = 0;      /* host 窗口偏移（chunk 基址，4K 对齐） */
-    uint64_t bytes = 0;    /* chunk 覆盖字节数（2^order * 4K） */
+    u64 off = 0;      /* host 窗口偏移（chunk 基址，4K 对齐） */
+    u64 bytes = 0;    /* chunk 覆盖字节数（2^order * 4K） */
     chunk*   c = nullptr;  /* 已 pin 的 chunk，由调用方消费 */
 };
 
 int ummu_host_scan_resident(content_host_t* h,
-                            uint64_t off_lo, uint64_t off_hi,
-                            uint64_t* cursor,
-                            ummu_resident_snap* out, uint32_t cap);
+                            u64 off_lo, u64 off_hi,
+                            u64* cursor,
+                            ummu_resident_snap* out, u32 cap);
 
 /* ── 0.2.2.5 D0-1 路径 B：PTE dirty bit 扫描补抓宿主页脏 ──
  *
@@ -528,7 +529,7 @@ int ummu_host_scan_resident(content_host_t* h,
  *            已扫出的脏 vpn 仍已标脏（部分完成）
  * 失败副作用：-EINVAL/-ENOMEM 无；-EIO 为部分完成（不回滚已置脏位）。 */
 int ummu_mark_dirty_from_ptes(content_host_t* host,
-                              uint64_t off_lo, uint64_t off_hi);
+                              u64 off_lo, u64 off_hi);
 
 /* ── 0.2.3 R3.3：PTE A/D 收割（零分配固定批次）──
  *
@@ -554,13 +555,13 @@ int ummu_mark_dirty_from_ptes(content_host_t* host,
  * 失败副作用：-EINVAL 无；-EIO 为部分完成（不回滚已清 PTE/已置摘要）。
  * stat 可为 nullptr；非空时入口先清零，退出时填累计量（失败也有效）。 */
 struct ummu_pte_ad_stat {
-    uint64_t scanned_pages = 0;   /* 扫过的 4K 页范围页数（含未映射跳过页） */
-    uint64_t accessed_pages = 0;  /* 收割到 PTE.A=1 的页数 */
-    uint64_t dirty_pages = 0;     /* 收割到 PTE.D=1 的页数 */
-    uint64_t updated_chunks = 0;  /* 回写 kAccessed/kDirty 摘要的页事件数 */
+    u64 scanned_pages = 0;   /* 扫过的 4K 页范围页数（含未映射跳过页） */
+    u64 accessed_pages = 0;  /* 收割到 PTE.A=1 的页数 */
+    u64 dirty_pages = 0;     /* 收割到 PTE.D=1 的页数 */
+    u64 updated_chunks = 0;  /* 回写 kAccessed/kDirty 摘要的页事件数 */
 };
 
-int ummu_harvest_pte_ad(content_host_t* host, uint64_t off_lo, uint64_t off_hi,
+int ummu_harvest_pte_ad(content_host_t* host, u64 off_lo, u64 off_hi,
                         ummu_pte_ad_stat* stat = nullptr);
 
 /* ── 0.2.3 阶段5：公共宿主回收/等待 helper（契约见各实现注释）── */
@@ -582,7 +583,7 @@ int ummu_harvest_pte_ad(content_host_t* host, uint64_t off_lo, uint64_t off_hi,
  *     缺 sync 返回 -EOPNOTSUPP；
  *   · 回收路径零堆分配（R1/R3 固定栈批次；swap 引擎零分配）。
  * 返回 0 / 负 errno 契约同 host.h mem_wiring；out 总是被写入（非空时）。 */
-int ummu_host_mem_wiring_common(content_host_t* h, uint32_t budget_pages,
+int ummu_host_mem_wiring_common(content_host_t* h, u32 budget_pages,
                                 content_mem_wiring_result* out);
 
 /* 被动换入/等待 helper（R2 page_wait 序数法；host 访问路径统一调用）：
@@ -600,14 +601,14 @@ int ummu_host_mem_wiring_common(content_host_t* h, uint32_t budget_pages,
  *     引擎不做分配以外的事情）；
  *   · IF=0 遇到需要睡眠时返回 -EAGAIN（不睡眠）。
  * 返回：0 可重查/已就绪；负 errno 错误（-EFAULT/-EIO/-ENOMEM/-EBUSY/-EAGAIN）。 */
-int ummu_host_wait_page_ready(content_host_t* host, uint64_t off);
+int ummu_host_wait_page_ready(content_host_t* host, u64 off);
 
 /* 零分配 unmap-first 收敛 helper（内部使用）：对 host 偏移区间内目标 chunk
  * 反复 `ummu_host_unmap_range_filtered(..., filter)` 直到无 PTE 可清且
  * map_count 收敛到 0（调用方不持 host.lock；阶段6 用 R1 快照保活跨多 AS，
  * 每次 ACK 后复核绑定版本/ chunk 身份与 map_count；有限轮未收敛返回 -EBUSY）。 */
-int ummu_host_unmap_first(content_host_t* host, uint64_t off_lo,
-                          uint64_t off_hi, ummu_unmap_chunk_filter_t filter);
+int ummu_host_unmap_first(content_host_t* host, u64 off_lo,
+                          u64 off_hi, ummu_unmap_chunk_filter_t filter);
 
 /* bind 支持子窗口：binding 覆盖 [vbase, vbase+bytes) ⊂ interval，
  * 对应 host 窗口 [host_off, host_off+bytes) 由 host->ops->range_ok 校验，
@@ -624,7 +625,7 @@ int ummu_host_unmap_first(content_host_t* host, uint64_t off_lo,
  *   -ENOMEM  binding 节点分配失败
  * 失败副作用：全部回滚，无残留节点/引用；不修改 interval/host。 */
 int ummu_bind(ummu_interval_t* iv, content_host_t* host,
-              uint64_t vbase, uint64_t bytes, uint64_t host_off);
+              u64 vbase, u64 bytes, u64 host_off);
 
 /* 摘除单个 binding：interval 链 → proxy rmap → delete node → ref--；
  * ref 归零则释放 proxy。调用方持 process_vm_table 写锁。
@@ -649,7 +650,7 @@ int ummu_unbind_all(ummu_interval_t* iv);
  *   -ENOMEM  interval 或 binding 分配失败
  * 失败副作用：已做的搬移/切分逆序回滚，interval 树与两条链保持原状；
  * 失败时 *out_right 置 nullptr。调用方持 vm 写锁。 */
-int ummu_interval_split(ummu_interval_t* iv, uint64_t X,
+int ummu_interval_split(ummu_interval_t* iv, u64 X,
                         ummu_interval_t** out_right);
 
 /* 空洞清扫：按 host.rmap 的窗口并集求 [0, window_size) 的补集，把落在

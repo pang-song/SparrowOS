@@ -44,6 +44,7 @@
  *   设备 ID 判断。
  */
 
+#include "abi/base_types.h"
 #include "arch/x86_64/core_hardwares/e1000e/device_v1.hpp"
 
 #include "arch/x86_64/core_hardwares/e1000e/csr_bits.hpp"   // TCTL / RCTL / ICR 位
@@ -60,17 +61,17 @@ namespace cbits = e1000e_abi::bits;
 namespace phyacc = e1000e_phy;                          // family_ops / phy_ctx / mdic_*
 
 // ── PCI 配置空间偏移（只用于身份与 Command.MEM/BME）──────────────
-constexpr uint16_t kOffVendor    = 0x00;
-constexpr uint16_t kOffDevice    = 0x02;
-constexpr uint16_t kOffCommand   = 0x04;
-constexpr uint16_t kOffRevision  = 0x08;
-constexpr uint16_t kCmdMemory    = 0x0002u;
-constexpr uint16_t kCmdBusMaster = 0x0004u;
+constexpr u16 kOffVendor    = 0x00;
+constexpr u16 kOffDevice    = 0x02;
+constexpr u16 kOffCommand   = 0x04;
+constexpr u16 kOffRevision  = 0x08;
+constexpr u16 kCmdMemory    = 0x0002u;
+constexpr u16 kCmdBusMaster = 0x0004u;
 
 // ── 硬件窗口下限 ──────────────────────────────────────────────────
 // 本跳只碰 queue 0；TDBAL(0)..TDT(0) 在 0x3800..0x3818，TIPG 在 0x410，
 // ICR 在 0xC0。0x4000 是「留足一个窗口且不假装认识更大的阵列」。
-constexpr uint64_t kMinBarBytes = 0x4000;
+constexpr u64 kMinBarBytes = 0x4000;
 
 }  // namespace
 
@@ -128,9 +129,9 @@ e1000e_device_v1_t::e1000e_device_v1_t(const pcie_cfg::bdf_t& bdf)
     TX.next_to_clean = 0;
     TX.free_slots = 0;
     TX.flying_slots.enable(TX.flying_slots_raw_map, tx_desc_count);
-    for (uint32_t w = 0; w < 4; ++w)
+    for (u32 w = 0; w < 4; ++w)
         TX.flying_slots_raw_map[w] = 0;
-    for (uint16_t i = 0; i < tx_desc_count; ++i) {
+    for (u16 i = 0; i < tx_desc_count; ++i) {
         TX.batch_last_slot[i] = 0;
         TX.block_tokens[i] = token_none;
         TX.slot_generation[i] = slot_generation_init;
@@ -155,7 +156,7 @@ e1000e_device_v1_t::e1000e_device_v1_t(const pcie_cfg::bdf_t& bdf)
 // identify / locate — 身份与 BAR 窗口（H0：门禁后移）
 // ════════════════════════════════════════════════════════════════
 
-const e1000e_phy::family_profile* e1000e_device_v1_t::profile_for(uint16_t device_id)
+const e1000e_phy::family_profile* e1000e_device_v1_t::profile_for(u16 device_id)
 {
     // H1：82574 / 82574LA / 82583V。H2a：追加 I219 MTP（PCH HV 只读）。
     // 门禁语义仍是「查得到 profile」；这里没有 `if (pch)`。
@@ -166,7 +167,7 @@ const e1000e_phy::family_profile* e1000e_device_v1_t::profile_for(uint16_t devic
     return e1000e_phy::family_pch_lookup(device_id);
 }
 
-bool e1000e_device_v1_t::mac_type_for(uint16_t device_id,
+bool e1000e_device_v1_t::mac_type_for(u16 device_id,
                                       e1000e_abi::device::mac_type* out)
 {
     using namespace e1000e_abi::device;
@@ -209,11 +210,11 @@ loc_code_t e1000e_device_v1_t::identify(pcie_type0::result* bars)
 
     // ECAM 页（global_container 必须已就绪）。只在本函数里当临时句柄用：
     // ECAM 指针不是设备身份，长期缓存一个可能失效的地址没有意义。
-    uint64_t cfg_va = 0;
+    u64 cfg_va = 0;
     if (!pcie_cfg::lookup(bdf_, &cfg_va) || cfg_va == 0)
         return SRC_LOC();
 
-    auto* cfg = reinterpret_cast<volatile uint8_t*>(static_cast<uintptr_t>(cfg_va));
+    auto* cfg = reinterpret_cast<volatile u8*>(static_cast<uintptr_t>(cfg_va));
     if (pcie_type0::probe(cfg, bars) != 0)
         return SRC_LOC();   // probe 内部已恢复 Command
     return 0;
@@ -221,7 +222,7 @@ loc_code_t e1000e_device_v1_t::identify(pcie_type0::result* bars)
 
 loc_code_t e1000e_device_v1_t::map_first_mem_bar(const pcie_type0::result& bars,
                                                  vm_interval* mapped_out,
-                                                 volatile uint8_t** regs_out)
+                                                 volatile u8** regs_out)
 {
     if (mapped_out == nullptr || regs_out == nullptr)
         return SRC_LOC();
@@ -234,9 +235,9 @@ loc_code_t e1000e_device_v1_t::map_first_mem_bar(const pcie_type0::result& bars,
         return SRC_LOC();
 
     // e1000e 的寄存器窗口就是第一个内存 BAR；本跳不认其它 BAR。
-    const uint64_t pa_lo = b.base & ~0xFFFull;
-    const uint64_t delta = b.base - pa_lo;
-    const uint64_t npages = (delta + b.size + 0xFFFull) >> 12;
+    const u64 pa_lo = b.base & ~0xFFFull;
+    const u64 delta = b.base - pa_lo;
+    const u64 npages = (delta + b.size + 0xFFFull) >> 12;
 
     vm_interval iv = {};
     iv.vpn    = 0;                       // 0 = 内核 VA 分配器选窗
@@ -255,12 +256,12 @@ loc_code_t e1000e_device_v1_t::map_first_mem_bar(const pcie_type0::result& bars,
 
     bar_pa_    = b.base;
     bar_bytes_ = b.size;
-    *regs_out  = reinterpret_cast<volatile uint8_t*>(
+    *regs_out  = reinterpret_cast<volatile u8*>(
                      static_cast<uintptr_t>(vbase + delta));
 
     // 交给调用方的是**已解析**的区间（vpn 由分配器选定），unmap 必须用它。
     vm_interval mapped = {};
-    mapped.vpn    = static_cast<uint64_t>(vbase) >> 12;
+    mapped.vpn    = static_cast<u64>(vbase) >> 12;
     mapped.ppn    = pa_lo >> 12;
     mapped.npages = npages;
     mapped.access = KSPACE_RW_UC_ACCESS;
@@ -289,8 +290,8 @@ loc_code_t e1000e_device_v1_t::locate()
     // Memory 解码：`Kspace_pinterval_alloc_and_map` 之后要读 BAR0，映射本身
     // 只需要 MEM。**BusMaster 不在这里开** —— 它要等家族门禁通过后由 probe()
     // 置起，否则 I219 被拒时会留下开着的 DMA 使能（破坏 H0 只读承诺）。
-    const uint16_t cmd = pcie_cfg::read16(bdf_, kOffCommand);
-    const uint16_t want = static_cast<uint16_t>(cmd | kCmdMemory);
+    const u16 cmd = pcie_cfg::read16(bdf_, kOffCommand);
+    const u16 want = static_cast<u16>(cmd | kCmdMemory);
     if (want != cmd) {
         if (!pcie_cfg::write16(bdf_, kOffCommand, want))
             return SRC_LOC();
@@ -299,7 +300,7 @@ loc_code_t e1000e_device_v1_t::locate()
     }
 
     vm_interval mapped{};
-    volatile uint8_t* regs = nullptr;
+    volatile u8* regs = nullptr;
     if (map_first_mem_bar(bars, &mapped, &regs) != 0)
         return SRC_LOC();
     regs_ = regs;
@@ -324,7 +325,7 @@ loc_code_t e1000e_device_v1_t::attach_readonly()
     }
 
     // ② 只置 MEM，不置 BusMaster：只读窗口不发起 DMA，也不该让设备能 DMA。
-    const uint16_t want = static_cast<uint16_t>(ro_cmd_saved_ | kCmdMemory);
+    const u16 want = static_cast<u16>(ro_cmd_saved_ | kCmdMemory);
     if (want != ro_cmd_saved_) {
         if (!pcie_cfg::write16(bdf_, kOffCommand, want))
             return SRC_LOC();
@@ -339,7 +340,7 @@ loc_code_t e1000e_device_v1_t::attach_readonly()
 
     // ④ UC 映射窗口。
     vm_interval mapped{};
-    volatile uint8_t* regs = nullptr;
+    volatile u8* regs = nullptr;
     if (map_first_mem_bar(bars, &mapped, &regs) != 0)
         return SRC_LOC();
 
@@ -355,7 +356,7 @@ void e1000e_device_v1_t::detach_readonly()
 {
     if (ro_attached_) {
         vm_interval iv = {};
-        iv.vpn    = static_cast<uint64_t>(ro_vbase_) >> 12;
+        iv.vpn    = static_cast<u64>(ro_vbase_) >> 12;
         iv.ppn    = ro_ppn_;
         iv.npages = ro_npages_;
         iv.access = KSPACE_RW_UC_ACCESS;
@@ -408,15 +409,15 @@ loc_code_t e1000e_device_v1_t::quiesce()
 
     // ③ 零化 10 个环寄存器并回读。TDH/TDT 在硬件里可写（Linux 同样写 0），
     //    回读必须为 0，否则说明设备不接受清环 —— 那就不要假装 quiesced。
-    const uint32_t ring_regs[10] = {
+    const u32 ring_regs[10] = {
         regs::TDBAL(0), regs::TDBAH(0), regs::TDLEN(0), regs::TDH(0), regs::TDT(0),
         regs::RDBAL(0), regs::RDBAH(0), regs::RDLEN(0), regs::RDH(0), regs::RDT(0),
     };
-    for (uint32_t off : ring_regs)
+    for (u32 off : ring_regs)
         write_reg(off, 0);
     flush_mmio();
 
-    for (uint32_t off : ring_regs) {
+    for (u32 off : ring_regs) {
         if (read_reg(off) != 0)
             return SRC_LOC();
     }
@@ -457,8 +458,8 @@ loc_code_t e1000e_device_v1_t::probe()
     // located 实例，那时 locate() 只置了 MEM。
     // 顺序注意：pcie_type0::probe() 内部会临时清掉 MEM/BM 再恢复，所以
     // 本段必须放在 identify()/locate() 之后，避免刚置的 BM 被探测覆盖掉。
-    const uint16_t cmd = pcie_cfg::read16(bdf_, kOffCommand);
-    const uint16_t want = static_cast<uint16_t>(cmd | kCmdMemory | kCmdBusMaster);
+    const u16 cmd = pcie_cfg::read16(bdf_, kOffCommand);
+    const u16 want = static_cast<u16>(cmd | kCmdMemory | kCmdBusMaster);
     if (want != cmd) {
         if (!pcie_cfg::write16(bdf_, kOffCommand, want)) {
             phase_ = phase_t::failed;

@@ -1,11 +1,11 @@
 #pragma once
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "memory/memory_base.h"   // vaddr_t / phyaddr_t
 #include "Scheduler/obs.h"        // mem_obs：匿名页账本
 #include "util/lock.h"            // spinlock_cpp_t（线程集合锁）
-#include "lib/rb_map.h"           // rb_map<uint32_t, file_t*>（fd 表）
+#include "lib/rb_map.h"           // rb_map<u32, file_t*>（fd 表）
 #include "lib/Ktemplats.h"        // RBIntrusiveNode（进程登记树钩子）
 #include "Scheduler/sleep_sync.h" // kmutex（fd_lock：可睡眠叶锁）
 #include "vfs/path.h"             // path_t（cwd：mnt + dentry 引用）
@@ -34,7 +34,7 @@ struct vfs_view_t;
 
 /* 终止原因（v0.0.0.2）：区分「exit 正常退出」与「ring3 异常被斩杀」。
  * 这是 process 的权威字段；exit_status 只是给 wait/日志看的数值。 */
-enum class termination_kind_t : uint8_t {
+enum class termination_kind_t : u8 {
     running = 0,   // 还没终止（创建时）
     exited  = 1,   // exit(nr=60) / exit_group 发起者
     fault   = 2,   // ring3 硬件异常（进程级，组终止）
@@ -42,12 +42,12 @@ enum class termination_kind_t : uint8_t {
 };
 
 struct termination_record_t {
-    uint8_t  kind     = 0;   // termination_kind_t
-    uint8_t  vector   = 0;   // fault 向量号；exited 时为 0
-    uint16_t reserved = 0;
-    uint32_t errcode  = 0;   // 硬件错误码（#PF/#GP/#TS；无则 0）
-    uint64_t address  = 0;   // #PF 的 CR2；其余为 0
-    uint64_t rip      = 0;   // 故障指令 RIP
+    u8  kind     = 0;   // termination_kind_t
+    u8  vector   = 0;   // fault 向量号；exited 时为 0
+    u16 reserved = 0;
+    u32 errcode  = 0;   // 硬件错误码（#PF/#GP/#TS；无则 0）
+    u64 address  = 0;   // #PF 的 CR2；其余为 0
+    u64 rip      = 0;   // 故障指令 RIP
 
     /* ── 故障 kill 诊断（WP 9B-O，2026-12-22）──
      * 只用于留证，不参与控制流：
@@ -58,8 +58,8 @@ struct termination_record_t {
      *              （PF-retry 耗尽 = -EIO，分类拒绝 = -EFAULT）；0 = 无。
      *   reserved2: 对齐占位，保持 8 字节对齐（sizeof = 40）。 */
     const char* kill_tag = nullptr;
-    int32_t     kill_why = 0;
-    uint32_t    reserved2 = 0;
+    i32     kill_why = 0;
+    u32    reserved2 = 0;
 };
 
 static_assert(sizeof(termination_record_t) == 40,
@@ -67,7 +67,7 @@ static_assert(sizeof(termination_record_t) == 40,
 
 /* 天子门生标记位（D6）：只有 kshell 创生且带此 flag 的岛允许 kshell kill。
  * 常量放这里（与 PCB 的 proc_flags 同处），不另开 process_flags.h。 */
-inline constexpr uint32_t PROC_FLAG_KSH_SPAWNED = 1u << 0;
+inline constexpr u32 PROC_FLAG_KSH_SPAWNED = 1u << 0;
 
 /* 进程登记树钩子（D5，2026-12-18）：全局侵入式红黑树按主线程 tid 排序。
  * reg_node 内嵌在 PCB 里（零分配）；值初始化 = 未入树（queued=false）。
@@ -83,21 +83,21 @@ struct process_reg_links {
 
 struct process : process_reg_links {
     // ── 身份 ──
-    uint64_t pid           = 0;       // = leader->get_tid()（保留旧语义）
-    uint64_t tgid          = 0;       // 线程组 id；v1 恒等于 pid
+    u64 pid           = 0;       // = leader->get_tid()（保留旧语义）
+    u64 tgid          = 0;       // 线程组 id；v1 恒等于 pid
     task*    leader        = nullptr; // 线程组首线程；解绑 / 回收前始终有效
 
     // ── 进程登记树字段（D5/D6）──
-    uint32_t proc_flags    = 0;       // bit0 = PROC_FLAG_KSH_SPAWNED
+    u32 proc_flags    = 0;       // bit0 = PROC_FLAG_KSH_SPAWNED
     char*    path          = nullptr; // 深拷贝的 view 内绝对路径（procs 展示）
-    uint64_t launch_us     = 0;       // 创建时刻（procs elapsed）
+    u64 launch_us     = 0;       // 创建时刻（procs elapsed）
 
     // ── 线程集合（1:N，0.1）──
     // 侵入式单链表，节点 = task::next_thread。表头 + 计数由 threads_lock 保护；
     // 退出线程只置 zombie、不从链表摘除（收尸遍历需要看到全部 TCB），
     // thread_count 用原子递减，归零者才写 process zombie（见 do_thread_exit）。
     task*    threads       = nullptr; // 链表头（含 leader）
-    uint32_t thread_count  = 0;       // 原子读 / 原子递减；0 ⇒ process zombie
+    u32 thread_count  = 0;       // 原子读 / 原子递减；0 ⇒ process zombie
     bool     zombie        = false;   // 最后一个线程退出时置位（threads_lock 保护）
     // D6 进程级 kill pending（草案 §7.1）：kshell `kill <tid>` 在 threads_lock 内
     // 置位，仅表示「停止请求已登记」；不替代 task 级 SIGNAL_TERMINATE 位图，
@@ -122,18 +122,18 @@ struct process : process_reg_links {
     // ── 用户栈：独立 8 MiB interval（0.0.1 起；懒分配，实际只驻留被触碰页）
     //    + 唯一 anon proxy ──
     vaddr_t  stack_vbase   = 0;       // 栈区间硬下限；[stack_vbase, stack_vbase + 8 MiB)
-    uint64_t stack_pages   = 0;       // 栈区间上限页数（2048），不是已驻留页数
+    u64 stack_pages   = 0;       // 栈区间上限页数（2048），不是已驻留页数
 
     // ── brk / heap（0.0.2）──
     //   start_brk = align_up(max(PT_LOAD vend))，由加载器设定、终生不变；
     //   brk       = 用户可见的精确 break（可非页对齐），heap VMA 的 vend 是
     //               align_up(brk)。初始不建 heap interval/proxy，首次跨页增长
     //               时才创建（见 ummu_proxy_binding_draft.md §15）。
-    uint64_t start_brk = 0;
-    uint64_t brk       = 0;
+    u64 start_brk = 0;
+    u64 brk       = 0;
 
     // ── 退出 / 终止 ──
-    uint64_t exit_status   = 0;       // exit(rdi) / 128+vec(异常斩杀)；低 8 位为 wait 可见状态
+    u64 exit_status   = 0;       // exit(rdi) / 128+vec(异常斩杀)；低 8 位为 wait 可见状态
     termination_record_t termination; // 权威原因：exited / fault + 现场
 
     /* ── fd 表（0.2.0.1 D11；fd 数暂定无限，2026-12-14）：fd → file_t* ──
@@ -143,7 +143,7 @@ struct process : process_reg_links {
      * 「表满 → EMFILE」的常规路径；每进程上限留给 RLIMIT_NOFILE 世代。
      * fd_lock 是 kmutex（可睡眠）：锁内允许分配 rb 节点，只做树操作 + vfs_file_get。
      * 见 src/include/vfs/fd_table.h。 */
-    rb_map<uint32_t, file_t*> fds;
+    rb_map<u32, file_t*> fds;
     kmutex                    fd_lock;
 
     /* 0.2.0.1：进程的 namespace（0.2.0.1 来自 kshell_view；0.2.1 起换成

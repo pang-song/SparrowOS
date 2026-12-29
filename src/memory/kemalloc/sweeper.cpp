@@ -1,5 +1,6 @@
 // sweeper 状态机 + 后台线程循环（定案 A：事件阻塞，无周期、无超时）。
 
+#include "abi/base_types.h"
 #include "memory/kemalloc/sweeper.h"
 
 #include "memory/kemalloc/bins.h"
@@ -12,15 +13,15 @@ namespace sweeper {
 
 namespace {
 
-constexpr uint64_t DEFAULT_PERIOD_US = 0;         // 定案 A：无周期
-constexpr uint64_t DEFAULT_COLD_IDLE_US = 50000;   // 50 ms
-constexpr uint64_t DEFAULT_EXTENT_IDLE_US = 1000000;  // 1 s
-constexpr uint64_t DEFAULT_LOW_WATERMARK = 0;
+constexpr u64 DEFAULT_PERIOD_US = 0;         // 定案 A：无周期
+constexpr u64 DEFAULT_COLD_IDLE_US = 50000;   // 50 ms
+constexpr u64 DEFAULT_EXTENT_IDLE_US = 1000000;  // 1 s
+constexpr u64 DEFAULT_LOW_WATERMARK = 0;
 
-uint64_t g_period_us = DEFAULT_PERIOD_US;
-uint64_t g_cold_idle_us = DEFAULT_COLD_IDLE_US;
-uint64_t g_extent_idle_us = DEFAULT_EXTENT_IDLE_US;
-uint64_t g_low_watermark = DEFAULT_LOW_WATERMARK;
+u64 g_period_us = DEFAULT_PERIOD_US;
+u64 g_cold_idle_us = DEFAULT_COLD_IDLE_US;
+u64 g_extent_idle_us = DEFAULT_EXTENT_IDLE_US;
+u64 g_low_watermark = DEFAULT_LOW_WATERMARK;
 
 bool g_running = false;
 bool g_stop = false;
@@ -28,22 +29,22 @@ bool g_pending = false;
 bool g_event_ready = false;
 os::event_t g_event;
 os::thread_handle g_handle = nullptr;
-uint64_t g_last_notify_us = 0;
+u64 g_last_notify_us = 0;
 
-uint64_t g_duration_total = 0;
-uint64_t g_duration_max = 0;
-uint64_t g_duration_last = 0;
-uint64_t g_lock_wait_total = 0;
-uint64_t g_reclaimed = 0;
-uint64_t g_extent_reclaimed = 0;
-uint64_t g_alloc_fail_after_sweep = 0;
+u64 g_duration_total = 0;
+u64 g_duration_max = 0;
+u64 g_duration_last = 0;
+u64 g_lock_wait_total = 0;
+u64 g_reclaimed = 0;
+u64 g_extent_reclaimed = 0;
+u64 g_alloc_fail_after_sweep = 0;
 
 void thread_body(void* arg) {
     (void)arg;
     for (;;) {
         // 先取 seq 再查 stop：若 stop+wake 发生在取 seq 之前，这里能直接看到；
         // 若发生在之后，seq 已变，event_wait 立即返回。两者都不会漏唤醒。
-        uint64_t seen = os::event_seq(g_event);
+        u64 seen = os::event_seq(g_event);
         if (__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE)) {
             break;
         }
@@ -98,18 +99,18 @@ status stop_background() {
 
 bool background_active() { return __atomic_load_n(&g_running, __ATOMIC_ACQUIRE); }
 
-void set_sweep_period_us(uint64_t us) { __atomic_store_n(&g_period_us, us, __ATOMIC_RELEASE); }
-void set_cold_idle_us(uint64_t us) { __atomic_store_n(&g_cold_idle_us, us, __ATOMIC_RELEASE); }
-void set_low_watermark_bytes(uint64_t bytes) {
+void set_sweep_period_us(u64 us) { __atomic_store_n(&g_period_us, us, __ATOMIC_RELEASE); }
+void set_cold_idle_us(u64 us) { __atomic_store_n(&g_cold_idle_us, us, __ATOMIC_RELEASE); }
+void set_low_watermark_bytes(u64 bytes) {
     __atomic_store_n(&g_low_watermark, bytes, __ATOMIC_RELEASE);
 }
-void set_extent_idle_us(uint64_t us) { __atomic_store_n(&g_extent_idle_us, us, __ATOMIC_RELEASE); }
-uint64_t sweep_period_us() { return __atomic_load_n(&g_period_us, __ATOMIC_RELAXED); }
-uint64_t cold_idle_us() { return __atomic_load_n(&g_cold_idle_us, __ATOMIC_RELAXED); }
-uint64_t low_watermark_bytes() {
+void set_extent_idle_us(u64 us) { __atomic_store_n(&g_extent_idle_us, us, __ATOMIC_RELEASE); }
+u64 sweep_period_us() { return __atomic_load_n(&g_period_us, __ATOMIC_RELAXED); }
+u64 cold_idle_us() { return __atomic_load_n(&g_cold_idle_us, __ATOMIC_RELAXED); }
+u64 low_watermark_bytes() {
     return __atomic_load_n(&g_low_watermark, __ATOMIC_RELAXED);
 }
-uint64_t extent_idle_us() { return __atomic_load_n(&g_extent_idle_us, __ATOMIC_RELAXED); }
+u64 extent_idle_us() { return __atomic_load_n(&g_extent_idle_us, __ATOMIC_RELAXED); }
 
 void notify_pressure() {
     bool was = __atomic_exchange_n(&g_pending, true, __ATOMIC_ACQ_REL);
@@ -122,9 +123,9 @@ void maybe_notify_slow_path() {
     if (!background_active() || !extent::has_free()) {
         return;
     }
-    uint64_t now = os::now_us();
-    uint64_t last = __atomic_load_n(&g_last_notify_us, __ATOMIC_RELAXED);
-    uint64_t idle = extent_idle_us();
+    u64 now = os::now_us();
+    u64 last = __atomic_load_n(&g_last_notify_us, __ATOMIC_RELAXED);
+    u64 idle = extent_idle_us();
     if (now >= last && now - last < idle) {
         return;
     }
@@ -132,29 +133,29 @@ void maybe_notify_slow_path() {
     notify_pressure();
 }
 
-step_result sweep_step(uint64_t now_us) {
+step_result sweep_step(u64 now_us) {
     step_result r{0, 0, 0, 0, 0};
-    uint64_t start = os::now_us();
-    uint64_t cold = __atomic_load_n(&g_cold_idle_us, __ATOMIC_RELAXED);
+    u64 start = os::now_us();
+    u64 cold = __atomic_load_n(&g_cold_idle_us, __ATOMIC_RELAXED);
 
-    uint32_t cpus = kemalloc::max_cpus();
-    for (uint32_t cpu = 0; cpu < cpus; ++cpu) {
+    u32 cpus = kemalloc::max_cpus();
+    for (u32 cpu = 0; cpu < cpus; ++cpu) {
         cache::cpu_cache_t* c = cache::get(cpu);
         if (c == nullptr) {
             continue;
         }
-        uint64_t last = cache::last_use(c);
+        u64 last = cache::last_use(c);
         if (now_us < last || now_us - last < cold) {
             continue;  // 还热
         }
-        for (uint32_t ci = 0; ci < c->nclasses; ++ci) {
+        for (u32 ci = 0; ci < c->nclasses; ++ci) {
             void* batch[cache::BIN_CAP];
             for (;;) {
-                uint32_t n = cache::drain_bin(c, ci, batch, cache::BIN_CAP);
+                u32 n = cache::drain_bin(c, ci, batch, cache::BIN_CAP);
                 if (n == 0) {
                     break;
                 }
-                uint64_t w0 = os::now_us();
+                u64 w0 = os::now_us();
                 bins::give_many(ci, batch, n);
                 r.lock_wait_us += os::now_us() - w0;
                 r.reclaimed += n;
@@ -164,22 +165,22 @@ step_result sweep_step(uint64_t now_us) {
     }
 
     // extent 空闲老化归还（阈值独立；默认比 cache 冷判长）。
-    uint64_t idle = __atomic_load_n(&g_extent_idle_us, __ATOMIC_RELAXED);
+    u64 idle = __atomic_load_n(&g_extent_idle_us, __ATOMIC_RELAXED);
     extent::sweep_result er{};
-    uint64_t w0 = os::now_us();
+    u64 w0 = os::now_us();
     extent::sweep_idle(now_us, idle, er);
     r.lock_wait_us += os::now_us() - w0;
     r.extent_spans = er.spans;
     r.extent_pages = er.pages;
 
-    uint64_t end = os::now_us();
+    u64 end = os::now_us();
     r.duration_us = end - start;
     __atomic_fetch_add(&g_duration_total, r.duration_us, __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_lock_wait_total, r.lock_wait_us, __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_reclaimed, r.reclaimed, __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_extent_reclaimed, er.spans, __ATOMIC_RELAXED);
     __atomic_store_n(&g_duration_last, r.duration_us, __ATOMIC_RELAXED);
-    uint64_t prev_max = __atomic_load_n(&g_duration_max, __ATOMIC_RELAXED);
+    u64 prev_max = __atomic_load_n(&g_duration_max, __ATOMIC_RELAXED);
     while (r.duration_us > prev_max &&
            !__atomic_compare_exchange_n(&g_duration_max, &prev_max, r.duration_us,
                                         false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
@@ -188,9 +189,9 @@ step_result sweep_step(uint64_t now_us) {
 }
 
 stats_t stats() {
-    uint64_t dur = __atomic_load_n(&g_duration_total, __ATOMIC_RELAXED);
-    uint64_t wait = __atomic_load_n(&g_lock_wait_total, __ATOMIC_RELAXED);
-    uint64_t ratio = (dur == 0) ? 0 : (wait * 1000000ull) / dur;
+    u64 dur = __atomic_load_n(&g_duration_total, __ATOMIC_RELAXED);
+    u64 wait = __atomic_load_n(&g_lock_wait_total, __ATOMIC_RELAXED);
+    u64 ratio = (dur == 0) ? 0 : (wait * 1000000ull) / dur;
     return stats_t{
         dur,
         __atomic_load_n(&g_duration_max, __ATOMIC_RELAXED),

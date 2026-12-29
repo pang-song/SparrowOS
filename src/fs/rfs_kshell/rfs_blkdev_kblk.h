@@ -12,7 +12,7 @@
  * 生命周期：由 rfs_trimmed 的卷槽持有（placement new 到静态存储），umount 时
  * 显式析构；dev 指针借入，适配器不拥有窗口底层 gendisk。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "block_device.hpp"                        // kblk
 #include "init/core_hardwares/block_device.h"      // blk::device / status / result
@@ -26,24 +26,24 @@ public:
     const char* name() const override;
     blk::device_kind kind() const override;
 
-    uint32_t logical_block_size() const override;
-    uint64_t block_count() const override;
-    uint32_t dma_alignment() const override;
-    uint64_t max_transfer_bytes() const override;
+    u32 logical_block_size() const override;
+    u64 block_count() const override;
+    u32 dma_alignment() const override;
+    u64 max_transfer_bytes() const override;
     bool flush_supported() const override;
     bool discard_supported() const override;
 
-    blk::result read(uint64_t lba, uint64_t count, uint64_t pa) override;
-    blk::result write(uint64_t lba, uint64_t count, uint64_t pa) override;
+    blk::result read(u64 lba, u64 count, u64 pa) override;
+    blk::result write(u64 lba, u64 count, u64 pa) override;
     blk::result flush() override;
-    blk::result discard(uint64_t lba, uint64_t count) override;
-    blk::result write_zeroes(uint64_t lba, uint64_t count) override;
+    blk::result discard(u64 lba, u64 count) override;
+    blk::result write_zeroes(u64 lba, u64 count) override;
 
 private:
     /// 数据类 IO（read/write）：lba 相对窗口，pa 是物理连续 DMA 缓冲。
-    blk::result run_data(kblk::op o, uint64_t lba, uint64_t count, uint64_t pa);
+    blk::result run_data(kblk::op o, u64 lba, u64 count, u64 pa);
     /// 无数据命令（flush/discard/write_zeroes）。
-    blk::result run_nodata(kblk::op o, uint64_t lba, uint64_t count);
+    blk::result run_nodata(kblk::op o, u64 lba, u64 count);
 
     kblk::block_device win_;
 };

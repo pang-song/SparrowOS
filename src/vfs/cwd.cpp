@@ -22,6 +22,7 @@
  * 错误码：`0 / -errno`；本文件无 klog 输出。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include "abi/base_types.h"
 #include <cerrno>
 #include "vfs/vfs.h"
 #include "vfs/cwd.h"
@@ -32,10 +33,10 @@ extern "C" void* memcpy(void* dst, const void* src, size_t n);
 
 namespace {
 
-inline int vfs_err(int64_t code) { return -static_cast<int>(code); }
+inline int vfs_err(i64 code) { return -static_cast<int>(code); }
 
 /* 防御性上界：正常路径不可能这么深；超过即视为父链成环（损坏）。 */
-constexpr uint32_t kMaxSteps = 4096;
+constexpr u32 kMaxSteps = 4096;
 
 struct cwd_cursor {
     vfsmount_t* mnt;
@@ -47,7 +48,7 @@ struct cwd_cursor {
  * 跨挂载（dentry == mnt_root 且 mountpoint 非空）只移动游标，不输出分量。 */
 bool cursor_next(cwd_cursor& c)
 {
-    for (uint32_t i = 0; i < kMaxSteps; ++i) {
+    for (u32 i = 0; i < kMaxSteps; ++i) {
         if (c.dentry == c.mnt->mnt_root) {
             if (c.mnt->mnt_parent != nullptr && c.mnt->mnt_mountpoint != nullptr) {
                 /* 先取出子挂载的 mnt_mountpoint，再改 c.mnt：顺序反了就会读到
@@ -115,7 +116,7 @@ int vfs_path_to_string(const vfs_view_t* view, const path_t& p,
     if (out == nullptr) return vfs_err(EINVAL);
     out->len = 0;
     char* const buf = out->data;
-    const uint64_t size = out->size;
+    const u64 size = out->size;
 
     if (!view || !buf) return vfs_err(EINVAL);
     if (p.mnt == nullptr || p.dentry == nullptr) return vfs_err(ENOENT);
@@ -125,8 +126,8 @@ int vfs_path_to_string(const vfs_view_t* view, const path_t& p,
      * 绝对路径 = "/" + 分量用 '/' 连接。n 个分量时长度 = Σlen + max(n,1)；
      * 加 NUL 即 bytes_needed。 */
     cwd_cursor c{p.mnt, p.dentry};
-    uint64_t total = 0;
-    uint64_t count = 0;
+    u64 total = 0;
+    u64 count = 0;
 
     for (;;) {
         if (!cursor_next(c)) break;
@@ -141,7 +142,7 @@ int vfs_path_to_string(const vfs_view_t* view, const path_t& p,
     }
 
     total += (count == 0) ? 1 : count;
-    const uint64_t bytes_needed = total + 1;   /* 含结尾 NUL */
+    const u64 bytes_needed = total + 1;   /* 含结尾 NUL */
 
     out->len = bytes_needed;
     if (size < bytes_needed) return vfs_err(ERANGE);
@@ -151,13 +152,13 @@ int vfs_path_to_string(const vfs_view_t* view, const path_t& p,
      * 一个 '/'。走完 pos 必须归 0（根 '/' 已由最后一个分量补上）。 */
     c.mnt    = p.mnt;
     c.dentry = p.dentry;
-    uint64_t pos = total;
+    u64 pos = total;
     buf[pos] = '\0';
 
     for (;;) {
         if (!cursor_next(c)) break;
 
-        const uint64_t len = c.dentry->d_name_len;
+        const u64 len = c.dentry->d_name_len;
         pos -= len;
         memcpy(buf + pos, c.dentry->d_name, len);
         pos -= 1;

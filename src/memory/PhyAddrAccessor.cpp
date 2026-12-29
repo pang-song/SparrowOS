@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "memory/phyaddr_accessor.h"
 #include "memory/main_phyaddr_access_window.h"
 #include "util/OS_utils.h"
@@ -5,12 +6,12 @@
 // 静态成员定义
 vm_interval PhyAddrAccessor::BASIC_interval = {};
 vm_interval PhyAddrAccessor::cache_tb[CACHE_SLOT_COUNT] = {};
-uint64_t    PhyAddrAccessor::lru_tick[CACHE_SLOT_COUNT] = {};
-uint64_t    PhyAddrAccessor::access_clock = 0;
+u64    PhyAddrAccessor::lru_tick[CACHE_SLOT_COUNT] = {};
+u64    PhyAddrAccessor::access_clock = 0;
 
 // 主窗口直映射基址（完全信任旁路 PHYACC_* 用）：窗口建立时设置，
 // 与 BASIC_interval 同源。声明见 memory/main_phyaddr_access_window.h。
-uint64_t main_window_vbase = 0;
+u64 main_window_vbase = 0;
 
 void PhyAddrAccessor::Init(vm_interval basic_interval)
 {
@@ -20,7 +21,7 @@ void PhyAddrAccessor::Init(vm_interval basic_interval)
     // vbase() + (addr - pbase())，供完全信任旁路直算。
     main_window_vbase = basic_interval.vbase() - basic_interval.pbase();
     // 清空缓存槽
-    for (uint32_t i = 0; i < CACHE_SLOT_COUNT; i++) {
+    for (u32 i = 0; i < CACHE_SLOT_COUNT; i++) {
         cache_tb[i] = {};
         lru_tick[i] = 0;
     }
@@ -31,7 +32,7 @@ void PhyAddrAccessor::Init(vm_interval basic_interval)
 
 int PhyAddrAccessor::cache_lookup(phyaddr_t addr)
 {
-    for (uint32_t i = 0; i < CACHE_SLOT_COUNT; i++) {
+    for (u32 i = 0; i < CACHE_SLOT_COUNT; i++) {
         if (cache_tb[i].npages != 0 && cache_tb[i].paddr_belong(addr))
             return static_cast<int>(i);
     }
@@ -41,7 +42,7 @@ int PhyAddrAccessor::cache_lookup(phyaddr_t addr)
 int PhyAddrAccessor::cache_evict_lru()
 {
     int victim = 0;
-    for (uint32_t i = 1; i < CACHE_SLOT_COUNT; i++) {
+    for (u32 i = 1; i < CACHE_SLOT_COUNT; i++) {
         if (lru_tick[i] < lru_tick[victim])
             victim = i;
     }
@@ -55,7 +56,7 @@ void PhyAddrAccessor::cache_touch(int slot)
 
 // ─── 通用访问辅助：将物理地址转换为可解引用的虚拟地址 ──────
 // 返回 vaddr，对于 stage2 cache miss 返回 0
-constexpr uint32_t _1GB_SIZE = 0x40000000;
+constexpr u32 _1GB_SIZE = 0x40000000;
 vaddr_t PhyAddrAccessor::resolve_addr(phyaddr_t addr)
 {
     if (is_not_ready())
@@ -118,59 +119,59 @@ vaddr_t PhyAddrAccessor::resolve_addr(phyaddr_t addr)
 
 // ─── Read ──────────────────────────────────────────────────
 
-uint8_t PhyAddrAccessor::readu8(phyaddr_t addr)
+u8 PhyAddrAccessor::readu8(phyaddr_t addr)
 {
     vaddr_t va = resolve_addr(addr);
-    return va ? *(volatile uint8_t*)va : 0;
+    return va ? *(volatile u8*)va : 0;
 }
 
-uint16_t PhyAddrAccessor::readu16(phyaddr_t addr)
+u16 PhyAddrAccessor::readu16(phyaddr_t addr)
 {
     vaddr_t va = resolve_addr(addr);
-    return va ? *(volatile uint16_t*)va : 0;
+    return va ? *(volatile u16*)va : 0;
 }
 
-uint32_t PhyAddrAccessor::readu32(phyaddr_t addr)
+u32 PhyAddrAccessor::readu32(phyaddr_t addr)
 {
     vaddr_t va = resolve_addr(addr);
-    return va ? *(volatile uint32_t*)va : 0;
+    return va ? *(volatile u32*)va : 0;
 }
 
-uint64_t PhyAddrAccessor::readu64(phyaddr_t addr)
+u64 PhyAddrAccessor::readu64(phyaddr_t addr)
 {
     vaddr_t va = resolve_addr(addr);
-    return va ? *(volatile uint64_t*)va : 0;
+    return va ? *(volatile u64*)va : 0;
 }
 
 // ─── Write ─────────────────────────────────────────────────
 
-void PhyAddrAccessor::writeu8(phyaddr_t addr, uint8_t value)
+void PhyAddrAccessor::writeu8(phyaddr_t addr, u8 value)
 {
     vaddr_t va = resolve_addr(addr);
-    if (va) *(volatile uint8_t*)va = value;
+    if (va) *(volatile u8*)va = value;
 }
 
-void PhyAddrAccessor::writeu16(phyaddr_t addr, uint16_t value)
+void PhyAddrAccessor::writeu16(phyaddr_t addr, u16 value)
 {
     vaddr_t va = resolve_addr(addr);
-    if (va) *(volatile uint16_t*)va = value;
+    if (va) *(volatile u16*)va = value;
 }
 
-void PhyAddrAccessor::writeu32(phyaddr_t addr, uint32_t value)
+void PhyAddrAccessor::writeu32(phyaddr_t addr, u32 value)
 {
     vaddr_t va = resolve_addr(addr);
-    if (va) *(volatile uint32_t*)va = value;
+    if (va) *(volatile u32*)va = value;
 }
 
-void PhyAddrAccessor::writeu64(phyaddr_t addr, uint64_t value)
+void PhyAddrAccessor::writeu64(phyaddr_t addr, u64 value)
 {
     vaddr_t va = resolve_addr(addr);
-    if (va) *(volatile uint64_t*)va = value;
+    if (va) *(volatile u64*)va = value;
 }
 
 // ─── paddr_memcpy (stage1 only) ────────────────────────────
 
-bool PhyAddrAccessor::paddr_memcpy(phyaddr_t dest, phyaddr_t src, uint64_t size)
+bool PhyAddrAccessor::paddr_memcpy(phyaddr_t dest, phyaddr_t src, u64 size)
 {
     if (size == 0) return false;
     if (!is_stage1()) return false;        // stage2 拒绝

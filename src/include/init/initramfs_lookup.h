@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "initramfs/fs_format_v2.h"
 
 /**
@@ -25,8 +25,8 @@ struct initramfs_v2_view {
     const initramfs_header_v1* header;
     const initramfs_inode_v1*  inodes;
     const initramfs_dentry_v1* dentries;
-    const uint8_t*             image_base;
-    uint64_t                   loaded_bytes;
+    const u8*             image_base;
+    u64                   loaded_bytes;
 };
 
 /// 取 dentry 指向的单段名字（调用前该 dentry 必须来自已校验视图）。
@@ -59,7 +59,7 @@ inline const char* initramfs_v2_dentry_name(const initramfs_v2_view& view,
  * @param out_view     非 NULL 时写入只读视图（可为 NULL）
  * @return true = 通过；false = 拒绝，原因见 initramfs_last_error()
  */
-bool initramfs_validate(const void* img, uint64_t loaded_bytes,
+bool initramfs_validate(const void* img, u64 loaded_bytes,
                         initramfs_v2_view* out_view = nullptr);
 
 /**
@@ -90,10 +90,10 @@ const char* initramfs_last_error();
  * @param hdr      initramfs_header_v1 指针（与返回值同一地址空间）
  * @param path     相对路径（如 "/kernel.elf"），以 '\0' 结尾
  * @param out_size 输出：文件字节大小（可为 NULL）
- * @return uint64_t 文件数据基址（与 hdr 同地址空间）；0 表示未找到
+ * @return u64 文件数据基址（与 hdr 同地址空间）；0 表示未找到
  */
-uint64_t initramfs_lookup(const initramfs_header_v1* hdr, const char* path,
-                          uint64_t* out_size);
+u64 initramfs_lookup(const initramfs_header_v1* hdr, const char* path,
+                          u64* out_size);
 
 /**
  * init 世界全局：initramfs 的**物理基址（PA）**，Phase 2.5 装载时定格；
@@ -105,4 +105,4 @@ uint64_t initramfs_lookup(const initramfs_header_v1* hdr, const char* path,
  *     (const initramfs_header_v1*)PHYACC_VA(g_initramfs_pa)
  * 自己构造头指针即可。**不要**对它再套一层 PHYACC_VA。
  */
-extern uint64_t g_initramfs_pa;
+extern u64 g_initramfs_pa;

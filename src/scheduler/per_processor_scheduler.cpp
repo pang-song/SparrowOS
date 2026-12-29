@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include <cerrno>
 #include "arch/x86_64/Interrupt_system/loacl_processor.h"
 #include "Scheduler/per_processor_scheduler.h"
@@ -29,8 +30,8 @@ static void* secure_hlt_wrapper(void* unused) {
 }
 
 namespace {
-constexpr uint64_t kthread_yield_saved_stack_delta = 16 * sizeof(uint64_t);
-constexpr uint32_t invalid_task_id = ~0u;
+constexpr u64 kthread_yield_saved_stack_delta = 16 * sizeof(u64);
+constexpr u32 invalid_task_id = ~0u;
 
 [[noreturn]] static inline void panic_state_failed(const char* what)
 {
@@ -45,7 +46,7 @@ constexpr uint32_t invalid_task_id = ~0u;
 // 结构体定义 / 访问器声明见 Scheduler/each_cpu_sched_cmplx.h。
 // ═══════════════════════════════════════════════════════════════════════════
 each_cpu_sched_cmplx* g_each_cpu_sched_cmplx = nullptr;
-uint32_t g_each_cpu_sched_cmplx_ncpu = 0;
+u32 g_each_cpu_sched_cmplx_ncpu = 0;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // [FIX-H1] 交接提交区 —— 发布动作必须在「已经不在 prev 的栈上」之后执行
@@ -76,11 +77,11 @@ uint32_t g_each_cpu_sched_cmplx_ncpu = 0;
 // ═══════════════════════════════════════════════════════════════════════════
 
 // 每核提交栈的可用页数（领地内每核另有 1 页 guard，见 sched_handoff_init）。
-constexpr uint64_t k_commit_stack_pages = 1;
+constexpr u64 k_commit_stack_pages = 1;
 
 // asm（src/scheduler/yield.asm）：rsp 切到每核提交栈 → call sched_commit_publish →
 // 从 &area->frame 恢复 GPR 并 iretq。不返回。
-extern "C" [[noreturn]] void sched_commit_and_iret(sched_commit_area* a, uint8_t* stack_top);
+extern "C" [[noreturn]] void sched_commit_and_iret(sched_commit_area* a, u8* stack_top);
 
 // 在【每核 4 KiB 提交栈】上执行发布：此时本核已不在 prev 的栈上。
 // 语义与旧交接点一致（task_lock 内换登记 + wake_pending 补投），只是发生时机后移。
@@ -184,7 +185,7 @@ extern "C" void sched_commit_publish(sched_commit_area* a)
 
 void sched_handoff_init()
 {
-    uint32_t n = logical_processor_count;
+    u32 n = logical_processor_count;
     if (n == 0 || n > MAX_PROCESSORS_COUNT) n = MAX_PROCESSORS_COUNT;
 
     // [affinity] task::affinity 是 u64 掩码：CPU 数 > 64 时 1ull<<cpu 会越界，
@@ -200,8 +201,8 @@ void sched_handoff_init()
     if (g_each_cpu_sched_cmplx != nullptr)
         return;
 
-    const uint64_t bytes = (uint64_t)n * sizeof(each_cpu_sched_cmplx);
-    const uint64_t pages = (bytes + 0xFFFull) >> 12;
+    const u64 bytes = (u64)n * sizeof(each_cpu_sched_cmplx);
+    const u64 pages = (bytes + 0xFFFull) >> 12;
     phyaddr_t pbase = 0;
     int alloc_rc = FreePagesAllocator::alloc(
         pages << 12,
@@ -218,7 +219,7 @@ void sched_handoff_init()
     // 清完立刻逐元素 placement new，故按 §3.4.1 第 2/4 条走 void*（类型擦除 +
     // 注明字节区），不违反「结构体清零写 __builtin_memset(&obj, …)」那条。
     __builtin_memset(static_cast<void*>(g_each_cpu_sched_cmplx), 0, pages << 12);
-    for (uint32_t i = 0; i < n; ++i) {
+    for (u32 i = 0; i < n; ++i) {
         new (&g_each_cpu_sched_cmplx[i]) each_cpu_sched_cmplx();
         // 收归跳 2：每核调度器的逐核构造 + placed_init（原 kinit.cpp 的
         // 「alloc 每核调度器数组 + 逐核 placement new」整段搬到这里，
@@ -233,8 +234,8 @@ void sched_handoff_init()
     //   [i*stride + 0] guard（不映射，#PF not-present）
     //   [i*stride + 1 .. i*stride + k] 可用栈，RSP 从栈顶向下长
     // VA 与 PA 偏移保持一致（与 hdstacks 领地同构），便于 vminfo/事后核对。
-    const uint64_t pages_per_cpu = k_commit_stack_pages + 1;   // +1 guard
-    const uint64_t territory_pages = (uint64_t)n * pages_per_cpu;
+    const u64 pages_per_cpu = k_commit_stack_pages + 1;   // +1 guard
+    const u64 territory_pages = (u64)n * pages_per_cpu;
     phyaddr_t stack_pbase = 0;
     int stack_rc = FreePagesAllocator::alloc(
         territory_pages << 12,
@@ -247,7 +248,7 @@ void sched_handoff_init()
     spinlock_interrupt_about_guard territory_guard(kspace_pagetable_modify_lock);
 
     const vaddr_t territory_vaddr = kspace_vm_table->alloc_available_space(
-        territory_pages << 12, (uint32_t)(stack_pbase % 0x40000000));
+        territory_pages << 12, (u32)(stack_pbase % 0x40000000));
     if (territory_vaddr == 0)
         init_fatal::halt(SRC_LOC());
 
@@ -260,8 +261,8 @@ void sched_handoff_init()
     if (!kspace_vm_table->insert(true, true, territory, "commit_stack_territory"))
         init_fatal::halt(SRC_LOC());
 
-    for (uint32_t i = 0; i < n; ++i) {
-        const uint64_t off = ((uint64_t)i * pages_per_cpu + 1) << 12;
+    for (u32 i = 0; i < n; ++i) {
+        const u64 off = ((u64)i * pages_per_cpu + 1) << 12;
         vm_interval map = {
             .vpn    = (territory_vaddr + off) >> 12,
             .ppn    = (stack_pbase + off) >> 12,
@@ -284,8 +285,8 @@ int sched_owner_cpu(const task* t)
     if (!t) return -1;
     // 未初始化（ncpu==0）时是空扫描：那时还没有任何任务被登记到任何核上，
     // 返回 -1 与事实一致；不再需要「退化为全界扫描」的兜底分支。
-    const uint32_t n = g_each_cpu_sched_cmplx_ncpu;
-    for (uint32_t i = 0; i < n; ++i) {
+    const u32 n = g_each_cpu_sched_cmplx_ncpu;
+    for (u32 i = 0; i < n; ++i) {
         const each_cpu_sched_cmplx& c = each_cpu_at(i);
         if ((const task*)c.running == t) return (int)i;
         if ((const task*)c.leaving == t) return (int)i;   // [FIX-H1] 仍在旧栈上
@@ -293,11 +294,11 @@ int sched_owner_cpu(const task* t)
     return -1;
 }
 
-bool sched_running_off_cpu(const task* t, uint32_t self_cpu)
+bool sched_running_off_cpu(const task* t, u32 self_cpu)
 {
     if (!t) return false;
-    const uint32_t n = g_each_cpu_sched_cmplx_ncpu;
-    for (uint32_t i = 0; i < n; ++i) {
+    const u32 n = g_each_cpu_sched_cmplx_ncpu;
+    for (u32 i = 0; i < n; ++i) {
         if (i == self_cpu) continue;
         const each_cpu_sched_cmplx& c = each_cpu_at(i);
         if ((const task*)c.running == t) return true;
@@ -308,30 +309,30 @@ bool sched_running_off_cpu(const task* t, uint32_t self_cpu)
 
 // ── [affinity] 创建期 CPU 亲和：u64 位图，0 = 无约束 ─────────────────────
 // 字段在创建期写入、发布后只读（见 task.h），所以这里直接用普通读。
-uint64_t scheduler_valid_cpu_mask()
+u64 scheduler_valid_cpu_mask()
 {
-    const uint32_t n = logical_processor_count;
+    const u32 n = logical_processor_count;
     if (n == 0 || n >= 64) return ~0ull;
     return (1ull << n) - 1ull;
 }
 
-bool task_allows_cpu(const task* t, uint32_t cpu)
+bool task_allows_cpu(const task* t, u32 cpu)
 {
     if (t == nullptr) return false;
-    const uint64_t aff = t->affinity;
+    const u64 aff = t->affinity;
     if (aff == 0) return true;               // 随波逐流：任核可跑、可偷
     if (cpu >= 64) return false;
     return (aff & (1ull << cpu)) != 0;
 }
 
-uint32_t task_pick_cpu(const task* t, uint32_t belonged, uint32_t fallback)
+u32 task_pick_cpu(const task* t, u32 belonged, u32 fallback)
 {
-    const uint64_t aff = (t != nullptr) ? t->affinity : 0;
+    const u64 aff = (t != nullptr) ? t->affinity : 0;
     if (aff == 0) return belonged;           // 无约束：沿用软亲和（上次核）
-    const uint64_t m = aff & scheduler_valid_cpu_mask();
+    const u64 m = aff & scheduler_valid_cpu_mask();
     if (m == 0) return fallback;             // 创建期已拒绝；防御字段被写坏
     if (belonged < 64 && (m & (1ull << belonged)) != 0) return belonged;
-    return (uint32_t)__builtin_ctzll(m);
+    return (u32)__builtin_ctzll(m);
 }
 
 void per_processor_scheduler::sched()
@@ -343,7 +344,7 @@ void per_processor_scheduler::sched()
     // 落地路径会回到本函数末尾，届时按【进入时的真实 IF】还原（不能无条件 sti：
     // 本函数也可能是被中断里的 resched() 调进来的）。
     struct irq_off_scope {
-        uint64_t flags;
+        u64 flags;
         irq_off_scope() { asm volatile("pushfq; popq %0; cli" : "=r"(flags) :: "memory"); }
         ~irq_off_scope() { if (flags & (1ull << 9)) asm volatile("sti" ::: "memory"); }
     } irq_off;
@@ -354,7 +355,7 @@ void per_processor_scheduler::sched()
         (unsigned long long)wraith::gs_now(),
         (unsigned long long)wraith::rsp_now(),
         (unsigned long long)wraith::now_running_task());
-    const uint32_t self_cpu = fast_get_processor_id();
+    const u32 self_cpu = fast_get_processor_id();
     // 即将切离本核的任务——本函数当前使用的内核栈正是它的栈。
     task* prev = (task*)read_gs_u64(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX);
 
@@ -410,7 +411,7 @@ void per_processor_scheduler::sched()
                 task* c = try_take(this);
                 if (c) return c;
             }
-            for(uint64_t i=0;i<logical_processor_count;i++){
+            for(u64 i=0;i<logical_processor_count;i++){
                 per_processor_scheduler*other=get_other_scheduler(i);
                 if(other==this)continue;
                 task* c = try_take(other);
@@ -418,11 +419,11 @@ void per_processor_scheduler::sched()
             }
             return &this->idle;
         }();
-        if (!to_run || (uint64_t)to_run < 0xFFFF800000000000ULL) {
+        if (!to_run || (u64)to_run < 0xFFFF800000000000ULL) {
             // 选出的任务是非内核指针（野 ready_queue 项 / 野 scheduler）—— 首爆即留证。
             WRAITH_LOG("S1 BAD-TO-RUN pid=%u to_run=%llx gs=%llx rsp=%llx\n",
                 (unsigned)fast_get_processor_id(),
-                (unsigned long long)(uint64_t)to_run,
+                (unsigned long long)(u64)to_run,
                 (unsigned long long)wraith::gs_now(),
                 (unsigned long long)wraith::rsp_now());
             panic_v2(nullptr, "per_processor_scheduler: invalid to_run pointer");
@@ -465,7 +466,7 @@ void per_processor_scheduler::sched()
         if (!to_run->set_running())
             panic_state_failed("sched run");
         to_run->belonged_processor_id=self_cpu;
-        gs_u64_write(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX,(uint64_t)to_run);
+        gs_u64_write(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX,(u64)to_run);
         // [FIX-F4] 任务已被调度执行 → 任何先前被延后的唤醒意图已被“正在运行”满足，清除 pending
         // （状态已是 running，后续唤醒不会再置位，故此处无需额外锁）。
         to_run->wake_pending = false;
@@ -538,7 +539,7 @@ void per_processor_scheduler::sched()
             shift_addresSpace(gKernelSpace);
         }
         sched_commit_and_iret(
-            area, reinterpret_cast<uint8_t*>(area->stack_top));  // ③④⑤（不返回）
+            area, reinterpret_cast<u8*>(area->stack_top));  // ③④⑤（不返回）
     }
     if (self_cplx.running != to_run)
         self_cplx.running = to_run;
@@ -572,11 +573,11 @@ int per_processor_scheduler::insert_ready_task(task *task_ptr, bool front)
     return 0;
 }
 void per_processor_scheduler::placed_init(per_processor_hardware_stack_t* stacks_ptr,
-                                          uint32_t processor_id)
+                                          u32 processor_id)
 {
     task& t=this->idle;
     task::idle_specified_constructor(&t, processor_id);
-    t.priv_ctx.core_ctx.idtctx.iret.rip=(uint64_t)&common_idle;
+    t.priv_ctx.core_ctx.idtctx.iret.rip=(u64)&common_idle;
     t.priv_ctx.core_ctx.idtctx.iret.cs=K_cs_idx<<3;
     t.priv_ctx.core_ctx.idtctx.iret.ss=K_ds_ss_idx<<3;
     t.priv_stack_base=(vaddr_t)stacks_ptr->stack_idle_task;
@@ -610,7 +611,7 @@ each_cpu_sched_cmplx& each_cpu_self()
 // panic（设计方裁决 5，不兜底、不降级、不只记录）—— pid 可能来自被踩坏的
 // task::belonged_processor_id，兜底只会把「索引被踩」变成野内存写；
 // 宁可当场把它定性为真 bug。
-each_cpu_sched_cmplx& each_cpu_at(uint32_t pid)
+each_cpu_sched_cmplx& each_cpu_at(u32 pid)
 {
     if (pid >= g_each_cpu_sched_cmplx_ncpu)
         panic_v2(nullptr, "each_cpu_at: pid=%u out of range (ncpu=%u)",
@@ -627,13 +628,13 @@ void per_processor_scheduler::next_task_with_routine()
     if (this != self_sched) {
         WRAITH_LOG("N1 WILD-THIS pid=%u this=%llx self=%llx gs=%llx rsp=%llx\n",
             (unsigned)fast_get_processor_id(),
-            (unsigned long long)(uint64_t)this,
-            (unsigned long long)(uint64_t)self_sched,
+            (unsigned long long)(u64)this,
+            (unsigned long long)(u64)self_sched,
             (unsigned long long)wraith::gs_now(),
             (unsigned long long)wraith::rsp_now());
         panic_v2(nullptr, "per_processor_scheduler: wild this (this=%llx self=%llx)",
-                 (unsigned long long)(uint64_t)this,
-                 (unsigned long long)(uint64_t)self_sched);
+                 (unsigned long long)(u64)this,
+                 (unsigned long long)(u64)self_sched);
     }
     // [FIX-F3 / MS-2/14] 进入调度：置本核「正在调度」门。门在 sched() 提交切换前清除；
     // 期间 resched 见门即跳过（不嵌套）。
@@ -643,7 +644,7 @@ void per_processor_scheduler::next_task_with_routine()
 }
 // 收归跳 2：原每核调度器数组已溶解为 each_cpu_sched_cmplx::sched；
 // 跨核取调度器统一走 each_cpu_at(pid)（上界 0 容忍 panic，见其访问器注释）。
-per_processor_scheduler *get_other_scheduler(uint32_t pid)
+per_processor_scheduler *get_other_scheduler(u32 pid)
 {
     return &each_cpu_at(pid).sched;
 }

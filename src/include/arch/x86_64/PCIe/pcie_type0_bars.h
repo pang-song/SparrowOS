@@ -14,12 +14,12 @@
  * 依赖：只依赖 abi/src_loc.h 与 <stdint.h>，kernel.elf / init.elf 可编同一份。
  * 错误模型：loc_code_t + SRC_LOC()（三端通用），0 = 成功。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "abi/src_loc.h"
 
 namespace pcie_type0 {
 
-enum class bar_kind : uint8_t {
+enum class bar_kind : u8 {
     unused = 0,   // 未实现 / 全 0
     io,           // I/O 空间 BAR
     mem32,        // 32 位内存 BAR
@@ -28,26 +28,26 @@ enum class bar_kind : uint8_t {
 };
 
 struct bar_probe {
-    uint8_t  index;         // 0..5
+    u8  index;         // 0..5
     bar_kind kind;
     bool     valid;         // 尺寸探到且合法（2 的幂、<= 16 MiB）
     bool     assigned;      // 原基址非 0
     bool     prefetchable;  // 内存 BAR 的预取位
-    uint64_t base;          // 原基址（按类型对齐）
-    uint64_t size;          // 0 = 未探到 / 非法
-    uint32_t raw_lo;        // 原低 32 位（证据）
-    uint32_t raw_hi;        // 64 位 BAR 的高 32 位；否则 0
-    uint32_t mask_lo;       // 写全 1 后读回的可写位（证据）
-    uint32_t mask_hi;
+    u64 base;          // 原基址（按类型对齐）
+    u64 size;          // 0 = 未探到 / 非法
+    u32 raw_lo;        // 原低 32 位（证据）
+    u32 raw_hi;        // 64 位 BAR 的高 32 位；否则 0
+    u32 mask_lo;       // 写全 1 后读回的可写位（证据）
+    u32 mask_hi;
 };
 
 struct result {
-    uint16_t  command_before;   // 探测前 Command 原值
-    uint16_t  command_after;    // 恢复后回读（应等于 before）
-    uint8_t   header_type;      // 0x0E 原值（低 7 位应为 0）
-    uint8_t   count;            // 固定 6
-    uint8_t   mem_count;        // 内存 BAR 数（不含高半槽）
-    int8_t    first_mem;        // 第一个 valid && assigned 的内存 BAR；-1 = 无
+    u16  command_before;   // 探测前 Command 原值
+    u16  command_after;    // 恢复后回读（应等于 before）
+    u8   header_type;      // 0x0E 原值（低 7 位应为 0）
+    u8   count;            // 固定 6
+    u8   mem_count;        // 内存 BAR 数（不含高半槽）
+    i8    first_mem;        // 第一个 valid && assigned 的内存 BAR；-1 = 无
     bar_probe bars[6];
 };
 
@@ -56,8 +56,8 @@ struct result {
 namespace detail {
 struct ecam_ops {
     void* ctx;
-    uint32_t (*read32)(void* ctx, uint16_t off);
-    void (*write32)(void* ctx, uint16_t off, uint32_t value);
+    u32 (*read32)(void* ctx, u16 off);
+    void (*write32)(void* ctx, u16 off, u32 value);
 };
 
 loc_code_t probe_with_ops(const ecam_ops& ops, result* out);
@@ -81,6 +81,6 @@ loc_code_t probe_with_ops(const ecam_ops& ops, result* out);
  *
  * 并发：不取锁。调用方必须保证同一设备的配置空间访问是串行的。
  */
-loc_code_t probe(volatile uint8_t* ecam, result* out);
+loc_code_t probe(volatile u8* ecam, result* out);
 
 }  // namespace pcie_type0

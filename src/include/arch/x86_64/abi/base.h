@@ -1,3 +1,3 @@
 #pragma once
-#include "stdint.h"
-constexpr uint32_t MAX_PROCESSORS_COUNT=64;
+#include "abi/base_types.h"
+constexpr u32 MAX_PROCESSORS_COUNT=64;

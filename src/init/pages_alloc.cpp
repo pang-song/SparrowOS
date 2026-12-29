@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "init/pages_alloc.h"
 #include "init/occupied_property_table.h"   // 消费接口：占用声明单
 #include "util/OS_utils.h"
@@ -6,8 +7,8 @@
 // 静态成员定义
 Ktemplats::list_doubly<EFI_MEMORY_DESCRIPTORX64>* basic_allocator::memory_map = nullptr;
 phymem_segment* basic_allocator::pure_mem_view = nullptr;
-uint64_t basic_allocator::pure_view_entry_count = 0;
-uint64_t basic_allocator::privious_alloc_end = 0; 
+u64 basic_allocator::pure_view_entry_count = 0;
+u64 basic_allocator::privious_alloc_end = 0; 
 /**
  * @brief 按物理地址升序排序 (冒泡排序)
  * 
@@ -63,11 +64,11 @@ void basic_allocator::fill_memory_holes()
         EFI_MEMORY_DESCRIPTORX64& curr = *it;
         EFI_MEMORY_DESCRIPTORX64& next_desc = *next_it;
         
-        uint64_t current_end = curr.PhysicalStart + (curr.NumberOfPages * 0x1000);
-        uint64_t next_start = next_desc.PhysicalStart;
+        u64 current_end = curr.PhysicalStart + (curr.NumberOfPages * 0x1000);
+        u64 next_start = next_desc.PhysicalStart;
         
         if (current_end < next_start) {
-            uint64_t hole_pages = (next_start - current_end) / 0x1000;
+            u64 hole_pages = (next_start - current_end) / 0x1000;
             
             EFI_MEMORY_DESCRIPTORX64 hole_desc;
             __builtin_memset(&hole_desc, 0, sizeof(hole_desc));
@@ -141,7 +142,7 @@ void basic_allocator::reclaim_loader_and_boot_services()
         if (current_desc.Type == freeSystemRam && 
             next_desc.Type == freeSystemRam) {
             
-            uint64_t current_end = current_desc.PhysicalStart + 
+            u64 current_end = current_desc.PhysicalStart + 
                                    (current_desc.NumberOfPages * 0x1000);
             
             // 如果物理地址连续，合并两段
@@ -205,8 +206,8 @@ int basic_allocator::pages_set(mem_interval interval, PHY_MEM_TYPE type)
         return -1;
     }
     
-    const uint64_t start = interval.start;
-    const uint64_t end = start + interval.size;
+    const u64 start = interval.start;
+    const u64 end = start + interval.size;
     
     // 验证 4KB 对齐
     if (start % 0x1000 != 0 || interval.size % 0x1000 != 0) {
@@ -223,11 +224,11 @@ int basic_allocator::pages_set(mem_interval interval, PHY_MEM_TYPE type)
     for (auto it = memory_map->begin(); it != memory_map->end(); ++it) {
         EFI_MEMORY_DESCRIPTORX64& desc = *it;
         
-        const uint64_t desc_start = desc.PhysicalStart;
-        const uint64_t desc_end = desc_start + (desc.NumberOfPages * 0x1000);
+        const u64 desc_start = desc.PhysicalStart;
+        const u64 desc_end = desc_start + (desc.NumberOfPages * 0x1000);
         
         // 保存原始属性用于新建段
-        const uint64_t orig_attr = desc.Attribute;
+        const u64 orig_attr = desc.Attribute;
         const PHY_MEM_TYPE orig_type = static_cast<PHY_MEM_TYPE>(desc.Type);
         
         // 检查是否与目标区间有交集
@@ -235,18 +236,18 @@ int basic_allocator::pages_set(mem_interval interval, PHY_MEM_TYPE type)
             has_match = true;
             
             // 计算交集范围
-            const uint64_t intersect_start = (start > desc_start) ? start : desc_start;
-            const uint64_t intersect_end = (end < desc_end) ? end : desc_end;
+            const u64 intersect_start = (start > desc_start) ? start : desc_start;
+            const u64 intersect_end = (end < desc_end) ? end : desc_end;
             
             // 计算三个部分的边界
-            const uint64_t front_start = desc_start;
-            const uint64_t front_end = intersect_start;
+            const u64 front_start = desc_start;
+            const u64 front_end = intersect_start;
             
-            const uint64_t mid_start = intersect_start;
-            const uint64_t mid_end = intersect_end;
+            const u64 mid_start = intersect_start;
+            const u64 mid_end = intersect_end;
             
-            const uint64_t back_start = intersect_end;
-            const uint64_t back_end = desc_end;
+            const u64 back_start = intersect_end;
+            const u64 back_end = desc_end;
             
             // 添加前部保留段（如果有）
             if (front_start < front_end) {
@@ -312,7 +313,7 @@ int basic_allocator::pages_set(mem_interval interval, PHY_MEM_TYPE type)
  * @param align_log2 对齐指数的对数 (例如 12 表示 4KB 对齐，16 表示 64KB 对齐)
  * @return phyaddr_t 成功返回可用的物理地址，失败返回 ~0ull
  */
-phyaddr_t basic_allocator::pages_alloc(uint64_t size, uint8_t align_log2)
+phyaddr_t basic_allocator::pages_alloc(u64 size, u8 align_log2)
 {
     if (!memory_map || size == 0) {
         return ~0ull;
@@ -323,10 +324,10 @@ phyaddr_t basic_allocator::pages_alloc(uint64_t size, uint8_t align_log2)
         align_log2 = 12;
     }
     
-    const uint64_t alignment = 1ull << align_log2;
+    const u64 alignment = 1ull << align_log2;
     
     // 从 privious_alloc_end 开始扫描
-    uint64_t search_start = privious_alloc_end;
+    u64 search_start = privious_alloc_end;
     
     // 如果从未分配过，从第一个空闲段开始
     if (search_start == 0) {
@@ -337,16 +338,16 @@ phyaddr_t basic_allocator::pages_alloc(uint64_t size, uint8_t align_log2)
                 continue;
             }
             
-            const uint64_t seg_start = desc.PhysicalStart;
-            const uint64_t seg_end = seg_start + (desc.NumberOfPages * 0x1000);
-            const uint64_t seg_size = seg_end - seg_start;
+            const u64 seg_start = desc.PhysicalStart;
+            const u64 seg_end = seg_start + (desc.NumberOfPages * 0x1000);
+            const u64 seg_size = seg_end - seg_start;
             
             if (seg_size < size) {
                 continue;
             }
             
             // 计算对齐后的起始地址
-            uint64_t aligned_start = seg_start;
+            u64 aligned_start = seg_start;
             if (alignment > 1) {
                 aligned_start = (seg_start + alignment - 1) & ~(alignment - 1);
             }
@@ -370,8 +371,8 @@ phyaddr_t basic_allocator::pages_alloc(uint64_t size, uint8_t align_log2)
                 continue;
             }
             
-            const uint64_t seg_start = desc.PhysicalStart;
-            const uint64_t seg_end = seg_start + (desc.NumberOfPages * 0x1000);
+            const u64 seg_start = desc.PhysicalStart;
+            const u64 seg_end = seg_start + (desc.NumberOfPages * 0x1000);
             
             // 检查段是否与搜索范围有交集
             if (seg_end <= search_start) {
@@ -379,10 +380,10 @@ phyaddr_t basic_allocator::pages_alloc(uint64_t size, uint8_t align_log2)
             }
             
             // 计算实际可用的起始位置
-            uint64_t actual_start = (seg_start > search_start) ? seg_start : search_start;
+            u64 actual_start = (seg_start > search_start) ? seg_start : search_start;
             
             // 计算对齐后的起始地址
-            uint64_t aligned_start = actual_start;
+            u64 aligned_start = actual_start;
             if (alignment > 1) {
                 aligned_start = (actual_start + alignment - 1) & ~(alignment - 1);
             }
@@ -393,7 +394,7 @@ phyaddr_t basic_allocator::pages_alloc(uint64_t size, uint8_t align_log2)
             }
             
             // 检查是否有足够的空间
-            uint64_t available_size = seg_end - aligned_start;
+            u64 available_size = seg_end - aligned_start;
             if (available_size < size) {
                 continue;
             }
@@ -423,7 +424,7 @@ phyaddr_t basic_allocator::pages_alloc(uint64_t size, uint8_t align_log2)
  * @param entry_count 描述符条目数量
  * @return int 成功返回 0，失败返回负值错误码
  */
-int basic_allocator::Init(EFI_MEMORY_DESCRIPTORX64* memory_map_ptr, uint64_t entry_count)
+int basic_allocator::Init(EFI_MEMORY_DESCRIPTORX64* memory_map_ptr, u64 entry_count)
 {
     if (!memory_map_ptr || entry_count == 0) {
         return -1;
@@ -435,7 +436,7 @@ int basic_allocator::Init(EFI_MEMORY_DESCRIPTORX64* memory_map_ptr, uint64_t ent
     }
     
     // 复制所有 EFI 内存描述符到双链表
-    for (uint64_t i = 0; i < entry_count; ++i) {
+    for (u64 i = 0; i < entry_count; ++i) {
         memory_map->push_back(memory_map_ptr[i]);
     }
     
@@ -467,7 +468,7 @@ int basic_allocator::Init(EFI_MEMORY_DESCRIPTORX64* memory_map_ptr, uint64_t ent
     }
     
     // 5. 从 memory_map 复制到纯净视图
-    uint64_t idx = 0;
+    u64 idx = 0;
     for (auto it = memory_map->begin(); it != memory_map->end(); ++it) {
         EFI_MEMORY_DESCRIPTORX64& desc = *it;
         pure_mem_view[idx].start = desc.PhysicalStart;
@@ -503,7 +504,7 @@ int basic_allocator::Init(EFI_MEMORY_DESCRIPTORX64* memory_map_ptr, uint64_t ent
  * @param entry_count_ptr 输出参数，返回视图条目数量
  * @return phymem_segment* 纯净内存视图数组指针，失败返回 nullptr
  */
-phymem_segment *basic_allocator::get_pure_memory_view(uint64_t *entry_count_ptr) 
+phymem_segment *basic_allocator::get_pure_memory_view(u64 *entry_count_ptr) 
 {
     if (!pure_mem_view || !entry_count_ptr) {
         return nullptr;
@@ -523,7 +524,7 @@ void basic_allocator::print_now_segs()
    init_printk("Current Memory Map Segments (%lu entries)", (unsigned long)memory_map->size());
    init_printk("========================================");
     
-   uint64_t index = 0;
+   u64 index = 0;
     for (auto it = memory_map->begin(); it != memory_map->end(); ++it) {
        EFI_MEMORY_DESCRIPTORX64& desc = *it;
         
@@ -609,10 +610,10 @@ void basic_allocator::print_now_segs()
                 break;
         }
         
-       uint64_t size_bytes = desc.NumberOfPages * 0x1000;
-       uint64_t physical_start = desc.PhysicalStart;
-       uint64_t physical_end = physical_start + size_bytes;
-       uint64_t attribute = desc.Attribute;
+       u64 size_bytes = desc.NumberOfPages * 0x1000;
+       u64 physical_start = desc.PhysicalStart;
+       u64 physical_end = physical_start + size_bytes;
+       u64 attribute = desc.Attribute;
         
        init_printk("  [%lx] %s | PA: 0x%lx - 0x%lx | Size: 0x%lx (%lx KB) | Pages: %lx | Attr: 0x%lx",
                    (unsigned long)index, type_str,
@@ -644,18 +645,18 @@ int basic_allocator::pages_set_from_table(const occupied_property_table& occ)
 
     int bad = 0;
     for (auto it = occ.m_tree.cbegin(); it != occ.m_tree.cend(); ++it) {
-        const uint64_t lo = it->base();
-        const uint64_t hi = it->end();
+        const u64 lo = it->base();
+        const u64 hi = it->end();
 
-        uint64_t covered = 0;
+        u64 covered = 0;
         for (auto d = memory_map->begin(); d != memory_map->end(); ++d) {
             EFI_MEMORY_DESCRIPTORX64& desc = *d;
             if (desc.Type != freeSystemRam) continue;
-            const uint64_t dlo = desc.PhysicalStart;
-            const uint64_t dhi = dlo + (desc.NumberOfPages * 0x1000);
+            const u64 dlo = desc.PhysicalStart;
+            const u64 dhi = dlo + (desc.NumberOfPages * 0x1000);
             if (hi <= dlo || lo >= dhi) continue;
-            const uint64_t s = (lo > dlo) ? lo : dlo;
-            const uint64_t e = (hi < dhi) ? hi : dhi;
+            const u64 s = (lo > dlo) ? lo : dlo;
+            const u64 e = (hi < dhi) ? hi : dhi;
             covered += e - s;
         }
         if (covered != hi - lo) {

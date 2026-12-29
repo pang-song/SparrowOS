@@ -14,7 +14,7 @@
 // irq_trylock_guard：拿不到锁时立即 irq_restore()，不把「为了试锁」造成的
 // 关中断状态泄漏到调用方；只有持锁时析构才 unlock + restore。
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "memory/kemalloc/port.h"
 
@@ -29,7 +29,7 @@ public:
     irq_guard& operator=(const irq_guard&) = delete;
 
 private:
-    uint64_t token_;
+    u64 token_;
 };
 
 class irq_lock_guard {
@@ -46,7 +46,7 @@ public:
 
 private:
     lock_t& lock_;
-    uint64_t token_;
+    u64 token_;
 };
 
 class irq_trylock_guard {
@@ -70,7 +70,7 @@ public:
 
 private:
     lock_t* lock_;
-    uint64_t token_;
+    u64 token_;
     bool locked_;
 };
 

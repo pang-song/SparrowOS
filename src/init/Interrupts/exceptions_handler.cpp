@@ -12,6 +12,7 @@
 // 都是“初始化失败”，唯一结局是保留现场并停机。统一入口能保证 256 个向量
 // 的取证格式一致，也让 printf 的格式串只有一份。
 // ════════════════════════════════════════════════════════════════
+#include "abi/base_types.h"
 #include "init/pt_regs.h"
 #include "init/util/printk.h"
 #include "init/util/stack_trace.h"
@@ -20,8 +21,8 @@
 namespace {
 
 // 与 Sysdef_exception_entries.asm 的 CTX_CANARY_* 同值。
-constexpr uint64_t kCanaryNoErrcode = 0x8000000000000000ull;
-constexpr uint64_t kCanaryErrcode   = 0x8000000000000001ull;
+constexpr u64 kCanaryNoErrcode = 0x8000000000000000ull;
+constexpr u64 kCanaryErrcode   = 0x8000000000000001ull;
 
 // 二次异常闸门：取证过程中再触发异常（UART/格式化/栈损坏）时，立刻停机，
 // 绝不递归打印 —— 递归只会把栈打穿成 #DF → 三重故障，现场全丢。
@@ -33,14 +34,14 @@ bool g_in_demux = false;
     for (;;) asm volatile("hlt");
 }
 
-inline uint64_t rdmsr64(uint32_t msr)
+inline u64 rdmsr64(u32 msr)
 {
-    uint32_t lo = 0, hi = 0;
+    u32 lo = 0, hi = 0;
     asm volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
-    return (uint64_t(hi) << 32) | lo;
+    return (u64(hi) << 32) | lo;
 }
 
-const char* vec_name(uint32_t v)
+const char* vec_name(u32 v)
 {
     static const char* const kNames[32] = {
         "#DE divide error",          "#DB debug",              "NMI",
@@ -60,10 +61,10 @@ const char* vec_name(uint32_t v)
 }
 
 struct reg_snapshot {
-    uint64_t rax, rbx, rcx, rdx, rsi, rdi, rbp;
-    uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
-    uint64_t rip, cs, rflags, rsp, ss;
-    uint64_t errcode;
+    u64 rax, rbx, rcx, rdx, rsi, rdi, rbp;
+    u64 r8, r9, r10, r11, r12, r13, r14, r15;
+    u64 rip, cs, rflags, rsp, ss;
+    u64 errcode;
     bool     has_errcode;
 };
 
@@ -96,8 +97,8 @@ extern "C" [[noreturn]] void vec_demux_cpp(void* raw)
     if (g_in_demux) halt_forever();
     g_in_demux = true;
 
-    const uint64_t self = *static_cast<const uint64_t*>(raw);
-    const uint32_t vec  = static_cast<uint32_t>(self & 0xFFFFFFFFull);
+    const u64 self = *static_cast<const u64*>(raw);
+    const u32 vec  = static_cast<u32>(self & 0xFFFFFFFFull);
     const bool has_errcode = (self >> 32) != 0;
 
     reg_snapshot s{};
@@ -125,10 +126,10 @@ extern "C" [[noreturn]] void vec_demux_cpp(void* raw)
                 (unsigned long)s.rsp, (unsigned long)s.ss);
 
     // 控制寄存器：CR2 对 #PF 最关键，EFER 用来确认长模式 / NXE
-    const uint64_t cr0  = [] { uint64_t v; asm volatile("mov %%cr0, %0" : "=r"(v)); return v; }();
-    const uint64_t cr2  = [] { uint64_t v; asm volatile("mov %%cr2, %0" : "=r"(v)); return v; }();
-    const uint64_t cr3  = [] { uint64_t v; asm volatile("mov %%cr3, %0" : "=r"(v)); return v; }();
-    const uint64_t cr4  = [] { uint64_t v; asm volatile("mov %%cr4, %0" : "=r"(v)); return v; }();
+    const u64 cr0  = [] { u64 v; asm volatile("mov %%cr0, %0" : "=r"(v)); return v; }();
+    const u64 cr2  = [] { u64 v; asm volatile("mov %%cr2, %0" : "=r"(v)); return v; }();
+    const u64 cr3  = [] { u64 v; asm volatile("mov %%cr3, %0" : "=r"(v)); return v; }();
+    const u64 cr4  = [] { u64 v; asm volatile("mov %%cr4, %0" : "=r"(v)); return v; }();
     init_printk("CR0=0x%lx  CR2=0x%lx  CR3=0x%lx  CR4=0x%lx  EFER=0x%lx",
                 (unsigned long)cr0, (unsigned long)cr2, (unsigned long)cr3,
                 (unsigned long)cr4, (unsigned long)rdmsr64(0xC0000080));
@@ -141,7 +142,7 @@ extern "C" [[noreturn]] void vec_demux_cpp(void* raw)
                 (unsigned long)gdtr.limit, (unsigned long)gdtr.base,
                 (unsigned long)idtr.limit, (unsigned long)idtr.base);
 
-    uint16_t cs16 = 0, ss16 = 0, ds16 = 0, es16 = 0, fs16 = 0, gs16 = 0;
+    u16 cs16 = 0, ss16 = 0, ds16 = 0, es16 = 0, fs16 = 0, gs16 = 0;
     asm volatile("movw %%cs, %0" : "=r"(cs16));
     asm volatile("movw %%ss, %0" : "=r"(ss16));
     asm volatile("movw %%ds, %0" : "=r"(ds16));
@@ -153,10 +154,10 @@ extern "C" [[noreturn]] void vec_demux_cpp(void* raw)
                 (unsigned long)es16, (unsigned long)fs16, (unsigned long)gs16);
 
     // 帧自检：canary 必须是 Asm 侧写入的值，否则说明 ABI 漂移
-    const uint64_t canary = *reinterpret_cast<const uint64_t*>(
-        static_cast<const uint8_t*>(raw)
+    const u64 canary = *reinterpret_cast<const u64*>(
+        static_cast<const u8*>(raw)
         + offsetof(Interrupt_context::x64_context, interrupt_context_specify_magic));
-    const uint64_t expect = has_errcode ? kCanaryErrcode : kCanaryNoErrcode;
+    const u64 expect = has_errcode ? kCanaryErrcode : kCanaryNoErrcode;
     init_printk("frame: self=0x%lx canary=0x%lx expect=0x%lx %s",
                 (unsigned long)self, (unsigned long)canary, (unsigned long)expect,
                 (canary == expect) ? "OK" : "MISMATCH");

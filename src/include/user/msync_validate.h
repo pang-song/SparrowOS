@@ -12,7 +12,7 @@
  * 覆盖检查调用方须持 process_vm_table lock（读锁即可）。
  * ──────────────────────────────────────────────────────────────────────── */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <cerrno>
 
 #include "abi/usercall_abi.h"
@@ -20,11 +20,11 @@
 
 namespace usys_msync {
 
-inline constexpr uint64_t kPageMask = SPARROW_PAGE_MASK;
+inline constexpr u64 kPageMask = SPARROW_PAGE_MASK;
 
 /* 参数校验：成功返回 0 并写 *out_bytes（页对齐后的长度）；失败 -errno。 */
-inline int64_t validate_args(uint64_t addr, uint64_t length, uint64_t flags,
-                             uint64_t* out_bytes)
+inline i64 validate_args(u64 addr, u64 length, u64 flags,
+                             u64* out_bytes)
 {
     if (out_bytes == nullptr) return -EINVAL;
     *out_bytes = 0;
@@ -32,12 +32,12 @@ inline int64_t validate_args(uint64_t addr, uint64_t length, uint64_t flags,
     if ((addr & kPageMask) != 0) return -EINVAL;
     if (length == 0) return -EINVAL;
 
-    const uint64_t known = MS_ASYNC | MS_INVALIDATE | MS_SYNC;
+    const u64 known = MS_ASYNC | MS_INVALIDATE | MS_SYNC;
     if ((flags & ~known) != 0) return -EINVAL;
     if ((flags & (MS_SYNC | MS_ASYNC)) == 0) return -EINVAL;
 
     if (length > UINT64_MAX - kPageMask) return -ENOMEM;
-    const uint64_t bytes = (length + kPageMask) & ~kPageMask;
+    const u64 bytes = (length + kPageMask) & ~kPageMask;
     if (addr >= USER_VA_ARENA_TOP || bytes > USER_VA_ARENA_TOP - addr)
         return -ENOMEM;
 
@@ -47,16 +47,16 @@ inline int64_t validate_args(uint64_t addr, uint64_t length, uint64_t flags,
 
 /* 覆盖检查（调用方持 vm lock）：整段 [addr, addr+bytes) 必须逐页落在已知
  * interval 内；中间有洞或未映射 → false。 */
-inline bool range_covered(process_vm_table* vm, uint64_t addr, uint64_t bytes)
+inline bool range_covered(process_vm_table* vm, u64 addr, u64 bytes)
 {
     if (vm == nullptr || bytes == 0) return false;
     if (addr > UINT64_MAX - bytes) return false;
-    const uint64_t end = addr + bytes;
-    uint64_t cur = addr;
+    const u64 end = addr + bytes;
+    u64 cur = addr;
     while (cur < end) {
         ummu_interval_t* iv = vm->find_by_vaddr(cur);
         if (iv == nullptr) return false;
-        const uint64_t nend = (iv->vend < end) ? iv->vend : end;
+        const u64 nend = (iv->vend < end) ? iv->vend : end;
         if (nend <= cur) return false;
         cur = nend;
     }

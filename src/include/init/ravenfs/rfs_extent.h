@@ -8,7 +8,7 @@
  *   · 单线程、同步、无锁、无元数据缓存——节点按需直读盘（8K 片），改完立即写回；
  *   · 本层**只动树**：数据块 alloc/free 归调用方（god `extent_map_range` 责任外显
  *     契约同款），树节点块（8K = 2 FS_block，恒 2 块对齐）的分配/释放在本层内部；
- *   · 根更替（分裂建新根 / 根收缩）经 `uint64_t* root_blk` 带出，**不碰 inode**；
+ *   · 根更替（分裂建新根 / 根收缩）经 `u64* root_blk` 带出，**不碰 inode**；
  *     提交权归调用方（句柄里的 inode 映像 → entity close 写回）。
  *
  * 盘上编码（对照 god extent_* 五件套 + disk_struct_v2.0.h）：
@@ -33,17 +33,17 @@
  *   2. 内节点 hint.key == 子树最大开边界（任何改变子树 max 的改动都要上溯刷新）。
  *   3. 非根节点 count ∈ [168, 337]（叶/内同）；根可空、可单条。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "init/ravenfs/rfs_internal.h"
 
 namespace rfs {
 
-inline constexpr uint64_t extent_node_bytes = 8192;   ///< 一个 B+tree 节点 = 8K = 2 FS_block
-inline constexpr uint64_t extent_node_blocks = 2;
-inline constexpr uint64_t extent_node_align  = 2;     ///< 起点 2 块（8K）对齐
-inline constexpr uint16_t extent_order       = 337;   ///< 阶（+1 瞬时槽 = 数组 338）
-inline constexpr uint16_t extent_min_fill    = 168;   ///< 非根欠载阈值
-inline constexpr uint16_t extent_glb_none    = 0xFFFF;
+inline constexpr u64 extent_node_bytes = 8192;   ///< 一个 B+tree 节点 = 8K = 2 FS_block
+inline constexpr u64 extent_node_blocks = 2;
+inline constexpr u64 extent_node_align  = 2;     ///< 起点 2 块（8K）对齐
+inline constexpr u16 extent_order       = 337;   ///< 阶（+1 瞬时槽 = 数组 338）
+inline constexpr u16 extent_min_fill    = 168;   ///< 非根欠载阈值
+inline constexpr u16 extent_glb_none    = 0xFFFF;
 
 /**
  * 树种类（W7.5：同一套 B+tree 轮子服务两种盘上映射面）
@@ -54,19 +54,19 @@ inline constexpr uint16_t extent_glb_none    = 0xFFFF;
  * NAMEDATA_EXTENT_MAGIC*（W7.6）。魔数是全盘扫描区分节点归属的唯一真相，
  * 读节点必须按**期望种类**校验，不能几种都认。
  */
-enum class bptree_kind : uint8_t {
+enum class bptree_kind : u8 {
     file_extent = 0,   ///< 普通文件 extent 树（inode.data_root）
     inode_data  = 1,   ///< 全局 inode 数据面映射树（SB.inode_data_ctl）
     name_data   = 2,   ///< 目录名字数据面映射树（dir_inode.name_data_ctl，W7.6）
 };
 
 /// 种类 → 魔数四元组（magics.h；定义在 rfs_extent.cpp）
-const uint64_t* bptree_magics(bptree_kind kind);
+const u64* bptree_magics(bptree_kind kind);
 
 /// walk 轨迹（god bptree_path_t 的裁剪版：深度上限 64）
 struct extent_trace {
-    uint64_t blocks[64];      ///< [0] = 根 … [depth-1] = 叶
-    uint16_t child_idx[64];   ///< 每层选中项（叶层 = GLB，可为 extent_glb_none）
+    u64 blocks[64];      ///< [0] = 根 … [depth-1] = 叶
+    u16 child_idx[64];   ///< 每层选中项（叶层 = GLB，可为 extent_glb_none）
     int      depth   = 0;
     bool     leaf_hit = false;///< 叶层 GLB 是否**覆盖**目标逻辑块
 };
@@ -74,15 +74,15 @@ struct extent_trace {
 /* ── 树生命周期 ── */
 
 /// 新建空根叶（count=0 / root / ptrs[0..2] = INVALID）。root_blk 出参。
-int extent_new_root_leaf(mount& m, uint64_t owner_ino, uint64_t* root_blk,
+int extent_new_root_leaf(mount& m, u64 owner_ino, u64* root_blk,
                          bptree_kind kind = bptree_kind::file_extent);
 
 /// 根到叶下钻（只读）。root 必须是 extent 树根。
-int extent_walk(mount& m, uint64_t root_blk, uint64_t lblk, extent_trace* tr,
+int extent_walk(mount& m, u64 root_blk, u64 lblk, extent_trace* tr,
                 bptree_kind kind = bptree_kind::file_extent);
 
 /// 逻辑块 → 物理块解析：RC_OK + *phys；洞 → RC_ERR_NOT_FOUND；结构/IO → 其它。
-int extent_lookup(mount& m, uint64_t root_blk, uint64_t lblk, uint64_t* phys,
+int extent_lookup(mount& m, u64 root_blk, u64 lblk, u64* phys,
                   bptree_kind kind = bptree_kind::file_extent);
 
 /**
@@ -94,7 +94,7 @@ int extent_lookup(mount& m, uint64_t root_blk, uint64_t lblk, uint64_t* phys,
  * @return RC_OK / RC_ERR_OVERLAP（起点或终点与既有记录重叠）/ RC_ERR_STATE /
  *         RC_ERR_NO_BLOCK（分裂预算）/ RC_ERR_IO
  */
-int extent_map(mount& m, uint64_t* root_blk, uint64_t owner_ino, const extent_t& ext,
+int extent_map(mount& m, u64* root_blk, u64 owner_ino, const extent_t& ext,
                bptree_kind kind = bptree_kind::file_extent);
 
 /**
@@ -106,7 +106,7 @@ int extent_map(mount& m, uint64_t* root_blk, uint64_t owner_ino, const extent_t&
  *   · 数据块由调用方按侦查结果 free（本层只动树）。
  * @return RC_OK / RC_ERR_NOT_FOUND（起点是洞）/ RC_ERR_STATE / RC_ERR_NO_BLOCK / RC_ERR_IO
  */
-int extent_unmap(mount& m, uint64_t* root_blk, uint64_t owner_ino, const extent_t& ext,
+int extent_unmap(mount& m, u64* root_blk, u64 owner_ino, const extent_t& ext,
                  bptree_kind kind = bptree_kind::file_extent);
 
 /**
@@ -114,7 +114,7 @@ int extent_unmap(mount& m, uint64_t* root_blk, uint64_t owner_ino, const extent_
  * **全部节点块**挂进 mount.pending_（按 owner_ino 分组，inode 提交后才 free）。
  * 调用后树已不可再用（节点仍可读，但全部在待释放账本里）。
  */
-int extent_release_tree(mount& m, uint64_t root_blk, uint64_t owner_ino,
+int extent_release_tree(mount& m, u64 root_blk, u64 owner_ino,
                         bptree_kind kind = bptree_kind::file_extent);
 
 /**
@@ -122,11 +122,11 @@ int extent_release_tree(mount& m, uint64_t root_blk, uint64_t owner_ino,
  * inode 数据面片，归映射面自己管，绝不能当垃圾 free；因此这里只把叶/内节点
  * 挂进 mount.pending_（owner_ino 分组），由调用方在 SB 换根成功后 flush。
  */
-int extent_release_tree_nodes(mount& m, uint64_t root_blk, uint64_t owner_ino,
+int extent_release_tree_nodes(mount& m, u64 root_blk, u64 owner_ino,
                               bptree_kind kind = bptree_kind::file_extent);
 
 /// 丢弃一棵从未被 inode 引用的孤儿树：节点块立即 free（数据块归调用方）。
-int extent_discard_tree(mount& m, uint64_t root_blk,
+int extent_discard_tree(mount& m, u64 root_blk,
                         bptree_kind kind = bptree_kind::file_extent);
 
 /**
@@ -142,15 +142,15 @@ public:
     extent_scan(const extent_scan&) = delete;
     extent_scan& operator=(const extent_scan&) = delete;
 
-    int begin(mount& m, uint64_t root_blk, uint64_t from_lblk,
+    int begin(mount& m, u64 root_blk, u64 from_lblk,
               bptree_kind kind = bptree_kind::file_extent);
     int next(mount& m, extent_t* out);
 
 private:
-    uint64_t leaf_   = 0;
-    uint16_t idx_    = 0;
-    uint16_t count_  = 0;
-    uint8_t* buf_    = nullptr;   ///< 当前叶节点副本（8K，惰性分配）
+    u64 leaf_   = 0;
+    u16 idx_    = 0;
+    u16 count_  = 0;
+    u8* buf_    = nullptr;   ///< 当前叶节点副本（8K，惰性分配）
     const heap_env_t* heap_ = nullptr;  ///< 堆能力（begin 时取自 mount；nullptr = 迁移期旧路径）
     bool     loaded_ = false;
     bool     end_    = false;

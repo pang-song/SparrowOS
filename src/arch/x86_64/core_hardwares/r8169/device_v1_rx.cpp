@@ -29,6 +29,7 @@
  * 不赌 4 MiB 整片连续）；任何一块失败都整体回滚，不留半套环。
  */
 
+#include "abi/base_types.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_device_v1.hpp"
 
 #include "Scheduler/bq_system.h"                     // blocked_tasks_clamps_t
@@ -50,11 +51,11 @@ namespace tabi  = r8169_abi::tally;
 /// 一帧的错误位集合（`RxRES` 是汇总位，展开是 CRC / RUNT / RWT / FAE）。
 /// 只要沾到任何一位就**不进分类、不入槽**：坏帧的载荷可能已经错了，
 /// 交出去就是静默数据损坏（`Docs/r8169/rx_first_hop_draft.md` §3.3）。
-constexpr uint32_t kRxFrameErrMask =
+constexpr u32 kRxFrameErrMask =
     dabi::RxRES | dabi::RxCRC | dabi::RxRUNT | dabi::RxRWT;
 
 /// opts1 高位里「状态位」的并集（取样/对账用，不含 OWN/FS/LS 与长度）。
-constexpr uint32_t kRxStatusMask =
+constexpr u32 kRxStatusMask =
     dabi::RxMAR | dabi::RxPAM | dabi::RxBAR | dabi::RxRWT | dabi::RxRES |
     dabi::RxRUNT | dabi::RxCRC | dabi::RxProtoMask | dabi::RxCSFailMask;
 
@@ -62,21 +63,21 @@ constexpr uint32_t kRxStatusMask =
 /// 实验（2026-12-09）：去掉 `RX128_INT_EN`，把中断频次交给 `IntrMitigate`
 /// 的 RX 合并控制。`RX128_INT_EN` 在 Linux/厂商驱动里都默认开，本身不是
 /// 频次放大器（实测 1514/9014 B 是 1 中断/帧，不是每 128 B 一次）。
-constexpr uint32_t kRxConfigBase =
+constexpr u32 kRxConfigBase =
     rbits::RX_MULTI_EN | rbits::RX_DMA_BURST | rbits::RX_EARLY_OFF;
 
 /// `CPlusCmd[1:0]` 的 INTT 标度。8168@1000M 的 base 是 5000 ns：
 /// INTT=0/1/2/3 → 每单位 5/40/80/160 us。这里取 1（40 us/单位）。
-constexpr uint32_t kInttScale = 1;
+constexpr u32 kInttScale = 1;
 
 /// `IntrMitigate(0xe2)`：只开 RX 合并，TX 半区保持 0（不延迟完成）。
 /// 字段：TX_USECS[15:12] TX_FRAMES[11:8] RX_USECS[7:4] RX_FRAMES[3:0]；
 /// 帧数字段以 4 帧为单位，故 15 = 60 帧。上限 60 帧 < RX 环 256，
 /// 先撞帧限再撞时间限，不会把环灌爆。
-constexpr uint16_t kIntrMitigate =
-    static_cast<uint16_t>((15u << 4) | 15u);   // RX_USECS=15, RX_FRAMES=15
+constexpr u16 kIntrMitigate =
+    static_cast<u16>((15u << 4) | 15u);   // RX_USECS=15, RX_FRAMES=15
 
-constexpr uint32_t kRxAcceptDefault =
+constexpr u32 kRxAcceptDefault =
     rbits::AcceptBroadcast | rbits::AcceptMulticast | rbits::AcceptMyPhys;
 
 /// 交还描述符前的写屏障：先让 opts2 可见，最后一笔才立 OWN。
@@ -86,8 +87,8 @@ inline void rx_store_fence() { __atomic_thread_fence(__ATOMIC_RELEASE); }
 inline void rx_load_fence() { __atomic_thread_fence(__ATOMIC_ACQUIRE); }
 
 /// 一次页对齐分配；失败不留半截指针。
-bool alloc_pages(uint64_t bytes, uint32_t align_log2, phyaddr_t* pa_out,
-                 uint8_t** va_out)
+bool alloc_pages(u64 bytes, u32 align_log2, phyaddr_t* pa_out,
+                 u8** va_out)
 {
     if (pa_out == nullptr || va_out == nullptr || bytes == 0)
         return false;
@@ -99,29 +100,29 @@ bool alloc_pages(uint64_t bytes, uint32_t align_log2, phyaddr_t* pa_out,
     if (alloc_rc < 0 || pa == 0)
         return false;
     *pa_out = pa;
-    *va_out = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(PHYACC_VA(pa)));
+    *va_out = reinterpret_cast<u8*>(static_cast<uintptr_t>(PHYACC_VA(pa)));
     return true;
 }
 
-uint16_t ether_type_at(const uint8_t* frame, uint32_t off)
+u16 ether_type_at(const u8* frame, u32 off)
 {
-    return static_cast<uint16_t>((static_cast<uint16_t>(frame[off]) << 8) |
-                                 static_cast<uint16_t>(frame[off + 1]));
+    return static_cast<u16>((static_cast<u16>(frame[off]) << 8) |
+                                 static_cast<u16>(frame[off + 1]));
 }
 
 using rx_class_t = net::rx_class_t;
 
 struct rx_class_result_t {
     rx_class_t cls;
-    uint16_t   ethertype;
-    uint16_t   vlan_tci;
-    uint8_t    flags;
+    u16   ethertype;
+    u16   vlan_tci;
+    u8    flags;
 };
 
 /// 纯 14 B 头分类：不解析载荷、不做 ARP 应答、不看 IP 头。
 /// `CPlusCmd.RxVlan=0`，tag 留在帧内，所以 `0x8100/0x88A8` 时按偏移 16
 /// 取内层 EtherType，并单独记 `vlan_seen`（否则带 tag 的 SpDB 会被算 other）。
-rx_class_result_t classify_frame(const uint8_t* frame, uint16_t len,
+rx_class_result_t classify_frame(const u8* frame, u16 len,
                                  r8169_device_v1_t::rx_stats_t& s)
 {
     rx_class_result_t r{rx_class_t::other, 0, 0, 0};
@@ -130,8 +131,8 @@ rx_class_result_t classify_frame(const uint8_t* frame, uint16_t len,
         return r;
     }
 
-    uint32_t off = 12;
-    const uint16_t outer = ether_type_at(frame, off);
+    u32 off = 12;
+    const u16 outer = ether_type_at(frame, off);
     if (outer == 0x8100u || outer == 0x88A8u) {
         ++s.cls_vlan_seen;
         r.flags |= 1u;
@@ -168,13 +169,13 @@ spinlock_cpp_t  g_rx_sink_lock;
 // 交还 / 取样
 // ════════════════════════════════════════════════════════════════
 
-void r8169_device_v1_t::rx_rearm(uint16_t idx)
+void r8169_device_v1_t::rx_rearm(u16 idx)
 {
     if (rx_.ring == nullptr || idx >= rx_desc_count)
         return;
     volatile dabi::rx_desc* d = rx_.ring + idx;
-    const uint32_t eor =
-        (static_cast<uint16_t>(idx + 1u) == rx_desc_count) ? dabi::RingEnd : 0u;
+    const u32 eor =
+        (static_cast<u16>(idx + 1u) == rx_desc_count) ? dabi::RingEnd : 0u;
 
     d->opts2 = 0;
     rx_store_fence();
@@ -182,9 +183,9 @@ void r8169_device_v1_t::rx_rearm(uint16_t idx)
     d->opts1 = dabi::DescOwn | eor | rx_buffer_bytes;
 }
 
-void r8169_device_v1_t::rx_take_sample(uint16_t idx, uint16_t len_with_fcs,
-                                       uint16_t len_l2, uint32_t opts1,
-                                       uint32_t opts2)
+void r8169_device_v1_t::rx_take_sample(u16 idx, u16 len_with_fcs,
+                                       u16 len_l2, u32 opts1,
+                                       u32 opts2)
 {
     if (rx_sample_count_ >= rx_sample_capacity)
         return;
@@ -197,19 +198,19 @@ void r8169_device_v1_t::rx_take_sample(uint16_t idx, uint16_t len_with_fcs,
     s.opts1        = opts1;
     s.opts2        = opts2;
 
-    const auto* frame = reinterpret_cast<const uint8_t*>(
+    const auto* frame = reinterpret_cast<const u8*>(
         static_cast<uintptr_t>(PHYACC_VA(rx_.buf_pa[idx])));
-    const uint32_t copy = (len_l2 < rx_sample_header_bytes)
+    const u32 copy = (len_l2 < rx_sample_header_bytes)
                               ? len_l2 : rx_sample_header_bytes;
-    for (uint32_t i = 0; i < copy; ++i)
+    for (u32 i = 0; i < copy; ++i)
         s.hdr[i] = frame[i];
-    for (uint32_t i = copy; i < rx_sample_header_bytes; ++i)
+    for (u32 i = copy; i < rx_sample_header_bytes; ++i)
         s.hdr[i] = 0;
     ++rx_sample_count_;
 }
 
 const r8169_device_v1_t::rx_sample_t*
-r8169_device_v1_t::rx_samples(uint32_t* count_out) const
+r8169_device_v1_t::rx_samples(u32* count_out) const
 {
     if (count_out != nullptr)
         *count_out = rx_sample_count_;
@@ -229,24 +230,24 @@ bool r8169_device_v1_t::tally_dump(rx_hw_counters_t* out)
         return false;
 
     // Linux 注释：部分芯片在接收关掉时不肯 dump；`0xff` 说明芯片在省电态。
-    const uint8_t cmd = read_reg8(regs::ChipCmd);
+    const u8 cmd = read_reg8(regs::ChipCmd);
     if ((cmd & rbits::CmdRxEnb) == 0 || cmd == 0xFFu)
         return false;
 
     // 目标区清零：dump 若只写了部分字段，残留值会被误读成增量。
-    volatile uint8_t* dst = rx_.tally_va;
-    for (uint32_t i = 0; i < tabi::kBytes8168; ++i)
+    volatile u8* dst = rx_.tally_va;
+    for (u32 i = 0; i < tabi::kBytes8168; ++i)
         dst[i] = 0;
 
-    const uint64_t pa = rx_.tally_pa;
-    write_reg(regs::CounterAddrHigh, static_cast<uint32_t>(pa >> 32));
+    const u64 pa = rx_.tally_pa;
+    write_reg(regs::CounterAddrHigh, static_cast<u32>(pa >> 32));
     flush_mmio();                            // Linux `rtl_pci_commit()`
-    write_reg(regs::CounterAddrLow, static_cast<uint32_t>(pa));
+    write_reg(regs::CounterAddrLow, static_cast<u32>(pa));
     write_reg(regs::CounterAddrLow,
-              static_cast<uint32_t>(pa) | rbits::CounterDump);
+              static_cast<u32>(pa) | rbits::CounterDump);
 
     bool done = false;
-    for (uint32_t i = 0; i < 1000; ++i) {
+    for (u32 i = 0; i < 1000; ++i) {
         if ((read_reg(regs::CounterAddrLow) & tabi::DTCCR_CMD_MASK) == 0) {
             done = true;
             break;
@@ -260,8 +261,8 @@ bool r8169_device_v1_t::tally_dump(rx_hw_counters_t* out)
 
     rx_load_fence();                         // dump 完成 → 读 DMA 区
 
-    uint8_t raw[tabi::kBytes8168];
-    for (uint32_t i = 0; i < tabi::kBytes8168; ++i)
+    u8 raw[tabi::kBytes8168];
+    for (u32 i = 0; i < tabi::kBytes8168; ++i)
         raw[i] = dst[i];
 
     tabi::counters c{};
@@ -292,7 +293,7 @@ loc_code_t r8169_rx_sink_register(r8169_rx::rx_class_t cls,
         return SRC_LOC();
     if (cls >= net::rx_class_t::count)
         return SRC_LOC();
-    const uint32_t idx = static_cast<uint32_t>(cls);
+    const u32 idx = static_cast<u32>(cls);
     spinlock_interrupt_about_guard g(g_rx_sink_lock);
     if (g_rx_sinks[idx].ops != nullptr) {
         if (g_rx_sinks[idx].ops == ops && g_rx_sinks[idx].ctx == ctx)
@@ -309,7 +310,7 @@ loc_code_t r8169_rx_sink_unregister(r8169_rx::rx_class_t cls)
     if (cls >= net::rx_class_t::count)
         return SRC_LOC();
 
-    const uint32_t idx = static_cast<uint32_t>(cls);
+    const u32 idx = static_cast<u32>(cls);
     spinlock_interrupt_about_guard g(g_rx_sink_lock);
     g_rx_sinks[idx].ops = nullptr;
     g_rx_sinks[idx].ctx = nullptr;
@@ -345,10 +346,10 @@ loc_code_t r8169_device_v1_t::rx_setup()
     if (rx_.state == rx_state_t::ready)
         return SRC_LOC();                    // 幂等由调用方（作业）保证
 
-    const uint64_t ring_bytes = uint64_t(rx_desc_count) * sizeof(dabi::rx_desc);
+    const u64 ring_bytes = u64(rx_desc_count) * sizeof(dabi::rx_desc);
 
     phyaddr_t ring_pa = 0;
-    uint8_t* ring_va = nullptr;
+    u8* ring_va = nullptr;
     if (!alloc_pages(ring_bytes, 12, &ring_pa, &ring_va))
         return SRC_LOC();
 
@@ -356,10 +357,10 @@ loc_code_t r8169_device_v1_t::rx_setup()
     __builtin_memset(static_cast<void*>(ring), 0, ring_bytes);   // 字节环：允许
 
     // 缓冲逐块申请：每块 16 KiB 自身连续即可，不要求整片 4 MiB。
-    uint32_t allocated = 0;
+    u32 allocated = 0;
     for (; allocated < rx_desc_count; ++allocated) {
         phyaddr_t bpa = 0;
-        uint8_t* bva = nullptr;
+        u8* bva = nullptr;
         if (!alloc_pages(rx_max_size_reg, 12, &bpa, &bva))
             break;
         rx_.buf_pa[allocated] = bpa;
@@ -372,7 +373,7 @@ loc_code_t r8169_device_v1_t::rx_setup()
                  "rx: buffer alloc failed at %u/%u (16 KiB each)",
                  static_cast<unsigned>(allocated),
                  static_cast<unsigned>(rx_desc_count));
-        for (uint32_t i = 0; i < allocated; ++i)
+        for (u32 i = 0; i < allocated; ++i)
             (void)FreePagesAllocator::free(rx_.buf_pa[i], rx_max_size_reg);
         rx_.buf_pa[allocated] = 0;
         (void)FreePagesAllocator::free(ring_pa, ring_bytes);
@@ -384,14 +385,14 @@ loc_code_t r8169_device_v1_t::rx_setup()
 
     // tally dump 的目标页（64 B 对齐由页对齐覆盖）。
     phyaddr_t tally_pa = 0;
-    uint8_t* tally_va = nullptr;
+    u8* tally_va = nullptr;
     if (!alloc_pages(4096, 12, &tally_pa, &tally_va)) {
-        for (uint32_t i = 0; i < rx_desc_count; ++i)
+        for (u32 i = 0; i < rx_desc_count; ++i)
             (void)FreePagesAllocator::free(rx_.buf_pa[i], rx_max_size_reg);
         (void)FreePagesAllocator::free(ring_pa, ring_bytes);
         return SRC_LOC();
     }
-    for (uint32_t i = 0; i < 4096; ++i)
+    for (u32 i = 0; i < 4096; ++i)
         tally_va[i] = 0;
 
     rx_.ring_pa = ring_pa;
@@ -413,19 +414,19 @@ loc_code_t r8169_device_v1_t::rx_setup()
     rx_report_.misc_before     = read_reg(regs::MISC);
 
     // ① Cfg9346 解锁：RxMaxSize / RDSA 必须在这个窗口内写。
-    write_reg8(regs::Cfg9346, static_cast<uint8_t>(rbits::Cfg9346_Unlock));
+    write_reg8(regs::Cfg9346, static_cast<u8>(rbits::Cfg9346_Unlock));
 
     // ② RxMaxSize = 16384（Linux: R8169_RX_BUF_SIZE + 1）。
-    write_reg16(regs::RxMaxSize, static_cast<uint16_t>(rx_max_size_reg));
+    write_reg16(regs::RxMaxSize, static_cast<u16>(rx_max_size_reg));
 
     // ③ CPlusCmd：按契约关掉 RX 侧的 VLAN 剥离与校验和卸载。
     //    Linux probe 期保留 CPCMD_MASK 里的这两位（features 再决定）；
     //    我们的交付契约是「tag 留在帧内、校验和走软件」，所以显式清。
     //    同时把 INTT[1:0] 设成 kInttScale：它是 IntrMitigate 的时间单位
     //    （见文件头的合并档位说明）。
-    const uint16_t cpcmd = read_reg16(regs::CPlusCmd);
+    const u16 cpcmd = read_reg16(regs::CPlusCmd);
     write_reg16(regs::CPlusCmd,
-                static_cast<uint16_t>(
+                static_cast<u16>(
                     (cpcmd & ~(rbits::RxVlan | rbits::RxChkSum |
                                rbits::INTT_MASK)) | kInttScale));
 
@@ -435,17 +436,17 @@ loc_code_t r8169_device_v1_t::rx_setup()
 
     // ④ RDSA：Linux 的 magic spell 是先 high 后 low。
     write_reg(regs::RxDescAddrHigh,
-              static_cast<uint32_t>(ring_pa >> 32));
+              static_cast<u32>(ring_pa >> 32));
     write_reg(regs::RxDescAddrLow,
-              static_cast<uint32_t>(ring_pa & 0xFFFFFFFFu));
+              static_cast<u32>(ring_pa & 0xFFFFFFFFu));
     flush_mmio();
 
-    write_reg8(regs::Cfg9346, static_cast<uint8_t>(rbits::Cfg9346_Lock));
+    write_reg8(regs::Cfg9346, static_cast<u8>(rbits::Cfg9346_Lock));
     flush_mmio();
 
-    const uint64_t rdsa_back =
-        static_cast<uint64_t>(read_reg(regs::RxDescAddrLow)) |
-        (static_cast<uint64_t>(read_reg(regs::RxDescAddrHigh)) << 32);
+    const u64 rdsa_back =
+        static_cast<u64>(read_reg(regs::RxDescAddrLow)) |
+        (static_cast<u64>(read_reg(regs::RxDescAddrHigh)) << 32);
     rx_report_.rdsa_readback = rdsa_back;
     if (rdsa_back != ring_pa) {
         log_line(klog::level::ERROR,
@@ -455,7 +456,7 @@ loc_code_t r8169_device_v1_t::rx_setup()
         (void)FreePagesAllocator::free(tally_pa, 4096);
         rx_.tally_pa = 0;
         rx_.tally_va = nullptr;
-        for (uint32_t i = 0; i < rx_desc_count; ++i)
+        for (u32 i = 0; i < rx_desc_count; ++i)
             (void)FreePagesAllocator::free(rx_.buf_pa[i], rx_max_size_reg);
         (void)FreePagesAllocator::free(ring_pa, ring_bytes);
         rx_.ring_pa = 0;
@@ -466,7 +467,7 @@ loc_code_t r8169_device_v1_t::rx_setup()
     // ⑤ 先使能（Linux `ChipCmd = CmdTxEnb | CmdRxEnb`；TX 已由 tx_setup 置位，
     //    这里只 OR 自己的那一半，绝不整写 —— 否则会把 TE 抹掉）。
     write_reg8(regs::ChipCmd,
-               static_cast<uint8_t>(read_reg8(regs::ChipCmd) |
+               static_cast<u8>(read_reg8(regs::ChipCmd) |
                                     rbits::CmdRxEnb));
     flush_mmio();
 
@@ -527,14 +528,14 @@ loc_code_t r8169_device_v1_t::rx_teardown()
 
     // ② 停接收，给在飞 DMA 10 ms 落地（Linux `e1000e_down` 同量级）。
     write_reg8(regs::ChipCmd,
-               static_cast<uint8_t>(read_reg8(regs::ChipCmd) &
+               static_cast<u8>(read_reg8(regs::ChipCmd) &
                                     ~rbits::CmdRxEnb));
     flush_mmio();
     ktime::microsecond_polling(10000);
 
     // ③ 零化 RDSA 并回读（复位不清环基址，真机已证）。
-    const uint64_t ring_pa = rx_.ring_pa;
-    for (uint32_t i = 0; i < 100; ++i) {
+    const u64 ring_pa = rx_.ring_pa;
+    for (u32 i = 0; i < 100; ++i) {
         write_reg(regs::RxDescAddrHigh, 0);
         write_reg(regs::RxDescAddrLow, 0);
         flush_mmio();
@@ -552,8 +553,8 @@ loc_code_t r8169_device_v1_t::rx_teardown()
     }
 
     // ④ 摘指针后再释放：顺序反了就是让硬件往已释放的页里写。
-    const uint64_t ring_bytes = uint64_t(rx_desc_count) * sizeof(dabi::rx_desc);
-    for (uint32_t i = 0; i < rx_desc_count; ++i) {
+    const u64 ring_bytes = u64(rx_desc_count) * sizeof(dabi::rx_desc);
+    for (u32 i = 0; i < rx_desc_count; ++i) {
         if (rx_.buf_pa[i] != 0) {
             (void)FreePagesAllocator::free(rx_.buf_pa[i], rx_max_size_reg);
             rx_.buf_pa[i] = 0;
@@ -579,17 +580,17 @@ loc_code_t r8169_device_v1_t::rx_teardown()
 // 保留给内核内诊断使用，与 ISR 的 rx_drain 共用 rx_scan）
 // ════════════════════════════════════════════════════════════════
 
-uint32_t r8169_device_v1_t::rx_poll(uint32_t max_frames)
+u32 r8169_device_v1_t::rx_poll(u32 max_frames)
 {
     return rx_scan(max_frames, /*deliver=*/false, nullptr);
 }
 
-uint32_t r8169_device_v1_t::rx_drain(bool* woke_out)
+u32 r8169_device_v1_t::rx_drain(bool* woke_out)
 {
     return rx_scan(0, /*deliver=*/true, woke_out);
 }
 
-uint32_t r8169_device_v1_t::rx_scan(uint32_t max_frames, bool deliver,
+u32 r8169_device_v1_t::rx_scan(u32 max_frames, bool deliver,
                                     bool* woke_out)
 {
     if (woke_out != nullptr)
@@ -597,24 +598,24 @@ uint32_t r8169_device_v1_t::rx_scan(uint32_t max_frames, bool deliver,
     if (rx_.state != rx_state_t::ready || rx_.ring == nullptr)
         return 0;
 
-    const uint32_t budget =
+    const u32 budget =
         (max_frames == 0 || max_frames > rx_desc_count) ? rx_desc_count
                                                        : max_frames;
 
-    uint32_t drained = 0;
+    u32 drained = 0;
     while (drained < budget) {
-        const uint16_t idx = rx_.next_to_clean;
+        const u16 idx = rx_.next_to_clean;
         volatile dabi::rx_desc* d = rx_.ring + idx;
 
-        const uint32_t opts1 = d->opts1;
+        const u32 opts1 = d->opts1;
         if ((opts1 & dabi::DescOwn) != 0)
             break;                    // 环按序完成：队首没交还，后面更没有
 
         rx_load_fence();              // OWN 清 → 才允许读长度/状态/数据
 
-        const uint32_t opts2      = d->opts2;
-        const uint32_t len_with_fcs =
-            static_cast<uint32_t>(opts1 & dabi::DESC_LEN_MASK);
+        const u32 opts2      = d->opts2;
+        const u32 len_with_fcs =
+            static_cast<u32>(opts1 & dabi::DESC_LEN_MASK);
 
         ++rx_stats_.frames;
         rx_stats_.err_bits_ored |= (opts1 & kRxStatusMask);
@@ -637,16 +638,16 @@ uint32_t r8169_device_v1_t::rx_scan(uint32_t max_frames, bool deliver,
         }
 
         if (good) {
-            const uint16_t len_l2 =
-                static_cast<uint16_t>(len_with_fcs - 4u);   // 去 FCS
-            const auto* frame = reinterpret_cast<const uint8_t*>(
+            const u16 len_l2 =
+                static_cast<u16>(len_with_fcs - 4u);   // 去 FCS
+            const auto* frame = reinterpret_cast<const u8*>(
                 static_cast<uintptr_t>(PHYACC_VA(rx_.buf_pa[idx])));
 
             rx_stats_.bytes += len_l2;
             if (len_l2 < rx_stats_.min_len) rx_stats_.min_len = len_l2;
             if (len_l2 > rx_stats_.max_len) rx_stats_.max_len = len_l2;
 
-            rx_take_sample(idx, static_cast<uint16_t>(len_with_fcs), len_l2,
+            rx_take_sample(idx, static_cast<u16>(len_with_fcs), len_l2,
                            opts1, opts2);
             const rx_class_result_t cls =
                 classify_frame(frame, len_l2, rx_stats_);
@@ -659,7 +660,7 @@ uint32_t r8169_device_v1_t::rx_scan(uint32_t max_frames, bool deliver,
                 // 注销返回后保证没有在飞 deliver 还拿着 ctx，因此允许
                 // RX 运行期热插拔（online 已常开 RX）。
                 // 锁序：`g_rx_sink_lock > 前端叶锁 > task_lock`。
-                const uint32_t ci = static_cast<uint32_t>(cls.cls);
+                const u32 ci = static_cast<u32>(cls.cls);
                 net::rx_frame_view_t view{};
                 view.data      = frame;
                 view.len       = len_l2;
@@ -667,7 +668,7 @@ uint32_t r8169_device_v1_t::rx_scan(uint32_t max_frames, bool deliver,
                 view.vlan_tci  = cls.vlan_tci;
                 view.flags     = cls.flags;
 
-                uint32_t r = 0;
+                u32 r = 0;
                 bool delivered = false;
                 {
                     spinlock_interrupt_about_guard g(g_rx_sink_lock);
@@ -718,7 +719,7 @@ loc_code_t r8169_device_v1_t::rx_start()
     {
         spinlock_interrupt_about_guard g(intr_mask_lock_);
         intr_mask_armed_ =
-            static_cast<uint16_t>(intr_mask_armed_ | rx_intr_mask);
+            static_cast<u16>(intr_mask_armed_ | rx_intr_mask);
         if (msix_active_)
             write_reg16(regs::IntrMask, intr_mask_armed_);
     }
@@ -746,7 +747,7 @@ loc_code_t r8169_device_v1_t::rx_stop()
 
     // ① 先断新 DMA，后续 ISR 只处理已经完成的描述符。
     write_reg8(regs::ChipCmd,
-               static_cast<uint8_t>(read_reg8(regs::ChipCmd) &
+               static_cast<u8>(read_reg8(regs::ChipCmd) &
                                     ~rbits::CmdRxEnb));
     flush_mmio();
 
@@ -754,14 +755,14 @@ loc_code_t r8169_device_v1_t::rx_stop()
     {
         spinlock_interrupt_about_guard g(intr_mask_lock_);
         intr_mask_armed_ =
-            static_cast<uint16_t>(intr_mask_armed_ & ~rx_intr_mask);
+            static_cast<u16>(intr_mask_armed_ & ~rx_intr_mask);
         if (msix_active_)
             write_reg16(regs::IntrMask, intr_mask_armed_);
     }
     flush_mmio();
 
     // ③ 有界等已经进入 ISR 的那一发退出。
-    const uint64_t deadline = ktime::get_microsecond_stamp() + 5000ull;
+    const u64 deadline = ktime::get_microsecond_stamp() + 5000ull;
     while (__atomic_load_n(&isr_inflight_, __ATOMIC_ACQUIRE) != 0 &&
            ktime::get_microsecond_stamp() < deadline)
         ktime::microsecond_polling(50);
@@ -771,7 +772,7 @@ loc_code_t r8169_device_v1_t::rx_stop()
     //    quiesce 还拿着 ctx 时把 ctx 释放掉。
     {
         spinlock_interrupt_about_guard g(g_rx_sink_lock);
-        for (uint32_t i = 0; i < net::kRxClassCount; ++i) {
+        for (u32 i = 0; i < net::kRxClassCount; ++i) {
             if (g_rx_sinks[i].ops != nullptr &&
                 g_rx_sinks[i].ops->quiesce != nullptr)
                 g_rx_sinks[i].ops->quiesce(g_rx_sinks[i].ctx);

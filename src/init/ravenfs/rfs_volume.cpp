@@ -5,6 +5,7 @@
  * 挂载仍由各世界的 ravenfs_entity_t 完成。这样 panic 的只读取证与 init 的
  * 写日志走同一套定位规则，但挂载失败后的降级策略各自掌握。
  */
+#include "abi/base_types.h"
 #include "init/ravenfs/rfs_volume.h"
 
 #include "init/ravenfs/rfs_platform.h"
@@ -16,12 +17,12 @@ namespace rfs_volume {
 
 namespace {
 
-constexpr uint64_t kSuperblockBytes = 4096;   // RavenFS 的 4 KiB 语义头
+constexpr u64 kSuperblockBytes = 4096;   // RavenFS 的 4 KiB 语义头
 
 bool probe_superblock(blk::device& dev, const scratch& buf,
-                      const uint8_t want[16], match* out)
+                      const u8 want[16], match* out)
 {
-    const uint32_t lbs = dev.logical_block_size();
+    const u32 lbs = dev.logical_block_size();
     if (lbs == 0) {
         rfs::platform_log("%s: invalid logical block size 0", dev.name());
         return false;
@@ -32,8 +33,8 @@ bool probe_superblock(blk::device& dev, const scratch& buf,
         return false;
     }
 
-    const uint64_t count = kSuperblockBytes / lbs;
-    const uint64_t bytes = count * lbs;
+    const u64 count = kSuperblockBytes / lbs;
+    const u64 bytes = count * lbs;
     if (buf.va == nullptr || bytes > buf.bytes) {
         rfs::platform_log("%s: sb probe needs %luB > scratch %luB", dev.name(),
                           (unsigned long)bytes, (unsigned long)buf.bytes);
@@ -72,12 +73,12 @@ bool probe_superblock(blk::device& dev, const scratch& buf,
 }
 
 /// "nvme0n1" + 'p' + GPT 项序号（1 基），截断到 cap-1。
-void make_partition_name(char* out, uint32_t cap,
-                         const char* base, uint32_t index)
+void make_partition_name(char* out, u32 cap,
+                         const char* base, u32 index)
 {
     if (out == nullptr || cap == 0) return;
 
-    uint32_t n = 0;
+    u32 n = 0;
     if (base != nullptr) {
         while (base[n] != '\0' && (n + 1u) < cap) {
             out[n] = base[n];
@@ -87,11 +88,11 @@ void make_partition_name(char* out, uint32_t cap,
     if ((n + 1u) < cap) out[n++] = 'p';
 
     char digits[10];
-    uint32_t d = 0;
+    u32 d = 0;
     if (index == 0) {
         digits[d++] = '0';
     } else {
-        while (index != 0 && d < (uint32_t)sizeof(digits)) {
+        while (index != 0 && d < (u32)sizeof(digits)) {
             digits[d++] = static_cast<char>('0' + (index % 10u));
             index /= 10u;
         }
@@ -104,9 +105,9 @@ void make_partition_name(char* out, uint32_t cap,
 
 } // namespace
 
-blk::device* find_in_device(blk::device& raw, const uint8_t want[16],
+blk::device* find_in_device(blk::device& raw, const u8 want[16],
                             const scratch& buf,
-                            blk::partition_device* parts, uint32_t part_count,
+                            blk::partition_device* parts, u32 part_count,
                             match* out)
 {
     if (out != nullptr) *out = match{};
@@ -145,9 +146,9 @@ blk::device* find_in_device(blk::device& raw, const uint8_t want[16],
                       (unsigned)table.entry_size,
                       (unsigned long)table.entry_lba);
 
-    for (uint32_t i = 0; i < table.count; ++i) {
+    for (u32 i = 0; i < table.count; ++i) {
         const gpt::entry& e = table.entries[i];
-        const uint64_t sectors = e.last_lba - e.first_lba + 1u;
+        const u64 sectors = e.last_lba - e.first_lba + 1u;
         rfs::platform_log("%s: gpt[%u] start=%lu end=%lu sectors=%lu name='%s'",
                           raw.name(), (unsigned)e.index,
                           (unsigned long)e.first_lba,
@@ -162,12 +163,12 @@ blk::device* find_in_device(blk::device& raw, const uint8_t want[16],
         return nullptr;
     }
 
-    const uint32_t n = (table.count < part_count) ? table.count : part_count;
-    for (uint32_t i = 0; i < n; ++i) {
+    const u32 n = (table.count < part_count) ? table.count : part_count;
+    for (u32 i = 0; i < n; ++i) {
         const gpt::entry& e = table.entries[i];
 
         char name[blk::PARTITION_NAME_BYTES];
-        make_partition_name(name, static_cast<uint32_t>(sizeof(name)),
+        make_partition_name(name, static_cast<u32>(sizeof(name)),
                             raw.name(), e.index);
 
         if (!parts[i].bind(raw, e.first_lba, e.last_lba, name,

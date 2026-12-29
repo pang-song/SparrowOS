@@ -15,6 +15,7 @@
  * 本文件**没有任何 klog 输出**。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include "abi/base_types.h"
 #include <cerrno>
 #include <new>   /* ::operator new[] 声明（内核由 out_surfaces 提供） */
 
@@ -29,22 +30,22 @@ dcache_t g_dcache{};   /* 常量初始化：指针/计数为零，spinlock 状�
 namespace {
 
 /* ── FNV-1a：VFS 自己的名字哈希，**不是** RavenFS 盘上 XXH64 ── */
-constexpr uint64_t FNV_OFFSET_BASIS = 2166136261ull;
-constexpr uint64_t FNV_PRIME        = 16777619ull;
+constexpr u64 FNV_OFFSET_BASIS = 2166136261ull;
+constexpr u64 FNV_PRIME        = 16777619ull;
 
-uint64_t fnv1a_bytes(uint64_t h, const char* p, uint32_t n)
+u64 fnv1a_bytes(u64 h, const char* p, u32 n)
 {
-    for (uint32_t i = 0; i < n; ++i) {
-        h ^= static_cast<uint8_t>(p[i]);
+    for (u32 i = 0; i < n; ++i) {
+        h ^= static_cast<u8>(p[i]);
         h *= FNV_PRIME;
     }
     return h;
 }
 
-uint64_t fnv1a_u64(uint64_t h, uint64_t v)
+u64 fnv1a_u64(u64 h, u64 v)
 {
     for (int i = 0; i < 8; ++i) {
-        h ^= static_cast<uint8_t>(v & 0xffu);
+        h ^= static_cast<u8>(v & 0xffu);
         h *= FNV_PRIME;
         v >>= 8;
     }
@@ -53,19 +54,19 @@ uint64_t fnv1a_u64(uint64_t h, uint64_t v)
 
 /* 选桶用的整键哈希：名字 FNV-1a 再掺入父 inode 号与 sb 指针。
  * 只是索引；正确性永远靠下面的 d_lookup 逐字段比较。 */
-uint64_t dcache_key_hash(superblock_t* sb, uint64_t parent_ino,
-                         const char* name, uint16_t name_len)
+u64 dcache_key_hash(superblock_t* sb, u64 parent_ino,
+                         const char* name, u16 name_len)
 {
-    uint64_t h = fnv1a_bytes(FNV_OFFSET_BASIS, name, name_len);
+    u64 h = fnv1a_bytes(FNV_OFFSET_BASIS, name, name_len);
     h = fnv1a_u64(h, parent_ino);
-    h = fnv1a_u64(h, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sb)));
+    h = fnv1a_u64(h, static_cast<u64>(reinterpret_cast<uintptr_t>(sb)));
     return h;
 }
 
 /* 同键比较（调用方持 g_dcache.lock）：sb + 父 inode 号 + 名字长度 + 字节。 */
 bool dcache_key_match_locked(dentry_t* cur, superblock_t* sb,
-                             uint64_t parent_ino, const char* name,
-                             uint16_t name_len) noexcept
+                             u64 parent_ino, const char* name,
+                             u16 name_len) noexcept
 {
     if (cur == nullptr) return false;
     if (cur->d_sb != sb) return false;
@@ -78,14 +79,14 @@ bool dcache_key_match_locked(dentry_t* cur, superblock_t* sb,
 }
 
 /* 在桶内找同键 dentry（调用方持 g_dcache.lock；exclude 用于跳过自身）。 */
-dentry_t* dcache_find_key_locked(superblock_t* sb, uint64_t parent_ino,
-                                 const char* name, uint16_t name_len,
+dentry_t* dcache_find_key_locked(superblock_t* sb, u64 parent_ino,
+                                 const char* name, u16 name_len,
                                  dentry_t* exclude) noexcept
 {
     if (sb == nullptr || name == nullptr || name_len == 0 ||
         g_dcache.bucket_count == 0)
         return nullptr;
-    const uint32_t idx = static_cast<uint32_t>(
+    const u32 idx = static_cast<u32>(
         dcache_key_hash(sb, parent_ino, name, name_len) %
         g_dcache.bucket_count);
     for (dentry_t* cur = g_dcache.buckets[idx].front(); cur;
@@ -108,7 +109,7 @@ dentry_t* dcache_find_key_locked(superblock_t* sb, uint64_t parent_ino,
 inode_t* dcache_unlink_all_locked(dentry_t* d)
 {
     if (d->d_hash_node.linked && g_dcache.bucket_count != 0) {
-        const uint32_t idx = static_cast<uint32_t>(d->d_hash % g_dcache.bucket_count);
+        const u32 idx = static_cast<u32>(d->d_hash % g_dcache.bucket_count);
         if (g_dcache.buckets[idx].erase(*d) && g_dcache.nr_entries > 0) {
             --g_dcache.nr_entries;
         }
@@ -132,7 +133,7 @@ inode_t* dcache_unlink_all_locked(dentry_t* d)
             ino->i_dentry_aliases.erase(*d);
         }
         d->d_inode = nullptr;
-        d->d_flags = static_cast<uint16_t>(DCACHE_NEW);
+        d->d_flags = static_cast<u16>(DCACHE_NEW);
     }
 
     if (d->d_lru_node.linked) {
@@ -146,7 +147,7 @@ inode_t* dcache_unlink_all_locked(dentry_t* d)
 
 /* ════════════════════════════════ init ══════════════════════════════ */
 
-void dcache_init(uint32_t bucket_count)
+void dcache_init(u32 bucket_count)
 {
     if (g_dcache.bucket_count != 0) return;   /* 幂等：重复调用只返回 */
     if (bucket_count == 0) return;
@@ -160,7 +161,7 @@ void dcache_init(uint32_t bucket_count)
 /* ════════════════════════════════ lookup ════════════════════════════ */
 
 dentry_t* d_lookup(superblock_t* sb, dentry_t* parent,
-                   const char* name, uint16_t name_len)
+                   const char* name, u16 name_len)
 {
     if (!sb || !parent || !name || name_len == 0) return nullptr;
     if (g_dcache.bucket_count == 0) return nullptr;
@@ -194,7 +195,7 @@ dentry_t* d_add(dentry_t* d, inode_t* ino)
     if (g_dcache.bucket_count == 0) return d;   /* dcache 未初始化：不发布 */
 
     const bool root = (d->d_parent == nullptr);
-    uint64_t hash = 0;
+    u64 hash = 0;
     if (!root) {
         /* 父键缺失 ⇒ 无法形成身份键；不挂桶（也即不发布）。 */
         if (!d->d_parent->d_inode) return d;
@@ -224,9 +225,9 @@ dentry_t* d_add(dentry_t* d, inode_t* ino)
                 ++ex->d_count;
                 if (!ex_positive && ino != nullptr) {
                     ex->d_inode = ino;
-                    ex->d_flags = static_cast<uint16_t>(
+                    ex->d_flags = static_cast<u16>(
                         ex->d_flags &
-                        static_cast<uint16_t>(~(DCACHE_NEGATIVE | DCACHE_NEW)));
+                        static_cast<u16>(~(DCACHE_NEGATIVE | DCACHE_NEW)));
                 }
             }
             if (!ex_positive && ino != nullptr) {
@@ -244,19 +245,19 @@ dentry_t* d_add(dentry_t* d, inode_t* ino)
                 spinlock_interrupt_about_guard dg(d->d_lock);
                 d->d_inode = ino;
                 if (ino) {
-                    d->d_flags = static_cast<uint16_t>(
+                    d->d_flags = static_cast<u16>(
                         d->d_flags &
-                        static_cast<uint16_t>(~(DCACHE_NEGATIVE | DCACHE_NEW)));
+                        static_cast<u16>(~(DCACHE_NEGATIVE | DCACHE_NEW)));
                 } else {
-                    d->d_flags = static_cast<uint16_t>(
+                    d->d_flags = static_cast<u16>(
                         (d->d_flags | DCACHE_NEGATIVE) &
-                        static_cast<uint16_t>(~DCACHE_NEW));
+                        static_cast<u16>(~DCACHE_NEW));
                 }
             }
             d->d_hash = hash;
             if (!root) {
-                const uint32_t idx =
-                    static_cast<uint32_t>(hash % g_dcache.bucket_count);
+                const u32 idx =
+                    static_cast<u32>(hash % g_dcache.bucket_count);
                 if (g_dcache.buckets[idx].push_back(*d)) ++g_dcache.nr_entries;
             }
             if (d->d_sb) d->d_sb->s_dentries.push_back(*d);
@@ -306,8 +307,8 @@ void d_instantiate(dentry_t* d, inode_t* ino)
         {
             spinlock_interrupt_about_guard dg(d->d_lock);
             d->d_inode = ino;
-            d->d_flags = static_cast<uint16_t>(
-                d->d_flags & static_cast<uint16_t>(~(DCACHE_NEGATIVE | DCACHE_NEW)));
+            d->d_flags = static_cast<u16>(
+                d->d_flags & static_cast<u16>(~(DCACHE_NEGATIVE | DCACHE_NEW)));
         }
         if (!d->d_alias_node.linked)
             ino->i_dentry_aliases.push_back(*d);
@@ -334,16 +335,16 @@ void d_drop(dentry_t* d)
 
 /* 兜底清理同键重复项（unlink/rmdir 成功后调用；正常唯一性修复后为 no-op）。 */
 void dcache_drop_duplicates(superblock_t* sb, dentry_t* parent,
-                            const char* name, uint16_t name_len,
+                            const char* name, u16 name_len,
                             dentry_t* keep)
 {
     if (!sb || !parent || !name || name_len == 0) return;
     if (g_dcache.bucket_count == 0) return;
     inode_t* pino = parent->d_inode;
     if (!pino) return;
-    const uint64_t parent_ino = pino->i_ino;
+    const u64 parent_ino = pino->i_ino;
 
-    for (uint32_t round = 0; round < 64; ++round) {
+    for (u32 round = 0; round < 64; ++round) {
         dentry_t* dup = nullptr;
         {
             spinlock_interrupt_about_guard g(g_dcache.lock);
@@ -412,7 +413,7 @@ void dput(dentry_t* d)
 
 /* ════════════════════════════════ d_move ══════════════════════════════ */
 
-int d_move(dentry_t* d, dentry_t* new_parent, char* new_name, uint16_t new_len)
+int d_move(dentry_t* d, dentry_t* new_parent, char* new_name, u16 new_len)
 {
     if (!d || !new_parent || !new_name || new_len == 0) return -static_cast<int>(EINVAL);
     if (d == new_parent) return -static_cast<int>(EINVAL);
@@ -434,7 +435,7 @@ int d_move(dentry_t* d, dentry_t* new_parent, char* new_name, uint16_t new_len)
         spinlock_interrupt_about_guard g(g_dcache.lock);
 
         /* 1) 摘旧桶与 LRU。 */
-        const uint32_t old_idx = static_cast<uint32_t>(d->d_hash % g_dcache.bucket_count);
+        const u32 old_idx = static_cast<u32>(d->d_hash % g_dcache.bucket_count);
         if (d->d_hash_node.linked && g_dcache.buckets[old_idx].erase(*d)) {
             if (g_dcache.nr_entries > 0) --g_dcache.nr_entries;
         }
@@ -451,7 +452,7 @@ int d_move(dentry_t* d, dentry_t* new_parent, char* new_name, uint16_t new_len)
         d->d_name_len = new_len;
         d->d_parent   = new_parent;
 
-        const uint64_t hash = dcache_key_hash(
+        const u64 hash = dcache_key_hash(
             d->d_sb, new_parent->d_inode->i_ino, new_name, new_len);
         d->d_hash = hash;
 
@@ -468,7 +469,7 @@ int d_move(dentry_t* d, dentry_t* new_parent, char* new_name, uint16_t new_len)
         }
 
         /* 5) 重插桶与新父 d_subdirs；此时新键唯一。 */
-        const uint32_t new_idx = static_cast<uint32_t>(hash % g_dcache.bucket_count);
+        const u32 new_idx = static_cast<u32>(hash % g_dcache.bucket_count);
         if (g_dcache.buckets[new_idx].push_back(*d)) ++g_dcache.nr_entries;
         /* s_dentries 仍归同一个 sb（rename 已过 EXDEV 检查），不动；只迁移
          * 父链 d_subdirs。 */
@@ -495,7 +496,7 @@ int dcache_drain_sb(superblock_t* sb)
     for (;;) {
         dentry_t* batch[32];
         inode_t*  ino_batch[32];
-        uint32_t  n = 0;
+        u32  n = 0;
 
         {
             spinlock_interrupt_about_guard g(g_dcache.lock);
@@ -520,7 +521,7 @@ int dcache_drain_sb(superblock_t* sb)
 
         if (n == 0) break;   /* 本轮无可摘：要么空链，要么剩余全被引用 */
 
-        for (uint32_t i = 0; i < n; ++i) {
+        for (u32 i = 0; i < n; ++i) {
             if (ino_batch[i]) vfs_inode_put(ino_batch[i]);
             vfs_dentry_free(batch[i]);
             ++drained;
@@ -532,7 +533,7 @@ int dcache_drain_sb(superblock_t* sb)
 
 /* ════════════════════════════ dcache prune（M7-1）════════════════════ */
 
-int dcache_prune_unused(uint32_t nr)
+int dcache_prune_unused(u32 nr)
 {
     if (nr == 0) return 0;
 
@@ -542,7 +543,7 @@ int dcache_prune_unused(uint32_t nr)
      * 每轮只摘一条：vfs_dentry_free 会 dput(parent)，父可能因此进 LRU，
      * 必须等下一轮再取——不能在持锁时 free，也不能一次抓一批的裸指针。 */
     for (;;) {
-        if (static_cast<uint32_t>(removed) >= nr) break;
+        if (static_cast<u32>(removed) >= nr) break;
 
         dentry_t* d       = nullptr;
         inode_t*  ino     = nullptr;

@@ -23,7 +23,7 @@
  * 命名空间：所有定义都在 `e1000e_shell` 里（原来是匿名命名空间）。文件私有
  * 的辅助项仍放在各 .cpp 的内层匿名命名空间，不进这个头。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include <cerrno>
 #include "arch/x86_64/PCIe/pcie_config.h"                     // pcie_cfg::bdf_t
@@ -41,22 +41,22 @@ inline int fail() { return -EIO; }
 // ── 静态设备实例（定义在 support.cpp）─────────────────────────────
 // 对象内含自指针位图 → 禁止拷贝/移动；静态存储 + placement new（只在首次
 // online / phy 时构造一次，之后 offline/probe 循环复用，generation 不清）。
-alignas(64) extern uint8_t g_dev_storage[sizeof(e1000e_device_v1_t)];
+alignas(64) extern u8 g_dev_storage[sizeof(e1000e_device_v1_t)];
 extern e1000e_device_v1_t* g_dev;
 extern pcie_cfg::bdf_t     g_bdf;
 
 // ── 作业模型（定义在 job.cpp；状态机是单例，不许按命令拆）──────────
-enum class job_kind_t : uint8_t { none = 0, online, hello };
-enum class job_state_t : uint8_t { idle = 0, pending, done, failed };
+enum class job_kind_t : u8 { none = 0, online, hello };
+enum class job_state_t : u8 { idle = 0, pending, done, failed };
 
 struct job_snapshot_t
 {
     job_state_t state;
     job_kind_t  kind;
-    uint32_t    id;
-    uint64_t    rc;
-    uint32_t    len;
-    uint32_t    n;
+    u32    id;
+    u64    rc;
+    u32    len;
+    u32    n;
 };
 
 const char* job_kind_name(job_kind_t k);
@@ -64,23 +64,23 @@ const char* job_state_name(job_state_t s);
 
 job_snapshot_t job_snapshot();
 bool           job_is_pending();
-void           job_finish(job_kind_t kind, uint32_t id, uint64_t rc);
+void           job_finish(job_kind_t kind, u32 id, u64 rc);
 bool           refuse_if_job_busy(exec_log_slice& out, const char* what);
 
 /// 作业体日志出口（klog 持久环 + 8 KiB 静态环）；正文格式与命令路径一致。
-void job_note(uint8_t level, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+void job_note(u8 level, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
 
 /// device 侧的 `e1000e_log_sink` 作业实现（PHY 段等逐行日志）。
 extern const e1000e_log_sink g_job_log_sink;
 
 /// `status` 收割静态环：取一行（整行消费，含 '\n'）；0 = 环空。
-uint32_t job_log_pop_line(char* dst, uint32_t cap);
+u32 job_log_pop_line(char* dst, u32 cap);
 
 typedef void* (*job_body_fn)(void*);
 
 /// 起一个 per-job kthread。成功返回 true 并写 out_id；失败回滚为 idle。
-bool job_launch(job_kind_t kind, job_body_fn body, uint32_t len, uint32_t n,
-                uint32_t* out_id, exec_log_slice& out);
+bool job_launch(job_kind_t kind, job_body_fn body, u32 len, u32 n,
+                u32* out_id, exec_log_slice& out);
 
 /// 前端作业表名（`kshell_v2_job_register` 用）。
 extern const char* const kJobFrontendName;
@@ -89,7 +89,7 @@ int  job_frontend_result(void* ud);
 
 // ── 解析 / 命名 / 自动定位（定义在 support.cpp）───────────────────
 bool tok_is(const token_t& t, const char* s);
-bool token_u32(const token_t& t, uint32_t limit, uint32_t* out);
+bool token_u32(const token_t& t, u32 limit, u32* out);
 bool parse_bdf(const token_t& t, pcie_cfg::bdf_t* out);
 bool same_bdf(const pcie_cfg::bdf_t& a, const pcie_cfg::bdf_t& b);
 
@@ -100,7 +100,7 @@ const char* link_name(e1000e_device_v1_t::link_state_t s);
 struct auto_locate_ctx
 {
     pcie_cfg::bdf_t first{};
-    uint32_t        count = 0;
+    u32        count = 0;
 };
 void auto_locate_cb(const pcie_cfg::bdf_t& bdf, void* ud);
 bool auto_locate_one(exec_log_slice& out, pcie_cfg::bdf_t* out_bdf);
@@ -108,13 +108,13 @@ bool auto_locate_one(exec_log_slice& out, pcie_cfg::bdf_t* out_bdf);
 // ── 共享帧缓冲与参数上界 ─────────────────────────────────────────
 /// H4：单帧最大 L2 长度（含 14 B 头、不含 FCS）。
 /// 直接取驱动 public 常量，命令面与准入判据不会漂移。
-constexpr uint32_t kMaxFrameLen =
+constexpr u32 kMaxFrameLen =
     e1000e_device_v1_t::default_max_frame_bytes;   // 9014
 
 /// tx / hello 共用的那块 DMA 缓冲（多个描述符共享同一块内容）。
 extern phyaddr_t g_frame_pa;
-extern uint8_t*  g_frame_va;
-bool ensure_frame_buffer(uint16_t len);
+extern u8*  g_frame_va;
+bool ensure_frame_buffer(u16 len);
 
 // ── 作业体（各自定义在本命令的文件里）─────────────────────────────
 //

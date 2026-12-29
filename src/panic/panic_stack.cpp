@@ -16,6 +16,7 @@
  * stage1 开头涂小栈、切栈前扫一次；大栈装好时整段涂、halt 前再扫一次。
  * 报出来的字节数是高水位下界（只算被写过的字节）。
  */
+#include "abi/base_types.h"
 #include "panic/panic_stack.h"
 
 #include "panic/panic_mmu.h"        // 运行期分区：带 guard 洞的 WB RAM 映射
@@ -29,66 +30,66 @@ extern char __panic_stack_end[];
 
 namespace {
 
-constexpr uint8_t kPaint = 0xA5;
+constexpr u8 kPaint = 0xA5;
 
 panic_big_stack_info g_big = {};
 bool g_boot_painted = false;
 
 // 阶梯：先想 512K；真机/虚拟机都得接受"物理连续拿不到"的现实。
-constexpr uint64_t kLadder[] = {
+constexpr u64 kLadder[] = {
     panic_big_stack_target_bytes,   // 512 KiB
     256 * 1024,
     128 * 1024,
     64 * 1024,                      // = panic_big_stack_min_bytes
 };
 
-inline uint64_t read_rsp()
+inline u64 read_rsp()
 {
-    uint64_t rsp;
+    u64 rsp;
     asm volatile("mov %%rsp, %0" : "=r"(rsp));
     return rsp;
 }
 
 } // namespace
 
-uint64_t panic_boot_stack_size()
+u64 panic_boot_stack_size()
 {
-    return (uint64_t)(__panic_stack_end - __panic_stack_start);
+    return (u64)(__panic_stack_end - __panic_stack_start);
 }
 
 void panic_boot_stack_paint()
 {
-    const uint64_t rsp = read_rsp();
-    uint8_t* lo = reinterpret_cast<uint8_t*>(__panic_stack_start);
+    const u64 rsp = read_rsp();
+    u8* lo = reinterpret_cast<u8*>(__panic_stack_start);
     // 留 512B 余量：涂色函数自己的帧 + 调用者的临时量不能被涂掉。
-    uint8_t* hi = reinterpret_cast<uint8_t*>(rsp > 512 ? rsp - 512 : rsp);
+    u8* hi = reinterpret_cast<u8*>(rsp > 512 ? rsp - 512 : rsp);
     if (hi <= lo) return;
-    for (uint8_t* p = lo; p < hi; ++p) *p = kPaint;
+    for (u8* p = lo; p < hi; ++p) *p = kPaint;
     g_boot_painted = true;
 }
 
-uint64_t panic_boot_stack_peak()
+u64 panic_boot_stack_peak()
 {
     if (!g_boot_painted) return 0;
 
-    const uint8_t* lo = reinterpret_cast<const uint8_t*>(__panic_stack_start);
-    const uint8_t* hi = reinterpret_cast<const uint8_t*>(__panic_stack_end);
-    const uint8_t* p = lo;
+    const u8* lo = reinterpret_cast<const u8*>(__panic_stack_start);
+    const u8* hi = reinterpret_cast<const u8*>(__panic_stack_end);
+    const u8* p = lo;
     while (p < hi && *p == kPaint) ++p;
 
     // p 一定落在当前帧之上（<= 当前 RSP）；小栈总字节数 - 未触碰字节 = 已用。
     // 若一路涂到 hi（说明 stage1 没调用过任何深函数），按"满"报。
-    return (uint64_t)(hi - p);
+    return (u64)(hi - p);
 }
 
-uint64_t panic_stack_install()
+u64 panic_stack_install()
 {
-    if (g_big.ready) return (uint64_t)(g_big.data_va + g_big.bytes);
+    if (g_big.ready) return (u64)(g_big.data_va + g_big.bytes);
 
-    for (uint64_t want : kLadder) {
+    for (u64 want : kLadder) {
         if (want < panic_big_stack_min_bytes) break;
 
-        const uint64_t pages = want >> 12;
+        const u64 pages = want >> 12;
         const phyaddr_t pa = panic_pmem_alloc(pages, 12, page_state_t::panic_property);
         if (pa == 0) {
             panic_log::printk("panic_stack: no %lu contiguous pages, try smaller\n",
@@ -107,8 +108,8 @@ uint64_t panic_stack_install()
         }
 
         // 整段涂色：之后 halt 前扫一次就是业务阶段的高水位。
-        volatile uint8_t* z = reinterpret_cast<volatile uint8_t*>(data_va);
-        for (uint64_t i = 0; i < want; ++i) z[i] = kPaint;
+        volatile u8* z = reinterpret_cast<volatile u8*>(data_va);
+        for (u64 i = 0; i < want; ++i) z[i] = kPaint;
 
         g_big.data_va = data_va;
         g_big.span_lo = span_lo;
@@ -124,7 +125,7 @@ uint64_t panic_stack_install()
                           (unsigned long)data_va, (unsigned long)pa,
                           (unsigned long)span_lo,
                           (unsigned long)(data_va + want));
-        return (uint64_t)(data_va + want);
+        return (u64)(data_va + want);
     }
 
     panic_log::printk("panic_stack: big stack unavailable — stay on boot stack\n");
@@ -141,14 +142,14 @@ const panic_big_stack_info* panic_stack_get()
     return &g_big;
 }
 
-uint64_t panic_stack_high_water()
+u64 panic_stack_high_water()
 {
     if (!g_big.ready) return 0;
 
-    const uint8_t* lo = reinterpret_cast<const uint8_t*>(g_big.data_va);
-    const uint8_t* hi = lo + g_big.bytes;
-    const uint8_t* p  = lo;
+    const u8* lo = reinterpret_cast<const u8*>(g_big.data_va);
+    const u8* hi = lo + g_big.bytes;
+    const u8* p  = lo;
     while (p < hi && *p == kPaint) ++p;
 
-    return (uint64_t)(hi - p);
+    return (u64)(hi - p);
 }

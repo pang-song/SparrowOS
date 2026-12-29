@@ -1,4 +1,5 @@
 #pragma once
+#include "abi/base_types.h"
 #include "memory/memory_base.h"
 #include <cerrno>
 
@@ -52,4 +53,4 @@ int pgtable_page_free(phyaddr_t base);
  *   · 由 init.elf 建好的早期页表不在计数内（它不是本映像的分配）。
  * 计数用原子加减，可跨核读取；不保护任何数据，只服务诊断显示。
  */
-uint64_t pgtable_page_live_count();
+u64 pgtable_page_live_count();

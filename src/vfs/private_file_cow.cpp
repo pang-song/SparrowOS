@@ -15,6 +15,7 @@
  *     源帧），源临时 pin 放锁后归还。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include "abi/base_types.h"
 #include "private_file_internal.h"
 
 using namespace private_file_detail;
@@ -43,8 +44,8 @@ struct pf_cow_page {
 };
 
 struct pf_cow_copy_req {
-    uint64_t off = 0;
-    uint64_t seed_bytes = 0;
+    u64 off = 0;
+    u64 seed_bytes = 0;
 };
 
 struct pf_cow_commit {
@@ -58,7 +59,7 @@ struct pf_cow_commit {
 
 /* 阶段 0：快路径（owned 命中直接 pin 返回；坏/非驻留报错）。 */
 pf_cow_hit pf_cow_fast_hit(content_host_t* h, private_file_t* pf,
-                           uint64_t off)
+                           u64 off)
 {
     pf_cow_hit out;
     spinlock_interrupt_about_guard g(h->lock);
@@ -82,16 +83,16 @@ pf_cow_hit pf_cow_fast_hit(content_host_t* h, private_file_t* pf,
 }
 
 /* 阶段 1：快照源 EOF/可读字节上限（i_lock 短持；不持任何 host.lock）。 */
-uint64_t pf_cow_seed_bytes(inode_t* src, private_file_t* pf)
+u64 pf_cow_seed_bytes(inode_t* src, private_file_t* pf)
 {
-    uint64_t src_size = 0;
+    u64 src_size = 0;
     {
         spinlock_interrupt_about_guard ig(src->i_lock);
         src_size = src->i_size;
     }
-    uint64_t seed_bytes = pf->file_bytes;
+    u64 seed_bytes = pf->file_bytes;
     if (pf->mode == PRIVATE_FILE_USER_MAP) {
-        const uint64_t avail =
+        const u64 avail =
             (src_size > pf->source_off) ? (src_size - pf->source_off) : 0;
         if (seed_bytes > avail) seed_bytes = avail;
     }
@@ -100,7 +101,7 @@ uint64_t pf_cow_seed_bytes(inode_t* src, private_file_t* pf)
 
 /* 阶段 2：锁内复核 alias 并取源临时 pin（锁序 source.host.lock >
  * private.host.lock；源指针受 alias borrow_count 保护）。 */
-void pf_cow_acquire_alias(inode_t* src, private_file_t* pf, uint64_t off,
+void pf_cow_acquire_alias(inode_t* src, private_file_t* pf, u64 off,
                           pf_cow_alias_state* out)
 {
     spinlock_interrupt_about_guard sg(src->host.lock);
@@ -160,10 +161,10 @@ pf_cow_page pf_cow_alloc_page()
 }
 
 /* 借用 alias 场景：源 chunk 已临时 pin，按 file_bytes 上限复制。 */
-void pf_cow_copy_alias(void* kva, private_file_t* pf, uint64_t off,
+void pf_cow_copy_alias(void* kva, private_file_t* pf, u64 off,
                        chunk* sc_pinned)
 {
-    uint64_t cap = (pf->file_bytes > off) ? (pf->file_bytes - off) : 0;
+    u64 cap = (pf->file_bytes > off) ? (pf->file_bytes - off) : 0;
     if (cap > kPageSize) cap = kPageSize;
     if (cap > 0) {
         const void* src_va = reinterpret_cast<const void*>(
@@ -173,10 +174,10 @@ void pf_cow_copy_alias(void* kva, private_file_t* pf, uint64_t off,
 }
 
 /* 源 inode 现成 RESIDENT order=0 整页：pin 住并返回，否则 nullptr。 */
-chunk* pf_cow_pin_source(inode_t* src, uint64_t src_off)
+chunk* pf_cow_pin_source(inode_t* src, u64 src_off)
 {
     spinlock_interrupt_about_guard sg(src->host.lock);
-    uint64_t found_off = 0;
+    u64 found_off = 0;
     chunk* sc = src->tree.pages.find_with_key(src_off, &found_off);
     if (sc != nullptr && sc->state() == ummu::chunk_state::resident &&
         sc->real_address != 0 && sc->order() == 0 &&
@@ -191,16 +192,16 @@ chunk* pf_cow_pin_source(inode_t* src, uint64_t src_off)
 int pf_cow_read_kernel_seed(inode_t* src, private_file_t* pf,
                             const pf_cow_copy_req& req, void* kva)
 {
-    uint64_t n = req.seed_bytes - req.off;
+    u64 n = req.seed_bytes - req.off;
     if (n > kPageSize) n = kPageSize;
-    uint8_t* dst = static_cast<uint8_t*>(kva);
-    uint64_t got = 0;
+    u8* dst = static_cast<u8*>(kva);
+    u64 got = 0;
     while (got < n) {
-        const uint64_t s_off = pf->source_off + req.off + got;
-        const int64_t r =
+        const u64 s_off = pf->source_off + req.off + got;
+        const i64 r =
             vfs_inode_read_kernel(src, s_off, dst + got, n - got);
         if (r < 0) return -EIO;
-        uint64_t take = static_cast<uint64_t>(r);
+        u64 take = static_cast<u64>(r);
         if (take > n - got) take = n - got;
         if (take == 0) break;
         got += take;
@@ -213,10 +214,10 @@ int pf_cow_copy_source(void* kva, inode_t* src, private_file_t* pf,
                        const pf_cow_copy_req& req)
 {
     if (req.seed_bytes <= req.off) return 0;
-    uint64_t n = req.seed_bytes - req.off;
+    u64 n = req.seed_bytes - req.off;
     if (n > kPageSize) n = kPageSize;
     if (n == 0) return 0;
-    const uint64_t src_off = pf->source_off + req.off;
+    const u64 src_off = pf->source_off + req.off;
     chunk* src_chunk = pf_cow_pin_source(src, src_off);
     if (src_chunk == nullptr) {
         return pf_cow_read_kernel_seed(src, pf, req, kva);
@@ -263,7 +264,7 @@ void pf_cow_retire_detached_locked(private_file_t* pf, chunk* c,
 
 /* 分支：复核仍是同一 alias → erase → insert → pin=1 → 源 borrow--。 */
 void pf_cow_commit_same_alias_locked(private_file_t* pf, chunk* cur,
-                                     uint64_t off, pf_cow_commit* io)
+                                     u64 off, pf_cow_commit* io)
 {
     const bool need_pending = (cur->pin_count != 0 || cur->map_count != 0);
     if (need_pending && !pf_pending_add_locked(pf, cur)) {
@@ -286,15 +287,15 @@ void pf_cow_commit_same_alias_locked(private_file_t* pf, chunk* cur,
 
 /* 分支：alias 已被并发失效/摘除或本来就未命中：复核当前 EOF 后插入。 */
 void pf_cow_commit_empty_locked(inode_t* src, private_file_t* pf,
-                                uint64_t off, pf_cow_commit* io)
+                                u64 off, pf_cow_commit* io)
 {
     bool eof_ok = true;
     if (pf->mode == PRIVATE_FILE_USER_MAP) {
-        const uint64_t avail =
+        const u64 avail =
             (src->i_size > pf->source_off)
                 ? (src->i_size - pf->source_off)
                 : 0;
-        uint64_t eff = pf->file_bytes;
+        u64 eff = pf->file_bytes;
         if (eff > avail) eff = avail;
         if (off >= align_up_page_sat(eff)) eof_ok = false;
     }
@@ -311,7 +312,7 @@ void pf_cow_commit_empty_locked(inode_t* src, private_file_t* pf,
 
 /* 分支：竞争出现另一个合法 alias：直接替换它（归还其 borrow_count）。 */
 void pf_cow_commit_borrowed_locked(private_file_t* pf, chunk* cur,
-                                   uint64_t off, pf_cow_commit* io)
+                                   u64 off, pf_cow_commit* io)
 {
     chunk* bsrc = chunk_borrow_source(*cur);
     if (bsrc == nullptr || bsrc->state() != ummu::chunk_state::resident ||
@@ -338,7 +339,7 @@ void pf_cow_commit_borrowed_locked(private_file_t* pf, chunk* cur,
 }
 
 /* 阶段 6：提交：i_lock(source) > source.host.lock > private.host.lock。 */
-void pf_cow_commit_locked(inode_t* src, private_file_t* pf, uint64_t off,
+void pf_cow_commit_locked(inode_t* src, private_file_t* pf, u64 off,
                           pf_cow_commit* io)
 {
     spinlock_interrupt_about_guard ig(src->i_lock);
@@ -364,7 +365,7 @@ void pf_cow_commit_locked(inode_t* src, private_file_t* pf, uint64_t off,
 
 } // namespace
 
-chunk* private_file_cow_break_impl(content_host_t* h, uint64_t off,
+chunk* private_file_cow_break_impl(content_host_t* h, u64 off,
                                     int* out_rc)
 {
     if (out_rc == nullptr) return nullptr;
@@ -414,7 +415,7 @@ chunk* private_file_cow_break_impl(content_host_t* h, uint64_t off,
         return fast.c;
     }
 
-    const uint64_t seed_bytes = pf_cow_seed_bytes(src, pf);
+    const u64 seed_bytes = pf_cow_seed_bytes(src, pf);
 
     pf_cow_alias_state st;
     pf_cow_acquire_alias(src, pf, off, &st);
@@ -485,7 +486,7 @@ chunk* private_file_cow_break_impl(content_host_t* h, uint64_t off,
     return nullptr;
 }
 
-int private_file_chunk_cow_break(content_host_t* h, uint64_t off,
+int private_file_chunk_cow_break(content_host_t* h, u64 off,
                                 chunk** out)
 {
     if (out == nullptr) return -EINVAL;

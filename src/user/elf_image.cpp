@@ -12,7 +12,7 @@
 
 #include "user/elf_image.h"
 
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <cerrno>
 #include <elf.h>
 
@@ -38,15 +38,15 @@ int reject(const char** why, const char* w)
 
 /* 从 inode 读 [off, off+len) 完整到 kbuf（按短读循环补齐，EOF/负 errno 一律
  * 失败）。vfs_inode_read_kernel 不循环补读，由调用方按短读循环。 */
-bool read_inode_exact(inode_t* ino, uint64_t off, void* buf, uint64_t len)
+bool read_inode_exact(inode_t* ino, u64 off, void* buf, u64 len)
 {
-    uint8_t* dst = static_cast<uint8_t*>(buf);
-    uint64_t got = 0;
+    u8* dst = static_cast<u8*>(buf);
+    u64 got = 0;
     while (got < len) {
-        const int64_t r = vfs_inode_read_kernel(ino, off + got, dst + got,
+        const i64 r = vfs_inode_read_kernel(ino, off + got, dst + got,
                                                 len - got);
         if (r <= 0) return false;             // 负 errno 或 EOF 短读
-        uint64_t take = static_cast<uint64_t>(r);
+        u64 take = static_cast<u64>(r);
         if (take > len - got) take = len - got;   // 防御：契约保证 r <= len
         got += take;
     }
@@ -54,7 +54,7 @@ bool read_inode_exact(inode_t* ino, uint64_t off, void* buf, uint64_t len)
 }
 
 /* ── 第一段：ELF 头 ─────────────────────────────────────────────────── */
-bool ehdr_ok(const Elf64_Ehdr* eh, uint64_t size, const char** why)
+bool ehdr_ok(const Elf64_Ehdr* eh, u64 size, const char** why)
 {
     if (size < sizeof(Elf64_Ehdr)) { if (why) *why = "file smaller than Elf64_Ehdr"; return false; }
 
@@ -72,7 +72,7 @@ bool ehdr_ok(const Elf64_Ehdr* eh, uint64_t size, const char** why)
     if (eh->e_phnum > ELF_MAX_PHNUM)           { if (why) *why = "e_phnum too large"; return false; }
 
     if (eh->e_phoff > size) { if (why) *why = "e_phoff out of file"; return false; }
-    const uint64_t ph_bytes = static_cast<uint64_t>(eh->e_phnum) * sizeof(Elf64_Phdr);
+    const u64 ph_bytes = static_cast<u64>(eh->e_phnum) * sizeof(Elf64_Phdr);
     if (ph_bytes > size - eh->e_phoff) {
         if (why) *why = "program header table out of file";
         return false;
@@ -87,10 +87,10 @@ bool ehdr_ok(const Elf64_Ehdr* eh, uint64_t size, const char** why)
  *   用 off = p_offset - (p_vaddr & 0xFFF) 修正文件偏移。
  * p_filesz / p_memsz 不要求整页：文件尾/BSS 尾由懒加载按页切分处理
  * （process_map.cpp）。p_offset - delta 在 congruence 下天然非负（见下）。 */
-bool phdr_ok(const Elf64_Phdr* ph, uint64_t size, const char** why)
+bool phdr_ok(const Elf64_Phdr* ph, u64 size, const char** why)
 {
-    const uint64_t off_delta = ph->p_offset & ELF_PAGE_MASK;
-    const uint64_t va_delta  = ph->p_vaddr  & ELF_PAGE_MASK;
+    const u64 off_delta = ph->p_offset & ELF_PAGE_MASK;
+    const u64 va_delta  = ph->p_vaddr  & ELF_PAGE_MASK;
     if (off_delta != va_delta) {
         if (why) *why = "p_offset and p_vaddr not congruent mod 4K";
         return false;
@@ -112,7 +112,7 @@ bool phdr_ok(const Elf64_Phdr* ph, uint64_t size, const char** why)
         if (why) *why = "p_vaddr + p_memsz crosses user half";
         return false;
     }
-    const uint64_t vend_aligned =
+    const u64 vend_aligned =
         (ph->p_vaddr + ph->p_memsz + ELF_PAGE_MASK) & ~ELF_PAGE_MASK;
     if (vend_aligned > USER_VA_ARENA_TOP) {
         if (why) *why = "align_up(p_vaddr + p_memsz) crosses user half";
@@ -137,16 +137,16 @@ bool phdr_ok(const Elf64_Phdr* ph, uint64_t size, const char** why)
 }
 
 /* ── 第二段：程序头循环 → 逐条读 Phdr 并收集 PT_LOAD ──────────────────── */
-bool collect_segments(inode_t* ino, uint64_t size, const Elf64_Ehdr* eh,
-                      load_seg* segs, uint32_t& nload, const char** why)
+bool collect_segments(inode_t* ino, u64 size, const Elf64_Ehdr* eh,
+                      load_seg* segs, u32& nload, const char** why)
 {
-    const uint64_t ph_tbl = static_cast<uint64_t>(eh->e_phoff);
+    const u64 ph_tbl = static_cast<u64>(eh->e_phoff);
     nload = 0;
 
-    for (uint32_t i = 0; i < static_cast<uint32_t>(eh->e_phnum); ++i) {
+    for (u32 i = 0; i < static_cast<u32>(eh->e_phnum); ++i) {
         Elf64_Phdr ph{};
-        const uint64_t ph_off =
-            ph_tbl + static_cast<uint64_t>(i) * sizeof(Elf64_Phdr);
+        const u64 ph_off =
+            ph_tbl + static_cast<u64>(i) * sizeof(Elf64_Phdr);
         if (!read_inode_exact(ino, ph_off, &ph, sizeof(ph))) {
             if (why) *why = "short read program header table";
             return false;
@@ -172,17 +172,17 @@ bool collect_segments(inode_t* ino, uint64_t size, const Elf64_Ehdr* eh,
 }
 
 /* ── 第三段：全局布局（两两不重叠 + entry 落点）────────────────────── */
-bool layout_ok(const load_seg* segs, uint32_t nload, uint64_t entry, const char** why)
+bool layout_ok(const load_seg* segs, u32 nload, u64 entry, const char** why)
 {
     /* 映射粒度是 PTE 页，且 vaddr 可以非页对齐（只要求 congruence）：
      * 每个段实际占 [page_align(vaddr), align_up(vend))，重叠按这个页区间判定。
      * entry 判定仍用原始 [vaddr, vend)：页首 padding 不是程序内容。 */
-    for (uint32_t i = 0; i < nload; ++i) {
-        const uint64_t istart = segs[i].vaddr & ~ELF_PAGE_MASK;
-        const uint64_t ivend  = (segs[i].vend + ELF_PAGE_MASK) & ~ELF_PAGE_MASK;
-        for (uint32_t j = i + 1; j < nload; ++j) {
-            const uint64_t jstart = segs[j].vaddr & ~ELF_PAGE_MASK;
-            const uint64_t jvend  = (segs[j].vend + ELF_PAGE_MASK) & ~ELF_PAGE_MASK;
+    for (u32 i = 0; i < nload; ++i) {
+        const u64 istart = segs[i].vaddr & ~ELF_PAGE_MASK;
+        const u64 ivend  = (segs[i].vend + ELF_PAGE_MASK) & ~ELF_PAGE_MASK;
+        for (u32 j = i + 1; j < nload; ++j) {
+            const u64 jstart = segs[j].vaddr & ~ELF_PAGE_MASK;
+            const u64 jvend  = (segs[j].vend + ELF_PAGE_MASK) & ~ELF_PAGE_MASK;
             if (istart < jvend && jstart < ivend) {
                 if (why) *why = "PT_LOAD page-aligned intervals overlap";
                 return false;
@@ -190,7 +190,7 @@ bool layout_ok(const load_seg* segs, uint32_t nload, uint64_t entry, const char*
         }
     }
 
-    for (uint32_t i = 0; i < nload; ++i) {
+    for (u32 i = 0; i < nload; ++i) {
         if ((segs[i].flags & PF_X) && entry >= segs[i].vaddr && entry < segs[i].vend)
             return true;
     }
@@ -198,11 +198,11 @@ bool layout_ok(const load_seg* segs, uint32_t nload, uint64_t entry, const char*
     return false;
 }
 
-int validate_inode(inode_t* ino, uint64_t size,
-                      load_seg* segs, uint32_t& nload,
-                      uint64_t& entry, uint64_t& e_phoff,
-                      uint32_t& e_phentsize, uint32_t& e_phnum,
-                      uint64_t& phdr_addr, const char** why)
+int validate_inode(inode_t* ino, u64 size,
+                      load_seg* segs, u32& nload,
+                      u64& entry, u64& e_phoff,
+                      u32& e_phentsize, u32& e_phnum,
+                      u64& phdr_addr, const char** why)
 {
     nload = 0;
     entry = 0;
@@ -224,18 +224,18 @@ int validate_inode(inode_t* ino, uint64_t size,
     if (!collect_segments(ino, size, &eh, segs, nload, why))
         return reject(why, "bad program header");
 
-    entry = static_cast<uint64_t>(eh.e_entry);
+    entry = static_cast<u64>(eh.e_entry);
     if (!layout_ok(segs, nload, entry, why))
         return reject(why, "bad segment layout");
 
-    e_phoff     = static_cast<uint64_t>(eh.e_phoff);
-    e_phentsize = static_cast<uint32_t>(eh.e_phentsize);
-    e_phnum     = static_cast<uint32_t>(eh.e_phnum);
+    e_phoff     = static_cast<u64>(eh.e_phoff);
+    e_phentsize = static_cast<u32>(eh.e_phentsize);
+    e_phnum     = static_cast<u32>(eh.e_phnum);
 
     /* AT_PHDR 按 Linux `create_elf_tables` 公式：找覆盖 e_phoff 的 PT_LOAD，
      * phdr_addr = p_vaddr + (e_phoff - p_offset)；无覆盖段保持 0。
      * 多个段同时覆盖时与 Linux 一致取最后一个匹配项。 */
-    for (uint32_t i = 0; i < nload; ++i) {
+    for (u32 i = 0; i < nload; ++i) {
         const load_seg& s = segs[i];
         if (s.offset <= e_phoff && e_phoff - s.offset < s.filesz) {
             phdr_addr = s.vaddr + (e_phoff - s.offset);
@@ -279,7 +279,7 @@ int elf_image_load(vfs_view_t* view, const char* path, elf_image* out)
     }
 
     /* 文件大小取 inode i_size 快照（i_lock）；不白读整个文件。 */
-    uint64_t file_size = 0;
+    u64 file_size = 0;
     {
         spinlock_interrupt_about_guard g(ino->i_lock);
         file_size = ino->i_size;

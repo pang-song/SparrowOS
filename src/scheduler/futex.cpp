@@ -10,7 +10,7 @@
 
 #include "Scheduler/futex.h"
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "Scheduler/bq_system.h"
 #include "Scheduler/per_processor_scheduler.h"
@@ -31,27 +31,27 @@ void kthread_common_save(x64_standard_context_v2* frame, bool expect_running,
 
 namespace {
 
-constexpr uint32_t FUTEX_BUCKETS = 256;
+constexpr u32 FUTEX_BUCKETS = 256;
 static_assert((FUTEX_BUCKETS & (FUTEX_BUCKETS - 1)) == 0, "power of two");
 
 /* 全局桶表：spinlock_cpp_t 是 constexpr 构造，ListIntrusive 只有指针/计数，
  * 常量初始化即可，不产生 .init_array。 */
 futex_bucket g_futex_table[FUTEX_BUCKETS];
 
-inline uint32_t futex_hash(const AddressSpace* as, uint64_t uaddr)
+inline u32 futex_hash(const AddressSpace* as, u64 uaddr)
 {
-    const uint64_t k = (uaddr >> 3) ^ reinterpret_cast<uint64_t>(as);
-    return static_cast<uint32_t>(k) & (FUTEX_BUCKETS - 1);
+    const u64 k = (uaddr >> 3) ^ reinterpret_cast<u64>(as);
+    return static_cast<u32>(k) & (FUTEX_BUCKETS - 1);
 }
 
-inline futex_bucket* futex_bucket_for(const AddressSpace* as, uint64_t uaddr)
+inline futex_bucket* futex_bucket_for(const AddressSpace* as, u64 uaddr)
 {
     return &g_futex_table[futex_hash(as, uaddr)];
 }
 
 /* 时钟 ISR 回调：认领超时 → 摘链 → 写 uctx rax = -ETIMEDOUT → 唤醒。
  * 上下文 = 本核时钟 ISR（IF=0，不持时钟队列锁）。 */
-uint64_t futex_timer_expire(void* ctx)
+u64 futex_timer_expire(void* ctx)
 {
     task* w = reinterpret_cast<task*>(ctx);
     if (w == nullptr) return 0;
@@ -67,7 +67,7 @@ uint64_t futex_timer_expire(void* ctx)
         w->futex_home  = nullptr;
         w->futex_claim = FUTEX_CLAIM_TIMEOUT;
         if (w->uctx != nullptr)
-            w->uctx->xtd_ctx.rax = static_cast<uint64_t>(static_cast<int64_t>(-ETIMEDOUT_V));
+            w->uctx->xtd_ctx.rax = static_cast<u64>(static_cast<i64>(-ETIMEDOUT_V));
     }
 
     blocked_tasks_clamps_t clamp;
@@ -82,7 +82,7 @@ uint64_t futex_timer_expire(void* ctx)
  * 返回 true = 命中 SIGNAL_KILL，已置 zombie、未入桶。 */
 bool futex_block_prepare(task* t, x64_standard_context_v2* frame,
                          futex_bucket* b, AddressSpace* as,
-                         uint64_t uaddr, uint64_t expected, uint64_t ddline_us)
+                         u64 uaddr, u64 expected, u64 ddline_us)
 {
     ktime::per_cpu_timer_base& base = ktime::timer_base();
     bool killed = false;
@@ -115,7 +115,7 @@ bool futex_block_prepare(task* t, x64_standard_context_v2* frame,
                 panic_v2(frame, "futex_wait: set_blocked failed tid=%llu",
                          static_cast<unsigned long long>(t->get_tid()));
             t->on_blockers_queue_bit = true;
-            t->wait_kind = static_cast<uint8_t>(sync_wait_kind_t::wait_generic);
+            t->wait_kind = static_cast<u8>(sync_wait_kind_t::wait_generic);
             t->task_event_shift(task::event_type_t::wait_other);
 
             if (ddline_us != 0) {
@@ -125,7 +125,7 @@ bool futex_block_prepare(task* t, x64_standard_context_v2* frame,
                 n.func      = &futex_timer_expire;
                 n.ctx       = t;
                 n.kind      = ktime::node_kind::generic;
-                n.owner_cpu = static_cast<uint8_t>(fast_get_processor_id());
+                n.owner_cpu = static_cast<u8>(fast_get_processor_id());
                 n.next_due  = nullptr;
                 if (!base.insert(n))
                     panic_v2(frame, "futex_wait: duplicate timer node tid=%llu",
@@ -153,19 +153,19 @@ void futex_cancel_wait_timer(task* v)
 
 /* 公共唤醒：在桶锁内按 (as,uaddr) 精确认领至多 n 个，出锁后 cancel timer
  * 并 bq_flush_pending。n == ~0ull 时按 64 一批循环到桶空。 */
-uint64_t futex_wake_common(process* p, uint64_t uaddr, uint64_t n, bool may_cancel)
+u64 futex_wake_common(process* p, u64 uaddr, u64 n, bool may_cancel)
 {
     if (p == nullptr || p->as == nullptr || n == 0) return 0;
 
     futex_bucket* b = futex_bucket_for(p->as, uaddr);
-    uint64_t total  = 0;
-    uint64_t remain = n;
+    u64 total  = 0;
+    u64 remain = n;
 
     for (;;) {
         if (remain == 0) break;
 
         blocked_tasks_clamps_t clamp;
-        const uint32_t cap = (remain < 64) ? static_cast<uint32_t>(remain) : 64;
+        const u32 cap = (remain < 64) ? static_cast<u32>(remain) : 64;
 
         {
             spinlock_interrupt_about_guard gb(b->q.lock);
@@ -186,13 +186,13 @@ uint64_t futex_wake_common(process* p, uint64_t uaddr, uint64_t n, bool may_canc
 
         if (clamp.batch_count == 0) break;
 
-        for (uint32_t i = 0; i < clamp.batch_count; ++i) {
+        for (u32 i = 0; i < clamp.batch_count; ++i) {
             task* v = clamp.arr[i];
             if (v != nullptr && may_cancel)
                 futex_cancel_wait_timer(v);
         }
 
-        const uint32_t woke = clamp.batch_count;
+        const u32 woke = clamp.batch_count;
         bq_flush_pending(&clamp);
         total += woke;
         if (n != ~0ull) remain -= (remain >= woke) ? woke : remain;
@@ -202,17 +202,17 @@ uint64_t futex_wake_common(process* p, uint64_t uaddr, uint64_t n, bool may_canc
 
 }  // namespace
 
-int64_t do_futex_wait(task* t, x64_standard_context_v2* frame,
-                      uint64_t uaddr, uint64_t expected, uint64_t wake_off_us)
+i64 do_futex_wait(task* t, x64_standard_context_v2* frame,
+                      u64 uaddr, u64 expected, u64 wake_off_us)
 {
     if (t == nullptr || t->uctx == nullptr || t->uctx->proc == nullptr)
         return -EINVAL_V;
     if (t->uctx->as == nullptr) return -EINVAL_V;
     if ((uaddr & 7ull) != 0) return -EINVAL_V;
 
-    uint64_t ddline_us = 0;
+    u64 ddline_us = 0;
     if (wake_off_us != 0) {
-        const uint64_t now = ktime::get_microsecond_stamp();
+        const u64 now = ktime::get_microsecond_stamp();
         if (wake_off_us > (~0ull - now)) return -EINVAL_V;   /* 溢出：不支持 */
         ddline_us = now + wake_off_us;
         if (ddline_us == 0) ddline_us = 1;                   /* 0 保留给“未武装” */
@@ -225,7 +225,7 @@ int64_t do_futex_wait(task* t, x64_standard_context_v2* frame,
     bool killed = false;
     {
         spinlock_interrupt_about_guard gb(b->q.lock);
-        uint64_t val = 0;
+        u64 val = 0;
         const int r = user_mem::read_u64(p, uaddr, &val);
         if (r < 0) return -EFAULT_V;
         if (val != expected) return -EAGAIN_V;
@@ -245,21 +245,21 @@ int64_t do_futex_wait(task* t, x64_standard_context_v2* frame,
              static_cast<unsigned long long>(t->get_tid()));
 }
 
-int64_t do_futex_wake(task* t, process* p, uint64_t uaddr, uint64_t n)
+i64 do_futex_wake(task* t, process* p, u64 uaddr, u64 n)
 {
     (void)t;
     if ((uaddr & 7ull) != 0) return -EINVAL_V;
     /* 正常路径是 class 1 shadow（IF=1）。若因缺 uctx 落回直通路径（IF=0），
      * futex_wake_common 会跳过 timer_cancel_sync，避免与时钟 ISR 互等。 */
-    return static_cast<int64_t>(
+    return static_cast<i64>(
         futex_wake_common(p, uaddr, n, local_irq_enabled()));
 }
 
-int64_t futex_wake_internal(process* p, uint64_t uaddr, uint64_t n)
+i64 futex_wake_internal(process* p, u64 uaddr, u64 n)
 {
     /* IF=0 时不能走 timer_cancel_sync 的跨核 IPI（会与时钟 ISR 互等）；
      * 正常 exit 路径已被重定向到 priv shadow（IF=1）。 */
-    return static_cast<int64_t>(futex_wake_common(p, uaddr, n, local_irq_enabled()));
+    return static_cast<i64>(futex_wake_common(p, uaddr, n, local_irq_enabled()));
 }
 
 bool futex_wake_killed(task* target)

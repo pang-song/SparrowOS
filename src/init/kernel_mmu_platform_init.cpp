@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "init/kernel_mmu.h"
 #include "init/page_allocator_v2.h"   // free_ram_explore / pages_set（页表页记账）
 
@@ -22,7 +23,7 @@
 
 namespace {
 
-constexpr uint64_t kPageBytes = 0x1000;
+constexpr u64 kPageBytes = 0x1000;
 
 phyaddr_t init_mmu_alloc_page(void* /*ctx*/)
 {

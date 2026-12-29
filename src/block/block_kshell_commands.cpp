@@ -21,6 +21,7 @@
  *     「分次读」是调用方策略，不是设备正确性上限（见 block_device.hpp 文件头）。
  *   · 页分配失败 / 状态非 ok 都要显式打印并释放，不留半状态。
  */
+#include "abi/base_types.h"
 #include "shell/kshell_v2.h"
 #include <cerrno>
 #include "shell/kshell_commands.h"          // token_to_uint64
@@ -36,17 +37,17 @@
 
 namespace {
 
-constexpr uint64_t kRdMaxLbas  = 64;    ///< 单次读上限（LBA 数），超出提示分次
-constexpr uint32_t kDumpBytes  = 64;    ///< 十六进制窗口：前 64 字节
-constexpr uint64_t kPageBytes  = 0x1000;
+constexpr u64 kRdMaxLbas  = 64;    ///< 单次读上限（LBA 数），超出提示分次
+constexpr u32 kDumpBytes  = 64;    ///< 十六进制窗口：前 64 字节
+constexpr u64 kPageBytes  = 0x1000;
 
 // Linux swap 头（PAGE_SIZE = 4096 的那套布局）：与 bdev swapon 共用同一组偏移。
-constexpr uint64_t kSwapProbeBytes    = swap_header::kPageBytes;
-constexpr uint32_t kSwapMagicOffset   = swap_header::kMagicOffset;
-constexpr uint32_t kSwapVersionOffset = swap_header::kVersionOffset;
-constexpr uint32_t kSwapLastPageOffset = swap_header::kLastPageOffset;
-constexpr uint32_t kSwapUuidOffset    = swap_header::kUuidOffset;
-constexpr uint32_t kSwapUuidBytes     = swap_header::kUuidBytes;
+constexpr u64 kSwapProbeBytes    = swap_header::kPageBytes;
+constexpr u32 kSwapMagicOffset   = swap_header::kMagicOffset;
+constexpr u32 kSwapVersionOffset = swap_header::kVersionOffset;
+constexpr u32 kSwapLastPageOffset = swap_header::kLastPageOffset;
+constexpr u32 kSwapUuidOffset    = swap_header::kUuidOffset;
+constexpr u32 kSwapUuidBytes     = swap_header::kUuidBytes;
 
 bool tok_is(const token_t& t, const char* s)
 {
@@ -61,16 +62,16 @@ void blk_list(exec_log_slice& out)
         return;
     }
 
-    uint32_t disks = 0;
-    for (uint32_t i = 0; i < NVMe_Controller::controllers_count; ++i) {
+    u32 disks = 0;
+    for (u32 i = 0; i < NVMe_Controller::controllers_count; ++i) {
         NVMe_Controller* ctrl = NVMe_Controller::node_array[i].controller;
         if (ctrl == nullptr) {
             out.print(klog::level::WARNING, "[blk] ctrl=%u not attached, skip\n", i);
             continue;
         }
-        const uint32_t ns_count = ctrl->get_ns_count();
-        uint32_t not_ready = 0;
-        for (uint32_t j = 0; j < ns_count; ++j) {
+        const u32 ns_count = ctrl->get_ns_count();
+        u32 not_ready = 0;
+        for (u32 j = 0; j < ns_count; ++j) {
             kblk::gendisk* d = ctrl->get_gendisk(j);
             if (d == nullptr) {
                 out.print(klog::level::WARNING,
@@ -113,7 +114,7 @@ void blk_rd(const line_t* line, exec_log_slice& out)
         return;
     }
 
-    uint64_t ctrl_i = 0, ns_i = 0, lba = 0, count = 0;
+    u64 ctrl_i = 0, ns_i = 0, lba = 0, count = 0;
     if (!token_to_uint64(line->tokens[2], &ctrl_i) ||
         !token_to_uint64(line->tokens[3], &ns_i) ||
         !token_to_uint64(line->tokens[4], &lba) ||
@@ -141,7 +142,7 @@ void blk_rd(const line_t* line, exec_log_slice& out)
                   (unsigned long long)ctrl_i);
         return;
     }
-    kblk::gendisk* d = ctrl->get_gendisk((uint32_t)ns_i);
+    kblk::gendisk* d = ctrl->get_gendisk((u32)ns_i);
     if (d == nullptr) {
         out.print(klog::level::ERROR, "[ERROR] blk rd: ns_index out of range\n");
         return;
@@ -152,8 +153,8 @@ void blk_rd(const line_t* line, exec_log_slice& out)
         return;
     }
 
-    const uint64_t bytes = count * (uint64_t)lim.logical_block_size;
-    const uint64_t alloc_bytes = ((bytes + kPageBytes - 1) / kPageBytes) * kPageBytes;
+    const u64 bytes = count * (u64)lim.logical_block_size;
+    const u64 alloc_bytes = ((bytes + kPageBytes - 1) / kPageBytes) * kPageBytes;
 
     phyaddr_t pa = 0;
     int alloc_rc = FreePagesAllocator::alloc(alloc_bytes, BUDDY_ALLOC_DEFAULT_FLAG, page_state_t::kernel_pinned, &pa);
@@ -178,13 +179,13 @@ void blk_rd(const line_t* line, exec_log_slice& out)
               (unsigned long long)lba, (unsigned long long)count,
               (unsigned)lim.logical_block_size, (unsigned long long)bytes);
 
-    const uint8_t* buf = (const uint8_t*)PHYACC_VA(pa);
-    const uint32_t dump = (bytes < kDumpBytes) ? (uint32_t)bytes : kDumpBytes;
+    const u8* buf = (const u8*)PHYACC_VA(pa);
+    const u32 dump = (bytes < kDumpBytes) ? (u32)bytes : kDumpBytes;
     char row[16 * 3 + 1];
-    for (uint32_t off = 0; off < dump; off += 16) {
-        uint32_t n = 0;
-        const uint32_t end = (off + 16 <= dump) ? off + 16 : dump;
-        for (uint32_t k = off; k < end; ++k) {
+    for (u32 off = 0; off < dump; off += 16) {
+        u32 n = 0;
+        const u32 end = (off + 16 <= dump) ? off + 16 : dump;
+        for (u32 k = off; k < end; ++k) {
             static const char hex[] = "0123456789abcdef";
             row[n++] = hex[(buf[k] >> 4) & 0xF];
             row[n++] = hex[buf[k] & 0xF];
@@ -196,9 +197,9 @@ void blk_rd(const line_t* line, exec_log_slice& out)
     // 缓冲区尾部 16 字节：MBR/GPT 的签名（55 aa）落在扇区最后两字节，
     // 只看前 64 字节会漏掉它，所以尾巴单独打一行。
     if (bytes > dump) {
-        uint32_t off = (bytes > 16) ? (uint32_t)(bytes - 16) : 0;
-        uint32_t n = 0;
-        for (uint32_t k = off; k < (uint32_t)bytes; ++k) {
+        u32 off = (bytes > 16) ? (u32)(bytes - 16) : 0;
+        u32 n = 0;
+        for (u32 k = off; k < (u32)bytes; ++k) {
             static const char hex[] = "0123456789abcdef";
             row[n++] = hex[(buf[k] >> 4) & 0xF];
             row[n++] = hex[buf[k] & 0xF];
@@ -213,7 +214,7 @@ void blk_rd(const line_t* line, exec_log_slice& out)
 // ── GPT / swap 子命令的小工具 ───────────────────────────────────────────────
 
 /// ctrl/ns → gendisk；失败时打印原因并返回 nullptr。
-kblk::gendisk* find_disk(exec_log_slice& out, uint64_t ctrl_i, uint64_t ns_i,
+kblk::gendisk* find_disk(exec_log_slice& out, u64 ctrl_i, u64 ns_i,
                          const char* who)
 {
     if (NVMe_Controller::node_array == nullptr ||
@@ -227,7 +228,7 @@ kblk::gendisk* find_disk(exec_log_slice& out, uint64_t ctrl_i, uint64_t ns_i,
                   who, (unsigned long long)ctrl_i);
         return nullptr;
     }
-    kblk::gendisk* d = ctrl->get_gendisk((uint32_t)ns_i);
+    kblk::gendisk* d = ctrl->get_gendisk((u32)ns_i);
     if (d == nullptr) {
         out.print(klog::level::ERROR, "[ERROR] %s: ns_index out of range\n", who);
         return nullptr;
@@ -237,11 +238,11 @@ kblk::gendisk* find_disk(exec_log_slice& out, uint64_t ctrl_i, uint64_t ns_i,
 
 /// GUID 按 UEFI 文本形式打印：前三个字段是小端，其余按字节序。
 /// 输出 8-4-4-4-12 大写，36 字符 + NUL。
-void guid_to_text(const uint8_t* g, char out[37])
+void guid_to_text(const u8* g, char out[37])
 {
     static const char hex[] = "0123456789ABCDEF";
-    uint32_t n = 0;
-    auto byte = [&](uint8_t b) {
+    u32 n = 0;
+    auto byte = [&](u8 b) {
         out[n++] = hex[(b >> 4) & 0xF];
         out[n++] = hex[b & 0xF];
     };
@@ -251,17 +252,17 @@ void guid_to_text(const uint8_t* g, char out[37])
     out[n++] = '-';
     for (int i = 7; i >= 6; --i) byte(g[i]);
     out[n++] = '-';
-    for (uint32_t i = 8; i < 10; ++i) byte(g[i]);
+    for (u32 i = 8; i < 10; ++i) byte(g[i]);
     out[n++] = '-';
-    for (uint32_t i = 10; i < 16; ++i) byte(g[i]);
+    for (u32 i = 10; i < 16; ++i) byte(g[i]);
     out[n] = '\0';
 }
 
 /// 小端 32 位读取（swap 头字段）。
-uint32_t le32(const uint8_t* p)
+u32 le32(const u8* p)
 {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
-           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+    return (u32)p[0] | ((u32)p[1] << 8) |
+           ((u32)p[2] << 16) | ((u32)p[3] << 24);
 }
 
 /// `blk gpt <ctrl> <ns>` —— 打印整盘 GPT 的分区项（只读）。
@@ -272,7 +273,7 @@ void blk_gpt(const line_t* line, exec_log_slice& out)
                   "[ERROR] Usage: blk gpt <ctrl_index> <ns_index>\n");
         return;
     }
-    uint64_t ctrl_i = 0, ns_i = 0;
+    u64 ctrl_i = 0, ns_i = 0;
     if (!token_to_uint64(line->tokens[2], &ctrl_i) ||
         !token_to_uint64(line->tokens[3], &ns_i)) {
         out.print(klog::level::ERROR, "[ERROR] blk gpt: args must be numbers\n");
@@ -290,7 +291,7 @@ void blk_gpt(const line_t* line, exec_log_slice& out)
         return;
     }
 
-    for (uint32_t i = 0; i < t.count; ++i) {
+    for (u32 i = 0; i < t.count; ++i) {
         const kblk::gpt::entry& e = t.entries[i];
         char guid[37];
         guid_to_text(e.type_guid, guid);
@@ -313,7 +314,7 @@ void blk_swap(const line_t* line, exec_log_slice& out)
                   "[ERROR] Usage: blk swap <ctrl_index> <ns_index> <first_lba>\n");
         return;
     }
-    uint64_t ctrl_i = 0, ns_i = 0, first = 0;
+    u64 ctrl_i = 0, ns_i = 0, first = 0;
     if (!token_to_uint64(line->tokens[2], &ctrl_i) ||
         !token_to_uint64(line->tokens[3], &ns_i) ||
         !token_to_uint64(line->tokens[4], &first)) {
@@ -329,10 +330,10 @@ void blk_swap(const line_t* line, exec_log_slice& out)
     }
 
     // 512e 盘 = 8 个 LBA，4Kn 盘 = 1 个 LBA；按逻辑块换算凑够 >= 4096 字节。
-    const uint64_t count = (kSwapProbeBytes + lim.logical_block_size - 1) /
+    const u64 count = (kSwapProbeBytes + lim.logical_block_size - 1) /
                            lim.logical_block_size;
-    const uint64_t bytes = count * (uint64_t)lim.logical_block_size;
-    const uint64_t alloc_bytes = ((bytes + kPageBytes - 1) / kPageBytes) * kPageBytes;
+    const u64 bytes = count * (u64)lim.logical_block_size;
+    const u64 alloc_bytes = ((bytes + kPageBytes - 1) / kPageBytes) * kPageBytes;
 
     phyaddr_t pa = 0;
     int alloc_rc = FreePagesAllocator::alloc(alloc_bytes, BUDDY_ALLOC_DEFAULT_FLAG, page_state_t::kernel_pinned, &pa);
@@ -350,8 +351,8 @@ void blk_swap(const line_t* line, exec_log_slice& out)
         return;
     }
 
-    const uint8_t* buf = (const uint8_t*)PHYACC_VA(pa);
-    const uint32_t version = swap_header::le32(buf + kSwapVersionOffset);
+    const u8* buf = (const u8*)PHYACC_VA(pa);
+    const u32 version = swap_header::le32(buf + kSwapVersionOffset);
     if (!swap_header::is_linux_swap_signature(buf, kSwapProbeBytes)) {
         out.print(klog::level::ERROR,
                   "not a linux swap: magic=%s version=%u (lba=%llu)\n",
@@ -362,10 +363,10 @@ void blk_swap(const line_t* line, exec_log_slice& out)
         return;
     }
 
-    const uint64_t last_page = swap_header::le32(buf + kSwapLastPageOffset);
+    const u64 last_page = swap_header::le32(buf + kSwapLastPageOffset);
     char uuid[33];
     static const char hex[] = "0123456789abcdef";
-    for (uint32_t i = 0; i < 16; ++i) {
+    for (u32 i = 0; i < 16; ++i) {
         uuid[i * 2]     = hex[(buf[kSwapUuidOffset + i] >> 4) & 0xF];
         uuid[i * 2 + 1] = hex[buf[kSwapUuidOffset + i] & 0xF];
     }
@@ -393,18 +394,18 @@ void blk_swap(const line_t* line, exec_log_slice& out)
 // 缓冲区复用规则：读原始内容 → 原地填图案 → 写 → 回读进同一缓冲 → 逐字节比对。
 // 这样「原始内容」只在第一次读后打印，之后缓冲被覆盖是有意的（省一次页分配）。
 
-constexpr uint64_t kWtMaxLbas = 64;   ///< 单次写上限（LBA 数）；与 blk rd 的读上限对齐
+constexpr u64 kWtMaxLbas = 64;   ///< 单次写上限（LBA 数）；与 blk rd 的读上限对齐
 /// 图案：15 字节（sizeof 含 NUL），循环填满目标区间。任务书写的「16 字节」按
 /// 字面串长度落地 —— 汇总行要求的 pattern hex 就是这 15 字节的 30 个字符。
 constexpr char     kWtPattern[] = "SPARROWOS-BLK01";
-constexpr uint32_t kWtPatternBytes = sizeof(kWtPattern) - 1;
+constexpr u32 kWtPatternBytes = sizeof(kWtPattern) - 1;
 
 /// 字节序列 → 大写十六进制（out 需 2*n+1 字节）。返回写出的字符数。
-uint32_t bytes_to_hex_upper(const uint8_t* p, uint32_t n, char* out)
+u32 bytes_to_hex_upper(const u8* p, u32 n, char* out)
 {
     static const char kHex[] = "0123456789ABCDEF";
-    uint32_t k = 0;
-    for (uint32_t i = 0; i < n; ++i) {
+    u32 k = 0;
+    for (u32 i = 0; i < n; ++i) {
         out[k++] = kHex[(p[i] >> 4) & 0xF];
         out[k++] = kHex[p[i] & 0xF];
     }
@@ -417,16 +418,16 @@ uint32_t bytes_to_hex_upper(const uint8_t* p, uint32_t n, char* out)
 struct swap_probe_t {
     bool     ok;
     bool     magic;
-    uint32_t version;
+    u32 version;
 };
 
-swap_probe_t probe_swap_header(kblk::block_device& dev, uint64_t first_lba,
-                               uint32_t lbs, exec_log_slice& out, const char* who)
+swap_probe_t probe_swap_header(kblk::block_device& dev, u64 first_lba,
+                               u32 lbs, exec_log_slice& out, const char* who)
 {
     swap_probe_t r{false, false, 0};
-    const uint64_t count = (kSwapProbeBytes + lbs - 1) / lbs;
-    const uint64_t bytes = count * (uint64_t)lbs;
-    const uint64_t alloc_bytes = ((bytes + kPageBytes - 1) / kPageBytes) * kPageBytes;
+    const u64 count = (kSwapProbeBytes + lbs - 1) / lbs;
+    const u64 bytes = count * (u64)lbs;
+    const u64 alloc_bytes = ((bytes + kPageBytes - 1) / kPageBytes) * kPageBytes;
 
     phyaddr_t pa = 0;
     int alloc_rc = FreePagesAllocator::alloc(alloc_bytes, BUDDY_ALLOC_DEFAULT_FLAG, page_state_t::kernel_pinned, &pa);
@@ -443,7 +444,7 @@ swap_probe_t probe_swap_header(kblk::block_device& dev, uint64_t first_lba,
         return r;
     }
 
-    const uint8_t* buf = (const uint8_t*)PHYACC_VA(pa);
+    const u8* buf = (const u8*)PHYACC_VA(pa);
     r.ok = true;
     r.magic = swap_header::is_linux_swap_signature(buf, kSwapProbeBytes);
     r.version = swap_header::le32(buf + kSwapVersionOffset);
@@ -460,7 +461,7 @@ void blk_wt(const line_t* line, exec_log_slice& out)
                   "<rel_lba> <count>\n");
         return;
     }
-    uint64_t ctrl_i = 0, ns_i = 0, part_first = 0, rel = 0, count = 0;
+    u64 ctrl_i = 0, ns_i = 0, part_first = 0, rel = 0, count = 0;
     if (!token_to_uint64(line->tokens[2], &ctrl_i) ||
         !token_to_uint64(line->tokens[3], &ns_i) ||
         !token_to_uint64(line->tokens[4], &part_first) ||
@@ -483,7 +484,7 @@ void blk_wt(const line_t* line, exec_log_slice& out)
         out.print(klog::level::ERROR, "[ERROR] blk wt: device not ready (lbs=0)\n");
         return;
     }
-    const uint32_t lbs = lim.logical_block_size;
+    const u32 lbs = lim.logical_block_size;
     kblk::block_device dev = d->whole();
 
     // ── 安全门 ①：分区首部必须是 Linux swap 头 ──
@@ -506,8 +507,8 @@ void blk_wt(const line_t* line, exec_log_slice& out)
                   kblk::status_name(gst), t.why != nullptr ? t.why : "-");
         return;
     }
-    uint64_t part_lbas = 0;
-    for (uint32_t i = 0; i < t.count; ++i) {
+    u64 part_lbas = 0;
+    for (u32 i = 0; i < t.count; ++i) {
         if (t.entries[i].first_lba != part_first) continue;
         if (t.entries[i].last_lba < part_first) break;   // 坏项：区间反向
         part_lbas = t.entries[i].last_lba - part_first + 1;
@@ -521,7 +522,7 @@ void blk_wt(const line_t* line, exec_log_slice& out)
     }
 
     // ── 安全门 ③：首 4096 字节是 swap 头，永不写 ──
-    if (rel > (~(uint64_t)0) / (uint64_t)lbs || rel * (uint64_t)lbs < kSwapProbeBytes) {
+    if (rel > (~(u64)0) / (u64)lbs || rel * (u64)lbs < kSwapProbeBytes) {
         out.print(klog::level::ERROR,
                   "[ERROR] blk wt: refused: rel_lba=%llu lands inside the first "
                   "4096 bytes (swap header)\n", (unsigned long long)rel);
@@ -535,7 +536,7 @@ void blk_wt(const line_t* line, exec_log_slice& out)
                   (unsigned long long)part_lbas);
         return;
     }
-    const uint64_t abs_lba = part_first + rel;
+    const u64 abs_lba = part_first + rel;
     // ── 安全门 ⑤：绝对区间不越出 gendisk 容量 ──
     if (abs_lba + count > d->capacity_lbas()) {
         out.print(klog::level::ERROR,
@@ -551,8 +552,8 @@ void blk_wt(const line_t* line, exec_log_slice& out)
         return;
     }
 
-    const uint64_t bytes = count * (uint64_t)lbs;
-    const uint64_t alloc_bytes = ((bytes + kPageBytes - 1) / kPageBytes) * kPageBytes;
+    const u64 bytes = count * (u64)lbs;
+    const u64 alloc_bytes = ((bytes + kPageBytes - 1) / kPageBytes) * kPageBytes;
     phyaddr_t pa = 0;
     int alloc_rc = FreePagesAllocator::alloc(alloc_bytes, BUDDY_ALLOC_DEFAULT_FLAG, page_state_t::kernel_pinned, &pa);
     if (pa == 0 || alloc_rc < 0) {
@@ -561,7 +562,7 @@ void blk_wt(const line_t* line, exec_log_slice& out)
                   (unsigned long long)alloc_bytes);
         return;
     }
-    uint8_t* buf = (uint8_t*)PHYACC_VA(pa);
+    u8* buf = (u8*)PHYACC_VA(pa);
 
     // ── 步骤 2：先读原始内容（写前证据：必须与图案不同）──
     kblk::status st = dev.read(abs_lba, count, kblk::pbuf_t{pa, bytes});
@@ -580,16 +581,16 @@ void blk_wt(const line_t* line, exec_log_slice& out)
               (unsigned)lbs, (unsigned long long)bytes);
 
     char hex[2 * 64 + 1];
-    const uint32_t dump = (bytes < 32u) ? (uint32_t)bytes : 32u;
+    const u32 dump = (bytes < 32u) ? (u32)bytes : 32u;
     bytes_to_hex_upper(buf, dump, hex);
     out.print(klog::level::INFO, "original: %s\n", hex);
 
     // ── 步骤 3：构造图案（循环填满 count*lbs 字节）──
-    for (uint64_t i = 0; i < bytes; ++i) {
-        buf[i] = (uint8_t)kWtPattern[i % kWtPatternBytes];
+    for (u64 i = 0; i < bytes; ++i) {
+        buf[i] = (u8)kWtPattern[i % kWtPatternBytes];
     }
     char phex[2 * kWtPatternBytes + 1];
-    bytes_to_hex_upper((const uint8_t*)kWtPattern, kWtPatternBytes, phex);
+    bytes_to_hex_upper((const u8*)kWtPattern, kWtPatternBytes, phex);
     out.print(klog::level::INFO, "pattern: %s (len=%u, repeated)\n",
               phex, (unsigned)kWtPatternBytes);
 
@@ -613,10 +614,10 @@ void blk_wt(const line_t* line, exec_log_slice& out)
     bytes_to_hex_upper(buf, dump, hex);
     out.print(klog::level::INFO, "readback: %s\n", hex);
 
-    const uint64_t kNone = ~(uint64_t)0;
-    uint64_t bad = kNone;
-    for (uint64_t i = 0; i < bytes; ++i) {
-        if (buf[i] != (uint8_t)kWtPattern[i % kWtPatternBytes]) { bad = i; break; }
+    const u64 kNone = ~(u64)0;
+    u64 bad = kNone;
+    for (u64 i = 0; i < bytes; ++i) {
+        if (buf[i] != (u8)kWtPattern[i % kWtPatternBytes]) { bad = i; break; }
     }
     if (bad == kNone) {
         out.print(klog::level::INFO, "verify=PASS\n");

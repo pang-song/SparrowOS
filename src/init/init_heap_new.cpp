@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "init/init_heap_v3.h"
 #include <cstddef>
 
@@ -22,14 +23,14 @@ init_heap g_init_heap;
 
 void* operator new(size_t size)
 {
-    void* p = g_init_heap.alloc((uint32_t)size);
+    void* p = g_init_heap.alloc((u32)size);
     if (!p) __builtin_trap();
     return p;
 }
 
 void* operator new(size_t size, alloc_flags_t flags)
 {
-    void* p = g_init_heap.alloc((uint32_t)size, flags);
+    void* p = g_init_heap.alloc((u32)size, flags);
     if (!p) __builtin_trap();
     return p;
 }

@@ -19,7 +19,7 @@
  *
  * 纪律：只读，绝不写；不解析保护 MBR；名字解码失败不丢条目（诊断字段）。
  */
-#include <cstdint>
+#include "abi/base_types.h"
 
 #include "block_device.hpp"
 
@@ -27,37 +27,37 @@ namespace kblk {
 namespace gpt {
 
 /// 最多收集多少个非空分区项；超出的只计入 total。
-inline constexpr uint32_t MAX_ENTRIES = 16;
+inline constexpr u32 MAX_ENTRIES = 16;
 /// GPT 头最小字节数（UEFI 2.x）。
-inline constexpr uint32_t HEADER_MIN_BYTES = 92;
+inline constexpr u32 HEADER_MIN_BYTES = 92;
 /// 单个分区项的字节上限（128 * 2^n 的常见上界，再大视为损坏）。
-inline constexpr uint32_t ENTRY_MAX_BYTES = 1024;
+inline constexpr u32 ENTRY_MAX_BYTES = 1024;
 /// 分区项数上限（任务口径：按 128 处理）。
-inline constexpr uint32_t ENTRY_MAX_COUNT = 128;
+inline constexpr u32 ENTRY_MAX_COUNT = 128;
 /// 名字缓冲（UTF-8，含 NUL）。
-inline constexpr uint32_t NAME_BYTES = 64;
+inline constexpr u32 NAME_BYTES = 64;
 
 struct entry {
-    uint8_t  type_guid[16];
-    uint8_t  part_guid[16];
-    uint64_t first_lba;   ///< 设备绝对 LBA（闭区间起点）
-    uint64_t last_lba;    ///< 设备绝对 LBA（闭区间终点）
-    uint32_t index;       ///< GPT 项序号（1 基）
+    u8  type_guid[16];
+    u8  part_guid[16];
+    u64 first_lba;   ///< 设备绝对 LBA（闭区间起点）
+    u64 last_lba;    ///< 设备绝对 LBA（闭区间终点）
+    u32 index;       ///< GPT 项序号（1 基）
     char     name[NAME_BYTES];
 };
 
 struct table {
     entry    entries[MAX_ENTRIES] = {};
-    uint32_t count = 0;   ///< entries 中有效项数量（<= MAX_ENTRIES）
-    uint32_t total = 0;   ///< 头里声明的项总数（诊断用）
+    u32 count = 0;   ///< entries 中有效项数量（<= MAX_ENTRIES）
+    u32 total = 0;   ///< 头里声明的项总数（诊断用）
     /// 失败原因（静态字面量，仅供日志；成功时为 nullptr）。
     const char* why = nullptr;
 };
 
 namespace detail {
 /// 内部：UTF-16LE → UTF-8（实现见 gpt_name.cpp）。截断到 cap-1 字节并 NUL 结尾。
-void utf16le_to_utf8(const uint8_t* raw, uint32_t raw_bytes,
-                     char* out, uint32_t cap);
+void utf16le_to_utf8(const u8* raw, u32 raw_bytes,
+                     char* out, u32 cap);
 } // namespace detail
 
 /**

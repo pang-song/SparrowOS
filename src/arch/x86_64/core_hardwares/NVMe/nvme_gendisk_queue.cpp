@@ -18,6 +18,7 @@
  * discard / write_zeroes 本轮返回 rejected（占位）：下一轮接 io_fdw.cpp 的
  * DSM / WriteZeroes 命令构造，届时把 range 拆成命令同在这里做。
  */
+#include "abi/base_types.h"
 #include "nvme_gendisk.h"
 #include <arch/x86_64/core_hardwares/NVMe/cmd_build.h>
 
@@ -28,7 +29,7 @@ kblk::issue_result NVMe_gendisk::try_queue_one(kblk::bio& b, kblk::piece& p)
     if (ctrl_ == nullptr || ctrl_->get_state() != NVMe::CTRL_READY)
         return kblk::issue_result::rejected;
 
-    const uint16_t qid = pick_qid();
+    const u16 qid = pick_qid();
     if (qid == 0 || qid >= ctrl_->sq_count)
         return kblk::issue_result::rejected;   // 没有 I/O 队列可用
 
@@ -41,25 +42,25 @@ kblk::issue_result NVMe_gendisk::try_queue_one(kblk::bio& b, kblk::piece& p)
         // 无数据命令：count == 0、无 PRP（块层分片时保证 count == 0）。
         cmd = NVMe::cmd::flush(nsid_);
     } else if (o == kblk::op::read || o == kblk::op::write) {
-        const uint32_t lbs = lim_.logical_block_size;
+        const u32 lbs = lim_.logical_block_size;
         if (lbs == 0 || p.count == 0) return kblk::issue_result::rejected;
         if (p.lba < b.disk_lba()) return kblk::issue_result::rejected;
 
-        const uint64_t bytes = (uint64_t)p.count * lbs;
+        const u64 bytes = (u64)p.count * lbs;
         if (lim_.max_hw_bytes == 0 || bytes > lim_.max_hw_bytes)
             return kblk::issue_result::rejected;
-        if ((uint64_t)(p.count - 1) > 0xFFFFu)   // NLB 是 16-bit (0's based)
+        if ((u64)(p.count - 1) > 0xFFFFu)   // NLB 是 16-bit (0's based)
             return kblk::issue_result::rejected;
 
         // 本片数据段 = 片起点相对 bio 起点的偏移（块层契约，见 piece 注释）。
-        const uint64_t off_bytes = (p.lba - b.disk_lba()) * lbs;
-        const uint64_t pbase     = b.buffer().pbase + off_bytes;
+        const u64 off_bytes = (p.lba - b.disk_lba()) * lbs;
+        const u64 pbase     = b.buffer().pbase + off_bytes;
 
-        const uint32_t mps_shift = mps_shift_;
-        const uint64_t mps       = 1ull << mps_shift;
+        const u32 mps_shift = mps_shift_;
+        const u64 mps       = 1ull << mps_shift;
         if ((pbase & (mps - 1)) != 0) return kblk::issue_result::rejected;
 
-        const uint32_t pages = (uint32_t)((bytes + mps - 1) >> mps_shift);
+        const u32 pages = (u32)((bytes + mps - 1) >> mps_shift);
         const int prp_rc = build_PRP_root(pbase, pages, mps_shift, &prp);
         if (prp_rc < 0) {
             // build 失败时 root 里没有已分配的 List 页（见 PRPs.cpp）。
@@ -67,17 +68,17 @@ kblk::issue_result NVMe_gendisk::try_queue_one(kblk::bio& b, kblk::piece& p)
         }
 
         if (o == kblk::op::read)
-            cmd = NVMe::cmd::read(nsid_, p.lba, (uint16_t)(p.count - 1),
+            cmd = NVMe::cmd::read(nsid_, p.lba, (u16)(p.count - 1),
                                   prp.prp1, prp.prp2);
         else
-            cmd = NVMe::cmd::write(nsid_, p.lba, (uint16_t)(p.count - 1),
+            cmd = NVMe::cmd::write(nsid_, p.lba, (u16)(p.count - 1),
                                    prp.prp1, prp.prp2);
     } else {
         // discard / write_zeroes：下一轮接 io_fdw 的 DSM / WriteZeroes。
         return kblk::issue_result::rejected;
     }
 
-    uint16_t slot = NVMe::cid_invalid;
+    u16 slot = NVMe::cid_invalid;
     if (!ctrl_->try_cmd_submit(qid, cmd, slot)) {
         // 队列满：本片未投出 → PRP 立刻归还，piece 一个字段都不改。
         (void)destroy_PRP_root(prp, mps_shift_);
@@ -85,7 +86,7 @@ kblk::issue_result NVMe_gendisk::try_queue_one(kblk::bio& b, kblk::piece& p)
     }
 
     // 提交已生效：PRP 从此由 SQ 槽位持有，直到 try_reap 结案。
-    ctrl_->prp_table[(uint32_t)qid * NVMe_Controller::DEFAULT_IO_SQ_ENTRY_COUNT + slot] = prp;
-    p.cid = ((uint32_t)qid << 16) | (uint32_t)slot;
+    ctrl_->prp_table[(u32)qid * NVMe_Controller::DEFAULT_IO_SQ_ENTRY_COUNT + slot] = prp;
+    p.cid = ((u32)qid << 16) | (u32)slot;
     return kblk::issue_result::ok;
 }

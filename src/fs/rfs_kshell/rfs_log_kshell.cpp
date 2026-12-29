@@ -28,6 +28,7 @@
  *   [INFO] kglog: ok path=%s bytes=%llu records=%llu
  *   [ERROR] kglog: reason=%s detail=%s
  */
+#include "abi/base_types.h"
 #include <cerrno>
 #include "shell/kshell_v2.h"
 #include "log/exec_log_slice.h"
@@ -47,14 +48,14 @@ namespace {
 using namespace rfs_log;
 using namespace rfs_trimmed;
 
-void fmt_text(char* dst, uint32_t cap, const char* fmt, ...)
+void fmt_text(char* dst, u32 cap, const char* fmt, ...)
 {
     if (dst == nullptr || cap == 0) return;
     va_list ap;
     va_start(ap, fmt);
-    const uint64_t packed = klog::vprintkv2(fmt, ap, dst, cap);
+    const u64 packed = klog::vprintkv2(fmt, ap, dst, cap);
     va_end(ap);
-    uint32_t n = (uint32_t)(packed & 0xFFFFFFFFull);
+    u32 n = (u32)(packed & 0xFFFFFFFFull);
     if (n >= cap) n = cap - 1;
     dst[n] = '\0';
 }
@@ -178,7 +179,7 @@ int cmd_log(const line_t* line, exec_log_slice& out)
     }
 
     const token_t& sub = line->tokens[1];
-    const uint32_t n = (uint32_t)strlen_in_kernel("status");
+    const u32 n = (u32)strlen_in_kernel("status");
     const bool is_status = sub.len == n &&
                            strncmp_in_kernel(sub.str, "status", n) == 0;
     const bool is_mount = sub.len == 5 &&
@@ -293,7 +294,7 @@ int cmd_reset(const line_t* line, exec_log_slice& out)
     }
 
     const char* lines[6];
-    uint32_t n = 0;
+    u32 n = 0;
     lines[n++] = "RESET: kshell log finalize";
     lines[n++] = l_state;
     lines[n++] = l_file;
@@ -302,8 +303,8 @@ int cmd_reset(const line_t* line, exec_log_slice& out)
     lines[n++] = "reset path: 0xCF9 -> i8042 0xFE -> triple fault";
 
 #ifdef KERNEL_MODE
-    for (uint32_t i = 0; i < n; ++i) {
-        polling_puts(lines[i], (uint32_t)strlen_in_kernel(lines[i]));
+    for (u32 i = 0; i < n; ++i) {
+        polling_puts(lines[i], (u32)strlen_in_kernel(lines[i]));
         polling_puts("\r\n", 2);
     }
 #endif

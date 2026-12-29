@@ -1,5 +1,5 @@
 #pragma once
-#include "stdint.h"
+#include "abi/base_types.h"
 #include "arch/x86_64/core_hardwares/primitive_gop_types.h"
 
 // ════════════════════════════════════════════════════════════════
@@ -12,11 +12,11 @@
 class InitGop {
 public: 
     struct Info {
-        uint32_t width;
-        uint32_t height;
-        uint32_t pitch_pixels;
-        uint32_t format;
-        uint32_t fb_bytes;
+        u32 width;
+        u32 height;
+        u32 pitch_pixels;
+        u32 format;
+        u32 fb_bytes;
         uintptr_t fb_paddr;
         uintptr_t fb_vaddr;
     };
@@ -32,12 +32,12 @@ public:
     static void Flush();
     static void FlushRect(Vec2i pos, Vec2i size);
 
-    static void PutPixelUnsafe(Vec2i pos, uint32_t color);
-    static void PutPixel(Vec2i pos, uint32_t color);
-    static void DrawHLine(Vec2i pos, int len, uint32_t color);
-    static void DrawVLine(Vec2i pos, int len, uint32_t color);
-    static void FillRect(Vec2i pos, Vec2i size, uint32_t color);
-    static void MoveUp(Vec2i pos, Vec2i size, int dy, uint32_t fill_color);
+    static void PutPixelUnsafe(Vec2i pos, u32 color);
+    static void PutPixel(Vec2i pos, u32 color);
+    static void DrawHLine(Vec2i pos, int len, u32 color);
+    static void DrawVLine(Vec2i pos, int len, u32 color);
+    static void FillRect(Vec2i pos, Vec2i size, u32 color);
+    static void MoveUp(Vec2i pos, Vec2i size, int dy, u32 fill_color);
     static void Blit(Vec2i pos, const GfxImage* img);
     
 private:

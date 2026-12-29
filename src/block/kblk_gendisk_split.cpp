@@ -14,6 +14,7 @@
  *   · 片数组分配失败 → no_resource，且 piece_count_ == 0、pieces_ == nullptr
  *     （一片都没投，调用方按自己的窗口分次发）。
  */
+#include "abi/base_types.h"
 #include "block_device.hpp"
 
 namespace kblk {
@@ -36,29 +37,29 @@ status gendisk::split(bio& b) {
     }
     if (b.count_ == 0) return status::ok; // 空操作：0 片、0 条命令
 
-    const uint64_t lbs = L.logical_block_size;
+    const u64 lbs = L.logical_block_size;
     // max_hw_bytes == 0 表示该设备不能做数据 IO（单命令上限不足 1 块同理）
     if (L.max_hw_bytes < lbs) return status::unsupported;
-    uint64_t max_blocks = L.max_hw_bytes / lbs;
+    u64 max_blocks = L.max_hw_bytes / lbs;
 
     if (L.dma_alignment > lbs) {
-        uint64_t align_blocks = L.dma_alignment / lbs;
+        u64 align_blocks = L.dma_alignment / lbs;
         if (align_blocks > 1) {
-            uint64_t rounded = (max_blocks / align_blocks) * align_blocks;
+            u64 rounded = (max_blocks / align_blocks) * align_blocks;
             // 退化配置（max_hw_bytes < dma_alignment）取不到整倍数：
             // 硬件上限优先，放弃对齐取整。
             if (rounded > 0) max_blocks = rounded;
         }
     }
 
-    uint64_t n64 = (b.count_ + max_blocks - 1) / max_blocks; // ceil
+    u64 n64 = (b.count_ + max_blocks - 1) / max_blocks; // ceil
     if (n64 > 0xFFFFFFFFull) return status::no_resource;     // 片数放不进 uint32
-    uint32_t n = (uint32_t)n64;
+    u32 n = (u32)n64;
 
     if (n == 1) { // 单片内联，零分配
         b.single_ = piece{};
         b.single_.lba = b.disk_lba_;
-        b.single_.count = (uint32_t)b.count_;
+        b.single_.count = (u32)b.count_;
         b.piece_count_ = 1;
         return status::ok;
     }
@@ -69,11 +70,11 @@ status gendisk::split(bio& b) {
         b.pieces_ = nullptr;
         return status::no_resource;
     }
-    for (uint32_t i = 0; i < n; i++) {
-        uint64_t off = (uint64_t)i * max_blocks;
-        uint64_t remain = b.count_ - off;
+    for (u32 i = 0; i < n; i++) {
+        u64 off = (u64)i * max_blocks;
+        u64 remain = b.count_ - off;
         arr[i].lba = b.disk_lba_ + off;
-        arr[i].count = (uint32_t)(remain > max_blocks ? max_blocks : remain);
+        arr[i].count = (u32)(remain > max_blocks ? max_blocks : remain);
     }
     b.pieces_ = arr;
     b.owns_pieces_ = true;

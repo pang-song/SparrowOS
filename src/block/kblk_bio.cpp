@@ -7,14 +7,15 @@
  *   · 未分片时片内联在 bio 里（single_，零分配），分片才 new piece[]；
  *   · submit()/wait() 的返回值记进 result_（首错保留）。
  */
+#include "abi/base_types.h"
 #include "block_device.hpp"
 
 namespace kblk {
 
-bio::bio(block_device& dev, op o, uint64_t lba, uint64_t count, pbuf_t buf)
+bio::bio(block_device& dev, op o, u64 lba, u64 count, pbuf_t buf)
     : dev_(&dev), op_(o), lba_(lba), disk_lba_(lba), count_(count), buf_(buf) {}
 
-bio::bio(block_device& dev, op o, uint64_t lba, uint64_t count)
+bio::bio(block_device& dev, op o, u64 lba, u64 count)
     : dev_(&dev), op_(o), lba_(lba), disk_lba_(lba), count_(count) {}
 
 bio::~bio() {

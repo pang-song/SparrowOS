@@ -46,6 +46,7 @@
 // 工程纪律：业务代码不碰模块错误树——本文件不定义任何错误枚举。
 // ============================================================================
 
+#include "abi/base_types.h"
 #include "init/kernel_mmu.h"
 #include "arch/x86_64/abi/pgtable45.h"   // PageTableEntryUnion（x86-64 四级页表项）
 
@@ -63,7 +64,7 @@
  */
 cache_table_idx_struct_t cache_strategy_to_idx(cache_strategy_t cache_strategy)
 {
-    uint8_t i = 0;
+    u8 i = 0;
     for (; i < 8; i++) {
         if (cache_strategy == DEFAULT_PAT_CONFIG.mapped_entry[i]) {
             break;
@@ -73,9 +74,9 @@ cache_table_idx_struct_t cache_strategy_to_idx(cache_strategy_t cache_strategy)
         i = 0;
     }
     cache_table_idx_struct_t result = {
-        .PWT = (uint8_t)(i & 1),
-        .PCD = (uint8_t)((i >> 1) & 1),
-        .PAT = (uint8_t)((i >> 2) & 1)
+        .PWT = (u8)(i & 1),
+        .PCD = (u8)((i >> 1) & 1),
+        .PAT = (u8)((i >> 2) & 1)
     };
     return result;
 }
@@ -85,19 +86,19 @@ cache_table_idx_struct_t cache_strategy_to_idx(cache_strategy_t cache_strategy)
 // ─────────────────────────────────────────────────────────────
 namespace {
 
-constexpr uint64_t VA48_MASK      = 0x0000FFFFFFFFFFFFULL;
-constexpr uint64_t VA_HIGH_PREFIX = 0xFFFF000000000000ULL;
+constexpr u64 VA48_MASK      = 0x0000FFFFFFFFFFFFULL;
+constexpr u64 VA_HIGH_PREFIX = 0xFFFF000000000000ULL;
 // CR3 读回时只留物理基址：屏蔽 bit63（no-flush，PCID 下才有意义）与低 12 位（PCID）
-constexpr uint64_t CR3_BASE_MASK  = 0x000FFFFFFFFFF000ULL;
+constexpr u64 CR3_BASE_MASK  = 0x000FFFFFFFFFF000ULL;
 
-constexpr uint64_t PAGE_BYTES = 0x1000ULL;
-constexpr uint64_t PM2MB      = 0x200000ULL;
-constexpr uint64_t PM1GB      = 0x40000000ULL;
+constexpr u64 PAGE_BYTES = 0x1000ULL;
+constexpr u64 PM2MB      = 0x200000ULL;
+constexpr u64 PM1GB      = 0x40000000ULL;
 
 // PGLV4 canonical：bit63:48 必须是 bit47 的符号扩展
 inline bool va_canonical(vaddr_t v)
 {
-    const uint64_t s = v >> 47;
+    const u64 s = v >> 47;
     return s == 0 || s == 0x1FFFFULL;
 }
 
@@ -105,10 +106,10 @@ inline bool va_canonical(vaddr_t v)
 // 为什么需要：高半区 raw 是 0xFFFF8... 起的大数，直接拿 raw 与"2^48 形式的上界"
 // 比较会全错（符号扩展后的地址空间不是单调整数）；mask 到 48 bit 后全域连续，
 // 区间运算不会绕回。锚点/槽号/arena 的一切算术都在这个域里做。
-inline uint64_t va_to48(vaddr_t v) { return v & VA48_MASK; }
+inline u64 va_to48(vaddr_t v) { return v & VA48_MASK; }
 
 // 48-bit 数值域 → canonical raw（bit47=1 时符号扩展回高半区）
-inline vaddr_t va_from48(uint64_t n)
+inline vaddr_t va_from48(u64 n)
 {
     return (n & (1ULL << 47)) ? (n | VA_HIGH_PREFIX) : n;
 }
@@ -116,7 +117,7 @@ inline vaddr_t va_from48(uint64_t n)
 // exclusive 上界 → 48-bit 数值域。
 // 设计约定允许 limit == 2^48（T2 模板里 P3.set_arena(top, 0x1_0000_0000_0000)），
 // 它本身不是 canonical 地址（bit48=1 而 bit47=0），直接 va_to48 会截成 0，故单列。
-inline bool va_limit_to48(vaddr_t limit, uint64_t* out)
+inline bool va_limit_to48(vaddr_t limit, u64* out)
 {
     if (limit == (1ULL << 48)) { *out = 1ULL << 48; return true; }
     // 2^47（= 128T，低半/高半分界）同理：它本身不是 canonical 地址，但作为
@@ -131,17 +132,17 @@ inline bool va_limit_to48(vaddr_t limit, uint64_t* out)
 // 用槽号判定而不是裸字节比较——理由同 va_to48；另外顺手把
 // "end48 撞到 2^48" 的病态区间挡掉：raw 端点会绕回 0，vm_interval::to_pages_info
 // 会算出空结果（静默不映射却入账），v1 直接拒绝。
-inline bool range_in_slots(uint16_t slot_lo, uint16_t slot_hi,
-                           vaddr_t base, uint64_t bytes)
+inline bool range_in_slots(u16 slot_lo, u16 slot_hi,
+                           vaddr_t base, u64 bytes)
 {
     if (bytes == 0) return false;
     if (!va_canonical(base)) return false;
     if ((base & (PAGE_BYTES - 1)) != 0) return false;
-    const uint64_t lo48 = va_to48(base);
-    const uint64_t end48 = lo48 + bytes;
+    const u64 lo48 = va_to48(base);
+    const u64 end48 = lo48 + bytes;
     if (end48 >= (1ULL << 48)) return false;
-    const uint16_t s = (uint16_t)((lo48 >> 39) & 0x1FF);
-    const uint16_t e = (uint16_t)(((end48 - 1) >> 39) & 0x1FF);
+    const u16 s = (u16)((lo48 >> 39) & 0x1FF);
+    const u16 e = (u16)(((end48 - 1) >> 39) & 0x1FF);
     return s >= slot_lo && e <= slot_hi;
 }
 
@@ -194,7 +195,7 @@ phyaddr_t pgtable_page_new(const mmu_platform* plat)
         return 0;
     const phyaddr_t p = plat->alloc_page(plat->ctx);
     if (p == 0) return 0;
-    uint64_t* e = reinterpret_cast<uint64_t*>(plat->pa_to_va(plat->ctx, p));
+    u64* e = reinterpret_cast<u64*>(plat->pa_to_va(plat->ctx, p));
     if (e == nullptr) return 0;
     for (int i = 0; i < 512; i++) e[i] = 0;
     return p;
@@ -235,7 +236,7 @@ inline void tlb_invlpg(vaddr_t va)
  * 决定，与 legacy 实现一致。
  */
 loc_code_t leaf_place(const mmu_platform* plat, phyaddr_t pml4_pa, vaddr_t va,
-                      phyaddr_t pa, uint64_t psize, const pgaccess& acc)
+                      phyaddr_t pa, u64 psize, const pgaccess& acc)
 {
     if (psize != PAGE_BYTES && psize != PM2MB && psize != PM1GB) return SRC_LOC();
     if (plat == nullptr) return SRC_LOC();
@@ -243,7 +244,7 @@ loc_code_t leaf_place(const mmu_platform* plat, phyaddr_t pml4_pa, vaddr_t va,
 
     PageTableEntryUnion* const pml4 = pt_at(plat, pml4_pa);
     if (pml4 == nullptr) return SRC_LOC();
-    const uint32_t i4 = (uint32_t)((va >> 39) & 0x1FF);
+    const u32 i4 = (u32)((va >> 39) & 0x1FF);
     PageTableEntryUnion& pml4e = pml4[i4];
     if (!pml4e.pml4.present) {
         const phyaddr_t np = pgtable_page_new(plat);
@@ -255,7 +256,7 @@ loc_code_t leaf_place(const mmu_platform* plat, phyaddr_t pml4_pa, vaddr_t va,
         pml4e.pml4.pdpte_addr = np >> 12;
     }
     PageTableEntryUnion* const pdpt = pt_at(plat, pml4e.pml4.pdpte_addr << 12);
-    const uint32_t i3 = (uint32_t)((va >> 30) & 0x1FF);
+    const u32 i3 = (u32)((va >> 30) & 0x1FF);
     PageTableEntryUnion& pdpte = pdpt[i3];
 
     // ── 1GB 叶子：PDPTE 直接是叶子，不建 PD ──
@@ -290,7 +291,7 @@ loc_code_t leaf_place(const mmu_platform* plat, phyaddr_t pml4_pa, vaddr_t va,
         return SRC_LOC();       // 撞上已有的 1GB 大页
     }
     PageTableEntryUnion* const pd = pt_at(plat, pdpte.pdpte.PD_addr << 12);
-    const uint32_t i2 = (uint32_t)((va >> 21) & 0x1FF);
+    const u32 i2 = (u32)((va >> 21) & 0x1FF);
     PageTableEntryUnion& pde = pd[i2];
 
     // ── 2MB 叶子：PDE 直接是叶子，不建 PT ──
@@ -324,7 +325,7 @@ loc_code_t leaf_place(const mmu_platform* plat, phyaddr_t pml4_pa, vaddr_t va,
         return SRC_LOC();       // 撞上已有的 2MB 大页
     }
     PageTableEntryUnion* const pt = pt_at(plat, pde.pde.pt_addr << 12);
-    const uint32_t i1 = (uint32_t)((va >> 12) & 0x1FF);
+    const u32 i1 = (u32)((va >> 12) & 0x1FF);
     PageTableEntryUnion& pte = pt[i1];
     if (pte.raw != 0) return SRC_LOC();         // 该 4K 槽已被占
     pte.raw = 0;
@@ -354,23 +355,23 @@ loc_code_t leaf_place(const mmu_platform* plat, phyaddr_t pml4_pa, vaddr_t va,
  * 构建期回滚则必须回收空页表页，账本不留无主页。
  */
 bool range_walk_leaves(const mmu_platform* plat, phyaddr_t pml4_pa, vaddr_t base,
-                       uint64_t bytes, bool clear)
+                       u64 bytes, bool clear)
 {
     if (bytes == 0 || plat == nullptr) return false;
-    const uint64_t lo48 = va_to48(base);
-    const uint64_t hi48 = lo48 + bytes;
+    const u64 lo48 = va_to48(base);
+    const u64 hi48 = lo48 + bytes;
     PageTableEntryUnion* const pml4 = pt_at(plat, pml4_pa);
     if (pml4 == nullptr) return false;
 
-    const uint64_t w1g_lo = lo48 >> 30;
-    const uint64_t w1g_hi = (hi48 - 1) >> 30;
-    for (uint64_t w1g = w1g_lo; w1g <= w1g_hi; w1g++) {
-        const uint64_t w1g_base = w1g << 30;
-        const uint32_t i4 = (uint32_t)((w1g >> 9) & 0x1FF);
+    const u64 w1g_lo = lo48 >> 30;
+    const u64 w1g_hi = (hi48 - 1) >> 30;
+    for (u64 w1g = w1g_lo; w1g <= w1g_hi; w1g++) {
+        const u64 w1g_base = w1g << 30;
+        const u32 i4 = (u32)((w1g >> 9) & 0x1FF);
         PageTableEntryUnion& pml4e = pml4[i4];
         if (!pml4e.pml4.present) continue;
         PageTableEntryUnion* const pdpt = pt_at(plat, pml4e.pml4.pdpte_addr << 12);
-        PageTableEntryUnion& pdpte = pdpt[(uint32_t)(w1g & 0x1FF)];
+        PageTableEntryUnion& pdpte = pdpt[(u32)(w1g & 0x1FF)];
         // 非 present 的残留位不当叶子也不往下走（否则会拿垃圾地址当下级页表解引用）
         if (pdpte.raw != 0 && pdpte.pdpte.present) {
             if (pdpte.pdpte.large) {
@@ -381,14 +382,14 @@ bool range_walk_leaves(const mmu_platform* plat, phyaddr_t pml4_pa, vaddr_t base
                 pdpte.raw = 0;
             } else {
                 PageTableEntryUnion* const pd = pt_at(plat, pdpte.pdpte.PD_addr << 12);
-                const uint64_t seg_lo = (lo48 > w1g_base) ? lo48 : w1g_base;
-                const uint64_t seg_hi = (hi48 < w1g_base + PM1GB) ? hi48
+                const u64 seg_lo = (lo48 > w1g_base) ? lo48 : w1g_base;
+                const u64 seg_hi = (hi48 < w1g_base + PM1GB) ? hi48
                                                                   : w1g_base + PM1GB;
-                const uint64_t w2m_lo = seg_lo >> 21;
-                const uint64_t w2m_hi = (seg_hi - 1) >> 21;
-                for (uint64_t w2m = w2m_lo; w2m <= w2m_hi; w2m++) {
-                    const uint64_t w2m_base = w2m << 21;
-                    PageTableEntryUnion& pde = pd[(uint32_t)(w2m & 0x1FF)];
+                const u64 w2m_lo = seg_lo >> 21;
+                const u64 w2m_hi = (seg_hi - 1) >> 21;
+                for (u64 w2m = w2m_lo; w2m <= w2m_hi; w2m++) {
+                    const u64 w2m_base = w2m << 21;
+                    PageTableEntryUnion& pde = pd[(u32)(w2m & 0x1FF)];
                     if (pde.raw == 0 || !pde.pde.present) continue;
                     if (pde.pde2MB.large) {
                         if (!clear) return true;
@@ -397,11 +398,11 @@ bool range_walk_leaves(const mmu_platform* plat, phyaddr_t pml4_pa, vaddr_t base
                         continue;
                     }
                     PageTableEntryUnion* const pt = pt_at(plat, pde.pde.pt_addr << 12);
-                    const uint64_t pg_lo = (seg_lo > w2m_base) ? seg_lo : w2m_base;
-                    const uint64_t pg_hi = (seg_hi < w2m_base + PM2MB) ? seg_hi
+                    const u64 pg_lo = (seg_lo > w2m_base) ? seg_lo : w2m_base;
+                    const u64 pg_hi = (seg_hi < w2m_base + PM2MB) ? seg_hi
                                                                        : w2m_base + PM2MB;
-                    for (uint64_t a = pg_lo; a < pg_hi; a += PAGE_BYTES) {
-                        PageTableEntryUnion& pte = pt[(uint32_t)((a >> 12) & 0x1FF)];
+                    for (u64 a = pg_lo; a < pg_hi; a += PAGE_BYTES) {
+                        PageTableEntryUnion& pte = pt[(u32)((a >> 12) & 0x1FF)];
                         if (!pte.pte.present) continue;
                         if (!clear) return true;
                         tlb_invlpg(va_from48(a));
@@ -445,10 +446,10 @@ bool range_walk_leaves(const mmu_platform* plat, phyaddr_t pml4_pa, vaddr_t base
 // 高半区 raw 是 0xFFFF8... 的大数，raw 直接比会把"低半条目 vs 高半条目"排错序。
 int VM_desc_cmp(const vm_interval& a, const vm_interval& b)
 {
-    const uint64_t as = va_to48(a.vbase());
-    const uint64_t ae = as + a.byte_cnt();
-    const uint64_t bs = va_to48(b.vbase());
-    const uint64_t be = bs + b.byte_cnt();
+    const u64 as = va_to48(a.vbase());
+    const u64 ae = as + a.byte_cnt();
+    const u64 bs = va_to48(b.vbase());
+    const u64 be = bs + b.byte_cnt();
     if (as >= be) return 1;
     if (ae <= bs) return -1;
     return 0;
@@ -494,46 +495,46 @@ mmu_root::mmu_root(phyaddr_t pml4_pa, const mmu_platform* plat, loc_code_t* rc)
     // 之后任何 map 都可能踩到别人的页表；宁可现在就拒绝。
     PageTableEntryUnion* const pml4 = pt_at(plat, pml4_pa);
     if (pml4 == nullptr) { *rc = SRC_LOC(); return; }
-    for (uint32_t i = 256; i < 512; i++) {
+    for (u32 i = 256; i < 512; i++) {
         if (pml4[i].raw != 0) { *rc = SRC_LOC(); return; }
     }
     pml4_pa_ = pml4_pa;
 }
 
-loc_code_t mmu_root::mark_foreign(uint16_t s, uint16_t e)
+loc_code_t mmu_root::mark_foreign(u16 s, u16 e)
 {
     if (s > e || e >= MMU_PML4_SLOT_COUNT) return SRC_LOC();
-    for (uint32_t i = s; i <= e; i++) {
+    for (u32 i = s; i <= e; i++) {
         if (slots_[i] != slot_state::free) return SRC_LOC();   // 只接受"当前全 free"
     }
-    for (uint32_t i = s; i <= e; i++) slots_[i] = slot_state::foreign;
+    for (u32 i = s; i <= e; i++) slots_[i] = slot_state::foreign;
     return 0;
 }
 
-loc_code_t mmu_root::claim_slots(uint16_t s, uint16_t e)
+loc_code_t mmu_root::claim_slots(u16 s, u16 e)
 {
     if (s > e || e >= MMU_PML4_SLOT_COUNT) return SRC_LOC();
-    for (uint32_t i = s; i <= e; i++) {
+    for (u32 i = s; i <= e; i++) {
         if (slots_[i] != slot_state::free) return SRC_LOC();   // 冲突即拒绝
     }
-    for (uint32_t i = s; i <= e; i++) slots_[i] = slot_state::private_owned;
+    for (u32 i = s; i <= e; i++) slots_[i] = slot_state::private_owned;
     return 0;
 }
 
-loc_code_t mmu_root::release_slots(uint16_t s, uint16_t e)
+loc_code_t mmu_root::release_slots(u16 s, u16 e)
 {
     if (s > e || e >= MMU_PML4_SLOT_COUNT) return SRC_LOC();
     // 幂等：已 free 的槽再释放一次不算错（partition 析构可能被重复调用）。
     // 但 foreign 槽（loader 蹦床等）不允许被"归还"成 free —— 那会让后来者 claim 到
     // loader 的地盘。先整体校验再统一写，避免"释放了一半才发现 foreign"。
-    for (uint32_t i = s; i <= e; i++) {
+    for (u32 i = s; i <= e; i++) {
         if (slots_[i] == slot_state::foreign) return SRC_LOC();
     }
-    for (uint32_t i = s; i <= e; i++) slots_[i] = slot_state::free;
+    for (u32 i = s; i <= e; i++) slots_[i] = slot_state::free;
     return 0;
 }
 
-slot_state mmu_root::slot_state_at(uint16_t idx) const
+slot_state mmu_root::slot_state_at(u16 idx) const
 {
     if (idx >= MMU_PML4_SLOT_COUNT) return slot_state::free;   // 越界只用于调试
     return slots_[idx];
@@ -541,7 +542,7 @@ slot_state mmu_root::slot_state_at(uint16_t idx) const
 
 bool mmu_root::is_using_this_cpu() const
 {
-    uint64_t cr3 = 0;
+    u64 cr3 = 0;
     asm volatile("mov %%cr3, %0" : "=r"(cr3) : : "memory");
     return (cr3 & CR3_BASE_MASK) == (pml4_pa_ & CR3_BASE_MASK);
 }
@@ -560,7 +561,7 @@ loc_code_t mmu_root::load_on_this_cpu() const
 // mmu_partition — 根内一段私有 PML4 槽 + 台账 + VA 分配
 // ════════════════════════════════════════════════════════════════════════════
 
-mmu_partition::mmu_partition(mmu_root* root, uint16_t slot_lo, uint16_t slot_hi,
+mmu_partition::mmu_partition(mmu_root* root, u16 slot_lo, u16 slot_hi,
                              loc_code_t* rc)
 {
     if (rc == nullptr) return;
@@ -587,7 +588,7 @@ mmu_partition::mmu_partition(mmu_root* root, uint16_t slot_lo, uint16_t slot_hi,
     } else if (slot_hi + 1 == 256) {
         arena_limit_ = (vaddr_t)(1ULL << 47);
     } else {
-        arena_limit_ = pml4_idx_to_vbase((uint16_t)(slot_hi + 1));
+        arena_limit_ = pml4_idx_to_vbase((u16)(slot_hi + 1));
     }
 }
 
@@ -668,7 +669,7 @@ loc_code_t mmu_partition::map(const vm_interval& entry)
     if (entry.npages == 0) return SRC_LOC();
 
     const vaddr_t  vbase = entry.vbase();
-    const uint64_t bytes = entry.byte_cnt();
+    const u64 bytes = entry.byte_cnt();
 
     // ① 区间必须完整落在锚点 VA 区间内（可跨多个 PML4 槽，实现按窗口循环）
     if (!range_in_slots(slot_lo_, slot_hi_, vbase, bytes)) return SRC_LOC();
@@ -696,8 +697,8 @@ loc_code_t mmu_partition::map(const vm_interval& entry)
     for (int i = 0; i < 5; i++) {
         const auto& seg = pkg.entryies[i];
         if (seg.page_size_in_byte == 0 || seg.num_of_pages == 0) continue;
-        const uint64_t psize = seg.page_size_in_byte;
-        for (uint64_t j = 0; j < seg.num_of_pages; j++) {
+        const u64 psize = seg.page_size_in_byte;
+        for (u64 j = 0; j < seg.num_of_pages; j++) {
             if (leaf_place(root_->platform(), pml4, seg.vbase + j * psize,
                            seg.phybase + j * psize, psize, entry.access) != 0) {
                 // 失败回收本次新建的页表页：预扫已过，区间内 present 的叶子
@@ -731,7 +732,7 @@ loc_code_t mmu_partition::adopt_entry(const vm_interval& entry)
     return 0;
 }
 
-loc_code_t mmu_partition::reserve(vaddr_t base, uint64_t size)
+loc_code_t mmu_partition::reserve(vaddr_t base, u64 size)
 {
     if (sealed_ || root_ == nullptr) return SRC_LOC();
     if (size == 0 || (size & (PAGE_BYTES - 1)) != 0) return SRC_LOC();
@@ -754,9 +755,9 @@ loc_code_t mmu_partition::vbase_alloc_map(const vm_interval& req, vaddr_t* vbase
     if (req.npages == 0) return SRC_LOC();
     if (!access_can_map(req.access)) return SRC_LOC();
 
-    const uint64_t need = req.npages << 12;
-    const uint64_t pa48  = va_to48(req.pbase());
-    uint64_t a_lo = 0, a_hi = 0;
+    const u64 need = req.npages << 12;
+    const u64 pa48  = va_to48(req.pbase());
+    u64 a_lo = 0, a_hi = 0;
     if (!va_canonical(arena_base_) || !va_limit_to48(arena_limit_, &a_hi)) return SRC_LOC();
     a_lo = va_to48(arena_base_);
     if (a_lo >= a_hi) return SRC_LOC();
@@ -765,17 +766,17 @@ loc_code_t mmu_partition::vbase_alloc_map(const vm_interval& req, vaddr_t* vbase
     // 台账条目两两不重叠 ⇒ 红黑树中序 == 地址升序，直接遍历即可。
     // 返回值走 out 参数而不是 0 哨兵：低段分区的 arena_base 就是 VA 0，
     // "选中 0 号地址"是合法结果，不能跟"没找到"混为一谈。
-    uint64_t cur = a_lo;
-    auto try_gap = [&](uint64_t glo, uint64_t ghi, vaddr_t* out) -> bool {
+    u64 cur = a_lo;
+    auto try_gap = [&](u64 glo, u64 ghi, vaddr_t* out) -> bool {
         *out = 0;
         if (glo >= ghi || need > ghi - glo) return false;
         // 同余档位从大到小试：1GB → 2MB → 4K。目标是让 va ≡ pa (mod A)——只对齐
         // 两端的"差值"而不是各自绝对对齐，这样 vm_interval::to_pages_info 才可能
         // 给出大页（与旧 va_alloc_up_off 的手法同源，这里改成通用实现）。
-        const uint64_t aligns[3] = { PM1GB, PM2MB, PAGE_BYTES };
-        for (uint64_t align : aligns) {
-            const uint64_t m  = (pa48 - glo) & (align - 1);   // 首个 ≡ pa48 (mod align)
-            const uint64_t va = glo + m;
+        const u64 aligns[3] = { PM1GB, PM2MB, PAGE_BYTES };
+        for (u64 align : aligns) {
+            const u64 m  = (pa48 - glo) & (align - 1);   // 首个 ≡ pa48 (mod align)
+            const u64 va = glo + m;
             // 末尾另设一道 < 2^48：区间端点正好压到地址空间顶端时 raw 会绕回，
             // map() 那边也会拒（range_in_slots），这里提前把它判成"这个空洞装不下"。
             if (va + need <= ghi && va + need < (1ULL << 48)) { *out = va_from48(va); return true; }
@@ -784,11 +785,11 @@ loc_code_t mmu_partition::vbase_alloc_map(const vm_interval& req, vaddr_t* vbase
     };
 
     for (auto it = ledger_.cbegin(); it != ledger_.cend(); ++it) {
-        const uint64_t s = va_to48(it->vbase());
-        const uint64_t t = s + it->byte_cnt();
+        const u64 s = va_to48(it->vbase());
+        const u64 t = s + it->byte_cnt();
         if (t <= cur) continue;                 // 整条在游标之前：跳过
         if (s >= a_hi) break;                   // 后面的条目全在 arena 之外
-        const uint64_t ghi = (s < a_hi) ? s : a_hi;
+        const u64 ghi = (s < a_hi) ? s : a_hi;
         vaddr_t va = 0;
         if (ghi > cur && try_gap(cur, ghi, &va)) {
             vm_interval iv = req;
@@ -847,11 +848,11 @@ const vm_interval* mmu_partition::lookup(vaddr_t addr) const
     return ledger_.find(probe);                // 含 guard/圈地条目（access 全零）
 }
 
-uint64_t mmu_partition::export_ledger(vm_interval* out, uint64_t cap) const
+u64 mmu_partition::export_ledger(vm_interval* out, u64 cap) const
 {
     // 中序 == VA 升序（台账两两不重叠 ⇒ 比较器是全序）。
     // 不排序、不压缩、不合并：跨世界重建必须逐条还原（guard 洞也要原样出现）。
-    uint64_t n = 0;
+    u64 n = 0;
     for (auto it = ledger_.cbegin(); it != ledger_.cend(); ++it) {
         if (out != nullptr && n < cap) out[n] = *it;
         ++n;
@@ -864,9 +865,9 @@ loc_code_t mmu_partition::set_arena(vaddr_t base, vaddr_t limit)
     if (root_ == nullptr) return SRC_LOC();
     if (!va_canonical(base) || (base & (PAGE_BYTES - 1)) != 0) return SRC_LOC();
     if ((limit & (PAGE_BYTES - 1)) != 0) return SRC_LOC();
-    uint64_t hi48 = 0;
+    u64 hi48 = 0;
     if (!va_limit_to48(limit, &hi48)) return SRC_LOC();
-    const uint64_t lo48 = va_to48(base);
+    const u64 lo48 = va_to48(base);
     if (lo48 >= hi48) return SRC_LOC();
 
     // 锚点判定（base 与 limit-1 都要在锚点内）。
@@ -874,8 +875,8 @@ loc_code_t mmu_partition::set_arena(vaddr_t base, vaddr_t limit)
     // 上界 2^48；而 range_in_slots 把 end48 == 2^48 判非法，是因为【区间】端点
     // 那种情况下 raw 会绕回 0（vm_interval::to_pages_info 会算出空结果）——
     // exclusive 上界没有这个问题。
-    const uint64_t anchor_lo = (uint64_t)slot_lo_ << 39;
-    const uint64_t anchor_hi = (uint64_t)(slot_hi_ + 1) << 39;
+    const u64 anchor_lo = (u64)slot_lo_ << 39;
+    const u64 anchor_hi = (u64)(slot_hi_ + 1) << 39;
     if (lo48 < anchor_lo || hi48 > anchor_hi) return SRC_LOC();
 
     arena_base_  = base;
@@ -917,7 +918,7 @@ loc_code_t mmu_map_foreign_identity_4k(phyaddr_t pml4_pa, phyaddr_t pa,
 // （台账条目 vs 页表真值），init/kernel 也能拿它做自检。
 // 大页返回时把 VA 的页内偏移折进 PA，调用方不需要自己处理粒度。
 bool mmu_walk(phyaddr_t pml4_pa, vaddr_t va, phyaddr_t* pa_out,
-              pgaccess* acc_out, uint64_t* page_size_out,
+              pgaccess* acc_out, u64* page_size_out,
               const mmu_platform* plat)
 {
     if (pml4_pa == 0 || !va_canonical(va)) return false;
@@ -926,18 +927,18 @@ bool mmu_walk(phyaddr_t pml4_pa, vaddr_t va, phyaddr_t* pa_out,
 
     PageTableEntryUnion* const pml4 = pt_at(p, pml4_pa);
     if (pml4 == nullptr) return false;
-    const uint64_t lo48 = va_to48(va);
-    const PageTableEntryUnion& pml4e = pml4[(uint32_t)((lo48 >> 39) & 0x1FF)];
+    const u64 lo48 = va_to48(va);
+    const PageTableEntryUnion& pml4e = pml4[(u32)((lo48 >> 39) & 0x1FF)];
     if (!pml4e.pml4.present) return false;
 
     PageTableEntryUnion* const pdpt = pt_at(p, pml4e.pml4.pdpte_addr << 12);
     if (pdpt == nullptr) return false;
-    const PageTableEntryUnion& pdpte = pdpt[(uint32_t)((lo48 >> 30) & 0x1FF)];
+    const PageTableEntryUnion& pdpte = pdpt[(u32)((lo48 >> 30) & 0x1FF)];
     if (!pdpte.pdpte.present) return false;
 
     pgaccess acc = {};
     phyaddr_t pa = 0;
-    uint64_t psize = 0;
+    u64 psize = 0;
 
     if (pdpte.pdpte.large) {
         pa = ((phyaddr_t)pdpte.pdpte1GB._1GB_Addr << 30) | (lo48 & (PM1GB - 1));
@@ -953,7 +954,7 @@ bool mmu_walk(phyaddr_t pml4_pa, vaddr_t va, phyaddr_t* pa_out,
     } else {
         PageTableEntryUnion* const pd = pt_at(p, pdpte.pdpte.PD_addr << 12);
         if (pd == nullptr) return false;
-        const PageTableEntryUnion& pde = pd[(uint32_t)((lo48 >> 21) & 0x1FF)];
+        const PageTableEntryUnion& pde = pd[(u32)((lo48 >> 21) & 0x1FF)];
         if (!pde.pde.present) return false;
         if (pde.pde2MB.large) {
             pa = ((phyaddr_t)pde.pde2MB._2mb_Addr << 21) | (lo48 & (PM2MB - 1));
@@ -967,7 +968,7 @@ bool mmu_walk(phyaddr_t pml4_pa, vaddr_t va, phyaddr_t* pa_out,
         } else {
             PageTableEntryUnion* const pt = pt_at(p, pde.pde.pt_addr << 12);
             if (pt == nullptr) return false;
-            const PageTableEntryUnion& pte = pt[(uint32_t)((lo48 >> 12) & 0x1FF)];
+            const PageTableEntryUnion& pte = pt[(u32)((lo48 >> 12) & 0x1FF)];
             if (!pte.pte.present) return false;
             pa = ((phyaddr_t)pte.pte.page_addr << 12) | (lo48 & (PAGE_BYTES - 1));
             psize = PAGE_BYTES;

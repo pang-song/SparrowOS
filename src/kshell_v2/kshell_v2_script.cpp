@@ -15,6 +15,7 @@
 //     ctx 在工厂确认脚本可用后才 FPA exact 分配，未选中 SCRIPT 前端不占内存；
 //   · 只在 kshell 会话线程内访问（与切片同纪律，无锁）。
 // ════════════════════════════════════════════════════════════════
+#include "abi/base_types.h"
 #include "shell/kshell_v2_script.h"
 
 #include "log/exec_log_slice.h"                       // exec_log_record / exec_log_slice
@@ -36,7 +37,7 @@
 #include "arch/x86_64/core_hardwares/serial_port.h"    // polling_puts（##SCRIPT_*## 直写串口）
 #include "arch/x86_64/port_io.h"                       // outb（DBGCON = 0xE9）
 
-extern "C" uint64_t now_ts_us();
+extern "C" u64 now_ts_us();
 
 namespace
 {
@@ -61,58 +62,58 @@ namespace
 // ════════════════════════════════════════════════════════════════
 namespace script_log_cfg
 {
-constexpr uint32_t MAX_RUNS    = 1024;
-constexpr uint32_t MAX_RECORDS = 4096;
-constexpr uint32_t MAX_BYTES   = 256 * 1024;
+constexpr u32 MAX_RUNS    = 1024;
+constexpr u32 MAX_RECORDS = 4096;
+constexpr u32 MAX_BYTES   = 256 * 1024;
 }  // namespace script_log_cfg
 
 struct run_header
 {
-    uint64_t ts_us;        // 数据（开始时间），不是键
-    uint64_t arena_pos;    // 本 run 第一条记录的 arena 线性位置
-    uint32_t run_seq;      // 键：会话内单调
-    uint32_t script_id;    // 工厂分配（同一路径只有一份）
-    uint32_t line_no;      // 脚本物理行
-    uint32_t rec_first;    // 本 run 第一条记录的 record_seq
-    uint32_t rec_count;    // 本 run 实收记录数
-    uint32_t rec_dropped;  // 本 run 因超限被丢的记录数
-    uint8_t  status;       // run_status_t
-    uint8_t  risk;
-    uint16_t flags;        // bit0 = truncated_tail
+    u64 ts_us;        // 数据（开始时间），不是键
+    u64 arena_pos;    // 本 run 第一条记录的 arena 线性位置
+    u32 run_seq;      // 键：会话内单调
+    u32 script_id;    // 工厂分配（同一路径只有一份）
+    u32 line_no;      // 脚本物理行
+    u32 rec_first;    // 本 run 第一条记录的 record_seq
+    u32 rec_count;    // 本 run 实收记录数
+    u32 rec_dropped;  // 本 run 因超限被丢的记录数
+    u8  status;       // run_status_t
+    u8  risk;
+    u16 flags;        // bit0 = truncated_tail
 };
 
 struct rec_header
 {
-    uint64_t ts_us;
-    uint32_t seq;          // = 写入时的 record_seq
-    uint32_t run_seq;
-    uint16_t len;
-    uint8_t  level;        // klog::level_t
-    uint8_t  flags;        // bit0 = 合成的"命令行"记录
+    u64 ts_us;
+    u32 seq;          // = 写入时的 record_seq
+    u32 run_seq;
+    u16 len;
+    u8  level;        // klog::level_t
+    u8  flags;        // bit0 = 合成的"命令行"记录
 };
 
-enum : uint8_t { RUN_FLAG_TRUNCATED = 1u << 0 };
-enum : uint8_t { REC_FLAG_COMMAND   = 1u << 0 };
+enum : u8 { RUN_FLAG_TRUNCATED = 1u << 0 };
+enum : u8 { REC_FLAG_COMMAND   = 1u << 0 };
 
-enum class run_status_t : uint8_t { OK = 0, FAIL = 1, UNKNOWN = 2 };
+enum class run_status_t : u8 { OK = 0, FAIL = 1, UNKNOWN = 2 };
 
 struct run_desc
 {
-    uint32_t    script_id;
-    uint32_t    line_no;
+    u32    script_id;
+    u32    line_no;
     const char* cmd;        // 该行原文（ctx.line_buf 内，emit 期有效）
-    uint16_t    cmd_len;
-    uint8_t     status;
-    uint8_t     risk;
+    u16    cmd_len;
+    u8     status;
+    u8     risk;
 };
 
 struct rec_view
 {
-    uint32_t    seq;
-    uint64_t    ts_us;
-    uint16_t    len;
-    uint8_t     level;
-    uint8_t     flags;
+    u32    seq;
+    u64    ts_us;
+    u16    len;
+    u8     level;
+    u8     flags;
     const char* body;       // arena 内，遍历期有效
 };
 
@@ -120,38 +121,38 @@ typedef void (*rec_visit_fn)(const rec_view&, void* ud);
 
 struct log_counters
 {
-    uint64_t runs_appended;
-    uint64_t records_appended;
-    uint64_t runs_evicted;
-    uint64_t records_evicted;
-    uint64_t bytes_evicted;
-    uint64_t records_dropped;   // 单 run 超限 / 单条超限
+    u64 runs_appended;
+    u64 records_appended;
+    u64 runs_evicted;
+    u64 records_evicted;
+    u64 bytes_evicted;
+    u64 records_dropped;   // 单 run 超限 / 单条超限
 };
 
 struct script_log_store
 {
     run_header runs[script_log_cfg::MAX_RUNS];
-    uint64_t   offsets[script_log_cfg::MAX_RECORDS];
-    uint8_t    arena[script_log_cfg::MAX_BYTES];
+    u64   offsets[script_log_cfg::MAX_RECORDS];
+    u8    arena[script_log_cfg::MAX_BYTES];
 
-    uint64_t arena_head;        // 最老活跃记录的线性位置
-    uint64_t arena_next;        // 下一条记录的线性位置
-    uint32_t run_oldest;        // 最老活跃 run_seq
-    uint32_t run_next;          // 下一个 run_seq
-    uint32_t rec_oldest;        // 最老活跃 record_seq
-    uint32_t rec_next;          // 下一个 record_seq
-    uint32_t run_count;
-    uint32_t rec_count;
+    u64 arena_head;        // 最老活跃记录的线性位置
+    u64 arena_next;        // 下一条记录的线性位置
+    u32 run_oldest;        // 最老活跃 run_seq
+    u32 run_next;          // 下一个 run_seq
+    u32 rec_oldest;        // 最老活跃 record_seq
+    u32 rec_next;          // 下一个 record_seq
+    u32 run_count;
+    u32 rec_count;
     log_counters cnt;
 };
 
 // ── 内部小工具 ──
-void copy_bytes(char* dst, const char* src, uint32_t n)
+void copy_bytes(char* dst, const char* src, u32 n)
 {
-    for (uint32_t i = 0; i < n; ++i) dst[i] = src[i];
+    for (u32 i = 0; i < n; ++i) dst[i] = src[i];
 }
 
-uint64_t live_bytes(const script_log_store& s)
+u64 live_bytes(const script_log_store& s)
 {
     return s.arena_next - s.arena_head;
 }
@@ -165,7 +166,7 @@ void evict_oldest_run(script_log_store& s)
     s.run_count     -= 1;
     s.cnt.runs_evicted    += 1;
 
-    uint64_t new_head = s.arena_next;                 // 仓将空 → 头追上尾
+    u64 new_head = s.arena_next;                 // 仓将空 → 头追上尾
     if (s.run_count > 0)
     {
         const run_header& nh = s.runs[(s.run_oldest + 1) % script_log_cfg::MAX_RUNS];
@@ -182,21 +183,21 @@ void evict_oldest_run(script_log_store& s)
 }
 
 // 追加一条记录；放不下返回 false（调用方据此打 truncated_tail）。
-bool write_record(script_log_store& s, uint32_t run_seq, uint64_t ts_us,
-                  uint16_t len, uint8_t level, uint8_t flags, const char* body)
+bool write_record(script_log_store& s, u32 run_seq, u64 ts_us,
+                  u16 len, u8 level, u8 flags, const char* body)
 {
-    const uint64_t need = sizeof(rec_header) + (uint64_t)len;
+    const u64 need = sizeof(rec_header) + (u64)len;
     if (need > script_log_cfg::MAX_BYTES) return false;   // 单条比整个仓还大
     if (s.rec_count >= script_log_cfg::MAX_RECORDS) return false;   // 记录定位表会绕圈
 
     // 记录绝不跨环尾：放不下就跳到下一圈，尾部空洞由淘汰回收。
-    const uint32_t idx0 = (uint32_t)(s.arena_next % script_log_cfg::MAX_BYTES);
-    if ((uint64_t)idx0 + need > script_log_cfg::MAX_BYTES)
+    const u32 idx0 = (u32)(s.arena_next % script_log_cfg::MAX_BYTES);
+    if ((u64)idx0 + need > script_log_cfg::MAX_BYTES)
         s.arena_next += script_log_cfg::MAX_BYTES - idx0;
 
     if (live_bytes(s) + need > script_log_cfg::MAX_BYTES) return false;
 
-    const uint32_t idx = (uint32_t)(s.arena_next % script_log_cfg::MAX_BYTES);
+    const u32 idx = (u32)(s.arena_next % script_log_cfg::MAX_BYTES);
     auto* h = reinterpret_cast<rec_header*>(&s.arena[idx]);
     h->ts_us   = ts_us;
     h->seq     = s.rec_next;
@@ -214,7 +215,7 @@ bool write_record(script_log_store& s, uint32_t run_seq, uint64_t ts_us,
     return true;
 }
 
-struct measure_ctx { uint64_t bytes; };
+struct measure_ctx { u64 bytes; };
 void measure_visit(const exec_log_record* r, void* ud)
 {
     static_cast<measure_ctx*>(ud)->bytes += sizeof(rec_header) + r->len;
@@ -223,9 +224,9 @@ void measure_visit(const exec_log_record* r, void* ud)
 struct copy_ctx
 {
     script_log_store* s;
-    uint32_t          run_seq;
+    u32          run_seq;
     bool              truncated;
-    uint32_t          dropped;
+    u32          dropped;
 };
 void copy_visit(const exec_log_record* r, void* ud)
 {
@@ -241,10 +242,10 @@ void copy_visit(const exec_log_record* r, void* ud)
 // 追加一整条命令运行。淘汰一律以 run 为单位整段进行。
 void append_run(script_log_store& s, const exec_log_slice& run, const run_desc& d)
 {
-    const uint32_t body_records = (uint32_t)run.record_count();
+    const u32 body_records = (u32)run.record_count();
 
     // 第一遍：量出这条 run 需要的字节数（含合成的命令行记录）。
-    measure_ctx m{ sizeof(rec_header) + (uint64_t)d.cmd_len };
+    measure_ctx m{ sizeof(rec_header) + (u64)d.cmd_len };
     run.for_each(measure_visit, &m);
 
     // 淘汰最老 run，直到三套上限都放得下（或仓已空 —— 单条命令比整个仓还大）。
@@ -258,7 +259,7 @@ void append_run(script_log_store& s, const exec_log_slice& run, const run_desc& 
     }
 
     // 建命令头。
-    const uint32_t seq = s.run_next;
+    const u32 seq = s.run_next;
     run_header& h = s.runs[seq % script_log_cfg::MAX_RUNS];
     h.ts_us       = now_ts_us();
     h.arena_pos   = s.arena_next;
@@ -277,7 +278,7 @@ void append_run(script_log_store& s, const exec_log_slice& run, const run_desc& 
 
     // 第 0 条记录 = "完全渲染的命令行"（将来变量展开后换成核心给的展开文本）。
     const bool truncated = !write_record(s, seq, h.ts_us, d.cmd_len,
-                                         (uint8_t)klog::level::NOTICE,
+                                         (u8)klog::level::NOTICE,
                                          REC_FLAG_COMMAND, d.cmd);
 
     copy_ctx c{ &s, seq, truncated, truncated ? 1u : 0u };
@@ -292,9 +293,9 @@ void append_run(script_log_store& s, const exec_log_slice& run, const run_desc& 
 
 void for_each_record(const script_log_store& s, rec_visit_fn cb, void* ud)
 {
-    for (uint32_t seq = s.rec_oldest; seq != s.rec_next; ++seq)
+    for (u32 seq = s.rec_oldest; seq != s.rec_next; ++seq)
     {
-        const uint64_t pos = s.offsets[seq % script_log_cfg::MAX_RECORDS];
+        const u64 pos = s.offsets[seq % script_log_cfg::MAX_RECORDS];
         const auto* h = reinterpret_cast<const rec_header*>(
             &s.arena[pos % script_log_cfg::MAX_BYTES]);
         rec_view v;
@@ -311,33 +312,33 @@ void for_each_record(const script_log_store& s, rec_visit_fn cb, void* ud)
 // ════════════════════════════════════════════════════════════════
 // §4 脚本游标（"程序指针"）
 // ════════════════════════════════════════════════════════════════
-constexpr uint32_t SCRIPT_LINE_MAX = kshell_v2_cfg::LINE_MAX;   // 复用 4096
+constexpr u32 SCRIPT_LINE_MAX = kshell_v2_cfg::LINE_MAX;   // 复用 4096
 
 struct script_ctx
 {
     const char*    path;        // boot_cfg 里的路径（静态生命周期）
-    const uint8_t* base;        // VFS 读入的内核脚本缓冲首字节
-    const uint8_t* end;         // base + size（不含）
-    const uint8_t* cur;         // 下一行起点
-    uint32_t       line_no;     // 最近一次交付的物理行号（1 起）
+    const u8* base;        // VFS 读入的内核脚本缓冲首字节
+    const u8* end;         // base + size（不含）
+    const u8* cur;         // 下一行起点
+    u32       line_no;     // 最近一次交付的物理行号（1 起）
     bool           started;     // ##SCRIPT_BEGIN## 是否已打
     bool           eof;         // 游标耗尽
     bool           fatal;       // 不可继续（行长超限等）
     bool           in_epilogue; // on_end 期间为 true（position 返回 nullptr）
-    uint32_t       script_id;
+    u32       script_id;
 
     char           line_buf[SCRIPT_LINE_MAX];   // 当前行原文（emit 时作为第 0 条记录）
-    uint16_t       line_len;
+    u16       line_len;
     char           pos_buf[BOOT_CFG_PATH_STR_MAX + 16];   // "<path>:<line>"
 
-    uint64_t       snap_failed;    // 上一条 run 之后的计数快照
-    uint64_t       snap_unknown;
+    u64       snap_failed;    // 上一条 run 之后的计数快照
+    u64       snap_unknown;
 
     kshell_script_sink_t   echo;
     kshell_script_sink_t   review;
     kshell_script_finish_t finish;
-    uint32_t               review_wait_ms;
-    uint32_t               job_wait_ms;      // 每行命令前等待后台作业的上限（ms）
+    u32               review_wait_ms;
+    u32               job_wait_ms;      // 每行命令前等待后台作业的上限（ms）
     const kshell_v2_frontend* screen;   // 借用 SCREEN 的 emit_one_run（可为 nullptr）
 
     script_log_store store;
@@ -352,7 +353,7 @@ script_ctx* g_ctx = nullptr;
 struct text_buf
 {
     char     b[512];
-    uint32_t n;
+    u32 n;
 };
 
 void tb_put(text_buf& t, char c)
@@ -362,18 +363,18 @@ void tb_put(text_buf& t, char c)
 void tb_puts(text_buf& t, const char* s)
 {
     if (!s) return;
-    for (uint32_t i = 0; s[i] != '\0'; ++i) tb_put(t, s[i]);
+    for (u32 i = 0; s[i] != '\0'; ++i) tb_put(t, s[i]);
 }
-void tb_dec(text_buf& t, uint64_t v)
+void tb_dec(text_buf& t, u64 v)
 {
     char tmp[20];
-    uint32_t n = 0;
+    u32 n = 0;
     do { tmp[n++] = (char)('0' + (int)(v % 10)); v /= 10; } while (v != 0);
     while (n > 0) tb_put(t, tmp[--n]);
 }
 void tb_finish(text_buf& t) { t.b[t.n] = '\0'; }
 
-const char* level_tag(uint8_t lvl)
+const char* level_tag(u8 lvl)
 {
     switch (lvl)
     {
@@ -387,7 +388,7 @@ const char* level_tag(uint8_t lvl)
 }
 
 // ── 单端口输出（§6）──
-void sink_put(kshell_script_sink_t sink, const char* p, uint32_t n)
+void sink_put(kshell_script_sink_t sink, const char* p, u32 n)
 {
     if (p == nullptr || n == 0) return;
     switch (sink)
@@ -396,7 +397,7 @@ void sink_put(kshell_script_sink_t sink, const char* p, uint32_t n)
             polling_puts(p, n);
             break;
         case kshell_script_sink_t::DBGCON:
-            for (uint32_t i = 0; i < n; ++i) outb((uint8_t)p[i], 0xE9);
+            for (u32 i = 0; i < n; ++i) outb((u8)p[i], 0xE9);
             break;
         case kshell_script_sink_t::SCREEN:
             // 屏幕工厂没起来 → 降级为不打印（不自动改投串口）。
@@ -418,7 +419,7 @@ void sink_newline(kshell_script_sink_t sink)
 
 void sink_puts(kshell_script_sink_t sink, const char* s)
 {
-    sink_put(sink, s, (uint32_t)strlen_in_kernel(s));
+    sink_put(sink, s, (u32)strlen_in_kernel(s));
 }
 
 void sink_puts_nl(kshell_script_sink_t sink, const char* s)
@@ -428,14 +429,14 @@ void sink_puts_nl(kshell_script_sink_t sink, const char* s)
 }
 
 // 记录正文：`[LEVEL] body`，body 自带的换行保留，没有则在端口补一个。
-void sink_record_body(kshell_script_sink_t sink, uint8_t level,
-                      const char* body, uint16_t len)
+void sink_record_body(kshell_script_sink_t sink, u8 level,
+                      const char* body, u16 len)
 {
     char pre[16];
-    uint32_t n = 0;
+    u32 n = 0;
     pre[n++] = '[';
     const char* tag = level_tag(level);
-    for (uint32_t i = 0; tag[i] != '\0' && n + 2 < sizeof(pre); ++i) pre[n++] = tag[i];
+    for (u32 i = 0; tag[i] != '\0' && n + 2 < sizeof(pre); ++i) pre[n++] = tag[i];
     pre[n++] = ']';
     pre[n++] = ' ';
     sink_put(sink, pre, n);
@@ -456,7 +457,7 @@ const char* build_position()
     tb_finish(t);
 
     if (t.n >= sizeof(g_ctx->pos_buf)) t.n = sizeof(g_ctx->pos_buf) - 1;
-    for (uint32_t i = 0; i < t.n; ++i) g_ctx->pos_buf[i] = t.b[i];
+    for (u32 i = 0; i < t.n; ++i) g_ctx->pos_buf[i] = t.b[i];
     g_ctx->pos_buf[t.n] = '\0';
     return g_ctx->pos_buf;
 }
@@ -521,11 +522,11 @@ int script_get_line(void* in_ctx, char* buf, size_t cap)
         sink_puts_nl(kshell_script_sink_t::UART, t.b);
     }
 
-    const uint8_t* start = g_ctx->cur;
-    const uint8_t* p = start;
+    const u8* start = g_ctx->cur;
+    const u8* p = start;
     while (p < g_ctx->end && *p != '\n') ++p;
 
-    uint32_t n = (uint32_t)(p - start);
+    u32 n = (u32)(p - start);
     g_ctx->cur = (p < g_ctx->end) ? (p + 1) : p;
     ++g_ctx->line_no;
 
@@ -537,25 +538,25 @@ int script_get_line(void* in_ctx, char* buf, size_t cap)
         return -1;
     }
 
-    for (uint32_t i = 0; i < n; ++i) g_ctx->line_buf[i] = (char)start[i];
+    for (u32 i = 0; i < n; ++i) g_ctx->line_buf[i] = (char)start[i];
     g_ctx->line_buf[n] = '\0';
 
     // 去首尾空白（行号已按物理行计过，空行/注释不改变这一点）。
-    uint32_t s = 0, e = n;
+    u32 s = 0, e = n;
     while (s < e && (g_ctx->line_buf[s] == ' ' || g_ctx->line_buf[s] == '\t')) ++s;
     while (e > s && (g_ctx->line_buf[e - 1] == ' ' || g_ctx->line_buf[e - 1] == '\t')) --e;
     if (e == s) { g_ctx->line_len = 0; return 0; }         // 空行
     if (g_ctx->line_buf[s] == '#') { g_ctx->line_len = 0; return 0; }   // 整行注释
 
-    const uint32_t m = e - s;
-    for (uint32_t i = 0; i < m; ++i)
+    const u32 m = e - s;
+    for (u32 i = 0; i < m; ++i)
     {
         g_ctx->line_buf[i] = g_ctx->line_buf[s + i];
         buf[i] = g_ctx->line_buf[i];
     }
     g_ctx->line_buf[m] = '\0';
     buf[m] = '\0';
-    g_ctx->line_len = (uint16_t)m;
+    g_ctx->line_len = (u16)m;
     return (int)m;
 }
 
@@ -581,11 +582,11 @@ void script_emit(void* out_ctx, const exec_log_slice* run)
     const kshell_v2_stats st = kshell_v2::stats();
 
     // status 不改前端 ABI：用 stats 差分判 OK / FAIL / UNKNOWN。
-    uint8_t status = (uint8_t)run_status_t::OK;
+    u8 status = (u8)run_status_t::OK;
     if (st.unknown_commands > g_ctx->snap_unknown)
-        status = (uint8_t)run_status_t::UNKNOWN;
+        status = (u8)run_status_t::UNKNOWN;
     else if (st.commands_failed > g_ctx->snap_failed)
-        status = (uint8_t)run_status_t::FAIL;
+        status = (u8)run_status_t::FAIL;
 
     run_desc d{};
     d.script_id = g_ctx->script_id;
@@ -711,14 +712,14 @@ void script_on_end(void* in_ctx)
 // 空脚本判定：文件里是否存在"有效行"（去掉空白后非空、且不以 '#' 开头）。
 // 设计方拍板（§8.1 第二步 B）：空脚本 = 这次启动不跑脚本，不是"跑一个零命令
 // 脚本"。若按后者处理，真机会在 EOF 后 RESET → 重启循环。
-bool script_has_effective_line(const uint8_t* p, const uint8_t* end)
+bool script_has_effective_line(const u8* p, const u8* end)
 {
     while (p < end)
     {
-        const uint8_t* e = p;
+        const u8* e = p;
         while (e < end && *e != '\n') ++e;
 
-        const uint8_t* s = p;
+        const u8* s = p;
         while (s < e && (*s == ' ' || *s == '\t' || *s == '\r')) ++s;
         if (s < e && *s != '#') return true;
 
@@ -745,7 +746,7 @@ const kshell_v2_frontend* kshell_v2_script_frontend(void)
     static char s_path[BOOT_CFG_PATH_STR_MAX + 1];
     {
         const char k_default[] = "/scripts/boot.txt";
-        uint32_t i = 0;
+        u32 i = 0;
         for (; k_default[i] != '\0' && i < BOOT_CFG_PATH_STR_MAX; ++i)
             s_path[i] = k_default[i];
         s_path[i] = '\0';
@@ -779,12 +780,12 @@ const kshell_v2_frontend* kshell_v2_script_frontend(void)
         state = 2;
         return nullptr;
     }
-    const uint64_t size = static_cast<uint64_t>(st.st_size);
+    const u64 size = static_cast<u64>(st.st_size);
 
     // ③b 脚本必须复制到内核拥有的 boot 生命周期缓冲（不能继续指向 VFS 页或
     //    initramfs；B4 会释放原镜像）。按 4 KiB 对齐走 FPA exact，
     //    page_state_t::kernel_pinned；成功路径活到本次 boot 结束，不释放。
-    const uint64_t buf_bytes = align_up(size, 4096);
+    const u64 buf_bytes = align_up(size, 4096);
     phyaddr_t buf_pa = 0;
     {
         int alloc_rc = FreePagesAllocator::alloc(
@@ -799,12 +800,12 @@ const kshell_v2_frontend* kshell_v2_script_frontend(void)
             return nullptr;
         }
     }
-    auto* script = reinterpret_cast<uint8_t*>(
+    auto* script = reinterpret_cast<u8*>(
         static_cast<uintptr_t>(PHYACC_VA(buf_pa)));
-    uint64_t got = 0;
+    u64 got = 0;
     while (got < size)
     {
-        const int64_t n = vfs_read(f, script + got, size - got);
+        const i64 n = vfs_read(f, script + got, size - got);
         if (n <= 0)
         {
             (void)FreePagesAllocator::free(buf_pa, buf_bytes, true);
@@ -813,7 +814,7 @@ const kshell_v2_frontend* kshell_v2_script_frontend(void)
             state = 2;
             return nullptr;
         }
-        got += static_cast<uint64_t>(n);
+        got += static_cast<u64>(n);
     }
     vfs_file_put(f);
     vfs_view_put(view);
@@ -879,8 +880,8 @@ const kshell_v2_frontend* kshell_v2_script_frontend(void)
         const blob_parser* const cfg = boot_cfg_view();
         static const char* const k_sinks[]  = { "NONE", "UART", "SCREEN", "DBGCON" };
         static const char* const k_finish[] = { "RESET", "NONE" };
-        uint32_t sink = 0;       // 默认 NONE
-        uint32_t fin  = 0;       // 默认 RESET
+        u32 sink = 0;       // 默认 NONE
+        u32 fin  = 0;       // 默认 RESET
         int      rw   = 10000;   // 默认 10 s
         int      jw   = 30000;   // 默认 30 s
 
@@ -892,9 +893,9 @@ const kshell_v2_frontend* kshell_v2_script_frontend(void)
         (void)knob_token(cfg, "kshell.script.finish", k_finish, 2, &fin);
         g_ctx->finish = (kshell_script_finish_t)fin;
         (void)knob_int(cfg, "kshell.script.review_wait_ms", 0, 600000, &rw);
-        g_ctx->review_wait_ms = (uint32_t)rw;
+        g_ctx->review_wait_ms = (u32)rw;
         (void)knob_int(cfg, "kshell.script.job_wait_ms", 0, 600000, &jw);
-        g_ctx->job_wait_ms = (uint32_t)jw;
+        g_ctx->job_wait_ms = (u32)jw;
     }
     g_ctx->screen        = nullptr;
 

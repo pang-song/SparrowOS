@@ -19,7 +19,7 @@
 
 #include "user/user_mem.h"
 
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <cerrno>
 
 #include "Scheduler/process.h"                    // process / AddressSpace*
@@ -31,40 +31,40 @@
 namespace {
 
 /* x86-64 4 KiB 页表项位（SDM Vol 3A §4.5）。 */
-constexpr uint64_t PTE_P   = 1ull << 0;
-constexpr uint64_t PTE_RW  = 1ull << 1;
-constexpr uint64_t PTE_US  = 1ull << 2;
-constexpr uint64_t PTE_PS  = 1ull << 7;      // PDE/PDPTE 大页标志
-constexpr uint64_t PTE_ADDR_MASK = 0x000FFFFFFFFFF000ull;
+constexpr u64 PTE_P   = 1ull << 0;
+constexpr u64 PTE_RW  = 1ull << 1;
+constexpr u64 PTE_US  = 1ull << 2;
+constexpr u64 PTE_PS  = 1ull << 7;      // PDE/PDPTE 大页标志
+constexpr u64 PTE_ADDR_MASK = 0x000FFFFFFFFFF000ull;
 
 struct leaf_pte {
-    uint64_t raw = 0;
-    uint64_t page_off = 0;
+    u64 raw = 0;
+    u64 page_off = 0;
 };
 
 /* 走当前进程 AS 的页表，取 4 KiB 叶子 PTE。途中任一上级不存在 / 大页 /
  * 非用户页 → false。 */
-bool walk_user_pte(AddressSpace* as, uint64_t va, leaf_pte& out)
+bool walk_user_pte(AddressSpace* as, u64 va, leaf_pte& out)
 {
     if (as == nullptr) return false;
-    const uint64_t root = as->get_root_table_phybase();
+    const u64 root = as->get_root_table_phybase();
     if (root == 0) return false;
 
-    const uint64_t pml4e = PHYACC_READU64(root + ((va >> 39) & 511) * 8);
+    const u64 pml4e = PHYACC_READU64(root + ((va >> 39) & 511) * 8);
     if ((pml4e & PTE_P) == 0 || (pml4e & PTE_PS) != 0) return false;
 
-    const uint64_t pdpt = pml4e & PTE_ADDR_MASK;
-    const uint64_t pdpte = PHYACC_READU64(pdpt + ((va >> 30) & 511) * 8);
+    const u64 pdpt = pml4e & PTE_ADDR_MASK;
+    const u64 pdpte = PHYACC_READU64(pdpt + ((va >> 30) & 511) * 8);
     if ((pdpte & PTE_P) == 0) return false;
     if ((pdpte & PTE_PS) != 0) return false;              // 1 GiB 叶子不支持
 
-    const uint64_t pd = pdpte & PTE_ADDR_MASK;
-    const uint64_t pde = PHYACC_READU64(pd + ((va >> 21) & 511) * 8);
+    const u64 pd = pdpte & PTE_ADDR_MASK;
+    const u64 pde = PHYACC_READU64(pd + ((va >> 21) & 511) * 8);
     if ((pde & PTE_P) == 0) return false;
     if ((pde & PTE_PS) != 0) return false;                // 2 MiB 叶子不支持
 
-    const uint64_t pt = pde & PTE_ADDR_MASK;
-    const uint64_t pte = PHYACC_READU64(pt + ((va >> 12) & 511) * 8);
+    const u64 pt = pde & PTE_ADDR_MASK;
+    const u64 pte = PHYACC_READU64(pt + ((va >> 12) & 511) * 8);
     if ((pte & PTE_P) == 0) return false;
 
     out.raw = pte;
@@ -72,7 +72,7 @@ bool walk_user_pte(AddressSpace* as, uint64_t va, leaf_pte& out)
     return true;
 }
 
-bool user_range_ok(uint64_t va, uint64_t n)
+bool user_range_ok(u64 va, u64 n)
 {
     if (va >= USER_VA_ARENA_TOP) return false;
     if (n == 0) return false;
@@ -86,7 +86,7 @@ bool user_range_ok(uint64_t va, uint64_t n)
  * walk 成功但 RW=0 不能直接判 EFAULT；必须走同一 ummu_ensure_page(
  * for_write=true) → chunk_cow_break 做 CoW 替换 PTE 后重试写。
  * 补页失败或重试仍失败 → false（调用方统一报 EFAULT，不 kill）。 */
-bool walk_or_faultin(process* p, uint64_t va, bool for_write, leaf_pte& out)
+bool walk_or_faultin(process* p, u64 va, bool for_write, leaf_pte& out)
 {
     const bool present = walk_user_pte(p->as, va, out);
     if (present) {
@@ -108,10 +108,10 @@ bool walk_or_faultin(process* p, uint64_t va, bool for_write, leaf_pte& out)
 
 namespace user_mem {
 
-int write_u64(process* p, uint64_t user_va, uint64_t value)
+int write_u64(process* p, u64 user_va, u64 value)
 {
     if (p == nullptr) return -EFAULT;
-    if (!user_range_ok(user_va, sizeof(uint64_t)))
+    if (!user_range_ok(user_va, sizeof(u64)))
         return -EFAULT;
     if ((user_va & 7ull) != 0 || (user_va & 0xFFFull) > 0xFF8ull)
         return -EFAULT;   // 不允许跨页
@@ -122,17 +122,17 @@ int write_u64(process* p, uint64_t user_va, uint64_t value)
     if ((pte.raw & PTE_US) == 0 || (pte.raw & PTE_RW) == 0)
         return -EFAULT;
 
-    uint64_t* dst = reinterpret_cast<uint64_t*>(
+    u64* dst = reinterpret_cast<u64*>(
         PHYACC_VA((pte.raw & PTE_ADDR_MASK) + pte.page_off));
     *dst = value;
     return 0;
 }
 
-int read_u64(process* p, uint64_t user_va, uint64_t* kdst)
+int read_u64(process* p, u64 user_va, u64* kdst)
 {
     if (p == nullptr || kdst == nullptr)
         return -EFAULT;
-    if (!user_range_ok(user_va, sizeof(uint64_t)))
+    if (!user_range_ok(user_va, sizeof(u64)))
         return -EFAULT;
     if ((user_va & 7ull) != 0 || (user_va & 0xFFFull) > 0xFF8ull)
         return -EFAULT;   /* 不允许跨页 */
@@ -145,50 +145,50 @@ int read_u64(process* p, uint64_t user_va, uint64_t* kdst)
 
     /* 单次对齐 8 字节 load：futex expected 比较必须看到用户原子写的完整值，
      * 不能用逐字节拷贝。PHYACC 窗口是恒映射的内核 VA，不会缺页。 */
-    const volatile uint64_t* src = reinterpret_cast<const volatile uint64_t*>(
+    const volatile u64* src = reinterpret_cast<const volatile u64*>(
         PHYACC_VA((pte.raw & PTE_ADDR_MASK) + pte.page_off));
     *kdst = *src;
     return 0;
 }
 
-int read_span(process* p, uint64_t user_va, void* kdst, uint64_t n)
+int read_span(process* p, u64 user_va, void* kdst, u64 n)
 {
     if (p == nullptr || kdst == nullptr)
         return -EFAULT;
     if (!user_range_ok(user_va, n))
         return -EFAULT;
 
-    uint8_t* dst = reinterpret_cast<uint8_t*>(kdst);
-    uint64_t done = 0;
+    u8* dst = reinterpret_cast<u8*>(kdst);
+    u64 done = 0;
     while (done < n) {
-        const uint64_t va = user_va + done;
+        const u64 va = user_va + done;
         leaf_pte pte;
         if (!walk_or_faultin(p, va, /*for_write=*/false, pte))
             return -EFAULT;
         if ((pte.raw & PTE_US) == 0)
             return -EFAULT;
 
-        uint64_t chunk = 0x1000ull - pte.page_off;
+        u64 chunk = 0x1000ull - pte.page_off;
         if (chunk > n - done) chunk = n - done;
         const void* src = reinterpret_cast<const void*>(
             PHYACC_VA((pte.raw & PTE_ADDR_MASK) + pte.page_off));
-        for (uint64_t i = 0; i < chunk; ++i) dst[done + i] = ((const uint8_t*)src)[i];
+        for (u64 i = 0; i < chunk; ++i) dst[done + i] = ((const u8*)src)[i];
         done += chunk;
     }
     return 0;
 }
 
-int write_span(process* p, uint64_t user_va, const void* ksrc, uint64_t n)
+int write_span(process* p, u64 user_va, const void* ksrc, u64 n)
 {
     if (p == nullptr || ksrc == nullptr)
         return -EFAULT;
     if (!user_range_ok(user_va, n))
         return -EFAULT;
 
-    const uint8_t* src = reinterpret_cast<const uint8_t*>(ksrc);
-    uint64_t done = 0;
+    const u8* src = reinterpret_cast<const u8*>(ksrc);
+    u64 done = 0;
     while (done < n) {
-        const uint64_t va = user_va + done;
+        const u64 va = user_va + done;
         leaf_pte pte;
         if (!walk_or_faultin(p, va, /*for_write=*/true, pte))
             return -EFAULT;
@@ -198,11 +198,11 @@ int write_span(process* p, uint64_t user_va, const void* ksrc, uint64_t n)
         if ((pte.raw & PTE_US) == 0 || (pte.raw & PTE_RW) == 0)
             return -EFAULT;
 
-        uint64_t chunk = 0x1000ull - pte.page_off;
+        u64 chunk = 0x1000ull - pte.page_off;
         if (chunk > n - done) chunk = n - done;
         void* dst = reinterpret_cast<void*>(
             PHYACC_VA((pte.raw & PTE_ADDR_MASK) + pte.page_off));
-        for (uint64_t i = 0; i < chunk; ++i) ((uint8_t*)dst)[i] = src[done + i];
+        for (u64 i = 0; i < chunk; ++i) ((u8*)dst)[i] = src[done + i];
         done += chunk;
     }
     return 0;

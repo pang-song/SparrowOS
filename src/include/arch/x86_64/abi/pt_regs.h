@@ -1,5 +1,5 @@
 #pragma once
-#include<cstdint>
+#include "abi/base_types.h"
 #define IDT_CS(frame)   ((frame)->core_ctx.idtctx.iret.cs)
 #define IDT_RIP(frame)  ((frame)->core_ctx.idtctx.iret.rip)
 #define IDT_RFLAGS(frame) ((frame)->core_ctx.idtctx.iret.rflags)
@@ -13,158 +13,158 @@
  * 为了兼容五级分页规定[56:63]为0x80,[0:55]是自由安排
  */
 struct iret_complex_context{
-    uint64_t rip;
-    uint64_t cs;
-    uint64_t rflags;
-    uint64_t rsp;    // 长模式强制无条件压入
-    uint64_t ss;     // 长模式强制无条件压入
+    u64 rip;
+    u64 cs;
+    u64 rflags;
+    u64 rsp;    // 长模式强制无条件压入
+    u64 ss;     // 长模式强制无条件压入
 };
 struct idt_core_ctx{
     union{
-        uint64_t vec;
-        uint64_t errocode;
-        uint64_t no_errcode_exception_shim;
+        u64 vec;
+        u64 errocode;
+        u64 no_errcode_exception_shim;
     }num;
     iret_complex_context iret;
-    uint64_t reserved[2];
+    u64 reserved[2];
 };
 struct fred_complex{
-    uint64_t errcode:16;
-    uint64_t reserved1:48;
-    uint64_t rip;
-    uint64_t cs:16;
-    uint64_t stack_level:2;
-    uint64_t WFE:1;
-    uint64_t reserved2:45;
-    uint64_t rflags;
-    uint64_t rsp;
-    uint64_t ss:16;
-    uint64_t STB:1;
-    uint64_t SYS:1;
-    uint64_t NMI:1;
-    uint64_t reserved3:13;
-    uint64_t vec:8;
-    uint64_t reserved4:8;
-    uint64_t type:4;
-    uint64_t reserved5:4;
-    uint64_t NEC:1;
-    uint64_t Long:1;
-    uint64_t nested_event:1;
-    uint64_t reserved6:1;
-    uint64_t instruction_length:4;
-    uint64_t event_data;
-    uint64_t reserved7;
+    u64 errcode:16;
+    u64 reserved1:48;
+    u64 rip;
+    u64 cs:16;
+    u64 stack_level:2;
+    u64 WFE:1;
+    u64 reserved2:45;
+    u64 rflags;
+    u64 rsp;
+    u64 ss:16;
+    u64 STB:1;
+    u64 SYS:1;
+    u64 NMI:1;
+    u64 reserved3:13;
+    u64 vec:8;
+    u64 reserved4:8;
+    u64 type:4;
+    u64 reserved5:4;
+    u64 NEC:1;
+    u64 Long:1;
+    u64 nested_event:1;
+    u64 reserved6:1;
+    u64 instruction_length:4;
+    u64 event_data;
+    u64 reserved7;
 };
 static_assert(sizeof(fred_complex)==64,"fred_complex must size in 64byte");
 namespace panic_context {
     struct GDTR
 {
-    uint16_t limit;
-    uint64_t base;
+    u16 limit;
+    u64 base;
 }__attribute__((packed));
 struct IDTR
 {
-    uint16_t limit;
-    uint64_t base;
+    u16 limit;
+    u64 base;
 }__attribute__((packed));  
 struct panic_error_specific_t{
-    uint32_t hardware_errorcode;
-    uint8_t interrupt_vec_num;
-    uint8_t is_hadware_interrupt:1;//非policy中断都有上下文，但是
+    u32 hardware_errorcode;
+    u8 interrupt_vec_num;
+    u8 is_hadware_interrupt:1;//非policy中断都有上下文，但是
 };    
 struct x64_context {
-    uint64_t rax;
-    uint64_t rbx;
-    uint64_t rcx;
-    uint64_t rdx;
-    uint64_t rsp;   
-    uint64_t rbp;
-    uint64_t rsi;
-    uint64_t rdi;
-    uint64_t r8;
-    uint64_t r9;
-    uint64_t r10;
-    uint64_t r11;
-    uint64_t r12;
-    uint64_t r13;
-    uint64_t r14;
-    uint64_t r15;
-    uint64_t rflags;
-    uint64_t rip;
+    u64 rax;
+    u64 rbx;
+    u64 rcx;
+    u64 rdx;
+    u64 rsp;   
+    u64 rbp;
+    u64 rsi;
+    u64 rdi;
+    u64 r8;
+    u64 r9;
+    u64 r10;
+    u64 r11;
+    u64 r12;
+    u64 r13;
+    u64 r14;
+    u64 r15;
+    u64 rflags;
+    u64 rip;
     GDTR gdtr;
     IDTR idtr;
-    uint64_t IA32_EFER;
-    uint64_t cr4;
-    uint64_t cr3;
-    uint64_t cr2;
-    uint64_t cr0;
-    uint64_t fs_base;
-    uint64_t gs_base;
-    uint64_t gs_kernel_base;
-    uint16_t gs;         // ...
-    uint16_t fs;
-    uint16_t ss;
-    uint16_t ds;
-    uint16_t es;
-    uint16_t cs;
+    u64 IA32_EFER;
+    u64 cr4;
+    u64 cr3;
+    u64 cr2;
+    u64 cr0;
+    u64 fs_base;
+    u64 gs_base;
+    u64 gs_kernel_base;
+    u16 gs;         // ...
+    u16 fs;
+    u16 ss;
+    u16 ds;
+    u16 es;
+    u16 cs;
 };
 }
 struct x64_standard_context_v2{
-    uint64_t rax;
-    uint64_t rbx;
-    uint64_t rcx;
-    uint64_t rdx;
-    uint64_t rsi;
-    uint64_t rdi;
-    uint64_t r8;
-    uint64_t r9;
-    uint64_t r10;
-    uint64_t r11;
-    uint64_t r12;
-    uint64_t r13;
-    uint64_t r14;
-    uint64_t r15;
-    uint64_t rbp;
+    u64 rax;
+    u64 rbx;
+    u64 rcx;
+    u64 rdx;
+    u64 rsi;
+    u64 rdi;
+    u64 r8;
+    u64 r9;
+    u64 r10;
+    u64 r11;
+    u64 r12;
+    u64 r13;
+    u64 r14;
+    u64 r15;
+    u64 rbp;
     union {
         fred_complex fred;
         idt_core_ctx idtctx;
     }core_ctx;
 };
 struct x64_errcode_exception_frame {
-    uint64_t rax;
-    uint64_t rbx;
-    uint64_t rcx;
-    uint64_t rdx;
-    uint64_t rsi;
-    uint64_t rdi;
-    uint64_t r8;
-    uint64_t r9;
-    uint64_t r10;
-    uint64_t r11;
-    uint64_t r12;
-    uint64_t r13;
-    uint64_t r14;
-    uint64_t r15;
-    uint64_t rbp;
-    uint64_t errcode;
+    u64 rax;
+    u64 rbx;
+    u64 rcx;
+    u64 rdx;
+    u64 rsi;
+    u64 rdi;
+    u64 r8;
+    u64 r9;
+    u64 r10;
+    u64 r11;
+    u64 r12;
+    u64 r13;
+    u64 r14;
+    u64 r15;
+    u64 rbp;
+    u64 errcode;
     iret_complex_context iret_context;
 };
 struct x64_fred_context{
-    uint64_t rax;
-    uint64_t rbx;
-    uint64_t rcx;
-    uint64_t rdx;
-    uint64_t rsi;
-    uint64_t rdi;
-    uint64_t r8;
-    uint64_t r9;
-    uint64_t r10;
-    uint64_t r11;
-    uint64_t r12;
-    uint64_t r13;
-    uint64_t r14;
-    uint64_t r15;
-    uint64_t rbp;
+    u64 rax;
+    u64 rbx;
+    u64 rcx;
+    u64 rdx;
+    u64 rsi;
+    u64 rdi;
+    u64 r8;
+    u64 r9;
+    u64 r10;
+    u64 r11;
+    u64 r12;
+    u64 r13;
+    u64 r14;
+    u64 r15;
+    u64 rbp;
     fred_complex fred;
 };
 void filt_frame(x64_standard_context_v2*frame,x64_errcode_exception_frame*raw);

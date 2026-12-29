@@ -12,6 +12,7 @@
  * 模块总览与拆分地图见 `e1000e_kshell_internal.hpp`。
  */
 
+#include "abi/base_types.h"
 #include "e1000e_kshell_internal.hpp"
 
 #include "arch/x86_64/PCIe/pcie_config.h"
@@ -23,7 +24,7 @@
 namespace e1000e_shell {
 
 // ── 静态设备实例 ──────────────────────────────────────────────────
-alignas(64) uint8_t g_dev_storage[sizeof(e1000e_device_v1_t)];
+alignas(64) u8 g_dev_storage[sizeof(e1000e_device_v1_t)];
 e1000e_device_v1_t* g_dev = nullptr;
 pcie_cfg::bdf_t     g_bdf{};
 
@@ -72,17 +73,17 @@ bool tok_is(const token_t& t, const char* s)
     return true;
 }
 
-bool parse_hex_span(const char* s, size_t n, uint32_t* out)
+bool parse_hex_span(const char* s, size_t n, u32* out)
 {
     if (s == nullptr || out == nullptr || n == 0 || n > 8)
         return false;
-    uint32_t v = 0;
+    u32 v = 0;
     for (size_t i = 0; i < n; ++i) {
         const char c = s[i];
-        uint32_t d = 0;
-        if (c >= '0' && c <= '9')       d = (uint32_t)(c - '0');
-        else if (c >= 'a' && c <= 'f')  d = (uint32_t)(c - 'a' + 10);
-        else if (c >= 'A' && c <= 'F')  d = (uint32_t)(c - 'A' + 10);
+        u32 d = 0;
+        if (c >= '0' && c <= '9')       d = (u32)(c - '0');
+        else if (c >= 'a' && c <= 'f')  d = (u32)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F')  d = (u32)(c - 'A' + 10);
         else                            return false;
         v = (v << 4) | d;
     }
@@ -91,16 +92,16 @@ bool parse_hex_span(const char* s, size_t n, uint32_t* out)
 }
 
 /// 取一个非负整数 token（十进制 / 0x 十六进制 / 0b 二进制都接受；上限由调用方给）。
-bool token_u32(const token_t& t, uint32_t limit, uint32_t* out)
+bool token_u32(const token_t& t, u32 limit, u32* out)
 {
     if (out == nullptr)
         return false;
     if (t.type != TOKEN_TYPE_NUM_DEC && t.type != TOKEN_TYPE_NUM_HEX &&
         t.type != TOKEN_TYPE_NUM_BIN)
         return false;
-    if (t.num_value < 0 || t.num_value > static_cast<int64_t>(limit))
+    if (t.num_value < 0 || t.num_value > static_cast<i64>(limit))
         return false;
-    *out = static_cast<uint32_t>(t.num_value);
+    *out = static_cast<u32>(t.num_value);
     return true;
 }
 
@@ -131,12 +132,12 @@ bool parse_bdf(const token_t& t, pcie_cfg::bdf_t* out)
 
     const char* bus_s = parts[0];
     size_t bus_n = lens[0];
-    uint16_t seg = 0;
+    u16 seg = 0;
     if (np == 3) {
-        uint32_t v = 0;
+        u32 v = 0;
         if (!parse_hex_span(parts[0], lens[0], &v) || v > 0xFFFFu)
             return false;
-        seg = (uint16_t)v;
+        seg = (u16)v;
         bus_s = parts[1];
         bus_n = lens[1];
     }
@@ -154,7 +155,7 @@ bool parse_bdf(const token_t& t, pcie_cfg::bdf_t* out)
         }
     }
 
-    uint32_t bus = 0, dev = 0, func = 0;
+    u32 bus = 0, dev = 0, func = 0;
     if (!parse_hex_span(bus_s, bus_n, &bus) || bus > 0xFFu)
         return false;
     if (!parse_hex_span(dev_s, dev_n, &dev) || dev > 31u)
@@ -164,9 +165,9 @@ bool parse_bdf(const token_t& t, pcie_cfg::bdf_t* out)
         return false;
 
     out->seg = seg;
-    out->bus = (uint8_t)bus;
-    out->dev = (uint8_t)dev;
-    out->func = (uint8_t)func;
+    out->bus = (u8)bus;
+    out->dev = (u8)dev;
+    out->func = (u8)func;
     return true;
 }
 
@@ -219,13 +220,13 @@ bool auto_locate_one(exec_log_slice& out, pcie_cfg::bdf_t* out_bdf)
 
 // ── TX 用例的帧缓冲（DMA，多个描述符共享同一块内容）────────────────
 phyaddr_t g_frame_pa = 0;
-uint8_t*  g_frame_va = nullptr;
-uint64_t  g_frame_bytes = 0;
+u8*  g_frame_va = nullptr;
+u64  g_frame_bytes = 0;
 
 namespace {
 
 /// 单帧缓冲：16 KiB（4 页）覆盖 9014 B 巨帧，还剩头部/对齐余量。
-constexpr uint64_t kFrameBufferBytes = 16384;
+constexpr u64 kFrameBufferBytes = 16384;
 static_assert(kFrameBufferBytes >= kMaxFrameLen,
               "单帧 DMA 缓冲必须装得下最大帧");
 
@@ -242,7 +243,7 @@ static_assert(kFrameBufferBytes >= kMaxFrameLen,
  * 「描述符/帧内容不是我们写的那份」，先查页属性，不要先加无条件 clflush
  * （那会掩盖真正的问题）。
  */
-bool ensure_frame_buffer(uint16_t len)
+bool ensure_frame_buffer(u16 len)
 {
     if (len > kFrameBufferBytes)
         return false;
@@ -258,20 +259,20 @@ bool ensure_frame_buffer(uint16_t len)
             return false;
         }
         g_frame_pa = frame_pa;
-        g_frame_va = reinterpret_cast<uint8_t*>(
+        g_frame_va = reinterpret_cast<u8*>(
             static_cast<uintptr_t>(PHYACC_VA(g_frame_pa)));
         g_frame_bytes = kFrameBufferBytes;
         __builtin_memset(g_frame_va, 0, g_frame_bytes);
     }
 
-    uint8_t* f = g_frame_va;
-    for (uint32_t i = 0; i < 6; ++i)
+    u8* f = g_frame_va;
+    for (u32 i = 0; i < 6; ++i)
         f[i] = 0xFF;                         // dst：广播
     f[6] = 0x02; f[7] = 0x00; f[8] = 0x5E;
     f[9] = 0x00; f[10] = 0x53; f[11] = 0x01; // src：本地管理地址
     f[12] = 0x88; f[13] = 0xB5;              // ethertype：实验用
-    for (uint16_t i = 14; i < len; ++i)
-        f[i] = (uint8_t)(0x40 + (i & 0x3F));
+    for (u16 i = 14; i < len; ++i)
+        f[i] = (u8)(0x40 + (i & 0x3F));
     return true;
 }
 

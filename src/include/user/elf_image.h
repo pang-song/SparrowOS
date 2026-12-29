@@ -14,25 +14,25 @@
  * 本层不做进程构造、不碰调度、不写 kshell 日志（内核 pr_* 除外）。
  * ════════════════════════════════════════════════════════════════════════ */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 struct inode_t;
 struct vfs_view_t;
 
 struct load_seg {
-    uint64_t vaddr;
-    uint64_t vend;
-    uint64_t offset;
-    uint64_t filesz;
-    uint64_t memsz;
-    uint32_t flags;   // PF_R / PF_W / PF_X
+    u64 vaddr;
+    u64 vend;
+    u64 offset;
+    u64 filesz;
+    u64 memsz;
+    u32 flags;   // PF_R / PF_W / PF_X
 };
 
-inline constexpr uint32_t ELF_MAX_LOAD_SEGS   = 32;
-inline constexpr uint32_t ELF_MAX_PHNUM       = 4096;
-inline constexpr uint64_t ELF_MAX_IMAGE_BYTES = 1ull << 30;   // 1 GiB 上限
-inline constexpr uint64_t ELF_PAGE_SIZE       = 0x1000ull;
-inline constexpr uint64_t ELF_PAGE_MASK       = ELF_PAGE_SIZE - 1;
+inline constexpr u32 ELF_MAX_LOAD_SEGS   = 32;
+inline constexpr u32 ELF_MAX_PHNUM       = 4096;
+inline constexpr u64 ELF_MAX_IMAGE_BYTES = 1ull << 30;   // 1 GiB 上限
+inline constexpr u64 ELF_PAGE_SIZE       = 0x1000ull;
+inline constexpr u64 ELF_PAGE_MASK       = ELF_PAGE_SIZE - 1;
 
 /* 一次装载的元数据：VFS inode 引用 + 校验产物（不再持有镜像物理拷贝）。
  *
@@ -41,13 +41,13 @@ inline constexpr uint64_t ELF_PAGE_MASK       = ELF_PAGE_SIZE - 1;
  * `phdr_addr`（覆盖 e_phoff 的 PT_LOAD：p_vaddr + (e_phoff - p_offset)；
  * 无段覆盖时为 0）。AT_PHDR 直接取 phdr_addr。 */
 struct elf_image {
-    uint64_t size  = 0;    // 文件字节数（inode i_size 快照）
-    uint32_t nload = 0;    // 校验通过的 PT_LOAD 数
-    uint64_t entry = 0;    // e_entry（已确认落在可执行 PT_LOAD 内）
-    uint64_t e_phoff = 0;       // 程序头表文件偏移
-    uint32_t e_phentsize = 0;   // 程序头项大小（校验为 sizeof(Elf64_Phdr)=56）
-    uint32_t e_phnum = 0;       // 程序头项数
-    uint64_t phdr_addr = 0;     // 程序头表运行时地址；无 PT_LOAD 覆盖 = 0
+    u64 size  = 0;    // 文件字节数（inode i_size 快照）
+    u32 nload = 0;    // 校验通过的 PT_LOAD 数
+    u64 entry = 0;    // e_entry（已确认落在可执行 PT_LOAD 内）
+    u64 e_phoff = 0;       // 程序头表文件偏移
+    u32 e_phentsize = 0;   // 程序头项大小（校验为 sizeof(Elf64_Phdr)=56）
+    u32 e_phnum = 0;       // 程序头项数
+    u64 phdr_addr = 0;     // 程序头表运行时地址；无 PT_LOAD 覆盖 = 0
     load_seg segs[ELF_MAX_LOAD_SEGS];
     inode_t* inode = nullptr;   // 装载文件 inode（持 1 个 VFS 引用）
 };

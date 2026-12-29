@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "memory/memory_base.h"
 #include "abi/boot.h"
 // ════════════════════════════════════════════════════════════════
@@ -22,7 +22,7 @@
 // 跨 TU ODR 安全，落在 .rodata。
 // ════════════════════════════════════════════════════════════════
 
-enum asset_kind : uint8_t {
+enum asset_kind : u8 {
     ASSET_KIND_MEM_INTERVAL = 0,   // data → vm_interval
     ASSET_KIND_MOVABLE_FILE = 1,   // data → movable_file_entry_t
     ASSET_KIND_PHYMEM_BLOB  = 2,   // data → 裸 blob（大小看后续 arg）
@@ -36,8 +36,8 @@ struct asset_entry_t {          // 是init.elf,kernel.elf以及中间transfer_pa
 };
 struct asset_route_entry_t {
     const char* type_name;    // 多arg name 的 arg1
-    uint8_t     kind;
-    uint16_t    desc_size;    // 该类型 desc blob 字节数（包内重定位/校验用）
+    u8     kind;
+    u16    desc_size;    // 该类型 desc blob 字节数（包内重定位/校验用）
 };
 
 inline constexpr asset_route_entry_t asset_route_table[] = {
@@ -45,20 +45,20 @@ inline constexpr asset_route_entry_t asset_route_table[] = {
     { "movable", ASSET_KIND_MOVABLE_FILE, sizeof(movable_file_entry_t) },
     { "blob",    ASSET_KIND_PHYMEM_BLOB,  0 },
     { "arch",    ASSET_KIND_ARCH,         0 },
-    { "scalar",  ASSET_KIND_SCALAR,       sizeof(uint64_t) },
+    { "scalar",  ASSET_KIND_SCALAR,       sizeof(u64) },
     { "pint",    ASSET_KIND_PINTERVAL,    sizeof(p_interval) },
 };
 
-inline constexpr uint32_t asset_route_table_count() {
+inline constexpr u32 asset_route_table_count() {
     return sizeof(asset_route_table) / sizeof(asset_route_table[0]);
 }
 
 // arg1 与类型名精确匹配（token 级，不带空格；arg1_len = 首个空格前长度）
-inline bool asset_route_token_match(const char* arg1, uint64_t arg1_len, const char* type_name) {
-    uint64_t tl = 0;
+inline bool asset_route_token_match(const char* arg1, u64 arg1_len, const char* type_name) {
+    u64 tl = 0;
     while (type_name[tl]) ++tl;
     if (tl != arg1_len) return false;
-    for (uint64_t k = 0; k < arg1_len; ++k)
+    for (u64 k = 0; k < arg1_len; ++k)
         if (arg1[k] != type_name[k]) return false;
     return true;
 }
@@ -66,10 +66,10 @@ inline bool asset_route_token_match(const char* arg1, uint64_t arg1_len, const c
 // arg1（多arg name 首个空格后的 token）→ 路由条目；未命中返回 nullptr
 inline const asset_route_entry_t* resolve_asset_route(const char* arg1) {
     if (!arg1) return nullptr;
-    uint64_t l = 0;
+    u64 l = 0;
     while (arg1[l] && arg1[l] != ' ') ++l;
 
-    for (uint32_t i = 0; i < asset_route_table_count(); ++i)
+    for (u32 i = 0; i < asset_route_table_count(); ++i)
         if (asset_route_token_match(arg1, l, asset_route_table[i].type_name))
             return &asset_route_table[i];
     return nullptr;

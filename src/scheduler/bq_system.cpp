@@ -15,6 +15,7 @@
  * 锁纪律：task_wait_queue::lock > task_lock > sched_lock（见 Docs/LockDiscipline.md §三）
  * ═══════════════════════════════════════════════════════════════════════ */
 
+#include "abi/base_types.h"
 #include "Scheduler/kthread_abi.h"
 #include "Scheduler/per_processor_scheduler.h"
 #include "Scheduler/bq_system.h"
@@ -52,8 +53,8 @@ bool bq_pop_head(task_wait_queue* q, blocked_tasks_clamps_t* batch)
     return batch->batch_count != 0;
 }
 
-uint32_t bq_pop_head_n(task_wait_queue* q,
-                       blocked_tasks_clamps_t* batch, uint32_t n)
+u32 bq_pop_head_n(task_wait_queue* q,
+                       blocked_tasks_clamps_t* batch, u32 n)
 {
     if (!q || !batch || n == 0) return 0;
     batch->batch_count = 0;
@@ -72,16 +73,16 @@ void bq_flush_pending(blocked_tasks_clamps_t *clamp){
     // 只服务内核等待原语续体（choose==priv 的 block_if_equal 等）：class-2 用户
     // 任务 choose==u_ctx，返回值在 uctx->xtd_ctx.rax，由阻塞侧默认值/唤醒侧在
     // ready 之前处理，本函数绝不覆盖它。
-    constexpr uint8_t rax_enc = 0b01;
+    constexpr u8 rax_enc = 0b01;
 
-    for (uint32_t i = 0; i < clamp->batch_count; ++i) {
+    for (u32 i = 0; i < clamp->batch_count; ++i) {
         task* t = clamp->arr[i];
         if (!t) continue;
         spinlock_interrupt_about_guard gt(t->task_lock);
         const task_state_t st = t->get_state();
         if (st != task_state_t::blocked) {
             // 已 ready/running/zombie/init：无需（也不可）唤醒，避免重复入队 [MS-7/MS-8]。
-            t->wait_kind = (uint8_t)sync_wait_kind_t::wait_none;
+            t->wait_kind = (u8)sync_wait_kind_t::wait_none;
             clamp->arr[i] = nullptr;
             continue;
         }
@@ -91,7 +92,7 @@ void bq_flush_pending(blocked_tasks_clamps_t *clamp){
             t->wake_pending = true;
             if (t->choose == task::ctx_choose::priv)
                 t->wake_pending_rax = rax_enc;
-            t->wait_kind = (uint8_t)sync_wait_kind_t::wait_none;
+            t->wait_kind = (u8)sync_wait_kind_t::wait_none;
             clamp->arr[i] = nullptr;   // 本项不参与第二轮入队
             continue;
         }
@@ -99,16 +100,16 @@ void bq_flush_pending(blocked_tasks_clamps_t *clamp){
             t->priv_ctx.rax = rax_enc;
         t->set_ready();
         t->on_blockers_queue_bit = false;
-        t->wait_kind = (uint8_t)sync_wait_kind_t::wait_none;
+        t->wait_kind = (u8)sync_wait_kind_t::wait_none;
         t->task_event_shift(task::event_type_t::offline);
     }
 
-    for (uint32_t i = 0; i < clamp->batch_count; ++i) {
+    for (u32 i = 0; i < clamp->batch_count; ++i) {
         task* t = clamp->arr[i];
         if (!t) continue;
         // [affinity] 唤醒落点按掩码选：0（随波逐流）→ 上次核（软亲和）；
         // 非 0 → 优先上次核（若在掩码内），否则最低置位核。
-        const uint32_t target_cpu = task_pick_cpu(t, t->belonged_processor_id,
+        const u32 target_cpu = task_pick_cpu(t, t->belonged_processor_id,
                                                   fast_get_processor_id());
         per_processor_scheduler* target = get_other_scheduler(target_cpu);
         {

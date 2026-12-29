@@ -93,7 +93,7 @@
  * ────────────────────────────────────────────────────────────────────────────
  */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <stddef.h>
 
 /* ========================================================================== */
@@ -114,7 +114,7 @@
 #define PASS_THROUGH_DEVICE_GRAPHICS_INFO     0x0001U
 
 /* v2 的偏移量类型：相对 BootInfoHeader_v2 起始地址的字节偏移。 */
-typedef uint64_t bootinfo_offset_t;
+typedef u64 bootinfo_offset_t;
 
 /* ========================================================================== */
 /* 共用元素类型                                                                */
@@ -135,14 +135,14 @@ typedef uint64_t bootinfo_offset_t;
  * loader 不做类型翻译，直接写 EFI 原值。
  */
 typedef struct {
-    uint32_t Type;
-    uint32_t ReservedA;
+    u32 Type;
+    u32 ReservedA;
 
-    uint64_t PhysicalStart;
-    uint64_t VirtualStart;
-    uint64_t NumberOfPages;
-    uint64_t Attribute;
-    uint64_t ReservedB;
+    u64 PhysicalStart;
+    u64 VirtualStart;
+    u64 NumberOfPages;
+    u64 Attribute;
+    u64 ReservedB;
 } EFI_MEMORY_DESCRIPTORX64;
 
 /**
@@ -162,8 +162,8 @@ typedef struct {
  */
 struct loaded_file_entry {
     char     file_name[256];
-    uint64_t file_size;
-    uint16_t file_type;
+    u64 file_size;
+    u16 file_type;
     void*    raw_data;          /* PA，见上方语义 */
 };
 
@@ -178,7 +178,7 @@ struct loaded_file_entry {
  *   FrameBufferBase 是 MMIO、不在窗口内，见顶部 PA/VA 矩阵第 ③ 条。
  */
 struct pass_through_device_info {
-    uint16_t device_info;
+    u16 device_info;
     void*    specify_data;      /* PA，见上方语义 */
 };
 
@@ -190,13 +190,13 @@ struct pass_through_device_info {
  * FrameBufferBase 是【PA】。MMIO 不在 DRAM 窗口内，需单独映射（见 D6）。
  */
 typedef struct {
-    uint32_t horizentalResolution;
-    uint32_t verticalResolution;
-    uint32_t pixelFormat;       /* EFI_GRAPHICS_PIXEL_FORMAT 原值 */
-    uint32_t PixelsPerScanLine;
-    uint64_t FrameBufferBase;   /* PA */
-    uint32_t FrameBufferSize;
-    uint32_t Reserved0;         /* 显式补齐到 32B，禁止依赖编译器尾填充 */
+    u32 horizentalResolution;
+    u32 verticalResolution;
+    u32 pixelFormat;       /* EFI_GRAPHICS_PIXEL_FORMAT 原值 */
+    u32 PixelsPerScanLine;
+    u64 FrameBufferBase;   /* PA */
+    u32 FrameBufferSize;
+    u32 Reserved0;         /* 显式补齐到 32B，禁止依赖编译器尾填充 */
 } bootinfo_graphic_info_t;
 
 /**
@@ -215,12 +215,12 @@ typedef struct {
  * 直接 reinterpret_cast 成 vm_interval*；必须走 boot.h 里的转换函数。
  */
 typedef struct {
-    uint64_t vpn;
-    uint64_t ppn;
-    uint64_t npages;
-    uint8_t  access_bits;
-    uint8_t  cache_strategy;
-    uint8_t  Reserved0[6];
+    u64 vpn;
+    u64 ppn;
+    u64 npages;
+    u8  access_bits;
+    u8  cache_strategy;
+    u8  Reserved0[6];
 } bootinfo_vm_interval_t;
 
 #define BOOTINFO_PG_IS_KERNEL      0x01U
@@ -318,27 +318,27 @@ typedef struct {
  *    不等即 halt（这是 loader ↔ init 的交叉校验，不是第二事实源）。
  */
 typedef struct {
-    uint64_t signature;                     /* BOOTINFO_SIGNATURE_V2 */
-    uint32_t total_size;                    /* 包的字节数，必须 >= sizeof(本结构) */
-    uint32_t version;                       /* BOOTINFO_VERSION_V2 */
+    u64 signature;                     /* BOOTINFO_SIGNATURE_V2 */
+    u32 total_size;                    /* 包的字节数，必须 >= sizeof(本结构) */
+    u32 version;                       /* BOOTINFO_VERSION_V2 */
 
-    uint64_t loaded_file_count;
+    u64 loaded_file_count;
     bootinfo_offset_t loaded_files;         /* -> struct loaded_file_entry[count] */
 
-    uint64_t memory_map_entry_count;
+    u64 memory_map_entry_count;
     bootinfo_offset_t memory_map_ptr;       /* -> EFI_MEMORY_DESCRIPTORX64[count] */
 
-    uint64_t pass_through_device_info_count;
+    u64 pass_through_device_info_count;
     bootinfo_offset_t pass_through_devices; /* -> struct pass_through_device_info[count] */
 
-    uint64_t gST_ptr;                       /* PA；仅 Phase 1b 之前可用，见顶部 PA/VA 矩阵 ④ */
+    u64 gST_ptr;                       /* PA；仅 Phase 1b 之前可用，见顶部 PA/VA 矩阵 ④ */
 
-    uint32_t logical_processor_count;       /* UEFI MP Services 的“总数”，含未启用 CPU */
+    u32 logical_processor_count;       /* UEFI MP Services 的“总数”，含未启用 CPU */
 
-    uint32_t vmintervals_count;
+    u32 vmintervals_count;
     bootinfo_offset_t vmintervals_array;    /* -> bootinfo_vminterval_t[count]，必须 == 6 */
 
-    uint32_t uart_base_port;                /* UART 端口基址（权威值，init 必须消费）：
+    u32 uart_base_port;                /* UART 端口基址（权威值，init 必须消费）：
                                              *   0 < port <= 0xFFFF → 合法端口，init 用它初始化串口；
                                              *   port == 0 或 port >= 0x10000 → 本机无串口：
                                              *     串口路径全 no-op（绝不轮询不存在的 LSR），
@@ -351,7 +351,7 @@ typedef struct {
                                              * 消费链：init 定格 → "uart_base scalar" 资产 →
                                              * kernel.elf（禁止任何一侧写死 COM1）。 */
 
-    uint64_t dram_top;                      /* DRAM 实测上界：loader 在 EBS 之后【只读不改】
+    u64 dram_top;                      /* DRAM 实测上界：loader 在 EBS 之后【只读不改】
                                              * 内存表，按【7 类】口径推算最高末尾：
                                              *   ConventionalMemory ∪ LoaderCode/Data ∪
                                              *   BootServicesCode/Data ∪ RuntimeServicesCode/Data

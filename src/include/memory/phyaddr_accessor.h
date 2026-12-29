@@ -1,14 +1,15 @@
 #pragma once
+#include "abi/base_types.h"
 #include "AddresSpace.h"
 #include "all_pages_arr.h"
 #include "panic.h"
-constexpr uint8_t CACHE_SLOT_COUNT = 16;
+constexpr u8 CACHE_SLOT_COUNT = 16;
 
 class PhyAddrAccessor {
     static vm_interval BASIC_interval;          // 底座恒等映射区间
     static vm_interval cache_tb[CACHE_SLOT_COUNT]; // stage2 扩展映射缓存
-    static uint64_t   lru_tick[CACHE_SLOT_COUNT];  // LRU 最近访问时间戳 (单调递增)
-    static uint64_t   access_clock;                // 全局访问时钟
+    static u64   lru_tick[CACHE_SLOT_COUNT];  // LRU 最近访问时间戳 (单调递增)
+    static u64   access_clock;                // 全局访问时钟
 
     // 阶段判定
     static bool is_not_ready() { return BASIC_interval.npages == 0; }
@@ -27,18 +28,18 @@ class PhyAddrAccessor {
 public:
     static void Init(vm_interval basic_interval);
 
-    static uint8_t  readu8(phyaddr_t addr);
-    static uint16_t readu16(phyaddr_t addr);
-    static uint32_t readu32(phyaddr_t addr);
-    static uint64_t readu64(phyaddr_t addr);
+    static u8  readu8(phyaddr_t addr);
+    static u16 readu16(phyaddr_t addr);
+    static u32 readu32(phyaddr_t addr);
+    static u64 readu64(phyaddr_t addr);
 
-    static void writeu8(phyaddr_t addr, uint8_t value);
-    static void writeu16(phyaddr_t addr, uint16_t value);
-    static void writeu32(phyaddr_t addr, uint32_t value);
-    static void writeu64(phyaddr_t addr, uint64_t value);
+    static void writeu8(phyaddr_t addr, u8 value);
+    static void writeu16(phyaddr_t addr, u16 value);
+    static void writeu32(phyaddr_t addr, u32 value);
+    static void writeu64(phyaddr_t addr, u64 value);
 
     // stage1 only：无 MMU 时的粗放搬运，stage2 下返回 false
-    static bool paddr_memcpy(phyaddr_t dest, phyaddr_t src, uint64_t size);
+    static bool paddr_memcpy(phyaddr_t dest, phyaddr_t src, u64 size);
 
     static void cache_flush(phyaddr_t addr);
     static void cache_flush_serial(phyaddr_t addr);

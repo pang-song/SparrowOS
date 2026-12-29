@@ -28,6 +28,7 @@
  * 错误码口径：0 / -errno。本文件不打印。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include "abi/base_types.h"
 #include <cerrno>
 #include "vfs/namespace.h"
 
@@ -38,9 +39,9 @@
 
 namespace {
 
-inline int vfs_err(int64_t code) { return -static_cast<int>(code); }
+inline int vfs_err(i64 code) { return -static_cast<int>(code); }
 
-bool name_is_dot_or_dotdot(const char* name, uint16_t len)
+bool name_is_dot_or_dotdot(const char* name, u16 len)
 {
     if (len == 1 && name[0] == '.') return true;
     return len == 2 && name[0] == '.' && name[1] == '.';
@@ -49,12 +50,12 @@ bool name_is_dot_or_dotdot(const char* name, uint16_t len)
 /* 父目录一侧的挂载点计数：终局 walk 会跨进子挂载，拿到的是子 sb 的根
  *（那个根的 d_mount_count 恒为 0）；只有父挂载里的挂载点 dentry 才有计数。
  * 计数在 d_lock 内快照，dput 放锁外。 */
-int mountpoint_busy(dentry_t* parent, const char* name, uint16_t len)
+int mountpoint_busy(dentry_t* parent, const char* name, u16 len)
 {
     dentry_t* d = d_lookup(parent->d_sb, parent, name, len);
     if (!d) return 0;
 
-    uint32_t count = 0;
+    u32 count = 0;
     {
         spinlock_interrupt_about_guard g(d->d_lock);
         count = d->d_mount_count;
@@ -85,7 +86,7 @@ int resolve_parent_sb(vfs_view_t* view, const vfs_path_at_t& at,
 
 /* 锁内主体。调用时 s_vfs_lock(write) 已由外层持有。 */
 int rename_locked(vfs_view_t* view, const vfs_path_at_t& old_at,
-                  const vfs_path_at_t& new_at, uint32_t flags)
+                  const vfs_path_at_t& new_at, u32 flags)
 {
     ns_parent_ref opar{};
     ns_parent_ref npar{};
@@ -163,7 +164,7 @@ int rename_locked(vfs_view_t* view, const vfs_path_at_t& old_at,
     /* ── 5. 后端调用前先分配名字副本：OOM 时真相与 dentry 都未动。── */
     name_buf = new char[static_cast<size_t>(npar.parent.name_len) + 1u];
     if (!name_buf) { ret = vfs_err(ENOMEM); goto out; }
-    for (uint16_t i = 0; i < npar.parent.name_len; ++i) {
+    for (u16 i = 0; i < npar.parent.name_len; ++i) {
         name_buf[i] = npar.parent.name[i];
     }
     name_buf[npar.parent.name_len] = '\0';
@@ -245,12 +246,12 @@ int link_locked(vfs_view_t* view, const vfs_path_at_t& old_at,
     if (SPARROW_S_ISDIR(src->i_mode)) { ret = vfs_err(EPERM); goto out; }
 
     {
-        uint32_t nlink = 0;
+        u32 nlink = 0;
         {
             spinlock_interrupt_about_guard g(src->i_lock);
             nlink = src->i_nlink;
         }
-        if (nlink == static_cast<uint32_t>(UINT32_MAX)) {
+        if (nlink == static_cast<u32>(UINT32_MAX)) {
             ret = vfs_err(EMLINK); goto out;
         }
     }
@@ -299,12 +300,12 @@ out:
 /* ════════════════════════════════ vfs_rename ════════════════════════════ */
 
 int vfs_rename(vfs_view_t* view, const vfs_path_at_t& old_at,
-               const vfs_path_at_t& new_at, uint32_t flags)
+               const vfs_path_at_t& new_at, u32 flags)
 {
     if (!view || !old_at.path || !new_at.path) return vfs_err(EINVAL);
 
     /* flags 白名单：0 / RENAME_NOREPLACE；EXCHANGE、WHITEOUT 等一律显式拒绝。 */
-    if (flags & ~static_cast<uint32_t>(RENAME_NOREPLACE)) {
+    if (flags & ~static_cast<u32>(RENAME_NOREPLACE)) {
         return vfs_err(EOPNOTSUPP);
     }
 
@@ -389,7 +390,7 @@ int vfs_symlink(vfs_view_t* view, const path_t* base, const char* path,
 
     /* 目标长度：0 → -ENOENT（Linux 行为）；超上限 → -ENAMETOOLONG。
      * 在取锁前判：错误不需要任何命名空间状态。 */
-    uint32_t tlen = 0;
+    u32 tlen = 0;
     while (target[tlen] != '\0') ++tlen;
     if (tlen == 0) return vfs_err(ENOENT);
     if (tlen > VFS_PATH_MAX - 1) return vfs_err(ENAMETOOLONG);
@@ -444,7 +445,7 @@ int vfs_symlink(vfs_view_t* view, const path_t* base, const char* path,
 }
 
 int vfs_readlink(vfs_view_t* view, const vfs_path_at_t& at,
-                 char* buf, uint32_t bufsiz)
+                 char* buf, u32 bufsiz)
 {
     if (!view || !at.path || !buf) return vfs_err(EINVAL);
     if (bufsiz == 0) return vfs_err(EINVAL);

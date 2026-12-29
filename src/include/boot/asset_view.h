@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "abi/asset_route.h"
 #include "boot/info_pkg_link.h"
 
@@ -34,13 +34,13 @@
 
 // 视图容量上限：当前 asset_names::all[] = 44 条，留一倍余量兜住未来增补。
 // 超出即视为生产者/消费者分叉，asset_view_init 返回 false（调用方 boot_halt）。
-constexpr uint32_t ASSET_VIEW_CAP = 64;
+constexpr u32 ASSET_VIEW_CAP = 64;
 
 struct asset_view_entry {
     const char* name;      // 完整多arg 串，指向包内；键 = arg0
     const void* data;      // desc blob，指向包内；只读
-    uint8_t     kind;      // asset_kind（init 时按 arg1 路由解析定死）
-    uint16_t    desc_size; // data blob 字节数
+    u8     kind;      // asset_kind（init 时按 arg1 路由解析定死）
+    u16    desc_size; // data blob 字节数
 };
 
 // 一次校验 + 建立只读视图。只能成功调用一次（s_ready 后返回 false）。
@@ -61,4 +61,4 @@ const asset_view_entry* asset_find(const char* arg0);
 bool asset_view_ready();
 
 // 有效条目总数（未就绪返回 0）。
-uint64_t asset_view_count();
+u64 asset_view_count();

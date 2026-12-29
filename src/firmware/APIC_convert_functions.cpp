@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "firmware/ACPI_APIC.h"
 #include "arch/x86_64/cpuid_intel.h"
 #include "util/OS_utils.h"
@@ -7,8 +8,8 @@ namespace APICtb_analyzed_structures {
         processor_x64_lapic_struct result;
         result.apicid = entry->APIC_id;
         result.true_is_x2apic_false_is_xapic_bit = 0; // 表示这是xAPIC而不是x2APIC
-        uint32_t self_apicid=query_x2apicid();
-        uint64_t apic_base=rdmsr(msr::apic::IA32_APIC_BASE);
+        u32 self_apicid=query_x2apicid();
+        u64 apic_base=rdmsr(msr::apic::IA32_APIC_BASE);
         if((self_apicid==entry->APIC_id)&&(apic_base&(1<<8)))result.is_bsp = 1;
         result.is_bsp = 0; // 如要求，默认设置为0
         return result;
@@ -18,8 +19,8 @@ namespace APICtb_analyzed_structures {
         processor_x64_lapic_struct result;
         result.apicid = entry->x2apic_id;
         result.true_is_x2apic_false_is_xapic_bit = 1; // 表示这是x2APIC
-        uint32_t self_apicid=query_x2apicid();
-        uint64_t apic_base=rdmsr(msr::apic::IA32_APIC_BASE);
+        u32 self_apicid=query_x2apicid();
+        u64 apic_base=rdmsr(msr::apic::IA32_APIC_BASE);
         if((self_apicid==entry->x2apic_id)&&(apic_base&(1<<8)))result.is_bsp = 1;
         result.is_bsp = 0; // 如要求，默认设置为0
         return result;
@@ -39,7 +40,7 @@ namespace APICtb_analyzed_structures {
         result.gsi = entry->global_system_interrupt;
         
         // 解析标志位
-        uint16_t flags = entry->flags;
+        u16 flags = entry->flags;
         result.flags.interrupt_polarity = static_cast<interrupt_polarity_type_t>(flags & 0x3);
         result.flags.interrupt_trigger_mode = static_cast<interrupt_trigger_mode_type_t>((flags >> 2) & 0x3);
         
@@ -51,7 +52,7 @@ namespace APICtb_analyzed_structures {
         result.gsi = entry->global_system_interrupt;
         
         // 解析标志位
-        uint16_t flags = entry->flags;
+        u16 flags = entry->flags;
         result.flags.interrupt_polarity = static_cast<interrupt_polarity_type_t>(flags & 0x3);
         result.flags.interrupt_trigger_mode = static_cast<interrupt_trigger_mode_type_t>((flags >> 2) & 0x3);
         
@@ -63,7 +64,7 @@ namespace APICtb_analyzed_structures {
         result.lint_number = entry->local_apic_lint;
         
         // 解析标志位
-        uint16_t flags = entry->flags;
+        u16 flags = entry->flags;
         result.flags.interrupt_polarity = static_cast<interrupt_polarity_type_t>(flags & 0x3);
         result.flags.interrupt_trigger_mode = static_cast<interrupt_trigger_mode_type_t>((flags >> 2) & 0x3);
         
@@ -75,7 +76,7 @@ namespace APICtb_analyzed_structures {
         result.lint_number = entry->local_x2apic_lint;
         
         // 解析标志位
-        uint16_t flags = entry->flags;
+        u16 flags = entry->flags;
         result.flags.interrupt_polarity = static_cast<interrupt_polarity_type_t>(flags & 0x3);
         result.flags.interrupt_trigger_mode = static_cast<interrupt_trigger_mode_type_t>((flags >> 2) & 0x3);
         

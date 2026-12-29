@@ -17,6 +17,7 @@
  *   锁序与上下文纪律不因本文件而变：见 Docs/LockDiscipline.md §3.5，
  *   入口只允许线程上下文（kshell / VFS 线程），禁止 IRQ / IPI / #PF 进入。
  */
+#include "abi/base_types.h"
 #include <new>
 
 #include "init/ravenfs/rfs_lock.h"
@@ -62,6 +63,6 @@ void rfs_rwlock_unlock_shared(rfs_rwlock& l) { as_rwlock(l)->unlock_shared(); }
 const char* rfs_lock_impl_name() { return "kmutex/krwlock"; }
 
 /* 真锁的违规会以死锁 / UB 暴露，不需要 no-op 世界那套配平计数。 */
-uint64_t rfs_lock_violations() { return 0; }
+u64 rfs_lock_violations() { return 0; }
 
 } // namespace rfs

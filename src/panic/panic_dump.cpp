@@ -22,6 +22,7 @@
  * 失败语义：fullmemdump 的 note 最后写 —— note 有效 = 完成。中途失败留下
  * 半形文件（phdr 的 p_filesz 与文件尺寸对不上），外部工具有判据，绝不谎报。
  */
+#include "abi/base_types.h"
 #include "panic/panic_dump.h"
 
 #include "util/fullmemdump.h"              // 执行体（init/panic 共用）
@@ -45,14 +46,14 @@ panic_dump::report g_report = {};
 inline const phymem_segment* pure_view_of(panic_bbs_t* bbs)
 {
     return reinterpret_cast<const phymem_segment*>(
-        reinterpret_cast<const uint8_t*>(bbs) + bbs->phymem_segments_off);
+        reinterpret_cast<const u8*>(bbs) + bbs->phymem_segments_off);
 }
 
 /// 文件名拷进 report（fullmemdump 的自动名落在它自己的静态缓冲里）。
 void copy_name(char dst[panic_dump::name_cap], const char* src)
 {
     if (dst == nullptr || src == nullptr) return;
-    uint32_t i = 0;
+    u32 i = 0;
     for (; i + 1 < panic_dump::name_cap && src[i] != '\0'; ++i) dst[i] = src[i];
     dst[i] = '\0';
 }
@@ -69,13 +70,13 @@ bool run(panic_bbs_t* bbs)
         panic_log::printk("panic_dump: off (no bbs)\n");
         return false;
     }
-    uint8_t target_uuid[16];
+    u8 target_uuid[16];
     g_report.configured = panic_boot_cfg_target_uuid(target_uuid) ? 1u : 0u;
 
     // ── 闸门零：/boot.cfg 的 panic.dump 总闸（默认 0 = 不转储）──
     //   >1 是预留档位：schema 目前把它判非法、保持默认 0，所以正常到不了这里；
     //   仍在此显式挡住，防止将来 schema 放宽后忘了定义新档位就误跑全量。
-    const uint8_t mode = panic_boot_cfg_dump_mode();
+    const u8 mode = panic_boot_cfg_dump_mode();
     g_report.mode = mode;
     if (mode == 0) {
         panic_log::printk("panic_dump: off (panic.dump=0)\n");
@@ -122,7 +123,7 @@ bool run(panic_bbs_t* bbs)
     // query_x2apicid()；0 = 未填/未知。这里原样交接，不猜。
     note.executor_x2apic_id      = bbs->whistle_blowser_x2apic_id;
     note.GS_complex_base         = bbs->GS_complex_base;
-    for (uint32_t i = 0; i < SPARROWOS_KSEG_COUNT; ++i)
+    for (u32 i = 0; i < SPARROWOS_KSEG_COUNT; ++i)
         note.kintervals[i] = bbs->kernel_4_sges[i];
     // v2：镜像身份原样搬（init Phase 4 从 phase_3a 资产抄进 bbs，这里不重算）。
     // 全零 = 未知；note 里会表现为 kernel_identity_is_usable() 为假。
@@ -133,10 +134,10 @@ bool run(panic_bbs_t* bbs)
     {
         char hex[2 * KERNEL_BUILD_ID_MAX + 1];
         static const char k_digits[] = "0123456789abcdef";
-        const uint32_t n = (note.kernel_id.build_id_len > KERNEL_BUILD_ID_MAX)
+        const u32 n = (note.kernel_id.build_id_len > KERNEL_BUILD_ID_MAX)
                                ? KERNEL_BUILD_ID_MAX
                                : note.kernel_id.build_id_len;
-        for (uint32_t i = 0; i < n; ++i) {
+        for (u32 i = 0; i < n; ++i) {
             hex[2 * i]     = k_digits[(note.kernel_id.build_id[i] >> 4) & 0xF];
             hex[2 * i + 1] = k_digits[note.kernel_id.build_id[i] & 0xF];
         }
@@ -189,11 +190,11 @@ bool run(panic_bbs_t* bbs)
     // fullmemdump 不回填这两个值。判据共用 memory_base.h 的同一个函数。
     {
         const phymem_segment* view = pkt.pure_view;
-        for (uint64_t i = 0; i < pkt.segs_count; ++i) {
+        for (u64 i = 0; i < pkt.segs_count; ++i) {
             const phymem_segment& s = view[i];
             if (!mem_type_is_dumpable_ram(s.type) || s.size == 0) continue;
             ++g_report.segs;
-            const uint64_t end = s.start + s.size;
+            const u64 end = s.start + s.size;
             if (end > g_report.top) g_report.top = end;
         }
     }

@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <stddef.h>
 
 // 前向声明，避免循环依赖
@@ -8,7 +8,7 @@ struct line_t;
 /**
  * @brief 命令危险等级
  */
-enum class command_risk_level_t : uint8_t {
+enum class command_risk_level_t : u8 {
     SAFE = 0,        // 只读操作，无风险
     WARNING = 1,     // 需要注意的操作
     DANGEROUS = 2    // 危险操作，需要确认
@@ -28,7 +28,7 @@ struct token_t {
     const char* str;      // 字符串起始位置（指向原始缓冲区）
     size_t len;           // 字符串长度
     token_type_t type;    // 词法单元类型
-    int64_t num_value;    // 如果是数字类型，存储解析后的数值
+    i64 num_value;    // 如果是数字类型，存储解析后的数值
 };
 
 /**
@@ -61,13 +61,13 @@ struct line_t {
  * @param out_value 输出参数，存储解析后的值
  * @return true 如果解析成功
  */
-inline bool token_to_uint64(const token_t& token, uint64_t* out_value) {
+inline bool token_to_uint64(const token_t& token, u64* out_value) {
     if (!out_value) return false;
 
     if (token.type == TOKEN_TYPE_NUM_BIN ||
         token.type == TOKEN_TYPE_NUM_HEX ||
         token.type == TOKEN_TYPE_NUM_DEC) {
-        *out_value = static_cast<uint64_t>(token.num_value);
+        *out_value = static_cast<u64>(token.num_value);
         return true;
     }
 

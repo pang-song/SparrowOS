@@ -11,7 +11,7 @@
  * 特殊设备 inode 的树恒空。
  *
  * 统一引用（D8 / §5.5；2026-12-22 9C-IV 根治法）：
- *   · `i_count` 是 inode 的**唯一权威引用计数**（uint64_t，原子访问），同时
+ *   · `i_count` 是 inode 的**唯一权威引用计数**（u64，原子访问），同时
  *     计入 VFS 对象引用（dentry/file/path/private_file）与 UMMU binding /
  *     临时宿主引用；`host.refcount` 指针绑定为 `&ino->i_count`。
  *   · 只有最后归零者触发 `vfs_inode_try_destroy`：`vfs_inode_put` 与
@@ -25,7 +25,7 @@
  * 的实际挂接归 M1-2。
  * ──────────────────────────────────────────────────────────────────────── */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <stddef.h>
 
 #include "vfs/vfs_types.h"
@@ -49,35 +49,35 @@ struct inode_t {
                                         *      见 ummu/content_tree.h 所有权注释）；
                                         *      目录型以及特殊设备文件 inode 恒空 */
 
-    uint64_t              i_ino;       /* [冻] 与 sb 组成身份键 */
+    u64              i_ino;       /* [冻] 与 sb 组成身份键 */
     superblock_t*         i_sb;        /* [冻] */
     const inode_ops*      i_op;        /* [实验] 后端能力表 */
     const file_ops*       i_fop;       /* [实验] 默认打开文件的操作表 */
 
-    uint32_t              i_mode;      /* [冻] S_IFMT | 权限位（Linux 编码） */
-    uint32_t              i_uid;       /* [软] 默认 0；0.2.1 B3 起溶解器可经
+    u32              i_mode;      /* [冻] S_IFMT | 权限位（Linux 编码） */
+    u32              i_uid;       /* [软] 默认 0；0.2.1 B3 起溶解器可经
                                         *      vfs_set_owner 落 image uid（i_lock 护） */
-    uint32_t              i_gid;       /* [软] 默认 0；同上（i_lock 护） */
-    uint32_t              i_nlink;     /* [冻] REG/LNK=名字数；DIR=2+直属子目录数 */
-    uint32_t              i_flags;     /* [软] I_NEW / I_ORPHAN / I_FREEING */
-    uint32_t              i_rdev;      /* [软] CHR/BLK 设备号；其余 0 */
-    uint32_t              _pad;
+    u32              i_gid;       /* [软] 默认 0；同上（i_lock 护） */
+    u32              i_nlink;     /* [冻] REG/LNK=名字数；DIR=2+直属子目录数 */
+    u32              i_flags;     /* [软] I_NEW / I_ORPHAN / I_FREEING */
+    u32              i_rdev;      /* [软] CHR/BLK 设备号；其余 0 */
+    u32              _pad;
 
-    uint64_t              i_size;      /* [冻] 字节数；目录=条目数（后端定义） */
+    u64              i_size;      /* [冻] 字节数；目录=条目数（后端定义） */
     /* S4：源 inode 失效/回收期间的「禁止新建 BORROWED 别名」闸门。
      * 受 i_lock 保护；punch_hole / truncate / release_all 在撤借/释放期间
      * 递增，private_file_borrow_alias 在 i_lock 内复核 >0 则回退私有复制，
      * 与 alias 建立串行（锁序不新增）。 */
-    uint32_t              i_borrow_hold;
-    uint32_t              _pad2;
-    int64_t               i_atime_s;   /* [软] */
-    uint32_t              i_atime_ns;  /* [软] */
-    int64_t               i_mtime_s;   /* [软] */
-    uint32_t              i_mtime_ns;  /* [软] */
-    int64_t               i_ctime_s;   /* [软] */
-    uint32_t              i_ctime_ns;  /* [软] */
+    u32              i_borrow_hold;
+    u32              _pad2;
+    i64               i_atime_s;   /* [软] */
+    u32              i_atime_ns;  /* [软] */
+    i64               i_mtime_s;   /* [软] */
+    u32              i_mtime_ns;  /* [软] */
+    i64               i_ctime_s;   /* [软] */
+    u32              i_ctime_ns;  /* [软] */
 
-    uint64_t              i_count;     /* [冻] 统一活动引用（原子）；VFS 引用 +
+    u64              i_count;     /* [冻] 统一活动引用（原子）；VFS 引用 +
                                         *      UMMU host.refcount（指针指向本字段） */
     spinlock_cpp_t        i_lock;      /* [软] 保护 i_size/i_nlink/i_flags/时间 */
     krwlock               i_rwsem;     /* [软] 读共享/写独占；串行 read/write/truncate */
@@ -98,7 +98,7 @@ struct inode_t {
     /* 0.2.2.5 S2：逻辑块大小提示（软，i_lock 护）。0 = 未设置，VFS fill_stat
      * 按历史口径回退 4096；bdev inode 置为设备 limits.logical_block_size，
      * 使 fstat.st_blksize 与 BLKSSZGET 一致。tmpfs/目录保持 0。 */
-    uint32_t i_blksize;
+    u32 i_blksize;
 };
 
 static_assert(offsetof(inode_t, host) == 0,
@@ -177,7 +177,7 @@ struct vfs_page_load_result {
  *   · out == nullptr 返回 nullptr 且不写；成功返回的 pin 由调用方消费一次。
  * 不可重试：需调用方释放资源/修正参数或等待后端恢复后重试。 */
 chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
-                                         uint64_t off,
+                                         u64 off,
                                          vfs_page_load_result* out);
 
 /* ── S1：MAP_SHARED 提前映射请求（字段一一对应调用方入参）── */
@@ -187,9 +187,9 @@ struct vfs_inode_premap_req {
     AddressSpace*    as;        /* 目标地址空间 */
     ummu_interval_t* iv;        /* 本次 bind 的 interval（按 host/host_off/bytes 匹配 binding） */
     content_host_t*  host;      /* CONTENT_INODE 或 CONTENT_BLOCK 宿主 */
-    uint64_t         host_off;  /* binding 起始 host 偏移（4K 对齐） */
-    uint64_t         bytes;     /* binding 字节数（4K 对齐） */
-    uint64_t         vend;      /* 区间上界（4K 对齐） */
+    u64         host_off;  /* binding 起始 host 偏移（4K 对齐） */
+    u64         bytes;     /* binding 字节数（4K 对齐） */
+    u64         vend;      /* 区间上界（4K 对齐） */
 };
 
 /* ── S1：MAP_SHARED 提前映射 ──
@@ -214,5 +214,5 @@ int vfs_inode_premap_resident(const vfs_inode_premap_req& req, pgaccess prot);
  * 归还源 borrow_count；owned 私有页保留（D4）。
  * 实现：src/vfs/private_file.cpp。 */
 int vfs_private_invalidate_borrowed_range(inode_t* src,
-                                          uint64_t src_off_lo,
-                                          uint64_t src_off_hi);
+                                          u64 src_off_lo,
+                                          u64 src_off_hi);

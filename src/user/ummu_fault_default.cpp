@@ -26,7 +26,7 @@
 
 #include "ummu/fault.h"
 
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <cerrno>
 
 #include "memory/AddresSpace.h"          /* AddressSpace / vm_interval / pgaccess */
@@ -55,7 +55,7 @@ bool swap_fault_panic_configured()
     return false;
 }
 
-bool present_write_target_valid(content_host_t* h, uint64_t off)
+bool present_write_target_valid(content_host_t* h, u64 off)
 {
     if (h == nullptr || h->klass != CONTENT_PRIVATE_FILE) return false;
     spinlock_interrupt_about_guard g(h->lock);
@@ -86,10 +86,10 @@ bool present_write_target_valid(content_host_t* h, uint64_t off)
         (ctx->interval_held ? ctx->interval : nullptr);
     ummu_interval_t* held_iv = nullptr;
     content_host_t* host = nullptr;
-    uint64_t host_off = 0;
-    uint64_t bytes = 0;
-    uint64_t vbase = 0;
-    uint64_t vend = 0;
+    u64 host_off = 0;
+    u64 bytes = 0;
+    u64 vbase = 0;
+    u64 vend = 0;
     pgaccess prot{};
 
     if (ctx->vm == nullptr || ctx->as == nullptr) {
@@ -147,7 +147,7 @@ bool present_write_target_valid(content_host_t* h, uint64_t off)
     if (ummu_pf_is_present(ctx->errcode) && write_fault) {
         /* S3b present 写 fault（PF-cow 放行）：验证确为私有文件借用 alias
          * （或并发 CoW 胜者 owned），失败按原 kill 口径。 */
-        const uint64_t off =
+        const u64 off =
             (work.vaddr - vbase + host_off) & ~0xFFFull;
         if (!present_write_target_valid(host, off)) {
             (void)ummu_host_put(host);
@@ -173,7 +173,7 @@ bool present_write_target_valid(content_host_t* h, uint64_t off)
     const int mk = ummu_faultin_page(&req, &res);
     if (mk < 0) {
         if (mk == -EIO && swap_fault_panic_configured()) {
-            const uint64_t off =
+            const u64 off =
                 (work.vaddr - vbase + host_off) & ~0xFFFull;
             bool swap_failed = false;
             if (host != nullptr) {

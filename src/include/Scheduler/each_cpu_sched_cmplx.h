@@ -22,7 +22,7 @@
  * 语义不变（仍是 per_processor_scheduler*，取证工具读 GS[5] 找调度器），
  * 跳 2 起其值取 &each_cpu_self().sched（与槽 6 同一结构体的两个视图）。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "Scheduler/per_processor_scheduler.h"   // per_processor_scheduler / task / Ktemplats（成员类型）
 #include "arch/x86_64/cpuid_intel.h"            // read_gs_u64（本核热路径取 GS 槽 6）
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"   // EACH_CPU_SCHED_CMPLX_GS_INDEX
@@ -46,7 +46,7 @@ struct sched_commit_area {
     per_processor_scheduler* sched;             // 本核调度器（补投 prev 要拿 sched_lock）
     task*    prev;
     task*    to_run;
-    uint32_t need_publish;                      // prev && prev != to_run
+    u32 need_publish;                      // prev && prev != to_run
 };
 // ⚠️ 禁止重排 sched_commit_area 内部字段：src/scheduler/yield.asm 的
 //    sched_commit_and_iret 里 r12 = &area → mov rsp, r12，把 &area 直接当帧指针，
@@ -73,13 +73,13 @@ struct each_cpu_sched_cmplx {
     task* volatile          leaving;
     // [FIX-F3 / MS-2/14] 每核「正在调度」门：next_task_with_routine()/resched()
     // 入口置位，提交切换（iretq 飞走）前清位；resched 见到置位即跳过（不嵌套）。
-    volatile uint8_t        in_sched;
+    volatile u8        in_sched;
 };
 
 // .bss 只留一个指针 + 一个核数快照（取代 g_sched_commit / g_sched_ncpu）。
 // 定义在 per_processor_scheduler.cpp；由 sched_handoff_init() 分配并填充。
 extern each_cpu_sched_cmplx* g_each_cpu_sched_cmplx;
-extern uint32_t g_each_cpu_sched_cmplx_ncpu;
+extern u32 g_each_cpu_sched_cmplx_ncpu;
 
 // ── 访问器（实现在 per_processor_scheduler.cpp）────────────────────────────
 // 本核热路径一律用 each_cpu_self()（GS 槽 6 → &g_each_cpu_sched_cmplx[pid]，
@@ -89,4 +89,4 @@ extern uint32_t g_each_cpu_sched_cmplx_ncpu;
 // 不只记录 —— pid 来自 task::belonged_processor_id，可被踩坏，越界后原本会
 // 写野内存，把「索引被踩」当场定性为真 bug，宁可 panic 也不静默损坏。
 each_cpu_sched_cmplx& each_cpu_self();
-each_cpu_sched_cmplx& each_cpu_at(uint32_t pid);
+each_cpu_sched_cmplx& each_cpu_at(u32 pid);

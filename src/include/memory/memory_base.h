@@ -1,8 +1,8 @@
 #pragma once
-#include  <stdint.h>
+#include "abi/base_types.h"
 #include <cerrno>
 #include <util/lock.h>
-enum class page_state_t : uint8_t { 
+enum class page_state_t : u8 { 
     free = 0, 
     kernel_persisit =1,//内核初始化的时候分配的那些持久元数据，比如pages_arr/fpa_bitsmap/GS_complex以及kernel.elf的那四大核心段（.text .rodata .data .bss）
     kernel_file_property=2,//主要是用于init.elf分配的initramfs.img以及中间解包出的文件，在init.elf那些文件的内存标记为这个类型，后续vfs消化后可以变成user_file
@@ -18,13 +18,13 @@ enum class page_state_t : uint8_t {
     reserved = 255
 };
 struct free_seg_descriptor_t{
-    uint64_t in_pure_memview_idx;//纯洁内存视角里面的对应freeSystemRam型内存的位置
-    uint64_t baseidx_in_memmap; // 区间起始页在 mem_map 中的条目下标
+    u64 in_pure_memview_idx;//纯洁内存视角里面的对应freeSystemRam型内存的位置
+    u64 baseidx_in_memmap; // 区间起始页在 mem_map 中的条目下标
 };
 struct page{
     page_state_t state;
 };
-typedef enum :uint32_t{
+typedef enum :u32{
     EFI_RESERVED_MEMORY_TYPE,
     EFI_LOADER_CODE,
     EFI_LOADER_DATA,
@@ -86,10 +86,10 @@ inline constexpr bool mem_type_is_dumpable_ram(PHY_MEM_TYPE t)
         return false;
     }
 }
-constexpr uint64_t MAX_PHYADDR_1GB_PGS_COUNT=1ull<<21;
-typedef uint64_t phyaddr_t;
-typedef uint64_t vaddr_t;
-enum cache_strategy_t:uint8_t
+constexpr u64 MAX_PHYADDR_1GB_PGS_COUNT=1ull<<21;
+typedef u64 phyaddr_t;
+typedef u64 vaddr_t;
+enum cache_strategy_t:u8
 {
     UC=0,
     WC=1,
@@ -100,9 +100,9 @@ enum cache_strategy_t:uint8_t
 };
 struct cache_table_idx_struct_t
 {
-    uint8_t PWT:1;
-    uint8_t PCD:1;
-    uint8_t PAT:1;
+    u8 PWT:1;
+    u8 PCD:1;
+    u8 PAT:1;
 };
 enum vinterval_base_same_congruence_level{
     congruence_level_4kb,
@@ -114,8 +114,8 @@ struct seg_to_pages_info_pakage_t{
         struct pages_info_t{
            vaddr_t vbase;
             phyaddr_t phybase;
-           uint64_t page_size_in_byte;
-           uint64_t num_of_pages;
+           u64 page_size_in_byte;
+           u64 num_of_pages;
     };
     pages_info_t entryies[5];//里面的地址顺序是无序的
     
@@ -124,7 +124,7 @@ struct seg_to_pages_info_pakage_t{
      */
     void clear() {
         congruence_level = congruence_level_4kb;
-        for (uint32_t i = 0; i < 5; i++) {
+        for (u32 i = 0; i < 5; i++) {
             entryies[i].vbase = 0;
             entryies[i].phybase = 0;
             entryies[i].page_size_in_byte = 0;
@@ -139,7 +139,7 @@ struct shared_inval_VMentry_info_t{
 };
 union ia32_pat_t
 {
-   uint64_t value;
+   u64 value;
    cache_strategy_t  mapped_entry[8];
 };
 constexpr ia32_pat_t DEFAULT_PAT_CONFIG={
@@ -147,11 +147,11 @@ constexpr ia32_pat_t DEFAULT_PAT_CONFIG={
 };
 struct pgaccess
 {
-    uint8_t is_kernel:1;
-    uint8_t is_writeable:1;
-    uint8_t is_readable:1;
-    uint8_t is_executable:1;
-    uint8_t is_global:1;
+    u8 is_kernel:1;
+    u8 is_writeable:1;
+    u8 is_readable:1;
+    u8 is_executable:1;
+    u8 is_global:1;
     cache_strategy_t cache_strategy;
 };
 constexpr pgaccess KSPACE_RW_ACCESS={
@@ -221,8 +221,8 @@ constexpr pgaccess KSPACE_RW_WC_ACCESS={
 
 // v2.1: 恢复 align_require_log2 (v3 砍掉的)
 struct alloc_flags_t{
-    uint8_t is_when_realloc_force_new_addr:1;// realloc 强制新分配
-    uint8_t align_require_log2:6;         // 对齐要求 (2^n), 默认 3=8B
+    u8 is_when_realloc_force_new_addr:1;// realloc 强制新分配
+    u8 align_require_log2:6;         // 对齐要求 (2^n), 默认 3=8B
 };
 constexpr alloc_flags_t default_flags={
     .is_when_realloc_force_new_addr=false,
@@ -240,16 +240,16 @@ constexpr alloc_flags_t default_flags={
  * 2.2和2.3若同时为0则区间取交集
  */
 struct buddy_alloc_params{
-    uint64_t numa;//不支持，暂时
-    uint64_t try_lock_always_try:1;//多BCB的架构下，会尝试多次获取锁，失败次数过高会失败返回繁忙重试，这个标志位为1则永远尝试直到成功获取锁
-    uint64_t must_down_4gb:1;
+    u64 numa;//不支持，暂时
+    u64 try_lock_always_try:1;//多BCB的架构下，会尝试多次获取锁，失败次数过高会失败返回繁忙重试，这个标志位为1则永远尝试直到成功获取锁
+    u64 must_down_4gb:1;
     // 1 = 精确页分配（BCB allocate_exact_pages）：按需求页数 N 只占头部，
     //     尾部 [N, 2^order) 保持空闲；
     // 0 = 整块分配（BCB allocate_buddy_way）：整块 2^order 占用。
     // 选择精确分配后，释放必须调 FreePagesAllocator::free(base, size, true)，
     // 两种占用形态不可交叉释放。
-    uint64_t exact_alloc:1;
-    uint8_t align_log2;
+    u64 exact_alloc:1;
+    u8 align_log2;
 };
 constexpr buddy_alloc_params BUDDY_ALLOC_DEFAULT_FLAG{
     .numa = 0,
@@ -282,27 +282,27 @@ constexpr buddy_alloc_params BUDDY_ALLOC_EXACT{
 };
 struct phymem_segment {
     phyaddr_t start;
-    uint64_t size;
+    u64 size;
     PHY_MEM_TYPE type;
 };
 struct loaded_VM_interval {
 
     phyaddr_t pbase;
     vaddr_t vbase;
-    uint64_t size;
-    uint32_t VM_interval_specifyid;
+    u64 size;
+    u32 VM_interval_specifyid;
     pgaccess access;
 };
 struct vm_interval{
-    uint64_t vpn;   // Virtual Page Number: (vaddr >> 12)，低 52bit 为页框号，高 12bit 可做 tag
-    uint64_t ppn;   // Physical Page Number: (paddr >> 12)，低 52bit 为页框号，高 12bit 可做 tag
-    uint64_t npages;// Number of 4KB pages in this interval
+    u64 vpn;   // Virtual Page Number: (vaddr >> 12)，低 52bit 为页框号，高 12bit 可做 tag
+    u64 ppn;   // Physical Page Number: (paddr >> 12)，低 52bit 为页框号，高 12bit 可做 tag
+    u64 npages;// Number of 4KB pages in this interval
     pgaccess access;
 
     // 右对齐提取低 52bit 后左移还原为字节地址
     vaddr_t   vbase()    const { return static_cast<vaddr_t>((vpn & 0x000FFFFFFFFFFFFFULL) << 12); }
     phyaddr_t pbase()    const { return static_cast<phyaddr_t>((ppn & 0x000FFFFFFFFFFFFFULL) << 12); }
-    uint64_t  byte_cnt() const { return npages << 12; }
+    u64  byte_cnt() const { return npages << 12; }
 
     bool is_kernel_address() const {
         extern bool is_addr_kernel_address(void* addr);
@@ -345,11 +345,11 @@ struct kernel_vm_desc{
 
 // 生成 "<prefix><十进制 id>" 形式的区间名（供 stack/commit 栈等按 tid/CPU 命名）。
 // out 至少 64 字节；超长截断并保证 NUL 结尾。返回写入长度（不含 NUL）。
-inline uint32_t interval_name_with_id(char* out, uint32_t cap,
-                                      const char* prefix, uint64_t id)
+inline u32 interval_name_with_id(char* out, u32 cap,
+                                      const char* prefix, u64 id)
 {
     if (out == nullptr || cap == 0) return 0;
-    uint32_t n = 0;
+    u32 n = 0;
     if (prefix) {
         while (prefix[n] && n + 1 < cap) {
             out[n] = prefix[n];
@@ -357,7 +357,7 @@ inline uint32_t interval_name_with_id(char* out, uint32_t cap,
         }
     }
     char digits[20];
-    uint32_t d = 0;
+    u32 d = 0;
     if (id == 0) {
         digits[d++] = '0';
     } else {
@@ -374,11 +374,11 @@ inline uint32_t interval_name_with_id(char* out, uint32_t cap,
 }
 struct vm_interval_payload{
     vm_interval interval;
-    uint64_t is_fixed_property:1;
+    u64 is_fixed_property:1;
 };
 struct p_interval{//默认4k页
-    uint64_t ppn;
-    uint64_t pages_count;
+    u64 ppn;
+    u64 pages_count;
 };
 /*
  * 把虚拟-物理区间按页大小拆分为 1GB/2MB/4KB 条目组合。
@@ -387,6 +387,6 @@ struct p_interval{//默认4k页
  */
 int vm_interval_to_pages_info(seg_to_pages_info_pakage_t &result, vm_interval interval);
 extern loaded_VM_interval* VM_intervals;
-extern uint64_t VM_intervals_count;
+extern u64 VM_intervals_count;
 extern phymem_segment *phymem_segments;
-extern uint64_t phymem_segments_count; 
+extern u64 phymem_segments_count; 

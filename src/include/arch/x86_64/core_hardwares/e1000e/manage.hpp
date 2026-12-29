@@ -22,7 +22,7 @@
  *   · E1000_MNG_DHCP_COMMAND_TIMEOUT（等待策略）；
  *   · 具体命令 id 的业务含义（IPMI/ASF 流程）——属于驱动/固件交互逻辑。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <stddef.h>
 
 namespace e1000e_abi {
@@ -32,23 +32,23 @@ namespace manage {
 // DHCP cookie（manage.h / hw.h:449）
 // ════════════════════════════════════════════════════════════════
 namespace dhcp {
-inline constexpr uint8_t  COOKIE_LENGTH   = 0x10;     // E1000_MNG_DHCP_COOKIE_LENGTH
-inline constexpr uint16_t COOKIE_OFFSET   = 0x06F0;   // E1000_MNG_DHCP_COOKIE_OFFSET
-inline constexpr uint8_t  TX_PAYLOAD_CMD  = 64;       // E1000_MNG_DHCP_TX_PAYLOAD_CMD
-inline constexpr uint8_t  STATUS_PARSING  = 0x1;      // E1000_MNG_DHCP_COOKIE_STATUS_PARSING
-inline constexpr uint8_t  STATUS_VLAN     = 0x2;      // E1000_MNG_DHCP_COOKIE_STATUS_VLAN
-inline constexpr uint32_t IAMT_SIGNATURE  = 0x544D4149; // E1000_IAMT_SIGNATURE（"IAMD" 小端）
+inline constexpr u8  COOKIE_LENGTH   = 0x10;     // E1000_MNG_DHCP_COOKIE_LENGTH
+inline constexpr u16 COOKIE_OFFSET   = 0x06F0;   // E1000_MNG_DHCP_COOKIE_OFFSET
+inline constexpr u8  TX_PAYLOAD_CMD  = 64;       // E1000_MNG_DHCP_TX_PAYLOAD_CMD
+inline constexpr u8  STATUS_PARSING  = 0x1;      // E1000_MNG_DHCP_COOKIE_STATUS_PARSING
+inline constexpr u8  STATUS_VLAN     = 0x2;      // E1000_MNG_DHCP_COOKIE_STATUS_VLAN
+inline constexpr u32 IAMT_SIGNATURE  = 0x544D4149; // E1000_IAMT_SIGNATURE（"IAMD" 小端）
 
 // hw.h:449 `struct e1000_host_mng_dhcp_cookie`
 struct cookie {
-    uint32_t signature;
-    uint8_t  status;
-    uint8_t  reserved0;
-    uint16_t vlan_id;
-    uint32_t reserved1;
-    uint16_t reserved2;
-    uint8_t  reserved3;
-    uint8_t  checksum;
+    u32 signature;
+    u8  status;
+    u8  reserved0;
+    u16 vlan_id;
+    u32 reserved1;
+    u16 reserved2;
+    u8  reserved3;
+    u8  checksum;
 };
 } // namespace dhcp
 
@@ -56,20 +56,20 @@ struct cookie {
 // Host Interface "Rev 1"（hw.h:461）
 // ════════════════════════════════════════════════════════════════
 namespace host_if {
-inline constexpr uint32_t MAX_DATA_LENGTH = 252; // E1000_HI_MAX_DATA_LENGTH
+inline constexpr u32 MAX_DATA_LENGTH = 252; // E1000_HI_MAX_DATA_LENGTH
 
 // hw.h:461 `struct e1000_host_command_header`
 struct command_header {
-    uint8_t command_id;
-    uint8_t command_length;
-    uint8_t command_options;
-    uint8_t checksum;
+    u8 command_id;
+    u8 command_length;
+    u8 command_options;
+    u8 checksum;
 };
 
 // hw.h:469 `struct e1000_host_command_info`
 struct command_info {
     command_header header; ///< Linux 字段名 command_header
-    uint8_t        command_data[MAX_DATA_LENGTH];
+    u8        command_data[MAX_DATA_LENGTH];
 };
 } // namespace host_if
 
@@ -77,21 +77,21 @@ struct command_info {
 // Host Interface "Rev 2"（MNG，hw.h:475）
 // ════════════════════════════════════════════════════════════════
 namespace host_if_mng {
-inline constexpr uint32_t MAX_MNG_DATA_LENGTH = 0x6F8; // E1000_HI_MAX_MNG_DATA_LENGTH
+inline constexpr u32 MAX_MNG_DATA_LENGTH = 0x6F8; // E1000_HI_MAX_MNG_DATA_LENGTH
 
 // hw.h:475 `struct e1000_host_mng_command_header`
 struct command_header {
-    uint8_t  command_id;
-    uint8_t  checksum;
-    uint16_t reserved1;
-    uint16_t reserved2;
-    uint16_t command_length;
+    u8  command_id;
+    u8  checksum;
+    u16 reserved1;
+    u16 reserved2;
+    u16 command_length;
 };
 
 // hw.h:484 `struct e1000_host_mng_command_info`
 struct command_info {
     command_header header; ///< Linux 字段名 command_header
-    uint8_t        command_data[MAX_MNG_DATA_LENGTH];
+    u8        command_data[MAX_MNG_DATA_LENGTH];
 };
 } // namespace host_if_mng
 

@@ -18,6 +18,7 @@
  * 锁序：process_vm_table.lock > pure_mem_t.lock（Docs/LockDiscipline.md）。
  * ════════════════════════════════════════════════════════════════════════ */
 
+#include "abi/base_types.h"
 #include "Scheduler/kthread_abi.h"
 #include "Scheduler/task_pool.h"
 #include "Scheduler/process.h"
@@ -33,7 +34,7 @@
  * 返回：0 成功；-ESRCH / -EINVAL / -EAGAIN / -EBUSY(-retryable) / -EIO。
  *       契约见 Scheduler/kthread_abi.h。失败细节在失败点打日志。
  * ──────────────────────────────────────────────────────────────────────── */
-int release_user_process(uint64_t tid)
+int release_user_process(u64 tid)
 {
     int find_rc = 0;
     task* t = task_pool::get_by_tid(tid, find_rc);
@@ -57,7 +58,7 @@ int release_user_process(uint64_t tid)
 
     for (task* q = list_head; q != nullptr; q = q->next_thread) {
         if (sched_owner_cpu(q) >= 0) {
-            for (uint32_t relax = 0; relax < 2000000u; ++relax) {
+            for (u32 relax = 0; relax < 2000000u; ++relax) {
                 if (sched_owner_cpu(q) < 0) break;
                 asm volatile("pause" ::: "memory");
             }

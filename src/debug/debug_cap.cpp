@@ -4,6 +4,7 @@
 // 见 include/arch/x86_64/abi/debug_cap.h。
 // 只读端口、无副作用；结果缓存，任意上下文可调（不取锁 —— 单次缓存探测）。
 // ════════════════════════════════════════════════════════════════
+#include "abi/base_types.h"
 #include "arch/x86_64/abi/debug_cap.h"
 #include "arch/x86_64/port_io.h"   // inl（本树自带，带 "memory" clobber）
 
@@ -17,7 +18,7 @@ const debug_cap_t& debug_cap_probe()
 {
     if (!g_probed)
     {
-        const uint32_t v = (uint32_t)inl(DEBUG_CAP_PORT);   // 无设备 → 0xFFFFFFFF（全 1）
+        const u32 v = (u32)inl(DEBUG_CAP_PORT);   // 无设备 → 0xFFFFFFFF（全 1）
 
         g_cap.raw = v;
         // 有效 ⟺ bit0 == 0（≙ 非全 1）。全 1 = 无设备。

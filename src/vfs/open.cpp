@@ -53,6 +53,7 @@
  * 都是叶锁，取完即放，不在其内调后端、不分配、不睡眠。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include "abi/base_types.h"
 #include <cerrno>
 #include "vfs/open.h"
 
@@ -66,20 +67,20 @@
 /* S3：S_IFBLK 打开解析入口（bdev_registry.cpp 定义）。声明为 weak 是为了
  * 让不链接 Bdev_module 的既有 VFS/tmpfs 宿主单测保持可链路；缺省按
  * -ENODEV（无 bdev 注册表 = 任何 rdev 都未登记）处理。 */
-extern int bdev_open_node(inode_t* node_inode, uint32_t flags, file_t** out)
+extern int bdev_open_node(inode_t* node_inode, u32 flags, file_t** out)
     __attribute__((weak));
 /* 0.2.3 阶段 4：S_IFBLK swapon 重定向到共享 bdev inode（同上 weak 口径，
  * 不链 Bdev_module 的 VFS/宿主单测缺省按 -ENODEV）。 */
-extern int bdev_lookup_inode(uint32_t rdev, inode_t** out)
+extern int bdev_lookup_inode(u32 rdev, inode_t** out)
     __attribute__((weak));
 
 namespace {
 
-inline int vfs_err(int64_t code) { return -static_cast<int>(code); }
+inline int vfs_err(i64 code) { return -static_cast<int>(code); }
 
 /* ── 白名单：0.2.0 只认这 8 个位；其余（含 O_TMPFILE/O_DIRECT/O_PATH）拒绝。
  * O_ACCMODE 已包含两位，单列出来是让「只写 accmode」的调用也自然通过。 ── */
-constexpr uint32_t kOpenAllowed =
+constexpr u32 kOpenAllowed =
     O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND |
     O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
 
@@ -99,14 +100,14 @@ superblock_t* open_target_sb(vfs_view_t* view, const path_t* base,
 
 /* 名字是不是 "." / ".."：这两段是命名空间操作，不能作为 create/mkdir/unlink
  * 的名字载体（Linux 对 unlink(".") / mkdir("..") 同样 -EINVAL/-EEXIST）。 */
-bool name_is_dot_or_dotdot(const char* name, uint16_t len)
+bool name_is_dot_or_dotdot(const char* name, u16 len)
 {
     if (len == 1 && name[0] == '.') return true;
     return len == 2 && name[0] == '.' && name[1] == '.';
 }
 
 /* 打开一个已存在的 inode：只做 file 分配（inode 引用由 file 持）。 */
-int open_inode(inode_t* ino, uint32_t flags, file_t** out)
+int open_inode(inode_t* ino, u32 flags, file_t** out)
 {
     file_t* f = vfs_file_alloc(ino, flags, ino->i_fop);
     if (!f) return vfs_err(ENOMEM);
@@ -119,12 +120,12 @@ int open_inode(inode_t* ino, uint32_t flags, file_t** out)
 int open_locked(vfs_view_t* view, const vfs_path_at_t& at,
                 const vfs_open_opts& opts, file_t** out)
 {
-    const uint32_t flags = opts.flags;
-    const uint32_t mode = opts.mode;
-    const uint32_t accmode = flags & O_ACCMODE;
+    const u32 flags = opts.flags;
+    const u32 mode = opts.mode;
+    const u32 accmode = flags & O_ACCMODE;
     const bool     want_dir = (flags & O_DIRECTORY) != 0;
 
-    uint32_t wflags = 0;
+    u32 wflags = 0;
     if (flags & O_CREAT)      wflags |= VFS_WALK_ALLOW_NEGATIVE;
     if (want_dir)             wflags |= VFS_WALK_DIRECTORY;
     /* O_NOFOLLOW 只关掉「最终段的符号链接展开」：walk 返回 LNK 正项，
@@ -256,7 +257,7 @@ int remove_locked(vfs_view_t* view, const path_t* base, const char* path,
      * unlink 不走这条：目录 unlink 由后端返回 -EISDIR。 */
     if (is_rmdir) {
         dentry_t* mp = d_lookup(par.parent.dentry->d_sb, par.parent.dentry, par.name, par.name_len);
-        uint32_t  mount_count = 0;
+        u32  mount_count = 0;
         if (mp) {
             {
                 spinlock_interrupt_about_guard g(mp->d_lock);
@@ -299,7 +300,7 @@ int remove_locked(vfs_view_t* view, const path_t* base, const char* path,
         superblock_t* dsb = d->d_sb;
         dentry_t* dparent = d->d_parent;
         const char* dname = d->d_name;
-        const uint16_t dname_len = d->d_name_len;
+        const u16 dname_len = d->d_name_len;
         d_drop(d);
         dcache_drop_duplicates(dsb, dparent, dname, dname_len, nullptr);
     }
@@ -309,19 +310,19 @@ int remove_locked(vfs_view_t* view, const path_t* base, const char* path,
 
 /* ══════════════════════════════ f_pos 助手 ═════════════════════════════ */
 
-uint64_t pos_snapshot(file_t* f)
+u64 pos_snapshot(file_t* f)
 {
     spinlock_interrupt_about_guard g(f->f_lock);
     return f->f_pos;
 }
 
-void pos_store(file_t* f, uint64_t pos)
+void pos_store(file_t* f, u64 pos)
 {
     spinlock_interrupt_about_guard g(f->f_lock);
     f->f_pos = pos;
 }
 
-uint64_t inode_size_snapshot(inode_t* ino)
+u64 inode_size_snapshot(inode_t* ino)
 {
     spinlock_interrupt_about_guard g(ino->i_lock);
     return ino->i_size;
@@ -354,7 +355,7 @@ int vfs_open(vfs_view_t* view, const vfs_path_at_t& at,
 /* ═══════════════════════════════════ mkdir ══════════════════════════════ */
 
 int vfs_mkdir(vfs_view_t* view, const path_t* base, const char* path,
-              uint32_t mode)
+              u32 mode)
 {
     if (!view || !path) return vfs_err(EINVAL);
 
@@ -414,13 +415,13 @@ int vfs_mkdir(vfs_view_t* view, const path_t* base, const char* path,
  * 事务形状与 vfs_mkdir 完全一致：锁前只判类型（不必进临界区），锁内做
  * path_parent / 名字检查 / 已存在检查 / 后端 mknod / dcache 实例化。 */
 int vfs_mknod(vfs_view_t* view, const vfs_path_at_t& at,
-              uint32_t mode, uint32_t rdev)
+              u32 mode, u32 rdev)
 {
     if (!view || !at.path) return vfs_err(EINVAL);
 
     /* 类型白名单：REG / CHR / BLK。FIFO/SOCK（无 pipe/socket 子系统）与
      * 目录（走 mkdir）都拒绝，与 §5.2「mknod（0.2.0 进，空桩）」一致。 */
-    const uint32_t type = mode & S_IFMT;
+    const u32 type = mode & S_IFMT;
     if (type != S_IFREG && type != S_IFCHR && type != S_IFBLK) {
         return vfs_err(EOPNOTSUPP);
     }
@@ -502,20 +503,20 @@ namespace {
 
 /* fops 调用 + f_pos 推进（fops 内部只读 f_pos 快照，不推进）。
  * 返回值：n > 0 → f_pos 前进 n；n == 0（EOF）与 n < 0（错误）不动 f_pos。 */
-int64_t call_and_advance(file_t* f, bool is_write, void* kbuf, uint64_t len)
+i64 call_and_advance(file_t* f, bool is_write, void* kbuf, u64 len)
 {
-    const int64_t n = is_write ? f->f_op->write(f, kbuf, len)
+    const i64 n = is_write ? f->f_op->write(f, kbuf, len)
                                : f->f_op->read(f, kbuf, len);
     if (n > 0) {
         spinlock_interrupt_about_guard g(f->f_lock);
-        f->f_pos += static_cast<uint64_t>(n);
+        f->f_pos += static_cast<u64>(n);
     }
     return n;
 }
 
 } // namespace
 
-int64_t vfs_read(file_t* f, void* kbuf, uint64_t len)
+i64 vfs_read(file_t* f, void* kbuf, u64 len)
 {
     if (!f || !f->f_inode) return vfs_err(EINVAL);
     if (!f->f_op || !f->f_op->read) return vfs_err(EOPNOTSUPP);
@@ -530,7 +531,7 @@ int64_t vfs_read(file_t* f, void* kbuf, uint64_t len)
     return call_and_advance(f, false, kbuf, len);
 }
 
-int64_t vfs_write(file_t* f, const void* kbuf, uint64_t len)
+i64 vfs_write(file_t* f, const void* kbuf, u64 len)
 {
     if (!f || !f->f_inode) return vfs_err(EINVAL);
     if (!f->f_op || !f->f_op->write) return vfs_err(EOPNOTSUPP);
@@ -544,7 +545,7 @@ int64_t vfs_write(file_t* f, const void* kbuf, uint64_t len)
     krwlock_unique_guard g(ino->i_rwsem);
 
     const bool append = (f->f_flags & O_APPEND) != 0;
-    uint64_t off;
+    u64 off;
     if (append) {
         /* append 起点 = 当前 i_size；同时把 f_pos 对齐过去，让 fops 的快照一致。 */
         off = inode_size_snapshot(ino);
@@ -553,41 +554,41 @@ int64_t vfs_write(file_t* f, const void* kbuf, uint64_t len)
         off = pos_snapshot(f);
     }
 
-    const int64_t n = f->f_op->write(f, kbuf, len);
+    const i64 n = f->f_op->write(f, kbuf, len);
     if (n > 0) {
         /* 写完 f_pos = off + n（短写也落在真实结束位置，不是 off 原地）。 */
-        pos_store(f, off + static_cast<uint64_t>(n));
+        pos_store(f, off + static_cast<u64>(n));
     }
     return n;
 }
 
 /* ═══════════════════════════════════ lseek ══════════════════════════════ */
 
-int64_t vfs_lseek(file_t* f, int64_t off, int whence)
+i64 vfs_lseek(file_t* f, i64 off, int whence)
 {
     if (!f) return vfs_err(EINVAL);
     if (whence != SEEK_SET && whence != SEEK_CUR && whence != SEEK_END) {
         return vfs_err(EINVAL);
     }
 
-    int64_t base = 0;
+    i64 base = 0;
     if (whence == SEEK_CUR) {
-        const uint64_t cur = pos_snapshot(f);
-        if (cur > static_cast<uint64_t>(INT64_MAX)) return vfs_err(EINVAL);
-        base = static_cast<int64_t>(cur);
+        const u64 cur = pos_snapshot(f);
+        if (cur > static_cast<u64>(INT64_MAX)) return vfs_err(EINVAL);
+        base = static_cast<i64>(cur);
     } else if (whence == SEEK_END) {
-        const uint64_t size = inode_size_snapshot(f->f_inode);
-        if (size > static_cast<uint64_t>(INT64_MAX)) return vfs_err(EINVAL);
-        base = static_cast<int64_t>(size);
+        const u64 size = inode_size_snapshot(f->f_inode);
+        if (size > static_cast<u64>(INT64_MAX)) return vfs_err(EINVAL);
+        base = static_cast<i64>(size);
     }
 
-    int64_t npos = 0;
+    i64 npos = 0;
     /* 负结果 / 溢出一律 -EINVAL：检查在写 f_pos 之前做，不留半更新的偏移。 */
     if (__builtin_add_overflow(base, off, &npos) || npos < 0) {
         return vfs_err(EINVAL);
     }
 
-    pos_store(f, static_cast<uint64_t>(npos));
+    pos_store(f, static_cast<u64>(npos));
     return npos;
 }
 
@@ -601,10 +602,10 @@ namespace {
  * 调用者保证 ino / out 非空（入参防御留在各自的导出函数里）。 */
 void fill_stat(inode_t* ino, sparrow_stat* out)
 {
-    uint32_t mode, nlink, uid, gid, rdev, blksize;
-    uint64_t size;
-    int64_t  atime_s, mtime_s, ctime_s;
-    uint32_t atime_ns, mtime_ns, ctime_ns;
+    u32 mode, nlink, uid, gid, rdev, blksize;
+    u64 size;
+    i64  atime_s, mtime_s, ctime_s;
+    u32 atime_ns, mtime_ns, ctime_ns;
     {
         spinlock_interrupt_about_guard g(ino->i_lock);
         mode     = ino->i_mode;
@@ -630,11 +631,11 @@ void fill_stat(inode_t* ino, sparrow_stat* out)
     out->st_uid     = uid;
     out->st_gid     = gid;
     out->st_rdev    = rdev;
-    out->st_size    = static_cast<int64_t>(size);
-    out->st_blksize = blksize ? static_cast<int64_t>(blksize) : 4096;
+    out->st_size    = static_cast<i64>(size);
+    out->st_blksize = blksize ? static_cast<i64>(blksize) : 4096;
     /* st_blocks 以 512B 为单位：4K 页 = 8 块（目录的 i_size 是条目数，
      * 这里按同一公式给一个稳定值，测试不得把它当字节数，§5.2）。 */
-    out->st_blocks  = static_cast<int64_t>(((size + 4095u) / 4096u) * 8u);
+    out->st_blocks  = static_cast<i64>(((size + 4095u) / 4096u) * 8u);
 
     out->st_atim.tv_sec  = atime_s;  out->st_atim.tv_nsec  = atime_ns;
     out->st_mtim.tv_sec  = mtime_s;  out->st_mtim.tv_nsec  = mtime_ns;
@@ -656,7 +657,7 @@ namespace {
 
 /* syscall 层按 D-f 白名单拦过；这里仍收窄一次，保证「VFS 层不静默吞未来
  * 语义」（§8 R8）：AT_REMOVEDIR 之类落到本层也必须是 -EINVAL。 */
-constexpr uint32_t kStatFlagsAllowed =
+constexpr u32 kStatFlagsAllowed =
     AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH;
 
 } // namespace
@@ -670,7 +671,7 @@ constexpr uint32_t kStatFlagsAllowed =
  * 多把 sb 锁，故不会 ABBA（跨子挂载的已知边界见 LockDiscipline/报告）。
  * walk 的引用由本层 path_put。 */
 int vfs_stat(vfs_view_t* view, const vfs_path_at_t& at,
-             uint32_t flags, sparrow_stat* out)
+             u32 flags, sparrow_stat* out)
 {
     if (!view || !out) return vfs_err(EINVAL);
     if (flags & ~kStatFlagsAllowed) return vfs_err(EINVAL);
@@ -693,7 +694,7 @@ int vfs_stat(vfs_view_t* view, const vfs_path_at_t& at,
     if (!sb) return vfs_err(ENOENT);
 
     /* AT_NO_AUTOMOUNT 在此自然被忽略：0.2 没有按挂载传播的自动挂载。 */
-    uint32_t wflags = 0;
+    u32 wflags = 0;
     if (flags & AT_SYMLINK_NOFOLLOW) wflags |= VFS_WALK_NOFOLLOW;
 
     krwlock_shared_guard g(sb->s_vfs_lock);
@@ -715,7 +716,7 @@ int vfs_stat(vfs_view_t* view, const vfs_path_at_t& at,
 /* ═══════════════════════════ set_owner（0.2.1 B3）═══════════════════════ */
 
 int vfs_set_owner(vfs_view_t* view, const vfs_path_at_t& at,
-                  uint32_t uid, uint32_t gid)
+                  u32 uid, u32 gid)
 {
     if (!view || !at.path) return vfs_err(EINVAL);
 
@@ -751,7 +752,7 @@ namespace {
  *   目录 → -EISDIR；非 REG 非目录 → -EINVAL；后端无 truncate → -EOPNOTSUPP。
  * 类型/能力判定在取锁之前做；i_rwsem(write) 的锁范围与旧路径版逐字相同
  * （整次后端调用独占）。调用者保证 ino 非空。 */
-int truncate_inode(inode_t* ino, uint64_t size)
+int truncate_inode(inode_t* ino, u64 size)
 {
     if (SPARROW_S_ISDIR(ino->i_mode)) return vfs_err(EISDIR);
     if (!SPARROW_S_ISREG(ino->i_mode)) return vfs_err(EINVAL);
@@ -771,7 +772,7 @@ int truncate_inode(inode_t* ino, uint64_t size)
  * `s_vfs_lock > i_rwsem`；namespace 写事务取 `s_vfs_lock(write)`，故 walk
  * 得到的 dentry/inode 在临界区内不会被 d_drop/tmpfs_dir_del 摘掉。 */
 int vfs_truncate(vfs_view_t* view, const path_t* base, const char* path,
-                 uint64_t size)
+                 u64 size)
 {
     if (!view || !path) return vfs_err(EINVAL);
 
@@ -798,7 +799,7 @@ namespace {
 /* VFS 层 mode 白名单（§5.2）：0 / KEEP_SIZE / PUNCH_HOLE|KEEP_SIZE。
  * 后端也要再判一次（就地调 i_op 的调用方不能绕过）；这里先回 -EOPNOTSUPP
  * 让错误在进入路径解析前就确定，也让模式位不合法时不白跑一次 walk。 */
-bool fallocate_mode_ok(uint32_t mode)
+bool fallocate_mode_ok(u32 mode)
 {
     if (mode & FALLOC_FL_PUNCH_HOLE) {
         return mode == (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE);
@@ -808,7 +809,7 @@ bool fallocate_mode_ok(uint32_t mode)
 
 /* mode / len / off 的参数校验（路径版与 fd 版共享）：
  * 坏 mode → -EOPNOTSUPP；len == 0 → -EINVAL；off + len 溢出 → -EFBIG。 */
-int fallocate_args_check(uint32_t mode, uint64_t off, uint64_t len)
+int fallocate_args_check(u32 mode, u64 off, u64 len)
 {
     if (!fallocate_mode_ok(mode)) return vfs_err(EOPNOTSUPP);
     if (len == 0) return vfs_err(EINVAL);
@@ -820,7 +821,7 @@ int fallocate_args_check(uint32_t mode, uint64_t off, uint64_t len)
  *   目录 → -EISDIR；非 REG（CHR/BLK/…）→ -ENODEV；后端无 fallocate →
  *   -EOPNOTSUPP；参数校验同上。i_rwsem(write) 整次后端调用独占。
  * 调用者保证 ino 非空。 */
-int fallocate_inode(inode_t* ino, uint32_t mode, uint64_t off, uint64_t len)
+int fallocate_inode(inode_t* ino, u32 mode, u64 off, u64 len)
 {
     const int arg = fallocate_args_check(mode, off, len);
     if (arg != 0) return arg;
@@ -870,13 +871,13 @@ int vfs_fallocate(vfs_view_t* view, const vfs_path_at_t& at,
 
 /* fd 只是「已解析的 inode + flags」：类型/后端/锁全部复用路径版的
  * truncate_inode / fallocate_inode，两个入口不可能口径分叉。 */
-int vfs_ftruncate(file_t* f, uint64_t size)
+int vfs_ftruncate(file_t* f, u64 size)
 {
     if (!f || !f->f_inode) return vfs_err(EINVAL);
     return truncate_inode(f->f_inode, size);
 }
 
-int vfs_fallocate_at(file_t* f, uint32_t mode, uint64_t off, uint64_t len)
+int vfs_fallocate_at(file_t* f, u32 mode, u64 off, u64 len)
 {
     if (!f || !f->f_inode) return vfs_err(EINVAL);
 
@@ -898,7 +899,7 @@ namespace {
  *   · **不持 inode 引用**、不参与真实 file 的 f_count；
  *   · f_lock 是快照自带的独立实例，不共享真实 file 的锁。
  * for_write 时清掉 O_APPEND：pwrite 的位置只由 off 决定（D-g）。 */
-void snapshot_init(file_t* snap, file_t* f, uint64_t off, bool for_write)
+void snapshot_init(file_t* snap, file_t* f, u64 off, bool for_write)
 {
     new (snap) file_t{};
     snap->f_flags   = f->f_flags;
@@ -911,31 +912,31 @@ void snapshot_init(file_t* snap, file_t* f, uint64_t off, bool for_write)
 
 } // namespace
 
-int64_t vfs_pread(file_t* f, void* kbuf, uint64_t len, uint64_t off)
+i64 vfs_pread(file_t* f, void* kbuf, u64 len, u64 off)
 {
     if (!f || !f->f_inode) return vfs_err(EINVAL);
     /* 显式偏移按 int64 的有符号语义看：越过 INT64_MAX 视为负偏移。 */
-    if (off > static_cast<uint64_t>(INT64_MAX)) return vfs_err(EINVAL);
+    if (off > static_cast<u64>(INT64_MAX)) return vfs_err(EINVAL);
 
     alignas(file_t) unsigned char storage[sizeof(file_t)];
     file_t* snap = reinterpret_cast<file_t*>(storage);
     snapshot_init(snap, f, off, false);
 
-    const int64_t n = vfs_read(snap, kbuf, len);
+    const i64 n = vfs_read(snap, kbuf, len);
     snap->~file_t();
     return n;
 }
 
-int64_t vfs_pwrite(file_t* f, const void* kbuf, uint64_t len, uint64_t off)
+i64 vfs_pwrite(file_t* f, const void* kbuf, u64 len, u64 off)
 {
     if (!f || !f->f_inode) return vfs_err(EINVAL);
-    if (off > static_cast<uint64_t>(INT64_MAX)) return vfs_err(EINVAL);
+    if (off > static_cast<u64>(INT64_MAX)) return vfs_err(EINVAL);
 
     alignas(file_t) unsigned char storage[sizeof(file_t)];
     file_t* snap = reinterpret_cast<file_t*>(storage);
     snapshot_init(snap, f, off, true);
 
-    const int64_t n = vfs_write(snap, kbuf, len);
+    const i64 n = vfs_write(snap, kbuf, len);
     snap->~file_t();
     return n;
 }
@@ -990,7 +991,7 @@ int vfs_statfs(vfs_view_t* view, const path_t* base, const char* path,
  * 回调（bdev 校验可睡眠/kblk）必须在锁外执行（见 open.h 调用上下文契约），
  * 因此锁内只做单字段快照（BLK 的 rdev）或安全取 inode 引用（REG 的
  * vfs_inode_try_get），出锁后再调回调并归还引用。 */
-int vfs_swapon(vfs_view_t* view, const vfs_path_at_t& at, uint64_t flags)
+int vfs_swapon(vfs_view_t* view, const vfs_path_at_t& at, u64 flags)
 {
     if (view == nullptr || at.path == nullptr || at.path[0] == '\0') {
         return vfs_err(EINVAL);
@@ -1000,7 +1001,7 @@ int vfs_swapon(vfs_view_t* view, const vfs_path_at_t& at, uint64_t flags)
     superblock_t* sb = open_target_sb(view, at.base, at.path);
     if (!sb) return vfs_err(ENOENT);
 
-    uint32_t rdev = 0;
+    u32 rdev = 0;
     inode_t* reg_ino = nullptr;
     enum { kOther, kBlk, kReg } kind = kOther;
     {
@@ -1056,7 +1057,7 @@ int vfs_swapon(vfs_view_t* view, const vfs_path_at_t& at, uint64_t flags)
 /* 与 vfs_swapon 同构的两段式：`s_vfs_lock(shared)` 内只做 walk + 单字段
  * 快照（BLK 的 rdev）或安全取 inode 引用（REG 的 vfs_inode_try_get），锁外
  * 调后端回调并归还引用（回调可睡眠/等 I/O/FPA，不得持 VFS/自旋锁）。 */
-int vfs_swapoff(vfs_view_t* view, const vfs_path_at_t& at, uint64_t flags)
+int vfs_swapoff(vfs_view_t* view, const vfs_path_at_t& at, u64 flags)
 {
     if (view == nullptr || at.path == nullptr || at.path[0] == '\0') {
         return vfs_err(EINVAL);
@@ -1066,7 +1067,7 @@ int vfs_swapoff(vfs_view_t* view, const vfs_path_at_t& at, uint64_t flags)
     superblock_t* sb = open_target_sb(view, at.base, at.path);
     if (!sb) return vfs_err(ENOENT);
 
-    uint32_t rdev = 0;
+    u32 rdev = 0;
     inode_t* reg_ino = nullptr;
     enum { kOther, kBlk, kReg } kind = kOther;
     {
@@ -1131,7 +1132,7 @@ int vfs_fsync(file_t* f)
 
 /* 0.2.2.5 S3：分派 f_op->ioctl；kbuf 为内核 staging、out_len 返回后端实际
  * 写出的字节数。无回调或后端未知 cmd（后端返回 -ENOTTY）统一 -ENOTTY。 */
-int vfs_ioctl_kbuf(file_t* f, uint32_t cmd, const vfs_ioctl_buf* buf)
+int vfs_ioctl_kbuf(file_t* f, u32 cmd, const vfs_ioctl_buf* buf)
 {
     if (!f || buf == nullptr) return vfs_err(EINVAL);
     if (buf->out_len != nullptr) *buf->out_len = 0;
@@ -1142,15 +1143,15 @@ int vfs_ioctl_kbuf(file_t* f, uint32_t cmd, const vfs_ioctl_buf* buf)
 
 /* 兼容旧签名：8 B 栈 staging（足够本切片白名单两个命令）；arg 非 0 时按
  * out_len 拷到调用方提供的内核缓冲（不解释为用户指针）。 */
-int vfs_ioctl(file_t* f, uint64_t cmd, uint64_t arg)
+int vfs_ioctl(file_t* f, u64 cmd, u64 arg)
 {
     if (!f) return vfs_err(EINVAL);
     if (!f->f_op || !f->f_op->ioctl) return vfs_err(ENOTTY);
-    uint8_t kbuf[8];
+    u8 kbuf[8];
     __builtin_memset(kbuf, 0, sizeof kbuf);
-    uint32_t out_len = 0;
-    const int ret = f->f_op->ioctl(f, static_cast<uint32_t>(cmd), kbuf,
-                                   static_cast<uint32_t>(sizeof kbuf),
+    u32 out_len = 0;
+    const int ret = f->f_op->ioctl(f, static_cast<u32>(cmd), kbuf,
+                                   static_cast<u32>(sizeof kbuf),
                                    &out_len);
     if (ret < 0) return ret;
     if (out_len > sizeof kbuf) out_len = sizeof kbuf;

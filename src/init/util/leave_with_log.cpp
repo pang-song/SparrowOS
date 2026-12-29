@@ -6,6 +6,7 @@
  * init_leave_with_log_sink()。这样 Phase 4 的交接路径不会被存储栈的
  * 初始化细节污染，sink 也可以独立做单测/替换后端。
  */
+#include "abi/base_types.h"
 #include "init/util/leave_with_log.h"
 
 #include "boot/boot_cfg_view.h"          /* knob_bool：去中心化现场取值 */
@@ -31,7 +32,7 @@ const rfs_env_t* env();
 }
 
 bool init_leave_with_log(mmu_partition& mmio_partition,
-                         uint32_t logical_processor_count)
+                         u32 logical_processor_count)
 {
     const blob_parser* const cfg = init_boot_cfg_view();
 
@@ -42,7 +43,7 @@ bool init_leave_with_log(mmu_partition& mmio_partition,
 
     // target uuid 是 TEXT：现场取切片，自己按 36 字符上限拷贝（不做 NUL 假设）。
     const char* uuid_src = nullptr;
-    uint32_t    uuid_len = 0;
+    u32    uuid_len = 0;
     if (cfg == nullptr ||
         !cfg->find("init.leave_with_log.target_partition_uuid",
                    &uuid_src, &uuid_len) ||
@@ -64,14 +65,14 @@ bool init_leave_with_log(mmu_partition& mmio_partition,
     leave_with_log_header h{};
     h.magic          = LEAVE_WITH_LOG_MAGIC;
     h.version        = LEAVE_WITH_LOG_VERSION;
-    h.header_bytes   = (uint16_t)sizeof(leave_with_log_header);
+    h.header_bytes   = (u16)sizeof(leave_with_log_header);
     h.payload_bytes  = soul->buffSize;
-    h.total_bytes    = (uint64_t)sizeof(leave_with_log_header) + soul->buffSize;
+    h.total_bytes    = (u64)sizeof(leave_with_log_header) + soul->buffSize;
     h.record_count   = soul->accumulate_record_count;
     h.mileage        = soul->accumulate_mileage;
     h.buff_size      = soul->buffSize;
 
-    uint32_t n = 0;
+    u32 n = 0;
     while (n < BOOT_CFG_UUID_STR_MAX && n < uuid_len) {
         h.target_uuid[n] = uuid_src[n];
         ++n;
@@ -119,7 +120,7 @@ bool init_leave_with_log(mmu_partition& mmio_partition,
      * （header 快照已随之移到 sink 之前刷新，见下方）。 */
     bool dump_ok = true;
     if (dump_full_ram) {
-        uint64_t segcnt = 0;
+        u64 segcnt = 0;
         phymem_segment* view = basic_allocator::get_pure_memory_view(&segcnt);
         if (view == nullptr || segcnt == 0) {
             init_printk("fullmemdump: pure memory view 不可用（segcnt=%lu），跳过",
@@ -199,11 +200,11 @@ bool init_leave_with_log(mmu_partition& mmio_partition,
 
                 char bid_hex[2 * KERNEL_BUILD_ID_MAX + 1];
                 static const char k_digits[] = "0123456789abcdef";
-                const uint32_t bid_n =
+                const u32 bid_n =
                     (note.kernel_id.build_id_len > KERNEL_BUILD_ID_MAX)
                         ? KERNEL_BUILD_ID_MAX
                         : note.kernel_id.build_id_len;
-                for (uint32_t i = 0; i < bid_n; ++i) {
+                for (u32 i = 0; i < bid_n; ++i) {
                     bid_hex[2 * i]     = k_digits[(note.kernel_id.build_id[i] >> 4) & 0xF];
                     bid_hex[2 * i + 1] = k_digits[note.kernel_id.build_id[i] & 0xF];
                 }

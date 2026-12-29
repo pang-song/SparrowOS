@@ -18,30 +18,30 @@
 //   * free_count == bitmap 中 0 的个数（仅统计 [0, nregions)）；
 //   * nregions <= KEMALLOC_MAX_REGIONS（512），bitmap 定长 8 字。
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "memory/kemalloc/sc.h"
 
 namespace kemalloc {
 
-static constexpr uint64_t KEMALLOC_SLAB_MAGIC = 0x6B656D616C736C62ULL;  // "kemalslb"
+static constexpr u64 KEMALLOC_SLAB_MAGIC = 0x6B656D616C736C62ULL;  // "kemalslb"
 
 struct slab_meta_t {
-    uint64_t magic;
+    u64 magic;
     void* base;              // slab 起始地址（region 0 所在）
-    uint32_t class_index;
-    uint32_t region_size;
-    uint32_t nregions;
-    uint32_t free_count;     // 空闲 region 数
-    uint32_t data_pages;
-    uint32_t reserved;
-    uint64_t bitmap[sc::KEMALLOC_BITMAP_WORDS];
+    u32 class_index;
+    u32 region_size;
+    u32 nregions;
+    u32 free_count;     // 空闲 region 数
+    u32 data_pages;
+    u32 reserved;
+    u64 bitmap[sc::KEMALLOC_BITMAP_WORDS];
     slab_meta_t* next;       // 同 class slab 链表
 };
 
 // 创建 slab：数据页来自 os::alloc_pages，元数据来自 meta_pool；成功后
 // 已把数据页登记进 pagemap。失败返回 nullptr（不泄漏页/槽）。
-slab_meta_t* slab_new(uint32_t class_index);
+slab_meta_t* slab_new(u32 class_index);
 
 // 销毁空 slab：注销 pagemap、归还页、归还元数据槽。调用方须保证
 // free_count == nregions 且已从 bin 链表摘除。
@@ -50,7 +50,7 @@ void slab_destroy(slab_meta_t* meta);
 void* slab_take(slab_meta_t* meta);          // 取一个 region；空返回 nullptr
 bool slab_valid(const slab_meta_t* meta);
 
-enum class slab_give_result : uint8_t {
+enum class slab_give_result : u8 {
     ok = 0,
     double_free,
     invalid_pointer,
@@ -60,7 +60,7 @@ enum class slab_give_result : uint8_t {
 slab_give_result slab_give(slab_meta_t* meta, void* region);
 
 // 已分配 region 数（= nregions - free_count）；测试对账用。
-uint32_t slab_allocated(const slab_meta_t* meta);
+u32 slab_allocated(const slab_meta_t* meta);
 
 // 位图查询（region 起点且已分配才返回 true）。
 bool slab_region_allocated(const slab_meta_t* meta, void* region);

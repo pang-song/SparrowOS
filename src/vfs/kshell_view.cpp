@@ -17,6 +17,7 @@
  * root 阶段在 kernel_start 中单线程运行（资产视图、FPA、堆均已就绪）。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include "abi/base_types.h"
 #include <cerrno>
 #include "vfs/kshell_view.h"
 
@@ -42,8 +43,8 @@ vfs_view_t* g_kshell_view = nullptr;
 
 /* 初始化时解析出的根上限，供 run 打印可检索证据（避免反查
  * tmpfs 私有 s_fs_info）。 */
-uint64_t g_root_max_pages  = VFS_KSHELL_ACCLAIM_DEFAULT_PAGES;
-uint64_t g_root_max_inodes = VFS_KSHELL_ROOT_MAX_INODES;
+u64 g_root_max_pages  = VFS_KSHELL_ACCLAIM_DEFAULT_PAGES;
+u64 g_root_max_inodes = VFS_KSHELL_ROOT_MAX_INODES;
 
 /* D1（2026-12-18）：共享 stdin 空桩（/stdin.txt）是否已建好（stdout/stderr
  * 改为 per-tid 文件，不再在根下预建）。false 时 wait/logs 不做输出 dump（避免
@@ -53,7 +54,7 @@ bool g_stdio_ready = false;
 /* 建一个标准文件（幂等：O_CREAT 不带 O_TRUNC，已存在直接打开）。
  * 成功 0，并把 vfs_open 给的引用立刻放掉（这里只关心名字存在）；
  * 失败返回 -errno 并打一行 WARNING。 */
-int ensure_std_file(vfs_view_t* view, const char* path, uint32_t flags)
+int ensure_std_file(vfs_view_t* view, const char* path, u32 flags)
 {
     file_t* f = nullptr;
     const int rc = vfs_open(view, {nullptr, path}, {flags, 0644}, &f);
@@ -73,19 +74,19 @@ struct knob_bounds {
     int hi;
 };
 
-uint64_t read_knob(const char* key, uint64_t def, knob_bounds bounds,
+u64 read_knob(const char* key, u64 def, knob_bounds bounds,
                    bool* used_knob = nullptr)
 {
     const blob_parser* cfg = boot_cfg_view();
     int v = 0;
     if (knob_int(cfg, key, bounds.lo, bounds.hi, &v)) {
         if (used_knob != nullptr) *used_knob = true;
-        return static_cast<uint64_t>(v);
+        return static_cast<u64>(v);
     }
 
     if (used_knob != nullptr) *used_knob = false;
     const char* val = nullptr;
-    uint32_t len = 0;
+    u32 len = 0;
     if (cfg != nullptr && cfg->find(key, &val, &len)) {
         pr_warn("[vfs] kshell_view: %s invalid -> fallback %llu\n",
                 key, static_cast<unsigned long long>(def));
@@ -98,7 +99,7 @@ uint64_t read_knob(const char* key, uint64_t def, knob_bounds bounds,
  * 幂等短路后不会再读，B4 release 之后该资产悬垂（dangling after B4 release）。
  * 资产缺失/形状非法 → 返回 false 并打 WARNING，调用方按 0 页处理
  * （最终上限仍由 acclaim 保底，不阻止 kshell 起来）。 */
-bool read_initramfs_bytes(uint64_t* out_bytes)
+bool read_initramfs_bytes(u64* out_bytes)
 {
     *out_bytes = 0;
     const asset_view_entry* e = asset_find(asset_names::initramfs);
@@ -115,16 +116,16 @@ bool read_initramfs_bytes(uint64_t* out_bytes)
 }
 
 /* bytes → 4 KiB 页数，向上取整；溢出饱和到 ~0ull。 */
-uint64_t bytes_to_pages_ceil(uint64_t bytes)
+u64 bytes_to_pages_ceil(u64 bytes)
 {
-    const uint64_t pages = bytes / VFS_KSHELL_PAGE_SIZE;
-    const uint64_t rem   = bytes % VFS_KSHELL_PAGE_SIZE;
+    const u64 pages = bytes / VFS_KSHELL_PAGE_SIZE;
+    const u64 rem   = bytes % VFS_KSHELL_PAGE_SIZE;
     if (pages == ~0ull && rem != 0) return ~0ull;
     return pages + (rem != 0 ? 1 : 0);
 }
 
 /* pages * factor，溢出饱和到 ~0ull。 */
-uint64_t pages_mul_sat(uint64_t pages, uint64_t factor)
+u64 pages_mul_sat(u64 pages, u64 factor)
 {
     if (factor == 0) return 0;
     if (pages > ~0ull / factor) return ~0ull;
@@ -154,14 +155,14 @@ int vfs_kshell_view_root_init()
      * `vfs.kshell.max_inodes` 行为不变（缺失/非法回退 512）。 */
     constexpr int KNOB_HI = 1 << 20;
     bool acclaim_from_knob = false;
-    const uint64_t acclaim_pages =
+    const u64 acclaim_pages =
         read_knob("vfs.kshell.max_pages", VFS_KSHELL_ACCLAIM_DEFAULT_PAGES,
                   {1, KNOB_HI}, &acclaim_from_knob);
 
-    uint64_t initramfs_bytes = 0;
+    u64 initramfs_bytes = 0;
     (void)read_initramfs_bytes(&initramfs_bytes);
-    const uint64_t initramfs_pages = bytes_to_pages_ceil(initramfs_bytes);
-    const uint64_t initramfs_budget =
+    const u64 initramfs_pages = bytes_to_pages_ceil(initramfs_bytes);
+    const u64 initramfs_budget =
         pages_mul_sat(initramfs_pages, VFS_KSHELL_INITRAMFS_PAGE_FACTOR);
 
     tmpfs_mount_opts_t opts{};
@@ -256,7 +257,7 @@ bool vfs_kshell_view_stdio_ready()
     return g_kshell_view != nullptr && g_stdio_ready;
 }
 
-bool vfs_kshell_view_limits(uint64_t* max_pages, uint64_t* max_inodes)
+bool vfs_kshell_view_limits(u64* max_pages, u64* max_inodes)
 {
     if (g_kshell_view == nullptr || max_pages == nullptr || max_inodes == nullptr)
         return false;

@@ -25,7 +25,7 @@
  *     -EINVAL；首错为 -EIO 时已处理部分保持生效）。
  * ──────────────────────────────────────────────────────────────────────── */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include <cerrno>                       /* 标准负 errno 契约 */
 #include "ummu/host.h"                  /* content_host_t / chunk */
@@ -40,7 +40,7 @@
  *   5) 循环分批直到区间扫完，返回首错或成功（无 sync 回调时 no-op 成功）。
  * 区间边界按页向下/向上取整；off_lo >= off_hi 成功空操作。 */
 int vfs_host_writeback_range(content_host_t* host,
-                             uint64_t off_lo, uint64_t off_hi);
+                             u64 off_lo, u64 off_hi);
 
 /* 单 chunk 驱逐（off 为 page_index key / chunk 基址，4K 对齐）：
  *   · 先对该 chunk 覆盖范围做 PTE D 扫描标脏（ummu_mark_dirty_from_ptes）；
@@ -52,7 +52,7 @@ int vfs_host_writeback_range(content_host_t* host,
  *   · 干净页（或脏页写回成功后）：复核仍可回收且无新脏/新 pin，host.lock 内
  *     erase(off) 摘树，锁外 FreePagesAllocator::free(pa, bytes, exact=true)
  *     释放帧并 delete chunk；若写回期间又被置脏/被 pin 则保留不丢。 */
-int vfs_host_evict_chunk(content_host_t* host, uint64_t off);
+int vfs_host_evict_chunk(content_host_t* host, u64 off);
 
 /* ── 0.2.2.5 S3：bdev shared 映射 msync / mprotect 标脏 helper ──
  *
@@ -64,13 +64,13 @@ int vfs_host_evict_chunk(content_host_t* host, uint64_t off);
  *     清该 host 区间的 PTE/TLB，再对剩余干净 resident chunk 逐个
  *     vfs_host_evict_chunk 丢弃；写回失败/evict 失败返回错误、绝不先丢帧。
  * 返回 0 成功或负 errno。 */
-int vfs_host_msync_range(content_host_t* host, uint64_t off_lo,
-                         uint64_t off_hi, bool invalidate);
+int vfs_host_msync_range(content_host_t* host, u64 off_lo,
+                         u64 off_hi, bool invalidate);
 
 /* vfs_host_note_writable_range(host, off_lo, off_hi)：
  *   mprotect 把 bdev shared 映射段由只读转可写时（D0-1 首次可写映射路径），
  *   在 protect_low_half_range 成功后对范围内 resident chunk 调
  *   host->ops->note_writable_map 置 kDirty；不分配、不整窗保守标脏。
  *   调用方不持 host.lock/vm.lock/AS 锁；内部 scan pin 后逐块回调再 put。 */
-void vfs_host_note_writable_range(content_host_t* host, uint64_t off_lo,
-                                  uint64_t off_hi);
+void vfs_host_note_writable_range(content_host_t* host, u64 off_lo,
+                                  u64 off_hi);

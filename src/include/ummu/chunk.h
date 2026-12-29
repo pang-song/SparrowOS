@@ -28,31 +28,31 @@
  *     end 时校验匹配才允许清 on_dma，防双 wait/迟到完成误清下一次 DMA。
  * ──────────────────────────────────────────────────────────────────────── */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "memory/vm_stat.h"
 
 namespace ummu::chunk_meta {
-inline constexpr uint64_t kOrderShift = 0;
-inline constexpr uint64_t kOrderBits  = 6;
-inline constexpr uint64_t kOrderMask  =
+inline constexpr u64 kOrderShift = 0;
+inline constexpr u64 kOrderBits  = 6;
+inline constexpr u64 kOrderMask  =
     ((1ull << kOrderBits) - 1) << kOrderShift;          // [0:5]
 
-inline constexpr uint64_t kStateShift = 6;
-inline constexpr uint64_t kStateBits  = 6;
-inline constexpr uint64_t kStateMask  =
+inline constexpr u64 kStateShift = 6;
+inline constexpr u64 kStateBits  = 6;
+inline constexpr u64 kStateMask  =
     ((1ull << kStateBits) - 1) << kStateShift;          // [6:11]
 
-inline constexpr uint64_t kFlagShift  = 12;
-inline constexpr uint64_t kFlagBits   = 12;
-inline constexpr uint64_t kFlagMask   =
+inline constexpr u64 kFlagShift  = 12;
+inline constexpr u64 kFlagBits   = 12;
+inline constexpr u64 kFlagMask   =
     ((1ull << kFlagBits) - 1) << kFlagShift;            // [12:23]
 
-inline constexpr uint64_t kReservedShift = 24;
-inline constexpr uint64_t kReservedMask  = ~0ull << kReservedShift; // [24:63] must stay 0
+inline constexpr u64 kReservedShift = 24;
+inline constexpr u64 kReservedMask  = ~0ull << kReservedShift; // [24:63] must stay 0
 } // namespace ummu::chunk_meta
 
 namespace ummu {
-enum class chunk_state : uint8_t {
+enum class chunk_state : u8 {
     resident = 0,   /* 驻留；real_address = paddr */
     swapped  = 1,   /* 已换出；real_address = 槽位编码（含换入 on_dma 在途） */
     faulting = 2,   /* 首次抓取、内容尚不可用；等待者阻塞在 busy 上 */
@@ -61,15 +61,15 @@ enum class chunk_state : uint8_t {
 };
 
 namespace chunk_flags {
-inline constexpr uint16_t kDirty     = 1u << 0; // 逻辑 bit 0 -> 字位 12（D：相对背衬脏）
-inline constexpr uint16_t kOnDma     = 1u << 1; // 逻辑 bit 1 -> 字位 13（DMA 在途，统一旧 kWriteback/SWAPOUT/SWAP_IN）
-inline constexpr uint16_t kUptodate  = 1u << 2; // 逻辑 bit 2 -> 字位 14
-inline constexpr uint16_t kAccessed  = 1u << 3; // 逻辑 bit 3 -> 字位 15（A：CLOCK 引用位）
-inline constexpr uint16_t kDetached  = 1u << 4; // 逻辑 bit 4 -> 字位 16
-inline constexpr uint16_t kUsedMask  =
+inline constexpr u16 kDirty     = 1u << 0; // 逻辑 bit 0 -> 字位 12（D：相对背衬脏）
+inline constexpr u16 kOnDma     = 1u << 1; // 逻辑 bit 1 -> 字位 13（DMA 在途，统一旧 kWriteback/SWAPOUT/SWAP_IN）
+inline constexpr u16 kUptodate  = 1u << 2; // 逻辑 bit 2 -> 字位 14
+inline constexpr u16 kAccessed  = 1u << 3; // 逻辑 bit 3 -> 字位 15（A：CLOCK 引用位）
+inline constexpr u16 kDetached  = 1u << 4; // 逻辑 bit 4 -> 字位 16
+inline constexpr u16 kUsedMask  =
     kDirty | kOnDma | kUptodate | kAccessed | kDetached;
-inline constexpr uint16_t kReservedMask =
-    static_cast<uint16_t>(0x0FFFu & ~kUsedMask); // 逻辑 bit 5..11 保留，恒 0
+inline constexpr u16 kReservedMask =
+    static_cast<u16>(0x0FFFu & ~kUsedMask); // 逻辑 bit 5..11 保留，恒 0
 } // namespace chunk_flags
 } // namespace ummu
 
@@ -77,30 +77,30 @@ struct chunk {
     /* 元数据字。仅允许本结构的访问器读写；调用方禁止直接碰 raw_meta。
      * 默认值 0 = order 0 / state resident(0) / flags 0。
      * 布局 [0:5] order, [6:11] state, [12:23] flags, [24:63] 保留=0。 */
-    uint64_t raw_meta = 0;
+    u64 raw_meta = 0;
 
-    uint64_t real_address  = 0;   /* RESIDENT（含 on_dma 写回/换出）=paddr（chunk 基址）；
+    u64 real_address  = 0;   /* RESIDENT（含 on_dma 写回/换出）=paddr（chunk 基址）；
                                    * SWAPPED（含 on_dma 换入）=编码槽位（swap.hpp 编解码）；
                                    * BORROWED=源 inode chunk*（非拥有，见 chunk_borrow_source） */
-    uint32_t map_count     = 0;   /* 当前映射此页的 PTE 数（按实际新增 PTE 记账，见 ummu_chunk_put）。
+    u32 map_count     = 0;   /* 当前映射此页的 PTE 数（按实际新增 PTE 记账，见 ummu_chunk_put）。
                                    * BORROWED 别名只记自己（private host）的 PTE 数，不继承到源 chunk。 */
-    uint32_t pin_count     = 0;   /* 钉住计数：DMA pin + #PF 在途映射 pin；>0 时不得迁移/回收/换出（见 pin 语义） */
-    uint32_t borrow_count  = 0;   /* 源 chunk 的借用引用计数：被 BORROWED 别名引用的次数；
+    u32 pin_count     = 0;   /* 钉住计数：DMA pin + #PF 在途映射 pin；>0 时不得迁移/回收/换出（见 pin 语义） */
+    u32 borrow_count  = 0;   /* 源 chunk 的借用引用计数：被 BORROWED 别名引用的次数；
                                    * >0 时不得迁移/回收/换出/释放（源 truncate/punch/reclaim 必须先清 alias）。
                                    * BORROWED 别名自身保持 0（它不计自己的借用引用）。 */
-    uint32_t dma_gen       = 0;   /* 最近一次 chunk_dma_begin 分配的 generation（0=初始保留）；
+    u32 dma_gen       = 0;   /* 最近一次 chunk_dma_begin 分配的 generation（0=初始保留）；
                                    * 不复用/不回绕 0；在途与否看 kOnDma，不用 0 判断。 */
 
-    constexpr uint8_t order() const noexcept
+    constexpr u8 order() const noexcept
     {
-        return static_cast<uint8_t>(
+        return static_cast<u8>(
             (raw_meta & ummu::chunk_meta::kOrderMask) >>
             ummu::chunk_meta::kOrderShift);
     }
-    constexpr void set_order(uint8_t order) noexcept
+    constexpr void set_order(u8 order) noexcept
     {
         raw_meta = (raw_meta & ~ummu::chunk_meta::kOrderMask) |
-                   ((static_cast<uint64_t>(order) <<
+                   ((static_cast<u64>(order) <<
                      ummu::chunk_meta::kOrderShift) &
                     ummu::chunk_meta::kOrderMask);
     }
@@ -114,41 +114,41 @@ struct chunk {
     constexpr void set_state(ummu::chunk_state s) noexcept
     {
         raw_meta = (raw_meta & ~ummu::chunk_meta::kStateMask) |
-                   ((static_cast<uint64_t>(s) <<
+                   ((static_cast<u64>(s) <<
                      ummu::chunk_meta::kStateShift) &
                     ummu::chunk_meta::kStateMask);
     }
 
-    constexpr uint16_t flags() const noexcept
+    constexpr u16 flags() const noexcept
     {
-        return static_cast<uint16_t>(
+        return static_cast<u16>(
             (raw_meta & ummu::chunk_meta::kFlagMask) >>
             ummu::chunk_meta::kFlagShift);
     }
-    constexpr bool has_flag(uint16_t flag) const noexcept
+    constexpr bool has_flag(u16 flag) const noexcept
     {
         return (flags() & flag) != 0;
     }
-    constexpr void add_flag(uint16_t flag) noexcept
+    constexpr void add_flag(u16 flag) noexcept
     {
-        raw_meta |= (static_cast<uint64_t>(flag) <<
+        raw_meta |= (static_cast<u64>(flag) <<
                      ummu::chunk_meta::kFlagShift) &
                     ummu::chunk_meta::kFlagMask;
     }
-    constexpr void clear_flag(uint16_t flag) noexcept
+    constexpr void clear_flag(u16 flag) noexcept
     {
-        raw_meta &= ~((static_cast<uint64_t>(flag) <<
+        raw_meta &= ~((static_cast<u64>(flag) <<
                        ummu::chunk_meta::kFlagShift) &
                       ummu::chunk_meta::kFlagMask);
     }
-    constexpr void set_flag(uint16_t flag, bool on) noexcept
+    constexpr void set_flag(u16 flag, bool on) noexcept
     {
         if (on) add_flag(flag); else clear_flag(flag);
     }
 };
 
 static_assert(sizeof(chunk) == 32, "chunk packed layout changed");
-static_assert(sizeof(chunk*) <= sizeof(uint64_t),
+static_assert(sizeof(chunk*) <= sizeof(u64),
               "chunk.real_address cannot hold a source chunk pointer");
 static_assert(ummu::chunk_meta::kOrderMask == 0x3Full, "order bit range drift");
 static_assert(ummu::chunk_meta::kStateMask == 0xFC0ull, "state bit range drift");
@@ -182,12 +182,12 @@ constexpr bool chunk_is_busy(const chunk& c) noexcept
  *     pin_count++（寿命钉），把本次 generation 写入 *out_gen；
  *   · 失败返回 false 且不修改任何字段（不产生 pin/flag）。 */
 inline bool chunk_dma_begin(chunk* c, ummu::chunk_state expect_state,
-                            uint32_t* out_gen) noexcept
+                            u32* out_gen) noexcept
 {
     if (c == nullptr || out_gen == nullptr) return false;
     if (c->state() != expect_state) return false;
     if (c->has_flag(ummu::chunk_flags::kOnDma)) return false;
-    uint32_t next = c->dma_gen + 1u;
+    u32 next = c->dma_gen + 1u;
     if (next == 0u) next = 1u;                 /* 回绕也不占用保留值 0 */
     c->dma_gen = next;
     c->add_flag(ummu::chunk_flags::kOnDma);
@@ -204,7 +204,7 @@ inline bool chunk_dma_begin(chunk* c, ummu::chunk_state expect_state,
 /* 结束一次内部 DMA：校验 kOnDma 与 generation 均匹配后才清位并还 pin。
  * 调用方必须持 content_host_t::lock。返回 false 表示状态/gen 不匹配（迟到或
  * 重复 wait），不修改任何字段；调用方不得据 false 再做状态提交。 */
-inline bool chunk_dma_end(chunk* c, uint32_t gen) noexcept
+inline bool chunk_dma_end(chunk* c, u32 gen) noexcept
 {
     if (c == nullptr || gen == 0u) return false;
     if (!c->has_flag(ummu::chunk_flags::kOnDma) || c->dma_gen != gen)
@@ -221,7 +221,7 @@ inline bool chunk_dma_end(chunk* c, uint32_t gen) noexcept
 
 /* 返回 chunk 覆盖范围的物理基址；BORROWED 解引用源 chunk（源非 RESIDENT
  * 视为坏记录，返回 0 由调用方按坏 chunk 处理）。 */
-inline uint64_t chunk_phys_base(const chunk& c) noexcept
+inline u64 chunk_phys_base(const chunk& c) noexcept
 {
     if (c.state() == ummu::chunk_state::borrowed) {
         const chunk* src = chunk_borrow_source(c);
@@ -297,15 +297,15 @@ inline void chunk_clear_accessed(chunk* c) noexcept
  *   sub：所有撤 PTE 出口（munmap / teardown / truncate / punch / rmap 失效）
  *        按 AddressSpace 统计的实际清除 PTE 数扣减；下溢防御性夹到 0。
  * 调用方持 content_host_t::lock（与 ummu_chunk_put 同锁）。 */
-inline void chunk_map_count_add(chunk* c, uint64_t pte_new) noexcept
+inline void chunk_map_count_add(chunk* c, u64 pte_new) noexcept
 {
     if (c == nullptr || pte_new == 0) return;
-    c->map_count = static_cast<uint32_t>(c->map_count + pte_new);
+    c->map_count = static_cast<u32>(c->map_count + pte_new);
 }
 
-inline void chunk_map_count_sub(chunk* c, uint64_t pte_cleared) noexcept
+inline void chunk_map_count_sub(chunk* c, u64 pte_cleared) noexcept
 {
     if (c == nullptr || pte_cleared == 0) return;
-    const uint64_t cur = c->map_count;
-    c->map_count = static_cast<uint32_t>(pte_cleared >= cur ? 0 : cur - pte_cleared);
+    const u64 cur = c->map_count;
+    c->map_count = static_cast<u32>(pte_cleared >= cur ? 0 : cur - pte_cleared);
 }

@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 
 /*
  * memory/vm_stat.h — 全局单一真相 VM/Swap 事件计数器（0.2.3 阶段 7，R5）
@@ -27,46 +27,46 @@
 
 struct vm_stat_snapshot {
     /* 页单位（4K） */
-    uint64_t mem_total_pages;
-    uint64_t mem_free_pages;
-    uint64_t mem_available_pages;
-    uint64_t swap_total_pages;
-    uint64_t swap_free_pages;
-    uint64_t swap_cached_pages;
-    uint64_t cached_pages;
-    uint64_t dirty_pages;
-    uint64_t writeback_pages;
-    uint64_t pswpin_pages;
-    uint64_t pswpout_pages;
-    uint64_t kswapd_steal_pages;
+    u64 mem_total_pages;
+    u64 mem_free_pages;
+    u64 mem_available_pages;
+    u64 swap_total_pages;
+    u64 swap_free_pages;
+    u64 swap_cached_pages;
+    u64 cached_pages;
+    u64 dirty_pages;
+    u64 writeback_pages;
+    u64 pswpin_pages;
+    u64 pswpout_pages;
+    u64 kswapd_steal_pages;
     /* 字节单位（= pages << 12） */
-    uint64_t mem_total_bytes;
-    uint64_t mem_free_bytes;
-    uint64_t mem_available_bytes;
-    uint64_t swap_total_bytes;
-    uint64_t swap_free_bytes;
-    uint64_t swap_cached_bytes;
-    uint64_t cached_bytes;
-    uint64_t dirty_bytes;
-    uint64_t writeback_bytes;
+    u64 mem_total_bytes;
+    u64 mem_free_bytes;
+    u64 mem_available_bytes;
+    u64 swap_total_bytes;
+    u64 swap_free_bytes;
+    u64 swap_cached_bytes;
+    u64 cached_bytes;
+    u64 dirty_bytes;
+    u64 writeback_bytes;
 };
 
 void vm_stat_snapshot_read(struct vm_stat_snapshot* out);
 
 /* ── 单一字段更新 helper（调用方持对应子系统锁；内部无锁原子）── */
-void vm_stat_swap_total_add(uint64_t pages);
-void vm_stat_swap_total_sub(uint64_t pages);
-void vm_stat_swap_free_add(uint64_t pages);
-void vm_stat_swap_free_sub(uint64_t pages);
-void vm_stat_cached_add(uint64_t pages);
-void vm_stat_cached_sub(uint64_t pages);
-void vm_stat_dirty_add(uint64_t pages);
-void vm_stat_dirty_sub(uint64_t pages);
-void vm_stat_writeback_add(uint64_t pages);
-void vm_stat_writeback_sub(uint64_t pages);
-void vm_stat_pswpin_add(uint64_t pages);
-void vm_stat_pswpout_add(uint64_t pages);
-void vm_stat_kswapd_steal_add(uint64_t pages);
+void vm_stat_swap_total_add(u64 pages);
+void vm_stat_swap_total_sub(u64 pages);
+void vm_stat_swap_free_add(u64 pages);
+void vm_stat_swap_free_sub(u64 pages);
+void vm_stat_cached_add(u64 pages);
+void vm_stat_cached_sub(u64 pages);
+void vm_stat_dirty_add(u64 pages);
+void vm_stat_dirty_sub(u64 pages);
+void vm_stat_writeback_add(u64 pages);
+void vm_stat_writeback_sub(u64 pages);
+void vm_stat_pswpin_add(u64 pages);
+void vm_stat_pswpout_add(u64 pages);
+void vm_stat_kswapd_steal_add(u64 pages);
 
 /* 仅宿主单测/运行期测试复用时清零全局事件计数（不用于生产观测）。 */
 void vm_stat_reset_for_test();

@@ -12,6 +12,7 @@
  * @note kshell_v2 适配：命令输出改走 exec_log_slice（每条命令一片），
  *       级别用 klog::level_t，不再用旧 kout 流式拼接。
  */
+#include "abi/base_types.h"
 #include <cerrno>
 #include "shell/kshell_v2.h"
 #include "log/exec_log_slice.h"
@@ -36,10 +37,10 @@ static void buf_append(char* buf, size_t cap, size_t& len, const char* s) {
     buf[len] = '\0';
 }
 static void buf_append_num(char* buf, size_t cap, size_t& len,
-                           uint64_t v, numer_system_select radix) {
+                           u64 v, numer_system_select radix) {
     char tmp[72];
-    uint64_t n = format_num_to_buffer(tmp, v, num_format_t::u64_fmt, radix);
-    for (uint64_t i = 0; i < n && len + 1 < cap; ++i) buf[len++] = tmp[i];
+    u64 n = format_num_to_buffer(tmp, v, num_format_t::u64_fmt, radix);
+    for (u64 i = 0; i < n && len + 1 < cap; ++i) buf[len++] = tmp[i];
     buf[len] = '\0';
 }
 
@@ -52,19 +53,19 @@ int cmd_cpuid(const line_t* line, exec_log_slice& out) {
         return -EINVAL;
     }
 
-    uint64_t leaf;
+    u64 leaf;
     if (!token_to_uint64(line->tokens[1], &leaf)) {
         out.print(klog::level::ERROR, "[ERROR] invalid leaf\n"); return -EINVAL;
     }
 
-    uint64_t sub = 0;
+    u64 sub = 0;
     if (line->token_count >= 3) {
         if (!token_to_uint64(line->tokens[2], &sub)) {
             out.print(klog::level::ERROR, "[ERROR] invalid subleaf\n"); return -EINVAL;
         }
     }
 
-    cpuid_tmp cp((uint32_t)leaf, (uint32_t)sub);
+    cpuid_tmp cp((u32)leaf, (u32)sub);
 
     out.print(klog::level::INFO, "CPUID leaf=0x%llx subleaf=%llu\n",
               (unsigned long long)leaf, (unsigned long long)sub);
@@ -95,7 +96,7 @@ int cmd_cpuid(const line_t* line, exec_log_slice& out) {
     }
     if (leaf >= 0x80000002 && leaf <= 0x80000004) {
         static char brand[49];
-        uint32_t* bp = (uint32_t*)brand + ((leaf - 0x80000002) * 4);
+        u32* bp = (u32*)brand + ((leaf - 0x80000002) * 4);
         bp[0] = cp.eax; bp[1] = cp.ebx; bp[2] = cp.ecx; bp[3] = cp.edx;
         if (leaf == 0x80000004) {
             brand[48] = 0;
@@ -132,9 +133,9 @@ int cmd_cpuinfo(const line_t* line, exec_log_slice& out) {
     // Brand string
     if (cpext.eax >= 0x80000004) {
         char brand[49];
-        for (uint32_t l = 0x80000002; l <= 0x80000004; l++) {
+        for (u32 l = 0x80000002; l <= 0x80000004; l++) {
             cpuid_tmp cpb(l, 0);
-            uint32_t* bp = (uint32_t*)brand + ((l - 0x80000002) * 4);
+            u32* bp = (u32*)brand + ((l - 0x80000002) * 4);
             bp[0] = cpb.eax; bp[1] = cpb.ebx; bp[2] = cpb.ecx; bp[3] = cpb.edx;
         }
         brand[48] = 0;
@@ -142,11 +143,11 @@ int cmd_cpuinfo(const line_t* line, exec_log_slice& out) {
     }
 
     // CPUID leaf 1 details
-    uint8_t stepping = cp1.eax & 0xF;
-    uint8_t model    = (cp1.eax >> 4) & 0xF;
-    uint8_t family   = (cp1.eax >> 8) & 0xF;
-    uint8_t ext_model= (cp1.eax >> 16) & 0xF;
-    uint8_t ext_family = (cp1.eax >> 20) & 0xFF;
+    u8 stepping = cp1.eax & 0xF;
+    u8 model    = (cp1.eax >> 4) & 0xF;
+    u8 family   = (cp1.eax >> 8) & 0xF;
+    u8 ext_model= (cp1.eax >> 16) & 0xF;
+    u8 ext_family = (cp1.eax >> 20) & 0xFF;
     if (family == 15) family += ext_family;
     if (family == 15 || family == 6) model = (ext_model << 4) | model;
 
@@ -155,7 +156,7 @@ int cmd_cpuinfo(const line_t* line, exec_log_slice& out) {
               (unsigned long long)stepping);
 
     // Topology
-    uint8_t core_count = (uint8_t)((cp1.ebx >> 16) & 0xFF);
+    u8 core_count = (u8)((cp1.ebx >> 16) & 0xFF);
     out.print(klog::level::INFO, "  Logical CPUs: %llu\n", (unsigned long long)core_count);
 
     // Feature flags (basics)
@@ -196,13 +197,13 @@ int cmd_rdmsr(const line_t* line, exec_log_slice& out) {
         return -EINVAL;
     }
 
-    uint64_t addr;
+    u64 addr;
     if (!token_to_uint64(line->tokens[1], &addr) || addr > 0xFFFFFFFF) {
         out.print(klog::level::ERROR, "[ERROR] Invalid MSR address\n");
         return -EINVAL;
     }
 
-    uint64_t val = rdmsr((uint32_t)addr);
+    u64 val = rdmsr((u32)addr);
     out.print(klog::level::INFO, "MSR[0x%llx] = 0x%llx\n",
               (unsigned long long)addr, (unsigned long long)val);
 
@@ -222,7 +223,7 @@ int cmd_rdmsr(const line_t* line, exec_log_slice& out) {
     }
     if (addr == 0x3B) { // IA32_TSC_ADJUST
         out.print(klog::level::INFO, "  TSC Adjust: %lld\n",
-                  (long long)(int64_t)(int32_t)(val & 0xFFFFFFFF));
+                  (long long)(i64)(i32)(val & 0xFFFFFFFF));
     }
     return 0;
 }
@@ -237,15 +238,15 @@ int cmd_wrmsr(const line_t* line, exec_log_slice& out) {
         return -EINVAL;
     }
 
-    uint64_t addr, value;
+    u64 addr, value;
     if (!token_to_uint64(line->tokens[1], &addr) || addr > 0xFFFFFFFF ||
         !token_to_uint64(line->tokens[2], &value)) {
         out.print(klog::level::ERROR, "[ERROR] Invalid address or value\n");
         return -EINVAL;
     }
 
-    uint64_t old = rdmsr((uint32_t)addr);
-    wrmsr_func((uint32_t)addr, value);
+    u64 old = rdmsr((u32)addr);
+    wrmsr_func((u32)addr, value);
     out.print(klog::level::INFO, "[wrmsr] old=0x%llx new=0x%llx\n",
               (unsigned long long)old, (unsigned long long)value);
     return 0;
@@ -255,16 +256,16 @@ int cmd_wrmsr(const line_t* line, exec_log_slice& out) {
 
 int cmd_rdtsc(const line_t* line, exec_log_slice& out) {
 
-    uint64_t tsc = rdtsc();
+    u64 tsc = rdtsc();
     out.print(klog::level::INFO, "TSC = %llu  (0x%llx)\n",
               (unsigned long long)tsc, (unsigned long long)tsc);
 
     extern bool is_tsc_reliable;
-    // tsc_fs_per_cycle 的真身是 uint32_t（tsc.cpp:14，ktime.h 同款声明）。
-    // 此处原先写的是 `extern uint64_t` —— 同名符号按 64 位解释，读值时会把
+    // tsc_fs_per_cycle 的真身是 u32（tsc.cpp:14，ktime.h 同款声明）。
+    // 此处原先写的是 `extern u64` —— 同名符号按 64 位解释，读值时会把
     // 相邻内存一并吞进来（UB）。引 ktime.h 后由编译器暴露，一并改正。
     if (is_tsc_reliable && tsc_fs_per_cycle > 0) {
-        uint64_t ns = (tsc / 1000000) * (tsc_fs_per_cycle / 1000);
+        u64 ns = (tsc / 1000000) * (tsc_fs_per_cycle / 1000);
         out.print(klog::level::INFO, "  ~%llu ns since boot  (freq=%llu fs/cycle)\n",
                   (unsigned long long)ns, (unsigned long long)tsc_fs_per_cycle);
     } else {
@@ -281,7 +282,7 @@ int cmd_inb(const line_t* line, exec_log_slice& out) {
         out.print(klog::level::ERROR, "[ERROR] Usage: inb <port> [count]\n");
         return -EINVAL;
     }
-    uint64_t port, count = 1;
+    u64 port, count = 1;
     if (!token_to_uint64(line->tokens[1], &port) || port > 0xFFFF) {
         out.print(klog::level::ERROR, "[ERROR] invalid port\n"); return -EINVAL;
     }
@@ -291,8 +292,8 @@ int cmd_inb(const line_t* line, exec_log_slice& out) {
     if (count > 256) count = 256;
 
     char line_buf[4096]; size_t bl = 0; line_buf[0] = '\0';
-    for (uint64_t i = 0; i < count; i++) {
-        uint8_t v = inb((uint16_t)(port + i));
+    for (u64 i = 0; i < count; i++) {
+        u8 v = inb((u16)(port + i));
         buf_append_num(line_buf, sizeof(line_buf), bl, port + i, HEX);
         buf_append(line_buf, sizeof(line_buf), bl, " → ");
         if (v >= 0x20 && v < 0x7F) {
@@ -314,11 +315,11 @@ int cmd_inw(const line_t* line, exec_log_slice& out) {
         out.print(klog::level::ERROR, "[ERROR] Usage: inw <port>\n");
         return -EINVAL;
     }
-    uint64_t port;
+    u64 port;
     if (!token_to_uint64(line->tokens[1], &port) || port > 0xFFFF) {
         out.print(klog::level::ERROR, "[ERROR] invalid port\n"); return -EINVAL;
     }
-    uint16_t v = inw((uint16_t)port);
+    u16 v = inw((u16)port);
     out.print(klog::level::INFO, "inw(0x%llx) = 0x%llx\n",
               (unsigned long long)port, (unsigned long long)v);
     return -EINVAL;
@@ -330,11 +331,11 @@ int cmd_inl(const line_t* line, exec_log_slice& out) {
         out.print(klog::level::ERROR, "[ERROR] Usage: inl <port>\n");
         return -EINVAL;
     }
-    uint64_t port;
+    u64 port;
     if (!token_to_uint64(line->tokens[1], &port) || port > 0xFFFF) {
         out.print(klog::level::ERROR, "[ERROR] invalid port\n"); return -EINVAL;
     }
-    uint32_t v = inl((uint16_t)port);
+    u32 v = inl((u16)port);
     out.print(klog::level::INFO, "inl(0x%llx) = 0x%llx\n",
               (unsigned long long)port, (unsigned long long)v);
     return -EINVAL;
@@ -348,12 +349,12 @@ int cmd_outb(const line_t* line, exec_log_slice& out) {
         out.print(klog::level::ERROR, "[ERROR] Usage: outb <port> <value>\n");
         return -EINVAL;
     }
-    uint64_t port, val;
+    u64 port, val;
     if (!token_to_uint64(line->tokens[1], &port) || port > 0xFFFF ||
         !token_to_uint64(line->tokens[2], &val) || val > 255) {
         out.print(klog::level::ERROR, "[ERROR] invalid port or value\n"); return -EINVAL;
     }
-    outb((uint8_t)val, (uint16_t)port);
+    outb((u8)val, (u16)port);
     out.print(klog::level::INFO, "outb(0x%llx, 0x%llx)\n",
               (unsigned long long)port, (unsigned long long)val);
     return -EINVAL;
@@ -365,12 +366,12 @@ int cmd_outw(const line_t* line, exec_log_slice& out) {
         out.print(klog::level::ERROR, "[ERROR] Usage: outw <port> <value>\n");
         return -EINVAL;
     }
-    uint64_t port, val;
+    u64 port, val;
     if (!token_to_uint64(line->tokens[1], &port) || port > 0xFFFF ||
         !token_to_uint64(line->tokens[2], &val) || val > 0xFFFF) {
         out.print(klog::level::ERROR, "[ERROR] invalid port or value\n"); return -EINVAL;
     }
-    outw((uint16_t)val, (uint16_t)port);
+    outw((u16)val, (u16)port);
     out.print(klog::level::INFO, "outw(0x%llx, 0x%llx)\n",
               (unsigned long long)port, (unsigned long long)val);
     return -EINVAL;
@@ -382,12 +383,12 @@ int cmd_outl(const line_t* line, exec_log_slice& out) {
         out.print(klog::level::ERROR, "[ERROR] Usage: outl <port> <value>\n");
         return -EINVAL;
     }
-    uint64_t port, val;
+    u64 port, val;
     if (!token_to_uint64(line->tokens[1], &port) || port > 0xFFFF ||
         !token_to_uint64(line->tokens[2], &val) || val > 0xFFFFFFFF) {
         out.print(klog::level::ERROR, "[ERROR] invalid port or value\n"); return -EINVAL;
     }
-    outl((uint32_t)val, (uint16_t)port);
+    outl((u32)val, (u16)port);
     out.print(klog::level::INFO, "outl(0x%llx, 0x%llx)\n",
               (unsigned long long)port, (unsigned long long)val);
     return -EINVAL;
@@ -398,8 +399,8 @@ int cmd_outl(const line_t* line, exec_log_slice& out) {
 int cmd_apic(const line_t* line, exec_log_slice& out) {
     (void)line;
 
-    uint32_t apic_id = query_x2apicid();
-    uint32_t x2apic_id = 0;
+    u32 apic_id = query_x2apicid();
+    u32 x2apic_id = 0;
     bool x2apic = is_x2apic_supported();
 
     out.print(klog::level::INFO, "=== APIC Status ===\n");
@@ -409,20 +410,20 @@ int cmd_apic(const line_t* line, exec_log_slice& out) {
 
     // Read APIC version and TPR from MSR in x2APIC mode
     if (x2apic) {
-        uint64_t ver = rdmsr(0x803);  // APIC_VERSION (offset 0x30)
+        u64 ver = rdmsr(0x803);  // APIC_VERSION (offset 0x30)
         out.print(klog::level::INFO, "  Version:   %llu\n", (unsigned long long)(ver & 0xFF));
-        uint64_t svr = rdmsr(0x80F); // SVR (offset 0xF0)
+        u64 svr = rdmsr(0x80F); // SVR (offset 0xF0)
         out.print(klog::level::INFO, "  SVR:       0x%llx%s\n",
                   (unsigned long long)svr, (svr & (1ull<<8)) ? " [ENABLED]" : "");
 
-        uint64_t tpr = rdmsr(0x808); // TPR (offset 0x80)
+        u64 tpr = rdmsr(0x808); // TPR (offset 0x80)
         out.print(klog::level::INFO, "  TPR:       0x%llx\n", (unsigned long long)tpr);
 
         // LVT entries
-        uint64_t lvt_timer   = rdmsr(0x832); // LVT_TIMER
-        uint64_t lvt_error   = rdmsr(0x833); // LVT_ERROR
-        uint64_t lvt_lint0   = rdmsr(0x834); // LVT_LINT0
-        uint64_t lvt_lint1   = rdmsr(0x835); // LVT_LINT1
+        u64 lvt_timer   = rdmsr(0x832); // LVT_TIMER
+        u64 lvt_error   = rdmsr(0x833); // LVT_ERROR
+        u64 lvt_lint0   = rdmsr(0x834); // LVT_LINT0
+        u64 lvt_lint1   = rdmsr(0x835); // LVT_LINT1
         out.print(klog::level::INFO, "  LVT Timer:  0x%llx\n", (unsigned long long)lvt_timer);
         out.print(klog::level::INFO, "  LVT Error:  0x%llx\n", (unsigned long long)lvt_error);
         out.print(klog::level::INFO, "  LVT LINT0:  0x%llx\n", (unsigned long long)lvt_lint0);
@@ -435,10 +436,10 @@ int cmd_apic(const line_t* line, exec_log_slice& out) {
 
 // ── cr ────────────────────────────────────────────────────────
 
-static uint64_t read_cr0() { uint64_t v; asm("mov %%cr0, %0" : "=r"(v)); return v; }
-static uint64_t read_cr2() { uint64_t v; asm("mov %%cr2, %0" : "=r"(v)); return v; }
-static uint64_t read_cr3() { uint64_t v; asm("mov %%cr3, %0" : "=r"(v)); return v; }
-static uint64_t read_cr4() { uint64_t v; asm("mov %%cr4, %0" : "=r"(v)); return v; }
+static u64 read_cr0() { u64 v; asm("mov %%cr0, %0" : "=r"(v)); return v; }
+static u64 read_cr2() { u64 v; asm("mov %%cr2, %0" : "=r"(v)); return v; }
+static u64 read_cr3() { u64 v; asm("mov %%cr3, %0" : "=r"(v)); return v; }
+static u64 read_cr4() { u64 v; asm("mov %%cr4, %0" : "=r"(v)); return v; }
 
 int cmd_cr(const line_t* line, exec_log_slice& out) {
 
@@ -447,12 +448,12 @@ int cmd_cr(const line_t* line, exec_log_slice& out) {
         return -EINVAL;
     }
 
-    uint64_t reg;
+    u64 reg;
     if (!token_to_uint64(line->tokens[1], &reg)) {
         out.print(klog::level::ERROR, "[ERROR] invalid register\n"); return -EINVAL;
     }
 
-    uint64_t val;
+    u64 val;
     switch (reg) {
         case 0: val = read_cr0();
             out.print(klog::level::INFO, "CR0 = 0x%llx\n", (unsigned long long)val);
@@ -513,7 +514,7 @@ int cmd_cr(const line_t* line, exec_log_slice& out) {
 //   [fpu] cpu=<c> xgetbv=0x... ok=<0|1>
 //   [fpu] ts=<0|1>
 // 每个非 0 快照槽一行；ok = 该核 xcr0 是否等于 BSP 发布的全局值。
-static const char* fpu_save_name(uint32_t k) {
+static const char* fpu_save_name(u32 k) {
     switch (static_cast<fpu::save_kind>(k)) {
         case fpu::save_kind::XSAVES:   return "XSAVES";
         case fpu::save_kind::XSAVEOPT: return "XSAVEOPT";
@@ -530,7 +531,7 @@ int cmd_fpu(const line_t* line, exec_log_slice& out) {
         return 0;
     }
 
-    const uint64_t xcr0 = __atomic_load_n(&fpu::g_fpu.xcr0, __ATOMIC_ACQUIRE);
+    const u64 xcr0 = __atomic_load_n(&fpu::g_fpu.xcr0, __ATOMIC_ACQUIRE);
     out.print(klog::level::INFO,
               "[fpu] xcr0=0x%llx area=%u std=%u cmp=%u save=%s\n",
               (unsigned long long)xcr0,
@@ -540,8 +541,8 @@ int cmd_fpu(const line_t* line, exec_log_slice& out) {
               fpu_save_name(fpu::g_fpu.save_kind));
 
     // 只读每核快照；非 0 槽 = 该核已经跑过 boot_probe_bsp / boot_load_ap。
-    for (uint32_t c = 0; c < 64; ++c) {
-        const uint64_t got = fpu::g_fpu.cpu_xcr0[c];
+    for (u32 c = 0; c < 64; ++c) {
+        const u64 got = fpu::g_fpu.cpu_xcr0[c];
         if (got == 0) continue;
         out.print(klog::level::INFO, "[fpu] cpu=%u xgetbv=0x%llx ok=%u\n",
                   (unsigned)c, (unsigned long long)got,
@@ -557,7 +558,7 @@ int cmd_fpu(const line_t* line, exec_log_slice& out) {
               (unsigned long long)__atomic_load_n(&fpu::g_fpu.lazy_bytes,
                                                   __ATOMIC_RELAXED));
 
-    const uint64_t cr0 = read_cr0();
+    const u64 cr0 = read_cr0();
     out.print(klog::level::INFO, "[fpu] ts=%u\n", (unsigned)((cr0 >> 3) & 1u));
     return 0;
 }
@@ -572,7 +573,7 @@ int cmd_hpet(const line_t* line, exec_log_slice& out) {
         return -ENODEV;
     }
 
-    uint64_t ts = readonly_timer->get_time_stamp_in_us();
+    u64 ts = readonly_timer->get_time_stamp_in_us();
     out.print(klog::level::INFO, "=== HPET ===\n");
     out.print(klog::level::INFO, "  Timestamp: %llu us (%llu ms)\n",
               (unsigned long long)ts, (unsigned long long)(ts/1000));
@@ -604,7 +605,7 @@ int cmd_date(const line_t* line, exec_log_slice& out) {
     // 先取 epoch（首调会读 CMOS 并锚定），再取单调钟：两者是相邻采样，
     // 差值落在 CMOS 读取耗时内，不影响秒级对齐。
     const macro_tm t = ktime::GetTime_in_os();
-    const uint64_t mono_us = ktime::get_microsecond_stamp();
+    const u64 mono_us = ktime::get_microsecond_stamp();
 
     if (t.year < 1970) {
         // CMOS 读失败 → rtc_read_time 清零结构体。按 wall_clock.h 契约，

@@ -10,14 +10,14 @@
 #include "block_device.hpp"
 
 #include <cerrno>
-#include <cstdint>
+#include "abi/base_types.h"
 
 namespace kblk {
 
 namespace {
 
 /* 调用方持 window_lock。start+nr 溢出视为非法参数。 */
-bool range_ok(uint64_t start, uint64_t nr, uint64_t* out_end)
+bool range_ok(u64 start, u64 nr, u64* out_end)
 {
     if (nr == 0) return false;
     if (start > UINT64_MAX - nr) return false;
@@ -28,9 +28,9 @@ bool range_ok(uint64_t start, uint64_t nr, uint64_t* out_end)
 /* 查找与 [start, start+nr) 相交的已登记项；持 window_lock。树按 start_lba
  * 唯一排序且现存区间互不相交。 */
 gendisk_window_reg* find_overlap_locked(gendisk_window_tree_t& tree,
-                                        uint64_t start, uint64_t nr)
+                                        u64 start, u64 nr)
 {
-    const uint64_t end = start + nr;
+    const u64 end = start + nr;
     gendisk_window_reg probe{};
     probe.start_lba = start;
 
@@ -56,7 +56,7 @@ gendisk_window_reg* find_overlap_locked(gendisk_window_tree_t& tree,
     return nullptr;
 }
 
-int overlap_errno(const gendisk_window_reg& hit, uint64_t start, uint64_t nr)
+int overlap_errno(const gendisk_window_reg& hit, u64 start, u64 nr)
 {
     if (hit.start_lba == start && hit.nr_lbas == nr) return -EEXIST;
     return -EBUSY;
@@ -64,9 +64,9 @@ int overlap_errno(const gendisk_window_reg& hit, uint64_t start, uint64_t nr)
 
 } // namespace
 
-int gendisk::window_check(uint64_t start_lba, uint64_t nr_lbas)
+int gendisk::window_check(u64 start_lba, u64 nr_lbas)
 {
-    uint64_t end = 0;
+    u64 end = 0;
     if (!range_ok(start_lba, nr_lbas, &end)) return -EINVAL;
     (void)end;
     spinlock_interrupt_about_guard g(window_lock);
@@ -75,7 +75,7 @@ int gendisk::window_check(uint64_t start_lba, uint64_t nr_lbas)
     return overlap_errno(*hit, start_lba, nr_lbas);
 }
 
-bool gendisk::window_overlaps(uint64_t start_lba, uint64_t nr_lbas)
+bool gendisk::window_overlaps(u64 start_lba, u64 nr_lbas)
 {
     if (!range_ok(start_lba, nr_lbas, nullptr)) return false;
     spinlock_interrupt_about_guard g(window_lock);
@@ -102,10 +102,10 @@ int gendisk::window_unregister(gendisk_window_reg& reg)
     return 0;
 }
 
-uint32_t gendisk::window_count()
+u32 gendisk::window_count()
 {
     spinlock_interrupt_about_guard g(window_lock);
-    return static_cast<uint32_t>(windows_.size());
+    return static_cast<u32>(windows_.size());
 }
 
 } // namespace kblk

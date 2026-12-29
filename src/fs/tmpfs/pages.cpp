@@ -32,6 +32,7 @@
  * -ENOSPC（预扫在写任何字节之前判定；helper 单页预占失败也成对回滚，不泄漏）。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include "abi/base_types.h"
 #include <cerrno>
 #include "fs/tmpfs/tmpfs_pages.h"
 
@@ -48,8 +49,8 @@
 
 namespace {
 
-constexpr uint64_t kPageSize = TMPFS_PAGE_SIZE;
-constexpr uint64_t kPageMask = kPageSize - 1;
+constexpr u64 kPageSize = TMPFS_PAGE_SIZE;
+constexpr u64 kPageMask = kPageSize - 1;
 /* 一次从树里摘多少条再放锁回收：for_each 期间禁止 erase，故先收集后摘。 */
 constexpr unsigned kEraseBatch = 16;
 
@@ -78,9 +79,9 @@ void pages_release_one(inode_t* ino)
 
 void stamp_atime(inode_t* ino)
 {
-    const uint64_t us = tmpfs_time_us();
-    const int64_t  s  = static_cast<int64_t>(us / 1000000ull);
-    const uint32_t ns = static_cast<uint32_t>((us % 1000000ull) * 1000ull);
+    const u64 us = tmpfs_time_us();
+    const i64  s  = static_cast<i64>(us / 1000000ull);
+    const u32 ns = static_cast<u32>((us % 1000000ull) * 1000ull);
 
     spinlock_interrupt_about_guard g(ino->i_lock);
     ino->i_atime_s  = s;
@@ -89,9 +90,9 @@ void stamp_atime(inode_t* ino)
 
 void stamp_mtime_ctime(inode_t* ino)
 {
-    const uint64_t us = tmpfs_time_us();
-    const int64_t  s  = static_cast<int64_t>(us / 1000000ull);
-    const uint32_t ns = static_cast<uint32_t>((us % 1000000ull) * 1000ull);
+    const u64 us = tmpfs_time_us();
+    const i64  s  = static_cast<i64>(us / 1000000ull);
+    const u32 ns = static_cast<u32>((us % 1000000ull) * 1000ull);
 
     spinlock_interrupt_about_guard g(ino->i_lock);
     ino->i_mtime_s  = s;
@@ -107,7 +108,7 @@ void stamp_mtime_ctime(inode_t* ino)
  *   · 未命中（洞）   → *out = nullptr，返回 0；
  *   · 命中非驻留/在途 → 返回 1（*need_resolve=true；绝不把 real_address 当物理帧）；
  *   · BORROWED / 坏记录 → 返回 -EIO（tmpfs 树不应出现 alias）。 */
-int find_pin_locked(inode_t* ino, uint64_t page_off, chunk** out,
+int find_pin_locked(inode_t* ino, u64 page_off, chunk** out,
                     bool* need_resolve)
 {
     *out = nullptr;
@@ -167,7 +168,7 @@ void unpin_page(inode_t* ino, chunk* c)
  *
  * 锁：调用方不得持任何锁进入。sb->s_lock 预占/回滚是独立短临界区，与
  * i_lock / host.lock 永不嵌套（见 LockDiscipline.md）。 */
-int tmpfs_chunk_get(inode_t* ino, uint64_t page_off, bool create,
+int tmpfs_chunk_get(inode_t* ino, u64 page_off, bool create,
                     bool within_size, chunk** out_chunk)
 {
     *out_chunk = nullptr;
@@ -201,7 +202,7 @@ int tmpfs_chunk_get(inode_t* ino, uint64_t page_off, bool create,
         };
 
         /* 帧分配 + 清零 + 记录构造全部在锁外（禁止持 host.lock 做重活）。 */
-        const uint64_t pa = tmpfs_frame_alloc();
+        const u64 pa = tmpfs_frame_alloc();
         if (pa == 0) {
             rollback();
             return -ENOMEM;
@@ -237,7 +238,7 @@ int tmpfs_chunk_get(inode_t* ino, uint64_t page_off, bool create,
              * 复核与插入在同一临界区，truncate 要么在之前改了 i_size（这里拒绝），
              * 要么在之后拿到 i_lock 再回收（release pass 会摘掉本 chunk）。 */
             spinlock_interrupt_about_guard ig(ino->i_lock);
-            const uint64_t size = ino->i_size;
+            const u64 size = ino->i_size;
             spinlock_interrupt_about_guard g(ino->host.lock);
             if (page_off >= size) {
                 what = ins_t::bad_size;
@@ -335,7 +336,7 @@ struct inode_borrow_gate {
     ~inode_borrow_gate() {
         if (ino != nullptr) {
             spinlock_interrupt_about_guard g(ino->i_lock);
-            uint32_t cur = __atomic_load_n(&ino->i_borrow_hold,
+            u32 cur = __atomic_load_n(&ino->i_borrow_hold,
                                            __ATOMIC_ACQUIRE);
             while (cur > 0 &&
                    !__atomic_compare_exchange_n(&ino->i_borrow_hold, &cur,
@@ -356,13 +357,13 @@ struct inode_borrow_gate {
  * for_each 遍历期间不得 erase（page_index.h），所以先收集再逐条 erase。
  * 调用方必须持 host.lock；必须已持 i_rwsem(write)（否则遍历中树会被写）。
  * 被借用/钉住的源 chunk 跳过不摘（S3a 安全守卫）。 */
-unsigned erase_chunks_ge(inode_t* ino, uint64_t start_off,
-                         uint64_t* out_keys, chunk** out, unsigned cap)
+unsigned erase_chunks_ge(inode_t* ino, u64 start_off,
+                         u64* out_keys, chunk** out, unsigned cap)
 {
-    uint64_t keys[kEraseBatch];
+    u64 keys[kEraseBatch];
     unsigned n = 0;
     if (cap > kEraseBatch) cap = kEraseBatch;
-    ino->tree.pages.for_each([&](uint64_t off, chunk& c) {
+    ino->tree.pages.for_each([&](u64 off, chunk& c) {
         if (off < start_off) return true;
         if (!chunk_releasable(c)) return true;
         keys[n] = off;
@@ -396,7 +397,7 @@ void tmpfs_release_resident_frame(void* ctx, chunk* c)
  * deferred_busy 时记录未被删除——这里必须把记录按原 key 放回树里，保持
  * 逻辑容量计数不变并返回错误（deferred_busy 归并为 -EAGAIN）；绝不吞掉
  * 错误或丢记录。成功返回 0 才递减逻辑容量。 */
-int release_chunk(inode_t* ino, uint64_t key, chunk* c)
+int release_chunk(inode_t* ino, u64 key, chunk* c)
 {
     if (!c) return 0;
     ummu_chunk_release_ops ops{};
@@ -428,21 +429,21 @@ int release_chunk(inode_t* ino, uint64_t key, chunk* c)
  *   跳过，不阻塞调用方（h3G 口径）。
  * · wait_all_busy（inode 销毁收尾）：等待任意 chunk_is_busy，IF=0 返回 -EAGAIN；
  *   收尾仍有 pin/borrow/busy 残留时返回 -EBUSY。 */
-enum class release_busy_mode : uint8_t {
+enum class release_busy_mode : u8 {
     wait_swapped_busy = 0,
     wait_all_busy = 1,
 };
 
 /* 在 [start_off, end_off) 内找第一个需要按 mode 等待的 busy chunk（只短持
  * host.lock 快照，调用方锁外等待）。 */
-bool find_waitable_busy_off(inode_t* ino, uint64_t start_off, uint64_t end_off,
-                            release_busy_mode mode, uint64_t* out_off)
+bool find_waitable_busy_off(inode_t* ino, u64 start_off, u64 end_off,
+                            release_busy_mode mode, u64* out_off)
 {
-    uint64_t found_off = 0;
+    u64 found_off = 0;
     bool found = false;
     {
         spinlock_interrupt_about_guard g(ino->host.lock);
-        ino->tree.pages.for_each([&](uint64_t off, chunk& c) {
+        ino->tree.pages.for_each([&](u64 off, chunk& c) {
             if (off < start_off || off >= end_off) return true;
             if (!chunk_is_busy(c)) return true;
             if (mode == release_busy_mode::wait_swapped_busy &&
@@ -466,12 +467,12 @@ bool find_waitable_busy_off(inode_t* ino, uint64_t start_off, uint64_t end_off,
  *   负 errno 首个错误：释放失败（SWAPPED 还槽失败等，记录已放回树中）或
  *            等待失败（wait_all_busy 下 IF=0 -EAGAIN）；out_remaining 非空时写入
  *            start_off 之后树中残留条目数（含失败放回项/暂留项）。 */
-int release_all_ge(inode_t* ino, uint64_t start_off, release_busy_mode mode,
-                   uint64_t* out_remaining = nullptr)
+int release_all_ge(inode_t* ino, u64 start_off, release_busy_mode mode,
+                   u64* out_remaining = nullptr)
 {
     int first_err = 0;
     for (;;) {
-        uint64_t keys[kEraseBatch];
+        u64 keys[kEraseBatch];
         chunk* batch[kEraseBatch];
         unsigned n;
         {
@@ -479,7 +480,7 @@ int release_all_ge(inode_t* ino, uint64_t start_off, release_busy_mode mode,
             n = erase_chunks_ge(ino, start_off, keys, batch, kEraseBatch);
         }
         if (n == 0) {
-            uint64_t busy_off = 0;
+            u64 busy_off = 0;
             if (!find_waitable_busy_off(ino, start_off, UINT64_MAX, mode,
                                         &busy_off)) {
                 break;
@@ -505,10 +506,10 @@ int release_all_ge(inode_t* ino, uint64_t start_off, release_busy_mode mode,
         if (first_err != 0) break;
     }
 
-    uint64_t remaining = 0;
+    u64 remaining = 0;
     {
         spinlock_interrupt_about_guard g(ino->host.lock);
-        ino->tree.pages.for_each([&](uint64_t off, chunk&) {
+        ino->tree.pages.for_each([&](u64 off, chunk&) {
             if (off >= start_off) ++remaining;
             return true;
         });
@@ -526,13 +527,13 @@ int release_all_ge(inode_t* ino, uint64_t start_off, release_busy_mode mode,
 /* 摘掉页索引键 off ∈ [start_off, end_off) 的 chunk，最多 cap 条。
  * 与 erase_chunks_ge 同一形状：先收集再 erase（for_each 期间禁止 erase）。
  * 调用方必须持 host.lock，且必须已持 i_rwsem(write)。 */
-unsigned erase_chunks_in(inode_t* ino, uint64_t start_off, uint64_t end_off,
-                         uint64_t* out_keys, chunk** out, unsigned cap)
+unsigned erase_chunks_in(inode_t* ino, u64 start_off, u64 end_off,
+                         u64* out_keys, chunk** out, unsigned cap)
 {
-    uint64_t keys[kEraseBatch];
+    u64 keys[kEraseBatch];
     unsigned n = 0;
     if (cap > kEraseBatch) cap = kEraseBatch;
-    ino->tree.pages.for_each([&](uint64_t off, chunk& c) {
+    ino->tree.pages.for_each([&](u64 off, chunk& c) {
         if (off < start_off || off >= end_off) return true;
         if (!chunk_releasable(c)) return true;
         keys[n] = off;
@@ -555,10 +556,10 @@ unsigned erase_chunks_in(inode_t* ino, uint64_t start_off, uint64_t end_off,
  * SWAPPED+kOnDma / FAULTING）在锁外等 page_wait 落地后重试，避免 swapoff
  * 提交后留下 RESIDENT 残留页；IF=0 不睡眠（延迟跳过）。pin/borrow 与
  * RESIDENT+kOnDma 仍按既有语义跳过。 */
-int release_range(inode_t* ino, uint64_t start_off, uint64_t end_off)
+int release_range(inode_t* ino, u64 start_off, u64 end_off)
 {
     for (;;) {
-        uint64_t keys[kEraseBatch];
+        u64 keys[kEraseBatch];
         chunk* batch[kEraseBatch];
         unsigned n;
         {
@@ -567,7 +568,7 @@ int release_range(inode_t* ino, uint64_t start_off, uint64_t end_off)
                                 kEraseBatch);
         }
         if (n == 0) {
-            uint64_t busy_off = 0;
+            u64 busy_off = 0;
             if (!find_waitable_busy_off(ino, start_off, end_off,
                                         release_busy_mode::wait_swapped_busy,
                                         &busy_off)) {
@@ -587,13 +588,13 @@ int release_range(inode_t* ino, uint64_t start_off, uint64_t end_off)
 
 /* 把 [start, end) 的字节清零；**只动已存在的 RESIDENT 页**（洞保持洞，不分配）。
  * 每页 pin → 放锁 memset → 再上锁 unpin，禁止持 host.lock 做长拷贝。 */
-void zero_range(inode_t* ino, uint64_t start, uint64_t end)
+void zero_range(inode_t* ino, u64 start, u64 end)
 {
-    uint64_t cur = start;
+    u64 cur = start;
     while (cur < end) {
-        const uint64_t page_off = cur & ~kPageMask;
-        const uint64_t in_page  = cur - page_off;
-        uint64_t       n        = kPageSize - in_page;
+        const u64 page_off = cur & ~kPageMask;
+        const u64 in_page  = cur - page_off;
+        u64       n        = kPageSize - in_page;
         if (n > end - cur) n = end - cur;
 
         chunk* c = nullptr;
@@ -606,7 +607,7 @@ void zero_range(inode_t* ino, uint64_t start, uint64_t end)
         } else if (c != nullptr) {
             void* va = tmpfs_frame_map(c->real_address);
             if (va) {
-                __builtin_memset(static_cast<uint8_t*>(va) + in_page, 0, n);
+                __builtin_memset(static_cast<u8*>(va) + in_page, 0, n);
             }
             unpin_page(ino, c);
         }
@@ -618,7 +619,7 @@ void zero_range(inode_t* ino, uint64_t start, uint64_t end)
  * 统一走公共 helper：capacity 预占/失败回滚与 write/#PF 同一口径；命中已有
  * RESIDENT 页时复用并 pin（这里立即 unpin，不清零/不重复计费）。
  * 成功 0，失败负 errno（-ENOMEM / -ENOSPC / -EIO）。 */
-int alloc_zero_page(inode_t* ino, uint64_t page_off)
+int alloc_zero_page(inode_t* ino, u64 page_off)
 {
     chunk* c = nullptr;
     const int rc = tmpfs_chunk_get(ino, page_off, /*create=*/true,
@@ -630,17 +631,17 @@ int alloc_zero_page(inode_t* ino, uint64_t page_off)
 
 /* 区间起点向上取整到页边界；off 已经对齐则原样返回。
  * off 靠近 UINT64_MAX 时饱和到 UINT64_MAX（此后不会有整页落在区间内）。 */
-uint64_t page_ceil(uint64_t off)
+u64 page_ceil(u64 off)
 {
     if ((off & kPageMask) == 0) return off;
-    const uint64_t t = off + kPageMask;
+    const u64 t = off + kPageMask;
     if (t < off) return ~0ull;
     return t & ~kPageMask;
 }
 
 /* D2/R-06：释放前先按 rmap 反查清映射 PTE / 失效 TLB / 扣 map_count。
  * 失败时不得先 free 后报错（R-09）；返回负 errno（当前映射 -EIO）。 */
-int unmap_host_pages(inode_t* ino, uint64_t start_off, uint64_t end_off)
+int unmap_host_pages(inode_t* ino, u64 start_off, u64 end_off)
 {
     ummu_unmap_result ur{};
     const int k = ummu_host_unmap_range(&ino->host, start_off, end_off, &ur);
@@ -650,8 +651,8 @@ int unmap_host_pages(inode_t* ino, uint64_t start_off, uint64_t end_off)
 
 /* S3a：撤私有映射 BORROWED 借用 PTE + 删除 alias/归还 borrow_count；
  * 保留已 CoW 的 owned 私有页（D4）。失败时返回 -EIO 且不得释放源帧。 */
-int invalidate_borrowed_pages(inode_t* ino, uint64_t start_off,
-                              uint64_t end_off)
+int invalidate_borrowed_pages(inode_t* ino, u64 start_off,
+                              u64 end_off)
 {
     const int k = vfs_private_invalidate_borrowed_range(ino, start_off, end_off);
     if (k < 0) return -static_cast<int>(EIO);
@@ -661,13 +662,13 @@ int invalidate_borrowed_pages(inode_t* ino, uint64_t start_off,
 /* PUNCH_HOLE|KEEP_SIZE：释放区间内的整页，零化首尾页的 [off, end) 子区间；
  * i_size 不变（由调用方保证）。释放整页前先清映射 PTE/TLB（D2/D3），并
  * 撤掉相交页的 BORROWED 借用（保守按页对齐，S3a；owned 页保留 D4）。 */
-int punch_hole(inode_t* ino, uint64_t off, uint64_t end)
+int punch_hole(inode_t* ino, u64 off, u64 end)
 {
     /* S4：先关闸禁止新建借用，串行化 punch 与 alias 建立（i_lock 内复核）。
      * 闸门覆盖 invalidate → release → 零化整段，失败路径也由 RAII 释放。 */
     inode_borrow_gate gate(ino);
-    const uint64_t first_full   = page_ceil(off);
-    const uint64_t last_full_end = end & ~kPageMask;
+    const u64 first_full   = page_ceil(off);
+    const u64 last_full_end = end & ~kPageMask;
 
     if (first_full < last_full_end) {
         const int urc = unmap_host_pages(ino, first_full, last_full_end);
@@ -692,14 +693,14 @@ int punch_hole(inode_t* ino, uint64_t off, uint64_t end)
 
 /* ════════════════════════════════════ read ═══════════════════════════ */
 
-int64_t tmpfs_pages_read(inode_t* ino, uint64_t off, void* kbuf, uint64_t len)
+i64 tmpfs_pages_read(inode_t* ino, u64 off, void* kbuf, u64 len)
 {
     if (!ino) return -EINVAL;
     if (SPARROW_S_ISDIR(ino->i_mode)) return -EISDIR;
     if (len == 0) return 0;
     if (!kbuf) return -EINVAL;
 
-    uint64_t size;
+    u64 size;
     {
         spinlock_interrupt_about_guard g(ino->i_lock);
         size = ino->i_size;
@@ -710,17 +711,17 @@ int64_t tmpfs_pages_read(inode_t* ino, uint64_t off, void* kbuf, uint64_t len)
         return 0;
     }
 
-    uint64_t want = size - off;
+    u64 want = size - off;
     if (want > len) want = len;
 
-    uint8_t* dst = static_cast<uint8_t*>(kbuf);
-    uint64_t done = 0;
+    u8* dst = static_cast<u8*>(kbuf);
+    u64 done = 0;
 
     while (done < want) {
-        const uint64_t cur      = off + done;
-        const uint64_t page_off = cur & ~kPageMask;
-        const uint64_t in_page  = cur - page_off;
-        uint64_t       n        = kPageSize - in_page;
+        const u64 cur      = off + done;
+        const u64 page_off = cur & ~kPageMask;
+        const u64 in_page  = cur - page_off;
+        u64       n        = kPageSize - in_page;
         if (n > want - done) n = want - done;
 
         chunk* c = nullptr;
@@ -733,7 +734,7 @@ int64_t tmpfs_pages_read(inode_t* ino, uint64_t off, void* kbuf, uint64_t len)
             const void* va = tmpfs_frame_map(c->real_address);
             if (va) {
                 __builtin_memcpy(dst + done,
-                                 static_cast<const uint8_t*>(va) + in_page, n);
+                                 static_cast<const u8*>(va) + in_page, n);
             } else {
                 /* 帧映射失败属异常（RESIDENT chunk 必有可访问 VA）；按洞填零，
                  * 不让一次坏映射把调用方拖进未初始化缓冲。 */
@@ -749,7 +750,7 @@ int64_t tmpfs_pages_read(inode_t* ino, uint64_t off, void* kbuf, uint64_t len)
     }
 
     stamp_atime(ino);
-    return static_cast<int64_t>(want);
+    return static_cast<i64>(want);
 }
 
 /* ═══════════════════════════════ H-2/H-3 读接口 ═══════════════════════ */
@@ -759,7 +760,7 @@ int64_t tmpfs_pages_read(inode_t* ino, uint64_t off, void* kbuf, uint64_t len)
  * 复核 i_size（within_size=true），把「容量预占 + 帧分配 + 插树 + pin」与
  * 失败回滚收敛到同一 helper。成功返回已 pin 的 RESIDENT chunk；失败返回
  * nullptr 并写 *out_errno（负 errno）。 */
-chunk* tmpfs_page_miss_alloc(inode_t* ino, uint64_t page_off, int* out_errno)
+chunk* tmpfs_page_miss_alloc(inode_t* ino, u64 page_off, int* out_errno)
 {
     if (out_errno) *out_errno = 0;
     if (!ino || !out_errno || (page_off & kPageMask) != 0) {
@@ -790,8 +791,8 @@ chunk* tmpfs_page_miss_alloc(inode_t* ino, uint64_t page_off, int* out_errno)
  *     不动 nr_pages；非驻留由 helper 被动换入/等待已有页后重查（不新建逻辑页）；
  *   · 不修改源页内容/状态/时间戳（连 atime 也不更新）；
  *   · 锁纪律同 read：host.lock 内只查树/pin/unpin，memcpy 在锁外。 */
-int64_t tmpfs_read_kernel(inode_t* ino, uint64_t off, void* kbuf,
-                          uint64_t len)
+i64 tmpfs_read_kernel(inode_t* ino, u64 off, void* kbuf,
+                          u64 len)
 {
     if (!ino) return -EINVAL;
     if (SPARROW_S_ISDIR(ino->i_mode)) return -EISDIR;
@@ -799,24 +800,24 @@ int64_t tmpfs_read_kernel(inode_t* ino, uint64_t off, void* kbuf,
     if (!kbuf) return -EINVAL;
     if (off > ~0ull - len) return -EFBIG;   /* off + len 溢出（防御） */
 
-    uint64_t size;
+    u64 size;
     {
         spinlock_interrupt_about_guard g(ino->i_lock);
         size = ino->i_size;
     }
     if (off >= size) return 0;                /* EOF：0 字节，不改 atime */
 
-    uint64_t want = size - off;
+    u64 want = size - off;
     if (want > len) want = len;
 
-    uint8_t* dst = static_cast<uint8_t*>(kbuf);
-    uint64_t done = 0;
+    u8* dst = static_cast<u8*>(kbuf);
+    u64 done = 0;
 
     while (done < want) {
-        const uint64_t cur      = off + done;
-        const uint64_t page_off = cur & ~kPageMask;
-        const uint64_t in_page  = cur - page_off;
-        uint64_t       n        = kPageSize - in_page;
+        const u64 cur      = off + done;
+        const u64 page_off = cur & ~kPageMask;
+        const u64 in_page  = cur - page_off;
+        u64       n        = kPageSize - in_page;
         if (n > want - done) n = want - done;
 
         chunk* c = nullptr;
@@ -830,7 +831,7 @@ int64_t tmpfs_read_kernel(inode_t* ino, uint64_t off, void* kbuf,
             const void* va = tmpfs_frame_map(c->real_address);
             if (va) {
                 __builtin_memcpy(dst + done,
-                                 static_cast<const uint8_t*>(va) + in_page, n);
+                                 static_cast<const u8*>(va) + in_page, n);
             } else {
                 /* 与 tmpfs_pages_read 口径一致：坏映射按洞填零，不泄漏未初始化缓冲。 */
                 __builtin_memset(dst + done, 0, n);
@@ -844,13 +845,13 @@ int64_t tmpfs_read_kernel(inode_t* ino, uint64_t off, void* kbuf,
         done += n;
     }
 
-    return static_cast<int64_t>(want);
+    return static_cast<i64>(want);
 }
 
 /* ════════════════════════════════════ write ══════════════════════════ */
 
-int64_t tmpfs_pages_write(inode_t* ino, uint64_t off, const void* kbuf,
-                          uint64_t len)
+i64 tmpfs_pages_write(inode_t* ino, u64 off, const void* kbuf,
+                          u64 len)
 {
     if (!ino) return -EINVAL;
     if (SPARROW_S_ISDIR(ino->i_mode)) return -EISDIR;
@@ -861,17 +862,17 @@ int64_t tmpfs_pages_write(inode_t* ino, uint64_t off, const void* kbuf,
     if (!ino->i_sb || !ino->i_sb->s_fs_info) return -EINVAL;
     tmpfs_sb_info_t* info = ino->i_sb->s_fs_info;
 
-    const uint64_t end        = off + len;
-    const uint64_t first_page = off & ~kPageMask;
-    const uint64_t last_page  = (end - 1) & ~kPageMask;
+    const u64 end        = off + len;
+    const u64 first_page = off & ~kPageMask;
+    const u64 last_page  = (end - 1) & ~kPageMask;
 
     /* 预算预扫：按「逻辑缺失页」（find(po)==nullptr）计数，口径与 helper 的
      * 预占一致；先和 max_pages 比一次，ENOSPC 在写任何字节之前返回。
      * 已存在但 SWAPPED/在途的逻辑页不占新容量（不计数），由 chunk_get 换入。 */
-    uint64_t missing = 0;
+    u64 missing = 0;
     {
         spinlock_interrupt_about_guard g(ino->host.lock);
-        uint64_t po = first_page;
+        u64 po = first_page;
         for (;;) {
             chunk* c = ino->tree.pages.find(po);
             if (c == nullptr) ++missing;
@@ -887,14 +888,14 @@ int64_t tmpfs_pages_write(inode_t* ino, uint64_t off, const void* kbuf,
         }
     }
 
-    const uint8_t* src = static_cast<const uint8_t*>(kbuf);
-    uint64_t done = 0;
+    const u8* src = static_cast<const u8*>(kbuf);
+    u64 done = 0;
 
     while (done < len) {
-        const uint64_t cur      = off + done;
-        const uint64_t page_off = cur & ~kPageMask;
-        const uint64_t in_page  = cur - page_off;
-        uint64_t       n        = kPageSize - in_page;
+        const u64 cur      = off + done;
+        const u64 page_off = cur & ~kPageMask;
+        const u64 in_page  = cur - page_off;
+        u64       n        = kPageSize - in_page;
         if (n > len - done) n = len - done;
 
         chunk* c = nullptr;
@@ -904,7 +905,7 @@ int64_t tmpfs_pages_write(inode_t* ino, uint64_t off, const void* kbuf,
 
         void* va = tmpfs_frame_map(c->real_address);
         if (va) {
-            __builtin_memcpy(static_cast<uint8_t*>(va) + in_page, src + done, n);
+            __builtin_memcpy(static_cast<u8*>(va) + in_page, src + done, n);
         }
 
         unpin_page(ino, c);
@@ -916,17 +917,17 @@ int64_t tmpfs_pages_write(inode_t* ino, uint64_t off, const void* kbuf,
         if (end > ino->i_size) ino->i_size = end;
     }
     stamp_mtime_ctime(ino);
-    return static_cast<int64_t>(len);
+    return static_cast<i64>(len);
 }
 
 /* ═════════════════════════════════ truncate ══════════════════════════ */
 
-int tmpfs_truncate(inode_t* ino, uint64_t new_size)
+int tmpfs_truncate(inode_t* ino, u64 new_size)
 {
     if (!ino) return -EINVAL;
     if (SPARROW_S_ISDIR(ino->i_mode)) return -EISDIR;
 
-    uint64_t old_size;
+    u64 old_size;
     {
         spinlock_interrupt_about_guard g(ino->i_lock);
         old_size = ino->i_size;
@@ -940,7 +941,7 @@ int tmpfs_truncate(inode_t* ino, uint64_t new_size)
          * 先把 i_size 降到 new_size，再回收 >= keep_end 的 chunk。
          * 这样 #PF 的 within_size 插入（i_lock > host.lock 复核）要么看到新
          * i_size 直接拒绝，要么在更新之前插入、随后被这里的 release 回收。 */
-        uint64_t keep_end = new_size;
+        u64 keep_end = new_size;
         if (new_size <= ~0ull - kPageMask) keep_end = (new_size + kPageMask) & ~kPageMask;
 
         {
@@ -963,9 +964,9 @@ int tmpfs_truncate(inode_t* ino, uint64_t new_size)
         if (rrc != 0) return rrc;
 
         /* 页内零化 [new_size, page_end)：否则 truncate 再增长会暴露旧数据。 */
-        const uint64_t in_page = new_size & kPageMask;
+        const u64 in_page = new_size & kPageMask;
         if (in_page != 0) {
-            const uint64_t page_off = new_size & ~kPageMask;
+            const u64 page_off = new_size & ~kPageMask;
             chunk* c = nullptr;
             const int rc = tmpfs_chunk_get(ino, page_off, /*create=*/false,
                                            /*within_size=*/false, &c);
@@ -974,7 +975,7 @@ int tmpfs_truncate(inode_t* ino, uint64_t new_size)
             } else if (c != nullptr) {
                 void* va = tmpfs_frame_map(c->real_address);
                 if (va) {
-                    __builtin_memset(static_cast<uint8_t*>(va) + in_page, 0,
+                    __builtin_memset(static_cast<u8*>(va) + in_page, 0,
                                      kPageSize - in_page);
                 }
                 unpin_page(ino, c);
@@ -1005,7 +1006,7 @@ int tmpfs_truncate(inode_t* ino, uint64_t new_size)
  * 不存在半分配回滚。每页实际分配走公共 helper（创建成功时预占 +1），
  * 已有 RESIDENT 页复用、不清零/不重写/不重复计费；命中非驻留由 helper
  * 换入/等待后重查复用。 */
-int tmpfs_fallocate(inode_t* ino, uint32_t mode, uint64_t off, uint64_t len)
+int tmpfs_fallocate(inode_t* ino, u32 mode, u64 off, u64 len)
 {
     if (!ino) return -EINVAL;
     if (len == 0) return -EINVAL;                  /* Linux：len 0 → EINVAL */
@@ -1027,15 +1028,15 @@ int tmpfs_fallocate(inode_t* ino, uint32_t mode, uint64_t off, uint64_t len)
     if (!ino->i_sb || !ino->i_sb->s_fs_info) return -EINVAL;
     tmpfs_sb_info_t* info = ino->i_sb->s_fs_info;
 
-    const uint64_t end        = off + len;
-    const uint64_t first_page = off & ~kPageMask;
-    const uint64_t last_page  = (end - 1) & ~kPageMask;
+    const u64 end        = off + len;
+    const u64 first_page = off & ~kPageMask;
+    const u64 last_page  = (end - 1) & ~kPageMask;
 
     /* 预算预扫：数出逻辑缺失页数，一次性对账（同 tmpfs_pages_write 的口径）。 */
-    uint64_t missing = 0;
+    u64 missing = 0;
     {
         spinlock_interrupt_about_guard g(ino->host.lock);
-        uint64_t po = first_page;
+        u64 po = first_page;
         for (;;) {
             if (ino->tree.pages.find(po) == nullptr) ++missing;
             if (po == last_page) break;
@@ -1053,7 +1054,7 @@ int tmpfs_fallocate(inode_t* ino, uint32_t mode, uint64_t off, uint64_t len)
     /* 逐页走公共 helper：缺失页分配清零并计费；已有 RESIDENT 页复用
      * （pin 后立即 unpin，不清零/不重写/不重复计费）；非驻留由 helper
      * 换入/等待后重查。 */
-    uint64_t po = first_page;
+    u64 po = first_page;
     for (;;) {
         chunk* c = nullptr;
         const int rc = tmpfs_chunk_get(ino, po, /*create=*/true,
@@ -1074,7 +1075,7 @@ int tmpfs_fallocate(inode_t* ino, uint32_t mode, uint64_t off, uint64_t len)
 
 /* ═════════════════════════════════ 全量释放 ══════════════════════════ */
 
-int tmpfs_pages_release_all(inode_t* ino, uint64_t* out_remaining)
+int tmpfs_pages_release_all(inode_t* ino, u64* out_remaining)
 {
     if (out_remaining != nullptr) *out_remaining = 0;
     if (!ino) return -EINVAL;
@@ -1084,7 +1085,7 @@ int tmpfs_pages_release_all(inode_t* ino, uint64_t* out_remaining)
      * 记录保留在 tree.pages、容量计数不变，并返回负 errno/残留数。 */
     inode_borrow_gate gate(ino);
     const int irc = vfs_private_invalidate_borrowed_range(ino, 0, UINT64_MAX);
-    uint64_t remaining = 0;
+    u64 remaining = 0;
     const int rc = release_all_ge(
         ino, 0, release_busy_mode::wait_all_busy, &remaining);
     if (out_remaining != nullptr) *out_remaining = remaining;

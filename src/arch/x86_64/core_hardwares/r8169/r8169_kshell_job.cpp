@@ -27,6 +27,7 @@
  * 只是「写者」在作业期与收尾期之间做了交接。
  */
 
+#include "abi/base_types.h"
 #include "r8169_kshell_internal.hpp"
 
 #include <stdarg.h>
@@ -51,26 +52,26 @@ namespace {
 // 作业状态槽
 // ════════════════════════════════════════════════════════════════
 
-enum class job_state_t : uint8_t { idle = 0, pending, done, failed };
+enum class job_state_t : u8 { idle = 0, pending, done, failed };
 
 struct job_slot_t
 {
     job_state_t state = job_state_t::idle;
-    uint32_t    id = 0;
-    uint64_t    rc = 0;
-    uint32_t    len = 0;
-    uint32_t    n = 0;
-    uint32_t    wait_ms = 0;      ///< shell 侧等待预算（作业自己没有超时）
-    uint64_t    start_us = 0;
-    uint64_t    end_us = 0;
-    uint64_t    frames_done = 0;
+    u32    id = 0;
+    u64    rc = 0;
+    u32    len = 0;
+    u32    n = 0;
+    u32    wait_ms = 0;      ///< shell 侧等待预算（作业自己没有超时）
+    u64    start_us = 0;
+    u64    end_us = 0;
+    u64    frames_done = 0;
     bool        worker_alive = false;
     bool        timeout_declared = false;
 };
 
 spinlock_cpp_t g_job_lock;
 job_slot_t     g_job;
-uint32_t       g_job_next_id = 0;
+u32       g_job_next_id = 0;
 
 const char* job_state_name(job_state_t s)
 {
@@ -83,7 +84,7 @@ const char* job_state_name(job_state_t s)
     }
 }
 
-uint64_t now_us()
+u64 now_us()
 {
     return ktime::get_microsecond_stamp();
 }
@@ -109,11 +110,11 @@ struct burst_args_t
 {
     spinlock_cpp_t  lock;        ///< 只保护 slice 这一个字段
     exec_log_slice* slice = nullptr;
-    uint32_t        id = 0;
-    uint32_t        len = 0;
-    uint32_t        n = 0;
-    uint32_t        wait_ms = 0;
-    uint32_t        batch_max = 1;   ///< 1 = 逐帧单块；>1 = A/B 双缓冲流水线
+    u32        id = 0;
+    u32        len = 0;
+    u32        n = 0;
+    u32        wait_ms = 0;
+    u32        batch_max = 1;   ///< 1 = 逐帧单块；>1 = A/B 双缓冲流水线
 };
 
 burst_args_t g_burst;
@@ -128,12 +129,12 @@ void job_log(klog::level_t level, const char* fmt, ...)
     char body[klog::LOG_LINE_MAX];
     va_list ap;
     va_start(ap, fmt);
-    const uint64_t packed = klog::vprintkv2(fmt, ap, body, (uint32_t)sizeof(body));
+    const u64 packed = klog::vprintkv2(fmt, ap, body, (u32)sizeof(body));
     va_end(ap);
 
-    uint32_t n = static_cast<uint32_t>(packed & 0xFFFFFFFFull);
-    if (n >= static_cast<uint32_t>(sizeof(body)))
-        n = static_cast<uint32_t>(sizeof(body)) - 1u;
+    u32 n = static_cast<u32>(packed & 0xFFFFFFFFull);
+    if (n >= static_cast<u32>(sizeof(body)))
+        n = static_cast<u32>(sizeof(body)) - 1u;
     body[n] = '\0';
 
     // 先持久环：真机只认落盘日志；即使切片交接中丢了行，证据也在。
@@ -154,7 +155,7 @@ void job_printer_detach()
 
 /// 收尾：先写日志（调用方已写完），再翻状态 —— 观测者看到 done 时，
 /// 汇总行一定已经在切片/环里。
-void job_mark_finished(uint64_t rc, uint64_t frames_done)
+void job_mark_finished(u64 rc, u64 frames_done)
 {
     spinlock_interrupt_about_guard g(g_job_lock);
     g_job.frames_done = frames_done;
@@ -165,7 +166,7 @@ void job_mark_finished(uint64_t rc, uint64_t frames_done)
 }
 
 /// 每帧推进一次进度（3000 次锁操作，代价远小于一帧的硬件往返）。
-void job_set_progress(uint64_t frames_done)
+void job_set_progress(u64 frames_done)
 {
     spinlock_interrupt_about_guard g(g_job_lock);
     g_job.frames_done = frames_done;
@@ -178,8 +179,8 @@ void job_set_progress(uint64_t frames_done)
 /// 每帧在线上额外占用的字节：FCS 4 + 前导码/SFD 8 + 帧间 gap 12。
 /// 与 `default_wait_ms()` 里的 +24 同源（线速推断，见
 /// `Docs/r8169/tx_rx_stress_draft.md` §3.2）。
-constexpr uint64_t kWireOverheadBytes = 24;
-constexpr uint64_t kLineRateBps       = 1000000000ull;
+constexpr u64 kWireOverheadBytes = 24;
+constexpr u64 kLineRateBps       = 1000000000ull;
 
 /// 一次 `send_frame_async` 的提交上限。设备层契约是
 /// `1 <= descs_count <= tx_desc_count - 1`（环里留一个空槽，见
@@ -189,32 +190,32 @@ constexpr uint64_t kLineRateBps       = 1000000000ull;
 ///
 /// 批量模式下它的作用退化为「两块同时在飞」的上限校验：真正的单块帧数由
 /// `chunk_frames_for_len()` 按线上时间反算，且不超过 `kBatchMax / 2`。
-constexpr uint32_t kBatchMax = 255;
+constexpr u32 kBatchMax = 255;
 
 /// 双缓冲（A/B）块数：两块同时在飞 —— CPU 补 A 的货时，B 正被 MAC 消费。
-constexpr uint32_t kStageCount = 2u;
+constexpr u32 kStageCount = 2u;
 
 /// 单块最大帧数：两块同时占环时不能越过后台上限 `tx_desc_count - 1` = 255。
-constexpr uint32_t kChunkMax = kBatchMax / kStageCount;   // 127
+constexpr u32 kChunkMax = kBatchMax / kStageCount;   // 127
 
 /// 单块目标的**线上时间**（ms）。块大小按它反算，而不是写死帧数 ——
 /// 64 帧在 9K 上是 4.6 ms，在 60 B 上只有 44 µs（一次唤醒都不止），
 /// 同一个帧数在不同 len 下差 100 倍，所以必须按时间算。
-constexpr uint32_t kChunkWireTargetMs = 5u;
+constexpr u32 kChunkWireTargetMs = 5u;
 
-constexpr uint64_t kPageBytes = 4096ull;
-constexpr uint64_t align_up_page(uint64_t v)
+constexpr u64 kPageBytes = 4096ull;
+constexpr u64 align_up_page(u64 v)
 {
     return (v + kPageBytes - 1ull) & ~(kPageBytes - 1ull);
 }
 
 /// 1 Gbps 线速换算：在线上占满 `wire_ms` 毫秒需要的帧数。
 ///   n = wire_ms/1000 × 1e9 / ((len + 24) × 8)
-uint64_t frames_for_wire_ms(uint32_t len, uint64_t wire_ms)
+u64 frames_for_wire_ms(u32 len, u64 wire_ms)
 {
-    const uint64_t bits_per_frame =
-        (static_cast<uint64_t>(len) + kWireOverheadBytes) * 8ull;
-    const uint64_t n = (wire_ms * (kLineRateBps / 1000ull)) / bits_per_frame;
+    const u64 bits_per_frame =
+        (static_cast<u64>(len) + kWireOverheadBytes) * 8ull;
+    const u64 n = (wire_ms * (kLineRateBps / 1000ull)) / bits_per_frame;
     return (n == 0ull) ? 1ull : n;
 }
 
@@ -222,21 +223,21 @@ uint64_t frames_for_wire_ms(uint32_t len, uint64_t wire_ms)
 ///   9K   → 138 → 127（9.2 ms/块）
 ///   1.5K → 413 → 127（1.6 ms/块）
 ///   60 B → 7101 → 127（89 µs/块，环深给的物理上限）
-uint32_t chunk_frames_for_len(uint32_t len)
+u32 chunk_frames_for_len(u32 len)
 {
-    const uint64_t want = frames_for_wire_ms(len, kChunkWireTargetMs);
-    const uint32_t k =
-        (want > kChunkMax) ? kChunkMax : static_cast<uint32_t>(want);
+    const u64 want = frames_for_wire_ms(len, kChunkWireTargetMs);
+    const u32 k =
+        (want > kChunkMax) ? kChunkMax : static_cast<u32>(want);
     return (k == 0u) ? 1u : k;
 }
 
-void build_frame(uint8_t* buf, uint32_t len, const uint8_t mac[6], uint32_t seq)
+void build_frame(u8* buf, u32 len, const u8 mac[6], u32 seq)
 {
     __builtin_memset(buf, 0, len);
 
     buf[0] = 0xFF; buf[1] = 0xFF; buf[2] = 0xFF;
     buf[3] = 0xFF; buf[4] = 0xFF; buf[5] = 0xFF;
-    for (uint32_t i = 0; i < 6; ++i)
+    for (u32 i = 0; i < 6; ++i)
         buf[6 + i] = mac[i];
 
     buf[12] = 0x88;                 // 实验 EtherType 0x88B5
@@ -244,13 +245,13 @@ void build_frame(uint8_t* buf, uint32_t len, const uint8_t mac[6], uint32_t seq)
 
     // 偏移 14..17：大端 32 位序号，对端可据此判 gap / dup / 乱序。
     if (len >= 18) {
-        buf[14] = static_cast<uint8_t>(seq >> 24);
-        buf[15] = static_cast<uint8_t>(seq >> 16);
-        buf[16] = static_cast<uint8_t>(seq >> 8);
-        buf[17] = static_cast<uint8_t>(seq);
+        buf[14] = static_cast<u8>(seq >> 24);
+        buf[15] = static_cast<u8>(seq >> 16);
+        buf[16] = static_cast<u8>(seq >> 8);
+        buf[17] = static_cast<u8>(seq);
     }
-    for (uint32_t i = 18; i < len; ++i)
-        buf[i] = static_cast<uint8_t>(i + seq);
+    for (u32 i = 18; i < len; ++i)
+        buf[i] = static_cast<u8>(i + seq);
 }
 
 /// 批量提交的描述符数组。单设备单作业，作业期间独占；放静态区是为了
@@ -264,19 +265,19 @@ r8169_frame_descriptor_t g_desc[kBatchMax];
  * 池区必须属于「当前空闲的那一块」：该块上一批已被 `tx_wait_on` 确认整块
  * 归还，硬件不会再读它。
  */
-loc_code_t submit_chunk(r8169_v1* dev, uint8_t* buf, phyaddr_t pa,
-                        uint32_t len, const uint8_t mac[6],
-                        uint64_t seq_base, uint32_t count,
-                        uint64_t* out_token)
+loc_code_t submit_chunk(r8169_v1* dev, u8* buf, phyaddr_t pa,
+                        u32 len, const u8 mac[6],
+                        u64 seq_base, u32 count,
+                        u64* out_token)
 {
-    for (uint32_t j = 0; j < count; ++j) {
-        const uint64_t off = static_cast<uint64_t>(j) * len;
+    for (u32 j = 0; j < count; ++j) {
+        const u64 off = static_cast<u64>(j) * len;
         build_frame(buf + off, len, mac,
-                    static_cast<uint32_t>(seq_base + j + 1ull));
+                    static_cast<u32>(seq_base + j + 1ull));
         g_desc[j].frame_base = static_cast<phyaddr_t>(pa + off);
-        g_desc[j].len = static_cast<uint16_t>(len);
+        g_desc[j].len = static_cast<u16>(len);
     }
-    return dev->send_frame_async(g_desc, static_cast<uint16_t>(count),
+    return dev->send_frame_async(g_desc, static_cast<u16>(count),
                                  out_token);
 }
 
@@ -308,13 +309,13 @@ loc_code_t submit_chunk(r8169_v1* dev, uint8_t* buf, phyaddr_t pa,
 void* tx_burst_body(void* arg)
 {
     const auto* a = static_cast<const burst_args_t*>(arg);
-    const uint32_t len = a->len;
-    const uint64_t n   = a->n;
+    const u32 len = a->len;
+    const u64 n   = a->n;
     const bool     pipelined = (a->batch_max > 1u);
-    const uint32_t stages = pipelined ? kStageCount : 1u;
-    const uint32_t chunk  = pipelined ? chunk_frames_for_len(len) : 1u;
-    const uint64_t stage_bytes = static_cast<uint64_t>(chunk) * len;
-    const uint64_t pool_bytes  = align_up_page(stage_bytes * stages);
+    const u32 stages = pipelined ? kStageCount : 1u;
+    const u32 chunk  = pipelined ? chunk_frames_for_len(len) : 1u;
+    const u64 stage_bytes = static_cast<u64>(chunk) * len;
+    const u64 pool_bytes  = align_up_page(stage_bytes * stages);
 
     r8169_v1* dev = device();
     job_log(klog::level::INFO,
@@ -331,15 +332,15 @@ void* tx_burst_body(void* arg)
     if (dev == nullptr || dev->phase() != r8169_v1::phase_t::tx_ready) {
         job_log(klog::level::ERROR,
                 "[r8169] tx burst: device not tx_ready (run online first)\n");
-        job_mark_finished(static_cast<uint64_t>(SRC_LOC()), 0);
+        job_mark_finished(static_cast<u64>(SRC_LOC()), 0);
         return nullptr;
     }
 
-    uint8_t mac[6] = {0};
+    u8 mac[6] = {0};
     if (!dev->station_mac(mac)) {
         job_log(klog::level::ERROR,
                 "[r8169] tx burst: station MAC unknown\n");
-        job_mark_finished(static_cast<uint64_t>(SRC_LOC()), 0);
+        job_mark_finished(static_cast<u64>(SRC_LOC()), 0);
         return nullptr;
     }
 
@@ -352,10 +353,10 @@ void* tx_burst_body(void* arg)
         job_log(klog::level::ERROR,
                 "[r8169] tx burst: frame buffer alloc failed bytes=%lu\n",
                 static_cast<unsigned long>(pool_bytes));
-        job_mark_finished(static_cast<uint64_t>(SRC_LOC()), 0);
+        job_mark_finished(static_cast<u64>(SRC_LOC()), 0);
         return nullptr;
     }
-    auto* buf = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(PHYACC_VA(pa)));
+    auto* buf = reinterpret_cast<u8*>(static_cast<uintptr_t>(PHYACC_VA(pa)));
 
     job_log(klog::level::INFO,
             "[r8169] tx burst: frame pool pa=0x%lx bytes=%lu "
@@ -367,49 +368,49 @@ void* tx_burst_body(void* arg)
             static_cast<unsigned>(mac[4]), static_cast<unsigned>(mac[5]));
 
     const r8169_v1::stats_t before = dev->stats();
-    const uint64_t start_us = now_us();
+    const u64 start_us = now_us();
 
     loc_code_t rc = 0;
-    uint64_t submitted = 0;          ///< 已提交（已编号）的帧数
-    uint64_t completed = 0;          ///< 已确认整块归还的帧数
-    uint64_t batches = 0;            ///< send_frame_async 次数
-    uint32_t seen_min = 0xFFFFFFFFu;
-    uint32_t seen_max = 0;
-    uint64_t tok[kStageCount] = {0, 0};   ///< 每块在飞批次的 handle
-    uint32_t cnt[kStageCount] = {0, 0};   ///< 该块这一批的帧数（收尾时记账用）
+    u64 submitted = 0;          ///< 已提交（已编号）的帧数
+    u64 completed = 0;          ///< 已确认整块归还的帧数
+    u64 batches = 0;            ///< send_frame_async 次数
+    u32 seen_min = 0xFFFFFFFFu;
+    u32 seen_max = 0;
+    u64 tok[kStageCount] = {0, 0};   ///< 每块在飞批次的 handle
+    u32 cnt[kStageCount] = {0, 0};   ///< 该块这一批的帧数（收尾时记账用）
 
     // 诊断用的时间切分：补货（CPU 侧）vs 等待（含线上时间 + 空档）。
-    uint64_t t_submit_us = 0;
-    uint64_t t_wait_us = 0;
+    u64 t_submit_us = 0;
+    u64 t_wait_us = 0;
 
     // 17.8M 帧也要把进度控制在 ~20 行（每档 5%）。
-    uint64_t log_step = n / 20ull;
+    u64 log_step = n / 20ull;
     if (log_step < 512ull)
         log_step = 512ull;
-    uint64_t next_log = log_step;
+    u64 next_log = log_step;
 
     /// 本块还能提交多少帧：块上限、当前空闲槽、剩余帧数三者取小。
     /// 正常稳态下空闲槽 ≥ chunk（刚被 wait 确认归还），故恒等于 chunk。
-    auto take_k = [&]() -> uint32_t {
-        uint32_t k = chunk;
-        const uint32_t free_now = static_cast<uint32_t>(dev->tx_free_slots());
+    auto take_k = [&]() -> u32 {
+        u32 k = chunk;
+        const u32 free_now = static_cast<u32>(dev->tx_free_slots());
         if (k > free_now) k = free_now;
-        const uint64_t remain = n - submitted;
-        if (static_cast<uint64_t>(k) > remain)
-            k = static_cast<uint32_t>(remain);
+        const u64 remain = n - submitted;
+        if (static_cast<u64>(k) > remain)
+            k = static_cast<u32>(remain);
         return k;
     };
 
     /// 往某一块提交一批。失败时打日志并返回错误码（调用方 break）。
-    auto fill = [&](uint32_t stage) -> loc_code_t {
-        const uint32_t k = take_k();
+    auto fill = [&](u32 stage) -> loc_code_t {
+        const u32 k = take_k();
         if (k == 0u)
             return 0;
-        const uint64_t t0 = now_us();
-        uint64_t token = 0;
+        const u64 t0 = now_us();
+        u64 token = 0;
         const loc_code_t src = submit_chunk(
-            dev, buf + static_cast<uint64_t>(stage) * stage_bytes,
-            static_cast<phyaddr_t>(pa + static_cast<uint64_t>(stage) * stage_bytes),
+            dev, buf + static_cast<u64>(stage) * stage_bytes,
+            static_cast<phyaddr_t>(pa + static_cast<u64>(stage) * stage_bytes),
             len, mac, submitted, k, &token);
         t_submit_us += now_us() - t0;
         if (src != 0) {
@@ -435,16 +436,16 @@ void* tx_burst_body(void* arg)
     };
 
     // ── 预热：A、B 各灌一批，让环里一开始就有两块在飞 ──
-    for (uint32_t s = 0; s < stages && rc == 0; ++s)
+    for (u32 s = 0; s < stages && rc == 0; ++s)
         rc = fill(s);
 
     // ── 稳态：等最老的那块排干 → 立刻补它的货，交替推进 ──
     // 严格交替保证「等的一定是队头那一批」：提交序 A,B,A',B' 与等待序
     // A,B,A',B' 同序，`tx_reclaim_core` 的 FIFO 回收因此总能整块归还。
-    uint32_t cur = 0;
-    uint32_t empty_hops = 0;   // 连续跳过几块（应始终 < stages）
+    u32 cur = 0;
+    u32 empty_hops = 0;   // 连续跳过几块（应始终 < stages）
     while (rc == 0 && completed < n) {
-        const uint32_t s = cur;
+        const u32 s = cur;
         cur = (cur + 1u) % stages;
 
         if (tok[s] == 0u) {
@@ -465,7 +466,7 @@ void* tx_burst_body(void* arg)
         empty_hops = 0;
 
         // 阻塞在这批**最后一个描述符**上等唤醒：真睡、等中断、无超时出口。
-        const uint64_t t0 = now_us();
+        const u64 t0 = now_us();
         const loc_code_t wrc = dev->tx_wait_on(tok[s]);
         t_wait_us += now_us() - t0;
         if (wrc != 0) {
@@ -508,8 +509,8 @@ void* tx_burst_body(void* arg)
     }
 
     // 收尸：把可能残留的完成事件再扫一遍，确认环回到空闲。
-    const uint64_t reclaimed = dev->tx_reclaim();
-    const uint16_t free_slots = dev->tx_free_slots();
+    const u64 reclaimed = dev->tx_reclaim();
+    const u16 free_slots = dev->tx_free_slots();
     const r8169_v1::stats_t after = dev->stats();
 
     // 归还帧池的前提是「环里没有指向它的描述符」。成功路径上 completed==n
@@ -526,8 +527,8 @@ void* tx_burst_body(void* arg)
                 static_cast<unsigned long>(pool_bytes));
     }
 
-    const uint64_t elapsed_us = now_us() - start_us;
-    const uint64_t elapsed_ms = elapsed_us / 1000ull;
+    const u64 elapsed_us = now_us() - start_us;
+    const u64 elapsed_ms = elapsed_us / 1000ull;
 
     job_log(rc == 0 ? klog::level::NOTICE : klog::level::ERROR,
             "[r8169] tx burst: %s id=%u len=%u n=%lu frames=%lu/%lu "
@@ -550,10 +551,10 @@ void* tx_burst_body(void* arg)
     // 时间切分：补货（CPU 侧） vs 等待（线上时间 + 空档）。
     // ratio_x100 == 100 即在 1 Gbps 线速；>100 就是有空档/跟不上。
     {
-        const uint64_t wire_ideal_us =
-            (completed * (static_cast<uint64_t>(len) + kWireOverheadBytes) * 8ull)
+        const u64 wire_ideal_us =
+            (completed * (static_cast<u64>(len) + kWireOverheadBytes) * 8ull)
             / 1000ull;
-        const uint64_t ratio_x100 = (wire_ideal_us == 0ull)
+        const u64 ratio_x100 = (wire_ideal_us == 0ull)
             ? 0ull : (elapsed_us * 100ull) / wire_ideal_us;
         job_log(klog::level::INFO,
                 "[r8169] tx burst: split submit_us=%lu wait_us=%lu "
@@ -578,7 +579,7 @@ void* tx_burst_body(void* arg)
             static_cast<unsigned long>(after.tx_irqs - before.tx_irqs),
             static_cast<unsigned long>(after.isr_entries - before.isr_entries));
 
-    job_mark_finished(static_cast<uint64_t>(rc), completed);
+    job_mark_finished(static_cast<u64>(rc), completed);
     return nullptr;
 }
 
@@ -586,12 +587,12 @@ void* tx_burst_body(void* arg)
 // 启动 / 等待 / 观测
 // ════════════════════════════════════════════════════════════════
 
-constexpr uint32_t kWaitStepUs = 10000;   // shell 侧等待步长 10 ms
+constexpr u32 kWaitStepUs = 10000;   // shell 侧等待步长 10 ms
 
 /// 占坑 + 打印器交接 + 起 per-job kthread。失败回滚为 idle 并 detach。
-bool job_launch_burst(uint32_t len, uint32_t n, uint32_t wait_ms,
-                      uint32_t batch_max,
-                      exec_log_slice* log, uint32_t* out_id, exec_log_slice& out)
+bool job_launch_burst(u32 len, u32 n, u32 wait_ms,
+                      u32 batch_max,
+                      exec_log_slice* log, u32* out_id, exec_log_slice& out)
 {
     {
         spinlock_interrupt_about_guard g(g_job_lock);
@@ -627,13 +628,13 @@ bool job_launch_burst(uint32_t len, uint32_t n, uint32_t wait_ms,
     }
 
     kthread_creating_package pkg{};
-    pkg.func_raw = reinterpret_cast<uint64_t>(&tx_burst_body);
-    pkg.args[0] = reinterpret_cast<uint64_t>(&g_burst);   // → 作业体的 arg
+    pkg.func_raw = reinterpret_cast<u64>(&tx_burst_body);
+    pkg.args[0] = reinterpret_cast<u64>(&g_burst);   // → 作业体的 arg
     pkg.launch_pid = fast_get_processor_id();
     pkg.name = "r8169_tx_burst";
 
     int spawn_rc = 0;
-    const uint64_t tid = creat_kthread(&pkg, &spawn_rc);
+    const u64 tid = creat_kthread(&pkg, &spawn_rc);
     if (tid == INVALID_TID || spawn_rc < 0) {
         {
             spinlock_interrupt_about_guard g(g_job_lock);
@@ -654,16 +655,16 @@ bool job_launch_burst(uint32_t len, uint32_t n, uint32_t wait_ms,
 
 /// shell 侧有界等待：睡着等（不忙等），直到作业收尾或预算用尽。
 /// 返回 true = 作业已收尾（done 或 failed 都算收尾）。
-bool job_wait_finished(uint32_t wait_ms)
+bool job_wait_finished(u32 wait_ms)
 {
-    const uint64_t start = now_us();
+    const u64 start = now_us();
     for (;;) {
         {
             spinlock_interrupt_about_guard g(g_job_lock);
             if (!g_job.worker_alive)
                 return true;
         }
-        const uint64_t elapsed_ms = (now_us() - start) / 1000ull;
+        const u64 elapsed_ms = (now_us() - start) / 1000ull;
         if (elapsed_ms >= wait_ms)
             return false;
         kthread_sleep_hres(kWaitStepUs);
@@ -685,16 +686,16 @@ int job_frontend_result(void*)
 
 /// 1 Gbps 线速推断：线上时间 ≈ n × (len + 24) × 8 / 1e9 秒，
 /// 等待预算 = 线上时间 × 1.5 + 5 s（`Docs/r8169/tx_rx_stress_draft.md` §3.2）。
-uint32_t default_wait_ms(uint32_t len, uint32_t n)
+u32 default_wait_ms(u32 len, u32 n)
 {
-    const uint64_t wire_us =
-        (static_cast<uint64_t>(n) * (static_cast<uint64_t>(len) + 24ull) * 8ull)
+    const u64 wire_us =
+        (static_cast<u64>(n) * (static_cast<u64>(len) + 24ull) * 8ull)
         / 1000ull;
-    uint64_t ms = wire_us / 1000ull;
+    u64 ms = wire_us / 1000ull;
     ms = ms * 3ull / 2ull + 5000ull;
     if (ms < 1000ull)   ms = 1000ull;
     if (ms > 600000ull) ms = 600000ull;
-    return static_cast<uint32_t>(ms);
+    return static_cast<u32>(ms);
 }
 
 }  // namespace
@@ -717,12 +718,12 @@ bool job_busy()
  * 无界的 `tx_wait_on` 一定在作业线程里。没在预算内收尾就判失败，不把
  * 「挂死」说成「还在跑」。
  */
-static int run_tx_job(const char* tag, uint32_t len, uint32_t n,
-                  uint32_t wait_ms, uint32_t auto_wait_ms,
-                  uint32_t batch_max, exec_log_slice& out)
+static int run_tx_job(const char* tag, u32 len, u32 n,
+                  u32 wait_ms, u32 auto_wait_ms,
+                  u32 batch_max, exec_log_slice& out)
 {
     r8169_v1* dev = device();
-    uint32_t id = 0;
+    u32 id = 0;
     if (!job_launch_burst(len, n, wait_ms, batch_max, &out, &id, out))
         return -EIO;
 
@@ -745,9 +746,9 @@ static int run_tx_job(const char* tag, uint32_t len, uint32_t n,
     // 先交还打印器，再打结论 —— 之后切片上只有命令线程一个写者。
     job_printer_detach();
 
-    const uint32_t elapsed_ms = (s.end_us != 0 && s.start_us != 0)
-        ? static_cast<uint32_t>((s.end_us - s.start_us) / 1000ull)
-        : static_cast<uint32_t>((now_us() - s.start_us) / 1000ull);
+    const u32 elapsed_ms = (s.end_us != 0 && s.start_us != 0)
+        ? static_cast<u32>((s.end_us - s.start_us) / 1000ull)
+        : static_cast<u32>((now_us() - s.start_us) / 1000ull);
 
     if (!finished || s.state != job_state_t::done) {
         const bool timed_out = !finished;
@@ -755,7 +756,7 @@ static int run_tx_job(const char* tag, uint32_t len, uint32_t n,
             spinlock_interrupt_about_guard g(g_job_lock);
             g_job.timeout_declared = true;
             g_job.state = job_state_t::failed;
-            g_job.rc = static_cast<uint64_t>(SRC_LOC());
+            g_job.rc = static_cast<u64>(SRC_LOC());
         }
         out.print(klog::level::ERROR,
                   "[r8169] %s: %s id=%u len=%u n=%u frames=%lu/%u "
@@ -814,7 +815,7 @@ int do_tx_burst(const line_t& line, exec_log_slice& out)
         return -EIO;
     }
 
-    uint64_t len64 = 0;
+    u64 len64 = 0;
     if (!token_to_uint64(line.tokens[3], &len64) ||
         len64 < 60ull ||
         len64 > r8169_v1::default_max_frame_bytes) {
@@ -824,27 +825,27 @@ int do_tx_burst(const line_t& line, exec_log_slice& out)
         return -EIO;
     }
 
-    uint64_t n64 = 0;
+    u64 n64 = 0;
     if (!token_to_uint64(line.tokens[4], &n64) || n64 == 0 || n64 > 1000000ull) {
         out.print(klog::level::ERROR,
                   "[r8169] tx burst: n must be 1..1000000\n");
         return -EIO;
     }
 
-    const uint32_t len = static_cast<uint32_t>(len64);
-    const uint32_t n   = static_cast<uint32_t>(n64);
+    const u32 len = static_cast<u32>(len64);
+    const u32 n   = static_cast<u32>(n64);
 
-    uint32_t wait_ms = default_wait_ms(len, n);
-    const uint32_t auto_wait_ms = wait_ms;
+    u32 wait_ms = default_wait_ms(len, n);
+    const u32 auto_wait_ms = wait_ms;
     if (line.token_count >= 6) {
-        uint64_t w = 0;
+        u64 w = 0;
         if (!token_to_uint64(line.tokens[5], &w) ||
             w < 1000 || w > 600000) {
             out.print(klog::level::ERROR,
                       "[r8169] tx burst: wait_ms must be 1000..600000\n");
             return -EIO;
         }
-        wait_ms = static_cast<uint32_t>(w);
+        wait_ms = static_cast<u32>(w);
     }
 
     return run_tx_job("tx burst", len, n, wait_ms, auto_wait_ms, 1u, out);
@@ -875,7 +876,7 @@ int do_tx_batch(const line_t& line, exec_log_slice& out)
         return -EIO;
     }
 
-    uint64_t len64 = 0;
+    u64 len64 = 0;
     if (!token_to_uint64(line.tokens[3], &len64) ||
         len64 < 60ull ||
         len64 > r8169_v1::default_max_frame_bytes) {
@@ -885,7 +886,7 @@ int do_tx_batch(const line_t& line, exec_log_slice& out)
         return -EIO;
     }
 
-    uint64_t wire_s = 0;
+    u64 wire_s = 0;
     if (!token_to_uint64(line.tokens[4], &wire_s) ||
         wire_s == 0ull || wire_s > 60ull) {
         out.print(klog::level::ERROR,
@@ -893,29 +894,29 @@ int do_tx_batch(const line_t& line, exec_log_slice& out)
         return -EIO;
     }
 
-    const uint32_t len = static_cast<uint32_t>(len64);
+    const u32 len = static_cast<u32>(len64);
 
     // n = wire_s × 1e9 / ((len + 24) × 8)，不手填、不四舍五入到「整批」。
-    const uint64_t n64 = frames_for_wire_ms(len, wire_s * 1000ull);
+    const u64 n64 = frames_for_wire_ms(len, wire_s * 1000ull);
     if (n64 == 0ull || n64 > 100000000ull) {
         out.print(klog::level::ERROR,
                   "[r8169] tx batch: frames out of range (%lu)\n",
                   static_cast<unsigned long>(n64));
         return -EIO;
     }
-    const uint32_t n = static_cast<uint32_t>(n64);
+    const u32 n = static_cast<u32>(n64);
 
-    uint32_t wait_ms = 15000u;
-    const uint32_t auto_wait_ms = wait_ms;
+    u32 wait_ms = 15000u;
+    const u32 auto_wait_ms = wait_ms;
     if (line.token_count >= 6) {
-        uint64_t w = 0;
+        u64 w = 0;
         if (!token_to_uint64(line.tokens[5], &w) ||
             w < 1000 || w > 600000) {
             out.print(klog::level::ERROR,
                       "[r8169] tx batch: wait_ms must be 1000..600000\n");
             return -EIO;
         }
-        wait_ms = static_cast<uint32_t>(w);
+        wait_ms = static_cast<u32>(w);
     }
 
     out.print(klog::level::INFO,
@@ -945,8 +946,8 @@ int do_tx_job(exec_log_slice& out)
         return 0;
     }
 
-    const uint32_t elapsed_ms = (s.start_us != 0)
-        ? static_cast<uint32_t>(((s.end_us != 0 ? s.end_us : now_us())
+    const u32 elapsed_ms = (s.start_us != 0)
+        ? static_cast<u32>(((s.end_us != 0 ? s.end_us : now_us())
                                  - s.start_us) / 1000ull)
         : 0;
 

@@ -10,6 +10,7 @@
  *     [FIX-F4] 同一套「仍在核栈上」处理）；
  *   · 等待者自己死亡时撤销 waiting_on，防止 victim 之后唤醒已释放的 task。
  * ════════════════════════════════════════════════════════════════════════ */
+#include "abi/base_types.h"
 #include "Scheduler/kill_waiter.h"
 
 #include "Scheduler/task.h"
@@ -54,8 +55,8 @@ void wake_kill_waiter(task* w)
     }
     if (!enqueue) return;
 
-    const uint32_t self = fast_get_processor_id();
-    const uint32_t target_cpu = task_pick_cpu(w, w->belonged_processor_id, self);
+    const u32 self = fast_get_processor_id();
+    const u32 target_cpu = task_pick_cpu(w, w->belonged_processor_id, self);
     per_processor_scheduler* target = get_other_scheduler(target_cpu);
     {
         spinlock_interrupt_about_guard gs(target->sched_lock);
@@ -73,8 +74,8 @@ kill_wait_reg kill_waiter_register(task* target, task* waiter)
 {
     if (target == nullptr || waiter == nullptr || target == waiter) {
         panic_v2(nullptr, "kill_waiter_register: null/self (t=%llx w=%llx)",
-                 (unsigned long long)(uint64_t)target,
-                 (unsigned long long)(uint64_t)waiter);
+                 (unsigned long long)(u64)target,
+                 (unsigned long long)(u64)waiter);
     }
 
     spinlock_interrupt_about_guard g(target->task_lock);

@@ -10,12 +10,13 @@
  *
  * 这里不分配、不清零、不翻译地址：内存生命周期全部归 controller。
  */
+#include "abi/base_types.h"
 #include "init/core_hardwares/nvme/nvme_prp.h"
 
 namespace nvme {
 
-blk::result prp_builder::build(uint64_t data_pa, uint32_t data_pages,
-                               uint64_t& prp1_out, uint64_t& prp2_out) const
+blk::result prp_builder::build(u64 data_pa, u32 data_pages,
+                               u64& prp1_out, u64& prp2_out) const
 {
     prp1_out = 0;
     prp2_out = 0;
@@ -30,7 +31,7 @@ blk::result prp_builder::build(uint64_t data_pa, uint32_t data_pages,
         return blk::result(blk::status::no_resource);
     }
 
-    const uint64_t mps = 1ull << mps_shift_;
+    const u64 mps = 1ull << mps_shift_;
     if ((data_pa & (mps - 1ull)) != 0) {
         return blk::result(blk::status::bad_param);
     }
@@ -46,10 +47,10 @@ blk::result prp_builder::build(uint64_t data_pa, uint32_t data_pages,
     }
 
     // ≥3 页：PRP2 指向 List 页；PRP1 覆盖第 1 页，List[0] 对应第 2 页。
-    auto* list = static_cast<uint64_t*>(list_.va);
-    const uint32_t list_entries = data_pages - 1u;
-    for (uint32_t i = 0; i < list_entries; ++i) {
-        list[i] = data_pa + (uint64_t)(i + 1u) * mps;
+    auto* list = static_cast<u64*>(list_.va);
+    const u32 list_entries = data_pages - 1u;
+    for (u32 i = 0; i < list_entries; ++i) {
+        list[i] = data_pa + (u64)(i + 1u) * mps;
     }
     // 末项保留给链指针（本实现不组链），显式写 0。
     // data_pages <= capacity_pages_ = N，故 list_entries <= N-1，list[list_entries] 不越界。

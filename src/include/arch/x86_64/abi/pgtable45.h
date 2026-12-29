@@ -1,37 +1,37 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 
 // 物理地址类型 (MAXPHYADDR ≤ 52)
-typedef uint64_t phys_addr_t;
+typedef u64 phys_addr_t;
 
-constexpr uint64_t PAGE_SIZE_IN_LV[] = {
+constexpr u64 PAGE_SIZE_IN_LV[] = {
     (1ULL << 12) ,  // NORMAL_4kb_MASK_OFFSET
     (1ULL << 21) ,  // NORMAL_2MB_MASK_OFFSET
     (1ULL << 30) ,  // NORMAL_1GB_MASK_OFFSET
     (1ULL << 39) ,  // NORMAL_512GB_MASK_OFFSET
     (1ULL << 48)    // NORMAL_256TB_MASK_OFFSET
 };
-constexpr uint64_t PAGE_OFFSET_MASK[]={
+constexpr u64 PAGE_OFFSET_MASK[]={
      (1ULL << 12)-1 ,  // NORMAL_4kb_MASK_OFFSET
     (1ULL << 21) -1,  // NORMAL_2MB_MASK_OFFSET
     (1ULL << 30) -1,  // NORMAL_1GB_MASK_OFFSET
     (1ULL << 39) -1,  // NORMAL_512GB_MASK_OFFSET
     (1ULL << 48)  -1
 };
-constexpr uint64_t Max_huge_pg_index =2;//上面那个表中现在的cpu暂时只支持到1GB大页
+constexpr u64 Max_huge_pg_index =2;//上面那个表中现在的cpu暂时只支持到1GB大页
 
-typedef uint64_t paging_entry_t;
+typedef u64 paging_entry_t;
 namespace lineaddr_index_filters{
-constexpr uint64_t PT_INDEX_MASK_lv0=0x00000000000001FF<<12;
-constexpr uint64_t PD_INDEX_MASK_lv1=PT_INDEX_MASK_lv0<<9;
-constexpr uint64_t PDPT_INDEX_MASK_lv2=PD_INDEX_MASK_lv1<<9;
-constexpr uint64_t  PML4_INDEX_MASK_lv3=PDPT_INDEX_MASK_lv2<<9;
-constexpr uint64_t PML5_INDEX_MASK_lv4=PML4_INDEX_MASK_lv3<<9;
+constexpr u64 PT_INDEX_MASK_lv0=0x00000000000001FF<<12;
+constexpr u64 PD_INDEX_MASK_lv1=PT_INDEX_MASK_lv0<<9;
+constexpr u64 PDPT_INDEX_MASK_lv2=PD_INDEX_MASK_lv1<<9;
+constexpr u64  PML4_INDEX_MASK_lv3=PDPT_INDEX_MASK_lv2<<9;
+constexpr u64 PML5_INDEX_MASK_lv4=PML4_INDEX_MASK_lv3<<9;
 }
 //cr3寄存器结构体
-typedef uint64_t cr3_t;
+typedef u64 cr3_t;
 // 基础类型定义
-using uint64 = uint64_t;
+using uint64 = u64;
 
 // 物理地址宽度（假设为52位）
 constexpr uint64 PHYS_ADDR_WIDTH = 52;
@@ -180,110 +180,110 @@ enum class PageTableEntryType {
 };
 struct PML4Entry
     {
-        uint64_t present:1;
-        uint64_t RWbit:1;
-        uint64_t KERNELbit:1;
-        uint64_t PWT:1;
-        uint64_t PCD:1;
-        uint64_t accessed:1;
-        uint64_t reserved:6;
-        uint64_t pdpte_addr:40;
-        uint64_t reserved2:11;
-        uint64_t EXECUTE_DENY:1;
+        u64 present:1;
+        u64 RWbit:1;
+        u64 KERNELbit:1;
+        u64 PWT:1;
+        u64 PCD:1;
+        u64 accessed:1;
+        u64 reserved:6;
+        u64 pdpte_addr:40;
+        u64 reserved2:11;
+        u64 EXECUTE_DENY:1;
     }__attribute__((packed));
     struct PML5Entry
     {
-        uint64_t present:1;
-        uint64_t RWbit:1;
-        uint64_t KERNELbit:1;
-        uint64_t PWT:1;
-        uint64_t PCD:1;
-        uint64_t accessed:1;
-        uint64_t reserved:6;
-        uint64_t PML4_addr:40;
-        uint64_t reserved2:11;
-        uint64_t EXECUTE_DENY:1;
+        u64 present:1;
+        u64 RWbit:1;
+        u64 KERNELbit:1;
+        u64 PWT:1;
+        u64 PCD:1;
+        u64 accessed:1;
+        u64 reserved:6;
+        u64 PML4_addr:40;
+        u64 reserved2:11;
+        u64 EXECUTE_DENY:1;
     }__attribute__((packed));
     struct PDPTEEntry
     {
-        uint64_t present:1;
-        uint64_t RWbit:1;
-        uint64_t KERNELbit:1;
-        uint64_t PWT:1;
-        uint64_t PCD:1;
-        uint64_t accessed:1;
-        uint64_t dirty:1;
-        uint64_t large:1;
-        uint64_t global:1;
-        uint64_t reserved:3;
-        uint64_t PD_addr:40;
-        uint64_t reserved2:11;
-        uint64_t EXECUTE_DENY:1;
+        u64 present:1;
+        u64 RWbit:1;
+        u64 KERNELbit:1;
+        u64 PWT:1;
+        u64 PCD:1;
+        u64 accessed:1;
+        u64 dirty:1;
+        u64 large:1;
+        u64 global:1;
+        u64 reserved:3;
+        u64 PD_addr:40;
+        u64 reserved2:11;
+        u64 EXECUTE_DENY:1;
     }__attribute__((packed));
     struct PDPTEEntry1GB
     {
-        uint64_t present:1;
-        uint64_t RWbit:1;
-        uint64_t KERNELbit:1;
-        uint64_t PWT:1;
-        uint64_t PCD:1;
-        uint64_t accessed:1;
-        uint64_t dirty:1;
-        uint64_t large:1;//必须为1
-        uint64_t global:1;
-        uint64_t reserved:3;//HLAT不考虑这个特性
-        uint64_t PAT:1;
-        uint64_t reserved3:17;
-        uint64_t _1GB_Addr:22;
-        uint64_t reserved2:11;
-        uint64_t EXECUTE_DENY:1;
+        u64 present:1;
+        u64 RWbit:1;
+        u64 KERNELbit:1;
+        u64 PWT:1;
+        u64 PCD:1;
+        u64 accessed:1;
+        u64 dirty:1;
+        u64 large:1;//必须为1
+        u64 global:1;
+        u64 reserved:3;//HLAT不考虑这个特性
+        u64 PAT:1;
+        u64 reserved3:17;
+        u64 _1GB_Addr:22;
+        u64 reserved2:11;
+        u64 EXECUTE_DENY:1;
     }__attribute__((packed));
     struct PDEntry
     {
-        uint64_t present:1;
-        uint64_t RWbit:1;
-        uint64_t KERNELbit:1;
-        uint64_t PWT:1;
-        uint64_t PCD:1;
-        uint64_t accessed:1;
-        uint64_t reserved:6;
-        uint64_t pt_addr:40;
-        uint64_t reserved2:11;
-        uint64_t EXECUTE_DENY:1;
+        u64 present:1;
+        u64 RWbit:1;
+        u64 KERNELbit:1;
+        u64 PWT:1;
+        u64 PCD:1;
+        u64 accessed:1;
+        u64 reserved:6;
+        u64 pt_addr:40;
+        u64 reserved2:11;
+        u64 EXECUTE_DENY:1;
     }__attribute__((packed));
     struct PDEntry2MB
     {
-        uint64_t present:1;
-        uint64_t RWbit:1;
-        uint64_t KERNELbit:1;
-        uint64_t PWT:1;
-        uint64_t PCD:1;
-        uint64_t accessed:1;
-        uint64_t dirty:1;
-        uint64_t large:1;//必须为1
-        uint64_t global:1;
-        uint64_t reserved:3;//HLAT不考虑这个特性
-        uint64_t PAT:1;
-        uint64_t reserved3:8;
-        uint64_t _2mb_Addr:31;
-        uint64_t reserved2:11;
-        uint64_t EXECUTE_DENY:1;
+        u64 present:1;
+        u64 RWbit:1;
+        u64 KERNELbit:1;
+        u64 PWT:1;
+        u64 PCD:1;
+        u64 accessed:1;
+        u64 dirty:1;
+        u64 large:1;//必须为1
+        u64 global:1;
+        u64 reserved:3;//HLAT不考虑这个特性
+        u64 PAT:1;
+        u64 reserved3:8;
+        u64 _2mb_Addr:31;
+        u64 reserved2:11;
+        u64 EXECUTE_DENY:1;
     }__attribute__((packed));
     struct PTEEntry
     {
-        uint64_t present:1;
-        uint64_t RWbit:1;
-        uint64_t KERNELbit:1;
-        uint64_t PWT:1;
-        uint64_t PCD:1;
-        uint64_t accessed:1;
-        uint64_t dirty:1;
-        uint64_t PAT:1;
-        uint64_t global:1;
-        uint64_t reserved:3;
-        uint64_t page_addr:40;
-        uint64_t reserved2:11;
-        uint64_t EXECUTE_DENY:1;
+        u64 present:1;
+        u64 RWbit:1;
+        u64 KERNELbit:1;
+        u64 PWT:1;
+        u64 PCD:1;
+        u64 accessed:1;
+        u64 dirty:1;
+        u64 PAT:1;
+        u64 global:1;
+        u64 reserved:3;
+        u64 page_addr:40;
+        u64 reserved2:11;
+        u64 EXECUTE_DENY:1;
     }__attribute__((packed));
     static_assert(sizeof(struct PML4Entry) == 8, "PML4Entry size is not 64 bits");
 static_assert(sizeof(struct PML5Entry) == 8, "PML5Entry size is not 64 bits");
@@ -293,7 +293,7 @@ static_assert(sizeof(struct PDEntry) == 8, "PDEntry size is not 64 bits");
 static_assert(sizeof(struct PDEntry2MB) == 8, "PDEntry2MB size is not 64 bits");
 static_assert(sizeof(struct PTEEntry) == 8, "PTEEntry size is not 64 bits");
     union PageTableEntryUnion {
-    uint64_t raw;
+    u64 raw;
     PML4Entry pml4;
     PDPTEEntry pdpte;
     PDPTEEntry1GB pdpte1GB;
@@ -301,11 +301,11 @@ static_assert(sizeof(struct PTEEntry) == 8, "PTEEntry size is not 64 bits");
     PDEntry2MB pde2MB;
     PTEEntry pte;
     };
-constexpr uint8_t ENTRY_PRESENT = 1;
-constexpr uint8_t ENTRY_PRESENT_NOT = 0;
-constexpr uint8_t RWBIT_WRITE_ALLOW = 1;
-constexpr uint8_t RWBIT_WRITE_ALLOW_NOT = 0;
-constexpr uint8_t KERNE_BIT_KERNEL = 0;
-constexpr uint8_t KERNE_BIT_KERNEL_NOT = 1;
-constexpr uint8_t XD_BIT_EXECUTABLE = 0;
-constexpr uint8_t XD_BIT_EXECUTABLE_NOT = 1;
+constexpr u8 ENTRY_PRESENT = 1;
+constexpr u8 ENTRY_PRESENT_NOT = 0;
+constexpr u8 RWBIT_WRITE_ALLOW = 1;
+constexpr u8 RWBIT_WRITE_ALLOW_NOT = 0;
+constexpr u8 KERNE_BIT_KERNEL = 0;
+constexpr u8 KERNE_BIT_KERNEL_NOT = 1;
+constexpr u8 XD_BIT_EXECUTABLE = 0;
+constexpr u8 XD_BIT_EXECUTABLE_NOT = 1;

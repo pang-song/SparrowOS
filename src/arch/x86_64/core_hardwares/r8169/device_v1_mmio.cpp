@@ -17,80 +17,81 @@
  * `device_v1_lifecycle.cpp`。
  */
 
+#include "abi/base_types.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_device_v1.hpp"
 
 namespace {
 
 namespace regs = r8169_abi::regs;
 
-inline uint32_t mmio_read32(volatile uint8_t* base, uint32_t off)
+inline u32 mmio_read32(volatile u8* base, u32 off)
 {
-    return *reinterpret_cast<volatile uint32_t*>(base + off);
+    return *reinterpret_cast<volatile u32*>(base + off);
 }
 
-inline uint16_t mmio_read16(volatile uint8_t* base, uint32_t off)
+inline u16 mmio_read16(volatile u8* base, u32 off)
 {
-    return *reinterpret_cast<volatile uint16_t*>(base + off);
+    return *reinterpret_cast<volatile u16*>(base + off);
 }
 
-inline uint8_t mmio_read8(volatile uint8_t* base, uint32_t off)
+inline u8 mmio_read8(volatile u8* base, u32 off)
 {
-    return *reinterpret_cast<volatile uint8_t*>(base + off);
+    return *reinterpret_cast<volatile u8*>(base + off);
 }
 
-inline void mmio_write32(volatile uint8_t* base, uint32_t off, uint32_t value)
+inline void mmio_write32(volatile u8* base, u32 off, u32 value)
 {
-    *reinterpret_cast<volatile uint32_t*>(base + off) = value;
+    *reinterpret_cast<volatile u32*>(base + off) = value;
 }
 
-inline void mmio_write16(volatile uint8_t* base, uint32_t off, uint16_t value)
+inline void mmio_write16(volatile u8* base, u32 off, u16 value)
 {
-    *reinterpret_cast<volatile uint16_t*>(base + off) = value;
+    *reinterpret_cast<volatile u16*>(base + off) = value;
 }
 
-inline void mmio_write8(volatile uint8_t* base, uint32_t off, uint8_t value)
+inline void mmio_write8(volatile u8* base, u32 off, u8 value)
 {
-    *reinterpret_cast<volatile uint8_t*>(base + off) = value;
+    *reinterpret_cast<volatile u8*>(base + off) = value;
 }
 
 }  // namespace
 
-uint32_t r8169_device_v1_t::read_reg(uint32_t off) const
+u32 r8169_device_v1_t::read_reg(u32 off) const
 {
     if (regs_ == nullptr)
         return 0xFFFFFFFFu;
     return mmio_read32(regs_, off);
 }
 
-void r8169_device_v1_t::write_reg(uint32_t off, uint32_t value)
+void r8169_device_v1_t::write_reg(u32 off, u32 value)
 {
     if (regs_ == nullptr)
         return;
     mmio_write32(regs_, off, value);
 }
 
-uint8_t r8169_device_v1_t::read_reg8(uint32_t off) const
+u8 r8169_device_v1_t::read_reg8(u32 off) const
 {
     if (regs_ == nullptr)
         return 0xFFu;
     return mmio_read8(regs_, off);
 }
 
-void r8169_device_v1_t::write_reg8(uint32_t off, uint8_t value)
+void r8169_device_v1_t::write_reg8(u32 off, u8 value)
 {
     if (regs_ == nullptr)
         return;
     mmio_write8(regs_, off, value);
 }
 
-uint16_t r8169_device_v1_t::read_reg16(uint32_t off) const
+u16 r8169_device_v1_t::read_reg16(u32 off) const
 {
     if (regs_ == nullptr)
         return 0xFFFFu;
     return mmio_read16(regs_, off);
 }
 
-void r8169_device_v1_t::write_reg16(uint32_t off, uint16_t value)
+void r8169_device_v1_t::write_reg16(u32 off, u16 value)
 {
     if (regs_ == nullptr)
         return;

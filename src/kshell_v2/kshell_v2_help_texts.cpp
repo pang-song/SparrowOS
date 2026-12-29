@@ -7,6 +7,7 @@
 // 内容来源：逐条读各命令 handler 的代码得出（参数解析 / 默认值 / 边界 / 危险点），
 //   不是照抄注册表里那行英文 description。每行保持 < 512 字节（打印侧按行拆 record）。
 // ════════════════════════════════════════════════════════════════
+#include "abi/base_types.h"
 #include "shell/kshell_v2_help.h"
 #include "util/OS_utils.h"          // strcmp_in_kernel
 

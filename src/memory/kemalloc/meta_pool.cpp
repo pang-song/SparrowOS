@@ -1,5 +1,6 @@
 // 固定槽元数据池。
 
+#include "abi/base_types.h"
 #include "memory/kemalloc/meta_pool.h"
 
 #include "memory/kemalloc/guard.h"
@@ -10,8 +11,8 @@ namespace meta_pool {
 
 namespace {
 
-constexpr uint32_t PAGE_SIZE = 1u << 12;
-constexpr uint32_t SLOTS_PER_PAGE = PAGE_SIZE / SLOT_BYTES;
+constexpr u32 PAGE_SIZE = 1u << 12;
+constexpr u32 SLOTS_PER_PAGE = PAGE_SIZE / SLOT_BYTES;
 
 struct free_slot_t {
     free_slot_t* next;
@@ -20,9 +21,9 @@ struct free_slot_t {
 os::lock_t g_lock;
 bool g_lock_ready = false;
 free_slot_t* g_free = nullptr;
-uint32_t g_pages = 0;
-uint32_t g_slots = 0;
-uint32_t g_in_use = 0;
+u32 g_pages = 0;
+u32 g_slots = 0;
+u32 g_in_use = 0;
 
 
 // 调用方持锁。
@@ -33,7 +34,7 @@ bool grow_locked() {
     }
     ++g_pages;
     auto* bytes = static_cast<unsigned char*>(page);
-    for (uint32_t i = 0; i < SLOTS_PER_PAGE; ++i) {
+    for (u32 i = 0; i < SLOTS_PER_PAGE; ++i) {
         auto* slot = reinterpret_cast<free_slot_t*>(bytes + i * SLOT_BYTES);
         slot->next = g_free;
         g_free = slot;

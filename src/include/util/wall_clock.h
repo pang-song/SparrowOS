@@ -24,9 +24,9 @@
  * 为什么不用 `time_t`：内核/init 世界没有 `<time.h>`，也不该为 8 字节整数
  * 拉一个宿主类型进 freestanding 构建；字段名里写死 POSIX 语义比类型名更硬。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 
 struct wall_clock_point_t {
-    uint64_t posix_s;     ///< 宏观：POSIX epoch 秒（UTC）
-    uint32_t nanoseconds; ///< 微观：秒内纳秒偏移 [0, 1e9)
+    u64 posix_s;     ///< 宏观：POSIX epoch 秒（UTC）
+    u32 nanoseconds; ///< 微观：秒内纳秒偏移 [0, 1e9)
 };

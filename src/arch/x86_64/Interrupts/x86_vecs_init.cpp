@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"
 #include "arch/x86_64/Interrupt_system/loacl_processor.h"
 #include "arch/x86_64/Interrupt_system/fixed_interrupt_vectors.h"
@@ -14,8 +15,8 @@ logical_idt template_idt[256];
 IDTEntry global_idt[256];
 soft_interrupt_func_t soft_interrupt_functions[256];
 extern "C" void user_abi_cpp_enter_v2(x64_standard_context_v2 *frame);
-extern void template_idt_apply_region(uint8_t from_vec, uint8_t to_vec);
-extern uint32_t logical_processor_count;
+extern void template_idt_apply_region(u8 from_vec, u8 to_vec);
+extern u32 logical_processor_count;
 extern vm_interval conjucnt_GSs;
 
 // ── cmpxchg16b 原子 16B CAS（实现在 Processor/cmpxchg16b.asm） ─────
@@ -34,21 +35,21 @@ void cpu_froze(x64_standard_context_v2* ctx){
  * =================================================================== */
 
 /* ── 异常栈等级 ── */
-static constexpr uint8_t FRED_DB_STACK_LEVEL  = 1;   // #DB  专用栈 (原 IST1)
-static constexpr uint8_t FRED_NMI_STACK_LEVEL = 2;   // NMI  专用栈 (原 IST2)
-static constexpr uint8_t FRED_MC_STACK_LEVEL  = 2;   // #MC  共享 NMI 栈
-static constexpr uint8_t FRED_DF_STACK_LEVEL  = 3;   // #DF  最高级 (原 IST1)
+static constexpr u8 FRED_DB_STACK_LEVEL  = 1;   // #DB  专用栈 (原 IST1)
+static constexpr u8 FRED_NMI_STACK_LEVEL = 2;   // NMI  专用栈 (原 IST2)
+static constexpr u8 FRED_MC_STACK_LEVEL  = 2;   // #MC  共享 NMI 栈
+static constexpr u8 FRED_DF_STACK_LEVEL  = 3;   // #DF  最高级 (原 IST1)
 
 /* ── FRED_STKLVL: 编码单向量栈级到 MSR 位域 ── */
-static constexpr uint64_t FRED_STKLVL(uint8_t vector, uint8_t lvl)
+static constexpr u64 FRED_STKLVL(u8 vector, u8 lvl)
 {
-    return static_cast<uint64_t>(lvl) << (2 * vector);
+    return static_cast<u64>(lvl) << (2 * vector);
 }
 
 /* ── 写入 IA32_FRED_STKLVLS MSR (BSP/AP 共用) ── */
 static void fred_init_stklvls()
 {
-    uint64_t val =
+    u64 val =
         FRED_STKLVL(x86_exceptions::DEBUG,              FRED_DB_STACK_LEVEL)  |
         FRED_STKLVL(x86_exceptions::NMI,                FRED_NMI_STACK_LEVEL) |
         FRED_STKLVL(x86_exceptions::MACHINE_CHECK,       FRED_MC_STACK_LEVEL)  |
@@ -125,9 +126,9 @@ void vec_demux::early_init()
     // ── 向量递送入口 32–255（算术寻址，无符号表） ──
     extern char vec_demux_table;
     uintptr_t table_base = (uintptr_t)&vec_demux_table;
-    static constexpr uint32_t ENTRY_STRIDE = 16;
+    static constexpr u32 ENTRY_STRIDE = 16;
 
-    for (uint16_t v = 32; v <= 255; v++) {
+    for (u16 v = 32; v <= 255; v++) {
         template_idt[v].handler   = (void*)(table_base + (v - 32) * ENTRY_STRIDE);
         template_idt[v].type      = 0xE;
         template_idt[v].ist_index = 0;
@@ -147,19 +148,19 @@ extern "C" void vec_demux_init()
 extern "C" char fred_base;
 extern "C" void fred_enable(gs_complex_t*gs_complex){
 
-        uint64_t fred_config=(uint64_t)&fred_base;
-        uint64_t sl0_rsp=gs_complex->tss.rsp0;
-        uint64_t sl1_rsp=gs_complex->tss.ist[1];
-        uint64_t sl2_rsp=gs_complex->tss.ist[2];
-        uint64_t sl3_rsp=gs_complex->tss.ist[3];
+        u64 fred_config=(u64)&fred_base;
+        u64 sl0_rsp=gs_complex->tss.rsp0;
+        u64 sl1_rsp=gs_complex->tss.ist[1];
+        u64 sl2_rsp=gs_complex->tss.ist[2];
+        u64 sl3_rsp=gs_complex->tss.ist[3];
 
         /* ── IA32_STAR: SYSCALL/SYSRET base selectors ──
          * bits[47:32] = K_cs_idx*8   = 0x0008 → SYSCALL CS=0x08, SS=0x10
          * bits[63:48] = U_ds_idx*8|3 = 0x0023 → SYSRET 64-bit CS=0x33, SS=0x2B
          * bits[49:48]=11 符合 SDM 期望 */
         wrmsr_func(msr::syscall::IA32_STAR,
-            ((uint64_t)(U_ds_ss_idx * 8 + 3) << 48) |
-            ((uint64_t)(K_cs_idx * 8) << 32));
+            ((u64)(U_ds_ss_idx * 8 + 3) << 48) |
+            ((u64)(K_cs_idx * 8) << 32));
 
         /* ── IA32_FRED_CONFIG: 入口 + 初始零配置位 ──
          * fred_base 页对齐 → bits[11:0]=0 即所有配置位初始清零
@@ -180,7 +181,7 @@ extern "C" void fred_enable(gs_complex_t*gs_complex){
         wrmsr_func(msr::fred::IA32_FRED_RSP3, sl3_rsp);
 
         /* ── CR4.FRED = 1: 启用 FRED 事件投递 ── */
-        uint64_t cr4_val;
+        u64 cr4_val;
         asm volatile("mov %%cr4, %0" : "=r"(cr4_val));
         cr4_val |= (1ULL << 32);   /* CR4.FRED bit 32 */
         asm volatile("mov %0, %%cr4" : : "r"(cr4_val));

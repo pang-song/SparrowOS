@@ -15,15 +15,15 @@
  * 载入时机：initramfs 原位锚定（Phase 2.5）之后、函数退出之前。
  * 载入失败一律 fail-safe：视图为空 / 保持编译期默认，不 halt。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "boot/boot_cfg.h"
 
 struct initramfs_header_v1;
 
 /// Phase 2.5 解包出来的专属物理区（三端唯一事实源）；0 = 未提供。
-extern uint64_t g_init_boot_cfg_pa;
+extern u64 g_init_boot_cfg_pa;
 /// 解包区的实际字节数（来自 initramfs_lookup，不是页大小）。
-extern uint32_t g_init_boot_cfg_size;
+extern u32 g_init_boot_cfg_size;
 
 /**
  * 从 initramfs 里查 "/boot.cfg.blob"，按实际大小解包到专属物理页，再解析。
@@ -37,7 +37,7 @@ extern uint32_t g_init_boot_cfg_size;
  *                 （v2 解析器只接受 header.version == 1）。
  * @return 实际生效的键数；0 = 无文件 / 损坏 / 丢弃 / 没有 init 关心的键。
  */
-uint32_t init_boot_cfg_load(const initramfs_header_v1* ramfs_va);
+u32 init_boot_cfg_load(const initramfs_header_v1* ramfs_va);
 
 // ── 去中心化只读视图（段②；见 Docs/boot_cfg_decentralize_draft.md）──
 // init_boot_cfg_load() 内构造并发布的已校验 blob_parser；未提供 / 越界 /

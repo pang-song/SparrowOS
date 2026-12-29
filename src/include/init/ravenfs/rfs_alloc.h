@@ -19,7 +19,7 @@
  *   · 写回 = 整段重写快照；**条目数变化或片数变化 → 先换新区（capacity=cnt）、
  *     再单块写 SB 换指针，旧区延迟释放**（掉电只会留孤儿区 = 泄漏）。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <new>                          /* placement new：RBTree 节点走注入堆 */
 #include "init/ravenfs/rfs_platform.h"
 #include "abi/env_properties.h"         /* heap_env_t */
@@ -58,12 +58,12 @@ struct mount;
  * fr_mem_max_entries 是 W2 单块快照时代的容量常量，**只作历史参考**：
  * load 不再用它拒绝盘面（W7.5 的多块快照合法），见 rfs_alloc.cpp。
  */
-inline constexpr uint64_t fr_mem_max_entries = (4096 - 64) / 16;
+inline constexpr u64 fr_mem_max_entries = (4096 - 64) / 16;
 
 /// fr 区间（inode 坐标；主从双树各持一份副本，成对增删）
 struct fr_interval {
-    uint64_t base;
-    uint64_t len;
+    u64 base;
+    u64 len;
 };
 
 /* 比较器（god fs_pos_less / 从树复合序对位）。
@@ -153,17 +153,17 @@ public:
     int load(mount* m);
 
     /// best-fit 从 fr 切走 count 个连续 inode 槽（头部下挖）；成功 *ino = 首槽。
-    int alloc(uint64_t count, uint64_t* ino);
+    int alloc(u64 count, u64* ino);
 
     /**
      * 增片时把新增的空闲区间计入 fr（god `grow_locked` 里的
      * `insert_both(fr_pos_, fr_size_, old_pieces*32, k*32)` 对位）。
      * 邻接不合并（与 free_inode 同语义）；已是 fr 一部分的区间由调用方保证不重叠。
      */
-    int add_free_range(uint64_t base, uint64_t len);
+    int add_free_range(u64 base, u64 len);
 
     /// 释放单个 inode 槽：幂等、邻接不合并、idx0 与越界忽略（god free_inode 语义）。
-    int free_inode(uint64_t inum);
+    int free_inode(u64 inum);
 
     /**
      * 崩溃恢复：用「已用 inode 位图」重建内存态空闲集。
@@ -182,10 +182,10 @@ public:
      * @return RC_OK / RC_ERR_STATE（参数/未装载/OOM，失败后 dirty_ 保持 false）/
      *         RC_ERR_NOT_SUPPORTED（空闲区间数超出当前快照区容量）
      */
-    int rebuild_from_used(const uint8_t* used, uint64_t total);
+    int rebuild_from_used(const u8* used, u64 total);
 
     /// 该 inode 当前是否空闲（god fr_contains：upper_bound 的前驱覆盖判定）。
-    bool contains(uint64_t inum) const;
+    bool contains(u64 inum) const;
 
     /**
      * 提交全部元数据（W7.5 起是 sync 的**唯一编排点**）：
@@ -204,31 +204,31 @@ public:
     void shutdown();
 
     /* ── 观察口（自测 / 调试用，不构成盘面契约）── */
-    uint64_t entry_count() const { return entry_count_; }   ///< 双树条目数（= 主树节点数）
-    uint64_t free_inodes() const { return fr_free_; }       ///< 空闲 inode 总数
+    u64 entry_count() const { return entry_count_; }   ///< 双树条目数（= 主树节点数）
+    u64 free_inodes() const { return fr_free_; }       ///< 空闲 inode 总数
     /// 按主树 base 升序导出前 cap 条（返回实际条数）。
-    uint64_t dump(inode_dataplane_coordinate_free_range_t* out, uint64_t cap) const;
-    uint64_t region_base() const { return region_base_; }
-    uint64_t region_blocks() const { return region_blocks_; }
+    u64 dump(inode_dataplane_coordinate_free_range_t* out, u64 cap) const;
+    u64 region_base() const { return region_base_; }
+    u64 region_blocks() const { return region_blocks_; }
     bool     loaded() const { return loaded_; }
-    uint64_t capacity() const { return capacity_; }         ///< 本区条目容量（hdr.capacity）
+    u64 capacity() const { return capacity_; }         ///< 本区条目容量（hdr.capacity）
 
 private:
-    bool insert_both(uint64_t base, uint64_t len);          ///< 主树先、从树后
+    bool insert_both(u64 base, u64 len);          ///< 主树先、从树后
     bool erase_both(const fr_interval& iv);                 ///< 从树先、主树后
     /// 快照区块数 = ceil((64 + count×16) / 4096)（god all_sycn 同式，最少 1 块）
-    static uint64_t snapshot_blocks(uint64_t count);
+    static u64 snapshot_blocks(u64 count);
     /// 把 count 条目 + hdr（capacity = count、crc32）整段写到 [base, base+blocks)
-    int write_snapshot(mount& m, uint64_t base, uint64_t blocks, uint64_t count);
+    int write_snapshot(mount& m, u64 base, u64 blocks, u64 count);
 
     mount* m_ = nullptr;
     fr_pos_tree  pos_;                                      ///< 主树：base 唯一
     fr_size_tree size_;                                     ///< 从树：(len,base)
-    uint64_t entry_count_   = 0;
-    uint64_t fr_free_       = 0;   ///< 空闲 inode 总数（god fr_free_ 对位）
-    uint64_t region_base_   = 0;   ///< 快照区首块（SB.inode_data_fr_ctl.ptr）
-    uint64_t region_blocks_ = 0;   ///< 区块数（由 hdr.capacity 推导）
-    uint64_t capacity_      = 0;   ///< 区内容量（hdr.capacity；写回不越它）
+    u64 entry_count_   = 0;
+    u64 fr_free_       = 0;   ///< 空闲 inode 总数（god fr_free_ 对位）
+    u64 region_base_   = 0;   ///< 快照区首块（SB.inode_data_fr_ctl.ptr）
+    u64 region_blocks_ = 0;   ///< 区块数（由 hdr.capacity 推导）
+    u64 capacity_      = 0;   ///< 区内容量（hdr.capacity；写回不越它）
     bool     loaded_        = false;
     bool     dirty_         = false;
 };

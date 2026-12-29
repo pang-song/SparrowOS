@@ -17,6 +17,7 @@
 //   §7 confirm：重打命令名 ×3、精确匹配、Backspace、必回显、无光标块无闪烁。
 //   §8 emit  ：整片倾倒，<seq> <ts_us> <LVL> 前缀 + 级别配色，直接滚。
 // ════════════════════════════════════════════════════════════════
+#include "abi/base_types.h"
 #include "shell/kshell_v2_screen.h"
 #include "shell/kshell_cwd.h"                              // 会话 cwd（路径 Tab 补全）
 #include "arch/x86_64/port_io.h"                           // outb（§2.2 0xE9 镜像）
@@ -45,9 +46,9 @@
 namespace screen_fe_cfg
 {
 constexpr char     PROMPT[]       = "kshell> ";   // §5 提示符（硬编码，黑底白字）
-constexpr uint32_t FG             = 0xFFFFFFFF;   // 白
-constexpr uint32_t BG             = 0xFF000000;   // 黑
-constexpr uint32_t ERR_FG         = 0xFFFF7070;   // 头部错误行（红）
+constexpr u32 FG             = 0xFFFFFFFF;   // 白
+constexpr u32 BG             = 0xFF000000;   // 黑
+constexpr u32 ERR_FG         = 0xFFFF7070;   // 头部错误行（红）
 constexpr int      HEAD_ROWS      = 5;            // §5 head_line_idx
 // §5 头部 5 行布局（HUD）：0 错误 / 1 greeting / 2 计数 / 3 状态 / 4 分隔线+build戳
 constexpr int      HEAD_ERR_ROW   = 0;
@@ -55,11 +56,11 @@ constexpr int      HEAD_GREET_ROW = 1;
 constexpr int      HEAD_STATS_ROW = 2;
 constexpr int      HEAD_STATE_ROW = 3;
 constexpr int      HEAD_SEP_ROW   = 4;
-constexpr uint32_t C_STATS        = 0xFFD0D0D0;    // 计数行：浅灰（同 INFO）
-constexpr uint32_t C_STATE        = 0xFF60D0D0;    // 状态行：青（同 NOTICE）
-constexpr uint32_t C_SEP          = 0xFF606060;    // 分隔线：暗灰
-constexpr uint32_t POLL_US        = 10000;        // §4 轮询步长 10ms
-constexpr uint32_t BLINK_TICKS    = 50;           // §6.4 on/off 各 500ms（50×10ms）
+constexpr u32 C_STATS        = 0xFFD0D0D0;    // 计数行：浅灰（同 INFO）
+constexpr u32 C_STATE        = 0xFF60D0D0;    // 状态行：青（同 NOTICE）
+constexpr u32 C_SEP          = 0xFF606060;    // 分隔线：暗灰
+constexpr u32 POLL_US        = 10000;        // §4 轮询步长 10ms
+constexpr u32 BLINK_TICKS    = 50;           // §6.4 on/off 各 500ms（50×10ms）
 constexpr int      HIST_MAX       = 128;          // §6.5 历史上限
 constexpr int      CONFIRM_TRIES  = 3;            // §7 重试 3 次
 }  // namespace screen_fe_cfg
@@ -71,7 +72,7 @@ namespace {
 //   硬编码端口、不开旋钮（真机上 0xE9 是保留口，写了无副作用）。
 //   这是上屏同一串字符的旁路副本：不经 kout、不经 ShellScreen、不改屏幕行为。
 // ════════════════════════════════════════════════════════════════
-constexpr uint16_t DBGCON_PORT = 0xE9;
+constexpr u16 DBGCON_PORT = 0xE9;
 
 void dbgcon_puts(const char* s, size_t n)
 {
@@ -80,8 +81,8 @@ void dbgcon_puts(const char* s, size_t n)
     {
         const char ch = s[i];
         if (ch == '\r' && i + 1 < n && s[i + 1] == '\n') continue;   // 已是 CRLF，不重复补 \r
-        if (ch == '\n') outb((uint8_t)'\r', DBGCON_PORT);
-        outb((uint8_t)ch, DBGCON_PORT);
+        if (ch == '\n') outb((u8)'\r', DBGCON_PORT);
+        outb((u8)ch, DBGCON_PORT);
     }
 }
 
@@ -107,7 +108,7 @@ void dbgcon_echo_line(const char* text, size_t n)
 struct screen_ctx
 {
     shell_screen_t* screen;
-    uint64_t        read_seq;    // 事件环订阅游标（单条推进）
+    u64        read_seq;    // 事件环订阅游标（单条推进）
     Vec2i           body;        // 主游标：emit / 提示符起点（print 返回值链式衔接）
 
     // get_line 行编辑态（§6.1：编辑态进 ctx，buf 归核心）
@@ -120,7 +121,7 @@ struct screen_ctx
 
     // 历史记录条目（§6.5：动态数组、128 上限、连续去重、会话内持久）
     char**    hist;
-    uint32_t  hist_count;
+    u32  hist_count;
     int       hist_pos;          // [0,count) = 浏览条目；== count = 活行
     char      live_stash[kshell_v2_cfg::LINE_MAX];   // 进入浏览前的活行存根
     int       live_len;
@@ -141,7 +142,7 @@ kshell_v2_frontend g_frontend = {};
 int          g_factory_state  = 0;   // 0=未造 1=就绪 2=失败（缓存，不再重试）
 
 // ── 字节工具（wheels.asm 已提供 GPR-only memcpy/memmove；行内编辑是重叠搬移）──
-int u64_to_dec(char* p, uint64_t v)                // 无 printf 依赖的十进制
+int u64_to_dec(char* p, u64 v)                // 无 printf 依赖的十进制
 {
     char t[20];
     int  n = 0;
@@ -171,7 +172,7 @@ void fresh_line(screen_ctx* c)
 // ── §5 头部 HUD ──
 // 前端状态机（三态对齐用户语义：待输入命令 / 认证 / 打印日志 + 初始 BOOT）；
 // 刷新落点 = main_loop 串行三步的回调入口，无并发无定时器。
-enum class fe_state : uint8_t { boot, input, confirm, log };
+enum class fe_state : u8 { boot, input, confirm, log };
 const char* state_tag(fe_state s)
 {
     switch (s)
@@ -215,7 +216,7 @@ void draw_head_static(screen_ctx* c)
     const int cols = (int)S.get_cell_width() - p.x - 1;
     if (cols > 0)
         S.fill_cells({p.x + 1, screen_fe_cfg::HEAD_SEP_ROW}, cols,
-                     (uint32_t)'-', screen_fe_cfg::C_SEP, screen_fe_cfg::BG);
+                     (u32)'-', screen_fe_cfg::C_SEP, screen_fe_cfg::BG);
 }
 
 // 行 2 计数 + 行 3 状态：每个回调入口刷（不碰行 0 错误）
@@ -258,7 +259,7 @@ void draw_head_live(screen_ctx* c, fe_state st)
 // §3.1 翻译表（原 i8042_text_input_subscriber 的活，前端自造）
 //   set1 扫描码；输出为内部动作（kact）+ 可选 ASCII 字符。
 // ════════════════════════════════════════════════════════════════
-enum class kact : uint8_t
+enum class kact : u8
 {
     none, ch, enter, backspace, del, left, right, home, endkey, up, down, esc, ins, tab
 };
@@ -269,7 +270,7 @@ struct key_t
 };
 
 // 字母表（Caps/Shift 互斥异或；QWERTY set1 键位）
-bool map_letter(uint8_t kc, bool upper, char& out)
+bool map_letter(u8 kc, bool upper, char& out)
 {
     char base = 0;
     switch (kc)
@@ -294,7 +295,7 @@ bool map_letter(uint8_t kc, bool upper, char& out)
 }
 
 // 符号表（数字行 + 标点 + 空格；Shift 上档）
-bool map_symbol(uint8_t kc, bool shift, char& out)
+bool map_symbol(u8 kc, bool shift, char& out)
 {
     switch (kc)
     {
@@ -328,8 +329,8 @@ key_t translate(const ps_2_keyboard_event& ev)
 {
     key_t r{kact::none, 0};
     const bool     ext  = (ev.flags & ps2_event_flag_extended_e0) != 0;
-    const uint8_t  kc   = ev.key_code;
-    const uint8_t  mod  = ev.modifiers;
+    const u8  kc   = ev.key_code;
+    const u8  mod  = ev.modifiers;
     const bool     shift = (mod & (1u << 0)) != 0;   // §3.2 modifiers 每事件自带
     const bool     caps  = (mod & (1u << 3)) != 0;
     const bool     num   = (mod & (1u << 4)) != 0;
@@ -446,10 +447,10 @@ void push_history(screen_ctx* c, const char* s, size_t n)
         while (i < n && last[i] && last[i] == s[i]) ++i;
         if (i == n && last[i] == '\0') return;                   // 与最近一条相同 → 不入库
     }
-    if (c->hist_count >= (uint32_t)screen_fe_cfg::HIST_MAX)
+    if (c->hist_count >= (u32)screen_fe_cfg::HIST_MAX)
     {
         delete[] c->hist[0];
-        for (uint32_t i = 1; i < (uint32_t)screen_fe_cfg::HIST_MAX; ++i)
+        for (u32 i = 1; i < (u32)screen_fe_cfg::HIST_MAX; ++i)
             c->hist[i - 1] = c->hist[i];
         --c->hist_count;
     }
@@ -640,7 +641,7 @@ bool path_name_match(const char* name, int nlen, const char* prefix, int plen)
     return true;
 }
 
-uint32_t path_mode_from_dtype(uint8_t dt)
+u32 path_mode_from_dtype(u8 dt)
 {
     switch (dt)
     {
@@ -654,9 +655,9 @@ uint32_t path_mode_from_dtype(uint8_t dt)
     }
 }
 
-uint32_t path_color_for_mode(uint32_t mode)
+u32 path_color_for_mode(u32 mode)
 {
-    const uint32_t type = mode & S_IFMT;
+    const u32 type = mode & S_IFMT;
     if (type == S_IFDIR) return 0xFF90B0FF;                       // 亮蓝
     if (type == S_IFLNK) return 0xFF90E8E8;                       // 亮青
     if (type == S_IFIFO) return 0xFFFFD040;                       // 黄
@@ -666,7 +667,7 @@ uint32_t path_color_for_mode(uint32_t mode)
     return 0xFFD0D0D0;                                            // 普通文件：浅灰
 }
 
-using path_entry_visitor = void (*)(void* ud, const char* name, int nlen, uint8_t dtype);
+using path_entry_visitor = void (*)(void* ud, const char* name, int nlen, u8 dtype);
 
 bool path_scan_entries(file_t* f, void* ud, path_entry_visitor visit)
 {
@@ -675,7 +676,7 @@ bool path_scan_entries(file_t* f, void* ud, path_entry_visitor visit)
     if (scratch == nullptr) return false;
     char* const dbuf = scratch;
     char* const name = scratch + chunk;
-    const uint32_t hdr = static_cast<uint32_t>(
+    const u32 hdr = static_cast<u32>(
         SPARROW_ABI_OFFSETOF(sparrow_linux_dirent64, d_name));
 
     bool ok = true;
@@ -689,11 +690,11 @@ bool path_scan_entries(file_t* f, void* ud, path_entry_visitor visit)
         {
             const sparrow_linux_dirent64* de =
                 reinterpret_cast<const sparrow_linux_dirent64*>(dbuf + off);
-            const uint16_t reclen = de->d_reclen;
+            const u16 reclen = de->d_reclen;
             if (reclen == 0 || off + static_cast<int>(reclen) > n) break;
-            const uint32_t maxlen = static_cast<uint32_t>(reclen) - hdr;
+            const u32 maxlen = static_cast<u32>(reclen) - hdr;
             int nlen = 0;
-            while (static_cast<uint32_t>(nlen) < maxlen && de->d_name[nlen] != '\0')
+            while (static_cast<u32>(nlen) < maxlen && de->d_name[nlen] != '\0')
                 ++nlen;
             if (nlen > 0 && nlen < chunk) {
                 for (int i = 0; i < nlen; ++i) name[i] = de->d_name[i];
@@ -740,7 +741,7 @@ bool path_open_dir(vfs_view_t* view, const path_t* base, const char* dir_path,
     return true;
 }
 
-void path_probe_visit(void* ud, const char* name, int nlen, uint8_t)
+void path_probe_visit(void* ud, const char* name, int nlen, u8)
 {
     path_complete_probe* p = static_cast<path_complete_probe*>(ud);
     if (!path_name_match(name, nlen, p->base_prefix, p->base_plen)) return;
@@ -771,12 +772,12 @@ struct path_list_ctx
     int             printed;
 };
 
-void path_list_visit(void* ud, const char* name, int nlen, uint8_t dtype)
+void path_list_visit(void* ud, const char* name, int nlen, u8 dtype)
 {
     path_list_ctx* l = static_cast<path_list_ctx*>(ud);
     if (!path_name_match(name, nlen, l->base_prefix, l->base_plen)) return;
     sparrow_stat st{};
-    const uint32_t mode =
+    const u32 mode =
         (vfs_stat(l->view, {l->dirpath, name}, AT_SYMLINK_NOFOLLOW, &st) == 0)
             ? st.st_mode : path_mode_from_dtype(dtype);
     if (l->printed > 0)
@@ -1211,7 +1212,7 @@ void append_bounded(char* dst, int& n, int max, const char* src)
     dst[n] = '\0';
 }
 
-void emit_line_mirrored(screen_ctx* c, const char* s, size_t n, uint32_t fg)
+void emit_line_mirrored(screen_ctx* c, const char* s, size_t n, u32 fg)
 {
     c->body = c->screen->print(c->body, s, n, fg, screen_fe_cfg::BG, true);
     dbgcon_puts(s, n);
@@ -1362,15 +1363,15 @@ void drain_events(screen_ctx* c, Fn&& on_key)
             head_error("kbd ring overflow: stale events dropped");  // ② 头部报错
             continue;
         }
-        if (ev.action == (uint8_t)ps2_key_action::break_ ||
-            ev.action == (uint8_t)ps2_key_action::error)
+        if (ev.action == (u8)ps2_key_action::break_ ||
+            ev.action == (u8)ps2_key_action::error)
             continue;                                              // 松键不产生行为
         // make 与 repeat 长按重复 → 一律当普通按键（§3.2）
         const key_t k = translate(ev);
         if (k.a != kact::none) on_key(k);
     }
     // 断层：游标落后 publish 超过环容量（read 必失败）→ 跳到 publish 继续跑（③ 不死不阻塞）
-    const uint64_t pub = i8042_get_publish_seq();
+    const u64 pub = i8042_get_publish_seq();
     if (pub > c->read_seq && (pub - c->read_seq) > i8042_buffer_max_size)
     {
         head_error("kbd ring gap: skipped to latest");
@@ -1489,7 +1490,7 @@ bool confirm_impl(void* in_ctx, const char* cmd_name)
         if (len > 0) S.print(start, buf, (size_t)len,
                              screen_fe_cfg::FG, screen_fe_cfg::BG, false);
     };
-    auto newline = [&](uint32_t fg) {
+    auto newline = [&](u32 fg) {
         const Vec2i e{start.x + len, start.y};
         c->body = S.print(e, "\n", 1, fg, screen_fe_cfg::BG, true);
     };
@@ -1574,7 +1575,7 @@ bool confirm_impl(void* in_ctx, const char* cmd_name)
 // ════════════════════════════════════════════════════════════════
 // §8 emit_one_run：整片倾倒（<seq> <ts_us> <LVL> + 级别配色，直接滚）
 // ════════════════════════════════════════════════════════════════
-uint32_t level_color(uint8_t lvl)
+u32 level_color(u8 lvl)
 {
     switch (lvl)
     {
@@ -1586,7 +1587,7 @@ uint32_t level_color(uint8_t lvl)
         default:                  return 0xFFFFFFFF;               // 未知 → 白
     }
 }
-const char* level_tag(uint8_t lvl)
+const char* level_tag(u8 lvl)
 {
     switch (lvl)
     {
@@ -1598,7 +1599,7 @@ const char* level_tag(uint8_t lvl)
         default:                  return "INV";
     }
 }
-int build_prefix(char* p, uint32_t seq, uint64_t ts_us, uint8_t lvl)
+int build_prefix(char* p, u32 seq, u64 ts_us, u8 lvl)
 {
     int n = 0;
     p[n++] = '<'; n += u64_to_dec(p + n, seq);  p[n++] = '>'; p[n++] = ' ';
@@ -1614,16 +1615,16 @@ int build_prefix(char* p, uint32_t seq, uint64_t ts_us, uint8_t lvl)
 //   命令正文用最小 ANSI SGR 标记条目类型（如 ls 的目录/软链接/可执行）。
 //   解释仅发生在 SCREEN 渲染路径；0xE9 字节镜像保留原始序列，方便宿主
 //   日志终端复现颜色。解析失败/未知参数回落到记录级别色，不绘制 ESC 字符。
-constexpr uint32_t SGR_NORMAL[8] = {
+constexpr u32 SGR_NORMAL[8] = {
     0xFF606060, 0xFFFF7070, 0xFF70E070, 0xFFFFD040,
     0xFF7090FF, 0xFFD070D0, 0xFF60D0D0, 0xFFD0D0D0,
 };
-constexpr uint32_t SGR_BRIGHT[8] = {
+constexpr u32 SGR_BRIGHT[8] = {
     0xFFA0A0A0, 0xFFFF9090, 0xFF90F090, 0xFFFFFF70,
     0xFF90B0FF, 0xFFF090F0, 0xFF90E8E8, 0xFFFFFFFF,
 };
 
-void sgr_apply_one(int code, uint32_t& cur, uint32_t base, bool& bold)
+void sgr_apply_one(int code, u32& cur, u32 base, bool& bold)
 {
     if (code == 0) { cur = base; bold = false; return; }
     if (code == 1) { bold = true; return; }
@@ -1641,7 +1642,7 @@ void sgr_apply_one(int code, uint32_t& cur, uint32_t base, bool& bold)
     // 背景色 / 其它 SGR 不影响前景色 → 忽略
 }
 
-uint32_t sgr_apply(const char* p, int len, uint32_t cur, uint32_t base, bool& bold)
+u32 sgr_apply(const char* p, int len, u32 cur, u32 base, bool& bold)
 {
     int i = 0;
     while (i <= len) {
@@ -1671,7 +1672,7 @@ void emit_visit(const exec_log_record* rec, void* ud)
 {
     screen_ctx*     c   = static_cast<screen_ctx*>(ud);
     shell_screen_t& S   = *c->screen;
-    const uint32_t  col = level_color(rec->level);
+    const u32  col = level_color(rec->level);
 
     char pfx[80];
     const int n = build_prefix(pfx, rec->seq, rec->ts_us, rec->level);
@@ -1681,15 +1682,15 @@ void emit_visit(const exec_log_record* rec, void* ud)
     if (rec->len && rec->body)
     {
         const char* body = rec->body;
-        uint32_t cur = col;
+        u32 cur = col;
         bool bold = false;
-        uint16_t i = 0;
-        uint16_t seg = 0;
+        u16 i = 0;
+        u16 seg = 0;
         while (i < rec->len)
         {
             if (body[i] == '\x1b' && i + 1 < rec->len && body[i + 1] == '[')
             {
-                uint16_t j = static_cast<uint16_t>(i + 2);
+                u16 j = static_cast<u16>(i + 2);
                 while (j < rec->len && body[j] != 'm' &&
                        body[j] >= 0x20 && body[j] <= 0x3f)
                     ++j;
@@ -1699,7 +1700,7 @@ void emit_visit(const exec_log_record* rec, void* ud)
                         c->body = S.print(c->body, body + seg, i - seg,
                                           cur, screen_fe_cfg::BG, true);
                     cur = sgr_apply(body + i + 2, j - i - 2, cur, col, bold);
-                    i = static_cast<uint16_t>(j + 1);
+                    i = static_cast<u16>(j + 1);
                     seg = i;
                     continue;
                 }
@@ -1805,7 +1806,7 @@ const kshell_v2_frontend* kshell_v2_screen_frontend(void)
 //   · 未就绪（g_factory_state != 1）→ false，调用方降级为不打印；
 //   · 只碰主游标 body，不刷新 HUD 计数 —— 审查是收尾行为，不是会话输入。
 // ════════════════════════════════════════════════════════════════
-bool kshell_v2_screen_puts(const char* text, uint32_t len)
+bool kshell_v2_screen_puts(const char* text, u32 len)
 {
     if (g_factory_state != 1 || g_screen == nullptr || text == nullptr) return false;
     fresh_line(&g_ctx);

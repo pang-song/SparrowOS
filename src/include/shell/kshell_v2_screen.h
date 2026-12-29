@@ -1,4 +1,5 @@
 #pragma once
+#include "abi/base_types.h"
 #include "shell/kshell_v2.h"   // kshell_v2_frontend
 
 // ════════════════════════════════════════════════════════════════
@@ -20,7 +21,7 @@ const kshell_v2_frontend* kshell_v2_screen_frontend(void);
 // （SCRIPT_FRONTEND_DRAFT.md §6.2）要倒的是内存仓里的平铺文本，没有切片。
 // 本函数把一段文本直接写进屏幕前端的主游标（'\n' 正常换行）。
 // 返回 false = 屏幕前端尚未就绪（脚本前端据此把该端口降级为"不打印"）。
-bool kshell_v2_screen_puts(const char* text, uint32_t len);
+bool kshell_v2_screen_puts(const char* text, u32 len);
 
 // ── 实体机缺 i8042：霸屏提示并停机（不返回）──
 // 触发条件由选择链判定：bare metal + !i8042_present + 本应落 SCREEN + GOP 可用。

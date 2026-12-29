@@ -13,7 +13,7 @@
  *   · 所以本结构**不内嵌**树节点（无 by_vbase / hooks）。
  * ──────────────────────────────────────────────────────────────────────── */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include <lib/Ktemplats.h>
 
@@ -24,8 +24,8 @@
 class process_vm_table;   /* process_vm_table.h */
 
 struct ummu_interval_t {
-    uint64_t vbase = 0;
-    uint64_t vend = 0;                /* [vbase, vend) */
+    u64 vbase = 0;
+    u64 vend = 0;                /* [vbase, vend) */
     /* 该 VMA 的页权限模板（PTE 权限来源）。UMMU 只存元数据，真正写 PTE 由
      * AddressSpace 按此 pgaccess 生成；v0.0.0 一个 interval 权限统一。 */
     pgaccess prot{};
@@ -36,7 +36,7 @@ struct ummu_interval_t {
      * active_users 覆盖 vm 锁外的缺页/安装阶段；dying 标记后不再接受新租约，
      * 摘树方在锁外等待租约清零后才可撤 PTE、解绑和 delete。本字段是原子计数，
      * 不另设锁。 */
-    uint32_t active_users = 0;
+    u32 active_users = 0;
     bool dying = false;
 
     /* MAP_SHARED 文件的打开模式凭证。只读 fd 建立的映射不能由 mprotect
@@ -56,7 +56,7 @@ struct ummu_interval_t {
      * 不再读 host->window_size（D10）：越界由 ummu_bind 的 host->ops->range_ok
      * 与 host 的 chunk 路径按各自权威口径拒绝（inode 看 i_size）。
      * 只读、无锁：调用方须保证本 interval 的 bindings 不在并发增删。 */
-    binding_t* find_binding(uint64_t vaddr);
+    binding_t* find_binding(u64 vaddr);
 
     ummu_interval_t() = default;
     ummu_interval_t(const ummu_interval_t&) = delete;
@@ -70,7 +70,7 @@ void ummu_interval_put(ummu_interval_t* iv);
 void ummu_interval_mark_dying(ummu_interval_t* iv);
 void ummu_interval_wait_quiescent(ummu_interval_t* iv);
 
-inline binding_t* ummu_interval_t::find_binding(uint64_t vaddr)
+inline binding_t* ummu_interval_t::find_binding(u64 vaddr)
 {
     if (vaddr < vbase || vaddr >= vend) return nullptr;
 
@@ -81,7 +81,7 @@ inline binding_t* ummu_interval_t::find_binding(uint64_t vaddr)
     }
     if (best == nullptr || best->host == nullptr) return nullptr;
 
-    const uint64_t off = vaddr - best->vbase;
+    const u64 off = vaddr - best->vbase;
     if (off >= best->bytes) return nullptr;
     return best;
 }

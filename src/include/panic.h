@@ -1,7 +1,8 @@
 #pragma once
+#include "abi/base_types.h"
 #include "arch/x86_64/abi/pt_regs.h"
 
-enum kernel_state:uint8_t{
+enum kernel_state:u8{
     ENTER=0,
     EARLY_BOOT=1,
     PANIC_WILL_ANALYZE=2,

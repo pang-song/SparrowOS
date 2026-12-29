@@ -15,7 +15,7 @@
  * 用户进程在收尸时归还自己的引用，refcount 回 1。
  * ──────────────────────────────────────────────────────────────────────── */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 struct vfs_view_t;
 
@@ -29,12 +29,12 @@ struct vfs_view_t;
  *     VFS_KSHELL_ACCLAIM_DEFAULT_PAGES = 64 MiB / 4 KiB = 16384 页）。
  *   旋钮是「保底/声张下限」，最终上限永远不低于 initramfs 数据页的 3 倍。
  *   `vfs.kshell.max_inodes` 行为不变（默认 VFS_KSHELL_ROOT_MAX_INODES）。 */
-inline constexpr uint64_t VFS_KSHELL_PAGE_SIZE             = 4096;
-inline constexpr uint64_t VFS_KSHELL_INITRAMFS_PAGE_FACTOR = 3;
-inline constexpr uint64_t VFS_KSHELL_ACCLAIM_DEFAULT_BYTES = 64ull << 20;  // 64 MiB
-inline constexpr uint64_t VFS_KSHELL_ACCLAIM_DEFAULT_PAGES =
+inline constexpr u64 VFS_KSHELL_PAGE_SIZE             = 4096;
+inline constexpr u64 VFS_KSHELL_INITRAMFS_PAGE_FACTOR = 3;
+inline constexpr u64 VFS_KSHELL_ACCLAIM_DEFAULT_BYTES = 64ull << 20;  // 64 MiB
+inline constexpr u64 VFS_KSHELL_ACCLAIM_DEFAULT_PAGES =
     VFS_KSHELL_ACCLAIM_DEFAULT_BYTES / VFS_KSHELL_PAGE_SIZE;              // 16384
-inline constexpr uint64_t VFS_KSHELL_ROOT_MAX_INODES       = 512;
+inline constexpr u64 VFS_KSHELL_ROOT_MAX_INODES       = 512;
 
 /* ── 0.2.1 Phase B2：root 与 stdio 两阶段拆分 ─────────────────────────
  * root 阶段前移到 kernel_start（BSP 单线程、资产/FPA/堆就绪之后、AP bring-up
@@ -76,4 +76,4 @@ vfs_view_t* vfs_kshell_view_borrow();
 
 /* 当前 kshell_view 根的上限（来自 boot.cfg 或编译期默认）。
  * 未初始化 / out 为 null → false。 */
-bool vfs_kshell_view_limits(uint64_t* max_pages, uint64_t* max_inodes);
+bool vfs_kshell_view_limits(u64* max_pages, u64* max_inodes);

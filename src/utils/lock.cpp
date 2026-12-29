@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "util/lock.h"
 #include "arch/x86_64/cpuid_intel.h"
 static inline void cpu_relax()
@@ -10,9 +11,9 @@ static inline void cpu_relax()
         __asm__ __volatile__("" ::: "memory");
 #endif
 }
-static inline uint64_t read_rflags()
+static inline u64 read_rflags()
 {
-    uint64_t rflags;
+    u64 rflags;
     asm volatile("pushfq; popq %0" : "=r"(rflags) :: "memory");
     return rflags;
 }

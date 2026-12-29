@@ -33,7 +33,7 @@
  * ──────────────────────────────────────────────────────────────────────── */
 
 #include <new>   /* ::operator new / ::operator delete（chunk 记录） */
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <cerrno>
 
 #include "vfs/private_file.h"
@@ -75,7 +75,7 @@ void private_file_finalize(private_file_t* pf)
     inode_t* src = pf->source_inode;
     /* P2 断言：pending 表与 orphan_borrowed 必须在最终销毁前同时收口；
      * 违反说明漏退休/计数错，fail-closed 带诊断，绝不静默丢弃表项。 */
-    const uint64_t pending_n = pf->pending_borrowed.nr_entries();
+    const u64 pending_n = pf->pending_borrowed.nr_entries();
     if (pending_n != 0 || pf->orphan_borrowed != 0) {
         panic_v2(nullptr,
                  "private_file_finalize invariant violated: host=%p "
@@ -99,10 +99,10 @@ void private_file_finalize(private_file_t* pf)
 
 struct pf_release_batch {
     chunk* chunks[kReleaseBatch];
-    uint64_t keys[kReleaseBatch];
+    u64 keys[kReleaseBatch];
     chunk* borrow_now[kReleaseBatch];
     chunk* release_now[kReleaseBatch];
-    uint64_t release_keys[kReleaseBatch];
+    u64 release_keys[kReleaseBatch];
     unsigned n = 0, bn = 0, rn = 0;
     bool saw_busy = false;
     bool pending_err = false;
@@ -119,7 +119,7 @@ void pf_release_detach_batch_locked(private_file_t* pf, pf_release_batch* b)
     spinlock_interrupt_about_guard g(pf->host.lock);
     chunk* cand[kReleaseBatch];
     unsigned cn = 0;
-    pf->tree.pages.for_each([&](uint64_t key, chunk& c) {
+    pf->tree.pages.for_each([&](u64 key, chunk& c) {
         if (cn >= kReleaseBatch) return false;
         if (c.state() != ummu::chunk_state::borrowed && chunk_is_busy(c)) {
             b->saw_busy = true;
@@ -276,13 +276,13 @@ void private_file_release(content_host_t* h)
                  * 会永久滞留宿主、source inode 引用与未归还的 swap 槽（WIP
                  * 缺陷）。按 inode 销毁公共不变量 fail-fast：先复位状态再带
                  * 诊断 panic，绝不静默滞留。 */
-                uint64_t entries = 0;
-                uint32_t orphans = 0;
+                u64 entries = 0;
+                u32 orphans = 0;
                 {
                     spinlock_interrupt_about_guard g(h->lock);
                     pf->release_active = false;
                     orphans = pf->orphan_borrowed;
-                    pf->tree.pages.for_each([&](uint64_t, chunk&) {
+                    pf->tree.pages.for_each([&](u64, chunk&) {
                         ++entries;
                         return true;
                     });
@@ -299,11 +299,11 @@ void private_file_release(content_host_t* h)
             }
         }
         if (b.saw_busy) {
-            uint64_t busy_off = 0;
+            u64 busy_off = 0;
             bool has_busy = false;
             {
                 spinlock_interrupt_about_guard g(h->lock);
-                pf->tree.pages.for_each([&](uint64_t off, chunk& c) {
+                pf->tree.pages.for_each([&](u64 off, chunk& c) {
                     if (!chunk_is_busy(c)) return true;
                     busy_off = off;
                     has_busy = true;
@@ -315,13 +315,13 @@ void private_file_release(content_host_t* h)
             if (wr < 0) {
                 /* 同 dispose 失败：无法在此上下文等待/重试，归零后无主。
                  * 复位状态并带诊断 fail-fast，不静默滞留。 */
-                uint64_t entries = 0;
-                uint32_t orphans = 0;
+                u64 entries = 0;
+                u32 orphans = 0;
                 {
                     spinlock_interrupt_about_guard g(h->lock);
                     pf->release_active = false;
                     orphans = pf->orphan_borrowed;
-                    pf->tree.pages.for_each([&](uint64_t, chunk&) {
+                    pf->tree.pages.for_each([&](u64, chunk&) {
                         ++entries;
                         return true;
                     });
@@ -361,7 +361,7 @@ void private_file_release(content_host_t* h)
     if (finalize) private_file_finalize(pf);
 }
 
-int private_file_mem_wiring(content_host_t* h, uint32_t budget_pages,
+int private_file_mem_wiring(content_host_t* h, u32 budget_pages,
                             content_mem_wiring_result* out)
 {
     if (h == nullptr || h->klass != CONTENT_PRIVATE_FILE) return -EINVAL;
@@ -413,7 +413,7 @@ int vfs_private_file_create(inode_t* src, const private_file_window& win,
      * 越 EOF 页由 chunk_load_or_found 在缺页时拒绝并走 kill 口径。
      * ELF_TAIL 与 file_bytes>0 保持既有「source_off+file_bytes <= i_size」约束。 */
     if (!(mode == PRIVATE_FILE_USER_MAP && win.file_bytes == 0)) {
-        uint64_t src_size = 0;
+        u64 src_size = 0;
         {
             spinlock_interrupt_about_guard g(src->i_lock);
             src_size = src->i_size;
@@ -437,7 +437,7 @@ int vfs_private_file_create(inode_t* src, const private_file_window& win,
     pf->host.klass       = CONTENT_PRIVATE_FILE;
     pf->host.page_state  = page_state_t::user_anonymous;
     pf->host.ops         = vfs_private_file_host_ops();
-    pf->tree.klass       = static_cast<uint8_t>(CONTENT_PRIVATE_FILE);
+    pf->tree.klass       = static_cast<u8>(CONTENT_PRIVATE_FILE);
     pf->tree.host        = &pf->host;
     /* RAM 背衬（私有写段/owned 页）→ swapout；publish 前定值。 */
     pf->tree.reclaim_policy = CONTENT_RECLAIM_SWAPOUT;

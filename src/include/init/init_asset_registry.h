@@ -1,4 +1,5 @@
 #pragma once
+#include "abi/base_types.h"
 #include "abi/boot.h"
 #include "abi/asset_route.h"
 #include "lib/Ktemplats.h"
@@ -54,4 +55,4 @@ extern init_asset_registry_t* g_asset_registry;
 // 路由 = arg1 查【唯一通用表】abi/asset_route.h，blob 类型的大小看路由 desc_size，
 // 缺失时看 arg2（hex）。
 // 未知路由 / data 空 / blob 缺大小 → 返回 0。
-uint64_t asset_desc_size(const asset_entry_t& entry);
+u64 asset_desc_size(const asset_entry_t& entry);

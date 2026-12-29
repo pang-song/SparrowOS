@@ -1,4 +1,5 @@
 #pragma once
+#include "abi/base_types.h"
 #include <abi/boot.h>
 #include <abi/src_loc.h>
 
@@ -50,4 +51,4 @@
 //                  窗口），kernel 侧一切物理访问 = window_vbase + pa
 // 本函数第一件事即把 window_vbase 写进 main_window_vbase（PHYACC_VA 就绪），
 // 之后读包/读资产全程走 VA；"包是 PA"的旧假设已废除。
-extern "C" void exec_env_prepare(init_to_kernel_header_v2* pkg_va, uint64_t window_vbase);
+extern "C" void exec_env_prepare(init_to_kernel_header_v2* pkg_va, u64 window_vbase);

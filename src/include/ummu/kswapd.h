@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 
 /*
  * ummu/kswapd.h — 架构无关 kswapd（0.2.3 阶段 7，R4）
@@ -22,12 +22,12 @@
 
 struct kswapd_stats {
     bool     running = false;
-    uint64_t wakeups = 0;          /* 低水位唤醒次数 */
-    uint64_t rounds = 0;           /* shrink cycle 次数 */
-    uint64_t batches = 0;          /* 树扫描 batch 数 */
-    uint64_t host_calls = 0;       /* 调 mem_wiring 的宿主次数 */
-    uint64_t reclaimed_pages = 0;  /* mem_wiring 报告回收的 4K 页累计 */
-    uint64_t empty_skips = 0;      /* 空转树跳过次数 */
+    u64 wakeups = 0;          /* 低水位唤醒次数 */
+    u64 rounds = 0;           /* shrink cycle 次数 */
+    u64 batches = 0;          /* 树扫描 batch 数 */
+    u64 host_calls = 0;       /* 调 mem_wiring 的宿主次数 */
+    u64 reclaimed_pages = 0;  /* mem_wiring 报告回收的 4K 页累计 */
+    u64 empty_skips = 0;      /* 空转树跳过次数 */
 };
 
 /* 幂等启动 kswapd 内核线程；返回 0 已启动/已运行，负 errno 失败（可重试）。

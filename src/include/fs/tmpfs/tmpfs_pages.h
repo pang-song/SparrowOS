@@ -29,21 +29,21 @@
  * 不打印。`inode_ops::truncate` 直接指向 `tmpfs_truncate`。
  * ──────────────────────────────────────────────────────────────────────── */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 struct inode_t;
 struct chunk;
 
 /* 返回实际读到的字节数（≤ len）；EOF / len==0 → 0；失败 → -errno。 */
-int64_t tmpfs_pages_read(inode_t* ino, uint64_t off, void* kbuf, uint64_t len);
+i64 tmpfs_pages_read(inode_t* ino, u64 off, void* kbuf, u64 len);
 
 /* 返回写入的字节数（== len）；失败 → -errno（-EISDIR / -ENOSPC / -ENOMEM /
  * -EFBIG / -EINVAL）。ENOSPC 在写任何字节之前判定（预算预扫）。 */
-int64_t tmpfs_pages_write(inode_t* ino, uint64_t off, const void* kbuf,
-                          uint64_t len);
+i64 tmpfs_pages_write(inode_t* ino, u64 off, const void* kbuf,
+                          u64 len);
 
 /* 0 / -errno（-EISDIR）。缩小释放整页并零化尾页（I9）；扩大只改 i_size。 */
-int tmpfs_truncate(inode_t* ino, uint64_t new_size);
+int tmpfs_truncate(inode_t* ino, u64 new_size);
 
 /* M6-1：预分配 / 打洞（§5.2）。
  *   · mode == 0            → 补齐 [off, off+len) 的缺失页（清零），已有页不动，
@@ -53,7 +53,7 @@ int tmpfs_truncate(inode_t* ino, uint64_t new_size);
  *   · 其余 mode / PUNCH 不带 KEEP_SIZE → -EOPNOTSUPP。
  * len == 0 → -EINVAL；off+len 溢出 → -EFBIG；目录 → -EISDIR。
  * ENOSPC 在分配任何页之前按「缺失页数 vs max_pages - nr_pages」一次判定。 */
-int tmpfs_fallocate(inode_t* ino, uint32_t mode, uint64_t off, uint64_t len);
+int tmpfs_fallocate(inode_t* ino, u32 mode, u64 off, u64 len);
 
 /* inode 销毁前释放全部 chunk（帧 + 记录 + nr_pages 计费）并收口页树。
  * 统一收口入口（2026-12-22 inode 销毁公共不变量，vfs_types.h）：
@@ -67,7 +67,7 @@ int tmpfs_fallocate(inode_t* ino, uint32_t mode, uint64_t off, uint64_t len);
  *     pin/borrow/busy 残留未清返回 -EBUSY；*out_remaining（非空）写入残留
  *     条目数。调用方不得持 host.lock/i_lock/sb->s_lock；线程态应 IF=1。
  *   · 销毁路径（tmpfs_destroy_inode）据返回与残留校验 fail-fast（panic_v2）。 */
-int tmpfs_pages_release_all(inode_t* ino, uint64_t* out_remaining = nullptr);
+int tmpfs_pages_release_all(inode_t* ino, u64* out_remaining = nullptr);
 
 /* ── H-2：inode_ops 读接口回调（D6 / §5.6.3）──
  *   · tmpfs_read_kernel：无副作用区间读（loader / private_file 播种源读）。
@@ -75,8 +75,8 @@ int tmpfs_pages_release_all(inode_t* ino, uint64_t* out_remaining = nullptr);
  *     命中非 RESIDENT（SWAPPED 等）暂返回错误（TODO H-6 swap-in）；洞直接
  *     填 0，不建页/不插树/不动 nr_pages；不改 atime/时间戳。返回实际读到
  *     的字节数（0..min(len, size-off)）或负 errno。 */
-int64_t tmpfs_read_kernel(inode_t* ino, uint64_t off, void* kbuf,
-                          uint64_t len);
+i64 tmpfs_read_kernel(inode_t* ino, u64 off, void* kbuf,
+                          u64 len);
 
 /* ── H-3：inode_ops::page_miss_alloc 回调（D11 / §5.4 / §7.3）──
  * Inode host 页缓存 miss 时调用：与 write / fallocate 共用公共 chunk helper，
@@ -84,11 +84,11 @@ int64_t tmpfs_read_kernel(inode_t* ino, uint64_t off, void* kbuf,
  * 插入前复核 `page_off < i_size`（与 truncate 缩小收敛）。
  * 成功返回已 pin 的 RESIDENT chunk（*out_errno = 0）；失败返回 nullptr 并写
  * 负 errno（-ENOSPC / -ENOMEM / -EIO / -ERANGE / -EINVAL / -EISDIR）。 */
-chunk* tmpfs_page_miss_alloc(inode_t* ino, uint64_t page_off, int* out_errno);
+chunk* tmpfs_page_miss_alloc(inode_t* ino, u64 page_off, int* out_errno);
 
 /* ── 4 个 OS 钩子 ──
  * kernel 实现见 pages_kernel.cpp；宿主单测提供桩。pages.cpp 只依赖这 4 个符号。 */
-extern "C" uint64_t tmpfs_frame_alloc();               /* 返回 paddr；0 = 失败 */
-extern "C" void     tmpfs_frame_free(uint64_t paddr);
-extern "C" void*    tmpfs_frame_map(uint64_t paddr);   /* 可直接读写该帧的 VA */
-extern "C" uint64_t tmpfs_time_us();                   /* 当前时间（微秒）；0 = 无时基 */
+extern "C" u64 tmpfs_frame_alloc();               /* 返回 paddr；0 = 失败 */
+extern "C" void     tmpfs_frame_free(u64 paddr);
+extern "C" void*    tmpfs_frame_map(u64 paddr);   /* 可直接读写该帧的 VA */
+extern "C" u64 tmpfs_time_us();                   /* 当前时间（微秒）；0 = 无时基 */

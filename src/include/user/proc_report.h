@@ -15,7 +15,7 @@
  *   · dump_std_file 可以在收尸之后调用（tmpfs 文件按 tid 持久保留）。
  * ════════════════════════════════════════════════════════════════════════ */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 struct process;
 struct vfs_view_t;
@@ -28,15 +28,15 @@ void proc_report_dump_std_file(exec_log_slice& out, const char* tag,
 
 /* 终止原因（exited / fault 现场）。必须在 release 之前调用。 */
 void proc_report_termination(exec_log_slice& out, const char* tag,
-                             uint64_t tid, const process* p);
+                             u64 tid, const process* p);
 
 /* 观测账本（syscall / rdtsc / pf / nr 位图 / anon 页）。release 之前调用。 */
-void proc_report_obs(exec_log_slice& out, const char* tag, uint64_t tid,
+void proc_report_obs(exec_log_slice& out, const char* tag, u64 tid,
                      const process* p);
 
 /* task 时间桶累计。release 之前调用。 */
 void proc_report_task_time_bank(exec_log_slice& out, const char* tag,
-                                uint64_t tid);
+                                u64 tid);
 
 /* 逐线程状态快照（process::threads 链）。release 之前调用。 */
 void proc_report_threads(exec_log_slice& out, const char* tag, process* p);

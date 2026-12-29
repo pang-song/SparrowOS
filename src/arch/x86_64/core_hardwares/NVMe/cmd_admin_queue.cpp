@@ -4,14 +4,15 @@
  * 纯函数：只写字面字段，不做校验、不碰控制器。
  * 三端共用（kernel.elf / init.elf / panic.elf）。
  */
+#include "abi/base_types.h"
 #include "arch/x86_64/core_hardwares/NVMe/cmd_build.h"
 
 namespace NVMe {
 namespace cmd {
 
 NVMe::command::submit_command_common create_io_cq(
-    uint16_t qid, uint16_t entries, bool interrupts_enabled, uint16_t iv,
-    uint64_t prp1)
+    u16 qid, u16 entries, bool interrupts_enabled, u16 iv,
+    u64 prp1)
 {
     NVMe::command::submit_command_common cmd{};
     cmd.fiedls.opcode = NVMe::command::admin_opcode::CREATE_IO_COMPLETION_QUEUE;
@@ -19,8 +20,8 @@ NVMe::command::submit_command_common create_io_cq(
     cmd.fiedls.DPTR1  = prp1;
 
     // CDW10：QID[15:0]，QSIZE[31:16]（0's based）
-    cmd.dwords[10] = static_cast<uint32_t>(qid) |
-                     (static_cast<uint32_t>(entries - 1u) << 16);
+    cmd.dwords[10] = static_cast<u32>(qid) |
+                     (static_cast<u32>(entries - 1u) << 16);
 
     // CDW11：PC=1（内存物理连续），IEN，IV
     create_cq_cdw11_t cdw11{};
@@ -32,16 +33,16 @@ NVMe::command::submit_command_common create_io_cq(
 }
 
 NVMe::command::submit_command_common create_io_sq(
-    uint16_t qid, uint16_t entries, uint16_t cqid, uint8_t qprio,
-    uint64_t prp1)
+    u16 qid, u16 entries, u16 cqid, u8 qprio,
+    u64 prp1)
 {
     NVMe::command::submit_command_common cmd{};
     cmd.fiedls.opcode = NVMe::command::admin_opcode::CREATE_IO_SUBMISSION_QUEUE;
     cmd.fiedls.nsid   = 0;   // reserved
     cmd.fiedls.DPTR1  = prp1;
 
-    cmd.dwords[10] = static_cast<uint32_t>(qid) |
-                     (static_cast<uint32_t>(entries - 1u) << 16);
+    cmd.dwords[10] = static_cast<u32>(qid) |
+                     (static_cast<u32>(entries - 1u) << 16);
 
     // CDW11：PC=1，QPRIO，CQID
     create_sq_cdw11_t cdw11{};
@@ -52,21 +53,21 @@ NVMe::command::submit_command_common create_io_sq(
     return cmd;
 }
 
-NVMe::command::submit_command_common delete_io_sq(uint16_t qid)
+NVMe::command::submit_command_common delete_io_sq(u16 qid)
 {
     NVMe::command::submit_command_common cmd{};
     cmd.fiedls.opcode = NVMe::command::admin_opcode::DELETE_IO_SUBMISSION_QUEUE;
     cmd.fiedls.nsid   = 0;   // reserved
-    cmd.dwords[10]    = static_cast<uint32_t>(qid);
+    cmd.dwords[10]    = static_cast<u32>(qid);
     return cmd;
 }
 
-NVMe::command::submit_command_common delete_io_cq(uint16_t qid)
+NVMe::command::submit_command_common delete_io_cq(u16 qid)
 {
     NVMe::command::submit_command_common cmd{};
     cmd.fiedls.opcode = NVMe::command::admin_opcode::DELETE_IO_COMPLETION_QUEUE;
     cmd.fiedls.nsid   = 0;   // reserved
-    cmd.dwords[10]    = static_cast<uint32_t>(qid);
+    cmd.dwords[10]    = static_cast<u32>(qid);
     return cmd;
 }
 

@@ -11,6 +11,7 @@
  *
  * 真正的命令构造、PRP、门铃、轮询在 nvme_controller.cpp；这里不碰寄存器。
  */
+#include "abi/base_types.h"
 #include "init/core_hardwares/nvme/nvme_controller.h"
 #include "init/core_hardwares/nvme/nvme_hw_contract.h"
 
@@ -18,16 +19,16 @@ namespace nvme {
 
 namespace {
 
-constexpr uint32_t NLB_MAX_BLOCKS = 65536u;          // READ/WRITE 的 16-bit NLB 上限
-constexpr uint64_t DSM_MAX_BLOCKS = 0xFFFFFFFFull;   // DSM Length 是 32-bit 0's based
+constexpr u32 NLB_MAX_BLOCKS = 65536u;          // READ/WRITE 的 16-bit NLB 上限
+constexpr u64 DSM_MAX_BLOCKS = 0xFFFFFFFFull;   // DSM Length 是 32-bit 0's based
 
 } // namespace
 
 /// 把不限长度的请求切成单命令能装下的片，逐片调用 controller 的单命令出口。
-static blk::result slice_io(controller* owner, uint32_t nsid,
-                            uint32_t block_bytes, uint64_t block_count,
-                            uint32_t align, uint64_t max_bytes, bool is_write,
-                            uint64_t lba, uint64_t count, uint64_t pa)
+static blk::result slice_io(controller* owner, u32 nsid,
+                            u32 block_bytes, u64 block_count,
+                            u32 align, u64 max_bytes, bool is_write,
+                            u64 lba, u64 count, u64 pa)
 {
     if (count == 0) {
         return blk::result();
@@ -38,39 +39,39 @@ static blk::result slice_io(controller* owner, uint32_t nsid,
     if (lba >= block_count || count > block_count - lba) {
         return blk::result(blk::status::out_of_range);
     }
-    if ((pa & (static_cast<uint64_t>(align) - 1ull)) != 0) {
+    if ((pa & (static_cast<u64>(align) - 1ull)) != 0) {
         return blk::result(blk::status::bad_param);
     }
     if (count > (~0ull) / block_bytes) {
         return blk::result(blk::status::out_of_range);
     }
 
-    const uint64_t bytes = count * block_bytes;
-    if ((bytes & (static_cast<uint64_t>(align) - 1ull)) != 0) {
+    const u64 bytes = count * block_bytes;
+    if ((bytes & (static_cast<u64>(align) - 1ull)) != 0) {
         return blk::result(blk::status::bad_param);
     }
 
     if (max_bytes == 0) {
         return blk::result(blk::status::no_resource);
     }
-    uint64_t max_blocks = max_bytes / block_bytes;
+    u64 max_blocks = max_bytes / block_bytes;
     if (max_blocks > NLB_MAX_BLOCKS) {
         max_blocks = NLB_MAX_BLOCKS;
     }
     if (block_bytes < align) {
         // 让每片的字节数仍是 align 的整数倍（例如 512B 扇区 + 4K MPS）。
-        const uint64_t gran = static_cast<uint64_t>(align) / block_bytes;
+        const u64 gran = static_cast<u64>(align) / block_bytes;
         max_blocks -= max_blocks % gran;
     }
     if (max_blocks == 0) {
         return blk::result(blk::status::no_resource);
     }
 
-    uint64_t remaining = count;
-    uint64_t cur_lba = lba;
-    uint64_t cur_pa = pa;
+    u64 remaining = count;
+    u64 cur_lba = lba;
+    u64 cur_pa = pa;
     while (remaining != 0) {
-        const uint32_t n = static_cast<uint32_t>(
+        const u32 n = static_cast<u32>(
             remaining < max_blocks ? remaining : max_blocks);
         const blk::result r = is_write
             ? owner->write(nsid, block_bytes, cur_lba, n, cur_pa)
@@ -80,12 +81,12 @@ static blk::result slice_io(controller* owner, uint32_t nsid,
         }
         remaining -= n;
         cur_lba += n;
-        cur_pa += static_cast<uint64_t>(n) * block_bytes;
+        cur_pa += static_cast<u64>(n) * block_bytes;
     }
     return blk::result();
 }
 
-blk::result namespace_device::read(uint64_t lba, uint64_t count, uint64_t pa)
+blk::result namespace_device::read(u64 lba, u64 count, u64 pa)
 {
     if (count == 0) {
         return blk::result();
@@ -97,7 +98,7 @@ blk::result namespace_device::read(uint64_t lba, uint64_t count, uint64_t pa)
                     dma_alignment_, max_transfer_bytes_, false, lba, count, pa);
 }
 
-blk::result namespace_device::write(uint64_t lba, uint64_t count, uint64_t pa)
+blk::result namespace_device::write(u64 lba, u64 count, u64 pa)
 {
     if (count == 0) {
         return blk::result();
@@ -117,7 +118,7 @@ blk::result namespace_device::flush()
     return owner_->flush(nsid_);
 }
 
-blk::result namespace_device::discard(uint64_t lba, uint64_t count)
+blk::result namespace_device::discard(u64 lba, u64 count)
 {
     if (count == 0) {
         return blk::result();
@@ -132,10 +133,10 @@ blk::result namespace_device::discard(uint64_t lba, uint64_t count)
         return blk::result(blk::status::out_of_range);
     }
 
-    uint64_t remaining = count;
-    uint64_t cur_lba = lba;
+    u64 remaining = count;
+    u64 cur_lba = lba;
     while (remaining != 0) {
-        const uint32_t n = static_cast<uint32_t>(
+        const u32 n = static_cast<u32>(
             remaining < DSM_MAX_BLOCKS ? remaining : DSM_MAX_BLOCKS);
         const blk::result r = owner_->discard(nsid_, cur_lba, n);
         if (!r.ok()) {
@@ -147,7 +148,7 @@ blk::result namespace_device::discard(uint64_t lba, uint64_t count)
     return blk::result();
 }
 
-blk::result namespace_device::write_zeroes(uint64_t lba, uint64_t count)
+blk::result namespace_device::write_zeroes(u64 lba, u64 count)
 {
     if (count == 0) {
         return blk::result();
@@ -162,10 +163,10 @@ blk::result namespace_device::write_zeroes(uint64_t lba, uint64_t count)
         return blk::result(blk::status::out_of_range);
     }
 
-    uint64_t remaining = count;
-    uint64_t cur_lba = lba;
+    u64 remaining = count;
+    u64 cur_lba = lba;
     while (remaining != 0) {
-        const uint32_t n = static_cast<uint32_t>(
+        const u32 n = static_cast<u32>(
             remaining < NLB_MAX_BLOCKS ? remaining : NLB_MAX_BLOCKS);
         const blk::result r = owner_->write_zeroes(nsid_, cur_lba, n);
         if (!r.ok()) {

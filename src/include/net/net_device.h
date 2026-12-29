@@ -36,7 +36,7 @@
  *   · `send_frame_async` / `tx_wait_on` / `rx_start` / `rx_stop` 是线程
  *     上下文接口（可睡眠），禁止在 ISR / panic 路径调用。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "abi/src_loc.h"          // loc_code_t / SRC_LOC()
 #include "memory/memory_base.h"   // phyaddr_t
@@ -44,7 +44,7 @@
 namespace net {
 
 /// 链路状态。数值 0 = 未知，便于零初始化。
-enum class link_state_t : uint8_t {
+enum class link_state_t : u8 {
     unknown = 0,
     down,
     up,
@@ -54,7 +54,7 @@ enum class link_state_t : uint8_t {
  * 五类 EtherType（两驱动共用）。
  * VLAN 一律剥到内层再归类；`other` 是兜底桶，不是错误。
  */
-enum class rx_class_t : uint8_t {
+enum class rx_class_t : u8 {
     arp = 0,
     ipv4,
     ipv6,
@@ -64,7 +64,7 @@ enum class rx_class_t : uint8_t {
 };
 
 /// 分类桶数量（`unhandled[]` 的长度来源，不写魔法数）。
-inline constexpr uint32_t kRxClassCount = static_cast<uint32_t>(rx_class_t::count);
+inline constexpr u32 kRxClassCount = static_cast<u32>(rx_class_t::count);
 
 /**
  * 一帧的只读视图。
@@ -74,21 +74,21 @@ inline constexpr uint32_t kRxClassCount = static_cast<uint32_t>(rx_class_t::coun
  *     描述符，下一帧随时可能覆盖同一块 DMA 缓冲；要留存必须自己拷。
  */
 struct rx_frame_view_t {
-    const uint8_t* data;      ///< 14 B 以太头起；回调返回后失效
-    uint16_t       len;       ///< 不含 FCS
-    uint16_t       ethertype; ///< VLAN 已剥到内层
-    uint16_t       vlan_tci;  ///< 有标签时有效
-    uint8_t        flags;     ///< bit0 = 有 VLAN
+    const u8* data;      ///< 14 B 以太头起；回调返回后失效
+    u16       len;       ///< 不含 FCS
+    u16       ethertype; ///< VLAN 已剥到内层
+    u16       vlan_tci;  ///< 有标签时有效
+    u8        flags;     ///< bit0 = 有 VLAN
 };
 
 /// `deliver` 返回值：本次投递真的取走并唤醒了前端等待者。
 /// 驱动见到它就把 `TOKEN_FLAG_MASK_TOKEN_SCHEDULE` 并进 ISR 返回值。
-inline constexpr uint32_t kRxSinkWoke = 1u << 0;
+inline constexpr u32 kRxSinkWoke = 1u << 0;
 
 /// 单类别单消费者。要多消费者就在 deliver 内部再分发，驱动不管。
 struct rx_sink_ops {
     /// 投递一帧（ISR 上下文）。返回 `kRxSinkWoke` 表示唤醒了消费者。
-    uint32_t (*deliver)(void* ctx, const rx_frame_view_t* f);
+    u32 (*deliver)(void* ctx, const rx_frame_view_t* f);
     /// `rx_stop()` 时调用：叫醒本前端所有等待者（可为 nullptr）。
     void (*quiesce)(void* ctx);
 };
@@ -99,7 +99,7 @@ struct rx_sink_ops {
  */
 struct frame_descriptor_t {
     phyaddr_t frame_base;   ///< 从 14 B 以太头开始的**物理**地址
-    uint16_t  len;          ///< 含 14 B 头、**不含** FCS
+    u16  len;          ///< 含 14 B 头、**不含** FCS
 };
 
 /**
@@ -127,10 +127,10 @@ public:
     virtual bool ready() const = 0;
 
     /// 站 MAC（6 字节）。返回 false = 缓存尚无效（还没成功 online）。
-    virtual bool station_mac(uint8_t out[6]) const = 0;
+    virtual bool station_mac(u8 out[6]) const = 0;
 
     virtual bool   link_up() const = 0;
-    virtual uint32_t link_speed_mbps() const = 0;
+    virtual u32 link_speed_mbps() const = 0;
     virtual bool   link_full_duplex() const = 0;
 
     // ── RX ──────────────────────────────────────────────────────
@@ -171,8 +171,8 @@ public:
      * 环与 `*out_wait_token` 保持不变；成功返回 0 之后才可等待。
      */
     virtual loc_code_t send_frame_async(frame_descriptor_t* desc_arr,
-                                        uint16_t descs_count,
-                                        uint64_t* out_wait_token) = 0;
+                                        u16 descs_count,
+                                        u64* out_wait_token) = 0;
 
     /**
      * 等待 handle 对应的批次完成。真阻塞（无超时出口）：
@@ -180,10 +180,10 @@ public:
      *   返回 SRC_LOC = 参数非法，或 phase 已离开 ready（说明被 offline
      *                  放弃，不是成功）。
      */
-    virtual loc_code_t tx_wait_on(uint64_t wait_token) = 0;
+    virtual loc_code_t tx_wait_on(u64 wait_token) = 0;
 
     /// 当前可用 TX 槽数（已扣掉留空那一个）。诊断用。
-    virtual uint16_t tx_free_slots() = 0;
+    virtual u16 tx_free_slots() = 0;
 };
 
 }  // namespace net

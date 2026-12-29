@@ -19,6 +19,7 @@
 //   单行格式非法/超长/表满 → 跳过该行、保留已解析的可容纳部分，并在
 //   结尾用一条 WARNING 汇总被拒行数（避免大文件刷屏），不阻塞 kshell。
 // ════════════════════════════════════════════════════════════════
+#include "abi/base_types.h"
 #include "shell/kshell_env.h"
 #include <cerrno>
 
@@ -50,9 +51,9 @@ bool copy_token(const token_t& tk, char* dst, size_t cap, size_t* out_len)
     return true;
 }
 
-void seed_process_line(uint32_t line_no, const char* line, size_t len,
-                       bool overflow, uint32_t* skipped_invalid,
-                       uint32_t* skipped_too_long, uint32_t* skipped_full)
+void seed_process_line(u32 line_no, const char* line, size_t len,
+                       bool overflow, u32* skipped_invalid,
+                       u32* skipped_too_long, u32* skipped_full)
 {
     if (overflow) {
         ++(*skipped_too_long);
@@ -114,24 +115,24 @@ void kshell_session_env_load()
     char   line[kshell_env::MAX_ENTRY_BYTES];
     size_t line_len = 0;
     bool   overflow = false;
-    uint32_t line_no = 0;
-    uint32_t skipped_invalid = 0;
-    uint32_t skipped_too_long = 0;
-    uint32_t skipped_full = 0;
+    u32 line_no = 0;
+    u32 skipped_invalid = 0;
+    u32 skipped_too_long = 0;
+    u32 skipped_full = 0;
     bool read_failed = false;
     int  read_rc = 0;
 
     constexpr size_t kReadChunk = 512;
     char buf[kReadChunk];
     for (;;) {
-        const int64_t n = vfs_read(f, buf, sizeof(buf));
+        const i64 n = vfs_read(f, buf, sizeof(buf));
         if (n < 0) {
             read_failed = true;
             read_rc = static_cast<int>(n);
             break;
         }
         if (n == 0) break;
-        for (int64_t i = 0; i < n; ++i) {
+        for (i64 i = 0; i < n; ++i) {
             const char ch = buf[i];
             if (ch == '\n') {
                 ++line_no;
@@ -197,7 +198,7 @@ int cmd_env(const line_t* line, exec_log_slice& out)
         return -EINVAL;
     }
     if (line->token_count == 1) {
-        for (uint32_t i = 0; i < g_session_env.count; ++i) {
+        for (u32 i = 0; i < g_session_env.count; ++i) {
             out.print(klog::level::INFO, "%s\n", g_session_env.entries[i]);
         }
         return 0;

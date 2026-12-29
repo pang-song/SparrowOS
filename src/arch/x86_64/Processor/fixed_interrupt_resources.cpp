@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "arch/x86_64/Interrupt_system/loacl_processor.h"
 #include "arch/x86_64/Interrupt_system/fixed_interrupt_vectors.h"
 #include "log/printk.h"
@@ -36,19 +37,19 @@ extern IDTEntry    global_idt[256];
 // ============================================================================
 extern "C" const IDTR global_idtr = {
     .limit = sizeof(global_idt) - 1,
-    .base  = (uint64_t)global_idt
+    .base  = (u64)global_idt
 };
 
 // ============================================================================
 // template_idt_apply_region — 将 template_idt[] 的指定区间写入 global_idt[]
 // ============================================================================
-void template_idt_apply_region(uint8_t from_vec, uint8_t to_vec)
+void template_idt_apply_region(u8 from_vec, u8 to_vec)
 {
-    for (uint16_t v = from_vec; v <= to_vec; v++) {
+    for (u16 v = from_vec; v <= to_vec; v++) {
         logical_idt* src = &template_idt[v];
         if (!src->handler)
             continue;
-        uint64_t addr = (uint64_t)src->handler;
+        u64 addr = (u64)src->handler;
         global_idt[v].offset_low    = addr & 0xFFFF;
         global_idt[v].offset_mid    = (addr >> 16) & 0xFFFF;
         global_idt[v].offset_high   = (addr >> 32) & 0xFFFFFFFF;

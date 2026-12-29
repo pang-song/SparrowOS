@@ -10,6 +10,7 @@
  * 模块总览与拆分地图见 `e1000e_kshell_internal.hpp`。
  */
 
+#include "abi/base_types.h"
 #include "e1000e_kshell_internal.hpp"
 
 #include "arch/x86_64/core_hardwares/e1000e/csr_bits.hpp"   // IMS/IMC 位
@@ -21,8 +22,8 @@ namespace {
 
 
 /// H3 `e1000e hello [cycles]`：默认 3 轮（计划 D6），上限 8（命令参数错误而非截断）。
-constexpr uint32_t kHelloDefaultCycles = 3;
-constexpr uint32_t kHelloMaxCycles     = 8;
+constexpr u32 kHelloDefaultCycles = 3;
+constexpr u32 kHelloMaxCycles     = 8;
 
 // ── H3：hello 帧（25 B 逻辑帧，不含 FCS）────────────────────────────
 //
@@ -34,8 +35,8 @@ constexpr uint32_t kHelloMaxCycles     = 8;
 // H4 不影响 hello：帧长仍固定 25 B，只是共享缓冲从 4 KiB 抬到 16 KiB。
 // `TCTL.PSP` 已置位 → 硬件补到 60 B；描述符 `IFCS` → 硬件加 FCS。
 // 缓冲区**复用** `ensure_frame_buffer()` 那一块（g_frame_pa），不另开缓存。
-constexpr uint16_t kHelloFrameBytes   = 25;
-constexpr uint32_t kHelloPayloadBytes = 11;
+constexpr u16 kHelloFrameBytes   = 25;
+constexpr u32 kHelloPayloadBytes = 11;
 /// 11 B 正文 + NUL：帧里只拷前 11 字节（契约要求无 NUL），日志用 `%s`。
 constexpr char kHelloPayloadText[] = "Hello,World";
 static_assert(sizeof(kHelloPayloadText) - 1 == kHelloPayloadBytes,
@@ -43,22 +44,22 @@ static_assert(sizeof(kHelloPayloadText) - 1 == kHelloPayloadBytes,
 static_assert(14 + kHelloPayloadBytes == kHelloFrameBytes,
               "hello frame = 14 B header + payload (no FCS)");
 
-bool build_hello_frame(const uint8_t mac[6], uint16_t* len_out)
+bool build_hello_frame(const u8 mac[6], u16* len_out)
 {
     if (mac == nullptr || len_out == nullptr)
         return false;
     if (!ensure_frame_buffer(kHelloFrameBytes) || g_frame_va == nullptr)
         return false;
 
-    uint8_t* f = g_frame_va;
-    for (uint32_t i = 0; i < 6; ++i)
+    u8* f = g_frame_va;
+    for (u32 i = 0; i < 6; ++i)
         f[i] = 0xFF;                          // dst：广播
-    for (uint32_t i = 0; i < 6; ++i)
+    for (u32 i = 0; i < 6; ++i)
         f[6 + i] = mac[i];                    // src：RAR0
     f[12] = 0x88;                             // ethertype 高字节先写
     f[13] = 0xB5;
-    for (uint32_t i = 0; i < kHelloPayloadBytes; ++i)
-        f[14 + i] = static_cast<uint8_t>(kHelloPayloadText[i]);
+    for (u32 i = 0; i < kHelloPayloadBytes; ++i)
+        f[14 + i] = static_cast<u8>(kHelloPayloadText[i]);
 
     *len_out = kHelloFrameBytes;
     return true;
@@ -81,7 +82,7 @@ bool build_hello_frame(const uint8_t mac[6], uint16_t* len_out)
 void* hello_body(void*)
 {
     const job_snapshot_t snap = job_snapshot();
-    const uint32_t cycles = snap.n;
+    const u32 cycles = snap.n;
 
     job_note(klog::level::INFO, "[e1000e] hello_body: enter cycles=%u\n",
              (unsigned)cycles);
@@ -94,18 +95,18 @@ void* hello_body(void*)
                      "[e1000e] hello: probe failed phase=%s dev=%04x:%04x\n",
                      phase_name(g_dev->phase()),
                      (unsigned)g_dev->vendor_id(), (unsigned)g_dev->device_id());
-            job_finish(job_kind_t::hello, snap.id, (uint64_t)prc);
+            job_finish(job_kind_t::hello, snap.id, (u64)prc);
             return nullptr;
         }
     }
 
     // ② src MAC：tx_setup 成功时缓存的 RAR0（与 `e1000e phy` 同一解包口径）。
-    uint8_t mac[6];
+    u8 mac[6];
     if (!g_dev->station_mac(mac)) {
         job_note(klog::level::ERROR,
                  "[e1000e] hello: station MAC unavailable (RAR0 not cached, "
                  "phase=%s)\n", phase_name(g_dev->phase()));
-        job_finish(job_kind_t::hello, snap.id, (uint64_t)SRC_LOC());
+        job_finish(job_kind_t::hello, snap.id, (u64)SRC_LOC());
         return nullptr;
     }
     job_note(klog::level::INFO,
@@ -128,13 +129,13 @@ void* hello_body(void*)
     }
 
     // ③ cycles 轮：每轮一帧、一条 sent 行。
-    for (uint32_t c = 1; c <= cycles; ++c) {
-        uint16_t len = 0;
+    for (u32 c = 1; c <= cycles; ++c) {
+        u16 len = 0;
         if (!build_hello_frame(mac, &len)) {
             job_note(klog::level::ERROR,
                      "[e1000e] hello: frame DMA buffer unavailable (cycle %u/%u)\n",
                      (unsigned)c, (unsigned)cycles);
-            job_finish(job_kind_t::hello, snap.id, (uint64_t)SRC_LOC());
+            job_finish(job_kind_t::hello, snap.id, (u64)SRC_LOC());
             return nullptr;
         }
 
@@ -142,7 +143,7 @@ void* hello_body(void*)
         desc.frame_base = g_frame_pa;
         desc.len        = len;
 
-        uint64_t handle = 0;
+        u64 handle = 0;
         const loc_code_t src = g_dev->send_frame_async(&desc, 1, &handle);
         if (src != 0) {
             job_note(klog::level::ERROR,
@@ -151,7 +152,7 @@ void* hello_body(void*)
                      (unsigned)c, (unsigned)cycles,
                      phase_name(g_dev->phase()),
                      (unsigned)g_dev->tx_free_slots());
-            job_finish(job_kind_t::hello, snap.id, (uint64_t)src);
+            job_finish(job_kind_t::hello, snap.id, (u64)src);
             return nullptr;
         }
 
@@ -162,7 +163,7 @@ void* hello_body(void*)
                      "phase=%s\n",
                      (unsigned)c, (unsigned)cycles, (unsigned long)handle,
                      phase_name(g_dev->phase()));
-            job_finish(job_kind_t::hello, snap.id, (uint64_t)wrc);
+            job_finish(job_kind_t::hello, snap.id, (u64)wrc);
             return nullptr;
         }
 
@@ -193,7 +194,7 @@ int do_hello(const line_t* line, exec_log_slice& out)
         return fail();
     }
 
-    uint32_t cycles = kHelloDefaultCycles;
+    u32 cycles = kHelloDefaultCycles;
     if (line->token_count >= 3) {
         if (!token_u32(line->tokens[2], kHelloMaxCycles, &cycles) || cycles == 0) {
             out.print(klog::level::ERROR,
@@ -206,7 +207,7 @@ int do_hello(const line_t* line, exec_log_slice& out)
     if (refuse_if_job_busy(out, "hello"))
         return fail();
 
-    uint32_t id = 0;
+    u32 id = 0;
     if (!job_launch(job_kind_t::hello, hello_body, 0, cycles, &id, out))
         return fail();
 
@@ -273,7 +274,7 @@ extern "C" void* e1000e_killtest_queue_victim(void*, void*, void*, void*, void*)
     d.frame_base = g_frame_pa;
     d.len        = 60;
 
-    uint64_t tok = 0;
+    u64 tok = 0;
     if (g_dev->send_frame_async(&d, 1, &tok) != 0)
         killtest_spin_forever();
 

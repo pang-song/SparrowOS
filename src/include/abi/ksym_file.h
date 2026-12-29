@@ -1,6 +1,6 @@
 #pragma once
 #include <stddef.h>
-#include <stdint.h>
+#include "abi/base_types.h"
 
 // 符号表文件头（该格式可用于任意 ELF 的符号提取）。
 //
@@ -26,64 +26,64 @@
 #define KSYM_BUILD_ID_NONE     0u
 
 struct ksym_file_head_t {
-    uint32_t magic;
-    uint16_t version;
-    uint16_t head_size;
+    u32 magic;
+    u16 version;
+    u16 head_size;
 
     // 主表条目数。
-    uint64_t symbol_count;
+    u64 symbol_count;
 
     // main_table_entry_t[symbol_count]：按 entry_vaddr 升序，供地址二分。
-    uint64_t symbol_table_off;
+    u64 symbol_table_off;
 
     // 唯一名字（整名去重后）的数量。
-    uint64_t unique_name_count;
+    u64 unique_name_count;
 
-    // uint64_t[unique_name_count]：下标即 name_id，内容是该名字在 name_blob
+    // u64[unique_name_count]：下标即 name_id，内容是该名字在 name_blob
     // 内的起始偏移。每个名字以 '\0' 结尾，不显式存长度；随着下标增加，
     // 对应字符串按字典序严格上升。
-    uint64_t name_offsets_off;
+    u64 name_offsets_off;
 
-    // uint64_t[symbol_count]：按符号名排序的 symbol_table 下标数组，用于
+    // u64[symbol_count]：按符号名排序的 symbol_table 下标数组，用于
     // 名字二分。整体按名字字典序上升；同一名字的条目之间按 entry_vaddr
     // 升序（再相同则按 symbol_table 下标升序，保证生成结果确定）。
-    uint64_t name_order_off;
+    u64 name_order_off;
 
     // name_blob 的起始位置与字节数（含每个名字末尾的 '\0'）。
-    uint64_t name_blob_off;
-    uint64_t name_blob_size;
+    u64 name_blob_off;
+    u64 name_blob_size;
 
     // 源 ELF 的 build-id（原样搬运 ELF note 的 desc，不截断、不重算）。
     // type = ELF note 的 n_type（NT_GNU_BUILD_ID = 3）；无 build-id 时
     // type = 0、size = 0。消费方应与运行中镜像的自己的 build-id 比对，
     // 不一致就拒绝使用这张符号表。
-    uint32_t build_id_type;
-    uint32_t reserved0;       // 必须写 0
-    uint64_t build_id_off;    // 相对文件头偏移；按字节对齐
-    uint64_t build_id_size;   // 字节数；0 = 无 build-id
+    u32 build_id_type;
+    u32 reserved0;       // 必须写 0
+    u64 build_id_off;    // 相对文件头偏移；按字节对齐
+    u64 build_id_size;   // 字节数；0 = 无 build-id
 
     // 整个文件的字节数（含文件头、所有表与对齐填充）。
-    uint64_t file_size;
+    u64 file_size;
 };
 
 // 主表条目：地址升序数组的元素。
 struct main_table_entry_t {
-    uint64_t entry_vaddr;     // 符号地址
-    uint64_t name_id;         // 唯一名字下标（name_offsets 的索引）
-    uint32_t sym_size;        // ELF st_size；0 表示大小未知/不适用
-    uint8_t  sym_type;        // ELF 语义：[4:7] bind，[0:3] type
-    uint8_t  sym_visibility;  // ELF st_other 的 2 bit visibility
-    uint8_t  reserved[2];     // 必须写 0
+    u64 entry_vaddr;     // 符号地址
+    u64 name_id;         // 唯一名字下标（name_offsets 的索引）
+    u32 sym_size;        // ELF st_size；0 表示大小未知/不适用
+    u8  sym_type;        // ELF 语义：[4:7] bind，[0:3] type
+    u8  sym_visibility;  // ELF st_other 的 2 bit visibility
+    u8  reserved[2];     // 必须写 0
 };
 
 // ── sym_type 编解码：低 4 bit = ELF type，高 4 bit = ELF bind ──
 #define KSYM_TYPE_MASK    0x0Fu
 #define KSYM_BIND_MASK    0xF0u
 #define KSYM_BIND_SHIFT   4u
-#define KSYM_TYPE(t)      ((uint8_t)((t) & KSYM_TYPE_MASK))
-#define KSYM_BIND(t)      ((uint8_t)(((t) >> KSYM_BIND_SHIFT) & KSYM_TYPE_MASK))
+#define KSYM_TYPE(t)      ((u8)((t) & KSYM_TYPE_MASK))
+#define KSYM_BIND(t)      ((u8)(((t) >> KSYM_BIND_SHIFT) & KSYM_TYPE_MASK))
 #define KSYM_TYPE_BIND(type, bind) \
-    ((uint8_t)((((bind) << KSYM_BIND_SHIFT) & KSYM_BIND_MASK) | ((type) & KSYM_TYPE_MASK)))
+    ((u8)((((bind) << KSYM_BIND_SHIFT) & KSYM_BIND_MASK) | ((type) & KSYM_TYPE_MASK)))
 
 // ── ELF STT_*（symbol type）──
 enum {
@@ -107,7 +107,7 @@ enum {
 
 // ── ELF STV_*（visibility，占 sym_visibility 的低 2 bit）──
 #define KSYM_VIS_MASK    0x03u
-#define KSYM_VIS(v)      ((uint8_t)((v) & KSYM_VIS_MASK))
+#define KSYM_VIS(v)      ((u8)((v) & KSYM_VIS_MASK))
 enum {
     KSYM_STV_DEFAULT   = 0,
     KSYM_STV_INTERNAL  = 1,

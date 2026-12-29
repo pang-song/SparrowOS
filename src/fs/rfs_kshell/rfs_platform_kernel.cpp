@@ -20,6 +20,7 @@
  * 的 `__wrapped_heap_alloc`（它负责在 kalloc 期间关中断），
  * 由这里把负 errno/空指针统一翻译成 nullptr。
  */
+#include "abi/base_types.h"
 #include <cstdarg>
 #include <cstddef>
 
@@ -40,22 +41,22 @@
 
 namespace rfs {
 
-bool platform_dma_alloc(uint64_t bytes, uint32_t align, dma_mem* out)
+bool platform_dma_alloc(u64 bytes, u32 align, dma_mem* out)
 {
     if (out == nullptr) return false;
     *out = dma_mem{};
     if (bytes == 0) return false;
 
-    const uint64_t pages = (bytes + 0xFFFull) >> 12;
+    const u64 pages = (bytes + 0xFFFull) >> 12;
 
     /* 分配器只接受 log2 对齐，下限 4K、上限 1G（与 init 侧实现同一口径）。 */
-    uint32_t align_log2 = 12;
-    while ((1ull << align_log2) < (uint64_t)align && align_log2 < 30) {
+    u32 align_log2 = 12;
+    while ((1ull << align_log2) < (u64)align && align_log2 < 30) {
         ++align_log2;
     }
 
     buddy_alloc_params params = BUDDY_ALLOC_DEFAULT_FLAG;
-    params.align_log2 = (uint8_t)align_log2;
+    params.align_log2 = (u8)align_log2;
 
     phyaddr_t pa = 0;
     int alloc_rc = FreePagesAllocator::alloc(pages << 12, params, page_state_t::kernel_pinned, &pa);
@@ -64,8 +65,8 @@ bool platform_dma_alloc(uint64_t bytes, uint32_t align, dma_mem* out)
     }
 
     void* va = reinterpret_cast<void*>(static_cast<uintptr_t>(PHYACC_VA(pa)));
-    auto* z = static_cast<volatile uint8_t*>(va);
-    for (uint64_t i = 0; i < (pages << 12); ++i) {
+    auto* z = static_cast<volatile u8*>(va);
+    for (u64 i = 0; i < (pages << 12); ++i) {
         z[i] = 0;
     }
 
@@ -78,7 +79,7 @@ bool platform_dma_alloc(uint64_t bytes, uint32_t align, dma_mem* out)
 void platform_dma_free(dma_mem m)
 {
     if (!m.valid()) return;
-    const uint64_t pages = (m.bytes + 0xFFFull) >> 12;
+    const u64 pages = (m.bytes + 0xFFFull) >> 12;
     if (pages == 0) return;
     (void)FreePagesAllocator::free(m.pa, pages << 12);
 }
@@ -89,11 +90,11 @@ void platform_log(const char* fmt, ...)
 
     va_list ap;
     va_start(ap, fmt);
-    const uint64_t packed = klog::vprintkv2(fmt, ap, buf, (uint32_t)sizeof(buf));
+    const u64 packed = klog::vprintkv2(fmt, ap, buf, (u32)sizeof(buf));
     va_end(ap);
 
-    uint32_t n = (uint32_t)(packed & 0xFFFFFFFFull);
-    if (n >= (uint32_t)sizeof(buf)) n = (uint32_t)sizeof(buf) - 1;
+    u32 n = (u32)(packed & 0xFFFFFFFFull);
+    if (n >= (u32)sizeof(buf)) n = (u32)sizeof(buf) - 1;
     buf[n] = '\0';
 
     klog::printk(klog::level::INFO, "%s", buf);
@@ -116,13 +117,13 @@ void platform_time_now(wall_clock_point_t* out)
         return;
     }
 
-    const uint64_t sec = macro_tm_to_epoch_sec(&t);
+    const u64 sec = macro_tm_to_epoch_sec(&t);
     if (sec == 0) {
         return;
     }
 
     out->posix_s = sec;
-    uint32_t ns = (uint32_t)t.millisecond * 1000000u;
+    u32 ns = (u32)t.millisecond * 1000000u;
     out->nanoseconds = (ns < 1000000000u) ? ns : 0;
 }
 
@@ -136,7 +137,7 @@ void platform_time_now(wall_clock_point_t* out)
  * ══════════════════════════════════════════════════════════════════ */
 namespace {
 
-constexpr uint64_t kBadPpn = ~0ull;
+constexpr u64 kBadPpn = ~0ull;
 
 /* ─────────────── 日志 ─────────────── */
 void env_log(void* /*ctx*/, log_level_t level, const char* fmt, ...)
@@ -145,11 +146,11 @@ void env_log(void* /*ctx*/, log_level_t level, const char* fmt, ...)
 
     va_list ap;
     va_start(ap, fmt);
-    const uint64_t packed = klog::vprintkv2(fmt, ap, buf, (uint32_t)sizeof(buf));
+    const u64 packed = klog::vprintkv2(fmt, ap, buf, (u32)sizeof(buf));
     va_end(ap);
 
-    uint32_t n = (uint32_t)(packed & 0xFFFFFFFFull);
-    if (n >= (uint32_t)sizeof(buf)) n = (uint32_t)sizeof(buf) - 1;
+    u32 n = (u32)(packed & 0xFFFFFFFFull);
+    if (n >= (u32)sizeof(buf)) n = (u32)sizeof(buf) - 1;
     buf[n] = '\0';
 
     /* log_level_t 与 klog::level 数值同域（1..5），0 视为 INFO。 */
@@ -162,19 +163,19 @@ void env_log(void* /*ctx*/, log_level_t level, const char* fmt, ...)
 const log_env_t g_log_env = {nullptr, &env_log};
 
 /* ─────────────── 墙钟 ─────────────── */
-void env_clock_now(void* /*ctx*/, uint64_t* posix_s, uint32_t* nanoseconds)
+void env_clock_now(void* /*ctx*/, u64* posix_s, u32* nanoseconds)
 {
-    uint64_t s = 0;
-    uint32_t ns = 0;
+    u64 s = 0;
+    u32 ns = 0;
 
     /* 与 platform_time_now 同一读法：RTC 起锚、HPET/TSC 外推；
      * year < 1970 = RTC 未读到 → posix_s 留 0（"本世界没有墙钟"）。 */
     macro_tm t = ktime::GetTime_in_os();
     if (t.year >= 1970) {
-        const uint64_t sec = macro_tm_to_epoch_sec(&t);
+        const u64 sec = macro_tm_to_epoch_sec(&t);
         if (sec != 0) {
             s = sec;
-            const uint32_t n = (uint32_t)t.millisecond * 1000000u;
+            const u32 n = (u32)t.millisecond * 1000000u;
             ns = (n < 1000000000u) ? n : 0;
         }
     }
@@ -186,7 +187,7 @@ void env_clock_now(void* /*ctx*/, uint64_t* posix_s, uint32_t* nanoseconds)
 const wall_clock_env_t g_clock_env = {nullptr, &env_clock_now};
 
 /* ─────────────── 页框 ─────────────── */
-phyaddr_t fpa_alloc_pages(uint64_t pgcount, uint8_t align_byte_log2, bool zero)
+phyaddr_t fpa_alloc_pages(u64 pgcount, u8 align_byte_log2, bool zero)
 {
     if (pgcount == 0) return 0;
 
@@ -198,49 +199,49 @@ phyaddr_t fpa_alloc_pages(uint64_t pgcount, uint8_t align_byte_log2, bool zero)
     if (pa == 0 || alloc_rc < 0) return 0;
 
     if (zero) {
-        auto* z = reinterpret_cast<volatile uint8_t*>(
+        auto* z = reinterpret_cast<volatile u8*>(
             static_cast<uintptr_t>(PHYACC_VA(pa)));
-        for (uint64_t i = 0; i < (pgcount << page_space_4k::pg_size_log2); ++i)
+        for (u64 i = 0; i < (pgcount << page_space_4k::pg_size_log2); ++i)
             z[i] = 0;
     }
     return pa;
 }
 
-uint64_t env_page_alloc(void* /*ctx*/, uint64_t pgcount)
+u64 env_page_alloc(void* /*ctx*/, u64 pgcount)
 {
     const phyaddr_t pa = fpa_alloc_pages(pgcount, page_space_4k::pg_size_log2,
                                          false);
     return (pa == 0) ? kBadPpn : (pa >> page_space_4k::pg_size_log2);
 }
 
-uint64_t env_page_calloc(void* /*ctx*/, uint64_t pgcount)
+u64 env_page_calloc(void* /*ctx*/, u64 pgcount)
 {
     const phyaddr_t pa = fpa_alloc_pages(pgcount, page_space_4k::pg_size_log2,
                                          true);
     return (pa == 0) ? kBadPpn : (pa >> page_space_4k::pg_size_log2);
 }
 
-uint64_t env_page_alloc_align(void* /*ctx*/, uint64_t pgcount,
-                              uint8_t align_log2)
+u64 env_page_alloc_align(void* /*ctx*/, u64 pgcount,
+                              u8 align_log2)
 {
     if (align_log2 > 18) return kBadPpn;   /* 1 GiB 上限，与驱动 dma 同口径 */
-    const uint8_t byte_log2 = page_space_4k::align_bytes_log2(
+    const u8 byte_log2 = page_space_4k::align_bytes_log2(
         page_space_4k::ppn_align_bytes(align_log2));
     const phyaddr_t pa = fpa_alloc_pages(pgcount, byte_log2, false);
     return (pa == 0) ? kBadPpn : (pa >> page_space_4k::pg_size_log2);
 }
 
-uint64_t env_page_calloc_align(void* /*ctx*/, uint64_t pgcount,
-                               uint8_t align_log2)
+u64 env_page_calloc_align(void* /*ctx*/, u64 pgcount,
+                               u8 align_log2)
 {
     if (align_log2 > 18) return kBadPpn;
-    const uint8_t byte_log2 = page_space_4k::align_bytes_log2(
+    const u8 byte_log2 = page_space_4k::align_bytes_log2(
         page_space_4k::ppn_align_bytes(align_log2));
     const phyaddr_t pa = fpa_alloc_pages(pgcount, byte_log2, true);
     return (pa == 0) ? kBadPpn : (pa >> page_space_4k::pg_size_log2);
 }
 
-void env_page_free(void* /*ctx*/, uint64_t base_ppn, uint64_t pgcount)
+void env_page_free(void* /*ctx*/, u64 base_ppn, u64 pgcount)
 {
     if (base_ppn == kBadPpn || pgcount == 0) return;
     (void)FreePagesAllocator::free(
@@ -259,7 +260,7 @@ const page_alloc_env_t g_page_env = {
 };
 
 /* ─────────────── 物理窗 ─────────────── */
-void* env_ram_va(void* /*ctx*/, uint64_t pa)
+void* env_ram_va(void* /*ctx*/, u64 pa)
 {
     return reinterpret_cast<void*>(static_cast<uintptr_t>(PHYACC_VA(pa)));
 }
@@ -275,7 +276,7 @@ const phys_window_env_t g_window_env = {nullptr, &env_ram_va};
  * 不再用「多要一块 + 原指针存前面」的包装：那种形态的 free 必须回读头部，
  * 一旦和 ::operator delete 混用就会还错指针。
  */
-void* heap_alloc_aligned(uint64_t size, uint8_t align_log2)
+void* heap_alloc_aligned(u64 size, u8 align_log2)
 {
     if (size == 0) return nullptr;
     if (align_log2 < 3) align_log2 = 3;
@@ -293,24 +294,24 @@ void* heap_alloc_aligned(uint64_t size, uint8_t align_log2)
     return p;
 }
 
-void* env_heap_alloc(void* /*ctx*/, uint64_t size)
+void* env_heap_alloc(void* /*ctx*/, u64 size)
 {
     return heap_alloc_aligned(size, 3);
 }
 
-void* env_heap_calloc(void* /*ctx*/, uint64_t size)
+void* env_heap_calloc(void* /*ctx*/, u64 size)
 {
     void* p = heap_alloc_aligned(size, 3);
     if (p != nullptr) __builtin_memset(p, 0, (size_t)size);
     return p;
 }
 
-void* env_heap_alloc_align(void* /*ctx*/, uint64_t size, uint8_t align_log2)
+void* env_heap_alloc_align(void* /*ctx*/, u64 size, u8 align_log2)
 {
     return heap_alloc_aligned(size, align_log2);
 }
 
-void* env_heap_calloc_align(void* /*ctx*/, uint64_t size, uint8_t align_log2)
+void* env_heap_calloc_align(void* /*ctx*/, u64 size, u8 align_log2)
 {
     void* p = heap_alloc_aligned(size, align_log2);
     if (p != nullptr) __builtin_memset(p, 0, (size_t)size);

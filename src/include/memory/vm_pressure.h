@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 
 /*
  * memory/vm_pressure.h — FPA 低/高水位配置与 kswapd 压力唤醒（0.2.3 阶段 7，R4）
@@ -26,20 +26,20 @@
  */
 
 struct vm_watermark_config {
-    uint64_t total_pages = 0;
-    uint64_t low_pages = 0;
-    uint64_t high_pages = 0;
-    uint32_t low_pct = 0;
-    uint32_t high_pct = 0;
+    u64 total_pages = 0;
+    u64 low_pages = 0;
+    u64 high_pages = 0;
+    u32 low_pct = 0;
+    u32 high_pct = 0;
 };
 
 /*
  * 纯公式：由总页数与百分比算 low/high 页数。
  * 返回：0 成功；-EINVAL low_pct/high_pct 不在 1..99 或 low_pct >= high_pct。
  */
-int vm_watermark_compute(uint64_t total_pages, uint32_t low_pct,
-                         uint32_t high_pct, uint64_t* out_low_pages,
-                         uint64_t* out_high_pages);
+int vm_watermark_compute(u64 total_pages, u32 low_pct,
+                         u32 high_pct, u64* out_low_pages,
+                         u64* out_high_pages);
 
 /*
  * 初始化水位配置（幂等；boot 单线程调用一次，读取 boot.cfg 旋钮）。
@@ -52,8 +52,8 @@ bool vm_pressure_ready();
 
 /* 只读快照当前水位配置（未初始化时全 0）。 */
 void vm_pressure_get(struct vm_watermark_config* out);
-uint64_t vm_pressure_low_pages();
-uint64_t vm_pressure_high_pages();
+u64 vm_pressure_low_pages();
+u64 vm_pressure_high_pages();
 
 /*
  * FPA alloc 成功后的低水位通知（在 bcb.lock 释放之后调用）。
@@ -70,18 +70,18 @@ void vm_pressure_notify_if_low();
 void vm_pressure_wait_low();
 
 /* 在 wait_queue.lock 内取当前压力代次 seq（用于「无产出后等下一次压力事件」）。 */
-uint64_t vm_pressure_seq_snapshot();
+u64 vm_pressure_seq_snapshot();
 
 /*
  * 阻塞直到 seq 变化（block_if_equal 判 seq != seen）；若 seq 已变化立即返回。
  * 用于 kswapd 收缩一轮无产出时等待下一次 alloc 低水位事件（不忙等/不轮询）。
  */
-void vm_pressure_wait_seq_change(uint64_t seen_seq);
+void vm_pressure_wait_seq_change(u64 seen_seq);
 
 /* ── 测试钩子（仅宿主单测 / 运行期阶段 7 压测命令调用）──
  * vm_pressure_test_set_watermarks：在已初始化状态下覆盖 low/high 页数
  * （运行期低压力测试用小水位带，不修改 boot.cfg）；
  * vm_pressure_test_reset：清空 seq/等待队列并回到未配置（宿主单测重复用例）。
  * 生产路径不调用；调用方不得并发持有等待者。 */
-void vm_pressure_test_set_watermarks(uint64_t low_pages, uint64_t high_pages);
+void vm_pressure_test_set_watermarks(u64 low_pages, u64 high_pages);
 void vm_pressure_test_reset();

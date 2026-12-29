@@ -16,20 +16,21 @@
  *
  * 本层不加锁：try_reap / wait_one 的锁在驱动里。
  */
+#include "abi/base_types.h"
 #include "block_device.hpp"
 
 namespace kblk {
 
 status gendisk::pump(bio& b, bool drain) {
     piece* pv = b.pieces_ ? b.pieces_ : &b.single_; // 单片内联 / 堆数组
-    const uint32_t n = b.piece_count_;
+    const u32 n = b.piece_count_;
 
     for (;;) {
         // ── 收：全量 try_reap（含刚醒来的那次，伪唤醒是常态）──────────────
-        uint32_t oldest_cid = CID_INVALID;
-        uint32_t issued_cnt = 0;
-        uint32_t inflight_cnt = 0;
-        for (uint32_t i = 0; i < n; i++) {
+        u32 oldest_cid = CID_INVALID;
+        u32 issued_cnt = 0;
+        u32 inflight_cnt = 0;
+        for (u32 i = 0; i < n; i++) {
             piece& p = pv[i];
             if (p.cid == CID_INVALID) continue; // 尚未投出
             issued_cnt++;
@@ -57,7 +58,7 @@ status gendisk::pump(bio& b, bool drain) {
 
         // ── 投：还有片没投且未 fail-fast ───────────────────────────────────
         if (!b.stop_issue_ && !all_issued) {
-            uint32_t next = 0;
+            u32 next = 0;
             while (next < n && pv[next].cid != CID_INVALID) next++;
             switch (try_queue_one(b, pv[next])) {
                 case issue_result::ok:

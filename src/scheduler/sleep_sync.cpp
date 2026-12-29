@@ -12,6 +12,7 @@
  * 自旋等待**——等待者被 block_if_equal 切走，锁本身只做状态搬运用。
  * ═══════════════════════════════════════════════════════════════════════ */
 
+#include "abi/base_types.h"
 #include "Scheduler/sleep_sync.h"
 #include "Scheduler/bq_system.h"
 #include "Scheduler/kthread_abi.h"
@@ -67,7 +68,7 @@ void kmutex::lock()
         // 谓词 state==1；unlock 若在入队前把 state 置 0，本调用返回 0，回环重判。
         if (block_if_equal_tagged(&q, &state, 1,
                                   task::event_type_t::wait_mutex,
-                                  (uint64_t)sync_wait_kind_t::wait_generic)) {
+                                  (u64)sync_wait_kind_t::wait_generic)) {
             // unlock 已把 owner 直接交给我，state 保持 1。
             spinlock_interrupt_about_guard g(q.lock);
             if (owner != self)
@@ -108,10 +109,10 @@ void kmutex::unlock()
     bq_flush_pending(&c);           // 出锁后唤醒
 }
 
-uint32_t kmutex::waiter_count()
+u32 kmutex::waiter_count()
 {
     spinlock_interrupt_about_guard g(q.lock);
-    return (uint32_t)q.inner.size();
+    return (u32)q.inner.size();
 }
 
 // ── krwlock ────────────────────────────────────────────────────────────
@@ -121,7 +122,7 @@ void krwlock::lock_shared()
     require_thread_context("krwlock::lock_shared");
 
     for (;;) {
-        uint64_t snap;
+        u64 snap;
         {
             spinlock_interrupt_about_guard g(q.lock);
             // 有等待者时不插队（写者偏好由 FIFO 自然得到）。
@@ -133,7 +134,7 @@ void krwlock::lock_shared()
         }
         if (block_if_equal_tagged(&q, &seq, snap,
                                   task::event_type_t::wait_mutex,
-                                  (uint64_t)sync_wait_kind_t::wait_reader)) {
+                                  (u64)sync_wait_kind_t::wait_reader)) {
             return;   // grant_locked 已经 ++readers
         }
     }
@@ -162,7 +163,7 @@ void krwlock::lock()
     task* self = current_task_or_panic("krwlock::lock");
 
     for (;;) {
-        uint64_t snap;
+        u64 snap;
         {
             spinlock_interrupt_about_guard g(q.lock);
             if (!writer_active && readers == 0 && q.inner.empty()) {
@@ -176,7 +177,7 @@ void krwlock::lock()
         }
         if (block_if_equal_tagged(&q, &seq, snap,
                                   task::event_type_t::wait_mutex,
-                                  (uint64_t)sync_wait_kind_t::wait_writer)) {
+                                  (u64)sync_wait_kind_t::wait_writer)) {
             spinlock_interrupt_about_guard g(q.lock);
             if (!writer_active || writer_owner != self)
                 panic_v2(nullptr, "krwlock::lock: handoff lost");
@@ -210,9 +211,9 @@ void krwlock::grant_locked(blocked_tasks_clamps_t* c)
     }
 
     task* head = q.inner.front();
-    const uint8_t kind = head->wait_kind;
+    const u8 kind = head->wait_kind;
 
-    if (kind == (uint8_t)sync_wait_kind_t::wait_reader) {
+    if (kind == (u8)sync_wait_kind_t::wait_reader) {
         // 只醒队首连续的一段读者；遇写者/上限即停，后面的人继续睡。
         do {
             task* t = q.inner.pop_front();
@@ -220,9 +221,9 @@ void krwlock::grant_locked(blocked_tasks_clamps_t* c)
             ++readers;
             head = q.inner.front();
         } while (head &&
-                 head->wait_kind == (uint8_t)sync_wait_kind_t::wait_reader &&
+                 head->wait_kind == (u8)sync_wait_kind_t::wait_reader &&
                  c->batch_count < 64);
-    } else if (kind == (uint8_t)sync_wait_kind_t::wait_writer) {
+    } else if (kind == (u8)sync_wait_kind_t::wait_writer) {
         task* t = q.inner.pop_front();
         c->arr[c->batch_count++] = t;
         writer_active = true;
@@ -237,21 +238,21 @@ void krwlock::grant_locked(blocked_tasks_clamps_t* c)
     c->is_queue_empty = q.inner.empty();
 }
 
-uint32_t krwlock::waiter_count()
+u32 krwlock::waiter_count()
 {
     spinlock_interrupt_about_guard g(q.lock);
-    return (uint32_t)q.inner.size();
+    return (u32)q.inner.size();
 }
 
 // ── ksemaphore ─────────────────────────────────────────────────────────
-void ksemaphore::post(uint64_t n)
+void ksemaphore::post(u64 n)
 {
     while (n) {
         blocked_tasks_clamps_t c;
-        uint64_t handed = 0;
+        u64 handed = 0;
         {
             spinlock_interrupt_about_guard g(q.lock);
-            const uint32_t want = (n > 64) ? 64u : (uint32_t)n;
+            const u32 want = (n > 64) ? 64u : (u32)n;
             handed = bq_pop_head_n(&q, &c, want);
             if (handed == 0) count += n;   // 没人等 → permit 进账
             else             n -= handed;  // 弹出去的人直接拿走 permit
@@ -273,7 +274,7 @@ void ksemaphore::wait()
         // 慢路径：谓词 count==0；post 若在入队前加 count，则返回 0 回环重判。
         if (block_if_equal_tagged(&q, &count, 0,
                                   task::event_type_t::wait_mutex,
-                                  (uint64_t)sync_wait_kind_t::wait_generic)) {
+                                  (u64)sync_wait_kind_t::wait_generic)) {
             return;   // post 已把一张 permit 直接交接给我
         }
     }
@@ -287,8 +288,8 @@ bool ksemaphore::try_wait()
     return true;
 }
 
-uint32_t ksemaphore::waiter_count()
+u32 ksemaphore::waiter_count()
 {
     spinlock_interrupt_about_guard g(q.lock);
-    return (uint32_t)q.inner.size();
+    return (u32)q.inner.size();
 }

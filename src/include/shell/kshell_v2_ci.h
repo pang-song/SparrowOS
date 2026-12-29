@@ -29,7 +29,7 @@
  *   命令运行的完整日志片。
  * ════════════════════════════════════════════════════════════════
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <stddef.h>
 #include "shell/kshell_v2.h"   // kshell_v2_frontend
 
@@ -40,8 +40,8 @@ constexpr size_t OUT_MAX  = 16 * 1024;   // 单次 run 的序列化输出上限�
 }  // namespace kshell_v2_ci_cfg
 
 // stop 请求类型（guest → host，信箱 req_kind）：区分「普通取行」与「危险确认问询」
-constexpr uint32_t KSHELL_CI_REQ_INPUT   = 0;   // 取普通命令行
-constexpr uint32_t KSHELL_CI_REQ_CONFIRM = 1;   // 危险命令 yes/no 确认
+constexpr u32 KSHELL_CI_REQ_INPUT   = 0;   // 取普通命令行
+constexpr u32 KSHELL_CI_REQ_CONFIRM = 1;   // 危险命令 yes/no 确认
 
 // ════════════════════════════════════════════════════════════════
 // 共享信箱（host / guest 双向）—— 布局即协议，两端不得各自复现。
@@ -49,15 +49,15 @@ constexpr uint32_t KSHELL_CI_REQ_CONFIRM = 1;   // 危险命令 yes/no 确认
 struct kshell_v2_ci_mailbox
 {
     // ── host → guest ──
-    volatile uint32_t in_ready;    // 1 = in_line 有效（放行一条命令）
-    volatile uint32_t in_abort;    // 1 = 请求终止会话（get_line 返回 -1）
+    volatile u32 in_ready;    // 1 = in_line 有效（放行一条命令）
+    volatile u32 in_abort;    // 1 = 请求终止会话（get_line 返回 -1）
     char              in_line[kshell_v2_ci_cfg::LINE_MAX];
 
     // ── guest → host ──
-    volatile uint32_t req_kind;    // 本次 stop 请求类型：0=INPUT 1=CONFIRM（见 KSHELL_CI_REQ_*）
-    volatile uint32_t out_ready;   // 1 = out_area 有效（一次 run 的输出就绪）
-    volatile uint32_t out_count;   // 本次 run 的记录条数
-    uint32_t          out_bytes;   // out_area 有效字节数
+    volatile u32 req_kind;    // 本次 stop 请求类型：0=INPUT 1=CONFIRM（见 KSHELL_CI_REQ_*）
+    volatile u32 out_ready;   // 1 = out_area 有效（一次 run 的输出就绪）
+    volatile u32 out_count;   // 本次 run 的记录条数
+    u32          out_bytes;   // out_area 有效字节数
     char              out_area[kshell_v2_ci_cfg::OUT_MAX];
 };
 
@@ -78,6 +78,6 @@ extern "C" kshell_v2_ci_mailbox* g_kshell_v2_ci_mailbox;
 extern "C" const void* kshell_v2_ci_mailbox_addr(void);
 
 // ── 前端工厂：返回静态 kshell_v2_frontend 的地址 ──
-// ymir 用法：pkg.func_raw = (uint64_t)kshell_v2::main_loop;
-//             pkg.args[0]  = (uint64_t)kshell_v2_ci_frontend();
+// ymir 用法：pkg.func_raw = (u64)kshell_v2::main_loop;
+//             pkg.args[0]  = (u64)kshell_v2_ci_frontend();
 const kshell_v2_frontend* kshell_v2_ci_frontend(void);

@@ -24,7 +24,7 @@
  *   · 临界区内只做链操作，不分配/不释放内存（先摘链、出锁后 free）。
  * ──────────────────────────────────────────────────────────────────────── */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "vfs/vfs_types.h"
 #include "vfs/dentry.h"
@@ -33,8 +33,8 @@
 
 struct dcache_t {
     Ktemplats::ListIntrusive<dentry_t, dentry_hash_hooks>* buckets; /* [软] 全局桶数组 */
-    uint32_t bucket_count;  /* [软] 纯索引形态，可换 */
-    uint32_t nr_entries;    /* [软] 当前在哈希里的 dentry 数（泄漏测试用；根不计） */
+    u32 bucket_count;  /* [软] 纯索引形态，可换 */
+    u32 nr_entries;    /* [软] 当前在哈希里的 dentry 数（泄漏测试用；根不计） */
     Ktemplats::ListIntrusive<dentry_t, dentry_lru_hooks> lru; /* [软] 全局未使用链 */
     spinlock_cpp_t lock;    /* [软] 保护桶 + LRU + 计数 + sb->s_dentries */
 };
@@ -42,12 +42,12 @@ struct dcache_t {
 extern dcache_t g_dcache;
 
 /* 幂等：bucket_count 已非 0 时只返回（首次调用在并发开始之前）。 */
-void dcache_init(uint32_t bucket_count);
+void dcache_init(u32 bucket_count);
 
 /* 命中 +1 引用（d_count++）；miss 返回 nullptr。
  * parent 必须有 d_inode（否则没有父键，按 miss 处理）；根下查子项即可。 */
 dentry_t* d_lookup(superblock_t* sb, dentry_t* parent,
-                   const char* name, uint16_t name_len);
+                   const char* name, u16 name_len);
 
 /* 实例化并入缓存：ino 可为 nullptr（负项）。
  *
@@ -65,7 +65,7 @@ dentry_t* d_add(dentry_t* d, inode_t* ino);
  * （keep 可为 nullptr/指定保留项），用于 unlink/rmdir 成功后清理历史重复项。
  * 只读/摘链在 g_dcache.lock 内完成，dput/vfs_inode_put 在锁外；不改正常唯一键。 */
 void dcache_drop_duplicates(superblock_t* sb, dentry_t* parent,
-                            const char* name, uint16_t name_len,
+                            const char* name, u16 name_len,
                             dentry_t* keep);
 
 /* 负项 / NEW → 正项（M2-3b）：置 d_inode=ino，清 DCACHE_NEGATIVE|DCACHE_NEW，
@@ -102,7 +102,7 @@ int dcache_drain_sb(superblock_t* sb);
  *
  * 父链「先子后父」：free 子会 dput(parent)，父归零后进 LRU，由下一轮处理；
  * 因此单次调用可能看不到刚进 LRU 的父，重复调用 / prune_all 才会收敛。 */
-int dcache_prune_unused(uint32_t nr);
+int dcache_prune_unused(u32 nr);
 
 /* 反复调用 dcache_prune_unused，直到某一轮摘掉 0 条（LRU 空或剩余全被引用）。
  * 返回累计摘掉条数；每轮 0 即停，不会无限循环。 */
@@ -124,4 +124,4 @@ int dcache_prune_all(void);
  * 不嵌套 `d_lock`。旧父 → 新父的引用转移：进锁前 `vfs_dentry_get(new_parent)`，
  * 出锁后 `dput(old_parent)`（同父也成对，净变化为 0）。
  * 不分配、不释放 dentry / inode。 */
-int d_move(dentry_t* d, dentry_t* new_parent, char* new_name, uint16_t new_len);
+int d_move(dentry_t* d, dentry_t* new_parent, char* new_name, u16 new_len);

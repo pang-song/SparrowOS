@@ -4,6 +4,7 @@
 // 已删除；本文件只保留对外 API，并统一为 int rc + 出参的负 errno 契约。
 // 调用方（operator new、out_surfaces、meminfo 等）按新契约处理失败。
 
+#include "abi/base_types.h"
 #include "memory/kpoolmemmgr.h"
 
 #include <cerrno>
@@ -39,7 +40,7 @@ kpool_usage_t kpoolmemmgr_t::get_usage()
     return u;
 }
 
-uint32_t kpoolmemmgr_t::get_usage_detail(kpool_heap_info_t* out, uint32_t cap)
+u32 kpoolmemmgr_t::get_usage_detail(kpool_heap_info_t* out, u32 cap)
 {
     (void)out;
     (void)cap;
@@ -51,12 +52,12 @@ int kpoolmemmgr_t::multi_heap_enable()
     if (g_enabled) {
         return -EBUSY;
     }
-    const uint64_t processor_count = logical_processor_count;
+    const u64 processor_count = logical_processor_count;
     if (processor_count == 0) {
         return -EINVAL;
     }
 
-    kemalloc::set_max_cpus(static_cast<uint32_t>(processor_count));
+    kemalloc::set_max_cpus(static_cast<u32>(processor_count));
     kemalloc::status st = kemalloc::enable();
     if (st != kemalloc::status::ok) {
         return (st == kemalloc::status::already_enabled) ? -EBUSY : -ENOMEM;
@@ -66,7 +67,7 @@ int kpoolmemmgr_t::multi_heap_enable()
     return 0;
 }
 
-int kpoolmemmgr_t::kalloc(uint64_t size, void** out, alloc_flags_t flags)
+int kpoolmemmgr_t::kalloc(u64 size, void** out, alloc_flags_t flags)
 {
     if (out == nullptr) {
         return -EINVAL;
@@ -97,7 +98,7 @@ int kpoolmemmgr_t::kalloc(uint64_t size, void** out, alloc_flags_t flags)
     }
 }
 
-int kpoolmemmgr_t::realloc(void* ptr, void** out, uint64_t size, alloc_flags_t flags)
+int kpoolmemmgr_t::realloc(void* ptr, void** out, u64 size, alloc_flags_t flags)
 {
     if (out == nullptr) {
         return -EINVAL;

@@ -40,6 +40,7 @@
  *     旧版曾因 init.elf 链接失败而自写 `move_bytes`，已收编。
  *   · packed 节点条目不能绑非 const 引用：一律先拷贝成本地 extent_t / hint。
  */
+#include "abi/base_types.h"
 #include "init/ravenfs/rfs_extent.h"
 #include "ravenfs/magics.h"
 
@@ -50,15 +51,15 @@ namespace rfs {
  *   节点布局逐字节同构，唯一区别是 256-bit 魔数；魔数决定节点归属，
  *   读节点必须按**期望种类**校验（两种都认 = 扫描面无法区分、也放过了串树）。
  * ════════════════════════════════════════════════════════════════ */
-const uint64_t* bptree_magics(bptree_kind kind)
+const u64* bptree_magics(bptree_kind kind)
 {
-    static const uint64_t file_magics[4] = {BPTREE_MAGIC1, BPTREE_MAGIC2,
+    static const u64 file_magics[4] = {BPTREE_MAGIC1, BPTREE_MAGIC2,
                                             BPTREE_MAGIC3, BPTREE_MAGIC4};
-    static const uint64_t inode_magics[4] = {INODE_DATA_EXTENT_MAGIC1,
+    static const u64 inode_magics[4] = {INODE_DATA_EXTENT_MAGIC1,
                                              INODE_DATA_EXTENT_MAGIC2,
                                              INODE_DATA_EXTENT_MAGIC3,
                                              INODE_DATA_EXTENT_MAGIC4};
-    static const uint64_t name_magics[4] = {NAMEDATA_EXTENT_MAGIC1,
+    static const u64 name_magics[4] = {NAMEDATA_EXTENT_MAGIC1,
                                             NAMEDATA_EXTENT_MAGIC2,
                                             NAMEDATA_EXTENT_MAGIC3,
                                             NAMEDATA_EXTENT_MAGIC4};
@@ -69,19 +70,19 @@ const uint64_t* bptree_magics(bptree_kind kind)
 
 namespace {
 
-constexpr uint64_t invalid52 = (uint64_t)PTR_INVALID & ((1ULL << 52) - 1);
+constexpr u64 invalid52 = (u64)PTR_INVALID & ((1ULL << 52) - 1);
 
-inline bool is_invalid52(uint64_t v) { return v == invalid52; }
+inline bool is_invalid52(u64 v) { return v == invalid52; }
 
-inline uint64_t ext_phys(const extent_t& e) { return RFS_PTR_ADDR(e.block_base); }
+inline u64 ext_phys(const extent_t& e) { return RFS_PTR_ADDR(e.block_base); }
 
-inline void ext_set_phys(extent_t& e, uint64_t phys)
+inline void ext_set_phys(extent_t& e, u64 phys)
 {
     RFS_PTR_SET_ADDR(e.block_base, phys);
     RFS_PTR_SET_FREE(e.block_base, 0);
 }
 
-inline extent_t make_ext(uint64_t fblk, uint64_t len, uint64_t phys)
+inline extent_t make_ext(u64 fblk, u64 len, u64 phys)
 {
     extent_t e{};
     e.fblkbase = fblk;
@@ -90,35 +91,35 @@ inline extent_t make_ext(uint64_t fblk, uint64_t len, uint64_t phys)
     return e;
 }
 
-inline uint64_t min_u64(uint64_t a, uint64_t b) { return (a < b) ? a : b; }
+inline u64 min_u64(u64 a, u64 b) { return (a < b) ? a : b; }
 
 /// 8K 节点缓冲（RAII；init 栈深度不可控 → 堆）
 struct node_mem {
-    uint8_t* p = nullptr;
+    u8* p = nullptr;
     const heap_env_t* heap = nullptr;
     explicit node_mem(const heap_env_t* h)
-        : p(static_cast<uint8_t*>(rfs_heap_alloc(h, extent_node_bytes))), heap(h) {}
+        : p(static_cast<u8*>(rfs_heap_alloc(h, extent_node_bytes))), heap(h) {}
     ~node_mem() { rfs_heap_free(heap, p); }
     node_mem(const node_mem&) = delete;
     node_mem& operator=(const node_mem&) = delete;
     bool ok() const { return p != nullptr; }
-    uint8_t* data() const { return p; }
+    u8* data() const { return p; }
 };
 
 bool magics_ok(bptree_kind kind, const Bptree_meta_t& meta)
 {
-    const uint64_t* want = bptree_magics(kind);
+    const u64* want = bptree_magics(kind);
     return meta.magics[0] == want[0] && meta.magics[1] == want[1] &&
            meta.magics[2] == want[2] && meta.magics[3] == want[3];
 }
 
 /// 新建节点通用初始化（god extent_node_meta_init 对位；按 kind 落魔数档）
-void node_meta_init(bptree_kind kind, void* buf, uint16_t count, bool is_inner, bool is_root,
-                    uint64_t parent_ptr)
+void node_meta_init(bptree_kind kind, void* buf, u16 count, bool is_inner, bool is_root,
+                    u64 parent_ptr)
 {
     __builtin_memset(buf, 0, extent_node_bytes);
     Bptree_meta_t* meta = reinterpret_cast<Bptree_meta_t*>(buf);
-    const uint64_t* magics = bptree_magics(kind);
+    const u64* magics = bptree_magics(kind);
     meta->magics[0] = magics[0];
     meta->magics[1] = magics[1];
     meta->magics[2] = magics[2];
@@ -130,10 +131,10 @@ void node_meta_init(bptree_kind kind, void* buf, uint16_t count, bool is_inner, 
 }
 
 /// 节点最大开边界（叶 = 末项 fblkbase+length；内 = 末 hint.key；空 → 0）
-uint64_t node_max_key(const void* buf)
+u64 node_max_key(const void* buf)
 {
     const Bptree_meta_t* meta = reinterpret_cast<const Bptree_meta_t*>(buf);
-    const uint16_t cnt = (uint16_t)RFS_PP_COUNT(meta->parent_ptr);
+    const u16 cnt = (u16)RFS_PP_COUNT(meta->parent_ptr);
     if (cnt == 0) return 0;
     if (RFS_PP_IS_INNER(meta->parent_ptr)) {
         const Bptree_extent_inner_node_t* n =
@@ -145,7 +146,7 @@ uint64_t node_max_key(const void* buf)
 }
 
 /// 读节点并做「魔数 + 角色」校验。*is_leaf 出参。
-int read_node(mount& m, bptree_kind kind, uint64_t blk, void* buf, bool* is_leaf)
+int read_node(mount& m, bptree_kind kind, u64 blk, void* buf, bool* is_leaf)
 {
     if ((blk & 1ULL) != 0 || is_invalid52(blk)) return RC_ERR_STATE;
     if (!m.io_.read_piece(blk, buf)) return RC_ERR_IO;
@@ -156,17 +157,17 @@ int read_node(mount& m, bptree_kind kind, uint64_t blk, void* buf, bool* is_leaf
 }
 
 /// 分配一个 8K 节点块（2 块、2 块对齐）。失败 → RC_ERR_NO_BLOCK。
-int node_alloc(mount& m, uint64_t* blk)
+int node_alloc(mount& m, u64* blk)
 {
     return m.blk_alloc(extent_node_blocks, 1, blk);   /* 2 块对齐 = align_log2 1 */
 }
 
-int node_free(mount& m, uint64_t blk) { return m.blk_free(blk, extent_node_blocks); }
+int node_free(mount& m, u64 blk) { return m.blk_free(blk, extent_node_blocks); }
 
 /* ── 父链 key 刷新（god extent_refresh_key_chain 对位）── */
-int refresh_key_chain(mount& m, bptree_kind kind, uint64_t blk)
+int refresh_key_chain(mount& m, bptree_kind kind, u64 blk)
 {
-    uint64_t cur = blk;
+    u64 cur = blk;
     node_mem cb(m.heap()), pb(m.heap());
     if (!cb.ok() || !pb.ok()) return RC_ERR_STATE;
 
@@ -175,8 +176,8 @@ int refresh_key_chain(mount& m, bptree_kind kind, uint64_t blk)
         if (rc != RC_OK) return rc;
         const Bptree_meta_t* cm = reinterpret_cast<const Bptree_meta_t*>(cb.data());
         if (RFS_PP_IS_ROOT(cm->parent_ptr)) return RC_OK;
-        const uint64_t new_key = node_max_key(cb.data());
-        const uint64_t parent_blk = RFS_PP_PTR(cm->parent_ptr);
+        const u64 new_key = node_max_key(cb.data());
+        const u64 parent_blk = RFS_PP_PTR(cm->parent_ptr);
         if (is_invalid52(parent_blk)) return RC_ERR_STATE;
 
         rc = read_node(m, kind, parent_blk, pb.data(), nullptr);
@@ -184,8 +185,8 @@ int refresh_key_chain(mount& m, bptree_kind kind, uint64_t blk)
         Bptree_extent_inner_node_t* parent =
             reinterpret_cast<Bptree_extent_inner_node_t*>(pb.data());
         if (!RFS_PP_IS_INNER(parent->meta.parent_ptr)) return RC_ERR_STATE;
-        const uint16_t pcnt = (uint16_t)RFS_PP_COUNT(parent->meta.parent_ptr);
-        uint16_t i = 0;
+        const u16 pcnt = (u16)RFS_PP_COUNT(parent->meta.parent_ptr);
+        u16 i = 0;
         bool found = false;
         for (; i < pcnt; ++i) {
             if (RFS_PTR_ADDR(parent->extents[i].sub_node_ptr) == cur) {
@@ -206,13 +207,13 @@ int refresh_key_chain(mount& m, bptree_kind kind, uint64_t blk)
 
 struct split_result {
     int      rc = RC_OK;
-    uint64_t low  = 0;
-    uint64_t high = 0;
-    uint64_t low_key = 0;
+    u64 low  = 0;
+    u64 high = 0;
+    u64 low_key = 0;
 };
 
 /// 叶分裂（337 阶：左 168 / 右 count-168；不碰父层）
-split_result leaf_split(mount& m, bptree_kind kind, uint64_t victim_blk, uint64_t prealloc_blk)
+split_result leaf_split(mount& m, bptree_kind kind, u64 victim_blk, u64 prealloc_blk)
 {
     split_result res;
     node_mem vb(m.heap()), nb(m.heap());
@@ -223,22 +224,22 @@ split_result leaf_split(mount& m, bptree_kind kind, uint64_t victim_blk, uint64_
     Bptree_extent_leaf_node_t* victim =
         reinterpret_cast<Bptree_extent_leaf_node_t*>(vb.data());
     if (RFS_PP_IS_INNER(victim->meta.parent_ptr)) { res.rc = RC_ERR_STATE; return res; }
-    const uint16_t count = (uint16_t)RFS_PP_COUNT(victim->meta.parent_ptr);
+    const u16 count = (u16)RFS_PP_COUNT(victim->meta.parent_ptr);
     if (count <= extent_order) { res.rc = RC_ERR_STATE; return res; }   /* 只有超满才裂 */
 
     const bool victim_is_root = RFS_PP_IS_ROOT(victim->meta.parent_ptr) != 0;
-    const uint64_t old_next = RFS_PTR_ADDR(victim->meta.ptrs[2]);
+    const u64 old_next = RFS_PTR_ADDR(victim->meta.ptrs[2]);
 
     __builtin_memset(nb.data(), 0, extent_node_bytes);
     Bptree_extent_leaf_node_t* nl = reinterpret_cast<Bptree_extent_leaf_node_t*>(nb.data());
-    node_meta_init(kind, nb.data(), (uint16_t)(count - 168), false, false,
+    node_meta_init(kind, nb.data(), (u16)(count - 168), false, false,
                    RFS_PP_PTR(victim->meta.parent_ptr));
     RFS_PTR_SET_ADDR(nl->meta.ptrs[0], PTR_INVALID);
     RFS_PTR_SET_ADDR(nl->meta.ptrs[1], victim_blk);
     RFS_PTR_SET_ADDR(nl->meta.ptrs[2], victim_is_root ? invalid52 : old_next);
 
     __builtin_memcpy(nl->extents, &victim->extents[168],
-                     (uint64_t)(count - 168) * sizeof(extent_t));
+                     (u64)(count - 168) * sizeof(extent_t));
 
     RFS_PP_SET_COUNT(victim->meta.parent_ptr, 168);
     RFS_PTR_SET_ADDR(victim->meta.ptrs[2], prealloc_blk);
@@ -266,7 +267,7 @@ split_result leaf_split(mount& m, bptree_kind kind, uint64_t victim_blk, uint64_
 }
 
 /// 内节点分裂（右半孩子 reparent 到新块）
-split_result inner_split(mount& m, bptree_kind kind, uint64_t victim_blk, uint64_t prealloc_blk)
+split_result inner_split(mount& m, bptree_kind kind, u64 victim_blk, u64 prealloc_blk)
 {
     split_result res;
     node_mem vb(m.heap()), nb(m.heap());
@@ -277,28 +278,28 @@ split_result inner_split(mount& m, bptree_kind kind, uint64_t victim_blk, uint64
     Bptree_extent_inner_node_t* victim =
         reinterpret_cast<Bptree_extent_inner_node_t*>(vb.data());
     if (!RFS_PP_IS_INNER(victim->meta.parent_ptr)) { res.rc = RC_ERR_STATE; return res; }
-    const uint16_t count = (uint16_t)RFS_PP_COUNT(victim->meta.parent_ptr);
+    const u16 count = (u16)RFS_PP_COUNT(victim->meta.parent_ptr);
     if (count <= extent_order) { res.rc = RC_ERR_STATE; return res; }
 
     __builtin_memset(nb.data(), 0, extent_node_bytes);
     Bptree_extent_inner_node_t* ni = reinterpret_cast<Bptree_extent_inner_node_t*>(nb.data());
-    node_meta_init(kind, nb.data(), (uint16_t)(count - 168), true, false,
+    node_meta_init(kind, nb.data(), (u16)(count - 168), true, false,
                    RFS_PP_PTR(victim->meta.parent_ptr));
     RFS_PTR_SET_ADDR(ni->meta.ptrs[0], PTR_INVALID);
     RFS_PTR_SET_ADDR(ni->meta.ptrs[1], PTR_INVALID);
     RFS_PTR_SET_ADDR(ni->meta.ptrs[2], PTR_INVALID);
 
-    const uint16_t copy_count = (uint16_t)(count - 168);
+    const u16 copy_count = (u16)(count - 168);
     __builtin_memcpy(ni->extents, &victim->extents[168],
-                     (uint64_t)copy_count * sizeof(extent_hint_t));
+                     (u64)copy_count * sizeof(extent_hint_t));
     RFS_PP_SET_COUNT(victim->meta.parent_ptr, 168);
     res.low_key = victim->extents[167].key;
 
     if (!m.io_.write_piece(prealloc_blk, nb.data())) { res.rc = RC_ERR_IO; return res; }
 
     /* 右半孩子 reparent（否则上溯走错父） */
-    for (uint16_t i = 0; i < copy_count; ++i) {
-        const uint64_t child = RFS_PTR_ADDR(ni->extents[i].sub_node_ptr);
+    for (u16 i = 0; i < copy_count; ++i) {
+        const u64 child = RFS_PTR_ADDR(ni->extents[i].sub_node_ptr);
         if (is_invalid52(child)) { res.rc = RC_ERR_STATE; return res; }
         node_mem cb(m.heap());
         if (!cb.ok()) { res.rc = RC_ERR_STATE; return res; }
@@ -318,8 +319,8 @@ split_result inner_split(mount& m, bptree_kind kind, uint64_t victim_blk, uint64
 }
 
 /// 分裂结果应用到父层（父 count+1，超 337 标 parent_split）
-int apply_parent_split(mount& m, bptree_kind kind, uint64_t parent_blk, uint16_t victim_idx,
-                       uint64_t low_blk, uint64_t high_blk, uint64_t low_key,
+int apply_parent_split(mount& m, bptree_kind kind, u64 parent_blk, u16 victim_idx,
+                       u64 low_blk, u64 high_blk, u64 low_key,
                        bool* parent_split)
 {
     if (parent_split == nullptr) return RC_ERR_STATE;
@@ -332,33 +333,33 @@ int apply_parent_split(mount& m, bptree_kind kind, uint64_t parent_blk, uint16_t
     Bptree_extent_inner_node_t* parent =
         reinterpret_cast<Bptree_extent_inner_node_t*>(pb.data());
     if (!RFS_PP_IS_INNER(parent->meta.parent_ptr)) return RC_ERR_STATE;
-    const uint16_t count = (uint16_t)RFS_PP_COUNT(parent->meta.parent_ptr);
+    const u16 count = (u16)RFS_PP_COUNT(parent->meta.parent_ptr);
     if (victim_idx >= count) return RC_ERR_STATE;
     if (RFS_PTR_ADDR(parent->extents[victim_idx].sub_node_ptr) != low_blk)
         return RC_ERR_STATE;
 
     rc = read_node(m, kind, high_blk, hb.data(), nullptr);
     if (rc != RC_OK) return rc;
-    const uint64_t high_key = node_max_key(hb.data());
+    const u64 high_key = node_max_key(hb.data());
 
     parent->extents[victim_idx].key = low_key;
-    const uint16_t pos = (uint16_t)(victim_idx + 1);
+    const u16 pos = (u16)(victim_idx + 1);
     if (pos < count) {
         __builtin_memmove(&parent->extents[pos + 1], &parent->extents[pos],
-                   (uint64_t)(count - pos) * sizeof(extent_hint_t));
+                   (u64)(count - pos) * sizeof(extent_hint_t));
     }
     parent->extents[pos].key = high_key;
     RFS_PTR_SET_ADDR(parent->extents[pos].sub_node_ptr, high_blk);
     RFS_PTR_SET_FREE(parent->extents[pos].sub_node_ptr, 0);
-    RFS_PP_SET_COUNT(parent->meta.parent_ptr, (uint16_t)(count + 1));
-    if ((uint16_t)(count + 1) > extent_order) *parent_split = true;
+    RFS_PP_SET_COUNT(parent->meta.parent_ptr, (u16)(count + 1));
+    if ((u16)(count + 1) > extent_order) *parent_split = true;
     if (!m.io_.write_piece(parent_blk, pb.data())) return RC_ERR_IO;
     return RC_OK;
 }
 
 /// 分裂后建新根内节点（两子提为新根 hints[0]/[1]）
-int new_root_inner(mount& m, bptree_kind kind, uint64_t low_blk, uint64_t low_key, uint64_t high_blk,
-                   uint64_t owner_ino, uint64_t* root_blk, uint64_t prealloc_blk)
+int new_root_inner(mount& m, bptree_kind kind, u64 low_blk, u64 low_key, u64 high_blk,
+                   u64 owner_ino, u64* root_blk, u64 prealloc_blk)
 {
     if (root_blk == nullptr) return RC_ERR_STATE;
     node_mem rb(m.heap()), hb(m.heap());
@@ -402,13 +403,13 @@ int new_root_inner(mount& m, bptree_kind kind, uint64_t low_blk, uint64_t low_ke
 }
 
 /// 分裂级联（预算池由调用方按树高预分配）
-int split_cascade(mount& m, bptree_kind kind, uint64_t leaf_blk, const extent_trace& tr,
-                  uint64_t* pool, uint32_t pool_n, uint32_t* pool_used,
-                  uint64_t owner_ino, uint64_t* root_blk)
+int split_cascade(mount& m, bptree_kind kind, u64 leaf_blk, const extent_trace& tr,
+                  u64* pool, u32 pool_n, u32* pool_used,
+                  u64 owner_ino, u64* root_blk)
 {
     split_result sr = leaf_split(m, kind, leaf_blk, pool[(*pool_used)++]);
     if (sr.rc != RC_OK) return sr.rc;
-    const uint64_t high_leaf = sr.high;
+    const u64 high_leaf = sr.high;
 
     int rc = RC_OK;
     if (tr.depth == 1) {
@@ -417,14 +418,14 @@ int split_cascade(mount& m, bptree_kind kind, uint64_t leaf_blk, const extent_tr
                             pool[(*pool_used)++]);
         if (rc != RC_OK) return rc;
     } else {
-        const uint64_t parent = tr.blocks[tr.depth - 2];
-        const uint16_t child_idx = tr.child_idx[tr.depth - 2];
+        const u64 parent = tr.blocks[tr.depth - 2];
+        const u16 child_idx = tr.child_idx[tr.depth - 2];
         bool parent_split = false;
         rc = apply_parent_split(m, kind, parent, child_idx, leaf_blk, high_leaf, sr.low_key,
                                 &parent_split);
         if (rc != RC_OK) return rc;
 
-        uint64_t cur_parent = parent;
+        u64 cur_parent = parent;
         int guard = 0;
         while (parent_split) {
             if (++guard > 64) return RC_ERR_STATE;
@@ -436,7 +437,7 @@ int split_cascade(mount& m, bptree_kind kind, uint64_t leaf_blk, const extent_tr
                 reinterpret_cast<Bptree_extent_inner_node_t*>(pn.data());
             if (!RFS_PP_IS_INNER(cp->meta.parent_ptr)) return RC_ERR_STATE;
             const bool parent_is_root = RFS_PP_IS_ROOT(cp->meta.parent_ptr) != 0;
-            const uint64_t grand = RFS_PP_PTR(cp->meta.parent_ptr);
+            const u64 grand = RFS_PP_PTR(cp->meta.parent_ptr);
 
             if (*pool_used >= pool_n) return RC_ERR_STATE;
             split_result ir = inner_split(m, kind, cur_parent, pool[(*pool_used)++]);
@@ -457,8 +458,8 @@ int split_cascade(mount& m, bptree_kind kind, uint64_t leaf_blk, const extent_tr
             Bptree_extent_inner_node_t* gp =
                 reinterpret_cast<Bptree_extent_inner_node_t*>(gb.data());
             if (!RFS_PP_IS_INNER(gp->meta.parent_ptr)) return RC_ERR_STATE;
-            const uint16_t gcnt = (uint16_t)RFS_PP_COUNT(gp->meta.parent_ptr);
-            uint16_t gidx = 0;
+            const u16 gcnt = (u16)RFS_PP_COUNT(gp->meta.parent_ptr);
+            u16 gidx = 0;
             bool found = false;
             for (; gidx < gcnt; ++gidx) {
                 if (RFS_PTR_ADDR(gp->extents[gidx].sub_node_ptr) == cur_parent) {
@@ -481,11 +482,11 @@ int split_cascade(mount& m, bptree_kind kind, uint64_t leaf_blk, const extent_tr
 
 /* ── 平衡域（合并 / 抹匀 / 根收缩）── */
 
-int root_shrink(mount& m, bptree_kind kind, uint64_t* root_blk, uint64_t owner_ino);
+int root_shrink(mount& m, bptree_kind kind, u64* root_blk, u64 owner_ino);
 
 /// 父中 idx 指向的欠载子节点：合并或抹匀（god extent_node_balance 对位）
-int node_balance(mount& m, bptree_kind kind, uint64_t parent_blk, uint16_t idx, bool* need_balance,
-                 uint64_t owner_ino, uint64_t* root_blk)
+int node_balance(mount& m, bptree_kind kind, u64 parent_blk, u16 idx, bool* need_balance,
+                 u64 owner_ino, u64* root_blk)
 {
     if (need_balance == nullptr) return RC_ERR_STATE;
     *need_balance = false;
@@ -500,37 +501,37 @@ int node_balance(mount& m, bptree_kind kind, uint64_t parent_blk, uint16_t idx, 
     Bptree_extent_inner_node_t* parent =
         reinterpret_cast<Bptree_extent_inner_node_t*>(pb.data());
     if (!RFS_PP_IS_INNER(parent->meta.parent_ptr)) return RC_ERR_STATE;
-    const uint16_t parent_count = (uint16_t)RFS_PP_COUNT(parent->meta.parent_ptr);
+    const u16 parent_count = (u16)RFS_PP_COUNT(parent->meta.parent_ptr);
     if (idx >= parent_count) return RC_ERR_STATE;
 
-    const uint64_t child_blk = RFS_PTR_ADDR(parent->extents[idx].sub_node_ptr);
+    const u64 child_blk = RFS_PTR_ADDR(parent->extents[idx].sub_node_ptr);
     rc = read_node(m, kind, child_blk, cb.data(), nullptr);
     if (rc != RC_OK) return rc;
     Bptree_meta_t* child_meta = reinterpret_cast<Bptree_meta_t*>(cb.data());
-    const uint16_t child_count = (uint16_t)RFS_PP_COUNT(child_meta->parent_ptr);
+    const u16 child_count = (u16)RFS_PP_COUNT(child_meta->parent_ptr);
     const bool is_inner = RFS_PP_IS_INNER(child_meta->parent_ptr) != 0;
     if (child_count >= extent_min_fill) return RC_OK;   /* 已健康 */
 
-    uint16_t neighbor_idx = 0;
+    u16 neighbor_idx = 0;
     if (idx == 0) {
         if (parent_count == 1) return RC_ERR_STATE;     /* 根单孩 → 上层收缩 */
         neighbor_idx = 1;
     } else {
-        neighbor_idx = (uint16_t)(idx - 1);
+        neighbor_idx = (u16)(idx - 1);
     }
-    const uint64_t neighbor_blk = RFS_PTR_ADDR(parent->extents[neighbor_idx].sub_node_ptr);
+    const u64 neighbor_blk = RFS_PTR_ADDR(parent->extents[neighbor_idx].sub_node_ptr);
     rc = read_node(m, kind, neighbor_blk, nb.data(), nullptr);
     if (rc != RC_OK) return rc;
     Bptree_meta_t* neighbor_meta = reinterpret_cast<Bptree_meta_t*>(nb.data());
     if (RFS_PP_IS_INNER(neighbor_meta->parent_ptr) != (is_inner ? 1u : 0u))
         return RC_ERR_STATE;
-    const uint16_t neighbor_count = (uint16_t)RFS_PP_COUNT(neighbor_meta->parent_ptr);
-    const uint16_t total = (uint16_t)(child_count + neighbor_count);
+    const u16 neighbor_count = (u16)RFS_PP_COUNT(neighbor_meta->parent_ptr);
+    const u16 total = (u16)(child_count + neighbor_count);
 
-    auto reparent_children = [&](Bptree_extent_inner_node_t* node, uint64_t node_blk,
-                                 uint16_t cnt) -> int {
-        for (uint16_t i = 0; i < cnt; ++i) {
-            const uint64_t cblk = RFS_PTR_ADDR(node->extents[i].sub_node_ptr);
+    auto reparent_children = [&](Bptree_extent_inner_node_t* node, u64 node_blk,
+                                 u16 cnt) -> int {
+        for (u16 i = 0; i < cnt; ++i) {
+            const u64 cblk = RFS_PTR_ADDR(node->extents[i].sub_node_ptr);
             if (is_invalid52(cblk)) return RC_ERR_STATE;
             node_mem xb(m.heap());
             if (!xb.ok()) return RC_ERR_STATE;
@@ -555,15 +556,15 @@ int node_balance(mount& m, bptree_kind kind, uint64_t parent_blk, uint16_t idx, 
                 reinterpret_cast<Bptree_extent_inner_node_t*>(nb.data());
             if (idx == 0) {
                 __builtin_memcpy(&child->extents[child_count], neighbor->extents,
-                                 (uint64_t)neighbor_count * sizeof(extent_hint_t));
+                                 (u64)neighbor_count * sizeof(extent_hint_t));
             } else {
                 __builtin_memmove(&child->extents[neighbor_count], &child->extents[0],
-                           (uint64_t)child_count * sizeof(extent_hint_t));
+                           (u64)child_count * sizeof(extent_hint_t));
                 __builtin_memcpy(&child->extents[0], neighbor->extents,
-                                 (uint64_t)neighbor_count * sizeof(extent_hint_t));
+                                 (u64)neighbor_count * sizeof(extent_hint_t));
             }
             __builtin_memset(&child->extents[total],
-                             0, (uint64_t)(extent_order + 1 - total) * sizeof(extent_hint_t));
+                             0, (u64)(extent_order + 1 - total) * sizeof(extent_hint_t));
             RFS_PP_SET_COUNT(child->meta.parent_ptr, total);
             rc = reparent_children(child, child_blk, total);
             if (rc != RC_OK) return rc;
@@ -574,9 +575,9 @@ int node_balance(mount& m, bptree_kind kind, uint64_t parent_blk, uint16_t idx, 
                 reinterpret_cast<Bptree_extent_leaf_node_t*>(nb.data());
             if (idx == 0) {
                 __builtin_memcpy(&child->extents[child_count], neighbor->extents,
-                                 (uint64_t)neighbor_count * sizeof(extent_t));
+                                 (u64)neighbor_count * sizeof(extent_t));
                 RFS_PTR_SET_ADDR(child->meta.ptrs[2], RFS_PTR_ADDR(neighbor->meta.ptrs[2]));
-                const uint64_t next_blk = RFS_PTR_ADDR(neighbor->meta.ptrs[2]);
+                const u64 next_blk = RFS_PTR_ADDR(neighbor->meta.ptrs[2]);
                 if (!is_invalid52(next_blk)) {
                     node_mem xb(m.heap());
                     if (!xb.ok()) return RC_ERR_STATE;
@@ -589,11 +590,11 @@ int node_balance(mount& m, bptree_kind kind, uint64_t parent_blk, uint16_t idx, 
                 }
             } else {
                 __builtin_memmove(&child->extents[neighbor_count], &child->extents[0],
-                           (uint64_t)child_count * sizeof(extent_t));
+                           (u64)child_count * sizeof(extent_t));
                 __builtin_memcpy(&child->extents[0], neighbor->extents,
-                                 (uint64_t)neighbor_count * sizeof(extent_t));
+                                 (u64)neighbor_count * sizeof(extent_t));
                 RFS_PTR_SET_ADDR(child->meta.ptrs[1], RFS_PTR_ADDR(neighbor->meta.ptrs[1]));
-                const uint64_t prev_blk = RFS_PTR_ADDR(neighbor->meta.ptrs[1]);
+                const u64 prev_blk = RFS_PTR_ADDR(neighbor->meta.ptrs[1]);
                 if (!is_invalid52(prev_blk)) {
                     node_mem xb(m.heap());
                     if (!xb.ok()) return RC_ERR_STATE;
@@ -606,22 +607,22 @@ int node_balance(mount& m, bptree_kind kind, uint64_t parent_blk, uint16_t idx, 
                 }
             }
             __builtin_memset(&child->extents[total],
-                             0, (uint64_t)(extent_order + 1 - total) * sizeof(extent_t));
+                             0, (u64)(extent_order + 1 - total) * sizeof(extent_t));
             RFS_PP_SET_COUNT(child->meta.parent_ptr, total);
         }
         if (!m.io_.write_piece(child_blk, cb.data())) return RC_ERR_IO;
 
         /* 父：删邻居 hint，保留的 child hint key = 合并后 max */
-        const uint16_t del_idx = (idx == 0) ? 1 : (uint16_t)(idx - 1);
-        if ((uint16_t)(del_idx + 1) < parent_count) {
+        const u16 del_idx = (idx == 0) ? 1 : (u16)(idx - 1);
+        if ((u16)(del_idx + 1) < parent_count) {
             __builtin_memmove(&parent->extents[del_idx], &parent->extents[del_idx + 1],
-                       (uint64_t)(parent_count - del_idx - 1) * sizeof(extent_hint_t));
+                       (u64)(parent_count - del_idx - 1) * sizeof(extent_hint_t));
         }
-        RFS_PP_SET_COUNT(parent->meta.parent_ptr, (uint16_t)(parent_count - 1));
+        RFS_PP_SET_COUNT(parent->meta.parent_ptr, (u16)(parent_count - 1));
         __builtin_memset(&parent->extents[parent_count - 1], 0, sizeof(extent_hint_t));
-        const uint16_t kept = (idx == 0) ? 0 : (uint16_t)(idx - 1);
+        const u16 kept = (idx == 0) ? 0 : (u16)(idx - 1);
         parent->extents[kept].key = node_max_key(cb.data());
-        const uint16_t npc = (uint16_t)RFS_PP_COUNT(parent->meta.parent_ptr);
+        const u16 npc = (u16)RFS_PP_COUNT(parent->meta.parent_ptr);
         const bool parent_is_root = RFS_PP_IS_ROOT(parent->meta.parent_ptr) != 0;
         if (!parent_is_root && npc < extent_min_fill) *need_balance = true;
         if (!m.io_.write_piece(parent_blk, pb.data())) return RC_ERR_IO;
@@ -632,9 +633,9 @@ int node_balance(mount& m, bptree_kind kind, uint64_t parent_blk, uint16_t idx, 
     }
 
     /* ── total > 337：抹匀（左 total/2，右余） ── */
-    const uint16_t left_count  = (uint16_t)(total / 2);
-    const uint16_t right_count = (uint16_t)(total - left_count);
-    const uint16_t nb_idx = (idx == 0) ? 1 : (uint16_t)(idx - 1);
+    const u16 left_count  = (u16)(total / 2);
+    const u16 right_count = (u16)(total - left_count);
+    const u16 nb_idx = (idx == 0) ? 1 : (u16)(idx - 1);
 
     if (is_inner) {
         Bptree_extent_inner_node_t* child =
@@ -642,40 +643,40 @@ int node_balance(mount& m, bptree_kind kind, uint64_t parent_blk, uint16_t idx, 
         Bptree_extent_inner_node_t* neighbor =
             reinterpret_cast<Bptree_extent_inner_node_t*>(nb.data());
         extent_hint_t* merged = static_cast<extent_hint_t*>(
-            rfs_heap_alloc(m.heap(), (uint64_t)total * sizeof(extent_hint_t)));
+            rfs_heap_alloc(m.heap(), (u64)total * sizeof(extent_hint_t)));
         if (merged == nullptr) return RC_ERR_STATE;
         if (idx == 0) {
             __builtin_memcpy(merged, child->extents,
-                             (uint64_t)child_count * sizeof(extent_hint_t));
+                             (u64)child_count * sizeof(extent_hint_t));
             __builtin_memcpy(merged + child_count, neighbor->extents,
-                             (uint64_t)neighbor_count * sizeof(extent_hint_t));
+                             (u64)neighbor_count * sizeof(extent_hint_t));
         } else {
             __builtin_memcpy(merged, neighbor->extents,
-                             (uint64_t)neighbor_count * sizeof(extent_hint_t));
+                             (u64)neighbor_count * sizeof(extent_hint_t));
             __builtin_memcpy(merged + neighbor_count, child->extents,
-                             (uint64_t)child_count * sizeof(extent_hint_t));
+                             (u64)child_count * sizeof(extent_hint_t));
         }
         if (idx == 0) {
             __builtin_memcpy(child->extents, merged,
-                             (uint64_t)left_count * sizeof(extent_hint_t));
+                             (u64)left_count * sizeof(extent_hint_t));
             __builtin_memcpy(neighbor->extents, merged + left_count,
-                             (uint64_t)right_count * sizeof(extent_hint_t));
+                             (u64)right_count * sizeof(extent_hint_t));
             RFS_PP_SET_COUNT(child->meta.parent_ptr, left_count);
             RFS_PP_SET_COUNT(neighbor->meta.parent_ptr, right_count);
         } else {
             __builtin_memcpy(neighbor->extents, merged,
-                             (uint64_t)left_count * sizeof(extent_hint_t));
+                             (u64)left_count * sizeof(extent_hint_t));
             __builtin_memcpy(child->extents, merged + left_count,
-                             (uint64_t)right_count * sizeof(extent_hint_t));
+                             (u64)right_count * sizeof(extent_hint_t));
             RFS_PP_SET_COUNT(neighbor->meta.parent_ptr, left_count);
             RFS_PP_SET_COUNT(child->meta.parent_ptr, right_count);
         }
         rfs_heap_free(m.heap(), merged);
         rc = reparent_children(child, child_blk,
-                               (uint16_t)RFS_PP_COUNT(child->meta.parent_ptr));
+                               (u16)RFS_PP_COUNT(child->meta.parent_ptr));
         if (rc != RC_OK) return rc;
         rc = reparent_children(neighbor, neighbor_blk,
-                               (uint16_t)RFS_PP_COUNT(neighbor->meta.parent_ptr));
+                               (u16)RFS_PP_COUNT(neighbor->meta.parent_ptr));
         if (rc != RC_OK) return rc;
         if (!m.io_.write_piece(child_blk, cb.data())) return RC_ERR_IO;
         if (!m.io_.write_piece(neighbor_blk, nb.data())) return RC_ERR_IO;
@@ -685,25 +686,25 @@ int node_balance(mount& m, bptree_kind kind, uint64_t parent_blk, uint16_t idx, 
         Bptree_extent_leaf_node_t* neighbor =
             reinterpret_cast<Bptree_extent_leaf_node_t*>(nb.data());
         extent_t* merged = static_cast<extent_t*>(
-            rfs_heap_alloc(m.heap(), (uint64_t)total * sizeof(extent_t)));
+            rfs_heap_alloc(m.heap(), (u64)total * sizeof(extent_t)));
         if (merged == nullptr) return RC_ERR_STATE;
         if (idx == 0) {
-            __builtin_memcpy(merged, child->extents, (uint64_t)child_count * sizeof(extent_t));
+            __builtin_memcpy(merged, child->extents, (u64)child_count * sizeof(extent_t));
             __builtin_memcpy(merged + child_count, neighbor->extents,
-                             (uint64_t)neighbor_count * sizeof(extent_t));
-            __builtin_memcpy(child->extents, merged, (uint64_t)left_count * sizeof(extent_t));
+                             (u64)neighbor_count * sizeof(extent_t));
+            __builtin_memcpy(child->extents, merged, (u64)left_count * sizeof(extent_t));
             __builtin_memcpy(neighbor->extents, merged + left_count,
-                             (uint64_t)right_count * sizeof(extent_t));
+                             (u64)right_count * sizeof(extent_t));
             RFS_PP_SET_COUNT(child->meta.parent_ptr, left_count);
             RFS_PP_SET_COUNT(neighbor->meta.parent_ptr, right_count);
         } else {
             __builtin_memcpy(merged, neighbor->extents,
-                             (uint64_t)neighbor_count * sizeof(extent_t));
+                             (u64)neighbor_count * sizeof(extent_t));
             __builtin_memcpy(merged + neighbor_count, child->extents,
-                             (uint64_t)child_count * sizeof(extent_t));
-            __builtin_memcpy(neighbor->extents, merged, (uint64_t)left_count * sizeof(extent_t));
+                             (u64)child_count * sizeof(extent_t));
+            __builtin_memcpy(neighbor->extents, merged, (u64)left_count * sizeof(extent_t));
             __builtin_memcpy(child->extents, merged + left_count,
-                             (uint64_t)right_count * sizeof(extent_t));
+                             (u64)right_count * sizeof(extent_t));
             RFS_PP_SET_COUNT(neighbor->meta.parent_ptr, left_count);
             RFS_PP_SET_COUNT(child->meta.parent_ptr, right_count);
         }
@@ -721,10 +722,10 @@ int node_balance(mount& m, bptree_kind kind, uint64_t parent_blk, uint16_t idx, 
 }
 
 /// 根收缩：根内部只剩 1 孩 → 提升该孩为新根；旧根块延迟到 inode 提交后释放
-int root_shrink(mount& m, bptree_kind kind, uint64_t* root_blk, uint64_t owner_ino)
+int root_shrink(mount& m, bptree_kind kind, u64* root_blk, u64 owner_ino)
 {
     if (root_blk == nullptr) return RC_ERR_STATE;
-    const uint64_t old_root = *root_blk;
+    const u64 old_root = *root_blk;
 
     node_mem rb(m.heap()), cb(m.heap());
     if (!rb.ok() || !cb.ok()) return RC_ERR_STATE;
@@ -734,9 +735,9 @@ int root_shrink(mount& m, bptree_kind kind, uint64_t* root_blk, uint64_t owner_i
         reinterpret_cast<Bptree_extent_inner_node_t*>(rb.data());
     if (!RFS_PP_IS_ROOT(root->meta.parent_ptr)) return RC_ERR_STATE;
     if (!RFS_PP_IS_INNER(root->meta.parent_ptr)) return RC_OK;
-    if ((uint16_t)RFS_PP_COUNT(root->meta.parent_ptr) != 1) return RC_OK;
+    if ((u16)RFS_PP_COUNT(root->meta.parent_ptr) != 1) return RC_OK;
 
-    const uint64_t child_blk = RFS_PTR_ADDR(root->extents[0].sub_node_ptr);
+    const u64 child_blk = RFS_PTR_ADDR(root->extents[0].sub_node_ptr);
     rc = read_node(m, kind, child_blk, cb.data(), nullptr);
     if (rc != RC_OK) return rc;
     Bptree_meta_t* cm = reinterpret_cast<Bptree_meta_t*>(cb.data());
@@ -767,9 +768,9 @@ int root_shrink(mount& m, bptree_kind kind, uint64_t* root_blk, uint64_t owner_i
 }
 
 /// 欠载链修复（自下而上，父指针驱动）
-int balance_from(mount& m, bptree_kind kind, uint64_t child_blk, uint64_t owner_ino, uint64_t* root_blk)
+int balance_from(mount& m, bptree_kind kind, u64 child_blk, u64 owner_ino, u64* root_blk)
 {
-    uint64_t cur = child_blk;
+    u64 cur = child_blk;
     node_mem cb(m.heap()), pb(m.heap()), rb(m.heap());
     if (!cb.ok() || !pb.ok() || !rb.ok()) return RC_ERR_STATE;
 
@@ -777,7 +778,7 @@ int balance_from(mount& m, bptree_kind kind, uint64_t child_blk, uint64_t owner_
         int rc = read_node(m, kind, cur, cb.data(), nullptr);
         if (rc != RC_OK) return rc;
         const Bptree_meta_t* cm = reinterpret_cast<const Bptree_meta_t*>(cb.data());
-        const uint16_t cnt = (uint16_t)RFS_PP_COUNT(cm->parent_ptr);
+        const u16 cnt = (u16)RFS_PP_COUNT(cm->parent_ptr);
 
         if (RFS_PP_IS_ROOT(cm->parent_ptr)) {
             if (RFS_PP_IS_INNER(cm->parent_ptr) && cnt == 1)
@@ -786,15 +787,15 @@ int balance_from(mount& m, bptree_kind kind, uint64_t child_blk, uint64_t owner_
         }
         if (cnt >= extent_min_fill) return RC_OK;
 
-        const uint64_t parent_blk = RFS_PP_PTR(cm->parent_ptr);
+        const u64 parent_blk = RFS_PP_PTR(cm->parent_ptr);
         if (is_invalid52(parent_blk)) return RC_ERR_STATE;
         rc = read_node(m, kind, parent_blk, pb.data(), nullptr);
         if (rc != RC_OK) return rc;
         Bptree_extent_inner_node_t* parent =
             reinterpret_cast<Bptree_extent_inner_node_t*>(pb.data());
         if (!RFS_PP_IS_INNER(parent->meta.parent_ptr)) return RC_ERR_STATE;
-        const uint16_t pcnt = (uint16_t)RFS_PP_COUNT(parent->meta.parent_ptr);
-        uint16_t idx = 0;
+        const u16 pcnt = (u16)RFS_PP_COUNT(parent->meta.parent_ptr);
+        u16 idx = 0;
         bool found = false;
         for (; idx < pcnt; ++idx) {
             if (RFS_PTR_ADDR(parent->extents[idx].sub_node_ptr) == cur) {
@@ -817,7 +818,7 @@ int balance_from(mount& m, bptree_kind kind, uint64_t child_blk, uint64_t owner_
             if (rc != RC_OK) return rc;
             const Bptree_meta_t* rm = reinterpret_cast<const Bptree_meta_t*>(rb.data());
             if (RFS_PP_IS_ROOT(rm->parent_ptr) && RFS_PP_IS_INNER(rm->parent_ptr) &&
-                (uint16_t)RFS_PP_COUNT(rm->parent_ptr) == 1)
+                (u16)RFS_PP_COUNT(rm->parent_ptr) == 1)
                 return root_shrink(m, kind, root_blk, owner_ino);
             return RC_OK;
         }
@@ -832,8 +833,8 @@ int balance_from(mount& m, bptree_kind kind, uint64_t child_blk, uint64_t owner_
  *   动作 = 末项扩长 → 删后继首项 → 后继欠载走平衡链。
  * 本叶末项写入**先于**平衡（平衡可能把后继并回本叶，不能持旧缓冲）。
  */
-int merge_next_leaf_first(mount& m, bptree_kind kind, uint64_t leaf_blk, uint64_t owner_ino,
-                          uint64_t* root_blk)
+int merge_next_leaf_first(mount& m, bptree_kind kind, u64 leaf_blk, u64 owner_ino,
+                          u64* root_blk)
 {
     node_mem lb(m.heap()), xb(m.heap());
     if (!lb.ok() || !xb.ok()) return RC_ERR_STATE;
@@ -842,16 +843,16 @@ int merge_next_leaf_first(mount& m, bptree_kind kind, uint64_t leaf_blk, uint64_
     Bptree_extent_leaf_node_t* leaf = reinterpret_cast<Bptree_extent_leaf_node_t*>(lb.data());
     if (RFS_PP_IS_INNER(leaf->meta.parent_ptr)) return RC_ERR_STATE;
     if (RFS_PP_IS_ROOT(leaf->meta.parent_ptr)) return RC_OK;   /* 单叶树无后继 */
-    const uint16_t count = (uint16_t)RFS_PP_COUNT(leaf->meta.parent_ptr);
+    const u16 count = (u16)RFS_PP_COUNT(leaf->meta.parent_ptr);
     if (count == 0) return RC_OK;
-    const uint64_t next_blk = RFS_PTR_ADDR(leaf->meta.ptrs[2]);
+    const u64 next_blk = RFS_PTR_ADDR(leaf->meta.ptrs[2]);
     if (is_invalid52(next_blk)) return RC_OK;
 
     rc = read_node(m, kind, next_blk, xb.data(), nullptr);
     if (rc != RC_OK) return rc;
     Bptree_extent_leaf_node_t* next = reinterpret_cast<Bptree_extent_leaf_node_t*>(xb.data());
     if (RFS_PP_IS_INNER(next->meta.parent_ptr)) return RC_ERR_STATE;
-    const uint16_t ncnt = (uint16_t)RFS_PP_COUNT(next->meta.parent_ptr);
+    const u16 ncnt = (u16)RFS_PP_COUNT(next->meta.parent_ptr);
     if (ncnt == 0) return RC_OK;
 
     const extent_t last = leaf->extents[count - 1];
@@ -864,12 +865,12 @@ int merge_next_leaf_first(mount& m, bptree_kind kind, uint64_t leaf_blk, uint64_
 
     /* 顺序纪律：先删后继首项（此时该逻辑区间变洞 = 只泄漏），再扩本叶末项。
      * 反序会在崩溃窗口里出现「两条记录映射同一批物理块」（双引用）——不可接受。 */
-    if ((uint16_t)(ncnt - 1) > 0) {
+    if ((u16)(ncnt - 1) > 0) {
         __builtin_memmove(&next->extents[0], &next->extents[1],
-                   (uint64_t)(ncnt - 1) * sizeof(extent_t));
+                   (u64)(ncnt - 1) * sizeof(extent_t));
     }
     next->extents[ncnt - 1] = extent_t{};
-    RFS_PP_SET_COUNT(next->meta.parent_ptr, (uint16_t)(ncnt - 1));
+    RFS_PP_SET_COUNT(next->meta.parent_ptr, (u16)(ncnt - 1));
     if (!m.io_.write_piece(next_blk, xb.data())) return RC_ERR_IO;
 
     leaf->extents[count - 1] = nl;
@@ -877,7 +878,7 @@ int merge_next_leaf_first(mount& m, bptree_kind kind, uint64_t leaf_blk, uint64_
 
     rc = refresh_key_chain(m, kind, leaf_blk);
     if (rc != RC_OK) return rc;
-    if ((uint16_t)(ncnt - 1) < extent_min_fill)
+    if ((u16)(ncnt - 1) < extent_min_fill)
         return balance_from(m, kind, next_blk, owner_ino, root_blk);
     return RC_OK;
 }
@@ -887,8 +888,8 @@ int merge_next_leaf_first(mount& m, bptree_kind kind, uint64_t leaf_blk, uint64_
  *   本叶插入位在 0（段起点是本叶首项之前）且前驱叶末项逻辑/物理紧贴 → 并入前驱。
  *   返回 1 = 已吸收；0 = 不适用；<0 = -RC_ERR_*。
  */
-int merge_prev_leaf_last(mount& m, bptree_kind kind, uint64_t leaf_blk, const extent_t& ext,
-                         uint64_t owner_ino, uint64_t* root_blk)
+int merge_prev_leaf_last(mount& m, bptree_kind kind, u64 leaf_blk, const extent_t& ext,
+                         u64 owner_ino, u64* root_blk)
 {
     node_mem lb(m.heap()), pb(m.heap());
     if (!lb.ok() || !pb.ok()) return RC_ERR_STATE;
@@ -897,14 +898,14 @@ int merge_prev_leaf_last(mount& m, bptree_kind kind, uint64_t leaf_blk, const ex
     Bptree_extent_leaf_node_t* leaf = reinterpret_cast<Bptree_extent_leaf_node_t*>(lb.data());
     if (RFS_PP_IS_INNER(leaf->meta.parent_ptr)) return RC_ERR_STATE;
     if (RFS_PP_IS_ROOT(leaf->meta.parent_ptr)) return 0;
-    const uint64_t prev_blk = RFS_PTR_ADDR(leaf->meta.ptrs[1]);
+    const u64 prev_blk = RFS_PTR_ADDR(leaf->meta.ptrs[1]);
     if (is_invalid52(prev_blk)) return 0;
 
     rc = read_node(m, kind, prev_blk, pb.data(), nullptr);
     if (rc != RC_OK) return rc;
     Bptree_extent_leaf_node_t* prev = reinterpret_cast<Bptree_extent_leaf_node_t*>(pb.data());
     if (RFS_PP_IS_INNER(prev->meta.parent_ptr)) return RC_ERR_STATE;
-    const uint16_t pcnt = (uint16_t)RFS_PP_COUNT(prev->meta.parent_ptr);
+    const u16 pcnt = (u16)RFS_PP_COUNT(prev->meta.parent_ptr);
     if (pcnt == 0) return 0;
 
     const extent_t last = prev->extents[pcnt - 1];
@@ -925,20 +926,20 @@ int merge_prev_leaf_last(mount& m, bptree_kind kind, uint64_t leaf_blk, const ex
 
 /* ── 整树收集（回收 / 丢弃共用）── */
 struct u64vec {
-    uint64_t* v = nullptr;
-    uint32_t  n = 0;
-    uint32_t  cap = 0;
+    u64* v = nullptr;
+    u32  n = 0;
+    u32  cap = 0;
     const heap_env_t* heap = nullptr;
     explicit u64vec(const heap_env_t* h) : heap(h) {}
     ~u64vec() { rfs_heap_free(heap, v); }
-    bool push(uint64_t x)
+    bool push(u64 x)
     {
         if (n == cap) {
-            const uint32_t nc = (cap == 0) ? 16 : (cap * 2);
-            uint64_t* nv = static_cast<uint64_t*>(
-                rfs_heap_alloc(heap, (uint64_t)nc * sizeof(uint64_t)));
+            const u32 nc = (cap == 0) ? 16 : (cap * 2);
+            u64* nv = static_cast<u64*>(
+                rfs_heap_alloc(heap, (u64)nc * sizeof(u64)));
             if (nv == nullptr) return false;
-            for (uint32_t i = 0; i < n; ++i) nv[i] = v[i];
+            for (u32 i = 0; i < n; ++i) nv[i] = v[i];
             rfs_heap_free(heap, v);
             v = nv;
             cap = nc;
@@ -948,14 +949,14 @@ struct u64vec {
     }
     void sort_unique()
     {
-        for (uint32_t i = 1; i < n; ++i) {          /* 插入排序：条目数很小（≤ 叶数） */
-            const uint64_t key = v[i];
-            uint32_t j = i;
+        for (u32 i = 1; i < n; ++i) {          /* 插入排序：条目数很小（≤ 叶数） */
+            const u64 key = v[i];
+            u32 j = i;
             while (j > 0 && v[j - 1] > key) { v[j] = v[j - 1]; --j; }
             v[j] = key;
         }
-        uint32_t w = 0;
-        for (uint32_t i = 0; i < n; ++i) {
+        u32 w = 0;
+        for (u32 i = 0; i < n; ++i) {
             if (w == 0 || v[w - 1] != v[i]) v[w++] = v[i];
         }
         n = w;
@@ -963,14 +964,14 @@ struct u64vec {
 };
 
 /// 收集叶链与父层块（自底向上，遇根止）。数据区间由调用方按 leaves 处理。
-int collect_tree(mount& m, bptree_kind kind, uint64_t root_blk, u64vec* leaves, u64vec* layers)
+int collect_tree(mount& m, bptree_kind kind, u64 root_blk, u64vec* leaves, u64vec* layers)
 {
     if (leaves == nullptr || layers == nullptr) return RC_ERR_STATE;
     node_mem buf(m.heap());
     if (!buf.ok()) return RC_ERR_STATE;
 
     /* 最左叶：根沿 extents[0] 下钻 */
-    uint64_t cur = root_blk;
+    u64 cur = root_blk;
     bool found_leaf = false;
     for (int d = 0; d < 64; ++d) {
         int rc = read_node(m, kind, cur, buf.data(), nullptr);
@@ -979,7 +980,7 @@ int collect_tree(mount& m, bptree_kind kind, uint64_t root_blk, u64vec* leaves, 
         if (!RFS_PP_IS_INNER(meta->parent_ptr)) { found_leaf = true; break; }
         const Bptree_extent_inner_node_t* inner =
             reinterpret_cast<const Bptree_extent_inner_node_t*>(buf.data());
-        const uint16_t cnt = (uint16_t)RFS_PP_COUNT(meta->parent_ptr);
+        const u16 cnt = (u16)RFS_PP_COUNT(meta->parent_ptr);
         if (cnt == 0) return RC_ERR_STATE;
         cur = RFS_PTR_ADDR(inner->extents[0].sub_node_ptr);
     }
@@ -1003,19 +1004,19 @@ int collect_tree(mount& m, bptree_kind kind, uint64_t root_blk, u64vec* leaves, 
     layers->sort_unique();
 
     u64vec level(m.heap());            /* 当前层 */
-    for (uint32_t i = 0; i < layers->n; ++i) {
+    for (u32 i = 0; i < layers->n; ++i) {
         if (!level.push(layers->v[i])) return RC_ERR_STATE;
     }
     layers->n = 0;
 
     bool saw_root = false;
     while (level.n > 0) {
-        for (uint32_t i = 0; i < level.n; ++i) {
+        for (u32 i = 0; i < level.n; ++i) {
             if (!layers->push(level.v[i])) return RC_ERR_STATE;   /* 记本层 */
         }
         u64vec next(m.heap());
         saw_root = false;
-        for (uint32_t i = 0; i < level.n; ++i) {
+        for (u32 i = 0; i < level.n; ++i) {
             int rc = read_node(m, kind, level.v[i], buf.data(), nullptr);
             if (rc != RC_OK) return rc;
             const Bptree_meta_t* meta = reinterpret_cast<const Bptree_meta_t*>(buf.data());
@@ -1026,7 +1027,7 @@ int collect_tree(mount& m, bptree_kind kind, uint64_t root_blk, u64vec* leaves, 
         if (saw_root) break;
         next.sort_unique();
         level.n = 0;
-        for (uint32_t i = 0; i < next.n; ++i) {
+        for (u32 i = 0; i < next.n; ++i) {
             if (!level.push(next.v[i])) return RC_ERR_STATE;
         }
     }
@@ -1039,10 +1040,10 @@ int collect_tree(mount& m, bptree_kind kind, uint64_t root_blk, u64vec* leaves, 
  * 公开面
  * ════════════════════════════════════════════════════════════════ */
 
-int extent_new_root_leaf(mount& m, uint64_t owner_ino, uint64_t* root_blk, bptree_kind kind)
+int extent_new_root_leaf(mount& m, u64 owner_ino, u64* root_blk, bptree_kind kind)
 {
     if (root_blk == nullptr) return RC_ERR_STATE;
-    uint64_t blk = 0;
+    u64 blk = 0;
     int rc = node_alloc(m, &blk);
     if (rc != RC_OK) return rc;
 
@@ -1061,7 +1062,7 @@ int extent_new_root_leaf(mount& m, uint64_t owner_ino, uint64_t* root_blk, bptre
     return RC_OK;
 }
 
-int extent_walk(mount& m, uint64_t root_blk, uint64_t lblk, extent_trace* tr, bptree_kind kind)
+int extent_walk(mount& m, u64 root_blk, u64 lblk, extent_trace* tr, bptree_kind kind)
 {
     if (tr == nullptr) return RC_ERR_STATE;
     tr->depth = 0;
@@ -1069,7 +1070,7 @@ int extent_walk(mount& m, uint64_t root_blk, uint64_t lblk, extent_trace* tr, bp
     node_mem buf(m.heap());
     if (!buf.ok()) return RC_ERR_STATE;
 
-    uint64_t cur = root_blk;
+    u64 cur = root_blk;
     for (int d = 0; d < 64; ++d) {
         if ((cur & 1ULL) != 0 || is_invalid52(cur)) return RC_ERR_STATE;
         if (!m.io_.read_piece(cur, buf.data())) return RC_ERR_IO;
@@ -1081,13 +1082,13 @@ int extent_walk(mount& m, uint64_t root_blk, uint64_t lblk, extent_trace* tr, bp
         if (!RFS_PP_IS_INNER(meta->parent_ptr)) {
             const Bptree_extent_leaf_node_t* leaf =
                 reinterpret_cast<const Bptree_extent_leaf_node_t*>(buf.data());
-            const uint16_t count = (uint16_t)RFS_PP_COUNT(meta->parent_ptr);
+            const u16 count = (u16)RFS_PP_COUNT(meta->parent_ptr);
             if (count > extent_order) return RC_ERR_STATE;
-            uint16_t lo = 0, hi = count;
-            uint16_t glb = extent_glb_none;
+            u16 lo = 0, hi = count;
+            u16 glb = extent_glb_none;
             while (lo < hi) {
-                const uint16_t mid = (uint16_t)(lo + (hi - lo) / 2);
-                if (leaf->extents[mid].fblkbase <= lblk) { glb = mid; lo = (uint16_t)(mid + 1); }
+                const u16 mid = (u16)(lo + (hi - lo) / 2);
+                if (leaf->extents[mid].fblkbase <= lblk) { glb = mid; lo = (u16)(mid + 1); }
                 else hi = mid;
             }
             tr->child_idx[d] = glb;
@@ -1101,22 +1102,22 @@ int extent_walk(mount& m, uint64_t root_blk, uint64_t lblk, extent_trace* tr, bp
 
         const Bptree_extent_inner_node_t* inner =
             reinterpret_cast<const Bptree_extent_inner_node_t*>(buf.data());
-        const uint16_t count = (uint16_t)RFS_PP_COUNT(meta->parent_ptr);
+        const u16 count = (u16)RFS_PP_COUNT(meta->parent_ptr);
         if (count == 0) return RC_ERR_STATE;
-        uint16_t lo = 0, hi = count;
+        u16 lo = 0, hi = count;
         while (lo < hi) {   /* 第一个 key > target（严格上界；== 落右子树） */
-            const uint16_t mid = (uint16_t)(lo + (hi - lo) / 2);
-            if (inner->extents[mid].key <= lblk) lo = (uint16_t)(mid + 1);
+            const u16 mid = (u16)(lo + (hi - lo) / 2);
+            if (inner->extents[mid].key <= lblk) lo = (u16)(mid + 1);
             else hi = mid;
         }
-        const uint16_t idx = (lo < count) ? lo : (uint16_t)(count - 1);
+        const u16 idx = (lo < count) ? lo : (u16)(count - 1);
         tr->child_idx[d] = idx;
         cur = RFS_PTR_ADDR(inner->extents[idx].sub_node_ptr);
     }
     return RC_ERR_STATE;   /* 深度超限：树成环 / 指针损坏 */
 }
 
-int extent_lookup(mount& m, uint64_t root_blk, uint64_t lblk, uint64_t* phys, bptree_kind kind)
+int extent_lookup(mount& m, u64 root_blk, u64 lblk, u64* phys, bptree_kind kind)
 {
     if (phys == nullptr) return RC_ERR_STATE;
     extent_trace tr;
@@ -1130,14 +1131,14 @@ int extent_lookup(mount& m, uint64_t root_blk, uint64_t lblk, uint64_t* phys, bp
     if (rc != RC_OK) return rc;
     const Bptree_extent_leaf_node_t* leaf =
         reinterpret_cast<const Bptree_extent_leaf_node_t*>(lb.data());
-    const uint16_t glb = tr.child_idx[tr.depth - 1];
-    if (glb >= (uint16_t)RFS_PP_COUNT(leaf->meta.parent_ptr)) return RC_ERR_STATE;
+    const u16 glb = tr.child_idx[tr.depth - 1];
+    if (glb >= (u16)RFS_PP_COUNT(leaf->meta.parent_ptr)) return RC_ERR_STATE;
     const extent_t e = leaf->extents[glb];
     *phys = ext_phys(e) + (lblk - e.fblkbase);
     return RC_OK;
 }
 
-int extent_map(mount& m, uint64_t* root_blk, uint64_t owner_ino, const extent_t& ext,
+int extent_map(mount& m, u64* root_blk, u64 owner_ino, const extent_t& ext,
                bptree_kind kind)
 {
     if (root_blk == nullptr) return RC_ERR_STATE;
@@ -1149,8 +1150,8 @@ int extent_map(mount& m, uint64_t* root_blk, uint64_t owner_ino, const extent_t&
     if (rc != RC_OK) return rc;
     if (tr.leaf_hit) return RC_ERR_OVERLAP;     /* 起点被既有记录覆盖 */
 
-    const uint64_t leaf_blk = tr.blocks[tr.depth - 1];
-    const uint16_t glb = tr.child_idx[tr.depth - 1];
+    const u64 leaf_blk = tr.blocks[tr.depth - 1];
+    const u16 glb = tr.child_idx[tr.depth - 1];
 
     node_mem lb(m.heap());
     if (!lb.ok()) return RC_ERR_STATE;
@@ -1158,10 +1159,10 @@ int extent_map(mount& m, uint64_t* root_blk, uint64_t owner_ino, const extent_t&
     if (rc != RC_OK) return rc;
     Bptree_extent_leaf_node_t* leaf = reinterpret_cast<Bptree_extent_leaf_node_t*>(lb.data());
     if (RFS_PP_IS_INNER(leaf->meta.parent_ptr)) return RC_ERR_STATE;
-    const uint16_t count = (uint16_t)RFS_PP_COUNT(leaf->meta.parent_ptr);
+    const u16 count = (u16)RFS_PP_COUNT(leaf->meta.parent_ptr);
     if (count > extent_order) return RC_ERR_STATE;
 
-    const uint16_t pos = (glb == extent_glb_none) ? 0 : (uint16_t)(glb + 1);
+    const u16 pos = (glb == extent_glb_none) ? 0 : (u16)(glb + 1);
     if (pos < count) {   /* 右邻重叠防御（所有形态共用，先于融合判定） */
         const extent_t r = leaf->extents[pos];
         if (ext.fblkbase + ext.length > r.fblkbase) return RC_ERR_OVERLAP;
@@ -1189,7 +1190,7 @@ int extent_map(mount& m, uint64_t* root_blk, uint64_t owner_ino, const extent_t&
      * → 并进后继叶。L 为真时走叶内左融合 + merge_next_leaf_first 收尾（三连
      * 跨叶的情形），不能在这里把段塞进后继叶。 */
     if (!L && !R && pos == count && !RFS_PP_IS_ROOT(leaf->meta.parent_ptr)) {
-        const uint64_t next_blk = RFS_PTR_ADDR(leaf->meta.ptrs[2]);
+        const u64 next_blk = RFS_PTR_ADDR(leaf->meta.ptrs[2]);
         if (!is_invalid52(next_blk)) {
             node_mem xb(m.heap());
             if (!xb.ok()) return RC_ERR_STATE;
@@ -1198,7 +1199,7 @@ int extent_map(mount& m, uint64_t* root_blk, uint64_t owner_ino, const extent_t&
             Bptree_extent_leaf_node_t* next =
                 reinterpret_cast<Bptree_extent_leaf_node_t*>(xb.data());
             if (RFS_PP_IS_INNER(next->meta.parent_ptr)) return RC_ERR_STATE;
-            const uint16_t ncnt = (uint16_t)RFS_PP_COUNT(next->meta.parent_ptr);
+            const u16 ncnt = (u16)RFS_PP_COUNT(next->meta.parent_ptr);
             if (ncnt > 0) {
                 const extent_t f = next->extents[0];
                 if (ext.fblkbase + ext.length > f.fblkbase) return RC_ERR_OVERLAP;
@@ -1222,19 +1223,19 @@ int extent_map(mount& m, uint64_t* root_blk, uint64_t owner_ino, const extent_t&
         extent_t ng = g;
         ng.length = (r.fblkbase + r.length) - g.fblkbase;
         leaf->extents[glb] = ng;
-        if ((uint16_t)(pos + 1) < count) {
+        if ((u16)(pos + 1) < count) {
             __builtin_memmove(&leaf->extents[pos], &leaf->extents[pos + 1],
-                       (uint64_t)(count - pos - 1) * sizeof(extent_t));
+                       (u64)(count - pos - 1) * sizeof(extent_t));
         }
         leaf->extents[count - 1] = extent_t{};
-        const uint16_t ncnt = (uint16_t)(count - 1);
+        const u16 ncnt = (u16)(count - 1);
         RFS_PP_SET_COUNT(leaf->meta.parent_ptr, ncnt);
         if (!m.io_.write_piece(leaf_blk, lb.data())) return RC_ERR_IO;
         if (pos + 1 == count) {         /* 吞掉的是叶末项 → max 变，需刷链 */
             rc = refresh_key_chain(m, kind, leaf_blk);
             if (rc != RC_OK) return rc;
         }
-        if ((uint16_t)(pos + 1) == count) {
+        if ((u16)(pos + 1) == count) {
             const int mr = merge_next_leaf_first(m, kind, leaf_blk, owner_ino, root_blk);
             if (mr != RC_OK) return mr;
         }
@@ -1266,18 +1267,18 @@ int extent_map(mount& m, uint64_t* root_blk, uint64_t owner_ino, const extent_t&
     }
 
     /* ── 纯插 ── */
-    uint64_t pool[68];
-    uint32_t pool_n = 0, pool_used = 0;
+    u64 pool[68];
+    u32 pool_n = 0, pool_used = 0;
     const bool need_budget = (count == extent_order);
     if (need_budget) {
         const int want = tr.depth + 1;
-        pool_n = (uint32_t)want;
+        pool_n = (u32)want;
         if (pool_n > 68) return RC_ERR_STATE;
-        for (uint32_t i = 0; i < pool_n; ++i) {
-            uint64_t b = 0;
+        for (u32 i = 0; i < pool_n; ++i) {
+            u64 b = 0;
             rc = node_alloc(m, &b);
             if (rc != RC_OK) {
-                for (uint32_t k = 0; k < i; ++k) (void)node_free(m, pool[k]);
+                for (u32 k = 0; k < i; ++k) (void)node_free(m, pool[k]);
                 return rc;              /* 未 dirty：树零改动 */
             }
             pool[i] = b;
@@ -1286,22 +1287,22 @@ int extent_map(mount& m, uint64_t* root_blk, uint64_t owner_ino, const extent_t&
 
     if (pos < count) {
         __builtin_memmove(&leaf->extents[pos + 1], &leaf->extents[pos],
-                   (uint64_t)(count - pos) * sizeof(extent_t));
+                   (u64)(count - pos) * sizeof(extent_t));
     }
     leaf->extents[pos] = ext;
-    const uint16_t ncnt = (uint16_t)(count + 1);
+    const u16 ncnt = (u16)(count + 1);
     RFS_PP_SET_COUNT(leaf->meta.parent_ptr, ncnt);
     if (!m.io_.write_piece(leaf_blk, lb.data())) {
-        for (uint32_t k = 0; k < pool_n; ++k) (void)node_free(m, pool[k]);
+        for (u32 k = 0; k < pool_n; ++k) (void)node_free(m, pool[k]);
         return RC_ERR_IO;
     }
 
     if (ncnt > extent_order) {
         rc = split_cascade(m, kind, leaf_blk, tr, pool, pool_n, &pool_used, owner_ino, root_blk);
-        for (uint32_t k = pool_used; k < pool_n; ++k) (void)node_free(m, pool[k]);
+        for (u32 k = pool_used; k < pool_n; ++k) (void)node_free(m, pool[k]);
         return rc;
     }
-    for (uint32_t k = 0; k < pool_n; ++k) (void)node_free(m, pool[k]);   /* 防御：不应有 */
+    for (u32 k = 0; k < pool_n; ++k) (void)node_free(m, pool[k]);   /* 防御：不应有 */
 
     if (pos == count) {                 /* 插在叶末 → 可能与后继叶首项紧贴 */
         const int mr = merge_next_leaf_first(m, kind, leaf_blk, owner_ino, root_blk);
@@ -1310,7 +1311,7 @@ int extent_map(mount& m, uint64_t* root_blk, uint64_t owner_ino, const extent_t&
     return refresh_key_chain(m, kind, leaf_blk);
 }
 
-int extent_unmap(mount& m, uint64_t* root_blk, uint64_t owner_ino, const extent_t& ext,
+int extent_unmap(mount& m, u64* root_blk, u64 owner_ino, const extent_t& ext,
                  bptree_kind kind)
 {
     if (root_blk == nullptr) return RC_ERR_STATE;
@@ -1321,8 +1322,8 @@ int extent_unmap(mount& m, uint64_t* root_blk, uint64_t owner_ino, const extent_
     if (rc != RC_OK) return rc;
     if (!tr.leaf_hit) return RC_ERR_NOT_FOUND;
 
-    const uint64_t leaf_blk = tr.blocks[tr.depth - 1];
-    const uint16_t glb = tr.child_idx[tr.depth - 1];
+    const u64 leaf_blk = tr.blocks[tr.depth - 1];
+    const u16 glb = tr.child_idx[tr.depth - 1];
 
     node_mem lb(m.heap());
     if (!lb.ok()) return RC_ERR_STATE;
@@ -1330,25 +1331,25 @@ int extent_unmap(mount& m, uint64_t* root_blk, uint64_t owner_ino, const extent_
     if (rc != RC_OK) return rc;
     Bptree_extent_leaf_node_t* leaf = reinterpret_cast<Bptree_extent_leaf_node_t*>(lb.data());
     if (RFS_PP_IS_INNER(leaf->meta.parent_ptr)) return RC_ERR_STATE;
-    const uint16_t count = (uint16_t)RFS_PP_COUNT(leaf->meta.parent_ptr);
+    const u16 count = (u16)RFS_PP_COUNT(leaf->meta.parent_ptr);
     if (glb == extent_glb_none || glb >= count) return RC_ERR_STATE;
 
     const extent_t rec = leaf->extents[glb];
-    const uint64_t off = ext.fblkbase - rec.fblkbase;
+    const u64 off = ext.fblkbase - rec.fblkbase;
     if (off >= rec.length) return RC_ERR_STATE;
     if (ext.length > rec.length - off) return RC_ERR_STATE;      /* 终点越出记录 */
     if (ext_phys(rec) + off != ext_phys(ext)) return RC_ERR_STATE;  /* 账本自洽 */
 
-    const uint64_t rem_tail = rec.length - off - ext.length;
+    const u64 rem_tail = rec.length - off - ext.length;
 
     if (ext.length == rec.length) {
         /* ── full：整条删（欠载 → 平衡链） ── */
-        if ((uint16_t)(glb + 1) < count) {
+        if ((u16)(glb + 1) < count) {
             __builtin_memmove(&leaf->extents[glb], &leaf->extents[glb + 1],
-                       (uint64_t)(count - glb - 1) * sizeof(extent_t));
+                       (u64)(count - glb - 1) * sizeof(extent_t));
         }
         leaf->extents[count - 1] = extent_t{};
-        const uint16_t ncnt = (uint16_t)(count - 1);
+        const u16 ncnt = (u16)(count - 1);
         RFS_PP_SET_COUNT(leaf->meta.parent_ptr, ncnt);
         if (!m.io_.write_piece(leaf_blk, lb.data())) return RC_ERR_IO;
 
@@ -1377,17 +1378,17 @@ int extent_unmap(mount& m, uint64_t* root_blk, uint64_t owner_ino, const extent_
     }
 
     /* ── mid：一拆二（左段留原槽 + 右段插入 glb+1） ── */
-    uint64_t pool[68];
-    uint32_t pool_n = 0, pool_used = 0;
+    u64 pool[68];
+    u32 pool_n = 0, pool_used = 0;
     if (count == extent_order) {
         const int want = tr.depth + 1;
-        pool_n = (uint32_t)want;
+        pool_n = (u32)want;
         if (pool_n > 68) return RC_ERR_STATE;
-        for (uint32_t i = 0; i < pool_n; ++i) {
-            uint64_t b = 0;
+        for (u32 i = 0; i < pool_n; ++i) {
+            u64 b = 0;
             rc = node_alloc(m, &b);
             if (rc != RC_OK) {
-                for (uint32_t k = 0; k < i; ++k) (void)node_free(m, pool[k]);
+                for (u32 k = 0; k < i; ++k) (void)node_free(m, pool[k]);
                 return rc;
             }
             pool[i] = b;
@@ -1402,29 +1403,29 @@ int extent_unmap(mount& m, uint64_t* root_blk, uint64_t owner_ino, const extent_
     ext_set_phys(right, ext_phys(right) + off + ext.length);
 
     leaf->extents[glb] = left;
-    const uint16_t ipos = (uint16_t)(glb + 1);
+    const u16 ipos = (u16)(glb + 1);
     if (ipos < count) {
         __builtin_memmove(&leaf->extents[ipos + 1], &leaf->extents[ipos],
-                   (uint64_t)(count - ipos) * sizeof(extent_t));
+                   (u64)(count - ipos) * sizeof(extent_t));
     }
     leaf->extents[ipos] = right;
-    const uint16_t ncnt = (uint16_t)(count + 1);
+    const u16 ncnt = (u16)(count + 1);
     RFS_PP_SET_COUNT(leaf->meta.parent_ptr, ncnt);
     if (!m.io_.write_piece(leaf_blk, lb.data())) {
-        for (uint32_t k = 0; k < pool_n; ++k) (void)node_free(m, pool[k]);
+        for (u32 k = 0; k < pool_n; ++k) (void)node_free(m, pool[k]);
         return RC_ERR_IO;
     }
 
     if (ncnt > extent_order) {
         rc = split_cascade(m, kind, leaf_blk, tr, pool, pool_n, &pool_used, owner_ino, root_blk);
-        for (uint32_t k = pool_used; k < pool_n; ++k) (void)node_free(m, pool[k]);
+        for (u32 k = pool_used; k < pool_n; ++k) (void)node_free(m, pool[k]);
         return rc;
     }
-    for (uint32_t k = 0; k < pool_n; ++k) (void)node_free(m, pool[k]);
+    for (u32 k = 0; k < pool_n; ++k) (void)node_free(m, pool[k]);
     return refresh_key_chain(m, kind, leaf_blk);
 }
 
-int extent_release_tree(mount& m, uint64_t root_blk, uint64_t owner_ino, bptree_kind kind)
+int extent_release_tree(mount& m, u64 root_blk, u64 owner_ino, bptree_kind kind)
 {
     if (is_invalid52(root_blk)) return RC_ERR_STATE;
     u64vec leaves(m.heap()), layers(m.heap());
@@ -1435,53 +1436,53 @@ int extent_release_tree(mount& m, uint64_t root_blk, uint64_t owner_ino, bptree_
     if (!buf.ok()) return RC_ERR_STATE;
 
     /* 数据区间：逐叶逐记录挂账（inode 提交后 free） */
-    for (uint32_t i = 0; i < leaves.n; ++i) {
+    for (u32 i = 0; i < leaves.n; ++i) {
         rc = read_node(m, kind, leaves.v[i], buf.data(), nullptr);
         if (rc != RC_OK) return rc;
         const Bptree_extent_leaf_node_t* leaf =
             reinterpret_cast<const Bptree_extent_leaf_node_t*>(buf.data());
-        const uint16_t cnt = (uint16_t)RFS_PP_COUNT(leaf->meta.parent_ptr);
-        for (uint16_t k = 0; k < cnt; ++k) {
+        const u16 cnt = (u16)RFS_PP_COUNT(leaf->meta.parent_ptr);
+        for (u16 k = 0; k < cnt; ++k) {
             const extent_t e = leaf->extents[k];
             if (e.length == 0) continue;
             if (!m.pending_.add(owner_ino, ext_phys(e), e.length)) return RC_ERR_STATE;
         }
     }
     /* 节点块：叶 + 各层父（collect_tree 的 layers 在多层树里已包含根） */
-    for (uint32_t i = 0; i < leaves.n; ++i) {
+    for (u32 i = 0; i < leaves.n; ++i) {
         if (!m.pending_.add(owner_ino, leaves.v[i], extent_node_blocks)) return RC_ERR_STATE;
     }
-    for (uint32_t i = 0; i < layers.n; ++i) {
+    for (u32 i = 0; i < layers.n; ++i) {
         if (!m.pending_.add(owner_ino, layers.v[i], extent_node_blocks)) return RC_ERR_STATE;
     }
     return RC_OK;
 }
 
-int extent_release_tree_nodes(mount& m, uint64_t root_blk, uint64_t owner_ino,
+int extent_release_tree_nodes(mount& m, u64 root_blk, u64 owner_ino,
                               bptree_kind kind)
 {
     if (is_invalid52(root_blk)) return RC_ERR_STATE;
     u64vec leaves(m.heap()), layers(m.heap());
     int rc = collect_tree(m, kind, root_blk, &leaves, &layers);
     if (rc != RC_OK) return rc;
-    for (uint32_t i = 0; i < leaves.n; ++i) {
+    for (u32 i = 0; i < leaves.n; ++i) {
         if (!m.pending_.add(owner_ino, leaves.v[i], extent_node_blocks)) return RC_ERR_STATE;
     }
-    for (uint32_t i = 0; i < layers.n; ++i) {
+    for (u32 i = 0; i < layers.n; ++i) {
         if (!m.pending_.add(owner_ino, layers.v[i], extent_node_blocks)) return RC_ERR_STATE;
     }
     return RC_OK;
 }
 
-int extent_discard_tree(mount& m, uint64_t root_blk, bptree_kind kind)
+int extent_discard_tree(mount& m, u64 root_blk, bptree_kind kind)
 {
     if (is_invalid52(root_blk)) return RC_ERR_STATE;
     u64vec leaves(m.heap()), layers(m.heap());
     int rc = collect_tree(m, kind, root_blk, &leaves, &layers);
     if (rc != RC_OK) return rc;
 
-    for (uint32_t i = 0; i < leaves.n; ++i) (void)node_free(m, leaves.v[i]);
-    for (uint32_t i = 0; i < layers.n; ++i) (void)node_free(m, layers.v[i]);
+    for (u32 i = 0; i < leaves.n; ++i) (void)node_free(m, leaves.v[i]);
+    for (u32 i = 0; i < layers.n; ++i) (void)node_free(m, layers.v[i]);
     return RC_OK;
 }
 
@@ -1494,7 +1495,7 @@ extent_scan::~extent_scan()
     buf_ = nullptr;
 }
 
-int extent_scan::begin(mount& m, uint64_t root_blk, uint64_t from_lblk, bptree_kind kind)
+int extent_scan::begin(mount& m, u64 root_blk, u64 from_lblk, bptree_kind kind)
 {
     /* 复用同一个 scan 对象跨世界时，旧缓冲必须按**旧的**堆归还。 */
     if (heap_ != m.heap()) {
@@ -1513,9 +1514,9 @@ int extent_scan::begin(mount& m, uint64_t root_blk, uint64_t from_lblk, bptree_k
     int rc = extent_walk(m, root_blk, from_lblk, &tr, kind);
     if (rc != RC_OK) return rc;
     leaf_ = tr.blocks[tr.depth - 1];
-    const uint16_t glb = tr.child_idx[tr.depth - 1];
+    const u16 glb = tr.child_idx[tr.depth - 1];
     if (tr.leaf_hit) idx_ = glb;
-    else if (glb != extent_glb_none) idx_ = (uint16_t)(glb + 1);
+    else if (glb != extent_glb_none) idx_ = (u16)(glb + 1);
     else idx_ = 0;
     return RC_OK;
 }
@@ -1526,7 +1527,7 @@ int extent_scan::next(mount& m, extent_t* out)
     if (end_) return 0;
 
     if (buf_ == nullptr) {
-        buf_ = static_cast<uint8_t*>(rfs_heap_alloc(heap_, extent_node_bytes));
+        buf_ = static_cast<u8*>(rfs_heap_alloc(heap_, extent_node_bytes));
         if (buf_ == nullptr) return -RC_ERR_STATE;
     }
     for (;;) {
@@ -1538,7 +1539,7 @@ int extent_scan::next(mount& m, extent_t* out)
         const Bptree_extent_leaf_node_t* leaf =
             reinterpret_cast<const Bptree_extent_leaf_node_t*>(buf_);
         if (RFS_PP_IS_INNER(leaf->meta.parent_ptr)) return -RC_ERR_STATE;
-        count_ = (uint16_t)RFS_PP_COUNT(leaf->meta.parent_ptr);
+        count_ = (u16)RFS_PP_COUNT(leaf->meta.parent_ptr);
         if (count_ > extent_order) return -RC_ERR_STATE;
         if (idx_ < count_) {
             *out = leaf->extents[idx_];
@@ -1546,7 +1547,7 @@ int extent_scan::next(mount& m, extent_t* out)
             return 1;
         }
         if (RFS_PP_IS_ROOT(leaf->meta.parent_ptr)) { end_ = true; return 0; }
-        const uint64_t nb = RFS_PTR_ADDR(leaf->meta.ptrs[2]);
+        const u64 nb = RFS_PTR_ADDR(leaf->meta.ptrs[2]);
         if (is_invalid52(nb)) { end_ = true; return 0; }
         leaf_ = nb;
         idx_ = 0;

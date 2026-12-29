@@ -1,10 +1,10 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <stddef.h>
 
 class NVMe_Controller;
 namespace NVMe {
-    constexpr uint64_t entry_block_token = ~0ull;
+    constexpr u64 entry_block_token = ~0ull;
 
     /*
      * kernel.elf 控制器生命周期状态（见 Docs/Drivers/NVMe/ctrl_state_machine.mmd）。
@@ -18,7 +18,7 @@ namespace NVMe {
      * CTRL_FAULT 目前不在 kernel.elf 状态机里建模（无入度/出度），保留枚举值
      * 供 init.elf 的错误分支继续使用。
      */
-    enum ctrl_state_t : uint8_t {
+    enum ctrl_state_t : u8 {
         CTRL_UNINIT,
         CTRL_ENABLING,
         CTRL_READY,
@@ -47,37 +47,37 @@ namespace NVMe {
      *     且不影响现有签名（wait_for_ready(head_regs_t*)、get_head_regs()）。
      */
     struct head_regs_t {
-        volatile uint64_t cap;
-        volatile uint32_t vs;
-        volatile uint32_t interrupt_mask_set;
-        volatile uint32_t interrupt_mask_clear;
-        volatile uint32_t controller_configuration;
-        volatile uint32_t reserved0;
-        volatile uint32_t controller_status;
-        volatile uint32_t nvm_subsystem_reset;
-        volatile uint32_t admin_queue_attributes;
-        volatile uint64_t admin_submission_queue_base;
-        volatile uint64_t admin_completion_queue_base;
-        volatile uint32_t controller_memory_buffer_location;
-        volatile uint32_t controller_memory_buffer_size;
-        volatile uint32_t boot_partion_info;
-        volatile uint32_t boot_partion_read_select;
-        volatile uint64_t boot_partion_memory_buffer_location;
-        volatile uint64_t controller_memory_buffer_space_control;
-        volatile uint32_t controller_memory_buffer_status;
-        volatile uint32_t controller_memoty_buffer_elastic_buffer_size;
-        volatile uint32_t controller_memory_buffer_sustained_write_throughput;
-        volatile uint32_t NVM_subsystem_shutdown;
-        volatile uint32_t controller_ready_timeouts;
-        volatile uint32_t reserved1[869];
-        volatile uint32_t PMRCAP;
-        volatile uint32_t PMRCTL;
-        volatile uint32_t PMRSTS;
-        volatile uint32_t PMREBS;
-        volatile uint32_t PMRSWTP;
-        volatile uint32_t PMRMSCL;
-        volatile uint32_t PMRMSCU;
-        volatile uint32_t reserved2[121];
+        volatile u64 cap;
+        volatile u32 vs;
+        volatile u32 interrupt_mask_set;
+        volatile u32 interrupt_mask_clear;
+        volatile u32 controller_configuration;
+        volatile u32 reserved0;
+        volatile u32 controller_status;
+        volatile u32 nvm_subsystem_reset;
+        volatile u32 admin_queue_attributes;
+        volatile u64 admin_submission_queue_base;
+        volatile u64 admin_completion_queue_base;
+        volatile u32 controller_memory_buffer_location;
+        volatile u32 controller_memory_buffer_size;
+        volatile u32 boot_partion_info;
+        volatile u32 boot_partion_read_select;
+        volatile u64 boot_partion_memory_buffer_location;
+        volatile u64 controller_memory_buffer_space_control;
+        volatile u32 controller_memory_buffer_status;
+        volatile u32 controller_memoty_buffer_elastic_buffer_size;
+        volatile u32 controller_memory_buffer_sustained_write_throughput;
+        volatile u32 NVM_subsystem_shutdown;
+        volatile u32 controller_ready_timeouts;
+        volatile u32 reserved1[869];
+        volatile u32 PMRCAP;
+        volatile u32 PMRCTL;
+        volatile u32 PMRSTS;
+        volatile u32 PMREBS;
+        volatile u32 PMRSWTP;
+        volatile u32 PMRMSCL;
+        volatile u32 PMRMSCU;
+        volatile u32 reserved2[121];
     } __attribute__((packed));
     static_assert(sizeof(head_regs_t) == 0x1000, "NVMe head_regs must cover BAR0 0x0000-0x0FFF");
     static_assert(offsetof(head_regs_t, cap)                             == 0x000, "CAP offset");
@@ -95,101 +95,101 @@ namespace NVMe {
     static_assert(offsetof(head_regs_t, PMRCAP)                          == 0xE00, "PMRCAP offset");
     union cap_reg_t {
         struct {
-            uint64_t mqes : 16;
-            uint64_t cqr : 1;
-            uint64_t ams : 2;
-            uint64_t reserved0 : 5;
-            uint64_t to : 8;
-            uint64_t DSTRD : 4;
-            uint64_t nssrs : 1;
-            uint64_t css : 8;
-            uint64_t bps : 1;
-            uint64_t cps : 2;
-            uint64_t mps_min : 4;
-            uint64_t mqs_max : 4;
-            uint64_t PMRS : 1;
-            uint64_t CMBS : 1;
-            uint64_t NSSS : 1;
-            uint64_t CRMS : 2;
-            uint64_t NSSES : 1;
-            uint64_t reserved1 : 2;
+            u64 mqes : 16;
+            u64 cqr : 1;
+            u64 ams : 2;
+            u64 reserved0 : 5;
+            u64 to : 8;
+            u64 DSTRD : 4;
+            u64 nssrs : 1;
+            u64 css : 8;
+            u64 bps : 1;
+            u64 cps : 2;
+            u64 mps_min : 4;
+            u64 mqs_max : 4;
+            u64 PMRS : 1;
+            u64 CMBS : 1;
+            u64 NSSS : 1;
+            u64 CRMS : 2;
+            u64 NSSES : 1;
+            u64 reserved1 : 2;
         } __attribute__((packed)) field;
         static_assert(sizeof(field) == 8, "not 8 bytes");
-        uint64_t value;
+        u64 value;
     };
 
     union controler_ctrl_t {
-        uint32_t value;
+        u32 value;
         struct {
-            uint32_t EN : 1;
-            uint32_t reserved0 : 3;
-            uint32_t CSS : 3;
-            uint32_t MPS : 4;
-            uint32_t AMS : 3;
-            uint32_t SHN : 2;
-            uint32_t IOSQES : 4;
-            uint32_t IOCQES : 4;
-            uint32_t CRIME : 1;
-            uint32_t reserved1 : 7;
+            u32 EN : 1;
+            u32 reserved0 : 3;
+            u32 CSS : 3;
+            u32 MPS : 4;
+            u32 AMS : 3;
+            u32 SHN : 2;
+            u32 IOSQES : 4;
+            u32 IOCQES : 4;
+            u32 CRIME : 1;
+            u32 reserved1 : 7;
         } __attribute__((packed)) field;
     };
 
     namespace command {
         union submit_command_common {
             struct {
-                uint8_t opcode;
-                uint8_t fuse : 2;
-                uint8_t reserved0 : 4;
-                uint8_t psdt : 2;
-                uint16_t cid;
-                uint32_t nsid;
-                uint64_t qword1;
-                uint64_t MPTR;
-                uint64_t DPTR1;
-                uint64_t DPTR2;
-                uint64_t left[3];
+                u8 opcode;
+                u8 fuse : 2;
+                u8 reserved0 : 4;
+                u8 psdt : 2;
+                u16 cid;
+                u32 nsid;
+                u64 qword1;
+                u64 MPTR;
+                u64 DPTR1;
+                u64 DPTR2;
+                u64 left[3];
             } __attribute__((packed)) fiedls;
             static_assert(sizeof(fiedls) == 64, "not 64 bytes");
-            uint32_t dwords[16];
+            u32 dwords[16];
         };
 
         union complete_command_common {
             struct {
-                uint64_t cmd_spcify;
-                uint16_t sq_head_ptr;
-                uint16_t sq_id;
-                uint16_t cmd_id;
-                uint16_t phase : 1;
-                uint16_t status : 15;
+                u64 cmd_spcify;
+                u16 sq_head_ptr;
+                u16 sq_id;
+                u16 cmd_id;
+                u16 phase : 1;
+                u16 status : 15;
             } __attribute__((packed)) fields;
             static_assert(sizeof(fields) == 16, "not 8 bytes");
-            uint32_t dwords[4];
+            u32 dwords[4];
         };
         
         
     };
     namespace command_result_types{
-        constexpr uint8_t command_executed=0;
-        constexpr uint8_t timeout=1;
+        constexpr u8 command_executed=0;
+        constexpr u8 timeout=1;
         // 命令未到达控制器（驱动侧拒绝/提交失败）：err_fields.err 携带负 errno。
-        constexpr uint8_t not_success_errno=2;
+        constexpr u8 not_success_errno=2;
 
     }
     union command_result_t {
         struct {
-                uint64_t cmd_spcify;
-                uint64_t result_type:4;
-                uint64_t reserved:45;
-                uint64_t status : 15;
+                u64 cmd_spcify;
+                u64 result_type:4;
+                u64 reserved:45;
+                u64 status : 15;
             } __attribute__((packed)) fields;
         // result_type == not_success_errno 时的显式负 errno 通道；与 cmd_spcify
         // 共享前 4 字节，不改变 command_result_t 的 16 字节二进制布局。
         struct {
-                int32_t  err;
-                uint32_t reserved;
+                i32  err;
+                u32 reserved;
             } __attribute__((packed)) err_fields;
             static_assert(sizeof(fields) == 16, "not 16 bytes");
-        uint32_t dwords[4];
+        u32 dwords[4];
     };
     /*
      * 二进制契约只描述 command_result_t 的位布局；result_type=not_success_errno
@@ -197,196 +197,196 @@ namespace NVMe {
      * NVMe_surface.h 的 make_not_success_errno()/command_result_errno() 承载。
      */
     namespace status {
-        constexpr uint16_t SUCCESSFUL_COMPLETION = 0x00;
-        constexpr uint16_t INVALID_COMMAND_OPCODE = 0x01;
-        constexpr uint16_t INVALID_FIELD_IN_COMMAND = 0x02;
-        constexpr uint16_t COMMAND_ID_CONFLICT = 0x03;
-        constexpr uint16_t DATA_TRANSFER_ERROR = 0x04;
-        constexpr uint16_t COMMANDS_ABORTED_DUE_TO_POWER_LOSS_NOTIFICATION = 0x05;
-        constexpr uint16_t INTERNAL_ERROR = 0x06;
-        constexpr uint16_t COMMAND_ABORT_REQUESTED = 0x07;
-        constexpr uint16_t COMMAND_ABORTED_DUE_TO_SQ_DELETION = 0x08;
-        constexpr uint16_t COMMAND_ABORTED_DUE_TO_FAILED_FUSED_COMMAND = 0x09;
-        constexpr uint16_t COMMAND_ABORTED_DUE_TO_MISSING_FUSED_COMMAND = 0x0A;
-        constexpr uint16_t INVALID_NAMESPACE_OR_FORMAT = 0x0B;
-        constexpr uint16_t COMMAND_SEQUENCE_ERROR = 0x0C;
-        constexpr uint16_t INVALID_SGL_SEGMENT_DESCRIPTOR = 0x0D;
-        constexpr uint16_t INVALID_NUMBER_OF_SGL_DESCRIPTORS = 0x0E;
-        constexpr uint16_t DATA_SGL_LENGTH_INVALID = 0x0F;
-        constexpr uint16_t METADATA_SGL_LENGTH_INVALID = 0x10;
-        constexpr uint16_t SGL_DESCRIPTOR_TYPE_INVALID = 0x11;
-        constexpr uint16_t INVALID_USE_OF_CONTROLLER_MEMORY_BUFFER = 0x12;
-        constexpr uint16_t PRP_OFFSET_INVALID = 0x13;
-        constexpr uint16_t ATOMIC_WRITE_UNIT_EXCEEDED = 0x14;
-        constexpr uint16_t OPERATION_DENIED = 0x15;
-        constexpr uint16_t SGL_OFFSET_INVALID = 0x16;
-        constexpr uint16_t HOST_IDENTIFIER_INCONSISTENT_FORMAT = 0x18;
-        constexpr uint16_t KEEP_ALIVE_TIMER_EXPIRED = 0x19;
-        constexpr uint16_t KEEP_ALIVE_TIMEOUT_INVALID = 0x1A;
-        constexpr uint16_t COMMAND_ABORTED_DUE_TO_PREEMPT_AND_ABORT = 0x1B;
-        constexpr uint16_t SANITIZE_FAILED = 0x1C;
-        constexpr uint16_t SANITIZE_IN_PROGRESS = 0x1D;
-        constexpr uint16_t SGL_DATA_BLOCK_GRANULARITY_INVALID = 0x1E;
-        constexpr uint16_t COMMAND_NOT_SUPPORTED_FOR_QUEUE_IN_CMB = 0x1F;
-        constexpr uint16_t NAMESPACE_IS_WRITE_PROTECTED = 0x20;
-        constexpr uint16_t COMMAND_INTERRUPTED = 0x21;
-        constexpr uint16_t TRANSIENT_TRANSPORT_ERROR = 0x22;
-        constexpr uint16_t COMMAND_PROHIBITED_BY_COMMAND_AND_FEATURE_LOCKDOWN = 0x23;
-        constexpr uint16_t ADMIN_COMMAND_MEDIA_NOT_READY = 0x24;
-        constexpr uint16_t INVALID_KEY_TAG = 0x25;
-        constexpr uint16_t HOST_DISPERSED_NAMESPACE_SUPPORT_NOT_ENABLED = 0x26;
-        constexpr uint16_t HOST_IDENTIFIER_NOT_INITIALIZED = 0x27;
-        constexpr uint16_t INCORRECT_KEY = 0x28;
-        constexpr uint16_t FDP_DISABLED = 0x29;
-        constexpr uint16_t INVALID_PLACEMENT_HANDLE_LIST = 0x2A;
-        constexpr uint16_t LBA_OUT_OF_RANGE = 0x80;
-        constexpr uint16_t CAPACITY_EXCEEDED = 0x81;
-        constexpr uint16_t NAMESPACE_NOT_READY = 0x82;
-        constexpr uint16_t RESERVATION_CONFLICT = 0x83;
-        constexpr uint16_t FORMAT_IN_PROGRESS = 0x84;
-        constexpr uint16_t INVALID_VALUE_SIZE = 0x85;
-        constexpr uint16_t INVALID_KEY_SIZE = 0x86;
+        constexpr u16 SUCCESSFUL_COMPLETION = 0x00;
+        constexpr u16 INVALID_COMMAND_OPCODE = 0x01;
+        constexpr u16 INVALID_FIELD_IN_COMMAND = 0x02;
+        constexpr u16 COMMAND_ID_CONFLICT = 0x03;
+        constexpr u16 DATA_TRANSFER_ERROR = 0x04;
+        constexpr u16 COMMANDS_ABORTED_DUE_TO_POWER_LOSS_NOTIFICATION = 0x05;
+        constexpr u16 INTERNAL_ERROR = 0x06;
+        constexpr u16 COMMAND_ABORT_REQUESTED = 0x07;
+        constexpr u16 COMMAND_ABORTED_DUE_TO_SQ_DELETION = 0x08;
+        constexpr u16 COMMAND_ABORTED_DUE_TO_FAILED_FUSED_COMMAND = 0x09;
+        constexpr u16 COMMAND_ABORTED_DUE_TO_MISSING_FUSED_COMMAND = 0x0A;
+        constexpr u16 INVALID_NAMESPACE_OR_FORMAT = 0x0B;
+        constexpr u16 COMMAND_SEQUENCE_ERROR = 0x0C;
+        constexpr u16 INVALID_SGL_SEGMENT_DESCRIPTOR = 0x0D;
+        constexpr u16 INVALID_NUMBER_OF_SGL_DESCRIPTORS = 0x0E;
+        constexpr u16 DATA_SGL_LENGTH_INVALID = 0x0F;
+        constexpr u16 METADATA_SGL_LENGTH_INVALID = 0x10;
+        constexpr u16 SGL_DESCRIPTOR_TYPE_INVALID = 0x11;
+        constexpr u16 INVALID_USE_OF_CONTROLLER_MEMORY_BUFFER = 0x12;
+        constexpr u16 PRP_OFFSET_INVALID = 0x13;
+        constexpr u16 ATOMIC_WRITE_UNIT_EXCEEDED = 0x14;
+        constexpr u16 OPERATION_DENIED = 0x15;
+        constexpr u16 SGL_OFFSET_INVALID = 0x16;
+        constexpr u16 HOST_IDENTIFIER_INCONSISTENT_FORMAT = 0x18;
+        constexpr u16 KEEP_ALIVE_TIMER_EXPIRED = 0x19;
+        constexpr u16 KEEP_ALIVE_TIMEOUT_INVALID = 0x1A;
+        constexpr u16 COMMAND_ABORTED_DUE_TO_PREEMPT_AND_ABORT = 0x1B;
+        constexpr u16 SANITIZE_FAILED = 0x1C;
+        constexpr u16 SANITIZE_IN_PROGRESS = 0x1D;
+        constexpr u16 SGL_DATA_BLOCK_GRANULARITY_INVALID = 0x1E;
+        constexpr u16 COMMAND_NOT_SUPPORTED_FOR_QUEUE_IN_CMB = 0x1F;
+        constexpr u16 NAMESPACE_IS_WRITE_PROTECTED = 0x20;
+        constexpr u16 COMMAND_INTERRUPTED = 0x21;
+        constexpr u16 TRANSIENT_TRANSPORT_ERROR = 0x22;
+        constexpr u16 COMMAND_PROHIBITED_BY_COMMAND_AND_FEATURE_LOCKDOWN = 0x23;
+        constexpr u16 ADMIN_COMMAND_MEDIA_NOT_READY = 0x24;
+        constexpr u16 INVALID_KEY_TAG = 0x25;
+        constexpr u16 HOST_DISPERSED_NAMESPACE_SUPPORT_NOT_ENABLED = 0x26;
+        constexpr u16 HOST_IDENTIFIER_NOT_INITIALIZED = 0x27;
+        constexpr u16 INCORRECT_KEY = 0x28;
+        constexpr u16 FDP_DISABLED = 0x29;
+        constexpr u16 INVALID_PLACEMENT_HANDLE_LIST = 0x2A;
+        constexpr u16 LBA_OUT_OF_RANGE = 0x80;
+        constexpr u16 CAPACITY_EXCEEDED = 0x81;
+        constexpr u16 NAMESPACE_NOT_READY = 0x82;
+        constexpr u16 RESERVATION_CONFLICT = 0x83;
+        constexpr u16 FORMAT_IN_PROGRESS = 0x84;
+        constexpr u16 INVALID_VALUE_SIZE = 0x85;
+        constexpr u16 INVALID_KEY_SIZE = 0x86;
 
-        constexpr bool is_error(uint16_t status) {
+        constexpr bool is_error(u16 status) {
             return status != SUCCESSFUL_COMPLETION;
         }
     }
 
     namespace command {
         namespace admin_opcode {
-            constexpr uint8_t DELETE_IO_SUBMISSION_QUEUE   = 0x00;
-            constexpr uint8_t CREATE_IO_SUBMISSION_QUEUE   = 0x01;
-            constexpr uint8_t GET_LOG_PAGE                  = 0x02;
-            constexpr uint8_t DELETE_IO_COMPLETION_QUEUE    = 0x04;
-            constexpr uint8_t CREATE_IO_COMPLETION_QUEUE    = 0x05;
-            constexpr uint8_t IDENTIFY                      = 0x06;
-            constexpr uint8_t ABORT                         = 0x08;
-            constexpr uint8_t SET_FEATURES                  = 0x09;
-            constexpr uint8_t GET_FEATURES                  = 0x0A;
-            constexpr uint8_t ASYNCHRONOUS_EVENT_REQUEST    = 0x0C;
-            constexpr uint8_t NAMESPACE_MANAGEMENT          = 0x0D;
-            constexpr uint8_t FIRMWARE_COMMIT               = 0x10;
-            constexpr uint8_t FIRMWARE_IMAGE_DOWNLOAD       = 0x11;
-            constexpr uint8_t DEVICE_SELF_TEST              = 0x14;
-            constexpr uint8_t NAMESPACE_ATTACHMENT          = 0x15;
-            constexpr uint8_t KEEP_ALIVE                    = 0x18;
-            constexpr uint8_t DIRECTIVE_SEND                = 0x19;
-            constexpr uint8_t DIRECTIVE_RECEIVE             = 0x1A;
-            constexpr uint8_t VIRTUALIZATION_MANAGEMENT     = 0x1C;
-            constexpr uint8_t NVME_MI_SEND                  = 0x1D;
-            constexpr uint8_t NVME_MI_RECEIVE               = 0x1E;
-            constexpr uint8_t CAPACITY_MANAGEMENT            = 0x20;
-            constexpr uint8_t DISCOVERY_INFORMATION_MANAGEMENT = 0x21;
-            constexpr uint8_t FABRIC_ZONING_RECEIVE          = 0x22;
-            constexpr uint8_t LOCKDOWN                       = 0x24;
-            constexpr uint8_t FABRIC_ZONING_LOOKUP           = 0x25;
-            constexpr uint8_t CLEAR_EXPORTED_NVM_RESOURCE_CONFIG = 0x28;
-            constexpr uint8_t FABRIC_ZONING_SEND             = 0x29;
-            constexpr uint8_t CREATE_EXPORTED_NVM_SUBSYSTEM  = 0x2A;
-            constexpr uint8_t MANAGE_EXPORTED_NVM_SUBSYSTEM  = 0x2D;
-            constexpr uint8_t MANAGE_EXPORTED_NAMESPACE      = 0x31;
-            constexpr uint8_t MANAGE_EXPORTED_PORT           = 0x35;
-            constexpr uint8_t SEND_DISCOVERY_LOG_PAGE        = 0x39;
-            constexpr uint8_t TRACK_SEND                     = 0x3D;
-            constexpr uint8_t MIGRATION_SEND                 = 0x41;
-            constexpr uint8_t MIGRATION_RECEIVE              = 0x42;
-            constexpr uint8_t CONTROLLER_DATA_QUEUE          = 0x45;
-            constexpr uint8_t DOORBELL_BUFFER_CONFIG         = 0x7C;
-            constexpr uint8_t FABRICS_COMMANDS               = 0x7F;
-            constexpr uint8_t FORMAT_NVM                     = 0x80;
-            constexpr uint8_t SECURITY_SEND                  = 0x81;
-            constexpr uint8_t SECURITY_RECEIVE               = 0x82;
-            constexpr uint8_t SANITIZE                       = 0x84;
-            constexpr uint8_t LOAD_PROGRAM                   = 0x85;
-            constexpr uint8_t GET_LBA_STATUS                 = 0x86;
-            constexpr uint8_t PROGRAM_ACTIVATION_MANAGEMENT  = 0x88;
-            constexpr uint8_t MEMORY_RANGE_SET_MANAGEMENT    = 0x89;
-            constexpr uint8_t VENDOR_SPECIFIC_BASE           = 0xC0;
+            constexpr u8 DELETE_IO_SUBMISSION_QUEUE   = 0x00;
+            constexpr u8 CREATE_IO_SUBMISSION_QUEUE   = 0x01;
+            constexpr u8 GET_LOG_PAGE                  = 0x02;
+            constexpr u8 DELETE_IO_COMPLETION_QUEUE    = 0x04;
+            constexpr u8 CREATE_IO_COMPLETION_QUEUE    = 0x05;
+            constexpr u8 IDENTIFY                      = 0x06;
+            constexpr u8 ABORT                         = 0x08;
+            constexpr u8 SET_FEATURES                  = 0x09;
+            constexpr u8 GET_FEATURES                  = 0x0A;
+            constexpr u8 ASYNCHRONOUS_EVENT_REQUEST    = 0x0C;
+            constexpr u8 NAMESPACE_MANAGEMENT          = 0x0D;
+            constexpr u8 FIRMWARE_COMMIT               = 0x10;
+            constexpr u8 FIRMWARE_IMAGE_DOWNLOAD       = 0x11;
+            constexpr u8 DEVICE_SELF_TEST              = 0x14;
+            constexpr u8 NAMESPACE_ATTACHMENT          = 0x15;
+            constexpr u8 KEEP_ALIVE                    = 0x18;
+            constexpr u8 DIRECTIVE_SEND                = 0x19;
+            constexpr u8 DIRECTIVE_RECEIVE             = 0x1A;
+            constexpr u8 VIRTUALIZATION_MANAGEMENT     = 0x1C;
+            constexpr u8 NVME_MI_SEND                  = 0x1D;
+            constexpr u8 NVME_MI_RECEIVE               = 0x1E;
+            constexpr u8 CAPACITY_MANAGEMENT            = 0x20;
+            constexpr u8 DISCOVERY_INFORMATION_MANAGEMENT = 0x21;
+            constexpr u8 FABRIC_ZONING_RECEIVE          = 0x22;
+            constexpr u8 LOCKDOWN                       = 0x24;
+            constexpr u8 FABRIC_ZONING_LOOKUP           = 0x25;
+            constexpr u8 CLEAR_EXPORTED_NVM_RESOURCE_CONFIG = 0x28;
+            constexpr u8 FABRIC_ZONING_SEND             = 0x29;
+            constexpr u8 CREATE_EXPORTED_NVM_SUBSYSTEM  = 0x2A;
+            constexpr u8 MANAGE_EXPORTED_NVM_SUBSYSTEM  = 0x2D;
+            constexpr u8 MANAGE_EXPORTED_NAMESPACE      = 0x31;
+            constexpr u8 MANAGE_EXPORTED_PORT           = 0x35;
+            constexpr u8 SEND_DISCOVERY_LOG_PAGE        = 0x39;
+            constexpr u8 TRACK_SEND                     = 0x3D;
+            constexpr u8 MIGRATION_SEND                 = 0x41;
+            constexpr u8 MIGRATION_RECEIVE              = 0x42;
+            constexpr u8 CONTROLLER_DATA_QUEUE          = 0x45;
+            constexpr u8 DOORBELL_BUFFER_CONFIG         = 0x7C;
+            constexpr u8 FABRICS_COMMANDS               = 0x7F;
+            constexpr u8 FORMAT_NVM                     = 0x80;
+            constexpr u8 SECURITY_SEND                  = 0x81;
+            constexpr u8 SECURITY_RECEIVE               = 0x82;
+            constexpr u8 SANITIZE                       = 0x84;
+            constexpr u8 LOAD_PROGRAM                   = 0x85;
+            constexpr u8 GET_LBA_STATUS                 = 0x86;
+            constexpr u8 PROGRAM_ACTIVATION_MANAGEMENT  = 0x88;
+            constexpr u8 MEMORY_RANGE_SET_MANAGEMENT    = 0x89;
+            constexpr u8 VENDOR_SPECIFIC_BASE           = 0xC0;
 
-            constexpr bool is_vendor_specific(uint8_t opcode) { return opcode >= VENDOR_SPECIFIC_BASE; }
+            constexpr bool is_vendor_specific(u8 opcode) { return opcode >= VENDOR_SPECIFIC_BASE; }
         }
 
         namespace io_opcode {
-            constexpr uint8_t FLUSH                    = 0x00;
-            constexpr uint8_t WRITE                    = 0x01;
-            constexpr uint8_t READ                     = 0x02;
-            constexpr uint8_t WRITE_UNCORRECTABLE      = 0x04;
-            constexpr uint8_t COMPARE                  = 0x05;
-            constexpr uint8_t WRITE_ZEROES             = 0x08;
-            constexpr uint8_t DATASET_MANAGEMENT       = 0x09;
-            constexpr uint8_t VERIFY                   = 0x0C;
-            constexpr uint8_t RESERVATION_REGISTER     = 0x0D;
-            constexpr uint8_t RESERVATION_REPORT       = 0x0E;
-            constexpr uint8_t RESERVATION_ACQUIRE      = 0x11;
-            constexpr uint8_t RESERVATION_RELEASE      = 0x15;
-            constexpr uint8_t IO_MANAGEMENT_RECEIVE    = 0x12;
-            constexpr uint8_t CANCEL                   = 0x18;
-            constexpr uint8_t COPY                     = 0x19;
-            constexpr uint8_t FABRIC_COMMANDS          = 0x7F;
-            constexpr uint8_t VENDOR_SPECIFIC_BASE     = 0x80;
+            constexpr u8 FLUSH                    = 0x00;
+            constexpr u8 WRITE                    = 0x01;
+            constexpr u8 READ                     = 0x02;
+            constexpr u8 WRITE_UNCORRECTABLE      = 0x04;
+            constexpr u8 COMPARE                  = 0x05;
+            constexpr u8 WRITE_ZEROES             = 0x08;
+            constexpr u8 DATASET_MANAGEMENT       = 0x09;
+            constexpr u8 VERIFY                   = 0x0C;
+            constexpr u8 RESERVATION_REGISTER     = 0x0D;
+            constexpr u8 RESERVATION_REPORT       = 0x0E;
+            constexpr u8 RESERVATION_ACQUIRE      = 0x11;
+            constexpr u8 RESERVATION_RELEASE      = 0x15;
+            constexpr u8 IO_MANAGEMENT_RECEIVE    = 0x12;
+            constexpr u8 CANCEL                   = 0x18;
+            constexpr u8 COPY                     = 0x19;
+            constexpr u8 FABRIC_COMMANDS          = 0x7F;
+            constexpr u8 VENDOR_SPECIFIC_BASE     = 0x80;
 
-            constexpr bool is_vendor_specific(uint8_t opcode) { return opcode >= VENDOR_SPECIFIC_BASE; }
-            constexpr uint8_t get_transfer_direction(uint8_t opcode) { return opcode & 0x03; }
-            constexpr uint8_t DIR_NO_DATA      = 0x00;
-            constexpr uint8_t DIR_HOST_TO_CTRL = 0x01;
-            constexpr uint8_t DIR_CTRL_TO_HOST = 0x02;
-            constexpr uint8_t DIR_BIDIRECTIONAL = 0x03;
+            constexpr bool is_vendor_specific(u8 opcode) { return opcode >= VENDOR_SPECIFIC_BASE; }
+            constexpr u8 get_transfer_direction(u8 opcode) { return opcode & 0x03; }
+            constexpr u8 DIR_NO_DATA      = 0x00;
+            constexpr u8 DIR_HOST_TO_CTRL = 0x01;
+            constexpr u8 DIR_CTRL_TO_HOST = 0x02;
+            constexpr u8 DIR_BIDIRECTIONAL = 0x03;
         }
     }
 }
 
 // AER event type constants
 namespace aer_event_type {
-    constexpr uint8_t ERROR_STATUS    = 0x01;
-    constexpr uint8_t SMART_HEALTH    = 0x02;
-    constexpr uint8_t NOTICE          = 0x07;
-    constexpr uint8_t IO_CMD_SPECIFIC = 0x08;
-    constexpr uint8_t ONE_SHOT        = 0x09;
+    constexpr u8 ERROR_STATUS    = 0x01;
+    constexpr u8 SMART_HEALTH    = 0x02;
+    constexpr u8 NOTICE          = 0x07;
+    constexpr u8 IO_CMD_SPECIFIC = 0x08;
+    constexpr u8 ONE_SHOT        = 0x09;
 
     namespace error_info {
         // Error Information Log (Log Identifier 01h) entry types
-        constexpr uint8_t WRITE_FAULT           = 0x00;
-        constexpr uint8_t READ_FAULT            = 0x01;
-        constexpr uint8_t UNRECOVERED_DATA_INTEGRITY_ERROR = 0x04;
-        constexpr uint8_t PERSISTENT_MEDIA_REGION_WRITE_FAULT = 0x05;
-        constexpr uint8_t PERSISTENT_MEDIA_REGION_READ_FAULT  = 0x06;
-        constexpr uint8_t INVALID_DATA_SGL_SEGMENT            = 0x08;
-        constexpr uint8_t MEMORY_SPACE_EXCEEDANCE            = 0x0E;
-        constexpr uint8_t LBA_OUT_OF_RANGE                   = 0x0F;
-        constexpr uint8_t NAMESPACE_IS_READ_ONLY             = 0x12;
-        constexpr uint8_t INTERNAL_TARGET_ERROR              = 0xF0;
+        constexpr u8 WRITE_FAULT           = 0x00;
+        constexpr u8 READ_FAULT            = 0x01;
+        constexpr u8 UNRECOVERED_DATA_INTEGRITY_ERROR = 0x04;
+        constexpr u8 PERSISTENT_MEDIA_REGION_WRITE_FAULT = 0x05;
+        constexpr u8 PERSISTENT_MEDIA_REGION_READ_FAULT  = 0x06;
+        constexpr u8 INVALID_DATA_SGL_SEGMENT            = 0x08;
+        constexpr u8 MEMORY_SPACE_EXCEEDANCE            = 0x0E;
+        constexpr u8 LBA_OUT_OF_RANGE                   = 0x0F;
+        constexpr u8 NAMESPACE_IS_READ_ONLY             = 0x12;
+        constexpr u8 INTERNAL_TARGET_ERROR              = 0xF0;
     }
 
     namespace smart_info {
-        constexpr uint8_t TEMPERATURE_THRESHOLD    = 0x01;
-        constexpr uint8_t SPARE_BELOW_THRESHOLD    = 0x02;
-        constexpr uint8_t NVM_RELIABILITY_DEGRADED = 0x04;
-        constexpr uint8_t MEDIA_READ_ONLY          = 0x08;
-        constexpr uint8_t VOLATILE_MEMORY_BACKUP_DEVICE_FAILED = 0x10;
-        constexpr uint8_t PMR_UNRELIABLE           = 0x20;
+        constexpr u8 TEMPERATURE_THRESHOLD    = 0x01;
+        constexpr u8 SPARE_BELOW_THRESHOLD    = 0x02;
+        constexpr u8 NVM_RELIABILITY_DEGRADED = 0x04;
+        constexpr u8 MEDIA_READ_ONLY          = 0x08;
+        constexpr u8 VOLATILE_MEMORY_BACKUP_DEVICE_FAILED = 0x10;
+        constexpr u8 PMR_UNRELIABLE           = 0x20;
     }
 
     namespace notice_info {
-        constexpr uint8_t FIRMWARE_ACTIVATION_STARTING     = 0x01;
-        constexpr uint8_t NAMESPACE_ATTRIBUTE_CHANGED      = 0x02;
-        constexpr uint8_t NVM_SUBSYSTEM_HARDWARE_CHANGED   = 0x03;
-        constexpr uint8_t CHANGED_NAMESPACE_LIST           = 0x04;
-        constexpr uint8_t TELEMETRY_LOG_CREATED            = 0x05;
-        constexpr uint8_t ASYMMETRIC_NAMESPACE_ACCESS_CHANGED = 0x06;
-        constexpr uint8_t PREDICTABLE_LATENCY_CHANGED      = 0x07;
-        constexpr uint8_t LBA_STATUS_INFORMATION_ALERT     = 0x08;
-        constexpr uint8_t ENDURANCE_GROUP_EVENT            = 0x09;
-        constexpr uint8_t EXPORTED_NVM_RESOURCE_CONFIG_CHANGED = 0x0A;
-        constexpr uint8_t DEALLOCATED_OR_UNWRITTEN_DATA_ERROR = 0x0B;
-        constexpr uint8_t EXPORTED_NVM_RESOURCE_CONFIG_LOST    = 0x0C;
-        constexpr uint8_t ZONE_EVENT_NOTIFICATION              = 0x0D;
+        constexpr u8 FIRMWARE_ACTIVATION_STARTING     = 0x01;
+        constexpr u8 NAMESPACE_ATTRIBUTE_CHANGED      = 0x02;
+        constexpr u8 NVM_SUBSYSTEM_HARDWARE_CHANGED   = 0x03;
+        constexpr u8 CHANGED_NAMESPACE_LIST           = 0x04;
+        constexpr u8 TELEMETRY_LOG_CREATED            = 0x05;
+        constexpr u8 ASYMMETRIC_NAMESPACE_ACCESS_CHANGED = 0x06;
+        constexpr u8 PREDICTABLE_LATENCY_CHANGED      = 0x07;
+        constexpr u8 LBA_STATUS_INFORMATION_ALERT     = 0x08;
+        constexpr u8 ENDURANCE_GROUP_EVENT            = 0x09;
+        constexpr u8 EXPORTED_NVM_RESOURCE_CONFIG_CHANGED = 0x0A;
+        constexpr u8 DEALLOCATED_OR_UNWRITTEN_DATA_ERROR = 0x0B;
+        constexpr u8 EXPORTED_NVM_RESOURCE_CONFIG_LOST    = 0x0C;
+        constexpr u8 ZONE_EVENT_NOTIFICATION              = 0x0D;
     }
 
     namespace io_specific_info {
-        constexpr uint8_t RESERVATION_PREEMPTED       = 0x01;
-        constexpr uint8_t RESERVATION_RELEASED        = 0x02;
-        constexpr uint8_t RESERVATION_PREEMPT_AND_ABORT = 0x03;
+        constexpr u8 RESERVATION_PREEMPTED       = 0x01;
+        constexpr u8 RESERVATION_RELEASED        = 0x02;
+        constexpr u8 RESERVATION_PREEMPT_AND_ABORT = 0x03;
     }
 }
 
-constexpr uint64_t soon_ring_bell_mask = 1;
+constexpr u64 soon_ring_bell_mask = 1;

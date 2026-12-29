@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "firmware/ACPI_APIC.h"
 #include "memory/memory_base.h"
 #include "firmware/gSTResloveAPIs.h"
@@ -13,13 +14,13 @@ APIC_table_analyzer::APIC_table_analyzer(MADT_Table *madt)
     all_processor_nmi_list = new Ktemplats::list_doubly<APICtb_analyzed_structures::all_processor_nmi_struct>();
 
     // 获取MADT表的起始地址和结束地址
-    uint8_t* current_entry = (uint8_t*)(madt + 1); // 跳过表头
-    uint8_t* table_end = (uint8_t*)madt + madt->Header.Length;
+    u8* current_entry = (u8*)(madt + 1); // 跳过表头
+    u8* table_end = (u8*)madt + madt->Header.Length;
 
     // 遍历MADT表中的每个条目
     while (current_entry < table_end) {
         ACPI_MADT::MADT_entrytype entry_type = (ACPI_MADT::MADT_entrytype)(*current_entry);
-        uint8_t entry_length = *(current_entry + 1);
+        u8 entry_length = *(current_entry + 1);
 
         // 验证条目长度是否有效
         if (current_entry + entry_length > table_end) {

@@ -17,6 +17,7 @@
  * 分配器走全局 operator new（内核 = kemalloc / 宿主 = libstdc++）。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include "abi/base_types.h"
 #include <cerrno>
 #include <new>   /* placement new（u.dir 的显式构造） */
 
@@ -30,21 +31,21 @@
 
 /* namei.cpp 提供的 inode_ops 回调（本 TU 只登记函数指针，不实现）。 */
 int tmpfs_lookup(inode_t* dir, dentry_t* candidate, inode_t** out_inode);
-int tmpfs_create(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
+int tmpfs_create(inode_t* dir, dentry_t* new_dentry, u32 mode,
                  inode_t** out_inode);
-int tmpfs_mknod(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
-                uint32_t rdev, inode_t** out_inode);
-int tmpfs_mkdir(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
+int tmpfs_mknod(inode_t* dir, dentry_t* new_dentry, u32 mode,
+                u32 rdev, inode_t** out_inode);
+int tmpfs_mkdir(inode_t* dir, dentry_t* new_dentry, u32 mode,
                 inode_t** out_inode);
 int tmpfs_unlink(inode_t* dir, dentry_t* dentry);
 int tmpfs_rmdir(inode_t* dir, dentry_t* dentry);
 int tmpfs_rename(inode_t* old_dir, dentry_t* old_dentry,
-                 inode_t* new_dir, dentry_t* new_dentry, uint32_t flags);
+                 inode_t* new_dir, dentry_t* new_dentry, u32 flags);
 int tmpfs_link(dentry_t* old_dentry, inode_t* new_dir, dentry_t* new_dentry);
 /* M5-1：symlink.cpp 提供的符号链接回调。 */
 int tmpfs_symlink(inode_t* dir, dentry_t* new_dentry, const char* target,
                   inode_t** out_inode);
-int tmpfs_readlink(dentry_t* dentry, char* buf, uint32_t bufsiz);
+int tmpfs_readlink(dentry_t* dentry, char* buf, u32 bufsiz);
 
 /* ══════════════════════════ 容器构造 / 析构 ══════════════════════════ */
 
@@ -100,7 +101,7 @@ void tmpfs_destroy_inode(inode_t* ino)
      * content_tree 析构自动归还（帧归 FPA、记录独立 new、nr_pages 要回落）。 */
     tmpfs_inode_t* t = tmpfs_i(ino);
     int rel_rc = 0;
-    uint64_t rel_remaining = 0;
+    u64 rel_remaining = 0;
     if (t->k == tmpfs_inode_t::kind::dir) {
         tmpfs_dir_destroy_all(ino);
     } else {
@@ -111,10 +112,10 @@ void tmpfs_destroy_inode(inode_t* ino)
      * destroy_inode 后 tree.pages 必须收口为空，不得残留 pin/borrow/busy。
      * 违反 = 内核不变量破坏：带诊断 fail-fast，绝不静默 delete inode 或
      * 丢弃 SWAPPED 槽。 */
-    uint64_t entries = 0, pin_res = 0, borrow_res = 0, busy_res = 0;
+    u64 entries = 0, pin_res = 0, borrow_res = 0, busy_res = 0;
     {
         spinlock_interrupt_about_guard g(ino->host.lock);
-        ino->tree.pages.for_each([&](uint64_t, chunk& c) {
+        ino->tree.pages.for_each([&](u64, chunk& c) {
             ++entries;
             if (c.pin_count != 0) ++pin_res;
             if (c.borrow_count != 0) ++borrow_res;
@@ -165,14 +166,14 @@ void tmpfs_destroy_inode(inode_t* ino)
  *
  * 号源与计数都在 `sb->s_lock` 内改写（单写者、不睡眠）；分配本身在锁外，
  * 避免持自旋锁调 operator new。取号失败不回卷（§3.2：ino 单调不复用）。 */
-int tmpfs_inode_new(superblock_t* sb, uint32_t mode, inode_t** out)
+int tmpfs_inode_new(superblock_t* sb, u32 mode, inode_t** out)
 {
     if (out) *out = nullptr;
     if (!sb || !sb->s_fs_info || !out) return -static_cast<int>(EINVAL);
 
     tmpfs_sb_info_t* info = sb->s_fs_info;
 
-    uint64_t ino_no = 0;
+    u64 ino_no = 0;
     {
         spinlock_interrupt_about_guard g(sb->s_lock);
         if (info->nr_inodes >= info->max_inodes) {
@@ -215,9 +216,9 @@ int tmpfs_inode_new(superblock_t* sb, uint32_t mode, inode_t** out)
     /* H-2：仅 REG/LNK（确有页缓存）在全部字段设置完成后 publish 树；
      * 目录 / CHR / BLK 不 publish。发布失败按错误路径清理（此时已计数，
      * 正常 vfs_inode_put → try_destroy → destroy_inode 会配平 nr_inodes）。 */
-    const uint32_t type = mode & static_cast<uint32_t>(S_IFMT);
-    const bool has_page_cache = (type == static_cast<uint32_t>(S_IFREG) ||
-                                 type == static_cast<uint32_t>(S_IFLNK));
+    const u32 type = mode & static_cast<u32>(S_IFMT);
+    const bool has_page_cache = (type == static_cast<u32>(S_IFREG) ||
+                                 type == static_cast<u32>(S_IFLNK));
     /* tmpfs 是 RAM 背衬 → swapout；publish 前定值。 */
     if (has_page_cache) {
         ino->tree.reclaim_policy = CONTENT_RECLAIM_SWAPOUT;
@@ -240,11 +241,11 @@ int tmpfs_inode_new(superblock_t* sb, uint32_t mode, inode_t** out)
  * （f_pos 只由 syscall 层推进，M2-3）。偏移取 f_pos 的**快照**：f_lock 取完
  * 即放，不与 host.lock 嵌套（§3.9「读写分层与锁持有」）。
  * 页查找/分配/pin/拷页全部下沉到 tmpfs_pages_*。 */
-static int64_t tmpfs_fop_read(file_t* file, void* kbuf, uint64_t len)
+static i64 tmpfs_fop_read(file_t* file, void* kbuf, u64 len)
 {
     if (!file || !file->f_inode) return -EINVAL;
 
-    uint64_t off;
+    u64 off;
     {
         spinlock_interrupt_about_guard g(file->f_lock);
         off = file->f_pos;
@@ -252,11 +253,11 @@ static int64_t tmpfs_fop_read(file_t* file, void* kbuf, uint64_t len)
     return tmpfs_pages_read(file->f_inode, off, kbuf, len);
 }
 
-static int64_t tmpfs_fop_write(file_t* file, const void* kbuf, uint64_t len)
+static i64 tmpfs_fop_write(file_t* file, const void* kbuf, u64 len)
 {
     if (!file || !file->f_inode) return -EINVAL;
 
-    uint64_t off;
+    u64 off;
     {
         spinlock_interrupt_about_guard g(file->f_lock);
         off = file->f_pos;

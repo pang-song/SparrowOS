@@ -24,29 +24,29 @@
  * 调用点：init_init.cpp 的 Phase 4 "info_pkt" printk 之后、
  *         phase_45_finalize()（自裁/E2）之前。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "boot/boot_cfg.h"
 
 class mmu_partition;
 namespace blk { class device; }
 
 // 'L''W''L''1'（LE）
-constexpr uint32_t LEAVE_WITH_LOG_MAGIC = 0x314C574Cu;
-constexpr uint16_t LEAVE_WITH_LOG_VERSION = 1;
+constexpr u32 LEAVE_WITH_LOG_MAGIC = 0x314C574Cu;
+constexpr u16 LEAVE_WITH_LOG_VERSION = 1;
 
 struct leave_with_log_header {
-    uint32_t magic;          // LEAVE_WITH_LOG_MAGIC
-    uint16_t version;        // LEAVE_WITH_LOG_VERSION
-    uint16_t header_bytes;   // sizeof(leave_with_log_header)
-    uint64_t payload_bytes;  // 实际落盘的环字节数
+    u32 magic;          // LEAVE_WITH_LOG_MAGIC
+    u16 version;        // LEAVE_WITH_LOG_VERSION
+    u16 header_bytes;   // sizeof(leave_with_log_header)
+    u64 payload_bytes;  // 实际落盘的环字节数
                              //   调用方填 buffSize；sink 只写有效前缀时改写为
                              //   min(mileage, buffSize)。环的几何真值看 buff_size
-    uint64_t total_bytes;    // header_bytes + payload_bytes（同上，跟着改写）
-    uint64_t record_count;   // soul.accumulate_record_count 快照
-    uint64_t mileage;        // soul.accumulate_mileage 快照
-    uint64_t buff_size;      // soul.buffSize 快照
+    u64 total_bytes;    // header_bytes + payload_bytes（同上，跟着改写）
+    u64 record_count;   // soul.accumulate_record_count 快照
+    u64 mileage;        // soul.accumulate_mileage 快照
+    u64 buff_size;      // soul.buffSize 快照
     char     target_uuid[BOOT_CFG_UUID_STR_MAX + 1];  // RavenFS volume UUID
-    uint8_t  reserved[3];    // 对齐到 8B
+    u8  reserved[3];    // 对齐到 8B
 };
 static_assert(sizeof(leave_with_log_header) == 88,
               "leave_with_log_header 必须是 88 字节");
@@ -63,7 +63,7 @@ static_assert(sizeof(leave_with_log_header) == 88,
  */
 extern "C" int init_leave_with_log_sink(const leave_with_log_header* hdr,
                                         const void* payload,
-                                        uint64_t payload_bytes,
+                                        u64 payload_bytes,
                                         const char* target_uuid,
                                         blk::device* target)
     __attribute__((weak));
@@ -80,4 +80,4 @@ extern "C" int init_leave_with_log_sink(const leave_with_log_header* hdr,
  * @return true = sink 返回成功；false = 未启用 / 未找到 / 未接线 / sink 失败。
  */
 bool init_leave_with_log(mmu_partition& mmio_partition,
-                         uint32_t logical_processor_count);
+                         u32 logical_processor_count);

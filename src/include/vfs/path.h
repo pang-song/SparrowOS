@@ -1,4 +1,5 @@
 #pragma once
+#include "abi/base_types.h"
 
 #include <cerrno>
 
@@ -28,8 +29,8 @@
  *
  * `VFS_MAXSYMLINKS` 是一次路径解析允许展开的符号链接数上限（Linux = 40）：
  * 展开次数达到上限还要再展开 → `-ELOOP`。 */
-inline constexpr uint32_t VFS_PATH_MAX    = 4096;
-inline constexpr uint32_t VFS_MAXSYMLINKS = 40;
+inline constexpr u32 VFS_PATH_MAX    = 4096;
+inline constexpr u32 VFS_MAXSYMLINKS = 40;
 
 struct path_t {
     struct vfsmount_t* mnt;    /* [冻] */

@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "arch/x86_64/core_hardwares/PortDriver.h"
 #include "efi.h"                 // EFI_TIME（RTC 读取）
 #include "arch/x86_64/mem_init.h"
@@ -62,19 +63,19 @@ extern "C" void delay(unsigned int milliseconds) {
     }
 }
 EFI_TIME global_time;
-uint32_t efi_map_ver;
+u32 efi_map_ver;
 
 // ── AP 唤醒时延观测（create_first_kthread 一次性的 bring-up 记录）──
 // BSP：每次 fly_ipi_send 之前，把本核 TSC 写入 send_tsc[pid]（发动戳）；
 // AP ：ipi_start_sched 入口处，把本核 TSC 写入 arrive_tsc[self_pid]（到岗戳）；
 // BSP：创建完 kthread_ymir 后、进调度器前，把两戳换算成 ns 打印，然后释放。
 // 槽位 0 = 尚未写入；数组生命周期只覆盖 bring-up 窗口，打印完即 delete[]。
-static volatile uint64_t* g_wake_send_tsc   = nullptr;
-static volatile uint64_t* g_wake_arrive_tsc = nullptr;
+static volatile u64* g_wake_send_tsc   = nullptr;
+static volatile u64* g_wake_arrive_tsc = nullptr;
 
 void ipi_start_sched(x64_standard_context_v2* ctx){
     (void)ctx;
-    uint32_t self_processor_id=fast_get_processor_id();
+    u32 self_processor_id=fast_get_processor_id();
     //pr_info("processor id %u start scheduling\n", self_processor_id);
     // 唤醒时延观测：到岗戳按 processor_id 落槽（代替上面注释掉的 printk）
     if (g_wake_arrive_tsc)
@@ -91,21 +92,21 @@ void create_first_kthread(){
     // ── AP 唤醒时延观测：两个 TSC 槽数组（堆上，仅 bring-up 窗口存活）──
     // send_tsc[pid]   = BSP 调 fly_ipi_send 之前的 TSC（发动戳）
     // arrive_tsc[pid] = AP 进入 ipi_start_sched 的 TSC（到岗戳，AP 侧写）
-    g_wake_send_tsc   = new volatile uint64_t[logical_processor_count]();
-    g_wake_arrive_tsc = new volatile uint64_t[logical_processor_count]();
+    g_wake_send_tsc   = new volatile u64[logical_processor_count]();
+    g_wake_arrive_tsc = new volatile u64[logical_processor_count]();
 
     /** */
     // 逐 AP 发送跑飞型 IPI 启动调度器（串行，任意超时即失败）
-    for (uint32_t pid = 1; pid < logical_processor_count; pid++) {
+    for (u32 pid = 1; pid < logical_processor_count; pid++) {
         ipi_package_t ipi;
         ipi.arg        = nullptr;
-        ipi.func       = (uint64_t)ipi_start_sched;
+        ipi.func       = (u64)ipi_start_sched;
         ipi.id         = pid;
         ipi.is_apicid  = false;
         ipi.is_returnable = false;
 
         g_wake_send_tsc[pid] = rdtsc();   // 发动戳：紧贴 fly_ipi_send 之前
-        uint64_t rc = fly_ipi_send(&ipi);
+        u64 rc = fly_ipi_send(&ipi);
         if (rc != 1) {
             panic_v2(nullptr,
                      "create_first_kthread: AP start failed rc=%llu",
@@ -114,7 +115,7 @@ void create_first_kthread(){
     }
     
     kthread_creating_package pkg{};
-    pkg.func_raw = (uint64_t)kthread_ymir;
+    pkg.func_raw = (u64)kthread_ymir;
     pkg.args[0] = 0;
     pkg.args[1] = 0;
     pkg.args[2] = 0;
@@ -123,7 +124,7 @@ void create_first_kthread(){
     pkg.launch_pid = fast_get_processor_id();
     pkg.name = "kthread_ymir";
     int spawn_rc = 0;
-    uint64_t kthread_ymir_tid = creat_kthread(&pkg, &spawn_rc);
+    u64 kthread_ymir_tid = creat_kthread(&pkg, &spawn_rc);
     if (spawn_rc < 0) {
         init_printk("[FATAL] create kthread_ymir failed rc=%d", spawn_rc);
         init_fatal::halt(SRC_LOC());
@@ -132,28 +133,28 @@ void create_first_kthread(){
 
     // ── AP 唤醒时延汇报：等到岗戳齐（每 AP 限时 5s），换算 ns 打印后释放 ──
     // tsc_fs_per_cycle = fs/cycle；fs_per_ns = 1e6 fs/ns。
-    for (uint32_t pid = 1; pid < logical_processor_count; pid++) {
-        uint32_t waited_us = 0;
+    for (u32 pid = 1; pid < logical_processor_count; pid++) {
+        u32 waited_us = 0;
         while (g_wake_arrive_tsc[pid] == 0 && waited_us < 5000000u) {
             ktime::microsecond_polling(10);   // 10us 一查，5s 兜底防 AP 死在半路
             waited_us += 10;
         }
-        uint64_t send_t   = g_wake_send_tsc[pid];
-        uint64_t arrive_t = g_wake_arrive_tsc[pid];
+        u64 send_t   = g_wake_send_tsc[pid];
+        u64 arrive_t = g_wake_arrive_tsc[pid];
         if (arrive_t == 0 || arrive_t < send_t) {
             init_printk("[AP wake] AP%u: no valid arrival stamp (send_tsc=0x%lx)",
                         pid, (unsigned long)send_t);
             continue;
         }
-        uint64_t send_ns   = (uint64_t)(((__uint128_t)send_t   * tsc_fs_per_cycle) / fs_per_ns);
-        uint64_t arrive_ns = (uint64_t)(((__uint128_t)arrive_t * tsc_fs_per_cycle) / fs_per_ns);
+        u64 send_ns   = (u64)(((__uint128_t)send_t   * tsc_fs_per_cycle) / fs_per_ns);
+        u64 arrive_ns = (u64)(((__uint128_t)arrive_t * tsc_fs_per_cycle) / fs_per_ns);
         init_printk("[AP wake] AP%u: send=%lu ns arrival=%lu ns latency=%lu ns",
                     pid,
                     (unsigned long)send_ns, (unsigned long)arrive_ns,
                     (unsigned long)(arrive_ns - send_ns));
     }
-    delete[] const_cast<uint64_t*>(g_wake_send_tsc);
-    delete[] const_cast<uint64_t*>(g_wake_arrive_tsc);
+    delete[] const_cast<u64*>(g_wake_send_tsc);
+    delete[] const_cast<u64*>(g_wake_arrive_tsc);
     g_wake_send_tsc   = nullptr;
     g_wake_arrive_tsc = nullptr;
 
@@ -166,7 +167,7 @@ XSDT_Table *XSDT;
 
 // interrupt_log_ring 的对象本体：.bss 对齐存储。
 // 全局 C++ 构造函数被禁 ⇒ 由 kernel_start 运行时 placement new 出生。
-alignas(debug_tmp_ring_buff) static uint8_t g_interrupt_log_ring_obj[sizeof(debug_tmp_ring_buff)];
+alignas(debug_tmp_ring_buff) static u8 g_interrupt_log_ring_obj[sizeof(debug_tmp_ring_buff)];
 
 extern "C" void fred_enable(gs_complex_t*gs_complex);
 extern "C" void ap_init_patch_idt_pe();
@@ -222,7 +223,7 @@ extern "C" void kernel_start()
         int tree_shards = 64;
         (void)knob_int(boot_cfg_view(), "ummu.tree.shards", 1, 4096, &tree_shards);
         const int reg_rc = ummu_tree_registry_init(
-            static_cast<uint32_t>(tree_shards));
+            static_cast<u32>(tree_shards));
         if (reg_rc < 0) {
             init_printk("[FATAL] ummu tree registry init failed rc=%d", reg_rc);
             init_fatal::halt(SRC_LOC());
@@ -256,10 +257,10 @@ extern "C" void kernel_start()
     // 全内核只有两处写这个槽：这里（BSP）与 ap_init（AP 自己落地时）。
     // 跳 2 起槽 6 必须先于槽 5：槽 5 的值经 each_cpu_self()（读槽 6）取得。
     gs_u64_write(EACH_CPU_SCHED_CMPLX_GS_INDEX,
-                 (uint64_t)&each_cpu_at(fast_get_processor_id()));
+                 (u64)&each_cpu_at(fast_get_processor_id()));
     // 槽 5 语义不变（仍是 per_processor_scheduler*，取证工具读 GS[5] 找调度器），
     // 只是值改为每核结构体里的 sched 成员 —— 同一对象，两个视图。
-    gs_u64_write(PROCESSOR_SCHEDULER_GS_INDEX, (uint64_t)&each_cpu_self().sched);
+    gs_u64_write(PROCESSOR_SCHEDULER_GS_INDEX, (u64)&each_cpu_self().sched);
 
     // 每核时钟事件队列实例：与每核调度域同法（FPA 精确页 + placement new）。
     // 必须早于第一次 sched()：sched() 出口要按队首武装硬件。
@@ -271,7 +272,7 @@ extern "C" void kernel_start()
     // ── IRQ-safe 断言 / 日志环：AP bring-up 前就绪 ──
     // AP 起来后所有核都会写它（断言 / 中断），故必须早于 ap_init_one_by_one。
     {
-        constexpr uint64_t IRQ_LOG_RING_BYTES = 4ull << 20;   // 4 MiB
+        constexpr u64 IRQ_LOG_RING_BYTES = 4ull << 20;   // 4 MiB
         phyaddr_t ring_pbase = 0;
         int ring_rc = FreePagesAllocator::alloc(
             IRQ_LOG_RING_BYTES, BUDDY_ALLOC_DEFAULT_FLAG,
@@ -287,7 +288,7 @@ extern "C" void kernel_start()
         interrupt_log_ring = new (g_interrupt_log_ring_obj) debug_tmp_ring_buff(&ring_soul);
         init_printk("interrupt_log_ring online: pbase=0x%lx va=0x%lx bytes=%lu",
                     (unsigned long)ring_pbase,
-                    (unsigned long)(uint64_t)interrupt_log_ring->get_soul()->buff,
+                    (unsigned long)(u64)interrupt_log_ring->get_soul()->buff,
                     (unsigned long)IRQ_LOG_RING_BYTES);
     }
 
@@ -421,8 +422,8 @@ extern "C" void ap_init()
     // 收归跳 2：槽 6 先落（与 BSP 侧同法；数组由 BSP 预分配，这里只写槽），
     // 槽 5 的值经 each_cpu_self()（读槽 6）取得；槽 5 语义不变。
     gs_u64_write(EACH_CPU_SCHED_CMPLX_GS_INDEX,
-                 (uint64_t)&each_cpu_at(fast_get_processor_id()));
-    gs_u64_write(PROCESSOR_SCHEDULER_GS_INDEX, (uint64_t)&each_cpu_self().sched);
+                 (u64)&each_cpu_at(fast_get_processor_id()));
+    gs_u64_write(PROCESSOR_SCHEDULER_GS_INDEX, (u64)&each_cpu_self().sched);
     // AP 的 per-CPU cache：GS/pid 已可用、FPA 已在线、未进调度器。
     // 失败不影响正确性（未挂载 CPU 走慢路径），只记录。
     {

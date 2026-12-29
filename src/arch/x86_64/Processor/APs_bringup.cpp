@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "arch/x86_64/Interrupt_system/loacl_processor.h"
 #include "arch/x86_64/Interrupt_system/AP_Init_error_observing_protocol.h"
 #include "log/printk.h"
@@ -19,7 +20,7 @@
 gs_complex_t** g_gs_by_apicid = nullptr;
 // 映射表长度（x2APIC ID 上界 + 1）：供 panic 槽索引做边界检查，
 // 避免 panic 路径拿着未校验的 x2APIC ID 去索引映射表。
-uint32_t g_gs_by_apicid_count = 0;
+u32 g_gs_by_apicid_count = 0;
 extern vm_interval conjucnt_GSs;
 /* 辅助：遍历 MADT 处理器链表 */
 static void walk_processors(void (*cb)(const APICtb_analyzed_structures::processor_x64_lapic_struct&, void*), void* ctx) {
@@ -38,30 +39,30 @@ static void walk_processors(void (*cb)(const APICtb_analyzed_structures::process
  *         AP 在 ap_bootstrap_init GS_BASE/GS 槽就绪之后、checkpoint 之前。 */
 namespace {
 
-uint32_t tsc_aux_probe_mode()
+u32 tsc_aux_probe_mode()
 {
-    uint32_t max_basic = 0;
+    u32 max_basic = 0;
     {
-        uint32_t a = 0, b = 0, c = 0, d = 0;
+        u32 a = 0, b = 0, c = 0, d = 0;
         cpuid(&a, &b, &c, &d);
         max_basic = a;
     }
     bool rdpid = false;
     if (max_basic >= 7u) {
-        uint32_t a = 7, b = 0, c = 0, d = 0;
+        u32 a = 7, b = 0, c = 0, d = 0;
         cpuid(&a, &b, &c, &d);
         rdpid = (c & (1u << 22)) != 0;
     }
 
-    uint32_t max_ext = 0;
+    u32 max_ext = 0;
     {
-        uint32_t a = 0x80000000u, b = 0, c = 0, d = 0;
+        u32 a = 0x80000000u, b = 0, c = 0, d = 0;
         cpuid(&a, &b, &c, &d);
         max_ext = a;
     }
     bool rdtscp = false;
     if (max_ext >= 0x80000001u) {
-        uint32_t a = 0x80000001u, b = 0, c = 0, d = 0;
+        u32 a = 0x80000001u, b = 0, c = 0, d = 0;
         cpuid(&a, &b, &c, &d);
         rdtscp = (d & (1u << 27)) != 0;
     }
@@ -73,17 +74,17 @@ uint32_t tsc_aux_probe_mode()
 
 }  // namespace
 
-extern "C" void tsc_aux_init_this_cpu(uint32_t cpu)
+extern "C" void tsc_aux_init_this_cpu(u32 cpu)
 {
-    const uint32_t mode = tsc_aux_probe_mode();
+    const u32 mode = tsc_aux_probe_mode();
     const char* name = (mode == 1) ? "rdpid" : ((mode == 2) ? "rdtscp" : "none");
     if (mode != 0) {
-        wrmsr_func(msr::syscall::IA32_TSC_AUX, (uint64_t)cpu);
+        wrmsr_func(msr::syscall::IA32_TSC_AUX, (u64)cpu);
     }
     init_printk("[cpu] tsc_aux=%s cpu=%u", name, (unsigned)cpu);
 }
 
-constexpr uint32_t error_code_bitmap = 0
+constexpr u32 error_code_bitmap = 0
     | (1 << 8)   // #DF
     | (1 << 10)  // #TS
     | (1 << 11)  // #NP
@@ -110,12 +111,12 @@ extern "C" int ap_init_one_by_one()
 {
 
     /* ── 前置检查 ─────────────────────────────────────────────────── */
-    if ((uint64_t)&AP_realmode_start % 4096) {
+    if ((u64)&AP_realmode_start % 4096) {
         /* 引导段地址不合法 = bring-up 不可能成功 → 立即停机 */
         panic_v2(nullptr,
                  "APs_bringup: AP_realmode_start not 4K aligned (addr=0x%llx)"
                  " — AP bring-up cannot proceed",
-                 (unsigned long long)(uint64_t)&AP_realmode_start);
+                 (unsigned long long)(u64)&AP_realmode_start);
     }
     if (gAnalyzer == nullptr) {
         panic_v2(nullptr,
@@ -129,9 +130,9 @@ extern "C" int ap_init_one_by_one()
     /* ══════════════════════════════════════════════════════════════════
      * 第一遍：扫描 x2APIC ID 空间，定位最大值
      * ══════════════════════════════════════════════════════════════════ */
-    uint32_t max_apicid = 0;
+    u32 max_apicid = 0;
     {
-        struct FirstPassCtx { uint32_t* max; };
+        struct FirstPassCtx { u32* max; };
         FirstPassCtx fp{&max_apicid};
         walk_processors(
             [](const APICtb_analyzed_structures::processor_x64_lapic_struct& p, void* ctx) {
@@ -144,7 +145,7 @@ extern "C" int ap_init_one_by_one()
     }
 
     /* ── 分配映射表 ───────────────────────────────────────────────── */
-    uint32_t gs_array_size = max_apicid + 1;
+    u32 gs_array_size = max_apicid + 1;
     g_gs_by_apicid = new gs_complex_t*[gs_array_size]();
     g_gs_by_apicid_count = gs_array_size;
     init_printk("APs_bringup: g_gs_by_apicid[%u], max_apicid=0x%lx",
@@ -161,22 +162,22 @@ extern "C" int ap_init_one_by_one()
     {
         gs_complex_t* bsp_cx = (gs_complex_t*)(gs_vbase + 0 * GS_COMPLEX_STRIDE);
         g_gs_by_apicid[self_x2apicid] = bsp_cx;
-        bsp_cx->slots[PROCESSOR_ID_GS_INDEX] = (uint64_t)self_x2apicid << 32 | 0;
+        bsp_cx->slots[PROCESSOR_ID_GS_INDEX] = (u64)self_x2apicid << 32 | 0;
         /* BSP 的 TSC_AUX = 0：必须早于任何用户任务可能被调度。 */
         tsc_aux_init_this_cpu(0u);
     }
 
     /* APs: 遍历 MADT，processor_id 从 1 递增 */
-    uint32_t ap_count = 0;
+    u32 ap_count = 0;
     for (auto it = gAnalyzer->processor_x64_list->begin();
          it != gAnalyzer->processor_x64_list->end(); ++it)
     {
         if ((*it).apicid == self_x2apicid) continue;   // BSP 已处理
 
-        uint32_t pid = ap_count + 1;
+        u32 pid = ap_count + 1;
         gs_complex_t* cx = (gs_complex_t*)(gs_vbase + pid * GS_COMPLEX_STRIDE);
         g_gs_by_apicid[(*it).apicid] = cx;
-        cx->slots[PROCESSOR_ID_GS_INDEX] = (uint64_t)(*it).apicid << 32 | pid;
+        cx->slots[PROCESSOR_ID_GS_INDEX] = (u64)(*it).apicid << 32 | pid;
 
         init_printk("APs_bringup: APIC 0x%lx -> proc_id=%u",
                     (unsigned long)(*it).apicid, (unsigned)pid);
@@ -187,7 +188,7 @@ extern "C" int ap_init_one_by_one()
     /* ── SIPI ICR 模板（逐 AP 覆盖 destination） ──────────────────── */
     x2apic::x2apic_icr_t icr_sipi = {
         .param = {
-            .vector               = (uint8_t)(AP_realmode_start_addr / 4096),
+            .vector               = (u8)(AP_realmode_start_addr / 4096),
             .delivery_mode        = 6,
             .destination_mode     = LAPIC_PARAMS_ENUM::DESTINATION_T::PHYSICAL,
             .reserved1            = 0,
@@ -254,36 +255,36 @@ extern "C" int ap_init_one_by_one()
      *   · 裸机冷启动（固件慢、SMT 兄弟核争抢）同样不该被 1ms 误判；
      *   · 环境分叉会产生「TCG 绿、裸机红」这类难以复现的差异。
      * init_finish 仍用 2s（覆盖 AP 全部初始化，与阶段预算量纲不同）。 */
-    constexpr uint32_t stage_budget_us = 100000;   // 100ms，所有环境
+    constexpr u32 stage_budget_us = 100000;   // 100ms，所有环境
 
     /* ── Checkpoint 观察器枚举 ────────────────────────────────────── */
-    enum ap_observe_once_result_t : uint8_t {
+    enum ap_observe_once_result_t : u8 {
         WAIT_THAT_TIME,
         SUCCESS_THAT_TIME,
         FAIL_THAT_TIME,
     };
-    enum ap_observe_result_t : uint8_t {
+    enum ap_observe_result_t : u8 {
         CHECKPOINT_SUCCESS,
         CHECKPOINT_FAIL,
         CHECKPOINT_TIMEOUT,
     };
 
     /* ── 观察器 lambda ────────────────────────────────────────────── */
-    auto observe_realmode = [](uint32_t word) -> ap_observe_once_result_t {
+    auto observe_realmode = [](u32 word) -> ap_observe_once_result_t {
         if (realmode_enter_checkpoint.success_word == word) return SUCCESS_THAT_TIME;
         return WAIT_THAT_TIME;
     };
-    auto observe_pemode = [](uint32_t word) -> ap_observe_once_result_t {
+    auto observe_pemode = [](u32 word) -> ap_observe_once_result_t {
         if (pemode_enter_checkpoint.success_word == word)  return SUCCESS_THAT_TIME;
         if (realmode_enter_checkpoint.failure_flags & 1)   return FAIL_THAT_TIME;
         return WAIT_THAT_TIME;
     };
-    auto observe_longmode = [](uint32_t word) -> ap_observe_once_result_t {
+    auto observe_longmode = [](u32 word) -> ap_observe_once_result_t {
         if (longmode_enter_checkpoint.success_word == word) return SUCCESS_THAT_TIME;
         if (pemode_enter_checkpoint.failure_flags & 1)     return FAIL_THAT_TIME;
         return WAIT_THAT_TIME;
     };
-    auto observe_finish = [](uint32_t word) -> ap_observe_once_result_t {
+    auto observe_finish = [](u32 word) -> ap_observe_once_result_t {
         if (init_finish_checkpoint.success_word == word)   return SUCCESS_THAT_TIME;
         if (longmode_enter_checkpoint.failure_flags & 1)   return FAIL_THAT_TIME;
         return WAIT_THAT_TIME;
@@ -291,12 +292,12 @@ extern "C" int ap_init_one_by_one()
 
     /* ── 通用到期轮巡 ──────────────────────────────────────────────── */
     auto wait_for_checkpoint = [](
-        uint64_t delay_us,
-        ap_observe_once_result_t (*observe)(uint32_t),
+        u64 delay_us,
+        ap_observe_once_result_t (*observe)(u32),
         void (*failer_dealing)(),
-        uint32_t success_word) -> ap_observe_result_t
+        u32 success_word) -> ap_observe_result_t
     {
-        uint64_t deadline = ktime::get_microsecond_stamp() + delay_us;
+        u64 deadline = ktime::get_microsecond_stamp() + delay_us;
         while (ktime::get_microsecond_stamp() < deadline) {
             auto r = observe(success_word);
             if (r == SUCCESS_THAT_TIME) return CHECKPOINT_SUCCESS;
@@ -316,7 +317,7 @@ extern "C" int ap_init_one_by_one()
 
     auto fail_dealing = []() {
         init_printk("APs_bringup: realmode enter fail");
-        uint8_t vec = realmode_enter_checkpoint.failure_caused_excption_num;
+        u8 vec = realmode_enter_checkpoint.failure_caused_excption_num;
         init_printk("APs_bringup: realmode exception #%u", (unsigned)vec);
         using namespace AP_Init_error_observing_protocol;
     };
@@ -324,12 +325,12 @@ extern "C" int ap_init_one_by_one()
         init_printk("APs_bringup: pemode enter fail, flags=0x%lx",
                     (unsigned long)pemode_enter_checkpoint.failure_flags);
         if (!(pemode_enter_checkpoint.failure_flags & 2)) return;
-        uint8_t vec = pemode_enter_checkpoint.failure_caused_excption_num;
+        u8 vec = pemode_enter_checkpoint.failure_caused_excption_num;
         init_printk("APs_bringup: pemode exception #%u", (unsigned)vec);
 
         using namespace AP_Init_error_observing_protocol;
         if ((1ULL << vec) & error_code_bitmap) {
-            auto* f = (pemode_final_stack_frame_with_errcode*)(uint64_t)pemode_enter_checkpoint.failure_final_stack_top;
+            auto* f = (pemode_final_stack_frame_with_errcode*)(u64)pemode_enter_checkpoint.failure_final_stack_top;
             if (f->magic != PE_FINAL_STACK_WITH_ERRCODE_TOP_MAGIC) return;
             init_printk("[Pemode Exception Frame with Error Code]");
             init_printk("  Magic: 0x%lx", (unsigned long)f->magic);
@@ -356,7 +357,7 @@ extern "C" int ap_init_one_by_one()
             init_printk("  EIP: 0x%lx", (unsigned long)f->eip);
             init_printk("  EFLAGS: 0x%lx", (unsigned long)f->eflags);
         } else {
-            auto* f = (pemode_final_stack_frame*)(uint64_t)pemode_enter_checkpoint.failure_final_stack_top;
+            auto* f = (pemode_final_stack_frame*)(u64)pemode_enter_checkpoint.failure_final_stack_top;
             if (f->magic != PE_FINAL_STACK_NO_ERRCODE_TOP_MAGIC) return;
             init_printk("[Pemode Exception Frame without Error Code]");
             init_printk("  Magic: 0x%lx", (unsigned long)f->magic);
@@ -405,7 +406,7 @@ extern "C" int ap_init_one_by_one()
 
         /* 从映射表查 processor_id（由第二遍扫描写入 slot） */
         gs_complex_t* ap_cx = g_gs_by_apicid[proc.apicid];
-        uint32_t pid = ap_cx->slots[PROCESSOR_ID_GS_INDEX];
+        u32 pid = ap_cx->slots[PROCESSOR_ID_GS_INDEX];
 
         icr_sipi.param.destination.raw = proc.apicid;
         assigned_processor_id = pid;
@@ -456,7 +457,7 @@ extern "C" int ap_init_one_by_one()
                 init_printk("APs_bringup: longmode %s for pid %u (want=0x%lx got=0x%lx flags=0x%lx)",
                             st == CHECKPOINT_FAIL ? "fail" : "timeout",
                             (unsigned)pid,
-                            (unsigned long)(uint32_t)~pid,
+                            (unsigned long)(u32)~pid,
                             (unsigned long)longmode_enter_checkpoint.success_word,
                             (unsigned long)longmode_enter_checkpoint.failure_flags);
                 panic_v2(nullptr,
@@ -464,7 +465,7 @@ extern "C" int ap_init_one_by_one()
                          "flags=0x%x) — halting",
                          st == CHECKPOINT_FAIL ? "fail" : "timeout",
                          (unsigned)pid,
-                         (unsigned)(uint32_t)~pid,
+                         (unsigned)(u32)~pid,
                          (unsigned)longmode_enter_checkpoint.success_word,
                          (unsigned)longmode_enter_checkpoint.failure_flags);
             }
@@ -477,7 +478,7 @@ extern "C" int ap_init_one_by_one()
                 init_printk("APs_bringup: init_finish %s for APIC %u (want=0x%lx got=0x%lx flags=0x%lx)",
                             st == CHECKPOINT_FAIL ? "fail" : "timeout",
                             (unsigned)proc.apicid,
-                            (unsigned long)(uint32_t)~proc.apicid,
+                            (unsigned long)(u32)~proc.apicid,
                             (unsigned long)init_finish_checkpoint.success_word,
                             (unsigned long)init_finish_checkpoint.failure_flags);
                 panic_v2(nullptr,
@@ -485,7 +486,7 @@ extern "C" int ap_init_one_by_one()
                          "got=0x%x flags=0x%x) — halting",
                          st == CHECKPOINT_FAIL ? "fail" : "timeout",
                          (unsigned)proc.apicid,
-                         (unsigned)(uint32_t)~proc.apicid,
+                         (unsigned)(u32)~proc.apicid,
                          (unsigned)init_finish_checkpoint.success_word,
                          (unsigned)init_finish_checkpoint.failure_flags);
             }

@@ -39,7 +39,7 @@
  *   对「瞬时态」内存 profile：请在【调用本切片 print 之前】取快照，或接受"测量窗口
  *   内允许抖动"；切片不做任何补偿（那是上层约定）。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <stddef.h>
 #include "log/printk.h"   // klog::level_t（复用内核统一日志级别）
 
@@ -49,10 +49,10 @@
 // ════════════════════════════════════════════════════════════════
 struct exec_log_record
 {
-    uint32_t    seq;    // 会话内全局单调序号（与持久层同口径）
-    uint64_t    ts_us;  // 记录时间戳（微秒；0 = 无时基）
-    uint16_t    len;    // body 字节数
-    uint8_t     level;  // klog::level_t
+    u32    seq;    // 会话内全局单调序号（与持久层同口径）
+    u64    ts_us;  // 记录时间戳（微秒；0 = 无时基）
+    u16    len;    // body 字节数
+    u8     level;  // klog::level_t
     const char* body;   // 正文字节（不保证 NUL 结尾；按 len 读）
 };
 
@@ -86,18 +86,18 @@ private:
     struct node
     {
         node*    next;        // 单链后继
-        uint64_t ts_us;       // 记录时间戳（微秒；now_ts_us()，0 = 无时基）
-        uint32_t record_seq;  // 会话内全局单调序号（= base + 已写条数 + 1）
-        uint16_t len;         // body 字节数（不含结尾 NUL）
-        uint8_t  level;       // klog::level_t
-        uint8_t  _rsv;        // 对齐保留
+        u64 ts_us;       // 记录时间戳（微秒；now_ts_us()，0 = 无时基）
+        u32 record_seq;  // 会话内全局单调序号（= base + 已写条数 + 1）
+        u16 len;         // body 字节数（不含结尾 NUL）
+        u8  level;       // klog::level_t
+        u8  _rsv;        // 对齐保留
         char     body[];      // 变长正文字节
     };
 
     node*    head_;      // 链首（无记录则 nullptr）
     node*    tail_;      // 链尾（便于 O(1) 追加）
-    uint32_t count_;     // 本切片已写记录数
-    uint64_t seq_base_;  // 运行前继承的条目计数（seq 起点）
+    u32 count_;     // 本切片已写记录数
+    u64 seq_base_;  // 运行前继承的条目计数（seq 起点）
 
     // ── 以下全部归【所有者】；对外一律不可见 ──
     // 所有者 = kshell_v2（纯静态核心，见 util/kshell_v2.h）。
@@ -111,7 +111,7 @@ private:
     exec_log_slice& operator=(const exec_log_slice&) = delete;
 
     // 每次命令执行前调用：清空链表（释放全部节点）、以持久层条目计数为 seq 基准。
-    void reset(uint64_t base_record_count);
+    void reset(u64 base_record_count);
 
     // 只读游走（仅所有者 / 持久层提交用）：链首节点。
     const node* head() const { return head_; }

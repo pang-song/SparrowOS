@@ -31,7 +31,7 @@
 #include "shell/kshell_env.h"
 #include "shell/kshell_cwd.h"
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "log/exec_log_slice.h"
 #include "log/printk.h"
@@ -85,8 +85,8 @@ superblock_t* proc_walk_sb(vfs_view_t* view, const path_t* base,
 }
 
 /* wait 上限：10 min（与 sleep 的 60 s 不对齐；超上限拒绝不钳位）。 */
-constexpr uint64_t WAIT_MAX_US     = 600000000ull;
-constexpr uint64_t WAIT_POLL_US    = 1000ull;
+constexpr u64 WAIT_MAX_US     = 600000000ull;
+constexpr u64 WAIT_POLL_US    = 1000ull;
 
 bool token_is(const token_t& tk, const char* lit)
 {
@@ -95,10 +95,10 @@ bool token_is(const token_t& tk, const char* lit)
 }
 
 /* 带 -EBUSY(retryable) 有界重试的 kthread 收尸（同 kill_test 口径）。 */
-int release_kthread_retry(uint64_t tid)
+int release_kthread_retry(u64 tid)
 {
     int rc = 0;
-    for (uint32_t attempt = 0; attempt < 50; ++attempt) {
+    for (u32 attempt = 0; attempt < 50; ++attempt) {
         rc = release_kthread(tid);
         if (rc == 0) return 0;
         if (rc != -EBUSY) return rc;
@@ -107,10 +107,10 @@ int release_kthread_retry(uint64_t tid)
     return rc;
 }
 
-int release_user_retry(uint64_t tid)
+int release_user_retry(u64 tid)
 {
     int rc = 0;
-    for (uint32_t attempt = 0; attempt < 50; ++attempt) {
+    for (u32 attempt = 0; attempt < 50; ++attempt) {
         rc = release_user_process(tid);
         if (rc == 0) return 0;
         if (rc != -EBUSY) return rc;
@@ -120,7 +120,7 @@ int release_user_retry(uint64_t tid)
 }
 
 /* dump 一个 tid 的 stdout/stderr（wait 收尸后 / logs 运行中都用同一路径）。 */
-void dump_tid_stdio(exec_log_slice& out, const char* tag, uint64_t tid)
+void dump_tid_stdio(exec_log_slice& out, const char* tag, u64 tid)
 {
     if (!vfs_kshell_view_stdio_ready()) return;
     vfs_view_t* view = vfs_kshell_view_acquire();
@@ -151,11 +151,11 @@ int cmd_run(const line_t* line, exec_log_slice& out)
     const char* path = nullptr;
     bool have_path = false;
     const char* argv[INIT_STACK_MAX_ARGV];
-    uint32_t argc = 0;
-    uint64_t mt_cpu_mask = 0;
+    u32 argc = 0;
+    u64 mt_cpu_mask = 0;
     bool have_mask = false;
 
-    for (uint32_t i = 1; i < line->token_count; ++i) {
+    for (u32 i = 1; i < line->token_count; ++i) {
         const token_t& tk = line->tokens[i];
         if (tk.len >= 2 && tk.str != nullptr &&
             tk.str[0] == '-' && tk.str[1] == '-') {
@@ -176,7 +176,7 @@ int cmd_run(const line_t* line, exec_log_slice& out)
                 return -EINVAL;
             }
             const token_t& mv = line->tokens[++i];
-            uint64_t mask = 0;
+            u64 mask = 0;
             if (!usys_cmd::parse_hex_mask(mv.str, mv.len, &mask)) {
                 out.print(klog::level::ERROR,
                           "run: bad --mt_cpu_mask (expect 0x<1..16 hex digits>)\n");
@@ -225,7 +225,7 @@ int cmd_run(const line_t* line, exec_log_slice& out)
         return -EINVAL;
     }
 
-    const uint64_t valid_cpu_mask = scheduler_valid_cpu_mask();
+    const u64 valid_cpu_mask = scheduler_valid_cpu_mask();
     if (!usys_aff::mask_valid(mt_cpu_mask, valid_cpu_mask)) {
         out.print(klog::level::ERROR,
                   "run: mt_cpu_mask=0x%llx out of valid=0x%llx\n",
@@ -283,7 +283,7 @@ int cmd_run(const line_t* line, exec_log_slice& out)
      * 看到的 dentry 名字/父链一致，不被 d_drop/d_move 中途改写。 */
     int wret = -ENOENT;
     int sret = 0;
-    uint64_t canon_len = 0;
+    u64 canon_len = 0;
     superblock_t* walk_sb = proc_walk_sb(view, spawn_cwd, path);
     if (walk_sb != nullptr) {
         krwlock_shared_guard g(walk_sb->s_vfs_lock);
@@ -336,14 +336,14 @@ int cmd_run(const line_t* line, exec_log_slice& out)
     pkg.argv       = argv;
     pkg.argc       = argc;
     pkg.envp       = snap.ptrs;
-    pkg.envc       = static_cast<uint32_t>(snap.count);
+    pkg.envc       = static_cast<u32>(snap.count);
 
     int ck = 0;
-    const uint64_t tid = creat_user_process_exec(&pkg, &ck);
+    const u64 tid = creat_user_process_exec(&pkg, &ck);
 
     /* 归还本命令的 view 引用：成功时进程已持自己的引用，失败时未消费。 */
-    const uint32_t view_id  = view->view_id;
-    const uint64_t root_dev = view->root->mnt_sb->s_dev;
+    const u32 view_id  = view->view_id;
+    const u64 root_dev = view->root->mnt_sb->s_dev;
     vfs_view_put(view);
 
     if (tid == INVALID_TID) {
@@ -381,8 +381,8 @@ int cmd_wait(const line_t* line, exec_log_slice& out)
         return -EINVAL;
     }
 
-    uint64_t tid = 0;
-    uint64_t max_us = 0;
+    u64 tid = 0;
+    u64 max_us = 0;
     if (!token_to_uint64(line->tokens[1], &tid) ||
         !token_to_uint64(line->tokens[2], &max_us)) {
         out.print(klog::level::ERROR, "%s", usage);
@@ -398,22 +398,22 @@ int cmd_wait(const line_t* line, exec_log_slice& out)
 
     /* 轮询：zombie_observe + kthread_sleep_hres(min(1ms, remaining))。
      * max_us==0 = nop：只查一次状态，不睡。 */
-    const uint64_t t0 = ktime::get_microsecond_stamp();
+    const u64 t0 = ktime::get_microsecond_stamp();
     zombie_observe_results_t zr = ZOMBIE_ALIVE;
-    uint64_t code = INVALID_TID;
+    u64 code = INVALID_TID;
     for (;;) {
         (void)zombie_observe(tid, &zr, &code);
         if (zr != ZOMBIE_ALIVE) break;
-        const uint64_t now = ktime::get_microsecond_stamp();
-        const uint64_t elapsed = now - t0;
+        const u64 now = ktime::get_microsecond_stamp();
+        const u64 elapsed = now - t0;
         if (elapsed >= max_us) break;
-        const uint64_t remaining = max_us - elapsed;
-        const uint64_t sleep_us =
+        const u64 remaining = max_us - elapsed;
+        const u64 sleep_us =
             (remaining < WAIT_POLL_US) ? remaining : WAIT_POLL_US;
         if (sleep_us == 0) break;
         kthread_sleep_hres(sleep_us);
     }
-    const uint64_t after_us = ktime::get_microsecond_stamp() - t0;
+    const u64 after_us = ktime::get_microsecond_stamp() - t0;
 
     if (zr == ZOMBIE_TID_NOT_FOUND) {
         out.print(klog::level::ERROR,
@@ -470,7 +470,7 @@ int cmd_wait(const line_t* line, exec_log_slice& out)
     }
 
     /* 用户进程：按 leader tid 从登记树取 PCB。 */
-    const uint64_t leader_tid = p->pid;
+    const u64 leader_tid = p->pid;
     process* rp = process_registry_find(leader_tid);
     if (rp == nullptr) {
         out.print(klog::level::ERROR,
@@ -490,9 +490,9 @@ int cmd_wait(const line_t* line, exec_log_slice& out)
     proc_report_obs(out, "wait", tid, rp);
     proc_report_threads(out, "wait", rp);
 
-    const uint64_t fpa_pages_before = FreePagesAllocator::get_free_bytes() >> 12;
+    const u64 fpa_pages_before = FreePagesAllocator::get_free_bytes() >> 12;
     const int rk = release_user_retry(tid);
-    const uint64_t fpa_pages_after = FreePagesAllocator::get_free_bytes() >> 12;
+    const u64 fpa_pages_after = FreePagesAllocator::get_free_bytes() >> 12;
     if (rk < 0) {
         out.print(klog::level::ERROR,
                   "[wait] release_user_process failed tid=%llu rc=%d "
@@ -533,7 +533,7 @@ int cmd_procs(const line_t* line, exec_log_slice& out)
         return -EINVAL;
     }
 
-    const uint32_t total = process_registry_count();
+    const u32 total = process_registry_count();
     if (total == 0) {
         out.print(klog::level::INFO, "PROCS count=0\n");
         return 0;
@@ -544,18 +544,18 @@ int cmd_procs(const line_t* line, exec_log_slice& out)
         out.print(klog::level::ERROR, "[procs] no memory for %u rows\n", total);
         return -ENOMEM;
     }
-    const uint32_t got = process_registry_snapshot(rows, total);
-    const uint64_t now = ktime::get_microsecond_stamp();
+    const u32 got = process_registry_snapshot(rows, total);
+    const u64 now = ktime::get_microsecond_stamp();
 
-    uint32_t shown = 0;
-    for (uint32_t i = 0; i < got; ++i) {
+    u32 shown = 0;
+    for (u32 i = 0; i < got; ++i) {
         if ((rows[i].proc_flags & PROC_FLAG_KSH_SPAWNED) != 0) ++shown;
     }
     out.print(klog::level::INFO, "PROCS count=%u\n", shown);
-    for (uint32_t i = 0; i < got; ++i) {
+    for (u32 i = 0; i < got; ++i) {
         const proc_reg_snapshot_t& r = rows[i];
         if ((r.proc_flags & PROC_FLAG_KSH_SPAWNED) == 0) continue;
-        const uint64_t elapsed =
+        const u64 elapsed =
             (now >= r.launch_us) ? (now - r.launch_us) : 0;
         out.print(klog::level::INFO,
                   "  tid=%llu path=%s state=%s exit=%llu elapsed_us=%llu\n",
@@ -583,7 +583,7 @@ int cmd_logs(const line_t* line, exec_log_slice& out)
         out.print(klog::level::ERROR, "%s", usage);
         return -EINVAL;
     }
-    uint64_t tid = 0;
+    u64 tid = 0;
     if (!token_to_uint64(line->tokens[1], &tid)) {
         out.print(klog::level::ERROR, "%s", usage);
         return -EINVAL;
@@ -617,7 +617,7 @@ int cmd_kill(const line_t* line, exec_log_slice& out)
         out.print(klog::level::ERROR, "%s", usage);
         return -EINVAL;
     }
-    uint64_t tid = 0;
+    u64 tid = 0;
     if (!token_to_uint64(line->tokens[1], &tid)) {
         out.print(klog::level::ERROR, "%s", usage);
         return -EINVAL;
@@ -647,7 +647,7 @@ int cmd_kill(const line_t* line, exec_log_slice& out)
      *       send_pending，不嵌套 task_lock）。链表节点直到 wait 收尸前
      *       一直挂在 p->threads 上，且本命令与收尸串行，快照指针有效。 */
     task* snap[64];
-    uint32_t n = 0;
+    u32 n = 0;
     {
         spinlock_interrupt_about_guard g(p->threads_lock);
         p->kill_pending = true;
@@ -663,9 +663,9 @@ int cmd_kill(const line_t* line, exec_log_slice& out)
      *    group_terminate_main 自裁，资源回收仍归 wait。
      *    边界：只主动唤醒 hres/futex；对不可取消阻塞（kmutex/IO/其它等待）
      *    不强行拆栈，等它自然醒来/返回后再在安全点交付，wait 如实超时。 */
-    const uint8_t kind = static_cast<uint8_t>(termination_kind_t::killed);
-    const uint64_t status = 128ull + TERMINATE_CODE;
-    for (uint32_t i = 0; i < n; ++i) {
+    const u8 kind = static_cast<u8>(termination_kind_t::killed);
+    const u64 status = 128ull + TERMINATE_CODE;
+    for (u32 i = 0; i < n; ++i) {
         if (snap[i] != nullptr) (void)send_pending(snap[i], kind, status);
     }
 

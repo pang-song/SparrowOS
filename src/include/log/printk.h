@@ -35,7 +35,7 @@
  *   6) 无 fanout / 无全局 router：多目的地 = 多次 vprintk（early 特例）。
  */
 #include <cstdarg>
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "util/lock.h"
 #include "log/vprintkv2.h"   // 共用纯格式化核心（freestanding，kernel/init/宿主三方共用）
 
@@ -46,7 +46,7 @@ extern "C"
 // 不属 printk —— 给日志上 ns 是拿观测本身当笑话。
 // ⚠️ 本头文件【不绑定】具体实现 —— ktime / tsc / host 假时钟谁接入谁提供符号。
 //    ts_us==0 时前缀省略时间戳段。
-uint64_t now_ts_us();
+u64 now_ts_us();
 }
 
 namespace klog
@@ -54,7 +54,7 @@ namespace klog
 
 // —— 日志级别（唯一内核日志级别定义；与 C 侧 LOG_LEVEL_* 数值一致）——
 //    INVALID=0 < INFO=1 < NOTICE=2 < WARNING=3 < ERROR=4 < FATAL=5
-using level_t = uint8_t;
+using level_t = u8;
 namespace level
 {
 constexpr level_t INVALID = 0;
@@ -75,13 +75,13 @@ struct log_sink
     //   · 文本 sink → 写 "[  ts] <LEVEL> "（样式自定；可直接挂 render_prefix_plain）
     //   · ring  sink → 写二进制记录头 log_rec_hdr（len 先占位，见 emit 说明）
     // 契约：调用方已持 sink_lock；不跨 cap；无分配。
-    uint32_t (*render_prefix)(void* self, char* buf, uint64_t cap,
-                              level_t level, uint64_t ts_us);
+    u32 (*render_prefix)(void* self, char* buf, u64 cap,
+                              level_t level, u64 ts_us);
 
     // 落地原语：把【整条】buf[0..len) 吐出去。dumb pipe：同步、无阻塞、无格式、无分配。
     // 契约：调用方已持 sink_lock；内部禁止调 printk。
     // ring sink 在此回填头里的 len（前缀先于 body 格式化，头里 len 只能此时补）。
-    void (*emit)(void* self, char* buf, uint64_t len);
+    void (*emit)(void* self, char* buf, u64 len);
 
     void*           self;       // io_ctx：ring 模块句柄 / 串口端口 / 屏幕状态 …
     spinlock_cpp_t* sink_lock;  // 【必须非空】；vprintk 单次临界区（irq-save）
@@ -90,8 +90,8 @@ struct log_sink
 // ——— 文本 sink 可复用的默认前缀实现（可直接挂到 log_sink::render_prefix）———
 // 取值 + 文本化只有一份，避免同一条日志三处不一致；样式（颜色/省略）归各后端。
 // ts_us==0（早期无时基）时省略时间戳段。返回写入字节数。
-uint32_t render_prefix_plain(void* self, char* buf, uint64_t cap,
-                             level_t level, uint64_t ts_us);
+u32 render_prefix_plain(void* self, char* buf, u64 cap,
+                             level_t level, u64 ts_us);
 
 // ——— 核心：唯一落地入口（栈上 buffer，单次临界区）———
 void vprintk(level_t level, const log_sink* sink, const char* fmt, va_list ap);
@@ -119,11 +119,11 @@ void early_printk(const char* fmt, ...) KLOG_PRINTF_ATTR(1, 2);
 // 定长头 + body；回绕时整条记录被覆盖（头 + body 一起丢弃，不产生半条）。
 struct log_rec_hdr
 {
-    uint16_t len;     // body 字节数（emit 时回填）
-    uint8_t  level;   // klog::level_t
-    uint8_t  _rsv;    // 对齐保留
-    uint32_t seq;     // 单调序号（回绕/丢失检测）
-    uint64_t ts_us;   // 记录时间戳（微秒）；0 = 无时基
+    u16 len;     // body 字节数（emit 时回填）
+    u8  level;   // klog::level_t
+    u8  _rsv;    // 对齐保留
+    u32 seq;     // 单调序号（回绕/丢失检测）
+    u64 ts_us;   // 记录时间戳（微秒）；0 = 无时基
 };
 static_assert(sizeof(log_rec_hdr) == 16, "log_rec_hdr must be 16 bytes");
 

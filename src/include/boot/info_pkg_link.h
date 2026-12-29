@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "abi/boot.h"
 #include "abi/asset_route.h"
 #include "abi/src_loc.h"
@@ -25,8 +25,8 @@
 
 struct info_pkg_view {
     const init_to_kernel_header_v2* hdr;   // 包基址（也是 header）
-    const uint8_t*                  base;  // = reinterpret_cast<const uint8_t*>(hdr)
-    uint64_t                        bytes; // = self_pages_count * 4096
+    const u8*                  base;  // = reinterpret_cast<const u8*>(hdr)
+    u64                        bytes; // = self_pages_count * 4096
 
     // 有界访问器：仅在 info_pkg_validate 成功后可用。
     const phymem_segment*        phymem_segments() const;

@@ -20,12 +20,12 @@
  *   · GPT 扫描通常需要一组（MAX_ENTRIES）对象，用栈数组或 placement new
  *     静态存储，构造点必须在运行时（init_main / panic probe 内）。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "init/core_hardwares/block_device.h"
 
 namespace blk {
 
-inline constexpr uint32_t PARTITION_NAME_BYTES = 16;
+inline constexpr u32 PARTITION_NAME_BYTES = 16;
 
 class partition_device final : public device {
 public:
@@ -43,10 +43,10 @@ public:
      * @return false = 父设备非法 / 区间越界 / 空区间；失败时对象保持未绑定态
      */
     bool bind(device& parent,
-              uint64_t first_lba, uint64_t last_lba,
+              u64 first_lba, u64 last_lba,
               const char* name,
-              const uint8_t type_guid[16],
-              const uint8_t part_guid[16]);
+              const u8 type_guid[16],
+              const u8 part_guid[16]);
 
     bool bound() const { return parent_ != nullptr; }
 
@@ -54,42 +54,42 @@ public:
     const char* name() const override { return name_; }
     device_kind kind() const override { return device_kind::partition; }
 
-    uint32_t logical_block_size() const override { return lbs_; }
-    uint64_t block_count() const override { return block_count_; }
-    uint32_t dma_alignment() const override { return dma_alignment_; }
-    uint64_t max_transfer_bytes() const override { return max_transfer_bytes_; }
+    u32 logical_block_size() const override { return lbs_; }
+    u64 block_count() const override { return block_count_; }
+    u32 dma_alignment() const override { return dma_alignment_; }
+    u64 max_transfer_bytes() const override { return max_transfer_bytes_; }
     bool flush_supported() const override { return flush_supported_; }
     bool discard_supported() const override { return discard_supported_; }
 
-    result read(uint64_t lba, uint64_t count, uint64_t pa) override;
-    result write(uint64_t lba, uint64_t count, uint64_t pa) override;
+    result read(u64 lba, u64 count, u64 pa) override;
+    result write(u64 lba, u64 count, u64 pa) override;
     result flush() override;
-    result discard(uint64_t lba, uint64_t count) override;
-    result write_zeroes(uint64_t lba, uint64_t count) override;
+    result discard(u64 lba, u64 count) override;
+    result write_zeroes(u64 lba, u64 count) override;
 
     // ── 分区几何 / GPT 身份 ──────────────────────────────────
-    uint64_t first_lba() const { return first_lba_; }
-    uint64_t last_lba() const { return last_lba_; }
-    const uint8_t* type_guid() const { return type_guid_; }
-    const uint8_t* part_guid() const { return part_guid_; }
+    u64 first_lba() const { return first_lba_; }
+    u64 last_lba() const { return last_lba_; }
+    const u8* type_guid() const { return type_guid_; }
+    const u8* part_guid() const { return part_guid_; }
 
 private:
-    result range_check(uint64_t lba, uint64_t count) const;
+    result range_check(u64 lba, u64 count) const;
 
     device*  parent_ = nullptr;
-    uint64_t first_lba_ = 0;
-    uint64_t last_lba_ = 0;
-    uint64_t block_count_ = 0;
+    u64 first_lba_ = 0;
+    u64 last_lba_ = 0;
+    u64 block_count_ = 0;
 
-    uint32_t lbs_ = 0;
-    uint32_t dma_alignment_ = 0;
-    uint64_t max_transfer_bytes_ = 0;
+    u32 lbs_ = 0;
+    u32 dma_alignment_ = 0;
+    u64 max_transfer_bytes_ = 0;
     bool flush_supported_ = false;
     bool discard_supported_ = false;
 
     char    name_[PARTITION_NAME_BYTES] = {};
-    uint8_t type_guid_[16] = {};
-    uint8_t part_guid_[16] = {};
+    u8 type_guid_[16] = {};
+    u8 part_guid_[16] = {};
 };
 
 } // namespace blk

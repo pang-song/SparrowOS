@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "arch/x86_64/core_hardwares/primitive_gop_types.h"
 
 // ════════════════════════════════════════════════════════════════
@@ -25,10 +25,10 @@ class RawFB_t{
     // 只画合法像素，越界部分静默失败
 public:
     struct Info {
-        uint32_t width;              // horizentalResolution
-        uint32_t height;             // verticalResolution
-        uint32_t pitch_pixels;       // PixelsPerScanLine
-        uint32_t format;             // PixelBlueGreenRedReserved8BitPerColor
+        u32 width;              // horizentalResolution
+        u32 height;             // verticalResolution
+        u32 pitch_pixels;       // PixelsPerScanLine
+        u32 format;             // PixelBlueGreenRedReserved8BitPerColor
         uintptr_t fb_paddr;          // TFG 提供的物理地址
         uintptr_t fb_vaddr;          // 经过重映射的虚拟地址（WC）—— CPU 编辑入口
     };
@@ -40,13 +40,13 @@ public:
     Info GetInfo();
 
     // Pixel / Geometry
-    void PutPixelUnsafe(Vec2i pos, uint32_t color);//不校验，直接根据pos计算内存位置写入
-    void PutPixel(Vec2i pos, uint32_t color);
-    void DrawHLine(Vec2i pos, int len, uint32_t color);
-    void DrawVLine(Vec2i pos, int len, uint32_t color);
-    void FillRect(Vec2i pos, Vec2i size, uint32_t color);
+    void PutPixelUnsafe(Vec2i pos, u32 color);//不校验，直接根据pos计算内存位置写入
+    void PutPixel(Vec2i pos, u32 color);
+    void DrawHLine(Vec2i pos, int len, u32 color);
+    void DrawVLine(Vec2i pos, int len, u32 color);
+    void FillRect(Vec2i pos, Vec2i size, u32 color);
     // Screen move
-    void MoveUp(Vec2i pos, Vec2i size, int dy, uint32_t fill_color);
+    void MoveUp(Vec2i pos, Vec2i size, int dy, u32 fill_color);
 
     // Image blit
     // Blit：底层用 memmove 逐行搬移，调用者应该知晓像素格式合适渲染

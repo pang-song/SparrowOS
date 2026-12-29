@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "boot/exec_env_prepare.h"
 #include "abi/asset_names.h"
 #include "boot/info_pkg_link.h"
@@ -36,9 +37,9 @@ static void init_output_subsystem(void);
 // arg1 的本地快照：PhyAddrAccessor::Init 会把 main_window_vbase 重算成
 // vbase - pbase（见 PhyAddrAccessor.cpp），之后无法再与入口交来的原始 arg1
 // 逐字比对。init_panic_early_support 里要用它做「资产窗口 == arg1」硬校验。
-static uint64_t s_handoff_window_vbase_arg1 = 0;
+static u64 s_handoff_window_vbase_arg1 = 0;
 
-extern "C" void exec_env_prepare(init_to_kernel_header_v2* pkg_va, uint64_t window_vbase)
+extern "C" void exec_env_prepare(init_to_kernel_header_v2* pkg_va, u64 window_vbase)
 {
     // ── 消费侧纪律第 1 条（Docs/init_init/init_v4_init_tmp_table.md
     //    「补充：换乘参数 —— arg0 / arg1」）：入口第一件事就是落账 arg0/arg1。
@@ -89,9 +90,9 @@ extern "C" void exec_env_prepare(init_to_kernel_header_v2* pkg_va, uint64_t wind
     // 其余按"无串口"fail-safe。
     {
         const asset_view_entry* e = asset_find(asset_names::uart_base);
-        if (!e || e->kind != ASSET_KIND_SCALAR || e->desc_size != sizeof(uint64_t))
+        if (!e || e->kind != ASSET_KIND_SCALAR || e->desc_size != sizeof(u64))
             boot_halt(SRC_LOC());     // 交接清单不完整 = 生产者/消费者分叉
-        serial_set_base_port((uint32_t)*(const uint64_t*)e->data);
+        serial_set_base_port((u32)*(const u64*)e->data);
     }
 
     // 早期 panic 支撑：phyaddr_window / HPET（先于输出子系统就绪，
@@ -143,8 +144,8 @@ extern "C" void exec_env_prepare(init_to_kernel_header_v2* pkg_va, uint64_t wind
 // 早期 panic 支撑的对象存储：全局 C++ 构造被禁 → .bss + placement new。
 //   - HPET_driver：readonly_timer（multi_heap_enable 之前就要可用，不能 new）
 //   - RawFB：主 UEFI GOP framebuffer 包装
-alignas(HPET_driver) static uint8_t g_hpet_driver_storage[sizeof(HPET_driver)];
-alignas(RawFB_t) static uint8_t g_primary_rawfb_storage[sizeof(RawFB_t)];
+alignas(HPET_driver) static u8 g_hpet_driver_storage[sizeof(HPET_driver)];
+alignas(RawFB_t) static u8 g_primary_rawfb_storage[sizeof(RawFB_t)];
 
 // 早期 panic 支撑：phyaddr_window / HPET
 //   ① "phyaddr_window mem" → Kspace_phyaddr_access_window 全局落账（[0,dram_top)→高 VA

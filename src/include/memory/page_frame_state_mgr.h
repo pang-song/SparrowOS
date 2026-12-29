@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "memory/memory_base.h"
 #include "abi/src_loc.h"
 #include "abi/boot.h"   // movable_file_entry_t（pages_arr movable 纯物理描述符）
@@ -33,8 +33,8 @@ class page_frame_state_mgr {
 public:
     // 空闲段瞬态结构（free_segs_get 返回类型；FPA 消费后释放）
     /*struct free_segs_t {
-        uint64_t count;
-        struct entry_t { phyaddr_t base; uint64_t size; };
+        u64 count;
+        struct entry_t { phyaddr_t base; u64 size; };
         entry_t* entries;
     };*/
     //不需要
@@ -44,26 +44,26 @@ public:
     // 个位数次，从区间头扫描足够）。
     struct interval_view_t {
         phyaddr_t base;               // 经全局 phymem_segments 解析的物理基址
-        uint64_t  numof4kbpgs;
-        uint64_t  baseidx_in_memmap;
+        u64  numof4kbpgs;
+        u64  baseidx_in_memmap;
     };
 
 private:
     static page*    pages_arr;             // mem_map 状态数组（权威账本）
-    static uint64_t pages_arr_entry_count; // = pages_arr 字节数（sizeof(page)==1）
+    static u64 pages_arr_entry_count; // = pages_arr 字节数（sizeof(page)==1）
     static bool     early_alloc_closed;    // 初始分配关闭控制位
 
     // 信息包内 free_seg_descriptors_table 的只读指针（transfer_package，
     // 终身有效）；区间随用随解析，不落副本。
     static const free_seg_descriptor_t* free_segs;
-    static uint64_t                     intervals_count;
+    static u64                     intervals_count;
 
     // 二分定位：返回区间下标；未命中返回 intervals_count
-    static uint64_t locate_interval_idx(phyaddr_t base);
+    static u64 locate_interval_idx(phyaddr_t base);
 
 public:
     // 按索引解析区间（FPA 逐条遍历用）：非法下标 / 越界返回 false。
-    static bool interval_at(uint64_t idx, interval_view_t* out);
+    static bool interval_at(u64 idx, interval_view_t* out);
     // 收养（exec_env_prepare 早期，早于 FPA）：
     //   pages_arr_file — pages_arr movable 资产（纯物理描述符 base_ppn/size，无 KMMU
     //                     映射）。本模块经主窗口（PHYACC_VA）把物理基址重链成可访问
@@ -73,28 +73,28 @@ public:
     // 其余 mem_map 状态不覆写。
     static loc_code_t adopt(const movable_file_entry_t* pages_arr_file,
                             const free_seg_descriptor_t* free_segs,
-                            uint64_t free_segs_count);
+                            u64 free_segs_count);
 
     // ── 状态接口 ──
-    static loc_code_t state_set(phyaddr_t phybase, uint64_t page_count, page_state_t state);
+    static loc_code_t state_set(phyaddr_t phybase, u64 page_count, page_state_t state);
     static loc_code_t state_query(phyaddr_t phyaddr, page_state_t* out_state);
     // 区间页框种类校验：仅当全部页框在 pages_arr 内被找到且状态都 == expected 才返回 true，其它 false
-    static bool kind_check(phyaddr_t phybase, uint64_t page_count, page_state_t expected);
+    static bool kind_check(phyaddr_t phybase, u64 page_count, page_state_t expected);
     // 下面三个 idx_base 接口只基于 pages_arr 内部索引（mem_map 条目下标），
     // 刻意不做跨 interval 检查——只做越界（pages_arr_entry_count）校验。
-    static loc_code_t idx_base_state_set(uint64_t base_idx, uint64_t page_count, page_state_t state);
-    static loc_code_t idx_base_state_query(uint64_t base_idx, page_state_t* out_state);
+    static loc_code_t idx_base_state_set(u64 base_idx, u64 page_count, page_state_t state);
+    static loc_code_t idx_base_state_query(u64 base_idx, page_state_t* out_state);
     // 越界直接 false
-    static bool idx_base_kind_check(uint64_t base_idx, uint64_t page_count, page_state_t expected);
+    static bool idx_base_kind_check(u64 base_idx, u64 page_count, page_state_t expected);
 
     // ── 地址 / pages_arr 索引互转（只做合法性校验，不改状态）──
     // phyaddr → mem_map 条目下标；不在任何 interval 内 / 越界返回 SRC_LOC()
-    static loc_code_t phyaddr_to_page_idx(phyaddr_t phyaddr, uint64_t* out_idx);
+    static loc_code_t phyaddr_to_page_idx(phyaddr_t phyaddr, u64* out_idx);
     // 下标 → 物理基址；下标越界/无归属区间返回 SRC_LOC()
-    static loc_code_t page_idx_to_phyaddr(uint64_t idx, phyaddr_t* out_phyaddr);
+    static loc_code_t page_idx_to_phyaddr(u64 idx, phyaddr_t* out_phyaddr);
 
     // ── 内部区间内存暴露（FPA 收养用，零拷贝）──
-    static uint64_t intervals_count_get();   // 内部区间总数
+    static u64 intervals_count_get();   // 内部区间总数
     // 逐条解析：idx 越界或 free_seg 引用越界返回 false。
     //   FPA::Init 只读 base / numof4kbpgs，按状态/光标过滤由调用方自行决定。
     //   不复制、不分配；每次调用重新解析（区间数很小，boot 期一次遍历）。
@@ -106,15 +106,15 @@ public:
     // 约束：区间内页在 pages_arr 中连续，且 pages[i] 对应物理页 base + i*4096。
     // 返回非 0（SRC_LOC）当且仅当地址不在任何区间内或账本未就绪。
     struct region_desc_t {
-        uint64_t   base;               // 所属区间物理基址
-        uint64_t   numof4kbpgs;        // 区间总页数
-        uint64_t   baseidx_in_memmap;  // 区间首页在 pages_arr 的下标
+        u64   base;               // 所属区间物理基址
+        u64   numof4kbpgs;        // 区间总页数
+        u64   baseidx_in_memmap;  // 区间首页在 pages_arr 的下标
         const page* pages;             // = pages_arr + baseidx_in_memmap（区间首页 VA）
     };
     static loc_code_t region_of(phyaddr_t phyaddr, region_desc_t* out);
 
     // ── 初始时期接口 ──
-    static phyaddr_t early_alloc(uint64_t page_count, uint8_t align_log2,
+    static phyaddr_t early_alloc(u64 page_count, u8 align_log2,
                                  page_state_t state = page_state_t::kernel_persisit);
     static void      early_alloc_close();   // 翻转控制位；翻转后 early_alloc 返回 0
     static bool      early_alloc_open();    // 控制位查询
@@ -130,10 +130,10 @@ public:
 // ── 页级分配包装（迁移期保留于此；后续可归 FPA / out_surfaces）──
 extern "C" {
     /* 契约同 memory/all_pages_arr.h：int rc + 出参，0 成功 / 负 errno。 */
-    int __wrapped_pgs_valloc(void** out_va, uint64_t _4kbpgscount,
-                             page_state_t TYPE, uint8_t alignment_log2,
+    int __wrapped_pgs_valloc(void** out_va, u64 _4kbpgscount,
+                             page_state_t TYPE, u8 alignment_log2,
                              const char* interval_name);
-    int __wrapped_pgs_vfree(void* vbase, uint64_t _4kbpgscount);
-    int stack_alloc(vaddr_t* out_base, uint64_t _4kbpgscount,
+    int __wrapped_pgs_vfree(void* vbase, u64 _4kbpgscount);
+    int stack_alloc(vaddr_t* out_base, u64 _4kbpgscount,
                     const char* interval_name);
 }

@@ -18,7 +18,7 @@
 #include <cerrno>
 #include "bdev_internal.h"
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "abi/usercall_abi.h"                 /* S_IFBLK / EEXIST */
 #include "arch/x86_64/core_hardwares/NVMe/NVMe_surface.h"
@@ -44,14 +44,14 @@ void nvme_bdev_unpin(void* ctx)
     if (c != nullptr) c->unpin_fs();
 }
 
-int create_blk_node(vfs_view_t* view, const char* dev_name, uint32_t rdev)
+int create_blk_node(vfs_view_t* view, const char* dev_name, u32 rdev)
 {
     char path[BDEV_NAME_MAX + 8];
     if (bdev_devnode_path(dev_name, path, sizeof(path)) != 0) {
         pr_err("[bdev] node fixture: bad device name\n");
         return -EINVAL;
     }
-    const int rc = vfs_mknod(view, {nullptr, path}, static_cast<uint32_t>(S_IFBLK) | 0660u, rdev);
+    const int rc = vfs_mknod(view, {nullptr, path}, static_cast<u32>(S_IFBLK) | 0660u, rdev);
     if (rc == 0) {
         pr_info("[bdev] /dev/%s -> rdev=0x%x\n", dev_name, (unsigned)rdev);
         return 0;
@@ -69,7 +69,7 @@ void setup_one_disk(vfs_view_t* view, kblk::gendisk* disk,
 {
     if (disk == nullptr) return;
     const kblk::limits& lim = disk->get_limits();
-    const uint64_t cap = disk->capacity_lbas();
+    const u64 cap = disk->capacity_lbas();
     if (lim.logical_block_size == 0 || lim.logical_block_size > 4096u ||
         (4096u % lim.logical_block_size) != 0u || cap == 0) {
         pr_warn("[bdev] skip %s: not ready (lbs=%u cap=%llu)\n",
@@ -84,7 +84,7 @@ void setup_one_disk(vfs_view_t* view, kblk::gendisk* disk,
         return;
     }
 
-    uint32_t whole_rdev = 0;
+    u32 whole_rdev = 0;
     const int wk = bdev_register(disk, base_name, &pin_ops, &whole_rdev);
     if (wk != 0) {
         pr_warn("[bdev] register %s failed rc=%d, skip disk\n",
@@ -107,8 +107,8 @@ void setup_one_disk(vfs_view_t* view, kblk::gendisk* disk,
         return;
     }
 
-    uint32_t made = 0;
-    for (uint32_t i = 0; i < tbl.count; ++i) {
+    u32 made = 0;
+    for (u32 i = 0; i < tbl.count; ++i) {
         const kblk::gpt::entry& ge = tbl.entries[i];
         bdev_part_span_t span{};
         if (!bdev_gpt_partition_span(cap, ge.first_lba, ge.last_lba,
@@ -126,7 +126,7 @@ void setup_one_disk(vfs_view_t* view, kblk::gendisk* disk,
                     base_name, (unsigned)span.index);
             continue;
         }
-        uint32_t part_rdev = 0;
+        u32 part_rdev = 0;
         const int pk = bdev_register_window(
             disk, span.start_lba, span.nr_lbas, part_name, &pin_ops,
             &part_rdev);
@@ -148,7 +148,7 @@ void setup_one_disk(vfs_view_t* view, kblk::gendisk* disk,
 
 void bdev_create_dev_nodes()
 {
-    const uint32_t n = nvme_live_ctrl_count();
+    const u32 n = nvme_live_ctrl_count();
     if (n == 0) {
         pr_info("[bdev] no live NVMe controller; /dev fixture no-op\n");
         return;
@@ -159,7 +159,7 @@ void bdev_create_dev_nodes()
         pr_err("[bdev] node fixture: controller snapshot alloc failed\n");
         return;
     }
-    const uint32_t got = nvme_live_ctrl_snapshot(ctrls, n);
+    const u32 got = nvme_live_ctrl_snapshot(ctrls, n);
     if (got == 0) {
         delete[] ctrls;
         pr_info("[bdev] no live NVMe controller; /dev fixture no-op\n");
@@ -185,8 +185,8 @@ void bdev_create_dev_nodes()
     pin_ops.pin = nvme_bdev_pin;
     pin_ops.unpin = nvme_bdev_unpin;
 
-    uint32_t ns_seen = 0;
-    for (uint32_t i = 0; i < got; ++i) {
+    u32 ns_seen = 0;
+    for (u32 i = 0; i < got; ++i) {
         NVMe_Controller* ctrl = ctrls[i];
         if (ctrl == nullptr) continue;
         if (ctrl->get_state() != NVMe::CTRL_READY) {
@@ -195,8 +195,8 @@ void bdev_create_dev_nodes()
             continue;
         }
         pin_ops.ctx = ctrl;
-        const uint32_t ns_count = ctrl->get_ns_count();
-        for (uint32_t j = 0; j < ns_count; ++j) {
+        const u32 ns_count = ctrl->get_ns_count();
+        for (u32 j = 0; j < ns_count; ++j) {
             kblk::gendisk* d = ctrl->get_gendisk(j);
             if (d == nullptr) continue;
             ++ns_seen;

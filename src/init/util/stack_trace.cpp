@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "init/util/stack_trace.h"
 #include "init/util/printk.h"
 #include "init/init_linker_symbols.h"   // __init_stack_start / __init_stack_end
@@ -15,22 +16,22 @@ constexpr int kMaxFrames = 64;   // 深度上限：防环 + 限制串口噪声
 
 }  // namespace
 
-void dump(uint64_t rbp, uint64_t culprit_rip)
+void dump(u64 rbp, u64 culprit_rip)
 {
-    const uint64_t lo = reinterpret_cast<uint64_t>(&__init_stack_start);
-    const uint64_t hi = reinterpret_cast<uint64_t>(&__init_stack_end);
+    const u64 lo = reinterpret_cast<u64>(&__init_stack_start);
+    const u64 hi = reinterpret_cast<u64>(&__init_stack_end);
 
     init_printk("fault RIP: 0x%lx", (unsigned long)culprit_rip);
     init_printk("stack trace: rbp=0x%lx  init_stack=[0x%lx, 0x%lx)",
                 (unsigned long)rbp, (unsigned long)lo, (unsigned long)hi);
 
-    uint64_t fp = rbp;
+    u64 fp = rbp;
     int      n  = 0;
     while (n < kMaxFrames) {
         // 帧指针必须落在 init 栈内且 8B 对齐 —— 栈外一律不读，避免取证二次异常
         if ((fp & 0x7u) != 0 || fp < lo || fp + 16 > hi) break;
-        const uint64_t next = *reinterpret_cast<const uint64_t*>(uintptr_t(fp));
-        const uint64_t ret  = *reinterpret_cast<const uint64_t*>(uintptr_t(fp + 8));
+        const u64 next = *reinterpret_cast<const u64*>(uintptr_t(fp));
+        const u64 ret  = *reinterpret_cast<const u64*>(uintptr_t(fp + 8));
         if (ret == 0) break;
 
         init_printk("  #%d  0x%lx", n, (unsigned long)ret);

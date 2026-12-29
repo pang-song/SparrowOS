@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "arch/x86_64/core_hardwares/NVMe/NVMe_surface.h"
 #include "arch/x86_64/core_hardwares/NVMe/Identify_structues.h"
 #include "arch/x86_64/core_hardwares/NVMe/cmd_build.h"
@@ -19,7 +20,7 @@ NVMe::command_result_t NVMe_Controller::get_features_num_queues()
         NVMe::features::FID_NUMBER_OF_QUEUES, NVMe::features::GET_SEL_CURRENT));
 }
 
-NVMe::command_result_t NVMe_Controller::set_features_num_queues(uint16_t nsqr, uint16_t ncqr)
+NVMe::command_result_t NVMe_Controller::set_features_num_queues(u16 nsqr, u16 ncqr)
 {
     NVMe::features_detail::nq_cdw11_t cdw11;
     cdw11.nsqr = nsqr;
@@ -38,7 +39,7 @@ NVMe::command_result_t NVMe_Controller::get_features_int_coalescing()
         NVMe::features::FID_INTERRUPT_COALESCING, NVMe::features::GET_SEL_CURRENT));
 }
 
-NVMe::command_result_t NVMe_Controller::set_features_int_coalescing(uint8_t thr, uint8_t time)
+NVMe::command_result_t NVMe_Controller::set_features_int_coalescing(u8 thr, u8 time)
 {
     NVMe::features_detail::int_coal_cdw11_t cdw11;
     cdw11.thr  = thr;
@@ -57,7 +58,7 @@ NVMe::command_result_t NVMe_Controller::get_features_int_vector_config()
         NVMe::features::FID_INTERRUPT_VECTOR_CONFIG, NVMe::features::GET_SEL_CURRENT));
 }
 
-NVMe::command_result_t NVMe_Controller::set_features_int_vector_config(uint16_t iv)
+NVMe::command_result_t NVMe_Controller::set_features_int_vector_config(u16 iv)
 {
     NVMe::features_detail::iv_config_cdw11_t cdw11;
     cdw11.iv = iv;
@@ -77,7 +78,7 @@ NVMe::command_result_t NVMe_Controller::get_features_async_event_config()
 }
 
 NVMe::command_result_t NVMe_Controller::set_features_async_event_config(
-    uint8_t sm, uint8_t err, uint8_t ns, uint8_t fw, uint8_t tel)
+    u8 sm, u8 err, u8 ns, u8 fw, u8 tel)
 {
     NVMe::features_detail::aer_cfg_cdw11_t cdw11;
     cdw11.sm  = sm;
@@ -99,7 +100,7 @@ NVMe::command_result_t NVMe_Controller::get_features_hctm()
         NVMe::features::FID_HOST_CTRL_THERMAL_MGMT, NVMe::features::GET_SEL_CURRENT));
 }
 
-NVMe::command_result_t NVMe_Controller::set_features_hctm(uint16_t tmt2, uint16_t tmt1)
+NVMe::command_result_t NVMe_Controller::set_features_hctm(u16 tmt2, u16 tmt1)
 {
     NVMe::features_detail::hctm_cdw11_t cdw11;
     cdw11.tmt2 = tmt2;

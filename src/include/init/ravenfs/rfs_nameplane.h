@@ -24,7 +24,7 @@
  *   · mount 时解析 root 目录 inode 的两态映射并校验不变量；
  *   · `read()` 供 ddentry 名字比较/校验回读外置尾部（≤512B，跨至多 2 块）。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "init/ravenfs/rfs_env.h"
 #include "ravenfs/disk_struct_v2.0.h"
 
@@ -34,9 +34,9 @@ struct mount;
 
 /// 一条映射（单位 = 4K 块；与 ip_extent 同构，坐标仍是 FS_block）
 struct nd_extent {
-    uint64_t lblk;    ///< 逻辑 4K 块起点（8K 片 ⇒ 偶）
-    uint64_t phys;    ///< 物理 FS_block 起点（偶，8K 片基）
-    uint64_t length;  ///< 块数（偶且 > 0）
+    u64 lblk;    ///< 逻辑 4K 块起点（8K 片 ⇒ 偶）
+    u64 phys;    ///< 物理 FS_block 起点（偶，8K 片基）
+    u64 length;  ///< 块数（偶且 > 0）
 };
 
 /**
@@ -63,30 +63,30 @@ public:
     /* ── 观察口 ── */
     bool     empty() const { return n_ == 0; }
     bool     disk_direct() const { return disk_direct_; }
-    uint64_t pieces() const { return pieces_; }
-    uint64_t bytes() const { return pieces_ * 8192ULL; }
-    uint32_t extent_count() const { return n_; }
-    const nd_extent* extent_at(uint32_t i) const { return (i < n_) ? &ext_[i] : nullptr; }
+    u64 pieces() const { return pieces_; }
+    u64 bytes() const { return pieces_ * 8192ULL; }
+    u32 extent_count() const { return n_; }
+    const nd_extent* extent_at(u32 i) const { return (i < n_) ? &ext_[i] : nullptr; }
 
     /// [off, off+len) 是否完整落在数据面逻辑空间内（空面恒 false）。
-    bool contains(uint64_t off, uint64_t len) const;
+    bool contains(u64 off, u64 len) const;
 
     /**
      * 读逻辑区间（字节；god name_data_read 对位）：按 4K 块分段 RMW，最多跨 2 块。
      * @return true 成功；越界 / 未挂载 / I/O 失败 → false
      */
-    bool read(mount& m, uint64_t off, uint32_t len, void* out) const;
+    bool read(mount& m, u64 off, u32 len, void* out) const;
 
 private:
-    bool push(uint64_t lblk, uint64_t phys, uint64_t length);
-    bool phys_of(uint64_t lblock, uint64_t* phys) const;
+    bool push(u64 lblk, u64 phys, u64 length);
+    bool phys_of(u64 lblock, u64* phys) const;
 
     nd_extent* ext_ = nullptr;
     const heap_env_t* heap_ = nullptr;  ///< 堆能力（init 时取自 mount；nullptr = 迁移期旧路径）
-    uint32_t   n_   = 0;
-    uint32_t   cap_ = 0;
+    u32   n_   = 0;
+    u32   cap_ = 0;
 
-    uint64_t pieces_      = 0;
+    u64 pieces_      = 0;
     bool     disk_direct_ = true;
 };
 

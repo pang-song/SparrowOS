@@ -4,19 +4,20 @@
  * 纯函数：只写字面字段，不做校验、不碰控制器。
  * 三端共用（kernel.elf / init.elf / panic.elf）。
  */
+#include "abi/base_types.h"
 #include "arch/x86_64/core_hardwares/NVMe/cmd_build.h"
 
 namespace NVMe {
 namespace cmd {
 
-void dsm_range_fill(dsm_range_t* range, uint64_t slba, uint32_t length_field)
+void dsm_range_fill(dsm_range_t* range, u64 slba, u32 length_field)
 {
     range->context_attributes = 0;          // CATTR：Deallocate 用不到
     range->length_in_lbs      = length_field;
     range->starting_lba       = slba;
 }
 
-NVMe::command::submit_command_common flush(uint32_t nsid)
+NVMe::command::submit_command_common flush(u32 nsid)
 {
     NVMe::command::submit_command_common cmd{};
     cmd.fiedls.opcode = NVMe::command::io_opcode::FLUSH;
@@ -25,8 +26,8 @@ NVMe::command::submit_command_common flush(uint32_t nsid)
 }
 
 NVMe::command::submit_command_common write_zeroes(
-    uint32_t nsid, uint64_t slba, uint16_t nlb_0based,
-    uint64_t prp1, uint64_t prp2, wz_flags flags)
+    u32 nsid, u64 slba, u16 nlb_0based,
+    u64 prp1, u64 prp2, wz_flags flags)
 {
     NVMe::command::submit_command_common cmd{};
     cmd.fiedls.opcode = NVMe::command::io_opcode::WRITE_ZEROES;
@@ -34,8 +35,8 @@ NVMe::command::submit_command_common write_zeroes(
     cmd.fiedls.DPTR1  = prp1;
     cmd.fiedls.DPTR2  = prp2;
 
-    cmd.dwords[10] = static_cast<uint32_t>(slba & 0xFFFFFFFFull);
-    cmd.dwords[11] = static_cast<uint32_t>(slba >> 32);
+    cmd.dwords[10] = static_cast<u32>(slba & 0xFFFFFFFFull);
+    cmd.dwords[11] = static_cast<u32>(slba >> 32);
 
     wz_cdw12_t cdw12{};
     cdw12.nlb    = nlb_0based;
@@ -52,8 +53,8 @@ NVMe::command::submit_command_common write_zeroes(
 }
 
 NVMe::command::submit_command_common dataset_management(
-    uint32_t nsid, dsm_cdw10_t cdw10, dsm_cdw11_t cdw11,
-    uint64_t prp1, uint64_t prp2)
+    u32 nsid, dsm_cdw10_t cdw10, dsm_cdw11_t cdw11,
+    u64 prp1, u64 prp2)
 {
     NVMe::command::submit_command_common cmd{};
     cmd.fiedls.opcode = NVMe::command::io_opcode::DATASET_MANAGEMENT;

@@ -15,6 +15,7 @@
  * 错误码口径：0 / -errno。本文件不打印。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include "abi/base_types.h"
 #include <cerrno>
 #include <new>   /* ::operator new / ::operator delete 声明 */
 
@@ -54,10 +55,10 @@ int tmpfs_statfs(superblock_t* sb, sparrow_statfs* out)
 
     tmpfs_sb_info_t* info = sb->s_fs_info;
 
-    uint64_t max_pages  = 0;
-    uint64_t max_inodes = 0;
-    uint64_t nr_pages   = 0;
-    uint64_t nr_inodes  = 0;
+    u64 max_pages  = 0;
+    u64 max_inodes = 0;
+    u64 nr_pages   = 0;
+    u64 nr_inodes  = 0;
     {
         spinlock_interrupt_about_guard g(sb->s_lock);
         max_pages  = info->max_pages;
@@ -68,20 +69,20 @@ int tmpfs_statfs(superblock_t* sb, sparrow_statfs* out)
 
     __builtin_memset(out, 0, sizeof *out);   /* f_spare 全 0 */
 
-    out->f_type    = static_cast<int64_t>(sb->s_magic);
-    out->f_bsize   = static_cast<int64_t>(TMPFS_PAGE_SIZE);
-    out->f_frsize  = static_cast<int64_t>(TMPFS_PAGE_SIZE);
+    out->f_type    = static_cast<i64>(sb->s_magic);
+    out->f_bsize   = static_cast<i64>(TMPFS_PAGE_SIZE);
+    out->f_frsize  = static_cast<i64>(TMPFS_PAGE_SIZE);
     out->f_blocks  = max_pages;
     out->f_bfree   = max_pages > nr_pages ? max_pages - nr_pages : 0;
     out->f_bavail  = out->f_bfree;
     out->f_files   = max_inodes;
     out->f_ffree   = max_inodes > nr_inodes ? max_inodes - nr_inodes : 0;
-    out->f_namelen = static_cast<int64_t>(sb->s_max_name_len);
-    out->f_flags   = static_cast<int64_t>(sb->s_flags);
+    out->f_namelen = static_cast<i64>(sb->s_max_name_len);
+    out->f_flags   = static_cast<i64>(sb->s_flags);
     /* f_fsid 是两个 int32：按 ABI 布局低/高 32 位各一半（§5.2 / abi 头）。 */
-    out->f_fsid.val[0] = static_cast<int32_t>(static_cast<uint32_t>(sb->s_dev));
+    out->f_fsid.val[0] = static_cast<i32>(static_cast<u32>(sb->s_dev));
     out->f_fsid.val[1] =
-        static_cast<int32_t>(static_cast<uint32_t>(sb->s_dev >> 32));
+        static_cast<i32>(static_cast<u32>(sb->s_dev >> 32));
     return 0;
 }
 
@@ -135,7 +136,7 @@ int vfs_mount_tmpfs(vfs_view_t* view, const char* mountpoint,
         return -static_cast<int>(ENOMEM);
     }
     root_ino->i_ino   = 1;
-    root_ino->i_mode  = static_cast<uint32_t>(S_IFDIR) | 0755u;
+    root_ino->i_mode  = static_cast<u32>(S_IFDIR) | 0755u;
     root_ino->i_nlink = 2;       /* 空目录 = 2（POSIX，§3.3 语义 4） */
     root_ino->i_op    = tmpfs_inode_ops();
     root_ino->i_fop   = tmpfs_file_ops();

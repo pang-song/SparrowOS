@@ -13,7 +13,7 @@
  * ════════════════════════════════════════════════════════════════════════ */
 #include "user/group_terminate.h"
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "Scheduler/task.h"
 #include "Scheduler/process.h"
@@ -71,11 +71,11 @@ static void wake_hres_sleeper(task* w)
         if (sched_owner_cpu(w) >= 0) {
             w->wake_pending = true;
             w->on_blockers_queue_bit = false;
-            w->wait_kind = (uint8_t)sync_wait_kind_t::wait_none;
+            w->wait_kind = (u8)sync_wait_kind_t::wait_none;
             return;
         }
         w->on_blockers_queue_bit = false;
-        w->wait_kind = (uint8_t)sync_wait_kind_t::wait_none;
+        w->wait_kind = (u8)sync_wait_kind_t::wait_none;
         if (!w->set_ready())
             panic_v2(nullptr, "send_pending: hres waiter set_ready failed tid=%llu",
                      (unsigned long long)w->get_tid());
@@ -84,8 +84,8 @@ static void wake_hres_sleeper(task* w)
     }
     if (!enqueue) return;
 
-    const uint32_t self = fast_get_processor_id();
-    const uint32_t target_cpu = task_pick_cpu(w, w->belonged_processor_id, self);
+    const u32 self = fast_get_processor_id();
+    const u32 target_cpu = task_pick_cpu(w, w->belonged_processor_id, self);
     per_processor_scheduler* target = get_other_scheduler(target_cpu);
     {
         spinlock_interrupt_about_guard gs(target->sched_lock);
@@ -102,13 +102,13 @@ void user_prepare_thread_exit_redirect(task* t)
 {
     if (t == nullptr) return;
     __builtin_memset(&t->priv_ctx, 0, sizeof t->priv_ctx);
-    t->priv_ctx.rdi = (uint64_t)t;
-    t->priv_ctx.rsi = (uint64_t)&thread_exit_main;
-    t->priv_ctx.core_ctx.idtctx.iret.rip = (uint64_t)&user_syscall_shadow_entry;
+    t->priv_ctx.rdi = (u64)t;
+    t->priv_ctx.rsi = (u64)&thread_exit_main;
+    t->priv_ctx.core_ctx.idtctx.iret.rip = (u64)&user_syscall_shadow_entry;
     t->priv_ctx.core_ctx.idtctx.iret.rsp =
-        t->priv_stack_base + ((uint64_t)t->priv_stack_pages << 12) - 64;
-    t->priv_ctx.core_ctx.idtctx.iret.cs = (uint64_t)(K_cs_idx << 3);
-    t->priv_ctx.core_ctx.idtctx.iret.ss = (uint64_t)(K_ds_ss_idx << 3);
+        t->priv_stack_base + ((u64)t->priv_stack_pages << 12) - 64;
+    t->priv_ctx.core_ctx.idtctx.iret.cs = (u64)(K_cs_idx << 3);
+    t->priv_ctx.core_ctx.idtctx.iret.ss = (u64)(K_ds_ss_idx << 3);
     t->priv_ctx.core_ctx.idtctx.iret.rflags = INIT_DEFAULT_RFLAGS;
     t->choose = task::ctx_choose::priv;
 }
@@ -123,11 +123,11 @@ void user_prepare_thread_exit_redirect(task* t)
         panic_v2(nullptr, "thread_exit_main: no pending thread exit");
     }
     t->self_thread_exit_pending = false;
-    const uint64_t st = t->self_thread_exit_status;
+    const u64 st = t->self_thread_exit_status;
     user_thread_exit(t, p, st);
 }
 
-bool send_pending(task* target, uint8_t kind, uint64_t status)
+bool send_pending(task* target, u8 kind, u64 status)
 {
     if (target == nullptr) return false;
 
@@ -175,7 +175,7 @@ bool send_pending(task* target, uint8_t kind, uint64_t status)
         wake_hres_sleeper(target);
     }
     /* 锁外发 IPI：只写 ICR、不等待，没必要在 task_lock 临界区里做 MMIO。 */
-    if (ipi_cpu >= 0) send_resched_ipi((uint32_t)ipi_cpu);
+    if (ipi_cpu >= 0) send_resched_ipi((u32)ipi_cpu);
     return true;
 }
 
@@ -183,21 +183,21 @@ void user_prepare_group_terminate_redirect(task* t)
 {
     if (t == nullptr) return;
     __builtin_memset(&t->priv_ctx, 0, sizeof t->priv_ctx);
-    t->priv_ctx.rdi = (uint64_t)t;
-    t->priv_ctx.rsi = (uint64_t)&group_terminate_main;
-    t->priv_ctx.core_ctx.idtctx.iret.rip = (uint64_t)&user_syscall_shadow_entry;
+    t->priv_ctx.rdi = (u64)t;
+    t->priv_ctx.rsi = (u64)&group_terminate_main;
+    t->priv_ctx.core_ctx.idtctx.iret.rip = (u64)&user_syscall_shadow_entry;
     t->priv_ctx.core_ctx.idtctx.iret.rsp =
-        t->priv_stack_base + ((uint64_t)t->priv_stack_pages << 12) - 64;
-    t->priv_ctx.core_ctx.idtctx.iret.cs = (uint64_t)(K_cs_idx << 3);
-    t->priv_ctx.core_ctx.idtctx.iret.ss = (uint64_t)(K_ds_ss_idx << 3);
+        t->priv_stack_base + ((u64)t->priv_stack_pages << 12) - 64;
+    t->priv_ctx.core_ctx.idtctx.iret.cs = (u64)(K_cs_idx << 3);
+    t->priv_ctx.core_ctx.idtctx.iret.ss = (u64)(K_ds_ss_idx << 3);
     t->priv_ctx.core_ctx.idtctx.iret.rflags = INIT_DEFAULT_RFLAGS;
     t->choose = task::ctx_choose::priv;
 }
 
-[[noreturn]] void do_group_terminate(task* t, process* p, uint64_t status,
-                                     uint8_t kind,
+[[noreturn]] void do_group_terminate(task* t, process* p, u64 status,
+                                     u8 kind,
                                      const termination_record_t* rec,
-                                     uint64_t sibling_status)
+                                     u64 sibling_status)
 {
     /* 1) 权威锁定进程终止码：先手者定，后来者（含最后退出线程）不覆盖。 */
     {
@@ -216,7 +216,7 @@ void user_prepare_group_terminate_redirect(task* t)
 
     /* 2) 快照线程集合：threads_lock 是叶锁，出锁后再逐个取目标 task_lock。 */
     task* snap[64];
-    uint32_t n = 0;
+    u32 n = 0;
     {
         spinlock_interrupt_about_guard g(p->threads_lock);
         for (task* x = p->threads; x != nullptr; x = x->next_thread) {
@@ -226,9 +226,9 @@ void user_prepare_group_terminate_redirect(task* t)
     }
 
     /* 3) 向兄弟发 terminate pending：绝不远程 set_zombie。 */
-    for (uint32_t i = 0; i < n; ++i) {
+    for (u32 i = 0; i < n; ++i) {
         if (snap[i] == t) continue;
-        (void)send_pending(snap[i], (uint8_t)termination_kind_t::killed,
+        (void)send_pending(snap[i], (u8)termination_kind_t::killed,
                            sibling_status);
     }
 
@@ -244,9 +244,9 @@ void user_prepare_group_terminate_redirect(task* t)
  *     会把整组误记成 exited。 */
 static void lock_termination_from_pending(task* t, process* p)
 {
-    const uint8_t kind = (t->pending_kind != 0)
+    const u8 kind = (t->pending_kind != 0)
                              ? t->pending_kind
-                             : (uint8_t)termination_kind_t::killed;
+                             : (u8)termination_kind_t::killed;
     spinlock_interrupt_about_guard g(p->threads_lock);
     if (!p->termination_locked) {
         p->termination_locked = true;
@@ -266,7 +266,7 @@ static void lock_termination_from_pending(task* t, process* p)
     /* 被连坐的兄弟 / 被 kshell kill 的 victim：已收到 pending，直接自裁
      * （不再广播）。 */
     if ((t->pending_signals & SIGNAL_TERMINATE) != 0) {
-        const uint64_t st = t->pending_status;
+        const u64 st = t->pending_status;
         t->pending_signals &= ~SIGNAL_TERMINATE;
         lock_termination_from_pending(t, p);
         user_thread_exit(t, p, st);
@@ -275,15 +275,15 @@ static void lock_termination_from_pending(task* t, process* p)
     /* exit_group 自发起（do_exit_group 落影子前登记）：礼貌组终止。 */
     if (t->self_exit_pending) {
         t->self_exit_pending = false;
-        const uint64_t st = t->self_exit_status;
-        do_group_terminate(t, p, st, (uint8_t)termination_kind_t::exited,
+        const u64 st = t->self_exit_status;
+        do_group_terminate(t, p, st, (u8)termination_kind_t::exited,
                            /*rec=*/nullptr,
                            /*sibling_status=*/128ull + TERMINATE_CODE);
     }
 
     /* fault 发起者：按现场发起组终止。 */
     termination_record_t rec{};
-    rec.kind    = (uint8_t)termination_kind_t::fault;
+    rec.kind    = (u8)termination_kind_t::fault;
     rec.vector  = t->fault_vec;
     rec.errcode = t->fault_err;
     rec.address = t->fault_cr2_valid ? t->fault_cr2 : 0;
@@ -295,8 +295,8 @@ static void lock_termination_from_pending(task* t, process* p)
         rec.kill_tag = p->termination.kill_tag;
         rec.kill_why = p->termination.kill_why;
     }
-    const uint64_t status = 128ull + (uint64_t)t->fault_vec;
-    do_group_terminate(t, p, status, (uint8_t)termination_kind_t::fault,
+    const u64 status = 128ull + (u64)t->fault_vec;
+    do_group_terminate(t, p, status, (u8)termination_kind_t::fault,
                        &rec, status);
 }
 
@@ -306,7 +306,7 @@ void user_deliver_pending(task* t)
     if ((t->pending_signals & SIGNAL_TERMINATE) == 0) return;
     process* p = (t->uctx != nullptr) ? t->uctx->proc : nullptr;
     if (p == nullptr) return;
-    const uint64_t st = t->pending_status;
+    const u64 st = t->pending_status;
     t->pending_signals &= ~SIGNAL_TERMINATE;
     lock_termination_from_pending(t, p);
     user_thread_exit(t, p, st);

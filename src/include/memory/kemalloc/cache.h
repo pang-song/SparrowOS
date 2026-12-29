@@ -25,7 +25,7 @@
 //   * 跨 CPU / 线程的重复释放：只有等到某个 cache flush 回 bin 时，由 slab
 //     位图发现，**不保证即时**。测试不得依赖跨线程 double-free 的即时报错。
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "memory/kemalloc/kemalloc.h"
 #include "memory/kemalloc/port.h"
@@ -34,50 +34,50 @@
 namespace kemalloc {
 namespace cache {
 
-static constexpr uint32_t BIN_CAP = 16;
+static constexpr u32 BIN_CAP = 16;
 
 struct bin_t {
-    uint32_t count;
-    uint32_t cap;
+    u32 count;
+    u32 cap;
     void** stack;
 };
 
 struct cpu_cache_t {
-    uint32_t cpu;
-    uint32_t nclasses;
-    uint64_t last_use_us;  // 原子读写
+    u32 cpu;
+    u32 nclasses;
+    u64 last_use_us;  // 原子读写
     os::lock_t lock;       // 短临界区：保护各 bin 的 count/stack
     bin_t bins[sc::KEMALLOC_MAX_CLASSES];
 };
 
-status init(uint32_t max_cpus);
+status init(u32 max_cpus);
 
-cpu_cache_t* get(uint32_t cpu);
-cpu_cache_t* install(uint32_t cpu);
+cpu_cache_t* get(u32 cpu);
+cpu_cache_t* install(u32 cpu);
 void teardown_all();
 
 // 快路径弹/压；返回 false 表示 bin 空/满（调用方走慢路径）。
-bool try_pop(cpu_cache_t* c, uint32_t ci, void** out);
-bool try_push(cpu_cache_t* c, uint32_t ci, void* ptr);
+bool try_pop(cpu_cache_t* c, u32 ci, void** out);
+bool try_push(cpu_cache_t* c, u32 ci, void* ptr);
 
 // 批量把 items 压回 bin（补货后回填）；返回实际压入数。
-uint32_t fill_bin(cpu_cache_t* c, uint32_t ci, void** items, uint32_t n);
+u32 fill_bin(cpu_cache_t* c, u32 ci, void** items, u32 n);
 
 // 从 bin 摘最多 max 个到 out；返回摘取数。owner flush 与 sweeper 共用。
-uint32_t drain_bin(cpu_cache_t* c, uint32_t ci, void** out, uint32_t max);
+u32 drain_bin(cpu_cache_t* c, u32 ci, void** out, u32 max);
 
-uint32_t count(cpu_cache_t* c, uint32_t ci);
-bool contains(cpu_cache_t* c, uint32_t ci, void* ptr);
+u32 count(cpu_cache_t* c, u32 ci);
+bool contains(cpu_cache_t* c, u32 ci, void* ptr);
 
 // 刷新活跃时间（alloc/free 的命中与慢路径都调用）。
 void touch(cpu_cache_t* c);
-uint64_t last_use(cpu_cache_t* c);
+u64 last_use(cpu_cache_t* c);
 
 struct stats_t {
-    uint64_t alloc_hit;
-    uint64_t alloc_miss;
-    uint64_t free_hit;
-    uint64_t free_miss;
+    u64 alloc_hit;
+    u64 alloc_miss;
+    u64 free_hit;
+    u64 free_miss;
 };
 stats_t stats();
 void record_alloc_hit();

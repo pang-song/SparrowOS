@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "panic/panic_backends.h"
 #include "panic/panic_printk.h"
 #include "arch/x86_64/core_hardwares/serial_port.h"
@@ -13,10 +14,10 @@
 
 namespace {
 
-void serial_sink(const char* buf, uint64_t len)
+void serial_sink(const char* buf, u64 len)
 {
     if (buf == nullptr) return;
-    for (uint64_t i = 0; i < len; ++i) {
+    for (u64 i = 0; i < len; ++i) {
         if (buf[i] == '\n') polling_putc('\r');
         polling_putc(buf[i]);
     }

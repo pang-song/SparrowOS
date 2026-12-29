@@ -16,7 +16,7 @@
 // slab 数据页仍是 LCM 结果，不再受「region <= PAGE」限制。
 
 #include <stddef.h>
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "memory/kemalloc/kemalloc.h"
 
@@ -25,32 +25,32 @@ namespace sc {
 
 // 8 KiB：默认 4 KiB 的两倍余量，够「SMALL_MAX 抬到 8K」这条配置路径。
 // 超过此上限 enable() 返回 invalid_config。
-static constexpr uint32_t KEMALLOC_SMALL_MAX_LIMIT = 8192u;
+static constexpr u32 KEMALLOC_SMALL_MAX_LIMIT = 8192u;
 
 // 单个 slab 最多 region 数：最小类 8 B / 1 页 = 512。
-static constexpr uint32_t KEMALLOC_MAX_REGIONS = 512u;
+static constexpr u32 KEMALLOC_MAX_REGIONS = 512u;
 // 位图按 64 位字存；512 bit = 8 字。
-static constexpr uint32_t KEMALLOC_BITMAP_WORDS = KEMALLOC_MAX_REGIONS / 64u;
+static constexpr u32 KEMALLOC_BITMAP_WORDS = KEMALLOC_MAX_REGIONS / 64u;
 
-static constexpr uint32_t KEMALLOC_MAX_CLASSES = 128u;
+static constexpr u32 KEMALLOC_MAX_CLASSES = 128u;
 
 struct class_info {
-    uint32_t region_size;      // 该类的 region 字节数（= 类的「尺寸」）
-    uint32_t slab_data_pages;  // slab 中数据页数（LCM(region, PAGE)/PAGE）
-    uint32_t slab_data_bytes;  // slab_data_pages * PAGE
-    uint32_t slab_align_log2;  // alloc_pages 的对齐（ceil_log2(数据页数)）
-    uint32_t nregions;         // slab_data_bytes / region_size
+    u32 region_size;      // 该类的 region 字节数（= 类的「尺寸」）
+    u32 slab_data_pages;  // slab 中数据页数（LCM(region, PAGE)/PAGE）
+    u32 slab_data_bytes;  // slab_data_pages * PAGE
+    u32 slab_align_log2;  // alloc_pages 的对齐（ceil_log2(数据页数)）
+    u32 nregions;         // slab_data_bytes / region_size
 };
 
 // 生成表；small_max 必须 ∈ [8, KEMALLOC_SMALL_MAX_LIMIT]。
-status build(uint32_t small_max_bytes);
+status build(u32 small_max_bytes);
 
-uint32_t class_count();
-const class_info& info(uint32_t class_index);
+u32 class_count();
+const class_info& info(u32 class_index);
 
 // 返回能容纳 `bytes` 且 region 对齐满足 2^align_log2 的最小 class 下标；
 // bytes == 0 或 align_log2 过大（> 12）返回 -1。
-int lookup(size_t bytes, uint8_t align_log2);
+int lookup(size_t bytes, u8 align_log2);
 
 // 生成的表是否可用（build 成功后为 true）。
 bool ready();

@@ -21,39 +21,39 @@
  * 还是丢弃。这样「写」和「回读逐字节比对」跑的是同一段渲染代码——校验通过即
  * 证明盘上文本就是这段逻辑的确定性输出。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "init/util/leave_with_log.h"
 
 namespace ringtext {
 
 /// 往外写一段字节：返回 0 = 接受；非 0 = 中止（原样向上传播）
-typedef int (*emit_fn)(void* ctx, const char* p, uint64_t n);
+typedef int (*emit_fn)(void* ctx, const char* p, u64 n);
 
 /// 走链统计；也是「头部块」里那几个数字的来源
 struct stats {
-    uint64_t decoded;        ///< 渲染出的记录条数
-    uint64_t first_seq;      ///< 第一条的 seq（decoded == 0 时为 0）
-    uint64_t last_seq;       ///< 最后一条的 seq
-    uint64_t sync_skipped;   ///< 同步阶段跳过的 8B 槽数
-    uint64_t truncated;      ///< 尾部被 mileage 截断（内容不完整）的条数
-    uint64_t valid_bytes;    ///< min(mileage, buff_size)
-    uint64_t start_mileage;  ///< mileage - valid_bytes
-    uint64_t wrap;           ///< mileage / buff_size（绕圈次数）
+    u64 decoded;        ///< 渲染出的记录条数
+    u64 first_seq;      ///< 第一条的 seq（decoded == 0 时为 0）
+    u64 last_seq;       ///< 最后一条的 seq
+    u64 sync_skipped;   ///< 同步阶段跳过的 8B 槽数
+    u64 truncated;      ///< 尾部被 mileage 截断（内容不完整）的条数
+    u64 valid_bytes;    ///< min(mileage, buff_size)
+    u64 start_mileage;  ///< mileage - valid_bytes
+    u64 wrap;           ///< mileage / buff_size（绕圈次数）
     bool     seq_regressed;  ///< 走链断开原因是 seq 未递增
     bool     broken;         ///< 走链中途断开
-    uint64_t broken_at;      ///< 断开的里程
+    u64 broken_at;      ///< 断开的里程
 };
 
 /// 一条记录（body 可能跨环尾，所以是两段）
 struct record {
-    uint64_t seq;
-    uint64_t ts;
-    uint8_t  level;          ///< 0 INVALID / 1 INFO / 2 NOTICE / 3 WARNING / 4 ERROR / 5 FATAL
+    u64 seq;
+    u64 ts;
+    u8  level;          ///< 0 INVALID / 1 INFO / 2 NOTICE / 3 WARNING / 4 ERROR / 5 FATAL
     bool     truncated;      ///< body 被 mileage 截断
-    const uint8_t* b1;       ///< body 第一段
-    uint32_t n1;
-    const uint8_t* b2;       ///< body 第二段（跨环尾时非空，否则 n2 == 0）
-    uint32_t n2;
+    const u8* b1;       ///< body 第一段
+    u32 n1;
+    const u8* b2;       ///< body 第二段（跨环尾时非空，否则 n2 == 0）
+    u32 n2;
 };
 
 /**
@@ -67,11 +67,11 @@ struct record {
  * @param out       统计输出（可空）
  * @return 0 = 走完（可能 0 条）；-1 = 参数不合法
  */
-int walk(const leave_with_log_header* hdr, const void* ring, uint64_t ring_bytes,
+int walk(const leave_with_log_header* hdr, const void* ring, u64 ring_bytes,
          void (*visit)(void* ctx, const record& r), void* ctx, stats* out);
 
 /// 只走一遍链拿统计（render 内部也用它）
-int scan(const leave_with_log_header* hdr, const void* ring, uint64_t ring_bytes,
+int scan(const leave_with_log_header* hdr, const void* ring, u64 ring_bytes,
          stats* out);
 
 /**
@@ -80,7 +80,7 @@ int scan(const leave_with_log_header* hdr, const void* ring, uint64_t ring_bytes
  *
  * @return 0 = 渲染完成；负数 = emit 中止（原样返回）；-1 = 参数不合法
  */
-int render(const leave_with_log_header* hdr, const void* ring, uint64_t ring_bytes,
+int render(const leave_with_log_header* hdr, const void* ring, u64 ring_bytes,
            emit_fn emit, void* ctx, stats* out);
 
 } // namespace ringtext

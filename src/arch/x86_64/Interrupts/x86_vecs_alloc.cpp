@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"
 #include "arch/x86_64/Interrupt_system/loacl_processor.h"
 #include "arch/x86_64/Interrupt_system/fixed_interrupt_vectors.h"
@@ -10,14 +11,14 @@
 #include <cerrno>
 extern soft_interrupt_func_t soft_interrupt_functions[256];
 extern bool fred_support_catch_bit;
-extern uint32_t logical_processor_count;
+extern u32 logical_processor_count;
 extern vm_interval conjucnt_GSs;
 
 /* ===================================================================
  * alloc_vec
  * =================================================================== */
 int vec_demux::alloc_vec(interrupt_token_t* token,
-                         uint32_t processor_id)
+                         u32 processor_id)
 {
     if (!token || !token->func)
         return -EINVAL;
@@ -33,7 +34,7 @@ int vec_demux::alloc_vec(interrupt_token_t* token,
 
     gs_complex_t* cx = (gs_complex_t*)(conjucnt_GSs.vbase() + processor_id * GS_COMPLEX_STRIDE);
     interrupt_token_t* slice = cx->tokens;
-    uint16_t vec = 32;
+    u16 vec = 32;
     {
         spinlock_interrupt_about_guard l(cx->tokens_lock);
         
@@ -53,7 +54,7 @@ int vec_demux::alloc_vec(interrupt_token_t* token,
 /* ===================================================================
  * free_vec
  * =================================================================== */
-int vec_demux::free_vec(uint8_t vec, uint32_t processor_id)
+int vec_demux::free_vec(u8 vec, u32 processor_id)
 {
     if (vec < 32 || vec > 255)
         return -EINVAL;
@@ -75,8 +76,8 @@ int vec_demux::free_vec(uint8_t vec, uint32_t processor_id)
 /* ===================================================================
  * get_vec
  * =================================================================== */
-int vec_demux::get_vec(uint8_t vec,
-                       uint32_t processor_id,
+int vec_demux::get_vec(u8 vec,
+                       u32 processor_id,
                        interrupt_token_t** out)
 {
     if (!out)
@@ -102,7 +103,7 @@ int vec_demux::get_vec(uint8_t vec,
 /* ===================================================================
  * alloc_vec_by_apicid
  * =================================================================== */
-int vec_demux::alloc_vec_by_apicid(interrupt_token_t *token, uint32_t x2_apicid)
+int vec_demux::alloc_vec_by_apicid(interrupt_token_t *token, u32 x2_apicid)
 {
     if (!token || !token->func)
         return -EINVAL;
@@ -118,7 +119,7 @@ int vec_demux::alloc_vec_by_apicid(interrupt_token_t *token, uint32_t x2_apicid)
         return -EINVAL;
 
     interrupt_token_t* slice = cx->tokens;
-    uint16_t vec = 32;
+    u16 vec = 32;
     {
         spinlock_interrupt_about_guard l(cx->tokens_lock);
         
@@ -139,21 +140,21 @@ int vec_demux::alloc_vec_by_apicid(interrupt_token_t *token, uint32_t x2_apicid)
  * 统一外部接口 (IDT/FRED 切换点)
  * =================================================================== */
 extern "C" int out_interrupt_vec_alloc(interrupt_token_t* token,
-                                       uint32_t processor_id)
+                                       u32 processor_id)
 {
     return vec_demux::alloc_vec(token, processor_id);
 }
 extern "C" int out_interrupt_vec_alloc_by_apicid(interrupt_token_t* token,
-                                                 uint32_t x2_apicid)
+                                                 u32 x2_apicid)
 {
     return vec_demux::alloc_vec_by_apicid(token, x2_apicid);
 }
-extern "C" int out_interrupt_vec_free(uint8_t vec, uint32_t processor_id)
+extern "C" int out_interrupt_vec_free(u8 vec, u32 processor_id)
 {
     return vec_demux::free_vec(vec, processor_id);
 }
-extern "C" int out_interrupt_vec_get(uint8_t vec,
-                                     uint32_t processor_id,
+extern "C" int out_interrupt_vec_get(u8 vec,
+                                     u32 processor_id,
                                      interrupt_token_t** out)
 {
     return vec_demux::get_vec(vec, processor_id, out);

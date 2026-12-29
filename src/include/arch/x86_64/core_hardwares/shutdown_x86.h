@@ -16,12 +16,12 @@
  * 本层不碰日志状态、不碰卷、不返回错误：它只负责「让操作者看到提示」和
  * 「让机器离开」。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 
 /// 从屏幕左上角开始画 count 行（UTF-8；全/半角按内嵌宽度位图推进），
 /// scale = 每像素放大倍数（1 或 2）。GOP 未就绪时静默跳过。
-void shutdown_x86_banner(const char* const* lines, uint32_t count,
-                         uint32_t scale);
+void shutdown_x86_banner(const char* const* lines, u32 count,
+                         u32 scale);
 
 /// 尝试复位，**永不返回**。先 0xCF9，再 i8042 0xFE，最后三重故障；
 /// 全部失败时停在 cli/hlt 循环（不会回到调用方）。

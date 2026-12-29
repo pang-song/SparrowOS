@@ -1,5 +1,6 @@
 // per-CPU cache_bin 实现（含 sweeper 协调的短临界区锁）。
 
+#include "abi/base_types.h"
 #include "memory/kemalloc/cache.h"
 
 #include "memory/kemalloc/guard.h"
@@ -10,25 +11,25 @@ namespace cache {
 
 namespace {
 
-constexpr uint32_t PAGE_SIZE = 1u << 12;
-constexpr uint32_t MAX_CPUS_HARD = 256;
+constexpr u32 PAGE_SIZE = 1u << 12;
+constexpr u32 MAX_CPUS_HARD = 256;
 
 cpu_cache_t* g_caches[MAX_CPUS_HARD];
-uint32_t g_max_cpus = 0;
+u32 g_max_cpus = 0;
 
-uint64_t g_alloc_hit = 0;
-uint64_t g_alloc_miss = 0;
-uint64_t g_free_hit = 0;
-uint64_t g_free_miss = 0;
+u64 g_alloc_hit = 0;
+u64 g_alloc_miss = 0;
+u64 g_free_hit = 0;
+u64 g_free_miss = 0;
 
 }  // namespace
 
-status init(uint32_t max_cpus) {
+status init(u32 max_cpus) {
     if (max_cpus == 0 || max_cpus > MAX_CPUS_HARD) {
         return status::invalid_config;
     }
     g_max_cpus = max_cpus;
-    for (uint32_t i = 0; i < MAX_CPUS_HARD; ++i) {
+    for (u32 i = 0; i < MAX_CPUS_HARD; ++i) {
         __atomic_store_n(&g_caches[i], static_cast<cpu_cache_t*>(nullptr),
                          __ATOMIC_RELAXED);
     }
@@ -36,14 +37,14 @@ status init(uint32_t max_cpus) {
     return status::ok;
 }
 
-cpu_cache_t* get(uint32_t cpu) {
+cpu_cache_t* get(u32 cpu) {
     if (cpu >= g_max_cpus) {
         return nullptr;
     }
     return __atomic_load_n(&g_caches[cpu], __ATOMIC_ACQUIRE);
 }
 
-cpu_cache_t* install(uint32_t cpu) {
+cpu_cache_t* install(u32 cpu) {
     if (cpu >= g_max_cpus) {
         return nullptr;
     }
@@ -51,7 +52,7 @@ cpu_cache_t* install(uint32_t cpu) {
     if (existing != nullptr) {
         return existing;
     }
-    uint32_t nclasses = sc::class_count();
+    u32 nclasses = sc::class_count();
     size_t header = sizeof(cpu_cache_t);
     size_t stacks = static_cast<size_t>(nclasses) * BIN_CAP * sizeof(void*);
     size_t bytes = header + stacks;
@@ -67,7 +68,7 @@ cpu_cache_t* install(uint32_t cpu) {
     c->last_use_us = 0;
     os::lock_init(c->lock);
     void** tail = reinterpret_cast<void**>(static_cast<unsigned char*>(block) + header);
-    for (uint32_t i = 0; i < nclasses; ++i) {
+    for (u32 i = 0; i < nclasses; ++i) {
         c->bins[i].count = 0;
         c->bins[i].cap = BIN_CAP;
         c->bins[i].stack = tail + static_cast<size_t>(i) * BIN_CAP;
@@ -81,11 +82,11 @@ cpu_cache_t* install(uint32_t cpu) {
 }
 
 void teardown_all() {
-    for (uint32_t i = 0; i < g_max_cpus; ++i) {
+    for (u32 i = 0; i < g_max_cpus; ++i) {
         cpu_cache_t* c = __atomic_exchange_n(&g_caches[i], static_cast<cpu_cache_t*>(nullptr),
                                              __ATOMIC_ACQ_REL);
         if (c != nullptr) {
-            uint32_t nclasses = c->nclasses;
+            u32 nclasses = c->nclasses;
             size_t bytes = sizeof(cpu_cache_t) +
                            static_cast<size_t>(nclasses) * BIN_CAP * sizeof(void*);
             size_t pages = (bytes + PAGE_SIZE - 1) / PAGE_SIZE;
@@ -94,7 +95,7 @@ void teardown_all() {
     }
 }
 
-bool try_pop(cpu_cache_t* c, uint32_t ci, void** out) {
+bool try_pop(cpu_cache_t* c, u32 ci, void** out) {
     if (c == nullptr || ci >= c->nclasses) {
         return false;
     }
@@ -108,7 +109,7 @@ bool try_pop(cpu_cache_t* c, uint32_t ci, void** out) {
     return true;
 }
 
-bool try_push(cpu_cache_t* c, uint32_t ci, void* ptr) {
+bool try_push(cpu_cache_t* c, u32 ci, void* ptr) {
     if (c == nullptr || ci >= c->nclasses) {
         return false;
     }
@@ -117,7 +118,7 @@ bool try_push(cpu_cache_t* c, uint32_t ci, void* ptr) {
     if (b.count >= b.cap) {
         return false;
     }
-    for (uint32_t i = 0; i < b.count; ++i) {
+    for (u32 i = 0; i < b.count; ++i) {
         if (b.stack[i] == ptr) {
             return false;  // 同一 cache 内重复：按 double-free 处理
         }
@@ -126,35 +127,35 @@ bool try_push(cpu_cache_t* c, uint32_t ci, void* ptr) {
     return true;
 }
 
-uint32_t fill_bin(cpu_cache_t* c, uint32_t ci, void** items, uint32_t n) {
+u32 fill_bin(cpu_cache_t* c, u32 ci, void** items, u32 n) {
     if (c == nullptr || ci >= c->nclasses || items == nullptr) {
         return 0;
     }
     os::irq_lock_guard g(c->lock);
     bin_t& b = c->bins[ci];
-    uint32_t room = b.cap - b.count;
-    uint32_t k = n < room ? n : room;
-    for (uint32_t i = 0; i < k; ++i) {
+    u32 room = b.cap - b.count;
+    u32 k = n < room ? n : room;
+    for (u32 i = 0; i < k; ++i) {
         b.stack[b.count++] = items[i];
     }
     return k;
 }
 
-uint32_t drain_bin(cpu_cache_t* c, uint32_t ci, void** out, uint32_t max) {
+u32 drain_bin(cpu_cache_t* c, u32 ci, void** out, u32 max) {
     if (c == nullptr || ci >= c->nclasses || out == nullptr || max == 0) {
         return 0;
     }
     os::irq_lock_guard g(c->lock);
     bin_t& b = c->bins[ci];
-    uint32_t k = b.count < max ? b.count : max;
-    for (uint32_t i = 0; i < k; ++i) {
+    u32 k = b.count < max ? b.count : max;
+    for (u32 i = 0; i < k; ++i) {
         out[i] = b.stack[b.count - 1 - i];
     }
     b.count -= k;
     return k;
 }
 
-uint32_t count(cpu_cache_t* c, uint32_t ci) {
+u32 count(cpu_cache_t* c, u32 ci) {
     if (c == nullptr || ci >= c->nclasses) {
         return 0;
     }
@@ -162,13 +163,13 @@ uint32_t count(cpu_cache_t* c, uint32_t ci) {
     return c->bins[ci].count;
 }
 
-bool contains(cpu_cache_t* c, uint32_t ci, void* ptr) {
+bool contains(cpu_cache_t* c, u32 ci, void* ptr) {
     if (c == nullptr || ci >= c->nclasses) {
         return false;
     }
     os::irq_lock_guard g(c->lock);
     const bin_t& b = c->bins[ci];
-    for (uint32_t i = 0; i < b.count; ++i) {
+    for (u32 i = 0; i < b.count; ++i) {
         if (b.stack[i] == ptr) {
             return true;
         }
@@ -183,7 +184,7 @@ void touch(cpu_cache_t* c) {
     __atomic_store_n(&c->last_use_us, os::now_us(), __ATOMIC_RELAXED);
 }
 
-uint64_t last_use(cpu_cache_t* c) {
+u64 last_use(cpu_cache_t* c) {
     if (c == nullptr) {
         return 0;
     }

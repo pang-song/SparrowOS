@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "init/initramfs_lookup.h"
 
 /**
@@ -19,17 +20,17 @@ bool fail(const char* reason)
     return false;
 }
 
-bool add_u64(uint64_t a, uint64_t b, uint64_t* out)
+bool add_u64(u64 a, u64 b, u64* out)
 {
-    if (b > ~static_cast<uint64_t>(0) - a)
+    if (b > ~static_cast<u64>(0) - a)
         return false;
     *out = a + b;
     return true;
 }
 
-bool mul_u64(uint64_t a, uint64_t b, uint64_t* out)
+bool mul_u64(u64 a, u64 b, u64* out)
 {
-    if (a != 0 && b > ~static_cast<uint64_t>(0) / a)
+    if (a != 0 && b > ~static_cast<u64>(0) / a)
         return false;
     *out = a * b;
     return true;
@@ -37,16 +38,16 @@ bool mul_u64(uint64_t a, uint64_t b, uint64_t* out)
 
 // 名字合法性（format_v2_draft.md §7）：NUL 结尾在 name 段内，长度 1..255，
 // 非 "." / ".."，不含 '/'。成功时可通过 out_len 拿到长度。
-bool validate_name(const uint8_t* base, uint64_t name_off, uint64_t name_seg_end,
-                   uint64_t* out_len)
+bool validate_name(const u8* base, u64 name_off, u64 name_seg_end,
+                   u64* out_len)
 {
     if (name_off >= name_seg_end) {
         fail("dentry name_off out of name segment");
         return false;
     }
-    const uint8_t* np = base + name_off;
-    const uint64_t avail = name_seg_end - name_off;
-    uint64_t len = 0;
+    const u8* np = base + name_off;
+    const u64 avail = name_seg_end - name_off;
+    u64 len = 0;
     while (len < avail && np[len] != '\0') {
         if (len == 255) {
             fail("dentry name exceeds 255 bytes");
@@ -67,7 +68,7 @@ bool validate_name(const uint8_t* base, uint64_t name_off, uint64_t name_seg_end
         fail("dentry name is '.' or '..'");
         return false;
     }
-    for (uint64_t i = 0; i < len; i++) {
+    for (u64 i = 0; i < len; i++) {
         if (np[i] == '/') {
             fail("dentry name contains '/'");
             return false;
@@ -79,7 +80,7 @@ bool validate_name(const uint8_t* base, uint64_t name_off, uint64_t name_seg_end
 }
 
 // v2 全量校验，严格按 format_v2_draft.md §10 顺序。
-bool validate_v2(const uint8_t* base, uint64_t loaded_bytes,
+bool validate_v2(const u8* base, u64 loaded_bytes,
                  initramfs_v2_view* out_view)
 {
     // 1. 文件长度
@@ -118,13 +119,13 @@ bool validate_v2(const uint8_t* base, uint64_t loaded_bytes,
     }
 
     // 3. 全镜像 FNV-1a 64（checksum 字段按 0 代入，不修改原缓冲）
-    const uint64_t ck_off = offsetof(initramfs_header_v1, checksum);
-    uint64_t hash = INITRAMFS_V1_FNV1A64_OFFSET_BASIS;
-    for (uint64_t i = 0; i < loaded_bytes; i++) {
-        uint8_t b = base[i];
+    const u64 ck_off = offsetof(initramfs_header_v1, checksum);
+    u64 hash = INITRAMFS_V1_FNV1A64_OFFSET_BASIS;
+    for (u64 i = 0; i < loaded_bytes; i++) {
+        u8 b = base[i];
         if (i >= ck_off && i < ck_off + 8)
             b = 0;
-        hash ^= static_cast<uint64_t>(b);
+        hash ^= static_cast<u64>(b);
         hash *= INITRAMFS_V1_FNV1A64_PRIME;
     }
     if (hash != h->checksum) {
@@ -133,8 +134,8 @@ bool validate_v2(const uint8_t* base, uint64_t loaded_bytes,
     }
 
     // 4. 段范围、表尺寸、对齐、不重叠、填充为 0
-    uint64_t expect_inode_size = 0;
-    uint64_t expect_dentry_size = 0;
+    u64 expect_inode_size = 0;
+    u64 expect_dentry_size = 0;
     if (!mul_u64(h->inode_count, INITRAMFS_V1_INODE_BYTES, &expect_inode_size) ||
         h->inode_table_size != expect_inode_size) {
         fail("inode_table_size != inode_count * 48");
@@ -148,8 +149,8 @@ bool validate_v2(const uint8_t* base, uint64_t loaded_bytes,
 
     struct seg_desc {
         const char* name;
-        uint64_t off;
-        uint64_t size;
+        u64 off;
+        u64 size;
     };
     seg_desc segs[4] = {
         {"inode",  h->inode_table_off,  h->inode_table_size},
@@ -157,8 +158,8 @@ bool validate_v2(const uint8_t* base, uint64_t loaded_bytes,
         {"name",   h->name_seg_off,     h->name_seg_size},
         {"data",   h->data_seg_off,     h->data_seg_size},
     };
-    uint64_t seg_end[4] = {0, 0, 0, 0};
-    for (uint32_t i = 0; i < 4; i++) {
+    u64 seg_end[4] = {0, 0, 0, 0};
+    for (u32 i = 0; i < 4; i++) {
         if (segs[i].off < INITRAMFS_V1_HEADER_BYTES) {
             fail("segment starts inside header");
             return false;
@@ -173,8 +174,8 @@ bool validate_v2(const uint8_t* base, uint64_t loaded_bytes,
             return false;
         }
     }
-    for (uint32_t i = 0; i < 4; i++) {
-        for (uint32_t j = i + 1; j < 4; j++) {
+    for (u32 i = 0; i < 4; i++) {
+        for (u32 j = i + 1; j < 4; j++) {
             if (segs[i].size != 0 && segs[j].size != 0 &&
                 segs[i].off < seg_end[j] && segs[j].off < seg_end[i]) {
                 fail("segments overlap");
@@ -185,11 +186,11 @@ bool validate_v2(const uint8_t* base, uint64_t loaded_bytes,
 
     // 段外字节（header 之后）必须为 0x00 填充。按起点排序非空段后逐空隙检查。
     seg_desc nonempty[4];
-    uint32_t nseg = 0;
-    for (uint32_t i = 0; i < 4; i++) {
+    u32 nseg = 0;
+    for (u32 i = 0; i < 4; i++) {
         if (segs[i].size == 0)
             continue;
-        uint32_t pos = nseg;
+        u32 pos = nseg;
         while (pos > 0 && nonempty[pos - 1].off > segs[i].off) {
             nonempty[pos] = nonempty[pos - 1];
             pos--;
@@ -197,10 +198,10 @@ bool validate_v2(const uint8_t* base, uint64_t loaded_bytes,
         nonempty[pos] = segs[i];
         nseg++;
     }
-    uint64_t cursor = INITRAMFS_V1_HEADER_BYTES;
-    for (uint32_t i = 0; i < nseg; i++) {
-        const uint64_t end = nonempty[i].off + nonempty[i].size;
-        for (uint64_t p = cursor; p < nonempty[i].off; p++) {
+    u64 cursor = INITRAMFS_V1_HEADER_BYTES;
+    for (u32 i = 0; i < nseg; i++) {
+        const u64 end = nonempty[i].off + nonempty[i].size;
+        for (u64 p = cursor; p < nonempty[i].off; p++) {
             if (base[p] != 0) {
                 fail("non-zero padding byte between segments");
                 return false;
@@ -208,7 +209,7 @@ bool validate_v2(const uint8_t* base, uint64_t loaded_bytes,
         }
         cursor = end;
     }
-    for (uint64_t p = cursor; p < loaded_bytes; p++) {
+    for (u64 p = cursor; p < loaded_bytes; p++) {
         if (base[p] != 0) {
             fail("non-zero trailing bytes after segments");
             return false;
@@ -224,9 +225,9 @@ bool validate_v2(const uint8_t* base, uint64_t loaded_bytes,
         reinterpret_cast<const initramfs_inode_v1*>(base + h->inode_table_off);
     const initramfs_dentry_v1* dentries =
         reinterpret_cast<const initramfs_dentry_v1*>(base + h->dentry_table_off);
-    const uint64_t data_seg_end = h->data_seg_off + h->data_seg_size;
+    const u64 data_seg_end = h->data_seg_off + h->data_seg_size;
 
-    for (uint64_t i = 0; i < h->inode_count; i++) {
+    for (u64 i = 0; i < h->inode_count; i++) {
         const initramfs_inode_v1& ino = inodes[i];
         if (ino.reserved != 0) {
             fail("inode reserved != 0");
@@ -236,7 +237,7 @@ bool validate_v2(const uint8_t* base, uint64_t loaded_bytes,
             fail("inode mode has undefined bits");
             return false;
         }
-        const uint32_t type = ino.mode & INITRAMFS_V1_S_IFMT;
+        const u32 type = ino.mode & INITRAMFS_V1_S_IFMT;
         if (type == INITRAMFS_V1_S_IFDIR) {
             if (ino.size != 0 || ino.data_off != 0) {
                 fail("directory inode has non-zero size/data_off");
@@ -271,8 +272,8 @@ bool validate_v2(const uint8_t* base, uint64_t loaded_bytes,
     }
 
     // 6. dentry 表与名字
-    const uint64_t name_seg_end = h->name_seg_off + h->name_seg_size;
-    for (uint64_t i = 0; i < h->dentry_count; i++) {
+    const u64 name_seg_end = h->name_seg_off + h->name_seg_size;
+    for (u64 i = 0; i < h->dentry_count; i++) {
         const initramfs_dentry_v1& d = dentries[i];
         if (d.inode_index >= h->inode_count) {
             fail("dentry inode_index out of range");
@@ -287,8 +288,8 @@ bool validate_v2(const uint8_t* base, uint64_t loaded_bytes,
     }
 
     // 目录 child 区间：不重叠且覆盖整张 dentry 表（各自已在表内）。
-    uint64_t child_sum = 0;
-    for (uint64_t i = 0; i < h->inode_count; i++) {
+    u64 child_sum = 0;
+    for (u64 i = 0; i < h->inode_count; i++) {
         const initramfs_inode_v1& ino = inodes[i];
         if ((ino.mode & INITRAMFS_V1_S_IFMT) != INITRAMFS_V1_S_IFDIR)
             continue;
@@ -299,15 +300,15 @@ bool validate_v2(const uint8_t* base, uint64_t loaded_bytes,
         }
         if (ino.child_count == 0)
             continue;
-        const uint64_t a0 = ino.child_first;
-        const uint64_t a1 = a0 + ino.child_count;
-        for (uint64_t j = 0; j < i; j++) {
+        const u64 a0 = ino.child_first;
+        const u64 a1 = a0 + ino.child_count;
+        for (u64 j = 0; j < i; j++) {
             const initramfs_inode_v1& prev = inodes[j];
             if ((prev.mode & INITRAMFS_V1_S_IFMT) != INITRAMFS_V1_S_IFDIR ||
                 prev.child_count == 0)
                 continue;
-            const uint64_t b0 = prev.child_first;
-            const uint64_t b1 = b0 + prev.child_count;
+            const u64 b0 = prev.child_first;
+            const u64 b1 = b0 + prev.child_count;
             if (a0 < b1 && b0 < a1) {
                 fail("directory child ranges overlap");
                 return false;
@@ -320,18 +321,18 @@ bool validate_v2(const uint8_t* base, uint64_t loaded_bytes,
     }
 
     // 同父目录下名字不重复（按字节比较）。
-    for (uint64_t i = 0; i < h->inode_count; i++) {
+    for (u64 i = 0; i < h->inode_count; i++) {
         const initramfs_inode_v1& ino = inodes[i];
         if ((ino.mode & INITRAMFS_V1_S_IFMT) != INITRAMFS_V1_S_IFDIR)
             continue;
-        for (uint64_t k = 0; k < ino.child_count; k++) {
+        for (u64 k = 0; k < ino.child_count; k++) {
             const char* nk = reinterpret_cast<const char*>(
                 base + dentries[ino.child_first + k].name_off);
-            for (uint64_t j = 0; j < k; j++) {
+            for (u64 j = 0; j < k; j++) {
                 const char* nj = reinterpret_cast<const char*>(
                     base + dentries[ino.child_first + j].name_off);
                 bool equal = true;
-                for (uint64_t p = 0; ; p++) {
+                for (u64 p = 0; ; p++) {
                     if (nk[p] != nj[p]) {
                         equal = false;
                         break;
@@ -349,9 +350,9 @@ bool validate_v2(const uint8_t* base, uint64_t loaded_bytes,
 
     // 7. 树完整性：入度、可达性、无环；由于只有目录持子项且文件
     //    child_count==0，任一文件路径的所有前缀在树中必为目录。
-    for (uint64_t i = 0; i < h->inode_count; i++) {
-        uint64_t indeg = 0;
-        for (uint64_t d = 0; d < h->dentry_count; d++) {
+    for (u64 i = 0; i < h->inode_count; i++) {
+        u64 indeg = 0;
+        for (u64 d = 0; d < h->dentry_count; d++) {
             if (dentries[d].inode_index == i)
                 indeg++;
         }
@@ -368,17 +369,17 @@ bool validate_v2(const uint8_t* base, uint64_t loaded_bytes,
 
     // 每个非根 inode 沿唯一的父 dentry 上溯，必须在 inode_count 步内到根；
     // 超过即环或不可达。无递归、无栈分配，坏数据不会死循环。
-    for (uint64_t i = 1; i < h->inode_count; i++) {
-        uint64_t cur = i;
-        uint64_t steps = 0;
+    for (u64 i = 1; i < h->inode_count; i++) {
+        u64 cur = i;
+        u64 steps = 0;
         while (cur != 0) {
             if (steps >= h->inode_count) {
                 fail("cycle or unreachable inode in directory tree");
                 return false;
             }
-            uint64_t d_idx = 0;
+            u64 d_idx = 0;
             bool found_d = false;
-            for (uint64_t d = 0; d < h->dentry_count; d++) {
+            for (u64 d = 0; d < h->dentry_count; d++) {
                 if (dentries[d].inode_index == cur) {
                     d_idx = d;
                     found_d = true;
@@ -390,7 +391,7 @@ bool validate_v2(const uint8_t* base, uint64_t loaded_bytes,
                 return false;
             }
             bool found_parent = false;
-            for (uint64_t p = 0; p < h->inode_count; p++) {
+            for (u64 p = 0; p < h->inode_count; p++) {
                 const initramfs_inode_v1& pi = inodes[p];
                 if ((pi.mode & INITRAMFS_V1_S_IFMT) != INITRAMFS_V1_S_IFDIR ||
                     pi.child_count == 0)
@@ -422,24 +423,24 @@ bool validate_v2(const uint8_t* base, uint64_t loaded_bytes,
 
 // v2 路径查找：从根 inode 0 按 '/' 拆段沿 dentry 匹配。
 // 轻量结构边界检查（完整校验由 initramfs_validate 承担），无死循环。
-uint64_t lookup_v2(const initramfs_header_v1* h, const char* path,
-                   uint64_t* out_size)
+u64 lookup_v2(const initramfs_header_v1* h, const char* path,
+                   u64* out_size)
 {
     if (!h || !path)
         return 0;
-    const uint8_t* base = reinterpret_cast<const uint8_t*>(h);
+    const u8* base = reinterpret_cast<const u8*>(h);
     if (h->magic != INITRAMFS_MAGIC ||
         h->version != INITRAMFS_V1_VERSION ||
         h->flags != 0 ||
         h->header_bytes != INITRAMFS_V1_HEADER_BYTES)
         return 0;
-    const uint64_t image_size = h->image_size;
+    const u64 image_size = h->image_size;
     if (image_size < INITRAMFS_V1_HEADER_BYTES || h->inode_count < 1)
         return 0;
-    uint64_t inode_table_end = 0;
-    uint64_t dentry_table_end = 0;
-    uint64_t name_seg_end = 0;
-    uint64_t data_seg_end = 0;
+    u64 inode_table_end = 0;
+    u64 dentry_table_end = 0;
+    u64 name_seg_end = 0;
+    u64 data_seg_end = 0;
     if (!add_u64(h->inode_table_off, h->inode_table_size, &inode_table_end) ||
         !add_u64(h->dentry_table_off, h->dentry_table_size, &dentry_table_end) ||
         !add_u64(h->name_seg_off, h->name_seg_size, &name_seg_end) ||
@@ -450,7 +451,7 @@ uint64_t lookup_v2(const initramfs_header_v1* h, const char* path,
         h->name_seg_off < INITRAMFS_V1_HEADER_BYTES || name_seg_end > image_size ||
         h->data_seg_off < INITRAMFS_V1_HEADER_BYTES || data_seg_end > image_size)
         return 0;
-    uint64_t expect = 0;
+    u64 expect = 0;
     if (!mul_u64(h->inode_count, INITRAMFS_V1_INODE_BYTES, &expect) ||
         expect != h->inode_table_size)
         return 0;
@@ -471,12 +472,12 @@ uint64_t lookup_v2(const initramfs_header_v1* h, const char* path,
     if (*p == '\0')
         return 0;  // "/" 是目录，不是文件
 
-    uint64_t cur_inode = 0;
+    u64 cur_inode = 0;
     while (*p != '\0') {
         const char* seg = p;
         while (*p != '\0' && *p != '/')
             p++;
-        const uint64_t seg_len = static_cast<uint64_t>(p - seg);
+        const u64 seg_len = static_cast<u64>(p - seg);
         if (seg_len == 0 || seg_len > 255)
             return 0;
         if (seg_len == 1 && seg[0] == '.')
@@ -494,19 +495,19 @@ uint64_t lookup_v2(const initramfs_header_v1* h, const char* path,
             return 0;
 
         bool found = false;
-        uint64_t next_inode = 0;
-        for (uint64_t k = 0; k < ci.child_count; k++) {
+        u64 next_inode = 0;
+        for (u64 k = 0; k < ci.child_count; k++) {
             const initramfs_dentry_v1& d = dentries[ci.child_first + k];
             if (d.inode_index >= h->inode_count)
                 return 0;
             if (d.name_off < h->name_seg_off || d.name_off >= name_seg_end)
                 return 0;
-            const uint8_t* np = base + d.name_off;
-            const uint64_t avail = name_seg_end - d.name_off;
+            const u8* np = base + d.name_off;
+            const u64 avail = name_seg_end - d.name_off;
             bool equal = true;
-            for (uint64_t j = 0; j < seg_len; j++) {
+            for (u64 j = 0; j < seg_len; j++) {
                 if (j >= avail || np[j] == '\0' ||
-                    np[j] != static_cast<uint8_t>(seg[j])) {
+                    np[j] != static_cast<u8>(seg[j])) {
                     equal = false;
                     break;
                 }
@@ -542,7 +543,7 @@ uint64_t lookup_v2(const initramfs_header_v1* h, const char* path,
         return 0;
     if (out_size)
         *out_size = ino.size;
-    return reinterpret_cast<uint64_t>(base + ino.data_off);
+    return reinterpret_cast<u64>(base + ino.data_off);
 }
 
 }  // namespace
@@ -552,16 +553,16 @@ const char* initramfs_last_error()
     return g_last_error ? g_last_error : "";
 }
 
-bool initramfs_validate(const void* img, uint64_t loaded_bytes,
+bool initramfs_validate(const void* img, u64 loaded_bytes,
                         initramfs_v2_view* out_view)
 {
     g_last_error = nullptr;
-    return validate_v2(reinterpret_cast<const uint8_t*>(img),
+    return validate_v2(reinterpret_cast<const u8*>(img),
                        loaded_bytes, out_view);
 }
 
-uint64_t initramfs_lookup(const initramfs_header_v1* hdr, const char* path,
-                          uint64_t* out_size)
+u64 initramfs_lookup(const initramfs_header_v1* hdr, const char* path,
+                          u64* out_size)
 {
     g_last_error = nullptr;
     if (!hdr || !path) {
@@ -576,7 +577,7 @@ uint64_t initramfs_lookup(const initramfs_header_v1* hdr, const char* path,
         fail("unsupported version (expected 1)");
         return 0;
     }
-    const uint64_t r = lookup_v2(hdr, path, out_size);
+    const u64 r = lookup_v2(hdr, path, out_size);
     if (r == 0)
         fail("v2 lookup: not found or invalid image");
     return r;

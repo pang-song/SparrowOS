@@ -14,7 +14,7 @@
  * 不与任何锁嵌套。
  * ──────────────────────────────────────────────────────────────────────── */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <stddef.h>
 
 #include "vfs/vfs_types.h"
@@ -25,9 +25,9 @@
 struct file_hash_hooks;
 
 struct file_t {
-    uint32_t  f_count;     /* [冻] 活动 fd 引用 + 临时引用（原子） */
-    uint32_t  f_flags;     /* [软] O_* 子集；O_APPEND/O_NONBLOCK 等 */
-    uint64_t  f_pos;       /* [冻] 文件偏移；f_lock 保护 */
+    u32  f_count;     /* [冻] 活动 fd 引用 + 临时引用（原子） */
+    u32  f_flags;     /* [软] O_* 子集；O_APPEND/O_NONBLOCK 等 */
+    u64  f_pos;       /* [冻] 文件偏移；f_lock 保护 */
     inode_t*  f_inode;     /* [冻] 强引用；**禁止 null**；0.2.0 不持 dentry */
     const file_ops* f_op;  /* [实验] */
     void*     f_private;   /* [软] 后端/console 私有；0.2.0 仅 console 用 */
@@ -47,6 +47,6 @@ struct file_hash_hooks {
  * vfs_file_alloc 返回即带 1 个引用；f_pos = 0、f_private = nullptr，同时对
  * f_inode 取一个强引用（inode 为 null → 返回 nullptr，f_inode 禁止 null）。
  * vfs_file_put 归零 → 丢 inode 引用 + 释放存储。 */
-file_t* vfs_file_alloc(inode_t* inode, uint32_t flags, const file_ops* fop);
+file_t* vfs_file_alloc(inode_t* inode, u32 flags, const file_ops* fop);
 void    vfs_file_get(file_t* f);
 void    vfs_file_put(file_t* f);

@@ -11,6 +11,7 @@
 //
 // 地址 -> slab/extent 由核心 pagemap 维护，移植层不再登记页块。
 
+#include "abi/base_types.h"
 #include "memory/kemalloc/port.h"
 
 #include <new>
@@ -32,12 +33,12 @@ namespace os {
 
 namespace {
 
-inline uint64_t irq_save_impl() {
-    uint64_t flags;
+inline u64 irq_save_impl() {
+    u64 flags;
     asm volatile("pushfq; popq %0; cli" : "=r"(flags)::"memory", "cc");
     return flags;
 }
-inline void irq_restore_impl(uint64_t flags) {
+inline void irq_restore_impl(u64 flags) {
     asm volatile("pushq %0; popfq" ::"r"(flags) : "memory", "cc");
 }
 
@@ -56,7 +57,7 @@ void lock_acquire(lock_t& lock) { spin_of(lock)->lock(); }
 void lock_release(lock_t& lock) { spin_of(lock)->unlock(); }
 bool lock_try_acquire(lock_t& lock) { return spin_of(lock)->try_lock(); }
 
-void* alloc_pages(size_t bytes, uint8_t align_log2) {
+void* alloc_pages(size_t bytes, u8 align_log2) {
     if (bytes == 0) {
         return nullptr;
     }
@@ -80,7 +81,7 @@ void free_pages(void* base, size_t bytes) {
     (void)FreePagesAllocator::free(pa, bytes, true);
 }
 
-uint64_t now_us() { return ktime::get_microsecond_stamp(); }
+u64 now_us() { return ktime::get_microsecond_stamp(); }
 
 // 内核线程入口：creat_kthread。内核侧不提供 join（常驻到系统结束）。
 bool thread_start(thread_fn fn, void* arg, const char* name, thread_handle* out) {
@@ -88,8 +89,8 @@ bool thread_start(thread_fn fn, void* arg, const char* name, thread_handle* out)
         return false;
     }
     kthread_creating_package kp{};
-    kp.func_raw = reinterpret_cast<uint64_t>(fn);
-    kp.args[0] = reinterpret_cast<uint64_t>(arg);
+    kp.func_raw = reinterpret_cast<u64>(fn);
+    kp.args[0] = reinterpret_cast<u64>(arg);
     kp.launch_pid = 0;
     kp.name = name;
     int spawn_rc = 0;
@@ -102,7 +103,7 @@ bool thread_start(thread_fn fn, void* arg, const char* name, thread_handle* out)
 
 void thread_join(thread_handle handle) { (void)handle; }
 
-void sleep_us(uint64_t us) { (void)us; }
+void sleep_us(u64 us) { (void)us; }
 
 namespace {
 
@@ -111,7 +112,7 @@ namespace {
 struct kernel_event_t {
     spinlock_cpp_t lock;
     task* slot;
-    uint64_t seq;
+    u64 seq;
 };
 static_assert(sizeof(kernel_event_t) <= sizeof(event_t), "event_t storage too small");
 
@@ -123,12 +124,12 @@ void event_init(event_t& ev) {
     e->seq = 0;
 }
 
-uint64_t event_seq(event_t& ev) {
+u64 event_seq(event_t& ev) {
     auto* e = reinterpret_cast<kernel_event_t*>(ev.storage);
     return e->seq;
 }
 
-void event_wait(event_t& ev, uint64_t seen) {
+void event_wait(event_t& ev, u64 seen) {
     auto* e = reinterpret_cast<kernel_event_t*>(ev.storage);
     while (e->seq == seen) {
         block_if_equal_slot(&e->lock, &e->slot, &e->seq, seen,
@@ -155,13 +156,13 @@ void event_wake(event_t& ev) {
     }
 }
 
-uint32_t cpu_id() { return fast_get_processor_id(); }
+u32 cpu_id() { return fast_get_processor_id(); }
 
-uint64_t irq_save() { return irq_save_impl(); }
-void irq_restore(uint64_t token) { irq_restore_impl(token); }
+u64 irq_save() { return irq_save_impl(); }
+void irq_restore(u64 token) { irq_restore_impl(token); }
 
 bool irq_disabled() {
-    uint64_t flags;
+    u64 flags;
     asm volatile("pushfq; popq %0" : "=r"(flags)::"memory", "cc");
     return (flags & 0x200ULL) == 0;  // RFLAGS.IF
 }

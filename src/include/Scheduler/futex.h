@@ -9,7 +9,7 @@
  * 锁序：futex_bucket::q.lock > task_lock > sched_lock
  */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "Scheduler/wait_queue.h"   // task_wait_queue（含 task.h / ListIntrusive）
 #include "arch/x86_64/abi/pt_regs.h" // x64_standard_context_v2
@@ -17,7 +17,7 @@
 struct process;
 
 /* futex claim 状态（task::futex_claim）。全部在 bucket.q.lock 内迁移。 */
-enum futex_claim_t : uint8_t {
+enum futex_claim_t : u8 {
     FUTEX_CLAIM_NONE    = 0,
     FUTEX_CLAIM_QUEUED  = 1,
     FUTEX_CLAIM_WAKE    = 2,   // futex_wake 认领
@@ -38,16 +38,16 @@ struct futex_bucket {
  *     rsp0 帧 frame->rax，再随 kthread_common_save(frame, true, t) 原子保存到
  *     t->uctx->xtd_ctx；正常 wake 不写 uctx，沿用已暂存的 0；超时由时钟 ISR
  *     在 ready 之前覆盖 uctx->xtd_ctx.rax = -ETIMEDOUT；kill/terminate 走终止路径。 */
-int64_t do_futex_wait(task* t, x64_standard_context_v2* frame,
-                      uint64_t uaddr, uint64_t expected, uint64_t wake_off_us);
+i64 do_futex_wait(task* t, x64_standard_context_v2* frame,
+                      u64 uaddr, u64 expected, u64 wake_off_us);
 
 /* futex_wake（class 1 SHADOW）：返回实际唤醒数。 */
-int64_t do_futex_wake(task* t, process* p, uint64_t uaddr, uint64_t n);
+i64 do_futex_wake(task* t, process* p, u64 uaddr, u64 n);
 
 /* 内核内部唤醒（clear_child_tid 的 exit wake 等）。
  * 要求调用点 IF=1（timer_cancel_sync 跨核 IPI 的前提）；IF=0 时跳过取消，
  * 只做摘链+唤醒，避免与时钟 ISR 互等。 */
-int64_t futex_wake_internal(process* p, uint64_t uaddr, uint64_t n);
+i64 futex_wake_internal(process* p, u64 uaddr, u64 n);
 
 /* 组终止 / killer 路径：若 target 正挂在 futex 桶里，认领并唤醒。
  * 返回 true = 已处理（摘链/唤醒或已被别的路径认领）。 */

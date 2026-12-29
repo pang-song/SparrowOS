@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 
 // ============================================================================
 // port_io.h — x86 端口 I/O 的唯一封装（inb/inw/inl/outb/outw/outl）
@@ -19,38 +19,38 @@
 //     一个字都不用改。
 // ============================================================================
 
-inline void outb(uint8_t value, uint16_t port)
+inline void outb(u8 value, u16 port)
 {
     asm volatile("outb %0, %1" : : "a"(value), "Nd"(port) : "memory");
 }
 
-inline void outw(uint16_t value, uint16_t port)
+inline void outw(u16 value, u16 port)
 {
     asm volatile("outw %0, %1" : : "a"(value), "Nd"(port) : "memory");
 }
 
-inline void outl(uint32_t value, uint16_t port)
+inline void outl(u32 value, u16 port)
 {
     asm volatile("outl %0, %1" : : "a"(value), "Nd"(port) : "memory");
 }
 
-inline uint8_t inb(uint16_t port)
+inline u8 inb(u16 port)
 {
-    uint8_t value;
+    u8 value;
     asm volatile("inb %1, %0" : "=a"(value) : "Nd"(port) : "memory");
     return value;
 }
 
-inline uint16_t inw(uint16_t port)
+inline u16 inw(u16 port)
 {
-    uint16_t value;
+    u16 value;
     asm volatile("inw %1, %0" : "=a"(value) : "Nd"(port) : "memory");
     return value;
 }
 
-inline uint32_t inl(uint16_t port)
+inline u32 inl(u16 port)
 {
-    uint32_t value;
+    u32 value;
     asm volatile("inl %1, %0" : "=a"(value) : "Nd"(port) : "memory");
     return value;
 }

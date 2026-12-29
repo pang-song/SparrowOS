@@ -7,6 +7,7 @@
  * 校验顺序有意把 not_ready（limits 未填）放在 range/buffer 之前：
  *   logical_block_size == 0 时连「块数 → 字节」都算不了，先报未就绪。
  */
+#include "abi/base_types.h"
 #include "block_device.hpp"
 
 namespace kblk {
@@ -57,13 +58,13 @@ block_device block_device::whole() const {
 // 存在理由：kshell 的读写测试只想要一次调用。真接口是 bio，这里只是糖。
 // submit 失败但已投出片时（state == issued），照常 wait 排干后再返回首错。
 
-status block_device::read(uint64_t lba, uint64_t count, pbuf_t buf) {
+status block_device::read(u64 lba, u64 count, pbuf_t buf) {
     bio b(*this, op::read, lba, count, buf);
     b.submit();
     return b.wait();
 }
 
-status block_device::write(uint64_t lba, uint64_t count, pbuf_t buf) {
+status block_device::write(u64 lba, u64 count, pbuf_t buf) {
     bio b(*this, op::write, lba, count, buf);
     b.submit();
     return b.wait();
@@ -75,13 +76,13 @@ status block_device::flush() {
     return b.wait();
 }
 
-status block_device::discard(uint64_t lba, uint64_t count) {
+status block_device::discard(u64 lba, u64 count) {
     bio b(*this, op::discard, lba, count);
     b.submit();
     return b.wait();
 }
 
-status block_device::write_zeroes(uint64_t lba, uint64_t count) {
+status block_device::write_zeroes(u64 lba, u64 count) {
     bio b(*this, op::write_zeroes, lba, count);
     b.submit();
     return b.wait();

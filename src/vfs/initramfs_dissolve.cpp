@@ -34,6 +34,7 @@
  * 变为 boot-only / dangling after B4 release，运行期不得再读。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include "abi/base_types.h"
 #include <cerrno>
 #include "vfs/initramfs_dissolve.h"
 
@@ -60,39 +61,39 @@ namespace {
 
 /* 显式栈深度上限：足够覆盖真实 initramfs（深度 ~3），同时把栈帧固定得
  * 很小，绝不随镜像里的畸形深树无限递归。 */
-constexpr uint32_t kMaxDissolveDepth = 128;
+constexpr u32 kMaxDissolveDepth = 128;
 
-/* 单次写入上限：避免把超大 len 直接交给 vfs_write 的 int64_t 返回口径，
+/* 单次写入上限：避免把超大 len 直接交给 vfs_write 的 i64 返回口径，
  * 也便于短写循环推进偏移。 */
-constexpr uint64_t kWriteChunk = 64u * 1024u;
+constexpr u64 kWriteChunk = 64u * 1024u;
 
 struct dissolve_stats {
-    uint64_t files;
-    uint64_t dirs;
-    uint64_t skipped;
-    uint64_t bytes;
-    uint64_t data_pages;
+    u64 files;
+    u64 dirs;
+    u64 skipped;
+    u64 bytes;
+    u64 data_pages;
 };
 
 struct walk_frame {
-    uint64_t inode_index;
-    uint64_t next_child;
-    uint32_t path_len;
+    u64 inode_index;
+    u64 next_child;
+    u32 path_len;
 };
 
 /* 饱和加：溢出返回 false（调用方按 -EOVERFLOW 失败）。 */
-bool add_sat_u64(uint64_t a, uint64_t b, uint64_t* out)
+bool add_sat_u64(u64 a, u64 b, u64* out)
 {
-    if (b > ~static_cast<uint64_t>(0) - a) return false;
+    if (b > ~static_cast<u64>(0) - a) return false;
     *out = a + b;
     return true;
 }
 
 /* 名字长度：v2 校验已保证 NUL 在 name 段内且 <=255；这里仍按 tmpfs 上限
  * 守卫，返回 false 表示超限/空名（调用方按 -ENAMETOOLONG 失败）。 */
-bool name_len_checked(const char* name, uint32_t* out_len)
+bool name_len_checked(const char* name, u32* out_len)
 {
-    uint32_t len = 0;
+    u32 len = 0;
     while (name[len] != '\0') {
         if (len >= TMPFS_MAX_NAME_LEN) return false;
         ++len;
@@ -104,15 +105,15 @@ bool name_len_checked(const char* name, uint32_t* out_len)
 
 struct dissolve_name {
     const char* ptr;
-    uint32_t len;
+    u32 len;
 };
 
 /* 在 path[0..parent_len) 的父目录路径后拼上 "/name"（父路径为 "/" 时直接
  * 拼 "name" 不重复斜杠），结果写入 path。返回 false = 超过 VFS_PATH_MAX。 */
-bool build_child_path(char* path, uint32_t parent_len, dissolve_name name,
-                      uint32_t* out_len)
+bool build_child_path(char* path, u32 parent_len, dissolve_name name,
+                      u32* out_len)
 {
-    uint32_t pos = parent_len;
+    u32 pos = parent_len;
     const bool parent_is_root = (parent_len == 1 && path[0] == '/');
 
     if (!parent_is_root) {
@@ -120,7 +121,7 @@ bool build_child_path(char* path, uint32_t parent_len, dissolve_name name,
         path[pos++] = '/';
     }
     if (pos + name.len >= VFS_PATH_MAX) return false;
-    for (uint32_t i = 0; i < name.len; ++i) path[pos + i] = name.ptr[i];
+    for (u32 i = 0; i < name.len; ++i) path[pos + i] = name.ptr[i];
     pos += name.len;
     path[pos] = '\0';
     *out_len = pos;
@@ -129,16 +130,16 @@ bool build_child_path(char* path, uint32_t parent_len, dissolve_name name,
 
 /* 文件内容写入：vfs_write 可能短写；循环到 size 全部写完。空文件不写。
  * 任一步失败返回负 -errno（或 -EIO 表示 0 进展）。 */
-int write_file_contents(file_t* f, const uint8_t* data, uint64_t size)
+int write_file_contents(file_t* f, const u8* data, u64 size)
 {
-    uint64_t done = 0;
+    u64 done = 0;
     while (done < size) {
-        uint64_t chunk = size - done;
+        u64 chunk = size - done;
         if (chunk > kWriteChunk) chunk = kWriteChunk;
-        const int64_t n = vfs_write(f, data + done, chunk);
+        const i64 n = vfs_write(f, data + done, chunk);
         if (n < 0) return static_cast<int>(n);
         if (n == 0) return -static_cast<int>(EIO);
-        done += static_cast<uint64_t>(n);
+        done += static_cast<u64>(n);
     }
     return 0;
 }
@@ -157,7 +158,7 @@ int scan_tree(const initramfs_v2_view& v2, char* path,
               dissolve_stats* st)
 {
     walk_frame frames[kMaxDissolveDepth]{};
-    uint32_t depth = 1;
+    u32 depth = 1;
     frames[0].inode_index = 0;
     frames[0].next_child  = 0;
     frames[0].path_len    = 1;
@@ -178,14 +179,14 @@ int scan_tree(const initramfs_v2_view& v2, char* path,
         const initramfs_inode_v1& ino = v2.inodes[de.inode_index];
         const char* name = initramfs_v2_dentry_name(v2, de);
 
-        uint32_t name_len = 0;
+        u32 name_len = 0;
         if (!name_len_checked(name, &name_len)) {
             init_printk("[vfs] initramfs dissolve: invalid/too-long name\n");
             return -static_cast<int>(ENAMETOOLONG);
         }
 
-        const uint32_t parent_len = fr.path_len;
-        uint32_t child_len = 0;
+        const u32 parent_len = fr.path_len;
+        u32 child_len = 0;
         const dissolve_name dn{name, name_len};
         if (!build_child_path(path, parent_len, dn, &child_len)) {
             init_printk("[vfs] initramfs dissolve: path exceeds VFS_PATH_MAX\n");
@@ -216,7 +217,7 @@ int scan_tree(const initramfs_v2_view& v2, char* path,
             continue;
         }
 
-        const uint64_t pages =
+        const u64 pages =
             (ino.size + TMPFS_PAGE_SIZE - 1) / TMPFS_PAGE_SIZE;
         if (!add_sat_u64(st->files, 1, &st->files) ||
             !add_sat_u64(st->bytes, ino.size, &st->bytes) ||
@@ -234,7 +235,7 @@ int create_tree(vfs_view_t* view, const initramfs_v2_view& v2, char* path,
                 dissolve_stats* st)
 {
     walk_frame frames[kMaxDissolveDepth]{};
-    uint32_t depth = 1;
+    u32 depth = 1;
     frames[0].inode_index = 0;
     frames[0].next_child  = 0;
     frames[0].path_len    = 1;
@@ -255,20 +256,20 @@ int create_tree(vfs_view_t* view, const initramfs_v2_view& v2, char* path,
         const initramfs_inode_v1& ino = v2.inodes[de.inode_index];
         const char* name = initramfs_v2_dentry_name(v2, de);
 
-        uint32_t name_len = 0;
+        u32 name_len = 0;
         if (!name_len_checked(name, &name_len)) {
             init_printk("[vfs] initramfs dissolve: invalid/too-long name\n");
             return -static_cast<int>(ENAMETOOLONG);
         }
-        const uint32_t parent_len = fr.path_len;
-        uint32_t child_len = 0;
+        const u32 parent_len = fr.path_len;
+        u32 child_len = 0;
         const dissolve_name dn{name, name_len};
         if (!build_child_path(path, parent_len, dn, &child_len)) {
             init_printk("[vfs] initramfs dissolve: path exceeds VFS_PATH_MAX\n");
             return -static_cast<int>(ENAMETOOLONG);
         }
 
-        const uint32_t perm = ino.mode & INITRAMFS_V1_PERM_MASK;
+        const u32 perm = ino.mode & INITRAMFS_V1_PERM_MASK;
 
         if (SPARROW_S_ISDIR(ino.mode)) {
             int rc = vfs_mkdir(view, nullptr, path, perm);
@@ -320,7 +321,7 @@ int create_tree(vfs_view_t* view, const initramfs_v2_view& v2, char* path,
             return rc;
         }
 
-        const uint8_t* data = v2.image_base + ino.data_off;
+        const u8* data = v2.image_base + ino.data_off;
         rc = write_file_contents(f, data, ino.size);
         vfs_file_put(f);
         if (rc != 0) {
@@ -359,7 +360,7 @@ int initramfs_dissolve(vfs_view_t* view)
     const movable_file_entry_t file =
         *static_cast<const movable_file_entry_t*>(e->data);
     if (file.base_ppn == 0 ||
-        file.base_ppn > (~static_cast<uint64_t>(0) >> 12)) {
+        file.base_ppn > (~static_cast<u64>(0) >> 12)) {
         init_printk("[vfs] initramfs dissolve: invalid base_ppn=0x%llx\n",
                static_cast<unsigned long long>(file.base_ppn));
         return -static_cast<int>(EINVAL);
@@ -370,9 +371,9 @@ int initramfs_dissolve(vfs_view_t* view)
         return -static_cast<int>(EINVAL);
     }
 
-    const uint64_t base_pa = file.base_ppn << 12;
-    const uint8_t* img =
-        reinterpret_cast<const uint8_t*>(PHYACC_VA(base_pa));
+    const u64 base_pa = file.base_ppn << 12;
+    const u8* img =
+        reinterpret_cast<const u8*>(PHYACC_VA(base_pa));
 
     /* 2) 入口重新全量校验，只接受 V2（解析器 B6 起已无 v0 分支；不跳过非法结构检查） */
     initramfs_v2_view v2{};
@@ -391,7 +392,7 @@ int initramfs_dissolve(vfs_view_t* view)
     /* 根 inode 元数据与 tmpfs 固定根（DIR|0755, uid=0, gid=0）对齐检查：
      * 不一致只记日志，不失败（根由 mount_tmpfs 建好，无法改其创建参数）。 */
     const initramfs_inode_v1& root_ino = v2.inodes[0];
-    const uint32_t root_perm = root_ino.mode & INITRAMFS_V1_PERM_MASK;
+    const u32 root_perm = root_ino.mode & INITRAMFS_V1_PERM_MASK;
     if (root_perm != 0755u || root_ino.uid != 0 || root_ino.gid != 0) {
         init_printk("[vfs] initramfs dissolve: root image mode=%04o uid=%u gid=%u "
                 "differs from tmpfs root 0755 0:0 (kept tmpfs root)\n",
@@ -401,8 +402,8 @@ int initramfs_dissolve(vfs_view_t* view)
     }
 
     /* 3) 预算预检（建任何节点之前）：路径缓冲一次分配（VFS_PATH_MAX）。 */
-    uint64_t max_pages = 0;
-    uint64_t max_inodes = 0;
+    u64 max_pages = 0;
+    u64 max_inodes = 0;
     if (!vfs_kshell_view_limits(&max_pages, &max_inodes)) {
         init_printk("[vfs] initramfs dissolve: kshell_view limits unavailable\n");
         return -static_cast<int>(EINVAL);
@@ -425,7 +426,7 @@ int initramfs_dissolve(vfs_view_t* view)
      * （溶解后只预建 `/stdin.txt`；余量同时给后续 per-tid stdout/stderr 留量，
      * D1 2026-12-18）。
      * 数据页：仅非跳过文件 ceil(size/4096)；stdio 是空文件，占 0 页。 */
-    uint64_t need_inodes = 1;
+    u64 need_inodes = 1;
     if (!add_sat_u64(need_inodes, plan.dirs, &need_inodes) ||
         !add_sat_u64(need_inodes, plan.files, &need_inodes) ||
         !add_sat_u64(need_inodes, 3, &need_inodes)) {
@@ -487,7 +488,7 @@ int initramfs_release()
     const movable_file_entry_t file =
         *static_cast<const movable_file_entry_t*>(e->data);
     if (file.base_ppn == 0 ||
-        file.base_ppn > (~static_cast<uint64_t>(0) >> 12)) {
+        file.base_ppn > (~static_cast<u64>(0) >> 12)) {
         init_printk("[vfs] initramfs release failed: invalid base_ppn=0x%llx\n",
                     static_cast<unsigned long long>(file.base_ppn));
         return -static_cast<int>(EINVAL);
@@ -497,50 +498,50 @@ int initramfs_release()
         return -static_cast<int>(EINVAL);
     }
 
-    constexpr uint64_t kPage = 4096;
-    if (file.size > ~static_cast<uint64_t>(0) - (kPage - 1)) {
+    constexpr u64 kPage = 4096;
+    if (file.size > ~static_cast<u64>(0) - (kPage - 1)) {
         init_printk("[vfs] initramfs release failed: size overflow size=0x%llx\n",
                     static_cast<unsigned long long>(file.size));
         return -static_cast<int>(EOVERFLOW);
     }
-    const uint64_t base_pa = file.base_ppn << 12;
-    const uint64_t ramfs_size = (file.size + (kPage - 1)) & ~(kPage - 1);
-    if (base_pa > ~static_cast<uint64_t>(0) - ramfs_size) {
+    const u64 base_pa = file.base_ppn << 12;
+    const u64 ramfs_size = (file.size + (kPage - 1)) & ~(kPage - 1);
+    if (base_pa > ~static_cast<u64>(0) - ramfs_size) {
         init_printk("[vfs] initramfs release failed: end address overflow "
                     "base=0x%llx ramfs_size=0x%llx\n",
                     static_cast<unsigned long long>(base_pa),
                     static_cast<unsigned long long>(ramfs_size));
         return -static_cast<int>(EOVERFLOW);
     }
-    const uint64_t img_end = base_pa + ramfs_size;
-    if (img_end > ~static_cast<uint64_t>(0) - (kPage - 1)) {
+    const u64 img_end = base_pa + ramfs_size;
+    if (img_end > ~static_cast<u64>(0) - (kPage - 1)) {
         init_printk("[vfs] initramfs release failed: align_up overflow\n");
         return -static_cast<int>(EOVERFLOW);
     }
-    const uint64_t ramfs_lo = base_pa & ~(kPage - 1);
-    const uint64_t ramfs_hi = (img_end + (kPage - 1)) & ~(kPage - 1);
+    const u64 ramfs_lo = base_pa & ~(kPage - 1);
+    const u64 ramfs_hi = (img_end + (kPage - 1)) & ~(kPage - 1);
     if (ramfs_hi <= ramfs_lo) {
         init_printk("[vfs] initramfs release failed: empty page range\n");
         return -static_cast<int>(EINVAL);
     }
-    const uint64_t len = ramfs_hi - ramfs_lo;
-    const uint64_t pages = len >> 12;
+    const u64 len = ramfs_hi - ramfs_lo;
+    const u64 pages = len >> 12;
 
     /* 释放前核对账本：initramfs 页必须在 Phase 2.5 登记为 kernel_file_property
      * 且此后未被其他路径改写。不符则打印具体期望/实际与首处不符页，不静默泄漏。 */
     if (!page_frame_state_mgr::kind_check(
             ramfs_lo, pages, page_state_t::kernel_file_property)) {
         phyaddr_t bad_pa = ramfs_lo;
-        uint32_t actual = 0xFFFFFFFFu;
+        u32 actual = 0xFFFFFFFFu;
         bool query_ok = true;
-        for (uint64_t p = 0; p < pages; ++p) {
+        for (u64 p = 0; p < pages; ++p) {
             page_state_t st{};
-            const uint64_t pa = ramfs_lo + (p << 12);
+            const u64 pa = ramfs_lo + (p << 12);
             if (page_frame_state_mgr::state_query(pa, &st) != 0) {
                 bad_pa = pa; query_ok = false; break;
             }
             if (st != page_state_t::kernel_file_property) {
-                bad_pa = pa; actual = static_cast<uint32_t>(st); break;
+                bad_pa = pa; actual = static_cast<u32>(st); break;
             }
         }
         init_printk("[vfs] initramfs release failed: page state mismatch "
@@ -556,7 +557,7 @@ int initramfs_release()
         return -static_cast<int>(EIO);
     }
 
-    const uint64_t free_pages_before =
+    const u64 free_pages_before =
         FreePagesAllocator::get_free_bytes() >> 12;
     const int fk = FreePagesAllocator::free_range(
         ramfs_lo, len, page_state_t::kernel_file_property);
@@ -568,7 +569,7 @@ int initramfs_release()
                     static_cast<unsigned long long>(pages), fk);
         return -static_cast<int>(EIO);
     }
-    const uint64_t free_pages_after =
+    const u64 free_pages_after =
         FreePagesAllocator::get_free_bytes() >> 12;
     if (free_pages_after < free_pages_before ||
         free_pages_after - free_pages_before != pages) {

@@ -19,6 +19,7 @@
  *   · 没有线程/锁/中断：控制器 init/shutdown 全同步；
  *   · HPET 不可用时 now_us 退化为单调假时钟（只保证超时能触发，不保证真实微秒）。
  */
+#include "abi/base_types.h"
 #include "init/core_hardwares/nvme_init_env.h"
 
 #include "init/core_hardwares/nvme/nvme_hw_contract.h"
@@ -31,7 +32,7 @@
 
 #include "log/vprintkv2.h"
 
-extern "C" uint64_t now_ts_us();
+extern "C" u64 now_ts_us();
 
 namespace nvme {
 
@@ -46,14 +47,14 @@ init_platform::init_platform(mmu_partition& mmio_partition)
     hpet_ok_ = (now_ts_us() != 0);
 }
 
-dma_buffer init_platform::dma_alloc(uint64_t bytes, uint32_t align)
+dma_buffer init_platform::dma_alloc(u64 bytes, u32 align)
 {
     dma_buffer out{};
     if (bytes == 0) return out;
 
-    const uint64_t pages = (bytes + 0xFFFull) >> 12;
-    uint32_t align_log2 = 12;
-    uint64_t a = 1ull << align_log2;
+    const u64 pages = (bytes + 0xFFFull) >> 12;
+    u32 align_log2 = 12;
+    u64 a = 1ull << align_log2;
     while (a < align && align_log2 < 30) {
         ++align_log2;
         a <<= 1;
@@ -72,8 +73,8 @@ dma_buffer init_platform::dma_alloc(uint64_t bytes, uint32_t align)
     }
 
     void* va = reinterpret_cast<void*>(uintptr_t(PHYACC_VA(pa)));
-    auto* z = static_cast<volatile uint8_t*>(va);
-    for (uint64_t i = 0; i < (pages << 12); ++i) z[i] = 0;
+    auto* z = static_cast<volatile u8*>(va);
+    for (u64 i = 0; i < (pages << 12); ++i) z[i] = 0;
 
     out.va = va;
     out.pa = pa;
@@ -88,13 +89,13 @@ void init_platform::dma_free(dma_buffer buffer)
     (void)buffer;
 }
 
-uint64_t init_platform::map_region(uint64_t pa, uint64_t bytes, uint64_t* base_out)
+u64 init_platform::map_region(u64 pa, u64 bytes, u64* base_out)
 {
     if (bytes == 0) return 0;
 
-    const uint64_t pa_lo = pa & ~0xFFFull;
-    const uint64_t delta = pa - pa_lo;
-    const uint64_t npages = (delta + bytes + 0xFFFull) >> 12;
+    const u64 pa_lo = pa & ~0xFFFull;
+    const u64 delta = pa - pa_lo;
+    const u64 npages = (delta + bytes + 0xFFFull) >> 12;
 
     vm_interval req = {};
     req.vpn = 0;                          // VA 由 partition 选
@@ -110,47 +111,47 @@ uint64_t init_platform::map_region(uint64_t pa, uint64_t bytes, uint64_t* base_o
     return va + delta;
 }
 
-void init_platform::unmap_region(uint64_t base)
+void init_platform::unmap_region(u64 base)
 {
     if (base != 0) (void)mmio_.unmap(base);
 }
 
 // ACPI 表是 RAM，不是 MMIO：init 世界经固定物理访问窗（PHYACC_VA）读写，
 // 不另开映射。窗覆盖不到返回 nullptr（共用 TU 会当成"表不存在"）。
-void* init_platform::ram_va(uint64_t pa)
+void* init_platform::ram_va(u64 pa)
 {
     if (pa == 0) return nullptr;
     return reinterpret_cast<void*>(uintptr_t(PHYACC_VA(pa)));
 }
 
-volatile void* init_platform::map_mmio(uint64_t pa, uint64_t bytes)
+volatile void* init_platform::map_mmio(u64 pa, u64 bytes)
 {
     return reinterpret_cast<volatile void*>(
         uintptr_t(map_region(pa, bytes, nullptr)));
 }
 
-void init_platform::unmap_mmio(volatile void* va, uint64_t bytes)
+void init_platform::unmap_mmio(volatile void* va, u64 bytes)
 {
     (void)bytes;
-    unmap_region(reinterpret_cast<uint64_t>(const_cast<void*>(
+    unmap_region(reinterpret_cast<u64>(const_cast<void*>(
         reinterpret_cast<const volatile void*>(va))));
 }
 
-uint64_t init_platform::now_us()
+u64 init_platform::now_us()
 {
     if (hpet_ok_) {
-        const uint64_t t = now_ts_us();
+        const u64 t = now_ts_us();
         if (t != 0) return t;
     }
     fake_us_ += 1000;                     // 仅保证超时能触发
     return fake_us_;
 }
 
-void init_platform::delay_us(uint64_t us)
+void init_platform::delay_us(u64 us)
 {
     if (us == 0) return;
     if (hpet_ok_) {
-        const uint64_t start = now_ts_us();
+        const u64 start = now_ts_us();
         if (start != 0) {
             while ((now_ts_us() - start) < us) {
                 // busy wait；HPET 正常时这是真实微秒
@@ -158,8 +159,8 @@ void init_platform::delay_us(uint64_t us)
             return;
         }
     }
-    const uint64_t spin = us * 1000ull;
-    for (uint64_t i = 0; i < spin; ++i) {
+    const u64 spin = us * 1000ull;
+    for (u64 i = 0; i < spin; ++i) {
         asm volatile("" ::: "memory");
     }
 }
@@ -170,7 +171,7 @@ void init_platform::log(log_level level, const char* fmt, ...)
     char buf[256];
     va_list ap;
     va_start(ap, fmt);
-    uint64_t n = klog::vprintkv2(fmt, ap, buf, sizeof(buf) - 1u);
+    u64 n = klog::vprintkv2(fmt, ap, buf, sizeof(buf) - 1u);
     va_end(ap);
     if (n >= sizeof(buf)) n = sizeof(buf) - 1u;
     buf[n] = '\0';
@@ -215,7 +216,7 @@ bool init_env::startup()
 
 void init_env::shutdown()
 {
-    for (uint32_t i = 0; i < ctrl_count_; ++i) {
+    for (u32 i = 0; i < ctrl_count_; ++i) {
         if (ctrls_[i] == nullptr) continue;
         (void)ctrls_[i]->shutdown();
         delete ctrls_[i];
@@ -228,7 +229,7 @@ void init_env::shutdown()
 
 bool init_env::init_controllers()
 {
-    for (uint32_t i = 0; i < scan_.device_count; ++i) {
+    for (u32 i = 0; i < scan_.device_count; ++i) {
         char name[8] = { 'n', 'v', 'm', 'e', '0', '\0', '\0', '\0' };
         if (i < 10u) {
             name[4] = static_cast<char>('0' + i);
@@ -258,7 +259,7 @@ bool init_env::init_controllers()
 
 blk::device* init_env::find_ravenfs_uuid(const char* uuid_text)
 {
-    uint8_t want[16];
+    u8 want[16];
     if (!uuid::parse_text(uuid_text, want)) {
         platform_.log(log_level::error, "bad RavenFS uuid text '%s'",
                       uuid_text != nullptr ? uuid_text : "(null)");
@@ -276,9 +277,9 @@ blk::device* init_env::find_ravenfs_uuid(const char* uuid_text)
     const rfs_volume::scratch scratch{ buf.va, buf.pa, buf.bytes };
 
     blk::device* found = nullptr;
-    for (uint32_t ci = 0; ci < ctrl_count_ && found == nullptr; ++ci) {
+    for (u32 ci = 0; ci < ctrl_count_ && found == nullptr; ++ci) {
         controller* c = ctrls_[ci];
-        for (uint32_t ni = 0; ni < c->namespace_count(); ++ni) {
+        for (u32 ni = 0; ni < c->namespace_count(); ++ni) {
             blk::device* ns = c->namespace_at(ni);
             if (ns == nullptr) continue;
 

@@ -6,6 +6,7 @@
  * 正常启动零调用；不依赖 RavenFS、不依赖 kshell 前端。
  * ═══════════════════════════════════════════════════════════════════════ */
 
+#include "abi/base_types.h"
 #include "Scheduler/sleep_sync_selftest.h"
 
 #include "Scheduler/sleep_sync.h"
@@ -19,27 +20,27 @@
 
 namespace {
 
-constexpr uint32_t kMaxWorkers   = 8;
-constexpr uint64_t kPhaseBudgetUs = 20ull * 1000 * 1000;   // 单阶段 20s 上限
-constexpr uint64_t kPollUs        = 500;
+constexpr u32 kMaxWorkers   = 8;
+constexpr u64 kPhaseBudgetUs = 20ull * 1000 * 1000;   // 单阶段 20s 上限
+constexpr u64 kPollUs        = 500;
 
-static inline uint64_t now_us() { return ktime::get_microsecond_stamp(); }
+static inline u64 now_us() { return ktime::get_microsecond_stamp(); }
 
 // TEST_SYNC 的判据必须直写 COM1：内核日志后端在 ymir 阶段不保证还往 UART 打。
 static void serial_puts(const char* s)
 {
-    uint64_t n = 0;
+    u64 n = 0;
     while (s[n]) ++n;
     polling_puts(s, n);
 }
 
-static inline uint32_t worker_cpu(uint32_t i)
+static inline u32 worker_cpu(u32 i)
 {
-    const uint32_t cpus = logical_processor_count ? logical_processor_count : 1;
+    const u32 cpus = logical_processor_count ? logical_processor_count : 1;
     return i % cpus;
 }
 
-static bool wait_value(u64ka& v, uint64_t want, u64ka& abort, uint64_t deadline)
+static bool wait_value(u64ka& v, u64 want, u64ka& abort, u64 deadline)
 {
     for (;;) {
         if (v.load(atomic_memory_order::acquire) == want) return true;
@@ -49,21 +50,21 @@ static bool wait_value(u64ka& v, uint64_t want, u64ka& abort, uint64_t deadline)
     }
 }
 
-static uint64_t spawn_worker(void* (*fn)(void*), void* arg, uint32_t cpu)
+static u64 spawn_worker(void* (*fn)(void*), void* arg, u32 cpu)
 {
     kthread_creating_package p = {};
-    p.func_raw   = (uint64_t)fn;
-    p.args[0]    = (uint64_t)arg;
+    p.func_raw   = (u64)fn;
+    p.args[0]    = (u64)arg;
     p.launch_pid = cpu;
     p.name       = "sleep_sync_worker";
 
     int rc = 0;
-    const uint64_t tid = creat_kthread(&p, &rc);
+    const u64 tid = creat_kthread(&p, &rc);
     if (rc < 0 || tid == INVALID_TID) return INVALID_TID;
     return tid;
 }
 
-static bool join_worker(uint64_t tid, uint64_t deadline)
+static bool join_worker(u64 tid, u64 deadline)
 {
     if (tid == INVALID_TID) return false;
 
@@ -83,7 +84,7 @@ static bool join_worker(uint64_t tid, uint64_t deadline)
     }
 }
 
-static bool wait_mutex_waiters(kmutex& m, uint32_t want, u64ka& abort, uint64_t deadline)
+static bool wait_mutex_waiters(kmutex& m, u32 want, u64ka& abort, u64 deadline)
 {
     for (;;) {
         if (m.waiter_count() >= want) return true;
@@ -93,7 +94,7 @@ static bool wait_mutex_waiters(kmutex& m, uint32_t want, u64ka& abort, uint64_t 
     }
 }
 
-static bool wait_rw_waiters(krwlock& rw, uint32_t want, u64ka& abort, uint64_t deadline)
+static bool wait_rw_waiters(krwlock& rw, u32 want, u64ka& abort, u64 deadline)
 {
     for (;;) {
         if (rw.waiter_count() >= want) return true;
@@ -103,7 +104,7 @@ static bool wait_rw_waiters(krwlock& rw, uint32_t want, u64ka& abort, uint64_t d
     }
 }
 
-static bool wait_sem_waiters(ksemaphore& s, uint32_t want, u64ka& abort, uint64_t deadline)
+static bool wait_sem_waiters(ksemaphore& s, u32 want, u64ka& abort, u64 deadline)
 {
     for (;;) {
         if (s.waiter_count() >= want) return true;
@@ -122,12 +123,12 @@ struct mutex_fifo_ctx {
     u64ka   order;
     u64ka   done;
     u64ka   failed;
-    uint32_t seen[kMaxWorkers];
+    u32 seen[kMaxWorkers];
 };
 
 struct mutex_fifo_arg {
     mutex_fifo_ctx* ctx;
-    uint32_t        id;
+    u32        id;
 };
 
 static void* mutex_fifo_worker(void* raw)
@@ -139,7 +140,7 @@ static void* mutex_fifo_worker(void* raw)
         return nullptr;
 
     c->m.lock();
-    const uint64_t slot = c->order.add_ka(1, atomic_memory_order::relaxed);
+    const u64 slot = c->order.add_ka(1, atomic_memory_order::relaxed);
     if (slot < kMaxWorkers) c->seen[slot] = a->id;
     else                   c->failed.store(1, atomic_memory_order::release);
     c->done.add_ka(1, atomic_memory_order::release);
@@ -149,34 +150,34 @@ static void* mutex_fifo_worker(void* raw)
 
 static const char* test_mutex_fifo()
 {
-    constexpr uint32_t n = 5;
+    constexpr u32 n = 5;
     mutex_fifo_ctx c;
     mutex_fifo_arg a[n];
-    uint64_t tids[n] = {};
-    uint32_t spawned = 0;
-    const uint64_t deadline = now_us() + kPhaseBudgetUs;
+    u64 tids[n] = {};
+    u32 spawned = 0;
+    const u64 deadline = now_us() + kPhaseBudgetUs;
 
     c.m.lock();   // 主线程先持有，worker 才能排进等待队列
-    for (uint32_t i = 0; i < n; ++i) {
+    for (u32 i = 0; i < n; ++i) {
         a[i].ctx = &c;
         a[i].id  = i;
         tids[i]  = spawn_worker(mutex_fifo_worker, &a[i], worker_cpu(i));
         if (tids[i] == INVALID_TID) {
             c.abort.store(1, atomic_memory_order::release);
             c.m.unlock();
-            for (uint32_t j = 0; j < spawned; ++j)
+            for (u32 j = 0; j < spawned; ++j)
                 (void)join_worker(tids[j], now_us() + kPhaseBudgetUs);
             return "mutex_fifo: spawn";
         }
         ++spawned;
     }
 
-    for (uint32_t i = 0; i < n; ++i) {
+    for (u32 i = 0; i < n; ++i) {
         c.turn.store(i, atomic_memory_order::release);
         if (!wait_mutex_waiters(c.m, i + 1, c.abort, deadline)) {
             c.abort.store(1, atomic_memory_order::release);
             c.m.unlock();
-            for (uint32_t j = 0; j < n; ++j)
+            for (u32 j = 0; j < n; ++j)
                 (void)join_worker(tids[j], now_us() + kPhaseBudgetUs);
             return "mutex_fifo: enqueue timeout";
         }
@@ -184,12 +185,12 @@ static const char* test_mutex_fifo()
     c.m.unlock();
 
     bool joined = true;
-    for (uint32_t i = 0; i < n; ++i)
+    for (u32 i = 0; i < n; ++i)
         joined = join_worker(tids[i], now_us() + kPhaseBudgetUs) && joined;
     if (!joined) return "mutex_fifo: join";
     if (c.failed.load(atomic_memory_order::acquire)) return "mutex_fifo: record overflow";
     if (c.order.load(atomic_memory_order::acquire) != n) return "mutex_fifo: lost wake";
-    for (uint32_t i = 0; i < n; ++i)
+    for (u32 i = 0; i < n; ++i)
         if (c.seen[i] != i) return "mutex_fifo: not FIFO";
     return nullptr;
 }
@@ -224,10 +225,10 @@ static void* mutex_try_worker(void* raw)
 static const char* test_mutex_try()
 {
     mutex_try_ctx c;
-    const uint64_t deadline = now_us() + kPhaseBudgetUs;
+    const u64 deadline = now_us() + kPhaseBudgetUs;
 
     c.m.lock();
-    const uint64_t tid = spawn_worker(mutex_try_worker, &c, 0);
+    const u64 tid = spawn_worker(mutex_try_worker, &c, 0);
     if (tid == INVALID_TID) {
         c.m.unlock();
         return "mutex_try: spawn";
@@ -267,18 +268,18 @@ struct rw_fifo_ctx {
     u64ka    order;
     u64ka    done;
     u64ka    failed;
-    uint8_t  kind[kMaxWorkers];
-    uint32_t seen[kMaxWorkers];
+    u8  kind[kMaxWorkers];
+    u32 seen[kMaxWorkers];
 };
 
 struct rw_fifo_arg {
     rw_fifo_ctx* ctx;
-    uint32_t     id;
+    u32     id;
 };
 
-static void rw_record(rw_fifo_ctx* c, uint32_t id)
+static void rw_record(rw_fifo_ctx* c, u32 id)
 {
-    const uint64_t slot = c->order.add_ka(1, atomic_memory_order::relaxed);
+    const u64 slot = c->order.add_ka(1, atomic_memory_order::relaxed);
     if (slot < kMaxWorkers) c->seen[slot] = id;
     else                   c->failed.store(1, atomic_memory_order::release);
 }
@@ -306,37 +307,37 @@ static void* rw_fifo_worker(void* raw)
 
 static const char* test_rw_fifo()
 {
-    constexpr uint32_t n = 6;
+    constexpr u32 n = 6;
     // 0..1 连续读者（应批唤醒），2 写者，3 读者，4 写者，5 读者
-    const uint8_t kinds[n] = {0, 0, 1, 0, 1, 0};
+    const u8 kinds[n] = {0, 0, 1, 0, 1, 0};
 
     rw_fifo_ctx c;
     rw_fifo_arg a[n];
-    uint64_t tids[n] = {};
-    const uint64_t deadline = now_us() + kPhaseBudgetUs;
+    u64 tids[n] = {};
+    const u64 deadline = now_us() + kPhaseBudgetUs;
 
-    for (uint32_t i = 0; i < n; ++i) c.kind[i] = kinds[i];
+    for (u32 i = 0; i < n; ++i) c.kind[i] = kinds[i];
 
     c.rw.lock();   // 主线程持写锁
-    for (uint32_t i = 0; i < n; ++i) {
+    for (u32 i = 0; i < n; ++i) {
         a[i].ctx = &c;
         a[i].id  = i;
         tids[i]  = spawn_worker(rw_fifo_worker, &a[i], worker_cpu(i));
         if (tids[i] == INVALID_TID) {
             c.abort.store(1, atomic_memory_order::release);
             c.rw.unlock();
-            for (uint32_t j = 0; j < i; ++j)
+            for (u32 j = 0; j < i; ++j)
                 (void)join_worker(tids[j], now_us() + kPhaseBudgetUs);
             return "rw_fifo: spawn";
         }
     }
 
-    for (uint32_t i = 0; i < n; ++i) {
+    for (u32 i = 0; i < n; ++i) {
         c.turn.store(i, atomic_memory_order::release);
         if (!wait_rw_waiters(c.rw, i + 1, c.abort, deadline)) {
             c.abort.store(1, atomic_memory_order::release);
             c.rw.unlock();
-            for (uint32_t j = 0; j < n; ++j)
+            for (u32 j = 0; j < n; ++j)
                 (void)join_worker(tids[j], now_us() + kPhaseBudgetUs);
             return "rw_fifo: enqueue timeout";
         }
@@ -344,20 +345,20 @@ static const char* test_rw_fifo()
     c.rw.unlock();
 
     bool joined = true;
-    for (uint32_t i = 0; i < n; ++i)
+    for (u32 i = 0; i < n; ++i)
         joined = join_worker(tids[i], now_us() + kPhaseBudgetUs) && joined;
     if (!joined) return "rw_fifo: join";
     if (c.failed.load(atomic_memory_order::acquire)) return "rw_fifo: record overflow";
     if (c.order.load(atomic_memory_order::acquire) != n) return "rw_fifo: lost wake";
 
     // 按 FIFO + 连续读者批校验：seen[] 是记录顺序（不是完成顺序）。
-    uint32_t next = 0;
-    for (uint32_t i = 0; i < n;) {
+    u32 next = 0;
+    for (u32 i = 0; i < n;) {
         if (kinds[i] == 0) {
-            uint32_t j = i;
+            u32 j = i;
             while (j < n && kinds[j] == 0) ++j;
-            const uint32_t width = j - i;
-            for (uint32_t k = i; k < j; ++k) {
+            const u32 width = j - i;
+            for (u32 k = i; k < j; ++k) {
                 if (c.seen[k] < next || c.seen[k] >= next + width)
                     return "rw_fifo: reader batch order";
             }
@@ -380,12 +381,12 @@ struct sem_fifo_ctx {
     u64ka      order;
     u64ka      done;
     u64ka      failed;
-    uint32_t   seen[kMaxWorkers];
+    u32   seen[kMaxWorkers];
 };
 
 struct sem_fifo_arg {
     sem_fifo_ctx* ctx;
-    uint32_t      id;
+    u32      id;
 };
 
 static void* sem_fifo_worker(void* raw)
@@ -397,7 +398,7 @@ static void* sem_fifo_worker(void* raw)
         return nullptr;
 
     c->sem.wait();   // count 初始 0，全部阻塞
-    const uint64_t slot = c->order.add_ka(1, atomic_memory_order::relaxed);
+    const u64 slot = c->order.add_ka(1, atomic_memory_order::relaxed);
     if (slot < kMaxWorkers) c->seen[slot] = a->id;
     else                   c->failed.store(1, atomic_memory_order::release);
     c->done.add_ka(1, atomic_memory_order::release);
@@ -406,35 +407,35 @@ static void* sem_fifo_worker(void* raw)
 
 static const char* test_sem_fifo()
 {
-    constexpr uint32_t n = 4;
+    constexpr u32 n = 4;
     sem_fifo_ctx c;
     sem_fifo_arg a[n];
-    uint64_t tids[n] = {};
-    const uint64_t deadline = now_us() + kPhaseBudgetUs;
+    u64 tids[n] = {};
+    const u64 deadline = now_us() + kPhaseBudgetUs;
 
-    for (uint32_t i = 0; i < n; ++i) {
+    for (u32 i = 0; i < n; ++i) {
         a[i].ctx = &c;
         a[i].id  = i;
         tids[i]  = spawn_worker(sem_fifo_worker, &a[i], worker_cpu(i));
         if (tids[i] == INVALID_TID) {
             c.abort.store(1, atomic_memory_order::release);
-            for (uint32_t j = 0; j < i; ++j)
+            for (u32 j = 0; j < i; ++j)
                 (void)join_worker(tids[j], now_us() + kPhaseBudgetUs);
             return "sem_fifo: spawn";
         }
     }
 
-    for (uint32_t i = 0; i < n; ++i) {
+    for (u32 i = 0; i < n; ++i) {
         c.turn.store(i, atomic_memory_order::release);
         if (!wait_sem_waiters(c.sem, i + 1, c.abort, deadline)) {
             c.abort.store(1, atomic_memory_order::release);
-            for (uint32_t j = 0; j < n; ++j)
+            for (u32 j = 0; j < n; ++j)
                 (void)join_worker(tids[j], now_us() + kPhaseBudgetUs);
             return "sem_fifo: enqueue timeout";
         }
     }
 
-    for (uint32_t k = 0; k < n; ++k) {
+    for (u32 k = 0; k < n; ++k) {
         c.sem.post(1);
         // 等这次交接的 worker 真正记录后再 post 下一张，保证顺序可判。
         for (;;) {
@@ -442,7 +443,7 @@ static const char* test_sem_fifo()
             if (c.abort.load(atomic_memory_order::acquire) ||
                 now_us() > deadline) {
                 c.abort.store(1, atomic_memory_order::release);
-                for (uint32_t j = 0; j < n; ++j)
+                for (u32 j = 0; j < n; ++j)
                     (void)join_worker(tids[j], now_us() + kPhaseBudgetUs);
                 return "sem_fifo: wake timeout";
             }
@@ -451,12 +452,12 @@ static const char* test_sem_fifo()
     }
 
     bool joined = true;
-    for (uint32_t i = 0; i < n; ++i)
+    for (u32 i = 0; i < n; ++i)
         joined = join_worker(tids[i], now_us() + kPhaseBudgetUs) && joined;
     if (!joined) return "sem_fifo: join";
     if (c.failed.load(atomic_memory_order::acquire)) return "sem_fifo: record overflow";
     if (c.order.load(atomic_memory_order::acquire) != n) return "sem_fifo: lost wake";
-    for (uint32_t i = 0; i < n; ++i)
+    for (u32 i = 0; i < n; ++i)
         if (c.seen[i] != i) return "sem_fifo: not FIFO";
     return nullptr;
 }
@@ -471,15 +472,15 @@ struct stress_ctx {
     u64ka      failed;
     u64ka      readers_active;
     u64ka      writer_flag;
-    uint64_t   m_counter = 0;
-    uint64_t   sem_counter = 0;
-    uint32_t   n = 0;
-    uint32_t   iters = 0;
+    u64   m_counter = 0;
+    u64   sem_counter = 0;
+    u32   n = 0;
+    u32   iters = 0;
 };
 
 struct stress_arg {
     stress_ctx* ctx;
-    uint32_t    id;
+    u32    id;
 };
 
 static void* stress_worker(void* raw)
@@ -487,7 +488,7 @@ static void* stress_worker(void* raw)
     stress_arg* a = (stress_arg*)raw;
     stress_ctx* c = a->ctx;
 
-    for (uint32_t i = 0; i < c->iters; ++i) {
+    for (u32 i = 0; i < c->iters; ++i) {
         {
             kmutex_guard g(c->m);
             c->m_counter++;
@@ -521,31 +522,31 @@ static void* stress_worker(void* raw)
 static const char* test_stress()
 {
     stress_ctx c;
-    const uint32_t cpus = logical_processor_count ? logical_processor_count : 1;
+    const u32 cpus = logical_processor_count ? logical_processor_count : 1;
     c.n = (cpus >= 4) ? 4u : (cpus < 2 ? 2u : cpus);
     c.iters = 200;
     if (c.n > kMaxWorkers) c.n = kMaxWorkers;
 
     stress_arg a[kMaxWorkers];
-    uint64_t tids[kMaxWorkers] = {};
-    for (uint32_t i = 0; i < c.n; ++i) {
+    u64 tids[kMaxWorkers] = {};
+    for (u32 i = 0; i < c.n; ++i) {
         a[i].ctx = &c;
         a[i].id  = i;
         tids[i]  = spawn_worker(stress_worker, &a[i], worker_cpu(i));
         if (tids[i] == INVALID_TID) {
             c.abort.store(1, atomic_memory_order::release);
-            for (uint32_t j = 0; j < i; ++j)
+            for (u32 j = 0; j < i; ++j)
                 (void)join_worker(tids[j], now_us() + kPhaseBudgetUs);
             return "stress: spawn";
         }
     }
 
-    const uint64_t deadline = now_us() + kPhaseBudgetUs;
+    const u64 deadline = now_us() + kPhaseBudgetUs;
     for (;;) {
         if (c.done.load(atomic_memory_order::acquire) >= c.n) break;
         if (now_us() > deadline) {
             c.abort.store(1, atomic_memory_order::release);
-            for (uint32_t j = 0; j < c.n; ++j)
+            for (u32 j = 0; j < c.n; ++j)
                 (void)join_worker(tids[j], now_us() + kPhaseBudgetUs);
             return "stress: timeout";
         }
@@ -553,13 +554,13 @@ static const char* test_stress()
     }
 
     bool joined = true;
-    for (uint32_t i = 0; i < c.n; ++i)
+    for (u32 i = 0; i < c.n; ++i)
         joined = join_worker(tids[i], now_us() + kPhaseBudgetUs) && joined;
     if (!joined) return "stress: join";
     if (c.failed.load(atomic_memory_order::acquire)) return "stress: rw overlap";
     if (c.readers_active.load(atomic_memory_order::acquire) != 0) return "stress: reader leak";
-    if (c.m_counter   != (uint64_t)c.n * c.iters) return "stress: mutex count";
-    if (c.sem_counter != (uint64_t)c.n * c.iters) return "stress: sem count";
+    if (c.m_counter   != (u64)c.n * c.iters) return "stress: mutex count";
+    if (c.sem_counter != (u64)c.n * c.iters) return "stress: sem count";
     return nullptr;
 }
 

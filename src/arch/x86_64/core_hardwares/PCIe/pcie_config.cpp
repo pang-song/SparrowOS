@@ -20,33 +20,34 @@
  *   · 32 位 MMIO 唯一原语：read16/read8 也从 read32 提取；
  *   · 不做缓存：MCFG 节点只在启动期构建，运行期只读。
  */
+#include "abi/base_types.h"
 #include "arch/x86_64/PCIe/pcie_config.h"
 #include "arch/x86_64/PCIe/parsed.h"
 
 namespace pcie_cfg {
 namespace {
 
-constexpr uint32_t kFuncStride = 0x1000;                 // 每个 function 4KB
-constexpr uint32_t kDevStride  = 8 * kFuncStride;        // 每个 device 8 个 function
-constexpr uint32_t kBusStride  = 32 * kDevStride;        // 每个 bus 32 个 device
+constexpr u32 kFuncStride = 0x1000;                 // 每个 function 4KB
+constexpr u32 kDevStride  = 8 * kFuncStride;        // 每个 device 8 个 function
+constexpr u32 kBusStride  = 32 * kDevStride;        // 每个 bus 32 个 device
 
-inline uint64_t node_offset(uint8_t bus, uint8_t dev, uint8_t func,
-                            uint8_t start_bus)
+inline u64 node_offset(u8 bus, u8 dev, u8 func,
+                            u8 start_bus)
 {
-    return (uint64_t)(bus - start_bus) * kBusStride
-         + (uint64_t)dev * kDevStride
-         + (uint64_t)func * kFuncStride;
+    return (u64)(bus - start_bus) * kBusStride
+         + (u64)dev * kDevStride
+         + (u64)func * kFuncStride;
 }
 
-inline uint32_t mmio_read32(vaddr_t va)
+inline u32 mmio_read32(vaddr_t va)
 {
     // ECAM 只保证 32 位访问；不要改成 16/8 位解引用。
-    return *(volatile uint32_t*)va;
+    return *(volatile u32*)va;
 }
 
 }  // namespace
 
-bool lookup(const bdf_t& bdf, uint64_t* out_cfg_va)
+bool lookup(const bdf_t& bdf, u64* out_cfg_va)
 {
     if (out_cfg_va == nullptr || global_container == nullptr)
         return false;
@@ -56,7 +57,7 @@ bool lookup(const bdf_t& bdf, uint64_t* out_cfg_va)
         if (node.seg_group_number != bdf.seg)
             continue;
         if (bdf.bus < node.start_bus_num ||
-            (uint16_t)bdf.bus >= (uint16_t)node.start_bus_num + node.bus_count)
+            (u16)bdf.bus >= (u16)node.start_bus_num + node.bus_count)
             continue;
         if (bdf.dev > 31 || bdf.func > 7)
             return false;
@@ -68,7 +69,7 @@ bool lookup(const bdf_t& bdf, uint64_t* out_cfg_va)
     return false;
 }
 
-uint32_t read32(const bdf_t& bdf, uint16_t off)
+u32 read32(const bdf_t& bdf, u16 off)
 {
     if (off > 0xFFC)
         return 0xFFFFFFFFu;
@@ -78,9 +79,9 @@ uint32_t read32(const bdf_t& bdf, uint16_t off)
         return 0xFFFFFFFFu;
 
     // 配置空间访问要求 4 字节对齐：向下对齐后读取，再按字节偏移截取。
-    const uint16_t aligned = (uint16_t)(off & ~0x3u);
-    const uint32_t raw = mmio_read32(va + aligned);
-    const uint32_t shift = (uint32_t)(off & 0x3u) * 8u;
+    const u16 aligned = (u16)(off & ~0x3u);
+    const u32 raw = mmio_read32(va + aligned);
+    const u32 shift = (u32)(off & 0x3u) * 8u;
     if (shift == 0)
         return raw;
     // 未对齐的 16/32 位读取：把 32 位窗口右移；调用方若需要跨 dword 的
@@ -88,17 +89,17 @@ uint32_t read32(const bdf_t& bdf, uint16_t off)
     return raw >> shift;
 }
 
-uint16_t read16(const bdf_t& bdf, uint16_t off)
+u16 read16(const bdf_t& bdf, u16 off)
 {
     // 16 位值可能跨 32 位边界：分别从两个 dword 拼接，保证语义正确。
-    const uint16_t lo = (uint16_t)read32(bdf, off);
-    const uint16_t hi = (uint16_t)read32(bdf, (uint16_t)(off + 1));
-    return (uint16_t)(lo | (hi << 8));
+    const u16 lo = (u16)read32(bdf, off);
+    const u16 hi = (u16)read32(bdf, (u16)(off + 1));
+    return (u16)(lo | (hi << 8));
 }
 
-uint8_t read8(const bdf_t& bdf, uint16_t off)
+u8 read8(const bdf_t& bdf, u16 off)
 {
-    return (uint8_t)read32(bdf, off);
+    return (u8)read32(bdf, off);
 }
 
 bool present(const bdf_t& bdf)
@@ -106,7 +107,7 @@ bool present(const bdf_t& bdf)
     return read16(bdf, 0x00) != 0xFFFFu;
 }
 
-bool write32(const bdf_t& bdf, uint16_t off, uint32_t value)
+bool write32(const bdf_t& bdf, u16 off, u32 value)
 {
     if ((off & 0x3u) != 0 || off > 0xFFC)
         return false;
@@ -115,11 +116,11 @@ bool write32(const bdf_t& bdf, uint16_t off, uint32_t value)
     if (!lookup(bdf, &va))
         return false;
 
-    *(volatile uint32_t*)(va + off) = value;
+    *(volatile u32*)(va + off) = value;
     return true;
 }
 
-bool write16(const bdf_t& bdf, uint16_t off, uint16_t value)
+bool write16(const bdf_t& bdf, u16 off, u16 value)
 {
     if ((off & 0x1u) != 0 || off > 0xFFE)
         return false;
@@ -128,17 +129,17 @@ bool write16(const bdf_t& bdf, uint16_t off, uint16_t value)
     if (!lookup(bdf, &va))
         return false;
 
-    const uint16_t aligned = (uint16_t)(off & ~0x3u);
-    volatile uint32_t* p = (volatile uint32_t*)(va + aligned);
-    uint32_t raw = *p;
-    const uint32_t shift = (uint32_t)(off & 0x3u) * 8u;
+    const u16 aligned = (u16)(off & ~0x3u);
+    volatile u32* p = (volatile u32*)(va + aligned);
+    u32 raw = *p;
+    const u32 shift = (u32)(off & 0x3u) * 8u;
     raw &= ~(0xFFFFu << shift);
-    raw |= ((uint32_t)value) << shift;
+    raw |= ((u32)value) << shift;
     *p = raw;
     return true;
 }
 
-bool write_msi32(const bdf_t& bdf, uint16_t off, uint32_t value)
+bool write_msi32(const bdf_t& bdf, u16 off, u32 value)
 {
     // 与 write32 同形状，但不共享实现：两处失败都被当成普通 false 返回，
     // 混用会让「这次写是探测 BAR 还是编程 MSI」在调用点读不出来。
@@ -149,11 +150,11 @@ bool write_msi32(const bdf_t& bdf, uint16_t off, uint32_t value)
     if (!lookup(bdf, &va))
         return false;
 
-    *(volatile uint32_t*)(va + off) = value;
+    *(volatile u32*)(va + off) = value;
     return true;
 }
 
-bool write_msi16(const bdf_t& bdf, uint16_t off, uint16_t value)
+bool write_msi16(const bdf_t& bdf, u16 off, u16 value)
 {
     // Message Data 在 64 位地址布局里是 +12（4 对齐），32 位布局里是 +8；
     // 规范只保证 2 对齐，故沿用 write16 的 RMW 形状，不假设 4 对齐。
@@ -164,17 +165,17 @@ bool write_msi16(const bdf_t& bdf, uint16_t off, uint16_t value)
     if (!lookup(bdf, &va))
         return false;
 
-    const uint16_t aligned = (uint16_t)(off & ~0x3u);
-    volatile uint32_t* p = (volatile uint32_t*)(va + aligned);
-    uint32_t raw = *p;
-    const uint32_t shift = (uint32_t)(off & 0x3u) * 8u;
+    const u16 aligned = (u16)(off & ~0x3u);
+    volatile u32* p = (volatile u32*)(va + aligned);
+    u32 raw = *p;
+    const u32 shift = (u32)(off & 0x3u) * 8u;
     raw &= ~(0xFFFFu << shift);
-    raw |= ((uint32_t)value) << shift;
+    raw |= ((u32)value) << shift;
     *p = raw;
     return true;
 }
 
-bool snapshot(const bdf_t& bdf, uint8_t* out, uint32_t len)
+bool snapshot(const bdf_t& bdf, u8* out, u32 len)
 {
     if (out == nullptr || len == 0 || len > 0x1000 || (len & 0x3u) != 0)
         return false;
@@ -183,12 +184,12 @@ bool snapshot(const bdf_t& bdf, uint8_t* out, uint32_t len)
     if (!lookup(bdf, &va))
         return false;
 
-    for (uint32_t off = 0; off < len; off += 4) {
-        const uint32_t dword = mmio_read32(va + off);
-        out[off + 0] = (uint8_t)(dword & 0xFF);
-        out[off + 1] = (uint8_t)((dword >> 8) & 0xFF);
-        out[off + 2] = (uint8_t)((dword >> 16) & 0xFF);
-        out[off + 3] = (uint8_t)((dword >> 24) & 0xFF);
+    for (u32 off = 0; off < len; off += 4) {
+        const u32 dword = mmio_read32(va + off);
+        out[off + 0] = (u8)(dword & 0xFF);
+        out[off + 1] = (u8)((dword >> 8) & 0xFF);
+        out[off + 2] = (u8)((dword >> 16) & 0xFF);
+        out[off + 3] = (u8)((dword >> 24) & 0xFF);
     }
     return true;
 }
@@ -204,15 +205,15 @@ void enumerate(visit_fn fn, void* ud)
         if (vbase == 0)
             continue;
 
-        for (uint16_t b = node.start_bus_num;
-             b < (uint16_t)(node.start_bus_num + node.bus_count); ++b)
+        for (u16 b = node.start_bus_num;
+             b < (u16)(node.start_bus_num + node.bus_count); ++b)
         {
-            const uint8_t bus = (uint8_t)b;
-            for (uint8_t dev = 0; dev < 32; ++dev) {
-                for (uint8_t func = 0; func < 8; ++func) {
+            const u8 bus = (u8)b;
+            for (u8 dev = 0; dev < 32; ++dev) {
+                for (u8 func = 0; func < 8; ++func) {
                     const vaddr_t cfg = vbase
                         + node_offset(bus, dev, func, node.start_bus_num);
-                    const uint16_t vendor = (uint16_t)mmio_read32(cfg);
+                    const u16 vendor = (u16)mmio_read32(cfg);
 
                     if (vendor == 0xFFFFu) {
                         if (func == 0)
@@ -223,7 +224,7 @@ void enumerate(visit_fn fn, void* ud)
                     bdf_t bdf{ node.seg_group_number, bus, dev, func };
                     fn(bdf, ud);
 
-                    const uint8_t hdr = (uint8_t)(mmio_read32(cfg + 0x0C) >> 16);
+                    const u8 hdr = (u8)(mmio_read32(cfg + 0x0C) >> 16);
                     if ((hdr & PCI_HEADER_TYPE_MULTIFUNC) == 0 && func == 0)
                         break;              // 单功能设备
                 }

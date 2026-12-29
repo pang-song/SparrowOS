@@ -46,7 +46,7 @@
  *   代价是每条 print 一次堆分配 —— 对"瞬时态内存 profile 命令"，调用方需自担
  *   "测量窗口内允许抖动"的约定（切片不做补偿）。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <stddef.h>
 #include "abi/kring_soul.h"             // DmesgRingBuffer_soul（会话环之灵魂）
 #include "shell/kshell_commands.h"       // line_t / token_t / command_risk_level_t
@@ -147,7 +147,7 @@ struct kshell_v2_frontend
 //     （0 = 成功，非 0 = 失败）。前端不消费 `result()`：失败由后续
 //     `status` 之类的只读命令传播给脚本判据。
 // ════════════════════════════════════════════════════════════════
-constexpr uint32_t KSHELL_V2_JOB_MAX = 4;
+constexpr u32 KSHELL_V2_JOB_MAX = 4;
 
 struct kshell_v2_job_ops
 {
@@ -172,7 +172,7 @@ bool kshell_v2_job_reset_wait(const char* name);
 //   ③ 超时只记一次（该作业本轮不再等），并写 out_name / out_timed_out。
 // 返回：本次是否真的等过（没有 pending 作业 = false，开销为 0）。
 // 每个作业各自一份 timeout_ms 预算（上限 KSHELL_V2_JOB_MAX 份）。
-bool kshell_v2_jobs_wait(uint32_t timeout_ms, const char** out_name,
+bool kshell_v2_jobs_wait(u32 timeout_ms, const char** out_name,
                          bool* out_timed_out);
 
 // ════════════════════════════════════════════════════════════════
@@ -180,15 +180,15 @@ bool kshell_v2_jobs_wait(uint32_t timeout_ms, const char** out_name,
 // ════════════════════════════════════════════════════════════════
 struct kshell_v2_stats
 {
-    uint64_t lines_in;           // 收到的输入行数（非空）
-    uint64_t commands_run;       // 实际执行（调用 handler）的命令数
-    uint64_t commands_failed;    // handler 返回失败（rc < 0）
-    uint64_t unknown_commands;   // 未注册命令
-    uint64_t parse_errors;       // 解析失败
-    uint64_t denied;             // 危险命令被用户取消
-    uint64_t slices_committed;   // 提交进持久环的切片数（= 命令轮数）
-    uint64_t records_persisted;  // 落进持久环的记录条数
-    uint64_t runs_emitted;       // 交给前端的"命令运行"数（每次 emit_one_run +1）
+    u64 lines_in;           // 收到的输入行数（非空）
+    u64 commands_run;       // 实际执行（调用 handler）的命令数
+    u64 commands_failed;    // handler 返回失败（rc < 0）
+    u64 unknown_commands;   // 未注册命令
+    u64 parse_errors;       // 解析失败
+    u64 denied;             // 危险命令被用户取消
+    u64 slices_committed;   // 提交进持久环的切片数（= 命令轮数）
+    u64 records_persisted;  // 落进持久环的记录条数
+    u64 runs_emitted;       // 交给前端的"命令运行"数（每次 emit_one_run +1）
 };
 
 // ════════════════════════════════════════════════════════════════
@@ -249,7 +249,7 @@ class kshell_v2
 {
 public:
     // ── 对外接口 ①：会话主循环（ymir 经 creat_kthread 派生）──
-    //   pkg.func_raw = (uint64_t)kshell_v2::main_loop;  pkg.args[0] = (uint64_t)&frontend;
+    //   pkg.func_raw = (u64)kshell_v2::main_loop;  pkg.args[0] = (u64)&frontend;
     //   返回：会话结束时回 nullptr。
     static void* main_loop(void* arg);
 

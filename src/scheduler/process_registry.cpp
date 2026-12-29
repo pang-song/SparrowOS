@@ -7,6 +7,7 @@
  * 锁内不分配、不睡眠、不嵌套其它锁。
  * ════════════════════════════════════════════════════════════════════════ */
 
+#include "abi/base_types.h"
 #include "Scheduler/process_registry.h"
 
 spinlock_cpp_t process_registry_lock{};
@@ -41,17 +42,17 @@ bool process_registry_erase(process* p)
     return g_process_registry.erase_node(p->reg_node);
 }
 
-uint32_t process_registry_count()
+u32 process_registry_count()
 {
     spinlock_interrupt_about_guard g(process_registry_lock);
-    return static_cast<uint32_t>(g_process_registry.size());
+    return static_cast<u32>(g_process_registry.size());
 }
 
 namespace {
 
 void copy_path(char* dst, const char* src)
 {
-    uint32_t i = 0;
+    u32 i = 0;
     if (src != nullptr) {
         for (; i + 1 < PROC_REG_PATH_MAX && src[i] != '\0'; ++i) dst[i] = src[i];
     }
@@ -73,11 +74,11 @@ proc_reg_snapshot_t snapshot_one(const process& p)
 
 }  // namespace
 
-uint32_t process_registry_snapshot(proc_reg_snapshot_t* out, uint32_t cap)
+u32 process_registry_snapshot(proc_reg_snapshot_t* out, u32 cap)
 {
     if (out == nullptr || cap == 0) return 0;
     spinlock_interrupt_about_guard g(process_registry_lock);
-    uint32_t n = 0;
+    u32 n = 0;
     for (process* p = g_process_registry.first(); p != nullptr;
          p = g_process_registry.next(*p)) {
         if (n >= cap) break;
@@ -86,7 +87,7 @@ uint32_t process_registry_snapshot(proc_reg_snapshot_t* out, uint32_t cap)
     return n;
 }
 
-process* process_registry_find(uint64_t pid)
+process* process_registry_find(u64 pid)
 {
     spinlock_interrupt_about_guard g(process_registry_lock);
     process probe{};

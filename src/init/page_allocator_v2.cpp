@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "init/page_allocator_v2.h"
 #include "init/pages_alloc.h"           // basic_allocator：纯洁视图 / mem_map 缓冲自举
 #include "init/occupied_property_table.h" // 占用声明单（消费 + 补登 mem_map 缓冲）
@@ -22,24 +23,24 @@
 
 // ---------- 静态数据成员定义（纯静态类：全局唯一账本） ----------
 page*                page_allocator_v2::mem_map               = nullptr;
-uint64_t             page_allocator_v2::mem_map_page_count    = 0;
+u64             page_allocator_v2::mem_map_page_count    = 0;
 phyaddr_t            page_allocator_v2::mem_map_pbase         = 0;
-uint64_t             page_allocator_v2::mem_map_bytes         = 0;
+u64             page_allocator_v2::mem_map_bytes         = 0;
 free_seg_descriptor_t* page_allocator_v2::mem_map_intervals   = nullptr;
-uint64_t             page_allocator_v2::mem_map_intervals_count = 0;
-uint64_t             page_allocator_v2::free_pages            = 0;
+u64             page_allocator_v2::mem_map_intervals_count = 0;
+u64             page_allocator_v2::free_pages            = 0;
 phyaddr_t            page_allocator_v2::dram_top_addr         = 0;
 phyaddr_t            page_allocator_v2::scan_base             = 0;
 
 namespace {
 // 纯洁视图缓存（basic_allocator 的静态快照，Init 后不可变，不持有所有权）
 phymem_segment* g_pure_view       = nullptr;
-uint64_t        g_pure_view_count = 0;
+u64        g_pure_view_count = 0;
 
 // 由 free_seg_descriptor_t 解析出 [base, pages)。
 // in_pure_memview_idx 指向纯洁视图中对应的 freeSystemRam 段——唯一性来源，
 // base/长度不再自携带，消除双份拷贝漂移。
-void resolve_seg(const free_seg_descriptor_t* iv, phyaddr_t& base, uint64_t& pages) {
+void resolve_seg(const free_seg_descriptor_t* iv, phyaddr_t& base, u64& pages) {
     const phymem_segment& seg = g_pure_view[iv->in_pure_memview_idx];
     base  = seg.start;
     pages = seg.size >> 12;
@@ -59,17 +60,17 @@ void resolve_seg(const free_seg_descriptor_t* iv, phyaddr_t& base, uint64_t& pag
 // pure view 之前落成 OS_RESERVED_MEMORY，mem_map 根本不覆盖那些页。
 int page_allocator_v2::init(occupied_property_table& occ) {
     // 1. 纯洁视图（唯一物理内存描述表）
-    uint64_t view_count = 0;
+    u64 view_count = 0;
     phymem_segment* view = basic_allocator::get_pure_memory_view(&view_count);
     if (!view || view_count == 0) return -1;
     g_pure_view       = view;
     g_pure_view_count = view_count;
 
     // 2. 仅统计 freeSystemRam 段（mem_map 只覆盖可分配物理内存）
-    uint64_t total_pages  = 0;
-    uint64_t free_iv_count = 0;
+    u64 total_pages  = 0;
+    u64 free_iv_count = 0;
     phyaddr_t free_max    = 0;
-    for (uint64_t i = 0; i < view_count; i++) {
+    for (u64 i = 0; i < view_count; i++) {
         if (view[i].type != PHY_MEM_TYPE::freeSystemRam) continue;
         total_pages += view[i].size >> 12;
         free_iv_count++;
@@ -84,7 +85,7 @@ int page_allocator_v2::init(occupied_property_table& occ) {
 
     // 3. 挖 mem_map 缓冲（4KB 对齐；物理内存经 init 世界窗口访问——v4 非恒等，
     //    PA 不能当指针，mem_map 指针必须是窗口 VA；pbase 仍按 PA 记账穿越）
-    const uint64_t buf_pages = align_up(mem_map_bytes, 0x1000) >> 12;
+    const u64 buf_pages = align_up(mem_map_bytes, 0x1000) >> 12;
     const phyaddr_t buf_phys = basic_allocator::pages_alloc(buf_pages << 12, 12);
     if (buf_phys == ~0ull || buf_phys == 0) return -3;
 
@@ -116,7 +117,7 @@ int page_allocator_v2::init(occupied_property_table& occ) {
             }
             const phyaddr_t img_lo = seg.pbase();
             const phyaddr_t img_hi = img_lo + seg.byte_cnt();
-            uint64_t covered = 0;
+            u64 covered = 0;
             for (auto it = occ.m_tree.cbegin(); it != occ.m_tree.cend(); ++it) {
                 if (it->end() <= img_lo) continue;
                 if (it->base() >= img_hi) break;
@@ -147,16 +148,16 @@ int page_allocator_v2::init(occupied_property_table& occ) {
     // 6. 物化 —— 这是"建账"，不是"改账"：直接写 mem_map，pages_set 的角色从建账之后开始。
     //    6a. 默认全 free（账本口径 = pure view 的 freeSystemRam；低 1MB 已在冻结视图里
     //        出局，init 映像等占用由调用方写进声明单，本函数不持有任何特例）
-    uint64_t page_idx = 0;
-    uint64_t iv_idx   = 0;
-    for (uint64_t i = 0; i < view_count; i++) {
+    u64 page_idx = 0;
+    u64 iv_idx   = 0;
+    for (u64 i = 0; i < view_count; i++) {
         if (view[i].type != PHY_MEM_TYPE::freeSystemRam) continue;
         free_seg_descriptor_t& d = mem_map_intervals[iv_idx];
         d.in_pure_memview_idx = i;
         d.baseidx_in_memmap   = page_idx;
 
-        const uint64_t pages = view[i].size >> 12;
-        for (uint64_t p = 0; p < pages; p++)
+        const u64 pages = view[i].size >> 12;
+        for (u64 p = 0; p < pages; p++)
             mem_map[page_idx + p].state = page_state_t::free;
         page_idx += pages;
         iv_idx++;
@@ -165,23 +166,23 @@ int page_allocator_v2::init(occupied_property_table& occ) {
     //    6b. 叠加声明单。声明可能跨区间（且可能有一部分落在 mem_map 覆盖之外，
     //        例如跨到 ACPI 段的区间）：覆盖部分落地，未覆盖部分计数并报警 ——
     //        那是调用方口径可疑，不是树的职责。
-    uint64_t uncovered_bytes = 0;
+    u64 uncovered_bytes = 0;
     for (auto it = occ.m_tree.cbegin(); it != occ.m_tree.cend(); ++it) {
         const phyaddr_t lo = it->base();
         const phyaddr_t hi = it->end();
-        uint64_t covered = 0;
-        for (uint64_t k = 0; k < mem_map_intervals_count; k++) {
+        u64 covered = 0;
+        for (u64 k = 0; k < mem_map_intervals_count; k++) {
             free_seg_descriptor_t& iv = mem_map_intervals[k];
-            phyaddr_t base; uint64_t pages;
+            phyaddr_t base; u64 pages;
             resolve_seg(&iv, base, pages);
             const phyaddr_t iv_end = base + (pages << 12);
             if (hi <= base || lo >= iv_end) continue;      // 不相交
 
             const phyaddr_t s = (lo > base) ? lo : base;
             const phyaddr_t e = (hi < iv_end) ? hi : iv_end;
-            const uint64_t start_idx = iv.baseidx_in_memmap + ((s - base) >> 12);
-            const uint64_t count     = (e - s) >> 12;
-            for (uint64_t j = 0; j < count; j++)
+            const u64 start_idx = iv.baseidx_in_memmap + ((s - base) >> 12);
+            const u64 count     = (e - s) >> 12;
+            for (u64 j = 0; j < count; j++)
                 mem_map[start_idx + j].state = it->state;
             covered += e - s;
         }
@@ -199,11 +200,11 @@ int page_allocator_v2::init(occupied_property_table& occ) {
     //    （或有人把低 1MB 又当成了可分配区）——拒绝继续，而不是把 IVT 交出去。
     bool     found    = false;
     phyaddr_t first_free = 0;
-    for (uint64_t k = 0; k < mem_map_intervals_count && !found; k++) {
+    for (u64 k = 0; k < mem_map_intervals_count && !found; k++) {
         free_seg_descriptor_t& iv = mem_map_intervals[k];
-        phyaddr_t base; uint64_t pages;
+        phyaddr_t base; u64 pages;
         resolve_seg(&iv, base, pages);
-        for (uint64_t p = 0; p < pages; p++) {
+        for (u64 p = 0; p < pages; p++) {
             if (mem_map[iv.baseidx_in_memmap + p].state != page_state_t::free) continue;
             first_free = base + (p << 12);
             found = true;
@@ -223,7 +224,7 @@ int page_allocator_v2::init(occupied_property_table& occ) {
 
     // 9. free_pages 重算（建账后一次性数一遍，不靠增量维护——物化阶段没有增量语义）
     free_pages = 0;
-    for (uint64_t i = 0; i < mem_map_page_count; i++)
+    for (u64 i = 0; i < mem_map_page_count; i++)
         if (mem_map[i].state == page_state_t::free) free_pages++;
 
     init_printk("page_allocator_v2 init done: intervals=%lx total_pages=%lx free=%lx mem_map@0x%lx dram_top=0x%lx uncovered=0x%lx",
@@ -236,14 +237,14 @@ int page_allocator_v2::init(occupied_property_table& occ) {
 // ================================================================
 // free_ram_explore — 勘探（非消费）：找到满足的连续空闲段，推进 scan_base
 // ================================================================
-phyaddr_t page_allocator_v2::free_ram_explore(uint64_t page_count, uint8_t align_log2) {
+phyaddr_t page_allocator_v2::free_ram_explore(u64 page_count, u8 align_log2) {
     if (page_count == 0 || !mem_map_intervals || mem_map_intervals_count == 0) return 0;
     if (align_log2 < 12) align_log2 = 12;
 
     // 跨区间自下而上 first-fit：跳过完全位于光标之下的区间
-    for (uint64_t i = 0; i < mem_map_intervals_count; i++) {
+    for (u64 i = 0; i < mem_map_intervals_count; i++) {
         free_seg_descriptor_t& iv = mem_map_intervals[i];
-        phyaddr_t base; uint64_t pages;
+        phyaddr_t base; u64 pages;
         resolve_seg(&iv, base, pages);
         if (base + (pages << 12) <= scan_base) continue;
 
@@ -263,20 +264,20 @@ phyaddr_t page_allocator_v2::free_ram_explore(uint64_t page_count, uint8_t align
 // interval_bottom_to_top_ff_scan — 单区间内自下而上 first-fit
 // ================================================================
 phyaddr_t page_allocator_v2::interval_bottom_to_top_ff_scan(
-    free_seg_descriptor_t* iv, uint64_t page_count, uint8_t align_log2)
+    free_seg_descriptor_t* iv, u64 page_count, u8 align_log2)
 {
-    phyaddr_t base; uint64_t pages;
+    phyaddr_t base; u64 pages;
     resolve_seg(iv, base, pages);
-    const uint64_t align_mask = (1ull << align_log2) - 1;
-    const uint64_t top_excl   = iv->baseidx_in_memmap + pages;
+    const u64 align_mask = (1ull << align_log2) - 1;
+    const u64 top_excl   = iv->baseidx_in_memmap + pages;
 
     // 从单光标起扫，而不是从区间头起扫。
     // 旧实现少了这一步：勘探成功只推进 scan_base，但区间内扫描仍从 baseidx 重来，
     // 于是"未提交的勘探"会反复返回同一个地址，与"光标单调、该区域被跳过"的
     // 契约矛盾（宿主测试 init_mem_pipeline_test 的 explore 单调性用例抓到）。
-    uint64_t idx = iv->baseidx_in_memmap;
+    u64 idx = iv->baseidx_in_memmap;
     if (scan_base > base) {
-        const uint64_t skip_pages = (scan_base - base) >> 12;
+        const u64 skip_pages = (scan_base - base) >> 12;
         if (skip_pages >= pages) return 0;          // 光标已越过本区间
         idx += skip_pages;
     }
@@ -296,7 +297,7 @@ phyaddr_t page_allocator_v2::interval_bottom_to_top_ff_scan(
 
         // 连续 page_count 页全 free 校验
         bool ok = true;
-        for (uint64_t j = 0; j < page_count; j++) {
+        for (u64 j = 0; j < page_count; j++) {
             if (mem_map[idx + j].state != page_state_t::free) {
                 idx += (j + 1);
                 ok = false;
@@ -323,18 +324,18 @@ int page_allocator_v2::pages_set(mem_interval interval, page_state_t state) {
     if (end <= start) return -1;   // 溢出
 
     // 遍历相交区间；覆盖不足（空洞/越界）= 账本无法表达 → -1
-    uint64_t covered = 0;
-    for (uint64_t i = 0; i < mem_map_intervals_count; i++) {
+    u64 covered = 0;
+    for (u64 i = 0; i < mem_map_intervals_count; i++) {
         free_seg_descriptor_t& iv = mem_map_intervals[i];
-        phyaddr_t base; uint64_t pages;
+        phyaddr_t base; u64 pages;
         resolve_seg(&iv, base, pages);
         const phyaddr_t iv_end = base + (pages << 12);
         if (end <= base || start >= iv_end) continue;   // 不相交
 
         const phyaddr_t seg_lo    = (start > base) ? start : base;
         const phyaddr_t seg_hi    = (end < iv_end) ? end : iv_end;
-        const uint64_t  start_idx = iv.baseidx_in_memmap + ((seg_lo - base) >> 12);
-        const uint64_t  count     = (seg_hi - seg_lo) >> 12;
+        const u64  start_idx = iv.baseidx_in_memmap + ((seg_lo - base) >> 12);
+        const u64  count     = (seg_hi - seg_lo) >> 12;
         if (interval_set(&iv, start_idx, count, state) != 0) return -1;
         covered += count << 12;
     }
@@ -345,17 +346,17 @@ int page_allocator_v2::pages_set(mem_interval interval, page_state_t state) {
 // ================================================================
 // interval_set — 单区间内 [start_idx, +page_count) 条目置状态 + free_pages 记账
 // ================================================================
-int page_allocator_v2::interval_set(free_seg_descriptor_t* iv, uint64_t start_idx,
-                                    uint64_t page_count, page_state_t state)
+int page_allocator_v2::interval_set(free_seg_descriptor_t* iv, u64 start_idx,
+                                    u64 page_count, page_state_t state)
 {
-    phyaddr_t base; uint64_t pages;
+    phyaddr_t base; u64 pages;
     resolve_seg(iv, base, pages);
-    const uint64_t iv_start = iv->baseidx_in_memmap;
-    const uint64_t iv_end   = iv_start + pages;
+    const u64 iv_start = iv->baseidx_in_memmap;
+    const u64 iv_end   = iv_start + pages;
     if (start_idx < iv_start) return -1;
     if (start_idx + page_count > iv_end) return -1;
 
-    for (uint64_t j = 0; j < page_count; j++) {
+    for (u64 j = 0; j < page_count; j++) {
         const page_state_t old = mem_map[start_idx + j].state;
         mem_map[start_idx + j].state = state;
         if (old == page_state_t::free && state != page_state_t::free) free_pages--;
@@ -369,9 +370,9 @@ int page_allocator_v2::interval_set(free_seg_descriptor_t* iv, uint64_t start_id
 // ================================================================
 free_seg_descriptor_t* page_allocator_v2::get_interval_by_addr(phyaddr_t addr) {
     if (!mem_map_intervals || mem_map_intervals_count == 0) return nullptr;
-    for (uint64_t i = 0; i < mem_map_intervals_count; i++) {
+    for (u64 i = 0; i < mem_map_intervals_count; i++) {
         free_seg_descriptor_t& iv = mem_map_intervals[i];
-        phyaddr_t base; uint64_t pages;
+        phyaddr_t base; u64 pages;
         resolve_seg(&iv, base, pages);
         if (addr >= base && addr < base + (pages << 12)) return &iv;
     }
@@ -381,9 +382,9 @@ free_seg_descriptor_t* page_allocator_v2::get_interval_by_addr(phyaddr_t addr) {
 // ================================================================
 // 查询
 // ================================================================
-uint64_t page_allocator_v2::free_page_count()  { return free_pages; }
-uint64_t page_allocator_v2::total_page_count() { return mem_map_page_count; }
+u64 page_allocator_v2::free_page_count()  { return free_pages; }
+u64 page_allocator_v2::total_page_count() { return mem_map_page_count; }
 phyaddr_t page_allocator_v2::dram_top()        { return dram_top_addr; }
 phyaddr_t page_allocator_v2::get_mem_map_pbase() { return mem_map_pbase; }
 free_seg_descriptor_t* page_allocator_v2::get_free_segs() { return mem_map_intervals; }
-uint64_t               page_allocator_v2::get_free_segs_count() { return mem_map_intervals_count; }
+u64               page_allocator_v2::get_free_segs_count() { return mem_map_intervals_count; }

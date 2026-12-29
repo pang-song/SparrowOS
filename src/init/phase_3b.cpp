@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "init/phase_3.h"
 #include "abi/asset_names.h"
 #include "arch/x86_64/abi/GS_complex.h"
@@ -33,7 +34,7 @@ struct p3b_ctx {
 // 1GB/2MB 同余尽量对齐，见 mmu_partition::vbase_alloc_map。
 // 出参 va_out 接收最终 VA（4K 对齐、canonical、落在 arena 内）。
 static loc_code_t kpart_map(p3b_ctx& ctx, const char* name, phyaddr_t pbase,
-                            uint64_t size, const pgaccess& acc, vaddr_t* va_out) {
+                            u64 size, const pgaccess& acc, vaddr_t* va_out) {
     if (!va_out || size == 0 || (size & 0xFFF)) {
         init_printk("Phase 3b: %s: bad size %lx", name, (unsigned long)size);
         return SRC_LOC();
@@ -69,7 +70,7 @@ static loc_code_t kpart_map(p3b_ctx& ctx, const char* name, phyaddr_t pbase,
 //      kernel_persisit；此处只映射 + 塞入资产，kernel 收养后按语义态自建分配器。
 static loc_code_t build_pages_arr(p3b_ctx&, const char* name) {
     phyaddr_t p  = page_allocator_v2::get_mem_map_pbase();
-    uint64_t  sz = align_up(page_allocator_v2::total_page_count(), 0x1000);  // sizeof(page)==1
+    u64  sz = align_up(page_allocator_v2::total_page_count(), 0x1000);  // sizeof(page)==1
     if (!p || sz == 0) { init_printk("Phase 3b: pages_arr not ready"); return SRC_LOC(); }
 
     asset_reg_add(name, new movable_file_entry_t{.base_ppn=p>>12,.size=sz });
@@ -88,9 +89,9 @@ static loc_code_t build_pages_arr(p3b_ctx&, const char* name) {
 static loc_code_t build_ring_log(p3b_ctx& ctx, const char* name) {
     (void)ctx;
     const phyaddr_t buff_p  = init_va_to_pa((vaddr_t)&__init_ringlog_start);
-    const uint64_t  buff_sz = (uint64_t)&__init_ringlog_end - (uint64_t)&__init_ringlog_start;
+    const u64  buff_sz = (u64)&__init_ringlog_end - (u64)&__init_ringlog_start;
     const phyaddr_t obj_p   = init_va_to_pa((vaddr_t)&ring_log);
-    const uint64_t  obj_sz  = (uint64_t)sizeof(ring_log);
+    const u64  obj_sz  = (u64)sizeof(ring_log);
     if (buff_sz == 0 || buff_p == 0 || obj_p == 0) {
         init_printk("Phase 3b: ring_log VA→PA 失败（buff=%p obj=%p）",
                     (void*)buff_p, (void*)obj_p);
@@ -106,9 +107,9 @@ static loc_code_t build_ring_log(p3b_ctx& ctx, const char* name) {
 
     // ② 转生凭证：物理地址描述（不做内容拷贝）
     asset_reg_add(name, new DmesgRing_handoff{
-        .obj_pbase  = (uint64_t)obj_p,
+        .obj_pbase  = (u64)obj_p,
         .obj_bytes  = obj_sz,
-        .buff_pbase = (uint64_t)buff_p,
+        .buff_pbase = (u64)buff_p,
         .buff_bytes = buff_sz,
     });
     init_printk("Phase 3b: ring_log: obj=0x%lx(%lu) buff=0x%lx(%lu)",
@@ -141,22 +142,22 @@ static loc_code_t build_initramfs(p3b_ctx& ctx, const char* name) {
 // 帧缓冲 VA 由 kernel_partition 分配（同余对齐 → 可上 2MB 页），映射记 WC。
 static loc_code_t build_gop(p3b_ctx& ctx, const char* name) {
     const pass_through_device_info* pts =
-        (const pass_through_device_info*)((const uint8_t*)ctx.header +
+        (const pass_through_device_info*)((const u8*)ctx.header +
                                           ctx.header->pass_through_devices);
-    for (uint64_t i = 0; i < ctx.header->pass_through_device_info_count; i++) {
+    for (u64 i = 0; i < ctx.header->pass_through_device_info_count; i++) {
         if (pts[i].device_info != PASS_THROUGH_DEVICE_GRAPHICS_INFO) continue;
         // specify_data 是包内 PA：经窗口换算（包在 DRAM，窗口可达）
-        auto* gfx = (GlobalBasicGraphicInfoType*)PHYACC_VA((uint64_t)pts[i].specify_data);
+        auto* gfx = (GlobalBasicGraphicInfoType*)PHYACC_VA((u64)pts[i].specify_data);
         if (!gfx || gfx->FrameBufferBase == 0 || gfx->FrameBufferSize == 0) break;
-        if (((uint64_t)gfx->FrameBufferBase & 0xFFF) != 0) {
+        if (((u64)gfx->FrameBufferBase & 0xFFF) != 0) {
             // 可选资产：基址不良宁可不映射（InitGop::Init 有同样的一关）
             init_printk("Phase 3b: GOP fb not 4K aligned: %p",
-                        (void*)(uint64_t)gfx->FrameBufferBase);
+                        (void*)(u64)gfx->FrameBufferBase);
             break;
         }
         // 帧缓冲区间资产（mem）：WC 映射，kernel 重映射用
-        uint64_t fb_sz  = align_up(gfx->FrameBufferSize, 4096);
-        uint64_t fb_npg = fb_sz >> 12;
+        u64 fb_sz  = align_up(gfx->FrameBufferSize, 4096);
+        u64 fb_npg = fb_sz >> 12;
         phyaddr_t fb_p  = (phyaddr_t)gfx->FrameBufferBase;
         vaddr_t fb_v    = 0;
         if (kpart_map(ctx, name, fb_p, fb_sz, KSPACE_RW_WC_ACCESS, &fb_v) != 0)
@@ -179,17 +180,17 @@ static loc_code_t build_hpet(p3b_ctx& ctx, const char* name) {
     if (g_init_xsdt_pbase) {
         // v4：XSDT 是 DRAM PA，经窗口访问；HPET MMIO 的 PA 不走窗口，
         // kpart_map 只把它作为数字映射进 kernel_partition（P3）。
-        auto* xsdt = (const XSDT_Table*)(uint64_t)PHYACC_VA(g_init_xsdt_pbase);
-        uint64_t ec = (xsdt->Header.Length - sizeof(ACPI_Table_Header)) / sizeof(uint64_t);
-        for (uint64_t i = 0; i < ec; i++) {
-            auto* hdr = (const ACPI_Table_Header*)(uint64_t)PHYACC_VA(xsdt->Entry[i]);
+        auto* xsdt = (const XSDT_Table*)(u64)PHYACC_VA(g_init_xsdt_pbase);
+        u64 ec = (xsdt->Header.Length - sizeof(ACPI_Table_Header)) / sizeof(u64);
+        for (u64 i = 0; i < ec; i++) {
+            auto* hdr = (const ACPI_Table_Header*)(u64)PHYACC_VA(xsdt->Entry[i]);
             if (!hdr) continue;
-            if (*(const uint32_t*)hdr->Signature == HPET_SIGNATURE_UINT32) {
-                auto* ht = (const HPET_Table*)(uint64_t)PHYACC_VA(xsdt->Entry[i]);
+            if (*(const u32*)hdr->Signature == HPET_SIGNATURE_UINT32) {
+                auto* ht = (const HPET_Table*)(u64)PHYACC_VA(xsdt->Entry[i]);
                 phyaddr_t hp = ht->Base_Address;
                 if (hp && (hp & 0xFFF) != 0) {
                     // 可选资产：地址不良宁可不映射
-                    init_printk("Phase 3b: HPET MMIO not 4K aligned: %p", (void*)(uint64_t)hp);
+                    init_printk("Phase 3b: HPET MMIO not 4K aligned: %p", (void*)(u64)hp);
                     hp = 0;
                 }
                 if (hp) {
@@ -211,13 +212,13 @@ static loc_code_t build_hpet(p3b_ctx& ctx, const char* name) {
 
 // ---- conjunc_GSs（mem）：每个处理器一块 gs_complex_t ----
 static loc_code_t build_gs_complexes(p3b_ctx& ctx, const char* name) {
-    uint64_t total_bytes    = ctx.header->logical_processor_count * GS_COMPLEX_STRIDE;
-    uint64_t npg            = total_bytes >> 12;   // GS_COMPLEX_STRIDE 已页对齐
+    u64 total_bytes    = ctx.header->logical_processor_count * GS_COMPLEX_STRIDE;
+    u64 npg            = total_bytes >> 12;   // GS_COMPLEX_STRIDE 已页对齐
     if (npg == 0) { init_printk("Phase 3b: gs size 0"); return SRC_LOC(); }
     phyaddr_t pbase         = page_allocator_v2::free_ram_explore(npg, 12);
     if (!pbase) { init_printk("Phase 3b: gs OOM"); return SRC_LOC(); }
     if (page_allocator_v2::pages_set({pbase, total_bytes}, page_state_t::kernel_persisit) != 0) return SRC_LOC();
-    ksetmem_8((void*)(uint64_t)PHYACC_VA(pbase), 0, total_bytes);
+    ksetmem_8((void*)(u64)PHYACC_VA(pbase), 0, total_bytes);
     vaddr_t  vbase          = 0;
     if (kpart_map(ctx, name, pbase, total_bytes, KSPACE_RW_ACCESS, &vbase) != 0)
         return SRC_LOC();
@@ -230,7 +231,7 @@ static loc_code_t build_gs_complexes(p3b_ctx& ctx, const char* name) {
     asset_reg_add(name, new vm_interval{ .vpn = vbase >> 12, .ppn = pbase >> 12,
                                          .npages = npg, .access = KSPACE_RW_ACCESS });
     init_printk("Phase 3b: conjunc_GSs: vaddr=%p paddr=%p size=0x%lx",
-                (void*)(uint64_t)vbase, (void*)(uint64_t)pbase, (unsigned long)(npg << 12));
+                (void*)(u64)vbase, (void*)(u64)pbase, (unsigned long)(npg << 12));
     return 0;
 }
 
@@ -239,9 +240,9 @@ static loc_code_t build_gs_complexes(p3b_ctx& ctx, const char* name) {
 //     guard 页的不映射铁律由 kernel 侧精细映射阶段落实（先 kspace_vm_table
 //     圈地再逐栈跳过 guard）——init 侧这张粗表只是过渡态。
 static loc_code_t build_hdstacks(p3b_ctx& ctx, const char* name) {
-    uint64_t stack_stride   = sizeof(per_processor_hardware_stack_t);  // 含 5 guard 页
-    uint64_t total_phys     = ctx.header->logical_processor_count * stack_stride + 4096;  // + 尾 guard
-    uint64_t hd_pages       = total_phys >> 12;
+    u64 stack_stride   = sizeof(per_processor_hardware_stack_t);  // 含 5 guard 页
+    u64 total_phys     = ctx.header->logical_processor_count * stack_stride + 4096;  // + 尾 guard
+    u64 hd_pages       = total_phys >> 12;
     phyaddr_t hd_pbase      = page_allocator_v2::free_ram_explore(hd_pages, 12);
     if (!hd_pbase) { init_printk("Phase 3b: hdstacks OOM"); return SRC_LOC(); }
     if (page_allocator_v2::pages_set({hd_pbase, hd_pages << 12}, page_state_t::kernel_persisit) != 0) return SRC_LOC();
@@ -255,7 +256,7 @@ static loc_code_t build_hdstacks(p3b_ctx& ctx, const char* name) {
     asset_reg_add(name, new vm_interval{ .vpn = hd_vbase >> 12, .ppn = hd_pbase >> 12,
                                          .npages = hd_pages, .access = KSPACE_RW_ACCESS });
     init_printk("Phase 3b: hdstacks: paddr=0x%lx vaddr=%p pages=%lx",
-                (unsigned long)hd_pbase, (void*)(uint64_t)hd_vbase, (unsigned long)hd_pages);
+                (unsigned long)hd_pbase, (void*)(u64)hd_vbase, (unsigned long)hd_pages);
     return 0;
 }
 
@@ -270,7 +271,7 @@ static loc_code_t build_hdstacks(p3b_ctx& ctx, const char* name) {
 static loc_code_t build_phyaddr_window(p3b_ctx& ctx, const char* name) {
     phyaddr_t top = ctx.em->dram_top;
     if (top == 0) { init_printk("Phase 3b: dram_top is 0"); return SRC_LOC(); }
-    uint64_t  sz  = align_up(top, 0x40000000ULL);
+    u64  sz  = align_up(top, 0x40000000ULL);
     vaddr_t   v   = 0;
     if (kpart_map(ctx, name, 0, sz, KSPACE_RW_ACCESS, &v) != 0) return SRC_LOC();
     init_printk("Phase 3b: high_window(kern): [0,%p) at %p (init window=%p 不切换)",
@@ -287,7 +288,7 @@ static loc_code_t build_phyaddr_window(p3b_ctx& ctx, const char* name) {
 // 此时照常登记 0 值标量。
 static loc_code_t build_xsdt(p3b_ctx& ctx, const char* name) {
     (void)ctx;   // 数据源是 Phase 1a 的全局，不再经 em 传递
-    uint64_t* copy = new uint64_t(g_init_xsdt_pbase);
+    u64* copy = new u64(g_init_xsdt_pbase);
     if (!copy) return SRC_LOC();
     if (!asset_reg_add(name, copy)) {
         init_printk("Phase 3b: asset dup: xsdt_pbase");
@@ -312,7 +313,7 @@ static const struct {
     { asset_names::phyaddr_window,  build_phyaddr_window },
     { asset_names::xsdt_pbase,      build_xsdt },
 };
-static constexpr uint64_t k_p3b_asset_count =
+static constexpr u64 k_p3b_asset_count =
     sizeof(k_p3b_assets) / sizeof(k_p3b_assets[0]);
 
 // ============================================================================
@@ -358,7 +359,7 @@ loc_code_t phase_3b(mmu_root* kernel_root, mmu_partition* kernel_partition,
 
     // ---- 集中注册：.rodata 表驱动，逐资产生产 + 登记 ----
     p3b_ctx ctx = { kernel_root, kernel_partition, header, em, &iv };
-    for (uint64_t i = 0; i < k_p3b_asset_count; i++) {
+    for (u64 i = 0; i < k_p3b_asset_count; i++) {
         loc_code_t rc = k_p3b_assets[i].build(ctx, k_p3b_assets[i].name);
         if (rc != 0) return rc;
     }

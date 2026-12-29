@@ -17,7 +17,7 @@
  *     chunk 的 pin 由 ummu_chunk_map / ummu_chunk_put 按既有契约消费。
  * ════════════════════════════════════════════════════════════════════════ */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <cerrno>
 
 #include "memory/memory_base.h"         /* pgaccess */
@@ -44,11 +44,11 @@ struct process;
 struct ummu_faultin_req {
     AddressSpace*   as       = nullptr;
     content_host_t* host     = nullptr;
-    uint64_t        vbase    = 0;
-    uint64_t        bytes    = 0;
-    uint64_t        host_off = 0;
-    uint64_t        vend     = 0;
-    uint64_t        vaddr    = 0;
+    u64        vbase    = 0;
+    u64        bytes    = 0;
+    u64        host_off = 0;
+    u64        vend     = 0;
+    u64        vaddr    = 0;
     pgaccess        prot{};
     bool            write_fault = false;
 };
@@ -99,4 +99,4 @@ int ummu_faultin_page(const ummu_faultin_req* req,
  * 并发口径：host 用 ummu_host_get 保活，interval 生命周期租约覆盖校验到
  * faultin 完成；munmap 会先标记/摘树，再等租约清零后撤 PTE。因此补页不会在
  * teardown 之后留下迟到的 PTE，也不新增锁、不改锁序。 */
-int ummu_ensure_page(process* p, uint64_t vaddr, bool for_write);
+int ummu_ensure_page(process* p, u64 vaddr, bool for_write);

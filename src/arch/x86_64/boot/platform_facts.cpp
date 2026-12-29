@@ -8,6 +8,7 @@
  * 打印是**硬编码的无条件行为**：机器身份/内存形态是任何时候都该在日志里的
  * 事实，不设配置开关，也不受 panic.mvp 等测试分支影响（调用点在它们之前）。
  */
+#include "abi/base_types.h"
 #include "boot/platform_facts.h"
 
 #include "abi/asset_names.h"
@@ -24,25 +25,25 @@ boot_salt_t g_boot_salt;
 bool        g_boot_salt_ok = false;
 
 // ── 认领一条 blob：尺寸不符则放弃（保持零值）。资产视图只读，无 deal。 ──
-void take_blob(const char* name, void* dst, uint32_t bytes)
+void take_blob(const char* name, void* dst, u32 bytes)
 {
     const asset_view_entry* e = asset_find(name);
     if (e == nullptr) return;
 
-    if (e->data != nullptr && e->desc_size == (uint16_t)bytes) {
-        const uint8_t* s = reinterpret_cast<const uint8_t*>(e->data);
-        uint8_t*       d = reinterpret_cast<uint8_t*>(dst);
-        for (uint32_t i = 0; i < bytes; ++i) d[i] = s[i];
+    if (e->data != nullptr && e->desc_size == (u16)bytes) {
+        const u8* s = reinterpret_cast<const u8*>(e->data);
+        u8*       d = reinterpret_cast<u8*>(dst);
+        for (u32 i = 0; i < bytes; ++i) d[i] = s[i];
     }
 }
 
-void take_u64(const char* name, uint64_t* dst)
+void take_u64(const char* name, u64* dst)
 {
     const asset_view_entry* e = asset_find(name);
     if (e == nullptr) return;
 
-    if (e->data != nullptr && e->desc_size == sizeof(uint64_t))
-        *dst = *reinterpret_cast<const uint64_t*>(e->data);
+    if (e->data != nullptr && e->desc_size == sizeof(u64))
+        *dst = *reinterpret_cast<const u64*>(e->data);
 }
 
 // ── 枚举名解码：唯一实现在 abi/platform_facts.h（init / kernel 共用一张表）──
@@ -68,13 +69,13 @@ void take_all()
     take_u64(asset_names::dram_max_capacity, &f->dram_max_capacity_kb);
     take_u64(asset_names::dram_slot_count,   &f->dram_slot_count);
 
-    for (uint32_t i = 0; i < DRAM_MODULE_COUNT; ++i) {
+    for (u32 i = 0; i < DRAM_MODULE_COUNT; ++i) {
         take_blob(asset_names::dram_module[i], &f->dram_module[i], DRAM_MODULE_BYTES);
         if ((f->dram_module[i].flags & DRAM_MODULE_FLAG_PRESENT) != 0)
-            f->dram_module_count = (uint8_t)(i + 1);
+            f->dram_module_count = (u8)(i + 1);
     }
 
-    take_blob(asset_names::boot_salt, &g_boot_salt, (uint32_t)sizeof(boot_salt_t));
+    take_blob(asset_names::boot_salt, &g_boot_salt, (u32)sizeof(boot_salt_t));
     g_boot_salt_ok = boot_salt_is_usable(&g_boot_salt);
 }
 
@@ -88,7 +89,7 @@ void print_all()
         return;
     }
 
-    const uint64_t v = g_cache.smbios_version;
+    const u64 v = g_cache.smbios_version;
     init_printk("[platform] smbios=%lu.%lu.%lu flags=0x%lx",
                 (unsigned long)((v >> 16) & 0xFFu),
                 (unsigned long)((v >> 8) & 0xFFu),
@@ -101,7 +102,7 @@ void print_all()
                 f->machine_vendor, f->machine_model, f->machine_version);
     init_printk("[platform] sys sku=\"%s\" sn=\"%s\"", f->machine_sku, f->machine_serial);
 
-    const uint8_t* u = f->machine_uuid;
+    const u8* u = f->machine_uuid;
     init_printk("[platform] uuid=%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x"
                 "-%02x%02x%02x%02x%02x%02x",
                 (unsigned)u[3], (unsigned)u[2], (unsigned)u[1], (unsigned)u[0],
@@ -119,7 +120,7 @@ void print_all()
                 (unsigned)f->dram_module_count,
                 ((g_cache.smbios_flags & SMBIOS_FLAG_MODULES_TRUNCATED) != 0) ? " (truncated)" : "");
 
-    for (uint32_t i = 0; i < DRAM_MODULE_COUNT; ++i) {
+    for (u32 i = 0; i < DRAM_MODULE_COUNT; ++i) {
         const dram_module_t* m = &f->dram_module[i];
         if ((m->flags & DRAM_MODULE_FLAG_PRESENT) == 0) continue;
 

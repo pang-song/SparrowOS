@@ -1,4 +1,5 @@
 #pragma once
+#include "abi/base_types.h"
 #include "memory/memory_base.h"
 #include "abi/kernel_identity.h"   // kernel_identity_t（v11：转储 note 的镜像身份）
 #include "abi/boot_salt.h"         // boot_salt_t（v12：启动盐，panic 转储名）
@@ -7,7 +8,7 @@
 // panic BBS（big blackboard / 黑板）—— init.elf 预建、kernel 填遗言、panic.elf 消费。
 // magic：panic.elf 入口自校验（mismatch = 不可信，fail-closed 停机）。
 // version：布局版本；改字段顺序/含义必须 +1。
-constexpr uint64_t PANIC_BBS_MAGIC   = 0x50414E4943424253ULL;   // "PANICBBS"
+constexpr u64 PANIC_BBS_MAGIC   = 0x50414E4943424253ULL;   // "PANICBBS"
 // v2：新增 kernel_dot_matrix_width_base / cell_matrix_arena（屏幕与字库交接）。
 // v3：低半恒等窗由 init 铺满可 dump RAM；交接 mem_map 条目数、free 区间描述符
 //     与纯洁物理视图（panic 世界据此重建页框账本）。
@@ -43,7 +44,7 @@ constexpr uint64_t PANIC_BBS_MAGIC   = 0x50414E4943424253ULL;   // "PANICBBS"
 //      原样搬进来；panic / kernel 转储时再原样搬进 SPARROW note 的
 //      `kernel_id` 字段。谁都不许自己"重新算一次"：这三处一旦分叉，事后就
 //      没法判断是哪一环在说谎。
-constexpr uint32_t PANIC_BBS_VERSION = 12;
+constexpr u32 PANIC_BBS_VERSION = 12;
 
 // 页框账本的空闲区间描述符。与 page_frame_state_mgr 的内部 interval 同形，
 // 但**只保留 panic 侧需要的字段**：
@@ -53,9 +54,9 @@ constexpr uint32_t PANIC_BBS_VERSION = 12;
 //   pure_idx           该区间对应纯物理视图的下标（panic 侧做交叉校验）
 struct interval_t {
     phyaddr_t base;               // 经全局 phymem_segments 解析（纯洁视图逐字拷贝）
-    uint64_t numof4kbpgs;
-    uint64_t baseidx_in_memmap;
-    uint64_t pure_idx;
+    u64 numof4kbpgs;
+    u64 baseidx_in_memmap;
+    u64 pure_idx;
 };
 
 // mem_view_flags 位定义。
@@ -67,21 +68,21 @@ struct interval_t {
 //                panic 可以重建页框账本并分配页。
 //   MMU        : panic_partition_* 已填好（锚点槽 / arena / 台账导出 / CRC），
 //                panic 可以复用 kernel_mmu 的 mmu_root/mmu_partition 重建 P4。
-constexpr uint32_t PANIC_MEM_VIEW_LOW_WINDOW = 1u << 0;
-constexpr uint32_t PANIC_MEM_VIEW_LEDGER     = 1u << 1;
-constexpr uint32_t PANIC_MEM_VIEW_MMU        = 1u << 2;
+constexpr u32 PANIC_MEM_VIEW_LOW_WINDOW = 1u << 0;
+constexpr u32 PANIC_MEM_VIEW_LEDGER     = 1u << 1;
+constexpr u32 PANIC_MEM_VIEW_MMU        = 1u << 2;
 
 // panic_partition_flags 位定义（v6）。
 //   SEALED : init 侧 P4 在预铺完成后已 seal()；panic 重建后同样 seal()，
 //            运行期新增映射一律走"另开分区/临时窗口"，不回写这张成品表。
-constexpr uint32_t PANIC_PARTITION_SEALED = 1u << 0;
+constexpr u32 PANIC_PARTITION_SEALED = 1u << 0;
 struct panic_bbs_t{//这是一个由init.elf分配并准备，填写绝大部分字段的数据结构，占一个4k页，并且在pages_arr里面必须以一个专门的类型占地
-    uint64_t magic;                 ///< PANIC_BBS_MAGIC
-    uint32_t version;               ///< PANIC_BBS_VERSION
-    uint32_t logical_processor_count;
-    uint32_t whistle_blowser_x2apic_id;
-    uint32_t pages_arr_segs_count;
-    uint32_t COM1_port_addr;//0~0xffff有效，大于等于0x10000无效
+    u64 magic;                 ///< PANIC_BBS_MAGIC
+    u32 version;               ///< PANIC_BBS_VERSION
+    u32 logical_processor_count;
+    u32 whistle_blowser_x2apic_id;
+    u32 pages_arr_segs_count;
+    u32 COM1_port_addr;//0~0xffff有效，大于等于0x10000无效
     // kernel.elf 四段物理区间：下标 = abi/sparrowos_vmcore.h 的 SPARROWOS_KSEG_*
     //（TEXT/DATA/RODATA/BSS）。init Phase 4 从资产树查表填写；panic 转储时
     // 原样搬进 SPARROW note 的 kintervals，让外部解析器能最小找到内核。
@@ -101,14 +102,14 @@ struct panic_bbs_t{//这是一个由init.elf分配并准备，填写绝大部分
                                     ///< 自己在 MMU 就绪后建、在 entry.asm 里切过去，
                                     ///< 不需要 init 预知（见 Docs/Panic/panic_postmortem_arch_draft.md §4）。
     // ── v3：页框账本 / 物理访问窗交接（全部排在 panic_stack_top 之后）──
-    uint64_t  pages_arr_entries;    ///< mem_map 条目数（1B/页，见 pages_arr_base）
-    uint64_t  phymem_segments_off;  ///< 纯物理视图数组在本 bbs 页内的字节偏移
-    uint32_t  phymem_segments_count;///< 纯物理视图条目数（0 = 不可用）
-    uint32_t  mem_view_flags;       ///< PANIC_MEM_VIEW_* 位；物理访问窗是否可读的依据
-    uint64_t  dram_top;             ///< 可 dump RAM 的物理上界（窗的物理侧 [0, dram_top)）
+    u64  pages_arr_entries;    ///< mem_map 条目数（1B/页，见 pages_arr_base）
+    u64  phymem_segments_off;  ///< 纯物理视图数组在本 bbs 页内的字节偏移
+    u32  phymem_segments_count;///< 纯物理视图条目数（0 = 不可用）
+    u32  mem_view_flags;       ///< PANIC_MEM_VIEW_* 位；物理访问窗是否可读的依据
+    u64  dram_top;             ///< 可 dump RAM 的物理上界（窗的物理侧 [0, dram_top)）
     phyaddr_t GS_complex_base;      ///< GS 复合体物理基址
     phyaddr_t pages_arr_base;
-    uint64_t segs_descriptor_off;//指向interval_t的数组，偏移是基于头部的偏移
+    u64 segs_descriptor_off;//指向interval_t的数组，偏移是基于头部的偏移
     bootinfo_graphic_info_t screen;
     vm_interval gop;//init.elf得事先映射好
     phyaddr_t kernel_dot_matrix_base;//通过物理地址借用kernel.elf的.rodata里面塞进去的字符点阵文件
@@ -121,17 +122,17 @@ struct panic_bbs_t{//这是一个由init.elf分配并准备，填写绝大部分
     //   adopt 根(panic_table_root) → mark_foreign(256,511) → claim 同名槽
     //   → 逐条 adopt 台账 → set_arena → seal
     // 页表页/窗口由 panic 平台回调提供（panic_pmem + bbs 物理窗）。
-    uint16_t  panic_partition_slot_lo;      ///< P4 锚点下界（PML4 槽号，闭区间）
-    uint16_t  panic_partition_slot_hi;      ///< P4 锚点上界（PML4 槽号，闭区间）
-    uint32_t  panic_partition_flags;        ///< PANIC_PARTITION_* 位
-    uint32_t  panic_partition_entries;      ///< 导出台账条目数
-    uint32_t  panic_partition_ledger_off;   ///< vm_interval[] 在本 bbs 页内的字节偏移
-    uint32_t  panic_partition_reserved;
+    u16  panic_partition_slot_lo;      ///< P4 锚点下界（PML4 槽号，闭区间）
+    u16  panic_partition_slot_hi;      ///< P4 锚点上界（PML4 槽号，闭区间）
+    u32  panic_partition_flags;        ///< PANIC_PARTITION_* 位
+    u32  panic_partition_entries;      ///< 导出台账条目数
+    u32  panic_partition_ledger_off;   ///< vm_interval[] 在本 bbs 页内的字节偏移
+    u32  panic_partition_reserved;
     vaddr_t   panic_partition_arena_base;   ///< P4 arena 起点（4K 对齐）
     vaddr_t   panic_partition_arena_limit;  ///< P4 arena 上界（exclusive）
     // 台账指纹（FNV-1a 64，覆盖 panic_partition_entries 条 vm_interval 的原始字节）。
     // panic 侧重建后重算并比对：相等 = 两边台账逐字节一致（验收用）。
-    uint64_t  panic_partition_ledger_crc;
+    u64  panic_partition_ledger_crc;
     // ── v7：HPET MMIO 物理基址（panic 只读时间源之一）──
     // ACPI HPET 表的 Base_Address，4K 对齐；0 = init 没找到 HPET 表。
     // 语义是"init 已按 UC 映射并启用过的那颗 HPET"：panic 只读 GCAP_ID /
@@ -151,8 +152,8 @@ struct panic_bbs_t{//这是一个由init.elf分配并准备，填写绝大部分
     // panic 用与 init/kernel 同一套 blob_parser + boot_cfg_core 解析，不再接收
     // 任何已解析结果（v9 的二进制卷 UUID 已删除）。
     phyaddr_t boot_cfg_pa;
-    uint32_t  boot_cfg_size;
-    uint32_t  boot_cfg_reserved;   // 对齐保留，写 0
+    u32  boot_cfg_size;
+    u32  boot_cfg_reserved;   // 对齐保留，写 0
     // ── v11：kernel.elf 镜像身份（phase_3a 资产原样搬入）──
     // 语义：**这是 init 加载的那份 kernel.elf 的自述**，不是转储者现算的。
     // 全零 / kernel_identity_is_usable() 为假 = 未知（老 init 或资产缺失）。

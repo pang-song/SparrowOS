@@ -4,6 +4,7 @@
  * 原样搬迁自 private_file.cpp（C1 纯移动，C2 行为等价重构降嵌套）。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include "abi/base_types.h"
 #include "private_file_internal.h"
 
 using namespace private_file_detail;
@@ -11,33 +12,33 @@ using namespace private_file_detail;
 namespace {
 
 struct pf_premap_range {
-    uint64_t scan_lo;
-    uint64_t scan_hi;
-    uint64_t source_off;
-    uint64_t eff_bytes;
-    uint64_t full_file;
+    u64 scan_lo;
+    u64 scan_hi;
+    u64 source_off;
+    u64 eff_bytes;
+    u64 full_file;
 };
 
 struct pf_premap_slot {
-    uint64_t pf_off;
-    uint64_t vbase;
-    uint64_t vend;
+    u64 pf_off;
+    u64 vbase;
+    u64 vend;
     pgaccess prot;
 };
 
 /* 单页资格：resident order=0 整页、落在扫描区间与 [0, eff_bytes/file_bytes) 内。 */
-bool pf_premap_eligible(const chunk* sc, uint64_t c_off,
+bool pf_premap_eligible(const chunk* sc, u64 c_off,
                         const pf_premap_range& rg)
 {
     if (sc == nullptr || sc->state() != ummu::chunk_state::resident ||
         sc->real_address == 0 || sc->order() != 0) {
         return false;
     }
-    const uint64_t c_lo = c_off;
-    const uint64_t c_hi =
+    const u64 c_lo = c_off;
+    const u64 c_hi =
         (c_lo > UINT64_MAX - kPageSize) ? UINT64_MAX : c_lo + kPageSize;
     if (c_lo < rg.scan_lo || c_hi > rg.scan_hi) return false;
-    const uint64_t pf_off = c_lo - rg.source_off;
+    const u64 pf_off = c_lo - rg.source_off;
     return pf_off <= rg.eff_bytes - kPageSize &&
            pf_off <= rg.full_file - kPageSize;
 }
@@ -46,8 +47,8 @@ bool pf_premap_eligible(const chunk* sc, uint64_t c_off,
 void pf_premap_map_one(private_file_t* pf, AddressSpace* as, chunk* alias,
                        const pf_premap_slot& slot)
 {
-    const uint64_t phys = chunk_phys_base(*alias);
-    const uint64_t va = slot.vbase + slot.pf_off;
+    const u64 phys = chunk_phys_base(*alias);
+    const u64 va = slot.vbase + slot.pf_off;
     if (phys == 0 || va < slot.vbase || va > slot.vend ||
         slot.vend - va < kPageSize) {
         ummu_chunk_put(&pf->host, alias, 0);
@@ -84,9 +85,9 @@ int vfs_private_premap_resident(private_file_t* pf,
                                 const vfs_premap_window& win, pgaccess prot)
 {
     AddressSpace* const as = win.as;
-    const uint64_t vbase = win.vbase;
-    const uint64_t bytes = win.bytes;
-    const uint64_t vend = win.vend;
+    const u64 vbase = win.vbase;
+    const u64 bytes = win.bytes;
+    const u64 vend = win.vend;
     if (pf == nullptr || as == nullptr ||
         pf->host.klass != CONTENT_PRIVATE_FILE ||
         pf->source_inode == nullptr || bytes == 0 ||
@@ -95,34 +96,34 @@ int vfs_private_premap_resident(private_file_t* pf,
         return -EINVAL;
     }
 
-    uint64_t eff_bytes = bytes;
+    u64 eff_bytes = bytes;
     if (eff_bytes > pf->host.window_size) eff_bytes = pf->host.window_size;
     if (eff_bytes > vend - vbase) eff_bytes = vend - vbase;
     if (eff_bytes < kPageSize) return 0;
 
-    const uint64_t full_file = pf->file_bytes & ~kPageMask;
-    uint64_t hi_off = full_file < eff_bytes ? full_file : eff_bytes;
+    const u64 full_file = pf->file_bytes & ~kPageMask;
+    u64 hi_off = full_file < eff_bytes ? full_file : eff_bytes;
     if (hi_off < kPageSize) return 0;
 
     inode_t* src = pf->source_inode;
-    uint64_t src_size = 0;
+    u64 src_size = 0;
     {
         spinlock_interrupt_about_guard ig(src->i_lock);
         src_size = src->i_size;
     }
-    const uint64_t src_avail =
+    const u64 src_avail =
         (src_size > pf->source_off) ? (src_size - pf->source_off) : 0;
     if (hi_off > (src_avail & ~kPageMask)) hi_off = src_avail & ~kPageMask;
     if (hi_off < kPageSize) return 0;
 
-    const uint64_t scan_lo = pf->source_off;
-    const uint64_t scan_hi = pf->source_off + hi_off;
+    const u64 scan_lo = pf->source_off;
+    const u64 scan_hi = pf->source_off + hi_off;
     const pf_premap_range rg{scan_lo, scan_hi, pf->source_off, eff_bytes,
                              full_file};
-    constexpr uint32_t kBatch = 32;
+    constexpr u32 kBatch = 32;
     ummu_resident_snap snaps[kBatch];
-    uint64_t cursor = scan_lo;
-    uint64_t last_cursor = 0;
+    u64 cursor = scan_lo;
+    u64 last_cursor = 0;
 
     for (;;) {
         const int n = ummu_host_scan_resident(
@@ -130,10 +131,10 @@ int vfs_private_premap_resident(private_file_t* pf,
         if (n < 0) return n;
         if (n == 0) break;
 
-        for (uint32_t i = 0; i < static_cast<uint32_t>(n); ++i) {
+        for (u32 i = 0; i < static_cast<u32>(n); ++i) {
             chunk* sc = snaps[i].c;   /* 已 pin，本路径必须消费一次 */
             chunk* alias = nullptr;
-            uint64_t pf_off = 0;
+            u64 pf_off = 0;
             const bool eligible = pf_premap_eligible(sc, snaps[i].off, rg);
             if (eligible) {
                 pf_off = snaps[i].off - pf->source_off;

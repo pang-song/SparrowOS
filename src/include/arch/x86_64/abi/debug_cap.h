@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 
 // ════════════════════════════════════════════════════════════════
 // debug_cap —— 调试桥能力探测（"当前 QEMU 是不是带补丁、有哪些能力？"）
@@ -29,16 +29,16 @@
 // ⚠️ 端口号与位定义必须与 QEMU 补丁【逐字一致】（两端不得各自复现）。
 // ════════════════════════════════════════════════════════════════
 
-constexpr uint16_t DEBUG_CAP_PORT = 0x0F8;   // 只读能力端口（32-bit 位图）
+constexpr u16 DEBUG_CAP_PORT = 0x0F8;   // 只读能力端口（32-bit 位图）
 
-constexpr uint32_t DEBUG_CAP_ABSENT      = 0xFFFFFFFFu;  // 无设备时的读回值（全 1）
-constexpr uint32_t DEBUG_CAP_PRESENT_BIT = 1u << 0;      // 恒 0（区别于全 1）
-constexpr uint32_t DEBUG_CAP_F_MAGICBP   = 1u << 1;      // bit1：魔法断点能力
+constexpr u32 DEBUG_CAP_ABSENT      = 0xFFFFFFFFu;  // 无设备时的读回值（全 1）
+constexpr u32 DEBUG_CAP_PRESENT_BIT = 1u << 0;      // 恒 0（区别于全 1）
+constexpr u32 DEBUG_CAP_F_MAGICBP   = 1u << 1;      // bit1：魔法断点能力
 
 struct debug_cap_t
 {
     bool     present;   // 设备在：bit0==0（≙ 非全 1）
-    uint32_t raw;       // 原始 32 位能力位图（上层可查其它位）
+    u32 raw;       // 原始 32 位能力位图（上层可查其它位）
 };
 
 // 一次性探测（幂等、带缓存；首次会 inl(0x0F8) 一次）。

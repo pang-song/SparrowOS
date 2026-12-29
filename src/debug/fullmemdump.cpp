@@ -18,6 +18,7 @@
  * hex"的命名细节，不是跨模块共享语义；sink 那边有自己的同形实现（日志名
  * 用），两份都只服务于各自的名字格式。
  */
+#include "abi/base_types.h"
 #include "util/fullmemdump.h"
 
 #include "memory/memory_base.h"                  // phymem_segment / mem_type_is_dumpable_ram
@@ -132,83 +133,83 @@
 namespace {
 
 /// 一次性读 TSC；非 x86 宿主（只有自测会碰到）退化为 0（靠其它盐项区分）。
-inline uint64_t fmd_rdtsc()
+inline u64 fmd_rdtsc()
 {
 #if defined(__x86_64__) || defined(__i386__)
-    return (uint64_t)__builtin_ia32_rdtsc();
+    return (u64)__builtin_ia32_rdtsc();
 #else
     return 0;
 #endif
 }
 
 /// 64 位值 → 16 位小写 hex（freestanding：没有 snprintf）
-void fmd_hex16(uint64_t v, char out[16])
+void fmd_hex16(u64 v, char out[16])
 {
     static const char digits[17] = "0123456789abcdef";
-    for (uint32_t i = 0; i < 16; ++i) out[15 - i] = digits[(v >> (i * 4)) & 0xF];
+    for (u32 i = 0; i < 16; ++i) out[15 - i] = digits[(v >> (i * 4)) & 0xF];
 }
 
 /* ── ELF 常量与盘上结构（x86_64 / LSB） ── */
-constexpr uint16_t fmd_et_core   = 4;    ///< ET_CORE
-constexpr uint16_t fmd_em_x86_64 = 62;   ///< EM_X86_64
-constexpr uint32_t fmd_pt_load   = 1;    ///< PT_LOAD
-constexpr uint32_t fmd_pt_note   = 4;    ///< PT_NOTE
+constexpr u16 fmd_et_core   = 4;    ///< ET_CORE
+constexpr u16 fmd_em_x86_64 = 62;   ///< EM_X86_64
+constexpr u32 fmd_pt_load   = 1;    ///< PT_LOAD
+constexpr u32 fmd_pt_note   = 4;    ///< PT_NOTE
 
-constexpr uint32_t fmd_ehdr_bytes = 64;
-constexpr uint32_t fmd_phdr_bytes = 56;
-constexpr uint32_t fmd_nhdr_bytes = 12;
+constexpr u32 fmd_ehdr_bytes = 64;
+constexpr u32 fmd_phdr_bytes = 56;
+constexpr u32 fmd_nhdr_bytes = 12;
 /* note 的 owner / desc 尺寸 / type 全部来自 abi/sparrowos_vmcore.h —— 宿主
  * 解析工具读同一份常量，本地不再出现第二处字面量。 */
-constexpr uint32_t fmd_note_name_bytes = SPARROWOS_VMCORE_NOTE_OWNER_BYTES;   ///< "SPARROW\0" = 8
-constexpr uint32_t fmd_note_desc_bytes = sizeof(SparrowOS_note_struct_t);   ///< 288（v2）
-constexpr uint32_t fmd_note_raw_bytes  = fmd_nhdr_bytes + fmd_note_name_bytes +
+constexpr u32 fmd_note_name_bytes = SPARROWOS_VMCORE_NOTE_OWNER_BYTES;   ///< "SPARROW\0" = 8
+constexpr u32 fmd_note_desc_bytes = sizeof(SparrowOS_note_struct_t);   ///< 288（v2）
+constexpr u32 fmd_note_raw_bytes  = fmd_nhdr_bytes + fmd_note_name_bytes +
                                          fmd_note_desc_bytes;   ///< 196（天然 4B 对齐）
 
-constexpr uint64_t fmd_chunk_bytes    = 1ULL << 20;    ///< 单次 pwrite 1MiB
-constexpr uint64_t fmd_progress_bytes = 256ULL << 20;  ///< 进度日志步长
+constexpr u64 fmd_chunk_bytes    = 1ULL << 20;    ///< 单次 pwrite 1MiB
+constexpr u64 fmd_progress_bytes = 256ULL << 20;  ///< 进度日志步长
 
-constexpr uint32_t fmd_name_cap      = DENTRY_INLINE_NAME_MAX;  ///< 40
-constexpr uint32_t fmd_name_attempts = 8;
+constexpr u32 fmd_name_cap      = DENTRY_INLINE_NAME_MAX;  ///< 40
+constexpr u32 fmd_name_attempts = 8;
 
 /* 私有 note type（abi 常量，与宿主解析工具同源）。不能写 1——ELF 的
  * note type=1 在 CORE 命名空间是 NT_PRSTATUS，gdb 会按寄存器结构解析并
  * 因为 desc 形状不对而拒绝整个 core。 */
-constexpr uint32_t fmd_note_type    = SPARROWOS_VMCORE_NOTE_TYPE;  ///< "SPMD"
+constexpr u32 fmd_note_type    = SPARROWOS_VMCORE_NOTE_TYPE;  ///< "SPMD"
 
 struct fmd_ehdr {
-    uint8_t  ident[16];
-    uint16_t type;
-    uint16_t machine;
-    uint32_t version;
-    uint64_t entry;
-    uint64_t phoff;
-    uint64_t shoff;
-    uint32_t flags;
-    uint16_t ehsize;
-    uint16_t phentsize;
-    uint16_t phnum;
-    uint16_t shentsize;
-    uint16_t shnum;
-    uint16_t shstrndx;
+    u8  ident[16];
+    u16 type;
+    u16 machine;
+    u32 version;
+    u64 entry;
+    u64 phoff;
+    u64 shoff;
+    u32 flags;
+    u16 ehsize;
+    u16 phentsize;
+    u16 phnum;
+    u16 shentsize;
+    u16 shnum;
+    u16 shstrndx;
 };
 static_assert(sizeof(fmd_ehdr) == 64, "fmd_ehdr 必须 64B");
 
 struct fmd_phdr {
-    uint32_t type;
-    uint32_t flags;
-    uint64_t offset;
-    uint64_t vaddr;
-    uint64_t paddr;
-    uint64_t filesz;
-    uint64_t memsz;
-    uint64_t align;
+    u32 type;
+    u32 flags;
+    u64 offset;
+    u64 vaddr;
+    u64 paddr;
+    u64 filesz;
+    u64 memsz;
+    u64 align;
 };
 static_assert(sizeof(fmd_phdr) == 56, "fmd_phdr 必须 56B");
 
 struct fmd_nhdr {
-    uint32_t namesz;
-    uint32_t descsz;
-    uint32_t type;
+    u32 namesz;
+    u32 descsz;
+    u32 type;
 };
 static_assert(sizeof(fmd_nhdr) == 12, "fmd_nhdr 必须 12B");
 
@@ -216,7 +217,7 @@ static_assert(sizeof(fmd_nhdr) == 12, "fmd_nhdr 必须 12B");
  * 盘上解析共用同一份布局；尺寸 static_assert 在那里）。本文件只负责把
  * nhdr ‖ "SPARROW\0" ‖ desc 拼成 ELF note 字节流。 */
 
-inline uint64_t fmd_align_up(uint64_t v, uint64_t a)
+inline u64 fmd_align_up(u64 v, u64 a)
 {
     return (v + (a - 1)) & ~(a - 1);
 }
@@ -256,9 +257,9 @@ const char* fmd_type_name(PHY_MEM_TYPE t)
 }
 
 /// PA → 本世界主窗口里的 CPU VA。base 由调用方给（三世界各自不同）。
-inline const uint8_t* fmd_pa_ptr(vaddr_t base, uint64_t pa)
+inline const u8* fmd_pa_ptr(vaddr_t base, u64 pa)
 {
-    return reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(base + pa));
+    return reinterpret_cast<const u8*>(static_cast<uintptr_t>(base + pa));
 }
 
 char g_fmd_name[fmd_name_cap + 1];   ///< 自动名缓冲（单线程世界，静态足够）
@@ -273,10 +274,10 @@ void fmd_log(fullmemdump_info_t* pkt, const char* fmt, ...)
         char line[192];
         va_list ap;
         va_start(ap, fmt);
-        const uint64_t packed = klog::vprintkv2(fmt, ap, line, sizeof(line));
+        const u64 packed = klog::vprintkv2(fmt, ap, line, sizeof(line));
         va_end(ap);
-        uint32_t n = (uint32_t)(packed & 0xFFFFFFFFull);
-        if (n >= sizeof(line)) n = (uint32_t)sizeof(line) - 1;
+        u32 n = (u32)(packed & 0xFFFFFFFFull);
+        if (n >= sizeof(line)) n = (u32)sizeof(line) - 1;
         line[n] = '\0';
         pkt->log_line(pkt->log_ctx, line);
         return;
@@ -287,23 +288,23 @@ void fmd_log(fullmemdump_info_t* pkt, const char* fmt, ...)
     /* platform_log 自己的格式串是可变参数入口：这里用 vprintkv2 先落成一行，
      * 再交给平台，避免把 va_list 继续往下传（平台钩子只有 printf 形态）。 */
     char line[192];
-    const uint64_t packed = klog::vprintkv2(fmt, ap, line, sizeof(line));
+    const u64 packed = klog::vprintkv2(fmt, ap, line, sizeof(line));
     va_end(ap);
-    uint32_t n = (uint32_t)(packed & 0xFFFFFFFFull);
-    if (n >= sizeof(line)) n = (uint32_t)sizeof(line) - 1;
+    u32 n = (u32)(packed & 0xFFFFFFFFull);
+    if (n >= sizeof(line)) n = (u32)sizeof(line) - 1;
     line[n] = '\0';
     rfs::platform_log("%s", line);
 }
 
 struct fmd_salt_mix {
-    uint64_t tsc;
-    uint64_t segs;
-    uint64_t data_bytes;
-    uint64_t top;
-    uint64_t attempt;
+    u64 tsc;
+    u64 segs;
+    u64 data_bytes;
+    u64 top;
+    u64 attempt;
 };
 
-uint64_t fmd_salt(uint64_t segs, uint64_t data_bytes, uint64_t top, uint32_t attempt)
+u64 fmd_salt(u64 segs, u64 data_bytes, u64 top, u32 attempt)
 {
     fmd_salt_mix mix{};
     mix.tsc        = fmd_rdtsc();
@@ -314,9 +315,9 @@ uint64_t fmd_salt(uint64_t segs, uint64_t data_bytes, uint64_t top, uint32_t att
     return rfs::xxh64_seed0(&mix, sizeof(mix));
 }
 
-uint32_t fmd_strlen(const char* s)
+u32 fmd_strlen(const char* s)
 {
-    uint32_t n = 0;
+    u32 n = 0;
     while (s[n] != '\0') ++n;
     return n;
 }
@@ -329,32 +330,32 @@ uint32_t fmd_strlen(const char* s)
  *   "sparrowOS_full_mem"（18）→ 14 hex → 40B
  * @return 0 = 前缀太长（放不下 8 位盐 + 后缀）
  */
-uint32_t fmd_name_hex_digits(const char* prefix, const char* suffix)
+u32 fmd_name_hex_digits(const char* prefix, const char* suffix)
 {
-    const uint32_t plen = fmd_strlen(prefix);
-    const uint32_t slen = fmd_strlen(suffix);
-    constexpr uint32_t min_hex    = 8;
+    const u32 plen = fmd_strlen(prefix);
+    const u32 slen = fmd_strlen(suffix);
+    constexpr u32 min_hex    = 8;
     if (plen + 1 + min_hex + slen > fmd_name_cap) return 0;
-    uint32_t hex = fmd_name_cap - plen - 1 - slen;
+    u32 hex = fmd_name_cap - plen - 1 - slen;
     if (hex > 16) hex = 16;
     return hex;
 }
 
-void fmd_make_name(uint64_t salt, const char* prefix, uint32_t hex_digits,
+void fmd_make_name(u64 salt, const char* prefix, u32 hex_digits,
                    const char* suffix, char out[fmd_name_cap + 1])
 {
-    uint32_t n = 0;
+    u32 n = 0;
     while (prefix[n] != '\0') { out[n] = prefix[n]; ++n; }
     out[n++] = '_';
 
     char hex[16];
     fmd_hex16(salt, hex);
-    const uint32_t skip = 16 - hex_digits;   /* 取低 hex_digits 位（盐的熵在低位） */
-    for (uint32_t i = 0; i < hex_digits; ++i) out[n + i] = hex[skip + i];
+    const u32 skip = 16 - hex_digits;   /* 取低 hex_digits 位（盐的熵在低位） */
+    for (u32 i = 0; i < hex_digits; ++i) out[n + i] = hex[skip + i];
     n += hex_digits;
 
-    const uint32_t slen = fmd_strlen(suffix);
-    for (uint32_t i = 0; i < slen; ++i) out[n + i] = suffix[i];
+    const u32 slen = fmd_strlen(suffix);
+    for (u32 i = 0; i < slen; ++i) out[n + i] = suffix[i];
     n += slen;
     out[n] = '\0';
 }
@@ -365,41 +366,41 @@ void fmd_make_name(uint64_t salt, const char* prefix, uint32_t hex_digits,
  * 与 fmd_make_name 的区别：盐由调用方给定（boot_salt_t::text），不内部算 hash、
  * 不定宽 hex；撞名的 +1 由调用方在传入前用 boot_salt_b32_plus 做过。
  */
-uint32_t fmd_make_name_text(const char* prefix, const char* salt,
+u32 fmd_make_name_text(const char* prefix, const char* salt,
                             const char* suffix, char out[fmd_name_cap + 1])
 {
-    const uint32_t plen = fmd_strlen(prefix);
-    const uint32_t slen = fmd_strlen(salt);
-    const uint32_t xlen = fmd_strlen(suffix);
+    const u32 plen = fmd_strlen(prefix);
+    const u32 slen = fmd_strlen(salt);
+    const u32 xlen = fmd_strlen(suffix);
     if (plen + 1 + slen + xlen > fmd_name_cap) return 0;
 
-    uint32_t n = 0;
-    for (uint32_t i = 0; i < plen; ++i) out[n++] = prefix[i];
+    u32 n = 0;
+    for (u32 i = 0; i < plen; ++i) out[n++] = prefix[i];
     out[n++] = '_';
-    for (uint32_t i = 0; i < slen; ++i) out[n++] = salt[i];
-    for (uint32_t i = 0; i < xlen; ++i) out[n++] = suffix[i];
+    for (u32 i = 0; i < slen; ++i) out[n++] = salt[i];
+    for (u32 i = 0; i < xlen; ++i) out[n++] = suffix[i];
     out[n] = '\0';
     return n;
 }
 
 bool fmd_pwrite(ravenfs_entity_t* fs, living_file_t f,
-                const void* buf, uint64_t len, uint64_t off)
+                const void* buf, u64 len, u64 off)
 {
     if (len == 0) return true;
-    return fs->pwrite(f, buf, len, off) == (int64_t)len;
+    return fs->pwrite(f, buf, len, off) == (i64)len;
 }
 
 
 } // namespace
 
-void fullmemdump_measure(const phymem_segment* view, uint64_t count,
+void fullmemdump_measure(const phymem_segment* view, u64 count,
                          fullmemdump_measure_t* out)
 {
     if (out == nullptr) return;
     *out = fullmemdump_measure_t{};
     if (view == nullptr) return;
 
-    for (uint64_t i = 0; i < count; ++i) {
+    for (u64 i = 0; i < count; ++i) {
         const phymem_segment& s = view[i];
         if (!fmd_ram_type(s.type) || s.size == 0) { ++out->skipped; continue; }
         if (s.start > ~0ULL - s.size || out->data_bytes > ~0ULL - s.size) {
@@ -409,7 +410,7 @@ void fullmemdump_measure(const phymem_segment* view, uint64_t count,
         }
         ++out->segs;
         out->data_bytes += s.size;
-        const uint64_t end = s.start + s.size;
+        const u64 end = s.start + s.size;
         if (end > out->top) out->top = end;
     }
 }
@@ -435,11 +436,11 @@ int fullmemdump(fullmemdump_info_t* pkt)
     }
 
     /* ── 1. 段选择：白名单 + 溢出/段数防御 ── */
-    uint32_t nsegs = 0;
-    uint64_t data_bytes = 0;
-    uint64_t top = 0;
-    uint64_t skipped = 0;
-    for (uint64_t i = 0; i < pkt->segs_count; ++i) {
+    u32 nsegs = 0;
+    u64 data_bytes = 0;
+    u64 top = 0;
+    u64 skipped = 0;
+    for (u64 i = 0; i < pkt->segs_count; ++i) {
         const phymem_segment& s = pkt->pure_view[i];
         if (!fmd_ram_type(s.type) || s.size == 0) { ++skipped; continue; }
         if (s.start > ~0ULL - s.size) {
@@ -450,7 +451,7 @@ int fullmemdump(fullmemdump_info_t* pkt)
             fmd_log(pkt, "fullmemdump: 总字节溢出");
             return -RC_ERR_STATE;
         }
-        const uint64_t end = s.start + s.size;
+        const u64 end = s.start + s.size;
         ++nsegs;
         data_bytes += s.size;
         if (end > top) top = end;
@@ -459,27 +460,27 @@ int fullmemdump(fullmemdump_info_t* pkt)
         fmd_log(pkt, "fullmemdump: 没有可 dump 的 RAM 段");
         return -RC_ERR_STATE;
     }
-    if ((uint64_t)nsegs + 1 > 0xFFFF) {
+    if ((u64)nsegs + 1 > 0xFFFF) {
         fmd_log(pkt, "fullmemdump: 段数 %u 超过 e_phnum 上限", (unsigned)nsegs);
         return -RC_ERR_STATE;
     }
 
     /* ── 2. ELF 布局 ── */
-    const uint32_t phnum = nsegs + 1;                 /* PT_NOTE + N×PT_LOAD */
-    const uint64_t note_off = fmd_ehdr_bytes + (uint64_t)phnum * fmd_phdr_bytes;
+    const u32 phnum = nsegs + 1;                 /* PT_NOTE + N×PT_LOAD */
+    const u64 note_off = fmd_ehdr_bytes + (u64)phnum * fmd_phdr_bytes;
     /* 注意：notes 之间只能按 4B 对齐，且 **PT_NOTE 的 p_filesz 必须恰好等于
      * 所有 note 的长度和**——尾部再塞 4B 零填充会让 BFD/gdb 把残留的 4B 当成
      * 半个 nhdr，直接判 "not a core dump"（宿主实测）。data_off 因此只保证
      * 4B 对齐（ELF 不要求 p_offset 8B 对齐；p_align=0）。 */
-    const uint64_t caller_pad = fmd_align_up(pkt->notes_bytes, 4);
-    const uint64_t our_note_off = note_off + caller_pad;
-    const uint64_t note_total = caller_pad + fmd_note_raw_bytes;
-    const uint64_t data_off = note_off + note_total;
-    if (data_bytes > (uint64_t)INT64_MAX - data_off) {
+    const u64 caller_pad = fmd_align_up(pkt->notes_bytes, 4);
+    const u64 our_note_off = note_off + caller_pad;
+    const u64 note_total = caller_pad + fmd_note_raw_bytes;
+    const u64 data_off = note_off + note_total;
+    if (data_bytes > (u64)INT64_MAX - data_off) {
         fmd_log(pkt, "fullmemdump: dump 超过 INT64_MAX");
         return -RC_ERR_STATE;
     }
-    const uint64_t total_bytes = data_off + data_bytes;
+    const u64 total_bytes = data_off + data_bytes;
 
     /* ── 3. 选名 + 建文件（自动名撞旧文件换盐重试）── */
     const bool caller_named = (pkt->name != nullptr && pkt->name[0] != '\0');
@@ -488,7 +489,7 @@ int fullmemdump(fullmemdump_info_t* pkt)
                              ? pkt->name_prefix : "memdump";
     const char* suffix = (pkt->name_suffix != nullptr && pkt->name_suffix[0] != '\0')
                              ? pkt->name_suffix : ".vmcore";
-    uint32_t name_hex = 0;
+    u32 name_hex = 0;
     const bool use_text_salt = (!caller_named &&
                                 pkt->salt_text != nullptr && pkt->salt_text[0] != '\0');
     if (!caller_named && !use_text_salt) {
@@ -500,23 +501,23 @@ int fullmemdump(fullmemdump_info_t* pkt)
         }
     }
     if (caller_named) {
-        uint32_t n = 0;
+        u32 n = 0;
         while (name[n] != '\0') ++n;
         if (n > fmd_name_cap) {
             fmd_log(pkt, "fullmemdump: 指定名超过 %uB", (unsigned)fmd_name_cap);
             return -RC_ERR_NAME_LEN;
         }
-        const uint32_t p = (name[0] == '/') ? 1u : 0u;
+        const u32 p = (name[0] == '/') ? 1u : 0u;
         if (name[p] == '\0') return -RC_ERR_NAME_INVALID;
-        for (uint32_t i = p; i < n; ++i) {
+        for (u32 i = p; i < n; ++i) {
             if (name[i] == '/') return -RC_ERR_NAME_INVALID;
         }
     }
 
     living_file_t f{};
     bool adopted = false;
-    const uint32_t attempts = caller_named ? 1u : fmd_name_attempts;
-    for (uint32_t attempt = 0; attempt < attempts; ++attempt) {
+    const u32 attempts = caller_named ? 1u : fmd_name_attempts;
+    for (u32 attempt = 0; attempt < attempts; ++attempt) {
         if (!caller_named) {
             if (use_text_salt) {
                 /* 启动盐：Panic_<salt+attempt>.vmcore —— 撞名只动盐，长度不变。 */
@@ -538,7 +539,7 @@ int fullmemdump(fullmemdump_info_t* pkt)
             fmd_log(pkt, "fullmemdump: open(%s) 失败 err=%d", name, f.err);
             return (f.err < 0) ? f.err : -RC_ERR_STATE;
         }
-        const int64_t sz = pkt->fs->lseek(f, 0, ravenfs_entity_t::seek_end);
+        const i64 sz = pkt->fs->lseek(f, 0, ravenfs_entity_t::seek_end);
         if (sz < 0) {
             fmd_log(pkt, "fullmemdump: lseek(%s) 失败 rc=%ld", name, (long)sz);
             (void)pkt->fs->close(f);
@@ -585,8 +586,8 @@ int fullmemdump(fullmemdump_info_t* pkt)
                       (unsigned long)(data_bytes >> 20), (unsigned long)top,
                       (unsigned)phnum);
     {
-        uint32_t k = 0;
-        for (uint64_t i = 0; i < pkt->segs_count; ++i) {
+        u32 k = 0;
+        for (u64 i = 0; i < pkt->segs_count; ++i) {
             const phymem_segment& s = pkt->pure_view[i];
             if (!fmd_ram_type(s.type) || s.size == 0) continue;
             fmd_log(pkt, "fullmemdump: seg[%u] pa=0x%lx len=0x%lx type=%s",
@@ -598,7 +599,7 @@ int fullmemdump(fullmemdump_info_t* pkt)
 
     /* ── 4. ELF 头 + 程序头 ── */
     fmd_ehdr eh{};
-    static const uint8_t ident[16] = {0x7f, 'E', 'L', 'F', 2, 1, 1, 0,
+    static const u8 ident[16] = {0x7f, 'E', 'L', 'F', 2, 1, 1, 0,
                                       0, 0, 0, 0, 0, 0, 0, 0};
     __builtin_memcpy(eh.ident, ident, sizeof(ident));
     eh.type      = fmd_et_core;
@@ -610,7 +611,7 @@ int fullmemdump(fullmemdump_info_t* pkt)
     eh.flags     = 0;
     eh.ehsize    = fmd_ehdr_bytes;
     eh.phentsize = fmd_phdr_bytes;
-    eh.phnum     = (uint16_t)phnum;
+    eh.phnum     = (u16)phnum;
     eh.shentsize = 0;
     eh.shnum     = 0;
     eh.shstrndx  = 0;
@@ -618,7 +619,7 @@ int fullmemdump(fullmemdump_info_t* pkt)
     if (!fmd_pwrite(pkt->fs, f, &eh, sizeof(eh), 0))
         return close_fail(-RC_ERR_IO, "写 ELF 头");
 
-    uint64_t ph_off = fmd_ehdr_bytes;
+    u64 ph_off = fmd_ehdr_bytes;
     fmd_phdr ph{};
     ph.type   = fmd_pt_note;
     ph.flags  = 0;
@@ -632,8 +633,8 @@ int fullmemdump(fullmemdump_info_t* pkt)
         return close_fail(-RC_ERR_IO, "写 NOTE phdr");
     ph_off += sizeof(ph);
 
-    uint64_t cursor = data_off;
-    for (uint64_t i = 0; i < pkt->segs_count; ++i) {
+    u64 cursor = data_off;
+    for (u64 i = 0; i < pkt->segs_count; ++i) {
         const phymem_segment& s = pkt->pure_view[i];
         if (!fmd_ram_type(s.type) || s.size == 0) continue;
 
@@ -661,17 +662,17 @@ int fullmemdump(fullmemdump_info_t* pkt)
             return close_fail(-RC_ERR_IO, "写调用方 notes");
     }
     if (caller_pad != pkt->notes_bytes) {
-        static const uint8_t zeros[8] = {};
-        const uint64_t pad = caller_pad - pkt->notes_bytes;
+        static const u8 zeros[8] = {};
+        const u64 pad = caller_pad - pkt->notes_bytes;
         if (!fmd_pwrite(pkt->fs, f, zeros, pad, note_off + pkt->notes_bytes))
             return close_fail(-RC_ERR_IO, "写 notes 对齐");
     }
     {
-        static const uint8_t zeros[64] = {};
-        uint64_t left = fmd_note_raw_bytes;
-        uint64_t at   = our_note_off;
+        static const u8 zeros[64] = {};
+        u64 left = fmd_note_raw_bytes;
+        u64 at   = our_note_off;
         while (left != 0) {
-            const uint64_t n = (left < sizeof(zeros)) ? left : sizeof(zeros);
+            const u64 n = (left < sizeof(zeros)) ? left : sizeof(zeros);
             if (!fmd_pwrite(pkt->fs, f, zeros, n, at))
                 return close_fail(-RC_ERR_IO, "清零 note 区");
             at   += n;
@@ -685,19 +686,19 @@ int fullmemdump(fullmemdump_info_t* pkt)
     fmd_time_point_t t0{};
     if (pkt->time_fn != nullptr) pkt->time_fn(&t0);
 
-    uint64_t off = data_off;
-    uint64_t done_total = 0;
-    uint64_t next_log = fmd_progress_bytes;
-    for (uint64_t i = 0; i < pkt->segs_count; ++i) {
+    u64 off = data_off;
+    u64 done_total = 0;
+    u64 next_log = fmd_progress_bytes;
+    for (u64 i = 0; i < pkt->segs_count; ++i) {
         const phymem_segment& s = pkt->pure_view[i];
         if (!fmd_ram_type(s.type) || s.size == 0) continue;
 
-        const uint8_t* src = fmd_pa_ptr(pkt->phyaddr_access_window_base, s.start);
-        uint64_t done = 0;
+        const u8* src = fmd_pa_ptr(pkt->phyaddr_access_window_base, s.start);
+        u64 done = 0;
         while (done < s.size) {
             /* 独立线程的停止点：1 MiB 粒度足够（一次 pwrite 的实耗）。 */
             if (pkt->stop != nullptr &&
-                __atomic_load_n(const_cast<uint64_t*>(pkt->stop),
+                __atomic_load_n(const_cast<u64*>(pkt->stop),
                                 __ATOMIC_RELAXED) != 0) {
                 fmd_log(pkt, "fullmemdump: stop requested after %lu MiB"
                              "（文件保留，note 未写=不算完成）",
@@ -707,7 +708,7 @@ int fullmemdump(fullmemdump_info_t* pkt)
                 return -RC_ERR_STATE;
             }
 
-            uint64_t chunk = s.size - done;
+            u64 chunk = s.size - done;
             if (chunk > fmd_chunk_bytes) chunk = fmd_chunk_bytes;
 
             if (!fmd_pwrite(pkt->fs, f, src + done, chunk, off + done)) {
@@ -750,7 +751,7 @@ int fullmemdump(fullmemdump_info_t* pkt)
 
         if (pkt->os_note != nullptr) *pkt->os_note = nd;   /* 回填给调用方打日志 */
 
-        uint8_t note[fmd_note_raw_bytes];
+        u8 note[fmd_note_raw_bytes];
         __builtin_memset(note, 0, sizeof(note));
         fmd_nhdr nh{};
         nh.namesz = fmd_note_name_bytes;
@@ -769,11 +770,11 @@ int fullmemdump(fullmemdump_info_t* pkt)
         {
             char hex[2 * KERNEL_BUILD_ID_MAX + 1];
             char* p = hex;
-            const uint32_t n = (nd.kernel_id.build_id_len > KERNEL_BUILD_ID_MAX)
+            const u32 n = (nd.kernel_id.build_id_len > KERNEL_BUILD_ID_MAX)
                                    ? KERNEL_BUILD_ID_MAX
                                    : nd.kernel_id.build_id_len;
             static const char k_digits[] = "0123456789abcdef";
-            for (uint32_t i = 0; i < n; ++i) {
+            for (u32 i = 0; i < n; ++i) {
                 *p++ = k_digits[(nd.kernel_id.build_id[i] >> 4) & 0xF];
                 *p++ = k_digits[nd.kernel_id.build_id[i] & 0xF];
             }

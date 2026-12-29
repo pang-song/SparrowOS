@@ -1,5 +1,5 @@
 #pragma once
-#include "stdint.h"
+#include "abi/base_types.h"
 #include "arch/x86_64/core_hardwares/primitive_gop_types.h"
 
 // init.elf 文本控制台：直接复用 kernel/panic 共用的打印层
@@ -14,19 +14,19 @@ public:
     static bool Init(
         const GlobalBasicGraphicInfoType* metainf,
         uintptr_t fb_vaddr,
-        uint32_t font_color,
-        uint32_t background_color
+        u32 font_color,
+        u32 background_color
     );
 
     static bool Ready();
     static void PutChar(char ch);
-    static void PutString(const char* s, uint64_t len);
+    static void PutString(const char* s, u64 len);
     static void Clear();
 
 private:
     static shell_screen_t* screen;
     static Vec2i cursor;
-    static uint32_t font_color;
-    static uint32_t background_color;
+    static u32 font_color;
+    static u32 background_color;
     static bool ready;
 };

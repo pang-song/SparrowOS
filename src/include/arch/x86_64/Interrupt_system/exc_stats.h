@@ -16,23 +16,23 @@
  *       不做事务语义。
  * ════════════════════════════════════════════════════════════════════════ */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 namespace excstats {
 
 /* 架构异常向量：0..31（IDT 固定区）。32 以上属于软中断/IPI/外部中断，
  * 不计入「硬件异常」口径（硬件中断递送见 gs_complex_t::out_interrupt_count）。 */
-inline constexpr uint32_t VECTOR_COUNT = 32;
+inline constexpr u32 VECTOR_COUNT = 32;
 
 /* 异常入口调用：vec 必须 < VECTOR_COUNT（越界静默丢弃，不 panic）。 */
-void count(uint8_t vec, bool from_user);
+void count(u8 vec, bool from_user);
 
 /* 用户态异常斩杀：写 last_* 现场并自增 user_kills。 */
-void record_user_kill(uint64_t tid, uint8_t vec, uint64_t errcode,
-                      uint64_t rip, uint64_t cr2);
+void record_user_kill(u64 tid, u8 vec, u64 errcode,
+                      u64 rip, u64 cr2);
 
 /* 向量号 → 短名（excstat 打印用；未知返回 "?"）。 */
-const char* vector_name(uint8_t vec);
+const char* vector_name(u8 vec);
 
 /* 清零全部 CPU 的异常计数（诊断用；并发异常可能丢一两条，可接受）。
  * 只清 gs_complex_t::exc_stats，不碰硬件中断计数 out_interrupt_count。 */

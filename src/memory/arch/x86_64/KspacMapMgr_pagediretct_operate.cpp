@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "memory/AddresSpace.h"
 #include "memory/memory_base.h"
 #include "memory/all_pages_arr.h"
@@ -32,7 +33,7 @@ static inline KspacePageTableStatisitcs* kpt_stat_for_current_cpu()
     if (kspace_pagetable_statistics == nullptr || logical_processor_count == 0) {
         return nullptr;
     }
-    uint32_t pid = fast_get_processor_id();
+    u32 pid = fast_get_processor_id();
     if (pid >= logical_processor_count) {
         pid = pid % logical_processor_count;
     }
@@ -43,7 +44,7 @@ void invalidate_tlb_by_vaddr(vaddr_t vaddr){
     asm volatile("invlpg (%0)" ::"r"(vaddr) : "memory");
 }
 PageTableEntryUnion *KspacePageTable::kspaceUPpdpt;
-alignas(4096) uint64_t kspace_up_half[256*512];
+alignas(4096) u64 kspace_up_half[256*512];
 shared_inval_VMentry_info_t shared_inval_kspace_VMentry_info;
 int KspacePageTable::Init()
 {
@@ -65,7 +66,7 @@ void nonleaf_pgtbentry_flagsset(PageTableEntryUnion&entry){//内核态的是全�
 int KspacePageTable::_4lv_pte_4KB_entries_set(
     phyaddr_t phybase,
     vaddr_t vaddr_base,
-    uint16_t count,
+    u16 count,
     pgaccess access
     )
 {//暂时只有(is_phypgsmgr_enabled==false）的逻辑
@@ -81,16 +82,16 @@ int KspacePageTable::_4lv_pte_4KB_entries_set(
 return -EINVAL;
     }
 
-    uint64_t highoffset = vaddr_base - PAGELV4_KSPACE_BASE;
+    u64 highoffset = vaddr_base - PAGELV4_KSPACE_BASE;
     
     // 使用常量替代魔法数字，提高可读性
-    const uint32_t PDPT_INDEX_BITS = 17;
-    const uint32_t PD_INDEX_BITS = 9;
-    const uint32_t PT_INDEX_BITS = 9;
+    const u32 PDPT_INDEX_BITS = 17;
+    const u32 PD_INDEX_BITS = 9;
+    const u32 PT_INDEX_BITS = 9;
 
-    uint32_t pdpte_index = (highoffset >> 30) & ((1 << PDPT_INDEX_BITS) - 1);
-    uint16_t pde_index = (highoffset >> 21) & ((1 << PD_INDEX_BITS) - 1);
-    uint16_t pte_index = (highoffset >> 12) & ((1 << PT_INDEX_BITS) - 1);
+    u32 pdpte_index = (highoffset >> 30) & ((1 << PDPT_INDEX_BITS) - 1);
+    u16 pde_index = (highoffset >> 21) & ((1 << PD_INDEX_BITS) - 1);
+    u16 pte_index = (highoffset >> 12) & ((1 << PT_INDEX_BITS) - 1);
 
     // ------------------------------------------------------------------
     // 前置条件硬校验：一次 set 不得跨页目录（PT）边界
@@ -107,7 +108,7 @@ return -EINVAL;
     // 产出跨 PT 的 4K run，enable_VMentry 负责按 PT 边界切块）；
     // 这里把违约变成响亮的 FAIL，让越界永远无法静默写飞。
     // ------------------------------------------------------------------
-    if ((uint32_t)pte_index + (uint32_t)count > 512) [[unlikely]] {
+    if ((u32)pte_index + (u32)count > 512) [[unlikely]] {
 return -ERANGE;
     }
     // 同一类前置条件：4K 条目的虚拟基址必须 4K 对齐。否则 pte_index 被
@@ -132,7 +133,7 @@ return -EIO;
         pdpte.pdpte.PD_addr = pd_phyaddr >> 12;
     }
     phyaddr_t pde_loacte_phyaddr = (pdpte.pdpte.PD_addr << 12) +sizeof(PageTableEntryUnion) * pde_index;
-    uint64_t pderaw = PHYACC_READU64(pde_loacte_phyaddr);
+    u64 pderaw = PHYACC_READU64(pde_loacte_phyaddr);
     PageTableEntryUnion pde = {
         .raw = pderaw
     };
@@ -167,7 +168,7 @@ return -EIO;
     template_entry.pte.PCD = idx.PCD;
     template_entry.pte.PWT = idx.PWT;
     PageTableEntryUnion* pte_arr = (PageTableEntryUnion*)PHYACC_VA(pte_phybase);
-    for (uint16_t i = 0; i < count; i++) {
+    for (u16 i = 0; i < count; i++) {
         pte_arr[pte_index + i].raw = template_entry.raw + phybase + i * _4KB_SIZE;
     }
 
@@ -181,9 +182,9 @@ void KspacePageTable::invalidate_seg()
         stat->invalidate_tlb_count++;
     }
     interrupt_guard g;
-    constexpr uint32_t _4KB_SIZE = 0x1000;
-    constexpr uint32_t _2MB_SIZE = 1ULL << 21;
-    constexpr uint32_t _1GB_SIZE = 1ULL << 30;
+    constexpr u32 _4KB_SIZE = 0x1000;
+    constexpr u32 _2MB_SIZE = 1ULL << 21;
+    constexpr u32 _1GB_SIZE = 1ULL << 30;
     if (shared_inval_kspace_VMentry_info.is_package_valid == false) {
         pr_err("[KERNEL] invalid_kspace_VMentry_handler: stared_inval_kspace_VMentry_info is invalid\n");
         panic_v2(nullptr,
@@ -191,7 +192,7 @@ void KspacePageTable::invalidate_seg()
             -EINVAL);
     }
     
-    for (uint8_t i = 0; i < 5; i++) {
+    for (u8 i = 0; i < 5; i++) {
         seg_to_pages_info_pakage_t::pages_info_t& entry = 
             shared_inval_kspace_VMentry_info.info_package.entryies[i];
             
@@ -200,19 +201,19 @@ void KspacePageTable::invalidate_seg()
             
         switch (entry.page_size_in_byte) {
             case _4KB_SIZE:
-                for (uint32_t j = 0; j < entry.num_of_pages; j++) {
+                for (u32 j = 0; j < entry.num_of_pages; j++) {
                     invalidate_tlb_by_vaddr(entry.vbase + j * _4KB_SIZE);
                 }
                 break;
                 
             case _2MB_SIZE: 
-                for (uint32_t j =0; j < entry.num_of_pages; j++) {
+                for (u32 j =0; j < entry.num_of_pages; j++) {
                     invalidate_tlb_by_vaddr(entry.vbase + j * _2MB_SIZE);
                 }
                 break;
                 
             case _1GB_SIZE:
-                for (uint32_t j = 0; j < entry.num_of_pages; j++) {
+                for (u32 j = 0; j < entry.num_of_pages; j++) {
                     invalidate_tlb_by_vaddr(entry.vbase + j * _1GB_SIZE);
                 }
                 break;
@@ -234,34 +235,34 @@ void KspacePageTable::invalidate_seg()
 /* ===================================================================
  * remote_invalidate_seg — IPI v3 远端 TLB 失效执行函数
  * ===================================================================
- * 签名符合 returnable_ipi_send/fly_ipi_send 要求的 uint64_t func(void* ptr)
+ * 签名符合 returnable_ipi_send/fly_ipi_send 要求的 u64 func(void* ptr)
  * 接收 seg_to_pages_info_pakage_t*，逐条目 invlpg，不依赖全局共享状态。
  * 运行在 IPI handler 上下文中（IF=0），无需 interrupt_guard。
  * 返回 0=成功, 1=无效包, 2=无效页大小
  */
-extern "C" uint64_t remote_invalidate_seg(void* ptr)
+extern "C" u64 remote_invalidate_seg(void* ptr)
 {
     auto* pkg = (seg_to_pages_info_pakage_t*)ptr;
     if (!pkg)
         return 1;
 
-    uint64_t ret = 0;
-    for (uint8_t i = 0; i < 5; i++) {
+    u64 ret = 0;
+    for (u8 i = 0; i < 5; i++) {
         auto& e = pkg->entryies[i];
         if (e.page_size_in_byte == 0 || e.num_of_pages == 0)
             continue;
 
         switch (e.page_size_in_byte) {
             case 0x1000:  // 4KB
-                for (uint32_t j = 0; j < e.num_of_pages; j++)
+                for (u32 j = 0; j < e.num_of_pages; j++)
                     asm volatile("invlpg (%0)" : : "r"(e.vbase + j * 0x1000) : "memory");
                 break;
             case (1ULL << 21):  // 2MB
-                for (uint32_t j = 0; j < e.num_of_pages; j++)
+                for (u32 j = 0; j < e.num_of_pages; j++)
                     asm volatile("invlpg (%0)" : : "r"(e.vbase + j * (1ULL << 21)) : "memory");
                 break;
             case (1ULL << 30):  // 1GB
-                for (uint32_t j = 0; j < e.num_of_pages; j++)
+                for (u32 j = 0; j < e.num_of_pages; j++)
                     asm volatile("invlpg (%0)" : : "r"(e.vbase + j * (1ULL << 30)) : "memory");
                 break;
             default:
@@ -280,7 +281,7 @@ extern "C" uint64_t remote_invalidate_seg(void* ptr)
 int KspacePageTable::_4lv_pde_2MB_entries_set(
                                                 phyaddr_t phybase,
                                                   vaddr_t vaddr_base,
-                                                  uint16_t count,
+                                                  u16 count,
                                                   pgaccess access
                                                   )
 {//暂时只有(is_phypgsmgr_enabled==false）的逻辑
@@ -305,14 +306,14 @@ return -ERANGE;
 return -EINVAL;
     }
 
-    uint64_t highoffset = vaddr_base - PAGELV4_KSPACE_BASE;
+    u64 highoffset = vaddr_base - PAGELV4_KSPACE_BASE;
     
     // 使用常量替代魔法数字，提高可读性
-    const uint32_t PDPT_INDEX_BITS = 17;
-    const uint32_t PD_INDEX_BITS = 9;
+    const u32 PDPT_INDEX_BITS = 17;
+    const u32 PD_INDEX_BITS = 9;
 
-    uint32_t pdpte_index = (highoffset >> 30) & ((1ULL << PDPT_INDEX_BITS) - 1);
-    uint16_t pde_index = (highoffset >> 21) & ((1 << PD_INDEX_BITS) - 1);
+    u32 pdpte_index = (highoffset >> 30) & ((1ULL << PDPT_INDEX_BITS) - 1);
+    u16 pde_index = (highoffset >> 21) & ((1 << PD_INDEX_BITS) - 1);
 
     // 检查是否跨越PDPT边界
     if (pde_index + count > 512) [[unlikely]] {
@@ -355,7 +356,7 @@ return -EIO;
     template_entry.pde2MB.EXECUTE_DENY = !access.is_executable;
 
     PageTableEntryUnion* pd_arr = (PageTableEntryUnion*)PHYACC_VA(pd_phyaddr);
-    for (uint16_t i = 0; i < count; i++) {
+    for (u16 i = 0; i < count; i++) {
         template_entry.pde2MB._2mb_Addr = ((phybase >> 21) + i) & ((1ULL << 27) - 1);
         pd_arr[pde_index + i].raw = template_entry.raw;
     }
@@ -368,7 +369,7 @@ return 0;
 // ====================================================================
 int KspacePageTable::_4lv_pdpte_1GB_entries_set(phyaddr_t phybase,
                                                     vaddr_t vaddr_base,
-                                                    uint16_t count,
+                                                    u16 count,
                                                     pgaccess access)
 {
     KspacePageTableStatisitcs* stat = kpt_stat_for_current_cpu();
@@ -385,12 +386,12 @@ return -EINVAL;
 return -EINVAL; // 1GB 对齐
     }
 
-    uint64_t highoffset = vaddr_base - PAGELV4_KSPACE_BASE;
-    uint32_t pdpt_index = (highoffset >> 30) & ((1ULL << 17) - 1);  // 256×512 合并表索引
-    uint16_t start_idx  = (highoffset >> 30) & 0x1FF;               // 在该 PDPTE 表内的起始偏移
+    u64 highoffset = vaddr_base - PAGELV4_KSPACE_BASE;
+    u32 pdpt_index = (highoffset >> 30) & ((1ULL << 17) - 1);  // 256×512 合并表索引
+    u16 start_idx  = (highoffset >> 30) & 0x1FF;               // 在该 PDPTE 表内的起始偏移
     cache_table_idx_struct_t idx = cache_strategy_to_idx(access.cache_strategy);
 
-    for (uint16_t i = 0; i < count; i++) {
+    for (u16 i = 0; i < count; i++) {
         PageTableEntryUnion& entry = kspaceUPpdpt[pdpt_index + i];
         if (entry.raw & PageTableEntry::P_MASK) [[unlikely]] {
 return -EIO;
@@ -410,7 +411,7 @@ return -EIO;
 return 0;
 }
 
-int KspacePageTable::_4lv_pte_4KB_entries_clear(vaddr_t vaddr_base, uint16_t count)
+int KspacePageTable::_4lv_pte_4KB_entries_clear(vaddr_t vaddr_base, u16 count)
 {
     KspacePageTableStatisitcs* stat = kpt_stat_for_current_cpu();
     if (stat) {
@@ -423,10 +424,10 @@ int KspacePageTable::_4lv_pte_4KB_entries_clear(vaddr_t vaddr_base, uint16_t cou
 return -EINVAL;
     }
 
-    uint64_t highoffset = vaddr_base - PAGELV4_KSPACE_BASE;
-    uint32_t pdpte_index = (highoffset >> 30) & ((1 << 17) - 1);
-    uint16_t pde_index = (highoffset >> 21) & ((1 << 9) - 1);
-    uint16_t pte_index = (highoffset >> 12) & ((1 << 9) - 1);
+    u64 highoffset = vaddr_base - PAGELV4_KSPACE_BASE;
+    u32 pdpte_index = (highoffset >> 30) & ((1 << 17) - 1);
+    u16 pde_index = (highoffset >> 21) & ((1 << 9) - 1);
+    u16 pte_index = (highoffset >> 12) & ((1 << 9) - 1);
 
     if (pte_index + count > 512) {
 return -ERANGE;
@@ -444,10 +445,10 @@ return -EIO;
     }
 
     // 修复位运算优先级问题：使用括号确保正确的运算顺序
-    uint64_t pd_addr = pdpte.pdpte.PD_addr;
-    uint64_t pde_offset = sizeof(PageTableEntryUnion) * pde_index;
-    uint64_t pde_address = (pd_addr << 12) + pde_offset;
-    uint64_t pderaw = PHYACC_READU64(pde_address);
+    u64 pd_addr = pdpte.pdpte.PD_addr;
+    u64 pde_offset = sizeof(PageTableEntryUnion) * pde_index;
+    u64 pde_address = (pd_addr << 12) + pde_offset;
+    u64 pderaw = PHYACC_READU64(pde_address);
     
     if (!(pderaw & PageTableEntry::P_MASK)) {
 return -EIO;
@@ -463,13 +464,13 @@ return -EIO;
     // 清除指定范围 PTE：整段 rep stosq 清零，再逐项 invlpg
     PageTableEntryUnion* pt_arr = (PageTableEntryUnion*)PHYACC_VA(pt_phyaddr);
     ksetmem_64(&pt_arr[pte_index], 0, sizeof(PageTableEntryUnion) * count);
-    for (uint16_t i = 0; i < count; i++) {
+    for (u16 i = 0; i < count; i++) {
         invalidate_tlb_by_vaddr(vaddr_base + ((pte_index + i) << 12)); // 4KB 步长
     }
 
     // 检查整个 PT 是否全空（不限 may_full_del）
     bool is_full_del = true;
-    for (uint16_t i = 0; i < 512; i++) {
+    for (u16 i = 0; i < 512; i++) {
         if (pt_arr[i].raw & PageTableEntry::P_MASK) {
             is_full_del = false;
             break;
@@ -489,7 +490,7 @@ return 0;
 // 1GB 大页清除（PDPTE 级别）
 // 功能：直接清除 kspaceUPpdpt 中的 PDPTE 条目（无需下级页表）
 // ====================================================================
-int KspacePageTable::_4lv_pdpte_1GB_entries_clear(vaddr_t vaddr_base, uint16_t count)
+int KspacePageTable::_4lv_pdpte_1GB_entries_clear(vaddr_t vaddr_base, u16 count)
 {
     KspacePageTableStatisitcs* stat = kpt_stat_for_current_cpu();
     if (stat) {
@@ -505,15 +506,15 @@ return -EINVAL;
 return -EINVAL;
     }
 
-    uint64_t highoffset = vaddr_base - PAGELV4_KSPACE_BASE;
-    uint32_t pdpt_index = (highoffset >> 30) & ((1ULL << 17) - 1);  // 合并索引
-    uint16_t start_idx  = (highoffset >> 30) & 0x1FF;               // 在 512 项中的起始位置
+    u64 highoffset = vaddr_base - PAGELV4_KSPACE_BASE;
+    u32 pdpt_index = (highoffset >> 30) & ((1ULL << 17) - 1);  // 合并索引
+    u16 start_idx  = (highoffset >> 30) & 0x1FF;               // 在 512 项中的起始位置
 
     if (start_idx + count > 512) {
 return -ERANGE;
     }
 
-    for (uint16_t i = 0; i < count; i++) {
+    for (u16 i = 0; i < count; i++) {
         PageTableEntryUnion& entry = kspaceUPpdpt[pdpt_index + i];
         if (!(entry.raw & PageTableEntry::P_MASK)) {
             continue;  // 已空
@@ -524,7 +525,7 @@ return -EIO;
         entry.raw = 0;
         // 修复：原为 vaddr_base + ((pdpt_index + i) << 30)（pdpt_index 已是绝对合并索引，
         // 再乘 1GB 即 double-count → invlpg 打在野地址，本核 1GB TLB 项未按此刷新）。
-        invalidate_tlb_by_vaddr(vaddr_base + ((uint64_t)i << 30)); // 1GB 步长
+        invalidate_tlb_by_vaddr(vaddr_base + ((u64)i << 30)); // 1GB 步长
     }
 
     // 注意：1GB 页清除后不需要回收下级页表（因为 PS=1 时没有下级）
@@ -537,7 +538,7 @@ return 0;
 // 要求：不能跨 PDPT 边界（即一次最多清除 512 个 2MB 页，覆盖 1GB）
 // 功能：清除 PDE 条目 + 检测整个 PD 是否全空 → 回收 PD 页表 + 清上级 PDPTE
 // ====================================================================
-int KspacePageTable::_4lv_pde_2MB_entries_clear(vaddr_t vaddr_base, uint16_t count)
+int KspacePageTable::_4lv_pde_2MB_entries_clear(vaddr_t vaddr_base, u16 count)
 {
     KspacePageTableStatisitcs* stat = kpt_stat_for_current_cpu();
     if (stat) {
@@ -556,9 +557,9 @@ return -ERANGE;
 return -EINVAL;
     }
 
-    uint64_t highoffset = vaddr_base - PAGELV4_KSPACE_BASE;
-    uint32_t pdpt_index = (highoffset >> 30) & ((1ULL << 17) - 1);  // 合并 PDPT 索引
-    uint16_t pde_index  = (highoffset >> 21) & 0x1FF;               // 在 PD 内的起始索引
+    u64 highoffset = vaddr_base - PAGELV4_KSPACE_BASE;
+    u32 pdpt_index = (highoffset >> 30) & ((1ULL << 17) - 1);  // 合并 PDPT 索引
+    u16 pde_index  = (highoffset >> 21) & 0x1FF;               // 在 PD 内的起始索引
 
     if (pde_index + count > 512) [[unlikely]] {
 return -ERANGE;
@@ -577,8 +578,8 @@ return -EIO;
 
     // 清除指定范围的 2MB PDE 条目：先逐项校验，再整段 rep stosq 清零 + 逐项 invlpg
     PageTableEntryUnion* pd_arr = (PageTableEntryUnion*)PHYACC_VA(pd_phyaddr);
-    for (uint16_t i = 0; i < count; i++) {
-        uint64_t pde_value = pd_arr[pde_index + i].raw;
+    for (u16 i = 0; i < count; i++) {
+        u64 pde_value = pd_arr[pde_index + i].raw;
 
         if (!(pde_value & PageTableEntry::P_MASK)) {
             // 已经为空，继续（允许重复清除）
@@ -589,13 +590,13 @@ return -EIO;
         }
     }
     ksetmem_64(&pd_arr[pde_index], 0, sizeof(PageTableEntryUnion) * count);
-    for (uint16_t i = 0; i < count; i++) {
+    for (u16 i = 0; i < count; i++) {
         invalidate_tlb_by_vaddr(vaddr_base + ((pde_index + i) << 21)); // 2MB 步长
     }
 
     // 检查整个 PD 是否完全为空 → 回收 PD 页表页
     bool pd_empty = true;
-    for (uint16_t i = 0; i < 512; i++) {
+    for (u16 i = 0; i < 512; i++) {
         if (pd_arr[i].raw & PageTableEntry::P_MASK) {
             pd_empty = false;
             break;
@@ -614,14 +615,14 @@ return 0;
 int KspacePageTable::v_to_phyaddrtraslation_entry
 (vaddr_t vaddr, 
     PageTableEntryUnion &result, 
-    uint32_t &page_size)
+    u32 &page_size)
 {
 
     if(pglv_4_or_5){
-        uint64_t highoffset = vaddr - PAGELV4_KSPACE_BASE;
-        uint32_t pdpte_index = (highoffset >> 30) & ((1 << 17) - 1);
-        uint16_t pde_index = (highoffset >> 21) & ((1 << 9) - 1);
-        uint16_t pte_index = (highoffset >> 12) & ((1 << 9) - 1);
+        u64 highoffset = vaddr - PAGELV4_KSPACE_BASE;
+        u32 pdpte_index = (highoffset >> 30) & ((1 << 17) - 1);
+        u16 pde_index = (highoffset >> 21) & ((1 << 9) - 1);
+        u16 pte_index = (highoffset >> 12) & ((1 << 9) - 1);
         
         // 检查PDPTE
         PageTableEntryUnion& pdpte = kspaceUPpdpt[pdpte_index];
@@ -638,9 +639,9 @@ return 0;
         
         // 获取PD物理地址
         phyaddr_t pd_phyaddr = (pdpte.pdpte.PD_addr << 12) & PHYS_ADDR_MASK;
-        uint64_t pde_offset = sizeof(PageTableEntryUnion) * pde_index;
-        uint64_t pde_address = pd_phyaddr + pde_offset;
-        uint64_t pde_raw = PHYACC_READU64(pde_address);
+        u64 pde_offset = sizeof(PageTableEntryUnion) * pde_index;
+        u64 pde_address = pd_phyaddr + pde_offset;
+        u64 pde_raw = PHYACC_READU64(pde_address);
         
         // 检查PDE
         if (!(pde_raw & PageTableEntry::P_MASK)) {
@@ -658,9 +659,9 @@ return 0;
         
         // 获取PT物理地址
         phyaddr_t pt_phyaddr = (pde.pde.pt_addr << 12) & PHYS_ADDR_MASK;
-        uint64_t pte_offset = sizeof(PageTableEntryUnion) * pte_index;
-        uint64_t pte_address = pt_phyaddr + pte_offset;
-        uint64_t pte_raw = PHYACC_READU64(pte_address);
+        u64 pte_offset = sizeof(PageTableEntryUnion) * pte_index;
+        u64 pte_address = pt_phyaddr + pte_offset;
+        u64 pte_raw = PHYACC_READU64(pte_address);
         
         // 设置结果
         page_size = _4KB_SIZE;

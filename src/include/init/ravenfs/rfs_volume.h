@@ -21,7 +21,7 @@
  * 匹配判据：只比 volume UUID（magic/version 是前置条件）。GPT type GUID 只打
  * 日志，不参与命中 —— 与既有 find_ravenfs_uuid 的口径一致。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "init/core_hardwares/block_device.h"
 #include "init/core_hardwares/gpt.h"
 #include "init/core_hardwares/partition_device.h"
@@ -31,19 +31,19 @@ namespace rfs_volume {
 /// 调用方提供的 DMA scratch（物理连续，容量至少 64 KiB；实际只需 >= 一个 LBA）。
 struct scratch {
     void*    va = nullptr;
-    uint64_t pa = 0;
-    uint64_t bytes = 0;
+    u64 pa = 0;
+    u64 bytes = 0;
 };
 
 struct match {
     blk::device* device = nullptr;   ///< 命中视图（裸设备或分区）
     blk::device* raw = nullptr;      ///< 父裸设备（诊断用）
-    uint32_t part_index = 0;         ///< 0 = 整盘；否则 = GPT 项序号（1 基）
+    u32 part_index = 0;         ///< 0 = 整盘；否则 = GPT 项序号（1 基）
     bool     via_gpt = false;
-    uint32_t sb_version = 0;
-    uint32_t sb_block_size = 0;      ///< 设备逻辑块大小（512e / 4Kn）
-    uint64_t sb_total_blocks = 0;
-    uint64_t sb_world_base_lba = 0;
+    u32 sb_version = 0;
+    u32 sb_block_size = 0;      ///< 设备逻辑块大小（512e / 4Kn）
+    u64 sb_total_blocks = 0;
+    u64 sb_world_base_lba = 0;
 };
 
 /**
@@ -57,9 +57,9 @@ struct match {
  * @param out          命中详情；未命中时清零
  * @return 命中返回 out->device，未命中返回 nullptr（失败只降级，不 halt）
  */
-blk::device* find_in_device(blk::device& raw, const uint8_t want[16],
+blk::device* find_in_device(blk::device& raw, const u8 want[16],
                             const scratch& buf,
-                            blk::partition_device* parts, uint32_t part_count,
+                            blk::partition_device* parts, u32 part_count,
                             match* out);
 
 } // namespace rfs_volume

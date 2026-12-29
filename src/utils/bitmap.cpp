@@ -2,7 +2,7 @@
 #include "lib/Ktemplats.h"
 #include "util/OS_utils.h"
 #ifdef USER_MODE
-#include <cstdint>
+#include "abi/base_types.h"
 #include <cstring>
 #include <cstdlib>
 #endif
@@ -23,12 +23,12 @@ extern "C" int __popcountdi2(unsigned long x) {
 #include "memory/all_pages_arr.h"
 #include "memory/kpoolmemmgr.h"
 #endif
-void bitmap_t::bit_set(uint64_t bit_idx, bool value)
+void bitmap_t::bit_set(u64 bit_idx, bool value)
 {
     if (value)
     {
-        uint64_t u64_idx=bit_idx>>6;
-        uint64_t to_write=1ULL<<(bit_idx&63);
+        u64 u64_idx=bit_idx>>6;
+        u64 to_write=1ULL<<(bit_idx&63);
         bitmap[u64_idx] |= to_write;
     }
     else
@@ -37,14 +37,14 @@ void bitmap_t::bit_set(uint64_t bit_idx, bool value)
     }
 }
 
-bool bitmap_t::bit_get(uint64_t bit_idx)
+bool bitmap_t::bit_get(u64 bit_idx)
 {
     return bitmap[bit_idx>>6] & (1ULL << (bit_idx & 63));
 }
 
-void bitmap_t::bits_set(uint64_t start_bit_idx, uint64_t bit_count, bool value)
+void bitmap_t::bits_set(u64 start_bit_idx, u64 bit_count, bool value)
 {
-    uint64_t end_bit_idx = start_bit_idx + bit_count;
+    u64 end_bit_idx = start_bit_idx + bit_count;
     
     // 处理起始部分，直到下一个64位边界
     while((start_bit_idx < end_bit_idx) && ((start_bit_idx & 0x3F) != 0)) {
@@ -54,12 +54,12 @@ void bitmap_t::bits_set(uint64_t start_bit_idx, uint64_t bit_count, bool value)
     
     // 如果还有剩余位需要设置，且至少有一个完整的64位单元
     if(start_bit_idx < end_bit_idx) {
-        uint64_t start_u64_idx = start_bit_idx >> 6;
-        uint64_t end_u64_idx = end_bit_idx >> 6;
+        u64 start_u64_idx = start_bit_idx >> 6;
+        u64 end_u64_idx = end_bit_idx >> 6;
         
         // 处理完整的64位单元
         if(start_u64_idx < end_u64_idx) {
-            uint64_t u64_count = end_u64_idx - start_u64_idx;
+            u64 u64_count = end_u64_idx - start_u64_idx;
             u64s_set(start_u64_idx, u64_count, value);
             start_bit_idx = end_u64_idx << 6; // 更新start_bit_idx到处理完的64位边界
         }
@@ -72,57 +72,57 @@ void bitmap_t::bits_set(uint64_t start_bit_idx, uint64_t bit_count, bool value)
     }
 }
 
-void bitmap_t::bytes_set(uint64_t start_byte_idx, uint64_t byte_count, bool value)
+void bitmap_t::bytes_set(u64 start_byte_idx, u64 byte_count, bool value)
 {
-    uint64_t end_byte_idx = start_byte_idx + byte_count;
-    uint8_t to_fill_value = value ? BYTE_FULL : 0x00;
+    u64 end_byte_idx = start_byte_idx + byte_count;
+    u8 to_fill_value = value ? BYTE_FULL : 0x00;
     
     // 处理起始部分，直到下一个8字节(64位)边界
     while((start_byte_idx < end_byte_idx) && ((start_byte_idx & 0x7) != 0)) {
-        reinterpret_cast<uint8_t*>(bitmap)[start_byte_idx] = to_fill_value;
+        reinterpret_cast<u8*>(bitmap)[start_byte_idx] = to_fill_value;
         start_byte_idx++;
     }
     
     // 如果还有剩余字节需要设置，且至少有一个完整的64位单元
     if(start_byte_idx < end_byte_idx) {
-        uint64_t start_u64_idx = start_byte_idx >> 3;
-        uint64_t end_u64_idx = end_byte_idx >> 3;
+        u64 start_u64_idx = start_byte_idx >> 3;
+        u64 end_u64_idx = end_byte_idx >> 3;
         
         // 处理完整的64位(8字节)单元
         if(start_u64_idx < end_u64_idx) {
-            uint64_t u64_count = end_u64_idx - start_u64_idx;
+            u64 u64_count = end_u64_idx - start_u64_idx;
             u64s_set(start_u64_idx, u64_count, value);
             start_byte_idx = end_u64_idx << 3; // 更新start_byte_idx到处理完的8字节边界
         }
         
         // 处理最后不足8字节的部分
         while(start_byte_idx < end_byte_idx) {
-            reinterpret_cast<uint8_t*>(bitmap)[start_byte_idx] = to_fill_value;
+            reinterpret_cast<u8*>(bitmap)[start_byte_idx] = to_fill_value;
             start_byte_idx++;
         }
     }
 }
 
-void bitmap_t::u64s_set(uint64_t start_u64_idx, uint64_t u64_count, bool value)
+void bitmap_t::u64s_set(u64 start_u64_idx, u64 u64_count, bool value)
 {
-    uint64_t to_fill_value= value ? U64_FULL_UNIT : 0x00;
-    for(uint64_t i = start_u64_idx; i < start_u64_idx + u64_count; i++)
+    u64 to_fill_value= value ? U64_FULL_UNIT : 0x00;
+    for(u64 i = start_u64_idx; i < start_u64_idx + u64_count; i++)
     bitmap[i]= to_fill_value;
 }
 
-Ktemplats::kernel_bitmap::kernel_bitmap(uint64_t bit_count)
+Ktemplats::kernel_bitmap::kernel_bitmap(u64 bit_count)
 {
-    uint64_t u64_count = (bit_count + 63) >> 6;
+    u64 u64_count = (bit_count + 63) >> 6;
     bitmap_size_in_64bit_units = u64_count;
 
-    bitmap = new uint64_t[u64_count];
+    bitmap = new u64[u64_count];
 
     if (!bitmap) {
         bitmap_size_in_64bit_units = 0;
         return;
     }
 
-    for (uint64_t i = 0; i < u64_count; ++i)
+    for (u64 i = 0; i < u64_count; ++i)
         bitmap[i] = 0;
 }
 
@@ -138,7 +138,7 @@ Ktemplats::kernel_bitmap::~kernel_bitmap()
 bool bitmap_t::all_true()
 {
     // 遍历所有完整的 64 位单元
-    for (uint64_t i = 0; i < bitmap_size_in_64bit_units; ++i) {
+    for (u64 i = 0; i < bitmap_size_in_64bit_units; ++i) {
         if (bitmap[i] != U64_FULL_UNIT) {
             return false;
         }
@@ -149,7 +149,7 @@ bool bitmap_t::all_true()
 bool bitmap_t::all_false()
 {
     // 遍历所有完整的 64 位单元
-    for (uint64_t i = 0; i < bitmap_size_in_64bit_units; ++i) {
+    for (u64 i = 0; i < bitmap_size_in_64bit_units; ++i) {
         if (bitmap[i] != 0x00) {
             return false;
         }

@@ -13,29 +13,29 @@
  * 生命周期：调用方必须保证 `global_container` 已构造（kinit 在进入调度前完成）。
  * 本层不持有锁、不分配内存、无副作用。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "arch/x86_64/PCIe/base.h"
 
 namespace pcie_cfg {
 
 struct bdf_t {
-    uint16_t seg;
-    uint8_t  bus;
-    uint8_t  dev;
-    uint8_t  func;
+    u16 seg;
+    u8  bus;
+    u8  dev;
+    u8  func;
 };
 
 /// 把 BDF 落到本映像已映射的 ECAM 窗口起点（指向 4KB 配置页首字节）。
 /// 返回 false：global_container 未就绪 / bus 不在任何 MCFG 区间内。
-/// 这里用 uint64_t 而不是 vaddr_t，避免本头把 memory 世界整个拖进调用方。
-bool lookup(const bdf_t& bdf, uint64_t* out_cfg_va);
+/// 这里用 u64 而不是 vaddr_t，避免本头把 memory 世界整个拖进调用方。
+bool lookup(const bdf_t& bdf, u64* out_cfg_va);
 
 /// 32 位读原语（唯一允许直接触碰 ECAM 的入口）。越界/未映射返回 0xFFFFFFFF。
-uint32_t read32(const bdf_t& bdf, uint16_t off);
+u32 read32(const bdf_t& bdf, u16 off);
 
 /// 8/16 位读取：按 32 位访问后提取（不产生 8/16 位 MMIO）。
-uint16_t read16(const bdf_t& bdf, uint16_t off);
-uint8_t  read8 (const bdf_t& bdf, uint16_t off);
+u16 read16(const bdf_t& bdf, u16 off);
+u8  read8 (const bdf_t& bdf, u16 off);
 
 /// 功能是否存在（vendor ID != 0xFFFF）。
 bool present(const bdf_t& bdf);
@@ -47,7 +47,7 @@ bool present(const bdf_t& bdf);
  * Command.MemorySpace/IoSpace 解码，避免设备响应全 1 地址。任何常规诊断
  * 路径都不应导入此函数。
  */
-bool write32(const bdf_t& bdf, uint16_t off, uint32_t value);
+bool write32(const bdf_t& bdf, u16 off, u32 value);
 /// 16 位写：RMW 两字节。用途是**穷举**的，只有两类：
 ///   · Command 与 MSI/MSI-X 控制寄存器的 Enable 位开关（驱动 bring-up 的
 ///     一次性静默），调用方负责保存/恢复；
@@ -55,7 +55,7 @@ bool write32(const bdf_t& bdf, uint16_t off, uint32_t value);
 ///     2026-12-02 设计方拍板新增：`pcie_set_readrq(4096)` 的性能对齐，
 ///     只改读请求大小、不动报告位与 MaxPayload。
 /// 新增用途必须先改这条注释 —— 写入口的边界靠它自证。
-bool write16(const bdf_t& bdf, uint16_t off, uint16_t value);
+bool write16(const bdf_t& bdf, u16 off, u16 value);
 
 /**
  * MSI 能力专用写入口（2026-11-26 设计方拍板新增）。
@@ -77,12 +77,12 @@ bool write16(const bdf_t& bdf, uint16_t off, uint16_t value);
  * 与 `write16()` 的分工：Message Control（能力 +2）仍是 16 位控制位，
  * 走 `write16()`；本函数只负责消息字段，不碰控制位。
  */
-bool write_msi32(const bdf_t& bdf, uint16_t off, uint32_t value);
-bool write_msi16(const bdf_t& bdf, uint16_t off, uint16_t value);
+bool write_msi32(const bdf_t& bdf, u16 off, u32 value);
+bool write_msi16(const bdf_t& bdf, u16 off, u16 value);
 
 /// 把 [0, len) 配置空间读进快照缓冲。len 必须是 4 对齐且 <= 4096。
 /// 解析派用它：先 32 位读满 256B，再对快照做结构体 cast。
-bool snapshot(const bdf_t& bdf, uint8_t* out, uint32_t len);
+bool snapshot(const bdf_t& bdf, u8* out, u32 len);
 
 /**
  * 只读遍历所有 ECAM 节点下的 PCI 功能。

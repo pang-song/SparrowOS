@@ -4,6 +4,7 @@
  * 原样搬迁自 private_file.cpp（C1 纯移动，无行为变化）。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include "abi/base_types.h"
 #include "private_file_internal.h"
 
 using namespace private_file_detail;
@@ -38,7 +39,7 @@ pf_hit_t classify_pf_hit(const chunk* c)
  * 返回已 pin（pin_count=1）的 alias 或竞争胜者（已 pin）；不满足条件返回
  * nullptr 且 *out_fatal=false（调用方回退私有复制）；命中坏记录返回 nullptr
  * 且 *out_fatal=true。 */
-chunk* private_file_borrow_alias(private_file_t* pf, uint64_t off,
+chunk* private_file_borrow_alias(private_file_t* pf, u64 off,
                                  bool* out_fatal)
 {
     *out_fatal = false;
@@ -65,9 +66,9 @@ chunk* private_file_borrow_alias(private_file_t* pf, uint64_t off,
             eligible = true;
         }
         if (eligible) {
-            const uint64_t src_off = pf->source_off + off;
+            const u64 src_off = pf->source_off + off;
             spinlock_interrupt_about_guard sg(src->host.lock);
-            uint64_t found_off = 0;
+            u64 found_off = 0;
             chunk* sc = src->tree.pages.find_with_key(src_off, &found_off);
             if (sc != nullptr && sc->state() == ummu::chunk_state::resident &&
                 sc->real_address != 0 && sc->order() == 0 &&
@@ -78,7 +79,7 @@ chunk* private_file_borrow_alias(private_file_t* pf, uint64_t off,
                 alias->set_state(ummu::chunk_state::borrowed);
                 alias->set_order(0);
                 alias->real_address =
-                    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sc));
+                    static_cast<u64>(reinterpret_cast<uintptr_t>(sc));
                 alias->map_count    = 0;
                 alias->pin_count    = 0;
                 alias->borrow_count = 0;
@@ -123,8 +124,8 @@ chunk* private_file_borrow_alias(private_file_t* pf, uint64_t off,
  * S4 延迟退休：pin_count>0 的在途别名只从树摘除，仍保留源 borrow_count
  * 引用（orphan_borrowed++）；等最后一个 ummu_chunk_put pin 归零后由
  * retire_borrowed 归还 borrow_count 并 delete，绝不在仍被 pin 时 UAF。 */
-int private_file_drop_borrowed_range(private_file_t* pf, uint64_t lo,
-                                     uint64_t hi)
+int private_file_drop_borrowed_range(private_file_t* pf, u64 lo,
+                                     u64 hi)
 {
     if (pf == nullptr || pf->source_inode == nullptr || lo >= hi) return 0;
     inode_t* src = pf->source_inode;
@@ -133,7 +134,7 @@ int private_file_drop_borrowed_range(private_file_t* pf, uint64_t lo,
 
     for (;;) {
         chunk* victims[kBatch];
-        uint64_t keys[kBatch];
+        u64 keys[kBatch];
         chunk* retired_now[kBatch];
         unsigned n = 0;
         unsigned rn = 0;
@@ -142,20 +143,20 @@ int private_file_drop_borrowed_range(private_file_t* pf, uint64_t lo,
             spinlock_interrupt_about_guard sg(src->host.lock);
             {
                 spinlock_interrupt_about_guard pg(pf->host.lock);
-                pf->tree.pages.for_each([&](uint64_t c_lo, chunk& c) {
+                pf->tree.pages.for_each([&](u64 c_lo, chunk& c) {
                     if (c.state() != ummu::chunk_state::borrowed) return true;
                     /* S4 invalidate 时序：只有确认 map_count==0 的 alias 才可
                      * 摘树/置 kDetached。若 AS dying 跳过或 PTE 未实际清掉
                      * （map_count>0），保留在 pf tree 中，交给后续正常 unmap /
                      * release 处理，避免制造无法再扣 map_count 的孤儿。 */
                     if (c.map_count != 0) return true;
-                    const uint64_t cbytes =
+                    const u64 cbytes =
                         (c.order() > 18) ? kPageSize : (kPageSize << c.order());
-                    const uint64_t c_hi =
+                    const u64 c_hi =
                         (c_lo > UINT64_MAX - cbytes) ? UINT64_MAX
                                                      : c_lo + cbytes;
-                    const uint64_t ilo = c_lo > lo ? c_lo : lo;
-                    const uint64_t ihi = c_hi < hi ? c_hi : hi;
+                    const u64 ilo = c_lo > lo ? c_lo : lo;
+                    const u64 ihi = c_hi < hi ? c_hi : hi;
                     if (ihi <= ilo) return true;
                     keys[n] = c_lo;
                     victims[n++] = &c;
@@ -256,7 +257,7 @@ void private_file_retire_borrowed(content_host_t* h, chunk* c)
  * 调用方撤销 PTE 后 ummu_chunk_put(...,0) 并重试补页。atomic acquire 读
  * i_borrow_hold 与 inode_borrow_gate 的 acq_rel 写配对。 */
 bool private_file_borrow_map_commit(content_host_t* h, chunk* c,
-                                    uint64_t pte_new)
+                                    u64 pte_new)
 {
     if (h == nullptr || c == nullptr) return false;
     private_file_t* pf = host_as_private_file(h);
@@ -285,8 +286,8 @@ bool private_file_borrow_map_commit(content_host_t* h, chunk* c,
  * ummu_host_unmap_range_filtered(BORROWED) 撤借用 PTE；成功才删除
  * BORROWED alias 并归还源 borrow_count；owned 私有页保留不动（D4）。 */
 int vfs_private_invalidate_borrowed_range(inode_t* src,
-                                          uint64_t src_off_lo,
-                                          uint64_t src_off_hi)
+                                          u64 src_off_lo,
+                                          u64 src_off_hi)
 {
     if (src == nullptr) return -EINVAL;
     if (src_off_hi <= src_off_lo) return 0;
@@ -331,17 +332,17 @@ int vfs_private_invalidate_borrowed_range(inode_t* src,
         for (unsigned i = 0; i < n; ++i) {
             private_file_t* pf = host_as_private_file(snap[i]);
             if (src_off_hi <= pf->source_off) continue;
-            const uint64_t pf_lo = (src_off_lo > pf->source_off)
+            const u64 pf_lo = (src_off_lo > pf->source_off)
                                        ? (src_off_lo - pf->source_off)
                                        : 0;
-            const uint64_t rel_hi = src_off_hi - pf->source_off;
-            const uint64_t pf_hi = (rel_hi < pf->host.window_size)
+            const u64 rel_hi = src_off_hi - pf->source_off;
+            const u64 pf_hi = (rel_hi < pf->host.window_size)
                                        ? rel_hi
                                        : pf->host.window_size;
             if (pf_lo >= pf_hi) continue;
 
-            uint64_t lo_a = align_down_page(pf_lo);
-            uint64_t hi_a = align_up_page_sat(pf_hi);
+            u64 lo_a = align_down_page(pf_lo);
+            u64 hi_a = align_up_page_sat(pf_hi);
             if (hi_a > pf->host.window_size) hi_a = pf->host.window_size;
             if (lo_a >= hi_a) continue;
 

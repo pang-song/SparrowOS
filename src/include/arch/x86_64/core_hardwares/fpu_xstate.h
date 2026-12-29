@@ -18,7 +18,7 @@
 // 这里只留 area_is_used() 这一个判据接口，不实现分配与切换。
 // ════════════════════════════════════════════════════════════════════════
 
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "arch/x86_64/abi/base.h"   // MAX_PROCESSORS_COUNT（cpu_xcr0 槽数）
 
 // 前置声明：避免为了一个只读判据把整份 Scheduler/task.h 拖进 boot 头。
@@ -28,7 +28,7 @@ class task;
 namespace fpu {
 
 // 保存指令族。数值写进 g_fpu.save_kind，也是热路径选择的唯一依据。
-enum class save_kind : uint32_t {
+enum class save_kind : u32 {
     XSAVE    = 0,   // 无 XSAVEOPT / XSAVES 时的兜底（标准格式）
     XSAVEOPT = 1,   // TCG 档：有 XSAVEOPT 无 XSAVES
     XSAVES   = 2,   // 有则优先（压缩格式，仅 CPL0）
@@ -36,30 +36,30 @@ enum class save_kind : uint32_t {
 
 // BSP 唯一写者，发布后只读。ready 用 release store 发布，AP 用 acquire 读。
 struct global_t {
-    uint64_t xcr0;          // 剪枝后的有效位（P2 = 0x7 / P3 = 0xE7）
-    uint32_t area_size;     // 每任务区容量：XSAVES = cmp_size，否则 std_size
-    uint32_t std_size;      // CPUID.0D.0:EBX（在 XSETBV 之后读，反映剪枝后 XCR0）
-    uint32_t cmp_size;      // 按剪枝掩码逐组件累加（压缩格式上限）
-    uint32_t save_kind;     // enum save_kind
-    uint8_t  ready;         // BSP 发布标志（release）；0 = 模板未就绪
-    uint8_t  _reserved[7];  // 显式补齐，使 template_area 自然落在 8 字节边界
-    uint8_t* template_area; // 64 B 对齐，容量 >= area_size
+    u64 xcr0;          // 剪枝后的有效位（P2 = 0x7 / P3 = 0xE7）
+    u32 area_size;     // 每任务区容量：XSAVES = cmp_size，否则 std_size
+    u32 std_size;      // CPUID.0D.0:EBX（在 XSETBV 之后读，反映剪枝后 XCR0）
+    u32 cmp_size;      // 按剪枝掩码逐组件累加（压缩格式上限）
+    u32 save_kind;     // enum save_kind
+    u8  ready;         // BSP 发布标志（release）；0 = 模板未就绪
+    u8  _reserved[7];  // 显式补齐，使 template_area 自然落在 8 字节边界
+    u8* template_area; // 64 B 对齐，容量 >= area_size
 
     // 懒分配账本（WP2）。异常上下文的 pr_* 只进全局环、不进 kshell 的
     // exec_log_slice，所以判据不能靠日志行，必须可查询：
     //   lazy_allocs = 累计 #NM 分配次数（每个用过 FPU 的任务恰好 +1）
     //   lazy_bytes  = 累计分配的区字节数（size class × 次数）
     //   live_areas  = 当前仍存活的区数（退出回收 -1）
-    uint64_t lazy_allocs;
-    uint64_t lazy_bytes;
-    uint64_t live_areas;
+    u64 lazy_allocs;
+    u64 lazy_bytes;
+    u64 live_areas;
 
     // 每核 xcr0 快照：核 c 只写自己的槽（BSP 在 boot_probe_bsp、AP 在
     // boot_load_ap 断言通过后），kshell `fpu` 命令只读。它是「不依赖
     // log.uart 开关」的取证入口：启动横幅可能不进串口，这里的快照让三组
     // 环境（TCG/KVM/SPDB）都能事后核对每核 XCR0 是否一致。
     //
-    uint64_t cpu_xcr0[MAX_PROCESSORS_COUNT];
+    u64 cpu_xcr0[MAX_PROCESSORS_COUNT];
 };
 
 extern global_t g_fpu;      // kernel .bss；不依赖 C++ 全局构造

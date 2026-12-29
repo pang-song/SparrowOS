@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 
 // ════════════════════════════════════════════════════════════════════
 // uuid — RavenFS volume UUID 的文本/二进制互转与比较（init/panic 共用）
@@ -22,18 +22,18 @@
 
 namespace uuid {
 
-inline constexpr uint32_t text_bytes = 36;   ///< 规范文本长度（不含 NUL）
-inline constexpr uint32_t raw_bytes  = 16;   ///< 二进制长度
+inline constexpr u32 text_bytes = 36;   ///< 规范文本长度（不含 NUL）
+inline constexpr u32 raw_bytes  = 16;   ///< 二进制长度
 
 /// 严格解析规范文本 → 16 字节。失败返回 false，out 不动。
-bool parse_text(const char* text, uint8_t out[raw_bytes]);
+bool parse_text(const char* text, u8 out[raw_bytes]);
 
 /// 16 字节 → 规范文本；out 至少 text_bytes + 1 字节，保证 NUL 结尾。
-void format_text(const uint8_t raw[raw_bytes], char out[text_bytes + 1]);
+void format_text(const u8 raw[raw_bytes], char out[text_bytes + 1]);
 
 /// 全零 = 未配置。
-bool is_zero(const uint8_t raw[raw_bytes]);
+bool is_zero(const u8 raw[raw_bytes]);
 
-bool equal(const uint8_t a[raw_bytes], const uint8_t b[raw_bytes]);
+bool equal(const u8 a[raw_bytes], const u8 b[raw_bytes]);
 
 } // namespace uuid

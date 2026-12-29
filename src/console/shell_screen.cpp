@@ -17,22 +17,23 @@
  *     避免"两份撕裂逻辑"。凡覆写/清除落在全角字任一槽，都会把配对整体还原。
  *   · 落点规则（header 3.0–3.6）的边界取舍，见下方常量与 print 内注释。
  */
+#include "abi/base_types.h"
 #include "shell/shell_screen.h"
 #include "arch/x86_64/core_hardwares/primitive_gop.h"   // RawFB_t 完整类型
 #include "memory/kpoolmemmgr.h"                         // 全局 operator new[]/delete[]
 
 namespace
 {
-constexpr uint32_t CELL_SENTINEL   = 0xFFFFFFFFu;   // code_point == ~0 → 不渲染槽
-constexpr uint32_t BLANK_CODEPOINT = 0x20u;         // 空格
-constexpr uint32_t REPLACEMENT_CP  = 0xFFFDu;       // 非 BMP / 非法 UTF-8 → tofu
+constexpr u32 CELL_SENTINEL   = 0xFFFFFFFFu;   // code_point == ~0 → 不渲染槽
+constexpr u32 BLANK_CODEPOINT = 0x20u;         // 空格
+constexpr u32 REPLACEMENT_CP  = 0xFFFDu;       // 非 BMP / 非法 UTF-8 → tofu
 constexpr int      TAB_STOP        = 8;             // 制表位（单位：半角格）
 
 // 是否全角：查 full_or_half_width_bitmap 的 1 bit/码点（MSB-first）。
-bool glyph_is_wide(const unicode_codepoint_idx_bitmaps_font_t& f, uint32_t cp)
+bool glyph_is_wide(const unicode_codepoint_idx_bitmaps_font_t& f, u32 cp)
 {
     if (f.full_or_half_width_bitmap == nullptr) return false;
-    const uint8_t* bm = static_cast<const uint8_t*>(f.full_or_half_width_bitmap);
+    const u8* bm = static_cast<const u8*>(f.full_or_half_width_bitmap);
     cp &= 0xFFFFu;
     return ((bm[cp >> 3] >> (7 - (cp & 7))) & 1u) != 0u;
 }
@@ -40,22 +41,22 @@ bool glyph_is_wide(const unicode_codepoint_idx_bitmaps_font_t& f, uint32_t cp)
 // UTF-8 → 码点。返回消耗字节数；`*ok==false` 表示「非法 / 非 BMP」，交上层走 tofu。
 // 只解 1–3 字节段（BMP）；4 字节段合法消费 4 字节但判 ok=false（越界 → tofu）。
 // used==0 仅当 len==0。
-int utf8_decode(const uint8_t* s, size_t len, uint32_t* cp, bool* ok)
+int utf8_decode(const u8* s, size_t len, u32* cp, bool* ok)
 {
     *ok = false;
     if (len == 0) return 0;
-    const uint8_t b0 = s[0];
+    const u8 b0 = s[0];
     if (b0 < 0x80u) { *cp = b0; *ok = true; return 1; }
     if (b0 < 0xC2u) return 1;                                   // 非法首字节（含孤立续字节）
     if (b0 < 0xE0u) {                                           // 2 字节
         if (len < 2 || (s[1] & 0xC0u) != 0x80u) return 1;
-        *cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(s[1] & 0x3Fu);
+        *cp = ((u32)(b0 & 0x1Fu) << 6) | (u32)(s[1] & 0x3Fu);
         *ok = true; return 2;
     }
     if (b0 < 0xF0u) {                                           // 3 字节 = BMP 上限
         if (len < 3 || (s[1] & 0xC0u) != 0x80u || (s[2] & 0xC0u) != 0x80u) return 1;
-        *cp = ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(s[1] & 0x3Fu) << 6) |
-              (uint32_t)(s[2] & 0x3Fu);
+        *cp = ((u32)(b0 & 0x0Fu) << 12) | ((u32)(s[1] & 0x3Fu) << 6) |
+              (u32)(s[2] & 0x3Fu);
         *ok = true; return 3;
     }
     if (b0 < 0xF8u) {                                           // 4 字节：>BMP，拒绝
@@ -71,43 +72,43 @@ int utf8_decode(const uint8_t* s, size_t len, uint32_t* cp, bool* ok)
 // 私有绘制辅助（print / fill_cells 共用）
 // ════════════════════════════════════════════════════════════════
 // 从 (x,y) 起，把 cols 个半角格宽 × H 高的像素区填色（不动 cell_matrix）
-void shell_screen_t::paint_cells(int x, int y, int cols, uint32_t color)
+void shell_screen_t::paint_cells(int x, int y, int cols, u32 color)
 {
     RawFB_t* fb = cfg.front_end;
-    const uint32_t H = cfg.plane0_fonts.height;
+    const u32 H = cfg.plane0_fonts.height;
     if (fb == nullptr || H < 2u || cols <= 0) return;
     const int half_w = (int)(H / 2u);
     fb->FillRect({x * half_w, y * (int)H}, {cols * half_w, (int)H}, color);
 }
 
 // 在 (x,y) 处，用字形 cp 画 cols 像素宽 × H 高的点阵（bit=1→fg，否则 bg）
-void shell_screen_t::draw_glyph_pixels(int x, int y, uint32_t cp, int cols,
-                                       uint32_t fg, uint32_t bg)
+void shell_screen_t::draw_glyph_pixels(int x, int y, u32 cp, int cols,
+                                       u32 fg, u32 bg)
 {
     RawFB_t* fb = cfg.front_end;
     const unicode_codepoint_idx_bitmaps_font_t& font = cfg.plane0_fonts;
-    const uint32_t H = font.height;
+    const u32 H = font.height;
     if (fb == nullptr || H < 2u || cols <= 0) return;
-    const uint8_t* font_base = static_cast<const uint8_t*>(font.font_bitmaps);
+    const u8* font_base = static_cast<const u8*>(font.font_bitmaps);
     if (font_base == nullptr) return;
 
-    const uint32_t row_bytes  = H / 8u;               // H%8==0 契约：每行字节对齐
-    const uint32_t cell_bytes = H * row_bytes;
+    const u32 row_bytes  = H / 8u;               // H%8==0 契约：每行字节对齐
+    const u32 cell_bytes = H * row_bytes;
     const int half_w = (int)(H / 2u);
-    const uint8_t* g = font_base + (size_t)(cp & 0xFFFFu) * cell_bytes;
+    const u8* g = font_base + (size_t)(cp & 0xFFFFu) * cell_bytes;
     const int px0 = x * half_w;
     const int py0 = y * (int)H;
-    for (uint32_t gy = 0; gy < H; ++gy) {
-        const uint8_t* r = g + (size_t)gy * row_bytes;
+    for (u32 gy = 0; gy < H; ++gy) {
+        const u8* r = g + (size_t)gy * row_bytes;
         for (int gx = 0; gx < cols; ++gx) {
-            const uint32_t bit = (uint32_t)(r[gx >> 3] >> (7 - (gx & 7))) & 1u;
+            const u32 bit = (u32)(r[gx >> 3] >> (7 - (gx & 7))) & 1u;
             fb->PutPixelUnsafe({px0 + gx, py0 + (int)gy}, bit ? fg : bg);
         }
     }
 }
 
 // 某格复位为「空格」；本层契约：清空格 fg == bg
-void shell_screen_t::reset_cell(size_t idx, uint32_t bg)
+void shell_screen_t::reset_cell(size_t idx, u32 bg)
 {
     cell_matrix[idx] = { BLANK_CODEPOINT, bg, bg };
 }
@@ -120,20 +121,20 @@ void shell_screen_t::break_wide_pair(int x, int y)
 
     const unicode_codepoint_idx_bitmaps_font_t& font = cfg.plane0_fonts;
     const size_t i = (size_t)y * cell_width + (size_t)x;
-    const uint32_t cp = cell_matrix[i].code_point;
+    const u32 cp = cell_matrix[i].code_point;
 
     if (cp == CELL_SENTINEL) {
         if (x > 0) {                                             // 右槽：还原左邻 lead
             const size_t j = i - 1;
             if (glyph_is_wide(font, cell_matrix[j].code_point)) {
-                const uint32_t obg = cell_matrix[j].bg_pixel;
+                const u32 obg = cell_matrix[j].bg_pixel;
                 reset_cell(j, obg);
                 paint_cells(x - 1, y, 2, obg);
             }
         }
     } else if (glyph_is_wide(font, cp) && (x + 1) < (int)cell_width &&
                cell_matrix[i + 1].code_point == CELL_SENTINEL) {
-        const uint32_t obg = cell_matrix[i].bg_pixel;            // lead：还原右槽
+        const u32 obg = cell_matrix[i].bg_pixel;            // lead：还原右槽
         reset_cell(i + 1, obg);
         paint_cells(x, y, 2, obg);
     }
@@ -142,17 +143,17 @@ void shell_screen_t::break_wide_pair(int x, int y)
 // ════════════════════════════════════════════════════════════════
 // 构造 / 析构 / getter
 // ════════════════════════════════════════════════════════════════
-shell_screen_t::shell_screen_t(const shell_screen_cfg_t& config, uint32_t fg, uint32_t bg)
+shell_screen_t::shell_screen_t(const shell_screen_cfg_t& config, u32 fg, u32 bg)
     : cfg(config), cell_width(0), cell_height(0), cell_matrix(nullptr), head_line_idx(0)
 {
     (void)fg;   // 初始格为「清空格」→ 按契约 fg==bg，fg 入参不再参与（保留签名待裁定）
     RawFB_t* fb = cfg.front_end;
-    const uint32_t H = cfg.plane0_fonts.height;
+    const u32 H = cfg.plane0_fonts.height;
     if (fb == nullptr || H < 2u) return;                  // 退化：全 0，print 直接空转（H<2 还会致 H/2 除零）
 
     const RawFB_t::Info info = fb->GetInfo();
-    cell_width  = (uint16_t)(info.width / (H / 2u));
-    cell_height = (uint16_t)(info.height / H);
+    cell_width  = (u16)(info.width / (H / 2u));
+    cell_height = (u16)(info.height / H);
     if (cell_width == 0u || cell_height == 0u) return;    // FB 装不下一个字
 
     const size_t n = (size_t)cell_width * (size_t)cell_height;
@@ -169,14 +170,14 @@ shell_screen_t::~shell_screen_t()
     cell_matrix = nullptr;
 }
 
-uint16_t shell_screen_t::get_cell_width() const  { return cell_width; }
-uint16_t shell_screen_t::get_cell_height() const { return cell_height; }
-uint16_t shell_screen_t::get_head_line_idx() const { return head_line_idx; }
+u16 shell_screen_t::get_cell_width() const  { return cell_width; }
+u16 shell_screen_t::get_cell_height() const { return cell_height; }
+u16 shell_screen_t::get_head_line_idx() const { return head_line_idx; }
 
 // ════════════════════════════════════════════════════════════════
 // 头部/体段切分点（public setter，带副作用：清屏 + 清矩阵 → 强制重绘）
 // ════════════════════════════════════════════════════════════════
-void shell_screen_t::head_line_idx_update(uint16_t new_idx, uint32_t fg, uint32_t bg)
+void shell_screen_t::head_line_idx_update(u16 new_idx, u32 fg, u32 bg)
 {
     (void)fg;                                             // 清空格 fg==bg，fg 入参不再参与
     if (new_idx > cell_height) new_idx = cell_height;     // 钳制；全头部属病态，不特殊处理
@@ -186,14 +187,14 @@ void shell_screen_t::head_line_idx_update(uint16_t new_idx, uint32_t fg, uint32_
 
 // 整屏清零：matrix 复位为清空格 + FB 全幅 FillRect。
 // 与构造/head 切换共用，抽出来做「进会话前先清整屏」的显式契约（见 shell_screen.h）。
-void shell_screen_t::clear_screen(uint32_t bg)
+void shell_screen_t::clear_screen(u32 bg)
 {
     if (cell_matrix != nullptr) {
         const size_t n = (size_t)cell_width * (size_t)cell_height;
         for (size_t i = 0; i < n; ++i) reset_cell(i, bg);
     }
     RawFB_t* fb = cfg.front_end;
-    const uint32_t H = cfg.plane0_fonts.height;
+    const u32 H = cfg.plane0_fonts.height;
     if (fb == nullptr || H < 2u) return;
     const RawFB_t::Info info = fb->GetInfo();
     fb->FillRect({0, 0}, {(int)info.width, (int)info.height}, bg);   // 全幅（含 cell 网格外的余量）
@@ -202,7 +203,7 @@ void shell_screen_t::clear_screen(uint32_t bg)
 // ════════════════════════════════════════════════════════════════
 // 填格 / 清到行尾（无状态；底色入参）
 // ════════════════════════════════════════════════════════════════
-void shell_screen_t::fill_cells(Vec2i from, int cols, uint32_t cp, uint32_t fg, uint32_t bg)
+void shell_screen_t::fill_cells(Vec2i from, int cols, u32 cp, u32 fg, u32 bg)
 {
     if (cell_matrix == nullptr || cell_width == 0u || cell_height == 0u) return;
 
@@ -233,7 +234,7 @@ void shell_screen_t::fill_cells(Vec2i from, int cols, uint32_t cp, uint32_t fg, 
     }
 }
 
-void shell_screen_t::clear_to_eol(Vec2i from, uint32_t bg)
+void shell_screen_t::clear_to_eol(Vec2i from, u32 bg)
 {
     if (cell_matrix == nullptr || cell_width == 0u) return;
     int x0 = from.x < 0 ? 0 : from.x;
@@ -245,13 +246,13 @@ void shell_screen_t::clear_to_eol(Vec2i from, uint32_t bg)
 // 打印（本层唯一打印入口）
 // ════════════════════════════════════════════════════════════════
 Vec2i shell_screen_t::print(Vec2i start, const char* buf, size_t len,
-                            uint32_t fg, uint32_t bg, bool scroll)
+                            u32 fg, u32 bg, bool scroll)
 {
     if (buf == nullptr || len == 0 || cell_matrix == nullptr ||
         cell_width == 0u || cell_height == 0u) return start;
 
     const unicode_codepoint_idx_bitmaps_font_t& font = cfg.plane0_fonts;
-    const uint32_t H        = font.height;
+    const u32 H        = font.height;
     if (H < 2u) return start;
     const int      half_w   = (int)(H / 2u);              // 半角格像素宽
 
@@ -263,7 +264,7 @@ Vec2i shell_screen_t::print(Vec2i start, const char* buf, size_t len,
         return (size_t)y * (size_t)cell_width + (size_t)x;
     };
     // 写一格字形（含全角哨兵占位）+ 立即直写 FB
-    auto write_glyph = [&](int x, int y, uint32_t cp) {
+    auto write_glyph = [&](int x, int y, u32 cp) {
         const bool wide = glyph_is_wide(font, cp);
         break_wide_pair(x, y);
         if (wide) break_wide_pair(x + 1, y);
@@ -291,10 +292,10 @@ Vec2i shell_screen_t::print(Vec2i start, const char* buf, size_t len,
     // 3.3 体段但初始位置越过底部：scroll=true → 滚到倒数第一行；scroll=false → 冻结，不输出
     if (!head_mode && y >= (int)cell_height) {
         if (!scroll) return Vec2i{ x, y };
-        uint32_t need = (uint32_t)(y - ((int)cell_height - 1));
-        const uint32_t cap = (uint32_t)(cell_height - head_line_idx);
+        u32 need = (u32)(y - ((int)cell_height - 1));
+        const u32 cap = (u32)(cell_height - head_line_idx);
         if (need > cap) need = cap;
-        for (uint32_t k = 0; k < need; ++k) scroll_body();
+        for (u32 k = 0; k < need; ++k) scroll_body();
         y = (int)cell_height - 1;
     }
 
@@ -313,8 +314,8 @@ Vec2i shell_screen_t::print(Vec2i start, const char* buf, size_t len,
     bool stopped = false;
     size_t i = 0;
     while (i < len && !stopped) {
-        uint32_t cp = 0; bool ok = false;
-        const int used = utf8_decode(reinterpret_cast<const uint8_t*>(buf) + i, len - i, &cp, &ok);
+        u32 cp = 0; bool ok = false;
+        const int used = utf8_decode(reinterpret_cast<const u8*>(buf) + i, len - i, &cp, &ok);
         if (used == 0) break;
         i += (size_t)used;
         if (!ok) cp = REPLACEMENT_CP;                     // 非法 / 非 BMP → tofu（U+FFFD）

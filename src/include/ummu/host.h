@@ -11,7 +11,7 @@
  *   · host 的反查链 by_proxy    （反向：host → 所有绑定，无序）
  * ──────────────────────────────────────────────────────────────────────── */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <stddef.h>
 
 #include <lib/Ktemplats.h>
@@ -42,10 +42,10 @@ struct pure_mem_t;
  * 几何字段（vbase/bytes/host_off/prot/bind_id）的变更发生在持 vm.lock 写
  * 且短取 host.lock 的临界区内，供 host.lock 内的 rmap 快照原子观测。 */
 struct binding_t {
-    uint64_t vbase = 0;                 /* 该 proxy 窗口在 interval 里的落点 */
-    uint64_t bytes = 0;                 /* 本次绑定覆盖的虚拟字节数：窗口 = [vbase, vbase+bytes) */
-    uint64_t host_off = 0;             /* 从 host 窗口哪个偏移起映射（子窗口绑定；I3） */
-    uint64_t bind_id = 0;              /* 全局单调身份/版本键（0=未初始化，不复用） */
+    u64 vbase = 0;                 /* 该 proxy 窗口在 interval 里的落点 */
+    u64 bytes = 0;                 /* 本次绑定覆盖的虚拟字节数：窗口 = [vbase, vbase+bytes) */
+    u64 host_off = 0;             /* 从 host 窗口哪个偏移起映射（子窗口绑定；I3） */
+    u64 bind_id = 0;              /* 全局单调身份/版本键（0=未初始化，不复用） */
     content_host_t* host = nullptr;     /* H1-c：绑定指向背衬层，不再直指 proxy */
     process_vm_table* owner_vm = nullptr; /* 不可变回指：提供 AddressSpace* 与回收保活 */
     ummu_interval_t* owner_interval = nullptr;    /* 回指 → process_vm_table → AddressSpace */
@@ -81,7 +81,7 @@ using ummu_rmap_list_t    = Ktemplats::ListIntrusive<binding_t, binding_rmap_hoo
 
 /* ── canonical host 种类（与 content_tree_draft.md §3/§8 对齐）──
  * 数值固定、不得重排；VFS 等其它层直接引用这里，不再自造 klass 常量。 */
-enum content_class_t : uint8_t {
+enum content_class_t : u8 {
     CONTENT_ANON         = 0,  // pure_mem_t：无文件背衬纯匿名
     CONTENT_PRIVATE_FILE = 1,  // private_file_t：有 inode 背衬的私有写段/私有尾页
     CONTENT_INODE        = 2,  // inode_t：文件页缓存（tmpfs / RavenFS）
@@ -93,8 +93,8 @@ enum content_class_t : uint8_t {
  * scanned_chunks 为本轮检查过的 chunk 数（大而 reclaimed_pages==0 = 空转树，
  * 外部据此跳过并推进 per-tree CLOCK 游标，见 content_tree::clock_cursor_off）。 */
 struct content_mem_wiring_result {
-    uint32_t reclaimed_pages = 0;
-    uint32_t scanned_chunks  = 0;
+    u32 reclaimed_pages = 0;
+    u32 scanned_chunks  = 0;
 };
 
 /* ── content host（H1-b：从 proxy 里抽出的背衬/共享/反查层）──
@@ -119,7 +119,7 @@ struct content_mem_wiring_result {
  *   · 装 PTE / map_count 记账仍归 UMMU / #PF（content_tree_draft.md C11）。
  */
 struct content_host_ops {
-    int (*chunk_load_or_found)(content_host_t* h, uint64_t off, chunk** out);
+    int (*chunk_load_or_found)(content_host_t* h, u64 off, chunk** out);
 
     /* host.refcount 归零时的释放钩子，必须由具体宿主提供（违约则归零
      * 时无法回收）。调用发生在 host.lock 释放之后（锁外），回调不得反向
@@ -136,7 +136,7 @@ struct content_host_ops {
      * nullptr 表示按 host.window_size 校验。pure_mem_t / private_file_t
      * 使用固定 window_size；inode_t 忽略 window_size 按 i_size 快照校验
      * （H-2 实现）。ummu_bind 的 I3 优先走本回调。 */
-    bool (*range_ok)(content_host_t* h, uint64_t off, uint64_t len);
+    bool (*range_ok)(content_host_t* h, u64 off, u64 len);
 
     /* 可选页粒度窗口校验（D1 / R-01，放在结构体末尾保持旧初始化兼容）：
      * ummu_bind 先走 range_ok，失败后再尝试本回调（存在时）。
@@ -144,7 +144,7 @@ struct content_host_ops {
      * 截断窗口**（D7：允许映射最后部分页/超过文件最后页；越 EOF 页由
      * chunk_load_or_found 在缺页时拒绝）。private_file_t 不提供（仍走自身
      * window_size 的 range_ok）。 */
-    bool (*range_page_ok)(content_host_t* h, uint64_t off, uint64_t len);
+    bool (*range_page_ok)(content_host_t* h, u64 off, u64 len);
 
     /* 可选：只查现成 RESIDENT chunk 并 pin（放在结构体末尾保持旧初始化兼容）。
      * 语义（S1 MAP_SHARED 提前映射）：
@@ -156,7 +156,7 @@ struct content_host_ops {
      *     ummu_chunk_put(..., 0)）；失败不产生 pin；
      *   · 调用方不得持 host.lock；实现内部只做短锁查找/pin；
      *   · 槽为 nullptr = 宿主不支持该可选能力（调用方按 miss/不支持降级）。 */
-    int (*chunk_lookup_resident)(content_host_t* h, uint64_t off, chunk** out);
+    int (*chunk_lookup_resident)(content_host_t* h, u64 off, chunk** out);
 
     /* 可选：只读私有文件借用加载（S3a，放在末尾保持旧初始化兼容）。
      * 仅当 VMA/请求为只读时由 ummu_faultin_page 优先调用；槽为空回退到
@@ -164,7 +164,7 @@ struct content_host_ops {
      * 返回 0 / 负 errno 且错误集合同该槽），但满足「整页 file_bytes 且源
      * inode RESIDENT order=0」时可创建 BORROWED alias（不分配私有帧）。
      * 可写 VMA 不调用本槽。 */
-    int (*chunk_load_or_found_ro)(content_host_t* h, uint64_t off, chunk** out);
+    int (*chunk_load_or_found_ro)(content_host_t* h, u64 off, chunk** out);
 
     /* 可选：退休一个已从宿主树摘下的 BORROWED alias 记录（S3a）。
      * 实现负责按协议归还源 chunk borrow_count 并 delete c，绝不 FPA free
@@ -186,7 +186,7 @@ struct content_host_ops {
      * -ENOMEM 分配失败 / -EIO 读源失败 / -EOPNOTSUPP 不支持）时 *out=nullptr，
      * 不产生 pin、不泄漏帧。
      * 调用方不得持 host.lock；内部可分配/复制/读源（不得持任何 host.lock）。 */
-    int (*chunk_cow_break)(content_host_t* h, uint64_t off, chunk** out);
+    int (*chunk_cow_break)(content_host_t* h, u64 off, chunk** out);
 
     /* 可选：BORROWED alias 的 PTE 映射提交门（S4 源失效竞态修复，放在末尾
      * 保持旧初始化兼容）。ummu_faultin_page 对 BORROWED chunk 走两段式：
@@ -199,7 +199,7 @@ struct content_host_ops {
      * （disable + TLB 失效）并自行 ummu_chunk_put(h, c, 0)，然后重试补页。
      * 这样 punch/truncate 的 filtered unmap 之后不会再落下新的 BORROWED PTE，
      * 也不会在 alias 已被源失效摘除/归还 borrow 后继续映射旧源帧。 */
-    bool (*borrow_map_commit)(content_host_t* h, chunk* c, uint64_t pte_new);
+    bool (*borrow_map_commit)(content_host_t* h, chunk* c, u64 pte_new);
 
     /* 可选：chunk 刚以可写 PTE 映射进某 AddressSpace 时通知宿主（0.2.2.5
      * D0-1「首次 writable 映射/写」路径；放在末尾保持旧初始化兼容）。
@@ -214,8 +214,8 @@ struct content_host_ops {
      * host.lock 置状态位（如 kDirty），不得反向调 AddressSpace / 发 IPI /
      * 睡眠 / 持有 host.lock 跨调用；不得释放 chunk 或物理帧。
      * 未提供（nullptr）= 零行为变化，既有 tmpfs/private CoW 不受影响。 */
-    void (*note_writable_map)(content_host_t* h, uint64_t off, chunk* c,
-                              uint64_t pages);
+    void (*note_writable_map)(content_host_t* h, u64 off, chunk* c,
+                              u64 pages);
 
     /* 可选：回写/回收钩子（0.2.2.5 §3.2，放在末尾保持旧初始化兼容）。
      *
@@ -234,7 +234,7 @@ struct content_host_ops {
      *     kOnDma/pin_count（不动 I/O 期间新置的 kDirty）。
      *   · nullptr = 宿主无回写能力（旧 ops 零行为变化）。
      */
-    int (*sync)(content_host_t* h, uint64_t off, chunk* c);
+    int (*sync)(content_host_t* h, u64 off, chunk* c);
 
     /* 可选：回收 off 处这一块 chunk（0.2.2.5 只提供实现与宿主测试，不启动
      * 后台驱逐循环）。
@@ -253,7 +253,7 @@ struct content_host_ops {
      *   · 释放帧沿用 FreePagesAllocator::free(pa, bytes, exact=true)；锁内
      *     禁止调用 FPA / 分配 / AddressSpace / 睡眠。
      *   · nullptr = 宿主不支持驱逐。 */
-    int (*evict)(content_host_t* h, uint64_t off, chunk* c);
+    int (*evict)(content_host_t* h, u64 off, chunk* c);
 
     /* 可选（0.2.3 阶段 2 接口骨架；阶段 5 各宿主按 policy 实现）：
      * 树级回收唯一外部驱动入口（content_tree_draft §9 / swap_design §9）。
@@ -288,7 +288,7 @@ struct content_host_ops {
      *     基础设施错误才返回上述负 errno。
      *   · nullptr = 宿主尚未提供树级回收入口（阶段 2 既有宿主仍 nullptr；
      *     阶段 5 按 reclaim_policy 补齐）。 */
-    int (*mem_wiring)(content_host_t* h, uint32_t budget_pages,
+    int (*mem_wiring)(content_host_t* h, u32 budget_pages,
                       content_mem_wiring_result* out);
 
     /* 可选：`swapout` 树回收源页前解除只读借用 alias（0.2.3 阶段 5/6）。
@@ -306,8 +306,8 @@ struct content_host_ops {
      *   · 调用方不持 host.lock，线程态 IF=1，可睡眠/做页表 tlb shootdown；
      *   · nullptr = 宿主不支持解除借用（若发现源页 borrow_count>0，回收路径
      *     保守跳过该页，不换出）。 */
-    int (*reclaim_unborrow)(content_host_t* h, uint64_t off_lo, uint64_t off_hi,
-                            uint32_t* out_dma_gen);
+    int (*reclaim_unborrow)(content_host_t* h, u64 off_lo, u64 off_hi,
+                            u32* out_dma_gen);
 
     /* 可选 S4：detached BORROWED alias 挂起表查询/认领（仅 private_file_t
      * 提供；调用方必须已持 host->lock）。参数 c 只作指针值身份，不解引用
@@ -332,7 +332,7 @@ struct content_host_t {
      * sizeof(content_host_t)）。消费侧需要只读遍历「任意宿主」的 resident
      * chunk（teardown / syscall）时，一律经下面的 content_host_tree() 取树，
      * 不得回投成 pure_mem_t。 */
-    uint64_t               window_size = 0;
+    u64               window_size = 0;
     ummu_rmap_list_t      rmap;
     /* 权威引用计数**指针**（2026-12-22 9C-IV 根治法）：不再内嵌独立计数器，
      * 而是指向具体宿主的真实计数器，使 UMMU 引用与宿主自身引用共用同一个
@@ -341,7 +341,7 @@ struct content_host_t {
      *   · pure_mem_t / private_file_t → 各自结构体内的 `own_refcount`。
      * 必须在宿主 publish / 对外可见之前绑定非空；访问一律经 host_refcount_load
      * 或原子操作，禁止绕过指针写本字段。 */
-    uint64_t*              refcount = nullptr;
+    u64*              refcount = nullptr;
     content_class_t        klass = CONTENT_ANON;
     /* swapin/帧分配口径（2026-12-21 设计方定，swap_design §14）：
      * swapin_async 按此字段填页状态，不从 class 猜；pure_mem/private 默认
@@ -351,7 +351,7 @@ struct content_host_t {
     /* 销毁闸门（保护：host.lock）：vfs_inode_try_destroy 置 I_FREEING 的同一
      * host.lock 临界区内置 1；此后 host_ref/kswapd 树快照的 0→1 回升全部拒绝，
      * 封死 INODE/BLOCK 在 unpublish 之前的 refcount 0→1 UAF 窗口。 */
-    uint8_t                dying = 0;
+    u8                dying = 0;
     const content_host_ops* ops = nullptr;
     spinlock_cpp_t         lock;             /* H1 单锁：保护宿主内联树的 pages + rmap + window_size */
 };
@@ -359,7 +359,7 @@ struct content_host_t {
 /* 读取宿主权威计数（refcount 指针绑定后）；未绑定/空宿主返回 0。
  * 供诊断、unbind 存活判定与防御性检查使用；增减必须走 host_ref/host_unref
  * 或 VFS 侧原子操作（针对 INODE/BLOCK 同一计数）。 */
-inline uint64_t host_refcount_load(const content_host_t* h) noexcept
+inline u64 host_refcount_load(const content_host_t* h) noexcept
 {
     if (h == nullptr || h->refcount == nullptr) return 0;
     return __atomic_load_n(h->refcount, __ATOMIC_ACQUIRE);
@@ -400,7 +400,7 @@ inline const content_tree* content_host_tree(const content_host_t* h) noexcept
 /* ── 映射对象 ──
  * H-5 起 pure_mem_t 收敛为纯匿名宿主；H1 image/seed/blob/copy 过渡字段与
  * UMMU_PROXY_FILE 已删除（文件背衬归 Inode / private_file_t 宿主）。 */
-enum ummu_proxy_flag_t : uint64_t {
+enum ummu_proxy_flag_t : u64 {
     UMMU_PROXY_ANON   = 1ull << 0,   /* 匿名内存（无 inode） */
     UMMU_PROXY_SHARED = 1ull << 2,   /* MAP_SHARED：多绑定共享同一 paddr */
 };
@@ -416,10 +416,10 @@ struct pure_mem_t {
      * host_publish），不是一分配就可见。 */
     content_tree tree;
 
-    uint64_t flags = 0;            /* ummu_proxy_flag_t（仅匿名） */
+    u64 flags = 0;            /* ummu_proxy_flag_t（仅匿名） */
     /* pure_mem_t 自己的真实生命周期计数器；host.refcount 指向本字段
      * （构造/创建路径绑定，见 ummu.cpp host_alloc_raw）。 */
-    uint64_t own_refcount = 0;
+    u64 own_refcount = 0;
 
     pure_mem_t() = default;
     pure_mem_t(const pure_mem_t&) = delete;

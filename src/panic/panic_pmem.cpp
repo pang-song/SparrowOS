@@ -1,7 +1,7 @@
 #include "panic/panic_pmem.h"
 
 #include <stddef.h>
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "util/OS_utils.h"   // memmove（wheels.asm，panic/init 同源）
 #include "util/crc32.h"      // 原始账本指纹：证明 copy 模式下一字未改
@@ -20,9 +20,9 @@
 
 namespace {
 
-constexpr uint64_t kPageBytes = 0x1000;
-constexpr uint32_t kMaxIntervals = 64;   // bbs 页里只可能放几十个，留足余量
-constexpr uint32_t kJournalCap = 256;
+constexpr u64 kPageBytes = 0x1000;
+constexpr u32 kMaxIntervals = 64;   // bbs 页里只可能放几十个，留足余量
+constexpr u32 kJournalCap = 256;
 
 // 消费顺序（见头文件注释）。禁止状态刻意不在表里出现。
 constexpr page_state_t kOrder[] = {
@@ -35,43 +35,43 @@ constexpr page_state_t kOrder[] = {
     page_state_t::transfer_package,
     page_state_t::reserved,
 };
-constexpr uint32_t kOrderCount = sizeof(kOrder) / sizeof(kOrder[0]);
+constexpr u32 kOrderCount = sizeof(kOrder) / sizeof(kOrder[0]);
 
 struct cursor_t {
-    uint32_t interval_idx;
-    uint64_t page_off;
+    u32 interval_idx;
+    u64 page_off;
     bool     exhausted;
 };
 
 page*             g_pages = nullptr;
-uint64_t          g_entries = 0;
+u64          g_entries = 0;
 const interval_t* g_intervals = nullptr;
-uint64_t          g_interval_count = 0;
+u64          g_interval_count = 0;
 bool              g_ready = false;
 
 // ── 账本副本（方案 A）：原始 pages_arr 只读，只给取证与 CRC 用 ──
 page*             g_orig_pages = nullptr;
-uint64_t          g_orig_bytes = 0;
-uint32_t          g_orig_crc = 0;
+u64          g_orig_bytes = 0;
+u32          g_orig_crc = 0;
 bool              g_orig_crc_valid = false;
 
 cursor_t          g_cursor[kOrderCount];
 panic_pmem_stats  g_stats;
 panic_pmem_journal_entry g_journal[kJournalCap];
-uint64_t          g_journal_count = 0;
+u64          g_journal_count = 0;
 
-inline uint64_t align_up_u64(uint64_t v, uint64_t a)
+inline u64 align_up_u64(u64 v, u64 a)
 {
     return (v + (a - 1)) & ~(a - 1);
 }
 
 // ── 方案 A 的 bootstrap：复制账本前的只读扫描与副本自标记 ──
 
-inline bool bytes_equal(const void* a, const void* b, uint64_t n)
+inline bool bytes_equal(const void* a, const void* b, u64 n)
 {
-    const uint8_t* x = static_cast<const uint8_t*>(a);
-    const uint8_t* y = static_cast<const uint8_t*>(b);
-    for (uint64_t i = 0; i < n; ++i) {
+    const u8* x = static_cast<const u8*>(a);
+    const u8* y = static_cast<const u8*>(b);
+    for (u64 i = 0; i < n; ++i) {
         if (x[i] != y[i]) return false;
     }
     return true;
@@ -84,21 +84,21 @@ inline bool bytes_equal(const void* a, const void* b, uint64_t n)
  * 高地址，尽量不切碎低端的大 run（panic_heap 要连续 128 MiB）。
  * 只认 free，不为了复制元数据去吃 user_* / kernel_file_property / reserved。
  */
-bool find_free_run_ro(const page* pages, const interval_t* ivs, uint64_t iv_count,
-                      uint64_t need_pages, phyaddr_t* out_pa)
+bool find_free_run_ro(const page* pages, const interval_t* ivs, u64 iv_count,
+                      u64 need_pages, phyaddr_t* out_pa)
 {
     if (pages == nullptr || ivs == nullptr || out_pa == nullptr || need_pages == 0)
         return false;
 
-    for (uint64_t k = iv_count; k > 0; --k) {
+    for (u64 k = iv_count; k > 0; --k) {
         const interval_t& iv = ivs[k - 1];
-        uint64_t off = 0;
+        u64 off = 0;
         while (off < iv.numof4kbpgs) {
             if (pages[iv.baseidx_in_memmap + off].state != page_state_t::free) {
                 ++off;
                 continue;
             }
-            uint64_t run_end = off;
+            u64 run_end = off;
             while (run_end < iv.numof4kbpgs &&
                    pages[iv.baseidx_in_memmap + run_end].state == page_state_t::free) {
                 ++run_end;
@@ -114,21 +114,21 @@ bool find_free_run_ro(const page* pages, const interval_t* ivs, uint64_t iv_coun
 }
 
 /// 在副本里把「副本自己占用的页」标成 panic_property，防止被二次分配。
-bool mark_copy_own_pages(page* copy, const interval_t* ivs, uint64_t iv_count,
-                         phyaddr_t copy_pa, uint64_t copy_pages)
+bool mark_copy_own_pages(page* copy, const interval_t* ivs, u64 iv_count,
+                         phyaddr_t copy_pa, u64 copy_pages)
 {
     if (copy == nullptr || ivs == nullptr || copy_pages == 0) return false;
 
-    for (uint64_t k = 0; k < iv_count; ++k) {
+    for (u64 k = 0; k < iv_count; ++k) {
         const interval_t& iv = ivs[k];
         const phyaddr_t end = iv.base + (iv.numof4kbpgs << 12);
         if (copy_pa < iv.base || copy_pa >= end) continue;
 
-        const uint64_t off = (copy_pa - iv.base) >> 12;
+        const u64 off = (copy_pa - iv.base) >> 12;
         if (off + copy_pages > iv.numof4kbpgs) return false;
 
-        const uint64_t idx = iv.baseidx_in_memmap + off;
-        for (uint64_t p = 0; p < copy_pages; ++p) {
+        const u64 idx = iv.baseidx_in_memmap + off;
+        for (u64 p = 0; p < copy_pages; ++p) {
             copy[idx + p].state = page_state_t::panic_property;
         }
         return true;
@@ -148,15 +148,15 @@ inline bool mark_is_valid(page_state_t m)
     return m == page_state_t::panic_property || m == page_state_t::kernel_pgtable;
 }
 
-void journal_push(phyaddr_t pa, uint32_t pages, page_state_t old_state,
+void journal_push(phyaddr_t pa, u32 pages, page_state_t old_state,
                   page_state_t mark)
 {
     if (g_journal_count < kJournalCap) {
         panic_pmem_journal_entry& e = g_journal[g_journal_count++];
         e.pa        = pa;
         e.pages     = pages;
-        e.old_state = static_cast<uint8_t>(old_state);
-        e.mark      = static_cast<uint8_t>(mark);
+        e.old_state = static_cast<u8>(old_state);
+        e.mark      = static_cast<u8>(mark);
         e.reserved  = 0;
     } else {
         ++g_stats.journal_overflow;
@@ -165,18 +165,18 @@ void journal_push(phyaddr_t pa, uint32_t pages, page_state_t old_state,
 
 void count_states()
 {
-    for (uint32_t i = 0; i < 16; ++i) g_stats.by_state[i] = 0;
+    for (u32 i = 0; i < 16; ++i) g_stats.by_state[i] = 0;
     g_stats.reserved_pages = 0;
     g_stats.total_pages = 0;
 
-    for (uint64_t i = 0; i < g_interval_count; ++i) {
+    for (u64 i = 0; i < g_interval_count; ++i) {
         const interval_t& iv = g_intervals[i];
-        for (uint64_t p = 0; p < iv.numof4kbpgs; ++p) {
+        for (u64 p = 0; p < iv.numof4kbpgs; ++p) {
             const page_state_t s = g_pages[iv.baseidx_in_memmap + p].state;
             if (s == page_state_t::reserved) {
                 ++g_stats.reserved_pages;
-            } else if (static_cast<uint32_t>(s) < 16) {
-                ++g_stats.by_state[static_cast<uint32_t>(s)];
+            } else if (static_cast<u32>(s) < 16) {
+                ++g_stats.by_state[static_cast<u32>(s)];
             }
             ++g_stats.total_pages;
         }
@@ -207,9 +207,9 @@ bool panic_pmem_init(const panic_pmem_desc* desc)
         return false;
     }
 
-    uint64_t prev_idx_end = 0;
-    uint64_t prev_pa_end = 0;
-    for (uint64_t i = 0; i < desc->interval_count; ++i) {
+    u64 prev_idx_end = 0;
+    u64 prev_pa_end = 0;
+    for (u64 i = 0; i < desc->interval_count; ++i) {
         const interval_t& iv = desc->intervals[i];
         if ((iv.base & (kPageBytes - 1)) != 0 || iv.numof4kbpgs == 0) return false;
         if (iv.baseidx_in_memmap > desc->entries) return false;
@@ -228,7 +228,7 @@ bool panic_pmem_init(const panic_pmem_desc* desc)
     g_intervals = desc->intervals;
     g_interval_count = desc->interval_count;
 
-    for (uint32_t i = 0; i < kOrderCount; ++i) {
+    for (u32 i = 0; i < kOrderCount; ++i) {
         g_cursor[i] = cursor_t{0, 0, false};
     }
     g_stats.entries = g_entries;
@@ -238,7 +238,7 @@ bool panic_pmem_init(const panic_pmem_desc* desc)
     return true;
 }
 
-bool panic_pmem_init_from_bbs(const panic_bbs_t* bbs, uint64_t vbase)
+bool panic_pmem_init_from_bbs(const panic_bbs_t* bbs, u64 vbase)
 {
     if (bbs == nullptr) return false;
     if (bbs->magic != PANIC_BBS_MAGIC || bbs->version != PANIC_BBS_VERSION) return false;
@@ -246,9 +246,9 @@ bool panic_pmem_init_from_bbs(const panic_bbs_t* bbs, uint64_t vbase)
     if (bbs->pages_arr_base == 0 || bbs->pages_arr_entries == 0) return false;
     if (bbs->pages_arr_segs_count == 0 || bbs->segs_descriptor_off == 0) return false;
 
-    const uint64_t iv_bytes =
-        (uint64_t)bbs->pages_arr_segs_count * sizeof(interval_t);
-    const uint64_t iv_off = bbs->segs_descriptor_off;
+    const u64 iv_bytes =
+        (u64)bbs->pages_arr_segs_count * sizeof(interval_t);
+    const u64 iv_off = bbs->segs_descriptor_off;
     if (iv_off < sizeof(panic_bbs_t)) return false;
     if (iv_off > 0x1000 || iv_bytes > 0x1000 - iv_off) return false;
 
@@ -256,7 +256,7 @@ bool panic_pmem_init_from_bbs(const panic_bbs_t* bbs, uint64_t vbase)
     d.pages = reinterpret_cast<page*>(vbase + bbs->pages_arr_base);
     d.entries = bbs->pages_arr_entries;
     d.intervals = reinterpret_cast<const interval_t*>(
-        reinterpret_cast<const uint8_t*>(bbs) + iv_off);
+        reinterpret_cast<const u8*>(bbs) + iv_off);
     d.interval_count = bbs->pages_arr_segs_count;
 
     // ── 方案 A：先把整份账本复制到私有页，原账本从此刻起只读 ──
@@ -264,11 +264,11 @@ bool panic_pmem_init_from_bbs(const panic_bbs_t* bbs, uint64_t vbase)
     //   （后续游标从低地址向上消费，副本放高处不切碎大 run）。找不到就退回
     //   原地模式：能力不变，只是没有“原账本未被改写”的保证。
     page* const orig_pages = d.pages;
-    const uint64_t orig_bytes = d.entries * sizeof(page);
-    const uint32_t orig_crc = crc32::compute(orig_pages, orig_bytes);
+    const u64 orig_bytes = d.entries * sizeof(page);
+    const u32 orig_crc = crc32::compute(orig_pages, orig_bytes);
 
-    const uint64_t copy_bytes = orig_bytes;
-    const uint64_t copy_pages = (copy_bytes + kPageBytes - 1) / kPageBytes;
+    const u64 copy_bytes = orig_bytes;
+    const u64 copy_pages = (copy_bytes + kPageBytes - 1) / kPageBytes;
     phyaddr_t copy_pa = 0;
     page* ledger = orig_pages;
 
@@ -304,14 +304,14 @@ bool panic_pmem_init_from_bbs(const panic_bbs_t* bbs, uint64_t vbase)
     return ok;
 }
 
-phyaddr_t panic_pmem_alloc(uint64_t pages, uint8_t align_log2, page_state_t mark)
+phyaddr_t panic_pmem_alloc(u64 pages, u8 align_log2, page_state_t mark)
 {
     if (!g_ready || pages == 0 || !mark_is_valid(mark)) return 0;
     if (align_log2 < 12) align_log2 = 12;
     if (align_log2 > 30) align_log2 = 30;
-    const uint64_t align = 1ull << align_log2;
+    const u64 align = 1ull << align_log2;
 
-    for (uint32_t ci = 0; ci < kOrderCount; ++ci) {
+    for (u32 ci = 0; ci < kOrderCount; ++ci) {
         if (g_cursor[ci].exhausted) continue;
         const page_state_t want = kOrder[ci];
         if (state_is_forbidden(want)) continue;   // 双保险：表里不该出现
@@ -319,8 +319,8 @@ phyaddr_t panic_pmem_alloc(uint64_t pages, uint8_t align_log2, page_state_t mark
         cursor_t& cur = g_cursor[ci];
         while (cur.interval_idx < g_interval_count) {
             const interval_t& iv = g_intervals[cur.interval_idx];
-            uint64_t off = cur.page_off;
-            const uint64_t iv_end = iv.numof4kbpgs;
+            u64 off = cur.page_off;
+            const u64 iv_end = iv.numof4kbpgs;
 
             while (off < iv_end) {
                 // 跳过不属于本类的页（不改变游标语义：它们永远不会变成本类）。
@@ -330,7 +330,7 @@ phyaddr_t panic_pmem_alloc(uint64_t pages, uint8_t align_log2, page_state_t mark
                 }
 
                 // 找连续同类 run。
-                uint64_t run_end = off;
+                u64 run_end = off;
                 while (run_end < iv_end &&
                        g_pages[iv.baseidx_in_memmap + run_end].state == want) {
                     ++run_end;
@@ -339,23 +339,23 @@ phyaddr_t panic_pmem_alloc(uint64_t pages, uint8_t align_log2, page_state_t mark
                 // 对齐：物理基址向上取整到 align。
                 const phyaddr_t run_pa = iv.base + (off << 12);
                 const phyaddr_t hit_pa = align_up_u64(run_pa, align);
-                const uint64_t  skip = (hit_pa - run_pa) >> 12;
-                const uint64_t  start = off + skip;
+                const u64  skip = (hit_pa - run_pa) >> 12;
+                const u64  start = off + skip;
                 if (start + pages <= run_end) {
-                    const uint64_t idx = iv.baseidx_in_memmap + start;
-                    for (uint64_t p = 0; p < pages; ++p) {
+                    const u64 idx = iv.baseidx_in_memmap + start;
+                    for (u64 p = 0; p < pages; ++p) {
                         g_pages[idx + p].state = mark;
                     }
-                    journal_push(hit_pa, (uint32_t)pages, want, mark);
+                    journal_push(hit_pa, (u32)pages, want, mark);
                     ++g_stats.stolen_runs;
                     g_stats.stolen_pages += pages;
                     // 账本同步更新（count_states 只在 init 时跑；这里按 run 调整）
                     if (want == page_state_t::reserved) {
                         g_stats.reserved_pages -= pages;
-                    } else if (static_cast<uint32_t>(want) < 16) {
-                        g_stats.by_state[static_cast<uint32_t>(want)] -= pages;
+                    } else if (static_cast<u32>(want) < 16) {
+                        g_stats.by_state[static_cast<u32>(want)] -= pages;
                     }
-                    g_stats.by_state[static_cast<uint32_t>(mark)] += pages;
+                    g_stats.by_state[static_cast<u32>(mark)] += pages;
 
                     cur.page_off = start + pages;
                     return hit_pa;
@@ -376,7 +376,7 @@ phyaddr_t panic_pmem_alloc(uint64_t pages, uint8_t align_log2, page_state_t mark
     return 0;
 }
 
-bool panic_pmem_free(phyaddr_t pa, uint64_t pages)
+bool panic_pmem_free(phyaddr_t pa, u64 pages)
 {
     if (!g_ready || pages == 0) return false;
     if ((pa & 0xFFFull) != 0) return false;
@@ -384,14 +384,14 @@ bool panic_pmem_free(phyaddr_t pa, uint64_t pages)
 
     // journal 是后进先出的：从最近一条倒着找。同 pa 被反复借/还时，只有最新的
     // 未归还记录才对应"当前这次占用"。
-    for (uint32_t i = g_journal_count; i > 0; --i) {
+    for (u32 i = g_journal_count; i > 0; --i) {
         panic_pmem_journal_entry& e = g_journal[i - 1];
-        if (e.mark != static_cast<uint8_t>(page_state_t::panic_property)) continue;
-        if (e.pa != pa || e.pages != static_cast<uint32_t>(pages)) continue;
+        if (e.mark != static_cast<u8>(page_state_t::panic_property)) continue;
+        if (e.pa != pa || e.pages != static_cast<u32>(pages)) continue;
 
         // 反解区间下标（alloc 时已按区间扫过；这里只是把坐标算回来）。
         const interval_t* iv = nullptr;
-        for (uint64_t k = 0; k < g_interval_count; ++k) {
+        for (u64 k = 0; k < g_interval_count; ++k) {
             const interval_t& it = g_intervals[k];
             const phyaddr_t end = it.base + (it.numof4kbpgs << 12);
             if (pa >= it.base && pa < end) {
@@ -401,23 +401,23 @@ bool panic_pmem_free(phyaddr_t pa, uint64_t pages)
         }
         if (iv == nullptr) continue;
 
-        const uint64_t off = (pa - iv->base) >> 12;
+        const u64 off = (pa - iv->base) >> 12;
         if (off + pages > iv->numof4kbpgs) continue;
 
         const page_state_t old = static_cast<page_state_t>(e.old_state);
-        const uint64_t idx = iv->baseidx_in_memmap + off;
-        for (uint64_t p = 0; p < pages; ++p) {
+        const u64 idx = iv->baseidx_in_memmap + off;
+        for (u64 p = 0; p < pages; ++p) {
             g_pages[idx + p].state = old;
         }
 
         // 账本与 alloc 对称：alloc 时 want→mark，这里 mark→old。
-        if (static_cast<uint32_t>(e.mark) < 16) {
-            g_stats.by_state[static_cast<uint32_t>(e.mark)] -= pages;
+        if (static_cast<u32>(e.mark) < 16) {
+            g_stats.by_state[static_cast<u32>(e.mark)] -= pages;
         }
         if (old == page_state_t::reserved) {
             g_stats.reserved_pages += pages;
-        } else if (static_cast<uint32_t>(old) < 16) {
-            g_stats.by_state[static_cast<uint32_t>(old)] += pages;
+        } else if (static_cast<u32>(old) < 16) {
+            g_stats.by_state[static_cast<u32>(old)] += pages;
         }
 
         e.mark = panic_pmem_journal_freed;   // 作废：保留 pa/pages 供事后对账
@@ -431,7 +431,7 @@ const panic_pmem_stats* panic_pmem_get_stats()
     return &g_stats;
 }
 
-const panic_pmem_journal_entry* panic_pmem_journal(uint64_t* out_count)
+const panic_pmem_journal_entry* panic_pmem_journal(u64* out_count)
 {
     if (out_count != nullptr) *out_count = g_journal_count;
     return g_journal;
@@ -440,11 +440,11 @@ const panic_pmem_journal_entry* panic_pmem_journal(uint64_t* out_count)
 bool panic_pmem_state_at(phyaddr_t pa, page_state_t* out_state)
 {
     if (!g_ready || out_state == nullptr) return false;
-    for (uint64_t i = 0; i < g_interval_count; ++i) {
+    for (u64 i = 0; i < g_interval_count; ++i) {
         const interval_t& iv = g_intervals[i];
         const phyaddr_t end = iv.base + (iv.numof4kbpgs << 12);
         if (pa < iv.base || pa >= end) continue;
-        const uint64_t off = (pa - iv.base) >> 12;
+        const u64 off = (pa - iv.base) >> 12;
         *out_state = g_pages[iv.baseidx_in_memmap + off].state;
         return true;
     }

@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "abi/panic_v2.h"
 #include "init/core_hardwares/nvme/nvme_controller.h"
@@ -28,23 +28,23 @@
 namespace panic_nvme {
 
 /// 收集上限（静态数组，不依赖堆增长）：panic 世界不赌"还能再 new 一次"。
-inline constexpr uint32_t max_controllers = 8;
-inline constexpr uint32_t max_namespaces  = 16;
+inline constexpr u32 max_controllers = 8;
+inline constexpr u32 max_namespaces  = 16;
 
 struct report {
-    uint8_t  xsdt_ok;          ///< bbs->xsdt_pa 非 0
-    uint8_t  dmar_off;         ///< dmar_disable 返回 true
-    uint8_t  device_count;     ///< MCFG 里找到几颗 NVMe（>255 截断在日志里看）
-    uint8_t  ctrl_ready;       ///< 成功 bring-up 的控制器数（≤ max_controllers）
-    uint8_t  ns_total;         ///< 收集到的裸命名空间数（≤ max_namespaces）
-    uint8_t  ready;            ///< 至少一个命名空间可用
-    uint8_t  reserved0[2];
+    u8  xsdt_ok;          ///< bbs->xsdt_pa 非 0
+    u8  dmar_off;         ///< dmar_disable 返回 true
+    u8  device_count;     ///< MCFG 里找到几颗 NVMe（>255 截断在日志里看）
+    u8  ctrl_ready;       ///< 成功 bring-up 的控制器数（≤ max_controllers）
+    u8  ns_total;         ///< 收集到的裸命名空间数（≤ max_namespaces）
+    u8  ready;            ///< 至少一个命名空间可用
+    u8  reserved0[2];
 
-    uint32_t ns_block_size;    ///< 第一台命名空间的逻辑块大小（字节）
-    uint32_t mps_bytes;        ///< 第一台控制器的 DMA 颗粒度（CC.MPS 解码值）
-    uint64_t bar0_pa;          ///< 第一台控制器的 BAR0 物理基址
-    uint64_t ns_bytes;         ///< 第一台命名空间容量（字节）
-    uint64_t ns_blocks;        ///< 第一台命名空间逻辑块数
+    u32 ns_block_size;    ///< 第一台命名空间的逻辑块大小（字节）
+    u32 mps_bytes;        ///< 第一台控制器的 DMA 颗粒度（CC.MPS 解码值）
+    u64 bar0_pa;          ///< 第一台控制器的 BAR0 物理基址
+    u64 ns_bytes;         ///< 第一台命名空间容量（字节）
+    u64 ns_blocks;        ///< 第一台命名空间逻辑块数
 };
 
 /**
@@ -59,8 +59,8 @@ bool probe(const panic_bbs_t* bbs);
 blk::device* device();
 
 /// 裸命名空间列表（跨控制器、按枚举顺序）：找卷的一方自己比对身份。
-uint32_t namespace_count();
-blk::device* namespace_at(uint32_t index);
+u32 namespace_count();
+blk::device* namespace_at(u32 index);
 
 /// 最近一次 probe 的取证面（未 probe 返回零值结构）。
 const report* get();

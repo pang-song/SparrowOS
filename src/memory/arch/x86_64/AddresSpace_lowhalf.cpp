@@ -12,6 +12,7 @@
  *   · disable：按 congruence_level 分派到三级 clear，失败经 clear_status 映射。
  * ════════════════════════════════════════════════════════════════════════ */
 
+#include "abi/base_types.h"
 #include "memory/AddresSpace.h"
 #include "memory/memory_base.h"
 #include "memory/all_pages_arr.h"
@@ -34,9 +35,9 @@
 
 /* 页粒度常量：原实现用的是 AddressSpace / 内部类的静态成员，在自由函数
  * （本文件的 ctx 方法）里不可见，这里按同值在文件作用域补齐。 */
-constexpr uint32_t _4KB_SIZE = 0x1000;
-constexpr uint32_t _2MB_SIZE = 1ULL << 21;
-constexpr uint32_t _1GB_SIZE = 1ULL << 30;
+constexpr u32 _4KB_SIZE = 0x1000;
+constexpr u32 _2MB_SIZE = 1ULL << 21;
+constexpr u32 _1GB_SIZE = 1ULL << 30;
 
 /* 非当前 AS 的 TLB 失效 / 无 INVPCID 兜底 / PCID 槽逐出。
  * INVPCID 是 CPUID.7.0:EBX[10] 可选指令；TCG 等环境可能未暴露（直接执行
@@ -45,7 +46,7 @@ constexpr uint32_t _1GB_SIZE = 1ULL << 30;
  * 时重载 CR3），只作用于当前目标 CPU，不广播、绝不 #UD。 */
 bool x86_cpu_has_invpcid()
 {
-    uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+    u32 eax = 0, ebx = 0, ecx = 0, edx = 0;
     asm volatile("cpuid"
                  : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx)
                  :
@@ -64,25 +65,25 @@ void x86_flush_local_all_tlb()
     /* 无 INVPCID 兜底：关中断下短促清 CR4.PGE 触发整 TLB 刷新再恢复。
      * CR4.PGE=0 时改为重载当前 CR3（非全局项随之失效；用户页均非 global）。 */
     interrupt_guard ig;
-    uint64_t cr4 = 0;
+    u64 cr4 = 0;
     asm volatile("mov %%cr4, %0" : "=r"(cr4) : : "memory");
-    constexpr uint64_t kCr4Pge = 1ull << 7;
+    constexpr u64 kCr4Pge = 1ull << 7;
     if ((cr4 & kCr4Pge) != 0) {
-        const uint64_t cr4_off = cr4 & ~kCr4Pge;
+        const u64 cr4_off = cr4 & ~kCr4Pge;
         asm volatile("mov %0, %%cr4" : : "r"(cr4_off) : "memory");
         asm volatile("mov %0, %%cr4" : : "r"(cr4) : "memory");
     } else {
-        uint64_t cr3 = 0;
+        u64 cr3 = 0;
         asm volatile("mov %%cr3, %0" : "=r"(cr3) : : "memory");
         asm volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
     }
 }
 
-void x86_flush_local_pcid(uint16_t pcid)
+void x86_flush_local_pcid(u16 pcid)
 {
     if (x86_cpu_has_invpcid()) {
-        struct { uint64_t pcid; uint64_t reserved; } desc = {
-            static_cast<uint64_t>(pcid) & 0xFFFu, 0
+        struct { u64 pcid; u64 reserved; } desc = {
+            static_cast<u64>(pcid) & 0xFFFu, 0
         };
         asm volatile("invpcid (%1), %0"
                      :
@@ -94,11 +95,11 @@ void x86_flush_local_pcid(uint16_t pcid)
     x86_flush_local_all_tlb();
 }
 
-void x86_invpcid_invalidate_addr(uint16_t pcid, uint64_t vaddr)
+void x86_invpcid_invalidate_addr(u16 pcid, u64 vaddr)
 {
     /* 调用方保证 x86_cpu_has_invpcid() 为真。 */
-    struct { uint64_t pcid; uint64_t vaddr; } desc = {
-        static_cast<uint64_t>(pcid) & 0xFFFu, vaddr
+    struct { u64 pcid; u64 vaddr; } desc = {
+        static_cast<u64>(pcid) & 0xFFFu, vaddr
     };
     asm volatile("invpcid (%1), %0"
                  :
@@ -109,8 +110,8 @@ void x86_invpcid_invalidate_addr(uint16_t pcid, uint64_t vaddr)
 void flush_other_context_tlb()
 {
     if (x86_cpu_has_invpcid()) {
-        struct { uint64_t pcid; uint64_t vaddr; } desc = { 0, 0 };
-        const uint64_t type = 3;
+        struct { u64 pcid; u64 vaddr; } desc = { 0, 0 };
+        const u64 type = 3;
         asm volatile("invpcid (%1), %0"
                      :
                      : "r"(type), "r"(&desc)
@@ -138,7 +139,7 @@ struct lowhalf_enable_ctx {
     phyaddr_t get_sub_tb(PageTableEntryUnion& entry, PageTableEntryType level)
     {
         if (level == PageTableEntryType::PT) return 0;
-        constexpr uint32_t _4KB_SIZE_LOCAL = 0x1000;
+        constexpr u32 _4KB_SIZE_LOCAL = 0x1000;
         PageTableEntryUnion copy = entry;
         if (copy.raw & PageTableEntry::P_MASK) {
             phyaddr_t subtb_phybase = (copy.pte.page_addr * _4KB_SIZE_LOCAL) & PHYS_ADDR_MASK;
@@ -167,7 +168,7 @@ struct lowhalf_enable_ctx {
         }
     }
 
-    int pte_4kb(phyaddr_t phybase, vaddr_t vaddr_base, uint16_t count)
+    int pte_4kb(phyaddr_t phybase, vaddr_t vaddr_base, u16 count)
     {
         if (count == 0 || count > 512) {
             pr_err("AddressSpace::enable_low_half_vm_interval::_4lv_pte_4KB_entries_set:invalid count\n");
@@ -176,18 +177,18 @@ struct lowhalf_enable_ctx {
         if (phybase % _4KB_SIZE || vaddr_base % _4KB_SIZE) {
             return -EINVAL;
         }
-        uint16_t pml4_index = (vaddr_base >> 39) & ((1 << 9) - 1);
-        uint16_t pdpte_index = (vaddr_base >> 30) & ((1 << 9) - 1);
-        uint16_t pde_index = (vaddr_base >> 21) & ((1 << 9) - 1);
-        uint16_t pte_index = (vaddr_base >> 12) & ((1 << 9) - 1);
+        u16 pml4_index = (vaddr_base >> 39) & ((1 << 9) - 1);
+        u16 pdpte_index = (vaddr_base >> 30) & ((1 << 9) - 1);
+        u16 pde_index = (vaddr_base >> 21) & ((1 << 9) - 1);
+        u16 pte_index = (vaddr_base >> 12) & ((1 << 9) - 1);
         if (pte_index + count > 512) {
             pr_err("AddressSpace::enable_low_half_vm_interval::_4lv_pte_4KB_entries_set:cross page directory boundary not allowed\n");
             return -ERANGE;
         }
 
-        uint64_t pml4_offset = sizeof(PageTableEntryUnion) * pml4_index;
-        uint64_t pml4_addr = pml4_base + pml4_offset;
-        uint64_t pml4_raw = PHYACC_READU64(pml4_addr);
+        u64 pml4_offset = sizeof(PageTableEntryUnion) * pml4_index;
+        u64 pml4_addr = pml4_base + pml4_offset;
+        u64 pml4_raw = PHYACC_READU64(pml4_addr);
         PageTableEntryUnion pml4e = { .raw = pml4_raw };
 
         phyaddr_t pdpte_tb_phyaddr = get_sub_tb(pml4e, PageTableEntryType::PML4);
@@ -197,9 +198,9 @@ struct lowhalf_enable_ctx {
             PHYACC_WRITEU64(pml4_addr, pml4e.raw);
         }
 
-        uint64_t pdpte_offset = sizeof(PageTableEntryUnion) * pdpte_index;
-        uint64_t pdpte_addr = pdpte_tb_phyaddr + pdpte_offset;
-        uint64_t pdpte_raw = PHYACC_READU64(pdpte_addr);
+        u64 pdpte_offset = sizeof(PageTableEntryUnion) * pdpte_index;
+        u64 pdpte_addr = pdpte_tb_phyaddr + pdpte_offset;
+        u64 pdpte_raw = PHYACC_READU64(pdpte_addr);
         PageTableEntryUnion pdpte_entry = { .raw = pdpte_raw };
 
         phyaddr_t pde_tb_phyaddr = get_sub_tb(pdpte_entry, PageTableEntryType::PDPT);
@@ -213,9 +214,9 @@ struct lowhalf_enable_ctx {
             PHYACC_WRITEU64(pdpte_addr, pdpte_entry.raw);
         }
 
-        uint64_t pde_offset = sizeof(PageTableEntryUnion) * pde_index;
-        uint64_t pde_addr = pde_tb_phyaddr + pde_offset;
-        uint64_t pde_raw = PHYACC_READU64(pde_addr);
+        u64 pde_offset = sizeof(PageTableEntryUnion) * pde_index;
+        u64 pde_addr = pde_tb_phyaddr + pde_offset;
+        u64 pde_raw = PHYACC_READU64(pde_addr);
         PageTableEntryUnion pde_entry = { .raw = pde_raw };
 
         phyaddr_t pte_tb_phyaddr = get_sub_tb(pde_entry, PageTableEntryType::PD);
@@ -231,7 +232,7 @@ struct lowhalf_enable_ctx {
         }
 
         PageTableEntryUnion* pte_arr = (PageTableEntryUnion*)PHYACC_VA(pte_tb_phyaddr);
-        for (uint16_t i = 0; i < count; i++) {
+        for (u16 i = 0; i < count; i++) {
             PageTableEntryUnion pte_entry;
             pte_entry.raw = 0;
             pte_entry.pte.present = 1;
@@ -244,12 +245,12 @@ struct lowhalf_enable_ctx {
             pte_entry.pte.EXECUTE_DENY = !access.is_executable;
             pte_entry.pte.global = access.is_global;
 
-            const uint64_t old_raw = pte_arr[pte_index + i].raw;
+            const u64 old_raw = pte_arr[pte_index + i].raw;
             pte_arr[pte_index + i].raw = pte_entry.raw;
             /* S4 map_count 覆盖口径：只有在 PTE 原不存在、或物理页变了时
              * 才算新增 1 个映射；仅权限位（RO→RW 等）原位刷新不重复计
              * map_count（否则 present 写 fault 的 owned RO→RW 竞态会双计）。 */
-            const uint64_t addr_mask = 0x000FFFFFFFFFF000ull;
+            const u64 addr_mask = 0x000FFFFFFFFFF000ull;
             if (stats != nullptr &&
                 (!(old_raw & PageTableEntry::P_MASK) ||
                  (old_raw & addr_mask) != (pte_entry.raw & addr_mask))) {
@@ -259,29 +260,29 @@ struct lowhalf_enable_ctx {
         return 0;
     }
 
-    int pde_2mb(phyaddr_t phybase, vaddr_t vaddr_base, uint16_t count)
+    int pde_2mb(phyaddr_t phybase, vaddr_t vaddr_base, u16 count)
     {
         if (count == 0 || count > 512) {
             pr_err("AddressSpace::enable_low_half_vm_interval::_4lv_pde_2MB_entries_set:cross invalid count\n");
             return -EINVAL;
         }
-        constexpr uint32_t _2MB_SIZE_LOCAL = 0x200000;
+        constexpr u32 _2MB_SIZE_LOCAL = 0x200000;
         if (phybase % _2MB_SIZE_LOCAL || vaddr_base % _2MB_SIZE_LOCAL) {
             return -EINVAL;
         }
 
-        uint16_t pml4_index  = (vaddr_base >> 39) & 0x1FF;
-        uint16_t pdpte_index = (vaddr_base >> 30) & 0x1FF;
-        uint16_t pde_index   = (vaddr_base >> 21) & 0x1FF;
+        u16 pml4_index  = (vaddr_base >> 39) & 0x1FF;
+        u16 pdpte_index = (vaddr_base >> 30) & 0x1FF;
+        u16 pde_index   = (vaddr_base >> 21) & 0x1FF;
 
         if (pde_index + count > 512) {
             pr_err("AddressSpace::enable_low_half_vm_interval::_4lv_pde_2MB_entries_set:cross page directory boundary not allowed\n");
             return -ERANGE;
         }
 
-        uint64_t pml4_offset = sizeof(PageTableEntryUnion) * pml4_index;
-        uint64_t pml4_addr = pml4_base + pml4_offset;
-        uint64_t pml4_raw = PHYACC_READU64(pml4_addr);
+        u64 pml4_offset = sizeof(PageTableEntryUnion) * pml4_index;
+        u64 pml4_addr = pml4_base + pml4_offset;
+        u64 pml4_raw = PHYACC_READU64(pml4_addr);
         PageTableEntryUnion pml4e = { .raw = pml4_raw };
 
         phyaddr_t pdpte_tb_phyaddr = get_sub_tb(pml4e, PageTableEntryType::PML4);
@@ -291,9 +292,9 @@ struct lowhalf_enable_ctx {
             PHYACC_WRITEU64(pml4_addr, pml4e.raw);
         }
 
-        uint64_t pdpte_offset = sizeof(PageTableEntryUnion) * pdpte_index;
-        uint64_t pdpte_addr = pdpte_tb_phyaddr + pdpte_offset;
-        uint64_t pdpte_raw = PHYACC_READU64(pdpte_addr);
+        u64 pdpte_offset = sizeof(PageTableEntryUnion) * pdpte_index;
+        u64 pdpte_addr = pdpte_tb_phyaddr + pdpte_offset;
+        u64 pdpte_raw = PHYACC_READU64(pdpte_addr);
         PageTableEntryUnion pdpte_entry = { .raw = pdpte_raw };
 
         phyaddr_t pde_tb_phyaddr = get_sub_tb(pdpte_entry, PageTableEntryType::PDPT);
@@ -309,7 +310,7 @@ struct lowhalf_enable_ctx {
         }
 
         PageTableEntryUnion* pde_arr = (PageTableEntryUnion*)PHYACC_VA(pde_tb_phyaddr);
-        for (uint16_t i = 0; i < count; i++) {
+        for (u16 i = 0; i < count; i++) {
             PageTableEntryUnion pde_entry;
             pde_entry.raw = 0;
             pde_entry.raw |= PDE::PS_MASK;
@@ -323,10 +324,10 @@ struct lowhalf_enable_ctx {
             pde_entry.pde2MB.EXECUTE_DENY = !access.is_executable;
             pde_entry.pde2MB.global = access.is_global;
 
-            const uint64_t old_raw = pde_arr[pde_index + i].raw;
+            const u64 old_raw = pde_arr[pde_index + i].raw;
             pde_arr[pde_index + i].raw = pde_entry.raw;
             /* 一条 2 MiB 项覆盖 512 个 4K 页：统计口径与 4K 路径保持一致。 */
-            const uint64_t addr_mask = 0x000FFFFFFFFFF000ull;
+            const u64 addr_mask = 0x000FFFFFFFFFF000ull;
             if (stats != nullptr &&
                 (!(old_raw & PageTableEntry::P_MASK) ||
                  (old_raw & addr_mask) != (pde_entry.raw & addr_mask))) {
@@ -336,28 +337,28 @@ struct lowhalf_enable_ctx {
         return 0;
     }
 
-    int pdpte_1gb(phyaddr_t phybase, vaddr_t vaddr_base, uint64_t count)
+    int pdpte_1gb(phyaddr_t phybase, vaddr_t vaddr_base, u64 count)
     {
         if (count == 0 || count > 512) {
             pr_err("AddressSpace::enable_low_half_vm_interval::_4lv_pdpte_1GB_entries_set:invalid pages count\n");
             return -EINVAL;
         }
-        constexpr uint64_t _1GB_SIZE_LOCAL = 0x40000000ULL;
+        constexpr u64 _1GB_SIZE_LOCAL = 0x40000000ULL;
         if (phybase % _1GB_SIZE_LOCAL || vaddr_base % _1GB_SIZE_LOCAL) {
             return -EINVAL;
         }
 
-        uint16_t pml4_index  = (vaddr_base >> 39) & 0x1FF;
-        uint16_t pdpte_index = (vaddr_base >> 30) & 0x1FF;
+        u16 pml4_index  = (vaddr_base >> 39) & 0x1FF;
+        u16 pdpte_index = (vaddr_base >> 30) & 0x1FF;
 
         if (pdpte_index + count > 512) {
             pr_err("AddressSpace::enable_low_half_vm_interval::_4lv_pdpte_1GB_entries_set:cross page directory boundary not allowed\n");
             return -ERANGE;
         }
 
-        uint64_t pml4_offset = sizeof(PageTableEntryUnion) * pml4_index;
-        uint64_t pml4_addr = pml4_base + pml4_offset;
-        uint64_t pml4_raw = PHYACC_READU64(pml4_addr);
+        u64 pml4_offset = sizeof(PageTableEntryUnion) * pml4_index;
+        u64 pml4_addr = pml4_base + pml4_offset;
+        u64 pml4_raw = PHYACC_READU64(pml4_addr);
         PageTableEntryUnion pml4e = { .raw = pml4_raw };
 
         phyaddr_t pdpte_tb_phyaddr = get_sub_tb(pml4e, PageTableEntryType::PML4);
@@ -368,7 +369,7 @@ struct lowhalf_enable_ctx {
         }
 
         PageTableEntryUnion* pdpte_arr = (PageTableEntryUnion*)PHYACC_VA(pdpte_tb_phyaddr);
-        for (uint16_t i = 0; i < count; i++) {
+        for (u16 i = 0; i < count; i++) {
             PageTableEntryUnion pdpte_entry;
             pdpte_entry.raw = 0;
             pdpte_entry.raw |= PDPTE::PS_MASK;
@@ -382,10 +383,10 @@ struct lowhalf_enable_ctx {
             pdpte_entry.pdpte1GB.EXECUTE_DENY = !access.is_executable;
             pdpte_entry.pdpte1GB.global = access.is_global;
 
-            const uint64_t old_raw = pdpte_arr[pdpte_index + i].raw;
+            const u64 old_raw = pdpte_arr[pdpte_index + i].raw;
             pdpte_arr[pdpte_index + i].raw = pdpte_entry.raw;
             /* 一条 1 GiB 项覆盖 512*512 个 4K 页。 */
-            const uint64_t addr_mask = 0x000FFFFFFFFFF000ull;
+            const u64 addr_mask = 0x000FFFFFFFFFF000ull;
             if (stats != nullptr &&
                 (!(old_raw & PageTableEntry::P_MASK) ||
                  (old_raw & addr_mask) != (pdpte_entry.raw & addr_mask))) {
@@ -417,7 +418,7 @@ struct lowhalf_clear_ctx {
         }
     }
 
-    int pte_4kb(phyaddr_t phybase, vaddr_t vaddr_base, uint16_t count)
+    int pte_4kb(phyaddr_t phybase, vaddr_t vaddr_base, u16 count)
     {
         if (count == 0 || count > 512) {
             pr_err("AddressSpace::disable_low_half_vm_interval: invalid PTE count\n");
@@ -425,16 +426,16 @@ struct lowhalf_clear_ctx {
         }
         if (phybase % _4KB_SIZE || vaddr_base % _4KB_SIZE) return -EINVAL;
 
-        uint16_t pml4_index  = (vaddr_base >> 39) & 0x1FF;
-        uint16_t pdpte_index = (vaddr_base >> 30) & 0x1FF;
-        uint16_t pde_index   = (vaddr_base >> 21) & 0x1FF;
-        uint16_t pte_index   = (vaddr_base >> 12) & 0x1FF;
+        u16 pml4_index  = (vaddr_base >> 39) & 0x1FF;
+        u16 pdpte_index = (vaddr_base >> 30) & 0x1FF;
+        u16 pde_index   = (vaddr_base >> 21) & 0x1FF;
+        u16 pte_index   = (vaddr_base >> 12) & 0x1FF;
 
         if (pte_index + count > 512) return -ERANGE;
 
-        uint64_t pml4_offset = sizeof(PageTableEntryUnion) * pml4_index;
-        uint64_t pml4_addr = pml4_base + pml4_offset;
-        uint64_t pml4_raw = PHYACC_READU64(pml4_addr);
+        u64 pml4_offset = sizeof(PageTableEntryUnion) * pml4_index;
+        u64 pml4_addr = pml4_base + pml4_offset;
+        u64 pml4_raw = PHYACC_READU64(pml4_addr);
         PageTableEntryUnion pml4e = { .raw = pml4_raw };
         if (!(pml4_raw & PageTableEntry::P_MASK)) {
             /* 顶层不存在：整个地址空间该槽位没有映射。 */
@@ -442,7 +443,7 @@ struct lowhalf_clear_ctx {
         }
 
         phyaddr_t pdpt_base = pml4e.pml4.pdpte_addr << 12;
-        uint64_t pdpte_raw = PHYACC_READU64(pdpt_base + pdpte_index * sizeof(PageTableEntryUnion));
+        u64 pdpte_raw = PHYACC_READU64(pdpt_base + pdpte_index * sizeof(PageTableEntryUnion));
         if (!(pdpte_raw & PageTableEntry::P_MASK)) {
             /* 整段未映射：zap 是 no-op（与 protect_low_half_range 同口径）。 */
             return 0;
@@ -450,7 +451,7 @@ struct lowhalf_clear_ctx {
             if (pdpte_raw & PDPTE::PS_MASK) return -EOPNOTSUPP;
         }
         phyaddr_t pde_base = align_down(pdpte_raw, _4KB_SIZE) & PHYS_ADDR_MASK;
-        uint64_t pde_raw = PHYACC_READU64(pde_base + pde_index * sizeof(PageTableEntryUnion));
+        u64 pde_raw = PHYACC_READU64(pde_base + pde_index * sizeof(PageTableEntryUnion));
         if (!(pde_raw & PageTableEntry::P_MASK)) {
             /* 该 2 MiB PD 项不存在：本段没有 4K 映射可清。 */
             return 0;
@@ -459,9 +460,9 @@ struct lowhalf_clear_ctx {
         }
         phyaddr_t pte_base = align_down(pde_raw, _4KB_SIZE) & PHYS_ADDR_MASK;
         PageTableEntryUnion* pte_arr = (PageTableEntryUnion*)PHYACC_VA(pte_base);
-        uint64_t cleared_present = 0;
-        for (uint16_t i = pte_index; i < pte_index + count; i++) {
-            uint64_t raw = pte_arr[i].raw;
+        u64 cleared_present = 0;
+        for (u16 i = pte_index; i < pte_index + count; i++) {
+            u64 raw = pte_arr[i].raw;
             if (!(raw & PageTableEntry::P_MASK)) {
                 /* 已不在（部分 munmap / 从未映射）：跳过，不当作错误。
                  * 多页 chunk 的「块内某页先被 munmap」会留下空洞，teardown
@@ -476,7 +477,7 @@ struct lowhalf_clear_ctx {
         ksetmem_64(&pte_arr[pte_index], 0, sizeof(PageTableEntryUnion) * count);
         if (stats != nullptr) stats->pte_cleared += cleared_present;
         bool all_clear = true;
-        for (uint16_t i = 0; i < 512; i++) {
+        for (u16 i = 0; i < 512; i++) {
             if (pte_arr[i].raw) {
                 all_clear = false;
                 break;
@@ -491,7 +492,7 @@ struct lowhalf_clear_ctx {
 
             PageTableEntryUnion* pd_arr = (PageTableEntryUnion*)PHYACC_VA(pde_base);
             bool pd_all_clear = true;
-            for (uint16_t i = 0; i < 512; i++) {
+            for (u16 i = 0; i < 512; i++) {
                 if (pd_arr[i].raw) {
                     pd_all_clear = false;
                     break;
@@ -504,7 +505,7 @@ struct lowhalf_clear_ctx {
 
                 PageTableEntryUnion* pdpt_arr = (PageTableEntryUnion*)PHYACC_VA(pdpt_base);
                 bool pdpt_all_clear = true;
-                for (uint16_t i = 0; i < 512; i++) {
+                for (u16 i = 0; i < 512; i++) {
                     if (pdpt_arr[i].raw) {
                         pdpt_all_clear = false;
                         break;
@@ -520,28 +521,28 @@ struct lowhalf_clear_ctx {
         return 0;
     }
 
-    int pde_2mb(phyaddr_t phybase, vaddr_t vaddr_base, uint16_t count)
+    int pde_2mb(phyaddr_t phybase, vaddr_t vaddr_base, u16 count)
     {
         if (count == 0 || count > 512) {
             pr_err("AddressSpace::disable_low_half_vm_interval: out of range\n");
             return -ERANGE;
         }
-        constexpr uint32_t _2MB_SIZE_LOCAL = 0x200000;
+        constexpr u32 _2MB_SIZE_LOCAL = 0x200000;
         if (vaddr_base % _2MB_SIZE_LOCAL) return -EINVAL;
 
-        uint16_t pml4_index  = (vaddr_base >> 39) & 0x1FF;
-        uint16_t pdpte_index = (vaddr_base >> 30) & 0x1FF;
-        uint16_t pde_index   = (vaddr_base >> 21) & 0x1FF;
+        u16 pml4_index  = (vaddr_base >> 39) & 0x1FF;
+        u16 pdpte_index = (vaddr_base >> 30) & 0x1FF;
+        u16 pde_index   = (vaddr_base >> 21) & 0x1FF;
 
         if (pde_index + count > 512) return -ERANGE;
 
-        uint64_t pml4_offset = sizeof(PageTableEntryUnion) * pml4_index;
-        uint64_t pml4_addr = pml4_base + pml4_offset;
-        uint64_t pml4_raw = PHYACC_READU64(pml4_addr);
+        u64 pml4_offset = sizeof(PageTableEntryUnion) * pml4_index;
+        u64 pml4_addr = pml4_base + pml4_offset;
+        u64 pml4_raw = PHYACC_READU64(pml4_addr);
         PageTableEntryUnion pml4e = { .raw = pml4_raw };
 
         phyaddr_t pdpt_base = pml4e.pml4.pdpte_addr << 12;
-        uint64_t pdpte_raw = PHYACC_READU64(pdpt_base + pdpte_index * sizeof(PageTableEntryUnion));
+        u64 pdpte_raw = PHYACC_READU64(pdpt_base + pdpte_index * sizeof(PageTableEntryUnion));
 
         if (!(pdpte_raw & PageTableEntry::P_MASK)) {
             return -ENOENT;
@@ -551,20 +552,20 @@ struct lowhalf_clear_ctx {
 
         phyaddr_t pde_base = align_down(pdpte_raw, _4KB_SIZE) & PHYS_ADDR_MASK;
 
-        uint64_t expected_2mb = phybase / _2MB_SIZE_LOCAL;
+        u64 expected_2mb = phybase / _2MB_SIZE_LOCAL;
         PageTableEntryUnion* pd_arr = (PageTableEntryUnion*)PHYACC_VA(pde_base);
         for (int i = 0; i < count; i++) {
-            uint64_t raw = pd_arr[pde_index + i].raw;
+            u64 raw = pd_arr[pde_index + i].raw;
             if (!(raw & PDE::PS_MASK)) {
                 return -EIO;
             }
-            uint64_t pde_phyaddr = align_down(raw, _2MB_SIZE_LOCAL) & PHYS_ADDR_MASK;
+            u64 pde_phyaddr = align_down(raw, _2MB_SIZE_LOCAL) & PHYS_ADDR_MASK;
             if (pde_phyaddr != (expected_2mb + i) * _2MB_SIZE_LOCAL) {
                 return -EIO;
             }
         }
         ksetmem_64(&pd_arr[pde_index], 0, sizeof(PageTableEntryUnion) * count);
-        if (stats != nullptr) stats->pte_cleared += static_cast<uint64_t>(count) * 512ull;
+        if (stats != nullptr) stats->pte_cleared += static_cast<u64>(count) * 512ull;
         if (will_invalidate_soon) {
             for (int i = 0; i < count; i++) {
                 vaddr_t va = vaddr_base + (vaddr_t)i * _2MB_SIZE_LOCAL;
@@ -600,40 +601,40 @@ struct lowhalf_clear_ctx {
         return 0;
     }
 
-    int pdpte_1gb(phyaddr_t phybase, vaddr_t vaddr_base, uint64_t count)
+    int pdpte_1gb(phyaddr_t phybase, vaddr_t vaddr_base, u64 count)
     {
         if (count == 0 || count > 512) {
             pr_err("AddressSpace::disable_low_half_vm_interval::_4lv_pdpte_1GB_entries_clear: invalid count\n");
             return -ERANGE;
         }
-        constexpr uint64_t _1GB_SIZE_LOCAL = 0x40000000ULL;
+        constexpr u64 _1GB_SIZE_LOCAL = 0x40000000ULL;
         if (vaddr_base % _1GB_SIZE_LOCAL) return -EINVAL;
 
-        uint16_t pml4_index  = (vaddr_base >> 39) & 0x1FF;
-        uint16_t pdpte_index = (vaddr_base >> 30) & 0x1FF;
+        u16 pml4_index  = (vaddr_base >> 39) & 0x1FF;
+        u16 pdpte_index = (vaddr_base >> 30) & 0x1FF;
 
         if (pdpte_index + count > 512) return -ERANGE;
 
-        uint64_t pml4_offset = sizeof(PageTableEntryUnion) * pml4_index;
-        uint64_t pml4_addr = pml4_base + pml4_offset;
-        uint64_t pml4_raw = PHYACC_READU64(pml4_addr);
+        u64 pml4_offset = sizeof(PageTableEntryUnion) * pml4_index;
+        u64 pml4_addr = pml4_base + pml4_offset;
+        u64 pml4_raw = PHYACC_READU64(pml4_addr);
         PageTableEntryUnion pml4e = { .raw = pml4_raw };
 
         phyaddr_t pdpt_base = pml4e.pml4.pdpte_addr << 12;
 
-        uint64_t expected_1gb = phybase / _1GB_SIZE_LOCAL;
+        u64 expected_1gb = phybase / _1GB_SIZE_LOCAL;
         PageTableEntryUnion* pdpt_arr = (PageTableEntryUnion*)PHYACC_VA(pdpt_base);
-        for (uint16_t i = 0; i < count; i++) {
-            uint64_t raw = pdpt_arr[pdpte_index + i].raw;
+        for (u16 i = 0; i < count; i++) {
+            u64 raw = pdpt_arr[pdpte_index + i].raw;
             if (!(raw & PDPTE::PS_MASK)) return -EIO;
-            uint64_t pdpte_phyaddr = align_down(raw, _1GB_SIZE_LOCAL) & PHYS_ADDR_MASK;
+            u64 pdpte_phyaddr = align_down(raw, _1GB_SIZE_LOCAL) & PHYS_ADDR_MASK;
             if (pdpte_phyaddr != (expected_1gb + i) * _1GB_SIZE_LOCAL)
                 return -EIO;
         }
         ksetmem_64(&pdpt_arr[pdpte_index], 0, sizeof(PageTableEntryUnion) * count);
         if (stats != nullptr)
-            stats->pte_cleared += static_cast<uint64_t>(count) * 512ull * 512ull;
-        for (uint16_t i = 0; i < count; i++) {
+            stats->pte_cleared += static_cast<u64>(count) * 512ull * 512ull;
+        for (u16 i = 0; i < count; i++) {
             if (will_invalidate_soon) {
                 vaddr_t va = vaddr_base + (vaddr_t)i * _1GB_SIZE_LOCAL;
                 asm volatile("invlpg %0" : : "m"(va));
@@ -641,7 +642,7 @@ struct lowhalf_clear_ctx {
         }
 
         bool pdpt_all_empty = true;
-        for (uint16_t i = 0; i < 512; i++) {
+        for (u16 i = 0; i < 512; i++) {
             if (pdpt_arr[i].raw) {
                 pdpt_all_empty = false;
                 break;
@@ -655,7 +656,7 @@ struct lowhalf_clear_ctx {
     }
 };
 
-uint64_t min_u64(uint64_t a, uint64_t b) { return a < b ? a : b; }
+u64 min_u64(u64 a, u64 b) { return a < b ? a : b; }
 
 }  // namespace
 
@@ -669,7 +670,7 @@ int AddressSpace::enable_low_half_vm_interval(vm_interval interval,
     vaddr_t end_vaddr = interval.vbase() + interval.byte_cnt();
     bool is_reach_va_bottom = false;
     if (curr_vaddr < ADDR_VM_BOTTOM) {
-        uint32_t gap = ADDR_VM_BOTTOM - curr_vaddr;
+        u32 gap = ADDR_VM_BOTTOM - curr_vaddr;
         curr_vaddr = ADDR_VM_BOTTOM;
         curr_paddr += gap;
         is_reach_va_bottom = true;
@@ -696,18 +697,18 @@ int AddressSpace::enable_low_half_vm_interval(vm_interval interval,
     for (int i = 0; i < 5; i++) {
         auto& entry = package.entryies[i];
         if (entry.num_of_pages == 0) continue;
-        uint64_t psize = entry.page_size_in_byte;
+        u64 psize = entry.page_size_in_byte;
         if (psize == 0) return -EINVAL;
         if ((entry.vbase % psize) != 0 || (entry.phybase % psize) != 0) {
             return -EINVAL;
         }
         switch (entry.page_size_in_byte) {
         case _1GB_SIZE: {
-            uint64_t left = entry.num_of_pages;
-            uint16_t pdpte_idx = (entry.vbase / _1GB_SIZE) & 0x1FF;
-            uint64_t processed = 0;
+            u64 left = entry.num_of_pages;
+            u16 pdpte_idx = (entry.vbase / _1GB_SIZE) & 0x1FF;
+            u64 processed = 0;
             while (left > 0) {
-                uint16_t this_count = static_cast<uint16_t>(min_u64(left, 512 - pdpte_idx));
+                u16 this_count = static_cast<u16>(min_u64(left, 512 - pdpte_idx));
                 phyaddr_t this_phybase = entry.phybase + processed * _1GB_SIZE;
                 vaddr_t this_vbase = entry.vbase + processed * _1GB_SIZE;
                 int rc = ctx.pdpte_1gb(this_phybase, this_vbase, this_count);
@@ -719,11 +720,11 @@ int AddressSpace::enable_low_half_vm_interval(vm_interval interval,
             break;
         }
         case _2MB_SIZE: {
-            uint64_t left = entry.num_of_pages;
-            uint16_t pde_idx = (entry.vbase / _2MB_SIZE) & 0x1FF;
-            uint64_t processed = 0;
+            u64 left = entry.num_of_pages;
+            u16 pde_idx = (entry.vbase / _2MB_SIZE) & 0x1FF;
+            u64 processed = 0;
             while (left > 0) {
-                uint16_t this_count = static_cast<uint16_t>(min_u64(left, 512 - pde_idx));
+                u16 this_count = static_cast<u16>(min_u64(left, 512 - pde_idx));
                 phyaddr_t this_phybase = entry.phybase + processed * _2MB_SIZE;
                 vaddr_t this_vbase = entry.vbase + processed * _2MB_SIZE;
                 int rc = ctx.pde_2mb(this_phybase, this_vbase, this_count);
@@ -735,11 +736,11 @@ int AddressSpace::enable_low_half_vm_interval(vm_interval interval,
             break;
         }
         case _4KB_SIZE: {
-            uint64_t left = entry.num_of_pages;
-            uint16_t pte_idx = (entry.vbase / _4KB_SIZE) & 0x1FF;
-            uint64_t processed = 0;
+            u64 left = entry.num_of_pages;
+            u16 pte_idx = (entry.vbase / _4KB_SIZE) & 0x1FF;
+            u64 processed = 0;
             while (left > 0) {
-                uint16_t this_count = static_cast<uint16_t>(min_u64(left, 512 - pte_idx));
+                u16 this_count = static_cast<u16>(min_u64(left, 512 - pte_idx));
                 phyaddr_t this_phybase = entry.phybase + processed * _4KB_SIZE;
                 vaddr_t this_vbase = entry.vbase + processed * _4KB_SIZE;
                 int rc = ctx.pte_4kb(this_phybase, this_vbase, this_count);
@@ -771,7 +772,7 @@ int AddressSpace::disable_low_half_vm_interval(vm_interval interval,
         return -EINVAL;
     }
 
-    uint64_t currunt_roottb_phyaddr = 0;
+    u64 currunt_roottb_phyaddr = 0;
     asm volatile("mov %%cr3, %0" : "=r"(currunt_roottb_phyaddr));
     lowhalf_clear_ctx ctx{};
     ctx.pml4_base = pml4_phybase;
@@ -789,18 +790,18 @@ int AddressSpace::disable_low_half_vm_interval(vm_interval interval,
         for (int i = 0; i < 5; i++) {
             auto& entry = package.entryies[i];
             if (entry.num_of_pages == 0) continue;
-            uint64_t psize = entry.page_size_in_byte;
+            u64 psize = entry.page_size_in_byte;
             if (psize == 0) return -EINVAL;
             if ((entry.vbase % psize) != 0 || (entry.phybase % psize) != 0) {
                 return -EINVAL;
             }
             switch (entry.page_size_in_byte) {
             case _1GB_SIZE: {
-                uint64_t left = entry.num_of_pages;
-                uint16_t pdpte_idx = (entry.vbase / _1GB_SIZE) & 0x1FF;
-                uint64_t processed = 0;
+                u64 left = entry.num_of_pages;
+                u16 pdpte_idx = (entry.vbase / _1GB_SIZE) & 0x1FF;
+                u64 processed = 0;
                 while (left > 0) {
-                    uint16_t this_count = static_cast<uint16_t>(min_u64(left, 512 - pdpte_idx));
+                    u16 this_count = static_cast<u16>(min_u64(left, 512 - pdpte_idx));
                     phyaddr_t this_phybase = entry.phybase + processed * _1GB_SIZE;
                     vaddr_t this_vbase = entry.vbase + processed * _1GB_SIZE;
                     int rc = ctx.pdpte_1gb(this_phybase, this_vbase, this_count);
@@ -813,13 +814,13 @@ int AddressSpace::disable_low_half_vm_interval(vm_interval interval,
             }
             case _2MB_SIZE: {
                 int rc = ctx.pde_2mb(entry.phybase, entry.vbase,
-                                     static_cast<uint16_t>(entry.num_of_pages));
+                                     static_cast<u16>(entry.num_of_pages));
                 if (rc < 0) return rc;
                 break;
             }
             case _4KB_SIZE: {
                 int rc = ctx.pte_4kb(entry.phybase, entry.vbase,
-                                     static_cast<uint16_t>(entry.num_of_pages));
+                                     static_cast<u16>(entry.num_of_pages));
                 if (rc < 0) return rc;
                 break;
             }
@@ -833,14 +834,14 @@ int AddressSpace::disable_low_half_vm_interval(vm_interval interval,
         for (int i = 0; i < 5; i++) {
             auto& entry = package.entryies[i];
             if (entry.num_of_pages == 0) continue;
-            uint64_t psize = entry.page_size_in_byte;
+            u64 psize = entry.page_size_in_byte;
             if (psize == 0) return -EINVAL;
             if ((entry.vbase % psize) != 0 || (entry.phybase % psize) != 0) {
                 return -EINVAL;
             }
             switch (entry.page_size_in_byte) {
             case _2MB_SIZE: {
-                for (uint64_t j = 0; j < entry.num_of_pages; j++) {
+                for (u64 j = 0; j < entry.num_of_pages; j++) {
                     int rc = ctx.pde_2mb(entry.phybase + j * _2MB_SIZE,
                                          entry.vbase + j * _2MB_SIZE, 1);
                     if (rc < 0) return rc;
@@ -849,7 +850,7 @@ int AddressSpace::disable_low_half_vm_interval(vm_interval interval,
             }
             case _4KB_SIZE: {
                 int rc = ctx.pte_4kb(entry.phybase, entry.vbase,
-                                     static_cast<uint16_t>(entry.num_of_pages));
+                                     static_cast<u16>(entry.num_of_pages));
                 if (rc < 0) return rc;
                 break;
             }
@@ -863,7 +864,7 @@ int AddressSpace::disable_low_half_vm_interval(vm_interval interval,
         for (int i = 0; i < 5; i++) {
             auto& entry = package.entryies[i];
             if (entry.page_size_in_byte != _4KB_SIZE) continue;
-            for (uint64_t j = 0; j < entry.num_of_pages; j++) {
+            for (u64 j = 0; j < entry.num_of_pages; j++) {
                 int rc = ctx.pte_4kb(entry.phybase + j * _4KB_SIZE,
                                      entry.vbase + j * _4KB_SIZE, 1);
                 if (rc < 0) return rc;
@@ -884,15 +885,15 @@ void AddressSpace::release_deferred_pt_pages(vm_unmap_stats_t* stats)
 
     /* 即将归还整页表页：先让本 AS 在所有核上的整 PCID 失效（含
      * paging-structure cache）。execute 的 npages > 精确阈值即走整 PCID。 */
-    uint64_t target_mask[TLB_CPU_MASK_WORDS];
-    uint64_t epoch = 0;
+    u64 target_mask[TLB_CPU_MASK_WORDS];
+    u64 epoch = 0;
     {
         spinrwlock_interrupt_about_write_guard lock_guard(lock);
         epoch = tlb_invalidate_prepare(target_mask);
     }
     tlb_invalidate_execute(0, 4097, epoch, target_mask);
 
-    for (uint32_t i = 0; i < stats->deferred_pt_free_count &&
+    for (u32 i = 0; i < stats->deferred_pt_free_count &&
                            i < VM_UNMAP_DEFERRED_PT_MAX; ++i) {
         if (stats->deferred_pt_free[i] != 0) {
             (void)pgtable_page_free(stats->deferred_pt_free[i]);
@@ -904,7 +905,7 @@ void AddressSpace::release_deferred_pt_pages(vm_unmap_stats_t* stats)
 
 /* ── TLB 失效（R-07）：当前 AS 逐页 invlpg；非当前 AS INVPCID type 3 ──
  * 与 protect_low_half_range 同口径；不改页表、不动 occupied_size。 */
-int AddressSpace::invalidate_low_half_range(uint64_t vpn, uint64_t npages)
+int AddressSpace::invalidate_low_half_range(u64 vpn, u64 npages)
 {
     if (pglv_4_or_5 != PAGE_TBALE_LV::LV_4) {
         return -EOPNOTSUPP;
@@ -913,16 +914,16 @@ int AddressSpace::invalidate_low_half_range(uint64_t vpn, uint64_t npages)
     if (vpn > (UINT64_MAX >> 12) || npages > (UINT64_MAX >> 12) - vpn) {
         return -EINVAL;
     }
-    const uint64_t start_vaddr = vpn << 12;
-    const uint64_t end_vaddr   = start_vaddr + (npages << 12);
+    const u64 start_vaddr = vpn << 12;
+    const u64 end_vaddr   = start_vaddr + (npages << 12);
     if (start_vaddr < ADDR_VM_BOTTOM || end_vaddr > PAGE_LV4_USERSPACE_SIZE) {
         return -EINVAL;
     }
 
     /* 两阶段：持 AS 写锁递增 epoch + 快照持有位图；出锁后再做本地刷新与
      * 定向远端 IPI/等 ACK（持 AS 叶锁发阻塞 IPI 会违反锁纪律/v4 R3）。 */
-    uint64_t target_mask[TLB_CPU_MASK_WORDS];
-    uint64_t epoch = 0;
+    u64 target_mask[TLB_CPU_MASK_WORDS];
+    u64 epoch = 0;
     {
         spinrwlock_interrupt_about_write_guard lock_guard(lock);
         epoch = tlb_invalidate_prepare(target_mask);
@@ -953,7 +954,7 @@ int AddressSpace::invalidate_low_half_range(uint64_t vpn, uint64_t npages)
  *
  * 不分配页、不改 VMA、不更新 occupied_size。
  * ════════════════════════════════════════════════════════════════════════ */
-int AddressSpace::protect_low_half_range(uint64_t vpn, uint64_t npages,
+int AddressSpace::protect_low_half_range(u64 vpn, u64 npages,
                                          pgaccess access)
 {
     if (pglv_4_or_5 != PAGE_TBALE_LV::LV_4) {
@@ -963,8 +964,8 @@ int AddressSpace::protect_low_half_range(uint64_t vpn, uint64_t npages,
     if (vpn > (UINT64_MAX >> 12) || npages > (UINT64_MAX >> 12) - vpn) {
         return -EINVAL;
     }
-    const uint64_t start_vaddr = vpn << 12;
-    const uint64_t end_vaddr   = start_vaddr + (npages << 12);
+    const u64 start_vaddr = vpn << 12;
+    const u64 end_vaddr   = start_vaddr + (npages << 12);
     if (start_vaddr < ADDR_VM_BOTTOM || end_vaddr > PAGE_LV4_USERSPACE_SIZE) {
         return -EINVAL;
     }
@@ -972,45 +973,45 @@ int AddressSpace::protect_low_half_range(uint64_t vpn, uint64_t npages,
     const cache_table_idx_struct_t cache =
         cache_strategy_to_idx(access.cache_strategy);
 
-    uint64_t target_mask[TLB_CPU_MASK_WORDS];
-    uint64_t epoch = 0;
+    u64 target_mask[TLB_CPU_MASK_WORDS];
+    u64 epoch = 0;
 
     {
         spinrwlock_interrupt_about_write_guard lock_guard(lock);
 
-        for (uint64_t i = 0; i < npages; ++i) {
-            const uint64_t cur_vpn = vpn + i;
+        for (u64 i = 0; i < npages; ++i) {
+            const u64 cur_vpn = vpn + i;
 
             /* 每页从 PML4 重新走：范围一般不跨页表边界，但按页独立最稳。 */
-            const uint16_t pml4_index  = (cur_vpn >> 27) & 0x1FF;
-            const uint16_t pdpte_index = (cur_vpn >> 18) & 0x1FF;
-            const uint16_t pde_index   = (cur_vpn >> 9)  & 0x1FF;
-            const uint16_t pte_index   =  cur_vpn        & 0x1FF;
+            const u16 pml4_index  = (cur_vpn >> 27) & 0x1FF;
+            const u16 pdpte_index = (cur_vpn >> 18) & 0x1FF;
+            const u16 pde_index   = (cur_vpn >> 9)  & 0x1FF;
+            const u16 pte_index   =  cur_vpn        & 0x1FF;
 
-            const uint64_t pml4_addr =
+            const u64 pml4_addr =
                 pml4_phybase + pml4_index * sizeof(PageTableEntryUnion);
-            const uint64_t pml4_raw = PHYACC_READU64(pml4_addr);
+            const u64 pml4_raw = PHYACC_READU64(pml4_addr);
             if (!(pml4_raw & PageTableEntry::P_MASK)) continue;   /* 未映射 */
             const PageTableEntryUnion pml4e = { .raw = pml4_raw };
 
             const phyaddr_t pdpt_base = (pml4e.pml4.pdpte_addr << 12) & PHYS_ADDR_MASK;
-            const uint64_t pdpte_addr =
+            const u64 pdpte_addr =
                 pdpt_base + pdpte_index * sizeof(PageTableEntryUnion);
-            const uint64_t pdpte_raw = PHYACC_READU64(pdpte_addr);
+            const u64 pdpte_raw = PHYACC_READU64(pdpte_addr);
             if (!(pdpte_raw & PageTableEntry::P_MASK)) continue;
             if (pdpte_raw & PDPTE::PS_MASK) return -EOPNOTSUPP;  /* 1GB */
 
             const PageTableEntryUnion pdpte = { .raw = pdpte_raw };
             const phyaddr_t pde_base = (pdpte.pdpte.PD_addr << 12) & PHYS_ADDR_MASK;
-            const uint64_t pde_addr = pde_base + pde_index * sizeof(PageTableEntryUnion);
-            const uint64_t pde_raw = PHYACC_READU64(pde_addr);
+            const u64 pde_addr = pde_base + pde_index * sizeof(PageTableEntryUnion);
+            const u64 pde_raw = PHYACC_READU64(pde_addr);
             if (!(pde_raw & PageTableEntry::P_MASK)) continue;
             if (pde_raw & PDE::PS_MASK) return -EOPNOTSUPP;       /* 2MB */
 
             const PageTableEntryUnion pde = { .raw = pde_raw };
             const phyaddr_t pt_base = (pde.pde.pt_addr << 12) & PHYS_ADDR_MASK;
-            const uint64_t pte_addr = pt_base + pte_index * sizeof(PageTableEntryUnion);
-            const uint64_t pte_raw = PHYACC_READU64(pte_addr);
+            const u64 pte_addr = pt_base + pte_index * sizeof(PageTableEntryUnion);
+            const u64 pte_raw = PHYACC_READU64(pte_addr);
             if (!(pte_raw & PageTableEntry::P_MASK)) continue;   /* 未映射：跳过 */
 
             PageTableEntryUnion np = { .raw = pte_raw };   /* 保留 page_addr 等 */
@@ -1049,9 +1050,9 @@ int AddressSpace::protect_low_half_range(uint64_t vpn, uint64_t npages,
  * 清 D 后不失效 TLB 会让处理器继续用缓存的 dirty=1 项，后续 store 不再回写
  * D 位，因此 TLB 失效必须完成。
  * ════════════════════════════════════════════════════════════════════════ */
-int AddressSpace::scan_clear_pte_dirty(uint64_t vpn, uint64_t npages,
-                                          uint64_t* out_vpns, uint32_t cap,
-                                          uint64_t* cursor, uint32_t* out_count)
+int AddressSpace::scan_clear_pte_dirty(u64 vpn, u64 npages,
+                                          u64* out_vpns, u32 cap,
+                                          u64* cursor, u32* out_count)
 {
     if (out_count != nullptr) *out_count = 0;
     if (pglv_4_or_5 != PAGE_TBALE_LV::LV_4) {
@@ -1068,55 +1069,55 @@ int AddressSpace::scan_clear_pte_dirty(uint64_t vpn, uint64_t npages,
     if (vpn > (UINT64_MAX >> 12) || npages > (UINT64_MAX >> 12) - vpn) {
         return -EINVAL;
     }
-    const uint64_t start_vaddr = vpn << 12;
-    const uint64_t end_vaddr   = start_vaddr + (npages << 12);
+    const u64 start_vaddr = vpn << 12;
+    const u64 end_vaddr   = start_vaddr + (npages << 12);
     if (start_vaddr < ADDR_VM_BOTTOM || end_vaddr > PAGE_LV4_USERSPACE_SIZE) {
         return -EINVAL;
     }
 
-    const uint64_t end_vpn = vpn + npages;
-    uint64_t cur = *cursor;
+    const u64 end_vpn = vpn + npages;
+    u64 cur = *cursor;
     if (cur < vpn) cur = vpn;
     if (cur >= end_vpn) {
         *cursor = end_vpn;
         return 0;
     }
 
-    uint32_t n = 0;
+    u32 n = 0;
     bool huge = false;
     {
         spinrwlock_interrupt_about_write_guard lock_guard(lock);
 
         while (cur < end_vpn) {
-            const uint16_t pml4_index  = (cur >> 27) & 0x1FF;
-            const uint16_t pdpte_index = (cur >> 18) & 0x1FF;
-            const uint16_t pde_index   = (cur >> 9)  & 0x1FF;
-            const uint16_t pte_index   =  cur        & 0x1FF;
+            const u16 pml4_index  = (cur >> 27) & 0x1FF;
+            const u16 pdpte_index = (cur >> 18) & 0x1FF;
+            const u16 pde_index   = (cur >> 9)  & 0x1FF;
+            const u16 pte_index   =  cur        & 0x1FF;
 
-            const uint64_t pml4_addr =
+            const u64 pml4_addr =
                 pml4_phybase + pml4_index * sizeof(PageTableEntryUnion);
-            const uint64_t pml4_raw = PHYACC_READU64(pml4_addr);
+            const u64 pml4_raw = PHYACC_READU64(pml4_addr);
             if (!(pml4_raw & PageTableEntry::P_MASK)) { ++cur; continue; }
             const PageTableEntryUnion pml4e = { .raw = pml4_raw };
 
             const phyaddr_t pdpt_base = (pml4e.pml4.pdpte_addr << 12) & PHYS_ADDR_MASK;
-            const uint64_t pdpte_addr =
+            const u64 pdpte_addr =
                 pdpt_base + pdpte_index * sizeof(PageTableEntryUnion);
-            const uint64_t pdpte_raw = PHYACC_READU64(pdpte_addr);
+            const u64 pdpte_raw = PHYACC_READU64(pdpte_addr);
             if (!(pdpte_raw & PageTableEntry::P_MASK)) { ++cur; continue; }
             if (pdpte_raw & PDPTE::PS_MASK) { huge = true; break; }
 
             const PageTableEntryUnion pdpte = { .raw = pdpte_raw };
             const phyaddr_t pde_base = (pdpte.pdpte.PD_addr << 12) & PHYS_ADDR_MASK;
-            const uint64_t pde_addr = pde_base + pde_index * sizeof(PageTableEntryUnion);
-            const uint64_t pde_raw = PHYACC_READU64(pde_addr);
+            const u64 pde_addr = pde_base + pde_index * sizeof(PageTableEntryUnion);
+            const u64 pde_raw = PHYACC_READU64(pde_addr);
             if (!(pde_raw & PageTableEntry::P_MASK)) { ++cur; continue; }
             if (pde_raw & PDE::PS_MASK) { huge = true; break; }
 
             const PageTableEntryUnion pde = { .raw = pde_raw };
             const phyaddr_t pt_base = (pde.pde.pt_addr << 12) & PHYS_ADDR_MASK;
-            const uint64_t pte_addr = pt_base + pte_index * sizeof(PageTableEntryUnion);
-            const uint64_t pte_raw = PHYACC_READU64(pte_addr);
+            const u64 pte_addr = pt_base + pte_index * sizeof(PageTableEntryUnion);
+            const u64 pte_raw = PHYACC_READU64(pte_addr);
             if (!(pte_raw & PageTableEntry::P_MASK)) { ++cur; continue; }
 
             PageTableEntryUnion pte = { .raw = pte_raw };
@@ -1143,10 +1144,10 @@ int AddressSpace::scan_clear_pte_dirty(uint64_t vpn, uint64_t npages,
      * 定向跨核 shootdown 等 ACK）。out_vpns 按扫描升序，天然有序。 */
     int inv_err = 0;
     bool inv_failed = false;
-    uint32_t i = 0;
+    u32 i = 0;
     while (i < n) {
-        const uint64_t r_start = out_vpns[i];
-        uint64_t r_len = 1;
+        const u64 r_start = out_vpns[i];
+        u64 r_len = 1;
         while (i + r_len < n &&
                out_vpns[i + r_len] == r_start + r_len) {
             ++r_len;
@@ -1156,7 +1157,7 @@ int AddressSpace::scan_clear_pte_dirty(uint64_t vpn, uint64_t npages,
             inv_err = ik;
             inv_failed = true;
         }
-        i += static_cast<uint32_t>(r_len);
+        i += static_cast<u32>(r_len);
     }
 
     if (huge) {
@@ -1178,10 +1179,10 @@ int AddressSpace::scan_clear_pte_dirty(uint64_t vpn, uint64_t npages,
  *   · 出 AS 写锁后对已清位的连续 vpn 段调 invalidate_low_half_range。
  * 本原语当前只由 ummu_harvest_pte_ad 未来接入；无调用者时零行为变化。
  * ════════════════════════════════════════════════════════════════════════ */
-int AddressSpace::scan_clear_pte_ad(uint64_t vpn, uint64_t npages,
-                                     uint64_t* out_vpns, uint8_t* out_bits,
-                                     uint32_t cap, uint64_t* cursor,
-                                     uint32_t* out_count)
+int AddressSpace::scan_clear_pte_ad(u64 vpn, u64 npages,
+                                     u64* out_vpns, u8* out_bits,
+                                     u32 cap, u64* cursor,
+                                     u32* out_count)
 {
     if (out_count != nullptr) *out_count = 0;
     if (pglv_4_or_5 != PAGE_TBALE_LV::LV_4) {
@@ -1198,78 +1199,78 @@ int AddressSpace::scan_clear_pte_ad(uint64_t vpn, uint64_t npages,
     if (vpn > (UINT64_MAX >> 12) || npages > (UINT64_MAX >> 12) - vpn) {
         return -EINVAL;
     }
-    const uint64_t start_vaddr = vpn << 12;
-    const uint64_t end_vaddr   = start_vaddr + (npages << 12);
+    const u64 start_vaddr = vpn << 12;
+    const u64 end_vaddr   = start_vaddr + (npages << 12);
     if (start_vaddr < ADDR_VM_BOTTOM || end_vaddr > PAGE_LV4_USERSPACE_SIZE) {
         return -EINVAL;
     }
 
-    const uint64_t end_vpn = vpn + npages;
-    uint64_t cur = *cursor;
+    const u64 end_vpn = vpn + npages;
+    u64 cur = *cursor;
     if (cur < vpn) cur = vpn;
     if (cur >= end_vpn) {
         *cursor = end_vpn;
         return 0;
     }
 
-    constexpr uint64_t kAdMask = PageTableEntry::A_MASK | PTE::D_MASK;
-    uint32_t n = 0;
+    constexpr u64 kAdMask = PageTableEntry::A_MASK | PTE::D_MASK;
+    u32 n = 0;
     bool huge = false;
     {
         spinrwlock_interrupt_about_write_guard lock_guard(lock);
 
         while (cur < end_vpn) {
-            const uint16_t pml4_index  = (cur >> 27) & 0x1FF;
-            const uint16_t pdpte_index = (cur >> 18) & 0x1FF;
-            const uint16_t pde_index   = (cur >> 9)  & 0x1FF;
-            const uint16_t pte_index   =  cur        & 0x1FF;
+            const u16 pml4_index  = (cur >> 27) & 0x1FF;
+            const u16 pdpte_index = (cur >> 18) & 0x1FF;
+            const u16 pde_index   = (cur >> 9)  & 0x1FF;
+            const u16 pte_index   =  cur        & 0x1FF;
 
-            const uint64_t pml4_addr =
+            const u64 pml4_addr =
                 pml4_phybase + pml4_index * sizeof(PageTableEntryUnion);
-            const uint64_t pml4_raw = PHYACC_READU64(pml4_addr);
+            const u64 pml4_raw = PHYACC_READU64(pml4_addr);
             if (!(pml4_raw & PageTableEntry::P_MASK)) { ++cur; continue; }
             const PageTableEntryUnion pml4e = { .raw = pml4_raw };
 
             const phyaddr_t pdpt_base =
                 (pml4e.pml4.pdpte_addr << 12) & PHYS_ADDR_MASK;
-            const uint64_t pdpte_addr =
+            const u64 pdpte_addr =
                 pdpt_base + pdpte_index * sizeof(PageTableEntryUnion);
-            const uint64_t pdpte_raw = PHYACC_READU64(pdpte_addr);
+            const u64 pdpte_raw = PHYACC_READU64(pdpte_addr);
             if (!(pdpte_raw & PageTableEntry::P_MASK)) { ++cur; continue; }
             if (pdpte_raw & PDPTE::PS_MASK) { huge = true; break; }
 
             const PageTableEntryUnion pdpte = { .raw = pdpte_raw };
             const phyaddr_t pde_base =
                 (pdpte.pdpte.PD_addr << 12) & PHYS_ADDR_MASK;
-            const uint64_t pde_addr =
+            const u64 pde_addr =
                 pde_base + pde_index * sizeof(PageTableEntryUnion);
-            const uint64_t pde_raw = PHYACC_READU64(pde_addr);
+            const u64 pde_raw = PHYACC_READU64(pde_addr);
             if (!(pde_raw & PageTableEntry::P_MASK)) { ++cur; continue; }
             if (pde_raw & PDE::PS_MASK) { huge = true; break; }
 
             const PageTableEntryUnion pde = { .raw = pde_raw };
             const phyaddr_t pt_base =
                 (pde.pde.pt_addr << 12) & PHYS_ADDR_MASK;
-            const uint64_t pte_addr =
+            const u64 pte_addr =
                 pt_base + pte_index * sizeof(PageTableEntryUnion);
-            const uint64_t pte_raw = PHYACC_READU64(pte_addr);
+            const u64 pte_raw = PHYACC_READU64(pte_addr);
             if (!(pte_raw & PageTableEntry::P_MASK)) { ++cur; continue; }
             if ((pte_raw & kAdMask) == 0) { ++cur; continue; }
 
             /* cap 满：停在这条仍有 A/D 且尚未清位的 PTE 上，交给下一批。 */
             if (n >= cap) break;
 
-            uint64_t* const pte_ptr = reinterpret_cast<uint64_t*>(PHYACC_VA(pte_addr));
-            uint64_t old = __atomic_load_n(pte_ptr, __ATOMIC_RELAXED);
-            uint8_t got_bits = 0;
+            u64* const pte_ptr = reinterpret_cast<u64*>(PHYACC_VA(pte_addr));
+            u64 old = __atomic_load_n(pte_ptr, __ATOMIC_RELAXED);
+            u8 got_bits = 0;
             bool cleared = false;
             for (;;) {
                 if (!(old & PageTableEntry::P_MASK)) break;
-                const uint8_t bits = static_cast<uint8_t>(
+                const u8 bits = static_cast<u8>(
                     ((old & PageTableEntry::A_MASK) ? PTE_AD_ACCESSED : 0u) |
                     ((old & PTE::D_MASK)            ? PTE_AD_DIRTY    : 0u));
                 if (bits == 0) break;
-                const uint64_t desired = old & ~kAdMask;
+                const u64 desired = old & ~kAdMask;
                 if (__atomic_compare_exchange_n(pte_ptr, &old, desired, false,
                                                 __ATOMIC_ACQ_REL,
                                                 __ATOMIC_ACQUIRE)) {
@@ -1296,10 +1297,10 @@ int AddressSpace::scan_clear_pte_ad(uint64_t vpn, uint64_t npages,
      * 定向跨核 shootdown 等 ACK）；out_vpns 升序，天然有序。 */
     int inv_err = 0;
     bool inv_failed = false;
-    uint32_t i = 0;
+    u32 i = 0;
     while (i < n) {
-        const uint64_t r_start = out_vpns[i];
-        uint64_t r_len = 1;
+        const u64 r_start = out_vpns[i];
+        u64 r_len = 1;
         while (i + r_len < n && out_vpns[i + r_len] == r_start + r_len) {
             ++r_len;
         }
@@ -1308,7 +1309,7 @@ int AddressSpace::scan_clear_pte_ad(uint64_t vpn, uint64_t npages,
             inv_err = ik;
             inv_failed = true;
         }
-        i += static_cast<uint32_t>(r_len);
+        i += static_cast<u32>(r_len);
     }
 
     if (huge) return -EOPNOTSUPP;

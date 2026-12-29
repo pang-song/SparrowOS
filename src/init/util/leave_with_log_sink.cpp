@@ -83,6 +83,7 @@
  *
  * 弱符号：panic.elf / 未来完整写路径的同名强符号可覆盖本实现。
  */
+#include "abi/base_types.h"
 #include "init/util/leave_with_log.h"
 #include "init/util/ring_log_text.h"
 #include "util/fullmemdump.h"
@@ -102,39 +103,39 @@ const rfs_env_t* env();
 namespace {
 
 /// 落盘头长度：leave_with_log_header 恒 88B（static_assert 在 leave_with_log.h）
-constexpr uint64_t sink_header_bytes = 88;
+constexpr u64 sink_header_bytes = 88;
 
 /// 回读分块：64KiB（BSS 常驻，避免在 init 栈上再叠一层大缓冲）
-constexpr uint64_t verify_chunk_bytes = 64 * 1024;
-uint8_t g_verify_buf[verify_chunk_bytes];
+constexpr u64 verify_chunk_bytes = 64 * 1024;
+u8 g_verify_buf[verify_chunk_bytes];
 
 /// 名字上限："init_log_" + 20 Base32 + ".txt" = 33B（+1 结尾）；
 /// ≤ 40B 内联名上限。撞名重试时盐只 +1，长度不变。
-constexpr uint32_t log_name_chars  = 33;
-constexpr uint32_t log_name_max    = log_name_chars + 1;
-constexpr uint32_t log_name_attempts = 8;   ///< 冲突重试上限（见文件头）
+constexpr u32 log_name_chars  = 33;
+constexpr u32 log_name_max    = log_name_chars + 1;
+constexpr u32 log_name_attempts = 8;   ///< 冲突重试上限（见文件头）
 
 /// 日志目录（卷内一级子目录；不存在时 sink 会自己 mkdir，失败则退回卷根）
 constexpr const char log_dir[] = "/sparrowOS_logs";
 
 /// 完整路径缓冲："/sparrowOS_logs/" (16) + 29 + NUL → 64 足够
-constexpr uint32_t log_path_max = 64;
+constexpr u32 log_path_max = 64;
 
 /// 一次性读 TSC；非 x86 宿主（只有自测会碰到）退化为 0（靠其它盐项区分）。
-inline uint64_t sink_rdtsc()
+inline u64 sink_rdtsc()
 {
 #if defined(__x86_64__) || defined(__i386__)
-    return (uint64_t)__builtin_ia32_rdtsc();
+    return (u64)__builtin_ia32_rdtsc();
 #else
     return 0;
 #endif
 }
 
 /// 64 位值 → 16 位小写 hex（freestanding：init.elf 无 snprintf/libc）
-void u64_hex16(uint64_t v, char out[16])
+void u64_hex16(u64 v, char out[16])
 {
     static const char digits[17] = "0123456789abcdef";
-    for (uint32_t i = 0; i < 16; ++i) out[15 - i] = digits[(v >> (i * 4)) & 0xF];
+    for (u32 i = 0; i < 16; ++i) out[15 - i] = digits[(v >> (i * 4)) & 0xF];
 }
 
 /// 日志名 = init_log_<salt><ext>；salt 是 20 字符 Base32（启动盐 + attempt）。
@@ -143,11 +144,11 @@ void u64_hex16(uint64_t v, char out[16])
 void make_log_name(const char* salt_text, const char ext[5], char out[log_name_max])
 {
     static const char prefix[] = "init_log_";
-    uint32_t n = 0;
+    u32 n = 0;
     while (prefix[n] != '\0') { out[n] = prefix[n]; ++n; }
-    for (uint32_t i = 0; salt_text[i] != '\0' && n + 1 < log_name_max; ++i)
+    for (u32 i = 0; salt_text[i] != '\0' && n + 1 < log_name_max; ++i)
         out[n++] = salt_text[i];
-    for (uint32_t i = 0; i < 4 && n + 1 < log_name_max; ++i)
+    for (u32 i = 0; i < 4 && n + 1 < log_name_max; ++i)
         out[n++] = ext[i];
     out[n] = '\0';
 }
@@ -159,25 +160,25 @@ void make_log_path(const char* dir, const char* salt_text, const char ext[5],
     char name[log_name_max];
     make_log_name(salt_text, ext, name);
 
-    uint32_t n = 0;
+    u32 n = 0;
     if (dir != nullptr) {
         while (dir[n] != '\0' && n + 1 < log_path_max) { out[n] = dir[n]; ++n; }
         if (n != 0) out[n++] = '/';
     }
-    for (uint32_t i = 0; name[i] != '\0' && n + 1 < log_path_max; ++i) out[n++] = name[i];
+    for (u32 i = 0; name[i] != '\0' && n + 1 < log_path_max; ++i) out[n++] = name[i];
     out[n] = '\0';
 }
 
 /// 盐 = XXH64(seed=0) over {tsc, mileage, record_count, payload_bytes, attempt}
 struct salt_mix {
-    uint64_t tsc;
-    uint64_t mileage;
-    uint64_t record_count;
-    uint64_t payload_bytes;
-    uint64_t attempt;
+    u64 tsc;
+    u64 mileage;
+    u64 record_count;
+    u64 payload_bytes;
+    u64 attempt;
 };
 
-uint64_t sink_salt(const leave_with_log_header* hdr, uint64_t payload_bytes, uint32_t attempt)
+u64 sink_salt(const leave_with_log_header* hdr, u64 payload_bytes, u32 attempt)
 {
     salt_mix mix{};
     mix.tsc           = sink_rdtsc();
@@ -192,9 +193,9 @@ uint64_t sink_salt(const leave_with_log_header* hdr, uint64_t payload_bytes, uin
  * 逐字节比对一块；不一致时打印**文件内绝对偏移**并返回 false。
  * @param base_off got[0] 在文件中的偏移
  */
-bool block_matches(const uint8_t* got, const uint8_t* want, uint64_t n, uint64_t base_off)
+bool block_matches(const u8* got, const u8* want, u64 n, u64 base_off)
 {
-    for (uint64_t i = 0; i < n; ++i) {
+    for (u64 i = 0; i < n; ++i) {
         if (got[i] != want[i]) {
             rfs::platform_log("ravenfs sink: verify mismatch at off=%lu",
                               (unsigned long)(base_off + i));
@@ -214,10 +215,10 @@ bool block_matches(const uint8_t* got, const uint8_t* want, uint64_t n, uint64_t
  * @return 0 = 全文一致；负数 = -RC_ERR_*
  */
 int verify_readback(ravenfs_entity_t& fs, const char* path,
-                    const uint8_t hdr_bytes[sink_header_bytes],
-                    const void* payload, uint64_t payload_bytes)
+                    const u8 hdr_bytes[sink_header_bytes],
+                    const void* payload, u64 payload_bytes)
 {
-    const uint64_t total = sink_header_bytes + payload_bytes;
+    const u64 total = sink_header_bytes + payload_bytes;
 
     living_file_t r = fs.open(path);
     if (!r.valid()) {
@@ -228,31 +229,31 @@ int verify_readback(ravenfs_entity_t& fs, const char* path,
     int rc = 0;
 
     /* size 也核一遍：pwrite 成功但 inode size 没提交，是最容易漏的错 */
-    const int64_t fsize = fs.lseek(r, 0, ravenfs_entity_t::seek_end);
-    if (fsize != (int64_t)total) {
+    const i64 fsize = fs.lseek(r, 0, ravenfs_entity_t::seek_end);
+    if (fsize != (i64)total) {
         rfs::platform_log("ravenfs sink: verify size=%ld want=%lu",
                           (long)fsize, (unsigned long)total);
         rc = -RC_ERR_STATE;
     }
 
-    const uint8_t* pl = static_cast<const uint8_t*>(payload);
+    const u8* pl = static_cast<const u8*>(payload);
 
-    uint64_t off = 0;
+    u64 off = 0;
     while (rc == 0 && off < total) {
-        uint64_t n = total - off;
+        u64 n = total - off;
         if (n > verify_chunk_bytes) n = verify_chunk_bytes;
 
-        const int64_t got = fs.pread(r, g_verify_buf, n, off);
-        if (got != (int64_t)n) {
+        const i64 got = fs.pread(r, g_verify_buf, n, off);
+        if (got != (i64)n) {
             rfs::platform_log("ravenfs sink: verify short read off=%lu got=%ld want=%lu",
                               (unsigned long)off, (long)got, (unsigned long)n);
             rc = (got < 0) ? (int)got : -RC_ERR_IO;
             break;
         }
 
-        uint64_t done = 0;
+        u64 done = 0;
         if (off < sink_header_bytes) {
-            const uint64_t h = (n < sink_header_bytes - off) ? n
+            const u64 h = (n < sink_header_bytes - off) ? n
                                                              : (sink_header_bytes - off);
             if (!block_matches(g_verify_buf, hdr_bytes + off, h, off)) {
                 rc = -RC_ERR_STATE;
@@ -262,7 +263,7 @@ int verify_readback(ravenfs_entity_t& fs, const char* path,
         }
         if (done < n) {
             /* 越过 88B 头之后全是 payload；这里 done < n ⇒ payload_bytes > 0 */
-            const uint64_t poff = off + done - sink_header_bytes;
+            const u64 poff = off + done - sink_header_bytes;
             if (!block_matches(g_verify_buf + done, pl + poff, n - done, off + done)) {
                 rc = -RC_ERR_STATE;
                 break;
@@ -286,18 +287,18 @@ int verify_readback(ravenfs_entity_t& fs, const char* path,
 struct text_writer {
     ravenfs_entity_t* fs;
     living_file_t     f;
-    uint64_t          off;   ///< 已写字节数（= 下一个写入偏移）
+    u64          off;   ///< 已写字节数（= 下一个写入偏移）
     int               rc;    ///< 非 0 = 写失败，渲染器据此中止
     rfs::xxh64_state  hs;
 };
 
-int text_emit(void* ctx, const char* p, uint64_t n)
+int text_emit(void* ctx, const char* p, u64 n)
 {
     text_writer* w = static_cast<text_writer*>(ctx);
     if (w->rc != 0) return -1;
 
-    const int64_t got = w->fs->pwrite(w->f, p, n, w->off);
-    if (got != (int64_t)n) {
+    const i64 got = w->fs->pwrite(w->f, p, n, w->off);
+    if (got != (i64)n) {
         rfs::platform_log("ravenfs sink: text write 失败 off=%lu got=%ld want=%lu",
                           (unsigned long)w->off, (long)got, (unsigned long)n);
         w->rc = -RC_ERR_IO;
@@ -316,21 +317,21 @@ int text_emit(void* ctx, const char* p, uint64_t n)
 struct text_verifier {
     ravenfs_entity_t* fs;
     living_file_t     f;
-    uint64_t          total;      ///< 期望文件大小
-    uint64_t          pos;        ///< 已比对的偏移
-    uint64_t          chunk_base; ///< g_verify_buf 覆盖的起始偏移
-    uint64_t          chunk_len;
+    u64          total;      ///< 期望文件大小
+    u64          pos;        ///< 已比对的偏移
+    u64          chunk_base; ///< g_verify_buf 覆盖的起始偏移
+    u64          chunk_len;
     int               rc;
 };
 
-int verify_emit(void* ctx, const char* p, uint64_t n)
+int verify_emit(void* ctx, const char* p, u64 n)
 {
     text_verifier* v = static_cast<text_verifier*>(ctx);
-    uint64_t i = 0;
+    u64 i = 0;
     while (i < n) {
         if (v->pos < v->chunk_base || v->pos >= v->chunk_base + v->chunk_len) {
             v->chunk_base = v->pos;
-            uint64_t want = v->total - v->chunk_base;
+            u64 want = v->total - v->chunk_base;
             if (want > verify_chunk_bytes) want = verify_chunk_bytes;
             if (want == 0) {
                 rfs::platform_log("ravenfs sink: verify 越界（重放比文件长）off=%lu",
@@ -338,8 +339,8 @@ int verify_emit(void* ctx, const char* p, uint64_t n)
                 v->rc = -RC_ERR_STATE;
                 return -1;
             }
-            const int64_t got = v->fs->pread(v->f, g_verify_buf, want, v->chunk_base);
-            if (got != (int64_t)want) {
+            const i64 got = v->fs->pread(v->f, g_verify_buf, want, v->chunk_base);
+            if (got != (i64)want) {
                 rfs::platform_log("ravenfs sink: verify short read off=%lu got=%ld want=%lu",
                                   (unsigned long)v->chunk_base, (long)got,
                                   (unsigned long)want);
@@ -349,13 +350,13 @@ int verify_emit(void* ctx, const char* p, uint64_t n)
             v->chunk_len = want;
         }
 
-        const uint64_t in_chunk = v->pos - v->chunk_base;
-        uint64_t take = n - i;
-        const uint64_t avail = v->chunk_len - in_chunk;
+        const u64 in_chunk = v->pos - v->chunk_base;
+        u64 take = n - i;
+        const u64 avail = v->chunk_len - in_chunk;
         if (take > avail) take = avail;
 
         if (!block_matches(g_verify_buf + in_chunk,
-                           reinterpret_cast<const uint8_t*>(p) + i, take, v->pos)) {
+                           reinterpret_cast<const u8*>(p) + i, take, v->pos)) {
             v->rc = -RC_ERR_STATE;
             return -1;
         }
@@ -371,7 +372,7 @@ int verify_emit(void* ctx, const char* p, uint64_t n)
  */
 int verify_text(ravenfs_entity_t& fs, const char* path,
                 const leave_with_log_header* hdr, const void* ring,
-                uint64_t ring_bytes, uint64_t total)
+                u64 ring_bytes, u64 total)
 {
     living_file_t r = fs.open(path);
     if (!r.valid()) {
@@ -380,8 +381,8 @@ int verify_text(ravenfs_entity_t& fs, const char* path,
     }
 
     int rc = 0;
-    const int64_t fsize = fs.lseek(r, 0, ravenfs_entity_t::seek_end);
-    if (fsize != (int64_t)total) {
+    const i64 fsize = fs.lseek(r, 0, ravenfs_entity_t::seek_end);
+    if (fsize != (i64)total) {
         rfs::platform_log("ravenfs sink: verify size=%ld want=%lu",
                           (long)fsize, (unsigned long)total);
         rc = -RC_ERR_STATE;
@@ -423,13 +424,13 @@ int verify_text(ravenfs_entity_t& fs, const char* path,
  * 路径，回读校验也用完整路径重新 open。
  */
 int open_soaked(ravenfs_entity_t& fs, const leave_with_log_header* hdr,
-                uint64_t payload_bytes, const char* dir, const char ext[5],
+                u64 payload_bytes, const char* dir, const char ext[5],
                 char path[log_path_max], living_file_t& out)
 {
     bool adopted = false;
     const boot_salt_t* bs = boot_salt_current();
     const bool have_boot_salt = boot_salt_is_usable(bs);
-    for (uint32_t attempt = 0; attempt < log_name_attempts; ++attempt) {
+    for (u32 attempt = 0; attempt < log_name_attempts; ++attempt) {
         char salt_text[BOOT_SALT_TEXT_CAP];
         if (have_boot_salt) {
             boot_salt_b32_plus(bs->text, attempt, salt_text);   /* 撞名 +1 */
@@ -446,7 +447,7 @@ int open_soaked(ravenfs_entity_t& fs, const leave_with_log_header* hdr,
             return (out.err < 0) ? out.err : -RC_ERR_STATE;
         }
 
-        const int64_t size = fs.lseek(out, 0, ravenfs_entity_t::seek_end);
+        const i64 size = fs.lseek(out, 0, ravenfs_entity_t::seek_end);
         if (size < 0) {
             rfs::platform_log("ravenfs sink: lseek(%s) 失败 rc=%ld", path, (long)size);
             (void)fs.close(out);
@@ -501,7 +502,7 @@ struct fs_heap_release_guard {
 extern "C" __attribute__((weak))
 int init_leave_with_log_sink(const leave_with_log_header* hdr,
                              const void* payload,
-                             uint64_t payload_bytes,
+                             u64 payload_bytes,
                              const char* target_uuid,
                              blk::device* target)
 {
@@ -517,8 +518,8 @@ int init_leave_with_log_sink(const leave_with_log_header* hdr,
                           (unsigned long)payload_bytes);
         return -RC_ERR_STATE;
     }
-    /* 文件尺寸要落 inode.size（64 位但接口全程 int64_t 返回），先挡溢出 */
-    if (payload_bytes > (uint64_t)INT64_MAX - sink_header_bytes) {
+    /* 文件尺寸要落 inode.size（64 位但接口全程 i64 返回），先挡溢出 */
+    if (payload_bytes > (u64)INT64_MAX - sink_header_bytes) {
         rfs::platform_log("ravenfs sink: payload 过大 %lu", (unsigned long)payload_bytes);
         return -RC_ERR_STATE;
     }
@@ -526,14 +527,14 @@ int init_leave_with_log_sink(const leave_with_log_header* hdr,
     /* ── 落盘口径 = 环的有效前缀（见文件头「为什么只写有效前缀」）──
      * mileage 是累计里程：min(mileage, buffSize) 之后从未被写过。未回绕时
      * 有效历史就是 payload 的前 mileage 字节，回绕后整块有效。 */
-    uint64_t payload_out = payload_bytes;
+    u64 payload_out = payload_bytes;
     if (hdr != nullptr && hdr->mileage < payload_out) {
         payload_out = hdr->mileage;
     }
 
     /* 头来源：优先 hdr 结构体前 88B；为空时退化为 payload 前 88B（并注明）。
      * 两条路径下「落盘内容」都是 hdr_bytes ‖ payload，hash 也按这个定义算。 */
-    uint8_t hdr_bytes[sink_header_bytes];
+    u8 hdr_bytes[sink_header_bytes];
     if (hdr != nullptr) {
         __builtin_memcpy(hdr_bytes, hdr, sink_header_bytes);
     } else if (payload != nullptr && payload_bytes >= sink_header_bytes) {
@@ -606,7 +607,7 @@ int init_leave_with_log_sink(const leave_with_log_header* hdr,
 
     /* ④ 落盘：文本形态走渲染器（4KiB 缓冲流式 pwrite）；二进制形态写
      *    88B 头 + payload 有效前缀。两种形态都在写的同时算 XXH64。 */
-    uint64_t written = 0;
+    u64 written = 0;
     rfs::xxh64_state hs;
     rfs::xxh64_reset(&hs);
 
@@ -623,12 +624,12 @@ int init_leave_with_log_sink(const leave_with_log_header* hdr,
         written = w.off;
         hs = w.hs;
     } else {
-        const int64_t w1 = fs.pwrite(f, hdr_bytes, sink_header_bytes, 0);
-        int64_t w2 = 0;
-        if (w1 == (int64_t)sink_header_bytes && payload_out != 0)
+        const i64 w1 = fs.pwrite(f, hdr_bytes, sink_header_bytes, 0);
+        i64 w2 = 0;
+        if (w1 == (i64)sink_header_bytes && payload_out != 0)
             w2 = fs.pwrite(f, payload, payload_out, sink_header_bytes);
 
-        if (w1 != (int64_t)sink_header_bytes || w2 != (int64_t)payload_out) {
+        if (w1 != (i64)sink_header_bytes || w2 != (i64)payload_out) {
             rfs::platform_log("ravenfs sink: write 失败 w1=%ld w2=%ld payload=%lu",
                               (long)w1, (long)w2, (unsigned long)payload_out);
             (void)fs.close(f);
@@ -659,7 +660,7 @@ int init_leave_with_log_sink(const leave_with_log_header* hdr,
     if (rc != 0) return (rc < 0) ? rc : -RC_ERR_STATE;
 
     /* ⑦ 成功行（hash 是文件全文的 XXH64，seed=0） */
-    const uint64_t digest = rfs::xxh64_digest(&hs);
+    const u64 digest = rfs::xxh64_digest(&hs);
 
     rfs::platform_log("ravenfs sink: log persisted path=%s size=%lu xxh64=%016lx",
                       path, (unsigned long)written, (unsigned long)digest);

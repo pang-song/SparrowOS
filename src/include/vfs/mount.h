@@ -31,7 +31,7 @@
  * `vfs_mount_tmpfs` 在 tmpfs 侧（M2-1）。
  * ──────────────────────────────────────────────────────────────────────── */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <stddef.h>
 
 #include "vfs/vfs_types.h"
@@ -47,8 +47,8 @@ struct vfsmount_t {
     struct vfs_view_t*  mnt_view;       /* [冻] 所属 view；`..` 到根时用 */
     struct vfsmount_t*  mnt_parent;     /* [软] 同一 view 内的父挂载；根挂载为 null */
     struct dentry_t*    mnt_mountpoint; /* [软] 父挂载里的挂载点；根挂载为 null */
-    uint32_t            mnt_count;      /* [软] vfsmount 引用（view 1 + path 各 1） */
-    uint32_t            mnt_flags;      /* [软] 0.2.0 恒 0 */
+    u32            mnt_count;      /* [软] vfsmount 引用（view 1 + path 各 1） */
+    u32            mnt_flags;      /* [软] 0.2.0 恒 0 */
     Ktemplats::ListIntrusiveNode mnt_view_node; /* [软] view->mounts 链节点 */
 };
 

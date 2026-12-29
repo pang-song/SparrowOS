@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 
 // ════════════════════════════════════════════════════════════════
 // unifont_embed —— 内联 unifont plane0 的唯一声明处
@@ -13,11 +13,11 @@
 //   64K 码点恒等索引；H=16 → row_bytes=2 → 32B/码点；
 //   行主 + MSB-first；半角字形只占每行【左 1 字节】，右侧补 0。
 // ════════════════════════════════════════════════════════════════
-constexpr uint32_t UNIFONT_CELL_H       = 16;
-constexpr uint32_t UNIFONT_ROW_BYTES    = 2;
-constexpr uint32_t UNIFONT_CELL_BYTES   = UNIFONT_CELL_H * UNIFONT_ROW_BYTES;   // 32
-constexpr uint32_t UNIFONT_PLANE0_BYTES = 0x10000u * UNIFONT_CELL_BYTES;        // 2 MiB
-constexpr uint32_t UNIFONT_WIDTH_BYTES  = 0x10000u / 8;                          // 8 KiB
+constexpr u32 UNIFONT_CELL_H       = 16;
+constexpr u32 UNIFONT_ROW_BYTES    = 2;
+constexpr u32 UNIFONT_CELL_BYTES   = UNIFONT_CELL_H * UNIFONT_ROW_BYTES;   // 32
+constexpr u32 UNIFONT_PLANE0_BYTES = 0x10000u * UNIFONT_CELL_BYTES;        // 2 MiB
+constexpr u32 UNIFONT_WIDTH_BYTES  = 0x10000u / 8;                          // 8 KiB
 
 extern "C" {
 extern const unsigned char unifont_plane0[UNIFONT_PLANE0_BYTES];   // 字形位图（恒等索引）

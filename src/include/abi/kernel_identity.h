@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <stddef.h>
 
 // ════════════════════════════════════════════════════════════════
@@ -34,31 +34,31 @@
 //   名字串和这里的 static_assert，否则 info_fill 会按错尺寸序列化。
 // ════════════════════════════════════════════════════════════════
 
-inline constexpr uint32_t KERNEL_IDENTITY_LAYOUT_VERSION = 1;
+inline constexpr u32 KERNEL_IDENTITY_LAYOUT_VERSION = 1;
 
 /// NT_GNU_BUILD_ID 的长度上限（sha1 = 20 B；未来若换 sha256 需同步改 0x70）
-inline constexpr uint32_t KERNEL_BUILD_ID_MAX = 20;
+inline constexpr u32 KERNEL_BUILD_ID_MAX = 20;
 
 /// seg_fnv64[] / seg_bytes[] 的下标契约 = abi/sparrowos_vmcore.h 的
 /// SPARROWOS_KSEG_*（TEXT/DATA/RODATA/BSS）。这里不重复 include 那个头，
 /// 是为了让宿主工具也能只带这一份头编译。
-inline constexpr uint32_t KERNEL_IDENTITY_SEG_COUNT = 4;
+inline constexpr u32 KERNEL_IDENTITY_SEG_COUNT = 4;
 
 /// seg_hash_mask 的位：i 置位 = seg_fnv64[i] 有效。
 /// .bss 是 SHT_NOBITS（文件里没有字节），对它算 FNV 没有意义 → 位保持 0。
-inline constexpr uint32_t KERNEL_IDENTITY_HASH_VALID(uint32_t i) { return 1u << i; }
+inline constexpr u32 KERNEL_IDENTITY_HASH_VALID(u32 i) { return 1u << i; }
 
 struct kernel_identity_t {
-    uint32_t struct_bytes;                  ///< = sizeof(kernel_identity_t)，自描述
-    uint32_t layout_version;                ///< KERNEL_IDENTITY_LAYOUT_VERSION
-    uint32_t build_id_len;                  ///< 0 = 该 ELF 没打 build-id
-    uint8_t  build_id[KERNEL_BUILD_ID_MAX]; ///< NT_GNU_BUILD_ID 原样（非 hex 文本）
-    uint32_t seg_hash_mask;                 ///< KERNEL_IDENTITY_HASH_VALID(i)
-    uint32_t reserved0;                     ///< 写 0；保持 image_bytes 8 字节对齐
+    u32 struct_bytes;                  ///< = sizeof(kernel_identity_t)，自描述
+    u32 layout_version;                ///< KERNEL_IDENTITY_LAYOUT_VERSION
+    u32 build_id_len;                  ///< 0 = 该 ELF 没打 build-id
+    u8  build_id[KERNEL_BUILD_ID_MAX]; ///< NT_GNU_BUILD_ID 原样（非 hex 文本）
+    u32 seg_hash_mask;                 ///< KERNEL_IDENTITY_HASH_VALID(i)
+    u32 reserved0;                     ///< 写 0；保持 image_bytes 8 字节对齐
 
-    uint64_t image_bytes;                   ///< kernel.elf 文件长度（initramfs 里那份的 size）
-    uint64_t seg_fnv64[KERNEL_IDENTITY_SEG_COUNT]; ///< 段**源字节**的 FNV-1a 64
-    uint64_t seg_bytes[KERNEL_IDENTITY_SEG_COUNT]; ///< 段 sh_size（原始大小，非页对齐）
+    u64 image_bytes;                   ///< kernel.elf 文件长度（initramfs 里那份的 size）
+    u64 seg_fnv64[KERNEL_IDENTITY_SEG_COUNT]; ///< 段**源字节**的 FNV-1a 64
+    u64 seg_bytes[KERNEL_IDENTITY_SEG_COUNT]; ///< 段 sh_size（原始大小，非页对齐）
 };
 
 // ── 布局锁：宿主工具与三端共用，改一处两边编译期炸 ──────────────
@@ -85,13 +85,13 @@ inline bool kernel_identity_is_usable(const kernel_identity_t* id)
 /// FNV-1a 64 —— 与 init 侧 phase_4 台账 CRC 同一算法，宿主工具照抄即可。
 /// 选 FNV 而不是 sha：这条链上只要能"发现不同"，不需要抗碰撞；而且它
 /// 在 freestanding 下是十行循环，没有库依赖。
-inline uint64_t kernel_identity_fnv1a64(const void* data, uint64_t bytes)
+inline u64 kernel_identity_fnv1a64(const void* data, u64 bytes)
 {
-    constexpr uint64_t kOffset = 0xcbf29ce484222325ULL;
-    constexpr uint64_t kPrime  = 0x100000001b3ULL;
-    const uint8_t* p = static_cast<const uint8_t*>(data);
-    uint64_t h = kOffset;
-    for (uint64_t i = 0; i < bytes; ++i) {
+    constexpr u64 kOffset = 0xcbf29ce484222325ULL;
+    constexpr u64 kPrime  = 0x100000001b3ULL;
+    const u8* p = static_cast<const u8*>(data);
+    u64 h = kOffset;
+    for (u64 i = 0; i < bytes; ++i) {
         h ^= p[i];
         h *= kPrime;
     }

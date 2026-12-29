@@ -54,6 +54,7 @@
  *   改成每 cid 一个 task* 单槽：完成哪条只醒等那条的人，伪唤醒归零，也不再
  *   有链表节点分配。锁序总表见 Docs/LockDiscipline.md §三。
  * ═══════════════════════════════════════════════════════════════════════ */
+#include "abi/base_types.h"
 #include "arch/x86_64/core_hardwares/NVMe/NVMe_surface.h"
 #include "arch/x86_64/core_hardwares/NVMe/cmd_build.h"
 #include "arch/x86_64/core_hardwares/NVMe/PRPs.h"
@@ -63,7 +64,7 @@
 #include <memory/phyaddr_accessor.h>
 #include <memory/main_phyaddr_access_window.h>
 #include <log/printk.h>
-NVMe::command_result_t NVMe_Controller::cmd_submit_and_process(uint16_t qid, NVMe::command::submit_command_common cmd)
+NVMe::command_result_t NVMe_Controller::cmd_submit_and_process(u16 qid, NVMe::command::submit_command_common cmd)
 {
     // 结构约定：旧 BlockDevice 同步 IO 路径删除后，本函数只剩 Admin（qid == 0）
     // 调用者（Identify / Create-Delete Queue / Set Features / HMB / kshell 诊断）。
@@ -78,7 +79,7 @@ NVMe::command_result_t NVMe_Controller::cmd_submit_and_process(uint16_t qid, NVM
     // 同步路径不背压：调用方本应保证「同一 SQ 的在飞数 < 深度」，满队列说明
     // 契约被破坏（旧实现会静默覆盖在飞槽）。这里显式返回 -EBUSY（retryable），
     // 让错误可见而不是让数据悄悄错位。
-    uint16_t cid = NVMe::cid_invalid;
+    u16 cid = NVMe::cid_invalid;
     if (!try_cmd_submit(qid, cmd, cid)) {
         return NVMe::make_not_success_errno(-EBUSY);
     }
@@ -104,8 +105,8 @@ NVMe::command_result_t NVMe_Controller::cmd_submit_and_process(uint16_t qid, NVM
     r.fields.result_type = NVMe::command_result_types::command_executed;
     return r;
 }
-bool NVMe_Controller::try_cmd_submit(uint16_t qid, NVMe::command::submit_command_common cmd,
-                                     uint16_t& cid_out)
+bool NVMe_Controller::try_cmd_submit(u16 qid, NVMe::command::submit_command_common cmd,
+                                     u16& cid_out)
 {
     // 队列不存在（越界 / offline 已释放 sqs[]）：不碰任何指针。
     if (sqs == nullptr || qid >= sq_count) return false;
@@ -118,7 +119,7 @@ bool NVMe_Controller::try_cmd_submit(uint16_t qid, NVMe::command::submit_command
 
     auto* sq_ring = (NVMe::command::submit_command_common*)PHYACC_VA(sq.sq_ring);
 
-    uint16_t new_tail;
+    u16 new_tail;
     {
         interrupt_guard g;
         spinlock_interrupt_about_guard l(sq.sq_lock);
@@ -135,7 +136,7 @@ bool NVMe_Controller::try_cmd_submit(uint16_t qid, NVMe::command::submit_command
         // complete_commands_bank[cid] 还没被拷走）。不改任何状态直接返回。
         if (sq.flying_slots[sq.tail_idx]) return false;
 
-        uint16_t cid = sq.tail_idx;
+        u16 cid = sq.tail_idx;
         sq.flying_slots[cid] = true;
         sq_ring[cid] = cmd;
         sq_ring[cid].fiedls.cid = cid;
@@ -157,14 +158,14 @@ bool NVMe_Controller::try_cmd_submit(uint16_t qid, NVMe::command::submit_command
     return true;
 }
 
-uint16_t NVMe_Controller::asynchronized_cmd_submit(uint16_t qid,
+u16 NVMe_Controller::asynchronized_cmd_submit(u16 qid,
                                                    NVMe::command::submit_command_common cmd)
 {
-    uint16_t cid = NVMe::cid_invalid;
+    u16 cid = NVMe::cid_invalid;
     (void)try_cmd_submit(qid, cmd, cid);
     return cid;
 }
-bool NVMe_Controller::release_cmd(uint16_t qid, uint64_t cid)
+bool NVMe_Controller::release_cmd(u16 qid, u64 cid)
 {
     
         if(qid>=this->sq_count)return false;
@@ -178,12 +179,12 @@ bool NVMe_Controller::release_cmd(uint16_t qid, uint64_t cid)
     
 }
 
-uint64_t NVMe_Controller::interrupt_handle(interrupt_token_t *token)
+u64 NVMe_Controller::interrupt_handle(interrupt_token_t *token)
 {
     // token_private 的 [0:63] 是 NVMe_Controller* 指针，[64:79] 是 cq_id
     __uint128_t token_private = token->token_private;
     NVMe_Controller* dev = (NVMe_Controller*)token_private;
-    uint16_t cqid = token->token_private >> 64;
+    u16 cqid = token->token_private >> 64;
     dev->cq_interrupt_handler(cqid);
     return 1; // TOKEN_FLAG_MASK_TOKEN_SCHEDULE
 }
@@ -203,10 +204,10 @@ uint64_t NVMe_Controller::interrupt_handle(interrupt_token_t *token)
 // 返回。本原语无超时兜底，这条推理是唯一的正确性依据，不许把段 1 挪到唤醒
 // 之后、也不许把落槽拆出 sq_lock 临界区。
 // ============================================================
-void NVMe_Controller::cq_interrupt_handler(uint16_t qid)
+void NVMe_Controller::cq_interrupt_handler(u16 qid)
 {
     cq_complex& cq = cqs[qid];
-    uint16_t processed = 0;
+    u16 processed = 0;
 
     {
         spinlock_interrupt_about_guard l(cq.cq_lock);
@@ -219,18 +220,18 @@ void NVMe_Controller::cq_interrupt_handler(uint16_t qid)
         }
 
         auto* cq_ring = (NVMe::command::complete_command_common*)PHYACC_VA(cq.cq_ring);
-        uint16_t cursor = cq.head_idx;
+        u16 cursor = cq.head_idx;
 
         while (processed < cq.num_of_entries) {
             auto& entry = cq_ring[cursor];
             if (entry.fields.phase != cq.unprocessed_entry_expect) break;
 
-            uint16_t sq_id  = entry.fields.sq_id;
-            uint16_t cmd_id = entry.fields.cmd_id;
+            u16 sq_id  = entry.fields.sq_id;
+            u16 cmd_id = entry.fields.cmd_id;
 
             if (cmd_id >= AER_base_cid) {
-                uint8_t aer_type  = entry.fields.cmd_spcify & 0xFF;
-                uint32_t aer_info = entry.fields.cmd_spcify >> 8;
+                u8 aer_type  = entry.fields.cmd_spcify & 0xFF;
+                u32 aer_info = entry.fields.cmd_spcify >> 8;
                 switch (aer_type) {
                 case 1: aer_handle_error(aer_info); break;
                 case 2: aer_handle_smart_health(aer_info); break;
@@ -269,15 +270,15 @@ void NVMe_Controller::cq_interrupt_handler(uint16_t qid)
     //   waiters[cid] 非空 ⇒ block_tokens[cid] 已翻（等待侧先判谓词后落槽，
     //   翻谓词与落槽共用 sq_lock）。所以这里不需要再比谓词：槽里有人就是要醒；
     //   即便有人误留，醒来重判谓词也只会让他继续睡，不会假成功。
-    for (uint16_t s = 0; s < sq_count; ++s) {
+    for (u16 s = 0; s < sq_count; ++s) {
         sq_complex_t& sq = sqs[s];
         if (sq.belonged_cqid != qid) continue;
 
         // 一条 SQ 至多 num_of_entries 个等待位；clamp 一次装 64 个，装满就
         // 先出锁 flush，再从断点继续扫（已处理过的 cid 不重扫）。
-        constexpr uint16_t clamp_cap =
-            (uint16_t)(sizeof(blocked_tasks_clamps_t::arr) / sizeof(task*));
-        uint16_t cid = 0;
+        constexpr u16 clamp_cap =
+            (u16)(sizeof(blocked_tasks_clamps_t::arr) / sizeof(task*));
+        u16 cid = 0;
         blocked_tasks_clamps_t clamp;
         while (cid < sq.num_of_entries) {
             bool more;
@@ -307,9 +308,9 @@ void NVMe_Controller::cq_interrupt_handler(uint16_t qid)
 // 不经过常规 flying_slots 位图（位图仅覆盖 256 个 slot）。
 // AER 在 Admin SQ 上提交，提交端不阻塞；其中断完成走 admin CQ 路径。
 // ============================================================
-void NVMe_Controller::aer_submit(uint16_t aer_index)
+void NVMe_Controller::aer_submit(u16 aer_index)
 {
-    uint16_t cid = AER_base_cid + aer_index;
+    u16 cid = AER_base_cid + aer_index;
     {
     spinlock_interrupt_about_guard l(sqs[0].sq_lock);
     // Build AER command.
@@ -317,7 +318,7 @@ void NVMe_Controller::aer_submit(uint16_t aer_index)
     cmd.fiedls.cid = cid;
 
     auto* sq_ring = (NVMe::command::submit_command_common*)PHYACC_VA(sqs[0].sq_ring);
-    uint16_t to_write_idx = sqs[0].tail_idx;
+    u16 to_write_idx = sqs[0].tail_idx;
     sqs[0].tail_idx = (sqs[0].tail_idx + 1) % sqs[0].num_of_entries;
     sq_ring[to_write_idx]=cmd;
     sq_ring[to_write_idx].fiedls.cid=cid;
@@ -330,27 +331,27 @@ void NVMe_Controller::aer_submit(uint16_t aer_index)
 // ============================================================
 // AER event handlers（stub）
 // ============================================================
-void NVMe_Controller::aer_handle_error(uint32_t info)
+void NVMe_Controller::aer_handle_error(u32 info)
 {
     pr_err("[NVMe] AER: Error Status event, info=0x%x\n", info);
 }
 
-void NVMe_Controller::aer_handle_smart_health(uint32_t info)
+void NVMe_Controller::aer_handle_smart_health(u32 info)
 {
     pr_warn("[NVMe] AER: SMART/Health event, info=0x%x\n", info);
 }
 
-void NVMe_Controller::aer_handle_notice(uint32_t info)
+void NVMe_Controller::aer_handle_notice(u32 info)
 {
     pr_notice("[NVMe] AER: Notice event, info=0x%x\n", info);
 }
 
-void NVMe_Controller::aer_handle_io_cmd_specific(uint32_t info)
+void NVMe_Controller::aer_handle_io_cmd_specific(u32 info)
 {
     pr_warn("[NVMe] AER: I/O Command Specific event, info=0x%x\n", info);
 }
 
-void NVMe_Controller::aer_handle_one_shot(uint32_t info)
+void NVMe_Controller::aer_handle_one_shot(u32 info)
 {
     pr_info("[NVMe] AER: One Shot event, info=0x%x\n", info);
 }

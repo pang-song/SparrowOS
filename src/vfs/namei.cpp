@@ -53,6 +53,7 @@
  * 不打印、不读用户指针。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include "abi/base_types.h"
 #include <cerrno>
 #include "vfs/vfs.h"
 #include "abi/usercall_abi.h"   /* ENOENT / ENOTDIR / ENAMETOOLONG / ELOOP ... */
@@ -60,12 +61,12 @@
 
 namespace {
 
-inline int vfs_err(int64_t code) { return -static_cast<int>(code); }
+inline int vfs_err(i64 code) { return -static_cast<int>(code); }
 
 /* 段长判据：0 或超 sb->s_max_name_len → -ENAMETOOLONG。
  * 长度是 uint32（可能在 65535 以上），比较完再窄化成 uint16 给 dentry/dcache，
  * 避免先截断再比较造成「超长名字被当成短名」。 */
-inline bool name_too_long(uint32_t len, const superblock_t* sb)
+inline bool name_too_long(u32 len, const superblock_t* sb)
 {
     return len == 0 || len > sb->s_max_name_len;
 }
@@ -75,8 +76,8 @@ struct walk_state {
     vfs_view_t* view;
     const path_t* base;
     const char* path;
-    uint32_t flags;
-    uint32_t hops;
+    u32 flags;
+    u32 hops;
 };
 
 struct walk_step {
@@ -96,7 +97,7 @@ struct walk_step {
  * 不使用递归：40 层链接会叠加 40 层 walk_impl/follow_symlink 帧，超过
  * 16 KiB 内核 priv_stack 会触发 #DF；这里只构造下一轮数据，调用栈恒定。
  */
-int symlink_expand_next(path_t& cur, const char* rest, uint32_t hops,
+int symlink_expand_next(path_t& cur, const char* rest, u32 hops,
                         char** out_joined, path_t* out_base,
                         bool* out_have_base)
 {
@@ -105,8 +106,8 @@ int symlink_expand_next(path_t& cur, const char* rest, uint32_t hops,
     char*   joined    = nullptr;
     path_t  rbase{};
     bool    have_base = false;
-    uint64_t tlen      = 0;
-    uint32_t rest_len  = 0;
+    u64 tlen      = 0;
+    u32 rest_len  = 0;
     if (out_joined != nullptr) *out_joined = nullptr;
     if (out_have_base != nullptr) *out_have_base = false;
     if (out_base != nullptr) {
@@ -136,13 +137,13 @@ int symlink_expand_next(path_t& cur, const char* rest, uint32_t hops,
 
     {
         const int n = iop->readlink(cur.dentry, tbuf,
-                                    static_cast<uint32_t>(tlen));
+                                    static_cast<u32>(tlen));
         if (n <= 0) {
             /* 后端没读出字节：负值是错误；0 与 i_size 快照矛盾，按超长防御。 */
             ret = (n < 0) ? n : vfs_err(ENAMETOOLONG);
             goto out;
         }
-        tlen = static_cast<uint64_t>(n);
+        tlen = static_cast<u64>(n);
         tbuf[n] = '\0';
     }
 
@@ -154,8 +155,8 @@ int symlink_expand_next(path_t& cur, const char* rest, uint32_t hops,
 
     joined = new char[static_cast<size_t>(tlen) + rest_len + 1u];
     if (!joined) { ret = vfs_err(ENOMEM); goto out; }
-    for (uint64_t i = 0; i < tlen; ++i) joined[i] = tbuf[i];
-    for (uint32_t i = 0; i < rest_len; ++i) joined[tlen + i] = rest[i];
+    for (u64 i = 0; i < tlen; ++i) joined[i] = tbuf[i];
+    for (u32 i = 0; i < rest_len; ++i) joined[tlen + i] = rest[i];
     joined[tlen + rest_len] = '\0';
 
     /* 相对目标以「符号链接所在目录」为基准；绝对目标从 view 根重启。 */
@@ -206,7 +207,7 @@ int walk_select_start(vfs_view_t* view, const path_t* base, path_t* out)
 }
 
 /* ── 段提取：折叠连续 '/'、切分当前段、预看本段是否最后一段 ── */
-bool walk_next_segment(const char*& p, const char*& seg, uint32_t& seg_len,
+bool walk_next_segment(const char*& p, const char*& seg, u32& seg_len,
                        bool& is_last)
 {
     while (*p == '/') ++p;      /* 连续斜杠折叠 / 前导斜杠 */
@@ -214,7 +215,7 @@ bool walk_next_segment(const char*& p, const char*& seg, uint32_t& seg_len,
 
     seg = p;
     while (*p != '\0' && *p != '/') ++p;
-    seg_len = static_cast<uint32_t>(p - seg);
+    seg_len = static_cast<u32>(p - seg);
 
     /* 预看：本段之后还有没有非斜杠字节（尾斜杠不算「还有一段」）。 */
     const char* q = p;
@@ -251,12 +252,12 @@ void walk_apply_dotdot(walk_state& st, path_t& cur)
 }
 
 /* ── 子项查找：dcache 命中自带 +1 引用；miss 造候选 → 后端 lookup → 回填 ── */
-int walk_lookup_dcache(path_t& cur, const char* seg, uint32_t seg_len,
+int walk_lookup_dcache(path_t& cur, const char* seg, u32 seg_len,
                        dentry_t** out_child)
 {
     inode_t* din = cur.dentry->d_inode;
     superblock_t* sb = din->i_sb;
-    const uint16_t nlen = static_cast<uint16_t>(seg_len);
+    const u16 nlen = static_cast<u16>(seg_len);
     dentry_t* child = d_lookup(sb, cur.dentry, seg, nlen);
     if (child == nullptr) {
         dentry_t* cand = vfs_dentry_alloc(sb, cur.dentry, seg, nlen);
@@ -318,7 +319,7 @@ void walk_cross_mount(vfs_view_t* view, path_t& cur, dentry_t* child)
 }
 
 int walk_lookup_child(vfs_view_t* view, path_t& cur, const char* seg,
-                      uint32_t seg_len)
+                      u32 seg_len)
 {
     inode_t* din = cur.dentry->d_inode;
     if (din == nullptr) return vfs_err(ENOENT);
@@ -384,20 +385,20 @@ int walk_impl(walk_state& st, path_t* out)
     if (!st.view || !st.path || !out) return vfs_err(EINVAL);
 
     vfs_view_t* const view = st.view;
-    const uint32_t flags = st.flags;
+    const u32 flags = st.flags;
     const path_t* base = st.base;
     const char* path = st.path;
     char* owned_path = nullptr;
     path_t owned_base{};
     bool have_owned_base = false;
-    uint32_t hops = 0;
+    u32 hops = 0;
     int ret = 0;
 
     /* 符号链接展开用外层循环重跑整条路径，而不是递归 walk_impl。
      * path 指向的 joined 串与 base 引用的生命周期由本层统一持有，
      * 每次展开替换为下一轮，函数退出时释放；调用栈不随链接层数增长。 */
     for (;;) {
-        uint32_t path_len = 0;
+        u32 path_len = 0;
         while (path[path_len] != '\0') ++path_len;
         if (path_len == 0) { ret = vfs_err(ENOENT); break; }
 
@@ -415,7 +416,7 @@ int walk_impl(walk_state& st, path_t* out)
         bool restarted = false;
         for (;;) {
             const char* seg = nullptr;
-            uint32_t seg_len = 0;
+            u32 seg_len = 0;
             bool is_last = false;
             if (!walk_next_segment(p, seg, seg_len, is_last)) {
                 ret = walk_finalize(cur_st, cur, trailing_slash, out);
@@ -489,7 +490,7 @@ done:
 
 /* ════════════════════════════════ walk 入口 ═════════════════════════════ */
 
-int vfs_path_walk(vfs_view_t* view, const vfs_path_at_t& at, uint32_t flags,
+int vfs_path_walk(vfs_view_t* view, const vfs_path_at_t& at, u32 flags,
                   path_t* out)
 {
     if (out) {
@@ -516,16 +517,16 @@ int vfs_path_parent(vfs_view_t* view, const vfs_path_at_t& at,
     if (!view || !at.path || !out) return vfs_err(EINVAL);
 
     const char* path = at.path;
-    uint32_t path_len = 0;
+    u32 path_len = 0;
     while (path[path_len] != '\0') ++path_len;
     if (path_len == 0) return vfs_err(EINVAL);
     /* 末尾斜杠 = 要求「已存在的目录」，与 mkdir/unlink/create 的名字语义互斥。 */
     if (path[path_len - 1] == '/') return vfs_err(EINVAL);
 
     /* 最后一段：从串尾往前找最后一个 '/'。 */
-    uint32_t start = path_len;
+    u32 start = path_len;
     while (start > 0 && path[start - 1] != '/') --start;
-    const uint32_t name_len = path_len - start;
+    const u32 name_len = path_len - start;
     if (name_len == 0) return vfs_err(EINVAL);   /* 全斜杠（理论上已被上面拦住） */
 
     /* 父目录：PARENT 标志让 walk 停在最后一段之前（"." / ".." 仍会被规范化）。
@@ -550,6 +551,6 @@ int vfs_path_parent(vfs_view_t* view, const vfs_path_at_t& at,
     }
 
     out->name = path + start;      /* 指向调用者的路径串内部，不拷贝（§冻结接口） */
-    out->name_len = static_cast<uint16_t>(name_len);
+    out->name_len = static_cast<u16>(name_len);
     return 0;
 }

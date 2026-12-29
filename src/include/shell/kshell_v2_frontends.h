@@ -1,4 +1,5 @@
 #pragma once
+#include "abi/base_types.h"
 #include "shell/kshell_v2.h"   // kshell_v2_frontend
 
 // ════════════════════════════════════════════════════════════════
@@ -10,7 +11,7 @@
 //     → 降级回编译期默认，绝不把内核带进"等不到 host 的停机"。
 // ════════════════════════════════════════════════════════════════
 
-enum class kshell_v2_frontend_id_t : uint8_t
+enum class kshell_v2_frontend_id_t : u8
 {
     NONE       = 0,   // 不起 kshell_v2（迁移期走老 kshell 兜底）
     SCREEN     = 1,   // 键鼠 + 屏幕（尚未落地）

@@ -1,5 +1,6 @@
 // extent 大对象层：页粒度 span + 按页数分档 free-list。
 
+#include "abi/base_types.h"
 #include "memory/kemalloc/extent.h"
 
 #include "memory/kemalloc/meta_pool.h"
@@ -12,25 +13,25 @@ namespace extent {
 
 namespace {
 
-constexpr uint32_t PAGE_SIZE = 1u << 12;
-constexpr uint32_t MAX_PAGES = (4u * 1024u * 1024u) / PAGE_SIZE;  // 4 MiB / 4 KiB
+constexpr u32 PAGE_SIZE = 1u << 12;
+constexpr u32 MAX_PAGES = (4u * 1024u * 1024u) / PAGE_SIZE;  // 4 MiB / 4 KiB
 
 os::lock_t g_lock;
 bool g_lock_ready = false;
 extent_meta_t* g_free[MAX_PAGES + 1];
 
-uint32_t g_live_count = 0;
-uint32_t g_live_pages = 0;
-uint32_t g_free_count = 0;
-uint32_t g_free_pages = 0;
+u32 g_live_count = 0;
+u32 g_live_pages = 0;
+u32 g_free_count = 0;
+u32 g_free_pages = 0;
 
 
-uint32_t bucket_of(uint32_t pages) {
+u32 bucket_of(u32 pages) {
     return pages > MAX_PAGES ? MAX_PAGES : pages;  // merge 可能超过单次请求上限
 }
 
 void push_free_locked(extent_meta_t* m) {
-    uint32_t bucket = bucket_of(m->pages);
+    u32 bucket = bucket_of(m->pages);
     m->freed_us = os::now_us();
     m->next = g_free[bucket];
     g_free[bucket] = m;
@@ -39,7 +40,7 @@ void push_free_locked(extent_meta_t* m) {
 }
 
 bool unlink_free_locked(extent_meta_t* target) {
-    uint32_t bucket = bucket_of(target->pages);
+    u32 bucket = bucket_of(target->pages);
     extent_meta_t** pp = &g_free[bucket];
     while (*pp != nullptr) {
         if (*pp == target) {
@@ -58,8 +59,8 @@ bool unlink_free_locked(extent_meta_t* target) {
     return false;
 }
 
-extent_meta_t* find_fit_locked(uint32_t pages) {
-    for (uint32_t p = bucket_of(pages); p <= MAX_PAGES; ++p) {
+extent_meta_t* find_fit_locked(u32 pages) {
+    for (u32 p = bucket_of(pages); p <= MAX_PAGES; ++p) {
         if (g_free[p] != nullptr) {
             extent_meta_t* m = g_free[p];
             g_free[p] = m->next;
@@ -82,7 +83,7 @@ bool is_extent(const void* meta) {
     if (meta == nullptr) {
         return false;
     }
-    return *static_cast<const uint64_t*>(meta) == KEMALLOC_EXTENT_MAGIC;
+    return *static_cast<const u64*>(meta) == KEMALLOC_EXTENT_MAGIC;
 }
 
 bool has_free() {
@@ -90,14 +91,14 @@ bool has_free() {
     return g_free_count != 0;
 }
 
-void sweep_idle(uint64_t now_us, uint64_t idle_us, sweep_result& out) {
+void sweep_idle(u64 now_us, u64 idle_us, sweep_result& out) {
     out.spans = 0;
     out.pages = 0;
     if (idle_us == 0) {
         return;
     }
     os::irq_lock_guard g(g_lock);
-    for (uint32_t p = 1; p <= MAX_PAGES; ++p) {
+    for (u32 p = 1; p <= MAX_PAGES; ++p) {
         extent_meta_t** pp = &g_free[p];
         while (*pp != nullptr) {
             extent_meta_t* m = *pp;
@@ -115,7 +116,7 @@ void sweep_idle(uint64_t now_us, uint64_t idle_us, sweep_result& out) {
                 g_free_pages -= m->pages;
             }
             void* base = m->base;
-            uint32_t pages = m->pages;
+            u32 pages = m->pages;
             pagemap::remove_range(base, static_cast<size_t>(pages) * PAGE_SIZE);
             m->magic = 0;
             meta_pool::free_slot(m);
@@ -149,7 +150,7 @@ status init() {
         g_lock_ready = true;
     }
     os::irq_lock_guard g(g_lock);
-    for (uint32_t i = 0; i <= MAX_PAGES; ++i) {
+    for (u32 i = 0; i <= MAX_PAGES; ++i) {
         g_free[i] = nullptr;
     }
     g_live_count = 0;
@@ -159,11 +160,11 @@ status init() {
     return status::ok;
 }
 
-void* alloc(size_t bytes, uint8_t align_log2) {
+void* alloc(size_t bytes, u8 align_log2) {
     if (bytes == 0 || align_log2 > 12) {
         return nullptr;
     }
-    uint32_t pages = static_cast<uint32_t>((bytes + PAGE_SIZE - 1) / PAGE_SIZE);
+    u32 pages = static_cast<u32>((bytes + PAGE_SIZE - 1) / PAGE_SIZE);
     if (pages == 0 || pages > MAX_PAGES) {
         return nullptr;
     }
@@ -173,9 +174,9 @@ void* alloc(size_t bytes, uint8_t align_log2) {
         os::irq_lock_guard g(g_lock);
         extent_meta_t* m = find_fit_locked(pages);
         if (m != nullptr) {
-            uint32_t old_pages = m->pages;
+            u32 old_pages = m->pages;
             if (old_pages > pages) {
-                uint32_t tail_pages = old_pages - pages;
+                u32 tail_pages = old_pages - pages;
                 void* tail_base = static_cast<unsigned char*>(m->base) +
                                   static_cast<size_t>(pages) * PAGE_SIZE;
                 extent_meta_t* tail = static_cast<extent_meta_t*>(meta_pool::alloc_slot());
@@ -309,8 +310,8 @@ stats_t stats() {
 
 status validate() {
     os::irq_lock_guard g(g_lock);
-    for (uint32_t p = 1; p <= MAX_PAGES; ++p) {
-        uint32_t hops = 0;
+    for (u32 p = 1; p <= MAX_PAGES; ++p) {
+        u32 hops = 0;
         for (extent_meta_t* m = g_free[p]; m != nullptr; m = m->next) {
             if (++hops > 1000000u) {
                 return status::internal_error;

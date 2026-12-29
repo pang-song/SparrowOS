@@ -11,14 +11,14 @@
  * path_get/path_put 内部走已有 mount/dcache 锁，不引入新锁序。
  * ──────────────────────────────────────────────────────────────────────── */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "vfs/path.h"
 
 namespace kshell_cwd {
 
 /* 缓冲区口径：VFS_PATH_MAX(4096) + 结尾 NUL = 4097。 */
-inline constexpr uint64_t BUF_MAX = 4096 + 1;
+inline constexpr u64 BUF_MAX = 4096 + 1;
 
 /* 会话初始化：在 vfs_kshell_view_init() 成功之后调用一次；
  * 初始 cwd = view 根 `/`（path_get 持引用）。view 根不可用时保持 invalid，
@@ -34,7 +34,7 @@ const path_t* borrow();
 int chdir(const char* path);
 
 /* 等价 getcwd：把当前 cwd 写成 NUL 结尾绝对路径。返回 0 / -errno。 */
-int get(char* buf, uint64_t size, uint64_t* out_len);
+int get(char* buf, u64 size, u64* out_len);
 
 /* 会话收尾/测试复位用（正常 kshell 永不销毁）；幂等。 */
 void reset();

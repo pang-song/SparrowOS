@@ -10,6 +10,7 @@
 // 依赖：exec_log_slice（切片）、DmesgRingBuffer_v2（会话持久环）、
 //       Ktemplats::RBTree（命令表）、OS_utils（内核串/mem 工具）。
 // ════════════════════════════════════════════════════════════════
+#include "abi/base_types.h"
 #include "shell/kshell_v2.h"
 #include <cerrno>
 #include "shell/kshell_v2_help.h"       // 中文帮助文本表（usage/detail 回填）
@@ -384,9 +385,9 @@ int kshell_v2::read_line()
     // n==0（空行/暂无输入）不覆盖 —— 空行不会被 execute，快照只服务实际执行的命令。
     if (n > 0)
     {
-        uint32_t m = (uint32_t)n;
+        u32 m = (u32)n;
         if (m >= kshell_v2_cfg::LINE_MAX) m = kshell_v2_cfg::LINE_MAX - 1;
-        for (uint32_t i = 0; i < m; ++i) g_cmd_text[i] = s_line.raw_buffer[i];
+        for (u32 i = 0; i < m; ++i) g_cmd_text[i] = s_line.raw_buffer[i];
         g_cmd_text[m] = '\0';
     }
     return n;
@@ -408,33 +409,33 @@ void classify_and_parse_token(token_t& token)
     // 0b/0B 二进制
     if (token.len >= 3 && str[0] == '0' && (str[1] == 'b' || str[1] == 'B'))
     {
-        uint64_t v = 0; bool ok = true;
-        for (size_t i = 2; i < token.len; ++i) { if (str[i] != '0' && str[i] != '1') { ok = false; break; } v = (v << 1) | (uint64_t)(str[i] - '0'); }
-        if (ok) { token.type = TOKEN_TYPE_NUM_BIN; token.num_value = (int64_t)v; return; }
+        u64 v = 0; bool ok = true;
+        for (size_t i = 2; i < token.len; ++i) { if (str[i] != '0' && str[i] != '1') { ok = false; break; } v = (v << 1) | (u64)(str[i] - '0'); }
+        if (ok) { token.type = TOKEN_TYPE_NUM_BIN; token.num_value = (i64)v; return; }
         token.type = TOKEN_TYPE_STRING; token.num_value = 0; return;
     }
     // 0x/0X 十六进制
     if (token.len >= 3 && str[0] == '0' && (str[1] == 'x' || str[1] == 'X'))
     {
-        uint64_t v = 0; bool ok = true;
+        u64 v = 0; bool ok = true;
         for (size_t i = 2; i < token.len; ++i)
         {
             char c = str[i];
             if (!is_hex_digit(c)) { ok = false; break; }
             v <<= 4;
-            if (c >= '0' && c <= '9')      v |= (uint64_t)(c - '0');
-            else if (c >= 'a' && c <= 'f') v |= (uint64_t)(c - 'a' + 10);
-            else                           v |= (uint64_t)(c - 'A' + 10);
+            if (c >= '0' && c <= '9')      v |= (u64)(c - '0');
+            else if (c >= 'a' && c <= 'f') v |= (u64)(c - 'a' + 10);
+            else                           v |= (u64)(c - 'A' + 10);
         }
-        if (ok) { token.type = TOKEN_TYPE_NUM_HEX; token.num_value = (int64_t)v; return; }
+        if (ok) { token.type = TOKEN_TYPE_NUM_HEX; token.num_value = (i64)v; return; }
         token.type = TOKEN_TYPE_STRING; token.num_value = 0; return;
     }
     // 十进制（可选前导负号）
     size_t start = 0; bool neg = false;
     if (str[0] == '-' && token.len > 1) { neg = true; start = 1; }
-    uint64_t v = 0; bool ok = true, has = false;
-    for (size_t i = start; i < token.len; ++i) { if (!is_digit(str[i])) { ok = false; break; } v = v * 10 + (uint64_t)(str[i] - '0'); has = true; }
-    if (ok && has) { token.type = TOKEN_TYPE_NUM_DEC; token.num_value = neg ? -(int64_t)v : (int64_t)v; return; }
+    u64 v = 0; bool ok = true, has = false;
+    for (size_t i = start; i < token.len; ++i) { if (!is_digit(str[i])) { ok = false; break; } v = v * 10 + (u64)(str[i] - '0'); has = true; }
+    if (ok && has) { token.type = TOKEN_TYPE_NUM_DEC; token.num_value = neg ? -(i64)v : (i64)v; return; }
 
     token.type = TOKEN_TYPE_STRING; token.num_value = 0;
 }
@@ -565,15 +566,15 @@ void kshell_v2::commit_slice_to_ring()
     s_slice->for_each([](const exec_log_record* rec, void* ud) {
         sink_ctx* c = static_cast<sink_ctx*>(ud);
 #ifdef KERNEL_MODE
-        extern int rfs_log_ring_guard(uint32_t body_len);
+        extern int rfs_log_ring_guard(u32 body_len);
         if (!rfs_log_ring_guard(rec->len)) return;
 #endif
-        const uint64_t ts = (rec->ts_us != 0) ? rec->ts_us : now_ts_us();
+        const u64 ts = (rec->ts_us != 0) ? rec->ts_us : now_ts_us();
         c->ring->record_add(rec->len, rec->level, ts);
         c->ring->putsk(const_cast<char*>(rec->body), rec->len);
     }, &ctx);
     ++s_stats.slices_committed;
-    s_stats.records_persisted += (uint64_t)s_slice->record_count();
+    s_stats.records_persisted += (u64)s_slice->record_count();
 #ifdef KERNEL_MODE
     // P2：命令边界是天然持久化点 —— 切片入环后 drain 一次。
     extern void rfs_log_ring_slice_done();
@@ -595,7 +596,7 @@ bool kshell_v2::token_is(const token_t& t, const char* s)
 {
     if (!t.str || !s) return false;
     int n = strlen_in_kernel(s);
-    return t.len == (size_t)n && strcmp_in_kernel(t.str, s, (uint32_t)n) == 0;
+    return t.len == (size_t)n && strcmp_in_kernel(t.str, s, (u32)n) == 0;
 }
 
 namespace
@@ -723,8 +724,8 @@ kshell_v2_stats kshell_v2::stats()
 // ════════════════════════════════════════════════════════════════
 namespace
 {
-constexpr uint32_t kJobNameMax    = 32;   // 含结尾 NUL
-constexpr uint32_t kJobPollStepMs = 10;   // 轮询步长（kthread_sleep_hres 的惯用粒度）
+constexpr u32 kJobNameMax    = 32;   // 含结尾 NUL
+constexpr u32 kJobPollStepMs = 10;   // 轮询步长（kthread_sleep_hres 的惯用粒度）
 
 struct job_slot
 {
@@ -741,7 +742,7 @@ job_slot s_jobs[KSHELL_V2_JOB_MAX];     // BSS 零初始化：used == false 即�
 job_slot* job_find(const char* name)
 {
     if (name == nullptr) return nullptr;
-    for (uint32_t i = 0; i < KSHELL_V2_JOB_MAX; ++i)
+    for (u32 i = 0; i < KSHELL_V2_JOB_MAX; ++i)
     {
         if (!s_jobs[i].used) continue;
         if (strcmp_in_kernel(s_jobs[i].name, name) == 0) return &s_jobs[i];
@@ -753,13 +754,13 @@ job_slot* job_find(const char* name)
 bool job_name_copy(char* dst, const char* src)
 {
     if (src == nullptr) return false;
-    uint32_t n = 0;
+    u32 n = 0;
     while (src[n] != '\0')
     {
         if (n + 1 >= kJobNameMax) return false;
         ++n;
     }
-    for (uint32_t i = 0; i <= n; ++i) dst[i] = src[i];
+    for (u32 i = 0; i <= n; ++i) dst[i] = src[i];
     return true;
 }
 }  // namespace
@@ -771,7 +772,7 @@ bool kshell_v2_job_register(const kshell_v2_job_ops& ops)
     job_slot* slot = job_find(ops.name);
     if (slot == nullptr)
     {
-        for (uint32_t i = 0; i < KSHELL_V2_JOB_MAX; ++i)
+        for (u32 i = 0; i < KSHELL_V2_JOB_MAX; ++i)
         {
             if (!s_jobs[i].used) { slot = &s_jobs[i]; break; }
         }
@@ -795,7 +796,7 @@ bool kshell_v2_job_reset_wait(const char* name)
     return true;
 }
 
-bool kshell_v2_jobs_wait(uint32_t timeout_ms, const char** out_name,
+bool kshell_v2_jobs_wait(u32 timeout_ms, const char** out_name,
                          bool* out_timed_out)
 {
     if (out_name != nullptr)      *out_name      = nullptr;
@@ -805,7 +806,7 @@ bool kshell_v2_jobs_wait(uint32_t timeout_ms, const char** out_name,
     bool any_timeout = false;
     const char* first_timeout = nullptr;
 
-    for (uint32_t i = 0; i < KSHELL_V2_JOB_MAX; ++i)
+    for (u32 i = 0; i < KSHELL_V2_JOB_MAX; ++i)
     {
         job_slot& j = s_jobs[i];
         if (!j.used || j.pending == nullptr) continue;
@@ -822,7 +823,7 @@ bool kshell_v2_jobs_wait(uint32_t timeout_ms, const char** out_name,
 
         // ② 有界轮询（步长固定，不依赖带超时的条件变量）。
         bool done = false;
-        uint32_t waited_ms = 0;
+        u32 waited_ms = 0;
         for (;;)
         {
             if (!j.pending(j.ud)) { done = true; break; }

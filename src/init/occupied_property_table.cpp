@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "init/occupied_property_table.h"
 
 // ════════════════════════════════════════════════════════════════
@@ -10,8 +11,8 @@
 // ════════════════════════════════════════════════════════════════
 
 namespace {
-constexpr uint64_t PAGE_SIZE = 0x1000;
-constexpr uint64_t PAGE_MASK = PAGE_SIZE - 1;
+constexpr u64 PAGE_SIZE = 0x1000;
+constexpr u64 PAGE_MASK = PAGE_SIZE - 1;
 } // namespace
 
 occupied_property_table::occupied_property_table() {}
@@ -22,14 +23,14 @@ occupied_property_table::~occupied_property_table() {
     m_tree.clear();
 }
 
-int occupied_property_table::regist(uint64_t base_addr, uint64_t size, page_state_t state)
+int occupied_property_table::regist(u64 base_addr, u64 size, page_state_t state)
 {
     // free 不是声明；要"归还"就说明这张表不该在处理这件事（append-only）。
     if (state == page_state_t::free) return -1;
     if (size == 0) return -1;
     if ((base_addr & PAGE_MASK) != 0 || (size & PAGE_MASK) != 0) return -1;
 
-    const uint64_t end = base_addr + size;
+    const u64 end = base_addr + size;
     if (end < base_addr) return -1;   // 溢出：别让 wrap 后的 end 骗过重叠检测
 
     // 重叠检测。Ktemplats::RBTree 没有 lower_bound，这里用有序迭代 + 提前退出：

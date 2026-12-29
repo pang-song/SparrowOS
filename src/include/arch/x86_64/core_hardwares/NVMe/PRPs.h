@@ -1,20 +1,20 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <cerrno>
 
 struct prp_root_t {
-    uint64_t prp1;
-    uint64_t prp2;
-    uint64_t list_head_pa;
-    uint32_t list_page_count;
-    uint32_t page_count;
+    u64 prp1;
+    u64 prp2;
+    u64 list_head_pa;
+    u32 list_page_count;
+    u32 page_count;
 };
 
 struct mem_segs_t {
-    uint64_t count;
+    u64 count;
     struct entry_t {
-        uint64_t base;
-        uint64_t nuof_4kbpgs;
+        u64 base;
+        u64 nuof_4kbpgs;
     };
     entry_t* entries;
 };
@@ -27,13 +27,13 @@ struct mem_segs_t {
 // I/O 热路径无任何隐式内存分配。
 // ============================================================
 struct PRP_template {
-    uint64_t  prp1;              // fill 输出：数据页 0（1 页时 PRP2=0）
-    uint64_t  prp2;              // fill 输出：数据页 1（2 页）或 PRP List 指针（≥3 页）
-    uint64_t  list_head_pa;      // 预分配 PRP List 连续页基址（0 = 无 List 页）
-    uint32_t  list_page_count;   // List 页容量（连续页数）
-    uint32_t  mps_shift;         // 建模板时固化（设备页框大小，CC.MPS）
-    uint32_t  capacity_entries;  // 可容纳最大数据页数（2 + list_page_count*(MPS/8-1)）
-    uint32_t  used_entries;      // 本次 fill 实际写入数据页数（断言/调试）
+    u64  prp1;              // fill 输出：数据页 0（1 页时 PRP2=0）
+    u64  prp2;              // fill 输出：数据页 1（2 页）或 PRP List 指针（≥3 页）
+    u64  list_head_pa;      // 预分配 PRP List 连续页基址（0 = 无 List 页）
+    u32  list_page_count;   // List 页容量（连续页数）
+    u32  mps_shift;         // 建模板时固化（设备页框大小，CC.MPS）
+    u32  capacity_entries;  // 可容纳最大数据页数（2 + list_page_count*(MPS/8-1)）
+    u32  used_entries;      // 本次 fill 实际写入数据页数（断言/调试）
 };
 
 /*
@@ -45,7 +45,7 @@ struct PRP_template {
  *   -EINVAL  tpl 为空 / segs 无效 / 段未 MPS 对齐 / 字节数或页数超容量
  * 失败副作用：无（校验失败时不改写 tpl；成功才写入 prp1/prp2/used_entries）。
  */
-int prp_template_fill(PRP_template* tpl, const mem_segs_t& segs, uint64_t bytes);
+int prp_template_fill(PRP_template* tpl, const mem_segs_t& segs, u64 bytes);
 
 /*
  * 为连续物理页构建 PRP 根（≤2 页直接填 prp1/prp2，≥3 页分配 PRP List）。
@@ -57,8 +57,8 @@ int prp_template_fill(PRP_template* tpl, const mem_segs_t& segs, uint64_t bytes)
  *   其他负 errno 透传自 FreePagesAllocator::alloc（如 -EBUSY/-EIO，无副作用）
  * 失败副作用：无（root_out 保持清零；未分配 List 页）。
  */
-int build_PRP_root(uint64_t pbase, uint32_t page_count,
-                   uint32_t mps_shift, prp_root_t* root_out);
+int build_PRP_root(u64 pbase, u32 page_count,
+                   u32 mps_shift, prp_root_t* root_out);
 
 /*
  * 释放 build_PRP_root 分配的 PRP List 页。
@@ -67,4 +67,4 @@ int build_PRP_root(uint64_t pbase, uint32_t page_count,
  *   负 errno 透传自 FreePagesAllocator::free（首个错误）
  * 失败副作用：尽力释放其余页；调用方已不再使用 root。
  */
-int destroy_PRP_root(const prp_root_t& root, uint32_t mps_shift);
+int destroy_PRP_root(const prp_root_t& root, u32 mps_shift);

@@ -23,6 +23,7 @@
  * 句柄表 key = d_ino（Ktemplats::RBTree），表内每个 file_t 自带 256B inode 映像，
  * 不是全局元数据缓存（契约 §“句柄内持有 disk_data”）。
  */
+#include "abi/base_types.h"
 #include <new>   /* placement new：mount 由注入的堆交出内存 */
 
 #include "init/trimmed_ravenfs_driver.hpp"
@@ -101,7 +102,7 @@ ravenfs_entity_t::~ravenfs_entity_t()
     for (auto it = files_.begin(); it != files_.end(); ++it) {
         file_t& h = *it;
         if (rfs::inode_write(*mnt_, h.d_ino, h.disk_data)) {
-            for (uint32_t i = 0; i < h.delayed_count; ++i)
+            for (u32 i = 0; i < h.delayed_count; ++i)
                 (void)mnt_->blk_free(h.delayed[i].base, h.delayed[i].blocks);
             mnt_->pending_.flush(*mnt_, h.d_ino);
         }
@@ -142,7 +143,7 @@ living_file_t ravenfs_entity_t::open(const char* path)
      *    （trimmed_ravenfs_driver.hpp「挂载即全能力：不区分只读/读写句柄，
      *    不做权限检查」）。不要在后续维护中"顺手加"权限判断：那会改变契约，
      *    并让现场日志落盘在 mode 位被改坏的卷上失败。 */
-    uint64_t ino = 0;
+    u64 ino = 0;
     int rc = rfs::dentry_lookup(*mnt_, path, &ino);
     if (rc == RC_ERR_NOT_FOUND) {
         rc = rfs::dentry_create(*mnt_, path, &ino);
@@ -168,7 +169,7 @@ living_file_t ravenfs_entity_t::open(const char* path)
         f.err = -RC_ERR_IO;
         return f;
     }
-    const uint32_t type = RFS_INO1_GET_TYPE(in.word1);
+    const u32 type = RFS_INO1_GET_TYPE(in.word1);
     if (type == INODE_TYPE_DIR) {
         f.err = -RC_ERR_IS_DIR;      /* 最终分量是目录 */
         return f;
@@ -218,7 +219,7 @@ int ravenfs_entity_t::close(living_file_t file)
     /* W5：新 inode 已落盘，现在才能释放被替换的旧 run（draft §5.1）。
      * free 失败只泄漏（位图仍标 used），不回滚已提交的 inode。
      * W6：extent 树节点 / punch / truncate 的待释放区间同刻 flush。 */
-    for (uint32_t i = 0; i < h->delayed_count; ++i)
+    for (u32 i = 0; i < h->delayed_count; ++i)
         (void)mnt_->blk_free(h->delayed[i].base, h->delayed[i].blocks);
     h->delayed_count = 0;
     mnt_->pending_.flush(*mnt_, h->d_ino);
@@ -229,7 +230,7 @@ int ravenfs_entity_t::close(living_file_t file)
     return 0;
 }
 
-int64_t ravenfs_entity_t::read(living_file_t file, void* buf, uint64_t len)
+i64 ravenfs_entity_t::read(living_file_t file, void* buf, u64 len)
 {
     if (mnt_ == nullptr) return -RC_ERR_STATE;
     if (file.fs != this || file.d_ino == living_file_t::invalid_ino)
@@ -241,15 +242,15 @@ int64_t ravenfs_entity_t::read(living_file_t file, void* buf, uint64_t len)
     if (h == nullptr) return (file.err < 0) ? file.err : -RC_ERR_STATE;
 
     /* 顺序读：游标是句柄状态；EOF 短读按实际字节推进（POSIX read） */
-    const int64_t n = rfs::file_pread(*mnt_, h->disk_data, h->cursor, buf, len);
+    const i64 n = rfs::file_pread(*mnt_, h->disk_data, h->cursor, buf, len);
     if (n > 0) {
-        if ((uint64_t)n > ~0ULL - h->cursor) h->cursor = ~0ULL;
-        else                                 h->cursor += (uint64_t)n;
+        if ((u64)n > ~0ULL - h->cursor) h->cursor = ~0ULL;
+        else                                 h->cursor += (u64)n;
     }
     return n;
 }
 
-int64_t ravenfs_entity_t::write(living_file_t file, const void* buf, uint64_t len)
+i64 ravenfs_entity_t::write(living_file_t file, const void* buf, u64 len)
 {
     if (mnt_ == nullptr) return -RC_ERR_STATE;
     if (file.fs != this || file.d_ino == living_file_t::invalid_ino)
@@ -261,11 +262,11 @@ int64_t ravenfs_entity_t::write(living_file_t file, const void* buf, uint64_t le
     if (h == nullptr) return (file.err < 0) ? file.err : -RC_ERR_STATE;
 
     rfs::run_ref sup{};
-    const int64_t n = rfs::file_pwrite(*mnt_, h->disk_data, h->cursor, buf, len, &sup,
+    const i64 n = rfs::file_pwrite(*mnt_, h->disk_data, h->cursor, buf, len, &sup,
                                        h->d_ino);
     if (n > 0) {
-        if ((uint64_t)n > ~0ULL - h->cursor) h->cursor = ~0ULL;
-        else                                 h->cursor += (uint64_t)n;
+        if ((u64)n > ~0ULL - h->cursor) h->cursor = ~0ULL;
+        else                                 h->cursor += (u64)n;
         /* W5：换 run 产生的旧区间挂到句柄，close/析构写回 inode 后再释放 */
         if (sup.blocks != 0) {
             if (h->delayed_count < delayed_run_capacity) {
@@ -280,7 +281,7 @@ int64_t ravenfs_entity_t::write(living_file_t file, const void* buf, uint64_t le
     return n;
 }
 
-int64_t ravenfs_entity_t::pread(living_file_t file, void* buf, uint64_t len, uint64_t offset)
+i64 ravenfs_entity_t::pread(living_file_t file, void* buf, u64 len, u64 offset)
 {
     if (mnt_ == nullptr) return -RC_ERR_STATE;
     if (file.fs != this || file.d_ino == living_file_t::invalid_ino)
@@ -295,7 +296,7 @@ int64_t ravenfs_entity_t::pread(living_file_t file, void* buf, uint64_t len, uin
     return rfs::file_pread(*mnt_, h->disk_data, offset, buf, len);
 }
 
-int64_t ravenfs_entity_t::pwrite(living_file_t file, const void* buf, uint64_t len, uint64_t offset)
+i64 ravenfs_entity_t::pwrite(living_file_t file, const void* buf, u64 len, u64 offset)
 {
     if (mnt_ == nullptr) return -RC_ERR_STATE;
     if (file.fs != this || file.d_ino == living_file_t::invalid_ino)
@@ -307,7 +308,7 @@ int64_t ravenfs_entity_t::pwrite(living_file_t file, const void* buf, uint64_t l
     if (h == nullptr) return (file.err < 0) ? file.err : -RC_ERR_STATE;
 
     rfs::run_ref sup{};
-    const int64_t n = rfs::file_pwrite(*mnt_, h->disk_data, offset, buf, len, &sup,
+    const i64 n = rfs::file_pwrite(*mnt_, h->disk_data, offset, buf, len, &sup,
                                        h->d_ino);
     if (n > 0 && sup.blocks != 0) {
         /* 旧 run 释放必须晚于 inode 提交（§5.1）；句柄是唯一提交点 */
@@ -322,7 +323,7 @@ int64_t ravenfs_entity_t::pwrite(living_file_t file, const void* buf, uint64_t l
     return n;
 }
 
-int ravenfs_entity_t::punch_hole(living_file_t file, uint64_t offset, uint64_t len)
+int ravenfs_entity_t::punch_hole(living_file_t file, u64 offset, u64 len)
 {
     if (mnt_ == nullptr) return -RC_ERR_STATE;
     if (file.fs != this || file.d_ino == living_file_t::invalid_ino) {
@@ -337,7 +338,7 @@ int ravenfs_entity_t::punch_hole(living_file_t file, uint64_t offset, uint64_t l
     return rfs::file_punch_hole(*mnt_, h->disk_data, offset, len, h->d_ino);
 }
 
-int ravenfs_entity_t::truncate(living_file_t file, uint64_t new_size)
+int ravenfs_entity_t::truncate(living_file_t file, u64 new_size)
 {
     if (mnt_ == nullptr) return -RC_ERR_STATE;
     if (file.fs != this || file.d_ino == living_file_t::invalid_ino) {
@@ -355,7 +356,7 @@ int ravenfs_entity_t::truncate(living_file_t file, uint64_t new_size)
     return rfs::file_truncate(*mnt_, h->disk_data, new_size, h->d_ino);
 }
 
-int64_t ravenfs_entity_t::lseek(living_file_t file, int64_t offset, int whence)
+i64 ravenfs_entity_t::lseek(living_file_t file, i64 offset, int whence)
 {
     if (mnt_ == nullptr) return -RC_ERR_STATE;
     if (file.fs != this || file.d_ino == living_file_t::invalid_ino)
@@ -366,7 +367,7 @@ int64_t ravenfs_entity_t::lseek(living_file_t file, int64_t offset, int whence)
     });
     if (h == nullptr) return (file.err < 0) ? file.err : -RC_ERR_STATE;
 
-    uint64_t base = 0;
+    u64 base = 0;
     switch (whence) {
     case seek_set: base = 0;               break;
     case seek_cur: base = h->cursor;       break;
@@ -374,20 +375,20 @@ int64_t ravenfs_entity_t::lseek(living_file_t file, int64_t offset, int whence)
     default: return -RC_ERR_STATE;
     }
 
-    uint64_t next = 0;
+    u64 next = 0;
     if (offset < 0) {
         /* 先取 |offset|，避免对 INT64_MIN 直接取负 */
-        const uint64_t mag = (uint64_t)(-(offset + 1)) + 1;
+        const u64 mag = (u64)(-(offset + 1)) + 1;
         if (mag > base) return -RC_ERR_STATE;       /* 负偏移到文件头之前 */
         next = base - mag;
     } else {
-        if ((uint64_t)offset > ~0ULL - base) return -RC_ERR_STATE;
-        next = base + (uint64_t)offset;
+        if ((u64)offset > ~0ULL - base) return -RC_ERR_STATE;
+        next = base + (u64)offset;
     }
-    if (next > (uint64_t)INT64_MAX) return -RC_ERR_STATE;  /* 返回值是 int64_t */
+    if (next > (u64)INT64_MAX) return -RC_ERR_STATE;  /* 返回值是 i64 */
 
     h->cursor = next;
-    return (int64_t)next;
+    return (i64)next;
 }
 
 int ravenfs_entity_t::mkdir(const char* path)
@@ -395,7 +396,7 @@ int ravenfs_entity_t::mkdir(const char* path)
     if (mnt_ == nullptr) return -RC_ERR_STATE;
     if (path == nullptr) return -RC_ERR_STATE;
 
-    uint64_t ino = 0;
+    u64 ino = 0;
     int rc = rfs::dentry_lookup(*mnt_, path, &ino);
     if (rc == RC_OK) {
         /* 已存在：确认是目录再放行（同名普通文件 / 悬空条目都不当目录用） */

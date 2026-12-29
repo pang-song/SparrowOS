@@ -16,6 +16,7 @@
  *   · 不做重试；失败只表示“没拿到”，回滚归调用方；
  *   · 本 TU 只被 init.elf 链接；宿主自测有自己的一份实现。
  */
+#include "abi/base_types.h"
 #include "init/page_allocator_v2.h"
 /* init 世界的物理窗口基址是 g_phy_window_vbase（init/kernel_mmu.h），
  * 与 kernel.elf 的 main_window_vbase（memory/main_phyaddr_access_window.h）
@@ -36,22 +37,22 @@
 
 namespace rfs {
 
-bool platform_dma_alloc(uint64_t bytes, uint32_t align, dma_mem* out)
+bool platform_dma_alloc(u64 bytes, u32 align, dma_mem* out)
 {
     if (out == nullptr) return false;
     *out = dma_mem{};
     if (bytes == 0) return false;
 
     /* 页数向上取整；平台契约只有页粒度，bytes 不要求是页整数倍 */
-    const uint64_t pages = (bytes + 0xFFFull) >> 12;
+    const u64 pages = (bytes + 0xFFFull) >> 12;
 
     /* 对齐：分配器只接受 log2，且下限 12（4K 页）、上限 30（1G） */
-    uint32_t align_log2 = 12;
-    while ((1ull << align_log2) < (uint64_t)align && align_log2 < 30) {
+    u32 align_log2 = 12;
+    while ((1ull << align_log2) < (u64)align && align_log2 < 30) {
         ++align_log2;
     }
 
-    const phyaddr_t pa = page_allocator_v2::free_ram_explore(pages, (uint8_t)align_log2);
+    const phyaddr_t pa = page_allocator_v2::free_ram_explore(pages, (u8)align_log2);
     if (pa == 0) {
         return false;
     }
@@ -62,8 +63,8 @@ bool platform_dma_alloc(uint64_t bytes, uint32_t align, dma_mem* out)
     }
 
     void* va = reinterpret_cast<void*>(static_cast<uintptr_t>(PHYACC_VA(pa)));
-    auto* z = static_cast<volatile uint8_t*>(va);
-    for (uint64_t i = 0; i < (pages << 12); ++i) {
+    auto* z = static_cast<volatile u8*>(va);
+    for (u64 i = 0; i < (pages << 12); ++i) {
         z[i] = 0;
     }
 
@@ -86,11 +87,11 @@ void platform_log(const char* fmt, ...)
 
     va_list ap;
     va_start(ap, fmt);
-    const uint64_t packed = klog::vprintkv2(fmt, ap, buf, (uint32_t)sizeof(buf));
+    const u64 packed = klog::vprintkv2(fmt, ap, buf, (u32)sizeof(buf));
     va_end(ap);
 
-    uint32_t n = (uint32_t)(packed & 0xFFFFFFFFull);
-    if (n >= (uint32_t)sizeof(buf)) n = (uint32_t)sizeof(buf) - 1;
+    u32 n = (u32)(packed & 0xFFFFFFFFull);
+    if (n >= (u32)sizeof(buf)) n = (u32)sizeof(buf) - 1;
 
     init_printk("%.*s", (int)n, buf);
 }
@@ -120,7 +121,7 @@ void platform_time_now(wall_clock_point_t* out)
  * ══════════════════════════════════════════════════════════════════ */
 namespace {
 
-constexpr uint64_t kBadPpn = ~0ull;
+constexpr u64 kBadPpn = ~0ull;
 
 /* ─────────────── 日志 ─────────────── */
 void env_log(void* /*ctx*/, log_level_t /*level*/, const char* fmt, ...)
@@ -129,11 +130,11 @@ void env_log(void* /*ctx*/, log_level_t /*level*/, const char* fmt, ...)
 
     va_list ap;
     va_start(ap, fmt);
-    const uint64_t packed = klog::vprintkv2(fmt, ap, buf, (uint32_t)sizeof(buf));
+    const u64 packed = klog::vprintkv2(fmt, ap, buf, (u32)sizeof(buf));
     va_end(ap);
 
-    uint32_t n = (uint32_t)(packed & 0xFFFFFFFFull);
-    if (n >= (uint32_t)sizeof(buf)) n = (uint32_t)sizeof(buf) - 1;
+    u32 n = (u32)(packed & 0xFFFFFFFFull);
+    if (n >= (u32)sizeof(buf)) n = (u32)sizeof(buf) - 1;
 
     init_printk("%.*s", (int)n, buf);
 }
@@ -141,7 +142,7 @@ void env_log(void* /*ctx*/, log_level_t /*level*/, const char* fmt, ...)
 const log_env_t g_log_env = {nullptr, &env_log};
 
 /* ─────────────── 墙钟 ─────────────── */
-void env_clock_now(void* /*ctx*/, uint64_t* posix_s, uint32_t* nanoseconds)
+void env_clock_now(void* /*ctx*/, u64* posix_s, u32* nanoseconds)
 {
     wall_clock_point_t t{};
     init_time_now(&t);
@@ -153,18 +154,18 @@ const wall_clock_env_t g_clock_env = {nullptr, &env_clock_now};
 
 /* ─────────────── 页框 ─────────────── */
 /* 字节对齐 log2 → 分配器能吃的形式；上限 30（1 GiB）与 free_ram_explore 同口径。 */
-void zero_pa(phyaddr_t pa, uint64_t bytes)
+void zero_pa(phyaddr_t pa, u64 bytes)
 {
-    auto* z = reinterpret_cast<volatile uint8_t*>(
+    auto* z = reinterpret_cast<volatile u8*>(
         static_cast<uintptr_t>(PHYACC_VA(pa)));
-    for (uint64_t i = 0; i < bytes; ++i) z[i] = 0;
+    for (u64 i = 0; i < bytes; ++i) z[i] = 0;
 }
 
 /**
  * 分配 pgcount 页物理连续页并标 init_tmp_use_mem；返回 pa（0 = 失败）。
  * 与 platform_dma_alloc 的差别只有一处：不在这里决定是否清零。
  */
-phyaddr_t explore_pages(uint64_t pgcount, uint8_t align_byte_log2, bool zero)
+phyaddr_t explore_pages(u64 pgcount, u8 align_byte_log2, bool zero)
 {
     if (pgcount == 0) return 0;
     const phyaddr_t pa = page_allocator_v2::free_ram_explore(pgcount,
@@ -179,7 +180,7 @@ phyaddr_t explore_pages(uint64_t pgcount, uint8_t align_byte_log2, bool zero)
     return pa;
 }
 
-uint64_t env_page_alloc(void* /*ctx*/, uint64_t pgcount)
+u64 env_page_alloc(void* /*ctx*/, u64 pgcount)
 {
     const phyaddr_t pa = explore_pages(pgcount, page_space_4k::pg_size_log2,
                                        false);
@@ -187,7 +188,7 @@ uint64_t env_page_alloc(void* /*ctx*/, uint64_t pgcount)
                      : (pa >> page_space_4k::pg_size_log2);
 }
 
-uint64_t env_page_calloc(void* /*ctx*/, uint64_t pgcount)
+u64 env_page_calloc(void* /*ctx*/, u64 pgcount)
 {
     const phyaddr_t pa = explore_pages(pgcount, page_space_4k::pg_size_log2,
                                        true);
@@ -199,29 +200,29 @@ uint64_t env_page_calloc(void* /*ctx*/, uint64_t pgcount)
  * alloc_alignlog2 的 align_log2 在 **ppn 坐标**上；分配器要的是字节坐标。
  * 换算交给 page_space_4k（唯一的口径来源），这里只挡掉超出 1 GiB 的请求。
  */
-uint64_t env_page_alloc_align(void* /*ctx*/, uint64_t pgcount,
-                              uint8_t align_log2)
+u64 env_page_alloc_align(void* /*ctx*/, u64 pgcount,
+                              u8 align_log2)
 {
     if (align_log2 > 18) return kBadPpn;   /* 1 << (12+18) = 1 GiB 上限 */
-    const uint8_t byte_log2 = page_space_4k::align_bytes_log2(
+    const u8 byte_log2 = page_space_4k::align_bytes_log2(
         page_space_4k::ppn_align_bytes(align_log2));
     const phyaddr_t pa = explore_pages(pgcount, byte_log2, false);
     return (pa == 0) ? kBadPpn
                      : (pa >> page_space_4k::pg_size_log2);
 }
 
-uint64_t env_page_calloc_align(void* /*ctx*/, uint64_t pgcount,
-                               uint8_t align_log2)
+u64 env_page_calloc_align(void* /*ctx*/, u64 pgcount,
+                               u8 align_log2)
 {
     if (align_log2 > 18) return kBadPpn;
-    const uint8_t byte_log2 = page_space_4k::align_bytes_log2(
+    const u8 byte_log2 = page_space_4k::align_bytes_log2(
         page_space_4k::ppn_align_bytes(align_log2));
     const phyaddr_t pa = explore_pages(pgcount, byte_log2, true);
     return (pa == 0) ? kBadPpn
                      : (pa >> page_space_4k::pg_size_log2);
 }
 
-void env_page_free(void* /*ctx*/, uint64_t base_ppn, uint64_t pgcount)
+void env_page_free(void* /*ctx*/, u64 base_ppn, u64 pgcount)
 {
     /* init 临时页不在这里归还：保持 init_tmp_use_mem，kernel adopt 统一回收。 */
     (void)base_ppn;
@@ -239,7 +240,7 @@ const page_alloc_env_t g_page_env = {
 };
 
 /* ─────────────── 物理窗 ─────────────── */
-void* env_ram_va(void* /*ctx*/, uint64_t pa)
+void* env_ram_va(void* /*ctx*/, u64 pa)
 {
     /* init 的窗是 [0, dram_top) 整段铺开（phase_3a 的 init_table），
      * PHYACC_VA 是纯加法；与 platform_dma_alloc 的取 va 同一条路径。 */
@@ -262,19 +263,19 @@ const phys_window_env_t g_window_env = {nullptr, &env_ram_va};
  * ~30 万条，远超当前真实脏卷（4.6 万条）。超限时 insert 返回 false，
  * 挂载失败且盘面一位不改——不会踩内存、不会假成功。
  */
-constexpr uint64_t kFsHeapBytes        = 32ull << 20;
-constexpr uint64_t kFsHeapBitmapBytes  = kFsHeapBytes / 8 / 8;  /* 1 bit = 8B */
-alignas(64) uint8_t g_fs_heap_bitmap[kFsHeapBitmapBytes];
+constexpr u64 kFsHeapBytes        = 32ull << 20;
+constexpr u64 kFsHeapBitmapBytes  = kFsHeapBytes / 8 / 8;  /* 1 bit = 8B */
+alignas(64) u8 g_fs_heap_bitmap[kFsHeapBitmapBytes];
 init_heap g_fs_heap;
 bool      g_fs_heap_ready = false;
 phyaddr_t g_fs_heap_pa    = 0;
-uint64_t  g_fs_heap_pages = 0;
+u64  g_fs_heap_pages = 0;
 
 bool fs_heap_bringup()
 {
     if (g_fs_heap_ready) return true;
 
-    const uint64_t pages = kFsHeapBytes >> 12;
+    const u64 pages = kFsHeapBytes >> 12;
     const phyaddr_t pa = page_allocator_v2::free_ram_explore(pages, 12);
     if (pa == 0) return false;
     /* 标记为 init_tmp_use_mem：FS 堆独占，init 期间不释放，kernel adopt 统一回收 */
@@ -283,7 +284,7 @@ bool fs_heap_bringup()
         return false;
 
     auto* va = reinterpret_cast<void*>(static_cast<uintptr_t>(PHYACC_VA(pa)));
-    g_fs_heap.linktime_init((vaddr_t)(uintptr_t)va, (uint32_t)kFsHeapBytes,
+    g_fs_heap.linktime_init((vaddr_t)(uintptr_t)va, (u32)kFsHeapBytes,
                             (vaddr_t)(uintptr_t)g_fs_heap_bitmap);
     g_fs_heap_pa    = pa;
     g_fs_heap_pages = pages;
@@ -309,7 +310,7 @@ void fs_heap_teardown_impl()
     g_fs_heap_ready = false;
 }
 
-void* heap_alloc_aligned(uint64_t size, uint8_t align_log2)
+void* heap_alloc_aligned(u64 size, u8 align_log2)
 {
     if (size == 0) return nullptr;
     if (size > 0xFFFFFFFFull) return nullptr;      /* init_heap 尺寸域是 u32 */
@@ -320,27 +321,27 @@ void* heap_alloc_aligned(uint64_t size, uint8_t align_log2)
 
     alloc_flags_t flags = default_flags;
     flags.align_require_log2 = align_log2;
-    return g_fs_heap.alloc((uint32_t)size, flags);
+    return g_fs_heap.alloc((u32)size, flags);
 }
 
-void* env_heap_alloc(void* /*ctx*/, uint64_t size)
+void* env_heap_alloc(void* /*ctx*/, u64 size)
 {
     return heap_alloc_aligned(size, 3);            /* 8B，堆的默认对齐 */
 }
 
-void* env_heap_calloc(void* /*ctx*/, uint64_t size)
+void* env_heap_calloc(void* /*ctx*/, u64 size)
 {
     void* p = heap_alloc_aligned(size, 3);
     if (p != nullptr) __builtin_memset(p, 0, (size_t)size);
     return p;
 }
 
-void* env_heap_alloc_align(void* /*ctx*/, uint64_t size, uint8_t align_log2)
+void* env_heap_alloc_align(void* /*ctx*/, u64 size, u8 align_log2)
 {
     return heap_alloc_aligned(size, align_log2);
 }
 
-void* env_heap_calloc_align(void* /*ctx*/, uint64_t size, uint8_t align_log2)
+void* env_heap_calloc_align(void* /*ctx*/, u64 size, u8 align_log2)
 {
     void* p = heap_alloc_aligned(size, align_log2);
     if (p != nullptr) __builtin_memset(p, 0, (size_t)size);

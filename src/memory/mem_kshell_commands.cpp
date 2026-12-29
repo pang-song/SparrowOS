@@ -11,6 +11,7 @@
  * @note kshell_v2 适配：命令输出改走 exec_log_slice（每条命令一片），
  *       级别用 klog::level_t，不再用 kio::kout 流式拼接。
  */
+#include "abi/base_types.h"
 #include "shell/kshell_v2.h"
 #include "log/exec_log_slice.h"
 #include "util/lock.h"
@@ -47,13 +48,13 @@ int cmd_palloc(const line_t* line, exec_log_slice& out) {
         return -EINVAL;
     }
 
-    uint64_t size;
+    u64 size;
     if (!token_to_uint64(line->tokens[1], &size) || (size & 0xFFF) != 0 || size == 0) {
         out.print(klog::level::ERROR, "[ERROR] size must be >0 and page-aligned (4KB multiple)\n");
         return -EINVAL;
     }
 
-    uint64_t align = 0;
+    u64 align = 0;
     if (line->token_count >= 3) {
         if (!token_to_uint64(line->tokens[2], &align) || align < 12 || align > 30) {
             out.print(klog::level::ERROR, "[ERROR] align_log2 must be 12-30\n");
@@ -62,7 +63,7 @@ int cmd_palloc(const line_t* line, exec_log_slice& out) {
     }
 
     buddy_alloc_params params = BUDDY_ALLOC_DEFAULT_FLAG;
-    params.align_log2 = (uint8_t)align;
+    params.align_log2 = (u8)align;
 
     phyaddr_t pa = 0;
     int rc = FreePagesAllocator::alloc(size, params, page_state_t::kernel_pinned, &pa);
@@ -84,7 +85,7 @@ int cmd_pfree(const line_t* line, exec_log_slice& out) {
         return -EINVAL;
     }
 
-    uint64_t pa, size;
+    u64 pa, size;
     if (!token_to_uint64(line->tokens[1], &pa) || !token_to_uint64(line->tokens[2], &size)) {
         out.print(klog::level::ERROR, "[ERROR] Invalid address or size\n");
         return -EINVAL;
@@ -109,13 +110,13 @@ int cmd_valloc(const line_t* line, exec_log_slice& out) {
         return -EINVAL;
     }
 
-    uint64_t pages;
+    u64 pages;
     if (!token_to_uint64(line->tokens[1], &pages) || pages == 0 || pages > 0x100000) {
         out.print(klog::level::ERROR, "[ERROR] pages must be 1-1048576\n");
         return -EINVAL;
     }
 
-    uint64_t align = 0;
+    u64 align = 0;
     if (line->token_count >= 3) {
         if (!token_to_uint64(line->tokens[2], &align) || align > 30) {
             out.print(klog::level::ERROR, "[ERROR] invalid align_log2\n");
@@ -123,12 +124,12 @@ int cmd_valloc(const line_t* line, exec_log_slice& out) {
         }
     }
 
-    static uint64_t s_valloc_seq = 0;
+    static u64 s_valloc_seq = 0;
     char interval_name[64];
     interval_name_with_id(interval_name, sizeof(interval_name),
                           "kshell_valloc_", ++s_valloc_seq);
     void* va = nullptr;
-    int rc = __wrapped_pgs_valloc(&va, pages, page_state_t::kernel_pinned, (uint8_t)align,
+    int rc = __wrapped_pgs_valloc(&va, pages, page_state_t::kernel_pinned, (u8)align,
                                   interval_name);
     if (rc < 0 || va == nullptr) {
         out.print(klog::level::ERROR, "[ERROR] valloc failed rc=%d\n", rc);
@@ -136,7 +137,7 @@ int cmd_valloc(const line_t* line, exec_log_slice& out) {
     }
 
     out.print(klog::level::INFO, "[valloc] vaddr=0x%llx  pages=%llu\n",
-              (unsigned long long)(uint64_t)va, (unsigned long long)pages);
+              (unsigned long long)(u64)va, (unsigned long long)pages);
     return 0;
 }
 
@@ -148,7 +149,7 @@ int cmd_vfree(const line_t* line, exec_log_slice& out) {
         return -EINVAL;
     }
 
-    uint64_t va, pages;
+    u64 va, pages;
     if (!token_to_uint64(line->tokens[1], &va) || !token_to_uint64(line->tokens[2], &pages)) {
         out.print(klog::level::ERROR, "[ERROR] Invalid address or page count\n");
         return -EINVAL;
@@ -173,7 +174,7 @@ int cmd_pread(const line_t* line, exec_log_slice& out) {
         return -EINVAL;
     }
 
-    uint64_t pa, size;
+    u64 pa, size;
     if (!token_to_uint64(line->tokens[1], &pa) || !token_to_uint64(line->tokens[2], &size)) {
         out.print(klog::level::ERROR, "[ERROR] Invalid address or size\n");
         return -EINVAL;
@@ -194,7 +195,7 @@ int cmd_pread(const line_t* line, exec_log_slice& out) {
         .npages = 2,
         .access = rd_acc
     };
-    static uint64_t s_pread_seq = 0;
+    static u64 s_pread_seq = 0;
     char interval_name[64];
     interval_name_with_id(interval_name, sizeof(interval_name),
                           "kshell_pread_", ++s_pread_seq);
@@ -205,11 +206,11 @@ int cmd_pread(const line_t* line, exec_log_slice& out) {
         return map_rc < 0 ? map_rc : -ENOMEM;
     }
 
-    uint64_t offset = pa & 0xFFF;
-    uint64_t value = 0;
-    uint8_t* src = (uint8_t*)(mapped + offset);
-    for (uint64_t i = 0; i < size; i++) {
-        value |= ((uint64_t)src[i]) << (i * 8);
+    u64 offset = pa & 0xFFF;
+    u64 value = 0;
+    u8* src = (u8*)(mapped + offset);
+    for (u64 i = 0; i < size; i++) {
+        value |= ((u64)src[i]) << (i * 8);
     }
 
     vm_interval unmap_iv = {
@@ -228,7 +229,7 @@ int cmd_pread(const line_t* line, exec_log_slice& out) {
                   (unsigned long long)pa, (unsigned long long)size, (unsigned long long)value);
     } else {
         char txt[9];
-        for (uint64_t i = 0; i < size; i++) {
+        for (u64 i = 0; i < size; i++) {
             char c = (char)((value >> (i * 8)) & 0xFF);
             txt[i] = (c >= 0x20 && c < 0x7F) ? c : '.';
         }
@@ -249,15 +250,15 @@ int cmd_pwrite(const line_t* line, exec_log_slice& out) {
         return -EINVAL;
     }
 
-    uint64_t pa, value;
+    u64 pa, value;
     if (!token_to_uint64(line->tokens[1], &pa) || !token_to_uint64(line->tokens[2], &value)) {
         out.print(klog::level::ERROR, "[ERROR] Invalid address or value\n");
         return -EINVAL;
     }
 
-    uint64_t size = 4;
+    u64 size = 4;
     if (line->token_count >= 4) {
-        uint64_t sz;
+        u64 sz;
         if (token_to_uint64(line->tokens[3], &sz)) {
             if (sz != 1 && sz != 2 && sz != 4 && sz != 8) {
                 out.print(klog::level::ERROR, "[ERROR] size must be 1/2/4/8\n");
@@ -274,7 +275,7 @@ int cmd_pwrite(const line_t* line, exec_log_slice& out) {
         .npages = 2,
         .access = rw_acc
     };
-    static uint64_t s_pwrite_seq = 0;
+    static u64 s_pwrite_seq = 0;
     char interval_name[64];
     interval_name_with_id(interval_name, sizeof(interval_name),
                           "kshell_pwrite_", ++s_pwrite_seq);
@@ -285,10 +286,10 @@ int cmd_pwrite(const line_t* line, exec_log_slice& out) {
         return map_rc < 0 ? map_rc : -ENOMEM;
     }
 
-    uint64_t offset = pa & 0xFFF;
-    uint8_t* dst = (uint8_t*)(mapped + offset);
-    for (uint64_t i = 0; i < size; i++) {
-        dst[i] = (uint8_t)((value >> (i * 8)) & 0xFF);
+    u64 offset = pa & 0xFFF;
+    u8* dst = (u8*)(mapped + offset);
+    for (u64 i = 0; i < size; i++) {
+        dst[i] = (u8)((value >> (i * 8)) & 0xFF);
     }
 
     vm_interval um = {
@@ -314,7 +315,7 @@ int cmd_pmap(const line_t* line, exec_log_slice& out) {
         return -EINVAL;
     }
 
-    uint64_t pa, va, size;
+    u64 pa, va, size;
     if (!token_to_uint64(line->tokens[1], &pa) || !token_to_uint64(line->tokens[2], &va) ||
         !token_to_uint64(line->tokens[3], &size)) {
         out.print(klog::level::ERROR, "[ERROR] Invalid parameters\n");
@@ -341,7 +342,7 @@ int cmd_pmap(const line_t* line, exec_log_slice& out) {
         .npages = size >> 12,
         .access = access
     };
-    static uint64_t s_pmap_seq = 0;
+    static u64 s_pmap_seq = 0;
     char interval_name[64];
     interval_name_with_id(interval_name, sizeof(interval_name),
                           "kshell_pmap_", ++s_pmap_seq);
@@ -364,7 +365,7 @@ int cmd_punmap(const line_t* line, exec_log_slice& out) {
         return -EINVAL;
     }
 
-    uint64_t va, size;
+    u64 va, size;
     if (!token_to_uint64(line->tokens[1], &va) || !token_to_uint64(line->tokens[2], &size)) {
         out.print(klog::level::ERROR, "[ERROR] Invalid parameters\n");
         return -EINVAL;
@@ -396,7 +397,7 @@ int cmd_dmap(const line_t* line, exec_log_slice& out) {
         return -EINVAL;
     }
 
-    uint64_t pa, size;
+    u64 pa, size;
     if (!token_to_uint64(line->tokens[1], &pa) || !token_to_uint64(line->tokens[2], &size)) {
         out.print(klog::level::ERROR, "[ERROR] Invalid parameters\n");
         return -EINVAL;
@@ -409,7 +410,7 @@ int cmd_dmap(const line_t* line, exec_log_slice& out) {
         .npages = size >> 12,
         .access = rw_acc
     };
-    static uint64_t s_dmap_seq = 0;
+    static u64 s_dmap_seq = 0;
     char interval_name[64];
     interval_name_with_id(interval_name, sizeof(interval_name),
                           "kshell_dmap_", ++s_dmap_seq);
@@ -433,7 +434,7 @@ int cmd_stackalloc(const line_t* line, exec_log_slice& out) {
         return -EINVAL;
     }
 
-    uint64_t pages;
+    u64 pages;
     if (!token_to_uint64(line->tokens[1], &pages) || pages == 0 || pages > 256) {
         out.print(klog::level::ERROR, "[ERROR] pages must be 1-256\n");
         return -EINVAL;
@@ -444,7 +445,7 @@ int cmd_stackalloc(const line_t* line, exec_log_slice& out) {
     //   [bottom, top)          可用栈页；top = bottom + pages*4096
     //   top - 64               新线程初始 rsp（kthread_init 同式）
     // stack_alloc 返回 bottom（低地址），不是栈顶——此处曾把方向写反。
-    static uint64_t s_stackalloc_seq = 0;
+    static u64 s_stackalloc_seq = 0;
     char interval_name[64];
     interval_name_with_id(interval_name, sizeof(interval_name),
                           "kshell_stackalloc_", ++s_stackalloc_seq);
@@ -472,7 +473,7 @@ int cmd_kvread(const line_t* line, exec_log_slice& out) {
         return -EINVAL;
     }
 
-    uint64_t va, size;
+    u64 va, size;
     if (!token_to_uint64(line->tokens[1], &va) || !token_to_uint64(line->tokens[2], &size)) {
         out.print(klog::level::ERROR, "[ERROR] Invalid address or size\n");
         return -EINVAL;
@@ -488,9 +489,9 @@ int cmd_kvread(const line_t* line, exec_log_slice& out) {
         else if (tok_eq(line->tokens[3], "ascii")) fmt = ASCII;
     }
 
-    uint8_t* src = (uint8_t*)(uint64_t)va;
-    uint64_t value = 0;
-    for (uint64_t i = 0; i < size; i++) value |= ((uint64_t)src[i]) << (i * 8);
+    u8* src = (u8*)(u64)va;
+    u64 value = 0;
+    for (u64 i = 0; i < size; i++) value |= ((u64)src[i]) << (i * 8);
 
     if (fmt == HEX) {
         out.print(klog::level::INFO, "[kvread] vaddr=0x%llx (size=%llu): 0x%llx\n",
@@ -500,7 +501,7 @@ int cmd_kvread(const line_t* line, exec_log_slice& out) {
                   (unsigned long long)va, (unsigned long long)size, (unsigned long long)value);
     } else {
         char txt[9];
-        for (uint64_t i = 0; i < size; i++) {
+        for (u64 i = 0; i < size; i++) {
             char c = (char)((value >> (i*8)) & 0xFF);
             txt[i] = (c >= 0x20 && c < 0x7F) ? c : '.';
         }
@@ -519,15 +520,15 @@ int cmd_kvwrite(const line_t* line, exec_log_slice& out) {
         return -EINVAL;
     }
 
-    uint64_t va, value;
+    u64 va, value;
     if (!token_to_uint64(line->tokens[1], &va) || !token_to_uint64(line->tokens[2], &value)) {
         out.print(klog::level::ERROR, "[ERROR] Invalid address or value\n");
         return -EINVAL;
     }
 
-    uint64_t size = 4;
+    u64 size = 4;
     if (line->token_count >= 4) {
-        uint64_t sz;
+        u64 sz;
         if (token_to_uint64(line->tokens[3], &sz)) {
             if (sz != 1 && sz != 2 && sz != 4 && sz != 8) {
                 out.print(klog::level::ERROR, "[ERROR] size must be 1/2/4/8\n");
@@ -537,8 +538,8 @@ int cmd_kvwrite(const line_t* line, exec_log_slice& out) {
         }
     }
 
-    uint8_t* dst = (uint8_t*)(uint64_t)va;
-    for (uint64_t i = 0; i < size; i++) dst[i] = (uint8_t)((value >> (i*8)) & 0xFF);
+    u8* dst = (u8*)(u64)va;
+    for (u64 i = 0; i < size; i++) dst[i] = (u8)((value >> (i*8)) & 0xFF);
 
     out.print(klog::level::INFO, "[kvwrite] Wrote 0x%llx to vaddr=0x%llx (size=%llu)\n",
               (unsigned long long)value, (unsigned long long)va, (unsigned long long)size);
@@ -552,7 +553,7 @@ int cmd_phymem(const line_t* line, exec_log_slice& out) {
 
     out.print(klog::level::INFO, "=== Physical Memory Segments (%llu) ===\n",
               (unsigned long long)phymem_segments_count);
-    for (uint64_t i = 0; i < phymem_segments_count; i++) {
+    for (u64 i = 0; i < phymem_segments_count; i++) {
         const auto& s = phymem_segments[i];
         const char* type_str = "?";
         switch (s.type) {
@@ -596,22 +597,22 @@ int cmd_vminfo(const line_t* line, exec_log_slice& out) {
         return -EINVAL;
     }
 
-    constexpr uint32_t BATCH = 32;               // 每轮临界区拷多少条（短小临界区）
+    constexpr u32 BATCH = 32;               // 每轮临界区拷多少条（短小临界区）
     kernel_vm_desc batch[BATCH];
 
     out.print(klog::level::INFO,
               "=== Kernel VM Intervals (kspace_vm_table, in-order) ===\n");
 
-    uint64_t total  = 0;
+    u64 total  = 0;
     vaddr_t  cursor = 0;                          // 上批最后一条的 start（严格 > 断点）
     bool     first  = true;
     while (true) {
-        const uint32_t n = kspace_vm_table->snapshot_after(cursor, first, batch, BATCH);
+        const u32 n = kspace_vm_table->snapshot_after(cursor, first, batch, BATCH);
         if (n == 0) break;                        // 已到末尾
-        for (uint32_t i = 0; i < n; ++i) {
+        for (u32 i = 0; i < n; ++i) {
             const kernel_vm_desc& d = batch[i];
             const vaddr_t  d_start = d.core_map.vbase();
-            const uint64_t d_bytes = d.core_map.byte_cnt();
+            const u64 d_bytes = d.core_map.byte_cnt();
             out.print(klog::level::INFO,
                       "  [%llu]  0x%llx-0x%llx  size=%llu  phys=0x%llx  name=%s  "
                       "palloc=%u  full=%u  acc=%c%c%c%c%c  cache=%u\n",
@@ -656,16 +657,16 @@ int cmd_vminfo(const line_t* line, exec_log_slice& out) {
 //     的早期页表不在内）。
 
 struct mem_sample_t {
-    uint64_t    fpa_total;
-    uint64_t    fpa_free;
+    u64    fpa_total;
+    u64    fpa_free;
     vm_stat_snapshot vm;
     fpa_stats   fpa;
     kpool_usage_t heap;
-    uint64_t    kernel_occupied;
-    uint64_t    vm_count;
-    uint64_t    vm_bytes;
-    uint64_t    vm_phys_bytes;
-    uint64_t    pgtable_pages;
+    u64    kernel_occupied;
+    u64    vm_count;
+    u64    vm_bytes;
+    u64    vm_phys_bytes;
+    u64    pgtable_pages;
 };
 
 void sample_memory(mem_sample_t* s)
@@ -685,15 +686,15 @@ void sample_memory(mem_sample_t* s)
     if (kspace_vm_table == nullptr)
         return;
 
-    constexpr uint32_t BATCH = 32;
+    constexpr u32 BATCH = 32;
     kernel_vm_desc batch[BATCH];
     vaddr_t cursor = 0;
     bool    first  = true;
     for (;;) {
-        const uint32_t n = kspace_vm_table->snapshot_after(cursor, first, batch, BATCH);
+        const u32 n = kspace_vm_table->snapshot_after(cursor, first, batch, BATCH);
         if (n == 0) break;
-        for (uint32_t i = 0; i < n; ++i) {
-            const uint64_t bytes = batch[i].core_map.byte_cnt();
+        for (u32 i = 0; i < n; ++i) {
+            const u64 bytes = batch[i].core_map.byte_cnt();
             s->vm_bytes += bytes;
             if (batch[i].is_pinterval_alloced)
                 s->vm_phys_bytes += bytes;
@@ -704,13 +705,13 @@ void sample_memory(mem_sample_t* s)
     }
 }
 
-void print_pct(uint64_t used, uint64_t total, exec_log_slice& out)
+void print_pct(u64 used, u64 total, exec_log_slice& out)
 {
     if (total == 0) {
         out.print(klog::level::INFO, "  (ratio: n/a)\n");
         return;
     }
-    const uint64_t pct_x100 = (used * 10000ull) / total;
+    const u64 pct_x100 = (used * 10000ull) / total;
     out.print(klog::level::INFO, "  ratio = %llu.%02llu%%\n",
               (unsigned long long)(pct_x100 / 100),
               (unsigned long long)(pct_x100 % 100));
@@ -731,7 +732,7 @@ int cmd_meminfo(const line_t* line, exec_log_slice& out)
     mem_sample_t s{};
     sample_memory(&s);                 // 必须在任何 print 之前
 
-    const uint64_t fpa_used = s.fpa_total > s.fpa_free ? s.fpa_total - s.fpa_free : 0;
+    const u64 fpa_used = s.fpa_total > s.fpa_free ? s.fpa_total - s.fpa_free : 0;
 
     out.print(klog::level::INFO, "=== FPA (FreePagesAllocator) ===\n");
     out.print(klog::level::INFO,
@@ -750,7 +751,7 @@ int cmd_meminfo(const line_t* line, exec_log_slice& out)
               (unsigned long long)s.fpa.bcb_scan_max);
 
     if (verbose && FreePagesAllocator::BCBS != nullptr) {
-        for (uint64_t i = 0; i < FreePagesAllocator::BCB_count; ++i)
+        for (u64 i = 0; i < FreePagesAllocator::BCB_count; ++i)
             out.print(klog::level::INFO, "  bcb[%llu] free=%llu bytes\n",
                       (unsigned long long)i,
                       (unsigned long long)FreePagesAllocator::BCBS[i].free_bytes());
@@ -773,9 +774,9 @@ int cmd_meminfo(const line_t* line, exec_log_slice& out)
 
     if (verbose) {
         kpool_heap_info_t infos[64];
-        const uint32_t n = kpoolmemmgr_t::get_usage_detail(infos,
+        const u32 n = kpoolmemmgr_t::get_usage_detail(infos,
                             sizeof(infos) / sizeof(infos[0]));
-        for (uint32_t i = 0; i < n; ++i) {
+        for (u32 i = 0; i < n; ++i) {
             out.print(klog::level::INFO,
                       "  heap[%u] used=%llu / %llu  alloc=%llu free=%llu fail=%llu oom=%llu\n",
                       (unsigned)infos[i].idx,
@@ -855,20 +856,20 @@ int cmd_vmstat(const line_t* line, exec_log_slice& out)
 // g_tree_registry[b].lock > host.lock），先拷贝到栈上、锁外/put 后打印；
 // 不持任何锁打印、不分配（除 kshell 切片自身）、不睡眠、不改状态。
 struct ummu_klass_agg_t {
-    uint64_t hosts = 0;
+    u64 hosts = 0;
     ummu_chunk_diag chunks{};
 };
 
 struct ummu_inode_diag_t {
-    uint64_t ino = 0;
-    uint32_t mode = 0;
-    uint32_t nlink = 0;
-    uint64_t i_count = 0;
-    uint32_t i_flags = 0;
-    uint64_t i_size = 0;
-    uint64_t host_ref = 0;
-    uint32_t dying = 0;
-    uint64_t private_files = 0;
+    u64 ino = 0;
+    u32 mode = 0;
+    u32 nlink = 0;
+    u64 i_count = 0;
+    u32 i_flags = 0;
+    u64 i_size = 0;
+    u64 host_ref = 0;
+    u32 dying = 0;
+    u64 private_files = 0;
     ummu_chunk_diag chunks{};
 };
 
@@ -939,34 +940,34 @@ static void ummu_print_inode(exec_log_slice& out, const ummu_inode_diag_t& d)
 struct ummu_peek_meta_t {
     /* 仅应查询存活 / 已 park / hold 中的 tid：依赖 kshell 串行收尸前提，
      * 不保证与并发 reap 竞争安全（与 wait/kill 相同边界）。 */
-    uint8_t have_iv = 0;
-    uint8_t have_binding = 0;
-    uint8_t have_chunk = 0;
-    uint64_t iv_vbase = 0;
-    uint64_t iv_vend = 0;
+    u8 have_iv = 0;
+    u8 have_binding = 0;
+    u8 have_chunk = 0;
+    u64 iv_vbase = 0;
+    u64 iv_vend = 0;
     pgaccess iv_prot{};
-    uint64_t b_vbase = 0;
-    uint64_t b_bytes = 0;
-    uint64_t b_host_off = 0;
+    u64 b_vbase = 0;
+    u64 b_bytes = 0;
+    u64 b_host_off = 0;
     pgaccess b_prot{};
-    uint8_t host_klass = 0;
-    uint64_t host_off = 0;
-    uint64_t chunk_off = 0;
-    uint8_t order = 0;
-    uint8_t state = 0;
-    uint16_t flags = 0;
-    uint32_t map_count = 0;
-    uint32_t pin_count = 0;
-    uint32_t borrow_count = 0;
-    uint64_t real_address = 0;
+    u8 host_klass = 0;
+    u64 host_off = 0;
+    u64 chunk_off = 0;
+    u8 order = 0;
+    u8 state = 0;
+    u16 flags = 0;
+    u32 map_count = 0;
+    u32 pin_count = 0;
+    u32 borrow_count = 0;
+    u64 real_address = 0;
 };
 
-static void ummu_peek_snapshot_meta(process_vm_table* vm, uint64_t va,
+static void ummu_peek_snapshot_meta(process_vm_table* vm, u64 va,
                                     ummu_peek_meta_t* m)
 {
     if (vm == nullptr || m == nullptr) return;
     *m = ummu_peek_meta_t{};
-    const uint64_t va_page = va & ~0xFFFull;
+    const u64 va_page = va & ~0xFFFull;
 
     spinrwlock_interrupt_about_read_guard vmg(vm->lock);
     ummu_interval_t* iv = vm->find_by_vaddr(va);
@@ -986,19 +987,19 @@ static void ummu_peek_snapshot_meta(process_vm_table* vm, uint64_t va,
     m->b_prot = b->prot;
 
     content_host_t* host = b->host;
-    m->host_klass = static_cast<uint8_t>(host->klass);
+    m->host_klass = static_cast<u8>(host->klass);
     m->host_off = b->host_off + (va_page - b->vbase);
 
     {
         spinlock_interrupt_about_guard hg(host->lock);
-        uint64_t chunk_off = 0;
+        u64 chunk_off = 0;
         chunk* c = content_host_tree(host)->pages.find_with_key(m->host_off,
                                                                 &chunk_off);
         if (c == nullptr) return;
         m->have_chunk = 1;
         m->chunk_off = chunk_off;
         m->order = c->order();
-        m->state = static_cast<uint8_t>(c->state());
+        m->state = static_cast<u8>(c->state());
         m->flags = c->flags();
         m->map_count = c->map_count;
         m->pin_count = c->pin_count;
@@ -1009,9 +1010,9 @@ static void ummu_peek_snapshot_meta(process_vm_table* vm, uint64_t va,
 
 static int cmd_ummu_peek(const line_t* line, exec_log_slice& out)
 {
-    uint64_t tid = 0;
-    uint64_t va = 0;
-    uint64_t word = 0;
+    u64 tid = 0;
+    u64 va = 0;
+    u64 word = 0;
     if (line == nullptr ||
         (line->token_count != 4 && line->token_count != 5) ||
         !token_to_uint64(line->tokens[2], &tid) ||
@@ -1050,11 +1051,11 @@ static int cmd_ummu_peek(const line_t* line, exec_log_slice& out)
         return -EINVAL;
     }
 
-    const uint64_t leader_tid = p->pid;
+    const u64 leader_tid = p->pid;
     AddressSpace* as = p->as;
     process_vm_table* vm = p->vm;
-    const uint64_t page_va = va & ~0xFFFull;
-    const uint64_t page_off = va & 0xFFFull;
+    const u64 page_va = va & ~0xFFFull;
+    const u64 page_off = va & 0xFFFull;
 
     vm_peek_result_t walk{};
     const int wrc = as->peek_low_half_va(va, &walk);
@@ -1071,24 +1072,24 @@ static int cmd_ummu_peek(const line_t* line, exec_log_slice& out)
      *   · 取 w0..w7 与指定 word（默认 0）；
      *   · 计算整页 FNV-1a（u64 混合）供与 swap_islands 期望页对拍；
      *   · RAM 段表 + 主窗口边界双检查，越界/MMIO/洞一律不解引用。 */
-    const uint64_t frame_pa = walk.paddr & ~0xFFFull;
-    uint64_t frame_words[8] = {};
-    uint64_t word_val = 0;
-    uint64_t frame_fnv = 1469598103934665603ull;
+    const u64 frame_pa = walk.paddr & ~0xFFFull;
+    u64 frame_words[8] = {};
+    u64 word_val = 0;
+    u64 frame_fnv = 1469598103934665603ull;
     bool frame_ok = false;
     if (walk.present) {
-        const uint64_t wlo = Kspace_phyaddr_access_window.pbase();
-        const uint64_t wbytes = Kspace_phyaddr_access_window.byte_cnt();
+        const u64 wlo = Kspace_phyaddr_access_window.pbase();
+        const u64 wbytes = Kspace_phyaddr_access_window.byte_cnt();
         if (main_window_vbase != 0 && wbytes >= 4096 &&
             frame_pa >= wlo && frame_pa <= wlo + wbytes - 4096 &&
             phys_range_is_dumpable_ram(frame_pa, 4096)) {
-            const volatile uint64_t* ptr =
-                reinterpret_cast<const volatile uint64_t*>(
+            const volatile u64* ptr =
+                reinterpret_cast<const volatile u64*>(
                     main_window_vbase + frame_pa);
-            for (uint32_t i = 0; i < 512; ++i) {
-                const uint64_t v = ptr[i];
+            for (u32 i = 0; i < 512; ++i) {
+                const u64 v = ptr[i];
                 if (i < 8) frame_words[i] = v;
-                if ((uint64_t)i == word) word_val = v;
+                if ((u64)i == word) word_val = v;
                 frame_fnv = (frame_fnv ^ v) * 1099511628211ull;
             }
             frame_ok = true;
@@ -1101,7 +1102,7 @@ static int cmd_ummu_peek(const line_t* line, exec_log_slice& out)
               (unsigned long long)tid,
               (unsigned long long)leader_tid,
               (unsigned long long)p->pid,
-              (unsigned long long)(uint64_t)as,
+              (unsigned long long)(u64)as,
               (unsigned long long)as->get_root_table_phybase(),
               (unsigned long long)va,
               (unsigned long long)page_va,
@@ -1116,7 +1117,7 @@ static int cmd_ummu_peek(const line_t* line, exec_log_slice& out)
               (unsigned long long)walk.pde,
               (unsigned long long)walk.pte);
 
-    uint64_t leaf_raw = 0;
+    u64 leaf_raw = 0;
     if (walk.present) {
         if (walk.page_size_log2 == 12) leaf_raw = walk.pte;
         else if (walk.page_size_log2 == 21) leaf_raw = walk.pde;
@@ -1213,10 +1214,10 @@ static int cmd_ummu_peek(const line_t* line, exec_log_slice& out)
                   (unsigned)meta.host_klass,
                   (unsigned long long)meta.host_off);
     } else {
-        uint8_t swap_area = 0xFFu;
-        uint64_t swap_slot = 0;
-        if (meta.state == (uint8_t)ummu::chunk_state::swapped) {
-            swap_area = static_cast<uint8_t>((meta.real_address >> 56) & 0xFFu);
+        u8 swap_area = 0xFFu;
+        u64 swap_slot = 0;
+        if (meta.state == (u8)ummu::chunk_state::swapped) {
+            swap_area = static_cast<u8>((meta.real_address >> 56) & 0xFFu);
             swap_slot = meta.real_address & ((1ull << 56) - 1ull);
         }
         out.print(klog::level::INFO,
@@ -1259,7 +1260,7 @@ static int cmd_ummu_query(const line_t* line, exec_log_slice& out)
     }
     bool stat_mode = false;
     bool filter_ino = false;
-    uint64_t want_ino = 0;
+    u64 want_ino = 0;
     if (tok_eq(line->tokens[1], "stat") && line->token_count == 2) {
         stat_mode = true;
     } else if (tok_eq(line->tokens[1], "inode") &&
@@ -1281,19 +1282,19 @@ static int cmd_ummu_query(const line_t* line, exec_log_slice& out)
     ummu_klass_agg_t agg[4]{};
     ummu_tree_cursor cur{};
     ummu_tree_cursor_reset(&cur);
-    constexpr uint32_t kHostBatch = 16;
+    constexpr u32 kHostBatch = 16;
     bool done = false;
     int scan_err = 0;
 
     struct host_snap_t {
-        uint8_t klass = 0;
+        u8 klass = 0;
         bool is_inode = false;
         ummu_chunk_diag chunks{};
         ummu_inode_diag_t inode{};
     };
     host_snap_t snaps[kHostBatch];
     ummu_inode_diag_t shown[16];
-    uint32_t shown_n = 0;
+    u32 shown_n = 0;
 
     if (stat_mode) {
         out.print(klog::level::INFO, "=== UMMU content hosts ===\n");
@@ -1303,7 +1304,7 @@ static int cmd_ummu_query(const line_t* line, exec_log_slice& out)
 
     while (!done) {
         content_host_t* hosts[kHostBatch] = {};
-        uint32_t n = 0;
+        u32 n = 0;
         const int src = ummu_tree_registry_scan(&cur, hosts, kHostBatch, &n,
                                                 &done);
         if (src < 0) {
@@ -1311,11 +1312,11 @@ static int cmd_ummu_query(const line_t* line, exec_log_slice& out)
             break;
         }
         /* 先在宿主锁内快照字段，再归还引用；打印在锁外完成。 */
-        for (uint32_t i = 0; i < n; ++i) {
+        for (u32 i = 0; i < n; ++i) {
             content_host_t* h = hosts[i];
             snaps[i] = host_snap_t{};
             if (h == nullptr) continue;
-            snaps[i].klass = static_cast<uint8_t>(h->klass);
+            snaps[i].klass = static_cast<u8>(h->klass);
             if (h->klass == CONTENT_INODE) {
                 snaps[i].is_inode = ummu_snapshot_inode(h, &snaps[i].inode);
             } else {
@@ -1323,11 +1324,11 @@ static int cmd_ummu_query(const line_t* line, exec_log_slice& out)
                 ummu_host_chunk_diag_locked(h, &snaps[i].chunks);
             }
         }
-        for (uint32_t i = 0; i < n; ++i) {
+        for (u32 i = 0; i < n; ++i) {
             if (hosts[i] != nullptr) (void)ummu_host_put(hosts[i]);
         }
 
-        for (uint32_t i = 0; i < n; ++i) {
+        for (u32 i = 0; i < n; ++i) {
             const ummu_chunk_diag& c =
                 snaps[i].is_inode ? snaps[i].inode.chunks : snaps[i].chunks;
             if (snaps[i].klass < 4) {
@@ -1354,7 +1355,7 @@ static int cmd_ummu_query(const line_t* line, exec_log_slice& out)
             if (shown_n < 16) {
                 shown[shown_n++] = d;
             } else {
-                for (uint32_t k = 0; k < shown_n; ++k) ummu_print_inode(out, shown[k]);
+                for (u32 k = 0; k < shown_n; ++k) ummu_print_inode(out, shown[k]);
                 shown_n = 0;
                 shown[shown_n++] = d;
             }
@@ -1364,7 +1365,7 @@ static int cmd_ummu_query(const line_t* line, exec_log_slice& out)
     if (stat_mode) {
         static const char* const kNames[4] = {
             "anon", "private", "inode", "block"};
-        for (uint32_t k = 0; k < 4; ++k) {
+        for (u32 k = 0; k < 4; ++k) {
             const ummu_chunk_diag& c = agg[k].chunks;
             out.print(klog::level::INFO,
                       "ummu klass=%s(%u) hosts=%llu chunks=%llu resident=%llu "
@@ -1386,7 +1387,7 @@ static int cmd_ummu_query(const line_t* line, exec_log_slice& out)
         out.print(klog::level::INFO,
                   "=== UMMU INODE detail (swapped>0 or nlink==0) ===\n");
     }
-    for (uint32_t k = 0; k < shown_n; ++k) ummu_print_inode(out, shown[k]);
+    for (u32 k = 0; k < shown_n; ++k) ummu_print_inode(out, shown[k]);
     if (filter_ino && shown_n == 0 && scan_err == 0) {
         out.print(klog::level::NOTICE, "ummu inode %llu: not found\n",
                   (unsigned long long)want_ino);
@@ -1487,7 +1488,7 @@ int cmd_tlbstat(const line_t* line, exec_log_slice& out) {
     out.print(klog::level::INFO,
               "utlb_last_epoch=%llu\n",
               (unsigned long long)s.last_epoch);
-    for (uint32_t p = 0; p < s.cpu_count; ++p) {
+    for (u32 p = 0; p < s.cpu_count; ++p) {
         out.print(klog::level::INFO,
                   "utlb_cpu%u handled=%llu miss=%llu\n",
                   (unsigned)p,

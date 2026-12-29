@@ -37,16 +37,17 @@
 //     两种 API 禁止交叉释放（会命中 TARGET_NOT_FREE，而不是静默改错）。
 // ════════════════════════════════════════════════════════════════
 
+#include "abi/base_types.h"
 #include "memory/FreePagesAllocator.h"
 
 namespace {
 
 // 头部/尾部块数量上限：最大 order 下 popcount 不超过 ORDER_COUNT。
-constexpr uint8_t EXACT_CHUNK_MAX = 65;
+constexpr u8 EXACT_CHUNK_MAX = 65;
 
-inline uint8_t exact_floor_log2(uint64_t v)
+inline u8 exact_floor_log2(u64 v)
 {
-    return static_cast<uint8_t>(63 - __builtin_clzll(v));
+    return static_cast<u8>(63 - __builtin_clzll(v));
 }
 
 } // namespace
@@ -56,7 +57,7 @@ inline uint8_t exact_floor_log2(uint64_t v)
 // ================================================================
 
 int FreePagesAllocator::BuddyControlBlock::allocate_exact_pages(
-    uint64_t size, phyaddr_t* out_base, uint8_t align_log2)
+    u64 size, phyaddr_t* out_base, u8 align_log2)
 {
     if (out_base == nullptr) return -EINVAL;
     *out_base = 0;
@@ -72,12 +73,12 @@ int FreePagesAllocator::BuddyControlBlock::allocate_exact_pages(
         return -EINVAL;
     }
 
-    const uint64_t need_pages = (size + _4KB_PAGESIZE - 1) >> 12;
-    const uint8_t  need_order = size_to_order(size);
-    const uint8_t  align_order = align_log2 > 12
-                                     ? static_cast<uint8_t>(align_log2 - 12)
+    const u64 need_pages = (size + _4KB_PAGESIZE - 1) >> 12;
+    const u8  need_order = size_to_order(size);
+    const u8  align_order = align_log2 > 12
+                                     ? static_cast<u8>(align_log2 - 12)
                                      : 0;
-    const uint8_t  target_order = need_order > align_order ? need_order : align_order;
+    const u8  target_order = need_order > align_order ? need_order : align_order;
 
     if (target_order > max_supprt_order) {
         statistics.alloc_times_fail++;
@@ -86,12 +87,12 @@ int FreePagesAllocator::BuddyControlBlock::allocate_exact_pages(
 
     // ── 1. 取候选空闲块：(target_order, 块起页偏移) ──
     // 块起页偏移 = 该 order 下的 offset << order（页为单位，相对本 BCB base）。
-    uint64_t block_page = 0;
+    u64 block_page = 0;
     bool     found      = false;
 
     // Phase 1: 缓存（cache_pick 已用 is_free 验证过）
-    for (uint8_t i = target_order; i <= max_supprt_order; ++i) {
-        uint64_t cached_offset = 0;
+    for (u8 i = target_order; i <= max_supprt_order; ++i) {
+        u64 cached_offset = 0;
         if (!cache_pick(i, cached_offset)) {
             continue;
         }
@@ -115,8 +116,8 @@ int FreePagesAllocator::BuddyControlBlock::allocate_exact_pages(
             statistics.suggest_miss[target_order]++;
         }
 
-        uint8_t  base_order = target_order;
-        uint64_t offset     = 0;
+        u8  base_order = target_order;
+        u64 offset     = 0;
         int src = fnd.find_candidate(base_order, offset);
         if (src < 0) {
             statistics.alloc_times_fail++;
@@ -136,9 +137,9 @@ int FreePagesAllocator::BuddyControlBlock::allocate_exact_pages(
 
     // ── 2. 沿需求边界雕开，只占头部 ──
     // 已占块清单：任何一步失败都按清单回滚，不留半占用态。
-    uint8_t  chunk_order[EXACT_CHUNK_MAX];
-    uint64_t chunk_page[EXACT_CHUNK_MAX];
-    uint8_t  chunk_count = 0;
+    u8  chunk_order[EXACT_CHUNK_MAX];
+    u64 chunk_page[EXACT_CHUNK_MAX];
+    u8  chunk_count = 0;
 
     const auto rollback = [&]() {
         while (chunk_count > 0) {
@@ -148,23 +149,23 @@ int FreePagesAllocator::BuddyControlBlock::allocate_exact_pages(
         }
     };
 
-    uint64_t page   = block_page;
-    uint64_t remain = need_pages;
-    uint8_t  level  = target_order;
+    u64 page   = block_page;
+    u64 remain = need_pages;
+    u8  level  = target_order;
 
     while (remain > 0) {
-        const uint8_t k = exact_floor_log2(remain);
+        const u8 k = exact_floor_log2(remain);
 
         // 沿左孩子下降到 k，右兄弟保持 FREE。
         while (level > k) {
-            const uint64_t off_at_level = page >> level;
+            const u64 off_at_level = page >> level;
             if (!fnd.is_free(level, off_at_level)) {
                 rollback();
                 statistics.alloc_times_fail++;
                 return -EIO;
             }
             int src = fnd.split(level, off_at_level,
-                                static_cast<uint8_t>(level - 1));
+                                static_cast<u8>(level - 1));
             if (src < 0) {
                 rollback();
                 statistics.alloc_times_fail++;
@@ -175,7 +176,7 @@ int FreePagesAllocator::BuddyControlBlock::allocate_exact_pages(
         }
 
         // 只占这一块头部。
-        const uint64_t off_at_k = page >> k;
+        const u64 off_at_k = page >> k;
         if (!fnd.is_free(k, off_at_k)) {
             rollback();
             statistics.alloc_times_fail++;
@@ -204,15 +205,15 @@ int FreePagesAllocator::BuddyControlBlock::allocate_exact_pages(
     // ── 3. 尾部落缓存 ──
     // 尾部 [N, 2^order) 是规范分解，按「最大对齐块」逐段插入 cache，
     // 让后续小分配有机会直接命中，不必重新扫底座。
-    const uint64_t block_end_page = block_page + (1ull << target_order);
-    uint64_t tail_page = block_page + need_pages;
+    const u64 block_end_page = block_page + (1ull << target_order);
+    u64 tail_page = block_page + need_pages;
     while (tail_page < block_end_page) {
-        uint64_t tail_remain = block_end_page - tail_page;
-        uint64_t chunk_pages = tail_page & (~tail_page + 1ull);   // lowbit，tail_page > 0
+        u64 tail_remain = block_end_page - tail_page;
+        u64 chunk_pages = tail_page & (~tail_page + 1ull);   // lowbit，tail_page > 0
         while (chunk_pages > tail_remain) {
             chunk_pages >>= 1;
         }
-        const uint8_t tail_order = exact_floor_log2(chunk_pages);
+        const u8 tail_order = exact_floor_log2(chunk_pages);
         cache_insert(tail_order, tail_page >> tail_order);
         tail_page += chunk_pages;
     }
@@ -227,7 +228,7 @@ int FreePagesAllocator::BuddyControlBlock::allocate_exact_pages(
 // ================================================================
 
 int FreePagesAllocator::BuddyControlBlock::free_exact_pages(
-    phyaddr_t addr, uint64_t size)
+    phyaddr_t addr, u64 size)
 {
     // 与 FreePagesAllocator::free 的口径一致：size == 0 归为参数非法。
     if (size == 0) {
@@ -245,18 +246,18 @@ int FreePagesAllocator::BuddyControlBlock::free_exact_pages(
         return -EINVAL;
     }
 
-    const uint64_t need_pages = (size + _4KB_PAGESIZE - 1) >> 12;
-    const uint64_t base_page  = (addr - base) >> 12;
+    const u64 need_pages = (size + _4KB_PAGESIZE - 1) >> 12;
+    const u64 base_page  = (addr - base) >> 12;
 
     // 与分配侧完全相同的规范前缀分解：从大到小、地址升序。
     // 最后一块最小且在最高地址；它合并到顶后正好可以作为 cache hint。
-    uint64_t page      = base_page;
-    uint64_t remain    = need_pages;
-    uint8_t  final_order = 0;
-    uint64_t top_page  = page;
+    u64 page      = base_page;
+    u64 remain    = need_pages;
+    u8  final_order = 0;
+    u64 top_page  = page;
 
     while (remain > 0) {
-        const uint8_t k = exact_floor_log2(remain);
+        const u8 k = exact_floor_log2(remain);
         // 防御：分配侧保证 base_page 按最大块对齐；不满足说明 size/base 传错。
         if ((page & ((1ull << k) - 1)) != 0) {
             return -EINVAL;
@@ -268,7 +269,7 @@ int FreePagesAllocator::BuddyControlBlock::free_exact_pages(
             return returned_order;
         }
 
-        final_order = static_cast<uint8_t>(returned_order);
+        final_order = static_cast<u8>(returned_order);
         top_page    = page;
         page       += (1ull << k);
         remain     -= (1ull << k);

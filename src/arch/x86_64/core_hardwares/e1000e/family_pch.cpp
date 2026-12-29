@@ -55,6 +55,7 @@
  *   数百 ms，忙等会饿死同 CPU 的 shell / i8042 LED worker。
  *   **panic 路径以后必须走单独入口，不能直接复用本函数**（panic 里不能睡眠）。
  */
+#include "abi/base_types.h"
 #include "arch/x86_64/core_hardwares/e1000e/phy_access.hpp"
 
 #include "arch/x86_64/core_hardwares/e1000e/csr.hpp"        // CTRL / STATUS / EXTCNF_CTRL
@@ -85,70 +86,70 @@ namespace kmrn  = e1000e_abi::phy::kmrn;
 namespace jumbo = e1000e_abi::phy::jumbo;
 
 // ── 等待参数（驱动策略，不是硅片 ABI；出处逐条标注）────────────────
-constexpr uint32_t kSwflagReleaseTimeoutMs = 100;  // PHY_CFG_TIMEOUT（defines.h:513）
-constexpr uint32_t kSwflagAcquireTimeoutMs = 1000; // SW_FLAG_TIMEOUT（ich8lan.h:226）
-constexpr uint64_t kSwflagPollIntervalUs   = 1'000; // Linux mdelay(1) → 睡眠 1 ms
+constexpr u32 kSwflagReleaseTimeoutMs = 100;  // PHY_CFG_TIMEOUT（defines.h:513）
+constexpr u32 kSwflagAcquireTimeoutMs = 1000; // SW_FLAG_TIMEOUT（ich8lan.h:226）
+constexpr u64 kSwflagPollIntervalUs   = 1'000; // Linux mdelay(1) → 睡眠 1 ms
 
-constexpr uint32_t kSmbusRetryMs        = 50;   // disable_ulp / accessible: msleep(50)（ich8lan.c:1406 / 398）
-constexpr uint64_t kLanphypcSettleUs    = 20;   // usleep_range(10, 20)（ich8lan.c:271）
-constexpr uint32_t kLanphypcLpcdPollMs  = 5;    // usleep_range(5000, 6000)（ich8lan.c:279）
-constexpr uint16_t kLanphypcLpcdCount   = 20;   // do { ... } while (count--)（ich8lan.c:277）
-constexpr uint32_t kLanphypcSettleMs    = 30;   // msleep(30)（ich8lan.c:281）
+constexpr u32 kSmbusRetryMs        = 50;   // disable_ulp / accessible: msleep(50)（ich8lan.c:1406 / 398）
+constexpr u64 kLanphypcSettleUs    = 20;   // usleep_range(10, 20)（ich8lan.c:271）
+constexpr u32 kLanphypcLpcdPollMs  = 5;    // usleep_range(5000, 6000)（ich8lan.c:279）
+constexpr u16 kLanphypcLpcdCount   = 20;   // do { ... } while (count--)（ich8lan.c:277）
+constexpr u32 kLanphypcSettleMs    = 30;   // msleep(30)（ich8lan.c:281）
 
-constexpr uint32_t kResetBlockRetry     = 30;   // i++ < 30（ich8lan.c:2189）
-constexpr uint32_t kResetBlockPollMs    = 10;   // usleep_range(10000, 11000)（ich8lan.c:2190）
+constexpr u32 kResetBlockRetry     = 30;   // i++ < 30（ich8lan.c:2189）
+constexpr u32 kResetBlockPollMs    = 10;   // usleep_range(10000, 11000)（ich8lan.c:2190）
 // 全芯片复位（`e1000_reset_hw_ich8lan`，ich8lan.c:4834）：
 //   · 关 PCIe master 后等它在 STATUS 里消失（Linux MASTER_DISABLE_TIMEOUT=800
 //     次 × 100~200 us；这里给 200 次 × 100 us = 20 ms，硬件正常在微秒级完成）；
 //   · RCTL=0 / TCTL=PSP 之后 usleep_range(10000,11000)；
 //   · CTRL = PHY_RST|RST 之后 msleep(20)。
-constexpr uint32_t kMasterDisablePoll    = 200;
-constexpr uint64_t kMasterDisablePollUs  = 100;
-constexpr uint32_t kChipResetSettleMs    = 10;
+constexpr u32 kMasterDisablePoll    = 200;
+constexpr u64 kMasterDisablePollUs  = 100;
+constexpr u32 kChipResetSettleMs    = 10;
 // ⚠ 单位是**毫秒**，必须经 `wait_ms()` 喂给 `kthread_sleep_hres`（后者吃微秒）。
 // 2026-11-29 的实机死锁就是这里把 20 直接传给了 `kthread_sleep_hres`（= 20 µs）。
-constexpr uint32_t kChipResetDelayMs     = 20;
-constexpr uint32_t kCfgDoneDelayMs      = 10;   // e1000e_get_cfg_done_generic: mdelay(10)（phy.c:2169）
-constexpr uint32_t kLanInitTimeout      = 300;  // E1000_ICH8_LAN_INIT_TIMEOUT = 1500 × 200 us
+constexpr u32 kChipResetDelayMs     = 20;
+constexpr u32 kCfgDoneDelayMs      = 10;   // e1000e_get_cfg_done_generic: mdelay(10)（phy.c:2169）
+constexpr u32 kLanInitTimeout      = 300;  // E1000_ICH8_LAN_INIT_TIMEOUT = 1500 × 200 us
                                                 // → 等总量不变，改成 300 × 1 ms 的睡眠
-constexpr uint64_t kLanInitPollUs       = 1'000; // 1 ms（原 usleep_range(100, 200)，见上）
+constexpr u64 kLanInitPollUs       = 1'000; // 1 ms（原 usleep_range(100, 200)，见上）
 
-constexpr uint64_t kK1SettleUs          = 1'100; // usleep_range(1000, 1100)（ich8lan.c:325）
-constexpr uint16_t kK1ExitTimeout       = 0xF00; // 写进 I217_PHY_TIMEOUTS.K1_EXIT_TO（ich8lan.c:338）
+constexpr u64 kK1SettleUs          = 1'100; // usleep_range(1000, 1100)（ich8lan.c:325）
+constexpr u16 kK1ExitTimeout       = 0xF00; // 写进 I217_PHY_TIMEOUTS.K1_EXIT_TO（ich8lan.c:338）
 
 // ── PCH PHY 页 / 寄存器号（Linux 原名；编码常量见 phy.hpp）──────────
-constexpr uint32_t kPage0               = 0;    // IEEE 0..15（MII_BMCR/MII_ADVERTISE…）
-constexpr uint32_t kPageCvSmbCtrl       = 769;  // phy.hpp smb::CV_SMB_CTRL = phy_reg(769, 23)
-constexpr uint32_t kRegCvSmbCtrl        = 23;   // CV_SMB_CTRL
-constexpr uint32_t kPageHvPmCtrl        = 770;  // phy.hpp hv::PM_CTRL = phy_reg(770, 17)
-constexpr uint32_t kRegHvPmCtrl         = 17;   // HV_PM_CTRL
-constexpr uint32_t kPageI217Timeouts    = 770;  // phy.hpp i217::PHY_TIMEOUTS_REG = phy_reg(770, 21)
-constexpr uint32_t kRegI217Timeouts     = 21;   // I217_PHY_TIMEOUTS_REG
-constexpr uint32_t kPageI218UlpConfig1  = 779;  // phy.hpp ulp::I218_CONFIG1 = phy_reg(779, 16)
-constexpr uint32_t kRegI218UlpConfig1   = 16;   // I218_ULP_CONFIG1
-constexpr uint32_t kPagePtrGap          = 776;  // PHY_REG(776, 20)：SPT+ 的 K1/PTR 间隔
-constexpr uint32_t kRegPtrGap           = 20;   // PHY_REG(776, 20)
-constexpr uint32_t kPagePllClockGate    = 772;  // phy.hpp i217::PLL_CLOCK_GATE_REG
-constexpr uint32_t kRegPllClockGate     = 28;   // I217_PLL_CLOCK_GATE_REG
-constexpr uint32_t kRegI82577Cfg        = 22;   // phy.hpp hv::CFG_REG_I82577
-constexpr uint32_t kRegI82577PhyCtrl2   = 18;   // phy.hpp i82577::PHY_CTRL_2
-constexpr uint32_t kRegMiiPhysId1       = 2;    // MII_PHYSID1
-constexpr uint32_t kRegMiiPhysId2       = 3;    // MII_PHYSID2
+constexpr u32 kPage0               = 0;    // IEEE 0..15（MII_BMCR/MII_ADVERTISE…）
+constexpr u32 kPageCvSmbCtrl       = 769;  // phy.hpp smb::CV_SMB_CTRL = phy_reg(769, 23)
+constexpr u32 kRegCvSmbCtrl        = 23;   // CV_SMB_CTRL
+constexpr u32 kPageHvPmCtrl        = 770;  // phy.hpp hv::PM_CTRL = phy_reg(770, 17)
+constexpr u32 kRegHvPmCtrl         = 17;   // HV_PM_CTRL
+constexpr u32 kPageI217Timeouts    = 770;  // phy.hpp i217::PHY_TIMEOUTS_REG = phy_reg(770, 21)
+constexpr u32 kRegI217Timeouts     = 21;   // I217_PHY_TIMEOUTS_REG
+constexpr u32 kPageI218UlpConfig1  = 779;  // phy.hpp ulp::I218_CONFIG1 = phy_reg(779, 16)
+constexpr u32 kRegI218UlpConfig1   = 16;   // I218_ULP_CONFIG1
+constexpr u32 kPagePtrGap          = 776;  // PHY_REG(776, 20)：SPT+ 的 K1/PTR 间隔
+constexpr u32 kRegPtrGap           = 20;   // PHY_REG(776, 20)
+constexpr u32 kPagePllClockGate    = 772;  // phy.hpp i217::PLL_CLOCK_GATE_REG
+constexpr u32 kRegPllClockGate     = 28;   // I217_PLL_CLOCK_GATE_REG
+constexpr u32 kRegI82577Cfg        = 22;   // phy.hpp hv::CFG_REG_I82577
+constexpr u32 kRegI82577PhyCtrl2   = 18;   // phy.hpp i82577::PHY_CTRL_2
+constexpr u32 kRegMiiPhysId1       = 2;    // MII_PHYSID1
+constexpr u32 kRegMiiPhysId2       = 3;    // MII_PHYSID2
 // H2e：post-PHY-reset 的两个 HV 寄存器（ich8lan.c:3038 / phy.c:2497）
-constexpr uint32_t kPageBmPortGenCfg    = 769;  // BM_PORT_CTRL_PAGE（phy_reg(769,17)）
-constexpr uint32_t kRegBmPortGenCfg     = 17;   // BM_PORT_GEN_CFG
-constexpr uint32_t kPageHvOemBits       = 768;  // phy_reg(768,25)
-constexpr uint32_t kRegHvOemBits        = 25;   // HV_OEM_BITS
+constexpr u32 kPageBmPortGenCfg    = 769;  // BM_PORT_CTRL_PAGE（phy_reg(769,17)）
+constexpr u32 kRegBmPortGenCfg     = 17;   // BM_PORT_GEN_CFG
+constexpr u32 kPageHvOemBits       = 768;  // phy_reg(768,25)
+constexpr u32 kRegHvOemBits        = 25;   // HV_OEM_BITS
 
 // ── H2c post-link workaround 取值（ich8lan.c:1521 起 pch2lan+ 段落）──
-constexpr uint32_t kTipgIpgt10Half      = 0xFF;   // 10M half：IPGT=0xFF
-constexpr uint32_t kTipgIpgtSptFdNonGig = 0x0C;   // pch_spt+ full 且非 1000
-constexpr uint32_t kTipgIpgtDefault     = 0x08;   // 其它：回默认
-constexpr uint16_t kPllGate100Or10      = 0x3E8;  // speed 100/10
-constexpr uint16_t kPllGate1000Mtp      = 0x1D5;  // 1000M 且 MTP/PTP
-constexpr uint16_t kPllGateDefault      = 0xFA;   // 其它
-constexpr uint16_t kPtrGapMin           = 0x18;    // (data >> 2) & 0x3FF 下限
-constexpr uint16_t kPtrGapNonGig        = 0xC023;  // 非 1000M 直接写回的值
+constexpr u32 kTipgIpgt10Half      = 0xFF;   // 10M half：IPGT=0xFF
+constexpr u32 kTipgIpgtSptFdNonGig = 0x0C;   // pch_spt+ full 且非 1000
+constexpr u32 kTipgIpgtDefault     = 0x08;   // 其它：回默认
+constexpr u16 kPllGate100Or10      = 0x3E8;  // speed 100/10
+constexpr u16 kPllGate1000Mtp      = 0x1D5;  // 1000M 且 MTP/PTP
+constexpr u16 kPllGateDefault      = 0xFA;   // 其它
+constexpr u16 kPtrGapMin           = 0x18;    // (data >> 2) & 0x3FF 下限
+constexpr u16 kPtrGapNonGig        = 0xC023;  // 非 1000M 直接写回的值
 
 /// 本 profile 只服务 I219 MTP；Linux 的 `hw->mac.type` 分支按此常量折叠。
 constexpr e1000e_abi::device::mac_type kMacType =
@@ -157,26 +158,26 @@ static_assert(kMacType >= e1000e_abi::device::mac_type::pch_spt,
               "pch_link_up 的 SPT+ 分支依赖 pch_mtp >= pch_spt 的枚举顺序");
 
 // ── 82577 copper：I82577_CFG_ENABLE_DOWNSHIFT 的实际值是 enable ────
-constexpr uint16_t kI82577DownshiftEnable = 3u << 10; // I82577_CFG_ENABLE_DOWNSHIFT（phy.h:112）
+constexpr u16 kI82577DownshiftEnable = 3u << 10; // I82577_CFG_ENABLE_DOWNSHIFT（phy.h:112）
 
-inline uint32_t mmio_read32(volatile uint8_t* base, uint32_t off)
+inline u32 mmio_read32(volatile u8* base, u32 off)
 {
-    return *reinterpret_cast<volatile uint32_t*>(base + off);
+    return *reinterpret_cast<volatile u32*>(base + off);
 }
 
-inline void mmio_write32(volatile uint8_t* base, uint32_t off, uint32_t value)
+inline void mmio_write32(volatile u8* base, u32 off, u32 value)
 {
-    *reinterpret_cast<volatile uint32_t*>(base + off) = value;
+    *reinterpret_cast<volatile u32*>(base + off) = value;
 }
 
 /// 短延时忙等：只给 100/300 us 这类 ≤ 1 ms 的硬件时序（调用点都在 worker 线程）。
-inline void wait_us(uint64_t us)
+inline void wait_us(u64 us)
 {
     ktime::microsecond_polling(us);
 }
 
 /// ≥ 1 ms 的等待一律睡眠，把 CPU 让给 shell / 其它 worker（H2b 实机修复）。
-inline void wait_ms(uint32_t ms)
+inline void wait_ms(u32 ms)
 {
     if (ms != 0)
         kthread_sleep_hres(static_cast<miusecond_time_stamp_t>(ms) * 1'000u);
@@ -198,9 +199,9 @@ loc_code_t pch_swflag_acquire(phy_ctx& ctx)
     if (ctx.regs == nullptr)
         return SRC_LOC();
 
-    uint32_t extcnf_ctrl = mmio_read32(ctx.regs, regs::EXTCNF_CTRL);
+    u32 extcnf_ctrl = mmio_read32(ctx.regs, regs::EXTCNF_CTRL);
 
-    uint32_t timeout = kSwflagReleaseTimeoutMs;
+    u32 timeout = kSwflagReleaseTimeoutMs;
     while ((extcnf_ctrl & cbits::extcnf_ctrl::SWFLAG) != 0) {
         if (timeout == 0) {
             klog::printk(klog::level::WARNING,
@@ -246,7 +247,7 @@ void pch_swflag_release(phy_ctx& ctx)
     if (ctx.regs == nullptr)
         return;
 
-    uint32_t extcnf_ctrl = mmio_read32(ctx.regs, regs::EXTCNF_CTRL);
+    u32 extcnf_ctrl = mmio_read32(ctx.regs, regs::EXTCNF_CTRL);
     if ((extcnf_ctrl & cbits::extcnf_ctrl::SWFLAG) == 0) {
         klog::printk(klog::level::WARNING,
                      "[e1000e] pch: swflag release: not owned EXTCNF_CTRL=0x%08x\n",
@@ -269,15 +270,15 @@ void pch_swflag_release(phy_ctx& ctx)
  * 页缓存 `ctx.page` 存的是「逻辑选页号」（768 归一为 0），选页成功才写回。
  * 只在 reg > MAX_MULTI_PAGE_REG 时调用（reg 0..15 是 IEEE，页选择无效）。
  */
-loc_code_t pch_select_page(phy_ctx& ctx, uint32_t page)
+loc_code_t pch_select_page(phy_ctx& ctx, u32 page)
 {
-    const uint32_t logical =
+    const u32 logical =
         (page == paddr::HV_INTC_FC_PAGE_START) ? 0u : page;
     if (ctx.page == logical)
         return 0;
 
-    const uint16_t select =
-        static_cast<uint16_t>((logical << paddr::PAGE_SHIFT) & 0xFFFFu);
+    const u16 select =
+        static_cast<u16>((logical << paddr::PAGE_SHIFT) & 0xFFFFu);
 
     ctx.addr = hv::MDIO_ADDR_HV;   // e1000_set_page_igp 固定 addr 1
     if (mdic_write(ctx, igp::PAGE_SELECT, select) != 0)
@@ -292,13 +293,13 @@ loc_code_t pch_select_page(phy_ctx& ctx, uint32_t page)
  * 顺序严格照 Linux：
  *   选页（仅 reg > 15）→ 按 page 定最终 addr → MDIC 访问。
  */
-loc_code_t pch_access_locked(phy_ctx& ctx, uint32_t page, uint32_t reg,
-                             bool write, uint16_t* out, uint16_t value)
+loc_code_t pch_access_locked(phy_ctx& ctx, u32 page, u32 reg,
+                             bool write, u16* out, u16 value)
 {
     if (ctx.regs == nullptr || page > 0xFFFFu)
         return SRC_LOC();
 
-    const uint32_t reg_num = reg & paddr::MAX_REG_ADDRESS;
+    const u32 reg_num = reg & paddr::MAX_REG_ADDRESS;
 
     // page 800（WUC）与 1..767（debug 端口）未实现。
     if (page == paddr::BM_WUC_PAGE ||
@@ -324,19 +325,19 @@ loc_code_t pch_access_locked(phy_ctx& ctx, uint32_t page, uint32_t reg,
     return rc;
 }
 
-loc_code_t pch_read_locked(phy_ctx& ctx, uint32_t page, uint32_t reg, uint16_t* out)
+loc_code_t pch_read_locked(phy_ctx& ctx, u32 page, u32 reg, u16* out)
 {
     return pch_access_locked(ctx, page, reg, false, out, 0);
 }
 
-loc_code_t pch_write_locked(phy_ctx& ctx, uint32_t page, uint32_t reg, uint16_t value)
+loc_code_t pch_write_locked(phy_ctx& ctx, u32 page, u32 reg, u16 value)
 {
     return pch_access_locked(ctx, page, reg, true, nullptr, value);
 }
 
 /// 公开入口：每次访问自己 acquire / release（H2a 行为，保持不变）。
-loc_code_t pch_access(phy_ctx& ctx, uint32_t page, uint32_t reg,
-                      bool write, uint16_t* out, uint16_t value)
+loc_code_t pch_access(phy_ctx& ctx, u32 page, u32 reg,
+                      bool write, u16* out, u16 value)
 {
     if (ctx.regs == nullptr)
         return SRC_LOC();
@@ -351,14 +352,14 @@ loc_code_t pch_access(phy_ctx& ctx, uint32_t page, uint32_t reg,
     return rc;
 }
 
-loc_code_t pch_read_reg(phy_ctx& ctx, uint32_t page, uint32_t reg, uint16_t* out)
+loc_code_t pch_read_reg(phy_ctx& ctx, u32 page, u32 reg, u16* out)
 {
     if (out == nullptr)
         return SRC_LOC();
     return pch_access(ctx, page, reg, false, out, 0);
 }
 
-loc_code_t pch_write_reg(phy_ctx& ctx, uint32_t page, uint32_t reg, uint16_t value)
+loc_code_t pch_write_reg(phy_ctx& ctx, u32 page, u32 reg, u16 value)
 {
     return pch_access(ctx, page, reg, true, nullptr, value);
 }
@@ -370,28 +371,28 @@ loc_code_t pch_write_reg(phy_ctx& ctx, uint32_t page, uint32_t reg, uint16_t val
 //   读 = (offset << 16) | REN，再回读低 16 位 data
 // Linux 每次访问前 acquire SWFLAG；下面两个 `_locked` 版本与 PHY 的
 // `pch_read_locked/write_locked` 同层，供调用方在一次 acquire 内连续使用。
-constexpr uint64_t kKmrnSettleUs = 2;   // udelay(2)（phy.c:511 / 566）
+constexpr u64 kKmrnSettleUs = 2;   // udelay(2)（phy.c:511 / 566）
 
-loc_code_t pch_kmrn_read_locked(phy_ctx& ctx, uint32_t offset, uint16_t* out)
+loc_code_t pch_kmrn_read_locked(phy_ctx& ctx, u32 offset, u16* out)
 {
     if (ctx.regs == nullptr || out == nullptr)
         return SRC_LOC();
 
-    const uint32_t cmd =
+    const u32 cmd =
         ((offset & 0x1Fu) << kmrn::OFFSET_SHIFT) | kmrn::REN;
     mmio_write32(ctx.regs, regs::KMRNCTRLSTA, cmd);
     (void)mmio_read32(ctx.regs, regs::STATUS);   // e1e_flush
     wait_us(kKmrnSettleUs);
-    *out = static_cast<uint16_t>(mmio_read32(ctx.regs, regs::KMRNCTRLSTA));
+    *out = static_cast<u16>(mmio_read32(ctx.regs, regs::KMRNCTRLSTA));
     return 0;
 }
 
-loc_code_t pch_kmrn_write_locked(phy_ctx& ctx, uint32_t offset, uint16_t value)
+loc_code_t pch_kmrn_write_locked(phy_ctx& ctx, u32 offset, u16 value)
 {
     if (ctx.regs == nullptr)
         return SRC_LOC();
 
-    const uint32_t cmd =
+    const u32 cmd =
         ((offset & 0x1Fu) << kmrn::OFFSET_SHIFT) | value;
     mmio_write32(ctx.regs, regs::KMRNCTRLSTA, cmd);
     (void)mmio_read32(ctx.regs, regs::STATUS);   // e1e_flush
@@ -413,7 +414,7 @@ bool pch_check_reset_block(phy_ctx& ctx)
     if (ctx.regs == nullptr)
         return true;
 
-    for (uint32_t i = 0; i < kResetBlockRetry; ++i) {
+    for (u32 i = 0; i < kResetBlockRetry; ++i) {
         if ((mmio_read32(ctx.regs, regs::FWSM) & cbits::fwsm::RSPCIPHY) != 0)
             return false;
         wait_ms(kResetBlockPollMs);
@@ -433,13 +434,13 @@ void pch_toggle_lanphypc(phy_ctx& ctx)
         return;
 
     // Set PHY Config Counter to 50 msec
-    uint32_t fextnvm3 = mmio_read32(ctx.regs, regs::FEXTNVM3);
+    u32 fextnvm3 = mmio_read32(ctx.regs, regs::FEXTNVM3);
     fextnvm3 &= ~cbits::fextnvm3::PHY_CFG_COUNTER_MASK;
     fextnvm3 |= cbits::fextnvm3::PHY_CFG_COUNTER_50MSEC;
     mmio_write32(ctx.regs, regs::FEXTNVM3, fextnvm3);
 
     // Toggle LANPHYPC Value bit
-    uint32_t ctrl = mmio_read32(ctx.regs, regs::CTRL);
+    u32 ctrl = mmio_read32(ctx.regs, regs::CTRL);
     ctrl |= cbits::ctrl::LANPHYPC_OVERRIDE;
     ctrl &= ~cbits::ctrl::LANPHYPC_VALUE;
     mmio_write32(ctx.regs, regs::CTRL, ctrl);
@@ -450,7 +451,7 @@ void pch_toggle_lanphypc(phy_ctx& ctx)
     (void)mmio_read32(ctx.regs, regs::STATUS);   // e1e_flush
 
     // pch_lpt+：等 LPCD 落定
-    for (uint16_t count = kLanphypcLpcdCount; count > 0; --count) {
+    for (u16 count = kLanphypcLpcdCount; count > 0; --count) {
         wait_ms(kLanphypcLpcdPollMs);
         if ((mmio_read32(ctx.regs, regs::CTRL_EXT) & cbits::ctrl_ext::LPCD) != 0)
             break;
@@ -468,7 +469,7 @@ loc_code_t pch_gate_hw_phy_config(phy_ctx& ctx)
     if (ctx.regs == nullptr)
         return SRC_LOC();
 
-    uint32_t extcnf_ctrl = mmio_read32(ctx.regs, regs::EXTCNF_CTRL);
+    u32 extcnf_ctrl = mmio_read32(ctx.regs, regs::EXTCNF_CTRL);
     extcnf_ctrl |= cbits::extcnf_ctrl::GATE_PHY_CFG;
     mmio_write32(ctx.regs, regs::EXTCNF_CTRL, extcnf_ctrl);
 
@@ -490,7 +491,7 @@ loc_code_t pch_reconfigure_k1_locked(phy_ctx& ctx)
         return SRC_LOC();
 
     // Change Kumeran K1 power down state from P0s to P1
-    uint32_t fextnvm12 = mmio_read32(ctx.regs, regs::FEXTNVM12);
+    u32 fextnvm12 = mmio_read32(ctx.regs, regs::FEXTNVM12);
     fextnvm12 &= ~cbits::fextnvm12::PHYPD_CTRL_MASK;
     fextnvm12 |= cbits::fextnvm12::PHYPD_CTRL_P1;
     mmio_write32(ctx.regs, regs::FEXTNVM12, fextnvm12);
@@ -498,7 +499,7 @@ loc_code_t pch_reconfigure_k1_locked(phy_ctx& ctx)
     // Wait for the interface to settle（1.1 ms：走睡眠，不忙等）
     kthread_sleep_hres(kK1SettleUs);
 
-    uint16_t phy_timeout = 0;
+    u16 phy_timeout = 0;
     if (pch_read_locked(ctx, kPageI217Timeouts, kRegI217Timeouts,
                         &phy_timeout) != 0)
         return SRC_LOC();
@@ -523,11 +524,11 @@ enum class accessible_route {
  * 照 `e1000_phy_is_accessible_pchlan`（ich8lan.c:176）的最多两轮重试。
  * 调用方持 SWFLAG。
  */
-bool pch_phy_id_readable_locked(phy_ctx& ctx, uint32_t* out_id)
+bool pch_phy_id_readable_locked(phy_ctx& ctx, u32* out_id)
 {
-    for (uint32_t retry = 0; retry < 2; ++retry) {
-        uint16_t id1 = 0;
-        uint16_t id2 = 0;
+    for (u32 retry = 0; retry < 2; ++retry) {
+        u16 id1 = 0;
+        u16 id2 = 0;
 
         if (pch_read_locked(ctx, kPage0, kRegMiiPhysId1, &id1) != 0 ||
             id1 == 0xFFFFu)
@@ -537,8 +538,8 @@ bool pch_phy_id_readable_locked(phy_ctx& ctx, uint32_t* out_id)
             id2 == 0xFFFFu)
             continue;
 
-        *out_id = (static_cast<uint32_t>(id1) << 16) |
-                  (static_cast<uint32_t>(id2) & paddr::REVISION_MASK);
+        *out_id = (static_cast<u32>(id1) << 16) |
+                  (static_cast<u32>(id2) & paddr::REVISION_MASK);
         return true;
     }
     return false;
@@ -553,13 +554,13 @@ void pch_unforce_smbus_locked(phy_ctx& ctx)
     if ((mmio_read32(ctx.regs, regs::FWSM) & cbits::fwsm::FW_VALID) != 0)
         return;
 
-    uint16_t smb_ctrl = 0;
+    u16 smb_ctrl = 0;
     if (pch_read_locked(ctx, kPageCvSmbCtrl, kRegCvSmbCtrl, &smb_ctrl) == 0) {
         smb_ctrl &= ~smb::CV_SMB_CTRL_FORCE_SMBUS;
         (void)pch_write_locked(ctx, kPageCvSmbCtrl, kRegCvSmbCtrl, smb_ctrl);
     }
 
-    uint32_t mac_reg = mmio_read32(ctx.regs, regs::CTRL_EXT);
+    u32 mac_reg = mmio_read32(ctx.regs, regs::CTRL_EXT);
     mac_reg &= ~cbits::ctrl_ext::FORCE_SMBUS;
     mmio_write32(ctx.regs, regs::CTRL_EXT, mac_reg);
 }
@@ -571,7 +572,7 @@ void pch_unforce_smbus_locked(phy_ctx& ctx)
  */
 accessible_route pch_phy_is_accessible_locked(phy_ctx& ctx)
 {
-    uint32_t phy_id = 0;
+    u32 phy_id = 0;
 
     // ① 直接可达
     if (pch_phy_id_readable_locked(ctx, &phy_id)) {
@@ -580,7 +581,7 @@ accessible_route pch_phy_is_accessible_locked(phy_ctx& ctx)
     }
 
     // ② 强制 MAC 进 SMBus 模式，等 50 ms 让之前的重试跑完，再判
-    uint32_t mac_reg = mmio_read32(ctx.regs, regs::CTRL_EXT);
+    u32 mac_reg = mmio_read32(ctx.regs, regs::CTRL_EXT);
     mac_reg |= cbits::ctrl_ext::FORCE_SMBUS;
     mmio_write32(ctx.regs, regs::CTRL_EXT, mac_reg);
     wait_ms(kSmbusRetryMs);
@@ -628,7 +629,7 @@ loc_code_t pch_disable_ulp(phy_ctx& ctx)
     if (ctx.regs == nullptr)
         return SRC_LOC();
 
-    const uint32_t fwsm = mmio_read32(ctx.regs, regs::FWSM);
+    const u32 fwsm = mmio_read32(ctx.regs, regs::FWSM);
     if ((fwsm & cbits::fwsm::FW_VALID) != 0) {
         // ME 接管时 Linux 走 H2ME 邮箱；本跳不实现。记一行并跳过，
         // 避免在 ME 场景下用非 ME 流程硬改 PHY。
@@ -646,10 +647,10 @@ loc_code_t pch_disable_ulp(phy_ctx& ctx)
     pch_toggle_lanphypc(ctx);
 
     // Unforce SMBus mode in PHY（失败时临时强制 MAC 侧 50 ms 再试）
-    uint16_t smb_ctrl = 0;
+    u16 smb_ctrl = 0;
     loc_code_t rc = pch_read_locked(ctx, kPageCvSmbCtrl, kRegCvSmbCtrl, &smb_ctrl);
     if (rc != 0) {
-        uint32_t mac_reg = mmio_read32(ctx.regs, regs::CTRL_EXT);
+        u32 mac_reg = mmio_read32(ctx.regs, regs::CTRL_EXT);
         mac_reg |= cbits::ctrl_ext::FORCE_SMBUS;
         mmio_write32(ctx.regs, regs::CTRL_EXT, mac_reg);
         wait_ms(kSmbusRetryMs);
@@ -661,12 +662,12 @@ loc_code_t pch_disable_ulp(phy_ctx& ctx)
         (void)pch_write_locked(ctx, kPageCvSmbCtrl, kRegCvSmbCtrl, smb_ctrl);
 
         // Unforce SMBus mode in MAC
-        uint32_t mac_reg = mmio_read32(ctx.regs, regs::CTRL_EXT);
+        u32 mac_reg = mmio_read32(ctx.regs, regs::CTRL_EXT);
         mac_reg &= ~cbits::ctrl_ext::FORCE_SMBUS;
         mmio_write32(ctx.regs, regs::CTRL_EXT, mac_reg);
 
         // K1 被 ULP 硬件关掉；退出 ULP 时重新打开
-        uint16_t pm_ctrl = 0;
+        u16 pm_ctrl = 0;
         rc = pch_read_locked(ctx, kPageHvPmCtrl, kRegHvPmCtrl, &pm_ctrl);
         if (rc == 0) {
             pm_ctrl |= hv::PM_CTRL_K1_ENABLE;
@@ -674,12 +675,12 @@ loc_code_t pch_disable_ulp(phy_ctx& ctx)
         }
 
         // Clear ULP enabled configuration，然后置 START 提交
-        uint16_t ulp_cfg = 0;
+        u16 ulp_cfg = 0;
         if (rc == 0)
             rc = pch_read_locked(ctx, kPageI218UlpConfig1,
                                  kRegI218UlpConfig1, &ulp_cfg);
         if (rc == 0) {
-            ulp_cfg &= static_cast<uint16_t>(
+            ulp_cfg &= static_cast<u16>(
                 ~(ulp::CONFIG1_IND | ulp::CONFIG1_STICKY_ULP |
                   ulp::CONFIG1_RESET_TO_SMBUS | ulp::CONFIG1_WOL_HOST |
                   ulp::CONFIG1_INBAND_EXIT | ulp::CONFIG1_EN_ULP_LANPHYPC |
@@ -696,7 +697,7 @@ loc_code_t pch_disable_ulp(phy_ctx& ctx)
 
         // Clear Disable SMBus Release on PERST# in MAC
         if (rc == 0) {
-            uint32_t fextnvm7 = mmio_read32(ctx.regs, regs::FEXTNVM7);
+            u32 fextnvm7 = mmio_read32(ctx.regs, regs::FEXTNVM7);
             fextnvm7 &= ~cbits::fextnvm7::DISABLE_SMB_PERST;
             mmio_write32(ctx.regs, regs::FEXTNVM7, fextnvm7);
         }
@@ -820,12 +821,12 @@ loc_code_t pch_oem_bits_config(phy_ctx& ctx, bool d0_state)
     if (pch_swflag_acquire(ctx) != 0)
         return SRC_LOC();
 
-    const uint32_t mac_phy_ctrl = mmio_read32(ctx.regs, regs::PHY_CTRL);
+    const u32 mac_phy_ctrl = mmio_read32(ctx.regs, regs::PHY_CTRL);
 
-    uint16_t oem = 0;
+    u16 oem = 0;
     loc_code_t rc = pch_read_locked(ctx, kPageHvOemBits, kRegHvOemBits, &oem);
     if (rc == 0) {
-        oem &= static_cast<uint16_t>(~(hv::OEM_BITS_GBE_DIS |
+        oem &= static_cast<u16>(~(hv::OEM_BITS_GBE_DIS |
                                        hv::OEM_BITS_LPLU));
         if (d0_state) {
             if ((mac_phy_ctrl & cbits::phy_ctrl::GBE_DISABLE) != 0)
@@ -860,7 +861,7 @@ loc_code_t pch_oem_bits_config(phy_ctx& ctx, bool d0_state)
 // ════════════════════════════════════════════════════════════════
 
 /// 扩展配置区里「页选择」用的寄存器号（Linux `IGP01E1000_PHY_PAGE_SELECT`）。
-constexpr uint16_t kLcdPageSelect = 0x1F;
+constexpr u16 kLcdPageSelect = 0x1F;
 
 /**
  * `e1000_sw_lcd_config_ich8lan()`（ich8lan.c:2240）里对**数据面**有效的部分。
@@ -903,12 +904,12 @@ loc_code_t pch_sw_lcd_config(phy_ctx& ctx)
         return 0;
     }
 
-    const uint32_t ctrl = mmio_read32(ctx.regs, regs::EXTCNF_CTRL);
-    const uint32_t size = mmio_read32(ctx.regs, regs::EXTCNF_SIZE);
-    const uint32_t count =
+    const u32 ctrl = mmio_read32(ctx.regs, regs::EXTCNF_CTRL);
+    const u32 size = mmio_read32(ctx.regs, regs::EXTCNF_SIZE);
+    const u32 count =
         (size & cbits::extcnf_size::EXT_PCIE_LENGTH_MASK) >>
         cbits::extcnf_size::EXT_PCIE_LENGTH_SHIFT;
-    const uint32_t base_dword =
+    const u32 base_dword =
         (ctrl & cbits::extcnf_ctrl::EXT_CNF_POINTER_MASK) >>
         cbits::extcnf_ctrl::EXT_CNF_POINTER_SHIFT;
 
@@ -919,18 +920,18 @@ loc_code_t pch_sw_lcd_config(phy_ctx& ctx)
         return 0;
     }
 
-    const uint32_t word_addr = base_dword << 1;
+    const u32 word_addr = base_dword << 1;
 
     // ② 校验和自证（我们的策略，不是 Linux 的）
-    uint32_t sum = 0;
+    u32 sum = 0;
     {
-        uint16_t head[64];
+        u16 head[64];
         if (pch_nvm_read_words(ctx.regs, 0, 64, head) != 0) {
             klog::printk(klog::level::ERROR,
                          "[e1000e] pch: sw_lcd: NVM head read failed, skip\n");
             return SRC_LOC();
         }
-        for (uint32_t i = 0; i < 64; ++i)
+        for (u32 i = 0; i < 64; ++i)
             sum += head[i];
         sum &= 0xFFFFu;
         if (sum != e1000e_abi::nvm::eeprom::SUM) {
@@ -956,20 +957,20 @@ loc_code_t pch_sw_lcd_config(phy_ctx& ctx)
                  (unsigned)word_addr, (unsigned)count, (unsigned)sum);
 
     // 分批读：一次 16 项 = 32 字。栈上不放大缓冲，flash 往返也不至于太碎。
-    constexpr uint32_t kPairsPerBatch = 16;
-    uint16_t page = 0;
-    uint32_t written = 0;
+    constexpr u32 kPairsPerBatch = 16;
+    u16 page = 0;
+    u32 written = 0;
     loc_code_t rc = 0;
 
-    for (uint32_t i = 0; i < count;) {
-        const uint32_t batch =
+    for (u32 i = 0; i < count;) {
+        const u32 batch =
             (count - i > kPairsPerBatch) ? kPairsPerBatch : (count - i);
-        const uint32_t at = word_addr + i * 2;
-        uint16_t buf[kPairsPerBatch * 2];
+        const u32 at = word_addr + i * 2;
+        u16 buf[kPairsPerBatch * 2];
 
         if (at > 0xFFFFu ||
-            pch_nvm_read_words(ctx.regs, static_cast<uint16_t>(at),
-                               static_cast<uint16_t>(batch * 2), buf) != 0) {
+            pch_nvm_read_words(ctx.regs, static_cast<u16>(at),
+                               static_cast<u16>(batch * 2), buf) != 0) {
             klog::printk(klog::level::ERROR,
                          "[e1000e] pch: sw_lcd: NVM read failed at word "
                          "0x%04x (item %u), abort\n",
@@ -978,18 +979,18 @@ loc_code_t pch_sw_lcd_config(phy_ctx& ctx)
             break;
         }
 
-        for (uint32_t k = 0; k < batch; ++k) {
-            const uint16_t value = buf[k * 2];
-            uint16_t addr = buf[k * 2 + 1];
+        for (u32 k = 0; k < batch; ++k) {
+            const u16 value = buf[k * 2];
+            u16 addr = buf[k * 2 + 1];
 
             if (addr == kLcdPageSelect) {
                 page = value;              // 页选择项本身不是写
                 continue;
             }
-            addr = static_cast<uint16_t>((addr & 0x1Fu) | page);
+            addr = static_cast<u16>((addr & 0x1Fu) | page);
 
-            const uint32_t pg = addr >> paddr::PAGE_SHIFT;
-            const uint32_t rg = addr & paddr::MAX_REG_ADDRESS;
+            const u32 pg = addr >> paddr::PAGE_SHIFT;
+            const u32 rg = addr & paddr::MAX_REG_ADDRESS;
             const loc_code_t wrc = pch_write_locked(ctx, pg, rg, value);
             if (wrc != 0) {
                 klog::printk(klog::level::ERROR,
@@ -1045,9 +1046,9 @@ loc_code_t pch_post_reset(phy_ctx& ctx)
     wait_ms(kCfgDoneDelayMs);   // usleep_range(10000, 11000)
 
     // ② host wakeup 位：读失败不阻断后续 oem_bits。
-    uint16_t gen = 0;
+    u16 gen = 0;
     if (pch_read_reg(ctx, kPageBmPortGenCfg, kRegBmPortGenCfg, &gen) == 0) {
-        gen &= static_cast<uint16_t>(~bm_wuc::WUC_HOST_WU_BIT);
+        gen &= static_cast<u16>(~bm_wuc::WUC_HOST_WU_BIT);
         (void)pch_write_reg(ctx, kPageBmPortGenCfg, kRegBmPortGenCfg, gen);
     } else {
         klog::printk(klog::level::WARNING,
@@ -1119,12 +1120,12 @@ loc_code_t pch_reset(phy_ctx& ctx)
 
     // (a) 关 PCIe master：复位期间挂在总线上的请求会让复位不干净。
     //     超时只告警（Linux 同样只 e_dbg 后继续）。
-    uint32_t ctrl_m = mmio_read32(ctx.regs, regs::CTRL);
+    u32 ctrl_m = mmio_read32(ctx.regs, regs::CTRL);
     mmio_write32(ctx.regs, regs::CTRL,
                  ctrl_m | cbits::ctrl::GIO_MASTER_DISABLE);
     (void)mmio_read32(ctx.regs, regs::STATUS);          // e1e_flush
     bool master_off = false;
-    for (uint32_t i = 0; i < kMasterDisablePoll; ++i) {
+    for (u32 i = 0; i < kMasterDisablePoll; ++i) {
         if ((mmio_read32(ctx.regs, regs::STATUS) &
              cbits::status::GIO_MASTER_ENABLE) == 0) {
             master_off = true;
@@ -1149,7 +1150,7 @@ loc_code_t pch_reset(phy_ctx& ctx)
     if (pch_swflag_acquire(ctx) != 0)
         return SRC_LOC();
 
-    const uint32_t ctrl = mmio_read32(ctx.regs, regs::CTRL);
+    const u32 ctrl = mmio_read32(ctx.regs, regs::CTRL);
     mmio_write32(ctx.regs, regs::CTRL,
                  ctrl | cbits::ctrl::PHY_RST | cbits::ctrl::RST);
 
@@ -1184,8 +1185,8 @@ loc_code_t pch_reset(phy_ctx& ctx)
     wait_ms(kCfgDoneDelayMs);
 
     bool lan_init_done = false;
-    uint32_t status = 0;
-    for (uint32_t i = 0; i < kLanInitTimeout; ++i) {
+    u32 status = 0;
+    for (u32 i = 0; i < kLanInitTimeout; ++i) {
         status = mmio_read32(ctx.regs, regs::STATUS);
         if ((status & cbits::status::LAN_INIT_DONE) != 0) {
             lan_init_done = true;
@@ -1258,13 +1259,13 @@ loc_code_t pch_reset(phy_ctx& ctx)
     mmio_write32(ctx.regs, regs::IMC, 0xFFFFFFFFu);
     (void)mmio_read32(ctx.regs, regs::ICR);
 
-    uint32_t kabgtxd = mmio_read32(ctx.regs, regs::KABGTXD);
+    u32 kabgtxd = mmio_read32(ctx.regs, regs::KABGTXD);
     if ((kabgtxd & cbits::kabgtxd::BGSQLBIAS) == 0) {
         mmio_write32(ctx.regs, regs::KABGTXD,
                      kabgtxd | cbits::kabgtxd::BGSQLBIAS);
         (void)mmio_read32(ctx.regs, regs::STATUS);      // e1e_flush
     }
-    const uint32_t kabgtxd_after = mmio_read32(ctx.regs, regs::KABGTXD);
+    const u32 kabgtxd_after = mmio_read32(ctx.regs, regs::KABGTXD);
     klog::printk(klog::level::INFO,
                  "[e1000e] pch: KABGTXD=0x%08x (BGSQLBIAS=%u)\n",
                  (unsigned)kabgtxd_after,
@@ -1301,13 +1302,13 @@ loc_code_t pch_copper_setup(phy_ctx& ctx)
     klog::printk(klog::level::INFO, "[e1000e] pch: enter copper\n");
 
     // ── MAC 侧：Slave/Master 用自动，清强制速率/双工 ─────────────
-    uint32_t ctrl = mmio_read32(ctx.regs, regs::CTRL);
+    u32 ctrl = mmio_read32(ctx.regs, regs::CTRL);
     ctrl |= cbits::ctrl::SLU;
     ctrl &= ~(cbits::ctrl::FRCSPD | cbits::ctrl::FRCDPX);
     mmio_write32(ctx.regs, regs::CTRL, ctrl);
 
     // ── 82577：CRS on Tx + downshift（Linux 是 ENABLE_DOWNSHIFT）──
-    uint16_t cfg = 0;
+    u16 cfg = 0;
     if (pch_read_reg(ctx, kPage0, kRegI82577Cfg, &cfg) != 0)
         return SRC_LOC();
     cfg |= (hv::CFG_ASSERT_CRS_ON_TX_I82577 | kI82577DownshiftEnable);
@@ -1315,7 +1316,7 @@ loc_code_t pch_copper_setup(phy_ctx& ctx)
         return SRC_LOC();
 
     // ── 82577：MDI/MDIX = Auto（mdix=0 的默认分支）───────────────
-    uint16_t ctrl2 = 0;
+    u16 ctrl2 = 0;
     if (pch_read_reg(ctx, kPage0, kRegI82577PhyCtrl2, &ctrl2) != 0)
         return SRC_LOC();
     ctrl2 &= ~i82577::CTRL2_MDIX_CFG_MASK;
@@ -1324,14 +1325,14 @@ loc_code_t pch_copper_setup(phy_ctx& ctx)
         return SRC_LOC();
 
     // ── advertise 10/100 全半双工 + PAUSE（保留其它位）──────────
-    uint16_t adv = 0;
+    u16 adv = 0;
     if (pch_read_reg(ctx, kPage0, mii::ADVERTISE, &adv) != 0)
         return SRC_LOC();
-    adv &= static_cast<uint16_t>(
+    adv &= static_cast<u16>(
         ~(mii::ADVERTISE_10HALF | mii::ADVERTISE_10FULL |
           mii::ADVERTISE_100HALF | mii::ADVERTISE_100FULL |
           mii::ADVERTISE_PAUSE_CAP | mii::ADVERTISE_PAUSE_ASYM));
-    adv |= static_cast<uint16_t>(
+    adv |= static_cast<u16>(
         mii::ADVERTISE_10HALF | mii::ADVERTISE_10FULL |
         mii::ADVERTISE_100HALF | mii::ADVERTISE_100FULL |
         mii::ADVERTISE_PAUSE_CAP | mii::ADVERTISE_PAUSE_ASYM);
@@ -1339,25 +1340,25 @@ loc_code_t pch_copper_setup(phy_ctx& ctx)
         return SRC_LOC();
 
     // ── 1000Base-T：只声明 full（Linux 明确拒绝 1000HALF）───────
-    uint16_t ctrl1000 = 0;
+    u16 ctrl1000 = 0;
     if (pch_read_reg(ctx, kPage0, mii::CTRL1000, &ctrl1000) != 0)
         return SRC_LOC();
-    ctrl1000 &= static_cast<uint16_t>(
+    ctrl1000 &= static_cast<u16>(
         ~(mii::ADVERTISE_1000HALF | mii::ADVERTISE_1000FULL));
     ctrl1000 |= mii::ADVERTISE_1000FULL;
     if (pch_write_reg(ctx, kPage0, mii::CTRL1000, ctrl1000) != 0)
         return SRC_LOC();
 
     // ── 启动自协商并回读 ANENABLE ───────────────────────────────
-    uint16_t bmcr = 0;
+    u16 bmcr = 0;
     if (pch_read_reg(ctx, kPage0, mii::BMCR, &bmcr) != 0)
         return SRC_LOC();
     if (pch_write_reg(ctx, kPage0, mii::BMCR,
-                      static_cast<uint16_t>(
+                      static_cast<u16>(
                           bmcr | mii::BMCR_ANENABLE | mii::BMCR_ANRESTART)) != 0)
         return SRC_LOC();
 
-    uint16_t back = 0;
+    u16 back = 0;
     if (pch_read_reg(ctx, kPage0, mii::BMCR, &back) != 0)
         return SRC_LOC();
     if ((back & mii::BMCR_ANENABLE) == 0)
@@ -1382,13 +1383,13 @@ loc_code_t pch_copper_setup(phy_ctx& ctx)
  * `phy.ops.acquire` → 一段 locked 访问 → `release`），不逐项 acquire。
  * 返回值只在调用方记 WARNING 用：link 已经起来了，workaround 失败不阻断。
  */
-loc_code_t pch_link_up(phy_ctx& ctx, uint32_t speed_mbps, bool full_duplex)
+loc_code_t pch_link_up(phy_ctx& ctx, u32 speed_mbps, bool full_duplex)
 {
     if (ctx.regs == nullptr)
         return SRC_LOC();
 
     // ① TIPG：只改 IPGT，保留 IPGR1/IPGR2 的上游值。
-    uint32_t tipg = mmio_read32(ctx.regs, regs::TIPG);
+    u32 tipg = mmio_read32(ctx.regs, regs::TIPG);
     tipg &= ~cbits::tipg::IPGT_MASK;
     if (!full_duplex && speed_mbps == 10) {
         // 10M half：拉长 IPG，降低冲突，同时把 PHY Rx latency 调低（②）
@@ -1405,7 +1406,7 @@ loc_code_t pch_link_up(phy_ctx& ctx, uint32_t speed_mbps, bool full_duplex)
     loc_code_t rc = 0;
     if (pch_swflag_acquire(ctx) == 0) {
         // ② EMI I217_RX_CONFIG：10M half → 0，其余 → 1
-        const uint16_t emi_val =
+        const u16 emi_val =
             (!full_duplex && speed_mbps == 10) ? 0u : 1u;
         if (rc == 0)
             rc = pch_write_locked(ctx, kPage0, emi::ADDR, i217::RX_CONFIG);
@@ -1413,7 +1414,7 @@ loc_code_t pch_link_up(phy_ctx& ctx, uint32_t speed_mbps, bool full_duplex)
             rc = pch_write_locked(ctx, kPage0, emi::DATA, emi_val);
 
         // ③ I217_PLL_CLOCK_GATE：清 11 位字段后按速率重填
-        uint16_t pll = 0;
+        u16 pll = 0;
         if (rc == 0)
             rc = pch_read_locked(ctx, kPagePllClockGate, kRegPllClockGate, &pll);
         if (rc == 0) {
@@ -1441,11 +1442,11 @@ loc_code_t pch_link_up(phy_ctx& ctx, uint32_t speed_mbps, bool full_duplex)
         // 平台 K1 退出延迟超过数据手册 §7.2 的 10 us 预算；>3 KB 的帧在
         // 唤醒窗口里把 3 KB FIFO 撑爆。1G 下禁用 K1 是 9K RX 的必要条件。
         if (rc == 0 && speed_mbps == 1000) {
-            uint16_t pm_ctrl = 0;
+            u16 pm_ctrl = 0;
             rc = pch_read_locked(ctx, kPageHvPmCtrl, kRegHvPmCtrl, &pm_ctrl);
             if (rc == 0) {
                 pm_ctrl |= hv::PM_CTRL_K1_CLK_REQ;
-                pm_ctrl &= static_cast<uint16_t>(~hv::PM_CTRL_K1_ENABLE);
+                pm_ctrl &= static_cast<u16>(~hv::PM_CTRL_K1_ENABLE);
                 pm_ctrl |= hv::PM_CTRL_GIGA_K1_DISABLE;
                 rc = pch_write_locked(ctx, kPageHvPmCtrl, kRegHvPmCtrl,
                                       pm_ctrl);
@@ -1460,14 +1461,14 @@ loc_code_t pch_link_up(phy_ctx& ctx, uint32_t speed_mbps, bool full_duplex)
         // ⑤ pch_spt+：1000M 时保证 PTR 间隔 >= 0x18；非 1000M 写 0xC023。
         if (rc == 0) {
             if (speed_mbps == 1000) {
-                uint16_t data = 0;
+                u16 data = 0;
                 rc = pch_read_locked(ctx, kPagePtrGap, kRegPtrGap, &data);
                 if (rc == 0) {
-                    const uint16_t ptr_gap =
-                        static_cast<uint16_t>((data >> 2) & 0x3FFu);
+                    const u16 ptr_gap =
+                        static_cast<u16>((data >> 2) & 0x3FFu);
                     if (ptr_gap < kPtrGapMin) {
-                        data &= static_cast<uint16_t>(~(0x3FFu << 2));
-                        data |= static_cast<uint16_t>(kPtrGapMin << 2);
+                        data &= static_cast<u16>(~(0x3FFu << 2));
+                        data |= static_cast<u16>(kPtrGapMin << 2);
                         rc = pch_write_locked(ctx, kPagePtrGap, kRegPtrGap,
                                               data);
                     }
@@ -1487,7 +1488,7 @@ loc_code_t pch_link_up(phy_ctx& ctx, uint32_t speed_mbps, bool full_duplex)
 
     // ⑥ FEXTNVM4 beacon 8 usec（MAC 寄存器，与 SWFLAG 无关；Linux 在 PHY
     //    段落之后无条件执行）。
-    uint32_t fextnvm4 = mmio_read32(ctx.regs, regs::FEXTNVM4);
+    u32 fextnvm4 = mmio_read32(ctx.regs, regs::FEXTNVM4);
     fextnvm4 &= ~cbits::fextnvm4::BEACON_DURATION_MASK;
     fextnvm4 |= cbits::fextnvm4::BEACON_DURATION_8USEC;
     mmio_write32(ctx.regs, regs::FEXTNVM4, fextnvm4);
@@ -1499,12 +1500,12 @@ loc_code_t pch_link_up(phy_ctx& ctx, uint32_t speed_mbps, bool full_duplex)
 // H4：巨帧（MTU > 1500）的 TX workaround
 // ════════════════════════════════════════════════════════════════
 
-constexpr uint32_t phy_page(uint32_t offset)
+constexpr u32 phy_page(u32 offset)
 {
     return offset >> paddr::PAGE_SHIFT;
 }
 
-constexpr uint32_t phy_num(uint32_t offset)
+constexpr u32 phy_num(u32 offset)
 {
     return offset & paddr::MAX_REG_ADDRESS;
 }
@@ -1528,13 +1529,13 @@ constexpr uint32_t phy_num(uint32_t offset)
  * 先看这条日志里的步骤号。
  */
 /// 巨帧 workaround 的分组位（见 `family_ops::jumbo` 注释）。
-constexpr uint32_t kJumboGrpKmrnCtrl = 1u << 0;
-constexpr uint32_t kJumboGrpCvSmb    = 1u << 1;
-constexpr uint32_t kJumboGrpKmrnMode = 1u << 2;
-constexpr uint32_t kJumboGrpTxFifo   = 1u << 3;
-constexpr uint32_t kJumboGrpMacFflt  = 1u << 4;
+constexpr u32 kJumboGrpKmrnCtrl = 1u << 0;
+constexpr u32 kJumboGrpCvSmb    = 1u << 1;
+constexpr u32 kJumboGrpKmrnMode = 1u << 2;
+constexpr u32 kJumboGrpTxFifo   = 1u << 3;
+constexpr u32 kJumboGrpMacFflt  = 1u << 4;
 
-loc_code_t pch_jumbo_tx_config(phy_ctx& ctx, uint32_t mask)
+loc_code_t pch_jumbo_tx_config(phy_ctx& ctx, u32 mask)
 {
     if (mask == 0)
         return 0;                       // 整块不跑（默认口径）
@@ -1554,7 +1555,7 @@ loc_code_t pch_jumbo_tx_config(phy_ctx& ctx, uint32_t mask)
         klog::printk(klog::level::WARNING,
                      "[e1000e] pch: jumbo-mac: 已被证实有害（全帧 CE），"
                      "仅供取证，不要当产品路径\n");
-        const uint32_t fflt = mmio_read32(ctx.regs, regs::FFLT_DBG);
+        const u32 fflt = mmio_read32(ctx.regs, regs::FFLT_DBG);
         mmio_write32(ctx.regs, regs::FFLT_DBG,
                      (fflt & ~0x00004000u) | 0x00038000u);
         klog::printk(klog::level::INFO,
@@ -1570,8 +1571,8 @@ loc_code_t pch_jumbo_tx_config(phy_ctx& ctx, uint32_t mask)
     }
 
     loc_code_t rc = 0;
-    uint32_t step = 0;
-    uint16_t saved_rx_path = 0;
+    u32 step = 0;
+    u16 saved_rx_path = 0;
     bool rx_path_saved = false;
 
     // ① 关 PHY Rx 路径（BIT(14)）
@@ -1583,19 +1584,19 @@ loc_code_t pch_jumbo_tx_config(phy_ctx& ctx, uint32_t mask)
             rx_path_saved = true;
             rc = pch_write_locked(ctx, phy_page(jumbo::RX_PATH_CTRL),
                                   phy_num(jumbo::RX_PATH_CTRL),
-                                  static_cast<uint16_t>(saved_rx_path |
+                                  static_cast<u16>(saved_rx_path |
                                                         jumbo::RX_PATH_DISABLE));
         }
     }
 
     // ② KMRN CTRL：置 BIT(0)                    [bit0 组]
-    uint16_t data = 0;
+    u16 data = 0;
     step = 2;
     if (rc == 0 && (mask & kJumboGrpKmrnCtrl) != 0) {
         rc = pch_kmrn_read_locked(ctx, kmrn::CTRL_OFFSET, &data);
         if (rc == 0)
             rc = pch_kmrn_write_locked(ctx, kmrn::CTRL_OFFSET,
-                                       static_cast<uint16_t>(data | 0x0001u));
+                                       static_cast<u16>(data | 0x0001u));
     }
 
     // ③ KMRN HD_CTRL：bits 11:8 = 0xB
@@ -1603,7 +1604,7 @@ loc_code_t pch_jumbo_tx_config(phy_ctx& ctx, uint32_t mask)
     if (rc == 0) rc = pch_kmrn_read_locked(ctx, kmrn::HD_CTRL, &data);
     if (rc == 0)
         rc = pch_kmrn_write_locked(ctx, kmrn::HD_CTRL,
-                                   static_cast<uint16_t>((data & ~0x0F00u) |
+                                   static_cast<u16>((data & ~0x0F00u) |
                                                          0x0B00u));
 
     // ④ PHY 769.23（CV_SMB_CTRL）：bits 11:5 = 0x37        [bit1 组]
@@ -1614,7 +1615,7 @@ loc_code_t pch_jumbo_tx_config(phy_ctx& ctx, uint32_t mask)
         if (rc == 0)
             rc = pch_write_locked(ctx, phy_page(jumbo::CV_SMB_CFG),
                                   phy_num(jumbo::CV_SMB_CFG),
-                                  static_cast<uint16_t>(
+                                  static_cast<u16>(
                                       (data & ~jumbo::CV_SMB_CFG_MASK) |
                                       jumbo::CV_SMB_CFG_VALUE));
     }
@@ -1627,7 +1628,7 @@ loc_code_t pch_jumbo_tx_config(phy_ctx& ctx, uint32_t mask)
         if (rc == 0)
             rc = pch_write_locked(ctx, phy_page(hv::KMRN_MODE_CTRL),
                                   phy_num(hv::KMRN_MODE_CTRL),
-                                  static_cast<uint16_t>(data &
+                                  static_cast<u16>(data &
                                                         ~jumbo::KMRN_MODE_BIT13));
     }
 
@@ -1639,7 +1640,7 @@ loc_code_t pch_jumbo_tx_config(phy_ctx& ctx, uint32_t mask)
         if (rc == 0)
             rc = pch_write_locked(ctx, phy_page(jumbo::TX_FIFO_PTR_GAP),
                                   phy_num(jumbo::TX_FIFO_PTR_GAP),
-                                  static_cast<uint16_t>(
+                                  static_cast<u16>(
                                       (data & ~jumbo::TX_PTR_GAP_MASK) |
                                       jumbo::TX_PTR_GAP_VALUE));
     }
@@ -1658,13 +1659,13 @@ loc_code_t pch_jumbo_tx_config(phy_ctx& ctx, uint32_t mask)
     if (rc == 0)
         rc = pch_write_locked(ctx, phy_page(hv::PM_CTRL),
                               phy_num(hv::PM_CTRL),
-                              static_cast<uint16_t>(data | jumbo::PM_CTRL_BIT10));
+                              static_cast<u16>(data | jumbo::PM_CTRL_BIT10));
 
     // ⑨ 恢复 Rx 路径（无论前面成败）
     if (rx_path_saved)
         (void)pch_write_locked(ctx, phy_page(jumbo::RX_PATH_CTRL),
                                phy_num(jumbo::RX_PATH_CTRL),
-                               static_cast<uint16_t>(saved_rx_path &
+                               static_cast<u16>(saved_rx_path &
                                                      ~jumbo::RX_PATH_DISABLE));
 
     pch_swflag_release(ctx);
@@ -1711,10 +1712,10 @@ constexpr family_profile kProfilePch = {
 
 } // namespace
 
-const family_profile* family_pch_lookup(uint16_t device_id)
+const family_profile* family_pch_lookup(u16 device_id)
 {
-    for (uint32_t i = 0; i < 4; ++i) {
-        const uint16_t id = kProfilePch.device_ids[i];
+    for (u32 i = 0; i < 4; ++i) {
+        const u16 id = kProfilePch.device_ids[i];
         if (id == 0)
             break;
         if (id == device_id)

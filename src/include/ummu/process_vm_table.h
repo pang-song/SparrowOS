@@ -15,7 +15,7 @@
  *     满足 Docs/LockDiscipline.md §3.4.1「IF=0 自旋锁内分配」的受控例外。
  * ──────────────────────────────────────────────────────────────────────── */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <stddef.h>
 
 #include <lib/Ktemplats.h>
@@ -29,8 +29,8 @@ class AddressSpace;   /* 页表机制层；本层只持指针 */
  *   · 底部避开 0..64K 的哨兵/保留区；
  *   · 顶部取 4 级页表用户半区上界（不含），end 允许等于该值。
  * 分配从上次分配末尾继续向上吞；失败后回退到窗口内空洞重扫。 */
-inline constexpr uint64_t USER_VA_ARENA_BOTTOM = 0x0000000000010000ull;  /* 64 KiB */
-inline constexpr uint64_t USER_VA_ARENA_TOP    = 0x0000800000000000ull;  /* 低半区顶（不含） */
+inline constexpr u64 USER_VA_ARENA_BOTTOM = 0x0000000000010000ull;  /* 64 KiB */
+inline constexpr u64 USER_VA_ARENA_TOP    = 0x0000800000000000ull;  /* 低半区顶（不含） */
 
 /* RBTree 的 Compare 签名是 int(const T&, const T&)，T = ummu_interval_t*。 */
 inline int ummu_interval_ptr_cmp(ummu_interval_t* const& a, ummu_interval_t* const& b)
@@ -48,12 +48,12 @@ public:
     process_vm_table& operator=(const process_vm_table&) = delete;
 
     /* 区间查找：首个 vbase > vaddr 的前驱 + 范围判定（区间树不是精确键树）。 */
-    ummu_interval_t* find_by_vaddr(uint64_t vaddr);
+    ummu_interval_t* find_by_vaddr(u64 vaddr);
 
     /* 首个 vbase >= vaddr 的 interval；不要求 vaddr 落入区间。
      * 供「跨空洞向上扫描」（部分 munmap / brk 收缩）使用：find_by_vaddr 在
      * 空洞里返回 nullptr，无法继续向右走，必须靠本函数跳到下一个区间。 */
-    ummu_interval_t* find_first_at_or_after(uint64_t vaddr);
+    ummu_interval_t* find_first_at_or_after(u64 vaddr);
 
     /* 插入 interval（树存指针）：拒绝 [vbase, vend) 与既有区间重叠 / 等键。 */
     bool insert_interval(ummu_interval_t& iv);
@@ -68,7 +68,7 @@ public:
      * 不自带锁：调用方必须持本表写锁，并在同一临界区里完成 insert_interval，
      * 否则 alloc 与 insert 之间会被别的分配插队。
      * 返回 0 = 窗口内没有足够连续空间。 */
-    uint64_t alloc_available_space(uint64_t size, uint64_t align = 0x1000);
+    u64 alloc_available_space(u64 size, u64 align = 0x1000);
 
     size_t interval_count() const { return count_; }
 
@@ -78,10 +78,10 @@ public:
 private:
     Ktemplats::RBTree<ummu_interval_t*, ummu_interval_ptr_cmp> intervals;
     size_t count_ = 0;            /* RBTree::size() 是 O(n)，这里维护 O(1) 计数 */
-    uint64_t last_alloc_end_ = 0; /* 上次 alloc 的末尾；连续向上吞的快路径 */
+    u64 last_alloc_end_ = 0; /* 上次 alloc 的末尾；连续向上吞的快路径 */
 };
 
-inline ummu_interval_t* process_vm_table::find_by_vaddr(uint64_t vaddr)
+inline ummu_interval_t* process_vm_table::find_by_vaddr(u64 vaddr)
 {
     if (intervals.empty()) return nullptr;
 
@@ -108,7 +108,7 @@ inline ummu_interval_t* process_vm_table::find_by_vaddr(uint64_t vaddr)
     return nullptr;
 }
 
-inline ummu_interval_t* process_vm_table::find_first_at_or_after(uint64_t vaddr)
+inline ummu_interval_t* process_vm_table::find_first_at_or_after(u64 vaddr)
 {
     if (intervals.empty()) return nullptr;
 
@@ -172,21 +172,21 @@ inline ummu_interval_t* process_vm_table::pop_first_interval()
     return iv;
 }
 
-inline uint64_t process_vm_table::alloc_available_space(uint64_t size, uint64_t align)
+inline u64 process_vm_table::alloc_available_space(u64 size, u64 align)
 {
     if (size == 0) return 0;
     if (align == 0) align = 0x1000;
     if ((align & (align - 1)) != 0) return 0;                  /* 只接受 2 的幂 */
     if (size > USER_VA_ARENA_TOP - USER_VA_ARENA_BOTTOM) return 0;
 
-    auto round_up = [align](uint64_t v) -> uint64_t {
+    auto round_up = [align](u64 v) -> u64 {
         return (v + align - 1) & ~(align - 1);
     };
 
     /* 从 start 起向上扫：跳过既有 interval，返回第一个装得下的洞。
      * intervals 按 vbase 升序。 */
-    auto scan_from = [&](uint64_t start) -> uint64_t {
-        uint64_t cand = round_up(start);
+    auto scan_from = [&](u64 start) -> u64 {
+        u64 cand = round_up(start);
         if (cand < USER_VA_ARENA_BOTTOM) cand = round_up(USER_VA_ARENA_BOTTOM);
         if (cand > USER_VA_ARENA_TOP || size > USER_VA_ARENA_TOP - cand) return 0;
 
@@ -201,7 +201,7 @@ inline uint64_t process_vm_table::alloc_available_space(uint64_t size, uint64_t 
         return cand;
     };
 
-    uint64_t got = 0;
+    u64 got = 0;
     if (last_alloc_end_ != 0) {
         /* 快路径：从上次分配末尾继续向上吞。 */
         got = scan_from(last_alloc_end_);

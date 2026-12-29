@@ -1,5 +1,5 @@
 #include "memory/memory_base.h"
-#include <stdint.h>
+#include "abi/base_types.h"
 
 // ============================================================================
 // vm_interval_pages.cpp — vm_interval::to_pages_info() 的唯一实现
@@ -18,15 +18,15 @@
 // ============================================================================
 
 namespace {
-inline uint64_t vi_align_up(uint64_t x, uint64_t a)   { return (x + (a - 1)) & ~(a - 1); }
-inline uint64_t vi_align_down(uint64_t x, uint64_t a) { return x & ~(a - 1); }
+inline u64 vi_align_up(u64 x, u64 a)   { return (x + (a - 1)) & ~(a - 1); }
+inline u64 vi_align_down(u64 x, u64 a) { return x & ~(a - 1); }
 }
 
 seg_to_pages_info_pakage_t vm_interval::to_pages_info() const
 {
-    constexpr uint64_t _4KB_SIZE = 0x1000;
-    constexpr uint64_t _2MB_SIZE = 1ULL << 21;
-    constexpr uint64_t _1GB_SIZE = 1ULL << 30;
+    constexpr u64 _4KB_SIZE = 0x1000;
+    constexpr u64 _2MB_SIZE = 1ULL << 21;
+    constexpr u64 _1GB_SIZE = 1ULL << 30;
 
     seg_to_pages_info_pakage_t result;
     result.clear();
@@ -49,8 +49,8 @@ seg_to_pages_info_pakage_t vm_interval::to_pages_info() const
     auto paddr_of = [va_start, pa_start](vaddr_t v) -> phyaddr_t {
         return pa_start + v - va_start;
     };
-    auto mine = [](uint64_t a, uint64_t b) -> uint64_t { return a < b ? a : b; };
-    auto maxe = [](uint64_t a, uint64_t b) -> uint64_t { return a > b ? a : b; };
+    auto mine = [](u64 a, u64 b) -> u64 { return a < b ? a : b; };
+    auto maxe = [](u64 a, u64 b) -> u64 { return a > b ? a : b; };
 
     switch (result.congruence_level) {
     case congruence_level_1gb: {

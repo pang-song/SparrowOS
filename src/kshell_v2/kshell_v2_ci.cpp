@@ -9,6 +9,7 @@
 // 依赖：exec_log_slice（for_each 只读遍历）、kshell_v2_frontend（ABI）。
 // 无锁、无 STL、无 I/O。
 // ════════════════════════════════════════════════════════════════
+#include "abi/base_types.h"
 #include "shell/kshell_v2_ci.h"
 #include "log/exec_log_slice.h"   // exec_log_slice / exec_log_record / klog::level
 #include "arch/x86_64/port_io.h"  // outb（端口 I/O，自带 "memory" clobber）
@@ -88,7 +89,7 @@ namespace
 struct ser_ctx { char* dst; size_t cap; size_t off; };
 inline void ser_put(ser_ctx* c, char ch) { if (c->off + 1 < c->cap) c->dst[c->off++] = ch; }
 
-const char* level_tag(uint8_t lv)
+const char* level_tag(u8 lv)
 {
     switch (lv)
     {
@@ -107,7 +108,7 @@ void ser_visit(const exec_log_record* rec, void* ud)
     ser_put(c, '[');
     for (const char* p = tag; *p; ++p) ser_put(c, *p);
     ser_put(c, ']'); ser_put(c, ' ');
-    for (uint16_t i = 0; i < rec->len; ++i) ser_put(c, rec->body[i]);
+    for (u16 i = 0; i < rec->len; ++i) ser_put(c, rec->body[i]);
     ser_put(c, '\n');
 }
 }  // namespace
@@ -122,8 +123,8 @@ static void ci_emit_one_run(void* ctx, const exec_log_slice* run)
     ser_ctx sc{ mb->out_area, sizeof(mb->out_area), 0 };
     run->for_each(ser_visit, &sc);
 
-    mb->out_bytes = (uint32_t)sc.off;
-    mb->out_count = (uint32_t)run->record_count();
+    mb->out_bytes = (u32)sc.off;
+    mb->out_count = (u32)run->record_count();
     mb->out_ready = 1;                                    // 就绪：host 在【下次断点】读走
 }
 

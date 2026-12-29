@@ -20,7 +20,7 @@
 #include "log/printk.h"
 
 #include <cerrno>
-#include <cstdint>
+#include "abi/base_types.h"
 
 #include "block_device.hpp"
 #include "fs/bdev/bdev.h"
@@ -50,31 +50,31 @@
 
 namespace {
 
-constexpr uint64_t kPage = 4096;
-constexpr uint32_t kRamPages = 128;
-constexpr uint64_t kRamLbs = 4096; /* 简单：1 lba = 1 页，单 bio <= 4K */
+constexpr u64 kPage = 4096;
+constexpr u32 kRamPages = 128;
+constexpr u64 kRamLbs = 4096; /* 简单：1 lba = 1 页，单 bio <= 4K */
 
-uint32_t page_checksum(const uint8_t* p)
+u32 page_checksum(const u8* p)
 {
-    uint32_t h = 2166136261u;
-    for (uint64_t i = 0; i < kPage; ++i) {
+    u32 h = 2166136261u;
+    for (u64 i = 0; i < kPage; ++i) {
         h ^= p[i];
         h *= 16777619u;
     }
     return h;
 }
 
-void fill_runtime_pattern(uint8_t* p, uint8_t seed)
+void fill_runtime_pattern(u8* p, u8 seed)
 {
-    for (uint64_t i = 0; i < kPage; ++i) {
-        p[i] = static_cast<uint8_t>(seed ^ (i & 0xFFu) ^
-                                    static_cast<uint8_t>((i >> 8) & 0xFFu));
+    for (u64 i = 0; i < kPage; ++i) {
+        p[i] = static_cast<u8>(seed ^ (i & 0xFFu) ^
+                                    static_cast<u8>((i >> 8) & 0xFFu));
     }
 }
 
 void rt_marker(const char* s)
 {
-    uint64_t n = 0;
+    u64 n = 0;
     while (s[n] != '\0') ++n;
     polling_puts(s, n);
     polling_puts("\r\n", 2);
@@ -85,20 +85,20 @@ class ram_gendisk : public kblk::gendisk {
 public:
     kblk::limits lim{};
     phyaddr_t pages[kRamPages] = {};
-    uint32_t next_cid = 0;
+    u32 next_cid = 0;
     /* 观测计数器（仅测试夹具；swapoff 不得发写/discard/write_zeroes）。 */
-    uint32_t read_ops = 0;
-    uint32_t write_ops = 0;
-    uint32_t discard_ops = 0;
-    uint32_t write_zeroes_ops = 0;
+    u32 read_ops = 0;
+    u32 write_ops = 0;
+    u32 discard_ops = 0;
+    u32 write_zeroes_ops = 0;
 
     bool setup()
     {
-        lim.logical_block_size = static_cast<uint32_t>(kRamLbs);
-        lim.dma_alignment = static_cast<uint32_t>(kPage);
+        lim.logical_block_size = static_cast<u32>(kRamLbs);
+        lim.dma_alignment = static_cast<u32>(kPage);
         lim.max_hw_bytes = kPage;
         lim.max_inflight = 8;
-        for (uint32_t i = 0; i < kRamPages; ++i) {
+        for (u32 i = 0; i < kRamPages; ++i) {
             phyaddr_t pa = 0;
             if (FreePagesAllocator::alloc(kPage, BUDDY_ALLOC_EXACT,
                                           page_state_t::kernel_pinned,
@@ -116,7 +116,7 @@ public:
 
     void teardown()
     {
-        for (uint32_t i = 0; i < kRamPages; ++i) {
+        for (u32 i = 0; i < kRamPages; ++i) {
             if (pages[i] != 0) {
                 (void)FreePagesAllocator::free(pages[i], kPage, true);
                 pages[i] = 0;
@@ -126,7 +126,7 @@ public:
 
     const char* name() const override { return "swaptest_ram"; }
     const kblk::limits& get_limits() const override { return lim; }
-    uint64_t capacity_lbas() const override { return kRamPages; }
+    u64 capacity_lbas() const override { return kRamPages; }
 
 protected:
     kblk::issue_result try_queue_one(kblk::bio& b, kblk::piece& p) override
@@ -142,7 +142,7 @@ protected:
             p.st = kblk::status::out_of_range;
             return kblk::issue_result::ok;
         }
-        uint8_t* dst = reinterpret_cast<uint8_t*>(
+        u8* dst = reinterpret_cast<u8*>(
             static_cast<uintptr_t>(PHYACC_VA(pages[p.lba])));
         if (o == kblk::op::read) ++read_ops;
         else if (o == kblk::op::write) ++write_ops;
@@ -156,7 +156,7 @@ protected:
             p.st = kblk::status::bad_param;
             return kblk::issue_result::ok;
         }
-        uint8_t* buf = reinterpret_cast<uint8_t*>(
+        u8* buf = reinterpret_cast<u8*>(
             static_cast<uintptr_t>(PHYACC_VA(b.buffer().pbase)));
         if (o == kblk::op::read) __builtin_memcpy(buf, dst, kPage);
         else __builtin_memcpy(dst, buf, kPage);
@@ -164,15 +164,15 @@ protected:
     }
 
     bool try_reap(kblk::bio&, kblk::piece&) override { return true; }
-    void wait_one(kblk::bio&, uint32_t) override {}
+    void wait_one(kblk::bio&, u32) override {}
 };
 
-struct frag_runtime_spec { uint32_t base_page; uint32_t pages; };
+struct frag_runtime_spec { u32 base_page; u32 pages; };
 /* 故意乱序/大小不一，全部落在 RAM 盘 0..31 页内（共 24 页）。 */
 constexpr frag_runtime_spec kFragSpecs[] = {
     {12, 3}, {0, 1}, {20, 4}, {4, 2}, {16, 4}, {8, 3}, {28, 4}, {24, 2},
 };
-constexpr uint32_t kFragCount = sizeof(kFragSpecs) / sizeof(kFragSpecs[0]);
+constexpr u32 kFragCount = sizeof(kFragSpecs) / sizeof(kFragSpecs[0]);
 
 pgaccess runtime_prot()
 {
@@ -185,7 +185,7 @@ pgaccess runtime_prot()
 
 swap_storage_t* find_active_storage()
 {
-    for (uint32_t i = 0; i < SWAP_MAX_STORAGES; ++i) {
+    for (u32 i = 0; i < SWAP_MAX_STORAGES; ++i) {
         swap_storage_t* st = nullptr;
         {
             spinlock_interrupt_about_guard g(global_swap_storages_lock);
@@ -206,7 +206,7 @@ int make_frag_storage(kblk::gendisk* disk, kblk::block_device* win,
     swap_storage_t* st = new swap_storage_t();
     if (st == nullptr) return -ENOMEM;
     Ktemplats::list_doubly<swap_interval_t> l;
-    for (uint32_t i = 0; i < kFragCount; ++i) {
+    for (u32 i = 0; i < kFragCount; ++i) {
         swap_interval_t iv{};
         iv.blk = win;
         iv.pages_count = kFragSpecs[i].pages;
@@ -226,17 +226,17 @@ int make_frag_storage(kblk::gendisk* disk, kblk::block_device* win,
 }
 
 /* 未映射页：pure_mem host 3 个 order0 页 swapout → swapin checksum。 */
-int runtime_unmapped_roundtrip(content_host_t* h, uint32_t* out_reclaimed)
+int runtime_unmapped_roundtrip(content_host_t* h, u32* out_reclaimed)
 {
     chunk* cs[3] = {};
-    uint32_t sums[3] = {};
-    for (uint32_t i = 0; i < 3; ++i) {
-        const uint64_t off = static_cast<uint64_t>(i) * kPage;
+    u32 sums[3] = {};
+    for (u32 i = 0; i < 3; ++i) {
+        const u64 off = static_cast<u64>(i) * kPage;
         const int rc = h->ops->chunk_load_or_found(h, off, &cs[i]);
         if (rc != 0 || cs[i] == nullptr) return rc != 0 ? rc : -EIO;
-        uint8_t* p = reinterpret_cast<uint8_t*>(
+        u8* p = reinterpret_cast<u8*>(
             static_cast<uintptr_t>(PHYACC_VA(cs[i]->real_address)));
-        fill_runtime_pattern(p, static_cast<uint8_t>(0x21 + i));
+        fill_runtime_pattern(p, static_cast<u8>(0x21 + i));
         sums[i] = page_checksum(p);
         ummu_chunk_put(h, cs[i], 0);
         {
@@ -250,8 +250,8 @@ int runtime_unmapped_roundtrip(content_host_t* h, uint32_t* out_reclaimed)
     if (wrc != 0) return wrc;
     if (out_reclaimed != nullptr) *out_reclaimed = res.reclaimed_pages;
     if (res.reclaimed_pages != 3) return -EIO;
-    for (uint32_t i = 0; i < 3; ++i) {
-        const uint64_t off = static_cast<uint64_t>(i) * kPage;
+    for (u32 i = 0; i < 3; ++i) {
+        const u64 off = static_cast<u64>(i) * kPage;
         chunk* c = nullptr;
         {
             spinlock_interrupt_about_guard g(h->lock);
@@ -260,8 +260,8 @@ int runtime_unmapped_roundtrip(content_host_t* h, uint32_t* out_reclaimed)
         if (c == nullptr || c->state() != ummu::chunk_state::swapped)
             return -EIO;
     }
-    for (uint32_t i = 0; i < 3; ++i) {
-        const uint64_t off = static_cast<uint64_t>(i) * kPage;
+    for (u32 i = 0; i < 3; ++i) {
+        const u64 off = static_cast<u64>(i) * kPage;
         chunk* c = nullptr;
         const int lrc = h->ops->chunk_load_or_found(h, off, &c);
         if (lrc != 0 || c == nullptr) return lrc != 0 ? lrc : -EIO;
@@ -269,7 +269,7 @@ int runtime_unmapped_roundtrip(content_host_t* h, uint32_t* out_reclaimed)
             ummu_chunk_put(h, c, 0);
             return -EIO;
         }
-        const uint8_t* p = reinterpret_cast<const uint8_t*>(
+        const u8* p = reinterpret_cast<const u8*>(
             static_cast<uintptr_t>(PHYACC_VA(c->real_address)));
         if (page_checksum(p) != sums[i]) {
             ummu_chunk_put(h, c, 0);
@@ -303,7 +303,7 @@ int runtime_mapped_roundtrip()
     process_vm_table vm{};
     vm.address_space = as;
     ummu_interval_t* iv = nullptr;
-    const uint64_t vbase = 0x400000;
+    const u64 vbase = 0x400000;
     rc = ummu_interval_create(vbase, 2, runtime_prot(), &iv);
     if (rc != 0 || iv == nullptr) {
         delete as;
@@ -319,10 +319,10 @@ int runtime_mapped_roundtrip()
         return rc;
     }
 
-    uint32_t sums[2] = {};
+    u32 sums[2] = {};
     content_mem_wiring_result res{};
-    for (uint32_t i = 0; i < 2; ++i) {
-        const uint64_t va = vbase + static_cast<uint64_t>(i) * kPage;
+    for (u32 i = 0; i < 2; ++i) {
+        const u64 va = vbase + static_cast<u64>(i) * kPage;
         ummu_faultin_req req{};
         req.as = as;
         req.host = h;
@@ -346,7 +346,7 @@ int runtime_mapped_roundtrip()
         {
             spinlock_interrupt_about_guard g(h->lock);
             c0 = content_host_tree(h)->pages.find(
-                static_cast<uint64_t>(i) * kPage);
+                static_cast<u64>(i) * kPage);
             if (c0 != nullptr && c0->state() == ummu::chunk_state::resident)
                 chunk_clear_accessed(c0);
         }
@@ -354,18 +354,18 @@ int runtime_mapped_roundtrip()
             rc = -EIO;
             goto fail;
         }
-        uint8_t* p = reinterpret_cast<uint8_t*>(
+        u8* p = reinterpret_cast<u8*>(
             static_cast<uintptr_t>(PHYACC_VA(c0->real_address)));
-        fill_runtime_pattern(p, static_cast<uint8_t>(0x51 + i));
+        fill_runtime_pattern(p, static_cast<u8>(0x51 + i));
         sums[i] = page_checksum(p);
     }
 
     rc = h->ops->mem_wiring(h, 2, &res);
     if (rc != 0) goto fail;
     if (res.reclaimed_pages != 2) { rc = -EIO; goto fail; }
-    for (uint32_t i = 0; i < 2; ++i) {
+    for (u32 i = 0; i < 2; ++i) {
         phyaddr_t pa = 0;
-        if (as->vaddr_to_paddr(vbase + static_cast<uint64_t>(i) * kPage,
+        if (as->vaddr_to_paddr(vbase + static_cast<u64>(i) * kPage,
                                &pa) == 0) {
             rc = -EIO; /* 映射页换出后 PTE 必须已清 */
             goto fail;
@@ -374,7 +374,7 @@ int runtime_mapped_roundtrip()
         {
             spinlock_interrupt_about_guard g(h->lock);
             c = content_host_tree(h)->pages.find(
-                static_cast<uint64_t>(i) * kPage);
+                static_cast<u64>(i) * kPage);
         }
         if (c == nullptr || c->state() != ummu::chunk_state::swapped) {
             rc = -EIO;
@@ -382,8 +382,8 @@ int runtime_mapped_roundtrip()
         }
     }
 
-    for (uint32_t i = 0; i < 2; ++i) {
-        const uint64_t va = vbase + static_cast<uint64_t>(i) * kPage;
+    for (u32 i = 0; i < 2; ++i) {
+        const u64 va = vbase + static_cast<u64>(i) * kPage;
         ummu_faultin_req req{};
         req.as = as;
         req.host = h;
@@ -405,13 +405,13 @@ int runtime_mapped_roundtrip()
         {
             spinlock_interrupt_about_guard g(h->lock);
             c0 = content_host_tree(h)->pages.find(
-                static_cast<uint64_t>(i) * kPage);
+                static_cast<u64>(i) * kPage);
         }
         if (c0 == nullptr || c0->state() != ummu::chunk_state::resident) {
             rc = -EIO;
             goto fail;
         }
-        const uint8_t* p = reinterpret_cast<const uint8_t*>(
+        const u8* p = reinterpret_cast<const u8*>(
             static_cast<uintptr_t>(PHYACC_VA(c0->real_address)));
         if (page_checksum(p) != sums[i]) {
             rc = -EIO;
@@ -437,7 +437,7 @@ fail:
 /* bdev RAM 窗口（页 32..63）clean drop / dirty sync+drop。 */
 int runtime_bdev_roundtrip(ram_gendisk* disk)
 {
-    uint32_t rdev = 0;
+    u32 rdev = 0;
     int rc = bdev_register_window(disk, 32, 32, "swaptest_bdev", &rdev);
     if (rc != 0 || rdev == 0) return rc != 0 ? rc : -EIO;
     inode_t* ino = nullptr;
@@ -448,18 +448,18 @@ int runtime_bdev_roundtrip(ram_gendisk* disk)
     }
 
     /* kshell 线程栈只有 16 KiB：大缓冲放静态区，避免压栈。 */
-    static uint8_t buf[kPage];
+    static u8 buf[kPage];
     content_mem_wiring_result res{};
     content_mem_wiring_result dres{};
 
     do {
         /* 在盘上预置 clean 页数据。 */
-        uint8_t* disk_page = reinterpret_cast<uint8_t*>(
+        u8* disk_page = reinterpret_cast<u8*>(
             static_cast<uintptr_t>(PHYACC_VA(disk->pages[32])));
         fill_runtime_pattern(disk_page, 0x80);
-        const uint32_t orig_sum = page_checksum(disk_page);
+        const u32 orig_sum = page_checksum(disk_page);
 
-        if (bdev_read(ino, 0, buf, kPage) != static_cast<int64_t>(kPage) ||
+        if (bdev_read(ino, 0, buf, kPage) != static_cast<i64>(kPage) ||
             page_checksum(buf) != orig_sum) {
             rc = -EIO;
             break;
@@ -477,7 +477,7 @@ int runtime_bdev_roundtrip(ram_gendisk* disk)
             break;
         }
         __builtin_memset(buf, 0, kPage);
-        if (bdev_read(ino, 0, buf, kPage) != static_cast<int64_t>(kPage) ||
+        if (bdev_read(ino, 0, buf, kPage) != static_cast<i64>(kPage) ||
             page_checksum(buf) != orig_sum) {
             rc = -EIO;
             break;
@@ -485,8 +485,8 @@ int runtime_bdev_roundtrip(ram_gendisk* disk)
 
         /* dirty：写新页 → mem_wiring sync+drop → 盘背衬更新且重读一致。 */
         fill_runtime_pattern(buf, 0xC3);
-        const uint32_t new_sum = page_checksum(buf);
-        if (bdev_write(ino, 0, buf, kPage) != static_cast<int64_t>(kPage)) {
+        const u32 new_sum = page_checksum(buf);
+        if (bdev_write(ino, 0, buf, kPage) != static_cast<i64>(kPage)) {
             rc = -EIO;
             break;
         }
@@ -507,7 +507,7 @@ int runtime_bdev_roundtrip(ram_gendisk* disk)
             break;
         }
         __builtin_memset(buf, 0, kPage);
-        if (bdev_read(ino, 0, buf, kPage) != static_cast<int64_t>(kPage) ||
+        if (bdev_read(ino, 0, buf, kPage) != static_cast<i64>(kPage) ||
             page_checksum(buf) != new_sum) {
             rc = -EIO;
             break;
@@ -524,21 +524,21 @@ int runtime_bdev_roundtrip(ram_gendisk* disk)
  * 0.2.3 阶段6：多 AS / 多岛并发与共享 tmpfs 并发换入运行期验收
  * ════════════════════════════════════════════════════════════════════════ */
 
-uint8_t g_rt_src_page[kPage];
+u8 g_rt_src_page[kPage];
 
 struct rt_shared_ctx_t {
     inode_t* ino;
     AddressSpace* as[2];
     ummu_interval_t* iv[2];
-    uint64_t vbase[2];
+    u64 vbase[2];
     pgaccess prot;
-    uint32_t n;
-    uint32_t ready;
-    uint32_t go;
-    uint32_t ok;
-    uint32_t fail;
-    uint32_t bad;
-    uint32_t expected_sum;
+    u32 n;
+    u32 ready;
+    u32 go;
+    u32 ok;
+    u32 fail;
+    u32 bad;
+    u32 expected_sum;
 };
 rt_shared_ctx_t g_rt_shared_ctx;
 
@@ -547,7 +547,7 @@ rt_shared_ctx_t g_rt_shared_ctx;
  * 并发换入。 */
 void* rt_shared_worker(void* a0, void*, void*, void*, void*)
 {
-    const uint32_t idx = static_cast<uint32_t>(
+    const u32 idx = static_cast<u32>(
         reinterpret_cast<uintptr_t>(a0));
     rt_shared_ctx_t* c = &g_rt_shared_ctx;
     if (idx >= c->n) return nullptr;
@@ -581,7 +581,7 @@ void* rt_shared_worker(void* a0, void*, void*, void*, void*)
         __atomic_add_fetch(&c->fail, 1u, __ATOMIC_RELAXED);
         return nullptr;
     }
-    const uint8_t* p = reinterpret_cast<const uint8_t*>(
+    const u8* p = reinterpret_cast<const u8*>(
         static_cast<uintptr_t>(PHYACC_VA(ch->real_address)));
     if (page_checksum(p) != c->expected_sum) {
         __atomic_add_fetch(&c->bad, 1u, __ATOMIC_RELAXED);
@@ -591,7 +591,7 @@ void* rt_shared_worker(void* a0, void*, void*, void*, void*)
     return nullptr;
 }
 
-bool rt_join_kthread(uint64_t tid)
+bool rt_join_kthread(u64 tid)
 {
     if (tid == INVALID_TID) return false;
     for (int i = 0; i < 40000; ++i) {
@@ -612,14 +612,14 @@ bool rt_join_kthread(uint64_t tid)
 
 /* 多 AS 映射同一 pure_mem 宿主：每轮两 AS 都建立 PTE，mem_wiring unmap-first
  * 清全部 AS PTE 并换出，再逐 AS 重 fault 换入并校验和；重复多轮。 */
-int runtime_multi_as_rounds(swap_storage_t* st, uint32_t rounds,
-                            uint32_t* out_reclaimed)
+int runtime_multi_as_rounds(swap_storage_t* st, u32 rounds,
+                            u32* out_reclaimed)
 {
     if (out_reclaimed != nullptr) *out_reclaimed = 0;
     if (st == nullptr) return -EINVAL;
-    constexpr uint32_t kN = 2;
-    constexpr uint32_t kPages = 2;
-    const uint64_t vbase = 0x400000;
+    constexpr u32 kN = 2;
+    constexpr u32 kPages = 2;
+    const u64 vbase = 0x400000;
     content_host_t* h = nullptr;
     int rc = ummu_host_zero_create(kPages * kPage, &h);
     if (rc != 0 || h == nullptr) return rc != 0 ? rc : -ENOMEM;
@@ -628,7 +628,7 @@ int runtime_multi_as_rounds(swap_storage_t* st, uint32_t rounds,
     process_vm_table vm[kN];
     ummu_interval_t* iv[kN] = {};
 
-    for (uint32_t i = 0; i < kN; ++i) {
+    for (u32 i = 0; i < kN; ++i) {
         as[i] = new AddressSpace();
         if (as[i] == nullptr) { rc = -ENOMEM; goto cleanup; }
         rc = as[i]->second_stage_init();
@@ -641,11 +641,11 @@ int runtime_multi_as_rounds(swap_storage_t* st, uint32_t rounds,
         if (rc != 0) goto cleanup;
     }
 
-    for (uint32_t round = 0; round < rounds; ++round) {
+    for (u32 round = 0; round < rounds; ++round) {
         /* 两个 AS 都建立映射（已 resident；若上轮未清干净此处也能发现）。 */
-        for (uint32_t i = 0; i < kN; ++i) {
-            for (uint32_t p = 0; p < kPages; ++p) {
-                const uint64_t va = vbase + static_cast<uint64_t>(p) * kPage;
+        for (u32 i = 0; i < kN; ++i) {
+            for (u32 p = 0; p < kPages; ++p) {
+                const u64 va = vbase + static_cast<u64>(p) * kPage;
                 ummu_faultin_req req{};
                 req.as = as[i];
                 req.host = h;
@@ -666,21 +666,21 @@ int runtime_multi_as_rounds(swap_storage_t* st, uint32_t rounds,
             }
         }
 
-        uint32_t sums[kPages] = {};
-        for (uint32_t p = 0; p < kPages; ++p) {
+        u32 sums[kPages] = {};
+        for (u32 p = 0; p < kPages; ++p) {
             chunk* c = nullptr;
             {
                 spinlock_interrupt_about_guard g(h->lock);
                 c = content_host_tree(h)->pages.find(
-                    static_cast<uint64_t>(p) * kPage);
+                    static_cast<u64>(p) * kPage);
                 if (c != nullptr) chunk_clear_accessed(c);
             }
             if (c == nullptr || c->state() != ummu::chunk_state::resident)
                 { rc = -EIO; goto cleanup; }
-            uint8_t* frame = reinterpret_cast<uint8_t*>(
+            u8* frame = reinterpret_cast<u8*>(
                 static_cast<uintptr_t>(PHYACC_VA(c->real_address)));
             fill_runtime_pattern(frame,
-                static_cast<uint8_t>(0x40 + round * 3 + p));
+                static_cast<u8>(0x40 + round * 3 + p));
             sums[p] = page_checksum(frame);
         }
 
@@ -693,9 +693,9 @@ int runtime_multi_as_rounds(swap_storage_t* st, uint32_t rounds,
         if (out_reclaimed != nullptr) *out_reclaimed += res.reclaimed_pages;
 
         /* 两个 AS 的 PTE 必须都被 unmap-first 清除，chunk 转 SWAPPED。 */
-        for (uint32_t i = 0; i < kN; ++i) {
-            for (uint32_t p = 0; p < kPages; ++p) {
-                const uint64_t va = vbase + static_cast<uint64_t>(p) * kPage;
+        for (u32 i = 0; i < kN; ++i) {
+            for (u32 p = 0; p < kPages; ++p) {
+                const u64 va = vbase + static_cast<u64>(p) * kPage;
                 phyaddr_t pa = 0;
                 if (as[i]->vaddr_to_paddr(va, &pa) == 0) {
                     rc = -EIO;
@@ -703,12 +703,12 @@ int runtime_multi_as_rounds(swap_storage_t* st, uint32_t rounds,
                 }
             }
         }
-        for (uint32_t p = 0; p < kPages; ++p) {
+        for (u32 p = 0; p < kPages; ++p) {
             chunk* c = nullptr;
             {
                 spinlock_interrupt_about_guard g(h->lock);
                 c = content_host_tree(h)->pages.find(
-                    static_cast<uint64_t>(p) * kPage);
+                    static_cast<u64>(p) * kPage);
             }
             if (c == nullptr || c->state() != ummu::chunk_state::swapped ||
                 c->map_count != 0) {
@@ -717,10 +717,10 @@ int runtime_multi_as_rounds(swap_storage_t* st, uint32_t rounds,
             }
         }
 
-        const uint64_t in0 = st->swap_in_pages();
-        for (uint32_t i = 0; i < kN; ++i) {
-            for (uint32_t p = 0; p < kPages; ++p) {
-                const uint64_t va = vbase + static_cast<uint64_t>(p) * kPage;
+        const u64 in0 = st->swap_in_pages();
+        for (u32 i = 0; i < kN; ++i) {
+            for (u32 p = 0; p < kPages; ++p) {
+                const u64 va = vbase + static_cast<u64>(p) * kPage;
                 ummu_faultin_req req{};
                 req.as = as[i];
                 req.host = h;
@@ -744,16 +744,16 @@ int runtime_multi_as_rounds(swap_storage_t* st, uint32_t rounds,
             rc = -EIO;
             goto cleanup;
         }
-        for (uint32_t p = 0; p < kPages; ++p) {
+        for (u32 p = 0; p < kPages; ++p) {
             chunk* c = nullptr;
             {
                 spinlock_interrupt_about_guard g(h->lock);
                 c = content_host_tree(h)->pages.find(
-                    static_cast<uint64_t>(p) * kPage);
+                    static_cast<u64>(p) * kPage);
             }
             if (c == nullptr || c->state() != ummu::chunk_state::resident)
                 { rc = -EIO; goto cleanup; }
-            const uint8_t* frame = reinterpret_cast<const uint8_t*>(
+            const u8* frame = reinterpret_cast<const u8*>(
                 static_cast<uintptr_t>(PHYACC_VA(c->real_address)));
             if (page_checksum(frame) != sums[p]) { rc = -EIO; goto cleanup; }
         }
@@ -761,7 +761,7 @@ int runtime_multi_as_rounds(swap_storage_t* st, uint32_t rounds,
     rc = 0;
 
 cleanup:
-    for (uint32_t i = 0; i < kN; ++i) {
+    for (u32 i = 0; i < kN; ++i) {
         if (iv[i] != nullptr) {
             (void)ummu_unbind_all(iv[i]);
             (void)ummu_interval_destroy(iv[i]);
@@ -780,8 +780,8 @@ cleanup:
 /* 共享 tmpfs 页多 AS 并发换入：每轮写新数据 → 两 AS 映射(PTE) → 换出 →
  * 两 kthread island 在各自 AS 上并发 fault 同一页（单 latch 换入，另一 island
  * 真睡 page_wait）→ 数据校验和一致 + swap_in 只增 1；重复多轮。 */
-int runtime_shared_tmpfs_rounds(swap_storage_t* st, uint32_t rounds,
-                                uint32_t* out_ok_rounds)
+int runtime_shared_tmpfs_rounds(swap_storage_t* st, u32 rounds,
+                                u32* out_ok_rounds)
 {
     if (out_ok_rounds != nullptr) *out_ok_rounds = 0;
     if (st == nullptr) return -EINVAL;
@@ -810,9 +810,9 @@ int runtime_shared_tmpfs_rounds(swap_storage_t* st, uint32_t rounds,
     AddressSpace* as[2] = {};
     process_vm_table vm[2];
     ummu_interval_t* iv[2] = {};
-    const uint64_t vbase[2] = { 0x800000, 0x900000 };
+    const u64 vbase[2] = { 0x800000, 0x900000 };
 
-    for (uint32_t i = 0; i < 2; ++i) {
+    for (u32 i = 0; i < 2; ++i) {
         as[i] = new AddressSpace();
         if (as[i] == nullptr) { rc = -ENOMEM; goto cleanup; }
         rc = as[i]->second_stage_init();
@@ -825,17 +825,17 @@ int runtime_shared_tmpfs_rounds(swap_storage_t* st, uint32_t rounds,
         if (rc != 0) goto cleanup;
     }
 
-    for (uint32_t round = 0; round < rounds; ++round) {
+    for (u32 round = 0; round < rounds; ++round) {
         fill_runtime_pattern(g_rt_src_page,
-                             static_cast<uint8_t>(0x60 + round * 5));
-        const uint32_t sum = page_checksum(g_rt_src_page);
-        int64_t wr = tmpfs_pages_write(ino, 0, g_rt_src_page, kPage);
-        if (wr != static_cast<int64_t>(kPage)) {
+                             static_cast<u8>(0x60 + round * 5));
+        const u32 sum = page_checksum(g_rt_src_page);
+        i64 wr = tmpfs_pages_write(ino, 0, g_rt_src_page, kPage);
+        if (wr != static_cast<i64>(kPage)) {
             rc = wr < 0 ? static_cast<int>(wr) : -EIO;
             goto cleanup;
         }
         /* 两个 AS 都先建立 PTE（resident），验证多 AS 映射共享页。 */
-        for (uint32_t i = 0; i < 2; ++i) {
+        for (u32 i = 0; i < 2; ++i) {
             ummu_faultin_req req{};
             req.as = as[i];
             req.host = &ino->host;
@@ -871,7 +871,7 @@ int runtime_shared_tmpfs_rounds(swap_storage_t* st, uint32_t rounds,
             goto cleanup;
         }
         /* 共享 tmpfs 页换出后两 AS PTE 必须清除、chunk SWAPPED。 */
-        for (uint32_t i = 0; i < 2; ++i) {
+        for (u32 i = 0; i < 2; ++i) {
             phyaddr_t pa = 0;
             if (as[i]->vaddr_to_paddr(vbase[i], &pa) == 0) {
                 rc = -EIO;
@@ -897,26 +897,26 @@ int runtime_shared_tmpfs_rounds(swap_storage_t* st, uint32_t rounds,
         c->bad = 0;
         c->expected_sum = sum;
         c->prot = runtime_prot();
-        for (uint32_t i = 0; i < 2; ++i) {
+        for (u32 i = 0; i < 2; ++i) {
             c->as[i] = as[i];
             c->iv[i] = iv[i];
             c->vbase[i] = vbase[i];
         }
 
-        const uint64_t in0 = st->swap_in_pages();
-        uint64_t tids[2] = { INVALID_TID, INVALID_TID };
-        uint32_t spawned = 0;
+        const u64 in0 = st->swap_in_pages();
+        u64 tids[2] = { INVALID_TID, INVALID_TID };
+        u32 spawned = 0;
         bool spawn_failed = false;
-        const uint32_t ncpu = logical_processor_count ? logical_processor_count : 1;
-        for (uint32_t i = 0; i < 2; ++i) {
+        const u32 ncpu = logical_processor_count ? logical_processor_count : 1;
+        for (u32 i = 0; i < 2; ++i) {
             kthread_creating_package pkg{};
-            pkg.func_raw = reinterpret_cast<uint64_t>(&rt_shared_worker);
-            pkg.args[0] = static_cast<uint64_t>(i);
+            pkg.func_raw = reinterpret_cast<u64>(&rt_shared_worker);
+            pkg.args[0] = static_cast<u64>(i);
             pkg.launch_pid = i % ncpu;
             pkg.name = "swap6_shared";
             pkg.launch_flags = Scheduler::LAUNCH_PREEMPT;
             int src = 0;
-            const uint64_t tid = creat_kthread(&pkg, &src);
+            const u64 tid = creat_kthread(&pkg, &src);
             if (tid == INVALID_TID || src < 0) {
                 spawn_failed = true;
                 break;
@@ -925,7 +925,7 @@ int runtime_shared_tmpfs_rounds(swap_storage_t* st, uint32_t rounds,
         }
         if (spawn_failed) {
             __atomic_store_n(&c->go, 1u, __ATOMIC_RELEASE);
-            for (uint32_t i = 0; i < spawned; ++i)
+            for (u32 i = 0; i < spawned; ++i)
                 (void)rt_join_kthread(tids[i]);
             rc = -EIO;
             goto cleanup;
@@ -936,13 +936,13 @@ int runtime_shared_tmpfs_rounds(swap_storage_t* st, uint32_t rounds,
         }
         if (__atomic_load_n(&c->ready, __ATOMIC_ACQUIRE) < 2) {
             __atomic_store_n(&c->go, 1u, __ATOMIC_RELEASE);
-            for (uint32_t i = 0; i < 2; ++i) (void)rt_join_kthread(tids[i]);
+            for (u32 i = 0; i < 2; ++i) (void)rt_join_kthread(tids[i]);
             rc = -EIO;
             goto cleanup;
         }
         __atomic_store_n(&c->go, 1u, __ATOMIC_RELEASE);
         bool joined = true;
-        for (uint32_t i = 0; i < 2; ++i) {
+        for (u32 i = 0; i < 2; ++i) {
             if (!rt_join_kthread(tids[i])) joined = false;
         }
         if (!joined || __atomic_load_n(&c->ok, __ATOMIC_ACQUIRE) != 2 ||
@@ -955,7 +955,7 @@ int runtime_shared_tmpfs_rounds(swap_storage_t* st, uint32_t rounds,
             rc = -EIO;
             goto cleanup;
         }
-        for (uint32_t i = 0; i < 2; ++i) {
+        for (u32 i = 0; i < 2; ++i) {
             phyaddr_t pa = 0;
             if (as[i]->vaddr_to_paddr(vbase[i], &pa) != 0) {
                 rc = -EIO;
@@ -969,7 +969,7 @@ int runtime_shared_tmpfs_rounds(swap_storage_t* st, uint32_t rounds,
                 rc = -EIO;
                 goto cleanup;
             }
-            const uint8_t* frame = reinterpret_cast<const uint8_t*>(
+            const u8* frame = reinterpret_cast<const u8*>(
                 static_cast<uintptr_t>(PHYACC_VA(ch->real_address)));
             if (page_checksum(frame) != sum) {
                 rc = -EIO;
@@ -981,7 +981,7 @@ int runtime_shared_tmpfs_rounds(swap_storage_t* st, uint32_t rounds,
     rc = 0;
 
 cleanup:
-    for (uint32_t i = 0; i < 2; ++i) {
+    for (u32 i = 0; i < 2; ++i) {
         if (iv[i] != nullptr) {
             (void)ummu_unbind_all(iv[i]);
             (void)ummu_interval_destroy(iv[i]);
@@ -1014,21 +1014,21 @@ int runtime_swapin_all_swapped()
 {
     ummu_tree_cursor cur{};
     ummu_tree_cursor_reset(&cur);
-    for (uint32_t guard = 0; guard < 256; ++guard) {
+    for (u32 guard = 0; guard < 256; ++guard) {
         content_host_t* hosts[8] = {};
-        uint32_t n = 0;
+        u32 n = 0;
         bool done = false;
         const int src = ummu_tree_registry_scan(&cur, hosts, 8, &n, &done);
         if (src < 0) return src;
-        for (uint32_t i = 0; i < n; ++i) {
+        for (u32 i = 0; i < n; ++i) {
             content_host_t* h = hosts[i];
             content_tree* tree = content_host_tree(h);
-            for (uint32_t batch = 0; batch < 32; ++batch) {
-                uint64_t offs[16] = {};
-                uint32_t cnt = 0;
+            for (u32 batch = 0; batch < 32; ++batch) {
+                u64 offs[16] = {};
+                u32 cnt = 0;
                 {
                     spinlock_interrupt_about_guard g(h->lock);
-                    tree->pages.for_each([&](uint64_t off, chunk& c) {
+                    tree->pages.for_each([&](u64 off, chunk& c) {
                         if (cnt >= 16) return false;
                         if (c.state() == ummu::chunk_state::swapped &&
                             !chunk_is_busy(c)) {
@@ -1038,8 +1038,8 @@ int runtime_swapin_all_swapped()
                     });
                 }
                 if (cnt == 0) break;
-                uint32_t progressed = 0;
-                for (uint32_t k = 0; k < cnt; ++k) {
+                u32 progressed = 0;
+                for (u32 k = 0; k < cnt; ++k) {
                     if (h->ops == nullptr ||
                         h->ops->chunk_load_or_found == nullptr)
                         continue;
@@ -1076,13 +1076,13 @@ int runtime_kswapd_low_pressure(exec_log_slice& out)
     swap_storage_t* frag_st = nullptr;
     swap_storage_t* active = nullptr;
     vm_watermark_config orig{};
-    uint8_t old_order = 0;
-    constexpr uint32_t kHostPages = 8;
+    u8 old_order = 0;
+    constexpr u32 kHostPages = 8;
     content_host_t* h = nullptr;
-    uint32_t sums[kHostPages] = {};
-    uint64_t free_base = 0;
-    uint64_t low = 0;
-    uint64_t high = 0;
+    u32 sums[kHostPages] = {};
+    u64 free_base = 0;
+    u64 low = 0;
+    u64 high = 0;
     kswapd_stats st_before{};
     kswapd_stats st_idle{};
     kswapd_stats st_after{};
@@ -1090,9 +1090,9 @@ int runtime_kswapd_low_pressure(exec_log_slice& out)
     vm_stat_snapshot vm_after{};
     phyaddr_t dummy[2] = {0, 0};
     bool reached = false;
-    uint64_t steal_delta = 0;
-    uint64_t out_delta = 0;
-    uint32_t swapped_before = 0;
+    u64 steal_delta = 0;
+    u64 out_delta = 0;
+    u32 swapped_before = 0;
 
     active = find_active_storage();
     if (active == nullptr) {
@@ -1113,7 +1113,7 @@ int runtime_kswapd_low_pressure(exec_log_slice& out)
         out.print(klog::level::ERROR, "kswapdtest: start failed rc=%d\n", rc);
         goto cleanup;
     }
-    for (uint32_t i = 0; i < 1000 && !kswapd_running(); ++i)
+    for (u32 i = 0; i < 1000 && !kswapd_running(); ++i)
         kthread_sleep_hres(1000);
     if (!kswapd_running()) {
         out.print(klog::level::ERROR, "kswapdtest: kswapd not running\n");
@@ -1131,16 +1131,16 @@ int runtime_kswapd_low_pressure(exec_log_slice& out)
         rc = rc != 0 ? rc : -ENOMEM;
         goto cleanup_all;
     }
-    for (uint32_t i = 0; i < kHostPages; ++i) {
+    for (u32 i = 0; i < kHostPages; ++i) {
         chunk* c = nullptr;
         rc = h->ops->chunk_load_or_found(h, i * kPage, &c);
         if (rc != 0 || c == nullptr) {
             rc = rc != 0 ? rc : -EIO;
             goto cleanup_all;
         }
-        uint8_t* p = reinterpret_cast<uint8_t*>(
+        u8* p = reinterpret_cast<u8*>(
             static_cast<uintptr_t>(PHYACC_VA(c->real_address)));
-        fill_runtime_pattern(p, static_cast<uint8_t>(0x71 + i));
+        fill_runtime_pattern(p, static_cast<u8>(0x71 + i));
         sums[i] = page_checksum(p);
         ummu_chunk_put(h, c, 0);
         {
@@ -1173,7 +1173,7 @@ int runtime_kswapd_low_pressure(exec_log_slice& out)
     }
 
     /* 两次真实 FPA alloc 把 free 推到 low；第二次 alloc 的 notify 唤醒 kswapd。 */
-    for (uint32_t i = 0; i < 2; ++i) {
+    for (u32 i = 0; i < 2; ++i) {
         rc = FreePagesAllocator::alloc(kPage, BUDDY_ALLOC_EXACT,
                                        page_state_t::kernel_pinned, &dummy[i]);
         if (rc < 0 || dummy[i] == 0) {
@@ -1182,7 +1182,7 @@ int runtime_kswapd_low_pressure(exec_log_slice& out)
         }
     }
 
-    for (uint32_t i = 0; i < 10000; ++i) {
+    for (u32 i = 0; i < 10000; ++i) {
         if (FreePagesAllocator::get_free_pages() >= high) {
             reached = true;
             break;
@@ -1234,7 +1234,7 @@ int runtime_kswapd_low_pressure(exec_log_slice& out)
     vm_pressure_test_set_watermarks(orig.low_pages, orig.high_pages);
 
     /* 校验我们的 8 页：被 kswapd 换出的页触发真实被动换入并校验数据。 */
-    for (uint32_t i = 0; i < kHostPages; ++i) {
+    for (u32 i = 0; i < kHostPages; ++i) {
         {
             spinlock_interrupt_about_guard g(h->lock);
             chunk* c = content_host_tree(h)->pages.find(i * kPage);
@@ -1242,14 +1242,14 @@ int runtime_kswapd_low_pressure(exec_log_slice& out)
                 ++swapped_before;
         }
     }
-    for (uint32_t i = 0; i < kHostPages; ++i) {
+    for (u32 i = 0; i < kHostPages; ++i) {
         chunk* c = nullptr;
         rc = h->ops->chunk_load_or_found(h, i * kPage, &c);
         if (rc != 0 || c == nullptr) {
             rc = rc != 0 ? rc : -EIO;
             goto cleanup_all;
         }
-        const uint8_t* p = reinterpret_cast<const uint8_t*>(
+        const u8* p = reinterpret_cast<const u8*>(
             static_cast<uintptr_t>(PHYACC_VA(c->real_address)));
         if (page_checksum(p) != sums[i]) {
             ummu_chunk_put(h, c, 0);
@@ -1272,11 +1272,11 @@ int runtime_kswapd_low_pressure(exec_log_slice& out)
         }
     } else {
         /* kswapd 选了别的树：本窗口仍显式验证一次 swapout/换入的 pswpin 更新。 */
-        for (uint32_t round = 0; round < 4; ++round) {
+        for (u32 round = 0; round < 4; ++round) {
             {
                 spinlock_interrupt_about_guard g(h->lock);
                 content_tree* tree = content_host_tree(h);
-                tree->pages.for_each([&](uint64_t, chunk& c) {
+                tree->pages.for_each([&](u64, chunk& c) {
                     chunk_clear_accessed(&c);
                     return true;
                 });
@@ -1285,14 +1285,14 @@ int runtime_kswapd_low_pressure(exec_log_slice& out)
             const int wrc = h->ops->mem_wiring(h, 1, &wr);
             if (wrc == 0 && wr.reclaimed_pages == 1) break;
         }
-        for (uint32_t i = 0; i < kHostPages; ++i) {
+        for (u32 i = 0; i < kHostPages; ++i) {
             chunk* c = nullptr;
             rc = h->ops->chunk_load_or_found(h, i * kPage, &c);
             if (rc != 0 || c == nullptr) {
                 rc = rc != 0 ? rc : -EIO;
                 goto cleanup_all;
             }
-            const uint8_t* p = reinterpret_cast<const uint8_t*>(
+            const u8* p = reinterpret_cast<const u8*>(
                 static_cast<uintptr_t>(PHYACC_VA(c->real_address)));
             if (page_checksum(p) != sums[i]) {
                 ummu_chunk_put(h, c, 0);
@@ -1325,7 +1325,7 @@ int runtime_kswapd_low_pressure(exec_log_slice& out)
     rc = 0;
 
 cleanup_all:
-    for (uint32_t i = 0; i < 2; ++i) {
+    for (u32 i = 0; i < 2; ++i) {
         if (dummy[i] != 0) {
             (void)FreePagesAllocator::free(dummy[i], kPage, true);
             dummy[i] = 0;
@@ -1355,16 +1355,16 @@ cleanup:
  *   · 并发读写 vs 持续换出/换入竞态（不丢写、校验和一致、无死锁）
  * ════════════════════════════════════════════════════════════════════════ */
 
-struct stress_frag_spec { uint32_t base_page; uint32_t pages; };
+struct stress_frag_spec { u32 base_page; u32 pages; };
 /* 与宿主阶段8/阶段3 夹具同构的碎片化布局：乱序、大小不一，共 50 页。 */
 constexpr stress_frag_spec kStressFragSpecs[] = {
     {52, 5}, {0, 1}, {80, 4}, {20, 7}, {4, 3}, {68, 8},
     {30, 4}, {9, 5}, {61, 3}, {16, 2}, {48, 2}, {37, 6},
 };
-constexpr uint32_t kStressFragCount =
+constexpr u32 kStressFragCount =
     sizeof(kStressFragSpecs) / sizeof(kStressFragSpecs[0]);
-constexpr uint32_t kStressSlotsTotal = 50;
-constexpr uint32_t kStressSlotsUsable = 49;
+constexpr u32 kStressSlotsTotal = 50;
+constexpr u32 kStressSlotsUsable = 49;
 
 int make_stress_frag_storage(ram_gendisk* disk, kblk::block_device* win,
                              swap_storage_t** out)
@@ -1375,7 +1375,7 @@ int make_stress_frag_storage(ram_gendisk* disk, kblk::block_device* win,
     swap_storage_t* st = new swap_storage_t();
     if (st == nullptr) return -ENOMEM;
     Ktemplats::list_doubly<swap_interval_t> l;
-    for (uint32_t i = 0; i < kStressFragCount; ++i) {
+    for (u32 i = 0; i < kStressFragCount; ++i) {
         swap_interval_t iv{};
         iv.blk = win;
         iv.pages_count = kStressFragSpecs[i].pages;
@@ -1421,7 +1421,7 @@ int runtime_stress_mixed(swap_storage_t* st, ram_gendisk* disk,
     inode_t* tino = nullptr;
     content_host_t* ah = nullptr;
     inode_t* bino = nullptr;
-    uint32_t rdev = 0;
+    u32 rdev = 0;
 
     view = vfs_view_create();
     {
@@ -1447,19 +1447,19 @@ int runtime_stress_mixed(swap_storage_t* st, ram_gendisk* disk,
     S8_REQUIRE(rc == 0 && bino != nullptr, rc != 0 ? rc : -EIO,
                "mixed bdev lookup");
 
-    static uint8_t wbuf[kPage];
-    static uint8_t rbuf[kPage];
-    for (uint32_t round = 0; round < 3; ++round) {
+    static u8 wbuf[kPage];
+    static u8 rbuf[kPage];
+    for (u32 round = 0; round < 3; ++round) {
         /* anon 4 页 */
-        for (uint32_t i = 0; i < 4; ++i) {
+        for (u32 i = 0; i < 4; ++i) {
             chunk* c = nullptr;
             rc = ah->ops->chunk_load_or_found(ah, i * kPage, &c);
             S8_REQUIRE(rc == 0 && c != nullptr, rc != 0 ? rc : -EIO,
                        "mixed anon load");
-            uint8_t* p = reinterpret_cast<uint8_t*>(
+            u8* p = reinterpret_cast<u8*>(
                 static_cast<uintptr_t>(PHYACC_VA(c->real_address)));
             fill_runtime_pattern(p,
-                static_cast<uint8_t>(0x10 + round * 13 + i));
+                static_cast<u8>(0x10 + round * 13 + i));
             ummu_chunk_put(ah, c, 0);
             chunk* live = nullptr;
             {
@@ -1469,11 +1469,11 @@ int runtime_stress_mixed(swap_storage_t* st, ram_gendisk* disk,
             }
         }
         /* tmpfs 4 页 */
-        for (uint32_t i = 0; i < 4; ++i) {
+        for (u32 i = 0; i < 4; ++i) {
             fill_runtime_pattern(rbuf,
-                static_cast<uint8_t>(0x50 + round * 11 + i));
-            int64_t wr = tmpfs_pages_write(tino, i * kPage, rbuf, kPage);
-            S8_REQUIRE(wr == static_cast<int64_t>(kPage),
+                static_cast<u8>(0x50 + round * 11 + i));
+            i64 wr = tmpfs_pages_write(tino, i * kPage, rbuf, kPage);
+            S8_REQUIRE(wr == static_cast<i64>(kPage),
                        wr < 0 ? static_cast<int>(wr) : -EIO,
                        "mixed tmpfs write");
             {
@@ -1484,13 +1484,13 @@ int runtime_stress_mixed(swap_storage_t* st, ram_gendisk* disk,
             }
         }
         /* bdev 8 页：0..3 clean（背衬预置），4..7 dirty */
-        for (uint32_t i = 0; i < 4; ++i) {
-            uint8_t* dp = reinterpret_cast<uint8_t*>(
+        for (u32 i = 0; i < 4; ++i) {
+            u8* dp = reinterpret_cast<u8*>(
                 static_cast<uintptr_t>(PHYACC_VA(disk->pages[96 + i])));
             fill_runtime_pattern(dp,
-                static_cast<uint8_t>(0x80 + round * 7 + i));
+                static_cast<u8>(0x80 + round * 7 + i));
         }
-        for (uint32_t i = 0; i < 8; ++i) {
+        for (u32 i = 0; i < 8; ++i) {
             chunk* c = nullptr;
             rc = bino->host.ops->chunk_load_or_found(&bino->host,
                                                      i * kPage, &c);
@@ -1498,15 +1498,15 @@ int runtime_stress_mixed(swap_storage_t* st, ram_gendisk* disk,
                        "mixed bdev load");
             ummu_chunk_put(&bino->host, c, 0);
         }
-        for (uint32_t i = 4; i < 8; ++i) {
+        for (u32 i = 4; i < 8; ++i) {
             fill_runtime_pattern(wbuf,
-                static_cast<uint8_t>(0xC0 + round * 5 + i));
-            int64_t wr = bdev_write(bino, i * kPage, wbuf, kPage);
-            S8_REQUIRE(wr == static_cast<int64_t>(kPage),
+                static_cast<u8>(0xC0 + round * 5 + i));
+            i64 wr = bdev_write(bino, i * kPage, wbuf, kPage);
+            S8_REQUIRE(wr == static_cast<i64>(kPage),
                        wr < 0 ? static_cast<int>(wr) : -EIO,
                        "mixed bdev dirty write");
         }
-        for (uint32_t i = 0; i < 8; ++i) {
+        for (u32 i = 0; i < 8; ++i) {
             spinlock_interrupt_about_guard g(bino->host.lock);
             chunk* live = content_host_tree(&bino->host)->pages.find(
                 i * kPage);
@@ -1520,9 +1520,9 @@ int runtime_stress_mixed(swap_storage_t* st, ram_gendisk* disk,
 
         vm_stat_snapshot v0{};
         vm_stat_snapshot_read(&v0);
-        const uint64_t out0 = st->swap_out_pages();
-        const uint64_t sw0 = st->swapped_chunks();
-        const uint64_t free0 = st->free_slots();
+        const u64 out0 = st->swap_out_pages();
+        const u64 sw0 = st->swapped_chunks();
+        const u64 free0 = st->free_slots();
 
         content_mem_wiring_result ares{};
         content_mem_wiring_result tres{};
@@ -1545,7 +1545,7 @@ int runtime_stress_mixed(swap_storage_t* st, ram_gendisk* disk,
                    content_host_tree(&tino->host)->pages.nr_entries() == 4 &&
                    content_host_tree(&bino->host)->pages.nr_entries() == 0,
                    -EIO, "mixed bdev dropped, anon/tmpfs kept swapped");
-        for (uint32_t i = 0; i < 4; ++i) {
+        for (u32 i = 0; i < 4; ++i) {
             chunk* c = nullptr;
             {
                 spinlock_interrupt_about_guard g(ah->lock);
@@ -1571,55 +1571,55 @@ int runtime_stress_mixed(swap_storage_t* st, ram_gendisk* disk,
                    "mixed reconcile after reclaim");
 
         /* bdev 背衬校验 */
-        for (uint32_t i = 0; i < 8; ++i) {
-            uint8_t* dp = reinterpret_cast<uint8_t*>(
+        for (u32 i = 0; i < 8; ++i) {
+            u8* dp = reinterpret_cast<u8*>(
                 static_cast<uintptr_t>(PHYACC_VA(disk->pages[96 + i])));
             fill_runtime_pattern(wbuf, (i < 4)
-                ? static_cast<uint8_t>(0x80 + round * 7 + i)
-                : static_cast<uint8_t>(0xC0 + round * 5 + i));
+                ? static_cast<u8>(0x80 + round * 7 + i)
+                : static_cast<u8>(0xC0 + round * 5 + i));
             S8_REQUIRE(__builtin_memcmp(dp, wbuf, kPage) == 0,
                        -EIO, "mixed bdev backing data match");
         }
 
         /* 换入/重读校验 */
-        for (uint32_t i = 0; i < 4; ++i) {
+        for (u32 i = 0; i < 4; ++i) {
             chunk* c = nullptr;
             rc = ah->ops->chunk_load_or_found(ah, i * kPage, &c);
             S8_REQUIRE(rc == 0 && c != nullptr, rc != 0 ? rc : -EIO,
                        "mixed anon swapin");
-            const uint8_t* p = reinterpret_cast<const uint8_t*>(
+            const u8* p = reinterpret_cast<const u8*>(
                 static_cast<uintptr_t>(PHYACC_VA(c->real_address)));
             fill_runtime_pattern(wbuf,
-                static_cast<uint8_t>(0x10 + round * 13 + i));
+                static_cast<u8>(0x10 + round * 13 + i));
             S8_REQUIRE(__builtin_memcmp(p, wbuf, kPage) == 0,
                        -EIO, "mixed anon data after swapin");
             ummu_chunk_put(ah, c, 0);
         }
-        for (uint32_t i = 0; i < 4; ++i) {
+        for (u32 i = 0; i < 4; ++i) {
             chunk* c = nullptr;
             rc = tino->host.ops->chunk_load_or_found(&tino->host,
                                                      i * kPage, &c);
             S8_REQUIRE(rc == 0 && c != nullptr, rc != 0 ? rc : -EIO,
                        "mixed tmpfs swapin");
-            const uint8_t* p = reinterpret_cast<const uint8_t*>(
+            const u8* p = reinterpret_cast<const u8*>(
                 static_cast<uintptr_t>(PHYACC_VA(c->real_address)));
             fill_runtime_pattern(wbuf,
-                static_cast<uint8_t>(0x50 + round * 11 + i));
+                static_cast<u8>(0x50 + round * 11 + i));
             S8_REQUIRE(__builtin_memcmp(p, wbuf, kPage) == 0,
                        -EIO, "mixed tmpfs data after swapin");
             ummu_chunk_put(&tino->host, c, 0);
         }
-        for (uint32_t i = 0; i < 8; ++i) {
+        for (u32 i = 0; i < 8; ++i) {
             chunk* c = nullptr;
             rc = bino->host.ops->chunk_load_or_found(&bino->host,
                                                      i * kPage, &c);
             S8_REQUIRE(rc == 0 && c != nullptr, rc != 0 ? rc : -EIO,
                        "mixed bdev reload");
-            const uint8_t* p = reinterpret_cast<const uint8_t*>(
+            const u8* p = reinterpret_cast<const u8*>(
                 static_cast<uintptr_t>(PHYACC_VA(c->real_address)));
             fill_runtime_pattern(wbuf, (i < 4)
-                ? static_cast<uint8_t>(0x80 + round * 7 + i)
-                : static_cast<uint8_t>(0xC0 + round * 5 + i));
+                ? static_cast<u8>(0x80 + round * 7 + i)
+                : static_cast<u8>(0xC0 + round * 5 + i));
             S8_REQUIRE(__builtin_memcmp(p, wbuf, kPage) == 0,
                        -EIO, "mixed bdev data after reload");
             ummu_chunk_put(&bino->host, c, 0);
@@ -1658,22 +1658,22 @@ cleanup:
 int runtime_stress_slot_exhaustion(swap_storage_t* st, exec_log_slice& out)
 {
     int rc = 0;
-    constexpr uint32_t kPages = 56;
+    constexpr u32 kPages = 56;
     content_host_t* h = nullptr;
-    static uint32_t sums[kPages];
+    static u32 sums[kPages];
 
     rc = ummu_host_zero_create(kPages * kPage, &h);
     {
     S8_REQUIRE(rc == 0 && h != nullptr, rc != 0 ? rc : -ENOMEM,
                "slot anon host create");
-    for (uint32_t i = 0; i < kPages; ++i) {
+    for (u32 i = 0; i < kPages; ++i) {
         chunk* c = nullptr;
         rc = h->ops->chunk_load_or_found(h, i * kPage, &c);
         S8_REQUIRE(rc == 0 && c != nullptr, rc != 0 ? rc : -EIO,
                    "slot anon load");
-        uint8_t* p = reinterpret_cast<uint8_t*>(
+        u8* p = reinterpret_cast<u8*>(
             static_cast<uintptr_t>(PHYACC_VA(c->real_address)));
-        fill_runtime_pattern(p, static_cast<uint8_t>(0x31 + i));
+        fill_runtime_pattern(p, static_cast<u8>(0x31 + i));
         sums[i] = page_checksum(p);
         ummu_chunk_put(h, c, 0);
         {
@@ -1684,22 +1684,22 @@ int runtime_stress_slot_exhaustion(swap_storage_t* st, exec_log_slice& out)
     }
     S8_REQUIRE(st->free_slots() >= kStressSlotsUsable,
                -EIO, "slot storage has usable capacity");
-    const uint64_t free_initial = st->free_slots();
-    const uint64_t sw0 = st->swapped_chunks();
+    const u64 free_initial = st->free_slots();
+    const u64 sw0 = st->swapped_chunks();
     vm_stat_snapshot v0{};
     vm_stat_snapshot_read(&v0);
 
     content_mem_wiring_result r1{};
     const int wrc1 = h->ops->mem_wiring(h, 64, &r1);
     S8_REQUIRE(wrc1 == -ENOMEM &&
-               r1.reclaimed_pages == static_cast<uint32_t>(free_initial) &&
+               r1.reclaimed_pages == static_cast<u32>(free_initial) &&
                free_initial == kStressSlotsUsable,
                wrc1 < 0 ? wrc1 : -EIO, "slot exhaustion swapout boundary");
     S8_REQUIRE(st->free_slots() == 0 &&
                st->swapped_chunks() - sw0 == kStressSlotsUsable,
                -EIO, "slot storage exhausted counters");
-    uint32_t swapped = 0, resident = 0;
-    for (uint32_t i = 0; i < kPages; ++i) {
+    u32 swapped = 0, resident = 0;
+    for (u32 i = 0; i < kPages; ++i) {
         chunk* c = nullptr;
         {
             spinlock_interrupt_about_guard g(h->lock);
@@ -1734,14 +1734,14 @@ int runtime_stress_slot_exhaustion(swap_storage_t* st, exec_log_slice& out)
                "slot reconcile exhausted");
 
     /* 剩余 resident 页数据仍完好 */
-    for (uint32_t i = 0; i < kPages; ++i) {
+    for (u32 i = 0; i < kPages; ++i) {
         chunk* c = nullptr;
         {
             spinlock_interrupt_about_guard g(h->lock);
             c = content_host_tree(h)->pages.find(i * kPage);
         }
         if (c != nullptr && c->state() == ummu::chunk_state::resident) {
-            const uint8_t* p = reinterpret_cast<const uint8_t*>(
+            const u8* p = reinterpret_cast<const u8*>(
                 static_cast<uintptr_t>(PHYACC_VA(c->real_address)));
             S8_REQUIRE(page_checksum(p) == sums[i], -EIO,
                        "slot resident data intact");
@@ -1765,19 +1765,19 @@ int runtime_stress_slot_exhaustion(swap_storage_t* st, exec_log_slice& out)
                "slot reconcile after retry");
 
     /* 换入 3 页还槽 → 回收恢复，恰好用掉 3 槽 */
-    for (uint32_t i = 0; i < 3; ++i) {
+    for (u32 i = 0; i < 3; ++i) {
         chunk* c = nullptr;
         rc = h->ops->chunk_load_or_found(h, i * kPage, &c);
         S8_REQUIRE(rc == 0 && c != nullptr, rc != 0 ? rc : -EIO,
                    "slot swapin to free slots");
-        const uint8_t* p = reinterpret_cast<const uint8_t*>(
+        const u8* p = reinterpret_cast<const u8*>(
             static_cast<uintptr_t>(PHYACC_VA(c->real_address)));
         S8_REQUIRE(page_checksum(p) == sums[i], -EIO,
                    "slot swapin data match");
         ummu_chunk_put(h, c, 0);
     }
     S8_REQUIRE(st->free_slots() == 3, -EIO, "slot free_slots 3");
-    for (uint32_t i = 0; i < kPages; ++i) {
+    for (u32 i = 0; i < kPages; ++i) {
         spinlock_interrupt_about_guard g(h->lock);
         chunk* live = content_host_tree(h)->pages.find(i * kPage);
         if (live != nullptr) chunk_clear_accessed(live);
@@ -1794,12 +1794,12 @@ int runtime_stress_slot_exhaustion(swap_storage_t* st, exec_log_slice& out)
                "slot reconcile resumed");
 
     /* 全部换入校验和一致（清理） */
-    for (uint32_t i = 0; i < kPages; ++i) {
+    for (u32 i = 0; i < kPages; ++i) {
         chunk* c = nullptr;
         rc = h->ops->chunk_load_or_found(h, i * kPage, &c);
         S8_REQUIRE(rc == 0 && c != nullptr, rc != 0 ? rc : -EIO,
                    "slot final swapin");
-        const uint8_t* p = reinterpret_cast<const uint8_t*>(
+        const u8* p = reinterpret_cast<const u8*>(
             static_cast<uintptr_t>(PHYACC_VA(c->real_address)));
         S8_REQUIRE(page_checksum(p) == sums[i], -EIO,
                    "slot final data match");
@@ -1828,8 +1828,8 @@ int runtime_stress_borrow(swap_storage_t* st, exec_log_slice& out)
     content_host_t* ph = nullptr;
     AddressSpace* as = nullptr;
     ummu_interval_t* iv = nullptr;
-    static uint8_t pat[4][kPage];
-    static uint8_t rbuf[kPage];
+    static u8 pat[4][kPage];
+    static u8 rbuf[kPage];
 
     view = vfs_view_create();
     {
@@ -1843,14 +1843,14 @@ int runtime_stress_borrow(swap_storage_t* st, exec_log_slice& out)
     S8_REQUIRE(rc == 0 && f != nullptr, rc != 0 ? rc : -EIO,
                "borrow create source");
     src = f->f_inode;
-    for (uint32_t i = 0; i < 4; ++i) {
-        fill_runtime_pattern(pat[i], static_cast<uint8_t>(0x17 + i * 9));
-        int64_t wr = tmpfs_pages_write(src, i * kPage, pat[i], kPage);
-        S8_REQUIRE(wr == static_cast<int64_t>(kPage),
+    for (u32 i = 0; i < 4; ++i) {
+        fill_runtime_pattern(pat[i], static_cast<u8>(0x17 + i * 9));
+        i64 wr = tmpfs_pages_write(src, i * kPage, pat[i], kPage);
+        S8_REQUIRE(wr == static_cast<i64>(kPage),
                    wr < 0 ? static_cast<int>(wr) : -EIO,
                    "borrow write source page");
     }
-    for (uint32_t i = 0; i < 4; ++i) {
+    for (u32 i = 0; i < 4; ++i) {
         spinlock_interrupt_about_guard g(src->host.lock);
         chunk* live = content_host_tree(&src->host)->pages.find(i * kPage);
         if (live != nullptr) chunk_clear_accessed(live);
@@ -1865,7 +1865,7 @@ int runtime_stress_borrow(swap_storage_t* st, exec_log_slice& out)
     S8_REQUIRE(rc == 0, rc, "borrow AS init");
     process_vm_table vm{};
     vm.address_space = as;
-    const uint64_t vbase = 0x600000;
+    const u64 vbase = 0x600000;
     rc = ummu_interval_create(vbase, 1, runtime_ro_prot(), &iv);
     S8_REQUIRE(rc == 0 && iv != nullptr, rc != 0 ? rc : -ENOMEM,
                "borrow interval create");
@@ -1902,7 +1902,7 @@ int runtime_stress_borrow(swap_storage_t* st, exec_log_slice& out)
     phyaddr_t pa_chk = 0;
     S8_REQUIRE(as->vaddr_to_paddr(vbase, &pa_chk) == 0,
                -EIO, "borrow alias PTE present");
-    for (uint32_t i = 0; i < 4; ++i) {
+    for (u32 i = 0; i < 4; ++i) {
         spinlock_interrupt_about_guard g(src->host.lock);
         chunk* live = content_host_tree(&src->host)->pages.find(i * kPage);
         if (live != nullptr) chunk_clear_accessed(live);
@@ -1924,7 +1924,7 @@ int runtime_stress_borrow(swap_storage_t* st, exec_log_slice& out)
     S8_REQUIRE(src0->state() == ummu::chunk_state::resident &&
                src0->borrow_count == 1,
                -EIO, "borrow source still deferred");
-    const uint64_t sw_before = st->swapped_chunks();
+    const u64 sw_before = st->swapped_chunks();
     content_mem_wiring_result r3{};
     rc = src->host.ops->mem_wiring(&src->host, 1, &r3);
     S8_REQUIRE(rc == 0 && r3.reclaimed_pages == 1, rc != 0 ? rc : -EIO,
@@ -1961,9 +1961,9 @@ int runtime_stress_borrow(swap_storage_t* st, exec_log_slice& out)
     ummu_chunk_put(ph, pc, 0);
     S8_REQUIRE(src0->state() == ummu::chunk_state::resident,
                -EIO, "borrow source swapped in by read_kernel");
-    for (uint32_t i = 0; i < 4; ++i) {
-        int64_t rd = tmpfs_pages_read(src, i * kPage, rbuf, kPage);
-        S8_REQUIRE(rd == static_cast<int64_t>(kPage) &&
+    for (u32 i = 0; i < 4; ++i) {
+        i64 rd = tmpfs_pages_read(src, i * kPage, rbuf, kPage);
+        S8_REQUIRE(rd == static_cast<i64>(kPage) &&
                    __builtin_memcmp(rbuf, pat[i], kPage) == 0,
                    rd < 0 ? static_cast<int>(rd) : -EIO,
                    "borrow source data consistency");
@@ -2002,13 +2002,13 @@ struct s8_teardown_ctx {
     inode_t* ino = nullptr;
     AddressSpace* as = nullptr;
     ummu_interval_t* iv = nullptr;
-    uint64_t vbase = 0;
-    uint32_t expected_sum = 0;
-    uint32_t ready = 0;
-    uint32_t go = 0;
-    uint32_t ok = 0;
-    uint32_t fail = 0;
-    uint32_t bad = 0;
+    u64 vbase = 0;
+    u32 expected_sum = 0;
+    u32 ready = 0;
+    u32 go = 0;
+    u32 ok = 0;
+    u32 fail = 0;
+    u32 bad = 0;
 };
 s8_teardown_ctx g_s8_td_ctx;
 
@@ -2040,7 +2040,7 @@ void* s8_teardown_worker(void*, void*, void*, void*, void*)
     }
     if (ch == nullptr || ch->state() != ummu::chunk_state::resident ||
         ch->real_address == 0 ||
-        page_checksum(reinterpret_cast<const uint8_t*>(
+        page_checksum(reinterpret_cast<const u8*>(
             static_cast<uintptr_t>(PHYACC_VA(ch->real_address)))) !=
             c->expected_sum) {
         __atomic_add_fetch(&c->bad, 1u, __ATOMIC_RELAXED);
@@ -2073,10 +2073,10 @@ int runtime_stress_shared_teardown(swap_storage_t* st, exec_log_slice& out)
     inode_t* root_ino = nullptr;
     file_t* f = nullptr;
     inode_t* ino = nullptr;
-    static uint8_t wbuf[kPage];
+    static u8 wbuf[kPage];
     AddressSpace* as[2] = {nullptr, nullptr};
     ummu_interval_t* iv[2] = {nullptr, nullptr};
-    const uint64_t vbase[2] = { 0x800000, 0x880000 };
+    const u64 vbase[2] = { 0x800000, 0x880000 };
     process_vm_table vm[2];
     process_vm_table td_vm;
 
@@ -2093,7 +2093,7 @@ int runtime_stress_shared_teardown(swap_storage_t* st, exec_log_slice& out)
                "shared create file");
     ino = f->f_inode;
 
-    for (uint32_t i = 0; i < 2; ++i) {
+    for (u32 i = 0; i < 2; ++i) {
         as[i] = new AddressSpace();
         S8_REQUIRE(as[i] != nullptr, -ENOMEM, "shared AS alloc");
         rc = as[i]->second_stage_init();
@@ -2107,14 +2107,14 @@ int runtime_stress_shared_teardown(swap_storage_t* st, exec_log_slice& out)
         S8_REQUIRE(rc == 0, rc, "shared bind stable island");
     }
 
-    for (uint32_t round = 0; round < 3; ++round) {
-        fill_runtime_pattern(wbuf, static_cast<uint8_t>(0x29 + round * 17));
-        const uint32_t sum = page_checksum(wbuf);
-        int64_t wr = tmpfs_pages_write(ino, 0, wbuf, kPage);
-        S8_REQUIRE(wr == static_cast<int64_t>(kPage),
+    for (u32 round = 0; round < 3; ++round) {
+        fill_runtime_pattern(wbuf, static_cast<u8>(0x29 + round * 17));
+        const u32 sum = page_checksum(wbuf);
+        i64 wr = tmpfs_pages_write(ino, 0, wbuf, kPage);
+        S8_REQUIRE(wr == static_cast<i64>(kPage),
                    wr < 0 ? static_cast<int>(wr) : -EIO,
                    "shared write page");
-        for (uint32_t i = 0; i < 2; ++i) {
+        for (u32 i = 0; i < 2; ++i) {
             ummu_faultin_req req{};
             req.as = as[i];
             req.host = &ino->host;
@@ -2140,7 +2140,7 @@ int runtime_stress_shared_teardown(swap_storage_t* st, exec_log_slice& out)
         rc = ino->host.ops->mem_wiring(&ino->host, 1, &res);
         S8_REQUIRE(rc == 0 && res.reclaimed_pages == 1, rc != 0 ? rc : -EIO,
                    "shared swapout before concurrent swapin");
-        for (uint32_t i = 0; i < 2; ++i) {
+        for (u32 i = 0; i < 2; ++i) {
             phyaddr_t pa = 0;
             S8_REQUIRE(as[i]->vaddr_to_paddr(vbase[i], &pa) != 0,
                        -EIO, "shared stable PTE cleared on swapout");
@@ -2153,7 +2153,7 @@ int runtime_stress_shared_teardown(swap_storage_t* st, exec_log_slice& out)
         S8_REQUIRE(rc == 0, rc, "teardown AS init");
         td_vm.address_space = td_as;
         ummu_interval_t* td_iv = nullptr;
-        const uint64_t td_vbase = 0x900000;
+        const u64 td_vbase = 0x900000;
         rc = ummu_interval_create(td_vbase, 1, runtime_prot(), &td_iv);
         S8_REQUIRE(rc == 0 && td_iv != nullptr, rc != 0 ? rc : -ENOMEM,
                    "teardown interval create");
@@ -2171,7 +2171,7 @@ int runtime_stress_shared_teardown(swap_storage_t* st, exec_log_slice& out)
         c->bad = 0;
         c->expected_sum = sum;
         c->prot = runtime_prot();
-        for (uint32_t i = 0; i < 2; ++i) {
+        for (u32 i = 0; i < 2; ++i) {
             c->as[i] = as[i];
             c->iv[i] = iv[i];
             c->vbase[i] = vbase[i];
@@ -2188,21 +2188,21 @@ int runtime_stress_shared_teardown(swap_storage_t* st, exec_log_slice& out)
         td->fail = 0;
         td->bad = 0;
 
-        const uint64_t in0 = st->swap_in_pages();
-        uint64_t tids[3] = { INVALID_TID, INVALID_TID, INVALID_TID };
-        uint32_t spawned = 0;
+        const u64 in0 = st->swap_in_pages();
+        u64 tids[3] = { INVALID_TID, INVALID_TID, INVALID_TID };
+        u32 spawned = 0;
         bool spawn_failed = false;
-        const uint32_t ncpu = logical_processor_count ?
+        const u32 ncpu = logical_processor_count ?
                               logical_processor_count : 1;
-        for (uint32_t i = 0; i < 2; ++i) {
+        for (u32 i = 0; i < 2; ++i) {
             kthread_creating_package pkg{};
-            pkg.func_raw = reinterpret_cast<uint64_t>(&rt_shared_worker);
-            pkg.args[0] = static_cast<uint64_t>(i);
+            pkg.func_raw = reinterpret_cast<u64>(&rt_shared_worker);
+            pkg.args[0] = static_cast<u64>(i);
             pkg.launch_pid = i % ncpu;
             pkg.name = "s8_shared";
             pkg.launch_flags = Scheduler::LAUNCH_PREEMPT;
             int src_err = 0;
-            const uint64_t tid = creat_kthread(&pkg, &src_err);
+            const u64 tid = creat_kthread(&pkg, &src_err);
             if (tid == INVALID_TID || src_err < 0) {
                 spawn_failed = true;
                 break;
@@ -2211,20 +2211,20 @@ int runtime_stress_shared_teardown(swap_storage_t* st, exec_log_slice& out)
         }
         if (!spawn_failed) {
             kthread_creating_package pkg{};
-            pkg.func_raw = reinterpret_cast<uint64_t>(&s8_teardown_worker);
+            pkg.func_raw = reinterpret_cast<u64>(&s8_teardown_worker);
             pkg.args[0] = 0;
             pkg.launch_pid = spawned % ncpu;
             pkg.name = "s8_teardown";
             pkg.launch_flags = Scheduler::LAUNCH_PREEMPT;
             int src_err = 0;
-            const uint64_t tid = creat_kthread(&pkg, &src_err);
+            const u64 tid = creat_kthread(&pkg, &src_err);
             if (tid == INVALID_TID || src_err < 0) spawn_failed = true;
             else tids[spawned++] = tid;
         }
         if (spawn_failed) {
             __atomic_store_n(&c->go, 1u, __ATOMIC_RELEASE);
             __atomic_store_n(&td->go, 1u, __ATOMIC_RELEASE);
-            for (uint32_t i = 0; i < spawned; ++i)
+            for (u32 i = 0; i < spawned; ++i)
                 (void)rt_join_kthread(tids[i]);
             rc = -EIO;
             goto cleanup;
@@ -2241,7 +2241,7 @@ int runtime_stress_shared_teardown(swap_storage_t* st, exec_log_slice& out)
         __atomic_store_n(&c->go, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&td->go, 1u, __ATOMIC_RELEASE);
         bool joined = true;
-        for (uint32_t i = 0; i < spawned; ++i) {
+        for (u32 i = 0; i < spawned; ++i) {
             if (!rt_join_kthread(tids[i])) joined = false;
         }
         S8_REQUIRE(joined, -ETIMEDOUT, "shared workers joined");
@@ -2256,7 +2256,7 @@ int runtime_stress_shared_teardown(swap_storage_t* st, exec_log_slice& out)
                    -EIO, "shared teardown island raced and cleaned ok");
         S8_REQUIRE(st->swap_in_pages() - in0 == 1,
                    -EIO, "shared single swapin commit for 3 islands");
-        for (uint32_t i = 0; i < 2; ++i) {
+        for (u32 i = 0; i < 2; ++i) {
             phyaddr_t pa = 0;
             S8_REQUIRE(as[i]->vaddr_to_paddr(vbase[i], &pa) == 0,
                        -EIO, "shared stable PTE restored");
@@ -2266,7 +2266,7 @@ int runtime_stress_shared_teardown(swap_storage_t* st, exec_log_slice& out)
             chunk* ch = content_host_tree(&ino->host)->pages.find(0);
             S8_REQUIRE(ch != nullptr &&
                        ch->state() == ummu::chunk_state::resident &&
-                       page_checksum(reinterpret_cast<const uint8_t*>(
+                       page_checksum(reinterpret_cast<const u8*>(
                            static_cast<uintptr_t>(PHYACC_VA(
                                ch->real_address)))) == sum,
                        -EIO, "shared page resident checksum consistent");
@@ -2292,7 +2292,7 @@ cleanup:
         (void)ummu_unbind_all(iv[1]);
         (void)ummu_interval_destroy(iv[1]);
     }
-    for (uint32_t i = 0; i < 2; ++i) {
+    for (u32 i = 0; i < 2; ++i) {
         if (as[i] != nullptr) {
             as[i]->purge_pcid_caches_before_destroy();
             delete as[i];
@@ -2312,49 +2312,49 @@ cleanup:
 /* ── 并发读写 vs 持续换出/换入（多核 kthread）── */
 struct s8_race_writer_ctx {
     inode_t* ino = nullptr;
-    uint32_t idx = 0;
-    uint32_t rounds = 24;
-    uint32_t ready = 0;
-    uint32_t go = 0;
-    uint32_t done = 0;
-    uint32_t ok = 0;
-    uint32_t fail = 0;
-    uint32_t last_seed = 0;
+    u32 idx = 0;
+    u32 rounds = 24;
+    u32 ready = 0;
+    u32 go = 0;
+    u32 done = 0;
+    u32 ok = 0;
+    u32 fail = 0;
+    u32 last_seed = 0;
 };
 struct s8_race_reclaim_ctx {
     inode_t* ino = nullptr;
-    uint32_t ready = 0;
-    uint32_t go = 0;
-    uint32_t attempts = 0;
-    uint32_t reclaimed = 0;
-    uint32_t errors = 0;
+    u32 ready = 0;
+    u32 go = 0;
+    u32 attempts = 0;
+    u32 reclaimed = 0;
+    u32 errors = 0;
 };
 s8_race_writer_ctx g_s8_rw[2];
 s8_race_reclaim_ctx g_s8_rr_ctx;
-uint8_t g_s8_rw_buf[2][kPage];
-uint8_t g_s8_rr_buf[2][kPage];
+u8 g_s8_rw_buf[2][kPage];
+u8 g_s8_rr_buf[2][kPage];
 
 void* s8_race_writer_worker(void* a0, void*, void*, void*, void*)
 {
-    const uint32_t idx = static_cast<uint32_t>(
+    const u32 idx = static_cast<u32>(
         reinterpret_cast<uintptr_t>(a0));
     s8_race_writer_ctx* c = &g_s8_rw[idx];
     __atomic_add_fetch(&c->ready, 1u, __ATOMIC_ACQ_REL);
     while (__atomic_load_n(&c->go, __ATOMIC_ACQUIRE) == 0)
         kthread_sleep_hres(100);
-    for (uint32_t r = 0; r < c->rounds; ++r) {
-        const uint8_t seed = static_cast<uint8_t>(
+    for (u32 r = 0; r < c->rounds; ++r) {
+        const u8 seed = static_cast<u8>(
             0x41 + idx * 13 + (r * 7) % 200);
         fill_runtime_pattern(g_s8_rw_buf[idx], seed);
-        const int64_t wr = tmpfs_pages_write(c->ino, idx * kPage,
+        const i64 wr = tmpfs_pages_write(c->ino, idx * kPage,
                                              g_s8_rw_buf[idx], kPage);
-        if (wr != static_cast<int64_t>(kPage)) {
+        if (wr != static_cast<i64>(kPage)) {
             __atomic_add_fetch(&c->fail, 1u, __ATOMIC_RELAXED);
             break;
         }
-        const int64_t rd = tmpfs_pages_read(c->ino, idx * kPage,
+        const i64 rd = tmpfs_pages_read(c->ino, idx * kPage,
                                             g_s8_rr_buf[idx], kPage);
-        if (rd != static_cast<int64_t>(kPage) ||
+        if (rd != static_cast<i64>(kPage) ||
             __builtin_memcmp(g_s8_rr_buf[idx], g_s8_rw_buf[idx],
                              kPage) != 0) {
             __atomic_add_fetch(&c->fail, 1u, __ATOMIC_RELAXED);
@@ -2379,7 +2379,7 @@ void* s8_race_reclaim_worker(void*, void*, void*, void*, void*)
             __atomic_load_n(&g_s8_rw[0].done, __ATOMIC_ACQUIRE) != 0 &&
             __atomic_load_n(&g_s8_rw[1].done, __ATOMIC_ACQUIRE) != 0;
         if (done) break;
-        for (uint32_t i = 0; i < 2; ++i) {
+        for (u32 i = 0; i < 2; ++i) {
             spinlock_interrupt_about_guard g(c->ino->host.lock);
             chunk* ch = content_host_tree(&c->ino->host)->pages.find(
                 i * kPage);
@@ -2407,7 +2407,7 @@ int runtime_stress_concurrent_race(swap_storage_t* st, exec_log_slice& out)
     inode_t* root_ino = nullptr;
     file_t* f = nullptr;
     inode_t* ino = nullptr;
-    static uint8_t init_buf[kPage];
+    static u8 init_buf[kPage];
 
     view = vfs_view_create();
     {
@@ -2422,16 +2422,16 @@ int runtime_stress_concurrent_race(swap_storage_t* st, exec_log_slice& out)
                "race create file");
     ino = f->f_inode;
     fill_runtime_pattern(init_buf, 0x11);
-    int64_t wr = tmpfs_pages_write(ino, 0, init_buf, kPage);
-    S8_REQUIRE(wr == static_cast<int64_t>(kPage),
+    i64 wr = tmpfs_pages_write(ino, 0, init_buf, kPage);
+    S8_REQUIRE(wr == static_cast<i64>(kPage),
                wr < 0 ? static_cast<int>(wr) : -EIO,
                "race init page0");
     wr = tmpfs_pages_write(ino, kPage, init_buf, kPage);
-    S8_REQUIRE(wr == static_cast<int64_t>(kPage),
+    S8_REQUIRE(wr == static_cast<i64>(kPage),
                wr < 0 ? static_cast<int>(wr) : -EIO,
                "race init page1");
 
-    for (uint32_t i = 0; i < 2; ++i) {
+    for (u32 i = 0; i < 2; ++i) {
         g_s8_rw[i] = s8_race_writer_ctx{};
         g_s8_rw[i].ino = ino;
         g_s8_rw[i].idx = i;
@@ -2440,20 +2440,20 @@ int runtime_stress_concurrent_race(swap_storage_t* st, exec_log_slice& out)
     g_s8_rr_ctx = s8_race_reclaim_ctx{};
     g_s8_rr_ctx.ino = ino;
 
-    const uint32_t ncpu = logical_processor_count ?
+    const u32 ncpu = logical_processor_count ?
                           logical_processor_count : 1;
-    uint64_t tids[3] = { INVALID_TID, INVALID_TID, INVALID_TID };
-    uint32_t spawned = 0;
+    u64 tids[3] = { INVALID_TID, INVALID_TID, INVALID_TID };
+    u32 spawned = 0;
     bool spawn_failed = false;
-    for (uint32_t i = 0; i < 2; ++i) {
+    for (u32 i = 0; i < 2; ++i) {
         kthread_creating_package pkg{};
-        pkg.func_raw = reinterpret_cast<uint64_t>(&s8_race_writer_worker);
-        pkg.args[0] = static_cast<uint64_t>(i);
+        pkg.func_raw = reinterpret_cast<u64>(&s8_race_writer_worker);
+        pkg.args[0] = static_cast<u64>(i);
         pkg.launch_pid = i % ncpu;
         pkg.name = "s8_race_w";
         pkg.launch_flags = Scheduler::LAUNCH_PREEMPT;
         int src_err = 0;
-        const uint64_t tid = creat_kthread(&pkg, &src_err);
+        const u64 tid = creat_kthread(&pkg, &src_err);
         if (tid == INVALID_TID || src_err < 0) {
             spawn_failed = true;
             break;
@@ -2462,21 +2462,21 @@ int runtime_stress_concurrent_race(swap_storage_t* st, exec_log_slice& out)
     }
     if (!spawn_failed) {
         kthread_creating_package pkg{};
-        pkg.func_raw = reinterpret_cast<uint64_t>(&s8_race_reclaim_worker);
+        pkg.func_raw = reinterpret_cast<u64>(&s8_race_reclaim_worker);
         pkg.args[0] = 0;
         pkg.launch_pid = spawned % ncpu;
         pkg.name = "s8_race_r";
         pkg.launch_flags = Scheduler::LAUNCH_PREEMPT;
         int src_err = 0;
-        const uint64_t tid = creat_kthread(&pkg, &src_err);
+        const u64 tid = creat_kthread(&pkg, &src_err);
         if (tid == INVALID_TID || src_err < 0) spawn_failed = true;
         else tids[spawned++] = tid;
     }
     if (spawn_failed) {
-        for (uint32_t i = 0; i < 2; ++i)
+        for (u32 i = 0; i < 2; ++i)
             __atomic_store_n(&g_s8_rw[i].go, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&g_s8_rr_ctx.go, 1u, __ATOMIC_RELEASE);
-        for (uint32_t i = 0; i < spawned; ++i)
+        for (u32 i = 0; i < spawned; ++i)
             (void)rt_join_kthread(tids[i]);
         rc = -EIO;
         goto cleanup;
@@ -2492,13 +2492,13 @@ int runtime_stress_concurrent_race(swap_storage_t* st, exec_log_slice& out)
                __atomic_load_n(&g_s8_rw[1].ready, __ATOMIC_ACQUIRE) >= 1 &&
                __atomic_load_n(&g_s8_rr_ctx.ready, __ATOMIC_ACQUIRE) >= 1,
                -ETIMEDOUT, "race workers ready");
-    const uint64_t in0 = st->swap_in_pages();
-    const uint64_t out0 = st->swap_out_pages();
+    const u64 in0 = st->swap_in_pages();
+    const u64 out0 = st->swap_out_pages();
     __atomic_store_n(&g_s8_rw[0].go, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_s8_rw[1].go, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_s8_rr_ctx.go, 1u, __ATOMIC_RELEASE);
     bool joined = true;
-    for (uint32_t i = 0; i < spawned; ++i) {
+    for (u32 i = 0; i < spawned; ++i) {
         if (!rt_join_kthread(tids[i])) joined = false;
     }
     S8_REQUIRE(joined, -ETIMEDOUT, "race workers joined");
@@ -2516,14 +2516,14 @@ int runtime_stress_concurrent_race(swap_storage_t* st, exec_log_slice& out)
                -EIO, "race storage swapout/swapin observed");
 
     /* 最终读回：被换出的页被动换入，内容为最后写入的 seed。 */
-    for (uint32_t i = 0; i < 2; ++i) {
-        const int64_t rd = tmpfs_pages_read(ino, i * kPage,
+    for (u32 i = 0; i < 2; ++i) {
+        const i64 rd = tmpfs_pages_read(ino, i * kPage,
                                             g_s8_rr_buf[i], kPage);
-        S8_REQUIRE(rd == static_cast<int64_t>(kPage),
+        S8_REQUIRE(rd == static_cast<i64>(kPage),
                    rd < 0 ? static_cast<int>(rd) : -EIO,
                    "race final read");
         fill_runtime_pattern(init_buf,
-            static_cast<uint8_t>(g_s8_rw[i].last_seed));
+            static_cast<u8>(g_s8_rw[i].last_seed));
         S8_REQUIRE(__builtin_memcmp(g_s8_rr_buf[i], init_buf, kPage) == 0,
                    -EIO, "race final data consistent");
     }
@@ -2595,7 +2595,7 @@ int swap_stress_run(exec_log_slice& out)
         return -EIO;
     }
 
-    const uint8_t old_order = ummu_anon_max_order_get();
+    const u8 old_order = ummu_anon_max_order_get();
     ummu_anon_max_order_set(0);
     int rc = 0;
 
@@ -2682,12 +2682,12 @@ int swap_runtime_run(exec_log_slice& out)
     }
 
     /* 运行时 swap 校验：未映射 + 映射单岛页（强制 order0 逐页夹具）。 */
-    const uint8_t old_order = ummu_anon_max_order_get();
+    const u8 old_order = ummu_anon_max_order_get();
     ummu_anon_max_order_set(0);
     content_host_t* h = nullptr;
     int rc = ummu_host_zero_create(3 * kPage, &h);
     if (rc == 0 && h != nullptr) {
-        uint32_t reclaimed = 0;
+        u32 reclaimed = 0;
         rc = runtime_unmapped_roundtrip(h, &reclaimed);
         if (rc == 0) {
             out.print(klog::level::INFO,
@@ -2735,7 +2735,7 @@ int swap_runtime_run(exec_log_slice& out)
      * PTE 与 swap_in 增量）。 */
     ummu_anon_max_order_set(0);
     {
-        uint32_t multi_reclaimed = 0;
+        u32 multi_reclaimed = 0;
         rc = runtime_multi_as_rounds(active, 3, &multi_reclaimed);
         if (rc == 0) {
             out.print(klog::level::INFO,
@@ -2747,7 +2747,7 @@ int swap_runtime_run(exec_log_slice& out)
                       "swaptest: multi_as_rounds failed rc=%d\n", rc);
             goto cleanup;
         }
-        uint32_t shared_rounds = 0;
+        u32 shared_rounds = 0;
         rc = runtime_shared_tmpfs_rounds(active, 3, &shared_rounds);
         if (rc == 0 && shared_rounds == 3) {
             out.print(klog::level::INFO,
@@ -2809,32 +2809,32 @@ int cmd_kswapdtest(const line_t* line, exec_log_slice& out)
  *     --cmd；不硬编码任何机器/分区路径。
  * ════════════════════════════════════════════════════════════════════════ */
 
-constexpr uint32_t kSwoffH3Pages = 8;
-constexpr uint32_t kSwoffH0Pages = 4;
-constexpr uint32_t kSwoffMappedPages = 2;
-constexpr uint32_t kSwoffTmpfsPages = 2;
-constexpr uint64_t kSwoffMappedVbase = 0x400000;
+constexpr u32 kSwoffH3Pages = 8;
+constexpr u32 kSwoffH0Pages = 4;
+constexpr u32 kSwoffMappedPages = 2;
+constexpr u32 kSwoffTmpfsPages = 2;
+constexpr u64 kSwoffMappedVbase = 0x400000;
 
 struct swapoff_fixture {
     content_host_t* h3 = nullptr;
-    uint8_t ord3 = 0;
-    uint32_t pages3 = 0;
-    uint32_t sums3[kSwoffH3Pages] = {};
+    u8 ord3 = 0;
+    u32 pages3 = 0;
+    u32 sums3[kSwoffH3Pages] = {};
     content_host_t* h0 = nullptr;
-    uint32_t sums0[kSwoffH0Pages] = {};
+    u32 sums0[kSwoffH0Pages] = {};
     AddressSpace* as = nullptr;
     process_vm_table vm{};
     ummu_interval_t* iv = nullptr;
     content_host_t* mh = nullptr;
-    uint32_t msums[kSwoffMappedPages] = {};
+    u32 msums[kSwoffMappedPages] = {};
     vfs_view_t* view = nullptr;
     vfsmount_t* root = nullptr;
     inode_t* root_ino = nullptr;
     file_t* tf = nullptr;
     inode_t* tino = nullptr;
-    uint32_t tsums[kSwoffTmpfsPages] = {};
-    uint32_t total_chunks = 0;
-    uint32_t total_pages = 0;
+    u32 tsums[kSwoffTmpfsPages] = {};
+    u32 total_chunks = 0;
+    u32 total_pages = 0;
 };
 
 void swapoff_fixture_cleanup(swapoff_fixture* fx)
@@ -2887,8 +2887,8 @@ int swapoff_fixture_prepare(swapoff_fixture* fx, exec_log_slice& out)
 {
     if (fx == nullptr) return -EINVAL;
     int rc = 0;
-    const uint8_t old_order = ummu_anon_max_order_get();
-    static uint8_t wbuf[kPage];
+    const u8 old_order = ummu_anon_max_order_get();
+    static u8 wbuf[kPage];
 
     /* ── h3：pure_mem 8 页，默认最大 order 3（FPA 连续不足时允许降档）。 ── */
     ummu_anon_max_order_set(3);
@@ -2911,11 +2911,11 @@ int swapoff_fixture_prepare(swapoff_fixture* fx, exec_log_slice& out)
         fx->ord3 = c->order();
         if (fx->ord3 > 3) fx->ord3 = 3;
         fx->pages3 = 1u << fx->ord3;
-        uint8_t* base = reinterpret_cast<uint8_t*>(
+        u8* base = reinterpret_cast<u8*>(
             static_cast<uintptr_t>(PHYACC_VA(c->real_address)));
-        for (uint32_t p = 0; p < fx->pages3; ++p) {
+        for (u32 p = 0; p < fx->pages3; ++p) {
             fill_runtime_pattern(base + p * kPage,
-                                 static_cast<uint8_t>(0x31 + p));
+                                 static_cast<u8>(0x31 + p));
             fx->sums3[p] = page_checksum(base + p * kPage);
         }
         ummu_chunk_put(fx->h3, c, 0);
@@ -2933,7 +2933,7 @@ int swapoff_fixture_prepare(swapoff_fixture* fx, exec_log_slice& out)
                   "swapofftest: h0 host create rc=%d\n", rc);
         goto done;
     }
-    for (uint32_t i = 0; i < kSwoffH0Pages; ++i) {
+    for (u32 i = 0; i < kSwoffH0Pages; ++i) {
         chunk* c = nullptr;
         rc = fx->h0->ops->chunk_load_or_found(fx->h0, i * kPage, &c);
         if (rc != 0 || c == nullptr) {
@@ -2950,9 +2950,9 @@ int swapoff_fixture_prepare(swapoff_fixture* fx, exec_log_slice& out)
                       (unsigned)c->order());
             goto done;
         }
-        uint8_t* p = reinterpret_cast<uint8_t*>(
+        u8* p = reinterpret_cast<u8*>(
             static_cast<uintptr_t>(PHYACC_VA(c->real_address)));
-        fill_runtime_pattern(p, static_cast<uint8_t>(0x21 + i));
+        fill_runtime_pattern(p, static_cast<u8>(0x21 + i));
         fx->sums0[i] = page_checksum(p);
         ummu_chunk_put(fx->h0, c, 0);
         {
@@ -2985,8 +2985,8 @@ int swapoff_fixture_prepare(swapoff_fixture* fx, exec_log_slice& out)
     rc = ummu_bind(fx->iv, fx->mh, kSwoffMappedVbase,
                    kSwoffMappedPages * kPage, 0);
     if (rc != 0) goto done;
-    for (uint32_t i = 0; i < kSwoffMappedPages; ++i) {
-        const uint64_t va = kSwoffMappedVbase + static_cast<uint64_t>(i) * kPage;
+    for (u32 i = 0; i < kSwoffMappedPages; ++i) {
+        const u64 va = kSwoffMappedVbase + static_cast<u64>(i) * kPage;
         ummu_faultin_req req{};
         req.as = fx->as;
         req.host = fx->mh;
@@ -3008,9 +3008,9 @@ int swapoff_fixture_prepare(swapoff_fixture* fx, exec_log_slice& out)
             rc = -EIO;
             goto done;
         }
-        uint8_t* p = reinterpret_cast<uint8_t*>(
+        u8* p = reinterpret_cast<u8*>(
             static_cast<uintptr_t>(PHYACC_VA(c->real_address)));
-        fill_runtime_pattern(p, static_cast<uint8_t>(0x51 + i));
+        fill_runtime_pattern(p, static_cast<u8>(0x51 + i));
         fx->msums[i] = page_checksum(p);
         chunk_clear_accessed(c);
     }
@@ -3034,11 +3034,11 @@ int swapoff_fixture_prepare(swapoff_fixture* fx, exec_log_slice& out)
         }
         fx->tino = fx->tf->f_inode;
     }
-    for (uint32_t i = 0; i < kSwoffTmpfsPages; ++i) {
-        fill_runtime_pattern(wbuf, static_cast<uint8_t>(0x61 + i));
+    for (u32 i = 0; i < kSwoffTmpfsPages; ++i) {
+        fill_runtime_pattern(wbuf, static_cast<u8>(0x61 + i));
         fx->tsums[i] = page_checksum(wbuf);
-        const int64_t wr = tmpfs_pages_write(fx->tino, i * kPage, wbuf, kPage);
-        if (wr != static_cast<int64_t>(kPage)) {
+        const i64 wr = tmpfs_pages_write(fx->tino, i * kPage, wbuf, kPage);
+        if (wr != static_cast<i64>(kPage)) {
             rc = wr < 0 ? static_cast<int>(wr) : -EIO;
             goto done;
         }
@@ -3100,19 +3100,19 @@ int swapoff_fixture_prepare(swapoff_fixture* fx, exec_log_slice& out)
             if (c == nullptr || c->state() != ummu::chunk_state::swapped)
                 all_swapped = false;
         }
-        for (uint32_t i = 0; i < kSwoffH0Pages; ++i) {
+        for (u32 i = 0; i < kSwoffH0Pages; ++i) {
             spinlock_interrupt_about_guard g(fx->h0->lock);
             chunk* c = content_host_tree(fx->h0)->pages.find(i * kPage);
             if (c == nullptr || c->state() != ummu::chunk_state::swapped)
                 all_swapped = false;
         }
-        for (uint32_t i = 0; i < kSwoffMappedPages; ++i) {
+        for (u32 i = 0; i < kSwoffMappedPages; ++i) {
             spinlock_interrupt_about_guard g(fx->mh->lock);
             chunk* c = content_host_tree(fx->mh)->pages.find(i * kPage);
             if (c == nullptr || c->state() != ummu::chunk_state::swapped)
                 all_swapped = false;
         }
-        for (uint32_t i = 0; i < kSwoffTmpfsPages; ++i) {
+        for (u32 i = 0; i < kSwoffTmpfsPages; ++i) {
             spinlock_interrupt_about_guard g(fx->tino->host.lock);
             chunk* c = content_host_tree(&fx->tino->host)->pages.find(i * kPage);
             if (c == nullptr || c->state() != ummu::chunk_state::swapped)
@@ -3124,10 +3124,10 @@ int swapoff_fixture_prepare(swapoff_fixture* fx, exec_log_slice& out)
                       "swapofftest: fixture chunks not all SWAPPED\n");
             goto done;
         }
-        for (uint32_t i = 0; i < kSwoffMappedPages; ++i) {
+        for (u32 i = 0; i < kSwoffMappedPages; ++i) {
             phyaddr_t pa_chk = 0;
             if (fx->as->vaddr_to_paddr(kSwoffMappedVbase +
-                                       static_cast<uint64_t>(i) * kPage,
+                                       static_cast<u64>(i) * kPage,
                                        &pa_chk) == 0) {
                 rc = -EIO;
                 out.print(klog::level::ERROR,
@@ -3149,14 +3149,14 @@ done:
 }
 
 int swapoff_verify_chunk_resident(exec_log_slice& out, content_host_t* h,
-                                  uint64_t off, uint8_t expect_order,
-                                  const uint32_t* sums, uint32_t pages,
+                                  u64 off, u8 expect_order,
+                                  const u32* sums, u32 pages,
                                   const char* tag)
 {
     if (h == nullptr || sums == nullptr) return -EINVAL;
     chunk* c = nullptr;
     phyaddr_t ra = 0;
-    uint8_t ord = 0;
+    u8 ord = 0;
     bool busy = false;
     bool state_ok = false;
     {
@@ -3180,9 +3180,9 @@ int swapoff_verify_chunk_resident(exec_log_slice& out, content_host_t* h,
                   (unsigned)(1u << ord), (unsigned)pages);
         return -EIO;
     }
-    const uint8_t* base = reinterpret_cast<const uint8_t*>(
+    const u8* base = reinterpret_cast<const u8*>(
         static_cast<uintptr_t>(PHYACC_VA(ra)));
-    for (uint32_t p = 0; p < pages; ++p) {
+    for (u32 p = 0; p < pages; ++p) {
         if (page_checksum(base + p * kPage) != sums[p]) {
             out.print(klog::level::ERROR,
                       "swapofftest: %s chunk off=%llu page=%u data checksum "
@@ -3201,18 +3201,18 @@ int swapoff_verify_chunks(exec_log_slice& out, swapoff_fixture* fx)
     int rc = swapoff_verify_chunk_resident(out, fx->h3, 0, fx->ord3,
                                            fx->sums3, fx->pages3, "h3");
     if (rc != 0) return rc;
-    for (uint32_t i = 0; i < kSwoffH0Pages; ++i) {
+    for (u32 i = 0; i < kSwoffH0Pages; ++i) {
         rc = swapoff_verify_chunk_resident(out, fx->h0, i * kPage, 0,
                                            &fx->sums0[i], 1, "h0");
         if (rc != 0) return rc;
     }
-    for (uint32_t i = 0; i < kSwoffMappedPages; ++i) {
+    for (u32 i = 0; i < kSwoffMappedPages; ++i) {
         rc = swapoff_verify_chunk_resident(out, fx->mh, i * kPage, 0,
                                            &fx->msums[i], 1, "mapped");
         if (rc != 0) return rc;
         phyaddr_t pa_chk = 0;
         if (fx->as->vaddr_to_paddr(kSwoffMappedVbase +
-                                   static_cast<uint64_t>(i) * kPage,
+                                   static_cast<u64>(i) * kPage,
                                    &pa_chk) == 0) {
             out.print(klog::level::ERROR,
                       "swapofftest: mapped PTE unexpectedly present\n");
@@ -3220,8 +3220,8 @@ int swapoff_verify_chunks(exec_log_slice& out, swapoff_fixture* fx)
         }
     }
     /* swapoff 后再次 fault：应把已 RESIDENT 的页重新映射 PTE 且数据一致。 */
-    for (uint32_t i = 0; i < kSwoffMappedPages; ++i) {
-        const uint64_t va = kSwoffMappedVbase + static_cast<uint64_t>(i) * kPage;
+    for (u32 i = 0; i < kSwoffMappedPages; ++i) {
+        const u64 va = kSwoffMappedVbase + static_cast<u64>(i) * kPage;
         ummu_faultin_req req{};
         req.as = fx->as;
         req.host = fx->mh;
@@ -3248,14 +3248,14 @@ int swapoff_verify_chunks(exec_log_slice& out, swapoff_fixture* fx)
                                            &fx->msums[i], 1, "mapped");
         if (rc != 0) return rc;
     }
-    static uint8_t rbuf[kPage];
-    for (uint32_t i = 0; i < kSwoffTmpfsPages; ++i) {
+    static u8 rbuf[kPage];
+    for (u32 i = 0; i < kSwoffTmpfsPages; ++i) {
         rc = swapoff_verify_chunk_resident(out, &fx->tino->host, i * kPage, 0,
                                            &fx->tsums[i], 1, "tmpfs");
         if (rc != 0) return rc;
         __builtin_memset(rbuf, 0, kPage);
-        const int64_t rd = tmpfs_pages_read(fx->tino, i * kPage, rbuf, kPage);
-        if (rd != static_cast<int64_t>(kPage) ||
+        const i64 rd = tmpfs_pages_read(fx->tino, i * kPage, rbuf, kPage);
+        if (rd != static_cast<i64>(kPage) ||
             page_checksum(rbuf) != fx->tsums[i]) {
             out.print(klog::level::ERROR,
                       "swapofftest: tmpfs read[%u] rd=%lld mismatch\n",
@@ -3270,10 +3270,10 @@ int swapoff_verify_chunks(exec_log_slice& out, swapoff_fixture* fx)
  * 累加 drained_pages、pswpout/kswapd_steal 不因 swapoff 增加。 */
 int swapoff_verify_global_post(exec_log_slice& out,
                                const vm_stat_snapshot& vb,
-                               uint32_t expect_pages)
+                               u32 expect_pages)
 {
     swap_storage_status_t snaps[SWAP_MAX_STORAGES];
-    uint32_t n = 0xFFFFFFFFu;
+    u32 n = 0xFFFFFFFFu;
     int rc = swap_global_status_snapshot(snaps, SWAP_MAX_STORAGES, &n);
     if (rc != 0 || n != 0) {
         out.print(klog::level::ERROR,
@@ -3333,7 +3333,7 @@ int swapoff_verify_global_post(exec_log_slice& out,
 /* 准备阶段的 active storage 前置断言（唯一 active、基线 swapped=0、槽扣减）。 */
 int swapoff_verify_pre_state(exec_log_slice& out, swap_storage_t* st,
                              const swapoff_fixture& fx,
-                             uint64_t free_before, uint64_t swapped_before)
+                             u64 free_before, u64 swapped_before)
 {
     if (st == nullptr || !st->is_active()) return -EINVAL;
     if (st->swapped_chunks() - swapped_before != fx.total_chunks ||
@@ -3350,7 +3350,7 @@ int swapoff_verify_pre_state(exec_log_slice& out, swap_storage_t* st,
         return -EIO;
     }
     swap_storage_status_t snaps[SWAP_MAX_STORAGES];
-    uint32_t n = 0;
+    u32 n = 0;
     int rc = swap_global_status_snapshot(snaps, SWAP_MAX_STORAGES, &n);
     if (rc != 0 || n != 1 || !snaps[0].active ||
         snaps[0].swapped_chunks != st->swapped_chunks()) {
@@ -3393,9 +3393,9 @@ int runtime_swapoff_engine(exec_log_slice& out)
     swap_storage_t* st = nullptr;
     swapoff_fixture fx{};
     int rc = 0;
-    uint32_t order3_seen = 0;
-    uint32_t drained_chunks = 0;
-    uint32_t drained_pages = 0;
+    u32 order3_seen = 0;
+    u32 drained_chunks = 0;
+    u32 drained_pages = 0;
 
     /* ── 第 1 轮：非空碎片化 storage，引擎 swapoff 全量排干。 ── */
     rc = make_stress_frag_storage(disk, &frag_win, &st);
@@ -3415,8 +3415,8 @@ int runtime_swapoff_engine(exec_log_slice& out)
         goto cleanup;
     }
     {
-        const uint64_t free0 = st->free_slots();
-        const uint64_t sw0 = st->swapped_chunks();
+        const u64 free0 = st->free_slots();
+        const u64 sw0 = st->swapped_chunks();
         if (sw0 != 0) {
             out.print(klog::level::ERROR,
                       "swapofftest: new storage swapped_chunks=%llu\n",
@@ -3434,10 +3434,10 @@ int runtime_swapoff_engine(exec_log_slice& out)
 
         vm_stat_snapshot vb{};
         vm_stat_snapshot_read(&vb);
-        const uint32_t rd0 = disk->read_ops;
-        const uint32_t wr0 = disk->write_ops;
-        const uint32_t dc0 = disk->discard_ops;
-        const uint32_t wz0 = disk->write_zeroes_ops;
+        const u32 rd0 = disk->read_ops;
+        const u32 wr0 = disk->write_ops;
+        const u32 dc0 = disk->discard_ops;
+        const u32 wz0 = disk->write_zeroes_ops;
         const int offrc = st->swapoff();
         if (offrc != 0) {
             rc = offrc;
@@ -3543,7 +3543,7 @@ int runtime_swapoff_engine(exec_log_slice& out)
             rc = -EIO;
             goto cleanup;
         }
-        const uint64_t free0 = st2->free_slots();
+        const u64 free0 = st2->free_slots();
         rc = swapoff_fixture_prepare(&fx2, out);
         if (rc != 0) {
             if (st2->is_active()) {
@@ -3687,13 +3687,13 @@ int runtime_swapoff_path(const char* path, exec_log_slice& out)
     const path_t* base = kshell_cwd::borrow();
     swapoff_fixture fx{};
     int rc = 0;
-    uint32_t order3_seen = 0;
-    uint32_t drained_chunks = 0;
-    uint32_t drained_pages = 0;
+    u32 order3_seen = 0;
+    u32 drained_chunks = 0;
+    u32 drained_pages = 0;
     vm_stat_snapshot vb{};
     int offrc = 0;
-    const uint64_t free0 = st->free_slots();
-    const uint64_t sw0 = st->swapped_chunks();
+    const u64 free0 = st->free_slots();
+    const u64 sw0 = st->swapped_chunks();
     if (sw0 != 0) {
         out.print(klog::level::ERROR,
                   "swapofftest: path mode requires fresh storage (swapped=%llu)\n",

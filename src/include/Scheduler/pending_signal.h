@@ -14,9 +14,9 @@
  * ════════════════════════════════════════════════════════════════════════ */
 #pragma once
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
-enum : uint32_t {
+enum : u32 {
     SIGNAL_TERMINATE = 1u << 0,
     SIGNAL_KILL      = 1u << 1,
 };

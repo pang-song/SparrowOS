@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "init/util/textConsole.h"
 #include "arch/x86_64/core_hardwares/primitive_gop.h"
 #include "shell/shell_screen.h"
@@ -22,7 +23,7 @@ namespace {
 alignas(RawFB_t) unsigned char g_fb_storage[sizeof(RawFB_t)];
 
 // 颜色通道顺序适配：EFI BGR 与 0xAARRGGBB 同序；RGB 要换 R/B。
-uint32_t adapt_color(uint32_t c, uint32_t format)
+u32 adapt_color(u32 c, u32 format)
 {
     if (format == 0) {   // PixelRedGreenBlueReserved8BitPerColor
         return (c & 0xFF00FF00u) | ((c & 0x000000FFu) << 16) |
@@ -35,15 +36,15 @@ uint32_t adapt_color(uint32_t c, uint32_t format)
 
 shell_screen_t* init_textconsole::screen = nullptr;
 Vec2i init_textconsole::cursor = {0, 0};
-uint32_t init_textconsole::font_color = 0;
-uint32_t init_textconsole::background_color = 0;
+u32 init_textconsole::font_color = 0;
+u32 init_textconsole::background_color = 0;
 bool init_textconsole::ready = false;
 
 bool init_textconsole::Init(
     const GlobalBasicGraphicInfoType* metainf,
     uintptr_t fb_vaddr,
-    uint32_t font_color_param,
-    uint32_t background_color_param
+    u32 font_color_param,
+    u32 background_color_param
 )
 {
     if (ready) {
@@ -64,10 +65,10 @@ bool init_textconsole::Init(
     }
 
     // 固件报的 FrameBufferSize 可能小于全屏所需：按它截高度，避免越界写。
-    const uint64_t stride = (uint64_t)metainf->PixelsPerScanLine * 4u;
-    uint32_t usable_h = metainf->verticalResolution;
+    const u64 stride = (u64)metainf->PixelsPerScanLine * 4u;
+    u32 usable_h = metainf->verticalResolution;
     if (metainf->FrameBufferSize < stride * usable_h) {
-        usable_h = (uint32_t)(metainf->FrameBufferSize / stride);
+        usable_h = (u32)(metainf->FrameBufferSize / stride);
         if (usable_h == 0) {
             return false;
         }
@@ -82,14 +83,14 @@ bool init_textconsole::Init(
     info.fb_vaddr     = fb_vaddr;
 
     RawFB_t* fb = new (g_fb_storage) RawFB_t(&info);
-    const uint32_t fg = adapt_color(font_color_param, metainf->pixelFormat);
-    const uint32_t bg = adapt_color(background_color_param, metainf->pixelFormat);
+    const u32 fg = adapt_color(font_color_param, metainf->pixelFormat);
+    const u32 bg = adapt_color(background_color_param, metainf->pixelFormat);
 
     unicode_codepoint_idx_bitmaps_font_t fnt = {};
     fnt.height                    = UNIFONT_CELL_H;
     fnt.plane_choose              = 0;
-    fnt.font_bitmaps              = const_cast<uint8_t*>(unifont_plane0);
-    fnt.full_or_half_width_bitmap = const_cast<uint8_t*>(unifont_width);
+    fnt.font_bitmaps              = const_cast<u8*>(unifont_plane0);
+    fnt.full_or_half_width_bitmap = const_cast<u8*>(unifont_width);
 
     shell_screen_cfg_t cfg = {};
     cfg.front_end    = fb;
@@ -121,7 +122,7 @@ void init_textconsole::PutChar(char ch)
     cursor = screen->print(cursor, &ch, 1, font_color, background_color, true);
 }
 
-void init_textconsole::PutString(const char* s, uint64_t len)
+void init_textconsole::PutString(const char* s, u64 len)
 {
     if (!ready || screen == nullptr || s == nullptr || len == 0) return;
     cursor = screen->print(cursor, s, (size_t)len, font_color, background_color, true);

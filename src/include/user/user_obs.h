@@ -15,7 +15,7 @@
  * 不回扣，正好符合「reap 打印在 release 之前」的口径。
  * ════════════════════════════════════════════════════════════════════════ */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "Scheduler/obs.h"
 #include "Scheduler/task.h"
@@ -24,16 +24,16 @@
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
 #include "arch/x86_64/cpuid_intel.h"   /* read_gs_u64 */
 
-inline uint64_t obs_rdtsc()
+inline u64 obs_rdtsc()
 {
-    uint32_t lo = 0, hi = 0;
+    u32 lo = 0, hi = 0;
     asm volatile("rdtsc" : "=a"(lo), "=d"(hi) :: "memory");
-    return (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+    return (static_cast<u64>(hi) << 32) | static_cast<u64>(lo);
 }
 
 inline task* obs_current_task()
 {
-    const uint64_t raw = read_gs_u64(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX);
+    const u64 raw = read_gs_u64(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX);
     return reinterpret_cast<task*>(static_cast<uintptr_t>(raw));
 }
 
@@ -44,7 +44,7 @@ inline process* obs_current_process()
     return t->uctx->proc;
 }
 
-inline void obs_note_syscall(task* t, uint64_t nr)
+inline void obs_note_syscall(task* t, u64 nr)
 {
     if (t == nullptr) return;
     ++t->obs.syscall_count;
@@ -53,7 +53,7 @@ inline void obs_note_syscall(task* t, uint64_t nr)
     }
 }
 
-inline void obs_note_syscall_cycles(task* t, uint64_t cycles)
+inline void obs_note_syscall_cycles(task* t, u64 cycles)
 {
     if (t == nullptr) return;
     t->obs.syscall_cycles += cycles;
@@ -74,7 +74,7 @@ inline void obs_note_pf_killed(task* t)
     if (t != nullptr) ++t->obs.pf_killed;
 }
 
-inline void obs_anon_alloc(process* p, uint64_t pages)
+inline void obs_anon_alloc(process* p, u64 pages)
 {
     if (p == nullptr || pages == 0) return;
     mem_obs& m = p->mem;
@@ -83,7 +83,7 @@ inline void obs_anon_alloc(process* p, uint64_t pages)
     if (m.anon_pages_cur > m.anon_pages_peak) m.anon_pages_peak = m.anon_pages_cur;
 }
 
-inline void obs_anon_free(process* p, uint64_t pages)
+inline void obs_anon_free(process* p, u64 pages)
 {
     if (p == nullptr || pages == 0) return;
     mem_obs& m = p->mem;
@@ -92,16 +92,16 @@ inline void obs_anon_free(process* p, uint64_t pages)
     else m.anon_pages_cur = 0;
 }
 
-inline bool obs_nr_hit(const task_obs& o, uint64_t nr)
+inline bool obs_nr_hit(const task_obs& o, u64 nr)
 {
     if (nr >= OBS_NR_MAX) return false;
     return (o.nr_bitmap_printed_0_127[nr >> 6] & (1ull << (nr & 63ull))) != 0;
 }
 
 /* 把关心的调用号映射成稳定的功能位，供脚本 grep `feat=`。 */
-inline uint64_t obs_feature_mask(const task_obs& o)
+inline u64 obs_feature_mask(const task_obs& o)
 {
-    uint64_t m = 0;
+    u64 m = 0;
     if (obs_nr_hit(o, LINUX_NR_MMAP))      m |= OBS_FEAT_MMAP;
     if (obs_nr_hit(o, LINUX_NR_MUNMAP))    m |= OBS_FEAT_MUNMAP;
     if (obs_nr_hit(o, LINUX_NR_MPROTECT))  m |= OBS_FEAT_MPROTECT;

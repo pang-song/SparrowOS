@@ -23,6 +23,7 @@
  *   10 ms 的 cfg_done 用 `kthread_sleep_hres`，只有 100/300 us 的复位时序忙等。
  *   **panic 路径以后必须走单独入口，不能直接复用本函数**（panic 里不能睡眠）。
  */
+#include "abi/base_types.h"
 #include "arch/x86_64/core_hardwares/e1000e/phy_access.hpp"
 
 #include "arch/x86_64/core_hardwares/e1000e/csr.hpp"        // CTRL / STATUS
@@ -40,13 +41,13 @@ namespace cbits = e1000e_abi::bits;
 namespace paddr = e1000e_abi::phy::addr;
 
 // ── clause 22 寄存器号（Linux e1000e phy.h / mii.h）─────────────────
-constexpr uint32_t kMiiBmcr      = 0x00;   // MII_BMCR
-constexpr uint32_t kMiiAdvertise = 0x04;   // MII_ADVERTISE
-constexpr uint32_t kMiiCtrl1000  = 0x09;   // MII_CTRL1000
+constexpr u32 kMiiBmcr      = 0x00;   // MII_BMCR
+constexpr u32 kMiiAdvertise = 0x04;   // MII_ADVERTISE
+constexpr u32 kMiiCtrl1000  = 0x09;   // MII_CTRL1000
 
 // ── BMCR 位（Linux mii.h）──────────────────────────────────────────
-constexpr uint16_t kBmcrAnEnable  = 0x1000; // BMCR_ANENABLE
-constexpr uint16_t kBmcrAnRestart = 0x0200; // BMCR_ANRESTART
+constexpr u16 kBmcrAnEnable  = 0x1000; // BMCR_ANENABLE
+constexpr u16 kBmcrAnRestart = 0x0200; // BMCR_ANRESTART
 
 // ── MII_ADVERTISE 寄存器位（Linux mii.h）───────────────────────────
 //
@@ -55,37 +56,37 @@ constexpr uint16_t kBmcrAnRestart = 0x0200; // BMCR_ANRESTART
 //   Linux `e1000_phy_setup_autoneg` 写寄存器用的是 mii.h 的
 //   `ADVERTISE_10HALF = 0x0020` 这一组。H1 第一版把两者混用，TCG 上
 //   advertise 回读 0x0DEF（多出位 0..3）才暴露——这里按寄存器口径写死。
-constexpr uint16_t kAdv10Half    = 0x0020; // ADVERTISE_10HALF
-constexpr uint16_t kAdv10Full    = 0x0040; // ADVERTISE_10FULL
-constexpr uint16_t kAdv100Half   = 0x0080; // ADVERTISE_100HALF
-constexpr uint16_t kAdv100Full   = 0x0100; // ADVERTISE_100FULL
-constexpr uint16_t kAdvPauseCap  = 0x0400; // ADVERTISE_PAUSE_CAP
-constexpr uint16_t kAdvPauseAsym = 0x0800; // ADVERTISE_PAUSE_ASYM
+constexpr u16 kAdv10Half    = 0x0020; // ADVERTISE_10HALF
+constexpr u16 kAdv10Full    = 0x0040; // ADVERTISE_10FULL
+constexpr u16 kAdv100Half   = 0x0080; // ADVERTISE_100HALF
+constexpr u16 kAdv100Full   = 0x0100; // ADVERTISE_100FULL
+constexpr u16 kAdvPauseCap  = 0x0400; // ADVERTISE_PAUSE_CAP
+constexpr u16 kAdvPauseAsym = 0x0800; // ADVERTISE_PAUSE_ASYM
 
 // ── MII_CTRL1000（Linux mii.h）─────────────────────────────────────
-constexpr uint16_t kAdv1000Half = 0x0100;  // ADVERTISE_1000HALF（我们不对外声明）
-constexpr uint16_t kAdv1000Full = 0x0200;  // ADVERTISE_1000FULL
+constexpr u16 kAdv1000Half = 0x0100;  // ADVERTISE_1000HALF（我们不对外声明）
+constexpr u16 kAdv1000Full = 0x0200;  // ADVERTISE_1000FULL
 
 // ── 复位时序（Linux 82571.c:57 / phy.c:2136）───────────────────────
-constexpr uint64_t kResetDelayUs    = 100;    // phy->reset_delay_us（82571）
-constexpr uint64_t kResetSettleUs   = 300;    // usleep_range(150, 300) 上界
-constexpr uint64_t kCfgDoneDelayUs  = 10'000; // e1000e_get_cfg_done_generic: mdelay(10)
+constexpr u64 kResetDelayUs    = 100;    // phy->reset_delay_us（82571）
+constexpr u64 kResetSettleUs   = 300;    // usleep_range(150, 300) 上界
+constexpr u64 kCfgDoneDelayUs  = 10'000; // e1000e_get_cfg_done_generic: mdelay(10)
 
-inline uint32_t mmio_read32(volatile uint8_t* base, uint32_t off)
+inline u32 mmio_read32(volatile u8* base, u32 off)
 {
-    return *reinterpret_cast<volatile uint32_t*>(base + off);
+    return *reinterpret_cast<volatile u32*>(base + off);
 }
 
-inline void mmio_write32(volatile uint8_t* base, uint32_t off, uint32_t value)
+inline void mmio_write32(volatile u8* base, u32 off, u32 value)
 {
-    *reinterpret_cast<volatile uint32_t*>(base + off) = value;
+    *reinterpret_cast<volatile u32*>(base + off) = value;
 }
 
 // ════════════════════════════════════════════════════════════════
 // 分页读写（phy.c:2500 / 2543，`e1000e_*_phy_reg_bm2`）
 // ════════════════════════════════════════════════════════════════
 
-loc_code_t bm_read_reg(phy_ctx& ctx, uint32_t page, uint32_t reg, uint16_t* out)
+loc_code_t bm_read_reg(phy_ctx& ctx, u32 page, u32 reg, u16* out)
 {
     if (out == nullptr || page > 0xFFFFu)
         return SRC_LOC();
@@ -95,21 +96,21 @@ loc_code_t bm_read_reg(phy_ctx& ctx, uint32_t page, uint32_t reg, uint16_t* out)
     // `BM_PHY_PAGE_SELECT` 的值是 `page`（PHY 内部再左移 5 位）。
     if (page != ctx.page) {
         if (mdic_write(ctx, paddr::BM_PHY_PAGE_SELECT,
-                       static_cast<uint16_t>(page)) != 0)
+                       static_cast<u16>(page)) != 0)
             return SRC_LOC();
         ctx.page = page;
     }
     return mdic_read(ctx, reg & paddr::MAX_REG_ADDRESS, out);
 }
 
-loc_code_t bm_write_reg(phy_ctx& ctx, uint32_t page, uint32_t reg, uint16_t value)
+loc_code_t bm_write_reg(phy_ctx& ctx, u32 page, u32 reg, u16 value)
 {
     if (page > 0xFFFFu)
         return SRC_LOC();
 
     if (page != ctx.page) {
         if (mdic_write(ctx, paddr::BM_PHY_PAGE_SELECT,
-                       static_cast<uint16_t>(page)) != 0)
+                       static_cast<u16>(page)) != 0)
             return SRC_LOC();
         ctx.page = page;
     }
@@ -137,7 +138,7 @@ loc_code_t bm_reset(phy_ctx& ctx)
     if (ctx.regs == nullptr)
         return SRC_LOC();
 
-    const uint32_t ctrl = mmio_read32(ctx.regs, regs::CTRL);
+    const u32 ctrl = mmio_read32(ctx.regs, regs::CTRL);
     mmio_write32(ctx.regs, regs::CTRL, ctrl | cbits::ctrl::PHY_RST);
     (void)mmio_read32(ctx.regs, regs::STATUS);          // e1e_flush
 
@@ -167,34 +168,34 @@ loc_code_t bm_reset(phy_ctx& ctx)
  */
 loc_code_t m88_copper_setup(phy_ctx& ctx)
 {
-    uint16_t adv = 0;
+    u16 adv = 0;
     if (bm_read_reg(ctx, 0, kMiiAdvertise, &adv) != 0)
         return SRC_LOC();
-    adv = static_cast<uint16_t>(
+    adv = static_cast<u16>(
         adv & ~(kAdv10Half | kAdv10Full | kAdv100Half | kAdv100Full |
                 kAdvPauseCap | kAdvPauseAsym));
-    adv = static_cast<uint16_t>(
+    adv = static_cast<u16>(
         adv | kAdv10Half | kAdv10Full | kAdv100Half | kAdv100Full |
         kAdvPauseCap | kAdvPauseAsym);
     if (bm_write_reg(ctx, 0, kMiiAdvertise, adv) != 0)
         return SRC_LOC();
 
-    uint16_t ctrl1000 = 0;
+    u16 ctrl1000 = 0;
     if (bm_read_reg(ctx, 0, kMiiCtrl1000, &ctrl1000) != 0)
         return SRC_LOC();
-    ctrl1000 = static_cast<uint16_t>(ctrl1000 & ~(kAdv1000Half | kAdv1000Full));
-    ctrl1000 = static_cast<uint16_t>(ctrl1000 | kAdv1000Full);
+    ctrl1000 = static_cast<u16>(ctrl1000 & ~(kAdv1000Half | kAdv1000Full));
+    ctrl1000 = static_cast<u16>(ctrl1000 | kAdv1000Full);
     if (bm_write_reg(ctx, 0, kMiiCtrl1000, ctrl1000) != 0)
         return SRC_LOC();
 
-    uint16_t bmcr = 0;
+    u16 bmcr = 0;
     if (bm_read_reg(ctx, 0, kMiiBmcr, &bmcr) != 0)
         return SRC_LOC();
     if (bm_write_reg(ctx, 0, kMiiBmcr,
-                     static_cast<uint16_t>(bmcr | kBmcrAnEnable | kBmcrAnRestart)) != 0)
+                     static_cast<u16>(bmcr | kBmcrAnEnable | kBmcrAnRestart)) != 0)
         return SRC_LOC();
 
-    uint16_t back = 0;
+    u16 back = 0;
     if (bm_read_reg(ctx, 0, kMiiBmcr, &back) != 0)
         return SRC_LOC();
     if ((back & kBmcrAnEnable) == 0)
@@ -212,7 +213,7 @@ loc_code_t m88_copper_setup(phy_ctx& ctx)
  * 缺省（IPGT=8 / IPGR1=8 / IPGR2=6）与 Linux 82574 初始化后的基线一致。
  * PCH 家族填 `nullptr`，理由见 `family_ops::tx_tipg_init` 的注释。
  */
-void bm_tx_tipg_init(volatile uint8_t* regs)
+void bm_tx_tipg_init(volatile u8* regs)
 {
     if (regs == nullptr)
         return;
@@ -259,17 +260,17 @@ constexpr family_profile kProfile82583 = {
 
 } // namespace
 
-const family_profile* family_82574_lookup(uint16_t device_id)
+const family_profile* family_82574_lookup(u16 device_id)
 {
-    for (uint32_t i = 0; i < 4; ++i) {
-        const uint16_t id = kProfile82574.device_ids[i];
+    for (u32 i = 0; i < 4; ++i) {
+        const u16 id = kProfile82574.device_ids[i];
         if (id == 0)
             break;
         if (id == device_id)
             return &kProfile82574;
     }
-    for (uint32_t i = 0; i < 4; ++i) {
-        const uint16_t id = kProfile82583.device_ids[i];
+    for (u32 i = 0; i < 4; ++i) {
+        const u16 id = kProfile82583.device_ids[i];
         if (id == 0)
             break;
         if (id == device_id)

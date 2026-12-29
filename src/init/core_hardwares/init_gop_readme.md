@@ -79,11 +79,11 @@ InitGop::Blit({x, y}, &image);
 
 示例颜色:
 ```cpp
-constexpr uint32_t COLOR_BLACK   = 0xFF000000;
-constexpr uint32_t COLOR_WHITE   = 0xFFFFFFFF;
-constexpr uint32_t COLOR_RED     = 0xFFFF0000;
-constexpr uint32_t COLOR_GREEN   = 0xFF00FF00;
-constexpr uint32_t COLOR_BLUE    = 0xFF0000FF;
+constexpr u32 COLOR_BLACK   = 0xFF000000;
+constexpr u32 COLOR_WHITE   = 0xFFFFFFFF;
+constexpr u32 COLOR_RED     = 0xFFFF0000;
+constexpr u32 COLOR_GREEN   = 0xFF00FF00;
+constexpr u32 COLOR_BLUE    = 0xFF0000FF;
 ```
 
 ## API 参考
@@ -95,11 +95,11 @@ constexpr uint32_t COLOR_BLUE    = 0xFF0000FF;
 - `static void* FrameBuffer()` - 获取帧缓冲区指针
 
 ### 绘图原语
-- `static void PutPixel(Vec2i pos, uint32_t color)` - 画点 (带边界检查)
-- `static void PutPixelUnsafe(Vec2i pos, uint32_t color)` - 画点 (无检查)
-- `static void DrawHLine(Vec2i pos, int len, uint32_t color)` - 画水平线
-- `static void DrawVLine(Vec2i pos, int len, uint32_t color)` - 画垂直线
-- `static void FillRect(Vec2i pos, Vec2i size, uint32_t color)` - 填充矩形
+- `static void PutPixel(Vec2i pos, u32 color)` - 画点 (带边界检查)
+- `static void PutPixelUnsafe(Vec2i pos, u32 color)` - 画点 (无检查)
+- `static void DrawHLine(Vec2i pos, int len, u32 color)` - 画水平线
+- `static void DrawVLine(Vec2i pos, int len, u32 color)` - 画垂直线
+- `static void FillRect(Vec2i pos, Vec2i size, u32 color)` - 填充矩形
 - `static void MoveUp(...)` - 屏幕上移 (用于滚动)
 - `static void Blit(Vec2i pos, const GfxImage* img)` - 图像复制
 

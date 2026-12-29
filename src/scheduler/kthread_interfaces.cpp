@@ -16,6 +16,7 @@
  *   回调 sched_timer_wake_task 只做「set_ready + 入就绪队列」，不扫描、不分配。
  * ========================================================================== */
 
+#include "abi/base_types.h"
 #include <cerrno>
 #include "Scheduler/per_processor_scheduler.h"
 #include "Scheduler/kthread_abi.h"
@@ -38,9 +39,9 @@
 #include "arch/x86_64/Interrupt_system/Interrupt.h"              // TOKEN_FLAG_MASK_TOKEN_SCHEDULE
 #include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"   // send_resched_ipi
 namespace {
-constexpr uint64_t kthread_yield_saved_stack_delta = 16 * sizeof(uint64_t);
+constexpr u64 kthread_yield_saved_stack_delta = 16 * sizeof(u64);
 spinlock_cpp_t global_tid_lock;
-uint64_t global_tid_counter = 0;
+u64 global_tid_counter = 0;
 
 
 [[noreturn]] static inline void panic_state_failed(x64_standard_context_v2* frame,
@@ -82,7 +83,7 @@ void kthread_common_save(x64_standard_context_v2*frame,bool expect_running,task*
     if (expect_running && task_ptr->get_state() != task_state_t::running) {
         WRAITH_LOG("KS1 bad-state pid=%u tsk=%llx cs=%llx rip=%llx rsp=%llx gs=%llx\n",
             (unsigned)fast_get_processor_id(),
-            (unsigned long long)(uint64_t)task_ptr,
+            (unsigned long long)(u64)task_ptr,
             (unsigned long long)frame->core_ctx.idtctx.iret.cs,
             (unsigned long long)frame->core_ctx.idtctx.iret.rip,
             (unsigned long long)frame->core_ctx.idtctx.iret.rsp,
@@ -106,7 +107,7 @@ void kthread_common_save(x64_standard_context_v2*frame,bool expect_running,task*
                 // 栈指针越界 = 上下文已被踩（WRAITH 受害链常见首爆）——先落证再 panic。
                 WRAITH_LOG("KS2 STACK-OOR pid=%u tsk=%llx rsp=%llx sbase=%llx spg=%u top=%llx bot=%llx rip=%llx cs=%llx gs=%llx\n",
                     (unsigned)fast_get_processor_id(),
-                    (unsigned long long)(uint64_t)task_ptr,
+                    (unsigned long long)(u64)task_ptr,
                     (unsigned long long)rsp,
                     (unsigned long long)stack_top,
                     (unsigned)task_ptr->priv_stack_pages,
@@ -134,7 +135,7 @@ void kthread_common_save(x64_standard_context_v2*frame,bool expect_running,task*
 //
 // 同核不投：调用者本身就在这颗核上，它返回路径（系统调用返回 / 内核线程
 // 继续执行）迟早经过调度点，再发 IPI 只是给本核插一个无意义的中断。
-int task_publish_ready(task* t, uint32_t pid, bool kick_immediate)
+int task_publish_ready(task* t, u32 pid, bool kick_immediate)
 {
     per_processor_scheduler* target = get_other_scheduler(pid);
 
@@ -160,7 +161,7 @@ int task_publish_ready(task* t, uint32_t pid, bool kick_immediate)
     return 0;
 }
 
-int task_launch(task *t, uint32_t pid, bool kick_immediate)
+int task_launch(task *t, u32 pid, bool kick_immediate)
 {//还是要符合从内核上下文线程开始，以及基础iret_complex校验的
     if (t == nullptr) return -EINVAL;
 
@@ -200,7 +201,7 @@ int task_launch(task *t, uint32_t pid, bool kick_immediate)
 }
 extern "C" void resched(x64_standard_context_v2 *frame)
 {
-    const uint32_t sched_cpu = fast_get_processor_id();
+    const u32 sched_cpu = fast_get_processor_id();
     // [FIX-F3 / MS-2/14] 每核调度不可重入门：本核已在调度中（next_task_with_routine/sched
     // 尚未提交切换）→ 跳过本次 resched，直接返回让【进行中的】那次调度在 sched() 提交
     // （iretq 飞走）时完成切换。
@@ -220,14 +221,14 @@ extern "C" void resched(x64_standard_context_v2 *frame)
     // 报告 w22：NVMe CQ 中断 → idt_vec_demux_entry(默认分支) → resched(raw_frame)。
     // 记录被中断上下文的 iret.cs/rip/rsp + 当前 rsp/gs，并断言 iret.cs 合法；
     // 另给「帧内 rsp / 当前 rsp 是否落在当前 task 私栈」自证位（栈被踩的自证指纹）。
-    const uint64_t rcs   = frame->core_ctx.idtctx.iret.cs;
-    const uint64_t rlo   = rcs & 0x3ULL;
-    const uint64_t rrip  = frame->core_ctx.idtctx.iret.rip;
-    const uint64_t rirsp = frame->core_ctx.idtctx.iret.rsp;
-    const uint64_t cur_rsp = wraith::rsp_now();
+    const u64 rcs   = frame->core_ctx.idtctx.iret.cs;
+    const u64 rlo   = rcs & 0x3ULL;
+    const u64 rrip  = frame->core_ctx.idtctx.iret.rip;
+    const u64 rirsp = frame->core_ctx.idtctx.iret.rsp;
+    const u64 cur_rsp = wraith::rsp_now();
     task* const cur_task = (task*)wraith::now_running_task();
-    uint64_t sb = 0; uint32_t sp = 0;
-    if (cur_task && (uint64_t)cur_task >= 0xFFFF800000000000ULL) {
+    u64 sb = 0; u32 sp = 0;
+    if (cur_task && (u64)cur_task >= 0xFFFF800000000000ULL) {
         sb = cur_task->priv_stack_base;
         sp = cur_task->priv_stack_pages;
     }
@@ -238,7 +239,7 @@ extern "C" void resched(x64_standard_context_v2 *frame)
         (unsigned long long)rirsp,
         (unsigned long long)cur_rsp,
         (unsigned long long)wraith::gs_now(),
-        (unsigned long long)(uint64_t)cur_task,
+        (unsigned long long)(u64)cur_task,
         (unsigned long long)sb, (unsigned)sp,
         (unsigned)wraith::in_range(rirsp, sb, sp),
         (unsigned)wraith::in_range(cur_rsp, sb, sp));
@@ -252,7 +253,7 @@ extern "C" void resched(x64_standard_context_v2 *frame)
             (unsigned long long)rirsp,
             (unsigned long long)cur_rsp,
             (unsigned long long)wraith::gs_now(),
-            (unsigned long long)(uint64_t)cur_task);
+            (unsigned long long)(u64)cur_task);
         panic_v2(frame, "resched: iret.cs corrupted (interrupt frame clobbered)");
     }
     per_processor_scheduler&scheduler=*get_self_scheduler();
@@ -267,7 +268,7 @@ extern "C" void resched(x64_standard_context_v2 *frame)
         interrupted_task->get_state() != task_state_t::running) {
         WRAITH_TRACE("R3 resched-skip-nonrunning pid=%u tsk=%llx\n",
             (unsigned)fast_get_processor_id(),
-            (unsigned long long)(uint64_t)interrupted_task);
+            (unsigned long long)(u64)interrupted_task);
         each_cpu_self().in_sched = 0;
         return;
     }
@@ -286,7 +287,7 @@ extern "C" void resched(x64_standard_context_v2 *frame)
     }
     scheduler.next_task_with_routine();
 }
-int wakeup_thread(uint64_t tid, bool front_insert){
+int wakeup_thread(u64 tid, bool front_insert){
     interrupt_guard g;
     int find_rc = 0;
     task*task_ptr=task_pool::get_by_tid(tid,find_rc);
@@ -296,7 +297,7 @@ int wakeup_thread(uint64_t tid, bool front_insert){
     spinlock_interrupt_about_guard l(task_ptr->task_lock);
     // [affinity] 唤醒落点按掩码选：0（随波逐流）→ 上次核（软亲和）；
     // 非 0 → 优先上次核（若在掩码内），否则最低置位核。保证入队核一定允许该任务。
-    const uint32_t target_cpu = task_pick_cpu(task_ptr,
+    const u32 target_cpu = task_pick_cpu(task_ptr,
                                               task_ptr->belonged_processor_id,
                                               fast_get_processor_id());
     per_processor_scheduler*target_scheduler=get_other_scheduler(target_cpu);
@@ -329,7 +330,7 @@ int wakeup_thread(uint64_t tid, bool front_insert){
 // 到点唤醒回调：由本核时钟 ISR（ktime::timer_tick）在 IF=0、不持任何时钟队列锁
 // 的上下文里调用。契约：O(1)、不睡眠、不分配；只按「task_lock → 目标核
 // sched_lock」各取一次，两者不嵌套（一次只持一把锁）。
-uint64_t sched_timer_wake_task(void* ctx)
+u64 sched_timer_wake_task(void* ctx)
 {
     task* w = (task*)ctx;
     if (w == nullptr) return 0;
@@ -346,8 +347,8 @@ uint64_t sched_timer_wake_task(void* ctx)
     }
 
     /* [affinity] 落点按掩码选：本核在掩码内就回本核，否则交给允许的核。 */
-    const uint32_t self_cpu   = fast_get_processor_id();
-    const uint32_t target_cpu = task_pick_cpu(w, w->belonged_processor_id, self_cpu);
+    const u32 self_cpu   = fast_get_processor_id();
+    const u32 target_cpu = task_pick_cpu(w, w->belonged_processor_id, self_cpu);
     per_processor_scheduler* target = get_other_scheduler(target_cpu);
     {
         spinlock_interrupt_about_guard g(target->sched_lock);
@@ -370,7 +371,7 @@ int kthread_init(task *t, kthread_creating_package *p)
     t->priv_ctx.core_ctx.idtctx.iret.cs = K_cs_idx << 3;
     t->priv_ctx.core_ctx.idtctx.iret.ss = K_ds_ss_idx << 3;
     t->priv_ctx.core_ctx.idtctx.iret.rflags = INIT_DEFAULT_RFLAGS;
-    t->priv_ctx.rdi = (uint64_t)p->func_raw;
+    t->priv_ctx.rdi = (u64)p->func_raw;
     t->priv_ctx.rsi = p->args[0];
     t->priv_ctx.rdx = p->args[1];
     t->priv_ctx.rcx = p->args[2];
@@ -394,12 +395,12 @@ int kthread_init(task *t, kthread_creating_package *p)
         t->priv_stack_pages = DEFAULT_PRIVSTACK_PGS_COUNT;
     }
     t->priv_ctx.core_ctx.idtctx.iret.rsp = t->priv_stack_base + (t->priv_stack_pages << 12) - 64;
-    t->priv_ctx.core_ctx.idtctx.iret.rip = (uint64_t)&allkthread_true_enter;
+    t->priv_ctx.core_ctx.idtctx.iret.rip = (u64)&allkthread_true_enter;
     t->choose = task::ctx_choose::priv;
     return 0;
 }
 
-uint64_t creat_kthread(kthread_creating_package *p, int* rc)
+u64 creat_kthread(kthread_creating_package *p, int* rc)
 {
     if (p == nullptr || rc == nullptr) {
         if (rc != nullptr) *rc = -EINVAL;
@@ -422,7 +423,7 @@ uint64_t creat_kthread(kthread_creating_package *p, int* rc)
     }
 
     task* t=task::basic_constructor(p->name);
-    uint64_t tid=t->get_tid();
+    u64 tid=t->get_tid();
     // [affinity] 创建期写入；必须早于 task_launch（后者把任务发布到 ready_queue 后，
     // 调度器即开始无锁读取本字段）。task_launch 会再校验 launch_pid ∈ 掩码。
     t->affinity = p->affinity;
@@ -436,7 +437,7 @@ uint64_t creat_kthread(kthread_creating_package *p, int* rc)
     if (*rc < 0) return INVALID_TID;
     return tid;
 }
-int release_kthread(uint64_t tid)
+int release_kthread(u64 tid)
 {
     int find_rc = 0;
     task*t=task_pool::get_by_tid(tid,find_rc);
@@ -451,7 +452,7 @@ int release_kthread(uint64_t tid)
     // 就绝不能被回收其内核栈（否则栈 UAF / 物理页被二次分配为另一任务的栈）。
     // 拥有核的 sched() 交接点必然把它换出登记，且不需要本核做任何事（不会死锁）→ 有界自旋等待。
     if (sched_owner_cpu(t) >= 0) {
-        for (uint32_t relax = 0; relax < 2000000u; ++relax) {
+        for (u32 relax = 0; relax < 2000000u; ++relax) {
             if (sched_owner_cpu(t) < 0) break;
             asm volatile("pause" ::: "memory");
         }
@@ -498,6 +499,6 @@ bool request_kill(task* target)
         }
     }
     // 锁外发 IPI：只写 ICR、不等待，但没必要在 task_lock 临界区里做 MMIO。
-    if (ipi_cpu >= 0) send_resched_ipi((uint32_t)ipi_cpu);
+    if (ipi_cpu >= 0) send_resched_ipi((u32)ipi_cpu);
     return true;
 }

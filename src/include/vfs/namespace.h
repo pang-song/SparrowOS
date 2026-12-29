@@ -29,7 +29,7 @@
  * EISDIR/EOPNOTSUPP/ENOMEM）。
  * ──────────────────────────────────────────────────────────────────────── */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "vfs/path.h"
 
@@ -42,7 +42,7 @@ struct vfs_view_t;
  * 名字副本失败；以及后端透传（如 -ENOTEMPTY）。失败时 dentry 状态不变，无副作用。
  * 不可重试需修正路径/flags。 */
 int vfs_rename(vfs_view_t* view, const vfs_path_at_t& old_at,
-               const vfs_path_at_t& new_at, uint32_t flags);
+               const vfs_path_at_t& new_at, u32 flags);
 
 /* ── 硬链接（M4-4）──
  * old_path 必须是已存在的**非目录正项**；new_path 的最后一段必须不存在。
@@ -87,4 +87,4 @@ int vfs_symlink(vfs_view_t* view, const path_t* base, const char* path,
  *     -EOPNOTSUPP 后端无 readlink）；失败不写 buf（除后端自己行为），无副作用；
  *     不可重试需修正路径/缓冲容量。 */
 int vfs_readlink(vfs_view_t* view, const vfs_path_at_t& at,
-                 char* buf, uint32_t bufsiz);
+                 char* buf, u32 bufsiz);

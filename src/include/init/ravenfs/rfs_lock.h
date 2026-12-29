@@ -46,14 +46,14 @@
  *     持有者或等待者。
  *   · 锁序不因实现而变，见 Docs/LockDiscipline.md §3.5。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 
 namespace rfs {
 
 /* ── 存储预算（世界锁对象必须装得下）──────────────────────────────── */
-inline constexpr uint32_t rfs_lock_storage_bytes = 128;
-inline constexpr uint8_t  rfs_lock_storage_align_log2 = 6;      /* 64 B */
-inline constexpr uint64_t rfs_lock_storage_align = 1ull << rfs_lock_storage_align_log2;
+inline constexpr u32 rfs_lock_storage_bytes = 128;
+inline constexpr u8  rfs_lock_storage_align_log2 = 6;      /* 64 B */
+inline constexpr u64 rfs_lock_storage_align = 1ull << rfs_lock_storage_align_log2;
 
 /* ── 存储（不透明；世界就地构造自己的锁类型）────────────────────── */
 struct rfs_mutex;
@@ -103,7 +103,7 @@ struct alignas(rfs_lock_storage_align) rfs_rwlock {
  *   destroy 时深度非 0）。真锁世界恒返回 0 —— 真锁的违规会以死锁/UB
  *   暴露，不需要这个计数。 */
 const char* rfs_lock_impl_name();
-uint64_t rfs_lock_violations();
+u64 rfs_lock_violations();
 
 /* ── RAII guard（不可拷贝）────────────────────────────────────────── */
 class rfs_mutex_guard {

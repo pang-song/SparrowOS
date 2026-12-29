@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 
 // ════════════════════════════════════════════════════════════════
 // asset_names — 资产全名常量表（ABI 稳定层，init/kernel 双世界共用）
@@ -109,7 +109,7 @@ namespace asset_names {
         dram_module0, dram_module1, dram_module2, dram_module3,
         dram_module4, dram_module5, dram_module6, dram_module7,
     };
-    inline constexpr uint32_t dram_module_count = sizeof(dram_module) / sizeof(dram_module[0]);
+    inline constexpr u32 dram_module_count = sizeof(dram_module) / sizeof(dram_module[0]);
 
     // ── 全名总表（mem_init 全局遍历用；注册序 = 数组序）──
     inline constexpr const char* all[] = {
@@ -131,7 +131,7 @@ namespace asset_names {
         dram_module0, dram_module1, dram_module2, dram_module3,
         dram_module4, dram_module5, dram_module6, dram_module7,
     };
-    inline constexpr uint32_t all_count() {
+    inline constexpr u32 all_count() {
         return sizeof(all) / sizeof(all[0]);
     }
 }

@@ -48,16 +48,16 @@
  * 名字哈希：XXH64(seed=0)，小端序读，与 god `name_hash`（ravenfs_juvenile.cpp）
  * 逐位一致；值落盘（ddentry_t.hash），跨挂载稳定。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "init/ravenfs/rfs_internal.h"
 
 namespace rfs {
 
 /// dentry 叶/内节点有效条目上限（= entries[127]/hints[127] 去掉末尾插入瞬时槽）
-inline constexpr uint32_t dentry_leaf_entries_max = 126;
+inline constexpr u32 dentry_leaf_entries_max = 126;
 
 /// 分裂划分（god dentry_leaf_split / dentry_inner_split：左 63 / 右 count-63）
-inline constexpr uint32_t dentry_split_left = 63;
+inline constexpr u32 dentry_split_left = 63;
 
 /**
  * XXH64（seed = 0），小端序读取。与 god name_hash 的算法/种子/字节序对位；
@@ -65,7 +65,7 @@ inline constexpr uint32_t dentry_split_left = 63;
  * @param data 允许为空（len == 0 时）
  * @param len  字节数
  */
-uint64_t xxh64_seed0(const void* data, uint64_t len);
+u64 xxh64_seed0(const void* data, u64 len);
 
 /**
  * 流式 XXH64（seed = 0）—— 与 xxh64_seed0 **同一算法、逐位等价**：
@@ -76,23 +76,23 @@ uint64_t xxh64_seed0(const void* data, uint64_t len);
  * 整文件缓冲（draft §5.4），因此必须流式累加。状态 96B，纯值类型，可放栈上。
  */
 struct xxh64_state {
-    uint64_t total_len = 0;   ///< 已喂入字节总数
-    uint64_t v[4]      = {0, 0, 0, 0}; ///< 四条 lane 累加器
-    uint8_t  mem[32]   = {};  ///< 不足 32B 的尾块暂存
-    uint32_t memsize   = 0;   ///< mem 内有效字节数
+    u64 total_len = 0;   ///< 已喂入字节总数
+    u64 v[4]      = {0, 0, 0, 0}; ///< 四条 lane 累加器
+    u8  mem[32]   = {};  ///< 不足 32B 的尾块暂存
+    u32 memsize   = 0;   ///< mem 内有效字节数
 };
 
 /// 复位为 seed = 0 的初始态（与 xxh64_seed0 的起点一致）。
 void xxh64_reset(xxh64_state* st);
 
 /// 喂入一段字节流；data 可为空（len == 0 时），st 为空则 no-op。
-void xxh64_update(xxh64_state* st, const void* data, uint64_t len);
+void xxh64_update(xxh64_state* st, const void* data, u64 len);
 
 /// 取摘要（不消耗状态；可重复调用得同一值）。
-uint64_t xxh64_digest(const xxh64_state* st);
+u64 xxh64_digest(const xxh64_state* st);
 
 /// 名字哈希：对 NUL 结尾名字的 strlen 字节做 xxh64_seed0。
-uint64_t dentry_name_hash(const char* name);
+u64 dentry_name_hash(const char* name);
 
 /**
  * 遍历一棵 dentry B+tree 的全部条目（崩溃恢复专用：只看 inode，不解析名字）。
@@ -110,9 +110,9 @@ uint64_t dentry_name_hash(const char* name);
  * @param ctx        透传
  * @return RC_OK / RC_ERR_*（树结构异常 / inode 越界）/ 回调返回值
  */
-int dentry_for_each_entry(mount& m, uint64_t tree_root,
-                          int (*visit)(void* ctx, uint64_t ino),
-                          int (*visit_node)(void* ctx, uint64_t blk),
+int dentry_for_each_entry(mount& m, u64 tree_root,
+                          int (*visit)(void* ctx, u64 ino),
+                          int (*visit_node)(void* ctx, u64 blk),
                           void* ctx);
 
 /**
@@ -128,7 +128,7 @@ int dentry_for_each_entry(mount& m, uint64_t tree_root,
  *         RC_ERR_NOT_SUPPORTED（子目录带名字数据面：trimmed 只在 mount 里装了
  *         root 的面，读不了别的目录的长名尾部）
  */
-int dentry_lookup(mount& m, const char* path, uint64_t* out_ino);
+int dentry_lookup(mount& m, const char* path, u64* out_ino);
 
 /**
  * 「创建并插入」一个普通文件条目（trimmed 只建 REGULAR）。
@@ -155,7 +155,7 @@ int dentry_lookup(mount& m, const char* path, uint64_t* out_ino);
  * 注：owner（父目录）inode 的 **size 已维护**（W7.6：先计数落盘 → 再提交条目，
  *     失败复位）；父目录的 link_count 只在 dentry_mkdir 里变。
  */
-int dentry_create(mount& m, const char* path, uint64_t* out_ino);
+int dentry_create(mount& m, const char* path, u64* out_ino);
 
 /**
  * 建目录（根下或一级子目录里；2026-11-02 新增，对齐 god ravenfs_mkdir）。
@@ -169,7 +169,7 @@ int dentry_create(mount& m, const char* path, uint64_t* out_ino);
  *         （> 40B）/ RC_ERR_NO_INODE / RC_ERR_NO_BLOCK / RC_ERR_IO /
  *         RC_ERR_STATE；失败时目录条目与已分配槽位/块全部回滚。
  */
-int dentry_mkdir(mount& m, const char* path, uint64_t* out_ino);
+int dentry_mkdir(mount& m, const char* path, u64* out_ino);
 
 /**
  * 调试口（自测 / 报告用，不构成盘面契约）：树高。
@@ -177,14 +177,14 @@ int dentry_mkdir(mount& m, const char* path, uint64_t* out_ino);
  * （1 = 只有根叶；2 = 根内节点 + 叶；…）。
  * @return RC_OK / RC_ERR_STATE（超深、角色不符）/ RC_ERR_IO
  */
-int dentry_tree_depth(mount& m, uint32_t* out_depth);
+int dentry_tree_depth(mount& m, u32* out_depth);
 
 /// 全树统计（自测 / 报告用）：结构校验 + 计数
 struct dentry_stats {
-    uint32_t depth       = 0;  ///< 树高层数（1 = 只有根叶）
-    uint32_t inner_nodes = 0;  ///< 内节点个数
-    uint32_t leaves      = 0;  ///< 叶个数
-    uint64_t entries     = 0;  ///< 全树条目总数
+    u32 depth       = 0;  ///< 树高层数（1 = 只有根叶）
+    u32 inner_nodes = 0;  ///< 内节点个数
+    u32 leaves      = 0;  ///< 叶个数
+    u64 entries     = 0;  ///< 全树条目总数
 };
 
 /**

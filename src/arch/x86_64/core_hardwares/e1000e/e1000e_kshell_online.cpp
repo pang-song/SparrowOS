@@ -14,6 +14,7 @@
  * 模块总览与拆分地图见 `e1000e_kshell_internal.hpp`。
  */
 
+#include "abi/base_types.h"
 #include "e1000e_kshell_internal.hpp"
 
 #include "log/printk.h"
@@ -41,7 +42,7 @@ loc_code_t probe_in_job()
 /// 默认 false：H4 巨帧 PHY workaround 的 enable 分支在本机硅片上会把 RX 弄坏
 /// （实机 A/B 见 device_v1.hpp 的 `set_jumbo_phy()` 注释）。
 /// 由 `do_online` 在启动作业前置位，`online_body` 在作业线程里应用到设备对象。
-static uint32_t g_jumbo_phy_mask = 0;
+static u32 g_jumbo_phy_mask = 0;
 
 void* online_body(void*)
 {
@@ -90,10 +91,10 @@ int do_online(const line_t* line, exec_log_slice& out)
     // 默认**不跑** H4 巨帧 PHY workaround；`jumbo` = 全开（mask=0xF），
     // `jumbo=<1|2|4|8|...>` 逐组打开（bit0 KMRN CTRL / bit1 769.23 /
     // bit2 769.16 / bit3 776.20+776.23），`nojumbo` 是历史脚本的别名。
-    uint32_t jumbo_mask = 0;
+    u32 jumbo_mask = 0;
     const token_t* argv[8] = {};
-    uint32_t argc = 0;
-    for (uint32_t i = 0; i < line->token_count && argc < 8; ++i) {
+    u32 argc = 0;
+    for (u32 i = 0; i < line->token_count && argc < 8; ++i) {
         if (i == 2 && tok_is(line->tokens[i], "nojumbo"))
             continue;
         if (i == 2 && tok_is(line->tokens[i], "jumbo")) {
@@ -104,7 +105,7 @@ int do_online(const line_t* line, exec_log_slice& out)
         if (i == 2 && line->tokens[i].len > 6) {
             const char* k = "jumbo=";
             is_jumbo_eq = true;
-            for (uint32_t c = 0; c < 6; ++c) {
+            for (u32 c = 0; c < 6; ++c) {
                 if (line->tokens[i].str[c] != k[c]) {
                     is_jumbo_eq = false;
                     break;
@@ -115,7 +116,7 @@ int do_online(const line_t* line, exec_log_slice& out)
             jumbo_mask = 0;
             for (size_t k = 6; k < line->tokens[i].len; ++k) {
                 const char c = line->tokens[i].str[k];
-                const uint32_t d = (c >= '0' && c <= '9') ? uint32_t(c - '0')
+                const u32 d = (c >= '0' && c <= '9') ? u32(c - '0')
                                                           : 0xFFFFu;
                 if (d > 15u)
                     break;
@@ -130,7 +131,7 @@ int do_online(const line_t* line, exec_log_slice& out)
         }
         argv[argc++] = &line->tokens[i];
     }
-    const uint32_t eff_count = argc;
+    const u32 eff_count = argc;
 
     pcie_cfg::bdf_t bdf{};
     if (eff_count < 3) {
@@ -171,7 +172,7 @@ int do_online(const line_t* line, exec_log_slice& out)
 
     g_jumbo_phy_mask = jumbo_mask;
 
-    uint32_t id = 0;
+    u32 id = 0;
     if (!job_launch(job_kind_t::online, online_body, 0, 0, &id, out))
         return fail();
 

@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "abi/panic_v2.h"
 
@@ -39,7 +39,7 @@
 // ════════════════════════════════════════════════════════════════════
 
 // 实际承担"微秒源"的那一层。none = 只有 RTC 秒（或连 RTC 都没有）。
-enum panic_clock_src : uint8_t {
+enum panic_clock_src : u8 {
     PANIC_CLOCK_NONE = 0,
     PANIC_CLOCK_RTC  = 1,   ///< 只有秒级锚点（无 TSC / 无 HPET）
     PANIC_CLOCK_TSC  = 2,   ///< 微秒主力：rdtsc × fs_per_cycle
@@ -48,51 +48,51 @@ enum panic_clock_src : uint8_t {
 
 struct panic_time_report {
     // ── 环境与 CPU 能力（只记录，不驱动任何写操作）──
-    uint8_t  env;               ///< runtime_env：0=BARE 1=KVM 2=TCG
-    uint8_t  tsc_present;       ///< CPUID.1H:EDX[4]
-    uint8_t  tsc_invariant;     ///< CPUID.80000007H:EDX[8]（跨 P-state 恒定）
-    uint8_t  tsc_deadline;      ///< CPUID.1H:ECX[24]（仅记录：panic 不设定时器）
+    u8  env;               ///< runtime_env：0=BARE 1=KVM 2=TCG
+    u8  tsc_present;       ///< CPUID.1H:EDX[4]
+    u8  tsc_invariant;     ///< CPUID.80000007H:EDX[8]（跨 P-state 恒定）
+    u8  tsc_deadline;      ///< CPUID.1H:ECX[24]（仅记录：panic 不设定时器）
 
     // ── TSC 三端 ──
-    uint8_t  has_cpuid15;       ///< 端 1 可用
-    uint8_t  has_cpuid16;       ///< 端 2 可用
-    uint8_t  has_measured;      ///< 端 3 可用（HPET 窗口实测成功）
-    uint8_t  tsc_confirmed;     ///< 15H 与实测互证通过（≤1%）
-    uint8_t  tsc_trusted;       ///< 最终频率是否被"15H 或实测"背书
+    u8  has_cpuid15;       ///< 端 1 可用
+    u8  has_cpuid16;       ///< 端 2 可用
+    u8  has_measured;      ///< 端 3 可用（HPET 窗口实测成功）
+    u8  tsc_confirmed;     ///< 15H 与实测互证通过（≤1%）
+    u8  tsc_trusted;       ///< 最终频率是否被"15H 或实测"背书
 
     // ── HPET ──
-    uint8_t  hpet_mapped;       ///< UC 映射成功（不保证可用）
-    uint8_t  hpet_enabled;      ///< GEN_CONFIG.ENABLE_CNF（init 已开；只读位）
-    uint8_t  hpet_64bit;        ///< GCAP_ID.COUNT_SIZE_CAP
-    uint8_t  hpet_usable;       ///< 以上都成立才置位
+    u8  hpet_mapped;       ///< UC 映射成功（不保证可用）
+    u8  hpet_enabled;      ///< GEN_CONFIG.ENABLE_CNF（init 已开；只读位）
+    u8  hpet_64bit;        ///< GCAP_ID.COUNT_SIZE_CAP
+    u8  hpet_usable;       ///< 以上都成立才置位
 
     // ── RTC / 结果 ──
-    uint8_t  has_rtc;           ///< CMOS 读出合法时间
-    uint8_t  clock_src;         ///< panic_clock_src
-    uint8_t  reserved0;
-    uint8_t  reserved1;
+    u8  has_rtc;           ///< CMOS 读出合法时间
+    u8  clock_src;         ///< panic_clock_src
+    u8  reserved0;
+    u8  reserved1;
 
-    uint32_t tsc_fs_per_cycle;  ///< 最终采用的飞秒/tick（0 = 不可用）
-    uint32_t cpuid15_crystal_hz;///< 端 1 的晶体频率（ECX）
-    uint32_t cpuid15_ratio_num; ///< 端 1 的 EBX（TSC:晶体 = EBX:EAX）
-    uint32_t cpuid15_ratio_den; ///< 端 1 的 EAX
+    u32 tsc_fs_per_cycle;  ///< 最终采用的飞秒/tick（0 = 不可用）
+    u32 cpuid15_crystal_hz;///< 端 1 的晶体频率（ECX）
+    u32 cpuid15_ratio_num; ///< 端 1 的 EBX（TSC:晶体 = EBX:EAX）
+    u32 cpuid15_ratio_den; ///< 端 1 的 EAX
 
-    uint64_t tsc_hz_cpuid15;    ///< 端 1 结果（Hz）
-    uint64_t tsc_hz_cpuid16;    ///< 端 2 结果（Hz）
-    uint64_t tsc_hz_measured;   ///< 端 3 结果（Hz）
-    uint64_t tsc_hz;            ///< 最终采用（Hz）
-    uint64_t hpet_period_fs;    ///< GCAP_ID.COUNTER_CLK_PERIOD
+    u64 tsc_hz_cpuid15;    ///< 端 1 结果（Hz）
+    u64 tsc_hz_cpuid16;    ///< 端 2 结果（Hz）
+    u64 tsc_hz_measured;   ///< 端 3 结果（Hz）
+    u64 tsc_hz;            ///< 最终采用（Hz）
+    u64 hpet_period_fs;    ///< GCAP_ID.COUNTER_CLK_PERIOD
     vaddr_t  hpet_va;           ///< 运行期分区里的 UC VA（0 = 未映射）
-    uint64_t rtc_epoch_s;       ///< RTC 锚点（Unix 秒；0 = 未读到）
-    uint64_t anchor_ticks;      ///< 锚点时刻所选时基的原始 tick（TSC 或 HPET）
-    uint64_t anchor_ns;         ///< 锚点时刻的 epoch 纳秒
+    u64 rtc_epoch_s;       ///< RTC 锚点（Unix 秒；0 = 未读到）
+    u64 anchor_ticks;      ///< 锚点时刻所选时基的原始 tick（TSC 或 HPET）
+    u64 anchor_ns;         ///< 锚点时刻的 epoch 纳秒
 };
 
 struct panic_wall_clock {
-    uint64_t posix_s;     ///< Unix 秒
-    uint32_t nanoseconds; ///< 秒内纳秒
-    uint8_t  src;         ///< panic_clock_src（本次换算用的微秒源）
-    uint8_t  reserved[3];
+    u64 posix_s;     ///< Unix 秒
+    u32 nanoseconds; ///< 秒内纳秒
+    u8  src;         ///< panic_clock_src（本次换算用的微秒源）
+    u8  reserved[3];
 };
 
 // 解析三层时间源并锚定。必须在 panic_mmu_rebuild 之后调用（HPET 要 UC 映射），
@@ -105,13 +105,13 @@ bool panic_time_init(const panic_bbs_t* bbs);
 void panic_time_now(panic_wall_clock* out);
 
 // 自 epoch 起的纳秒（未锚定 = 自 init 起的纳秒；两者都可用于间隔测量）。
-uint64_t panic_time_now_ns();
-uint64_t panic_time_now_us();
+u64 panic_time_now_ns();
+u64 panic_time_now_us();
 
 // 裸 TSC（不换算、不锚定）：给"只想知道 tick 差"的取证点用。
-uint64_t panic_time_raw_tsc();
+u64 panic_time_raw_tsc();
 
 // 忙等（只读当前时基；给设备超时/校准用）。没有时基时直接返回。
-void panic_time_spin_us(uint64_t us);
+void panic_time_spin_us(u64 us);
 
 const panic_time_report* panic_time_get();

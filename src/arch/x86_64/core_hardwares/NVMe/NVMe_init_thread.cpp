@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "arch/x86_64/core_hardwares/NVMe/NVMe_surface.h"
 #include "arch/x86_64/PCIe/base.h"
 #include "arch/x86_64/PCIe/parsed.h"
@@ -12,59 +13,59 @@
 // ============================================================
 // NVMe PCIe 类码
 // ============================================================
-constexpr uint8_t  PCI_BASE_CLASS_MASS_STORAGE = 0x01;
-constexpr uint8_t  PCI_SUB_CLASS_NVM           = 0x08;
+constexpr u8  PCI_BASE_CLASS_MASS_STORAGE = 0x01;
+constexpr u8  PCI_SUB_CLASS_NVM           = 0x08;
 
 // ============================================================
 // 线程参数
 // ============================================================
 struct nvme_init_thread_arg {
-    uint32_t       node_index;
+    u32       node_index;
     NVMe_Controller* ctrl;
-    volatile uint64_t* report;   // 共享 u64 汇报画板槽位（nullptr = 不汇报，兼容 Init 旧路径）
+    volatile u64* report;   // 共享 u64 汇报画板槽位（nullptr = 不汇报，兼容 Init 旧路径）
 };
 
 // ============================================================
 // 汇报画板语义：0 = 进行中，1 = 成功，2 = 失败
 // ============================================================
-constexpr uint64_t NVME_BOARD_IN_FLIGHT = 0;
-constexpr uint64_t NVME_BOARD_OK        = 1;
-constexpr uint64_t NVME_BOARD_FAIL      = 2;
+constexpr u64 NVME_BOARD_IN_FLIGHT = 0;
+constexpr u64 NVME_BOARD_OK        = 1;
+constexpr u64 NVME_BOARD_FAIL      = 2;
 
 // 并行初始化/关机的轮询参数：总上限 5s，每轮遍历后睡眠 50us
 // （故意不用 bq_system —— 理论上占用率更优，但更复杂且不一定延迟友好）
-constexpr uint64_t NVME_PARALLEL_TIMEOUT_US = 5 * 1000 * 1000;  // 5s
-constexpr uint64_t NVME_PARALLEL_POLL_US    = 50;               // 50us
+constexpr u64 NVME_PARALLEL_TIMEOUT_US = 5 * 1000 * 1000;  // 5s
+constexpr u64 NVME_PARALLEL_POLL_US    = 50;               // 50us
 
 // ============================================================
 // scan_pcie_nvme_count: 遍历 PCIe 枚举空间，统计 NVMe 控制器数量
 // ============================================================
-static uint32_t scan_pcie_nvme_count()
+static u32 scan_pcie_nvme_count()
 {
     if (!global_container) return 0;
 
-    uint32_t count = 0;
+    u32 count = 0;
     for (auto it = global_container->begin(); it != global_container->end(); ++it) {
         const ecam_node_t& seg = *it;
 
-        for (uint16_t bus = seg.start_bus_num;
+        for (u16 bus = seg.start_bus_num;
              bus < seg.start_bus_num + seg.bus_count; bus++)
         {
-            for (uint8_t dev = 0; dev < 32; dev++) {
-                for (uint8_t func = 0; func < 8; func++) {
-                    uint64_t off = (uint64_t)(bus - seg.start_bus_num) * 32 * 8 * 0x1000
-                                 + (uint64_t)dev * 8 * 0x1000
-                                 + (uint64_t)func * 0x1000;
-                    volatile auto* cfg = (volatile uint8_t*)(seg.vminterval.vbase() + off);
+            for (u8 dev = 0; dev < 32; dev++) {
+                for (u8 func = 0; func < 8; func++) {
+                    u64 off = (u64)(bus - seg.start_bus_num) * 32 * 8 * 0x1000
+                                 + (u64)dev * 8 * 0x1000
+                                 + (u64)func * 0x1000;
+                    volatile auto* cfg = (volatile u8*)(seg.vminterval.vbase() + off);
 
-                    uint16_t vendor = *(volatile uint16_t*)(cfg + 0x00);
+                    u16 vendor = *(volatile u16*)(cfg + 0x00);
                     if (vendor == 0xFFFF) {
                         if (func == 0) break;  // 单功能设备，跳过其余 func
                         continue;
                     }
 
-                    uint8_t base_cls = *(volatile uint8_t*)(cfg + 0x0B);
-                    uint8_t sub_cls  = *(volatile uint8_t*)(cfg + 0x0A);
+                    u8 base_cls = *(volatile u8*)(cfg + 0x0B);
+                    u8 sub_cls  = *(volatile u8*)(cfg + 0x0A);
                     if (base_cls == PCI_BASE_CLASS_MASS_STORAGE &&
                         sub_cls == PCI_SUB_CLASS_NVM)
                     {
@@ -95,9 +96,9 @@ static void* nvme_init_thread_entry(void* arg)
     const int rc = NVMe_Controller::device_init(a->ctrl);
     if (rc < 0) {
         pr_err("[NVMe] node %u: init failed rc=%d\n",
-               (uint32_t)a->node_index, rc);
+               (u32)a->node_index, rc);
     } else {
-        pr_info("[NVMe] node %u: init OK\n", (uint32_t)a->node_index);
+        pr_info("[NVMe] node %u: init OK\n", (u32)a->node_index);
     }
 
     if (a->report) {
@@ -121,13 +122,13 @@ static void* nvme_init_thread_entry(void* arg)
 //   6. 等待所有线程完成
 //   7. 输出汇总结果
 // ============================================================
-int NVMe_Controller::Init(uint64_t flags)
+int NVMe_Controller::Init(u64 flags)
 {
     (void)flags;
 
     // ---- 1. 第一遍扫描：统计数量 ----
-    uint32_t nvme_count = scan_pcie_nvme_count();
-    pr_info("[NVMe] Found %u controller(s)\n", (uint32_t)nvme_count);
+    u32 nvme_count = scan_pcie_nvme_count();
+    pr_info("[NVMe] Found %u controller(s)\n", (u32)nvme_count);
 
     if (nvme_count == 0) {
         node_array    = nullptr;
@@ -143,29 +144,29 @@ int NVMe_Controller::Init(uint64_t flags)
     }
 
     // ---- 3. 第二遍扫描：填充 node 信息 ----
-    uint32_t index = 0;
+    u32 index = 0;
     if (global_container) {
         for (auto it = global_container->begin(); it != global_container->end(); ++it) {
             const ecam_node_t& seg_ecam = *it;
 
-            for (uint8_t bus = seg_ecam.start_bus_num;
+            for (u8 bus = seg_ecam.start_bus_num;
                  bus < seg_ecam.start_bus_num + seg_ecam.bus_count && index < nvme_count; bus++)
             {
-                for (uint8_t dev = 0; dev < 32 && index < nvme_count; dev++) {
-                    for (uint8_t func = 0; func < 8 && index < nvme_count; func++) {
-                        uint64_t off = (uint64_t)(bus - seg_ecam.start_bus_num) * 32 * 8 * 0x1000
-                                     + (uint64_t)dev * 8 * 0x1000
-                                     + (uint64_t)func * 0x1000;
-                        volatile auto* cfg = (volatile uint8_t*)(seg_ecam.vminterval.vbase() + off);
+                for (u8 dev = 0; dev < 32 && index < nvme_count; dev++) {
+                    for (u8 func = 0; func < 8 && index < nvme_count; func++) {
+                        u64 off = (u64)(bus - seg_ecam.start_bus_num) * 32 * 8 * 0x1000
+                                     + (u64)dev * 8 * 0x1000
+                                     + (u64)func * 0x1000;
+                        volatile auto* cfg = (volatile u8*)(seg_ecam.vminterval.vbase() + off);
 
-                        uint16_t vendor = *(volatile uint16_t*)(cfg + 0x00);
+                        u16 vendor = *(volatile u16*)(cfg + 0x00);
                         if (vendor == 0xFFFF) {
                             if (func == 0) break;
                             continue;
                         }
 
-                        uint8_t base_cls = *(volatile uint8_t*)(cfg + 0x0B);
-                        uint8_t sub_cls  = *(volatile uint8_t*)(cfg + 0x0A);
+                        u8 base_cls = *(volatile u8*)(cfg + 0x0B);
+                        u8 sub_cls  = *(volatile u8*)(cfg + 0x0A);
                         if (base_cls == PCI_BASE_CLASS_MASS_STORAGE &&
                             sub_cls == PCI_SUB_CLASS_NVM)
                         {
@@ -188,20 +189,20 @@ int NVMe_Controller::Init(uint64_t flags)
 
     // ---- 4. 创建 NVMe_Controller 实例 ----
     // 先全部创建完再 spawn 线程，避免 node_array 的不确定性
-    for (uint32_t i = 0; i < nvme_count; i++) {
+    for (u32 i = 0; i < nvme_count; i++) {
         node_array[i].controller = new NVMe_Controller(
             node_array[i].ecam_va,
             node_array[i].pcie_seg, node_array[i].pcie_bus,
-            static_cast<uint8_t>(node_array[i].pcie_dev),
-            static_cast<uint8_t>(node_array[i].pcie_func));
+            static_cast<u8>(node_array[i].pcie_dev),
+            static_cast<u8>(node_array[i].pcie_func));
     }
 
     // ---- 5. 并行初始化 ----
     nvme_init_thread_arg* thread_args   = new nvme_init_thread_arg[nvme_count]();
-    uint64_t*             tids           = new uint64_t[nvme_count]();
+    u64*             tids           = new u64[nvme_count]();
 
-    uint32_t spawned = 0;
-    for (uint32_t i = 0; i < nvme_count; i++) {
+    u32 spawned = 0;
+    for (u32 i = 0; i < nvme_count; i++) {
         thread_args[i].node_index  = i;
         thread_args[i].ctrl        = node_array[i].controller;
 
@@ -209,8 +210,8 @@ int NVMe_Controller::Init(uint64_t flags)
         kthread_creating_package pkg{};
         char thread_name[32];
         klog::format_to(thread_name, sizeof(thread_name), "nvme_init_%u", (unsigned)i);
-        pkg.func_raw   = (uint64_t)nvme_init_thread_entry;
-        pkg.args[0]    = (uint64_t)&thread_args[i];
+        pkg.func_raw   = (u64)nvme_init_thread_entry;
+        pkg.args[0]    = (u64)&thread_args[i];
         pkg.args[1]    = 0;
         pkg.args[2]    = 0;
         pkg.args[3]    = 0;
@@ -220,27 +221,27 @@ int NVMe_Controller::Init(uint64_t flags)
         tids[i] = creat_kthread(&pkg, &spawn_rc);
         if (tids[i] == INVALID_TID || spawn_rc < 0) {
             pr_err("[NVMe] Failed to spawn init thread for node %u rc=%d\n",
-                   (uint32_t)i, spawn_rc);
+                   (u32)i, spawn_rc);
             // 未真正启动，计入失败
         } else {
             spawned++;
         }
     }
 
-    pr_info("[NVMe] Spawned %u init thread(s)\n", (uint32_t)spawned);
+    pr_info("[NVMe] Spawned %u init thread(s)\n", (u32)spawned);
 
     // ---- 6. 等待所有线程完成并回收 ----
     bool* init_ok = new bool[nvme_count]();
-    uint32_t ok_count = 0;
-    uint32_t fail_count = 0;
-    for (uint32_t i = 0; i < nvme_count; i++) {
+    u32 ok_count = 0;
+    u32 fail_count = 0;
+    for (u32 i = 0; i < nvme_count; i++) {
         if (tids[i] == INVALID_TID) {
             fail_count++;
             continue;
         }
 
         zombie_observe_results_t z_result;
-        uint64_t raw = 0;
+        u64 raw = 0;
         do {
             (void)zombie_observe(tids[i], &z_result, &raw);
         } while (z_result == ZOMBIE_ALIVE);
@@ -261,13 +262,13 @@ int NVMe_Controller::Init(uint64_t flags)
         int rel_rc = release_kthread(tids[i]);
         if (rel_rc < 0) {
             pr_warn("[NVMe] release_kthread(%lu) failed rc=%d\n",
-                    (uint64_t)tids[i], rel_rc);
+                    (u64)tids[i], rel_rc);
         }
     }
 
     klog::printk(fail_count ? klog::level::WARNING : klog::level::INFO,
                  "[NVMe] Init summary: %u OK, %u failed\n",
-                 (uint32_t)ok_count, (uint32_t)fail_count);
+                 (u32)ok_count, (u32)fail_count);
 
     // ---- 8. 清理临时资源 ----
     delete[] thread_args;
@@ -289,19 +290,19 @@ int NVMe_Controller::Init(uint64_t flags)
 // poll_us（kthread_sleep_hres 微秒级）。全部槽位非 0（全部汇报完成）
 // 即提前退出；全部成功返回 true。
 // ============================================================
-static bool poll_report_board(volatile uint64_t* board, uint32_t count,
-                              uint64_t timeout_us, uint64_t poll_us,
-                              uint32_t* ok_count_out)
+static bool poll_report_board(volatile u64* board, u32 count,
+                              u64 timeout_us, u64 poll_us,
+                              u32* ok_count_out)
 {
-    uint64_t deadline = ktime::get_microsecond_stamp() + timeout_us;
-    uint32_t ok = 0;
-    uint32_t reported = 0;
+    u64 deadline = ktime::get_microsecond_stamp() + timeout_us;
+    u32 ok = 0;
+    u32 reported = 0;
 
     while (true) {
         ok = 0;
         reported = 0;
-        for (uint32_t i = 0; i < count; i++) {
-            uint64_t v = board[i];
+        for (u32 i = 0; i < count; i++) {
+            u64 v = board[i];
             if (v != NVME_BOARD_IN_FLIGHT) {
                 reported++;
                 if (v == NVME_BOARD_OK) ok++;
@@ -326,13 +327,13 @@ static bool poll_report_board(volatile uint64_t* board, uint32_t count,
 // 等待全部 tid 退出并 release_kthread。上限 1s；仍有存活者返回
 // false —— 调用方此时不得释放汇报画板/参数块（防悬垂写）。
 // ============================================================
-static bool reap_threads(uint64_t* tids, uint32_t count)
+static bool reap_threads(u64* tids, u32 count)
 {
-    uint64_t deadline = ktime::get_microsecond_stamp() + 1000000;
-    uint32_t alive = 0;
+    u64 deadline = ktime::get_microsecond_stamp() + 1000000;
+    u32 alive = 0;
     do {
         alive = 0;
-        for (uint32_t i = 0; i < count; i++) {
+        for (u32 i = 0; i < count; i++) {
             if (tids[i] == INVALID_TID) continue;
             zombie_observe_results_t zr;
             zombie_observe(tids[i], &zr);
@@ -368,9 +369,9 @@ static void* nvme_shutdown_thread_entry(void* arg)
         rc = a->ctrl->shutdown(0);
         if (rc < 0) {
             pr_err("[NVMe] node %u: shutdown failed rc=%d\n",
-                   (uint32_t)a->node_index, rc);
+                   (u32)a->node_index, rc);
         } else {
-            pr_info("[NVMe] node %u: shutdown OK\n", (uint32_t)a->node_index);
+            pr_info("[NVMe] node %u: shutdown OK\n", (u32)a->node_index);
         }
     }
 
@@ -395,8 +396,8 @@ void nvme_parallel_init_all()
 {
     // ---- 1. 首次调用：扫描 PCIe 并填充 node_array ----
     if (!NVMe_Controller::node_array || NVMe_Controller::controllers_count == 0) {
-        uint32_t nvme_count = scan_pcie_nvme_count();
-        pr_info("[NVMe] Found %u controller(s)\n", (uint32_t)nvme_count);
+        u32 nvme_count = scan_pcie_nvme_count();
+        pr_info("[NVMe] Found %u controller(s)\n", (u32)nvme_count);
 
         if (nvme_count == 0) {
             NVMe_Controller::node_array    = nullptr;
@@ -410,29 +411,29 @@ void nvme_parallel_init_all()
             return;
         }
 
-        uint32_t index = 0;
+        u32 index = 0;
         if (global_container) {
             for (auto it = global_container->begin(); it != global_container->end(); ++it) {
                 const ecam_node_t& seg_ecam = *it;
 
-                for (uint8_t bus = seg_ecam.start_bus_num;
+                for (u8 bus = seg_ecam.start_bus_num;
                      bus < seg_ecam.start_bus_num + seg_ecam.bus_count && index < nvme_count; bus++)
                 {
-                    for (uint8_t dev = 0; dev < 32 && index < nvme_count; dev++) {
-                        for (uint8_t func = 0; func < 8 && index < nvme_count; func++) {
-                            uint64_t off = (uint64_t)(bus - seg_ecam.start_bus_num) * 32 * 8 * 0x1000
-                                         + (uint64_t)dev * 8 * 0x1000
-                                         + (uint64_t)func * 0x1000;
-                            volatile auto* cfg = (volatile uint8_t*)(seg_ecam.vminterval.vbase() + off);
+                    for (u8 dev = 0; dev < 32 && index < nvme_count; dev++) {
+                        for (u8 func = 0; func < 8 && index < nvme_count; func++) {
+                            u64 off = (u64)(bus - seg_ecam.start_bus_num) * 32 * 8 * 0x1000
+                                         + (u64)dev * 8 * 0x1000
+                                         + (u64)func * 0x1000;
+                            volatile auto* cfg = (volatile u8*)(seg_ecam.vminterval.vbase() + off);
 
-                            uint16_t vendor = *(volatile uint16_t*)(cfg + 0x00);
+                            u16 vendor = *(volatile u16*)(cfg + 0x00);
                             if (vendor == 0xFFFF) {
                                 if (func == 0) break;
                                 continue;
                             }
 
-                            uint8_t base_cls = *(volatile uint8_t*)(cfg + 0x0B);
-                            uint8_t sub_cls  = *(volatile uint8_t*)(cfg + 0x0A);
+                            u8 base_cls = *(volatile u8*)(cfg + 0x0B);
+                            u8 sub_cls  = *(volatile u8*)(cfg + 0x0A);
                             if (base_cls == PCI_BASE_CLASS_MASS_STORAGE &&
                                 sub_cls == PCI_SUB_CLASS_NVM)
                             {
@@ -454,25 +455,25 @@ void nvme_parallel_init_all()
         NVMe_Controller::controllers_count = nvme_count;
 
         // 先全部创建实例再并行 spawn，避免 node_array 状态不确定
-        for (uint32_t i = 0; i < nvme_count; i++) {
+        for (u32 i = 0; i < nvme_count; i++) {
             NVMe_Controller::node& nd = NVMe_Controller::node_array[i];
             nd.controller = new NVMe_Controller(
                 nd.ecam_va, nd.pcie_seg, nd.pcie_bus,
-                static_cast<uint8_t>(nd.pcie_dev),
-                static_cast<uint8_t>(nd.pcie_func));
+                static_cast<u8>(nd.pcie_dev),
+                static_cast<u8>(nd.pcie_func));
         }
     }
 
-    const uint32_t n = NVMe_Controller::controllers_count;
+    const u32 n = NVMe_Controller::controllers_count;
     if (n == 0) return;
 
     // ---- 2. 汇报画板 + 每线程参数（画板 0 = 进行中）----
-    volatile uint64_t* board = new volatile uint64_t[n]();
+    volatile u64* board = new volatile u64[n]();
     nvme_init_thread_arg* args = new nvme_init_thread_arg[n]();
-    uint64_t* tids = new uint64_t[n]();
+    u64* tids = new u64[n]();
 
-    uint32_t spawned = 0;
-    for (uint32_t i = 0; i < n; i++) {
+    u32 spawned = 0;
+    for (u32 i = 0; i < n; i++) {
         args[i].node_index = i;
         args[i].ctrl       = NVMe_Controller::node_array[i].controller;
         args[i].report     = &board[i];
@@ -486,8 +487,8 @@ void nvme_parallel_init_all()
         kthread_creating_package pkg{};
         char thread_name[32];
         klog::format_to(thread_name, sizeof(thread_name), "nvme_init_%u", (unsigned)i);
-        pkg.func_raw   = (uint64_t)nvme_init_thread_entry;
-        pkg.args[0]    = (uint64_t)&args[i];
+        pkg.func_raw   = (u64)nvme_init_thread_entry;
+        pkg.args[0]    = (u64)&args[i];
         pkg.args[1]    = 0;
         pkg.args[2]    = 0;
         pkg.args[3]    = 0;
@@ -497,23 +498,23 @@ void nvme_parallel_init_all()
         tids[i] = creat_kthread(&pkg, &spawn_rc);
         if (tids[i] == INVALID_TID || spawn_rc < 0) {
             pr_err("[NVMe] Failed to spawn init thread for node %u rc=%d\n",
-                   (uint32_t)i, spawn_rc);
+                   (u32)i, spawn_rc);
             board[i] = NVME_BOARD_FAIL;
         } else {
             spawned++;
         }
     }
 
-    pr_info("[NVMe] Spawned %u parallel init thread(s)\n", (uint32_t)spawned);
+    pr_info("[NVMe] Spawned %u parallel init thread(s)\n", (u32)spawned);
 
     // ---- 3. ≤5s 轮询汇报画板（每轮 50us，全部成功提前退出）----
-    uint32_t ok_count = 0;
+    u32 ok_count = 0;
     const bool all_ok = poll_report_board(board, n,
         NVME_PARALLEL_TIMEOUT_US, NVME_PARALLEL_POLL_US, &ok_count);
 
     klog::printk(all_ok ? klog::level::INFO : klog::level::WARNING,
                  "[NVMe] Parallel init: %u/%u OK%s\n",
-                 (uint32_t)ok_count, (uint32_t)n,
+                 (u32)ok_count, (u32)n,
                  all_ok ? " (all ready)" : " (timeout/partial fail)");
 
     // ---- 4. 收尸：全部线程退出后才释放画板/参数（防悬垂写）----
@@ -544,10 +545,10 @@ void nvme_parallel_shutdown_all()
     }
 
     // 紧凑收集有效控制器（跳过空槽），同时汇总最长的单控制器预算
-    const uint32_t total = NVMe_Controller::controllers_count;
-    uint32_t live = 0;
-    uint32_t max_shutdown_us = 0;
-    for (uint32_t i = 0; i < total; i++) {
+    const u32 total = NVMe_Controller::controllers_count;
+    u32 live = 0;
+    u32 max_shutdown_us = 0;
+    for (u32 i = 0; i < total; i++) {
         NVMe_Controller* ctrl = NVMe_Controller::node_array[i].controller;
         if (!ctrl) continue;
         live++;
@@ -558,18 +559,18 @@ void nvme_parallel_shutdown_all()
         pr_warn("[NVMe] Parallel shutdown: no active controller\n");
         return;
     }
-    uint64_t board_timeout_us = (uint64_t)max_shutdown_us + 1000 * 1000;
+    u64 board_timeout_us = (u64)max_shutdown_us + 1000 * 1000;
     if (board_timeout_us < NVME_PARALLEL_TIMEOUT_US)
         board_timeout_us = NVME_PARALLEL_TIMEOUT_US;
 
     // ---- 汇报画板 + 每线程参数（画板 0 = 进行中）----
-    volatile uint64_t* board = new volatile uint64_t[live]();
+    volatile u64* board = new volatile u64[live]();
     nvme_init_thread_arg* args = new nvme_init_thread_arg[live]();
-    uint64_t* tids = new uint64_t[live]();
+    u64* tids = new u64[live]();
 
-    uint32_t spawned = 0;
-    uint32_t slot = 0;
-    for (uint32_t i = 0; i < total; i++) {
+    u32 spawned = 0;
+    u32 slot = 0;
+    for (u32 i = 0; i < total; i++) {
         NVMe_Controller* ctrl = NVMe_Controller::node_array[i].controller;
         if (!ctrl) continue;
 
@@ -581,8 +582,8 @@ void nvme_parallel_shutdown_all()
         kthread_creating_package pkg{};
         char thread_name[32];
         klog::format_to(thread_name, sizeof(thread_name), "nvme_shutdown_%u", (unsigned)i);
-        pkg.func_raw   = (uint64_t)nvme_shutdown_thread_entry;
-        pkg.args[0]    = (uint64_t)&args[slot];
+        pkg.func_raw   = (u64)nvme_shutdown_thread_entry;
+        pkg.args[0]    = (u64)&args[slot];
         pkg.args[1]    = 0;
         pkg.args[2]    = 0;
         pkg.args[3]    = 0;
@@ -592,7 +593,7 @@ void nvme_parallel_shutdown_all()
         tids[slot] = creat_kthread(&pkg, &spawn_rc);
         if (tids[slot] == INVALID_TID || spawn_rc < 0) {
             pr_err("[NVMe] Failed to spawn shutdown thread for node %u rc=%d\n",
-                   (uint32_t)i, spawn_rc);
+                   (u32)i, spawn_rc);
             board[slot] = NVME_BOARD_FAIL;
         } else {
             spawned++;
@@ -600,16 +601,16 @@ void nvme_parallel_shutdown_all()
         slot++;
     }
 
-    pr_info("[NVMe] Spawned %u parallel shutdown thread(s)\n", (uint32_t)spawned);
+    pr_info("[NVMe] Spawned %u parallel shutdown thread(s)\n", (u32)spawned);
 
     // ---- 按最长单控制器预算轮询画板（每轮 50us，全部完成提前退出）----
-    uint32_t ok_count = 0;
+    u32 ok_count = 0;
     const bool all_ok = poll_report_board(board, live,
         board_timeout_us, NVME_PARALLEL_POLL_US, &ok_count);
 
     klog::printk(all_ok ? klog::level::INFO : klog::level::WARNING,
                  "[NVMe] Parallel shutdown: %u/%u OK%s\n",
-                 (uint32_t)ok_count, (uint32_t)live,
+                 (u32)ok_count, (u32)live,
                  all_ok ? " (all down)" : " (timeout/partial fail)");
 
     // ---- 收尸：全部线程退出后才释放画板/参数（防悬垂写）----

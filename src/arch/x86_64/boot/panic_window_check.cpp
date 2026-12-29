@@ -1,6 +1,6 @@
 #include "boot/panic_window_check.h"
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "abi/panic_v2.h"
 #include "arch/x86_64/abi/pgtable45.h"
@@ -41,7 +41,7 @@ struct leaf_t {
     bool      large;
     bool      cache_wb;   ///< PWT=PCD=PAT=0（正常 WB）
     phyaddr_t pa;         ///< 该 VA 的完整物理地址（含页内偏移）
-    uint64_t  page_size;  ///< 4K / 2M / 1G
+    u64  page_size;  ///< 4K / 2M / 1G
 };
 
 void fill_flags(leaf_t* o, bool w, bool x, bool large, bool pwt, bool pcd, bool pat)
@@ -60,13 +60,13 @@ bool walk(phyaddr_t root_pa, vaddr_t va, leaf_t* out)
 
     const PageTableEntryUnion* pml4 =
         reinterpret_cast<const PageTableEntryUnion*>(PHYACC_VA(root_pa));
-    const uint32_t i4 = (uint32_t)((va >> 39) & 0x1FF);
+    const u32 i4 = (u32)((va >> 39) & 0x1FF);
     const PageTableEntryUnion e4 = pml4[i4];
     if (!e4.pml4.present) return false;
 
     const PageTableEntryUnion* pdpt = reinterpret_cast<const PageTableEntryUnion*>(
         PHYACC_VA((phyaddr_t)e4.pml4.pdpte_addr << 12));
-    const uint32_t i3 = (uint32_t)((va >> 30) & 0x1FF);
+    const u32 i3 = (u32)((va >> 30) & 0x1FF);
     const PageTableEntryUnion e3 = pdpt[i3];
     if (!e3.pdpte.present) return false;
     if (e3.pdpte.large) {
@@ -80,7 +80,7 @@ bool walk(phyaddr_t root_pa, vaddr_t va, leaf_t* out)
 
     const PageTableEntryUnion* pd = reinterpret_cast<const PageTableEntryUnion*>(
         PHYACC_VA((phyaddr_t)e3.pdpte.PD_addr << 12));
-    const uint32_t i2 = (uint32_t)((va >> 21) & 0x1FF);
+    const u32 i2 = (u32)((va >> 21) & 0x1FF);
     const PageTableEntryUnion e2 = pd[i2];
     if (!e2.pde.present) return false;
     if (e2.pde2MB.large) {
@@ -94,7 +94,7 @@ bool walk(phyaddr_t root_pa, vaddr_t va, leaf_t* out)
 
     const PageTableEntryUnion* pt = reinterpret_cast<const PageTableEntryUnion*>(
         PHYACC_VA((phyaddr_t)e2.pde.pt_addr << 12));
-    const uint32_t i1 = (uint32_t)((va >> 12) & 0x1FF);
+    const u32 i1 = (u32)((va >> 12) & 0x1FF);
     const PageTableEntryUnion e1 = pt[i1];
     if (!e1.pte.present) return false;
     out->present   = true;
@@ -105,11 +105,11 @@ bool walk(phyaddr_t root_pa, vaddr_t va, leaf_t* out)
     return true;
 }
 
-bool bytes_equal(const void* a, const void* b, uint64_t n)
+bool bytes_equal(const void* a, const void* b, u64 n)
 {
-    const volatile uint8_t* pa = static_cast<const volatile uint8_t*>(a);
-    const volatile uint8_t* pb = static_cast<const volatile uint8_t*>(b);
-    for (uint64_t i = 0; i < n; ++i) {
+    const volatile u8* pa = static_cast<const volatile u8*>(a);
+    const volatile u8* pb = static_cast<const volatile u8*>(b);
+    for (u64 i = 0; i < n; ++i) {
         if (pa[i] != pb[i]) return false;
     }
     return true;
@@ -122,7 +122,7 @@ __attribute__((used)) static const char kRoProbe[] =
 struct sample_t {
     const char* name;
     vaddr_t     va;
-    uint64_t    len;
+    u64    len;
 };
 
 }  // namespace
@@ -152,7 +152,7 @@ void panic_window_check()
         return;
     }
 
-    uint64_t cr3 = 0;
+    u64 cr3 = 0;
     asm volatile("mov %%cr3, %0" : "=r"(cr3));
     const bool cr3_ok = ((cr3 & ~0xFFFull) == kernel_root);
 
@@ -169,7 +169,7 @@ void panic_window_check()
         { "unifont", reinterpret_cast<vaddr_t>(&unifont_plane0[0x41 * UNIFONT_CELL_BYTES]), 32 },
     };
 
-    uint32_t ok_samples = 0;
+    u32 ok_samples = 0;
     for (const sample_t& s : samples) {
         leaf_t k{};
         if (!walk(kernel_root, s.va, &k) || !k.present) {

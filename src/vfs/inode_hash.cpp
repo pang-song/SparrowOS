@@ -13,6 +13,7 @@
  * 本文件**没有任何 klog 输出**。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include "abi/base_types.h"
 #include <new>   /* ::operator new[] 声明（内核由 out_surfaces 提供） */
 
 #include "vfs/vfs.h"
@@ -21,13 +22,13 @@ inode_hash_t g_inode_hash{};   /* 常量初始化：指针/计数为零，spinlo
 
 namespace {
 
-constexpr uint64_t FNV_OFFSET_BASIS = 2166136261ull;
-constexpr uint64_t FNV_PRIME        = 16777619ull;
+constexpr u64 FNV_OFFSET_BASIS = 2166136261ull;
+constexpr u64 FNV_PRIME        = 16777619ull;
 
-uint64_t fnv1a_u64(uint64_t h, uint64_t v)
+u64 fnv1a_u64(u64 h, u64 v)
 {
     for (int i = 0; i < 8; ++i) {
-        h ^= static_cast<uint8_t>(v & 0xffu);
+        h ^= static_cast<u8>(v & 0xffu);
         h *= FNV_PRIME;
         v >>= 8;
     }
@@ -35,16 +36,16 @@ uint64_t fnv1a_u64(uint64_t h, uint64_t v)
 }
 
 /* 选桶：sb 指针 + inode 号。正确性靠 (i_sb, i_ino) 逐字段比较。 */
-uint64_t inode_key_hash(superblock_t* sb, uint64_t ino)
+u64 inode_key_hash(superblock_t* sb, u64 ino)
 {
-    uint64_t h = fnv1a_u64(FNV_OFFSET_BASIS,
-                           static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sb)));
+    u64 h = fnv1a_u64(FNV_OFFSET_BASIS,
+                           static_cast<u64>(reinterpret_cast<uintptr_t>(sb)));
     return fnv1a_u64(h, ino);
 }
 
-uint32_t bucket_index(superblock_t* sb, uint64_t ino)
+u32 bucket_index(superblock_t* sb, u64 ino)
 {
-    return static_cast<uint32_t>(inode_key_hash(sb, ino) % g_inode_hash.bucket_count);
+    return static_cast<u32>(inode_key_hash(sb, ino) % g_inode_hash.bucket_count);
 }
 
 /* 前置：持 g_inode_hash.lock。两链都摘；返回是否真的摘过桶链。 */
@@ -53,7 +54,7 @@ bool remove_locked(inode_t* ino)
     const bool was_hashed = ino->i_hash.linked;
 
     if (was_hashed) {
-        const uint32_t idx = bucket_index(ino->i_sb, ino->i_ino);
+        const u32 idx = bucket_index(ino->i_sb, ino->i_ino);
         if (g_inode_hash.buckets[idx].erase(*ino) && g_inode_hash.nr_inodes > 0) {
             --g_inode_hash.nr_inodes;
         }
@@ -68,7 +69,7 @@ bool remove_locked(inode_t* ino)
 
 /* ════════════════════════════════ init ══════════════════════════════ */
 
-void inode_hash_init(uint32_t bucket_count)
+void inode_hash_init(u32 bucket_count)
 {
     if (g_inode_hash.bucket_count != 0) return;   /* 幂等 */
     if (bucket_count == 0) return;
@@ -82,11 +83,11 @@ void inode_hash_init(uint32_t bucket_count)
 
 /* ════════════════════════════════ find ══════════════════════════════ */
 
-inode_t* inode_hash_find(superblock_t* sb, uint64_t ino)
+inode_t* inode_hash_find(superblock_t* sb, u64 ino)
 {
     if (!sb || g_inode_hash.bucket_count == 0) return nullptr;
 
-    const uint32_t idx = bucket_index(sb, ino);
+    const u32 idx = bucket_index(sb, ino);
 
     inode_t* hit = nullptr;
     {
@@ -113,7 +114,7 @@ void inode_hash_add(inode_t* ino)
     if (!ino || !ino->i_sb) return;
     if (g_inode_hash.bucket_count == 0) return;
 
-    const uint32_t idx = bucket_index(ino->i_sb, ino->i_ino);
+    const u32 idx = bucket_index(ino->i_sb, ino->i_ino);
 
     spinlock_interrupt_about_guard g(g_inode_hash.lock);
 

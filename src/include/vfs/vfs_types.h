@@ -18,7 +18,7 @@
  *   §3.2（superblock）/ §3.3（inode）/ §3.5（dentry）/ §3.6（file）/ §3.8（ops）
  * ──────────────────────────────────────────────────────────────────────── */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <stddef.h>
 
 #include "memory/memory_base.h"   /* phyaddr_t */
@@ -34,9 +34,9 @@ struct tmpfs_sb_info;
 struct chunk;
 
 /* ── inode 状态位（i_flags）── */
-static constexpr uint32_t I_NEW     = 1u << 0;   /* 刚分配、尚未完整初始化/入哈希 */
-static constexpr uint32_t I_ORPHAN  = 1u << 1;   /* nlink==0 但仍有引用（已 unlink） */
-static constexpr uint32_t I_FREEING = 1u << 2;   /* 正在销毁，防止重复进入 */
+static constexpr u32 I_NEW     = 1u << 0;   /* 刚分配、尚未完整初始化/入哈希 */
+static constexpr u32 I_ORPHAN  = 1u << 1;   /* nlink==0 但仍有引用（已 unlink） */
+static constexpr u32 I_FREEING = 1u << 2;   /* 正在销毁，防止重复进入 */
 
 /* ── inode 销毁公共不变量（2026-12-22 设计方拍板，VFS/UMMU/后端共同遵守）──
  *
@@ -66,8 +66,8 @@ static constexpr uint32_t I_FREEING = 1u << 2;   /* 正在销毁，防止重复�
  * 落地进度与缺口见 Docs/vfs/vfs_0.2.3_phase9_lpvice_draft.md §2 9C/不变量。 */
 
 /* ── dentry 状态位（d_flags）── */
-static constexpr uint32_t DCACHE_NEW      = 1u << 0;   /* 刚 d_alloc，未入哈希/父链 */
-static constexpr uint32_t DCACHE_NEGATIVE = 1u << 1;   /* 负项：d_inode == nullptr */
+static constexpr u32 DCACHE_NEW      = 1u << 0;   /* 刚 d_alloc，未入哈希/父链 */
+static constexpr u32 DCACHE_NEGATIVE = 1u << 1;   /* 负项：d_inode == nullptr */
 
 /* ── content_host_t::klass ──
  * canonical 枚举定义在 ummu/host.h（content_class_t，CONTENT_INODE = 2）；
@@ -109,12 +109,12 @@ struct inode_ops {
     /* ── 创建族 ──
      * new_dentry 可能是前一次 lookup 留下的 NEGATIVE，也可能是 NEW；
      * 后端只读 name；成功时 *out_inode = 新 inode（带引用）。 */
-    int (*create)(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
+    int (*create)(inode_t* dir, dentry_t* new_dentry, u32 mode,
                   inode_t** out_inode);
-    int (*mkdir)(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
+    int (*mkdir)(inode_t* dir, dentry_t* new_dentry, u32 mode,
                  inode_t** out_inode);
-    int (*mknod)(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
-                 uint32_t rdev, inode_t** out_inode);
+    int (*mknod)(inode_t* dir, dentry_t* new_dentry, u32 mode,
+                 u32 rdev, inode_t** out_inode);
     int (*symlink)(inode_t* dir, dentry_t* new_dentry, const char* target,
                    inode_t** out_inode);
 
@@ -124,7 +124,7 @@ struct inode_ops {
     int (*unlink)(inode_t* dir, dentry_t* dentry);
     int (*rmdir)(inode_t* dir, dentry_t* dentry);
     int (*rename)(inode_t* old_dir, dentry_t* old_dentry,
-                  inode_t* new_dir, dentry_t* new_dentry, uint32_t flags);
+                  inode_t* new_dir, dentry_t* new_dentry, u32 flags);
 
     /* ── 硬链接 ──
      * old_dentry 正项，new_dentry 负项；后端插目录条目 + nlink++，
@@ -132,10 +132,10 @@ struct inode_ops {
     int (*link)(dentry_t* old_dentry, inode_t* new_dir, dentry_t* new_dentry);
 
     /* ── 其余 ── */
-    int (*readlink)(dentry_t* dentry, char* buf, uint32_t bufsiz);
-    int (*truncate)(inode_t* ino, uint64_t new_size);
-    int (*fallocate)(inode_t* ino, uint32_t mode, uint64_t off, uint64_t len);
-    int (*getdents)(inode_t* dir, file_t* file, void* kbuf, uint32_t cap);
+    int (*readlink)(dentry_t* dentry, char* buf, u32 bufsiz);
+    int (*truncate)(inode_t* ino, u64 new_size);
+    int (*fallocate)(inode_t* ino, u32 mode, u64 off, u64 len);
+    int (*getdents)(inode_t* dir, file_t* file, void* kbuf, u32 cap);
     int (*stat)(inode_t* ino, struct kstat* out);
 
     /* ── 无副作用的内核区间读（loader / private_file 播种源读，D6 / §5.6.2）──
@@ -146,8 +146,8 @@ struct inode_ops {
      *   · 已 SWAPPED 只换入已有页（H-6 前无 SWAPPED，可返回错误并留 TODO）；
      *   · 允许后续睡眠；调用方不持 host.lock / 自旋锁；
      *   · 不推进 f_pos、不取 s_vfs_lock / i_rwsem、不改 atime。 */
-    int64_t (*read_kernel)(inode_t* ino, uint64_t off, void* kbuf,
-                           uint64_t len);
+    i64 (*read_kernel)(inode_t* ino, u64 off, void* kbuf,
+                           u64 len);
 
     /* ── 页缓存 miss 的逻辑页创建 + 容量记账（可选，H-3 / D11）──
      * Inode host 的 chunk_load_or_found 在快路径未命中（逻辑页不存在）时
@@ -164,7 +164,7 @@ struct inode_ops {
      *   · 插入前须复核 `off < i_size`（truncate 并发收敛）；
      *   · nullptr = 后端不提供该槽：inode_host 走通用回退路径（分配帧 +
      *     readpage_paddr + 插入，不事后容量计费），不阻塞创建。 */
-    chunk* (*page_miss_alloc)(inode_t* ino, uint64_t page_off, int* out_errno);
+    chunk* (*page_miss_alloc)(inode_t* ino, u64 page_off, int* out_errno);
 
     /* ── 页缓存 miss 填充（Inode host 专用，唯一填充槽，0.2.2.5 S1 §2.2）──
      * 把 page_off 这一页的内容填进刚分配、已清零的 4K 帧 pa（kblk pbuf_t
@@ -181,7 +181,7 @@ struct inode_ops {
      *     自旋锁/关中断，不得取 s_vfs_lock / i_rwsem；只用后端自有 I/O 锁
      *     （按 LockDiscipline.md 登记）；重复执行须安全（幂等）。
      * 成功插入后由 inode_host 置 chunk 的 kUptodate。 */
-    int (*readpage_paddr)(inode_t* ino, uint64_t page_off, phyaddr_t pa);
+    int (*readpage_paddr)(inode_t* ino, u64 page_off, phyaddr_t pa);
 
     /* ── 0.2.3 阶段 4（research R7.1）：启用该 inode 背衬的 swap 窗口 ──
      * 仅块设备（S_IFBLK 节点由 VFS 按 i_rdev 重定向到共享 bdev inode 后调用
@@ -194,7 +194,7 @@ struct inode_ops {
      * -EOPNOTSUPP 不支持；-EBUSY/-EEXIST 窗口重叠；-ENOMEM 资源不足；
      * -EIO 读盘失败）。FS 防呆（只接受 Linux 兼容 swap 分区，拒绝 RavenFS
      * v2.0/ext/ntfs/btrfs 等）归本回调层，不归 swap 引擎。 */
-    int (*swapon)(inode_t* ino, uint64_t flags);
+    int (*swapon)(inode_t* ino, u64 flags);
 
     /* ── 0.2.3 swapoff：停用该 inode 背衬的 swap 窗口 ──
      * 追加在结构体末尾，保持既有 designated initializer 兼容；nullptr =
@@ -208,22 +208,22 @@ struct inode_ops {
      * storage 已释放）；负 errno（-EINVAL 未启用/参数非法；-ENOMEM 帧预分配
      * 不足无状态改动；-EBUSY 在途/并发 swapoff/重试耗尽；-EIO I/O 失败已
      * 整体回滚；-ENODEV 无块设备窗口）。失败后原 storage 保持可重试。 */
-    int (*swapoff)(inode_t* ino, uint64_t flags);
+    int (*swapoff)(inode_t* ino, u64 flags);
 };
 
 struct file_ops {
     /* kbuf 是内核 staging 块；fops 不碰用户指针，不推进 f_pos。 */
-    int64_t (*read)(file_t* file, void* kbuf, uint64_t len);
-    int64_t (*write)(file_t* file, const void* kbuf, uint64_t len);
-    int64_t (*lseek)(file_t* file, int64_t off, int whence);
+    i64 (*read)(file_t* file, void* kbuf, u64 len);
+    i64 (*write)(file_t* file, const void* kbuf, u64 len);
+    i64 (*lseek)(file_t* file, i64 off, int whence);
     int     (*fsync)(file_t* file);
 
     /* ── 0.2.2.5 S2 追加（结构体末尾，保持旧初始化兼容）──
      * 可选：设备 ioctl；kbuf 为内核 staging（syscall 层负责用户拷贝），
      * len 给出可用缓冲大小；返回 0 成功或 -errno；out_len 返回写回字节数。
      * 未提供或未知 cmd 由 VFS 翻成 -ENOTTY（S3 vfs_ioctl 接线）。 */
-    int     (*ioctl)(file_t* file, uint32_t cmd, void* kbuf,
-                     uint32_t len, uint32_t* out_len);
+    int     (*ioctl)(file_t* file, u32 cmd, void* kbuf,
+                     u32 len, u32* out_len);
     /* 可选：最后一个 file 引用释放时的关闭动作（bdev 回写脏页 + flush；
      * tmpfs/console 为 nullptr 无行为变化）。S3 负责在 f_count 归零时调用。 */
     int     (*release)(file_t* file);

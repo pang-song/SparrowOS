@@ -8,7 +8,7 @@
 #include "unifont_embed.h"                              // UNIFONT_* 布局契约（与 init 同一份）
 
 #include <stddef.h>
-#include <stdint.h>
+#include "abi/base_types.h"
 
 // ════════════════════════════════════════════════════════════════
 // backend_screen.cpp — panic 世界的 GOP 文本后端
@@ -28,11 +28,11 @@
 namespace {
 
 // 头部区行数：行 0 = 标题，行 1 = 常驻状态（转储进度用），正文从行 2 起滚。
-constexpr uint32_t kHeadRows = 2;
+constexpr u32 kHeadRows = 2;
 
 // 配色（0xAARRGGBB）：暗底浅字，投影/拍屏都还能读。
-constexpr uint32_t kFgColor = 0x00E6E6E6;
-constexpr uint32_t kBgColor = 0x00101820;
+constexpr u32 kFgColor = 0x00E6E6E6;
+constexpr u32 kBgColor = 0x00101820;
 
 // RawFB_t 有成员函数但没有默认构造，且 panic 世界禁全局 C++ 构造：
 // 用静态存储 + placement new 出生（与 kernel 里 UEFI_inherited_gop_fb 同构）。
@@ -41,18 +41,18 @@ RawFB_t* g_fb = nullptr;
 
 shell_screen_t* g_screen = nullptr;   // 从 panic arena 分配（无堆世界的唯一出口）
 Vec2i           g_cursor = {0, 0};
-uint32_t        g_fg = 0;
-uint32_t        g_bg = 0;
+u32        g_fg = 0;
+u32        g_bg = 0;
 
-uint32_t popcount8(uint8_t v)
+u32 popcount8(u8 v)
 {
-    uint32_t n = 0;
-    for (; v != 0; v &= (uint8_t)(v - 1)) ++n;
+    u32 n = 0;
+    for (; v != 0; v &= (u8)(v - 1)) ++n;
     return n;
 }
 
 // 颜色通道顺序适配：EFI 的 BGRR 与我们的 0xAARRGGBB 天然同序；RGBR 要换 R/B。
-uint32_t adapt_color(uint32_t c, uint32_t format)
+u32 adapt_color(u32 c, u32 format)
 {
     if (format == 0) {   // PixelRedGreenBlueReserved8BitPerColor
         return (c & 0xFF00FF00u) | ((c & 0x000000FFu) << 16) |
@@ -66,24 +66,24 @@ uint32_t adapt_color(uint32_t c, uint32_t format)
 //   · 空格 (U+0020) 全零；
 //   · 'A' 的置位数像一张字（不是全零 / 全满）；
 //   · 宽度位图里 'A' 是半角、U+4E2D（"中"）是全角。
-bool font_plausible(const uint8_t* bitmaps, const uint8_t* width_bitmap)
+bool font_plausible(const u8* bitmaps, const u8* width_bitmap)
 {
     if (bitmaps == nullptr || width_bitmap == nullptr) return false;
 
-    const uint32_t row_bytes = UNIFONT_CELL_H / 8u;
-    const uint32_t cell_bytes = UNIFONT_CELL_H * row_bytes;
+    const u32 row_bytes = UNIFONT_CELL_H / 8u;
+    const u32 cell_bytes = UNIFONT_CELL_H * row_bytes;
 
-    const uint8_t* space = bitmaps + (uint64_t)0x20u * cell_bytes;
-    for (uint32_t i = 0; i < cell_bytes; ++i) {
+    const u8* space = bitmaps + (u64)0x20u * cell_bytes;
+    for (u32 i = 0; i < cell_bytes; ++i) {
         if (space[i] != 0) return false;
     }
 
-    const uint8_t* glyph_a = bitmaps + (uint64_t)0x41u * cell_bytes;
-    uint32_t bits = 0;
-    for (uint32_t i = 0; i < cell_bytes; ++i) bits += popcount8(glyph_a[i]);
+    const u8* glyph_a = bitmaps + (u64)0x41u * cell_bytes;
+    u32 bits = 0;
+    for (u32 i = 0; i < cell_bytes; ++i) bits += popcount8(glyph_a[i]);
     if (bits < 16 || bits > 128) return false;
 
-    auto is_wide = [width_bitmap](uint32_t cp) {
+    auto is_wide = [width_bitmap](u32 cp) {
         return ((width_bitmap[cp >> 3] >> (7 - (cp & 7))) & 1u) != 0;
     };
     if (is_wide(0x41u)) return false;      // 'A' 必须半角
@@ -93,14 +93,14 @@ bool font_plausible(const uint8_t* bitmaps, const uint8_t* width_bitmap)
 }
 
 // panic_log sink：整行字节 → 文本前端（\n / 折行 / 滚动都由 shell_screen 管）。
-void screen_sink(const char* buf, uint64_t len)
+void screen_sink(const char* buf, u64 len)
 {
     if (g_screen == nullptr || buf == nullptr || len == 0) return;
     g_cursor = g_screen->print(g_cursor, buf, len, g_fg, g_bg, true);
 }
 
 // 头部区直写（scroll=false → 纵坐标冻结，永不被正文滚动带走）。
-void put_header_line(int row, const char* s, uint64_t len)
+void put_header_line(int row, const char* s, u64 len)
 {
     if (g_screen == nullptr) return;
     g_screen->print(Vec2i{0, row}, s, len, g_fg, g_bg, false);
@@ -111,7 +111,7 @@ void put_header_line(int row, const char* s, uint64_t len)
 // panic 世界的 placement new（-nostdlib，不引 <new>）。
 void* operator new(size_t, void* p) noexcept { return p; }
 
-bool panic_screen_backend_attach(const panic_bbs_t* bbs, uint64_t vbase)
+bool panic_screen_backend_attach(const panic_bbs_t* bbs, u64 vbase)
 {
     if (bbs == nullptr) return false;
 
@@ -130,14 +130,14 @@ bool panic_screen_backend_attach(const panic_bbs_t* bbs, uint64_t vbase)
         return false;
     }
     const auto* bitmaps =
-        reinterpret_cast<const uint8_t*>(vbase + bbs->kernel_dot_matrix_base);
+        reinterpret_cast<const u8*>(vbase + bbs->kernel_dot_matrix_base);
     const auto* width_bitmap =
-        reinterpret_cast<const uint8_t*>(vbase + bbs->kernel_dot_matrix_width_base);
+        reinterpret_cast<const u8*>(vbase + bbs->kernel_dot_matrix_width_base);
     if (!font_plausible(bitmaps, width_bitmap)) return false;
 
     // 几何：列按半角格算（H/2 像素），行按 H 像素算。
-    const uint32_t cols = scr.horizentalResolution / (UNIFONT_CELL_H / 2u);
-    const uint32_t rows = scr.verticalResolution / UNIFONT_CELL_H;
+    const u32 cols = scr.horizentalResolution / (UNIFONT_CELL_H / 2u);
+    const u32 rows = scr.verticalResolution / UNIFONT_CELL_H;
     if (cols == 0 || rows == 0) return false;
 
     // cell_matrix 从 panic 世界的全局堆出（panic_heap，128 MiB 数据面）。
@@ -149,7 +149,7 @@ bool panic_screen_backend_attach(const panic_bbs_t* bbs, uint64_t vbase)
         bbs->dram_top == 0) {
         return false;   // 物理访问窗没就绪 = 分配出来的页不可写
     }
-    const uint64_t matrix_bytes = (uint64_t)cols * rows *
+    const u64 matrix_bytes = (u64)cols * rows *
                                   SHELL_SCREEN_CELL_BYTES_RESERVED;
     if (panic_heap_free_bytes() < matrix_bytes + 64) return false;
 
@@ -168,8 +168,8 @@ bool panic_screen_backend_attach(const panic_bbs_t* bbs, uint64_t vbase)
     unicode_codepoint_idx_bitmaps_font_t fnt = {};
     fnt.height                    = UNIFONT_CELL_H;
     fnt.plane_choose              = 0;           // 只支持 plane 0（4 字节 UTF-8 前恒 0）
-    fnt.font_bitmaps              = const_cast<uint8_t*>(bitmaps);
-    fnt.full_or_half_width_bitmap = const_cast<uint8_t*>(width_bitmap);
+    fnt.font_bitmaps              = const_cast<u8*>(bitmaps);
+    fnt.full_or_half_width_bitmap = const_cast<u8*>(width_bitmap);
 
     shell_screen_cfg_t cfg = {};
     cfg.front_end     = g_fb;
@@ -184,7 +184,7 @@ bool panic_screen_backend_attach(const panic_bbs_t* bbs, uint64_t vbase)
     }
 
     // 头部 2 行固定 + 整屏清零（不信任 kernel 留下的任何像素）。
-    g_screen->head_line_idx_update((uint16_t)kHeadRows, g_fg, g_bg);
+    g_screen->head_line_idx_update((u16)kHeadRows, g_fg, g_bg);
     g_cursor = Vec2i{0, (int)kHeadRows};
 
     static const char kTitle[]  = "SPARROWOS PANIC";

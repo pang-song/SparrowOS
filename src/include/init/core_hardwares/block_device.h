@@ -41,7 +41,7 @@
  *     [lba, lba + 已完成块数) 可能已经生效，**不回滚**（设备没有事务语义）；
  *   · 需要「全有或全无」的调用方自行重试整个区间（覆盖写天然幂等）。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 
 namespace blk {
 
@@ -53,7 +53,7 @@ namespace blk {
  *   · code 表达“调用方该怎么做”，detail 保留设备原生状态供日志/取证；
  *   · stage 由驱动自定义，用于把“初始化第几步失败”带回去（NVMe 填 init_stage）。
  */
-enum class status : uint8_t {
+enum class status : u8 {
     ok = 0,
     unsupported,    ///< 设备/命名空间不支持该操作
     bad_param,      ///< 参数非法（地址未按 dma_alignment 对齐、长度非整数倍）
@@ -91,12 +91,12 @@ inline const char* status_name(status s)
 
 struct result {
     status   code = status::ok;
-    uint8_t  stage = 0;    ///< 驱动自定义阶段号（NVMe: init_stage）
-    uint16_t detail = 0;   ///< 设备原生状态（NVMe: 15-bit 完成状态字段）
+    u8  stage = 0;    ///< 驱动自定义阶段号（NVMe: init_stage）
+    u16 detail = 0;   ///< 设备原生状态（NVMe: 15-bit 完成状态字段）
 
     constexpr result() = default;
     constexpr result(status c) : code(c) {}
-    constexpr result(status c, uint16_t d, uint8_t st = 0)
+    constexpr result(status c, u16 d, u8 st = 0)
         : code(c), stage(st), detail(d) {}
 
     constexpr bool ok() const { return code == status::ok; }
@@ -111,7 +111,7 @@ struct result {
  * dynamic_cast 判断；用一条非纯虚函数返回种类，既有实现（namespace_device、
  * 宿主 fake_device）不需要改一行代码。
  */
-enum class device_kind : uint8_t {
+enum class device_kind : u8 {
     whole = 0,      ///< 真实设备（NVMe namespace / 宿主 fake）
     partition = 1,  ///< 某个真实设备上的分区视图
 };
@@ -138,34 +138,34 @@ public:
     /// 视图种类。默认 whole：既有实现不写这一条也保持“真实设备”语义。
     virtual device_kind kind() const { return device_kind::whole; }
 
-    virtual uint32_t logical_block_size() const = 0;
-    virtual uint64_t block_count() const = 0;
+    virtual u32 logical_block_size() const = 0;
+    virtual u64 block_count() const = 0;
 
     /// DMA 颗粒度（字节，2 的幂，NVMe 为 MPS，通常 4096）。
     /// 数据区起点必须按它对齐，传输长度必须是它的整数倍。
-    virtual uint32_t dma_alignment() const = 0;
+    virtual u32 dma_alignment() const = 0;
 
     /// 单条设备命令的字节上限（诊断/取证用）。
     /// 仅描述实现内部的分片粒度，**不是本接口的调用上限**：
     /// read/write 传多长都行，切分由实现完成。
-    virtual uint64_t max_transfer_bytes() const = 0;
+    virtual u64 max_transfer_bytes() const = 0;
 
     virtual bool flush_supported() const = 0;
     virtual bool discard_supported() const = 0;
 
     /// 读 count 个逻辑块到物理地址 pa。count 无上限，内部自行分片。
-    virtual result read(uint64_t lba, uint64_t count, uint64_t pa) = 0;
+    virtual result read(u64 lba, u64 count, u64 pa) = 0;
 
     /// 从物理地址 pa 写 count 个逻辑块。count 无上限，内部自行分片。
-    virtual result write(uint64_t lba, uint64_t count, uint64_t pa) = 0;
+    virtual result write(u64 lba, u64 count, u64 pa) = 0;
 
     /// 把此前所有 write 刷到非易失介质（NVMe: Flush）。返回 ok 即为持久化完成。
     virtual result flush() = 0;
 
     /// 可选操作：不支持时返回 status::unsupported。
     /// 与 read/write 一样不限长度，内部按同样粒度分片。
-    virtual result discard(uint64_t lba, uint64_t count) = 0;
-    virtual result write_zeroes(uint64_t lba, uint64_t count) = 0;
+    virtual result discard(u64 lba, u64 count) = 0;
+    virtual result write_zeroes(u64 lba, u64 count) = 0;
 };
 
 } // namespace blk

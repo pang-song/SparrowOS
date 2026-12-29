@@ -46,7 +46,7 @@
  *   bootinfo_vm_interval_t（那个是 loader↔init 共享包的 C 镜像、禁位域）。
  *   note 的读写两端都是"同项目、同编译器、同头文件"，不需要 C 镜像。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <stddef.h>
 #include "memory/memory_base.h"   // vm_interval / phyaddr_t / pgaccess
 #include "abi/kernel_identity.h"  // kernel_identity_t（note v2 的身份字段）
@@ -55,7 +55,7 @@
 
 /// note owner 名（Nhdr.namesz 含结尾 NUL，故为 8 字节）
 inline constexpr char     SPARROWOS_VMCORE_NOTE_OWNER[]     = "SPARROW";
-inline constexpr uint32_t SPARROWOS_VMCORE_NOTE_OWNER_BYTES = sizeof(SPARROWOS_VMCORE_NOTE_OWNER);
+inline constexpr u32 SPARROWOS_VMCORE_NOTE_OWNER_BYTES = sizeof(SPARROWOS_VMCORE_NOTE_OWNER);
 
 /**
  * 厂商私有 note type = "SPMD"。
@@ -63,24 +63,24 @@ inline constexpr uint32_t SPARROWOS_VMCORE_NOTE_OWNER_BYTES = sizeof(SPARROWOS_V
  * ⚠ 不能写 1：ELF core 的 note type=1 是 NT_PRSTATUS，gdb 会按寄存器结构解析
  *   并因为 desc 形状不对而拒绝整个 core。私有 type 让 gdb 直接忽略这段 note。
  */
-inline constexpr uint32_t SPARROWOS_VMCORE_NOTE_TYPE = 0x53504D44u;
+inline constexpr u32 SPARROWOS_VMCORE_NOTE_TYPE = 0x53504D44u;
 
 /// note desc（SparrowOS_note_struct_t）的盘上字节数 —— 同时是版本号。
 /// v1（176 B，无身份字段）仍可解析；见文件头"descsz 就是版本号"。
-inline constexpr uint32_t SPARROWOS_VMCORE_NOTE_DESC_BYTES    = 288;   ///< v2（当前）
-inline constexpr uint32_t SPARROWOS_VMCORE_NOTE_DESC_BYTES_V1 = 176;   ///< v1（历史）
+inline constexpr u32 SPARROWOS_VMCORE_NOTE_DESC_BYTES    = 288;   ///< v2（当前）
+inline constexpr u32 SPARROWOS_VMCORE_NOTE_DESC_BYTES_V1 = 176;   ///< v1（历史）
 
 /**
  * kintervals[] 的下标契约 —— 顺序是 ABI 的一部分，**不得调换**。
  * 与 init 的 phase_3a 登记顺序一致；外部工具按下标取段。
  */
-enum sparrowos_kernel_segment_index : uint32_t {
+enum sparrowos_kernel_segment_index : u32 {
     SPARROWOS_KSEG_TEXT   = 0,   ///< kernel.elf 的 .text（RX）
     SPARROWOS_KSEG_DATA   = 1,   ///< .data（RW）
     SPARROWOS_KSEG_RODATA = 2,   ///< .rodata（RO）
     SPARROWOS_KSEG_BSS    = 3,   ///< .bss（RW，全零初值区）
 };
-inline constexpr uint32_t SPARROWOS_KSEG_COUNT = 4;
+inline constexpr u32 SPARROWOS_KSEG_COUNT = 4;
 
 /**
  * SPARROW note 的 desc（盘上 288 B；v1 = 176 B）。
@@ -111,13 +111,13 @@ inline constexpr uint32_t SPARROWOS_KSEG_COUNT = 4;
  *   就能拿到 build_id，再用它去校验候选 elf —— 闭环从这里闭合。
  */
 struct SparrowOS_note_struct_t {
-    uint64_t dump_start_posix_s;    ///< t0：POSIX epoch 秒（数据段开写前）
-    uint32_t start_dump_ns;         ///< t0：秒内纳秒 [0, 1e9)
-    uint32_t end_dump_ns;           ///< t1：秒内纳秒 [0, 1e9)
-    uint64_t dump_end_posix_s;      ///< t1：POSIX epoch 秒（最后一段落盘后）
-    uint64_t all_dump_bytes_count;  ///< Σ PT_LOAD p_filesz（与 phdr 对账）
-    uint32_t logical_processor_count;
-    uint32_t executor_x2apic_id;    ///< 执行本次 dump 的处理器
+    u64 dump_start_posix_s;    ///< t0：POSIX epoch 秒（数据段开写前）
+    u32 start_dump_ns;         ///< t0：秒内纳秒 [0, 1e9)
+    u32 end_dump_ns;           ///< t1：秒内纳秒 [0, 1e9)
+    u64 dump_end_posix_s;      ///< t1：POSIX epoch 秒（最后一段落盘后）
+    u64 all_dump_bytes_count;  ///< Σ PT_LOAD p_filesz（与 phdr 对账）
+    u32 logical_processor_count;
+    u32 executor_x2apic_id;    ///< 执行本次 dump 的处理器
     phyaddr_t GS_complex_base;      ///< GS 复合体物理基址
     vm_interval kintervals[SPARROWOS_KSEG_COUNT]; ///< 内核四段（顺序见枚举）
     kernel_identity_t kernel_id;    ///< v2：镜像身份（全零 = 未知）

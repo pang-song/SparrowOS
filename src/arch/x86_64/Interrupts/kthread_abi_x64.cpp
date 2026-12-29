@@ -11,6 +11,7 @@
  * 架构无关业务体在 src/scheduler/kthread_core.cpp。
  * ════════════════════════════════════════════════════════════════════════ */
 
+#include "abi/base_types.h"
 #include "arch/x86_64/abi/kthread_abi_x64.h"
 #include "Scheduler/kthread_core.h"
 #include "Scheduler/per_processor_scheduler.h"
@@ -26,7 +27,7 @@ task* kthread_current_task()
     return (task*)read_gs_u64(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX);
 }
 
-uint32_t kthread_current_cpu()
+u32 kthread_current_cpu()
 {
     return fast_get_processor_id();
 }
@@ -40,13 +41,13 @@ public:
     explicit x64_kthread_ctx(x64_standard_context_v2* frame, task* self = nullptr)
         : frame_(frame), self_(self) {}
 
-    void save_current(uint64_t default_ret) override
+    void save_current(u64 default_ret) override
     {
         frame_->rax = default_ret;
         kthread_common_save(frame_, true, self_ != nullptr ? self_ : kthread_current_task());
     }
 
-    void return_now(uint64_t ret) override
+    void return_now(u64 ret) override
     {
         frame_->rax = ret;
     }
@@ -83,25 +84,25 @@ void x64_kthread_block_if_equal(x64_standard_context_v2* frame)
 {
     x64_kthread_ctx ctx(frame);
     block_if_equal_core((task_wait_queue*)frame->rdi,
-                        (uint64_t*)frame->rsi,
+                        (u64*)frame->rsi,
                         frame->rdx,
                         (task::event_type_t)frame->rcx,
-                        (uint8_t)sync_wait_kind_t::wait_generic,
+                        (u8)sync_wait_kind_t::wait_generic,
                         ctx);
 }
 
 void x64_kthread_block_if_equal_tagged(x64_standard_context_v2* frame)
 {
-    const uint64_t kind = frame->r8;
-    if (kind > (uint64_t)sync_wait_kind_t::wait_writer)
+    const u64 kind = frame->r8;
+    if (kind > (u64)sync_wait_kind_t::wait_writer)
         panic_v2(frame, "block_if_equal_tagged: illegal wait_kind=%llu",
                  (unsigned long long)kind);
     x64_kthread_ctx ctx(frame);
     block_if_equal_core((task_wait_queue*)frame->rdi,
-                        (uint64_t*)frame->rsi,
+                        (u64*)frame->rsi,
                         frame->rdx,
                         (task::event_type_t)frame->rcx,
-                        (uint8_t)kind,
+                        (u8)kind,
                         ctx);
 }
 
@@ -110,7 +111,7 @@ void x64_kthread_block_if_equal_slot(x64_standard_context_v2* frame)
     x64_kthread_ctx ctx(frame);
     block_if_equal_slot_core((spinlock_cpp_t*)frame->rdi,
                              (task**)frame->rsi,
-                             (uint64_t*)frame->rdx,
+                             (u64*)frame->rdx,
                              frame->rcx,
                              (task::event_type_t)frame->r8,
                              ctx);
@@ -134,10 +135,10 @@ void x64_kthread_wait_task_dead(x64_standard_context_v2* frame)
 // ── 用户 class-2 nanosleep（用户帧 → uctx 分流在 kthread_common_save）─────
 // 返回契约：权威帧是传入的 rsp0 frame，整帧保存为 t->uctx->xtd_ctx；默认返回值
 // 由调用方在调用前写进 frame->rax，保存后不再回写旧栈帧。永不返回。
-[[noreturn]] void user_task_sleep_hres(task* t, x64_standard_context_v2* frame, uint64_t us)
+[[noreturn]] void user_task_sleep_hres(task* t, x64_standard_context_v2* frame, u64 us)
 {
     x64_kthread_ctx ctx(frame, t);
-    const uint64_t default_ret = frame->rax;
+    const u64 default_ret = frame->rax;
     sleep_hres_core(t, us, default_ret, ctx);
 }
 
@@ -187,8 +188,8 @@ static_assert(kthread_call_table[1].fn == nullptr && kthread_call_table[3].fn ==
 
 void kthread_call_cpp_enter(x64_standard_context_v2 *frame)
 {
-    const uint64_t nr = frame->rax;
-    constexpr uint64_t count = sizeof(kthread_call_table) / sizeof(kthread_call_table[0]);
+    const u64 nr = frame->rax;
+    constexpr u64 count = sizeof(kthread_call_table) / sizeof(kthread_call_table[0]);
     if (nr >= count || kthread_call_table[nr].fn == nullptr) {
         // 坏/退役调用号以前静默 iret 返回，调用方会以为成功；ABI 扩展后必须显式炸。
         panic_v2(frame, "unknown kthread call number rax=0x%llx",

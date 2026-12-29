@@ -1,13 +1,13 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "util/OS_utils.h"
-static constexpr uint8_t LOCKED = 1;
-static constexpr uint8_t UNLOCKED = 0;
+static constexpr u8 LOCKED = 1;
+static constexpr u8 UNLOCKED = 0;
 struct lock_flags {
-    uint8_t if_enable_accept_interrupt:1;
+    u8 if_enable_accept_interrupt:1;
 };
 class interrupt_guard{
-    uint8_t if_enable_accept_interrupt:1;
+    u8 if_enable_accept_interrupt:1;
     public:
     interrupt_guard();
     ~interrupt_guard();
@@ -21,7 +21,7 @@ class interrupt_guard{
 //   它会把中断开进锁里，破坏「持锁期间同核不重入」的前提。规范上 RPC 调用点
 //   禁止持任何 IF=0 临界区，本 guard 正是该前提的落地手段。
 class enable_interrupt_guard{
-    uint8_t if_enable_accept_interrupt:1;   // 进入前的 IF，用于退出还原
+    u8 if_enable_accept_interrupt:1;   // 进入前的 IF，用于退出还原
     public:
     enable_interrupt_guard();
     ~enable_interrupt_guard();
@@ -30,7 +30,7 @@ class enable_interrupt_guard{
 // 不持 IF=0 临界区——两者等价于入口 IF==1；中断门/IPI/#PF 均置 IF=0）。
 bool local_irq_enabled();
 class spinlock_cpp_t {
-    uint8_t status;  
+    u8 status;  
 public:
     // constexpr 的意义（2026-11-26，环锁承重后补）：
     //   全局/静态锁（如日志环对象里的 lock 成员）由【常量初始化】直接落成
@@ -55,7 +55,7 @@ public:
 class spinrwlock_cpp_t{
     spinlock_cpp_t readlock;
     spinlock_cpp_t writelock;
-    uint32_t readers=0;
+    u32 readers=0;
 public:
     spinrwlock_cpp_t()=default;
     void read_lock();
@@ -82,9 +82,9 @@ public:
     spinrwlock_interrupt_about_write_guard& operator=(const spinrwlock_interrupt_about_write_guard&) = delete;
 };
 class trylock_cpp_t {
-    uint8_t status;
-    static constexpr uint8_t LOCKED = 1;
-    static constexpr uint8_t UNLOCKED = 0;
+    u8 status;
+    static constexpr u8 LOCKED = 1;
+    static constexpr u8 UNLOCKED = 0;
     
 public:
     trylock_cpp_t() : status(UNLOCKED) {}
@@ -95,9 +95,9 @@ public:
     void unlock();
 };
 class spintrylock_cpp_t {
-    uint8_t status;
-    static constexpr uint8_t LOCKED = 1;
-    static constexpr uint8_t UNLOCKED = 0;
+    u8 status;
+    static constexpr u8 LOCKED = 1;
+    static constexpr u8 UNLOCKED = 0;
 
 public:
     spintrylock_cpp_t() : status(UNLOCKED) {}

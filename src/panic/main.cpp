@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "abi/panic_v2.h"
 #include "panic/panic_backends.h"                     // 内置后端（串口）
 #include "panic/panic_heap.h"                          // 128MiB 堆（复用 init_heap 算法）
@@ -35,7 +36,7 @@
 // ============================================================================
 
 extern "C" {
-extern uint64_t vec_stub_table[256];   // entry.asm 产出的 256 个桩地址表
+extern u64 vec_stub_table[256];   // entry.asm 产出的 256 个桩地址表
 }
 
 // ── GDT：复用 x64_gdtentry 常量（kspace_CS_entry / kspace_DS_SS_entry）。
@@ -50,8 +51,8 @@ x64_gdtentry g_panic_gdt[3] = {
     kspace_DS_SS_entry, // [2] 0x10：data RW（A=1）
 };
 GDTR panic_gdtr = {
-    .limit = (uint16_t)(sizeof(g_panic_gdt) - 1),
-    .base  = (uint64_t)&g_panic_gdt[0],
+    .limit = (u16)(sizeof(g_panic_gdt) - 1),
+    .base  = (u64)&g_panic_gdt[0],
 };
 
 static_assert(sizeof(IDTEntry) == 16, "IDTEntry 必须是 16 字节");
@@ -78,15 +79,15 @@ namespace {
 struct stage_state {
     panic_bbs_t* bbs        = nullptr;
     phyaddr_t    bbs_pa     = 0;
-    uint64_t     boot_peak  = 0;   ///< 起始小栈高水位（字节）
+    u64     boot_peak  = 0;   ///< 起始小栈高水位（字节）
     bool         ledger_ok  = false;
     bool         heap_ok    = false;
     bool         mmu_ok     = false;
 } g_stage;
 
 // ── 选择子：与 GDT 槽位一一对应（0x08 = [1] CS，0x10 = [2] DS/SS）──
-constexpr uint16_t PANIC_SEL_CS = 0x08;
-[[maybe_unused]] constexpr uint16_t PANIC_SEL_DS = 0x10;
+constexpr u16 PANIC_SEL_CS = 0x08;
+[[maybe_unused]] constexpr u16 PANIC_SEL_DS = 0x10;
 
 // ── IDT：256 项，全推（纪律：不留空洞向量）──
 alignas(16) IDTEntry g_idt[256];
@@ -96,12 +97,12 @@ void panic_idt_init()
 {
     // 逐项填法照抄 kernel 的 template_idt_apply_region：只用 IDTEntry 的字段名，
     // 不碰 offset_low/mid/high 之外的裸字节。
-    for (uint32_t v = 0; v < 256; ++v) {
-        const uint64_t off = vec_stub_table[v];
+    for (u32 v = 0; v < 256; ++v) {
+        const u64 off = vec_stub_table[v];
         IDTEntry& e = g_idt[v];
-        e.offset_low       = (uint16_t)(off & 0xFFFF);
-        e.offset_mid       = (uint16_t)((off >> 16) & 0xFFFF);
-        e.offset_high      = (uint32_t)((off >> 32) & 0xFFFFFFFF);
+        e.offset_low       = (u16)(off & 0xFFFF);
+        e.offset_mid       = (u16)((off >> 16) & 0xFFFF);
+        e.offset_high      = (u32)((off >> 32) & 0xFFFFFFFF);
         e.segment_selector = PANIC_SEL_CS;
         e.ist_index        = 0;      // panic 世界没有 TSS/IST，全部落当前栈
         e.type             = 0xE;    // 64-bit interrupt gate（P/DPL 是另外两位）
@@ -111,8 +112,8 @@ void panic_idt_init()
         e.reserved2        = 0;
         e.reserved3        = 0;
     }
-    g_idtr.limit = (uint16_t)(sizeof(g_idt) - 1);
-    g_idtr.base  = (uint64_t)&g_idt[0];
+    g_idtr.limit = (u16)(sizeof(g_idt) - 1);
+    g_idtr.base  = (u64)&g_idt[0];
     asm volatile("lidt %0" : : "m"(g_idtr));
 }
 
@@ -121,23 +122,23 @@ void panic_idt_init()
     for (;;) asm volatile("cli; hlt");
 }
 
-uint64_t read_cr3()
+u64 read_cr3()
 {
-    uint64_t v;
+    u64 v;
     asm volatile("mov %%cr3, %0" : "=r"(v));
     return v;
 }
 
-uint64_t read_cr2()
+u64 read_cr2()
 {
-    uint64_t v;
+    u64 v;
     asm volatile("mov %%cr2, %0" : "=r"(v));
     return v;
 }
 
-inline uint8_t* pa_to_va(phyaddr_t pa)
+inline u8* pa_to_va(phyaddr_t pa)
 {
-    return reinterpret_cast<uint8_t*>(g_pa_window_vbase + pa);
+    return reinterpret_cast<u8*>(g_pa_window_vbase + pa);
 }
 
 }  // namespace
@@ -162,7 +163,7 @@ inline uint8_t* pa_to_va(phyaddr_t pa)
 // 返回值：交给 entry.asm 的**大业务栈进入 RSP**（= 大栈高地址端）；
 // 0 = 没建起来（entry.asm 保持小栈，阶段二自己会按 big_active() 降级）。
 // ════════════════════════════════════════════════════════════════════
-extern "C" uint64_t panic_stage1(uint64_t bbs_va)
+extern "C" u64 panic_stage1(u64 bbs_va)
 {
     // 第一条语句：给起始小栈涂色。之后 stage1 里任何深调用都会留下痕迹，
     // 切栈前扫一次就是"固有栈到底需要多大"的实测值。
@@ -302,7 +303,7 @@ extern "C" uint64_t panic_stage1(uint64_t bbs_va)
 // （8 KiB 片缓冲 + B+tree RMW）都在这段。若大栈没建起来，entry.asm 保持
 // 起始小栈，这里按 big_active() 显式降级（RavenFS 跳过，不赌"也许装得下"）。
 // ════════════════════════════════════════════════════════════════════
-extern "C" [[noreturn]] void panic_stage2(uint64_t bbs_va)
+extern "C" [[noreturn]] void panic_stage2(u64 bbs_va)
 {
     // bbs 的 VA 在 entry.asm 的 rbx 里跨越切栈保存；vbase 是 stage1 定格的
     // 全局量。两者在 stage1 都做过自指闭环校验，这里不再重复。
@@ -427,7 +428,7 @@ extern "C" [[noreturn]] void panic_stage2(uint64_t bbs_va)
     //   卸载收据（latest_umount / latest_syn 对齐 / system_mount 累计）→
     //   platform_dma_free 把 FS 的 DMA scratch 还给 panic_pmem。
     //   放在 halt 之前：先拿到 dump，再把账清干净；卸载失败只影响收据，不影响出口。
-    const uint64_t before_unmount_property =
+    const u64 before_unmount_property =
         panic_pmem_get_stats()->by_state[(unsigned)page_state_t::panic_property];
     panic_rfs::shutdown();
     {

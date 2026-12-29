@@ -11,6 +11,7 @@
 // 真正的 panic 已经全部搬到 boot/panic_v2.cpp（选举 + 槽 + 跳 panic.elf）；
 // 这里不再有 Panic 类、遗言结构和 dumpregisters —— 那些都随老 TU 一起删了。
 // ════════════════════════════════════════════════════════════════
+#include "abi/base_types.h"
 #include "panic.h"
 #include "arch/x86_64/abi/msr_offsets_definitions.h"   // msr::syscall::IA32_KERNEL_GS_BASE
 #include "arch/x86_64/cpuid_intel.h"                   // rdmsr()
@@ -39,15 +40,15 @@ void panic_frame(x64_standard_context_v2* frame, panic_context::x64_context* pan
     panic_frame->r15 = frame->r15;
     panic_frame->rbp = frame->rbp;
     panic_frame->rip = IDT_RIP(frame);
-    panic_frame->cs = static_cast<uint16_t>(IDT_CS(frame));
+    panic_frame->cs = static_cast<u16>(IDT_CS(frame));
     panic_frame->rflags = IDT_RFLAGS(frame);
     panic_frame->rsp = IDT_RSP(frame);
-    panic_frame->ss = static_cast<uint16_t>(IDT_SS(frame));
+    panic_frame->ss = static_cast<u16>(IDT_SS(frame));
 
     // 使用内联汇编获取其他寄存器值
-    uint16_t ds_val, es_val, fs_val, gs_val;
-    uint64_t cr0_val, cr2_val, cr3_val, cr4_val, efer_val;
-    uint64_t fs_base_val, gs_base_val;
+    u16 ds_val, es_val, fs_val, gs_val;
+    u64 cr0_val, cr2_val, cr3_val, cr4_val, efer_val;
+    u64 fs_base_val, gs_base_val;
 
     asm volatile("movw %%ds, %0" : "=r"(ds_val));
     asm volatile("movw %%es, %0" : "=r"(es_val));

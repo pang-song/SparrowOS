@@ -1,15 +1,15 @@
 #pragma once
-#include "stdint.h"
+#include "abi/base_types.h"
 #include "stddef.h"
 
 #ifdef __cplusplus
-enum numer_system_select : uint8_t
+enum numer_system_select : u8
 {
     BIN,
     DEC,
     HEX
 };
-enum num_format_t : uint8_t {
+enum num_format_t : u8 {
     u8_fmt,
     s8_fmt,
     u16_fmt,
@@ -131,14 +131,14 @@ public:
     }
 };
 
-using i8ka = atomic_scalar_t<int8_t>;
-using u8ka = atomic_scalar_t<uint8_t>;
-using i16ka = atomic_scalar_t<int16_t>;
-using u16ka = atomic_scalar_t<uint16_t>;
-using i32ka = atomic_scalar_t<int32_t>;
-using u32ka = atomic_scalar_t<uint32_t>;
-using i64ka = atomic_scalar_t<int64_t>;
-using u64ka = atomic_scalar_t<uint64_t>;
+using i8ka = atomic_scalar_t<i8>;
+using u8ka = atomic_scalar_t<u8>;
+using i16ka = atomic_scalar_t<i16>;
+using u16ka = atomic_scalar_t<u16>;
+using i32ka = atomic_scalar_t<i32>;
+using u32ka = atomic_scalar_t<u32>;
+using i64ka = atomic_scalar_t<i64>;
+using u64ka = atomic_scalar_t<u64>;
 
 
 
@@ -148,7 +148,7 @@ using u64ka = atomic_scalar_t<uint64_t>;
 extern "C" {
 #endif
 
-typedef uint64_t size_t;
+typedef u64 size_t;
 #ifdef __cplusplus
 /* 与 glibc string.h 的 `__THROW` 声明对齐：去掉 -fno-builtin 后两个声明会同时
  * 可见，异常说明符不一致会报错（宿主工具 json_parser 会碰到）。 */
@@ -158,52 +158,52 @@ void* memmove(void* dest, const void* src, size_t n);
 #endif
 /* 重叠安全；wheels.asm 提供 */
 void linearTBSerialDelete(//这是一个对于线性表删除一段连续项,起始索引a,结束索引b的函数
-    uint64_t*TotalEntryCount,
-    uint64_t a,
-    uint64_t b,
+    u64*TotalEntryCount,
+    u64 a,
+    u64 b,
     void*linerTbBase,
-    uint32_t entrysize
+    u32 entrysize
 );
 void linearTBSerialInsert(
-    uint64_t* TotalEntryCount,
-    uint64_t insertIndex,
+    u64* TotalEntryCount,
+    u64 insertIndex,
     void* newEntry,
     void* linerTbBase,
-    uint32_t entrysize,
-    uint64_t entryCount = 1
+    u32 entrysize,
+    u64 entryCount = 1
 ) ;
 
-extern "C" int strcmp_in_kernel(const char *str1, const char *str2,uint32_t max_strlen=4096);
+extern "C" int strcmp_in_kernel(const char *str1, const char *str2,u32 max_strlen=4096);
 extern "C" int strlen_in_kernel(const char *s);
 extern "C" int strncmp_in_kernel(const char* str1, const char* str2, size_t n);
-void ksetmem_8(void* ptr, uint8_t value, uint64_t size_in_byte);
-void ksetmem_16(void* ptr, uint16_t value, uint64_t size_in_byte);
-void ksetmem_32(void* ptr, uint32_t value, uint64_t size_in_byte);
-void ksetmem_64(void* ptr, uint64_t value, uint64_t size_in_byte);
+void ksetmem_8(void* ptr, u8 value, u64 size_in_byte);
+void ksetmem_16(void* ptr, u16 value, u64 size_in_byte);
+void ksetmem_32(void* ptr, u32 value, u64 size_in_byte);
+void ksetmem_64(void* ptr, u64 value, u64 size_in_byte);
 extern "C" void __wrap___stack_chk_fail(void);
-uint64_t align_up(uint64_t value, uint64_t alignment);
-extern const uint8_t bit_reverse_table[256];
-uint64_t reverse_perbytes(uint64_t value) ;
-void atomic_write8_wmb(volatile void *addr, uint8_t val);
-void atomic_write16_wmb(volatile void *addr, uint16_t val);
-void atomic_write32_wmb(volatile void *addr, uint32_t val);
-void atomic_write64_wmb(volatile void *addr, uint64_t val);
-uint8_t atomic_read8_rmb(volatile void *addr);
-uint16_t atomic_read16_rmb(volatile void *addr);
-uint32_t atomic_read32_rmb(volatile void *addr);
-uint64_t atomic_read64_rmb(volatile void *addr);
-void atomic_write8_rdbk(volatile void *addr, uint8_t val);
-void atomic_write16_rdbk(volatile void *addr, uint16_t val);
-void atomic_write32_rdbk(volatile void *addr, uint32_t val);
-void atomic_write64_rdbk(volatile void *addr, uint64_t val);
-uint64_t align_down(uint64_t value, uint64_t alignment);
-bool is_aligned(uint64_t value, uint8_t align_log2);
+u64 align_up(u64 value, u64 alignment);
+extern const u8 bit_reverse_table[256];
+u64 reverse_perbytes(u64 value) ;
+void atomic_write8_wmb(volatile void *addr, u8 val);
+void atomic_write16_wmb(volatile void *addr, u16 val);
+void atomic_write32_wmb(volatile void *addr, u32 val);
+void atomic_write64_wmb(volatile void *addr, u64 val);
+u8 atomic_read8_rmb(volatile void *addr);
+u16 atomic_read16_rmb(volatile void *addr);
+u32 atomic_read32_rmb(volatile void *addr);
+u64 atomic_read64_rmb(volatile void *addr);
+void atomic_write8_rdbk(volatile void *addr, u8 val);
+void atomic_write16_rdbk(volatile void *addr, u16 val);
+void atomic_write32_rdbk(volatile void *addr, u32 val);
+void atomic_write64_rdbk(volatile void *addr, u64 val);
+u64 align_down(u64 value, u64 alignment);
+bool is_aligned(u64 value, u8 align_log2);
 bool is_addr_kernel_address(void* addr);
-uint64_t format_num_to_buffer(char* out, uint64_t raw, num_format_t format, numer_system_select radix);
-uint64_t min(uint64_t a, uint64_t b);
-uint64_t max(uint64_t a, uint64_t b);
-uint8_t log2_up(uint64_t value);
-uint64_t alignup_and_shift_right(uint64_t value, uint8_t align_log2);
+u64 format_num_to_buffer(char* out, u64 raw, num_format_t format, numer_system_select radix);
+u64 min(u64 a, u64 b);
+u64 max(u64 a, u64 b);
+u8 log2_up(u64 value);
+u64 alignup_and_shift_right(u64 value, u8 align_log2);
 bool cmpxchg16_full(__uint128_t* ptr, __uint128_t*expected, __uint128_t*desiered,bool weak,
                                  int success_memorder, 
                                  int failure_memorder);

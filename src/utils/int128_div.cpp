@@ -1,4 +1,4 @@
-#include "stdint.h"
+#include "abi/base_types.h"
 // 实现128位整数除法函数，用于支持__uint128_t运算
 //
 // 策略：
@@ -8,10 +8,10 @@
 extern "C" {
 
 unsigned __int128 __udivti3(unsigned __int128 n, unsigned __int128 d) {
-    uint64_t d_lo = (uint64_t)d;
-    uint64_t d_hi = (uint64_t)(d >> 64);
-    uint64_t n_lo = (uint64_t)n;
-    uint64_t n_hi = (uint64_t)(n >> 64);
+    u64 d_lo = (u64)d;
+    u64 d_hi = (u64)(d >> 64);
+    u64 n_lo = (u64)n;
+    u64 n_hi = (u64)(n >> 64);
 
     // 除数 > 64-bit → 走完整 bit-loop（罕见）
     if (d_hi != 0)
@@ -24,7 +24,7 @@ unsigned __int128 __udivti3(unsigned __int128 n, unsigned __int128 d) {
     // 硬件 DIV 路径（安全条件：商 ≤ 2^64−1，或 d_lo==0 → #DE）
     //   不检除零 — d_lo==0 时 DIV 触发 #DE，内核 fatal
     if (d_lo == 0 || n_hi < d_lo) {
-        uint64_t q_lo;
+        u64 q_lo;
         asm volatile("divq %3" : "=a"(q_lo), "=d"(n_hi) : "a"(n_lo), "r"(d_lo), "d"(n_hi));
         return (unsigned __int128)q_lo;
     }

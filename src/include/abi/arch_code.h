@@ -1,3 +1,3 @@
 #pragma once
-#include "stdint.h"
-constexpr uint32_t ARCH_x86_64=1;
+#include "abi/base_types.h"
+constexpr u32 ARCH_x86_64=1;

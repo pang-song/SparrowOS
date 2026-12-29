@@ -29,6 +29,7 @@
 //    期间没有任何分配路径会真的把页发出去。
 // ============================================================================
 
+#include "abi/base_types.h"
 #include "init/init_v4_adopt.h"
 #include "arch/x86_64/abi/pgtable45.h"     // PageTableEntryUnion（x86-64 四级页表项）
 #include "init/occupied_property_table.h"  // DFS 发现的页表页直接落声明单
@@ -47,10 +48,10 @@ init_ledger_t g_init_ledger = {};
 
 namespace {
 
-constexpr uint64_t ACTIVE_ZONE_LO = 32ULL << 40;    // 32 TiB（活动区起点）
-constexpr uint64_t ACTIVE_ZONE_HI = 128ULL << 40;   // 128 TiB（活动区终点）
-constexpr uint64_t CR3_BASE_MASK  = 0x000FFFFFFFFFF000ULL;
-constexpr uint64_t DFS_PAGE_CAP   = 65536;          // 页表页数上限（防病态树）
+constexpr u64 ACTIVE_ZONE_LO = 32ULL << 40;    // 32 TiB（活动区起点）
+constexpr u64 ACTIVE_ZONE_HI = 128ULL << 40;   // 128 TiB（活动区终点）
+constexpr u64 CR3_BASE_MASK  = 0x000FFFFFFFFFF000ULL;
+constexpr u64 DFS_PAGE_CAP   = 65536;          // 页表页数上限（防病态树）
 
 // 账本槽位索引（名字宏序）；窗口单列
 enum : int { SLOT_TEXT = 0, SLOT_STACK, SLOT_RODATA, SLOT_DATA, SLOT_BSS,
@@ -116,9 +117,9 @@ struct leaf_bits_t {
 // ── 全量叶子验收上下文（裁决 E：逐叶子校验 + 每条账本按字节累计覆盖）──
 struct leaf_check_ctx_t {
     const vm_interval* ent[6];   // 6 条账本（5 映像 + 窗口），归属判定用
-    uint64_t leaf_count;
-    uint64_t covered[6];         // 每条账本已被 present 叶子覆盖的字节数
-    uint64_t cache_mismatch;     // cache 位不一致叶子数（只打印不 halt）
+    u64 leaf_count;
+    u64 covered[6];         // 每条账本已被 present 叶子覆盖的字节数
+    u64 cache_mismatch;     // cache 位不一致叶子数（只打印不 halt）
     vaddr_t  cache_first_va;
     bool     cache_first_seen;
     bool     failed;             // 首个硬失败已打印 → 遍历立即中止
@@ -128,7 +129,7 @@ struct leaf_check_ctx_t {
  * 逐叶子验收（裁决 E 的 6 项，任一不过 fail-closed；⑥ cache 只统计不 halt）。
  * leaf_pa = 叶子的物理基址（大页对其到页大小）；va = 叶子虚拟基址。
  */
-void validate_leaf(leaf_check_ctx_t* lc, vaddr_t va, uint64_t psize,
+void validate_leaf(leaf_check_ctx_t* lc, vaddr_t va, u64 psize,
                    phyaddr_t leaf_pa, const leaf_bits_t& b)
 {
     // ③ guard 洞（栈上下两个 4K 空洞）：区间内不得存在任何 present 叶子
@@ -222,10 +223,10 @@ void validate_leaf(leaf_check_ctx_t* lc, vaddr_t va, uint64_t psize,
 // 不验收叶子"——蹦床 [0,32T)（PML4 槽 0..63）走这条路。
 struct walk_ctx_t {
     occupied_property_table* occ;   // 非空：页表页逐页登记 kernel_pgtable
-    uint64_t  count;
+    u64  count;
     phyaddr_t min_pa;
     phyaddr_t max_pa;        // exclusive
-    uint64_t  limit_pa;      // 窗口上界（dram_top）：页表页必须在窗口内才可走
+    u64  limit_pa;      // 窗口上界（dram_top）：页表页必须在窗口内才可走
     bool      overflow;      // 页数超上限
     bool      bad_pa;        // 页表页 PA 越界 / 未对齐
     bool      reg_fail;      // occ 登记失败（重叠 / 未对齐等）
@@ -258,10 +259,10 @@ void walk_tree(phyaddr_t table_pa, int level, vaddr_t va_base,
     // va_base = 本表覆盖的 VA 起点；条目 i 的 VA = va_base + i << shift。
     const int shift = 12 + 9 * level;   // 3→39, 2→30, 1→21, 0→12
     PageTableEntryUnion* const tab = pte_page(table_pa);
-    for (uint32_t i = 0; i < 512; i++) {
-        const uint64_t raw = tab[i].raw;
+    for (u32 i = 0; i < 512; i++) {
+        const u64 raw = tab[i].raw;
         if ((raw & 1) == 0) continue;                    // 非 present（含 guard 残留位）
-        const vaddr_t eva = va_base + ((uint64_t)i << shift);
+        const vaddr_t eva = va_base + ((u64)i << shift);
 
         // F2：高半 [256..511] 必须全空。walk 是最早的一道门
         //（mmu_root adopt ctor 的同款检查要到 init_main 才跑，这里先拦）。
@@ -295,7 +296,7 @@ void walk_tree(phyaddr_t table_pa, int level, vaddr_t va_base,
         if (level >= 1 && level <= 2 && (raw & (1ULL << 7))) {
             // 2MB（PD 层）/ 1GB（PDPT 层）大页叶子：不再下降
             if (sub_lc) {
-                const uint64_t psize = (level == 2) ? (1ULL << 30) : (1ULL << 21);
+                const u64 psize = (level == 2) ? (1ULL << 30) : (1ULL << 21);
                 const phyaddr_t pa_base =
                     (raw & 0x000FFFFFFFFFF000ULL) & ~(psize - 1);
                 leaf_bits_t b = {
@@ -326,7 +327,7 @@ void walk_tree(phyaddr_t table_pa, int level, vaddr_t va_base,
 // ════════════════════════════════════════════════════════════════════════════
 phyaddr_t read_cr3_pa(void)
 {
-    uint64_t cr3 = 0;
+    u64 cr3 = 0;
     asm volatile("mov %%cr3, %0" : "=r"(cr3) : : "memory");
     return cr3 & CR3_BASE_MASK;
 }
@@ -359,24 +360,24 @@ loc_code_t init_ledger_adopt(const BootInfoHeader_v2* hdr)
                     (unsigned long)hdr->vmintervals_array);
         return SRC_LOC();
     }
-    const uint64_t iv_bytes = (uint64_t)BOOTINFO_IV_COUNT * sizeof(bootinfo_vminterval_t);
+    const u64 iv_bytes = (u64)BOOTINFO_IV_COUNT * sizeof(bootinfo_vminterval_t);
     if (hdr->vmintervals_array + iv_bytes > hdr->total_size) {
         init_printk("T1 adopt: vmintervals out of package");
         return SRC_LOC();
     }
     const bootinfo_vminterval_t* ivs =
-        (const bootinfo_vminterval_t*)((const uint8_t*)hdr + hdr->vmintervals_array);
+        (const bootinfo_vminterval_t*)((const u8*)hdr + hdr->vmintervals_array);
 
     // ── 逐条：名字严格匹配（缺 / 多 / 重名 / 未知 → 拒绝）──
     init_ledger_t led = {};
     bool seen[SLOT_COUNT_6] = {};
-    for (uint64_t i = 0; i < BOOTINFO_IV_COUNT; i++) {
+    for (u64 i = 0; i < BOOTINFO_IV_COUNT; i++) {
         if (ivs[i].name == 0 || ivs[i].name >= hdr->total_size) {
             init_printk("T1 adopt: iv[%lu] name offset 0x%lx 越界",
                         (unsigned long)i, (unsigned long)ivs[i].name);
             return SRC_LOC();
         }
-        const char* nm = (const char*)((const uint8_t*)hdr + ivs[i].name);
+        const char* nm = (const char*)((const u8*)hdr + ivs[i].name);
         int slot = -1;
         for (int s = 0; s < SLOT_COUNT_6; s++) {
             if (strcmp_in_kernel(nm, k_iv_names[s]) == 0) { slot = s; break; }
@@ -535,11 +536,11 @@ loc_code_t init_tmptable_walk_check_and_dfs(init_pgtable_dfs_info_t* out,
     if (c.reg_fail) return SRC_LOC();
 
     // ② 覆盖检查（裁决 E ②）：每条账本必须被叶子完全覆盖，按字节无洞
-    uint64_t total_expected = 0;
-    uint64_t total_covered  = 0;
+    u64 total_expected = 0;
+    u64 total_covered  = 0;
     for (int i = 0; i < 6; i++) {
-        const uint64_t want = lc.ent[i]->byte_cnt();
-        const uint64_t got  = lc.covered[i];
+        const u64 want = lc.ent[i]->byte_cnt();
+        const u64 got  = lc.covered[i];
         total_expected += want;
         total_covered  += got;
         if (got != want) {
@@ -591,10 +592,10 @@ namespace {
 
 // 与 walk_tree 同构，但只翻状态（pages_set 只改 mem_map 状态位，不动内容、
 // 不解映射——边走边 free 安全）。leaf/occ 恒空：释放阶段不再做叶子验收。
-uint64_t dfs_release_table(phyaddr_t table_pa, int level, walk_ctx_t* c)
+u64 dfs_release_table(phyaddr_t table_pa, int level, walk_ctx_t* c)
 {
     if (c->overflow || c->bad_pa) return 0;
-    uint64_t freed = 0;
+    u64 freed = 0;
     c->count++;
     if (table_pa < c->min_pa) c->min_pa = table_pa;
     if (table_pa + 0x1000 > c->max_pa) c->max_pa = table_pa + 0x1000;
@@ -606,15 +607,15 @@ uint64_t dfs_release_table(phyaddr_t table_pa, int level, walk_ctx_t* c)
     // 先取下级地址再翻状态：页表页自身翻 free 不擦内容，walk 仍可继续读
     PageTableEntryUnion* const tab = pte_page(table_pa);
     phyaddr_t children[512];
-    uint32_t  child_n = 0;
-    for (uint32_t i = 0; i < 512; i++) {
-        const uint64_t raw = tab[i].raw;
+    u32  child_n = 0;
+    for (u32 i = 0; i < 512; i++) {
+        const u64 raw = tab[i].raw;
         if ((raw & 1) == 0) continue;
         if (level == 0) continue;
         if (level >= 1 && level <= 2 && (raw & (1ULL << 7))) continue;
         if (child_n < 512) children[child_n++] = raw & 0x000FFFFFFFFFF000ULL;
     }
-    for (uint32_t i = 0; i < child_n; i++)
+    for (u32 i = 0; i < child_n; i++)
         freed += dfs_release_table(children[i], level - 1, c);
     if (page_allocator_v2::pages_set({table_pa, 0x1000}, page_state_t::free) == 0)
         freed++;
@@ -623,13 +624,13 @@ uint64_t dfs_release_table(phyaddr_t table_pa, int level, walk_ctx_t* c)
 
 } // namespace
 
-uint64_t init_tmptable_release(phyaddr_t old_root_pa)
+u64 init_tmptable_release(phyaddr_t old_root_pa)
 {
     if (old_root_pa == 0) return 0;
     walk_ctx_t c = {};
     c.min_pa   = ~0ull;
     c.limit_pa = g_init_ledger.window.byte_cnt();
-    const uint64_t freed = dfs_release_table(old_root_pa, 3, &c);
+    const u64 freed = dfs_release_table(old_root_pa, 3, &c);
     if (c.overflow || c.bad_pa) {
         init_printk("E2 release: 旧根 0x%lx DFS 异常（count=%lu overflow=%d bad_pa=%d），"
                     "已释放 %lu 页——请停机排查",

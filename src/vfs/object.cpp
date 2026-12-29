@@ -13,6 +13,7 @@
  * 本文件**没有任何 klog 输出**。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include "abi/base_types.h"
 #include <new>   /* ::operator new / ::operator delete 声明（内核由 out_surfaces 提供） */
 
 #include "vfs/vfs.h"
@@ -30,17 +31,17 @@ extern "C" void* memcpy(void* dst, const void* src, size_t n);
 /* s_dev 全局发号（0.2.2.5 S2 从 mount.cpp 提升为 VFS 公共 hook）：
  * 伪 bdevfs sb 不挂载也需要稳定唯一的 st_dev；与 mount 共用同一单调序列
  * 避免与真实挂载 sb 撞号。0 永不发出。 */
-uint64_t vfs_sb_dev_alloc()
+u64 vfs_sb_dev_alloc()
 {
-    static uint64_t next = 0;
-    uint64_t dev;
+    static u64 next = 0;
+    u64 dev;
     do {
         dev = __atomic_add_fetch(&next, 1ull, __ATOMIC_RELAXED);
     } while (dev == 0);
     return dev;
 }
 
-superblock_t* vfs_sb_alloc(const super_ops* op, uint64_t magic, uint32_t max_name_len)
+superblock_t* vfs_sb_alloc(const super_ops* op, u64 magic, u32 max_name_len)
 {
     superblock_t* sb = new superblock_t{};
     sb->s_op           = op;
@@ -89,7 +90,7 @@ inode_t* vfs_inode_alloc(superblock_t* sb)
     ino->host.refcount = &ino->i_count;
     ino->host.page_state = page_state_t::user_file;  /* swapin 帧口径（0.2.3 阶段2） */
     ino->host.ops   = vfs_inode_host_ops();
-    ino->tree.klass = static_cast<uint8_t>(CONTENT_INODE);
+    ino->tree.klass = static_cast<u8>(CONTENT_INODE);
     ino->tree.host  = &ino->host;   /* 内联树的非拥有反指 */
     /* 默认 RAM 背衬（tmpfs）→ swapout；文件背衬（RavenFS / bdev）在各自
      * 创建路径 publish 前显式覆盖为 writeback_drop（策略只在 publish 前写）。 */
@@ -212,7 +213,7 @@ void vfs_inode_put(inode_t* ino)
 /* ═════════════════════════════════ dentry ══════════════════════════ */
 
 dentry_t* vfs_dentry_alloc(superblock_t* sb, dentry_t* parent,
-                           const char* name, uint16_t name_len)
+                           const char* name, u16 name_len)
 {
     if (!sb || !name || name_len == 0) return nullptr;
 
@@ -220,7 +221,7 @@ dentry_t* vfs_dentry_alloc(superblock_t* sb, dentry_t* parent,
     d->d_sb          = sb;
     d->d_parent      = parent;
     d->d_inode       = nullptr;   /* NEW 状态：尚未实例化 */
-    d->d_flags       = static_cast<uint16_t>(DCACHE_NEW);
+    d->d_flags       = static_cast<u16>(DCACHE_NEW);
     d->d_count       = 1;         /* 调用者持有 */
     d->d_mount_count = 0;
     d->d_hash        = 0;         /* M1-2 入哈希时按 FNV-1a 计算 */
@@ -264,7 +265,7 @@ void vfs_dentry_free(dentry_t* d)
 
 /* ══════════════════════════════════ file ═══════════════════════════ */
 
-file_t* vfs_file_alloc(inode_t* inode, uint32_t flags, const file_ops* fop)
+file_t* vfs_file_alloc(inode_t* inode, u32 flags, const file_ops* fop)
 {
     if (!inode) return nullptr;   /* f_inode 禁止 null（§3.6） */
 

@@ -1,5 +1,5 @@
 #pragma once
-#include "stdint.h"
+#include "abi/base_types.h"
 #include "memory/memory_base.h"
 #include "arch/x86_64/abi/pgtable45.h"
 #include "arch/x86_64/abi/base.h"
@@ -10,7 +10,7 @@ namespace PAGE_TBALE_LV{
     constexpr bool LV_4=true;
     constexpr bool LV_5=false;
 }
-constexpr uint16_t KERNEL_SPACE_PCID=0;
+constexpr u16 KERNEL_SPACE_PCID=0;
 extern bool pglv_4_or_5;//true代表4级页表，false代表5级页表,在KspacMapMgr.cpp存在
 
 int VM_vaddr_cmp(kernel_vm_desc* a,kernel_vm_desc* b);
@@ -33,7 +33,7 @@ int VM_vaddr_cmp(kernel_vm_desc* a,kernel_vm_desc* b);
  * pte_new 恒为「新覆盖的 4K 页数」，与 chunk->map_count 的口径一致，
  * 不随页表层级变化。 */
 struct vm_map_stats_t {
-    uint64_t pte_new = 0;   /* 新覆盖的 4 KiB 页数（大页按覆盖页数折算） */
+    u64 pte_new = 0;   /* 新覆盖的 4 KiB 页数（大页按覆盖页数折算） */
 };
 
 /* ── disable 侧实际清除统计（可选出参；nullptr = 不统计）──
@@ -42,23 +42,23 @@ struct vm_map_stats_t {
  * 4 KiB PTE 计 1；2 MiB PDE 计 512；1 GiB PDPTE 计 512*512）。供
  * chunk.map_count 对称扣减（R-05）使用；中途一致性失败时已清部分仍保留
  * 在计数里。 */
-inline constexpr uint32_t VM_UNMAP_DEFERRED_PT_MAX = 8;
+inline constexpr u32 VM_UNMAP_DEFERRED_PT_MAX = 8;
 
 struct vm_unmap_stats_t {
-    uint64_t pte_cleared = 0;   /* 实际清除的 4 KiB PTE 数（大页按覆盖页数折算） */
+    u64 pte_cleared = 0;   /* 实际清除的 4 KiB PTE 数（大页按覆盖页数折算） */
     /* 本次 disable 中变空、已清父项但尚未释放的页表页（PT/PD/PDPT）。
      * 调用方必须在对应的 invalidate_low_half_range 返回（全部 CPU ACK 后）
      * 调用 release_deferred_pt_pages 再归还 FPA——否则硬件页表
      * 行走/其他核旧引用仍可能读到被复用页表页，造成静默错误映射。
      * 容量 8 覆盖「单次 disable ≤ 512 页（一个 PT）」级联释放的上限 3 页
      * （PT+PD+PDPT）；调用方必须按该粒度切段并传非空 stats。 */
-    uint64_t deferred_pt_free[VM_UNMAP_DEFERRED_PT_MAX] = {};
-    uint32_t deferred_pt_free_count = 0;
+    u64 deferred_pt_free[VM_UNMAP_DEFERRED_PT_MAX] = {};
+    u32 deferred_pt_free_count = 0;
 };
 
 /* PTE A/D 收割结果位掩码（AddressSpace::scan_clear_pte_ad / ummu_harvest_pte_ad，R3.3） */
-inline constexpr uint8_t PTE_AD_ACCESSED = 1u << 0;
-inline constexpr uint8_t PTE_AD_DIRTY    = 1u << 1;
+inline constexpr u8 PTE_AD_ACCESSED = 1u << 0;
+inline constexpr u8 PTE_AD_DIRTY    = 1u << 1;
 
 /* 只读页表 walk 快照（kshell `ummu peek` 诊断用）：
  *   · 一次 AddressSpace 读锁内取出低半 VA 四级原始项与命中页尺寸；
@@ -69,13 +69,13 @@ inline constexpr uint8_t PTE_AD_DIRTY    = 1u << 1;
  * 判据复用 mem_type_is_dumpable_ram（与 fullmemdump/panic 恒等窗同源），
  * 仅对真实 RAM/固件 RAM/内核 RAM 放行；MMIO/设备窗口/洞一律拒绝。
  * 返回 false 时调用方不得解引用该物理地址。 */
-inline bool phys_range_is_dumpable_ram(phyaddr_t pa, uint64_t bytes)
+inline bool phys_range_is_dumpable_ram(phyaddr_t pa, u64 bytes)
 {
     if (bytes == 0 || phymem_segments == nullptr || phymem_segments_count == 0)
         return false;
     if (pa > ~0ull - bytes) return false;
     const phyaddr_t end = pa + bytes;
-    for (uint64_t i = 0; i < phymem_segments_count; ++i) {
+    for (u64 i = 0; i < phymem_segments_count; ++i) {
         const phymem_segment& s = phymem_segments[i];
         if (s.size == 0 || !mem_type_is_dumpable_ram(s.type)) continue;
         if (s.start > ~0ull - s.size) continue;
@@ -85,62 +85,62 @@ inline bool phys_range_is_dumpable_ram(phyaddr_t pa, uint64_t bytes)
     return false;
 }
 struct vm_peek_result_t {
-    uint64_t pml4e = 0;
-    uint64_t pdpte = 0;
-    uint64_t pde   = 0;
-    uint64_t pte   = 0;
-    uint8_t  have_pml4e = 0;
-    uint8_t  have_pdpte = 0;
-    uint8_t  have_pde   = 0;
-    uint8_t  have_pte   = 0;
-    uint8_t  present    = 0;
-    uint8_t  large      = 0;
-    uint8_t  page_size_log2 = 0;
-    uint8_t  bad_table  = 0;   /* 下级页表 Phys 地址不在主窗口，停止 walk */
-    uint64_t paddr      = 0;
+    u64 pml4e = 0;
+    u64 pdpte = 0;
+    u64 pde   = 0;
+    u64 pte   = 0;
+    u8  have_pml4e = 0;
+    u8  have_pdpte = 0;
+    u8  have_pde   = 0;
+    u8  have_pte   = 0;
+    u8  present    = 0;
+    u8  large      = 0;
+    u8  page_size_log2 = 0;
+    u8  bad_table  = 0;   /* 下级页表 Phys 地址不在主窗口，停止 walk */
+    u64 paddr      = 0;
 };
 
 class AddressSpace//到时候进程管理器可以用这个类创建，但是内核空间还是受内核空间管理器管理
 {   
     private:
     phyaddr_t pml4_phybase;
-    uint64_t occupyied_size;
-    uint64_t tlb_holding_bitmap[(MAX_PROCESSORS_COUNT+63)/64];
+    u64 occupyied_size;
+    u64 tlb_holding_bitmap[(MAX_PROCESSORS_COUNT+63)/64];
     /* per-AS TLB 失效 epoch：每次范围失效（PTE 修改后、发 IPI 前）递增。
      * 加载侧用「先置位图（seq_cst）→ 读 epoch（seq_cst）」与失效侧
      * 「先递增 epoch（seq_cst）→ 快照位图（seq_cst）」形成全序：
      * 要么被点名（在位图快照内），要么看到新 epoch 在切回前本地刷新。
      * 只在持 AddressSpace::lock 时递增/快照（见 tlb_invalidate_prepare）。 */
-    uint64_t tlb_epoch = 0;
-    constexpr static uint64_t PAGE_LV4_USERSPACE_SIZE=0x00007FFFFFFFFFFF+1;
-    constexpr static uint64_t PAGE_LV5_USERSPACE_SIZE=0x00FFFFFFFFFFFFFF+1;
-    static constexpr uint32_t _4KB_SIZE=0x1000;
-    static constexpr uint32_t _2MB_SIZE=1ULL<<21;
-    static constexpr uint32_t _1GB_SIZE=1ULL<<30;
-    static constexpr uint32_t ADDR_VM_BOTTOM=4*_4KB_SIZE;
+    u64 tlb_epoch = 0;
+    constexpr static u64 PAGE_LV4_USERSPACE_SIZE=0x00007FFFFFFFFFFF+1;
+    constexpr static u64 PAGE_LV5_USERSPACE_SIZE=0x00FFFFFFFFFFFFFF+1;
+    static constexpr u32 _4KB_SIZE=0x1000;
+    static constexpr u32 _2MB_SIZE=1ULL<<21;
+    static constexpr u32 _1GB_SIZE=1ULL<<30;
+    static constexpr u32 ADDR_VM_BOTTOM=4*_4KB_SIZE;
     spinrwlock_cpp_t lock;
     /* 引用计数（0.1 线程共享 AS）：每个用户线程持一份；进程 PCB 不单独持有。
      * 初值 0；leader 在 user_task_init 成功时 add_ref（=1），新线程再 add_ref。
      * 线程退出 put_ref；归零只表示「可以析构」，真正的 delete 仍由 reaper
      * （process_release_resources）在确认 refcount==0 后做——先退出的线程绝
      * 不能把别的核还在跑的 AS 析构掉。gKernelSpace 从不 add/put，恒 0。 */
-    uint32_t refcount = 0;
+    u32 refcount = 0;
     /* ── 0.2.3 阶段6 R1：回收路径保活引用（与线程 refcount 分开）──
      * reclaim_state 打包：bit63 = reclaim_dying，低 63 位 = reclaim_refs。
      * as_try_get_reclaim 单原子 CAS 同时检查 !dying 并 ++refs（零锁）；
      * as_begin_destroy 置 dying 后不再有新引用；teardown 必须在 purge/delete
      * AS 之前线程态 drain reclaim_refs == 0。保护对象：AS 对象本身（及它锚住
      * 的 process_vm_table），不是页表锁；不建立任何锁序边。 */
-    static constexpr uint64_t kReclaimDyingBit = 1ull << 63;
-    uint64_t reclaim_state = 0;
-    static constexpr uint32_t TLB_CPU_MASK_WORDS =
+    static constexpr u64 kReclaimDyingBit = 1ull << 63;
+    u64 reclaim_state = 0;
+    static constexpr u32 TLB_CPU_MASK_WORDS =
         (MAX_PROCESSORS_COUNT + 63) / 64;
     /* 失效两阶段（调用方持 AddressSpace::lock 写锁时调 prepare，随后
      * 出锁再调 execute；execute 内才做本地刷新 + returnable IPI/Wait ACK，
      * 绝不持 AS 锁发阻塞 IPI）。 */
-    uint64_t tlb_invalidate_prepare(uint64_t* target_mask_out);
-    void tlb_invalidate_execute(uint64_t vpn, uint64_t npages, uint64_t epoch,
-                                const uint64_t* target_mask);
+    u64 tlb_invalidate_prepare(u64* target_mask_out);
+    void tlb_invalidate_execute(u64 vpn, u64 npages, u64 epoch,
+                                const u64* target_mask);
     public:
     AddressSpace();
     /*
@@ -188,7 +188,7 @@ class AddressSpace//到时候进程管理器可以用这个类创建，但是内
      *   0 成功（npages==0 为 no-op）；-EOPNOTSUPP 5 级页表；-EINVAL 参数溢出/越界。
      * 失败副作用：无（不改页表/占用账目）。
      */
-    int invalidate_low_half_range(uint64_t vpn, uint64_t npages);
+    int invalidate_low_half_range(u64 vpn, u64 npages);
 
     /* 按范围改写「已存在」的 4KB PTE 的 access / cache 位，保留 ppn。
      * 不分配页、不动上级页表、不改 VMA；未映射（或大页）页跳过/报错见实现。
@@ -202,7 +202,7 @@ class AddressSpace//到时候进程管理器可以用这个类创建，但是内
      *   -EOPNOTSUPP  5 级页表，或范围内命中 1G/2M 大页无法拆分
      * 失败副作用：大页命中发生在首次写 PTE 之前，无修改。
      */
-    int protect_low_half_range(uint64_t vpn, uint64_t npages, pgaccess access);
+    int protect_low_half_range(u64 vpn, u64 npages, pgaccess access);
 
     /* 扫描 [vpn, vpn+npages) 的 4K present 叶子 PTE 的 dirty 位（0.2.2.5 D0-1）：
      *   · 只处理 present 的 4K 叶子 PTE；上级表项不存在 → 未映射跳过；
@@ -227,9 +227,9 @@ class AddressSpace//到时候进程管理器可以用这个类创建，但是内
      *   -EIO         TLB 失效失败（已清位保留，调用方须视为部分生效）
      * 失败副作用：命中大页时此前已清位/已记录仍生效。
      */
-    int scan_clear_pte_dirty(uint64_t vpn, uint64_t npages,
-                             uint64_t* out_vpns, uint32_t cap,
-                             uint64_t* cursor, uint32_t* out_count);
+    int scan_clear_pte_dirty(u64 vpn, u64 npages,
+                             u64* out_vpns, u32 cap,
+                             u64* cursor, u32* out_count);
 
     /* 扫描 [vpn, vpn+npages) 的 present 4K PTE 并清除 A 和 D 位（R3.3）：
      *   · 只处理 4 级页表、低半用户区、present 4K 叶子 PTE；上级表项缺页 =
@@ -251,14 +251,14 @@ class AddressSpace//到时候进程管理器可以用这个类创建，但是内
      *   -EINVAL      参数空/cap==0/范围越界或溢出
      *   -EOPNOTSUPP  5 级页表，或命中 1G/2M 大页（已处理部分仍有效）
      *   -EIO         TLB 失效失败（已清位保留，部分完成） */
-    int scan_clear_pte_ad(uint64_t vpn, uint64_t npages,
-                          uint64_t* out_vpns, uint8_t* out_bits,
-                          uint32_t cap, uint64_t* cursor,
-                          uint32_t* out_count);
+    int scan_clear_pte_ad(u64 vpn, u64 npages,
+                          u64* out_vpns, u8* out_bits,
+                          u32 cap, u64* cursor,
+                          u32* out_count);
     struct tlb_invalidate_flags{
-        uint64_t hardware_addresspace_id;
-        uint16_t if_not_currunt_space:1;
-        uint16_t if_hardware_addresspace_id_valid:1;
+        u64 hardware_addresspace_id;
+        u16 if_not_currunt_space:1;
+        u16 if_hardware_addresspace_id_valid:1;
     };
     /*
      * 对 VM 描述覆盖范围逐页失效 TLB。
@@ -271,7 +271,7 @@ class AddressSpace//到时候进程管理器可以用这个类创建，但是内
      * 失败副作用：pml4_phybase 保持 0。
      */
     int second_stage_init();
-    uint64_t get_occupyied_size(){
+    u64 get_occupyied_size(){
         return occupyied_size;
     }
     /*
@@ -291,14 +291,14 @@ class AddressSpace//到时候进程管理器可以用这个类创建，但是内
     phyaddr_t get_root_table_phybase(){
         return pml4_phybase;
     }
-    void unsafe_load_pml4_to_cr3(uint16_t pcid);//这个接口会直接把当前页表加载到cr3寄存器
+    void unsafe_load_pml4_to_cr3(u16 pcid);//这个接口会直接把当前页表加载到cr3寄存器
     
     bool tlb_on_set();
     bool tlb_on_clear();
-    uint64_t tlb_epoch_read() const {
+    u64 tlb_epoch_read() const {
         return __atomic_load_n(&tlb_epoch, __ATOMIC_SEQ_CST);
     }
-    uint64_t* get_tlb_hoding_bitmap(){
+    u64* get_tlb_hoding_bitmap(){
         return tlb_holding_bitmap;
     }
     /* AS 销毁前置（2026-12-15）：对本 AS 缓存/在线所在 CPU 做定向清理，
@@ -310,8 +310,8 @@ class AddressSpace//到时候进程管理器可以用这个类创建，但是内
     /* 线程共享 AS 的引用计数（原子）。add_ref 恒成功；put_ref 返回递减后的值，
      * 0 = 最后一个持有者已释放，允许析构（但析构仍由 reaper 执行）。 */
     void add_ref();
-    uint32_t put_ref();
-    uint32_t ref_count();
+    u32 put_ref();
+    u32 ref_count();
     /* ── 0.2.3 阶段6 R1：回收保活引用（零锁原子，见 reclaim_state 注释）──
      *   as_try_get_reclaim：dying 后失败；成功时 reclaim_refs+1（调用方配对
      *     as_put_reclaim）；不得在持任何 IF=0 自旋锁的临界区内睡眠/发 IPI。
@@ -321,7 +321,7 @@ class AddressSpace//到时候进程管理器可以用这个类创建，但是内
     bool as_try_get_reclaim();
     void as_put_reclaim();
     void as_begin_destroy();
-    uint32_t as_reclaim_refs() const;
+    u32 as_reclaim_refs() const;
     bool as_reclaim_dying() const;
     ~AddressSpace();//如果cr3还装载这这个页表，删除会在堆里释放根表，虽然不会马上报错但是极度危险，最好别这么干
 };
@@ -366,7 +366,7 @@ private:
     bool insert(bool is_pinterval_alloced, bool committed_full,
                 const vm_interval& core_map, const char* interval_name);
     int remove(vaddr_t vaddr);//删除区间若vaddr落在其 [core_map.vbase(), +byte_cnt())
-    vaddr_t alloc_available_space(uint64_t size,uint32_t target_vaddroffset);
+    vaddr_t alloc_available_space(u64 size,u32 target_vaddroffset);
     // ── 快照式枚举（供 kshell 等调试打印；勿在临界区内做任何堆分配/I-O）──
     // 在【关中断 + 表锁】的小临界区内，把按 start 升序、start > after_start 起的最多
     // max_count 个 kernel_vm_desc 拷进 out，返回实际拷贝数（0 = 已到末尾）。first=true 时忽略
@@ -377,7 +377,7 @@ private:
     //   · 出临界区后调用方才可 out.print（输出切片每条 operator new）= 持副本离场。
     //   · 断点用 after_start = 上批最后一条的 start（严格 >），保证不断进/不死循环；
     //     并发增删可能漏掉 start 已越过断点的新节点 —— 调试视图可接受。
-    uint32_t snapshot_after(vaddr_t after_start, bool first, kernel_vm_desc* out, uint32_t max_count);
+    u32 snapshot_after(vaddr_t after_start, bool first, kernel_vm_desc* out, u32 max_count);
 };
 extern kspace_vm_table_t*kspace_vm_table;
 /**
@@ -388,30 +388,30 @@ extern kspace_vm_table_t*kspace_vm_table;
  */
 struct KspacePageTableStatisitcs
 {
-    uint64_t enable_vmentry_count;
-    uint64_t disable_vmentry_count;
-    uint64_t invalidate_tlb_count;
-    uint64_t broadcast_invalidate_tlb_count;
-    uint64_t tran_to_phy_entry_count;
+    u64 enable_vmentry_count;
+    u64 disable_vmentry_count;
+    u64 invalidate_tlb_count;
+    u64 broadcast_invalidate_tlb_count;
+    u64 tran_to_phy_entry_count;
     struct pages_set_stistics
     {
-        uint64_t no_leaf_entry_set;
+        u64 no_leaf_entry_set;
         union{
         struct{
-            uint64_t PDPTE_HUGE_set_count;
-            uint64_t PDE_HUGE_set_count;
-            uint64_t PTE_set_count;
+            u64 PDPTE_HUGE_set_count;
+            u64 PDE_HUGE_set_count;
+            u64 PTE_set_count;
         }x86_64;
     }specific;
     } pages_set;
     struct pages_clear_stistics
     {
-        uint64_t no_leaf_entry_clear;
+        u64 no_leaf_entry_clear;
         union{
         struct{
-            uint64_t PDPTE_HUGE_set_count;
-            uint64_t PDE_HUGE_set_count;
-            uint64_t PTE_set_count;
+            u64 PDPTE_HUGE_set_count;
+            u64 PDE_HUGE_set_count;
+            u64 PTE_set_count;
         }x86_64;
     }specific;
     } pages_clear;
@@ -439,36 +439,36 @@ private://后面五级页表的时候考虑选择编译
 friend AddressSpace;
 static PageTableEntryUnion *kspaceUPpdpt;
 static phyaddr_t kspace_uppdpt_phyaddr;
-static constexpr uint64_t PAGELV4_KSPACE_BASE=0xFFFF800000000000;
-static constexpr uint64_t PAGELV5_KSPACE_BASE=0xFF00000000000000;
-static constexpr uint64_t PAGELV4_KSPACE_SIZE=1ULL<<(48-1);
-static constexpr uint64_t PAGELV5_KSPACE_SIZE=1ULL<<(57-1);
+static constexpr u64 PAGELV4_KSPACE_BASE=0xFFFF800000000000;
+static constexpr u64 PAGELV5_KSPACE_BASE=0xFF00000000000000;
+static constexpr u64 PAGELV4_KSPACE_SIZE=1ULL<<(48-1);
+static constexpr u64 PAGELV5_KSPACE_SIZE=1ULL<<(57-1);
 
-static constexpr uint32_t _4KB_SIZE=0x1000;
-static constexpr uint32_t _2MB_SIZE=1ULL<<21;
-static constexpr uint32_t _1GB_SIZE=1ULL<<30;
+static constexpr u32 _4KB_SIZE=0x1000;
+static constexpr u32 _2MB_SIZE=1ULL<<21;
+static constexpr u32 _1GB_SIZE=1ULL<<30;
 //这个数组按照虚拟地址从小到大排序,规定虚拟地址是主键
 static spinlock_cpp_t GMlock;
 friend AddressSpace::AddressSpace();
 /* 4 级页表 setter/clear：0 成功；-EINVAL 参数/对齐非法；-ERANGE 越界跨边界；
  * -ENOMEM 页表页分配失败；-EIO 命中大页/子表缺失等一致性错误。 */
-static int _4lv_pdpte_1GB_entries_set(phyaddr_t phybase,vaddr_t vaddr_base,uint16_t count,pgaccess access);//这里要求的是不能跨父页表项指针边界
+static int _4lv_pdpte_1GB_entries_set(phyaddr_t phybase,vaddr_t vaddr_base,u16 count,pgaccess access);//这里要求的是不能跨父页表项指针边界
 
-static int _4lv_pde_2MB_entries_set(phyaddr_t phybase,vaddr_t vaddr_base,uint16_t count,pgaccess access);//这里要求的是不能跨页目录指针边界
+static int _4lv_pde_2MB_entries_set(phyaddr_t phybase,vaddr_t vaddr_base,u16 count,pgaccess access);//这里要求的是不能跨页目录指针边界
 
-static int _4lv_pte_4KB_entries_set(phyaddr_t phybase,vaddr_t vaddr_base,uint16_t count,pgaccess access);//这里要求的是不能跨页目录边界
+static int _4lv_pte_4KB_entries_set(phyaddr_t phybase,vaddr_t vaddr_base,u16 count,pgaccess access);//这里要求的是不能跨页目录边界
 
 static void invalidate_seg();
 /**
  * 删除对应1个pde下对应的pte项，如果检测到全部pte项被删除则回收对应的pde项
  */
-static int _4lv_pte_4KB_entries_clear(vaddr_t vaddr_base,uint16_t count);//这里要求的是不能跨页目录边界
+static int _4lv_pte_4KB_entries_clear(vaddr_t vaddr_base,u16 count);//这里要求的是不能跨页目录边界
 
-static int _4lv_pde_2MB_entries_clear(vaddr_t vaddr_base,uint16_t count);//这里要求的是不能跨页目录指针边界
+static int _4lv_pde_2MB_entries_clear(vaddr_t vaddr_base,u16 count);//这里要求的是不能跨页目录指针边界
 
-static int _4lv_pdpte_1GB_entries_clear(vaddr_t vaddr_base,uint16_t count);//这里要求的是不能跨父页表项指针边界
+static int _4lv_pdpte_1GB_entries_clear(vaddr_t vaddr_base,u16 count);//这里要求的是不能跨父页表项指针边界
 /* 页表 walk 取原始项 + 页尺寸。返回：0 成功；-EOPNOTSUPP 5 级；-ENOENT 表项不存在；-EIO 内部错误。 */
-static int v_to_phyaddrtraslation_entry(vaddr_t vaddr,PageTableEntryUnion& result,uint32_t&page_size);
+static int v_to_phyaddrtraslation_entry(vaddr_t vaddr,PageTableEntryUnion& result,u32&page_size);
 public:
 /*
  * 在内核高半建立映射。
@@ -509,7 +509,7 @@ static int v_to_phyaddrtraslation(vaddr_t vaddr,phyaddr_t& result);
 /* 同 v_to_phyaddrtraslation，但 result 带页内偏移且回传 page_size。
  * 返回：0 成功；-EOPNOTSUPP 5 级；-ENOENT 未映射；-EIO 内部错误。 */
 static int v_to_phyaddrtraslation_full(vaddr_t vaddr, phyaddr_t& result,
-                                       uint32_t& page_size);
+                                       u32& page_size);
 };
 extern "C" void shift_addresSpace(AddressSpace* new_address_space);
 
@@ -517,32 +517,32 @@ extern "C" void shift_addresSpace(AddressSpace* new_address_space);
  * per-CPU handled/miss 来自 gs_complex_t 专用槽（非 out_interrupt_count）；
  * 全局 last_* 由写者持叶锁 + seqlock 发布，读侧无撕裂快照。 */
 struct utlb_stats_snapshot_t {
-    uint32_t cpu_count;
-    uint64_t shootdown_total;
-    uint64_t last_target_mask;   /* 最近一次定向远端目标掩码（不含本核） */
-    uint64_t last_range_pages;
-    uint64_t last_epoch;
-    uint64_t ipi_handled[MAX_PROCESSORS_COUNT];
-    uint64_t ipi_miss[MAX_PROCESSORS_COUNT];
+    u32 cpu_count;
+    u64 shootdown_total;
+    u64 last_target_mask;   /* 最近一次定向远端目标掩码（不含本核） */
+    u64 last_range_pages;
+    u64 last_epoch;
+    u64 ipi_handled[MAX_PROCESSORS_COUNT];
+    u64 ipi_miss[MAX_PROCESSORS_COUNT];
 };
 void utlb_stats_snapshot(utlb_stats_snapshot_t* out);
 void utlb_stats_reset();
 /* 架构 TLB 刷新原语（AddresSpace_lowhalf.cpp；带 CPUID 能力门，绝不 #UD） */
 bool x86_cpu_has_invpcid();
-void x86_flush_local_pcid(uint16_t pcid);
+void x86_flush_local_pcid(u16 pcid);
 void x86_flush_local_all_tlb();
-void x86_invpcid_invalidate_addr(uint16_t pcid, uint64_t vaddr);
+void x86_invpcid_invalidate_addr(u16 pcid, u64 vaddr);
 /* 用户态 AddressSpace 精准点名 TLB shootdown 请求包（栈上，调用期间有效；
  * 发送方等全部目标 ACK 后才返回/允许上层释放帧）。vpn/npages 为 4K 页范围。 */
 struct uspace_tlb_shutdown_infopak
 {
     AddressSpace* target_space;
-    uint64_t vpn;
-    uint64_t npages;
-    uint64_t epoch;
+    u64 vpn;
+    u64 npages;
+    u64 epoch;
 };
 /* 远端 IPI handler（目标核 IF=0 叶子执行）：返回 1=命中并失效，0=脱靶空操作 */
-extern "C" uint64_t utlb_invalidate(uspace_tlb_shutdown_infopak* pak);
+extern "C" u64 utlb_invalidate(uspace_tlb_shutdown_infopak* pak);
 extern spinlock_cpp_t kspace_pagetable_modify_lock;//此锁的用途在于保证“修改vm区间红黑树+修改页表结构”的原子性
 extern "C" int userspace_compatible_phymem_direct_map_enable();
 /* Kspace_pinterval_alloc_and_map：自动分配内核 VA 并映射物理页。
@@ -577,5 +577,5 @@ extern "C" int userspace_compatible_phymem_direct_map_disable();
  * 语境：线程上下文（读页表，不睡眠）。本函数不保证并发 unmap 下的稳定性——
  * 调用方必须保证这块内存在用完之后才释放/重映射。
  */
-extern "C" bool kernel_va_to_phys_contiguous(vaddr_t va, uint64_t len,
+extern "C" bool kernel_va_to_phys_contiguous(vaddr_t va, u64 len,
                                              phyaddr_t* out_pa);

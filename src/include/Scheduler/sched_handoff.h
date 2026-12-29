@@ -29,7 +29,7 @@
  *
  * 依据：Docs/Debug/WRAITH/WRAITH_multischedule_review.md §0/§4.1/§4.3/§6；WRAITH_static_review.md §2.A/§2.B。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 
 class task;
 
@@ -43,4 +43,4 @@ void sched_handoff_init();
 int sched_owner_cpu(const task* t);
 
 // t 是否登记在「除 self_cpu 之外的某个核」上执行（= 仍在别核栈上，含「正在离开」）。
-bool sched_running_off_cpu(const task* t, uint32_t self_cpu);
+bool sched_running_off_cpu(const task* t, u32 self_cpu);

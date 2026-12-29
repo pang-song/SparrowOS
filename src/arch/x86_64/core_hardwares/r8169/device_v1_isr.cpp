@@ -43,6 +43,7 @@
  *   `kTxIntrMask` —— 本跳是**行为保持**的纯并发修复。
  */
 
+#include "abi/base_types.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_device_v1.hpp"
 
 #include "arch/x86_64/Interrupt_system/Interrupt.h"          // interrupt_token_t
@@ -59,18 +60,18 @@ namespace {
 namespace regs = r8169_abi::regs;
 namespace rbits = r8169_abi::bits;
 
-constexpr uint8_t kMsixCapId = 0x11;
-constexpr uint32_t kMsixEntryBytes = 16;
+constexpr u8 kMsixCapId = 0x11;
+constexpr u32 kMsixEntryBytes = 16;
 // B8：事件掩码对齐 Linux `rtl_set_irq_mask`（TxOK|TxErr|LinkChg）。TDU 我们
 // 额外 arm —— 逐帧模式下硬件扫到空闲描述符会报 TDU，这是除 TxOK 之外唯一
 // 的「完成侧」事件源（Linux 有 RX/链路事件兜底，我们没有，保留它）。
-constexpr uint16_t kTxIntrMask = static_cast<uint16_t>(
+constexpr u16 kTxIntrMask = static_cast<u16>(
     rbits::TxOK | rbits::TxErr | rbits::TxDescUnavail | rbits::LinkChg);
 
 
 inline void fence() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
-inline volatile MSIX_entry_t* entry_at(volatile void* table, uint32_t index)
+inline volatile MSIX_entry_t* entry_at(volatile void* table, u32 index)
 {
     if (table == nullptr)
         return nullptr;
@@ -87,10 +88,10 @@ void mask_entry(volatile MSIX_entry_t* e)
 
 /// 编程 entry[0]（保持 Mask）。时序照 NVMe 已验证的顺序：
 /// upper → addr → upper=0 → data → control。
-void program_entry(volatile MSIX_entry_t* e, uint32_t x2apic_id, uint8_t vec)
+void program_entry(volatile MSIX_entry_t* e, u32 x2apic_id, u8 vec)
 {
-    const uint32_t addr = 0xFEE00000u | ((x2apic_id & 0xFFu) << 12);
-    const uint32_t upper = x2apic_id & ~0xFFu;
+    const u32 addr = 0xFEE00000u | ((x2apic_id & 0xFFu) << 12);
+    const u32 upper = x2apic_id & ~0xFFu;
 
     e->vector_control |= 1u;
     fence();
@@ -103,15 +104,15 @@ void program_entry(volatile MSIX_entry_t* e, uint32_t x2apic_id, uint8_t vec)
 }
 
 /// 把一段物理区间映射成 UC 窗口；返回已解析的 vm_interval（unmap 用）。
-loc_code_t map_region(uint64_t pa, uint64_t bytes, vm_interval* out,
+loc_code_t map_region(u64 pa, u64 bytes, vm_interval* out,
                       volatile void** va_out)
 {
     if (out == nullptr || va_out == nullptr || bytes == 0)
         return SRC_LOC();
 
-    const uint64_t pa_lo = pa & ~0xFFFull;
-    const uint64_t delta = pa - pa_lo;
-    const uint64_t npages = (delta + bytes + 0xFFFull) >> 12;
+    const u64 pa_lo = pa & ~0xFFFull;
+    const u64 delta = pa - pa_lo;
+    const u64 npages = (delta + bytes + 0xFFFull) >> 12;
 
     vm_interval iv = {};
     iv.vpn    = 0;
@@ -125,7 +126,7 @@ loc_code_t map_region(uint64_t pa, uint64_t bytes, vm_interval* out,
         return SRC_LOC();
 
     vm_interval mapped = {};
-    mapped.vpn    = static_cast<uint64_t>(vbase) >> 12;
+    mapped.vpn    = static_cast<u64>(vbase) >> 12;
     mapped.ppn    = pa_lo >> 12;
     mapped.npages = npages;
     mapped.access = KSPACE_RW_UC_ACCESS;
@@ -149,7 +150,7 @@ loc_code_t r8169_device_v1_t::isr_setup()
         return SRC_LOC();
 
     // ① 能力链找 MSI-X。
-    const uint8_t cap = find_capability(kMsixCapId);
+    const u8 cap = find_capability(kMsixCapId);
     if (cap == 0) {
         log_line(klog::level::ERROR,
                  "msix: no MSI-X capability — refusing MSI/INTx fallback");
@@ -157,20 +158,20 @@ loc_code_t r8169_device_v1_t::isr_setup()
     }
     msix_cap_off_ = cap;
 
-    const uint16_t ctrl = pcie_cfg::read16(
-        bdf_, static_cast<uint16_t>(cap + 2));
+    const u16 ctrl = pcie_cfg::read16(
+        bdf_, static_cast<u16>(cap + 2));
     msix_ctrl_at_probe_ = ctrl;
 
     // 先把总闸关到“Enable=0 / FunctionMask=1”，再碰表项：上游（固件/PXE）
     // 可能把 Enable 留在 1，表里还有旧 addr/data；先断消息再改表。
-    (void)pcie_cfg::write16(bdf_, static_cast<uint16_t>(cap + 2), 0x4000u);
-    const uint16_t vectors = static_cast<uint16_t>((ctrl & 0x07FFu) + 1u);
+    (void)pcie_cfg::write16(bdf_, static_cast<u16>(cap + 2), 0x4000u);
+    const u16 vectors = static_cast<u16>((ctrl & 0x07FFu) + 1u);
     msix_vectors_ = vectors;
 
-    const uint32_t table_reg = pcie_cfg::read32(
-        bdf_, static_cast<uint16_t>(cap + 4));
-    const uint8_t table_bir = static_cast<uint8_t>(table_reg & 0x7u);
-    const uint32_t table_off = table_reg & ~0x7u;
+    const u32 table_reg = pcie_cfg::read32(
+        bdf_, static_cast<u16>(cap + 4));
+    const u8 table_bir = static_cast<u8>(table_reg & 0x7u);
+    const u32 table_off = table_reg & ~0x7u;
     msix_table_bir_ = table_bir;
     msix_table_offset_ = table_off;
 
@@ -182,7 +183,7 @@ loc_code_t r8169_device_v1_t::isr_setup()
 
     // ② 表 BAR 必须是已分配的内存 BAR，且区间完整落在其中。
     const pcie_type0::bar_probe& tb = bars_.bars[table_bir];
-    const uint64_t table_bytes = uint64_t(vectors) * kMsixEntryBytes;
+    const u64 table_bytes = u64(vectors) * kMsixEntryBytes;
     if (!tb.valid || !tb.assigned ||
         (tb.kind != pcie_type0::bar_kind::mem32 &&
          tb.kind != pcie_type0::bar_kind::mem64)) {
@@ -194,7 +195,7 @@ loc_code_t r8169_device_v1_t::isr_setup()
                  tb.valid ? 1u : 0u, tb.assigned ? 1u : 0u);
         return SRC_LOC();
     }
-    if (uint64_t(table_off) + table_bytes > tb.size) {
+    if (u64(table_off) + table_bytes > tb.size) {
         log_line(klog::level::ERROR,
                  "msix: table [0x%x+0x%lx) exceeds BAR%u size 0x%lx",
                  static_cast<unsigned>(table_off),
@@ -204,7 +205,7 @@ loc_code_t r8169_device_v1_t::isr_setup()
         return SRC_LOC();
     }
 
-    const uint64_t table_pa = tb.base + table_off;
+    const u64 table_pa = tb.base + table_off;
     msix_table_pa_ = table_pa;
     msix_table_bytes_ = table_bytes;
 
@@ -222,12 +223,12 @@ loc_code_t r8169_device_v1_t::isr_setup()
     msix_table_mapped_ = true;
 
     // ③ 全表项先 Mask。
-    for (uint32_t i = 0; i < vectors; ++i)
+    for (u32 i = 0; i < vectors; ++i)
         mask_entry(entry_at(table_va, i));
 
     // ④ 申请向量。
     msix_cpu_id_ = fast_get_processor_id();
-    const uint32_t apic = tran_get_x2apic_id(msix_cpu_id_);
+    const u32 apic = tran_get_x2apic_id(msix_cpu_id_);
     if (apic == 0xFFFFFFFFu) {
         log_line(klog::level::ERROR,
                  "msix: cannot resolve x2apic id for proc=%u",
@@ -250,7 +251,7 @@ loc_code_t r8169_device_v1_t::isr_setup()
         isr_teardown();
         return SRC_LOC();
     }
-    const uint8_t vec = static_cast<uint8_t>(vec_rc);
+    const u8 vec = static_cast<u8>(vec_rc);
     msix_vector_ = vec;
 
     volatile MSIX_entry_t* e0 = entry_at(table_va, 0);
@@ -273,13 +274,13 @@ loc_code_t r8169_device_v1_t::isr_setup()
     e0->vector_control &= ~1u;
     fence();
 
-    const uint16_t cap_ctrl_off = static_cast<uint16_t>(cap + 2);
+    const u16 cap_ctrl_off = static_cast<u16>(cap + 2);
     if (!pcie_cfg::write16(bdf_, cap_ctrl_off, 0x8000u)) {
         log_line(klog::level::ERROR, "msix: writing Message Control failed");
         isr_teardown();
         return SRC_LOC();
     }
-    const uint16_t rb = pcie_cfg::read16(bdf_, cap_ctrl_off);
+    const u16 rb = pcie_cfg::read16(bdf_, cap_ctrl_off);
     if ((rb & 0xC000u) != 0x8000u) {
         log_line(klog::level::ERROR,
                  "msix: ctrl readback 0x%04x (want Enable=1 FunctionMask=0)",
@@ -337,11 +338,11 @@ void r8169_device_v1_t::isr_teardown()
     // ③ 关总闸：Enable=0 / FunctionMask=1。
     if (had_cap) {
         (void)pcie_cfg::write16(
-            bdf_, static_cast<uint16_t>(msix_cap_off_ + 2), 0x4000u);
+            bdf_, static_cast<u16>(msix_cap_off_ + 2), 0x4000u);
     }
 
     // ④ 有界等 ISR in-flight 归零（最多 5 ms）。
-    const uint64_t deadline = ktime::get_microsecond_stamp() + 5000ull;
+    const u64 deadline = ktime::get_microsecond_stamp() + 5000ull;
     while (__atomic_load_n(&isr_inflight_, __ATOMIC_ACQUIRE) != 0 &&
            ktime::get_microsecond_stamp() < deadline)
         ktime::microsecond_polling(50);
@@ -382,12 +383,12 @@ void r8169_device_v1_t::isr_teardown()
 // ISR 本体
 // ════════════════════════════════════════════════════════════════
 
-uint64_t r8169_device_v1_t::on_interrupt()
+u64 r8169_device_v1_t::on_interrupt()
 {
     __atomic_add_fetch(&isr_inflight_, 1u, __ATOMIC_ACQ_REL);
     ++stats_.isr_entries;
 
-    const uint16_t st = read_reg16(regs::IntrStatus);
+    const u16 st = read_reg16(regs::IntrStatus);
     if (st == 0) {
         ++stats_.isr_spurious;
         __atomic_sub_fetch(&isr_inflight_, 1u, __ATOMIC_ACQ_REL);
@@ -406,29 +407,29 @@ uint64_t r8169_device_v1_t::on_interrupt()
     // 未 arm 的 RX 位必须算未处理（mask-on-fault 清掉），否则会反复投递；
     // 反过来，已 arm 的 RX 位绝不能进未处理集合，否则第一次 RxOK 之后就被
     // 永久摘掉（e1000e R2a 踩过）。
-    uint16_t armed = 0;
+    u16 armed = 0;
     {
         spinlock_interrupt_about_guard g(intr_mask_lock_);
         armed = intr_mask_armed_;
     }
-    const uint16_t rx_armed = static_cast<uint16_t>(armed & rx_intr_mask);
+    const u16 rx_armed = static_cast<u16>(armed & rx_intr_mask);
 
-    uint16_t ack = 0;
+    u16 ack = 0;
     bool schedule = false;
 
     if ((st & rx_armed) != 0) {
         ++stats_.rx_irqs;
         // 溢出/错误位单独计数：压测里「帧没进来」到底是 FIFO 溢出还是
         // MAC 侧错误，只有这两个计数能一眼分开（tally 的 MissPkt 不一定涨）。
-        if ((st & static_cast<uint16_t>(rbits::RxOverflow | rbits::RxFIFOOver)) != 0)
+        if ((st & static_cast<u16>(rbits::RxOverflow | rbits::RxFIFOOver)) != 0)
             ++stats_.rx_overflow_irqs;
-        if ((st & static_cast<uint16_t>(rbits::RxErr)) != 0)
+        if ((st & static_cast<u16>(rbits::RxErr)) != 0)
             ++stats_.rx_err_irqs;
         bool woke = false;
         (void)rx_drain(&woke);
         if (woke)
             schedule = true;
-        ack |= static_cast<uint16_t>(st & rx_armed);
+        ack |= static_cast<u16>(st & rx_armed);
     }
 
     if ((st & kTxIntrMask) != 0) {
@@ -437,11 +438,11 @@ uint64_t r8169_device_v1_t::on_interrupt()
         (void)tx_reclaim_core(&woke);
         if (woke)
             schedule = true;
-        ack |= static_cast<uint16_t>(st & kTxIntrMask);
+        ack |= static_cast<u16>(st & kTxIntrMask);
     }
 
     if ((st & rbits::LinkChg) != 0) {
-        const uint8_t ps = read_reg8(regs::PHYstatus);
+        const u8 ps = read_reg8(regs::PHYstatus);
         const bool up = (ps & rbits::LinkStatus) != 0;
         // 翻转计数：v1 剪枝后只有 online 等稳，运行期链路掉没掉只能靠这两个
         // 计数（+ 事后 kshell status 对比）判定，不能再「靠反推」。
@@ -453,14 +454,14 @@ uint64_t r8169_device_v1_t::on_interrupt()
         }
         link_state_ = up ? link_state_t::up : link_state_t::down;
         stats_.link_up = up;
-        ack |= static_cast<uint16_t>(rbits::LinkChg);
+        ack |= static_cast<u16>(rbits::LinkChg);
         schedule = true;
     }
 
-    const uint16_t handled =
-        static_cast<uint16_t>(kTxIntrMask | rx_armed);
+    const u16 handled =
+        static_cast<u16>(kTxIntrMask | rx_armed);
 
-    const uint16_t unhandled = static_cast<uint16_t>(st & ~handled);
+    const u16 unhandled = static_cast<u16>(st & ~handled);
     if (unhandled != 0) {
         ++stats_.isr_unhandled;
         ack |= unhandled;   // mask-on-fault：不认识的位写 1 清掉
@@ -489,7 +490,7 @@ uint64_t r8169_device_v1_t::on_interrupt()
     return schedule ? TOKEN_FLAG_MASK_TOKEN_SCHEDULE : 0;
 }
 
-uint64_t r8169_v1_tx_isr(interrupt_token_t* token)
+u64 r8169_v1_tx_isr(interrupt_token_t* token)
 {
     if (token == nullptr)
         return 0;
@@ -517,7 +518,7 @@ bool r8169_device_v1_t::msix_snapshot(msix_snapshot_t* out) const
 
     if (msix_cap_off_ != 0) {
         out->cap_ctrl = pcie_cfg::read16(
-            bdf_, static_cast<uint16_t>(msix_cap_off_ + 2));
+            bdf_, static_cast<u16>(msix_cap_off_ + 2));
     }
     if (!out->table_mapped)
         return true;
@@ -532,14 +533,14 @@ bool r8169_device_v1_t::msix_snapshot(msix_snapshot_t* out) const
     return true;
 }
 
-uint16_t r8169_device_v1_t::hw_intr_status() const
+u16 r8169_device_v1_t::hw_intr_status() const
 {
     if (regs_ == nullptr)
         return 0xFFFFu;
     return read_reg16(regs::IntrStatus);
 }
 
-uint16_t r8169_device_v1_t::hw_intr_mask() const
+u16 r8169_device_v1_t::hw_intr_mask() const
 {
     if (regs_ == nullptr)
         return 0xFFFFu;

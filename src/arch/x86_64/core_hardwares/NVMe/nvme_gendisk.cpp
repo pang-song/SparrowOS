@@ -11,16 +11,17 @@
  *
  * 三原语本身在 nvme_gendisk_queue.cpp / nvme_gendisk_reap.cpp，不在这里。
  */
+#include "abi/base_types.h"
 #include "nvme_gendisk.h"
 #include <arch/x86_64/cpuid_intel.h>   // fast_get_processor_id()
 
 namespace {
 
 /// 把 v（十进制）写到 p 并返回写后的游标；不写终止符。
-char* put_dec(char* p, uint32_t v)
+char* put_dec(char* p, u32 v)
 {
     char tmp[10];
-    uint32_t n = 0;
+    u32 n = 0;
     if (v == 0) {
         *p++ = '0';
         return p;
@@ -35,12 +36,12 @@ char* put_dec(char* p, uint32_t v)
 
 } // anonymous namespace
 
-void NVMe_gendisk::configure(NVMe_Controller* ctrl, uint32_t nsid,
-                             uint32_t ctrl_index, uint32_t logical_block_size,
-                             uint32_t mps_shift, uint64_t max_hw_bytes,
-                             uint32_t max_inflight, bool flush_supported,
+void NVMe_gendisk::configure(NVMe_Controller* ctrl, u32 nsid,
+                             u32 ctrl_index, u32 logical_block_size,
+                             u32 mps_shift, u64 max_hw_bytes,
+                             u32 max_inflight, bool flush_supported,
                              bool discard_supported, bool wz_supported,
-                             uint64_t capacity_lbas)
+                             u64 capacity_lbas)
 {
     ctrl_       = ctrl;
     nsid_       = nsid;
@@ -65,14 +66,14 @@ void NVMe_gendisk::configure(NVMe_Controller* ctrl, uint32_t nsid,
     *p = '\0';
 }
 
-uint16_t NVMe_gendisk::pick_qid() const
+u16 NVMe_gendisk::pick_qid() const
 {
     if (ctrl_ == nullptr) return 0;
     // 队列选择下沉到控制器：cpu+1 → 按控制器授予的队列数裁剪 → 跳过未创建的洞。
     return ctrl_->pick_submit_qid();
 }
 
-kblk::gendisk* NVMe_Controller::get_gendisk(uint32_t ns_index)
+kblk::gendisk* NVMe_Controller::get_gendisk(u32 ns_index)
 {
     if (gendisks == nullptr || ns_index >= NS_count) return nullptr;
     return &gendisks[ns_index];

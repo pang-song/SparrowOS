@@ -31,6 +31,7 @@
  * 生命周期与整体背景见 `device_v1_lifecycle.cpp` 顶部注释。
  */
 
+#include "abi/base_types.h"
 #include "arch/x86_64/core_hardwares/e1000e/device_v1.hpp"
 
 #include "arch/x86_64/core_hardwares/e1000e/csr_bits.hpp"   // TCTL 位
@@ -66,8 +67,8 @@ inline void tx_store_fence()
  * 它**必须**一直有效（静态存储），且全零（描述符环里没有可执行项）。
  * 用页对齐 + 4096 B = 本跳最大合法环长（256 × 16）。
  */
-alignas(4096) uint8_t g_isolated_ring[4096];
-uint64_t g_isolated_ring_pa = 0;
+alignas(4096) u8 g_isolated_ring[4096];
+u64 g_isolated_ring_pa = 0;
 
 bool isolated_ring_pa(phyaddr_t* out)
 {
@@ -103,12 +104,12 @@ loc_code_t e1000e_device_v1_t::tx_setup()
         if (__atomic_load_n(&isr_inflight_, __ATOMIC_ACQUIRE) != 0)
             return SRC_LOC();
         (void)FreePagesAllocator::free(
-            TX.ring_pa, uint64_t(tx_desc_count) * sizeof(desc::tx));
+            TX.ring_pa, u64(tx_desc_count) * sizeof(desc::tx));
         TX.ring_pa = 0;
         TX.ring = nullptr;
     }
 
-    const uint64_t ring_bytes = uint64_t(tx_desc_count) * sizeof(desc::tx);
+    const u64 ring_bytes = u64(tx_desc_count) * sizeof(desc::tx);
 
     buddy_alloc_params params = BUDDY_ALLOC_DEFAULT_FLAG;
     params.align_log2 = 12;                   // 环基址 16 B 对齐的充分条件
@@ -134,9 +135,9 @@ loc_code_t e1000e_device_v1_t::tx_setup()
     // 位图重新 enable（offline 会 disable）；generation **不清**：
     // 跨 offline/probe 的旧 handle 必须继续被判为「已完成」。
     TX.flying_slots.enable(TX.flying_slots_raw_map, tx_desc_count);
-    for (uint32_t i = 0; i < 4; ++i)
+    for (u32 i = 0; i < 4; ++i)
         TX.flying_slots_raw_map[i] = 0;
-    for (uint16_t i = 0; i < tx_desc_count; ++i) {
+    for (u16 i = 0; i < tx_desc_count; ++i) {
         TX.batch_last_slot[i] = 0;
         TX.block_tokens[i]    = token_none;
         TX.wait_slots[i]      = nullptr;
@@ -144,9 +145,9 @@ loc_code_t e1000e_device_v1_t::tx_setup()
     }
 
     // ① 环基址 / 长度 / 游标。TDLEN 必须是 128 的倍数（4096 满足）。
-    write_reg(regs::TDBAL(0), static_cast<uint32_t>(ring_pa & 0xFFFFFFFFu));
-    write_reg(regs::TDBAH(0), static_cast<uint32_t>(ring_pa >> 32));
-    write_reg(regs::TDLEN(0), static_cast<uint32_t>(ring_bytes));
+    write_reg(regs::TDBAL(0), static_cast<u32>(ring_pa & 0xFFFFFFFFu));
+    write_reg(regs::TDBAH(0), static_cast<u32>(ring_pa >> 32));
+    write_reg(regs::TDLEN(0), static_cast<u32>(ring_bytes));
     write_reg(regs::TDH(0), 0);
     write_reg(regs::TDT(0), 0);
 
@@ -165,7 +166,7 @@ loc_code_t e1000e_device_v1_t::tx_setup()
         profile_->ops->tx_tipg_init(regs_);
 
     // ④ TCTL：照 Linux e1000_configure_tx 的读-改-写节奏，先落配置再单独置 EN。
-    uint32_t tctl = read_reg(regs::TCTL);
+    u32 tctl = read_reg(regs::TCTL);
     tctl &= ~cbits::tctl::CT;
     tctl |= cbits::tctl::PSP | cbits::tctl::RTLC |
             (cbits::tctl::COLLISION_THRESHOLD << cbits::tctl::CT_SHIFT);
@@ -176,9 +177,9 @@ loc_code_t e1000e_device_v1_t::tx_setup()
     flush_mmio();
 
     // ⑤ 回读确认：环长与 EN 都必须站起来，否则这次 tx_setup 不算数。
-    const uint32_t len_after = read_reg(regs::TDLEN(0));
-    const uint32_t tctl_after = read_reg(regs::TCTL);
-    if (len_after != static_cast<uint32_t>(ring_bytes) ||
+    const u32 len_after = read_reg(regs::TDLEN(0));
+    const u32 tctl_after = read_reg(regs::TCTL);
+    if (len_after != static_cast<u32>(ring_bytes) ||
         (tctl_after & cbits::tctl::EN) == 0) {
         // 停 TX 并把环寄存器清回 0，再释放（顺序不能反：先失引后 free）。
         write_reg(regs::TCTL, read_reg(regs::TCTL) & ~cbits::tctl::EN);
@@ -201,23 +202,23 @@ loc_code_t e1000e_device_v1_t::tx_setup()
     // H3：缓存站地址（RAR0）。hello 每轮组帧都要 src，没必要逐轮走 MMIO；
     // RAL0 是 MAC[0..3]（小端），RAH0 低 16 位是 MAC[4..5]，与
     // read_phy_report 同一解包口径。环已建立，RAR0 不会再被本驱动改。
-    const uint32_t ral = read_reg(regs::RAL(0));
-    const uint32_t rah = read_reg(regs::RAH(0));
-    mac_[0] = static_cast<uint8_t>(ral);
-    mac_[1] = static_cast<uint8_t>(ral >> 8);
-    mac_[2] = static_cast<uint8_t>(ral >> 16);
-    mac_[3] = static_cast<uint8_t>(ral >> 24);
-    mac_[4] = static_cast<uint8_t>(rah);
-    mac_[5] = static_cast<uint8_t>(rah >> 8);
+    const u32 ral = read_reg(regs::RAL(0));
+    const u32 rah = read_reg(regs::RAH(0));
+    mac_[0] = static_cast<u8>(ral);
+    mac_[1] = static_cast<u8>(ral >> 8);
+    mac_[2] = static_cast<u8>(ral >> 16);
+    mac_[3] = static_cast<u8>(ral >> 24);
+    mac_[4] = static_cast<u8>(rah);
+    mac_[5] = static_cast<u8>(rah >> 8);
     mac_valid_ = true;
     return 0;
 }
 
-bool e1000e_device_v1_t::station_mac(uint8_t out[6]) const
+bool e1000e_device_v1_t::station_mac(u8 out[6]) const
 {
     if (out == nullptr || !mac_valid_)
         return false;
-    for (uint32_t i = 0; i < 6; ++i)
+    for (u32 i = 0; i < 6; ++i)
         out[i] = mac_[i];
     return true;
 }
@@ -237,7 +238,7 @@ void e1000e_device_v1_t::tx_teardown()
     flush_mmio();
 
     // ② 有界等 TDH 追上 TDT（在飞 DMA 停）。只是上界，不做定时器。
-    const uint64_t deadline = ktime::get_microsecond_stamp() + kDrainTimeoutUs;
+    const u64 deadline = ktime::get_microsecond_stamp() + kDrainTimeoutUs;
     while (read_reg(regs::TDH(0)) != read_reg(regs::TDT(0)) &&
            ktime::get_microsecond_stamp() < deadline) {
         ktime::microsecond_polling(50);
@@ -250,15 +251,15 @@ void e1000e_device_v1_t::tx_teardown()
         clamp.batch_count = 0;
         {
             spinlock_interrupt_about_guard g(TX.TX_lock);
-            uint16_t idx = TX.next_to_clean;
-            uint32_t walked = 0;
+            u16 idx = TX.next_to_clean;
+            u32 walked = 0;
             while (idx != TX.next_to_use && walked++ < tx_desc_count) {
-                const uint16_t tail = TX.batch_last_slot[idx];
+                const u16 tail = TX.batch_last_slot[idx];
                 if (tail >= tx_desc_count)
                     break;
 
-                uint16_t cur = idx;
-                for (uint32_t n = 0; n <= tx_desc_count; ++n) {
+                u16 cur = idx;
+                for (u32 n = 0; n <= tx_desc_count; ++n) {
                     TX.flying_slots[cur] = false;
                     if (cur == tail)
                         break;
@@ -270,7 +271,7 @@ void e1000e_device_v1_t::tx_teardown()
                 TX.wait_slots[tail] = nullptr;
                 TX.block_tokens[tail] = token_none;
                 if (waiter != nullptr && clamp.batch_count <
-                        (uint8_t)(sizeof(clamp.arr) / sizeof(task*))) {
+                        (u8)(sizeof(clamp.arr) / sizeof(task*))) {
                     clamp.arr[clamp.batch_count++] = waiter;
                 }
                 idx = next_index(tail);
@@ -278,7 +279,7 @@ void e1000e_device_v1_t::tx_teardown()
             TX.next_to_use = 0;
             TX.next_to_clean = 0;
             TX.free_slots = tx_desc_count - 1;
-            for (uint16_t i = 0; i < tx_desc_count; ++i) {
+            for (u16 i = 0; i < tx_desc_count; ++i) {
                 TX.batch_last_slot[i] = 0;
                 TX.block_tokens[i] = token_none;
             }
@@ -288,16 +289,16 @@ void e1000e_device_v1_t::tx_teardown()
     }
 
     // ④ 零化环寄存器并回读；不通过 → 隔离区兜底后再释放原环。
-    const uint32_t ring_regs[10] = {
+    const u32 ring_regs[10] = {
         regs::TDBAL(0), regs::TDBAH(0), regs::TDLEN(0), regs::TDH(0), regs::TDT(0),
         regs::RDBAL(0), regs::RDBAH(0), regs::RDLEN(0), regs::RDH(0), regs::RDT(0),
     };
-    for (uint32_t off : ring_regs)
+    for (u32 off : ring_regs)
         write_reg(off, 0);
     flush_mmio();
 
     bool clean = true;
-    for (uint32_t off : ring_regs) {
+    for (u32 off : ring_regs) {
         if (read_reg(off) != 0) {
             clean = false;
             break;
@@ -307,10 +308,10 @@ void e1000e_device_v1_t::tx_teardown()
     if (!clean) {
         phyaddr_t iso_pa = 0;
         if (isolated_ring_pa(&iso_pa)) {
-            write_reg(regs::TDBAL(0), static_cast<uint32_t>(iso_pa & 0xFFFFFFFFu));
-            write_reg(regs::TDBAH(0), static_cast<uint32_t>(iso_pa >> 32));
+            write_reg(regs::TDBAL(0), static_cast<u32>(iso_pa & 0xFFFFFFFFu));
+            write_reg(regs::TDBAH(0), static_cast<u32>(iso_pa >> 32));
             write_reg(regs::TDLEN(0),
-                      static_cast<uint32_t>(tx_desc_count * sizeof(desc::tx)));
+                      static_cast<u32>(tx_desc_count * sizeof(desc::tx)));
             write_reg(regs::TDH(0), 0);
             write_reg(regs::TDT(0), 0);
             flush_mmio();
@@ -319,11 +320,11 @@ void e1000e_device_v1_t::tx_teardown()
 
     // ⑤ 失引之后才 free；但若仍有 ISR 在飞（isr_teardown 的有界等待没等到），
     //    **不释放**环，宁可泄漏一页也不让 ISR 读已释放内存。
-    const uint32_t inflight = __atomic_load_n(&isr_inflight_, __ATOMIC_ACQUIRE);
+    const u32 inflight = __atomic_load_n(&isr_inflight_, __ATOMIC_ACQUIRE);
     if (inflight == 0) {
         if (TX.ring_pa != 0) {
             int free_rc = FreePagesAllocator::free(
-                TX.ring_pa, uint64_t(tx_desc_count) * sizeof(desc::tx));
+                TX.ring_pa, u64(tx_desc_count) * sizeof(desc::tx));
             (void)free_rc;   // 失败也只是泄漏一页；不在这里 panic
         }
         TX.ring_pa = 0;
@@ -341,20 +342,20 @@ void e1000e_device_v1_t::tx_teardown()
 // 数据面
 // ════════════════════════════════════════════════════════════════
 
-uint16_t e1000e_device_v1_t::free_slots_locked() const
+u16 e1000e_device_v1_t::free_slots_locked() const
 {
     return TX.free_slots;
 }
 
-uint16_t e1000e_device_v1_t::tx_free_slots()
+u16 e1000e_device_v1_t::tx_free_slots()
 {
     spinlock_interrupt_about_guard g(TX.TX_lock);
     return TX.free_slots;
 }
 
 loc_code_t e1000e_device_v1_t::send_frame_async(mac_frame_descriptors_t* desc_arr,
-                                                uint16_t descs_count,
-                                                uint64_t* out_wait_token)
+                                                u16 descs_count,
+                                                u64* out_wait_token)
 {
     if (desc_arr == nullptr || out_wait_token == nullptr) {
         spinlock_interrupt_about_guard g(TX.TX_lock);
@@ -372,7 +373,7 @@ loc_code_t e1000e_device_v1_t::send_frame_async(mac_frame_descriptors_t* desc_ar
         ++stats_.rejected_bad_arg;
         return SRC_LOC();
     }
-    for (uint16_t i = 0; i < descs_count; ++i) {
+    for (u16 i = 0; i < descs_count; ++i) {
         if (desc_arr[i].len < min_frame_bytes || desc_arr[i].len > max_frame_bytes) {
             ++stats_.rejected_bad_len;
             return SRC_LOC();
@@ -384,18 +385,18 @@ loc_code_t e1000e_device_v1_t::send_frame_async(mac_frame_descriptors_t* desc_ar
     }
 
     // 先算出批尾槽：唯一带 RS 的描述符，也是 handle 的槽号来源。
-    const uint16_t first = TX.next_to_use;
-    const uint16_t last  = static_cast<uint16_t>(
+    const u16 first = TX.next_to_use;
+    const u16 last  = static_cast<u16>(
         (first + descs_count - 1) % tx_desc_count);
 
-    uint16_t slot = first;
-    for (uint16_t i = 0; i < descs_count; ++i) {
+    u16 slot = first;
+    for (u16 i = 0; i < descs_count; ++i) {
         desc::tx& d = TX.ring[slot];
         d.buffer_addr = desc_arr[i].frame_base;
         d.lower.data = 0;
         d.lower.flags.length = desc_arr[i].len;
         d.lower.flags.cso    = 0;
-        d.lower.flags.cmd    = static_cast<uint8_t>(
+        d.lower.flags.cmd    = static_cast<u8>(
             dbits::txd_cmd::EOP | dbits::txd_cmd::IFCS |
             (i + 1 == descs_count ? dbits::txd_cmd::RS : 0));
         d.upper.data = 0;       // 清 DD/错误位，回收只看本次的写回
@@ -410,7 +411,7 @@ loc_code_t e1000e_device_v1_t::send_frame_async(mac_frame_descriptors_t* desc_ar
 
     // 整批一个 handle：槽号取批尾，generation 取该槽的当前代数。
     // 只把 handle 记在批尾槽上；中间槽永远不参与等待/唤醒。
-    const uint64_t handle = make_handle(
+    const u64 handle = make_handle(
         last, tx_queue_id_, TX.slot_generation[last]);
     TX.block_tokens[last] = handle;
 
@@ -427,7 +428,7 @@ loc_code_t e1000e_device_v1_t::send_frame_async(mac_frame_descriptors_t* desc_ar
     return 0;
 }
 
-uint16_t e1000e_device_v1_t::reclaim_core(bool* woke_out)
+u16 e1000e_device_v1_t::reclaim_core(bool* woke_out)
 {
     if (woke_out != nullptr)
         *woke_out = false;
@@ -435,10 +436,10 @@ uint16_t e1000e_device_v1_t::reclaim_core(bool* woke_out)
     if (phase_ < phase_t::tx_ready || TX.ring == nullptr)
         return 0;
 
-    constexpr uint8_t clamp_cap =
-        (uint8_t)(sizeof(blocked_tasks_clamps_t::arr) / sizeof(task*));
+    constexpr u8 clamp_cap =
+        (u8)(sizeof(blocked_tasks_clamps_t::arr) / sizeof(task*));
     blocked_tasks_clamps_t clamp;
-    uint16_t reclaimed = 0;
+    u16 reclaimed = 0;
 
     // 一次可能完成很多批；clamp 只有 64 格，装满就先出锁冲刷再回来。
     // 谓词翻掉之后是重入安全的（等待者槽已被取走），不会重复唤醒。
@@ -451,28 +452,28 @@ uint16_t e1000e_device_v1_t::reclaim_core(bool* woke_out)
             clamp.batch_count = 0;
 
             while (TX.next_to_clean != TX.next_to_use) {
-                const uint16_t head = TX.next_to_clean;
-                const uint16_t tail = TX.batch_last_slot[head];
+                const u16 head = TX.next_to_clean;
+                const u16 tail = TX.batch_last_slot[head];
                 if (tail >= tx_desc_count) {
                     stalled = true;
                     break;
                 }
 
                 // 中间帧永远没有 DD：只看批尾槽。
-                const uint8_t st = TX.ring[tail].upper.fields.status;
+                const u8 st = TX.ring[tail].upper.fields.status;
                 if ((st & dbits::txd_stat::DD) == 0) {
                     ++stats_.tx_stuck_polls;
                     stalled = true;
                     break;
                 }
 
-                const uint64_t done_handle = TX.block_tokens[tail];
+                const u64 done_handle = TX.block_tokens[tail];
                 if ((st & (dbits::txd_stat::EC | dbits::txd_stat::LC | dbits::txd_stat::TU)) != 0)
                     ++stats_.bad_status_slots;
 
                 // 整批释放：位图逐槽清，批尾槽的 handle 清掉并推进 generation。
-                uint16_t cur = head;
-                for (uint32_t n = 0; n <= tx_desc_count; ++n) {
+                u16 cur = head;
+                for (u32 n = 0; n <= tx_desc_count; ++n) {
                     TX.flying_slots[cur] = false;
                     ++TX.free_slots;
                     ++reclaimed;
@@ -494,10 +495,10 @@ uint16_t e1000e_device_v1_t::reclaim_core(bool* woke_out)
                     stats_.last_completed_handle = done_handle;
                     ++stats_.batches_completed;
                     stats_.frames_completed +=
-                        static_cast<uint64_t>((tail + tx_desc_count - head) % tx_desc_count) + 1;
+                        static_cast<u64>((tail + tx_desc_count - head) % tx_desc_count) + 1;
                 }
                 stats_.reclaimed_slots +=
-                    static_cast<uint64_t>((tail + tx_desc_count - head) % tx_desc_count) + 1;
+                    static_cast<u64>((tail + tx_desc_count - head) % tx_desc_count) + 1;
 
                 TX.next_to_clean = next_index(tail);
 
@@ -521,22 +522,22 @@ uint16_t e1000e_device_v1_t::reclaim_core(bool* woke_out)
     return reclaimed;
 }
 
-uint16_t e1000e_device_v1_t::tx_reclaim()
+u16 e1000e_device_v1_t::tx_reclaim()
 {
     bool woke = false;
-    const uint16_t n = reclaim_core(&woke);
+    const u16 n = reclaim_core(&woke);
     (void)woke;   // 唤醒已在 reclaim_core 内完成
     return n;
 }
 
-loc_code_t e1000e_device_v1_t::tx_wait_on(uint64_t wait_token)
+loc_code_t e1000e_device_v1_t::tx_wait_on(u64 wait_token)
 {
     if (wait_token == token_none)
         return SRC_LOC();
 
-    const uint16_t slot = handle_slot(wait_token);
-    const uint8_t  qid  = handle_qid(wait_token);
-    const uint32_t gen  = handle_gen(wait_token);
+    const u16 slot = handle_slot(wait_token);
+    const u8  qid  = handle_qid(wait_token);
+    const u32 gen  = handle_gen(wait_token);
 
     // 槽号越界 / 队列号不属于本对象 / generation 为 0（= 槽空闲哨兵）都是
     // 参数错误：不要把 SRC_LOC() 当「未完成」去重试。

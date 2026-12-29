@@ -5,7 +5,7 @@
  * 与 VFS 调用），不含入口/分发表/其他域。
  * ════════════════════════════════════════════════════════════════════════ */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <cerrno>
 
 #include "abi/usercall_abi.h"
@@ -30,7 +30,7 @@
 
 namespace usys_vfs {
 
-constexpr uint64_t PAGE_MASK_4K = 0xfffull;
+constexpr u64 PAGE_MASK_4K = 0xfffull;
 
 /* ════════════════════════════════════════════════════════════════════════
  * 0.2.0.1 VFS 接线（M3-3）：openat / read / close / lseek / fstat
@@ -56,17 +56,17 @@ constexpr uint64_t PAGE_MASK_4K = 0xfffull;
 
 /* 用户可见路径上限（含结尾 NUL）：openat 的 path 超过 1024 B 无 NUL →
  * -ENAMETOOLONG。 */
-constexpr uint64_t USYS_PATH_MAX  = 1024;
+constexpr u64 USYS_PATH_MAX  = 1024;
 /* read / write 每次搬进/搬出内核缓冲的块大小（栈上，无堆分配）。 */
-constexpr uint64_t USYS_VFS_CHUNK = 1024;
+constexpr u64 USYS_VFS_CHUNK = 1024;
 
 /* fd 参数是否落在用户可见的 VFS 编号空间 [0, VFS_FD_LIMIT)。
  * 先在这里挡一次：uint64 → int 的窄化转换对巨值会截断成「像是个小 fd」，
  * 不能把截断后的值交给 vfs_fd_get 判。每进程 fd 数暂定无限（2026-12-14），
  * 这里只挡 int 表达不了的值与负数语义（rdi 是 uint64，负 fd 会变成巨值）。 */
-inline bool vfs_fd_arg_ok(uint64_t fd)
+inline bool vfs_fd_arg_ok(u64 fd)
 {
-    return fd < (uint64_t)VFS_FD_LIMIT;
+    return fd < (u64)VFS_FD_LIMIT;
 }
 
 /* 从用户 VA 拷 NUL 结尾路径到内核 dst（cap 字节，含 NUL）。
@@ -77,19 +77,19 @@ inline bool vfs_fd_arg_ok(uint64_t fd)
  * 「本页末尾」或「NUL」为止，两者取先到者。
  *
  * 返回：0 = 已拷入且 NUL 结尾；-EFAULT = 坏指针/坏页；-ENAMETOOLONG = cap 内无 NUL。 */
-int copy_cstr_from_user(process* p, uint64_t uva, char* dst, uint64_t cap)
+int copy_cstr_from_user(process* p, u64 uva, char* dst, u64 cap)
 {
     if (p == nullptr || dst == nullptr || cap == 0) return -EFAULT;
 
-    uint64_t done = 0;
+    u64 done = 0;
     while (done < cap) {
-        uint64_t chunk = 0x1000ull - ((uva + done) & PAGE_MASK_4K);
+        u64 chunk = 0x1000ull - ((uva + done) & PAGE_MASK_4K);
         if (chunk > cap - done) chunk = cap - done;
 
         const int k = user_mem::read_span(p, uva + done, dst + done, chunk);
         if (k < 0) return -EFAULT;
 
-        for (uint64_t i = 0; i < chunk; ++i) {
+        for (u64 i = 0; i < chunk; ++i) {
             if (dst[done + i] == '\0') return 0;
         }
         done += chunk;
@@ -118,8 +118,8 @@ enum class usys_view_gate {
  *
  * rel_log：相对路径且 cwd 为空时是否先打一条告警。openat 打（历史行为），
  * chdir 不打（其快照失败静默返回 -ENOENT）。 */
-int usys_path_base(process* p, uint64_t path_uva, const char* tag,
-                   char* dst, uint64_t cap, path_t* snap,
+int usys_path_base(process* p, u64 path_uva, const char* tag,
+                   char* dst, u64 cap, path_t* snap,
                    const path_t** base, bool* have_snap,
                    usys_view_gate gate, bool rel_log)
 {
@@ -168,7 +168,7 @@ int usys_path_base(process* p, uint64_t path_uva, const char* tag,
 /* 用户路径首字节探测：newfstatat / statfs 的「空 path」分支只看这一个字节
  * （AT_EMPTY_PATH / -ENOENT），不必把整串拷进来。返回 0 时 *empty 已填；
  * <0 = -EFAULT（坏指针/坏页，与 copy_cstr_from_user 同口径）。 */
-int usys_path_is_empty(process* p, uint64_t path_uva, bool* empty)
+int usys_path_is_empty(process* p, u64 path_uva, bool* empty)
 {
     char c = 0;
     const int k = user_mem::read_span(p, path_uva, &c, 1);
@@ -201,8 +201,8 @@ struct usys_dual_base {
     bool          have_new = false;
 };
 
-int usys_dual_path_base(process* p, uint64_t old_uva, const char* old_tag,
-                        bool old_is_path, uint64_t new_uva, const char* new_tag,
+int usys_dual_path_base(process* p, u64 old_uva, const char* old_tag,
+                        bool old_is_path, u64 new_uva, const char* new_tag,
                         bool new_is_path, usys_dual_base* d)
 {
     /* old 先拷：两个指针都坏时先报 oldpath，与取参顺序一致。 */
@@ -264,8 +264,8 @@ void usys_dual_release(usys_dual_base* d)
  * dirfd 只认 AT_FDCWD（真 dirfd 语义未做）；绝对路径直接 walk，
  * 相对路径从 process::cwd 解析（D14）。成功返回 fd（最小空位；0/1/2 已被
  * 标准文件占住，所以通常是 3 起）；失败 -errno。 */
-int64_t do_openat(process* p, int64_t dirfd, uint64_t path_uva,
-                  uint32_t flags, uint32_t mode)
+i64 do_openat(process* p, i64 dirfd, u64 path_uva,
+                  u32 flags, u32 mode)
 {
     if (dirfd != AT_FDCWD) {
         pr_warn("[usys] openat: dirfd=%lld (only AT_FDCWD) -> EINVAL\n",
@@ -303,7 +303,7 @@ int64_t do_openat(process* p, int64_t dirfd, uint64_t path_uva,
  * mode 只落进 inode 权限位，**不做任何权限判定**（0.2.0.2 D-a allow-all）。
  * 绝对路径直接 walk；相对路径从 process::cwd 解析（与 openat 同口径）。
  * 成功 0，失败直接透传 vfs_mkdir 的 -errno。 */
-int64_t do_mkdir(process* p, uint64_t path_uva, uint32_t mode)
+i64 do_mkdir(process* p, u64 path_uva, u32 mode)
 {
     char path[USYS_PATH_MAX];
     path_t cwd_snap{};
@@ -323,7 +323,7 @@ int64_t do_mkdir(process* p, uint64_t path_uva, uint32_t mode)
  * 路径复制/相对 cwd/view 守卫与 mkdir 同款；dev 截/验 32-bit（超范围
  * -EINVAL），按 new_encode_dev 风格原样落 i_rdev；vfs_mknod 只建节点
  * inode（S_IFBLK 不 publish content_tree），真正的设备解析在 open。 */
-int64_t do_mknod(process* p, uint64_t path_uva, uint32_t mode, uint64_t dev)
+i64 do_mknod(process* p, u64 path_uva, u32 mode, u64 dev)
 {
     if (dev > 0xffffffffull) {
         pr_warn("[usys] mknod: dev=0x%llx > 32-bit -> EINVAL\n",
@@ -340,7 +340,7 @@ int64_t do_mknod(process* p, uint64_t path_uva, uint32_t mode, uint64_t dev)
                                   usys_view_gate::after_copy, true);
     if (ck < 0) return ck;
 
-    const int ret = vfs_mknod(p->view, {base, path}, mode, (uint32_t)dev);
+    const int ret = vfs_mknod(p->view, {base, path}, mode, (u32)dev);
     if (have_snap) path_put(cwd_snap);
     return ret;
 }
@@ -348,7 +348,7 @@ int64_t do_mknod(process* p, uint64_t path_uva, uint32_t mode, uint64_t dev)
 /* ── rmdir(2)：rdi=用户路径 ──
  * 非目录 → -ENOTDIR、非空 → -ENOTEMPTY、名字 "." / ".." → -EINVAL（VFS 口径）。
  * 成功 0，失败直接透传 -errno。 */
-int64_t do_rmdir(process* p, uint64_t path_uva)
+i64 do_rmdir(process* p, u64 path_uva)
 {
     char path[USYS_PATH_MAX];
     path_t cwd_snap{};
@@ -367,7 +367,7 @@ int64_t do_rmdir(process* p, uint64_t path_uva)
 /* ── unlink(2)：rdi=用户路径 ──
  * 对目录 → -EISDIR、名字 "." / ".." → -EINVAL（VFS 口径）。
  * 成功 0，失败直接透传 -errno。 */
-int64_t do_unlink(process* p, uint64_t path_uva)
+i64 do_unlink(process* p, u64 path_uva)
 {
     char path[USYS_PATH_MAX];
     path_t cwd_snap{};
@@ -387,7 +387,7 @@ int64_t do_unlink(process* p, uint64_t path_uva)
  * rename(82) 没有 flags 参数，`RENAME_NOREPLACE` / `renameat2(316)` 不在本版
  * 面上（草案 §2 非目标），这里恒定传 0。跨 sb → -EXDEV 等语义全在 VFS 层。
  * 成功 0，失败直接透传 -errno。 */
-int64_t do_rename(process* p, uint64_t old_uva, uint64_t new_uva)
+i64 do_rename(process* p, u64 old_uva, u64 new_uva)
 {
     usys_dual_base d;
     const int ck = usys_dual_path_base(p, old_uva, "rename", true,
@@ -406,7 +406,7 @@ int64_t do_rename(process* p, uint64_t old_uva, uint64_t new_uva)
 /* ── link(2)：rdi=oldpath, rsi=newpath ──
  * 源必须是已存在的非目录正项；目标最后一段必须不存在（VFS 口径）。
  * 成功 0，失败 -errno（ENOENT/EEXIST/EPERM/EMLINK/EXDEV/EINVAL/ENOMEM）。 */
-int64_t do_link(process* p, uint64_t old_uva, uint64_t new_uva)
+i64 do_link(process* p, u64 old_uva, u64 new_uva)
 {
     usys_dual_base d;
     const int ck = usys_dual_path_base(p, old_uva, "link", true,
@@ -424,7 +424,7 @@ int64_t do_link(process* p, uint64_t old_uva, uint64_t new_uva)
  * 所在目录，由 walk 时拼）；target 不要求存在（悬空符号链接合法）。
  * linkpath 才是路径：绝对直接 walk，相对从 process::cwd 解析。
  * 成功 0，失败 -errno（EEXIST/EINVAL/ENOENT/ENAMETOOLONG/ENOMEM）。 */
-int64_t do_symlink(process* p, uint64_t target_uva, uint64_t linkpath_uva)
+i64 do_symlink(process* p, u64 target_uva, u64 linkpath_uva)
 {
     usys_dual_base d;
     const int ck = usys_dual_path_base(p, target_uva, "symlink target", false,
@@ -443,8 +443,8 @@ int64_t do_symlink(process* p, uint64_t target_uva, uint64_t linkpath_uva)
  *     不把被截断的字节当成功交给用户（草案 §3.2「不要静默截断」）；
  *   · 用户缓冲更小时按用户自己的 bufsiz 截（Linux 口径，调用方自选的容量）；
  *   · 坏用户缓冲 → -EFAULT（内核只写已驻留页）。 */
-int64_t do_readlink(process* p, uint64_t path_uva, uint64_t buf_uva,
-                    uint64_t bufsiz)
+i64 do_readlink(process* p, u64 path_uva, u64 buf_uva,
+                    u64 bufsiz)
 {
     if (bufsiz == 0) {
         pr_warn("[usys] readlink: bufsiz=0 -> EINVAL\n");
@@ -464,23 +464,23 @@ int64_t do_readlink(process* p, uint64_t path_uva, uint64_t buf_uva,
      * 在 symlink 创建时就被同一上限卡住，这里不会撞上；撞上说明目标来自
      * 内核侧更长的链接，宁可报 -ENAMETOOLONG 也不交半截字节。 */
     char kbuf[USYS_PATH_MAX];
-    const uint64_t cap =
-        (bufsiz < (uint64_t)sizeof kbuf) ? bufsiz : (uint64_t)sizeof kbuf;
+    const u64 cap =
+        (bufsiz < (u64)sizeof kbuf) ? bufsiz : (u64)sizeof kbuf;
 
-    const int n = vfs_readlink(p->view, {base, path}, kbuf, (uint32_t)cap);
+    const int n = vfs_readlink(p->view, {base, path}, kbuf, (u32)cap);
     if (have_snap) path_put(cwd_snap);
     if (n < 0) {
         pr_warn("[usys] readlink: vfs_readlink(%s) failed (%d)\n", path, n);
         return n;
     }
 
-    if ((uint64_t)n == cap && bufsiz > cap) {
+    if ((u64)n == cap && bufsiz > cap) {
         pr_warn("[usys] readlink: target exceeds %llu B -> ENAMETOOLONG\n",
                 (unsigned long long)cap);
         return -ENAMETOOLONG;
     }
 
-    const int k = user_mem::write_span(p, buf_uva, kbuf, (uint64_t)n);
+    const int k = user_mem::write_span(p, buf_uva, kbuf, (u64)n);
     if (k < 0) {
         pr_warn("[usys] readlink: bad user buf 0x%llx len=%d -> EFAULT\n",
                 (unsigned long long)buf_uva, n);
@@ -492,7 +492,7 @@ int64_t do_readlink(process* p, uint64_t path_uva, uint64_t buf_uva,
 /* ── chdir(80)：rdi=用户路径 VA（绝对或相对 cwd）──
  * 语义：walk（相对 base = p->cwd）且必须是目录；成功后 cwd_lock 内换出旧
  * cwd，出锁 path_put(旧)。walk / path_get / path_put 全在锁外。 */
-int64_t do_chdir(process* p, uint64_t path_uva)
+i64 do_chdir(process* p, u64 path_uva)
 {
     char path[USYS_PATH_MAX];
     path_t base_snap{};
@@ -522,7 +522,7 @@ int64_t do_chdir(process* p, uint64_t path_uva)
 /* ── getcwd(79)：rdi=用户 buf VA, rsi=size ──
  * 锁内只 path_get 快照；拼路径在锁外（vfs_getcwd），拷出后 path_put 快照。
  * 成功返回含结尾 NUL 的字节数（Linux getcwd 口径）。 */
-int64_t do_getcwd(process* p, uint64_t uva, uint64_t size)
+i64 do_getcwd(process* p, u64 uva, u64 size)
 {
     if (p->view == nullptr) {
         pr_warn("[usys] getcwd: process has no view -> ENOENT\n");
@@ -541,8 +541,8 @@ int64_t do_getcwd(process* p, uint64_t uva, uint64_t size)
     if (snap.dentry == nullptr) return -ENOENT;
 
     char kbuf[1024];
-    const uint64_t cap = (size < sizeof kbuf) ? size : sizeof kbuf;
-    uint64_t len = 0;
+    const u64 cap = (size < sizeof kbuf) ? size : sizeof kbuf;
+    u64 len = 0;
     vfs_path_buf cbuf{kbuf, cap, 0};
     const int gret = vfs_getcwd(p->view, snap, &cbuf);
     len = cbuf.len;
@@ -559,14 +559,14 @@ int64_t do_getcwd(process* p, uint64_t uva, uint64_t size)
                 (unsigned long long)uva, (unsigned long long)len);
         return -EFAULT;
     }
-    return (int64_t)len;
+    return (i64)len;
 }
 
 /* ── read(2)：rdi=fd, rsi=用户 buf, rdx=len ──
  * 1 KiB 内核块循环「vfs_read → write_span」；返回累计字节数。
  * 任何一步失败：已读 >0 按 short read 返回已读；否则返回该步的 -errno。
  * 0 = EOF（不是错误）。 */
-int64_t do_read(process* p, uint64_t fd, uint64_t uva, uint64_t len)
+i64 do_read(process* p, u64 fd, u64 uva, u64 len)
 {
     if (!vfs_fd_arg_ok(fd)) {
         pr_warn("[usys] read: bad fd=%llu (not in fd table) -> EBADF\n",
@@ -578,18 +578,18 @@ int64_t do_read(process* p, uint64_t fd, uint64_t uva, uint64_t len)
     const int gret = vfs_fd_get(p, (int)fd, &f);
     if (gret < 0) return gret;
 
-    int64_t total = 0;
+    i64 total = 0;
     if (len == 0) {                       /* read(fd, buf, 0) → 0，不碰用户指针 */
         vfs_file_put(f);
         return 0;
     }
 
-    uint8_t kbuf[USYS_VFS_CHUNK];
-    while ((uint64_t)total < len) {
-        uint64_t want = len - (uint64_t)total;
+    u8 kbuf[USYS_VFS_CHUNK];
+    while ((u64)total < len) {
+        u64 want = len - (u64)total;
         if (want > USYS_VFS_CHUNK) want = USYS_VFS_CHUNK;
 
-        const int64_t got = vfs_read(f, kbuf, want);
+        const i64 got = vfs_read(f, kbuf, want);
         if (got < 0) {
             if (total > 0) break;         /* short read：已交付的字节优先 */
             total = got;
@@ -597,18 +597,18 @@ int64_t do_read(process* p, uint64_t fd, uint64_t uva, uint64_t len)
         }
         if (got == 0) break;              /* EOF */
 
-        const int k = user_mem::write_span(p, uva + (uint64_t)total, kbuf,
-                                        (uint64_t)got);
+        const int k = user_mem::write_span(p, uva + (u64)total, kbuf,
+                                        (u64)got);
         if (k < 0) {
             if (total > 0) break;         /* 已拷出的字节保留 */
             pr_warn("[usys] read: bad user buf 0x%llx len=%lld -> EFAULT\n",
-                    (unsigned long long)(uva + (uint64_t)total), (long long)got);
+                    (unsigned long long)(uva + (u64)total), (long long)got);
             total = -EFAULT;
             break;
         }
 
         total += got;
-        if ((uint64_t)got < want) break;  /* 后端短读：EOF 或页洞边界 */
+        if ((u64)got < want) break;  /* 后端短读：EOF 或页洞边界 */
     }
 
     vfs_file_put(f);
@@ -618,7 +618,7 @@ int64_t do_read(process* p, uint64_t fd, uint64_t uva, uint64_t len)
 /* ── write(2)：rdi=fd, rsi=用户 buf, rdx=len ──
  * 与读路径同形（分块 + 已写优先的 short write），两侧都是 VFS；
  * D-3 起 0/1/2 也是普通文件，所以这里不再有「console 环」分支。 */
-int64_t do_write_vfs(process* p, uint64_t fd, uint64_t uva, uint64_t len)
+i64 do_write_vfs(process* p, u64 fd, u64 uva, u64 len)
 {
     if (!vfs_fd_arg_ok(fd)) {
         pr_warn("[usys] write: bad fd=%llu (not in fd table) -> EBADF\n",
@@ -630,35 +630,35 @@ int64_t do_write_vfs(process* p, uint64_t fd, uint64_t uva, uint64_t len)
     const int gret = vfs_fd_get(p, (int)fd, &f);
     if (gret < 0) return gret;
 
-    int64_t total = 0;
+    i64 total = 0;
     if (len == 0) {
         vfs_file_put(f);
         return 0;
     }
 
-    uint8_t kbuf[USYS_VFS_CHUNK];
-    while ((uint64_t)total < len) {
-        uint64_t want = len - (uint64_t)total;
+    u8 kbuf[USYS_VFS_CHUNK];
+    while ((u64)total < len) {
+        u64 want = len - (u64)total;
         if (want > USYS_VFS_CHUNK) want = USYS_VFS_CHUNK;
 
-        const int k = user_mem::read_span(p, uva + (uint64_t)total, kbuf, want);
+        const int k = user_mem::read_span(p, uva + (u64)total, kbuf, want);
         if (k < 0) {
             if (total > 0) break;
             pr_warn("[usys] write: bad user buf 0x%llx len=%llu -> EFAULT\n",
-                    (unsigned long long)(uva + (uint64_t)total),
+                    (unsigned long long)(uva + (u64)total),
                     (unsigned long long)want);
             total = -EFAULT;
             break;
         }
 
-        const int64_t put = vfs_write(f, kbuf, want);
+        const i64 put = vfs_write(f, kbuf, want);
         if (put < 0) {
             if (total > 0) break;
             total = put;
             break;
         }
         total += put;
-        if ((uint64_t)put < want) break;  /* 后端短写：ENOSPC 等，返回已写部分 */
+        if ((u64)put < want) break;  /* 后端短写：ENOSPC 等，返回已写部分 */
     }
 
     vfs_file_put(f);
@@ -666,7 +666,7 @@ int64_t do_write_vfs(process* p, uint64_t fd, uint64_t uva, uint64_t len)
 }
 
 /* ── close(2)：rdi=fd ── */
-int64_t do_close(process* p, uint64_t fd)
+i64 do_close(process* p, u64 fd)
 {
     if (!vfs_fd_arg_ok(fd)) {
         pr_warn("[usys] close: bad fd=%llu (not in fd table) -> EBADF\n",
@@ -677,7 +677,7 @@ int64_t do_close(process* p, uint64_t fd)
 }
 
 /* ── lseek(2)：rdi=fd, rsi=off（有符号）, rdx=whence ── */
-int64_t do_lseek(process* p, uint64_t fd, int64_t off, int whence)
+i64 do_lseek(process* p, u64 fd, i64 off, int whence)
 {
     if (!vfs_fd_arg_ok(fd)) {
         pr_warn("[usys] lseek: bad fd=%llu (not in fd table) -> EBADF\n",
@@ -689,14 +689,14 @@ int64_t do_lseek(process* p, uint64_t fd, int64_t off, int whence)
     const int gret = vfs_fd_get(p, (int)fd, &f);
     if (gret < 0) return gret;
 
-    const int64_t ret = vfs_lseek(f, off, whence);
+    const i64 ret = vfs_lseek(f, off, whence);
     vfs_file_put(f);
     return ret;
 }
 
 /* ── fstat(2)：rdi=fd, rsi=用户 sparrow_stat* ──
  * 结构体在内核栈上组好（144 B，ABI 冻结布局），一次 write_span 拷出。 */
-int64_t do_fstat(process* p, uint64_t fd, uint64_t uva)
+i64 do_fstat(process* p, u64 fd, u64 uva)
 {
     if (!vfs_fd_arg_ok(fd)) {
         pr_warn("[usys] fstat: bad fd=%llu (not in fd table) -> EBADF\n",
@@ -729,7 +729,7 @@ int64_t do_fstat(process* p, uint64_t fd, uint64_t uva)
  * 空路径按 Linux → -ENOENT（**不**沿用 vfs_statfs 的「空串=view 根」特例：
  * syscall 层的空 path 是用户错误，不是「查根」）。非空走 usys_path_base
  * （绝对/相对 + cwd 快照 + view 守卫），vfs_statfs 填内核结构后一次拷出。 */
-int64_t do_statfs(process* p, uint64_t path_uva, uint64_t buf_uva)
+i64 do_statfs(process* p, u64 path_uva, u64 buf_uva)
 {
     bool empty = false;
     const int eck = usys_path_is_empty(p, path_uva, &empty);
@@ -780,10 +780,10 @@ int64_t do_statfs(process* p, uint64_t path_uva, uint64_t buf_uva)
  * path 非空：dirfd 只认 AT_FDCWD（真 dirfd 语义 0.2 未做，与 openat 同口径）；
  *   其余 → -EINVAL + warn。路径/base 由 usys_path_base 负责。
  * 所有出口一次 write_span；坏用户缓冲 → -EFAULT。 */
-int64_t do_newfstatat(process* p, int64_t dirfd, uint64_t path_uva,
-                      uint64_t buf_uva, uint32_t flags)
+i64 do_newfstatat(process* p, i64 dirfd, u64 path_uva,
+                      u64 buf_uva, u32 flags)
 {
-    constexpr uint32_t kFlagsAllowed =
+    constexpr u32 kFlagsAllowed =
         AT_EMPTY_PATH | AT_NO_AUTOMOUNT | AT_SYMLINK_NOFOLLOW;
     if (flags & ~kFlagsAllowed) {
         pr_warn("[usys] newfstatat: unsupported flags=0x%x -> EINVAL\n",
@@ -822,7 +822,7 @@ int64_t do_newfstatat(process* p, int64_t dirfd, uint64_t path_uva,
             ret = vfs_stat(p->view, {base, ""}, flags, &st);
             if (have_snap) path_put(snap);
         } else {
-            if (!vfs_fd_arg_ok((uint64_t)dirfd)) {
+            if (!vfs_fd_arg_ok((u64)dirfd)) {
                 pr_warn("[usys] newfstatat: bad dirfd=%lld -> EBADF\n",
                         (long long)dirfd);
                 return -EBADF;
@@ -875,9 +875,9 @@ int64_t do_newfstatat(process* p, int64_t dirfd, uint64_t path_uva,
  *   · write_span 失败：已交付 >0 → 返回已拷字节，否则 -EFAULT；
  *   · n < want：后端缓冲放不下下一条 → 结束；下一调用靠 f_pos cookie 续读。
  * f_pos 由 vfs_getdents 推进（本层不自己改）。 */
-int64_t do_getdents64(process* p, uint64_t fd, uint64_t uva, uint64_t count)
+i64 do_getdents64(process* p, u64 fd, u64 uva, u64 count)
 {
-    constexpr uint64_t kDirentHdr =
+    constexpr u64 kDirentHdr =
         __builtin_offsetof(sparrow_linux_dirent64, d_name);   /* 19 */
     if (count < kDirentHdr) {
         pr_warn("[usys] getdents64: count=%llu < dirent header (%llu) -> EINVAL\n",
@@ -894,13 +894,13 @@ int64_t do_getdents64(process* p, uint64_t fd, uint64_t uva, uint64_t count)
     const int gret = vfs_fd_get(p, (int)fd, &f);
     if (gret < 0) return gret;
 
-    int64_t total = 0;
-    uint8_t kbuf[USYS_VFS_CHUNK];
-    while ((uint64_t)total < count) {
-        uint64_t want = count - (uint64_t)total;
+    i64 total = 0;
+    u8 kbuf[USYS_VFS_CHUNK];
+    while ((u64)total < count) {
+        u64 want = count - (u64)total;
         if (want > USYS_VFS_CHUNK) want = USYS_VFS_CHUNK;
 
-        const int n = vfs_getdents(f, kbuf, (uint32_t)want);
+        const int n = vfs_getdents(f, kbuf, (u32)want);
         if (n < 0) {
             if (total > 0) break;         /* short：已交付的条目优先 */
             total = n;
@@ -908,12 +908,12 @@ int64_t do_getdents64(process* p, uint64_t fd, uint64_t uva, uint64_t count)
         }
         if (n == 0) break;                /* EOF */
 
-        const int k = user_mem::write_span(p, uva + (uint64_t)total, kbuf,
-                                        (uint64_t)n);
+        const int k = user_mem::write_span(p, uva + (u64)total, kbuf,
+                                        (u64)n);
         if (k < 0) {
             if (total > 0) break;         /* 已拷出的条目保留 */
             pr_warn("[usys] getdents64: bad user buf 0x%llx len=%d -> EFAULT\n",
-                    (unsigned long long)(uva + (uint64_t)total), n);
+                    (unsigned long long)(uva + (u64)total), n);
             total = -EFAULT;
             break;
         }
@@ -921,7 +921,7 @@ int64_t do_getdents64(process* p, uint64_t fd, uint64_t uva, uint64_t count)
         total += n;
         /* 后端在 want 内放不下下一条：本次到此为止，cookie 已由 vfs_getdents
          * 推到最后一条交付项，下一次调用从那里续读。 */
-        if ((uint64_t)n < want) break;
+        if ((u64)n < want) break;
     }
 
     vfs_file_put(f);
@@ -930,7 +930,7 @@ int64_t do_getdents64(process* p, uint64_t fd, uint64_t uva, uint64_t count)
 
 /* ── fsync(74)：rdi=fd ──
  * tmpfs 没有 f_op->fsync → vfs_fsync 恒 0；有后端时透传返回值。 */
-int64_t do_fsync(process* p, uint64_t fd)
+i64 do_fsync(process* p, u64 fd)
 {
     if (!vfs_fd_arg_ok(fd)) {
         pr_warn("[usys] fsync: bad fd=%llu (not in fd table) -> EBADF\n",
@@ -952,7 +952,7 @@ int64_t do_fsync(process* p, uint64_t fd)
  * 白名单命令（BLKSSZGET 4B / BLKGETSIZE64 8B）均为输出型；用 8B 内核 staging
  * 走 vfs_ioctl_kbuf，成功按 out_len write_span 写回用户（坏指针 -EFAULT）。
  * 无回调/未知 cmd 由 VFS/f_op 返回 -ENOTTY，不触碰用户缓冲。 */
-int64_t do_ioctl(process* p, uint64_t fd, uint32_t cmd, uint64_t arg)
+i64 do_ioctl(process* p, u64 fd, u32 cmd, u64 arg)
 {
     if (!vfs_fd_arg_ok(fd)) {
         pr_warn("[usys] ioctl: bad fd=%llu (not in fd table) -> EBADF\n",
@@ -964,13 +964,13 @@ int64_t do_ioctl(process* p, uint64_t fd, uint32_t cmd, uint64_t arg)
     const int gret = vfs_fd_get(p, (int)fd, &f);
     if (gret < 0) return gret;
 
-    uint8_t kbuf[8];
+    u8 kbuf[8];
     __builtin_memset(kbuf, 0, sizeof kbuf);
-    uint32_t klen = sizeof kbuf;
+    u32 klen = sizeof kbuf;
     if (cmd == BLKSSZGET) klen = 4;
     else if (cmd == BLKGETSIZE64) klen = 8;
 
-    uint32_t out_len = 0;
+    u32 out_len = 0;
     const vfs_ioctl_buf ib{kbuf, klen, &out_len};
     const int ret = vfs_ioctl_kbuf(f, cmd, &ib);
     vfs_file_put(f);
@@ -997,29 +997,29 @@ int64_t do_ioctl(process* p, uint64_t fd, uint32_t cmd, uint64_t arg)
  * 无回写 no-op。MS_ASYNC 本跳按同步完成返回 0；bdev 统计 note_msync。 */
 struct msync_bdev_desc {
     inode_t* ino = nullptr;
-    uint64_t host_lo = 0;
-    uint64_t host_hi = 0;
+    u64 host_lo = 0;
+    u64 host_hi = 0;
 };
 
-int64_t do_msync(process* p, uint64_t addr, uint64_t len, uint64_t flags)
+i64 do_msync(process* p, u64 addr, u64 len, u64 flags)
 {
     if (p == nullptr || p->vm == nullptr || p->as == nullptr) {
         pr_err("[usys] msync: process has no vm/as\n");
         return -EINVAL;
     }
 
-    uint64_t bytes = 0;
-    const int64_t vret = usys_msync::validate_args(addr, len, flags, &bytes);
+    u64 bytes = 0;
+    const i64 vret = usys_msync::validate_args(addr, len, flags, &bytes);
     if (vret < 0) {
         pr_warn("[usys] msync: bad args addr=0x%llx len=%llu flags=0x%llx -> %lld\n",
                 (unsigned long long)addr, (unsigned long long)len,
                 (unsigned long long)flags, (long long)vret);
         return vret;
     }
-    const uint64_t end = addr + bytes;
+    const u64 end = addr + bytes;
 
     /* 第一遍：整段覆盖性校验 + 统计命中 bdev binding 条数（不分配/不改状态）。 */
-    uint32_t need = 0;
+    u32 need = 0;
     {
         spinrwlock_interrupt_about_read_guard g(p->vm->lock);
         if (!usys_msync::range_covered(p->vm, addr, bytes)) {
@@ -1027,19 +1027,19 @@ int64_t do_msync(process* p, uint64_t addr, uint64_t len, uint64_t flags)
                     (unsigned long long)addr, (unsigned long long)end);
             return -ENOMEM;
         }
-        uint64_t cur = addr;
+        u64 cur = addr;
         while (cur < end) {
             ummu_interval_t* iv = p->vm->find_by_vaddr(cur);
             if (iv == nullptr) return -ENOMEM;
-            const uint64_t seg_end = (iv->vend < end) ? iv->vend : end;
+            const u64 seg_end = (iv->vend < end) ? iv->vend : end;
             for (auto it = iv->bindings.begin(); it != iv->bindings.end(); ++it) {
                 binding_t& b = *it;
                 if (b.host == nullptr ||
                     b.host->klass != CONTENT_BLOCK) continue;
                 if (b.bytes == 0) continue;
-                const uint64_t b_end = b.vbase + b.bytes;
-                const uint64_t lo = (b.vbase > cur) ? b.vbase : cur;
-                const uint64_t hi = (b_end < seg_end) ? b_end : seg_end;
+                const u64 b_end = b.vbase + b.bytes;
+                const u64 lo = (b.vbase > cur) ? b.vbase : cur;
+                const u64 hi = (b_end < seg_end) ? b_end : seg_end;
                 if (hi > lo) {
                     if (need == UINT32_MAX) return -ENOMEM;
                     ++need;
@@ -1052,26 +1052,26 @@ int64_t do_msync(process* p, uint64_t addr, uint64_t len, uint64_t flags)
 
     msync_bdev_desc* descs = new msync_bdev_desc[need];
     if (descs == nullptr) return -ENOMEM;
-    uint32_t nd = 0;
+    u32 nd = 0;
 
     /* 第二遍：vm 读锁内快照 binding 几何并取 inode 引用保活；放锁后再处理。 */
     {
         spinrwlock_interrupt_about_read_guard g(p->vm->lock);
-        uint64_t cur = addr;
+        u64 cur = addr;
         bool over = false;
         while (cur < end && !over) {
             ummu_interval_t* iv = p->vm->find_by_vaddr(cur);
             if (iv == nullptr) { over = true; break; }
-            const uint64_t seg_end = (iv->vend < end) ? iv->vend : end;
+            const u64 seg_end = (iv->vend < end) ? iv->vend : end;
             for (auto it = iv->bindings.begin();
                  it != iv->bindings.end() && !over; ++it) {
                 binding_t& b = *it;
                 if (b.host == nullptr ||
                     b.host->klass != CONTENT_BLOCK) continue;
                 if (b.bytes == 0) continue;
-                const uint64_t b_end = b.vbase + b.bytes;
-                const uint64_t lo = (b.vbase > cur) ? b.vbase : cur;
-                const uint64_t hi = (b_end < seg_end) ? b_end : seg_end;
+                const u64 b_end = b.vbase + b.bytes;
+                const u64 lo = (b.vbase > cur) ? b.vbase : cur;
+                const u64 hi = (b_end < seg_end) ? b_end : seg_end;
                 if (hi <= lo) continue;
                 if (nd >= need) { over = true; break; }
                 inode_t* ino = reinterpret_cast<inode_t*>(b.host);
@@ -1085,14 +1085,14 @@ int64_t do_msync(process* p, uint64_t addr, uint64_t len, uint64_t flags)
         }
     }
     if (nd != need) {
-        for (uint32_t i = 0; i < nd; ++i) vfs_inode_put(descs[i].ino);
+        for (u32 i = 0; i < nd; ++i) vfs_inode_put(descs[i].ino);
         delete[] descs;
         return -ENOMEM;
     }
 
-    int64_t ret = 0;
+    i64 ret = 0;
     const bool invalidate = (flags & MS_INVALIDATE) != 0;
-    for (uint32_t i = 0; i < nd; ++i) {
+    for (u32 i = 0; i < nd; ++i) {
         inode_t* ino = descs[i].ino;
         if (ino != nullptr && ino->host.klass == CONTENT_BLOCK) {
             krwlock_unique_guard wg(ino->i_rwsem);
@@ -1104,7 +1104,7 @@ int64_t do_msync(process* p, uint64_t addr, uint64_t len, uint64_t flags)
             if (r < 0 && ret == 0) ret = r;
         }
     }
-    for (uint32_t i = 0; i < nd; ++i) vfs_inode_put(descs[i].ino);
+    for (u32 i = 0; i < nd; ++i) vfs_inode_put(descs[i].ino);
     delete[] descs;
     return ret;
 }
@@ -1112,7 +1112,7 @@ int64_t do_msync(process* p, uint64_t addr, uint64_t len, uint64_t flags)
 /* ── truncate(76)：rdi=path, rsi=len ──
  * 路径解析与 mkdir/unlink 同口径（绝对 / 相对 cwd + view 守卫）；类型与
  * 后端能力判定全在 vfs_truncate（目录 -EISDIR / 非 REG -EINVAL）。 */
-int64_t do_truncate(process* p, uint64_t path_uva, uint64_t len)
+i64 do_truncate(process* p, u64 path_uva, u64 len)
 {
     char path[USYS_PATH_MAX];
     path_t cwd_snap{};
@@ -1130,7 +1130,7 @@ int64_t do_truncate(process* p, uint64_t path_uva, uint64_t len)
 
 /* ── ftruncate(77)：rdi=fd, rsi=len ──
  * fd → file → inode，校验与 truncate 共享 truncate_inode（J5 refactor）。 */
-int64_t do_ftruncate(process* p, uint64_t fd, uint64_t len)
+i64 do_ftruncate(process* p, u64 fd, u64 len)
 {
     if (!vfs_fd_arg_ok(fd)) {
         pr_warn("[usys] ftruncate: bad fd=%llu (not in fd table) -> EBADF\n",
@@ -1150,8 +1150,8 @@ int64_t do_ftruncate(process* p, uint64_t fd, uint64_t len)
 /* ── fallocate(285)：rdi=fd, rsi=mode, rdx=off(int64), rcx=len ──
  * off 按有符号看：负偏移 → -EINVAL（与 lseek / pread / pwrite 同口径）。
  * mode 白名单与 off+len 溢出检查在 vfs_fallocate_at（与路径版共享）。 */
-int64_t do_fallocate(process* p, uint64_t fd, uint32_t mode, int64_t off,
-                     uint64_t len)
+i64 do_fallocate(process* p, u64 fd, u32 mode, i64 off,
+                     u64 len)
 {
     if (!vfs_fd_arg_ok(fd)) {
         pr_warn("[usys] fallocate: bad fd=%llu (not in fd table) -> EBADF\n",
@@ -1168,7 +1168,7 @@ int64_t do_fallocate(process* p, uint64_t fd, uint32_t mode, int64_t off,
     const int gret = vfs_fd_get(p, (int)fd, &f);
     if (gret < 0) return gret;
 
-    const int ret = vfs_fallocate_at(f, mode, (uint64_t)off, len);
+    const int ret = vfs_fallocate_at(f, mode, (u64)off, len);
     vfs_file_put(f);
     return ret;
 }
@@ -1177,8 +1177,8 @@ int64_t do_fallocate(process* p, uint64_t fd, uint32_t mode, int64_t off,
  * 与 do_read 同形的 1 KiB 分块 + 已交付优先的 short 返回；区别只在偏移：
  * vfs_pread 用临时 file 快照，真实 f_pos 不推进（§0 D-e / §8 R3）。
  * off < 0 → -EINVAL；off+total 越过 int64 正半区 → 已交付优先，否则 -EFBIG。 */
-int64_t do_pread(process* p, uint64_t fd, uint64_t uva, uint64_t len,
-                 int64_t off)
+i64 do_pread(process* p, u64 fd, u64 uva, u64 len,
+                 i64 off)
 {
     if (!vfs_fd_arg_ok(fd)) {
         pr_warn("[usys] pread: bad fd=%llu (not in fd table) -> EBADF\n",
@@ -1194,26 +1194,26 @@ int64_t do_pread(process* p, uint64_t fd, uint64_t uva, uint64_t len,
     const int gret = vfs_fd_get(p, (int)fd, &f);
     if (gret < 0) return gret;
 
-    int64_t total = 0;
+    i64 total = 0;
     if (len == 0) {                       /* 不碰用户指针，等价于空读 */
         vfs_file_put(f);
         return 0;
     }
 
-    uint8_t kbuf[USYS_VFS_CHUNK];
-    while ((uint64_t)total < len) {
-        uint64_t want = len - (uint64_t)total;
+    u8 kbuf[USYS_VFS_CHUNK];
+    while ((u64)total < len) {
+        u64 want = len - (u64)total;
         if (want > USYS_VFS_CHUNK) want = USYS_VFS_CHUNK;
 
         /* off 已 >=0；位置不得越过 int64 正半区（否则 vfs_pread 会按负偏移拒）。 */
-        if ((uint64_t)off > (uint64_t)INT64_MAX - (uint64_t)total) {
+        if ((u64)off > (u64)INT64_MAX - (u64)total) {
             if (total > 0) break;
             total = -EFBIG;
             break;
         }
-        const uint64_t pos = (uint64_t)off + (uint64_t)total;
+        const u64 pos = (u64)off + (u64)total;
 
-        const int64_t got = vfs_pread(f, kbuf, want, pos);
+        const i64 got = vfs_pread(f, kbuf, want, pos);
         if (got < 0) {
             if (total > 0) break;         /* short read：已交付的字节优先 */
             total = got;
@@ -1221,18 +1221,18 @@ int64_t do_pread(process* p, uint64_t fd, uint64_t uva, uint64_t len,
         }
         if (got == 0) break;              /* EOF */
 
-        const int k = user_mem::write_span(p, uva + (uint64_t)total, kbuf,
-                                        (uint64_t)got);
+        const int k = user_mem::write_span(p, uva + (u64)total, kbuf,
+                                        (u64)got);
         if (k < 0) {
             if (total > 0) break;         /* 已拷出的字节保留 */
             pr_warn("[usys] pread: bad user buf 0x%llx len=%lld -> EFAULT\n",
-                    (unsigned long long)(uva + (uint64_t)total), (long long)got);
+                    (unsigned long long)(uva + (u64)total), (long long)got);
             total = -EFAULT;
             break;
         }
 
         total += got;
-        if ((uint64_t)got < want) break;  /* 后端短读：EOF 或页洞边界 */
+        if ((u64)got < want) break;  /* 后端短读：EOF 或页洞边界 */
     }
 
     vfs_file_put(f);
@@ -1243,8 +1243,8 @@ int64_t do_pread(process* p, uint64_t fd, uint64_t uva, uint64_t len,
  * 与 do_write_vfs 同形的 1 KiB 分块 + 已写优先的 short 返回；位置只由 off
  * 决定（D-g：快照清 O_APPEND，不看 f_pos / i_size），真实 f_pos 不推进。
  * off < 0 → -EINVAL；off+total 越过 int64 正半区 → 已交付优先，否则 -EFBIG。 */
-int64_t do_pwrite(process* p, uint64_t fd, uint64_t uva, uint64_t len,
-                  int64_t off)
+i64 do_pwrite(process* p, u64 fd, u64 uva, u64 len,
+                  i64 off)
 {
     if (!vfs_fd_arg_ok(fd)) {
         pr_warn("[usys] pwrite: bad fd=%llu (not in fd table) -> EBADF\n",
@@ -1260,42 +1260,42 @@ int64_t do_pwrite(process* p, uint64_t fd, uint64_t uva, uint64_t len,
     const int gret = vfs_fd_get(p, (int)fd, &f);
     if (gret < 0) return gret;
 
-    int64_t total = 0;
+    i64 total = 0;
     if (len == 0) {
         vfs_file_put(f);
         return 0;
     }
 
-    uint8_t kbuf[USYS_VFS_CHUNK];
-    while ((uint64_t)total < len) {
-        uint64_t want = len - (uint64_t)total;
+    u8 kbuf[USYS_VFS_CHUNK];
+    while ((u64)total < len) {
+        u64 want = len - (u64)total;
         if (want > USYS_VFS_CHUNK) want = USYS_VFS_CHUNK;
 
-        if ((uint64_t)off > (uint64_t)INT64_MAX - (uint64_t)total) {
+        if ((u64)off > (u64)INT64_MAX - (u64)total) {
             if (total > 0) break;
             total = -EFBIG;
             break;
         }
-        const uint64_t pos = (uint64_t)off + (uint64_t)total;
+        const u64 pos = (u64)off + (u64)total;
 
-        const int k = user_mem::read_span(p, uva + (uint64_t)total, kbuf, want);
+        const int k = user_mem::read_span(p, uva + (u64)total, kbuf, want);
         if (k < 0) {
             if (total > 0) break;
             pr_warn("[usys] pwrite: bad user buf 0x%llx len=%llu -> EFAULT\n",
-                    (unsigned long long)(uva + (uint64_t)total),
+                    (unsigned long long)(uva + (u64)total),
                     (unsigned long long)want);
             total = -EFAULT;
             break;
         }
 
-        const int64_t put = vfs_pwrite(f, kbuf, want, pos);
+        const i64 put = vfs_pwrite(f, kbuf, want, pos);
         if (put < 0) {
             if (total > 0) break;
             total = put;
             break;
         }
         total += put;
-        if ((uint64_t)put < want) break;  /* 后端短写：ENOSPC 等 */
+        if ((u64)put < want) break;  /* 后端短写：ENOSPC 等 */
     }
 
     vfs_file_put(f);
@@ -1315,7 +1315,7 @@ int64_t do_pwrite(process* p, uint64_t fd, uint64_t uva, uint64_t len,
  * dump 到 kshell 切片（见 user/proc_report.cpp）；
  * 0.1 的 out_ring 已随 0.2.0.x 补票整体删除。
  * ════════════════════════════════════════════════════════════════════════ */
-int64_t do_write(process* p, uint64_t fd, uint64_t uva, uint64_t len)
+i64 do_write(process* p, u64 fd, u64 uva, u64 len)
 {
     return do_write_vfs(p, fd, uva, len);
 }

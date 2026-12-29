@@ -6,14 +6,15 @@
  * · wait：泵循环的排干模式。
  * 本文件不加锁：锁只在驱动三原语（try_queue_one / try_reap / wait_one）里。
  */
+#include "abi/base_types.h"
 #include "block_device.hpp"
 
 namespace kblk {
 
-status gendisk::open_window(block_device& out, uint64_t start_lba,
-                            uint64_t nr_lbas, const char* name) {
+status gendisk::open_window(block_device& out, u64 start_lba,
+                            u64 nr_lbas, const char* name) {
     if (nr_lbas == 0) return status::bad_param;
-    uint64_t cap = capacity_lbas();
+    u64 cap = capacity_lbas();
     if (start_lba > cap || nr_lbas > cap - start_lba)
         return status::out_of_range; // 窗口越出 gendisk 容量
     // 窗口持有非 const gendisk*（submit 时要回写队列），所以本函数不是 const。

@@ -1,4 +1,5 @@
 #pragma once 
+#include "abi/base_types.h"
 #include "base.h"
 #include "lib/Ktemplats.h"
 #include "memory/AddresSpace.h"
@@ -24,9 +25,9 @@ constexpr pgaccess ecam_mem_access=
 };
 #endif
 struct ecam_node_t{
-    uint16_t seg_group_number;
-    uint8_t start_bus_num;
-    uint16_t bus_count;
+    u16 seg_group_number;
+    u8 start_bus_num;
+    u16 bus_count;
     vm_interval vminterval;
 };
 class ecams_container_t:public Ktemplats::list_doubly<ecam_node_t>

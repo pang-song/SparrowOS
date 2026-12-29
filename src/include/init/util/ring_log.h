@@ -1,4 +1,5 @@
 #pragma once
+#include "abi/base_types.h"
 /**
  * ring_log.h（init.elf 薄层）—— 在共用类库 kcirclebufflogMgr.h 之上，声明 init.elf 自己的日志环。
  *
@@ -15,4 +16,4 @@ extern DmesgRingBuffer_v2 ring_log;
 // size = 字节数。
 // （跨 ELF 转生：init 侧经 "ring_log blob" 资产交 DmesgRing_handoff 物理凭证（见
 //   abi/kring_soul.h），kernel 侧重链后重绑到本窗口 VA。）
-void init_ring_bind(void* vbase, uint64_t size);
+void init_ring_bind(void* vbase, u64 size);

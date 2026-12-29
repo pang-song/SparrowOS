@@ -14,7 +14,7 @@
  * 锁序：process_vm_table.lock > content_host_t.lock。
  * ════════════════════════════════════════════════════════════════════════ */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "user/elf_image.h"             // load_seg
 
@@ -31,7 +31,7 @@ struct inode_t;
  *   -ENOMEM   interval / 宿主创建或绑定分配失败
  * 失败副作用：已建立的部分 VMA/宿主保留在 p->vm 上，由调用方
  * process_release_resources 统一回滚；本函数不自行销毁已有段。 */
-int process_map_segments(process* p, const load_seg* segs, uint32_t nload,
+int process_map_segments(process* p, const load_seg* segs, u32 nload,
                          inode_t* image_inode);
 
 /* 8 MiB 用户栈：独立 interval + 唯一 anon host，懒分配。
@@ -43,15 +43,15 @@ int process_map_segments(process* p, const load_seg* segs, uint32_t nload,
  *   -ENOMEM   interval/host 创建、insert 或 bind 失败（失败段由调用方
  *             teardown 清理；已创建的 host 创建引用在失败路径已 put）
  * 失败副作用：见 -ENOMEM；p 上已建立的半成品由调用方统一回收。 */
-int process_map_stack(process* p, uint64_t* vma_top);
+int process_map_stack(process* p, u64* vma_top);
 
 /* ── D2（2026-12-18）：Linux x86_64 初始栈契约（argv + envp + auxv）──
  * 上限已拍板：argv ≤ 16 条、envp ≤ 32 条、单串 ≤ 256 B（含 NUL），
  * argv 与 envp 共享总字节预算 ≤ 16 KiB；超限在写用户栈页前拒绝。 */
-inline constexpr uint32_t INIT_STACK_MAX_ARGV         = 16;
-inline constexpr uint32_t INIT_STACK_MAX_ENVP         = 32;
-inline constexpr uint32_t INIT_STACK_MAX_STRING_BYTES = 256;   /* 含 NUL */
-inline constexpr uint64_t INIT_STACK_ARG_ENV_BUDGET   = 16 * 1024;
+inline constexpr u32 INIT_STACK_MAX_ARGV         = 16;
+inline constexpr u32 INIT_STACK_MAX_ENVP         = 32;
+inline constexpr u32 INIT_STACK_MAX_STRING_BYTES = 256;   /* 含 NUL */
+inline constexpr u64 INIT_STACK_ARG_ENV_BUDGET   = 16 * 1024;
 
 /* 初始栈输入（全部借用，仅本次调用期间有效；内容拷进用户栈后不共享）。 */
 struct initial_stack_spec {
@@ -60,10 +60,10 @@ struct initial_stack_spec {
     /* argv == nullptr 或 argc == 0 → 默认 argc=1、argv[0]=path。
      * 显式传入时按数组原样落栈（调用方负责 argv[0] 惯例）。 */
     const char* const* argv = nullptr;
-    uint32_t argc = 0;
+    u32 argc = 0;
     /* envp == nullptr 或 envc == 0 → 空环境（栈上仍写 8 B NULL）。 */
     const char* const* envp = nullptr;
-    uint32_t envc = 0;
+    u32 envc = 0;
 };
 
 /* 在目标进程 AS 里构造初始栈（纯算术布局 + 16 字节对齐），返回 *rsp_out。
@@ -84,4 +84,4 @@ struct initial_stack_spec {
  * 失败副作用：栈顶页可能已预置（由调用方 teardown 回收），无其它副作用。 */
 int process_build_initial_stack(process* p, const elf_image* img,
                                 const initial_stack_spec& spec,
-                                uint64_t* rsp_out);
+                                u64* rsp_out);

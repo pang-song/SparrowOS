@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "arch/x86_64/cpuid_intel.h"
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
 #include "arch/x86_64/abi/GS_complex.h"
@@ -6,7 +7,7 @@
 #ifdef USER_MODE
 #include <sched.h>
 #endif
-void cpuid(uint32_t *eax, uint32_t *ebx, uint32_t *ecx, uint32_t *edx){
+void cpuid(u32 *eax, u32 *ebx, u32 *ecx, u32 *edx){
     asm volatile(
         "cpuid"
         : "=a"(*eax),
@@ -19,54 +20,54 @@ void cpuid(uint32_t *eax, uint32_t *ebx, uint32_t *ecx, uint32_t *edx){
           "d"(*edx)
     );
 }
-uint8_t query_apicid(){
-    uint32_t eax=1, ebx, ecx, edx;
+u8 query_apicid(){
+    u32 eax=1, ebx, ecx, edx;
     cpuid(&eax, &ebx, &ecx, &edx);
     return (ebx >> 24) & 0xFF;
 }
-uint32_t query_x2apicid(){
-    uint32_t eax=0xB, ebx, ecx=1, edx;
+u32 query_x2apicid(){
+    u32 eax=0xB, ebx, ecx=1, edx;
     cpuid(&eax, &ebx, &ecx, &edx);
     return edx;
 }
 bool is_x2apic_supported(){
-    uint32_t eax=1, ebx, ecx=0, edx;
+    u32 eax=1, ebx, ecx=0, edx;
     cpuid(&eax, &ebx, &ecx, &edx);
     return ecx & (1 << 21);
 }
 bool is_avx_supported(){
-    uint32_t eax=1, ebx, ecx=0, edx;
+    u32 eax=1, ebx, ecx=0, edx;
     cpuid(&eax, &ebx, &ecx, &edx);
     return ecx & (1 << 28);
 }
 
-uint64_t rdmsr(uint32_t offset)
+u64 rdmsr(u32 offset)
 {
-    uint32_t value_high, value_low; 
+    u32 value_high, value_low; 
     asm volatile("rdmsr"
                  : "=a" (value_low),
                    "=d" (value_high)
                  : "c" (offset));
-    return ((uint64_t)value_high << 32) | value_low;
+    return ((u64)value_high << 32) | value_low;
 }
-void wrmsr_func(uint32_t offset, uint64_t value)
+void wrmsr_func(u32 offset, u64 value)
 {
-    uint32_t value_high=(value>>32)&0xffffffff, value_low=value&0xffffffff; 
+    u32 value_high=(value>>32)&0xffffffff, value_low=value&0xffffffff; 
     asm volatile("wrmsr"
                  :
                  : "c" (offset),
                    "a" (value_low),
                    "d" (value_high));
 }
-uint64_t rdtsc() {
+u64 rdtsc() {
     unsigned int lo, hi;
     __asm__ volatile ("rdtsc" : "=a" (lo), "=d" (hi));
-    return ((uint64_t)hi << 32) | lo;
+    return ((u64)hi << 32) | lo;
 }
-uint64_t read_gs_u64(uint64_t index)
+u64 read_gs_u64(u64 index)
 {
-    uint64_t value = 0;
-    uint64_t offset = index * sizeof(uint64_t);
+    u64 value = 0;
+    u64 offset = index * sizeof(u64);
     
     asm volatile(
         "movq %%gs:(%[offset]), %[value]"
@@ -77,9 +78,9 @@ uint64_t read_gs_u64(uint64_t index)
     return value;
 }
 
-void gs_u64_write(uint32_t index, uint64_t value)
+void gs_u64_write(u32 index, u64 value)
 {
-    uint64_t offset = index * sizeof(uint64_t);
+    u64 offset = index * sizeof(u64);
     
     asm volatile(
         "movq %[val], %%gs:(%[offset])"
@@ -103,23 +104,23 @@ void gs_u64_write(uint32_t index, uint64_t value)
 //   conjucnt_GSs[processor_id]  → 按 processor_id 索引
 //   g_gs_by_apicid[x2apic_id]   → 按 x2APIC ID 查表
 
-extern "C" uint32_t tran_get_x2apic_id(uint32_t processor_id)
+extern "C" u32 tran_get_x2apic_id(u32 processor_id)
 {
     if (processor_id >= logical_processor_count)
         return 0xFFFFFFFF;
 
     gs_complex_t* cx = (gs_complex_t*)(
         conjucnt_GSs.vbase() + processor_id * GS_COMPLEX_STRIDE);
-    uint64_t slot = cx->slots[PROCESSOR_ID_GS_INDEX];
-    return (uint32_t)(slot >> 32);
+    u64 slot = cx->slots[PROCESSOR_ID_GS_INDEX];
+    return (u32)(slot >> 32);
 }
 
-extern "C" uint32_t tran_get_processor_id(uint32_t x2apic_id)
+extern "C" u32 tran_get_processor_id(u32 x2apic_id)
 {
     gs_complex_t* cx = g_gs_by_apicid[x2apic_id];
     if (!cx)
         return 0xFFFFFFFF;
 
-    uint64_t slot = cx->slots[PROCESSOR_ID_GS_INDEX];
-    return (uint32_t)(slot & 0xFFFFFFFF);
+    u64 slot = cx->slots[PROCESSOR_ID_GS_INDEX];
+    return (u32)(slot & 0xFFFFFFFF);
 }

@@ -17,6 +17,7 @@
  * `.` / `..` 按 parent_ino 合成，真实条目沿 by_off 从 `d_off > f_pos` 起。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include "abi/base_types.h"
 #include <cerrno>
 #include <new>   /* ::operator new / new[] 声明（内核由 out_surfaces 提供） */
 
@@ -53,7 +54,7 @@ int tmpfs_dirent_name_cmp(const tmpfs_dirent_t& a, const tmpfs_dirent_t& b)
 
 /* ════════════════════════════════ find ═══════════════════════════════ */
 
-tmpfs_dirent_t* tmpfs_dir_find(inode_t* dir, const char* name, uint16_t name_len)
+tmpfs_dirent_t* tmpfs_dir_find(inode_t* dir, const char* name, u16 name_len)
 {
     if (!dir || !dir->i_sb || !name || name_len == 0) return nullptr;
     if (name_len > dir->i_sb->s_max_name_len) return nullptr;
@@ -73,7 +74,7 @@ tmpfs_dirent_t* tmpfs_dir_find(inode_t* dir, const char* name, uint16_t name_len
 
 /* ══════════════════════════ rename 三段式（M4-3）══════════════════════ */
 
-int tmpfs_dir_prepare(inode_t* target, const char* name, uint16_t name_len,
+int tmpfs_dir_prepare(inode_t* target, const char* name, u16 name_len,
                       tmpfs_dirent_t** out)
 {
     if (out) *out = nullptr;
@@ -153,7 +154,7 @@ void tmpfs_dir_discard(tmpfs_dirent_t* de)
 }
 
 int tmpfs_dir_rename_take(inode_t* dir, tmpfs_dirent_t* de,
-                          char* new_name, uint16_t new_len)
+                          char* new_name, u16 new_len)
 {
     if (!dir || !dir->i_sb || !de || !new_name || new_len == 0) {
         return -static_cast<int>(EINVAL);
@@ -177,7 +178,7 @@ int tmpfs_dir_rename_take(inode_t* dir, tmpfs_dirent_t* de,
     t->u.dir.by_name.erase(*de);
 
     char*    old_name = de->name;
-    uint16_t old_len  = de->name_len;
+    u16 old_len  = de->name_len;
     de->name     = new_name;
     de->name_len = new_len;
 
@@ -196,7 +197,7 @@ int tmpfs_dir_rename_take(inode_t* dir, tmpfs_dirent_t* de,
 /* ════════════════════════════════ add ════════════════════════════════ */
 
 int tmpfs_dir_add(inode_t* dir, inode_t* target, const char* name,
-                  uint16_t name_len, tmpfs_dirent_t** out)
+                  u16 name_len, tmpfs_dirent_t** out)
 {
     if (out) *out = nullptr;
     if (!dir || !dir->i_sb || !target || !name || name_len == 0) {
@@ -295,25 +296,25 @@ namespace {
 
 /* 写一条 linux_dirent64 到 staging：
  *   · 头 19 B（d_ino/d_off/d_reclen/d_type）+ 名字 + NUL，按 8 字节对齐；
- *   · 名字上限不假设 255（name_len 由条目真相给，uint16_t）；
+ *   · 名字上限不假设 255（name_len 由条目真相给，u16）；
  *   · 放不下返回 false，**不写半个条目**（written 不变）。 */
-bool put_dirent(void* kbuf, uint32_t cap, uint32_t& written,
-                uint64_t ino, int64_t off, uint8_t type,
-                const char* name, uint16_t name_len)
+bool put_dirent(void* kbuf, u32 cap, u32& written,
+                u64 ino, i64 off, u8 type,
+                const char* name, u16 name_len)
 {
-    const uint32_t hdr  = static_cast<uint32_t>(
+    const u32 hdr  = static_cast<u32>(
         offsetof(sparrow_linux_dirent64, d_name));          /* 19 */
-    const uint32_t need = hdr + static_cast<uint32_t>(name_len) + 1u;
-    const uint32_t reclen = (need + 7u) & ~7u;               /* 8 字节对齐 */
+    const u32 need = hdr + static_cast<u32>(name_len) + 1u;
+    const u32 reclen = (need + 7u) & ~7u;               /* 8 字节对齐 */
 
     if (reclen > cap - written) return false;   /* written <= cap 恒成立 */
 
-    uint8_t* base = static_cast<uint8_t*>(kbuf) + written;
+    u8* base = static_cast<u8*>(kbuf) + written;
     sparrow_linux_dirent64* de =
         reinterpret_cast<sparrow_linux_dirent64*>(base);
     de->d_ino    = ino;
     de->d_off    = off;
-    de->d_reclen = static_cast<uint16_t>(reclen);
+    de->d_reclen = static_cast<u16>(reclen);
     de->d_type   = type;
 
     char* dst = reinterpret_cast<char*>(base + hdr);
@@ -329,7 +330,7 @@ bool put_dirent(void* kbuf, uint32_t cap, uint32_t& written,
 
 } // namespace
 
-int tmpfs_getdents(inode_t* dir, file_t* file, void* kbuf, uint32_t cap)
+int tmpfs_getdents(inode_t* dir, file_t* file, void* kbuf, u32 cap)
 {
     if (!dir || !file || !kbuf) return -static_cast<int>(EINVAL);
     if (!dir->i_sb) return -static_cast<int>(EINVAL);
@@ -338,13 +339,13 @@ int tmpfs_getdents(inode_t* dir, file_t* file, void* kbuf, uint32_t cap)
     if (t->k != tmpfs_inode_t::kind::dir) return -static_cast<int>(ENOTDIR);
 
     /* f_pos 只取快照：推进归 vfs_getdents（§3.9 的 f_pos 唯一推进点）。 */
-    uint64_t pos = 0;
+    u64 pos = 0;
     {
         spinlock_interrupt_about_guard g(file->f_lock);
         pos = file->f_pos;
     }
 
-    uint32_t written = 0;
+    u32 written = 0;
 
     /* `.` 与 `..`：cookie 固定 1 / 2，d_ino 分本目录 / parent_ino。 */
     if (pos < 1u) {
@@ -369,10 +370,10 @@ int tmpfs_getdents(inode_t* dir, file_t* file, void* kbuf, uint32_t cap)
         inode_t* target = de.target;
         if (!target) continue;   /* 逻辑错误防御：脏条目不该出现 */
 
-        const uint8_t dtype =
-            static_cast<uint8_t>((target->i_mode & S_IFMT) >> 12);
+        const u8 dtype =
+            static_cast<u8>((target->i_mode & S_IFMT) >> 12);
         if (!put_dirent(kbuf, cap, written, target->i_ino,
-                        static_cast<int64_t>(de.d_off), dtype,
+                        static_cast<i64>(de.d_off), dtype,
                         de.name, de.name_len)) {
             if (written > 0) return static_cast<int>(written);
             return -static_cast<int>(EINVAL);   /* 一条都放不下 */

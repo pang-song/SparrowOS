@@ -16,6 +16,7 @@
  *    rb 节点分配失败 → -ENOMEM（不是 key 已存在）。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include "abi/base_types.h"
 #include <cerrno>
 #include "vfs/fd_table.h"
 
@@ -26,7 +27,7 @@
 
 namespace {
 
-inline int fd_errno(int64_t e) { return -static_cast<int>(e); }
+inline int fd_errno(i64 e) { return -static_cast<int>(e); }
 
 /* fd 是否落在合法编号空间 [VFS_FD_FIRST, VFS_FD_LIMIT)。
  * VFS_FD_LIMIT = 2^31（int 能表达的全部非负值），所以对 `int` 入参实际只挡负值；
@@ -34,7 +35,7 @@ inline int fd_errno(int64_t e) { return -static_cast<int>(e); }
 inline bool fd_in_range(int fd)
 {
     return fd >= static_cast<int>(VFS_FD_FIRST) &&
-           static_cast<uint32_t>(fd) < VFS_FD_LIMIT;
+           static_cast<u32>(fd) < VFS_FD_LIMIT;
 }
 
 }  // namespace
@@ -53,7 +54,7 @@ int vfs_fd_alloc(process* p, file_t* file, int* out_fd)
     if (p == nullptr || file == nullptr || out_fd == nullptr)
         return fd_errno(EINVAL);
 
-    uint32_t fd = VFS_FD_FIRST;
+    u32 fd = VFS_FD_FIRST;
     {
         kmutex_guard g(p->fd_lock);
         for (auto it = p->fds.begin(); it != p->fds.end(); ++it) {
@@ -77,7 +78,7 @@ int vfs_fd_get(process* p, int fd, file_t** out)
     if (!fd_in_range(fd)) return fd_errno(EBADF);
 
     kmutex_guard g(p->fd_lock);
-    file_t** slot = p->fds.find(static_cast<uint32_t>(fd));
+    file_t** slot = p->fds.find(static_cast<u32>(fd));
     if (slot == nullptr || *slot == nullptr) return fd_errno(EBADF);
 
     vfs_file_get(*slot);   /* 锁内只取引用，不 put、不做 I/O */
@@ -93,11 +94,11 @@ int vfs_fd_close(process* p, int fd)
     file_t* file = nullptr;
     {
         kmutex_guard g(p->fd_lock);
-        file_t** slot = p->fds.find(static_cast<uint32_t>(fd));
+        file_t** slot = p->fds.find(static_cast<u32>(fd));
         if (slot == nullptr || *slot == nullptr) return fd_errno(EBADF);
 
         file = *slot;
-        if (!p->fds.remove(static_cast<uint32_t>(fd))) return fd_errno(EBADF);
+        if (!p->fds.remove(static_cast<u32>(fd))) return fd_errno(EBADF);
     }
 
     /* 0.2.2.5 S3：仅在 f_count 完全归 1（本表项是最后引用）时调用可选
@@ -114,11 +115,11 @@ int vfs_fd_close(process* p, int fd)
     return release_ret;
 }
 
-uint32_t vfs_fd_close_all(process* p)
+u32 vfs_fd_close_all(process* p)
 {
     if (p == nullptr) return 0;
 
-    uint32_t closed = 0;
+    u32 closed = 0;
     for (;;) {
         file_t* file = nullptr;
         {
@@ -126,7 +127,7 @@ uint32_t vfs_fd_close_all(process* p)
             auto it = p->fds.begin();
             if (it == p->fds.end()) break;
 
-            const uint32_t fd = it->key;
+            const u32 fd = it->key;
             file = it->value;
             /* 树必须被完全排空：RBTree 没有析构函数，残留节点 = 泄漏。 */
             if (!p->fds.remove(fd)) break;

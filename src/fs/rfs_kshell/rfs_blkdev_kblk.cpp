@@ -9,6 +9,7 @@
  * 设备原生 detail 只有块层把 bio 分片成多片时才通过 pieces() 暴露；单片内联
  * 时没有公开读出路径，按 0 处理（不猜）。
  */
+#include "abi/base_types.h"
 #include "rfs_blkdev_kblk.h"
 
 namespace rfs_kshell {
@@ -30,17 +31,17 @@ blk::status map_status(kblk::status s)
     return blk::status::internal;
 }
 
-blk::result make_result(kblk::status st, uint16_t detail)
+blk::result make_result(kblk::status st, u16 detail)
 {
     return blk::result(map_status(st), detail);
 }
 
-uint16_t bio_detail(const kblk::bio& b)
+u16 bio_detail(const kblk::bio& b)
 {
-    const uint32_t n = b.piece_count();
+    const u32 n = b.piece_count();
     const kblk::piece* p = b.pieces();
     if (p == nullptr) return 0;
-    for (uint32_t i = 0; i < n; ++i) {
+    for (u32 i = 0; i < n; ++i) {
         if (p[i].st != kblk::status::ok) return p[i].detail;
     }
     return 0;
@@ -65,22 +66,22 @@ blk::device_kind kfs_blkdev::kind() const
                                    : blk::device_kind::partition;
 }
 
-uint32_t kfs_blkdev::logical_block_size() const
+u32 kfs_blkdev::logical_block_size() const
 {
     return win_.disk() ? win_.disk()->get_limits().logical_block_size : 0;
 }
 
-uint64_t kfs_blkdev::block_count() const
+u64 kfs_blkdev::block_count() const
 {
     return win_.nr_lbas();
 }
 
-uint32_t kfs_blkdev::dma_alignment() const
+u32 kfs_blkdev::dma_alignment() const
 {
     return win_.disk() ? win_.disk()->get_limits().dma_alignment : 0;
 }
 
-uint64_t kfs_blkdev::max_transfer_bytes() const
+u64 kfs_blkdev::max_transfer_bytes() const
 {
     return win_.disk() ? win_.disk()->get_limits().max_hw_bytes : 0;
 }
@@ -95,36 +96,36 @@ bool kfs_blkdev::discard_supported() const
     return win_.disk() && win_.disk()->get_limits().discard_supported;
 }
 
-blk::result kfs_blkdev::run_data(kblk::op o, uint64_t lba, uint64_t count,
-                                 uint64_t pa)
+blk::result kfs_blkdev::run_data(kblk::op o, u64 lba, u64 count,
+                                 u64 pa)
 {
-    const uint32_t lbs = logical_block_size();
+    const u32 lbs = logical_block_size();
     if (lbs == 0) return blk::result(blk::status::not_ready);
     if (count == 0) return blk::result(blk::status::ok);   // 合法空操作
     if (pa == 0) return blk::result(blk::status::bad_param);
-    if (count > (~(uint64_t)0) / (uint64_t)lbs) {
+    if (count > (~(u64)0) / (u64)lbs) {
         return blk::result(blk::status::bad_param);
     }
 
-    const uint64_t bytes = count * (uint64_t)lbs;
+    const u64 bytes = count * (u64)lbs;
     kblk::bio b(win_, o, lba, count, kblk::pbuf_t{pa, bytes});
     const kblk::status st = b.wait();
     return make_result(st, bio_detail(b));
 }
 
-blk::result kfs_blkdev::run_nodata(kblk::op o, uint64_t lba, uint64_t count)
+blk::result kfs_blkdev::run_nodata(kblk::op o, u64 lba, u64 count)
 {
     kblk::bio b(win_, o, lba, count);
     const kblk::status st = b.wait();
     return make_result(st, bio_detail(b));
 }
 
-blk::result kfs_blkdev::read(uint64_t lba, uint64_t count, uint64_t pa)
+blk::result kfs_blkdev::read(u64 lba, u64 count, u64 pa)
 {
     return run_data(kblk::op::read, lba, count, pa);
 }
 
-blk::result kfs_blkdev::write(uint64_t lba, uint64_t count, uint64_t pa)
+blk::result kfs_blkdev::write(u64 lba, u64 count, u64 pa)
 {
     return run_data(kblk::op::write, lba, count, pa);
 }
@@ -135,13 +136,13 @@ blk::result kfs_blkdev::flush()
     return run_nodata(kblk::op::flush, 0, 0);
 }
 
-blk::result kfs_blkdev::discard(uint64_t lba, uint64_t count)
+blk::result kfs_blkdev::discard(u64 lba, u64 count)
 {
     if (!discard_supported()) return blk::result(blk::status::unsupported);
     return run_nodata(kblk::op::discard, lba, count);
 }
 
-blk::result kfs_blkdev::write_zeroes(uint64_t lba, uint64_t count)
+blk::result kfs_blkdev::write_zeroes(u64 lba, u64 count)
 {
     if (!win_.disk() || !win_.disk()->get_limits().write_zeroes_supported) {
         return blk::result(blk::status::unsupported);

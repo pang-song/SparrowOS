@@ -6,6 +6,7 @@
 //   - 支持 %c %s %d %i %u %o %x %X %b(扩展) %p %% + flags(- + 空格 # 0)/width/precision/length；
 //   - 【不支持】float → 标记且不 va_arg（绝不碰 XMM/FPU）。
 // ════════════════════════════════════════════════════════════════
+#include "abi/base_types.h"
 #include "log/vprintkv2.h"
 
 namespace klog
@@ -19,25 +20,25 @@ namespace
 struct out_t
 {
     char*    buf;
-    uint64_t cap;   // 总容量（含 NUL 位）
-    uint64_t n;     // 已经/本该写出的字符数（不含 NUL）
+    u64 cap;   // 总容量（含 NUL 位）
+    u64 n;     // 已经/本该写出的字符数（不含 NUL）
 
     void put(char c)
     {
         if (buf && cap > 0 && n < cap - 1) buf[n] = c;
         ++n;
     }
-    void emit(const char* s, uint64_t len)
+    void emit(const char* s, u64 len)
     {
-        for (uint64_t i = 0; i < len; ++i) put(s[i]);
+        for (u64 i = 0; i < len; ++i) put(s[i]);
     }
 };
 
 // 数字转串（低位在前，返回长度）。base ∈ {2,8,10,16}。
-uint32_t u_to_base(uint64_t v, unsigned base, bool upper, char* tmp)
+u32 u_to_base(u64 v, unsigned base, bool upper, char* tmp)
 {
     const char* d = upper ? "0123456789ABCDEF" : "0123456789abcdef";
-    uint32_t i = 0;
+    u32 i = 0;
     if (v == 0) { tmp[i++] = '0'; return i; }   // caller 负责 precision-0 特殊处理
     while (v) { tmp[i++] = d[v % base]; v /= base; }
     return i;
@@ -58,18 +59,18 @@ struct int_fmt_t
     bool     is_signed = false;  // 有符号转换（d/i）
 };
 
-void fmt_num(out_t& o, uint64_t uval, bool neg, const int_fmt_t& f)
+void fmt_num(out_t& o, u64 uval, bool neg, const int_fmt_t& f)
 {
     char digs[72];
-    uint32_t dl = 0;
+    u32 dl = 0;
     // precision==0 且值为 0 → 空数字
     if (!(f.prec == 0 && uval == 0))
         dl = u_to_base(uval, f.base, f.upper, digs);
 
-    uint32_t prec_zeros = (f.prec > (int)dl) ? (uint32_t)(f.prec - (int)dl) : 0;
+    u32 prec_zeros = (f.prec > (int)dl) ? (u32)(f.prec - (int)dl) : 0;
 
     char pfx[4];
-    uint32_t pl = 0;
+    u32 pl = 0;
     if (f.is_signed)
     {
         if (neg)        pfx[pl++] = '-';
@@ -83,35 +84,35 @@ void fmt_num(out_t& o, uint64_t uval, bool neg, const int_fmt_t& f)
         else if (f.base == 8 && (dl == 0 || digs[dl - 1] != '0')) pfx[pl++] = '0';
     }
 
-    uint32_t body  = prec_zeros + dl;
-    uint32_t total = pl + body;
-    uint32_t pad   = (f.width > (int)total) ? (uint32_t)(f.width - total) : 0;
+    u32 body  = prec_zeros + dl;
+    u32 total = pl + body;
+    u32 pad   = (f.width > (int)total) ? (u32)(f.width - total) : 0;
 
     bool zero_pad = f.zero && !f.left && (f.prec < 0);   // 指定 precision 时 '0' 失效
 
-    if (!f.left && !zero_pad) { for (uint32_t i = 0; i < pad; ++i) o.put(' '); }
-    for (uint32_t i = 0; i < pl; ++i) o.put(pfx[i]);
-    if (!f.left && zero_pad) { for (uint32_t i = 0; i < pad; ++i) o.put('0'); }
-    for (uint32_t i = 0; i < prec_zeros; ++i) o.put('0');
-    for (uint32_t i = dl; i > 0; --i) o.put(digs[i - 1]);
-    if (f.left) { for (uint32_t i = 0; i < pad; ++i) o.put(' '); }
+    if (!f.left && !zero_pad) { for (u32 i = 0; i < pad; ++i) o.put(' '); }
+    for (u32 i = 0; i < pl; ++i) o.put(pfx[i]);
+    if (!f.left && zero_pad) { for (u32 i = 0; i < pad; ++i) o.put('0'); }
+    for (u32 i = 0; i < prec_zeros; ++i) o.put('0');
+    for (u32 i = dl; i > 0; --i) o.put(digs[i - 1]);
+    if (f.left) { for (u32 i = 0; i < pad; ++i) o.put(' '); }
 }
 
 void fmt_str(out_t& o, const char* s, int width, int prec, bool left)
 {
     if (!s) s = "(null)";
-    uint64_t len = 0;
+    u64 len = 0;
     while (s[len]) ++len;
-    if (prec >= 0 && len > (uint64_t)prec) len = (uint64_t)prec;
-    uint32_t pad = (width > (int)len) ? (uint32_t)(width - (int)len) : 0;
-    if (!left) { for (uint32_t i = 0; i < pad; ++i) o.put(' '); }
+    if (prec >= 0 && len > (u64)prec) len = (u64)prec;
+    u32 pad = (width > (int)len) ? (u32)(width - (int)len) : 0;
+    if (!left) { for (u32 i = 0; i < pad; ++i) o.put(' '); }
     o.emit(s, len);
-    if (left)  { for (uint32_t i = 0; i < pad; ++i) o.put(' '); }
+    if (left)  { for (u32 i = 0; i < pad; ++i) o.put(' '); }
 }
 
-struct format_result_t { uint64_t written; uint64_t total; bool overflow; };
+struct format_result_t { u64 written; u64 total; bool overflow; };
 
-format_result_t format_core(char* out, uint64_t cap, const char* fmt, va_list ap)
+format_result_t format_core(char* out, u64 cap, const char* fmt, va_list ap)
 {
     out_t o{out, cap, 0};
     if (!fmt) { if (out && cap > 0) out[0] = '\0'; return {0, 0, false}; }
@@ -170,18 +171,18 @@ format_result_t format_core(char* out, uint64_t cap, const char* fmt, va_list ap
             case 'd':
             case 'i':
             {
-                int64_t sv = (len_mod == 1) ? va_arg(ap, long long)
-                                            : (int64_t)va_arg(ap, int);
+                i64 sv = (len_mod == 1) ? va_arg(ap, long long)
+                                            : (i64)va_arg(ap, int);
                 bool neg = sv < 0;
-                uint64_t uv = neg ? (uint64_t)(-(sv + 1)) + 1 : (uint64_t)sv;  // 防 INT64_MIN
+                u64 uv = neg ? (u64)(-(sv + 1)) + 1 : (u64)sv;  // 防 INT64_MIN
                 f.is_signed = true; f.base = 10; f.upper = false;
                 fmt_num(o, uv, neg, f);
                 break;
             }
             case 'u':
             {
-                uint64_t uv = (len_mod == 1) ? va_arg(ap, unsigned long long)
-                                             : (uint64_t)va_arg(ap, unsigned int);
+                u64 uv = (len_mod == 1) ? va_arg(ap, unsigned long long)
+                                             : (u64)va_arg(ap, unsigned int);
                 f.base = 10;
                 fmt_num(o, uv, false, f);
                 break;
@@ -189,31 +190,31 @@ format_result_t format_core(char* out, uint64_t cap, const char* fmt, va_list ap
             case 'x':
             case 'X':
             {
-                uint64_t uv = (len_mod == 1) ? va_arg(ap, unsigned long long)
-                                             : (uint64_t)va_arg(ap, unsigned int);
+                u64 uv = (len_mod == 1) ? va_arg(ap, unsigned long long)
+                                             : (u64)va_arg(ap, unsigned int);
                 f.base = 16; f.upper = (c == 'X');
                 fmt_num(o, uv, false, f);
                 break;
             }
             case 'o':
             {
-                uint64_t uv = (len_mod == 1) ? va_arg(ap, unsigned long long)
-                                             : (uint64_t)va_arg(ap, unsigned int);
+                u64 uv = (len_mod == 1) ? va_arg(ap, unsigned long long)
+                                             : (u64)va_arg(ap, unsigned int);
                 f.base = 8;
                 fmt_num(o, uv, false, f);
                 break;
             }
             case 'b':   // 扩展：二进制
             {
-                uint64_t uv = (len_mod == 1) ? va_arg(ap, unsigned long long)
-                                             : (uint64_t)va_arg(ap, unsigned int);
+                u64 uv = (len_mod == 1) ? va_arg(ap, unsigned long long)
+                                             : (u64)va_arg(ap, unsigned int);
                 f.base = 2;
                 fmt_num(o, uv, false, f);
                 break;
             }
             case 'p':   // 指针：0x + hex
             {
-                uint64_t uv = (uint64_t)(uintptr_t)va_arg(ap, void*);
+                u64 uv = (u64)(uintptr_t)va_arg(ap, void*);
                 f.base = 16; f.upper = false; f.alt = true; f.zero = f.zero && (f.prec < 0);
                 fmt_num(o, uv, false, f);
                 break;
@@ -221,10 +222,10 @@ format_result_t format_core(char* out, uint64_t cap, const char* fmt, va_list ap
             case 'c':
             {
                 char ch = (char)va_arg(ap, int);
-                uint32_t pad = (f.width > 1) ? (uint32_t)(f.width - 1) : 0;
-                if (!f.left) { for (uint32_t i = 0; i < pad; ++i) o.put(' '); }
+                u32 pad = (f.width > 1) ? (u32)(f.width - 1) : 0;
+                if (!f.left) { for (u32 i = 0; i < pad; ++i) o.put(' '); }
                 o.put(ch);
-                if (f.left)  { for (uint32_t i = 0; i < pad; ++i) o.put(' '); }
+                if (f.left)  { for (u32 i = 0; i < pad; ++i) o.put(' '); }
                 break;
             }
             case 's':
@@ -255,7 +256,7 @@ format_result_t format_core(char* out, uint64_t cap, const char* fmt, va_list ap
         }
     }
 
-    uint64_t written = 0;
+    u64 written = 0;
     bool overflow = (o.n > 0);
     if (out && cap > 0)
     {
@@ -268,21 +269,21 @@ format_result_t format_core(char* out, uint64_t cap, const char* fmt, va_list ap
 
 }  // anonymous namespace
 
-uint64_t vprintkv2(const char* fmt, va_list ap, void* out_buff, uint32_t max_limit)
+u64 vprintkv2(const char* fmt, va_list ap, void* out_buff, u32 max_limit)
 {
-    format_result_t r = format_core((char*)out_buff, (uint64_t)max_limit, fmt, ap);
-    uint64_t packed = (r.written & 0xFFFFFFFFull);
+    format_result_t r = format_core((char*)out_buff, (u64)max_limit, fmt, ap);
+    u64 packed = (r.written & 0xFFFFFFFFull);
     if (r.overflow) packed |= (1ull << 63);
     return packed;
 }
 
-uint32_t format_to(char* out, uint32_t cap, const char* fmt, ...)
+u32 format_to(char* out, u32 cap, const char* fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    uint64_t packed = vprintkv2(fmt, ap, out, cap);
+    u64 packed = vprintkv2(fmt, ap, out, cap);
     va_end(ap);
-    return static_cast<uint32_t>(packed & 0xFFFFFFFFull);
+    return static_cast<u32>(packed & 0xFFFFFFFFull);
 }
 
 }  // namespace klog

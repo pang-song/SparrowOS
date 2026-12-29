@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "firmware/gSTResloveAPIs.h"
 #include "memory/memory_base.h"
 #include "memory/AddresSpace.h"
@@ -13,7 +14,7 @@ int acpimgr_t::Init(phyaddr_t xsdt_pa)
 {
     // ---- 1. 从 phymem_segments 中找到包含 XSDT 的 ACPI 段 ----
     phymem_segment* acpi_seg = nullptr;
-    for (uint64_t i = 0; i < phymem_segments_count; i++) {
+    for (u64 i = 0; i < phymem_segments_count; i++) {
         phymem_segment& seg = phymem_segments[i];
         if (xsdt_pa >= seg.start && xsdt_pa < seg.start + seg.size) {
             acpi_seg = &seg;
@@ -36,30 +37,30 @@ int acpimgr_t::Init(phyaddr_t xsdt_pa)
     }
 
     // ---- 3. 通过映射后的 VA 访问 XSDT，计算各表偏移 ----
-    uint64_t xsdt_off = xsdt_pa - acpi_seg_pbase;
+    u64 xsdt_off = xsdt_pa - acpi_seg_pbase;
     XSDT_OFFSET       = xsdt_off;
 
     XSDT_Table* vXSDT = (XSDT_Table*)(acpi_seg_vbase + xsdt_off);
-    xsdt_entry_count  = (vXSDT->Header.Length - sizeof(ACPI_Table_Header)) / sizeof(uint64_t);
+    xsdt_entry_count  = (vXSDT->Header.Length - sizeof(ACPI_Table_Header)) / sizeof(u64);
 
-    for (uint32_t i = 0; i < xsdt_entry_count; i++) {
+    for (u32 i = 0; i < xsdt_entry_count; i++) {
         phyaddr_t entry_pa = vXSDT->Entry[i];
         if (entry_pa == 0) continue;
 
-        uint64_t entry_off = entry_pa - acpi_seg_pbase;
+        u64 entry_off = entry_pa - acpi_seg_pbase;
         if (entry_off >= acpi_seg_size) {
             // 表不在本段内，跳过（设计上所有 ACPI 表应在同一段）
             init_printk("[ACPI] table %u outside segment, skip", (unsigned)i);
             continue;
         }
 
-        uint32_t sig = *(uint32_t*)(acpi_seg_vbase + entry_off);
+        u32 sig = *(u32*)(acpi_seg_vbase + entry_off);
         switch (sig) {
         case FADT_SIGNATURE_UINT32:
             FADT_OFFSET = entry_off;
             {
                 FADT_Table* vFADT = (FADT_Table*)(acpi_seg_vbase + entry_off);
-                DSDT_OFFSET = (uint64_t)vFADT->Dsdt - acpi_seg_pbase;
+                DSDT_OFFSET = (u64)vFADT->Dsdt - acpi_seg_pbase;
             }
             break;
         case FACS_SIGNATURE_UINT32:
@@ -81,7 +82,7 @@ int acpimgr_t::Init(phyaddr_t xsdt_pa)
             // SSDT 或其他表：全局 offset 数组记录
             for (int j = 0; j < 40; j++) {
                 if (vSSDT_OFFSET[j] == 0) {
-                    vSSDT_OFFSET[j] = (uint32_t)entry_off;
+                    vSSDT_OFFSET[j] = (u32)entry_off;
                     break;
                 }
             }
@@ -99,7 +100,7 @@ void* acpimgr_t::get_acpi_table(const char* signature)
 {
     if (!acpi_seg_vbase) return nullptr;
 
-    uint32_t sig = *(uint32_t*)signature;
+    u32 sig = *(u32*)signature;
     switch (sig) {
     case XSDT_SIGNATURE_UINT32: return (void*)(acpi_seg_vbase + XSDT_OFFSET);
     case FADT_SIGNATURE_UINT32: return (void*)(acpi_seg_vbase + FADT_OFFSET);
@@ -112,12 +113,12 @@ void* acpimgr_t::get_acpi_table(const char* signature)
     default:
         // SSDT 或其他表：XSDT 中查找
         XSDT_Table* vXSDT = (XSDT_Table*)(acpi_seg_vbase + XSDT_OFFSET);
-        for (uint32_t i = 0; i < xsdt_entry_count; i++) {
+        for (u32 i = 0; i < xsdt_entry_count; i++) {
             phyaddr_t entry_pa = vXSDT->Entry[i];
             if (entry_pa == 0) continue;
-            uint64_t off = entry_pa - acpi_seg_pbase;
+            u64 off = entry_pa - acpi_seg_pbase;
             if (off >= acpi_seg_size) continue;
-            if (*(uint32_t*)(acpi_seg_vbase + off) == sig)
+            if (*(u32*)(acpi_seg_vbase + off) == sig)
                 return (void*)(acpi_seg_vbase + off);
         }
         break;

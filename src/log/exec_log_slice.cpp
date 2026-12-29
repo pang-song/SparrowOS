@@ -12,6 +12,7 @@
 //   · ::operator new / ::operator delete（内核 out_surfaces.cpp / init_heap_v3.cpp 提供）
 // 无锁、无 STL、无 I/O。
 // ════════════════════════════════════════════════════════════════
+#include "abi/base_types.h"
 #include "log/exec_log_slice.h"
 #include "log/vprintkv2.h"   // klog::vprintkv2 / klog::LOG_LINE_MAX
 
@@ -21,11 +22,11 @@
 namespace
 {
 // 手写字节拷贝：freestanding（不引 glibc memcpy），与环模块同款。
-inline void slice_copy(void* dst, const void* src, uint64_t n)
+inline void slice_copy(void* dst, const void* src, u64 n)
 {
-    uint8_t*       d = (uint8_t*)dst;
-    const uint8_t* s = (const uint8_t*)src;
-    for (uint64_t i = 0; i < n; ++i) d[i] = s[i];
+    u8*       d = (u8*)dst;
+    const u8* s = (const u8*)src;
+    for (u64 i = 0; i < n; ++i) d[i] = s[i];
 }
 }  // namespace
 
@@ -49,7 +50,7 @@ exec_log_slice::~exec_log_slice()
 }
 
 // ——— reset：清空链表 + 重置 seq 基准（每条命令执行前由所有者调用）———
-void exec_log_slice::reset(uint64_t base_record_count)
+void exec_log_slice::reset(u64 base_record_count)
 {
     node* p = head_;
     while (p)
@@ -76,21 +77,21 @@ void exec_log_slice::print(klog::level_t level, const char* fmt, ...)
 
     va_list ap;
     va_start(ap, fmt);
-    uint64_t r = klog::vprintkv2(fmt, ap, buf, klog::LOG_LINE_MAX);
+    u64 r = klog::vprintkv2(fmt, ap, buf, klog::LOG_LINE_MAX);
     va_end(ap);
 
-    uint32_t n   = (uint32_t)(r & 0xFFFFFFFFu);   // 实写字节（不含结尾 NUL）
+    u32 n   = (u32)(r & 0xFFFFFFFFu);   // 实写字节（不含结尾 NUL）
     bool     ovf = (r >> 63) & 1u;                 // 截断标志
 
-    uint32_t stored = n;
+    u32 stored = n;
     if (ovf)
     {
         static const char MK[] = "...[truncated]";
-        const uint32_t mk = (uint32_t)(sizeof(MK) - 1);
+        const u32 mk = (u32)(sizeof(MK) - 1);
         if (klog::LOG_LINE_MAX > mk + 1)
         {
             stored = klog::LOG_LINE_MAX - 1 - mk;
-            for (uint32_t i = 0; i < mk; ++i) buf[stored + i] = MK[i];
+            for (u32 i = 0; i < mk; ++i) buf[stored + i] = MK[i];
             stored += mk;
             buf[stored] = '\0';
         }
@@ -100,9 +101,9 @@ void exec_log_slice::print(klog::level_t level, const char* fmt, ...)
     node* nd = static_cast<node*>(::operator new(sizeof(node) + stored));
     nd->next       = nullptr;
     nd->ts_us      = now_ts_us();
-    nd->record_seq = (uint32_t)(seq_base_ + count_ + 1);   // 与持久层 record_add 同口径
-    nd->len        = (uint16_t)stored;
-    nd->level      = (uint8_t)level;
+    nd->record_seq = (u32)(seq_base_ + count_ + 1);   // 与持久层 record_add 同口径
+    nd->len        = (u16)stored;
+    nd->level      = (u8)level;
     nd->_rsv       = 0;
     if (stored > 0) slice_copy(nd->body, buf, stored);
 

@@ -9,6 +9,7 @@
  * 然后 task_lock 置 ready + 目标核 sched_lock 入 ready_queue。
  * ════════════════════════════════════════════════════════════════════════ */
 
+#include "abi/base_types.h"
 #include <cerrno>
 #include "Scheduler/kthread_abi.h"
 #include "Scheduler/per_processor_scheduler.h"
@@ -26,7 +27,7 @@
 
 // v0.0.0：把 task 初始化成 ring3 用户执行流。
 // 用户上下文只填 GPRs + iret 帧；FPU / FS / GS / DR 一律不碰（0.1 起再解禁）。
-int user_task_init(task* t, process* p, uint64_t entry, uint64_t stack_top)
+int user_task_init(task* t, process* p, u64 entry, u64 stack_top)
 {
     if (t == nullptr) return -EINVAL;
     if (p == nullptr || p->as == nullptr) return -EINVAL;
@@ -49,16 +50,16 @@ int user_task_init(task* t, process* p, uint64_t entry, uint64_t stack_top)
     if (fred_support_catch_bit) {
         /* FRED 路径：eretu 读 fred_complex。CS/SS 仍是 ring3 选择子。 */
         u->xtd_ctx.core_ctx.fred.rip    = entry;
-        u->xtd_ctx.core_ctx.fred.cs     = (uint64_t(U_cs_idx) << 3) | 3;
+        u->xtd_ctx.core_ctx.fred.cs     = (u64(U_cs_idx) << 3) | 3;
         u->xtd_ctx.core_ctx.fred.rflags = INIT_DEFAULT_RFLAGS;
         u->xtd_ctx.core_ctx.fred.rsp    = stack_top;
-        u->xtd_ctx.core_ctx.fred.ss     = (uint64_t(U_ds_ss_idx) << 3) | 3;
+        u->xtd_ctx.core_ctx.fred.ss     = (u64(U_ds_ss_idx) << 3) | 3;
     } else {
         u->xtd_ctx.core_ctx.idtctx.iret.rip    = entry;
-        u->xtd_ctx.core_ctx.idtctx.iret.cs     = (uint64_t(U_cs_idx) << 3) | 3;
+        u->xtd_ctx.core_ctx.idtctx.iret.cs     = (u64(U_cs_idx) << 3) | 3;
         u->xtd_ctx.core_ctx.idtctx.iret.rflags = INIT_DEFAULT_RFLAGS;
         u->xtd_ctx.core_ctx.idtctx.iret.rsp    = stack_top;
-        u->xtd_ctx.core_ctx.idtctx.iret.ss     = (uint64_t(U_ds_ss_idx) << 3) | 3;
+        u->xtd_ctx.core_ctx.idtctx.iret.ss     = (u64(U_ds_ss_idx) << 3) | 3;
     }
     u->as = p->as;
     u->proc = p;
@@ -112,17 +113,17 @@ void task_build_user_entry_frame(task* t, const sparrow_thread_ctx* u,
 
     if (fred_mode) {
         f.core_ctx.fred.rip    = u->rip;
-        f.core_ctx.fred.cs     = (uint64_t(U_cs_idx) << 3) | 3;
+        f.core_ctx.fred.cs     = (u64(U_cs_idx) << 3) | 3;
         f.core_ctx.fred.rflags = INIT_DEFAULT_RFLAGS;
         f.core_ctx.fred.rsp    = u->rsp;
-        f.core_ctx.fred.ss     = (uint64_t(U_ds_ss_idx) << 3) | 3;
+        f.core_ctx.fred.ss     = (u64(U_ds_ss_idx) << 3) | 3;
     } else {
         f.core_ctx.idtctx.num.vec          = x86_softinterrupt_abi::USER_ABI_ENTER;
         f.core_ctx.idtctx.iret.rip         = u->rip;
-        f.core_ctx.idtctx.iret.cs          = (uint64_t(U_cs_idx) << 3) | 3;
+        f.core_ctx.idtctx.iret.cs          = (u64(U_cs_idx) << 3) | 3;
         f.core_ctx.idtctx.iret.rflags      = INIT_DEFAULT_RFLAGS;
         f.core_ctx.idtctx.iret.rsp         = u->rsp;
-        f.core_ctx.idtctx.iret.ss          = (uint64_t(U_ds_ss_idx) << 3) | 3;
+        f.core_ctx.idtctx.iret.ss          = (u64(U_ds_ss_idx) << 3) | 3;
     }
 
     t->uctx->fs_base    = u->fs_base;
@@ -131,7 +132,7 @@ void task_build_user_entry_frame(task* t, const sparrow_thread_ctx* u,
     t->uctx->xsave_size = 0;
 }
 
-int user_task_launch(task* t, uint32_t pid, bool kick_immediate)
+int user_task_launch(task* t, u32 pid, bool kick_immediate)
 {
     if (t == nullptr || t->get_tid() == INVALID_TID) return -EINVAL;
     // 身份必须已声明（fail-safe：漏写身份的线程不发布）。必须在 set_ready 发布点之前。
@@ -139,7 +140,7 @@ int user_task_launch(task* t, uint32_t pid, bool kick_immediate)
     if (t->choose != task::ctx_choose::u_ctx) return -EINVAL;
     if (t->uctx == nullptr) return -EINVAL;
 
-    uint64_t rip = 0, rsp = 0, cs = 0;
+    u64 rip = 0, rsp = 0, cs = 0;
     if (fred_support_catch_bit) {
         rip = t->uctx->xtd_ctx.core_ctx.fred.rip;
         rsp = t->uctx->xtd_ctx.core_ctx.fred.rsp;

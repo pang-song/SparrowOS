@@ -38,7 +38,7 @@
  *     并把帧长（**含 4 B FCS**）填进低 14 位。软件归还时按
  *     `opts2 → 屏障 → opts1` 的顺序恢复。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <stddef.h>
 
 namespace r8169_abi {
@@ -50,16 +50,16 @@ namespace desc {
 
 /// TX 描述符。`opts1` 低位是片段长度，高位是 OWN/EOR/FS/LS 与 offload 位。
 struct tx_desc {
-    uint32_t opts1;  ///< bit31 OWN | bit30 EOR | bit29 FS | bit28 LS | 低 16 位长度
-    uint32_t opts2;  ///< VLAN / checksum offload / MSS
-    uint64_t addr;   ///< 数据缓冲物理地址
+    u32 opts1;  ///< bit31 OWN | bit30 EOR | bit29 FS | bit28 LS | 低 16 位长度
+    u32 opts2;  ///< VLAN / checksum offload / MSS
+    u64 addr;   ///< 数据缓冲物理地址
 };
 
 /// RX 描述符。`opts1` 低位是缓冲大小（软件写）/ 帧长（MAC 写）。
 struct rx_desc {
-    uint32_t opts1;  ///< bit31 OWN | 低 14 位 = 缓冲大小 / 帧长（含 FCS）
-    uint32_t opts2;  ///< 802.1Q 标签 / checksum 结果
-    uint64_t addr;   ///< 接收缓冲物理地址
+    u32 opts1;  ///< bit31 OWN | 低 14 位 = 缓冲大小 / 帧长（含 FCS）
+    u32 opts2;  ///< 802.1Q 标签 / checksum 结果
+    u64 addr;   ///< 接收缓冲物理地址
 };
 
 static_assert(sizeof(tx_desc) == 16, "r8169 TX 描述符必须是 16 字节");
@@ -74,42 +74,42 @@ static_assert(offsetof(rx_desc, addr) == 8, "rx_desc.addr");
 // ════════════════════════════════════════════════════════════════
 // opts1 第一 dword 通用位（enum rtl_desc_bit）
 // ════════════════════════════════════════════════════════════════
-inline constexpr uint32_t DescOwn   = (1u << 31); // 描述符归 NIC 所有
-inline constexpr uint32_t RingEnd   = (1u << 30); // 环的最后一个（EOR）
-inline constexpr uint32_t FirstFrag = (1u << 29); // 帧的第一个片段（FS）
-inline constexpr uint32_t LastFrag  = (1u << 28); // 帧的最后一个片段（LS）
+inline constexpr u32 DescOwn   = (1u << 31); // 描述符归 NIC 所有
+inline constexpr u32 RingEnd   = (1u << 30); // 环的最后一个（EOR）
+inline constexpr u32 FirstFrag = (1u << 29); // 帧的第一个片段（FS）
+inline constexpr u32 LastFrag  = (1u << 28); // 帧的最后一个片段（LS）
 
 /// opts1 低 14 位在 RX 完成时是帧长（含 4 B FCS）；TX 完成时是发送长度。
-inline constexpr uint32_t DESC_LEN_MASK = 0x3fffu;
+inline constexpr u32 DESC_LEN_MASK = 0x3fffu;
 
 // ════════════════════════════════════════════════════════════════
 // TX opts2 / opts1 的 offload 位（代际两套）
 // ════════════════════════════════════════════════════════════════
 
 // 通用（enum rtl_tx_desc_bit）：opts2 的 bit17 = 插 VLAN 标签
-inline constexpr uint32_t TxVlanTag = (1u << 17);
+inline constexpr u32 TxVlanTag = (1u << 17);
 // 通用：opts1 的 bit27 = Large Send Offload，MSS 在低 11 位
-inline constexpr uint32_t TD_LSO     = (1u << 27);
-inline constexpr uint32_t TD_MSS_MAX = 0x07ffu;
+inline constexpr u32 TD_LSO     = (1u << 27);
+inline constexpr u32 TD_MSS_MAX = 0x07ffu;
 
 // 第一代（enum rtl_tx_desc_bit_0）：8169 / 8168b / 810x（8102e 除外）
-inline constexpr uint32_t TD0_MSS_SHIFT = 16;        // MSS 位置（11 位）
-inline constexpr uint32_t TD0_TCP_CS    = (1u << 16);
-inline constexpr uint32_t TD0_UDP_CS    = (1u << 17);
-inline constexpr uint32_t TD0_IP_CS     = (1u << 18);
+inline constexpr u32 TD0_MSS_SHIFT = 16;        // MSS 位置（11 位）
+inline constexpr u32 TD0_TCP_CS    = (1u << 16);
+inline constexpr u32 TD0_UDP_CS    = (1u << 17);
+inline constexpr u32 TD0_IP_CS     = (1u << 18);
 
 // 第二代（enum rtl_tx_desc_bit_1）：8102e / 8168c 及以后
-inline constexpr uint32_t TD1_GTSENV4   = (1u << 26); // IPv4 Giant Send
-inline constexpr uint32_t TD1_GTSENV6   = (1u << 25); // IPv6 Giant Send
-inline constexpr uint32_t GTTCPHO_SHIFT = 18;
-inline constexpr uint32_t GTTCPHO_MAX   = 0x7f;
-inline constexpr uint32_t TCPHO_SHIFT   = 18;
-inline constexpr uint32_t TCPHO_MAX     = 0x3ff;
-inline constexpr uint32_t TD1_MSS_SHIFT = 18;         // MSS 位置（11 位）
-inline constexpr uint32_t TD1_IPv6_CS   = (1u << 28);
-inline constexpr uint32_t TD1_IPv4_CS   = (1u << 29);
-inline constexpr uint32_t TD1_TCP_CS    = (1u << 30);
-inline constexpr uint32_t TD1_UDP_CS    = (1u << 31);
+inline constexpr u32 TD1_GTSENV4   = (1u << 26); // IPv4 Giant Send
+inline constexpr u32 TD1_GTSENV6   = (1u << 25); // IPv6 Giant Send
+inline constexpr u32 GTTCPHO_SHIFT = 18;
+inline constexpr u32 GTTCPHO_MAX   = 0x7f;
+inline constexpr u32 TCPHO_SHIFT   = 18;
+inline constexpr u32 TCPHO_MAX     = 0x3ff;
+inline constexpr u32 TD1_MSS_SHIFT = 18;         // MSS 位置（11 位）
+inline constexpr u32 TD1_IPv6_CS   = (1u << 28);
+inline constexpr u32 TD1_IPv4_CS   = (1u << 29);
+inline constexpr u32 TD1_TCP_CS    = (1u << 30);
+inline constexpr u32 TD1_UDP_CS    = (1u << 31);
 
 // ════════════════════════════════════════════════════════════════
 // RX 完成状态：dword0（opts1）的高位
@@ -117,27 +117,27 @@ inline constexpr uint32_t TD1_UDP_CS    = (1u << 31);
 //   注意：PID/IPF/UDPF/TCPF 在 **dword0**，不在 dword1；dword1 只有
 //   TAVA（bit16，VLAN 标签可用）与 VLAN tag id（低 12 位）。
 // ════════════════════════════════════════════════════════════════
-inline constexpr uint32_t RxMAR  = (1u << 27); // 组播地址包
-inline constexpr uint32_t RxPAM  = (1u << 26); // 物理地址匹配
-inline constexpr uint32_t RxBAR  = (1u << 25); // 广播地址包
-inline constexpr uint32_t RxRWT  = (1u << 22); // Receive Watchdog Timeout（>8192 B）
-inline constexpr uint32_t RxRES  = (1u << 21); // Receive Error Summary（CRC/RUNT/RWT/FAE）
-inline constexpr uint32_t RxRUNT = (1u << 20); // Runt packet（<64 B）
-inline constexpr uint32_t RxCRC  = (1u << 19); // CRC error
-inline constexpr uint32_t PID1   = (1u << 18); // 协议 ID bit1
-inline constexpr uint32_t PID0   = (1u << 17); // 协议 ID bit0
-inline constexpr uint32_t IPFail = (1u << 16); // IP checksum 失败
-inline constexpr uint32_t UDPFail = (1u << 15); // UDP checksum 失败
-inline constexpr uint32_t TCPFail = (1u << 14); // TCP checksum 失败
-inline constexpr uint32_t RxProtoUDP  = (PID1);
-inline constexpr uint32_t RxProtoTCP  = (PID0);
-inline constexpr uint32_t RxProtoIP   = (PID1 | PID0);
-inline constexpr uint32_t RxProtoMask = RxProtoIP;
-inline constexpr uint32_t RxCSFailMask = (IPFail | UDPFail | TCPFail);
+inline constexpr u32 RxMAR  = (1u << 27); // 组播地址包
+inline constexpr u32 RxPAM  = (1u << 26); // 物理地址匹配
+inline constexpr u32 RxBAR  = (1u << 25); // 广播地址包
+inline constexpr u32 RxRWT  = (1u << 22); // Receive Watchdog Timeout（>8192 B）
+inline constexpr u32 RxRES  = (1u << 21); // Receive Error Summary（CRC/RUNT/RWT/FAE）
+inline constexpr u32 RxRUNT = (1u << 20); // Runt packet（<64 B）
+inline constexpr u32 RxCRC  = (1u << 19); // CRC error
+inline constexpr u32 PID1   = (1u << 18); // 协议 ID bit1
+inline constexpr u32 PID0   = (1u << 17); // 协议 ID bit0
+inline constexpr u32 IPFail = (1u << 16); // IP checksum 失败
+inline constexpr u32 UDPFail = (1u << 15); // UDP checksum 失败
+inline constexpr u32 TCPFail = (1u << 14); // TCP checksum 失败
+inline constexpr u32 RxProtoUDP  = (PID1);
+inline constexpr u32 RxProtoTCP  = (PID0);
+inline constexpr u32 RxProtoIP   = (PID1 | PID0);
+inline constexpr u32 RxProtoMask = RxProtoIP;
+inline constexpr u32 RxCSFailMask = (IPFail | UDPFail | TCPFail);
 
 // dword1（opts2）：bit16 = TAVA，低 12 位 = VLAN tag id
-inline constexpr uint32_t RxVlanTag    = (1u << 16); // Tag Available
-inline constexpr uint32_t RxVlanIdMask = 0x0fffu;
+inline constexpr u32 RxVlanTag    = (1u << 16); // Tag Available
+inline constexpr u32 RxVlanIdMask = 0x0fffu;
 
 static_assert(DescOwn == 0x80000000u, "desc.OWN");
 static_assert(RingEnd == 0x40000000u, "desc.EOR");

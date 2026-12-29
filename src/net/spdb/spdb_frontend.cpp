@@ -17,6 +17,7 @@
  *   · 前端不调 `dev->rx_stop()`（RX 生命周期归 online/offline），只
  *     `spdb_rx_slot_stop()` 注销 sink。
  */
+#include "abi/base_types.h"
 #include "net/spdb/spdb_frontend.h"
 
 #include "abi/src_loc.h"
@@ -36,59 +37,59 @@
 namespace {
 
 // ── subtype（与 spdb_frame_common.h 的占号表一致）────────────────
-constexpr uint16_t kSubCmd        = 1;
-constexpr uint16_t kSubLog        = 2;
-constexpr uint16_t kSubRunEnd     = 3;
-constexpr uint16_t kSubConfirmReq = 4;
-constexpr uint16_t kSubConfirmRsp = 5;
-constexpr uint16_t kSubBye        = 7;
-constexpr uint16_t kSubHello      = 8;
-constexpr uint16_t kSubBusy       = 10;
-constexpr uint16_t kSubRunBegin   = 11;
+constexpr u16 kSubCmd        = 1;
+constexpr u16 kSubLog        = 2;
+constexpr u16 kSubRunEnd     = 3;
+constexpr u16 kSubConfirmReq = 4;
+constexpr u16 kSubConfirmRsp = 5;
+constexpr u16 kSubBye        = 7;
+constexpr u16 kSubHello      = 8;
+constexpr u16 kSubBusy       = 10;
+constexpr u16 kSubRunBegin   = 11;
 
-constexpr uint16_t kEthTypeSpdb   = 0x88B5;
-constexpr uint16_t kEthHeaderLen  = 14;
-constexpr uint16_t kCommonHeadLen = 8;
+constexpr u16 kEthTypeSpdb   = 0x88B5;
+constexpr u16 kEthHeaderLen  = 14;
+constexpr u16 kCommonHeadLen = 8;
 
 // TX 页：9014 B 向上取整到页；FreePagesAllocator 的返回值天然物理连续。
-constexpr uint64_t kTxBytes = ((static_cast<uint64_t>(kSpdbMaxL2) + 4095u) / 4096u) * 4096u;
+constexpr u64 kTxBytes = ((static_cast<u64>(kSpdbMaxL2) + 4095u) / 4096u) * 4096u;
 
 // 单条记录正文上限（与 exec_log_slice / LOG_LINE_MAX 同口径）。
-constexpr uint16_t kLogBodyMax = 1024;
+constexpr u16 kLogBodyMax = 1024;
 
-inline void wr16(uint8_t* p, uint16_t v)
+inline void wr16(u8* p, u16 v)
 {
-    p[0] = static_cast<uint8_t>(v & 0xFFu);
-    p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    p[0] = static_cast<u8>(v & 0xFFu);
+    p[1] = static_cast<u8>((v >> 8) & 0xFFu);
 }
 
-inline void wr32(uint8_t* p, uint32_t v)
+inline void wr32(u8* p, u32 v)
 {
-    p[0] = static_cast<uint8_t>(v & 0xFFu);
-    p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
-    p[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
-    p[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+    p[0] = static_cast<u8>(v & 0xFFu);
+    p[1] = static_cast<u8>((v >> 8) & 0xFFu);
+    p[2] = static_cast<u8>((v >> 16) & 0xFFu);
+    p[3] = static_cast<u8>((v >> 24) & 0xFFu);
 }
 
-inline void wr64(uint8_t* p, uint64_t v)
+inline void wr64(u8* p, u64 v)
 {
-    wr32(p, static_cast<uint32_t>(v & 0xFFFFFFFFull));
-    wr32(p + 4, static_cast<uint32_t>(v >> 32));
+    wr32(p, static_cast<u32>(v & 0xFFFFFFFFull));
+    wr32(p + 4, static_cast<u32>(v >> 32));
 }
 
-uint32_t rdtsc_low()
+u32 rdtsc_low()
 {
-    uint32_t lo = 0, hi = 0;
+    u32 lo = 0, hi = 0;
     __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
     return lo ^ (hi * 2654435761u);
 }
 
-uint64_t now_mono_us()
+u64 now_mono_us()
 {
     return ktime::get_microsecond_stamp();
 }
 
-uint64_t now_epoch_ms()
+u64 now_epoch_ms()
 {
     const macro_tm t = ktime::GetTime_in_os();
     if (t.year < 1970)
@@ -96,11 +97,11 @@ uint64_t now_epoch_ms()
     return macro_tm_to_epoch_sec(&t) * 1000ull;
 }
 
-uint32_t bounded_len(const char* s, uint32_t cap)
+u32 bounded_len(const char* s, u32 cap)
 {
     if (s == nullptr)
         return 0;
-    uint32_t n = 0;
+    u32 n = 0;
     while (n < cap && s[n] != '\0')
         ++n;
     return n;
@@ -110,7 +111,7 @@ bool streq(const char* a, const char* b)
 {
     if (a == nullptr || b == nullptr)
         return false;
-    uint32_t i = 0;
+    u32 i = 0;
     while (a[i] != '\0' && b[i] != '\0') {
         if (a[i] != b[i])
             return false;
@@ -119,13 +120,13 @@ bool streq(const char* a, const char* b)
     return a[i] == '\0' && b[i] == '\0';
 }
 
-bool parse_mac(const char* text, uint8_t out[6])
+bool parse_mac(const char* text, u8 out[6])
 {
     if (text == nullptr)
         return false;
-    uint8_t mac[6] = {0};
-    for (uint32_t i = 0; i < 6; ++i) {
-        const uint32_t base = i * 3;
+    u8 mac[6] = {0};
+    for (u32 i = 0; i < 6; ++i) {
+        const u32 base = i * 3;
         if (text[base] == '\0' || text[base + 1] == '\0')
             return false;
         auto hex = [](char c) -> int {
@@ -138,7 +139,7 @@ bool parse_mac(const char* text, uint8_t out[6])
         const int lo = hex(text[base + 1]);
         if (hi < 0 || lo < 0)
             return false;
-        mac[i] = static_cast<uint8_t>((hi << 4) | lo);
+        mac[i] = static_cast<u8>((hi << 4) | lo);
         if (i < 5) {
             if (text[base + 2] != ':')
                 return false;
@@ -151,42 +152,42 @@ bool parse_mac(const char* text, uint8_t out[6])
         return false;
     bool all_zero = true;
     bool all_ff = true;
-    for (uint32_t i = 0; i < 6; ++i) {
+    for (u32 i = 0; i < 6; ++i) {
         if (mac[i] != 0x00) all_zero = false;
         if (mac[i] != 0xFF) all_ff = false;
     }
     if (all_zero || all_ff)
         return false;
-    for (uint32_t i = 0; i < 6; ++i)
+    for (u32 i = 0; i < 6; ++i)
         out[i] = mac[i];
     return true;
 }
 
 struct tx_slot_t {
     phyaddr_t pa;
-    uint8_t*  va;
-    uint64_t  token;
+    u8*  va;
+    u64  token;
     bool      in_flight;
 };
 
 struct spdb_ctx_t {
     net::device* dev;
-    uint8_t      tester_mac[6];
-    uint8_t      station_mac[6];
-    uint32_t     nonce;
-    uint32_t     run_seq;          ///< 握手后从 1 起
-    uint32_t     frame_seq;        ///< 本轮内从 1 起
-    uint32_t     run_records;
-    uint32_t     last_status;
-    uint64_t     run_begin_mono_us;
+    u8      tester_mac[6];
+    u8      station_mac[6];
+    u32     nonce;
+    u32     run_seq;          ///< 握手后从 1 起
+    u32     frame_seq;        ///< 本轮内从 1 起
+    u32     run_records;
+    u32     last_status;
+    u64     run_begin_mono_us;
     tx_slot_t    tx[2];
-    uint8_t      log_next;
+    u8      log_next;
     bool         log_open;
-    uint8_t      log_slot;
-    uint16_t     log_payload_off;
-    uint16_t     log_record_count;
+    u8      log_slot;
+    u16     log_payload_off;
+    u16     log_record_count;
     bool         tx_allocated;
-    uint64_t     tx_rejected;
+    u64     tx_rejected;
     // kshell 的 DANGEROUS 确认是「先 emit 一次小 run（[cmd] + awaiting 提示），
     // 再调 front->confirm」。协议要求一轮只有一条 run_end，所以前端必须把
     // 这次小 run 的 run_end 推迟到确认之后，和真正的执行输出合并。
@@ -196,45 +197,45 @@ struct spdb_ctx_t {
 
 spdb_ctx_t g_ctx;
 
-enum class init_state_t : uint8_t { uninit = 0, ok, fail };
+enum class init_state_t : u8 { uninit = 0, ok, fail };
 init_state_t g_init_state = init_state_t::uninit;
 kshell_v2_frontend g_front{};
 
 // ── 帧组装 ────────────────────────────────────────────────────────
 // 写以太头 + 公共头 + 子头公共段，返回子头起点（= buf+22）。
-uint8_t* eth_begin(uint8_t* buf, uint16_t subtype, uint16_t subhead_bytes)
+u8* eth_begin(u8* buf, u16 subtype, u16 subhead_bytes)
 {
     __builtin_memset(buf, 0, kTxBytes);
-    for (uint32_t i = 0; i < 6; ++i) {
+    for (u32 i = 0; i < 6; ++i) {
         buf[i] = g_ctx.tester_mac[i];
         buf[6 + i] = g_ctx.station_mac[i];
     }
-    buf[12] = static_cast<uint8_t>((kEthTypeSpdb >> 8) & 0xFFu);
-    buf[13] = static_cast<uint8_t>(kEthTypeSpdb & 0xFFu);
+    buf[12] = static_cast<u8>((kEthTypeSpdb >> 8) & 0xFFu);
+    buf[13] = static_cast<u8>(kEthTypeSpdb & 0xFFu);
 
-    uint8_t* common = buf + kEthHeaderLen;
+    u8* common = buf + kEthHeaderLen;
     wr16(common + 0, kSpdbMagic);
     wr16(common + 2, kSpdbVersion);
     wr16(common + 4, kCommonHeadLen);
     wr16(common + 6, subtype);
 
-    uint8_t* sh = common + kCommonHeadLen;
+    u8* sh = common + kCommonHeadLen;
     wr16(sh + 0, 1);              // 子协议版本（恒 1）
     wr16(sh + 2, subhead_bytes);  // 子头总长（含 4 B 公共段）
     return sh;
 }
 
-uint16_t frame_len(uint16_t subhead_bytes, uint16_t payload_len)
+u16 frame_len(u16 subhead_bytes, u16 payload_len)
 {
-    uint32_t len = static_cast<uint32_t>(kEthHeaderLen) + kCommonHeadLen +
+    u32 len = static_cast<u32>(kEthHeaderLen) + kCommonHeadLen +
                    subhead_bytes + payload_len;
     if (len < kSpdbFrameMin)
         len = kSpdbFrameMin;
-    return static_cast<uint16_t>(len);
+    return static_cast<u16>(len);
 }
 
 // ── TX（非日志帧：一帧一 token；日志帧：A/B 流水）──────────────────
-bool tx_slot_free(uint8_t idx)
+bool tx_slot_free(u8 idx)
 {
     tx_slot_t& s = g_ctx.tx[idx];
     if (!s.in_flight)
@@ -244,7 +245,7 @@ bool tx_slot_free(uint8_t idx)
     return rc == 0;
 }
 
-bool tx_slot_submit(uint8_t idx, uint16_t len)
+bool tx_slot_submit(u8 idx, u16 len)
 {
     if (len < kEthHeaderLen || len > kSpdbMaxL2)
         return false;
@@ -252,7 +253,7 @@ bool tx_slot_submit(uint8_t idx, uint16_t len)
     net::frame_descriptor_t d{};
     d.frame_base = s.pa;
     d.len = len;
-    uint64_t token = 0;
+    u64 token = 0;
     const loc_code_t rc = g_ctx.dev->send_frame_async(&d, 1, &token);
     if (rc != 0) {
         ++g_ctx.tx_rejected;
@@ -266,7 +267,7 @@ bool tx_slot_submit(uint8_t idx, uint16_t len)
 bool tx_wait_all()
 {
     bool ok = true;
-    for (uint8_t i = 0; i < 2; ++i) {
+    for (u8 i = 0; i < 2; ++i) {
         if (!tx_slot_free(i))
             ok = false;
     }
@@ -274,7 +275,7 @@ bool tx_wait_all()
 }
 
 // 同步发一帧（hello / run_begin / run_end / confirm_req / bye / busy）。
-bool tx_send_sync(uint16_t subhead_bytes, uint16_t payload_len)
+bool tx_send_sync(u16 subhead_bytes, u16 payload_len)
 {
     if (!tx_slot_free(0))
         return false;
@@ -283,18 +284,18 @@ bool tx_send_sync(uint16_t subhead_bytes, uint16_t payload_len)
     return tx_slot_free(0);
 }
 
-bool send_hello(uint32_t nonce)
+bool send_hello(u32 nonce)
 {
-    uint8_t* sh = eth_begin(g_ctx.tx[0].va, kSubHello, 8);
+    u8* sh = eth_begin(g_ctx.tx[0].va, kSubHello, 8);
     wr32(sh + 4, nonce);
     return tx_send_sync(8, 0);
 }
 
-bool send_run_begin(const uint8_t* text, uint16_t text_len, uint32_t seq,
-                    uint64_t mono_us, uint64_t epoch_ms)
+bool send_run_begin(const u8* text, u16 text_len, u32 seq,
+                    u64 mono_us, u64 epoch_ms)
 {
-    const uint16_t bytes = static_cast<uint16_t>(28 + text_len);
-    uint8_t* sh = eth_begin(g_ctx.tx[0].va, kSubRunBegin, bytes);
+    const u16 bytes = static_cast<u16>(28 + text_len);
+    u8* sh = eth_begin(g_ctx.tx[0].va, kSubRunBegin, bytes);
     wr32(sh + 4, seq);
     wr64(sh + 8, mono_us);
     wr64(sh + 16, epoch_ms);
@@ -305,11 +306,11 @@ bool send_run_begin(const uint8_t* text, uint16_t text_len, uint32_t seq,
     return tx_send_sync(bytes, 0);
 }
 
-bool send_run_end(uint32_t seq, uint64_t mono_us, uint64_t epoch_ms,
-                  uint32_t records, uint32_t frames, uint32_t elapsed_ms,
-                  uint32_t status)
+bool send_run_end(u32 seq, u64 mono_us, u64 epoch_ms,
+                  u32 records, u32 frames, u32 elapsed_ms,
+                  u32 status)
 {
-    uint8_t* sh = eth_begin(g_ctx.tx[0].va, kSubRunEnd, 40);
+    u8* sh = eth_begin(g_ctx.tx[0].va, kSubRunEnd, 40);
     wr32(sh + 4, seq);
     wr64(sh + 8, mono_us);
     wr64(sh + 16, epoch_ms);
@@ -320,18 +321,18 @@ bool send_run_end(uint32_t seq, uint64_t mono_us, uint64_t epoch_ms,
     return tx_send_sync(40, 0);
 }
 
-bool send_busy(uint16_t dropped, uint16_t last_status)
+bool send_busy(u16 dropped, u16 last_status)
 {
-    uint8_t* sh = eth_begin(g_ctx.tx[0].va, kSubBusy, 8);
+    u8* sh = eth_begin(g_ctx.tx[0].va, kSubBusy, 8);
     wr16(sh + 4, dropped);
     wr16(sh + 6, last_status);
     return tx_send_sync(8, 0);
 }
 
-bool send_confirm_req(const char* name, uint16_t name_len)
+bool send_confirm_req(const char* name, u16 name_len)
 {
-    const uint16_t bytes = static_cast<uint16_t>(8 + name_len);
-    uint8_t* sh = eth_begin(g_ctx.tx[0].va, kSubConfirmReq, bytes);
+    const u16 bytes = static_cast<u16>(8 + name_len);
+    u8* sh = eth_begin(g_ctx.tx[0].va, kSubConfirmReq, bytes);
     wr16(sh + 4, name_len);
     wr16(sh + 6, 0);
     if (name_len != 0)
@@ -339,9 +340,9 @@ bool send_confirm_req(const char* name, uint16_t name_len)
     return tx_send_sync(bytes, 0);
 }
 
-bool send_bye(uint16_t reason, uint16_t last_status)
+bool send_bye(u16 reason, u16 last_status)
 {
-    uint8_t* sh = eth_begin(g_ctx.tx[0].va, kSubBye, 8);
+    u8* sh = eth_begin(g_ctx.tx[0].va, kSubBye, 8);
     wr16(sh + 4, reason);
     wr16(sh + 6, last_status);
     return tx_send_sync(8, 0);
@@ -350,13 +351,13 @@ bool send_bye(uint16_t reason, uint16_t last_status)
 // ── log 帧打包（A/B 双缓冲）──────────────────────────────────────
 bool log_open()
 {
-    const uint8_t idx = g_ctx.log_next;
+    const u8 idx = g_ctx.log_next;
     if (!tx_slot_free(idx)) {
         g_ctx.log_open = false;
         return false;
     }
     ++g_ctx.frame_seq;
-    uint8_t* sh = eth_begin(g_ctx.tx[idx].va, kSubLog, 12);
+    u8* sh = eth_begin(g_ctx.tx[idx].va, kSubLog, 12);
     wr32(sh + 4, g_ctx.frame_seq);   // frame_seq
     wr16(sh + 8, 0);                 // record_count（close 时回填）
     wr16(sh + 10, 0);
@@ -371,9 +372,9 @@ void log_close()
 {
     if (!g_ctx.log_open)
         return;
-    const uint8_t idx = g_ctx.log_slot;
-    const uint16_t bytes = static_cast<uint16_t>(12 + g_ctx.log_payload_off);
-    uint8_t* sh = g_ctx.tx[idx].va + kEthHeaderLen + kCommonHeadLen;
+    const u8 idx = g_ctx.log_slot;
+    const u16 bytes = static_cast<u16>(12 + g_ctx.log_payload_off);
+    u8* sh = g_ctx.tx[idx].va + kEthHeaderLen + kCommonHeadLen;
     wr16(sh + 2, bytes);
     wr16(sh + 8, g_ctx.log_record_count);
     (void)tx_slot_submit(idx, frame_len(bytes, 0));
@@ -383,21 +384,21 @@ void log_close()
 
 void log_add(const exec_log_record* rec)
 {
-    uint16_t body_len = rec->len;
+    u16 body_len = rec->len;
     if (body_len > kLogBodyMax)
         body_len = kLogBodyMax;
-    const uint16_t need = static_cast<uint16_t>(16 + body_len);
+    const u16 need = static_cast<u16>(16 + body_len);
 
     if (g_ctx.log_open &&
-        static_cast<uint32_t>(kEthHeaderLen) + kCommonHeadLen + 12 +
+        static_cast<u32>(kEthHeaderLen) + kCommonHeadLen + 12 +
             g_ctx.log_payload_off + need > kSpdbMaxL2) {
         log_close();
     }
     if (!g_ctx.log_open && !log_open())
         return;
 
-    uint8_t* sh = g_ctx.tx[g_ctx.log_slot].va + kEthHeaderLen + kCommonHeadLen;
-    uint8_t* e = sh + 12 + g_ctx.log_payload_off;
+    u8* sh = g_ctx.tx[g_ctx.log_slot].va + kEthHeaderLen + kCommonHeadLen;
+    u8* e = sh + 12 + g_ctx.log_payload_off;
     wr32(e + 0, rec->seq);
     wr64(e + 4, rec->ts_us);
     wr16(e + 12, body_len);
@@ -406,21 +407,21 @@ void log_add(const exec_log_record* rec)
     if (body_len != 0 && rec->body != nullptr)
         __builtin_memcpy(e + 16, rec->body, body_len);
 
-    g_ctx.log_payload_off = static_cast<uint16_t>(g_ctx.log_payload_off + need);
+    g_ctx.log_payload_off = static_cast<u16>(g_ctx.log_payload_off + need);
     ++g_ctx.log_record_count;
 }
 
-bool body_has(const char* body, uint16_t len, const char* needle)
+bool body_has(const char* body, u16 len, const char* needle)
 {
     if (body == nullptr || needle == nullptr)
         return false;
-    uint32_t nl = 0;
+    u32 nl = 0;
     while (needle[nl] != '\0')
         ++nl;
     if (nl == 0 || len < nl)
         return false;
-    for (uint32_t i = 0; i + nl <= len; ++i) {
-        uint32_t k = 0;
+    for (u32 i = 0; i + nl <= len; ++i) {
+        u32 k = 0;
         while (k < nl && body[i + k] == needle[k])
             ++k;
         if (k == nl)
@@ -445,7 +446,7 @@ void log_visit(const exec_log_record* rec, void*)
 }
 
 // ── 握手 / 确认的截止时间轮询 ────────────────────────────────────
-bool hexpect_matching(uint32_t nonce, uint64_t deadline_us)
+bool hexpect_matching(u32 nonce, u64 deadline_us)
 {
     while (now_mono_us() < deadline_us) {
         spdb_rx_slot_expect(kSubHello);
@@ -473,12 +474,12 @@ bool handshake()
     (void)knob_int(cfg, "spdb.handshake_retries", 0, 100, &retries);
     (void)knob_int(cfg, "spdb.handshake_timeout_ms", 1, 60000, &timeout_ms);
 
-    const uint32_t attempts =
-        retries == 0 ? 1u : static_cast<uint32_t>(retries);
-    const uint64_t timeout_us = static_cast<uint64_t>(timeout_ms) * 1000ull;
+    const u32 attempts =
+        retries == 0 ? 1u : static_cast<u32>(retries);
+    const u64 timeout_us = static_cast<u64>(timeout_ms) * 1000ull;
 
     g_ctx.nonce = rdtsc_low();
-    for (uint32_t i = 0; i < attempts; ++i) {
+    for (u32 i = 0; i < attempts; ++i) {
         // 必须在发包**之前**打开期待门：QEMU/tester 可能在 send_frame_async
         // 完成到本线程进入轮询之间就把应答打回来，晚设 expect 会把它丢掉。
         spdb_rx_slot_expect(kSubHello);
@@ -486,7 +487,7 @@ bool handshake()
             pr_err("[spdb] hello tx failed (attempt %u)\n", static_cast<unsigned>(i));
             continue;
         }
-        const uint64_t deadline = now_mono_us() + timeout_us;
+        const u64 deadline = now_mono_us() + timeout_us;
         if (hexpect_matching(g_ctx.nonce, deadline)) {
             pr_info("[spdb] hello handshake ok (attempt %u nonce=0x%08x)\n",
                     static_cast<unsigned>(i), g_ctx.nonce);
@@ -527,7 +528,7 @@ int spdb_get_line(void*, char* buf, size_t cap)
         spdb_rx_slot_finish_cmd();
         return 0;
     }
-    const uint16_t text_len = spdb_rd_le16(v.subhead + 4);
+    const u16 text_len = spdb_rd_le16(v.subhead + 4);
     if (text_len > v.payload_len) {
         // 子头声明的正文超出载荷 = 坏帧；接收层没有子协议布局知识，
         // 在消费侧丢掉本次命令并重新期待。
@@ -540,9 +541,9 @@ int spdb_get_line(void*, char* buf, size_t cap)
         return 0;   // 空行：不发 run_begin / run_end
     }
 
-    const uint32_t seq = g_ctx.run_seq + 1;
-    const uint64_t mono_us = now_mono_us();
-    const uint64_t epoch_ms = now_epoch_ms();
+    const u32 seq = g_ctx.run_seq + 1;
+    const u64 mono_us = now_mono_us();
+    const u64 epoch_ms = now_epoch_ms();
 
     // run_begin = 接受契约：发不出去就不执行，finish_cmd 等 tester 重发。
     if (!send_run_begin(v.payload, text_len, seq, mono_us, epoch_ms)) {
@@ -580,7 +581,7 @@ bool spdb_confirm(void*, const char* cmd_name)
 
     if (g_ctx.dev == nullptr || !g_ctx.dev->ready())
         return false;
-    const uint16_t name_len = static_cast<uint16_t>(bounded_len(cmd_name, 4095));
+    const u16 name_len = static_cast<u16>(bounded_len(cmd_name, 4095));
 
     spdb_rx_slot_expect(kSubConfirmRsp);
     if (!send_confirm_req(cmd_name, name_len))
@@ -589,8 +590,8 @@ bool spdb_confirm(void*, const char* cmd_name)
     // 人工确认不能用握手超时（默认 1 s，来不及重敲）。S4 之前固定 65 s：
     // tester 侧 daemon 的 confirm 超时是 60 s，SUT 多等 5 s 避免同刻竞态。
     // S4 再考虑加 spdb.confirm_timeout_ms 键，本次不引入。
-    constexpr uint64_t kConfirmTimeoutUs = 65ull * 1000ull * 1000ull;
-    const uint64_t deadline = now_mono_us() + kConfirmTimeoutUs;
+    constexpr u64 kConfirmTimeoutUs = 65ull * 1000ull * 1000ull;
+    const u64 deadline = now_mono_us() + kConfirmTimeoutUs;
 
     while (now_mono_us() < deadline) {
         spdb_frame_view_t v{};
@@ -630,20 +631,20 @@ void spdb_emit_one_run(void*, const exec_log_slice* run)
     // run_end 是本轮最后一帧：先等齐所有 log 帧的 token。
     (void)tx_wait_all();
 
-    const uint64_t end_us = now_mono_us();
-    const uint64_t epoch_ms = now_epoch_ms();
-    uint32_t elapsed_ms = 0;
+    const u64 end_us = now_mono_us();
+    const u64 epoch_ms = now_epoch_ms();
+    u32 elapsed_ms = 0;
     if (end_us >= g_ctx.run_begin_mono_us)
-        elapsed_ms = static_cast<uint32_t>((end_us - g_ctx.run_begin_mono_us) / 1000ull);
+        elapsed_ms = static_cast<u32>((end_us - g_ctx.run_begin_mono_us) / 1000ull);
 
     g_ctx.last_status = 0;
     (void)send_run_end(g_ctx.run_seq, end_us, epoch_ms, g_ctx.run_records,
                        g_ctx.frame_seq, elapsed_ms, 0);
 
-    const uint32_t dropped = spdb_rx_slot_take_busy();
+    const u32 dropped = spdb_rx_slot_take_busy();
     if (dropped != 0)
-        (void)send_busy(static_cast<uint16_t>(dropped),
-                        static_cast<uint16_t>(g_ctx.last_status));
+        (void)send_busy(static_cast<u16>(dropped),
+                        static_cast<u16>(g_ctx.last_status));
 
     g_ctx.confirm_hold = false;
     g_ctx.marker_seen = false;
@@ -654,7 +655,7 @@ void spdb_on_end(void*)
 {
     net::device* dev = g_ctx.dev;
     if (dev != nullptr && dev->ready())
-        (void)send_bye(0, static_cast<uint16_t>(g_ctx.last_status));
+        (void)send_bye(0, static_cast<u16>(g_ctx.last_status));
 
     (void)spdb_rx_slot_stop();
     // 注销 sink 之后才释放 claim：之后 kshell 命令可以重新接管设备。
@@ -662,7 +663,7 @@ void spdb_on_end(void*)
         netdev::release(dev->name());
 
     if (g_ctx.tx_allocated) {
-        for (uint8_t i = 0; i < 2; ++i) {
+        for (u8 i = 0; i < 2; ++i) {
             if (g_ctx.tx[i].pa != 0)
                 (void)FreePagesAllocator::free(g_ctx.tx[i].pa, kTxBytes);
             g_ctx.tx[i].pa = 0;
@@ -683,7 +684,7 @@ void free_tx_pages();
 bool alloc_tx_pages()
 {
     g_ctx.tx_allocated = true;   // 让失败路径能回滚已经分配的那一块
-    for (uint8_t i = 0; i < 2; ++i) {
+    for (u8 i = 0; i < 2; ++i) {
         buddy_alloc_params params = BUDDY_ALLOC_DEFAULT_FLAG;
         params.align_log2 = 12;
         phyaddr_t pa = 0;
@@ -694,7 +695,7 @@ bool alloc_tx_pages()
             return false;
         }
         g_ctx.tx[i].pa = pa;
-        g_ctx.tx[i].va = reinterpret_cast<uint8_t*>(
+        g_ctx.tx[i].va = reinterpret_cast<u8*>(
             static_cast<uintptr_t>(PHYACC_VA(pa)));
         g_ctx.tx[i].token = 0;
         g_ctx.tx[i].in_flight = false;
@@ -706,7 +707,7 @@ void free_tx_pages()
 {
     if (!g_ctx.tx_allocated)
         return;
-    for (uint8_t i = 0; i < 2; ++i) {
+    for (u8 i = 0; i < 2; ++i) {
         if (g_ctx.tx[i].pa != 0)
             (void)FreePagesAllocator::free(g_ctx.tx[i].pa, kTxBytes);
         g_ctx.tx[i].pa = 0;
@@ -732,7 +733,7 @@ bool build_frontend()
         pr_err("[spdb] invalid spdb.nic.driver '%s'\n", driver);
         return false;
     }
-    uint8_t tester_mac[6] = {0};
+    u8 tester_mac[6] = {0};
     char    mac_text[BOOT_CFG_TEXT_STR_MAX + 1] = { 0 };
     (void)knob_text(cfg, "spdb.tester.mac", mac_text, sizeof(mac_text));
     if (!parse_mac(mac_text, tester_mac)) {
@@ -767,7 +768,7 @@ bool build_frontend()
     // ④ 站 MAC + 与 tester MAC 区分。
     __builtin_memset(static_cast<void*>(&g_ctx), 0, sizeof(g_ctx));
     g_ctx.dev = dev;
-    for (uint32_t i = 0; i < 6; ++i)
+    for (u32 i = 0; i < 6; ++i)
         g_ctx.tester_mac[i] = tester_mac[i];
     if (!dev->station_mac(g_ctx.station_mac)) {
         pr_err("[spdb] station_mac unavailable\n");
@@ -776,7 +777,7 @@ bool build_frontend()
         return false;
     }
     bool same = true;
-    for (uint32_t i = 0; i < 6; ++i) {
+    for (u32 i = 0; i < 6; ++i) {
         if (g_ctx.station_mac[i] != g_ctx.tester_mac[i])
             same = false;
     }

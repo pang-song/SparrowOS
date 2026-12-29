@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "boot_blob_parser.hpp"
 
@@ -31,9 +31,9 @@ bool knob_int(const blob_parser* cfg, const char* key, int lo, int hi, int* out)
 /// 命中写 *out = 下标；未命中 / 值非 token 返回 false。
 /// 用于旧的 TEXT 枚举键（SCREEN / UART / DBGCON / RESET / NONE）。
 bool knob_token(const blob_parser* cfg, const char* key,
-                const char* const* allowed, uint32_t n, uint32_t* out);
+                const char* const* allowed, u32 n, u32* out);
 
 /// text：有界拷贝到 dst（NUL 结尾）。cap 是 dst 的字节数（含结尾 NUL）。
 /// 值长度 >= cap（放不下）视为非法，返回 false 且 dst 不动——**不截断**，
 /// 避免半截路径 / UUID 被当成合法值。空值（长度 0）= 成功写 dst[0]='\0'。
-bool knob_text(const blob_parser* cfg, const char* key, char* dst, uint32_t cap);
+bool knob_text(const blob_parser* cfg, const char* key, char* dst, u32 cap);

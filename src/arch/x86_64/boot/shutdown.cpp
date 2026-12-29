@@ -2,6 +2,7 @@
 // shutdown.cpp — 广播关机（从 kinit.cpp 迁出，2026-09-18）
 // 接口声明见 src/include/boot/shutdown.h。
 // ════════════════════════════════════════════════════════════════
+#include "abi/base_types.h"
 #include "boot/shutdown.h"
 
 #include "arch/x86_64/core_hardwares/NVMe/NVMe_surface.h"       // nvme_parallel_shutdown_all
@@ -12,7 +13,7 @@
 
 // ─── 核心关机 IPI handler（跑飞型，三指令收工） ────────────
 // 由 fly_ipi_send 投递到目标核，cli + wbinvd + hlt 后永不复返
-static uint64_t ipi_shutdown_func(void*)
+static u64 ipi_shutdown_func(void*)
 {
     asm volatile("cli; wbinvd; hlt" ::: "memory");
     return 1;
@@ -26,18 +27,18 @@ extern "C" void broadcast_shutdown()
     // 关机：并行对所有 NVMe 控制器做 Controller Shutdown（写 SHN、保留主机资源）
     nvme_parallel_shutdown_all();
 
-    uint32_t self = fast_get_processor_id();
-    uint32_t nproc = logical_processor_count;
-    uint64_t deadline = ktime::get_microsecond_stamp() + 50000;
+    u32 self = fast_get_processor_id();
+    u32 nproc = logical_processor_count;
+    u64 deadline = ktime::get_microsecond_stamp() + 50000;
 
-    for (uint32_t pid = 0; pid < nproc; pid++) {
+    for (u32 pid = 0; pid < nproc; pid++) {
         if (pid == self) continue;
         if (ktime::get_microsecond_stamp() >= deadline)
             break;
 
         ipi_package_t ipi;
         ipi.arg        = nullptr;
-        ipi.func       = (uint64_t)ipi_shutdown_func;
+        ipi.func       = (u64)ipi_shutdown_func;
         ipi.id         = pid;
         ipi.is_apicid  = false;
         ipi.is_returnable = false;

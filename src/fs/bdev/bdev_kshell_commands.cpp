@@ -7,6 +7,7 @@
  *   ...
  * `bdevstat reset` 调 bdev_stats_reset()（只清操作计数，不清设备表/minor）。
  */
+#include "abi/base_types.h"
 #include <cerrno>
 #include "shell/kshell_v2.h"
 #include "shell/kshell_commands.h"
@@ -26,7 +27,7 @@ namespace {
 bool tok_is(const token_t& t, const char* s)
 {
     const size_t n = static_cast<size_t>(strlen_in_kernel(s));
-    return t.len == n && strcmp_in_kernel(t.str, s, static_cast<uint32_t>(n)) == 0;
+    return t.len == n && strcmp_in_kernel(t.str, s, static_cast<u32>(n)) == 0;
 }
 
 bool copy_token_path(const token_t& tk, char* dst, size_t cap)
@@ -38,7 +39,7 @@ bool copy_token_path(const token_t& tk, char* dst, size_t cap)
     return true;
 }
 
-void print_one(exec_log_slice& out, const char* key, uint64_t v)
+void print_one(exec_log_slice& out, const char* key, u64 v)
 {
     out.print(klog::level::INFO, "bdevstat %s=%llu\n", key,
               static_cast<unsigned long long>(v));
@@ -199,7 +200,7 @@ int cmd_swapstat(const line_t* line, exec_log_slice& out)
         return -EINVAL;
     }
     swap_storage_status_t st[SWAP_MAX_STORAGES];
-    uint32_t n = 0;
+    u32 n = 0;
     const int rc = swap_global_status_snapshot(st, SWAP_MAX_STORAGES, &n);
     if (rc != 0) {
         out.print(klog::level::ERROR, "swapstat: snapshot failed rc=%d\n", rc);
@@ -209,7 +210,7 @@ int cmd_swapstat(const line_t* line, exec_log_slice& out)
         out.print(klog::level::INFO, "active=0\n");
         return 0;
     }
-    for (uint32_t i = 0; i < n; ++i) {
+    for (u32 i = 0; i < n; ++i) {
         out.print(klog::level::INFO,
                   "area_id=%u active=1 total_slots=%llu free_slots=%llu "
                   "swapped_chunks=%llu swap_in_pages=%llu swap_out_pages=%llu\n",

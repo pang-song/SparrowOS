@@ -13,6 +13,7 @@
 // 构造语句之后 —— 之后多核只读共享，无需锁（见 boot_blob_parser.hpp 并发契约）。
 // 全程无堆、无异常；任何失败只是「视图为空」，消费点回默认，绝不 boot_halt。
 // ════════════════════════════════════════════════════════════════
+#include "abi/base_types.h"
 #include "boot/boot_cfg.h"
 
 #include "abi/boot_cfg_blob.h"                  // BOOT_CFG_BLOB_MAX_BYTES
@@ -26,7 +27,7 @@
 namespace {
 
 // 已校验只读视图的对象存储（.bss 生内存；宪法 §3.4 禁全局 C++ 构造函数）。
-alignas(blob_parser) uint8_t g_cfg_store[sizeof(blob_parser)];
+alignas(blob_parser) u8 g_cfg_store[sizeof(blob_parser)];
 const blob_parser*          g_cfg_view = nullptr;   // 唯一发布点：boot_cfg_load
 
 }  // namespace
@@ -36,22 +37,22 @@ const blob_parser* boot_cfg_view()
     return g_cfg_view;
 }
 
-uint32_t boot_cfg_load()
+u32 boot_cfg_load()
 {
     const panic_bbs_t* bbs = panic_v2_bbs();
     if (!bbs) return 0;
 
-    const uint64_t cfg_pa = bbs->boot_cfg_pa;
-    const uint32_t cfg_sz = bbs->boot_cfg_size;
+    const u64 cfg_pa = bbs->boot_cfg_pa;
+    const u32 cfg_sz = bbs->boot_cfg_size;
     if (cfg_pa == 0 || cfg_sz == 0) return 0;          // 未提供 → 无视图
     if (cfg_sz > BOOT_CFG_BLOB_MAX_BYTES) return 0;    // 非法 → 无视图
 
     // 只信 bbs 里的 PA 不够：先确认它完整落在本世界物理窗口覆盖的 RAM 内。
-    const uint64_t cfg_end = cfg_pa + cfg_sz;
+    const u64 cfg_end = cfg_pa + cfg_sz;
     if (cfg_end < cfg_pa || cfg_end > bbs->dram_top) return 0;
 
-    const uint8_t* const blob =
-        reinterpret_cast<const uint8_t*>(PHYACC_VA(cfg_pa));
+    const u8* const blob =
+        reinterpret_cast<const u8*>(PHYACC_VA(cfg_pa));
     const auto*   const hdr =
         reinterpret_cast<const boot_cfg_blob_header*>(blob);
 

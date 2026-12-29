@@ -9,6 +9,7 @@
  *
  * 单线程：只有 kshell 线程调用，无锁（草案 §9）。
  */
+#include "abi/base_types.h"
 #include <cerrno>
 #include "rfs_trimmed_state.h"
 
@@ -36,10 +37,10 @@ namespace {
 
 constinit volume_slot g_slots[kSlotCount];
 
-void copy_str(char* dst, uint32_t cap, const char* src)
+void copy_str(char* dst, u32 cap, const char* src)
 {
     if (dst == nullptr || cap == 0) return;
-    uint32_t n = 0;
+    u32 n = 0;
     if (src != nullptr) {
         while (src[n] != '\0' && n + 1 < cap) {
             dst[n] = src[n];
@@ -49,10 +50,10 @@ void copy_str(char* dst, uint32_t cap, const char* src)
     dst[n] = '\0';
 }
 
-void set_text(char* dst, uint32_t cap, const char* fmt, ...)
+void set_text(char* dst, u32 cap, const char* fmt, ...)
     __attribute__((format(printf, 3, 4)));
 
-void set_text(char* dst, uint32_t cap, const char* fmt, ...)
+void set_text(char* dst, u32 cap, const char* fmt, ...)
 {
     if (dst == nullptr || cap == 0) return;
     dst[0] = '\0';
@@ -60,15 +61,15 @@ void set_text(char* dst, uint32_t cap, const char* fmt, ...)
 
     va_list ap;
     va_start(ap, fmt);
-    const uint64_t packed = klog::vprintkv2(fmt, ap, dst, cap);
+    const u64 packed = klog::vprintkv2(fmt, ap, dst, cap);
     va_end(ap);
 
-    uint32_t n = (uint32_t)(packed & 0xFFFFFFFFull);
+    u32 n = (u32)(packed & 0xFFFFFFFFull);
     if (n >= cap) n = cap - 1;
     dst[n] = '\0';
 }
 
-void set_reason(char* dst, uint32_t cap, const char* reason)
+void set_reason(char* dst, u32 cap, const char* reason)
 {
     copy_str(dst, cap, reason);
 }
@@ -90,11 +91,11 @@ mount_result fail_detail(const char* reason, const char* fmt, ...)
     if (fmt != nullptr) {
         va_list ap;
         va_start(ap, fmt);
-        const uint64_t packed =
-            klog::vprintkv2(fmt, ap, r.detail, (uint32_t)sizeof(r.detail));
+        const u64 packed =
+            klog::vprintkv2(fmt, ap, r.detail, (u32)sizeof(r.detail));
         va_end(ap);
-        uint32_t n = (uint32_t)(packed & 0xFFFFFFFFull);
-        if (n >= sizeof(r.detail)) n = (uint32_t)sizeof(r.detail) - 1;
+        u32 n = (u32)(packed & 0xFFFFFFFFull);
+        if (n >= sizeof(r.detail)) n = (u32)sizeof(r.detail) - 1;
         r.detail[n] = '\0';
     }
     return r;
@@ -117,11 +118,11 @@ hold_result hold_fail_detail(const char* reason, const char* fmt, ...)
     if (fmt != nullptr) {
         va_list ap;
         va_start(ap, fmt);
-        const uint64_t packed =
-            klog::vprintkv2(fmt, ap, r.detail, (uint32_t)sizeof(r.detail));
+        const u64 packed =
+            klog::vprintkv2(fmt, ap, r.detail, (u32)sizeof(r.detail));
         va_end(ap);
-        uint32_t n = (uint32_t)(packed & 0xFFFFFFFFull);
-        if (n >= sizeof(r.detail)) n = (uint32_t)sizeof(r.detail) - 1;
+        u32 n = (u32)(packed & 0xFFFFFFFFull);
+        if (n >= sizeof(r.detail)) n = (u32)sizeof(r.detail) - 1;
         r.detail[n] = '\0';
     }
     return r;
@@ -164,8 +165,8 @@ bool looks_like_gendisk(const char* s, size_t n)
 
 /// 选择器：`<gendisk>` 或 `<gendisk>p<N>`（N 从 1 起）。返回 false = 非法拼法。
 /// disk_out 始终得到整盘名（分区选择器去掉 "p<N>" 后缀）。
-bool parse_selector(const char* spec, bool* is_part, uint64_t* part_no,
-                    char* disk_out, uint32_t disk_cap)
+bool parse_selector(const char* spec, bool* is_part, u64* part_no,
+                    char* disk_out, u32 disk_cap)
 {
     if (spec == nullptr || spec[0] == '\0') return false;
     const size_t len = strlen_in_kernel(spec);
@@ -191,10 +192,10 @@ bool parse_selector(const char* spec, bool* is_part, uint64_t* part_no,
     if (p == 0 || p + 1 >= len) return false;
     if (!looks_like_gendisk(spec, p)) return false;
 
-    uint64_t v = 0;
+    u64 v = 0;
     for (size_t i = p + 1; i < len; ++i) {
         if (!is_digit(spec[i])) return false;
-        v = v * 10 + (uint64_t)(spec[i] - '0');
+        v = v * 10 + (u64)(spec[i] - '0');
         if (v > 0xFFFFFFFFull) return false;
     }
     if (v == 0) return false;
@@ -213,7 +214,7 @@ bool parse_selector(const char* spec, bool* is_part, uint64_t* part_no,
 struct located_disk {
     kblk::gendisk*    disk = nullptr;
     NVMe_Controller*  ctrl = nullptr;
-    uint32_t          ctrl_idx = 0;
+    u32          ctrl_idx = 0;
     const NVMe_Controller::node* node = nullptr;
 };
 
@@ -224,11 +225,11 @@ bool find_gendisk(const char* name, located_disk* out)
         NVMe_Controller::controllers_count == 0) {
         return false;
     }
-    for (uint32_t i = 0; i < NVMe_Controller::controllers_count; ++i) {
+    for (u32 i = 0; i < NVMe_Controller::controllers_count; ++i) {
         const NVMe_Controller::node& n = NVMe_Controller::node_array[i];
         NVMe_Controller* c = n.controller;
         if (c == nullptr) continue;
-        for (uint32_t j = 0; j < c->get_ns_count(); ++j) {
+        for (u32 j = 0; j < c->get_ns_count(); ++j) {
             kblk::gendisk* d = c->get_gendisk(j);
             if (d == nullptr) continue;
             if (strcmp_in_kernel(d->name(), name) != 0) continue;
@@ -246,38 +247,38 @@ bool find_gendisk(const char* name, located_disk* out)
 /// 后 gendisk 被拆掉，枚举里找不到盘，但控制器对象还在（UNINIT）。这时报
 /// `ctrl_not_ready` 比 `no_such_disk` 更接近事实，也符合草案 §7.2 的语义。
 /// 它不参与选择器合法性判定（`nosuchdisk` 仍然走 no_such_disk）。
-bool ctrl_index_from_name(const char* s, uint32_t* out)
+bool ctrl_index_from_name(const char* s, u32* out)
 {
     if (s == nullptr || out == nullptr) return false;
     if (!(s[0] == 'n' && s[1] == 'v' && s[2] == 'm' && s[3] == 'e')) return false;
     size_t i = 4;
-    uint64_t v = 0;
+    u64 v = 0;
     bool any = false;
     while (is_digit(s[i])) {
         any = true;
-        v = v * 10 + (uint64_t)(s[i] - '0');
+        v = v * 10 + (u64)(s[i] - '0');
         if (v > 0xFFFFull) return false;
         ++i;
     }
     if (!any || s[i] != 'n') return false;
-    *out = (uint32_t)v;
+    *out = (u32)v;
     return true;
 }
 
 // ── 按 UUID 找卷：只读 probe 一个窗口（v2.2 D14）──────────────────────
-enum class uuid_probe : uint8_t {
+enum class uuid_probe : u8 {
     match,
     no_match,
     not_rfs,     ///< magic / version / world_base 不符：不是可挂的 RavenFS 窗口
     io_error,    ///< DMA 分配失败或底层读失败
 };
 
-uuid_probe probe_window_uuid(kblk::gendisk* disk, uint64_t start, uint64_t nr,
-                             const char* win_name, const uint8_t want[16])
+uuid_probe probe_window_uuid(kblk::gendisk* disk, u64 start, u64 nr,
+                             const char* win_name, const u8 want[16])
 {
     if (disk == nullptr) return uuid_probe::io_error;
     const kblk::limits& lim = disk->get_limits();
-    const uint32_t lbs = lim.logical_block_size;
+    const u32 lbs = lim.logical_block_size;
     if (lbs == 0 || (4096u % lbs) != 0) return uuid_probe::not_rfs;
 
     kblk::block_device win;
@@ -285,20 +286,20 @@ uuid_probe probe_window_uuid(kblk::gendisk* disk, uint64_t start, uint64_t nr,
         return uuid_probe::io_error;
     }
 
-    uint32_t align = lim.dma_alignment;
+    u32 align = lim.dma_alignment;
     if (align < 4096) align = 4096;
     rfs::dma_mem mem{};
     if (!rfs::platform_dma_alloc(4096, align, &mem)) {
         return uuid_probe::io_error;
     }
 
-    const uint64_t sb_lbas = 4096u / lbs;
+    const u64 sb_lbas = 4096u / lbs;
     const kblk::status ps = win.read(0, sb_lbas, kblk::pbuf_t{mem.pa, 4096});
     uuid_probe res = uuid_probe::io_error;
     if (ps == kblk::status::ok) {
         const auto* sb = static_cast<const RavenSuperblock*>(mem.va);
         if (sb->magic[0] != RFS_SB_MAGIC_W0 || sb->version != RAVENFS_VERSION ||
-            sb->world_base_lba * (uint64_t)lbs != 4096u) {
+            sb->world_base_lba * (u64)lbs != 4096u) {
             res = uuid_probe::not_rfs;
         } else {
             res = uuid::equal(sb->uuid, want) ? uuid_probe::match
@@ -312,8 +313,8 @@ uuid_probe probe_window_uuid(kblk::gendisk* disk, uint64_t start, uint64_t nr,
 /// 按枚举序扫描全部窗口，命中时把 mount_volume 可吃下的 spec 写进 out。
 /// io_err 非空时，任何窗口的 I/O 失败都会置 true（用来区分 no_such_uuid
 /// 与 probe_io）。
-bool scan_for_uuid(const uint8_t want[16], char* spec, uint32_t spec_cap,
-                   bool* io_err, uint32_t* candidates)
+bool scan_for_uuid(const u8 want[16], char* spec, u32 spec_cap,
+                   bool* io_err, u32* candidates)
 {
     if (io_err != nullptr) *io_err = false;
     if (candidates != nullptr) *candidates = 0;
@@ -322,10 +323,10 @@ bool scan_for_uuid(const uint8_t want[16], char* spec, uint32_t spec_cap,
         return false;
     }
 
-    for (uint32_t i = 0; i < NVMe_Controller::controllers_count; ++i) {
+    for (u32 i = 0; i < NVMe_Controller::controllers_count; ++i) {
         NVMe_Controller* c = NVMe_Controller::node_array[i].controller;
         if (c == nullptr) continue;
-        for (uint32_t j = 0; j < c->get_ns_count(); ++j) {
+        for (u32 j = 0; j < c->get_ns_count(); ++j) {
             kblk::gendisk* d = c->get_gendisk(j);
             if (d == nullptr) continue;
 
@@ -350,10 +351,10 @@ bool scan_for_uuid(const uint8_t want[16], char* spec, uint32_t spec_cap,
             kblk::gpt::table table{};
             kblk::status gst = kblk::status::ok;
             if (!kblk::gpt::parse(whole, table, gst)) continue;
-            for (uint32_t k = 0; k < table.count; ++k) {
+            for (u32 k = 0; k < table.count; ++k) {
                 const kblk::gpt::entry& e = table.entries[k];
                 if (e.last_lba < e.first_lba) continue;
-                const uint64_t nr = e.last_lba - e.first_lba + 1;
+                const u64 nr = e.last_lba - e.first_lba + 1;
                 set_text(win_name, sizeof(win_name), "%sp%u", d->name(),
                          (unsigned)e.index);
                 if (candidates != nullptr) ++*candidates;
@@ -435,10 +436,10 @@ const volume_slot* slot_table()
     return g_slots;
 }
 
-uint32_t mounted_count()
+u32 mounted_count()
 {
-    uint32_t n = 0;
-    for (uint32_t i = 0; i < kSlotCount; ++i) {
+    u32 n = 0;
+    for (u32 i = 0; i < kSlotCount; ++i) {
         if (g_slots[i].state != vol_state::free) ++n;
     }
     return n;
@@ -447,7 +448,7 @@ uint32_t mounted_count()
 const volume_slot* slot_for_letter(char letter)
 {
     if (letter < 'A' || letter > 'Z') return nullptr;
-    return &g_slots[(uint32_t)(letter - 'A')];
+    return &g_slots[(u32)(letter - 'A')];
 }
 
 bool volume_by_letter(char letter, volume_slot** out)
@@ -455,13 +456,13 @@ bool volume_by_letter(char letter, volume_slot** out)
     if (out == nullptr) return false;
     *out = nullptr;
     if (letter < 'A' || letter > 'Z') return false;
-    volume_slot* s = &g_slots[(uint32_t)(letter - 'A')];
+    volume_slot* s = &g_slots[(u32)(letter - 'A')];
     if (s->state == vol_state::free) return false;
     *out = s;
     return true;
 }
 
-volume_slot* volume_by_index(uint32_t index)
+volume_slot* volume_by_index(u32 index)
 {
     if (index >= kSlotCount) return nullptr;
     return &g_slots[index];
@@ -522,11 +523,11 @@ bool volume_check_alive(volume_slot* slot)
     return true;
 }
 
-char mounted_letter_for(const char* disk_name, uint64_t start_lba,
-                        uint64_t nr_lbas)
+char mounted_letter_for(const char* disk_name, u64 start_lba,
+                        u64 nr_lbas)
 {
     if (disk_name == nullptr) return 0;
-    for (uint32_t i = 0; i < kSlotCount; ++i) {
+    for (u32 i = 0; i < kSlotCount; ++i) {
         const volume_slot& s = g_slots[i];
         if (s.state == vol_state::free) continue;
         if (strcmp_in_kernel(s.disk_name, disk_name) != 0) continue;
@@ -581,7 +582,7 @@ mount_result mount_volume(const char* spec, char want_letter)
 
     // ── 1) 选择器：只接受 <gendisk> / <gendisk>p<N> ─────────────────────
     bool is_part = false;
-    uint64_t part_no = 0;
+    u64 part_no = 0;
     char disk_name[24];
     if (!parse_selector(spec, &is_part, &part_no, disk_name, sizeof(disk_name))) {
         return fail_detail("bad_device_spec",
@@ -598,7 +599,7 @@ mount_result mount_volume(const char* spec, char want_letter)
         // gendisk 不在枚举里：最常见的外部原因是控制器被 `nvme offline`
         // 拆过（gendisk 随队列一起释放）。按名字里的控制器下标回查一次，
         // 只为给出更准确的 reason；控制器仍是 READY 时才落到 no_such_disk。
-        uint32_t ci = 0;
+        u32 ci = 0;
         if (ctrl_index_from_name(disk_name, &ci) &&
             ci < NVMe_Controller::controllers_count &&
             NVMe_Controller::node_array[ci].controller != nullptr) {
@@ -618,8 +619,8 @@ mount_result mount_volume(const char* spec, char want_letter)
     }
 
     // ── 4) 窗口几何：整盘 or GPT 项 ─────────────────────────────────────
-    uint64_t start = 0;
-    uint64_t nr = 0;
+    u64 start = 0;
+    u64 nr = 0;
     if (is_part) {
         kblk::block_device whole = loc.disk->whole();
         kblk::gpt::table table{};
@@ -633,8 +634,8 @@ mount_result mount_volume(const char* spec, char want_letter)
                                table.why != nullptr ? table.why : "-");
         }
         const kblk::gpt::entry* hit = nullptr;
-        for (uint32_t i = 0; i < table.count; ++i) {
-            if (table.entries[i].index == (uint32_t)part_no) {
+        for (u32 i = 0; i < table.count; ++i) {
+            if (table.entries[i].index == (u32)part_no) {
                 hit = &table.entries[i];
                 break;
             }
@@ -656,8 +657,8 @@ mount_result mount_volume(const char* spec, char want_letter)
 
     // ── 5) 廉价几何闸门（真正的 world_base×lbs 契约留给 probe）─────────
     const kblk::limits& lim = loc.disk->get_limits();
-    const uint32_t lbs = lim.logical_block_size;
-    const uint64_t cap = loc.disk->capacity_lbas();
+    const u32 lbs = lim.logical_block_size;
+    const u64 cap = loc.disk->capacity_lbas();
     if (lbs == 0 || cap == 0 || lim.max_hw_bytes == 0) {
         return fail_detail("disk_not_ready", "lbs=%u cap=%llu max_hw=%llu",
                            (unsigned)lbs, (unsigned long long)cap,
@@ -677,7 +678,7 @@ mount_result mount_volume(const char* spec, char want_letter)
 
     // ── 6) 同窗口 / 同盘区间冲突 ────────────────────────────────────────
     const char* whole_name = loc.disk->name();
-    for (uint32_t i = 0; i < kSlotCount; ++i) {
+    for (u32 i = 0; i < kSlotCount; ++i) {
         const volume_slot& s = g_slots[i];
         if (s.state == vol_state::free) continue;
         if (strcmp_in_kernel(s.disk_name, whole_name) != 0) continue;
@@ -685,9 +686,9 @@ mount_result mount_volume(const char* spec, char want_letter)
             return fail_detail("already_mounted", "letter=%c win=%s",
                                s.letter, s.win_name);
         }
-        const uint64_t a_end = start + nr;
-        const uint64_t b_start = s.win.start_lba();
-        const uint64_t b_end = b_start + s.win.nr_lbas();
+        const u64 a_end = start + nr;
+        const u64 b_start = s.win.start_lba();
+        const u64 b_end = b_start + s.win.nr_lbas();
         if (start < b_end && b_start < a_end) {
             return fail_detail("window_overlap", "letter=%c win=%s",
                                s.letter, s.win_name);
@@ -698,13 +699,13 @@ mount_result mount_volume(const char* spec, char want_letter)
     int idx = -1;
     if (want_letter != 0) {
         if (want_letter < 'A' || want_letter > 'Z') return fail("bad_device_spec");
-        const uint32_t k = (uint32_t)(want_letter - 'A');
+        const u32 k = (u32)(want_letter - 'A');
         if (g_slots[k].state != vol_state::free) {
             return fail_detail("letter_busy", "letter=%c", want_letter);
         }
         idx = (int)k;
     } else {
-        for (uint32_t i = 0; i < kSlotCount; ++i) {
+        for (u32 i = 0; i < kSlotCount; ++i) {
             if (g_slots[i].state == vol_state::free) { idx = (int)i; break; }
         }
     }
@@ -728,7 +729,7 @@ mount_result mount_volume(const char* spec, char want_letter)
     volume_slot* slot = &g_slots[idx];
     copy_str(slot->win_name, sizeof(slot->win_name), spec);
     copy_str(slot->disk_name, sizeof(slot->disk_name), whole_name);
-    slot->part_index = is_part ? (int32_t)part_no : -1;
+    slot->part_index = is_part ? (i32)part_no : -1;
     slot->ctrl_idx = loc.ctrl_idx;
     slot->pcie_seg = loc.node->pcie_seg;
     slot->pcie_bus = loc.node->pcie_bus;
@@ -745,7 +746,7 @@ mount_result mount_volume(const char* spec, char want_letter)
     }
 
     // ── 11) 只读 probe：窗口字节 0 读一个 4K FS_block ────────────────────
-    uint32_t align = lim.dma_alignment;
+    u32 align = lim.dma_alignment;
     if (align < 4096) align = 4096;
 
     rfs::dma_mem mem{};
@@ -754,7 +755,7 @@ mount_result mount_volume(const char* spec, char want_letter)
         return fail_detail("probe_io", "dma alloc failed");
     }
 
-    const uint64_t sb_lbas = 4096u / lbs;
+    const u64 sb_lbas = 4096u / lbs;
     const kblk::status ps = win.read(0, sb_lbas, kblk::pbuf_t{mem.pa, 4096});
     if (ps != kblk::status::ok) {
         rfs::platform_dma_free(mem);
@@ -763,9 +764,9 @@ mount_result mount_volume(const char* spec, char want_letter)
     }
 
     const auto* sb = static_cast<const RavenSuperblock*>(mem.va);
-    const uint64_t magic0 = sb->magic[0];
-    const uint32_t version = sb->version;
-    const uint64_t world_base = sb->world_base_lba;
+    const u64 magic0 = sb->magic[0];
+    const u32 version = sb->version;
+    const u64 world_base = sb->world_base_lba;
 
     if (magic0 != RFS_SB_MAGIC_W0) {
         rfs::platform_dma_free(mem);
@@ -779,7 +780,7 @@ mount_result mount_volume(const char* spec, char want_letter)
         return fail_detail("probe_version", "read=%u expect=%u",
                            (unsigned)version, (unsigned)RAVENFS_VERSION);
     }
-    if (world_base * (uint64_t)lbs != 4096u) {
+    if (world_base * (u64)lbs != 4096u) {
         rfs::platform_dma_free(mem);
         rollback_after_pin(slot, loc.ctrl);
         return fail_detail("unsupported_lbs", "world_base_lba=%llu lbs=%u",
@@ -840,7 +841,7 @@ mount_result mount_volume(const char* spec, char want_letter)
 
 mount_result mount_volume_by_uuid(const char* uuid_text, char want_letter)
 {
-    uint8_t want[16];
+    u8 want[16];
     if (uuid_text == nullptr || uuid_text[0] == '\0' ||
         !uuid::parse_text(uuid_text, want) || uuid::is_zero(want)) {
         return fail_detail("bad_uuid", "want canonical 8-4-4-4-12");
@@ -852,7 +853,7 @@ mount_result mount_volume_by_uuid(const char* uuid_text, char want_letter)
 
     char spec[40];
     bool io_err = false;
-    uint32_t candidates = 0;
+    u32 candidates = 0;
     if (!scan_for_uuid(want, spec, sizeof(spec), &io_err, &candidates)) {
         mount_result r = io_err
                              ? fail_detail("probe_io", "uuid scan read failed")
@@ -896,19 +897,19 @@ umount_result umount_letter(char letter, bool force)
         return r;
     }
 
-    const uint32_t vol_index = (uint32_t)(letter - 'A');
+    const u32 vol_index = (u32)(letter - 'A');
 
     /* ① 句柄门禁：普通卸载看到打开句柄就拒绝；--force 逐个 close 后清场。 */
     if (!alive || slot->open_handles > 0 || handle_count_for_vol(vol_index) > 0) {
-        const uint32_t n = handle_count_for_vol(vol_index);
+        const u32 n = handle_count_for_vol(vol_index);
         if (!force && n > 0) {
             set_reason(r.reason, sizeof(r.reason), "handles_open");
             set_text(r.detail, sizeof(r.detail), "count=%u", (unsigned)n);
             return r;
         }
         if (force) {
-            uint32_t closed = 0;
-            uint32_t failed = 0;
+            u32 closed = 0;
+            u32 failed = 0;
             handles_close_vol(vol_index, &closed, &failed);
             r.closed_handles = closed;
             r.failed_closes = failed;

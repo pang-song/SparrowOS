@@ -23,6 +23,7 @@
  * 状态标记也不同：init 标 dma（以后还会还），panic 标 panic_property（本次 panic
  * 会话独占）；归还也只是本次会话内的账本还原，不跨会话复用。
  */
+#include "abi/base_types.h"
 #include "init/ravenfs/rfs_platform.h"
 
 #include "panic/panic_pmem.h"     // 页框账本（唯一分配出口）
@@ -49,35 +50,35 @@ namespace rfs {
 
 namespace {
 
-constexpr uint64_t kPageBytes = 0x1000;
+constexpr u64 kPageBytes = 0x1000;
 
 } // namespace
 
-bool platform_dma_alloc(uint64_t bytes, uint32_t align, dma_mem* out)
+bool platform_dma_alloc(u64 bytes, u32 align, dma_mem* out)
 {
     if (out == nullptr) return false;
     *out = dma_mem{};
     if (bytes == 0) return false;
 
-    const uint64_t pages = (bytes + (kPageBytes - 1)) >> 12;
+    const u64 pages = (bytes + (kPageBytes - 1)) >> 12;
 
     // 分配器只接受 log2，下限 12（4K 页）、上限 30（1G）；与 init 侧同规则。
-    uint32_t align_log2 = 12;
-    while ((1ull << align_log2) < (uint64_t)align && align_log2 < 30) {
+    u32 align_log2 = 12;
+    while ((1ull << align_log2) < (u64)align && align_log2 < 30) {
         ++align_log2;
     }
 
     // panic_pmem 只接受 panic_property / kernel_pgtable —— 标 panic_property：
     // "panic 自己占住，后续分配不会再偷走"，与 panic_nvme 的 DMA 页同一口径。
-    const phyaddr_t pa = panic_pmem_alloc(pages, (uint8_t)align_log2,
+    const phyaddr_t pa = panic_pmem_alloc(pages, (u8)align_log2,
                                           page_state_t::panic_property);
     if (pa == 0) return false;
 
-    volatile uint8_t* z = reinterpret_cast<volatile uint8_t*>(
+    volatile u8* z = reinterpret_cast<volatile u8*>(
         g_pa_window_vbase + pa);
-    for (uint64_t i = 0; i < pages * kPageBytes; ++i) z[i] = 0;
+    for (u64 i = 0; i < pages * kPageBytes; ++i) z[i] = 0;
 
-    out->va    = const_cast<uint8_t*>(z);
+    out->va    = const_cast<u8*>(z);
     out->pa    = pa;
     out->bytes = pages * kPageBytes;
     return true;
@@ -97,7 +98,7 @@ void platform_log(const char* fmt, ...)
     char buf[256];
     va_list ap;
     va_start(ap, fmt);
-    uint64_t n = klog::vprintkv2(fmt, ap, buf, sizeof(buf) - 1u);
+    u64 n = klog::vprintkv2(fmt, ap, buf, sizeof(buf) - 1u);
     va_end(ap);
     if (n >= sizeof(buf)) n = sizeof(buf) - 1u;
     buf[n] = '\0';
@@ -124,7 +125,7 @@ void platform_time_now(wall_clock_point_t* out)
  * ══════════════════════════════════════════════════════════════════ */
 namespace {
 
-constexpr uint64_t kBadPpn = ~0ull;
+constexpr u64 kBadPpn = ~0ull;
 
 /* ─────────────── 日志 ─────────────── */
 void env_log(void* /*ctx*/, log_level_t /*level*/, const char* fmt, ...)
@@ -132,7 +133,7 @@ void env_log(void* /*ctx*/, log_level_t /*level*/, const char* fmt, ...)
     char buf[256];
     va_list ap;
     va_start(ap, fmt);
-    uint64_t n = klog::vprintkv2(fmt, ap, buf, sizeof(buf) - 1u);
+    u64 n = klog::vprintkv2(fmt, ap, buf, sizeof(buf) - 1u);
     va_end(ap);
     if (n >= sizeof(buf)) n = sizeof(buf) - 1u;
     buf[n] = '\0';
@@ -142,7 +143,7 @@ void env_log(void* /*ctx*/, log_level_t /*level*/, const char* fmt, ...)
 const log_env_t g_log_env = {nullptr, &env_log};
 
 /* ─────────────── 墙钟 ─────────────── */
-void env_clock_now(void* /*ctx*/, uint64_t* posix_s, uint32_t* nanoseconds)
+void env_clock_now(void* /*ctx*/, u64* posix_s, u32* nanoseconds)
 {
     panic_wall_clock wc{};
     panic_time_now(&wc);
@@ -153,7 +154,7 @@ void env_clock_now(void* /*ctx*/, uint64_t* posix_s, uint32_t* nanoseconds)
 const wall_clock_env_t g_clock_env = {nullptr, &env_clock_now};
 
 /* ─────────────── 页框 ─────────────── */
-phyaddr_t pmem_alloc_pages(uint64_t pgcount, uint8_t align_byte_log2, bool zero)
+phyaddr_t pmem_alloc_pages(u64 pgcount, u8 align_byte_log2, bool zero)
 {
     if (pgcount == 0) return 0;
     // panic_pmem 只接受 panic_property / kernel_pgtable —— 与 platform_dma_alloc
@@ -163,22 +164,22 @@ phyaddr_t pmem_alloc_pages(uint64_t pgcount, uint8_t align_byte_log2, bool zero)
     if (pa == 0) return 0;
 
     if (zero) {
-        auto* z = reinterpret_cast<volatile uint8_t*>(
+        auto* z = reinterpret_cast<volatile u8*>(
             static_cast<uintptr_t>(g_pa_window_vbase + pa));
-        for (uint64_t i = 0; i < (pgcount << page_space_4k::pg_size_log2); ++i)
+        for (u64 i = 0; i < (pgcount << page_space_4k::pg_size_log2); ++i)
             z[i] = 0;
     }
     return pa;
 }
 
-uint64_t env_page_alloc(void* /*ctx*/, uint64_t pgcount)
+u64 env_page_alloc(void* /*ctx*/, u64 pgcount)
 {
     const phyaddr_t pa = pmem_alloc_pages(pgcount, page_space_4k::pg_size_log2,
                                           false);
     return (pa == 0) ? kBadPpn : (pa >> page_space_4k::pg_size_log2);
 }
 
-uint64_t env_page_calloc(void* /*ctx*/, uint64_t pgcount)
+u64 env_page_calloc(void* /*ctx*/, u64 pgcount)
 {
     const phyaddr_t pa = pmem_alloc_pages(pgcount, page_space_4k::pg_size_log2,
                                           true);
@@ -186,27 +187,27 @@ uint64_t env_page_calloc(void* /*ctx*/, uint64_t pgcount)
 }
 
 /* align_log2 在 ppn 坐标上 → 字节坐标交给 page_space_4k；> 1 GiB 直接失败。 */
-uint64_t env_page_alloc_align(void* /*ctx*/, uint64_t pgcount,
-                              uint8_t align_log2)
+u64 env_page_alloc_align(void* /*ctx*/, u64 pgcount,
+                              u8 align_log2)
 {
     if (align_log2 > 18) return kBadPpn;
-    const uint8_t byte_log2 = page_space_4k::align_bytes_log2(
+    const u8 byte_log2 = page_space_4k::align_bytes_log2(
         page_space_4k::ppn_align_bytes(align_log2));
     const phyaddr_t pa = pmem_alloc_pages(pgcount, byte_log2, false);
     return (pa == 0) ? kBadPpn : (pa >> page_space_4k::pg_size_log2);
 }
 
-uint64_t env_page_calloc_align(void* /*ctx*/, uint64_t pgcount,
-                               uint8_t align_log2)
+u64 env_page_calloc_align(void* /*ctx*/, u64 pgcount,
+                               u8 align_log2)
 {
     if (align_log2 > 18) return kBadPpn;
-    const uint8_t byte_log2 = page_space_4k::align_bytes_log2(
+    const u8 byte_log2 = page_space_4k::align_bytes_log2(
         page_space_4k::ppn_align_bytes(align_log2));
     const phyaddr_t pa = pmem_alloc_pages(pgcount, byte_log2, true);
     return (pa == 0) ? kBadPpn : (pa >> page_space_4k::pg_size_log2);
 }
 
-void env_page_free(void* /*ctx*/, uint64_t base_ppn, uint64_t pgcount)
+void env_page_free(void* /*ctx*/, u64 base_ppn, u64 pgcount)
 {
     if (base_ppn == kBadPpn || pgcount == 0) return;
     (void)panic_pmem_free(base_ppn << page_space_4k::pg_size_log2, pgcount);
@@ -223,7 +224,7 @@ const page_alloc_env_t g_page_env = {
 };
 
 /* ─────────────── 物理窗 ─────────────── */
-void* env_ram_va(void* /*ctx*/, uint64_t pa)
+void* env_ram_va(void* /*ctx*/, u64 pa)
 {
     return reinterpret_cast<void*>(
         static_cast<uintptr_t>(g_pa_window_vbase + pa));
@@ -242,15 +243,15 @@ const phys_window_env_t g_window_env = {nullptr, &env_ram_va};
  * 与 operator new 的唯一差别：分配失败返回 nullptr（panic_heap_try_alloc），
  * 不 halt —— ravenfs 核心据此返回 RC_ERR_STATE 并保持树/位图不动。
  */
-void* heap_alloc_aligned(uint64_t size, uint8_t align_log2)
+void* heap_alloc_aligned(u64 size, u8 align_log2)
 {
     if (size == 0) return nullptr;
     if (align_log2 < 3) align_log2 = 3;            /* 堆的最小粒度是 8B */
     if (align_log2 > 32) return nullptr;
-    const uint64_t align = 1ull << align_log2;
+    const u64 align = 1ull << align_log2;
     if (size > ~0ull - align - sizeof(void*)) return nullptr;
 
-    auto* raw = static_cast<uint8_t*>(
+    auto* raw = static_cast<u8*>(
         panic_heap_try_alloc(size + align + sizeof(void*)));
     if (raw == nullptr) return nullptr;
 
@@ -260,24 +261,24 @@ void* heap_alloc_aligned(uint64_t size, uint8_t align_log2)
     return reinterpret_cast<void*>(p);
 }
 
-void* env_heap_alloc(void* /*ctx*/, uint64_t size)
+void* env_heap_alloc(void* /*ctx*/, u64 size)
 {
     return heap_alloc_aligned(size, 3);
 }
 
-void* env_heap_calloc(void* /*ctx*/, uint64_t size)
+void* env_heap_calloc(void* /*ctx*/, u64 size)
 {
     void* p = heap_alloc_aligned(size, 3);
     if (p != nullptr) __builtin_memset(p, 0, (size_t)size);
     return p;
 }
 
-void* env_heap_alloc_align(void* /*ctx*/, uint64_t size, uint8_t align_log2)
+void* env_heap_alloc_align(void* /*ctx*/, u64 size, u8 align_log2)
 {
     return heap_alloc_aligned(size, align_log2);
 }
 
-void* env_heap_calloc_align(void* /*ctx*/, uint64_t size, uint8_t align_log2)
+void* env_heap_calloc_align(void* /*ctx*/, u64 size, u8 align_log2)
 {
     void* p = heap_alloc_aligned(size, align_log2);
     if (p != nullptr) __builtin_memset(p, 0, (size_t)size);

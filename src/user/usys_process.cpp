@@ -5,7 +5,7 @@
  * user_thread_exit 全局薄包装供 group_terminate.cpp 调用。
  * ════════════════════════════════════════════════════════════════════════ */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <cerrno>
 
 #include "abi/usercall_abi.h"
@@ -47,7 +47,7 @@ namespace usys_proc {
  * 不能自己释放自己）。
  * 本函数永不返回：切走后若调度器返回则是内核 bug → panic。
  * ════════════════════════════════════════════════════════════════════════ */
-[[noreturn]] void do_thread_exit(task* t, process* p, uint64_t status)
+[[noreturn]] void do_thread_exit(task* t, process* p, u64 status)
 {
     /* 退出码：本线程 + 已保存的用户上下文副本（收尸/诊断读）。 */
     t->exit_status       = status;
@@ -87,14 +87,14 @@ namespace usys_proc {
     bool last = false;
     {
         spinlock_interrupt_about_guard g(p->threads_lock);
-        const uint32_t rem = __atomic_sub_fetch(&p->thread_count, 1u,
+        const u32 rem = __atomic_sub_fetch(&p->thread_count, 1u,
                                                 __ATOMIC_ACQ_REL);
         if (rem == 0) {
             /* 进程终止码已被权威终止者（exit_group / fault）钉死时，最后一个
              * 线程只置 zombie，不覆盖 exit_status / termination（§7.2 的闸）。 */
             if (!p->termination_locked) {
                 p->exit_status      = status;
-                p->termination.kind = (uint8_t)termination_kind_t::exited;
+                p->termination.kind = (u8)termination_kind_t::exited;
             }
             p->zombie = true;
             last = true;
@@ -139,7 +139,7 @@ namespace usys_proc {
  *
  * 因此这里只做「登记自发起状态 + 落 priv shadow」：与 fault 同一条跳板，
  * 由 group_terminate_main 在 priv_stack（IF=1、可安全抢占）上发起广播。 */
-[[noreturn]] void do_exit_group(task* t, process* p, uint64_t status)
+[[noreturn]] void do_exit_group(task* t, process* p, u64 status)
 {
     (void)p;
     t->self_exit_status  = status;
@@ -158,7 +158,7 @@ namespace usys_proc {
  * 带 clear_child_tid 的普通 exit 必须落到 priv shadow（IF=1）才能安全
  * `timer_cancel_sync`（join 等待者可能带 futex 超时）。没有 clear_child_tid
  * 时保持原直通路径，零额外代价。 */
-[[noreturn]] void do_exit(task* t, process* p, uint64_t status)
+[[noreturn]] void do_exit(task* t, process* p, u64 status)
 {
     if (t->clear_child_tid != 0) {
         t->self_thread_exit_status  = status;
@@ -188,7 +188,7 @@ namespace usys_proc {
  * 帧存进 priv_ctx；本路径必须存进 uctx（CS.RPL 分流在共享的
  * sleep_hres_commit -> kthread_common_save 内完成）。
  * ════════════════════════════════════════════════════════════════════════ */
-int64_t nanosleep_prepare(task* t, uint64_t ns, uint64_t* us_out)
+i64 nanosleep_prepare(task* t, u64 ns, u64* us_out)
 {
     if (ns > SPARROW_NANOSLEEP_MAX_NS) {
         pr_warn("[usys] nanosleep: ns=%llu over cap=%llu -> EINVAL\n",
@@ -198,12 +198,12 @@ int64_t nanosleep_prepare(task* t, uint64_t ns, uint64_t* us_out)
     }
 
     /* 向上取整：1..999 ns 也要睡到下一个 µs，不能退化成「不睡」。 */
-    const uint64_t us = (ns + (SPARROW_NS_PER_US - 1)) / SPARROW_NS_PER_US;
+    const u64 us = (ns + (SPARROW_NS_PER_US - 1)) / SPARROW_NS_PER_US;
     *us_out = us;
 
     /* NOTICE 级：串口只放行 NOTICE 及以上，INFO 会停在环里。
      * now/deadline 是为了事后从日志核对「确实睡满」，不依赖用户态时钟。 */
-    const uint64_t now_us = ktime::get_microsecond_stamp();
+    const u64 now_us = ktime::get_microsecond_stamp();
     pr_notice("[usys] nanosleep tid=%llu req_us=%llu now_us=%llu deadline_us=%llu -> block\n",
               (unsigned long long)t->get_tid(), (unsigned long long)us,
               (unsigned long long)now_us, (unsigned long long)(now_us + us));
@@ -232,13 +232,13 @@ int64_t nanosleep_prepare(task* t, uint64_t ns, uint64_t* us_out)
 
 /* 用户地址只能是 4 级分页低半区（bit47=0）。与 arch_prctl 的
  * is_user_low_addr 同口径；rip/rsp 另要求非 0。 */
-inline bool thread_ctx_user_addr(uint64_t v)
+inline bool thread_ctx_user_addr(u64 v)
 {
     return (v >> 47) == 0;
 }
 
-int64_t do_thread_spawn(task* cur, process* p, uint64_t ctx_uva,
-                        uint64_t flags)
+i64 do_thread_spawn(task* cur, process* p, u64 ctx_uva,
+                        u64 flags)
 {
     (void)cur;
 
@@ -257,10 +257,10 @@ int64_t do_thread_spawn(task* cur, process* p, uint64_t ctx_uva,
 
     /* flags / reserved：v1 认 SPAWN_DETACHED | SPAWN_IMMEDIATE。
      * 两处都接受（rsi 与结构内 flags），沿用 DETACHED 的既有口径。 */
-    const uint64_t known_flags =
-        (uint64_t)SPARROW_SPAWN_DETACHED | (uint64_t)SPARROW_SPAWN_IMMEDIATE;
+    const u64 known_flags =
+        (u64)SPARROW_SPAWN_DETACHED | (u64)SPARROW_SPAWN_IMMEDIATE;
     if ((flags & ~known_flags) != 0 ||
-        (sc.flags & ~(uint32_t)known_flags) != 0 ||
+        (sc.flags & ~(u32)known_flags) != 0 ||
         sc.reserved != 0) {
         pr_warn("[usys] thread_spawn: bad flags=0x%llx/0x%x reserved=0x%x -> EINVAL\n",
                 (unsigned long long)flags, (unsigned)sc.flags,
@@ -270,7 +270,7 @@ int64_t do_thread_spawn(task* cur, process* p, uint64_t ctx_uva,
 
     /* CPU 掩码：只有 [0, logical_processor_count) 位有意义（与
      * creat_kthread / creat_user_process_exec 同口径）；0 = 不限制，合法。 */
-    const uint64_t valid_cpu_mask = scheduler_valid_cpu_mask();
+    const u64 valid_cpu_mask = scheduler_valid_cpu_mask();
     if (!usys_aff::mask_valid(sc.cpu_mask, valid_cpu_mask)) {
         pr_warn("[usys] thread_spawn: cpu_mask=0x%llx out of valid=0x%llx -> EINVAL\n",
                 (unsigned long long)sc.cpu_mask,
@@ -322,10 +322,10 @@ int64_t do_thread_spawn(task* cur, process* p, uint64_t ctx_uva,
     char namebuf[40];
     {
         const char prefix[] = "uthread:";
-        uint32_t n = 0;
-        for (uint32_t i = 0; prefix[i] != '\0' && n + 1 < sizeof(namebuf); ++i)
+        u32 n = 0;
+        for (u32 i = 0; prefix[i] != '\0' && n + 1 < sizeof(namebuf); ++i)
             namebuf[n++] = prefix[i];
-        n += (uint32_t)format_num_to_buffer(namebuf + n, p->pid,
+        n += (u32)format_num_to_buffer(namebuf + n, p->pid,
                                             num_format_t::u64_fmt,
                                             numer_system_select::DEC);
         namebuf[n] = '\0';
@@ -362,7 +362,7 @@ int64_t do_thread_spawn(task* cur, process* p, uint64_t ctx_uva,
         return -ENOMEM;
     }
     tmp.name = nullptr;    // 名字所有权已转给池节点
-    const uint64_t tid = t->get_tid();
+    const u64 tid = t->get_tid();
 
     /* 挂进进程线程集合 + 持一份 AS 引用（同一临界区，防与 do_thread_exit
      * 的 thread_count 归零判定交错）。 */
@@ -389,12 +389,12 @@ int64_t do_thread_spawn(task* cur, process* p, uint64_t ctx_uva,
     /* 启动策略：SPAWN_IMMEDIATE 要求入队后立刻踢目标核。
      * 与落点正交：只影响唤醒时机；见 Scheduler::LAUNCH_PREEMPT。 */
     const bool kick_immediate =
-        (((uint32_t)flags | sc.flags) & SPARROW_SPAWN_IMMEDIATE) != 0;
+        (((u32)flags | sc.flags) & SPARROW_SPAWN_IMMEDIATE) != 0;
 
     /* 初始落点：mask==0 保持旧行为 CPU0；非 0 时当前核在掩码内用当前核，
      * 否则用掩码最低置位核（保证 user_task_launch 的 launch_pid ∈ affinity）。 */
-    const uint32_t current_cpu = fast_get_processor_id();
-    const uint32_t launch_pid =
+    const u32 current_cpu = fast_get_processor_id();
+    const u32 launch_pid =
         usys_aff::pick_thread_launch_cpu(sc.cpu_mask, current_cpu, valid_cpu_mask);
     int lk = user_task_launch(t, launch_pid, kick_immediate);
     if (lk < 0) {
@@ -428,7 +428,7 @@ int64_t do_thread_spawn(task* cur, process* p, uint64_t ctx_uva,
               (unsigned long long)flags,
               (unsigned long long)sc.cpu_mask,
               (unsigned)launch_pid);
-    return (int64_t)tid;
+    return (i64)tid;
 }
 
 
@@ -436,7 +436,7 @@ int64_t do_thread_spawn(task* cur, process* p, uint64_t ctx_uva,
 
 /* 全局薄包装：把 usys_proc 内部的 do_thread_exit 暴露给
  * user/group_terminate.cpp（组终止核心）。语义与 do_thread_exit 一致。 */
-[[noreturn]] void user_thread_exit(task* t, process* p, uint64_t status)
+[[noreturn]] void user_thread_exit(task* t, process* p, u64 status)
 {
     usys_proc::do_thread_exit(t, p, status);
 }

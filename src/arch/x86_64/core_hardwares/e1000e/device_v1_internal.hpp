@@ -13,12 +13,12 @@
  * 不要把数值搬到这里来。
  */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 namespace e1000e_v1_detail {
 
 /// 有界等待（只是上界，不是定时器）：offline 时等在飞 DMA 停
 /// （TX 侧等 TDH 追上 TDT，RX 侧等已经启动的写回落地）。
-constexpr uint64_t kDrainTimeoutUs = 10'000;
+constexpr u64 kDrainTimeoutUs = 10'000;
 
 }  // namespace e1000e_v1_detail

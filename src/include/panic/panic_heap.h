@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 
 // ════════════════════════════════════════════════════════════════════
 // panic_heap — panic.elf 的堆（算法直接复用 init.elf 的 init_heap）
@@ -24,12 +24,12 @@
 
 // 建堆。vbase = 物理访问窗基址，pa_limit = 窗的物理上界（bbs->dram_top）。
 // 成功返回 true（幂等：已建好直接返回 true）；失败返回 false，此后 new 不可用。
-bool panic_heap_init(uint64_t vbase, uint64_t pa_limit);
+bool panic_heap_init(u64 vbase, u64 pa_limit);
 
 bool     panic_heap_ready();
-uint64_t panic_heap_capacity();    ///< 数据面字节数（128 MiB）
-uint64_t panic_heap_free_bytes();  ///< 剩余可分配字节（按 8B 粒度折算）
-uint64_t panic_heap_used_bytes();  ///< 当前存活分配的 payload 累计
+u64 panic_heap_capacity();    ///< 数据面字节数（128 MiB）
+u64 panic_heap_free_bytes();  ///< 剩余可分配字节（按 8B 粒度折算）
+u64 panic_heap_used_bytes();  ///< 当前存活分配的 payload 累计
 
 /**
  * 可失败的分配入口（2026-11-18 新增，给环境注入用）。
@@ -43,5 +43,5 @@ uint64_t panic_heap_used_bytes();  ///< 当前存活分配的 payload 累计
  *   · 对齐分配仍由调用方用「多要一块 + 原指针存前面」包装（panic_heap.h
  *     不导出 g_panic_heap，拿不到 alloc_flags_t 的重载）。
  */
-void* panic_heap_try_alloc(uint64_t size);
+void* panic_heap_try_alloc(u64 size);
 void  panic_heap_free(void* ptr);

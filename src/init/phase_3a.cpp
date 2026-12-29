@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "init/phase_3.h"
 #include "abi/asset_names.h"
 #include "abi/kernel_identity.h"              // kernel_identity_t（身份资产）
@@ -65,49 +66,49 @@
 namespace {
 
 /// ELF note 头。gnu-efi 的 elf.h 没带 Nhdr，本文件自己定义（只有这里用）。
-struct elf_note_hdr_t { uint32_t namesz; uint32_t descsz; uint32_t type; };
+struct elf_note_hdr_t { u32 namesz; u32 descsz; u32 type; };
 
-constexpr uint32_t k_nt_gnu_build_id = 3;   ///< NT_GNU_BUILD_ID（desc = 原始哈希字节）
-constexpr uint64_t k_note_align      = 4;   ///< name/desc 均 4B 对齐
+constexpr u32 k_nt_gnu_build_id = 3;   ///< NT_GNU_BUILD_ID（desc = 原始哈希字节）
+constexpr u64 k_note_align      = 4;   ///< name/desc 均 4B 对齐
 
-inline uint64_t note_align4(uint64_t v) { return (v + k_note_align - 1) & ~(k_note_align - 1); }
+inline u64 note_align4(u64 v) { return (v + k_note_align - 1) & ~(k_note_align - 1); }
 
 /// 从借用 kernel.elf 的 ELF 文件映像里读 NT_GNU_BUILD_ID。
 /// 返回 false **不 halt**：老构建可能没打 build-id，此时身份退化成"只有段指纹"，
 /// 工具侧有对应的降级判读（见 Docs/Panic/postmortem_automation_draft.md 2×2 表）。
-bool read_gnu_build_id(const uint8_t* elf, uint64_t elf_bytes,
-                       uint8_t out[KERNEL_BUILD_ID_MAX], uint32_t* out_len)
+bool read_gnu_build_id(const u8* elf, u64 elf_bytes,
+                       u8 out[KERNEL_BUILD_ID_MAX], u32* out_len)
 {
     if (out_len) *out_len = 0;
     if (elf == nullptr || elf_bytes < sizeof(Elf64_Ehdr)) return false;
     const Elf64_Ehdr* eh = reinterpret_cast<const Elf64_Ehdr*>(elf);
     if (eh->e_phentsize != sizeof(Elf64_Phdr)) return false;
 
-    const uint64_t ph_tbl = eh->e_phoff;
-    const uint64_t ph_end = ph_tbl + uint64_t(eh->e_phnum) * sizeof(Elf64_Phdr);
+    const u64 ph_tbl = eh->e_phoff;
+    const u64 ph_end = ph_tbl + u64(eh->e_phnum) * sizeof(Elf64_Phdr);
     if (ph_tbl > elf_bytes || ph_end > elf_bytes) return false;
 
     for (Elf64_Half i = 0; i < eh->e_phnum; ++i) {
         const Elf64_Phdr* ph = reinterpret_cast<const Elf64_Phdr*>(
-            elf + ph_tbl + uint64_t(i) * sizeof(Elf64_Phdr));
+            elf + ph_tbl + u64(i) * sizeof(Elf64_Phdr));
         if (ph->p_type != PT_NOTE) continue;
-        const uint64_t off = ph->p_offset, bytes = ph->p_filesz;
+        const u64 off = ph->p_offset, bytes = ph->p_filesz;
         if (off > elf_bytes || bytes > elf_bytes - off) continue;
 
-        const uint8_t* cur = elf + off;
-        uint64_t remain = bytes;
+        const u8* cur = elf + off;
+        u64 remain = bytes;
         while (remain >= sizeof(elf_note_hdr_t)) {
             elf_note_hdr_t nh;
             __builtin_memcpy(&nh, cur, sizeof(nh));
-            const uint64_t desc_at = sizeof(nh) + note_align4(nh.namesz);
-            const uint64_t total   = desc_at + note_align4(nh.descsz);
+            const u64 desc_at = sizeof(nh) + note_align4(nh.namesz);
+            const u64 total   = desc_at + note_align4(nh.descsz);
             if (total > remain) break;              // 尾部残片：不信，退出
 
             const char* name = reinterpret_cast<const char*>(cur + sizeof(nh));
             const bool is_gnu = (nh.namesz == 4) && name[0] == 'G' && name[1] == 'N' &&
                                 name[2] == 'U' && name[3] == '\0';
             if (is_gnu && nh.type == k_nt_gnu_build_id) {
-                const uint32_t n = (nh.descsz > KERNEL_BUILD_ID_MAX)
+                const u32 n = (nh.descsz > KERNEL_BUILD_ID_MAX)
                                    ? KERNEL_BUILD_ID_MAX : nh.descsz;
                 __builtin_memcpy(out, cur + desc_at, n);
                 if (out_len) *out_len = n;
@@ -122,14 +123,14 @@ bool read_gnu_build_id(const uint8_t* elf, uint64_t elf_bytes,
 
 /// 字库符号锚点：{st_value, st_size}。
 struct font_symbol_t {
-    uint64_t va;
-    uint64_t size;
+    u64 va;
+    u64 size;
 };
 
 /// 从借用 kernel.elf 的 .symtab 按名字取 {st_value, st_size}。
 /// 带完整边界检查；未定义符号跳过。只取带 st_size 的少量锚点（与旧 phase4 的
 /// kimg_lookup_symbol 同语义），与运行期 ksymmanager（/ksym_kernel.ksym）独立。
-bool font_lookup_symbol(const uint8_t* elf, uint64_t elf_bytes,
+bool font_lookup_symbol(const u8* elf, u64 elf_bytes,
                         const Elf64_Ehdr* eh, const char* want,
                         font_symbol_t* out)
 {
@@ -138,7 +139,7 @@ bool font_lookup_symbol(const uint8_t* elf, uint64_t elf_bytes,
     if (elf_bytes < sizeof(Elf64_Ehdr)) return false;
     if (eh->e_shnum == 0 || eh->e_shoff == 0) return false;
     if (eh->e_shentsize != sizeof(Elf64_Shdr)) return false;
-    const uint64_t sh_bytes = uint64_t(eh->e_shnum) * sizeof(Elf64_Shdr);
+    const u64 sh_bytes = u64(eh->e_shnum) * sizeof(Elf64_Shdr);
     if (eh->e_shoff > elf_bytes || sh_bytes > elf_bytes - eh->e_shoff) return false;
     const auto* sh = reinterpret_cast<const Elf64_Shdr*>(elf + eh->e_shoff);
 
@@ -152,8 +153,8 @@ bool font_lookup_symbol(const uint8_t* elf, uint64_t elf_bytes,
             sh[i].sh_size > elf_bytes - sh[i].sh_offset) return false;
         const char* strtab = reinterpret_cast<const char*>(elf + str_h.sh_offset);
         const auto* syms = reinterpret_cast<const Elf64_Sym*>(elf + sh[i].sh_offset);
-        const uint64_t n = sh[i].sh_size / sizeof(Elf64_Sym);
-        for (uint64_t k = 0; k < n; ++k) {
+        const u64 n = sh[i].sh_size / sizeof(Elf64_Sym);
+        for (u64 k = 0; k < n; ++k) {
             if (syms[k].st_shndx == SHN_UNDEF || syms[k].st_name == 0) continue;
             if (syms[k].st_name >= str_h.sh_size) continue;
             if (strcmp_in_kernel(strtab + syms[k].st_name, want) != 0) continue;
@@ -169,17 +170,17 @@ bool font_lookup_symbol(const uint8_t* elf, uint64_t elf_bytes,
 /// kernel 符号 VA → PA：四段是各自独立分配的物理页（phase_3a 逐段
 /// free_ram_explore），不存在"减链接基址"的线性关系；直接按本次刚登记的
 /// 四段映射账本（loaded_segs[SPARROWOS_KSEG_*]）换算。
-bool loaded_kernel_va_to_pa(vaddr_t va, uint64_t size,
+bool loaded_kernel_va_to_pa(vaddr_t va, u64 size,
                             const vm_interval loaded[SPARROWOS_KSEG_COUNT],
                             phyaddr_t* pa_out)
 {
-    for (uint32_t i = 0; i < SPARROWOS_KSEG_COUNT; ++i) {
+    for (u32 i = 0; i < SPARROWOS_KSEG_COUNT; ++i) {
         const vm_interval& iv = loaded[i];
-        const uint64_t span = iv.byte_cnt();
+        const u64 span = iv.byte_cnt();
         if (span == 0) continue;
         const vaddr_t vb = iv.vbase();
         if (va < vb) continue;
-        const uint64_t off = va - vb;
+        const u64 off = va - vb;
         if (size > span || off > span - size) continue;
         *pa_out = iv.pbase() + off;
         return true;
@@ -190,7 +191,7 @@ bool loaded_kernel_va_to_pa(vaddr_t va, uint64_t size,
 } // namespace
 
 loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early_mem* em,
-                                const BootInfoHeader_v2* /*header*/, uint64_t* entry_vaddr_out,
+                                const BootInfoHeader_v2* /*header*/, u64* entry_vaddr_out,
                                 vaddr_t* kernel_vaddr_top_out) {
     phyaddr_t kelf_buf_pbase = 0;
     if (!kernel_partition) return SRC_LOC();
@@ -201,13 +202,13 @@ loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early
     }
     // v4：ramfs_base / kelf_buf_pbase 都是 PA，一切解引用经 init 世界窗口（PHYACC_VA）
     const initramfs_header_v1* rh =
-        (const initramfs_header_v1*)(uint64_t)PHYACC_VA(em->ramfs_base);
-    uint64_t kelf_sz = 0;
-    uint64_t kelf_in_ramfs_va = initramfs_lookup(rh, "/kernel.elf", &kelf_sz);
+        (const initramfs_header_v1*)(u64)PHYACC_VA(em->ramfs_base);
+    u64 kelf_sz = 0;
+    u64 kelf_in_ramfs_va = initramfs_lookup(rh, "/kernel.elf", &kelf_sz);
     if (kelf_in_ramfs_va == 0 || kelf_sz == 0) {
         init_printk("Phase 3a: initramfs_lookup failed"); init_fatal::halt(SRC_LOC());
     }
-    uint64_t kelf_pages = align_up(kelf_sz, 4096) >> 12;
+    u64 kelf_pages = align_up(kelf_sz, 4096) >> 12;
     kelf_buf_pbase = page_allocator_v2::free_ram_explore(kelf_pages, 12);
     if (kelf_buf_pbase == 0) {
         init_printk("Phase 3a: transient OOM: %lx pages", (unsigned long)kelf_pages); init_fatal::halt(SRC_LOC());
@@ -219,13 +220,13 @@ loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early
         init_printk("Phase 3a: borrowed kernel.elf pages_set(occupy) failed"); init_fatal::halt(SRC_LOC());
     }
     // lookup 返回与 rh 同一地址空间（rh 是窗口 VA，故这里也是 VA），不能再套窗口
-    memmove((void*)(uint64_t)PHYACC_VA(kelf_buf_pbase), (void*)(uint64_t)kelf_in_ramfs_va, kelf_sz);
-    ksetmem_8((void*)(uint64_t)PHYACC_VA(kelf_buf_pbase + kelf_sz), 0, (kelf_pages << 12) - kelf_sz);
+    memmove((void*)(u64)PHYACC_VA(kelf_buf_pbase), (void*)(u64)kelf_in_ramfs_va, kelf_sz);
+    ksetmem_8((void*)(u64)PHYACC_VA(kelf_buf_pbase + kelf_sz), 0, (kelf_pages << 12) - kelf_sz);
     init_printk("Phase 3a: kernel.elf (borrowed) at 0x%lx size=%lx",
                 (unsigned long)kelf_buf_pbase, (unsigned long)kelf_sz);
 
     // ---- 2. ELF header 校验 ----
-    uint8_t* elf_base = (uint8_t*)(uint64_t)PHYACC_VA(kelf_buf_pbase);
+    u8* elf_base = (u8*)(u64)PHYACC_VA(kelf_buf_pbase);
     Elf64_Ehdr* ehdr = (Elf64_Ehdr*)elf_base;
     if (ehdr->e_ident[EI_MAG0]!=ELFMAG0||ehdr->e_ident[EI_MAG1]!=ELFMAG1||
         ehdr->e_ident[EI_MAG2]!=ELFMAG2||ehdr->e_ident[EI_MAG3]!=ELFMAG3) {
@@ -251,7 +252,7 @@ loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early
         bool        prefix;      // true=前缀匹配（.text 兼容 .text_main）
         const char* log_name;    // 日志/失败提示用的段名（资产树名另记 asset_name）
         const char* asset_name;  // 进资产树的多arg 名字（arg0 + arg1 路由）
-        uint32_t    kseg;        // SPARROWOS_KSEG_*：身份指纹 seg_fnv64[] 的下标契约
+        u32    kseg;        // SPARROWOS_KSEG_*：身份指纹 seg_fnv64[] 的下标契约
     };
     // 段语义与 memory_base.h 的 KSPACE_* 常量对齐：
     //   .text→KSPACE_RX（RX） / .rodata→KSPACE_R（R） / .data·.bss→KSPACE_RW（RW）。
@@ -281,13 +282,13 @@ loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early
         return strcmp_in_kernel(sname, tg.name_key) == 0;
     };
 
-    uint64_t kernel_vaddr_top = 0;
+    u64 kernel_vaddr_top = 0;
 
     // 加载单个命中段：PT_LOAD 确认 → 内核区间确认 → 分配/拷贝/清零 →
     // kernel_partition->map → 资产树
     // 失败即 halt（无降级路径）：打印出错点 + 位置戳后停机，仅成功路径正常返回。
     auto load_section = [&](Elf64_Shdr& sh, const char* log_name, const char* asset_name,
-                            uint32_t kseg) -> void {
+                            u32 kseg) -> void {
         auto fail_halt = [&](const char* why) {
             init_printk("Phase 3a: %s: %s", log_name, why);
             init_fatal::halt(SRC_LOC());
@@ -308,8 +309,8 @@ loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early
         if (!in_load) fail_halt("not in any PT_LOAD");
 
         // ---- b. 内核区间确认（is_kernel_address） ----
-        uint64_t sz  = align_up(sh.sh_size, 4096);
-        uint64_t npg = sz >> 12;
+        u64 sz  = align_up(sh.sh_size, 4096);
+        u64 npg = sz >> 12;
         pgaccess acc;
         acc.is_kernel     = 1;
         acc.is_writeable  = (sh.sh_flags & SHF_WRITE) ? 1 : 0;
@@ -347,13 +348,13 @@ loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early
                                          page_state_t::kernel_persisit) != 0)
             fail_halt("pages_set failed");
         if (sh.sh_type == SHT_NOBITS) {
-            ksetmem_8((void*)(uint64_t)PHYACC_VA(pa), 0, sz);   // .bss：清零
+            ksetmem_8((void*)(u64)PHYACC_VA(pa), 0, sz);   // .bss：清零
             // NOBITS 在文件里没有源字节，对它算 FNV 没有意义 → 只记大小，掩码位留 0。
         } else {
-            void* src = (void*)(uint64_t)PHYACC_VA(kelf_buf_pbase + sh.sh_offset);
-            memmove((void*)(uint64_t)PHYACC_VA(pa), src, sh.sh_size);
+            void* src = (void*)(u64)PHYACC_VA(kelf_buf_pbase + sh.sh_offset);
+            memmove((void*)(u64)PHYACC_VA(pa), src, sh.sh_size);
             if (sz > sh.sh_size) {
-                ksetmem_8((void*)(uint64_t)PHYACC_VA(pa + sh.sh_size), 0, sz - sh.sh_size);
+                ksetmem_8((void*)(u64)PHYACC_VA(pa + sh.sh_size), 0, sz - sh.sh_size);
             }
             // 身份指纹：算的是**源字节**（借用缓冲里那份刚要搬进去的东西），
             // 与搬运共用同一个指针，不额外扫一遍文件。
@@ -386,7 +387,7 @@ loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early
                                          .ppn = pa >> 12,
                                          .npages = npg,
                                          .access = acc };
-        uint64_t vend = sh.sh_addr + sh.sh_size;
+        u64 vend = sh.sh_addr + sh.sh_size;
         if (vend > kernel_vaddr_top) kernel_vaddr_top = vend;
         init_printk("Phase 3a: %s: v=0x%lx p=0x%lx sz=0x%lx",
                     log_name, (unsigned long)sh.sh_addr, (unsigned long)pa, (unsigned long)sz);
@@ -419,9 +420,9 @@ loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early
     // 这里：ELF 只在借用窗口内可见，失败必须 fail-closed）：
     // 记录 section 的 addr/offset/size，后面还要核它与覆盖它的低半 PT_LOAD
     // 的装载映射一致（section 校验与 PT_LOAD 拷贝不能是两套互不校准的口径）。
-    uint64_t tramp_sec_addr = 0;
-    uint64_t tramp_sec_off  = 0;
-    uint64_t tramp_sec_size = 0;
+    u64 tramp_sec_addr = 0;
+    u64 tramp_sec_off  = 0;
+    u64 tramp_sec_size = 0;
     {
         bool tramp_sec_found = false;
         for (Elf64_Half si = 0; si < ehdr->e_shnum; ++si) {
@@ -473,7 +474,7 @@ loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early
     for (Elf64_Half i = 0; i < ehdr->e_phnum; ++i) {
         Elf64_Phdr* ph = (Elf64_Phdr*)(elf_base + ehdr->e_phoff + i * sizeof(Elf64_Phdr));
         if (ph->p_type != PT_LOAD || ph->p_memsz == 0) continue;
-        const uint64_t sz = align_up(ph->p_memsz, 4096);
+        const u64 sz = align_up(ph->p_memsz, 4096);
         // 跳过 phase_3a 已加载的高半内核段（以及高半 note LOAD）
         vm_interval probe = {.vpn = ph->p_vaddr >> 12, .ppn = 0,
                              .npages = sz >> 12, .access = {}};
@@ -492,21 +493,21 @@ loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early
         if (ph->p_paddr >= 0x100000ULL || sz > 0x100000ULL - ph->p_paddr)
             fail_low("outside low 1MB physical range");
         if (low_segs->count >= KERNEL_LOW_MAX_SEGS) fail_low("too many low segments");
-        for (uint32_t j = 0; j < low_segs->count; ++j) {
-            const uint64_t a0 = low_segs->segs[j].paddr;
-            const uint64_t a1 = a0 + (low_segs->segs[j].npages << 12);
+        for (u32 j = 0; j < low_segs->count; ++j) {
+            const u64 a0 = low_segs->segs[j].paddr;
+            const u64 a1 = a0 + (low_segs->segs[j].npages << 12);
             if (ph->p_paddr < a1 && a0 < ph->p_paddr + sz)
                 fail_low("overlaps another low segment");
         }
 
-        uint32_t fl = 0;
+        u32 fl = 0;
         if (ph->p_flags & PF_X) fl |= KERNEL_LOW_SEG_FLAG_X;
         if (ph->p_flags & PF_W) fl |= KERNEL_LOW_SEG_FLAG_W;
         if (ph->p_flags & PF_R) fl |= KERNEL_LOW_SEG_FLAG_R;
 
         // 直接落位到固定物理地址（经 init 世界窗口访问）。整段先清零，
         // 再拷 p_filesz；p_memsz-p_filesz 的余量（以及页尾）自然为零。
-        void* dst = (void*)(uint64_t)PHYACC_VA(ph->p_paddr);
+        void* dst = (void*)(u64)PHYACC_VA(ph->p_paddr);
         ksetmem_8(dst, 0, sz);
         if (ph->p_filesz > 0) {
             memmove(dst, elf_base + ph->p_offset, ph->p_filesz);
@@ -527,7 +528,7 @@ loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early
             tramp_sec_addr + tramp_sec_size <= ph->p_vaddr + sz &&
             tramp_sec_addr + tramp_sec_size <= ph->p_paddr + ph->p_filesz &&
             (fl & KERNEL_LOW_SEG_FLAG_X) != 0) {
-            const uint64_t rel = tramp_sec_addr - ph->p_vaddr;
+            const u64 rel = tramp_sec_addr - ph->p_vaddr;
             if (ph->p_offset + rel != tramp_sec_off) {
                 fail_low("trampoline section offset does not match covering PT_LOAD");
             }
@@ -571,8 +572,8 @@ loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early
                         "(stripped kernel?); screen text unavailable");
         } else {
             // st_size == 0 说明工具链没给尺寸：退回契约常量（shell_screen.h 布局规范）
-            const uint64_t plane_bytes = plane.size ? plane.size : UNIFONT_PLANE0_BYTES;
-            const uint64_t width_bytes = width.size ? width.size : UNIFONT_WIDTH_BYTES;
+            const u64 plane_bytes = plane.size ? plane.size : UNIFONT_PLANE0_BYTES;
+            const u64 width_bytes = width.size ? width.size : UNIFONT_WIDTH_BYTES;
             fm->plane_bytes = plane_bytes;
             fm->width_bytes = width_bytes;
             if (plane.size != 0 && plane.size != UNIFONT_PLANE0_BYTES) {
@@ -626,7 +627,7 @@ loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early
     //      kernel.elf 文件映像（build-id 只在 PT_NOTE 里，全流程只有本函数能看到它）。
     {
         ident.image_bytes = kelf_sz;
-        uint32_t bid_len = 0;
+        u32 bid_len = 0;
         if (!read_gnu_build_id(elf_base, kelf_sz, ident.build_id, &bid_len)) {
             // 不 halt：没有 build-id 只意味着身份退化成"只有段指纹"，
             // 转储本身仍然有价值。工具侧据此降级（见 2×2 判读表）。
@@ -648,7 +649,7 @@ loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early
             init_fatal::halt(SRC_LOC());
         }
         kernel_identity_t* id = reinterpret_cast<kernel_identity_t*>(
-            (uint64_t)PHYACC_VA(id_pa));
+            (u64)PHYACC_VA(id_pa));
         *id = ident;
 
         if (!asset_reg_add(asset_names::kernel_build_id_struct, id)) {
@@ -659,7 +660,7 @@ loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early
         // 一行说清"这次跑的到底是哪份 kernel.elf"——CI 与实机复盘的第一手证据。
         char hex[2 * KERNEL_BUILD_ID_MAX + 1];
         static const char k_digits[] = "0123456789abcdef";
-        for (uint32_t i = 0; i < bid_len; ++i) {
+        for (u32 i = 0; i < bid_len; ++i) {
             hex[2 * i]     = k_digits[(ident.build_id[i] >> 4) & 0xF];
             hex[2 * i + 1] = k_digits[ident.build_id[i] & 0xF];
         }
@@ -679,7 +680,7 @@ loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early
 
     // 资产树 dump（handoff 清单，字典序）
     if (g_asset_registry) {
-        char line[512]; uint32_t o = 0;
+        char line[512]; u32 o = 0;
         o += init_format(line + o, sizeof(line) - o, "Phase 3a: asset tree (%lu):",
                          (unsigned long)g_asset_registry->size());
         for (auto it = g_asset_registry->begin(); it != g_asset_registry->end(); ++it) {

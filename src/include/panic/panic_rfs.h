@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "abi/panic_v2.h"
 
@@ -36,17 +36,17 @@ namespace panic_rfs {
 
 /// 匹配/挂载的取证面（串口上一行就能定位失败在哪一段）。
 struct report {
-    uint8_t  uuid_configured;   ///< 文本里解析出了合法目标 UUID
-    uint8_t  matched;           ///< 找到 SB.uuid 命中的裸 NS
-    uint8_t  mounted;           ///< ravenfs_entity_t 构造成功（挂载成功）
-    uint8_t  reserved0;
-    int32_t  mount_rc;          ///< 挂载结果（0 = RC_OK；失败 = RC_ERR_*）
-    uint32_t ns_index;          ///< 命中的裸 NS 下标（panic_nvme::namespace_at）
-    uint32_t sb_version;        ///< 命中卷的 superblock 版本
-    uint32_t sb_block_size;     ///< 设备逻辑块大小（512e / 4Kn）
-    uint32_t reserved1;
-    uint64_t sb_total_blocks;   ///< FS_block 世界总块数（4K 单位）
-    uint64_t sb_world_base_lba; ///< FS_block[0] 在设备 LBA 空间的起点
+    u8  uuid_configured;   ///< 文本里解析出了合法目标 UUID
+    u8  matched;           ///< 找到 SB.uuid 命中的裸 NS
+    u8  mounted;           ///< ravenfs_entity_t 构造成功（挂载成功）
+    u8  reserved0;
+    i32  mount_rc;          ///< 挂载结果（0 = RC_OK；失败 = RC_ERR_*）
+    u32 ns_index;          ///< 命中的裸 NS 下标（panic_nvme::namespace_at）
+    u32 sb_version;        ///< 命中卷的 superblock 版本
+    u32 sb_block_size;     ///< 设备逻辑块大小（512e / 4Kn）
+    u32 reserved1;
+    u64 sb_total_blocks;   ///< FS_block 世界总块数（4K 单位）
+    u64 sb_world_base_lba; ///< FS_block[0] 在设备 LBA 空间的起点
 };
 
 /**

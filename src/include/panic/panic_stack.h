@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "memory/memory_base.h"   // vaddr_t / phyaddr_t
 
@@ -38,19 +38,19 @@
 // ════════════════════════════════════════════════════════════════════
 
 /// 目标大栈字节数（先按这个要，拿不到按 256K/128K/64K 阶梯回退）。
-inline constexpr uint64_t panic_big_stack_target_bytes = 512 * 1024;
+inline constexpr u64 panic_big_stack_target_bytes = 512 * 1024;
 /// 低于这个尺寸就不算"大栈"（RavenFS 实测峰值 ~19 KiB，64K 仍留 3 倍余量）。
-inline constexpr uint64_t panic_big_stack_min_bytes    = 64 * 1024;
+inline constexpr u64 panic_big_stack_min_bytes    = 64 * 1024;
 /// 两端 guard 洞各一页（not-present，写在上面直接 #PF）。
-inline constexpr uint64_t panic_big_stack_guard_bytes = 4 * 1024;
+inline constexpr u64 panic_big_stack_guard_bytes = 4 * 1024;
 
 struct panic_big_stack_info {
     vaddr_t  data_va;     ///< 数据区起点（下洞之后第一页）
     vaddr_t  span_lo;     ///< 整段起点（含下洞）
     vaddr_t  span_hi;     ///< 整段上界（exclusive，含上洞）
-    uint64_t bytes;       ///< 数据区字节数（= 可用栈空间）
+    u64 bytes;       ///< 数据区字节数（= 可用栈空间）
     phyaddr_t pa;         ///< 物理基址
-    uint8_t  ready;       ///< 1 = 已映射并涂色；0 = 失败（其余字段无意义）
+    u8  ready;       ///< 1 = 已映射并涂色；0 = 失败（其余字段无意义）
 };
 
 /**
@@ -62,7 +62,7 @@ struct panic_big_stack_info {
  * 前置条件：panic_pmem 与 panic_mmu 都已就绪（运行期分区可映射）。本函数
  * 自己在内部按阶梯回退，失败只打日志。
  */
-uint64_t panic_stack_install();
+u64 panic_stack_install();
 
 /// 大栈是否可用（main 侧据此决定要不要跑 RavenFS 这类大栈业务）。
 bool panic_stack_big_active();
@@ -74,14 +74,14 @@ const panic_big_stack_info* panic_stack_get();
  * 大栈已用字节数高水位（扫描涂色，从数据区底部往上找第一个非 0xA5 字节）。
  * 必须在大栈装好之后、且确实跑在大栈上时调用才有意义；未装好返回 0。
  */
-uint64_t panic_stack_high_water();
+u64 panic_stack_high_water();
 
 /// 起始小栈的已用高水位（同样靠涂色：stage1 开头涂，切栈前扫）。
 /// 由 main 侧在 stage1 里调用，返回字节数；未涂色返回 0。
-uint64_t panic_boot_stack_peak();
+u64 panic_boot_stack_peak();
 
 /// 起始小栈的总字节数（panic.ld 的 .stack 段大小）。
-uint64_t panic_boot_stack_size();
+u64 panic_boot_stack_size();
 
 /// 给起始小栈涂色（0xA5）。必须在 stage1 的**第一条**调用：它只涂当前 RSP
 /// 以下的区域，之前的栈使用不留证据 —— 这正是"stage1 自己的高水位"。

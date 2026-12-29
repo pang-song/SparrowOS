@@ -17,52 +17,52 @@
  * 本头只含纯内联常量/函数，不依赖内核状态，可被 bdev/kernel/kshell 共用。
  */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 namespace swap_header {
 
-inline constexpr uint32_t kPageBytes       = 4096;
-inline constexpr uint32_t kVersionOffset   = 1024;
-inline constexpr uint32_t kLastPageOffset  = 1028;
-inline constexpr uint32_t kUuidOffset      = 1036;
-inline constexpr uint32_t kUuidBytes       = 16;
-inline constexpr uint32_t kMagicOffset     = 4086; /* 4096 - 10 */
-inline constexpr uint32_t kMagicBytes      = 10;
-inline constexpr uint32_t kLinuxVersion    = 1;
+inline constexpr u32 kPageBytes       = 4096;
+inline constexpr u32 kVersionOffset   = 1024;
+inline constexpr u32 kLastPageOffset  = 1028;
+inline constexpr u32 kUuidOffset      = 1036;
+inline constexpr u32 kUuidBytes       = 16;
+inline constexpr u32 kMagicOffset     = 4086; /* 4096 - 10 */
+inline constexpr u32 kMagicBytes      = 10;
+inline constexpr u32 kLinuxVersion    = 1;
 
-inline constexpr uint8_t kMagic[kMagicBytes] = {
+inline constexpr u8 kMagic[kMagicBytes] = {
     'S', 'W', 'A', 'P', 'S', 'P', 'A', 'C', 'E', '2'
 };
 
-inline uint32_t le32(const uint8_t* p)
+inline u32 le32(const u8* p)
 {
-    return static_cast<uint32_t>(p[0]) |
-           (static_cast<uint32_t>(p[1]) << 8) |
-           (static_cast<uint32_t>(p[2]) << 16) |
-           (static_cast<uint32_t>(p[3]) << 24);
+    return static_cast<u32>(p[0]) |
+           (static_cast<u32>(p[1]) << 8) |
+           (static_cast<u32>(p[2]) << 16) |
+           (static_cast<u32>(p[3]) << 24);
 }
 
 /* 已知非 swap 文件系统在首 4096B 内可见的签名（显式防御；btrfs superblock
  * 在 0x10040，不在首页，但缺少 Linux swap magic 已被白名单拒绝）。 */
-inline bool has_known_non_swap_fs_signature(const uint8_t* p, uint64_t page_bytes)
+inline bool has_known_non_swap_fs_signature(const u8* p, u64 page_bytes)
 {
     if (p == nullptr || page_bytes < kPageBytes) return false;
     /* RavenFS v2.0 superblock magic[0] @offset 0 = "RAVENFS\0"（小端 0x0053464E45564152） */
-    static constexpr uint8_t kRavenFsMagic[8] = {
+    static constexpr u8 kRavenFsMagic[8] = {
         'R', 'A', 'V', 'E', 'N', 'F', 'S', 0
     };
     bool raven = true;
-    for (uint32_t i = 0; i < 8; ++i) {
+    for (u32 i = 0; i < 8; ++i) {
         if (p[i] != kRavenFsMagic[i]) { raven = false; break; }
     }
     if (raven) return true;
 
     /* NTFS boot sector OEM ID "NTFS    " @offset 3 */
-    static constexpr uint8_t kNtfsMagic[8] = {
+    static constexpr u8 kNtfsMagic[8] = {
         'N', 'T', 'F', 'S', ' ', ' ', ' ', ' '
     };
     bool ntfs = true;
-    for (uint32_t i = 0; i < 8; ++i) {
+    for (u32 i = 0; i < 8; ++i) {
         if (p[3 + i] != kNtfsMagic[i]) { ntfs = false; break; }
     }
     if (ntfs) return true;
@@ -73,11 +73,11 @@ inline bool has_known_non_swap_fs_signature(const uint8_t* p, uint64_t page_byte
     return false;
 }
 
-inline bool is_linux_swap_signature(const uint8_t* page, uint64_t page_bytes)
+inline bool is_linux_swap_signature(const u8* page, u64 page_bytes)
 {
     if (page == nullptr || page_bytes < kPageBytes) return false;
     if (has_known_non_swap_fs_signature(page, page_bytes)) return false;
-    for (uint32_t i = 0; i < kMagicBytes; ++i) {
+    for (u32 i = 0; i < kMagicBytes; ++i) {
         if (page[kMagicOffset + i] != kMagic[i]) return false;
     }
     return le32(page + kVersionOffset) == kLinuxVersion;
@@ -87,16 +87,16 @@ inline bool is_linux_swap_signature(const uint8_t* page, uint64_t page_bytes)
  * capacity_bytes 为 bdev 窗口字节数，必须 4K 整除且 >= 2 页（slot0 头 + 至少
  * 1 个可用槽）；last_page（Linux: 最后一页索引）必须落在窗口内且非 0。
  * 成功返回 true 且 *out_pages = capacity_bytes / 4096（若指针非空）。 */
-inline bool validate_linux_swap(const uint8_t* page, uint64_t page_bytes,
-                                uint64_t capacity_bytes, uint64_t* out_pages)
+inline bool validate_linux_swap(const u8* page, u64 page_bytes,
+                                u64 capacity_bytes, u64* out_pages)
 {
     if (out_pages != nullptr) *out_pages = 0;
     if (!is_linux_swap_signature(page, page_bytes)) return false;
     if ((capacity_bytes & (kPageBytes - 1u)) != 0) return false;
     if (capacity_bytes < 2ull * kPageBytes) return false;
-    const uint64_t pages = capacity_bytes / kPageBytes;
-    const uint32_t last_page = le32(page + kLastPageOffset);
-    if (last_page == 0 || static_cast<uint64_t>(last_page) >= pages) return false;
+    const u64 pages = capacity_bytes / kPageBytes;
+    const u32 last_page = le32(page + kLastPageOffset);
+    if (last_page == 0 || static_cast<u64>(last_page) >= pages) return false;
     if (out_pages != nullptr) *out_pages = pages;
     return true;
 }

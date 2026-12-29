@@ -18,13 +18,13 @@
  * 失败语义：日志卷不可用（DISABLED / NO_DEVICE / MOUNT_FAILED / IO_ERROR）
  * 不是错误，是正常降级——返回 not_ready，调用方跳过落盘即可。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 
 namespace aux_text_log {
 
-constexpr uint32_t kPathMax = 128;
+constexpr u32 kPathMax = 128;
 
-enum class result_code : uint8_t {
+enum class result_code : u8 {
     ok = 0,
     not_ready,      ///< kshell_log 不是 READY（无卷/未挂载/IO_ERROR）
     bad_name,       ///< stem 为空、含 '/' / ':'，或拼出的路径过长
@@ -40,15 +40,15 @@ struct result {
 };
 
 /// 日志卷当前是否 READY；ready 时把目录与 boot salt 拷出（可传 nullptr）。
-bool available(char* dir, uint32_t dir_cap, char* salt, uint32_t salt_cap);
+bool available(char* dir, u32 dir_cap, char* salt, u32 salt_cap);
 
 /// 只算路径、不碰盘：ok 时 out = "<X:>/<dir>/<stem>.txt"。
-result compose_path(const char* stem, char* out, uint32_t cap);
+result compose_path(const char* stem, char* out, u32 cap);
 
 /**
  * 把 `text[0..len)` 追加到 `<X:>/<dir>/<stem>.txt`（不存在则创建）。
  * 同一 kshell 线程串行调用；每块独立提交。
  */
-result append(const char* stem, const char* text, uint32_t len);
+result append(const char* stem, const char* text, u32 len);
 
 }  // namespace aux_text_log

@@ -32,7 +32,7 @@
  *   `device_v1_lifecycle.cpp::profile_for()` 依次询问。H1 只有 82574 一份，
  *   H2 增加 `family_pch_lookup()`，共用层不动。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "abi/src_loc.h"                                 // loc_code_t / SRC_LOC()
 #include "arch/x86_64/core_hardwares/e1000e/device.hpp"  // device::mac_type
@@ -48,12 +48,12 @@ namespace e1000e_phy {
  * 当前是哪一页未知」——第一次访问会先写页选择寄存器，避免继承固件留下的
  * 页号读到错误寄存器。家族实现每次成功选页后把新页号写回缓存。
  */
-inline constexpr uint32_t page_unknown = 0xFFFFFFFFu;
+inline constexpr u32 page_unknown = 0xFFFFFFFFu;
 
 struct phy_ctx {
-    volatile uint8_t* regs;
-    uint16_t          addr;
-    uint32_t          page;
+    volatile u8* regs;
+    u16          addr;
+    u32          page;
 };
 
 /**
@@ -64,9 +64,9 @@ struct phy_ctx {
  */
 struct family_ops {
     /// 分页读：`0 <= page <= 0xFFFF`，`reg` 是 PHY 寄存器号（实现取低 5 位）。
-    loc_code_t (*read_reg)(phy_ctx& ctx, uint32_t page, uint32_t reg, uint16_t* out);
+    loc_code_t (*read_reg)(phy_ctx& ctx, u32 page, u32 reg, u16* out);
     /// 分页写。成功后调用方负责回读校验（共用层不假设硬件自证）。
-    loc_code_t (*write_reg)(phy_ctx& ctx, uint32_t page, uint32_t reg, uint16_t value);
+    loc_code_t (*write_reg)(phy_ctx& ctx, u32 page, u32 reg, u16 value);
     /// 家族私有准备动作：82574 空实现；PCH 上放 gate/ULP/SMBus/LANPHYPC/K1。
     loc_code_t (*prepare)(phy_ctx& ctx);
     /// PHY 复位：82574 是 `CTRL.PHY_RST` 脉冲；PCH 还要等 `LAN_INIT_DONE`。
@@ -76,7 +76,7 @@ struct family_ops {
     /// link up 之后的家族 workaround（H2c：PCH post-link）。
     /// 82574 填 `nullptr`（Linux `check_for_copper_link` 的 82574 路径没有这一段）。
     /// 传入的是 MAC `STATUS` 解出的当前速率/双工；失败只告警，不阻断。
-    loc_code_t (*link_up)(phy_ctx& ctx, uint32_t speed_mbps, bool full_duplex);
+    loc_code_t (*link_up)(phy_ctx& ctx, u32 speed_mbps, bool full_duplex);
     /**
      * 巨帧（MTU > 1500）的家族 workaround（H4）。
      *
@@ -104,7 +104,7 @@ struct family_ops {
      * `mask == 0` 表示整块不跑（默认）。KMRN `HD_CTRL` bits11:8=0xB 与
      * `HV_PM_CTRL` bit10 在 enable/disable 两个分支里取值相同，不作为变量。
      */
-    loc_code_t (*jumbo)(phy_ctx& ctx, uint32_t mask);
+    loc_code_t (*jumbo)(phy_ctx& ctx, u32 mask);
     /**
      * TX 环建立时的 `TIPG` 初始化（H3）。
      *
@@ -120,7 +120,7 @@ struct family_ops {
      *   · PCH 填 `nullptr`（让 link-up 路径独占 `IPGT`，`IPGR2` 保持原值）。
      * `regs` 是 BAR0 的 UC 窗口；实现内部走 MMIO 写，不在这里返回错误。
      */
-    void (*tx_tipg_init)(volatile uint8_t* regs);
+    void (*tx_tipg_init)(volatile u8* regs);
     /**
      * NVM 字读（R0.5）。`word_off` / `count` 都是 NVM **字**（不是字节），
      * `out` 由调用方提供，长度至少 `count`。
@@ -133,8 +133,8 @@ struct family_ops {
      * 82574 填 `nullptr`：那一代走 `EERD`，本轮不实现（也没有调用方）。
      * 本 op **只读**，不改任何持久状态；失败返回非 0，调用方决定是否降级。
      */
-    loc_code_t (*nvm_read)(volatile uint8_t* regs, uint16_t word_off,
-                           uint16_t count, uint16_t* out);
+    loc_code_t (*nvm_read)(volatile u8* regs, u16 word_off,
+                           u16 count, u16* out);
 };
 
 /**
@@ -144,13 +144,13 @@ struct family_ops {
  * `mac` 只用于 `status` 显示与后续分支，不参与门禁——门禁是「查得到 profile」。
  */
 struct family_profile {
-    uint16_t                     device_ids[4];
+    u16                     device_ids[4];
     e1000e_abi::device::mac_type mac;
-    uint32_t                     phy_ids[3];
+    u32                     phy_ids[3];
     /// page 0 / IEEE 寄存器（BMCR/BMSR/PHYID…）的 MDIO 地址。
     /// 82574 是 1；I219（PCH HV）是 2（Linux `e1000_get_phy_addr_for_hv_page`）。
     /// 共用层（`read_phy_report`）直接取这个字段，不写 `if (pch)`。
-    uint16_t                     page0_addr;
+    u16                     page0_addr;
     const family_ops*            ops;
 };
 
@@ -163,7 +163,7 @@ struct mdic_detail {
     bool     ready;
     bool     error;
     bool     echo_ok;
-    uint16_t data;
+    u16 data;
 };
 
 /**
@@ -175,9 +175,9 @@ struct mdic_detail {
  * 返回 0 仅当三项判据同时成立；超时 / ERROR / 回读不符都返回 `SRC_LOC()`。
  * `detail` 可为 nullptr；非空时无论成败都写入本次传输的分解结果。
  */
-loc_code_t mdic_read(phy_ctx& ctx, uint32_t reg, uint16_t* out,
+loc_code_t mdic_read(phy_ctx& ctx, u32 reg, u16* out,
                      mdic_detail* detail = nullptr);
-loc_code_t mdic_write(phy_ctx& ctx, uint32_t reg, uint16_t value,
+loc_code_t mdic_write(phy_ctx& ctx, u32 reg, u16 value,
                       mdic_detail* detail = nullptr);
 
 /**
@@ -188,20 +188,20 @@ loc_code_t mdic_write(phy_ctx& ctx, uint32_t reg, uint16_t value,
 loc_code_t phy_power_up(phy_ctx& ctx, const family_ops& ops);
 
 /// 共用 PHY ID 读：PHYSID1（reg 2）<< 16 | PHYSID2（reg 3），低 4 位是 rev。
-loc_code_t phy_read_id(phy_ctx& ctx, const family_ops& ops, uint32_t* out_id);
+loc_code_t phy_read_id(phy_ctx& ctx, const family_ops& ops, u32* out_id);
 
 /// `id` 是否命中 profile 的 PHY ID 表（表中 0 表示表尾）。
-bool phy_id_matches(const family_profile& profile, uint32_t id);
+bool phy_id_matches(const family_profile& profile, u32 id);
 
 /// 82574 / 82574LA / 82583V 家族（`family_82574.cpp`）。命中返回 profile，否则 nullptr。
-const family_profile* family_82574_lookup(uint16_t device_id);
+const family_profile* family_82574_lookup(u16 device_id);
 
 /// I219（PCH MTP，`family_pch.cpp`）家族。命中返回 profile，否则 nullptr。
-const family_profile* family_pch_lookup(uint16_t device_id);
+const family_profile* family_pch_lookup(u16 device_id);
 
 /// I219（`pch_spt` 及以后）的 NVM 字读（`family_pch_nvm.cpp`，R0.5）。
 /// 只读；入参是 NVM 字偏移与字数。SPT+ 走 flash 窗口的 32 位访问。
-loc_code_t pch_nvm_read_words(volatile uint8_t* regs, uint16_t word_off,
-                              uint16_t count, uint16_t* out);
+loc_code_t pch_nvm_read_words(volatile u8* regs, u16 word_off,
+                              u16 count, u16* out);
 
 } // namespace e1000e_phy

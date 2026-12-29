@@ -21,7 +21,7 @@
  *     由 namespace_device 按 controller::max_io_bytes() 切片后逐片调用；
  *     每片都满足上面的 MPS 对齐/整倍数条件。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "init/core_hardwares/block_device.h"
 #include "init/core_hardwares/nvme/nvme_hw_contract.h"
 #include "init/core_hardwares/nvme/nvme_platform.h"
@@ -39,13 +39,13 @@ public:
      *
      * 条件不满足时 configured() 为 false，后续 build() 返回 no_resource。
      */
-    void configure(dma_buffer list_page, uint32_t mps_shift)
+    void configure(dma_buffer list_page, u32 mps_shift)
     {
         list_ = list_page;
         mps_shift_ = mps_shift;
         capacity_pages_ = 0;
 
-        const uint64_t mps = 1ull << mps_shift;
+        const u64 mps = 1ull << mps_shift;
         if (!list_.valid() || list_.bytes != mps || (list_.pa & (mps - 1)) != 0) {
             return;
         }
@@ -54,21 +54,21 @@ public:
         }
         // PRP1 覆盖第 1 页；List 页 entries 0..(N-2) 覆盖第 2..N 页，
         // 末项（entry N-1）按规范保留给链指针。故单条命令最多 N 页（4K MPS → 512）。
-        const uint32_t entries_per_page = (uint32_t)(mps / sizeof(uint64_t));
+        const u32 entries_per_page = (u32)(mps / sizeof(u64));
         capacity_pages_ = entries_per_page;
     }
 
     bool configured() const { return list_.valid() && capacity_pages_ != 0; }
 
-    uint32_t mps_shift() const { return mps_shift_; }
+    u32 mps_shift() const { return mps_shift_; }
 
     /// 单条命令可覆盖的最大数据页数（含 PRP1/PRP2）。
-    uint32_t capacity_pages() const { return capacity_pages_; }
+    u32 capacity_pages() const { return capacity_pages_; }
 
     /// 单条命令可覆盖的最大字节数。
-    uint64_t capacity_bytes() const
+    u64 capacity_bytes() const
     {
-        return (uint64_t)capacity_pages_ << mps_shift_;
+        return (u64)capacity_pages_ << mps_shift_;
     }
 
     /**
@@ -80,13 +80,13 @@ public:
      * @param prp1_out   输出 PRP1
      * @param prp2_out   输出 PRP2（1 页时为 0）
      */
-    blk::result build(uint64_t data_pa, uint32_t data_pages,
-                      uint64_t& prp1_out, uint64_t& prp2_out) const;
+    blk::result build(u64 data_pa, u32 data_pages,
+                      u64& prp1_out, u64& prp2_out) const;
 
 private:
     dma_buffer list_{};
-    uint32_t   mps_shift_ = 12;
-    uint32_t   capacity_pages_ = 0;
+    u32   mps_shift_ = 12;
+    u32   capacity_pages_ = 0;
 };
 
 } // namespace nvme

@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "arch/x86_64/core_hardwares/NVMe/NVMe_surface.h"
 #include "arch/x86_64/core_hardwares/NVMe/Identify_structues.h"
 #include "arch/x86_64/core_hardwares/NVMe/cmd_build.h"
@@ -10,13 +11,13 @@
 #include <arch/x86_64/cpuid_intel.h>   // fast_get_processor_id()（pick_submit_qid）
 #include "Scheduler/kthread_abi.h"
 
-extern uint32_t logical_processor_count;
+extern u32 logical_processor_count;
 
 // ============================================================
 // 常量 & 辅助
 // ============================================================
-static constexpr uint32_t CQ_ENTRY_SIZE = 16;
-static constexpr uint32_t SQ_ENTRY_SIZE = 64;
+static constexpr u32 CQ_ENTRY_SIZE = 16;
+static constexpr u32 SQ_ENTRY_SIZE = 64;
 
 // ============================================================
 // create_io_cq：完整创建 I/O Completion Queue
@@ -27,11 +28,11 @@ static constexpr uint32_t SQ_ENTRY_SIZE = 64;
 // 4. 发送 Create I/O CQ 命令
 // 5. 失败 -> 回滚释放所有资源
 // ============================================================
-NVMe::command_result_t NVMe_Controller::create_io_cq(uint16_t qid, uint16_t qsize,
+NVMe::command_result_t NVMe_Controller::create_io_cq(u16 qid, u16 qsize,
                                                       bool ien)
 {
     // ---- 1. 分配 ring buffer ----
-    uint32_t cq_bytes = align_up(qsize * CQ_ENTRY_SIZE, 4096);
+    u32 cq_bytes = align_up(qsize * CQ_ENTRY_SIZE, 4096);
     phyaddr_t cq_ring_pa = 0;
     int alloc_rc = FreePagesAllocator::alloc(
         cq_bytes, BUDDY_ALLOC_DEFAULT_FLAG, page_state_t::kernel_pinned, &cq_ring_pa);
@@ -80,11 +81,11 @@ NVMe::command_result_t NVMe_Controller::create_io_cq(uint16_t qid, uint16_t qsiz
 // 3. 发送 Create I/O SQ 命令
 // 4. 失败 -> 回滚释放所有资源
 // ============================================================
-NVMe::command_result_t NVMe_Controller::create_io_sq(uint16_t qid, uint16_t qsize,
-                                                      uint16_t cqid, uint8_t qprio)
+NVMe::command_result_t NVMe_Controller::create_io_sq(u16 qid, u16 qsize,
+                                                      u16 cqid, u8 qprio)
 {
     // ---- 1. 分配 ring buffer ----
-    uint32_t sq_bytes = align_up(qsize * SQ_ENTRY_SIZE, 4096);
+    u32 sq_bytes = align_up(qsize * SQ_ENTRY_SIZE, 4096);
     phyaddr_t sq_ring_pa = 0;
     int alloc_rc = FreePagesAllocator::alloc(
         sq_bytes, BUDDY_ALLOC_DEFAULT_FLAG, page_state_t::kernel_pinned, &sq_ring_pa);
@@ -124,18 +125,18 @@ NVMe::command_result_t NVMe_Controller::create_io_sq(uint16_t qid, uint16_t qsiz
 // 2. 发送 Delete I/O SQ 命令
 // 3. 释放 ring / bitmap
 // ============================================================
-NVMe::command_result_t NVMe_Controller::delete_io_sq(uint16_t qid)
+NVMe::command_result_t NVMe_Controller::delete_io_sq(u16 qid)
 {
-    constexpr uint32_t DRAIN_PER_BIT_MS = 500;
+    constexpr u32 DRAIN_PER_BIT_MS = 500;
 
     if (sqs[qid].sq_ring == 0)
         return NVMe::command_result_t{};
 
     // ---- 1. 逐 bit 等待排空 ----
-    for (uint32_t i = 0; i < (uint32_t)sqs[qid].num_of_entries; i++) {
+    for (u32 i = 0; i < (u32)sqs[qid].num_of_entries; i++) {
         if (!sqs[qid].flying_slots[i]) continue;
 
-        uint32_t waited = 0;
+        u32 waited = 0;
         while (waited < DRAIN_PER_BIT_MS) {
             if (!sqs[qid].flying_slots[i]) break;
             kthread_sleep_hres(1 * 1000);
@@ -144,7 +145,7 @@ NVMe::command_result_t NVMe_Controller::delete_io_sq(uint16_t qid)
 
         if (sqs[qid].flying_slots[i]) {
             pr_err("[NVMe] SQ %u slot %u drain timeout\n",
-                   (uint32_t)qid, (uint32_t)i);
+                   (u32)qid, (u32)i);
             return NVMe::command_result_t{ .fields = { .result_type = NVMe::command_result_types::timeout } };
         }
     }
@@ -156,7 +157,7 @@ NVMe::command_result_t NVMe_Controller::delete_io_sq(uint16_t qid)
     // ---- 3. 释放资源（内嵌数据无需释放，只释放外部 ring）----
     if (sqs[qid].sq_ring != 0) {
         FreePagesAllocator::free(sqs[qid].sq_ring,
-                                 align_up((uint32_t)sqs[qid].num_of_entries * SQ_ENTRY_SIZE, 4096));
+                                 align_up((u32)sqs[qid].num_of_entries * SQ_ENTRY_SIZE, 4096));
         sqs[qid].sq_ring = 0;
     }
     sqs[qid] = sq_complex_t{};
@@ -171,7 +172,7 @@ NVMe::command_result_t NVMe_Controller::delete_io_sq(uint16_t qid)
 // 2. 释放 ring buffer
 // 3. 释放 MSI-X 向量
 // ============================================================
-NVMe::command_result_t NVMe_Controller::delete_io_cq(uint16_t qid)
+NVMe::command_result_t NVMe_Controller::delete_io_cq(u16 qid)
 {
     if (cqs[qid].cq_ring == 0)
         return NVMe::command_result_t{};
@@ -183,7 +184,7 @@ NVMe::command_result_t NVMe_Controller::delete_io_cq(uint16_t qid)
     // ---- 2. 释放 ring ----
     if (cqs[qid].cq_ring != 0) {
         FreePagesAllocator::free(cqs[qid].cq_ring,
-                                 align_up((uint32_t)cqs[qid].num_of_entries * CQ_ENTRY_SIZE, 4096));
+                                 align_up((u32)cqs[qid].num_of_entries * CQ_ENTRY_SIZE, 4096));
         cqs[qid].cq_ring = 0;
     }
 
@@ -199,11 +200,11 @@ NVMe::command_result_t NVMe_Controller::delete_io_cq(uint16_t qid)
 // ============================================================
 // io_queue_init：批量 I/O 队列初始化
 // ============================================================
-NVMe::command_result_t NVMe_Controller::io_queue_init(uint16_t iosq_count,
-                                                       uint16_t iocq_count)
+NVMe::command_result_t NVMe_Controller::io_queue_init(u16 iosq_count,
+                                                       u16 iocq_count)
 {
     pr_info("[NVMe] queue negotiation: req iosq=%u iocq=%u\n",
-            (uint32_t)iosq_count, (uint32_t)iocq_count);
+            (u32)iosq_count, (u32)iocq_count);
 
     // ---- 1. Set Features Number of Queues ----
     NVMe::command_result_t r = set_features_num_queues(iosq_count, iocq_count);
@@ -218,44 +219,44 @@ NVMe::command_result_t NVMe_Controller::io_queue_init(uint16_t iosq_count,
     // 控制器可以少于请求（客户端盘常见，如 16 个 I/O 队列 vs 22 个逻辑核）。
     // 必须按授予数创建：否则 sq_count 会虚高，提交路径把命令投到从未创建的
     // 队列（sq_ring == 0）——实体机上就是写空指针 / 等待永不完成的谓词。
-    const uint32_t grant_dw   = (uint32_t)r.fields.cmd_spcify;
-    uint32_t       granted_sq = (grant_dw & 0xFFFFu) + 1u;
-    uint32_t       granted_cq = (grant_dw >> 16) + 1u;
+    const u32 grant_dw   = (u32)r.fields.cmd_spcify;
+    u32       granted_sq = (grant_dw & 0xFFFFu) + 1u;
+    u32       granted_cq = (grant_dw >> 16) + 1u;
     if (granted_sq > iosq_count) granted_sq = iosq_count;
     if (granted_cq > iocq_count) granted_cq = iocq_count;
     if (granted_sq == 0) granted_sq = 1;
     if (granted_cq == 0) granted_cq = 1;
     pr_info("[NVMe] queue grant: sq=%u cq=%u (requested sq=%u cq=%u)\n",
-            granted_sq, granted_cq, (uint32_t)iosq_count, (uint32_t)iocq_count);
+            granted_sq, granted_cq, (u32)iosq_count, (u32)iocq_count);
 
     // ---- 2. 创建 I/O CQ (qid 1..granted_cq) ----
-    for (uint16_t qid = 1; qid <= (uint16_t)granted_cq; qid++) {
+    for (u16 qid = 1; qid <= (u16)granted_cq; qid++) {
         r = create_io_cq(qid, IO_CQ_ENTRY_COUNT, true);
         if (r.fields.result_type != NVMe::command_result_types::command_executed || NVMe::status::is_error(r.fields.status)) {
-            pr_err("[NVMe] create_io_cq qid=%u failed\n", (uint32_t)qid);
+            pr_err("[NVMe] create_io_cq qid=%u failed\n", (u32)qid);
             continue;
         }
-        pr_info("[NVMe] CQ %u created\n", (uint32_t)qid);
+        pr_info("[NVMe] CQ %u created\n", (u32)qid);
     }
 
     // ---- 3. 创建 I/O SQ (sqid 1..granted_sq), round-robin -> CQ ----
-    for (uint16_t sqid = 1; sqid <= (uint16_t)granted_sq; sqid++) {
-        uint16_t cqid = (uint16_t)(((sqid - 1) % granted_cq) + 1);
+    for (u16 sqid = 1; sqid <= (u16)granted_sq; sqid++) {
+        u16 cqid = (u16)(((sqid - 1) % granted_cq) + 1);
 
         r = create_io_sq(sqid, IO_SQ_ENTRY_COUNT, cqid,
                           NVMe::cmd::sq_prio::HIGH);
         if (r.fields.result_type != NVMe::command_result_types::command_executed || NVMe::status::is_error(r.fields.status)) {
-            pr_err("[NVMe] create_io_sq sqid=%u failed\n", (uint32_t)sqid);
+            pr_err("[NVMe] create_io_sq sqid=%u failed\n", (u32)sqid);
             continue;
         }
-        pr_info("[NVMe] SQ %u (->CQ %u) created\n", (uint32_t)sqid, (uint32_t)cqid);
+        pr_info("[NVMe] SQ %u (->CQ %u) created\n", (u32)sqid, (u32)cqid);
     }
 
     // 数组下标上界跟着「实际授予」收缩：pick_submit_qid() / 旧路径都靠
     // sq_count 判断队列是否存在。创建失败留下的洞由 pick_submit_qid 的
     // sq_ring 检查兜住。
-    this->sq_count = (uint16_t)(granted_sq + 1);
-    this->cq_count = (uint16_t)(granted_cq + 1);
+    this->sq_count = (u16)(granted_sq + 1);
+    this->cq_count = (u16)(granted_cq + 1);
 
     pr_info("[NVMe] io_queue_init done\n");
     return NVMe::command_result_t{};
@@ -264,20 +265,20 @@ NVMe::command_result_t NVMe_Controller::io_queue_init(uint16_t iosq_count,
 // ============================================================
 // pick_submit_qid：选一个「确实存在」的 I/O 提交队列
 // ============================================================
-uint16_t NVMe_Controller::pick_submit_qid() const
+u16 NVMe_Controller::pick_submit_qid() const
 {
     // 没有 I/O 队列（只有 Admin）：返回 1，让 try_cmd_submit 的 sq_ring==0
     // 检查把它当成「不可用」拒绝，绝不落到 qid 0 的 Admin 队列上。
     if (sq_count <= 1) return 1;
 
-    uint32_t qid = fast_get_processor_id() + 1;
-    if (qid >= sq_count) qid = (uint32_t)sq_count - 1;
+    u32 qid = fast_get_processor_id() + 1;
+    if (qid >= sq_count) qid = (u32)sq_count - 1;
 
     // 向下回退到第一个已建好的队列（协商裁剪或创建失败会留洞）。
     while (qid > 1 &&
            (sqs[qid].sq_ring == 0 || sqs[qid].num_of_entries == 0))
         --qid;
-    return (uint16_t)qid;
+    return (u16)qid;
 }
 
 // ============================================================
@@ -286,20 +287,20 @@ uint16_t NVMe_Controller::pick_submit_qid() const
 NVMe::command_result_t NVMe_Controller::io_queue_free()
 {
     // ---- 1. 删除所有 I/O SQ ----
-    for (uint16_t qid = 1; qid < sq_count; qid++) {
+    for (u16 qid = 1; qid < sq_count; qid++) {
         if (sqs[qid].sq_ring == 0) continue;
         NVMe::command_result_t r = delete_io_sq(qid);
         if (r.fields.result_type != NVMe::command_result_types::command_executed || NVMe::status::is_error(r.fields.status)) {
-            pr_err("[NVMe] delete_io_sq qid=%u failed\n", (uint32_t)qid);
+            pr_err("[NVMe] delete_io_sq qid=%u failed\n", (u32)qid);
         }
     }
 
     // ---- 2. 删除所有 I/O CQ ----
-    for (uint16_t qid = 1; qid < cq_count; qid++) {
+    for (u16 qid = 1; qid < cq_count; qid++) {
         if (cqs[qid].cq_ring == 0) continue;
         NVMe::command_result_t r = delete_io_cq(qid);
         if (r.fields.result_type != NVMe::command_result_types::command_executed || NVMe::status::is_error(r.fields.status)) {
-            pr_err("[NVMe] delete_io_cq qid=%u failed\n", (uint32_t)qid);
+            pr_err("[NVMe] delete_io_cq qid=%u failed\n", (u32)qid);
         }
     }
 

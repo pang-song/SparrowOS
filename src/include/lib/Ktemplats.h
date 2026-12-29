@@ -1,7 +1,7 @@
 // Ktemplats.h — 内核无 STL 通用容器（位图/双链表/红黑树/rb_map）
 #pragma once
 
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <stddef.h>
 #include "bitmap.h"
 #include "util/OS_utils.h"
@@ -26,7 +26,7 @@ namespace Ktemplats {
 class kernel_bitmap : public bitmap_t
 {
 public:
-    kernel_bitmap(uint64_t bit_count);
+    kernel_bitmap(u64 bit_count);
     ~kernel_bitmap();
     kernel_bitmap(const kernel_bitmap&) = delete;
     kernel_bitmap& operator=(const kernel_bitmap&) = delete;
@@ -1028,7 +1028,7 @@ private:
  *   Compare —— int (*)(const T&, const T&)：a<b 返负、a==b 返 0、a>b 返正。
  *
  * 用法（一条区间同时挂两棵树）：
- *   struct run { uint64_t base, len; RBIntrusiveNode by_base, by_size; };
+ *   struct run { u64 base, len; RBIntrusiveNode by_base, by_size; };
  *   struct hooks_base {
  *       static RBIntrusiveNode& node(run& r) { return r.by_base; }
  *       static run& owner(RBIntrusiveNode& n) {

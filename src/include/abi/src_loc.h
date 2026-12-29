@@ -16,44 +16,44 @@
 //   出错时 halt 打印魔法值 → 宿主脚本经 srcloc.json 二分查表还原 path:line。
 //   srcloc.json 是纯宿主构建产物，绝不进入 initramfs / 映像。
 // ════════════════════════════════════════════════════════════════
-#include <stdint.h>
+#include "abi/base_types.h"
 
-using loc_code_t = uint64_t;
+using loc_code_t = u64;
 
 namespace src_loc {
 
 // 常量：行号掩码（20 bit）、hash 掩码（44 bit）
-constexpr uint64_t LINE_MASK   = 0xFFFFFull;          // [0:19]
-constexpr uint64_t LINE_SHIFT  = 20;
-constexpr uint64_t HASH_MASK   = 0xFFFFFFFFFFFull;    // [20:63]，44 bit
+constexpr u64 LINE_MASK   = 0xFFFFFull;          // [0:19]
+constexpr u64 LINE_SHIFT  = 20;
+constexpr u64 HASH_MASK   = 0xFFFFFFFFFFFull;    // [20:63]，44 bit
 
 // FNV-1a 64 位，掩到 44 bit。确定性、可离线复算。
 // 注意：输入必须是编译器看到的 __FILE__ 字符串（当前 CMake 传绝对路径），
 // 宿主 dumper 用 PJ_ROOT + "/" + 相对路径 复算同一字符串。
-constexpr uint64_t hash44(const char* s)
+constexpr u64 hash44(const char* s)
 {
-    uint64_t h = 0xcbf29ce484222325ull;
+    u64 h = 0xcbf29ce484222325ull;
     while (*s) {
-        h ^= (uint8_t)*s++;
+        h ^= (u8)*s++;
         h *= 0x100000001b3ull;
     }
     return h & HASH_MASK;
 }
 
 // 编码：路径 hash << 20 | 行号
-constexpr loc_code_t make(const char* file, uint32_t line)
+constexpr loc_code_t make(const char* file, u32 line)
 {
     return ((loc_code_t)hash44(file) << LINE_SHIFT) | ((loc_code_t)line & LINE_MASK);
 }
 
 // 解码：行号
-constexpr uint32_t line_of(loc_code_t loc)
+constexpr u32 line_of(loc_code_t loc)
 {
-    return (uint32_t)(loc & LINE_MASK);
+    return (u32)(loc & LINE_MASK);
 }
 
 // 解码：路径 hash
-constexpr uint64_t hash_of(loc_code_t loc)
+constexpr u64 hash_of(loc_code_t loc)
 {
     return loc >> LINE_SHIFT;
 }

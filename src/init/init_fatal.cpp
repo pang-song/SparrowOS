@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "init/init_fatal.h"
 #include "arch/x86_64/core_hardwares/serial_port.h"  // 三端共用轮询串口（polling_*）
 // ════════════════════════════════════════════════════════════════
@@ -15,7 +16,7 @@
 namespace {
 
 // 打印一个 u64 的 16 位十六进制（不依赖 kout / format_num_to_buffer）
-void uart_puthex(uint64_t v)
+void uart_puthex(u64 v)
 {
     static const char hex_digits[] = "0123456789ABCDEF";
     for (int shift = 60; shift >= 0; shift -= 4) {
@@ -27,7 +28,7 @@ void uart_puthex(uint64_t v)
 // 就地数一遍（几十字节，代价可忽略）。
 void uart_puts(const char* s)
 {
-    uint64_t n = 0;
+    u64 n = 0;
     while (s[n] != '\0') ++n;
     polling_puts(s, n);
 }

@@ -9,6 +9,7 @@
  * 分隔符必须在 8/13/18/23 位、十六进制大小写皆可），因此 init.elf 找盘
  * 的行为不因这次抽取改变。
  */
+#include "abi/base_types.h"
 #include "util/uuid.h"
 
 namespace uuid {
@@ -25,37 +26,37 @@ int hex_nibble(char c)
 
 } // namespace
 
-bool parse_text(const char* text, uint8_t out[raw_bytes])
+bool parse_text(const char* text, u8 out[raw_bytes])
 {
     if (text == nullptr) return false;
 
     // 严格 36 字符 + 4 个 '-' 的位置；其余必须成对是 hex。
-    uint32_t len = 0;
+    u32 len = 0;
     while (text[len] != '\0') ++len;
     if (len != text_bytes) return false;
     if (text[8] != '-' || text[13] != '-' || text[18] != '-' || text[23] != '-')
         return false;
 
-    uint32_t oi = 0;
-    for (uint32_t i = 0; i < text_bytes; ) {
+    u32 oi = 0;
+    for (u32 i = 0; i < text_bytes; ) {
         if (text[i] == '-') { ++i; continue; }
         const int hi = hex_nibble(text[i]);
         const int lo = (i + 1 < text_bytes) ? hex_nibble(text[i + 1]) : -1;
         if (hi < 0 || lo < 0 || oi >= raw_bytes) return false;
-        out[oi++] = static_cast<uint8_t>((hi << 4) | lo);
+        out[oi++] = static_cast<u8>((hi << 4) | lo);
         i += 2;
     }
     return oi == raw_bytes;
 }
 
-void format_text(const uint8_t raw[raw_bytes], char out[text_bytes + 1])
+void format_text(const u8 raw[raw_bytes], char out[text_bytes + 1])
 {
     if (out == nullptr) return;
     if (raw == nullptr) { out[0] = '\0'; return; }
 
     static const char hex[] = "0123456789abcdef";
-    uint32_t oi = 0;
-    for (uint32_t i = 0; i < raw_bytes; ++i) {
+    u32 oi = 0;
+    for (u32 i = 0; i < raw_bytes; ++i) {
         if (i == 4 || i == 6 || i == 8 || i == 10) out[oi++] = '-';
         out[oi++] = hex[(raw[i] >> 4) & 0xF];
         out[oi++] = hex[raw[i] & 0xF];
@@ -63,19 +64,19 @@ void format_text(const uint8_t raw[raw_bytes], char out[text_bytes + 1])
     out[oi] = '\0';
 }
 
-bool is_zero(const uint8_t raw[raw_bytes])
+bool is_zero(const u8 raw[raw_bytes])
 {
     if (raw == nullptr) return true;
-    for (uint32_t i = 0; i < raw_bytes; ++i) {
+    for (u32 i = 0; i < raw_bytes; ++i) {
         if (raw[i] != 0) return false;
     }
     return true;
 }
 
-bool equal(const uint8_t a[raw_bytes], const uint8_t b[raw_bytes])
+bool equal(const u8 a[raw_bytes], const u8 b[raw_bytes])
 {
     if (a == nullptr || b == nullptr) return false;
-    for (uint32_t i = 0; i < raw_bytes; ++i) {
+    for (u32 i = 0; i < raw_bytes; ++i) {
         if (a[i] != b[i]) return false;
     }
     return true;

@@ -11,22 +11,22 @@
 // 锁：一把 irq-safe 自旋锁。锁序 extent -> pagemap / meta_pool。
 
 #include <stddef.h>
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "memory/kemalloc/kemalloc.h"
 
 namespace kemalloc {
 
-static constexpr uint64_t KEMALLOC_EXTENT_MAGIC = 0x6B656D616C736578ULL;  // "kemalex"
+static constexpr u64 KEMALLOC_EXTENT_MAGIC = 0x6B656D616C736578ULL;  // "kemalex"
 
 struct extent_meta_t {
-    uint64_t magic;
+    u64 magic;
     void* base;
-    uint32_t pages;
-    uint32_t is_free;
-    uint32_t reserved;
-    uint32_t reserved2;
-    uint64_t freed_us;    // 进入 free-list 的时刻（老化判据）
+    u32 pages;
+    u32 is_free;
+    u32 reserved;
+    u32 reserved2;
+    u64 freed_us;    // 进入 free-list 的时刻（老化判据）
     extent_meta_t* next;  // free-list 链接
 };
 
@@ -36,7 +36,7 @@ status init();
 
 // 分配 ceil(bytes/PAGE) 页；align_log2 只允许 <= 12（页对齐即满足）。
 // 返回 span 基址；失败返回 nullptr。
-void* alloc(size_t bytes, uint8_t align_log2);
+void* alloc(size_t bytes, u8 align_log2);
 
 // 释放 extent 起点；ptr 不是 extent 起点时返回 false。
 bool free(void* ptr);
@@ -50,19 +50,19 @@ bool is_live(void* ptr);
 bool has_free();
 
 struct sweep_result {
-    uint32_t spans;
-    uint32_t pages;
+    u32 spans;
+    u32 pages;
 };
 
 // 把 freed_us 距 now_us 超过 idle_us 的空闲 extent 归还页后端。
 // 锁序：extent -> pagemap/meta_pool -> bcb.lock。
-void sweep_idle(uint64_t now_us, uint64_t idle_us, sweep_result& out);
+void sweep_idle(u64 now_us, u64 idle_us, sweep_result& out);
 
 struct stats_t {
-    uint32_t live_count;
-    uint32_t live_pages;
-    uint32_t free_count;
-    uint32_t free_pages;
+    u32 live_count;
+    u32 live_pages;
+    u32 free_count;
+    u32 free_pages;
 };
 
 stats_t stats();

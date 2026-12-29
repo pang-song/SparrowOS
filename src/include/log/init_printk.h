@@ -21,7 +21,7 @@
  *                          调用一次（认领环 + 置就绪位）；
  *   就绪前 init_printk 为 no-op（与 init 侧「环未绑则空转」同构）。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #if defined(__GNUC__)
 #  define KINIT_PRINTK_ATTR(fmt_idx, arg_idx) \
@@ -43,16 +43,16 @@ class DmesgRingBuffer_v2;
 DmesgRingBuffer_v2* kernel_ring();
 
 // 便利：printf → 调用方缓冲区（与 init_printk 共用同一 formatter；不广播、不掉环）。
-inline uint32_t init_format(char* out, uint32_t cap, const char* fmt, ...) KINIT_PRINTK_ATTR(3, 4);
+inline u32 init_format(char* out, u32 cap, const char* fmt, ...) KINIT_PRINTK_ATTR(3, 4);
 
 #include <cstdarg>
 #include "log/vprintkv2.h"
 
-inline uint32_t init_format(char* out, uint32_t cap, const char* fmt, ...)
+inline u32 init_format(char* out, u32 cap, const char* fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    uint64_t r = klog::vprintkv2(fmt, ap, out, cap);
+    u64 r = klog::vprintkv2(fmt, ap, out, cap);
     va_end(ap);
-    return (uint32_t)(r & 0xFFFFFFFFu);
+    return (u32)(r & 0xFFFFFFFFu);
 }

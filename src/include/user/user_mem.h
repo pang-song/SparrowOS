@@ -26,7 +26,7 @@
  * 之前已完成的页可能已写出/已补页（调用方须按部分完成处理）。
  * ════════════════════════════════════════════════════════════════════════ */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 struct process;
 
@@ -35,17 +35,17 @@ namespace user_mem {
 /* 向用户 VA 写一个 8 字节值（strict，不补页）。
  * 返回：0 成功；-EFAULT 失败（参数空/地址越界/未对齐或跨页/PTE 非
  * present+user+writable）。失败无副作用（不写目标）。 */
-int write_u64(process* p, uint64_t user_va, uint64_t value);
+int write_u64(process* p, u64 user_va, u64 value);
 
 /* 从用户 VA 读一个对齐 8 字节值（单次原子 load，供 futex 的 expected 比较）。
  * 返回：0 成功并写 *kdst；-EFAULT 失败（参数空/地址越界/未对齐或跨页/
  * PTE 非 present+user）。失败无副作用。 */
-int read_u64(process* p, uint64_t user_va, uint64_t* kdst);
+int read_u64(process* p, u64 user_va, u64* kdst);
 
 /* 从用户 VA 连续拷 n 字节到内核缓冲 kdst（逐页；PTE 缺失时同步补页一次）。
  * 返回：0 成功；-EFAULT 失败（参数/范围非法、不可读、补页失败）。
  * 失败副作用：kdst 中已完成的部分页可能已被写入；不修改用户内存。 */
-int read_span(process* p, uint64_t user_va, void* kdst, uint64_t n);
+int read_span(process* p, u64 user_va, void* kdst, u64 n);
 
 /* 从内核缓冲 ksrc 连续写 n 字节到用户 VA（逐页；PTE 缺失时同步补页一次，
  * 写只读 VMA 不补）。镜像 read_span：整块 n 一次调用，内部按 4 KiB 页拆；
@@ -53,6 +53,6 @@ int read_span(process* p, uint64_t user_va, void* kdst, uint64_t n);
  * 调用方自己短路）。
  * 返回：0 成功；-EFAULT 失败（参数/范围非法、不可写、补页失败）。
  * 失败副作用：已完成的部分页可能已写入用户内存（含补页副作用）。 */
-int write_span(process* p, uint64_t user_va, const void* ksrc, uint64_t n);
+int write_span(process* p, u64 user_va, const void* ksrc, u64 n);
 
 }  // namespace user_mem

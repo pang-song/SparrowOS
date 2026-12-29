@@ -18,6 +18,7 @@
  *
  * 参考实现只读参考（ravenfs/juvenile_god），本文件不复用其类与容器。
  */
+#include "abi/base_types.h"
 #include "init/ravenfs/rfs_internal.h"
 #include "ravenfs/magics.h"
 
@@ -47,7 +48,7 @@ int cmp_fr_size(const fr_interval& a, const fr_interval& b)
 }
 
 /* 成对插入：主树先（唯一真相源）、从树后（派生索引）——god insert_both 对位。 */
-bool fr_allocator::insert_both(uint64_t base, uint64_t len)
+bool fr_allocator::insert_both(u64 base, u64 len)
 {
     const fr_interval iv{base, len};
     if (!pos_.insert(iv)) return false;              /* base 重复 = 契约违反 */
@@ -82,12 +83,12 @@ int fr_allocator::load(mount* m)
 
     if (!RFS_IDP_FR_CTL_RSV0_OK(m->sb.inode_data_fr_ctl)) return RC_ERR_STATE;
 
-    const uint64_t base = RFS_IDP_FR_CTL_PTR(m->sb.inode_data_fr_ctl);
+    const u64 base = RFS_IDP_FR_CTL_PTR(m->sb.inode_data_fr_ctl);
     if (base == RFS_IDP_FR_CTL_PTR_INVALID) return RC_ERR_STATE;   /* 有效 FS 恒有 fr 区 */
 
     /* 块头先按单块读（hdr 恒在首 64B），再据此决定整段块数（W7.5 多块快照）。
      * 用 io 的 4K DMA 暂存页，避免在调用栈上摊 4K 块缓冲。 */
-    uint8_t* page = nullptr;
+    u8* page = nullptr;
     if (!m->io_.read_block_dma(base, &page)) return RC_ERR_IO;
 
     inode_data_fr_snapshot_hdr h;
@@ -120,8 +121,8 @@ int fr_allocator::load(mount* m)
                 (unsigned long)base);
         return RC_ERR_STATE;
     }
-    const uint64_t blocks = snapshot_blocks(h.capacity);
-    const uint64_t entry_bytes =
+    const u64 blocks = snapshot_blocks(h.capacity);
+    const u64 entry_bytes =
         sizeof(h) + h.entry_count * sizeof(inode_dataplane_coordinate_free_range_t);
     /* 规模防御：16MiB（4096 块）≫ 任何真实 inode 面碎片量（1M 条目）；
      * 防「损坏的 capacity 诱导超大堆分配」——堆经 env 注入，OOM 返回 NULL
@@ -136,8 +137,8 @@ int fr_allocator::load(mount* m)
     }
 
     /* 整段读入堆（1..N 块；1024 inode 的碎片上限 3 块 ≈ 12KB） */
-    uint8_t* buf = static_cast<uint8_t*>(
-        rfs_heap_alloc(m->heap(), (uint64_t)blocks * fs_block_bytes));
+    u8* buf = static_cast<u8*>(
+        rfs_heap_alloc(m->heap(), (u64)blocks * fs_block_bytes));
     if (buf == nullptr) return RC_ERR_STATE;
     if (!m->io_.read_blocks(base, blocks, buf)) { rfs_heap_free(m->heap(), buf); return RC_ERR_IO; }
 
@@ -145,10 +146,10 @@ int fr_allocator::load(mount* m)
     {
         inode_data_fr_snapshot_hdr hc;
         __builtin_memcpy(&hc, buf, sizeof(hc));
-        const uint32_t stored = hc.crc32;
+        const u32 stored = hc.crc32;
         hc.crc32 = 0;
         __builtin_memcpy(buf, &hc, sizeof(hc));        /* 置零后的 hdr 回缓冲 */
-        const uint32_t calc = crc32_compute(buf, entry_bytes);
+        const u32 calc = crc32_compute(buf, entry_bytes);
         hc.crc32 = stored;
         __builtin_memcpy(buf, &hc, sizeof(hc));        /* 原 hdr 复位 */
         if (calc != stored) {
@@ -168,9 +169,9 @@ int fr_allocator::load(mount* m)
      * 「每条从 pos_.begin() 线性 lower_bound」是纯 O(n²)（TCG 下分钟级）。
      * 单调快路径：ent.base > 已插入最大 base ⇒ lower_bound 必为 end()；
      * 非升序输入回退原线性查找，语义（前驱/后继重叠判定）不变。 */
-    uint64_t max_base = 0;
+    u64 max_base = 0;
     bool     have_max = false;
-    for (uint64_t i = 0; i < h.entry_count; ++i) {
+    for (u64 i = 0; i < h.entry_count; ++i) {
         inode_dataplane_coordinate_free_range_t ent;
         __builtin_memcpy(&ent, buf + sizeof(h) + i * sizeof(ent), sizeof(ent));
         if (ent.len == 0) continue;
@@ -225,7 +226,7 @@ int fr_allocator::load(mount* m)
     return RC_OK;
 }
 
-int fr_allocator::alloc(uint64_t count, uint64_t* ino)
+int fr_allocator::alloc(u64 count, u64* ino)
 {
     if (m_ == nullptr || !loaded_ || ino == nullptr) return RC_ERR_STATE;
     if (count == 0) return RC_ERR_STATE;
@@ -235,7 +236,7 @@ int fr_allocator::alloc(uint64_t count, uint64_t* ino)
     for (auto it = size_.begin(); it != size_.end(); ++it) {
         if (it->len < count) continue;
         const fr_interval iv = *it;
-        const uint64_t b = iv.base, l = iv.len;
+        const u64 b = iv.base, l = iv.len;
         if (!erase_both(iv)) return RC_ERR_STATE;
         if (l > count && !insert_both(b + count, l - count)) return RC_ERR_STATE;
         fr_free_ -= count;
@@ -245,7 +246,7 @@ int fr_allocator::alloc(uint64_t count, uint64_t* ino)
     return RC_ERR_NO_INODE;
 }
 
-int fr_allocator::add_free_range(uint64_t base, uint64_t len)
+int fr_allocator::add_free_range(u64 base, u64 len)
 {
     if (m_ == nullptr || !loaded_) return RC_ERR_STATE;
     if (len == 0) return RC_ERR_STATE;
@@ -257,7 +258,7 @@ int fr_allocator::add_free_range(uint64_t base, uint64_t len)
     return RC_OK;
 }
 
-int fr_allocator::free_inode(uint64_t inum)
+int fr_allocator::free_inode(u64 inum)
 {
     if (m_ == nullptr || !loaded_) return RC_ERR_STATE;
     if (inum == 0) return RC_OK;                       /* root 永不释放（god 同） */
@@ -268,7 +269,7 @@ int fr_allocator::free_inode(uint64_t inum)
     return RC_OK;
 }
 
-bool fr_allocator::contains(uint64_t inum) const
+bool fr_allocator::contains(u64 inum) const
 {
     /* god fr_contains：upper_bound(inum) 的前驱若覆盖 inum 则空闲 */
     auto it = pos_.begin();
@@ -278,19 +279,19 @@ bool fr_allocator::contains(uint64_t inum) const
     return inum < it->base + it->len;
 }
 
-uint64_t fr_allocator::snapshot_blocks(uint64_t count)
+u64 fr_allocator::snapshot_blocks(u64 count)
 {
     if (count > (~0ULL - sizeof(inode_data_fr_snapshot_hdr)) /
                     sizeof(inode_dataplane_coordinate_free_range_t))
         return 0;
-    const uint64_t bytes = sizeof(inode_data_fr_snapshot_hdr) +
+    const u64 bytes = sizeof(inode_data_fr_snapshot_hdr) +
                            count * sizeof(inode_dataplane_coordinate_free_range_t);
-    uint64_t blocks = (bytes + fs_block_bytes - 1) / fs_block_bytes;
+    u64 blocks = (bytes + fs_block_bytes - 1) / fs_block_bytes;
     if (blocks == 0) blocks = 1;
     return blocks;
 }
 
-int fr_allocator::rebuild_from_used(const uint8_t* used, uint64_t total)
+int fr_allocator::rebuild_from_used(const u8* used, u64 total)
 {
     if (m_ == nullptr || !loaded_ || used == nullptr) return RC_ERR_STATE;
     if (total == 0 || total > m_->inode_count()) return RC_ERR_STATE;
@@ -310,11 +311,11 @@ int fr_allocator::rebuild_from_used(const uint8_t* used, uint64_t total)
     entry_count_ = 0;
     fr_free_     = 0;
 
-    uint64_t i = 1;                       /* root(0) 永不出现在空闲集 */
+    u64 i = 1;                       /* root(0) 永不出现在空闲集 */
     while (i < total) {
-        if (used[i >> 3] & (uint8_t)(1u << (i & 7))) { ++i; continue; }
-        const uint64_t start = i;
-        while (i < total && (used[i >> 3] & (uint8_t)(1u << (i & 7))) == 0) ++i;
+        if (used[i >> 3] & (u8)(1u << (i & 7))) { ++i; continue; }
+        const u64 start = i;
+        while (i < total && (used[i >> 3] & (u8)(1u << (i & 7))) == 0) ++i;
         if (!insert_both(start, i - start)) { abort_clean(); return RC_ERR_STATE; }
         fr_free_ += (i - start);
     }
@@ -332,7 +333,7 @@ int fr_allocator::rebuild_from_used(const uint8_t* used, uint64_t total)
     return RC_OK;
 }
 
-int fr_allocator::write_snapshot(mount& m, uint64_t base, uint64_t blocks, uint64_t count)
+int fr_allocator::write_snapshot(mount& m, u64 base, u64 blocks, u64 count)
 {
     if (base == 0 || blocks == 0) return RC_ERR_STATE;
     if (blocks * fs_block_bytes <
@@ -342,8 +343,8 @@ int fr_allocator::write_snapshot(mount& m, uint64_t base, uint64_t blocks, uint6
 
     /* 多块快照（W7.5）：容量不再是单块 252 条，整段缓冲必须走堆。
      * 3 块 ≈ 12KB（1024 inode 的碎片上限），不构成 init/panic 现场负担。 */
-    const uint64_t bytes = blocks * fs_block_bytes;
-    uint8_t* buf = static_cast<uint8_t*>(rfs_heap_alloc(m.heap(), bytes));
+    const u64 bytes = blocks * fs_block_bytes;
+    u8* buf = static_cast<u8*>(rfs_heap_alloc(m.heap(), bytes));
     if (buf == nullptr) return RC_ERR_STATE;
     __builtin_memset(buf, 0, bytes);
 
@@ -358,7 +359,7 @@ int fr_allocator::write_snapshot(mount& m, uint64_t base, uint64_t blocks, uint6
     __builtin_memcpy(buf, &h, sizeof(h));
 
     /* 按主树 base 升序落条目（god dump_fr 同顺序） */
-    uint64_t n = 0;
+    u64 n = 0;
     for (auto it = pos_.cbegin(); it != pos_.cend() && n < count; ++it, ++n) {
         inode_dataplane_coordinate_free_range_t ent{it->base, it->len};
         __builtin_memcpy(buf + sizeof(h) + n * sizeof(ent), &ent, sizeof(ent));
@@ -399,17 +400,17 @@ int fr_allocator::sync()
     if (rc != RC_OK) return rc;
 
     /* ② fr 快照区：容量不足 / 片数变化 → 新块（1 块对齐，god align_log2=0） */
-    const uint64_t count = entry_count_;
-    const uint64_t need_blocks = snapshot_blocks(count);
+    const u64 count = entry_count_;
+    const u64 need_blocks = snapshot_blocks(count);
     if (need_blocks == 0 || need_blocks > 4096) { m.inode_plane_.abort(m); return RC_ERR_STATE; }
 
     const bool move = (count != capacity_) || ip_dirty || region_base_ == 0;
-    const uint64_t old_base   = region_base_;
-    const uint64_t old_blocks = region_blocks_;
-    uint64_t snap_base   = region_base_;
-    uint64_t snap_blocks = region_blocks_;
+    const u64 old_base   = region_base_;
+    const u64 old_blocks = region_blocks_;
+    u64 snap_base   = region_base_;
+    u64 snap_blocks = region_blocks_;
     if (move) {
-        uint64_t nb = 0;
+        u64 nb = 0;
         rc = m.blk_alloc(need_blocks, 0, &nb);
         if (rc != RC_OK) { m.inode_plane_.abort(m); return rc; }
         snap_base   = nb;
@@ -452,7 +453,7 @@ int fr_allocator::sync()
     next->crc32 = 0;
     next->crc32 = crc32_compute(next, sizeof(*next));
 
-    const uint64_t per = fs_block_bytes / m.io_.lbs();
+    const u64 per = fs_block_bytes / m.io_.lbs();
     if (per == 0 || !m.io_.write_lba(0, per, next)) {
         if (move) (void)m.blk_free(snap_base, snap_blocks);
         m.inode_plane_.abort(m);
@@ -493,10 +494,10 @@ void fr_allocator::shutdown()
     dirty_         = false;
 }
 
-uint64_t fr_allocator::dump(inode_dataplane_coordinate_free_range_t* out, uint64_t cap) const
+u64 fr_allocator::dump(inode_dataplane_coordinate_free_range_t* out, u64 cap) const
 {
     if (out == nullptr) return 0;
-    uint64_t n = 0;
+    u64 n = 0;
     for (auto it = pos_.cbegin(); it != pos_.cend() && n < cap; ++it, ++n) {
         out[n].base = it->base;
         out[n].len  = it->len;

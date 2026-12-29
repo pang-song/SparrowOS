@@ -12,13 +12,13 @@
  * level / ts / 前缀 / sink / 锁 一律【不进】本核心——它们是与 buffer 并排的元数据。
  */
 #include <cstdarg>
-#include <stdint.h>
+#include "abi/base_types.h"
 
 namespace klog
 {
 
 // 单行上限（调用侧栈缓冲的惯用容量；含结尾 NUL 位）。对齐 Linux LOG_LINE_MAX。
-constexpr uint32_t LOG_LINE_MAX = 1024;
+constexpr u32 LOG_LINE_MAX = 1024;
 
 // —— 核心：唯一 formatter 入口 ——
 // 返回打包码：[0:31] = 实际写入字节数（不含结尾 NUL）；bit63 = 溢出（发生截断）；
@@ -26,11 +26,11 @@ constexpr uint32_t LOG_LINE_MAX = 1024;
 // max_limit = 缓冲区【总容量】（含结尾 NUL 位）；调用者保证 out_buff 生命周期与地址稳定。
 // 【不支持】float（%f/%e/%g/…）→ 输出 `<%f? unsupported>` 且【不】读取参数；
 //   未知转换 → `<%x? unknown>`（不静默吐字面量）。
-uint64_t vprintkv2(const char* fmt, va_list ap, void* out_buff, uint32_t max_limit);
+u64 vprintkv2(const char* fmt, va_list ap, void* out_buff, u32 max_limit);
 
 // variadic 便利入口：仅用于「格式化成一段可读字符串」的调用方
 // （例如给 kernel_vm_desc 生成 BDF 前缀的区间名）。
 // buffer 语义与 vprintkv2 相同（cap 含结尾 NUL）；返回实际写入长度。
-uint32_t format_to(char* out, uint32_t cap, const char* fmt, ...);
+u32 format_to(char* out, u32 cap, const char* fmt, ...);
 
 }  // namespace klog

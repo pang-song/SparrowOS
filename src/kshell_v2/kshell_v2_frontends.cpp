@@ -3,6 +3,7 @@
 //
 // 见 include/util/kshell_v2_frontends.h。
 // ════════════════════════════════════════════════════════════════
+#include "abi/base_types.h"
 #include "shell/kshell_v2_frontends.h"
 #include "shell/kshell_v2_ci.h"                 // kshell_v2_ci_frontend()
 #include "shell/kshell_v2_screen.h"             // kshell_v2_screen_frontend()
@@ -31,7 +32,7 @@ kshell_v2_frontend_id_t kshell_v2_frontend_select()
     //    空脚本时下面的选择链会降级 SCREEN（见 ②b）。
     int fe = 4;
     (void)knob_int(boot_cfg_view(), "kshell.frontend", 0, 4, &fe);
-    uint8_t v = (uint8_t)fe;
+    u8 v = (u8)fe;
 
     kshell_v2_frontend_id_t id = (kshell_v2_frontend_id_t)v;
     // ② 运行时能力门：ci_magicbp 需要补丁 QEMU；不满足 → 退 NONE（老 kshell 兜底）。

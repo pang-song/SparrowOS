@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "abi/panic_v2.h"
 
@@ -34,23 +34,23 @@
 namespace panic_dump {
 
 /// 自动名上限：DENTRY_INLINE_NAME_MAX(40) + NUL。
-inline constexpr uint32_t name_cap = 41;
+inline constexpr u32 name_cap = 41;
 
 /// 取证面：串口上几行就能看出"为什么没转 / 转到哪 / 转了多少"。
 struct report {
-    uint8_t  configured;    ///< bbs 交接了非零目标卷 UUID
-    uint8_t  attempted;     ///< 真的调用了 fullmemdump
-    uint8_t  ok;            ///< fullmemdump 返回 0（note 已落盘 = 完成）
-    uint8_t  mode;          ///< /boot.cfg 的 panic.dump 档位（0 = 未开启）
-    int32_t  rc;            ///< fullmemdump 返回值（0 / 负 -RC_ERR_*）
-    uint32_t segs;          ///< 落盘的 PT_LOAD 段数
-    uint32_t reserved1;
-    uint64_t data_bytes;    ///< Σ 段字节数（note.all_dump_bytes_count）
-    uint64_t top;           ///< 最高段 end（物理地址）
-    uint64_t start_s;       ///< 数据段开写前的 POSIX 秒（0 = 无墙钟）
-    uint64_t end_s;         ///< 最后一段落盘后的 POSIX 秒
-    uint32_t start_ns;      ///< 秒内纳秒
-    uint32_t end_ns;
+    u8  configured;    ///< bbs 交接了非零目标卷 UUID
+    u8  attempted;     ///< 真的调用了 fullmemdump
+    u8  ok;            ///< fullmemdump 返回 0（note 已落盘 = 完成）
+    u8  mode;          ///< /boot.cfg 的 panic.dump 档位（0 = 未开启）
+    i32  rc;            ///< fullmemdump 返回值（0 / 负 -RC_ERR_*）
+    u32 segs;          ///< 落盘的 PT_LOAD 段数
+    u32 reserved1;
+    u64 data_bytes;    ///< Σ 段字节数（note.all_dump_bytes_count）
+    u64 top;           ///< 最高段 end（物理地址）
+    u64 start_s;       ///< 数据段开写前的 POSIX 秒（0 = 无墙钟）
+    u64 end_s;         ///< 最后一段落盘后的 POSIX 秒
+    u32 start_ns;      ///< 秒内纳秒
+    u32 end_ns;
     char     name[name_cap];///< 选中的文件名（fullmemdump 回填，已拷走）
 };
 

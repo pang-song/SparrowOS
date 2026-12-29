@@ -37,7 +37,7 @@
  *     `page_state` 后传给 async，wait 使用同一个对象。
  */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include <lib/Ktemplats.h>
 #include <memory/BCB_fnd_V5.h>
@@ -53,16 +53,16 @@ struct swap_storage_lookup_access;
 
 /* ── 基本常量 ─────────────────────────────────────────────────────────── */
 
-inline constexpr uint64_t SWAP_SLOT_SHIFT = 12;          /* 4 KiB 槽 */
-inline constexpr uint64_t SWAP_SLOT_BYTES = 1ull << SWAP_SLOT_SHIFT;
+inline constexpr u64 SWAP_SLOT_SHIFT = 12;          /* 4 KiB 槽 */
+inline constexpr u64 SWAP_SLOT_BYTES = 1ull << SWAP_SLOT_SHIFT;
 
-inline constexpr uint32_t SWAP_MAX_STORAGES = 64;        /* global_swap_storages 容量 */
-inline constexpr uint8_t  SWAP_MAX_AREA_ID   = 63;       /* 合法 area_id: 0..63 */
+inline constexpr u32 SWAP_MAX_STORAGES = 64;        /* global_swap_storages 容量 */
+inline constexpr u8  SWAP_MAX_AREA_ID   = 63;       /* 合法 area_id: 0..63 */
 
 namespace ummu::swap_encoding {
 
-inline constexpr uint64_t kAreaShift = 56;
-inline constexpr uint64_t kSlotMask  = (1ull << kAreaShift) - 1;
+inline constexpr u64 kAreaShift = 56;
+inline constexpr u64 kSlotMask  = (1ull << kAreaShift) - 1;
 
 } // namespace ummu::swap_encoding
 
@@ -71,19 +71,19 @@ inline constexpr uint64_t kSlotMask  = (1ull << kAreaShift) - 1;
  * 前置：area_id <= SWAP_MAX_AREA_ID、base_slot 已按 2^order 对齐且未超过
  *       56 位（见 swap_engine.md §2.2）；违反时属调用方违约，不静默截断。
  */
-inline constexpr uint64_t swap_encode_slot(uint8_t area_id, uint64_t base_slot)
+inline constexpr u64 swap_encode_slot(u8 area_id, u64 base_slot)
 {
-    return (static_cast<uint64_t>(area_id) << ummu::swap_encoding::kAreaShift) |
+    return (static_cast<u64>(area_id) << ummu::swap_encoding::kAreaShift) |
            (base_slot & ummu::swap_encoding::kSlotMask);
 }
 
-inline constexpr uint8_t swap_decode_area(uint64_t real_address)
+inline constexpr u8 swap_decode_area(u64 real_address)
 {
-    return static_cast<uint8_t>(
+    return static_cast<u8>(
         (real_address >> ummu::swap_encoding::kAreaShift) & 0xFFu);
 }
 
-inline constexpr uint64_t swap_decode_base_slot(uint64_t real_address)
+inline constexpr u64 swap_decode_base_slot(u64 real_address)
 {
     return real_address & ummu::swap_encoding::kSlotMask;
 }
@@ -105,18 +105,18 @@ inline constexpr uint64_t swap_decode_base_slot(uint64_t real_address)
  */
 struct swap_interval_t {
     kblk::block_device* blk = nullptr; /* 长期借用；假设 gendisk 永恒存在、不热拔，无 pin/unpin */
-    uint64_t pages_count = 0;          /* order-0(4K) 页数 */
-    uint64_t in_blk_base_lba = 0;      /* 该窗口内的起始 LBA（设备 LBA 单位） */
+    u64 pages_count = 0;          /* order-0(4K) 页数 */
+    u64 in_blk_base_lba = 0;      /* 该窗口内的起始 LBA（设备 LBA 单位） */
 };
 
 /* ── 交换请求：swap_bio ──────────────────────────────────────────────── */
 
-enum class swap_bio_dir : uint8_t {
+enum class swap_bio_dir : u8 {
     out = 0,    /* RESIDENT(on_dma) -> SWAPPED：写盘到已预留槽 */
     in  = 1,    /* SWAPPED(on_dma) -> RESIDENT：从槽读盘到已分配帧 */
 };
 
-enum class swap_bio_phase : uint8_t {
+enum class swap_bio_phase : u8 {
     idle      = 0,  /* 未开始 */
     prepared  = 1,  /* 槽/帧已占位，bio 对象尚未提交 */
     submitted = 2,  /* 全部 bio 已 submit，等待 wait */
@@ -149,17 +149,17 @@ struct swap_bio {
     content_host_t* host       = nullptr;  /* 所属宿主，用于锁/唤醒/页树；借用 */
     swap_bio_dir    dir        = swap_bio_dir::out;
     page_state_t    page_state = page_state_t::user_anonymous; /* FPA 分配口径 */
-    uint8_t         order      = 0;        /* chunk.order；多页 chunk 占 2^order 槽 */
+    u8         order      = 0;        /* chunk.order；多页 chunk 占 2^order 槽 */
 
     /* ── swap_storage 维护（调用方只读）── */
     swap_storage_t* owner      = nullptr;  /* 所属 storage；生命周期由调用方保活 */
     swap_bio_phase  phase      = swap_bio_phase::idle;
-    uint8_t         _pad       = 0;
-    uint64_t        base_slot  = 0;        /* 4K 槽基址；在完成前不得写入 chunk.real_address */
-    uint64_t        paddr      = 0;        /* in: 目标帧基址；out: 源帧基址 */
-    uint32_t        bio_count  = 0;        /* 本请求需要的 kblk::bio 数（跨 interval 分段时 >1） */
-    uint32_t        submitted  = 0;        /* 已成功 submit 的 bio 数 */
-    uint32_t        dma_gen    = 0;        /* async 时 chunk_dma_begin 返回的 generation */
+    u8         _pad       = 0;
+    u64        base_slot  = 0;        /* 4K 槽基址；在完成前不得写入 chunk.real_address */
+    u64        paddr      = 0;        /* in: 目标帧基址；out: 源帧基址 */
+    u32        bio_count  = 0;        /* 本请求需要的 kblk::bio 数（跨 interval 分段时 >1） */
+    u32        submitted  = 0;        /* 已成功 submit 的 bio 数 */
+    u32        dma_gen    = 0;        /* async 时 chunk_dma_begin 返回的 generation */
     int             status     = 0;        /* 首个负 errno；0 = 尚无错误/成功 */
     kblk::bio**     bios       = nullptr;  /* 指向已绑定 IO 槽内的 bio 指针数组；owner 所有 */
     void*           io_token   = nullptr;  /* storage 私有：async 绑定的 IO 槽句柄，调用方禁用 */
@@ -185,35 +185,35 @@ struct swap_bio {
  */
 /* ── 0.2.3 阶段 7 只读对账（R5/执行计划 §4.3）────────────────────────── */
 struct swap_storage_reconcile {
-    uint8_t  area_id = 0xFF;
-    uint64_t total_slots = 0;          /* pages_count_（含槽 0 头） */
-    uint64_t usable_slots = 0;         /* pages_count_ - 1 */
-    uint64_t free_slots = 0;           /* free_slots_ 字段 */
-    uint64_t bcb_free_slots = 0;       /* 位图 free_count 折算 4K 槽 */
-    uint64_t swapped_chunks = 0;       /* in_storage_chunks_ */
-    uint64_t swap_in_pages = 0;
-    uint64_t swap_out_pages = 0;
-    uint64_t inflight = 0;             /* inflight_count_ */
-    uint64_t io_pool_used = 0;         /* io_pool slot_bitmap 占用槽数 */
+    u8  area_id = 0xFF;
+    u64 total_slots = 0;          /* pages_count_（含槽 0 头） */
+    u64 usable_slots = 0;         /* pages_count_ - 1 */
+    u64 free_slots = 0;           /* free_slots_ 字段 */
+    u64 bcb_free_slots = 0;       /* 位图 free_count 折算 4K 槽 */
+    u64 swapped_chunks = 0;       /* in_storage_chunks_ */
+    u64 swap_in_pages = 0;
+    u64 swap_out_pages = 0;
+    u64 inflight = 0;             /* inflight_count_ */
+    u64 io_pool_used = 0;         /* io_pool slot_bitmap 占用槽数 */
     bool     bcb_valid = false;        /* btree_validation()==0 */
     bool     slot_ok = false;          /* 槽位图/free_slots/inflight/pool 自洽 */
 };
 
 struct swap_reconcile_result {
-    uint32_t active_storages = 0;
-    uint64_t total_slots = 0;
-    uint64_t usable_slots = 0;
-    uint64_t free_slots_sum = 0;
-    uint64_t bcb_free_slots_sum = 0;
-    uint64_t swapped_chunks_sum = 0;
-    uint64_t swap_in_pages_sum = 0;
-    uint64_t swap_out_pages_sum = 0;
-    uint64_t inflight_sum = 0;
-    uint64_t io_pool_used_sum = 0;
-    uint64_t vm_swap_total_pages = 0;
-    uint64_t vm_swap_free_pages = 0;
-    uint64_t vm_pswpin_pages = 0;
-    uint64_t vm_pswpout_pages = 0;
+    u32 active_storages = 0;
+    u64 total_slots = 0;
+    u64 usable_slots = 0;
+    u64 free_slots_sum = 0;
+    u64 bcb_free_slots_sum = 0;
+    u64 swapped_chunks_sum = 0;
+    u64 swap_in_pages_sum = 0;
+    u64 swap_out_pages_sum = 0;
+    u64 inflight_sum = 0;
+    u64 io_pool_used_sum = 0;
+    u64 vm_swap_total_pages = 0;
+    u64 vm_swap_free_pages = 0;
+    u64 vm_pswpin_pages = 0;
+    u64 vm_pswpout_pages = 0;
     bool     bcb_valid = false;
     bool     slots_ok = false;
     bool     counters_ok = false;
@@ -246,7 +246,7 @@ public:
      * 一个在途请求需占用其中连续的 bio_count 个槽（跨 interval 分段数）。
      */
     int swapon(const Ktemplats::list_doubly<swap_interval_t>& swap_intervals,
-               uint32_t bio_pool_size = 256);
+               u32 bio_pool_size = 256);
 
     /*
      * 全量排干并停用本 storage。
@@ -373,19 +373,19 @@ public:
     int swapout_wait(swap_bio* bio);
 
     /* 只读诊断：area_id 在 swapon 分配；未 active 时返回 0xFF。 */
-    uint8_t area_id() const { return area_id_; }
+    u8 area_id() const { return area_id_; }
     bool is_active() const { return active_; }
-    uint64_t total_slots() const { return pages_count_; }
-    uint64_t swapped_chunks() const { return in_storage_chunks_; }
-    uint64_t free_slots() const { return free_slots_; }
-    uint64_t swap_in_pages() const { return swap_in_pages_; }
-    uint64_t swap_out_pages() const { return swap_out_pages_; }
+    u64 total_slots() const { return pages_count_; }
+    u64 swapped_chunks() const { return in_storage_chunks_; }
+    u64 free_slots() const { return free_slots_; }
+    u64 swap_in_pages() const { return swap_in_pages_; }
+    u64 swap_out_pages() const { return swap_out_pages_; }
 
     /* 0.2.3 阶段 4：归还一个 SWAPPED chunk 的槽（统一释放分派专用）。
      * 本方法自行取 storage.lock；复核 free_slot 四道护栏后归还 2^order 槽、
      * free_slots_ += 2^order、in_storage_chunks_--（下溢防御夹 0 并返回 -EIO）。
      * 调用方不得持 storage.lock/host.lock；未 active 返回 -EINVAL。 */
-    int release_swapped_slot(uint8_t order, uint64_t base_slot);
+    int release_swapped_slot(u8 order, u64 base_slot);
 
     /* 0.2.3 阶段 4：只读状态快照（kshell swapstat / 对账）；内部取 storage.lock
      * 拷贝字段，不持锁输出、不分配。 */
@@ -412,10 +412,10 @@ private:
      */
     struct swap_alloc_engine {
         BCB_fnd_V5 fnd;
-        uint8_t* bitmap = nullptr;
-        uint8_t model_order = 0;
-        uint64_t usable_lo = 0;
-        uint64_t usable_hi = 0;
+        u8* bitmap = nullptr;
+        u8 model_order = 0;
+        u64 usable_lo = 0;
+        u64 usable_hi = 0;
     };
 
     /* 实现文件定义：预分配 IO 槽池（平铺 kblk::bio 槽 + 并行指针表 + 占用
@@ -435,17 +435,17 @@ private:
      *     不做临时分配；*_async 不内部阻塞等槽、不做单请求降级分段；上层可维护
      *     在途 swap_bio 列表（或批量 helper）在 -EBUSY 时先 wait 已提交请求回收槽。 */
     struct swap_io_pool {
-        uint32_t    bio_pool_size = 256;      /* bio 槽总数（非请求数） */
+        u32    bio_pool_size = 256;      /* bio 槽总数（非请求数） */
         kblk::bio*  bio_pool = nullptr;       /* 原始存储：先分配 */
         kblk::bio** bio_ptrs_pool = nullptr;  /* 长度 bio_pool_size，预渲染指针表 */
-        uint8_t*    slot_bitmap = nullptr;    /* 长度 ceil(bio_pool_size/8) */
+        u8*    slot_bitmap = nullptr;    /* 长度 ceil(bio_pool_size/8) */
     };
 
     /* 内部辅助（定义在 swap 实现 TU；不在头文件展开以保持依赖收敛）。 */
     int  build_alloc_engine();
     void destroy_alloc_engine();
-    int  alloc_slot(uint8_t order, uint64_t* out_base_slot);
-    int  free_slot(uint8_t order, uint64_t base_slot);
+    int  alloc_slot(u8 order, u64* out_base_slot);
+    int  free_slot(u8 order, u64 base_slot);
     int  init_io_pool();
     void destroy_io_pool();
     void* acquire_io_slot(swap_bio* bio);
@@ -456,32 +456,32 @@ private:
     /* latch 之后的公共收尾（启动槽/帧/IO 槽并 submit）；两个入口共用。 */
     int  swapin_launch_(swap_bio* bio);
     int  swapout_launch_(swap_bio* bio);
-    int  resolve_interval(uint64_t slot, kblk::block_device** out_blk,
-                          uint64_t* out_lba, uint64_t* out_max_lba);
+    int  resolve_interval(u64 slot, kblk::block_device** out_blk,
+                          u64* out_lba, u64* out_max_lba);
 
     /* ── 数据 ───────────────────────────────────────────────────────── */
     /* 排序后的 interval 元数据（逻辑槽映射 + 设备几何）；swapon 分配，
      * swapoff/析构释放。逻辑槽 0 为保留 8B 头，usable_lo=1。 */
     ummu::swap_detail::interval_desc_t* intervals = nullptr;
-    uint32_t intervals_count = 0;       /* swapon 输入区间段数（排序后） */
+    u32 intervals_count = 0;       /* swapon 输入区间段数（排序后） */
     kblk::gendisk_window_reg* window_regs = nullptr; /* intervals_count 个登记项 */
-    uint32_t registered_windows_ = 0;   /* 已登记进 gendisk 树的项数 */
-    uint64_t in_storage_chunks_ = 0;    /* 当前已 SWAPPED 的 chunk 数（不是页/slot 数） */
-    uint64_t pages_count_ = 0;          /* storage 总 order-0 槽数 */
-    uint64_t free_slots_ = 0;           /* 当前空闲槽数（供 meminfo/对账） */
-    uint64_t swap_in_pages_ = 0;        /* 累计换入页数（4K 折算） */
-    uint64_t swap_out_pages_ = 0;       /* 累计换出页数（4K 折算） */
+    u32 registered_windows_ = 0;   /* 已登记进 gendisk 树的项数 */
+    u64 in_storage_chunks_ = 0;    /* 当前已 SWAPPED 的 chunk 数（不是页/slot 数） */
+    u64 pages_count_ = 0;          /* storage 总 order-0 槽数 */
+    u64 free_slots_ = 0;           /* 当前空闲槽数（供 meminfo/对账） */
+    u64 swap_in_pages_ = 0;        /* 累计换入页数（4K 折算） */
+    u64 swap_out_pages_ = 0;       /* 累计换出页数（4K 折算） */
 
     swap_alloc_engine alloc_engine;
     swap_io_pool io_pool;
 
-    uint8_t area_id_ = 0xFF;            /* swapon 成功后 0..SWAP_MAX_AREA_ID */
+    u8 area_id_ = 0xFF;            /* swapon 成功后 0..SWAP_MAX_AREA_ID */
     bool active_ = false;
     bool swapoff_in_progress = false;
-    uint32_t inflight_count_ = 0;       /* 已 latch 但尚未 wait/回滚落地的请求数 */
+    u32 inflight_count_ = 0;       /* 已 latch 但尚未 wait/回滚落地的请求数 */
     /* 全局表 lookup 保活计数（global_swap_storages_lock 保护）：经全局表取
      * 裸指针的路径必须 pin/unpin；Phase6 摘表后等待归零再释放/置 inactive。 */
-    uint32_t lookup_refs_ = 0;
+    u32 lookup_refs_ = 0;
 
     /* 保护本 storage 的槽域/池/计数器/状态；不与 host.lock 嵌套，不跨 I/O。 */
     spinlock_cpp_t lock;
@@ -489,21 +489,21 @@ private:
 
 /* ── 只读状态观测（0.2.3 阶段 4，swapstat 最小口径）────────────────── */
 struct swap_storage_status_t {
-    uint8_t  area_id = 0xFF;
+    u8  area_id = 0xFF;
     bool     active = false;
-    uint64_t total_slots = 0;       /* pages_count_（含槽 0 保留头） */
-    uint64_t free_slots = 0;
-    uint64_t swapped_chunks = 0;    /* in_storage_chunks_ */
-    uint64_t swap_in_pages = 0;
-    uint64_t swap_out_pages = 0;
+    u64 total_slots = 0;       /* pages_count_（含槽 0 保留头） */
+    u64 free_slots = 0;
+    u64 swapped_chunks = 0;    /* in_storage_chunks_ */
+    u64 swap_in_pages = 0;
+    u64 swap_out_pages = 0;
 };
 
 /* 快照全部 active storage（最多 cap 条）：先在 global 叶锁内拷指针数组并
  * 放锁，再逐个取 storage->lock 快照（两把叶锁不嵌套）；不分配、不打印。
  * 返回：0 成功（out_count 写实际条数，可 0）；-EINVAL 参数非法；
  * -ENOSPC cap 不足以容纳 active 条数（已写部分仍有效）。 */
-int swap_global_status_snapshot(swap_storage_status_t* out, uint32_t cap,
-                                uint32_t* out_count);
+int swap_global_status_snapshot(swap_storage_status_t* out, u32 cap,
+                                u32* out_count);
 
 /* 全局只读对账：global 表快照指针（叶锁）→ 放锁逐个 storage.reconcile
  * → 与 vm_stat 全局计数对账（SwapTotal/SwapFree 必须精确等于 active
@@ -526,4 +526,4 @@ extern spinlock_cpp_t global_swap_storages_lock;
  * 两把叶锁（global / storage）不嵌套、不分配、不睡眠。调用方不得持
  * host.lock / 任何 IF=0 自旋锁。
  * 返回：0 成功（*out_swapping 写入）；-EINVAL area_id 越界或 out 空。 */
-extern "C" int swap_engine_area_swapping_off(uint8_t area_id, bool* out_swapping);
+extern "C" int swap_engine_area_swapping_off(u8 area_id, bool* out_swapping);

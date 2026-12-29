@@ -1,5 +1,6 @@
 #pragma once
+#include "abi/base_types.h"
 namespace INTERRUPT_SUB_MODULES_LOCATIONS{
-    constexpr uint8_t LOCATION_CODE_PROCESSORS = 0x1;
-    constexpr uint8_t loc_processor= 0x2;
+    constexpr u8 LOCATION_CODE_PROCESSORS = 0x1;
+    constexpr u8 loc_processor= 0x2;
 }

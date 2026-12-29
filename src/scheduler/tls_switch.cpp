@@ -13,6 +13,7 @@
 // FS/GS 各自只有一个写入口（本文件），避免 R1「SET_GS 写错 MSR」扩散。
 // ════════════════════════════════════════════════════════════════════════
 
+#include "abi/base_types.h"
 #include "Scheduler/tls_switch.h"
 
 #include "Scheduler/task.h"                              // task / u_ctx_t
@@ -23,12 +24,12 @@ namespace tls {
 
 namespace {
 
-inline uint64_t read_user_fs_base()
+inline u64 read_user_fs_base()
 {
     return rdmsr(msr::syscall::IA32_FS_BASE);
 }
 
-inline uint64_t read_user_gs_base()
+inline u64 read_user_gs_base()
 {
     // 内核态 swapgs 之后，用户 GS base 在 KERNEL_GS_BASE；GS_BASE 是内核
     // 每核 base。读错会直接破坏「用户 base 保存」且不报错（R1）。

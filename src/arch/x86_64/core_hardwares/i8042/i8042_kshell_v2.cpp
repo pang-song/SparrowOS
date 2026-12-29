@@ -13,6 +13,7 @@
  *
  * 全部 SAFE；kbdled 仅动键盘灯，无系统副作用。
  */
+#include "abi/base_types.h"
 #include "shell/kshell_v2.h"
 #include "log/exec_log_slice.h"
 #include "shell/kshell_commands.h"
@@ -21,21 +22,21 @@
 #include "arch/x86_64/port_io.h"
 
 // ── 修饰键位（与 i8042.cpp 同步）──
-static constexpr uint8_t MOD_SHIFT  = 1 << 0;
-static constexpr uint8_t MOD_CTRL   = 1 << 1;
-static constexpr uint8_t MOD_ALT    = 1 << 2;
-static constexpr uint8_t MOD_CAPS   = 1 << 3;
-static constexpr uint8_t MOD_NUM    = 1 << 4;
-static constexpr uint8_t MOD_SCROLL = 1 << 5;
+static constexpr u8 MOD_SHIFT  = 1 << 0;
+static constexpr u8 MOD_CTRL   = 1 << 1;
+static constexpr u8 MOD_ALT    = 1 << 2;
+static constexpr u8 MOD_CAPS   = 1 << 3;
+static constexpr u8 MOD_NUM    = 1 << 4;
+static constexpr u8 MOD_SCROLL = 1 << 5;
 
 static bool tok_eq(const token_t& t, const char* s) {
     size_t n = strlen_in_kernel(s);
     return (t.len == n) && (strcmp_in_kernel(t.str, s, n) == 0);
 }
-static const char* action_str(uint8_t a) {
-    if (a == (uint8_t)ps2_key_action::make)   return "MAKE";
-    if (a == (uint8_t)ps2_key_action::break_) return "BREAK";
-    if (a == (uint8_t)ps2_key_action::repeat) return "REPEAT";
+static const char* action_str(u8 a) {
+    if (a == (u8)ps2_key_action::make)   return "MAKE";
+    if (a == (u8)ps2_key_action::break_) return "BREAK";
+    if (a == (u8)ps2_key_action::repeat) return "REPEAT";
     return "ERROR";
 }
 
@@ -43,7 +44,7 @@ static const char* action_str(uint8_t a) {
 int cmd_i8042regs(const line_t* line, exec_log_slice& out) {
     (void)line;
 
-    uint8_t status = inb(0x64);
+    u8 status = inb(0x64);
     out.print(klog::level::INFO, "=== i8042 STATUS (0x64) = 0x%02x ===\n", status);
     out.print(klog::level::INFO,
               "  OBF=%d IBF=%d SYS=%d A2=%d INH=%d TOUT=%d ERR=%d PERR=%d\n",
@@ -53,7 +54,7 @@ int cmd_i8042regs(const line_t* line, exec_log_slice& out) {
     // 读控制寄存器（命令 0x20）
     for (int i = 0; i < 200000 && (inb(0x64) & 0x02); i++) {}
     outb(0x20, 0x64);
-    bool got = false; uint8_t ctr = 0;
+    bool got = false; u8 ctr = 0;
     for (int i = 0; i < 200000; i++) {
         if (inb(0x64) & 0x01) { ctr = inb(0x60); got = true; break; }
     }
@@ -94,13 +95,13 @@ int cmd_kbdstatus(const line_t* line, exec_log_slice& out) {
 
 // ── kbdmon [n] ───────────────────────────────────────────────
 int cmd_kbdmon(const line_t* line, exec_log_slice& out) {
-    uint64_t n = 16;
-    if (line->token_count >= 2) { uint64_t v; if (token_to_uint64(line->tokens[1], &v)) n = v; }
-    uint64_t pub = i8042_get_publish_seq();
-    uint64_t start = (pub > n) ? pub - n : 0;
+    u64 n = 16;
+    if (line->token_count >= 2) { u64 v; if (token_to_uint64(line->tokens[1], &v)) n = v; }
+    u64 pub = i8042_get_publish_seq();
+    u64 start = (pub > n) ? pub - n : 0;
     out.print(klog::level::INFO, "=== last %llu events (pub=%llu) ===\n",
               (unsigned long long)n, (unsigned long long)pub);
-    for (uint64_t s = start; s < pub; s++) {
+    for (u64 s = start; s < pub; s++) {
         ps_2_keyboard_event ev;
         if (!i8042_read_event_by_seq(s, &ev)) continue;
         out.print(klog::level::INFO, "  #%llu key=0x%02x %-6s flags=0x%04x mod=0x%02x\n",
@@ -114,10 +115,10 @@ int cmd_kbdmon(const line_t* line, exec_log_slice& out) {
 int cmd_kbdled(const line_t* line, exec_log_slice& out) {
 
     // 当前掩码（由最新事件的修饰键推导）
-    uint8_t mod = 0;
-    uint64_t last = i8042_get_publish_seq();
+    u8 mod = 0;
+    u64 last = i8042_get_publish_seq();
     if (last > 0) { ps_2_keyboard_event ev; if (i8042_read_event_by_seq(last - 1, &ev)) mod = ev.modifiers; }
-    uint8_t mask = 0;
+    u8 mask = 0;
     if (mod & MOD_SCROLL) mask |= 0x01;
     if (mod & MOD_NUM)    mask |= 0x02;
     if (mod & MOD_CAPS)   mask |= 0x04;
@@ -129,12 +130,12 @@ int cmd_kbdled(const line_t* line, exec_log_slice& out) {
         return 0;
     }
     if (line->token_count == 2) {
-        uint64_t v;
+        u64 v;
         if (token_to_uint64(line->tokens[1], &v) && v <= 7) {
-            i8042_request_led((uint8_t)v);
-            const bool led_ok = i8042_set_leds((uint8_t)v);   // 同步直下发（确定性验证）
+            i8042_request_led((u8)v);
+            const bool led_ok = i8042_set_leds((u8)v);   // 同步直下发（确定性验证）
             out.print(klog::level::INFO, "set_leds(0x%02x) -> %s ; ok=%llu fail=%llu current=0x%02x\n",
-                      (unsigned)(uint8_t)v, led_ok ? "OK" : "FAIL",
+                      (unsigned)(u8)v, led_ok ? "OK" : "FAIL",
                       (unsigned long long)i8042_led_ok_count.load(atomic_memory_order::relaxed),
                       (unsigned long long)i8042_led_fail_count.load(atomic_memory_order::relaxed),
                       i8042_led_current);
@@ -142,7 +143,7 @@ int cmd_kbdled(const line_t* line, exec_log_slice& out) {
         }
     }
     if (line->token_count >= 3) {
-        uint8_t bit = 0xFF;
+        u8 bit = 0xFF;
         if (tok_eq(line->tokens[1], "caps"))        bit = 0x04;
         else if (tok_eq(line->tokens[1], "num"))    bit = 0x02;
         else if (tok_eq(line->tokens[1], "scroll")) bit = 0x01;
@@ -175,17 +176,17 @@ int cmd_kbdled(const line_t* line, exec_log_slice& out) {
 // 注：本命令只造「输出缓冲有字节」的硬件事象，不校验 SYS/IBF 等状态位；
 //     status 回读仅作在环证据（handler 可能已抢先取走 → OBF 已清）。
 int cmd_kbdinject(const line_t* line, exec_log_slice& out) {
-    uint64_t sc = 0;
+    u64 sc = 0;
     if (line->token_count < 2 || !token_to_uint64(line->tokens[1], &sc) || sc > 0xFF) {
         out.print(klog::level::ERROR, "Usage: kbdinject <scancode 0x00..0xFF>\n");
         return 0;
     }
     outb(0xD2, 0x64);                 // QEMU: WRITE_OBUF —— 挂起 write_cmd
-    outb((uint8_t)sc, 0x60);          // 字节入输出缓冲 → 抬 IRQ1
-    const uint8_t st = inb(0x64);
+    outb((u8)sc, 0x60);          // 字节入输出缓冲 → 抬 IRQ1
+    const u8 st = inb(0x64);
     out.print(klog::level::INFO,
               "kbdinject 0x%02x: status=0x%02x OBF=%d (IRQ 投递后 handler 可能已取走)\n",
-              (unsigned)(uint8_t)sc, st, (st & 0x01) ? 1 : 0);
+              (unsigned)(u8)sc, st, (st & 0x01) ? 1 : 0);
     return 0;
 }
 

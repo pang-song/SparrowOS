@@ -37,7 +37,7 @@
  *     驱动运行时状态，不是硬件属性；
  *   · `RTL_FLAG_*` / `rtl_dash_type` 等策略/变体开关。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 
 namespace r8169_abi {
 namespace device {
@@ -45,19 +45,19 @@ namespace device {
 // ════════════════════════════════════════════════════════════════
 // PCI Device ID（Realtek vendor 0x10ec；rtl8169_pci_tbl）
 // ════════════════════════════════════════════════════════════════
-inline constexpr uint16_t REALTEK_VENDOR_ID = 0x10ec;
+inline constexpr u16 REALTEK_VENDOR_ID = 0x10ec;
 
 // 只收 vendor 0x10ec 的条目。DLINK/AT/USR/LINKSYS/NCUBE/0001:8168 这些
 // 非 Realtek vendor 的兼容条目不在探针过滤范围内；需要时按 Linux 表补充。
-inline constexpr uint16_t R8169_DEVICE_IDS[] = {
+inline constexpr u16 R8169_DEVICE_IDS[] = {
     0x2502, 0x2600, 0x8129, 0x8136, 0x8161, 0x8162, 0x8167,
     0x8168, 0x8169, 0x8125, 0x8126, 0x8127, 0x3000, 0x5000, 0x0e10
 };
 
 /// 这颗 device id 是否是 Linux r8169 驱动认领的 Realtek 网卡。
-constexpr bool is_claimed_realtek_device(uint16_t device_id)
+constexpr bool is_claimed_realtek_device(u16 device_id)
 {
-    for (uint32_t i = 0;
+    for (u32 i = 0;
          i < sizeof(R8169_DEVICE_IDS) / sizeof(R8169_DEVICE_IDS[0]); ++i) {
         if (R8169_DEVICE_IDS[i] == device_id) return true;
     }
@@ -70,7 +70,7 @@ constexpr bool is_claimed_realtek_device(uint16_t device_id)
 // 被 Linux 移除的历史项（VER_01/11/12/13/16/27/41/45/47/49/50/60/
 // 67..69/71..79）按源码注释原样保留位置说明——序号是查表返回值，
 // 不能压缩重排。
-enum mac_version : uint8_t {
+enum mac_version : u8 {
     /* support for ancient RTL_GIGA_MAC_VER_01 has been removed */
     RTL_GIGA_MAC_VER_02,
     RTL_GIGA_MAC_VER_03,
@@ -135,8 +135,8 @@ enum mac_version : uint8_t {
 // 芯片识别表（struct rtl_chip_info，含 fw_name）
 // ════════════════════════════════════════════════════════════════
 struct chip_info {
-    uint32_t    mask;
-    uint32_t    val;
+    u32    mask;
+    u32    val;
     mac_version version;
     const char* name;    // nullptr = 扩展 XID 路径 / catch-all
     const char* fw_name; // nullptr = 该代无 PHY 固件补丁
@@ -270,7 +270,7 @@ inline constexpr chip_info CHIP_INFOS[] = {
     /* Catch-all（必然兜底命中） */
     { 0x000, 0x000, RTL_GIGA_MAC_NONE, nullptr, nullptr }
 };
-inline constexpr uint32_t CHIP_INFOS_COUNT =
+inline constexpr u32 CHIP_INFOS_COUNT =
     sizeof(CHIP_INFOS) / sizeof(CHIP_INFOS[0]);
 
 // rtl_chip_infos_extended[]（r8169_main.c:220）
@@ -279,7 +279,7 @@ inline constexpr chip_info CHIP_INFOS_EXTENDED[] = {
     /* Catch-all */
     { 0x00000000, 0x00000000, RTL_GIGA_MAC_NONE, nullptr, nullptr }
 };
-inline constexpr uint32_t CHIP_INFOS_EXTENDED_COUNT =
+inline constexpr u32 CHIP_INFOS_EXTENDED_COUNT =
     sizeof(CHIP_INFOS_EXTENDED) / sizeof(CHIP_INFOS_EXTENDED[0]);
 
 // ════════════════════════════════════════════════════════════════
@@ -287,21 +287,21 @@ inline constexpr uint32_t CHIP_INFOS_EXTENDED_COUNT =
 // ════════════════════════════════════════════════════════════════
 
 /// XID 提取（r8169_main.c:5660：`xid = (txconfig >> 20) & 0xfcf`）。
-constexpr uint32_t xid_from_txconfig(uint32_t txconfig)
+constexpr u32 xid_from_txconfig(u32 txconfig)
 {
     return (txconfig >> 20) & 0xfcfu;
 }
 
 /// gmii 判定（r8169_main.c:5627：`RTL_CFG_NO_GBIT` 只给 0x8136）。
-constexpr bool gmii_from_pci_device(uint16_t device_id)
+constexpr bool gmii_from_pci_device(u16 device_id)
 {
     return device_id != 0x8136u;
 }
 
 /// Linux `rtl8169_get_chip_version()`（r8169_main.c:2447）的 constexpr 移植。
-constexpr const chip_info* get_chip_version(uint32_t xid, bool gmii)
+constexpr const chip_info* get_chip_version(u32 xid, bool gmii)
 {
-    for (uint32_t i = 0; i < CHIP_INFOS_COUNT; ++i) {
+    for (u32 i = 0; i < CHIP_INFOS_COUNT; ++i) {
         const chip_info* p = &CHIP_INFOS[i];
         if ((xid & p->mask) != p->val) continue;
         /* 1Gbps MAC + 100Mbps PHY 的 !gmii 特例 */
@@ -315,9 +315,9 @@ constexpr const chip_info* get_chip_version(uint32_t xid, bool gmii)
 }
 
 /// Linux `rtl8169_get_extended_chip_version()`（r8169_main.c:2473）。
-constexpr const chip_info* get_extended_chip_version(uint32_t xid2)
+constexpr const chip_info* get_extended_chip_version(u32 xid2)
 {
-    for (uint32_t i = 0; i < CHIP_INFOS_EXTENDED_COUNT; ++i) {
+    for (u32 i = 0; i < CHIP_INFOS_EXTENDED_COUNT; ++i) {
         const chip_info* p = &CHIP_INFOS_EXTENDED[i];
         if ((xid2 & p->mask) == p->val) return p;
     }

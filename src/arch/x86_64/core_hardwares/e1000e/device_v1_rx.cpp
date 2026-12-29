@@ -12,6 +12,7 @@
  * `device_v1_mmio.cpp`。
  */
 
+#include "abi/base_types.h"
 #include "arch/x86_64/core_hardwares/e1000e/device_v1.hpp"
 
 #include "arch/x86_64/core_hardwares/e1000e/csr_bits.hpp"   // RCTL / RFCTL 位
@@ -33,19 +34,19 @@ namespace desc = e1000e_abi::desc;
 using e1000e_v1_detail::kDrainTimeoutUs;
 
 /// D1：按 arm 状态动态启用的 RX 原因位（与 device_v1_isr.cpp 同源同值）。
-constexpr uint32_t kRxCauseMask = cbits::icr::RXT0 | cbits::icr::RXDMT0;
+constexpr u32 kRxCauseMask = cbits::icr::RXT0 | cbits::icr::RXDMT0;
 
 /// 帧级错误掩码：extended 高位 + legacy 错误字节（status_error bits 8..15）。
 ///
 /// `RCTL.SECRC=1` 只表示“剥掉 FCS”，**不表示硬件会丢 CRC 坏帧**；
 /// 当前机器实测坏帧仍可能进环。所以软件必须在入槽前同时查两套错误位，
 /// 不能只依赖 `RFCTL.EXTEN` 的 extended 位。
-constexpr uint32_t kRxFrameErrMask =
+constexpr u32 kRxFrameErrMask =
     dbits::RXDEXT_ERR_FRAME_ERR_MASK |
-    (static_cast<uint32_t>(dbits::RXD_ERR_FRAME_ERR_MASK) << 8);
+    (static_cast<u32>(dbits::RXD_ERR_FRAME_ERR_MASK) << 8);
 
 /// 一次分配一块页对齐内存；失败不留下半截指针。
-bool alloc_dma_region(uint64_t bytes, phyaddr_t* pa_out, uint8_t** va_out)
+bool alloc_dma_region(u64 bytes, phyaddr_t* pa_out, u8** va_out)
 {
     if (pa_out == nullptr || va_out == nullptr || bytes == 0)
         return false;
@@ -59,7 +60,7 @@ bool alloc_dma_region(uint64_t bytes, phyaddr_t* pa_out, uint8_t** va_out)
         return false;
 
     *pa_out = pa;
-    *va_out = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(PHYACC_VA(pa)));
+    *va_out = reinterpret_cast<u8*>(static_cast<uintptr_t>(PHYACC_VA(pa)));
     return true;
 }
 
@@ -77,7 +78,7 @@ inline void dma_rmb()
 /// RCTL 里「缓冲尺寸」那两个位（bits 16..17）。BSEX 决定它们的含义。
 /// 读写都必须按整个掩码处理：`SZ_1024` 与 `SZ_16384` 共用 `0x00010000`，
 /// 只清其中一个会留下另一半（实机 smoke 就是这么把 4096 变成 256 的）。
-constexpr uint32_t kRctlSizeMask = 0x00030000u;
+constexpr u32 kRctlSizeMask = 0x00030000u;
 
 /// RCTL 的缓冲尺寸编码（`csr_bits.hpp:141-149` 的全部合法取值）。
 ///
@@ -86,7 +87,7 @@ constexpr uint32_t kRctlSizeMask = 0x00030000u;
 /// 16 K —— D0 判据必须同时看 `BSEX` 与实际收到的描述符长度。
 ///
 /// 不在表里的尺寸直接拒绝：尺寸是 D0 的自变量，不就近取整。
-inline bool rctl_size_bits(uint32_t bytes, uint32_t* out_bits)
+inline bool rctl_size_bits(u32 bytes, u32* out_bits)
 {
     if (out_bits == nullptr)
         return false;
@@ -101,16 +102,16 @@ inline bool rctl_size_bits(uint32_t bytes, uint32_t* out_bits)
 }
 
 /// 尺寸编码是否需要 `BSEX=1`（= 4 K 以上的三档）。
-inline bool rctl_size_needs_bsex(uint32_t bytes)
+inline bool rctl_size_needs_bsex(u32 bytes)
 {
     return bytes > 2048u;
 }
 
 /// 以太类型（网络序 2 B → 主机序）。
-inline uint16_t ether_type_at(const uint8_t* frame, uint32_t off)
+inline u16 ether_type_at(const u8* frame, u32 off)
 {
-    return static_cast<uint16_t>((static_cast<uint16_t>(frame[off]) << 8) |
-                                 static_cast<uint16_t>(frame[off + 1]));
+    return static_cast<u16>((static_cast<u16>(frame[off]) << 8) |
+                                 static_cast<u16>(frame[off + 1]));
 }
 
 /// D1 的纯 14 B 分类器（R2b）。只数**已通过帧级校验**的帧：
@@ -127,20 +128,20 @@ struct rx_sink_entry_t {
     const e1000e_device_v1_t::rx_sink_ops* ops;
     void*                                  ctx;
 };
-constexpr uint32_t kRxSinkCount =
-    static_cast<uint32_t>(rx_class_t::count);
+constexpr u32 kRxSinkCount =
+    static_cast<u32>(rx_class_t::count);
 rx_sink_entry_t g_rx_sinks[kRxSinkCount];
 spinlock_cpp_t  g_rx_sink_lock;
 
 
 struct rx_class_result_t {
     rx_class_t cls;
-    uint16_t   ethertype;
-    uint16_t   vlan_tci;
-    uint8_t    flags;
+    u16   ethertype;
+    u16   vlan_tci;
+    u8    flags;
 };
 
-rx_class_result_t classify_frame(const uint8_t* frame, uint16_t len,
+rx_class_result_t classify_frame(const u8* frame, u16 len,
                                  e1000e_device_v1_t::rx_stats_t& s)
 {
     rx_class_result_t r{rx_class_t::other, 0, 0, 0};
@@ -149,8 +150,8 @@ rx_class_result_t classify_frame(const uint8_t* frame, uint16_t len,
         return r;
     }
 
-    uint32_t off = 12;
-    const uint16_t outer = ether_type_at(frame, off);
+    u32 off = 12;
+    const u16 outer = ether_type_at(frame, off);
     if (outer == 0x8100u || outer == 0x88A8u) {
         ++s.cls_vlan_seen;
         r.flags |= 1u;                       // 有 VLAN
@@ -210,13 +211,13 @@ loc_code_t e1000e_device_v1_t::rx_addrs_setup()
     if (regs_ == nullptr)
         return SRC_LOC();
 
-    uint8_t mac[6] = {0, 0, 0, 0, 0, 0};
+    u8 mac[6] = {0, 0, 0, 0, 0, 0};
 
     if (!has_nvm_reader()) {
         // 82574 这一代走 EERD，本轮没有实现「读 NVM」。此时 MAC 侧还没有
         // 全芯片复位，RAR0 仍是固件/上游留下的有效地址 —— 不动它。
-        const uint32_t ral = read_reg(regs::RAL(0));
-        const uint32_t rah = read_reg(regs::RAH(0));
+        const u32 ral = read_reg(regs::RAL(0));
+        const u32 rah = read_reg(regs::RAH(0));
         log_line(klog::level::INFO,
                  "[e1000e] mac: no NVM reader, keep RAR0=%02x:%02x:%02x:%02x:%02x:%02x\n",
                  (unsigned)(ral & 0xFFu), (unsigned)((ral >> 8) & 0xFFu),
@@ -225,22 +226,22 @@ loc_code_t e1000e_device_v1_t::rx_addrs_setup()
         return 0;
     }
 
-    uint16_t w[3] = {0, 0, 0};
+    u16 w[3] = {0, 0, 0};
     if (nvm_read(0, 3, w) != 0) {
         log_line(klog::level::WARNING,
                  "[e1000e] mac: NVM word 0..2 read failed, keep RAR0\n");
         return 0;
     }
-    mac[0] = static_cast<uint8_t>(w[0]);
-    mac[1] = static_cast<uint8_t>(w[0] >> 8);
-    mac[2] = static_cast<uint8_t>(w[1]);
-    mac[3] = static_cast<uint8_t>(w[1] >> 8);
-    mac[4] = static_cast<uint8_t>(w[2]);
-    mac[5] = static_cast<uint8_t>(w[2] >> 8);
+    mac[0] = static_cast<u8>(w[0]);
+    mac[1] = static_cast<u8>(w[0] >> 8);
+    mac[2] = static_cast<u8>(w[1]);
+    mac[3] = static_cast<u8>(w[1] >> 8);
+    mac[4] = static_cast<u8>(w[2]);
+    mac[5] = static_cast<u8>(w[2] >> 8);
 
-    uint8_t or_all = 0;
-    uint8_t and_all = 0xFF;
-    for (uint32_t i = 0; i < 6; ++i) {
+    u8 or_all = 0;
+    u8 and_all = 0xFF;
+    for (u32 i = 0; i < 6; ++i) {
         or_all |= mac[i];
         and_all &= mac[i];
     }
@@ -255,12 +256,12 @@ loc_code_t e1000e_device_v1_t::rx_addrs_setup()
 
     // RAL0 低 32 位 = MAC[0..3]（小端），RAH0 低 16 位 = MAC[4..5]，AV 置位
     // 才算「这一条地址有效」（Linux `e1000e_rar_set_generic` 同序）。
-    const uint32_t ral = static_cast<uint32_t>(mac[0]) |
-                         (static_cast<uint32_t>(mac[1]) << 8) |
-                         (static_cast<uint32_t>(mac[2]) << 16) |
-                         (static_cast<uint32_t>(mac[3]) << 24);
-    const uint32_t rah = static_cast<uint32_t>(mac[4]) |
-                         (static_cast<uint32_t>(mac[5]) << 8) | cbits::ra::RAH_AV;
+    const u32 ral = static_cast<u32>(mac[0]) |
+                         (static_cast<u32>(mac[1]) << 8) |
+                         (static_cast<u32>(mac[2]) << 16) |
+                         (static_cast<u32>(mac[3]) << 24);
+    const u32 rah = static_cast<u32>(mac[4]) |
+                         (static_cast<u32>(mac[5]) << 8) | cbits::ra::RAH_AV;
 
     write_reg(regs::RAL(0), ral);
     write_reg(regs::RAH(0), rah);
@@ -286,7 +287,7 @@ loc_code_t e1000e_rx_sink_register(e1000e_device_v1_t::rx_class_t cls,
     if (cls >= e1000e_device_v1_t::rx_class_t::count)
         return SRC_LOC();
 
-    const uint32_t idx = static_cast<uint32_t>(cls);
+    const u32 idx = static_cast<u32>(cls);
     spinlock_interrupt_about_guard g(g_rx_sink_lock);
     if (g_rx_sinks[idx].ops != nullptr) {
         if (g_rx_sinks[idx].ops == ops && g_rx_sinks[idx].ctx == ctx)
@@ -303,7 +304,7 @@ loc_code_t e1000e_rx_sink_unregister(e1000e_device_v1_t::rx_class_t cls)
     if (cls >= e1000e_device_v1_t::rx_class_t::count)
         return SRC_LOC();
 
-    const uint32_t idx = static_cast<uint32_t>(cls);
+    const u32 idx = static_cast<u32>(cls);
     spinlock_interrupt_about_guard g(g_rx_sink_lock);
     g_rx_sinks[idx].ops = nullptr;
     g_rx_sinks[idx].ctx = nullptr;
@@ -323,19 +324,19 @@ loc_code_t e1000e_device_v1_t::rx_sink_unregister(net::rx_class_t cls)
     return e1000e_rx_sink_unregister(cls);
 }
 
-loc_code_t e1000e_device_v1_t::rx_setup(uint32_t buf_bytes)
+loc_code_t e1000e_device_v1_t::rx_setup(u32 buf_bytes)
 {
     if (regs_ == nullptr || phase_ != phase_t::tx_ready)
         return SRC_LOC();
     if (rx_.state == rx_state_t::ready)
         return 0;                       // 幂等：同一轮重复 arm 不算失败
 
-    uint32_t size_bits = 0;
+    u32 size_bits = 0;
     if (!rctl_size_bits(buf_bytes, &size_bits))
         return SRC_LOC();               // 非法尺寸：直接失败，不就近取整
 
-    const uint64_t ring_bytes = uint64_t(rx_desc_count) * sizeof(desc::rx_extended);
-    const uint64_t buf_total  = uint64_t(rx_desc_count) * uint64_t(buf_bytes);
+    const u64 ring_bytes = u64(rx_desc_count) * sizeof(desc::rx_extended);
+    const u64 buf_total  = u64(rx_desc_count) * u64(buf_bytes);
 
     // 16 K × 256 = 4 MiB 一次拿（order 11）。实机内存富裕（H4 的 2.2 MiB
     // burst 块已证），分配失败按**测试失败**上报，不允许悄悄换成小环（草案 §2.2）。
@@ -358,7 +359,7 @@ loc_code_t e1000e_device_v1_t::rx_setup(uint32_t buf_bytes)
 
     auto* ring = reinterpret_cast<desc::rx_extended*>(
         static_cast<uintptr_t>(PHYACC_VA(ring_pa)));
-    uint8_t* buf_va = reinterpret_cast<uint8_t*>(
+    u8* buf_va = reinterpret_cast<u8*>(
         static_cast<uintptr_t>(PHYACC_VA(buf_pa)));
 
     // 两块都是**字节区**（DMA 描述符环 / DMA 缓冲），不是对象：允许整片清零。
@@ -379,9 +380,9 @@ loc_code_t e1000e_device_v1_t::rx_setup(uint32_t buf_bytes)
     // 缓冲），但 `buffer_addr` 字段本身每次硬件写回后都会被 wb.mrq/rss
     // 覆盖，`rx_drain` 交还前必须重填；否则第二圈起硬件会用写回字段当
     // 地址（压测里表现为唯一 seq 卡在 ring 深度）。
-    for (uint16_t i = 0; i < rx_desc_count; ++i) {
+    for (u16 i = 0; i < rx_desc_count; ++i) {
         ring[i].read.buffer_addr =
-            buf_pa + uint64_t(i) * uint64_t(buf_bytes);
+            buf_pa + u64(i) * u64(buf_bytes);
         ring[i].read.reserved = 0;
     }
 
@@ -400,7 +401,7 @@ loc_code_t e1000e_device_v1_t::rx_setup(uint32_t buf_bytes)
     rx_report_.buffer_bytes = buf_bytes;
     rx_report_.rctl_before = read_reg(regs::RCTL);
 
-    uint32_t rctl = rx_report_.rctl_before;
+    u32 rctl = rx_report_.rctl_before;
     rctl &= ~(cbits::rctl::EN | cbits::rctl::UPE | cbits::rctl::MPE |
               cbits::rctl::SBP | cbits::rctl::LBM_TCVR |
               cbits::rctl::DTYP_PS | cbits::rctl::DPF | cbits::rctl::PMCF |
@@ -429,9 +430,9 @@ loc_code_t e1000e_device_v1_t::rx_setup(uint32_t buf_bytes)
     write_reg(regs::RXCSUM, 0);
 
     // ── 环寄存器 ─────────────────────────────────────────────────
-    write_reg(regs::RDBAL(0), static_cast<uint32_t>(ring_pa & 0xFFFFFFFFu));
-    write_reg(regs::RDBAH(0), static_cast<uint32_t>(ring_pa >> 32));
-    write_reg(regs::RDLEN(0), static_cast<uint32_t>(ring_bytes));
+    write_reg(regs::RDBAL(0), static_cast<u32>(ring_pa & 0xFFFFFFFFu));
+    write_reg(regs::RDBAH(0), static_cast<u32>(ring_pa >> 32));
+    write_reg(regs::RDLEN(0), static_cast<u32>(ring_bytes));
     write_reg(regs::RDH(0), 0);
     write_reg(regs::RDT(0), rx_desc_count - 1);   // 全部 256 槽先交给硬件
     flush_mmio();
@@ -461,7 +462,7 @@ loc_code_t e1000e_device_v1_t::rx_setup(uint32_t buf_bytes)
         secrc_ok && sbp_ok &&
         bsex_ok &&
         (rx_report_.rctl_after & kRctlSizeMask) == size_bits &&
-        rx_report_.rdlen_readback == static_cast<uint32_t>(ring_bytes);
+        rx_report_.rdlen_readback == static_cast<u32>(ring_bytes);
 
     if (!ok) {
         // 硬件被本函数改过（EN 可能已开）：先置 ready 再走标准拆除路径，
@@ -475,33 +476,33 @@ loc_code_t e1000e_device_v1_t::rx_setup(uint32_t buf_bytes)
     return 0;
 }
 
-uint32_t e1000e_device_v1_t::rx_drain(uint32_t max_frames, bool* woke_out)
+u32 e1000e_device_v1_t::rx_drain(u32 max_frames, bool* woke_out)
 {
     if (rx_.state != rx_state_t::ready || rx_.ring == nullptr)
         return 0;
 
     // 一次最多扫完整个环：再多的 budget 也没有意义（环里就这么多槽）。
-    const uint32_t budget =
+    const u32 budget =
         (max_frames == 0 || max_frames > rx_desc_count) ? rx_desc_count
                                                        : max_frames;
 
-    uint32_t drained = 0;
-    uint16_t last_cleaned = rx_.next_to_clean;
+    u32 drained = 0;
+    u16 last_cleaned = rx_.next_to_clean;
     bool  sink_woke = false;
 
     while (drained < budget) {
-        const uint16_t idx = rx_.next_to_clean;
+        const u16 idx = rx_.next_to_clean;
         volatile desc::rx_extended* d = rx_.ring + idx;
 
-        const uint32_t status_error = d->wb.upper.status_error;
+        const u32 status_error = d->wb.upper.status_error;
         if ((status_error & dbits::rxd_stat::DD) == 0)
             break;                      // 环按序完成：队首没 DD，后面更没有
 
         dma_rmb();                      // DD 之后才允许读 length / 帧数据
 
-        const uint16_t len = d->wb.upper.length;
-        const uint8_t* frame =
-            rx_.buf_va + uint64_t(idx) * uint64_t(rx_.buf_bytes);
+        const u16 len = d->wb.upper.length;
+        const u8* frame =
+            rx_.buf_va + u64(idx) * u64(rx_.buf_bytes);
 
         ++rx_stats_.frames;
         rx_stats_.bytes += len;
@@ -533,7 +534,7 @@ uint32_t e1000e_device_v1_t::rx_drain(uint32_t max_frames, bool* woke_out)
         // 锁序：`g_rx_sink_lock > 前端叶锁 > task_lock`（前端在锁外
         // `bq_flush_pending` 时本锁仍持有，顺序仍成立；反向路径不存在）。
         if (good) {
-            const uint32_t ci = static_cast<uint32_t>(cls.cls);
+            const u32 ci = static_cast<u32>(cls.cls);
             rx_frame_view_t view{};
             view.data      = frame;
             view.len       = len;
@@ -541,7 +542,7 @@ uint32_t e1000e_device_v1_t::rx_drain(uint32_t max_frames, bool* woke_out)
             view.vlan_tci  = cls.vlan_tci;
             view.flags     = cls.flags;
 
-            uint32_t r = 0;
+            u32 r = 0;
             bool delivered = false;
             {
                 spinlock_interrupt_about_guard g(g_rx_sink_lock);
@@ -575,7 +576,7 @@ uint32_t e1000e_device_v1_t::rx_drain(uint32_t max_frames, bool* woke_out)
         // 只写 buffer_addr，不碰 reserved：reserved 与 wb.status_error
         // 重叠，清 reserved 会把刚读到的 status/length 一起擦掉。
         d->read.buffer_addr =
-            rx_.buf_pa + uint64_t(idx) * uint64_t(rx_.buf_bytes);
+            rx_.buf_pa + u64(idx) * u64(rx_.buf_bytes);
 
         if (len >= rx_.buf_bytes) {
             // 满格：要么是被缓冲截断，要么是本轮缓冲本来就小于帧长。
@@ -596,7 +597,7 @@ uint32_t e1000e_device_v1_t::rx_drain(uint32_t max_frames, bool* woke_out)
         // buffer_addr / status 的普通内存写必须先于 RDT 门铃可见；x86 存储
         // 保序，但编译屏障保证编译器不把描述符写拖到 MMIO 之后。
         __atomic_thread_fence(__ATOMIC_RELEASE);
-        write_reg(regs::RDT(0), static_cast<uint32_t>(last_cleaned));
+        write_reg(regs::RDT(0), static_cast<u32>(last_cleaned));
         flush_mmio();
     }
 
@@ -626,23 +627,23 @@ loc_code_t e1000e_device_v1_t::rx_teardown()
     rx_report_.at_teardown = read_rx_hw_stats();
 
     // ④ 零化环寄存器并回读，不接受「清不掉的设备」。
-    const uint32_t ring_regs[5] = {
+    const u32 ring_regs[5] = {
         regs::RDBAL(0), regs::RDBAH(0), regs::RDLEN(0),
         regs::RDH(0),   regs::RDT(0),
     };
-    for (uint32_t off : ring_regs)
+    for (u32 off : ring_regs)
         write_reg(off, 0);
     flush_mmio();
 
     bool zeroed = true;
-    for (uint32_t off : ring_regs) {
+    for (u32 off : ring_regs) {
         if (read_reg(off) != 0)
             zeroed = false;
     }
 
     // ⑤ 先失引，再释放（顺序不能反：描述符里还存着 buffer_addr）。
-    const uint64_t ring_bytes = uint64_t(rx_desc_count) * sizeof(desc::rx_extended);
-    const uint64_t buf_total  = uint64_t(rx_desc_count) * uint64_t(rx_.buf_bytes);
+    const u64 ring_bytes = u64(rx_desc_count) * sizeof(desc::rx_extended);
+    const u64 buf_total  = u64(rx_desc_count) * u64(rx_.buf_bytes);
     const phyaddr_t ring_pa = rx_.ring_pa;
     const phyaddr_t buf_pa  = rx_.buf_pa;
 
@@ -671,14 +672,14 @@ loc_code_t e1000e_device_v1_t::rx_start()
     return rx_start_with(rx_default_buffer_bytes);
 }
 
-loc_code_t e1000e_device_v1_t::rx_start_with(uint32_t buf_bytes)
+loc_code_t e1000e_device_v1_t::rx_start_with(u32 buf_bytes)
 {
     if (regs_ == nullptr || phase_ != phase_t::tx_ready)
         return SRC_LOC();
     if (rx_.state == rx_state_t::ready)
         return 0;                       // 幂等：online 已开
 
-    uint32_t size_bits = 0;
+    u32 size_bits = 0;
     if (!rctl_size_bits(buf_bytes, &size_bits))
         return SRC_LOC();
     (void)size_bits;                    // 实际编码由 rx_setup 再算一次
@@ -722,8 +723,8 @@ loc_code_t e1000e_device_v1_t::rx_stop()
     flush_mmio();
 
     // ③ 等已经进入 ISR 的那一发退出。
-    constexpr uint64_t kInflightTimeoutUs = 5'000;
-    const uint64_t deadline = ktime::get_microsecond_stamp() + kInflightTimeoutUs;
+    constexpr u64 kInflightTimeoutUs = 5'000;
+    const u64 deadline = ktime::get_microsecond_stamp() + kInflightTimeoutUs;
     while (__atomic_load_n(&isr_inflight_, __ATOMIC_ACQUIRE) != 0 &&
            ktime::get_microsecond_stamp() < deadline) {
         ktime::microsecond_polling(10);
@@ -737,7 +738,7 @@ loc_code_t e1000e_device_v1_t::rx_stop()
     //    quiesce 还拿着 ctx 时把 ctx 释放掉。
     {
         spinlock_interrupt_about_guard g(g_rx_sink_lock);
-        for (uint32_t i = 0; i < kRxSinkCount; ++i) {
+        for (u32 i = 0; i < kRxSinkCount; ++i) {
             if (g_rx_sinks[i].ops != nullptr &&
                 g_rx_sinks[i].ops->quiesce != nullptr)
                 g_rx_sinks[i].ops->quiesce(g_rx_sinks[i].ctx);

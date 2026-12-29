@@ -27,40 +27,40 @@
  *     total_entries，不 silently 扩容器；
  *   · 名字是诊断字段：UTF-16LE → UTF-8，截断到 63 字节，不因解码失败而丢条目。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "init/core_hardwares/block_device.h"
 
 namespace gpt {
 
 /// 最多收集多少个非空分区项（够真机取证；超出只记录 total_entries）。
-inline constexpr uint32_t MAX_ENTRIES = 16;
+inline constexpr u32 MAX_ENTRIES = 16;
 
 /// GPT 头结构最小长度（UEFI 2.x，92 字节）。
-inline constexpr uint32_t HEADER_MIN_BYTES = 92;
+inline constexpr u32 HEADER_MIN_BYTES = 92;
 
 /// 解析器支持的最大条目大小（128 * 2^n 的常见上界；再大视为损坏）。
-inline constexpr uint32_t ENTRY_MAX_BYTES = 1024;
+inline constexpr u32 ENTRY_MAX_BYTES = 1024;
 
 /// 名字缓冲长度（含 NUL）。UTF-8 截断，仅供日志。
-inline constexpr uint32_t NAME_BYTES = 64;
+inline constexpr u32 NAME_BYTES = 64;
 
 struct entry {
-    uint8_t  type_guid[16];    ///< 分区类型 GUID（全零 = 空项，不会出现在 entries 里）
-    uint8_t  part_guid[16];    ///< 分区唯一 GUID
-    uint64_t first_lba;        ///< 设备绝对 LBA（闭区间起点）
-    uint64_t last_lba;         ///< 设备绝对 LBA（闭区间终点）
-    uint64_t attributes;
-    uint32_t index;            ///< GPT 项序号（1 基；用于 "nvme0n1pN"）
+    u8  type_guid[16];    ///< 分区类型 GUID（全零 = 空项，不会出现在 entries 里）
+    u8  part_guid[16];    ///< 分区唯一 GUID
+    u64 first_lba;        ///< 设备绝对 LBA（闭区间起点）
+    u64 last_lba;         ///< 设备绝对 LBA（闭区间终点）
+    u64 attributes;
+    u32 index;            ///< GPT 项序号（1 基；用于 "nvme0n1pN"）
     char     name_utf8[NAME_BYTES];
 };
 
 struct table {
     entry    entries[MAX_ENTRIES] = {};
-    uint32_t count = 0;          ///< entries 中有效项数量（<= MAX_ENTRIES）
-    uint32_t total_entries = 0;  ///< 头里声明的项总数（诊断用）
-    uint32_t skipped = 0;        ///< 因几何非法而丢弃的项数
-    uint32_t entry_size = 0;     ///< 头里的 size_of_partition_entry
-    uint64_t entry_lba = 0;      ///< 项数组起点（设备 LBA）
+    u32 count = 0;          ///< entries 中有效项数量（<= MAX_ENTRIES）
+    u32 total_entries = 0;  ///< 头里声明的项总数（诊断用）
+    u32 skipped = 0;        ///< 因几何非法而丢弃的项数
+    u32 entry_size = 0;     ///< 头里的 size_of_partition_entry
+    u64 entry_lba = 0;      ///< 项数组起点（设备 LBA）
 };
 
 /**
@@ -69,8 +69,8 @@ struct table {
  */
 struct io_buffer {
     void*    va = nullptr;
-    uint64_t pa = 0;
-    uint64_t bytes = 0;
+    u64 pa = 0;
+    u64 bytes = 0;
 };
 
 /**

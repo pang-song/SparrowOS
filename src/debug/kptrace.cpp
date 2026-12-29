@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "debug/kptrace.h"
 #include "abi/asset_names.h"
 #include "abi/src_loc.h"
@@ -16,8 +17,8 @@ phyaddr_t ksymmanager::phybase;
 vaddr_t ksymmanager::virtbase;
 const ksym_file_head_t* ksymmanager::head;
 const main_table_entry_t* ksymmanager::table;
-const uint64_t* ksymmanager::name_offsets;
-uint32_t ksymmanager::entry_count;
+const u64* ksymmanager::name_offsets;
+u32 ksymmanager::entry_count;
 
 namespace {
 
@@ -25,23 +26,23 @@ namespace {
 // 生命周期 = 整机；pages 标 kernel_persisit，panic 世界也不会回收。
 struct ksym_private_file_t {
     phyaddr_t pbase;    // 私有区间物理基址（4K 对齐）
-    uint64_t  bytes;    // 原始文件字节数（未页对齐）
+    u64  bytes;    // 原始文件字节数（未页对齐）
     vaddr_t   vbase;    // 经主窗口映射的 VA（PHYACC_VA(pbase)）
-    uint32_t  state;    // 0 = 未就绪，1 = 已校验就绪
-    uint32_t  reserved;
+    u32  state;    // 0 = 未就绪，1 = 已校验就绪
+    u32  reserved;
 };
 
 static ksym_private_file_t s_ksym_private = {};
 
 // [off, off+bytes) 必须完全落在文件字节数 limit 内。
-bool span_ok(uint64_t off, uint64_t bytes, uint64_t limit)
+bool span_ok(u64 off, u64 bytes, u64 limit)
 {
     return off <= limit && bytes <= limit - off;
 }
 
 }  // namespace
 
-int ksymmanager::bind(vaddr_t vbase, uint64_t mapped_bytes, uint64_t exact_bytes)
+int ksymmanager::bind(vaddr_t vbase, u64 mapped_bytes, u64 exact_bytes)
 {
     if (vbase == 0 || mapped_bytes < KSYM_FILE_HEAD_BYTES) return -1;
     if (exact_bytes < KSYM_FILE_HEAD_BYTES || exact_bytes > mapped_bytes) return -1;
@@ -54,32 +55,32 @@ int ksymmanager::bind(vaddr_t vbase, uint64_t mapped_bytes, uint64_t exact_bytes
     if (h->file_size < KSYM_FILE_HEAD_BYTES || h->file_size > exact_bytes) return -1;
     if (h->file_size > mapped_bytes) return -1;
 
-    const uint64_t limit = h->file_size;
-    const uint64_t n = h->symbol_count;
-    const uint64_t u = h->unique_name_count;
+    const u64 limit = h->file_size;
+    const u64 n = h->symbol_count;
+    const u64 u = h->unique_name_count;
 
-    // entry_count 是 uint32_t：表本身也不该有 40 亿条符号。
+    // entry_count 是 u32：表本身也不该有 40 亿条符号。
     if (n > 0xFFFFFFFFull) return -1;
     // 先按元素尺寸挡住乘法溢出，再判区间。
     if (n > limit / KSYM_MAIN_ENTRY_BYTES) return -1;
     if (!span_ok(h->symbol_table_off, n * KSYM_MAIN_ENTRY_BYTES, limit)) return -1;
-    if (u > limit / sizeof(uint64_t)) return -1;
-    if (!span_ok(h->name_offsets_off, u * sizeof(uint64_t), limit)) return -1;
-    if (!span_ok(h->name_order_off, n * sizeof(uint64_t), limit)) return -1;
+    if (u > limit / sizeof(u64)) return -1;
+    if (!span_ok(h->name_offsets_off, u * sizeof(u64), limit)) return -1;
+    if (!span_ok(h->name_order_off, n * sizeof(u64), limit)) return -1;
     if (!span_ok(h->name_blob_off, h->name_blob_size, limit)) return -1;
     if (h->build_id_size != 0 && !span_ok(h->build_id_off, h->build_id_size, limit))
         return -1;
 
-    const uint8_t* base = reinterpret_cast<const uint8_t*>(vbase);
+    const u8* base = reinterpret_cast<const u8*>(vbase);
     head = h;
     table = reinterpret_cast<const main_table_entry_t*>(base + h->symbol_table_off);
-    name_offsets = reinterpret_cast<const uint64_t*>(base + h->name_offsets_off);
-    entry_count = static_cast<uint32_t>(n);
+    name_offsets = reinterpret_cast<const u64*>(base + h->name_offsets_off);
+    entry_count = static_cast<u32>(n);
     return 0;
 }
 
 int ksymmanager::init_private(phyaddr_t pbase, vaddr_t vbase,
-                              uint64_t exact_bytes, uint64_t mapped_bytes)
+                              u64 exact_bytes, u64 mapped_bytes)
 {
     if (pbase == 0 || vbase == 0) return -1;
     if (bind(vbase, mapped_bytes, exact_bytes) != 0) return -1;
@@ -119,8 +120,8 @@ void ksym_private_init()
     //    本函数只在 mem_init() 后、B4 initramfs_release 前调用一次，随后把
     //    /ksym_kernel.ksym 复制进独立 kernel_persisit 私有区间；B4 释放原始镜像
     //    后符号表服务不再依赖它，也不经过 VFS 或 ksymbols 资产。
-    uint64_t file_bytes = 0;
-    const uint64_t file_va =
+    u64 file_bytes = 0;
+    const u64 file_va =
         initramfs_lookup(hdr, "/ksym_kernel.ksym", &file_bytes);
     if (file_va == 0 || file_bytes == 0) {
         init_printk("[ksym] /ksym_kernel.ksym not found in initramfs");
@@ -137,7 +138,7 @@ void ksym_private_init()
         init_printk("[ksym] bad ksym size 0x%lx", (unsigned long)file_bytes);
         init_fatal::halt(SRC_LOC());
     }
-    const uint64_t aligned_bytes = (file_bytes + 0xFFFULL) & ~0xFFFULL;
+    const u64 aligned_bytes = (file_bytes + 0xFFFULL) & ~0xFFFULL;
 
     // ③ 独立连续物理页：必须 kernel_persisit（D5/§8 — 不得标 kernel_file_property
     //    或 user_file；panic 回收序把前者当可晚回收临时文件）。精确页分配，
@@ -183,16 +184,16 @@ const ksym_file_head_t* ksymmanager::get_header()
     return head;
 }
 
-const main_table_entry_t* ksymmanager::get_entry(uint32_t index)
+const main_table_entry_t* ksymmanager::get_entry(u32 index)
 {
     if (!table || index >= entry_count) return nullptr;
     return &table[index];
 }
 
-const char* ksymmanager::name_of_name_id(uint64_t name_id)
+const char* ksymmanager::name_of_name_id(u64 name_id)
 {
     if (!head || name_id >= head->unique_name_count) return nullptr;
-    const uint64_t off = name_offsets[name_id];
+    const u64 off = name_offsets[name_id];
     if (off >= head->name_blob_size) return nullptr;
     return reinterpret_cast<const char*>(head) + head->name_blob_off + off;
 }
@@ -204,10 +205,10 @@ bool ksymmanager::lookup_near(vaddr_t addr, ksym_hit& out)
     if (addr < table[0].entry_vaddr) return false;
 
     // 二分最后一个 entry_vaddr <= addr 的引索。
-    uint32_t lo = 0;
-    uint32_t hi = entry_count;   // 半开区间 [lo, hi)
+    u32 lo = 0;
+    u32 hi = entry_count;   // 半开区间 [lo, hi)
     while (lo + 1 < hi) {
-        const uint32_t mid = lo + (hi - lo) / 2;
+        const u32 mid = lo + (hi - lo) / 2;
         if (table[mid].entry_vaddr <= addr) lo = mid;
         else hi = mid;
     }
@@ -240,7 +241,7 @@ vaddr_t ksymmanager::get_virtbase()
     return virtbase;
 }
 
-uint32_t ksymmanager::get_entry_count()
+u32 ksymmanager::get_entry_count()
 {
     return entry_count;
 }

@@ -6,7 +6,7 @@
  * 返回值由 syscall.cpp 统一写回用户帧（本文件全部是返回型调用）。
  * ════════════════════════════════════════════════════════════════════════ */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <cerrno>
 
 #include "abi/usercall_abi.h"
@@ -27,12 +27,12 @@
 
 namespace usys_mm {
 
-constexpr uint64_t PAGE_SIZE_4K   = 0x1000ull;
-constexpr uint64_t PAGE_MASK_4K   = PAGE_SIZE_4K - 1;
+constexpr u64 PAGE_SIZE_4K   = 0x1000ull;
+constexpr u64 PAGE_MASK_4K   = PAGE_SIZE_4K - 1;
 
 /* PROT_* → pgaccess：用户页（is_kernel=0）、非 global、WB。
  * 注意 pgaccess 是位域结构体，逐字段赋值，不做 memset（宪法 §3.4）。 */
-pgaccess prot_to_pgaccess(uint64_t prot)
+pgaccess prot_to_pgaccess(u64 prot)
 {
     pgaccess a{};
     a.is_kernel      = 0;
@@ -64,7 +64,7 @@ pgaccess user_rw_pgaccess()
  * 本函数不再在 syscall 层重复拼几何。失败只告警、继续（teardown 仍会
  * 释放物理页与 interval）。 */
 void unmap_interval_ptes(AddressSpace* as, ummu_interval_t* iv,
-                         uint64_t from, uint64_t to)
+                         u64 from, u64 to)
 {
     if (as == nullptr || iv == nullptr) return;
 
@@ -116,23 +116,23 @@ using mmap_args = usys_mmap::args;
 
 struct mmap_plan {
     usys_mmap::plan core;
-    uint64_t npages = 0;
-    uint64_t bytes  = 0;
+    u64 npages = 0;
+    u64 bytes  = 0;
     pgaccess prot{};
     bool shared_file_writeable = false;
 };
 
 /* 参数校验（纯逻辑在 user/mmap_validate.h，宿主可测）。
  * 成功返回 0 并填 plan；失败返回负 errno。 */
-int64_t mmap_check(const mmap_args& a, mmap_plan* plan)
+i64 mmap_check(const mmap_args& a, mmap_plan* plan)
 {
-    int64_t rc = usys_mmap::validate_args(a, &plan->core);
+    i64 rc = usys_mmap::validate_args(a, &plan->core);
     if (rc < 0) {
         pr_warn("[usys] mmap: bad args len=0x%llx prot=0x%llx flags=0x%llx "
                 "fd=%lld offset=0x%llx -> %lld\n",
                 (unsigned long long)a.length, (unsigned long long)a.prot,
                 (unsigned long long)a.flags,
-                (long long)(int64_t)a.fd,
+                (long long)(i64)a.fd,
                 (unsigned long long)a.offset, (long long)rc);
         return rc;
     }
@@ -148,11 +148,11 @@ struct mmap_host {
     content_host_t* host = nullptr;
     private_file_t* private_host = nullptr;
     bool have_create_ref = false;
-    uint64_t host_off = 0;
+    u64 host_off = 0;
 };
 
-int64_t mmap_prepare_host(const mmap_plan& plan, inode_t* src_inode,
-                          uint64_t file_bytes, mmap_host* out)
+i64 mmap_prepare_host(const mmap_plan& plan, inode_t* src_inode,
+                          u64 file_bytes, mmap_host* out)
 {
     if (out == nullptr) return -ENOMEM;
     *out = mmap_host{};
@@ -210,7 +210,7 @@ void mmap_drop_create_ref(mmap_host* host)
 /* VA 分配、interval 构造、binding 和 fault handler 发布必须在一个 vm 写锁
  * 临界区内完成。alloc_available_space 不自带锁，不能把 reserve/install 拆开，
  * 否则并发 munmap 或缺页会看到空 binding 的 interval。 */
-int64_t mmap_reserve_va(process* p, const mmap_plan& plan,
+i64 mmap_reserve_va(process* p, const mmap_plan& plan,
                         content_host_t* host,
                         vaddr_t* vbase_out, ummu_interval_t** iv_out)
 {
@@ -231,7 +231,7 @@ int64_t mmap_reserve_va(process* p, const mmap_plan& plan,
                 } else {
                     iv->shared_file = plan.core.file_backed && plan.core.shared;
                     iv->shared_file_writeable = plan.shared_file_writeable;
-                    const uint64_t host_off =
+                    const u64 host_off =
                         (plan.core.file_backed && plan.core.shared)
                             ? plan.core.offset : 0;
                     if (host == nullptr ||
@@ -268,7 +268,7 @@ int64_t mmap_reserve_va(process* p, const mmap_plan& plan,
  *     绝不能 ummu_host_put —— 否则会把唯一的绑定引用扣掉（refcount 下溢或
  *     在 fd 仍打开时错误触发 release/try_destroy），映射也不再保活 inode。
  *     close/unlink 后映射存活正依赖这一个绑定引用（LF-10/11）。 */
-int64_t mmap_install(process* p, ummu_interval_t* iv, vaddr_t vbase,
+i64 mmap_install(process* p, ummu_interval_t* iv, vaddr_t vbase,
                      const mmap_plan& plan, mmap_host* prepared)
 {
     if (prepared == nullptr || prepared->host == nullptr) {
@@ -280,16 +280,16 @@ int64_t mmap_install(process* p, ummu_interval_t* iv, vaddr_t vbase,
      * 遍历 interval 的 binding；为避免与并发 mprotect 的 split 形成新的裸
      * binding 窗口，本次发布路径交给统一缺页 handler 按需装页。 */
     mmap_drop_create_ref(prepared);
-    return (int64_t)vbase;
+    return (i64)vbase;
 }
 
-int64_t do_mmap(process* p, uint64_t addr, uint64_t length, uint64_t prot,
-                uint64_t flags, uint64_t fd, uint64_t offset)
+i64 do_mmap(process* p, u64 addr, u64 length, u64 prot,
+                u64 flags, u64 fd, u64 offset)
 {
     const mmap_args a{addr, length, prot, flags, fd, offset};
 
     mmap_plan plan;
-    int64_t rc = mmap_check(a, &plan);
+    i64 rc = mmap_check(a, &plan);
     if (rc < 0) return rc;
 
     if (p == nullptr || p->vm == nullptr || p->as == nullptr) {
@@ -307,7 +307,7 @@ int64_t do_mmap(process* p, uint64_t addr, uint64_t length, uint64_t prot,
             return gret;
         }
         inode_t* inode = file->f_inode;
-        const int64_t fc = usys_mmap::check_file(
+        const i64 fc = usys_mmap::check_file(
             inode != nullptr ? inode->i_mode : 0u, file->f_flags,
             a.flags, a.prot);
         if (fc < 0) {
@@ -323,18 +323,18 @@ int64_t do_mmap(process* p, uint64_t addr, uint64_t length, uint64_t prot,
         }
 
         /* file_bytes 快照：min(映射字节数, max(0, i_size - offset))。 */
-        uint64_t isize = 0;
+        u64 isize = 0;
         {
             spinlock_interrupt_about_guard ig(inode->i_lock);
             isize = inode->i_size;
         }
-        uint64_t file_bytes = 0;
+        u64 file_bytes = 0;
         if (a.offset < isize) {
             file_bytes = isize - a.offset;
             if (file_bytes > plan.bytes) file_bytes = plan.bytes;
         }
 
-        const uint32_t accmode = file->f_flags & O_ACCMODE;
+        const u32 accmode = file->f_flags & O_ACCMODE;
         plan.shared_file_writeable =
             accmode == O_WRONLY || accmode == O_RDWR;
         mmap_host prepared{};
@@ -416,29 +416,29 @@ int64_t do_mmap(process* p, uint64_t addr, uint64_t length, uint64_t prot,
 
 /* 一次 mprotect 最多切出多少段需要刷新的子区间。超过则整笔 -ENOMEM（在改任何
  * 元数据之前判定），避免固定数组溢出后「只刷了一半」。 */
-constexpr uint32_t MAX_PROTECT_RANGES = 32;
+constexpr u32 MAX_PROTECT_RANGES = 32;
 /* S4：一次 mprotect 私有映射转可写最多涉及多少个 CONTENT_PRIVATE_FILE
  * binding 子区间（同样在改元数据之前预检）。 */
-constexpr uint32_t MAX_PROTECT_PRIV_BINDINGS = 64;
+constexpr u32 MAX_PROTECT_PRIV_BINDINGS = 64;
 /* S3：mprotect 将 bdev shared 只读段转可写时，最多涉及多少 CONTENT_BLOCK
  * binding 子区间（在改元数据之前预检；与 private 同界）。 */
-constexpr uint32_t MAX_PROTECT_BLK_BINDINGS = 64;
+constexpr u32 MAX_PROTECT_BLK_BINDINGS = 64;
 
 struct protect_blk_desc {
     inode_t* ino = nullptr;
-    uint64_t host_lo = 0;
-    uint64_t host_hi = 0;
+    u64 host_lo = 0;
+    u64 host_hi = 0;
 };
 
 struct protect_range {
-    uint64_t vpn;
-    uint64_t npages;
+    u64 vpn;
+    u64 npages;
     pgaccess prot;
 };
 
-int64_t do_mprotect(process* p, uint64_t addr, uint64_t length, uint64_t prot)
+i64 do_mprotect(process* p, u64 addr, u64 length, u64 prot)
 {
-    const uint64_t prot_bits = prot &
+    const u64 prot_bits = prot &
         (USER_PROT_READ | USER_PROT_WRITE | USER_PROT_EXEC);
 
     if (p == nullptr || p->vm == nullptr || p->as == nullptr) {
@@ -456,33 +456,33 @@ int64_t do_mprotect(process* p, uint64_t addr, uint64_t length, uint64_t prot)
         pr_warn("[usys] mprotect: len overflow -> ENOMEM\n");
         return -ENOMEM;
     }
-    const uint64_t bytes = (length + PAGE_MASK_4K) & ~PAGE_MASK_4K;
+    const u64 bytes = (length + PAGE_MASK_4K) & ~PAGE_MASK_4K;
     if (addr >= USER_VA_ARENA_TOP || bytes > USER_VA_ARENA_TOP - addr) {
         pr_warn("[usys] mprotect: range crosses user half -> ENOMEM\n");
         return -ENOMEM;
     }
-    const uint64_t end = addr + bytes;
+    const u64 end = addr + bytes;
     const pgaccess newprot = prot_to_pgaccess(prot_bits);
 
     protect_range out[MAX_PROTECT_RANGES];
-    uint32_t nout = 0;
+    u32 nout = 0;
     ummu_private_bind_desc priv[MAX_PROTECT_PRIV_BINDINGS];
-    uint32_t npriv = 0;
-    uint8_t priv_seg[MAX_PROTECT_PRIV_BINDINGS];
+    u32 npriv = 0;
+    u8 priv_seg[MAX_PROTECT_PRIV_BINDINGS];
     protect_blk_desc blk[MAX_PROTECT_BLK_BINDINGS];
-    uint32_t nblk = 0;
-    uint8_t blk_seg[MAX_PROTECT_BLK_BINDINGS];
+    u32 nblk = 0;
+    u8 blk_seg[MAX_PROTECT_BLK_BINDINGS];
     bool protect_blocked[MAX_PROTECT_RANGES];
-    for (uint32_t i = 0; i < MAX_PROTECT_RANGES; ++i) protect_blocked[i] = false;
+    for (u32 i = 0; i < MAX_PROTECT_RANGES; ++i) protect_blocked[i] = false;
 
     {
         spinrwlock_interrupt_about_write_guard g(p->vm->lock);
 
         /* ── 第一遍：整段覆盖性校验（不碰元数据；文件背衬同样放行）── */
-        uint64_t cur = addr;
-        uint32_t seg_count = 0;
-        uint32_t priv_bind_upper = 0;
-        uint32_t blk_bind_upper = 0;
+        u64 cur = addr;
+        u32 seg_count = 0;
+        u32 priv_bind_upper = 0;
+        u32 blk_bind_upper = 0;
         while (cur < end) {
             ummu_interval_t* iv = p->vm->find_by_vaddr(cur);
             if (iv == nullptr) {
@@ -490,7 +490,7 @@ int64_t do_mprotect(process* p, uint64_t addr, uint64_t length, uint64_t prot)
                         (unsigned long long)cur);
                 return -ENOMEM;
             }
-            const uint64_t mend = (iv->vend < end) ? iv->vend : end;
+            const u64 mend = (iv->vend < end) ? iv->vend : end;
 
             if (newprot.is_writeable && !iv->prot.is_writeable &&
                 iv->shared_file && !iv->shared_file_writeable) {
@@ -507,8 +507,8 @@ int64_t do_mprotect(process* p, uint64_t addr, uint64_t length, uint64_t prot)
             if (newprot.is_writeable) {
                 /* 细分 split 不会让单个 binding 在本次范围内产生多于 1 段
                  * 交叉子区间，故现有 binding 总数是描述符条数的上界。 */
-                priv_bind_upper += static_cast<uint32_t>(iv->bindings.size());
-                blk_bind_upper += static_cast<uint32_t>(iv->bindings.size());
+                priv_bind_upper += static_cast<u32>(iv->bindings.size());
+                blk_bind_upper += static_cast<u32>(iv->bindings.size());
                 if (blk_bind_upper > MAX_PROTECT_BLK_BINDINGS) {
                     pr_warn("[usys] mprotect: too many bdev bindings (>%u) -> ENOMEM\n",
                             (unsigned)MAX_PROTECT_BLK_BINDINGS);
@@ -529,7 +529,7 @@ int64_t do_mprotect(process* p, uint64_t addr, uint64_t length, uint64_t prot)
             ummu_interval_t* iv = p->vm->find_by_vaddr(cur);
             /* 第一遍已保证非空；这里重查是因为前面的 split 已经改了树。 */
             if (iv == nullptr) return -ENOMEM;
-            const uint64_t mend = (iv->vend < end) ? iv->vend : end;
+            const u64 mend = (iv->vend < end) ? iv->vend : end;
 
             ummu_interval_t* mid = iv;
             if (mid->vbase < cur) {
@@ -555,7 +555,7 @@ int64_t do_mprotect(process* p, uint64_t addr, uint64_t length, uint64_t prot)
             const bool old_writable = (mid->prot.is_writeable != 0);
             mid->prot = newprot;
 
-            const uint32_t seg = nout;
+            const u32 seg = nout;
             out[nout].vpn    = cur >> 12;
             out[nout].npages = (mend - cur) >> 12;
             out[nout].prot   = newprot;
@@ -575,9 +575,9 @@ int64_t do_mprotect(process* p, uint64_t addr, uint64_t length, uint64_t prot)
                     if (nb.host == nullptr ||
                         nb.host->klass != CONTENT_BLOCK) continue;
                     if (nb.bytes == 0) continue;
-                    const uint64_t b_end = nb.vbase + nb.bytes;
-                    const uint64_t lo = (nb.vbase > cur) ? nb.vbase : cur;
-                    const uint64_t hi = (b_end < mend) ? b_end : mend;
+                    const u64 b_end = nb.vbase + nb.bytes;
+                    const u64 lo = (nb.vbase > cur) ? nb.vbase : cur;
+                    const u64 hi = (b_end < mend) ? b_end : mend;
                     if (hi <= lo) continue;
                     if (nblk >= MAX_PROTECT_BLK_BINDINGS) {
                         protect_blocked[seg] = true;
@@ -588,16 +588,16 @@ int64_t do_mprotect(process* p, uint64_t addr, uint64_t length, uint64_t prot)
                     blk[nblk].ino = ino;
                     blk[nblk].host_lo = nb.host_off + (lo - nb.vbase);
                     blk[nblk].host_hi = nb.host_off + (hi - nb.vbase);
-                    blk_seg[nblk] = static_cast<uint8_t>(seg);
+                    blk_seg[nblk] = static_cast<u8>(seg);
                     ++nblk;
                 }
             }
 
             if (newprot.is_writeable) {
-                const uint32_t remain = MAX_PROTECT_PRIV_BINDINGS - npriv;
+                const u32 remain = MAX_PROTECT_PRIV_BINDINGS - npriv;
                 const int got = ummu_interval_snapshot_private_bindings(
                     mid, cur, mend, &priv[npriv], remain);
-                if (got < 0 || static_cast<uint32_t>(got) > remain) {
+                if (got < 0 || static_cast<u32>(got) > remain) {
                     pr_err("[usys] mprotect: snapshot private bindings "
                            "va=0x%llx..0x%llx failed rc=%d -> skip protect\n",
                            (unsigned long long)cur,
@@ -605,10 +605,10 @@ int64_t do_mprotect(process* p, uint64_t addr, uint64_t length, uint64_t prot)
                     protect_blocked[seg] = true;
                 } else {
                     for (int j = 0; j < got; ++j) {
-                        priv_seg[npriv + static_cast<uint32_t>(j)] =
-                            static_cast<uint8_t>(seg);
+                        priv_seg[npriv + static_cast<u32>(j)] =
+                            static_cast<u8>(seg);
                     }
-                    npriv += static_cast<uint32_t>(got);
+                    npriv += static_cast<u32>(got);
                 }
             }
             cur = mend;
@@ -619,14 +619,14 @@ int64_t do_mprotect(process* p, uint64_t addr, uint64_t length, uint64_t prot)
      * （保留 owned 私有页，D4/§2.5）；任何一步失败则该段跳过 protect，
      * 绝不让借用 alias PTE 原地变成可写源页（写 fault 仍会走 CoW）。── */
     bool seg_unmap_failed[MAX_PROTECT_RANGES];
-    for (uint32_t i = 0; i < MAX_PROTECT_RANGES; ++i) seg_unmap_failed[i] = false;
-    for (uint32_t i = 0; i < npriv; ++i) {
+    for (u32 i = 0; i < MAX_PROTECT_RANGES; ++i) seg_unmap_failed[i] = false;
+    for (u32 i = 0; i < npriv; ++i) {
         ummu_unmap_result ur{};
         const int uk = ummu_host_unmap_range_filtered(
             priv[i].host, priv[i].host_off_lo, priv[i].host_off_hi,
             UMMU_UNMAP_BORROWED, &ur);
         if (uk < 0) {
-            const uint32_t seg = priv_seg[i];
+            const u32 seg = priv_seg[i];
             if (seg < MAX_PROTECT_RANGES) seg_unmap_failed[seg] = true;
             pr_err("[usys] mprotect: unmap borrowed failed seg=%u "
                    "host_off=0x%llx..0x%llx\n",
@@ -638,7 +638,7 @@ int64_t do_mprotect(process* p, uint64_t addr, uint64_t length, uint64_t prot)
     }
 
     /* ── PTE 刷新：放掉 vm 锁之后逐段调 AddressSpace（AS 叶锁，不嵌套）── */
-    for (uint32_t i = 0; i < nout; ++i) {
+    for (u32 i = 0; i < nout; ++i) {
         if (protect_blocked[i] || seg_unmap_failed[i]) continue;
         int pk = p->as->protect_low_half_range(out[i].vpn, out[i].npages,
                                                out[i].prot);
@@ -654,8 +654,8 @@ int64_t do_mprotect(process* p, uint64_t addr, uint64_t length, uint64_t prot)
         }
         /* S3：本段 protect 成功且是 bdev shared 只读→可写，按 host 区间给
          * resident chunk 调 note_writable_map 标脏（D0-1 首次可写路径）。 */
-        for (uint32_t j = 0; j < nblk; ++j) {
-            if (blk_seg[j] != static_cast<uint8_t>(i)) continue;
+        for (u32 j = 0; j < nblk; ++j) {
+            if (blk_seg[j] != static_cast<u8>(i)) continue;
             if (blk[j].ino != nullptr) {
                 vfs_host_note_writable_range(&blk[j].ino->host,
                                              blk[j].host_lo,
@@ -664,7 +664,7 @@ int64_t do_mprotect(process* p, uint64_t addr, uint64_t length, uint64_t prot)
         }
     }
     /* 归还 mprotect 期间临时持有的 bdev inode 引用（含被 blocked/失败的段）。 */
-    for (uint32_t j = 0; j < nblk; ++j) {
+    for (u32 j = 0; j < nblk; ++j) {
         if (blk[j].ino != nullptr) vfs_inode_put(blk[j].ino);
     }
 
@@ -697,9 +697,9 @@ int64_t do_mprotect(process* p, uint64_t addr, uint64_t length, uint64_t prot)
  * ════════════════════════════════════════════════════════════════════════ */
 
 /* 一次 munmap 最多切出多少个待删区间。超过则整笔 -ENOMEM（改元数据之前判定）。 */
-constexpr uint32_t MAX_MUNMAP_RANGES = 32;
+constexpr u32 MAX_MUNMAP_RANGES = 32;
 
-int64_t do_munmap(process* p, uint64_t addr, uint64_t length)
+i64 do_munmap(process* p, u64 addr, u64 length)
 {
     if (p == nullptr || p->vm == nullptr || p->as == nullptr) {
         pr_err("[usys] munmap: process has no vm/as\n");
@@ -715,23 +715,23 @@ int64_t do_munmap(process* p, uint64_t addr, uint64_t length)
         pr_warn("[usys] munmap: len overflow -> ENOMEM\n");
         return -ENOMEM;
     }
-    const uint64_t bytes = (length + PAGE_MASK_4K) & ~PAGE_MASK_4K;
+    const u64 bytes = (length + PAGE_MASK_4K) & ~PAGE_MASK_4K;
     if (addr >= USER_VA_ARENA_TOP || bytes > USER_VA_ARENA_TOP - addr) {
         pr_warn("[usys] munmap: range crosses user half -> EINVAL\n");
         return -EINVAL;
     }
-    const uint64_t end = addr + bytes;
+    const u64 end = addr + bytes;
 
     ummu_interval_t* doomed[MAX_MUNMAP_RANGES];
-    uint32_t ndoomed = 0;
+    u32 ndoomed = 0;
 
     {
         spinrwlock_interrupt_about_write_guard g(p->vm->lock);
 
         /* ── 第一遍：只做段数预检（文件背衬与匿名背衬同等处理）──
          * 空洞跳过；段数超限在改任何元数据之前整笔 -ENOMEM。 */
-        uint64_t cur = addr;
-        uint32_t seg_count = 0;
+        u64 cur = addr;
+        u32 seg_count = 0;
         while (cur < end) {
             ummu_interval_t* iv = p->vm->find_by_vaddr(cur);
             if (iv == nullptr) {
@@ -740,7 +740,7 @@ int64_t do_munmap(process* p, uint64_t addr, uint64_t length)
                 cur = next->vbase;                   /* 跨过空洞 */
                 continue;
             }
-            const uint64_t dend = (iv->vend < end) ? iv->vend : end;
+            const u64 dend = (iv->vend < end) ? iv->vend : end;
 
             ++seg_count;
             if (seg_count > MAX_MUNMAP_RANGES) {
@@ -763,7 +763,7 @@ int64_t do_munmap(process* p, uint64_t addr, uint64_t length)
                 cur = next->vbase;
                 continue;
             }
-            const uint64_t dend = (iv->vend < end) ? iv->vend : end;
+            const u64 dend = (iv->vend < end) ? iv->vend : end;
 
             ummu_interval_t* mid = iv;
             if (mid->vbase < cur) {
@@ -789,7 +789,7 @@ int64_t do_munmap(process* p, uint64_t addr, uint64_t length)
             cur = dend;
         }
 
-        for (uint32_t i = 0; i < ndoomed; ++i) {
+        for (u32 i = 0; i < ndoomed; ++i) {
             ummu_interval_mark_dying(doomed[i]);
             if (!p->vm->erase_interval(*doomed[i])) {
                 pr_err("[usys] munmap: interval erase lost vbase=0x%llx\n",
@@ -799,11 +799,11 @@ int64_t do_munmap(process* p, uint64_t addr, uint64_t length)
     }
 
     /* ── ① 等待已经开始的补页离开锁外阶段。── */
-    for (uint32_t i = 0; i < ndoomed; ++i)
+    for (u32 i = 0; i < ndoomed; ++i)
         ummu_interval_wait_quiescent(doomed[i]);
 
     /* ── ② 撤 PTE（放掉 vm 锁；AS 叶锁）── */
-    for (uint32_t i = 0; i < ndoomed; ++i) {
+    for (u32 i = 0; i < ndoomed; ++i) {
         unmap_interval_ptes(p->as, doomed[i], doomed[i]->vbase, doomed[i]->vend);
     }
 
@@ -813,7 +813,7 @@ int64_t do_munmap(process* p, uint64_t addr, uint64_t length)
      * 递送 IPI_RETURNABLE，跨核 TLB shootdown 会拖到 deadline panic。
      * interval 从 vm 表摘除后不再有新的查找者持有它；teardown_sweep 内部
      * 对每个宿主取临时引用保活，锁外执行的并发语义见 ummu.h 契约。 */
-    for (uint32_t i = 0; i < ndoomed; ++i) {
+    for (u32 i = 0; i < ndoomed; ++i) {
         if (ummu_interval_teardown_sweep(doomed[i]) < 0) {
             pr_err("[usys] munmap: teardown_sweep failed\n");
         }
@@ -848,7 +848,7 @@ int64_t do_munmap(process* p, uint64_t addr, uint64_t length)
  * 锁：元数据在 vm 写锁内；PTE 撤除在放锁后做（两段式）。
  * ════════════════════════════════════════════════════════════════════════ */
 
-int64_t brk_grow(process* p, uint64_t addr, uint64_t old_vend, uint64_t need_vend)
+i64 brk_grow(process* p, u64 addr, u64 old_vend, u64 need_vend)
 {
     {
         spinrwlock_interrupt_about_write_guard g(p->vm->lock);
@@ -894,7 +894,7 @@ int64_t brk_grow(process* p, uint64_t addr, uint64_t old_vend, uint64_t need_ven
             if (heap_rw) {
                 binding_t* b = top->find_binding(old_vend - 1);
                 if (b != nullptr && b->host != nullptr) {
-                    const uint64_t newbytes = need_vend - b->vbase;
+                    const u64 newbytes = need_vend - b->vbase;
                     if (b->host_off <= b->host->window_size &&
                         newbytes <= b->host->window_size - b->host_off) {
                         top->vend = need_vend;      /* H2 */
@@ -913,7 +913,7 @@ int64_t brk_grow(process* p, uint64_t addr, uint64_t old_vend, uint64_t need_ven
             /* 堆空 / 顶段非 RW：新建一段 RW，并给它一个新的懒 anon proxy。
              * 不复用旧 proxy 的窗口（任务口径：window_size = TOP - old_vend，
              * host_off = 0），旧窗口留给旧段继续持有。 */
-            const uint64_t span = need_vend - old_vend;
+            const u64 span = need_vend - old_vend;
             ummu_interval_t* niv = nullptr;
             const int icrc = ummu_interval_create(
                 old_vend, span >> 12, user_rw_pgaccess(), &niv);
@@ -928,7 +928,7 @@ int64_t brk_grow(process* p, uint64_t addr, uint64_t old_vend, uint64_t need_ven
                 return -ENOMEM;
             }
 
-            const uint64_t win = USER_VA_ARENA_TOP - old_vend;
+            const u64 win = USER_VA_ARENA_TOP - old_vend;
             content_host_t* hz = nullptr;
             const int zrc = ummu_host_zero_create(win, &hz);
             if (zrc < 0 || hz == nullptr) {
@@ -956,13 +956,13 @@ int64_t brk_grow(process* p, uint64_t addr, uint64_t old_vend, uint64_t need_ven
     pr_info("[usys] brk grow old_vend=0x%llx need=0x%llx brk=0x%llx -> 0\n",
             (unsigned long long)old_vend, (unsigned long long)need_vend,
             (unsigned long long)addr);
-    return (int64_t)addr;
+    return (i64)addr;
 }
 
-int64_t brk_shrink(process* p, uint64_t addr, uint64_t old_vend, uint64_t need_vend)
+i64 brk_shrink(process* p, u64 addr, u64 old_vend, u64 need_vend)
 {
     ummu_interval_t* doomed[MAX_MUNMAP_RANGES];
-    uint32_t ndoomed = 0;
+    u32 ndoomed = 0;
 
     {
         spinrwlock_interrupt_about_write_guard g(p->vm->lock);
@@ -971,7 +971,7 @@ int64_t brk_shrink(process* p, uint64_t addr, uint64_t old_vend, uint64_t need_v
          * need_vend 可能落在某个 interval 中间（mprotect 切出的顶段）→ 先切开；
          * 若某 interval 越过 old_vend（防御，正常 heap 顶段止于 old_vend）→
          * 在 old_vend 处切开，只删逻辑上属于堆的部分。 */
-        uint64_t cur = need_vend;
+        u64 cur = need_vend;
         while (cur < old_vend) {
             ummu_interval_t* iv = p->vm->find_first_at_or_after(cur);
             if (iv == nullptr || iv->vbase >= old_vend) break;
@@ -1006,7 +1006,7 @@ int64_t brk_shrink(process* p, uint64_t addr, uint64_t old_vend, uint64_t need_v
 
         /* 与 munmap 同一所有权协议：先在写锁内封口并出表，不能先清 PTE
          * 再出表，否则新的 user_mem 补页可能在清表后迟到安装。 */
-        for (uint32_t i = 0; i < ndoomed; ++i) {
+        for (u32 i = 0; i < ndoomed; ++i) {
             ummu_interval_mark_dying(doomed[i]);
             if (!p->vm->erase_interval(*doomed[i])) {
                 pr_err("[usys] brk shrink: interval erase lost vbase=0x%llx\n",
@@ -1016,14 +1016,14 @@ int64_t brk_shrink(process* p, uint64_t addr, uint64_t old_vend, uint64_t need_v
     }
 
     /* ① 等待在飞补页，再撤 PTE（锁外，AS 叶锁）。 */
-    for (uint32_t i = 0; i < ndoomed; ++i)
+    for (u32 i = 0; i < ndoomed; ++i)
         ummu_interval_wait_quiescent(doomed[i]);
-    for (uint32_t i = 0; i < ndoomed; ++i) {
+    for (u32 i = 0; i < ndoomed; ++i) {
         unmap_interval_ptes(p->as, doomed[i], doomed[i]->vbase, doomed[i]->vend);
     }
 
     /* ② interval 已出表，锁外 teardown。 */
-    for (uint32_t i = 0; i < ndoomed; ++i) {
+    for (u32 i = 0; i < ndoomed; ++i) {
         if (ummu_interval_teardown_sweep(doomed[i]) < 0) {
             pr_err("[usys] brk shrink: teardown_sweep failed\n");
         }
@@ -1033,16 +1033,16 @@ int64_t brk_shrink(process* p, uint64_t addr, uint64_t old_vend, uint64_t need_v
     pr_info("[usys] brk shrink old_vend=0x%llx need=0x%llx brk=0x%llx segs=%u -> 0\n",
             (unsigned long long)old_vend, (unsigned long long)need_vend,
             (unsigned long long)addr, (unsigned)ndoomed);
-    return (int64_t)addr;
+    return (i64)addr;
 }
 
-int64_t do_brk(process* p, uint64_t addr)
+i64 do_brk(process* p, u64 addr)
 {
     if (p == nullptr || p->vm == nullptr || p->as == nullptr) {
         pr_err("[usys] brk: process has no vm/as\n");
         return -ENOMEM;
     }
-    if (addr == 0) return (int64_t)p->brk;          /* 查询 */
+    if (addr == 0) return (i64)p->brk;          /* 查询 */
     if (addr < p->start_brk || addr >= USER_VA_ARENA_TOP) {
         pr_warn("[usys] brk: addr=0x%llx out of [0x%llx, TOP) -> ENOMEM\n",
                 (unsigned long long)addr,
@@ -1050,14 +1050,14 @@ int64_t do_brk(process* p, uint64_t addr)
         return -ENOMEM;
     }
 
-    const uint64_t old_brk  = p->brk;
-    const uint64_t old_vend = (old_brk + PAGE_MASK_4K) & ~PAGE_MASK_4K;
-    const uint64_t need_vend = (addr + PAGE_MASK_4K) & ~PAGE_MASK_4K;
+    const u64 old_brk  = p->brk;
+    const u64 old_vend = (old_brk + PAGE_MASK_4K) & ~PAGE_MASK_4K;
+    const u64 need_vend = (addr + PAGE_MASK_4K) & ~PAGE_MASK_4K;
 
     /* 页内抬升/回落（含 addr == old_brk）：只改精确 break，不动 VMA/binding。 */
     if (need_vend == old_vend) {
         p->brk = addr;
-        return (int64_t)addr;
+        return (i64)addr;
     }
     if (need_vend > old_vend) return brk_grow(p, addr, old_vend, need_vend);
     return brk_shrink(p, addr, old_vend, need_vend);

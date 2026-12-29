@@ -12,6 +12,7 @@
  *     锁外 AS scan/TLB 失效 → 回 host.lock 标脏，自身即两段式）。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include "abi/base_types.h"
 #include <cerrno>
 #include "vfs/writeback.h"
 
@@ -26,55 +27,55 @@
 
 namespace {
 
-constexpr uint64_t kPageSize = 4096;
-constexpr uint64_t kPageMask = kPageSize - 1;
-constexpr uint32_t kWritebackBatch = 16;
+constexpr u64 kPageSize = 4096;
+constexpr u64 kPageMask = kPageSize - 1;
+constexpr u32 kWritebackBatch = 16;
 
-uint64_t wb_align_up_sat(uint64_t v)
+u64 wb_align_up_sat(u64 v)
 {
     if (v > UINT64_MAX - kPageMask) return UINT64_MAX;
     return (v + kPageMask) & ~kPageMask;
 }
 
-uint64_t wb_add_sat(uint64_t a, uint64_t b)
+u64 wb_add_sat(u64 a, u64 b)
 {
     return (a > UINT64_MAX - b) ? UINT64_MAX : a + b;
 }
 
 struct wb_snap {
-    uint64_t off = 0;
+    u64 off = 0;
     chunk* c = nullptr;
-    uint32_t gen = 0;   /* chunk_dma_begin 分配的 DMA generation */
+    u32 gen = 0;   /* chunk_dma_begin 分配的 DMA generation */
 };
 
 struct wb_batch {
     wb_snap  items[kWritebackBatch];
-    uint32_t count;
+    u32 count;
 };
 
 /* 锁内把候选 chunk 从 dirty 快照到 writeback 协议；返回本批数量并推进 cursor。
  * 不直接对外返回错误；容量由 wb_batch::items 固定为 kWritebackBatch。 */
-uint32_t wb_collect_locked(content_host_t* host, uint64_t t_hi,
-                           uint64_t* cursor, wb_batch* batch)
+u32 wb_collect_locked(content_host_t* host, u64 t_hi,
+                           u64* cursor, wb_batch* batch)
 {
-    uint32_t n = 0;
+    u32 n = 0;
     if (*cursor >= t_hi) return 0;
     content_tree* tree = content_host_tree(host);
-    const uint64_t scan_from = *cursor;
-    const uint64_t len = t_hi - scan_from;
+    const u64 scan_from = *cursor;
+    const u64 len = t_hi - scan_from;
 
-    tree->pages.for_each_range(scan_from, len, [&](uint64_t off, chunk& c) {
+    tree->pages.for_each_range(scan_from, len, [&](u64 off, chunk& c) {
         if (n >= kWritebackBatch) return false;
         if (off >= t_hi) return false;
-        const uint64_t cbytes = (c.order() > 18)
+        const u64 cbytes = (c.order() > 18)
                                     ? kPageSize
                                     : (kPageSize << c.order());
-        const uint64_t c_hi = wb_add_sat(off, cbytes);
+        const u64 c_hi = wb_add_sat(off, cbytes);
         if (c_hi <= *cursor) return true;
         if (off >= t_hi) return false;
 
         /* 推进游标到本 chunk 之后（跳过不可回写条目也前进，避免死循环）。 */
-        uint64_t next = c_hi < t_hi ? c_hi : t_hi;
+        u64 next = c_hi < t_hi ? c_hi : t_hi;
         if (next > *cursor) *cursor = next;
 
         if (c.order() > 18) return true;
@@ -88,7 +89,7 @@ uint32_t wb_collect_locked(content_host_t* host, uint64_t t_hi,
         }
 
         /* 锁内快照：置 on_dma(+gen+pin)、清 dirty；I/O 在锁外。 */
-        uint32_t gen = 0;
+        u32 gen = 0;
         if (!chunk_dma_begin(&c, ummu::chunk_state::resident, &gen)) {
             return true;
         }
@@ -103,7 +104,7 @@ uint32_t wb_collect_locked(content_host_t* host, uint64_t t_hi,
     return n;
 }
 
-void wb_finish_one(content_host_t* host, chunk* c, bool ok, uint32_t gen)
+void wb_finish_one(content_host_t* host, chunk* c, bool ok, u32 gen)
 {
     spinlock_interrupt_about_guard g(host->lock);
     if (c == nullptr) return;
@@ -116,7 +117,7 @@ void wb_finish_one(content_host_t* host, chunk* c, bool ok, uint32_t gen)
     (void)chunk_dma_end(c, gen);
 }
 
-int wb_free_chunk_frame_and_record(content_host_t* host, uint64_t off,
+int wb_free_chunk_frame_and_record(content_host_t* host, u64 off,
                                    chunk* c)
 {
     if (c == nullptr) return 0;
@@ -135,7 +136,7 @@ int wb_free_chunk_frame_and_record(content_host_t* host, uint64_t off,
 } // namespace
 
 int vfs_host_writeback_range(content_host_t* host,
-                                uint64_t off_lo, uint64_t off_hi)
+                                u64 off_lo, u64 off_hi)
 {
     if (host == nullptr) {
         return -EINVAL;
@@ -148,8 +149,8 @@ int vfs_host_writeback_range(content_host_t* host,
         return 0;
     }
 
-    const uint64_t t_lo = off_lo & ~kPageMask;
-    const uint64_t t_hi = (off_hi == UINT64_MAX)
+    const u64 t_lo = off_lo & ~kPageMask;
+    const u64 t_hi = (off_hi == UINT64_MAX)
                               ? UINT64_MAX
                               : wb_align_up_sat(off_hi);
     if (t_lo >= t_hi) return 0;
@@ -165,18 +166,18 @@ int vfs_host_writeback_range(content_host_t* host,
     }
 
     /* 2) 分批回写直到区间扫完。 */
-    uint64_t cursor = t_lo;
+    u64 cursor = t_lo;
     for (;;) {
         if (cursor >= t_hi) break;
         wb_batch batch{};
-        uint32_t n = 0;
+        u32 n = 0;
         {
             spinlock_interrupt_about_guard g(host->lock);
             n = wb_collect_locked(host, t_hi, &cursor, &batch);
         }
         if (n == 0) break;   /* 区间剩余条目全部跳过/无候选 */
 
-        for (uint32_t i = 0; i < n; ++i) {
+        for (u32 i = 0; i < n; ++i) {
             chunk* c = batch.items[i].c;
             const int sk = host->ops->sync(host, batch.items[i].off, c);
             const bool ok = sk >= 0;
@@ -191,18 +192,18 @@ int vfs_host_writeback_range(content_host_t* host,
     return failed ? first_err : 0;
 }
 
-int vfs_host_evict_chunk(content_host_t* host, uint64_t off)
+int vfs_host_evict_chunk(content_host_t* host, u64 off)
 {
     if (host == nullptr || (off & kPageMask) != 0) {
         return -EINVAL;
     }
 
     /* 先确定 chunk 覆盖范围（读锁内短拷贝 order；不存在直接成功空操作）。 */
-    uint64_t cbytes = kPageSize;
+    u64 cbytes = kPageSize;
     chunk* probe = nullptr;
     {
         spinlock_interrupt_about_guard g(host->lock);
-        uint64_t found_off = 0;
+        u64 found_off = 0;
         chunk* c = content_host_tree(host)->pages.find_with_key(off, &found_off);
         if (c == nullptr || found_off != off) {
             return 0;
@@ -227,7 +228,7 @@ int vfs_host_evict_chunk(content_host_t* host, uint64_t off)
 
         chunk* target = nullptr;
         bool need_sync = false;
-        uint32_t dma_gen = 0;
+        u32 dma_gen = 0;
         {
             spinlock_interrupt_about_guard g(host->lock);
             chunk* c = content_host_tree(host)->pages.find_with_key(off, nullptr);
@@ -275,7 +276,7 @@ int vfs_host_evict_chunk(content_host_t* host, uint64_t off)
         chunk* removed = nullptr;
         {
             spinlock_interrupt_about_guard g(host->lock);
-            uint64_t found_off = 0;
+            u64 found_off = 0;
             chunk* c = content_host_tree(host)->pages.find_with_key(off,
                                                                    &found_off);
             if (c == nullptr || found_off != off) {
@@ -302,8 +303,8 @@ int vfs_host_evict_chunk(content_host_t* host, uint64_t off)
  * 0.2.2.5 S3：bdev shared 映射 msync / mprotect 标脏 helper
  * ════════════════════════════════════════════════════════════════════════ */
 
-int vfs_host_msync_range(content_host_t* host, uint64_t off_lo,
-                         uint64_t off_hi, bool invalidate)
+int vfs_host_msync_range(content_host_t* host, u64 off_lo,
+                         u64 off_hi, bool invalidate)
 {
     if (host == nullptr) return -EINVAL;
     if (off_lo >= off_hi) return 0;
@@ -324,8 +325,8 @@ int vfs_host_msync_range(content_host_t* host, uint64_t off_lo,
     const int uk = ummu_host_unmap_range(host, off_lo, off_hi);
     if (uk < 0) return -EIO;
 
-    constexpr uint32_t kEvictBatch = 16;
-    uint64_t cursor = off_lo;
+    constexpr u32 kEvictBatch = 16;
+    u64 cursor = off_lo;
     for (;;) {
         ummu_resident_snap batch[kEvictBatch];
         const int n = ummu_host_scan_resident(host, off_lo, off_hi,
@@ -342,28 +343,28 @@ int vfs_host_msync_range(content_host_t* host, uint64_t off_lo,
     return 0;
 }
 
-void vfs_host_note_writable_range(content_host_t* host, uint64_t off_lo,
-                                  uint64_t off_hi)
+void vfs_host_note_writable_range(content_host_t* host, u64 off_lo,
+                                  u64 off_hi)
 {
     if (host == nullptr || host->ops == nullptr ||
         host->ops->note_writable_map == nullptr) {
         return;
     }
     if (off_lo >= off_hi) return;
-    const uint64_t lo = off_lo & ~kPageMask;
-    const uint64_t hi = (off_hi == UINT64_MAX) ? UINT64_MAX
+    const u64 lo = off_lo & ~kPageMask;
+    const u64 hi = (off_hi == UINT64_MAX) ? UINT64_MAX
                                                : wb_align_up_sat(off_hi);
     if (lo >= hi) return;
 
-    constexpr uint32_t kBatch = 16;
-    uint64_t cursor = lo;
+    constexpr u32 kBatch = 16;
+    u64 cursor = lo;
     for (;;) {
         ummu_resident_snap batch[kBatch];
         const int n = ummu_host_scan_resident(host, lo, hi, &cursor,
                                               batch, kBatch);
         if (n <= 0) break;
         for (int i = 0; i < n; ++i) {
-            const uint64_t pages =
+            const u64 pages =
                 (batch[i].c->order() > 18)
                     ? 1ULL
                     : (1ULL << batch[i].c->order());

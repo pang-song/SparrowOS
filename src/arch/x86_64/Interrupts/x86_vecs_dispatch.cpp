@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"
 #include "arch/x86_64/Interrupt_system/loacl_processor.h"
 #include "arch/x86_64/Interrupt_system/fixed_interrupt_vectors.h"
@@ -28,13 +29,13 @@ extern "C" bool cmpxchg16b(void* ptr, void* expected, const void* desired);
 extern "C" void idt_vec_demux_entry(x64_standard_context_v2* raw_frame)
 {
     panic_gate();   // 公共门闩：已 panic 且本核不是赢家 → 原地停车
-    uint8_t vec = raw_frame->core_ctx.idtctx.num.vec;
+    u8 vec = raw_frame->core_ctx.idtctx.num.vec;
 
     if (vec < 32) {
         panic_v2(raw_frame, "idt_vec_demux_entry: vec < 32 on vec_delivery path");
     }
 
-    uint32_t pid = fast_get_processor_id();
+    u32 pid = fast_get_processor_id();
     gs_complex_t* self = (gs_complex_t*)rdmsr(msr::syscall::IA32_GS_BASE);
 
     /* ── 1. 软中断表 (全局, 同步, int N) ── */
@@ -59,7 +60,7 @@ extern "C" void idt_vec_demux_entry(x64_standard_context_v2* raw_frame)
     /* ── 2. 系统 IPI 表 (全局, LAPIC ICR) ── */
     switch(vec){
         case SUPRIOUS_INTERRUPT:{
-            pr_warn("[vec_demux] SUPRIOUS on CPU %u\n", (uint32_t)pid);
+            pr_warn("[vec_demux] SUPRIOUS on CPU %u\n", (u32)pid);
             return;
         }
         case ipi_vecs::IPI_HALT:{
@@ -77,11 +78,11 @@ extern "C" void idt_vec_demux_entry(x64_standard_context_v2* raw_frame)
                    可能仍在途 → 这里读到 func=NULL。若直接 fnbox->func(...) 就是
                    call 0 → RIP=0 取指 #PF 风暴，现场尽失。改为显式记录 + EOI 返回。 */
                 pr_warn("[vec_demux] IPI_RETURNABLE with NULL func! cpu=%u slot=0x%llx (sender likely released the slot / timeout)\n",
-                        (uint32_t)pid, (unsigned long long)(uint64_t)*local_ipi_complex);
+                        (u32)pid, (unsigned long long)(u64)*local_ipi_complex);
                 x2apic::x2apic_driver::write_eoi();
                 return;
             }
-            uint64_t result=(uint64_t)fnbox->func(fnbox->arg);
+            u64 result=(u64)fnbox->func(fnbox->arg);
             __uint128_t result_box=(__uint128_t)result << 64 | 1;   // hi64=返回值, lo64=1
             cmpxchg16b(local_ipi_complex,&fnbox_copy,&result_box);
             x2apic::x2apic_driver::write_eoi();
@@ -93,7 +94,7 @@ extern "C" void idt_vec_demux_entry(x64_standard_context_v2* raw_frame)
                 /* 同 RETURNABLE：空槽直接 fnbox.func(...) = call 0 → RIP=0 取指 #PF 风暴。
                    显式记录现场后 EOI 返回。 */
                 pr_warn("[vec_demux] IPI_RUNAWAY with NULL func! cpu=%u slot=0x%llx (sender likely released the slot / timeout)\n",
-                        (uint32_t)pid, (unsigned long long)(uint64_t)*local_ipi_complex);
+                        (u32)pid, (unsigned long long)(u64)*local_ipi_complex);
                 x2apic::x2apic_driver::write_eoi();
                 return;
             }
@@ -116,7 +117,7 @@ extern "C" void idt_vec_demux_entry(x64_standard_context_v2* raw_frame)
                 local_tok = self->tokens[vec];
             }
             if (local_tok.func) {
-                uint64_t res = local_tok.func(&local_tok);
+                u64 res = local_tok.func(&local_tok);
                 x2apic::x2apic_driver::write_eoi();
                 if (res & TOKEN_FLAG_MASK_TOKEN_SCHEDULE) {
                     // WRAITH 首爆取证：设备向量（如 NVMe CQ）中断内强制 resched。
@@ -138,7 +139,7 @@ extern "C" void idt_vec_demux_entry(x64_standard_context_v2* raw_frame)
 
     /* ── 4. 未匹配 → 虚假中断 ── */
     pr_warn("[vec_demux] WARNING: no handler for vec %u on processor %u\n",
-            (uint32_t)vec, (uint32_t)pid);
+            (u32)vec, (u32)pid);
 }
 
 /* ===================================================================
@@ -147,17 +148,17 @@ extern "C" void idt_vec_demux_entry(x64_standard_context_v2* raw_frame)
  * FRED 下硬件中断可能携带 IPI，统一走 v3 消息槽 + tokens 表。
  * 注意：FRED 自动管理 EOIf，此处不应再调用 write_eoi()。
  */
-void fred_vec_demux_hw_dispatch(x64_standard_context_v2* frame, uint8_t vec)
+void fred_vec_demux_hw_dispatch(x64_standard_context_v2* frame, u8 vec)
 {
     gs_complex_t* self = (gs_complex_t*)rdmsr(msr::syscall::IA32_GS_BASE);
     /* 本函数只收 FRED type 0（外部中断），入口直接计数。 */
     ++self->out_interrupt_count[vec];
     __uint128_t* slot = &self->local_ipi_complex;
     __uint128_t msg = *slot;
-    uint32_t pid = fast_get_processor_id();
+    u32 pid = fast_get_processor_id();
     switch (vec) {
         case SUPRIOUS_INTERRUPT:{
-            pr_warn("[vec_demux] SUPRIOUS on CPU %u\n", (uint32_t)pid);
+            pr_warn("[vec_demux] SUPRIOUS on CPU %u\n", (u32)pid);
             return;
         }
     case ipi_vecs::IPI_HALT: {
@@ -169,8 +170,8 @@ void fred_vec_demux_hw_dispatch(x64_standard_context_v2* frame, uint8_t vec)
         panic_stop_self();
     }
     case ipi_vecs::IPI_RETURNABLE: {
-        auto fn  = (uint64_t (*)(uint64_t))(uint64_t)msg;
-        uint64_t ret = fn((uint64_t)(msg >> 64));
+        auto fn  = (u64 (*)(u64))(u64)msg;
+        u64 ret = fn((u64)(msg >> 64));
         __uint128_t result_box = (__uint128_t)ret << 64|1;
         __uint128_t expected = msg;
         cmpxchg16b(slot, &expected, &result_box);
@@ -180,8 +181,8 @@ void fred_vec_demux_hw_dispatch(x64_standard_context_v2* frame, uint8_t vec)
         __uint128_t get_func_mail = 1;
         __uint128_t expected = msg;
         cmpxchg16b(slot, &expected, &get_func_mail);
-        auto fn = (void (*)(void*))(uint64_t)msg;
-        fn((void*)(uint64_t)(msg >> 64));
+        auto fn = (void (*)(void*))(u64)msg;
+        fn((void*)(u64)(msg >> 64));
         __builtin_unreachable();
     }
     case ipi_vecs::IPI_RESCHED:{ 
@@ -195,12 +196,12 @@ void fred_vec_demux_hw_dispatch(x64_standard_context_v2* frame, uint8_t vec)
             local_tok = self->tokens[vec];
         }
         if (local_tok.func) {
-            uint64_t res = local_tok.func(&local_tok);
+            u64 res = local_tok.func(&local_tok);
             if (res & TOKEN_FLAG_MASK_TOKEN_SCHEDULE)
                 resched(frame);
             return;
         }
-        pr_warn("[vec_demux:FRED/HW] no handler for vec %u\n", (uint32_t)vec);
+        pr_warn("[vec_demux:FRED/HW] no handler for vec %u\n", (u32)vec);
         return;
     }
     }
@@ -209,7 +210,7 @@ void fred_vec_demux_hw_dispatch(x64_standard_context_v2* frame, uint8_t vec)
 /* ===================================================================
  * vec_demux_soft_dispatch — FRED type 4 (软中断) 分发器
  * =================================================================== */
-void fred_vec_demux_soft_dispatch(x64_standard_context_v2* frame, uint8_t vec)
+void fred_vec_demux_soft_dispatch(x64_standard_context_v2* frame, u8 vec)
 {
     /* FRED 下软中断不经过 IDT，直接查 soft_interrupt_functions */
     if (soft_interrupt_functions[vec]) {
@@ -219,5 +220,5 @@ void fred_vec_demux_soft_dispatch(x64_standard_context_v2* frame, uint8_t vec)
         asm volatile("ud2");
     }
 
-    pr_warn("[vec_demux:FRED/SOFT] no soft handler for vec %u\n", (uint32_t)vec);
+    pr_warn("[vec_demux:FRED/SOFT] no soft handler for vec %u\n", (u32)vec);
 }

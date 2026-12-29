@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "arch/x86_64/core_hardwares/lapic.h"
 #include "arch/x86_64/core_hardwares/tsc.h"
 #include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"
@@ -20,7 +21,7 @@ void x2apic::x2apic_driver::raw_config_timer(timer_lvt_entry entry)
 
 void x2apic::x2apic_driver::raw_config_timer_init_count(initcout_reg_t count)
 {
-    wrmsr_func(msr::apic::IA32_X2APIC_TIMER_INITIAL_COUNT,(uint64_t)count);
+    wrmsr_func(msr::apic::IA32_X2APIC_TIMER_INITIAL_COUNT,(u64)count);
 }
 
 void x2apic::x2apic_driver::raw_config_timer_divider(devide_reg_t reg)
@@ -72,7 +73,7 @@ void x2apic::x2apic_driver::write_eoi()
 {
     wrmsr_func(msr::apic::IA32_X2APIC_EOI,0);
 }
-extern "C" uint64_t lapic_timer_stub_enter(interrupt_token_t* token){
+extern "C" u64 lapic_timer_stub_enter(interrupt_token_t* token){
     (void)token;
     /* 到点了：摘到期项 → 跑回调 → 重新武装。返回值决定要不要 resched。
      * 具体语义见 ktime::timer_tick()（Docs/Sched/per_cpu_timer_draft.md §六）。 */
@@ -88,7 +89,7 @@ void x2apic::lapic_timer_one_shot::processor_regist()
     }
     timer_lvt_entry timer_config={
         .param{
-        .vector =(uint8_t)vec,// 此处暂不写具体动作
+        .vector =(u8)vec,// 此处暂不写具体动作
         .reserved1 = 0,
         .deliver_status = LAPIC_PARAMS_ENUM::DELIVERY_STATUS_T::IDLE,
         .reserved2 = 0,
@@ -112,15 +113,15 @@ void x2apic::lapic_timer_one_shot::processor_regist()
     x2apic_driver::raw_config_timer_divider(devide_config);
     x2apic_driver::raw_config_timer_init_count(0xFFFFFFFF);
     ktime::microsecond_polling(10000);//这里是刻意假设不会把~0跑光
-    uint64_t current=x2apic_driver::get_timer_current_count();
+    u64 current=x2apic_driver::get_timer_current_count();
     time_complex*complex=(time_complex*)read_gs_u64(TIME_COMPLEX_GS_INDEX);
     if(complex==nullptr){
         complex=new time_complex;
-        gs_u64_write(TIME_COMPLEX_GS_INDEX,(uint64_t)complex);
+        gs_u64_write(TIME_COMPLEX_GS_INDEX,(u64)complex);
     }
     complex->lapic_fs_per_cycle=(__uint128_t)(10000*(__uint128_t)FS_per_mius)/(0xFFFFFFFF-current);
     x2apic_driver::raw_config_timer_init_count(0);
-    gs_u64_write(TIME_COMPLEX_GS_INDEX,(uint64_t)complex);
+    gs_u64_write(TIME_COMPLEX_GS_INDEX,(u64)complex);
 }
 void x2apic::lapic_timer_tsc_ddline::processor_regist()
 {
@@ -132,19 +133,19 @@ void x2apic::lapic_timer_tsc_ddline::processor_regist()
                  vec);
     }
     timer_lvt_entry ddl=ddline_timer;
-    ddl.param.vector=(uint8_t)vec;
+    ddl.param.vector=(u8)vec;
     x2apic_driver::raw_config_timer(ddl);
 }
 
-uint64_t x2apic::lapic_error_handler::handler(interrupt_token_t* token)
+u64 x2apic::lapic_error_handler::handler(interrupt_token_t* token)
 {
     (void)token;
-    uint32_t processor_id = fast_get_processor_id();
+    u32 processor_id = fast_get_processor_id();
     /* dummy read to latch ESR, then real read */
     rdmsr(msr::apic::IA32_X2APIC_ESR);
-    uint32_t esr = (uint32_t)rdmsr(msr::apic::IA32_X2APIC_ESR);
+    u32 esr = (u32)rdmsr(msr::apic::IA32_X2APIC_ESR);
     char esr_flags[128];
-    uint32_t esr_flags_len = 0;
+    u32 esr_flags_len = 0;
     auto append_esr_flag = [&](const char* s) {
         while (*s && esr_flags_len + 1 < sizeof(esr_flags))
             esr_flags[esr_flags_len++] = *s++;
@@ -159,7 +160,7 @@ uint64_t x2apic::lapic_error_handler::handler(interrupt_token_t* token)
     if (esr & ESR_MASKS::ILLEGAL_REGISTER_ADDR)  append_esr_flag(" ILLEGAL_REG_ADDR");
     esr_flags[esr_flags_len] = '\0';
     pr_err("[LAPIC_ERR] processor %u ESR=0x%x%s\n",
-           (uint32_t)processor_id, (uint32_t)esr, esr_flags);
+           (u32)processor_id, (u32)esr, esr_flags);
     return 0;
 }
 
@@ -174,22 +175,22 @@ void x2apic::lapic_error_handler::processor_regist()
     }
     lvt_error_entry entry;
     entry.raw = 0;
-    entry.param.vector = (uint8_t)vec;
+    entry.param.vector = (u8)vec;
     entry.param.masked = LAPIC_PARAMS_ENUM::MASK_T::NO;
     x2apic_driver::raw_error_lvt_config(entry);
 }
 
-void x2apic::lapic_timer_one_shot::set_clock_by_stamp(uint64_t stamp_mius)
+void x2apic::lapic_timer_one_shot::set_clock_by_stamp(u64 stamp_mius)
 {
     miusecond_time_stamp_t current=ktime::get_microsecond_stamp();
     miusecond_time_stamp_t offset=stamp_mius-current;
     return set_clock_by_offset(offset);
 }
-void x2apic::lapic_timer_one_shot::set_clock_by_offset(uint64_t offset_mius)
+void x2apic::lapic_timer_one_shot::set_clock_by_offset(u64 offset_mius)
 {
     time_complex*complex=(time_complex*)read_gs_u64(TIME_COMPLEX_GS_INDEX);
-    uint32_t lapic_fs_per_cycle=complex->lapic_fs_per_cycle;
-    uint64_t init_count=(__uint128_t)offset_mius*FS_per_mius/lapic_fs_per_cycle;
+    u32 lapic_fs_per_cycle=complex->lapic_fs_per_cycle;
+    u64 init_count=(__uint128_t)offset_mius*FS_per_mius/lapic_fs_per_cycle;
     /* 计数器是 32 位：0xFFFFFFFF 是上限，0 = 解除武装。
      *   · 下限 1：绝不让「近到不足一个 tick」的请求变成「解除武装」；
      *   · 上限 0xFFFFFFFE：超长 deadline 先按上限武装，到点后由 timer_tick()
@@ -198,7 +199,7 @@ void x2apic::lapic_timer_one_shot::set_clock_by_offset(uint64_t offset_mius)
     if (init_count > 0xFFFFFFFEull) init_count = 0xFFFFFFFEull;
     x2apic_driver::raw_config_timer_init_count(init_count);
 }
-uint32_t x2apic::lapic_timer_one_shot::get_current_clock()
+u32 x2apic::lapic_timer_one_shot::get_current_clock()
 {
     return x2apic_driver::get_timer_current_count();
 }
@@ -210,12 +211,12 @@ bool x2apic::lapic_timer_one_shot::is_alarm_valid()
 {
     return (get_current_clock()==0)||rdmsr(msr::apic::IA32_X2APIC_TIMER_INITIAL_COUNT);
 }
-void x2apic::lapic_timer_tsc_ddline::set_clock_by_offset(uint64_t offset_mius)
+void x2apic::lapic_timer_tsc_ddline::set_clock_by_offset(u64 offset_mius)
 {
-    uint64_t target_tsc=rdtsc()+(__uint128_t)offset_mius*FS_per_mius/tsc_fs_per_cycle;
+    u64 target_tsc=rdtsc()+(__uint128_t)offset_mius*FS_per_mius/tsc_fs_per_cycle;
     wrmsr_func(msr::timer::IA32_TSC_DEADLINE,target_tsc);
 }
-void x2apic::lapic_timer_tsc_ddline::set_clock_by_stamp(uint64_t stamp_mius)
+void x2apic::lapic_timer_tsc_ddline::set_clock_by_stamp(u64 stamp_mius)
 {
     miusecond_time_stamp_t current=ktime::get_microsecond_stamp();
     miusecond_time_stamp_t offset=stamp_mius-current;

@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "panic/panic_mmu.h"
 #include "init/kernel_mmu.h"        // mmu_root / mmu_partition（与 init.elf 同一份源码）
 #include "panic/panic_pmem.h"       // 页框级 MM：页表页的唯一来源
@@ -37,11 +38,11 @@ void* operator new(size_t, void* p) noexcept;
 namespace {
 
 // ── 运行期分区使用 init 留下的空闲槽：0..128 已归 P4，256..511 标 foreign ──
-constexpr uint16_t kRuntimeSlotLo = 129;
-constexpr uint16_t kRuntimeSlotHi = 255;
+constexpr u16 kRuntimeSlotLo = 129;
+constexpr u16 kRuntimeSlotHi = 255;
 
 // 对账抽样步长：每 1GiB 采样一页（外加每段首末页）——窗有 10GB 也只走十几页。
-constexpr uint64_t kVerifyStepPages = (1ULL << 30) / 0x1000;
+constexpr u64 kVerifyStepPages = (1ULL << 30) / 0x1000;
 
 // ── 静态存储 + placement new（panic 世界禁全局 C++ 构造）──
 alignas(mmu_root)      unsigned char g_root_storage[sizeof(mmu_root)];
@@ -55,13 +56,13 @@ mmu_partition* g_rt   = nullptr;   // 运行期分区（未封印，panic 自己
 panic_mmu_stats g_stats = {};
 bool            g_rebuild_ok = false;
 
-uint64_t fnv1a64(const void* data, uint64_t bytes)
+u64 fnv1a64(const void* data, u64 bytes)
 {
-    constexpr uint64_t kOffset = 0xcbf29ce484222325ULL;
-    constexpr uint64_t kPrime  = 0x100000001b3ULL;
-    const uint8_t* p = reinterpret_cast<const uint8_t*>(data);
-    uint64_t h = kOffset;
-    for (uint64_t i = 0; i < bytes; ++i) {
+    constexpr u64 kOffset = 0xcbf29ce484222325ULL;
+    constexpr u64 kPrime  = 0x100000001b3ULL;
+    const u8* p = reinterpret_cast<const u8*>(data);
+    u64 h = kOffset;
+    for (u64 i = 0; i < bytes; ++i) {
         h ^= p[i];
         h *= kPrime;
     }
@@ -93,7 +94,7 @@ const mmu_platform kPanicMmuPlatform = {
 };
 
 // 单页对账：台账期望 PA  vs  页表真值（mmu_walk）。
-void verify_one(uint32_t idx, const vm_interval& e, uint64_t page_off)
+void verify_one(u32 idx, const vm_interval& e, u64 page_off)
 {
     const vaddr_t  va  = e.vbase() + (page_off << 12);
     const phyaddr_t exp = e.pbase() + (page_off << 12);
@@ -121,16 +122,16 @@ void verify_one(uint32_t idx, const vm_interval& e, uint64_t page_off)
 }
 
 // 逐条对账：台账条目 → 页表真值（每 1GiB 一页 + 每段首末页）。
-void verify_ledger(const vm_interval* ledger, uint32_t n)
+void verify_ledger(const vm_interval* ledger, u32 n)
 {
-    for (uint32_t i = 0; i < n; ++i) {
+    for (u32 i = 0; i < n; ++i) {
         const vm_interval& e = ledger[i];
         if (e.npages == 0) continue;
         // 圈地条目（access 五位全零）没有页表，跳过——不是"不一致"。
         if (!e.access.is_readable && !e.access.is_executable) continue;
 
-        const uint64_t pages = e.npages;
-        for (uint64_t p = 0; p < pages; p += kVerifyStepPages) {
+        const u64 pages = e.npages;
+        for (u64 p = 0; p < pages; p += kVerifyStepPages) {
             verify_one(i, e, p);
         }
         if ((pages - 1) % kVerifyStepPages != 0) verify_one(i, e, pages - 1);
@@ -159,26 +160,26 @@ bool panic_mmu_rebuild(const panic_bbs_t* bbs)
         return false;
     }
 
-    const uint32_t n   = bbs->panic_partition_entries;
-    const uint32_t off = bbs->panic_partition_ledger_off;
+    const u32 n   = bbs->panic_partition_entries;
+    const u32 off = bbs->panic_partition_ledger_off;
     if (n == 0 || off < sizeof(panic_bbs_t)) {
         panic_log::printk("panic_mmu: bad recipe entries=%u off=0x%x\n",
                           (unsigned)n, (unsigned)off);
         return false;
     }
-    if ((uint64_t)off + (uint64_t)n * sizeof(vm_interval) > 0x1000) {
+    if ((u64)off + (u64)n * sizeof(vm_interval) > 0x1000) {
         panic_log::printk("panic_mmu: ledger overflows bbs page (off=0x%x n=%u)\n",
                           (unsigned)off, (unsigned)n);
         return false;
     }
     const auto* ledger = reinterpret_cast<const vm_interval*>(
-        reinterpret_cast<const uint8_t*>(bbs) + off);
+        reinterpret_cast<const u8*>(bbs) + off);
 
     g_stats.entries         = n;
     g_stats.slot_lo         = bbs->panic_partition_slot_lo;
     g_stats.slot_hi         = bbs->panic_partition_slot_hi;
     g_stats.init_ledger_crc = bbs->panic_partition_ledger_crc;
-    g_stats.ledger_crc      = fnv1a64(ledger, (uint64_t)n * sizeof(vm_interval));
+    g_stats.ledger_crc      = fnv1a64(ledger, (u64)n * sizeof(vm_interval));
     g_stats.crc_match       = (g_stats.ledger_crc == g_stats.init_ledger_crc) ? 1 : 0;
 
     // ── ① adopt 根（F2 校验由 mmu_root 自己做：PML4[256..511] 必须全空）──
@@ -207,7 +208,7 @@ bool panic_mmu_rebuild(const panic_bbs_t* bbs)
         return false;
     }
     // ── ④ 逐条 adopt 台账（只登记、不重铺：页表是 init 的成品）──
-    for (uint32_t i = 0; i < n; ++i) {
+    for (u32 i = 0; i < n; ++i) {
         if (g_p4->adopt_entry(ledger[i]) != 0) {
             panic_log::printk("panic_mmu: adopt ledger[%u] v=0x%lx failed\n",
                               (unsigned)i, (unsigned long)ledger[i].vbase());
@@ -253,7 +254,7 @@ bool panic_mmu_rebuild(const panic_bbs_t* bbs)
                       g_stats.crc_match ? "MATCH" : "DIFF",
                       (unsigned)g_stats.sealed);
     // 逐条打印：与 init 的 `panic_mmu: ledger[i] ...` 同一格式，便于逐行对账。
-    for (uint32_t i = 0; i < n; ++i) {
+    for (u32 i = 0; i < n; ++i) {
         const vm_interval& e = ledger[i];
         panic_log::printk("panic_mmu: ledger[%lu] v=0x%lx p=0x%lx np=%lu "
                           "k=%u w=%u r=%u x=%u g=%u\n",
@@ -306,10 +307,10 @@ bool panic_mmu_probe_map()
     }
 
     // 写读回环：VA 是运行期分区新落的叶子（当前 CR3 = panic_table）。
-    constexpr uint64_t kPattern = 0x50414E49434D4D55ULL;   // "PANICMMU"
-    volatile uint64_t* cell = reinterpret_cast<volatile uint64_t*>(va);
+    constexpr u64 kPattern = 0x50414E49434D4D55ULL;   // "PANICMMU"
+    volatile u64* cell = reinterpret_cast<volatile u64*>(va);
     *cell = kPattern;
-    const uint64_t back = *cell;
+    const u64 back = *cell;
     if (back != kPattern) {
         panic_log::printk("panic_mmu: probe FAIL rw va=0x%lx want=0x%lx got=0x%lx\n",
                           (unsigned long)va, (unsigned long)kPattern,
@@ -333,7 +334,7 @@ const panic_mmu_stats* panic_mmu_get_stats()
 // 与 probe 的区别：probe 用 WB + 随机页，这里固定 UC（设备 MMIO 的唯一正确
 // 缓存策略：WB 打到非 RAM 是错的，WC 只给 framebuffer）。区间按 4K 向上取整，
 // 起点必须 4K 对齐——HPET/NVMe BAR 的 ACPI/PCIe 基址天然满足。
-bool panic_mmu_map_mmio(phyaddr_t pa, uint64_t bytes, vaddr_t* va_out)
+bool panic_mmu_map_mmio(phyaddr_t pa, u64 bytes, vaddr_t* va_out)
 {
     if (va_out == nullptr) return false;
     if (!g_rebuild_ok || g_rt == nullptr) {
@@ -345,7 +346,7 @@ bool panic_mmu_map_mmio(phyaddr_t pa, uint64_t bytes, vaddr_t* va_out)
                           (unsigned long)pa, (unsigned long)bytes);
         return false;
     }
-    const uint64_t npages = (bytes + 0xFFFull) >> 12;
+    const u64 npages = (bytes + 0xFFFull) >> 12;
     const vm_interval req = {
         .vpn    = 0,                    // 哨兵：VA 由分区在 arena 里挑
         .ppn    = pa >> 12,
@@ -385,7 +386,7 @@ bool panic_mmu_unmap_mmio(vaddr_t base)
 //   ③ reserve(data_va + bytes, guard)          ← 上洞（not-present）
 // VA 取 arena 顶部：上洞的地址空间上界就是 arena_limit，洞外即 arena 之外，
 // 后续 vbase_alloc_map 的 gap search 只在 arena 内找洞，永远不会落进来。
-bool panic_mmu_map_guarded_ram(phyaddr_t pa, uint64_t bytes, uint64_t guard_bytes,
+bool panic_mmu_map_guarded_ram(phyaddr_t pa, u64 bytes, u64 guard_bytes,
                                vaddr_t* data_va, vaddr_t* span_lo,
                                vaddr_t* span_hi)
 {
@@ -406,12 +407,12 @@ bool panic_mmu_map_guarded_ram(phyaddr_t pa, uint64_t bytes, uint64_t guard_byte
     // 运行期分区挂的是低半 canonical 槽（129..255，0x408000000000..0x800000000000），
     // 这里直接用 64 位 VA 算术；kernel_mmu.cpp 的 va_to48/va_from48 是它的内部
     // 工具函数（static），本文件不复用——高半符号扩展在这段区间里不会出现。
-    const uint64_t total = guard_bytes + bytes + guard_bytes;
-    const uint64_t hi    = (uint64_t)g_rt->arena_limit();
-    const uint64_t lo0   = (uint64_t)g_rt->arena_base();
+    const u64 total = guard_bytes + bytes + guard_bytes;
+    const u64 hi    = (u64)g_rt->arena_limit();
+    const u64 lo0   = (u64)g_rt->arena_base();
     if (hi <= lo0 || total > hi - lo0) return false;
 
-    const uint64_t lo = (hi - total) & ~(uint64_t)0xFFF;
+    const u64 lo = (hi - total) & ~(u64)0xFFF;
     const vaddr_t data = (vaddr_t)(lo + guard_bytes);
     const vaddr_t glo  = (vaddr_t)lo;
     const vaddr_t ghi  = (vaddr_t)(lo + guard_bytes + bytes);
@@ -424,7 +425,7 @@ bool panic_mmu_map_guarded_ram(phyaddr_t pa, uint64_t bytes, uint64_t guard_byte
     }
     // ② 数据区
     const vm_interval req = {
-        .vpn    = (uint64_t)(data >> 12),
+        .vpn    = (u64)(data >> 12),
         .ppn    = pa >> 12,
         .npages = bytes >> 12,
         .access = KSPACE_RW_ACCESS,

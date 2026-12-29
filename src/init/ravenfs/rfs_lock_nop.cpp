@@ -21,7 +21,7 @@
  *   所以它由 init.elf / panic.elf 两个 executable 各自把自己的副本编进去：
  *   同一份源码、两个镜像、各自一个 .o。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "init/ravenfs/rfs_lock.h"
 
@@ -30,14 +30,14 @@ namespace {
 
 /* no-op 锁的全部状态：进 storage 的一块 16 B。 */
 struct nop_state {
-    uint64_t depth;        /* 当前「持有」深度 */
-    uint64_t violations;   /* 本对象上 unlock 时 depth 已为 0 的次数 */
+    u64 depth;        /* 当前「持有」深度 */
+    u64 violations;   /* 本对象上 unlock 时 depth 已为 0 的次数 */
 };
 
 static_assert(sizeof(nop_state) <= rfs_lock_storage_bytes,
               "nop_state 超出 rfs 锁存储预算");
 
-uint64_t g_violations = 0;   /* 全世界的配平违规累计（destroy 时 depth != 0 也计入） */
+u64 g_violations = 0;   /* 全世界的配平违规累计（destroy 时 depth != 0 也计入） */
 
 inline nop_state* state_of(void* p)
 {
@@ -101,6 +101,6 @@ void rfs_rwlock_unlock_shared(rfs_rwlock& l) { release(l.st); }
 /* ── 自证 / 诊断 ─────────────────────────────────────────────────────── */
 const char* rfs_lock_impl_name() { return "noop"; }
 
-uint64_t rfs_lock_violations() { return g_violations; }
+u64 rfs_lock_violations() { return g_violations; }
 
 } // namespace rfs

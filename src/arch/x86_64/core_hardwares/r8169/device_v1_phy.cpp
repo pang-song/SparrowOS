@@ -22,6 +22,7 @@
  *   量级的 `kthread_sleep_hres`，不是忙等。panic 路径不能复用本文件。
  */
 
+#include "abi/base_types.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_device_v1.hpp"
 
 #include "Scheduler/kthread_abi.h"                    // kthread_sleep_hres
@@ -39,46 +40,46 @@ namespace fwabi = r8169_abi::fw;
 // 物理事实：本端 PHY 报 link up ≠ 线上已可收——对端驱动在链路建立后还要
 // 重编程 RX（秒级窗口）。实机复跑实测：本端 link-up 到对端 RX 就绪差 ≈2.5 s，
 // 期间发出的 L2 裸帧全部丢失（无重传兜底）。3000 ms 覆盖该窗口。
-constexpr uint32_t kLinkSettleMs = 3000u;
+constexpr u32 kLinkSettleMs = 3000u;
 // 稳定性等待总预算：窗口内反复翻链路时，超过预算即判 online 失败，
 // 不带半稳链路进 tx_ready。
-constexpr uint32_t kLinkStableBudgetMs = 10000u;
+constexpr u32 kLinkStableBudgetMs = 10000u;
 // 稳定性轮询间隔（与 phy_wait_link 同量级）
-constexpr uint32_t kStablePollMs = 100u;
+constexpr u32 kStablePollMs = 100u;
 
 // GPHY_OCP 访问预算（Linux rtl_loop_wait 的量级）
-constexpr uint32_t kOcpPollCount      = 10;
-constexpr uint32_t kOcpPollIntervalUs = 25;
+constexpr u32 kOcpPollCount      = 10;
+constexpr u32 kOcpPollIntervalUs = 25;
 
 // ERI / EPHY 窗口预算（照 Linux：ERI 100×100 µs，EPHY 10×10 µs + 10 µs 尾延迟）
-constexpr uint32_t kEriPollCount       = 100;
-constexpr uint32_t kEriPollIntervalUs  = 100;
-constexpr uint32_t kEphyPollCount      = 10;
-constexpr uint32_t kEphyPollIntervalUs = 10;
+constexpr u32 kEriPollCount       = 100;
+constexpr u32 kEriPollIntervalUs  = 100;
+constexpr u32 kEphyPollCount      = 10;
+constexpr u32 kEphyPollIntervalUs = 10;
 
 // 固件头布局（r8169_firmware.hpp 的 packed fw_info）
-constexpr uint32_t kFwInfoBytes = 45;
-constexpr uint32_t kOffMagic   = 0;
-constexpr uint32_t kOffStart   = 36;
-constexpr uint32_t kOffLen     = 40;
-constexpr uint32_t kActionBytes = 4;
+constexpr u32 kFwInfoBytes = 45;
+constexpr u32 kOffMagic   = 0;
+constexpr u32 kOffStart   = 36;
+constexpr u32 kOffLen     = 40;
+constexpr u32 kActionBytes = 4;
 
 // 标准 MII 页（page 选择器写 0 时回到它）
-constexpr uint32_t kStdPage = 0xa40;
+constexpr u32 kStdPage = 0xa40;
 
 // 自协商通告
-constexpr uint16_t kAdvertise = static_cast<uint16_t>(
+constexpr u16 kAdvertise = static_cast<u16>(
     phyabi::ADVERTISE_ALL | phyabi::ADVERTISE_CSMA |
     phyabi::ADVERTISE_PAUSE_CAP | phyabi::ADVERTISE_PAUSE_ASYM);
-constexpr uint16_t kCtrl1000 = static_cast<uint16_t>(
+constexpr u16 kCtrl1000 = static_cast<u16>(
     phyabi::ADVERTISE_1000FULL | phyabi::ADVERTISE_1000HALF);
 
-inline uint32_t rd_le32(const uint8_t* p)
+inline u32 rd_le32(const u8* p)
 {
-    return static_cast<uint32_t>(p[0]) |
-           (static_cast<uint32_t>(p[1]) << 8) |
-           (static_cast<uint32_t>(p[2]) << 16) |
-           (static_cast<uint32_t>(p[3]) << 24);
+    return static_cast<u32>(p[0]) |
+           (static_cast<u32>(p[1]) << 8) |
+           (static_cast<u32>(p[2]) << 16) |
+           (static_cast<u32>(p[3]) << 24);
 }
 
 }  // namespace
@@ -94,7 +95,7 @@ bool r8169_device_v1_t::phy_ocp_usable() const
     return read_reg(regs::GPHY_OCP) != 0xFFFFFFFFu;
 }
 
-bool r8169_device_v1_t::gphy_ocp_write(uint32_t addr, uint16_t val)
+bool r8169_device_v1_t::gphy_ocp_write(u32 addr, u16 val)
 {
     if (regs_ == nullptr)
         return false;
@@ -102,7 +103,7 @@ bool r8169_device_v1_t::gphy_ocp_write(uint32_t addr, uint16_t val)
     // 写：FLAG=1 | addr<<15 | data；硬件完成后自清 FLAG。
     write_reg(regs::GPHY_OCP,
               rbits::OCPAR_FLAG | ((addr & 0xFFFFu) << 15) | val);
-    for (uint32_t i = 0; i < kOcpPollCount; ++i) {
+    for (u32 i = 0; i < kOcpPollCount; ++i) {
         if ((read_reg(regs::GPHY_OCP) & rbits::OCPAR_FLAG) == 0)
             return true;
         ktime::microsecond_polling(kOcpPollIntervalUs);
@@ -114,17 +115,17 @@ bool r8169_device_v1_t::gphy_ocp_write(uint32_t addr, uint16_t val)
     return false;
 }
 
-bool r8169_device_v1_t::gphy_ocp_read(uint32_t addr, uint16_t* out)
+bool r8169_device_v1_t::gphy_ocp_read(u32 addr, u16* out)
 {
     if (regs_ == nullptr || out == nullptr)
         return false;
 
     // 读：先写 addr<<15（FLAG=0），硬件完成后置 FLAG，数据在低 16 位。
     write_reg(regs::GPHY_OCP, (addr & 0xFFFFu) << 15);
-    for (uint32_t i = 0; i < kOcpPollCount; ++i) {
-        const uint32_t v = read_reg(regs::GPHY_OCP);
+    for (u32 i = 0; i < kOcpPollCount; ++i) {
+        const u32 v = read_reg(regs::GPHY_OCP);
         if ((v & rbits::OCPAR_FLAG) != 0) {
-            *out = static_cast<uint16_t>(v & 0xFFFFu);
+            *out = static_cast<u16>(v & 0xFFFFu);
             return true;
         }
         ktime::microsecond_polling(kOcpPollIntervalUs);
@@ -136,7 +137,7 @@ bool r8169_device_v1_t::gphy_ocp_read(uint32_t addr, uint16_t* out)
     return false;
 }
 
-bool r8169_device_v1_t::mac_ocp_write(uint32_t reg, uint16_t val)
+bool r8169_device_v1_t::mac_ocp_write(u32 reg, u16 val)
 {
     if (regs_ == nullptr || (reg & 0xFFFF0001u) != 0)
         return false;
@@ -146,21 +147,21 @@ bool r8169_device_v1_t::mac_ocp_write(uint32_t reg, uint16_t val)
     return true;
 }
 
-bool r8169_device_v1_t::mac_ocp_read(uint32_t reg, uint16_t* out)
+bool r8169_device_v1_t::mac_ocp_read(u32 reg, u16* out)
 {
     if (regs_ == nullptr || out == nullptr || (reg & 0xFFFF0001u) != 0)
         return false;
     write_reg(regs::OCPDR, (reg & 0xFFFFu) << 15);
-    *out = static_cast<uint16_t>(read_reg(regs::OCPDR) & 0xFFFFu);
+    *out = static_cast<u16>(read_reg(regs::OCPDR) & 0xFFFFu);
     return true;
 }
 
-bool r8169_device_v1_t::mac_ocp_modify(uint32_t reg, uint16_t mask, uint16_t set)
+bool r8169_device_v1_t::mac_ocp_modify(u32 reg, u16 mask, u16 set)
 {
-    uint16_t v = 0;
+    u16 v = 0;
     if (!mac_ocp_read(reg, &v))
         return false;
-    return mac_ocp_write(reg, static_cast<uint16_t>((v & ~mask) | set));
+    return mac_ocp_write(reg, static_cast<u16>((v & ~mask) | set));
 }
 
 // ── 分页 PHY 读-改-写 / 内部参数窗口 ─────────────────────────────
@@ -169,14 +170,14 @@ bool r8169_device_v1_t::mac_ocp_modify(uint32_t reg, uint16_t mask, uint16_t set
 // 完整页地址（`paged_phy_addr(page, reg)`），页选择寄存器只由固件播放器
 // 当作内部状态吸收。
 
-bool r8169_device_v1_t::gphy_modify_paged(uint32_t page, uint32_t reg,
-                                          uint16_t mask, uint16_t set)
+bool r8169_device_v1_t::gphy_modify_paged(u32 page, u32 reg,
+                                          u16 mask, u16 set)
 {
-    const uint32_t addr = phyabi::paged_phy_addr(page, reg);
-    uint16_t v = 0;
+    const u32 addr = phyabi::paged_phy_addr(page, reg);
+    u16 v = 0;
     if (!gphy_ocp_read(addr, &v))
         return false;
-    return gphy_ocp_write(addr, static_cast<uint16_t>((v & ~mask) | set));
+    return gphy_ocp_write(addr, static_cast<u16>((v & ~mask) | set));
 }
 
 /**
@@ -188,9 +189,9 @@ bool r8169_device_v1_t::gphy_modify_paged(uint32_t page, uint32_t reg,
  * 固件播放器走的是同一个窗口（只是它用绝对地址），所以顺序上必须
  * 在固件之后执行 —— 否则会被固件里的写入覆盖。
  */
-bool r8169_device_v1_t::gphy_param(uint16_t parm, uint16_t mask, uint16_t set)
+bool r8169_device_v1_t::gphy_param(u16 parm, u16 mask, u16 set)
 {
-    constexpr uint32_t kPage = 0x0a43u;
+    constexpr u32 kPage = 0x0a43u;
     if (!gphy_ocp_write(phyabi::paged_phy_addr(kPage, 0x13u), parm))
         return false;
     return gphy_modify_paged(kPage, 0x14u, mask, set);
@@ -205,23 +206,23 @@ bool r8169_device_v1_t::gphy_param(uint16_t parm, uint16_t mask, uint16_t set)
  *
  * 单位与物理含义未公开；照抄参考驱动的位拼法即可，不做“解释”。
  */
-bool r8169_device_v1_t::adc_bias_ioffset(uint16_t* out)
+bool r8169_device_v1_t::adc_bias_ioffset(u16* out)
 {
     if (out == nullptr)
         return false;
     if (!mac_ocp_write(0xdd02u, 0x807du))
         return false;
-    uint16_t data1 = 0;
-    uint16_t data2 = 0;
+    u16 data1 = 0;
+    u16 data2 = 0;
     if (!mac_ocp_read(0xdd02u, &data1))
         return false;
     if (!mac_ocp_read(0xdd00u, &data2))
         return false;
 
-    uint16_t ioffset = static_cast<uint16_t>(((data2 >> 1) & 0x7ff8u) |
+    u16 ioffset = static_cast<u16>(((data2 >> 1) & 0x7ff8u) |
                                              (data2 & 0x0007u));
     if ((data1 & (1u << 7)) != 0)
-        ioffset = static_cast<uint16_t>(ioffset | (1u << 15));
+        ioffset = static_cast<u16>(ioffset | (1u << 15));
     *out = ioffset;
     return true;
 }
@@ -270,14 +271,14 @@ loc_code_t r8169_device_v1_t::phy_config_8168h_tail()
 
     // ④ 使能 GPHY 10M
     if (!gphy_modify_paged(0x0a44u, 0x11u, 0x0000u,
-                           static_cast<uint16_t>(1u << 11))) {
+                           static_cast<u16>(1u << 11))) {
         log_line(klog::level::ERROR, "phy: 0x0a44/0x11 10M enable failed");
         return SRC_LOC();
     }
 
     // ⑤ ADC bias 校准（先读 MAC OCP 的标定值，再写 PHY）
     {
-        uint16_t ioffset = 0xFFFFu;
+        u16 ioffset = 0xFFFFu;
         if (adc_bias_ioffset(&ioffset) && ioffset != 0xFFFFu) {
             if (!gphy_ocp_write(phyabi::paged_phy_addr(0x0bcfu, 0x16u),
                                 ioffset)) {
@@ -298,17 +299,17 @@ loc_code_t r8169_device_v1_t::phy_config_8168h_tail()
 
     // ⑥ rlen（TX LPF 拐点频率）：由 0x0bcd/0x16 低 4 位算，写 0x0bcd/0x17
     {
-        uint16_t rd = 0;
+        u16 rd = 0;
         if (!gphy_ocp_read(phyabi::paged_phy_addr(0x0bcd, 0x16), &rd)) {
             log_line(klog::level::ERROR, "phy: rlen source read failed");
             return SRC_LOC();
         }
-        const uint16_t nib = static_cast<uint16_t>(rd & 0x000fu);
-        const uint16_t rlen = (nib > 3u) ? static_cast<uint16_t>(nib - 3u) : 0u;
-        const uint16_t packed = static_cast<uint16_t>(
-            rlen | static_cast<uint16_t>(rlen << 4) |
-            static_cast<uint16_t>(rlen << 8) |
-            static_cast<uint16_t>(rlen << 12));
+        const u16 nib = static_cast<u16>(rd & 0x000fu);
+        const u16 rlen = (nib > 3u) ? static_cast<u16>(nib - 3u) : 0u;
+        const u16 packed = static_cast<u16>(
+            rlen | static_cast<u16>(rlen << 4) |
+            static_cast<u16>(rlen << 8) |
+            static_cast<u16>(rlen << 12));
         if (!gphy_ocp_write(phyabi::paged_phy_addr(0x0bcd, 0x17), packed)) {
             log_line(klog::level::ERROR, "phy: rlen write failed");
             return SRC_LOC();
@@ -319,25 +320,25 @@ loc_code_t r8169_device_v1_t::phy_config_8168h_tail()
     }
 
     // ⑦ 关 PHY PFM 模式（电源）
-    if (!gphy_modify_paged(0x0a44u, 0x11u, static_cast<uint16_t>(1u << 7), 0u)) {
+    if (!gphy_modify_paged(0x0a44u, 0x11u, static_cast<u16>(1u << 7), 0u)) {
         log_line(klog::level::ERROR, "phy: 0x0a44/0x11 PFM disable failed");
         return SRC_LOC();
     }
 
     // ⑧ 关 10M PLL off（电源）
-    if (!gphy_modify_paged(0x0a43u, 0x10u, static_cast<uint16_t>(1u << 0), 0u)) {
+    if (!gphy_modify_paged(0x0a43u, 0x10u, static_cast<u16>(1u << 0), 0u)) {
         log_line(klog::level::ERROR, "phy: 0x0a43/0x10 10M PLL failed");
         return SRC_LOC();
     }
 
     // ⑨ ALDPS（链路断开省电，rtl8168g_disable_aldps）
-    if (!gphy_modify_paged(0x0a43u, 0x10u, static_cast<uint16_t>(1u << 2), 0u)) {
+    if (!gphy_modify_paged(0x0a43u, 0x10u, static_cast<u16>(1u << 2), 0u)) {
         log_line(klog::level::ERROR, "phy: 0x0a43/0x10 ALDPS disable failed");
         return SRC_LOC();
     }
 
     // ⑩ 关 EEE（rtl8168g_config_eee_phy：页 0x0a43 reg 0x11 清 bit4）
-    if (!gphy_modify_paged(0x0a43u, 0x11u, static_cast<uint16_t>(1u << 4), 0u)) {
+    if (!gphy_modify_paged(0x0a43u, 0x11u, static_cast<u16>(1u << 4), 0u)) {
         log_line(klog::level::ERROR, "phy: 0x0a43/0x11 EEE disable failed");
         return SRC_LOC();
     }
@@ -352,7 +353,7 @@ loc_code_t r8169_device_v1_t::phy_config_8168h_tail()
 // ERIAR（含 WRITE 命令 + byte-enable mask + 地址），硬件完成后自清 FLAG。
 // 读：ERIAR 只写地址（READ 命令 + 全 mask），完成后 FLAG 置位，数据在 ERIDR。
 
-bool r8169_device_v1_t::eri_write(uint32_t addr, uint32_t mask, uint32_t val)
+bool r8169_device_v1_t::eri_write(u32 addr, u32 mask, u32 val)
 {
     if (regs_ == nullptr || (addr & 3u) != 0 || mask == 0)
         return false;
@@ -360,7 +361,7 @@ bool r8169_device_v1_t::eri_write(uint32_t addr, uint32_t mask, uint32_t val)
     write_reg(regs::ERIDR, val);
     write_reg(regs::ERIAR,
               rbits::ERIAR_WRITE_CMD | rbits::ERIAR_EXGMAC | mask | addr);
-    for (uint32_t i = 0; i < kEriPollCount; ++i) {
+    for (u32 i = 0; i < kEriPollCount; ++i) {
         if ((read_reg(regs::ERIAR) & rbits::ERIAR_FLAG) == 0)
             return true;
         ktime::microsecond_polling(kEriPollIntervalUs);
@@ -372,7 +373,7 @@ bool r8169_device_v1_t::eri_write(uint32_t addr, uint32_t mask, uint32_t val)
     return false;
 }
 
-bool r8169_device_v1_t::eri_read(uint32_t addr, uint32_t* out)
+bool r8169_device_v1_t::eri_read(u32 addr, u32* out)
 {
     if (regs_ == nullptr || out == nullptr || (addr & 3u) != 0)
         return false;
@@ -380,7 +381,7 @@ bool r8169_device_v1_t::eri_read(uint32_t addr, uint32_t* out)
     write_reg(regs::ERIAR,
               rbits::ERIAR_READ_CMD | rbits::ERIAR_EXGMAC |
               rbits::ERIAR_MASK_1111 | addr);
-    for (uint32_t i = 0; i < kEriPollCount; ++i) {
+    for (u32 i = 0; i < kEriPollCount; ++i) {
         if ((read_reg(regs::ERIAR) & rbits::ERIAR_FLAG) != 0) {
             *out = read_reg(regs::ERIDR);
             return true;
@@ -392,9 +393,9 @@ bool r8169_device_v1_t::eri_read(uint32_t addr, uint32_t* out)
     return false;
 }
 
-bool r8169_device_v1_t::eri_modify(uint32_t addr, uint32_t set, uint32_t clear)
+bool r8169_device_v1_t::eri_modify(u32 addr, u32 set, u32 clear)
 {
-    uint32_t v = 0;
+    u32 v = 0;
     if (!eri_read(addr, &v))
         return false;
     return eri_write(addr, rbits::ERIAR_MASK_1111,
@@ -405,17 +406,17 @@ bool r8169_device_v1_t::eri_modify(uint32_t addr, uint32_t set, uint32_t clear)
 // Linux `rtl_ephy_write`：写 FLAG 置位、完成后硬件自清；写完固定 udelay(10)。
 // 读：只写地址，等 FLAG 置位后取低 16 位。
 
-bool r8169_device_v1_t::ephy_read(uint32_t reg, uint16_t* out)
+bool r8169_device_v1_t::ephy_read(u32 reg, u16* out)
 {
     if (regs_ == nullptr || out == nullptr || reg > 0x1fu)
         return false;
 
     write_reg(regs::EPHYAR,
               (reg & rbits::EPHYAR_REG_MASK) << rbits::EPHYAR_REG_SHIFT);
-    for (uint32_t i = 0; i < kEphyPollCount; ++i) {
-        const uint32_t v = read_reg(regs::EPHYAR);
+    for (u32 i = 0; i < kEphyPollCount; ++i) {
+        const u32 v = read_reg(regs::EPHYAR);
         if ((v & rbits::EPHYAR_FLAG) != 0) {
-            *out = static_cast<uint16_t>(v & rbits::EPHYAR_DATA_MASK);
+            *out = static_cast<u16>(v & rbits::EPHYAR_DATA_MASK);
             return true;
         }
         ktime::microsecond_polling(kEphyPollIntervalUs);
@@ -425,16 +426,16 @@ bool r8169_device_v1_t::ephy_read(uint32_t reg, uint16_t* out)
     return false;
 }
 
-bool r8169_device_v1_t::ephy_write(uint32_t reg, uint16_t val)
+bool r8169_device_v1_t::ephy_write(u32 reg, u16 val)
 {
     if (regs_ == nullptr || reg > 0x1fu)
         return false;
 
     write_reg(regs::EPHYAR,
               rbits::EPHYAR_WRITE_CMD |
-              (static_cast<uint32_t>(val) & rbits::EPHYAR_DATA_MASK) |
+              (static_cast<u32>(val) & rbits::EPHYAR_DATA_MASK) |
               ((reg & rbits::EPHYAR_REG_MASK) << rbits::EPHYAR_REG_SHIFT));
-    for (uint32_t i = 0; i < kEphyPollCount; ++i) {
+    for (u32 i = 0; i < kEphyPollCount; ++i) {
         if ((read_reg(regs::EPHYAR) & rbits::EPHYAR_FLAG) == 0) {
             ktime::microsecond_polling(10);   // Linux 的 udelay(10)
             return true;
@@ -446,14 +447,14 @@ bool r8169_device_v1_t::ephy_write(uint32_t reg, uint16_t val)
     return false;
 }
 
-bool r8169_device_v1_t::mii_read(uint32_t reg, uint16_t* out)
+bool r8169_device_v1_t::mii_read(u32 reg, u16* out)
 {
     if (reg > 0x1fu)
         return false;
     return gphy_ocp_read(phyabi::std_mii_addr(reg), out);
 }
 
-bool r8169_device_v1_t::mii_write(uint32_t reg, uint16_t val)
+bool r8169_device_v1_t::mii_write(u32 reg, u16 val)
 {
     if (reg > 0x1fu)
         return false;
@@ -469,31 +470,31 @@ bool r8169_device_v1_t::play_firmware(const r8169_blob_desc& fw)
     if (!fw.valid())
         return false;
 
-    const uint8_t* data = fw.data;
-    const uint32_t bytes = fw.bytes;
+    const u8* data = fw.data;
+    const u32 bytes = fw.bytes;
 
     // ① 头：本工程只认 magic==0 的带头形态（与 Linux 一致）。
     if (bytes < kFwInfoBytes || rd_le32(data + kOffMagic) != 0)
         return false;
 
-    uint8_t sum = 0;
-    for (uint32_t i = 0; i < bytes; ++i)
-        sum = static_cast<uint8_t>(sum + data[i]);
+    u8 sum = 0;
+    for (u32 i = 0; i < bytes; ++i)
+        sum = static_cast<u8>(sum + data[i]);
     if (sum != 0)
         return false;
 
-    const uint32_t start = rd_le32(data + kOffStart);
-    const uint32_t count = rd_le32(data + kOffLen);
+    const u32 start = rd_le32(data + kOffStart);
+    const u32 count = rd_le32(data + kOffLen);
     if (!fwabi::header_range_ok(bytes, start, count))
         return false;
 
-    const uint8_t* code = data + start;
+    const u8* code = data + start;
 
     // ② 先整体验一遍 opcode，宁可在开局拒绝，也不要播到一半才发现跳转越界。
-    for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t a = rd_le32(code + i * kActionBytes);
-        const uint32_t d = fwabi::action_data(a);
-        const uint32_t regno = fwabi::action_regno(a);
+    for (u32 i = 0; i < count; ++i) {
+        const u32 a = rd_le32(code + i * kActionBytes);
+        const u32 d = fwabi::action_data(a);
+        const u32 regno = fwabi::action_regno(a);
         switch (static_cast<fwabi::opcode>(fwabi::action_opcode(a))) {
         case fwabi::opcode::PHY_READ:
         case fwabi::opcode::PHY_DATA_OR:
@@ -527,12 +528,12 @@ bool r8169_device_v1_t::play_firmware(const r8169_blob_desc& fw)
     }
 
     // ③ 播放。page/channel 是唯一的状态；0x1f 的写被吸收成页状态。
-    uint32_t page = kStdPage;
-    uint32_t channel = 0;
-    uint32_t predata = 0;
-    uint32_t read_count = 0;
+    u32 page = kStdPage;
+    u32 channel = 0;
+    u32 predata = 0;
+    u32 read_count = 0;
 
-    auto wr = [&](uint32_t regno, uint16_t val) -> bool {
+    auto wr = [&](u32 regno, u16 val) -> bool {
         if (regno == phyabi::MII_PAGE_SELECT) {
             if (channel == 0)
                 page = (val == 0) ? kStdPage : val;
@@ -552,12 +553,12 @@ bool r8169_device_v1_t::play_firmware(const r8169_blob_desc& fw)
         return gphy_ocp_write(phyabi::paged_phy_addr(page, regno), val);
     };
 
-    auto rd = [&](uint32_t regno, uint16_t* out) -> bool {
+    auto rd = [&](u32 regno, u16* out) -> bool {
         if (out == nullptr)
             return false;
         if (regno == phyabi::MII_PAGE_SELECT) {
             if (channel == 0) {
-                *out = static_cast<uint16_t>(page == kStdPage ? 0u : page);
+                *out = static_cast<u16>(page == kStdPage ? 0u : page);
                 return true;
             }
         }
@@ -573,14 +574,14 @@ bool r8169_device_v1_t::play_firmware(const r8169_blob_desc& fw)
         return gphy_ocp_read(phyabi::paged_phy_addr(page, regno), out);
     };
 
-    for (uint32_t index = 0; index < count; ++index) {
-        const uint32_t a = rd_le32(code + index * kActionBytes);
-        const uint32_t d = fwabi::action_data(a);
-        const uint32_t regno = fwabi::action_regno(a);
+    for (u32 index = 0; index < count; ++index) {
+        const u32 a = rd_le32(code + index * kActionBytes);
+        const u32 d = fwabi::action_data(a);
+        const u32 regno = fwabi::action_regno(a);
 
         switch (static_cast<fwabi::opcode>(fwabi::action_opcode(a))) {
         case fwabi::opcode::PHY_READ: {
-            uint16_t v = 0;
+            u16 v = 0;
             if (!rd(regno, &v))
                 return false;
             predata = v;
@@ -607,7 +608,7 @@ bool r8169_device_v1_t::play_firmware(const r8169_blob_desc& fw)
             read_count = 0;
             break;
         case fwabi::opcode::PHY_WRITE:
-            if (!wr(regno, static_cast<uint16_t>(d)))
+            if (!wr(regno, static_cast<u16>(d)))
                 return false;
             break;
         case fwabi::opcode::PHY_READCOUNT_EQ_SKIP:
@@ -632,7 +633,7 @@ bool r8169_device_v1_t::play_firmware(const r8169_blob_desc& fw)
             }
             break;
         case fwabi::opcode::PHY_WRITE_PREVIOUS:
-            if (!wr(regno, static_cast<uint16_t>(predata)))
+            if (!wr(regno, static_cast<u16>(predata)))
                 return false;
             break;
         case fwabi::opcode::PHY_SKIPN:
@@ -642,7 +643,7 @@ bool r8169_device_v1_t::play_firmware(const r8169_blob_desc& fw)
             break;
         case fwabi::opcode::PHY_DELAY_MS:
             if (d != 0)
-                kthread_sleep_hres(static_cast<uint64_t>(d) * 1000ull);
+                kthread_sleep_hres(static_cast<u64>(d) * 1000ull);
             break;
         default:
             return false;
@@ -656,13 +657,13 @@ bool r8169_device_v1_t::play_firmware(const r8169_blob_desc& fw)
 // ════════════════════════════════════════════════════════════════
 
 bool r8169_device_v1_t::phy_read_status(bool* link, bool* aneg_done,
-                                        uint16_t* bmsr_raw)
+                                        u16* bmsr_raw)
 {
-    uint16_t first = 0;
+    u16 first = 0;
     if (!mii_read(phyabi::MII_BMSR, &first))
         return false;
     // BMSR 的 link/aneg 位是读后锁存的，Linux 也连读两次取第二次。
-    uint16_t again = 0;
+    u16 again = 0;
     if (!mii_read(phyabi::MII_BMSR, &again))
         return false;
     if (link != nullptr)
@@ -674,8 +675,8 @@ bool r8169_device_v1_t::phy_read_status(bool* link, bool* aneg_done,
     return true;
 }
 
-loc_code_t r8169_device_v1_t::phy_wait_link(uint32_t timeout_ms,
-                                            uint32_t* waited_ms, bool* up)
+loc_code_t r8169_device_v1_t::phy_wait_link(u32 timeout_ms,
+                                            u32* waited_ms, bool* up)
 {
     if (waited_ms != nullptr)
         *waited_ms = 0;
@@ -684,18 +685,18 @@ loc_code_t r8169_device_v1_t::phy_wait_link(uint32_t timeout_ms,
     if (regs_ == nullptr)
         return SRC_LOC();
 
-    const uint64_t start = ktime::get_microsecond_stamp();
-    uint32_t last_log_ms = 0;
+    const u64 start = ktime::get_microsecond_stamp();
+    u32 last_log_ms = 0;
     for (;;) {
         bool link = false;
         bool aneg = false;
-        uint16_t bmsr = 0;
+        u16 bmsr = 0;
         if (!phy_read_status(&link, &aneg, &bmsr)) {
             log_line(klog::level::ERROR, "phy: wait_link: BMSR read failed");
             return SRC_LOC();
         }
 
-        const uint32_t elapsed_ms = static_cast<uint32_t>(
+        const u32 elapsed_ms = static_cast<u32>(
             (ktime::get_microsecond_stamp() - start) / 1000ull);
         if (link) {
             if (waited_ms != nullptr)
@@ -744,30 +745,30 @@ loc_code_t r8169_device_v1_t::phy_wait_link(uint32_t timeout_ms,
  * `phy_link_up()`；它没有「等对端」语义（丢包靠 TCP 重传吸收）。我们把这个
  * 偶然缓冲换成显式窗口。
  */
-loc_code_t r8169_device_v1_t::phy_wait_link_stable(uint32_t settle_ms,
-                                                   uint32_t budget_ms,
-                                                   uint32_t* waited_ms)
+loc_code_t r8169_device_v1_t::phy_wait_link_stable(u32 settle_ms,
+                                                   u32 budget_ms,
+                                                   u32* waited_ms)
 {
     if (waited_ms != nullptr)
         *waited_ms = 0;
     if (regs_ == nullptr || settle_ms == 0u)
         return SRC_LOC();
 
-    const uint64_t start = ktime::get_microsecond_stamp();
-    uint64_t stable_since = 0;      // 本次连续 up 的起点；0 = 当前不在 up
-    uint32_t last_log_ms = 0;
+    const u64 start = ktime::get_microsecond_stamp();
+    u64 stable_since = 0;      // 本次连续 up 的起点；0 = 当前不在 up
+    u32 last_log_ms = 0;
 
     for (;;) {
         bool link = false;
         bool aneg = false;
-        uint16_t bmsr = 0;
+        u16 bmsr = 0;
         if (!phy_read_status(&link, &aneg, &bmsr)) {
             log_line(klog::level::ERROR, "phy: settle: BMSR read failed");
             return SRC_LOC();
         }
 
-        const uint64_t now = ktime::get_microsecond_stamp();
-        const uint32_t elapsed_ms = static_cast<uint32_t>((now - start) / 1000ull);
+        const u64 now = ktime::get_microsecond_stamp();
+        const u32 elapsed_ms = static_cast<u32>((now - start) / 1000ull);
 
         if (link && aneg) {
             if (stable_since == 0) {
@@ -777,7 +778,7 @@ loc_code_t r8169_device_v1_t::phy_wait_link_stable(uint32_t settle_ms,
                          static_cast<unsigned>(settle_ms),
                          static_cast<unsigned>(bmsr));
             } else {
-                const uint32_t stable_ms = static_cast<uint32_t>(
+                const u32 stable_ms = static_cast<u32>(
                     (now - stable_since) / 1000ull);
                 if (stable_ms >= settle_ms) {
                     if (waited_ms != nullptr)
@@ -821,12 +822,12 @@ loc_code_t r8169_device_v1_t::phy_wait_link_stable(uint32_t settle_ms,
             return SRC_LOC();
         }
 
-        kthread_sleep_hres(static_cast<uint64_t>(kStablePollMs) * 1000ull);
+        kthread_sleep_hres(static_cast<u64>(kStablePollMs) * 1000ull);
     }
 }
 
-loc_code_t r8169_device_v1_t::phy_reset_and_autoneg(uint32_t link_timeout_ms,
-                                                    uint32_t* waited_ms,
+loc_code_t r8169_device_v1_t::phy_reset_and_autoneg(u32 link_timeout_ms,
+                                                    u32* waited_ms,
                                                     bool* up)
 {
     if (regs_ == nullptr)
@@ -834,15 +835,15 @@ loc_code_t r8169_device_v1_t::phy_reset_and_autoneg(uint32_t link_timeout_ms,
 
     // ① 软复位 + 重启自协商；同时清 ISOLATE / PDOWN。
     if (!mii_write(phyabi::MII_BMCR,
-                   static_cast<uint16_t>(phyabi::BMCR_RESET |
+                   static_cast<u16>(phyabi::BMCR_RESET |
                                          phyabi::BMCR_ANRESTART))) {
         log_line(klog::level::ERROR, "phy: BMCR reset write failed");
         return SRC_LOC();
     }
 
     // ② 等 RESET 自清（12 × 50 ms）。
-    uint32_t polls = 0;
-    uint16_t bmcr = 0;
+    u32 polls = 0;
+    u16 bmcr = 0;
     for (;;) {
         if (!mii_read(phyabi::MII_BMCR, &bmcr)) {
             log_line(klog::level::ERROR, "phy: BMCR read-back failed");
@@ -860,7 +861,7 @@ loc_code_t r8169_device_v1_t::phy_reset_and_autoneg(uint32_t link_timeout_ms,
                      static_cast<unsigned>(bmcr));
             return SRC_LOC();
         }
-        kthread_sleep_hres(static_cast<uint64_t>(
+        kthread_sleep_hres(static_cast<u64>(
             phyabi::soft_reset_poll_interval_ms) * 1000ull);
     }
     log_line(klog::level::INFO,
@@ -878,7 +879,7 @@ loc_code_t r8169_device_v1_t::phy_reset_and_autoneg(uint32_t link_timeout_ms,
     if (!mii_read(phyabi::MII_BMCR, &bmcr))
         return SRC_LOC();
     if (!mii_write(phyabi::MII_BMCR,
-                   static_cast<uint16_t>((bmcr & ~phyabi::BMCR_ISOLATE) |
+                   static_cast<u16>((bmcr & ~phyabi::BMCR_ISOLATE) |
                                          phyabi::BMCR_ANENABLE |
                                          phyabi::BMCR_ANRESTART))) {
         log_line(klog::level::ERROR, "phy: ANRESTART write failed");
@@ -894,12 +895,12 @@ loc_code_t r8169_device_v1_t::phy_reset_and_autoneg(uint32_t link_timeout_ms,
 
 void r8169_device_v1_t::observe_link_state()
 {
-    const uint8_t st = read_reg8(regs::PHYstatus);
+    const u8 st = read_reg8(regs::PHYstatus);
     const bool link = (st & rbits::LinkStatus) != 0;
     link_state_ = link ? link_state_t::up : link_state_t::down;
     link_full_duplex_ = (st & rbits::FullDup) != 0;
 
-    uint32_t mbps = 0;
+    u32 mbps = 0;
     if ((st & rbits::_1000bpsF) != 0)
         mbps = 1000;
     else if ((st & rbits::_100bps) != 0)
@@ -954,7 +955,7 @@ loc_code_t r8169_device_v1_t::phy_bringup(const r8169_blob_desc* fw)
         return SRC_LOC();
     }
 
-    uint32_t waited_ms = 0;
+    u32 waited_ms = 0;
     bool up = false;
     // 8000 ms 与老 r8169 的实机预算一致；链路通常 2~3 s 内起。
     if (phy_reset_and_autoneg(8000u, &waited_ms, &up) != 0)
@@ -972,7 +973,7 @@ loc_code_t r8169_device_v1_t::phy_bringup(const r8169_blob_desc* fw)
     // B6″（2026-12-02）：本端 link-up 只是 PHY 视角。对端驱动在链路建立后
     // 还要重编程 RX（秒级窗口），此窗口内发出的帧全丢且无重传。v1 剪枝：
     // online 一次等稳，之后整个生命周期不再判链路。
-    uint32_t settle_waited_ms = 0;
+    u32 settle_waited_ms = 0;
     if (phy_wait_link_stable(kLinkSettleMs, kLinkStableBudgetMs,
                              &settle_waited_ms) != 0) {
         log_line(klog::level::ERROR,

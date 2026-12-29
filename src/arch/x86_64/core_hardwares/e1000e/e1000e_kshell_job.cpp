@@ -14,6 +14,7 @@
  * 模块总览与拆分地图见 `e1000e_kshell_internal.hpp`。
  */
 
+#include "abi/base_types.h"
 #include "e1000e_kshell_internal.hpp"
 
 #include "Scheduler/kthread_abi.h"               // creat_kthread / INVALID_TID
@@ -29,30 +30,30 @@ extern const char* const  kJobFrontendName = "e1000e";  // 前端作业表里的
 
 namespace {
 
-constexpr uint32_t kJobLogBytes = 8192;      // 静态文本环容量（整行入、整行出）
+constexpr u32 kJobLogBytes = 8192;      // 静态文本环容量（整行入、整行出）
 
 /// 静态文本环：单写单读，字节环 + 整行语义。
 struct job_log_t
 {
     spinlock_cpp_t lock;
-    uint32_t       rd   = 0;   // 最老未读字节的环内下标
-    uint32_t       wr   = 0;   // 下一个写入位置（环内下标）
-    uint32_t       used = 0;   // 未读字节数
+    u32       rd   = 0;   // 最老未读字节的环内下标
+    u32       wr   = 0;   // 下一个写入位置（环内下标）
+    u32       used = 0;   // 未读字节数
     char           buf[kJobLogBytes];
 };
 
 job_log_t g_job_log;        // 成员都有初值 → 常量初始化，无 .init_array
-uint32_t  g_job_next_id = 0;
+u32  g_job_next_id = 0;
 
 /// 单设备单作业的状态槽（写者 = shell 线程与作业线程，读者也包括 status）。
 struct job_slot_t
 {
     job_state_t state = job_state_t::idle;
     job_kind_t  kind  = job_kind_t::none;
-    uint32_t    id    = 0;
-    uint64_t    rc    = 0;     // 0 = 成功；非 0 = 失败（loc_code_t）
-    uint32_t    len   = 0;     // 作业参数（hello 等）
-    uint32_t    n     = 0;
+    u32    id    = 0;
+    u64    rc    = 0;     // 0 = 成功；非 0 = 失败（loc_code_t）
+    u32    len   = 0;     // 作业参数（hello 等）
+    u32    n     = 0;
 };
 
 spinlock_cpp_t g_job_lock;
@@ -62,7 +63,7 @@ job_slot_t     g_job;
 // ── 文本环：写侧整行入、读侧整行出 ──────────────────────────────────
 
 /// 追加一整行（含 '\n'）。满时**整行**丢最老的（半行丢弃会让读侧看到半截正文）。
-void job_log_append(const char* body, uint32_t len)
+void job_log_append(const char* body, u32 len)
 {
     if (body == nullptr || len == 0)
         return;
@@ -73,7 +74,7 @@ void job_log_append(const char* body, uint32_t len)
 
     while (g_job_log.used + len > kJobLogBytes && g_job_log.used > 0)
     {
-        uint32_t skip = 0;
+        u32 skip = 0;
         while (skip < g_job_log.used &&
                g_job_log.buf[(g_job_log.rd + skip) % kJobLogBytes] != '\n')
             ++skip;
@@ -83,13 +84,13 @@ void job_log_append(const char* body, uint32_t len)
         g_job_log.used -= skip;
     }
 
-    uint32_t pos = g_job_log.wr;
-    uint32_t src = 0;
-    uint32_t left = len;
+    u32 pos = g_job_log.wr;
+    u32 src = 0;
+    u32 left = len;
     while (left > 0)
     {
-        const uint32_t chunk = (kJobLogBytes - pos < left) ? (kJobLogBytes - pos) : left;
-        for (uint32_t i = 0; i < chunk; ++i)
+        const u32 chunk = (kJobLogBytes - pos < left) ? (kJobLogBytes - pos) : left;
+        for (u32 i = 0; i < chunk; ++i)
             g_job_log.buf[pos + i] = body[src + i];
         pos = (pos + chunk) % kJobLogBytes;
         src  += chunk;
@@ -103,7 +104,7 @@ void job_log_append(const char* body, uint32_t len)
 
 /// 取一行（整行消费，含 '\n'）。返回拷贝到 dst 的字节数；0 = 环空。
 /// 行比 cap 长时截断，但仍然消费整行，并保证最后一个是 '\n'（不粘行）。
-uint32_t job_log_pop_line(char* dst, uint32_t cap)
+u32 job_log_pop_line(char* dst, u32 cap)
 {
     if (dst == nullptr || cap < 2)
         return 0;
@@ -112,14 +113,14 @@ uint32_t job_log_pop_line(char* dst, uint32_t cap)
     if (g_job_log.used == 0)
         return 0;
 
-    uint32_t span = 0;
+    u32 span = 0;
     while (span < g_job_log.used &&
            g_job_log.buf[(g_job_log.rd + span) % kJobLogBytes] != '\n')
         ++span;
-    const uint32_t take = (span < g_job_log.used) ? span + 1u : span;   // 含 '\n'
+    const u32 take = (span < g_job_log.used) ? span + 1u : span;   // 含 '\n'
 
-    uint32_t n = (take < cap - 1u) ? take : cap - 1u;
-    for (uint32_t i = 0; i < n; ++i)
+    u32 n = (take < cap - 1u) ? take : cap - 1u;
+    for (u32 i = 0; i < n; ++i)
         dst[i] = g_job_log.buf[(g_job_log.rd + i) % kJobLogBytes];
     if (n > 0 && dst[n - 1] != '\n')
         dst[n - 1] = '\n';                  // 截断时补换行：一行一条记录，不粘行
@@ -133,16 +134,16 @@ uint32_t job_log_pop_line(char* dst, uint32_t cap)
 namespace {
 
 // ── 作业日志出口：持久环一份 + 静态环一份 ────────────────────────────
-void job_emit(uint8_t level, const char* fmt, va_list ap)
+void job_emit(u8 level, const char* fmt, va_list ap)
 {
     if (fmt == nullptr)
         return;
 
     char body[klog::LOG_LINE_MAX];
-    const uint64_t packed = klog::vprintkv2(fmt, ap, body, (uint32_t)sizeof(body));
-    uint32_t n = static_cast<uint32_t>(packed & 0xFFFFFFFFull);
-    if (n >= static_cast<uint32_t>(sizeof(body)))
-        n = static_cast<uint32_t>(sizeof(body)) - 1u;
+    const u64 packed = klog::vprintkv2(fmt, ap, body, (u32)sizeof(body));
+    u32 n = static_cast<u32>(packed & 0xFFFFFFFFull);
+    if (n >= static_cast<u32>(sizeof(body)))
+        n = static_cast<u32>(sizeof(body)) - 1u;
     body[n] = '\0';
 
     // 顺序：先持久环（真机只认落盘日志），再静态环（shell 线程收割上串口）。
@@ -151,7 +152,7 @@ void job_emit(uint8_t level, const char* fmt, va_list ap)
 }
 
 /// device 侧 `e1000e_log_sink` 的作业实现（PHY 段等逐行日志）。
-void job_log_sink_print(void* ud, uint8_t level, const char* fmt, ...)
+void job_log_sink_print(void* ud, u8 level, const char* fmt, ...)
 {
     (void)ud;
     va_list ap;
@@ -185,8 +186,8 @@ const char* job_state_name(job_state_t s)
 }
 
 /// 作业体自己的行（与设备日志同一个出口，正文格式与命令路径一致）。
-void job_note(uint8_t level, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
-void job_note(uint8_t level, const char* fmt, ...)
+void job_note(u8 level, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+void job_note(u8 level, const char* fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
@@ -217,7 +218,7 @@ bool job_is_pending()
 ///
 /// 环内容**不擦**（保留旧行，只由 `status` 按读游标消费）：新作业沿用同一个环
 /// 与同一个 `rd`，于是「上一次没来得及收割的日志」不会丢，也不会盖掉新的。
-uint32_t job_start(job_kind_t kind, uint32_t len, uint32_t n)
+u32 job_start(job_kind_t kind, u32 len, u32 n)
 {
     spinlock_interrupt_about_guard g(g_job_lock);
     ++g_job_next_id;
@@ -241,7 +242,7 @@ void job_rollback_start()
 
 /// 作业体收尾：先写日志（含 id/kind/rc），再翻状态 —— 于是「state 已翻」时
 /// 那一行一定已经在环里，`status` 不会先看到 done 再补日志。
-void job_finish(job_kind_t kind, uint32_t id, uint64_t rc)
+void job_finish(job_kind_t kind, u32 id, u64 rc)
 {
     job_note(rc == 0 ? klog::level::INFO : klog::level::ERROR,
              "[e1000e] job: %s id=%u kind=%s rc=%lu\n",
@@ -271,20 +272,20 @@ int job_frontend_result(void* ud)
 typedef void* (*job_body_fn)(void*);
 
 /// 起一个 per-job kthread。成功返回 true 并写 out_id；失败回滚为 idle。
-bool job_launch(job_kind_t kind, job_body_fn body, uint32_t len, uint32_t n,
-                uint32_t* out_id, exec_log_slice& out)
+bool job_launch(job_kind_t kind, job_body_fn body, u32 len, u32 n,
+                u32* out_id, exec_log_slice& out)
 {
-    const uint32_t id = job_start(kind, len, n);
+    const u32 id = job_start(kind, len, n);
 
     kthread_creating_package pkg{};
     char thread_name[32];
     klog::format_to(thread_name, sizeof(thread_name), "e1000e_%s", job_kind_name(kind));
-    pkg.func_raw   = (uint64_t)(uintptr_t)body;
+    pkg.func_raw   = (u64)(uintptr_t)body;
     pkg.launch_pid = fast_get_processor_id();
     pkg.name       = thread_name;
 
     int spawn_rc = 0;
-    const uint64_t tid = creat_kthread(&pkg, &spawn_rc);
+    const u64 tid = creat_kthread(&pkg, &spawn_rc);
     if (tid == INVALID_TID || spawn_rc < 0)
     {
         job_rollback_start();

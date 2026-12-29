@@ -22,18 +22,19 @@
 // ⚠️ 跨 ELF 转生：soul 必须带【物理描述】才能交给对方（两边 VA 不同）。
 //    本 TU 只吃 soul.buff 原样；物理化 / VA 重绑由上层薄层负责。
 // ════════════════════════════════════════════════════════════════
+#include "abi/base_types.h"
 #include "kcirclebufflogMgr.h"
 
 namespace
 {
-inline void ring_copy(void* dst, const void* src, uint64_t n)
+inline void ring_copy(void* dst, const void* src, u64 n)
 {
-    uint8_t*       d = (uint8_t*)dst;
-    const uint8_t* s = (const uint8_t*)src;
-    for (uint64_t i = 0; i < n; ++i) d[i] = s[i];
+    u8*       d = (u8*)dst;
+    const u8* s = (const u8*)src;
+    for (u64 i = 0; i < n; ++i) d[i] = s[i];
 }
 
-inline uint64_t align_up8(uint64_t v) { return (v + 7ull) & ~7ull; }
+inline u64 align_up8(u64 v) { return (v + 7ull) & ~7ull; }
 }
 
 // ——— 转生：内容原地完整继承，odometer 随行 ——
@@ -57,15 +58,15 @@ const DmesgRingBuffer_soul* DmesgRingBuffer_v2::get_soul()
 // ts_us 由调用点采样传入（无默认值）：环内【不采样】时间 —— 否则
 // 「批量补写」型调用点（如 commit_slice_to_ring）会把整片记录的时间
 // 统一覆盖成补写时刻，采集地点整体漂移。
-log_record_head_compressed DmesgRingBuffer_v2::record_add(uint16_t len, uint8_t level,
-                                                          uint64_t ts_us)
+log_record_head_compressed DmesgRingBuffer_v2::record_add(u16 len, u8 level,
+                                                          u64 ts_us)
 {
     log_record_head_compressed out{0, 0};
     if (working_soul.buff == nullptr || working_soul.buffSize == 0) return out;
 
     // 1) 记录基址 8B 对齐（假设 buffSize 为 8 的倍数，则换圈后仍对齐）
     working_soul.accumulate_mileage = align_up8(working_soul.accumulate_mileage);
-    uint64_t pos = working_soul.accumulate_mileage % working_soul.buffSize;
+    u64 pos = working_soul.accumulate_mileage % working_soul.buffSize;
 
     // 2) 头放不下 → 绕到尾后圈首
     if (pos + sizeof(log_record_head_t) > working_soul.buffSize)
@@ -75,7 +76,7 @@ log_record_head_compressed DmesgRingBuffer_v2::record_add(uint16_t len, uint8_t 
     }
 
     // 3) 组装并落头
-    uint32_t seq = (uint32_t)(working_soul.accumulate_record_count + 1);
+    u32 seq = (u32)(working_soul.accumulate_record_count + 1);
 
     log_record_head_t head;
     head.len        = len;
@@ -85,7 +86,7 @@ log_record_head_compressed DmesgRingBuffer_v2::record_add(uint16_t len, uint8_t 
     head.ts_us      = ts_us;
     head.magic2     = LOG_REC_MAGIC2;
 
-    ring_copy((uint8_t*)working_soul.buff + pos, &head, sizeof(head));
+    ring_copy((u8*)working_soul.buff + pos, &head, sizeof(head));
     working_soul.accumulate_mileage      += sizeof(log_record_head_t);
     working_soul.accumulate_record_count += 1;
 
@@ -96,29 +97,29 @@ log_record_head_compressed DmesgRingBuffer_v2::record_add(uint16_t len, uint8_t 
 
 // ——— putsk：从当前写点落 body ——
 // 语义：越尾则分两段拷贝（环绕）；len 超过整环则保留末尾 buffSize 字节；mileage += 实写字节。
-void DmesgRingBuffer_v2::putsk(char* str, uint16_t len_in_bytes)
+void DmesgRingBuffer_v2::putsk(char* str, u16 len_in_bytes)
 {
     if (str == nullptr || len_in_bytes == 0) return;
     if (working_soul.buff == nullptr || working_soul.buffSize == 0) return;
 
-    uint64_t n = len_in_bytes;
+    u64 n = len_in_bytes;
     if (n > working_soul.buffSize)
     {
         str += (n - working_soul.buffSize);
         n = working_soul.buffSize;
     }
 
-    uint64_t pos       = working_soul.accumulate_mileage % working_soul.buffSize;
-    uint64_t remaining = working_soul.buffSize - pos;
+    u64 pos       = working_soul.accumulate_mileage % working_soul.buffSize;
+    u64 remaining = working_soul.buffSize - pos;
 
     if (n <= remaining)
     {
-        ring_copy((uint8_t*)working_soul.buff + pos, str, n);
+        ring_copy((u8*)working_soul.buff + pos, str, n);
     }
     else
     {
-        ring_copy((uint8_t*)working_soul.buff + pos, str, remaining);
-        ring_copy((uint8_t*)working_soul.buff, str + remaining, n - remaining);
+        ring_copy((u8*)working_soul.buff + pos, str, remaining);
+        ring_copy((u8*)working_soul.buff, str + remaining, n - remaining);
     }
     working_soul.accumulate_mileage += n;
 }
@@ -129,7 +130,7 @@ void DmesgRingBuffer_v2::putsk(char* str, uint16_t len_in_bytes)
 // 另一个写者插进来 —— 环结构当场坏账。所有普通写者走这里，锁范围正好覆盖
 // 「头 + body」，不包含任何 I/O / 格式化。
 log_record_head_compressed DmesgRingBuffer_v2::write_record(
-    const char* body, uint16_t len, uint8_t level, uint64_t ts_us)
+    const char* body, u16 len, u8 level, u64 ts_us)
 {
     // 头与 body 必须同生同灭：body 为空时宁可不写头，避免留下 len>0 的
     // 半条记录（读侧会把它当成完整记录去解析，等于制造垃圾）。
@@ -145,26 +146,26 @@ log_record_head_compressed DmesgRingBuffer_v2::write_record(
 // 返回的拷贝是「从最老有效字节到 mileage 写点」的连续流，等价于把环
 // 逆着回绕点剪开铺平。buff_size / mileage / records 与拷贝出自同一临界区，
 // 后续渲染（文本或二进制头）全部以这份快照为准，不再回头看活环。
-bool DmesgRingBuffer_v2::snapshot_valid(void* dst, uint64_t cap,
+bool DmesgRingBuffer_v2::snapshot_valid(void* dst, u64 cap,
                                         DmesgRing_snapshot* out)
 {
     if (dst == nullptr || out == nullptr) return false;
 
     spinlock_interrupt_about_guard g(lock);
 
-    const uint64_t size = working_soul.buffSize;
+    const u64 size = working_soul.buffSize;
     if (working_soul.buff == nullptr || size == 0) return false;
 
-    const uint64_t mileage = working_soul.accumulate_mileage;
-    const uint64_t valid   = (mileage < size) ? mileage : size;
+    const u64 mileage = working_soul.accumulate_mileage;
+    const u64 valid   = (mileage < size) ? mileage : size;
     if (valid > cap) return false;            // 调用方缓冲不够：宁可报错，不截断
 
-    const uint8_t* base  = static_cast<const uint8_t*>(working_soul.buff);
-    const uint64_t start = mileage - valid;
-    const uint64_t spos  = start % size;
-    const uint64_t first = (size - spos < valid) ? (size - spos) : valid;
+    const u8* base  = static_cast<const u8*>(working_soul.buff);
+    const u64 start = mileage - valid;
+    const u64 spos  = start % size;
+    const u64 first = (size - spos < valid) ? (size - spos) : valid;
 
-    uint8_t* d = static_cast<uint8_t*>(dst);
+    u8* d = static_cast<u8*>(dst);
     if (first != 0)
     {
         ring_copy(d, base + spos, first);

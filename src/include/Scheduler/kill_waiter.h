@@ -17,11 +17,11 @@
  * ════════════════════════════════════════════════════════════════════════ */
 #pragma once
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 struct task;
 
-enum class kill_wait_reg : uint8_t {
+enum class kill_wait_reg : u8 {
     registered   = 0,   // 已登记；调用方随后阻塞自己
     already_dead = 1,   // 目标已 zombie/dead，无需等待
     busy         = 2,   // 已有等待者（v1 单等待者）

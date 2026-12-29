@@ -38,7 +38,7 @@
  *   窗口、CPU 拓扑。完整性靠流程而不是摘要：note 最后写，有效 note = 完成；
  *   截断由 phdr 的 p_filesz vs 文件尺寸直接判定。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "memory/memory_base.h"
 #include "abi/sparrowos_vmcore.h"   // SparrowOS_note_struct_t（盘上格式，宿主工具同源）
 #include "util/wall_clock.h"        // wall_clock_point_t（秒 + 纳秒，跨子系统同源）
@@ -67,7 +67,7 @@ using fmd_time_fn = void (*)(fmd_time_point_t* out);
 
 struct fullmemdump_info_t {
     phymem_segment*   pure_view;    ///< 纯净物理内存视图（Init 后不可变）
-    uint64_t          segs_count;   ///< 视图条目数
+    u64          segs_count;   ///< 视图条目数
     const char*       dir_path;     ///< 只接受 NULL/""/"/"（trimmed 无 mkdir）
     char*             name;         ///< 非空 = 指定名（≤40B）；空 = 函数合成
     const char*       name_prefix;  ///< name 为空时的前缀（null/空 → "memdump"）
@@ -85,7 +85,7 @@ struct fullmemdump_info_t {
     vaddr_t           phyaddr_access_window_base; ///< PA→VA 基址（三世界各自的主窗口）
     ravenfs_entity_t* fs;           ///< 已挂载卷（借入；函数不析构）
     const void*       notes;        ///< 可选：已拼好的 ELF note 字节流
-    uint64_t          notes_bytes;  ///< notes 字节数（0 = 不带调用方 notes）
+    u64          notes_bytes;  ///< notes 字节数（0 = 不带调用方 notes）
     fmd_time_fn       time_fn;      ///< 唯一时间入口（null → 时间字段置 0）
     SparrowOS_note_struct_t* os_note; ///< 调用方预填静态部分；时间/字节数由本函数回填
 
@@ -97,26 +97,26 @@ struct fullmemdump_info_t {
     void (*log_line)(void* ctx, const char* line);
     void* log_ctx;
     /// 数据段写进度的低频心跳（每个 1 MiB 分片一次）。null = 不报告。
-    void (*progress)(void* ctx, uint64_t done, uint64_t total);
+    void (*progress)(void* ctx, u64 done, u64 total);
     void* progress_ctx;
     /// 非 null 时每个 1 MiB 分片前读一次；非 0 → 收尾并返回 -RC_ERR_STATE
     /// （文件已 close+sync，note 未写 = 不算完成；调用方按自己的 stop 旗标判 cancelled）。
-    const uint64_t* stop;
+    const u64* stop;
 };
 
 /// 段筛选 + 总额测量（与 fullmemdump 内部同一判据，给"写盘前空间闸门"用）。
 struct fullmemdump_measure_t {
-    uint32_t segs;          ///< 实际会写出的 PT_LOAD 数
-    uint64_t data_bytes;    ///< Σ 可 dump 段字节（= note.all_dump_bytes_count）
-    uint64_t top;           ///< 段表最大物理终点
-    uint64_t skipped;       ///< 视图里被跳过（非 RAM / 空段）的条目数
+    u32 segs;          ///< 实际会写出的 PT_LOAD 数
+    u64 data_bytes;    ///< Σ 可 dump 段字节（= note.all_dump_bytes_count）
+    u64 top;           ///< 段表最大物理终点
+    u64 skipped;       ///< 视图里被跳过（非 RAM / 空段）的条目数
 };
 
 /**
  * 只做段筛选与计数，不碰盘、不分配。纯函数，可在任何世界调用。
  * 判据与 fullmemdump() 共用 mem_type_is_dumpable_ram()，不得另立标准。
  */
-void fullmemdump_measure(const phymem_segment* view, uint64_t count,
+void fullmemdump_measure(const phymem_segment* view, u64 count,
                          fullmemdump_measure_t* out);
 
 int fullmemdump(fullmemdump_info_t* pkt);

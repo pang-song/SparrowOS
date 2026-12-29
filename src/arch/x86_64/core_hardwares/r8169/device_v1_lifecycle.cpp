@@ -43,6 +43,7 @@
  *   设备状态。
  */
 
+#include "abi/base_types.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_device_v1.hpp"
 
 #include <cstdarg>
@@ -62,29 +63,29 @@ namespace rbits = r8169_abi::bits;
 namespace rdev = r8169_abi::device;
 
 // ── 身份门禁（本跳唯一放行：LpVice 上的 RTL8168H）──────────────────
-constexpr uint16_t kAcceptedDevice = 0x8168;
-constexpr uint32_t kAcceptedXid    = 0x541;
+constexpr u16 kAcceptedDevice = 0x8168;
+constexpr u32 kAcceptedXid    = 0x541;
 constexpr rdev::mac_version kAcceptedMac = rdev::RTL_GIGA_MAC_VER_46;
 
 // ── 寄存器窗口下限 ────────────────────────────────────────────────
 // 本跳用到的最高偏移是 MaxTxPacketSize(0xec)；0x100 是“至少能把标准寄存器
 // 区读全”的下限，与老 r8169 kernel_locate 的判据一致。
-constexpr uint64_t kMinBarBytes = 0x100;
+constexpr u64 kMinBarBytes = 0x100;
 
 // ── 内部复位时序（沿用老 controller::hw_reset 的实测预算）──────────
 // 置位后先等 100 µs 再开始轮询；100 轮 × 100 µs 上限；超时不重试。
-constexpr uint32_t kResetSettleUs       = 100;
-constexpr uint32_t kResetPollCount      = 100;
-constexpr uint32_t kResetPollIntervalUs = 100;
+constexpr u32 kResetSettleUs       = 100;
+constexpr u32 kResetPollCount      = 100;
+constexpr u32 kResetPollIntervalUs = 100;
 
 // ── PCI Status.Capabilities List（bit 4）───────────────────────────
-constexpr uint16_t kStatusCapList = 0x0010;
+constexpr u16 kStatusCapList = 0x0010;
 
 /**
  * 家族门禁：只认 `0x10ec:0x8168` + XID `0x541`（RTL8168H / VER_46）。
  * 参数全部来自只读探测，本函数不碰硬件。
  */
-bool gate_accepts(uint16_t vendor, uint16_t device, uint32_t xid,
+bool gate_accepts(u16 vendor, u16 device, u32 xid,
                   rdev::mac_version mac)
 {
     return vendor == rdev::REALTEK_VENDOR_ID &&
@@ -153,9 +154,9 @@ r8169_device_v1_t::r8169_device_v1_t(const pcie_cfg::bdf_t& bdf)
     TX.next_to_clean = 0;
     TX.free_slots = 0;
     TX.flying_slots.enable(TX.flying_slots_raw_map, tx_desc_count);
-    for (uint32_t w = 0; w < 4; ++w)
+    for (u32 w = 0; w < 4; ++w)
         TX.flying_slots_raw_map[w] = 0;
-    for (uint16_t i = 0; i < tx_desc_count; ++i) {
+    for (u16 i = 0; i < tx_desc_count; ++i) {
         TX.batch_last_slot[i] = 0;
         TX.block_tokens[i] = token_none;
         TX.slot_generation[i] = slot_generation_init;
@@ -178,23 +179,23 @@ r8169_device_v1_t::r8169_device_v1_t(const pcie_cfg::bdf_t& bdf)
 // 观测
 // ════════════════════════════════════════════════════════════════
 
-bool r8169_device_v1_t::station_mac(uint8_t out[6]) const
+bool r8169_device_v1_t::station_mac(u8 out[6]) const
 {
     if (out == nullptr || !mac_valid_)
         return false;
-    for (uint32_t i = 0; i < 6; ++i)
+    for (u32 i = 0; i < 6; ++i)
         out[i] = mac_[i];
     return true;
 }
 
-void r8169_device_v1_t::log_line(uint8_t level, const char* fmt, ...)
+void r8169_device_v1_t::log_line(u8 level, const char* fmt, ...)
 {
     char buf[klog::LOG_LINE_MAX];
 
     // 统一前缀放在实现侧：调用点只写正文，避免每个 TU 各抄一份前缀、
     // 迟早出现三种拼写。
     constexpr char kPrefix[] = "[r8169] ";
-    uint32_t used = 0;
+    u32 used = 0;
     while (kPrefix[used] != '\0' && used + 1u < sizeof buf) {
         buf[used] = kPrefix[used];
         ++used;
@@ -203,7 +204,7 @@ void r8169_device_v1_t::log_line(uint8_t level, const char* fmt, ...)
     va_list ap;
     va_start(ap, fmt);
     (void)klog::vprintkv2(fmt, ap, buf + used,
-                          static_cast<uint32_t>(sizeof buf - used));
+                          static_cast<u32>(sizeof buf - used));
     va_end(ap);
 
     if (log_sink_.print != nullptr)
@@ -216,19 +217,19 @@ void r8169_device_v1_t::log_line(uint8_t level, const char* fmt, ...)
 // PCI 配置空间 / 能力链
 // ════════════════════════════════════════════════════════════════
 
-uint8_t r8169_device_v1_t::find_capability(uint8_t cap_id) const
+u8 r8169_device_v1_t::find_capability(u8 cap_id) const
 {
-    const uint16_t status = pcie_cfg::read16(bdf_, regs::pci_cfg::STATUS);
+    const u16 status = pcie_cfg::read16(bdf_, regs::pci_cfg::STATUS);
     if ((status & kStatusCapList) == 0)
         return 0;
 
-    uint8_t ptr = static_cast<uint8_t>(
+    u8 ptr = static_cast<u8>(
         pcie_cfg::read8(bdf_, regs::pci_cfg::CAP_PTR) & 0xFCu);
-    for (uint32_t hop = 0; ptr != 0 && hop < 48u; ++hop) {
+    for (u32 hop = 0; ptr != 0 && hop < 48u; ++hop) {
         if (pcie_cfg::read8(bdf_, ptr) == cap_id)
             return ptr;
-        ptr = static_cast<uint8_t>(
-            pcie_cfg::read8(bdf_, static_cast<uint16_t>(ptr + 1u)) & 0xFCu);
+        ptr = static_cast<u8>(
+            pcie_cfg::read8(bdf_, static_cast<u16>(ptr + 1u)) & 0xFCu);
     }
     return 0;
 }
@@ -250,11 +251,11 @@ loc_code_t r8169_device_v1_t::identify(pcie_type0::result* bars)
     revision_  = pcie_cfg::read8(bdf_, regs::pci_cfg::REVISION_ID);
 
     // ECAM 页（global_container 必须已就绪）。只当临时句柄用，不长期缓存。
-    uint64_t cfg_va = 0;
+    u64 cfg_va = 0;
     if (!pcie_cfg::lookup(bdf_, &cfg_va) || cfg_va == 0)
         return SRC_LOC();
 
-    auto* cfg = reinterpret_cast<volatile uint8_t*>(
+    auto* cfg = reinterpret_cast<volatile u8*>(
         static_cast<uintptr_t>(cfg_va));
     if (pcie_type0::probe(cfg, bars) != 0)
         return SRC_LOC();                    // probe 内部已恢复 Command
@@ -262,9 +263,9 @@ loc_code_t r8169_device_v1_t::identify(pcie_type0::result* bars)
 }
 
 loc_code_t r8169_device_v1_t::map_mem_bar(const pcie_type0::result& bars,
-                                          uint8_t idx,
+                                          u8 idx,
                                           vm_interval* mapped_out,
-                                          volatile uint8_t** regs_out)
+                                          volatile u8** regs_out)
 {
     if (mapped_out == nullptr || regs_out == nullptr || idx >= 6u)
         return SRC_LOC();
@@ -276,9 +277,9 @@ loc_code_t r8169_device_v1_t::map_mem_bar(const pcie_type0::result& bars,
         b.kind != pcie_type0::bar_kind::mem64)
         return SRC_LOC();
 
-    const uint64_t pa_lo = b.base & ~0xFFFull;
-    const uint64_t delta = b.base - pa_lo;
-    const uint64_t npages = (delta + b.size + 0xFFFull) >> 12;
+    const u64 pa_lo = b.base & ~0xFFFull;
+    const u64 delta = b.base - pa_lo;
+    const u64 npages = (delta + b.size + 0xFFFull) >> 12;
 
     vm_interval iv = {};
     iv.vpn    = 0;                    // 0 = 内核 VA 分配器选窗
@@ -298,12 +299,12 @@ loc_code_t r8169_device_v1_t::map_mem_bar(const pcie_type0::result& bars,
     bar_index_ = idx;
     bar_pa_    = b.base;
     bar_bytes_ = b.size;
-    *regs_out  = reinterpret_cast<volatile uint8_t*>(
+    *regs_out  = reinterpret_cast<volatile u8*>(
                      static_cast<uintptr_t>(vbase + delta));
 
     // unmap 必须用分配器实际选定的 vpn，而不是我们传进去的 0。
     vm_interval mapped = {};
-    mapped.vpn    = static_cast<uint64_t>(vbase) >> 12;
+    mapped.vpn    = static_cast<u64>(vbase) >> 12;
     mapped.ppn    = pa_lo >> 12;
     mapped.npages = npages;
     mapped.access = KSPACE_RW_UC_ACCESS;
@@ -323,8 +324,8 @@ loc_code_t r8169_device_v1_t::locate()
 
     // Memory 解码：映射 + 读 TxConfig 只需要 MEM。BusMaster 不在这里开 ——
     // 它要等身份门禁通过后由 online() 置起，避免被拒的身份留下开着的 DMA。
-    const uint16_t cmd = pcie_cfg::read16(bdf_, regs::pci_cfg::COMMAND);
-    const uint16_t want = static_cast<uint16_t>(
+    const u16 cmd = pcie_cfg::read16(bdf_, regs::pci_cfg::COMMAND);
+    const u16 want = static_cast<u16>(
         cmd | regs::PCI_COMMAND_MEMORY);
     if (want != cmd) {
         if (!pcie_cfg::write16(bdf_, regs::pci_cfg::COMMAND, want))
@@ -336,7 +337,7 @@ loc_code_t r8169_device_v1_t::locate()
     // 第一个 valid && assigned 的内存 BAR；不硬编码 BAR0。
     if (bars.first_mem < 0 || bars.first_mem >= 6)
         return SRC_LOC();
-    if (map_mem_bar(bars, static_cast<uint8_t>(bars.first_mem),
+    if (map_mem_bar(bars, static_cast<u8>(bars.first_mem),
                     &bar_map_, &regs_) != 0)
         return SRC_LOC();
 
@@ -389,7 +390,7 @@ loc_code_t r8169_device_v1_t::locate()
 // 内部复位 / 静默
 // ════════════════════════════════════════════════════════════════
 
-loc_code_t r8169_device_v1_t::hw_reset(uint32_t* polls_used)
+loc_code_t r8169_device_v1_t::hw_reset(u32* polls_used)
 {
     if (regs_ == nullptr)
         return SRC_LOC();
@@ -398,12 +399,12 @@ loc_code_t r8169_device_v1_t::hw_reset(uint32_t* polls_used)
         *polls_used = 0;
 
     // 整写 CmdReset：复位的语义就是“全部停下”，不保留 RxEnb/TxEnb。
-    write_reg8(regs::ChipCmd, static_cast<uint8_t>(rbits::CmdReset));
+    write_reg8(regs::ChipCmd, static_cast<u8>(rbits::CmdReset));
     ktime::microsecond_polling(kResetSettleUs);
 
-    uint8_t last = 0;
-    uint32_t polls = 0;
-    for (uint32_t i = 0; i < kResetPollCount; ++i) {
+    u8 last = 0;
+    u32 polls = 0;
+    for (u32 i = 0; i < kResetPollCount; ++i) {
         last = read_reg8(regs::ChipCmd);
         ++polls;
         if ((last & rbits::CmdReset) == 0) {
@@ -432,16 +433,16 @@ loc_code_t r8169_device_v1_t::zero_ring_registers()
         return SRC_LOC();
 
     // 三组环基址：TX / RX / tally。复位不清它们（真机已证），必须显式零化。
-    const uint32_t ring_regs[6] = {
+    const u32 ring_regs[6] = {
         regs::TxDescStartAddrLow,  regs::TxDescStartAddrHigh,
         regs::RxDescAddrLow,       regs::RxDescAddrHigh,
         regs::CounterAddrLow,      regs::CounterAddrHigh,
     };
-    for (uint32_t off : ring_regs)
+    for (u32 off : ring_regs)
         write_reg(off, 0);
     flush_mmio();
 
-    for (uint32_t off : ring_regs) {
+    for (u32 off : ring_regs) {
         if (read_reg(off) != 0) {
             stats_.quiesce_zero_verified = false;
             log_line(klog::level::ERROR,
@@ -456,14 +457,14 @@ loc_code_t r8169_device_v1_t::zero_ring_registers()
     return 0;
 }
 
-loc_code_t r8169_device_v1_t::quiesce(uint32_t* polls_used)
+loc_code_t r8169_device_v1_t::quiesce(u32* polls_used)
 {
     if (regs_ == nullptr)
         return SRC_LOC();
 
     // ① 关中断并清残留：IntrStatus 是 W1C（写 1 清），读不清。
     write_reg16(regs::IntrMask, 0);
-    const uint16_t pending = read_reg16(regs::IntrStatus);
+    const u16 pending = read_reg16(regs::IntrStatus);
     if (pending != 0)
         write_reg16(regs::IntrStatus, pending);
 
@@ -506,25 +507,25 @@ loc_code_t r8169_device_v1_t::hw_init_8168g()
     // ① 先打开 RXDV gate（Linux rtl_enable_rxdvgate），再停 TX/RX。
     write_reg(regs::MISC, read_reg(regs::MISC) | rbits::RXDV_GATED_EN);
     write_reg8(regs::ChipCmd,
-               static_cast<uint8_t>(read_reg8(regs::ChipCmd) &
-                                    static_cast<uint8_t>(
+               static_cast<u8>(read_reg8(regs::ChipCmd) &
+                                    static_cast<u8>(
                                         ~(rbits::CmdTxEnb | rbits::CmdRxEnb))));
     flush_mmio();
     kthread_sleep_hres(1000);   // Linux msleep(1)
 
     // ② 清 MCU.NOW_IS_OOB。
     write_reg8(regs::MCU,
-               static_cast<uint8_t>(read_reg8(regs::MCU) & ~rbits::NOW_IS_OOB));
+               static_cast<u8>(read_reg8(regs::MCU) & ~rbits::NOW_IS_OOB));
 
     // ③ 0xe8de 两次握手，每次都要等 link-list share FIFO ready。
     (void)mac_ocp_modify(0xe8de, 1u << 14, 0u);
-    for (uint32_t i = 0; i < 100u; ++i) {
+    for (u32 i = 0; i < 100u; ++i) {
         if ((read_reg8(regs::MCU) & rbits::LINK_LIST_RDY) != 0)
             break;
         ktime::microsecond_polling(42);
     }
     (void)mac_ocp_modify(0xe8de, 0u, 1u << 15);
-    for (uint32_t i = 0; i < 100u; ++i) {
+    for (u32 i = 0; i < 100u; ++i) {
         if ((read_reg8(regs::MCU) & rbits::LINK_LIST_RDY) != 0)
             break;
         ktime::microsecond_polling(42);
@@ -557,21 +558,21 @@ loc_code_t r8169_device_v1_t::hw_init_8168g()
 void r8169_device_v1_t::raise_max_read_req()
 {
     // PCI_CAP_ID_EXP = 0x10；DevCtl 在能力结构 +0x08（16 位）。
-    constexpr uint8_t kPcieCapId = 0x10u;
-    constexpr uint16_t kDevCtlOff = 0x08u;
-    constexpr uint16_t kMrrsShift = 12u;
-    constexpr uint16_t kMrrs4096  = 5u;    // 编码 5 = 4096 B
+    constexpr u8 kPcieCapId = 0x10u;
+    constexpr u16 kDevCtlOff = 0x08u;
+    constexpr u16 kMrrsShift = 12u;
+    constexpr u16 kMrrs4096  = 5u;    // 编码 5 = 4096 B
 
-    const uint8_t cap = find_capability(kPcieCapId);
+    const u8 cap = find_capability(kPcieCapId);
     if (cap == 0u) {
         log_line(klog::level::WARNING,
                  "pcie: no PCIe capability; skip MaxReadReq raise");
         return;
     }
 
-    const uint16_t off = static_cast<uint16_t>(cap + kDevCtlOff);
-    const uint16_t before = pcie_cfg::read16(bdf_, off);
-    const uint16_t want = static_cast<uint16_t>(
+    const u16 off = static_cast<u16>(cap + kDevCtlOff);
+    const u16 before = pcie_cfg::read16(bdf_, off);
+    const u16 want = static_cast<u16>(
         (before & ~(0x7u << kMrrsShift)) | (kMrrs4096 << kMrrsShift));
 
     if (want != before &&
@@ -582,10 +583,10 @@ void r8169_device_v1_t::raise_max_read_req()
         return;
     }
 
-    const uint16_t after = pcie_cfg::read16(bdf_, off);
+    const u16 after = pcie_cfg::read16(bdf_, off);
     // MRRS[14:12] 与 MaxPayload[7:5] 的编码都是 128 B << n。
-    const uint32_t mrrs_b = 128u << ((after >> kMrrsShift) & 0x7u);
-    const uint32_t mps_b  = 128u << ((after >> 5) & 0x7u);
+    const u32 mrrs_b = 128u << ((after >> kMrrsShift) & 0x7u);
+    const u32 mps_b  = 128u << ((after >> 5) & 0x7u);
     log_line(klog::level::INFO,
              "pcie: DevCtl 0x%04x -> 0x%04x (MaxReadReq=%lu B, MaxPayload=%lu B)",
              static_cast<unsigned>(before), static_cast<unsigned>(after),
@@ -648,8 +649,8 @@ loc_code_t r8169_device_v1_t::online(const r8169_blob_desc* fw)
     }
 
     // ③' DMA 前提：Memory | BusMaster（RMW，不覆盖其它位）。门禁通过后才置。
-    const uint16_t cmd = pcie_cfg::read16(bdf_, regs::pci_cfg::COMMAND);
-    const uint16_t want = static_cast<uint16_t>(
+    const u16 cmd = pcie_cfg::read16(bdf_, regs::pci_cfg::COMMAND);
+    const u16 want = static_cast<u16>(
         cmd | regs::PCI_COMMAND_MEMORY | regs::PCI_COMMAND_MASTER);
     if (want != cmd) {
         if (!pcie_cfg::write16(bdf_, regs::pci_cfg::COMMAND, want)) {
@@ -675,7 +676,7 @@ loc_code_t r8169_device_v1_t::online(const r8169_blob_desc* fw)
     }
 
     // ④ 第一次静默：清掉固件/PXE 可能留下的别人的环。
-    uint32_t polls = 0;
+    u32 polls = 0;
     if (quiesce(&polls) != 0) {
         phase_ = phase_t::failed;
         return SRC_LOC();
@@ -771,7 +772,7 @@ loc_code_t r8169_device_v1_t::offline()
     } else {
         // phy_ready / failed：没有环，但同样要停 MAC、清中断、零化寄存器。
         write_reg16(regs::IntrMask, 0);
-        const uint16_t pending = read_reg16(regs::IntrStatus);
+        const u16 pending = read_reg16(regs::IntrStatus);
         if (pending != 0)
             write_reg16(regs::IntrStatus, pending);
         write_reg8(regs::ChipCmd, 0);

@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "KImage_Introspection.h"
 #include "abi/asset_names.h"
 #include "boot/asset_view.h"
@@ -25,9 +26,9 @@ void print_kernel_identity(const kernel_identity_t& id)
 {
     char hex[2 * KERNEL_BUILD_ID_MAX + 1];
     static const char k_digits[] = "0123456789abcdef";
-    const uint32_t n = (id.build_id_len > KERNEL_BUILD_ID_MAX) ? KERNEL_BUILD_ID_MAX
+    const u32 n = (id.build_id_len > KERNEL_BUILD_ID_MAX) ? KERNEL_BUILD_ID_MAX
                                                                : id.build_id_len;
-    for (uint32_t i = 0; i < n; ++i) {
+    for (u32 i = 0; i < n; ++i) {
         hex[2 * i]     = k_digits[(id.build_id[i] >> 4) & 0xF];
         hex[2 * i + 1] = k_digits[id.build_id[i] & 0xF];
     }

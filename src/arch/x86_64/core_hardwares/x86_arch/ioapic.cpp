@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "arch/x86_64/core_hardwares/ioapic.h"
 #include "arch/x86_64/core_hardwares/DMAR.h"
 #include "memory/AddresSpace.h"
@@ -11,7 +12,7 @@
 #define MEMORY_BARRIER() asm volatile("mfence" ::: "memory")
 #define MMIO_BARRIER() asm volatile("sfence" ::: "memory")  // 写屏障
 ioapic_driver *main_router;
-uint32_t legacy_rotate_interrupt_alloc_id;
+u32 legacy_rotate_interrupt_alloc_id;
 ioapic_driver::ioapic_driver(APICtb_analyzed_structures::io_apic_structure *entry)
 {
     ioapic_regs_interval.ppn=entry->regbase_addr>>12;
@@ -41,15 +42,15 @@ ioapic_driver::ioapic_driver(APICtb_analyzed_structures::io_apic_structure *entr
     
     // 读取并打印版本信息
     head->select_reg = 0x01;  // 选择版本寄存器
-    uint32_t version_info = head->window_reg;
-    uint8_t version = version_info & 0xFF;  // 低8位是版本号
-    uint8_t max_redirection_entries = ((version_info >> 16) & 0xFF) + 1;  // 高16-23位是最大条目数（需要+1）
+    u32 version_info = head->window_reg;
+    u8 version = version_info & 0xFF;  // 低8位是版本号
+    u8 max_redirection_entries = ((version_info >> 16) & 0xFF) + 1;  // 高16-23位是最大条目数（需要+1）
     max_rte_num=max_redirection_entries;
     init_printk("[IOAPIC] Initialized - ID: %u, Version: %u, Max Redirection Entries: %u",
                 (unsigned)ioapic_id, (unsigned)version, (unsigned)max_redirection_entries);
     
     // 屏蔽所有中断管脚
-    for(uint8_t i = 0; i < max_redirection_entries; i++) {
+    for(u8 i = 0; i < max_redirection_entries; i++) {
         head->select_reg = 0x10 + (i * 2);  // 选择重定向表条目（低32位）
         head->window_reg = 0x00010000;  // 设置 Mask 位（bit 16），其他位清零
         // 高32位保持为0（默认目标 LAPIC ID 为 0，delivery mode 为 Fixed）
@@ -58,39 +59,39 @@ ioapic_driver::ioapic_driver(APICtb_analyzed_structures::io_apic_structure *entr
     init_printk("[IOAPIC] All %u interrupt pins masked", (unsigned)max_redirection_entries);
 }
 
-uint64_t ioapic_driver::get_rte_raw(uint8_t rte)
+u64 ioapic_driver::get_rte_raw(u8 rte)
 {
     // 边界检查
     if(rte >= max_rte_num) {
         pr_warn("[WARN] IOAPIC: get_rte_raw - RTE index %u exceeds max %u\n",
-                (uint32_t)rte, (uint32_t)max_rte_num);
+                (u32)rte, (u32)max_rte_num);
         return 0;
     }
     
     // 读取低32位
     head->select_reg = 0x10 + (rte * 2);  // RTE 起始索引为 0x10，每个 RTE 占 2 个寄存器
-    uint32_t low = head->window_reg;
+    u32 low = head->window_reg;
     
     // 读取高32位
     head->select_reg = 0x10 + (rte * 2) + 1;
-    uint32_t high = head->window_reg;
+    u32 high = head->window_reg;
     
     // 组合成 64 位值
-    return static_cast<uint64_t>(low) | (static_cast<uint64_t>(high) << 32);
+    return static_cast<u64>(low) | (static_cast<u64>(high) << 32);
 }
 
-void ioapic_driver::set_rte_raw(uint8_t rte, uint64_t value)
+void ioapic_driver::set_rte_raw(u8 rte, u64 value)
 {
     // 边界检查
     if(rte >= max_rte_num) {
         pr_warn("[WARN] IOAPIC: set_rte_raw - RTE index %u exceeds max %u\n",
-                (uint32_t)rte, (uint32_t)max_rte_num);
+                (u32)rte, (u32)max_rte_num);
         return;
     }
     
     // 分离高低32位
-    uint32_t low = static_cast<uint32_t>(value & 0xFFFFFFFF);
-    uint32_t high = static_cast<uint32_t>((value >> 32) & 0xFFFFFFFF);
+    u32 low = static_cast<u32>(value & 0xFFFFFFFF);
+    u32 high = static_cast<u32>((value >> 32) & 0xFFFFFFFF);
     
     // 写入高32位（先写高位，再写低位，确保原子性）
     head->select_reg = 0x10 + (rte * 2) + 1;
@@ -100,14 +101,14 @@ void ioapic_driver::set_rte_raw(uint8_t rte, uint64_t value)
     head->select_reg = 0x10 + (rte * 2);
     head->window_reg = low;
 }
-int ioapic_driver::irq_unregist(uint8_t rte)
+int ioapic_driver::irq_unregist(u8 rte)
 {
     if(rte>=max_rte_num)
         return -EINVAL;
     set_rte_raw(rte, 0x10000);
     return 0;
 }
-int ioapic_driver::irq_regist(uint8_t rte, compact_flag flag)
+int ioapic_driver::irq_regist(u8 rte, compact_flag flag)
 {
     if(rte>=max_rte_num)
         return -EINVAL;

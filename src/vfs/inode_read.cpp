@@ -6,20 +6,21 @@
  * 本文件**没有任何 klog 输出**。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include "abi/base_types.h"
 #include <cerrno>
 #include "vfs/inode_read.h"
 
 #include "vfs/inode.h"
 #include "abi/usercall_abi.h"   /* EINVAL / EFBIG */
 
-int64_t vfs_inode_read_kernel(inode_t* ino, uint64_t off,
-                              void* kbuf, uint64_t len)
+i64 vfs_inode_read_kernel(inode_t* ino, u64 off,
+                              void* kbuf, u64 len)
 {
     if (!ino || !ino->i_op || !ino->i_op->read_kernel) {
-        return -static_cast<int64_t>(EINVAL);
+        return -static_cast<i64>(EINVAL);
     }
     if (len == 0) return 0;      /* kbuf 可空：0 字节读是合法空操作 */
-    if (!kbuf) return -static_cast<int64_t>(EINVAL);
-    if (off > ~0ull - len) return -static_cast<int64_t>(EFBIG);
+    if (!kbuf) return -static_cast<i64>(EINVAL);
+    if (off > ~0ull - len) return -static_cast<i64>(EFBIG);
     return ino->i_op->read_kernel(ino, off, kbuf, len);
 }

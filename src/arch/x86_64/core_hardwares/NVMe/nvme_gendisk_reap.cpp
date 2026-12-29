@@ -17,6 +17,7 @@
  * 至少有一片结案」。现在等待位是每 cid 单槽，完成哪条只醒等那条的人；
  * 重判循环仍保留为防御，调用方（gendisk::pump）照旧全量 try_reap 后重判。
  */
+#include "abi/base_types.h"
 #include "nvme_gendisk.h"
 #include <util/OS_utils.h>            // memmove
 #include <Scheduler/kthread_abi.h>    // block_if_equal_slot
@@ -26,11 +27,11 @@
 namespace {
 
 /// cid → (qid, slot)。返回 false 表示句柄不合法（不属于任何本控制器的 SQ）。
-bool split_cid(uint32_t cid, uint16_t& qid, uint16_t& slot)
+bool split_cid(u32 cid, u16& qid, u16& slot)
 {
     if (cid == kblk::CID_INVALID) return false;
-    qid  = (uint16_t)(cid >> 16);
-    slot = (uint16_t)(cid & 0xFFFFu);
+    qid  = (u16)(cid >> 16);
+    slot = (u16)(cid & 0xFFFFu);
     return true;
 }
 
@@ -39,8 +40,8 @@ bool split_cid(uint32_t cid, uint16_t& qid, uint16_t& slot)
 bool NVMe_gendisk::try_reap(kblk::bio& b, kblk::piece& p)
 {
     (void)b;
-    uint16_t qid = 0;
-    uint16_t slot = 0;
+    u16 qid = 0;
+    u16 slot = 0;
     if (ctrl_ == nullptr || !split_cid(p.cid, qid, slot) || qid >= ctrl_->sq_count) {
         // 句柄不属于本控制器：无法回收任何东西，但要解除块层的等待
         // （返回 true = 「结案」，否则泵循环会永远等一个不存在的完成）。
@@ -62,13 +63,13 @@ bool NVMe_gendisk::try_reap(kblk::bio& b, kblk::piece& p)
     NVMe::command::complete_command_common cqe{};
     memmove(&cqe, &sq.complete_commands_bank[slot], sizeof(cqe));
 
-    const uint16_t native_status = (uint16_t)(cqe.fields.status & 0x7FFFu);
+    const u16 native_status = (u16)(cqe.fields.status & 0x7FFFu);
     p.detail = native_status;                      // 15-bit 原生状态，诊断用
     p.st = NVMe::status::is_error(native_status) ? kblk::status::io_error
                                                  : kblk::status::ok;
 
     // 设备不会再读这条 List 了：先归还 PRP（可能含跨页链），再放 SQ 槽位。
-    prp_root_t& prp = ctrl_->prp_table[(uint32_t)qid * NVMe_Controller::DEFAULT_IO_SQ_ENTRY_COUNT + slot];
+    prp_root_t& prp = ctrl_->prp_table[(u32)qid * NVMe_Controller::DEFAULT_IO_SQ_ENTRY_COUNT + slot];
     const int destroy_rc = destroy_PRP_root(prp, mps_shift_);
     if (destroy_rc < 0) {
         pr_err("[NVMe] PRP destroy failed qid=%u slot=%u rc=%d\n",
@@ -79,7 +80,7 @@ bool NVMe_gendisk::try_reap(kblk::bio& b, kblk::piece& p)
     return true;
 }
 
-void NVMe_gendisk::wait_one(kblk::bio& b, uint32_t cid)
+void NVMe_gendisk::wait_one(kblk::bio& b, u32 cid)
 {
     (void)b;
     if (ctrl_ == nullptr || ctrl_->sqs == nullptr)
@@ -90,8 +91,8 @@ void NVMe_gendisk::wait_one(kblk::bio& b, uint32_t cid)
     if (ctrl_->get_state() == NVMe::CTRL_UNINIT)
         return;
 
-    uint16_t qid = 0;
-    uint16_t slot = 0;
+    u16 qid = 0;
+    u16 slot = 0;
     if (!split_cid(cid, qid, slot) || qid >= ctrl_->sq_count)
         return;
     NVMe_Controller::sq_complex_t& sq = ctrl_->sqs[qid];

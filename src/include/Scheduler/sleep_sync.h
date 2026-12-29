@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "Scheduler/task.h"
 #include "Scheduler/wait_queue.h"
 
@@ -43,11 +43,11 @@ public:
     void unlock();
 
     /// 调试/自测：当前等待者数量（内部取 q.lock）。
-    uint32_t waiter_count();
+    u32 waiter_count();
 
 private:
     task_wait_queue q;
-    uint64_t state = 0;      ///< 0 = free / 1 = held（block_if_equal 的谓词）
+    u64 state = 0;      ///< 0 = free / 1 = held（block_if_equal 的谓词）
     task*    owner = nullptr;
 };
 
@@ -75,15 +75,15 @@ public:
     void write_unlock(){ unlock(); }
 
     /// 调试/自测：当前等待者数量（内部取 q.lock）。
-    uint32_t waiter_count();
+    u32 waiter_count();
 
 private:
     /// 持 q.lock 调用：把队首连续的读者 / 一个写者填进 clamp。
     void grant_locked(blocked_tasks_clamps_t* clamp);
 
     task_wait_queue q;
-    uint64_t seq = 0;              ///< 入队门闩：任何放行/释放都 +1
-    uint32_t readers = 0;
+    u64 seq = 0;              ///< 入队门闩：任何放行/释放都 +1
+    u32 readers = 0;
     bool     writer_active = false;
     task*    writer_owner = nullptr;
 };
@@ -94,19 +94,19 @@ private:
 class ksemaphore {
 public:
     ksemaphore() = default;
-    explicit ksemaphore(uint64_t initial_count) : count(initial_count) {}
+    explicit ksemaphore(u64 initial_count) : count(initial_count) {}
     ksemaphore(const ksemaphore&) = delete;
     ksemaphore& operator=(const ksemaphore&) = delete;
 
-    void post(uint64_t n = 1);   ///< V
+    void post(u64 n = 1);   ///< V
     void wait();                 ///< P（线程态）
     bool try_wait();             ///< 非阻塞 P
 
-    uint32_t waiter_count();
+    u32 waiter_count();
 
 private:
     task_wait_queue q;
-    uint64_t count = 0;          ///< 可用 permit（无等待者时才 > 0）
+    u64 count = 0;          ///< 可用 permit（无等待者时才 > 0）
 };
 
 /* ── RAII guard（不可拷贝）────────────────────────────────────────── */

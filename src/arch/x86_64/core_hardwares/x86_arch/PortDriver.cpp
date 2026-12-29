@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include <efi.h>
 #include "arch/x86_64/core_hardwares/PortDriver.h"
 #include "log/printk.h"
@@ -11,8 +12,8 @@
 #include "memory/kpoolmemmgr.h"                 // placement new 声明（operator new(size_t, void*)）
 // 串口基址与轮询收发在 serial_module（三端共用，见 PortDriver.h 的包含）。
 // 本文件只剩 kernel 独有部分：运行时发送环 + 服务线程 + 数字格式化。
-static inline uint16_t uart_base() { return (uint16_t)g_uart_base_port; }
-void uart_print_num(uint64_t raw, num_format_t format, numer_system_select radix);
+static inline u16 uart_base() { return (u16)g_uart_base_port; }
+void uart_print_num(u64 raw, num_format_t format, numer_system_select radix);
 void* uart_runtime_service_thread_main(void* data);
 
 namespace {
@@ -21,22 +22,22 @@ spintrylock_cpp_t g_uart_runtime_service_create_lock = {};
 // 不启用服务时它保持 nullptr —— 没必要为此在 .bss 里常驻 ~32KB 死存储。
 tc_uart_ring* g_uart_runtime_ring = nullptr;
 phyaddr_t g_uart_runtime_ring_pa = 0;   // 与上面指针配对，供失败回收
-uint64_t g_uart_runtime_service_tid = INVALID_TID;
+u64 g_uart_runtime_service_tid = INVALID_TID;
 bool g_uart_runtime_ready = false;
 
-static inline uint32_t ring_next_index(uint32_t idx)
+static inline u32 ring_next_index(u32 idx)
 {
     return (idx + 1) & (UART_TC_RING_CAP - 1);
 }
 
-bool uart_runtime_submit_string(const char* str, uint64_t len, bool urgent)
+bool uart_runtime_submit_string(const char* str, u64 len, bool urgent)
 {
     if (!g_uart_runtime_ready || g_uart_runtime_service_tid == INVALID_TID ||
         g_uart_runtime_ring == nullptr || !str || len == 0) {
         return false;
     }
     g_uart_runtime_ring->lock.lock();
-    const uint32_t next_tail = ring_next_index(g_uart_runtime_ring->tail);
+    const u32 next_tail = ring_next_index(g_uart_runtime_ring->tail);
     if (next_tail == g_uart_runtime_ring->head) {
         g_uart_runtime_ring->drop_count++;
         g_uart_runtime_ring->lock.unlock();
@@ -57,14 +58,14 @@ bool uart_runtime_submit_string(const char* str, uint64_t len, bool urgent)
     return true;
 }
 
-bool uart_runtime_submit_num(uint64_t raw, num_format_t format, numer_system_select radix, bool urgent)
+bool uart_runtime_submit_num(u64 raw, num_format_t format, numer_system_select radix, bool urgent)
 {
     if (!g_uart_runtime_ready || g_uart_runtime_service_tid == INVALID_TID ||
         g_uart_runtime_ring == nullptr) {
         return false;
     }
     g_uart_runtime_ring->lock.lock();
-    const uint32_t next_tail = ring_next_index(g_uart_runtime_ring->tail);
+    const u32 next_tail = ring_next_index(g_uart_runtime_ring->tail);
     if (next_tail == g_uart_runtime_ring->head) {
         g_uart_runtime_ring->drop_count++;
         g_uart_runtime_ring->lock.unlock();
@@ -93,7 +94,7 @@ bool uart_runtime_submit_char(char ch, bool urgent)
         return false;
     }
     g_uart_runtime_ring->lock.lock();
-    const uint32_t next_tail = ring_next_index(g_uart_runtime_ring->tail);
+    const u32 next_tail = ring_next_index(g_uart_runtime_ring->tail);
     if (next_tail == g_uart_runtime_ring->head) {
         g_uart_runtime_ring->drop_count++;
         g_uart_runtime_ring->lock.unlock();
@@ -117,12 +118,12 @@ bool uart_runtime_submit_char(char ch, bool urgent)
 // === Software TX buffer (16 bytes, matches 16550 XMIT FIFO depth) ===
 // Only accessed by the runtime service thread; no lock needed.
 static char g_tx_buf[16];
-static uint8_t g_tx_buf_count = 0;
+static u8 g_tx_buf_count = 0;
 
 static void serial_tx_buf_flush(void)
 {
     if (g_tx_buf_count == 0) return;
-    const uint16_t base = uart_base();
+    const u16 base = uart_base();
     if (!base) {                 // 无串口：丢弃缓冲，绝不轮询不存在的端口
         g_tx_buf_count = 0;
         return;
@@ -131,15 +132,15 @@ static void serial_tx_buf_flush(void)
     while (!(inb(base + 5) & 0x20))
         kthread_yield();
 
-    uint8_t n = g_tx_buf_count;
-    for (uint8_t i = 0; i < n; i++)
+    u8 n = g_tx_buf_count;
+    for (u8 i = 0; i < n; i++)
         outb(g_tx_buf[i], base);
     g_tx_buf_count = 0;
 
     // Sleep for estimated drain time:
     // 115200 8N1: 1 byte = 10 bits / 115200 = ~87 μs
     // n bytes × 87 μs ≈ hardware has drained by wakeup
-    kthread_sleep_hres((uint64_t)n * 87);
+    kthread_sleep_hres((u64)n * 87);
 }
 
 static void serial_tx_buf_putc(char c)
@@ -149,24 +150,24 @@ static void serial_tx_buf_putc(char c)
         serial_tx_buf_flush();
 }
 
-static void serial_tx_buf_puts(const char* str, uint64_t len)
+static void serial_tx_buf_puts(const char* str, u64 len)
 {
-    for (uint64_t i = 0; i < len; i++) {
+    for (u64 i = 0; i < len; i++) {
         if (str[i])
             serial_tx_buf_putc(str[i]);
     }
 }
 
-static void serial_tx_buf_p_num(uint64_t raw, num_format_t format, numer_system_select radix)
+static void serial_tx_buf_p_num(u64 raw, num_format_t format, numer_system_select radix)
 {
     char buf[70];
-    uint64_t n = format_num_to_buffer(buf, raw, format, radix);
-    for (uint64_t i = 0; i < n; i++)
+    u64 n = format_num_to_buffer(buf, raw, format, radix);
+    for (u64 i = 0; i < n; i++)
         serial_tx_buf_putc(buf[i]);
 }
 
 // === kout_backend wrappers: pure ring-submit, no polling fallback ===
-[[maybe_unused]] static void backend_submit_write(const char* str, uint64_t len)
+[[maybe_unused]] static void backend_submit_write(const char* str, u64 len)
 {
     uart_runtime_submit_string(str, len, false);
 }
@@ -176,7 +177,7 @@ static void serial_tx_buf_p_num(uint64_t raw, num_format_t format, numer_system_
     uart_runtime_submit_char(c, false);
 }
 
-[[maybe_unused]] static void backend_submit_num(uint64_t raw, num_format_t format, numer_system_select radix)
+[[maybe_unused]] static void backend_submit_num(u64 raw, num_format_t format, numer_system_select radix)
 {
     uart_runtime_submit_num(raw, format, radix, false);
 }
@@ -230,12 +231,12 @@ int serial_init_stage2() {
     }
 
     kthread_creating_package pkg = {};
-    pkg.func_raw  = (uint64_t)uart_runtime_service_thread_main;
-    pkg.args[0]   = (uint64_t)nullptr;
+    pkg.func_raw  = (u64)uart_runtime_service_thread_main;
+    pkg.args[0]   = (u64)nullptr;
     pkg.launch_pid = 0;
     pkg.name      = "uart_runtime_service";
     int spawn_rc = 0;
-    const uint64_t tid = creat_kthread(&pkg, &spawn_rc);
+    const u64 tid = creat_kthread(&pkg, &spawn_rc);
     if (spawn_rc < 0 || tid == INVALID_TID) {
         // 线程没起来 → 环白拿了，还回去并置空，保持"未启用服务 = 无环"。
         (void)FreePagesAllocator::free(g_uart_runtime_ring_pa,
@@ -254,19 +255,19 @@ int serial_init_stage2() {
 // arch/x86_64/core_hardwares/serial_port.h）。本文件只保留 kernel 独有的
 // 格式化入口。
 
-void uart_print_num(uint64_t raw,num_format_t format,numer_system_select radix){
+void uart_print_num(u64 raw,num_format_t format,numer_system_select radix){
     char buf[70];
-    uint64_t len=format_num_to_buffer(buf,raw,format,radix);
-    for(uint64_t i=0;i<len;i++){
+    u64 len=format_num_to_buffer(buf,raw,format,radix);
+    for(u64 i=0;i<len;i++){
         polling_putc(buf[i]);
     }
 }
 
 // 供非实体机服务线程 commit 路径使用：纯 polling，无 ring submit
-static void uart_runtime_puts(const char* str, uint64_t len)
+static void uart_runtime_puts(const char* str, u64 len)
 {
     if (!str || len == 0) return;
-    for (uint64_t i = 0; i < len; i++) {
+    for (u64 i = 0; i < len; i++) {
         if (str[i]) polling_putc(str[i]);
     }
 }
@@ -276,11 +277,11 @@ static void uart_runtime_putc(char c)
     polling_putc(c);
 }
 
-static void uart_runtime_p_num(uint64_t raw, num_format_t format, numer_system_select radix)
+static void uart_runtime_p_num(u64 raw, num_format_t format, numer_system_select radix)
 {
     char buf[70];
-    uint64_t n = format_num_to_buffer(buf, raw, format, radix);
-    for (uint64_t i = 0; i < n; i++)
+    u64 n = format_num_to_buffer(buf, raw, format, radix);
+    for (u64 i = 0; i < n; i++)
         polling_putc(buf[i]);
 }
 
@@ -310,7 +311,7 @@ void* uart_runtime_service_thread_main(void* data)
 
         // 环境区分：实体机用硬件时序优化路径，KVM/TCG 用简单 polling
         if (g_env == ENV_BARE_METAL) {
-            for (uint32_t i = 0; i < local_batch.count; ++i) {
+            for (u32 i = 0; i < local_batch.count; ++i) {
                 const tc_uart_slot& slot = local_batch.items[i];
                 switch (slot.head.type) {
                     case tc_uart_msg_type::string:
@@ -333,7 +334,7 @@ void* uart_runtime_service_thread_main(void* data)
             // Flush tail bytes remaining in buffer
             serial_tx_buf_flush();
         } else {
-            for (uint32_t i = 0; i < local_batch.count; ++i) {
+            for (u32 i = 0; i < local_batch.count; ++i) {
                 const tc_uart_slot& slot = local_batch.items[i];
                 switch (slot.head.type) {
                     case tc_uart_msg_type::string:

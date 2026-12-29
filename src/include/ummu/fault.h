@@ -16,7 +16,7 @@
  *           不 include Scheduler / memory 头，避免与 UMMU 形成环。
  * ──────────────────────────────────────────────────────────────────────── */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 class task;
 struct process;
@@ -27,8 +27,8 @@ struct ummu_interval_t;
 /* 只读现场 + 归属链。raw body 已解析好；handler 自己操弄 interval/proxy/AS。 */
 struct ummu_fault_ctx_t {
     /* ── 现场事实 ── */
-    uint64_t vaddr;      /* CR2；故障线性地址 */
-    uint64_t errcode;    /* 原始 #PF error code，不预解码；handler 自己拆位 */
+    u64 vaddr;      /* CR2；故障线性地址 */
+    u64 errcode;    /* 原始 #PF error code，不预解码；handler 自己拆位 */
 
     /* ── 归属链 ── */
     task*             t;         /* 当前用户任务（TCB；用户帧在 t->uctx） */
@@ -57,8 +57,8 @@ using ummu_fault_fn = void (*)(const ummu_fault_ctx_t* ctx);
 [[noreturn]] void ummu_fault_default(const ummu_fault_ctx_t* ctx);
 
 /* x86 #PF error code 便捷解码（handler 按需使用，不强制）。 */
-inline bool ummu_pf_is_present(uint64_t e) { return (e & (1ull << 0)) != 0; }
-inline bool ummu_pf_is_write(uint64_t e)   { return (e & (1ull << 1)) != 0; }
-inline bool ummu_pf_is_user(uint64_t e)    { return (e & (1ull << 2)) != 0; }
-inline bool ummu_pf_is_rsvd(uint64_t e)    { return (e & (1ull << 3)) != 0; }
-inline bool ummu_pf_is_ifetch(uint64_t e)  { return (e & (1ull << 4)) != 0; }
+inline bool ummu_pf_is_present(u64 e) { return (e & (1ull << 0)) != 0; }
+inline bool ummu_pf_is_write(u64 e)   { return (e & (1ull << 1)) != 0; }
+inline bool ummu_pf_is_user(u64 e)    { return (e & (1ull << 2)) != 0; }
+inline bool ummu_pf_is_rsvd(u64 e)    { return (e & (1ull << 3)) != 0; }
+inline bool ummu_pf_is_ifetch(u64 e)  { return (e & (1ull << 4)) != 0; }

@@ -1,5 +1,5 @@
 #pragma once
-#include "stdint.h"
+#include "abi/base_types.h"
 // ────────────────────────────────────────────────────────────────
 // 内存物理页分配「对外接口」头（原 all_pages_arr 类已移除）：
 //   · 保留 phyaddr_t 与 extern "C" 的页/栈分配包装
@@ -12,7 +12,7 @@
 #include <lib/Ktemplats.h>
 #include "memory/memmodule_err_definitions.h"
 #include "abi/boot.h"
-typedef  uint64_t phyaddr_t;
+typedef  u64 phyaddr_t;
 extern "C"{
     /*
      * 分配连续物理页并映射到内核 VA。
@@ -23,8 +23,8 @@ extern "C"{
      *   -EIO      底层页表/区间登记一致性失败
      * 失败副作用：无（*out_va 置 nullptr）。
      */
-    int __wrapped_pgs_valloc(void** out_va, uint64_t _4kbpgscount,
-                             page_state_t TYPE, uint8_t alignment_log2,
+    int __wrapped_pgs_valloc(void** out_va, u64 _4kbpgscount,
+                             page_state_t TYPE, u8 alignment_log2,
                              const char* interval_name);
     /*
      * 解除 __wrapped_pgs_valloc 建立的映射并归还物理页。
@@ -35,7 +35,7 @@ extern "C"{
      *   -EIO      页表翻译/撤销/区间移除失败
      * 失败副作用：可能已翻译但尚未完全撤销（与旧实现一致）。
      */
-    int __wrapped_pgs_vfree(void* vbase, uint64_t _4kbpgscount);
+    int __wrapped_pgs_vfree(void* vbase, u64 _4kbpgscount);
     /*
      * 分配一段内核栈（含 1 页未映射 guard；返回可用区低端 bottom）。
      * 返回：
@@ -45,6 +45,6 @@ extern "C"{
      *   -EIO      映射建立失败
      * 失败副作用：无（*out_base 置 0）。
      */
-    int stack_alloc(vaddr_t* out_base, uint64_t _4kbpgscount,
+    int stack_alloc(vaddr_t* out_base, u64 _4kbpgscount,
                     const char* interval_name);
 }

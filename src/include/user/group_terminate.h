@@ -9,7 +9,7 @@
  * ════════════════════════════════════════════════════════════════════════ */
 #pragma once
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "Scheduler/pending_signal.h"   // SIGNAL_TERMINATE（位图唯一定义）
 
@@ -18,7 +18,7 @@ struct process;
 struct termination_record_t;
 
 /* 「组终止」内部伪信号号（Linux 未占用 65）；兄弟线程 per-thread 码 = 128+65。 */
-constexpr uint64_t TERMINATE_CODE = 65;
+constexpr u64 TERMINATE_CODE = 65;
 
 /* L1 发送：置 pending；target 阻塞在 hres 睡眠 / futex 上时主动唤醒；
  * target 正 running 时另发定向 resched IPI（同 request_kill 口径）。
@@ -26,14 +26,14 @@ constexpr uint64_t TERMINATE_CODE = 65;
  * 会跨核 IPI 等待，不得持 task_lock）。
  * 调用前提：IF=1 且运行在任务 priv_stack（priv shadow / kthread 上下文）。
  * 禁止在 int-227 直通栈（每核 TSS.rsp0）上调用。 */
-bool send_pending(task* target, uint8_t kind, uint64_t status);
+bool send_pending(task* target, u8 kind, u64 status);
 
 /* 共享核心（noreturn）：权威锁进程终止码 → 快照线程 → 向兄弟发 pending →
  * 自己 do_thread_exit。exit_group 与 fault 都调它。 */
-[[noreturn]] void do_group_terminate(task* t, process* p, uint64_t status,
-                                     uint8_t kind,
+[[noreturn]] void do_group_terminate(task* t, process* p, u64 status,
+                                     u8 kind,
                                      const termination_record_t* rec,
-                                     uint64_t sibling_status);
+                                     u64 sibling_status);
 
 /* priv_stack 影子落地业务体（noreturn）：
  *   · 本线程若已收到 SIGTERM pending（被连坐的兄弟）→ 自裁；
@@ -54,4 +54,4 @@ void user_deliver_pending(task* t);
 
 /* 线程级退出的全局薄包装（实现为 syscall.cpp 内的 do_thread_exit）。
  * 供 group_terminate.cpp 在不引入 syscall.cpp 内部匿名符号的前提下调用。 */
-[[noreturn]] void user_thread_exit(task* t, process* p, uint64_t status);
+[[noreturn]] void user_thread_exit(task* t, process* p, u64 status);

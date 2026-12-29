@@ -12,13 +12,13 @@
  *
  * ⚠️ 本头只放数据布局，不放行为；环的算法留在各自 .cpp。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 
 struct DmesgRingBuffer_soul{
     void *buff;
-    uint64_t buffSize;
-    uint64_t accumulate_mileage;//通过accumulate_mileage与buffSize做除法，余数是圈内，下一个可写引索，商则是累计回绕次数，整个变量也可以解释为游标移动总里程（单位字节）
-    uint64_t accumulate_record_count;//累计这个里面塞了多少个记录
+    u64 buffSize;
+    u64 accumulate_mileage;//通过accumulate_mileage与buffSize做除法，余数是圈内，下一个可写引索，商则是累计回绕次数，整个变量也可以解释为游标移动总里程（单位字节）
+    u64 accumulate_record_count;//累计这个里面塞了多少个记录
 };//转生结构体
 
 // ────────────────────────────────────────────────────────────────
@@ -39,10 +39,10 @@ struct DmesgRingBuffer_soul{
 //    字段增减必须同步改名字里的十六进制串（下方 static_assert 会拦住结构侧漂移）。
 // ────────────────────────────────────────────────────────────────
 struct DmesgRing_handoff {
-    uint64_t obj_pbase;    // 环对象（DmesgRingBuffer_v2）物理基址
-    uint64_t obj_bytes;    // 对象字节数
-    uint64_t buff_pbase;   // 环缓冲物理基址
-    uint64_t buff_bytes;   // 环缓冲字节数
+    u64 obj_pbase;    // 环对象（DmesgRingBuffer_v2）物理基址
+    u64 obj_bytes;    // 对象字节数
+    u64 buff_pbase;   // 环缓冲物理基址
+    u64 buff_bytes;   // 环缓冲字节数
 };
 static_assert(sizeof(DmesgRing_handoff) == 0x20,
               "ring_log 资产名写死 0x20，改结构请同步 asset_names::ring_log");

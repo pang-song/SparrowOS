@@ -9,6 +9,7 @@
  * 在 task->uctx->xtd_ctx；本文件不伪造 raw frame。
  * ════════════════════════════════════════════════════════════════════════ */
 
+#include "abi/base_types.h"
 #include "ummu/fault.h"
 
 #include "arch/x86_64/abi/pt_regs.h"
@@ -44,10 +45,10 @@
     asm volatile("cli" ::: "memory");
 
     const iret_complex_context& iret = t->uctx->xtd_ctx.core_ctx.idtctx.iret;
-    const uint64_t rip = iret.rip;
-    const uint64_t rsp = iret.rsp;
-    const uint64_t cs  = iret.cs;
-    const uint64_t ss  = iret.ss;
+    const u64 rip = iret.rip;
+    const u64 rsp = iret.rsp;
+    const u64 cs  = iret.cs;
+    const u64 ss  = iret.ss;
 
     // 只允许返回 ring3；且出口必须在用户 VA 窗口内。任何一条不满足都说明
     // uctx 已被踩坏 —— 不能把坏帧交给 iretq（会 #GP/#DF，丢掉现场归因）。

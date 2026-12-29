@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "abi/boot.h"
 #include "abi/asset_names.h"
 #include "init/init_asset_registry.h"
@@ -33,9 +34,9 @@
 #include "init/phase_3.h"
 #include "init/panic_prepare.h"
 #include "init/init_heap_v3.h"
-void wrmsr_func(uint32_t offset, uint64_t value)
+void wrmsr_func(u32 offset, u64 value)
 {
-    uint32_t value_high=(value>>32)&0xffffffff, value_low=value&0xffffffff; 
+    u32 value_high=(value>>32)&0xffffffff, value_low=value&0xffffffff; 
     asm volatile("wrmsr"
                  :
                  : "c" (offset),
@@ -49,10 +50,10 @@ extern "C" void init_jump_to_kernel(x64_standard_context_v2* ctx);
 
 // 入口在 gs_complex_load_gdt_tss + iretq 中实现（替代 shift_kernel）
 // 初始 RFLAGS（与 create_kthread 一致）：IF=1, IOPL=0, 保留位 1
-static constexpr uint64_t KERNEL_INIT_RFLAGS = 0x002;
+static constexpr u64 KERNEL_INIT_RFLAGS = 0x002;
 
 // 全局 magic
-static constexpr uint64_t INIT_TO_KERNEL_MAGIC = 0x494E494B524E4C48ULL; // "INIKRNLH"
+static constexpr u64 INIT_TO_KERNEL_MAGIC = 0x494E494B524E4C48ULL; // "INIKRNLH"
 
 // ============================================================================
 // 运行期物理访问窗口（声明见 init/kernel_mmu.h；PHYACC_VA(pa) = 它 + pa）
@@ -63,21 +64,21 @@ static constexpr uint64_t INIT_TO_KERNEL_MAGIC = 0x494E494B524E4C48ULL; // "INIK
 // （P3 高半的 Kspace_phyaddr_access_window 资产），本变量绝不改指向它。
 // 放在文件级全局是刻意的：全局裸指针零动态初始化，不违反"禁止全局 C++ 构造"纪律。
 vaddr_t g_phy_window_vbase = 0;
-uint64_t g_initramfs_pa = 0;   // initramfs 物理基址（Phase 2.5 定格）
+u64 g_initramfs_pa = 0;   // initramfs 物理基址（Phase 2.5 定格）
 
 // ── BSS: 堆位图 ──
 // flat bitmap: 1 bit = 8B，2MB 堆 → 2MB/8 = 262144 bits = 32KB
-static constexpr uint64_t HEAP_BITMAP_BITS  = 1ull << 18;   // 262144
-static constexpr uint64_t HEAP_BITMAP_BYTES = HEAP_BITMAP_BITS / 8;
-alignas(64) static uint8_t s_heap_bitmap[HEAP_BITMAP_BYTES];
+static constexpr u64 HEAP_BITMAP_BITS  = 1ull << 18;   // 262144
+static constexpr u64 HEAP_BITMAP_BYTES = HEAP_BITMAP_BITS / 8;
+alignas(64) static u8 s_heap_bitmap[HEAP_BITMAP_BYTES];
 
 // XSDT 物理基址：boot 期单次解析、跨阶段只读（声明与理由见 init/init_xsdt.h）
 phyaddr_t g_init_xsdt_pbase = 0;
 
 // UART 基址的 handoff 描述：init_main 入口把 loader 包字段定格进 g_uart_base_port，
-// 这里保存同一值的 8B 形态（"scalar" 路由要求 desc = uint64_t），供 Phase 4 序列化。
+// 这里保存同一值的 8B 形态（"scalar" 路由要求 desc = u64），供 Phase 4 序列化。
 // 文件级静态：生命周期覆盖 Phase 4，且不落 init 栈（asset_reg_add 会检查栈区间）。
-static uint64_t s_uart_base_desc = 0;
+static u64 s_uart_base_desc = 0;
 
 // ============================================================================
 // Phase 1a: XSDT 打捞（摸黑段，整机生命周期内只解析一次）
@@ -98,17 +99,17 @@ static void XSDT_parse(const BootInfoHeader_v2* header) {
 
     auto* st = (EFI_SYSTEM_TABLE*)PHYACC_VA(header->gST_ptr);
     // UEFI 恒等世界里的裸指针（= PA）：ct 与 VendorTable 同样要过窗口
-    auto* ct  = (EFI_CONFIGURATION_TABLE*)PHYACC_VA((uint64_t)st->ConfigurationTable);
+    auto* ct  = (EFI_CONFIGURATION_TABLE*)PHYACC_VA((u64)st->ConfigurationTable);
     UINTN n   = st->NumberOfTableEntries;
     const EFI_GUID acpi20 = ACPI_20_TABLE_GUID;
-    const uint8_t* g1 = (const uint8_t*)&acpi20;
-    for (uint64_t i = 0; i < n; i++) {
-        const uint8_t* g2 = (const uint8_t*)&ct[i].VendorGuid;
+    const u8* g1 = (const u8*)&acpi20;
+    for (u64 i = 0; i < n; i++) {
+        const u8* g2 = (const u8*)&ct[i].VendorGuid;
         bool match = true;
         for (size_t b = 0; b < sizeof(EFI_GUID); b++)
             if (g1[b] != g2[b]) { match = false; break; }
         if (match) {
-            auto* rsdp = (RSDP_struct*)PHYACC_VA((uint64_t)ct[i].VendorTable);
+            auto* rsdp = (RSDP_struct*)PHYACC_VA((u64)ct[i].VendorTable);
             if (rsdp && rsdp->Revision >= 2) {
                 g_init_xsdt_pbase = rsdp->XsdtAddress;
                 break;
@@ -135,7 +136,7 @@ static ctx_early_mem init_memory_base(const BootInfoHeader_v2* header) {
     // 2b. basic_allocator 自举：包内 48B 规范化描述符数组（offset 相对包头，
     //     arg0 直读）→ 冻结 pure view（唯一物理事实表）
     const EFI_MEMORY_DESCRIPTORX64* mm =
-        (const EFI_MEMORY_DESCRIPTORX64*)((const uint8_t*)header + header->memory_map_ptr);
+        (const EFI_MEMORY_DESCRIPTORX64*)((const u8*)header + header->memory_map_ptr);
     int r = basic_allocator::Init(const_cast<EFI_MEMORY_DESCRIPTORX64*>(mm),
                                   header->memory_map_entry_count);
     if (r != 0) { init_printk("basic_allocator::Init failed: %x", (unsigned)r); init_fatal::halt(SRC_LOC()); }
@@ -146,15 +147,15 @@ static ctx_early_mem init_memory_base(const BootInfoHeader_v2* header) {
 
     // 2d. dram_top 对账：清洗后复算 vs 包字段（loader ↔ init 交叉校验，不等 halt；
     //     窗口 npages<<12 == dram_top 已在 adopt 里验过）
-    uint64_t segcnt = 0;
+    u64 segcnt = 0;
     phymem_segment* view = basic_allocator::get_pure_memory_view(&segcnt);
     if (!view || segcnt == 0) {
         init_printk("get_pure_memory_view failed"); init_fatal::halt(SRC_LOC());
     }
     em.dram_top = 0;
-    for (uint64_t i = 0; i < segcnt; i++) {
+    for (u64 i = 0; i < segcnt; i++) {
         if (view[i].type != PHY_MEM_TYPE::freeSystemRam) continue;
-        uint64_t end = view[i].start + view[i].size;
+        u64 end = view[i].start + view[i].size;
         if (end > em.dram_top) em.dram_top = end;
     }
     if (em.dram_top != header->dram_top) {
@@ -186,9 +187,9 @@ static ctx_early_mem init_memory_base(const BootInfoHeader_v2* header) {
         }
     }
     //     ② loader 包本体（pa = arg0 - arg1；[align_down(pa), align_up(pa+total_size))）
-    const uint64_t pkg_pa = (uint64_t)header - g_phy_window_vbase;
-    const uint64_t pkg_lo = align_down(pkg_pa, 4096);
-    const uint64_t pkg_hi = align_up(pkg_pa + header->total_size, 4096);
+    const u64 pkg_pa = (u64)header - g_phy_window_vbase;
+    const u64 pkg_lo = align_down(pkg_pa, 4096);
+    const u64 pkg_hi = align_up(pkg_pa + header->total_size, 4096);
     if (pkg_pa + header->total_size > header->dram_top) {
         init_printk("occ: 包 [0x%lx,+%u) 超出 init_main_window [0,0x%lx)",
                     (unsigned long)pkg_pa, (unsigned)header->total_size,
@@ -201,13 +202,13 @@ static ctx_early_mem init_memory_base(const BootInfoHeader_v2* header) {
         init_fatal::halt(SRC_LOC());
     }
     //     ③ loaded files（跳过 ELF_REAL_LOAD——那是按图索骥，不连续驻留）
-    uint64_t lf_reg = 0;
+    u64 lf_reg = 0;
     {
         const loaded_file_entry* files =
-            (const loaded_file_entry*)((const uint8_t*)header + header->loaded_files);
-        for (uint64_t i = 0; i < header->loaded_file_count; i++) {
+            (const loaded_file_entry*)((const u8*)header + header->loaded_files);
+        for (u64 i = 0; i < header->loaded_file_count; i++) {
             if (files[i].file_type == LOADED_FILE_ENTRY_TYPE_ELF_REAL_LOAD) continue;
-            const uint64_t raw = (uint64_t)files[i].raw_data;
+            const u64 raw = (u64)files[i].raw_data;
             if (raw == 0) {
                 // 契约：BINARY / ELF_NO_LOAD 必须携带连续物理基址；NULL 只允许
                 // 出现在 ELF_REAL_LOAD（已在上一行跳过）——出现即 loader 违约。
@@ -215,8 +216,8 @@ static ctx_early_mem init_memory_base(const BootInfoHeader_v2* header) {
                             (unsigned long)i, files[i].file_name);
                 init_fatal::halt(SRC_LOC());
             }
-            const uint64_t lo  = align_down(raw, 4096);
-            const uint64_t hi  = align_up(raw + files[i].file_size, 4096);
+            const u64 lo  = align_down(raw, 4096);
+            const u64 hi  = align_up(raw + files[i].file_size, 4096);
             if (occ.regist(lo, hi - lo, page_state_t::init_tmp_use_mem) != 0) {
                 init_printk("occ: loaded_file[%lu] [0x%lx,0x%lx) 登记失败",
                             (unsigned long)i, (unsigned long)lo, (unsigned long)hi);
@@ -267,9 +268,9 @@ static ctx_early_mem init_memory_base(const BootInfoHeader_v2* header) {
 // 状态覆盖）。
 static void initramfs_mark_used(const BootInfoHeader_v2* header, ctx_early_mem* em) {
     const loaded_file_entry* files =
-        (const loaded_file_entry*)((const uint8_t*)header + header->loaded_files);
+        (const loaded_file_entry*)((const u8*)header + header->loaded_files);
     const loaded_file_entry* ramfs = nullptr;
-    for (uint64_t i = 0; i < header->loaded_file_count; i++) {
+    for (u64 i = 0; i < header->loaded_file_count; i++) {
         if (strcmp_in_kernel(files[i].file_name, "\\initramfs.img") == 0) {
             ramfs = &files[i];
             break;
@@ -283,7 +284,7 @@ static void initramfs_mark_used(const BootInfoHeader_v2* header, ctx_early_mem* 
         return;
     }
 
-    em->ramfs_base = (uint64_t)ramfs->raw_data;   // PA
+    em->ramfs_base = (u64)ramfs->raw_data;   // PA
     em->ramfs_file_size = ramfs->file_size;       // 真实镜像字节数（不页对齐）
     em->ramfs_size = align_up(ramfs->file_size, 4096);
     g_initramfs_pa = em->ramfs_base;              // 供晚到的业务入口按路径取文件
@@ -326,10 +327,10 @@ static void initramfs_mark_used(const BootInfoHeader_v2* header, ctx_early_mem* 
 // properties_table / free_segs_descriptors_table，其余全部走资产注册表）。
 extern phyaddr_t build_init_to_kernel_header(
     phyaddr_t                pkt_pbase,
-    uint64_t                 pkt_pages,
+    u64                 pkt_pages,
     const BootInfoHeader_v2* header,
     phymem_segment*          seg_view,
-    uint64_t                 seg_count);
+    u64                 seg_count);
 
 // ============================================================================
 // Phase 4.5 (自裁 → E2 换表 → 释放旧根 → gs_complex_load_gdt_tss → iretq)
@@ -340,7 +341,7 @@ extern phyaddr_t build_init_to_kernel_header(
 // 取到调用点的局部变量再交进来（旧写法在自裁后才取根 PA，属 use-after-free）。
 static void phase_45_finalize(phyaddr_t kernel_root_pa, phyaddr_t init_root_pa,
                               phyaddr_t info_pbase, const ctx_intervals* iv,
-                              uint64_t entry_vaddr) {
+                              u64 entry_vaddr) {
     // ── E2 换乘参数：arg0 / arg1（D2 拍板，见
     //    Docs/init_init/init_v4_init_tmp_table.md「补充：换乘参数 —— arg0 / arg1」）──
     //   arg0 = 包在 kernel 世界页表下的 VA = kernel_window_vbase + info_pbase
@@ -350,12 +351,12 @@ static void phase_45_finalize(phyaddr_t kernel_root_pa, phyaddr_t init_root_pa,
     // 是两份互不相干的全局，各用各的。
     const asset_entry_t* win = g_asset_registry->read(asset_names::phyaddr_window);
     if (!win || !win->data) init_fatal::halt(SRC_LOC());
-    const uint64_t kernel_window_vbase = ((const vm_interval*)win->data)->vbase();
+    const u64 kernel_window_vbase = ((const vm_interval*)win->data)->vbase();
     if (kernel_window_vbase == 0) init_fatal::halt(SRC_LOC());
-    const uint64_t pkt_va = kernel_window_vbase + (uint64_t)info_pbase;
+    const u64 pkt_va = kernel_window_vbase + (u64)info_pbase;
     init_printk("Phase 4.5: E2 handoff args: arg0(pkt_va)=%p arg1(window_vbase)=%p"
                 " (pkt_pa=%p)",
-                (void*)pkt_va, (void*)kernel_window_vbase, (void*)(uint64_t)info_pbase);
+                (void*)pkt_va, (void*)kernel_window_vbase, (void*)(u64)info_pbase);
 
     // 4.5-0 自裁归还已退场：init 映像 / loader 包 / loaded files 在 Phase 1b
     // 统一登记为 init_tmp_use_mem，由 kernel 侧 page_frame_state_mgr::adopt
@@ -383,15 +384,15 @@ static void phase_45_finalize(phyaddr_t kernel_root_pa, phyaddr_t init_root_pa,
         wrmsr_func(msr::syscall::IA32_KERNEL_GS_BASE,gs_base);//提前给bsp加载好gs
         // kernel 包只能经 kernel 窗口的 VA（arg0）访问——不能拿 info_pbase 当指针
         //（init 自己的窗口虽仍在，但 kernel 入口只认 arg0/arg1）。
-        uint32_t  pcount   = ((init_to_kernel_header_v2*)pkt_va)->logical_processor_count;
+        u32  pcount   = ((init_to_kernel_header_v2*)pkt_va)->logical_processor_count;
         constexpr TSSDescriptorEntry ktss = {
             .limit = sizeof(TSSentry), .base0 = 0, .base1 = 0,
             .type = 0x9, .zero = 0, .dpl = 0, .p = 1,
             .limit1 = (sizeof(TSSentry) - 1) >> 16,
             .avl = 0, .reserved = 0, .g = 0, .base2 = 0, .base3 = 0, .reserved2 = 0
         };
-        for (uint32_t p = 0; p < pcount; p++) {
-            gs_complex_t* cx = (gs_complex_t*)(uint64_t)(gs_base + p * GS_COMPLEX_STRIDE);
+        for (u32 p = 0; p < pcount; p++) {
+            gs_complex_t* cx = (gs_complex_t*)(u64)(gs_base + p * GS_COMPLEX_STRIDE);
             per_processor_hardware_stack_t* st = (per_processor_hardware_stack_t*)(hdstack_base_vaddr+p*sizeof(per_processor_hardware_stack_t));
             cx->stacks_ptr=st;
             vaddr_t st_va=reinterpret_cast<vaddr_t>(st);
@@ -404,7 +405,7 @@ static void phase_45_finalize(phyaddr_t kernel_root_pa, phyaddr_t init_root_pa,
             // TSS 描述符 + 基址 → kernel 高半 VA
             vaddr_t tss_va = reinterpret_cast<vaddr_t>(&cx->tss);
             cx->tss_descriptor = ktss;
-            cx->tss_descriptor.base0 = (uint32_t)tss_va & 0xFFFF;
+            cx->tss_descriptor.base0 = (u32)tss_va & 0xFFFF;
             cx->tss_descriptor.base1 = (tss_va >> 16) & 0xFF;
             cx->tss_descriptor.base2 = (tss_va >> 24) & 0xFF;
             cx->tss_descriptor.base3 = tss_va >> 32;
@@ -422,8 +423,8 @@ static void phase_45_finalize(phyaddr_t kernel_root_pa, phyaddr_t init_root_pa,
     }
     // 4.5-3: 加载 BSP 的 GDT + TSS（上一步已完全构建，此步仅 LGDT+LTR）
     {
-        gs_complex_t* bsp_cx = (gs_complex_t*)(uint64_t)(iv->arch_info.conjunc_GSs.vbase());
-        init_printk("Phase 4.5: LGDT+LTR: complex @ 0x%lx", (unsigned long)(uint64_t)bsp_cx);
+        gs_complex_t* bsp_cx = (gs_complex_t*)(u64)(iv->arch_info.conjunc_GSs.vbase());
+        init_printk("Phase 4.5: LGDT+LTR: complex @ 0x%lx", (unsigned long)(u64)bsp_cx);
         gs_complex_load_gdt_tss(bsp_cx);
     }
     
@@ -432,7 +433,7 @@ static void phase_45_finalize(phyaddr_t kernel_root_pa, phyaddr_t init_root_pa,
         // entry_vaddr：phase_3a out-param 直出（init 内部消费，不进资产注册表/handoff 包）
 
         // kernel_entry_stack 已废弃，改用 BSP GS 复合体内嵌的 rsp0 栈
-        gs_complex_t* bsp = (gs_complex_t*)(uint64_t)iv->arch_info.conjunc_GSs.vbase();
+        gs_complex_t* bsp = (gs_complex_t*)(u64)iv->arch_info.conjunc_GSs.vbase();
         vaddr_t bsp_rsp0  = bsp->tss.rsp0;
         // 与 create_kthread 同款帧，区别：RDI=arg0(包 VA)、RSI=arg1(kernel 世界
         // 窗口基址)、RFLAGS=KERNEL_INIT_RFLAGS。两个参数的分工与消费纪律见
@@ -446,7 +447,7 @@ static void phase_45_finalize(phyaddr_t kernel_root_pa, phyaddr_t init_root_pa,
         ctx.core_ctx.idtctx.iret.rsp        = bsp_rsp0;
         ctx.core_ctx.idtctx.iret.ss         = K_ds_ss_idx << 3;
         init_printk("Phase 4.5: init_jump_to_kernel: entry=%p rsp=%p arg0=%p arg1=%p",
-                    (void*)(uint64_t)entry_vaddr, (void*)(uint64_t)bsp_rsp0,
+                    (void*)(u64)entry_vaddr, (void*)(u64)bsp_rsp0,
                     (void*)pkt_va, (void*)kernel_window_vbase);
         init_jump_to_kernel(&ctx);
     }
@@ -455,7 +456,7 @@ static void phase_45_finalize(phyaddr_t kernel_root_pa, phyaddr_t init_root_pa,
 // ============================================================================
 // init_main — 主入口（E1：rdi = arg0 包 VA，rsi = arg1 init 窗口 vbase）
 // ============================================================================
-extern "C" void init_main(uint64_t header_va, uint64_t window_vbase) {
+extern "C" void init_main(u64 header_va, u64 window_vbase) {
     // ── E1 契约第一句：定格运行期物理窗口（arg1）。此后全程不再切换——
     //    E2 是能力保留换表（P2 = P1 全量深拷贝，init 窗口 / MMIO / 映像都带走）。
     g_phy_window_vbase = window_vbase;
@@ -471,13 +472,13 @@ extern "C" void init_main(uint64_t header_va, uint64_t window_vbase) {
     //    堆必须最先：basic_allocator / 占用声明单 / 页表台账节点都 new 在堆上。
     //    内存底座失败则在 init_memory_base 内部 halt；
     //    XSDT 找不到 = ACPI 2.0 缺失，属正常（全局保持 0），不 halt。
-    uint64_t heap_sz = (uint64_t)&__init_heap_end - (uint64_t)&__init_heap_start;
+    u64 heap_sz = (u64)&__init_heap_end - (u64)&__init_heap_start;
     g_init_heap.linktime_init((vaddr_t)&__init_heap_start,
-                              (uint32_t)heap_sz,
+                              (u32)heap_sz,
                               (vaddr_t)s_heap_bitmap);
     serial_port_init();   // 无串口（全局==0）时函数内部直接跳过
     init_ring_bind((void*)&__init_ringlog_start,
-                   (uint64_t)&__init_ringlog_end - (uint64_t)&__init_ringlog_start);
+                   (u64)&__init_ringlog_end - (u64)&__init_ringlog_start);
 
     // ── 资产树（handoff 清单）在 Phase 0 出生 ──
     //   只依赖 init 堆（链接期 arena，上面刚 linktime_init），不依赖页表/分区，
@@ -572,19 +573,19 @@ extern "C" void init_main(uint64_t header_va, uint64_t window_vbase) {
     vaddr_t fb_va = 0, hpet_va = 0;
     {
         const pass_through_device_info* pts =
-            (const pass_through_device_info*)((const uint8_t*)header +
+            (const pass_through_device_info*)((const u8*)header +
                                               header->pass_through_devices);
-        for (uint64_t i = 0; i < header->pass_through_device_info_count; i++) {
+        for (u64 i = 0; i < header->pass_through_device_info_count; i++) {
             if (pts[i].device_info != PASS_THROUGH_DEVICE_GRAPHICS_INFO)
                 continue;
             // specify_data 是包内 PA（包在 DRAM，窗口可达）；FrameBufferBase 是 MMIO PA，
             // 禁止 arg1 + pa——单独映射后再用。
-            gfx = (GlobalBasicGraphicInfoType*)PHYACC_VA((uint64_t)pts[i].specify_data);
+            gfx = (GlobalBasicGraphicInfoType*)PHYACC_VA((u64)pts[i].specify_data);
             if (gfx && gfx->FrameBufferBase && gfx->FrameBufferSize &&
                 (gfx->FrameBufferBase & 0xFFF) == 0) {
                 const vm_interval req = { .vpn    = 0,          // 0 = VA 哨兵：由分区来挑
                                           .ppn    = gfx->FrameBufferBase >> 12,
-                                          .npages = align_up((uint64_t)gfx->FrameBufferSize, 0x1000) >> 12,
+                                          .npages = align_up((u64)gfx->FrameBufferSize, 0x1000) >> 12,
                                           .access = KSPACE_RW_WC_ACCESS };
                 if (P1.vbase_alloc_map(req, &fb_va) != 0) {
                     init_printk("MMIO selfmap: FB vbase_alloc_map fail");
@@ -644,7 +645,7 @@ extern "C" void init_main(uint64_t header_va, uint64_t window_vbase) {
     // ── T2：kernel_tmp_table（新根）+ P2（P1 全量深拷贝）+ P3（私有高半）──
     //    三对象都在 init_main 栈上；4.5-0 自裁后不得再解引用（根 PA 提前取出）。
     init_printk("======== T2: kernel_tmp_table + P2 clone ========");
-    const uint64_t free_before_clone = page_allocator_v2::free_page_count();
+    const u64 free_before_clone = page_allocator_v2::free_page_count();
     mmu_root kernel_tmp_table(0, &mmu_rc);          // create：自建 PML4（kernel_pgtable）
     if (mmu_rc != 0) {
         init_printk("T2: kernel_tmp_table create fail loc=%lx", (unsigned long)mmu_rc);
@@ -680,7 +681,7 @@ extern "C" void init_main(uint64_t header_va, uint64_t window_vbase) {
     // kernel 不允许写死 COM1：它在 exec_env_prepare 的资产表 pour 之后立即认领
     // 本资产，再据此初始化/打印串口。值在 init_main 入口已由 loader 包字段定格。
     {
-        s_uart_base_desc = (uint64_t)g_uart_base_port;
+        s_uart_base_desc = (u64)g_uart_base_port;
         if (!asset_reg_add(asset_names::uart_base, &s_uart_base_desc)) {
             init_printk("asset dup: uart_base");
             init_fatal::halt(SRC_LOC());
@@ -698,7 +699,7 @@ extern "C" void init_main(uint64_t header_va, uint64_t window_vbase) {
         }
     }
 
-    uint64_t entry_vaddr = 0;
+    u64 entry_vaddr = 0;
     vaddr_t  kernel_vaddr_top = 0;   // phase_3a 产出 → phase_3b 的 P3 arena 起点
     init_printk("======== Phase 3a: load kernel.elf ========");
     if (phase_3a_load_kernel(&P3, &em, header, &entry_vaddr,
@@ -721,9 +722,9 @@ extern "C" void init_main(uint64_t header_va, uint64_t window_vbase) {
     // 语义态 transfer_package 入账穿越——kernel 收养 mem_map 后即知这些页被占用，
     // 且状态语义明确指向"交接信息包"（与普通持久元数据区分）。
     init_printk("======== Phase 4: build info package ========");
-    uint64_t segcnt = 0;
+    u64 segcnt = 0;
     phymem_segment* pure_view = basic_allocator::get_pure_memory_view(&segcnt);
-    constexpr uint64_t PKT_PAGES = 8;   // v2 含 free_segs_descriptors_table，8 页预算
+    constexpr u64 PKT_PAGES = 8;   // v2 含 free_segs_descriptors_table，8 页预算
     phyaddr_t pkt = page_allocator_v2::free_ram_explore(PKT_PAGES, 12);
     if (!pkt) { init_printk("pkt OOM"); init_fatal::halt(SRC_LOC()); }
     if (page_allocator_v2::pages_set({pkt, PKT_PAGES * 4096},
@@ -737,7 +738,7 @@ extern "C" void init_main(uint64_t header_va, uint64_t window_vbase) {
     }
 
     init_printk("Phase 4: info_pkt: paddr=%p pages=%u phymem_segments=%lu processors=%u",
-                (void*)(uint64_t)pkt, (unsigned)PKT_PAGES, (unsigned long)segcnt,
+                (void*)(u64)pkt, (unsigned)PKT_PAGES, (unsigned long)segcnt,
                  (unsigned)header->logical_processor_count);
 
     // init.leave_with_log=1 时，把 ring_log 复制一份到目标 RavenFS volume。

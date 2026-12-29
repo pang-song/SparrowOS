@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "ktime.h"
 #include "util/OS_utils.h"
 #include "arch/x86_64/cpuid_intel.h"
@@ -20,17 +21,17 @@
 
 // ── RTC 锚定状态 ─────────────────────────────────────────────
 static bool        g_rtc_ready        = false;
-static uint64_t    g_anchor_us;             // get_microsecond_stamp() at anchor
-static uint64_t    g_anchor_epoch_us;       // RTC epoch microseconds at anchor
-static int64_t     g_calib_offset_us;       // modify_time 校准偏移
+static u64    g_anchor_us;             // get_microsecond_stamp() at anchor
+static u64    g_anchor_epoch_us;       // RTC epoch microseconds at anchor
+static i64     g_calib_offset_us;       // modify_time 校准偏移
 
 // TSC 基准锚定（KVM/BARE）：tsc_regist() 标定完成前按 HPET 计时；标定完成后
 // 首次取时把 TSC 锚到同一 HPET 读数上，之后用 (rdtsc - base_tsc) 外推。
 // 这样不会在 tsc_regist 处从「HPET 自 init 启动累计」跳回「TSC 自 VM 启动累计」
 // （后者含固件 OVMF 时间，且两个起点相差数百 ms）。
 static bool     g_tsc_base_valid = false;
-static uint64_t g_tsc_base_tsc   = 0;
-static uint64_t g_tsc_base_us    = 0;
+static u64 g_tsc_base_tsc   = 0;
+static u64 g_tsc_base_us    = 0;
 
 // ── TSC → 时间 换算 ──────────────────────────────────────────
 //
@@ -40,14 +41,14 @@ static uint64_t g_tsc_base_us    = 0;
 //
 // 用 __uint128_t 避免乘法溢出。
 
-static inline uint64_t tsc_to_us(uint64_t ticks)
+static inline u64 tsc_to_us(u64 ticks)
 {
-    return (uint64_t)((__uint128_t)ticks * tsc_fs_per_cycle / FS_per_mius);
+    return (u64)((__uint128_t)ticks * tsc_fs_per_cycle / FS_per_mius);
 }
 
-static inline uint64_t tsc_to_ns(uint64_t ticks)
+static inline u64 tsc_to_ns(u64 ticks)
 {
-    return (uint64_t)((__uint128_t)ticks * tsc_fs_per_cycle / fs_per_ns);
+    return (u64)((__uint128_t)ticks * tsc_fs_per_cycle / fs_per_ns);
 }
 
 /*
@@ -68,10 +69,10 @@ miusecond_time_stamp_t ktime::get_microsecond_stamp()
         if (!wraith::kernel_va_ok(readonly_timer))
             WRAITH_LOG("H0 KTIME-BAD-TIMER pid=%u timer=%llx rsp=%llx gs=%llx ra=%llx\n",
                 (unsigned)fast_get_processor_id(),
-                (unsigned long long)(uint64_t)readonly_timer,
+                (unsigned long long)(u64)readonly_timer,
                 (unsigned long long)wraith::rsp_now(),
                 (unsigned long long)wraith::gs_now(),
-                (unsigned long long)(uint64_t)__builtin_return_address(0));
+                (unsigned long long)(u64)__builtin_return_address(0));
         return readonly_timer->get_time_stamp_in_us();
     }
 
@@ -94,7 +95,7 @@ miusecond_time_stamp_t ktime::get_microsecond_stamp()
     return g_tsc_base_us + tsc_to_us(rdtsc() - g_tsc_base_tsc);
 }
 
-uint64_t ktime::get_nanosecond_stamp()
+u64 ktime::get_nanosecond_stamp()
 {
     if (g_env == ENV_TCG)
         return 0;
@@ -104,9 +105,9 @@ uint64_t ktime::get_nanosecond_stamp()
 }
 
 // ── 忙等 ─────────────────────────────────────────────────────
-void ktime::microsecond_polling(uint64_t microseconds)
+void ktime::microsecond_polling(u64 microseconds)
 {
-    uint64_t deadline = get_microsecond_stamp() + microseconds;
+    u64 deadline = get_microsecond_stamp() + microseconds;
     while (get_microsecond_stamp() < deadline)
         asm volatile("pause");
 }
@@ -125,23 +126,23 @@ macro_tm ktime::GetTime_in_os()
         return t;
     }
 
-    uint64_t now_us   = get_microsecond_stamp();
-    uint64_t elapsed  = (now_us >= g_anchor_us) ? (now_us - g_anchor_us) : 0;
-    int64_t  cur_epoch_us = (int64_t)g_anchor_epoch_us
-                          + (int64_t)elapsed
+    u64 now_us   = get_microsecond_stamp();
+    u64 elapsed  = (now_us >= g_anchor_us) ? (now_us - g_anchor_us) : 0;
+    i64  cur_epoch_us = (i64)g_anchor_epoch_us
+                          + (i64)elapsed
                           + g_calib_offset_us;
     if (cur_epoch_us < 0)
         cur_epoch_us = 0;
 
-    uint64_t sec  = (uint64_t)cur_epoch_us / 1000000ULL;
-    uint64_t us_f = (uint64_t)cur_epoch_us % 1000000ULL;
-    epoch_sec_to_macro_tm(sec, (uint16_t)(us_f / 1000), &t);
+    u64 sec  = (u64)cur_epoch_us / 1000000ULL;
+    u64 us_f = (u64)cur_epoch_us % 1000000ULL;
+    epoch_sec_to_macro_tm(sec, (u16)(us_f / 1000), &t);
     return t;
 }
 
 int ktime::modify_time(macro_tm time)
 {
-    uint64_t given_epoch_us = macro_tm_to_epoch_sec(&time) * 1000000ULL;
+    u64 given_epoch_us = macro_tm_to_epoch_sec(&time) * 1000000ULL;
 
     if (!g_rtc_ready) {
         g_anchor_us       = get_microsecond_stamp();
@@ -151,10 +152,10 @@ int ktime::modify_time(macro_tm time)
         return 0;
     }
 
-    uint64_t now_us   = get_microsecond_stamp();
-    uint64_t elapsed  = (now_us >= g_anchor_us) ? (now_us - g_anchor_us) : 0;
-    int64_t  cur_epoch_us = (int64_t)g_anchor_epoch_us + (int64_t)elapsed;
-    g_calib_offset_us = (int64_t)given_epoch_us - cur_epoch_us;
+    u64 now_us   = get_microsecond_stamp();
+    u64 elapsed  = (now_us >= g_anchor_us) ? (now_us - g_anchor_us) : 0;
+    i64  cur_epoch_us = (i64)g_anchor_epoch_us + (i64)elapsed;
+    g_calib_offset_us = (i64)given_epoch_us - cur_epoch_us;
     return 0;
 }
 
@@ -178,16 +179,16 @@ int ktime::timer_cmp(const timer_node& a, const timer_node& b)
 namespace
 {
 ktime::per_cpu_timer_base* g_timer_bases = nullptr;
-uint32_t                   g_timer_ncpu  = 0;
+u32                   g_timer_ncpu  = 0;
 
-constexpr uint64_t kArmMinUs         = 10;      // 武装下限（hrtick_start: 10000 ns）
-constexpr uint64_t kArmDeadbandUs    = 5;       // 重编程死区（hrtick_needs_rearm: 5000 ns）
-constexpr uint64_t kHangBackoffMaxUs = 100000;  // hang 退避上限（100 ms）
-constexpr uint32_t kTickRetryMax     = 3;       // ISR 内连续处理轮数上限
+constexpr u64 kArmMinUs         = 10;      // 武装下限（hrtick_start: 10000 ns）
+constexpr u64 kArmDeadbandUs    = 5;       // 重编程死区（hrtick_needs_rearm: 5000 ns）
+constexpr u64 kHangBackoffMaxUs = 100000;  // hang 退避上限（100 ms）
+constexpr u32 kTickRetryMax     = 3;       // ISR 内连续处理轮数上限
 
 inline ktime::per_cpu_timer_base& base_of_self()
 {
-    uint32_t cpu = fast_get_processor_id();
+    u32 cpu = fast_get_processor_id();
     if (cpu >= g_timer_ncpu) cpu = 0;   // 防御：boot 已断言核数 ≤ MAX_PROCESSORS_COUNT
     return g_timer_bases[cpu];
 }
@@ -201,14 +202,14 @@ ktime::per_cpu_timer_base& ktime::timer_base()
     return base_of_self();
 }
 
-bool ktime::timer_base_init(uint32_t ncpu)
+bool ktime::timer_base_init(u32 ncpu)
 {
     if (g_timer_bases != nullptr) return true;
     if (ncpu == 0) return false;
     if (ncpu > MAX_PROCESSORS_COUNT) ncpu = MAX_PROCESSORS_COUNT;
 
-    const uint64_t bytes = sizeof(ktime::per_cpu_timer_base) * (uint64_t)ncpu;
-    const uint64_t pages = (bytes + 0xFFFull) >> 12;
+    const u64 bytes = sizeof(ktime::per_cpu_timer_base) * (u64)ncpu;
+    const u64 pages = (bytes + 0xFFFull) >> 12;
     phyaddr_t pbase = 0;
     int alloc_rc = FreePagesAllocator::alloc(pages << 12, BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, &pbase);
     if (pbase == 0 || alloc_rc < 0)
@@ -216,15 +217,15 @@ bool ktime::timer_base_init(uint32_t ncpu)
 
     ktime::per_cpu_timer_base* p =
         reinterpret_cast<ktime::per_cpu_timer_base*>(PHYACC_VA(pbase));
-    for (uint32_t i = 0; i < ncpu; ++i) new (&p[i]) ktime::per_cpu_timer_base();
+    for (u32 i = 0; i < ncpu; ++i) new (&p[i]) ktime::per_cpu_timer_base();
     g_timer_ncpu  = ncpu;
     g_timer_bases = p;
     return true;
 }
 
-void ktime::per_cpu_timer_base::arm_if_needed(uint64_t now_us)
+void ktime::per_cpu_timer_base::arm_if_needed(u64 now_us)
 {
-    const uint64_t next = next_deadline();
+    const u64 next = next_deadline();
     if (next == 0) {
         if (armed_us != 0) { heart_beat_alarm::cancel_clock(); armed_us = 0; }
         return;
@@ -232,7 +233,7 @@ void ktime::per_cpu_timer_base::arm_if_needed(uint64_t now_us)
 
     /* 过去的 deadline（或近到不足 10 µs）一律推到 now+10 µs：既不让硬件见到 0
      * （写 0 = 解除武装，绝不能当“立即”），也不给 timer DoS 留口子。 */
-    uint64_t target = next;
+    u64 target = next;
     if (target < now_us + kArmMinUs) target = now_us + kArmMinUs;
 
     if (armed_us != 0) {
@@ -243,7 +244,7 @@ void ktime::per_cpu_timer_base::arm_if_needed(uint64_t now_us)
     armed_us = target;
 }
 
-uint64_t ktime::timer_tick()
+u64 ktime::timer_tick()
 {
     /* 未就绪（boot 极早期）：维持旧行为（强制 resched），什么都不碰。 */
     if (g_timer_bases == nullptr) return TOKEN_FLAG_MASK_TOKEN_SCHEDULE;
@@ -252,11 +253,11 @@ uint64_t ktime::timer_tick()
     base.armed_us = 0;                    /* one-shot 已被消费 */
 
     bool     need_resched = false;
-    uint32_t retries      = 0;
-    const uint64_t entry  = get_microsecond_stamp();
+    u32 retries      = 0;
+    const u64 entry  = get_microsecond_stamp();
 
     for (;;) {
-        const uint64_t now = get_microsecond_stamp();
+        const u64 now = get_microsecond_stamp();
         timer_node* due = base.detach_due(now);
         if (due == nullptr) break;
 
@@ -278,13 +279,13 @@ uint64_t ktime::timer_tick()
 
         /* 连续 kTickRetryMax 轮都还有到期项：判定 hang（回调太慢 / 被虚拟化拖走），
          * 主动退避，避免中断活锁。对齐 hrtimer_interrupt 的 retries/hang_detected。 */
-        const uint64_t now2 = get_microsecond_stamp();
-        const uint64_t next = base.next_deadline();
+        const u64 now2 = get_microsecond_stamp();
+        const u64 next = base.next_deadline();
         ++base.nr_retries;
         if (next != 0 && next <= now2) {
-            const uint64_t delta = now2 - entry;
-            if (delta > base.max_hang_us) base.max_hang_us = (uint32_t)delta;
-            uint64_t backoff = delta;
+            const u64 delta = now2 - entry;
+            if (delta > base.max_hang_us) base.max_hang_us = (u32)delta;
+            u64 backoff = delta;
             if (backoff < kArmMinUs)         backoff = kArmMinUs;
             if (backoff > kHangBackoffMaxUs) backoff = kHangBackoffMaxUs;
             heart_beat_alarm::set_clock_by_offset(backoff);
@@ -298,14 +299,14 @@ uint64_t ktime::timer_tick()
     return need_resched ? TOKEN_FLAG_MASK_TOKEN_SCHEDULE : 0;
 }
 
-void ktime::renew_slice(uint64_t ddline_us)
+void ktime::renew_slice(u64 ddline_us)
 {
     if (g_timer_bases == nullptr) return;
     per_cpu_timer_base& base = base_of_self();
     if (!base.renew_timeslice(ddline_us)) {
         /* 只可能是「同一节点重复插入」= 逻辑违约。就地停住，不带着坏队列跑。 */
         pr_err("[ktime] renew_timeslice: duplicate insert cpu=%u\n",
-               (uint32_t)fast_get_processor_id());
+               (u32)fast_get_processor_id());
         for (;;) asm volatile("cli; hlt" ::: "memory");
     }
     base.arm_if_needed(get_microsecond_stamp());
@@ -316,21 +317,21 @@ namespace
 {
 /* 在属主核的 IPI 处理体里执行：把节点从本核队列摘掉。
  * IPI 处理体天然 IF=0，与同核时钟 ISR 互斥 ⇒ 不需要额外锁。 */
-uint64_t timer_erase_on_owner(void* arg)
+u64 timer_erase_on_owner(void* arg)
 {
     ktime::timer_node* n = (ktime::timer_node*)arg;
     return base_of_self().erase(*n) ? 1ull : 0ull;
 }
 } // namespace
 
-bool ktime::timer_register(timer_node& n, uint64_t ddline_us,
-                           uint64_t (*fn)(void*), void* ctx)
+bool ktime::timer_register(timer_node& n, u64 ddline_us,
+                           u64 (*fn)(void*), void* ctx)
 {
     if (g_timer_bases == nullptr)          return false;
     if (fn == nullptr || ddline_us == 0)   return false;   /* 0 = 「未武装」，保留 */
     if (n.rb.queued)                       return false;   /* 已在某条队列里 */
 
-    uint64_t flags;
+    u64 flags;
     asm volatile("pushfq; popq %0; cli" : "=r"(flags) :: "memory");
     per_cpu_timer_base& b = base_of_self();
     n.ddline_us = ddline_us;
@@ -338,7 +339,7 @@ bool ktime::timer_register(timer_node& n, uint64_t ddline_us,
     n.func      = fn;
     n.ctx       = ctx;
     n.kind      = node_kind::generic;
-    n.owner_cpu = (uint8_t)fast_get_processor_id();
+    n.owner_cpu = (u8)fast_get_processor_id();
     n.next_due  = nullptr;
     const bool ok = b.insert(n);
     if (ok) b.arm_if_needed(get_microsecond_stamp());
@@ -350,10 +351,10 @@ ktime::cancel_result ktime::timer_cancel_sync(timer_node& n)
 {
     if (g_timer_bases == nullptr) return cancel_result::failed;
 
-    const uint32_t self = (uint32_t)fast_get_processor_id();
+    const u32 self = (u32)fast_get_processor_id();
     if (n.owner_cpu == self) {
         /* 同核：cli 后与时钟 ISR 互斥，摘到就是摘到、摘不到就是已经到期。 */
-        uint64_t flags;
+        u64 flags;
         asm volatile("pushfq; popq %0; cli" : "=r"(flags) :: "memory");
         const bool erased = base_of_self().erase(n);
         if (flags & (1ull << 9)) asm volatile("sti" ::: "memory");
@@ -364,18 +365,18 @@ ktime::cancel_result ktime::timer_cancel_sync(timer_node& n)
      * 回调若正在跑，等它跑完；返回之后回调不会再执行。 */
     ipi_package_t ipi{};
     ipi.arg           = &n;
-    ipi.func          = (uint64_t)&timer_erase_on_owner;
+    ipi.func          = (u64)&timer_erase_on_owner;
     ipi.id            = n.owner_cpu;
     ipi.is_apicid     = false;
     ipi.is_returnable = true;
     const __uint128_t res = returnable_ipi_send(&ipi);
-    const uint64_t lo = (uint64_t)res;
+    const u64 lo = (u64)res;
     if (lo == 1)
-        return ((uint64_t)(res >> 64) != 0) ? cancel_result::cancelled
+        return ((u64)(res >> 64) != 0) ? cancel_result::cancelled
                                             : cancel_result::already_fired;
 
     pr_err("[ktime] timer_cancel_sync: remote erase failed lo=%llu owner=%u\n",
-           (unsigned long long)lo, (uint32_t)n.owner_cpu);
+           (unsigned long long)lo, (u32)n.owner_cpu);
     return cancel_result::failed;
 }
 

@@ -23,6 +23,7 @@
  * 重叠搬移用 __builtin_memmove（memmove 由 wheels.asm 提供）。
  * 本文件的拷贝区间互不重叠，普通 memcpy 语义足够（树内搬移见 rfs_extent.cpp）。
  */
+#include "abi/base_types.h"
 #include "init/ravenfs/rfs_file.h"
 #include "init/ravenfs/rfs_extent.h"
 
@@ -33,18 +34,18 @@ namespace rfs {
  * ════════════════════════════════════════════════════════════════ */
 bool pending_frees::grow()
 {
-    const uint32_t nc = (cap_ == 0) ? 32 : (cap_ * 2);
+    const u32 nc = (cap_ == 0) ? 32 : (cap_ * 2);
     pending_free* nv = static_cast<pending_free*>(
-        rfs_heap_alloc(heap_, (uint64_t)nc * sizeof(pending_free)));
+        rfs_heap_alloc(heap_, (u64)nc * sizeof(pending_free)));
     if (nv == nullptr) return false;
-    for (uint32_t i = 0; i < n_; ++i) nv[i] = v_[i];
+    for (u32 i = 0; i < n_; ++i) nv[i] = v_[i];
     rfs_heap_free(heap_, v_);
     v_   = nv;
     cap_ = nc;
     return true;
 }
 
-bool pending_frees::add(uint64_t ino, uint64_t base, uint64_t blocks)
+bool pending_frees::add(u64 ino, u64 base, u64 blocks)
 {
     if (blocks == 0) return true;
     if (n_ == cap_ && !grow()) return false;
@@ -55,10 +56,10 @@ bool pending_frees::add(uint64_t ino, uint64_t base, uint64_t blocks)
     return true;
 }
 
-void pending_frees::flush(mount& m, uint64_t ino)
+void pending_frees::flush(mount& m, u64 ino)
 {
-    uint32_t w = 0;
-    for (uint32_t i = 0; i < n_; ++i) {
+    u32 w = 0;
+    for (u32 i = 0; i < n_; ++i) {
         if (v_[i].ino == ino) {
             (void)m.blk_free(v_[i].base, v_[i].blocks);
         } else {
@@ -76,36 +77,36 @@ void pending_frees::drop()
     cap_ = 0;
 }
 
-uint64_t pending_frees::blocks_for(uint64_t ino) const
+u64 pending_frees::blocks_for(u64 ino) const
 {
-    uint64_t sum = 0;
-    for (uint32_t i = 0; i < n_; ++i)
+    u64 sum = 0;
+    for (u32 i = 0; i < n_; ++i)
         if (v_[i].ino == ino) sum += v_[i].blocks;
     return sum;
 }
 
 namespace {
 
-constexpr uint64_t fb          = fs_block_bytes;          /* 4096 */
-constexpr uint64_t inline_cap  = file_inline_capacity;    /* 160  */
+constexpr u64 fb          = fs_block_bytes;          /* 4096 */
+constexpr u64 inline_cap  = file_inline_capacity;    /* 160  */
 
-inline uint64_t ceil_blocks(uint64_t bytes)
+inline u64 ceil_blocks(u64 bytes)
 {
     return bytes / fb + ((bytes % fb) != 0 ? 1u : 0u);
 }
 
-inline uint64_t min_u64(uint64_t a, uint64_t b) { return (a < b) ? a : b; }
-inline uint64_t max_u64(uint64_t a, uint64_t b) { return (a > b) ? a : b; }
+inline u64 min_u64(u64 a, u64 b) { return (a < b) ? a : b; }
+inline u64 max_u64(u64 a, u64 b) { return (a > b) ? a : b; }
 
 /// PTR_INVALID 的两种历史写法：全 1（mkfs）与低 52 位全 1（god 比较口径）
-inline bool ptr_is_invalid(uint64_t v)
+inline bool ptr_is_invalid(u64 v)
 {
-    return v == PTR_INVALID || v == (uint64_t)(PTR_INVALID & RFS_MASK52);
+    return v == PTR_INVALID || v == (u64)(PTR_INVALID & RFS_MASK52);
 }
 
-inline uint64_t extent_phys_of(const extent_t& e) { return RFS_PTR_ADDR(e.block_base); }
+inline u64 extent_phys_of(const extent_t& e) { return RFS_PTR_ADDR(e.block_base); }
 
-inline extent_t make_extent(uint64_t fblk, uint64_t len, uint64_t phys)
+inline extent_t make_extent(u64 fblk, u64 len, u64 phys)
 {
     extent_t e{};
     e.fblkbase = fblk;
@@ -116,7 +117,7 @@ inline extent_t make_extent(uint64_t fblk, uint64_t len, uint64_t phys)
 }
 
 /// 待释放区间：有 inode 身份 → 挂 pending（提交后 free）；否则立即 free
-int defer_range(mount& m, uint64_t owner_ino, uint64_t base, uint64_t blocks)
+int defer_range(mount& m, u64 owner_ino, u64 base, u64 blocks)
 {
     if (blocks == 0) return RC_OK;
     if (owner_ino == 0) return m.blk_free(base, blocks);
@@ -126,8 +127,8 @@ int defer_range(mount& m, uint64_t owner_ino, uint64_t base, uint64_t blocks)
 /* ── 本次新分配的段（升序，用于零垫底判定 + 回滚）── */
 struct seg_list {
     extent_t* v   = nullptr;
-    uint32_t  n   = 0;
-    uint32_t  cap = 0;
+    u32  n   = 0;
+    u32  cap = 0;
     const heap_env_t* heap = nullptr;
     explicit seg_list(const heap_env_t* h) : heap(h) {}
     ~seg_list() { rfs_heap_free(heap, v); }
@@ -137,11 +138,11 @@ struct seg_list {
     bool push(const extent_t& e)
     {
         if (n == cap) {
-            const uint32_t nc = (cap == 0) ? 8 : (cap * 2);
+            const u32 nc = (cap == 0) ? 8 : (cap * 2);
             extent_t* nv = static_cast<extent_t*>(
-                rfs_heap_alloc(heap, (uint64_t)nc * sizeof(extent_t)));
+                rfs_heap_alloc(heap, (u64)nc * sizeof(extent_t)));
             if (nv == nullptr) return false;
-            for (uint32_t i = 0; i < n; ++i) nv[i] = v[i];
+            for (u32 i = 0; i < n; ++i) nv[i] = v[i];
             rfs_heap_free(heap, v);
             v = nv;
             cap = nc;
@@ -155,13 +156,13 @@ struct seg_list {
  * 在既有 direct run 内把字节域 [from, to) 清零（读-改-写，不碰相邻字节）。
  * from/to 是文件内绝对字节偏移；调用方保证落在 [0, blocks*4096)。
  */
-bool zero_direct_range(io& I, uint64_t base, uint64_t from, uint64_t to)
+bool zero_direct_range(io& I, u64 base, u64 from, u64 to)
 {
-    uint8_t blk[fb];
+    u8 blk[fb];
     while (from < to) {
-        const uint64_t b   = from / fb;
-        const uint64_t lo  = from % fb;
-        uint64_t       n   = fb - lo;
+        const u64 b   = from / fb;
+        const u64 lo  = from % fb;
+        u64       n   = fb - lo;
         if (n > to - from) n = to - from;
         if (!I.read_block(base + b, blk)) return false;
         __builtin_memset(blk + lo, 0, n);
@@ -176,19 +177,19 @@ bool zero_direct_range(io& I, uint64_t base, uint64_t from, uint64_t to)
  *   · 整块覆盖 → 走 io.write_blocks 批量直写（不读旧块）；
  *   · 部分块   → 读-改-写（不覆盖块内相邻数据）。
  */
-bool write_direct_range(io& I, uint64_t base, uint64_t from, uint64_t to,
-                        const uint8_t* src)
+bool write_direct_range(io& I, u64 base, u64 from, u64 to,
+                        const u8* src)
 {
-    uint8_t blk[fb];
-    const uint64_t src0 = from;
+    u8 blk[fb];
+    const u64 src0 = from;
     while (from < to) {
-        const uint64_t b  = from / fb;
-        const uint64_t lo = from % fb;
-        uint64_t       n  = fb - lo;
+        const u64 b  = from / fb;
+        const u64 lo = from % fb;
+        u64       n  = fb - lo;
         if (n > to - from) n = to - from;
 
         if (lo == 0 && n == fb) {
-            uint64_t run = (to - from) / fb;
+            u64 run = (to - from) / fb;
             if (!I.write_blocks(base + b, run, src + (from - src0))) return false;
             from += run * fb;
             continue;
@@ -206,22 +207,22 @@ bool write_direct_range(io& I, uint64_t base, uint64_t from, uint64_t to,
  *   · 新块未写区必须读 0（direct 态洞零垫底，draft §5.3）；
  *   · 用户写域整块覆盖时批量直写（等价于“零垫底后全块覆盖”，省一次读）。
  */
-bool write_new_suffix(io& I, uint64_t base, uint64_t b0, uint64_t b1,
-                      uint64_t offset, uint64_t end, const uint8_t* user)
+bool write_new_suffix(io& I, u64 base, u64 b0, u64 b1,
+                      u64 offset, u64 end, const u8* user)
 {
     if (b0 >= b1) return true;
-    const uint64_t ub0 = offset / fb;
-    const uint64_t ub1 = (end - 1) / fb;
-    uint8_t blk[fb];
+    const u64 ub0 = offset / fb;
+    const u64 ub1 = (end - 1) / fb;
+    u8 blk[fb];
 
-    uint64_t b = b0;
+    u64 b = b0;
     while (b < b1) {
         const bool pure = (b >= ub0 && b <= ub1 && offset <= b * fb &&
                            end >= (b + 1) * fb);
         if (pure) {
-            uint64_t run = 1;
+            u64 run = 1;
             while (b + run < b1) {
-                const uint64_t nb = b + run;
+                const u64 nb = b + run;
                 if (!(nb >= ub0 && nb <= ub1 && offset <= nb * fb &&
                       end >= (nb + 1) * fb))
                     break;
@@ -234,8 +235,8 @@ bool write_new_suffix(io& I, uint64_t base, uint64_t b0, uint64_t b1,
         }
         __builtin_memset(blk, 0, fb);
         if (b >= ub0 && b <= ub1) {
-            const uint64_t ws = (offset > b * fb) ? offset : b * fb;
-            const uint64_t we = (end < (b + 1) * fb) ? end : (b + 1) * fb;
+            const u64 ws = (offset > b * fb) ? offset : b * fb;
+            const u64 we = (end < (b + 1) * fb) ? end : (b + 1) * fb;
             if (we > ws)
                 __builtin_memcpy(blk + (ws - b * fb), user + (ws - offset), we - ws);
         }
@@ -256,32 +257,32 @@ bool write_new_suffix(io& I, uint64_t base, uint64_t b0, uint64_t b1,
  * 调用（尾被占直接 direct_to_extent，O(1) 映射旧 run）。
  */
 struct new_run_plan {
-    uint64_t base        = 0;
-    uint64_t blocks      = 0;
+    u64 base        = 0;
+    u64 blocks      = 0;
     bool     from_inline = false;
-    const uint8_t* old_inline = nullptr;
-    uint64_t old_size    = 0;
-    uint64_t old_base    = 0;
-    uint64_t old_blocks  = 0;
-    uint64_t offset      = 0;
-    uint64_t end         = 0;
-    const uint8_t* user  = nullptr;
+    const u8* old_inline = nullptr;
+    u64 old_size    = 0;
+    u64 old_base    = 0;
+    u64 old_blocks  = 0;
+    u64 offset      = 0;
+    u64 end         = 0;
+    const u8* user  = nullptr;
 };
 
 bool build_new_run(io& I, const new_run_plan& p)
 {
-    const uint64_t ub0 = p.offset / fb;
-    const uint64_t ub1 = (p.end - 1) / fb;
-    uint8_t blk[fb];
+    const u64 ub0 = p.offset / fb;
+    const u64 ub1 = (p.end - 1) / fb;
+    u8 blk[fb];
 
-    uint64_t b = 0;
+    u64 b = 0;
     while (b < p.blocks) {
         const bool pure = (b >= ub0 && b <= ub1 && p.offset <= b * fb &&
                            p.end >= (b + 1) * fb);
         if (pure) {
-            uint64_t run = 1;
+            u64 run = 1;
             while (b + run < p.blocks) {
-                const uint64_t nb = b + run;
+                const u64 nb = b + run;
                 if (!(nb >= ub0 && nb <= ub1 && p.offset <= nb * fb &&
                       p.end >= (nb + 1) * fb))
                     break;
@@ -296,7 +297,7 @@ bool build_new_run(io& I, const new_run_plan& p)
         __builtin_memset(blk, 0, fb);
         if (p.from_inline) {
             if (b == 0 && p.old_size > 0) {
-                const uint64_t n = min_u64(p.old_size, inline_cap);
+                const u64 n = min_u64(p.old_size, inline_cap);
                 __builtin_memcpy(blk, p.old_inline, n);
             }
         } else if (b < p.old_blocks) {
@@ -305,8 +306,8 @@ bool build_new_run(io& I, const new_run_plan& p)
                 __builtin_memset(blk + (p.old_size % fb), 0, fb - (p.old_size % fb));
         }
         if (b >= ub0 && b <= ub1) {
-            const uint64_t ws = (p.offset > b * fb) ? p.offset : b * fb;
-            const uint64_t we = (p.end < (b + 1) * fb) ? p.end : (b + 1) * fb;
+            const u64 ws = (p.offset > b * fb) ? p.offset : b * fb;
+            const u64 we = (p.end < (b + 1) * fb) ? p.end : (b + 1) * fb;
             if (we > ws)
                 __builtin_memcpy(blk + (ws - b * fb), p.user + (ws - p.offset),
                                  we - ws);
@@ -326,11 +327,11 @@ bool build_new_run(io& I, const new_run_plan& p)
  * unmap 失败 → 该段保持“树仍引用 + 块仍 used”（只泄漏，不悬垂）。
  * @return 首个错误码（RC_OK = 全部干净回滚）
  */
-int rollback_segments(mount& m, uint64_t* root, uint64_t owner_ino, seg_list* segs,
-                      uint32_t from)
+int rollback_segments(mount& m, u64* root, u64 owner_ino, seg_list* segs,
+                      u32 from)
 {
     int first_err = RC_OK;
-    for (uint32_t i = segs->n; i > from; --i) {
+    for (u32 i = segs->n; i > from; --i) {
         const extent_t e = segs->v[i - 1];
         const int rc = extent_unmap(m, root, owner_ino, e);
         if (rc == RC_OK) {
@@ -349,7 +350,7 @@ int rollback_segments(mount& m, uint64_t* root, uint64_t owner_ino, seg_list* se
  *   · unmap 成功 / 记录不存在 → 归还物理块；
  *   · unmap 也失败 → **保留块（泄漏）**，绝不让树指向已 free 的块。
  */
-void undo_map(mount& m, uint64_t* root, uint64_t owner_ino, const extent_t& e,
+void undo_map(mount& m, u64* root, u64 owner_ino, const extent_t& e,
               bool free_phys)
 {
     const int rc = extent_unmap(m, root, owner_ino, e);
@@ -364,19 +365,19 @@ void undo_map(mount& m, uint64_t* root, uint64_t owner_ino, const extent_t& e,
  *   · 其余走 alloc_soft（每次最多 want 块），直到域填满；
  *   · 失败：本次新分配段逆序 unmap + free，返回错误码（树零改动）。
  */
-int alloc_map_hole(mount& m, uint64_t* root, uint64_t owner_ino, uint64_t l0,
-                   uint64_t l1, bool anchored, uint64_t anchor_phys_end,
+int alloc_map_hole(mount& m, u64* root, u64 owner_ino, u64 l0,
+                   u64 l1, bool anchored, u64 anchor_phys_end,
                    seg_list* segs)
 {
-    const uint32_t mark = segs->n;
-    uint64_t cur  = l0;
-    uint64_t need = l1 - l0;
+    const u32 mark = segs->n;
+    u64 cur  = l0;
+    u64 need = l1 - l0;
     bool use_anchor = anchored;
 
     while (need > 0) {
         if (use_anchor) {
             use_anchor = false;
-            uint64_t got = 0;
+            u64 got = 0;
             const int rc = m.blk_occupy_tail(anchor_phys_end - 1, need, &got);
             if (rc == RC_ERR_IO || rc == RC_ERR_STATE) {
                 (void)rollback_segments(m, root, owner_ino, segs, mark);
@@ -402,7 +403,7 @@ int alloc_map_hole(mount& m, uint64_t* root, uint64_t owner_ino, uint64_t l0,
             /* occupy 一块都没拿到 → 退回软分配 */
         }
 
-        uint64_t b = 0, got = 0;
+        u64 b = 0, got = 0;
         const int rc = m.blk_alloc_soft(need, &b, &got);
         if (rc != RC_OK) {
             (void)rollback_segments(m, root, owner_ino, segs, mark);
@@ -433,10 +434,10 @@ int alloc_map_hole(mount& m, uint64_t* root, uint64_t owner_ino, uint64_t l0,
  * 每轮重新 begin（walk 到 cur）：map 会改写树节点，任何跨调用的扫描缓存都
  * 不可信；重扫一次是 O(log n) 节点读，比“缓存失效判断”可靠。
  */
-int alloc_holes(mount& m, uint64_t* root, uint64_t owner_ino, uint64_t d0, uint64_t d1,
+int alloc_holes(mount& m, u64* root, u64 owner_ino, u64 d0, u64 d1,
                 seg_list* segs)
 {
-    uint64_t cur = d0;
+    u64 cur = d0;
     while (cur < d1) {
         extent_scan sc;
         int rc = sc.begin(m, *root, cur);
@@ -449,9 +450,9 @@ int alloc_holes(mount& m, uint64_t* root, uint64_t owner_ino, uint64_t d0, uint6
             return alloc_map_hole(m, root, owner_ino, cur, d1, false, 0, segs);
         }
         if (rec.fblkbase > cur) {              /* 记录间隙洞 [cur, rec.start) */
-            const uint64_t h1 = min_u64(rec.fblkbase, d1);
+            const u64 h1 = min_u64(rec.fblkbase, d1);
             bool anchored = false;
-            uint64_t anchor = 0;
+            u64 anchor = 0;
             if (cur > 0) {                     /* 左邻 = 覆盖 cur-1 的记录 */
                 extent_scan ps;
                 rc = ps.begin(m, *root, cur - 1);
@@ -468,7 +469,7 @@ int alloc_holes(mount& m, uint64_t* root, uint64_t owner_ino, uint64_t d0, uint6
             cur = h1;
             continue;
         }
-        const uint64_t e = rec.fblkbase + rec.length;
+        const u64 e = rec.fblkbase + rec.length;
         cur = (e > cur) ? e : (cur + 1);
     }
     return RC_OK;
@@ -480,18 +481,18 @@ int alloc_holes(mount& m, uint64_t* root, uint64_t owner_ino, uint64_t d0, uint6
  *   · 旧块：整块覆盖直写，否则读-改-写。
  * segs 升序，块号升序推进 → 单游标 O(1) 判定“新块”。
  */
-int write_extent_domain(mount& m, uint64_t root, uint64_t d0, uint64_t d1,
-                        uint64_t offset, uint64_t end, const uint8_t* user,
-                        seg_list* segs, bool from_inline, const uint8_t* inline_data,
-                        uint64_t old_inline_len)
+int write_extent_domain(mount& m, u64 root, u64 d0, u64 d1,
+                        u64 offset, u64 end, const u8* user,
+                        seg_list* segs, bool from_inline, const u8* inline_data,
+                        u64 old_inline_len)
 {
     extent_scan sc;
     int rc = sc.begin(m, root, d0);
     if (rc != RC_OK) return rc;
 
-    uint64_t cur  = d0;
-    uint32_t seg_i = 0;
-    uint8_t blk[fb];
+    u64 cur  = d0;
+    u32 seg_i = 0;
+    u8 blk[fb];
     extent_t rec{};
 
     while (cur < d1) {
@@ -500,27 +501,27 @@ int write_extent_domain(mount& m, uint64_t root, uint64_t d0, uint64_t d1,
         if (r == 0) return RC_ERR_STATE;           /* 洞未分配 = 规划/映射不自洽 */
         if (rec.fblkbase > cur) return RC_ERR_STATE;
 
-        uint64_t bend = rec.fblkbase + rec.length;
+        u64 bend = rec.fblkbase + rec.length;
         if (bend > d1) bend = d1;
-        const uint64_t rphys = extent_phys_of(rec);
+        const u64 rphys = extent_phys_of(rec);
 
-        for (uint64_t b = cur; b < bend; ) {
+        for (u64 b = cur; b < bend; ) {
             while (seg_i < segs->n &&
                    b >= segs->v[seg_i].fblkbase + segs->v[seg_i].length)
                 ++seg_i;
             const bool is_new = (seg_i < segs->n && b >= segs->v[seg_i].fblkbase);
-            const uint64_t phys = rphys + (b - rec.fblkbase);
-            const uint64_t b_off = b * fb;
-            const uint64_t ws = (offset > b_off) ? offset : b_off;
-            const uint64_t we = (end < b_off + fb) ? end : (b_off + fb);
+            const u64 phys = rphys + (b - rec.fblkbase);
+            const u64 b_off = b * fb;
+            const u64 ws = (offset > b_off) ? offset : b_off;
+            const u64 we = (end < b_off + fb) ? end : (b_off + fb);
 
             if (ws == b_off && we == b_off + fb) {
                 /* 整块写：同一 extent 记录内 phys 逐块连续、源也连续 → 聚合成
                  * 一次 write_blocks。否则 1 MiB 追加会退化成 256 条 4K 命令
                  * （真盘实测 21 MiB/s；聚合后走 DMA scratch 分片，数量级恢复）。 */
-                uint64_t run = 1;
+                u64 run = 1;
                 while (b + run < bend) {
-                    const uint64_t nb_off = (b + run) * fb;
+                    const u64 nb_off = (b + run) * fb;
                     if (offset > nb_off || end < nb_off + fb) break;
                     ++run;
                 }
@@ -532,7 +533,7 @@ int write_extent_domain(mount& m, uint64_t root, uint64_t d0, uint64_t d1,
             if (is_new) {
                 __builtin_memset(blk, 0, fb);
                 if (from_inline && b == 0 && old_inline_len > 0) {
-                    const uint64_t n = min_u64(old_inline_len, inline_cap);
+                    const u64 n = min_u64(old_inline_len, inline_cap);
                     __builtin_memcpy(blk, inline_data, n);
                 }
             } else {
@@ -549,16 +550,16 @@ int write_extent_domain(mount& m, uint64_t root, uint64_t d0, uint64_t d1,
 }
 
 /// 树查找 + RMW 清零文件字节域 [lo, hi)（洞跳过；越 EOF 由调用方裁剪）
-int zero_extent_bytes(mount& m, uint64_t root, uint64_t lo, uint64_t hi)
+int zero_extent_bytes(mount& m, u64 root, u64 lo, u64 hi)
 {
     if (lo >= hi) return RC_OK;
-    uint8_t blk[fb];
-    uint64_t cur = lo;
+    u8 blk[fb];
+    u64 cur = lo;
     while (cur < hi) {
-        const uint64_t b  = cur / fb;
-        const uint64_t b_off = b * fb;
-        const uint64_t we = min_u64(hi, b_off + fb);
-        uint64_t phys = 0;
+        const u64 b  = cur / fb;
+        const u64 b_off = b * fb;
+        const u64 we = min_u64(hi, b_off + fb);
+        u64 phys = 0;
         const int rc = extent_lookup(m, root, b, &phys);
         if (rc == RC_OK) {
             if (!m.io_.read_block(phys, blk)) return RC_ERR_IO;
@@ -574,17 +575,17 @@ int zero_extent_bytes(mount& m, uint64_t root, uint64_t lo, uint64_t hi)
 
 /* ── 形态迁移：inline → extent / direct → extent（旧 run 零搬移映射）── */
 
-int64_t inline_to_extent(mount& m, raven_Inode_t& in, uint64_t offset,
-                         const uint8_t* user, uint64_t len, uint64_t newsize,
-                         uint64_t owner_ino)
+i64 inline_to_extent(mount& m, raven_Inode_t& in, u64 offset,
+                         const u8* user, u64 len, u64 newsize,
+                         u64 owner_ino)
 {
-    const uint64_t end = offset + len;
-    const uint64_t d0  = offset / fb;
-    const uint64_t d1  = (end + fb - 1) / fb;
-    const uint64_t old_size = in.size;
-    const uint8_t* old_inline = in.inline_data;
+    const u64 end = offset + len;
+    const u64 d0  = offset / fb;
+    const u64 d1  = (end + fb - 1) / fb;
+    const u64 old_size = in.size;
+    const u8* old_inline = in.inline_data;
 
-    uint64_t root = 0;
+    u64 root = 0;
     int rc = extent_new_root_leaf(m, owner_ino, &root);
     if (rc != RC_OK) return -rc;
 
@@ -597,7 +598,7 @@ int64_t inline_to_extent(mount& m, raven_Inode_t& in, uint64_t offset,
             (void)extent_discard_tree(m, root);
             return -rc;
         }
-        uint8_t blk[fb];
+        u8 blk[fb];
         __builtin_memset(blk, 0, fb);
         if (old_size > 0)
             __builtin_memcpy(blk, old_inline, min_u64(old_size, inline_cap));
@@ -626,21 +627,21 @@ int64_t inline_to_extent(mount& m, raven_Inode_t& in, uint64_t offset,
     in.size      = newsize;
     in.data_root = root;
     RFS_INO1_SET_DIRECT(in, 0);
-    return (int64_t)len;
+    return (i64)len;
 }
 
-int64_t direct_to_extent(mount& m, raven_Inode_t& in, uint64_t offset,
-                         const uint8_t* user, uint64_t len, uint64_t newsize,
-                         uint64_t owner_ino)
+i64 direct_to_extent(mount& m, raven_Inode_t& in, u64 offset,
+                         const u8* user, u64 len, u64 newsize,
+                         u64 owner_ino)
 {
-    const uint64_t base    = in.data_root;
-    const uint64_t oldceil = ceil_blocks(in.size);
-    const uint64_t newceil = ceil_blocks(newsize);
-    const uint64_t end     = offset + len;
+    const u64 base    = in.data_root;
+    const u64 oldceil = ceil_blocks(in.size);
+    const u64 newceil = ceil_blocks(newsize);
+    const u64 end     = offset + len;
     if (ptr_is_invalid(base)) return -RC_ERR_STATE;
     if (newceil < oldceil) return -RC_ERR_STATE;
 
-    uint64_t root = 0;
+    u64 root = 0;
     int rc = extent_new_root_leaf(m, owner_ino, &root);
     if (rc != RC_OK) return -rc;
 
@@ -652,10 +653,10 @@ int64_t direct_to_extent(mount& m, raven_Inode_t& in, uint64_t offset,
     }
 
     seg_list segs(m.heap());
-    uint64_t cur = oldceil;
+    u64 cur = oldceil;
     /* 先重认物理尾前缀（调用方在换 run 失败时已归还，这里重新占） */
     if (newceil > oldceil) {
-        uint64_t got = 0;
+        u64 got = 0;
         const int orc = m.blk_occupy_tail(base + oldceil - 1, newceil - oldceil, &got);
         if (orc == RC_ERR_IO || orc == RC_ERR_STATE) {
             (void)extent_discard_tree(m, root);
@@ -679,7 +680,7 @@ int64_t direct_to_extent(mount& m, raven_Inode_t& in, uint64_t offset,
     }
 
     const bool anchored = (cur > oldceil);
-    const uint64_t anchor = anchored ? (base + cur) : 0;
+    const u64 anchor = anchored ? (base + cur) : 0;
     rc = alloc_map_hole(m, &root, owner_ino, cur, newceil, anchored, anchor, &segs);
     if (rc != RC_OK) {
         (void)rollback_segments(m, &root, owner_ino, &segs, 0);
@@ -687,8 +688,8 @@ int64_t direct_to_extent(mount& m, raven_Inode_t& in, uint64_t offset,
         return -rc;
     }
 
-    const uint64_t d0 = offset / fb;
-    const uint64_t d1 = (end + fb - 1) / fb;
+    const u64 d0 = offset / fb;
+    const u64 d1 = (end + fb - 1) / fb;
     rc = write_extent_domain(m, root, d0, d1, offset, end, user, &segs, false,
                              nullptr, 0);
     if (rc != RC_OK) {
@@ -700,19 +701,19 @@ int64_t direct_to_extent(mount& m, raven_Inode_t& in, uint64_t offset,
     in.size      = newsize;
     in.data_root = root;
     RFS_INO1_SET_DIRECT(in, 0);
-    return (int64_t)len;
+    return (i64)len;
 }
 
-int64_t extent_pwrite_dispatch(mount& m, raven_Inode_t& in, uint64_t offset,
-                               const uint8_t* user, uint64_t len, uint64_t newsize,
-                               uint64_t owner_ino)
+i64 extent_pwrite_dispatch(mount& m, raven_Inode_t& in, u64 offset,
+                               const u8* user, u64 len, u64 newsize,
+                               u64 owner_ino)
 {
-    uint64_t root = in.data_root;
+    u64 root = in.data_root;
     if (ptr_is_invalid(root)) return -RC_ERR_STATE;
 
-    const uint64_t end = offset + len;
-    const uint64_t d0  = offset / fb;
-    const uint64_t d1  = (end + fb - 1) / fb;
+    const u64 end = offset + len;
+    const u64 d0  = offset / fb;
+    const u64 d1  = (end + fb - 1) / fb;
 
     seg_list segs(m.heap());
     int rc = alloc_holes(m, &root, owner_ino, d0, d1, &segs);
@@ -732,14 +733,14 @@ int64_t extent_pwrite_dispatch(mount& m, raven_Inode_t& in, uint64_t offset,
     in.size      = newsize;
     in.data_root = root;
     RFS_INO1_SET_DIRECT(in, 0);
-    return (int64_t)len;
+    return (i64)len;
 }
 
 /// 把 extent 树里落在 [l0, l1) 的记录段逐段 unmap（打洞/缩容共用）
-int unmap_tree_range(mount& m, uint64_t* root, uint64_t owner_ino, uint64_t l0,
-                     uint64_t l1)
+int unmap_tree_range(mount& m, u64* root, u64 owner_ino, u64 l0,
+                     u64 l1)
 {
-    uint64_t cur = l0;
+    u64 cur = l0;
     int guard = 0;
     while (cur < l1) {
         if (++guard > 1000000) return RC_ERR_STATE;
@@ -759,8 +760,8 @@ int unmap_tree_range(mount& m, uint64_t* root, uint64_t owner_ino, uint64_t l0,
         if (r < 0) return -r;
         if (!found) break;
 
-        const uint64_t s = max_u64(cur, rec.fblkbase);
-        const uint64_t t = min_u64(l1, rec.fblkbase + rec.length);
+        const u64 s = max_u64(cur, rec.fblkbase);
+        const u64 t = min_u64(l1, rec.fblkbase + rec.length);
         if (s >= t) break;
 
         extent_t cut = make_extent(s, t - s, extent_phys_of(rec) + (s - rec.fblkbase));
@@ -785,7 +786,7 @@ file_shape file_shape_of(const raven_Inode_t& in)
     return RFS_INO1_GET_DIRECT(in.word1) ? file_shape::direct : file_shape::extent;
 }
 
-bool file_direct_run(const raven_Inode_t& in, uint64_t* base, uint64_t* blocks)
+bool file_direct_run(const raven_Inode_t& in, u64* base, u64* blocks)
 {
     if (file_shape_of(in) != file_shape::direct) return false;
     if (ptr_is_invalid(in.data_root)) return false;
@@ -797,37 +798,37 @@ bool file_direct_run(const raven_Inode_t& in, uint64_t* base, uint64_t* blocks)
 /* ════════════════════════════════════════════════════════════════
  * pwrite
  * ════════════════════════════════════════════════════════════════ */
-static int64_t file_pwrite_impl(mount& m, raven_Inode_t& in, uint64_t offset,
-                                const void* buf, uint64_t len, run_ref* superseded,
-                                uint64_t owner_ino)
+static i64 file_pwrite_impl(mount& m, raven_Inode_t& in, u64 offset,
+                                const void* buf, u64 len, run_ref* superseded,
+                                u64 owner_ino)
 {
     if (superseded != nullptr) *superseded = run_ref{};
     if (len == 0) return 0;                       /* POSIX：零长写不扩文件 */
     if (buf == nullptr) return -RC_ERR_STATE;
-    if (len > (uint64_t)INT64_MAX) return -RC_ERR_STATE;
+    if (len > (u64)INT64_MAX) return -RC_ERR_STATE;
     if (offset > ~0ULL - len) return -RC_ERR_STATE;
 
-    const uint32_t type = RFS_INO1_GET_TYPE(in.word1);
+    const u32 type = RFS_INO1_GET_TYPE(in.word1);
     if (type == INODE_TYPE_DIR) return -RC_ERR_IS_DIR;
     if (type != INODE_TYPE_REGULAR) return -RC_ERR_STATE;
 
-    const uint8_t* user = static_cast<const uint8_t*>(buf);
-    const uint64_t end  = offset + len;
-    const uint64_t newsize = (end > in.size) ? end : in.size;
+    const u8* user = static_cast<const u8*>(buf);
+    const u64 end  = offset + len;
+    const u64 newsize = (end > in.size) ? end : in.size;
     const file_shape shape = file_shape_of(in);
 
     /* ── inline：容量内直接写；溢出 → direct 候选，失败再 extent 回退 ── */
     if (shape == file_shape::inline_file) {
         if (newsize <= inline_cap) {
             if (offset > in.size)
-                __builtin_memset(in.inline_data + in.size, 0, (uint64_t)(offset - in.size));
+                __builtin_memset(in.inline_data + in.size, 0, (u64)(offset - in.size));
             __builtin_memcpy(in.inline_data + offset, user, len);
             in.size = newsize;
-            return (int64_t)len;
+            return (i64)len;
         }
 
-        const uint64_t newceil = ceil_blocks(newsize);
-        uint64_t base = 0;
+        const u64 newceil = ceil_blocks(newsize);
+        u64 base = 0;
         const int rc = m.blk_alloc(newceil, 0, &base);
         if (rc == RC_OK) {
             new_run_plan plan{};
@@ -847,7 +848,7 @@ static int64_t file_pwrite_impl(mount& m, raven_Inode_t& in, uint64_t offset,
             in.size      = newsize;
             in.data_root = base;
             RFS_INO1_SET_DIRECT(in, 1);
-            return (int64_t)len;
+            return (i64)len;
         }
         if (rc != RC_ERR_NO_BLOCK) return -rc;
         return inline_to_extent(m, in, offset, user, len, newsize, owner_ino);
@@ -856,9 +857,9 @@ static int64_t file_pwrite_impl(mount& m, raven_Inode_t& in, uint64_t offset,
     /* ── direct ── */
     if (shape == file_shape::direct) {
         if (ptr_is_invalid(in.data_root)) return -RC_ERR_STATE;
-        const uint64_t base    = in.data_root;
-        const uint64_t oldceil = ceil_blocks(in.size);
-        const uint64_t newceil = ceil_blocks(newsize);
+        const u64 base    = in.data_root;
+        const u64 oldceil = ceil_blocks(in.size);
+        const u64 newceil = ceil_blocks(newsize);
 
         /* (a) 覆盖写 / 增长未跨块界：零新段，原地 RMW，不重拷旧数据 */
         if (newceil <= oldceil) {
@@ -867,16 +868,16 @@ static int64_t file_pwrite_impl(mount& m, raven_Inode_t& in, uint64_t offset,
             }
             if (!write_direct_range(m.io_, base, offset, end, user)) return -RC_ERR_IO;
             in.size = newsize;
-            return (int64_t)len;
+            return (i64)len;
         }
 
         /* (b) 增长：先尝试物理尾原地扩（occupy_tail 前缀认领） */
-        const uint64_t extra = newceil - oldceil;
-        const uint64_t tail  = base + oldceil;
-        const uint64_t avail = (tail < m.data_end_)
+        const u64 extra = newceil - oldceil;
+        const u64 tail  = base + oldceil;
+        const u64 avail = (tail < m.data_end_)
                                    ? m.data_end_ - tail
                                    : 0;
-        uint64_t got = 0;
+        u64 got = 0;
         int orc = RC_ERR_NO_BLOCK;
         if (extra <= avail) {
             orc = m.blk_occupy_tail(base + oldceil - 1, extra, &got);
@@ -885,7 +886,7 @@ static int64_t file_pwrite_impl(mount& m, raven_Inode_t& in, uint64_t offset,
 
         if (orc == RC_OK && got == extra) {
             if (offset > in.size) {
-                const uint64_t old_gap_end = min_u64(offset, oldceil * fb);
+                const u64 old_gap_end = min_u64(offset, oldceil * fb);
                 if (!zero_direct_range(m.io_, base, in.size, old_gap_end)) {
                     (void)m.blk_free(tail, got);
                     return -RC_ERR_IO;
@@ -895,7 +896,7 @@ static int64_t file_pwrite_impl(mount& m, raven_Inode_t& in, uint64_t offset,
                 (void)m.blk_free(tail, got);
                 return -RC_ERR_IO;
             }
-            const uint64_t old_user_end = min_u64(end, oldceil * fb);
+            const u64 old_user_end = min_u64(end, oldceil * fb);
             if (offset < old_user_end) {
                 if (!write_direct_range(m.io_, base, offset, old_user_end, user)) {
                     (void)m.blk_free(tail, got);
@@ -903,7 +904,7 @@ static int64_t file_pwrite_impl(mount& m, raven_Inode_t& in, uint64_t offset,
                 }
             }
             in.size = newsize;
-            return (int64_t)len;
+            return (i64)len;
         }
 
         /* 部分认领也要先归还（它们从未被 inode 引用），再走零搬移转 extent */
@@ -924,7 +925,7 @@ static int64_t file_pwrite_impl(mount& m, raven_Inode_t& in, uint64_t offset,
                 (unsigned long long)extra, (unsigned long long)got,
                 (unsigned long long)in.size);
 
-        const int64_t done = direct_to_extent(m, in, offset, user, len, newsize,
+        const i64 done = direct_to_extent(m, in, offset, user, len, newsize,
                                               owner_ino);
         if (done >= 0) {
             rfs_log(m.env, LOG_LEVEL_INFO,
@@ -945,11 +946,11 @@ static int64_t file_pwrite_impl(mount& m, raven_Inode_t& in, uint64_t offset,
 /* 唯一公开入口：写完（含部分写）就把 mtime/ctime 推到"此刻"。
  * 包在 impl 外层而不是塞进十几处 return：成功语义只有一个判据（返回值 > 0），
  * 失败路径绝不能改时间戳——那会让"写失败"和"写成功"在宿主侧长得一样。 */
-int64_t file_pwrite(mount& m, raven_Inode_t& in, uint64_t offset,
-                    const void* buf, uint64_t len, run_ref* superseded,
-                    uint64_t owner_ino)
+i64 file_pwrite(mount& m, raven_Inode_t& in, u64 offset,
+                    const void* buf, u64 len, run_ref* superseded,
+                    u64 owner_ino)
 {
-    const int64_t r = file_pwrite_impl(m, in, offset, buf, len, superseded, owner_ino);
+    const i64 r = file_pwrite_impl(m, in, offset, buf, len, superseded, owner_ino);
     if (r > 0) inode_touch_modify(in, m.env);
     return r;
 }
@@ -957,66 +958,66 @@ int64_t file_pwrite(mount& m, raven_Inode_t& in, uint64_t offset,
 /* ════════════════════════════════════════════════════════════════
  * pread
  * ════════════════════════════════════════════════════════════════ */
-int64_t file_pread(mount& m, const raven_Inode_t& in, uint64_t offset,
-                   void* buf, uint64_t len)
+i64 file_pread(mount& m, const raven_Inode_t& in, u64 offset,
+                   void* buf, u64 len)
 {
     if (len == 0) return 0;
     if (buf == nullptr) return -RC_ERR_STATE;
-    if (len > (uint64_t)INT64_MAX) return -RC_ERR_STATE;
+    if (len > (u64)INT64_MAX) return -RC_ERR_STATE;
     if (offset > ~0ULL - len) return -RC_ERR_STATE;
 
-    const uint32_t type = RFS_INO1_GET_TYPE(in.word1);
+    const u32 type = RFS_INO1_GET_TYPE(in.word1);
     if (type == INODE_TYPE_DIR) return -RC_ERR_IS_DIR;
     if (type != INODE_TYPE_REGULAR) return -RC_ERR_STATE;
 
     if (offset >= in.size) return 0;              /* 越 EOF：正常短读 0 */
-    uint64_t n = in.size - offset;
+    u64 n = in.size - offset;
     if (n > len) n = len;
 
-    uint8_t* dst = static_cast<uint8_t*>(buf);
+    u8* dst = static_cast<u8*>(buf);
     const file_shape shape = file_shape_of(in);
 
     if (shape == file_shape::inline_file) {
         __builtin_memcpy(dst, in.inline_data + offset, n);
-        return (int64_t)n;
+        return (i64)n;
     }
 
     if (shape == file_shape::direct) {
         if (ptr_is_invalid(in.data_root)) return -RC_ERR_STATE;
-        const uint64_t base = in.data_root;
-        uint8_t blk[fb];
-        uint64_t done = 0;
+        const u64 base = in.data_root;
+        u8 blk[fb];
+        u64 done = 0;
         while (done < n) {
-            const uint64_t abs = offset + done;
-            const uint64_t b   = abs / fb;
-            const uint64_t lo  = abs % fb;
-            uint64_t       chunk = fb - lo;
+            const u64 abs = offset + done;
+            const u64 b   = abs / fb;
+            const u64 lo  = abs % fb;
+            u64       chunk = fb - lo;
             if (chunk > n - done) chunk = n - done;
             if (!m.io_.read_block(base + b, blk)) return -RC_ERR_IO;
             __builtin_memcpy(dst + done, blk + lo, chunk);
             done += chunk;
         }
-        return (int64_t)n;
+        return (i64)n;
     }
 
     /* ── extent：树查找 + 洞读零 ── */
-    const uint64_t root = in.data_root;
+    const u64 root = in.data_root;
     if (ptr_is_invalid(root)) return -RC_ERR_STATE;
 
-    const uint64_t end = offset + n;
-    uint64_t cur = offset / fb;
-    const uint64_t d1 = (end + fb - 1) / fb;
+    const u64 end = offset + n;
+    u64 cur = offset / fb;
+    const u64 d1 = (end + fb - 1) / fb;
 
     extent_scan sc;
     int rc = sc.begin(m, root, cur);
     if (rc != RC_OK) return -rc;
 
-    uint8_t blk[fb];
+    u8 blk[fb];
     extent_t rec{};
     while (cur < d1) {
         const int r = sc.next(m, &rec);
         if (r < 0) return r;
-        const uint64_t hole_lo = max_u64(cur * fb, offset);
+        const u64 hole_lo = max_u64(cur * fb, offset);
         if (r == 0) {                                  /* 树尾洞 */
             __builtin_memset(dst + (hole_lo - offset), 0, end - hole_lo);
             break;
@@ -1026,24 +1027,24 @@ int64_t file_pread(mount& m, const raven_Inode_t& in, uint64_t offset,
             break;
         }
         if (rec.fblkbase > cur) {                      /* 记录间隙洞 */
-            const uint64_t hz_end = min_u64(rec.fblkbase * fb, end);
+            const u64 hz_end = min_u64(rec.fblkbase * fb, end);
             if (hz_end > hole_lo)
                 __builtin_memset(dst + (hole_lo - offset), 0, hz_end - hole_lo);
             cur = rec.fblkbase;
         }
-        uint64_t bend = rec.fblkbase + rec.length;
+        u64 bend = rec.fblkbase + rec.length;
         if (bend > d1) bend = d1;
-        const uint64_t rphys = extent_phys_of(rec);
-        for (uint64_t b = cur; b < bend; ) {
-            const uint64_t b_off = b * fb;
-            const uint64_t lo = max_u64(offset, b_off);
-            const uint64_t hi = min_u64(end, b_off + fb);
+        const u64 rphys = extent_phys_of(rec);
+        for (u64 b = cur; b < bend; ) {
+            const u64 b_off = b * fb;
+            const u64 lo = max_u64(offset, b_off);
+            const u64 hi = min_u64(end, b_off + fb);
             if (lo >= hi) { ++b; continue; }
             if (lo == b_off && hi == b_off + fb) {
                 /* 整块读：phys/逻辑/目标都连续 → 一次 read_blocks（与写路径对称） */
-                uint64_t run = 1;
+                u64 run = 1;
                 while (b + run < bend) {
-                    const uint64_t nb_off = (b + run) * fb;
+                    const u64 nb_off = (b + run) * fb;
                     if (offset > nb_off || end < nb_off + fb) break;
                     ++run;
                 }
@@ -1059,16 +1060,16 @@ int64_t file_pread(mount& m, const raven_Inode_t& in, uint64_t offset,
         }
         cur = bend;
     }
-    return (int64_t)n;
+    return (i64)n;
 }
 
 /* ════════════════════════════════════════════════════════════════
  * punch_hole
  * ════════════════════════════════════════════════════════════════ */
-int file_punch_hole(mount& m, raven_Inode_t& in, uint64_t offset, uint64_t len,
-                    uint64_t owner_ino)
+int file_punch_hole(mount& m, raven_Inode_t& in, u64 offset, u64 len,
+                    u64 owner_ino)
 {
-    const uint32_t type = RFS_INO1_GET_TYPE(in.word1);
+    const u32 type = RFS_INO1_GET_TYPE(in.word1);
     if (type == INODE_TYPE_DIR) return -RC_ERR_IS_DIR;
     if (type != INODE_TYPE_REGULAR) return -RC_ERR_STATE;
     if (len == 0) return 0;
@@ -1076,24 +1077,24 @@ int file_punch_hole(mount& m, raven_Inode_t& in, uint64_t offset, uint64_t len,
     if (offset >= in.size) return 0;                        /* 越过 EOF：no-op */
 
     const file_shape shape = file_shape_of(in);
-    const uint64_t size = in.size;
-    const uint64_t end = offset + len;
+    const u64 size = in.size;
+    const u64 end = offset + len;
 
     if (shape == file_shape::inline_file) {
-        const uint64_t he = min_u64(end, size);
+        const u64 he = min_u64(end, size);
         if (he > offset) __builtin_memset(in.inline_data + offset, 0, he - offset);
         return 0;
     }
 
-    const uint64_t roundup = ceil_blocks(size) * fb;
-    const uint64_t clamp_end = min_u64(end, roundup);
+    const u64 roundup = ceil_blocks(size) * fb;
+    const u64 clamp_end = min_u64(end, roundup);
     if (offset >= clamp_end) return 0;
-    const uint64_t db_start = (offset + fb - 1) / fb;
-    const uint64_t db_end = clamp_end / fb;
-    const uint64_t oldceil = ceil_blocks(size);
+    const u64 db_start = (offset + fb - 1) / fb;
+    const u64 db_end = clamp_end / fb;
+    const u64 oldceil = ceil_blocks(size);
 
     if (shape == file_shape::direct) {
-        const uint64_t base = in.data_root;
+        const u64 base = in.data_root;
         if (ptr_is_invalid(base)) return -RC_ERR_STATE;
 
         if (db_start >= db_end) {                            /* 无整块域：就地清零 */
@@ -1102,7 +1103,7 @@ int file_punch_hole(mount& m, raven_Inode_t& in, uint64_t offset, uint64_t len,
         }
 
         /* direct → extent 物化（旧 run 零搬移映射进树） */
-        uint64_t root = 0;
+        u64 root = 0;
         int rc = extent_new_root_leaf(m, owner_ino, &root);
         if (rc != RC_OK) return -rc;
         if (db_start > 0) {
@@ -1132,7 +1133,7 @@ int file_punch_hole(mount& m, raven_Inode_t& in, uint64_t offset, uint64_t len,
     }
 
     /* ── extent ── */
-    uint64_t root = in.data_root;
+    u64 root = in.data_root;
     if (ptr_is_invalid(root)) return -RC_ERR_STATE;
 
     /* 残块先按字节清零（它们在保留块里，unmap 之后再查也没问题，这里更直观） */
@@ -1155,16 +1156,16 @@ int file_punch_hole(mount& m, raven_Inode_t& in, uint64_t offset, uint64_t len,
 /* ════════════════════════════════════════════════════════════════
  * truncate
  * ════════════════════════════════════════════════════════════════ */
-static int file_truncate_impl(mount& m, raven_Inode_t& in, uint64_t new_size,
-                              uint64_t owner_ino)
+static int file_truncate_impl(mount& m, raven_Inode_t& in, u64 new_size,
+                              u64 owner_ino)
 {
-    const uint32_t type = RFS_INO1_GET_TYPE(in.word1);
+    const u32 type = RFS_INO1_GET_TYPE(in.word1);
     if (type == INODE_TYPE_DIR) return -RC_ERR_IS_DIR;
     if (type != INODE_TYPE_REGULAR) return -RC_ERR_STATE;
     if (new_size == in.size) return 0;
 
     const file_shape shape = file_shape_of(in);
-    const uint64_t size = in.size;
+    const u64 size = in.size;
 
     /* ── 扩容 ── */
     if (new_size > size) {
@@ -1178,14 +1179,14 @@ static int file_truncate_impl(mount& m, raven_Inode_t& in, uint64_t new_size,
             return 0;
         }
         /* inline>160 / direct：分片零写（direct 语义要求无洞） */
-        uint8_t zeros[fb];
+        u8 zeros[fb];
         __builtin_memset(zeros, 0, sizeof(zeros));
-        uint64_t off = size;
+        u64 off = size;
         while (off < new_size) {
-            uint64_t chunk = new_size - off;
+            u64 chunk = new_size - off;
             if (chunk > sizeof(zeros)) chunk = sizeof(zeros);
-            const int64_t w = file_pwrite(m, in, off, zeros, chunk, nullptr, owner_ino);
-            if (w != (int64_t)chunk) return (w < 0) ? (int)w : -RC_ERR_IO;
+            const i64 w = file_pwrite(m, in, off, zeros, chunk, nullptr, owner_ino);
+            if (w != (i64)chunk) return (w < 0) ? (int)w : -RC_ERR_IO;
             off += chunk;
         }
         return 0;
@@ -1198,17 +1199,17 @@ static int file_truncate_impl(mount& m, raven_Inode_t& in, uint64_t new_size,
         return 0;
     }
 
-    const uint64_t oldceil = ceil_blocks(size);
-    const uint64_t newceil = ceil_blocks(new_size);
+    const u64 oldceil = ceil_blocks(size);
+    const u64 newceil = ceil_blocks(new_size);
 
     /* 缩到 inline 容量内：读回前 new_size 字节 → 回迁 inline → 释放外置资产 */
     if (new_size <= inline_cap) {
-        uint8_t keep[inline_cap];
-        const int64_t got = file_pread(m, in, 0, keep, new_size);
-        if (got != (int64_t)new_size) return (got < 0) ? (int)got : -RC_ERR_STATE;
+        u8 keep[inline_cap];
+        const i64 got = file_pread(m, in, 0, keep, new_size);
+        if (got != (i64)new_size) return (got < 0) ? (int)got : -RC_ERR_STATE;
 
-        const uint64_t old_root = in.data_root;
-        const uint64_t old_blocks = oldceil;
+        const u64 old_root = in.data_root;
+        const u64 old_blocks = oldceil;
 
         in.size = new_size;
         in.data_root = PTR_INVALID;
@@ -1225,7 +1226,7 @@ static int file_truncate_impl(mount& m, raven_Inode_t& in, uint64_t new_size,
     }
 
     if (shape == file_shape::direct) {
-        const uint64_t base = in.data_root;
+        const u64 base = in.data_root;
         if (ptr_is_invalid(base)) return -RC_ERR_STATE;
         if ((new_size % fb) != 0) {                    /* EOF 残块清零到块上界 */
             if (!zero_direct_range(m.io_, base, new_size, newceil * fb))
@@ -1237,7 +1238,7 @@ static int file_truncate_impl(mount& m, raven_Inode_t& in, uint64_t new_size,
     }
 
     /* ── extent 缩容 ── */
-    uint64_t root = in.data_root;
+    u64 root = in.data_root;
     if (ptr_is_invalid(root)) return -RC_ERR_STATE;
 
     if ((new_size % fb) != 0) {                        /* T3：EOF 残块越界字节清零 */
@@ -1253,12 +1254,12 @@ static int file_truncate_impl(mount& m, raven_Inode_t& in, uint64_t new_size,
 
     /* 出口坍缩判定：根叶 + 单条 + 整域覆盖 [0,newceil) → 回 direct */
     bool collapse = false;
-    uint64_t collapse_base = 0;
+    u64 collapse_base = 0;
     {
         extent_trace tr;
         rc = extent_walk(m, root, 0, &tr);
         if (rc == RC_OK && tr.depth == 1) {
-            uint8_t* lbuf = static_cast<uint8_t*>(
+            u8* lbuf = static_cast<u8*>(
                 rfs_heap_alloc(m.heap(), extent_node_bytes));
             if (lbuf == nullptr) { in.data_root = root; return -RC_ERR_STATE; }
             if (!m.io_.read_piece(tr.blocks[0], lbuf)) {
@@ -1269,7 +1270,7 @@ static int file_truncate_impl(mount& m, raven_Inode_t& in, uint64_t new_size,
             Bptree_extent_leaf_node_t* leaf =
                 reinterpret_cast<Bptree_extent_leaf_node_t*>(lbuf);
             if (!RFS_PP_IS_INNER(leaf->meta.parent_ptr) &&
-                (uint16_t)RFS_PP_COUNT(leaf->meta.parent_ptr) == 1) {
+                (u16)RFS_PP_COUNT(leaf->meta.parent_ptr) == 1) {
                 const extent_t e0 = leaf->extents[0];
                 if (e0.fblkbase == 0 && e0.fblkbase + e0.length == newceil) {
                     collapse = true;
@@ -1297,7 +1298,7 @@ static int file_truncate_impl(mount& m, raven_Inode_t& in, uint64_t new_size,
 
 /* 唯一公开入口：截断成功才动时间戳（rc == 0）。缩容路径内部会调 file_pwrite
  * 做零搬移，那层的包装已经推过一次；这里再推一次是同一瞬间的幂等写。 */
-int file_truncate(mount& m, raven_Inode_t& in, uint64_t new_size, uint64_t owner_ino)
+int file_truncate(mount& m, raven_Inode_t& in, u64 new_size, u64 owner_ino)
 {
     const int rc = file_truncate_impl(m, in, new_size, owner_ino);
     if (rc == 0) inode_touch_modify(in, m.env);

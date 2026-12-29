@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "arch/x86_64/core_hardwares/NVMe/NVMe_surface.h"
 #include "arch/x86_64/core_hardwares/NVMe/Identify_structues.h"
 #include "arch/x86_64/core_hardwares/NVMe/cmd_build.h"
@@ -15,10 +16,10 @@
 #include <arch/x86_64/cpuid_intel.h>
 #include "Scheduler/kthread_abi.h"
 #include "ktime.h"          // shutdown 的 max(RTD3E, 1s) 绝对 deadline
-extern uint32_t logical_processor_count;
+extern u32 logical_processor_count;
 
 NVMe_Controller::node* NVMe_Controller::node_array;
-uint32_t NVMe_Controller::controllers_count;
+u32 NVMe_Controller::controllers_count;
 
 /* D0-4（0.2.2.5 S4）：活动控制器侵入链 + 表头叶锁。
  * 常量初始化（无全局 C++ 构造函数）：ListIntrusive 空链、spinlock UNLOCKED。
@@ -42,18 +43,18 @@ void nvme_live_ctrl_unlink(NVMe_Controller* c)
     if (c->ctrl_link.linked) (void)live_ctrls.erase(*c);
 }
 
-uint32_t nvme_live_ctrl_count()
+u32 nvme_live_ctrl_count()
 {
-    uint32_t n = 0;
+    u32 n = 0;
     spinlock_interrupt_about_guard g(g_live_ctrls_lock);
     for (auto it = live_ctrls.begin(); it != live_ctrls.end(); ++it) ++n;
     return n;
 }
 
-uint32_t nvme_live_ctrl_snapshot(NVMe_Controller** out, uint32_t cap)
+u32 nvme_live_ctrl_snapshot(NVMe_Controller** out, u32 cap)
 {
     if (out == nullptr || cap == 0) return 0;
-    uint32_t n = 0;
+    u32 n = 0;
     spinlock_interrupt_about_guard g(g_live_ctrls_lock);
     for (auto it = live_ctrls.begin();
          it != live_ctrls.end() && n < cap; ++it) {
@@ -67,26 +68,26 @@ uint32_t nvme_live_ctrl_snapshot(NVMe_Controller** out, uint32_t cap)
 // ============================================================
 namespace {
 
-constexpr uint64_t CAP_TO(uint64_t cap)    { return (cap >> 24) & 0xFF; }
-constexpr uint64_t CAP_DSTRD(uint64_t cap) { return (cap >> 32) & 0xF; }
+constexpr u64 CAP_TO(u64 cap)    { return (cap >> 24) & 0xFF; }
+constexpr u64 CAP_DSTRD(u64 cap) { return (cap >> 32) & 0xF; }
 
-constexpr uint32_t CC_EN   = 1u << 0;
-constexpr uint32_t CC_IOCQES_SHIFT = 20;
-constexpr uint32_t CC_IOSQES_SHIFT = 16;
-constexpr uint32_t INTMC = (1u << 1) | (1u << 2);  // bits 1:2
+constexpr u32 CC_EN   = 1u << 0;
+constexpr u32 CC_IOCQES_SHIFT = 20;
+constexpr u32 CC_IOSQES_SHIFT = 16;
+constexpr u32 INTMC = (1u << 1) | (1u << 2);  // bits 1:2
 
-constexpr uint32_t CSTS_RDY = 1u << 0;
-constexpr uint32_t CSTS_CFS = 1u << 1;
+constexpr u32 CSTS_RDY = 1u << 0;
+constexpr u32 CSTS_CFS = 1u << 1;
 
-constexpr uint16_t DEFAULT_ADMIN_QUEUE_ENTRIES = 64;
-constexpr uint32_t SQ_ENTRY_SIZE = 64;
-constexpr uint32_t CQ_ENTRY_SIZE = 16;
+constexpr u16 DEFAULT_ADMIN_QUEUE_ENTRIES = 64;
+constexpr u32 SQ_ENTRY_SIZE = 64;
+constexpr u32 CQ_ENTRY_SIZE = 16;
 
 static int alloc_contiguous_pages(void** va_out,
                                   phyaddr_t* pa_out,
-                                  uint32_t page_count,
+                                  u32 page_count,
                                   size_t zero_size) {
-    const uint64_t bytes = (uint64_t)page_count << 12;
+    const u64 bytes = (u64)page_count << 12;
     phyaddr_t pa = 0;
     int alloc_rc = FreePagesAllocator::alloc(
         bytes, BUDDY_ALLOC_DEFAULT_FLAG, page_state_t::kernel_pinned, &pa);
@@ -108,11 +109,11 @@ static int alloc_contiguous_pages(void** va_out,
 // wait_for_ready
 // ============================================================
 bool NVMe_Controller::wait_for_ready(head_regs_t* regs, bool target,
-                                     uint32_t timeout_500ms)
+                                     u32 timeout_500ms)
 {
-    uint32_t remain_ms = timeout_500ms * 500;
+    u32 remain_ms = timeout_500ms * 500;
     while (remain_ms > 0) {
-        uint32_t csts = regs->controller_status;
+        u32 csts = regs->controller_status;
         if (csts & CSTS_CFS) return false;
         if (((csts & CSTS_RDY) != 0) == target) return true;
         kthread_sleep_hres(1 * 1000);
@@ -129,14 +130,14 @@ bool NVMe_Controller::wait_for_ready(head_regs_t* regs, bool target,
 // ============================================================
 NVMe::command_result_t NVMe_Controller::hmb_alloc()
 {
-    uint32_t hmpre_4k = *(uint32_t*)(admin_buffer.vbase() + 0x110);
+    u32 hmpre_4k = *(u32*)(admin_buffer.vbase() + 0x110);
     if (hmpre_4k == 0) {
         pr_info("[NVMe] HMB not recommended\n");
         return NVMe::command_result_t{};
     }
 
-    uint32_t page_count = hmpre_4k;
-    const uint64_t buf_bytes = (uint64_t)page_count << 12;
+    u32 page_count = hmpre_4k;
+    const u64 buf_bytes = (u64)page_count << 12;
 
     phyaddr_t buf_pa = 0;
     int alloc_rc = FreePagesAllocator::alloc(
@@ -148,10 +149,10 @@ NVMe::command_result_t NVMe_Controller::hmb_alloc()
     void* buf = (void*)PHYACC_VA(buf_pa);
     ksetmem_8(buf, 0, buf_bytes);
 
-    uint32_t cc = head_regs->controller_configuration;
-    uint32_t mps_shift = 12 + ((cc >> 7) & 0xF);
-    uint32_t mps       = 1u << mps_shift;
-    uint32_t mps_units = page_count * 4096 / mps;
+    u32 cc = head_regs->controller_configuration;
+    u32 mps_shift = 12 + ((cc >> 7) & 0xF);
+    u32 mps       = 1u << mps_shift;
+    u32 mps_units = page_count * 4096 / mps;
 
     // 栈上构建描述符——cmd_submit_and_process 同步完成
     NVMe::features_detail::hmb_descriptor_t desc;
@@ -169,8 +170,8 @@ NVMe::command_result_t NVMe_Controller::hmb_alloc()
         NVMe::features::FID_HOST_MEMORY_BUFFER,
         en.raw,                    // CDW11: EHM
         mps_units,                 // CDW12: HSIZE（MPS 单位）
-        (uint32_t)desc_pa,         // CDW13: HMDLLA
-        (uint32_t)(desc_pa >> 32), // CDW14: HMDLUA
+        (u32)desc_pa,         // CDW13: HMDLLA
+        (u32)(desc_pa >> 32), // CDW14: HMDLUA
         1);                        // CDW15: HMDLEC（1 个描述符）
 
     // 先把描述符写入 HMB 缓冲区头部（控制器可能在命令返回后读取）
@@ -187,11 +188,11 @@ NVMe::command_result_t NVMe_Controller::hmb_alloc()
 
     hmb_buffer.vpn  = reinterpret_cast<vaddr_t>(buf) >> 12;
     hmb_buffer.ppn  = buf_pa >> 12;
-    hmb_buffer.npages = (uint64_t)page_count;
+    hmb_buffer.npages = (u64)page_count;
     hmb_buffer.access = KSPACE_RW_UC_ACCESS;
 
     pr_info("[NVMe] HMB enabled: %u pages (%u MPS units)\n",
-            (uint32_t)page_count, (uint32_t)mps_units);
+            (u32)page_count, (u32)mps_units);
     return NVMe::command_result_t{};
 }
 
@@ -215,8 +216,8 @@ NVMe::command_result_t NVMe_Controller::hmb_free()
     pr_info("[NVMe] HMB freed\n");
     return NVMe::command_result_t{};
 }
-NVMe_Controller::NVMe_Controller(vaddr_t ecam, uint16_t pcie_seg, uint8_t pcie_bus,
-                                 uint8_t pcie_dev, uint8_t pcie_func)
+NVMe_Controller::NVMe_Controller(vaddr_t ecam, u16 pcie_seg, u8 pcie_bus,
+                                 u8 pcie_dev, u8 pcie_func)
     : ecam(ecam), pcie_seg(pcie_seg), pcie_bus(pcie_bus),
       pcie_dev(pcie_dev), pcie_func(pcie_func)
 {
@@ -247,9 +248,9 @@ int NVMe_Controller::second_stage_init()
 {
     // ---- 1. 读 CAP ----
     NVMe::cap_reg_t cap{ .value = head_regs->cap };
-    uint32_t to = cap.field.to;
-    IO_SQ_ENTRY_COUNT = min(DEFAULT_IO_SQ_ENTRY_COUNT, (uint16_t)cap.field.mqes);
-    IO_CQ_ENTRY_COUNT = min(DEFAULT_IO_CQ_ENTRY_COUNT, (uint16_t)cap.field.mqes);
+    u32 to = cap.field.to;
+    IO_SQ_ENTRY_COUNT = min(DEFAULT_IO_SQ_ENTRY_COUNT, (u16)cap.field.mqes);
+    IO_CQ_ENTRY_COUNT = min(DEFAULT_IO_CQ_ENTRY_COUNT, (u16)cap.field.mqes);
 
     // 硬性要求：cap.mqes 必须 ≥ I/O 队列数
     if (cap.field.mqes < sq_count - 1)
@@ -270,8 +271,8 @@ int NVMe_Controller::second_stage_init()
         return -ETIMEDOUT;
 
     // ---- 3. 分配 Admin 队列环 ----
-    uint32_t asq_bytes = align_up(DEFAULT_ADMIN_QUEUE_ENTRIES * SQ_ENTRY_SIZE, 4096);
-    uint32_t acq_bytes = align_up(DEFAULT_ADMIN_QUEUE_ENTRIES * CQ_ENTRY_SIZE, 4096);
+    u32 asq_bytes = align_up(DEFAULT_ADMIN_QUEUE_ENTRIES * SQ_ENTRY_SIZE, 4096);
+    u32 acq_bytes = align_up(DEFAULT_ADMIN_QUEUE_ENTRIES * CQ_ENTRY_SIZE, 4096);
 
     void* asq_va = nullptr;
     phyaddr_t asq_pa = 0;
@@ -284,7 +285,7 @@ int NVMe_Controller::second_stage_init()
     if (alloc_rc < 0) return alloc_rc;
 
     // ---- 4. AQA + ASQ/ACQ 基址 ----
-    uint32_t aqa = (DEFAULT_ADMIN_QUEUE_ENTRIES - 1) |
+    u32 aqa = (DEFAULT_ADMIN_QUEUE_ENTRIES - 1) |
                    ((DEFAULT_ADMIN_QUEUE_ENTRIES - 1) << 16);
     head_regs->admin_queue_attributes      = aqa;
     head_regs->admin_submission_queue_base = asq_pa;
@@ -313,7 +314,7 @@ int NVMe_Controller::second_stage_init()
     cqs[0].cq_ring = acq_pa;
     cqs[0].num_of_entries = DEFAULT_ADMIN_QUEUE_ENTRIES;
 
-    pr_info("[NVMe] Controller CAP=%lx nn=\n", (uint64_t)cap.value);
+    pr_info("[NVMe] Controller CAP=%lx nn=\n", (u64)cap.value);
 
     // ---- 7. Identify Controller ----
     // 使用 pre_init 中分配的 admin_buffer（1 页，4096 字节）
@@ -339,41 +340,41 @@ int NVMe_Controller::second_stage_init()
         return NVMe::command_result_errno(r);
     } }
 
-    pr_info("[NVMe] VID=0x%x NN=%u\n", (uint32_t)id_ctrl->vid, (uint32_t)id_ctrl->nn);
+    pr_info("[NVMe] VID=0x%x NN=%u\n", (u32)id_ctrl->vid, (u32)id_ctrl->nn);
 
     // ---- 8b. 填充身份标识 ----
     identity.vid    = id_ctrl->vid;
-    identity.did    = *(volatile uint16_t*)(ecam + 0x02);
+    identity.did    = *(volatile u16*)(ecam + 0x02);
     identity.ssvid  = id_ctrl->ssvid;
     __builtin_memcpy(identity.serial, id_ctrl->sn, 20);
     __builtin_memcpy(identity.model,  id_ctrl->mn, 40);
     identity.cntlid = id_ctrl->cntlid;
     pr_info("[NVMe] Identity: 0x%x:%x cntlid=%u\n",
-            (uint32_t)identity.vid, (uint32_t)identity.did, (uint32_t)identity.cntlid);
+            (u32)identity.vid, (u32)identity.did, (u32)identity.cntlid);
 
     // ---- 8c. MDTS → 单次传输上限 ----
     // MDTS: 2^n × CAP.MPSMIN；0 = 无限制 → 2MB 兜底
     {
-        uint64_t mpsmin = 1ull << (12 + cap.field.mps_min);
-        uint8_t mdts    = id_ctrl->mdts;
+        u64 mpsmin = 1ull << (12 + cap.field.mps_min);
+        u8 mdts    = id_ctrl->mdts;
         if (mdts == 0) {
             max_transfer_bytes = 2 * 1024 * 1024;
         } else {
-            uint64_t exp = (mdts >= 32) ? (1ull << 32) : (1ull << mdts);
+            u64 exp = (mdts >= 32) ? (1ull << 32) : (1ull << mdts);
             max_transfer_bytes = exp * mpsmin;
         }
         pr_info("[NVMe] MDTS=%u MPSMIN=%u max_transfer=%u\n",
-                (uint32_t)mdts, (uint32_t)(12 + cap.field.mps_min), max_transfer_bytes);
+                (u32)mdts, (u32)(12 + cap.field.mps_min), max_transfer_bytes);
     }
 
     // ---- 8d. shutdown 等待预算：max(RTD3E, 1s) ----
     // RTD3E 是 Identify Controller 的「最大关机延迟」（微秒）。规范要求主机
     // 等 SHST 完成时按它给预算，不能拍脑袋压到 5s。RTD3E=0 的盘按 1s 兜底。
     {
-        const uint32_t rtd3e = id_ctrl->rtd3e;
+        const u32 rtd3e = id_ctrl->rtd3e;
         shutdown_timeout_us = rtd3e > 1000u * 1000u ? rtd3e : 1000u * 1000u;
         pr_info("[NVMe] RTD3E=%u us, shutdown budget=%u us\n",
-                (uint32_t)rtd3e, shutdown_timeout_us);
+                (u32)rtd3e, shutdown_timeout_us);
     }
 
     // ---- 9. I/O 队列 + HMB 初始化 ----
@@ -397,7 +398,7 @@ int NVMe_Controller::second_stage_init()
     //   ONCS  bit2  = Dataset Management（discard）
     //         bit3  = Write Zeroes
     const bool vwc_supported  = (id_ctrl->vwc & 0x01u) != 0;
-    const uint16_t oncs       = id_ctrl->oncs;
+    const u16 oncs       = id_ctrl->oncs;
     const bool dsm_supported  = (oncs & (1u << 2)) != 0;
     const bool wz_supported   = (oncs & (1u << 3)) != 0;
 
@@ -408,7 +409,7 @@ int NVMe_Controller::second_stage_init()
     //   · 数组在最后一项之后补 0；未满 1024 项即表示已到末尾。
     // 两个数组都按 NN 分配作为上界，但**稠密填充**：NS_count = 实际活跃数，
     // 因此 get_gendisk(i) 的 i 是数组下标，不再是「nsid = i + 1」。
-    uint32_t nn = id_ctrl->nn;
+    u32 nn = id_ctrl->nn;
     if (nn == 0) nn = 1;
     if (nn > 64) nn = 64;
     NS_count = 0;
@@ -416,8 +417,8 @@ int NVMe_Controller::second_stage_init()
     gendisks = new NVMe_gendisk[nn];
     // gendisk 名字里的控制器序号：**不能用 CNTLID**——QEMU 每个控制器都报
     // cntlid=1，四个盘会全叫 nvme0n1。用 node_array 里的唯一索引。
-    uint32_t my_index = 0;
-    for (uint32_t i = 0; i < controllers_count; i++) {
+    u32 my_index = 0;
+    for (u32 i = 0; i < controllers_count; i++) {
         if (node_array[i].controller == this) { my_index = i; break; }
     }
 
@@ -425,14 +426,14 @@ int NVMe_Controller::second_stage_init()
     //   page0 —— Identify 命令的输出区（每条 Identify 覆盖整页）
     //   page1 —— 上一批 NSID 列表的副本（Identify NS 会覆盖 page0，故必须先
     //            拷出来，才能一边逐个配置 namespace 一边保留列表）
-    uint8_t*  scratch  = reinterpret_cast<uint8_t*>(admin_buffer.vbase());
-    uint32_t* nsid_save = reinterpret_cast<uint32_t*>(scratch + 4096);
+    u8*  scratch  = reinterpret_cast<u8*>(admin_buffer.vbase());
+    u32* nsid_save = reinterpret_cast<u32*>(scratch + 4096);
 
-    uint32_t active   = 0;   // 已配置的 namespace 数（稠密下标）
-    uint32_t cursor   = 0;   // 下一批 Active List 的起点（上一批最后一个 NSID）
+    u32 active   = 0;   // 已配置的 namespace 数（稠密下标）
+    u32 cursor   = 0;   // 下一批 Active List 的起点（上一批最后一个 NSID）
     bool     overflow = false;
     while (active < nn) {
-        const uint32_t batch_start = cursor;
+        const u32 batch_start = cursor;
         // ── Identify Active Namespace ID List：CNS=02h ──────────────────
         ksetmem_8(scratch, 0, 4096);
         NVMe::command_result_t r_list = cmd_submit_and_process(
@@ -444,13 +445,13 @@ int NVMe_Controller::second_stage_init()
         }
 
         __builtin_memcpy(nsid_save, scratch, 4096);
-        uint32_t got = 0;
+        u32 got = 0;
         while (got < 1024 && nsid_save[got] != 0) ++got;
         if (got == 0) break;                       // 无更多活跃 namespace
 
-        uint32_t consumed = 0;
+        u32 consumed = 0;
         for (; consumed < got && active < nn; ++consumed) {
-            const uint32_t nsid = nsid_save[consumed];
+            const u32 nsid = nsid_save[consumed];
             cursor = nsid;                         // 下一批从本项之后继续
 
             ksetmem_8(scratch, 0, 4096);
@@ -465,10 +466,10 @@ int NVMe_Controller::second_stage_init()
             }
 
             NVMe::identify_ns_nvm_t* ns_id = reinterpret_cast<NVMe::identify_ns_nvm_t*>(scratch);
-            uint64_t nsze  = ns_id->nsze;
-            uint8_t  flbas = ns_id->flbas;
-            uint32_t lfmt  = *(uint32_t*)(scratch + 128 + (flbas & 0x0F) * 4);
-            uint32_t ss    = 1u << ((lfmt >> 16) & 0xFF);
+            u64 nsze  = ns_id->nsze;
+            u8  flbas = ns_id->flbas;
+            u32 lfmt  = *(u32*)(scratch + 128 + (flbas & 0x0F) * 4);
+            u32 ss    = 1u << ((lfmt >> 16) & 0xFF);
 
             // 防御：活跃列表理论上不会给 nsze=0，真遇到就跳过（不占稠密下标）。
             if (nsze == 0 || ss == 0) {
@@ -477,7 +478,7 @@ int NVMe_Controller::second_stage_init()
                 continue;
             }
 
-            const uint32_t idx = active;
+            const u32 idx = active;
 
             pr_info("[NVMe] NS %u: size=%lx sectors, sector_size=%u\n",
                     nsid, nsze, ss);
@@ -487,17 +488,17 @@ int NVMe_Controller::second_stage_init()
             //   · max_transfer_bytes 已按 MDTS × CAP.MPSMIN 折算（见上）；
             //   · NLB 是 16-bit (0's based) ⇒ 单命令最多 65536 个逻辑块。
             // PRP 容量本身也被 max_transfer_bytes 兜住（同一上限推导）。
-            uint64_t max_hw = max_transfer_bytes;
-            const uint64_t nlb_cap = 65536ull * (uint64_t)ss;
+            u64 max_hw = max_transfer_bytes;
+            const u64 nlb_cap = 65536ull * (u64)ss;
             if (max_hw == 0 || max_hw > nlb_cap) max_hw = nlb_cap;
 
             gendisks[idx].configure(
                 this, nsid, my_index,
-                ss, mps_shift, max_hw, (uint32_t)IO_SQ_ENTRY_COUNT,
+                ss, mps_shift, max_hw, (u32)IO_SQ_ENTRY_COUNT,
                 vwc_supported, dsm_supported, wz_supported, nsze);
             pr_info("[NVMe] gendisk %s: lba=%u max_hw=%u cap=%lx flush=%u\n",
-                    gendisks[idx].name(), ss, (uint32_t)max_hw,
-                    nsze, (uint32_t)vwc_supported);
+                    gendisks[idx].name(), ss, (u32)max_hw,
+                    nsze, (u32)vwc_supported);
             ++active;
         }
 
@@ -521,13 +522,13 @@ int NVMe_Controller::second_stage_init()
         // 数组上界用尽：多出来的 namespace 未配置。NN 是控制器声明的上限，
         // 正常不会到这一步；到了说明 64 的上界该抬了。
         pr_warn("[NVMe] namespace array cap (%u) reached, extra namespaces ignored\n",
-                (uint32_t)nn);
+                (u32)nn);
     }
     NS_count = active;
 
     // Read CMB register info if available
-    uint32_t cmbloc = head_regs->controller_memory_buffer_location;
-    uint32_t cmbsz  = head_regs->controller_memory_buffer_size;
+    u32 cmbloc = head_regs->controller_memory_buffer_location;
+    u32 cmbsz  = head_regs->controller_memory_buffer_size;
     if (cmbsz > 0) {
         pr_notice("[NVMe] CMB available: LOC=0x%x SZ=0x%x\n", cmbloc, cmbsz);
     }
@@ -538,7 +539,7 @@ int NVMe_Controller::second_stage_init()
     // D0-4：进入 READY 后挂入活动控制器链（短叶锁，只做链操作）。
     nvme_live_ctrl_link(this);
     pr_info("[NVMe] init complete (%u active namespaces, NN=%u)\n",
-            (uint32_t)active, (uint32_t)nn);
+            (u32)active, (u32)nn);
     return 0;
 }
 
@@ -554,8 +555,8 @@ int NVMe_Controller::pre_init()
 
     // sqs 数组：FreePagesAllocator::alloc（物理连续，含内嵌 complete_commands_bank / flying_slots）
     {
-        const uint64_t bytes = sizeof(sq_complex_t) * (logical_processor_count + 1);
-        const uint64_t pages = align_up(bytes, 4096) >> 12;
+        const u64 bytes = sizeof(sq_complex_t) * (logical_processor_count + 1);
+        const u64 pages = align_up(bytes, 4096) >> 12;
         phyaddr_t pa = 0;
         int alloc_rc = FreePagesAllocator::alloc(
             pages << 12, BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, &pa);
@@ -571,7 +572,7 @@ int NVMe_Controller::pre_init()
          * 逐个 placement new：值初始化（整结构清零，含 waiters[]）+
          * 成员构造（锁状态），与上面的 ksetmem 等价但语义正确。
          * 数量必须与上面的分配长度同式。 */
-        for (uint32_t i = 0; i < (uint32_t)(logical_processor_count + 1); ++i)
+        for (u32 i = 0; i < (u32)(logical_processor_count + 1); ++i)
             new (&this->sqs[i]) sq_complex_t();
     }
     this->sq_count = logical_processor_count + 1;
@@ -579,7 +580,7 @@ int NVMe_Controller::pre_init()
     // PRP 根记录表：每 (qid, slot) 一个，独立于 sq_complex_t 分配。
     // 提交成功写入、结案（try_reap）销毁并清零；容量按 IO SQ 深度取上界。
     {
-        const uint32_t slots = (uint32_t)this->sq_count * DEFAULT_IO_SQ_ENTRY_COUNT;
+        const u32 slots = (u32)this->sq_count * DEFAULT_IO_SQ_ENTRY_COUNT;
         this->prp_table = new prp_root_t[slots]();
         if (this->prp_table == nullptr) return -ENOMEM;
     }
@@ -597,7 +598,7 @@ int NVMe_Controller::pre_init()
     header->command = command.value;
     __sync_synchronize();
 
-    uint8_t bar_idx = 0;
+    u8 bar_idx = 0;
     while (bar_idx < 6) {
         bar_t bar = { .value = header->bars[bar_idx] };
         if (bar.io_field.identifier) { bar_idx++; continue; }
@@ -605,15 +606,15 @@ int NVMe_Controller::pre_init()
         if (bar.mem_field.mem_type == 0b10) {
             if (bar_idx + 1 >= 6) { bar_idx++; continue; }
             bar_t bar_up = { .value = header->bars[bar_idx + 1] };
-            phyaddr_t bar_base = (bar.value & ~0xf) | (uint64_t(bar_up.value) << 32);
+            phyaddr_t bar_base = (bar.value & ~0xf) | (u64(bar_up.value) << 32);
             header->bars[bar_idx + 1] = ~0;
             __sync_synchronize();
             header->bars[bar_idx] = ~0;
             __sync_synchronize();
-            uint32_t probe = header->bars[bar_idx] & ~0xF;
-            uint32_t probe_up = header->bars[bar_idx + 1];
+            u32 probe = header->bars[bar_idx] & ~0xF;
+            u32 probe_up = header->bars[bar_idx + 1];
             __sync_synchronize();
-            uint64_t bar_size = 1 + ~((uint64_t(probe_up) << 32) | probe);
+            u64 bar_size = 1 + ~((u64(probe_up) << 32) | probe);
             header->bars[bar_idx + 1] = bar_up.value;
             __sync_synchronize();
             header->bars[bar_idx] = bar.value;
@@ -623,7 +624,7 @@ int NVMe_Controller::pre_init()
                 // 内核只按整页映射，页数必须向上取整：直接 bar_size>>12 对这类
                 // BAR 会得到 0，被 Kspace_pinterval_alloc_and_map 判 BAD_INTERVAL，
                 // 整个控制器 init 随之失败（外部表现为 UNINIT / ns=0 / 无 gendisk）。
-                const uint64_t bar_pages = align_up(bar_size, 4096) >> 12;
+                const u64 bar_pages = align_up(bar_size, 4096) >> 12;
                 vm_interval bar_interval = {
                     .vpn = 0, .ppn = bar_base >> 12, .npages = bar_pages,
                     .access = KSPACE_RW_UC_ACCESS };
@@ -647,17 +648,17 @@ int NVMe_Controller::pre_init()
             continue;
         } else if (bar.mem_field.mem_type == 0) {
             if (bar.value == 0) { bar_idx++; continue; }
-            uint32_t base = bar.value & ~0xF;
+            u32 base = bar.value & ~0xF;
             header->bars[bar_idx] = ~0;
             __sync_synchronize();
-            uint32_t probe = header->bars[bar_idx] & ~0xF;
+            u32 probe = header->bars[bar_idx] & ~0xF;
             __sync_synchronize();
-            uint64_t bar_size = 1 + static_cast<uint64_t>(~probe);
+            u64 bar_size = 1 + static_cast<u64>(~probe);
             header->bars[bar_idx] = bar.value;
             __sync_synchronize();
             if (bar_size > 0 && base != 0) {
                 // 同 64-bit 分支：<4KiB 的 BAR 不能按 bar_size>>12 截断成 0 页。
-                const uint64_t bar_pages = align_up(bar_size, 4096) >> 12;
+                const u64 bar_pages = align_up(bar_size, 4096) >> 12;
                 vm_interval bar_interval = {
                     .vpn = 0, .ppn = base >> 12, .npages = bar_pages,
                     .access = KSPACE_RW_UC_ACCESS };
@@ -691,11 +692,11 @@ int NVMe_Controller::pre_init()
     __sync_synchronize();
 
     if (header->status & 0x10) {
-        uint8_t cap_offset = header->capabilities_ptr;
+        u8 cap_offset = header->capabilities_ptr;
         while (cap_offset != 0) {
-            volatile uint8_t* cap_base = reinterpret_cast<volatile uint8_t*>(this->ecam) + cap_offset;
-            uint8_t cap_id = cap_base[0];
-            uint8_t next_cap = cap_base[1];
+            volatile u8* cap_base = reinterpret_cast<volatile u8*>(this->ecam) + cap_offset;
+            u8 cap_id = cap_base[0];
+            u8 next_cap = cap_base[1];
 
             if (cap_id == PCI_CAP_ID_MSIX) {
                 volatile pci_msix_cap_t* msix_cap = reinterpret_cast<volatile pci_msix_cap_t*>(cap_base);
@@ -706,8 +707,8 @@ int NVMe_Controller::pre_init()
                 this->cq_count = 1+min(this->max_msix_vectors-1,logical_processor_count);
                 this->cqs_alloc_count = this->cq_count;   // 分配长度（同上）
                 {
-                    const uint64_t bytes = sizeof(cq_complex) * this->cq_count;
-                    const uint64_t pages = align_up(bytes, 4096) >> 12;
+                    const u64 bytes = sizeof(cq_complex) * this->cq_count;
+                    const u64 pages = align_up(bytes, 4096) >> 12;
                     phyaddr_t pa = 0;
                     int alloc_rc = FreePagesAllocator::alloc(
                         pages << 12, BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, &pa);
@@ -720,18 +721,18 @@ int NVMe_Controller::pre_init()
                 }
                 cqs[0].is_first_time = true;
 
-                uint32_t table_bir = msix_cap->table_offset & 0x7;
-                uint32_t table_offset = msix_cap->table_offset & ~0x7;
-                uint32_t pba_bir  = msix_cap->pba_offset & 0x7;
-                uint32_t pba_offset = msix_cap->pba_offset & ~0x7;
+                u32 table_bir = msix_cap->table_offset & 0x7;
+                u32 table_offset = msix_cap->table_offset & ~0x7;
+                u32 pba_bir  = msix_cap->pba_offset & 0x7;
+                u32 pba_offset = msix_cap->pba_offset & ~0x7;
 
                 if (table_bir < 6 && bar_intervals[table_bir].vpn != 0)
                     this->msix_table = reinterpret_cast<MSIX_entry_t*>(bar_intervals[table_bir].vbase() + table_offset);
 
                 if (this->max_msix_vectors > 0) {
                     this->msix_pending_bits_array =
-                        reinterpret_cast<uint64_t*>(bar_intervals[pba_bir].vbase() + pba_offset);
-                    for (uint32_t i = 0; i < this->max_msix_vectors; i++)
+                        reinterpret_cast<u64*>(bar_intervals[pba_bir].vbase() + pba_offset);
+                    for (u32 i = 0; i < this->max_msix_vectors; i++)
                         this->msix_table[i].vector_control |= 1u;
                     asm volatile("mfence" ::: "memory");
                 }
@@ -758,7 +759,7 @@ int NVMe_Controller::pre_init()
     }
 
     head_regs = reinterpret_cast<head_regs_t*>(bar_intervals[0].vbase());
-    doorbells = reinterpret_cast<uint32_t*>(bar_intervals[0].vbase() + 0x1000);
+    doorbells = reinterpret_cast<u32*>(bar_intervals[0].vbase() + 0x1000);
     NVMe::cap_reg_t cap{ .value = head_regs->cap };
     doorbell_stride_u32 = 1u << cap.field.DSTRD;
     return 0;
@@ -808,7 +809,7 @@ void NVMe_Controller::seal_submission()
     // 闸门（try_cmd_submit 的 qid != 0 分支）已经挡住新提交，但「已过快检、
     // 还没进临界区」的提交者可能还在路上。逐 SQ 拿一次锁，保证它们之后在
     // 锁内一定能看到非 READY 状态并退出。不新增锁序，只复用 sq_lock。
-    for (uint16_t qid = 0; qid < sq_count; qid++) {
+    for (u16 qid = 0; qid < sq_count; qid++) {
         spinlock_interrupt_about_guard l(sqs[qid].sq_lock);
         (void)l;
     }
@@ -839,8 +840,8 @@ void NVMe_Controller::unpin_fs()
 {
     // 下溢只可能来自调用方重复 unpin：**不改账**（把「还有人钉着」改写成 0
     // 就等于替真正的挂载者销账），只留痕。
-    const uint32_t before =
-        __atomic_load_n(reinterpret_cast<const uint32_t*>(&fs_pin_count),
+    const u32 before =
+        __atomic_load_n(reinterpret_cast<const u32*>(&fs_pin_count),
                         __ATOMIC_ACQUIRE);
     if (before == 0) {
         pr_err("[NVMe] unpin_fs underflow: no pin to release\n");
@@ -849,22 +850,22 @@ void NVMe_Controller::unpin_fs()
     __atomic_sub_fetch(&fs_pin_count, 1u, __ATOMIC_ACQ_REL);
 }
 
-uint32_t NVMe_Controller::get_fs_pin_count() const
+u32 NVMe_Controller::get_fs_pin_count() const
 {
-    return __atomic_load_n(reinterpret_cast<const uint32_t*>(&fs_pin_count),
+    return __atomic_load_n(reinterpret_cast<const u32*>(&fs_pin_count),
                            __ATOMIC_ACQUIRE);
 }
 
 // ============================================================
 // offline：READY → OFFLINING → UNINIT（不写 SHN）
 // ============================================================
-int NVMe_Controller::offline(uint64_t flags)
+int NVMe_Controller::offline(u64 flags)
 {
     (void)flags;
 
     // ── 防呆门 ①：有挂载的 FS 钉住本控制器 → 拒绝拆除 ──
     // 必须先于 CAS：否则状态已迁到 OFFLINING，挂载者会在 I/O 中途撞上拆队列。
-    if (const uint32_t pins = get_fs_pin_count(); pins != 0) {
+    if (const u32 pins = get_fs_pin_count(); pins != 0) {
         pr_warn("[NVMe] offline refused: %u FS pin(s) still held\n", pins);
         return -EBUSY;
     }
@@ -885,7 +886,7 @@ int NVMe_Controller::offline(uint64_t flags)
     // ── 防呆门 ②：CAS 与门 ① 之间可能有 pin 抢先 ──
     // 此刻状态已非 READY，新 pin 不可能成功，所以计数只会减少；
     // 还没封口、没释放任何资源，回滚到 READY 是安全的。
-    if (const uint32_t pins = get_fs_pin_count(); pins != 0) {
+    if (const u32 pins = get_fs_pin_count(); pins != 0) {
         NVMe::store_ctrl_state(&state, NVMe::CTRL_READY);
         pr_warn("[NVMe] offline refused after CAS: %u FS pin(s) still held\n", pins);
         return -EBUSY;
@@ -895,7 +896,7 @@ int NVMe_Controller::offline(uint64_t flags)
     // 正常路径 bdev entry 的 pin 已在门 ①/② 拒绝；若仍有可拆条目（无 pin
     // 回调的静态测试登记），这里只在真正进入拆除后 unlink/注销。 ──
     if (gendisks != nullptr) {
-        for (uint32_t i = 0; i < NS_count; ++i) {
+        for (u32 i = 0; i < NS_count; ++i) {
             const int urc = bdev_unregister_disk(&gendisks[i]);
             if (urc != 0) {
                 pr_err("[NVMe] offline: bdev unregister failed ns=%u rc=%d (pins=%u)\n",
@@ -923,7 +924,7 @@ int NVMe_Controller::offline(uint64_t flags)
     head_regs->controller_configuration = ctrl.value;
 
     NVMe::cap_reg_t cap{ .value = head_regs->cap };
-    uint32_t to = cap.field.to;
+    u32 to = cap.field.to;
     if (to == 0) to = 10;
     if (!wait_for_ready(head_regs, false, to))
         pr_warn("[NVMe] offline: CSTS.RDY did not fall after Controller Reset\n");
@@ -951,13 +952,13 @@ int NVMe_Controller::offline(uint64_t flags)
     if (sqs[0].sq_ring != 0) {
         note_free(FreePagesAllocator::free(
             sqs[0].sq_ring,
-            align_up((uint32_t)sqs[0].num_of_entries * SQ_ENTRY_SIZE, 4096)));
+            align_up((u32)sqs[0].num_of_entries * SQ_ENTRY_SIZE, 4096)));
         sqs[0].sq_ring = 0;
     }
     if (cqs[0].cq_ring != 0) {
         note_free(FreePagesAllocator::free(
             cqs[0].cq_ring,
-            align_up((uint32_t)cqs[0].num_of_entries * CQ_ENTRY_SIZE, 4096)));
+            align_up((u32)cqs[0].num_of_entries * CQ_ENTRY_SIZE, 4096)));
         cqs[0].cq_ring = 0;
     }
     // 等待队列不在 CQ 上（第 3 跳下放到每 SQ，随 sqs[] 生命周期），无需释放。
@@ -974,7 +975,7 @@ int NVMe_Controller::offline(uint64_t flags)
     // Mask all MSI-X table entries（向量已在 io_queue_free + 上一步释放完毕）。
     // 必须在 BAR unmap 之前做：表在 BAR 里。
     if (msix_table) {
-        for (uint32_t i = 0; i < max_msix_vectors; i++)
+        for (u32 i = 0; i < max_msix_vectors; i++)
             msix_table[i].vector_control |= 1;
         __sync_synchronize();
     }
@@ -983,11 +984,11 @@ int NVMe_Controller::offline(uint64_t flags)
     // 归还长度用**分配时**的长度（sqs_alloc_count/cqs_alloc_count），不是
     // io_queue_init 收缩后的 sq_count/cq_count。
     {
-        uint64_t bytes = align_up(sizeof(sq_complex_t) * sqs_alloc_count, 4096);
+        u64 bytes = align_up(sizeof(sq_complex_t) * sqs_alloc_count, 4096);
         note_free(FreePagesAllocator::free((phyaddr_t)((uintptr_t)sqs - main_window_vbase), bytes, true));
     }
     {
-        uint64_t bytes = align_up(sizeof(cq_complex) * cqs_alloc_count, 4096);
+        u64 bytes = align_up(sizeof(cq_complex) * cqs_alloc_count, 4096);
         note_free(FreePagesAllocator::free((phyaddr_t)((uintptr_t)cqs - main_window_vbase), bytes, true));
     }
     delete[] gendisks;
@@ -1006,7 +1007,7 @@ int NVMe_Controller::offline(uint64_t flags)
     // 所有 MMIO 访问结束（寄存器、doorbell、MSI-X 表都在 BAR 里）后才解除映射。
     // 解除后 head_regs/doorbells/msix_table 全部悬垂，必须一并清空；
     // `nvme regs` 靠 bar_intervals[0].vpn==0 拒绝读，不会踩空。
-    for (uint32_t i = 0; i < 6; i++) {
+    for (u32 i = 0; i < 6; i++) {
         if (bar_intervals[i].vpn == 0)
             continue;
         note_free(Kspace_phyaddr_direct_unmap(bar_intervals[i]));
@@ -1027,14 +1028,14 @@ int NVMe_Controller::offline(uint64_t flags)
 // ============================================================
 // shutdown：READY → SHUTTING_DOWN → SHUTDOWN（写 SHN，保留主机资源）
 // ============================================================
-int NVMe_Controller::shutdown(uint64_t flags)
+int NVMe_Controller::shutdown(u64 flags)
 {
     (void)flags;
 
     // ── 防呆门 ①：有挂载的 FS 钉住本控制器 → 拒绝关机 ──
     // shutdown 保留主机资源、不 unmap BAR，但设备侧队列被删，挂着的 FS 同样
     // 不能继续 I/O；统一按「先 umount 再关机」处理，不做半开状态。
-    if (const uint32_t pins = get_fs_pin_count(); pins != 0) {
+    if (const u32 pins = get_fs_pin_count(); pins != 0) {
         pr_warn("[NVMe] shutdown refused: %u FS pin(s) still held\n", pins);
         return -EBUSY;
     }
@@ -1064,7 +1065,7 @@ int NVMe_Controller::shutdown(uint64_t flags)
 
     // ── 防呆门 ②：CAS 与门 ① 之间可能有 pin 抢先 ──
     // 状态已非 READY，新 pin 不可能成功；尚未拆队列，回滚安全。
-    if (const uint32_t pins = get_fs_pin_count(); pins != 0) {
+    if (const u32 pins = get_fs_pin_count(); pins != 0) {
         NVMe::store_ctrl_state(&state, NVMe::CTRL_READY);
         pr_warn("[NVMe] shutdown refused after CAS: %u FS pin(s) still held\n", pins);
         return -EBUSY;
@@ -1073,7 +1074,7 @@ int NVMe_Controller::shutdown(uint64_t flags)
     // 防呆门 ③：shutdown 保留主机资源但设备侧队列将删；先摘 bdev 表/导出链
     // （有 pin 时门 ①/② 已拒绝；无 pin 的可拆条目在此注销）。失败回滚 READY。
     if (gendisks != nullptr) {
-        for (uint32_t i = 0; i < NS_count; ++i) {
+        for (u32 i = 0; i < NS_count; ++i) {
             const int urc = bdev_unregister_disk(&gendisks[i]);
             if (urc != 0) {
                 pr_err("[NVMe] shutdown: bdev unregister failed ns=%u rc=%d (pins=%u)\n",
@@ -1100,17 +1101,17 @@ int NVMe_Controller::shutdown(uint64_t flags)
 
     // ---- 3. 等 CSTS.SHST=10b && CSTS.ST=0 && !CSTS.CFS ----
     // 预算 = max(RTD3E, 1s)（Identify 时已固化）；绝对 deadline，不按轮数。
-    constexpr uint32_t CSTS_CFS_BIT = 1u << 1;
-    constexpr uint32_t CSTS_SHST_SHIFT = 2;
+    constexpr u32 CSTS_CFS_BIT = 1u << 1;
+    constexpr u32 CSTS_SHST_SHIFT = 2;
     // 「Shutdown Complete」= SHST=10b（值 2），不是 11b。规范 §3.6.1 / Figure 42：
     // 00b = 未开始，01b = 进行中，10b = 完成，11b = 保留。
-    constexpr uint32_t CSTS_SHST_COMPLETE = 0x2u;
-    constexpr uint32_t CSTS_ST_BIT = 1u << 6;
+    constexpr u32 CSTS_SHST_COMPLETE = 0x2u;
+    constexpr u32 CSTS_ST_BIT = 1u << 6;
 
     int result = 0;
-    uint64_t deadline = ktime::get_microsecond_stamp() + shutdown_timeout_us;
+    u64 deadline = ktime::get_microsecond_stamp() + shutdown_timeout_us;
     for (;;) {
-        const uint32_t csts = head_regs->controller_status;
+        const u32 csts = head_regs->controller_status;
         if (csts & CSTS_CFS_BIT) {
             pr_err("[NVMe] shutdown: CSTS.CFS=1\n");
             result = -EIO;

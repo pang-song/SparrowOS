@@ -11,6 +11,7 @@
  *     本文件只额外消费 init.uart / init.log.gop 去设置 printk 后端。
  *   · 任何损坏（校验和 / 语法 / 类型）都只让视图为空或丢该键，绝不 init_fatal。
  */
+#include "abi/base_types.h"
 #include "init/util/init_boot_cfg.h"
 
 #include "abi/boot_cfg_blob.h"
@@ -24,14 +25,14 @@
 
 #include <new>                                  // placement new
 
-uint64_t   g_init_boot_cfg_pa = 0;               // 解包区物理基址（0 = 未提供）
-uint32_t   g_init_boot_cfg_size = 0;             // 实际字节数（不是页大小）
+u64   g_init_boot_cfg_pa = 0;               // 解包区物理基址（0 = 未提供）
+u32   g_init_boot_cfg_size = 0;             // 实际字节数（不是页大小）
 
 namespace {
 
 // 已校验只读视图的对象存储（.bss 生内存；宪法 §3.4 禁全局 C++ 构造函数）。
 // 构造在单线程解包点、发布在构造之后——见 boot_blob_parser.hpp 并发契约。
-alignas(blob_parser) uint8_t g_cfg_store[sizeof(blob_parser)];
+alignas(blob_parser) u8 g_cfg_store[sizeof(blob_parser)];
 const blob_parser*          g_cfg_view = nullptr;
 
 }  // namespace
@@ -41,7 +42,7 @@ const blob_parser* init_boot_cfg_view()
     return g_cfg_view;
 }
 
-uint32_t init_boot_cfg_load(const initramfs_header_v1* ramfs_va)
+u32 init_boot_cfg_load(const initramfs_header_v1* ramfs_va)
 {
     g_init_boot_cfg_pa = 0;
     g_init_boot_cfg_size = 0;
@@ -50,8 +51,8 @@ uint32_t init_boot_cfg_load(const initramfs_header_v1* ramfs_va)
         return 0;
     }
 
-    uint64_t cfg_sz = 0;
-    const uint64_t cfg_va =
+    u64 cfg_sz = 0;
+    const u64 cfg_va =
         initramfs_lookup(ramfs_va, "/boot.cfg.blob", &cfg_sz);
     if (cfg_va == 0 || cfg_sz == 0) {
         // 缺失是正常状态（老镜像 / 只想跑默认值），不报警。
@@ -68,8 +69,8 @@ uint32_t init_boot_cfg_load(const initramfs_header_v1* ramfs_va)
 
     // ── Phase 2.5 解包：按实际字节数动态分配，作为三端唯一事实源 ──
     // 不在 initramfs 原地读：文件首尾相接，固定上限会越过文件边界。
-    const uint64_t npg   = (cfg_sz + 0xFFF) >> 12;
-    const uint64_t frame = page_allocator_v2::free_ram_explore(npg, 12);
+    const u64 npg   = (cfg_sz + 0xFFF) >> 12;
+    const u64 frame = page_allocator_v2::free_ram_explore(npg, 12);
     if (frame == 0 ||
         page_allocator_v2::pages_set({frame, npg << 12},
                                      page_state_t::panic_property) != 0) {
@@ -86,7 +87,7 @@ uint32_t init_boot_cfg_load(const initramfs_header_v1* ramfs_va)
               (npg << 12) - cfg_sz);
 
     g_init_boot_cfg_pa   = frame;
-    g_init_boot_cfg_size = static_cast<uint32_t>(cfg_sz);
+    g_init_boot_cfg_size = static_cast<u32>(cfg_sz);
     init_printk("boot.cfg: unpack pa=0x%lx size=%lu pages=%lu",
                 (unsigned long)frame, (unsigned long)cfg_sz,
                 (unsigned long)npg);

@@ -12,6 +12,7 @@
 //   free ：cache 未满直接压栈（扫描重复指针防 double-free）；满则批量 flush。
 //   未 per_cpu_init 的 CPU 走慢路径，不阻塞。
 
+#include "abi/base_types.h"
 #include "memory/kemalloc/kemalloc.h"
 
 #include "memory/kemalloc/bins.h"
@@ -28,24 +29,24 @@ namespace kemalloc {
 
 namespace {
 
-constexpr uint32_t DEFAULT_SMALL_MAX = 4096;
-constexpr uint32_t DEFAULT_MAX = 4u * 1024u * 1024u;
-constexpr uint32_t DEFAULT_MAX_CPUS = 8;
-constexpr uint32_t EXTENT_MAX_BYTES = KEMALLOC_EXTENT_MAX_BYTES;
+constexpr u32 DEFAULT_SMALL_MAX = 4096;
+constexpr u32 DEFAULT_MAX = 4u * 1024u * 1024u;
+constexpr u32 DEFAULT_MAX_CPUS = 8;
+constexpr u32 EXTENT_MAX_BYTES = KEMALLOC_EXTENT_MAX_BYTES;
 
-uint32_t g_small_max = DEFAULT_SMALL_MAX;
-uint32_t g_max = DEFAULT_MAX;
-uint32_t g_max_cpus = DEFAULT_MAX_CPUS;
+u32 g_small_max = DEFAULT_SMALL_MAX;
+u32 g_max = DEFAULT_MAX;
+u32 g_max_cpus = DEFAULT_MAX_CPUS;
 bool g_enabled = false;
-uint64_t g_alloc_calls = 0;
-uint64_t g_free_calls = 0;
-uint64_t g_alloc_fail_calls = 0;
+u64 g_alloc_calls = 0;
+u64 g_free_calls = 0;
+u64 g_alloc_fail_calls = 0;
 
 struct span_ref {
-    enum class kind : uint8_t { none, slab, extent } type;
+    enum class kind : u8 { none, slab, extent } type;
     slab_meta_t* slab;
     extent_meta_t* ext;
-    uint32_t class_index;
+    u32 class_index;
 };
 
 status locate_span(void* ptr, span_ref& out) {
@@ -57,7 +58,7 @@ status locate_span(void* ptr, span_ref& out) {
     if (raw == nullptr) {
         return status::invalid_pointer;
     }
-    uint64_t magic = *static_cast<uint64_t*>(raw);
+    u64 magic = *static_cast<u64*>(raw);
     if (magic == KEMALLOC_SLAB_MAGIC) {
         auto* meta = static_cast<slab_meta_t*>(raw);
         uintptr_t base = reinterpret_cast<uintptr_t>(meta->base);
@@ -102,7 +103,7 @@ status check_common(size_t bytes) {
     return status::ok;
 }
 
-void flush_bin(cache::cpu_cache_t* c, uint32_t ci) {
+void flush_bin(cache::cpu_cache_t* c, u32 ci) {
     cache::bin_t& b = c->bins[ci];
     if (b.count == 0) {
         return;
@@ -131,18 +132,18 @@ const char* status_name(status s) {
     return "unknown";
 }
 
-void set_small_max(uint32_t bytes) { g_small_max = bytes; }
-uint32_t small_max() { return g_small_max; }
+void set_small_max(u32 bytes) { g_small_max = bytes; }
+u32 small_max() { return g_small_max; }
 
-void set_max(uint32_t bytes) {
+void set_max(u32 bytes) {
     if (g_enabled) {
         return;  // enable 后不重算表/分档
     }
     g_max = (bytes > EXTENT_MAX_BYTES) ? EXTENT_MAX_BYTES : bytes;
 }
-uint32_t max_allocation() { return g_max; }
-void set_max_cpus(uint32_t cpus) { g_max_cpus = cpus; }
-uint32_t max_cpus() { return g_max_cpus; }
+u32 max_allocation() { return g_max; }
+void set_max_cpus(u32 cpus) { g_max_cpus = cpus; }
+u32 max_cpus() { return g_max_cpus; }
 
 status enable() {
     if (g_enabled) {
@@ -181,7 +182,7 @@ status enable() {
 
 bool is_enabled() { return g_enabled; }
 
-status per_cpu_init(uint32_t cpu) {
+status per_cpu_init(u32 cpu) {
     if (!g_enabled) {
         return status::not_enabled;
     }
@@ -226,20 +227,20 @@ status alloc_impl(size_t bytes, const alloc_flags& flags, void** out) {
     if (ci < 0) {
         return status::invalid_argument;
     }
-    uint32_t cpu = os::cpu_id();
+    u32 cpu = os::cpu_id();
     cache::cpu_cache_t* c = cache::get(cpu);
     if (c != nullptr) {
         cache::touch(c);
-        if (cache::try_pop(c, static_cast<uint32_t>(ci), out)) {
+        if (cache::try_pop(c, static_cast<u32>(ci), out)) {
             cache::record_alloc_hit();
             return status::ok;
         }
         cache::record_alloc_miss();
         sweeper::maybe_notify_slow_path();
         void* batch[cache::BIN_CAP];
-        uint32_t got = bins::take_batch(static_cast<uint32_t>(ci), batch, cache::BIN_CAP);
+        u32 got = bins::take_batch(static_cast<u32>(ci), batch, cache::BIN_CAP);
         if (got == 0 && sweeper::retry_after_alloc_failure()) {
-            got = bins::take_batch(static_cast<uint32_t>(ci), batch, cache::BIN_CAP);
+            got = bins::take_batch(static_cast<u32>(ci), batch, cache::BIN_CAP);
             if (got == 0) {
                 sweeper::record_alloc_fail_after_sweep();
             }
@@ -249,14 +250,14 @@ status alloc_impl(size_t bytes, const alloc_flags& flags, void** out) {
             return status::out_of_memory;
         }
         // 最后一个直接交出，其余回填 cache（不能把交出的指针同时留在 cache）。
-        cache::fill_bin(c, static_cast<uint32_t>(ci), batch, got - 1);
+        cache::fill_bin(c, static_cast<u32>(ci), batch, got - 1);
         *out = batch[got - 1];
         return status::ok;
     }
     void* p = nullptr;
-    uint32_t got = bins::take_batch(static_cast<uint32_t>(ci), &p, 1);
+    u32 got = bins::take_batch(static_cast<u32>(ci), &p, 1);
     if (got == 0 && sweeper::retry_after_alloc_failure()) {
-        got = bins::take_batch(static_cast<uint32_t>(ci), &p, 1);
+        got = bins::take_batch(static_cast<u32>(ci), &p, 1);
         if (got == 0) {
             sweeper::record_alloc_fail_after_sweep();
         }
@@ -294,10 +295,10 @@ status free(void* ptr) {
         __atomic_fetch_add(&g_free_calls, 1, __ATOMIC_RELAXED);
         return status::ok;
     }
-    uint32_t cpu = os::cpu_id();
+    u32 cpu = os::cpu_id();
     cache::cpu_cache_t* c = cache::get(cpu);
     if (c != nullptr) {
-        uint32_t ci = span.class_index;
+        u32 ci = span.class_index;
         cache::touch(c);
         if (cache::contains(c, ci, ptr)) {
             return status::double_free;
@@ -308,7 +309,7 @@ status free(void* ptr) {
         }
         // 满：批量清空（owner flush）再压入。
         void* batch[cache::BIN_CAP];
-        uint32_t n = cache::drain_bin(c, ci, batch, cache::BIN_CAP);
+        u32 n = cache::drain_bin(c, ci, batch, cache::BIN_CAP);
         if (n != 0) {
             bins::give_many(ci, batch, n);
         }
@@ -330,8 +331,8 @@ status free(void* ptr) {
 }
 
 namespace {
-bool slab_live(uint32_t ci, void* ptr) {
-    uint32_t cpu = os::cpu_id();
+bool slab_live(u32 ci, void* ptr) {
+    u32 cpu = os::cpu_id();
     cache::cpu_cache_t* c = cache::get(cpu);
     if (cache::contains(c, ci, ptr)) {
         return false;
@@ -380,7 +381,7 @@ status realloc_impl(void* ptr, size_t bytes, const alloc_flags& flags, void** ou
             if (nci < 0) {
                 return status::invalid_argument;
             }
-            if (static_cast<uint32_t>(nci) == span.class_index) {
+            if (static_cast<u32>(nci) == span.class_index) {
                 *out = ptr;  // 同档原地扩缩
                 return status::ok;
             }
@@ -390,8 +391,8 @@ status realloc_impl(void* ptr, size_t bytes, const alloc_flags& flags, void** ou
             return status::double_free;
         }
         if (bytes > g_small_max) {
-            uint32_t old_pages = span.ext->pages;
-            uint32_t need_pages = static_cast<uint32_t>((bytes + 4095) / 4096);
+            u32 old_pages = span.ext->pages;
+            u32 need_pages = static_cast<u32>((bytes + 4095) / 4096);
             if (need_pages <= old_pages && flags.align_log2 <= 12) {
                 *out = ptr;  // 现有 extent 足够大，原地保留
                 return status::ok;
@@ -475,11 +476,11 @@ status debug_snapshot(snapshot_t* out) {
     out->pagemap_capacity = ps.capacity;
     out->pagemap_used = ps.used;
 
-    uint64_t slab_total = 0;
-    uint64_t slab_used = 0;
+    u64 slab_total = 0;
+    u64 slab_used = 0;
     bins::byte_stats(&slab_total, &slab_used);
-    uint64_t ext_total = static_cast<uint64_t>(es.live_pages + es.free_pages) * 4096u;
-    uint64_t ext_used = static_cast<uint64_t>(es.live_pages) * 4096u;
+    u64 ext_total = static_cast<u64>(es.live_pages + es.free_pages) * 4096u;
+    u64 ext_used = static_cast<u64>(es.live_pages) * 4096u;
     out->used_bytes = slab_used + ext_used;
     out->total_bytes = slab_total + ext_total;
     out->free_bytes = out->total_bytes - out->used_bytes;
@@ -493,12 +494,12 @@ status debug_drain_caches() {
     if (!g_enabled) {
         return status::not_enabled;
     }
-    for (uint32_t cpu = 0; cpu < g_max_cpus; ++cpu) {
+    for (u32 cpu = 0; cpu < g_max_cpus; ++cpu) {
         cache::cpu_cache_t* c = cache::get(cpu);
         if (c == nullptr) {
             continue;
         }
-        for (uint32_t ci = 0; ci < c->nclasses; ++ci) {
+        for (u32 ci = 0; ci < c->nclasses; ++ci) {
             flush_bin(c, ci);
         }
     }

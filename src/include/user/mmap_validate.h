@@ -26,7 +26,7 @@
  *     MAP_PRIVATE+PROT_WRITE 按 Linux 不要求 fd 可写（写只进私有副本）。
  * ──────────────────────────────────────────────────────────────────────── */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <cerrno>
 
 #include "abi/usercall_abi.h"
@@ -34,45 +34,45 @@
 
 namespace usys_mmap {
 
-inline constexpr uint64_t kPageSize = SPARROW_PAGE_SIZE;
-inline constexpr uint64_t kPageMask = SPARROW_PAGE_MASK;
-inline constexpr uint64_t kFdLimit  = 0x80000000ull;
+inline constexpr u64 kPageSize = SPARROW_PAGE_SIZE;
+inline constexpr u64 kPageMask = SPARROW_PAGE_MASK;
+inline constexpr u64 kFdLimit  = 0x80000000ull;
 
 struct args {
-    uint64_t addr   = 0;
-    uint64_t length = 0;
-    uint64_t prot   = 0;
-    uint64_t flags  = 0;
-    uint64_t fd     = 0;
-    uint64_t offset = 0;
+    u64 addr   = 0;
+    u64 length = 0;
+    u64 prot   = 0;
+    u64 flags  = 0;
+    u64 fd     = 0;
+    u64 offset = 0;
 };
 
 struct plan {
-    uint64_t npages      = 0;
-    uint64_t bytes       = 0;
-    uint64_t prot_bits   = 0;
-    uint64_t offset      = 0;
+    u64 npages      = 0;
+    u64 bytes       = 0;
+    u64 prot_bits   = 0;
+    u64 offset      = 0;
     int      fd          = -1;
     bool     file_backed = false;
     bool     shared      = false;
 };
 
 /* 纯参数校验：成功返回 0 并填 plan；失败返回负 errno（不写日志）。 */
-inline int64_t validate_args(const args& a, plan* out)
+inline i64 validate_args(const args& a, plan* out)
 {
     if (out == nullptr) return -EINVAL;
     *out = plan{};
 
     if (a.length == 0) return -EINVAL;
     if (a.length > UINT64_MAX - kPageMask) return -ENOMEM;
-    const uint64_t npages = (a.length + kPageMask) >> 12;
+    const u64 npages = (a.length + kPageMask) >> 12;
     if (npages == 0 || npages > (UINT64_MAX >> 12)) return -ENOMEM;
-    const uint64_t bytes = npages << 12;
+    const u64 bytes = npages << 12;
 
     if (a.prot & ~(USER_PROT_READ | USER_PROT_WRITE | USER_PROT_EXEC))
         return -EINVAL;
 
-    const uint64_t known_flags = USER_MAP_SHARED | USER_MAP_PRIVATE |
+    const u64 known_flags = USER_MAP_SHARED | USER_MAP_PRIVATE |
                                  USER_MAP_FIXED | USER_MAP_ANONYMOUS |
                                  USER_MAP_NORESERVE;
     if (a.flags & ~known_flags) return -EINVAL;
@@ -85,11 +85,11 @@ inline int64_t validate_args(const args& a, plan* out)
 
     const bool is_anon = (a.flags & USER_MAP_ANONYMOUS) != 0;
     if (is_anon) {
-        if (static_cast<int64_t>(a.fd) != -1 || a.offset != 0)
+        if (static_cast<i64>(a.fd) != -1 || a.offset != 0)
             return -EINVAL;
     } else {
         /* 文件映射：fd 必须是 int 可表示的非负号（-1/负数/越界 → EBADF）。 */
-        if (static_cast<int64_t>(a.fd) < 0 || a.fd >= kFdLimit)
+        if (static_cast<i64>(a.fd) < 0 || a.fd >= kFdLimit)
             return -EBADF;
     }
 
@@ -116,15 +116,15 @@ inline int64_t validate_args(const args& a, plan* out)
 
 /* 已解析 file 的 inode 类型 + 打开模式校验（Linux access mode 口径；
  * 不涉及 uid/gid 权限补课）。成功返回 0，失败返回负 errno。 */
-inline int64_t check_file(uint32_t i_mode, uint32_t f_flags,
-                          uint64_t map_flags, uint64_t prot_bits)
+inline i64 check_file(u32 i_mode, u32 f_flags,
+                          u64 map_flags, u64 prot_bits)
 {
     if (!SPARROW_S_ISREG(i_mode) && !SPARROW_S_ISBLK(i_mode)) {
         if (SPARROW_S_ISDIR(i_mode)) return -EINVAL;
         return -ENODEV;
     }
 
-    const uint32_t accmode = f_flags & O_ACCMODE;
+    const u32 accmode = f_flags & O_ACCMODE;
     const bool readable = (accmode == O_RDONLY) || (accmode == O_RDWR);
     const bool writable = (accmode == O_WRONLY) || (accmode == O_RDWR);
 

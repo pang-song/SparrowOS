@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "arch/x86_64/abi/pt_regs.h" 
 
 struct panic_bbs_t;
@@ -22,11 +22,11 @@ struct panic_bbs_t;
 // ════════════════════════════════════════════════════════════════
 
 // 信息包 v2 magic（与 info_fill.cpp / info_pkg_link.cpp 同一常量）
-constexpr uint64_t INFO_PKG_V2_MAGIC = 0x494E494B524E4C48ULL;   // "INIKRNLH"
+constexpr u64 INFO_PKG_V2_MAGIC = 0x494E494B524E4C48ULL;   // "INIKRNLH"
 
 // 早初始化：pkg = kernel 世界页表下的信息包 VA；window_vbase = kernel 世界
 // 物理访问窗口基址（_kernel_Init 的 arg1）。失败 → init_fatal::halt。
-extern "C" void panic_v2_prepare(void* pkg, uint64_t window_vbase);
+extern "C" void panic_v2_prepare(void* pkg, u64 window_vbase);
 
 // panic 世界黑板（kernel 世界可访问 VA；bbs 未就绪返回 nullptr）。
 // 验收/自检用：panic_window_check 要读 pages_arr / pure view / panic_table_root。
@@ -35,7 +35,7 @@ extern "C" const panic_bbs_t* panic_v2_bbs();
 // gKernelSpace 的根表物理地址（mem_init 建好后定格）。
 // panic 跳出前必须保证 CR3 是它：低半蹦床只在 gKernelSpace 的低半有映射，
 // 用户 AddressSpace / 其它 CR3 下直接 jmp 蹦床 = #PF → nested panic。
-extern uint64_t g_kernel_space_root_pa;
+extern u64 g_kernel_space_root_pa;
 
 // 发动：fmt + ... 经 klog::vprintkv2 格式化进 bbs->will（512 字节含 NUL，
 // 超限自动截断、保证 NUL 结尾），写 whistle 方 x2apic id，然后跳 panic.elf。
@@ -61,9 +61,9 @@ struct panic_cpu_slot {
     //   call_rsp = 进入 panic_v2 时的 rsp，恰好指向保存 call_pc 的那个栈槽
     // 全量内存转储之后，可在 dump 里以 call_rsp 为起点回溯调用者栈。
     // ctx 合法（异常/中断帧）时两者为 0，现场看 ctx。
-    uint64_t call_pc;
-    uint64_t call_rsp;
-    uint8_t  flags;                   // 单调 OR 位掩码，唯一发布点
+    u64 call_pc;
+    u64 call_rsp;
+    u8  flags;                   // 单调 OR 位掩码，唯一发布点
     char     will[512];               // 自己的遗言（含 NUL 位）
 };
 
@@ -76,19 +76,19 @@ struct panic_cpu_slot {
 // 读方纪律：HALTED 是「安全」判据；FILLED 是「可读」判据。两者不可混用。
 //   GATED 与 FILLED 互斥：GATED = 被叫停的旁观核；HALTED 无 FILLED 无 GATED
 //   = 败犬挂完牌就死了（写遗言途中二次异常），那是另一种证据。
-constexpr uint8_t PANIC_SLOT_HALTED = 1u << 0;
-constexpr uint8_t PANIC_SLOT_FILLED = 1u << 1;
-constexpr uint8_t PANIC_SLOT_GATED  = 1u << 2;
+constexpr u8 PANIC_SLOT_HALTED = 1u << 0;
+constexpr u8 PANIC_SLOT_FILLED = 1u << 1;
+constexpr u8 PANIC_SLOT_GATED  = 1u << 2;
 
 extern panic_cpu_slot* g_panic_slots;   // 长度 = g_panic_ncpu；nullptr = 未就绪
-extern uint32_t        g_panic_ncpu;
+extern u32        g_panic_ncpu;
 
 // 唯一胜负真相源：0 = 无 panic；非 0 = 已有 panic，值为「赢家 pid + 1」。
 // 只用 __atomic_* 访问。kernel_state / GlobalKernelStatus 不参与胜负判定。
-extern volatile uint32_t g_panic_owner;
+extern volatile u32 g_panic_owner;
 
 // 分配槽数组；成功 true。调用方失败时必须 boot_halt（fail-closed）。
-bool panic_slots_init(uint32_t ncpu);
+bool panic_slots_init(u32 ncpu);
 
 // AP 是否已经进入「可能执行内核代码」的阶段：由 APs_bringup 在首个 SIPI 之前置位。
 // false 的窗口（EARLY_BOOT..APs_INFLIGHT）里 panic 只停 BSP，**不许广播**：
@@ -111,7 +111,7 @@ extern "C" void panic_gate();
 //   NMI）都会置它，这正是锁存该有的语义（"已经有人停过了，后面别再做重活"）。
 //   所以串口上 park_latched=1 只说明"已有停车者"，**不能**单独当作"NMI 锁存
 //   生效"的证据；后者要看 nmi_fast>0。
-extern volatile uint8_t g_panic_park_latched;
+extern volatile u8 g_panic_park_latched;
 
 // 统一停车原语：置本槽 HALTED|GATED → cli;hlt，永不返回。
 // 门闩 / IPI_HALT / NMI 快捷路都走它 —— 一个停车点、一份证据格式。

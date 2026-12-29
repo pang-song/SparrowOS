@@ -8,7 +8,7 @@
  * 调用方（各向量 handler）只负责判 CS.RPL==3；内核态 / #DF 仍走 panic。
  * ════════════════════════════════════════════════════════════════════════ */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 struct x64_standard_context_v2;
 class task;
@@ -20,10 +20,10 @@ class task;
  * cr2_valid  : 仅 #PF 为 true
  * why        : 故障 kill 诊断码（负 errno 或分类码；0 = 无 errno 语义），
  *              只用于留证/日志，不参与控制流 */
-[[noreturn]] void user_fault_kill(const char* tag, uint8_t vec,
+[[noreturn]] void user_fault_kill(const char* tag, u8 vec,
                                   x64_standard_context_v2* frame,
-                                  uint64_t errcode, uint64_t cr2,
-                                  bool cr2_valid, int32_t why = 0);
+                                  u64 errcode, u64 cr2,
+                                  bool cr2_valid, i32 why = 0);
 
 /* 同一终止语义的「无 raw frame」入口（UMMU #PF 上呼）。
  *
@@ -39,6 +39,6 @@ class task;
  * cr2_valid  : 仅 #PF 为 true
  * why        : 故障 kill 诊断码（负 errno 或分类码；0 = 无 errno 语义），
  *              只用于留证/日志，不参与控制流 */
-[[noreturn]] void user_fault_kill_from_uctx(const char* tag, task* t, uint8_t vec,
-                                            uint64_t errcode, uint64_t cr2,
-                                            bool cr2_valid, int32_t why = 0);
+[[noreturn]] void user_fault_kill_from_uctx(const char* tag, task* t, u8 vec,
+                                            u64 errcode, u64 cr2,
+                                            bool cr2_valid, i32 why = 0);

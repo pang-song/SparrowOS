@@ -1,12 +1,13 @@
 #pragma once 
+#include "abi/base_types.h"
 #include "gSTResloveAPIs.h"
 namespace ACPI_MCFG
 {
      struct MCFG_Table_Entry {
-        uint64_t BaseAddress;
-        uint16_t PciSegmentGroupNumber;
-        uint8_t StartBusNumber;
-        uint8_t EndBusNumber;
-        uint8_t Reserved[4];
+        u64 BaseAddress;
+        u16 PciSegmentGroupNumber;
+        u8 StartBusNumber;
+        u8 EndBusNumber;
+        u8 Reserved[4];
     };
 }

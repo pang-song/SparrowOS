@@ -25,6 +25,7 @@
 // 并发：命令都在 kshell 引擎单线程执行；会话 cwd 读写走 kshell_cwd 的单线程
 // 接口（不加锁）。
 // ════════════════════════════════════════════════════════════════
+#include "abi/base_types.h"
 #include <cerrno>
 #include "shell/kshell_v2.h"
 #include "shell/kshell_cwd.h"
@@ -53,10 +54,10 @@
 
 namespace {
 
-constexpr uint32_t FS_IO_CHUNK = 4096;
+constexpr u32 FS_IO_CHUNK = 4096;
 /* 单条 exec_log_slice 记录上限 1024 B；cat 每段最多 511 B（+NUL < 512），
  * 保证长文本行不会被 formatter 截断。 */
-constexpr uint32_t FS_CAT_LINE_MAX = 512;
+constexpr u32 FS_CAT_LINE_MAX = 512;
 
 /* kshell 直接调用 vfs_path_walk 时的 sb 选择（与 open_target_sb 同口径：
  * 绝对/无 base 挂 view 根，相对挂 base 的挂载；单 sb 取锁，不嵌套无 ABBA）。 */
@@ -82,7 +83,7 @@ bool copy_path_token(const token_t& tk, char* dst, size_t cap)
 
 /* 统一失败出口：打印 `<cmd>: <path>: <errno_name>` 并返回负 errno。 */
 int fs_cmd_err(exec_log_slice& out, const char* cmd,
-               const char* path, int64_t rc_neg)
+               const char* path, i64 rc_neg)
 {
     const int er = static_cast<int>(-rc_neg);
     out.print(klog::level::ERROR, "%s: %s: %s\n", cmd, path,
@@ -172,7 +173,7 @@ int cmd_pwd(const line_t* line, exec_log_slice& out)
     }
 
     char buf[kshell_cwd::BUF_MAX];
-    uint64_t len = 0;
+    u64 len = 0;
     const int rc = kshell_cwd::get(buf, sizeof(buf), &len);
     if (rc != 0) {
         out.print(klog::level::ERROR, "pwd: %s\n",
@@ -262,9 +263,9 @@ struct ls_options_t {
     bool human = false;
 };
 
-const char* ls_color_for_mode(uint32_t mode)
+const char* ls_color_for_mode(u32 mode)
 {
-    const uint32_t type = mode & S_IFMT;
+    const u32 type = mode & S_IFMT;
     if (type == S_IFDIR) return "\x1b[1;34m";                     // 目录：亮蓝
     if (type == S_IFLNK) return "\x1b[1;36m";                     // 软链接：亮青
     if (type == S_IFIFO) return "\x1b[33m";                       // FIFO：黄
@@ -275,7 +276,7 @@ const char* ls_color_for_mode(uint32_t mode)
     return "";                                                    // 普通文件：级别默认色
 }
 
-uint32_t ls_mode_from_dtype(uint8_t dt)
+u32 ls_mode_from_dtype(u8 dt)
 {
     switch (dt) {
         case DT_DIR: return S_IFDIR;
@@ -289,7 +290,7 @@ uint32_t ls_mode_from_dtype(uint8_t dt)
     }
 }
 
-void ls_format_mode(uint32_t mode, char out[11])
+void ls_format_mode(u32 mode, char out[11])
 {
     char type = '-';
     switch (mode & S_IFMT) {
@@ -302,7 +303,7 @@ void ls_format_mode(uint32_t mode, char out[11])
         default: type = '-'; break;
     }
     out[0] = type;
-    const uint32_t bits[9] = {
+    const u32 bits[9] = {
         S_IRUSR, S_IWUSR, S_IXUSR,
         S_IRGRP, S_IWGRP, S_IXGRP,
         S_IROTH, S_IWOTH, S_IXOTH,
@@ -318,24 +319,24 @@ void ls_format_mode(uint32_t mode, char out[11])
     out[10] = '\0';
 }
 
-void ls_format_size(uint64_t bytes, bool human, char* out, uint32_t cap)
+void ls_format_size(u64 bytes, bool human, char* out, u32 cap)
 {
     if (!human || bytes < 1024u) {
         klog::format_to(out, cap, "%llu", static_cast<unsigned long long>(bytes));
         return;
     }
     static const char units[] = "KMGTPE";
-    uint64_t div = 1024u;
+    u64 div = 1024u;
     int ui = 0;
     while (ui < 5 && bytes >= div * 1024u) {
         div *= 1024u;
         ++ui;
     }
-    const uint64_t whole = bytes / div;
-    const uint64_t rem = bytes % div;
-    uint64_t tenth = (rem * 10u + div / 2u) / div;
+    const u64 whole = bytes / div;
+    const u64 rem = bytes % div;
+    u64 tenth = (rem * 10u + div / 2u) / div;
     if (whole < 10u) {
-        uint64_t w = whole;
+        u64 w = whole;
         if (tenth >= 10u) { ++w; tenth = 0; }
         klog::format_to(out, cap, "%llu.%llu%c",
                         static_cast<unsigned long long>(w),
@@ -347,10 +348,10 @@ void ls_format_size(uint64_t bytes, bool human, char* out, uint32_t cap)
     }
 }
 
-void ls_format_mtime(int64_t sec, char* out, uint32_t cap)
+void ls_format_mtime(i64 sec, char* out, u32 cap)
 {
     macro_tm tm{};
-    epoch_sec_to_macro_tm(sec > 0 ? static_cast<uint64_t>(sec) : 0u, 0, &tm);
+    epoch_sec_to_macro_tm(sec > 0 ? static_cast<u64>(sec) : 0u, 0, &tm);
     klog::format_to(out, cap, "%04u-%02u-%02u %02u:%02u:%02u",
                     static_cast<unsigned>(tm.year),
                     static_cast<unsigned>(tm.month),
@@ -387,7 +388,7 @@ bool ls_parse_request(const line_t* line, ls_request* req,
     req->opt = ls_options_t{};
     const token_t* path_tk = nullptr;
     bool end_opts = false;
-    for (uint32_t ti = 1; ti < line->token_count; ++ti) {
+    for (u32 ti = 1; ti < line->token_count; ++ti) {
         const token_t& tk = line->tokens[ti];
         if (tk.str == nullptr || tk.len == 0) continue;
 
@@ -402,7 +403,7 @@ bool ls_parse_request(const line_t* line, ls_request* req,
                 *err_out = -EINVAL;
                 return false;
             }
-            for (uint32_t i = 1; i < tk.len; ++i) {
+            for (u32 i = 1; i < tk.len; ++i) {
                 const char c = tk.str[i];
                 if (c == 'a')      req->opt.all = true;
                 else if (c == 'l') req->opt.long_fmt = true;
@@ -450,13 +451,13 @@ void ls_emit_long(ls_print_ctx& ctx, const char* name,
     char perms[11];
     ls_format_mode(st.st_mode, perms);
     char size_str[32];
-    const uint64_t size =
-        st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0u;
+    const u64 size =
+        st.st_size > 0 ? static_cast<u64>(st.st_size) : 0u;
     ls_format_size(size, ctx.opt.human, size_str,
-                   static_cast<uint32_t>(sizeof(size_str)));
+                   static_cast<u32>(sizeof(size_str)));
     char time_str[32];
     ls_format_mtime(st.st_mtim.tv_sec, time_str,
-                    static_cast<uint32_t>(sizeof(time_str)));
+                    static_cast<u32>(sizeof(time_str)));
     bool have_target = false;
     if ((st.st_mode & S_IFMT) == S_IFLNK) {
         const int tl = vfs_readlink(
@@ -489,10 +490,10 @@ void ls_emit_long(ls_print_ctx& ctx, const char* name,
 }
 
 void ls_emit_entry(ls_print_ctx& ctx, const char* name,
-                   const sparrow_stat* st, uint32_t fallback_mode)
+                   const sparrow_stat* st, u32 fallback_mode)
 {
     const bool have_st = (st != nullptr);
-    const uint32_t mode = have_st ? st->st_mode : fallback_mode;
+    const u32 mode = have_st ? st->st_mode : fallback_mode;
     const char* color = ls_color_for_mode(mode);
     if (!ctx.opt.long_fmt) {
         ctx.out->print(klog::level::INFO, "%s%s\x1b[0m\n", color, name);
@@ -510,21 +511,21 @@ void ls_emit_entry(ls_print_ctx& ctx, const char* name,
 int ls_scan_buffer(ls_print_ctx& ctx, const char* dbuf, int n,
                    char* name_buf)
 {
-    const uint32_t hdr = static_cast<uint32_t>(
+    const u32 hdr = static_cast<u32>(
         SPARROW_ABI_OFFSETOF(sparrow_linux_dirent64, d_name));
     int off = 0;
     while (off + static_cast<int>(hdr) <= n) {
         const sparrow_linux_dirent64* de =
             reinterpret_cast<const sparrow_linux_dirent64*>(dbuf + off);
-        const uint16_t reclen = de->d_reclen;
+        const u16 reclen = de->d_reclen;
         if (reclen == 0 || off + static_cast<int>(reclen) > n) break;
-        const uint32_t maxlen = static_cast<uint32_t>(reclen) - hdr;
-        uint32_t nlen = 0;
+        const u32 maxlen = static_cast<u32>(reclen) - hdr;
+        u32 nlen = 0;
         while (nlen < maxlen && de->d_name[nlen] != '\0') ++nlen;
 
         if (ctx.opt.all || nlen == 0 || de->d_name[0] != '.') {
             /* d_name 不保证 NUL 结尾：按实数长度拷进 NUL 结尾缓冲。 */
-            for (uint32_t i = 0; i < nlen; ++i) name_buf[i] = de->d_name[i];
+            for (u32 i = 0; i < nlen; ++i) name_buf[i] = de->d_name[i];
             name_buf[nlen] = '\0';
 
             sparrow_stat st{};
@@ -741,7 +742,7 @@ int cmd_cat(const line_t* line, exec_log_slice& out)
     int fail_ret = 0;
     bool failed = false;
     for (;;) {
-        const int64_t n = vfs_read(f, buf, FS_IO_CHUNK);
+        const i64 n = vfs_read(f, buf, FS_IO_CHUNK);
         if (n < 0) {
             fail_ret = fs_cmd_err(out, "cat", pa.path, n);
             failed = true;
@@ -749,10 +750,10 @@ int cmd_cat(const line_t* line, exec_log_slice& out)
         }
         if (n == 0) break;
 
-        const uint32_t total = static_cast<uint32_t>(n);
-        uint32_t start = 0;
+        const u32 total = static_cast<u32>(n);
+        u32 start = 0;
         while (start < total) {
-            uint32_t end = start;
+            u32 end = start;
             while (end < total && buf[end] != '\n' &&
                    (end - start) < FS_CAT_LINE_MAX - 1u) {
                 ++end;

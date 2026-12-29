@@ -1,4 +1,5 @@
 #pragma once
+#include "abi/base_types.h"
 /**
  * nvme_gendisk.h — NVMe namespace 的 kblk::gendisk 实现
  *
@@ -52,33 +53,33 @@ public:
      * @param wz_supported      Identify Controller ONCS.Write Zeroes
      * @param capacity_lbas     nsze（LBA 单位，权威契约值）
      */
-    void configure(NVMe_Controller* ctrl, uint32_t nsid, uint32_t ctrl_index,
-                   uint32_t logical_block_size, uint32_t mps_shift,
-                   uint64_t max_hw_bytes, uint32_t max_inflight,
+    void configure(NVMe_Controller* ctrl, u32 nsid, u32 ctrl_index,
+                   u32 logical_block_size, u32 mps_shift,
+                   u64 max_hw_bytes, u32 max_inflight,
                    bool flush_supported, bool discard_supported,
-                   bool wz_supported, uint64_t capacity_lbas);
+                   bool wz_supported, u64 capacity_lbas);
 
     // ── gendisk 描述面 ────────────────────────────────────────────────────
     const char* name() const override { return name_; }
     const kblk::limits& get_limits() const override { return lim_; }
-    uint64_t capacity_lbas() const override { return capacity_; }
+    u64 capacity_lbas() const override { return capacity_; }
 
 protected:
     // ── 驱动三原语（实现在 nvme_gendisk_queue.cpp / nvme_gendisk_reap.cpp）──
     kblk::issue_result try_queue_one(kblk::bio& b, kblk::piece& p) override;
     bool try_reap(kblk::bio& b, kblk::piece& p) override;
-    void wait_one(kblk::bio& b, uint32_t cid) override;
+    void wait_one(kblk::bio& b, u32 cid) override;
 
 private:
     /// 本片走哪条提交队列：按「当前核的 qid」算，不持有队列身份。
     /// 线程跨核迁移会让同一 bio 的片散到不同 SQ —— 块层记账不依赖队列身份。
-    uint16_t pick_qid() const;
+    u16 pick_qid() const;
 
     NVMe_Controller* ctrl_ = nullptr;
-    uint32_t nsid_ = 0;
-    uint32_t mps_shift_ = 12;
+    u32 nsid_ = 0;
+    u32 mps_shift_ = 12;
     kblk::limits lim_{};
-    uint64_t capacity_ = 0;
+    u64 capacity_ = 0;
     /// 固定存储：block_device::name() 只存指针，不给它指向会搬家/回收的串。
     /// 容量按最坏情况取："nvme" + cntlid(10 位) + 'n' + nsid(10 位) + NUL = 26。
     char name_[32]{};

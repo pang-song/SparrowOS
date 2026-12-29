@@ -8,6 +8,7 @@
 //
 // 全局状态是纯 POD（path_t 两指针）静态零初始化，无 C++ 全局构造函数。
 // ════════════════════════════════════════════════════════════════
+#include "abi/base_types.h"
 #include <cerrno>
 #include "shell/kshell_cwd.h"
 
@@ -21,7 +22,7 @@ namespace {
 
 path_t g_cwd = {nullptr, nullptr};
 
-inline int cwd_err(int64_t code) { return -static_cast<int>(code); }
+inline int cwd_err(i64 code) { return -static_cast<int>(code); }
 
 }  // namespace
 
@@ -72,7 +73,7 @@ int chdir(const char* path)
     return 0;
 }
 
-int get(char* buf, uint64_t size, uint64_t* out_len)
+int get(char* buf, u64 size, u64* out_len)
 {
     if (out_len != nullptr) *out_len = 0;
 

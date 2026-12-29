@@ -25,6 +25,7 @@
  *   · 不搬与 kernel 自己账本重复的事实（处理器拓扑靠 CPUID/AP 枚举，
  *     物理地址映射靠 phymem_segments）——一条事实只留一个权威来源。
  */
+#include "abi/base_types.h"
 #include "init/util/smbios_scan.h"
 
 #include "abi/asset_names.h"
@@ -41,44 +42,44 @@ namespace {
 
 // ── 采集结果的宿主（.bss）。资产数据指向这里，Phase 4 才被序列化进包 ──
 platform_facts_t s_facts;
-uint64_t         s_smbios_version = 0;
-uint64_t         s_smbios_flags   = 0;
+u64         s_smbios_version = 0;
+u64         s_smbios_flags   = 0;
 
 // ── 逐字节读：SMBIOS 的字段偏移经常不是自然对齐的，避免指针对齐/别名问题 ──
-inline uint16_t rd16(const uint8_t* p)
+inline u16 rd16(const u8* p)
 {
-    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+    return (u16)((u16)p[0] | ((u16)p[1] << 8));
 }
-inline uint32_t rd32(const uint8_t* p)
+inline u32 rd32(const u8* p)
 {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
-           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+    return (u32)p[0] | ((u32)p[1] << 8) |
+           ((u32)p[2] << 16) | ((u32)p[3] << 24);
 }
-inline uint64_t rd64(const uint8_t* p)
+inline u64 rd64(const u8* p)
 {
-    return (uint64_t)rd32(p) | ((uint64_t)rd32(p + 4) << 32);
+    return (u64)rd32(p) | ((u64)rd32(p + 4) << 32);
 }
 
 bool guid_eq(const EFI_GUID& a, const EFI_GUID& b)
 {
-    const uint8_t* x = reinterpret_cast<const uint8_t*>(&a);
-    const uint8_t* y = reinterpret_cast<const uint8_t*>(&b);
-    for (uint32_t i = 0; i < 16; ++i)
+    const u8* x = reinterpret_cast<const u8*>(&a);
+    const u8* y = reinterpret_cast<const u8*>(&b);
+    for (u32 i = 0; i < 16; ++i)
         if (x[i] != y[i]) return false;
     return true;
 }
 
 // PA 是否落在 init 窗口 [0, dram_top) 内（解引用前的唯一闸门）
-bool pa_ok(uint64_t pa, uint64_t bytes, uint64_t dram_top)
+bool pa_ok(u64 pa, u64 bytes, u64 dram_top)
 {
     if (pa == 0 || bytes == 0 || dram_top == 0) return false;
     if (pa >= dram_top) return false;
-    const uint64_t end = pa + bytes;
+    const u64 end = pa + bytes;
     return end > pa && end <= dram_top;
 }
 
 // EFI 配置表里按 GUID 找 VendorTable（PA）
-bool cfg_lookup(const BootInfoHeader_v2* header, const EFI_GUID& want, uint64_t* pa_out)
+bool cfg_lookup(const BootInfoHeader_v2* header, const EFI_GUID& want, u64* pa_out)
 {
     if (!header || !header->gST_ptr) return false;
     const EFI_SYSTEM_TABLE* st =
@@ -86,28 +87,28 @@ bool cfg_lookup(const BootInfoHeader_v2* header, const EFI_GUID& want, uint64_t*
     if (!st->ConfigurationTable || st->NumberOfTableEntries == 0) return false;
 
     const EFI_CONFIGURATION_TABLE* ct = reinterpret_cast<const EFI_CONFIGURATION_TABLE*>(
-        (uintptr_t)PHYACC_VA((uint64_t)st->ConfigurationTable));
+        (uintptr_t)PHYACC_VA((u64)st->ConfigurationTable));
     for (UINTN i = 0; i < st->NumberOfTableEntries; ++i) {
         if (!guid_eq(ct[i].VendorGuid, want)) continue;
-        const uint64_t pa = (uint64_t)ct[i].VendorTable;
+        const u64 pa = (u64)ct[i].VendorTable;
         if (pa != 0) { *pa_out = pa; return true; }
     }
     return false;
 }
 
-bool eps_checksum_ok(const uint8_t* p, uint32_t len)
+bool eps_checksum_ok(const u8* p, u32 len)
 {
-    uint8_t sum = 0;
-    for (uint32_t i = 0; i < len; ++i) sum = (uint8_t)(sum + p[i]);
+    u8 sum = 0;
+    for (u32 i = 0; i < len; ++i) sum = (u8)(sum + p[i]);
     return sum == 0;
 }
 
 // 结构 p 的第 idx 个字符串（1-based）；0 或越界返回 nullptr
-const char* str_at(const uint8_t* p, uint8_t len, uint8_t idx, const uint8_t* end)
+const char* str_at(const u8* p, u8 len, u8 idx, const u8* end)
 {
     if (idx == 0) return nullptr;
-    const uint8_t* q = p + len;
-    for (uint8_t skip = 1; skip < idx; ++skip) {
+    const u8* q = p + len;
+    for (u8 skip = 1; skip < idx; ++skip) {
         while (q < end && *q != 0) ++q;      // 走到本串结尾
         if (q >= end) return nullptr;
         ++q;                                  // 跳过 NUL
@@ -117,11 +118,11 @@ const char* str_at(const uint8_t* p, uint8_t len, uint8_t idx, const uint8_t* en
     return reinterpret_cast<const char*>(q);
 }
 
-void copy_str(char* dst, uint32_t cap, const char* src, const uint8_t* end)
+void copy_str(char* dst, u32 cap, const char* src, const u8* end)
 {
-    uint32_t i = 0;
+    u32 i = 0;
     if (src != nullptr && cap != 0) {
-        while (i + 1 < cap && reinterpret_cast<const uint8_t*>(src + i) < end &&
+        while (i + 1 < cap && reinterpret_cast<const u8*>(src + i) < end &&
                src[i] != 0) {
             dst[i] = src[i];
             ++i;
@@ -131,8 +132,8 @@ void copy_str(char* dst, uint32_t cap, const char* src, const uint8_t* end)
 }
 
 // ── Type 0：固件 ──
-void parse_type0(const uint8_t* p, uint8_t len, const uint8_t* end, platform_facts_t* f,
-                 uint8_t* flags)
+void parse_type0(const u8* p, u8 len, const u8* end, platform_facts_t* f,
+                 u8* flags)
 {
     if (len >= 0x09) {                        // 0x04 Vendor / 0x05 Version / 0x08 Date
         copy_str(f->machine_fw_vendor,  MACHINE_FW_VENDOR_MAX,
@@ -148,7 +149,7 @@ void parse_type0(const uint8_t* p, uint8_t len, const uint8_t* end, platform_fac
 }
 
 // ── Type 1：整机 ──
-void parse_type1(const uint8_t* p, uint8_t len, const uint8_t* end, platform_facts_t* f)
+void parse_type1(const u8* p, u8 len, const u8* end, platform_facts_t* f)
 {
     if (len >= 0x08) {
         copy_str(f->machine_vendor,  MACHINE_VENDOR_MAX,
@@ -161,7 +162,7 @@ void parse_type1(const uint8_t* p, uint8_t len, const uint8_t* end, platform_fac
                  str_at(p, len, p[0x07], end), end);
     }
     if (len >= 0x18) {                        // 0x08 起 16 字节 UUID（原始线格式）
-        for (uint32_t i = 0; i < MACHINE_UUID_LEN; ++i)
+        for (u32 i = 0; i < MACHINE_UUID_LEN; ++i)
             f->machine_uuid[i] = p[0x08 + i];
     }
     if (len >= 0x1B) {                        // 0x19 SKU（0x1A Family 不用）
@@ -171,7 +172,7 @@ void parse_type1(const uint8_t* p, uint8_t len, const uint8_t* end, platform_fac
 }
 
 // ── Type 2：主板 ──
-void parse_type2(const uint8_t* p, uint8_t len, const uint8_t* end, platform_facts_t* f)
+void parse_type2(const u8* p, u8 len, const u8* end, platform_facts_t* f)
 {
     if (len >= 0x07) {
         copy_str(f->board_vendor, BOARD_VENDOR_MAX,
@@ -182,12 +183,12 @@ void parse_type2(const uint8_t* p, uint8_t len, const uint8_t* end, platform_fac
 }
 
 // ── Type 16：物理内存阵列 ──
-void parse_type16(const uint8_t* p, uint8_t len, platform_facts_t* f)
+void parse_type16(const u8* p, u8 len, platform_facts_t* f)
 {
     if (len < 0x0B) return;
     f->dram_ecc_type   = p[0x06];                 // Error Correction Type
     f->dram_slot_count = rd16(p + 0x0B);          // Number of Devices
-    const uint32_t cap_kb = rd32(p + 0x07);       // Maximum Capacity（KB）
+    const u32 cap_kb = rd32(p + 0x07);       // Maximum Capacity（KB）
     if (cap_kb == 0x80000000u && len >= 0x0F) {   // 哨兵：看 Extended（字节）
         f->dram_max_capacity_kb = rd64(p + 0x0D) >> 10;
     } else {
@@ -196,12 +197,12 @@ void parse_type16(const uint8_t* p, uint8_t len, platform_facts_t* f)
 }
 
 // ── Type 17：单条模组 ──
-void parse_type17(const uint8_t* p, uint8_t len, const uint8_t* end, platform_facts_t* f,
-                  uint32_t slot)
+void parse_type17(const u8* p, u8 len, const u8* end, platform_facts_t* f,
+                  u32 slot)
 {
     dram_module_t* m = &f->dram_module[slot];
-    for (uint32_t i = 0; i < sizeof(dram_module_t); ++i)
-        reinterpret_cast<uint8_t*>(m)[i] = 0;
+    for (u32 i = 0; i < sizeof(dram_module_t); ++i)
+        reinterpret_cast<u8*>(m)[i] = 0;
 
     m->data_width  = rd16(p + 0x0A);
     m->total_width = rd16(p + 0x08);
@@ -219,13 +220,13 @@ void parse_type17(const uint8_t* p, uint8_t len, const uint8_t* end, platform_fa
                  str_at(p, len, p[0x1A], end), end);
     }
     if (len >= 0x17) m->speed_mts = rd16(p + 0x15);
-    if (len >= 0x1C) m->rank      = (uint8_t)(p[0x1B] & 0x0F);   // Attributes bits3:0
+    if (len >= 0x1C) m->rank      = (u8)(p[0x1B] & 0x0F);   // Attributes bits3:0
     if (len >= 0x22) m->configured_mts = rd16(p + 0x20);
     if (len >= 0x28) m->voltage_mv     = rd16(p + 0x26);
 
     // Size 的三个哨兵：0 = 空槽；0xFFFF = 未知；0x7FFF = 看 Extended Size。
     // 另：bit15 = 1 表示单位是 KB（其余按 MB）。
-    const uint16_t raw = rd16(p + 0x0C);
+    const u16 raw = rd16(p + 0x0C);
     if (raw == 0) {
         m->flags = 0;                              // 空槽
         return;
@@ -237,27 +238,27 @@ void parse_type17(const uint8_t* p, uint8_t len, const uint8_t* end, platform_fa
     } else if (raw == 0xFFFF) {
         m->size_mb = 0;                            // 未知
     } else if ((raw & 0x8000u) != 0) {
-        m->size_mb = (uint32_t)(raw & 0x7FFFu) / 1024u;   // KiB → MiB
+        m->size_mb = (u32)(raw & 0x7FFFu) / 1024u;   // KiB → MiB
     } else {
         m->size_mb = raw;
     }
 }
 
 // ── 结构表遍历 ──
-void parse_structures(const uint8_t* t, const uint8_t* tend, platform_facts_t* f,
-                      uint8_t* flags)
+void parse_structures(const u8* t, const u8* tend, platform_facts_t* f,
+                      u8* flags)
 {
-    uint32_t slot = 0;
+    u32 slot = 0;
     bool     done = false;
-    for (const uint8_t* p = t; p + 4 <= tend;) {
-        const uint8_t type = p[0];
-        const uint8_t len  = p[1];
+    for (const u8* p = t; p + 4 <= tend;) {
+        const u8 type = p[0];
+        const u8 len  = p[1];
         if (len < 4 || p + len > tend) break;          // 头坏了：停止，不猜
 
         // 字符串集：紧跟 formatted area，以双 NUL 结束；扫描必须有界
-        const uint8_t* q = p + len;
+        const u8* q = p + len;
         while (q + 1 < tend && !(q[0] == 0 && q[1] == 0)) ++q;
-        const uint8_t* next = (q + 1 < tend) ? (q + 2) : tend;
+        const u8* next = (q + 1 < tend) ? (q + 2) : tend;
 
         switch (type) {
             case 0:  parse_type0(p, len, tend, f, flags); break;
@@ -280,23 +281,23 @@ void parse_structures(const uint8_t* t, const uint8_t* tend, platform_facts_t* f
         if (done) break;
         p = next;
     }
-    f->dram_module_count = (uint8_t)slot;
+    f->dram_module_count = (u8)slot;
 }
 
 // 定位入口点。3.x 优先：它的表地址是 64 位，表落在 4 GB 以上也读得到。
 // 两个 GUID 各自独立校验，任一个通过即用。
-bool locate_entry(const BootInfoHeader_v2* header, uint64_t* table_pa, uint64_t* table_len,
-                  uint8_t* major, uint8_t* minor, uint8_t* docrev, uint8_t* flags)
+bool locate_entry(const BootInfoHeader_v2* header, u64* table_pa, u64* table_len,
+                  u8* major, u8* minor, u8* docrev, u8* flags)
 {
-    const uint64_t dram_top = header ? header->dram_top : 0;
-    uint64_t eps_pa = 0;
+    const u64 dram_top = header ? header->dram_top : 0;
+    u64 eps_pa = 0;
 
     // ── SMBIOS 3.x：_SM3_，EPS 长 0x18 ──
     if (cfg_lookup(header, SMBIOS3_TABLE_GUID, &eps_pa) &&
         pa_ok(eps_pa, 0x18, dram_top)) {
-        const uint8_t* ep = reinterpret_cast<const uint8_t*>((uintptr_t)PHYACC_VA(eps_pa));
+        const u8* ep = reinterpret_cast<const u8*>((uintptr_t)PHYACC_VA(eps_pa));
         if (ep[0] == '_' && ep[1] == 'S' && ep[2] == 'M' && ep[3] == '3' && ep[4] == '_') {
-            const uint8_t len = ep[0x06];
+            const u8 len = ep[0x06];
             if (len >= 0x18 && eps_checksum_ok(ep, len)) {
                 *major    = ep[0x07];
                 *minor    = ep[0x08];
@@ -313,9 +314,9 @@ bool locate_entry(const BootInfoHeader_v2* header, uint64_t* table_pa, uint64_t*
     eps_pa = 0;
     if (cfg_lookup(header, SMBIOS_TABLE_GUID, &eps_pa) &&
         pa_ok(eps_pa, 0x1F, dram_top)) {
-        const uint8_t* ep = reinterpret_cast<const uint8_t*>((uintptr_t)PHYACC_VA(eps_pa));
+        const u8* ep = reinterpret_cast<const u8*>((uintptr_t)PHYACC_VA(eps_pa));
         if (ep[0] == '_' && ep[1] == 'S' && ep[2] == 'M' && ep[3] == '_') {
-            const uint8_t len = ep[0x05];
+            const u8 len = ep[0x05];
             if (len >= 0x1F && eps_checksum_ok(ep, len)) {
                 *major    = ep[0x06];
                 *minor    = ep[0x07];
@@ -332,7 +333,7 @@ bool locate_entry(const BootInfoHeader_v2* header, uint64_t* table_pa, uint64_t*
 
 void register_facts()
 {
-    uint32_t bad = 0;
+    u32 bad = 0;
     auto add = [&bad](const char* name, void* data) {
         if (!asset_reg_add(name, data)) ++bad;
     };
@@ -353,7 +354,7 @@ void register_facts()
     add(asset_names::dram_ecc_type,      &s_facts.dram_ecc_type);
     add(asset_names::dram_max_capacity,  &s_facts.dram_max_capacity_kb);
     add(asset_names::dram_slot_count,    &s_facts.dram_slot_count);
-    for (uint32_t i = 0; i < DRAM_MODULE_COUNT; ++i)
+    for (u32 i = 0; i < DRAM_MODULE_COUNT; ++i)
         add(asset_names::dram_module[i], &s_facts.dram_module[i]);
 
     if (bad != 0)
@@ -364,26 +365,26 @@ void register_facts()
 
 bool smbios_facts_publish(const BootInfoHeader_v2* header)
 {
-    uint8_t  flags = 0;
-    uint64_t table_pa = 0, table_len = 0;
-    uint8_t  major = 0, minor = 0, docrev = 0;
+    u8  flags = 0;
+    u64 table_pa = 0, table_len = 0;
+    u8  major = 0, minor = 0, docrev = 0;
 
     bool ok = locate_entry(header, &table_pa, &table_len, &major, &minor, &docrev, &flags);
 
     if (ok) {
-        const uint64_t dram_top = header ? header->dram_top : 0;
+        const u64 dram_top = header ? header->dram_top : 0;
         if (!pa_ok(table_pa, table_len, dram_top)) {
             flags |= SMBIOS_FLAG_TABLE_OUT_OF_WINDOW;
             ok = false;
         } else {
-            parse_structures(reinterpret_cast<const uint8_t*>((uintptr_t)PHYACC_VA(table_pa)),
-                             reinterpret_cast<const uint8_t*>(
+            parse_structures(reinterpret_cast<const u8*>((uintptr_t)PHYACC_VA(table_pa)),
+                             reinterpret_cast<const u8*>(
                                  (uintptr_t)PHYACC_VA(table_pa + table_len)),
                              &s_facts, &flags);
         }
     }
 
-    s_smbios_version = ((uint64_t)major << 16) | ((uint64_t)minor << 8) | (uint64_t)docrev;
+    s_smbios_version = ((u64)major << 16) | ((u64)minor << 8) | (u64)docrev;
     s_smbios_flags   = flags;
 
     // 无论成败都登记：空内容 + flags 才能区分"没有"和"没读到"

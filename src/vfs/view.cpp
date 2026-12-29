@@ -13,6 +13,7 @@
  * 本文件**没有任何 klog 输出**，也不取任何锁（除 put 时查 mounts 是否空）。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include "abi/base_types.h"
 #include <new>   /* ::operator new / ::operator delete 声明（内核由 out_surfaces 提供） */
 
 #include "vfs/vfs.h"
@@ -21,7 +22,7 @@ namespace {
 
 /* view_id：全局单调，只用于调试/日志；原子自增避免多核下重号。
  * 0 保留（未初始化哨兵），从 1 起发。 */
-uint32_t g_view_id_next = 0;
+u32 g_view_id_next = 0;
 
 } // namespace
 

@@ -20,6 +20,7 @@
 //   KVM/BARE → TSC 当微秒源；TSC 非 invariant 且 HPET 可用时退回 HPET。
 //   TCG 下仍把三端解析结果打出来 —— 这是这套解析代码唯一可自动验收的路径。
 // ════════════════════════════════════════════════════════════════
+#include "abi/base_types.h"
 #include "panic/panic_time.h"
 
 #include "panic/panic_mmu.h"        // 运行期 UC 映射（HPET BAR 的唯一出口）
@@ -29,34 +30,34 @@
 
 namespace {
 
-constexpr uint64_t kNsPerS       = 1000000000ULL;
-constexpr uint64_t kFsPerNs      = 1000000ULL;      // 1 ns = 1e6 fs
-constexpr uint64_t kFsPerCycle1  = 1000000000000000ULL;  // 1e15：Hz → fs/tick
-constexpr uint64_t kMeasureNs    = 20ULL * 1000000ULL;   // 20 ms 测量窗口
-constexpr uint64_t kFreqMinHz    = 100ULL * 1000000ULL;       // 100 MHz
-constexpr uint64_t kFreqMaxHz    = 100000ULL * 1000000ULL;    // 100 GHz
-constexpr uint64_t kCrystalMaxHz = 1000ULL * 1000000ULL;      // 晶体频率上限 1 GHz
-constexpr uint64_t kRatioMax     = 100000ULL;                 // TSC:晶体 倍率上限
+constexpr u64 kNsPerS       = 1000000000ULL;
+constexpr u64 kFsPerNs      = 1000000ULL;      // 1 ns = 1e6 fs
+constexpr u64 kFsPerCycle1  = 1000000000000000ULL;  // 1e15：Hz → fs/tick
+constexpr u64 kMeasureNs    = 20ULL * 1000000ULL;   // 20 ms 测量窗口
+constexpr u64 kFreqMinHz    = 100ULL * 1000000ULL;       // 100 MHz
+constexpr u64 kFreqMaxHz    = 100000ULL * 1000000ULL;    // 100 GHz
+constexpr u64 kCrystalMaxHz = 1000ULL * 1000000ULL;      // 晶体频率上限 1 GHz
+constexpr u64 kRatioMax     = 100000ULL;                 // TSC:晶体 倍率上限
 
 panic_time_report g_rpt = {};
 bool g_ready = false;
 
 // ── HPET 只读句柄（g_hpet 非空 = 已映射且可用）──
 HPET::reg_layout::head_regs_t* g_hpet = nullptr;
-uint64_t g_hpet_period_fs = 0;      // GCAP_ID.COUNTER_CLK_PERIOD
-uint64_t g_hpet_wrap_ticks = 0;     // 32-bit 计数器回绕累计
-uint32_t g_hpet_last32 = 0;
+u64 g_hpet_period_fs = 0;      // GCAP_ID.COUNTER_CLK_PERIOD
+u64 g_hpet_wrap_ticks = 0;     // 32-bit 计数器回绕累计
+u32 g_hpet_last32 = 0;
 
-inline uint64_t rdtsc_raw()
+inline u64 rdtsc_raw()
 {
-    uint32_t lo = 0, hi = 0;
+    u32 lo = 0, hi = 0;
     asm volatile("lfence; rdtsc" : "=a"(lo), "=d"(hi) :: "memory");
-    return ((uint64_t)hi << 32) | lo;
+    return ((u64)hi << 32) | lo;
 }
 
-inline void cpuid_leaf(uint32_t leaf, uint32_t sub,
-                       uint32_t* eax, uint32_t* ebx,
-                       uint32_t* ecx, uint32_t* edx)
+inline void cpuid_leaf(u32 leaf, u32 sub,
+                       u32* eax, u32* ebx,
+                       u32* ecx, u32* edx)
 {
     asm volatile("cpuid"
                  : "=a"(*eax), "=b"(*ebx), "=c"(*ecx), "=d"(*edx)
@@ -64,9 +65,9 @@ inline void cpuid_leaf(uint32_t leaf, uint32_t sub,
 }
 
 // 与 init_time / kernel exec_env_detect 同一判据：CPUID 0x40000000 的厂商串。
-uint8_t detect_env()
+u8 detect_env()
 {
-    uint32_t a = 0, b = 0, c = 0, d = 0;
+    u32 a = 0, b = 0, c = 0, d = 0;
     cpuid_leaf(0x40000000u, 0, &a, &b, &c, &d);
     if (b == 0x4B4D564B && c == 0x564B4D56 && d == 0x0000004D) return 1;   // KVM
     if (a == 0x40000001u && b == 0x54474354 && c == 0x43544743 &&
@@ -75,11 +76,11 @@ uint8_t detect_env()
 }
 
 // HPET 主计数器原始 tick（64-bit 硬件直接用；32-bit 计数器现场累计回绕）。
-inline uint64_t hpet_ticks()
+inline u64 hpet_ticks()
 {
     if (g_hpet == nullptr) return 0;
     if (g_rpt.hpet_64bit) return g_hpet->main_counter_value;
-    const uint32_t cur = (uint32_t)g_hpet->main_counter_value;
+    const u32 cur = (u32)g_hpet->main_counter_value;
     if (cur < g_hpet_last32) g_hpet_wrap_ticks += (1ULL << 32);
     g_hpet_last32 = cur;
     return g_hpet_wrap_ticks + cur;
@@ -87,25 +88,25 @@ inline uint64_t hpet_ticks()
 
 // 主计数器 → 纳秒。不用 128 位除法（拆 q/r，两项都远不溢出）：
 //   ns = (count / 1e6) * period_fs + (count % 1e6) * period_fs / 1e6
-uint64_t hpet_ns()
+u64 hpet_ns()
 {
     if (g_hpet == nullptr || g_hpet_period_fs == 0) return 0;
-    const uint64_t count = hpet_ticks();
-    const uint64_t q = count / 1000000ULL;
-    const uint64_t r = count % 1000000ULL;
+    const u64 count = hpet_ticks();
+    const u64 q = count / 1000000ULL;
+    const u64 r = count % 1000000ULL;
     return q * g_hpet_period_fs + (r * g_hpet_period_fs) / 1000000ULL;
 }
 
 // 端 1：CPUID.15H。返回 Hz，0 = 不可用。
-uint64_t tsc_hz_from_cpuid15(uint32_t max_basic)
+u64 tsc_hz_from_cpuid15(u32 max_basic)
 {
     if (max_basic < 0x15u) return 0;
-    uint32_t a = 0, b = 0, c = 0, d = 0;
+    u32 a = 0, b = 0, c = 0, d = 0;
     cpuid_leaf(0x15u, 0, &a, &b, &c, &d);
     if (a == 0 || b == 0 || c == 0) return 0;
     // 先卡住病态值再加乘：c*b 在合理区间内不会溢出 64 位。
     if (c > kCrystalMaxHz || b > kRatioMax) return 0;
-    const uint64_t hz = (uint64_t)c * (uint64_t)b / (uint64_t)a;
+    const u64 hz = (u64)c * (u64)b / (u64)a;
     if (hz < kFreqMinHz || hz > kFreqMaxHz) return 0;
     g_rpt.cpuid15_crystal_hz = c;
     g_rpt.cpuid15_ratio_num  = b;
@@ -115,50 +116,50 @@ uint64_t tsc_hz_from_cpuid15(uint32_t max_basic)
 
 // 端 2：CPUID.16H（EBX = 基频 MHz）。按 Intel SDM 语义先查 15H 是否覆盖；
 // 这里只在 15H 缺失时兜底，且标记 trusted=0（标称值 ≠ 实测 TSC）。
-uint64_t tsc_hz_from_cpuid16(uint32_t max_basic)
+u64 tsc_hz_from_cpuid16(u32 max_basic)
 {
     if (max_basic < 0x16u) return 0;
-    uint32_t a = 0, b = 0, c = 0, d = 0;
+    u32 a = 0, b = 0, c = 0, d = 0;
     cpuid_leaf(0x16u, 0, &a, &b, &c, &d);
     if (a == 0) return 0;
-    const uint64_t hz = (uint64_t)a * 1000000ULL;
+    const u64 hz = (u64)a * 1000000ULL;
     if (hz < kFreqMinHz || hz > kFreqMaxHz) return 0;
     return hz;
 }
 
 // 端 3：用 HPET 主计数器给 TSC 定时。返回 fs/tick（0 = 失败），*hz_out = Hz。
 // 只读：不写 GEN_CONFIG、不清计数器 —— 因此窗口起点是"当前计数器值"。
-uint64_t measure_tsc_with_hpet(uint64_t* hz_out)
+u64 measure_tsc_with_hpet(u64* hz_out)
 {
     *hz_out = 0;
     if (g_hpet == nullptr || g_hpet_period_fs == 0) return 0;
 
-    const uint64_t ns0 = hpet_ns();
-    const uint64_t t0  = rdtsc_raw();
+    const u64 ns0 = hpet_ns();
+    const u64 t0  = rdtsc_raw();
 
-    uint64_t ns1 = ns0;
-    for (uint64_t spin = 0; spin < 400000000ULL; ++spin) {
+    u64 ns1 = ns0;
+    for (u64 spin = 0; spin < 400000000ULL; ++spin) {
         ns1 = hpet_ns();
         if (ns1 - ns0 >= kMeasureNs) break;
         asm volatile("pause");
     }
-    const uint64_t t1 = rdtsc_raw();
+    const u64 t1 = rdtsc_raw();
 
     if (ns1 <= ns0) return 0;                 // 计数器冻结 / 窗口没走完
-    const uint64_t dns = ns1 - ns0;
-    const uint64_t dtk = t1 - t0;
+    const u64 dns = ns1 - ns0;
+    const u64 dtk = t1 - t0;
     if (dtk == 0) return 0;
 
     // fs/tick = Δns * 1e6 / Δtick（Δns ≈ 2e7 → 乘积 2e13，安全）
-    const uint64_t fs = (dns * kFsPerNs) / dtk;
+    const u64 fs = (dns * kFsPerNs) / dtk;
     if (fs == 0 || fs > 0xFFFFFFFFULL) return 0;
-    const uint64_t hz = (dtk * kNsPerS) / dns;
+    const u64 hz = (dtk * kNsPerS) / dns;
     if (hz < kFreqMinHz || hz > kFreqMaxHz) return 0;
     *hz_out = hz;
     return fs;
 }
 
-inline uint64_t abs_diff(uint64_t a, uint64_t b)
+inline u64 abs_diff(u64 a, u64 b)
 {
     return (a > b) ? (a - b) : (b - a);
 }
@@ -200,7 +201,7 @@ void probe_hpet(const panic_bbs_t* bbs)
     if (gcap.counter_clk_period != 0 && cfg.enable_cnf) {
         g_hpet_period_fs = gcap.counter_clk_period;
         g_rpt.hpet_usable = 1;
-        g_hpet_last32 = (uint32_t)g_hpet->main_counter_value;
+        g_hpet_last32 = (u32)g_hpet->main_counter_value;
     }
 
     panic_log::printk("panic_time: hpet pa=0x%lx va=0x%lx period_fs=%lu "
@@ -213,12 +214,12 @@ void probe_hpet(const panic_bbs_t* bbs)
 }
 
 // ── TSC 三端：解析 + 互证 + 择一 ──
-void resolve_tsc(uint32_t max_basic)
+void resolve_tsc(u32 max_basic)
 {
-    const uint64_t hz15 = tsc_hz_from_cpuid15(max_basic);
-    const uint64_t hz16 = tsc_hz_from_cpuid16(max_basic);
-    uint64_t hz_meas = 0;
-    uint64_t fs_meas = 0;
+    const u64 hz15 = tsc_hz_from_cpuid15(max_basic);
+    const u64 hz16 = tsc_hz_from_cpuid16(max_basic);
+    u64 hz_meas = 0;
+    u64 fs_meas = 0;
 
     g_rpt.has_cpuid15 = hz15 ? 1 : 0;
     g_rpt.tsc_hz_cpuid15 = hz15;
@@ -260,11 +261,11 @@ void resolve_tsc(uint32_t max_basic)
         panic_log::printk("panic_time: tsc/measured skipped (no hpet)\n");
 
     // 择一：实测 > 15H > 16H；15H 与实测同时存在时按 1% 互证。
-    uint64_t chosen_hz = 0;
-    uint64_t chosen_fs = 0;
+    u64 chosen_hz = 0;
+    u64 chosen_fs = 0;
     if (hz15 && hz_meas) {
-        const uint64_t hi = (hz15 > hz_meas) ? hz15 : hz_meas;
-        const uint64_t pct = abs_diff(hz15, hz_meas) * 100ULL / hi;
+        const u64 hi = (hz15 > hz_meas) ? hz15 : hz_meas;
+        const u64 pct = abs_diff(hz15, hz_meas) * 100ULL / hi;
         g_rpt.tsc_confirmed = (pct <= 1ULL) ? 1 : 0;
         if (g_rpt.tsc_confirmed) {
             chosen_hz = hz15;
@@ -287,7 +288,7 @@ void resolve_tsc(uint32_t max_basic)
     }
 
     g_rpt.tsc_hz = chosen_hz;
-    g_rpt.tsc_fs_per_cycle = (uint32_t)chosen_fs;
+    g_rpt.tsc_fs_per_cycle = (u32)chosen_fs;
     g_rpt.tsc_trusted = (hz15 || hz_meas) ? 1 : 0;
 
     if (chosen_hz)
@@ -317,18 +318,18 @@ bool panic_time_init(const panic_bbs_t* bbs)
 
     g_rpt.env = detect_env();
 
-    uint32_t a = 0, b = 0, c = 0, d = 0;
+    u32 a = 0, b = 0, c = 0, d = 0;
     cpuid_leaf(0, 0, &a, &b, &c, &d);
-    const uint32_t max_basic = a;
+    const u32 max_basic = a;
 
     cpuid_leaf(1, 0, &a, &b, &c, &d);
-    g_rpt.tsc_present  = (uint8_t)((d >> 4) & 1u);    // CPUID.1H:EDX[4]
-    g_rpt.tsc_deadline = (uint8_t)((c >> 24) & 1u);   // CPUID.1H:ECX[24]（仅记录）
+    g_rpt.tsc_present  = (u8)((d >> 4) & 1u);    // CPUID.1H:EDX[4]
+    g_rpt.tsc_deadline = (u8)((c >> 24) & 1u);   // CPUID.1H:ECX[24]（仅记录）
 
     cpuid_leaf(0x80000000u, 0, &a, &b, &c, &d);
     if (a >= 0x80000007u) {
         cpuid_leaf(0x80000007u, 0, &a, &b, &c, &d);
-        g_rpt.tsc_invariant = (uint8_t)((d >> 8) & 1u);  // EDX[8]
+        g_rpt.tsc_invariant = (u8)((d >> 8) & 1u);  // EDX[8]
     }
 
     panic_log::printk("panic_time: env=%u tsc(present=%u invariant=%u "
@@ -347,7 +348,7 @@ bool panic_time_init(const panic_bbs_t* bbs)
     const bool tsc_clock_ok =
         (g_rpt.env != 2) && g_rpt.tsc_present && g_rpt.tsc_fs_per_cycle != 0;
 
-    uint8_t src = PANIC_CLOCK_NONE;
+    u8 src = PANIC_CLOCK_NONE;
     if (tsc_clock_ok && !g_rpt.tsc_invariant && g_rpt.hpet_usable) {
         // 非 invariant 的 TSC 会随 P-state 变率，取证窗口里宁可慢一点也不猜。
         src = PANIC_CLOCK_HPET;
@@ -360,7 +361,7 @@ bool panic_time_init(const panic_bbs_t* bbs)
 
     // 锚点：在 RTC 读的**前后**各取一次 tick，取中点配那一刻的秒值 ——
     // RTC 只有秒粒度，几微秒的偏斜本来就看不见；中点只是把误差对折掉。
-    uint64_t tick0 = 0, tick1 = 0;
+    u64 tick0 = 0, tick1 = 0;
     if (src == PANIC_CLOCK_TSC) {
         tick0 = rdtsc_raw();
     } else if (src == PANIC_CLOCK_HPET) {
@@ -396,7 +397,7 @@ bool panic_time_init(const panic_bbs_t* bbs)
     g_rpt.clock_src = src;
 
     static const char* const kSrcName[] = {"none", "rtc(seconds)", "tsc", "hpet"};
-    const uint8_t idx = (src <= PANIC_CLOCK_HPET) ? src : 0;
+    const u8 idx = (src <= PANIC_CLOCK_HPET) ? src : 0;
     panic_log::printk("panic_time: clock=%s anchor_ns=%lu anchor_tick=0x%lx\n",
                       kSrcName[idx], (unsigned long)g_rpt.anchor_ns,
                       (unsigned long)g_rpt.anchor_ticks);
@@ -405,21 +406,21 @@ bool panic_time_init(const panic_bbs_t* bbs)
     return (src == PANIC_CLOCK_TSC || src == PANIC_CLOCK_HPET);
 }
 
-uint64_t panic_time_raw_tsc()
+u64 panic_time_raw_tsc()
 {
     return rdtsc_raw();
 }
 
-uint64_t panic_time_now_ns()
+u64 panic_time_now_ns()
 {
     if (!g_ready) return 0;
     switch (g_rpt.clock_src) {
     case PANIC_CLOCK_TSC: {
-        const uint64_t dt = rdtsc_raw() - g_rpt.anchor_ticks;
-        const uint64_t fs = g_rpt.tsc_fs_per_cycle;
+        const u64 dt = rdtsc_raw() - g_rpt.anchor_ticks;
+        const u64 fs = g_rpt.tsc_fs_per_cycle;
         // ticks * fs = fs；拆 q/r 避免长时间运行后乘积接近 2^64。
-        const uint64_t q = dt / 1000000ULL;
-        const uint64_t r = dt % 1000000ULL;
+        const u64 q = dt / 1000000ULL;
+        const u64 r = dt % 1000000ULL;
         return g_rpt.anchor_ns + q * fs + (r * fs) / 1000000ULL;
     }
     case PANIC_CLOCK_HPET:
@@ -429,7 +430,7 @@ uint64_t panic_time_now_ns()
     }
 }
 
-uint64_t panic_time_now_us()
+u64 panic_time_now_us()
 {
     return panic_time_now_ns() / 1000ULL;
 }
@@ -437,20 +438,20 @@ uint64_t panic_time_now_us()
 void panic_time_now(panic_wall_clock* out)
 {
     if (out == nullptr) return;
-    const uint64_t ns = panic_time_now_ns();
+    const u64 ns = panic_time_now_ns();
     out->posix_s = ns / kNsPerS;
-    out->nanoseconds = (uint32_t)(ns % kNsPerS);
-    out->src = g_ready ? g_rpt.clock_src : (uint8_t)PANIC_CLOCK_NONE;
+    out->nanoseconds = (u32)(ns % kNsPerS);
+    out->src = g_ready ? g_rpt.clock_src : (u8)PANIC_CLOCK_NONE;
 }
 
-void panic_time_spin_us(uint64_t us)
+void panic_time_spin_us(u64 us)
 {
     if (us == 0) return;
     // 只有"会走字"的时基才能用来定时；RTC-only/none 直接返回（不去假等）。
     if (g_rpt.clock_src != PANIC_CLOCK_TSC && g_rpt.clock_src != PANIC_CLOCK_HPET)
         return;
-    const uint64_t t0 = panic_time_now_ns();
-    const uint64_t delta = us * 1000ULL;
+    const u64 t0 = panic_time_now_ns();
+    const u64 delta = us * 1000ULL;
     while (panic_time_now_ns() - t0 < delta) asm volatile("pause");
 }
 

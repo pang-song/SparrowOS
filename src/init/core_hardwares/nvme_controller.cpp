@@ -20,6 +20,7 @@
  *   · namespace_device::read/write 负责把「不限长度」的上层请求切成合法片，
  *     每片再走 controller 的单命令出口。
  */
+#include "abi/base_types.h"
 #include "init/core_hardwares/nvme/nvme_controller.h"
 #include "init/core_hardwares/nvme/nvme_hw_contract.h"
 #include "arch/x86_64/core_hardwares/NVMe/Identify_structues.h"
@@ -30,44 +31,44 @@ namespace nvme {
 namespace {
 
 // ── Identify CNS（base.h 未覆盖，只在本 TU 使用）─────────────────
-constexpr uint8_t CNS_NAMESPACE        = 0x00;
-constexpr uint8_t CNS_CONTROLLER       = 0x01;
-constexpr uint8_t CNS_ACTIVE_NS_LIST   = 0x02;
+constexpr u8 CNS_NAMESPACE        = 0x00;
+constexpr u8 CNS_CONTROLLER       = 0x01;
+constexpr u8 CNS_ACTIVE_NS_LIST   = 0x02;
 
 // ── Set Features / Feature Identifier ────────────────────────────
-constexpr uint8_t FID_NUMBER_OF_QUEUES = 0x07;
+constexpr u8 FID_NUMBER_OF_QUEUES = 0x07;
 
 // ── Identify Controller: ONCS 位 ─────────────────────────────────
-constexpr uint16_t ONCS_DATASET_MANAGEMENT = 1u << 2;
-constexpr uint16_t ONCS_WRITE_ZEROES       = 1u << 3;
+constexpr u16 ONCS_DATASET_MANAGEMENT = 1u << 2;
+constexpr u16 ONCS_WRITE_ZEROES       = 1u << 3;
 
 // ── DSM（Dataset Management）属性 ────────────────────────────────
 
 // ── CC 固定字段（本驱动只支持一种组合）──────────────────────────
-constexpr uint32_t CC_IOSQES_64B = 6;   // 2^6 = 64 B
-constexpr uint32_t CC_IOCQES_16B = 4;   // 2^4 = 16 B
+constexpr u32 CC_IOSQES_64B = 6;   // 2^6 = 64 B
+constexpr u32 CC_IOCQES_16B = 4;   // 2^4 = 16 B
 
-constexpr uint32_t NLB_MAX_BLOCKS = 65536u;
+constexpr u32 NLB_MAX_BLOCKS = 65536u;
 
-void zero_bytes(void* dst, uint64_t bytes)
+void zero_bytes(void* dst, u64 bytes)
 {
-    auto* p = static_cast<volatile uint8_t*>(dst);
-    for (uint64_t i = 0; i < bytes; ++i) {
+    auto* p = static_cast<volatile u8*>(dst);
+    for (u64 i = 0; i < bytes; ++i) {
         p[i] = 0;
     }
 }
 
 /// 把 Identify 里的定长字符字段拷成 C 字符串：去尾部空格、强制 NUL。
-void copy_trim(char* dst, uint32_t capacity, const uint8_t* src, uint32_t src_len)
+void copy_trim(char* dst, u32 capacity, const u8* src, u32 src_len)
 {
     if (dst == nullptr || capacity == 0) {
         return;
     }
-    uint32_t len = src_len;
+    u32 len = src_len;
     while (len > 0 && src[len - 1u] == ' ') {
         --len;
     }
-    uint32_t i = 0;
+    u32 i = 0;
     while (i < len && (i + 1u) < capacity) {
         dst[i] = static_cast<char>(src[i]);
         ++i;
@@ -76,11 +77,11 @@ void copy_trim(char* dst, uint32_t capacity, const uint8_t* src, uint32_t src_le
 }
 
 /// CAP.TO（500 ms 单位）折算成微秒；TO=0 用规范兜底值。
-uint64_t ready_timeout_us(volatile const NVMe::head_regs_t* regs)
+u64 ready_timeout_us(volatile const NVMe::head_regs_t* regs)
 {
     NVMe::cap_reg_t cap{};
     cap.value = regs->cap;
-    const uint64_t t = static_cast<uint64_t>(cap.field.to) * 500000ull;
+    const u64 t = static_cast<u64>(cap.field.to) * 500000ull;
     return t != 0 ? t : READY_TIMEOUT_FALLBACK_US;
 }
 
@@ -110,12 +111,12 @@ blk::result controller::init(platform& host, const pci_device_info& device,
     host_ = &host;
     device_ = device;
     set_name(name);
-    last_stage_ = static_cast<uint8_t>(init_stage::none);
+    last_stage_ = static_cast<u8>(init_stage::none);
     state_ = NVMe::CTRL_ENABLING;
 
     // 任何一步失败：记录 stage → 统一回滚 → 返回带 stage 的错误。
     auto fail = [this](init_stage stage, blk::result r) -> blk::result {
-        last_stage_ = static_cast<uint8_t>(stage);
+        last_stage_ = static_cast<u8>(stage);
         (void)shutdown();     // 部分资源回滚；shutdown 不覆盖 last_stage_
         return blk::result(r.code, r.detail, last_stage_);
     };
@@ -171,7 +172,7 @@ blk::result controller::init(platform& host, const pci_device_info& device,
     }
 
     state_ = NVMe::CTRL_READY;
-    last_stage_ = static_cast<uint8_t>(init_stage::none);
+    last_stage_ = static_cast<u8>(init_stage::none);
     return blk::result();
 }
 
@@ -201,10 +202,10 @@ blk::result controller::shutdown()
         cc.field.SHN = 1;                      // 1 = Normal shutdown
         regs_->controller_configuration = cc.value;
 
-        const uint64_t deadline = ready_timeout_us(regs_);
-        const uint64_t start = host_->now_us();
+        const u64 deadline = ready_timeout_us(regs_);
+        const u64 start = host_->now_us();
         for (;;) {
-            const uint32_t csts = regs_->controller_status;
+            const u32 csts = regs_->controller_status;
             if ((csts & csts::SHST_MASK) == csts::SHST_COMPLETE) {
                 break;
             }
@@ -274,8 +275,8 @@ blk::result controller::enable_pci_device()
     }
 
     // Command 寄存器：Memory Space (bit1) + Bus Master (bit2)。
-    uint16_t cmd = mmio_read16(device_.config, 0x04);
-    cmd = static_cast<uint16_t>(cmd | 0x0006u);
+    u16 cmd = mmio_read16(device_.config, 0x04);
+    cmd = static_cast<u16>(cmd | 0x0006u);
     mmio_write16(device_.config, 0x04, cmd);
     return blk::result();
 }
@@ -303,19 +304,19 @@ blk::result controller::map_bar()
 
     doorbell_stride_ = doorbell_stride_bytes(cap.field.DSTRD);
     // 本驱动只用 qid 0/1：doorbell 区至少要覆盖到 2*1+1。
-    const uint64_t need = (uint64_t)DOORBELL_BASE + 4ull * doorbell_stride_;
+    const u64 need = (u64)DOORBELL_BASE + 4ull * doorbell_stride_;
     if (bar0_bytes_ < need) {
         return failure(init_stage::bar_map, blk::status::unsupported);
     }
 
-    doorbells_ = reinterpret_cast<volatile uint32_t*>(
-        reinterpret_cast<volatile uint8_t*>(regs_) + DOORBELL_BASE);
+    doorbells_ = reinterpret_cast<volatile u32*>(
+        reinterpret_cast<volatile u8*>(regs_) + DOORBELL_BASE);
     return blk::result();
 }
 
 blk::result controller::reset_controller()
 {
-    const uint64_t timeout = ready_timeout_us(regs_);
+    const u64 timeout = ready_timeout_us(regs_);
 
     NVMe::controler_ctrl_t cc{};
     cc.value = regs_->controller_configuration;
@@ -367,14 +368,14 @@ blk::result controller::configure_controller()
 
 blk::result controller::allocate_host_resources()
 {
-    const uint32_t align = mps_bytes();
+    const u32 align = mps_bytes();
     admin_.qid = ADMIN_QID;
     io_.qid = IO_QID;
 
-    admin_.sq = host_->dma_alloc((uint64_t)SQ_ENTRY_BYTES * ADMIN_QUEUE_ENTRIES, align);
-    admin_.cq = host_->dma_alloc((uint64_t)CQ_ENTRY_BYTES * ADMIN_QUEUE_ENTRIES, align);
-    io_.sq = host_->dma_alloc((uint64_t)SQ_ENTRY_BYTES * IO_QUEUE_ENTRIES, align);
-    io_.cq = host_->dma_alloc((uint64_t)CQ_ENTRY_BYTES * IO_QUEUE_ENTRIES, align);
+    admin_.sq = host_->dma_alloc((u64)SQ_ENTRY_BYTES * ADMIN_QUEUE_ENTRIES, align);
+    admin_.cq = host_->dma_alloc((u64)CQ_ENTRY_BYTES * ADMIN_QUEUE_ENTRIES, align);
+    io_.sq = host_->dma_alloc((u64)SQ_ENTRY_BYTES * IO_QUEUE_ENTRIES, align);
+    io_.cq = host_->dma_alloc((u64)CQ_ENTRY_BYTES * IO_QUEUE_ENTRIES, align);
 
     // Identify（4 KiB）与 DSM Range 共用一页；PRP List 独占一页。
     scratch_ = host_->dma_alloc(mps_bytes(), align);
@@ -438,10 +439,10 @@ blk::result controller::identify_controller()
 
     // Identify 的 SQES/CQES 是 [7:4]=max、[3:0]=min（单位都是 2^n 字节）。
     // 本驱动的条目布局编译期固定为 64B/16B：设备的可选范围必须覆盖它。
-    const uint8_t sqes_min = static_cast<uint8_t>(id->sqes & 0x0Fu);
-    const uint8_t sqes_max = static_cast<uint8_t>((id->sqes >> 4) & 0x0Fu);
-    const uint8_t cqes_min = static_cast<uint8_t>(id->cqes & 0x0Fu);
-    const uint8_t cqes_max = static_cast<uint8_t>((id->cqes >> 4) & 0x0Fu);
+    const u8 sqes_min = static_cast<u8>(id->sqes & 0x0Fu);
+    const u8 sqes_max = static_cast<u8>((id->sqes >> 4) & 0x0Fu);
+    const u8 cqes_min = static_cast<u8>(id->cqes & 0x0Fu);
+    const u8 cqes_max = static_cast<u8>((id->cqes >> 4) & 0x0Fu);
     if (sqes_min > CC_IOSQES_64B || sqes_max < CC_IOSQES_64B ||
         cqes_min > CC_IOCQES_16B || cqes_max < CC_IOCQES_16B) {
         return failure(init_stage::identify_controller, blk::status::unsupported);
@@ -450,7 +451,7 @@ blk::result controller::identify_controller()
     // MDTS：以 MPS 为单位的 2 的幂；0 = 不限制。
     mdts_bytes_ = 0;
     if (id->mdts != 0) {
-        const uint32_t shift = mps_shift_ + static_cast<uint32_t>(id->mdts);
+        const u32 shift = mps_shift_ + static_cast<u32>(id->mdts);
         mdts_bytes_ = (shift >= 64u) ? ~0ull : (1ull << shift);
     }
 
@@ -496,13 +497,13 @@ blk::result controller::identify_namespaces()
         return failure(init_stage::identify_namespaces, r.code, r.detail);
     }
     const auto* ctrl_id = static_cast<const NVMe::identify_ctrl_t*>(scratch_.va);
-    const uint16_t oncs = ctrl_id->oncs;
+    const u16 oncs = ctrl_id->oncs;
     const bool discard_ok = (oncs & ONCS_DATASET_MANAGEMENT) != 0;
     const bool zeroes_ok = (oncs & ONCS_WRITE_ZEROES) != 0;
 
     // 只有一页 scratch_：每轮重新取一次 Active NS List，再取第 consumed 个
     // 非零 NSID。MAX_NAMESPACES 很小，多发的 NS List 命令可忽略。
-    uint32_t consumed = 0;
+    u32 consumed = 0;
     while (namespace_count_ < MAX_NAMESPACES) {
         r = admin_identify(CNS_ACTIVE_NS_LIST, 0);
         if (!r.ok()) {
@@ -510,9 +511,9 @@ blk::result controller::identify_namespaces()
         }
 
         const auto* list = static_cast<const NVMe::ns_list_t*>(scratch_.va);
-        uint32_t nsid = 0;
-        uint32_t seen = 0;
-        for (uint32_t i = 0; i < 1024u; ++i) {
+        u32 nsid = 0;
+        u32 seen = 0;
+        for (u32 i = 0; i < 1024u; ++i) {
             if (list->nsid[i] == 0) {
                 continue;
             }
@@ -543,24 +544,24 @@ blk::result controller::identify_namespaces()
             continue;
         }
 
-        const uint8_t flbas = static_cast<uint8_t>(ns->flbas & 0x0Fu);
+        const u8 flbas = static_cast<u8>(ns->flbas & 0x0Fu);
         if (flbas > ns->nlbaf) {
             continue;
         }
         const auto* lbaf = reinterpret_cast<const NVMe::lbaf_entry_t*>(
-            reinterpret_cast<const uint8_t*>(scratch_.va) + 128u +
-            static_cast<uint32_t>(flbas) * 4u);
-        const uint8_t lbads = lbaf->lbads;
+            reinterpret_cast<const u8*>(scratch_.va) + 128u +
+            static_cast<u32>(flbas) * 4u);
+        const u8 lbads = lbaf->lbads;
         if (lbads < 9u || lbads > 16u) {
             host_->log(log_level::warn,
                        "nvme: ns %u unsupported lbads %u (skip)\n",
-                       nsid, static_cast<uint32_t>(lbads));
+                       nsid, static_cast<u32>(lbads));
             continue;
         }
 
-        const uint32_t block_bytes = 1u << lbads;
+        const u32 block_bytes = 1u << lbads;
         char ns_name[16];
-        format_namespace_name(ns_name, static_cast<uint32_t>(sizeof(ns_name)), nsid);
+        format_namespace_name(ns_name, static_cast<u32>(sizeof(ns_name)), nsid);
 
         namespaces_[namespace_count_].bind(
             this, nsid, block_bytes, ns->nsze,
@@ -574,7 +575,7 @@ blk::result controller::identify_namespaces()
 // Admin 命令封装
 // ════════════════════════════════════════════════════════════════
 
-blk::result controller::admin_identify(uint8_t cns, uint32_t nsid)
+blk::result controller::admin_identify(u8 cns, u32 nsid)
 {
     if (!scratch_.valid()) {
         return blk::result(blk::status::no_resource);
@@ -587,21 +588,21 @@ blk::result controller::admin_identify(uint8_t cns, uint32_t nsid)
     return execute(admin_, cmd, ADMIN_COMMAND_TIMEOUT_US);
 }
 
-blk::result controller::set_number_of_queues(uint16_t sq_count, uint16_t cq_count)
+blk::result controller::set_number_of_queues(u16 sq_count, u16 cq_count)
 {
     if (sq_count == 0 || cq_count == 0) {
         return blk::result(blk::status::bad_param);
     }
 
     // NSQR[15:0] / NCQR[31:16]，都是 0's based。
-    const uint32_t cdw11 = ((static_cast<uint32_t>(cq_count) - 1u) << 16) |
-                           (static_cast<uint32_t>(sq_count) - 1u);
+    const u32 cdw11 = ((static_cast<u32>(cq_count) - 1u) << 16) |
+                           (static_cast<u32>(sq_count) - 1u);
     NVMe::command::submit_command_common cmd =
         NVMe::cmd::set_features(FID_NUMBER_OF_QUEUES, cdw11);
     return execute(admin_, cmd, ADMIN_COMMAND_TIMEOUT_US);
 }
 
-blk::result controller::create_io_cq(uint16_t qid, uint16_t entries)
+blk::result controller::create_io_cq(u16 qid, u16 entries)
 {
     NVMe::command::submit_command_common cmd = NVMe::cmd::create_io_cq(
         qid, entries,
@@ -611,7 +612,7 @@ blk::result controller::create_io_cq(uint16_t qid, uint16_t entries)
     return execute(admin_, cmd, ADMIN_COMMAND_TIMEOUT_US);
 }
 
-blk::result controller::create_io_sq(uint16_t qid, uint16_t entries, uint16_t cqid)
+blk::result controller::create_io_sq(u16 qid, u16 entries, u16 cqid)
 {
     NVMe::command::submit_command_common cmd = NVMe::cmd::create_io_sq(
         qid, entries, cqid,
@@ -620,13 +621,13 @@ blk::result controller::create_io_sq(uint16_t qid, uint16_t entries, uint16_t cq
     return execute(admin_, cmd, ADMIN_COMMAND_TIMEOUT_US);
 }
 
-blk::result controller::delete_io_sq(uint16_t qid)
+blk::result controller::delete_io_sq(u16 qid)
 {
     NVMe::command::submit_command_common cmd = NVMe::cmd::delete_io_sq(qid);
     return execute(admin_, cmd, ADMIN_COMMAND_TIMEOUT_US);
 }
 
-blk::result controller::delete_io_cq(uint16_t qid)
+blk::result controller::delete_io_cq(u16 qid)
 {
     NVMe::command::submit_command_common cmd = NVMe::cmd::delete_io_cq(qid);
     return execute(admin_, cmd, ADMIN_COMMAND_TIMEOUT_US);
@@ -638,7 +639,7 @@ blk::result controller::delete_io_cq(uint16_t qid)
 
 blk::result controller::execute(queue_pair& queue,
                                 NVMe::command::submit_command_common& cmd,
-                                uint32_t timeout_us,
+                                u32 timeout_us,
                                 NVMe::command::complete_command_common* cqe_out)
 {
     if (!queue.sq.valid() || !queue.cq.valid()) {
@@ -650,26 +651,26 @@ blk::result controller::execute(queue_pair& queue,
 
     // CID 直接复用 SQ 槽位号（2 条目 + 单命令在飞 ⇒ 不会冲突）。
     // 门铃语义：写的是“下一个空闲槽位”，所以先推进 tail 再敲门铃。
-    const uint16_t slot = queue.sq_tail;
+    const u16 slot = queue.sq_tail;
     cmd.fiedls.cid = slot;
     sq[slot] = cmd;
     mmio_fence();
-    queue.sq_tail = static_cast<uint16_t>((slot + 1u) & 1u);
+    queue.sq_tail = static_cast<u16>((slot + 1u) & 1u);
     ring_sq_doorbell(queue);
 
-    const uint64_t start = host_->now_us();
+    const u64 start = host_->now_us();
     for (;;) {
         // 每轮先栅栏再读 CQE：CQ 是普通（非 volatile）DMA 内存，
         // 没有这道屏障编译器可以把 phase 读取提到循环外，导致完成永远看不见。
         mmio_fence();
         const NVMe::command::complete_command_common& cqe = cq[queue.cq_head];
         if (static_cast<bool>(cqe.fields.phase) == queue.cq_phase) {
-            const uint16_t status = cqe_status_field(cqe);
+            const u16 status = cqe_status_field(cqe);
             if (cqe_out != nullptr) {
                 *cqe_out = cqe;
             }
 
-            queue.cq_head = static_cast<uint16_t>((queue.cq_head + 1u) & 1u);
+            queue.cq_head = static_cast<u16>((queue.cq_head + 1u) & 1u);
             if (queue.cq_head == 0) {
                 queue.cq_phase = !queue.cq_phase;
             }
@@ -692,11 +693,11 @@ blk::result controller::execute(queue_pair& queue,
     }
 }
 
-blk::result controller::wait_ready(bool target, uint64_t timeout_us)
+blk::result controller::wait_ready(bool target, u64 timeout_us)
 {
-    const uint64_t start = host_->now_us();
+    const u64 start = host_->now_us();
     for (;;) {
-        const uint32_t csts_value = regs_->controller_status;
+        const u32 csts_value = regs_->controller_status;
         if ((csts_value & csts::CFS) != 0) {
             state_ = NVMe::CTRL_FAULT;
             return blk::result(blk::status::device_fault);
@@ -713,13 +714,13 @@ blk::result controller::wait_ready(bool target, uint64_t timeout_us)
 
 void controller::ring_sq_doorbell(const queue_pair& queue)
 {
-    auto* base = reinterpret_cast<volatile uint8_t*>(doorbells_);
+    auto* base = reinterpret_cast<volatile u8*>(doorbells_);
     mmio_write32(base, (2u * queue.qid) * doorbell_stride_, queue.sq_tail);
 }
 
 void controller::ring_cq_doorbell(const queue_pair& queue)
 {
-    auto* base = reinterpret_cast<volatile uint8_t*>(doorbells_);
+    auto* base = reinterpret_cast<volatile u8*>(doorbells_);
     mmio_write32(base, (2u * queue.qid + 1u) * doorbell_stride_, queue.cq_head);
 }
 
@@ -727,9 +728,9 @@ void controller::ring_cq_doorbell(const queue_pair& queue)
 // 单命令 I/O 出口
 // ════════════════════════════════════════════════════════════════
 
-blk::result controller::io_transfer(bool is_write, uint32_t nsid,
-                                    uint32_t block_bytes, uint64_t lba,
-                                    uint32_t blocks, uint64_t data_pa)
+blk::result controller::io_transfer(bool is_write, u32 nsid,
+                                    u32 block_bytes, u64 lba,
+                                    u32 blocks, u64 data_pa)
 {
     if (blocks == 0) {
         return blk::result();
@@ -738,34 +739,34 @@ blk::result controller::io_transfer(bool is_write, uint32_t nsid,
         return blk::result(blk::status::bad_param);
     }
 
-    const uint64_t bytes = static_cast<uint64_t>(blocks) * block_bytes;
+    const u64 bytes = static_cast<u64>(blocks) * block_bytes;
     if (bytes > max_io_bytes_) {
         return blk::result(blk::status::bad_param);
     }
 
-    const uint64_t mps = mps_bytes();
+    const u64 mps = mps_bytes();
     if ((data_pa & (mps - 1ull)) != 0 || (bytes & (mps - 1ull)) != 0) {
         return blk::result(blk::status::bad_param);
     }
 
-    uint64_t prp1 = 0;
-    uint64_t prp2 = 0;
+    u64 prp1 = 0;
+    u64 prp2 = 0;
     const blk::result pr = prp_.build(data_pa,
-                                      static_cast<uint32_t>(bytes >> mps_shift_),
+                                      static_cast<u32>(bytes >> mps_shift_),
                                       prp1, prp2);
     if (!pr.ok()) {
         return pr;
     }
 
     NVMe::command::submit_command_common cmd =
-        is_write ? NVMe::cmd::write(nsid, lba, static_cast<uint16_t>(blocks - 1u), prp1, prp2)
-                 : NVMe::cmd::read(nsid, lba, static_cast<uint16_t>(blocks - 1u), prp1, prp2);
+        is_write ? NVMe::cmd::write(nsid, lba, static_cast<u16>(blocks - 1u), prp1, prp2)
+                 : NVMe::cmd::read(nsid, lba, static_cast<u16>(blocks - 1u), prp1, prp2);
 
     return execute(io_, cmd, IO_COMMAND_TIMEOUT_US);
 }
 
-blk::result controller::read(uint32_t nsid, uint32_t block_bytes,
-                             uint64_t lba, uint32_t blocks, uint64_t data_pa)
+blk::result controller::read(u32 nsid, u32 block_bytes,
+                             u64 lba, u32 blocks, u64 data_pa)
 {
     if (state_ != NVMe::CTRL_READY) {
         return blk::result(blk::status::not_ready);
@@ -785,15 +786,15 @@ blk::result controller::read(uint32_t nsid, uint32_t block_bytes,
         return blk::result(blk::status::bad_param);
     }
     if (lba >= ns->block_count() ||
-        static_cast<uint64_t>(blocks) > ns->block_count() - lba) {
+        static_cast<u64>(blocks) > ns->block_count() - lba) {
         return blk::result(blk::status::out_of_range);
     }
 
     return map_io_result(io_transfer(false, nsid, block_bytes, lba, blocks, data_pa));
 }
 
-blk::result controller::write(uint32_t nsid, uint32_t block_bytes,
-                              uint64_t lba, uint32_t blocks, uint64_t data_pa)
+blk::result controller::write(u32 nsid, u32 block_bytes,
+                              u64 lba, u32 blocks, u64 data_pa)
 {
     if (state_ != NVMe::CTRL_READY) {
         return blk::result(blk::status::not_ready);
@@ -813,14 +814,14 @@ blk::result controller::write(uint32_t nsid, uint32_t block_bytes,
         return blk::result(blk::status::bad_param);
     }
     if (lba >= ns->block_count() ||
-        static_cast<uint64_t>(blocks) > ns->block_count() - lba) {
+        static_cast<u64>(blocks) > ns->block_count() - lba) {
         return blk::result(blk::status::out_of_range);
     }
 
     return map_io_result(io_transfer(true, nsid, block_bytes, lba, blocks, data_pa));
 }
 
-blk::result controller::flush(uint32_t nsid)
+blk::result controller::flush(u32 nsid)
 {
     if (state_ != NVMe::CTRL_READY) {
         return blk::result(blk::status::not_ready);
@@ -833,7 +834,7 @@ blk::result controller::flush(uint32_t nsid)
     return execute(io_, cmd, IO_COMMAND_TIMEOUT_US);
 }
 
-blk::result controller::discard(uint32_t nsid, uint64_t lba, uint32_t blocks)
+blk::result controller::discard(u32 nsid, u64 lba, u32 blocks)
 {
     if (state_ != NVMe::CTRL_READY) {
         return blk::result(blk::status::not_ready);
@@ -850,7 +851,7 @@ blk::result controller::discard(uint32_t nsid, uint64_t lba, uint32_t blocks)
         return blk::result(blk::status::unsupported);
     }
     if (lba >= ns->block_count() ||
-        static_cast<uint64_t>(blocks) > ns->block_count() - lba) {
+        static_cast<u64>(blocks) > ns->block_count() - lba) {
         return blk::result(blk::status::out_of_range);
     }
     if (!scratch_.valid()) {
@@ -876,7 +877,7 @@ blk::result controller::discard(uint32_t nsid, uint64_t lba, uint32_t blocks)
     return map_io_result(execute(io_, cmd, IO_COMMAND_TIMEOUT_US));
 }
 
-blk::result controller::write_zeroes(uint32_t nsid, uint64_t lba, uint32_t blocks)
+blk::result controller::write_zeroes(u32 nsid, u64 lba, u32 blocks)
 {
     if (state_ != NVMe::CTRL_READY) {
         return blk::result(blk::status::not_ready);
@@ -896,12 +897,12 @@ blk::result controller::write_zeroes(uint32_t nsid, uint64_t lba, uint32_t block
         return blk::result(blk::status::unsupported);
     }
     if (lba >= ns->block_count() ||
-        static_cast<uint64_t>(blocks) > ns->block_count() - lba) {
+        static_cast<u64>(blocks) > ns->block_count() - lba) {
         return blk::result(blk::status::out_of_range);
     }
 
     NVMe::command::submit_command_common cmd = NVMe::cmd::write_zeroes(
-        nsid, lba, static_cast<uint16_t>(blocks - 1u), 0, 0);
+        nsid, lba, static_cast<u16>(blocks - 1u), 0, 0);
     return map_io_result(execute(io_, cmd, IO_COMMAND_TIMEOUT_US));
 }
 
@@ -936,12 +937,12 @@ void controller::build_identity(const NVMe::identify_ctrl_t& id)
     identity_.ssvid = id.ssvid;
     identity_.cntlid = id.cntlid;
     identity_.version = id.ver;
-    copy_trim(identity_.serial, static_cast<uint32_t>(sizeof(identity_.serial)),
-              id.sn, static_cast<uint32_t>(sizeof(id.sn)));
-    copy_trim(identity_.model, static_cast<uint32_t>(sizeof(identity_.model)),
-              id.mn, static_cast<uint32_t>(sizeof(id.mn)));
-    copy_trim(identity_.firmware, static_cast<uint32_t>(sizeof(identity_.firmware)),
-              id.fr, static_cast<uint32_t>(sizeof(id.fr)));
+    copy_trim(identity_.serial, static_cast<u32>(sizeof(identity_.serial)),
+              id.sn, static_cast<u32>(sizeof(id.sn)));
+    copy_trim(identity_.model, static_cast<u32>(sizeof(identity_.model)),
+              id.mn, static_cast<u32>(sizeof(id.mn)));
+    copy_trim(identity_.firmware, static_cast<u32>(sizeof(identity_.firmware)),
+              id.fr, static_cast<u32>(sizeof(id.fr)));
 }
 
 void controller::set_name(const char* name)
@@ -951,22 +952,22 @@ void controller::set_name(const char* name)
         return;
     }
 
-    uint32_t len = 0;
-    while (len < static_cast<uint32_t>(sizeof(name_) - 1u) && name[len] != '\0') {
+    u32 len = 0;
+    while (len < static_cast<u32>(sizeof(name_) - 1u) && name[len] != '\0') {
         ++len;
     }
-    copy_trim(name_, static_cast<uint32_t>(sizeof(name_)),
-              reinterpret_cast<const uint8_t*>(name), len);
+    copy_trim(name_, static_cast<u32>(sizeof(name_)),
+              reinterpret_cast<const u8*>(name), len);
 }
 
-void controller::format_namespace_name(char* out, uint32_t capacity, uint32_t nsid) const
+void controller::format_namespace_name(char* out, u32 capacity, u32 nsid) const
 {
     if (out == nullptr || capacity == 0) {
         return;
     }
 
-    uint32_t pos = 0;
-    for (uint32_t i = 0; i < (uint32_t)sizeof(name_) && name_[i] != '\0'; ++i) {
+    u32 pos = 0;
+    for (u32 i = 0; i < (u32)sizeof(name_) && name_[i] != '\0'; ++i) {
         if ((pos + 1u) >= capacity) {
             out[pos] = '\0';
             return;
@@ -980,11 +981,11 @@ void controller::format_namespace_name(char* out, uint32_t capacity, uint32_t ns
     out[pos++] = 'n';
 
     char digits[10];
-    uint32_t n = 0;
+    u32 n = 0;
     if (nsid == 0) {
         digits[n++] = '0';
     } else {
-        while (nsid != 0 && n < (uint32_t)sizeof(digits)) {
+        while (nsid != 0 && n < (u32)sizeof(digits)) {
             digits[n++] = static_cast<char>('0' + (nsid % 10u));
             nsid /= 10u;
         }

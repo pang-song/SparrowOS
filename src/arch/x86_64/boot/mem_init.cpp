@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "memory/memory_base.h"
 #include "memory/kpoolmemmgr.h"
 #include "memory/all_pages_arr.h"
@@ -16,10 +17,10 @@
 #include "log/init_printk.h"   // 启动期日志（kout 接替者）
 #include "panic.h"
 #include <cerrno>
-uint64_t VM_intervals_count;
+u64 VM_intervals_count;
 phymem_segment *phymem_segments;
-uint64_t phymem_segments_count; 
-uint32_t logical_processor_count;
+u64 phymem_segments_count; 
+u32 logical_processor_count;
 vm_interval Kspace_phyaddr_access_window;
 vm_interval conjucnt_GSs;
 phyaddr_t g_xsdt_base;
@@ -52,24 +53,24 @@ phyaddr_t g_xsdt_base;
 static loc_code_t bfs_delete_old_pagetable(phyaddr_t old_root)
 {
     if (old_root == 0) return SRC_LOC();
-    constexpr uint64_t ENTRIES = 512;
-    constexpr uint64_t P_BIT  = 1ULL << 0;   // Present
-    constexpr uint64_t PS_BIT = 1ULL << 7;   // Page Size（PDPT 1GB / PD 2MB 大页）
-    constexpr uint64_t ADDR_MASK = PHYS_ADDR_MASK & ~0xFFFull;  // 页表项物理地址字段
+    constexpr u64 ENTRIES = 512;
+    constexpr u64 P_BIT  = 1ULL << 0;   // Present
+    constexpr u64 PS_BIT = 1ULL << 7;   // Page Size（PDPT 1GB / PD 2MB 大页）
+    constexpr u64 ADDR_MASK = PHYS_ADDR_MASK & ~0xFFFull;  // 页表项物理地址字段
 
     // 队列条目：待处理页表页物理地址 + 层级（0=PML4,1=PDPT,2=PD,3=PT）
-    struct qent_t { phyaddr_t pa; uint8_t level; };
-    uint64_t q_cap  = 1024;
-    uint64_t q_head = 0, q_tail = 0;
+    struct qent_t { phyaddr_t pa; u8 level; };
+    u64 q_cap  = 1024;
+    u64 q_head = 0, q_tail = 0;
     qent_t* queue = new qent_t[q_cap];
     if (!queue) return SRC_LOC();
 
-    auto queue_push = [&](phyaddr_t pa, uint8_t level) -> bool {
+    auto queue_push = [&](phyaddr_t pa, u8 level) -> bool {
         if (q_tail == q_cap) {
-            uint64_t ncap = q_cap * 2;
+            u64 ncap = q_cap * 2;
             qent_t* nq = new qent_t[ncap];
             if (!nq) return false;
-            for (uint64_t i = 0; i < q_tail; i++) nq[i] = queue[i];
+            for (u64 i = 0; i < q_tail; i++) nq[i] = queue[i];
             delete[] queue;
             queue = nq;
             q_cap = ncap;
@@ -78,9 +79,9 @@ static loc_code_t bfs_delete_old_pagetable(phyaddr_t old_root)
         return true;
     };
 
-    uint64_t freed_count = 0;
-    uint64_t fpa_freed = 0;
-    uint64_t ledger_only_freed = 0;
+    u64 freed_count = 0;
+    u64 fpa_freed = 0;
+    u64 ledger_only_freed = 0;
     bool     failed = false;
 
     if (!queue_push(old_root, 0)) failed = true;   // 根表（PML4）本身也是页表页
@@ -88,21 +89,21 @@ static loc_code_t bfs_delete_old_pagetable(phyaddr_t old_root)
     while (!failed && q_head < q_tail) {
         const qent_t cur = queue[q_head++];
         const phyaddr_t  pa    = cur.pa;
-        const uint8_t    level = cur.level;
+        const u8    level = cur.level;
 
         // ---- 走读本页表页全部条目，把指向"下一级页表页"的项入队 ----
         //   level 0（PML4）：Present → 指向 PDPT（无大页语义）
         //   level 1（PDPT）：Present && !PS → 指向 PD；PS=1 → 1GB 叶，跳过
         //   level 2（PD）  ：Present && !PS → 指向 PT；PS=1 → 2MB 叶，跳过
         //   level 3（PT）  ：全部是 4KB 叶数据页，无子页表页，绝不入队
-        for (uint64_t i = 0; i < ENTRIES; i++) {
-            const uint64_t raw = PHYACC_READU64(pa + i * sizeof(uint64_t));
+        for (u64 i = 0; i < ENTRIES; i++) {
+            const u64 raw = PHYACC_READU64(pa + i * sizeof(u64));
             if (!(raw & P_BIT)) continue;
             if (level >= 3) break;                 // PT 层无子页表页
             if ((level == 1 || level == 2) && (raw & PS_BIT)) continue;  // 大页叶
-            const uint64_t child = raw & ADDR_MASK;
+            const u64 child = raw & ADDR_MASK;
             if (child == 0) continue;
-            if (!queue_push(child, (uint8_t)(level + 1))) { failed = true; break; }
+            if (!queue_push(child, (u8)(level + 1))) { failed = true; break; }
         }
         if (failed) break;
 
@@ -164,8 +165,8 @@ static int remap_hdstacks(const vm_interval& hd)
 
     // ---- 2. 内部精细映射：逐处理器逐栈跳过 guard ----
     //      VA/PA 偏移相同（VA 与 PA 对 stride 基址线性同构）。
-    const uint64_t stride = sizeof(per_processor_hardware_stack_t);
-    auto map_stack = [&](uint64_t off, uint64_t sz) -> int {
+    const u64 stride = sizeof(per_processor_hardware_stack_t);
+    auto map_stack = [&](u64 off, u64 sz) -> int {
         if (sz == 0) return 0;
         vm_interval sub = {
             .vpn    = (hd.vbase() + off) >> 12,
@@ -176,8 +177,8 @@ static int remap_hdstacks(const vm_interval& hd)
         return KspacePageTable::enable_VMentry(sub);
     };
 
-    for (uint32_t p = 0; p < logical_processor_count; p++) {
-        const uint64_t off = p * stride;
+    for (u32 p = 0; p < logical_processor_count; p++) {
+        const u64 off = p * stride;
         int k;
         k = map_stack(off + RSP0_BASE_OFF,            RSP0_STACKSIZE);      if (k < 0) return k;
         k = map_stack(off + IST1_BASE_OFF,            DF_STACKSIZE);        if (k < 0) return k;
@@ -223,7 +224,7 @@ static int load_low_half_segments()
 
     init_printk("[mem_init] mapping non-kernel (low-half) segments: count=%u",
                 (unsigned)ls->count);
-    for (uint32_t i = 0; i < ls->count; ++i) {
+    for (u32 i = 0; i < ls->count; ++i) {
         const kernel_low_segment_desc& d = ls->segs[i];
         if (d.npages == 0 || (d.vaddr & 0xFFF) != 0 || (d.paddr & 0xFFF) != 0) {
             init_printk("[mem_init] low seg[%u] bad desc v=0x%lx p=0x%lx npg=%lu",
@@ -233,9 +234,9 @@ static int load_low_half_segments()
         }
         pgaccess acc = {
             .is_kernel = 1,
-            .is_writeable = (uint8_t)((d.flags & KERNEL_LOW_SEG_FLAG_W) ? 1 : 0),
-            .is_readable = (uint8_t)((d.flags & KERNEL_LOW_SEG_FLAG_R) ? 1 : 0),
-            .is_executable = (uint8_t)((d.flags & KERNEL_LOW_SEG_FLAG_X) ? 1 : 0),
+            .is_writeable = (u8)((d.flags & KERNEL_LOW_SEG_FLAG_W) ? 1 : 0),
+            .is_readable = (u8)((d.flags & KERNEL_LOW_SEG_FLAG_R) ? 1 : 0),
+            .is_executable = (u8)((d.flags & KERNEL_LOW_SEG_FLAG_X) ? 1 : 0),
             .is_global = 0,
             .cache_strategy = WB,
         };
@@ -257,7 +258,7 @@ static int load_low_half_segments()
 int assets_remap(){
     // arg1=mem 型的统一重映射：只读视图，无 deal；非 mem 型（movable/scalar/
     // blob...）归各自消费方。
-    for (uint32_t i = 0; i < asset_names::all_count(); i++) {
+    for (u32 i = 0; i < asset_names::all_count(); i++) {
         const char* name = asset_names::all[i];
         const asset_view_entry* e = asset_find(name);
         if (!e) continue;
@@ -306,7 +307,7 @@ int assets_remap(){
     init_printk("all mem_properties mapped");
     return 0;
 }
-extern "C" uint32_t assigned_cr3;
+extern "C" u32 assigned_cr3;
 int mem_init(){
     int rc = KspacePageTable::Init();
     if(rc < 0){

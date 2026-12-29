@@ -21,6 +21,7 @@
  *   · init.elf 非恒等窗口：ACPI 表经 PHYACC_VA，MMIO 经 P1 分区 UC 映射；
  *   · panic.elf：ACPI 表经 bbs 物理访问窗（vbase + pa），MMIO 经运行期分区。
  */
+#include "abi/base_types.h"
 #include "init/core_hardwares/nvme/nvme_pci_scan.h"
 
 #include "init/core_hardwares/nvme/nvme_hw_contract.h"
@@ -33,34 +34,34 @@ namespace nvme {
 namespace {
 
 // ── PCI class code ────────────────────────────────────────────────
-constexpr uint8_t PCI_CLASS_MASS_STORAGE = 0x01;
-constexpr uint8_t PCI_SUBCLASS_NVM       = 0x08;
+constexpr u8 PCI_CLASS_MASS_STORAGE = 0x01;
+constexpr u8 PCI_SUBCLASS_NVM       = 0x08;
 
 // 每 bus 的 ECAM 窗口：32 dev × 8 func × 4 KiB
-constexpr uint64_t ECAM_BUS_BYTES = 32ull * 8ull * 0x1000ull;
+constexpr u64 ECAM_BUS_BYTES = 32ull * 8ull * 0x1000ull;
 
 // ── ECAM config 访问 ──────────────────────────────────────────────
-uint16_t cfg_read16(const volatile uint8_t* base, uint32_t off)
+u16 cfg_read16(const volatile u8* base, u32 off)
 {
     return mmio_read16(base, off);
 }
-uint32_t cfg_read32(const volatile uint8_t* base, uint32_t off)
+u32 cfg_read32(const volatile u8* base, u32 off)
 {
     return mmio_read32(base, off);
 }
-void cfg_write16(volatile uint8_t* base, uint32_t off, uint16_t v)
+void cfg_write16(volatile u8* base, u32 off, u16 v)
 {
     mmio_write16(base, off, v);
 }
-void cfg_write32(volatile uint8_t* base, uint32_t off, uint32_t v)
+void cfg_write32(volatile u8* base, u32 off, u32 v)
 {
     mmio_write32(base, off, v);
 }
 
 // ── ACPI 表定位（XSDT 的 PA 由调用方给：init 是 Phase 1a 定格值，
 //    panic 是 bbs 交接值；本文件不持有任何全局）────────────────────
-const ACPI_Table_Header* find_acpi_table(scan_platform& host, uint64_t xsdt_pa,
-                                        uint32_t signature)
+const ACPI_Table_Header* find_acpi_table(scan_platform& host, u64 xsdt_pa,
+                                        u32 signature)
 {
     if (xsdt_pa == 0) return nullptr;
 
@@ -69,13 +70,13 @@ const ACPI_Table_Header* find_acpi_table(scan_platform& host, uint64_t xsdt_pa,
     if (xsdt == nullptr) return nullptr;
     if (xsdt->Header.Length < sizeof(ACPI_Table_Header)) return nullptr;
 
-    const uint64_t count =
-        (xsdt->Header.Length - sizeof(ACPI_Table_Header)) / sizeof(uint64_t);
-    for (uint64_t i = 0; i < count; ++i) {
+    const u64 count =
+        (xsdt->Header.Length - sizeof(ACPI_Table_Header)) / sizeof(u64);
+    for (u64 i = 0; i < count; ++i) {
         const auto* h = reinterpret_cast<const ACPI_Table_Header*>(
             host.ram_va(xsdt->Entry[i]));
         if (h == nullptr) continue;
-        if (*reinterpret_cast<const uint32_t*>(h->Signature) == signature)
+        if (*reinterpret_cast<const u32*>(h->Signature) == signature)
             return h;
     }
     return nullptr;
@@ -84,54 +85,54 @@ const ACPI_Table_Header* find_acpi_table(scan_platform& host, uint64_t xsdt_pa,
 // ── DMAR 子表（只取关闭所需的 DRHD）──────────────────────────────
 struct dmar_table {
     ACPI_Table_Header header;
-    uint8_t           host_addr_width;
-    uint8_t           flags;
-    uint8_t           reserved[10];
+    u8           host_addr_width;
+    u8           flags;
+    u8           reserved[10];
 } __attribute__((packed));
 
 struct dmar_sub_header {
-    uint16_t type;
-    uint16_t length;
+    u16 type;
+    u16 length;
 } __attribute__((packed));
 
 struct dmar_drhd {
-    uint16_t type;
-    uint16_t length;
-    uint8_t  flags;
-    uint8_t  mmio_size_specify;
-    uint16_t segment;
-    uint64_t register_base;
+    u16 type;
+    u16 length;
+    u8  flags;
+    u8  mmio_size_specify;
+    u16 segment;
+    u64 register_base;
 } __attribute__((packed));
 
-constexpr uint32_t DMAR_GCMD = 0x18;
-constexpr uint32_t DMAR_GSTS = 0x1C;
-constexpr uint32_t DMAR_GCMD_TE  = 1u << 31;   // DMA remapping enable
-constexpr uint32_t DMAR_GCMD_IRE = 1u << 25;   // interrupt remapping enable
-constexpr uint32_t DMAR_GCMD_QIE = 1u << 26;   // queued invalidation enable
-constexpr uint32_t DMAR_DISABLE_MASK = DMAR_GCMD_TE | DMAR_GCMD_IRE | DMAR_GCMD_QIE;
+constexpr u32 DMAR_GCMD = 0x18;
+constexpr u32 DMAR_GSTS = 0x1C;
+constexpr u32 DMAR_GCMD_TE  = 1u << 31;   // DMA remapping enable
+constexpr u32 DMAR_GCMD_IRE = 1u << 25;   // interrupt remapping enable
+constexpr u32 DMAR_GCMD_QIE = 1u << 26;   // queued invalidation enable
+constexpr u32 DMAR_DISABLE_MASK = DMAR_GCMD_TE | DMAR_GCMD_IRE | DMAR_GCMD_QIE;
 
 // BAR0 探测的诊断面：固件把 64-bit BAR 放到 4GiB 以上时，低 dword 完全可能
 // 是 0（例如 OVMF 的 MMIO64 窗口基址天然 4GiB 对齐）。判断"未分配"必须看
 // **合成后的 64 位地址**，只看 lo 会把正常的 64-bit BAR 当成没分配而跳过。
 struct bar_probe_diag {
-    uint16_t cmd;
-    uint32_t lo;
-    uint32_t hi;
-    uint32_t mask_lo;
-    uint32_t mask_hi;
-    uint64_t size;
+    u16 cmd;
+    u32 lo;
+    u32 hi;
+    u32 mask_lo;
+    u32 mask_hi;
+    u64 size;
 };
 
 // 参考 kernel pre_init：先禁 MEM/IO/BM，再探 64-bit BAR0，最后原样恢复。
 // fallback_bytes：尺寸探测失败时的兜底（NVMe 16K / I219 128K），只影响映射页数。
-bool probe_bar0(volatile uint8_t* cfg, uint64_t* pa_out, uint64_t* bytes_out,
-                bar_probe_diag* dg, uint64_t fallback_bytes)
+bool probe_bar0(volatile u8* cfg, u64* pa_out, u64* bytes_out,
+                bar_probe_diag* dg, u64 fallback_bytes)
 {
-    const uint16_t cmd = cfg_read16(cfg, 0x04);
-    cfg_write16(cfg, 0x04, static_cast<uint16_t>(cmd & ~0x7u));   // IO/MEM/BM 全停
+    const u16 cmd = cfg_read16(cfg, 0x04);
+    cfg_write16(cfg, 0x04, static_cast<u16>(cmd & ~0x7u));   // IO/MEM/BM 全停
 
-    const uint32_t lo = cfg_read32(cfg, 0x10);
-    const uint32_t hi = cfg_read32(cfg, 0x14);
+    const u32 lo = cfg_read32(cfg, 0x10);
+    const u32 hi = cfg_read32(cfg, 0x14);
 
     if (dg != nullptr) {
         dg->cmd = cmd;
@@ -148,8 +149,8 @@ bool probe_bar0(volatile uint8_t* cfg, uint64_t* pa_out, uint64_t* bytes_out,
     }
 
     const bool is64 = ((lo >> 1) & 0x3u) == 0x2u;
-    const uint64_t pa_before = static_cast<uint64_t>(lo & ~0xFu) |
-                               (is64 ? (static_cast<uint64_t>(hi) << 32) : 0ull);
+    const u64 pa_before = static_cast<u64>(lo & ~0xFu) |
+                               (is64 ? (static_cast<u64>(hi) << 32) : 0ull);
     if (pa_before == 0) {                // 真正未分配（lo/hi 合成后为 0）
         cfg_write16(cfg, 0x04, cmd);
         return false;
@@ -158,8 +159,8 @@ bool probe_bar0(volatile uint8_t* cfg, uint64_t* pa_out, uint64_t* bytes_out,
     cfg_write32(cfg, 0x10, 0xFFFFFFFFu);
     if (is64) cfg_write32(cfg, 0x14, 0xFFFFFFFFu);
 
-    const uint32_t mask_lo = cfg_read32(cfg, 0x10) & ~0xFu;
-    const uint32_t mask_hi = is64 ? cfg_read32(cfg, 0x14) : 0u;
+    const u32 mask_lo = cfg_read32(cfg, 0x10) & ~0xFu;
+    const u32 mask_hi = is64 ? cfg_read32(cfg, 0x14) : 0u;
 
     cfg_write32(cfg, 0x10, lo);
     if (is64) cfg_write32(cfg, 0x14, hi);
@@ -170,9 +171,9 @@ bool probe_bar0(volatile uint8_t* cfg, uint64_t* pa_out, uint64_t* bytes_out,
         dg->mask_hi = mask_hi;
     }
 
-    const uint64_t mask = static_cast<uint64_t>(mask_lo) |
-                          (static_cast<uint64_t>(mask_hi) << 32);
-    uint64_t size = (~mask) + 1ull;
+    const u64 mask = static_cast<u64>(mask_lo) |
+                          (static_cast<u64>(mask_hi) << 32);
+    u64 size = (~mask) + 1ull;
 
     if (size < 0x1000 || (size & (size - 1ull)) != 0 || size > (1ull << 20)) {
         size = fallback_bytes;           // NVMe 常见 16K；I219 常见 128K
@@ -190,7 +191,7 @@ bool probe_bar0(volatile uint8_t* cfg, uint64_t* pa_out, uint64_t* bytes_out,
 // DMAR
 // ════════════════════════════════════════════════════════════════
 
-bool dmar_disable(scan_platform& host, uint64_t xsdt_pa)
+bool dmar_disable(scan_platform& host, u64 xsdt_pa)
 {
     const auto* head = reinterpret_cast<const dmar_table*>(
         find_acpi_table(host, xsdt_pa, DMAR_SIGNATURE_UINT32));
@@ -204,9 +205,9 @@ bool dmar_disable(scan_platform& host, uint64_t xsdt_pa)
         return false;
     }
 
-    const uint8_t* p   = reinterpret_cast<const uint8_t*>(head) + sizeof(dmar_table);
-    const uint8_t* end = reinterpret_cast<const uint8_t*>(head) + head->header.Length;
-    uint32_t unit = 0;
+    const u8* p   = reinterpret_cast<const u8*>(head) + sizeof(dmar_table);
+    const u8* end = reinterpret_cast<const u8*>(head) + head->header.Length;
+    u32 unit = 0;
 
     while (p + sizeof(dmar_sub_header) <= end) {
         const auto* sub = reinterpret_cast<const dmar_sub_header*>(p);
@@ -217,22 +218,22 @@ bool dmar_disable(scan_platform& host, uint64_t xsdt_pa)
 
         if (sub->type == 0 && sub->length >= sizeof(dmar_drhd)) {
             const auto* drhd = reinterpret_cast<const dmar_drhd*>(p);
-            const uint64_t bytes = 1ull << (12u + (drhd->mmio_size_specify & 0x0Fu));
+            const u64 bytes = 1ull << (12u + (drhd->mmio_size_specify & 0x0Fu));
 
-            uint64_t map_base = 0;
-            volatile uint8_t* regs = reinterpret_cast<volatile uint8_t*>(
+            u64 map_base = 0;
+            volatile u8* regs = reinterpret_cast<volatile u8*>(
                 uintptr_t(host.map_region(drhd->register_base, bytes, &map_base)));
             if (regs == nullptr) {
                 host.log(log_level::warn,
                          "DMAR unit %u: map regs 0x%lx failed",
                          (unsigned)unit, (unsigned long)drhd->register_base);
             } else {
-                const uint32_t gcmd = mmio_read32(regs, DMAR_GCMD);
+                const u32 gcmd = mmio_read32(regs, DMAR_GCMD);
                 mmio_write32(regs, DMAR_GCMD, gcmd & ~DMAR_DISABLE_MASK);
 
                 bool cleared = false;
-                for (uint32_t i = 0; i < 1000000u; ++i) {
-                    const uint32_t sts = mmio_read32(regs, DMAR_GSTS);
+                for (u32 i = 0; i < 1000000u; ++i) {
+                    const u32 sts = mmio_read32(regs, DMAR_GSTS);
                     if ((sts & DMAR_DISABLE_MASK) == 0) {
                         cleared = true;
                         break;
@@ -260,7 +261,7 @@ bool dmar_disable(scan_platform& host, uint64_t xsdt_pa)
 // MCFG / ECAM / BAR0
 // ════════════════════════════════════════════════════════════════
 
-bool scan_pcie_class(scan_platform& host, uint64_t xsdt_pa,
+bool scan_pcie_class(scan_platform& host, u64 xsdt_pa,
                      const pci_scan_filter& filter, scan_result* out)
 {
     if (out == nullptr) return false;
@@ -281,27 +282,27 @@ bool scan_pcie_class(scan_platform& host, uint64_t xsdt_pa,
     }
 
     struct mcfg_entry {
-        uint64_t base_address;
-        uint16_t segment;
-        uint8_t  start_bus;
-        uint8_t  end_bus;
-        uint8_t  reserved[4];
+        u64 base_address;
+        u16 segment;
+        u8  start_bus;
+        u8  end_bus;
+        u8  reserved[4];
     } __attribute__((packed));
 
     const auto* entries = reinterpret_cast<const mcfg_entry*>(
-        reinterpret_cast<const uint8_t*>(mcfg) + sizeof(MCFG_Table));
-    const uint64_t entry_count =
+        reinterpret_cast<const u8*>(mcfg) + sizeof(MCFG_Table));
+    const u64 entry_count =
         (mcfg->Header.Length - sizeof(MCFG_Table)) / sizeof(mcfg_entry);
 
-    for (uint64_t e = 0; e < entry_count; ++e) {
+    for (u64 e = 0; e < entry_count; ++e) {
         const mcfg_entry& ent = entries[e];
         if (ent.end_bus < ent.start_bus) continue;
 
-        const uint64_t bus_count = static_cast<uint64_t>(ent.end_bus) - ent.start_bus + 1ull;
-        const uint64_t bytes = bus_count * ECAM_BUS_BYTES;
+        const u64 bus_count = static_cast<u64>(ent.end_bus) - ent.start_bus + 1ull;
+        const u64 bytes = bus_count * ECAM_BUS_BYTES;
 
-        uint64_t map_base = 0;
-        volatile uint8_t* ecam = reinterpret_cast<volatile uint8_t*>(
+        u64 map_base = 0;
+        volatile u8* ecam = reinterpret_cast<volatile u8*>(
             uintptr_t(host.map_region(ent.base_address, bytes, &map_base)));
         if (ecam == nullptr) {
             host.log(log_level::warn,
@@ -314,19 +315,19 @@ bool scan_pcie_class(scan_platform& host, uint64_t xsdt_pa,
             out->ecam_bases[out->ecam_count++] = map_base;
         }
 
-        for (uint32_t bus = ent.start_bus; bus <= ent.end_bus; ++bus) {
-            for (uint32_t dev = 0; dev < 32u; ++dev) {
-                for (uint32_t func = 0; func < 8u; ++func) {
-                    const uint64_t off =
-                        (static_cast<uint64_t>(bus - ent.start_bus) * 32u * 8u +
+        for (u32 bus = ent.start_bus; bus <= ent.end_bus; ++bus) {
+            for (u32 dev = 0; dev < 32u; ++dev) {
+                for (u32 func = 0; func < 8u; ++func) {
+                    const u64 off =
+                        (static_cast<u64>(bus - ent.start_bus) * 32u * 8u +
                          dev * 8u + func) * 0x1000ull;
-                    volatile uint8_t* cfg = ecam + off;
+                    volatile u8* cfg = ecam + off;
 
                     if (cfg_read16(cfg, 0x00) == 0xFFFFu) continue;
 
-                    const uint32_t class_rev = cfg_read32(cfg, 0x08);
-                    const uint8_t base_class = static_cast<uint8_t>(class_rev >> 24);
-                    const uint8_t sub_class  = static_cast<uint8_t>(class_rev >> 16);
+                    const u32 class_rev = cfg_read32(cfg, 0x08);
+                    const u8 base_class = static_cast<u8>(class_rev >> 24);
+                    const u8 sub_class  = static_cast<u8>(class_rev >> 16);
                     if (base_class != filter.base_class ||
                         sub_class != filter.sub_class) {
                         continue;
@@ -337,8 +338,8 @@ bool scan_pcie_class(scan_platform& host, uint64_t xsdt_pa,
                     }
 
                     bar_probe_diag dg{};
-                    uint64_t bar_pa = 0;
-                    uint64_t bar_bytes = 0;
+                    u64 bar_pa = 0;
+                    u64 bar_bytes = 0;
                     if (!probe_bar0(cfg, &bar_pa, &bar_bytes, &dg,
                                     filter.bar0_fallback_bytes)) {
                         host.log(log_level::warn,
@@ -380,9 +381,9 @@ bool scan_pcie_class(scan_platform& host, uint64_t xsdt_pa,
 
                     pci_device_info& d = out->devices[out->device_count++];
                     d.location.segment  = ent.segment;
-                    d.location.bus      = static_cast<uint8_t>(bus);
-                    d.location.device   = static_cast<uint8_t>(dev);
-                    d.location.function = static_cast<uint8_t>(func);
+                    d.location.bus      = static_cast<u8>(bus);
+                    d.location.device   = static_cast<u8>(dev);
+                    d.location.function = static_cast<u8>(func);
                     d.config     = cfg;
                     d.bar0_pa    = bar_pa;
                     d.bar0_bytes = bar_bytes;
@@ -394,7 +395,7 @@ bool scan_pcie_class(scan_platform& host, uint64_t xsdt_pa,
     return out->device_count != 0;
 }
 
-bool scan_pcie_nvme(scan_platform& host, uint64_t xsdt_pa, scan_result* out)
+bool scan_pcie_nvme(scan_platform& host, u64 xsdt_pa, scan_result* out)
 {
     // NVMe 的既有口径保持不变：class 01/08、不按 vendor 过滤、BAR0 兜底 16K。
     const pci_scan_filter filter = {
@@ -411,7 +412,7 @@ bool scan_pcie_nvme(scan_platform& host, uint64_t xsdt_pa, scan_result* out)
 void release_ecam(scan_platform& host, scan_result* out)
 {
     if (out == nullptr) return;
-    for (uint32_t i = 0; i < out->ecam_count; ++i) {
+    for (u32 i = 0; i < out->ecam_count; ++i) {
         host.unmap_region(out->ecam_bases[i]);
         out->ecam_bases[i] = 0;
     }

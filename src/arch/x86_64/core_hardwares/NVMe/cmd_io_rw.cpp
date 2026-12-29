@@ -7,6 +7,7 @@
  * 三个命令共用 CDW10/11（SLBA）与 CDW12（NLB + 位域）布局，
  * 差异只有 opcode 与位域语义（COMPARE 的 PRINFO.PRACT 必须为 0）。
  */
+#include "abi/base_types.h"
 #include "arch/x86_64/core_hardwares/NVMe/cmd_build.h"
 
 namespace NVMe {
@@ -16,8 +17,8 @@ namespace {
 
 /// 三个命令的公共装填：opcode / NSID / PRP / SLBA / CDW12 位域。
 NVMe::command::submit_command_common build_rwc(
-    uint8_t opcode, uint32_t nsid, uint64_t slba, uint16_t nlb_0based,
-    uint64_t prp1, uint64_t prp2, io_rw_flags flags)
+    u8 opcode, u32 nsid, u64 slba, u16 nlb_0based,
+    u64 prp1, u64 prp2, io_rw_flags flags)
 {
     NVMe::command::submit_command_common cmd{};
     cmd.fiedls.opcode = opcode;
@@ -26,8 +27,8 @@ NVMe::command::submit_command_common build_rwc(
     cmd.fiedls.DPTR2  = prp2;
 
     // CDW10/11：SLBA（64-bit 拆低/高）
-    cmd.dwords[10] = static_cast<uint32_t>(slba & 0xFFFFFFFFull);
-    cmd.dwords[11] = static_cast<uint32_t>(slba >> 32);
+    cmd.dwords[10] = static_cast<u32>(slba & 0xFFFFFFFFull);
+    cmd.dwords[11] = static_cast<u32>(slba >> 32);
 
     io_cdw12_t cdw12{};
     cdw12.nlb    = nlb_0based;
@@ -44,24 +45,24 @@ NVMe::command::submit_command_common build_rwc(
 } // namespace
 
 NVMe::command::submit_command_common read(
-    uint32_t nsid, uint64_t slba, uint16_t nlb_0based,
-    uint64_t prp1, uint64_t prp2, io_rw_flags flags)
+    u32 nsid, u64 slba, u16 nlb_0based,
+    u64 prp1, u64 prp2, io_rw_flags flags)
 {
     return build_rwc(NVMe::command::io_opcode::READ,
                      nsid, slba, nlb_0based, prp1, prp2, flags);
 }
 
 NVMe::command::submit_command_common write(
-    uint32_t nsid, uint64_t slba, uint16_t nlb_0based,
-    uint64_t prp1, uint64_t prp2, io_rw_flags flags)
+    u32 nsid, u64 slba, u16 nlb_0based,
+    u64 prp1, u64 prp2, io_rw_flags flags)
 {
     return build_rwc(NVMe::command::io_opcode::WRITE,
                      nsid, slba, nlb_0based, prp1, prp2, flags);
 }
 
 NVMe::command::submit_command_common compare(
-    uint32_t nsid, uint64_t slba, uint16_t nlb_0based,
-    uint64_t prp1, uint64_t prp2, io_rw_flags flags)
+    u32 nsid, u64 slba, u16 nlb_0based,
+    u64 prp1, u64 prp2, io_rw_flags flags)
 {
     return build_rwc(NVMe::command::io_opcode::COMPARE,
                      nsid, slba, nlb_0based, prp1, prp2, flags);

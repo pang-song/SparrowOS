@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "arch/x86_64/abi/GS_complex.h"
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
 #include "arch/x86_64/abi/msr_offsets_definitions.h"
@@ -19,7 +20,7 @@
  * - AP 在 ap_init 中被调用，启用 x2APIC 后可通过 IA32_X2APIC_ICR 收发 IPI
  * - CR8 TPR 统一设为 1，允许接收优先级 ≥ 1 的中断
  *
- * 返回值：本处理器的 x2APIC ID（uint32_t），用作 g_gs_by_apicid 查表键。
+ * 返回值：本处理器的 x2APIC ID（u32），用作 g_gs_by_apicid 查表键。
  *
  * 移植自 master 版 x64_local_processor::x64_local_processor() 的 x2APIC
  * 初始化时序。
@@ -35,7 +36,7 @@ extern "C" x2apicid_t x2apic_core_init()
         return 0;
     }
 
-    uint64_t apic_base = rdmsr(msr::apic::IA32_APIC_BASE);
+    u64 apic_base = rdmsr(msr::apic::IA32_APIC_BASE);
 
         // x2APIC 尚未启用（AP 路径）→ 启用
         apic_base |= (1ULL << 11);   // APIC 全局使能
@@ -44,11 +45,11 @@ extern "C" x2apicid_t x2apic_core_init()
 
         // Spurious Vector Register — 只在首次启用时写入
         // 向量 0xFF, 位 8 = APIC software enable
-        wrmsr_func(msr::apic::IA32_X2APIC_SVR, (uint64_t)0x1FF);
+        wrmsr_func(msr::apic::IA32_X2APIC_SVR, (u64)0x1FF);
     
 
     // ── TPR: 允许优先级 ≥1 的中断 ───────────────────────────────────
-    uint64_t tpr = 1;
+    u64 tpr = 1;
     asm volatile("mov %0, %%cr8" : : "r"(tpr) : "memory");
 
     /* 返回 x2APIC ID
@@ -58,8 +59,8 @@ extern "C" x2apicid_t x2apic_core_init()
     return query_x2apicid();
 }
 check_point longmode_enter_checkpoint;
-extern "C" void tsc_aux_init_this_cpu(uint32_t cpu);   // APs_bringup.cpp
-extern "C" uint64_t ap_bootstrap_init()
+extern "C" void tsc_aux_init_this_cpu(u32 cpu);   // APs_bringup.cpp
+extern "C" u64 ap_bootstrap_init()
 {
     // ── 1. x2APIC 启用 + 获取 x2APIC ID ──────────────────────────────
     x2apicid_t apicid = x2apic_core_init();
@@ -72,8 +73,8 @@ extern "C" uint64_t ap_bootstrap_init()
     }
 
     // ── 3. GS_BASE → 真实 gs_complex_t（Phase 4.5 已填好所有内容） ──
-    wrmsr_func(msr::syscall::IA32_GS_BASE, (uint64_t)self);
-    wrmsr_func(msr::syscall::IA32_KERNEL_GS_BASE, (uint64_t)self);
+    wrmsr_func(msr::syscall::IA32_GS_BASE, (u64)self);
+    wrmsr_func(msr::syscall::IA32_KERNEL_GS_BASE, (u64)self);
 
     // ── 4. 加载 GDT + TSS（GDT 条目、TSS 描述符、TSS 栈指针均已就绪） ─
     gs_complex_load_gdt_tss(self);
@@ -81,7 +82,7 @@ extern "C" uint64_t ap_bootstrap_init()
     // ── 4b. IA32_TSC_AUX = 本核逻辑 pid（BSP 在第二遍扫描分配写入 slot）──
     // 放在 GS_BASE 装好之后、longmode_enter_checkpoint 之前：BSP 返回时所有
     // AP 都已写好，之后用户态 RDPID/RDTSCP 读到的就是正确逻辑 CPU 号。
-    tsc_aux_init_this_cpu((uint32_t)(self->slots[PROCESSOR_ID_GS_INDEX] & 0xffffffffu));
+    tsc_aux_init_this_cpu((u32)(self->slots[PROCESSOR_ID_GS_INDEX] & 0xffffffffu));
 
     // ── 5. Checkpoint: longmode enter ─────────────────────────────────
     longmode_enter_checkpoint.success_word = ~self->slots[PROCESSOR_ID_GS_INDEX];

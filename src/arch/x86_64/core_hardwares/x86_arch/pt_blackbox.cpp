@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "arch/x86_64/intel_processor_trace.h"
 #include "util/OS_utils.h"            // rdmsr, wrmsr_func
 #include "arch/x86_64/cpuid_intel.h"  // fast_get_processor_id
@@ -25,8 +26,8 @@
 // ─────────────────────────────────────────────────────────────────────
 
 pt_blackbox* global_pt_blackboxes;
-uint32_t     g_pt_blackbox_count;
-uint8_t      g_pt_capable;
+u32     g_pt_blackbox_count;
+u8      g_pt_capable;
 
 namespace {
 
@@ -34,13 +35,13 @@ namespace {
 struct pt_caps_t {
     bool     cfg_psb    = false;  // 14H.00H:EBX[1]：PSBFreq / CYCEn 可写
     bool     mtc        = false;  // 14H.00H:EBX[3]：MTCEn / MTCFreq 可写
-    uint32_t mtc_bitmap = 0;      // 14H.01H:EAX[31:16]
-    uint32_t psb_bitmap = 0;      // 14H.01H:EBX[31:16]
+    u32 mtc_bitmap = 0;      // 14H.01H:EAX[31:16]
+    u32 psb_bitmap = 0;      // 14H.01H:EBX[31:16]
 };
 pt_caps_t g_caps;
 
-inline void cpuid_raw(uint32_t leaf, uint32_t sub,
-                      uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d)
+inline void cpuid_raw(u32 leaf, u32 sub,
+                      u32& a, u32& b, u32& c, u32& d)
 {
     a = leaf;
     c = sub;
@@ -49,17 +50,17 @@ inline void cpuid_raw(uint32_t leaf, uint32_t sub,
 
 // 频率类字段是「编码位图」而不是数值区间：先取首选编码，不支持则退到最低
 // 支持的那一档。写不支持的编码是 #GP（Table 36-12 的 Behavior 列）。
-uint8_t pick_encoding(uint32_t bitmap16, uint8_t preferred)
+u8 pick_encoding(u32 bitmap16, u8 preferred)
 {
     if (bitmap16 & (1u << preferred)) return preferred;
-    for (uint8_t i = 0; i < 16; ++i)
+    for (u8 i = 0; i < 16; ++i)
         if (bitmap16 & (1u << i)) return i;
     return 0;
 }
 
-uint8_t log2_of(uint32_t v)
+u8 log2_of(u32 v)
 {
-    uint8_t n = 0;
+    u8 n = 0;
     while ((1u << n) < v) ++n;
     return n;
 }
@@ -76,10 +77,10 @@ bool pt_probe_bsp_capability()
     // PT 的价值在真机竞态取证，虚拟档位一律不启用；要开也只改这一行。
     if (g_env != ENV_BARE_METAL) return false;
 
-    uint32_t a = 0, b = 0, c = 0, d = 0;
+    u32 a = 0, b = 0, c = 0, d = 0;
 
     cpuid_raw(0, 0, a, b, c, d);
-    const uint32_t max_leaf = a;
+    const u32 max_leaf = a;
     if (max_leaf < 0x14) return false;
 
     // §36.3.1：PT 存在性 = CPUID.07H.00H:EBX[25]
@@ -87,9 +88,9 @@ bool pt_probe_bsp_capability()
     if (((b >> 25) & 1u) == 0) return false;
 
     cpuid_raw(0x14, 0, a, b, c, d);
-    const uint32_t max_sl = a;
-    const uint32_t ebx0   = b;
-    const uint32_t ecx0   = c;
+    const u32 max_sl = a;
+    const u32 ebx0   = b;
+    const u32 ecx0   = c;
     if (max_sl < 1) return false;   // 没有 14H.01H 就没有频率位图
 
     // 至少要能输出到内存：ToPA 或 单区间，二者必须有一个。
@@ -107,7 +108,7 @@ bool pt_probe_bsp_capability()
 }
 
 // ── 单槽：准备（分配环形缓冲）────────────────────────────────────────
-loc_code_t prepare_blackbox(pt_blackbox* bb, uint32_t ring_bytes)
+loc_code_t prepare_blackbox(pt_blackbox* bb, u32 ring_bytes)
 {
     if (!bb || ring_bytes < PT_RING_BASE_BYTES)
         return SRC_LOC();
@@ -118,8 +119,8 @@ loc_code_t prepare_blackbox(pt_blackbox* bb, uint32_t ring_bytes)
 
     // 单区间输出要求「大小 2 的幂 + 基址按大小对齐」（§36.2.7.1）。
     // __wrapped_pgs_valloc 的 alignment_log2 保证物理连续且按 2^align 对齐。
-    const uint32_t pages      = ring_bytes >> 12;
-    const uint8_t  align_log2 = log2_of(ring_bytes);
+    const u32 pages      = ring_bytes >> 12;
+    const u8  align_log2 = log2_of(ring_bytes);
 
     void* va = nullptr;
     int alloc_rc = __wrapped_pgs_valloc(&va, pages,
@@ -159,7 +160,7 @@ loc_code_t recycle_blackbox(pt_blackbox* bb)
     if (bb->state == pt_blackbox_state::running)
         return SRC_LOC();
 
-    uint64_t npages = bb->ring_interval.npages;
+    u64 npages = bb->ring_interval.npages;
     void* vbase = reinterpret_cast<void*>(bb->ring_interval.vbase());
 
     int fr = __wrapped_pgs_vfree(vbase, npages);
@@ -181,30 +182,30 @@ void enable_blackbox(pt_blackbox* bb)
     if (!bb || !pt_capable() || bb->state != pt_blackbox_state::prepared)
         return;
 
-    const uint32_t buf_size = bb->ring_interval.byte_cnt();
-    const uint64_t pbase    = bb->ring_interval.pbase();
-    const uint32_t mask     = pt_output_mask_from_size(buf_size);
+    const u32 buf_size = bb->ring_interval.byte_cnt();
+    const u64 pbase    = bb->ring_interval.pbase();
+    const u32 mask     = pt_output_mask_from_size(buf_size);
 
     wrmsr_func(pt_msr::OUTPUT_BASE, pbase);
-    wrmsr_func(pt_msr::OUTPUT_MASK_PTRS, static_cast<uint64_t>(mask));
+    wrmsr_func(pt_msr::OUTPUT_MASK_PTRS, static_cast<u64>(mask));
 
     // TraceEn | OS(只看 CPL0) | BranchEn | TSCEn；ToPA=0（单区间）、
     // User=0、CR3Filter=0（所有 CR3 都记，靠 PIP 还原进程归属）。
-    uint64_t ctl = pt_ctl::TraceEn | pt_ctl::OS | pt_ctl::BranchEn | pt_ctl::TSCEn;
+    u64 ctl = pt_ctl::TraceEn | pt_ctl::OS | pt_ctl::BranchEn | pt_ctl::TSCEn;
 
     if (g_caps.mtc)
         ctl |= pt_ctl::MTCEn |
-               (uint64_t)pick_encoding(g_caps.mtc_bitmap, 3) << 14;
+               (u64)pick_encoding(g_caps.mtc_bitmap, 3) << 14;
     if (g_caps.cfg_psb)
-        ctl |= (uint64_t)pick_encoding(g_caps.psb_bitmap, 5) << 24;
+        ctl |= (u64)pick_encoding(g_caps.psb_bitmap, 5) << 24;
 
     bb->ctl = ctl;
     wrmsr_func(pt_msr::CTL, ctl);
 
     // 回读自证：配错了是静默失效（operational error 只会清 TriggerEn），
     // 所以把 STATUS[7:0] 存进槽里，panic 转储后一读就知道当时有没有真的跑起来。
-    const uint64_t st = rdmsr(pt_msr::STATUS);
-    bb->verify_status = static_cast<uint8_t>(st & 0xFF);
+    const u64 st = rdmsr(pt_msr::STATUS);
+    bb->verify_status = static_cast<u8>(st & 0xFF);
     bb->tail_offset   = 0;
 
     if ((st & pt_status::TriggerEn) != 0 && (st & pt_status::Error) == 0)
@@ -224,9 +225,9 @@ void disable_blackbox(pt_blackbox* bb)
     // （TraceEn=1 时这两个 MSR 是异步更新的，读出来可能是陈的）。
     wrmsr_func(pt_msr::CTL, bb->ctl & ~pt_ctl::TraceEn);
 
-    const uint64_t mask_ptrs = rdmsr(pt_msr::OUTPUT_MASK_PTRS);
-    bb->tail_offset   = static_cast<uint32_t>(mask_ptrs >> 32);
-    bb->verify_status = static_cast<uint8_t>(rdmsr(pt_msr::STATUS) & 0xFF);
+    const u64 mask_ptrs = rdmsr(pt_msr::OUTPUT_MASK_PTRS);
+    bb->tail_offset   = static_cast<u32>(mask_ptrs >> 32);
+    bb->verify_status = static_cast<u8>(rdmsr(pt_msr::STATUS) & 0xFF);
     bb->state         = pt_blackbox_state::prepared;
 }
 
@@ -256,10 +257,10 @@ void pt_bringup_at_kernel_start()
     // pt.ring_shift：现场取值，默认 0（128 KiB/核），上限 16 防移位溢出。
     int shift_i = 0;
     (void)knob_int(boot_cfg_view(), "pt.ring_shift", 0, 16, &shift_i);
-    const uint8_t  shift      = (uint8_t)shift_i;
-    const uint32_t ring_bytes = pt_ring_bytes_from_shift(shift);
-    const uint32_t ncpu       = logical_processor_count;
-    const uint64_t need       = (uint64_t)ring_bytes * ncpu;
+    const u8  shift      = (u8)shift_i;
+    const u32 ring_bytes = pt_ring_bytes_from_shift(shift);
+    const u32 ncpu       = logical_processor_count;
+    const u64 need       = (u64)ring_bytes * ncpu;
 
     global_pt_blackboxes = new pt_blackbox[ncpu]();
     if (global_pt_blackboxes == nullptr) {
@@ -268,7 +269,7 @@ void pt_bringup_at_kernel_start()
     }
     g_pt_blackbox_count = ncpu;
 
-    for (uint32_t i = 0; i < ncpu; ++i) {
+    for (u32 i = 0; i < ncpu; ++i) {
         loc_code_t rc = prepare_blackbox(&global_pt_blackboxes[i], ring_bytes);
         if (rc != 0) {
             init_printk("[FATAL] pt: ring alloc failed at cpu=%u "
@@ -281,8 +282,8 @@ void pt_bringup_at_kernel_start()
 
     // 水位线：环不许把空闲内存压到总预算 25% 以下。
     // 这一条是「幸运成功」的兜底 —— FPA 可能在我们几乎吃光内存时仍然返回成功。
-    const uint64_t total  = FreePagesAllocator::get_total_budget_bytes();
-    const uint64_t free_b = FreePagesAllocator::get_free_bytes();
+    const u64 total  = FreePagesAllocator::get_total_budget_bytes();
+    const u64 free_b = FreePagesAllocator::get_free_bytes();
     if (total != 0 && (free_b * 4) < total) {
         init_printk("[FATAL] pt: rings eat too much memory: free=%lu total=%lu "
                     "(need >= 25%%), per_cpu=%lu bytes x %u",
@@ -300,7 +301,7 @@ void pt_bringup_at_kernel_start()
 
     // BSP 自证：state/status 是本核 PT 到底跑没跑起来的唯一现场记录。
     // status bit2 = TriggerEn（应为 1），bit4 = Error（应为 0）。
-    const uint32_t self = fast_get_processor_id();
+    const u32 self = fast_get_processor_id();
     if (self < g_pt_blackbox_count) {
         const pt_blackbox& bb = global_pt_blackboxes[self];
         init_printk("[pt] bsp: state=%u status=0x%02x ctl=0x%lx ring_pa=0x%lx size=%lu",
@@ -316,14 +317,14 @@ void pt_blackbox_enable_self()
 {
     if (!pt_capable() || global_pt_blackboxes == nullptr) return;
 
-    const uint32_t pid = fast_get_processor_id();
+    const u32 pid = fast_get_processor_id();
     if (pid >= g_pt_blackbox_count) return;
 
     enable_blackbox(&global_pt_blackboxes[pid]);
 }
 
 // ── panic 冻结：按 pid（不读 GS）─────────────────────────────────────
-void pt_blackbox_disable_pid(uint32_t pid)
+void pt_blackbox_disable_pid(u32 pid)
 {
     if (global_pt_blackboxes == nullptr) return;
     if (pid >= g_pt_blackbox_count) return;
@@ -336,7 +337,7 @@ void pt_blackbox_disable_self()
 {
     if (global_pt_blackboxes == nullptr) return;
 
-    const uint32_t pid = fast_get_processor_id();
+    const u32 pid = fast_get_processor_id();
     if (pid >= g_pt_blackbox_count) return;
 
     disable_blackbox(&global_pt_blackboxes[pid]);

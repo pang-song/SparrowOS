@@ -21,6 +21,7 @@
  *   未开 Hybrid 时 1AH 无意义，一律打 `core_type=-`，绝不猜。
  *   其它取值原样打印并标 `?`：宁可让读的人看到陌生编码，也不套一个可能错的标签。
  */
+#include "abi/base_types.h"
 #include "init/util/bsp_identity.h"
 
 #include "init/util/printk.h"
@@ -28,24 +29,24 @@
 namespace {
 
 // ── CPUID 最小封装（与 init_time.cpp 的局部封装同规，见文件头）──
-void cpuid_leaf(uint32_t leaf, uint32_t sub,
-                uint32_t* a, uint32_t* b, uint32_t* c, uint32_t* d)
+void cpuid_leaf(u32 leaf, u32 sub,
+                u32* a, u32* b, u32* c, u32* d)
 {
     asm volatile("cpuid"
                  : "=a"(*a), "=b"(*b), "=c"(*c), "=d"(*d)
                  : "a"(leaf), "c"(sub));
 }
 
-uint32_t max_basic_leaf()
+u32 max_basic_leaf()
 {
-    uint32_t a, b, c, d;
+    u32 a, b, c, d;
     cpuid_leaf(0, 0, &a, &b, &c, &d);
     return a;
 }
 
-uint32_t max_ext_leaf()
+u32 max_ext_leaf()
 {
-    uint32_t a, b, c, d;
+    u32 a, b, c, d;
     cpuid_leaf(0x80000000u, 0, &a, &b, &c, &d);
     return a;
 }
@@ -53,56 +54,56 @@ uint32_t max_ext_leaf()
 // leaf 0 的 EBX/EDX/ECX 依次是厂商串的三个双字（Intel 惯例是 "GenuineIntel"）。
 void read_vendor(char out[13])
 {
-    uint32_t a, b, c, d;
+    u32 a, b, c, d;
     cpuid_leaf(0, 0, &a, &b, &c, &d);
-    const uint32_t w[3] = { b, d, c };
-    for (uint32_t i = 0; i < 12; ++i)
+    const u32 w[3] = { b, d, c };
+    for (u32 i = 0; i < 12; ++i)
         out[i] = (char)((w[i / 4] >> ((i % 4) * 8)) & 0xFFu);
     out[12] = '\0';
 }
 
 // brand 串 = 0x80000002..0x80000004 共 48 字节，Intel 惯例**左**补空格，
 // 所以要两头都剪（只剪尾会打出 20 个前导空格）。没有 brand 的 CPU 打空串。
-void read_brand(char* out, uint32_t cap)
+void read_brand(char* out, u32 cap)
 {
     out[0] = '\0';
     if (max_ext_leaf() < 0x80000004u) return;
 
     char raw[49];
-    for (uint32_t i = 0; i < 3; ++i) {
-        uint32_t a, b, c, d;
+    for (u32 i = 0; i < 3; ++i) {
+        u32 a, b, c, d;
         cpuid_leaf(0x80000002u + i, 0, &a, &b, &c, &d);
-        const uint32_t w[4] = { a, b, c, d };
-        for (uint32_t k = 0; k < 4; ++k)
-            for (uint32_t j = 0; j < 4; ++j)
+        const u32 w[4] = { a, b, c, d };
+        for (u32 k = 0; k < 4; ++k)
+            for (u32 j = 0; j < 4; ++j)
                 raw[i * 16 + k * 4 + j] = (char)((w[k] >> (j * 8)) & 0xFFu);
     }
     raw[48] = '\0';
 
-    uint32_t lo = 0;
+    u32 lo = 0;
     while (lo < 48 && (raw[lo] == ' ' || raw[lo] == '\0')) ++lo;
-    uint32_t hi = 48;
+    u32 hi = 48;
     while (hi > lo && (raw[hi - 1] == ' ' || raw[hi - 1] == '\0')) --hi;
 
-    uint32_t n = 0;
-    for (uint32_t i = lo; i < hi && n + 1 < cap; ++i) out[n++] = raw[i];
+    u32 n = 0;
+    for (u32 i = lo; i < hi && n + 1 < cap; ++i) out[n++] = raw[i];
     out[n] = '\0';
 }
 
 struct signature_t {
-    uint32_t family;
-    uint32_t model;
-    uint32_t stepping;
+    u32 family;
+    u32 model;
+    u32 stepping;
 };
 
 // Intel SDM 的编码：family 0xF 时真实 family = base + ext；
 // family 6 (Intel 主流) 与 0xF 时真实 model = base_model + (ext_model << 4)。
-signature_t decode_signature(uint32_t eax)
+signature_t decode_signature(u32 eax)
 {
-    const uint32_t base_family = (eax >> 8) & 0xFu;
-    const uint32_t base_model  = (eax >> 4) & 0xFu;
-    const uint32_t ext_model   = (eax >> 16) & 0xFu;
-    const uint32_t ext_family  = (eax >> 20) & 0xFFu;
+    const u32 base_family = (eax >> 8) & 0xFu;
+    const u32 base_model  = (eax >> 4) & 0xFu;
+    const u32 ext_model   = (eax >> 16) & 0xFu;
+    const u32 ext_family  = (eax >> 20) & 0xFFu;
 
     signature_t s{};
     s.family   = (base_family == 0xFu) ? (base_family + ext_family) : base_family;
@@ -116,10 +117,10 @@ signature_t decode_signature(uint32_t eax)
 // x2APIC ID 的取法按可信度排序：1FH(V2 拓扑) → 0BH(拓扑) → 01H 的 8 位初值。
 // 前两者「支持」的判据是 EBX[15:0] != 0（该 leaf 有效时每级都要报逻辑核数）；
 // 都不可用才退回 1H，并如实报告 x2apic=0。
-uint32_t read_apic_id(bool* x2apic)
+u32 read_apic_id(bool* x2apic)
 {
-    const uint32_t max_leaf = max_basic_leaf();
-    uint32_t a, b, c, d;
+    const u32 max_leaf = max_basic_leaf();
+    u32 a, b, c, d;
 
     if (max_leaf >= 0x1Fu) {
         cpuid_leaf(0x1Fu, 0, &a, &b, &c, &d);
@@ -134,15 +135,15 @@ uint32_t read_apic_id(bool* x2apic)
     return (b >> 24) & 0xFFu;
 }
 
-bool hybrid_supported(uint32_t max_leaf)
+bool hybrid_supported(u32 max_leaf)
 {
     if (max_leaf < 7u) return false;
-    uint32_t a, b, c, d;
+    u32 a, b, c, d;
     cpuid_leaf(7, 0, &a, &b, &c, &d);
     return (d & (1u << 15)) != 0;
 }
 
-const char* core_type_name(uint32_t t)
+const char* core_type_name(u32 t)
 {
     switch (t) {
     case 0x40u: return "P-core";
@@ -152,9 +153,9 @@ const char* core_type_name(uint32_t t)
 }
 
 // 有界拷贝（含 NUL）：拼接标识文本走它，坏数据不能借 %s 越界。
-uint32_t copy_z(char* dst, uint32_t cap, const char* s)
+u32 copy_z(char* dst, u32 cap, const char* s)
 {
-    uint32_t n = 0;
+    u32 n = 0;
     if (cap == 0) return 0;
     while (n + 1 < cap && s[n] != '\0') { dst[n] = s[n]; ++n; }
     dst[n] = '\0';
@@ -165,45 +166,45 @@ uint32_t copy_z(char* dst, uint32_t cap, const char* s)
 // 只报**名义值**，不做校准：校准是 init_time 的活（它会退回 HPET 实测），
 // 这里要的是"日志第一屏就能看到换算常量"，而不是第二套时基。
 // 拿不到（15H 全 0 / 比值超出合理区间）返回 0，打 `tsc=?`，不猜。
-uint64_t tsc_hz_nominal()
+u64 tsc_hz_nominal()
 {
     if (max_basic_leaf() < 0x15u) return 0;
-    uint32_t a, b, c, d;
+    u32 a, b, c, d;
     cpuid_leaf(0x15u, 0, &a, &b, &c, &d);
     if (a == 0 || b == 0 || c == 0) return 0;
-    const uint64_t hz = (uint64_t)c * (uint64_t)b / (uint64_t)a;
+    const u64 hz = (u64)c * (u64)b / (u64)a;
     if (hz < 100000000ull || hz > 100000000000ull) return 0;
     return hz;
 }
 
 }  // namespace
 
-uint64_t bsp_l3_bytes()
+u64 bsp_l3_bytes()
 {
     if (max_basic_leaf() < 4u) return 0;
 
-    for (uint32_t i = 0; i < 16; ++i) {
-        uint32_t a, b, c, d;
+    for (u32 i = 0; i < 16; ++i) {
+        u32 a, b, c, d;
         cpuid_leaf(4, i, &a, &b, &c, &d);
-        const uint32_t type = a & 0x1Fu;
+        const u32 type = a & 0x1Fu;
         if (type == 0) break;                       // 缓存链表终止
-        const uint32_t level = (a >> 5) & 0x7u;
+        const u32 level = (a >> 5) & 0x7u;
         if (level != 3u) continue;
 
         // EBX：line=(bits 11:0)+1，partitions=(bits 21:12)+1，ways=(bits 31:22)+1
-        const uint64_t line  = (uint64_t)(b & 0xFFFu) + 1;
-        const uint64_t parts = (uint64_t)((b >> 12) & 0x3FFu) + 1;
-        const uint64_t ways  = (uint64_t)((b >> 22) & 0x3FFu) + 1;
-        const uint64_t sets  = (uint64_t)c + 1;
+        const u64 line  = (u64)(b & 0xFFFu) + 1;
+        const u64 parts = (u64)((b >> 12) & 0x3FFu) + 1;
+        const u64 ways  = (u64)((b >> 22) & 0x3FFu) + 1;
+        const u64 sets  = (u64)c + 1;
         return line * parts * ways * sets;
     }
     return 0;
 }
 
-void bsp_identity_report(uint32_t logical_processor_count)
+void bsp_identity_report(u32 logical_processor_count)
 {
-    const uint32_t max_leaf = max_basic_leaf();
-    const uint32_t max_ext  = max_ext_leaf();
+    const u32 max_leaf = max_basic_leaf();
+    const u32 max_ext  = max_ext_leaf();
 
     char vendor[13];
     char brand[49];
@@ -212,24 +213,24 @@ void bsp_identity_report(uint32_t logical_processor_count)
 
     init_printk("bsp: vendor=\"%s\" brand=\"%s\"", vendor, brand);
 
-    uint32_t a, b, c, d;
+    u32 a, b, c, d;
     cpuid_leaf(1, 0, &a, &b, &c, &d);
     const signature_t sig = decode_signature(a);
 
-    const uint64_t l3 = bsp_l3_bytes();
+    const u64 l3 = bsp_l3_bytes();
     // TSC 名义频率：日志里所有测量都同时留原始 tick，宿主侧用它做换算重演。
-    const uint64_t tsc_hz = tsc_hz_nominal();
+    const u64 tsc_hz = tsc_hz_nominal();
     // 两个数都按「未知打 ?，绝不猜」的口径拼成文本，避免 4 种组合四条格式串。
     char l3_text[24];
     char tsc_text[24];
     {
         // 小工具：u64 → 十进制（带可选小数位），无浮点。
-        auto put_u64 = [](char* out, uint32_t cap, uint64_t v) {
+        auto put_u64 = [](char* out, u32 cap, u64 v) {
             char t[24];
             int k = 0;
             if (v == 0) t[k++] = '0';
             while (v != 0) { t[k++] = (char)('0' + (int)(v % 10ull)); v /= 10ull; }
-            uint32_t n = 0;
+            u32 n = 0;
             while (k > 0 && n + 1 < cap) out[n++] = t[--k];
             out[n] = '\0';
             return n;
@@ -238,18 +239,18 @@ void bsp_identity_report(uint32_t logical_processor_count)
         if (l3 == 0) {
             copy_z(l3_text, sizeof(l3_text), "?");
         } else {
-            const uint32_t n = put_u64(l3_text, sizeof(l3_text), l3 / 1024);
-            copy_z(l3_text + n, (uint32_t)sizeof(l3_text) - n, "KB");
+            const u32 n = put_u64(l3_text, sizeof(l3_text), l3 / 1024);
+            copy_z(l3_text + n, (u32)sizeof(l3_text) - n, "KB");
         }
 
         if (tsc_hz == 0) {
             copy_z(tsc_text, sizeof(tsc_text), "?");
         } else {
             // MHz 保留一位小数：2995.2MHz（比整数 MHz 多一位，够回算用）
-            uint32_t n = put_u64(tsc_text, sizeof(tsc_text), tsc_hz / 1000000ull);
+            u32 n = put_u64(tsc_text, sizeof(tsc_text), tsc_hz / 1000000ull);
             tsc_text[n++] = '.';
             tsc_text[n++] = (char)('0' + (int)((tsc_hz / 100000ull) % 10ull));
-            copy_z(tsc_text + n, (uint32_t)sizeof(tsc_text) - n, "MHz");
+            copy_z(tsc_text + n, (u32)sizeof(tsc_text) - n, "MHz");
         }
     }
 
@@ -261,10 +262,10 @@ void bsp_identity_report(uint32_t logical_processor_count)
                 l3_text, tsc_text);
 
     bool x2apic = false;
-    const uint32_t apic = read_apic_id(&x2apic);
+    const u32 apic = read_apic_id(&x2apic);
 
     const bool hybrid = hybrid_supported(max_leaf);
-    uint32_t core_type = 0;
+    u32 core_type = 0;
     if (hybrid && max_leaf >= 0x1Au) {
         cpuid_leaf(0x1Au, 0, &a, &b, &c, &d);
         core_type = (a >> 24) & 0xFFu;
@@ -274,7 +275,7 @@ void bsp_identity_report(uint32_t logical_processor_count)
     // 混合核打 `0x40(P-core)`，未知编码照样原样给出 `0x??(unknown)`。
     char type_text[40];
     {
-        uint32_t n = 0;
+        u32 n = 0;
         auto put = [&](char ch) { if (n + 1 < sizeof(type_text)) type_text[n++] = ch; };
         if (!hybrid) {
             put('-');
@@ -292,13 +293,13 @@ void bsp_identity_report(uint32_t logical_processor_count)
     // 逻辑核数：0 = 固件没报，打 `?` 而不是打 0（0 会让读的人以为是坏数据）。
     char cpus_text[24];
     {
-        uint32_t n = 0;
+        u32 n = 0;
         if (logical_processor_count == 0) {
             cpus_text[n++] = '?';
         } else {
             char t[16];
             int k = 0;
-            uint32_t v = logical_processor_count;
+            u32 v = logical_processor_count;
             while (v != 0) { t[k++] = (char)('0' + (int)(v % 10u)); v /= 10u; }
             while (k > 0) cpus_text[n++] = t[--k];
         }
@@ -319,15 +320,15 @@ void bsp_identity_report(uint32_t logical_processor_count)
     //   「AVX 是否可用」的判据是 XCR0 的 bit2（YMM 状态被使能），前提是
     //   CR4.OSXSAVE=1 且执行 XGETBV 合法；OSXSAVE=0 时打 0 而不是猜。
     {
-        uint64_t cr0 = 0, cr4 = 0;
+        u64 cr0 = 0, cr4 = 0;
         asm volatile("mov %%cr0, %0" : "=r"(cr0));
         asm volatile("mov %%cr4, %0" : "=r"(cr4));
-        const uint64_t osxsave = (cr4 >> 18) & 1u;
-        uint64_t avx = 0;
+        const u64 osxsave = (cr4 >> 18) & 1u;
+        u64 avx = 0;
         if (osxsave) {
-            uint32_t xcr0_lo = 0, xcr0_hi = 0;
+            u32 xcr0_lo = 0, xcr0_hi = 0;
             asm volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
-            avx = ((uint64_t)xcr0_hi << 32 | xcr0_lo) >> 2 & 1u;
+            avx = ((u64)xcr0_hi << 32 | xcr0_lo) >> 2 & 1u;
         }
         init_printk("bsp: fpu cr0.ts=%lu cr0.em=%lu cr4.osfxsr=%lu cr4.osxmexcpt=%lu "
                     "cr4.osxsave=%lu avx=%lu",

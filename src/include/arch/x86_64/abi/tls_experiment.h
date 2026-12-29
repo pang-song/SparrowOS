@@ -19,7 +19,7 @@
  *     「选择子实验」里顺带冒险 —— GS 侧要测的是 base（MSR），不是 select。
  * ──────────────────────────────────────────────────────────────────────── */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 /* 三个实验档位（改这一行 → rebuild）：
  *   0x00 → A：NULL，Linux x86-64 同款（least assumptions）
@@ -32,6 +32,6 @@
 
 namespace tls_experiment {
 
-inline constexpr uint64_t FS_SELECTOR = SPARROW_TLS_EXPERIMENT_FS_SELECTOR;
+inline constexpr u64 FS_SELECTOR = SPARROW_TLS_EXPERIMENT_FS_SELECTOR;
 
 }  // namespace tls_experiment

@@ -15,7 +15,7 @@
  * 文件读写（file_ops / inode_ops 的 create/lookup 等）在 M2-2 填。
  * ──────────────────────────────────────────────────────────────────────── */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "vfs/vfs_types.h"   /* super_ops / inode_ops / file_ops 的签名 */
 
@@ -23,16 +23,16 @@ struct vfs_view_t;   /* vfs/view.h */
 struct vfsmount_t;   /* vfs/mount.h */
 
 /* Linux TMPFS_MAGIC：statfs.f_type 用它，便于与 Linux 的 tmpfs 对照。 */
-inline constexpr uint64_t TMPFS_MAGIC = 0x01021994ull;
+inline constexpr u64 TMPFS_MAGIC = 0x01021994ull;
 /* 后端名字上限（字节，不含 NUL）；VFS 通过 sb->s_max_name_len 取用。 */
-inline constexpr uint32_t TMPFS_MAX_NAME_LEN = 255;
+inline constexpr u32 TMPFS_MAX_NAME_LEN = 255;
 /* 计费单位：一页 = 一个 4K 帧（nr_pages 只统计文件页，不含 inode 对象）。 */
-inline constexpr uint64_t TMPFS_PAGE_SIZE = 4096;
+inline constexpr u64 TMPFS_PAGE_SIZE = 4096;
 
 /* 显式 mount 参数：0 不解释成「无限」，一律 -EINVAL（§3.2 / §10-Q2）。 */
 struct tmpfs_mount_opts_t {
-    uint64_t max_pages;
-    uint64_t max_inodes;
+    u64 max_pages;
+    u64 max_inodes;
 };
 
 /* 挂载一个 tmpfs 实例。

@@ -38,7 +38,7 @@
  * 词表（union/struct）全部集中在本文档，禁止各调用点再自己定义一份
  * 位域——历史上 kernel 与 init 各抄一份，已经抄出过字段顺序漂移。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "arch/x86_64/core_hardwares/NVMe/base.h"
 
 namespace NVMe {
@@ -59,28 +59,28 @@ namespace cmd {
  * 本层不替调用方兜底，只按位写入。
  */
 union io_cdw12_t {
-    uint32_t raw;
+    u32 raw;
     struct {
-        uint32_t nlb     : 16;  // Number of Logical Blocks (0's based)
-        uint32_t cetype  :  4;  // Command Extension Type
-        uint32_t dtype   :  4;  // Directive Type（Read/Cmp 为 reserved）
-        uint32_t stc     :  1;  // Storage Tag Check
-        uint32_t rsvd25  :  1;
-        uint32_t prinfo  :  4;  // Protection Information Action + Check
-        uint32_t fua     :  1;  // Force Unit Access
-        uint32_t lr      :  1;  // Limited Retry
+        u32 nlb     : 16;  // Number of Logical Blocks (0's based)
+        u32 cetype  :  4;  // Command Extension Type
+        u32 dtype   :  4;  // Directive Type（Read/Cmp 为 reserved）
+        u32 stc     :  1;  // Storage Tag Check
+        u32 rsvd25  :  1;
+        u32 prinfo  :  4;  // Protection Information Action + Check
+        u32 fua     :  1;  // Force Unit Access
+        u32 lr      :  1;  // Limited Retry
     } __attribute__((packed));
 };
 
 /// READ/WRITE/COMPARE 的可选位域；默认全零即规范默认行为。
 struct io_rw_flags {
-    uint8_t cetype : 4;
-    uint8_t dtype  : 4;
-    uint8_t prinfo : 4;
-    uint8_t stc    : 1;
-    uint8_t fua    : 1;
-    uint8_t lr     : 1;
-    uint8_t rsvd   : 1;
+    u8 cetype : 4;
+    u8 dtype  : 4;
+    u8 prinfo : 4;
+    u8 stc    : 1;
+    u8 fua    : 1;
+    u8 lr     : 1;
+    u8 rsvd   : 1;
 };
 
 /**
@@ -89,30 +89,30 @@ struct io_rw_flags {
  * DTYPE(22:20), CETYPE(19:16), NLB(15:00)
  */
 union wz_cdw12_t {
-    uint32_t raw;
+    u32 raw;
     struct {
-        uint32_t nlb     : 16;
-        uint32_t cetype  :  4;
-        uint32_t dtype   :  3;
-        uint32_t nsz     :  1;
-        uint32_t stc     :  1;
-        uint32_t deac    :  1;
-        uint32_t prinfo  :  4;
-        uint32_t fua     :  1;
-        uint32_t lr      :  1;
+        u32 nlb     : 16;
+        u32 cetype  :  4;
+        u32 dtype   :  3;
+        u32 nsz     :  1;
+        u32 stc     :  1;
+        u32 deac    :  1;
+        u32 prinfo  :  4;
+        u32 fua     :  1;
+        u32 lr      :  1;
     } __attribute__((packed));
 };
 
 /// WRITE ZEROES 的可选位域。
 struct wz_flags {
-    uint16_t cetype : 4;
-    uint16_t dtype  : 3;
-    uint16_t nsz    : 1;
-    uint16_t stc    : 1;
-    uint16_t deac   : 1;
-    uint16_t prinfo : 4;
-    uint16_t fua    : 1;
-    uint16_t lr     : 1;
+    u16 cetype : 4;
+    u16 dtype  : 3;
+    u16 nsz    : 1;
+    u16 stc    : 1;
+    u16 deac   : 1;
+    u16 prinfo : 4;
+    u16 fua    : 1;
+    u16 lr     : 1;
 };
 
 // ════════════════════════════════════════════════════════════════
@@ -121,29 +121,29 @@ struct wz_flags {
 
 /// Range Definition（NVM Command Set Spec 1.1, Figure 46）：每 range 16 字节。
 struct dsm_range_t {
-    uint32_t context_attributes;  // CATTR
-    uint32_t length_in_lbs;       // LLB：规范为 1-based（3.3.3 正文明确写 1-based）
-    uint64_t starting_lba;        // SLBA
+    u32 context_attributes;  // CATTR
+    u32 length_in_lbs;       // LLB：规范为 1-based（3.3.3 正文明确写 1-based）
+    u64 starting_lba;        // SLBA
 } __attribute__((packed));
 static_assert(sizeof(dsm_range_t) == 16, "DSM range 必须是 16 字节");
 
 /// CDW10（NVM Command Set Spec 1.1, Figure 44）
 union dsm_cdw10_t {
-    uint32_t raw;
+    u32 raw;
     struct {
-        uint32_t nr   :  8;  // Number of Ranges (0's based)
-        uint32_t rsvd : 24;
+        u32 nr   :  8;  // Number of Ranges (0's based)
+        u32 rsvd : 24;
     } __attribute__((packed));
 };
 
 /// CDW11（NVM Command Set Spec 1.1, Figure 45）
 union dsm_cdw11_t {
-    uint32_t raw;
+    u32 raw;
     struct {
-        uint32_t rsvd0 :  1;
-        uint32_t idw   :  1;  // Integral Dataset for Write
-        uint32_t ad    :  1;  // Attribute - Deallocate
-        uint32_t rsvd1 : 29;
+        u32 rsvd0 :  1;
+        u32 idw   :  1;  // Integral Dataset for Write
+        u32 ad    :  1;  // Attribute - Deallocate
+        u32 rsvd1 : 29;
     } __attribute__((packed));
 };
 
@@ -159,7 +159,7 @@ union dsm_cdw11_t {
  * 重构期间保持两端逐字节不变，偏差单独修（见
  * Docs/Drivers/NVMe/cmd_build_draft.md 的未决项）。
  */
-void dsm_range_fill(dsm_range_t* range, uint64_t slba, uint32_t length_field);
+void dsm_range_fill(dsm_range_t* range, u64 slba, u32 length_field);
 
 // ════════════════════════════════════════════════════════════════
 // 词表：队列管理
@@ -167,32 +167,32 @@ void dsm_range_fill(dsm_range_t* range, uint64_t slba, uint32_t length_field);
 
 /// Create I/O Completion Queue 的 CDW11（Base Spec 2.2, Figure 476）
 union create_cq_cdw11_t {
-    uint32_t raw;
+    u32 raw;
     struct {
-        uint32_t pc   :  1;  // Physically Contiguous
-        uint32_t ien  :  1;  // Interrupts Enabled
-        uint32_t      : 14;
-        uint32_t iv   : 16;  // Interrupt Vector
+        u32 pc   :  1;  // Physically Contiguous
+        u32 ien  :  1;  // Interrupts Enabled
+        u32      : 14;
+        u32 iv   : 16;  // Interrupt Vector
     } __attribute__((packed));
 };
 
 /// Create I/O Submission Queue 的 CDW11（Base Spec 2.2, Figure 480）
 union create_sq_cdw11_t {
-    uint32_t raw;
+    u32 raw;
     struct {
-        uint32_t pc    :  1;  // Physically Contiguous
-        uint32_t qprio :  2;  // Queue Priority
-        uint32_t       : 13;
-        uint32_t cqid  : 16;  // Completion Queue ID
+        u32 pc    :  1;  // Physically Contiguous
+        u32 qprio :  2;  // Queue Priority
+        u32       : 13;
+        u32 cqid  : 16;  // Completion Queue ID
     } __attribute__((packed));
 };
 
 /// SQ 优先级取值（Base Spec 2.2 §3.4.4；数值越小优先级越高）。
 namespace sq_prio {
-constexpr uint8_t URGENT = 0;
-constexpr uint8_t HIGH   = 1;
-constexpr uint8_t MEDIUM = 2;
-constexpr uint8_t LOW    = 3;
+constexpr u8 URGENT = 0;
+constexpr u8 HIGH   = 1;
+constexpr u8 MEDIUM = 2;
+constexpr u8 LOW    = 3;
 } // namespace sq_prio
 
 // ════════════════════════════════════════════════════════════════
@@ -206,16 +206,16 @@ constexpr uint8_t LOW    = 3;
  *   CDW14[6:0]  = UUID Index（当前实现不使用，留 0）
  */
 NVMe::command::submit_command_common identify(
-    uint32_t nsid, uint8_t cns, uint16_t cntid,
-    uint64_t prp1, uint64_t prp2 = 0);
+    u32 nsid, u8 cns, u16 cntid,
+    u64 prp1, u64 prp2 = 0);
 
 /// Get Features (0Ah)，Base Spec 2.2 Figure 192/193：CDW10[7:0]=FID，CDW10[10:8]=SEL。
 NVMe::command::submit_command_common get_features(
-    uint8_t fid, uint8_t sel, uint64_t prp1 = 0, uint64_t prp2 = 0);
+    u8 fid, u8 sel, u64 prp1 = 0, u64 prp2 = 0);
 
 /// Set Features (09h)，Base Spec 2.2 Figure 383/384：CDW10[7:0]=FID，CDW10[31]=SV。
 NVMe::command::submit_command_common set_features(
-    uint8_t fid, uint32_t cdw11, uint64_t prp1 = 0, uint64_t prp2 = 0,
+    u8 fid, u32 cdw11, u64 prp1 = 0, u64 prp2 = 0,
     bool save = false);
 
 /**
@@ -225,25 +225,25 @@ NVMe::command::submit_command_common set_features(
  * 字段位置与规范一致，本层不做语义解释。
  */
 NVMe::command::submit_command_common set_features_extended(
-    uint8_t fid,
-    uint32_t cdw11, uint32_t cdw12, uint32_t cdw13, uint32_t cdw14, uint32_t cdw15,
-    uint64_t prp1 = 0, uint64_t prp2 = 0, bool save = false);
+    u8 fid,
+    u32 cdw11, u32 cdw12, u32 cdw13, u32 cdw14, u32 cdw15,
+    u64 prp1 = 0, u64 prp2 = 0, bool save = false);
 
 /// Create I/O Completion Queue (05h)，Base Spec 2.2 Figure 475/476。
 NVMe::command::submit_command_common create_io_cq(
-    uint16_t qid, uint16_t entries, bool interrupts_enabled, uint16_t iv,
-    uint64_t prp1);
+    u16 qid, u16 entries, bool interrupts_enabled, u16 iv,
+    u64 prp1);
 
 /// Create I/O Submission Queue (01h)，Base Spec 2.2 Figure 478/479/480。
 NVMe::command::submit_command_common create_io_sq(
-    uint16_t qid, uint16_t entries, uint16_t cqid, uint8_t qprio,
-    uint64_t prp1);
+    u16 qid, u16 entries, u16 cqid, u8 qprio,
+    u64 prp1);
 
 /// Delete I/O Submission Queue (00h)，Base Spec 2.2 Figure 485。
-NVMe::command::submit_command_common delete_io_sq(uint16_t qid);
+NVMe::command::submit_command_common delete_io_sq(u16 qid);
 
 /// Delete I/O Completion Queue (04h)，Base Spec 2.2 Figure 483。
-NVMe::command::submit_command_common delete_io_cq(uint16_t qid);
+NVMe::command::submit_command_common delete_io_cq(u16 qid);
 
 /// Asynchronous Event Request (0Ch)：Base Spec 2.2 §5.1.2 —— 所有命令特定字段 reserved。
 NVMe::command::submit_command_common async_event_request();
@@ -254,32 +254,32 @@ NVMe::command::submit_command_common async_event_request();
 
 /// READ (02h)，NVM Command Set Spec 1.1 Figure 52/53。
 NVMe::command::submit_command_common read(
-    uint32_t nsid, uint64_t slba, uint16_t nlb_0based,
-    uint64_t prp1, uint64_t prp2, io_rw_flags flags = io_rw_flags{});
+    u32 nsid, u64 slba, u16 nlb_0based,
+    u64 prp1, u64 prp2, io_rw_flags flags = io_rw_flags{});
 
 /// WRITE (01h)，NVM Command Set Spec 1.1 Figure 69/70。
 NVMe::command::submit_command_common write(
-    uint32_t nsid, uint64_t slba, uint16_t nlb_0based,
-    uint64_t prp1, uint64_t prp2, io_rw_flags flags = io_rw_flags{});
+    u32 nsid, u64 slba, u16 nlb_0based,
+    u64 prp1, u64 prp2, io_rw_flags flags = io_rw_flags{});
 
 /// COMPARE (05h)，NVM Command Set Spec 1.1 Figure 25/26。
 /// CDW12 布局同 read/write，但 bits[23:20] 为 Reserved、PRINFO.PRACT 必须为 0。
 NVMe::command::submit_command_common compare(
-    uint32_t nsid, uint64_t slba, uint16_t nlb_0based,
-    uint64_t prp1, uint64_t prp2, io_rw_flags flags = io_rw_flags{});
+    u32 nsid, u64 slba, u16 nlb_0based,
+    u64 prp1, u64 prp2, io_rw_flags flags = io_rw_flags{});
 
 /// FLUSH (00h)，NVM Command Set Spec 1.1：仅用 NSID。
-NVMe::command::submit_command_common flush(uint32_t nsid);
+NVMe::command::submit_command_common flush(u32 nsid);
 
 /// WRITE ZEROES (08h)，NVM Command Set Spec 1.1 Figure 81/82。
 NVMe::command::submit_command_common write_zeroes(
-    uint32_t nsid, uint64_t slba, uint16_t nlb_0based,
-    uint64_t prp1, uint64_t prp2, wz_flags flags = wz_flags{});
+    u32 nsid, u64 slba, u16 nlb_0based,
+    u64 prp1, u64 prp2, wz_flags flags = wz_flags{});
 
 /// DATASET MANAGEMENT (09h)，NVM Command Set Spec 1.1 Figure 43/44/45。
 NVMe::command::submit_command_common dataset_management(
-    uint32_t nsid, dsm_cdw10_t cdw10, dsm_cdw11_t cdw11,
-    uint64_t prp1, uint64_t prp2);
+    u32 nsid, dsm_cdw10_t cdw10, dsm_cdw11_t cdw11,
+    u64 prp1, u64 prp2);
 
 } // namespace cmd
 } // namespace NVMe

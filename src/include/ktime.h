@@ -1,31 +1,31 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <stddef.h>
 #include "abi/arch_code.h"
 #include "exec_env_detect.h"
 #include "lib/Ktemplats.h"   // RBTreeIntrusive：每核时钟事件队列的轮子
 #include "util/ns_timer.h"   // timing::raw_time_counter / ns_timer / tsc_counter
 
-typedef  uint64_t miusecond_time_stamp_t;
+typedef  u64 miusecond_time_stamp_t;
 
-constexpr uint64_t fs_per_ns   = 1000000ull;      // femtoseconds per nanosecond
-constexpr uint64_t FS_per_mius = 1000000000ull;    // femtoseconds per microsecond
+constexpr u64 fs_per_ns   = 1000000ull;      // femtoseconds per nanosecond
+constexpr u64 FS_per_mius = 1000000000ull;    // femtoseconds per microsecond
 
 /**
  * @brief 内核宏观时间结构（通用日历/时间，不依赖 UEFI 方言）
  */
 struct macro_tm {
-    uint16_t year;          // 完整年份，如 2026
-    uint8_t  month;         // 1-12
-    uint8_t  day;           // 1-31
-    uint8_t  hour;          // 0-23
-    uint8_t  minute;        // 0-59
-    uint8_t  second;        // 0-59
-    uint16_t millisecond;   // 0-999
-    int16_t  utc_offset;    // UTC 偏移（分钟），0x7FFF = 未指定
+    u16 year;          // 完整年份，如 2026
+    u8  month;         // 1-12
+    u8  day;           // 1-31
+    u8  hour;          // 0-23
+    u8  minute;        // 0-59
+    u8  second;        // 0-59
+    u16 millisecond;   // 0-999
+    i16  utc_offset;    // UTC 偏移（分钟），0x7FFF = 未指定
 };
 
-extern uint32_t tsc_fs_per_cycle;       // TSC 每 tick 的 femtoseconds（0 = 不可用）
+extern u32 tsc_fs_per_cycle;       // TSC 每 tick 的 femtoseconds（0 = 不可用）
 extern bool     is_tsc_ddline_avaliabe;
 extern bool     is_tsc_reliable;
 
@@ -48,10 +48,10 @@ namespace ktime
      * get_microsecond_stamp() 是通用入口，里面按 g_env 分派。
      * get_nanosecond_stamp()  只在下层 tsc_fs_per_cycle!=0 时有效。
      */
-    uint64_t get_microsecond_stamp();
-    uint64_t get_nanosecond_stamp();    // 依赖 tsc_fs_per_cycle（TCG 下不可用）
+    u64 get_microsecond_stamp();
+    u64 get_nanosecond_stamp();    // 依赖 tsc_fs_per_cycle（TCG 下不可用）
 
-    void microsecond_polling(uint64_t microseconds);
+    void microsecond_polling(u64 microseconds);
 
     /*
      * ── 每核时钟事件队列 ─────────────────────────────────────────────────
@@ -67,7 +67,7 @@ namespace ktime
      *     对不在树里的节点 erase 必须安全返回 false —— ISR 与 sched() 出口会
      *     先后操作同一个时间片节点。
      */
-    enum class node_kind : uint8_t
+    enum class node_kind : u8
     {
         wake_task = 1,   // 到点唤醒任务；ctx = task*
         timeslice = 2,   // 时间片槽位（常驻节点，ctx = nullptr）
@@ -77,12 +77,12 @@ namespace ktime
     struct timer_node
     {
         Ktemplats::RBIntrusiveNode rb;          // 树钩子（嵌入在属主里）
-        uint64_t      ddline_us;                // 绝对 µs（主键；0 保留给「未武装」）
-        uint64_t      seq;                      // 同 ddline 的稳定序（次键）
-        uint64_t    (*func)(void*);             // 到点动作；nullptr = 只作占位
+        u64      ddline_us;                // 绝对 µs（主键；0 保留给「未武装」）
+        u64      seq;                      // 同 ddline 的稳定序（次键）
+        u64    (*func)(void*);             // 到点动作；nullptr = 只作占位
         void*         ctx;                      // token（wake_task 时为 task*）
         node_kind     kind;
-        uint8_t       owner_cpu;                // 注册时所在核（跨核取消用）
+        u8       owner_cpu;                // 注册时所在核（跨核取消用）
         timer_node*   next_due;                 // 仅「已离树、尚未归还属主」期间有效
     };
 
@@ -135,10 +135,10 @@ namespace ktime
     {
         deadline_queue q;
         timer_node     slice;      // 时间片槽位：常驻节点；未武装时不在 q 里
-        uint64_t       armed_us;   // 软件镜像（TSC-deadline MSR 架构上不可回读）
-        uint64_t       seq_next;   // 单调发放的次键
-        uint32_t       nr_retries; // ISR 内「连续还有到期项」的累计次数（取证）
-        uint32_t       max_hang_us;// 观测到的最大单次 ISR 拖延（取证）
+        u64       armed_us;   // 软件镜像（TSC-deadline MSR 架构上不可回读）
+        u64       seq_next;   // 单调发放的次键
+        u32       nr_retries; // ISR 内「连续还有到期项」的累计次数（取证）
+        u32       max_hang_us;// 观测到的最大单次 ISR 拖延（取证）
 
         per_cpu_timer_base()
             : armed_us(0), seq_next(1), nr_retries(0), max_hang_us(0)
@@ -146,7 +146,7 @@ namespace ktime
             timer_node_reset(slice);
         }
 
-        uint64_t next_seq() { return seq_next++; }
+        u64 next_seq() { return seq_next++; }
 
         bool insert(timer_node& n)     { return q.insert(n); }
         bool erase(timer_node& n)      { return q.erase_node(n); }
@@ -154,7 +154,7 @@ namespace ktime
         /* 时间片：覆盖写（0 = 解除武装）。
          * 第二版（F 笔）：已入队时先试**原地改键**（hrtimer_can_update_in_place 的
          * 对应物），位置仍然合法就不动树结构；否则退回 erase + insert。 */
-        bool renew_timeslice(uint64_t ddline_us)
+        bool renew_timeslice(u64 ddline_us)
         {
             if (ddline_us == 0) {
                 if (q.is_queued(slice)) q.erase_node(slice);
@@ -179,7 +179,7 @@ namespace ktime
 
         /* 下一次硬件该武装到哪一刻（绝对 µs）；0 = 队列空，无需武装。
          * 时间片也在这条队列里，所以就是「队首」。 */
-        uint64_t next_deadline()
+        u64 next_deadline()
         {
             timer_node* h = q.earliest();
             return h ? h->ddline_us : 0;
@@ -188,7 +188,7 @@ namespace ktime
         /* 把 ddline_us <= now 的节点按序摘下、串到 next_due 链上并返回链头。
          * 摘完即离树；节点仍归属主，回调走完由属主自己复用（**本函数不释放**）。
          * 保留 FIFO 顺序（同刻到期按 seq 先后）。 */
-        timer_node* detach_due(uint64_t now)
+        timer_node* detach_due(u64 now)
         {
             timer_node* head = nullptr;
             timer_node* tail = nullptr;
@@ -207,22 +207,22 @@ namespace ktime
         /* 按当前队首决定是否写硬件（定义在 time.cpp：要用 heart_beat_alarm）。
          * 语义：更晚不动硬件（吃一次提前到达的中断更便宜）、5 µs 内不动、
          * 10 µs 下限、队列空则解除武装。 */
-        void arm_if_needed(uint64_t now_us);
+        void arm_if_needed(u64 now_us);
     };
 
     /* 每核实例：FPA 精确页 + placement new（boot 期一次，见 time.cpp）。
      * timer_base_init 必须在任何 sched() 之前调用；失败返回 false。 */
-    bool timer_base_init(uint32_t ncpu);
+    bool timer_base_init(u32 ncpu);
     bool timer_base_ready();
     per_cpu_timer_base& timer_base();
 
     /* 时钟中断点火：摘到期项 → 跑回调 → 重新武装。返回
      * TOKEN_FLAG_MASK_TOKEN_SCHEDULE 表示请求切换（0 = 不用切）。
      * 由 lapic 的定时器向量入口调用（IF=0、同核上下文）。 */
-    uint64_t timer_tick();
+    u64 timer_tick();
 
     /* sched() 出口调用：续时间片 + 按队首武装。未 init 时安全空转。 */
-    void renew_slice(uint64_t ddline_us);
+    void renew_slice(u64 ddline_us);
 
     /* ── 通用定时事件（节点由调用方提供并保证生命周期）──────────────
      *
@@ -240,14 +240,14 @@ namespace ktime
      *        already_fired = 它已经到期过（回调可能已执行），节点同样可复用；
      *        failed        = 无法确认（IPI 超时/忙），节点必须原样保留，稍后再试。
      */
-    enum class cancel_result : uint8_t
+    enum class cancel_result : u8
     {
         cancelled     = 0,
         already_fired = 1,
         failed        = 2,
     };
-    bool timer_register(timer_node& n, uint64_t ddline_us,
-                        uint64_t (*fn)(void*), void* ctx);
+    bool timer_register(timer_node& n, u64 ddline_us,
+                        u64 (*fn)(void*), void* ctx);
     cancel_result timer_cancel_sync(timer_node& n);
 
     namespace heart_beat_alarm

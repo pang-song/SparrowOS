@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include <cerrno>
 
 #include "arch/x86_64/Interrupt_system/Interrupt.h"
@@ -56,7 +57,7 @@ extern "C" char ummu_fault_entry_stub;
 //             槽位是 asm 的 8 字节 filler（栈残值），FRED 无错误码事件该位
 //             也无语义 —— 都不能当 errcode 打印。
 // cr2_valid : 仅 #PF 为 true；false 时 cr2 打印为 ~0ULL（无 CR2 语义）
-static void double_fault_handler(x64_standard_context_v2* frame,uint64_t errcode){
+static void double_fault_handler(x64_standard_context_v2* frame,u64 errcode){
     excstats::count(x86_exceptions::DOUBLE_FAULT, (IDT_CS(frame) & 0x3) == 0x3);
     panic_v2(frame, "kernel_context cause #DF(Double Fault)");
 }
@@ -67,7 +68,7 @@ static void double_fault_handler(x64_standard_context_v2* frame,uint64_t errcode
  * 到 handler（由 handler 验证 BORROWED alias 后做写时 CoW）；其余 present
  * fault（RSVD / 只读写 / 取指 / 保护位 / 非 private 宿主写）仍立即终止，
  * 留证 tag 维持原口径。 */
-static const char* classify_ring3_pf(uint64_t errcode, const pgaccess& prot,
+static const char* classify_ring3_pf(u64 errcode, const pgaccess& prot,
                                      bool bound, bool private_host)
 {
     const bool present = (errcode & (1ull << 0)) != 0;   // P
@@ -95,7 +96,7 @@ static const char* classify_ring3_pf(uint64_t errcode, const pgaccess& prot,
 
 /* 三振 tick：同 (vaddr,rip) 连续缺页累加，故障键一变就归零。
  * 返回 true = 已超过 3 次 → 判定该 VMA 补不上，走终止。 */
-static bool pf_retry_tick(task* t, uint64_t cr2, uint64_t rip)
+static bool pf_retry_tick(task* t, u64 cr2, u64 rip)
 {
     if (t->pf_retry_vaddr == cr2 && t->pf_retry_rip == rip) {
         ++t->pf_retry;
@@ -117,19 +118,19 @@ struct pf_vma_snapshot {
     bool             interval_held = false;
 };
 
-static void page_fault_handler(x64_standard_context_v2* frame,uint64_t errcode,vaddr_t liner_addr){
+static void page_fault_handler(x64_standard_context_v2* frame,u64 errcode,vaddr_t liner_addr){
     excstats::count(x86_exceptions::PAGE_FAULT, (IDT_CS(frame) & 0x3) == 0x3);
-    const uint64_t cs = IDT_CS(frame);
-    const uint8_t  lo = (uint8_t)(cs & 0x3);
+    const u64 cs = IDT_CS(frame);
+    const u8  lo = (u8)(cs & 0x3);
     if(lo == 0x3){
         // 用户态 #PF：先尝试懒 #PF（能补的映射补上 → 返回重试）；
         // 分类为不可补 / 三振 / 归属链不完整时，才回退到 v0.0.0.2 的
         // 留证 + 标死 task 兜底（user_fault_kill 原样保留）。
-        const uint64_t cr2 = (uint64_t)liner_addr;
+        const u64 cr2 = (u64)liner_addr;
 
         // 与 user_fault_kill 同一条自证：GS 槽 → task → uctx → proc → vm。
         // 任一级缺失/野指针 = 没有可托付的用户现场，直接走斩杀兜底。
-        const uint64_t t_raw = read_gs_u64(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX);
+        const u64 t_raw = read_gs_u64(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX);
         task* t = nullptr;
         if (t_raw != 0 && wraith::kernel_va_ok((const void*)t_raw))
             t = (task*)t_raw;
@@ -215,15 +216,15 @@ static void page_fault_handler(x64_standard_context_v2* frame,uint64_t errcode,v
         t->pf_ctx.interval_held = snap.interval_held;
 
         __builtin_memset(&t->priv_ctx, 0, sizeof t->priv_ctx);
-        t->priv_ctx.rdi = (uint64_t)&t->pf_ctx;                 // 第 1 参：现场 + 归属链
-        t->priv_ctx.rsi = (uint64_t)snap.fault;                 // 第 2 参：VMA handler
+        t->priv_ctx.rdi = (u64)&t->pf_ctx;                 // 第 1 参：现场 + 归属链
+        t->priv_ctx.rsi = (u64)snap.fault;                 // 第 2 参：VMA handler
         t->priv_ctx.core_ctx.idtctx.iret.rip =
-            (uint64_t)&ummu_fault_entry_stub;
+            (u64)&ummu_fault_entry_stub;
         // 栈顶向下留 64 字节红区外的余量，asm 胶水还会压 rbp。
         t->priv_ctx.core_ctx.idtctx.iret.rsp =
-            t->priv_stack_base + ((uint64_t)t->priv_stack_pages << 12) - 64;
-        t->priv_ctx.core_ctx.idtctx.iret.cs = (uint64_t)(K_cs_idx << 3);
-        t->priv_ctx.core_ctx.idtctx.iret.ss = (uint64_t)(K_ds_ss_idx << 3);
+            t->priv_stack_base + ((u64)t->priv_stack_pages << 12) - 64;
+        t->priv_ctx.core_ctx.idtctx.iret.cs = (u64)(K_cs_idx << 3);
+        t->priv_ctx.core_ctx.idtctx.iret.ss = (u64)(K_ds_ss_idx << 3);
         t->priv_ctx.core_ctx.idtctx.iret.rflags = INIT_DEFAULT_RFLAGS;
 
         asm volatile("cli" ::: "memory");   // 切栈前关中断（加载桩内亦有 cli 兜底）
@@ -238,7 +239,7 @@ static void page_fault_handler(x64_standard_context_v2* frame,uint64_t errcode,v
         // 原实现后者两个分支都不进 → 静默 iretq 回野帧（报告 w22：首爆 #PF 被吞的放大器）。
         // 现改为：先向中断黑匣子落证，再 panic（把「静默损坏」升级为「首爆即留证」）。
         wraith::log_exc_frame(lo == 0x0 ? "PF-kern" : "PF-CS-CLOBBERED",
-                              frame, errcode, (uint64_t)liner_addr);
+                              frame, errcode, (u64)liner_addr);
         char* msg = (char*)(lo == 0x0
             ? "kernel_context cause #PF(Page Fault)"
             : "kernel_context cause #PF(Page Fault) [FRAME-CLOBBERED: cs&3 not 0/3]");
@@ -246,10 +247,10 @@ static void page_fault_handler(x64_standard_context_v2* frame,uint64_t errcode,v
     }
 }
 
-static void general_protection_handler(x64_standard_context_v2* frame,uint64_t errcode){
+static void general_protection_handler(x64_standard_context_v2* frame,u64 errcode){
     excstats::count(x86_exceptions::GENERAL_PROTECTION_FAULT, (IDT_CS(frame) & 0x3) == 0x3);
-    const uint64_t cs = IDT_CS(frame);
-    const uint8_t  lo = (uint8_t)(cs & 0x3);
+    const u64 cs = IDT_CS(frame);
+    const u8  lo = (u8)(cs & 0x3);
     if(lo == 0x3){
         // 用户态 #GP：无「可修复的段/权限例外」语义，留证 + 斩杀。
         // 典型来源：ring3 执行特权指令（如 wbinvd / cli / hlt），errcode=0。
@@ -267,10 +268,10 @@ static void general_protection_handler(x64_standard_context_v2* frame,uint64_t e
     }
 }
 
-static void invalid_tss_handler(x64_standard_context_v2* frame,uint64_t errcode){
+static void invalid_tss_handler(x64_standard_context_v2* frame,u64 errcode){
     excstats::count(x86_exceptions::INVALID_TSS, (IDT_CS(frame) & 0x3) == 0x3);
-    const uint64_t cs = IDT_CS(frame);
-    const uint8_t  lo = (uint8_t)(cs & 0x3);
+    const u64 cs = IDT_CS(frame);
+    const u8  lo = (u8)(cs & 0x3);
     if(lo == 0x3){
         // 用户态 #TS：v0.0.0 没有合法的用户态 TSS 例外，留证 + 终止。
         // （注意：内核态分支保持原样，含既有的 pr_fatal + panic_v2。）
@@ -426,7 +427,7 @@ extern "C" void device_not_available_cpp_enter(x64_standard_context_v2 *frame)
 
     if (from_user) {
         // 与 #PF 同一条归属链自证：GS 槽 → task。不可信指针不托付。
-        const uint64_t t_raw = read_gs_u64(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX);
+        const u64 t_raw = read_gs_u64(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX);
         task* t = nullptr;
         if (t_raw != 0 && wraith::kernel_va_ok((const void*)t_raw))
             t = (task*)t_raw;
@@ -490,17 +491,17 @@ void asm_panic_cpp_enter(x64_standard_context_v2 *frame)
 
 void suprious_interrupt_cpp_enter(x64_standard_context_v2 *frame)
 {
-    pr_warn("[suprious_interrupt_cpp_enter] fake interrupt detected on processor %u\n", (uint32_t)fast_get_processor_id());
+    pr_warn("[suprious_interrupt_cpp_enter] fake interrupt detected on processor %u\n", (u32)fast_get_processor_id());
 }
 
-extern void fred_vec_demux_hw_dispatch(x64_standard_context_v2* frame, uint8_t vec);
-extern void fred_vec_demux_soft_dispatch(x64_standard_context_v2* frame, uint8_t vec);
+extern void fred_vec_demux_hw_dispatch(x64_standard_context_v2* frame, u8 vec);
+extern void fred_vec_demux_soft_dispatch(x64_standard_context_v2* frame, u8 vec);
 
 // ── FRED 异常路由器 ──
 static void fred_exceptions_router(x64_standard_context_v2* context)
 {
-    uint8_t vec = context->core_ctx.fred.vec;
-    uint64_t event_data = context->core_ctx.fred.event_data;
+    u8 vec = context->core_ctx.fred.vec;
+    u64 event_data = context->core_ctx.fred.event_data;
 
     switch (vec) {
     case x86_exceptions::DIVIDE_ERROR:

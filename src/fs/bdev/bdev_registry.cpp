@@ -21,7 +21,7 @@
 #include "bdev_internal.h"
 
 #include <new>     /* ::operator new / ::operator delete */
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "abi/usercall_abi.h"   /* EINVAL/ENODEV/ENOSYS/EBUSY/EINVAL/O_TRUNC/S_IFBLK */
 #include "ummu/content_tree.h"  /* content_host_tree / pages.for_each */
@@ -39,8 +39,8 @@ spinlock_cpp_t g_bdev_table_lock{};
 
 namespace {
 
-inline constexpr uint64_t BDEVFS_MAGIC = 0x62646576ull; /* "bdev" */
-inline constexpr uint32_t BDEVFS_MAX_NAME_LEN = 255u;
+inline constexpr u64 BDEVFS_MAGIC = 0x62646576ull; /* "bdev" */
+inline constexpr u32 BDEVFS_MAX_NAME_LEN = 255u;
 
 /* ── 全局表（常量初始化：指针/计数清零）── */
 Ktemplats::ListIntrusive<bdev_entry_t, bdev_list_hooks> g_bdev_list{};
@@ -50,36 +50,36 @@ kblk::exported_disk_list_t g_exported_disks{};
 superblock_t* g_bdevfs_sb = nullptr;
 
 /* minor 单调分配器：0.2.2.5 只增不回收。 */
-uint32_t g_bdev_minor_next = 0;
+u32 g_bdev_minor_next = 0;
 
 /* ── 观测计数器（原子 relaxed 读写；无锁）── */
 struct bdev_counters_t {
-    uint64_t load_requests = 0;
-    uint64_t cache_hits = 0;
-    uint64_t cache_misses = 0;
-    uint64_t readpage_requests = 0;
-    uint64_t readpage_failures = 0;
-    uint64_t writeback_attempts = 0;
-    uint64_t writeback_pages = 0;
-    uint64_t writeback_bytes = 0;
-    uint64_t writeback_failures = 0;
-    uint64_t fsync_calls = 0;
-    uint64_t release_calls = 0;
-    uint64_t msync_calls = 0;
-    uint64_t evict_attempts = 0;
-    uint64_t evict_failures = 0;
+    u64 load_requests = 0;
+    u64 cache_hits = 0;
+    u64 cache_misses = 0;
+    u64 readpage_requests = 0;
+    u64 readpage_failures = 0;
+    u64 writeback_attempts = 0;
+    u64 writeback_pages = 0;
+    u64 writeback_bytes = 0;
+    u64 writeback_failures = 0;
+    u64 fsync_calls = 0;
+    u64 release_calls = 0;
+    u64 msync_calls = 0;
+    u64 evict_attempts = 0;
+    u64 evict_failures = 0;
 };
 bdev_counters_t g_bdev_counters{};
 
-inline void counter_inc(uint64_t& c)
+inline void counter_inc(u64& c)
 {
     __atomic_add_fetch(&c, 1ull, __ATOMIC_RELAXED);
 }
-inline void counter_add(uint64_t& c, uint64_t v)
+inline void counter_add(u64& c, u64 v)
 {
     __atomic_add_fetch(&c, v, __ATOMIC_RELAXED);
 }
-inline uint64_t counter_load(const uint64_t& c)
+inline u64 counter_load(const u64& c)
 {
     return __atomic_load_n(&c, __ATOMIC_RELAXED);
 }
@@ -118,13 +118,13 @@ int bdevfs_statfs(superblock_t* sb, sparrow_statfs* out)
     if (sb == nullptr || out == nullptr) return -static_cast<int>(EINVAL);
     __builtin_memset(out, 0, sizeof *out);
 
-    uint64_t nr = 0;
+    u64 nr = 0;
     {
         spinlock_interrupt_about_guard g(g_bdev_table_lock);
         for (auto it = g_bdev_list.begin(); it != g_bdev_list.end(); ++it) ++nr;
     }
 
-    out->f_type    = static_cast<int64_t>(sb->s_magic);
+    out->f_type    = static_cast<i64>(sb->s_magic);
     out->f_bsize   = 4096;
     out->f_frsize  = 4096;
     out->f_blocks  = nr;
@@ -132,11 +132,11 @@ int bdevfs_statfs(superblock_t* sb, sparrow_statfs* out)
     out->f_bavail  = 0;
     out->f_files   = nr;
     out->f_ffree   = 0;
-    out->f_fsid.val[0] = static_cast<int32_t>(static_cast<uint32_t>(sb->s_dev));
+    out->f_fsid.val[0] = static_cast<i32>(static_cast<u32>(sb->s_dev));
     out->f_fsid.val[1] =
-        static_cast<int32_t>(static_cast<uint32_t>(sb->s_dev >> 32));
-    out->f_namelen = static_cast<int64_t>(sb->s_max_name_len);
-    out->f_flags   = static_cast<int64_t>(sb->s_flags);
+        static_cast<i32>(static_cast<u32>(sb->s_dev >> 32));
+    out->f_namelen = static_cast<i64>(sb->s_max_name_len);
+    out->f_flags   = static_cast<i64>(sb->s_flags);
     return 0;
 }
 
@@ -187,7 +187,7 @@ void bdev_stats_note_cache_miss()     { counter_inc(g_bdev_counters.cache_misses
 void bdev_stats_note_readpage_request(){ counter_inc(g_bdev_counters.readpage_requests); }
 void bdev_stats_note_readpage_error() { counter_inc(g_bdev_counters.readpage_failures); }
 void bdev_stats_note_writeback_attempt(){ counter_inc(g_bdev_counters.writeback_attempts); }
-void bdev_stats_note_writeback_success(uint64_t bytes)
+void bdev_stats_note_writeback_success(u64 bytes)
 {
     counter_inc(g_bdev_counters.writeback_pages);
     counter_add(g_bdev_counters.writeback_bytes, bytes);
@@ -222,7 +222,7 @@ void bdev_get_stats(bdev_stats_t* out)
     if (out == nullptr) return;
     *out = bdev_stats_t{};
 
-    uint32_t nr = 0;
+    u32 nr = 0;
     {
         spinlock_interrupt_about_guard g(g_bdev_table_lock);
         for (auto it = g_bdev_list.begin(); it != g_bdev_list.end(); ++it) ++nr;
@@ -231,11 +231,11 @@ void bdev_get_stats(bdev_stats_t* out)
 
     /* 当前 dirty chunk 统计：锁内只取 inode 引用快照，锁外逐个扫 host.lock；
      * 绝不把表锁与 host.lock 嵌套。 */
-    uint64_t dirty = 0;
+    u64 dirty = 0;
     if (nr != 0) {
         inode_t** arr = new inode_t*[nr];
         if (arr != nullptr) {
-            uint32_t got = 0;
+            u32 got = 0;
             {
                 spinlock_interrupt_about_guard g(g_bdev_table_lock);
                 for (auto it = g_bdev_list.begin();
@@ -246,16 +246,16 @@ void bdev_get_stats(bdev_stats_t* out)
                     arr[got++] = ino;
                 }
             }
-            for (uint32_t i = 0; i < got; ++i) {
+            for (u32 i = 0; i < got; ++i) {
                 inode_t* ino = arr[i];
                 spinlock_interrupt_about_guard hg(ino->host.lock);
                 content_host_tree(&ino->host)->pages.for_each(
-                    [&](uint64_t, chunk& c) {
+                    [&](u64, chunk& c) {
                         if (c.has_flag(ummu::chunk_flags::kDirty)) ++dirty;
                         return true;
                     });
             }
-            for (uint32_t i = 0; i < got; ++i) vfs_inode_put(arr[i]);
+            for (u32 i = 0; i < got; ++i) vfs_inode_put(arr[i]);
             delete[] arr;
         }
     }
@@ -281,35 +281,35 @@ void bdev_get_stats(bdev_stats_t* out)
 
 namespace {
 
-int bdev_register_impl(kblk::gendisk* disk, uint64_t start_lba,
-                          uint64_t nr_lbas, const char* name,
-                          const bdev_pin_ops* pin_ops, uint32_t* out_rdev)
+int bdev_register_impl(kblk::gendisk* disk, u64 start_lba,
+                          u64 nr_lbas, const char* name,
+                          const bdev_pin_ops* pin_ops, u32* out_rdev)
 {
     if (disk == nullptr || name == nullptr || name[0] == '\0') {
         return -EINVAL;
     }
 
-    uint32_t nlen = 0;
+    u32 nlen = 0;
     while (nlen < BDEV_NAME_MAX && name[nlen] != '\0') ++nlen;
     if (nlen == 0 || nlen >= BDEV_NAME_MAX) {
         return -EINVAL;
     }
 
-    const uint32_t lbs = disk->get_limits().logical_block_size;
+    const u32 lbs = disk->get_limits().logical_block_size;
     if (lbs == 0 || lbs > 4096u || (4096u % lbs) != 0u) {
         /* B-R11：4K 页缓存要求 LBS 整除 4K 且 <=4K；8K/3K/0 一律拒绝。 */
         return -EOPNOTSUPP;
     }
 
-    const uint64_t disk_lbas = disk->capacity_lbas();
+    const u64 disk_lbas = disk->capacity_lbas();
     if (disk_lbas == 0 || nr_lbas == 0 || start_lba > disk_lbas ||
         nr_lbas > disk_lbas - start_lba) {
         return -EINVAL;
     }
-    if (nr_lbas > (UINT64_MAX / static_cast<uint64_t>(lbs))) {
+    if (nr_lbas > (UINT64_MAX / static_cast<u64>(lbs))) {
         return -EINVAL;
     }
-    const uint64_t cap_bytes = nr_lbas * static_cast<uint64_t>(lbs);
+    const u64 cap_bytes = nr_lbas * static_cast<u64>(lbs);
 
     /* 注意（research R7.3 / 阶段 4）：/dev 整盘与 GPT 分区 entry 天然窗口重叠，
      * 因此 bdev_register 只是节点发现条目，**不**向 gendisk 区间登记树写 claim；
@@ -331,7 +331,7 @@ int bdev_register_impl(kblk::gendisk* disk, uint64_t start_lba,
     bdev_entry_t* e = new bdev_entry_t{};
     if (e == nullptr) return -ENOMEM;
 
-    for (uint32_t i = 0; i <= nlen; ++i) e->name[i] = name[i];
+    for (u32 i = 0; i <= nlen; ++i) e->name[i] = name[i];
     e->disk = disk;
     e->lbs = lbs;
     e->capacity_bytes = cap_bytes;
@@ -346,9 +346,9 @@ int bdev_register_impl(kblk::gendisk* disk, uint64_t start_lba,
     }
 
     /* minor 单调分配（原子 CAS；只增不回收；耗尽后失败且无残留）。 */
-    uint32_t minor = 0;
+    u32 minor = 0;
     for (;;) {
-        uint32_t cur = __atomic_load_n(&g_bdev_minor_next, __ATOMIC_ACQUIRE);
+        u32 cur = __atomic_load_n(&g_bdev_minor_next, __ATOMIC_ACQUIRE);
         if (cur > BDEV_MINOR_MASK) {
             delete e;
             return -ENOSPC;
@@ -373,8 +373,8 @@ int bdev_register_impl(kblk::gendisk* disk, uint64_t start_lba,
     bi->entry = e;
     e->bdev_inode = ino;
 
-    ino->i_ino     = static_cast<uint64_t>(minor) + 1ull; /* 0 留给未分配 */
-    ino->i_mode    = static_cast<uint32_t>(S_IFBLK) | BDEV_INODE_DEFAULT_PERM;
+    ino->i_ino     = static_cast<u64>(minor) + 1ull; /* 0 留给未分配 */
+    ino->i_mode    = static_cast<u32>(S_IFBLK) | BDEV_INODE_DEFAULT_PERM;
     ino->i_uid     = 0;
     ino->i_gid     = 0;
     ino->i_rdev    = e->rdev;
@@ -390,7 +390,7 @@ int bdev_register_impl(kblk::gendisk* disk, uint64_t start_lba,
     ino->host.klass = CONTENT_BLOCK;
     ino->host.ops   = bdev_host_ops();
     ino->host.window_size = 0;
-    ino->tree.klass = static_cast<uint8_t>(CONTENT_BLOCK);
+    ino->tree.klass = static_cast<u8>(CONTENT_BLOCK);
     ino->tree.host  = &ino->host;
     /* 文件背衬（bdev 页缓存）→ writeback_drop；publish 前定值。 */
     ino->tree.reclaim_policy = CONTENT_RECLAIM_WRITEBACK_DROP;
@@ -462,7 +462,7 @@ int bdev_register_impl(kblk::gendisk* disk, uint64_t start_lba,
 } // namespace
 
 int bdev_register(kblk::gendisk* disk, const char* name,
-                     const bdev_pin_ops* pin_ops, uint32_t* out_rdev)
+                     const bdev_pin_ops* pin_ops, u32* out_rdev)
 {
     if (out_rdev != nullptr) *out_rdev = 0;
     if (disk == nullptr) return -EINVAL;
@@ -470,29 +470,29 @@ int bdev_register(kblk::gendisk* disk, const char* name,
                               out_rdev);
 }
 
-int bdev_register(kblk::gendisk* disk, const char* name, uint32_t* out_rdev)
+int bdev_register(kblk::gendisk* disk, const char* name, u32* out_rdev)
 {
     return bdev_register(disk, name, nullptr, out_rdev);
 }
 
-int bdev_register_window(kblk::gendisk* disk, uint64_t start_lba,
-                            uint64_t nr_lbas, const char* name,
-                            const bdev_pin_ops* pin_ops, uint32_t* out_rdev)
+int bdev_register_window(kblk::gendisk* disk, u64 start_lba,
+                            u64 nr_lbas, const char* name,
+                            const bdev_pin_ops* pin_ops, u32* out_rdev)
 {
     if (out_rdev != nullptr) *out_rdev = 0;
     return bdev_register_impl(disk, start_lba, nr_lbas, name, pin_ops,
                               out_rdev);
 }
 
-int bdev_register_window(kblk::gendisk* disk, uint64_t start_lba,
-                            uint64_t nr_lbas, const char* name,
-                            uint32_t* out_rdev)
+int bdev_register_window(kblk::gendisk* disk, u64 start_lba,
+                            u64 nr_lbas, const char* name,
+                            u32* out_rdev)
 {
     return bdev_register_window(disk, start_lba, nr_lbas, name, nullptr,
                                 out_rdev);
 }
 
-int bdev_unregister(uint32_t rdev)
+int bdev_unregister(u32 rdev)
 {
     bdev_entry_t* e = nullptr;
     {
@@ -529,7 +529,7 @@ int bdev_unregister(uint32_t rdev)
             if (host_refcount_load(&ino->host) != 1ull) busy = true;
             if (!busy) {
                 content_host_tree(&ino->host)->pages.for_each(
-                    [&](uint64_t, chunk& c) {
+                    [&](u64, chunk& c) {
                         if (c.has_flag(ummu::chunk_flags::kDirty)) {
                             busy = true;
                             return false;
@@ -593,7 +593,7 @@ int bdev_unregister_disk(kblk::gendisk* disk)
 {
     if (disk == nullptr) return -static_cast<int>(EINVAL);
 
-    uint32_t n = 0;
+    u32 n = 0;
     {
         spinlock_interrupt_about_guard g(g_bdev_table_lock);
         for (auto it = g_bdev_list.begin(); it != g_bdev_list.end(); ++it) {
@@ -602,9 +602,9 @@ int bdev_unregister_disk(kblk::gendisk* disk)
     }
     if (n == 0) return 0;
 
-    uint32_t* rdevs = new uint32_t[n];
+    u32* rdevs = new u32[n];
     if (rdevs == nullptr) return -static_cast<int>(ENOMEM);
-    uint32_t got = 0;
+    u32 got = 0;
     {
         spinlock_interrupt_about_guard g(g_bdev_table_lock);
         for (auto it = g_bdev_list.begin();
@@ -614,7 +614,7 @@ int bdev_unregister_disk(kblk::gendisk* disk)
     }
 
     int first_err = 0;
-    for (uint32_t i = 0; i < got; ++i) {
+    for (u32 i = 0; i < got; ++i) {
         const int rc = bdev_unregister(rdevs[i]);
         if (rc != 0 && first_err == 0) first_err = rc;
     }
@@ -624,7 +624,7 @@ int bdev_unregister_disk(kblk::gendisk* disk)
 
 /* ══════════════════════════ 查找 / 打开 ════════════════════════════ */
 
-int bdev_lookup_inode(uint32_t rdev, inode_t** out)
+int bdev_lookup_inode(u32 rdev, inode_t** out)
 {
     if (out == nullptr) return -static_cast<int>(EINVAL);
     *out = nullptr;
@@ -649,7 +649,7 @@ int bdev_lookup_inode(uint32_t rdev, inode_t** out)
     return 0;
 }
 
-int bdev_open_node(inode_t* node_inode, uint32_t flags, file_t** out)
+int bdev_open_node(inode_t* node_inode, u32 flags, file_t** out)
 {
     if (out == nullptr) return -static_cast<int>(EINVAL);
     *out = nullptr;
@@ -657,7 +657,7 @@ int bdev_open_node(inode_t* node_inode, uint32_t flags, file_t** out)
     if ((flags & O_TRUNC) != 0) return -static_cast<int>(EINVAL);
 
     inode_t* bino = nullptr;
-    const uint32_t rdev = node_inode->i_rdev;
+    const u32 rdev = node_inode->i_rdev;
     if (bdev_lookup_inode(rdev, &bino) != 0 || bino == nullptr) {
         return -static_cast<int>(ENODEV);
     }
@@ -674,9 +674,9 @@ int bdev_open_node(inode_t* node_inode, uint32_t flags, file_t** out)
 
 /* ══════════════════════════ 导出 gendisk 链 ═════════════════════════ */
 
-uint32_t bdev_exported_disk_count()
+u32 bdev_exported_disk_count()
 {
-    uint32_t n = 0;
+    u32 n = 0;
     spinlock_interrupt_about_guard g(g_bdev_table_lock);
     for (auto it = g_exported_disks.begin(); it != g_exported_disks.end(); ++it) {
         ++n;
@@ -684,10 +684,10 @@ uint32_t bdev_exported_disk_count()
     return n;
 }
 
-uint32_t bdev_snapshot_exported_disks(kblk::gendisk** out, uint32_t cap)
+u32 bdev_snapshot_exported_disks(kblk::gendisk** out, u32 cap)
 {
     if (out == nullptr || cap == 0) return 0;
-    uint32_t n = 0;
+    u32 n = 0;
     spinlock_interrupt_about_guard g(g_bdev_table_lock);
     for (auto it = g_exported_disks.begin();
          it != g_exported_disks.end() && n < cap; ++it) {

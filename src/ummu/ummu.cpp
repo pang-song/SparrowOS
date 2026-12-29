@@ -34,7 +34,7 @@
 #include "ummu/ensure.h"
 #include "ummu/swap.hpp"   /* swap_decode_area（0.2.3 swapoff 冻结查询前解 area） */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <cerrno>
 
 #include "memory/FreePagesAllocator.h"
@@ -55,15 +55,15 @@ extern "C" int swap_engine_swapout_sync(chunk* c, content_host_t* h,
 /* 阶段6：调用方已原子拿好 kOnDma latch 的 latched 两阶段入口（失败负责清
  * latch + 唤醒 page_wait；成功由引擎提交/还槽/放帧）。 */
 extern "C" int swap_engine_swapin_latched_sync(chunk* c, content_host_t* h,
-                                               page_state_t ps, uint32_t gen)
+                                               page_state_t ps, u32 gen)
     __attribute__((weak));
 extern "C" int swap_engine_swapout_latched_sync(chunk* c, content_host_t* h,
-                                                page_state_t ps, uint32_t gen)
+                                                page_state_t ps, u32 gen)
     __attribute__((weak));
 /* 0.2.3 swapoff 冻结查询桥：返回 0 时 *out_swapping 表示该 area 是否正在
  * swapoff（两次短叶锁 global→storage，互不嵌套）；宿主单测未链接 swap.cpp 时
  * 弱符号解析为 nullptr → 视为未冻结，保持既有行为。 */
-extern "C" int swap_engine_area_swapping_off(uint8_t area_id, bool* out_swapping)
+extern "C" int swap_engine_area_swapping_off(u8 area_id, bool* out_swapping)
     __attribute__((weak));
 
 #include "user/user_obs.h"   /* anon 页观测账本（每进程 mem_obs） */
@@ -103,9 +103,9 @@ namespace {
 bool g_ummu_ready = false;
 
 /* ── 0.2.3 阶段6 R1：全局单调 bind_id（0 保留；vm.lock 写临界区内分配）── */
-uint64_t g_next_bind_id = 1;
+u64 g_next_bind_id = 1;
 
-inline uint64_t bind_id_next()
+inline u64 bind_id_next()
 {
     return __atomic_fetch_add(&g_next_bind_id, 1ull, __ATOMIC_RELAXED);
 }
@@ -113,12 +113,12 @@ inline uint64_t bind_id_next()
 /* 前向声明：定义在文件后段 unmap/snapshot 辅助区（同一匿名命名空间）。 */
 bool chunk_matches_unmap_filter(const chunk& c,
                                 ummu_unmap_chunk_filter_t filter);
-bool rmap_binding_version_ok_locked(content_host_t* host, uint64_t bind_id,
-                                    uint64_t vbase, uint64_t bytes,
-                                    uint64_t host_off);
+bool rmap_binding_version_ok_locked(content_host_t* host, u64 bind_id,
+                                    u64 vbase, u64 bytes,
+                                    u64 host_off);
 int unmap_range_filtered_impl(content_host_t* host,
-                              uint64_t host_off_start,
-                              uint64_t host_off_end,
+                              u64 host_off_start,
+                              u64 host_off_end,
                               ummu_unmap_chunk_filter_t filter,
                               ummu_unmap_result* res,
                               bool* out_version_changed);
@@ -164,7 +164,7 @@ bool host_ref(content_host_t* h)
     spinlock_interrupt_about_guard g(h->lock);
     if (h->dying) return false;
     /* 统一计数可能被 VFS 侧（INODE/BLOCK）原子增减，这里一律用原子操作。 */
-    const uint64_t cur = __atomic_load_n(h->refcount, __ATOMIC_ACQUIRE);
+    const u64 cur = __atomic_load_n(h->refcount, __ATOMIC_ACQUIRE);
     if (cur == UINT64_MAX) return false;
     /* S4 refcount 0↔回升窗口：ANON/PRIVATE 宿主 refcount==0 表示已进入
      * release 尾声，禁止重新借尸还魂；INODE/BLOCK 宿主 0 是正常活态（由
@@ -231,7 +231,7 @@ void pure_mem_release(content_host_t* h)
     if (h == nullptr) return;
     pure_mem_t* proxy = host_as_pure_mem(h);
 
-    uint64_t freed_pages = 0;
+    u64 freed_pages = 0;
     content_tree& tree = proxy->tree;
 
     {
@@ -242,17 +242,17 @@ void pure_mem_release(content_host_t* h)
             !proxy->host.rmap.empty()) return;
     }
 
-    constexpr uint32_t kBatch = 32;
+    constexpr u32 kBatch = 32;
     for (;;) {
         chunk* detached[kBatch];
-        uint64_t keys[kBatch];
-        uint32_t n = 0;
+        u64 keys[kBatch];
+        u32 n = 0;
         bool saw_busy = false;
 
         {
             spinlock_interrupt_about_guard g(proxy->host.lock);
             /* XArray for_each 期间禁止 erase：先按 key 收集，再逐条摘除。 */
-            tree.pages.for_each([&](uint64_t off, chunk& c) {
+            tree.pages.for_each([&](u64 off, chunk& c) {
                 if (n >= kBatch) return false;
                 if (chunk_is_busy(c)) {
                     saw_busy = true;
@@ -263,13 +263,13 @@ void pure_mem_release(content_host_t* h)
                 ++n;
                 return true;
             });
-            for (uint32_t i = 0; i < n; ++i) {
+            for (u32 i = 0; i < n; ++i) {
                 chunk* old = tree.pages.erase(keys[i]);
                 detached[i] = old;
             }
         }
 
-        for (uint32_t i = 0; i < n; ++i) {
+        for (u32 i = 0; i < n; ++i) {
             chunk* c = detached[i];
             if (c == nullptr) continue;
             ummu_chunk_release_info info{};
@@ -307,11 +307,11 @@ void pure_mem_release(content_host_t* h)
         }
 
         /* 只剩在途 chunk：找 offset 在锁外等待（线程态 IF=1）。 */
-        uint64_t busy_off = 0;
+        u64 busy_off = 0;
         bool has_busy = false;
         {
             spinlock_interrupt_about_guard g(proxy->host.lock);
-            tree.pages.for_each([&](uint64_t off, chunk& c) {
+            tree.pages.for_each([&](u64 off, chunk& c) {
                 if (chunk_is_busy(c)) {
                     busy_off = off;
                     has_busy = true;
@@ -342,14 +342,14 @@ void pure_mem_release(content_host_t* h)
 }
 
 /* pure_mem_t 的窗口范围校验：溢出安全地判断 [off, off+len) ⊆ [0, window_size]。 */
-bool pure_mem_range_ok(content_host_t* h, uint64_t off, uint64_t len)
+bool pure_mem_range_ok(content_host_t* h, u64 off, u64 len)
 {
     if (h == nullptr) return false;
     return off <= h->window_size && len <= h->window_size - off;
 }
 
 /* rmap 窗口 [off, off+bytes) 是否覆盖 chunk 偏移。调用方持 host.lock。 */
-bool proxy_rmap_covers(content_host_t* host, uint64_t off)
+bool proxy_rmap_covers(content_host_t* host, u64 off)
 {
     for (auto it = host->rmap.begin(); it != host->rmap.end(); ++it) {
         const binding_t& n = *it;
@@ -364,33 +364,33 @@ bool proxy_rmap_covers(content_host_t* host, uint64_t off)
  * 回退到逐条 proxy_rmap_covers（保护正确性，不静默漏判）。窗口按
  * [host_off, host_off+bytes) 语义，与 binding 校验一致无回绕。 */
 struct sweep_cover_t {
-    uint64_t lo;
-    uint64_t hi;
+    u64 lo;
+    u64 hi;
 };
-constexpr uint32_t kMaxSweepCover = 32;
+constexpr u32 kMaxSweepCover = 32;
 
 bool sweep_cover_locked(content_host_t* host,
-                        sweep_cover_t* out, uint32_t* out_n)
+                        sweep_cover_t* out, u32* out_n)
 {
-    uint32_t n = 0;
+    u32 n = 0;
     for (auto it = host->rmap.begin(); it != host->rmap.end(); ++it) {
         const binding_t& b = *it;
         if (b.bytes == 0) continue;
-        const uint64_t lo = b.host_off;
-        uint64_t hi = lo + b.bytes;
+        const u64 lo = b.host_off;
+        u64 hi = lo + b.bytes;
         if (hi < lo) hi = UINT64_MAX;   /* 饱和兜底（绑定校验已排除回绕） */
 
-        uint32_t i = 0;
+        u32 i = 0;
         while (i < n && out[i].hi < lo) ++i;
         if (i < n) {
             if (lo < out[i].lo) out[i].lo = lo;
             if (hi > out[i].hi) out[i].hi = hi;
-            uint32_t j = i + 1;
+            u32 j = i + 1;
             while (j < n && out[j].lo <= out[i].hi) {
                 if (out[j].hi > out[i].hi) out[i].hi = out[j].hi;
                 ++j;
             }
-            for (uint32_t k = j; k < n; ++k) out[i + 1 + (k - j)] = out[k];
+            for (u32 k = j; k < n; ++k) out[i + 1 + (k - j)] = out[k];
             n -= (j - i - 1);
             continue;
         }
@@ -403,9 +403,9 @@ bool sweep_cover_locked(content_host_t* host,
     return true;
 }
 
-bool sweep_cover_contains(const sweep_cover_t* covers, uint32_t n, uint64_t off)
+bool sweep_cover_contains(const sweep_cover_t* covers, u32 n, u64 off)
 {
-    for (uint32_t i = 0; i < n; ++i) {
+    for (u32 i = 0; i < n; ++i) {
         if (off < covers[i].lo) return false;
         if (off < covers[i].hi) return true;
     }
@@ -433,9 +433,9 @@ bool sweep_cover_contains(const sweep_cover_t* covers, uint32_t n, uint64_t off)
 
 namespace {
 
-constexpr uint32_t kTreeRegistryDefaultShards = 64;
-constexpr uint32_t kTreeRegistryMaxShards     = 4096;
-constexpr uint32_t kTreeRegistryRetreatTries  = 4;
+constexpr u32 kTreeRegistryDefaultShards = 64;
+constexpr u32 kTreeRegistryMaxShards     = 4096;
+constexpr u32 kTreeRegistryRetreatTries  = 4;
 
 struct tree_registry_bucket {
     content_tree*     head = nullptr;
@@ -444,12 +444,12 @@ struct tree_registry_bucket {
 
 /* .bss：桶数组本体在 kernel_start 才 new 出来，这里只存发布指针与配置。 */
 tree_registry_bucket* g_tree_registry        = nullptr;
-uint32_t              g_tree_registry_shards = 0;
-uint32_t              g_tree_registry_mask   = 0;
-uint64_t              g_tree_registry_rng    = 0;
+u32              g_tree_registry_shards = 0;
+u32              g_tree_registry_mask   = 0;
+u64              g_tree_registry_rng    = 0;
 spinlock_cpp_t        g_registry_init_lock;
 
-uint32_t tree_registry_round_pow2(uint32_t n)
+u32 tree_registry_round_pow2(u32 n)
 {
     if (n <= 1) return 1;
     n |= n >> 1;  n |= n >> 2;  n |= n >> 4;
@@ -457,23 +457,23 @@ uint32_t tree_registry_round_pow2(uint32_t n)
     return n + 1;   /* n < 2^32，不会回绕 */
 }
 
-uint64_t tree_registry_seed()
+u64 tree_registry_seed()
 {
-    uint32_t lo = 0, hi = 0;
+    u32 lo = 0, hi = 0;
     asm volatile("rdtsc" : "=a"(lo), "=d"(hi) :: "memory");
-    return (static_cast<uint64_t>(hi) << 32) | lo;
+    return (static_cast<u64>(hi) << 32) | lo;
 }
 
 /* splitmix64：fetch_add 返回旧状态，每个调用者拿到不同序列；再和对象地址
  * 混一次，抵消 kemalloc 地址复用时“总落在同一个桶”的倾向。 */
-uint64_t tree_registry_rand(content_tree* t)
+u64 tree_registry_rand(content_tree* t)
 {
-    uint64_t s = __atomic_fetch_add(&g_tree_registry_rng,
+    u64 s = __atomic_fetch_add(&g_tree_registry_rng,
                                     0x9E3779B97F4A7C15ull, __ATOMIC_RELAXED);
     s = (s ^ (s >> 30)) * 0xBF58476D1CE4E5B9ull;
     s = (s ^ (s >> 27)) * 0x94D049BB133111EBull;
     s ^= s >> 31;
-    s ^= reinterpret_cast<uint64_t>(t) * 0x9E3779B97F4A7C15ull;
+    s ^= reinterpret_cast<u64>(t) * 0x9E3779B97F4A7C15ull;
     return s;
 }
 
@@ -492,13 +492,13 @@ bool tree_registry_add(content_tree* t)
         __atomic_load_n(&g_tree_registry, __ATOMIC_ACQUIRE);
     if (arr == nullptr) return false;
 
-    const uint32_t mask  = g_tree_registry_mask;
-    const uint32_t start = static_cast<uint32_t>(tree_registry_rand(t)) & mask;
+    const u32 mask  = g_tree_registry_mask;
+    const u32 start = static_cast<u32>(tree_registry_rand(t)) & mask;
 
     /* 随机起点 + try_lock：撞上忙桶就退让到下一个桶（不排队等它）。
      * 有限次都忙说明并发/桶数不匹配，再回起始桶阻塞等待，保证前进。 */
-    for (uint32_t i = 0; i < kTreeRegistryRetreatTries; ++i) {
-        const uint32_t b = (start + i) & mask;
+    for (u32 i = 0; i < kTreeRegistryRetreatTries; ++i) {
+        const u32 b = (start + i) & mask;
         spintrylock_try_interrupt_about_guard g(&arr[b].lock);
         if (!g.is_locked()) continue;   /* 退让：这一轮不占，试下一个桶 */
         tree_registry_link_locked(arr[b], t);
@@ -519,8 +519,8 @@ void tree_registry_remove(content_tree* t)
         __atomic_load_n(&g_tree_registry, __ATOMIC_ACQUIRE);
     if (arr == nullptr) return;
 
-    const uint32_t mask = g_tree_registry_mask;
-    const uint32_t b    = t->reg_bucket & mask;
+    const u32 mask = g_tree_registry_mask;
+    const u32 b    = t->reg_bucket & mask;
     spintrylock_spin_interrupt_about_guard g(arr[b].lock);
 
     content_tree** pp = &arr[b].head;
@@ -549,7 +549,7 @@ bool tree_registry_ready()
 
 /* anon 预取 order 上限：默认 3（32 KiB，content_tree_draft §3.2 的目标粒度）。
  * 宿主单测可调 ummu_anon_max_order_set(0) 退回逐页分配（确定性语义）。 */
-uint8_t g_anon_max_order = 3;
+u8 g_anon_max_order = 3;
 
 /* ── pure_mem_t 的 chunk_load_or_found（纯匿名懒分配，§5.2）──
  *
@@ -563,7 +563,7 @@ uint8_t g_anon_max_order = 3;
  *
  * 返回值契约（host.h）：成功返回 0 且 *out 为已 pin 的 chunk；失败返回负
  * errno 且 *out = nullptr（-EINVAL 参数 / -EFAULT 未 backing / -ENOMEM 分配）。 */
-int pure_mem_chunk_load_or_found(content_host_t* h, uint64_t off,
+int pure_mem_chunk_load_or_found(content_host_t* h, u64 off,
                                 chunk** out)
 {
     if (out == nullptr) return -EINVAL;
@@ -612,15 +612,15 @@ int pure_mem_chunk_load_or_found(content_host_t* h, uint64_t off,
          *   · 物理：FPA exact 拿不到 2^order 连续页（碎片）。
          * base 取 off 按 bytes 对齐下取整，所以 chunk 一定覆盖 off；一次
          * #PF 把整块映射进去，块内后续页不再缺页。 */
-        const uint8_t max_order = g_anon_max_order;
+        const u8 max_order = g_anon_max_order;
         /* 窗口上界按页取整：binding.bytes 可能是页内尾巴（小 BSS / PT_LOAD 末段），
          * 不能因此拒绝整页映射。 */
-        const uint64_t win_pages_end =
+        const u64 win_pages_end =
             (h->window_size + 0xFFFull) & ~0xFFFull;
         bool retry_resolve = false;
         for (int o = static_cast<int>(max_order); o >= 0; --o) {
-            const uint64_t bytes = 4096ull << o;
-            const uint64_t base  = off & ~(bytes - 1);
+            const u64 bytes = 4096ull << o;
+            const u64 base  = off & ~(bytes - 1);
             if (base >= win_pages_end || bytes > win_pages_end - base) {
                 continue;   /* 尾部余量不足 */
             }
@@ -661,7 +661,7 @@ int pure_mem_chunk_load_or_found(content_host_t* h, uint64_t off,
                     /* chunk 记录独立分配；POD 值初始化即真构造。 */
                     chunk* c = new chunk{};
                     c->real_address  = page;
-                    c->set_order(static_cast<uint8_t>(o));
+                    c->set_order(static_cast<u8>(o));
                     c->set_state(ummu::chunk_state::resident);
                     c->add_flag(ummu::chunk_flags::kAccessed);
                     inserted = p->tree.pages.insert(base, c);
@@ -701,7 +701,7 @@ int pure_mem_chunk_load_or_found(content_host_t* h, uint64_t off,
     }
 }
 
-int pure_mem_mem_wiring(content_host_t* h, uint32_t budget_pages,
+int pure_mem_mem_wiring(content_host_t* h, u32 budget_pages,
                         content_mem_wiring_result* out)
 {
     return ummu_host_mem_wiring_common(h, budget_pages, out);
@@ -721,13 +721,13 @@ const content_host_ops g_pure_mem_ops = {
 
 /* ── 测试钩子：anon 预取 order 上限（默认 3 = 32 KiB）──
  * 只给宿主单测用；生产路径不调用。order=0 即旧的逐页行为。 */
-void ummu_anon_max_order_set(uint8_t order)
+void ummu_anon_max_order_set(u8 order)
 {
     if (order > 18) order = 18;
     __atomic_store_n(&g_anon_max_order, order, __ATOMIC_RELEASE);
 }
 
-uint8_t ummu_anon_max_order_get()
+u8 ummu_anon_max_order_get()
 {
     return __atomic_load_n(&g_anon_max_order, __ATOMIC_ACQUIRE);
 }
@@ -738,7 +738,7 @@ uint8_t ummu_anon_max_order_get()
  * 桶数组与每桶锁一次 `new[]` 分配；.bss 只留发布指针 / 分片数 / 掩码 / PRNG。
  * 首次建立时持 `g_registry_init_lock`（IF=0）；内部再调 kemalloc，属
  * LockDiscipline §3.4.1 受控例外（init lock > kemalloc，唯一方向）。 */
-int ummu_tree_registry_init(uint32_t shards)
+int ummu_tree_registry_init(u32 shards)
 {
     spinlock_interrupt_about_guard g(g_registry_init_lock);
     if (g_tree_registry != nullptr) return 0;
@@ -757,22 +757,22 @@ int ummu_tree_registry_init(uint32_t shards)
     return 0;
 }
 
-uint32_t ummu_tree_registry_count()
+u32 ummu_tree_registry_count()
 {
     tree_registry_bucket* arr =
         __atomic_load_n(&g_tree_registry, __ATOMIC_ACQUIRE);
     if (arr == nullptr) return 0;
 
-    const uint32_t shards = g_tree_registry_shards;
-    uint32_t n = 0;
-    for (uint32_t b = 0; b < shards; ++b) {
+    const u32 shards = g_tree_registry_shards;
+    u32 n = 0;
+    for (u32 b = 0; b < shards; ++b) {
         spintrylock_spin_interrupt_about_guard g(arr[b].lock);
         for (content_tree* t = arr[b].head; t != nullptr; t = t->reg_next) ++n;
     }
     return n;
 }
 
-uint32_t ummu_tree_registry_shards()
+u32 ummu_tree_registry_shards()
 {
     return __atomic_load_n(&g_tree_registry_shards, __ATOMIC_ACQUIRE);
 }
@@ -804,7 +804,7 @@ void ummu_tree_cursor_reset(ummu_tree_cursor* cur)
 }
 
 int ummu_tree_registry_scan(ummu_tree_cursor* cur, content_host_t** out_hosts,
-                            uint32_t cap, uint32_t* out_count,
+                            u32 cap, u32* out_count,
                             bool* out_rotation_done)
 {
     if (cur == nullptr || out_hosts == nullptr || out_count == nullptr ||
@@ -816,7 +816,7 @@ int ummu_tree_registry_scan(ummu_tree_cursor* cur, content_host_t** out_hosts,
 
     tree_registry_bucket* arr =
         __atomic_load_n(&g_tree_registry, __ATOMIC_ACQUIRE);
-    const uint32_t shards = __atomic_load_n(&g_tree_registry_shards,
+    const u32 shards = __atomic_load_n(&g_tree_registry_shards,
                                             __ATOMIC_ACQUIRE);
     if (arr == nullptr || shards == 0) {
         if (out_rotation_done != nullptr) *out_rotation_done = true;
@@ -830,9 +830,9 @@ int ummu_tree_registry_scan(ummu_tree_cursor* cur, content_host_t** out_hosts,
         cur->buckets_left = shards;
     }
 
-    uint32_t n = 0;
+    u32 n = 0;
     while (n < cap && cur->buckets_left > 0) {
-        const uint32_t b = cur->bucket;
+        const u32 b = cur->bucket;
         {
             spintrylock_spin_interrupt_about_guard g(arr[b].lock);
             content_tree* t = arr[b].head;
@@ -924,7 +924,7 @@ inline void retire_detached_borrowed(content_host_t* host, chunk* c)
  * 因 PD 边界裁剪二次进入时，重复写的已存在 PTE 不会被重复计数。
  *
  * map_count 溢出（uint32）在 4 KiB 粒度下需要 16 TiB 的同一页映射，暂不处理。 */
-void ummu_chunk_put(content_host_t* host, chunk* c, uint64_t pte_new)
+void ummu_chunk_put(content_host_t* host, chunk* c, u64 pte_new)
 {
     if (host == nullptr || c == nullptr) return;
     chunk* orphan = nullptr;
@@ -994,9 +994,9 @@ int ummu_chunk_map(const ummu_chunk_map_req* req,
  * cursor 只在返回的 chunk 之后（或跳过之后）前进；达到 cap 时停在下一个
  * RESIDENT 条目的基址，下一批从该偏移继续，不重不漏。 */
 int ummu_host_scan_resident(content_host_t* h,
-                            uint64_t off_lo, uint64_t off_hi,
-                            uint64_t* cursor,
-                            ummu_resident_snap* out, uint32_t cap)
+                            u64 off_lo, u64 off_hi,
+                            u64* cursor,
+                            ummu_resident_snap* out, u32 cap)
 {
     if (h == nullptr || cursor == nullptr || out == nullptr || cap == 0 ||
         off_lo > off_hi || (off_lo & 0xFFFull) != 0 ||
@@ -1006,7 +1006,7 @@ int ummu_host_scan_resident(content_host_t* h,
 
     spinlock_interrupt_about_guard g(h->lock);
 
-    uint64_t scan_from = *cursor;
+    u64 scan_from = *cursor;
     if (scan_from < off_lo) scan_from = off_lo;
     if (scan_from >= off_hi) {
         *cursor = off_hi;
@@ -1014,10 +1014,10 @@ int ummu_host_scan_resident(content_host_t* h,
     }
 
     content_tree* tree = content_host_tree(h);
-    uint32_t n = 0;
+    u32 n = 0;
     bool stopped_cap = false;
 
-    tree->pages.for_each_range(scan_from, off_hi - scan_from, [&](uint64_t off, chunk& c) {
+    tree->pages.for_each_range(scan_from, off_hi - scan_from, [&](u64 off, chunk& c) {
         if (stopped_cap) return false;
         if (off >= off_hi) return false;
         if (c.order() > 18) {
@@ -1025,8 +1025,8 @@ int ummu_host_scan_resident(content_host_t* h,
             *cursor = off_hi;
             return false;
         }
-        const uint64_t cbytes = 4096ull << c.order();
-        const uint64_t c_hi = (off > UINT64_MAX - cbytes)
+        const u64 cbytes = 4096ull << c.order();
+        const u64 c_hi = (off > UINT64_MAX - cbytes)
                                   ? UINT64_MAX
                                   : off + cbytes;
         if (c_hi <= scan_from) return true;
@@ -1043,13 +1043,13 @@ int ummu_host_scan_resident(content_host_t* h,
             out[n].bytes = cbytes;
             out[n].c     = &c;
             ++n;
-            uint64_t next = c_hi < off_hi ? c_hi : off_hi;
+            u64 next = c_hi < off_hi ? c_hi : off_hi;
             if (next > *cursor) *cursor = next;
             return true;
         }
 
         /* 非 RESIDENT（含 BORROWED / 洞外的 SWAPPED/FAULTING）：跳过并推进。 */
-        uint64_t next = c_hi < off_hi ? c_hi : off_hi;
+        u64 next = c_hi < off_hi ? c_hi : off_hi;
         if (next > *cursor) *cursor = next;
         return true;
     });
@@ -1067,34 +1067,34 @@ int ummu_host_scan_resident(content_host_t* h,
  * ════════════════════════════════════════════════════════════════════════ */
 namespace {
 
-constexpr uint64_t kDirtyScanPageSize = 4096ull;
-constexpr uint64_t kDirtyScanPageMask = kDirtyScanPageSize - 1;
-constexpr uint32_t kDirtyScanVpnBatch = 32;
+constexpr u64 kDirtyScanPageSize = 4096ull;
+constexpr u64 kDirtyScanPageMask = kDirtyScanPageSize - 1;
+constexpr u32 kDirtyScanVpnBatch = 32;
 
 struct dirty_binding_snap {
     AddressSpace* as = nullptr;
-    uint64_t bind_id = 0;
-    uint64_t vbase = 0;
-    uint64_t bytes = 0;
-    uint64_t host_off = 0;
-    uint64_t vpn = 0;
-    uint64_t npages = 0;
+    u64 bind_id = 0;
+    u64 vbase = 0;
+    u64 bytes = 0;
+    u64 host_off = 0;
+    u64 vpn = 0;
+    u64 npages = 0;
 };
 
-uint64_t dirty_align_up_sat(uint64_t v)
+u64 dirty_align_up_sat(u64 v)
 {
     if (v > UINT64_MAX - kDirtyScanPageMask) return UINT64_MAX;
     return (v + kDirtyScanPageMask) & ~kDirtyScanPageMask;
 }
 
-uint64_t dirty_add_sat(uint64_t a, uint64_t b)
+u64 dirty_add_sat(u64 a, u64 b)
 {
     return (a > UINT64_MAX - b) ? UINT64_MAX : a + b;
 }
 
 /* 计算 binding 与 [t_lo, t_hi) 在 host 页粒度的交集。调用方持 host.lock。 */
 bool dirty_binding_overlap(const binding_t& node,
-                           uint64_t t_lo, uint64_t t_hi,
+                           u64 t_lo, u64 t_hi,
                            dirty_binding_snap* out)
 {
     if (node.host == nullptr || node.owner_vm == nullptr) return false;
@@ -1102,22 +1102,22 @@ bool dirty_binding_overlap(const binding_t& node,
     if (as == nullptr) return false;
     if (node.bytes == 0) return false;
 
-    const uint64_t b_lo = node.host_off;
-    const uint64_t b_hi = dirty_align_up_sat(dirty_add_sat(node.host_off,
+    const u64 b_lo = node.host_off;
+    const u64 b_hi = dirty_align_up_sat(dirty_add_sat(node.host_off,
                                                            node.bytes));
-    const uint64_t lo = b_lo > t_lo ? b_lo : t_lo;
-    const uint64_t hi = b_hi < t_hi ? b_hi : t_hi;
+    const u64 lo = b_lo > t_lo ? b_lo : t_lo;
+    const u64 hi = b_hi < t_hi ? b_hi : t_hi;
     if (hi <= lo) return false;
 
-    const uint64_t va_lo = node.vbase + (lo - node.host_off);
-    uint64_t va_hi = node.vbase + (hi - node.host_off);
-    const uint64_t bind_va_end = dirty_add_sat(node.vbase, node.bytes);
+    const u64 va_lo = node.vbase + (lo - node.host_off);
+    u64 va_hi = node.vbase + (hi - node.host_off);
+    const u64 bind_va_end = dirty_add_sat(node.vbase, node.bytes);
     if (va_hi > bind_va_end) va_hi = bind_va_end;
     if (va_hi <= va_lo) return false;
     va_hi = dirty_align_up_sat(va_hi);
 
-    const uint64_t start_vpn = va_lo >> 12;
-    const uint64_t end_vpn = va_hi >> 12;
+    const u64 start_vpn = va_lo >> 12;
+    const u64 end_vpn = va_hi >> 12;
     if (end_vpn <= start_vpn) return false;
 
     out->as = as;
@@ -1130,23 +1130,23 @@ bool dirty_binding_overlap(const binding_t& node,
     return true;
 }
 
-constexpr uint32_t kDirtyBindBatch = 16;
+constexpr u32 kDirtyBindBatch = 16;
 
 /* 调用方持 host.lock：以 bind_id 升序游标（> *cursor）收集最多 cap 个
  * 与区间相交的 binding；成功输出者已 as_try_get_reclaim 保活（dying 跳过）。
  * 零分配。 */
-uint32_t dirty_bind_collect_locked(content_host_t* host,
-                                   uint64_t t_lo, uint64_t t_hi,
-                                   uint64_t* cursor,
-                                   dirty_binding_snap* out, uint32_t cap)
+u32 dirty_bind_collect_locked(content_host_t* host,
+                                   u64 t_lo, u64 t_hi,
+                                   u64* cursor,
+                                   dirty_binding_snap* out, u32 cap)
 {
     if (host == nullptr || t_lo >= t_hi || cursor == nullptr) return 0;
-    uint32_t n = 0;
-    uint64_t last = *cursor;
+    u32 n = 0;
+    u64 last = *cursor;
     for (;;) {
         if (n >= cap) break;
         const binding_t* best = nullptr;
-        uint64_t best_id = UINT64_MAX;
+        u64 best_id = UINT64_MAX;
         for (auto it = host->rmap.begin(); it != host->rmap.end(); ++it) {
             const binding_t& b = *it;
             if (b.host != host || b.bind_id <= last || b.bind_id == 0) continue;
@@ -1169,7 +1169,7 @@ uint32_t dirty_bind_collect_locked(content_host_t* host,
 
 /* 回 host.lock：复核 binding 版本后按 host 偏移找覆盖该页的 RESIDENT/非
  * BORROWED chunk 置 kDirty。 */
-void dirty_mark_chunk_at(content_host_t* host, uint64_t off,
+void dirty_mark_chunk_at(content_host_t* host, u64 off,
                          const dirty_binding_snap& snap)
 {
     if (host == nullptr) return;
@@ -1179,12 +1179,12 @@ void dirty_mark_chunk_at(content_host_t* host, uint64_t off,
         return;
     }
     content_tree* tree = content_host_tree(host);
-    uint64_t found_off = 0;
+    u64 found_off = 0;
     chunk* c = tree->pages.find_with_key(off, &found_off);
     if (c == nullptr) return;
     if (c->state() != ummu::chunk_state::resident || c->real_address == 0) return;
     if (c->order() > 18) return;
-    const uint64_t cbytes = kDirtyScanPageSize << c->order();
+    const u64 cbytes = kDirtyScanPageSize << c->order();
     if (off < found_off || off - found_off >= cbytes) return;
     ummu::chunk_account::mark_dirty(c);
 }
@@ -1192,21 +1192,21 @@ void dirty_mark_chunk_at(content_host_t* host, uint64_t off,
 } // namespace
 
 int ummu_mark_dirty_from_ptes(content_host_t* host,
-                              uint64_t off_lo, uint64_t off_hi)
+                              u64 off_lo, u64 off_hi)
 {
     if (host == nullptr) return -EINVAL;
     if (off_lo >= off_hi) return 0;
-    const uint64_t t_lo = off_lo & ~kDirtyScanPageMask;
-    const uint64_t t_hi = (off_hi == UINT64_MAX)
+    const u64 t_lo = off_lo & ~kDirtyScanPageMask;
+    const u64 t_hi = (off_hi == UINT64_MAX)
                               ? UINT64_MAX
                               : dirty_align_up_sat(off_hi);
     if (t_lo >= t_hi) return 0;
 
     bool failed = false;
-    uint64_t bind_cursor = 0;
+    u64 bind_cursor = 0;
     for (;;) {
         dirty_binding_snap snaps[kDirtyBindBatch];
-        uint32_t nsnaps = 0;
+        u32 nsnaps = 0;
         {
             spinlock_interrupt_about_guard g(host->lock);
             nsnaps = dirty_bind_collect_locked(host, t_lo, t_hi, &bind_cursor,
@@ -1214,24 +1214,24 @@ int ummu_mark_dirty_from_ptes(content_host_t* host,
         }
         if (nsnaps == 0) break;
 
-        for (uint32_t i = 0; i < nsnaps; ++i) {
+        for (u32 i = 0; i < nsnaps; ++i) {
             const dirty_binding_snap& s = snaps[i];
             if (s.as == nullptr || s.npages == 0) continue;
-            uint64_t vpns[kDirtyScanVpnBatch];
-            uint64_t cursor = s.vpn;
-            const uint64_t end_vpn = s.vpn + s.npages;
+            u64 vpns[kDirtyScanVpnBatch];
+            u64 cursor = s.vpn;
+            const u64 end_vpn = s.vpn + s.npages;
             for (;;) {
-                uint32_t got = 0;
-                const uint64_t before = cursor;
+                u32 got = 0;
+                const u64 before = cursor;
                 int sk = s.as->scan_clear_pte_dirty(
                     s.vpn, s.npages, vpns, kDirtyScanVpnBatch, &cursor, &got);
                 const bool scan_err = sk < 0;
                 if (scan_err) failed = true;
-                for (uint32_t j = 0; j < got; ++j) {
-                    const uint64_t vpn = vpns[j];
-                    const uint64_t va = vpn << 12;
+                for (u32 j = 0; j < got; ++j) {
+                    const u64 vpn = vpns[j];
+                    const u64 va = vpn << 12;
                     if (va < s.vbase) continue;
-                    const uint64_t off = s.host_off + (va - s.vbase);
+                    const u64 off = s.host_off + (va - s.vbase);
                     dirty_mark_chunk_at(host, off, s);
                 }
                 if (scan_err) break;
@@ -1252,33 +1252,33 @@ int ummu_mark_dirty_from_ptes(content_host_t* host,
  * ════════════════════════════════════════════════════════════════════════ */
 namespace {
 
-constexpr uint64_t kAdScanPageSize = 4096ull;
-constexpr uint64_t kAdScanPageMask = kAdScanPageSize - 1;
-constexpr uint32_t kAdBindBatch = 16;
-constexpr uint32_t kAdVpnBatch  = 32;
+constexpr u64 kAdScanPageSize = 4096ull;
+constexpr u64 kAdScanPageMask = kAdScanPageSize - 1;
+constexpr u32 kAdBindBatch = 16;
+constexpr u32 kAdVpnBatch  = 32;
 
 struct ad_binding_snap {
     AddressSpace* as = nullptr;
-    uint64_t bind_id = 0;
-    uint64_t vbase = 0;
-    uint64_t bytes = 0;
-    uint64_t host_off = 0;
-    uint64_t vpn = 0;
-    uint64_t npages = 0;
+    u64 bind_id = 0;
+    u64 vbase = 0;
+    u64 bytes = 0;
+    u64 host_off = 0;
+    u64 vpn = 0;
+    u64 npages = 0;
 };
 
-uint64_t ad_align_up_sat(uint64_t v)
+u64 ad_align_up_sat(u64 v)
 {
     if (v > UINT64_MAX - kAdScanPageMask) return UINT64_MAX;
     return (v + kAdScanPageMask) & ~kAdScanPageMask;
 }
 
-uint64_t ad_add_sat(uint64_t a, uint64_t b)
+u64 ad_add_sat(u64 a, u64 b)
 {
     return (a > UINT64_MAX - b) ? UINT64_MAX : a + b;
 }
 
-bool ad_binding_overlap(const binding_t& node, uint64_t t_lo, uint64_t t_hi,
+bool ad_binding_overlap(const binding_t& node, u64 t_lo, u64 t_hi,
                         ad_binding_snap* out)
 {
     if (node.host == nullptr || node.owner_vm == nullptr) return false;
@@ -1286,21 +1286,21 @@ bool ad_binding_overlap(const binding_t& node, uint64_t t_lo, uint64_t t_hi,
     if (as == nullptr) return false;
     if (node.bytes == 0) return false;
 
-    const uint64_t b_lo = node.host_off;
-    const uint64_t b_hi = ad_align_up_sat(ad_add_sat(node.host_off, node.bytes));
-    const uint64_t lo = b_lo > t_lo ? b_lo : t_lo;
-    const uint64_t hi = b_hi < t_hi ? b_hi : t_hi;
+    const u64 b_lo = node.host_off;
+    const u64 b_hi = ad_align_up_sat(ad_add_sat(node.host_off, node.bytes));
+    const u64 lo = b_lo > t_lo ? b_lo : t_lo;
+    const u64 hi = b_hi < t_hi ? b_hi : t_hi;
     if (hi <= lo) return false;
 
-    const uint64_t va_lo = node.vbase + (lo - node.host_off);
-    uint64_t va_hi = node.vbase + (hi - node.host_off);
-    const uint64_t bind_va_end = ad_add_sat(node.vbase, node.bytes);
+    const u64 va_lo = node.vbase + (lo - node.host_off);
+    u64 va_hi = node.vbase + (hi - node.host_off);
+    const u64 bind_va_end = ad_add_sat(node.vbase, node.bytes);
     if (va_hi > bind_va_end) va_hi = bind_va_end;
     if (va_hi <= va_lo) return false;
     va_hi = ad_align_up_sat(va_hi);
 
-    const uint64_t start_vpn = va_lo >> 12;
-    const uint64_t end_vpn = va_hi >> 12;
+    const u64 start_vpn = va_lo >> 12;
+    const u64 end_vpn = va_hi >> 12;
     if (end_vpn <= start_vpn) return false;
 
     out->as = as;
@@ -1313,18 +1313,18 @@ bool ad_binding_overlap(const binding_t& node, uint64_t t_lo, uint64_t t_hi,
     return true;
 }
 
-uint32_t ad_bind_collect_locked(content_host_t* host,
-                                uint64_t t_lo, uint64_t t_hi,
-                                uint64_t* cursor,
-                                ad_binding_snap* out, uint32_t cap)
+u32 ad_bind_collect_locked(content_host_t* host,
+                                u64 t_lo, u64 t_hi,
+                                u64* cursor,
+                                ad_binding_snap* out, u32 cap)
 {
     if (host == nullptr || t_lo >= t_hi || cursor == nullptr) return 0;
-    uint32_t n = 0;
-    uint64_t last = *cursor;
+    u32 n = 0;
+    u64 last = *cursor;
     for (;;) {
         if (n >= cap) break;
         const binding_t* best = nullptr;
-        uint64_t best_id = UINT64_MAX;
+        u64 best_id = UINT64_MAX;
         for (auto it = host->rmap.begin(); it != host->rmap.end(); ++it) {
             const binding_t& b = *it;
             if (b.host != host || b.bind_id <= last || b.bind_id == 0) continue;
@@ -1347,7 +1347,7 @@ uint32_t ad_bind_collect_locked(content_host_t* host,
 
 /* 回 host.lock：复核 binding 版本后找覆盖该页的 live chunk 并写 A/D 摘要。
  * BORROWED 别名按 alias 自身摘要保留（源回写协议留后续阶段）。 */
-void ad_apply_chunk_summary(content_host_t* host, uint64_t off,
+void ad_apply_chunk_summary(content_host_t* host, u64 off,
                             bool accessed, bool dirty,
                             const ad_binding_snap& snap,
                             ummu_pte_ad_stat* stat)
@@ -1359,11 +1359,11 @@ void ad_apply_chunk_summary(content_host_t* host, uint64_t off,
         return;
     }
     content_tree* tree = content_host_tree(host);
-    uint64_t found_off = 0;
+    u64 found_off = 0;
     chunk* c = tree->pages.find_with_key(off, &found_off);
     if (c == nullptr) return;
     if (c->order() > 18) return;
-    const uint64_t cbytes = kAdScanPageSize << c->order();
+    const u64 cbytes = kAdScanPageSize << c->order();
     if (off < found_off || off - found_off >= cbytes) return;
 
     const ummu::chunk_state st = c->state();
@@ -1382,24 +1382,24 @@ void ad_apply_chunk_summary(content_host_t* host, uint64_t off,
 
 } // namespace
 
-int ummu_harvest_pte_ad(content_host_t* host, uint64_t off_lo, uint64_t off_hi,
+int ummu_harvest_pte_ad(content_host_t* host, u64 off_lo, u64 off_hi,
                         ummu_pte_ad_stat* stat)
 {
     if (stat != nullptr) *stat = ummu_pte_ad_stat{};
     if (host == nullptr) return -EINVAL;
     if (off_lo >= off_hi) return 0;
 
-    const uint64_t t_lo = off_lo & ~kAdScanPageMask;
-    const uint64_t t_hi = (off_hi == UINT64_MAX)
+    const u64 t_lo = off_lo & ~kAdScanPageMask;
+    const u64 t_hi = (off_hi == UINT64_MAX)
                               ? UINT64_MAX
                               : ad_align_up_sat(off_hi);
     if (t_lo >= t_hi) return 0;
 
     bool failed = false;
-    uint64_t bind_cursor = 0;
+    u64 bind_cursor = 0;
     for (;;) {
         ad_binding_snap snaps[kAdBindBatch];
-        uint32_t nsnaps = 0;
+        u32 nsnaps = 0;
         {
             spinlock_interrupt_about_guard g(host->lock);
             nsnaps = ad_bind_collect_locked(host, t_lo, t_hi, &bind_cursor,
@@ -1407,17 +1407,17 @@ int ummu_harvest_pte_ad(content_host_t* host, uint64_t off_lo, uint64_t off_hi,
         }
         if (nsnaps == 0) break;
 
-        for (uint32_t i = 0; i < nsnaps; ++i) {
+        for (u32 i = 0; i < nsnaps; ++i) {
             const ad_binding_snap& s = snaps[i];
             if (s.as == nullptr || s.npages == 0) continue;
 
-            uint64_t vpns[kAdVpnBatch];
-            uint8_t bits[kAdVpnBatch];
-            uint64_t cursor = s.vpn;
-            const uint64_t end_vpn = s.vpn + s.npages;
+            u64 vpns[kAdVpnBatch];
+            u8 bits[kAdVpnBatch];
+            u64 cursor = s.vpn;
+            const u64 end_vpn = s.vpn + s.npages;
             for (;;) {
-                uint32_t got = 0;
-                const uint64_t before = cursor;
+                u32 got = 0;
+                const u64 before = cursor;
                 int sk = s.as->scan_clear_pte_ad(
                     s.vpn, s.npages, vpns, bits, kAdVpnBatch, &cursor, &got);
                 const bool scan_err = sk < 0;
@@ -1425,18 +1425,18 @@ int ummu_harvest_pte_ad(content_host_t* host, uint64_t off_lo, uint64_t off_hi,
                 if (stat != nullptr && cursor > before) {
                     stat->scanned_pages += cursor - before;
                 }
-                for (uint32_t j = 0; j < got; ++j) {
-                    const uint64_t vpn = vpns[j];
-                    const uint8_t b = bits[j];
+                for (u32 j = 0; j < got; ++j) {
+                    const u64 vpn = vpns[j];
+                    const u8 b = bits[j];
                     const bool a = (b & PTE_AD_ACCESSED) != 0;
                     const bool d = (b & PTE_AD_DIRTY) != 0;
                     if (stat != nullptr) {
                         if (a) ++stat->accessed_pages;
                         if (d) ++stat->dirty_pages;
                     }
-                    const uint64_t va = vpn << 12;
+                    const u64 va = vpn << 12;
                     if (va < s.vbase) continue;
-                    const uint64_t off = s.host_off + (va - s.vbase);
+                    const u64 off = s.host_off + (va - s.vbase);
                     ad_apply_chunk_summary(host, off, a, d, s, stat);
                 }
                 if (scan_err) break;
@@ -1454,7 +1454,7 @@ int ummu_harvest_pte_ad(content_host_t* host, uint64_t off_lo, uint64_t off_hi,
  * 0.2.3 阶段5：page_wait 被动换入 helper + 公共 CLOCK / mem_wiring
  * ════════════════════════════════════════════════════════════════════════ */
 
-int ummu_host_wait_page_ready(content_host_t* host, uint64_t off)
+int ummu_host_wait_page_ready(content_host_t* host, u64 off)
 {
     if (host == nullptr) return -EINVAL;
     content_tree* tree = content_host_tree(host);
@@ -1462,19 +1462,19 @@ int ummu_host_wait_page_ready(content_host_t* host, uint64_t off)
     for (;;) {
         /* 先取 page_seq 快照（page_wait.lock），再查 chunk 状态；所有状态
          * 变化方在 page_wait.lock 内 bump seq + pop，保证判谓词+入队不丢唤醒。 */
-        uint64_t snap = 0;
+        u64 snap = 0;
         {
             spinlock_interrupt_about_guard g(tree->page_wait.lock);
             snap = tree->page_seq;
         }
 
         chunk* latched = nullptr;
-        uint32_t gen = 0;
+        u32 gen = 0;
         bool need_wait = false;
         /* 候选（SWAPPED && !kOnDma）：冻结查询必须在 host.lock 外做，若未冻结
          * 再重取 host.lock 复核同一 chunk 并原子拿 latch。 */
         chunk* candidate = nullptr;
-        uint8_t cand_area = 0xFF;
+        u8 cand_area = 0xFF;
         /* local_irq_enabled 必须在取 host.lock 之前读：guard 会先关中断，
          * 锁内读到的恒为 IF=0。 */
         const bool if_enabled = local_irq_enabled();
@@ -1588,19 +1588,19 @@ int ummu_host_wait_page_ready(content_host_t* host, uint64_t off)
     }
 }
 
-int ummu_host_unmap_first(content_host_t* host, uint64_t off_lo,
-                          uint64_t off_hi, ummu_unmap_chunk_filter_t filter)
+int ummu_host_unmap_first(content_host_t* host, u64 off_lo,
+                          u64 off_hi, ummu_unmap_chunk_filter_t filter)
 {
     if (host == nullptr || off_lo >= off_hi) return -EINVAL;
     content_tree* tree = content_host_tree(host);
 
     int stagnant = 0;
-    for (uint32_t round = 0; round < 64; ++round) {
+    for (u32 round = 0; round < 64; ++round) {
         chunk* c = nullptr;
-        uint32_t mapc = 0;
+        u32 mapc = 0;
         {
             spinlock_interrupt_about_guard g(host->lock);
-            uint64_t found_off = 0;
+            u64 found_off = 0;
             c = tree->pages.find_with_key(off_lo, &found_off);
             if (c == nullptr || found_off != off_lo) return 0; /* 已摘除/替换 */
             mapc = c->map_count;
@@ -1615,7 +1615,7 @@ int ummu_host_unmap_first(content_host_t* host, uint64_t off_lo,
         bool cleared_all = false;
         {
             spinlock_interrupt_about_guard g(host->lock);
-            uint64_t found_off = 0;
+            u64 found_off = 0;
             chunk* cur = tree->pages.find_with_key(off_lo, &found_off);
             if (cur == nullptr || found_off != off_lo) return 0;
             cleared_all = (cur == c && cur->map_count == 0 &&
@@ -1645,16 +1645,16 @@ namespace {
 
 struct clk_cand {
     bool found = false;
-    uint64_t off = 0;
-    uint64_t bytes = 0;
-    uint8_t order = 0;
+    u64 off = 0;
+    u64 bytes = 0;
+    u8 order = 0;
     bool accessed = false;
     bool busy = false;
     bool borrowed = false;
     bool resident_valid = false;
-    uint32_t pin = 0;
-    uint32_t borrow = 0;
-    uint32_t map_count = 0;
+    u32 pin = 0;
+    u32 borrow = 0;
+    u32 map_count = 0;
 };
 
 /* 调用方持 host.lock：按 tree->clock_cursor_off 取下一个条目并推进游标
@@ -1663,12 +1663,12 @@ struct clk_cand {
 bool clk_pick_next_locked(content_host_t* h, clk_cand* out, bool* wrapped)
 {
     content_tree* tree = content_host_tree(h);
-    const uint64_t cursor = tree->clock_cursor_off & ~0xFFFull;
+    const u64 cursor = tree->clock_cursor_off & ~0xFFFull;
 
     bool found = false;
-    uint64_t foff = 0;
+    u64 foff = 0;
     chunk* fc = nullptr;
-    tree->pages.for_each([&](uint64_t off, chunk& c) {
+    tree->pages.for_each([&](u64 off, chunk& c) {
         if (off < cursor) return true;
         foff = off;
         fc = &c;
@@ -1684,10 +1684,10 @@ bool clk_pick_next_locked(content_host_t* h, clk_cand* out, bool* wrapped)
         return false;
     }
 
-    const uint8_t order = fc->order();
-    const uint64_t bytes =
+    const u8 order = fc->order();
+    const u64 bytes =
         (order > 18) ? kDirtyScanPageSize : (kDirtyScanPageSize << order);
-    uint64_t next = 0;
+    u64 next = 0;
     if (foff <= UINT64_MAX - bytes) next = foff + bytes;
     tree->clock_cursor_off = next;
 
@@ -1710,7 +1710,7 @@ bool clk_pick_next_locked(content_host_t* h, clk_cand* out, bool* wrapped)
 
 } // namespace
 
-int ummu_host_mem_wiring_common(content_host_t* h, uint32_t budget_pages,
+int ummu_host_mem_wiring_common(content_host_t* h, u32 budget_pages,
                                 content_mem_wiring_result* out)
 {
     if (out == nullptr) return -EINVAL;
@@ -1718,7 +1718,7 @@ int ummu_host_mem_wiring_common(content_host_t* h, uint32_t budget_pages,
     if (h == nullptr) return -EINVAL;
 
     content_tree* tree = content_host_tree(h);
-    const uint8_t policy = tree->reclaim_policy;
+    const u8 policy = tree->reclaim_policy;
     if (policy != CONTENT_RECLAIM_SWAPOUT &&
         policy != CONTENT_RECLAIM_WRITEBACK_DROP) {
         return -EINVAL;
@@ -1732,7 +1732,7 @@ int ummu_host_mem_wiring_common(content_host_t* h, uint32_t budget_pages,
     int first_err = 0;
 
     /* 清除本次 latch 并在出锁后唤醒 page_wait 等待者（失败/放弃也唤醒）。 */
-    auto clear_latch = [&](chunk* c, uint32_t gen) -> bool {
+    auto clear_latch = [&](chunk* c, u32 gen) -> bool {
         if (c == nullptr || gen == 0) return false;
         bool cleared = false;
         {
@@ -1801,7 +1801,7 @@ int ummu_host_mem_wiring_common(content_host_t* h, uint32_t budget_pages,
             bool has_borrow = false;
             {
                 spinlock_interrupt_about_guard g(h->lock);
-                uint64_t found_off = 0;
+                u64 found_off = 0;
                 chunk* c = tree->pages.find_with_key(cand.off, &found_off);
                 if (c == nullptr || found_off != cand.off) continue;
                 if (c->state() != ummu::chunk_state::resident ||
@@ -1826,7 +1826,7 @@ int ummu_host_mem_wiring_common(content_host_t* h, uint32_t budget_pages,
             }
             if (!ready) continue;
 
-            const uint64_t pages = 1ull << cand.order;
+            const u64 pages = 1ull << cand.order;
             if (pages > budget_pages - out->reclaimed_pages) {
                 continue;   /* 整块回收需 <= 剩余预算 */
             }
@@ -1836,14 +1836,14 @@ int ummu_host_mem_wiring_common(content_host_t* h, uint32_t budget_pages,
              * 并复核 borrow_count==0，再在同一闸门窗口内拿源 chunk latch
              * （返回 dma_gen），阻止新 alias / 新 fault PTE 进入 unmap 窗口。 */
             chunk* victim = nullptr;
-            uint32_t gen = 0;
+            u32 gen = 0;
             bool latched = false;
             if (policy == CONTENT_RECLAIM_SWAPOUT && has_borrow) {
                 if (h->ops == nullptr ||
                     h->ops->reclaim_unborrow == nullptr) {
                     continue;
                 }
-                uint32_t rgen = 0;
+                u32 rgen = 0;
                 const int urc = h->ops->reclaim_unborrow(
                     h, cand.off, cand.off + cand.bytes, &rgen);
                 if (urc < 0) {
@@ -1855,7 +1855,7 @@ int ummu_host_mem_wiring_common(content_host_t* h, uint32_t budget_pages,
                 chunk* live = nullptr;
                 {
                     spinlock_interrupt_about_guard g(h->lock);
-                    uint64_t found_off = 0;
+                    u64 found_off = 0;
                     chunk* c = tree->pages.find_with_key(cand.off, &found_off);
                     if (c != nullptr && found_off == cand.off &&
                         c->state() == ummu::chunk_state::resident &&
@@ -1882,7 +1882,7 @@ int ummu_host_mem_wiring_common(content_host_t* h, uint32_t budget_pages,
                 chunk* live = nullptr;
                 {
                     spinlock_interrupt_about_guard g(h->lock);
-                    uint64_t found_off = 0;
+                    u64 found_off = 0;
                     chunk* c = tree->pages.find_with_key(cand.off, &found_off);
                     if (c != nullptr && found_off == cand.off &&
                         c->state() == ummu::chunk_state::resident &&
@@ -1920,7 +1920,7 @@ int ummu_host_mem_wiring_common(content_host_t* h, uint32_t budget_pages,
             bool dirty = false;
             {
                 spinlock_interrupt_about_guard g(h->lock);
-                uint64_t found_off = 0;
+                u64 found_off = 0;
                 chunk* c = tree->pages.find_with_key(cand.off, &found_off);
                 if (c != nullptr && c == victim && found_off == cand.off &&
                     c->state() == ummu::chunk_state::resident &&
@@ -1949,7 +1949,7 @@ int ummu_host_mem_wiring_common(content_host_t* h, uint32_t budget_pages,
                     victim, h, h->page_state, gen);
                 if (src == -ENODEV) src = -ENOMEM;   /* 无 active swap area */
                 if (src == 0) {
-                    out->reclaimed_pages += static_cast<uint32_t>(pages);
+                    out->reclaimed_pages += static_cast<u32>(pages);
                     vm_stat_kswapd_steal_add(pages);
                 } else {
                     if (first_err == 0) first_err = src;
@@ -1968,7 +1968,7 @@ int ummu_host_mem_wiring_common(content_host_t* h, uint32_t budget_pages,
                 chunk* removed = nullptr;
                 {
                     spinlock_interrupt_about_guard g(h->lock);
-                    uint64_t found_off = 0;
+                    u64 found_off = 0;
                     chunk* c = tree->pages.find_with_key(cand.off, &found_off);
                     if (c != nullptr && c == victim && found_off == cand.off &&
                         c->state() == ummu::chunk_state::resident &&
@@ -2000,7 +2000,7 @@ int ummu_host_mem_wiring_common(content_host_t* h, uint32_t budget_pages,
                         if (first_err == 0)
                             first_err = rrc != 0 ? rrc : -EAGAIN;
                     } else {
-                        out->reclaimed_pages += static_cast<uint32_t>(pages);
+                        out->reclaimed_pages += static_cast<u32>(pages);
                         vm_stat_kswapd_steal_add(pages);
                     }
                     content_page_wake_all(tree);
@@ -2016,7 +2016,7 @@ int ummu_host_mem_wiring_common(content_host_t* h, uint32_t budget_pages,
             bool dirty_cleared = false;
             {
                 spinlock_interrupt_about_guard g(h->lock);
-                uint64_t found_off = 0;
+                u64 found_off = 0;
                 chunk* c = tree->pages.find_with_key(cand.off, &found_off);
                 if (c != nullptr && c == victim && found_off == cand.off &&
                     c->has_flag(ummu::chunk_flags::kOnDma) &&
@@ -2044,7 +2044,7 @@ int ummu_host_mem_wiring_common(content_host_t* h, uint32_t budget_pages,
             bool still_dirty = false;
             {
                 spinlock_interrupt_about_guard g(h->lock);
-                uint64_t found_off = 0;
+                u64 found_off = 0;
                 chunk* cur = tree->pages.find_with_key(cand.off, &found_off);
                 if (cur == nullptr || cur != victim ||
                     found_off != cand.off) {
@@ -2102,7 +2102,7 @@ int ummu_host_mem_wiring_common(content_host_t* h, uint32_t budget_pages,
                     if (first_err == 0)
                         first_err = rrc != 0 ? rrc : -EAGAIN;
                 } else {
-                    out->reclaimed_pages += static_cast<uint32_t>(pages);
+                    out->reclaimed_pages += static_cast<u32>(pages);
                     vm_stat_kswapd_steal_add(pages);
                 }
                 content_page_wake_all(tree);
@@ -2129,18 +2129,18 @@ int ummu_host_mem_wiring_common(content_host_t* h, uint32_t budget_pages,
 
 namespace {
 
-constexpr uint64_t kUnmapPageSize = 4096;
-constexpr uint64_t kUnmapPageMask = kUnmapPageSize - 1;
-constexpr uint32_t kIntervalChunkBatch = 32;
-constexpr uint32_t kRmapSnapBatch = 16;
+constexpr u64 kUnmapPageSize = 4096;
+constexpr u64 kUnmapPageMask = kUnmapPageSize - 1;
+constexpr u32 kIntervalChunkBatch = 32;
+constexpr u32 kRmapSnapBatch = 16;
 
-uint64_t unmap_align_up_sat(uint64_t v)
+u64 unmap_align_up_sat(u64 v)
 {
     if (v > UINT64_MAX - kUnmapPageMask) return UINT64_MAX;
     return (v + kUnmapPageMask) & ~kUnmapPageMask;
 }
 
-uint64_t unmap_align_down(uint64_t v)
+u64 unmap_align_down(u64 v)
 {
     return v & ~kUnmapPageMask;
 }
@@ -2160,7 +2160,7 @@ bool chunk_matches_unmap_filter(const chunk& c,
     }
 }
 
-uint64_t chunk_unmap_phys_base(const chunk& c)
+u64 chunk_unmap_phys_base(const chunk& c)
 {
     if (c.state() == ummu::chunk_state::borrowed) return chunk_phys_base(c);
     return c.real_address;
@@ -2175,9 +2175,9 @@ uint64_t chunk_unmap_phys_base(const chunk& c)
  * expected。仅在 host.lock 内用其指针值查询 host pending 挂起表，命中则
  * 引用表中存活 chunk* 扣 map_count，并在 pin/map 同时归零时走锁外
  * retire_borrowed 收尾；未命中（已退休/被替换）安全 skip。 */
-void unmap_sub_chunk_map_count_checked(content_host_t* host, uint64_t chunk_off,
+void unmap_sub_chunk_map_count_checked(content_host_t* host, u64 chunk_off,
                                        chunk* expected, bool expected_borrowed,
-                                       uint64_t cleared)
+                                       u64 cleared)
 {
     if (host == nullptr || cleared == 0) return;
     chunk* orphan = nullptr;
@@ -2199,9 +2199,9 @@ void unmap_sub_chunk_map_count_checked(content_host_t* host, uint64_t chunk_off,
 
 /* 调用方持 host.lock：bind_id 仍是当前 rmap 中同一几何的 binding（TLB ACK
  * 后复核用；失败说明期间被 split/resize/unbind 改变，应重新采集）。 */
-bool rmap_binding_version_ok_locked(content_host_t* host, uint64_t bind_id,
-                                    uint64_t vbase, uint64_t bytes,
-                                    uint64_t host_off)
+bool rmap_binding_version_ok_locked(content_host_t* host, u64 bind_id,
+                                    u64 vbase, u64 bytes,
+                                    u64 host_off)
 {
     if (host == nullptr || bind_id == 0) return false;
     for (auto it = host->rmap.begin(); it != host->rmap.end(); ++it) {
@@ -2216,14 +2216,14 @@ bool rmap_binding_version_ok_locked(content_host_t* host, uint64_t bind_id,
 /* 清一段 [vpn, vpn+npages) 的 PTE 并失效 TLB（AddressSpace 内部两阶段：
  * disable 写锁清 PTE → invalidate_low_half_range 同步本地刷新+定向 shootdown
  * 等全部 ACK），返回实际清掉的 PTE 数。不持任何 host/vm 锁。 */
-uint64_t unmap_pte_segment_run(AddressSpace* as, uint64_t vpn, uint64_t ppn,
-                               uint64_t npages, pgaccess prot,
+u64 unmap_pte_segment_run(AddressSpace* as, u64 vpn, u64 ppn,
+                               u64 npages, pgaccess prot,
                                bool* failed)
 {
-    uint64_t total_cleared = 0;
+    u64 total_cleared = 0;
     while (npages > 0) {
-        uint64_t seg = npages;
-        const uint64_t pd_left = 512 - ((vpn) & 511);
+        u64 seg = npages;
+        const u64 pd_left = 512 - ((vpn) & 511);
         if (seg > pd_left) seg = pd_left;
 
         vm_interval mi{};
@@ -2255,10 +2255,10 @@ uint64_t unmap_pte_segment_run(AddressSpace* as, uint64_t vpn, uint64_t ppn,
  * 原子 as_try_get_reclaim（dying 跳过）；每次最多输出 cap 条；cursor 推进到
  * 最后检查的 bind_id（包含被跳过/无交集的节点，防重复扫描）。 */
 int ummu_host_rmap_snapshot(content_host_t* host,
-                            uint64_t chunk_off, uint64_t chunk_bytes,
+                            u64 chunk_off, u64 chunk_bytes,
                             ummu_unmap_chunk_filter_t filter,
-                            uint64_t* cursor,
-                            ummu_rmap_snap* out, uint32_t cap)
+                            u64* cursor,
+                            ummu_rmap_snap* out, u32 cap)
 {
     if (host == nullptr || cursor == nullptr || out == nullptr || cap == 0 ||
         chunk_bytes == 0 ||
@@ -2271,28 +2271,28 @@ int ummu_host_rmap_snapshot(content_host_t* host,
         filter != UMMU_UNMAP_OWNED) {
         return -EINVAL;
     }
-    const uint64_t req_hi = chunk_off + chunk_bytes;
-    uint32_t n = 0;
+    const u64 req_hi = chunk_off + chunk_bytes;
+    u32 n = 0;
     spinlock_interrupt_about_guard g(host->lock);
     content_tree* tree = content_host_tree(host);
-    uint64_t found_off = 0;
+    u64 found_off = 0;
     chunk* tc = tree->pages.find_with_key(chunk_off, &found_off);
     if (tc == nullptr || tc->order() > 18) return 0;
-    const uint64_t cbytes = kUnmapPageSize << tc->order();
-    const uint64_t chunk_hi =
+    const u64 cbytes = kUnmapPageSize << tc->order();
+    const u64 chunk_hi =
         (found_off > UINT64_MAX - cbytes) ? UINT64_MAX : found_off + cbytes;
-    const uint64_t t_lo = chunk_off > found_off ? chunk_off : found_off;
-    const uint64_t t_hi = req_hi < chunk_hi ? req_hi : chunk_hi;
+    const u64 t_lo = chunk_off > found_off ? chunk_off : found_off;
+    const u64 t_hi = req_hi < chunk_hi ? req_hi : chunk_hi;
     if (t_hi <= t_lo) return 0;
     if (!chunk_matches_unmap_filter(*tc, filter)) return 0;
-    const uint64_t cbase = chunk_unmap_phys_base(*tc);
+    const u64 cbase = chunk_unmap_phys_base(*tc);
     if (cbase == 0) return 0;
 
-    uint64_t last = *cursor;
+    u64 last = *cursor;
     for (;;) {
         if (n >= cap) break;
         const binding_t* best = nullptr;
-        uint64_t best_id = UINT64_MAX;
+        u64 best_id = UINT64_MAX;
         for (auto it = host->rmap.begin(); it != host->rmap.end(); ++it) {
             const binding_t& b = *it;
             if (b.host != host || b.owner_vm == nullptr) continue;
@@ -2307,26 +2307,26 @@ int ummu_host_rmap_snapshot(content_host_t* host,
         const binding_t& b = *best;
         if (b.bytes == 0) continue;
 
-        const uint64_t b_lo = b.host_off;
-        const uint64_t b_hi =
+        const u64 b_lo = b.host_off;
+        const u64 b_hi =
             unmap_align_up_sat(b.host_off > UINT64_MAX - b.bytes
                                    ? UINT64_MAX
                                    : b.host_off + b.bytes);
-        const uint64_t lo = b_lo > t_lo ? b_lo : t_lo;
-        const uint64_t hi = b_hi < t_hi ? b_hi : t_hi;
+        const u64 lo = b_lo > t_lo ? b_lo : t_lo;
+        const u64 hi = b_hi < t_hi ? b_hi : t_hi;
         if (hi <= lo) continue;
 
-        const uint64_t va_lo = b.vbase + (lo - b.host_off);
-        uint64_t va_hi = b.vbase + (hi - b.host_off);
-        const uint64_t bind_va_end =
+        const u64 va_lo = b.vbase + (lo - b.host_off);
+        u64 va_hi = b.vbase + (hi - b.host_off);
+        const u64 bind_va_end =
             unmap_align_up_sat(b.vbase > UINT64_MAX - b.bytes
                                    ? UINT64_MAX
                                    : b.vbase + b.bytes);
         if (va_hi > bind_va_end) va_hi = bind_va_end;
         if (va_hi <= va_lo) continue;
         va_hi = unmap_align_up_sat(va_hi);
-        const uint64_t start_vpn = va_lo >> 12;
-        const uint64_t end_vpn = va_hi >> 12;
+        const u64 start_vpn = va_lo >> 12;
+        const u64 end_vpn = va_hi >> 12;
         if (end_vpn <= start_vpn) continue;
 
         AddressSpace* as = b.owner_vm->address_space;
@@ -2365,8 +2365,8 @@ namespace {
  * 下一枚快照（新 id 递增自然可见）；最多重扫 4 轮后返回 0 让上层以
  * map_count/版本收敛循环处理。 */
 int unmap_range_filtered_impl(content_host_t* host,
-                              uint64_t host_off_start,
-                              uint64_t host_off_end,
+                              u64 host_off_start,
+                              u64 host_off_end,
                               ummu_unmap_chunk_filter_t filter,
                               ummu_unmap_result* res,
                               bool* out_version_changed)
@@ -2380,28 +2380,28 @@ int unmap_range_filtered_impl(content_host_t* host,
     }
     if (host_off_start >= host_off_end) return 0;
 
-    const uint64_t t_lo = unmap_align_down(host_off_start);
-    const uint64_t t_hi = (host_off_end == UINT64_MAX)
+    const u64 t_lo = unmap_align_down(host_off_start);
+    const u64 t_hi = (host_off_end == UINT64_MAX)
                               ? UINT64_MAX
                               : unmap_align_up_sat(host_off_end);
     if (t_lo >= t_hi) return 0;
 
     bool failed = false;
     bool version_changed = false;
-    uint64_t total_cleared = 0;
+    u64 total_cleared = 0;
 
     for (int pass = 0; pass < 4; ++pass) {
         bool pass_changed = false;
         bool any_cleared = false;
-        uint64_t chunk_cursor = t_lo;
+        u64 chunk_cursor = t_lo;
         for (;;) {
-            uint64_t ckey = 0;
-            uint64_t cbytes = 0;
+            u64 ckey = 0;
+            u64 cbytes = 0;
             chunk* cptr = nullptr;
             {
                 spinlock_interrupt_about_guard g(host->lock);
                 content_tree* tree = content_host_tree(host);
-                tree->pages.for_each([&](uint64_t off, chunk& c) {
+                tree->pages.for_each([&](u64 off, chunk& c) {
                     if (off < chunk_cursor) return true;
                     if (off >= t_hi) return false;
                     ckey = off;
@@ -2418,18 +2418,18 @@ int unmap_range_filtered_impl(content_host_t* host,
                 if (chunk_cursor >= t_hi) break;
                 continue;
             }
-            const uint64_t cend =
+            const u64 cend =
                 (ckey > UINT64_MAX - cbytes) ? UINT64_MAX : ckey + cbytes;
-            const uint64_t next_cursor = (cend > chunk_cursor) ? cend : chunk_cursor + 1;
+            const u64 next_cursor = (cend > chunk_cursor) ? cend : chunk_cursor + 1;
             chunk_cursor = next_cursor;
 
-            const uint64_t range_lo = ckey > t_lo ? ckey : t_lo;
-            const uint64_t range_hi = cend < t_hi ? cend : t_hi;
+            const u64 range_lo = ckey > t_lo ? ckey : t_lo;
+            const u64 range_hi = cend < t_hi ? cend : t_hi;
             if (range_hi <= range_lo) continue;
 
             /* 只有 filter 匹配目标状态的 chunk 才需要撤 PTE；但仍需跨过
              * 不匹配 chunk（游标已前进）。快照内部还会复核状态。 */
-            uint64_t bind_cursor = 0;
+            u64 bind_cursor = 0;
             for (;;) {
                 ummu_rmap_snap snaps[kRmapSnapBatch];
                 const int n = ummu_host_rmap_snapshot(
@@ -2445,7 +2445,7 @@ int unmap_range_filtered_impl(content_host_t* host,
                 for (int i = 0; i < n; ++i) {
                     const ummu_rmap_snap& s = snaps[i];
                     if (s.as == nullptr || s.npages == 0) continue;
-                    const uint64_t cleared = unmap_pte_segment_run(
+                    const u64 cleared = unmap_pte_segment_run(
                         s.as, s.vpn, s.ppn, s.npages, s.prot, &failed);
                     total_cleared += cleared;
                     if (cleared != 0) any_cleared = true;
@@ -2500,50 +2500,50 @@ int unmap_range_filtered_impl(content_host_t* host,
 } // namespace
 
 int ummu_interval_unmap_range(AddressSpace* as, ummu_interval_t* iv,
-                              uint64_t va_from, uint64_t va_to,
+                              u64 va_from, u64 va_to,
                               ummu_unmap_result* res)
 {
     if (res != nullptr) res->pte_cleared = 0;
     if (as == nullptr || iv == nullptr) return -EINVAL;
-    const uint64_t from = unmap_align_down(va_from);
-    const uint64_t to = unmap_align_up_sat(va_to);
+    const u64 from = unmap_align_down(va_from);
+    const u64 to = unmap_align_up_sat(va_to);
     if (from >= to) return 0;
 
     bool failed = false;
-    uint64_t total_cleared = 0;
+    u64 total_cleared = 0;
 
     for (auto it = iv->bindings.begin(); it != iv->bindings.end(); ++it) {
         binding_t* node = &*it;
         content_host_t* host = node->host;
         if (host == nullptr) continue;
 
-        const uint64_t b_va_lo = node->vbase;
-        const uint64_t b_va_hi =
+        const u64 b_va_lo = node->vbase;
+        const u64 b_va_hi =
             unmap_align_up_sat(node->vbase > UINT64_MAX - node->bytes
                                    ? UINT64_MAX
                                    : node->vbase + node->bytes);
-        const uint64_t vlo = b_va_lo > from ? b_va_lo : from;
-        const uint64_t vhi = b_va_hi < to ? b_va_hi : to;
+        const u64 vlo = b_va_lo > from ? b_va_lo : from;
+        const u64 vhi = b_va_hi < to ? b_va_hi : to;
         if (vhi <= vlo) continue;
 
         /* binding 的 VA 子区间 → host 偏移子区间（页对齐）。 */
-        const uint64_t h_start = node->host_off + (vlo - b_va_lo);
-        const uint64_t h_end   = node->host_off + (vhi - b_va_lo);
+        const u64 h_start = node->host_off + (vlo - b_va_lo);
+        const u64 h_end   = node->host_off + (vhi - b_va_lo);
 
-        uint64_t done_idx = 0;
+        u64 done_idx = 0;
         for (;;) {
             struct interval_chunk_snap {
-                uint64_t off;
+                u64 off;
                 chunk c;
                 chunk* ptr;
             };
             interval_chunk_snap batch[kIntervalChunkBatch];
-            uint32_t n = 0;
+            u32 n = 0;
             {
                 spinlock_interrupt_about_guard g(host->lock);
                 content_tree* tree = content_host_tree(host);
-                uint64_t idx = 0;
-                tree->pages.for_each([&](uint64_t off, chunk& c) {
+                u64 idx = 0;
+                tree->pages.for_each([&](u64 off, chunk& c) {
                     if (idx++ < done_idx) return true;
                     batch[n].off = off;
                     batch[n].c = c;
@@ -2554,26 +2554,26 @@ int ummu_interval_unmap_range(AddressSpace* as, ummu_interval_t* iv,
             }
             if (n == 0) break;
 
-            for (uint32_t i = 0; i < n; ++i) {
+            for (u32 i = 0; i < n; ++i) {
                 const chunk& c = batch[i].c;
-                const uint64_t c_lo = batch[i].off;
+                const u64 c_lo = batch[i].off;
                 if (!chunk_matches_unmap_filter(c, UMMU_UNMAP_ALL)) continue;
                 if (c.order() > 18) continue;
-                const uint64_t cbase = chunk_unmap_phys_base(c);
+                const u64 cbase = chunk_unmap_phys_base(c);
                 if (cbase == 0) continue;   /* BORROWED 源非驻留：坏记录跳过 */
 
-                const uint64_t cbytes = kUnmapPageSize << c.order();
-                const uint64_t c_hi = c_lo + cbytes;
-                const uint64_t lo = c_lo > h_start ? c_lo : h_start;
-                const uint64_t hi = c_hi < h_end ? c_hi : h_end;
+                const u64 cbytes = kUnmapPageSize << c.order();
+                const u64 c_hi = c_lo + cbytes;
+                const u64 lo = c_lo > h_start ? c_lo : h_start;
+                const u64 hi = c_hi < h_end ? c_hi : h_end;
                 if (hi <= lo) continue;
 
-                const uint64_t vpn = (node->vbase + (lo - node->host_off)) >> 12;
-                const uint64_t ppn = (cbase + (lo - c_lo)) >> 12;
-                const uint64_t npages = (hi - lo) >> 12;
+                const u64 vpn = (node->vbase + (lo - node->host_off)) >> 12;
+                const u64 ppn = (cbase + (lo - c_lo)) >> 12;
+                const u64 npages = (hi - lo) >> 12;
                 if (npages == 0) continue;
 
-                const uint64_t cleared = unmap_pte_segment_run(
+                const u64 cleared = unmap_pte_segment_run(
                     as, vpn, ppn, npages, node->prot, &failed);
                 total_cleared += cleared;
                 unmap_sub_chunk_map_count_checked(
@@ -2589,8 +2589,8 @@ int ummu_interval_unmap_range(AddressSpace* as, ummu_interval_t* iv,
 }
 
 int ummu_host_unmap_range_filtered(content_host_t* host,
-                                   uint64_t host_off_start,
-                                   uint64_t host_off_end,
+                                   u64 host_off_start,
+                                   u64 host_off_end,
                                    ummu_unmap_chunk_filter_t filter,
                                    ummu_unmap_result* res)
 {
@@ -2599,8 +2599,8 @@ int ummu_host_unmap_range_filtered(content_host_t* host,
 }
 
 int ummu_host_unmap_range(content_host_t* host,
-                          uint64_t host_off_start,
-                          uint64_t host_off_end,
+                          u64 host_off_start,
+                          u64 host_off_end,
                           ummu_unmap_result* res)
 {
     /* 兼容包装：ALL（RESIDENT + BORROWED）。 */
@@ -2608,7 +2608,7 @@ int ummu_host_unmap_range(content_host_t* host,
                                           UMMU_UNMAP_ALL, res);
 }
 
-int ummu_binding_resize(binding_t* node, uint64_t new_bytes)
+int ummu_binding_resize(binding_t* node, u64 new_bytes)
 {
     if (node == nullptr || node->host == nullptr || new_bytes == 0) {
         return -EINVAL;
@@ -2622,13 +2622,13 @@ int ummu_binding_resize(binding_t* node, uint64_t new_bytes)
 
 /* S4：mprotect 私有映射可写前置快照（见 ummu.h 契约）。 */
 int ummu_interval_snapshot_private_bindings(
-    ummu_interval_t* iv, uint64_t va_lo, uint64_t va_hi,
-    ummu_private_bind_desc* out, uint32_t cap)
+    ummu_interval_t* iv, u64 va_lo, u64 va_hi,
+    ummu_private_bind_desc* out, u32 cap)
 {
     if (iv == nullptr || out == nullptr || cap == 0) return -EINVAL;
     if (va_lo >= va_hi) return 0;
 
-    uint32_t n = 0;
+    u32 n = 0;
     int err = 0;
     bool failed = false;
     for (auto it = iv->bindings.begin();
@@ -2638,10 +2638,10 @@ int ummu_interval_snapshot_private_bindings(
             node.host->klass != CONTENT_PRIVATE_FILE) {
             continue;
         }
-        const uint64_t b_lo = node.vbase;
-        const uint64_t b_hi = node.vbase + node.bytes;
-        const uint64_t lo = b_lo > va_lo ? b_lo : va_lo;
-        const uint64_t hi = b_hi < va_hi ? b_hi : va_hi;
+        const u64 b_lo = node.vbase;
+        const u64 b_hi = node.vbase + node.bytes;
+        const u64 lo = b_lo > va_lo ? b_lo : va_lo;
+        const u64 hi = b_hi < va_hi ? b_hi : va_hi;
         if (hi <= lo) continue;
         if (n >= cap) {
             err = -ENOSPC;
@@ -2661,7 +2661,7 @@ int ummu_interval_snapshot_private_bindings(
     }
 
     if (failed) {
-        for (uint32_t i = 0; i < n; ++i) {
+        for (u32 i = 0; i < n; ++i) {
             (void)ummu_host_put(out[i].host);
             out[i] = ummu_private_bind_desc{};
         }
@@ -2697,7 +2697,7 @@ int ummu_faultin_page(const ummu_faultin_req* req,
 
     /* 故障地址 → proxy 窗口内偏移（按页下取整）。快照里的 vbase / vaddr
      * 都来自同一 binding，vaddr 已保证落在 [vbase, vbase+bytes)。 */
-    const uint64_t off =
+    const u64 off =
         (req->vaddr - req->vbase + req->host_off) & ~0xFFFull;
 
     /* 按需取页：get-or-fill + pin。失败返回负 errno（host_rc）。
@@ -2722,14 +2722,14 @@ int ummu_faultin_page(const ummu_faultin_req* req,
         /* 快照旧 BORROWED alias（仅用于清旧 present PTE / 扣 map_count）。
          * 锁内只拷值，放锁后调 AS（AS.lock 叶锁，不与 host.lock 同持）。 */
         chunk* old_alias = nullptr;
-        uint64_t old_map_count = 0;
-        uint64_t old_phys = 0;
+        u64 old_map_count = 0;
+        u64 old_phys = 0;
         {
             spinlock_interrupt_about_guard g(req->host->lock);
             chunk* cur = content_host_tree(req->host)->pages.find(off);
             if (cur != nullptr && cur->state() == ummu::chunk_state::borrowed &&
                 cur->map_count > 0) {
-                const uint64_t phys = chunk_phys_base(*cur);
+                const u64 phys = chunk_phys_base(*cur);
                 if (phys != 0) {
                     old_alias = cur;
                     old_map_count = cur->map_count;
@@ -2739,8 +2739,8 @@ int ummu_faultin_page(const ummu_faultin_req* req,
         }
         if (old_alias != nullptr) {
             had_old_alias = true;
-            const uint64_t va = req->vbase + (off - req->host_off);
-            const uint64_t vpn = va >> 12;
+            const u64 va = req->vbase + (off - req->host_off);
+            const u64 vpn = va >> 12;
             if (old_map_count == 1) {
                 vm_interval mi{};
                 mi.vpn    = vpn;
@@ -2802,26 +2802,26 @@ int ummu_faultin_page(const ummu_faultin_req* req,
         ummu_chunk_put(req->host, c, 0);
         return -EFAULT;
     }
-    const uint64_t cbytes = 1ull << (12 + c->order());
-    const uint64_t coff   = off & ~(cbytes - 1);
+    const u64 cbytes = 1ull << (12 + c->order());
+    const u64 coff   = off & ~(cbytes - 1);
     /* BORROWED 统一经 chunk_phys_base 解源 chunk；返回 0（源非 RESIDENT /
      * 坏记录）按坏 chunk 报错，绝不静默映射 paddr 0。 */
-    const uint64_t cbase  = chunk_phys_base(*c);
+    const u64 cbase  = chunk_phys_base(*c);
     if (cbase == 0) {
         ummu_chunk_put(req->host, c, 0);
         return -EFAULT;
     }
-    const uint64_t cphys  = cbase & ~(cbytes - 1);
+    const u64 cphys  = cbase & ~(cbytes - 1);
 
     /* binding 的 host 起点必须页对齐（ummu_bind 已校验），按页取整计算。 */
-    const uint64_t b_lo = req->host_off;
-    const uint64_t b_hi = (req->host_off + req->bytes + 0xFFFull) & ~0xFFFull;
+    const u64 b_lo = req->host_off;
+    const u64 b_hi = (req->host_off + req->bytes + 0xFFFull) & ~0xFFFull;
 
-    uint64_t lo = coff > b_lo ? coff : b_lo;
-    uint64_t hi = coff + cbytes;
+    u64 lo = coff > b_lo ? coff : b_lo;
+    u64 hi = coff + cbytes;
     if (hi > b_hi) hi = b_hi;
 
-    uint64_t cvirt = req->vbase + (lo - req->host_off);
+    u64 cvirt = req->vbase + (lo - req->host_off);
     if (hi > lo && cvirt + (hi - lo) > req->vend) {
         hi = lo + (req->vend - cvirt);
     }
@@ -2830,7 +2830,7 @@ int ummu_faultin_page(const ummu_faultin_req* req,
         ummu_chunk_put(req->host, c, 0);
         return -EFAULT;
     }
-    uint64_t ppn = (cphys + (lo - coff)) >> 12;
+    u64 ppn = (cphys + (lo - coff)) >> 12;
 
     ummu_chunk_map_req mreq{};
     mreq.as        = req->as;
@@ -2902,19 +2902,19 @@ int ummu_faultin_page(const ummu_faultin_req* req,
  * process_vm_table.lock → AddressSpace::lock 的新锁序）。
  * host 用 ummu_host_get 保活跨锁；munmap 竞态由回锁校验 + host pin 兜底。
  */
-int ummu_ensure_page(process* p, uint64_t vaddr, bool for_write)
+int ummu_ensure_page(process* p, u64 vaddr, bool for_write)
 {
     if (p == nullptr || p->vm == nullptr || p->as == nullptr) {
         return -EFAULT;
     }
 
-    const uint64_t va = vaddr & ~0xFFFull;
+    const u64 va = vaddr & ~0xFFFull;
 
     content_host_t* host = nullptr;
-    uint64_t host_off = 0;
-    uint64_t bytes    = 0;
-    uint64_t vbase    = 0;
-    uint64_t vend     = 0;
+    u64 host_off = 0;
+    u64 bytes    = 0;
+    u64 vbase    = 0;
+    u64 vend     = 0;
     pgaccess prot{};
     ummu_interval_t* held_iv = nullptr;
 
@@ -3003,7 +3003,7 @@ int ummu_ensure_page(process* p, uint64_t vaddr, bool for_write)
  *   · zero ：ANON，窗口 [0, bytes)，页全部懒分配为零（BSS / 栈 / mmap）。
  * H-5 起 H1 image / seed 入口已淘汰；文件背衬走 Inode / private_file_t。
  * ════════════════════════════════════════════════════════════════════════ */
-int ummu_host_zero_create(uint64_t bytes, content_host_t** out)
+int ummu_host_zero_create(u64 bytes, content_host_t** out)
 {
     if (out == nullptr) return -EINVAL;
     *out = nullptr;
@@ -3053,7 +3053,7 @@ int ummu_host_put(content_host_t* host)
 bool ummu_interval_try_hold(ummu_interval_t* iv)
 {
     if (iv == nullptr || iv->dying) return false;
-    const uint32_t cur = __atomic_load_n(&iv->active_users, __ATOMIC_ACQUIRE);
+    const u32 cur = __atomic_load_n(&iv->active_users, __ATOMIC_ACQUIRE);
     if (cur == UINT32_MAX) return false;
     __atomic_add_fetch(&iv->active_users, 1u, __ATOMIC_ACQ_REL);
     return true;
@@ -3062,7 +3062,7 @@ bool ummu_interval_try_hold(ummu_interval_t* iv)
 void ummu_interval_put(ummu_interval_t* iv)
 {
     if (iv == nullptr) return;
-    uint32_t cur = __atomic_load_n(&iv->active_users, __ATOMIC_ACQUIRE);
+    u32 cur = __atomic_load_n(&iv->active_users, __ATOMIC_ACQUIRE);
     while (cur != 0) {
         if (__atomic_compare_exchange_n(&iv->active_users, &cur, cur - 1u,
                                         false, __ATOMIC_ACQ_REL,
@@ -3109,13 +3109,13 @@ int ummu_init()
  *   create：堆分配 + 真构造；prot 存入 VMA 供 AddressSpace 生成 PTE。
  *   destroy：要求 bindings 已空（先 ummu_unbind_all），否则拒绝，不静默漏节点。
  * ════════════════════════════════════════════════════════════════════════ */
-int ummu_interval_create(uint64_t vbase, uint64_t npages,
+int ummu_interval_create(u64 vbase, u64 npages,
                          pgaccess prot, ummu_interval_t** out)
 {
     if (out == nullptr) return -EINVAL;
     *out = nullptr;
     if (npages == 0 || npages > (UINT64_MAX >> 12)) return -EINVAL;
-    const uint64_t bytes = npages << 12;
+    const u64 bytes = npages << 12;
     if (vbase == 0 || vbase > UINT64_MAX - bytes) return -EINVAL;
 
     ummu_interval_t* iv = new ummu_interval_t{};
@@ -3161,7 +3161,7 @@ int ummu_interval_destroy(ummu_interval_t* iv)
  *   在 host.lock 释放后、锁外调用 host->ops->release（不 cast 具体宿主）。
  * ════════════════════════════════════════════════════════════════════════ */
 int ummu_bind(ummu_interval_t* iv, content_host_t* host,
-              uint64_t vbase, uint64_t bytes, uint64_t host_off)
+              u64 vbase, u64 bytes, u64 host_off)
 {
     if (iv == nullptr || host == nullptr || bytes == 0) return -EINVAL;
     /* I2：binding ⊆ interval。 */
@@ -3283,7 +3283,7 @@ int ummu_unbind_all(ummu_interval_t* iv)
  *                              绑定引用 +1）。
  * 失败时把已做的搬移/切分逆序回滚，interval 树与两条链保持原状。
  */
-int ummu_interval_split(ummu_interval_t* iv, uint64_t X,
+int ummu_interval_split(ummu_interval_t* iv, u64 X,
                         ummu_interval_t** out_right)
 {
     if (out_right == nullptr) return -EINVAL;
@@ -3293,7 +3293,7 @@ int ummu_interval_split(ummu_interval_t* iv, uint64_t X,
         return -EINVAL;
     }
 
-    const uint64_t right_pages = (iv->vend - X) >> 12;
+    const u64 right_pages = (iv->vend - X) >> 12;
     ummu_interval_t* right = nullptr;
     const int crc = ummu_interval_create(X, right_pages, iv->prot, &right);
     if (crc < 0) return crc;
@@ -3302,7 +3302,7 @@ int ummu_interval_split(ummu_interval_t* iv, uint64_t X,
     right->shared_file = iv->shared_file;
     right->shared_file_writeable = iv->shared_file_writeable;
 
-    const uint64_t orig_vend = iv->vend;
+    const u64 orig_vend = iv->vend;
     /* 先缩短左半：树里 iv 的 [vbase, vend) 若仍覆盖 X，插入右半会被判重叠。 */
     iv->vend = X;
 
@@ -3355,7 +3355,7 @@ int ummu_interval_split(ummu_interval_t* iv, uint64_t X,
     binding_t* cross = iv->bindings.empty() ? nullptr : iv->bindings.back();
     if (cross != nullptr && cross->vbase < X &&
         cross->vbase + cross->bytes > X) {
-        const uint64_t left_bytes = X - cross->vbase;
+        const u64 left_bytes = X - cross->vbase;
         binding_t* rn = new binding_t{};
         if (rn == nullptr) {
             rollback();
@@ -3454,15 +3454,15 @@ int ummu_interval_teardown_sweep(ummu_interval_t* iv)
      * 固定数组避免锁内堆分配。溢出只影响「孤儿回收及时性」，不影响正确性：
      * 溢出的 proxy 不取临时引用、不 sweep，等它最后一个绑定者 teardown 时
      * 由 host 归零释放整体回收。 */
-    constexpr uint32_t kMaxProxies = 32;
+    constexpr u32 kMaxProxies = 32;
     content_host_t* survivors[kMaxProxies];
     bool held[kMaxProxies];
-    uint32_t n = 0;
+    u32 n = 0;
 
     for (auto it = iv->bindings.begin(); it != iv->bindings.end(); ++it) {
         content_host_t* h = it->host;
         if (h == nullptr) continue;
-        uint32_t k = 0;
+        u32 k = 0;
         while (k < n && survivors[k] != h) ++k;
         if (k < n) continue;
         if (n >= kMaxProxies) continue;   /* 溢出：不保活、不 sweep */
@@ -3473,13 +3473,13 @@ int ummu_interval_teardown_sweep(ummu_interval_t* iv)
 
     const int sub = ummu_unbind_all(iv);
     if (sub < 0) {
-        for (uint32_t i = 0; i < n; ++i) {
+        for (u32 i = 0; i < n; ++i) {
             if (held[i]) (void)ummu_host_put(survivors[i]);
         }
         return sub;
     }
 
-    for (uint32_t i = 0; i < n; ++i) {
+    for (u32 i = 0; i < n; ++i) {
         if (!held[i]) continue;
         /* 临时引用占 1：>1 说明还有外部引用/绑定，宿主在解绑后仍存活，
          * 需要回收本次 unbind 挖出的空洞；==1 时交由 host_put 触发的
@@ -3488,7 +3488,7 @@ int ummu_interval_teardown_sweep(ummu_interval_t* iv)
             ummu_proxy_sweep_holes(survivors[i]);
         }
     }
-    for (uint32_t i = 0; i < n; ++i) {
+    for (u32 i = 0; i < n; ++i) {
         if (held[i]) (void)ummu_host_put(survivors[i]);
     }
 
@@ -3533,18 +3533,18 @@ void ummu_proxy_sweep_holes(content_host_t* host)
         return;
     const bool is_anon = (host->klass == CONTENT_ANON);
     content_tree* tree = content_host_tree(host);
-    constexpr uint32_t kBatch = 32;
+    constexpr u32 kBatch = 32;
     /* page_index::for_each_range 内部做 len+0xFFF 防溢出换算，这里留出 4K
      * 余量，保证从任意 cursor 到键空间末端都能覆盖且不 ulen 回绕。 */
-    const uint64_t kScanLen = UINT64_MAX - 0xFFFull;
-    uint64_t cursor = 0;
+    const u64 kScanLen = UINT64_MAX - 0xFFFull;
+    u64 cursor = 0;
 
     for (;;) {
         chunk* retired[kBatch];
-        uint64_t retired_keys[kBatch];
-        uint32_t n = 0;
+        u64 retired_keys[kBatch];
+        u32 n = 0;
         bool reached_end = false;
-        uint64_t next_cursor = cursor;
+        u64 next_cursor = cursor;
 
         {
             /* 锁内只摘链：先收集孤儿指针，再按 key 擦除。
@@ -3552,19 +3552,19 @@ void ummu_proxy_sweep_holes(content_host_t* host)
              * 再逐个 erase；erase 返回被摘下的 chunk*，即锁外要 retire 的对象。 */
             spinlock_interrupt_about_guard g(host->lock);
             sweep_cover_t covers[kMaxSweepCover];
-            uint32_t ncover = 0;
+            u32 ncover = 0;
             const bool cover_ok = sweep_cover_locked(host, covers, &ncover);
 
             chunk* victims[kBatch];
-            uint64_t victim_keys[kBatch];
-            uint32_t vn = 0;
-            uint32_t examined = 0;
-            uint64_t last_off = 0;
-            uint64_t last_size = 0;
-            tree->pages.for_each_range(cursor, kScanLen, [&](uint64_t off, chunk& c) {
+            u64 victim_keys[kBatch];
+            u32 vn = 0;
+            u32 examined = 0;
+            u64 last_off = 0;
+            u64 last_size = 0;
+            tree->pages.for_each_range(cursor, kScanLen, [&](u64 off, chunk& c) {
                 if (off < cursor) return true;
                 last_off = off;
-                const uint64_t csize = 4096ULL << (c.order() & 31u);
+                const u64 csize = 4096ULL << (c.order() & 31u);
                 last_size = csize;
                 ++examined;
 
@@ -3597,7 +3597,7 @@ void ummu_proxy_sweep_holes(content_host_t* host)
                 next_cursor = last_off + last_size;
             }
 
-            for (uint32_t i = 0; i < vn; ++i) {
+            for (u32 i = 0; i < vn; ++i) {
                 /* victims[i] 在 erase 前有效；erase 后旧指针作废，用返回的 old。
                  * erase 返回 null 理论上不可达（刚在锁内看到过），跳过不碰野指针。 */
                 (void)victims;
@@ -3615,8 +3615,8 @@ void ummu_proxy_sweep_holes(content_host_t* host)
         /* 锁外做统一状态分派：RESIDENT 放帧、SWAPPED 还槽（绝不当 paddr）、
          * BORROWED 经宿主 retire_borrowed 归还借用（缺省仅 delete），在途 busy
          * 不删并延迟（若摘链后才发现 busy 则放回树）。 */
-        uint64_t freed = 0;
-        for (uint32_t i = 0; i < n; ++i) {
+        u64 freed = 0;
+        for (u32 i = 0; i < n; ++i) {
             chunk* c = retired[i];
             if (c == nullptr) continue;
             if (c->state() == ummu::chunk_state::borrowed) {

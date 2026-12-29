@@ -1,7 +1,7 @@
 #include "util/OS_utils.h"
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
 #include "linker_symbols.h"
-#include "stdint.h"
+#include "abi/base_types.h"
 #include "memory/memory_base.h"
 #ifdef USER_MODE
 #include <x86intrin.h>
@@ -9,27 +9,27 @@
 #ifdef KERNEL_MODE 
 #include "kintrin.h"
 #endif
-typedef uint64_t size_t;
+typedef u64 size_t;
 
 
-uint64_t align_down(uint64_t x, uint64_t a){ return x & ~(a-1); }
+u64 align_down(u64 x, u64 a){ return x & ~(a-1); }
 
 // min/max 函数实现
-uint64_t min(uint64_t a, uint64_t b) {
+u64 min(u64 a, u64 b) {
     return (a < b) ? a : b;
 }
 
-uint64_t max(uint64_t a, uint64_t b) {
+u64 max(u64 a, u64 b) {
     return (a > b) ? a : b;
 }
 
 // log2 函数实现：计算以2为底的对数（向上取整）
-uint8_t log2(uint64_t value) {
+u8 log2(u64 value) {
     if (value == 0) return 0;
     if (value == 1) return 0;
     
-    uint8_t result = 0;
-    uint64_t temp = value - 1; // 减1后向下取整，等效于原值向上取整
+    u8 result = 0;
+    u64 temp = value - 1; // 减1后向下取整，等效于原值向上取整
     
     while (temp > 0) {
         temp >>= 1;
@@ -40,24 +40,24 @@ uint8_t log2(uint64_t value) {
 }
 
 // log2_up 函数实现：计算以2为底的对数（向下取整）
-uint8_t log2_up(uint64_t value) {
+u8 log2_up(u64 value) {
     if (value == 0) return 0;
-    uint8_t result = 0;
+    u8 result = 0;
     while (value > 1) {
         value >>= 1;
         result++;
     }
     return result;
 }
-uint64_t alignup_and_shift_right(uint64_t value, uint8_t align_log2)
+u64 alignup_and_shift_right(u64 value, u8 align_log2)
 {
     return align_up(value, 1ull<<align_log2)>>align_log2;
 }
-uint64_t format_num_to_buffer(char* out, uint64_t raw, num_format_t format, numer_system_select radix)
+u64 format_num_to_buffer(char* out, u64 raw, num_format_t format, numer_system_select radix)
 {
     if (!out) return 0;
 
-    uint8_t len_in_bytes = 8;
+    u8 len_in_bytes = 8;
     bool is_signed = false;
     switch (format) {
         case num_format_t::u8_fmt:  len_in_bytes = 1; is_signed = false; break;
@@ -71,11 +71,11 @@ uint64_t format_num_to_buffer(char* out, uint64_t raw, num_format_t format, nume
         default: break;
     }
 
-    uint64_t mask = ~0ULL;
+    u64 mask = ~0ULL;
     if (len_in_bytes < 8) {
         mask = (1ULL << (len_in_bytes * 8)) - 1;
     }
-    uint64_t value = raw & mask;
+    u64 value = raw & mask;
     bool negative = false;
     if (radix == numer_system_select::DEC && is_signed) {
         const bool sign_bit_set = (value >> (len_in_bytes * 8 - 1)) & 1;
@@ -85,17 +85,17 @@ uint64_t format_num_to_buffer(char* out, uint64_t raw, num_format_t format, nume
         }
     }
 
-    uint32_t base = 10;
+    u32 base = 10;
     if (radix == numer_system_select::BIN) base = 2;
     else if (radix == numer_system_select::HEX) base = 16;
 
     char rev[70];
-    uint32_t idx = 0;
+    u32 idx = 0;
     if (value == 0) {
         rev[idx++] = '0';
     } else {
         while (value > 0) {
-            const uint32_t digit = value % base;
+            const u32 digit = value % base;
             value /= base;
             rev[idx++] = (digit < 10) ? static_cast<char>('0' + digit)
                                       : static_cast<char>('A' + (digit - 10));
@@ -104,7 +104,7 @@ uint64_t format_num_to_buffer(char* out, uint64_t raw, num_format_t format, nume
     if (negative) {
         rev[idx++] = '-';
     }
-    for (uint32_t i = 0; i < idx; ++i) {
+    for (u32 i = 0; i < idx; ++i) {
         out[i] = rev[idx - 1 - i];
     }
     return idx;
@@ -124,7 +124,7 @@ extern "C" void __wrap___stack_chk_fail(void)
     __kspace_stack_chk_fail();
 }
 
-bool is_aligned(uint64_t value, uint8_t align_log2)
+bool is_aligned(u64 value, u8 align_log2)
 {
     return !(value & ((1ull << align_log2) - 1));
 }
@@ -140,7 +140,7 @@ bool is_aligned(uint64_t value, uint8_t align_log2)
  */
 bool is_addr_kernel_address(void *addr)
 {
-    return (uint64_t)addr >= (uint64_t)&base_kernel_address;
+    return (u64)addr >= (u64)&base_kernel_address;
 }
 int vm_interval_to_pages_info(seg_to_pages_info_pakage_t &result, vm_interval interval)
 {
@@ -156,7 +156,7 @@ int vm_interval_to_pages_info(seg_to_pages_info_pakage_t &result, vm_interval in
 }
 
 // 获取2bit宽度位图中指定索引的值（返回0-3）
-uint64_t align_up(uint64_t value, uint64_t alignment) {
+u64 align_up(u64 value, u64 alignment) {
     // 检查alignment是否为2的幂
     if ((alignment & (alignment - 1)) != 0) {
         // 如果不是2的幂，可以返回0或者处理错误
@@ -166,79 +166,79 @@ uint64_t align_up(uint64_t value, uint64_t alignment) {
     return (value + alignment - 1) & ~(alignment - 1);
 }
 /* 带写屏障的8位原子写入（编译器原语，跨ISA） */
-void atomic_write8_wmb(volatile void *addr, uint8_t val)
+void atomic_write8_wmb(volatile void *addr, u8 val)
 {
-    __atomic_store_n((volatile uint8_t *)addr, val, __ATOMIC_RELEASE);
+    __atomic_store_n((volatile u8 *)addr, val, __ATOMIC_RELEASE);
 }
 
 /* 带写屏障的16位原子写入（编译器原语，跨ISA） */
-void atomic_write16_wmb(volatile void *addr, uint16_t val)
+void atomic_write16_wmb(volatile void *addr, u16 val)
 {
-    __atomic_store_n((volatile uint16_t *)addr, val, __ATOMIC_RELEASE);
+    __atomic_store_n((volatile u16 *)addr, val, __ATOMIC_RELEASE);
 }
 
 /* 带写屏障的32位原子写入（编译器原语，跨ISA） */
-void atomic_write32_wmb(volatile void *addr, uint32_t val)
+void atomic_write32_wmb(volatile void *addr, u32 val)
 {
-    __atomic_store_n((volatile uint32_t *)addr, val, __ATOMIC_RELEASE);
+    __atomic_store_n((volatile u32 *)addr, val, __ATOMIC_RELEASE);
 }
 
 /* 带写屏障的64位原子写入（编译器原语，跨ISA） */
-void atomic_write64_wmb(volatile void *addr, uint64_t val)
+void atomic_write64_wmb(volatile void *addr, u64 val)
 {
-    __atomic_store_n((volatile uint64_t *)addr, val, __ATOMIC_RELEASE);
+    __atomic_store_n((volatile u64 *)addr, val, __ATOMIC_RELEASE);
 }
 
 /* 带读屏障的8位原子读取（编译器原语，跨ISA） */
-uint8_t atomic_read8_rmb(volatile void *addr)
+u8 atomic_read8_rmb(volatile void *addr)
 {
-    return __atomic_load_n((volatile uint8_t *)addr, __ATOMIC_ACQUIRE);
+    return __atomic_load_n((volatile u8 *)addr, __ATOMIC_ACQUIRE);
 }
 
 /* 带读屏障的16位原子读取（编译器原语，跨ISA） */
-uint16_t atomic_read16_rmb(volatile void *addr)
+u16 atomic_read16_rmb(volatile void *addr)
 {
-    return __atomic_load_n((volatile uint16_t *)addr, __ATOMIC_ACQUIRE);
+    return __atomic_load_n((volatile u16 *)addr, __ATOMIC_ACQUIRE);
 }
 
 /* 带读屏障的32位原子读取（编译器原语，跨ISA） */
-uint32_t atomic_read32_rmb(volatile void *addr)
+u32 atomic_read32_rmb(volatile void *addr)
 {
-    return __atomic_load_n((volatile uint32_t *)addr, __ATOMIC_ACQUIRE);
+    return __atomic_load_n((volatile u32 *)addr, __ATOMIC_ACQUIRE);
 }
 
 /* 带读屏障的64位原子读取（编译器原语，跨ISA） */
-uint64_t atomic_read64_rmb(volatile void *addr)
+u64 atomic_read64_rmb(volatile void *addr)
 {
-    return __atomic_load_n((volatile uint64_t *)addr, __ATOMIC_ACQUIRE);
+    return __atomic_load_n((volatile u64 *)addr, __ATOMIC_ACQUIRE);
 }
 
 /* 带回读验证的8位原子写入（编译器原语，跨ISA） */
-void atomic_write8_rdbk(volatile void *addr, uint8_t val)
+void atomic_write8_rdbk(volatile void *addr, u8 val)
 {
     atomic_write8_wmb(addr, val);
-    while (__atomic_load_n((volatile uint8_t *)addr, __ATOMIC_ACQUIRE) != val);
+    while (__atomic_load_n((volatile u8 *)addr, __ATOMIC_ACQUIRE) != val);
 }
 
 /* 带回读验证的16位原子写入（编译器原语，跨ISA） */
-void atomic_write16_rdbk(volatile void *addr, uint16_t val)
+void atomic_write16_rdbk(volatile void *addr, u16 val)
 {
     atomic_write16_wmb(addr, val);
-    while (__atomic_load_n((volatile uint16_t *)addr, __ATOMIC_ACQUIRE) != val);
+    while (__atomic_load_n((volatile u16 *)addr, __ATOMIC_ACQUIRE) != val);
 }
 
 /* 带回读验证的32位原子写入（编译器原语，跨ISA） */
-void atomic_write32_rdbk(volatile void *addr, uint32_t val)
+void atomic_write32_rdbk(volatile void *addr, u32 val)
 {
     atomic_write32_wmb(addr, val);
-    while (__atomic_load_n((volatile uint32_t *)addr, __ATOMIC_ACQUIRE) != val);
+    while (__atomic_load_n((volatile u32 *)addr, __ATOMIC_ACQUIRE) != val);
 }
 
 /* 带回读验证的64位原子写入（编译器原语，跨ISA） */
-void atomic_write64_rdbk(volatile void *addr, uint64_t val)
+void atomic_write64_rdbk(volatile void *addr, u64 val)
 {
     atomic_write64_wmb(addr, val);
-    while (__atomic_load_n((volatile uint64_t *)addr, __ATOMIC_ACQUIRE) != val);
+    while (__atomic_load_n((volatile u64 *)addr, __ATOMIC_ACQUIRE) != val);
 }
 
 

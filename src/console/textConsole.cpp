@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "console/textConsole.h"
 #include <cerrno>
 #include "util/OS_utils.h"
@@ -7,14 +8,14 @@
 TextViewport textconsole_GoP::view = {};
 TextCursor textconsole_GoP::cursor = {};
 const unsigned char* textconsole_GoP::font_bitmap = nullptr;
-uint32_t textconsole_GoP::font_color = 0;
-uint32_t textconsole_GoP::background_color = 0;
+u32 textconsole_GoP::font_color = 0;
+u32 textconsole_GoP::background_color = 0;
 bool textconsole_GoP::ready = false;
 int textconsole_GoP::Init(
     const unsigned char* font_bitmap_param,
     Vec2i cell_size,
-    uint32_t font_color_param,
-    uint32_t background_color_param
+    u32 font_color_param,
+    u32 background_color_param
 )
 {
     if (ready)
@@ -85,7 +86,7 @@ void textconsole_GoP::PutChar(char ch)
 
             // unifont plane0 契约（unifont_embed.h）：码点恒等索引，32B/码点，
             // 行主 MSB-first，半角字形只占每行左 1 字节（右半恒 0，不画）。
-            const uint8_t* glyph = font_bitmap + (uint32_t)uch * UNIFONT_CELL_BYTES;
+            const u8* glyph = font_bitmap + (u32)uch * UNIFONT_CELL_BYTES;
 
             Vec2i base_pos = {
                 view.pos.x + cursor.m * view.cell.x,
@@ -97,7 +98,7 @@ void textconsole_GoP::PutChar(char ch)
 
             // 逐行逐 bit 绘制前景像素（cell 8 宽 = 每行左 1 字节）
             for (int row = 0; row < view.cell.y; ++row) {
-                const uint8_t bitmap_byte = glyph[row * UNIFONT_ROW_BYTES];
+                const u8 bitmap_byte = glyph[row * UNIFONT_ROW_BYTES];
                 for (int bit = 0; bit < 8; ++bit) {
                     if (bitmap_byte & (0x80 >> bit)) {
                         Vec2i pixel_pos = { base_pos.x + bit, base_pos.y + row };
@@ -122,10 +123,10 @@ void textconsole_GoP::PutChar(char ch)
     }
 }
 
-void textconsole_GoP::PutString(const char* s,uint64_t len)
+void textconsole_GoP::PutString(const char* s,u64 len)
 {
     if (!ready || s == nullptr) return;
-    uint64_t left=len;
+    u64 left=len;
     for (const char* p = s; *p&&left; ++p,left--) {
         PutChar(*p);
     }

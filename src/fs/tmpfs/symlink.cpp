@@ -20,6 +20,7 @@
  * 不打印、不取 `s_vfs_lock`（VFS 事务层持有），不碰 dentry 状态。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include "abi/base_types.h"
 #include <cerrno>
 #include "fs/tmpfs/tmpfs.h"
 #include "fs/tmpfs/tmpfs_inode.h"
@@ -34,7 +35,7 @@ namespace {
 
 /* 名字载体校验：与 namei.cpp 的 tmpfs_name_check 同判据（该函数是 TU 内
  * static，不复用；这里只差一行，独立写比导出内部符号更干净）。 */
-int symlink_name_check(inode_t* dir, const char* name, uint16_t name_len)
+int symlink_name_check(inode_t* dir, const char* name, u16 name_len)
 {
     if (!dir || !dir->i_sb) return -static_cast<int>(EINVAL);
     if (!name || name_len == 0) return -static_cast<int>(EINVAL);
@@ -58,14 +59,14 @@ int tmpfs_symlink(inode_t* dir, dentry_t* new_dentry, const char* target,
     if (!SPARROW_S_ISDIR(dir->i_mode)) return -static_cast<int>(ENOTDIR);
 
     const char*    name     = new_dentry->d_name;
-    const uint16_t name_len = new_dentry->d_name_len;
+    const u16 name_len = new_dentry->d_name_len;
 
     int ret = symlink_name_check(dir, name, name_len);
     if (ret != 0) return ret;
 
     /* 目标长度：VFS 已按 `0 → -ENOENT`、`> VFS_PATH_MAX-1 → -ENAMETOOLONG`
      * 把关；后端再挡一次是防御（直达后端的宿主测试 / 未来调用点）。 */
-    uint32_t tlen = 0;
+    u32 tlen = 0;
     while (target[tlen] != '\0') ++tlen;
     if (tlen == 0) return -static_cast<int>(EINVAL);
     if (tlen > VFS_PATH_MAX - 1) return -static_cast<int>(ENAMETOOLONG);
@@ -77,12 +78,12 @@ int tmpfs_symlink(inode_t* dir, dentry_t* new_dentry, const char* target,
 
     inode_t* ino = nullptr;
     ret = tmpfs_inode_new(dir->i_sb,
-                          static_cast<uint32_t>(S_IFLNK) | 0777u, &ino);
+                          static_cast<u32>(S_IFLNK) | 0777u, &ino);
     if (ret != 0) return ret;   /* *out_inode 保持 nullptr */
 
     /* 目标字节 = 文件内容：写进页树，i_size 由 pages_write 推进。 */
-    const int64_t wn = tmpfs_pages_write(ino, 0, target, tlen);
-    if (wn < 0 || static_cast<uint32_t>(wn) != tlen) {
+    const i64 wn = tmpfs_pages_write(ino, 0, target, tlen);
+    if (wn < 0 || static_cast<u32>(wn) != tlen) {
         ino->i_nlink = 0;       /* 尚无名字挂着：置 0 后 put 触发销毁 */
         vfs_inode_put(ino);
         return (wn < 0) ? static_cast<int>(wn) : -static_cast<int>(EINVAL);
@@ -102,7 +103,7 @@ int tmpfs_symlink(inode_t* dir, dentry_t* new_dentry, const char* target,
 
 /* ═══════════════════════════════ readlink ═══════════════════════════════ */
 
-int tmpfs_readlink(dentry_t* dentry, char* buf, uint32_t bufsiz)
+int tmpfs_readlink(dentry_t* dentry, char* buf, u32 bufsiz)
 {
     if (!dentry || !dentry->d_inode || !buf) return -static_cast<int>(EINVAL);
 
@@ -112,16 +113,16 @@ int tmpfs_readlink(dentry_t* dentry, char* buf, uint32_t bufsiz)
     /* 返回类型是 int：上限压到 INT_MAX，避免巨大 bufsiz 与短目标比较时溢出。 */
     if (bufsiz > 0x7FFFFFFFu) bufsiz = 0x7FFFFFFFu;
 
-    uint64_t size = 0;
+    u64 size = 0;
     {
         spinlock_interrupt_about_guard g(ino->i_lock);
         size = ino->i_size;
     }
 
-    uint32_t len = (size < bufsiz) ? static_cast<uint32_t>(size) : bufsiz;
+    u32 len = (size < bufsiz) ? static_cast<u32>(size) : bufsiz;
     if (len == 0) return 0;        /* 空目标：成功拷贝 0 字节 */
 
-    const int64_t n = tmpfs_pages_read(ino, 0, buf, len);
+    const i64 n = tmpfs_pages_read(ino, 0, buf, len);
     if (n < 0) return static_cast<int>(n);
     return static_cast<int>(n);
 }

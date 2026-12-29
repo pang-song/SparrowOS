@@ -19,22 +19,22 @@
  *     出锁后 `bq_flush_pending`，不分配、不打印、不睡眠；
  *   · 槽是 9014 B 静态数组，不用 FreePagesAllocator / PHYACC。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "abi/src_loc.h"
 #include "net/net_device.h"
 #include "net/spdb/spdb_frame_common.h"
 
 struct spdb_rx_slot_stats_t {
-    uint64_t stored;        ///< 进槽（被消费者取走的帧数见 taken）
-    uint64_t taken;         ///< 被消费者取走
-    uint64_t bad_frame;     ///< spdb_parse 失败（魔数/版本/子头越界）
-    uint64_t wrong_subtype; ///< 不在期待里（方向反了 / 未实现 / 未期待）
-    uint64_t busy_cmd;      ///< 忙时丢弃的 cmd（汇总进 busy 帧）
-    uint64_t duplicate;     ///< 期待的帧重复到达（非 cmd）
-    uint64_t wait_calls;    ///< 落槽等待次数
-    uint64_t wait_wakes;    ///< 从 block 返回次数
-    uint64_t wake_calls;    ///< ISR 取走等待者的次数
+    u64 stored;        ///< 进槽（被消费者取走的帧数见 taken）
+    u64 taken;         ///< 被消费者取走
+    u64 bad_frame;     ///< spdb_parse 失败（魔数/版本/子头越界）
+    u64 wrong_subtype; ///< 不在期待里（方向反了 / 未实现 / 未期待）
+    u64 busy_cmd;      ///< 忙时丢弃的 cmd（汇总进 busy 帧）
+    u64 duplicate;     ///< 期待的帧重复到达（非 cmd）
+    u64 wait_calls;    ///< 落槽等待次数
+    u64 wait_wakes;    ///< 从 block 返回次数
+    u64 wake_calls;    ///< ISR 取走等待者的次数
 };
 
 /// 在 `dev` 上注册 spdb sink。线程上下文；重复 start 幂等返回 0。
@@ -46,7 +46,7 @@ loc_code_t spdb_rx_slot_stop();
 bool spdb_rx_slot_ready();
 
 /// 设置唯一期待的 subtype（0xFFFF = 不收）。take 之后自动变成 0xFFFF。
-void spdb_rx_slot_expect(uint16_t subtype);
+void spdb_rx_slot_expect(u16 subtype);
 
 /// 阻塞到「有帧」或 quiesce。返回 true = 槽里有帧（仍需 take）。
 bool spdb_rx_slot_wait();
@@ -56,7 +56,7 @@ bool spdb_rx_slot_wait();
 bool spdb_rx_slot_take(spdb_frame_view_t* out);
 
 /// 读走并清零「忙时丢弃的 cmd」计数。
-uint32_t spdb_rx_slot_take_busy();
+u32 spdb_rx_slot_take_busy();
 
 /// 结束一次命令：清 cmd_in_flight，重新期待 cmd。
 void spdb_rx_slot_finish_cmd();

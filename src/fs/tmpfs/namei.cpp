@@ -23,6 +23,7 @@
  * 计数改写持 `i_lock`，锁内只改计数，不分配、不释放。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include "abi/base_types.h"
 #include <cerrno>
 #include "fs/tmpfs/tmpfs.h"
 #include "fs/tmpfs/tmpfs_inode.h"
@@ -39,7 +40,7 @@ namespace {
 /* 名字载体校验：与 `tmpfs_dir_find` / `tmpfs_dir_add` 的长度判据一致
  * （空名 → EINVAL；超 sb->s_max_name_len → ENAMETOOLONG）。
  * 放在分配 inode 之前，失败不消耗 ino 号、不建目录条目。 */
-int tmpfs_name_check(inode_t* dir, const char* name, uint16_t name_len)
+int tmpfs_name_check(inode_t* dir, const char* name, u16 name_len)
 {
     if (!dir || !dir->i_sb) return -static_cast<int>(EINVAL);
     if (!name || name_len == 0) return -static_cast<int>(EINVAL);
@@ -81,7 +82,7 @@ int tmpfs_lookup(inode_t* dir, dentry_t* candidate, inode_t** out_inode)
 
 /* ════════════════════════════════ create ═════════════════════════════ */
 
-int tmpfs_create(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
+int tmpfs_create(inode_t* dir, dentry_t* new_dentry, u32 mode,
                  inode_t** out_inode)
 {
     if (out_inode) *out_inode = nullptr;
@@ -89,7 +90,7 @@ int tmpfs_create(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
     if (!tmpfs_is_dir(dir)) return -static_cast<int>(ENOTDIR);
 
     const char* name = new_dentry->d_name;
-    const uint16_t name_len = new_dentry->d_name_len;
+    const u16 name_len = new_dentry->d_name_len;
 
     int ret = tmpfs_name_check(dir, name, name_len);
     if (ret != 0) return ret;
@@ -101,7 +102,7 @@ int tmpfs_create(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
 
     inode_t* ino = nullptr;
     ret = tmpfs_inode_new(dir->i_sb,
-                          static_cast<uint32_t>(S_IFREG) | (mode & 07777u),
+                          static_cast<u32>(S_IFREG) | (mode & 07777u),
                           &ino);
     if (ret != 0) return ret;   /* *out_inode 保持 nullptr */
 
@@ -122,23 +123,23 @@ int tmpfs_create(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
 /* 0.2.0 空桩（§5.2）：只建 inode，不做设备接线。类型白名单与 VFS 同口径；
  * FIFO/SOCK（无 pipe/socket 子系统）与目录（走 mkdir）→ -EOPNOTSUPP。
  * `i_fop` 仍是 tmpfs file_ops——打开会被 VFS 的 ENODEV 拦住，后端不另造 fops。 */
-int tmpfs_mknod(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
-                uint32_t rdev, inode_t** out_inode)
+int tmpfs_mknod(inode_t* dir, dentry_t* new_dentry, u32 mode,
+                u32 rdev, inode_t** out_inode)
 {
     if (out_inode) *out_inode = nullptr;
     if (!dir || !new_dentry || !out_inode) return -static_cast<int>(EINVAL);
 
-    const uint32_t type = mode & static_cast<uint32_t>(S_IFMT);
-    if (type != static_cast<uint32_t>(S_IFREG) &&
-        type != static_cast<uint32_t>(S_IFCHR) &&
-        type != static_cast<uint32_t>(S_IFBLK)) {
+    const u32 type = mode & static_cast<u32>(S_IFMT);
+    if (type != static_cast<u32>(S_IFREG) &&
+        type != static_cast<u32>(S_IFCHR) &&
+        type != static_cast<u32>(S_IFBLK)) {
         return -static_cast<int>(EOPNOTSUPP);
     }
 
     if (!tmpfs_is_dir(dir)) return -static_cast<int>(ENOTDIR);
 
     const char*    name     = new_dentry->d_name;
-    const uint16_t name_len = new_dentry->d_name_len;
+    const u16 name_len = new_dentry->d_name_len;
 
     int ret = tmpfs_name_check(dir, name, name_len);
     if (ret != 0) return ret;
@@ -170,7 +171,7 @@ int tmpfs_mknod(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
 
 /* ════════════════════════════════ mkdir ══════════════════════════════ */
 
-int tmpfs_mkdir(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
+int tmpfs_mkdir(inode_t* dir, dentry_t* new_dentry, u32 mode,
                 inode_t** out_inode)
 {
     if (out_inode) *out_inode = nullptr;
@@ -178,7 +179,7 @@ int tmpfs_mkdir(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
     if (!tmpfs_is_dir(dir)) return -static_cast<int>(ENOTDIR);
 
     const char* name = new_dentry->d_name;
-    const uint16_t name_len = new_dentry->d_name_len;
+    const u16 name_len = new_dentry->d_name_len;
 
     int ret = tmpfs_name_check(dir, name, name_len);
     if (ret != 0) return ret;
@@ -190,7 +191,7 @@ int tmpfs_mkdir(inode_t* dir, dentry_t* new_dentry, uint32_t mode,
     /* 新目录 inode：`tmpfs_inode_new` 负责 nlink=2 + u.dir 初始化。 */
     inode_t* ino = nullptr;
     ret = tmpfs_inode_new(dir->i_sb,
-                          static_cast<uint32_t>(S_IFDIR) | (mode & 07777u),
+                          static_cast<u32>(S_IFDIR) | (mode & 07777u),
                           &ino);
     if (ret != 0) return ret;
 
@@ -318,7 +319,7 @@ int tmpfs_link(dentry_t* old_dentry, inode_t* new_dir, dentry_t* new_dentry)
     if (!tmpfs_is_dir(new_dir)) return -static_cast<int>(ENOTDIR);
 
     const char*    name = new_dentry->d_name;
-    const uint16_t name_len = new_dentry->d_name_len;
+    const u16 name_len = new_dentry->d_name_len;
 
     int ret = tmpfs_name_check(new_dir, name, name_len);
     if (ret != 0) return ret;
@@ -333,7 +334,7 @@ int tmpfs_link(dentry_t* old_dentry, inode_t* new_dir, dentry_t* new_dentry)
         bool full = false;
         {
             spinlock_interrupt_about_guard g(target->i_lock);
-            full = (target->i_nlink == static_cast<uint32_t>(UINT32_MAX));
+            full = (target->i_nlink == static_cast<u32>(UINT32_MAX));
         }
         if (full) return -static_cast<int>(EMLINK);
     }
@@ -398,7 +399,7 @@ void tmpfs_reparent_dir(inode_t* old_dir, inode_t* new_dir)
 } // namespace
 
 int tmpfs_rename(inode_t* old_dir, dentry_t* old_dentry,
-                 inode_t* new_dir, dentry_t* new_dentry, uint32_t flags)
+                 inode_t* new_dir, dentry_t* new_dentry, u32 flags)
 {
     if (!old_dir || !old_dentry || !new_dir || !new_dentry) {
         return -static_cast<int>(EINVAL);
@@ -409,9 +410,9 @@ int tmpfs_rename(inode_t* old_dir, dentry_t* old_dentry,
     (void)flags;   /* flags 由 VFS 语义层解释；后端只做目录真相迁移。 */
 
     const char*    old_name = old_dentry->d_name;
-    const uint16_t old_len  = old_dentry->d_name_len;
+    const u16 old_len  = old_dentry->d_name_len;
     const char*    new_name = new_dentry->d_name;
-    const uint16_t new_len  = new_dentry->d_name_len;
+    const u16 new_len  = new_dentry->d_name_len;
 
     int ret = tmpfs_name_check(old_dir, old_name, old_len);
     if (ret != 0) return ret;
@@ -455,7 +456,7 @@ int tmpfs_rename(inode_t* old_dir, dentry_t* old_dentry,
     if (old_dir == new_dir) {
         char* rename_buf = new char[static_cast<size_t>(new_len) + 1u];
         if (!rename_buf) return -static_cast<int>(ENOMEM);
-        for (uint16_t i = 0; i < new_len; ++i) rename_buf[i] = new_name[i];
+        for (u16 i = 0; i < new_len; ++i) rename_buf[i] = new_name[i];
         rename_buf[new_len] = '\0';
 
         if (dst) {

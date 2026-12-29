@@ -15,7 +15,7 @@
 #include "bdev_internal.h"
 
 #include <new>   /* ::operator new（FPA bounce 无 new，但保持统一头） */
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "abi/usercall_abi.h"   /* errno V */
 #include "fs/bdev/swap_header.h" /* Linux swap 分区头只读校验（R7.4） */
@@ -30,8 +30,8 @@
 
 namespace {
 
-constexpr uint64_t kPageSize = 4096;
-constexpr uint64_t kPageMask = kPageSize - 1;
+constexpr u64 kPageSize = 4096;
+constexpr u64 kPageMask = kPageSize - 1;
 
 inline bool is_bdev_inode(const inode_t* ino)
 {
@@ -39,12 +39,12 @@ inline bool is_bdev_inode(const inode_t* ino)
 }
 
 /* fops read/write：只读 f_pos 快照，不推进；实际偏移传 bdev_read/bdev_write。 */
-int64_t bdev_fop_read(file_t* file, void* kbuf, uint64_t len)
+i64 bdev_fop_read(file_t* file, void* kbuf, u64 len)
 {
     if (file == nullptr || file->f_inode == nullptr) {
         return -static_cast<int>(EINVAL);
     }
-    uint64_t off;
+    u64 off;
     {
         spinlock_interrupt_about_guard g(file->f_lock);
         off = file->f_pos;
@@ -52,12 +52,12 @@ int64_t bdev_fop_read(file_t* file, void* kbuf, uint64_t len)
     return bdev_read(file->f_inode, off, kbuf, len);
 }
 
-int64_t bdev_fop_write(file_t* file, const void* kbuf, uint64_t len)
+i64 bdev_fop_write(file_t* file, const void* kbuf, u64 len)
 {
     if (file == nullptr || file->f_inode == nullptr) {
         return -static_cast<int>(EINVAL);
     }
-    uint64_t off;
+    u64 off;
     {
         spinlock_interrupt_about_guard g(file->f_lock);
         off = file->f_pos;
@@ -80,7 +80,7 @@ int bdev_flush_inode(inode_t* ino, bool is_release)
     if (is_release) bdev_stats_note_release();
     else bdev_stats_note_fsync();
 
-    uint64_t size;
+    u64 size;
     {
         spinlock_interrupt_about_guard g(ino->i_lock);
         size = ino->i_size;
@@ -115,8 +115,8 @@ int bdev_fop_release(file_t* file)
 
 /* ioctl：仅 BLKSSZGET（int lbs，out_len=4）与 BLKGETSIZE64（uint64 capacity
  * bytes，out_len=8）；其它 cmd 一律 -ENOTTY（D0-3）。kbuf 是内核 staging。 */
-int bdev_fop_ioctl(file_t* file, uint32_t cmd, void* kbuf, uint32_t len,
-                   uint32_t* out_len)
+int bdev_fop_ioctl(file_t* file, u32 cmd, void* kbuf, u32 len,
+                   u32* out_len)
 {
     if (file == nullptr || file->f_inode == nullptr) {
         return -static_cast<int>(EINVAL);
@@ -125,10 +125,10 @@ int bdev_fop_ioctl(file_t* file, uint32_t cmd, void* kbuf, uint32_t len,
     if (!is_bdev_inode(ino)) return -static_cast<int>(ENOTTY);
 
     if (cmd == BDEV_IOCTL_BLKSSZGET) {
-        if (kbuf == nullptr || len < sizeof(int32_t)) {
+        if (kbuf == nullptr || len < sizeof(i32)) {
             return -static_cast<int>(EINVAL);
         }
-        uint32_t lbs;
+        u32 lbs;
         {
             spinlock_interrupt_about_guard g(ino->i_lock);
             lbs = ino->i_blksize;
@@ -137,22 +137,22 @@ int bdev_fop_ioctl(file_t* file, uint32_t cmd, void* kbuf, uint32_t len,
             bdev_entry_t* e = bdev_i(ino)->entry;
             if (e != nullptr) lbs = e->lbs;
         }
-        const int32_t out = static_cast<int32_t>(lbs);
+        const i32 out = static_cast<i32>(lbs);
         __builtin_memcpy(kbuf, &out, sizeof out);
-        if (out_len != nullptr) *out_len = sizeof(int32_t);
+        if (out_len != nullptr) *out_len = sizeof(i32);
         return 0;
     }
     if (cmd == BDEV_IOCTL_BLKGETSIZE64) {
-        if (kbuf == nullptr || len < sizeof(uint64_t)) {
+        if (kbuf == nullptr || len < sizeof(u64)) {
             return -static_cast<int>(EINVAL);
         }
-        uint64_t size;
+        u64 size;
         {
             spinlock_interrupt_about_guard g(ino->i_lock);
             size = ino->i_size;
         }
         __builtin_memcpy(kbuf, &size, sizeof size);
-        if (out_len != nullptr) *out_len = sizeof(uint64_t);
+        if (out_len != nullptr) *out_len = sizeof(u64);
         return 0;
     }
     return -static_cast<int>(ENOTTY);
@@ -161,14 +161,14 @@ int bdev_fop_ioctl(file_t* file, uint32_t cmd, void* kbuf, uint32_t len,
 /* read_kernel：C9 无副作用区间读（private_file_t 懒播种/CoW 源读）。
  * FPA 临时页 bounce 逐页 kblk read → 拷 kbuf → 释放；不建/不插源页缓存，
  * 不改 flags/atime，不取任何锁（除 i_lock 快照 i_size）。 */
-int64_t bdev_read_kernel(inode_t* ino, uint64_t off, void* kbuf, uint64_t len)
+i64 bdev_read_kernel(inode_t* ino, u64 off, void* kbuf, u64 len)
 {
     if (!is_bdev_inode(ino)) return -static_cast<int>(EINVAL);
     if (len == 0) return 0;
     if (kbuf == nullptr) return -static_cast<int>(EINVAL);
     if (off > UINT64_MAX - len) return -static_cast<int>(EFBIG);
 
-    uint64_t size;
+    u64 size;
     {
         spinlock_interrupt_about_guard g(ino->i_lock);
         size = ino->i_size;
@@ -180,7 +180,7 @@ int64_t bdev_read_kernel(inode_t* ino, uint64_t off, void* kbuf, uint64_t len)
         return -static_cast<int>(EIO);
     }
 
-    uint64_t want = size - off;
+    u64 want = size - off;
     if (want > len) want = len;
 
     phyaddr_t pa = 0;
@@ -191,14 +191,14 @@ int64_t bdev_read_kernel(inode_t* ino, uint64_t off, void* kbuf, uint64_t len)
     void* bounce = reinterpret_cast<void*>(
         static_cast<uintptr_t>(PHYACC_VA(pa)));
 
-    uint8_t* dst = static_cast<uint8_t*>(kbuf);
-    uint64_t done = 0;
+    u8* dst = static_cast<u8*>(kbuf);
+    u64 done = 0;
     int rc = 0;
     while (done < want) {
-        const uint64_t cur = off + done;
-        const uint64_t page_off = cur & ~kPageMask;
-        const uint64_t in_page = cur - page_off;
-        uint64_t n = kPageSize - in_page;
+        const u64 cur = off + done;
+        const u64 page_off = cur & ~kPageMask;
+        const u64 in_page = cur - page_off;
+        u64 n = kPageSize - in_page;
         if (n > want - done) n = want - done;
 
         const kblk::status st = bdev_disk_read_page_for_read_kernel(
@@ -207,15 +207,15 @@ int64_t bdev_read_kernel(inode_t* ino, uint64_t off, void* kbuf, uint64_t len)
             rc = -static_cast<int>(EIO);
             break;
         }
-        const uint8_t* src =
-            static_cast<const uint8_t*>(bounce) + in_page;
+        const u8* src =
+            static_cast<const u8*>(bounce) + in_page;
         __builtin_memcpy(dst + done, src, n);
         done += n;
     }
 
     (void)FreePagesAllocator::free(pa, kPageSize, /*exact=*/true);
     if (rc != 0) return rc;
-    return static_cast<int64_t>(done);
+    return static_cast<i64>(done);
 }
 
 /* ── 0.2.3 阶段 4（research R7.1）：bdev inode 的 swapon 回调 ──
@@ -225,7 +225,7 @@ int64_t bdev_read_kernel(inode_t* ino, uint64_t off, void* kbuf, uint64_t len)
  * 8B 头由 swap_storage_t::swapon 写入/校验。成功后 storage 对象常驻（swapoff
  * 运行期入口本阶段不做，后续接入时释放；失败删对象无残留）。
  * 调用上下文：VFS vfs_swapon 路径，线程态 IF=1、不持任何 VFS/自旋锁。 */
-int bdev_swap_swapon(inode_t* ino, uint64_t flags)
+int bdev_swap_swapon(inode_t* ino, u64 flags)
 {
     if (ino == nullptr || ino->host.klass != CONTENT_BLOCK) {
         return -static_cast<int>(EINVAL);
@@ -235,7 +235,7 @@ int bdev_swap_swapon(inode_t* ino, uint64_t flags)
     if (e == nullptr || e->disk == nullptr || !e->whole.bound()) {
         return -static_cast<int>(ENODEV);
     }
-    const uint32_t lbs = e->lbs;
+    const u32 lbs = e->lbs;
     if (lbs == 0 || lbs > 4096u || (4096u % lbs) != 0u) {
         return -static_cast<int>(EINVAL);
     }
@@ -243,8 +243,8 @@ int bdev_swap_swapon(inode_t* ino, uint64_t flags)
         (e->capacity_bytes & (swap_header::kPageBytes - 1u)) != 0) {
         return -static_cast<int>(EINVAL);
     }
-    const uint64_t pages = e->capacity_bytes / swap_header::kPageBytes;
-    const uint64_t read_lbas = swap_header::kPageBytes / lbs;
+    const u64 pages = e->capacity_bytes / swap_header::kPageBytes;
+    const u64 read_lbas = swap_header::kPageBytes / lbs;
 
     phyaddr_t bounce = 0;
     const int arc = FreePagesAllocator::alloc(
@@ -258,9 +258,9 @@ int bdev_swap_swapon(inode_t* ino, uint64_t flags)
     if (st != kblk::status::ok) {
         rc = -static_cast<int>(EIO);
     } else {
-        const uint8_t* page = reinterpret_cast<const uint8_t*>(
+        const u8* page = reinterpret_cast<const u8*>(
             static_cast<uintptr_t>(PHYACC_VA(bounce)));
-        uint64_t hdr_pages = 0;
+        u64 hdr_pages = 0;
         if (!swap_header::validate_linux_swap(page, swap_header::kPageBytes,
                                               e->capacity_bytes, &hdr_pages) ||
             hdr_pages != pages) {
@@ -316,7 +316,7 @@ int bdev_swap_swapon(inode_t* ino, uint64_t flags)
  * stg->swapoff()（线程态 IF=1、不持任何锁，可睡眠/I/O/FPA）。返回后锁内清
  * swapoff_busy：成功则清 entry 指针并锁外 delete stg；失败保留指针可重试。
  * 调用上下文：VFS vfs_swapoff 路径，持 bdev inode 引用（挡 unregister）。 */
-int bdev_swap_swapoff(inode_t* ino, uint64_t flags)
+int bdev_swap_swapoff(inode_t* ino, u64 flags)
 {
     if (ino == nullptr || ino->host.klass != CONTENT_BLOCK) {
         return -static_cast<int>(EINVAL);
@@ -326,7 +326,7 @@ int bdev_swap_swapoff(inode_t* ino, uint64_t flags)
     if (e == nullptr || e->disk == nullptr || !e->whole.bound()) {
         return -static_cast<int>(ENODEV);
     }
-    const uint32_t lbs = e->lbs;
+    const u32 lbs = e->lbs;
     if (lbs == 0 || lbs > 4096u || (4096u % lbs) != 0u) {
         return -static_cast<int>(EINVAL);
     }

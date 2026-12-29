@@ -18,11 +18,11 @@
 // 错误用 kemalloc::status，内核 shim（M2）负责映射为标准负 errno。
 
 #include <stddef.h>
-#include <stdint.h>
+#include "abi/base_types.h"
 
 namespace kemalloc {
 
-enum class status : uint8_t {
+enum class status : u8 {
     ok = 0,
     not_enabled,
     already_enabled,
@@ -39,27 +39,27 @@ enum class status : uint8_t {
 const char* status_name(status s);
 
 struct alloc_flags {
-    uint8_t align_log2 = 3;
+    u8 align_log2 = 3;
 };
 
 // extent 实现上限（与 extent.cpp 的 free-list 页数上限一致）。
-static constexpr uint32_t KEMALLOC_EXTENT_MAX_BYTES = 4u * 1024u * 1024u;
+static constexpr u32 KEMALLOC_EXTENT_MAX_BYTES = 4u * 1024u * 1024u;
 
 // 跨 CPU double-free 检测口径：同一 per-CPU cache 内压栈时立即扫描检出；
 // 跨 CPU/线程释放要等到该 cache flush 回 bin 时由位图检出，**不保证即时**。
 // 测试不得依赖跨线程 double-free 的即时报错。
 
 // ── 边界参数（BSS，enable() 读取一次）─────────────────────────────────────
-void set_small_max(uint32_t bytes);
-uint32_t small_max();
-void set_max(uint32_t bytes);
-uint32_t max_allocation();
-void set_max_cpus(uint32_t cpus);
-uint32_t max_cpus();
+void set_small_max(u32 bytes);
+u32 small_max();
+void set_max(u32 bytes);
+u32 max_allocation();
+void set_max_cpus(u32 cpus);
+u32 max_cpus();
 
 // ── 生命周期 ──────────────────────────────────────────────────────────────
 status enable();
-status per_cpu_init(uint32_t cpu);
+status per_cpu_init(u32 cpu);
 bool is_enabled();
 
 // ── 分配 ──────────────────────────────────────────────────────────────────
@@ -78,21 +78,21 @@ status usable_size(void* ptr, size_t* out);
 status validate();
 
 struct snapshot_t {
-    uint32_t slab_count;
-    uint32_t slab_allocated;   // 含 per-CPU cache 暂存的 region
-    uint32_t extent_live;      // 已分配 extent 个数
-    uint32_t extent_free;      // 空闲 extent 个数
-    uint32_t extent_live_pages;
-    uint32_t extent_free_pages;
-    uint32_t meta_slots_used;
-    uint32_t pagemap_capacity;
-    uint32_t pagemap_used;
-    uint64_t used_bytes;       // slab/extent 已用容量（region/extent 粒度）
-    uint64_t total_bytes;      // kemalloc 当前管理的容量
-    uint64_t free_bytes;       // total - used
-    uint64_t alloc_calls;
-    uint64_t free_calls;
-    uint64_t alloc_fail_calls;
+    u32 slab_count;
+    u32 slab_allocated;   // 含 per-CPU cache 暂存的 region
+    u32 extent_live;      // 已分配 extent 个数
+    u32 extent_free;      // 空闲 extent 个数
+    u32 extent_live_pages;
+    u32 extent_free_pages;
+    u32 meta_slots_used;
+    u32 pagemap_capacity;
+    u32 pagemap_used;
+    u64 used_bytes;       // slab/extent 已用容量（region/extent 粒度）
+    u64 total_bytes;      // kemalloc 当前管理的容量
+    u64 free_bytes;       // total - used
+    u64 alloc_calls;
+    u64 free_calls;
+    u64 alloc_fail_calls;
 };
 
 status debug_snapshot(snapshot_t* out);
@@ -101,10 +101,10 @@ status debug_snapshot(snapshot_t* out);
 status debug_drain_caches();
 
 struct cache_stats_t {
-    uint64_t alloc_hit;
-    uint64_t alloc_miss;
-    uint64_t free_hit;
-    uint64_t free_miss;
+    u64 alloc_hit;
+    u64 alloc_miss;
+    u64 free_hit;
+    u64 free_miss;
 };
 cache_stats_t debug_cache_stats();
 

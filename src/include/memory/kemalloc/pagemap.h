@@ -13,7 +13,7 @@
 // （bin/extent -> pagemap），反向不允许；lookup 不调用任何上层。
 
 #include <stddef.h>
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "memory/kemalloc/kemalloc.h"
 
@@ -21,9 +21,9 @@ namespace kemalloc {
 namespace pagemap {
 
 struct stats_t {
-    uint32_t capacity;    // 桶数（2 的幂）
-    uint32_t used;        // 有效 key 数
-    uint32_t tombstones;
+    u32 capacity;    // 桶数（2 的幂）
+    u32 used;        // 有效 key 数
+    u32 tombstones;
 };
 
 status init();

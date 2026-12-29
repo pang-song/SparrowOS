@@ -5,7 +5,7 @@
 /* ────────────────────────────────────────────────────────────────────────
  * vfs/fd_table.h — 每进程 fd 表（0.2.0.1 立表，0.2.0.x D-3 正规化）
  *
- * 形状：`process::fds` = `rb_map<uint32_t, file_t*>`，键 = fd，值 = `file_t*`。
+ * 形状：`process::fds` = `rb_map<u32, file_t*>`，键 = fd，值 = `file_t*`。
  * 节点存指针而不是内嵌 file_t，所以两个表项可以共享同一个 file_t（每个表项
  * 各持 1 个 f_count）；0.2.0.1 没有 dup，但结构从一开始就允许共享。
  *
@@ -25,16 +25,16 @@
  * 锁序与登记见 Docs/LockDiscipline.md §3.2 / §五。
  * ──────────────────────────────────────────────────────────────────────── */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 struct process;
 struct file_t;
 
-inline constexpr uint32_t VFS_FD_FIRST = 0;    // D-3 起 0/1/2 也是普通表项
+inline constexpr u32 VFS_FD_FIRST = 0;    // D-3 起 0/1/2 也是普通表项
 
 /* fd 编号空间的物理边界：内核 API 用 `int` 传 fd，所以最大 0x7FFFFFFF。
  * 这是**类型边界**，不是配额——不设每进程 fd 上限（2026-12-14 拍板）。 */
-inline constexpr uint32_t VFS_FD_LIMIT = 0x80000000u;   // 合法 fd ∈ [0, 2^31)
+inline constexpr u32 VFS_FD_LIMIT = 0x80000000u;   // 合法 fd ∈ [0, 2^31)
 
 /* 分配最小空位 fd（从 0 起）。
  * 成功：0，*out_fd = fd；表项**接管 file 的 1 个引用**（不额外 get）。
@@ -53,4 +53,4 @@ int vfs_fd_close(process* p, int fd);
 
 /* 收尸：关闭全部 fd，返回关闭个数。必须把树完全排空
  * （RBTree 没有析构函数，残留节点会泄漏）。 */
-uint32_t vfs_fd_close_all(process* p);
+u32 vfs_fd_close_all(process* p);

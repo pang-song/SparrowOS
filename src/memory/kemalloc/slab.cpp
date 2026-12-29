@@ -1,5 +1,6 @@
 // slab 布局与 region 位图操作。布局约定见 slab.h。
 
+#include "abi/base_types.h"
 #include "memory/kemalloc/slab.h"
 
 #include "memory/kemalloc/meta_pool.h"
@@ -9,26 +10,26 @@
 namespace kemalloc {
 
 namespace {
-constexpr uint32_t PAGE_SIZE = 1u << 12;
+constexpr u32 PAGE_SIZE = 1u << 12;
 
-uint32_t popcount_free(const slab_meta_t* meta) {
-    uint32_t free_bits = 0;
-    uint32_t remaining = meta->nregions;
-    for (uint32_t w = 0; w < sc::KEMALLOC_BITMAP_WORDS && remaining > 0; ++w) {
-        uint64_t mask = (remaining >= 64) ? ~0ULL : ((1ULL << remaining) - 1ULL);
-        free_bits += static_cast<uint32_t>(__builtin_popcountll(~meta->bitmap[w] & mask));
+u32 popcount_free(const slab_meta_t* meta) {
+    u32 free_bits = 0;
+    u32 remaining = meta->nregions;
+    for (u32 w = 0; w < sc::KEMALLOC_BITMAP_WORDS && remaining > 0; ++w) {
+        u64 mask = (remaining >= 64) ? ~0ULL : ((1ULL << remaining) - 1ULL);
+        free_bits += static_cast<u32>(__builtin_popcountll(~meta->bitmap[w] & mask));
         remaining = (remaining >= 64) ? remaining - 64 : 0;
     }
     return free_bits;
 }
 }  // namespace
 
-slab_meta_t* slab_new(uint32_t class_index) {
+slab_meta_t* slab_new(u32 class_index) {
     if (class_index >= sc::class_count()) {
         return nullptr;
     }
     const sc::class_info& ci = sc::info(class_index);
-    void* base = os::alloc_pages(ci.slab_data_bytes, static_cast<uint8_t>(ci.slab_align_log2));
+    void* base = os::alloc_pages(ci.slab_data_bytes, static_cast<u8>(ci.slab_align_log2));
     if (base == nullptr) {
         return nullptr;
     }
@@ -71,13 +72,13 @@ void* slab_take(slab_meta_t* meta) {
     if (meta == nullptr || meta->free_count == 0) {
         return nullptr;
     }
-    uint32_t remaining = meta->nregions;
-    for (uint32_t w = 0; w < sc::KEMALLOC_BITMAP_WORDS && remaining > 0; ++w) {
-        uint64_t mask = (remaining >= 64) ? ~0ULL : ((1ULL << remaining) - 1ULL);
-        uint64_t free_bits = ~meta->bitmap[w] & mask;
+    u32 remaining = meta->nregions;
+    for (u32 w = 0; w < sc::KEMALLOC_BITMAP_WORDS && remaining > 0; ++w) {
+        u64 mask = (remaining >= 64) ? ~0ULL : ((1ULL << remaining) - 1ULL);
+        u64 free_bits = ~meta->bitmap[w] & mask;
         if (free_bits != 0) {
-            uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(free_bits));
-            uint32_t index = w * 64 + bit;
+            u32 bit = static_cast<u32>(__builtin_ctzll(free_bits));
+            u32 index = w * 64 + bit;
             meta->bitmap[w] |= (1ULL << bit);
             --meta->free_count;
             return static_cast<unsigned char*>(meta->base) +
@@ -89,13 +90,13 @@ void* slab_take(slab_meta_t* meta) {
 }
 
 namespace {
-uint32_t region_index(const slab_meta_t* meta, void* region) {
+u32 region_index(const slab_meta_t* meta, void* region) {
     uintptr_t off = reinterpret_cast<uintptr_t>(region) -
                     reinterpret_cast<uintptr_t>(meta->base);
     if (meta->region_size == 0 || off % meta->region_size != 0) {
         return UINT32_MAX;
     }
-    uint32_t index = static_cast<uint32_t>(off / meta->region_size);
+    u32 index = static_cast<u32>(off / meta->region_size);
     if (index >= meta->nregions) {
         return UINT32_MAX;
     }
@@ -107,12 +108,12 @@ slab_give_result slab_give(slab_meta_t* meta, void* region) {
     if (meta == nullptr || region == nullptr || meta->magic != KEMALLOC_SLAB_MAGIC) {
         return slab_give_result::invalid_pointer;
     }
-    uint32_t index = region_index(meta, region);
+    u32 index = region_index(meta, region);
     if (index == UINT32_MAX) {
         return slab_give_result::invalid_pointer;
     }
-    uint32_t w = index / 64;
-    uint32_t bit = index % 64;
+    u32 w = index / 64;
+    u32 bit = index % 64;
     if ((meta->bitmap[w] & (1ULL << bit)) == 0) {
         return slab_give_result::double_free;
     }
@@ -121,7 +122,7 @@ slab_give_result slab_give(slab_meta_t* meta, void* region) {
     return slab_give_result::ok;
 }
 
-uint32_t slab_allocated(const slab_meta_t* meta) {
+u32 slab_allocated(const slab_meta_t* meta) {
     return meta->nregions - meta->free_count;
 }
 
@@ -129,7 +130,7 @@ bool slab_region_allocated(const slab_meta_t* meta, void* region) {
     if (meta == nullptr || region == nullptr || meta->magic != KEMALLOC_SLAB_MAGIC) {
         return false;
     }
-    uint32_t index = region_index(meta, region);
+    u32 index = region_index(meta, region);
     if (index == UINT32_MAX) {
         return false;
     }

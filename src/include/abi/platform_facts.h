@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 
 /* ═══════════════════════════════════════════════════════════════════════════
  * platform_facts — 固件自述的平台事实（SMBIOS 快照的 ABI）
@@ -33,27 +33,27 @@
  * ═══════════════════════════════════════════════════════════════════════════ */
 
 // ── 字段容量（资产名里的 hex 尺寸必须与此相等）──
-constexpr uint32_t MACHINE_FW_VENDOR_MAX  = 24;   // 资产 machine_fw_vendor  blob 0x18
-constexpr uint32_t MACHINE_FW_VERSION_MAX = 24;   // 资产 machine_fw_version blob 0x18
-constexpr uint32_t MACHINE_FW_DATE_MAX    = 12;   // 资产 machine_fw_date    blob 0x0c
-constexpr uint32_t MACHINE_VENDOR_MAX     = 24;   // 资产 machine_vendor     blob 0x18
-constexpr uint32_t MACHINE_MODEL_MAX      = 32;   // 资产 machine_model      blob 0x20
-constexpr uint32_t MACHINE_VERSION_MAX    = 40;   // 资产 machine_version    blob 0x28
-constexpr uint32_t MACHINE_SKU_MAX        = 64;   // 资产 machine_sku        blob 0x40
-constexpr uint32_t MACHINE_SERIAL_MAX     = 40;   // 资产 machine_serial     blob 0x28
-constexpr uint32_t MACHINE_UUID_LEN       = 16;   // 资产 machine_uuid       blob 0x10
-constexpr uint32_t BOARD_VENDOR_MAX       = 24;   // 资产 board_vendor       blob 0x18
-constexpr uint32_t BOARD_MODEL_MAX        = 24;   // 资产 board_model        blob 0x18
+constexpr u32 MACHINE_FW_VENDOR_MAX  = 24;   // 资产 machine_fw_vendor  blob 0x18
+constexpr u32 MACHINE_FW_VERSION_MAX = 24;   // 资产 machine_fw_version blob 0x18
+constexpr u32 MACHINE_FW_DATE_MAX    = 12;   // 资产 machine_fw_date    blob 0x0c
+constexpr u32 MACHINE_VENDOR_MAX     = 24;   // 资产 machine_vendor     blob 0x18
+constexpr u32 MACHINE_MODEL_MAX      = 32;   // 资产 machine_model      blob 0x20
+constexpr u32 MACHINE_VERSION_MAX    = 40;   // 资产 machine_version    blob 0x28
+constexpr u32 MACHINE_SKU_MAX        = 64;   // 资产 machine_sku        blob 0x40
+constexpr u32 MACHINE_SERIAL_MAX     = 40;   // 资产 machine_serial     blob 0x28
+constexpr u32 MACHINE_UUID_LEN       = 16;   // 资产 machine_uuid       blob 0x10
+constexpr u32 BOARD_VENDOR_MAX       = 24;   // 资产 board_vendor       blob 0x18
+constexpr u32 BOARD_MODEL_MAX        = 24;   // 资产 board_model        blob 0x18
 
 // ── DRAM 模组槽位 ──
 //   8 条上限：笔记本 2、台式 4、单路服务器 8。撞上限置
 //   SMBIOS_FLAG_MODULES_TRUNCATED，**不静默截断**——"看起来 8 条"和"其实 12 条"
 //   必须能分辨。
-constexpr uint32_t DRAM_MODULE_COUNT = 8;
-constexpr uint32_t DRAM_MODULE_BYTES = 0xac;      // 资产 dram_moduleN     blob 0xac
+constexpr u32 DRAM_MODULE_COUNT = 8;
+constexpr u32 DRAM_MODULE_BYTES = 0xac;      // 资产 dram_moduleN     blob 0xac
 
 // ── smbios_flags 的位定义 ──
-enum : uint8_t {
+enum : u8 {
     SMBIOS_FLAG_EPS_FOUND          = 1u << 0,  // 找到并校验通过了入口点
     SMBIOS_FLAG_CHECKSUM_OK        = 1u << 1,  // EPS / IEPS 校验和 = 0
     SMBIOS_FLAG_VM_SELF_REPORTED   = 1u << 2,  // Type 0 扩展字节 2 bit4：表自述虚拟机
@@ -62,7 +62,7 @@ enum : uint8_t {
 };
 
 // ── 单条 DRAM 模组（SMBIOS Type 17 的选定字段）──
-enum : uint8_t {
+enum : u8 {
     DRAM_MODULE_FLAG_PRESENT  = 1u << 0,  // 本槽实际装了模组（Size != 0）
     DRAM_MODULE_FLAG_EXT_SIZE = 1u << 1,  // size_mb 取自 Extended Size
 };
@@ -73,17 +73,17 @@ struct dram_module_t {          // 172 B = 0xac
     char     manufacturer[24];  // 0x17
     char     part_number[32];   // 0x1a，换条检测靠它
     char     serial[32];        // 0x18，同型号同批次的两条靠它区分
-    uint32_t size_mb;           // 0x0c Size / 0x1c Extended Size，统一折算成 MB
-    uint16_t speed_mts;         // 0x15 标称
-    uint16_t configured_mts;    // 0x20 实际跑频
-    uint16_t data_width;        // 0x0a
-    uint16_t total_width;       // 0x08（> data_width 即含 ECC 位）
-    uint16_t voltage_mv;        // 0x26
-    uint8_t  type;              // 0x12 Memory Type（0x22 = DDR5）
-    uint8_t  form_factor;       // 0x0e（0x0d = SODIMM）
-    uint8_t  rank;              // 0x1b Attributes bits3:0（0 = 未知）
-    uint8_t  flags;             // DRAM_MODULE_FLAG_*
-    uint8_t  reserved[2];
+    u32 size_mb;           // 0x0c Size / 0x1c Extended Size，统一折算成 MB
+    u16 speed_mts;         // 0x15 标称
+    u16 configured_mts;    // 0x20 实际跑频
+    u16 data_width;        // 0x0a
+    u16 total_width;       // 0x08（> data_width 即含 ECC 位）
+    u16 voltage_mv;        // 0x26
+    u8  type;              // 0x12 Memory Type（0x22 = DDR5）
+    u8  form_factor;       // 0x0e（0x0d = SODIMM）
+    u8  rank;              // 0x1b Attributes bits3:0（0 = 未知）
+    u8  flags;             // DRAM_MODULE_FLAG_*
+    u8  reserved[2];
 };
 static_assert(sizeof(dram_module_t) == DRAM_MODULE_BYTES,
               "dram_module_t 尺寸必须等于资产名里的 0xac");
@@ -101,17 +101,17 @@ struct platform_facts_t {
     char     machine_version[MACHINE_VERSION_MAX];
     char     machine_sku[MACHINE_SKU_MAX];
     char     machine_serial[MACHINE_SERIAL_MAX];
-    uint8_t  machine_uuid[MACHINE_UUID_LEN];   // 原始字节序（SMBIOS 表 11 的线格式）
+    u8  machine_uuid[MACHINE_UUID_LEN];   // 原始字节序（SMBIOS 表 11 的线格式）
     // ── Type 2 主板 ──
     char     board_vendor[BOARD_VENDOR_MAX];
     char     board_model[BOARD_MODEL_MAX];
     // ── Type 16 阵列（scalar 资产的宿主）──
-    uint8_t  dram_module_count;      // 实际填入的条数
-    uint8_t  dram_module_truncated;  // 与 smbios_flags 同义，冗余一份便于纯结构读者
-    uint16_t reserved0;
-    uint64_t dram_ecc_type;          // Type 16 Error Correction Type（5 = None）
-    uint64_t dram_max_capacity_kb;   // Type 16 Maximum Capacity，KB（原始单位）
-    uint64_t dram_slot_count;        // Type 16 Number of Devices
+    u8  dram_module_count;      // 实际填入的条数
+    u8  dram_module_truncated;  // 与 smbios_flags 同义，冗余一份便于纯结构读者
+    u16 reserved0;
+    u64 dram_ecc_type;          // Type 16 Error Correction Type（5 = None）
+    u64 dram_max_capacity_kb;   // Type 16 Maximum Capacity，KB（原始单位）
+    u64 dram_slot_count;        // Type 16 Number of Devices
     // ── Type 17 模组 ──
     dram_module_t dram_module[DRAM_MODULE_COUNT];
 };
@@ -129,7 +129,7 @@ struct platform_facts_t {
  * 猜一个像样的名字更有用。
  * ═══════════════════════════════════════════════════════════════════════════ */
 
-inline const char* platform_mem_type_name(uint8_t t)
+inline const char* platform_mem_type_name(u8 t)
 {
     switch (t) {
     case 0x12: return "DDR";
@@ -144,7 +144,7 @@ inline const char* platform_mem_type_name(uint8_t t)
     }
 }
 
-inline const char* platform_ecc_type_name(uint64_t v)
+inline const char* platform_ecc_type_name(u64 v)
 {
     switch (v) {
     case 3: return "None";
@@ -156,7 +156,7 @@ inline const char* platform_ecc_type_name(uint64_t v)
     }
 }
 
-inline const char* platform_form_factor_name(uint8_t v)
+inline const char* platform_form_factor_name(u8 v)
 {
     switch (v) {
     case 0x09: return "DIMM";

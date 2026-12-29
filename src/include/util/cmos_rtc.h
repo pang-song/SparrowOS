@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 
 // ════════════════════════════════════════════════════════════════════
 // cmos_rtc — MC146818（CMOS 0x70/0x71）只读读取 + 日历换算（三世界共用）
@@ -21,12 +21,12 @@
 // ════════════════════════════════════════════════════════════════════
 
 struct cmos_datetime {
-    uint16_t year;    ///< 完整年份（四位数，世纪寄存器 0x32 可用时）
-    uint8_t  month;   ///< 1..12
-    uint8_t  day;     ///< 1..31
-    uint8_t  hour;    ///< 0..23（12 小时制已折算成 24 小时制）
-    uint8_t  minute;  ///< 0..59
-    uint8_t  second;  ///< 0..59
+    u16 year;    ///< 完整年份（四位数，世纪寄存器 0x32 可用时）
+    u8  month;   ///< 1..12
+    u8  day;     ///< 1..31
+    u8  hour;    ///< 0..23（12 小时制已折算成 24 小时制）
+    u8  minute;  ///< 0..59
+    u8  second;  ///< 0..59
 };
 
 // 读一次 CMOS 日历。失败（UIP 一直忙 / 字段非法）返回 false，*out 不动。
@@ -37,7 +37,7 @@ bool cmos_read_datetime(cmos_datetime* out);
 bool cmos_datetime_valid(const cmos_datetime& t);
 
 // 日历 → Unix 纪元秒（UTC，忽略时区：CMOS 的本地时间按 UTC 解读）。
-uint64_t cmos_datetime_to_epoch_sec(const cmos_datetime& t);
+u64 cmos_datetime_to_epoch_sec(const cmos_datetime& t);
 
-bool    cmos_is_leap(uint16_t y);
-uint8_t cmos_days_in_month(uint16_t year, uint8_t month);
+bool    cmos_is_leap(u16 y);
+u8 cmos_days_in_month(u16 year, u8 month);

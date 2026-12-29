@@ -11,6 +11,7 @@
  * 不打印、不取任何 VFS 锁。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include "abi/base_types.h"
 #include "fs/tmpfs/tmpfs_pages.h"
 
 #include "fs/tmpfs/tmpfs.h"                     /* TMPFS_PAGE_SIZE */
@@ -18,27 +19,27 @@
 #include "memory/main_phyaddr_access_window.h"  /* PHYACC_VA */
 #include "ktime.h"                              /* ktime::get_microsecond_stamp */
 
-extern "C" uint64_t tmpfs_frame_alloc()
+extern "C" u64 tmpfs_frame_alloc()
 {
     phyaddr_t paddr = 0;
     int alloc_rc = FreePagesAllocator::alloc(TMPFS_PAGE_SIZE, BUDDY_ALLOC_EXACT, page_state_t::user_file, &paddr);
     if (paddr == 0 || alloc_rc < 0) return 0;
-    return static_cast<uint64_t>(paddr);
+    return static_cast<u64>(paddr);
 }
 
-extern "C" void tmpfs_frame_free(uint64_t paddr)
+extern "C" void tmpfs_frame_free(u64 paddr)
 {
     if (paddr == 0) return;
     (void)FreePagesAllocator::free(static_cast<phyaddr_t>(paddr),
                                    TMPFS_PAGE_SIZE, true);
 }
 
-extern "C" void* tmpfs_frame_map(uint64_t paddr)
+extern "C" void* tmpfs_frame_map(u64 paddr)
 {
     return reinterpret_cast<void*>(static_cast<uintptr_t>(PHYACC_VA(paddr)));
 }
 
-extern "C" uint64_t tmpfs_time_us()
+extern "C" u64 tmpfs_time_us()
 {
     return ktime::get_microsecond_stamp();
 }

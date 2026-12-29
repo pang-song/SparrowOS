@@ -8,16 +8,17 @@
  *   · 越界向量号静默丢弃：计数是旁路，不能把异常入口变成新的故障源。
  * ════════════════════════════════════════════════════════════════════════ */
 
+#include "abi/base_types.h"
 #include "arch/x86_64/Interrupt_system/exc_stats.h"
 
 #include "arch/x86_64/abi/GS_complex.h"
 #include "arch/x86_64/mem_init.h"      // conjucnt_GSs
 
-extern uint32_t logical_processor_count;
+extern u32 logical_processor_count;
 
 namespace excstats {
 
-void count(uint8_t vec, bool from_user)
+void count(u8 vec, bool from_user)
 {
     if (vec >= VECTOR_COUNT) return;
     exc_stats_t& s = get_gs_base()->exc_stats;
@@ -26,8 +27,8 @@ void count(uint8_t vec, bool from_user)
     if (from_user) ++s.user_count[vec];
 }
 
-void record_user_kill(uint64_t tid, uint8_t vec, uint64_t errcode,
-                      uint64_t rip, uint64_t cr2)
+void record_user_kill(u64 tid, u8 vec, u64 errcode,
+                      u64 rip, u64 cr2)
 {
     if (vec >= VECTOR_COUNT) return;
     exc_stats_t& s = get_gs_base()->exc_stats;
@@ -41,7 +42,7 @@ void record_user_kill(uint64_t tid, uint8_t vec, uint64_t errcode,
     ++s.user_kills;
 }
 
-const char* vector_name(uint8_t vec)
+const char* vector_name(u8 vec)
 {
     switch (vec) {
     case 0:  return "DE";
@@ -71,7 +72,7 @@ const char* vector_name(uint8_t vec)
 
 void reset()
 {
-    for (uint32_t p = 0; p < logical_processor_count; ++p) {
+    for (u32 p = 0; p < logical_processor_count; ++p) {
         gs_complex_t* cx = (gs_complex_t*)(conjucnt_GSs.vbase() +
                                            p * GS_COMPLEX_STRIDE);
         __builtin_memset(&cx->exc_stats, 0, sizeof cx->exc_stats);

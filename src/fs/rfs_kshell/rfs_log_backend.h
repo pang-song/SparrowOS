@@ -33,7 +33,7 @@
  * §5.3 的顺序 `sync → close → sync → (reopen)`；`close()` 是 inode 的
  * 唯一提交点，所以 flush 会更换句柄号（卷租约不变）。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "rfs_trimmed_state.h"
 
@@ -42,7 +42,7 @@ class DmesgRingBuffer_v2;
 namespace rfs_log {
 
 /// 日志卷状态机（草案 §2.2 的唯一真值表；名字与 `log status` 输出一致）。
-enum class log_state : uint8_t {
+enum class log_state : u8 {
     disabled = 0,              ///< 键缺失 / 空 / 非法 / blob 校验失败
     no_device,                 ///< 没有设备携带目标 UUID（含无控制器 / offline）
     refused_shared_volume,     ///< 目标 UUID == init 或 panic 目标（终态）
@@ -52,7 +52,7 @@ enum class log_state : uint8_t {
 };
 
 /// 单个配置键的取值状态（§2.7 第 2 条：absent / invalid / ok 必须可区分）。
-enum class cfg_key : uint8_t {
+enum class cfg_key : u8 {
     absent = 0,
     invalid,
     ok,
@@ -80,7 +80,7 @@ struct status_view {
     char        dir[64];       ///< 日志目录（失败退卷根时为 "/"）
     bool        dir_fallback;
     rfs_trimmed::hold_owner hold;  ///< READY 时 = kshell_log
-    uint32_t    candidates;    ///< 按 UUID 扫描过的候选窗口数
+    u32    candidates;    ///< 按 UUID 扫描过的候选窗口数
     bool        probed;        ///< 是否已执行过自动探测
 
     // ── M3：日志文件 / 环游标（`log status` 的可观测面）────────────────
@@ -88,14 +88,14 @@ struct status_view {
     bool        file_open;          ///< 日志文件句柄已打开且钉住
     char        salt[24];           ///< 本 boot 的 salt（hex，不含 0x）
     char        file_path[96];      ///< 卷内绝对路径；未打开时为空
-    uint64_t    file_size;          ///< 文件当前逻辑大小（字节）
-    uint64_t    handle;             ///< 钉住的句柄号；0 = 无
-    uint64_t    p_mileage;          ///< 环生产里程（soul.accumulate_mileage）
-    uint64_t    c_mileage;          ///< 环消费里程（下一条未落盘记录起点）
-    uint64_t    undrained_bytes;    ///< P − C（含对齐余量）
-    uint64_t    records_written;    ///< 已渲染落盘的记录条数
-    uint64_t    records_dropped;    ///< 因 IO_ERROR / 单条过大拒绝入环的条数
-    uint64_t    records_before_ready; ///< READY 之前只进环未落盘的记录条数
+    u64    file_size;          ///< 文件当前逻辑大小（字节）
+    u64    handle;             ///< 钉住的句柄号；0 = 无
+    u64    p_mileage;          ///< 环生产里程（soul.accumulate_mileage）
+    u64    c_mileage;          ///< 环消费里程（下一条未落盘记录起点）
+    u64    undrained_bytes;    ///< P − C（含对齐余量）
+    u64    records_written;    ///< 已渲染落盘的记录条数
+    u64    records_dropped;    ///< 因 IO_ERROR / 单条过大拒绝入环的条数
+    u64    records_before_ready; ///< READY 之前只进环未落盘的记录条数
 };
 
 const char* state_name(log_state s);
@@ -129,8 +129,8 @@ const status_view& status();
  * 返回 false = 键 absent / invalid / 全零 —— 与 §2.7 的 cfg_key 判定同一口径。
  * 用途：`rfs_trimmed dump` 在启动前做「目标卷 != 日志卷」的硬隔离。
  */
-bool target_uuid(uint8_t out[16]);
-bool panic_target_uuid(uint8_t out[16]);
+bool target_uuid(u8 out[16]);
+bool panic_target_uuid(u8 out[16]);
 
 // ════════════════════════════════════════════════════════════════════
 // M4：提交 / 关机 / kglog
@@ -140,8 +140,8 @@ struct flush_result {
     bool     ok;
     char     reason[40];    ///< ok=false 时非空（not_ready / io_error / commit_*）
     char     detail[64];
-    uint64_t bytes;         ///< 提交后的文件大小
-    uint64_t handle;        ///< reopen 后的新句柄（close 会换号）
+    u64 bytes;         ///< 提交后的文件大小
+    u64 handle;        ///< reopen 后的新句柄（close 会换号）
 };
 
 struct shutdown_result {
@@ -152,7 +152,7 @@ struct shutdown_result {
     bool      unmounted;
     char      reason[40];    ///< 任一步失败时的首个具名 reason
     char      detail[96];
-    uint64_t  bytes;         ///< 关机前文件大小
+    u64  bytes;         ///< 关机前文件大小
     char      uuid[37];
     char      file_path[96];
 };
@@ -162,8 +162,8 @@ struct kglog_result {
     char     reason[40];
     char     detail[96];
     char     path[96];      ///< 回显实际写入路径（含盘符前缀）
-    uint64_t bytes;         ///< 88B 头 + 环有效前缀
-    uint64_t records;
+    u64 bytes;         ///< 88B 头 + 环有效前缀
+    u64 records;
 };
 
 /**
@@ -180,7 +180,7 @@ flush_result flush_now();
  * （`g_log_path_busy == 0`）——panic 现场绝不为了文本去抢锁，宁可返回 false。
  * 返回 true 时 `*out_bytes` = 提交后的文件大小。由 panic_v2 在停核之后调用一次。
  */
-extern "C" bool rfs_log_panic_flush_best_effort(uint64_t* out_bytes);
+extern "C" bool rfs_log_panic_flush_best_effort(u64* out_bytes);
 
 /**
  * `reset` 的日志收尾（KR-09 / §7.3）：drain（READY）→ commit（close，
@@ -226,7 +226,7 @@ void rfs_log_boot_probe();
  *   · IO_ERROR：拒写并计数（"停止落盘、不覆盖未落盘数据"）。
  * 必须在 `record_add` / `putsk` 之前调用。
  */
-int rfs_log_ring_guard(uint32_t body_len);
+int rfs_log_ring_guard(u32 body_len);
 
 /// 一条命令的输出切片全部入环之后调用：P2 定为"每条命令结束 drain 一次"。
 void rfs_log_ring_slice_done();

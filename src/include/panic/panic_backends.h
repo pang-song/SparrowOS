@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 
 // ════════════════════════════════════════════════════════════════
 // panic 世界的内置日志后端（每个后端一个 TU，自己适配介质）
@@ -38,4 +38,4 @@ void panic_serial_backend_attach();
 //   · arena 放不下一行文字（矩阵是滚动重绘的依据，没有它就画不了）。
 // 任何情况下都不影响 panic.elf 继续用串口输出。
 struct panic_bbs_t;
-bool panic_screen_backend_attach(const panic_bbs_t* bbs, uint64_t vbase);
+bool panic_screen_backend_attach(const panic_bbs_t* bbs, u64 vbase);

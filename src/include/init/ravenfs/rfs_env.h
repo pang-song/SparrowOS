@@ -1,4 +1,5 @@
 #pragma once
+#include "abi/base_types.h"
 /**
  * rfs_env.h — 裁剪版 RavenFS 的环境装配体（构造期一次传入）
  *
@@ -116,13 +117,13 @@ inline bool rfs_env_complete(const rfs_env_t* e)
 
 /**
  * 堆能力适配：rfs 核心只做「按字节要一块 / 还一块」两种动作。
- * 所有分配点的元素类型都是平凡可析构的 POD（uint8_t / extent_t / 指针数组），
+ * 所有分配点的元素类型都是平凡可析构的 POD（u8 / extent_t / 指针数组），
  * 因此不需要类型感知的 operator new，直接走字节接口即可。
  *
  * h == nullptr 时退回链接期 operator new/delete —— 这是「env 未注入」的迁移期
  * 路径，见文末「接线条款」。一旦各世界都填了表，这条分支就该删掉。
  */
-inline void* rfs_heap_alloc(const heap_env_t* h, uint64_t bytes)
+inline void* rfs_heap_alloc(const heap_env_t* h, u64 bytes)
 {
     return (h != nullptr) ? h->alloc(h->ctx, bytes)
                           : ::operator new(static_cast<size_t>(bytes));

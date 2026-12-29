@@ -37,12 +37,12 @@
  *     必须同核；跨核采样要么绑核，要么在两端记 processor_id 后把样本判废。
  */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 namespace timing {
 
 /// 1 ns = 1e6 fs（与 ktime.h 的 ::fs_per_ns 同值；此处独立定义以保持零依赖）
-constexpr uint64_t fs_per_ns = 1000000ull;
+constexpr u64 fs_per_ns = 1000000ull;
 
 /**
  * 原始计数器（策略接口）。
@@ -56,8 +56,8 @@ class raw_time_counter {
 public:
     virtual ~raw_time_counter() = default;
 
-    virtual uint64_t get_count() const = 0;
-    virtual uint64_t fs_per_tick() const = 0;
+    virtual u64 get_count() const = 0;
+    virtual u64 fs_per_tick() const = 0;
 };
 
 /**
@@ -66,7 +66,7 @@ public:
 class ns_timer {
 public:
     /// count() 的哨兵值：没有有效计时。
-    static constexpr uint64_t invalid = ~0ull;
+    static constexpr u64 invalid = ~0ull;
 
     /// 用 counter 自带的标定（推荐）。
     explicit ns_timer(raw_time_counter* counter)
@@ -81,7 +81,7 @@ public:
 
     /// 显式指定分数：ns = ticks × numerator / denominator。
     /// 分数只在"counter 没说、或要临时换标定"时用；分母 0 视为不可用。
-    ns_timer(raw_time_counter* counter, uint64_t numerator, uint64_t denominator)
+    ns_timer(raw_time_counter* counter, u64 numerator, u64 denominator)
         : counter_(counter),
           state_(state_t::idle),
           base_stamp_(0),
@@ -115,7 +115,7 @@ public:
     bool halt()
     {
         if (state_ != state_t::running) return false;
-        const uint64_t now = counter_->get_count();
+        const u64 now = counter_->get_count();
         frozen_ns_ = ticks_to_ns(now, base_stamp_);
         state_     = state_t::stopped;
         return true;
@@ -136,7 +136,7 @@ public:
      *   idle / 标定不可用 / 计数器回退 → invalid。
      * 可在 running 期间反复调用（非破坏性），适合"一个窗口内多点采样"。
      */
-    uint64_t count() const
+    u64 count() const
     {
         if (state_ == state_t::stopped) return frozen_ns_;
         if (state_ != state_t::running || !usable()) return invalid;
@@ -144,29 +144,29 @@ public:
     }
 
 private:
-    enum class state_t : uint8_t { idle, running, stopped };
+    enum class state_t : u8 { idle, running, stopped };
 
     /// ticks → ns。分母是 fs_per_ns 时走两段式，免掉 __udivti3 / libgcc
     /// （与 init_time.cpp / hpet_early.cpp 同一个顾虑）。
-    uint64_t ticks_to_ns(uint64_t ticks, uint64_t base) const
+    u64 ticks_to_ns(u64 ticks, u64 base) const
     {
         if (ticks < base) return invalid;          // 计数器回退 / 回绕：判废
-        const uint64_t delta = ticks - base;
+        const u64 delta = ticks - base;
         if (denominator_ == fs_per_ns) {
-            const uint64_t q = delta / fs_per_ns;
-            const uint64_t r = delta % fs_per_ns;
+            const u64 q = delta / fs_per_ns;
+            const u64 r = delta % fs_per_ns;
             return q * numerator_ + (r * numerator_) / fs_per_ns;
         }
-        return static_cast<uint64_t>(
+        return static_cast<u64>(
             (static_cast<__uint128_t>(delta) * numerator_) / denominator_);
     }
 
     raw_time_counter* counter_;
     state_t           state_;
-    uint64_t          base_stamp_;
-    uint64_t          frozen_ns_;
-    uint64_t          numerator_;
-    uint64_t          denominator_;
+    u64          base_stamp_;
+    u64          frozen_ns_;
+    u64          numerator_;
+    u64          denominator_;
 };
 
 /**
@@ -181,20 +181,20 @@ private:
  */
 class tsc_counter final : public raw_time_counter {
 public:
-    explicit tsc_counter(uint64_t fs_per_cycle) : fs_per_cycle_(fs_per_cycle) {}
+    explicit tsc_counter(u64 fs_per_cycle) : fs_per_cycle_(fs_per_cycle) {}
 
-    uint64_t get_count() const override
+    u64 get_count() const override
     {
-        uint32_t lo = 0;
-        uint32_t hi = 0;
+        u32 lo = 0;
+        u32 hi = 0;
         asm volatile("lfence\n\trdtsc" : "=a"(lo), "=d"(hi) : : "memory");
-        return (static_cast<uint64_t>(hi) << 32) | lo;
+        return (static_cast<u64>(hi) << 32) | lo;
     }
 
-    uint64_t fs_per_tick() const override { return fs_per_cycle_; }
+    u64 fs_per_tick() const override { return fs_per_cycle_; }
 
 private:
-    uint64_t fs_per_cycle_;
+    u64 fs_per_cycle_;
 };
 
 }  // namespace timing

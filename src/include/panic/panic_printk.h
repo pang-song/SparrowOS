@@ -1,6 +1,6 @@
 #pragma once
 #include <cstdarg>
-#include <stdint.h>
+#include "abi/base_types.h"
 
 // ════════════════════════════════════════════════════════════════
 // panic_printk — panic.elf 的变参数日志面（本世界唯一的格式化入口）
@@ -24,10 +24,10 @@ namespace panic_log {
 
 // 后端 sink：buf **不是** NUL 结尾（长度显式给出），生命周期仅限本次调用。
 // 契约：不得分配 / 不得睡眠 / 不得回调 panic_log（防递归）/ 不得改 buf。
-using sink_t = void (*)(const char* buf, uint64_t len);
+using sink_t = void (*)(const char* buf, u64 len);
 
 // 后端槽位上限。满员时新后端被拒绝（panic 路径不做"顶掉一个试试"）。
-constexpr uint32_t MAX_SINKS = 4;
+constexpr u32 MAX_SINKS = 4;
 
 // 注册 / 注销后端：幂等（同一函数指针重复注册被忽略）；注册顺序 = 输出顺序。
 bool attach(sink_t sink);
@@ -41,9 +41,9 @@ bool detach(sink_t sink);
 // width / precision / length。**不支持浮点**（不碰 XMM/FPU）。
 // 注意：%b 是本内核 formatter 的扩展，开了 __attribute__((format(printf)))
 // 后编译器可能对 %b 报 -Wformat 警告——用不用自己权衡。
-uint64_t printk(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+u64 printk(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 
 // va_list 转发版（给"一次格式化、多个消费者"的调用方，如未来的转储器）。
-uint64_t vprintk(const char* fmt, va_list ap);
+u64 vprintk(const char* fmt, va_list ap);
 
 }  // namespace panic_log

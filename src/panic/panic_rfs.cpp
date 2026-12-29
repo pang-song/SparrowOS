@@ -29,6 +29,7 @@
  * 失败一律降级：没配置 / 没盘 / 没有卷命中 / 挂载失败 —— 打日志返回 false，
  * 串口与屏幕出口不受影响。
  */
+#include "abi/base_types.h"
 #include "panic/panic_rfs.h"
 
 #include "init/ravenfs/rfs_platform.h"        // platform_dma_alloc / platform_log
@@ -55,7 +56,7 @@ namespace {
 ravenfs_entity_t* g_entity = nullptr;
 panic_rfs::report g_report = {};
 
-constexpr uint64_t kProbeBytes = 65536; // SB + GPT 项数组的共享 scratch
+constexpr u64 kProbeBytes = 65536; // SB + GPT 项数组的共享 scratch
 
 /*
  * 分区视图的静态存储：panic 世界禁止全局 C++ 构造（vptr 未定义），
@@ -74,7 +75,7 @@ blk::partition_device* partitions()
 void ensure_partitions()
 {
     if (g_parts_ready) return;
-    for (uint32_t i = 0; i < gpt::MAX_ENTRIES; ++i) {
+    for (u32 i = 0; i < gpt::MAX_ENTRIES; ++i) {
         new (&partitions()[i]) blk::partition_device();
     }
     g_parts_ready = true;
@@ -92,7 +93,7 @@ bool probe()
     g_report = report{};
 
     // 目标 UUID 来自 /boot.cfg 文本（panic 自己解析，不再读 bbs 的二进制字段）。
-    uint8_t target[16];
+    u8 target[16];
     if (!panic_boot_cfg_target_uuid(target)) {
         rfs::platform_log("off (panic.dump.target_volume_uuid unset)");
         return false;
@@ -102,7 +103,7 @@ bool probe()
     char want_text[uuid::text_bytes + 1];
     uuid::format_text(target, want_text);
 
-    const uint32_t ns_total = panic_nvme::namespace_count();
+    const u32 ns_total = panic_nvme::namespace_count();
     if (ns_total == 0) {
         rfs::platform_log("off (no raw namespace; target=%s)", want_text);
         return false;
@@ -122,7 +123,7 @@ bool probe()
 
     const rfs_volume::scratch scratch{ buf.va, buf.pa, buf.bytes };
 
-    for (uint32_t i = 0; i < ns_total; ++i) {
+    for (u32 i = 0; i < ns_total; ++i) {
         blk::device* raw = panic_nvme::namespace_at(i);
         if (raw == nullptr) continue;
 

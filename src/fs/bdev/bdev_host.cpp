@@ -23,7 +23,7 @@
 #include "bdev_internal.h"
 
 #include <new>     /* ::operator new / delete（chunk 记录） */
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <cerrno>
 
 #include "abi/usercall_abi.h"   /* errno V */
@@ -40,17 +40,17 @@
 
 namespace {
 
-constexpr uint64_t kPageSize = 4096;
-constexpr uint64_t kPageMask = kPageSize - 1;
+constexpr u64 kPageSize = 4096;
+constexpr u64 kPageMask = kPageSize - 1;
 
 inline inode_t* host_as_inode(content_host_t* h)
 {
     return reinterpret_cast<inode_t*>(h);
 }
 
-inline uint64_t inode_size_snapshot(inode_t* ino)
+inline u64 inode_size_snapshot(inode_t* ino)
 {
-    uint64_t size;
+    u64 size;
     spinlock_interrupt_about_guard g(ino->i_lock);
     size = ino->i_size;
     return size;
@@ -58,7 +58,7 @@ inline uint64_t inode_size_snapshot(inode_t* ino)
 
 /* ── 低层 kblk 页读：把 page_off 这一页读进 pa/kva（不碰页缓存/统计）──
  * 返回 kblk status；末页按容量截短读取并清零余下字节。 */
-kblk::status disk_read_page(bdev_entry_t* e, uint64_t page_off,
+kblk::status disk_read_page(bdev_entry_t* e, u64 page_off,
                             phyaddr_t pa, void* kva)
 {
     if (e == nullptr || e->disk == nullptr || !e->whole.bound()) {
@@ -68,44 +68,44 @@ kblk::status disk_read_page(bdev_entry_t* e, uint64_t page_off,
     if ((page_off & kPageMask) != 0) return kblk::status::bad_param;
     if (page_off >= e->capacity_bytes) return kblk::status::out_of_range;
 
-    const uint32_t lbs = e->lbs;
+    const u32 lbs = e->lbs;
     if (lbs == 0 || lbs > 4096u || (4096u % lbs) != 0u) {
         return kblk::status::not_ready;
     }
 
-    uint64_t page_bytes = e->capacity_bytes - page_off;
+    u64 page_bytes = e->capacity_bytes - page_off;
     if (page_bytes > kPageSize) page_bytes = kPageSize;
     if ((page_bytes % lbs) != 0 || page_bytes == 0) {
         return kblk::status::bad_param;
     }
-    const uint64_t lbas = page_bytes / lbs;
+    const u64 lbas = page_bytes / lbs;
 
     kblk::pbuf_t buf{};
-    buf.pbase = static_cast<uint64_t>(pa);
+    buf.pbase = static_cast<u64>(pa);
     buf.size = kPageSize;
     const kblk::status st =
         e->whole.read(page_off / lbs, lbas, buf);
     if (st != kblk::status::ok) return st;
 
     if (page_bytes < kPageSize) {
-        __builtin_memset(static_cast<uint8_t*>(kva) + page_bytes, 0,
+        __builtin_memset(static_cast<u8*>(kva) + page_bytes, 0,
                          kPageSize - page_bytes);
     }
     return kblk::status::ok;
 }
 
 /* ── range_ok：按 i_size 快照（与 inode_host 同口径）── */
-bool bdev_host_range_ok(content_host_t* h, uint64_t off, uint64_t len)
+bool bdev_host_range_ok(content_host_t* h, u64 off, u64 len)
 {
     if (h == nullptr || h->klass != CONTENT_BLOCK) return false;
     inode_t* ino = host_as_inode(h);
-    const uint64_t size = inode_size_snapshot(ino);
+    const u64 size = inode_size_snapshot(ino);
     return off <= size && len <= size - off;
 }
 
 /* ── range_page_ok：仅校验页对齐与无溢出，不按 i_size 截断（D7/R-01）；
  * 允许映射越过容量末尾，越界页由缺页 chunk_load_or_found 拒绝（§2.5）。 */
-bool bdev_host_range_page_ok(content_host_t* h, uint64_t off, uint64_t len)
+bool bdev_host_range_page_ok(content_host_t* h, u64 off, u64 len)
 {
     if (h == nullptr || h->klass != CONTENT_BLOCK) return false;
     if ((off & kPageMask) != 0) return false;
@@ -114,7 +114,7 @@ bool bdev_host_range_page_ok(content_host_t* h, uint64_t off, uint64_t len)
 }
 
 /* ── chunk_load_or_found：bdev host 复用通用 inode host 慢路径 helper ── */
-int bdev_host_chunk_load_or_found(content_host_t* h, uint64_t off,
+int bdev_host_chunk_load_or_found(content_host_t* h, u64 off,
                                   chunk** out)
 {
     if (out == nullptr) return -EINVAL;
@@ -135,7 +135,7 @@ int bdev_host_chunk_load_or_found(content_host_t* h, uint64_t off,
 }
 
 /* ── chunk_lookup_resident：只查现成 RESIDENT chunk 并 pin（premap 用）── */
-int bdev_host_chunk_lookup_resident(content_host_t* h, uint64_t off,
+int bdev_host_chunk_lookup_resident(content_host_t* h, u64 off,
                                     chunk** out)
 {
     if (out == nullptr) return -EINVAL;
@@ -169,8 +169,8 @@ void bdev_host_release(content_host_t* h)
 
 /* note_writable_map：可写 PTE 首次装入 / mprotect 转可写时短锁置 kDirty
  * （S1 公共出口契约：调用方不持 host.lock，不得反向调 AS/睡眠）。 */
-void bdev_host_note_writable_map(content_host_t* h, uint64_t off, chunk* c,
-                                 uint64_t pages)
+void bdev_host_note_writable_map(content_host_t* h, u64 off, chunk* c,
+                                 u64 pages)
 {
     (void)off;
     (void)pages;
@@ -182,7 +182,7 @@ void bdev_host_note_writable_map(content_host_t* h, uint64_t off, chunk* c,
 
 /* sync：把 off 处这一页写回背衬（调用方：无 host.lock、c 已 pin、
  * kOnDma 已置、kDirty 已清；失败由通用驱动恢复 kDirty）。 */
-int bdev_host_sync(content_host_t* h, uint64_t off, chunk* c)
+int bdev_host_sync(content_host_t* h, u64 off, chunk* c)
 {
     if (h == nullptr || c == nullptr || (off & kPageMask) != 0) return -EINVAL;
     inode_t* ino = host_as_inode(h);
@@ -197,11 +197,11 @@ int bdev_host_sync(content_host_t* h, uint64_t off, chunk* c)
     }
     if (off >= e->capacity_bytes) return -EINVAL;
 
-    uint64_t page_bytes = e->capacity_bytes - off;
+    u64 page_bytes = e->capacity_bytes - off;
     if (page_bytes > kPageSize) page_bytes = kPageSize;
-    const uint32_t lbs = e->lbs;
+    const u32 lbs = e->lbs;
     if ((page_bytes % lbs) != 0 || page_bytes == 0) return -EINVAL;
-    const uint64_t lbas = page_bytes / lbs;
+    const u64 lbas = page_bytes / lbs;
 
     bdev_stats_note_writeback_attempt();
 
@@ -220,7 +220,7 @@ int bdev_host_sync(content_host_t* h, uint64_t off, chunk* c)
 /* evict：契约槽（调用方可直接调；0.2.2.5 仅测试可调）。按 §3.2 复用 S1
  * 通用驱逐驱动：干净页摘树+释放帧；脏页先 sync 成功再丢；busy/BORROWED
  * 拒绝；失败不丢帧。调用方不得持 host.lock。 */
-int bdev_host_evict(content_host_t* h, uint64_t off, chunk* c)
+int bdev_host_evict(content_host_t* h, u64 off, chunk* c)
 {
     if (h == nullptr || c == nullptr || h->klass != CONTENT_BLOCK ||
         (off & kPageMask) != 0) {
@@ -228,7 +228,7 @@ int bdev_host_evict(content_host_t* h, uint64_t off, chunk* c)
     }
     {
         spinlock_interrupt_about_guard g(h->lock);
-        uint64_t found_off = 0;
+        u64 found_off = 0;
         chunk* live = content_host_tree(h)->pages.find_with_key(off, &found_off);
         if (live == nullptr || found_off != off || live != c) {
             return -EINVAL;
@@ -242,7 +242,7 @@ int bdev_host_evict(content_host_t* h, uint64_t off, chunk* c)
 
 /* ── readpage_paddr：把 page_off 页从 kblk 读入 pa（inode_ops 槽）──
  * 可读写 VA 由 PA 自行经 PHYACC_VA 推出（回调不再重复接收 kva 参数）。 */
-int bdev_readpage_paddr(inode_t* ino, uint64_t page_off, phyaddr_t pa)
+int bdev_readpage_paddr(inode_t* ino, u64 page_off, phyaddr_t pa)
 {
     if (ino == nullptr || ino->host.klass != CONTENT_BLOCK) {
         return -static_cast<int>(EINVAL);
@@ -253,7 +253,7 @@ int bdev_readpage_paddr(inode_t* ino, uint64_t page_off, phyaddr_t pa)
     void* kva = reinterpret_cast<void*>(
         static_cast<uintptr_t>(PHYACC_VA(pa)));
     if (kva == nullptr) return -static_cast<int>(EINVAL);
-    const uint64_t size = inode_size_snapshot(ino);
+    const u64 size = inode_size_snapshot(ino);
     if (page_off >= size) return -static_cast<int>(EINVAL);
 
     bdev_entry_t* e = bdev_i(ino)->entry;
@@ -279,16 +279,16 @@ int bdev_readpage_paddr(inode_t* ino, uint64_t page_off, phyaddr_t pa)
 void bdev_inode_free_pages(inode_t* ino)
 {
     if (ino == nullptr) return;
-    constexpr uint32_t kBatch = 32;
+    constexpr u32 kBatch = 32;
     for (;;) {
-        uint64_t offs[kBatch];
+        u64 offs[kBatch];
         chunk* victims[kBatch];
-        uint32_t n = 0;
+        u32 n = 0;
         bool saw_busy = false;
         {
             spinlock_interrupt_about_guard g(ino->host.lock);
             content_tree* tree = content_host_tree(&ino->host);
-            tree->pages.for_each([&](uint64_t off, chunk& c) {
+            tree->pages.for_each([&](u64 off, chunk& c) {
                 if (n >= kBatch) return false;
                 if (chunk_is_busy(c)) {
                     saw_busy = true;
@@ -298,11 +298,11 @@ void bdev_inode_free_pages(inode_t* ino)
                 victims[n++] = &c;
                 return true;
             });
-            for (uint32_t i = 0; i < n; ++i) {
+            for (u32 i = 0; i < n; ++i) {
                 victims[i] = tree->pages.erase(offs[i]);
             }
         }
-        for (uint32_t i = 0; i < n; ++i) {
+        for (u32 i = 0; i < n; ++i) {
             chunk* c = victims[i];
             if (c == nullptr) continue;
             ummu_chunk_release_info info{};
@@ -334,12 +334,12 @@ void bdev_inode_free_pages(inode_t* ino)
             if (empty) return;
             continue;
         }
-        uint64_t busy_off = 0;
+        u64 busy_off = 0;
         bool has_busy = false;
         {
             spinlock_interrupt_about_guard g(ino->host.lock);
             content_host_tree(&ino->host)->pages.for_each(
-                [&](uint64_t off, chunk& c) {
+                [&](u64 off, chunk& c) {
                     if (!chunk_is_busy(c)) return true;
                     busy_off = off;
                     has_busy = true;
@@ -353,7 +353,7 @@ void bdev_inode_free_pages(inode_t* ino)
 
 /* ── 页缓存 read/write（显式偏移；fops read/write 也走这里）── */
 
-int64_t bdev_read(inode_t* ino, uint64_t off, void* kbuf, uint64_t len)
+i64 bdev_read(inode_t* ino, u64 off, void* kbuf, u64 len)
 {
     if (ino == nullptr || ino->host.klass != CONTENT_BLOCK) {
         return -static_cast<int>(EINVAL);
@@ -361,19 +361,19 @@ int64_t bdev_read(inode_t* ino, uint64_t off, void* kbuf, uint64_t len)
     if (len == 0) return 0;
     if (kbuf == nullptr) return -static_cast<int>(EINVAL);
 
-    const uint64_t size = inode_size_snapshot(ino);
+    const u64 size = inode_size_snapshot(ino);
     if (off >= size) return 0;   /* EOF：起点 >= capacity 返回 0 */
 
-    uint64_t want = size - off;
+    u64 want = size - off;
     if (want > len) want = len;
 
-    uint8_t* dst = static_cast<uint8_t*>(kbuf);
-    uint64_t done = 0;
+    u8* dst = static_cast<u8*>(kbuf);
+    u64 done = 0;
     while (done < want) {
-        const uint64_t cur = off + done;
-        const uint64_t page_off = cur & ~kPageMask;
-        const uint64_t in_page = cur - page_off;
-        uint64_t n = kPageSize - in_page;
+        const u64 cur = off + done;
+        const u64 page_off = cur & ~kPageMask;
+        const u64 in_page = cur - page_off;
+        u64 n = kPageSize - in_page;
         if (n > want - done) n = want - done;
 
         chunk* c = nullptr;
@@ -381,7 +381,7 @@ int64_t bdev_read(inode_t* ino, uint64_t off, void* kbuf, uint64_t len)
         if (brc < 0 || c == nullptr) {
             return -static_cast<int>(EIO);
         }
-        const uint8_t* src = reinterpret_cast<const uint8_t*>(
+        const u8* src = reinterpret_cast<const u8*>(
             static_cast<uintptr_t>(PHYACC_VA(c->real_address)));
         __builtin_memcpy(dst + done, src + in_page, n);
         {
@@ -391,10 +391,10 @@ int64_t bdev_read(inode_t* ino, uint64_t off, void* kbuf, uint64_t len)
         ummu_chunk_put(&ino->host, c, 0);
         done += n;
     }
-    return static_cast<int64_t>(done);
+    return static_cast<i64>(done);
 }
 
-int64_t bdev_write(inode_t* ino, uint64_t off, const void* kbuf, uint64_t len)
+i64 bdev_write(inode_t* ino, u64 off, const void* kbuf, u64 len)
 {
     if (ino == nullptr || ino->host.klass != CONTENT_BLOCK) {
         return -static_cast<int>(EINVAL);
@@ -403,19 +403,19 @@ int64_t bdev_write(inode_t* ino, uint64_t off, const void* kbuf, uint64_t len)
     if (kbuf == nullptr) return -static_cast<int>(EINVAL);
     if (off > UINT64_MAX - len) return -static_cast<int>(EFBIG);
 
-    const uint64_t size = inode_size_snapshot(ino);
+    const u64 size = inode_size_snapshot(ino);
     if (off >= size) return -static_cast<int>(ENOSPC);
 
-    uint64_t want = size - off;
+    u64 want = size - off;
     if (want > len) want = len;   /* 跨末尾短写至 capacity */
 
-    const uint8_t* src = static_cast<const uint8_t*>(kbuf);
-    uint64_t done = 0;
+    const u8* src = static_cast<const u8*>(kbuf);
+    u64 done = 0;
     while (done < want) {
-        const uint64_t cur = off + done;
-        const uint64_t page_off = cur & ~kPageMask;
-        const uint64_t in_page = cur - page_off;
-        uint64_t n = kPageSize - in_page;
+        const u64 cur = off + done;
+        const u64 page_off = cur & ~kPageMask;
+        const u64 in_page = cur - page_off;
+        u64 n = kPageSize - in_page;
         if (n > want - done) n = want - done;
 
         /* 部分页写 = read-modify-write：miss 时 chunk_load_or_found 必然从盘
@@ -425,7 +425,7 @@ int64_t bdev_write(inode_t* ino, uint64_t off, const void* kbuf, uint64_t len)
         if (brc < 0 || c == nullptr) {
             return -static_cast<int>(EIO);
         }
-        uint8_t* dst = reinterpret_cast<uint8_t*>(
+        u8* dst = reinterpret_cast<u8*>(
             static_cast<uintptr_t>(PHYACC_VA(c->real_address)));
         __builtin_memcpy(dst + in_page, src + done, n);
         {
@@ -436,10 +436,10 @@ int64_t bdev_write(inode_t* ino, uint64_t off, const void* kbuf, uint64_t len)
         ummu_chunk_put(&ino->host, c, 0);
         done += n;
     }
-    return static_cast<int64_t>(done);
+    return static_cast<i64>(done);
 }
 
-int bdev_host_mem_wiring(content_host_t* h, uint32_t budget_pages,
+int bdev_host_mem_wiring(content_host_t* h, u32 budget_pages,
                          content_mem_wiring_result* out)
 {
     if (h == nullptr || h->klass != CONTENT_BLOCK) return -EINVAL;
@@ -467,13 +467,13 @@ const content_host_ops* bdev_host_ops()
 }
 
 /* bdev_ops.cpp 用：读页实现暴露给 inode_ops/inode_ops 静态表（内部符号）。 */
-int bdev_readpage_paddr_entry(inode_t* ino, uint64_t page_off, phyaddr_t pa)
+int bdev_readpage_paddr_entry(inode_t* ino, u64 page_off, phyaddr_t pa)
 {
     return bdev_readpage_paddr(ino, page_off, pa);
 }
 
 kblk::status bdev_disk_read_page_for_read_kernel(bdev_entry_t* e,
-                                                 uint64_t page_off,
+                                                 u64 page_off,
                                                  phyaddr_t pa, void* kva)
 {
     return disk_read_page(e, page_off, pa, kva);

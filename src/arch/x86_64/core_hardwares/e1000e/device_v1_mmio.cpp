@@ -10,6 +10,7 @@
  * `device_v1_lifecycle.cpp` 顶部注释。
  */
 
+#include "abi/base_types.h"
 #include "arch/x86_64/core_hardwares/e1000e/device_v1.hpp"
 
 namespace {
@@ -17,26 +18,26 @@ namespace {
 namespace regs = e1000e_abi::regs;
 
 /// 所有「写完立刻回读校验」的路径都过它：读一个与写无关的寄存器（STATUS）。
-inline uint32_t mmio_read32(volatile uint8_t* base, uint32_t off)
+inline u32 mmio_read32(volatile u8* base, u32 off)
 {
-    return *reinterpret_cast<volatile uint32_t*>(base + off);
+    return *reinterpret_cast<volatile u32*>(base + off);
 }
 
-inline void mmio_write32(volatile uint8_t* base, uint32_t off, uint32_t value)
+inline void mmio_write32(volatile u8* base, u32 off, u32 value)
 {
-    *reinterpret_cast<volatile uint32_t*>(base + off) = value;
+    *reinterpret_cast<volatile u32*>(base + off) = value;
 }
 
 }  // namespace
 
-uint32_t e1000e_device_v1_t::read_reg(uint32_t off) const
+u32 e1000e_device_v1_t::read_reg(u32 off) const
 {
     if (regs_ == nullptr)
         return 0xFFFFFFFFu;
     return mmio_read32(regs_, off);
 }
 
-void e1000e_device_v1_t::write_reg(uint32_t off, uint32_t value)
+void e1000e_device_v1_t::write_reg(u32 off, u32 value)
 {
     if (regs_ == nullptr)
         return;
@@ -55,8 +56,8 @@ void e1000e_device_v1_t::flush_mmio() const
  * （`family_pch_nvm.cpp`）：flash 窗口、bank 检测、32 位访问都是 PCH 的事，
  * 这里只做「临时挂载 + 分派」，与 `phy_read()` 同一套骨架。
  */
-loc_code_t e1000e_device_v1_t::nvm_read(uint16_t word_off, uint16_t count,
-                                        uint16_t* out)
+loc_code_t e1000e_device_v1_t::nvm_read(u16 word_off, u16 count,
+                                        u16* out)
 {
     if (out == nullptr || count == 0 || profile_ == nullptr ||
         profile_->ops == nullptr || profile_->ops->nvm_read == nullptr)

@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "abi/boot.h"
 #include "memory/memory_base.h"
 #include "init/pages_alloc.h"   // mem_interval / phyaddr_t / basic_allocator（pure view 来源）
@@ -114,9 +114,9 @@ public:
      * @param align_log2 对齐指数 ∈ [12, 30]（<12 提升到 12）
      * @return phyaddr_t 成功返回物理基址；失败返回 0（无空闲连续段 / 未 init）
      */
-    //static phyaddr_t alloc(uint64_t page_count, uint8_t align_log2 = 12);
+    //static phyaddr_t alloc(u64 page_count, u8 align_log2 = 12);
     //勘探相应需求的内存，找到则返回物理基址
-    static phyaddr_t free_ram_explore(uint64_t page_count, uint8_t align_log2 = 12);
+    static phyaddr_t free_ram_explore(u64 page_count, u8 align_log2 = 12);
     // ═══════════════════════════════════════════════════════════
     // 状态写入 —— mem_map 的唯一写入口
     // ═══════════════════════════════════════════════════════════
@@ -138,8 +138,8 @@ public:
     // ═══════════════════════════════════════════════════════════
     // 查询
     // ═══════════════════════════════════════════════════════════
-    static uint64_t free_page_count();    // 当前 state==free 的页数（诊断/日志）
-    static uint64_t total_page_count();   // 条目数 == 总 freeSystemRam 页数（穿越推导用）
+    static u64 free_page_count();    // 当前 state==free 的页数（诊断/日志）
+    static u64 total_page_count();   // 条目数 == 总 freeSystemRam 页数（穿越推导用）
     static phyaddr_t dram_top();          // freeSystemRam 物理上界（phase_3b 恒等窗口尺寸用）
 
     // ═══════════════════════════════════════════════════════════
@@ -158,17 +158,17 @@ public:
      *        baseidx_in_memmap → pages_arr 下标，索引式无需重定位）。
      */
     static free_seg_descriptor_t* get_free_segs();
-    static uint64_t               get_free_segs_count();
+    static u64               get_free_segs_count();
 private:
 
     // ---------- 内部状态（纯静态，无实例，单 BSP 无锁） ----------
     static page*      mem_map;               // page[] 状态数组本体（穿越资产）
-    static uint64_t   mem_map_page_count;    // 条目数 == 总 freeSystemRam 页数
+    static u64   mem_map_page_count;    // 条目数 == 总 freeSystemRam 页数
     static phyaddr_t  mem_map_pbase;         // 缓冲物理基址（basic_allocator 分配）
-    static uint64_t   mem_map_bytes;         // = mem_map_page_count × sizeof(page)
+    static u64   mem_map_bytes;         // = mem_map_page_count × sizeof(page)
     static free_seg_descriptor_t* mem_map_intervals; // 区间数组（升序；phase_4 穿越为 free_segs_descriptors_table）
-    static uint64_t       mem_map_intervals_count;
-    static uint64_t       free_pages;        // 记账（pages_set 维护）
+    static u64       mem_map_intervals_count;
+    static u64       free_pages;        // 记账（pages_set 维护）
     static phyaddr_t      dram_top_addr;     // freeSystemRam 物理上界
     static phyaddr_t      scan_base;         // 单光标：自下而上，单调推进
 
@@ -178,10 +178,10 @@ private:
 
     // 单区间内自下而上 first-fit（状态==free 判据 + 对齐 + 连续页校验）
     static phyaddr_t interval_bottom_to_top_ff_scan(
-        free_seg_descriptor_t* iv, uint64_t page_count, uint8_t align_log2);
+        free_seg_descriptor_t* iv, u64 page_count, u8 align_log2);
 
     // 单区间内按 [start_idx, +page_count) 条目置状态 + free_pages 记账
     //（pages_set 跨区间的内层切片）
-    static int interval_set(free_seg_descriptor_t* iv, uint64_t start_idx,
-                            uint64_t page_count, page_state_t state);
+    static int interval_set(free_seg_descriptor_t* iv, u64 start_idx,
+                            u64 page_count, page_state_t state);
 };

@@ -14,6 +14,7 @@
  * 模块总览与拆分地图见 `e1000e_kshell_internal.hpp`。
  */
 
+#include "abi/base_types.h"
 #include "e1000e_kshell_internal.hpp"
 
 #include "arch/x86_64/core_hardwares/e1000e/csr_bits.hpp"  // STATUS / FWSM / RCTL 位
@@ -29,17 +30,17 @@ namespace cbits = e1000e_abi::bits;
 
 // IEEE 802.3 clause 22 位（Linux e1000e phy.h：BMCR_PDOWN / BMSR_LSTATUS）。
 // 只用于 `e1000e phy` 的行内解码；寄存器访问在 device_v1_*.cpp。
-constexpr uint16_t kBmcrPdown   = 0x0800;
-constexpr uint16_t kBmsrLstatus = 0x0004;
+constexpr u16 kBmcrPdown   = 0x0800;
+constexpr u16 kBmsrLstatus = 0x0004;
 
 /// R0.5：`e1000e nvm <word> [count]` 单次最多导出的 NVM 字数。
 /// 128 字 = 256 B，够覆盖扩展配置区（本机 22 项）与 MAC/校验和区，再大就分次读
 /// —— 缓冲在 kshell 线程栈上，不给它机会堆出大对象。
-constexpr uint32_t kMaxNvmDumpWords = 128;
+constexpr u32 kMaxNvmDumpWords = 128;
 
 /// EMI 间接访问的两个寄存器（Linux `I82579_EMI_ADDR` / `I82579_EMI_DATA`）。
-constexpr uint32_t kEmiAddrReg = 0x10;
-constexpr uint32_t kEmiDataReg = 0x11;
+constexpr u32 kEmiAddrReg = 0x10;
+constexpr u32 kEmiDataReg = 0x11;
 
 
 /// 状态快照。`job_pending` = 有作业在跑时**不读 ICR**（读清是单消费者语义，
@@ -182,18 +183,18 @@ void do_regs(exec_log_slice& out, const e1000e_device_v1_t& d, bool job_pending)
               (unsigned)d.read_reg(e1000e_abi::regs::e82574::EITR(0)));
 
     // MSI 能力字段直读（配置空间只读；写路径在 isr_setup 里）。
-    const uint8_t cap = d.msi_cap_offset();
+    const u8 cap = d.msi_cap_offset();
     if (cap != 0) {
-        const uint16_t ctrl = pcie_cfg::read16(g_bdf, (uint16_t)(cap + 2));
+        const u16 ctrl = pcie_cfg::read16(g_bdf, (u16)(cap + 2));
         const bool is64 = (ctrl & 0x0080u) != 0;
         out.print(klog::level::INFO,
                   "[e1000e] msi cap=0x%02x msix_cap_ctrl=0x%04x ctrl=0x%04x "
                   "addr=0x%08x:%08x data=0x%04x vector=%u\n",
                   (unsigned)cap, (unsigned)d.msix_ctrl_at_probe(),
                   (unsigned)ctrl,
-                  (unsigned)pcie_cfg::read32(g_bdf, (uint16_t)(cap + 4)),
-                  (unsigned)(is64 ? pcie_cfg::read32(g_bdf, (uint16_t)(cap + 8)) : 0u),
-                  (unsigned)pcie_cfg::read16(g_bdf, (uint16_t)(cap + (is64 ? 12 : 8))),
+                  (unsigned)pcie_cfg::read32(g_bdf, (u16)(cap + 4)),
+                  (unsigned)(is64 ? pcie_cfg::read32(g_bdf, (u16)(cap + 8)) : 0u),
+                  (unsigned)pcie_cfg::read16(g_bdf, (u16)(cap + (is64 ? 12 : 8))),
                   (unsigned)d.msi_vector());
     }
 
@@ -242,7 +243,7 @@ void print_phy_report(exec_log_slice& out, const e1000e_device_v1_t::phy_report_
     //   · FEXTNVM.SW_CONFIG_ICH8M=1 → LCD/OEM 必须由软件补（sw_lcd/oem_bits 非空操作）；
     //   · EXTCNF_SIZE 的 ext-length=0 → NVM 里没有扩展配置区，sw_lcd 即使跑也无内容；
     //   · PHY_CTRL 的 GBE_DISABLE/LPLU 决定 oem_bits_config 写进 PHY 的两位。
-    const uint32_t ext_len =
+    const u32 ext_len =
         (r.extcnf_size & cbits::extcnf_size::EXT_PCIE_LENGTH_MASK) >>
         cbits::extcnf_size::EXT_PCIE_LENGTH_SHIFT;
     out.print(klog::level::INFO,
@@ -264,7 +265,7 @@ void print_phy_report(exec_log_slice& out, const e1000e_device_v1_t::phy_report_
     // STATUS.SPEED 只在 LU=1 时有意义；LU=0 时按计划示例打 `--`，
     // 不要用编码 0（=10M）冒充一个假速率。
     const bool lu = (r.status & cbits::status::LU) != 0;
-    const uint32_t speed_code = r.status & cbits::status::SPEED_MASK;
+    const u32 speed_code = r.status & cbits::status::SPEED_MASK;
     const char* speed = "--";
     if (lu) {
         switch (speed_code) {
@@ -337,8 +338,8 @@ int do_phyrd(const line_t* line, exec_log_slice& out)
     if (refuse_if_job_busy(out, "phyrd"))
         return fail();
 
-    uint32_t page = 0;
-    uint32_t reg = 0;
+    u32 page = 0;
+    u32 reg = 0;
     if (line->token_count < 4 ||
         !token_u32(line->tokens[2], 0xFFFFu, &page) ||
         !token_u32(line->tokens[3], 0x1Fu, &reg)) {
@@ -357,7 +358,7 @@ int do_phyrd(const line_t* line, exec_log_slice& out)
         return fail();
     }
 
-    uint16_t value = 0;
+    u16 value = 0;
     const loc_code_t rc = g_dev->phy_read(page, reg, &value);
     if (rc != 0) {
         out.print(klog::level::ERROR,
@@ -376,9 +377,9 @@ int do_phywr(const line_t* line, exec_log_slice& out)
     if (refuse_if_job_busy(out, "phywr"))
         return fail();
 
-    uint32_t page = 0;
-    uint32_t reg = 0;
-    uint32_t value = 0;
+    u32 page = 0;
+    u32 reg = 0;
+    u32 value = 0;
     if (line->token_count < 5 ||
         !token_u32(line->tokens[2], 0xFFFFu, &page) ||
         !token_u32(line->tokens[3], 0x1Fu, &reg) ||
@@ -398,8 +399,8 @@ int do_phywr(const line_t* line, exec_log_slice& out)
         return fail();
     }
 
-    const loc_code_t wrc = g_dev->phy_write(page, reg, (uint16_t)value);
-    uint16_t back = 0;
+    const loc_code_t wrc = g_dev->phy_write(page, reg, (u16)value);
+    u16 back = 0;
     const loc_code_t rrc = (wrc == 0) ? g_dev->phy_read(page, reg, &back) : SRC_LOC();
     if (wrc != 0 || rrc != 0) {
         out.print(klog::level::ERROR,
@@ -407,11 +408,11 @@ int do_phywr(const line_t* line, exec_log_slice& out)
                   (unsigned)page, (unsigned)reg, phase_name(g_dev->phase()));
         return fail();
     }
-    out.print(back == (uint16_t)value ? klog::level::INFO : klog::level::ERROR,
+    out.print(back == (u16)value ? klog::level::INFO : klog::level::ERROR,
               "[e1000e] phywr: page=%u reg=%u write=0x%04x readback=0x%04x %s\n",
               (unsigned)page, (unsigned)reg, (unsigned)value, (unsigned)back,
-              back == (uint16_t)value ? "ok" : "MISMATCH");
-    return back == (uint16_t)value ? 0 : fail();
+              back == (u16)value ? "ok" : "MISMATCH");
+    return back == (u16)value ? 0 : fail();
 }
 
 /**
@@ -441,10 +442,10 @@ int do_phymod(const line_t* line, exec_log_slice& out)
     if (refuse_if_job_busy(out, "phymod"))
         return fail();
 
-    uint32_t page = 0;
-    uint32_t reg = 0;
-    uint32_t or_mask = 0;
-    uint32_t and_mask = 0;
+    u32 page = 0;
+    u32 reg = 0;
+    u32 or_mask = 0;
+    u32 and_mask = 0;
     if (line->token_count < 6 ||
         !token_u32(line->tokens[2], 0xFFFFu, &page) ||
         !token_u32(line->tokens[3], 0x1Fu, &reg) ||
@@ -461,18 +462,18 @@ int do_phymod(const line_t* line, exec_log_slice& out)
         return fail();
     }
 
-    uint16_t old_v = 0;
+    u16 old_v = 0;
     if (g_dev->phy_read(page, reg, &old_v) != 0) {
         out.print(klog::level::ERROR,
                   "[e1000e] phymod: page=%u reg=%u read failed\n",
                   (unsigned)page, (unsigned)reg);
         return fail();
     }
-    const uint16_t new_v = static_cast<uint16_t>(
-        (static_cast<uint32_t>(old_v) | or_mask) & and_mask);
+    const u16 new_v = static_cast<u16>(
+        (static_cast<u32>(old_v) | or_mask) & and_mask);
 
     const loc_code_t wrc = g_dev->phy_write(page, reg, new_v);
-    uint16_t back = 0;
+    u16 back = 0;
     const loc_code_t rrc = (wrc == 0) ? g_dev->phy_read(page, reg, &back)
                                       : SRC_LOC();
     if (wrc != 0 || rrc != 0) {
@@ -496,7 +497,7 @@ int do_phymod(const line_t* line, exec_log_slice& out)
 void drain_job_log(exec_log_slice& out)
 {
     char line[160];
-    while (job_log_pop_line(line, (uint32_t)sizeof(line)) > 0)
+    while (job_log_pop_line(line, (u32)sizeof(line)) > 0)
         out.print(klog::level::INFO, "%s", line);
 }
 
@@ -556,7 +557,7 @@ int do_emird(const line_t* line, exec_log_slice& out)
     if (refuse_if_job_busy(out, "emird"))
         return fail();
 
-    uint32_t addr = 0;
+    u32 addr = 0;
     if (line->token_count < 3 || !token_u32(line->tokens[2], 0xFFFFu, &addr)) {
         out.print(klog::level::ERROR,
                   "[e1000e] emird: usage: e1000e emird <emi_addr 0..0xffff>\n");
@@ -574,12 +575,12 @@ int do_emird(const line_t* line, exec_log_slice& out)
     }
 
     // 锁存地址（Linux `e1000_write_emi_reg_locked` 的第一步就是这一句）
-    if (g_dev->phy_write(0, kEmiAddrReg, static_cast<uint16_t>(addr)) != 0) {
+    if (g_dev->phy_write(0, kEmiAddrReg, static_cast<u16>(addr)) != 0) {
         out.print(klog::level::ERROR,
                   "[e1000e] emird: latch failed addr=0x%04x\n", (unsigned)addr);
         return fail();
     }
-    uint16_t value = 0;
+    u16 value = 0;
     if (g_dev->phy_read(0, kEmiDataReg, &value) != 0) {
         out.print(klog::level::ERROR,
                   "[e1000e] emird: read failed addr=0x%04x\n", (unsigned)addr);
@@ -603,8 +604,8 @@ int do_nvm(const line_t* line, exec_log_slice& out)
     if (refuse_if_job_busy(out, "nvm"))
         return fail();
 
-    uint32_t word = 0;
-    uint32_t count = 16;
+    u32 word = 0;
+    u32 count = 16;
     if (line->token_count < 3 || !token_u32(line->tokens[2], 0xFFFFu, &word) ||
         (line->token_count >= 4 &&
          (!token_u32(line->tokens[3], kMaxNvmDumpWords, &count) || count == 0))) {
@@ -632,9 +633,9 @@ int do_nvm(const line_t* line, exec_log_slice& out)
         return fail();
     }
 
-    uint16_t words[kMaxNvmDumpWords];
+    u16 words[kMaxNvmDumpWords];
     const loc_code_t rc =
-        g_dev->nvm_read((uint16_t)word, (uint16_t)count, words);
+        g_dev->nvm_read((u16)word, (u16)count, words);
     if (rc != 0) {
         out.print(klog::level::ERROR,
                   "[e1000e] nvm: read failed word=0x%04x count=%u phase=%s "
@@ -646,10 +647,10 @@ int do_nvm(const line_t* line, exec_log_slice& out)
     out.print(klog::level::INFO,
               "[e1000e] nvm: word=0x%04x count=%u (每行 8 字)\n",
               (unsigned)word, (unsigned)count);
-    for (uint32_t i = 0; i < count; i += 8) {
-        const uint16_t* w = &words[i];
-        const uint32_t left = count - i;
-        const uint32_t at = word + i;
+    for (u32 i = 0; i < count; i += 8) {
+        const u16* w = &words[i];
+        const u32 left = count - i;
+        const u32 at = word + i;
         if (left >= 8) {
             out.print(klog::level::INFO,
                       "[e1000e] nvm: %04x: %04x %04x %04x %04x %04x %04x %04x %04x\n",

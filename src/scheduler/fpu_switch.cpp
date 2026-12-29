@@ -15,6 +15,7 @@
 //   · 全文件 GPR-only；xsave/xrstor 的操作数是内存区，不是向量寄存器。
 // ════════════════════════════════════════════════════════════════════════
 
+#include "abi/base_types.h"
 #include "Scheduler/fpu_switch.h"
 
 #include "arch/x86_64/core_hardwares/fpu_xstate.h"   // g_fpu / area_flush_to_template
@@ -28,11 +29,11 @@ namespace fpu {
 namespace {
 
 // ── CR0.TS（Task Switched）与 FPU 族指令的薄封装（GPR-only）─────────────
-constexpr uint64_t CR0_TS_BIT = 1ull << 3;
+constexpr u64 CR0_TS_BIT = 1ull << 3;
 
-inline uint64_t read_cr0()
+inline u64 read_cr0()
 {
-    uint64_t v;
+    u64 v;
     asm volatile("mov %%cr0, %0" : "=r"(v));
     return v;
 }
@@ -45,47 +46,47 @@ inline bool ts_set()
 // 读-改-写：只动 TS 位，保留 CR0 其余位（WP/AM/MP/NE...）。
 inline void set_ts(bool on)
 {
-    uint64_t cr0 = read_cr0();
+    u64 cr0 = read_cr0();
     if (on) cr0 |=  CR0_TS_BIT;
     else    cr0 &= ~CR0_TS_BIT;
     asm volatile("mov %0, %%cr0" : : "r"(cr0) : "memory");
 }
 
 // RFBM = 当前 XCR0（IA32_XSS 恒 0，见 WP1 boot_probe_bsp）。传 0 会什么都不存。
-inline void insn_xsave(void* area, uint64_t mask)
+inline void insn_xsave(void* area, u64 mask)
 {
     asm volatile("xsave (%0)"
-                 : : "r"(area), "a"((uint32_t)mask), "d"((uint32_t)(mask >> 32))
+                 : : "r"(area), "a"((u32)mask), "d"((u32)(mask >> 32))
                  : "memory");
 }
 
-inline void insn_xsaveopt(void* area, uint64_t mask)
+inline void insn_xsaveopt(void* area, u64 mask)
 {
     asm volatile("xsaveopt (%0)"
-                 : : "r"(area), "a"((uint32_t)mask), "d"((uint32_t)(mask >> 32))
+                 : : "r"(area), "a"((u32)mask), "d"((u32)(mask >> 32))
                  : "memory");
 }
 
-inline void insn_xsaves(void* area, uint64_t mask)
+inline void insn_xsaves(void* area, u64 mask)
 {
     asm volatile("xsaves (%0)"
-                 : : "r"(area), "a"((uint32_t)mask), "d"((uint32_t)(mask >> 32))
+                 : : "r"(area), "a"((u32)mask), "d"((u32)(mask >> 32))
                  : "memory");
 }
 
 // XRSTOR 按 XCOMP_BV[63] 自动识别标准 / 压缩格式（SDM Vol.1 §13.4.3）：
 // XSAVES 写出的压缩镜像可以直接用 XRSTOR 恢复，不需要 XRSTORS。
-inline void insn_xrstor(void* area, uint64_t mask)
+inline void insn_xrstor(void* area, u64 mask)
 {
     asm volatile("xrstor (%0)"
-                 : : "r"(area), "a"((uint32_t)mask), "d"((uint32_t)(mask >> 32))
+                 : : "r"(area), "a"((u32)mask), "d"((u32)(mask >> 32))
                  : "memory");
 }
 
 // 保存到任务区：按 boot 选定的方式（XSAVES > XSAVEOPT > XSAVE）。
 inline void save_task_area(void* area)
 {
-    const uint64_t mask = g_fpu.xcr0;
+    const u64 mask = g_fpu.xcr0;
     switch (static_cast<save_kind>(g_fpu.save_kind)) {
     case save_kind::XSAVES:   insn_xsaves(area, mask);   break;
     case save_kind::XSAVEOPT: insn_xsaveopt(area, mask); break;
@@ -175,12 +176,12 @@ bool nm_restore(task* t)
                    (unsigned)g_fpu.area_size, alloc_rc);
             return false;    // #NM 侧走斩杀，不 panic 整机（R6）
         }
-        if (((uint64_t)p & 63ull) != 0) {
+        if (((u64)p & 63ull) != 0) {
             // 对齐假设被破坏 = 分配器语义变了或 size class 越界，不能继续。
             kpoolmemmgr_t::kfree(p);
             panic_v2(nullptr,
                      "[fpu] lazy alloc not 64B aligned: p=0x%llx tid=%llu",
-                     (unsigned long long)(uint64_t)p,
+                     (unsigned long long)(u64)p,
                      (unsigned long long)t->get_tid());
         }
 

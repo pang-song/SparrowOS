@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "lib/Ktemplats.h"
 #include "memory/memory_base.h"   // page_state_t / phyaddr_t
 
@@ -52,11 +52,11 @@
  */
 struct occupied_interval_t {
     phyaddr_t    ppn;     // 起始页框号（物理地址 >> 12）
-    uint64_t     pg_cnt;  // 页框数（不是字节数）
+    u64     pg_cnt;  // 页框数（不是字节数）
     page_state_t state;   // OS 语义态（page_state_t::free 不应出现在表里）
 
     phyaddr_t base() const { return ppn << 12; }
-    uint64_t  size() const { return pg_cnt << 12; }
+    u64  size() const { return pg_cnt << 12; }
     phyaddr_t end()  const { return base() + size(); }
 };
 
@@ -99,7 +99,7 @@ public:
      *
      * @return int 0 成功；负值 = 未对齐 / size==0 / state==free / 与已有节点重叠
      */
-    int regist(uint64_t base_addr, uint64_t size, page_state_t state);
+    int regist(u64 base_addr, u64 size, page_state_t state);
 
     // ── 消费者入口：两个模块自己设迭代器读 ────────────────────────────────
     //   for (auto it = t.m_tree.begin(); it != t.m_tree.end(); ++it) { ... }

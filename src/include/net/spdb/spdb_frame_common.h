@@ -1,6 +1,6 @@
 #pragma once
 #include <stddef.h>
-#include <stdint.h>
+#include "abi/base_types.h"
 
 // SpDB 公共帧头（EtherType 0x88B5 之后）。单 tester ↔ 单 SUT 的 v1。
 //
@@ -26,10 +26,10 @@
 
 struct spdb_frame_common_head_t
 {   // 在以太网上是 ethertype 0x88b5 后才会继续分
-    uint16_t magic;        // 0x5053 = 'S','P'（小端 ASCII）
-    uint16_t version;      // 公共头版本，从 1 起
-    uint16_t subhead_off;  // 相对本结构体起点；最小 sizeof(本结构)
-    uint16_t subtype;      // 帧类型
+    u16 magic;        // 0x5053 = 'S','P'（小端 ASCII）
+    u16 version;      // 公共头版本，从 1 起
+    u16 subhead_off;  // 相对本结构体起点；最小 sizeof(本结构)
+    u16 subtype;      // 帧类型
 } __attribute__((packed));
 
 static_assert(sizeof(spdb_frame_common_head_t) == 8,
@@ -41,58 +41,58 @@ static_assert(offsetof(spdb_frame_common_head_t, subtype) == 6);
 
 struct spdb_subhead_common_t
 {
-    uint16_t version;  // 子协议版本（与公共头 version 无关）
-    uint16_t bytes;    // 子头总长（含本 4 字节）
+    u16 version;  // 子协议版本（与公共头 version 无关）
+    u16 bytes;    // 子头总长（含本 4 字节）
 } __attribute__((packed));
 
 static_assert(sizeof(spdb_subhead_common_t) == 4,
               "spdb subhead 公共段必须是 4 B");
 
 // ── 公共常量 ─────────────────────────────────────────────────────
-inline constexpr uint16_t kSpdbEtherType   = 0x88B5;  // 以太网上按大端写
-inline constexpr uint16_t kSpdbEthHeaderBytes = 14;
-inline constexpr uint16_t kSpdbMagic       = 0x5053;  // 'S','P'
-inline constexpr uint16_t kSpdbVersion     = 1;
-inline constexpr uint16_t kSpdbFrameMin    = 60;      // 不含 FCS
+inline constexpr u16 kSpdbEtherType   = 0x88B5;  // 以太网上按大端写
+inline constexpr u16 kSpdbEthHeaderBytes = 14;
+inline constexpr u16 kSpdbMagic       = 0x5053;  // 'S','P'
+inline constexpr u16 kSpdbVersion     = 1;
+inline constexpr u16 kSpdbFrameMin    = 60;      // 不含 FCS
 // L2 上限：硬编码，不协商。与两驱动 default_mtu_bytes=9000 + 14 对齐
 // （含 14 B 以太头，不含 FCS）。RX 单槽 / TX 页 / tester 都按它开。
-inline constexpr uint16_t kSpdbMaxL2       = 9014;
+inline constexpr u16 kSpdbMaxL2       = 9014;
 
 // ── 小端读（内核与宿主共用，不要各写一套）─────────────────────────
-static inline uint16_t spdb_rd_le16(const uint8_t* p)
+static inline u16 spdb_rd_le16(const u8* p)
 {
-    return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
+    return static_cast<u16>(p[0] | (static_cast<u16>(p[1]) << 8));
 }
 
-static inline uint32_t spdb_rd_le32(const uint8_t* p)
+static inline u32 spdb_rd_le32(const u8* p)
 {
-    return static_cast<uint32_t>(p[0]) |
-           (static_cast<uint32_t>(p[1]) << 8) |
-           (static_cast<uint32_t>(p[2]) << 16) |
-           (static_cast<uint32_t>(p[3]) << 24);
+    return static_cast<u32>(p[0]) |
+           (static_cast<u32>(p[1]) << 8) |
+           (static_cast<u32>(p[2]) << 16) |
+           (static_cast<u32>(p[3]) << 24);
 }
 
 // ── 帧合法性：magic / version / 子头偏移一次判完 ───────────────────
 //
 // `frame` 指向以太头起点（dst MAC），`frame_len` 不含 FCS。
 // 通过后，子头起点 = frame + 14 + subhead_off。
-static inline bool spdb_head_valid(const uint8_t* frame, uint32_t frame_len)
+static inline bool spdb_head_valid(const u8* frame, u32 frame_len)
 {
     if (frame == nullptr ||
-        frame_len < static_cast<uint32_t>(kSpdbEthHeaderBytes) +
+        frame_len < static_cast<u32>(kSpdbEthHeaderBytes) +
                         sizeof(spdb_frame_common_head_t))
         return false;
 
-    const uint8_t* h = frame + kSpdbEthHeaderBytes;
+    const u8* h = frame + kSpdbEthHeaderBytes;
     if (spdb_rd_le16(h + 0) != kSpdbMagic)
         return false;
     if (spdb_rd_le16(h + 2) != kSpdbVersion)
         return false;
 
-    const uint16_t off = spdb_rd_le16(h + 4);
+    const u16 off = spdb_rd_le16(h + 4);
     return off >= sizeof(spdb_frame_common_head_t) &&
-           static_cast<uint32_t>(off) <=
-               frame_len - static_cast<uint32_t>(kSpdbEthHeaderBytes);
+           static_cast<u32>(off) <=
+               frame_len - static_cast<u32>(kSpdbEthHeaderBytes);
 }
 
 // ── 一帧的解析视图（只读、指向原始帧，不做拷贝）────────────────────
@@ -101,18 +101,18 @@ static inline bool spdb_head_valid(const uint8_t* frame, uint32_t frame_len)
 // 再按子头自带的 bytes 算载荷起点。通过后，消费方只碰 view，不再自己算偏移。
 struct spdb_frame_view_t
 {
-    const uint8_t* frame;        // L2 起点（dst MAC）
-    uint16_t       len;          // L2 长度，不含 FCS
-    const uint8_t* common;       // frame + 14：公共头
-    const uint8_t* subhead;      // frame + 14 + subhead_off
-    const uint8_t* payload;      // subhead + 子头 bytes
-    uint16_t       payload_len;  // 载荷到帧尾的字节数（可为 0）
-    uint16_t       subtype;
+    const u8* frame;        // L2 起点（dst MAC）
+    u16       len;          // L2 长度，不含 FCS
+    const u8* common;       // frame + 14：公共头
+    const u8* subhead;      // frame + 14 + subhead_off
+    const u8* payload;      // subhead + 子头 bytes
+    u16       payload_len;  // 载荷到帧尾的字节数（可为 0）
+    u16       subtype;
 };
 
 // 成功返回 true 并填 out；失败返回 false 并把 out 清空。
 // 失败即「不是 SpDB 帧 / 版本不符 / 子头越界」，调用方只计数，不再细分。
-static inline bool spdb_parse(const uint8_t* frame, uint32_t frame_len,
+static inline bool spdb_parse(const u8* frame, u32 frame_len,
                               spdb_frame_view_t* out)
 {
     if (out == nullptr)
@@ -122,26 +122,26 @@ static inline bool spdb_parse(const uint8_t* frame, uint32_t frame_len,
     if (!spdb_head_valid(frame, frame_len))
         return false;
 
-    const uint8_t* h = frame + kSpdbEthHeaderBytes;
-    const uint32_t off = spdb_rd_le16(h + 4);
-    if (static_cast<uint32_t>(frame_len) - kSpdbEthHeaderBytes - off <
+    const u8* h = frame + kSpdbEthHeaderBytes;
+    const u32 off = spdb_rd_le16(h + 4);
+    if (static_cast<u32>(frame_len) - kSpdbEthHeaderBytes - off <
         sizeof(spdb_subhead_common_t))
         return false;
 
-    const uint8_t* sh = h + off;
-    const uint16_t bytes = spdb_rd_le16(sh + 2);
+    const u8* sh = h + off;
+    const u16 bytes = spdb_rd_le16(sh + 2);
     if (bytes < sizeof(spdb_subhead_common_t))
         return false;
-    if (static_cast<uint32_t>(bytes) >
-        static_cast<uint32_t>(frame_len) - kSpdbEthHeaderBytes - off)
+    if (static_cast<u32>(bytes) >
+        static_cast<u32>(frame_len) - kSpdbEthHeaderBytes - off)
         return false;
 
     out->frame       = frame;
-    out->len         = static_cast<uint16_t>(frame_len);
+    out->len         = static_cast<u16>(frame_len);
     out->common      = h;
     out->subhead     = sh;
     out->payload     = sh + bytes;
-    out->payload_len = static_cast<uint16_t>(
+    out->payload_len = static_cast<u16>(
         frame_len - kSpdbEthHeaderBytes - off - bytes);
     out->subtype     = spdb_rd_le16(h + 6);
     return true;

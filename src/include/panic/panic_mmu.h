@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "abi/panic_v2.h"
 
@@ -38,7 +38,7 @@ bool panic_mmu_probe_map();
 //   · 只建访问路径，不碰设备状态（调用方自己保证"只读"或"读改写"）；
 //   · 失败（未重建 / 无 arena / 越界）返回 false，*va_out 不动。
 // 成功时 *va_out = 运行期分区选定的 VA（区间起点，整段连续）。
-bool panic_mmu_map_mmio(phyaddr_t pa, uint64_t bytes, vaddr_t* va_out);
+bool panic_mmu_map_mmio(phyaddr_t pa, u64 bytes, vaddr_t* va_out);
 
 // 解除 panic_mmu_map_mmio 建的整段映射（base 必须是那次返回的起点）。
 // 只清叶子、不回收页表页（panic 世界不回收），之后该 VA 可被重新分配。
@@ -62,20 +62,20 @@ bool panic_mmu_unmap_mmio(vaddr_t base);
 // @param span_lo    成功时写整段（含洞）起点
 // @param span_hi    成功时写整段（含洞）上界（exclusive）
 // @return true = 数据区已映射、两个洞已圈地；失败不留半成品。
-bool panic_mmu_map_guarded_ram(phyaddr_t pa, uint64_t bytes, uint64_t guard_bytes,
+bool panic_mmu_map_guarded_ram(phyaddr_t pa, u64 bytes, u64 guard_bytes,
                                vaddr_t* data_va, vaddr_t* span_lo,
                                vaddr_t* span_hi);
 
 // 验收统计（重建成功后有效）。
 struct panic_mmu_stats {
-    uint64_t entries;        ///< 重建的台账条目数
-    uint64_t verified_pages; ///< 对账抽样的页数（每 1GB + 每段首末页）
-    uint64_t mismatches;     ///< 台账与页表不一致的抽样数
-    uint64_t ledger_crc;     ///< 重建后重算的台账 CRC
-    uint64_t init_ledger_crc;///< bbs 里 init 写的 CRC
-    uint32_t slot_lo;        ///< P4 锚点槽下界
-    uint32_t slot_hi;        ///< P4 锚点槽上界
-    uint8_t  sealed;         ///< P4 重建后是否按 init 的配方封印
-    uint8_t  crc_match;      ///< 两边台账 CRC 是否相等
+    u64 entries;        ///< 重建的台账条目数
+    u64 verified_pages; ///< 对账抽样的页数（每 1GB + 每段首末页）
+    u64 mismatches;     ///< 台账与页表不一致的抽样数
+    u64 ledger_crc;     ///< 重建后重算的台账 CRC
+    u64 init_ledger_crc;///< bbs 里 init 写的 CRC
+    u32 slot_lo;        ///< P4 锚点槽下界
+    u32 slot_hi;        ///< P4 锚点槽上界
+    u8  sealed;         ///< P4 重建后是否按 init 的配方封印
+    u8  crc_match;      ///< 两边台账 CRC 是否相等
 };
 const panic_mmu_stats* panic_mmu_get_stats();

@@ -1,7 +1,7 @@
 #pragma once
-#include "stdint.h" 
+#include "abi/base_types.h"
 /* === Runtime environment detection === */
-enum runtime_env : uint8_t {
+enum runtime_env : u8 {
     ENV_BARE_METAL = 0,
     ENV_KVM        = 1,
     ENV_TCG        = 2,

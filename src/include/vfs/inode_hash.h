@@ -14,7 +14,7 @@
  * 临界区内只做链操作，不分配/不释放内存。
  * ──────────────────────────────────────────────────────────────────────── */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "vfs/vfs_types.h"
 #include "vfs/inode.h"
@@ -23,18 +23,18 @@
 
 struct inode_hash_t {
     Ktemplats::ListIntrusive<inode_t, inode_hash_hooks>* buckets; /* [软] 全局桶数组 */
-    uint32_t bucket_count; /* [软] 建议 64/256 */
-    uint32_t nr_inodes;    /* [软] 泄漏测试用 */
+    u32 bucket_count; /* [软] 建议 64/256 */
+    u32 nr_inodes;    /* [软] 泄漏测试用 */
     spinlock_cpp_t lock;   /* [软] 保护全局桶链 + sb->s_inodes */
 };
 
 extern inode_hash_t g_inode_hash;
 
 /* 幂等：bucket_count 已非 0 时只返回。 */
-void inode_hash_init(uint32_t bucket_count);
+void inode_hash_init(u32 bucket_count);
 
 /* 命中 +1 引用；miss 返回 nullptr。 */
-inode_t* inode_hash_find(superblock_t* sb, uint64_t ino);
+inode_t* inode_hash_find(superblock_t* sb, u64 ino);
 
 /* 按 (i_sb, i_ino) 入桶，同时挂 i_sb->s_inodes；已挂则幂等返回。 */
 void inode_hash_add(inode_t* ino);

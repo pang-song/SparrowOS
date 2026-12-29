@@ -39,7 +39,7 @@
  *     （见 r8169_firmware.hpp）；
  *   · 链路未起时 MAC 会攥住 TX 描述符不放 —— PHY bring-up 不是可选项。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 
 namespace r8169_abi {
 namespace phy {
@@ -47,104 +47,104 @@ namespace phy {
 // ════════════════════════════════════════════════════════════════
 // MII 寄存器号（clause 22，include/uapi/linux/mii.h）
 // ════════════════════════════════════════════════════════════════
-inline constexpr uint32_t MII_BMCR        = 0x00; // Basic Mode Control
-inline constexpr uint32_t MII_BMSR        = 0x01; // Basic Mode Status
-inline constexpr uint32_t MII_PHYSID1     = 0x02; // PHY Identifier 1
-inline constexpr uint32_t MII_PHYSID2     = 0x03; // PHY Identifier 2
-inline constexpr uint32_t MII_ADVERTISE   = 0x04; // Auto-Negotiation Advertisement
-inline constexpr uint32_t MII_LPA         = 0x05; // Link Partner Ability
-inline constexpr uint32_t MII_EXPANSION   = 0x06; // Auto-Neg Expansion
-inline constexpr uint32_t MII_CTRL1000    = 0x09; // 1000BASE-T Control
-inline constexpr uint32_t MII_STAT1000    = 0x0a; // 1000BASE-T Status
-inline constexpr uint32_t MII_ESTATUS     = 0x0f; // Extended Status
-inline constexpr uint32_t MII_PAGE_SELECT = 0x1f; // 页选择器（写它只改软件页状态）
+inline constexpr u32 MII_BMCR        = 0x00; // Basic Mode Control
+inline constexpr u32 MII_BMSR        = 0x01; // Basic Mode Status
+inline constexpr u32 MII_PHYSID1     = 0x02; // PHY Identifier 1
+inline constexpr u32 MII_PHYSID2     = 0x03; // PHY Identifier 2
+inline constexpr u32 MII_ADVERTISE   = 0x04; // Auto-Negotiation Advertisement
+inline constexpr u32 MII_LPA         = 0x05; // Link Partner Ability
+inline constexpr u32 MII_EXPANSION   = 0x06; // Auto-Neg Expansion
+inline constexpr u32 MII_CTRL1000    = 0x09; // 1000BASE-T Control
+inline constexpr u32 MII_STAT1000    = 0x0a; // 1000BASE-T Status
+inline constexpr u32 MII_ESTATUS     = 0x0f; // Extended Status
+inline constexpr u32 MII_PAGE_SELECT = 0x1f; // 页选择器（写它只改软件页状态）
 
 // ════════════════════════════════════════════════════════════════
 // BMCR（MII_BMCR）
 // ════════════════════════════════════════════════════════════════
-inline constexpr uint16_t BMCR_RESV      = 0x003f;
-inline constexpr uint16_t BMCR_SPEED1000 = 0x0040;
-inline constexpr uint16_t BMCR_CTST      = 0x0080;
-inline constexpr uint16_t BMCR_FULLDPLX  = 0x0100;
-inline constexpr uint16_t BMCR_ANRESTART = 0x0200;
-inline constexpr uint16_t BMCR_ISOLATE   = 0x0400;
-inline constexpr uint16_t BMCR_PDOWN     = 0x0800;
-inline constexpr uint16_t BMCR_ANENABLE  = 0x1000;
-inline constexpr uint16_t BMCR_SPEED100  = 0x2000;
-inline constexpr uint16_t BMCR_LOOPBACK  = 0x4000;
-inline constexpr uint16_t BMCR_RESET     = 0x8000;
-inline constexpr uint16_t BMCR_SPEED10   = 0x0000;
+inline constexpr u16 BMCR_RESV      = 0x003f;
+inline constexpr u16 BMCR_SPEED1000 = 0x0040;
+inline constexpr u16 BMCR_CTST      = 0x0080;
+inline constexpr u16 BMCR_FULLDPLX  = 0x0100;
+inline constexpr u16 BMCR_ANRESTART = 0x0200;
+inline constexpr u16 BMCR_ISOLATE   = 0x0400;
+inline constexpr u16 BMCR_PDOWN     = 0x0800;
+inline constexpr u16 BMCR_ANENABLE  = 0x1000;
+inline constexpr u16 BMCR_SPEED100  = 0x2000;
+inline constexpr u16 BMCR_LOOPBACK  = 0x4000;
+inline constexpr u16 BMCR_RESET     = 0x8000;
+inline constexpr u16 BMCR_SPEED10   = 0x0000;
 
 // ════════════════════════════════════════════════════════════════
 // BMSR（MII_BMSR）
 // ════════════════════════════════════════════════════════════════
-inline constexpr uint16_t BMSR_ERCAP      = 0x0001;
-inline constexpr uint16_t BMSR_JCD        = 0x0002;
-inline constexpr uint16_t BMSR_LSTATUS    = 0x0004; // 链路 up
-inline constexpr uint16_t BMSR_ANEGCAPABLE = 0x0008;
-inline constexpr uint16_t BMSR_RFAULT     = 0x0010;
-inline constexpr uint16_t BMSR_ANEGCOMPLETE = 0x0020; // 自协商完成
-inline constexpr uint16_t BMSR_ESTATEN    = 0x0100;
-inline constexpr uint16_t BMSR_10HALF     = 0x0800;
-inline constexpr uint16_t BMSR_10FULL     = 0x1000;
-inline constexpr uint16_t BMSR_100HALF    = 0x2000;
-inline constexpr uint16_t BMSR_100FULL    = 0x4000;
-inline constexpr uint16_t BMSR_100BASE4   = 0x8000;
+inline constexpr u16 BMSR_ERCAP      = 0x0001;
+inline constexpr u16 BMSR_JCD        = 0x0002;
+inline constexpr u16 BMSR_LSTATUS    = 0x0004; // 链路 up
+inline constexpr u16 BMSR_ANEGCAPABLE = 0x0008;
+inline constexpr u16 BMSR_RFAULT     = 0x0010;
+inline constexpr u16 BMSR_ANEGCOMPLETE = 0x0020; // 自协商完成
+inline constexpr u16 BMSR_ESTATEN    = 0x0100;
+inline constexpr u16 BMSR_10HALF     = 0x0800;
+inline constexpr u16 BMSR_10FULL     = 0x1000;
+inline constexpr u16 BMSR_100HALF    = 0x2000;
+inline constexpr u16 BMSR_100FULL    = 0x4000;
+inline constexpr u16 BMSR_100BASE4   = 0x8000;
 
 // ════════════════════════════════════════════════════════════════
 // ADVERTISE（MII_ADVERTISE）
 // ════════════════════════════════════════════════════════════════
-inline constexpr uint16_t ADVERTISE_CSMA       = 0x0001;
-inline constexpr uint16_t ADVERTISE_10HALF     = 0x0020;
-inline constexpr uint16_t ADVERTISE_10FULL     = 0x0040;
-inline constexpr uint16_t ADVERTISE_100HALF    = 0x0080;
-inline constexpr uint16_t ADVERTISE_100FULL    = 0x0100;
-inline constexpr uint16_t ADVERTISE_100BASE4   = 0x0200;
-inline constexpr uint16_t ADVERTISE_PAUSE_CAP  = 0x0400;
-inline constexpr uint16_t ADVERTISE_PAUSE_ASYM = 0x0800;
-inline constexpr uint16_t ADVERTISE_RFAULT     = 0x2000;
-inline constexpr uint16_t ADVERTISE_LPACK      = 0x4000;
-inline constexpr uint16_t ADVERTISE_NPAGE      = 0x8000;
-inline constexpr uint16_t ADVERTISE_FULL       =
+inline constexpr u16 ADVERTISE_CSMA       = 0x0001;
+inline constexpr u16 ADVERTISE_10HALF     = 0x0020;
+inline constexpr u16 ADVERTISE_10FULL     = 0x0040;
+inline constexpr u16 ADVERTISE_100HALF    = 0x0080;
+inline constexpr u16 ADVERTISE_100FULL    = 0x0100;
+inline constexpr u16 ADVERTISE_100BASE4   = 0x0200;
+inline constexpr u16 ADVERTISE_PAUSE_CAP  = 0x0400;
+inline constexpr u16 ADVERTISE_PAUSE_ASYM = 0x0800;
+inline constexpr u16 ADVERTISE_RFAULT     = 0x2000;
+inline constexpr u16 ADVERTISE_LPACK      = 0x4000;
+inline constexpr u16 ADVERTISE_NPAGE      = 0x8000;
+inline constexpr u16 ADVERTISE_FULL       =
     (ADVERTISE_100FULL | ADVERTISE_10FULL | ADVERTISE_CSMA);
-inline constexpr uint16_t ADVERTISE_ALL        =
+inline constexpr u16 ADVERTISE_ALL        =
     (ADVERTISE_10HALF | ADVERTISE_10FULL | ADVERTISE_100HALF | ADVERTISE_100FULL);
 
 // ════════════════════════════════════════════════════════════════
 // LPA（MII_LPA）
 // ════════════════════════════════════════════════════════════════
-inline constexpr uint16_t LPA_10HALF     = 0x0020;
-inline constexpr uint16_t LPA_10FULL     = 0x0040;
-inline constexpr uint16_t LPA_100HALF    = 0x0080;
-inline constexpr uint16_t LPA_100FULL    = 0x0100;
-inline constexpr uint16_t LPA_100BASE4   = 0x0200;
-inline constexpr uint16_t LPA_PAUSE_CAP  = 0x0400;
-inline constexpr uint16_t LPA_PAUSE_ASYM = 0x0800;
-inline constexpr uint16_t LPA_RFAULT     = 0x2000;
-inline constexpr uint16_t LPA_LPACK      = 0x4000;
-inline constexpr uint16_t LPA_NPAGE      = 0x8000;
-inline constexpr uint16_t LPA_DUPLEX     = (LPA_10FULL | LPA_100FULL);
-inline constexpr uint16_t LPA_100        = (LPA_100FULL | LPA_100HALF | LPA_100BASE4);
+inline constexpr u16 LPA_10HALF     = 0x0020;
+inline constexpr u16 LPA_10FULL     = 0x0040;
+inline constexpr u16 LPA_100HALF    = 0x0080;
+inline constexpr u16 LPA_100FULL    = 0x0100;
+inline constexpr u16 LPA_100BASE4   = 0x0200;
+inline constexpr u16 LPA_PAUSE_CAP  = 0x0400;
+inline constexpr u16 LPA_PAUSE_ASYM = 0x0800;
+inline constexpr u16 LPA_RFAULT     = 0x2000;
+inline constexpr u16 LPA_LPACK      = 0x4000;
+inline constexpr u16 LPA_NPAGE      = 0x8000;
+inline constexpr u16 LPA_DUPLEX     = (LPA_10FULL | LPA_100FULL);
+inline constexpr u16 LPA_100        = (LPA_100FULL | LPA_100HALF | LPA_100BASE4);
 
 // ════════════════════════════════════════════════════════════════
 // CTRL1000 / STAT1000
 // ════════════════════════════════════════════════════════════════
-inline constexpr uint16_t ADVERTISE_1000FULL = 0x0200;
-inline constexpr uint16_t ADVERTISE_1000HALF = 0x0100;
-inline constexpr uint16_t LPA_1000FULL       = 0x0800;
-inline constexpr uint16_t LPA_1000HALF       = 0x0400;
+inline constexpr u16 ADVERTISE_1000FULL = 0x0200;
+inline constexpr u16 ADVERTISE_1000HALF = 0x0100;
+inline constexpr u16 LPA_1000FULL       = 0x0800;
+inline constexpr u16 LPA_1000HALF       = 0x0400;
 
 // ESTATUS 位
-inline constexpr uint16_t ESTATUS_1000_TFULL = 0x2000;
-inline constexpr uint16_t ESTATUS_1000_THALF = 0x1000;
+inline constexpr u16 ESTATUS_1000_TFULL = 0x2000;
+inline constexpr u16 ESTATUS_1000_THALF = 0x1000;
 
 // ════════════════════════════════════════════════════════════════
 // OCP 地址空间
 // ════════════════════════════════════════════════════════════════
-inline constexpr uint32_t OCP_STD_PHY_BASE = 0xa400; // 标准 MII 的第 0 号寄存器基址
+inline constexpr u32 OCP_STD_PHY_BASE = 0xa400; // 标准 MII 的第 0 号寄存器基址
 
 /// 标准 MII 寄存器（0x00..0x1f）的 OCP 地址。
-constexpr uint32_t std_mii_addr(uint32_t reg)
+constexpr u32 std_mii_addr(u32 reg)
 {
     return OCP_STD_PHY_BASE + reg * 2u;
 }
@@ -152,27 +152,27 @@ constexpr uint32_t std_mii_addr(uint32_t reg)
 /// 分页 PHY 寄存器（0x10..0x1f）的 OCP 地址。
 /// @param page  写进 MII_PAGE_SELECT(0x1f) 的**原始值**（如 0x0a42）
 /// @param reg   页内寄存器号（0x10..0x1f）
-constexpr uint32_t paged_phy_addr(uint32_t page, uint32_t reg)
+constexpr u32 paged_phy_addr(u32 page, u32 reg)
 {
     return (page << 4) + (reg - 0x10u) * 2u;
 }
 
 /// MAC MCU 寄存器（任意 reg）的 OCP 地址（OCPDR/OCPAR 通道）。
 /// 与分页 PHY 的差别：不减 0x10、不乘 2。
-constexpr uint32_t mac_mcu_addr(uint32_t page, uint32_t reg)
+constexpr u32 mac_mcu_addr(u32 page, u32 reg)
 {
     return (page << 4) + reg;
 }
 
 /// 写 MII_PAGE_SELECT 时的页基址换算（value==0 回标准空间）。
-constexpr uint32_t page_base_from_select(uint32_t value)
+constexpr u32 page_base_from_select(u32 value)
 {
     return value ? (value << 4) : OCP_STD_PHY_BASE;
 }
 
 // ── 软复位预算（Linux genphy_soft_reset 的经验值，不是硅片承诺）──────
-inline constexpr uint32_t soft_reset_poll_count       = 12;
-inline constexpr uint32_t soft_reset_poll_interval_ms = 50;
+inline constexpr u32 soft_reset_poll_count       = 12;
+inline constexpr u32 soft_reset_poll_interval_ms = 50;
 
 // ════════════════════════════════════════════════════════════════
 // 编译期钉死

@@ -14,7 +14,7 @@
  * 对应的侵入节点字段摆好。
  * ──────────────────────────────────────────────────────────────────────── */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <stddef.h>
 
 #include "vfs/vfs_types.h"
@@ -29,17 +29,17 @@ struct dentry_lru_hooks;
 struct dentry_sb_hooks;
 
 struct dentry_t {
-    uint64_t  d_hash;        /* [软] VFS 名字哈希（FNV-1a，不是 RavenFS XXH64） */
-    uint16_t  d_name_len;    /* [冻] 名字字节数（不含 NUL） */
-    uint16_t  d_flags;       /* [软] DCACHE_NEW / DCACHE_NEGATIVE；是否入哈希看
+    u64  d_hash;        /* [软] VFS 名字哈希（FNV-1a，不是 RavenFS XXH64） */
+    u16  d_name_len;    /* [冻] 名字字节数（不含 NUL） */
+    u16  d_flags;       /* [软] DCACHE_NEW / DCACHE_NEGATIVE；是否入哈希看
                               *      d_hash_node 链，不另设标志 */
     char*     d_name;        /* [冻] 缓存自己的名字副本（NUL 结尾） */
     struct dentry_t* d_parent;   /* [冻] 强引用：子持有父，保证路径可回溯 */
     struct inode_t*  d_inode;    /* [冻] 正项非空；负项为 null */
     struct superblock_t* d_sb;   /* [冻] 所属 sb（哈希表/回收用） */
 
-    uint32_t  d_count;       /* [冻] 活动引用（path/cwd/mount）；dcache 本身不计 */
-    uint32_t  d_mount_count; /* [软] 跨所有 view，以本 dentry 为挂载点的 mount 数 */
+    u32  d_count;       /* [冻] 活动引用（path/cwd/mount）；dcache 本身不计 */
+    u32  d_mount_count; /* [软] 跨所有 view，以本 dentry 为挂载点的 mount 数 */
     spinlock_cpp_t d_lock;   /* [软] 保护 d_count/d_mount_count/d_flags/d_inode */
 
     Ktemplats::ListIntrusiveNode d_hash_node;   /* [软] 全局哈希桶链 */
@@ -97,6 +97,6 @@ struct dentry_sb_hooks {
  *                    父 d_count 归零时**不递归释放**——那属于 M1-2 的 dput
  *                    （归零后先进 LRU，由回收路径统一处理，且必须「先子后父」）。 */
 dentry_t* vfs_dentry_alloc(superblock_t* sb, dentry_t* parent,
-                           const char* name, uint16_t name_len);
+                           const char* name, u16 name_len);
 void      vfs_dentry_get(dentry_t* d);
 void      vfs_dentry_free(dentry_t* d);

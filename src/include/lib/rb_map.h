@@ -1,4 +1,5 @@
 #pragma once
+#include "abi/base_types.h"
 #include "lib/Ktemplats.h"
 
 // ── rb_map<K, V> — 基于红黑树的有序 K/V 映射 ────────────────
@@ -7,8 +8,8 @@
 // 查找/插入/删除均为 O(log N)。
 //
 // 典型用途：
-//   rb_map<uint64_t, task*>  tid_map;     // tid → task
-//   rb_map<uint32_t, vm_interval> bar_map; // id → 资源区间
+//   rb_map<u64, task*>  tid_map;     // tid → task
+//   rb_map<u32, vm_interval> bar_map; // id → 资源区间
 
 template<typename K, typename V>
 class rb_map {

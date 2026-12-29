@@ -1,6 +1,6 @@
 #pragma once
 #include "abi/boot.h"
-#include <cstdint>
+#include "abi/base_types.h"
 
 /**
  * @brief 从文件系统加载并解析 JSON 内存映射文件
@@ -13,4 +13,4 @@
  * @note 此接口完全隐藏了 JSON 相关的实现细节
  *       调用者无需包含任何 JSON 库头文件或了解 JSON 解析过程
  */
-phymem_segment* load_and_parse_memory_map(const char* file_path, uint64_t& entry_count);
+phymem_segment* load_and_parse_memory_map(const char* file_path, u64& entry_count);

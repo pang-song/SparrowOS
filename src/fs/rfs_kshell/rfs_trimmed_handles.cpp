@@ -4,6 +4,7 @@
  * 无锁、无堆（表是模块静态 BSS）；唯一使用者是 kshell 线程。
  * 槽复用由 handle_alloc 递增 generation，旧 u64 因而永远对不上新槽。
  */
+#include "abi/base_types.h"
 #include "rfs_trimmed_handles.h"
 
 namespace rfs_trimmed {
@@ -12,10 +13,10 @@ namespace {
 
 constinit handle_slot g_handles[kHandleSlotCount];
 
-void copy_str(char* dst, uint32_t cap, const char* src)
+void copy_str(char* dst, u32 cap, const char* src)
 {
     if (dst == nullptr || cap == 0) return;
-    uint32_t n = 0;
+    u32 n = 0;
     if (src != nullptr) {
         while (src[n] != '\0' && n + 1 < cap) {
             dst[n] = src[n];
@@ -37,7 +38,7 @@ void clear_slot(handle_slot* s)
 
 } // namespace
 
-handle_state handle_lookup(uint64_t h, handle_slot** out)
+handle_state handle_lookup(u64 h, handle_slot** out)
 {
     if (out != nullptr) *out = nullptr;
     if (h == 0) return handle_state::bad;
@@ -45,8 +46,8 @@ handle_state handle_lookup(uint64_t h, handle_slot** out)
     // 到某个在用槽（否则 0x40000000405 会命中 slot=5/gen=1）。
     if ((h >> 42) != 0) return handle_state::bad;
 
-    const uint32_t index = (uint32_t)(h & kHandleSlotMask);
-    const uint32_t gen   = (uint32_t)(h >> 10);
+    const u32 index = (u32)(h & kHandleSlotMask);
+    const u32 gen   = (u32)(h >> 10);
     if (gen == 0) return handle_state::bad;   // 0 代从未分配
 
     handle_slot* s = &g_handles[index];
@@ -55,10 +56,10 @@ handle_state handle_lookup(uint64_t h, handle_slot** out)
     return handle_state::ok;
 }
 
-bool handle_find_free_slot(uint32_t* out_index)
+bool handle_find_free_slot(u32* out_index)
 {
     if (out_index == nullptr) return false;
-    for (uint32_t i = 0; i < kHandleSlotCount; ++i) {
+    for (u32 i = 0; i < kHandleSlotCount; ++i) {
         if (!g_handles[i].in_use) {
             *out_index = i;
             return true;
@@ -67,9 +68,9 @@ bool handle_find_free_slot(uint32_t* out_index)
     return false;
 }
 
-handle_state handle_alloc(uint32_t slot_index, uint32_t vol,
+handle_state handle_alloc(u32 slot_index, u32 vol,
                           living_file_t file, const char* path,
-                          uint64_t* out_handle)
+                          u64* out_handle)
 {
     if (slot_index >= kHandleSlotCount || out_handle == nullptr) {
         return handle_state::bad;
@@ -82,7 +83,7 @@ handle_state handle_alloc(uint32_t slot_index, uint32_t vol,
     // 直接跳过 0，保持“0 代从未分配”的不变量。
     if (s->generation == 0) s->generation = 1u;
     s->in_use = true;
-    s->vol = (uint8_t)(vol & 0xFFu);
+    s->vol = (u8)(vol & 0xFFu);
     s->hold = hold_owner::none;
     s->file = file;
     copy_str(s->path, sizeof(s->path), path);
@@ -91,14 +92,14 @@ handle_state handle_alloc(uint32_t slot_index, uint32_t vol,
     return handle_state::ok;
 }
 
-void handle_free(uint64_t h)
+void handle_free(u64 h)
 {
     handle_slot* s = nullptr;
     if (handle_lookup(h, &s) != handle_state::ok) return;
     clear_slot(s);
 }
 
-handle_state handle_hold(uint64_t h, hold_owner who)
+handle_state handle_hold(u64 h, hold_owner who)
 {
     if (who == hold_owner::none) return handle_state::bad;
     handle_slot* s = nullptr;
@@ -110,7 +111,7 @@ handle_state handle_hold(uint64_t h, hold_owner who)
     return handle_state::ok;
 }
 
-handle_state handle_release(uint64_t h, hold_owner who)
+handle_state handle_release(u64 h, hold_owner who)
 {
     if (who == hold_owner::none) return handle_state::bad;
     handle_slot* s = nullptr;
@@ -127,34 +128,34 @@ hold_owner handle_hold_owner(const handle_slot* s)
     return (s == nullptr) ? hold_owner::none : s->hold;
 }
 
-uint32_t handle_count_for_vol(uint32_t vol)
+u32 handle_count_for_vol(u32 vol)
 {
-    uint32_t n = 0;
-    for (uint32_t i = 0; i < kHandleSlotCount; ++i) {
+    u32 n = 0;
+    for (u32 i = 0; i < kHandleSlotCount; ++i) {
         const handle_slot& s = g_handles[i];
-        if (s.in_use && s.vol == (uint8_t)vol) ++n;
+        if (s.in_use && s.vol == (u8)vol) ++n;
     }
     return n;
 }
 
-uint32_t handle_total()
+u32 handle_total()
 {
-    uint32_t n = 0;
-    for (uint32_t i = 0; i < kHandleSlotCount; ++i) {
+    u32 n = 0;
+    for (u32 i = 0; i < kHandleSlotCount; ++i) {
         if (g_handles[i].in_use) ++n;
     }
     return n;
 }
 
-uint32_t handles_close_vol(uint32_t vol, uint32_t* closed, uint32_t* failed)
+u32 handles_close_vol(u32 vol, u32* closed, u32* failed)
 {
-    uint32_t ok_n = 0;
-    uint32_t fail_n = 0;
-    uint32_t total = 0;
+    u32 ok_n = 0;
+    u32 fail_n = 0;
+    u32 total = 0;
 
-    for (uint32_t i = 0; i < kHandleSlotCount; ++i) {
+    for (u32 i = 0; i < kHandleSlotCount; ++i) {
         handle_slot* s = &g_handles[i];
-        if (!s->in_use || s->vol != (uint8_t)vol) continue;
+        if (!s->in_use || s->vol != (u8)vol) continue;
         ++total;
 
         /* 被外部钉住的句柄不归 umount --force 处理（v2.2 D13）。正常情况下
@@ -178,7 +179,7 @@ uint32_t handles_close_vol(uint32_t vol, uint32_t* closed, uint32_t* failed)
     return total;
 }
 
-const handle_slot* handle_slot_at(uint32_t index)
+const handle_slot* handle_slot_at(u32 index)
 {
     if (index >= kHandleSlotCount) return nullptr;
     return &g_handles[index];

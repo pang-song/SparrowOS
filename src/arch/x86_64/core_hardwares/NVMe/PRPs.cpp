@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "arch/x86_64/core_hardwares/NVMe/NVMe_surface.h"
 #include "arch/x86_64/core_hardwares/NVMe/Identify_structues.h"
 #include "arch/x86_64/core_hardwares/NVMe/get_set_features.h"
@@ -9,23 +10,23 @@
 // ============================================================
 // Zero an MPS-sized PRP List page via PhyAddrAccessor.
 // ============================================================
-static void prp_list_page_zero(phyaddr_t page_pa, uint32_t mps)
+static void prp_list_page_zero(phyaddr_t page_pa, u32 mps)
 {
     // 主窗口恒等映射直写（1GB 大页），基址只算一次
-    volatile uint64_t* page_va = (volatile uint64_t*)PHYACC_VA(page_pa);
-    uint32_t nqwords = mps / sizeof(uint64_t);
-    for (uint32_t i = 0; i < nqwords; i++) {
+    volatile u64* page_va = (volatile u64*)PHYACC_VA(page_pa);
+    u32 nqwords = mps / sizeof(u64);
+    for (u32 i = 0; i < nqwords; i++) {
         page_va[i] = 0;
     }
 }
 
 // ============================================================
-// Write a single PRP entry (uint64_t) into a PRP List page.
+// Write a single PRP entry (u64) into a PRP List page.
 // ============================================================
-static void prp_list_write_entry(phyaddr_t page_pa, uint32_t entry_idx,
-                                  uint64_t entry_value)
+static void prp_list_write_entry(phyaddr_t page_pa, u32 entry_idx,
+                                  u64 entry_value)
 {
-    ((volatile uint64_t*)PHYACC_VA(page_pa))[entry_idx] = entry_value;
+    ((volatile u64*)PHYACC_VA(page_pa))[entry_idx] = entry_value;
 }
 
 // ============================================================
@@ -40,8 +41,8 @@ static void prp_list_write_entry(phyaddr_t page_pa, uint32_t entry_idx,
 // 假设 pbase 是 MPS 对齐的连续地址。
 // root_out 由调用方提供存储，用于 destroy_PRP_root。
 // ============================================================
-int build_PRP_root(phyaddr_t pbase, uint32_t page_count,
-                   uint32_t mps_shift, prp_root_t* root_out)
+int build_PRP_root(phyaddr_t pbase, u32 page_count,
+                   u32 mps_shift, prp_root_t* root_out)
 {
     if (root_out == nullptr) {
         return -EINVAL;
@@ -53,10 +54,10 @@ int build_PRP_root(phyaddr_t pbase, uint32_t page_count,
     root_out->list_page_count = 0;
     root_out->page_count     = page_count;
 
-    uint32_t mps = 1u << mps_shift;
-    uint32_t entries_per_page = mps / sizeof(uint64_t);
+    u32 mps = 1u << mps_shift;
+    u32 entries_per_page = mps / sizeof(u64);
     // §4.3.1(b): 每 PRP List 页面最后 1 entry 保留给链指针
-    uint32_t data_per_page = entries_per_page - 1u;
+    u32 data_per_page = entries_per_page - 1u;
 
     if (page_count == 1) {
         // §4.3.1(d): 仅 PRP1，PRP2 = 0
@@ -75,8 +76,8 @@ int build_PRP_root(phyaddr_t pbase, uint32_t page_count,
     // ≥3 pages: need PRP List
     root_out->prp1 = pbase;
 
-    uint32_t remaining   = page_count - 1;            // pages after PRP1
-    uint32_t list_pages  = (remaining + data_per_page - 1u) / data_per_page;
+    u32 remaining   = page_count - 1;            // pages after PRP1
+    u32 list_pages  = (remaining + data_per_page - 1u) / data_per_page;
 
     phyaddr_t list_pa = 0;
     int alloc_rc = FreePagesAllocator::alloc(
@@ -91,8 +92,8 @@ int build_PRP_root(phyaddr_t pbase, uint32_t page_count,
     }
 
     // Zero all PRP List pages via PhyAddrAccessor (§4.3.1(a): offset = 0h)
-    for (uint32_t lp = 0; lp < list_pages; lp++) {
-        prp_list_page_zero(list_pa + (uint64_t)lp * mps, mps);
+    for (u32 lp = 0; lp < list_pages; lp++) {
+        prp_list_page_zero(list_pa + (u64)lp * mps, mps);
     }
 
     root_out->list_head_pa   = list_pa;
@@ -100,24 +101,24 @@ int build_PRP_root(phyaddr_t pbase, uint32_t page_count,
     root_out->prp2           = list_pa;   // PRP2 → first PRP List page (offset = 0h)
 
     // Fill PRP List with chaining per §4.3.1(b)
-    uint32_t data_idx = 0;  // index into data pages (page_count total, skip page 0)
-    for (uint32_t lp = 0; lp < list_pages; lp++) {
-        phyaddr_t page_pa = list_pa + (uint64_t)lp * mps;
+    u32 data_idx = 0;  // index into data pages (page_count total, skip page 0)
+    for (u32 lp = 0; lp < list_pages; lp++) {
+        phyaddr_t page_pa = list_pa + (u64)lp * mps;
         bool     is_last  = (lp == list_pages - 1);
 
-        uint32_t n_entries = is_last
+        u32 n_entries = is_last
             ? (remaining - data_idx)
             : data_per_page;
 
-        for (uint32_t e = 0; e < n_entries; e++) {
-            uint64_t data_pa = pbase + (uint64_t)(data_idx + 1) * mps;
+        for (u32 e = 0; e < n_entries; e++) {
+            u64 data_pa = pbase + (u64)(data_idx + 1) * mps;
             prp_list_write_entry(page_pa, e, data_pa);
             data_idx++;
         }
 
         if (!is_last) {
             // §4.3.1(b): last entry of non-terminal page = chain to next list page
-            phyaddr_t next_pa = list_pa + (uint64_t)(lp + 1) * mps;
+            phyaddr_t next_pa = list_pa + (u64)(lp + 1) * mps;
             prp_list_write_entry(page_pa, entries_per_page - 1u, next_pa);
         }
     }
@@ -134,7 +135,7 @@ int build_PRP_root(phyaddr_t pbase, uint32_t page_count,
 // FPA 一次性分配 list_pages*MPS 连续页（主窗口 DRAM，PHYACC_VA 硬转清零）。
 // max_bytes=0 → 按 max_transfer_bytes（MDTS 折算，MDTS=0 → 2MB）全量。
 // ============================================================
-int NVMe_Controller::prp_template_build(PRP_template* tpl, uint32_t max_bytes)
+int NVMe_Controller::prp_template_build(PRP_template* tpl, u32 max_bytes)
 {
     if (tpl == nullptr) {
         return -EINVAL;
@@ -143,14 +144,14 @@ int NVMe_Controller::prp_template_build(PRP_template* tpl, uint32_t max_bytes)
         max_bytes = max_transfer_bytes;
     }
 
-    uint32_t mps_shift = this->mps_shift;
-    uint64_t mps       = 1ull << mps_shift;
-    uint32_t max_entries = (uint32_t)((max_bytes + mps - 1) >> mps_shift);
+    u32 mps_shift = this->mps_shift;
+    u64 mps       = 1ull << mps_shift;
+    u32 max_entries = (u32)((max_bytes + mps - 1) >> mps_shift);
     if (max_entries == 0) max_entries = 1;
 
-    uint32_t entries_per_page = (uint32_t)(mps / sizeof(uint64_t));
-    uint32_t data_per_page    = entries_per_page - 1u;
-    uint32_t list_pages = (max_entries <= 2) ? 0
+    u32 entries_per_page = (u32)(mps / sizeof(u64));
+    u32 data_per_page    = entries_per_page - 1u;
+    u32 list_pages = (max_entries <= 2) ? 0
         : ((max_entries - 1) + data_per_page - 1u) / data_per_page;
 
     *tpl = {};
@@ -159,7 +160,7 @@ int NVMe_Controller::prp_template_build(PRP_template* tpl, uint32_t max_bytes)
     tpl->capacity_entries = 2 + list_pages * data_per_page;
 
     if (list_pages > 0) {
-        uint64_t alloc_bytes = (uint64_t)list_pages * mps;
+        u64 alloc_bytes = (u64)list_pages * mps;
         phyaddr_t pa = 0;
         int alloc_rc = FreePagesAllocator::alloc(
             alloc_bytes, {}, page_state_t::kernel_pinned, &pa);
@@ -169,9 +170,9 @@ int NVMe_Controller::prp_template_build(PRP_template* tpl, uint32_t max_bytes)
         tpl->list_head_pa = pa;
 
         // 主窗口直映射清零（PHYACC_VA 硬转，无 MMU 开销）
-        volatile uint64_t* page_va = (volatile uint64_t*)PHYACC_VA(pa);
-        uint32_t nqwords = (uint32_t)(alloc_bytes / sizeof(uint64_t));
-        for (uint32_t i = 0; i < nqwords; i++) {
+        volatile u64* page_va = (volatile u64*)PHYACC_VA(pa);
+        u32 nqwords = (u32)(alloc_bytes / sizeof(u64));
+        for (u32 i = 0; i < nqwords; i++) {
             page_va[i] = 0;
         }
     }
@@ -191,9 +192,9 @@ int NVMe_Controller::prp_template_destroy(PRP_template* tpl)
         return -EINVAL;
     }
     if (tpl->list_head_pa != 0 && tpl->list_page_count > 0) {
-        uint64_t mps = 1ull << tpl->mps_shift;
+        u64 mps = 1ull << tpl->mps_shift;
         FreePagesAllocator::free(tpl->list_head_pa,
-                                 (uint64_t)tpl->list_page_count * mps);
+                                 (u64)tpl->list_page_count * mps);
     }
     *tpl = {};
     return 0;
@@ -208,7 +209,7 @@ int NVMe_Controller::prp_template_destroy(PRP_template* tpl)
 //   ≥3 页   → prp2 = List 指针，List 从数据页 1 起流式写，
 //             每页写满 (MPS/8-1) 个 entry 后写链指针换下一页
 // ============================================================
-int prp_template_fill(PRP_template* tpl, const mem_segs_t& segs, uint64_t bytes)
+int prp_template_fill(PRP_template* tpl, const mem_segs_t& segs, u64 bytes)
 {
     if (tpl == nullptr) {
         return -EINVAL;
@@ -220,12 +221,12 @@ int prp_template_fill(PRP_template* tpl, const mem_segs_t& segs, uint64_t bytes)
         return 0;
     }
 
-    uint32_t mps_shift = tpl->mps_shift;
-    uint64_t mps       = 1ull << mps_shift;
+    u32 mps_shift = tpl->mps_shift;
+    u64 mps       = 1ull << mps_shift;
 
     // 段对齐 + 总容量校验
-    uint64_t seg_capacity = 0;
-    for (uint64_t i = 0; i < segs.count; i++) {
+    u64 seg_capacity = 0;
+    for (u64 i = 0; i < segs.count; i++) {
         if (segs.entries[i].base & (mps - 1)) {
             return -EINVAL;
         }
@@ -235,7 +236,7 @@ int prp_template_fill(PRP_template* tpl, const mem_segs_t& segs, uint64_t bytes)
         return -EINVAL;
     }
 
-    uint32_t pages_needed = (uint32_t)((bytes + mps - 1) >> mps_shift);
+    u32 pages_needed = (u32)((bytes + mps - 1) >> mps_shift);
     if (pages_needed > tpl->capacity_entries) {
         return -EINVAL;
     }
@@ -244,18 +245,18 @@ int prp_template_fill(PRP_template* tpl, const mem_segs_t& segs, uint64_t bytes)
     tpl->prp2 = 0;
     tpl->used_entries = 0;
 
-    uint32_t data_per_page = (uint32_t)(mps / sizeof(uint64_t)) - 1u;
-    uint32_t data_idx      = 0;   // 已产出的数据页数
-    uint32_t list_page_idx = 0;   // 当前 List 页下标
-    uint32_t list_entry_idx = 0;  // 当前 List 页 entry 游标
+    u32 data_per_page = (u32)(mps / sizeof(u64)) - 1u;
+    u32 data_idx      = 0;   // 已产出的数据页数
+    u32 list_page_idx = 0;   // 当前 List 页下标
+    u32 list_entry_idx = 0;  // 当前 List 页 entry 游标
 
-    for (uint64_t s = 0; s < segs.count && data_idx < pages_needed; s++) {
-        uint64_t base = segs.entries[s].base;
-        uint64_t end  = base + segs.entries[s].nuof_4kbpgs * 4096;
-        uint64_t pos  = base;
+    for (u64 s = 0; s < segs.count && data_idx < pages_needed; s++) {
+        u64 base = segs.entries[s].base;
+        u64 end  = base + segs.entries[s].nuof_4kbpgs * 4096;
+        u64 pos  = base;
 
         while (pos < end && data_idx < pages_needed) {
-            uint64_t next_mps = (pos + mps) & ~(mps - 1);
+            u64 next_mps = (pos + mps) & ~(mps - 1);
             if (next_mps > end || next_mps <= pos) {
                 next_mps = end;
             }
@@ -269,14 +270,14 @@ int prp_template_fill(PRP_template* tpl, const mem_segs_t& segs, uint64_t bytes)
                 if (data_idx == 1) {
                     tpl->prp2 = tpl->list_head_pa;
                 }
-                uint64_t list_page_pa = tpl->list_head_pa + (uint64_t)list_page_idx * mps;
-                ((volatile uint64_t*)PHYACC_VA(list_page_pa))[list_entry_idx] = pos;
+                u64 list_page_pa = tpl->list_head_pa + (u64)list_page_idx * mps;
+                ((volatile u64*)PHYACC_VA(list_page_pa))[list_entry_idx] = pos;
                 list_entry_idx++;
 
                 if (list_entry_idx == data_per_page && data_idx + 1 < pages_needed) {
                     // 本页写满且仍有数据页：末 entry 链到下一页 List
-                    ((volatile uint64_t*)PHYACC_VA(list_page_pa))[data_per_page] =
-                        tpl->list_head_pa + (uint64_t)(list_page_idx + 1) * mps;
+                    ((volatile u64*)PHYACC_VA(list_page_pa))[data_per_page] =
+                        tpl->list_head_pa + (u64)(list_page_idx + 1) * mps;
                     list_page_idx++;
                     list_entry_idx = 0;
                 }
@@ -297,13 +298,13 @@ int prp_template_fill(PRP_template* tpl, const mem_segs_t& segs, uint64_t bytes)
 // PRP List 由 list_pages 个 MPS 页面组成（由 build_PRP_root* 分配），
 // 依次释放每个 MPS 页面。
 // ============================================================
-int destroy_PRP_root(const prp_root_t& root, uint32_t mps_shift)
+int destroy_PRP_root(const prp_root_t& root, u32 mps_shift)
 {
-    uint32_t mps = 1u << mps_shift;
+    u32 mps = 1u << mps_shift;
     int first_err = 0;
     if (root.list_head_pa != 0 && root.list_page_count > 0) {
-        for (uint32_t i = 0; i < root.list_page_count; i++) {
-            phyaddr_t list_page_pa = root.list_head_pa + (uint64_t)i * mps;
+        for (u32 i = 0; i < root.list_page_count; i++) {
+            phyaddr_t list_page_pa = root.list_head_pa + (u64)i * mps;
             const int rc = FreePagesAllocator::free(list_page_pa, mps);
             if (rc < 0 && first_err == 0) first_err = rc;
         }

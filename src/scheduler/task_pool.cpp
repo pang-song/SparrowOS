@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "Scheduler/task_pool.h"
 #include <cerrno>
 #include "Scheduler/process.h"
@@ -17,7 +18,7 @@ int task_pool::Init()
     return 0;
 }
 
-task* task_pool::get_by_tid(uint64_t tid, int& rc)
+task* task_pool::get_by_tid(u64 tid, int& rc)
 {
     task tmp;
     tmp.tid = tid;
@@ -55,7 +56,7 @@ task* task_pool::commit(task& src)
     return m_tree.find(src);
 }
 
-int task_pool::release(uint64_t tid)
+int task_pool::release(u64 tid)
 {
     spinrwlock_interrupt_about_write_guard l(lock);
     task tmp;
@@ -66,8 +67,8 @@ int task_pool::release(uint64_t tid)
     return 0;
 }
 
-extern "C" int zombie_observe(uint64_t tid, zombie_observe_results_t* result,
-                               uint64_t* exit_code_out)
+extern "C" int zombie_observe(u64 tid, zombie_observe_results_t* result,
+                               u64* exit_code_out)
 {
     if (result == nullptr) return -EINVAL;
     int find_rc = 0;
@@ -82,7 +83,7 @@ extern "C" int zombie_observe(uint64_t tid, zombie_observe_results_t* result,
      * sibling 的 AS/栈/uctx 一起释放。这里先看进程级标志（不嵌套 task_lock：
      * 先取 threads_lock 读标志、放锁，再取 task_lock 读任务状态）。 */
     process* p = (t->uctx != nullptr) ? t->uctx->proc : nullptr;
-    uint64_t proc_status = 0;
+    u64 proc_status = 0;
     if (p != nullptr) {
         bool proc_zombie = false;
         {
@@ -125,7 +126,7 @@ extern "C" int zombie_observe(uint64_t tid, zombie_observe_results_t* result,
 // 持 task_lock 拷贝；current_elapsed_us 是「当前事件还没结算的那一段」，
 // 只用于诊断，真正的结算仍由 task_event_shift 在事件切换点完成。
 // ================================================================
-int task_pool::time_bank(uint64_t tid, task_time_bank_t* out)
+int task_pool::time_bank(u64 tid, task_time_bank_t* out)
 {
     if (out == nullptr) return -EINVAL;
     int find_rc = 0;
@@ -134,12 +135,12 @@ int task_pool::time_bank(uint64_t tid, task_time_bank_t* out)
 
     {
         spinlock_interrupt_about_guard l(t->task_lock);
-        for (uint32_t i = 0; i < (uint32_t)task::event_type_COUNT; ++i) {
+        for (u32 i = 0; i < (u32)task::event_type_COUNT; ++i) {
             out->time_us[i]  = t->accumulates_time_bank[i];
             out->counters[i] = t->accumulates_counters_bank[i];
         }
-        out->current_event = (uint8_t)t->current_event;
-        const uint64_t now = ktime::get_microsecond_stamp();
+        out->current_event = (u8)t->current_event;
+        const u64 now = ktime::get_microsecond_stamp();
         out->current_elapsed_us =
             now >= t->current_event_start_stamp ? now - t->current_event_start_stamp : 0;
     }
@@ -147,9 +148,9 @@ int task_pool::time_bank(uint64_t tid, task_time_bank_t* out)
     return 0;
 }
 
-uint32_t task_pool::snapshot(task_pool_snapshot_t* out, uint32_t cap)
+u32 task_pool::snapshot(task_pool_snapshot_t* out, u32 cap)
 {
-    uint32_t n = 0;
+    u32 n = 0;
     spinrwlock_interrupt_about_read_guard l(lock);
     for (auto it = m_tree.begin(); it != m_tree.end(); ++it) {
         if (out != nullptr && n < cap) {
@@ -157,11 +158,11 @@ uint32_t task_pool::snapshot(task_pool_snapshot_t* out, uint32_t cap)
             task_pool_snapshot_t& s = out[n];
             s.tid   = t.get_tid();
             s.cpu   = t.belonged_processor_id;
-            s.state = static_cast<uint8_t>(t.get_state());
-            s.ctx   = static_cast<uint8_t>(t.choose);
+            s.state = static_cast<u8>(t.get_state());
+            s.ctx   = static_cast<u8>(t.choose);
 
             const char* nm = t.get_name();
-            uint32_t i = 0;
+            u32 i = 0;
             if (nm != nullptr) {
                 while (nm[i] != '\0' && i + 1 < sizeof(s.name)) {
                     s.name[i] = nm[i];

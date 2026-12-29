@@ -25,16 +25,16 @@
  *   constexpr auto sp = page_space_4k{};
  *
  *   // 分配 64 KiB、4 KiB 字节对齐：
- *   uint64_t ppn = page->alloc_alignlog2(page->ctx, sp.page_count(65536),
+ *   u64 ppn = page->alloc_alignlog2(page->ctx, sp.page_count(65536),
  *                                        sp.align_ppn_log2(4096));   // → 0
  *   if (!sp.valid(ppn)) return false;
- *   uint64_t pa = sp.to_pa(ppn);
+ *   u64 pa = sp.to_pa(ppn);
  *   void*    va = window->ram_va(window->ctx, pa);
  *
  *   // 把现有的字节坐标实现接到表上（适配层）：
- *   uint8_t byte_log2 = sp.align_bytes_log2(align);   // 直接喂 free_ram_explore
+ *   u8 byte_log2 = sp.align_bytes_log2(align);   // 直接喂 free_ram_explore
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 
 /**
  * @tparam PG_SIZE_LOG2 页框大小的以 2 为底指数；x86_64 恒为 12（4 KiB）。
@@ -42,16 +42,16 @@
  * 所有成员都是 constexpr、无状态、无副作用：编译器应当把它们消成常量，
  * 调用点不会因此多出任何指令。
  */
-template <uint8_t PG_SIZE_LOG2 = 12>
+template <u8 PG_SIZE_LOG2 = 12>
 struct page_space {
-    static constexpr uint8_t  pg_size_log2 = PG_SIZE_LOG2;
-    static constexpr uint64_t pg_size      = 1ull << PG_SIZE_LOG2;
+    static constexpr u8  pg_size_log2 = PG_SIZE_LOG2;
+    static constexpr u64 pg_size      = 1ull << PG_SIZE_LOG2;
 
     /** 页框分配失败的哨兵，与 page_alloc_env_t 的「全 1 = 失败」同一个值。 */
-    static constexpr uint64_t invalid_ppn = ~0ull;
+    static constexpr u64 invalid_ppn = ~0ull;
 
     /** 该 ppn 是否为失败哨兵。 */
-    static constexpr bool valid(uint64_t ppn) noexcept
+    static constexpr bool valid(u64 ppn) noexcept
     {
         return ppn != invalid_ppn;
     }
@@ -61,25 +61,25 @@ struct page_space {
      * 入参必须是 valid(ppn) 为真的页框；哨兵左移得到的是非规范地址
      * （0xFFFF_FFFF_FFFF_F000），解引用会 #GP 而不是静默读写错页。
      */
-    static constexpr uint64_t to_pa(uint64_t ppn) noexcept
+    static constexpr u64 to_pa(u64 ppn) noexcept
     {
         return ppn << PG_SIZE_LOG2;
     }
 
     /** 物理地址 → ppn。pa 必须按 pg_size 对齐，否则低位被截掉。 */
-    static constexpr uint64_t to_ppn(uint64_t pa) noexcept
+    static constexpr u64 to_ppn(u64 pa) noexcept
     {
         return pa >> PG_SIZE_LOG2;
     }
 
     /** 字节数 → 页框数（向上取整）。 */
-    static constexpr uint64_t page_count(uint64_t bytes) noexcept
+    static constexpr u64 page_count(u64 bytes) noexcept
     {
         return (bytes + pg_size - 1) >> PG_SIZE_LOG2;
     }
 
     /** 页框数 → 字节数。 */
-    static constexpr uint64_t bytes_of(uint64_t pages) noexcept
+    static constexpr u64 bytes_of(u64 pages) noexcept
     {
         return pages << PG_SIZE_LOG2;
     }
@@ -89,9 +89,9 @@ struct page_space {
      * 与 page_allocator_v2::free_ram_explore / buddy_alloc_params::align_log2
      * 同一口径：12 = 4 KiB，13 = 8 KiB，……
      */
-    static constexpr uint8_t align_bytes_log2(uint64_t align_bytes) noexcept
+    static constexpr u8 align_bytes_log2(u64 align_bytes) noexcept
     {
-        uint8_t e = PG_SIZE_LOG2;
+        u8 e = PG_SIZE_LOG2;
         while (e < 63 && (1ull << e) < align_bytes)
             ++e;
         return e;
@@ -102,13 +102,13 @@ struct page_space {
      * 这是 page_alloc_env_t::alloc_alignlog2 唯一接受的坐标：
      *   4 KiB → 0，8 KiB → 1，1 MiB → 8，1 GiB → 18
      */
-    static constexpr uint8_t align_ppn_log2(uint64_t align_bytes) noexcept
+    static constexpr u8 align_ppn_log2(u64 align_bytes) noexcept
     {
-        return static_cast<uint8_t>(align_bytes_log2(align_bytes) - PG_SIZE_LOG2);
+        return static_cast<u8>(align_bytes_log2(align_bytes) - PG_SIZE_LOG2);
     }
 
     /** ppn 坐标 log2 → 字节对齐。反向换算，用于日志/断言。 */
-    static constexpr uint64_t ppn_align_bytes(uint8_t ppn_log2) noexcept
+    static constexpr u64 ppn_align_bytes(u8 ppn_log2) noexcept
     {
         return 1ull << (PG_SIZE_LOG2 + ppn_log2);
     }

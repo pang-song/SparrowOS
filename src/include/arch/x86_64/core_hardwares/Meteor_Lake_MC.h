@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <stddef.h>
 
 /*
@@ -48,125 +48,125 @@ namespace MTL {
  * ═══════════════════════════════════════════════════════════════════════════ */
 namespace host_bridge {
 
-constexpr uint8_t  BUS_HOST_BRIDGE = 0x00;
-constexpr uint8_t  DEV_HOST_BRIDGE = 0x00;
-constexpr uint8_t  FUN_HOST_BRIDGE = 0x00;
-constexpr uint16_t VENDOR_ID_INTEL = 0x8086;
+constexpr u8  BUS_HOST_BRIDGE = 0x00;
+constexpr u8  DEV_HOST_BRIDGE = 0x00;
+constexpr u8  FUN_HOST_BRIDGE = 0x00;
+constexpr u16 VENDOR_ID_INTEL = 0x8086;
 
 // ── 0x00 Vendor ID / Device ID ─────────────────────────────────────────
 union vid_did_t {
-    uint32_t raw;
+    u32 raw;
     struct {
-        uint32_t vendor_id : 16;  // [15:0]   Intel = 0x8086
-        uint32_t device_id : 16;  // [31:16]  每代 SKU 不同，不作为识别依据
+        u32 vendor_id : 16;  // [15:0]   Intel = 0x8086
+        u32 device_id : 16;  // [31:16]  每代 SKU 不同，不作为识别依据
     };
 };
 static_assert(sizeof(vid_did_t) == 4, "vid_did_t size");
 
 // ── 0x04 PCI Command ───────────────────────────────────────────────────
 union pcicmd_t {
-    uint16_t raw;
+    u16 raw;
     struct {
-        uint16_t io_space          : 1;  // [0]
-        uint16_t memory_space      : 1;  // [1]     不开这一位，MCHBAR 窗口不响应
-        uint16_t bus_master        : 1;  // [2]
-        uint16_t special_cycles    : 1;  // [3]
-        uint16_t mem_write_inv     : 1;  // [4]
-        uint16_t vga_palette_snoop : 1;  // [5]
-        uint16_t parity_err_resp   : 1;  // [6]
-        uint16_t reserved0         : 1;  // [7]
-        uint16_t serr_enable       : 1;  // [8]
-        uint16_t fast_back2back    : 1;  // [9]
-        uint16_t interrupt_disable : 1;  // [10]
-        uint16_t reserved1         : 5;  // [15:11]
+        u16 io_space          : 1;  // [0]
+        u16 memory_space      : 1;  // [1]     不开这一位，MCHBAR 窗口不响应
+        u16 bus_master        : 1;  // [2]
+        u16 special_cycles    : 1;  // [3]
+        u16 mem_write_inv     : 1;  // [4]
+        u16 vga_palette_snoop : 1;  // [5]
+        u16 parity_err_resp   : 1;  // [6]
+        u16 reserved0         : 1;  // [7]
+        u16 serr_enable       : 1;  // [8]
+        u16 fast_back2back    : 1;  // [9]
+        u16 interrupt_disable : 1;  // [10]
+        u16 reserved1         : 5;  // [15:11]
     };
 };
 static_assert(sizeof(pcicmd_t) == 2, "pcicmd_t size");
 
 // ── 0x06 PCI Status ────────────────────────────────────────────────────
 union pcists_t {
-    uint16_t raw;
+    u16 raw;
     struct {
-        uint16_t reserved0             : 3;  // [2:0]
-        uint16_t interrupt_status      : 1;  // [3]
-        uint16_t capabilities_list     : 1;  // [4]
-        uint16_t mhz66_capable         : 1;  // [5]
-        uint16_t reserved1             : 1;  // [6]
-        uint16_t fast_back2back_cap    : 1;  // [7]
-        uint16_t master_data_parity    : 1;  // [8]
-        uint16_t devsel_timing         : 2;  // [10:9]
-        uint16_t signaled_target_abort : 1;  // [11]
-        uint16_t received_target_abort : 1;  // [12]
-        uint16_t received_master_abort : 1;  // [13]
-        uint16_t signaled_system_error : 1;  // [14]
-        uint16_t detected_parity_error : 1;  // [15]
+        u16 reserved0             : 3;  // [2:0]
+        u16 interrupt_status      : 1;  // [3]
+        u16 capabilities_list     : 1;  // [4]
+        u16 mhz66_capable         : 1;  // [5]
+        u16 reserved1             : 1;  // [6]
+        u16 fast_back2back_cap    : 1;  // [7]
+        u16 master_data_parity    : 1;  // [8]
+        u16 devsel_timing         : 2;  // [10:9]
+        u16 signaled_target_abort : 1;  // [11]
+        u16 received_target_abort : 1;  // [12]
+        u16 received_master_abort : 1;  // [13]
+        u16 signaled_system_error : 1;  // [14]
+        u16 detected_parity_error : 1;  // [15]
     };
 };
 static_assert(sizeof(pcists_t) == 2, "pcists_t size");
 
 // ── 0x08 Revision ID / Class Code ──────────────────────────────────────
 union rid_cc_t {
-    uint32_t raw;
+    u32 raw;
     struct {
-        uint32_t revision_id : 8;  // [7:0]
-        uint32_t prog_if     : 8;  // [15:8]
-        uint32_t subclass    : 8;  // [23:16]
-        uint32_t class_code  : 8;  // [31:24]  Host bridge = 0x06
+        u32 revision_id : 8;  // [7:0]
+        u32 prog_if     : 8;  // [15:8]
+        u32 subclass    : 8;  // [23:16]
+        u32 class_code  : 8;  // [31:24]  Host bridge = 0x06
     };
 };
 static_assert(sizeof(rid_cc_t) == 4, "rid_cc_t size");
 
 // ── 0x48 MCHBAR Base Address（128 KB，bit0 = 使能）────────────────────
 union mchbar_t {
-    uint64_t raw;
+    u64 raw;
     struct {
-        uint64_t enable    : 1;   // [0]      MCHBAREN
-        uint64_t reserved0 : 16;  // [16:1]
-        uint64_t base      : 25;  // [41:17]  128 KB 对齐基址
-        uint64_t reserved1 : 22;  // [63:42]
+        u64 enable    : 1;   // [0]      MCHBAREN
+        u64 reserved0 : 16;  // [16:1]
+        u64 base      : 25;  // [41:17]  128 KB 对齐基址
+        u64 reserved1 : 22;  // [63:42]
     };
 };
 static_assert(sizeof(mchbar_t) == 8, "mchbar_t size");
 
-constexpr uint64_t MCHBAR_BASE_MASK = 0x0000'003F'FFFE'0000ULL;  // [41:17]
-constexpr uint32_t MCHBAR_WINDOW_BYTES = 128u * 1024u;           // 0x20000
+constexpr u64 MCHBAR_BASE_MASK = 0x0000'003F'FFFE'0000ULL;  // [41:17]
+constexpr u32 MCHBAR_WINDOW_BYTES = 128u * 1024u;           // 0x20000
 
 // ── 0x50 Graphics Control（stolen 显存，DRAM 里的洞）──────────────────
 union ggc_t {
-    uint32_t raw;
+    u32 raw;
     struct {
-        uint32_t ggclck     : 1;   // [0]      锁存本寄存器
-        uint32_t ivd        : 1;   // [1]      0=Device2 认领 VGA
-        uint32_t vamen      : 1;   // [2]
-        uint32_t reserved0  : 3;   // [5:3]
-        uint32_t ggms       : 2;   // [7:6]   GTT stolen，11b = 8 MB
-        uint32_t gms        : 8;   // [15:8]  data stolen，单位见手册编码
-        uint32_t reserved1  : 16;  // [31:16]
+        u32 ggclck     : 1;   // [0]      锁存本寄存器
+        u32 ivd        : 1;   // [1]      0=Device2 认领 VGA
+        u32 vamen      : 1;   // [2]
+        u32 reserved0  : 3;   // [5:3]
+        u32 ggms       : 2;   // [7:6]   GTT stolen，11b = 8 MB
+        u32 gms        : 8;   // [15:8]  data stolen，单位见手册编码
+        u32 reserved1  : 16;  // [31:16]
     };
 };
 static_assert(sizeof(ggc_t) == 4, "ggc_t size");
 
 // ── 0x54 Device Enable ─────────────────────────────────────────────────
 union deven_t {
-    uint32_t raw;
+    u32 raw;
     struct {
-        uint32_t d0en       : 1;   // [0]      硬连 1
-        uint32_t reserved0  : 2;   // [2:1]
-        uint32_t d1f0en     : 1;   // [3]      deprecated → SOUTH_IOE_DECODE
-        uint32_t d2en       : 1;   // [4]      iGPU
-        uint32_t reserved1  : 2;   // [6:5]
-        uint32_t d4en       : 1;   // [7]      热敏
-        uint32_t reserved2  : 2;   // [9:8]
-        uint32_t d5en       : 1;   // [10]
-        uint32_t reserved3  : 1;   // [11]
-        uint32_t d9en       : 1;   // [12]
-        uint32_t d6f0en     : 1;   // [13]     deprecated
-        uint32_t d14f0en    : 1;   // [14]     VMD
-        uint32_t d8en       : 1;   // [15]
-        uint32_t d6f2en     : 1;   // [16]
-        uint32_t d10en      : 1;   // [17]
-        uint32_t d6f1en     : 1;   // [18]     deprecated
-        uint32_t reserved4  : 13;  // [31:19]
+        u32 d0en       : 1;   // [0]      硬连 1
+        u32 reserved0  : 2;   // [2:1]
+        u32 d1f0en     : 1;   // [3]      deprecated → SOUTH_IOE_DECODE
+        u32 d2en       : 1;   // [4]      iGPU
+        u32 reserved1  : 2;   // [6:5]
+        u32 d4en       : 1;   // [7]      热敏
+        u32 reserved2  : 2;   // [9:8]
+        u32 d5en       : 1;   // [10]
+        u32 reserved3  : 1;   // [11]
+        u32 d9en       : 1;   // [12]
+        u32 d6f0en     : 1;   // [13]     deprecated
+        u32 d14f0en    : 1;   // [14]     VMD
+        u32 d8en       : 1;   // [15]
+        u32 d6f2en     : 1;   // [16]
+        u32 d10en      : 1;   // [17]
+        u32 d6f1en     : 1;   // [18]     deprecated
+        u32 reserved4  : 13;  // [31:19]
     };
 };
 static_assert(sizeof(deven_t) == 4, "deven_t size");
@@ -174,40 +174,40 @@ static_assert(sizeof(deven_t) == 4, "deven_t size");
 // ── 0x5C DMA Protected Range ───────────────────────────────────────────
 // TopOfDPR 同时也是 TSEG 的基址（手册原文）。DPRSIZE 单位 MB，0 = 不保护。
 union dpr_t {
-    uint32_t raw;
+    u32 raw;
     struct {
-        uint32_t lock       : 1;   // [0]
-        uint32_t prs        : 1;   // [1]     DPR 保护状态（SW 只读）
-        uint32_t epm        : 1;   // [2]     0=DPR 关闭
-        uint32_t reserved0  : 1;   // [3]
-        uint32_t dprsize    : 8;   // [11:4]  单位 MB，最大 255
-        uint32_t reserved1  : 8;   // [19:12]
-        uint32_t top_of_dpr : 12;  // [31:20] 单位 1 MB
+        u32 lock       : 1;   // [0]
+        u32 prs        : 1;   // [1]     DPR 保护状态（SW 只读）
+        u32 epm        : 1;   // [2]     0=DPR 关闭
+        u32 reserved0  : 1;   // [3]
+        u32 dprsize    : 8;   // [11:4]  单位 MB，最大 255
+        u32 reserved1  : 8;   // [19:12]
+        u32 top_of_dpr : 12;  // [31:20] 单位 1 MB
     };
 };
 static_assert(sizeof(dpr_t) == 4, "dpr_t size");
 
 // ── 0x60 PCIEXBAR（ECAM 基址，L2 的 ECAM 访问入口）──────────────────
 union pciexbar_t {
-    uint64_t raw;
+    u64 raw;
     struct {
-        uint64_t enable     : 1;   // [0]      PCIEXBAREN
-        uint64_t length     : 3;   // [3:1]    000=256MB(255 bus) … 110=4096MB
-        uint64_t reserved0  : 22;  // [25:4]
-        uint64_t addr       : 16;  // [41:26]  基址（bits 41:32 + ADMSK1024..64）
-        uint64_t reserved1  : 22;  // [63:42]
+        u64 enable     : 1;   // [0]      PCIEXBAREN
+        u64 length     : 3;   // [3:1]    000=256MB(255 bus) … 110=4096MB
+        u64 reserved0  : 22;  // [25:4]
+        u64 addr       : 16;  // [41:26]  基址（bits 41:32 + ADMSK1024..64）
+        u64 reserved1  : 22;  // [63:42]
     };
 };
 static_assert(sizeof(pciexbar_t) == 8, "pciexbar_t size");
 
 // ── 0x68 DMIBAR（Root Complex 寄存器窗口，4 KB）──────────────────────
 union dmibar_t {
-    uint64_t raw;
+    u64 raw;
     struct {
-        uint64_t enable     : 1;   // [0]      DMIBAREN
-        uint64_t reserved0  : 11;  // [11:1]
-        uint64_t addr       : 30;  // [41:12]  4 KB 对齐
-        uint64_t reserved1  : 22;  // [63:42]
+        u64 enable     : 1;   // [0]      DMIBAREN
+        u64 reserved0  : 11;  // [11:1]
+        u64 addr       : 30;  // [41:12]  4 KB 对齐
+        u64 reserved1  : 22;  // [63:42]
     };
 };
 static_assert(sizeof(dmibar_t) == 8, "dmibar_t size");
@@ -217,12 +217,12 @@ static_assert(sizeof(dmibar_t) == 8, "dmibar_t size");
 //   TOUUD: 4 GB 以上的可用 DRAM 顶端
 //   判据（手册原文）：PA < TOM 且 PA ≥ 4GB 走 TOUUD，PA < TOLUD 走低端窗口。
 union mem_top_t {
-    uint64_t raw;
+    u64 raw;
     struct {
-        uint64_t lock       : 1;   // [0]
-        uint64_t reserved0  : 19;  // [19:1]
-        uint64_t limit      : 22;  // [41:20]  单位 1 MB
-        uint64_t reserved1  : 22;  // [63:42]
+        u64 lock       : 1;   // [0]
+        u64 reserved0  : 19;  // [19:1]
+        u64 limit      : 22;  // [41:20]  单位 1 MB
+        u64 reserved1  : 22;  // [63:42]
     };
 };
 static_assert(sizeof(mem_top_t) == 8, "mem_top_t size");
@@ -235,11 +235,11 @@ static_assert(sizeof(mem_top_t) == 8, "mem_top_t size");
 //   TOLUD = 4 GB 以下可用 DRAM 顶端（上面依次是 stolen / GTT / TSEG）
 // 行锤实验要打的地址必须落在 TOLUD 之下且不被这四个洞吃掉。
 union dram_base_t {
-    uint32_t raw;
+    u32 raw;
     struct {
-        uint32_t lock       : 1;   // [0]
-        uint32_t reserved0  : 19;  // [19:1]
-        uint32_t base       : 12;  // [31:20]  单位 1 MB
+        u32 lock       : 1;   // [0]
+        u32 reserved0  : 19;  // [19:1]
+        u32 base       : 12;  // [31:20]  单位 1 MB
     };
 };
 static_assert(sizeof(dram_base_t) == 4, "dram_base_t size");
@@ -253,16 +253,16 @@ struct d0f0_cfg_regs_t {
     pcicmd_t   pci_command;         // 0x04
     pcists_t   pci_status;          // 0x06
     rid_cc_t   rid_cc;              // 0x08
-    uint8_t    reserved_00c[0x48 - 0x0c];
+    u8    reserved_00c[0x48 - 0x0c];
 
     mchbar_t   mchbar;              // 0x48
     ggc_t      ggc;                 // 0x50
     deven_t    deven;               // 0x54
-    uint8_t    reserved_058[0x5c - 0x58];
+    u8    reserved_058[0x5c - 0x58];
     dpr_t      dpr;                 // 0x5C
     pciexbar_t pciexbar;            // 0x60
     dmibar_t   dmibar;              // 0x68
-    uint8_t    reserved_070[0xa0 - 0x70];
+    u8    reserved_070[0xa0 - 0x70];
 
     mem_top_t  tom;                 // 0xA0
     mem_top_t  touud;               // 0xA8
@@ -270,7 +270,7 @@ struct d0f0_cfg_regs_t {
     dram_base_t bgsm;               // 0xB4
     dram_base_t tsegmb;             // 0xB8
     dram_base_t tolud;              // 0xBC
-    uint8_t    reserved_0c0[0x100 - 0xc0];
+    u8    reserved_0c0[0x100 - 0xc0];
 } __attribute__((packed));
 
 static_assert(sizeof(d0f0_cfg_regs_t) == 0x100, "D0:F0 cfg 必须覆盖 0x00-0xFF");
@@ -309,22 +309,22 @@ static_assert(offsetof(d0f0_cfg_regs_t, tolud)    == 0xBC, "TOLUD offset");
  * ═══════════════════════════════════════════════════════════════════════════ */
 namespace mc {
 
-constexpr uint32_t MCHBAR_MC0_SHARED_OFFSET = 0xD800;  // 相对 MCHBAR 基址
-constexpr uint32_t MC_BLOCK_STRIDE          = 0x10000; // MC1 = MC0 + 64 KB
-constexpr uint32_t MC_BLOCK_BYTES           = 0x2000;  // shared/ch0/ch1/bcast 各 2 KB
-constexpr uint32_t MC_WINDOW_BYTES          = 0x0800;  // 单个 shared / channel 窗口
-constexpr uint32_t MC_COUNT                 = 2;
-constexpr uint32_t CHANNELS_PER_MC          = 2;
+constexpr u32 MCHBAR_MC0_SHARED_OFFSET = 0xD800;  // 相对 MCHBAR 基址
+constexpr u32 MC_BLOCK_STRIDE          = 0x10000; // MC1 = MC0 + 64 KB
+constexpr u32 MC_BLOCK_BYTES           = 0x2000;  // shared/ch0/ch1/bcast 各 2 KB
+constexpr u32 MC_WINDOW_BYTES          = 0x0800;  // 单个 shared / channel 窗口
+constexpr u32 MC_COUNT                 = 2;
+constexpr u32 CHANNELS_PER_MC          = 2;
 
 // ── 地址解码枚举（MAD_* 字段取值）──────────────────────────────────────
-enum ddr_type_t : uint8_t {
+enum ddr_type_t : u8 {
     DDR_TYPE_RSVD    = 0,
     DDR_TYPE_DDR5    = 1,
     DDR_TYPE_LPDDR5  = 2,
     DDR_TYPE_LPDDR4  = 3,
 };
 
-enum ch_width_t : uint8_t {
+enum ch_width_t : u8 {
     CH_WIDTH_x16 = 0,
     CH_WIDTH_x32 = 1,
     CH_WIDTH_x64 = 2,
@@ -336,7 +336,7 @@ enum ch_width_t : uint8_t {
  * 想把它换成 PA 位，要先完成 column 解码，不能直接把 PA[8] 当成 hash 源。
  * 本机实测 bg0hash = 3（A[8]），bg1/bg2 = 0（关闭）。
  */
-enum hash_bit_t : uint8_t {
+enum hash_bit_t : u8 {
     HASH_DISABLE = 0,
     HASH_A6      = 1,
     HASH_A7      = 2,
@@ -350,35 +350,35 @@ enum hash_bit_t : uint8_t {
 
 // ── +0x000 MAD_INTER_CHANNEL：通道间交织 ───────────────────────────────
 union mad_inter_channel_t {
-    uint32_t raw;
+    u32 raw;
     struct {
-        uint32_t ddr_type   : 3;  // [2:0]   ddr_type_t
-        uint32_t reserved0  : 1;  // [3]
-        uint32_t ch_l_map   : 1;  // [4]     虚拟通道 L → 物理通道
-        uint32_t reserved1  : 7;  // [11:5]
-        uint32_t ch_s_size  : 8;  // [19:12] 通道 S 大小，单位 0.5 GB
-        uint32_t reserved2  : 7;  // [26:20]
-        uint32_t ch_width   : 2;  // [28:27] ch_width_t
-        uint32_t reserved3  : 3;  // [31:29]
+        u32 ddr_type   : 3;  // [2:0]   ddr_type_t
+        u32 reserved0  : 1;  // [3]
+        u32 ch_l_map   : 1;  // [4]     虚拟通道 L → 物理通道
+        u32 reserved1  : 7;  // [11:5]
+        u32 ch_s_size  : 8;  // [19:12] 通道 S 大小，单位 0.5 GB
+        u32 reserved2  : 7;  // [26:20]
+        u32 ch_width   : 2;  // [28:27] ch_width_t
+        u32 reserved3  : 3;  // [31:29]
     };
 };
 static_assert(sizeof(mad_inter_channel_t) == 4, "mad_inter_channel_t size");
 
 // ── +0x004 / +0x008 MAD_INTRA_CH0 / CH1：通道内 bank 哈希 ──────────────
 union mad_intra_ch_t {
-    uint32_t raw;
+    u32 raw;
     struct {
-        uint32_t dimm_l_map   : 1;  // [0]     虚拟 DIMM L → 物理 DIMM
-        uint32_t reserved0    : 7;  // [7:1]
-        uint32_t eim          : 1;  // [8]     Enhanced Interleaving Mode
-        uint32_t reserved1    : 3;  // [11:9]
-        uint32_t ecc          : 2;  // [13:12] 0=无 ECC；3=IO+逻辑都开
-        uint32_t reserved2    : 1;  // [14]
-        uint32_t bg0hash      : 3;  // [17:15] hash_bit_t，XOR 进 BG[0]
-        uint32_t bg1hash      : 3;  // [20:18] hash_bit_t，XOR 进 BG[1]
-        uint32_t bg2hash      : 3;  // [23:21] hash_bit_t，XOR 进 BG[2]
-        uint32_t decoder_ebh  : 1;  // [24]    扩展 bank 哈希（bit0=XaB, bit1=XbB）
-        uint32_t reserved3    : 7;  // [31:25]
+        u32 dimm_l_map   : 1;  // [0]     虚拟 DIMM L → 物理 DIMM
+        u32 reserved0    : 7;  // [7:1]
+        u32 eim          : 1;  // [8]     Enhanced Interleaving Mode
+        u32 reserved1    : 3;  // [11:9]
+        u32 ecc          : 2;  // [13:12] 0=无 ECC；3=IO+逻辑都开
+        u32 reserved2    : 1;  // [14]
+        u32 bg0hash      : 3;  // [17:15] hash_bit_t，XOR 进 BG[0]
+        u32 bg1hash      : 3;  // [20:18] hash_bit_t，XOR 进 BG[1]
+        u32 bg2hash      : 3;  // [23:21] hash_bit_t，XOR 进 BG[2]
+        u32 decoder_ebh  : 1;  // [24]    扩展 bank 哈希（bit0=XaB, bit1=XbB）
+        u32 reserved3    : 7;  // [31:25]
     };
 };
 static_assert(sizeof(mad_intra_ch_t) == 4, "mad_intra_ch_t size");
@@ -386,19 +386,19 @@ static_assert(sizeof(mad_intra_ch_t) == 4, "mad_intra_ch_t size");
 // ── +0x00C / +0x010 MAD_DIMM_CH0 / CH1：通道上的 DIMM 形态 ─────────────
 // 所有 size 字段单位 0.5 GB。本机：size=16 → 8.0 GB，x8，1 rank。
 union mad_dimm_ch_t {
-    uint32_t raw;
+    u32 raw;
     struct {
-        uint32_t dimm_l_size : 7;  // [6:0]   单位 0.5 GB
-        uint32_t dlw         : 1;  // [7]     0=x8, 1=x16
-        uint32_t reserved0   : 1;  // [8]
-        uint32_t dlnor       : 1;  // [9]     0=1 rank, 1=2 ranks
-        uint32_t reserved1   : 6;  // [15:10]
-        uint32_t dimm_s_size : 7;  // [22:16] 单位 0.5 GB
-        uint32_t reserved2   : 1;  // [23]
-        uint32_t dsw         : 1;  // [24]    0=x8, 1=x16
-        uint32_t reserved3   : 1;  // [25]
-        uint32_t dsnor       : 1;  // [26]    0=1 rank, 1=2 ranks
-        uint32_t reserved4   : 5;  // [31:27]
+        u32 dimm_l_size : 7;  // [6:0]   单位 0.5 GB
+        u32 dlw         : 1;  // [7]     0=x8, 1=x16
+        u32 reserved0   : 1;  // [8]
+        u32 dlnor       : 1;  // [9]     0=1 rank, 1=2 ranks
+        u32 reserved1   : 6;  // [15:10]
+        u32 dimm_s_size : 7;  // [22:16] 单位 0.5 GB
+        u32 reserved2   : 1;  // [23]
+        u32 dsw         : 1;  // [24]    0=x8, 1=x16
+        u32 reserved3   : 1;  // [25]
+        u32 dsnor       : 1;  // [26]    0=1 rank, 1=2 ranks
+        u32 reserved4   : 5;  // [31:27]
     };
 };
 static_assert(sizeof(mad_dimm_ch_t) == 4, "mad_dimm_ch_t size");
@@ -407,10 +407,10 @@ static_assert(sizeof(mad_dimm_ch_t) == 4, "mad_dimm_ch_t size");
 // 空闲多少个 DCLK 就进 self refresh。本机 0x320 = 800 DCLK ≈ 571 ns。
 // 这个值是"读一行 → 行不会再保持打开"的直接解释（draft §3 已排除时延法）。
 union pm_opp_sref_idle_timer_t {
-    uint32_t raw;
+    u32 raw;
     struct {
-        uint32_t idle_timer : 16;  // [15:0]  DCLK 周期数，支持范围 512 ~ 64K-1
-        uint32_t reserved   : 16;  // [31:16]
+        u32 idle_timer : 16;  // [15:0]  DCLK 周期数，支持范围 512 ~ 64K-1
+        u32 reserved   : 16;  // [31:16]
     };
 };
 static_assert(sizeof(pm_opp_sref_idle_timer_t) == 4, "pm_opp_sref_idle_timer_t size");
@@ -418,21 +418,21 @@ static_assert(sizeof(pm_opp_sref_idle_timer_t) == 4, "pm_opp_sref_idle_timer_t s
 // ── +0x090 REMAPBASE / +0x098 REMAPLIMIT：高位重映射窗口 ───────────────
 // base > limit 时窗口关闭。1 MB 对齐，落在 38:20。
 union remap_base_t {
-    uint64_t raw;
+    u64 raw;
     struct {
-        uint64_t reserved0  : 20;  // [19:0]
-        uint64_t base       : 19;  // [38:20]  单位 1 MB
-        uint64_t reserved1  : 25;  // [63:39]
+        u64 reserved0  : 20;  // [19:0]
+        u64 base       : 19;  // [38:20]  单位 1 MB
+        u64 reserved1  : 25;  // [63:39]
     };
 };
 static_assert(sizeof(remap_base_t) == 8, "remap_base_t size");
 
 union remap_limit_t {
-    uint64_t raw;
+    u64 raw;
     struct {
-        uint64_t reserved0  : 20;  // [19:0]
-        uint64_t limit      : 19;  // [38:20]  单位 1 MB
-        uint64_t reserved1  : 25;  // [63:39]
+        u64 reserved0  : 20;  // [19:0]
+        u64 limit      : 19;  // [38:20]  单位 1 MB
+        u64 reserved1  : 25;  // [63:39]
     };
 };
 static_assert(sizeof(remap_limit_t) == 8, "remap_limit_t size");
@@ -441,10 +441,10 @@ static_assert(sizeof(remap_limit_t) == 8, "remap_limit_t size");
 // bit0 = 1 才让 PWM_ACT_COUNT / PWM_NON_SR_COUNT / READ_OCCUPANCY_COUNT
 // 统计真实流量。每个 MC 一份（MC0 DA10h / MC1 1DA10h），两边都要开。
 union os_telemetry_control_t {
-    uint32_t raw;
+    u32 raw;
     struct {
-        uint32_t enable_os_telemetry : 1;   // [0]
-        uint32_t reserved            : 31;  // [31:1]
+        u32 enable_os_telemetry : 1;   // [0]
+        u32 reserved            : 31;  // [31:1]
     };
 };
 static_assert(sizeof(os_telemetry_control_t) == 4, "os_telemetry_control_t size");
@@ -459,38 +459,38 @@ struct mc_shared_regs_t {
     mad_intra_ch_t        mad_intra_ch1;       // 0x008
     mad_dimm_ch_t         mad_dimm_ch0;        // 0x00C
     mad_dimm_ch_t         mad_dimm_ch1;        // 0x010
-    uint8_t               reserved_014[0x38 - 0x14];
+    u8               reserved_014[0x38 - 0x14];
 
     pm_opp_sref_idle_timer_t pm_opp_sref_idle_timer;  // 0x038
-    uint8_t               reserved_03c[0x40 - 0x3c];
+    u8               reserved_03c[0x40 - 0x3c];
 
-    uint64_t              pwm_total_reqcount;  // 0x040  进入 MC 的 32B/64B 请求数
-    uint8_t               reserved_048[0x58 - 0x48];
-    uint64_t              pwm_rdcas_count;     // 0x058  RdCAS 条数
-    uint8_t               reserved_060[0x68 - 0x60];
-    uint64_t              read_occupancy_count; // 0x068
-    uint8_t               reserved_070[0x88 - 0x70];
-    uint64_t              ecc_inj_addr_compare; // 0x088 （注入用，未解读）
+    u64              pwm_total_reqcount;  // 0x040  进入 MC 的 32B/64B 请求数
+    u8               reserved_048[0x58 - 0x48];
+    u64              pwm_rdcas_count;     // 0x058  RdCAS 条数
+    u8               reserved_060[0x68 - 0x60];
+    u64              read_occupancy_count; // 0x068
+    u8               reserved_070[0x88 - 0x70];
+    u64              ecc_inj_addr_compare; // 0x088 （注入用，未解读）
     remap_base_t          remapbase;           // 0x090
     remap_limit_t         remaplimit;          // 0x098
-    uint64_t              pwm_wrcas_count;     // 0x0A0  WrCAS 条数
-    uint8_t               reserved_0a8[0xb0 - 0xa8];
-    uint64_t              pwm_non_sr_count;    // 0x0B0  非 self refresh 的 DCLK 数
-    uint8_t               reserved_0b8[0xc0 - 0xb8];  // D8B8h-D8BFh 手册未列
-    uint64_t              pwm_act_count;       // 0x0C0  硬件 ACT 计数器（行锤的仪表）
-    uint8_t               reserved_0c8[0x158 - 0xc8];
-    uint64_t              ecc_inj_addr_mask;   // 0x158 （注入用，未解读）
-    uint8_t               reserved_160[0x1c0 - 0x160];
+    u64              pwm_wrcas_count;     // 0x0A0  WrCAS 条数
+    u8               reserved_0a8[0xb0 - 0xa8];
+    u64              pwm_non_sr_count;    // 0x0B0  非 self refresh 的 DCLK 数
+    u8               reserved_0b8[0xc0 - 0xb8];  // D8B8h-D8BFh 手册未列
+    u64              pwm_act_count;       // 0x0C0  硬件 ACT 计数器（行锤的仪表）
+    u8               reserved_0c8[0x158 - 0xc8];
+    u64              ecc_inj_addr_mask;   // 0x158 （注入用，未解读）
+    u8               reserved_160[0x1c0 - 0x160];
 
     // PMON（可编程计数器），本阶段不用；只钉住窗口位置，字段不解读
-    uint32_t              pmon_global_control; // 0x1C0
-    uint32_t              pmon_unit_control;   // 0x1C4
-    uint32_t              pmon_global_status;  // 0x1C8
-    uint32_t              pmon_unit_status;    // 0x1CC
-    uint8_t               reserved_1d0[0x210 - 0x1d0];
+    u32              pmon_global_control; // 0x1C0
+    u32              pmon_unit_control;   // 0x1C4
+    u32              pmon_global_status;  // 0x1C8
+    u32              pmon_unit_status;    // 0x1CC
+    u8               reserved_1d0[0x210 - 0x1d0];
 
     os_telemetry_control_t os_telemetry_control; // 0x210
-    uint8_t               reserved_214[MC_WINDOW_BYTES - 0x214];
+    u8               reserved_214[MC_WINDOW_BYTES - 0x214];
 } __attribute__((packed));
 
 static_assert(sizeof(mc_shared_regs_t) == MC_WINDOW_BYTES, "shared 窗口必须 2 KB");
@@ -509,22 +509,22 @@ static_assert(offsetof(mc_shared_regs_t, os_telemetry_control) == 0x210, "OS_TEL
 
 // ── +0x000 TC_PRE：PRE 相关时序 ───────────────────────────────────────
 union tc_pre_t {
-    uint64_t raw;
+    u64 raw;
     struct {
-        uint64_t t_rppb       : 8;   // [7:0]    PRE 到 ACT（同 bank）
-        uint64_t reserved0    : 2;   // [9:8]
-        uint64_t t_rpab       : 8;   // [17:10]  PREALL 到 ACT
-        uint64_t reserved1    : 2;   // [19:18]
-        uint64_t t_rdpre      : 7;   // [26:20]
-        uint64_t reserved2    : 1;   // [27]
-        uint64_t t_ppd        : 4;   // [31:28]  DDR5 不使用
-        uint64_t reserved3    : 1;   // [32]
-        uint64_t t_wrpre      : 10;  // [42:33]
-        uint64_t reserved4    : 2;   // [44:43]
-        uint64_t t_ras        : 9;   // [53:45]  ACT 到 PRE（同 bank）
-        uint64_t reserved5    : 5;   // [58:54]
-        uint64_t derating_ext : 4;   // [62:59] LPDDR 高温降额，DDR 填 0
-        uint64_t reserved6    : 1;   // [63]
+        u64 t_rppb       : 8;   // [7:0]    PRE 到 ACT（同 bank）
+        u64 reserved0    : 2;   // [9:8]
+        u64 t_rpab       : 8;   // [17:10]  PREALL 到 ACT
+        u64 reserved1    : 2;   // [19:18]
+        u64 t_rdpre      : 7;   // [26:20]
+        u64 reserved2    : 1;   // [27]
+        u64 t_ppd        : 4;   // [31:28]  DDR5 不使用
+        u64 reserved3    : 1;   // [32]
+        u64 t_wrpre      : 10;  // [42:33]
+        u64 reserved4    : 2;   // [44:43]
+        u64 t_ras        : 9;   // [53:45]  ACT 到 PRE（同 bank）
+        u64 reserved5    : 5;   // [58:54]
+        u64 derating_ext : 4;   // [62:59] LPDDR 高温降额，DDR 填 0
+        u64 reserved6    : 1;   // [63]
     };
 };
 static_assert(sizeof(tc_pre_t) == 8, "tc_pre_t size");
@@ -533,63 +533,63 @@ static_assert(sizeof(tc_pre_t) == 8, "tc_pre_t size");
 // 四个 turn-around 寄存器各 4 组：同 bank group / 异 bank group /
 // 异 rank / 异 DIMM。R4（同 bank 不同 row 判定）会用到 _sg 与 _dg 的差值。
 union tc_rdrd_t {
-    uint32_t raw;
+    u32 raw;
     struct {
-        uint32_t t_rdrd_sg : 7;   // [6:0]   同 bank group
-        uint32_t reserved0 : 1;   // [7]
-        uint32_t t_rdrd_dg : 7;   // [14:8]  异 bank group
-        uint32_t reserved1 : 1;   // [15]
-        uint32_t t_rdrd_dr : 8;   // [23:16] 异 rank
-        uint32_t t_rdrd_dd : 8;   // [31:24] 异 DIMM
+        u32 t_rdrd_sg : 7;   // [6:0]   同 bank group
+        u32 reserved0 : 1;   // [7]
+        u32 t_rdrd_dg : 7;   // [14:8]  异 bank group
+        u32 reserved1 : 1;   // [15]
+        u32 t_rdrd_dr : 8;   // [23:16] 异 rank
+        u32 t_rdrd_dd : 8;   // [31:24] 异 DIMM
     };
 };
 static_assert(sizeof(tc_rdrd_t) == 4, "tc_rdrd_t size");
 
 union tc_rdwr_t {
-    uint32_t raw;
+    u32 raw;
     struct {
-        uint32_t t_rdwr_sg : 8;   // [7:0]
-        uint32_t t_rdwr_dg : 8;   // [15:8]
-        uint32_t t_rdwr_dr : 8;   // [23:16]
-        uint32_t t_rdwr_dd : 8;   // [31:24]
+        u32 t_rdwr_sg : 8;   // [7:0]
+        u32 t_rdwr_dg : 8;   // [15:8]
+        u32 t_rdwr_dr : 8;   // [23:16]
+        u32 t_rdwr_dd : 8;   // [31:24]
     };
 };
 static_assert(sizeof(tc_rdwr_t) == 4, "tc_rdwr_t size");
 
 union tc_wrrd_t {
-    uint32_t raw;
+    u32 raw;
     struct {
-        uint32_t t_wrrd_sg : 9;   // [8:0]
-        uint32_t t_wrrd_dg : 9;   // [17:9]
-        uint32_t t_wrrd_dr : 7;   // [24:18]
-        uint32_t t_wrrd_dd : 7;   // [31:25]
+        u32 t_wrrd_sg : 9;   // [8:0]
+        u32 t_wrrd_dg : 9;   // [17:9]
+        u32 t_wrrd_dr : 7;   // [24:18]
+        u32 t_wrrd_dd : 7;   // [31:25]
     };
 };
 static_assert(sizeof(tc_wrrd_t) == 4, "tc_wrrd_t size");
 
 union tc_wrwr_t {
-    uint32_t raw;
+    u32 raw;
     struct {
-        uint32_t t_wrwr_sg : 7;   // [6:0]
-        uint32_t reserved0 : 1;   // [7]
-        uint32_t t_wrwr_dg : 7;   // [14:8]
-        uint32_t reserved1 : 1;   // [15]
-        uint32_t t_wrwr_dr : 7;   // [22:16]
-        uint32_t reserved2 : 1;   // [23]
-        uint32_t t_wrwr_dd : 8;   // [31:24]
+        u32 t_wrwr_sg : 7;   // [6:0]
+        u32 reserved0 : 1;   // [7]
+        u32 t_wrwr_dg : 7;   // [14:8]
+        u32 reserved1 : 1;   // [15]
+        u32 t_wrwr_dr : 7;   // [22:16]
+        u32 reserved2 : 1;   // [23]
+        u32 t_wrwr_dd : 8;   // [31:24]
     };
 };
 static_assert(sizeof(tc_wrwr_t) == 4, "tc_wrwr_t size");
 
 // ── +0x020 SC_Roundtrip_latency：每个 rank 的读往返延迟（QCLK）────────
 union sc_roundtrip_latency_t {
-    uint64_t raw;
+    u64 raw;
     struct {
-        uint64_t rank0_latency : 8;   // [7:0]
-        uint64_t rank1_latency : 8;   // [15:8]
-        uint64_t rank2_latency : 8;   // [23:16]
-        uint64_t rank3_latency : 8;   // [31:24]
-        uint64_t reserved0     : 32;  // [63:32]
+        u64 rank0_latency : 8;   // [7:0]
+        u64 rank1_latency : 8;   // [15:8]
+        u64 rank2_latency : 8;   // [23:16]
+        u64 rank3_latency : 8;   // [31:24]
+        u64 reserved0     : 32;  // [63:32]
     };
 };
 static_assert(sizeof(sc_roundtrip_latency_t) == 8, "sc_roundtrip_latency_t size");
@@ -597,122 +597,122 @@ static_assert(sizeof(sc_roundtrip_latency_t) == 8, "sc_roundtrip_latency_t size"
 // ── +0x048 ECCERRLOG0 ─────────────────────────────────────────────────
 // 注意：没有 sideband ECC 时 on-die ECC 只纠不报，这里是全 0（本机实测）。
 union eccerrlog0_t {
-    uint32_t raw;
+    u32 raw;
     struct {
-        uint32_t cerrsts       : 1;   // [0]      可纠正错已记录
-        uint32_t cerr_overflow : 1;   // [1]
-        uint32_t merrsts       : 1;   // [2]      不可纠正错已记录
-        uint32_t merr_overflow : 1;   // [3]
-        uint32_t reserved0     : 12;  // [15:4]
-        uint32_t errsynd       : 8;   // [23:16]  0xFF = poison
-        uint32_t errchunk      : 3;   // [26:24]
-        uint32_t errrank       : 2;   // [28:27]
-        uint32_t errbank       : 3;   // [31:29]
+        u32 cerrsts       : 1;   // [0]      可纠正错已记录
+        u32 cerr_overflow : 1;   // [1]
+        u32 merrsts       : 1;   // [2]      不可纠正错已记录
+        u32 merr_overflow : 1;   // [3]
+        u32 reserved0     : 12;  // [15:4]
+        u32 errsynd       : 8;   // [23:16]  0xFF = poison
+        u32 errchunk      : 3;   // [26:24]
+        u32 errrank       : 2;   // [28:27]
+        u32 errbank       : 3;   // [31:29]
     };
 };
 static_assert(sizeof(eccerrlog0_t) == 4, "eccerrlog0_t size");
 
 // ── +0x04C ECCERRLOG1：出错访问的 DRAM 坐标（R6 的 oracle）────────────
 union eccerrlog1_t {
-    uint32_t raw;
+    u32 raw;
     struct {
-        uint32_t errrow       : 18;  // [17:0]
-        uint32_t errcol       : 8;   // [25:18]
-        uint32_t errbankgroup : 3;   // [28:26]
-        uint32_t reserved0    : 3;   // [31:29]
+        u32 errrow       : 18;  // [17:0]
+        u32 errcol       : 8;   // [25:18]
+        u32 errbankgroup : 3;   // [28:26]
+        u32 reserved0    : 3;   // [31:29]
     };
 };
 static_assert(sizeof(eccerrlog1_t) == 4, "eccerrlog1_t size");
 
 // ── +0x050 TC_PWRDN：掉电/自刷新时序（tXP / tCKE 等）──────────────────
 union tc_pwrdn_t {
-    uint64_t raw;
+    u64 raw;
     struct {
-        uint64_t tcke    : 7;   // [6:0]    CKE 最小脉宽
-        uint64_t txp     : 7;   // [13:7]   掉电退出到任意命令
-        uint64_t tcpded  : 5;   // [18:14]
-        uint64_t trdpden : 8;   // [26:19]
-        uint64_t twrpden : 10;  // [36:27]
-        uint64_t tckckeh : 5;   // [41:37]
-        uint64_t tcsh    : 6;   // [47:42]
-        uint64_t tcsl    : 6;   // [53:48]
-        uint64_t tcacsh  : 5;   // [58:54]
-        uint64_t tprpden : 5;   // [63:59]
+        u64 tcke    : 7;   // [6:0]    CKE 最小脉宽
+        u64 txp     : 7;   // [13:7]   掉电退出到任意命令
+        u64 tcpded  : 5;   // [18:14]
+        u64 trdpden : 8;   // [26:19]
+        u64 twrpden : 10;  // [36:27]
+        u64 tckckeh : 5;   // [41:37]
+        u64 tcsh    : 6;   // [47:42]
+        u64 tcsl    : 6;   // [53:48]
+        u64 tcacsh  : 5;   // [58:54]
+        u64 tprpden : 5;   // [63:59]
     };
 };
 static_assert(sizeof(tc_pwrdn_t) == 8, "tc_pwrdn_t size");
 
 // ── +0x070 TC_CAS ─────────────────────────────────────────────────────
 union tc_cas_t {
-    uint32_t raw;
+    u32 raw;
     struct {
-        uint32_t tccd_32_byte_cas_delta : 6;   // [5:0]
-        uint32_t reserved0              : 10;  // [15:6]
-        uint32_t tcl                    : 7;   // [22:16]
-        uint32_t reserved1              : 1;   // [23]
-        uint32_t tcwl                   : 8;   // [31:24]
+        u32 tccd_32_byte_cas_delta : 6;   // [5:0]
+        u32 reserved0              : 10;  // [15:6]
+        u32 tcl                    : 7;   // [22:16]
+        u32 reserved1              : 1;   // [23]
+        u32 tcwl                   : 8;   // [31:24]
     };
 };
 static_assert(sizeof(tc_cas_t) == 4, "tc_cas_t size");
 
 // ── +0x088 SC_GS_CFG：调度器配置（gear mode / address mirror）────────
 union sc_gs_cfg_t {
-    uint64_t raw;
+    u64 raw;
     struct {
-        uint64_t reserved0                    : 3;   // [2:0]
-        uint64_t cmd_stretch                  : 1;   // [3]      0=1N, 1=2N
-        uint64_t reserved1                    : 4;   // [7:4]
-        uint64_t address_mirror               : 4;   // [11:8]
-        uint64_t reserved2                    : 4;   // [15:12]
-        uint64_t no_gear4_param_divide        : 1;   // [16]
-        uint64_t reserved3                    : 13;  // [29:17]
-        uint64_t no_gear2_param_divide        : 1;   // [30]
-        uint64_t gear_mode                    : 1;   // [31]     0=Gear2, 1=Gear4
-        uint64_t ddr_1dpc_split_ranks_on_subch: 2;   // [33:32]  DDR5 合法值只有 1/2
-        uint64_t reserved4                    : 15;  // [48:34]
-        uint64_t write0_enable                : 1;   // [49]
-        uint64_t reserved5                    : 4;   // [53:50]
-        uint64_t wckdifflowinidle             : 1;   // [54]
-        uint64_t reserved6                    : 9;   // [63:55]
+        u64 reserved0                    : 3;   // [2:0]
+        u64 cmd_stretch                  : 1;   // [3]      0=1N, 1=2N
+        u64 reserved1                    : 4;   // [7:4]
+        u64 address_mirror               : 4;   // [11:8]
+        u64 reserved2                    : 4;   // [15:12]
+        u64 no_gear4_param_divide        : 1;   // [16]
+        u64 reserved3                    : 13;  // [29:17]
+        u64 no_gear2_param_divide        : 1;   // [30]
+        u64 gear_mode                    : 1;   // [31]     0=Gear2, 1=Gear4
+        u64 ddr_1dpc_split_ranks_on_subch: 2;   // [33:32]  DDR5 合法值只有 1/2
+        u64 reserved4                    : 15;  // [48:34]
+        u64 write0_enable                : 1;   // [49]
+        u64 reserved5                    : 4;   // [53:50]
+        u64 wckdifflowinidle             : 1;   // [54]
+        u64 reserved6                    : 9;   // [63:55]
     };
 };
 static_assert(sizeof(sc_gs_cfg_t) == 8, "sc_gs_cfg_t size");
 
 // ── +0x130 TC_WCK：WCK 相关时序（LPDDR5 用，DDR5 只占位）──────────────
 union tc_wck_t {
-    uint64_t raw;
+    u64 raw;
     struct {
-        uint64_t rd_wck_async_gap : 10;  // [9:0]
-        uint64_t wr_wck_async_gap : 10;  // [19:10]
-        uint64_t reserved0        : 27;  // [46:20]
-        uint64_t t_wckstop        : 5;   // [51:47]
-        uint64_t t_cslck          : 5;   // [56:52]
-        uint64_t reserved1        : 7;   // [63:57]
+        u64 rd_wck_async_gap : 10;  // [9:0]
+        u64 wr_wck_async_gap : 10;  // [19:10]
+        u64 reserved0        : 27;  // [46:20]
+        u64 t_wckstop        : 5;   // [51:47]
+        u64 t_cslck          : 5;   // [56:52]
+        u64 reserved1        : 7;   // [63:57]
     };
 };
 static_assert(sizeof(tc_wck_t) == 8, "tc_wck_t size");
 
 // ── +0x138 TC_ACT：ACT 相关时序（本机 0x1a06841020）──────────────────
 union tc_act_t {
-    uint64_t raw;
+    u64 raw;
     struct {
-        uint64_t tfaw      : 9;   // [8:0]    tFAW，四激活窗口
-        uint64_t trrd_sg   : 6;   // [14:9]   tRRD_L（同 bank group）
-        uint64_t trrd_dg   : 7;   // [21:15]  tRRD（异 bank group）
-        uint64_t trcd      : 8;   // [29:22]  ACT 到 RD（同 bank）
-        uint64_t reserved0 : 2;   // [31:30]
-        uint64_t trcdw     : 8;   // [39:32]  ACT 到 WR（LPDDR5x）
-        uint64_t reserved1 : 24;  // [63:40]
+        u64 tfaw      : 9;   // [8:0]    tFAW，四激活窗口
+        u64 trrd_sg   : 6;   // [14:9]   tRRD_L（同 bank group）
+        u64 trrd_dg   : 7;   // [21:15]  tRRD（异 bank group）
+        u64 trcd      : 8;   // [29:22]  ACT 到 RD（同 bank）
+        u64 reserved0 : 2;   // [31:30]
+        u64 trcdw     : 8;   // [39:32]  ACT 到 WR（LPDDR5x）
+        u64 reserved1 : 24;  // [63:40]
     };
 };
 static_assert(sizeof(tc_act_t) == 8, "tc_act_t size");
 
 // ── +0x40C TC_REFm：RFM 命令时长（本机 0xD0 = 208 tCK ≈ 148.6 ns）─────
 union tc_refm_t {
-    uint32_t raw;
+    u32 raw;
     struct {
-        uint32_t trfm      : 11;  // [10:0]  RFMpb to Any Command Delay
-        uint32_t reserved0 : 21;  // [31:11]
+        u32 trfm      : 11;  // [10:0]  RFMpb to Any Command Delay
+        u32 reserved0 : 21;  // [31:11]
     };
 };
 static_assert(sizeof(tc_refm_t) == 4, "tc_refm_t size");
@@ -720,77 +720,77 @@ static_assert(sizeof(tc_refm_t) == 4, "tc_refm_t size");
 // ── +0x424 RANK_TEMPERATURE：本阶段不解读（每 rank 一字节）────────────
 // ── +0x448 TC_ZQCAL ──────────────────────────────────────────────────
 union tc_zqcal_t {
-    uint32_t raw;
+    u32 raw;
     struct {
-        uint32_t t_zqlat    : 11;  // [10:0]
-        uint32_t reserved0  : 5;   // [15:11]
-        uint32_t t_zqcal    : 13;  // [28:16]  单位 4×tCK
-        uint32_t reserved1  : 3;   // [31:29]
+        u32 t_zqlat    : 11;  // [10:0]
+        u32 reserved0  : 5;   // [15:11]
+        u32 t_zqcal    : 13;  // [28:16]  单位 4×tCK
+        u32 reserved1  : 3;   // [31:29]
     };
 };
 static_assert(sizeof(tc_zqcal_t) == 4, "tc_zqcal_t size");
 
 // ── +0x438 RFP：刷新参数（本机 0x00588640）────────────────────────────
 union rfp_t {
-    uint32_t raw;
+    u32 raw;
     struct {
-        uint32_t oref_ri          : 8;   // [7:0]   rank idle 刷新机会，DCLK
-        uint32_t refresh_hp_wm    : 4;   // [11:8]  高优先级水位
-        uint32_t refresh_panic_wm : 4;   // [15:12] panic 水位
-        uint32_t reserved0        : 16;  // [31:16]
+        u32 oref_ri          : 8;   // [7:0]   rank idle 刷新机会，DCLK
+        u32 refresh_hp_wm    : 4;   // [11:8]  高优先级水位
+        u32 refresh_panic_wm : 4;   // [15:12] panic 水位
+        u32 reserved0        : 16;  // [31:16]
     };
 };
 static_assert(sizeof(rfp_t) == 4, "rfp_t size");
 
 // ── +0x490 TC_MR：MRS/MRR 相关时序 ────────────────────────────────────
 union tc_mr_t {
-    uint64_t raw;
+    u64 raw;
     struct {
-        uint64_t reserved0 : 8;   // [7:0]
-        uint64_t premrr    : 8;   // [15:8]
-        uint64_t reserved1 : 7;   // [22:16]
-        uint64_t t_mrr     : 8;   // [30:23]
-        uint64_t reserved2 : 1;   // [31]
-        uint64_t t_mrd     : 7;   // [38:32]
-        uint64_t reserved3 : 25;  // [63:39]
+        u64 reserved0 : 8;   // [7:0]
+        u64 premrr    : 8;   // [15:8]
+        u64 reserved1 : 7;   // [22:16]
+        u64 t_mrr     : 8;   // [30:23]
+        u64 reserved2 : 1;   // [31]
+        u64 t_mrd     : 7;   // [38:32]
+        u64 reserved3 : 25;  // [63:39]
     };
 };
 static_assert(sizeof(tc_mr_t) == 8, "tc_mr_t size");
 
 // ── +0x4A0 TC_RFTP：tREFI / tRFC —— R5 算 RFM 触发点的输入 ────────────
 union tc_rftp_t {
-    uint64_t raw;
+    u64 raw;
     struct {
-        uint64_t t_refi      : 18;  // [17:0]  平均刷新间隔（tCK）
-        uint64_t t_rfc       : 13;  // [30:18] 刷新占用时间
-        uint64_t reserved0   : 1;   // [31]
-        uint64_t t_refi_x9   : 8;   // [39:32] 单位 1024 DCLK
-        uint64_t t_rfcpb     : 11;  // [50:40] per-bank 刷新
-        uint64_t t_refsbrd   : 8;   // [58:51] REFsb 到 ACT
-        uint64_t reserved1   : 5;   // [63:59]
+        u64 t_refi      : 18;  // [17:0]  平均刷新间隔（tCK）
+        u64 t_rfc       : 13;  // [30:18] 刷新占用时间
+        u64 reserved0   : 1;   // [31]
+        u64 t_refi_x9   : 8;   // [39:32] 单位 1024 DCLK
+        u64 t_rfcpb     : 11;  // [50:40] per-bank 刷新
+        u64 t_refsbrd   : 8;   // [58:51] REFsb 到 ACT
+        u64 reserved1   : 5;   // [63:59]
     };
 };
 static_assert(sizeof(tc_rftp_t) == 8, "tc_rftp_t size");
 
 // ── +0x4C0 TC_SREXITTP：自刷新退出时序 ────────────────────────────────
 union tc_srexittp_t {
-    uint64_t raw;
+    u64 raw;
     struct {
-        uint64_t t_xsr      : 13;  // [12:0]
-        uint64_t reserved0  : 32;  // [44:13]
-        uint64_t t_sr       : 6;   // [50:45]  最小自刷新驻留
-        uint64_t t_xsdll    : 13;  // [63:51]
+        u64 t_xsr      : 13;  // [12:0]
+        u64 reserved0  : 32;  // [44:13]
+        u64 t_sr       : 6;   // [50:45]  最小自刷新驻留
+        u64 t_xsdll    : 13;  // [63:51]
     };
 };
 static_assert(sizeof(tc_srexittp_t) == 8, "tc_srexittp_t size");
 
 // ── +0x4D0 TC_RETRAINING_OSCL：DQS 振荡器重训练 ───────────────────────
 union tc_retraining_oscl_t {
-    uint32_t raw;
+    u32 raw;
     struct {
-        uint32_t t_osco           : 8;   // [7:0]
-        uint32_t wr_oscl_runtime  : 12;  // [19:8]
-        uint32_t rd_oscl_runtime  : 12;  // [31:20]
+        u32 t_osco           : 8;   // [7:0]
+        u32 wr_oscl_runtime  : 12;  // [19:8]
+        u32 rd_oscl_runtime  : 12;  // [31:20]
     };
 };
 static_assert(sizeof(tc_retraining_oscl_t) == 4, "tc_retraining_oscl_t size");
@@ -802,45 +802,45 @@ static_assert(sizeof(tc_retraining_oscl_t) == 4, "tc_retraining_oscl_t size");
  */
 struct mc_channel_regs_t {
     tc_pre_t      tc_pre;                  // 0x000
-    uint8_t       reserved_008[0x00c - 0x08];
+    u8       reserved_008[0x00c - 0x08];
     tc_rdrd_t     tc_rdrd;                 // 0x00C
     tc_rdwr_t     tc_rdwr;                 // 0x010
     tc_wrrd_t     tc_wrrd;                 // 0x014
     tc_wrwr_t     tc_wrwr;                 // 0x018
-    uint8_t       reserved_01c[0x020 - 0x1c];
+    u8       reserved_01c[0x020 - 0x1c];
     sc_roundtrip_latency_t sc_roundtrip_latency;  // 0x020
-    uint8_t       reserved_028[0x048 - 0x28];
+    u8       reserved_028[0x048 - 0x28];
     eccerrlog0_t  eccerrlog0;              // 0x048
     eccerrlog1_t  eccerrlog1;              // 0x04C
     tc_pwrdn_t    tc_pwrdn;                // 0x050
-    uint8_t       reserved_058[0x070 - 0x58];
+    u8       reserved_058[0x070 - 0x58];
     tc_cas_t      tc_cas;                  // 0x070
-    uint8_t       reserved_074[0x080 - 0x74];
-    uint32_t      sc_odt_matrix;           // 0x080 （ODT，未解读）
-    uint8_t       reserved_084[0x088 - 0x84];
+    u8       reserved_074[0x080 - 0x74];
+    u32      sc_odt_matrix;           // 0x080 （ODT，未解读）
+    u8       reserved_084[0x088 - 0x84];
     sc_gs_cfg_t   sc_gs_cfg;               // 0x088
-    uint8_t       reserved_090[0x130 - 0x90];
+    u8       reserved_090[0x130 - 0x90];
     tc_wck_t      tc_wck;                  // 0x130
     tc_act_t      tc_act;                  // 0x138
-    uint8_t       reserved_140[0x40c - 0x140];
+    u8       reserved_140[0x40c - 0x140];
     tc_refm_t     tc_refm;                 // 0x40C
-    uint8_t       reserved_410[0x424 - 0x410];
-    uint32_t      rank_temperature;        // 0x424 （未解读）
-    uint8_t       reserved_428[0x438 - 0x428];
+    u8       reserved_410[0x424 - 0x410];
+    u32      rank_temperature;        // 0x424 （未解读）
+    u8       reserved_428[0x438 - 0x428];
     rfp_t         rfp;                     // 0x438
-    uint8_t       reserved_43c[0x448 - 0x43c];
+    u8       reserved_43c[0x448 - 0x43c];
     tc_zqcal_t    tc_zqcal;                // 0x448
-    uint8_t       reserved_44c[0x490 - 0x44c];
+    u8       reserved_44c[0x490 - 0x44c];
     tc_mr_t       tc_mr;                   // 0x490
-    uint8_t       reserved_498[0x4a0 - 0x498];  // E498h-E49Fh 手册未列
+    u8       reserved_498[0x4a0 - 0x498];  // E498h-E49Fh 手册未列
     tc_rftp_t     tc_rftp;                 // 0x4A0
-    uint8_t       reserved_4a8[0x4c0 - 0x4a8];
+    u8       reserved_4a8[0x4c0 - 0x4a8];
     tc_srexittp_t tc_srexittp;             // 0x4C0
-    uint8_t       reserved_4c8[0x4d0 - 0x4c8];
+    u8       reserved_4c8[0x4d0 - 0x4c8];
     tc_retraining_oscl_t tc_retraining_oscl;  // 0x4D0
-    uint8_t       reserved_4d4[0x4fc - 0x4d4];
-    uint32_t      ecc_inject_count;        // 0x4FC （注入用，未解读）
-    uint8_t       reserved_500[MC_WINDOW_BYTES - 0x500];
+    u8       reserved_4d4[0x4fc - 0x4d4];
+    u32      ecc_inject_count;        // 0x4FC （注入用，未解读）
+    u8       reserved_500[MC_WINDOW_BYTES - 0x500];
 } __attribute__((packed));
 
 static_assert(sizeof(mc_channel_regs_t) == MC_WINDOW_BYTES, "channel 窗口必须 2 KB");
@@ -880,7 +880,7 @@ static_assert(offsetof(mc_block_t, broadcast)     == 0x1800, "broadcast offset")
 
 /* 取某个 MC 的块视图。mchbar 是 host_bridge::mchbar_t.base << 17 得到的物理基址
  * （映射成什么 VA 由调用方决定；本头文件不掺映射策略）。*/
-inline volatile mc_block_t* mc_block_of(volatile uint8_t* mchbar, uint32_t mc_index)
+inline volatile mc_block_t* mc_block_of(volatile u8* mchbar, u32 mc_index)
 {
     return reinterpret_cast<volatile mc_block_t*>(
         mchbar + MCHBAR_MC0_SHARED_OFFSET + mc_index * MC_BLOCK_STRIDE);

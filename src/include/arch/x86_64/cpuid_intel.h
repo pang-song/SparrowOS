@@ -1,36 +1,36 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 namespace MAIN_FUNID{
     
 }
-void cpuid(uint32_t *eax, uint32_t *ebx, uint32_t *ecx, uint32_t *edx);
+void cpuid(u32 *eax, u32 *ebx, u32 *ecx, u32 *edx);
 class cpuid_tmp{
     public:
-    uint32_t eax, ebx, ecx, edx;
-    cpuid_tmp(uint32_t main_leaf,uint32_t sub_leaf)
+    u32 eax, ebx, ecx, edx;
+    cpuid_tmp(u32 main_leaf,u32 sub_leaf)
     {
         eax = main_leaf;
         ecx = sub_leaf;
         cpuid(&eax, &ebx, &ecx, &edx);
     }
-    void update(uint32_t main_leaf,uint32_t sub_leaf){
+    void update(u32 main_leaf,u32 sub_leaf){
         eax = main_leaf;
         ecx = sub_leaf;
         cpuid(&eax, &ebx, &ecx, &edx);
     }
 };
 extern "C" 
-{uint8_t query_apicid();
-uint32_t query_x2apicid();
+{u8 query_apicid();
+u32 query_x2apicid();
 bool is_x2apic_supported();
 bool is_avx_supported();
-uint64_t rdmsr(uint32_t offset);
-void wrmsr_func(uint32_t offset,uint64_t value);
-uint64_t rdtsc();
-uint64_t read_gs_u64(uint64_t index);
-void gs_u64_write(uint32_t index, uint64_t value);
-uint32_t fast_get_processor_id();//gs_slots[1]的[0:31]存processor_id, [32:63]存x2apicid
-uint32_t fast_get_x2apic_id();
-uint32_t tran_get_x2apic_id(uint32_t processor_id);
-uint32_t tran_get_processor_id(uint32_t x2apic_id);
+u64 rdmsr(u32 offset);
+void wrmsr_func(u32 offset,u64 value);
+u64 rdtsc();
+u64 read_gs_u64(u64 index);
+void gs_u64_write(u32 index, u64 value);
+u32 fast_get_processor_id();//gs_slots[1]的[0:31]存processor_id, [32:63]存x2apicid
+u32 fast_get_x2apic_id();
+u32 tran_get_x2apic_id(u32 processor_id);
+u32 tran_get_processor_id(u32 x2apic_id);
 }

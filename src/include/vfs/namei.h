@@ -28,7 +28,7 @@
  * EOPNOTSUPP`）。
  * ──────────────────────────────────────────────────────────────────────── */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "vfs/path.h"
 
@@ -36,9 +36,9 @@ struct vfs_view_t;
 
 /* ── walk flags ──
  * 只定义「消费者已在用」的位；未用的位不预留（台账纪律：不为以后留死字段）。 */
-inline constexpr uint32_t VFS_WALK_DIRECTORY      = 1u << 0; /* 最终必须是目录 */
-inline constexpr uint32_t VFS_WALK_ALLOW_NEGATIVE = 1u << 1; /* 允许最后一段是负项 */
-inline constexpr uint32_t VFS_WALK_PARENT         = 1u << 3; /* 只解析父目录，最后一段不查 */
+inline constexpr u32 VFS_WALK_DIRECTORY      = 1u << 0; /* 最终必须是目录 */
+inline constexpr u32 VFS_WALK_ALLOW_NEGATIVE = 1u << 1; /* 允许最后一段是负项 */
+inline constexpr u32 VFS_WALK_PARENT         = 1u << 3; /* 只解析父目录，最后一段不查 */
 
 /* VFS_WALK_NOFOLLOW（M5-1 语义）：**只作用在最终段**——最后一段是符号链接时
  * 不展开，原样返回 LNK 正项 dentry；中间段的符号链接一律照常展开。
@@ -50,13 +50,13 @@ inline constexpr uint32_t VFS_WALK_PARENT         = 1u << 3; /* 只解析父目�
  *
  * 尾斜杠优先于本 flag：`/link/` 是对「目录」的引用，即使带 NOFOLLOW 也按
  * 目录跟随（随后由终局判定回 -ENOTDIR）。 */
-inline constexpr uint32_t VFS_WALK_NOFOLLOW       = 1u << 2;
+inline constexpr u32 VFS_WALK_NOFOLLOW       = 1u << 2;
 
 /* 父目录 + 名字分离结果（mkdir/unlink/create 用）。 */
 struct vfs_parent_result {
     path_t      parent;    /* 成功带引用（mnt_count/d_count 各 +1） */
     const char* name;      /* 指向 at.path 内部，不拷贝 */
-    uint16_t    name_len;
+    u16    name_len;
 };
 
 /* 成功：0 且 *out 带引用（mnt_count/d_count 各 +1），调用者 path_put。
@@ -64,7 +64,7 @@ struct vfs_parent_result {
  *       -ENOTDIR 中间段非目录 / -ENAMETOOLONG 名字超限 /
  *       -ELOOP 符号链接过多 / -ENOMEM 分配失败 / -EOPNOTSUPP 后端无 lookup
  *       及后端透传）；*out 清空、不持任何引用；不可重试需修正路径。 */
-int vfs_path_walk(vfs_view_t* view, const vfs_path_at_t& at, uint32_t flags,
+int vfs_path_walk(vfs_view_t* view, const vfs_path_at_t& at, u32 flags,
                   path_t* out);
 
 /* 解析父目录 + 分离最后一段名字（mkdir/unlink/create 用）。

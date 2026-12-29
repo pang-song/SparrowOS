@@ -31,7 +31,7 @@ strlen_in_kernel:
 
 ; ================================================================
 ; int strcmp_in_kernel(const char *str1, const char *str2,
-;                      uint32_t max_strlen)
+;                      u32 max_strlen)
 ; ================================================================
 ; 先扫 str1 找 '\0' 得到真实长度（含 terminator），
 ; 再 cap 到 max_strlen，然后 repe cmpsb 比较恰好这么多字节。
@@ -104,10 +104,10 @@ strncmp_in_kernel:
     ret
 
 ; ================================================================
-; void ksetmem_8(void *ptr, uint8_t value, uint64_t size_in_byte)
-; void ksetmem_16(void *ptr, uint16_t value, uint64_t size_in_byte)
-; void ksetmem_32(void *ptr, uint32_t value, uint64_t size_in_byte)
-; void ksetmem_64(void *ptr, uint64_t value, uint64_t size_in_byte)
+; void ksetmem_8(void *ptr, u8 value, u64 size_in_byte)
+; void ksetmem_16(void *ptr, u16 value, u64 size_in_byte)
+; void ksetmem_32(void *ptr, u32 value, u64 size_in_byte)
+; void ksetmem_64(void *ptr, u64 value, u64 size_in_byte)
 ; ================================================================
 ; 硬件加速: rep stosb/stosw/stosl/stosq 一次填充整块内存。
 ; tail 部分（未对齐尾字节）用 rep stosb 兜底。

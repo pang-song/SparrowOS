@@ -26,6 +26,7 @@
  * 不取租约、不钉句柄、不参与 P/C；`close()` 即提交点。快照与活环解耦，
  * 写者继续写不会让本次转储撕裂。
  */
+#include "abi/base_types.h"
 #include <cerrno>
 #include "rfs_log_backend.h"
 
@@ -59,7 +60,7 @@ using namespace rfs_trimmed;
 //   · 别的核正持着日志层的锁被 panic 门闩停住，赢家等它 = 永久卡死，
 //     连转储都跑不出来。
 // 计数为 0 才允许 panic 侧落盘；宁可丢一段文本，绝不丢转储。
-static uint32_t g_log_path_busy = 0;
+static u32 g_log_path_busy = 0;
 
 struct log_path_guard
 {
@@ -76,10 +77,10 @@ constexpr const char* kInitKey   = "init.leave_with_log.target_partition_uuid";
 constexpr const char* kPanicKey  = "panic.dump.target_volume_uuid";
 constexpr const char* kLogDir    = "/sparrowOS_logs";
 
-constexpr uint32_t kRecHeadBytes = 17;      ///< log_record_head_t（packed）
-constexpr uint8_t  kRecMagic1    = LOG_REC_MAGIC1;
-constexpr uint8_t  kRecMagic2    = LOG_REC_MAGIC2;
-constexpr uint32_t kTextChunk    = 512;     ///< drain 的流式输出块（NR-06）
+constexpr u32 kRecHeadBytes = 17;      ///< log_record_head_t（packed）
+constexpr u8  kRecMagic1    = LOG_REC_MAGIC1;
+constexpr u8  kRecMagic2    = LOG_REC_MAGIC2;
+constexpr u32 kTextChunk    = 512;     ///< drain 的流式输出块（NR-06）
 
 constexpr const char* kLevelNames[6] = {
     "INVALID", "INFO", "NOTICE", "WARNING", "ERROR", "FATAL"
@@ -88,24 +89,24 @@ constexpr const char* kLevelNames[6] = {
 status_view g_status;          // 零初始化（禁全局构造函数，宪法 §3.4）
 bool        g_cfg_loaded = false;
 bool        g_probed     = false;
-uint8_t     g_init_uuid[16];
-uint8_t     g_panic_uuid[16];
-uint8_t     g_target_uuid[16];
+u8     g_init_uuid[16];
+u8     g_panic_uuid[16];
+u8     g_target_uuid[16];
 
 // ── M3：环 / 文件 / 游标（单线程，无锁；只有 kshell 线程使用）──────────
 DmesgRingBuffer_v2* g_ring = nullptr;   ///< 借入，不拥有
-uint64_t g_c_mileage = 0;               ///< 消费里程（下一条未落盘记录起点）
-uint64_t g_handle    = 0;               ///< 钉住的日志文件句柄；0 = 无
-uint32_t g_vol_index = 0;               ///< volume_slot 下标
+u64 g_c_mileage = 0;               ///< 消费里程（下一条未落盘记录起点）
+u64 g_handle    = 0;               ///< 钉住的日志文件句柄；0 = 无
+u32 g_vol_index = 0;               ///< volume_slot 下标
 bool     g_file_open = false;
 bool     g_file_established = false;    ///< 本 boot 已经成功建/开过一次
-uint64_t g_file_off  = 0;               ///< 文件逻辑 EOF（追加偏移）
-uint64_t g_records_written = 0;
-uint64_t g_records_dropped = 0;
-uint64_t g_records_before_ready = 0;
+u64 g_file_off  = 0;               ///< 文件逻辑 EOF（追加偏移）
+u64 g_records_written = 0;
+u64 g_records_dropped = 0;
+u64 g_records_before_ready = 0;
 
 bool     g_salt_ready = false;
-uint64_t g_salt_value = 0;
+u64 g_salt_value = 0;
 char     g_salt_text[24] = {};
 char     g_file_path[96] = {};
 char     g_text[kTextChunk];
@@ -118,10 +119,10 @@ char g_kglog_default[96] = {};
 // INIT_RING_SIZE 硬耦合且常驻占用；取证命令本就低频，按需分配更省。
 // 缓冲来源是物理页，访问一律经 PHYACC_VA(pa)。
 
-void copy_str(char* dst, uint32_t cap, const char* src)
+void copy_str(char* dst, u32 cap, const char* src)
 {
     if (dst == nullptr || cap == 0) return;
-    uint32_t i = 0;
+    u32 i = 0;
     if (src != nullptr) {
         while (i + 1 < cap && src[i] != '\0') {
             dst[i] = src[i];
@@ -134,24 +135,24 @@ void copy_str(char* dst, uint32_t cap, const char* src)
 /// 具名前缀判断（例如全部 `mount_rc_*` 收口到 sb_corrupt）。
 bool has_prefix(const char* s, const char* prefix)
 {
-    const uint32_t n = (uint32_t)strlen_in_kernel(prefix);
+    const u32 n = (u32)strlen_in_kernel(prefix);
     return strncmp_in_kernel(s, prefix, n) == 0;
 }
 
-void set_text(char* dst, uint32_t cap, const char* fmt, ...)
+void set_text(char* dst, u32 cap, const char* fmt, ...)
 {
     if (dst == nullptr || cap == 0) return;
     va_list ap;
     va_start(ap, fmt);
-    const uint64_t packed =
+    const u64 packed =
         klog::vprintkv2(fmt, ap, dst, cap);
     va_end(ap);
-    uint32_t n = (uint32_t)(packed & 0xFFFFFFFFull);
+    u32 n = (u32)(packed & 0xFFFFFFFFull);
     if (n >= cap) n = cap - 1;
     dst[n] = '\0';
 }
 
-inline uint64_t align8(uint64_t v) { return (v + 7ull) & ~7ull; }
+inline u64 align8(u64 v) { return (v + 7ull) & ~7ull; }
 
 /// 清掉一次探测可能留下的运行期字段（配置 / 环 / salt 保留）。
 void reset_runtime()
@@ -176,7 +177,7 @@ void reset_runtime()
 /// 一个键：absent 看 find_by_key，invalid 看 get_uuid（§2.7 第 2 条）。
 /// 成功时把 16 字节写进 out，文本（规范大小写）写进 text_out（可空）。
 cfg_key read_uuid_key(const blob_parser& cfg, const char* key,
-                      uint8_t out[16], char* text_out, uint32_t text_cap)
+                      u8 out[16], char* text_out, u32 text_cap)
 {
     if (text_out != nullptr && text_cap != 0) text_out[0] = '\0';
     if (cfg.find_by_key(key) == nullptr) return cfg_key::absent;
@@ -185,7 +186,7 @@ cfg_key read_uuid_key(const blob_parser& cfg, const char* key,
     if (!blob_parser::get_uuid(cfg, key, &u)) return cfg_key::invalid;
     if (uuid::is_zero(u.bytes)) return cfg_key::invalid;  // 全零 = 未配置
 
-    for (uint32_t i = 0; i < 16; ++i) out[i] = u.bytes[i];
+    for (u32 i = 0; i < 16; ++i) out[i] = u.bytes[i];
     if (text_out != nullptr && text_cap != 0) {
         char text[37];
         uuid::format_text(out, text);
@@ -221,7 +222,7 @@ void load_config()
 
 /// 守卫：目标 UUID 与 init / panic 逐一比较（16 字节，不看开关，§2.7 第 3 条）。
 /// 命中时写 conflict 并返回 true。
-bool guard_hit(const uint8_t target[16], const char* where)
+bool guard_hit(const u8 target[16], const char* where)
 {
     const bool hit_init  = (g_status.cfg.init == cfg_key::ok) &&
                            uuid::equal(target, g_init_uuid);
@@ -247,16 +248,16 @@ bool guard_hit(const uint8_t target[16], const char* where)
 void format_salt()
 {
     char t[24];
-    uint32_t n = 0;
-    uint64_t v = g_salt_value;
+    u32 n = 0;
+    u64 v = g_salt_value;
     if (v == 0) {
         t[n++] = '0';
     } else {
         char rev[24];
-        uint32_t k = 0;
+        u32 k = 0;
         const char* hex = "0123456789abcdef";
         while (v != 0 && k < sizeof(rev)) {
-            rev[k++] = hex[(uint32_t)(v & 0xF)];
+            rev[k++] = hex[(u32)(v & 0xF)];
             v >>= 4;
         }
         while (k > 0) t[n++] = rev[--k];
@@ -283,7 +284,7 @@ void ensure_salt()
     rfs::platform_time_now(&wc);
     if (wc.posix_s != 0) {
         g_salt_value = wc.posix_s * 1000000ull +
-                       (uint64_t)(wc.nanoseconds / 1000u);
+                       (u64)(wc.nanoseconds / 1000u);
     } else {
         g_salt_value = 0;
     }
@@ -291,12 +292,12 @@ void ensure_salt()
 }
 
 /// `<dir>/kshell_log_<salt>.txt`；dir == "/" 时不产生双斜杠。
-bool build_file_path(const char* dir, uint32_t cap)
+bool build_file_path(const char* dir, u32 cap)
 {
     char name[64];
     set_text(name, sizeof(name), "kshell_log_%s.txt", g_salt_text);
 
-    uint32_t n = 0;
+    u32 n = 0;
     const char* d = (dir != nullptr && dir[0] != '\0') ? dir : "/";
     while (d[n] != '\0' && n + 1 < cap) {
         g_file_path[n] = d[n];
@@ -306,7 +307,7 @@ bool build_file_path(const char* dir, uint32_t cap)
         if (n + 1 >= cap) return false;
         g_file_path[n++] = '/';
     }
-    for (uint32_t i = 0; name[i] != '\0'; ++i) {
+    for (u32 i = 0; name[i] != '\0'; ++i) {
         if (n + 1 >= cap) return false;
         g_file_path[n++] = name[i];
     }
@@ -315,11 +316,11 @@ bool build_file_path(const char* dir, uint32_t cap)
 }
 
 /// entity 没有 stat：size = lseek(cur) → lseek(end) → lseek(set, cur)。
-bool file_size(ravenfs_entity_t* fs, living_file_t f, int64_t* out)
+bool file_size(ravenfs_entity_t* fs, living_file_t f, i64* out)
 {
-    const int64_t cur = fs->lseek(f, 0, ravenfs_entity_t::seek_cur);
+    const i64 cur = fs->lseek(f, 0, ravenfs_entity_t::seek_cur);
     if (cur < 0) return false;
-    const int64_t end = fs->lseek(f, 0, ravenfs_entity_t::seek_end);
+    const i64 end = fs->lseek(f, 0, ravenfs_entity_t::seek_end);
     if (end < 0) {
         fs->lseek(f, cur, ravenfs_entity_t::seek_set);
         return false;
@@ -344,8 +345,8 @@ bool fail_io(const char* reason, const char* detail)
 struct text_out {
     ravenfs_entity_t* fs;
     living_file_t     file;
-    uint64_t          off;
-    uint32_t          n;
+    u64          off;
+    u32          n;
     bool              ok;
     char              buf[kTextChunk];
 };
@@ -353,8 +354,8 @@ struct text_out {
 void out_flush(text_out& o)
 {
     if (!o.ok || o.n == 0) return;
-    const int64_t w = o.fs->pwrite(o.file, o.buf, o.n, o.off);
-    if (w < 0 || (uint64_t)w != o.n) {
+    const i64 w = o.fs->pwrite(o.file, o.buf, o.n, o.off);
+    if (w < 0 || (u64)w != o.n) {
         o.ok = false;
         return;
     }
@@ -362,14 +363,14 @@ void out_flush(text_out& o)
     o.n = 0;
 }
 
-void out_put(text_out& o, const char* p, uint32_t n)
+void out_put(text_out& o, const char* p, u32 n)
 {
     while (o.ok && n > 0) {
         if (o.n == kTextChunk) out_flush(o);
         if (!o.ok) return;
-        const uint32_t room = kTextChunk - o.n;
-        const uint32_t take = (n < room) ? n : room;
-        for (uint32_t i = 0; i < take; ++i) o.buf[o.n++] = p[i];
+        const u32 room = kTextChunk - o.n;
+        const u32 take = (n < room) ? n : room;
+        for (u32 i = 0; i < take; ++i) o.buf[o.n++] = p[i];
         p += take;
         n -= take;
     }
@@ -379,77 +380,77 @@ void out_c(text_out& o, char c) { out_put(o, &c, 1); }
 
 void out_str(text_out& o, const char* s)
 {
-    uint32_t n = 0;
+    u32 n = 0;
     while (s[n] != '\0') ++n;
     out_put(o, s, n);
 }
 
-void out_u64(text_out& o, uint64_t v)
+void out_u64(text_out& o, u64 v)
 {
     char t[24];
-    uint32_t k = 0;
+    u32 k = 0;
     if (v == 0) t[k++] = '0';
-    while (v != 0) { t[k++] = (char)('0' + (uint32_t)(v % 10)); v /= 10; }
+    while (v != 0) { t[k++] = (char)('0' + (u32)(v % 10)); v /= 10; }
     while (k > 0) out_c(o, t[--k]);
 }
 
 /// level 名字左对齐到 7 列（与 logtext.py / ring_log_text 同口径）。
-void out_level(text_out& o, uint8_t level)
+void out_level(text_out& o, u8 level)
 {
     const char* s = (level < 6) ? kLevelNames[level] : "UNKNOWN";
-    uint32_t n = 0;
+    u32 n = 0;
     while (s[n] != '\0') ++n;
     out_put(o, s, n);
-    for (uint32_t i = n; i < 7; ++i) out_c(o, ' ');
+    for (u32 i = n; i < 7; ++i) out_c(o, ' ');
 }
 
 /// 环内一条记录（body 可能跨环尾，所以是两段）。
 struct ring_rec {
-    uint64_t next;      ///< 下一条记录的里程（= 本条 body 结束处）
-    uint32_t seq;
-    uint64_t ts_us;
-    uint8_t  level;
-    const uint8_t* b1;
-    uint32_t n1;
-    const uint8_t* b2;
-    uint32_t n2;
+    u64 next;      ///< 下一条记录的里程（= 本条 body 结束处）
+    u32 seq;
+    u64 ts_us;
+    u8  level;
+    const u8* b1;
+    u32 n1;
+    const u8* b2;
+    u32 n2;
 };
 
 /// 在里程 mile 处读一条完整记录。C 由生产者保证落在记录开头，读不到头
 /// （magic / 长度非法）即视为失步，调用方置 IO_ERROR。
-bool ring_read(uint64_t mile, ring_rec& r)
+bool ring_read(u64 mile, ring_rec& r)
 {
     if (g_ring == nullptr) return false;
     const DmesgRingBuffer_soul* soul = g_ring->get_soul();
     if (soul->buff == nullptr || soul->buffSize <= kRecHeadBytes) return false;
 
-    const uint64_t size = soul->buffSize;
-    const uint8_t* buf = static_cast<const uint8_t*>(soul->buff);
-    const uint64_t base = align8(mile);
-    const uint64_t pos = base % size;
+    const u64 size = soul->buffSize;
+    const u8* buf = static_cast<const u8*>(soul->buff);
+    const u64 base = align8(mile);
+    const u64 pos = base % size;
 
     // 生产者不会让记录头跨环尾（record_add 会先跳到下一圈圈首）。
     if (pos + kRecHeadBytes > size) return false;
 
     log_record_head_t h{};
-    uint8_t* hp = reinterpret_cast<uint8_t*>(&h);
-    for (uint32_t i = 0; i < kRecHeadBytes; ++i) hp[i] = buf[pos + i];
+    u8* hp = reinterpret_cast<u8*>(&h);
+    for (u32 i = 0; i < kRecHeadBytes; ++i) hp[i] = buf[pos + i];
 
     if (h.magic1 != kRecMagic1 || h.magic2 != kRecMagic2) return false;
     if (h.len > size - kRecHeadBytes) return false;
 
-    const uint64_t body_base = base + kRecHeadBytes;
-    const uint64_t bpos = body_base % size;
-    const uint64_t room = size - bpos;
+    const u64 body_base = base + kRecHeadBytes;
+    const u64 bpos = body_base % size;
+    const u64 room = size - bpos;
 
     r.next   = body_base + h.len;
     r.seq    = h.record_seq;
     r.ts_us  = h.ts_us;
     r.level  = h.level;
     r.b1     = buf + bpos;
-    r.n1     = (uint32_t)((h.len < room) ? h.len : room);
+    r.n1     = (u32)((h.len < room) ? h.len : room);
     r.b2     = buf;
-    r.n2     = (uint32_t)(h.len - r.n1);
+    r.n2     = (u32)(h.len - r.n1);
     return true;
 }
 
@@ -463,11 +464,11 @@ void render_rec(text_out& o, const ring_rec& r)
     out_str(o, "] ");
 
     char last = '\0';
-    for (uint32_t seg = 0; seg < 2 && o.ok; ++seg) {
-        const uint8_t* p = (seg == 0) ? r.b1 : r.b2;
-        const uint32_t n = (seg == 0) ? r.n1 : r.n2;
-        for (uint32_t i = 0; i < n && o.ok; ++i) {
-            const uint8_t c = p[i];
+    for (u32 seg = 0; seg < 2 && o.ok; ++seg) {
+        const u8* p = (seg == 0) ? r.b1 : r.b2;
+        const u32 n = (seg == 0) ? r.n1 : r.n2;
+        for (u32 i = 0; i < n && o.ok; ++i) {
+            const u8 c = p[i];
             if (c == '\r') continue;
             if (c == 0) { out_str(o, "\\0"); last = '0'; continue; }
             out_c(o, (char)c);
@@ -487,7 +488,7 @@ bool drain_now()
     }
 
     const DmesgRingBuffer_soul* soul = g_ring->get_soul();
-    const uint64_t p_end = soul->accumulate_mileage;
+    const u64 p_end = soul->accumulate_mileage;
     if (g_c_mileage >= p_end) return true;
 
     handle_slot* hs = nullptr;
@@ -528,7 +529,7 @@ bool drain_now()
 void set_default_kglog_path(char letter)
 {
     const char* dir = (g_status.dir[0] != '\0') ? g_status.dir : "/";
-    const uint32_t n = (uint32_t)strlen_in_kernel(dir);
+    const u32 n = (u32)strlen_in_kernel(dir);
     const bool slash = (n > 0 && dir[n - 1] == '/');
     set_text(g_kglog_default, sizeof(g_kglog_default),
              slash ? "%c:%skglog.bin" : "%c:%s/kglog.bin", letter, dir);
@@ -557,7 +558,7 @@ bool open_log_file(volume_slot* vs)
         return fail_io("file_open", rc_name(-f.err));
     }
 
-    int64_t size = -1;
+    i64 size = -1;
     if (!file_size(fs, f, &size)) {
         fs->close(f);
         return fail_io("file_size", "lseek");
@@ -573,14 +574,14 @@ bool open_log_file(volume_slot* vs)
         size = 0;
     }
 
-    uint32_t slot_index = 0;
+    u32 slot_index = 0;
     if (!handle_find_free_slot(&slot_index)) {
         fs->close(f);
         return fail_io("handle_table_full", "open");
     }
 
-    uint64_t h = 0;
-    if (handle_alloc(slot_index, (uint32_t)(vs->letter - 'A'), f,
+    u64 h = 0;
+    if (handle_alloc(slot_index, (u32)(vs->letter - 'A'), f,
                      g_file_path, &h) != handle_state::ok) {
         fs->close(f);
         return fail_io("handle_table_full", "open");
@@ -595,9 +596,9 @@ bool open_log_file(volume_slot* vs)
     }
 
     g_handle    = h;
-    g_vol_index = (uint32_t)(vs->letter - 'A');
+    g_vol_index = (u32)(vs->letter - 'A');
     g_file_open = true;
-    g_file_off  = (size > 0) ? (uint64_t)size : 0;
+    g_file_off  = (size > 0) ? (u64)size : 0;
 
     // 落盘起点行直接写文件（不是环记录，不占 P/C）：它是本 boot 的分界，
     // 同时把 salt / 卷 / 目录固定成可回读的元数据。
@@ -606,7 +607,7 @@ bool open_log_file(volume_slot* vs)
              "# kshell_log start salt=%s vol=%s dir=%s ts=%llu\n",
              g_salt_text, vs->uuid, g_status.dir,
              (unsigned long long)now_ts_us());
-    const int64_t n = fs->pwrite(f, line, (uint64_t)strlen_in_kernel(line),
+    const i64 n = fs->pwrite(f, line, (u64)strlen_in_kernel(line),
                                  g_file_off);
     if (n < 0) {
         handle_release(h, hold_owner::kshell_log);
@@ -617,7 +618,7 @@ bool open_log_file(volume_slot* vs)
         g_handle = 0;
         return fail_io("file_write", rc_name(-(int)n));
     }
-    g_file_off += (uint64_t)n;
+    g_file_off += (u64)n;
 
     // C = P：只记录就绪之后的原始记录（§7.1 第 4 条）。
     if (g_ring != nullptr) {
@@ -649,19 +650,19 @@ bool reopen_after_commit(volume_slot* vs)
     living_file_t f = fs->open(g_file_path);
     if (f.err < 0) return fail_io("reopen", rc_name(-f.err));
 
-    int64_t size = -1;
+    i64 size = -1;
     if (!file_size(fs, f, &size)) {
         fs->close(f);
         return fail_io("file_size", "reopen");
     }
 
-    uint32_t slot_index = 0;
+    u32 slot_index = 0;
     if (!handle_find_free_slot(&slot_index)) {
         fs->close(f);
         return fail_io("handle_table_full", "reopen");
     }
-    uint64_t h = 0;
-    if (handle_alloc(slot_index, (uint32_t)(vs->letter - 'A'), f,
+    u64 h = 0;
+    if (handle_alloc(slot_index, (u32)(vs->letter - 'A'), f,
                      g_file_path, &h) != handle_state::ok) {
         fs->close(f);
         return fail_io("handle_table_full", "reopen");
@@ -677,7 +678,7 @@ bool reopen_after_commit(volume_slot* vs)
 
     g_handle    = h;
     g_file_open = true;
-    g_file_off  = (size > 0) ? (uint64_t)size : 0;
+    g_file_off  = (size > 0) ? (u64)size : 0;
     return true;
 }
 
@@ -701,7 +702,7 @@ bool commit_file(bool reopen)
     }
 
     const living_file_t f = hs->file;
-    const uint64_t old_handle = g_handle;
+    const u64 old_handle = g_handle;
 
     // ① 先落位图 / 元数据账本（顺序不能反）。
     int rc = vs->fs->sync();
@@ -744,7 +745,7 @@ bool dump_kernel_ring_file(volume_slot* vs, const char* path, kglog_result& out)
 
     // 快照暂存大小 = 环几何。环未绑定（buffSize=0）或几何为 0 时不做分配。
     const DmesgRingBuffer_soul* soul = ring->get_soul();
-    const uint64_t need = (soul != nullptr) ? soul->buffSize : 0;
+    const u64 need = (soul != nullptr) ? soul->buffSize : 0;
     if (need == 0) {
         copy_str(out.reason, sizeof(out.reason), "no_ring");
         copy_str(out.detail, sizeof(out.detail), "buff_size");
@@ -756,7 +757,7 @@ bool dump_kernel_ring_file(volume_slot* vs, const char* path, kglog_result& out)
     struct stage_guard_t
     {
         phyaddr_t pa;
-        uint64_t  bytes;
+        u64  bytes;
         ~stage_guard_t()
         {
             if (pa != 0) {
@@ -773,7 +774,7 @@ bool dump_kernel_ring_file(volume_slot* vs, const char* path, kglog_result& out)
         return false;
     }
     stage_guard_t stage_guard{ stage_pa, need };
-    uint8_t* stage = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(PHYACC_VA(stage_pa)));
+    u8* stage = reinterpret_cast<u8*>(static_cast<uintptr_t>(PHYACC_VA(stage_pa)));
     __builtin_memset(stage, 0, need);
 
     DmesgRing_snapshot snap{};
@@ -783,7 +784,7 @@ bool dump_kernel_ring_file(volume_slot* vs, const char* path, kglog_result& out)
         return false;
     }
 
-    const uint64_t valid = snap.valid;
+    const u64 valid = snap.valid;
 
     leave_with_log_header hdr = {};
     hdr.magic         = LEAVE_WITH_LOG_MAGIC;
@@ -813,15 +814,15 @@ bool dump_kernel_ring_file(volume_slot* vs, const char* path, kglog_result& out)
     }
 
     // 头 + 快照正文（两段 pwrite；正文 <= 快照的有效前缀）。
-    uint64_t off = 0;
-    const struct { const uint8_t* p; uint64_t n; } segs[2] = {
-        { reinterpret_cast<const uint8_t*>(&hdr), sizeof(hdr) },
+    u64 off = 0;
+    const struct { const u8* p; u64 n; } segs[2] = {
+        { reinterpret_cast<const u8*>(&hdr), sizeof(hdr) },
         { stage, valid },
     };
-    for (uint32_t i = 0; i < 2; ++i) {
+    for (u32 i = 0; i < 2; ++i) {
         if (segs[i].n == 0) continue;
-        const int64_t w = vs->fs->pwrite(f, segs[i].p, segs[i].n, off);
-        if (w < 0 || (uint64_t)w != segs[i].n) {
+        const i64 w = vs->fs->pwrite(f, segs[i].p, segs[i].n, off);
+        if (w < 0 || (u64)w != segs[i].n) {
             vs->fs->close(f);
             copy_str(out.reason, sizeof(out.reason), "pwrite");
             copy_str(out.detail, sizeof(out.detail),
@@ -852,7 +853,7 @@ void finish_mount(const volume_slot& slot, bool we_mounted)
     g_status.letter = slot.letter;
 
     // 第二道闸：以实际 SB UUID 复查 init / panic（§2.7 第 5 条）。
-    uint8_t actual[16];
+    u8 actual[16];
     if (!uuid::parse_text(slot.uuid, actual)) {
         g_status.state = log_state::mount_failed;
         copy_str(g_status.reason, sizeof(g_status.reason), "sb_corrupt");
@@ -904,13 +905,13 @@ void finish_mount(const volume_slot& slot, bool we_mounted)
 
 /// 从"已挂载卷表"里按 UUID 认领一个槽（`mount_uuid` 报 already_mounted 时）。
 /// 只读扫描，不复制设备枚举逻辑（KR-23）。
-const volume_slot* adopt_by_uuid(const uint8_t want[16])
+const volume_slot* adopt_by_uuid(const u8 want[16])
 {
     const volume_slot* table = slot_table();
-    for (uint32_t i = 0; i < kSlotCount; ++i) {
+    for (u32 i = 0; i < kSlotCount; ++i) {
         const volume_slot& s = table[i];
         if (s.state != vol_state::mounted || s.fs == nullptr) continue;
-        uint8_t raw[16];
+        u8 raw[16];
         if (!uuid::parse_text(s.uuid, raw)) continue;
         if (uuid::equal(raw, want)) return &s;
     }
@@ -1149,21 +1150,21 @@ const status_view& status()
     return g_status;
 }
 
-bool target_uuid(uint8_t out[16])
+bool target_uuid(u8 out[16])
 {
     if (out == nullptr) return false;
     load_config();
     if (g_status.cfg.target != cfg_key::ok) return false;
-    for (uint32_t i = 0; i < 16; ++i) out[i] = g_target_uuid[i];
+    for (u32 i = 0; i < 16; ++i) out[i] = g_target_uuid[i];
     return true;
 }
 
-bool panic_target_uuid(uint8_t out[16])
+bool panic_target_uuid(u8 out[16])
 {
     if (out == nullptr) return false;
     load_config();
     if (g_status.cfg.panic != cfg_key::ok) return false;
-    for (uint32_t i = 0; i < 16; ++i) out[i] = g_panic_uuid[i];
+    for (u32 i = 0; i < 16; ++i) out[i] = g_panic_uuid[i];
     return true;
 }
 
@@ -1223,7 +1224,7 @@ flush_result flush_now()
 //   ② 失败即返回 false，**不重试、不改状态机**（panic 现场不是修日志的地方）；
 //   ③ 由 panic_v2 在「世界已经安静、尚未跳蹦床」那一刻调用一次。
 // ════════════════════════════════════════════════════════════════════
-extern "C" bool rfs_log_panic_flush_best_effort(uint64_t* out_bytes)
+extern "C" bool rfs_log_panic_flush_best_effort(u64* out_bytes)
 {
     if (out_bytes != nullptr) *out_bytes = 0;
     if (__atomic_load_n(&g_log_path_busy, __ATOMIC_RELAXED) != 0) return false;
@@ -1356,7 +1357,7 @@ void rfs_log_boot_probe()
     rfs_log::boot_probe();
 }
 
-int rfs_log_ring_guard(uint32_t body_len)
+int rfs_log_ring_guard(u32 body_len)
 {
     using namespace rfs_log;
 
@@ -1373,12 +1374,12 @@ int rfs_log_ring_guard(uint32_t body_len)
     }
 
     const DmesgRingBuffer_soul* soul = g_ring->get_soul();
-    const uint64_t size = soul->buffSize;
+    const u64 size = soul->buffSize;
     if (size == 0) return 1;
 
-    const uint64_t p = soul->accumulate_mileage;
-    const uint64_t span = (align8(p) - p) + kRecHeadBytes + body_len;
-    const uint64_t used = (p > g_c_mileage) ? (p - g_c_mileage) : 0;
+    const u64 p = soul->accumulate_mileage;
+    const u64 span = (align8(p) - p) + kRecHeadBytes + body_len;
+    const u64 used = (p > g_c_mileage) ? (p - g_c_mileage) : 0;
 
     if (used + span <= size) return 1;
 
@@ -1395,8 +1396,8 @@ int rfs_log_ring_guard(uint32_t body_len)
         ++g_records_dropped;
         return 0;
     }
-    const uint64_t p2 = soul->accumulate_mileage;
-    const uint64_t used2 = (p2 > g_c_mileage) ? (p2 - g_c_mileage) : 0;
+    const u64 p2 = soul->accumulate_mileage;
+    const u64 used2 = (p2 > g_c_mileage) ? (p2 - g_c_mileage) : 0;
     if (used2 + span > size) {
         // 单条记录比整环还大：P3 要求生产端拆分；这里拒绝并显式报错。
         fail_io("record_too_large", "ring_guard");

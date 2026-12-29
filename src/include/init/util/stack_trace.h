@@ -16,11 +16,11 @@
  *     （abi/ksym_file.h），init 地址不在其中，phase 3b 也不再 bind。
  *     要恢复符号化，按 v2 重新实现。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 
 namespace init_trace {
 
 // 从 rbp 起回溯并逐个 init_printk。culprit_rip 只用于首行标注肇事地址。
-void dump(uint64_t rbp, uint64_t culprit_rip);
+void dump(u64 rbp, u64 culprit_rip);
 
 }  // namespace init_trace

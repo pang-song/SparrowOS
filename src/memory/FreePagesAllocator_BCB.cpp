@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "memory/FreePagesAllocator.h"
 #include "memory/all_pages_arr.h"
 #include "memory/page_frame_state_mgr.h"
@@ -26,11 +27,11 @@ bool FreePagesAllocator::BuddyControlBlock::is_addr_belong_to_this_BCB_no_lock(p
 // size_to_order
 // ================================================================
 
-uint8_t FreePagesAllocator::BuddyControlBlock::size_to_order(uint64_t size)
+u8 FreePagesAllocator::BuddyControlBlock::size_to_order(u64 size)
 {
     if (size == 0) return 0;
-    uint64_t numof_4kbpgs = (size + _4KB_PAGESIZE - 1) / _4KB_PAGESIZE;
-    auto next_pow2 = [](uint64_t n) -> uint64_t {
+    u64 numof_4kbpgs = (size + _4KB_PAGESIZE - 1) / _4KB_PAGESIZE;
+    auto next_pow2 = [](u64 n) -> u64 {
         n--; n |= n >> 1; n |= n >> 2; n |= n >> 4; n |= n >> 8; n |= n >> 16; n |= n >> 32; n++;
         return n;
     };
@@ -41,26 +42,26 @@ uint8_t FreePagesAllocator::BuddyControlBlock::size_to_order(uint64_t size)
 // 缓存: 单 hint/order, 用 is_free 低成本验证
 // ================================================================
 
-void FreePagesAllocator::BuddyControlBlock::cache_insert(uint8_t order, uint64_t idx)
+void FreePagesAllocator::BuddyControlBlock::cache_insert(u8 order, u64 idx)
 {
     if (order >= DESINGED_MAX_SUPPORT_ORDER) return;
     // 单 hint: 直接覆盖旧条目（最近释放原则）
-    for (uint8_t i = 0; i < PER_ORDER_CACHE_SUGGEST_COUNT; ++i) {
+    for (u8 i = 0; i < PER_ORDER_CACHE_SUGGEST_COUNT; ++i) {
         if (suggest_order_free_page_index[order][i] == INVALID_INBCB_INDEX) {
             suggest_order_free_page_index[order][i] = idx;
             return;
         }
     }
-    uint8_t& cursor = suggest_order_cache_cursor[order];
+    u8& cursor = suggest_order_cache_cursor[order];
     suggest_order_free_page_index[order][cursor] = idx;
     cursor = (cursor + 1) % PER_ORDER_CACHE_SUGGEST_COUNT;
 }
 
-bool FreePagesAllocator::BuddyControlBlock::cache_pick(uint8_t order, uint64_t& out_idx)
+bool FreePagesAllocator::BuddyControlBlock::cache_pick(u8 order, u64& out_idx)
 {
     if (order >= DESINGED_MAX_SUPPORT_ORDER) return false;
-    for (uint8_t i = 0; i < PER_ORDER_CACHE_SUGGEST_COUNT; ++i) {
-        uint64_t idx = suggest_order_free_page_index[order][i];
+    for (u8 i = 0; i < PER_ORDER_CACHE_SUGGEST_COUNT; ++i) {
+        u64 idx = suggest_order_free_page_index[order][i];
         if (idx == INVALID_INBCB_INDEX) continue;
         // 快速验证：检查 (order,idx) 在底座中是否仍为 FREE
         if (!fnd.is_free(order, idx)) {
@@ -81,14 +82,14 @@ bool FreePagesAllocator::BuddyControlBlock::cache_pick(uint8_t order, uint64_t& 
 // can_alloc
 // ================================================================
 
-bool FreePagesAllocator::BuddyControlBlock::can_alloc(uint8_t order)
+bool FreePagesAllocator::BuddyControlBlock::can_alloc(u8 order)
 {
     // 状态自适应：幼年态只有 free_count[0] 有意义（所需页数 = 1<<order）；
     // 成年态按 per-order 检查（允许从高阶分裂）
     if (fnd.is_juvenile()) {
         return fnd.get_free_count(0) >= (1ull << order);
     }
-    for (uint8_t o = order; o <= max_supprt_order; o++) {
+    for (u8 o = order; o <= max_supprt_order; o++) {
         if (fnd.order_exist_check(o)) return true;
     }
     return false;
@@ -108,20 +109,20 @@ namespace {
 
 static_assert(sizeof(page) == 1, "pages_arr 必须是 1B/页，批量打包以此为前提");
 
-inline uint64_t pack_eight_page_states(uint64_t v)
+inline u64 pack_eight_page_states(u64 v)
 {
     if (v == 0) return 0xFFull;
-    const uint64_t t = (v & 0x7F7F7F7F7F7F7F7FULL) + 0x7F7F7F7F7F7F7F7FULL;
-    const uint64_t z = ~(t | v | 0x7F7F7F7F7F7F7F7FULL) & 0x8080808080808080ULL;
+    const u64 t = (v & 0x7F7F7F7F7F7F7F7FULL) + 0x7F7F7F7F7F7F7F7FULL;
+    const u64 z = ~(t | v | 0x7F7F7F7F7F7F7F7FULL) & 0x8080808080808080ULL;
     return ((z >> 7) * 0x0102040810204080ULL) >> 56;
 }
 
 // 64 页状态 → 一个叶位图字（bit i = 第 i 页 free）
-inline uint64_t pack_leaf_word(const page* pages)
+inline u64 pack_leaf_word(const page* pages)
 {
-    uint64_t word = 0;
-    for (uint64_t g = 0; g < 8; ++g) {
-        uint64_t v;
+    u64 word = 0;
+    for (u64 g = 0; g < 8; ++g) {
+        u64 v;
         __builtin_memcpy(&v, pages + (g << 3), sizeof v);   // 1B/页 × 8 页
         word |= pack_eight_page_states(v) << (g << 3);
     }
@@ -134,7 +135,7 @@ inline uint64_t pack_leaf_word(const page* pages)
 // 构造
 // ================================================================
 
-FreePagesAllocator::BuddyControlBlock::BuddyControlBlock(phyaddr_t base,vaddr_t bitmap_vbase, uint8_t max_support_order)
+FreePagesAllocator::BuddyControlBlock::BuddyControlBlock(phyaddr_t base,vaddr_t bitmap_vbase, u8 max_support_order)
 {
     this->max_supprt_order = max_support_order;
     this->base = base;
@@ -143,18 +144,18 @@ FreePagesAllocator::BuddyControlBlock::BuddyControlBlock(phyaddr_t base,vaddr_t 
     // 之后整块叶子位图都在这条连续 VA 上批量读，不再逐页做区间二分。
     page_frame_state_mgr::region_desc_t region;
     const bool region_ok = (page_frame_state_mgr::region_of(base, &region) == 0);
-    const uint64_t region_off_pages = region_ok ? ((base - region.base) >> 12) : 0;
+    const u64 region_off_pages = region_ok ? ((base - region.base) >> 12) : 0;
 
     // 计算本 BCB 页基址在 page_frame_state_mgr::pages_arr 中的条目下标
     // （alloc/free 据此用 idx_base_* 直写账本）。失败置 INVALID，alloc/free 会拒绝。
     {
-        uint64_t bidx = INVALID_INBCB_INDEX;
+        u64 bidx = INVALID_INBCB_INDEX;
         if (region_ok && region_off_pages < region.numof4kbpgs)
             bidx = region.baseidx_in_memmap + region_off_pages;
         this->pages_arr_base_idx = bidx;
     }
-    for (uint8_t i = 0; i < DESINGED_MAX_SUPPORT_ORDER; i++) {
-        for (uint8_t j = 0; j < PER_ORDER_CACHE_SUGGEST_COUNT; j++)
+    for (u8 i = 0; i < DESINGED_MAX_SUPPORT_ORDER; i++) {
+        for (u8 j = 0; j < PER_ORDER_CACHE_SUGGEST_COUNT; j++)
             suggest_order_free_page_index[i][j] = INVALID_INBCB_INDEX;
         suggest_order_cache_cursor[i] = 0;
     }
@@ -177,9 +178,9 @@ FreePagesAllocator::BuddyControlBlock::BuddyControlBlock(phyaddr_t base,vaddr_t 
     //     把整个非叶半区归零。叶区被啃洞（0）时，若残留父节点 1，折叠后会
     //     出现"父=1 而子=0"的结构性矛盾——所以半区清零是折叠的前置条件。
     {
-        const uint64_t leaf_cnt      = 1ull << max_support_order;
-        const uint64_t leaf_bit_base = 1ull << max_support_order;
-        uint64_t* const words        = reinterpret_cast<uint64_t*>(bitmap_vbase);
+        const u64 leaf_cnt      = 1ull << max_support_order;
+        const u64 leaf_bit_base = 1ull << max_support_order;
+        u64* const words        = reinterpret_cast<u64*>(bitmap_vbase);
 
         // BCB 计划块由 Init 从某个区间内部切出，正常情况下整块落在同一区间内。
         // 覆盖校验失败才退回旧的逐页 state_query 路径（防御，正常不触发）。
@@ -189,17 +190,17 @@ FreePagesAllocator::BuddyControlBlock::BuddyControlBlock(phyaddr_t base,vaddr_t 
 
         if (max_support_order >= 6) {
             // 叶区起点 2^N 是 64 的整数倍（N>=6），可整字覆盖写。
-            const uint64_t leaf_word_base = leaf_bit_base >> 6;
-            const uint64_t leaf_word_cnt  = leaf_cnt >> 6;
+            const u64 leaf_word_base = leaf_bit_base >> 6;
+            const u64 leaf_word_cnt  = leaf_cnt >> 6;
             if (region_covers) {
                 const page* src = region.pages + region_off_pages;
-                for (uint64_t w = 0; w < leaf_word_cnt; ++w)
+                for (u64 w = 0; w < leaf_word_cnt; ++w)
                     words[leaf_word_base + w] = pack_leaf_word(src + (w << 6));
             } else {
-                for (uint64_t w = 0; w < leaf_word_cnt; ++w) {
-                    uint64_t word = 0;
-                    const uint64_t page_base = w << 6;   // 本字第 0 页在本 BCB 内的页偏移
-                    for (uint64_t b = 0; b < 64; ++b) {
+                for (u64 w = 0; w < leaf_word_cnt; ++w) {
+                    u64 word = 0;
+                    const u64 page_base = w << 6;   // 本字第 0 页在本 BCB 内的页偏移
+                    for (u64 b = 0; b < 64; ++b) {
                         const phyaddr_t page = base + ((page_base + b) << 12);
                         page_state_t st;
                         const bool is_free = (page_frame_state_mgr::state_query(page, &st) == 0)
@@ -213,15 +214,15 @@ FreePagesAllocator::BuddyControlBlock::BuddyControlBlock(phyaddr_t base,vaddr_t 
         } else {
             // 兼容路径：N<6 时叶区不足一字，逐位清 + 置。当前 FPA 只构造
             // order>=min_bcb_order(10) 的 BCB，这里仅为类契约完整保留。
-            for (uint64_t b = leaf_bit_base; b < leaf_bit_base + leaf_cnt; b++)
+            for (u64 b = leaf_bit_base; b < leaf_bit_base + leaf_cnt; b++)
                 words[b >> 6] &= ~(1ull << (b & 63));
-            for (uint64_t i = 0; i < leaf_cnt; i++) {
+            for (u64 i = 0; i < leaf_cnt; i++) {
                 const phyaddr_t page = base + (i << 12);
                 page_state_t st;
                 const bool is_free = (page_frame_state_mgr::state_query(page, &st) == 0)
                                   && (st == page_state_t::free);
                 if (is_free) {
-                    const uint64_t bit = leaf_bit_base + i;
+                    const u64 bit = leaf_bit_base + i;
                     words[bit >> 6] |= (1ull << (bit & 63));
                 }
             }
@@ -243,7 +244,7 @@ FreePagesAllocator::BuddyControlBlock::BuddyControlBlock()
 // ================================================================
 
 int FreePagesAllocator::BuddyControlBlock::allocate_buddy_way(
-    uint64_t size, phyaddr_t* out_base, uint8_t align_log2)
+    u64 size, phyaddr_t* out_base, u8 align_log2)
 {
     if (out_base == nullptr) return -EINVAL;
     *out_base = 0;
@@ -254,8 +255,8 @@ int FreePagesAllocator::BuddyControlBlock::allocate_buddy_way(
         return -EINVAL;
     }
 
-    uint8_t order = size_to_order(size);
-    uint8_t align_order = align_log2 > 12 ? align_log2 - 12 : 0;
+    u8 order = size_to_order(size);
+    u8 align_order = align_log2 > 12 ? align_log2 - 12 : 0;
     order = order > align_order ? order : align_order;
 
     if (order > max_supprt_order || align_order > max_supprt_order) {
@@ -263,13 +264,13 @@ int FreePagesAllocator::BuddyControlBlock::allocate_buddy_way(
     }
 
     // ── Phase 1: 试缓存 (从低到高扫 orders, is_free 低成本验证) ──
-    for (uint8_t i = order; i <= max_supprt_order; i++) {
-        uint64_t cached_offset = INVALID_INBCB_INDEX;
+    for (u8 i = order; i <= max_supprt_order; i++) {
+        u64 cached_offset = INVALID_INBCB_INDEX;
         if (!cache_pick(i, cached_offset))
             continue;
 
         // 缓存命中（cache_pick 已通过 is_free 验证有效）
-        uint64_t final_offset = cached_offset;
+        u64 final_offset = cached_offset;
         if (i > order) {
             int rc = fnd.split(i, cached_offset, order);
             if (rc < 0)
@@ -290,8 +291,8 @@ int FreePagesAllocator::BuddyControlBlock::allocate_buddy_way(
     statistics.suggest_miss[order]++;
     statistics.scan_count++;
 
-    uint8_t base_order = order;
-    uint64_t offset = 0;
+    u8 base_order = order;
+    u64 offset = 0;
     int rc = fnd.find_candidate(base_order, offset);
     if (rc < 0) {
         statistics.alloc_times_fail++;
@@ -307,8 +308,8 @@ int FreePagesAllocator::BuddyControlBlock::allocate_buddy_way(
         }
 
         // 缓存各级右兄弟
-        uint64_t so = offset;
-        for (uint8_t o = base_order; o > order + 1; o--) {
+        u64 so = offset;
+        for (u8 o = base_order; o > order + 1; o--) {
             cache_insert(o - 1, so * 2 + 1);
             so = so * 2;
         }
@@ -336,7 +337,7 @@ int FreePagesAllocator::BuddyControlBlock::allocate_buddy_way(
 // free_buddy_way
 // ================================================================
 
-int FreePagesAllocator::BuddyControlBlock::free_buddy_way(phyaddr_t addr, uint64_t size)
+int FreePagesAllocator::BuddyControlBlock::free_buddy_way(phyaddr_t addr, u64 size)
 {
     if (size == 0 || (addr & 0xFFF) != 0 || (size & 0xFFF) != 0)
         return -EINVAL;
@@ -350,16 +351,16 @@ int FreePagesAllocator::BuddyControlBlock::free_buddy_way(phyaddr_t addr, uint64
         return -EINVAL;
     }
 
-    uint8_t order = size_to_order(size);
+    u8 order = size_to_order(size);
     if (order > max_supprt_order) return -ERANGE;
-    uint64_t offset = (addr - this->base) >> (order + 12);
+    u64 offset = (addr - this->base) >> (order + 12);
 
     int final_order = fnd.order_return(order, offset);
     if (final_order < 0)
         return final_order;
 
     // 缓存折叠后的最终块（原始 offset 可能已折叠到更高 order）
-    uint64_t coalesced_offset = offset >> (final_order - order);
+    u64 coalesced_offset = offset >> (final_order - order);
     cache_insert(final_order, coalesced_offset);
 
     statistics.free_times_success++;
@@ -375,26 +376,26 @@ int FreePagesAllocator::BuddyControlBlock::free_buddy_way(phyaddr_t addr, uint64
 
 namespace {
 
-inline uint8_t range_floor_log2_u64(uint64_t v)
+inline u8 range_floor_log2_u64(u64 v)
 {
-    return static_cast<uint8_t>(63 - __builtin_clzll(v));
+    return static_cast<u8>(63 - __builtin_clzll(v));
 }
 
 /* 在 BCB 相对页偏移 [page_off, page_off+pages) 上按「当前页对齐与剩余页数
  * 取最大 k」做规范分解；对每块调用 pred(k, block_offset)（返回 false 表示
  * 校验失败）。返回 false 即某块校验失败。 */
 template <typename Pred>
-bool walk_aligned_blocks(uint64_t page_off, uint64_t pages, uint8_t max_order,
+bool walk_aligned_blocks(u64 page_off, u64 pages, u8 max_order,
                          Pred pred)
 {
-    uint64_t p = page_off;
-    uint64_t rem = pages;
+    u64 p = page_off;
+    u64 rem = pages;
     while (rem > 0) {
-        const uint64_t align_sz =
+        const u64 align_sz =
             (p == 0) ? (1ull << max_order) : (p & (~p + 1ull));
-        const uint64_t rem_sz = 1ull << range_floor_log2_u64(rem);
-        const uint64_t sz = (align_sz < rem_sz) ? align_sz : rem_sz;
-        const uint8_t k = range_floor_log2_u64(sz);
+        const u64 rem_sz = 1ull << range_floor_log2_u64(rem);
+        const u64 sz = (align_sz < rem_sz) ? align_sz : rem_sz;
+        const u8 k = range_floor_log2_u64(sz);
         if (!pred(k, p >> k)) return false;
         p += sz;
         rem -= sz;
@@ -405,24 +406,24 @@ bool walk_aligned_blocks(uint64_t page_off, uint64_t pages, uint8_t max_order,
 }  // namespace
 
 bool FreePagesAllocator::BuddyControlBlock::range_all_occupied_no_lock(
-    phyaddr_t addr, uint64_t size) const
+    phyaddr_t addr, u64 size) const
 {
     if (size == 0 || (addr & 0xFFF) != 0 || (size & 0xFFF) != 0)
         return false;
     if (addr < base) return false;
-    const uint64_t total_span = 1ull << (max_supprt_order + 12);
+    const u64 total_span = 1ull << (max_supprt_order + 12);
     if (addr - base >= total_span) return false;
     if (size > total_span - (addr - base)) return false;
-    const uint64_t page_off = (addr - base) >> 12;
-    const uint64_t pages = size >> 12;
+    const u64 page_off = (addr - base) >> 12;
+    const u64 pages = size >> 12;
     return walk_aligned_blocks(page_off, pages, max_supprt_order,
-        [this](uint8_t k, uint64_t offset) {
+        [this](u8 k, u64 offset) {
             return fnd.can_return_block(k, offset);
         });
 }
 
 int FreePagesAllocator::BuddyControlBlock::free_range_pages(
-    phyaddr_t addr, uint64_t size)
+    phyaddr_t addr, u64 size)
 {
     if (size == 0 || (addr & 0xFFF) != 0 || (size & 0xFFF) != 0)
         return -EINVAL;
@@ -434,12 +435,12 @@ int FreePagesAllocator::BuddyControlBlock::free_range_pages(
         return -EINVAL;
     }
 
-    const uint64_t page_off = (addr - base) >> 12;
-    const uint64_t pages = size >> 12;
+    const u64 page_off = (addr - base) >> 12;
+    const u64 pages = size >> 12;
 
     // 先全量校验：任一分解块不满足「全占用」即失败，位图一字不改。
     if (!walk_aligned_blocks(page_off, pages, max_supprt_order,
-            [this](uint8_t k, uint64_t offset) {
+            [this](u8 k, u64 offset) {
                 return fnd.can_return_block(k, offset);
             })) {
         return -EINVAL;
@@ -448,15 +449,15 @@ int FreePagesAllocator::BuddyControlBlock::free_range_pages(
     // 再逐块归还：规范分解块互不为祖先；order_return 内部按 V5 规范折叠。
     bool ok = true;
     walk_aligned_blocks(page_off, pages, max_supprt_order,
-        [&](uint8_t k, uint64_t offset) -> bool {
+        [&](u8 k, u64 offset) -> bool {
             const int final_order = fnd.order_return(k, offset);
             if (final_order < 0) {
                 ok = false;
                 return false;
             }
             // 折叠后的整块（页偏移 offset<<k 向右折叠）作为 cache hint。
-            const uint64_t block_page = offset << k;
-            cache_insert(static_cast<uint8_t>(final_order), block_page >> final_order);
+            const u64 block_page = offset << k;
+            cache_insert(static_cast<u8>(final_order), block_page >> final_order);
             return true;
         });
     if (!ok) {
@@ -492,8 +493,8 @@ bool FreePagesAllocator::BuddyControlBlock::is_addr_belong_to_this_BCB(phyaddr_t
 // ================================================================
 
 phyaddr_t FreePagesAllocator::BuddyControlBlock::get_base() { return this->base; }
-uint8_t FreePagesAllocator::BuddyControlBlock::get_order() { return this->max_supprt_order; }
-uint8_t FreePagesAllocator::BuddyControlBlock::get_max_order() { return this->max_supprt_order; }
+u8 FreePagesAllocator::BuddyControlBlock::get_order() { return this->max_supprt_order; }
+u8 FreePagesAllocator::BuddyControlBlock::get_max_order() { return this->max_supprt_order; }
 bool FreePagesAllocator::BuddyControlBlock::is_bcb_avaliable() { return true; }
 
 // 本 BCB 的空闲字节数：各阶 free_count 乘以该阶的块大小（4096 << order）。
@@ -505,11 +506,11 @@ bool FreePagesAllocator::BuddyControlBlock::is_bcb_avaliable() { return true; }
 //   一个还没被 split 过的 BCB 在 order < max_order 上全是 0。写成 < 会让
 //   这类 BCB 报 0 字节 —— 真机首测正是这样：31.6 GiB 里只数到 506 MiB
 //   （只有被内核/位图切过的那几个低地址 BCB 算数），25% 水位线当场误判。
-uint64_t FreePagesAllocator::BuddyControlBlock::free_bytes() const
+u64 FreePagesAllocator::BuddyControlBlock::free_bytes() const
 {
-    uint64_t bytes = 0;
-    const uint8_t top = fnd.get_max_order();
-    for (uint8_t o = 0; o <= top; ++o)
+    u64 bytes = 0;
+    const u8 top = fnd.get_max_order();
+    for (u8 o = 0; o <= top; ++o)
         bytes += fnd.get_free_count(o) << (12 + o);
     return bytes;
 }
@@ -521,17 +522,17 @@ uint64_t FreePagesAllocator::BuddyControlBlock::free_bytes() const
 void FreePagesAllocator::BuddyControlBlock::print_basic_info_no_lock()
 {
     pr_info("BCB base=0x%llx max_order=%u\n",
-            (unsigned long long)(uintptr_t)(void*)(uint64_t)base,
-            (uint32_t)max_supprt_order);
+            (unsigned long long)(uintptr_t)(void*)(u64)base,
+            (u32)max_supprt_order);
 }
 
 void FreePagesAllocator::BuddyControlBlock::print_bitmap_info_no_lock() {}
 void FreePagesAllocator::BuddyControlBlock::print_basic_info()  { print_basic_info_no_lock(); }
 void FreePagesAllocator::BuddyControlBlock::print_bitmap_info() {}
-void FreePagesAllocator::BuddyControlBlock::print_bitmap_order_info_compress_no_lock(uint8_t) {}
-void FreePagesAllocator::BuddyControlBlock::print_bitmap_order_interval_compress_no_lock(uint8_t, uint64_t, uint64_t) {}
-void FreePagesAllocator::BuddyControlBlock::print_bitmap_order_info_compress(uint8_t o) { print_bitmap_order_info_compress_no_lock(o); }
-void FreePagesAllocator::BuddyControlBlock::print_bitmap_order_interval_compress(uint8_t o, uint64_t b, uint64_t l) { print_bitmap_order_interval_compress_no_lock(o, b, l); }
+void FreePagesAllocator::BuddyControlBlock::print_bitmap_order_info_compress_no_lock(u8) {}
+void FreePagesAllocator::BuddyControlBlock::print_bitmap_order_interval_compress_no_lock(u8, u64, u64) {}
+void FreePagesAllocator::BuddyControlBlock::print_bitmap_order_info_compress(u8 o) { print_bitmap_order_info_compress_no_lock(o); }
+void FreePagesAllocator::BuddyControlBlock::print_bitmap_order_interval_compress(u8 o, u64 b, u64 l) { print_bitmap_order_interval_compress_no_lock(o, b, l); }
 void FreePagesAllocator::BuddyControlBlock::print_all_statistics()
 {
     pr_info("  alloc_ok=%llu alloc_fail=%llu free_ok=%llu scan=%llu split=%llu\n",

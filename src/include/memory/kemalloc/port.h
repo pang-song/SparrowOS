@@ -18,7 +18,7 @@
 // 语义，不负责 irq。
 
 #include <stddef.h>
-#include <stdint.h>
+#include "abi/base_types.h"
 
 namespace kemalloc {
 namespace os {
@@ -38,11 +38,11 @@ bool lock_try_acquire(lock_t& lock);
 // 分配 `bytes` 字节、至少 `align_log2` 对齐的页块；失败返回 nullptr。
 // 成功返回的块必须原样传给 free_pages(base, bytes)。
 // 地址 -> slab/extent 的映射由核心 pagemap 维护，移植层不再做地址登记。
-void* alloc_pages(size_t bytes, uint8_t align_log2);
+void* alloc_pages(size_t bytes, u8 align_log2);
 void free_pages(void* base, size_t bytes);
 
 // 单调时钟（微秒）。
-uint64_t now_us();
+u64 now_us();
 
 // 线程（sweeper 用）。
 //   宿主：pthread_create（out 非空时可 join，否则 detached）。
@@ -59,20 +59,20 @@ struct event_t {
     alignas(8) unsigned char storage[128];
 };
 void event_init(event_t& ev);
-uint64_t event_seq(event_t& ev);
-void event_wait(event_t& ev, uint64_t seen);  // 阻塞直到 seq != seen
+u64 event_seq(event_t& ev);
+void event_wait(event_t& ev, u64 seen);  // 阻塞直到 seq != seen
 void event_wake(event_t& ev);
 
 // 睡眠原语仅保留给宿主/测试辅助；sweeper 不再使用周期 sleep。
-void sleep_us(uint64_t us);
+void sleep_us(u64 us);
 
 // 当前执行流的 cpu id。宿主侧是线程固定 slot（见 wbs §1.2）。
-uint32_t cpu_id();
+u32 cpu_id();
 
 // 关中断并返回旧状态令牌；irq_restore 还原。宿主用线程本地假 IF 模拟
 // （只为单测可观测嵌套语义；不真正屏蔽信号，约定测试不发信号）。
-uint64_t irq_save();
-void irq_restore(uint64_t token);
+u64 irq_save();
+void irq_restore(u64 token);
 // 当前执行流的「关中断」状态（诊断/单测用）。
 bool irq_disabled();
 

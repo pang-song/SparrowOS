@@ -27,6 +27,7 @@
  * 锁内只翻谓词/取走 task*，出锁后才 `bq_flush_pending()`。
  */
 
+#include "abi/base_types.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_device_v1.hpp"
 
 #include "Scheduler/bq_system.h"                     // blocked_tasks_clamps_t
@@ -67,8 +68,8 @@ inline void tx_store_fence()
  * 隔离区：offline 的回读不通过时，把 TSAD 指到这里再释放原环。
  * 页对齐 + 4096 B（256 × 16），全零 —— 环里没有可执行项。
  */
-alignas(4096) uint8_t g_isolated_ring[4096];
-uint64_t g_isolated_ring_pa = 0;
+alignas(4096) u8 g_isolated_ring[4096];
+u64 g_isolated_ring_pa = 0;
 
 bool isolated_ring_pa(phyaddr_t* out)
 {
@@ -106,7 +107,7 @@ bool isolated_ring_pa(phyaddr_t* out)
 loc_code_t r8169_device_v1_t::hw_start_8168h_1()
 {
     // ① EPHY 表（Linux e_info_8168h_1）：每项读-改-写。
-    struct ephy_fixup { uint32_t reg; uint16_t mask; uint16_t bits; };
+    struct ephy_fixup { u32 reg; u16 mask; u16 bits; };
     static constexpr ephy_fixup kEphy[] = {
         {0x1e, 0x0800, 0x0001},
         {0x1d, 0x0000, 0x0800},
@@ -116,10 +117,10 @@ loc_code_t r8169_device_v1_t::hw_start_8168h_1()
         {0x01, 0xffff, 0x068b},
     };
     for (const ephy_fixup& e : kEphy) {
-        uint16_t v = 0;
+        u16 v = 0;
         if (!ephy_read(e.reg, &v))
             return SRC_LOC();
-        if (!ephy_write(e.reg, static_cast<uint16_t>((v & ~e.mask) | e.bits)))
+        if (!ephy_write(e.reg, static_cast<u16>((v & ~e.mask) | e.bits)))
             return SRC_LOC();
     }
 
@@ -153,27 +154,27 @@ loc_code_t r8169_device_v1_t::hw_start_8168h_1()
         return SRC_LOC();
 
     // ⑤ DLLPR / MISC_1：关 PFM 与 10M 省电（Linux 逐位清）。
-    write_reg8(regs::DLLPR, static_cast<uint8_t>(
+    write_reg8(regs::DLLPR, static_cast<u8>(
         read_reg8(regs::DLLPR) & ~rbits::PFM_EN));
-    write_reg8(regs::MISC_1, static_cast<uint8_t>(
+    write_reg8(regs::MISC_1, static_cast<u8>(
         read_reg8(regs::MISC_1) & ~rbits::PFM_D3COLD_EN));
-    write_reg8(regs::DLLPR, static_cast<uint8_t>(
+    write_reg8(regs::DLLPR, static_cast<u8>(
         read_reg8(regs::DLLPR) & ~rbits::TX_10M_PS_EN));
 
     // ⑥ 关 RXDV gate（Linux rtl_disable_rxdvgate，MISC 是 32 位）。
     write_reg(regs::MISC, read_reg(regs::MISC) & ~rbits::RXDV_GATED_EN);
 
     // ⑦ PCIe L2/L3 状态保护（Linux rtl_pcie_state_l2l3_disable）。
-    write_reg8(regs::Config3, static_cast<uint8_t>(
+    write_reg8(regs::Config3, static_cast<u8>(
         read_reg8(regs::Config3) & ~rbits::Rdy_to_L23));
 
     // ⑧ rg_saw_cnt 换算 1 ms 分频（Linux：page 0x0c42 reg 0x13 低 14 位）。
     {
-        uint16_t saw = 0;
+        u16 saw = 0;
         if (gphy_ocp_read(phyabi::paged_phy_addr(0x0c42u, 0x13u), &saw)) {
-            const uint32_t cnt = static_cast<uint32_t>(saw & 0x3fffu);
+            const u32 cnt = static_cast<u32>(saw & 0x3fffu);
             if (cnt > 0) {
-                const uint16_t ini = static_cast<uint16_t>(
+                const u16 ini = static_cast<u16>(
                     (16000000u / cnt) & 0x0fffu);
                 (void)mac_ocp_modify(0xd412, 0x0fff, ini);
             }
@@ -208,12 +209,12 @@ loc_code_t r8169_device_v1_t::tx_setup()
         if (__atomic_load_n(&isr_inflight_, __ATOMIC_ACQUIRE) != 0)
             return SRC_LOC();
         (void)FreePagesAllocator::free(
-            TX.ring_pa, uint64_t(tx_desc_count) * sizeof(dabi::tx_desc));
+            TX.ring_pa, u64(tx_desc_count) * sizeof(dabi::tx_desc));
         TX.ring_pa = 0;
         TX.ring = nullptr;
     }
 
-    const uint64_t ring_bytes = uint64_t(tx_desc_count) * sizeof(dabi::tx_desc);
+    const u64 ring_bytes = u64(tx_desc_count) * sizeof(dabi::tx_desc);
 
     buddy_alloc_params params = BUDDY_ALLOC_DEFAULT_FLAG;
     params.align_log2 = 12;                  // 环基址 4 KiB 对齐
@@ -237,9 +238,9 @@ loc_code_t r8169_device_v1_t::tx_setup()
     TX.free_slots    = tx_desc_count - 1;    // 永远留一个空槽
 
     TX.flying_slots.enable(TX.flying_slots_raw_map, tx_desc_count);
-    for (uint32_t i = 0; i < 4; ++i)
+    for (u32 i = 0; i < 4; ++i)
         TX.flying_slots_raw_map[i] = 0;
-    for (uint16_t i = 0; i < tx_desc_count; ++i) {
+    for (u16 i = 0; i < tx_desc_count; ++i) {
         TX.batch_last_slot[i] = 0;
         TX.block_tokens[i]    = token_none;
         TX.wait_slots[i]      = nullptr;
@@ -248,21 +249,21 @@ loc_code_t r8169_device_v1_t::tx_setup()
 
     // ① 解锁 9346 配置窗口 → B5 CPlusCmd → B6 EEE TX-idle → MaxTxPacketSize → 锁回。
     //    8168H 属于 evl_up，Linux 的取值是 EarlySize。
-    write_reg8(regs::Cfg9346, static_cast<uint8_t>(rbits::Cfg9346_Unlock));
+    write_reg8(regs::Cfg9346, static_cast<u8>(rbits::Cfg9346_Unlock));
 
     // B5：CPlusCmd —— Linux probe 期读 & CPCMD_MASK、hw_start 原样写回。
     // 手册 A-1 把它列为 "Step1: 在配置其它寄存器之前" 的钥匙寄存器。
     write_reg16(regs::CPlusCmd,
-                static_cast<uint16_t>(read_reg16(regs::CPlusCmd) &
+                static_cast<u16>(read_reg16(regs::CPlusCmd) &
                                       rbits::CPCMD_MASK));
 
     // B6：EEE TX-idle timer（Linux rtl_set_eee_txidle_timer，VER_46 走 MAC OCP
     // 0xe048）：mtu + ETH_HLEN + 0x20 = 1500 + 14 + 32。
-    (void)mac_ocp_write(0xe048, static_cast<uint16_t>(1500u + 14u + 0x20u));
+    (void)mac_ocp_write(0xe048, static_cast<u16>(1500u + 14u + 0x20u));
 
     if (r8169_abi::device::is_8168evl_up(mac_version_))
         write_reg8(regs::MaxTxPacketSize,
-                   static_cast<uint8_t>(rbits::EarlySize));
+                   static_cast<u8>(rbits::EarlySize));
 
     // ①' B1+B2：8168H 专属 MAC 初始化（Linux rtl_hw_start_8168 →
     //     rtl_hw_config → rtl_hw_start_8168h_1），仍在 Cfg9346 解锁窗口内。
@@ -279,18 +280,18 @@ loc_code_t r8169_device_v1_t::tx_setup()
     // 中断抑制保持 0（Linux rtl_hw_start_8168 同位置同值）。
     write_reg16(regs::IntrMitigate, 0x0000);
 
-    write_reg8(regs::Cfg9346, static_cast<uint8_t>(rbits::Cfg9346_Lock));
+    write_reg8(regs::Cfg9346, static_cast<u8>(rbits::Cfg9346_Lock));
 
     // ② TSAD：Linux 的 magic spell 是先 high 后 low。
     write_reg(regs::TxDescStartAddrHigh,
-              static_cast<uint32_t>(ring_pa >> 32));
+              static_cast<u32>(ring_pa >> 32));
     write_reg(regs::TxDescStartAddrLow,
-              static_cast<uint32_t>(ring_pa & 0xFFFFFFFFu));
+              static_cast<u32>(ring_pa & 0xFFFFFFFFu));
     flush_mmio();
 
-    const uint64_t tsad_back =
-        static_cast<uint64_t>(read_reg(regs::TxDescStartAddrLow)) |
-        (static_cast<uint64_t>(read_reg(regs::TxDescStartAddrHigh)) << 32);
+    const u64 tsad_back =
+        static_cast<u64>(read_reg(regs::TxDescStartAddrLow)) |
+        (static_cast<u64>(read_reg(regs::TxDescStartAddrHigh)) << 32);
     if (tsad_back != ring_pa) {
         log_line(klog::level::ERROR,
                  "tx: TSAD write-back mismatch (wrote 0x%lx read 0x%lx)",
@@ -309,11 +310,11 @@ loc_code_t r8169_device_v1_t::tx_setup()
     //    （RMW 自身读 ChipCmd，但这里显式 flush 一次，语义与 Linux 对齐。）
     flush_mmio();
     write_reg8(regs::ChipCmd,
-               static_cast<uint8_t>(read_reg8(regs::ChipCmd) | rbits::CmdTxEnb));
+               static_cast<u8>(read_reg8(regs::ChipCmd) | rbits::CmdTxEnb));
     flush_mmio();
 
     // ④ TxConfig = burst | IFG | auto-FIFO（Linux rtl_set_tx_config_registers）。
-    const uint32_t txcfg =
+    const u32 txcfg =
         (7u << rbits::TxDMAShift) |                 // MXDMA=111（unlimited）
         (3u << rbits::TxInterFrameGapShift) |       // IFG=3（最短帧间隔）
         rbits::TXCFG_AUTO_FIFO;
@@ -325,14 +326,14 @@ loc_code_t r8169_device_v1_t::tx_setup()
     flush_mmio();
 
     // ⑥ 站 MAC：MAC0/MAC4（小端）。环已建立，后续不会再被本驱动改。
-    const uint32_t mac0 = read_reg(regs::MAC0);
-    const uint32_t mac4 = read_reg(regs::MAC4);
-    mac_[0] = static_cast<uint8_t>(mac0);
-    mac_[1] = static_cast<uint8_t>(mac0 >> 8);
-    mac_[2] = static_cast<uint8_t>(mac0 >> 16);
-    mac_[3] = static_cast<uint8_t>(mac0 >> 24);
-    mac_[4] = static_cast<uint8_t>(mac4);
-    mac_[5] = static_cast<uint8_t>(mac4 >> 8);
+    const u32 mac0 = read_reg(regs::MAC0);
+    const u32 mac4 = read_reg(regs::MAC4);
+    mac_[0] = static_cast<u8>(mac0);
+    mac_[1] = static_cast<u8>(mac0 >> 8);
+    mac_[2] = static_cast<u8>(mac0 >> 16);
+    mac_[3] = static_cast<u8>(mac0 >> 24);
+    mac_[4] = static_cast<u8>(mac4);
+    mac_[5] = static_cast<u8>(mac4 >> 8);
     mac_valid_ = true;
 
     log_line(klog::level::INFO,
@@ -361,16 +362,16 @@ void r8169_device_v1_t::tx_teardown()
 
     // ① 停 TX。
     write_reg8(regs::ChipCmd,
-               static_cast<uint8_t>(read_reg8(regs::ChipCmd) &
-                                    static_cast<uint8_t>(~rbits::CmdTxEnb)));
+               static_cast<u8>(read_reg8(regs::ChipCmd) &
+                                    static_cast<u8>(~rbits::CmdTxEnb)));
     flush_mmio();
 
     // ② 有界等 MAC 放下描述符（最多 5 ms）。
-    const uint64_t deadline = ktime::get_microsecond_stamp() + 5000ull;
+    const u64 deadline = ktime::get_microsecond_stamp() + 5000ull;
     while (TX.ring != nullptr &&
            ktime::get_microsecond_stamp() < deadline) {
         bool owned = false;
-        for (uint16_t i = 0; i < tx_desc_count; ++i) {
+        for (u16 i = 0; i < tx_desc_count; ++i) {
             if ((TX.ring[i].opts1 & dabi::DescOwn) != 0) {
                 owned = true;
                 break;
@@ -387,15 +388,15 @@ void r8169_device_v1_t::tx_teardown()
         clamp.batch_count = 0;
         {
             spinlock_interrupt_about_guard g(TX.TX_lock);
-            uint16_t idx = TX.next_to_clean;
-            uint32_t walked = 0;
+            u16 idx = TX.next_to_clean;
+            u32 walked = 0;
             while (idx != TX.next_to_use && walked++ < tx_desc_count) {
-                const uint16_t tail = TX.batch_last_slot[idx];
+                const u16 tail = TX.batch_last_slot[idx];
                 if (tail >= tx_desc_count)
                     break;
 
-                uint16_t cur = idx;
-                for (uint32_t n = 0; n <= tx_desc_count; ++n) {
+                u16 cur = idx;
+                for (u32 n = 0; n <= tx_desc_count; ++n) {
                     TX.flying_slots[cur] = false;
                     if (cur == tail)
                         break;
@@ -407,14 +408,14 @@ void r8169_device_v1_t::tx_teardown()
                 TX.wait_slots[tail] = nullptr;
                 TX.block_tokens[tail] = token_none;
                 if (waiter != nullptr &&
-                    clamp.batch_count < (uint8_t)(sizeof(clamp.arr) / sizeof(task*)))
+                    clamp.batch_count < (u8)(sizeof(clamp.arr) / sizeof(task*)))
                     clamp.arr[clamp.batch_count++] = waiter;
                 idx = next_index(tail);
             }
             TX.next_to_use = 0;
             TX.next_to_clean = 0;
             TX.free_slots = tx_desc_count - 1;
-            for (uint16_t i = 0; i < tx_desc_count; ++i) {
+            for (u16 i = 0; i < tx_desc_count; ++i) {
                 TX.batch_last_slot[i] = 0;
                 TX.block_tokens[i] = token_none;
             }
@@ -424,17 +425,17 @@ void r8169_device_v1_t::tx_teardown()
     }
 
     // ④ 零化三组环基址并回读；不通过 → 隔离区兜底后再释放原环。
-    const uint32_t ring_regs[6] = {
+    const u32 ring_regs[6] = {
         regs::TxDescStartAddrLow,  regs::TxDescStartAddrHigh,
         regs::RxDescAddrLow,       regs::RxDescAddrHigh,
         regs::CounterAddrLow,      regs::CounterAddrHigh,
     };
-    for (uint32_t off : ring_regs)
+    for (u32 off : ring_regs)
         write_reg(off, 0);
     flush_mmio();
 
     bool clean = true;
-    for (uint32_t off : ring_regs) {
+    for (u32 off : ring_regs) {
         if (read_reg(off) != 0) {
             clean = false;
             break;
@@ -446,9 +447,9 @@ void r8169_device_v1_t::tx_teardown()
         phyaddr_t iso_pa = 0;
         if (isolated_ring_pa(&iso_pa)) {
             write_reg(regs::TxDescStartAddrHigh,
-                      static_cast<uint32_t>(iso_pa >> 32));
+                      static_cast<u32>(iso_pa >> 32));
             write_reg(regs::TxDescStartAddrLow,
-                      static_cast<uint32_t>(iso_pa & 0xFFFFFFFFu));
+                      static_cast<u32>(iso_pa & 0xFFFFFFFFu));
             flush_mmio();
             log_line(klog::level::WARNING,
                      "tx: teardown zero readback failed; TSAD -> isolated ring "
@@ -458,12 +459,12 @@ void r8169_device_v1_t::tx_teardown()
     }
 
     // ⑤ 失引之后才 free；ISR 仍在飞则不释放（宁可泄漏一页）。
-    const uint32_t inflight =
+    const u32 inflight =
         __atomic_load_n(&isr_inflight_, __ATOMIC_ACQUIRE);
     if (inflight == 0) {
         if (TX.ring_pa != 0)
             (void)FreePagesAllocator::free(
-                TX.ring_pa, uint64_t(tx_desc_count) * sizeof(dabi::tx_desc));
+                TX.ring_pa, u64(tx_desc_count) * sizeof(dabi::tx_desc));
         TX.ring_pa = 0;
         TX.ring = nullptr;
         TX.free_slots = 0;
@@ -477,20 +478,20 @@ void r8169_device_v1_t::tx_teardown()
 // 数据面
 // ════════════════════════════════════════════════════════════════
 
-uint16_t r8169_device_v1_t::free_slots_locked() const
+u16 r8169_device_v1_t::free_slots_locked() const
 {
     return TX.free_slots;
 }
 
-uint16_t r8169_device_v1_t::tx_free_slots()
+u16 r8169_device_v1_t::tx_free_slots()
 {
     spinlock_interrupt_about_guard g(TX.TX_lock);
     return TX.free_slots;
 }
 
 loc_code_t r8169_device_v1_t::send_frame_async(
-    r8169_frame_descriptor_t* desc_arr, uint16_t descs_count,
-    uint64_t* out_wait_token)
+    r8169_frame_descriptor_t* desc_arr, u16 descs_count,
+    u64* out_wait_token)
 {
     if (desc_arr == nullptr || out_wait_token == nullptr) {
         spinlock_interrupt_about_guard g(TX.TX_lock);
@@ -508,7 +509,7 @@ loc_code_t r8169_device_v1_t::send_frame_async(
         ++stats_.rejected_bad_arg;
         return SRC_LOC();
     }
-    for (uint16_t i = 0; i < descs_count; ++i) {
+    for (u16 i = 0; i < descs_count; ++i) {
         if (desc_arr[i].len < min_frame_bytes ||
             desc_arr[i].len > max_frame_bytes) {
             ++stats_.rejected_bad_len;
@@ -520,17 +521,17 @@ loc_code_t r8169_device_v1_t::send_frame_async(
         return SRC_LOC();
     }
 
-    const uint16_t first = TX.next_to_use;
-    const uint16_t last = static_cast<uint16_t>(
+    const u16 first = TX.next_to_use;
+    const u16 last = static_cast<u16>(
         (first + descs_count - 1) % tx_desc_count);
 
-    uint16_t slot = first;
-    for (uint16_t i = 0; i < descs_count; ++i) {
+    u16 slot = first;
+    for (u16 i = 0; i < descs_count; ++i) {
         dabi::tx_desc& d = TX.ring[slot];
         d.opts2 = 0;
         d.addr = desc_arr[i].frame_base;
 
-        uint32_t opts1 = static_cast<uint32_t>(desc_arr[i].len) &
+        u32 opts1 = static_cast<u32>(desc_arr[i].len) &
                          dabi::DESC_LEN_MASK;
         opts1 |= dabi::FirstFrag | dabi::LastFrag;
         if (slot == tx_desc_count - 1u)
@@ -546,7 +547,7 @@ loc_code_t r8169_device_v1_t::send_frame_async(
     }
 
     // 整批一个 handle：槽号取批尾，generation 取该槽当前代数。
-    const uint64_t handle = make_handle(
+    const u64 handle = make_handle(
         last, 0, TX.slot_generation[last]);
     TX.block_tokens[last] = handle;
     TX.next_to_use = slot;
@@ -556,14 +557,14 @@ loc_code_t r8169_device_v1_t::send_frame_async(
 
     // 描述符（含批尾的 OWN）全部落地后再敲门铃。
     tx_store_fence();
-    for (uint16_t i = 0; i < descs_count; ++i) {
-        const uint16_t idx = static_cast<uint16_t>(
+    for (u16 i = 0; i < descs_count; ++i) {
+        const u16 idx = static_cast<u16>(
             (first + i) % tx_desc_count);
         TX.ring[idx].opts1 |= dabi::DescOwn;
     }
     tx_store_fence();
 
-    write_reg8(regs::TxPoll, static_cast<uint8_t>(rbits::NPQ));
+    write_reg8(regs::TxPoll, static_cast<u8>(rbits::NPQ));
     ++stats_.doorbells;
 
     if constexpr (kTxTrace) {
@@ -577,7 +578,7 @@ loc_code_t r8169_device_v1_t::send_frame_async(
     return 0;
 }
 
-uint16_t r8169_device_v1_t::tx_reclaim_core(bool* woke_out)
+u16 r8169_device_v1_t::tx_reclaim_core(bool* woke_out)
 {
     if (woke_out != nullptr)
         *woke_out = false;
@@ -585,10 +586,10 @@ uint16_t r8169_device_v1_t::tx_reclaim_core(bool* woke_out)
     if (phase_ < phase_t::quiesced || TX.ring == nullptr)
         return 0;
 
-    constexpr uint8_t clamp_cap =
-        (uint8_t)(sizeof(blocked_tasks_clamps_t::arr) / sizeof(task*));
+    constexpr u8 clamp_cap =
+        (u8)(sizeof(blocked_tasks_clamps_t::arr) / sizeof(task*));
     blocked_tasks_clamps_t clamp;
-    uint16_t reclaimed = 0;
+    u16 reclaimed = 0;
     bool any_stalled = false;   // B7：本轮回收是否因「队头未完成」而 stall
 
     for (;;) {
@@ -600,8 +601,8 @@ uint16_t r8169_device_v1_t::tx_reclaim_core(bool* woke_out)
             clamp.batch_count = 0;
 
             while (TX.next_to_clean != TX.next_to_use) {
-                const uint16_t head = TX.next_to_clean;
-                const uint16_t tail = TX.batch_last_slot[head];
+                const u16 head = TX.next_to_clean;
+                const u16 tail = TX.batch_last_slot[head];
                 if (tail >= tx_desc_count) {
                     stalled = true;
                     break;
@@ -615,10 +616,10 @@ uint16_t r8169_device_v1_t::tx_reclaim_core(bool* woke_out)
                     break;
                 }
 
-                const uint64_t done_handle = TX.block_tokens[tail];
+                const u64 done_handle = TX.block_tokens[tail];
 
-                uint16_t cur = head;
-                for (uint32_t n = 0; n <= tx_desc_count; ++n) {
+                u16 cur = head;
+                for (u32 n = 0; n <= tx_desc_count; ++n) {
                     TX.flying_slots[cur] = false;
                     ++TX.free_slots;
                     ++reclaimed;
@@ -639,11 +640,11 @@ uint16_t r8169_device_v1_t::tx_reclaim_core(bool* woke_out)
                     stats_.last_completed_handle = done_handle;
                     ++stats_.batches_completed;
                     stats_.frames_completed +=
-                        static_cast<uint64_t>(
+                        static_cast<u64>(
                             (tail + tx_desc_count - head) % tx_desc_count) + 1;
                 }
                 stats_.reclaimed_slots +=
-                    static_cast<uint64_t>(
+                    static_cast<u64>(
                         (tail + tx_desc_count - head) % tx_desc_count) + 1;
 
                 TX.next_to_clean = next_index(tail);
@@ -678,7 +679,7 @@ uint16_t r8169_device_v1_t::tx_reclaim_core(bool* woke_out)
             in_flight = (TX.next_to_clean != TX.next_to_use);
         }
         if (in_flight) {
-            write_reg8(regs::TxPoll, static_cast<uint8_t>(rbits::NPQ));
+            write_reg8(regs::TxPoll, static_cast<u8>(rbits::NPQ));
             ++stats_.doorbell_rekicks;
         }
     }
@@ -686,22 +687,22 @@ uint16_t r8169_device_v1_t::tx_reclaim_core(bool* woke_out)
     return reclaimed;
 }
 
-uint16_t r8169_device_v1_t::tx_reclaim()
+u16 r8169_device_v1_t::tx_reclaim()
 {
     bool woke = false;
-    const uint16_t n = tx_reclaim_core(&woke);
+    const u16 n = tx_reclaim_core(&woke);
     (void)woke;
     return n;
 }
 
-loc_code_t r8169_device_v1_t::tx_wait_on(uint64_t wait_token)
+loc_code_t r8169_device_v1_t::tx_wait_on(u64 wait_token)
 {
     if (wait_token == token_none)
         return SRC_LOC();
 
-    const uint16_t slot = handle_slot(wait_token);
-    const uint8_t  qid  = handle_qid(wait_token);
-    const uint32_t gen  = handle_gen(wait_token);
+    const u16 slot = handle_slot(wait_token);
+    const u8  qid  = handle_qid(wait_token);
+    const u32 gen  = handle_gen(wait_token);
 
     if (slot >= tx_desc_count || qid != 0 || gen == 0)
         return SRC_LOC();
@@ -729,7 +730,7 @@ loc_code_t r8169_device_v1_t::tx_wait_on(uint64_t wait_token)
                         static_cast<unsigned long>(wait_token),
                         static_cast<unsigned>(slot));
         }
-        const uint64_t woke = block_if_equal_slot(&TX.TX_lock,
+        const u64 woke = block_if_equal_slot(&TX.TX_lock,
                                   &TX.wait_slots[slot],
                                   &TX.block_tokens[slot],
                                   wait_token,
@@ -760,36 +761,36 @@ loc_code_t r8169_device_v1_t::tx_wait_on(uint64_t wait_token)
 // 诊断：轮询版等待 + 批尾描述符现场
 // ════════════════════════════════════════════════════════════════
 
-uint32_t r8169_device_v1_t::tx_head_opts1()
+u32 r8169_device_v1_t::tx_head_opts1()
 {
     if (TX.ring == nullptr)
         return 0;
     spinlock_interrupt_about_guard g(TX.TX_lock);
     if (TX.next_to_clean == TX.next_to_use)
         return 0;
-    const uint16_t tail = TX.batch_last_slot[TX.next_to_clean];
+    const u16 tail = TX.batch_last_slot[TX.next_to_clean];
     if (tail >= tx_desc_count)
         return 0xFFFFFFFFu;
     return TX.ring[tail].opts1;
 }
 
-loc_code_t r8169_device_v1_t::tx_wait_on_poll(uint64_t wait_token,
-                                             uint32_t timeout_ms,
-                                             uint32_t* waited_ms)
+loc_code_t r8169_device_v1_t::tx_wait_on_poll(u64 wait_token,
+                                             u32 timeout_ms,
+                                             u32* waited_ms)
 {
     if (waited_ms != nullptr)
         *waited_ms = 0;
     if (wait_token == token_none)
         return SRC_LOC();
 
-    const uint16_t slot = handle_slot(wait_token);
-    const uint8_t  qid  = handle_qid(wait_token);
-    const uint32_t gen  = handle_gen(wait_token);
+    const u16 slot = handle_slot(wait_token);
+    const u8  qid  = handle_qid(wait_token);
+    const u32 gen  = handle_gen(wait_token);
     if (slot >= tx_desc_count || qid != 0 || gen == 0)
         return SRC_LOC();
 
     ++stats_.wait_calls;
-    const uint64_t start = ktime::get_microsecond_stamp();
+    const u64 start = ktime::get_microsecond_stamp();
     for (;;) {
         bool woke = false;
         (void)tx_reclaim_core(&woke);
@@ -800,7 +801,7 @@ loc_code_t r8169_device_v1_t::tx_wait_on_poll(uint64_t wait_token,
             if (TX.block_tokens[slot] != wait_token)
                 return 0;
         }
-        const uint32_t elapsed = static_cast<uint32_t>(
+        const u32 elapsed = static_cast<u32>(
             (ktime::get_microsecond_stamp() - start) / 1000ull);
         if (waited_ms != nullptr)
             *waited_ms = elapsed;

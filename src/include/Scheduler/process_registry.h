@@ -20,7 +20,7 @@
  *   · 收尸：process_release_resources 在释放 PCB 之前摘除（erase 幂等）。
  * ════════════════════════════════════════════════════════════════════════ */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <stddef.h>
 
 #include "lib/Ktemplats.h"
@@ -54,25 +54,25 @@ bool process_registry_insert(process* p);
 bool process_registry_erase(process* p);
 /* 中序快照行（procs / wait 诊断用）：锁内从 PCB 拷贝字段，出锁后不再触碰
  * process*。path 截断到 255 字节并保证 NUL 结尾。 */
-inline constexpr uint32_t PROC_REG_PATH_MAX = 256;
+inline constexpr u32 PROC_REG_PATH_MAX = 256;
 struct proc_reg_snapshot_t {
-    uint64_t pid = 0;
-    uint64_t launch_us = 0;
-    uint64_t exit_status = 0;
-    uint32_t proc_flags = 0;
-    uint8_t  zombie = 0;
-    uint8_t  termination_kind = 0;
+    u64 pid = 0;
+    u64 launch_us = 0;
+    u64 exit_status = 0;
+    u32 proc_flags = 0;
+    u8  zombie = 0;
+    u8  termination_kind = 0;
     char     path[PROC_REG_PATH_MAX] = {};
 };
 
 /* 登记树规模（锁内读 count）。 */
-uint32_t process_registry_count();
+u32 process_registry_count();
 
 /* 中序遍历快照：按 pid 升序拷贝最多 cap 条已登记进程字段。
  * 返回实际写入条数（<= cap）；整树在锁内遍历，不分配、不睡眠。 */
-uint32_t process_registry_snapshot(proc_reg_snapshot_t* out, uint32_t cap);
+u32 process_registry_snapshot(proc_reg_snapshot_t* out, u32 cap);
 
 /* 按主线程 tid 查 PCB。返回的指针仅在「调用方与 reaper 串行」时可直接
  * 引用（kshell 单线程收尸；kshell kill 也在该线程同步执行、只在本命令
  * 生命周期内使用，不与 wait/release 并发）；锁内只做查找，锁外不得长期持有。 */
-process* process_registry_find(uint64_t pid);
+process* process_registry_find(u64 pid);

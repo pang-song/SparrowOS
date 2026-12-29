@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "abi/panic_v2.h"          // interval_t / panic_bbs_t / PANIC_MEM_VIEW_*
 #include "memory/memory_base.h"    // page_state_t / page
@@ -40,40 +40,40 @@
 
 struct panic_pmem_desc {
     page*             pages;          ///< mem_map 线性基址（调用方已加 vbase；原地改状态）
-    uint64_t          entries;        ///< 有效条目数
+    u64          entries;        ///< 有效条目数
     const interval_t* intervals;      ///< free 区间描述符数组（借入，不拷贝）
-    uint64_t          interval_count; ///< 区间数
+    u64          interval_count; ///< 区间数
 };
 
 struct panic_pmem_stats {
-    uint64_t entries;
-    uint64_t intervals;
-    uint64_t total_pages;
-    uint64_t by_state[16];       ///< page_state_t 0..13 的页数
-    uint64_t reserved_pages;     ///< state == reserved(255) 的页数（不入 by_state）
-    uint64_t stolen_runs;        ///< 本模块成功分配过的 run 数
-    uint64_t stolen_pages;       ///< 本模块成功分配过的页数
-    uint64_t journal_overflow;   ///< journal 满后未能记录的 run 数
+    u64 entries;
+    u64 intervals;
+    u64 total_pages;
+    u64 by_state[16];       ///< page_state_t 0..13 的页数
+    u64 reserved_pages;     ///< state == reserved(255) 的页数（不入 by_state）
+    u64 stolen_runs;        ///< 本模块成功分配过的 run 数
+    u64 stolen_pages;       ///< 本模块成功分配过的页数
+    u64 journal_overflow;   ///< journal 满后未能记录的 run 数
 
     // ── 账本副本（方案 A）──
     phyaddr_t ledger_orig_pa;    ///< 原始 pages_arr 物理基址（只读真相）
     phyaddr_t ledger_copy_pa;    ///< 副本物理基址；0 = 未复制（原地模式）
-    uint64_t  ledger_bytes;      ///< 账本字节数（entries * sizeof(page)）
-    uint64_t  ledger_copy_pages; ///< 副本占用的物理页数
-    uint32_t  ledger_crc;        ///< 原始账本的 CRC32（init 时取，崩溃瞬间指纹）
-    uint8_t   ledger_copied;     ///< 1 = g_pages 指向副本；0 = 原地改标
-    uint8_t   ledger_reserved[3];
+    u64  ledger_bytes;      ///< 账本字节数（entries * sizeof(page)）
+    u64  ledger_copy_pages; ///< 副本占用的物理页数
+    u32  ledger_crc;        ///< 原始账本的 CRC32（init 时取，崩溃瞬间指纹）
+    u8   ledger_copied;     ///< 1 = g_pages 指向副本；0 = 原地改标
+    u8   ledger_reserved[3];
 };
 
 /// journal 里 mark 的「已归还」记号（不是合法 page_state_t，故不会与真状态撞值）。
-inline constexpr uint8_t panic_pmem_journal_freed = 0xFF;
+inline constexpr u8 panic_pmem_journal_freed = 0xFF;
 
 struct panic_pmem_journal_entry {
-    uint64_t pa;          ///< run 物理基址
-    uint32_t pages;       ///< 页数
-    uint8_t  old_state;   ///< 被改标前的状态
-    uint8_t  mark;        ///< 改标后的状态；panic_pmem_journal_freed = 已归还
-    uint16_t reserved;
+    u64 pa;          ///< run 物理基址
+    u32 pages;       ///< 页数
+    u8  old_state;   ///< 被改标前的状态
+    u8  mark;        ///< 改标后的状态；panic_pmem_journal_freed = 已归还
+    u16 reserved;
 };
 
 // 初始化：校验区间边界（base 4K 对齐、baseidx+npages 不越界、区间不重叠），
@@ -82,11 +82,11 @@ bool panic_pmem_init(const panic_pmem_desc* desc);
 
 // 从 bbs 装配：校验 magic/version/LEDGER 标志/数组边界。
 // bbs 指针是 panic 世界的可访问 VA（vbase + bbs_pa）。
-bool panic_pmem_init_from_bbs(const panic_bbs_t* bbs, uint64_t vbase);
+bool panic_pmem_init_from_bbs(const panic_bbs_t* bbs, u64 vbase);
 
 // 分配 pages 页连续物理内存，基址按 2^align_log2 对齐。
 // mark 只接受 panic_property / kernel_pgtable；其它值返回 0。
-phyaddr_t panic_pmem_alloc(uint64_t pages, uint8_t align_log2, page_state_t mark);
+phyaddr_t panic_pmem_alloc(u64 pages, u8 align_log2, page_state_t mark);
 
 /**
  * @brief 归还一次 panic_pmem_alloc 的 run（按 journal 里记下的 old_state 翻回）。
@@ -101,11 +101,11 @@ phyaddr_t panic_pmem_alloc(uint64_t pages, uint8_t align_log2, page_state_t mark
  * 真实；本次 panic 会话不会把这些页再发出去，也不需要"下一个使用者"。
  * 单线程、无锁、不可重入。
  */
-bool panic_pmem_free(phyaddr_t pa, uint64_t pages);
+bool panic_pmem_free(phyaddr_t pa, u64 pages);
 
 // 统计 / journal（journal 返回内部静态数组，单线程只读）。
 const panic_pmem_stats* panic_pmem_get_stats();
-const panic_pmem_journal_entry* panic_pmem_journal(uint64_t* out_count);
+const panic_pmem_journal_entry* panic_pmem_journal(u64* out_count);
 
 // 物理地址 → 状态（不在任何区间内返回 false）。
 bool panic_pmem_state_at(phyaddr_t pa, page_state_t* out_state);

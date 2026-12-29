@@ -1,4 +1,5 @@
 #pragma once
+#include "abi/base_types.h"
 #include <stddef.h>
 #include <arch/x86_64/core_hardwares/NVMe/base.h>
 #include <cerrno>
@@ -26,7 +27,7 @@ namespace NVMe {
     // 「本次未提交、没有 cid」的统一返回值。
     // cid 是 16 位、SQ 深度上限 1024（当前 DEFAULT_IO_SQ_ENTRY_COUNT = 64），
     // 0xFFFF 取不到，可安全作哨兵。
-    inline constexpr uint16_t cid_invalid = 0xFFFFu;
+    inline constexpr u16 cid_invalid = 0xFFFFu;
 
     inline command_result_t make_not_success_errno(int err)
     {
@@ -39,7 +40,7 @@ namespace NVMe {
     inline bool command_result_is_error(const command_result_t& r)
     {
         return r.fields.result_type != command_result_types::command_executed ||
-               status::is_error(static_cast<uint16_t>(r.fields.status));
+               status::is_error(static_cast<u16>(r.fields.status));
     }
 
     // 把失败结果归一化为负 errno；成功返回 0。
@@ -51,7 +52,7 @@ namespace NVMe {
             return -ETIMEDOUT;
         if (r.fields.result_type != command_result_types::command_executed)
             return -EIO;
-        if (status::is_error(static_cast<uint16_t>(r.fields.status)))
+        if (status::is_error(static_cast<u16>(r.fields.status)))
             return -EIO;
         return 0;
     }
@@ -69,25 +70,25 @@ namespace NVMe {
     inline ctrl_state_t load_ctrl_state(const ctrl_state_t* p)
     {
         return static_cast<ctrl_state_t>(
-            __atomic_load_n(reinterpret_cast<const uint8_t*>(p), __ATOMIC_ACQUIRE));
+            __atomic_load_n(reinterpret_cast<const u8*>(p), __ATOMIC_ACQUIRE));
     }
     inline void store_ctrl_state(ctrl_state_t* p, ctrl_state_t v)
     {
-        __atomic_store_n(reinterpret_cast<uint8_t*>(p), static_cast<uint8_t>(v),
+        __atomic_store_n(reinterpret_cast<u8*>(p), static_cast<u8>(v),
                          __ATOMIC_RELEASE);
     }
     inline bool cas_ctrl_state(ctrl_state_t* p, ctrl_state_t expected, ctrl_state_t desired)
     {
-        uint8_t e = static_cast<uint8_t>(expected);
+        u8 e = static_cast<u8>(expected);
         return __atomic_compare_exchange_n(
-            reinterpret_cast<uint8_t*>(p), &e, static_cast<uint8_t>(desired),
+            reinterpret_cast<u8*>(p), &e, static_cast<u8>(desired),
             false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
     }
 }
 
 struct NVMe_device_private {
-    uint32_t controller_id;
-    uint32_t nsid;
+    u32 controller_id;
+    u32 nsid;
 };
 
 namespace kblk { class gendisk; }   // block_device.hpp：只看指针，不拉整层依赖
@@ -96,19 +97,19 @@ class NVMe_gendisk;                  // 每 namespace 一个驱动面（nvme_gen
 class NVMe_Controller {
 public:
     struct Identity {
-        uint16_t vid;
-        uint16_t did;
-        uint16_t ssvid;
-        uint8_t  serial[20];
-        uint8_t  model[40];
-        uint16_t cntlid;
+        u16 vid;
+        u16 did;
+        u16 ssvid;
+        u8  serial[20];
+        u8  model[40];
+        u16 cntlid;
     };
 
     struct node {
-        uint16_t pcie_seg;
-        uint8_t pcie_bus;
-        uint8_t pcie_dev : 5;
-        uint8_t pcie_func : 3;
+        u16 pcie_seg;
+        u8 pcie_bus;
+        u8 pcie_dev : 5;
+        u8 pcie_func : 3;
         vaddr_t ecam_va;
         NVMe_Controller* controller;
     };
@@ -119,28 +120,28 @@ private:
     friend class NVMe_gendisk;
 
     NVMe::ctrl_state_t state;
-    uint32_t ADmin_queue_belonged_processor;
-    uint8_t ADmin_queue_vec;
+    u32 ADmin_queue_belonged_processor;
+    u8 ADmin_queue_vec;
     // I/O 队列深度上限（控制器 MQES 更小则按 MQES 收缩，见 NVMe_init_and_shutdown）。
     // 深度每格占 block_tokens(8B) + complete_commands_bank(16B) + waiters(8B)，
     // 三条定长数组都按 SQ 深度内嵌在 sq_complex_t 里。64 对当前内核（无块设备
     // 消费者）足够；调大之前先想清楚 sqs[] 的分配页数与 scan 成本。
-    static constexpr uint16_t DEFAULT_IO_SQ_ENTRY_COUNT = 64;
+    static constexpr u16 DEFAULT_IO_SQ_ENTRY_COUNT = 64;
     // CQ 深度上限：规范要求 CQ 不小于映射到它的最大 SQ（64），256 留 4× 余量；
     // CQ 环 16 B/项，不参与 sq_complex_t 内嵌。
-    static constexpr uint16_t DEFAULT_IO_CQ_ENTRY_COUNT = 256;
-    uint16_t IO_SQ_ENTRY_COUNT;
-    uint16_t IO_CQ_ENTRY_COUNT;
+    static constexpr u16 DEFAULT_IO_CQ_ENTRY_COUNT = 256;
+    u16 IO_SQ_ENTRY_COUNT;
+    u16 IO_CQ_ENTRY_COUNT;
     vm_interval bar_intervals[6];
     vaddr_t ecam;
     // 设备自身的 BDF：只用于给 kernel_vm_desc 生成可读区间名。
-    uint16_t pcie_seg;
-    uint8_t  pcie_bus;
-    uint8_t  pcie_dev;
-    uint8_t  pcie_func;
-    uint32_t mps_shift;            // CC.MPS 固化（second_stage_init 配置后缓存）
-    uint32_t max_transfer_bytes;   // MDTS 折算单次传输上限（MDTS=0 → 2MB）
-    uint32_t shutdown_timeout_us;  // max(Identify.RTD3E, 1s)，shutdown 等 SHST 的预算
+    u16 pcie_seg;
+    u8  pcie_bus;
+    u8  pcie_dev;
+    u8  pcie_func;
+    u32 mps_shift;            // CC.MPS 固化（second_stage_init 配置后缓存）
+    u32 max_transfer_bytes;   // MDTS 折算单次传输上限（MDTS=0 → 2MB）
+    u32 shutdown_timeout_us;  // max(Identify.RTD3E, 1s)，shutdown 等 SHST 的预算
 
     // 寄存器界面是纯二进制契约，唯一权威定义在 NVMe/base.h 的 NVMe::head_regs_t。
     // 此处只做类作用域别名：类内成员函数/友元继续写 head_regs_t，不重复定义布局，
@@ -148,17 +149,17 @@ private:
     using head_regs_t = NVMe::head_regs_t;
 
     struct alignas(64) sq_complex_t {
-        uint16_t sqid;
-        uint16_t num_of_entries;
-        uint16_t belonged_cqid;
-        uint64_t accumulated_submit_cmds_count;
-        uint64_t accumulated_processed_cmds_count;
+        u16 sqid;
+        u16 num_of_entries;
+        u16 belonged_cqid;
+        u64 accumulated_submit_cmds_count;
+        u64 accumulated_processed_cmds_count;
         phyaddr_t sq_ring;   // SQ 物理基址；访问经 PHYACC_VA 主窗口（0 = 未分配）
         alignas(64) spinlock_cpp_t sq_lock;   // 保护 sq_bitmap、tail_idx、complete_commands_bank 的更新一致性
-        uint16_t tail_idx;        // 在 sq_lock 下读写
+        u16 tail_idx;        // 在 sq_lock 下读写
         bitmap_base flying_slots;
-        uint64_t flying_slots_raw_map[4];
-        alignas(64) uint64_t block_tokens[DEFAULT_IO_SQ_ENTRY_COUNT];
+        u64 flying_slots_raw_map[4];
+        alignas(64) u64 block_tokens[DEFAULT_IO_SQ_ENTRY_COUNT];
         alignas(64) NVMe::command::complete_command_common complete_commands_bank[DEFAULT_IO_SQ_ENTRY_COUNT];//不复用，为了维护性直接新增内存即可。
         /*
          * 每 cid 一个等待位（第 4 跳：阻塞单位从 SQ 下沉到 SQ entry）。
@@ -181,14 +182,14 @@ private:
     };
 
     struct alignas(64) cq_complex {
-        uint16_t cqid;
-        uint16_t num_of_entries;
-        uint16_t cq_head_ptr;
-        uint16_t head_idx;
+        u16 cqid;
+        u16 num_of_entries;
+        u16 cq_head_ptr;
+        u16 head_idx;
         phyaddr_t cq_ring;   // CQ 物理基址（FPA 分配）；访问经 PHYACC_VA 主窗口（0 = 未分配）
         // 计数器：仅中断路径（cq_interrupt_handler）单写者累加，诊断观测用。
-        uint64_t interrupt_count;     // 收到中断的次数
-        uint64_t accumulated_count;   // 累计消费的完成条目数
+        u64 interrupt_count;     // 收到中断的次数
+        u64 accumulated_count;   // 累计消费的完成条目数
         bool is_first_time;
         bool unprocessed_entry_expect;
         /*
@@ -221,22 +222,22 @@ private:
      *   · offline/shutdown 在迁移 READY → * 之前检查，非 0 即拒绝并回滚；
      *   · 计数只表示「有挂载者」，不表示「谁」——归属由挂载者的卷表负责。
      */
-    uint32_t fs_pin_count;
-    uint16_t sq_count;
+    u32 fs_pin_count;
+    u16 sq_count;
     sq_complex_t* sqs;
     // sqs[]/cqs[] 的**分配**长度。注意与 sq_count/cq_count 区分：
     //   · pre_init 按 logical_processor_count+1 / 初始 cq_count 分配；
     //   · io_queue_init 会把 sq_count/cq_count 收缩到控制器实际授予数。
     // FreePagesAllocator::free 必须按分配长度归还，否则授予数小于 CPU 数时
     // 会漏掉尾部若干页（offline → online 每轮泄漏一次）。
-    uint16_t sqs_alloc_count;
-    uint16_t cqs_alloc_count;
-    uint16_t cq_count;
+    u16 sqs_alloc_count;
+    u16 cqs_alloc_count;
+    u16 cq_count;
     cq_complex* cqs;
     head_regs_t* head_regs;             // 字段已 volatile（见 base.h），指针无需再加
-    volatile uint32_t* doorbells;       // MMIO：doorbell 写不可被合并/删除
-    uint32_t doorbell_stride_u32;
-    uint32_t NS_count;
+    volatile u32* doorbells;       // MMIO：doorbell 写不可被合并/删除
+    u32 doorbell_stride_u32;
+    u32 NS_count;
     // 每 namespace 一个 kblk::gendisk（块层唯一入口）。
     NVMe_gendisk* gendisks;
     // 每 (qid, slot) 一个 PRP 根记录（kblk::gendisk 用）。
@@ -244,23 +245,23 @@ private:
     // **不放进 sq_complex_t**：那会让每 SQ 多 8 KiB，把 sqs 数组推大。
     prp_root_t* prp_table;
 
-    void cq_dorbell_write(uint32_t qid, uint32_t value);
-    void sq_dorbell_write(uint32_t qid, uint32_t value);
+    void cq_dorbell_write(u32 qid, u32 value);
+    void sq_dorbell_write(u32 qid, u32 value);
     // 拆除前的 SQ 封口：逐 SQ 拿一次 sq_lock（见 ctrl_lifecycle_draft.md §3.3）
     void seal_submission();
     MSIX_entry_t* msix_table;
-    uint16_t max_msix_vectors;
-    uint64_t* msix_pending_bits_array;
-    uint32_t cq_dorbell_read(uint32_t qid);
-    uint32_t sq_dorbell_read(uint32_t qid);
+    u16 max_msix_vectors;
+    u64* msix_pending_bits_array;
+    u32 cq_dorbell_read(u32 qid);
+    u32 sq_dorbell_read(u32 qid);
     /*
      * 扫描 PCIe 并并行初始化全部 NVMe 控制器。
      * 返回：0 成功（无控制器或至少一台成功）；-ENOMEM node_array 分配失败；
      *       -EIO 所有控制器均初始化失败。
      * 失败副作用：控制器实例与 node_array 保留，已成功者保持 READY。
      */
-    static int Init(uint64_t flags);
-    bool wait_for_ready(head_regs_t* regs, bool target, uint32_t timeout_500ms);
+    static int Init(u64 flags);
+    bool wait_for_ready(head_regs_t* regs, bool target, u32 timeout_500ms);
     /*
      * 第二阶段初始化：配置 CC/Admin 队列/MSI-X/Identify/I-O 队列/命名空间。
      * 返回：0 成功并迁移到 READY；
@@ -286,20 +287,20 @@ private:
      *       负 errno 透传自 out_interrupt_vec_alloc（如 -ENOSPC）。
      * 失败副作用：无（失败时已释放临时向量）。
      */
-    int msix_vec_alloc(uint32_t processor_id, uint16_t msix_vec);
+    int msix_vec_alloc(u32 processor_id, u16 msix_vec);
     /*
      * 释放 msix_vec 对应向量并 mask 表项。
      * 返回：0 成功；-ENODEV 无对应处理器；负 errno 透传自 out_interrupt_vec_free。
      * 失败副作用：失败时保持表项原状。
      */
-    int msix_vec_free(uint16_t msix_vec);
-    void msix_enable(uint32_t x2apic_id, uint16_t msix_vec,uint8_t cpu_vec);
-    static constexpr uint8_t AER_batch_size = 16;
-    static constexpr uint16_t AER_base_cid = 0xf000;
+    int msix_vec_free(u16 msix_vec);
+    void msix_enable(u32 x2apic_id, u16 msix_vec,u8 cpu_vec);
+    static constexpr u8 AER_batch_size = 16;
+    static constexpr u16 AER_base_cid = 0xf000;
     vm_interval admin_buffer;
     vm_interval hmb_buffer;
     Identity identity{};
-    static uint64_t interrupt_handle(interrupt_token_t*token);
+    static u64 interrupt_handle(interrupt_token_t*token);
     // PRP 模板（形态 B：与 BlockDevice 基础接口解绑，NVMe 专属）
     //   上层预建多个模板 → prp_template_fill(segs) → cmd.DPTR1/2 = tpl.prp1/prp2 → 提交
     //   max_bytes=0 → 按 max_transfer_bytes（MDTS 折算）全量
@@ -308,7 +309,7 @@ private:
      * 返回：0 成功；-EINVAL tpl 为空；-ENOMEM List 页分配失败（透传 FPA 负 errno）。
      * 失败副作用：无（tpl 保持调用前内容）。
      */
-    int prp_template_build(PRP_template* tpl, uint32_t max_bytes);
+    int prp_template_build(PRP_template* tpl, u32 max_bytes);
     /*
      * 静态析构：模板自持页信息，不依赖 controller 实例。
      * 返回：0 成功；-EINVAL tpl 为空。失败副作用：无。
@@ -319,33 +320,33 @@ private:
     // （命令构造的词汇与实现统一住在 cmd_build.h，见该文件头部。）
 
     // AER methods
-    void aer_submit(uint16_t aer_index);
-    void aer_handle_error(uint32_t info);
-    void aer_handle_smart_health(uint32_t info);
-    void aer_handle_notice(uint32_t info);
-    void aer_handle_io_cmd_specific(uint32_t info);
-    void aer_handle_one_shot(uint32_t info);
+    void aer_submit(u16 aer_index);
+    void aer_handle_error(u32 info);
+    void aer_handle_smart_health(u32 info);
+    void aer_handle_notice(u32 info);
+    void aer_handle_io_cmd_specific(u32 info);
+    void aer_handle_one_shot(u32 info);
 
     // Get/Set Features 便捷包装（保留：它们装配 features 的 CDW11 语义，
     // 不是单纯转发；底层一律走 NVMe::cmd::get_features / set_features）
     NVMe::command_result_t get_features_num_queues();
-    NVMe::command_result_t set_features_num_queues(uint16_t nsqr, uint16_t ncqr);
+    NVMe::command_result_t set_features_num_queues(u16 nsqr, u16 ncqr);
     NVMe::command_result_t get_features_int_coalescing();
-    NVMe::command_result_t set_features_int_coalescing(uint8_t thr, uint8_t time);
+    NVMe::command_result_t set_features_int_coalescing(u8 thr, u8 time);
     NVMe::command_result_t get_features_int_vector_config();
-    NVMe::command_result_t set_features_int_vector_config(uint16_t iv);
+    NVMe::command_result_t set_features_int_vector_config(u16 iv);
     NVMe::command_result_t get_features_async_event_config();
-    NVMe::command_result_t set_features_async_event_config(uint8_t sm, uint8_t err, uint8_t ns,
-                                                            uint8_t fw, uint8_t tel);
+    NVMe::command_result_t set_features_async_event_config(u8 sm, u8 err, u8 ns,
+                                                            u8 fw, u8 tel);
     NVMe::command_result_t get_features_hctm();
-    NVMe::command_result_t set_features_hctm(uint16_t tmt2, uint16_t tmt1);
+    NVMe::command_result_t set_features_hctm(u16 tmt2, u16 tmt1);
 
     // IO Queue management
-    NVMe::command_result_t create_io_cq(uint16_t qid, uint16_t qsize, bool ien);
-    NVMe::command_result_t create_io_sq(uint16_t qid, uint16_t qsize, uint16_t cqid,
-                                         uint8_t qprio);
-    NVMe::command_result_t delete_io_sq(uint16_t qid);
-    NVMe::command_result_t delete_io_cq(uint16_t qid);
+    NVMe::command_result_t create_io_cq(u16 qid, u16 qsize, bool ien);
+    NVMe::command_result_t create_io_sq(u16 qid, u16 qsize, u16 cqid,
+                                         u8 qprio);
+    NVMe::command_result_t delete_io_sq(u16 qid);
+    NVMe::command_result_t delete_io_cq(u16 qid);
 
     // HMB 分配（second_stage_init 调用）
     // 从 Identify Controller HMPRE 读取推荐大小，启用到主控
@@ -362,13 +363,13 @@ private:
     // iocq_count <= iosq_count <= cap.mqes
     // CQID [1, iocq_count], 每个绑定到 CPU (qid-1), 使用 MSI-X vector qid
     // SQID [1, iosq_count], round-robin 匹配到 CQ
-    NVMe::command_result_t io_queue_init(uint16_t iosq_count, uint16_t iocq_count);
-    void cq_interrupt_handler(uint16_t qid);
+    NVMe::command_result_t io_queue_init(u16 iosq_count, u16 iocq_count);
+    void cq_interrupt_handler(u16 qid);
 public:
     bool identity_verify(const Identity* t) const;
 
     static node* node_array;
-    static uint32_t controllers_count;
+    static u32 controllers_count;
 
     /* ── D0-4：活动控制器侵入链节点（S4）──
      * 节点嵌在对象内，READY 后入全局 live_ctrls；offline/shutdown 销毁前摘链。
@@ -377,13 +378,13 @@ public:
     Ktemplats::ListIntrusiveNode ctrl_link{};
 
     // namespace 数量（= gendisks 数组的稠密填充长度）
-    uint32_t     get_ns_count()  const  { return NS_count; }
+    u32     get_ns_count()  const  { return NS_count; }
     // 新块层入口：ns_index 是 0-based **数组下标**（数组稠密，下标不等于
     // nsid-1；NSID 由 Identify 结果保存在 gendisk 内，名字里也带着）。
     // 定义放 nvme_gendisk.cpp（返回值需要 NVMe_gendisk 的完整继承关系）。
-    kblk::gendisk* get_gendisk(uint32_t ns_index);
+    kblk::gendisk* get_gendisk(u32 ns_index);
     NVMe::command_result_t cmd_submit_and_process(
-        uint16_t qid,
+        u16 qid,
         NVMe::command::submit_command_common cmd
     );
     /**
@@ -393,9 +394,9 @@ public:
      * （客户端盘常见），或因创建失败留下空洞。队列管理在类内，提交路径
      * （gendisk 的 pick_qid）需要这个选择，故公开为只读查询。
      */
-    uint16_t pick_submit_qid() const;
-    NVMe_Controller(vaddr_t ecam, uint16_t pcie_seg, uint8_t pcie_bus,
-                    uint8_t pcie_dev, uint8_t pcie_func);
+    u16 pick_submit_qid() const;
+    NVMe_Controller(vaddr_t ecam, u16 pcie_seg, u8 pcie_bus,
+                    u8 pcie_dev, u8 pcie_func);
     /* D0-4（0.2.2.5 S4）：已入 live_ctrls 链的对象地址必须稳定（链节点内嵌），
      * 禁止拷贝/搬移；节点值初始化 `{}` 即 linked=false。 */
     NVMe_Controller(const NVMe_Controller&) = delete;
@@ -437,8 +438,8 @@ public:
      * 失败副作用：-EBUSY 在拆除前拒绝，状态回滚 READY、无副作用；
      *             SHST 超时/CFS 时设备侧队列已删但宿主资源保留。
      */
-    int offline(uint64_t flags);
-    int shutdown(uint64_t flags);
+    int offline(u64 flags);
+    int shutdown(u64 flags);
     // 生命周期状态（原子读，提交路径/块层用它做闸门与悬垂保护）
     NVMe::ctrl_state_t get_state() const { return NVMe::load_ctrl_state(&state); }
 
@@ -455,16 +456,16 @@ public:
      */
     bool     try_pin_fs();
     void     unpin_fs();
-    uint32_t get_fs_pin_count() const;
+    u32 get_fs_pin_count() const;
     // shutdown 等 SHST 的单控制器预算（并行关机汇总画板用）
-    uint32_t get_shutdown_timeout_us() const { return shutdown_timeout_us; }
+    u32 get_shutdown_timeout_us() const { return shutdown_timeout_us; }
 
     // ── 诊断只读视图（kshell nvme list/regs 用；2026-11-07 设计方批准）──
     // 只暴露“读”能力：不提供任何写寄存器/改状态的入口。
     const Identity&          get_identity() const     { return identity; }
     const NVMe::head_regs_t* get_head_regs() const    { return head_regs; }
-    uint16_t                 get_sq_count() const     { return sq_count; }
-    uint16_t                 get_cq_count() const     { return cq_count; }
+    u16                 get_sq_count() const     { return sq_count; }
+    u16                 get_cq_count() const     { return cq_count; }
 
     /**
      * 累计 I/O 计数快照（诊断只读）：Σ 各 SQ 的 submit/processed + Σ 各 CQ 的
@@ -473,13 +474,13 @@ public:
      * 两条都不动 = 队列卡死。只做 relaxed 读，不加锁，不承诺与某一毫秒共振。
      */
     struct io_counters_t {
-        uint64_t submit;
-        uint64_t processed;
-        uint64_t irq;
+        u64 submit;
+        u64 processed;
+        u64 irq;
     };
     io_counters_t get_io_counters() const;
     /// BAR[idx] 的映射区间；idx>=6 或未映射时返回全零（vpn==0）。
-    vm_interval              get_bar_interval(uint32_t idx) const {
+    vm_interval              get_bar_interval(u32 idx) const {
         if (idx >= 6) { vm_interval none{}; return none; }
         return bar_intervals[idx];
     }
@@ -489,18 +490,18 @@ public:
     // 因此「有空槽」= !flying_slots[tail_idx]（不能只看 block_tokens[cid]：
     // 谓词在中断里就翻了，而 CQE 结果要等 release_cmd 前才被拷走）。
     bool try_cmd_submit(
-        uint16_t qid,
+        u16 qid,
         NVMe::command::submit_command_common cmd,
-        uint16_t& cid_out
+        u16& cid_out
     );
     // 同步/旧路径用的薄包装：满队列时返回 NVMe::cid_invalid。
-    uint16_t asynchronized_cmd_submit(
-        uint16_t qid,
+    u16 asynchronized_cmd_submit(
+        u16 qid,
         NVMe::command::submit_command_common cmd
     );//返回的是cid；NVMe::cid_invalid 表示队列满、未提交
     bool release_cmd(
-        uint16_t qid,
-        uint64_t cid
+        u16 qid,
+        u64 cid
     );
 };
 
@@ -522,9 +523,9 @@ extern CtrlList live_ctrls;
 
 void nvme_live_ctrl_link(NVMe_Controller* c);
 void nvme_live_ctrl_unlink(NVMe_Controller* c);
-uint32_t nvme_live_ctrl_count();
+u32 nvme_live_ctrl_count();
 /* 锁内只复制最多 cap 个借用指针；调用方按静态生命周期/单线程登记口径使用。 */
-uint32_t nvme_live_ctrl_snapshot(NVMe_Controller** out, uint32_t cap);
+u32 nvme_live_ctrl_snapshot(NVMe_Controller** out, u32 cap);
 
 // ─── 并行初始化 / 并行关机（kthread_ymir / shutdown 调用）───
 // 每个控制器一个内核线程，结果写入共享 u64 汇报画板；

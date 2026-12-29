@@ -8,7 +8,7 @@
  * ──────────────────────────────────────────────────────────────────────── */
 
 #include <new>   /* ::operator new / ::operator delete（chunk 记录） */
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <cerrno>
 
 #include "vfs/private_file.h"
@@ -23,8 +23,8 @@
 
 namespace private_file_detail {
 
-constexpr uint64_t kPageSize = 4096;
-constexpr uint64_t kPageMask = kPageSize - 1;
+constexpr u64 kPageSize = 4096;
+constexpr u64 kPageMask = kPageSize - 1;
 constexpr unsigned kReleaseBatch = 16;
 
 inline private_file_t* host_as_private_file(content_host_t* h)
@@ -33,12 +33,12 @@ inline private_file_t* host_as_private_file(content_host_t* h)
     return reinterpret_cast<private_file_t*>(h);
 }
 
-inline uint64_t align_down_page(uint64_t v)
+inline u64 align_down_page(u64 v)
 {
     return v & ~kPageMask;
 }
 
-inline uint64_t align_up_page_sat(uint64_t v)
+inline u64 align_up_page_sat(u64 v)
 {
     if (v > UINT64_MAX - kPageMask) return UINT64_MAX;
     return (v + kPageMask) & ~kPageMask;
@@ -46,9 +46,9 @@ inline uint64_t align_up_page_sat(uint64_t v)
 
 /* S4 P0：detached BORROWED alias 挂起表（调用方持 pf->host.lock）。
  * 键为 chunk* 指针值，不 dereference c，支持 stale 快照指针只做身份比较。 */
-inline uint64_t pf_pending_key(const chunk* c)
+inline u64 pf_pending_key(const chunk* c)
 {
-    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(c));
+    return static_cast<u64>(reinterpret_cast<uintptr_t>(c));
 }
 
 inline bool pf_pending_add_locked(private_file_t* pf, chunk* c)
@@ -102,7 +102,7 @@ pf_hit_t classify_pf_hit(const chunk* c);
  * 返回已 pin（pin_count=1）的 alias 或竞争胜者（已 pin）；不满足条件返回
  * nullptr 且 *out_fatal=false（调用方回退私有复制）；命中坏记录返回 nullptr
  * 且 *out_fatal=true。 */
-chunk* private_file_borrow_alias(private_file_t* pf, uint64_t off,
+chunk* private_file_borrow_alias(private_file_t* pf, u64 off,
                                  bool* out_fatal);
 
 /* S3a/S4：源 inode 失效/释放时移除私有树区间 [lo, hi) 内的 BORROWED 记录。
@@ -113,8 +113,8 @@ chunk* private_file_borrow_alias(private_file_t* pf, uint64_t off,
  * retire_borrowed 归还 borrow_count 并 delete，绝不在仍被 pin 时 UAF。 */
 /* 返回 0 成功（含无可摘项）；-ENOMEM：pending 挂起表登记失败且本轮无
  * 进展（alias 留在树中，borrow_count 保留，调用方按错误上报）。 */
-int private_file_drop_borrowed_range(private_file_t* pf, uint64_t lo,
-                                     uint64_t hi);
+int private_file_drop_borrowed_range(private_file_t* pf, u64 lo,
+                                     u64 hi);
 
 } // namespace private_file_detail
 
@@ -128,15 +128,15 @@ void private_file_retire_borrowed(content_host_t* h, chunk* c);
 
 /* S4 源失效竞态修复：BORROWED alias 的 PTE 映射提交门。 */
 bool private_file_borrow_map_commit(content_host_t* h, chunk* c,
-                                    uint64_t pte_new);
+                                    u64 pte_new);
 
-bool private_file_range_ok(content_host_t* h, uint64_t off, uint64_t len);
-int private_file_chunk_load_or_found(content_host_t* h, uint64_t off,
+bool private_file_range_ok(content_host_t* h, u64 off, u64 len);
+int private_file_chunk_load_or_found(content_host_t* h, u64 off,
                                      chunk** out);
-int private_file_chunk_load_or_found_ro(content_host_t* h, uint64_t off,
+int private_file_chunk_load_or_found_ro(content_host_t* h, u64 off,
                                         chunk** out);
-int private_file_chunk_lookup_resident(content_host_t* h, uint64_t off,
+int private_file_chunk_lookup_resident(content_host_t* h, u64 off,
                                        chunk** out);
-int private_file_chunk_cow_break(content_host_t* h, uint64_t off, chunk** out);
+int private_file_chunk_cow_break(content_host_t* h, u64 off, chunk** out);
 void private_file_release(content_host_t* h);
 void private_file_finalize(private_file_t* pf);

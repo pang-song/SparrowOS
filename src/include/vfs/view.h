@@ -26,7 +26,7 @@
  * 不睡眠、不 dput、不 delete。
  * ──────────────────────────────────────────────────────────────────────── */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "vfs/mount.h"
 #include "lib/Ktemplats.h"
@@ -35,9 +35,9 @@
 struct vfs_view_t {
     struct vfsmount_t*  root;   /* [冻] 绝对路径的起点；根挂载时设置 */
     Ktemplats::ListIntrusive<vfsmount_t, mount_view_hooks> mounts; /* [软] 本视图全部挂载 */
-    uint32_t            refcount;   /* [软] 原子；谁持有 view */
-    uint32_t            flags;      /* [软] 0.2.0 恒 0（留给 private/shared 标记） */
-    uint32_t            view_id;    /* [实验] 调试/日志；全局单调 */
+    u32            refcount;   /* [软] 原子；谁持有 view */
+    u32            flags;      /* [软] 0.2.0 恒 0（留给 private/shared 标记） */
+    u32            view_id;    /* [实验] 调试/日志；全局单调 */
     spinlock_cpp_t      lock;       /* [软] 保护 mounts / root（+ mnt_count 增减） */
 };
 

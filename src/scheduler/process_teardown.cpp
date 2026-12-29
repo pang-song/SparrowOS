@@ -9,6 +9,7 @@
  *       之后、view put 之前）；不再释放 FPA 镜像物理块。
  * ════════════════════════════════════════════════════════════════════════ */
 
+#include "abi/base_types.h"
 #include "Scheduler/process_teardown.h"
 
 #include <cerrno>
@@ -64,7 +65,7 @@ int unmap_interval_pages(AddressSpace* as, ummu_interval_t* iv)
 void release_thread_tcb(task* t, process_release_report* report)
 {
     if (t == nullptr) return;
-    const uint64_t tid = t->get_tid();
+    const u64 tid = t->get_tid();
     if (t->uctx != nullptr) {
         /* 先回收每任务 xstate 区（清零 + 回 slab），再拆 uctx：
          * 区指针存在 uctx 里，delete 之后再也拿不到。 */
@@ -171,7 +172,7 @@ void process_release_resources(process* p, process_release_report* report)
                 p->as->put_ref();
             }
         }
-        const uint32_t rc = p->as->ref_count();
+        const u32 rc = p->as->ref_count();
         if (rc != 0) {
             /* 走到这里说明有线程既没退出、也没在链上：AS 仍可能被别的核使用，
              * 但调用方已保证离核；记失败但不泄漏（强制销毁会 UAF，仍选择销毁

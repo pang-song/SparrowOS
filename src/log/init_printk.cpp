@@ -15,6 +15,7 @@
 //   kernel_start 在本面层仍活跃时就已 sti；写环统一走 DmesgRingBuffer_v2::write_record，
 //   由环自身的 lock 做 irq-save 串行化（Docs/LockDiscipline.md §五）。
 // ════════════════════════════════════════════════════════════════
+#include "abi/base_types.h"
 #include "log/init_printk.h"
 #include "kcirclebufflogMgr.h"           // DmesgRingBuffer_v2 / log_record_head_compressed
 #include "abi/kring_soul.h"              // DmesgRing_handoff
@@ -29,7 +30,7 @@
 #include "log/printk.h"                 // klog::LOG_LINE_MAX / vprintkv2
 
 // —— 时基符号（extern "C"，kcirclebufflogMgr / printk 均声明此符号）——
-extern "C" uint64_t now_ts_us() { return ktime::get_microsecond_stamp(); }
+extern "C" u64 now_ts_us() { return ktime::get_microsecond_stamp(); }
 
 namespace {
 
@@ -39,11 +40,11 @@ bool                g_online = false;
 
 // 文本后端前缀 "[<ts_us>] [<seq>] "（body 无 [INIT]）—— 手写 u64 十进制，免依赖。
 // 与 init 侧 build_text_prefix 同款，唯一定义处。
-uint32_t build_text_prefix(char* out, uint32_t cap, uint64_t ts_us, uint64_t seq)
+u32 build_text_prefix(char* out, u32 cap, u64 ts_us, u64 seq)
 {
-    uint32_t n = 0;
+    u32 n = 0;
     auto put  = [&](char c) { if (n < cap) out[n] = c; ++n; };
-    auto putu = [&](uint64_t v) {
+    auto putu = [&](u64 v) {
         char t[24]; int k = 0;
         if (v == 0) t[k++] = '0';
         while (v) { t[k++] = char('0' + (int)(v % 10)); v /= 10; }
@@ -87,27 +88,27 @@ void init_printk(const char* fmt, ...)
     char     buf[klog::LOG_LINE_MAX];
     va_list  ap;
     va_start(ap, fmt);
-    uint64_t res = klog::vprintkv2(fmt, ap, buf, (uint32_t)sizeof(buf));
+    u64 res = klog::vprintkv2(fmt, ap, buf, (u32)sizeof(buf));
     va_end(ap);
-    uint32_t n = (uint32_t)(res & 0xFFFFFFFFu);
+    u32 n = (u32)(res & 0xFFFFFFFFu);
     if (n == 0) return;
 
     // 3) 落环：统一走 write_record（环自身的 lock 做 irq-save 原子写）。
     //    ⚠ 不能假设「单 BSP」：kernel_start 在 create_first_kthread 之前就 `sti`
     //    （kinit.cpp），此后本函数与 IRQ 里的 klog::printk 共享同一条环。
     //    写者锁 = kernel_ring()->lock（Docs/LockDiscipline.md §五）。
-    uint64_t ts  = 0;
-    uint64_t seq = 0;
+    u64 ts  = 0;
+    u64 seq = 0;
     if (g_ring) {
         log_record_head_compressed h =
-            g_ring->write_record(buf, (uint16_t)n, (uint8_t)klog::level::INFO,
+            g_ring->write_record(buf, (u16)n, (u8)klog::level::INFO,
                                  now_ts_us());
         ts  = h.ts_us;
         seq = h.record_seq;
     }
 
     char     pfx[64];
-    uint32_t pl = build_text_prefix(pfx, sizeof(pfx), ts, seq);
+    u32 pl = build_text_prefix(pfx, sizeof(pfx), ts, seq);
 
     // 文本后端按启动期开关放行（环已在上方无条件落账）。
     // 配置就地取值：log.uart 默认开（TCG / 取证依赖串口），log.gop 默认关
@@ -121,15 +122,15 @@ void init_printk(const char* fmt, ...)
 
     // UART(COM1)
     if (ui_uart) {
-        polling_puts(pfx, (uint64_t)pl);
-        polling_puts(buf, (uint64_t)n);
+        polling_puts(pfx, (u64)pl);
+        polling_puts(buf, (u64)n);
         polling_puts("\r\n", 2);
     }
 
     // GOP 文本控制台（滚屏慢，默认关）
     if (ui_gop) {
-        textconsole_GoP::PutString(pfx, (uint64_t)pl);
-        textconsole_GoP::PutString(buf, (uint64_t)n);
+        textconsole_GoP::PutString(pfx, (u64)pl);
+        textconsole_GoP::PutString(buf, (u64)n);
         textconsole_GoP::PutChar('\n');
     }
 }

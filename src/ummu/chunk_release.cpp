@@ -13,6 +13,7 @@
  *     出现「记录删了槽没还」；未链接 swap.cpp 的宿主单测里弱符号为 nullptr
  *     时同样返回 -ENODEV 并保留记录（调用方可据此保留现场，绝不误 free paddr）。
  */
+#include "abi/base_types.h"
 #include "ummu/ummu.h"
 #include "ummu/swap.hpp"
 #include "ummu/chunk_account.h"
@@ -25,22 +26,22 @@
 #include "util/lock.h"
 
 /* swap.cpp 定义的强符号；宿主单测可不链接 swap.cpp，弱声明解析为 nullptr。 */
-extern "C" int swap_engine_release_slot_for_area(uint8_t area_id, uint8_t order,
-                                                 uint64_t base_slot)
+extern "C" int swap_engine_release_slot_for_area(u8 area_id, u8 order,
+                                                 u64 base_slot)
     __attribute__((weak));
 
 namespace {
 
-inline uint64_t chunk_pages(const chunk& c)
+inline u64 chunk_pages(const chunk& c)
 {
-    const uint8_t order = c.order();
+    const u8 order = c.order();
     if (order >= 63) return 0;
     return 1ull << order;
 }
 
-inline uint64_t chunk_bytes(const chunk& c)
+inline u64 chunk_bytes(const chunk& c)
 {
-    const uint8_t order = c.order();
+    const u8 order = c.order();
     if (order >= 52) return 0;
     return 4096ull << order;
 }
@@ -69,7 +70,7 @@ int ummu_chunk_release(content_host_t* host, chunk* c,
 
     switch (c->state()) {
     case ummu::chunk_state::resident: {
-        const uint64_t pages = chunk_pages(*c);
+        const u64 pages = chunk_pages(*c);
         if (c->real_address != 0) {
             if (ops != nullptr && ops->free_resident_frame != nullptr) {
                 ops->free_resident_frame(ops->ctx, c);
@@ -89,8 +90,8 @@ int ummu_chunk_release(content_host_t* host, chunk* c,
         /* 槽编码只在 SWAPPED 状态有效；绝不交给 FPA。
          * fail-closed：还槽失败不 delete 记录、不改字段，返回负 errno 让调用
          * 方保留/放回树并上报；只有还槽成功才删记录。 */
-        const uint8_t area = swap_decode_area(c->real_address);
-        const uint64_t base_slot = swap_decode_base_slot(c->real_address);
+        const u8 area = swap_decode_area(c->real_address);
+        const u64 base_slot = swap_decode_base_slot(c->real_address);
         int rc = 0;
         if (area >= SWAP_MAX_STORAGES) {
             rc = -EINVAL;
@@ -137,14 +138,14 @@ int ummu_chunk_release(content_host_t* host, chunk* c,
     }
 }
 
-int ummu_chunk_release_wait(content_host_t* host, uint64_t off)
+int ummu_chunk_release_wait(content_host_t* host, u64 off)
 {
     if (host == nullptr) return -EINVAL;
     if (!local_irq_enabled()) return -EAGAIN;
 
     content_tree* tree = content_host_tree(host);
     for (;;) {
-        uint64_t snap = 0;
+        u64 snap = 0;
         {
             spinlock_interrupt_about_guard g(tree->page_wait.lock);
             snap = tree->page_seq;

@@ -7,19 +7,19 @@
 // kemalloc.cpp 顶部注释）；池锁本身不回调到 bins/extent，不会形成环。
 
 #include <stddef.h>
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "memory/kemalloc/kemalloc.h"
 
 namespace kemalloc {
 namespace meta_pool {
 
-static constexpr uint32_t SLOT_BYTES = 128;
+static constexpr u32 SLOT_BYTES = 128;
 
 struct stats_t {
-    uint32_t pages;       // 已从页后端取得的页数
-    uint32_t slots;       // pages * (PAGE / SLOT_BYTES)
-    uint32_t in_use;      // 已借出槽数
+    u32 pages;       // 已从页后端取得的页数
+    u32 slots;       // pages * (PAGE / SLOT_BYTES)
+    u32 in_use;      // 已借出槽数
 };
 
 status init();

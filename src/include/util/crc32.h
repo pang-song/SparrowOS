@@ -16,20 +16,20 @@
  *     不在契约内，需要时在测试入口先预热一次。
  *   · 不做端序转换：调用方保证 bytes 就是盘上字节序。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 
 namespace crc32 {
 
 /// 一次性计算：等价于 begin() + update() + finish()。
-uint32_t compute(const void* data, uint64_t len);
+u32 compute(const void* data, u64 len);
 
 /// 流式计算起点（内部状态已取反）。
-uint32_t begin();
+u32 begin();
 
 /// 追加一段字节。
-uint32_t update(uint32_t state, const void* data, uint64_t len);
+u32 update(u32 state, const void* data, u64 len);
 
 /// 收尾（再次取反）。
-uint32_t finish(uint32_t state);
+u32 finish(u32 state);
 
 } // namespace crc32

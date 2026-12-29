@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 
 // ════════════════════════════════════════════════════════════════
 // serial_port — 三端共用的 16550 轮询串口驱动
@@ -33,10 +33,10 @@ extern "C" {
 /// 串口寄存器基址。0 = 无串口（默认值：任一端尚未落账时绝不 I/O）。
 /// ⚠ kernel 异常入口汇编按【裸符号名】直接读它的低 16 位当 I/O 端口
 ///   （src/arch/x86_64/Interrupts/Sysdef_exception_entries.asm），勿改名/改类型。
-extern uint32_t g_uart_base_port;
+extern u32 g_uart_base_port;
 
 /// 定格基址：0 或 1..0xFFFF 合法；其余一律按"无串口"处理（fail-safe）。
-void serial_set_base_port(uint32_t port);
+void serial_set_base_port(u32 port);
 
 /// 把 UART 编成 115200 8N1、FIFO 开、轮询发送（关中断）。
 /// 基址 == 0 时直接返回，不碰任何端口。
@@ -46,6 +46,6 @@ void serial_port_init();
 void polling_putc(char c);
 
 /// 轮询发送 len 字节（遇 '\0' 跳过）。基址 == 0 时整段 no-op。
-void polling_puts(const char* str, uint64_t len);
+void polling_puts(const char* str, u64 len);
 
 }

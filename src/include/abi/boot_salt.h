@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 
 // ════════════════════════════════════════════════════════════════
 // boot_salt.h — 本次启动的「冻结盐」（init 生成 → 三世界共用）
@@ -29,19 +29,19 @@
 //   panic_bbs_t::boot_salt（panic 认领）。**权威值是 text**，三端零重编码。
 // ════════════════════════════════════════════════════════════════
 
-inline constexpr uint32_t BOOT_SALT_CHARS          = 20;   // 20 字符 Base32 = 100 bit
-inline constexpr uint32_t BOOT_SALT_TEXT_CAP        = 24;   // 20 + NUL + 对齐余量
-inline constexpr uint32_t BOOT_SALT_DIGEST_BYTES    = 16;
-inline constexpr uint32_t BOOT_SALT_LAYOUT_VERSION  = 1;
+inline constexpr u32 BOOT_SALT_CHARS          = 20;   // 20 字符 Base32 = 100 bit
+inline constexpr u32 BOOT_SALT_TEXT_CAP        = 24;   // 20 + NUL + 对齐余量
+inline constexpr u32 BOOT_SALT_DIGEST_BYTES    = 16;
+inline constexpr u32 BOOT_SALT_LAYOUT_VERSION  = 1;
 
 /// Crockford Base32：数字 + 去掉 I/L/O/U 的大写字母，共 32 个（大小写不敏感）。
 inline constexpr char BOOT_SALT_B32_ALPHABET[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 struct boot_salt_t {
-    uint32_t struct_bytes;                     ///< = sizeof(boot_salt_t)，自描述
-    uint32_t layout_version;                   ///< BOOT_SALT_LAYOUT_VERSION
+    u32 struct_bytes;                     ///< = sizeof(boot_salt_t)，自描述
+    u32 layout_version;                   ///< BOOT_SALT_LAYOUT_VERSION
     char     text[BOOT_SALT_TEXT_CAP];         ///< 权威串（20 字符 + NUL）
-    uint8_t  digest[BOOT_SALT_DIGEST_BYTES];   ///< 原始 hash（重编码/审计用）
+    u8  digest[BOOT_SALT_DIGEST_BYTES];   ///< 原始 hash（重编码/审计用）
 };
 static_assert(sizeof(boot_salt_t) == 0x30,
               "boot_salt_t 必须 0x30 字节（资产名写死 blob 0x30）");
@@ -52,34 +52,34 @@ inline bool boot_salt_is_usable(const boot_salt_t* s)
     if (s->struct_bytes != sizeof(boot_salt_t)) return false;
     if (s->layout_version != BOOT_SALT_LAYOUT_VERSION) return false;
     if (s->text[BOOT_SALT_CHARS] != '\0') return false;
-    for (uint32_t i = 0; i < BOOT_SALT_CHARS; ++i) {
+    for (u32 i = 0; i < BOOT_SALT_CHARS; ++i) {
         bool ok = false;
-        for (uint32_t k = 0; k < 32; ++k)
+        for (u32 k = 0; k < 32; ++k)
             if (BOOT_SALT_B32_ALPHABET[k] == s->text[i]) { ok = true; break; }
         if (!ok) return false;
     }
     return true;
 }
 
-inline uint32_t boot_salt_b32_value(char c)
+inline u32 boot_salt_b32_value(char c)
 {
-    for (uint32_t i = 0; i < 32; ++i)
+    for (u32 i = 0; i < 32; ++i)
         if (BOOT_SALT_B32_ALPHABET[i] == c) return i;
     return 0;   // 非法字符按 0（编码器只产合法串，兜底不放大伤害）
 }
 
-inline uint8_t boot_salt_digest_bit(const uint8_t* d, uint32_t bit)
+inline u8 boot_salt_digest_bit(const u8* d, u32 bit)
 {
-    return (uint8_t)((d[bit >> 3] >> (7u - (bit & 7u))) & 1u);
+    return (u8)((d[bit >> 3] >> (7u - (bit & 7u))) & 1u);
 }
 
 /// digest 的前 100 bit（MSB-first）→ 20 字符 Base32 + NUL。
-inline void boot_salt_encode(const uint8_t digest[BOOT_SALT_DIGEST_BYTES],
+inline void boot_salt_encode(const u8 digest[BOOT_SALT_DIGEST_BYTES],
                              char out[BOOT_SALT_TEXT_CAP])
 {
-    for (uint32_t i = 0; i < BOOT_SALT_CHARS; ++i) {
-        uint32_t v = 0;
-        for (uint32_t b = 0; b < 5; ++b)
+    for (u32 i = 0; i < BOOT_SALT_CHARS; ++i) {
+        u32 v = 0;
+        for (u32 b = 0; b < 5; ++b)
             v = (v << 1) | boot_salt_digest_bit(digest, i * 5u + b);
         out[i] = BOOT_SALT_B32_ALPHABET[v];
     }
@@ -88,20 +88,20 @@ inline void boot_salt_encode(const uint8_t digest[BOOT_SALT_DIGEST_BYTES],
 
 /// 20 字符 Base32 串 + delta（撞名兜底：attempt = 0,1,2...）。
 /// 大端进位（末位是个位）；溢出回绕（attempt 很小，实际不会发生）。
-inline void boot_salt_b32_plus(const char* base, uint32_t delta,
+inline void boot_salt_b32_plus(const char* base, u32 delta,
                                char out[BOOT_SALT_TEXT_CAP])
 {
-    uint8_t d[BOOT_SALT_CHARS];
-    for (uint32_t i = 0; i < BOOT_SALT_CHARS; ++i)
-        d[i] = (uint8_t)boot_salt_b32_value(base[i]);
+    u8 d[BOOT_SALT_CHARS];
+    for (u32 i = 0; i < BOOT_SALT_CHARS; ++i)
+        d[i] = (u8)boot_salt_b32_value(base[i]);
 
-    uint32_t carry = delta;
-    for (int32_t i = (int32_t)BOOT_SALT_CHARS - 1; i >= 0 && carry != 0; --i) {
-        uint32_t v = (uint32_t)d[i] + carry;
-        d[i]  = (uint8_t)(v & 31u);
+    u32 carry = delta;
+    for (i32 i = (i32)BOOT_SALT_CHARS - 1; i >= 0 && carry != 0; --i) {
+        u32 v = (u32)d[i] + carry;
+        d[i]  = (u8)(v & 31u);
         carry = v >> 5;
     }
-    for (uint32_t i = 0; i < BOOT_SALT_CHARS; ++i)
+    for (u32 i = 0; i < BOOT_SALT_CHARS; ++i)
         out[i] = BOOT_SALT_B32_ALPHABET[d[i]];
     out[BOOT_SALT_CHARS] = '\0';
 }

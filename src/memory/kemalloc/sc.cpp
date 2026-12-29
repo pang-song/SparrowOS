@@ -2,6 +2,7 @@
 // 算法参考 jemalloc v5.3.1 src/sc.c（BSD-2-Clause），按本仓场景重写：
 // 去掉 ptr_bits 相关的大类、只保留到 small_max，并用 status 代替 assert。
 
+#include "abi/base_types.h"
 #include "memory/kemalloc/sc.h"
 
 namespace kemalloc {
@@ -13,23 +14,23 @@ constexpr int LG_TINY_MIN = 3;
 constexpr int LG_QUANTUM = 4;
 constexpr int LG_PAGE = 12;
 constexpr int LG_NGROUP = 2;
-constexpr uint32_t PAGE_SIZE = 1u << LG_PAGE;
+constexpr u32 PAGE_SIZE = 1u << LG_PAGE;
 
 struct raw_class {
-    uint32_t size;
+    u32 size;
     int lg_base;
     int lg_delta;
     int ndelta;
 };
 
 class_info g_info[KEMALLOC_MAX_CLASSES];
-uint16_t g_lookup[KEMALLOC_SMALL_MAX_LIMIT + 1];
-uint32_t g_class_count = 0;
+u16 g_lookup[KEMALLOC_SMALL_MAX_LIMIT + 1];
+u32 g_class_count = 0;
 bool g_ready = false;
 
-uint32_t lg_ceil_u32(uint32_t v) {
-    uint32_t r = 0;
-    uint32_t x = v - 1;
+u32 lg_ceil_u32(u32 v) {
+    u32 r = 0;
+    u32 x = v - 1;
     while (x != 0) {
         x >>= 1;
         ++r;
@@ -38,9 +39,9 @@ uint32_t lg_ceil_u32(uint32_t v) {
 }
 
 // 最小公倍数页数；独立于生成循环，供自检重算。
-uint32_t slab_pages_recompute(uint32_t region_size) {
-    uint32_t try_pages = 1;
-    uint32_t try_bytes = PAGE_SIZE;
+u32 slab_pages_recompute(u32 region_size) {
+    u32 try_pages = 1;
+    u32 try_bytes = PAGE_SIZE;
     // 上界：region_size / gcd 最多 region_size 页；实际 <= 8。
     while (try_bytes % region_size != 0) {
         ++try_pages;
@@ -51,7 +52,7 @@ uint32_t slab_pages_recompute(uint32_t region_size) {
 
 }  // namespace
 
-status build(uint32_t small_max_bytes) {
+status build(u32 small_max_bytes) {
     g_ready = false;
     if (small_max_bytes < (1u << LG_TINY_MIN) ||
         small_max_bytes > KEMALLOC_SMALL_MAX_LIMIT) {
@@ -59,15 +60,15 @@ status build(uint32_t small_max_bytes) {
     }
 
     raw_class raw[KEMALLOC_MAX_CLASSES];
-    uint32_t n = 0;
+    u32 n = 0;
     bool done = false;
 
     auto emit = [&](int lg_base, int lg_delta, int ndelta) -> bool {
         if (n >= KEMALLOC_MAX_CLASSES) {
             return false;  // 表满（不会发生在 small_max <= 8K）
         }
-        uint32_t size =
-            static_cast<uint32_t>((1u << lg_base) + (static_cast<uint32_t>(ndelta) << lg_delta));
+        u32 size =
+            static_cast<u32>((1u << lg_base) + (static_cast<u32>(ndelta) << lg_delta));
         raw[n++] = raw_class{size, lg_base, lg_delta, ndelta};
         return size < small_max_bytes;  // true = 还需要继续
     };
@@ -137,7 +138,7 @@ status build(uint32_t small_max_bytes) {
     g_class_count = n;
 
     // class -> 尺寸 / slab 布局表。
-    for (uint32_t i = 0; i < n; ++i) {
+    for (u32 i = 0; i < n; ++i) {
         class_info& ci = g_info[i];
         ci.region_size = raw[i].size;
         ci.slab_data_pages = slab_pages_recompute(raw[i].size);
@@ -148,16 +149,16 @@ status build(uint32_t small_max_bytes) {
 
     // size -> class 查表：0 表示非法，其余存 class_index + 1（uint16 便于 0 哨兵）。
     // 由于类尺寸严格递增，顺序扫描即可。
-    uint32_t ci = 0;
-    for (uint32_t s = 1; s <= small_max_bytes; ++s) {
+    u32 ci = 0;
+    for (u32 s = 1; s <= small_max_bytes; ++s) {
         while (ci + 1 < n && g_info[ci].region_size < s) {
             ++ci;
         }
-        g_lookup[s] = static_cast<uint16_t>(ci + 1);
+        g_lookup[s] = static_cast<u16>(ci + 1);
     }
 
     // ── 自检 ────────────────────────────────────────────────────────────
-    for (uint32_t i = 0; i < n; ++i) {
+    for (u32 i = 0; i < n; ++i) {
         const class_info& c = g_info[i];
         if (i > 0 && g_info[i - 1].region_size >= c.region_size) {
             return status::internal_error;  // 必须严格递增
@@ -180,12 +181,12 @@ status build(uint32_t small_max_bytes) {
         }
     }
     // 查表自洽：class(s) 是最小可容纳 s 的类。
-    for (uint32_t s = 1; s <= small_max_bytes; ++s) {
-        uint16_t v = g_lookup[s];
+    for (u32 s = 1; s <= small_max_bytes; ++s) {
+        u16 v = g_lookup[s];
         if (v == 0 || v > n) {
             return status::internal_error;
         }
-        uint32_t idx = v - 1;
+        u32 idx = v - 1;
         if (g_info[idx].region_size < s) {
             return status::internal_error;
         }
@@ -198,7 +199,7 @@ status build(uint32_t small_max_bytes) {
         return status::internal_error;
     }
     bool has_quantum = false;
-    for (uint32_t i = 0; i < n; ++i) {
+    for (u32 i = 0; i < n; ++i) {
         if (g_info[i].region_size == (1u << LG_QUANTUM)) {
             has_quantum = true;
         }
@@ -211,11 +212,11 @@ status build(uint32_t small_max_bytes) {
     return status::ok;
 }
 
-uint32_t class_count() { return g_class_count; }
+u32 class_count() { return g_class_count; }
 
-const class_info& info(uint32_t class_index) { return g_info[class_index]; }
+const class_info& info(u32 class_index) { return g_info[class_index]; }
 
-int lookup(size_t bytes, uint8_t align_log2) {
+int lookup(size_t bytes, u8 align_log2) {
     if (!g_ready || bytes == 0 || bytes > KEMALLOC_SMALL_MAX_LIMIT) {
         return -1;
     }
@@ -225,9 +226,9 @@ int lookup(size_t bytes, uint8_t align_log2) {
     if (align_log2 > LG_PAGE) {
         return -1;  // 超过一页，本阶段不支持
     }
-    uint32_t align = 1u << align_log2;
+    u32 align = 1u << align_log2;
     // 从「至少能放大 bytes」的类开始，再按对齐要求向后走。
-    uint32_t idx = static_cast<uint32_t>(g_lookup[bytes] - 1);
+    u32 idx = static_cast<u32>(g_lookup[bytes] - 1);
     while (idx < g_class_count) {
         if (g_info[idx].region_size % align == 0) {
             return static_cast<int>(idx);

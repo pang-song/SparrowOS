@@ -82,7 +82,7 @@
  *   实例放在静态存储上并 `new (ptr) e1000e_device_v1_t(bdf)`（禁止全局 C++
  *   构造函数；`-Werror=class-memaccess` 也不允许 memset 代替构造）。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "abi/src_loc.h"                                   // loc_code_t / SRC_LOC()
 #include "arch/x86_64/PCIe/pcie_config.h"                  // pcie_cfg::bdf_t
@@ -101,7 +101,7 @@ struct interrupt_token_t;
 
 class e1000e_device_v1_t;
 /// ISR 入口：`interrupt_token_t.func` 直接取它的地址；token_private 存 this。
-uint64_t e1000e_v1_tx_isr(interrupt_token_t* token);
+u64 e1000e_v1_tx_isr(interrupt_token_t* token);
 
 /**
  * 一帧的物理视图（`net::frame_descriptor_t` 的历史名字）。
@@ -122,16 +122,16 @@ using mac_frame_descriptors_t = net::frame_descriptor_t;
  * 不设（= 落 `klog::printk` 持久环）。格式串在 device 侧统一补 `[e1000e] `。
  */
 struct e1000e_log_sink {
-    void (*print)(void* ud, uint8_t level, const char* fmt, ...);
+    void (*print)(void* ud, u8 level, const char* fmt, ...);
     void* ud;
 };
 
 class e1000e_device_v1_t : public net::device {
-    friend uint64_t e1000e_v1_tx_isr(interrupt_token_t* token);
+    friend u64 e1000e_v1_tx_isr(interrupt_token_t* token);
 
 public:
     /// 本跳能到达终点的阶段（全量 online 的 9 态在后续跳补齐）。
-    enum class phase_t : uint8_t {
+    enum class phase_t : u8 {
         absent = 0,   ///< 未定位；只有构造后的初值
         located,      ///< 配置空间身份 + BAR0 已映射，尚未碰设备状态机
         quiesced,     ///< IMC=~0、TCTL/RCTL.EN=0、环寄存器已零化并回读
@@ -141,7 +141,7 @@ public:
     };
 
     /// 链路观测结果（H1 只记录，**不是** online 的成败条件）。
-    enum class link_state_t : uint8_t {
+    enum class link_state_t : u8 {
         unknown = 0,
         down,
         up,
@@ -149,32 +149,32 @@ public:
 
     /// 计数与证据。`stats()` 只读快照，kshell 打印用；所有写者都在 TX_lock 内。
     struct stats_t {
-        uint64_t batches_submitted;
-        uint64_t frames_submitted;
-        uint64_t batches_completed;
-        uint64_t frames_completed;
-        uint64_t doorbells;         ///< TDT 写次数（一批一次）
-        uint64_t reclaimed_slots;   ///< 回收的槽数累计
-        uint64_t rejected_not_ready;///< phase != tx_ready 的提交
-        uint64_t rejected_no_room;  ///< 留一空槽后仍放不下
-        uint64_t rejected_bad_len;  ///< len < 14 或 > max_frame_bytes（默认 9014）
-        uint64_t rejected_bad_arg;  ///< desc_arr / out_wait_token 为空
-        uint64_t bad_status_slots;  ///< 完成时见到 EC/LC/TU 的槽数（不致命，只记账）
-        uint64_t tx_stuck_polls;    ///< 队头批次连续 N 轮未完成的自增计数
-        uint64_t last_completed_handle;
+        u64 batches_submitted;
+        u64 frames_submitted;
+        u64 batches_completed;
+        u64 frames_completed;
+        u64 doorbells;         ///< TDT 写次数（一批一次）
+        u64 reclaimed_slots;   ///< 回收的槽数累计
+        u64 rejected_not_ready;///< phase != tx_ready 的提交
+        u64 rejected_no_room;  ///< 留一空槽后仍放不下
+        u64 rejected_bad_len;  ///< len < 14 或 > max_frame_bytes（默认 9014）
+        u64 rejected_bad_arg;  ///< desc_arr / out_wait_token 为空
+        u64 bad_status_slots;  ///< 完成时见到 EC/LC/TU 的槽数（不致命，只记账）
+        u64 tx_stuck_polls;    ///< 队头批次连续 N 轮未完成的自增计数
+        u64 last_completed_handle;
         // ── 第二跳：TX 中断面 / 阻塞等待 ──────────────────────────
-        uint64_t tx_irqs;           ///< ISR 里命中 ICR.TXDW 的次数
-        uint64_t rx_irqs;           ///< ISR 里命中已 arm 的 RXT0/RXDMT0 的次数（D1）
-        uint64_t isr_entries;       ///< ISR 进入次数（含空 ICR）
-        uint64_t isr_spurious;      ///< 进入但 ICR==0（假中断/共享向量）
-        uint64_t isr_unhandled;     ///< ICR 里出现未启用原因的次数（已 mask-on-fault）
-        uint64_t wait_calls;        ///< tx_wait_on 调用次数
-        uint64_t wait_blocks;       ///< 真的落槽睡下去的次数
-        uint64_t wait_wakeups;      ///< 由 ISR/offline 唤醒返回的次数
-        uint64_t wait_races;        ///< 进 tx_wait_on 时谓词已翻、直接返回的次数
-        uint64_t wait_spurious;     ///< 醒来但谓词仍相等的次数（正常恒 0）
-        uint64_t wait_aborted;      ///< 醒来发现 phase 已离开 tx_ready（offline 放弃）
-        uint64_t teardown_isr_busy; ///< teardown 时 ISR 仍在飞、跳过环释放的次数
+        u64 tx_irqs;           ///< ISR 里命中 ICR.TXDW 的次数
+        u64 rx_irqs;           ///< ISR 里命中已 arm 的 RXT0/RXDMT0 的次数（D1）
+        u64 isr_entries;       ///< ISR 进入次数（含空 ICR）
+        u64 isr_spurious;      ///< 进入但 ICR==0（假中断/共享向量）
+        u64 isr_unhandled;     ///< ICR 里出现未启用原因的次数（已 mask-on-fault）
+        u64 wait_calls;        ///< tx_wait_on 调用次数
+        u64 wait_blocks;       ///< 真的落槽睡下去的次数
+        u64 wait_wakeups;      ///< 由 ISR/offline 唤醒返回的次数
+        u64 wait_races;        ///< 进 tx_wait_on 时谓词已翻、直接返回的次数
+        u64 wait_spurious;     ///< 醒来但谓词仍相等的次数（正常恒 0）
+        u64 wait_aborted;      ///< 醒来发现 phase 已离开 tx_ready（offline 放弃）
+        u64 teardown_isr_busy; ///< teardown 时 ISR 仍在飞、跳过环释放的次数
     };
 
     /**
@@ -190,24 +190,24 @@ public:
      */
     struct phy_report_t {
         bool     id_ok;           ///< PHY ID 读成功（两半都满足 READY/ERROR/echo）
-        uint32_t phy_id;          ///< PHYSID1 << 16 | PHYSID2（失败时可能是垃圾）
-        uint32_t expect_id;       ///< 家族 profile 的期望 PHY ID（0x015400A0 表尾缺省）
+        u32 phy_id;          ///< PHYSID1 << 16 | PHYSID2（失败时可能是垃圾）
+        u32 expect_id;       ///< 家族 profile 的期望 PHY ID（0x015400A0 表尾缺省）
         bool     mdic_ready;
         bool     mdic_error;
         bool     mdic_echo_ok;
-        uint16_t bmcr;
-        uint16_t bmsr;
-        uint32_t ctrl;
-        uint32_t ctrl_ext;
-        uint32_t status;
-        uint32_t fwsm;
-        uint32_t extcnf_ctrl;
-        uint32_t extcnf_size;     ///< H2e：扩展配置区长度（决定 sw_lcd 是否有活）
-        uint32_t fextnvm;         ///< H2e：bit27 = SW_CONFIG_ICH8M（LCD/OEM 是否需 SW 补）
-        uint32_t phy_ctrl;        ///< H2e：GBE_DISABLE / D0A_LPLU（oem_bits 的输入）
-        uint32_t kmrnctrlsta;
-        uint32_t pba;
-        uint8_t  rar[6];          ///< RAR0（RAL0/RAH0），线上 src 的权威来源
+        u16 bmcr;
+        u16 bmsr;
+        u32 ctrl;
+        u32 ctrl_ext;
+        u32 status;
+        u32 fwsm;
+        u32 extcnf_ctrl;
+        u32 extcnf_size;     ///< H2e：扩展配置区长度（决定 sw_lcd 是否有活）
+        u32 fextnvm;         ///< H2e：bit27 = SW_CONFIG_ICH8M（LCD/OEM 是否需 SW 补）
+        u32 phy_ctrl;        ///< H2e：GBE_DISABLE / D0A_LPLU（oem_bits 的输入）
+        u32 kmrnctrlsta;
+        u32 pba;
+        u8  rar[6];          ///< RAR0（RAL0/RAH0），线上 src 的权威来源
     };
 
     // ── 构造（BDF 由调用方注入；本跳不做内部枚举）────────────────
@@ -301,8 +301,8 @@ public:
      *   · `regs_ == nullptr` → 与 `read_phy_report` 相同的临时只读挂载
      *     （只置 Command.MEM，访问完恢复原值）。
      */
-    loc_code_t phy_read(uint32_t page, uint32_t reg, uint16_t* out);
-    loc_code_t phy_write(uint32_t page, uint32_t reg, uint16_t value);
+    loc_code_t phy_read(u32 page, u32 reg, u16* out);
+    loc_code_t phy_write(u32 page, u32 reg, u16 value);
 
     /**
      * NVM 字读（R0.5，只读）。`word_off` / `count` 是 NVM **字**。
@@ -315,7 +315,7 @@ public:
      * （82574，本轮未实现 EERD 路径）→ `SRC_LOC()`；`regs_ == nullptr` →
      * 与 `phy_read` 相同的临时只读挂载（只置 Command.MEM，读完恢复）。
      */
-    loc_code_t nvm_read(uint16_t word_off, uint16_t count, uint16_t* out);
+    loc_code_t nvm_read(u16 word_off, u16 count, u16* out);
 
     /// 是否有家族 profile（= 是否被家族门禁放行）。I219 在 H1 为 false。
     bool has_family_profile() const { return profile_ != nullptr; }
@@ -361,12 +361,12 @@ public:
 
     /// 逐组开关（D0b1 bisect）：bit0 KMRN CTRL / bit1 769.23 /
     /// bit2 769.16 / bit3 776.20+776.23。0 = 整块不跑（默认）。
-    void set_jumbo_phy_mask(uint32_t mask) { jumbo_phy_mask_ = mask; }
-    uint32_t jumbo_phy_mask() const { return jumbo_phy_mask_; }
+    void set_jumbo_phy_mask(u32 mask) { jumbo_phy_mask_ = mask; }
+    u32 jumbo_phy_mask() const { return jumbo_phy_mask_; }
     /// MAC 侧那一条（`FFLT_DBG`）—— 本机唯一还没被证否的部分，也是
     /// `e1000e online jumbo` 默认打开的集合。
-    static constexpr uint32_t kJumboMaskMacOnly = 1u << 4;
-    static constexpr uint32_t kJumboMaskAll     = 0x1Fu;
+    static constexpr u32 kJumboMaskMacOnly = 1u << 4;
+    static constexpr u32 kJumboMaskAll     = 0x1Fu;
 
 
     // ── 数据面（本跳唯一目标）─────────────────────────────────────
@@ -407,8 +407,8 @@ public:
      * `TIDV/TADV` 保持 0。`TCTL.PSP` 在 TX 初始化时已置，短帧由硬件补齐。
      */
     loc_code_t send_frame_async(mac_frame_descriptors_t* desc_arr,
-                                uint16_t descs_count,
-                                uint64_t* out_wait_token) override;
+                                u16 descs_count,
+                                u64* out_wait_token) override;
 
     /**
      * 回收：从 `next_to_clean` 起逐**批**判 DD（只看批尾槽），完成则整批
@@ -429,7 +429,7 @@ public:
      * 注意：`tx_reclaim()` 从 ISR 调用时，`bq_flush_pending()` 会在中断上下文
      * 里做状态迁移 + 跨核入队；这是 NVMe 完成路径已验证的形状，不是新发明。
      */
-    uint16_t tx_reclaim();
+    u16 tx_reclaim();
 
     /**
      * 等待该 handle 对应的批次完成。**本跳是真阻塞**（调用号 9
@@ -460,25 +460,25 @@ public:
      * handle 里带队列号但**不带设备实例号**：v1 单设备没有实际风险，但把它
      * 传给另一颗设备的同名对象不会被发现——调用方自己保证来源正确。
      */
-    loc_code_t tx_wait_on(uint64_t wait_token) override;
+    loc_code_t tx_wait_on(u64 wait_token) override;
     /// 当前可用槽数（已扣除留空那一个）。内部取 TX_lock，只给 status 用。
-    uint16_t tx_free_slots() override;
+    u16 tx_free_slots() override;
 
     // ── handle 编解码（dump/CI 断言要用，故公开）──────────────────
-    static constexpr uint64_t handle_slot_mask = 0x000000000000FFFFull;
-    static constexpr uint64_t handle_qid_mask  = 0x0000000000FF0000ull;
-    static constexpr uint64_t handle_qid_shift = 16;
-    static constexpr uint64_t handle_gen_shift = 32;
+    static constexpr u64 handle_slot_mask = 0x000000000000FFFFull;
+    static constexpr u64 handle_qid_mask  = 0x0000000000FF0000ull;
+    static constexpr u64 handle_qid_shift = 16;
+    static constexpr u64 handle_gen_shift = 32;
 
-    static constexpr uint64_t make_handle(uint16_t slot, uint8_t qid, uint32_t gen)
+    static constexpr u64 make_handle(u16 slot, u8 qid, u32 gen)
     {
-        return (uint64_t)slot
-             | ((uint64_t)qid << handle_qid_shift)
-             | ((uint64_t)gen << handle_gen_shift);
+        return (u64)slot
+             | ((u64)qid << handle_qid_shift)
+             | ((u64)gen << handle_gen_shift);
     }
-    static constexpr uint16_t handle_slot(uint64_t h) { return (uint16_t)(h & handle_slot_mask); }
-    static constexpr uint8_t  handle_qid(uint64_t h)  { return (uint8_t)((h & handle_qid_mask) >> handle_qid_shift); }
-    static constexpr uint32_t handle_gen(uint64_t h)  { return (uint32_t)(h >> handle_gen_shift); }
+    static constexpr u16 handle_slot(u64 h) { return (u16)(h & handle_slot_mask); }
+    static constexpr u8  handle_qid(u64 h)  { return (u8)((h & handle_qid_mask) >> handle_qid_shift); }
+    static constexpr u32 handle_gen(u64 h)  { return (u32)(h >> handle_gen_shift); }
 
     // ── 观测 ─────────────────────────────────────────────────────
     phase_t phase() const { return phase_; }
@@ -488,41 +488,41 @@ public:
     /// 数据面全开（TX + 正式 RX）。`probe()` 在返回前已 `rx_start()`。
     bool ready() const override { return phase_ == phase_t::tx_ready; }
     bool link_up() const override { return link_state_ == link_state_t::up; }
-    uint32_t link_speed_mbps() const override { return link_speed_; }
+    u32 link_speed_mbps() const override { return link_speed_; }
     bool link_full_duplex() const override { return link_fd_; }
-    uint16_t device_id() const { return device_id_; }
-    uint16_t vendor_id() const { return vendor_id_; }
+    u16 device_id() const { return device_id_; }
+    u16 vendor_id() const { return vendor_id_; }
     e1000e_abi::device::mac_type mac_type() const { return mac_type_; }
     const stats_t& stats() const { return stats_; }
 
     // ── H1：PHY / 链路观测 ───────────────────────────────────────
     link_state_t link_state() const { return link_state_; }
-    uint32_t     link_speed() const { return link_speed_; }  ///< Mbit/s；0 = 未知
-    uint32_t     phy_id() const { return phy_id_; }
+    u32     link_speed() const { return link_speed_; }  ///< Mbit/s；0 = 未知
+    u32     phy_id() const { return phy_id_; }
     /**
      * H3：站 MAC（RAR0）缓存。`tx_setup()` 成功后读 RAL0/RAH0 一次并缓存，
      * hello 每轮组帧直接取，不再逐轮 MMIO。
      * 返回 false = 缓存尚无效（还没成功 probe/tx_setup）。
      * `out` 必须是 6 字节；失败时不写。
      */
-    bool station_mac(uint8_t out[6]) const override;
+    bool station_mac(u8 out[6]) const override;
 
     /// MSI 面观测（未建立时 vector=0xFF、cap=0、active=false）。
     bool     msi_active() const { return msi_enabled_; }
-    uint8_t  msi_vector() const { return msi_vector_; }
-    uint8_t  msi_cap_offset() const { return msi_cap_off_; }
+    u8  msi_vector() const { return msi_vector_; }
+    u8  msi_cap_offset() const { return msi_cap_off_; }
     bool     msix_disabled_at_probe() const { return msix_enable_cleared_; }
-    uint32_t msi_ims_armed() const { return ims_armed_; }
-    uint16_t msix_ctrl_at_probe() const { return msix_ctrl_at_probe_; }
-    uint32_t ims_at_probe() const { return ims_at_probe_; }
+    u32 msi_ims_armed() const { return ims_armed_; }
+    u16 msix_ctrl_at_probe() const { return msix_ctrl_at_probe_; }
+    u32 ims_at_probe() const { return ims_at_probe_; }
 
     /**
      * 寄存器直读/直写（仅诊断与静默/回读使用；数据面走描述符）。
      * 未映射时返回 0xFFFFFFFF / 写入无效 —— 调用方必须先用 `phase()`
      * 保证已 locate，否则这就是一条「静默什么都没做」的路径。
      */
-    uint32_t read_reg(uint32_t off) const;
-    void     write_reg(uint32_t off, uint32_t value);
+    u32 read_reg(u32 off) const;
+    void     write_reg(u32 off, u32 value);
 
     /**
      * MMIO 写屏障：回读一个与写操作无关的寄存器（`STATUS`）把写压到设备。
@@ -537,8 +537,8 @@ public:
     /// 一致；两处各写一份数字迟早漂移。依据是 Linux
     /// `e1000_pch_mtp_info.max_hw_frame_size = 9022`
     /// （MTU 9000 + VLAN_ETH_HLEN 18 + FCS 4），所以 9014 是硬上界。
-    static constexpr uint16_t default_mtu_bytes       = 9000;
-    static constexpr uint16_t default_max_frame_bytes = default_mtu_bytes + 14;
+    static constexpr u16 default_mtu_bytes       = 9000;
+    static constexpr u16 default_max_frame_bytes = default_mtu_bytes + 14;
 
     // ── RX（R0：纯轮询取证）────────────────────────────────────────
     //
@@ -549,10 +549,10 @@ public:
     // 正式版：`online` 建环并常开；ISR 做帧级校验 + 14 B 分类，然后把
     // 帧视图交给协议前端注册的 sink（`src/net/spdb/` 等）。驱动不认识
     // 协议载荷，也不持有协议缓冲。
-    static constexpr uint16_t rx_desc_count = 256;
+    static constexpr u16 rx_desc_count = 256;
 
     /// 默认单描述符缓冲大小 = `RCTL.BSEX=1 + SZ_16384`。一帧一描述符。
-    static constexpr uint32_t rx_default_buffer_bytes = 16384;
+    static constexpr u32 rx_default_buffer_bytes = 16384;
 
     /// D0 允许的缓冲尺寸（= RCTL 的合法编码集合，`csr_bits.hpp:141-149`）。
     ///
@@ -561,10 +561,10 @@ public:
     /// 16384 vs 4096 就能判定 —— 16384 出 1 条 `length=9014, EOP=1`，
     /// 4096 出 3 条 `4096/4096/822`（前两条 `EOP=0`）。**尺寸编码被硬件
     /// 认下**这件事，只能靠这个 A/B 证，不能靠回读 RCTL 的位。
-    static constexpr uint32_t rx_buffer_bytes_min = 1024;
-    static constexpr uint32_t rx_buffer_bytes_max = 16384;
+    static constexpr u32 rx_buffer_bytes_min = 1024;
+    static constexpr u32 rx_buffer_bytes_max = 16384;
 
-    enum class rx_state_t : uint8_t {
+    enum class rx_state_t : u8 {
         off = 0,   ///< 环未建立（或已拆除）：RCTL.EN=0
         ready,     ///< 环已建立、RCTL.EN=1，由 ISR 排空
     };
@@ -572,63 +572,63 @@ public:
     /// RX 侧计数。与 `stats_t`（TX）分开：两者的写者/生命周期不同，
     /// 混在一张表里会让 `status` 的字段顺序随功能漂移。
     struct rx_stats_t {
-        uint64_t frames;         ///< 完成并被交还的描述符数
-        uint64_t bytes;          ///< 累计 L2 长度（不含 FCS）
-        uint64_t non_eop;        ///< `EOP=0`：只可能是配置错或帧 > 16 K
-        uint64_t bad_frame;      ///< `CE/SE/SEQ/CXE/RXE`（坏帧照常交还）
-        uint64_t runt;           ///< `length < 60`
-        uint64_t oversize;       ///< `length > default_max_frame_bytes`（D1 帧级丢弃）
-        uint64_t len_saturated;  ///< `length == 本环缓冲尺寸`：满格/被截断
-        uint32_t min_len;        ///< 见过的最小 length（`frames==0` 时无意义）
-        uint32_t max_len;        ///< 见过的最大 length
+        u64 frames;         ///< 完成并被交还的描述符数
+        u64 bytes;          ///< 累计 L2 长度（不含 FCS）
+        u64 non_eop;        ///< `EOP=0`：只可能是配置错或帧 > 16 K
+        u64 bad_frame;      ///< `CE/SE/SEQ/CXE/RXE`（坏帧照常交还）
+        u64 runt;           ///< `length < 60`
+        u64 oversize;       ///< `length > default_max_frame_bytes`（D1 帧级丢弃）
+        u64 len_saturated;  ///< `length == 本环缓冲尺寸`：满格/被截断
+        u32 min_len;        ///< 见过的最小 length（`frames==0` 时无意义）
+        u32 max_len;        ///< 见过的最大 length
         // ── D1 分类计数（R2b）────────────────────────────────────
         // 只数「通过帧级校验」的帧（EOP、无 frame error、60..kMaxL2）。
         // VLAN 帧计入 vlan_seen **并且**按内层 EtherType 再进一个桶。
-        uint64_t cls_arp;
-        uint64_t cls_ipv4;
-        uint64_t cls_ipv6;
-        uint64_t cls_spdb;
-        uint64_t cls_other;
-        uint64_t cls_vlan_seen;
+        u64 cls_arp;
+        u64 cls_ipv4;
+        u64 cls_ipv6;
+        u64 cls_spdb;
+        u64 cls_other;
+        u64 cls_vlan_seen;
         // ── 正式 RX：sink 分发计数 ───────────────────────────────
-        uint64_t sink_delivered;        ///< 成功交给某 sink 的帧数
-        uint64_t sink_woke;             ///< sink 报告唤醒了消费者的次数
-        uint64_t unhandled[5];          ///< 无 sink 的类别计数（other 也在内）
+        u64 sink_delivered;        ///< 成功交给某 sink 的帧数
+        u64 sink_woke;             ///< sink 报告唤醒了消费者的次数
+        u64 unhandled[5];          ///< 无 sink 的类别计数（other 也在内）
     };
 
     /// 硬件统计快照（`R/clr` 寄存器只能靠前后两读做差，不能写清）。
     struct rx_hw_stats_t {
-        uint32_t gprc;      ///< 好帧接收计数（MAC 侧到底收了多少）
-        uint32_t mpc;       ///< missed packets（RX FIFO 溢出）
-        uint32_t rnbc;      ///< rx no buffers（描述符环耗尽）
-        uint32_t crcerrs;   ///< CRC 错误
-        uint32_t ruc;       ///< undersize
-        uint32_t roc;       ///< oversize
-        uint32_t fcruc;     ///< 不支持的流控帧
+        u32 gprc;      ///< 好帧接收计数（MAC 侧到底收了多少）
+        u32 mpc;       ///< missed packets（RX FIFO 溢出）
+        u32 rnbc;      ///< rx no buffers（描述符环耗尽）
+        u32 crcerrs;   ///< CRC 错误
+        u32 ruc;       ///< undersize
+        u32 roc;       ///< oversize
+        u32 fcruc;     ///< 不支持的流控帧
         // D0b1 补齐（2026-11-29）：RX 全坏时，只看 crcerrs 分不清「符号错」
         // 与「长度错」，这两类分别指向 PHY 模拟通路与 PHY→MAC 字节对齐。
-        uint32_t algnerrc;  ///< alignment error（符号/对齐错，PHY 侧）
-        uint32_t rlec;      ///< receive length error（长度错，含 preamble 少剥/多剥）
-        uint32_t rxerrc;    ///< 接收错误总数（含上面几项的总口径）
-        uint32_t cexterr;   ///< carrier extension error（半双工/速率不匹配的旁证）
+        u32 algnerrc;  ///< alignment error（符号/对齐错，PHY 侧）
+        u32 rlec;      ///< receive length error（长度错，含 preamble 少剥/多剥）
+        u32 rxerrc;    ///< 接收错误总数（含上面几项的总口径）
+        u32 cexterr;   ///< carrier extension error（半双工/速率不匹配的旁证）
     };
 
     /// `rx_setup()` 的回读证据 —— D0 的判据全在这里，不靠「应该生效了」。
     struct rx_report_t {
-        uint32_t buffer_bytes;     ///< 本次环的单描述符缓冲大小
-        uint32_t rctl_before;      ///< 编程前（上游残留值）
-        uint32_t rctl_configured;  ///< 本驱动写入的配置（未含 EN）
-        uint32_t rctl_after;       ///< 置 EN 后的回读
-        uint32_t rdlen_readback;   ///< 必须等于 ring_bytes
-        uint32_t rdh_at_setup;
-        uint32_t rdt_at_setup;
-        uint32_t rfctl_after;      ///< EXTEN 是否站住
-        uint32_t pba;              ///< RX FIFO 分配（巨帧判读用）
+        u32 buffer_bytes;     ///< 本次环的单描述符缓冲大小
+        u32 rctl_before;      ///< 编程前（上游残留值）
+        u32 rctl_configured;  ///< 本驱动写入的配置（未含 EN）
+        u32 rctl_after;       ///< 置 EN 后的回读
+        u32 rdlen_readback;   ///< 必须等于 ring_bytes
+        u32 rdh_at_setup;
+        u32 rdt_at_setup;
+        u32 rfctl_after;      ///< EXTEN 是否站住
+        u32 pba;              ///< RX FIFO 分配（巨帧判读用）
         /// D0b1 自证：描述符里写的第一个 buffer 地址 vs 我们实际分配的 buf_pa。
         /// 两者必须相等；不等就说明「硬件把帧写进了别的地方」
         /// （实机第二窗口读到金丝雀 0xA5 时靠这两格定位）。
-        uint64_t buf_pa_at_setup;
-        uint64_t ring0_buf_addr;
+        u64 buf_pa_at_setup;
+        u64 ring0_buf_addr;
         rx_hw_stats_t at_setup;    ///< 建环时的硬件计数快照
         rx_hw_stats_t at_teardown; ///< 拆环时的快照（delta 由 kshell 算）
     };
@@ -647,7 +647,7 @@ public:
     using rx_class_t          = net::rx_class_t;
     using rx_frame_view_t     = net::rx_frame_view_t;
     using rx_sink_ops         = net::rx_sink_ops;
-    static constexpr uint32_t kRxSinkWoke = net::kRxSinkWoke;
+    static constexpr u32 kRxSinkWoke = net::kRxSinkWoke;
 
     /**
      * 注册某类 EtherType 的 sink（实现见文件末尾的自由函数）。
@@ -682,7 +682,7 @@ public:
      * 幂等；未 ready 时返回 0。
      */
     loc_code_t rx_start() override;
-    loc_code_t rx_start_with(uint32_t buf_bytes);
+    loc_code_t rx_start_with(u32 buf_bytes);
     loc_code_t rx_stop() override;
 
     /**
@@ -721,7 +721,7 @@ public:
      * 任一步失败：停 EN、零化环寄存器、释放两块内存、`rx_state_t::off`，
      * 返回 `SRC_LOC()`；**不允许**留下「半边建立」的环给下一次猜。
      */
-    loc_code_t rx_setup(uint32_t buf_bytes = rx_default_buffer_bytes);
+    loc_code_t rx_setup(u32 buf_bytes = rx_default_buffer_bytes);
 
     /// 拆 RX 环（幂等）：停 EN → 等 10 ms（在飞 DMA 落地）→ 零化环寄存器并
     /// 回读 → 失引后释放缓冲/环 → `off`。`rx_stop()` / `offline()` 会调用。
@@ -734,7 +734,7 @@ public:
      * `woke_out`：若任一 sink 报告唤醒了消费者，置 true；ISR 据此返回
      * 调度 token。
      */
-    uint32_t rx_drain(uint32_t max_frames, bool* woke_out = nullptr);
+    u32 rx_drain(u32 max_frames, bool* woke_out = nullptr);
 
     bool rx_ready() const override { return rx_.state == rx_state_t::ready; }
     rx_state_t rx_state() const { return rx_.state; }
@@ -743,16 +743,16 @@ public:
 
 private:
     // ── 环与槽位 ─────────────────────────────────────────────────
-    static constexpr uint16_t tx_desc_count = 256;
+    static constexpr u16 tx_desc_count = 256;
 
     /// 一帧的合法长度（含 14 B 头，不含 FCS）。
     /// H4：默认 MTU = 9000（9K 巨帧），值来自 public 的
     /// `default_mtu_bytes` / `default_max_frame_bytes`。驱动是 TX-only：
     /// 这里只放开发送长度上界，RX 侧 LPE/缓冲尺寸不涉及。巨帧在 PCH 上
     /// 还需要 PHY 的 Tx FIFO 指针间隙 workaround，见 `family_ops::jumbo`。
-    static constexpr uint16_t mtu_bytes       = default_mtu_bytes;
-    static constexpr uint16_t min_frame_bytes = 14;
-    static constexpr uint16_t max_frame_bytes = default_max_frame_bytes;
+    static constexpr u16 mtu_bytes       = default_mtu_bytes;
+    static constexpr u16 min_frame_bytes = 14;
+    static constexpr u16 max_frame_bytes = default_max_frame_bytes;
 
     /// 环深必须是硬件要求的 8 的倍数；bitmap 容量必须刚好覆盖 256 位。
     static_assert(tx_desc_count % e1000e_abi::desc::REQ_TX_DESCRIPTOR_MULTIPLE == 0,
@@ -765,11 +765,11 @@ private:
      * `block_if_equal_slot` 的谓词是等值比较，所以合法 handle 必须永不为 0：
      * 靠 `slot_generation[]` 从 1 起递增保证（见 `send_frame_async` 的编码说明）。
      */
-    static constexpr uint64_t token_none = 0;
+    static constexpr u64 token_none = 0;
 
     /// generation 初值。**不能是 0**：槽 0 + 队列 0 + gen 0 会编码成 0，
     /// 与 `token_none` 撞车。
-    static constexpr uint32_t slot_generation_init = 1;
+    static constexpr u32 slot_generation_init = 1;
 
     /**
      * TX 提交面。`alignas(64)` 让锁、位图、批尾表各自独占 cache line。
@@ -782,12 +782,12 @@ private:
         phyaddr_t      ring_pa;      ///< 环的物理基址（TDBAL/TDBAH 写它）
         e1000e_abi::desc::tx* ring;  ///< 环的虚拟视图（PHYACC_VA(ring_pa)）
 
-        uint16_t next_to_use;    ///< 下一个可写槽（= 即将写的 TDT 值）
-        uint16_t next_to_clean;  ///< 下一个待回收的**批首**槽（= TDH 快照）
+        u16 next_to_use;    ///< 下一个可写槽（= 即将写的 TDT 值）
+        u16 next_to_clean;  ///< 下一个待回收的**批首**槽（= TDH 快照）
 
         bitmap_base flying_slots;
-        uint64_t    flying_slots_raw_map[4];
-        uint16_t    free_slots;  ///< 已扣除留空那一个的可用槽数
+        u64    flying_slots_raw_map[4];
+        u16    free_slots;  ///< 已扣除留空那一个的可用槽数
 
         /**
          * 每槽一个批尾标记，仅在**批首**槽上被读取：
@@ -795,7 +795,7 @@ private:
          * 因为中间帧没有 RS、永远不会有 DD，回收必须一次看完整批。
          * 非批首槽的该项无意义（写入时置 0）。
          */
-        uint16_t batch_last_slot[tx_desc_count];
+        u16 batch_last_slot[tx_desc_count];
 
         /**
          * 每槽一个「在飞批次 handle」：只有「批尾槽」可能非 0，其余槽恒
@@ -803,14 +803,14 @@ private:
          * 回收时清零即唤醒。存的是**完整 handle**（含 generation），所以
          * 槽被复用后新批次的值必然不同，ABA 由等值比较直接消掉。
          */
-        uint64_t block_tokens[tx_desc_count];
+        u64 block_tokens[tx_desc_count];
 
         /**
          * 每槽的批次代数：一批完成（回收）即 +1，初始 `slot_generation_init`。
          * 只用于给新 handle 生成「不重复的值」，本身不参与谓词比较。
          * 环重建不清零（理由见 `send_frame_async` 的编码说明）。
          */
-        uint32_t slot_generation[tx_desc_count];
+        u32 slot_generation[tx_desc_count];
 
         spinlock_cpp_t TX_lock;  // 保护位图 / 游标 / token / 批尾表
 
@@ -832,11 +832,11 @@ private:
         e1000e_abi::desc::rx_extended* ring; ///< 环视图（PHYACC_VA(ring_pa)）
 
         phyaddr_t buf_pa;   ///< 缓冲区物理基址（描述符 buffer_addr 的基）
-        uint8_t*  buf_va;   ///< 缓冲区视图
+        u8*  buf_va;   ///< 缓冲区视图
 
-        uint32_t buf_bytes;      ///< 本环每条描述符的缓冲大小（stride）
+        u32 buf_bytes;      ///< 本环每条描述符的缓冲大小（stride）
 
-        uint16_t next_to_clean;  ///< 下一条待查看的描述符
+        u16 next_to_clean;  ///< 下一条待查看的描述符
         rx_state_t state;
     };
 
@@ -897,26 +897,26 @@ private:
 
     /// ISR 本体（ISR 上下文）。返回 `TOKEN_FLAG_MASK_TOKEN_SCHEDULE` 表示
     /// 本次唤醒了至少一个等待者，让 demux 做一次调度判定。
-    uint64_t on_interrupt();
+    u64 on_interrupt();
 
     /**
      * 回收核心：返回本次回收槽数；`woke_out` 报告是否取走了等待者。
      * 调用者不持 TX_lock（函数内部按 clamp 分段加锁/冲刷）。
      */
-    uint16_t reclaim_core(bool* woke_out);
+    u16 reclaim_core(bool* woke_out);
 
     /// 能力链上找第一个指定 ID 的能力；返回 0 = 未找到。
-    uint8_t find_capability(uint8_t cap_id) const;
+    u8 find_capability(u8 cap_id) const;
 
     /// 82574 / 82574LA / 82583V 才放行（写段门禁，见 probe()）。
     /// **H1：唯一家族判断点**。家族 profile 表在 `family_*.cpp`，
     /// 这里只负责依次询问（H2 增加 `family_pch_lookup`，共用层不动）。
     /// 返回 nullptr = 不认识的家族（probe 停在 located，不写硬件）。
-    static const e1000e_phy::family_profile* profile_for(uint16_t device_id);
+    static const e1000e_phy::family_profile* profile_for(u16 device_id);
 
     /// device id → mac_type；不认识返回 false。
     /// **只用于 `status` 显示**（I219 在 H1 不进写路径），不参与门禁。
-    static bool mac_type_for(uint16_t device_id, e1000e_abi::device::mac_type* out);
+    static bool mac_type_for(u16 device_id, e1000e_abi::device::mac_type* out);
 
     /**
      * H1 PHY 段（quiesced → phy_ready）：prepare → reset → PHY ID 比对 →
@@ -934,7 +934,7 @@ private:
 
     /// PHY 段日志（`[e1000e] ` 前缀在调用点写死，便于 grep）：有 sink 走 sink
     /// （kshell 命令输出 = 串口），否则落 `klog::printk` 持久环。
-    void log_line(uint8_t level, const char* fmt, ...)
+    void log_line(u8 level, const char* fmt, ...)
         __attribute__((format(printf, 3, 4)));
 
     /**
@@ -944,7 +944,7 @@ private:
      */
     loc_code_t map_first_mem_bar(const pcie_type0::result& bars,
                                  vm_interval* mapped_out,
-                                 volatile uint8_t** regs_out);
+                                 volatile u8** regs_out);
 
     /**
      * 只读临时挂载：保存 Command → 只置 MEM（不置 BM）→ identify（BAR 探测）
@@ -956,14 +956,14 @@ private:
     void detach_readonly();
 
     /// 环内下标前进一格（256 是 2 的幂，但仍然写成通用式，方便改深度）。
-    static uint16_t next_index(uint16_t idx)
+    static u16 next_index(u16 idx)
     {
         ++idx;
         return idx == tx_desc_count ? 0 : idx;
     }
 
     /// RX 环的下标前进（深度与 TX 独立，不要复用 `next_index`）。
-    static uint16_t next_rx_index(uint16_t idx)
+    static u16 next_rx_index(u16 idx)
     {
         ++idx;
         return idx == rx_desc_count ? 0 : idx;
@@ -973,17 +973,17 @@ private:
     rx_hw_stats_t read_rx_hw_stats() const;
 
     /// 可用槽数（含留空规则）：调用方必须已在 TX_lock 内。
-    uint16_t free_slots_locked() const;
+    u16 free_slots_locked() const;
 
     /// 单个槽是否在飞。调用方必须已在 TX_lock 内。
-    bool slot_busy_locked(uint16_t idx) const { return TX.flying_slots[idx]; }
+    bool slot_busy_locked(u16 idx) const { return TX.flying_slots[idx]; }
 
     // ── 字段 ─────────────────────────────────────────────────────
     pcie_cfg::bdf_t  bdf_;
     phase_t          phase_;
-    uint16_t         vendor_id_;
-    uint16_t         device_id_;
-    uint8_t          revision_;
+    u16         vendor_id_;
+    u16         device_id_;
+    u8          revision_;
     e1000e_abi::device::mac_type mac_type_;
     /// H1：家族 profile（nullptr = I219 / 未知 ID；probe 门禁看它）。
     const e1000e_phy::family_profile* profile_;
@@ -991,48 +991,48 @@ private:
     e1000e_log_sink log_sink_;
 
     // ── H1：PHY / 链路观测（只记录，不影响 online 成败）──────────
-    uint32_t     phy_id_;       ///< 最近一次读到的 PHY ID（0 = 未读/失败）
+    u32     phy_id_;       ///< 最近一次读到的 PHY ID（0 = 未读/失败）
     link_state_t link_state_;
-    uint32_t     link_speed_;   ///< STATUS.SPEED 解码后的 Mbit/s；0 = 未知
+    u32     link_speed_;   ///< STATUS.SPEED 解码后的 Mbit/s；0 = 未知
     bool         link_fd_;      ///< STATUS.FD
-    uint8_t      mac_[6];       ///< H3：RAR0 缓存（tx_setup 成功后填充）
+    u8      mac_[6];       ///< H3：RAR0 缓存（tx_setup 成功后填充）
     bool         mac_valid_;    ///< mac_ 是否有效
 
     // BAR0（本跳只认第一个内存 BAR；e1000e 的寄存器窗口就是它）
-    uint64_t           bar_pa_;
-    uint64_t           bar_bytes_;
-    volatile uint8_t*  regs_;
+    u64           bar_pa_;
+    u64           bar_bytes_;
+    volatile u8*  regs_;
 
     // ── 只读临时挂载现场（H0：attach_readonly / detach_readonly）──────
     bool     ro_attached_;   ///< 当前 regs_ 是 attach_readonly 的临时映射
     bool     ro_cmd_valid_;  ///< ro_cmd_saved_ 有效（detach 必须恢复 Command）
-    uint16_t ro_cmd_saved_;  ///< 挂载前的 Command 原值
+    u16 ro_cmd_saved_;  ///< 挂载前的 Command 原值
     vaddr_t  ro_vbase_;      ///< 临时映射的 VA 基址（unmap 用）
-    uint64_t ro_ppn_;        ///< 临时映射的物理页号
-    uint64_t ro_npages_;     ///< 临时映射的页数
+    u64 ro_ppn_;        ///< 临时映射的物理页号
+    u64 ro_npages_;     ///< 临时映射的页数
 
     // 接管时的现场证据（静默序列要能自证「我关掉了什么」）
-    uint32_t ctrl_ext_at_probe_;  ///< 含 IAME/EIAME：上游是否开了自动屏蔽
-    uint32_t icr_at_probe_;       ///< 接管时残留的原因位
-    uint32_t tctl_at_probe_;      ///< 上游留下的 TCTL（EN 是否已开）
-    uint32_t rctl_at_probe_;      ///< 上游留下的 RCTL
+    u32 ctrl_ext_at_probe_;  ///< 含 IAME/EIAME：上游是否开了自动屏蔽
+    u32 icr_at_probe_;       ///< 接管时残留的原因位
+    u32 tctl_at_probe_;      ///< 上游留下的 TCTL（EN 是否已开）
+    u32 rctl_at_probe_;      ///< 上游留下的 RCTL
 
-    uint8_t      tx_queue_id_;   ///< 本对象使用的 TX 队列（v1 恒 0；82574 有 0/1）
+    u8      tx_queue_id_;   ///< 本对象使用的 TX 队列（v1 恒 0；82574 有 0/1）
 
     // ── 中断面现场（第二跳：MSI 单向量）──────────────────────────
-    uint8_t  msi_cap_off_;        ///< MSI 能力偏移；0 = 不存在
-    uint8_t  msi_vector_;         ///< 已申请向量号；0xFF = 未申请
-    uint32_t msi_cpu_id_;         ///< out_interrupt_vec_alloc 的 processor_id
-    uint32_t msi_x2apic_id_;      ///< Message Address 里的目标 x2APIC ID
-    uint16_t msi_ctrl_at_probe_;  ///< 接管时 MSI Message Control 快照
-    uint16_t msix_ctrl_at_probe_; ///< 接管时 MSI-X Message Control（0 = 无能力）
-    uint32_t ims_at_probe_;       ///< 接管时 IMS 快照（上游放开了什么）
-    uint32_t ims_armed_;          ///< 本对象放开的 IMS 位（本跳 = TXDW）
+    u8  msi_cap_off_;        ///< MSI 能力偏移；0 = 不存在
+    u8  msi_vector_;         ///< 已申请向量号；0xFF = 未申请
+    u32 msi_cpu_id_;         ///< out_interrupt_vec_alloc 的 processor_id
+    u32 msi_x2apic_id_;      ///< Message Address 里的目标 x2APIC ID
+    u16 msi_ctrl_at_probe_;  ///< 接管时 MSI Message Control 快照
+    u16 msix_ctrl_at_probe_; ///< 接管时 MSI-X Message Control（0 = 无能力）
+    u32 ims_at_probe_;       ///< 接管时 IMS 快照（上游放开了什么）
+    u32 ims_armed_;          ///< 本对象放开的 IMS 位（本跳 = TXDW）
     bool     msi_enabled_;        ///< 配置空间 MSI Enable 是否由我们置起
     bool     msix_enable_cleared_;///< 是否防御性清掉了残留的 MSI-X Enable
     /// ISR 进出计数：offline 释放向量/对象销毁前要等它归零，防止在飞 ISR
     /// 读已释放的环。ISR 与线程侧都用 __atomic 操作，不做普通读写。
-    volatile uint32_t isr_inflight_;
+    volatile u32 isr_inflight_;
 
     TX_complex_t TX;
     stats_t      stats_;
@@ -1048,7 +1048,7 @@ private:
     /// 见 `set_jumbo_phy()` / `set_jumbo_phy_mask()`：只在本次 online 的
     /// `phy_bringup()` 里生效。默认 0 = 整块不跑 —— H4 enable 分支在本机
     /// 硅片上会把 RX 弄坏（实机 A/B 证据）。
-    uint32_t       jumbo_phy_mask_ = 0;
+    u32       jumbo_phy_mask_ = 0;
 };
 
 /**

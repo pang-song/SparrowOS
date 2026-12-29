@@ -7,6 +7,7 @@
  * process 级 termination / zombie → 释放本线程 AS 引用 → 切走收尸。
  * ════════════════════════════════════════════════════════════════════════ */
 
+#include "abi/base_types.h"
 #include "arch/x86_64/Interrupt_system/user_fault.h"
 
 #include "arch/x86_64/Interrupt_system/Interrupt.h"
@@ -30,7 +31,7 @@
 
 namespace {
 
-const char* fault_why_name(int32_t why)
+const char* fault_why_name(i32 why)
 {
     return (why != 0) ? uproc::errno_name((int)why) : "-";
 }
@@ -38,7 +39,7 @@ const char* fault_why_name(int32_t why)
 /* 故障 kill 诊断暂存进 process->termination（kill_tag / kill_why）。
  * 只锁先手：termination_locked 之后不覆盖；group_terminate_main 的 fault
  * 快照会在 threads_lock 内取走这两项并随 rec 写入权威记录。 */
-void record_fault_kill_diag(process* p, const char* tag, int32_t why)
+void record_fault_kill_diag(process* p, const char* tag, i32 why)
 {
     if (p == nullptr) return;
     spinlock_interrupt_about_guard g(p->threads_lock);
@@ -68,11 +69,11 @@ void record_fault_kill_diag(process* p, const char* tag, int32_t why)
  *     该线程的 priv_ctx / 串口 USER-FAULT 留证里查到）。
  * 真「任一线程 fault 即整组 fault」需要信号系统，属 T2。
  * ──────────────────────────────────────────────────────────────────────── */
-[[maybe_unused]] uint64_t settle_user_thread_fault(task* t, process* p, uint8_t vec,
-                                  uint32_t errcode, uint64_t cr2, bool cr2_valid,
-                                  uint64_t rip, x64_standard_context_v2* frame)
+[[maybe_unused]] u64 settle_user_thread_fault(task* t, process* p, u8 vec,
+                                  u32 errcode, u64 cr2, bool cr2_valid,
+                                  u64 rip, x64_standard_context_v2* frame)
 {
-    const uint64_t status = 128ull + vec;
+    const u64 status = 128ull + vec;
 
     t->exit_status = status;
     t->priv_ctx.rdi = status;
@@ -92,11 +93,11 @@ void record_fault_kill_diag(process* p, const char* tag, int32_t why)
 
     {
         spinlock_interrupt_about_guard g(p->threads_lock);
-        const uint32_t rem = __atomic_sub_fetch(&p->thread_count, 1u,
+        const u32 rem = __atomic_sub_fetch(&p->thread_count, 1u,
                                                 __ATOMIC_ACQ_REL);
         if (rem == 0) {
             p->exit_status         = status;
-            p->termination.kind    = (uint8_t)termination_kind_t::fault;
+            p->termination.kind    = (u8)termination_kind_t::fault;
             p->termination.vector  = vec;
             p->termination.errcode = errcode;
             p->termination.address = cr2_valid ? cr2 : 0;
@@ -115,30 +116,30 @@ void record_fault_kill_diag(process* p, const char* tag, int32_t why)
 
 }  // namespace
 
-[[noreturn]] void user_fault_kill(const char* tag, uint8_t vec,
+[[noreturn]] void user_fault_kill(const char* tag, u8 vec,
                                          x64_standard_context_v2* frame,
-                                         uint64_t errcode, uint64_t cr2,
-                                         bool cr2_valid, int32_t why)
+                                         u64 errcode, u64 cr2,
+                                         bool cr2_valid, i32 why)
 {
-    const uint64_t cs   = IDT_CS(frame);
-    const uint64_t rip  = IDT_RIP(frame);
-    const uint64_t rsp  = IDT_RSP(frame);
-    const uint64_t ss   = IDT_SS(frame);
-    const uint64_t rfl  = IDT_RFLAGS(frame);
+    const u64 cs   = IDT_CS(frame);
+    const u64 rip  = IDT_RIP(frame);
+    const u64 rsp  = IDT_RSP(frame);
+    const u64 ss   = IDT_SS(frame);
+    const u64 rfl  = IDT_RFLAGS(frame);
 
     // 汇编入口已把 GS 换回内核区（IDT：EXCEPTION_ENTRY* 的 swapgs；
     // FRED：事件交付时硬件用 IA32_KERNEL_GS_BASE 换基址），
     // 所以这里的 read_gs_u64 读的是本核 gs_complex，不会碰用户 GS。
-    const uint64_t tid = read_gs_u64(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX);
+    const u64 tid = read_gs_u64(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX);
 
     // pid / PCB 只做「只读反查」：task 指针先过内核高半区自证，uctx/proc 逐级
     // 判空。拿不到 PCB 就没有可标死的对象 —— 这类情况只能回到 panic 留证。
-    uint64_t pid = 0;
-    uint32_t pid_ok = 0;
+    u64 pid = 0;
+    u32 pid_ok = 0;
     task* t = nullptr;
     process* p = nullptr;
-    if (tid != 0 && wraith::kernel_va_ok((const void*)(uint64_t)tid)) {
-        t = (task*)(uint64_t)tid;
+    if (tid != 0 && wraith::kernel_va_ok((const void*)(u64)tid)) {
+        t = (task*)(u64)tid;
         if (t->uctx != nullptr && t->uctx->proc != nullptr) {
             p = t->uctx->proc;
             pid = p->pid;
@@ -179,7 +180,7 @@ void record_fault_kill_diag(process* p, const char* tag, int32_t why)
     //    统一发起（与 exit_group 同源）。异常上下文不做广播 / 结算。
     if (t->uctx != nullptr) t->uctx->xtd_ctx = *frame;
     t->fault_vec       = vec;
-    t->fault_err       = (uint32_t)errcode;
+    t->fault_err       = (u32)errcode;
     t->fault_cr2       = cr2;
     t->fault_rip       = rip;
     t->fault_cr2_valid = cr2_valid;
@@ -202,9 +203,9 @@ void record_fault_kill_diag(process* p, const char* tag, int32_t why)
  * 这里没有 x64_standard_context_v2 可交给 wraith::log_exc_frame（不伪造）。
  * 记账、写 PCB、标死、调度与 user_fault_kill 逐字段对应。
  * ──────────────────────────────────────────────────────────────────────── */
-[[noreturn]] void user_fault_kill_from_uctx(const char* tag, task* t, uint8_t vec,
-                                            uint64_t errcode, uint64_t cr2,
-                                            bool cr2_valid, int32_t why)
+[[noreturn]] void user_fault_kill_from_uctx(const char* tag, task* t, u8 vec,
+                                            u64 errcode, u64 cr2,
+                                            bool cr2_valid, i32 why)
 {
 
     if (t == nullptr || t->uctx == nullptr) {
@@ -215,12 +216,12 @@ void record_fault_kill_diag(process* p, const char* tag, int32_t why)
     }
 
     const iret_complex_context& iret = t->uctx->xtd_ctx.core_ctx.idtctx.iret;
-    const uint64_t rip = iret.rip;
-    const uint64_t rsp = iret.rsp;
-    const uint64_t cs  = iret.cs;
-    const uint64_t ss  = iret.ss;
-    const uint64_t rfl = iret.rflags;
-    const uint64_t tid = t->get_tid();
+    const u64 rip = iret.rip;
+    const u64 rsp = iret.rsp;
+    const u64 cs  = iret.cs;
+    const u64 ss  = iret.ss;
+    const u64 rfl = iret.rflags;
+    const u64 tid = t->get_tid();
 
     process* p = t->uctx->proc;
 
@@ -251,7 +252,7 @@ void record_fault_kill_diag(process* p, const char* tag, int32_t why)
     // 3) 组终止：现场已在 uctx->xtd_ctx；填 fault 字段后切 priv shadow，
     //    由 group_terminate_main → do_group_terminate 统一发起。
     t->fault_vec       = vec;
-    t->fault_err       = (uint32_t)errcode;
+    t->fault_err       = (u32)errcode;
     t->fault_cr2       = cr2;
     t->fault_rip       = rip;
     t->fault_cr2_valid = cr2_valid;

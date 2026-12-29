@@ -11,6 +11,7 @@
  * 句柄表 / 64 KiB 静态 I/O 缓冲都在本模块（命令级配额，无锁，只有 kshell 线程）；
  * 文件句柄只是一个 u64：(generation << 10) | slot。
  */
+#include "abi/base_types.h"
 #include <cerrno>
 #include "shell/kshell_v2.h"
 #include "shell/kshell_commands.h"
@@ -28,22 +29,22 @@ namespace {
 using namespace rfs_trimmed;
 
 /// 单次动词的读写上限（BSS 静态缓冲，不占栈、不堆）。草案 §6.5 / TR-14。
-constexpr uint32_t kIoBytes   = 65536;
+constexpr u32 kIoBytes   = 65536;
 /// `read`/`pread` 的 hexdump 上限（草案 §14 P7）。
-constexpr uint32_t kDumpBytes = 4096;
+constexpr u32 kDumpBytes = 4096;
 /// `umount` 拒绝时最多列出几个未关闭句柄。
-constexpr uint32_t kListHandles = 4;
+constexpr u32 kListHandles = 4;
 
 alignas(16) unsigned char g_io[kIoBytes];
 
 bool tok_is(const token_t& t, const char* s)
 {
     const size_t n = strlen_in_kernel(s);
-    return t.len == n && strcmp_in_kernel(t.str, s, (uint32_t)n) == 0;
+    return t.len == n && strcmp_in_kernel(t.str, s, (u32)n) == 0;
 }
 
 /// token 不是 NUL 结尾；拷进调用方缓冲并补 NUL。
-bool copy_token(const token_t& t, char* dst, uint32_t cap)
+bool copy_token(const token_t& t, char* dst, u32 cap)
 {
     if (dst == nullptr || cap == 0) return false;
     if (t.len >= cap) return false;
@@ -53,10 +54,10 @@ bool copy_token(const token_t& t, char* dst, uint32_t cap)
 }
 
 /// 显示用：超长 token 截断后补 NUL，保证错误行总能打出来。
-void token_text(const token_t& t, char* dst, uint32_t cap)
+void token_text(const token_t& t, char* dst, u32 cap)
 {
     if (dst == nullptr || cap == 0) return;
-    uint32_t n = 0;
+    u32 n = 0;
     while (n + 1 < cap && n < t.len) {
         dst[n] = t.str[n];
         ++n;
@@ -65,7 +66,7 @@ void token_text(const token_t& t, char* dst, uint32_t cap)
 }
 
 /// 数字 token；负数（num_value < 0）按解析失败处理，避免 cast 成巨大 u64。
-bool token_num(const token_t& t, uint64_t* out)
+bool token_num(const token_t& t, u64* out)
 {
     if (t.type != TOKEN_TYPE_NUM_BIN && t.type != TOKEN_TYPE_NUM_HEX &&
         t.type != TOKEN_TYPE_NUM_DEC) {
@@ -114,7 +115,7 @@ void print_usage(exec_log_slice& out, const char* verb, const char* usage)
 }
 
 // ── 句柄解析（查表 + 卷存在性 + dead 复查）────────────────────────────────
-enum class resolve_result : uint8_t {
+enum class resolve_result : u8 {
     ok = 0,
     bad_handle,
     stale_handle,
@@ -123,7 +124,7 @@ enum class resolve_result : uint8_t {
     volume_busy,
 };
 
-resolve_result resolve_handle(uint64_t h, handle_slot** out_hs,
+resolve_result resolve_handle(u64 h, handle_slot** out_hs,
                               volume_slot** out_vs)
 {
     handle_slot* hs = nullptr;
@@ -149,7 +150,7 @@ resolve_result resolve_handle(uint64_t h, handle_slot** out_hs,
 
 /// 解析并打印错误。成功返回 true。
 bool fetch_handle(exec_log_slice& out, const char* verb, const char* sel,
-                  uint64_t h, handle_slot** hs, volume_slot** vs)
+                  u64 h, handle_slot** hs, volume_slot** vs)
 {
     switch (resolve_handle(h, hs, vs)) {
     case resolve_result::ok:
@@ -206,7 +207,7 @@ bool parse_letter_token(const token_t& t, char* out)
 }
 
 /// `<X:path>`：盘符 + 卷内绝对路径（必须以 '/' 开头，原样交给 entity）。
-bool parse_vol_path(const token_t& t, char* letter, char* path, uint32_t cap)
+bool parse_vol_path(const token_t& t, char* letter, char* path, u32 cap)
 {
     if (t.len < 3 || t.str[1] != ':' || t.str[2] != '/') return false;
     char c = t.str[0];
@@ -229,11 +230,11 @@ bool path_token_too_long(const token_t& t)
 // ── 小工具 ─────────────────────────────────────────────────────────────
 /// entity 没有 stat 接口：size = lseek(cur) → lseek(end) → lseek(set, cur)。
 /// 失败时尽量把游标还原；调用方负责把 error 翻译成 rc_<NAME>。
-bool file_size(living_file_t f, int64_t* size_out)
+bool file_size(living_file_t f, i64* size_out)
 {
-    const int64_t cur = f.fs->lseek(f, 0, ravenfs_entity_t::seek_cur);
+    const i64 cur = f.fs->lseek(f, 0, ravenfs_entity_t::seek_cur);
     if (cur < 0) return false;
-    const int64_t end = f.fs->lseek(f, 0, ravenfs_entity_t::seek_end);
+    const i64 end = f.fs->lseek(f, 0, ravenfs_entity_t::seek_end);
     if (end < 0) {
         f.fs->lseek(f, cur, ravenfs_entity_t::seek_set);
         return false;
@@ -243,12 +244,12 @@ bool file_size(living_file_t f, int64_t* size_out)
     return true;
 }
 
-void dump_hex(exec_log_slice& out, const unsigned char* p, uint64_t n)
+void dump_hex(exec_log_slice& out, const unsigned char* p, u64 n)
 {
     char line[128];
-    for (uint64_t off = 0; off < n; off += 16) {
-        uint32_t pos = 0;
-        const uint64_t chunk = (n - off < 16) ? (n - off) : 16;
+    for (u64 off = 0; off < n; off += 16) {
+        u32 pos = 0;
+        const u64 chunk = (n - off < 16) ? (n - off) : 16;
 
         /* 偏移前缀 */
         const char* hexd = "0123456789abcdef";
@@ -260,7 +261,7 @@ void dump_hex(exec_log_slice& out, const unsigned char* p, uint64_t n)
         line[pos++] = ':';
         line[pos++] = ' ';
 
-        for (uint64_t i = 0; i < 16; ++i) {
+        for (u64 i = 0; i < 16; ++i) {
             if (i < chunk) {
                 const unsigned char b = p[off + i];
                 line[pos++] = hexd[(b >> 4) & 0xF];
@@ -272,7 +273,7 @@ void dump_hex(exec_log_slice& out, const unsigned char* p, uint64_t n)
             line[pos++] = ' ';
         }
         line[pos++] = '|';
-        for (uint64_t i = 0; i < chunk; ++i) {
+        for (u64 i = 0; i < chunk; ++i) {
             const unsigned char b = p[off + i];
             line[pos++] = (b >= 0x20 && b < 0x7F) ? (char)b : '.';
         }
@@ -291,7 +292,7 @@ void cmd_list(exec_log_slice& out)
         return;
     }
 
-    for (uint32_t i = 0; i < NVMe_Controller::controllers_count; ++i) {
+    for (u32 i = 0; i < NVMe_Controller::controllers_count; ++i) {
         const NVMe_Controller::node& n = NVMe_Controller::node_array[i];
         NVMe_Controller* c = n.controller;
         if (c == nullptr) {
@@ -307,7 +308,7 @@ void cmd_list(exec_log_slice& out)
                   ctrl_state_name(c->get_state()),
                   (unsigned)c->get_fs_pin_count(), (unsigned)c->get_ns_count());
 
-        for (uint32_t j = 0; j < c->get_ns_count(); ++j) {
+        for (u32 j = 0; j < c->get_ns_count(); ++j) {
             kblk::gendisk* d = c->get_gendisk(j);
             if (d == nullptr) {
                 out.print(klog::level::WARNING,
@@ -315,7 +316,7 @@ void cmd_list(exec_log_slice& out)
                 continue;
             }
             const kblk::limits& lim = d->get_limits();
-            const uint64_t cap = d->capacity_lbas();
+            const u64 cap = d->capacity_lbas();
             const char whole_letter = mounted_letter_for(d->name(), 0, cap);
             const NVMe::ctrl_state_t cst = c->get_state();
 
@@ -350,10 +351,10 @@ void cmd_list(exec_log_slice& out)
                                                : kblk::status_name(st));
                 continue;
             }
-            for (uint32_t k = 0; k < table.count; ++k) {
+            for (u32 k = 0; k < table.count; ++k) {
                 const kblk::gpt::entry& e = table.entries[k];
                 if (e.last_lba < e.first_lba) continue;
-                const uint64_t nr = e.last_lba - e.first_lba + 1;
+                const u64 nr = e.last_lba - e.first_lba + 1;
                 const char letter =
                     mounted_letter_for(d->name(), e.first_lba, nr);
                 out.print(klog::level::INFO,
@@ -374,7 +375,7 @@ void cmd_vol(exec_log_slice& out)
               (unsigned)mounted_count());
 
     const volume_slot* slots = slot_table();
-    for (uint32_t i = 0; i < kSlotCount; ++i) {
+    for (u32 i = 0; i < kSlotCount; ++i) {
         const volume_slot& s = slots[i];
         if (s.state == vol_state::free) continue;
         out.print(klog::level::INFO,
@@ -534,13 +535,13 @@ int cmd_mount_uuid(const line_t* line, exec_log_slice& out)
 
 // ── umount ─────────────────────────────────────────────────────────────
 /// 拒绝卸载时把未关闭的句柄列出来（最多 kListHandles 条，给操作者看）。
-void list_volume_handles(exec_log_slice& out, uint32_t vol_index)
+void list_volume_handles(exec_log_slice& out, u32 vol_index)
 {
-    uint32_t shown = 0;
-    uint32_t total = 0;
-    for (uint32_t i = 0; i < kHandleSlotCount; ++i) {
+    u32 shown = 0;
+    u32 total = 0;
+    for (u32 i = 0; i < kHandleSlotCount; ++i) {
         const handle_slot* hs = handle_slot_at(i);
-        if (hs == nullptr || !hs->in_use || hs->vol != (uint8_t)vol_index) continue;
+        if (hs == nullptr || !hs->in_use || hs->vol != (u8)vol_index) continue;
         ++total;
         if (shown >= kListHandles) continue;
         out.print(klog::level::INFO,
@@ -602,7 +603,7 @@ int cmd_umount(const line_t* line, exec_log_slice& out)
     if (!r.ok) {
         print_error(out, "umount", shown, r.reason, r.detail);
         if (strcmp_in_kernel(r.reason, "handles_open") == 0) {
-            list_volume_handles(out, (uint32_t)(letter - 'A'));
+            list_volume_handles(out, (u32)(letter - 'A'));
         }
         return 0;
     }
@@ -658,7 +659,7 @@ int cmd_open(const line_t* line, exec_log_slice& out)
         return 0;
     }
 
-    uint32_t slot_index = 0;
+    u32 slot_index = 0;
     if (!handle_find_free_slot(&slot_index)) {
         // 表满：刚打开的句柄必须立刻关掉，否则 entity 里留下孤儿。
         f.fs->close(f);
@@ -666,8 +667,8 @@ int cmd_open(const line_t* line, exec_log_slice& out)
         return 0;
     }
 
-    uint64_t handle = 0;
-    if (handle_alloc(slot_index, (uint32_t)(letter - 'A'), f, path,
+    u64 handle = 0;
+    if (handle_alloc(slot_index, (u32)(letter - 'A'), f, path,
                      &handle) != handle_state::ok) {
         f.fs->close(f);
         print_error(out, "open", sel, "handle_table_full");
@@ -675,7 +676,7 @@ int cmd_open(const line_t* line, exec_log_slice& out)
     }
     ++vs->open_handles;
 
-    int64_t size = -1;
+    i64 size = -1;
     if (!file_size(f, &size)) size = -1;
 
     out.print(klog::level::INFO,
@@ -696,7 +697,7 @@ int cmd_close(const line_t* line, exec_log_slice& out)
     char sel[32];
     token_text(line->tokens[2], sel, sizeof(sel));
 
-    uint64_t h = 0;
+    u64 h = 0;
     if (!token_num(line->tokens[2], &h)) {
         print_error(out, "close", sel, "bad_handle");
         return 0;
@@ -732,7 +733,7 @@ void cmd_handles(exec_log_slice& out)
 {
     out.print(klog::level::INFO, "rfs_trimmed handles: open=%u\n",
               (unsigned)handle_total());
-    for (uint32_t i = 0; i < kHandleSlotCount; ++i) {
+    for (u32 i = 0; i < kHandleSlotCount; ++i) {
         const handle_slot* hs = handle_slot_at(i);
         if (hs == nullptr || !hs->in_use) continue;
         out.print(klog::level::INFO,
@@ -753,7 +754,7 @@ int cmd_stat(const line_t* line, exec_log_slice& out)
     char sel[32];
     token_text(line->tokens[2], sel, sizeof(sel));
 
-    uint64_t h = 0;
+    u64 h = 0;
     if (!token_num(line->tokens[2], &h)) {
         print_error(out, "stat", sel, "bad_handle");
         return 0;
@@ -766,12 +767,12 @@ int cmd_stat(const line_t* line, exec_log_slice& out)
     /* entity 没有 stat：size 由 lseek(cur) → lseek(end) → lseek(set) 换算，
      * 期间会短暂移动游标，最后必须还原到进入时的位置。 */
     const living_file_t f = hs->file;
-    const int64_t cur = f.fs->lseek(f, 0, ravenfs_entity_t::seek_cur);
+    const i64 cur = f.fs->lseek(f, 0, ravenfs_entity_t::seek_cur);
     if (cur < 0) {
         print_rc_error(out, "stat", sel, (int)cur);
         return 0;
     }
-    const int64_t end = f.fs->lseek(f, 0, ravenfs_entity_t::seek_end);
+    const i64 end = f.fs->lseek(f, 0, ravenfs_entity_t::seek_end);
     if (end < 0) {
         f.fs->lseek(f, cur, ravenfs_entity_t::seek_set);  // 尽力还原
         print_rc_error(out, "stat", sel, (int)end);
@@ -802,8 +803,8 @@ int cmd_read(const line_t* line, exec_log_slice& out)
     char sel[32];
     token_text(line->tokens[2], sel, sizeof(sel));
 
-    uint64_t h = 0;
-    uint64_t len = 0;
+    u64 h = 0;
+    u64 len = 0;
     if (!token_num(line->tokens[2], &h)) {
         print_error(out, "read", sel, "bad_handle");
         return 0;
@@ -821,14 +822,14 @@ int cmd_read(const line_t* line, exec_log_slice& out)
     volume_slot* vs = nullptr;
     if (!fetch_handle(out, "read", sel, h, &hs, &vs)) return 0;
 
-    const int64_t n = vs->fs->read(hs->file, g_io, len);
+    const i64 n = vs->fs->read(hs->file, g_io, len);
     if (n < 0) {
         print_rc_error(out, "read", sel, (int)n);
         return 0;
     }
     out.print(klog::level::INFO, "rfs_trimmed read: ok handle=%llu bytes=%lld\n",
               (unsigned long long)h, (long long)n);
-    dump_hex(out, g_io, (uint64_t)n < kDumpBytes ? (uint64_t)n : kDumpBytes);
+    dump_hex(out, g_io, (u64)n < kDumpBytes ? (u64)n : kDumpBytes);
     return 0;
 }
 
@@ -842,9 +843,9 @@ int cmd_pread(const line_t* line, exec_log_slice& out)
     char sel[32];
     token_text(line->tokens[2], sel, sizeof(sel));
 
-    uint64_t h = 0;
-    uint64_t off = 0;
-    uint64_t len = 0;
+    u64 h = 0;
+    u64 off = 0;
+    u64 len = 0;
     if (!token_num(line->tokens[2], &h)) {
         print_error(out, "pread", sel, "bad_handle");
         return 0;
@@ -866,7 +867,7 @@ int cmd_pread(const line_t* line, exec_log_slice& out)
     volume_slot* vs = nullptr;
     if (!fetch_handle(out, "pread", sel, h, &hs, &vs)) return 0;
 
-    const int64_t n = vs->fs->pread(hs->file, g_io, len, off);
+    const i64 n = vs->fs->pread(hs->file, g_io, len, off);
     if (n < 0) {
         print_rc_error(out, "pread", sel, (int)n);
         return 0;
@@ -874,7 +875,7 @@ int cmd_pread(const line_t* line, exec_log_slice& out)
     out.print(klog::level::INFO,
               "rfs_trimmed pread: ok handle=%llu bytes=%lld\n",
               (unsigned long long)h, (long long)n);
-    dump_hex(out, g_io, (uint64_t)n < kDumpBytes ? (uint64_t)n : kDumpBytes);
+    dump_hex(out, g_io, (u64)n < kDumpBytes ? (u64)n : kDumpBytes);
     return 0;
 }
 
@@ -883,16 +884,16 @@ bool parse_pattern(const line_t* line, size_t index, unsigned char* out)
 {
     *out = 0x5A;
     if (line->token_count <= index) return true;
-    uint64_t v = 0;
+    u64 v = 0;
     if (!token_num(line->tokens[index], &v)) return false;
     if (v < 1 || v > 255) return false;
     *out = (unsigned char)v;
     return true;
 }
 
-void fill_pattern(unsigned char* buf, uint64_t len, unsigned char byte)
+void fill_pattern(unsigned char* buf, u64 len, unsigned char byte)
 {
-    for (uint64_t i = 0; i < len; ++i) buf[i] = byte;
+    for (u64 i = 0; i < len; ++i) buf[i] = byte;
 }
 
 int cmd_write(const line_t* line, exec_log_slice& out)
@@ -905,8 +906,8 @@ int cmd_write(const line_t* line, exec_log_slice& out)
     char sel[32];
     token_text(line->tokens[2], sel, sizeof(sel));
 
-    uint64_t h = 0;
-    uint64_t len = 0;
+    u64 h = 0;
+    u64 len = 0;
     unsigned char pattern = 0x5A;
     if (!token_num(line->tokens[2], &h)) {
         print_error(out, "write", sel, "bad_handle");
@@ -932,7 +933,7 @@ int cmd_write(const line_t* line, exec_log_slice& out)
     if (!kshell_v2::confirm_subcommand("rfs_trimmed write")) return 0;
 
     fill_pattern(g_io, len, pattern);
-    const int64_t n = vs->fs->write(hs->file, g_io, len);
+    const i64 n = vs->fs->write(hs->file, g_io, len);
     if (n < 0) {
         print_rc_error(out, "write", sel, (int)n);
         return 0;
@@ -953,9 +954,9 @@ int cmd_pwrite(const line_t* line, exec_log_slice& out)
     char sel[32];
     token_text(line->tokens[2], sel, sizeof(sel));
 
-    uint64_t h = 0;
-    uint64_t off = 0;
-    uint64_t len = 0;
+    u64 h = 0;
+    u64 off = 0;
+    u64 len = 0;
     unsigned char pattern = 0x5A;
     if (!token_num(line->tokens[2], &h)) {
         print_error(out, "pwrite", sel, "bad_handle");
@@ -985,7 +986,7 @@ int cmd_pwrite(const line_t* line, exec_log_slice& out)
     if (!kshell_v2::confirm_subcommand("rfs_trimmed pwrite")) return 0;
 
     fill_pattern(g_io, len, pattern);
-    const int64_t n = vs->fs->pwrite(hs->file, g_io, len, off);
+    const i64 n = vs->fs->pwrite(hs->file, g_io, len, off);
     if (n < 0) {
         print_rc_error(out, "pwrite", sel, (int)n);
         return 0;
@@ -1007,8 +1008,8 @@ int cmd_seek(const line_t* line, exec_log_slice& out)
     char sel[32];
     token_text(line->tokens[2], sel, sizeof(sel));
 
-    uint64_t h = 0;
-    uint64_t uoff = 0;
+    u64 h = 0;
+    u64 uoff = 0;
     if (!token_num(line->tokens[2], &h)) {
         print_error(out, "seek", sel, "bad_handle");
         return 0;
@@ -1037,7 +1038,7 @@ int cmd_seek(const line_t* line, exec_log_slice& out)
     volume_slot* vs = nullptr;
     if (!fetch_handle(out, "seek", sel, h, &hs, &vs)) return 0;
 
-    const int64_t cur = vs->fs->lseek(hs->file, (int64_t)uoff, whence);
+    const i64 cur = vs->fs->lseek(hs->file, (i64)uoff, whence);
     if (cur < 0) {
         print_rc_error(out, "seek", sel, (int)cur);
         return 0;
@@ -1058,8 +1059,8 @@ int cmd_trunc(const line_t* line, exec_log_slice& out)
     char sel[32];
     token_text(line->tokens[2], sel, sizeof(sel));
 
-    uint64_t h = 0;
-    uint64_t size = 0;
+    u64 h = 0;
+    u64 size = 0;
     if (!token_num(line->tokens[2], &h)) {
         print_error(out, "trunc", sel, "bad_handle");
         return 0;
@@ -1096,9 +1097,9 @@ int cmd_punch(const line_t* line, exec_log_slice& out)
     char sel[32];
     token_text(line->tokens[2], sel, sizeof(sel));
 
-    uint64_t h = 0;
-    uint64_t off = 0;
-    uint64_t len = 0;
+    u64 h = 0;
+    u64 off = 0;
+    u64 len = 0;
     if (!token_num(line->tokens[2], &h)) {
         print_error(out, "punch", sel, "bad_handle");
         return 0;
@@ -1285,8 +1286,8 @@ int cmd_dump(const line_t* line, exec_log_slice& out)
 
     if (line->token_count == 3 && tok_is(line->tokens[2], "log")) {
         dump_log_ctx ctx{&out};
-        uint32_t skipped = 0;
-        const uint32_t n = dump_log_drain(&dump_log_line, &ctx, &skipped);
+        u32 skipped = 0;
+        const u32 n = dump_log_drain(&dump_log_line, &ctx, &skipped);
         if (skipped != 0)
             out.print(klog::level::WARNING,
                       "rfs_trimmed dump log: ring overwrote %u lines\n",

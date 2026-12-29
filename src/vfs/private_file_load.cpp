@@ -4,6 +4,7 @@
  * 原样搬迁自 private_file.cpp（C1 纯移动，无行为变化）。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include "abi/base_types.h"
 #include "private_file_internal.h"
 
 using namespace private_file_detail;
@@ -12,7 +13,7 @@ namespace {
 
 /* S3a：读路径公共实现。allow_borrow=true 时在 miss 且满足整页条件时尝试
  * 建立 BORROWED alias；否则保持原 vfs_inode_read_kernel 私有复制路径。 */
-chunk* private_file_load_impl(content_host_t* h, uint64_t off,
+chunk* private_file_load_impl(content_host_t* h, u64 off,
                               int* out_rc, bool allow_borrow)
 {
     if (out_rc == nullptr) return nullptr;
@@ -82,18 +83,18 @@ retry_fast:
     }
 
     /* 1b) R-02 EOF 判定（与原逻辑一致）。 */
-    uint64_t seed_bytes = pf->file_bytes;
+    u64 seed_bytes = pf->file_bytes;
     if (pf->mode == PRIVATE_FILE_USER_MAP) {
-        uint64_t src_size = 0;
+        u64 src_size = 0;
         if (pf->source_inode != nullptr) {
             spinlock_interrupt_about_guard ig(pf->source_inode->i_lock);
             src_size = pf->source_inode->i_size;
         }
-        const uint64_t avail = (src_size > pf->source_off)
+        const u64 avail = (src_size > pf->source_off)
                                    ? (src_size - pf->source_off)
                                    : 0;
         if (seed_bytes > avail) seed_bytes = avail;
-        const uint64_t file_pages_end =
+        const u64 file_pages_end =
             (seed_bytes > UINT64_MAX - kPageMask)
                 ? UINT64_MAX
                 : ((seed_bytes + kPageMask) & ~kPageMask);
@@ -133,21 +134,21 @@ retry_fast:
 
     /* 3) 锁外从源 inode 懒播种 [0, n)。 */
     if (seed_bytes > off) {
-        uint64_t n = seed_bytes - off;
+        u64 n = seed_bytes - off;
         if (n > kPageSize) n = kPageSize;
 
-        uint8_t* dst = static_cast<uint8_t*>(kva);
-        uint64_t got = 0;
+        u8* dst = static_cast<u8*>(kva);
+        u64 got = 0;
         while (got < n) {
-            const uint64_t src_off = pf->source_off + off + got;
-            const int64_t r = vfs_inode_read_kernel(
+            const u64 src_off = pf->source_off + off + got;
+            const i64 r = vfs_inode_read_kernel(
                 pf->source_inode, src_off, dst + got, n - got);
             if (r < 0) {
                 free_frame(pa);
                 *out_rc = -EFAULT;
                 return nullptr;
             }
-            uint64_t take = static_cast<uint64_t>(r);
+            u64 take = static_cast<u64>(r);
             if (take > n - got) take = n - got;
             if (take == 0) break;
             got += take;
@@ -214,7 +215,7 @@ retry_fast:
 } // namespace
 
 /* ── 窗口范围校验：溢出安全地判断 [off, off+len) ⊆ [0, window_size] ── */
-bool private_file_range_ok(content_host_t* h, uint64_t off, uint64_t len)
+bool private_file_range_ok(content_host_t* h, u64 off, u64 len)
 {
     if (h == nullptr) return false;
     return off <= h->window_size && len <= h->window_size - off;
@@ -225,7 +226,7 @@ bool private_file_range_ok(content_host_t* h, uint64_t off, uint64_t len)
  * 但命中原有 BORROWED alias 时须验证源仍 RESIDENT 再 pin。
  * 成功返回已 pin 的 chunk，*out_rc = FETCH_PAGE success；
  * 失败返回负 errno（*out 置 nullptr），不产生 pin。 */
-int private_file_chunk_load_or_found(content_host_t* h, uint64_t off,
+int private_file_chunk_load_or_found(content_host_t* h, u64 off,
                                      chunk** out)
 {
     if (out == nullptr) return -EINVAL;
@@ -239,7 +240,7 @@ int private_file_chunk_load_or_found(content_host_t* h, uint64_t off,
 
 /* ── S3a：只读路径加载（可选 ops 槽）──
  * 满足整页且源 RESIDENT order=0 时可建 BORROWED alias；否则回退私有复制。 */
-int private_file_chunk_load_or_found_ro(content_host_t* h, uint64_t off,
+int private_file_chunk_load_or_found_ro(content_host_t* h, u64 off,
                                         chunk** out)
 {
     if (out == nullptr) return -EINVAL;
@@ -253,7 +254,7 @@ int private_file_chunk_load_or_found_ro(content_host_t* h, uint64_t off,
 
 /* ── S1 可选查询：只查 private tree 现成 RESIDENT（不改行为 / 不建借用）──
  * 不分配、不读源 inode；洞 / 非驻留返回 nullptr + PAGE_NOT_BACKED。 */
-chunk* private_file_lookup_resident_impl(content_host_t* h, uint64_t off,
+chunk* private_file_lookup_resident_impl(content_host_t* h, u64 off,
                                          int* out_rc)
 {
     if (out_rc == nullptr) return nullptr;
@@ -279,7 +280,7 @@ chunk* private_file_lookup_resident_impl(content_host_t* h, uint64_t off,
     return nullptr;
 }
 
-int private_file_chunk_lookup_resident(content_host_t* h, uint64_t off,
+int private_file_chunk_lookup_resident(content_host_t* h, u64 off,
                                        chunk** out)
 {
     if (out == nullptr) return -EINVAL;

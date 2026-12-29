@@ -18,21 +18,21 @@
  *   · 分配的物理页必须**物理连续**，起点按 align 对齐；核心按 DMA 粒度使用。
  *   · log 允许格式化，不要求可重入（单线程世界）。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "util/wall_clock.h"
 
 namespace rfs {
 
 struct dma_mem {
     void*    va    = nullptr;   ///< CPU 虚拟地址
-    uint64_t pa    = 0;         ///< 设备 DMA 看到的物理地址
-    uint64_t bytes = 0;         ///< 实际字节数（页对齐）
+    u64 pa    = 0;         ///< 设备 DMA 看到的物理地址
+    u64 bytes = 0;         ///< 实际字节数（页对齐）
 
     constexpr bool valid() const { return va != nullptr; }
 };
 
 /// 分配 bytes 字节物理连续内存，起点按 align（2 的幂）对齐。
-bool platform_dma_alloc(uint64_t bytes, uint32_t align, dma_mem* out);
+bool platform_dma_alloc(u64 bytes, u32 align, dma_mem* out);
 
 /// 归还 platform_dma_alloc 的结果；传入无效值必须是 no-op。
 void platform_dma_free(dma_mem m);

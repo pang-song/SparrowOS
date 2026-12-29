@@ -27,7 +27,7 @@
 //     静态存储 + placement new（无全局构造），寿命 = 整机。
 // ============================================================================
 
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "abi/src_loc.h"
 #include "memory/memory_base.h"
 #include "lib/Ktemplats.h"
@@ -51,7 +51,7 @@ extern vaddr_t g_phy_window_vbase;
 // ⚠ 本宏**不属于** mmu_root / mmu_partition 的平台契约：两个类内部做物理页
 //   访问一律走 mmu_platform::pa_to_va 回调，所以 panic.elf 复用本头时既不需要
 //   g_phy_window_vbase，也不需要这条宏（它自己的窗基址是 g_pa_window_vbase）。
-#define PHYACC_VA(addr) (g_phy_window_vbase + (uint64_t)(addr))
+#define PHYACC_VA(addr) (g_phy_window_vbase + (u64)(addr))
 
 // ────────────────────────────────────────────────────────────
 // 平台回调 —— mmu_root / mmu_partition 的平台中立边界
@@ -122,9 +122,9 @@ const mmu_platform* mmu_platform_current();
 // 2. mmu_root — PML4 根 + 槽位
 // ────────────────────────────────────────────────────────────
 
-constexpr uint16_t MMU_PML4_SLOT_COUNT = 512;
+constexpr u16 MMU_PML4_SLOT_COUNT = 512;
 
-enum class slot_state : uint8_t {
+enum class slot_state : u8 {
     free          = 0,
     private_owned = 1,   // 由某个 partition 私有
     foreign       = 2,   // loader 蹦床等：不可分配、不可回收
@@ -172,13 +172,13 @@ public:
 
     // ── 槽位（区间即所有权，没有 owner token）──
     // 把 [s,e] 标为 foreign：仅当当前全 free；adopt 后用于 [0..63] 与高半
-    loc_code_t mark_foreign(uint16_t s, uint16_t e);
+    loc_code_t mark_foreign(u16 s, u16 e);
     // 把 [s,e] 收为 private_owned：仅当当前全 free；冲突返回 SRC_LOC()
-    loc_code_t claim_slots(uint16_t s, uint16_t e);
+    loc_code_t claim_slots(u16 s, u16 e);
     // 归还 [s,e]（partition 析构传自己的锚点区间）；幂等
-    loc_code_t release_slots(uint16_t s, uint16_t e);
+    loc_code_t release_slots(u16 s, u16 e);
     // idx 必须 <512；越界返回 free（仅调试 / 断言用）
-    slot_state slot_state_at(uint16_t idx) const;
+    slot_state slot_state_at(u16 idx) const;
 
     // ── CR3 ──
     // 只比较物理基址：屏蔽 bit63 no-flush；PCID 恒 0，仍防御性屏蔽低 12 位
@@ -233,7 +233,7 @@ public:
      * 新建私有分区：claim root 的 [slot_lo..slot_hi]。
      * rc 必须非空；失败时对象为空壳，调用方不得使用。
      */
-    mmu_partition(mmu_root* root, uint16_t slot_lo, uint16_t slot_hi,
+    mmu_partition(mmu_root* root, u16 slot_lo, u16 slot_hi,
                   loc_code_t* rc);
 
     /**
@@ -264,7 +264,7 @@ public:
 
     // 只登记 VA（guard / 圈地），不建页表；size 必须 4K 对齐且非零。
     // 台账里以 access 全零的 vm_interval 入树——圈地/真实映射无需额外字段区分。
-    loc_code_t reserve(vaddr_t base, uint64_t size);
+    loc_code_t reserve(vaddr_t base, u64 size);
 
     /**
      * 在分区 arena 内分配 VA 并映射。
@@ -289,11 +289,11 @@ public:
     //   · out == nullptr 或 cap == 0 → 只返回总条数（容量探测）；
     //   · 否则最多写 cap 条，返回**总条数**（> cap 表示截断，调用方自行报错）。
     // panic.elf 用它在 init 建好的同一份台账上原样 adopt（不重铺页表）。
-    uint64_t export_ledger(vm_interval* out, uint64_t cap) const;
+    u64 export_ledger(vm_interval* out, u64 cap) const;
 
     mmu_root* root() const { return root_; }
-    uint16_t slot_lo() const { return slot_lo_; }
-    uint16_t slot_hi() const { return slot_hi_; }   // 闭区间
+    u16 slot_lo() const { return slot_lo_; }
+    u16 slot_hi() const { return slot_hi_; }   // 闭区间
     vaddr_t arena_base() const { return arena_base_; }
     vaddr_t arena_limit() const { return arena_limit_; }   // exclusive
 
@@ -307,7 +307,7 @@ public:
     bool sealed() const { return sealed_; }
 
     // PML4 槽号 → 锚点 VA 基址（处理高半 canonical 符号扩展）
-    static vaddr_t pml4_idx_to_vbase(uint16_t idx) {
+    static vaddr_t pml4_idx_to_vbase(u16 idx) {
         vaddr_t v = static_cast<vaddr_t>(idx) << 39;
         if (idx >= 256) v |= 0xFFFF000000000000ULL;
         return v;
@@ -318,8 +318,8 @@ private:
     void rollback_mappings();
 
     mmu_root*  root_ = nullptr;
-    uint16_t   slot_lo_ = MMU_PML4_SLOT_COUNT;   // 无效哨兵：构造失败 ⇒ 析构不归还
-    uint16_t   slot_hi_ = 0;
+    u16   slot_lo_ = MMU_PML4_SLOT_COUNT;   // 无效哨兵：构造失败 ⇒ 析构不归还
+    u16   slot_hi_ = 0;
     ledger_t   ledger_{};
     vaddr_t    arena_base_ = 0;
     vaddr_t    arena_limit_ = 0;
@@ -346,5 +346,5 @@ loc_code_t mmu_map_foreign_identity_4k(phyaddr_t pml4_pa, phyaddr_t pa,
 // 是否命中只看返回值，不看 pa）。
 // 只读、不改页表；不占台账；平台无关（PA→指针仍走 plat）。
 bool mmu_walk(phyaddr_t pml4_pa, vaddr_t va, phyaddr_t* pa_out,
-              pgaccess* acc_out = nullptr, uint64_t* page_size_out = nullptr,
+              pgaccess* acc_out = nullptr, u64* page_size_out = nullptr,
               const mmu_platform* plat = nullptr);

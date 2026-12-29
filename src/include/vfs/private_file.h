@@ -28,7 +28,7 @@
  *   · release 由 ummu 在 host.lock 释放后调用，本回调不反向重入 host.lock。
  * ──────────────────────────────────────────────────────────────────────── */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <stddef.h>
 
 #include <cerrno>                       /* 标准负 errno 契约 */
@@ -48,7 +48,7 @@ class AddressSpace;
  *     page_off >= align_up(file_bytes)（含空文件 / offset>=i_size）时缺页必须
  *     失败（走 #PF kill 口径），不得静默返回零页。窗口边界本身仍由
  *     range_ok 按 window_size 校验。 */
-enum private_file_mode_t : uint8_t {
+enum private_file_mode_t : u8 {
     PRIVATE_FILE_ELF_TAIL = 0,
     PRIVATE_FILE_USER_MAP = 1,
 };
@@ -61,8 +61,8 @@ struct private_file_t {
     content_tree   tree;          /* 私有页真相；创建时 publish 到存活链 */
 
     struct inode_t* source_inode; /* 持有 VFS 引用（vfs_inode_get），release 时 put */
-    uint64_t       source_off;    /* 源 inode 内起始字节偏移（页对齐） */
-    uint64_t       file_bytes;    /* 窗口开头多少字节来自源 inode（span_file / partial） */
+    u64       source_off;    /* 源 inode 内起始字节偏移（页对齐） */
+    u64       file_bytes;    /* 窗口开头多少字节来自源 inode（span_file / partial） */
     private_file_mode_t mode = PRIVATE_FILE_ELF_TAIL;   /* EOF 语义模式（R-02） */
 
     /* S2：挂在 source_inode->i_private_files 上的侵入节点。
@@ -77,12 +77,12 @@ struct private_file_t {
      *   · release_pending / release_active：private_file_release 遇到
      *     pinned orphan 时不立即销毁 pf（保住 source_inode 与 host），等
      *     orphan 归零回调完成最终 unpublish/put/delete。 */
-    uint32_t       orphan_borrowed  = 0;
+    u32       orphan_borrowed  = 0;
     bool           release_pending  = false;
     bool           release_active   = false;
     /* private_file_t 自己的真实生命周期计数器；host.refcount 指向本字段
      * （vfs_private_file_create 绑定）。 */
-    uint64_t       own_refcount     = 0;
+    u64       own_refcount     = 0;
 
     /* S4 P0：已从 tree.pages 摘除但尚未退休/delete 的 BORROWED alias
      * 挂起表（键 = chunk* 指针值，值 = chunk*；host.lock 保护）。只存指针
@@ -113,9 +113,9 @@ struct private_file_src_hooks {
 
 /* 私有窗口几何：源起始偏移 / 来自源 inode 的字节数 / 窗口总字节数。 */
 struct private_file_window {
-    uint64_t source_off;    /* 源 inode 内起始字节偏移（4K 对齐） */
-    uint64_t file_bytes;    /* 窗口开头来自源 inode 的字节数 */
-    uint64_t window_bytes;  /* 窗口总字节数（>0 且 4K 对齐） */
+    u64 source_off;    /* 源 inode 内起始字节偏移（4K 对齐） */
+    u64 file_bytes;    /* 窗口开头来自源 inode 的字节数 */
+    u64 window_bytes;  /* 窗口总字节数（>0 且 4K 对齐） */
 };
 
 /* ── 创建工厂（VFS 侧实现：src/vfs/private_file.cpp）──
@@ -143,9 +143,9 @@ const content_host_ops* vfs_private_file_host_ops();
 /* 提前映射窗口描述（字段与调用方地址空间/区间参数一一对应）。 */
 struct vfs_premap_window {
     AddressSpace* as;      /* 目标地址空间 */
-    uint64_t      vbase;   /* 映射起始 VA（4K 对齐） */
-    uint64_t      bytes;   /* 映射字节数（4K 对齐） */
-    uint64_t      vend;    /* 区间上界（不含，4K 对齐） */
+    u64      vbase;   /* 映射起始 VA（4K 对齐） */
+    u64      bytes;   /* 映射字节数（4K 对齐） */
+    u64      vend;    /* 区间上界（不含，4K 对齐） */
 };
 
 /* ── S3a：MAP_PRIVATE 只读提前罩（实现：src/vfs/private_file_premap.cpp）──

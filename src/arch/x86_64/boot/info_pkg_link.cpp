@@ -1,16 +1,17 @@
+#include "abi/base_types.h"
 #include "boot/info_pkg_link.h"
 
 // v2 信息包 magic（与 info_fill.cpp 同一常量）
-constexpr uint64_t INFO_PKG_V2_MAGIC = 0x494E494B524E4C48ULL; // "INIKRNLH"
+constexpr u64 INFO_PKG_V2_MAGIC = 0x494E494B524E4C48ULL; // "INIKRNLH"
 
 // 偏移是否落在包内：[off, off+len) ⊆ [0, pkt_bytes)
-static inline bool offset_in_pkt(uint64_t off, uint64_t len, uint64_t pkt_bytes) {
+static inline bool offset_in_pkt(u64 off, u64 len, u64 pkt_bytes) {
     return off <= pkt_bytes && len <= pkt_bytes - off;
 }
 
 // count * entry_size 是否会溢出 pkt_bytes 预算（同时避免乘法回绕）
-static inline bool table_fits_pkt(uint64_t count, uint64_t entry_size,
-                                  uint64_t pkt_bytes) {
+static inline bool table_fits_pkt(u64 count, u64 entry_size,
+                                  u64 pkt_bytes) {
     if (count == 0) return true;
     if (entry_size != 0 && count > pkt_bytes / entry_size) return false;
     return true;
@@ -24,8 +25,8 @@ bool info_pkg_validate(const init_to_kernel_header_v2* pkg, info_pkg_view* out) 
     if (pkg->self_pages_count == 0 || pkg->self_pages_count > (1ULL << 32))
         return false;
 
-    const uint8_t* const base = reinterpret_cast<const uint8_t*>(pkg);
-    const uint64_t pkt_bytes = pkg->self_pages_count * 4096;
+    const u8* const base = reinterpret_cast<const u8*>(pkg);
+    const u64 pkt_bytes = pkg->self_pages_count * 4096;
 
     if (!table_fits_pkt(pkg->phymem_segment_count, sizeof(phymem_segment), pkt_bytes) ||
         !offset_in_pkt(pkg->phymem_segments,

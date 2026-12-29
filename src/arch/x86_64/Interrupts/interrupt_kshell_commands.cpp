@@ -9,6 +9,7 @@
  * @note kshell_v2 适配：命令输出改走 exec_log_slice（每条命令一片），
  *       级别用 klog::level_t，不再用旧 kout 流式拼接。
  */
+#include "abi/base_types.h"
 #include <cerrno>
 #include "shell/kshell_v2.h"
 #include "log/exec_log_slice.h"
@@ -20,11 +21,11 @@
 #include "arch/x86_64/cpuid_intel.h"
 
 extern soft_interrupt_func_t soft_interrupt_functions[256];
-extern uint32_t logical_processor_count;
+extern u32 logical_processor_count;
 extern vm_interval conjucnt_GSs;
 
 /* return symbol name for a kernel address, or "<no-sym>" */
-static const char* sym_name_of(uint64_t addr) {
+static const char* sym_name_of(u64 addr) {
     const char* name = ksymmanager::name_at((vaddr_t)addr);
     return name ? name : "<no-sym>";
 }
@@ -50,15 +51,15 @@ static bool tok_eq_lit(const token_t& t, const char* s) {
  * ──────────────────────────────────────────────────────────────── */
 int cmd_s_int_spec(const line_t* line, exec_log_slice& out) {
 
-    uint32_t first = 0;
-    uint32_t last  = logical_processor_count;
+    u32 first = 0;
+    u32 last  = logical_processor_count;
     bool     has_vec  = false;
-    uint64_t want_vec = 0;
+    u64 want_vec = 0;
 
     for (size_t i = 1; i < line->token_count; ++i) {
         const token_t& tok = line->tokens[i];
         if (tok_eq_lit(tok, "--processor_id")) {
-            uint64_t pid;
+            u64 pid;
             if (i + 1 >= line->token_count ||
                 !token_to_uint64(line->tokens[i + 1], &pid) ||
                 pid >= logical_processor_count) {
@@ -66,7 +67,7 @@ int cmd_s_int_spec(const line_t* line, exec_log_slice& out) {
                           (unsigned)(logical_processor_count - 1));
                 return -EINVAL;
             }
-            first = (uint32_t)pid;
+            first = (u32)pid;
             last  = first + 1;
             ++i;
             continue;
@@ -87,20 +88,20 @@ int cmd_s_int_spec(const line_t* line, exec_log_slice& out) {
     if (has_vec) {
         out.print(klog::level::INFO, "s_int[%u] = 0x%llx  %s\n",
                   (unsigned)want_vec,
-                  (unsigned long long)(uint64_t)soft_interrupt_functions[want_vec],
+                  (unsigned long long)(u64)soft_interrupt_functions[want_vec],
                   soft_interrupt_functions[want_vec]
-                      ? sym_name_of((uint64_t)soft_interrupt_functions[want_vec])
+                      ? sym_name_of((u64)soft_interrupt_functions[want_vec])
                       : "(null)");
     } else {
         /* full table (global) */
         out.print(klog::level::INFO, "=== soft-interrupt function table ===\n");
         bool any = false;
-        for (uint16_t v = 32; v <= 255; v++) {
+        for (u16 v = 32; v <= 255; v++) {
             if (soft_interrupt_functions[v]) {
                 out.print(klog::level::INFO, "  [%u] 0x%llx  %s\n",
                           (unsigned)v,
-                          (unsigned long long)(uint64_t)soft_interrupt_functions[v],
-                          sym_name_of((uint64_t)soft_interrupt_functions[v]));
+                          (unsigned long long)(u64)soft_interrupt_functions[v],
+                          sym_name_of((u64)soft_interrupt_functions[v]));
                 any = true;
             }
         }
@@ -109,10 +110,10 @@ int cmd_s_int_spec(const line_t* line, exec_log_slice& out) {
     }
 
     /* per-processor counters */
-    for (uint32_t p = first; p < last; ++p) {
+    for (u32 p = first; p < last; ++p) {
         const gs_complex_t* cx =
             (const gs_complex_t*)(conjucnt_GSs.vbase() + p * GS_COMPLEX_STRIDE);
-        const uint64_t* cnt = cx->soft_interrupt_count;
+        const u64* cnt = cx->soft_interrupt_count;
 
         if (has_vec) {
             out.print(klog::level::INFO, "  s_int_count[pid=%u][%u] = %llu\n",
@@ -124,7 +125,7 @@ int cmd_s_int_spec(const line_t* line, exec_log_slice& out) {
         out.print(klog::level::INFO, "=== soft-interrupt count for processor %u ===\n",
                   (unsigned)p);
         bool any = false;
-        for (uint16_t v = 32; v <= 255; v++) {
+        for (u16 v = 32; v <= 255; v++) {
             if (cnt[v] == 0 && soft_interrupt_functions[v] == nullptr) continue;
             out.print(klog::level::INFO, "  [%u] count=%llu\n",
                       (unsigned)v, (unsigned long long)cnt[v]);
@@ -150,20 +151,20 @@ int cmd_s_int_spec(const line_t* line, exec_log_slice& out) {
  * ──────────────────────────────────────────────────────────────── */
 int cmd_out_int_count(const line_t* line, exec_log_slice& out) {
 
-    uint32_t first = 0;
-    uint32_t last  = logical_processor_count;
-    uint64_t want_vec = 0;
+    u32 first = 0;
+    u32 last  = logical_processor_count;
+    u64 want_vec = 0;
     bool     has_vec  = false;
 
     if (line->token_count >= 2) {
-        uint64_t pid;
+        u64 pid;
         if (!token_to_uint64(line->tokens[1], &pid) ||
             pid >= logical_processor_count) {
             out.print(klog::level::ERROR, "out_int_count: invalid processor_id (0-%u)\n",
                       (unsigned)(logical_processor_count - 1));
             return -EINVAL;
         }
-        first = (uint32_t)pid;
+        first = (u32)pid;
         last  = first + 1;
 
         if (line->token_count >= 3) {
@@ -175,14 +176,14 @@ int cmd_out_int_count(const line_t* line, exec_log_slice& out) {
         }
     }
 
-    for (uint32_t p = first; p < last; ++p) {
+    for (u32 p = first; p < last; ++p) {
         const gs_complex_t* cx =
             (const gs_complex_t*)(conjucnt_GSs.vbase() + p * GS_COMPLEX_STRIDE);
-        const uint64_t* cnt = cx->out_interrupt_count;
+        const u64* cnt = cx->out_interrupt_count;
         const interrupt_token_t* slice = cx->tokens;
 
         if (has_vec) {
-            const uint64_t fn = (uint64_t)slice[want_vec].func;
+            const u64 fn = (u64)slice[want_vec].func;
             out.print(klog::level::INFO,
                       "out_int_count[pid=%u][%u] = %llu  func=0x%llx  %s\n",
                       (unsigned)p, (unsigned)want_vec,
@@ -195,9 +196,9 @@ int cmd_out_int_count(const line_t* line, exec_log_slice& out) {
         out.print(klog::level::INFO, "=== out-interrupt count for processor %u ===\n",
                   (unsigned)p);
         bool any = false;
-        for (uint16_t v = 32; v <= 255; v++) {
+        for (u16 v = 32; v <= 255; v++) {
             if (cnt[v] == 0 && slice[v].func == nullptr) continue;
-            const uint64_t fn = (uint64_t)slice[v].func;
+            const u64 fn = (u64)slice[v].func;
             out.print(klog::level::INFO, "  [%u] count=%llu  func=0x%llx  %s\n",
                       (unsigned)v, (unsigned long long)cnt[v],
                       (unsigned long long)fn,
@@ -220,8 +221,8 @@ int cmd_x2apic_map(const line_t* line, exec_log_slice& out) {
     (void)line;
 
     out.print(klog::level::INFO, "=== processor_id -> x2apic_id ===\n");
-    for (uint32_t p = 0; p < logical_processor_count; ++p) {
-        const uint32_t apicid = tran_get_x2apic_id(p);
+    for (u32 p = 0; p < logical_processor_count; ++p) {
+        const u32 apicid = tran_get_x2apic_id(p);
         out.print(klog::level::INFO, "  processor_id %u -> x2apic_id %u (0x%x)\n",
                   (unsigned)p, (unsigned)apicid, (unsigned)apicid);
     }
@@ -253,8 +254,8 @@ int cmd_excstat(const line_t* line, exec_log_slice& out) {
         return -EINVAL;
     }
 
-    const uint32_t pc = logical_processor_count;
-    for (uint32_t p = 0; p < pc; ++p) {
+    const u32 pc = logical_processor_count;
+    for (u32 p = 0; p < pc; ++p) {
         const gs_complex_t* cx =
             (const gs_complex_t*)(conjucnt_GSs.vbase() + p * GS_COMPLEX_STRIDE);
         const exc_stats_t& s = cx->exc_stats;
@@ -263,11 +264,11 @@ int cmd_excstat(const line_t* line, exec_log_slice& out) {
                   (unsigned)p, (unsigned long long)s.user_kills);
 
         bool any = false;
-        for (uint32_t v = 0; v < excstats::VECTOR_COUNT; ++v) {
+        for (u32 v = 0; v < excstats::VECTOR_COUNT; ++v) {
             if (s.count[v] == 0 && s.user_count[v] == 0) continue;
             out.print(klog::level::INFO,
                       "  [%u] %s total=%llu user=%llu\n",
-                      (unsigned)v, excstats::vector_name((uint8_t)v),
+                      (unsigned)v, excstats::vector_name((u8)v),
                       (unsigned long long)s.count[v],
                       (unsigned long long)s.user_count[v]);
             any = true;
@@ -281,7 +282,7 @@ int cmd_excstat(const line_t* line, exec_log_slice& out) {
                       "rip=0x%llx cr2=0x%llx\n",
                       (unsigned long long)s.last_tid,
                       (unsigned)s.last_vector,
-                      excstats::vector_name((uint8_t)s.last_vector),
+                      excstats::vector_name((u8)s.last_vector),
                       (unsigned long long)s.last_errcode,
                       (unsigned long long)s.last_rip,
                       (unsigned long long)s.last_cr2);

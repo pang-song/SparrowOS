@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "init/init_heap_v3.h"
 #include <cstddef>
 
@@ -16,40 +17,40 @@
 
 init_heap::data_meta* init_heap::meta_from_ptr(void* ptr) const
 {
-    return reinterpret_cast<data_meta*>((uint8_t*)ptr - sizeof(data_meta));
+    return reinterpret_cast<data_meta*>((u8*)ptr - sizeof(data_meta));
 }
 
-uint32_t init_heap::bits_needed(uint32_t user_size) const
+u32 init_heap::bits_needed(u32 user_size) const
 {
-    uint64_t total = (uint64_t)user_size + sizeof(data_meta);
-    return (uint32_t)((total + BYTES_PER_BIT - 1) / BYTES_PER_BIT);
+    u64 total = (u64)user_size + sizeof(data_meta);
+    return (u32)((total + BYTES_PER_BIT - 1) / BYTES_PER_BIT);
 }
 
-uint64_t init_heap::bit_idx_from_ptr(void* ptr) const
+u64 init_heap::bit_idx_from_ptr(void* ptr) const
 {
-    uint64_t meta_addr = (uint64_t)ptr - sizeof(data_meta);
+    u64 meta_addr = (u64)ptr - sizeof(data_meta);
     return (meta_addr - base_) / BYTES_PER_BIT;
 }
 
-void init_heap::fill_canary(uint8_t* user_ptr, uint32_t user_size,
-                            uint64_t total_bits_alloced)
+void init_heap::fill_canary(u8* user_ptr, u32 user_size,
+                            u64 total_bits_alloced)
 {
-    uint32_t total_bytes = (uint32_t)(total_bits_alloced * BYTES_PER_BIT);
-    uint32_t canary_start = sizeof(data_meta) + user_size;
+    u32 total_bytes = (u32)(total_bits_alloced * BYTES_PER_BIT);
+    u32 canary_start = sizeof(data_meta) + user_size;
     if (total_bytes > canary_start) {
-        uint32_t pad = total_bytes - canary_start;
+        u32 pad = total_bytes - canary_start;
         __builtin_memset(user_ptr + user_size, 0xFF, pad);
     }
 }
 
-void init_heap::check_canary(uint8_t* user_ptr, uint32_t user_size,
-                             uint64_t total_bits_alloced)
+void init_heap::check_canary(u8* user_ptr, u32 user_size,
+                             u64 total_bits_alloced)
 {
-    uint32_t total_bytes = (uint32_t)(total_bits_alloced * BYTES_PER_BIT);
-    uint32_t canary_start = sizeof(data_meta) + user_size;
+    u32 total_bytes = (u32)(total_bits_alloced * BYTES_PER_BIT);
+    u32 canary_start = sizeof(data_meta) + user_size;
     if (total_bytes > canary_start) {
-        uint32_t pad = total_bytes - canary_start;
-        for (uint32_t i = 0; i < pad; i++) {
+        u32 pad = total_bytes - canary_start;
+        for (u32 i = 0; i < pad; i++) {
             if (user_ptr[user_size + i] != 0xFF) {
                 break;
             }
@@ -59,43 +60,43 @@ void init_heap::check_canary(uint8_t* user_ptr, uint32_t user_size,
 
 // ═══ Bitmap 操作 ═══
 
-bool init_heap::bitmap_test(uint64_t bit_idx) const
+bool init_heap::bitmap_test(u64 bit_idx) const
 {
-    uint64_t* word = (uint64_t*)bitmap_va_ + (bit_idx / 64);
+    u64* word = (u64*)bitmap_va_ + (bit_idx / 64);
     return (*word >> (bit_idx % 64)) & 1ULL;
 }
 
-void init_heap::bitmap_set(uint64_t bit_idx, uint64_t count)
+void init_heap::bitmap_set(u64 bit_idx, u64 count)
 {
-    uint64_t* words = (uint64_t*)bitmap_va_;
-    uint64_t end = bit_idx + count;
-    for (uint64_t i = bit_idx; i < end; ) {
-        uint64_t wi = i / 64;
-        uint64_t bi = i % 64;
-        uint64_t batch = end - i;
+    u64* words = (u64*)bitmap_va_;
+    u64 end = bit_idx + count;
+    for (u64 i = bit_idx; i < end; ) {
+        u64 wi = i / 64;
+        u64 bi = i % 64;
+        u64 batch = end - i;
         if (batch > 64 - bi) batch = 64 - bi;
         /* batch==64 只在 bi==0 时出现：`1ULL << 64` 在 x86 上被 CL 掩成
          * `1ULL << 0`，mask 变成 0，整字一位都不置 → 大分配跨过的中间字
          * 仍是“空闲”，后续小分配会落进已交付的内存（2026-11-19 实测：
          * 4632B 的 mount 对象中段被 RBTree 节点覆盖）。 */
-        uint64_t mask = (batch == 64) ? ~0ULL : (((1ULL << batch) - 1) << bi);
+        u64 mask = (batch == 64) ? ~0ULL : (((1ULL << batch) - 1) << bi);
         words[wi] |= mask;
         i += batch;
     }
 }
 
-void init_heap::bitmap_clear(uint64_t bit_idx, uint64_t count)
+void init_heap::bitmap_clear(u64 bit_idx, u64 count)
 {
-    uint64_t* words = (uint64_t*)bitmap_va_;
-    uint64_t end = bit_idx + count;
-    for (uint64_t i = bit_idx; i < end; ) {
-        uint64_t wi = i / 64;
-        uint64_t bi = i % 64;
-        uint64_t batch = end - i;
+    u64* words = (u64*)bitmap_va_;
+    u64 end = bit_idx + count;
+    for (u64 i = bit_idx; i < end; ) {
+        u64 wi = i / 64;
+        u64 bi = i % 64;
+        u64 batch = end - i;
         if (batch > 64 - bi) batch = 64 - bi;
         /* 与 bitmap_set 同因：batch==64 ⇒ `1ULL << 64` UB（x86 掩成 <<0），
          * mask 为 0 → 整字不清，free 大块后中间字仍被标 used（泄漏）。 */
-        uint64_t mask = (batch == 64) ? ~0ULL : (((1ULL << batch) - 1) << bi);
+        u64 mask = (batch == 64) ? ~0ULL : (((1ULL << batch) - 1) << bi);
         words[wi] &= ~mask;
         i += batch;
     }
@@ -103,34 +104,34 @@ void init_heap::bitmap_clear(uint64_t bit_idx, uint64_t count)
 
 // ═══ Bitmap 扫描 — next-fit, 返回连续空闲 bits ═══
 
-bool init_heap::bitmap_scan_from(uint64_t start, uint64_t needed,
-                                 uint64_t& out_idx, uint64_t& out_runlen)
+bool init_heap::bitmap_scan_from(u64 start, u64 needed,
+                                 u64& out_idx, u64& out_runlen)
 {
     if (needed == 0 || needed > total_bits_) return false;
     if (cache_.free_bit_count < needed) return false;
 
-    uint64_t* words = (uint64_t*)bitmap_va_;
-    uint64_t best_run = 0;
-    uint64_t run = 0;
-    uint64_t run_start = 0;
+    u64* words = (u64*)bitmap_va_;
+    u64 best_run = 0;
+    u64 run = 0;
+    u64 run_start = 0;
 
     // Two passes: from start → end, then wrap 0 → start
     for (int pass = 0; pass < 2; pass++) {
-        uint64_t begin = (pass == 0) ? start : 0;
-        uint64_t end   = (pass == 0) ? total_bits_ : start;
-        uint64_t i = begin;
+        u64 begin = (pass == 0) ? start : 0;
+        u64 end   = (pass == 0) ? total_bits_ : start;
+        u64 i = begin;
 
         while (i < end) {
-            uint64_t word_idx = i / 64;
-            uint64_t bit_off  = i % 64;
-            uint64_t bits_left = 64 - bit_off;
-            uint64_t examine = end - i;
+            u64 word_idx = i / 64;
+            u64 bit_off  = i % 64;
+            u64 bits_left = 64 - bit_off;
+            u64 examine = end - i;
             if (examine > bits_left) examine = bits_left;
 
-            uint64_t word = words[word_idx];
-            uint64_t free_bits = ~word;          // 1 = free
+            u64 word = words[word_idx];
+            u64 free_bits = ~word;          // 1 = free
 
-            uint64_t chunk = (free_bits >> bit_off);
+            u64 chunk = (free_bits >> bit_off);
             if (examine < 64)
                 chunk &= ((1ULL << examine) - 1);
 
@@ -142,7 +143,7 @@ bool init_heap::bitmap_scan_from(uint64_t start, uint64_t needed,
             }
 
             while (chunk != 0 && i < end) {
-                uint64_t skip = __builtin_ctzll(chunk);
+                u64 skip = __builtin_ctzll(chunk);
                 if (skip > 0) {
                     if (run > best_run) best_run = run;
                     run = 0;
@@ -153,14 +154,14 @@ bool init_heap::bitmap_scan_from(uint64_t start, uint64_t needed,
 
                 if (chunk == 0) break;
 
-                uint64_t inv = ~chunk;
-                uint64_t free_run;
+                u64 inv = ~chunk;
+                u64 free_run;
                 if (inv == 0) {
                     free_run = 64;
                 } else {
                     free_run = __builtin_ctzll(inv);
                 }
-                uint64_t remain_in_pass = end - i;
+                u64 remain_in_pass = end - i;
                 if (free_run > remain_in_pass) free_run = remain_in_pass;
 
                 if (run == 0) run_start = i;
@@ -169,7 +170,7 @@ bool init_heap::bitmap_scan_from(uint64_t start, uint64_t needed,
                 if (run >= needed) {
                     out_idx = run_start;
                     out_runlen = run;
-                    uint64_t after = i + free_run;
+                    u64 after = i + free_run;
                     cache_.hint_u64_idx = after / 64;
                     return true;
                 }
@@ -195,7 +196,7 @@ bool init_heap::bitmap_scan_from(uint64_t start, uint64_t needed,
 
 // ═══ 初始化 ═══
 
-void init_heap::linktime_init(vaddr_t data_va, uint32_t size, vaddr_t bitmap_va)
+void init_heap::linktime_init(vaddr_t data_va, u32 size, vaddr_t bitmap_va)
 {
     base_         = data_va;
     total_size_   = size;
@@ -216,25 +217,25 @@ void init_heap::linktime_init(vaddr_t data_va, uint32_t size, vaddr_t bitmap_va)
 
 // ═══ alloc ═══
 
-void* init_heap::alloc(uint32_t size, alloc_flags_t flags)
+void* init_heap::alloc(u32 size, alloc_flags_t flags)
 {
     if (size == 0) return nullptr;
 
-    uint32_t need_bits = bits_needed(size);
+    u32 need_bits = bits_needed(size);
 
-    uint8_t align_log2 = flags.align_require_log2;
+    u8 align_log2 = flags.align_require_log2;
     if (align_log2 < 3) align_log2 = 3;
     if (align_log2 > 15) align_log2 = 15;
 
-    uint32_t search_bits = need_bits;
-    uint32_t max_align_pad = 0;
+    u32 search_bits = need_bits;
+    u32 max_align_pad = 0;
     if (align_log2 > 3) {
-        uint8_t align_shift = align_log2 - 3;
+        u8 align_shift = align_log2 - 3;
         max_align_pad = (1u << align_shift) - 1;
         search_bits = need_bits + max_align_pad;
     }
 
-    uint64_t search_bytes = (uint64_t)search_bits * BYTES_PER_BIT;
+    u64 search_bytes = (u64)search_bits * BYTES_PER_BIT;
     if (search_bytes > total_size_) {
         stat_alloc_fail++;
         return nullptr;
@@ -246,7 +247,7 @@ void* init_heap::alloc(uint32_t size, alloc_flags_t flags)
         return nullptr;
     }
 
-    uint64_t out_idx, out_runlen;
+    u64 out_idx, out_runlen;
     if (!bitmap_scan_from(cache_.last_success_idx, search_bits, out_idx, out_runlen)) {
         stat_alloc_fail++;
         cache_.largest_free_hint = 0;
@@ -254,17 +255,17 @@ void* init_heap::alloc(uint32_t size, alloc_flags_t flags)
         return nullptr;
     }
 
-    uint64_t bit_idx = out_idx;
-    uint32_t align_pad = 0;
+    u64 bit_idx = out_idx;
+    u32 align_pad = 0;
     if (align_log2 > 3) {
-        uint8_t align_shift = align_log2 - 3;
-        uint64_t align_mask = (1ULL << align_shift) - 1;
-        uint64_t aligned = ((bit_idx + 1 + align_mask) & ~align_mask) - 1;
-        align_pad = (uint32_t)(aligned - bit_idx);
+        u8 align_shift = align_log2 - 3;
+        u64 align_mask = (1ULL << align_shift) - 1;
+        u64 aligned = ((bit_idx + 1 + align_mask) & ~align_mask) - 1;
+        align_pad = (u32)(aligned - bit_idx);
         bit_idx = aligned;
     }
 
-    uint32_t total_use = align_pad + need_bits;
+    u32 total_use = align_pad + need_bits;
     bitmap_set(out_idx, total_use);
 
     cache_.last_success_idx = bit_idx + need_bits;
@@ -278,12 +279,12 @@ void* init_heap::alloc(uint32_t size, alloc_flags_t flags)
 
     data_meta* meta = meta_from_ptr(addr);
     meta->data_size      = size;
-    meta->alloc_flags    = (uint8_t)(flags.is_when_realloc_force_new_addr |
+    meta->alloc_flags    = (u8)(flags.is_when_realloc_force_new_addr |
                                      (flags.align_require_log2 << 1));
     meta->magic          = 0;
     meta->align_pad_bits = align_pad;
 
-    fill_canary((uint8_t*)addr, size, need_bits);
+    fill_canary((u8*)addr, size, need_bits);
 
     stat_alloc++;
     return addr;
@@ -296,7 +297,7 @@ bool init_heap::free(void* ptr)
     if (!ptr) return false;
     if (!is_addr_belong(ptr)) return false;
 
-    if ((uint64_t)ptr & 0x7) return false;
+    if ((u64)ptr & 0x7) return false;
 
     data_meta* meta = meta_from_ptr(ptr);
 
@@ -304,14 +305,14 @@ bool init_heap::free(void* ptr)
         return false;  // double-free
     }
 
-    uint32_t user_size  = meta->data_size;
-    uint32_t need_bits  = bits_needed(user_size);
-    uint32_t align_pad  = meta->align_pad_bits;
-    uint64_t bit_idx    = bit_idx_from_ptr(ptr);
-    uint64_t run_start  = bit_idx - align_pad;
-    uint32_t total_bits = align_pad + need_bits;
+    u32 user_size  = meta->data_size;
+    u32 need_bits  = bits_needed(user_size);
+    u32 align_pad  = meta->align_pad_bits;
+    u64 bit_idx    = bit_idx_from_ptr(ptr);
+    u64 run_start  = bit_idx - align_pad;
+    u32 total_bits = align_pad + need_bits;
 
-    check_canary((uint8_t*)ptr, user_size, need_bits);
+    check_canary((u8*)ptr, user_size, need_bits);
 
     __builtin_memset(meta, 0, sizeof(data_meta));
 
@@ -330,20 +331,20 @@ bool init_heap::free(void* ptr)
 
 // ═══ realloc — 含原地扩缩 ═══
 
-void* init_heap::realloc(void* ptr, uint32_t new_size, alloc_flags_t flags)
+void* init_heap::realloc(void* ptr, u32 new_size, alloc_flags_t flags)
 {
     if (!ptr) return alloc(new_size, flags);
 
     data_meta* meta = meta_from_ptr(ptr);
     if (meta->data_size == 0) return nullptr;
 
-    uint32_t old_size = meta->data_size;
-    uint32_t old_bits = bits_needed(old_size);
-    uint32_t new_bits = bits_needed(new_size);
+    u32 old_size = meta->data_size;
+    u32 old_bits = bits_needed(old_size);
+    u32 new_bits = bits_needed(new_size);
 
     if (new_bits == old_bits) {
         meta->data_size = new_size;
-        fill_canary((uint8_t*)ptr, new_size, old_bits);
+        fill_canary((u8*)ptr, new_size, old_bits);
         return ptr;
     }
 
@@ -352,15 +353,15 @@ void* init_heap::realloc(void* ptr, uint32_t new_size, alloc_flags_t flags)
         cache_.free_bit_count += (old_bits - new_bits);
         cache_.used_bytes_acc -= (old_size - new_size);
         meta->data_size = new_size;
-        fill_canary((uint8_t*)ptr, new_size, new_bits);
+        fill_canary((u8*)ptr, new_size, new_bits);
         return ptr;
     }
 
-    uint64_t bit_idx = bit_idx_from_ptr(ptr);
-    uint64_t extra   = new_bits - old_bits;
+    u64 bit_idx = bit_idx_from_ptr(ptr);
+    u64 extra   = new_bits - old_bits;
 
     bool can_expand = true;
-    for (uint64_t i = 0; i < extra; i++) {
+    for (u64 i = 0; i < extra; i++) {
         if (bitmap_test(bit_idx + old_bits + i)) {
             can_expand = false;
             break;
@@ -372,7 +373,7 @@ void* init_heap::realloc(void* ptr, uint32_t new_size, alloc_flags_t flags)
         cache_.free_bit_count -= extra;
         cache_.used_bytes_acc += (new_size - old_size);
         meta->data_size = new_size;
-        fill_canary((uint8_t*)ptr, new_size, new_bits);
+        fill_canary((u8*)ptr, new_size, new_bits);
         stat_realloc_expand++;
         return ptr;
     }
@@ -380,7 +381,7 @@ void* init_heap::realloc(void* ptr, uint32_t new_size, alloc_flags_t flags)
     void* new_ptr = alloc(new_size, flags);
     if (!new_ptr) return nullptr;
 
-    uint32_t copy_size = old_size < new_size ? old_size : new_size;
+    u32 copy_size = old_size < new_size ? old_size : new_size;
     if (copy_size > 0 && ptr && new_ptr)
         __builtin_memcpy(new_ptr, ptr, copy_size);
 
@@ -409,6 +410,6 @@ bool init_heap::clear(void* ptr)
 
 bool init_heap::is_addr_belong(void* addr) const
 {
-    uint64_t u = (uint64_t)addr;
+    u64 u = (u64)addr;
     return u >= base_ && u < base_ + total_size_;
 }

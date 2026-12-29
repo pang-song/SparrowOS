@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "memory/AddresSpace.h"
 #include "memory/memory_base.h"
 #include "memory/all_pages_arr.h"
@@ -21,7 +22,7 @@
 #include "ktime.h"
 #include "panic.h"
 #include "boot/panic_v2.h"
-extern uint32_t logical_processor_count;
+extern u32 logical_processor_count;
 extern vm_interval conjucnt_GSs;
 AddressSpace*gKernelSpace;
 
@@ -30,17 +31,17 @@ AddressSpace*gKernelSpace;
  * 读者：kshell tlbstat（snapshot 重试读，无撕裂）；reset 同写者锁清零。 */
 namespace {
 spinlock_cpp_t g_utlb_stats_lock;
-uint32_t g_utlb_stats_seq = 0;             /* 偶=稳定，奇=写入中 */
-uint64_t g_utlb_shootdown_total = 0;
-uint64_t g_utlb_last_target_mask = 0;
-uint64_t g_utlb_last_range_pages = 0;
-uint64_t g_utlb_last_epoch = 0;
+u32 g_utlb_stats_seq = 0;             /* 偶=稳定，奇=写入中 */
+u64 g_utlb_shootdown_total = 0;
+u64 g_utlb_last_target_mask = 0;
+u64 g_utlb_last_range_pages = 0;
+u64 g_utlb_last_epoch = 0;
 
-void utlb_stats_publish(uint64_t target_mask, uint64_t range_pages,
-                        uint64_t epoch)
+void utlb_stats_publish(u64 target_mask, u64 range_pages,
+                        u64 epoch)
 {
     spinlock_interrupt_about_guard g(g_utlb_stats_lock);
-    const uint32_t seq = __atomic_load_n(&g_utlb_stats_seq, __ATOMIC_RELAXED);
+    const u32 seq = __atomic_load_n(&g_utlb_stats_seq, __ATOMIC_RELAXED);
     __atomic_store_n(&g_utlb_stats_seq, seq + 1, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
     __atomic_add_fetch(&g_utlb_shootdown_total, 1, __ATOMIC_RELAXED);
@@ -55,7 +56,7 @@ void utlb_stats_snapshot(utlb_stats_snapshot_t* out)
 {
     if (out == nullptr) return;
     __builtin_memset(out, 0, sizeof *out);
-    uint32_t s1 = 0, s2 = 0;
+    u32 s1 = 0, s2 = 0;
     for (;;) {
         s1 = __atomic_load_n(&g_utlb_stats_seq, __ATOMIC_ACQUIRE);
         if (s1 & 1u) continue;
@@ -72,12 +73,12 @@ void utlb_stats_snapshot(utlb_stats_snapshot_t* out)
         if (s1 == s2) break;
     }
 
-    uint32_t ncpu = logical_processor_count;
+    u32 ncpu = logical_processor_count;
     if (ncpu > MAX_PROCESSORS_COUNT) ncpu = MAX_PROCESSORS_COUNT;
     out->cpu_count = ncpu;
-    for (uint32_t p = 0; p < ncpu; ++p) {
+    for (u32 p = 0; p < ncpu; ++p) {
         const gs_complex_t* cx = reinterpret_cast<const gs_complex_t*>(
-            conjucnt_GSs.vbase() + static_cast<uint64_t>(p) * GS_COMPLEX_STRIDE);
+            conjucnt_GSs.vbase() + static_cast<u64>(p) * GS_COMPLEX_STRIDE);
         out->ipi_handled[p] =
             __atomic_load_n(&cx->utlb_ipi_handled, __ATOMIC_RELAXED);
         out->ipi_miss[p] =
@@ -89,7 +90,7 @@ void utlb_stats_reset()
 {
     {
         spinlock_interrupt_about_guard g(g_utlb_stats_lock);
-        const uint32_t seq =
+        const u32 seq =
             __atomic_load_n(&g_utlb_stats_seq, __ATOMIC_RELAXED);
         __atomic_store_n(&g_utlb_stats_seq, seq + 1, __ATOMIC_RELAXED);
         __atomic_thread_fence(__ATOMIC_RELEASE);
@@ -99,11 +100,11 @@ void utlb_stats_reset()
         __atomic_store_n(&g_utlb_last_epoch, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&g_utlb_stats_seq, seq + 2, __ATOMIC_RELEASE);
     }
-    uint32_t ncpu = logical_processor_count;
+    u32 ncpu = logical_processor_count;
     if (ncpu > MAX_PROCESSORS_COUNT) ncpu = MAX_PROCESSORS_COUNT;
-    for (uint32_t p = 0; p < ncpu; ++p) {
+    for (u32 p = 0; p < ncpu; ++p) {
         gs_complex_t* cx = reinterpret_cast<gs_complex_t*>(
-            conjucnt_GSs.vbase() + static_cast<uint64_t>(p) * GS_COMPLEX_STRIDE);
+            conjucnt_GSs.vbase() + static_cast<u64>(p) * GS_COMPLEX_STRIDE);
         __atomic_store_n(&cx->utlb_ipi_handled, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&cx->utlb_ipi_miss, 0, __ATOMIC_RELAXED);
     }
@@ -122,8 +123,8 @@ int AddressSpace::invalidate_tlb_of_VM_desc(kernel_vm_desc desc, tlb_invalidate_
             // 使用INVPCID指令刷新指定PCID的TLB项
             // INVPCID type 0: 使单个PCID的单个地址无效
             struct {
-                uint64_t pcid;
-                uint64_t vaddr;
+                u64 pcid;
+                u64 vaddr;
             } descriptor = {
                 .pcid = flags.hardware_addresspace_id & 0xFFF,
                 .vaddr = vaddr
@@ -152,7 +153,7 @@ int AddressSpace::invalidate_tlb_of_VM_desc(kernel_vm_desc desc, tlb_invalidate_
             case _1GB_SIZE:
             {
                 seg_to_pages_info_pakage_t::pages_info_t& entry=info_package.entryies[i];
-                for(uint64_t i=0;i<entry.num_of_pages;i++){
+                for(u64 i=0;i<entry.num_of_pages;i++){
                     vaddr_t vaddr=entry.vbase+i*entry.page_size_in_byte;
                     x64_invalidate_tlb(vaddr);
                 }
@@ -174,12 +175,12 @@ void AddressSpace::add_ref()
     __atomic_add_fetch(&refcount, 1u, __ATOMIC_ACQ_REL);
 }
 
-uint32_t AddressSpace::put_ref()
+u32 AddressSpace::put_ref()
 {
     return __atomic_sub_fetch(&refcount, 1u, __ATOMIC_ACQ_REL);
 }
 
-uint32_t AddressSpace::ref_count()
+u32 AddressSpace::ref_count()
 {
     return __atomic_load_n(&refcount, __ATOMIC_ACQUIRE);
 }
@@ -190,11 +191,11 @@ uint32_t AddressSpace::ref_count()
  * interval/rmap 后 drain as_reclaim_refs()==0（无锁让出），之后才销毁。 */
 bool AddressSpace::as_try_get_reclaim()
 {
-    uint64_t s = __atomic_load_n(&reclaim_state, __ATOMIC_ACQUIRE);
+    u64 s = __atomic_load_n(&reclaim_state, __ATOMIC_ACQUIRE);
     for (;;) {
         if ((s & kReclaimDyingBit) != 0) return false;
         if ((s & ~kReclaimDyingBit) == ~kReclaimDyingBit) return false;
-        const uint64_t n = s + 1ull;
+        const u64 n = s + 1ull;
         if (__atomic_compare_exchange_n(&reclaim_state, &s, n, false,
                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             return true;
@@ -204,7 +205,7 @@ bool AddressSpace::as_try_get_reclaim()
 
 void AddressSpace::as_put_reclaim()
 {
-    const uint64_t old = __atomic_sub_fetch(&reclaim_state, 1ull,
+    const u64 old = __atomic_sub_fetch(&reclaim_state, 1ull,
                                             __ATOMIC_ACQ_REL);
     (void)old;
 }
@@ -214,15 +215,15 @@ void AddressSpace::as_begin_destroy()
     __atomic_fetch_or(&reclaim_state, kReclaimDyingBit, __ATOMIC_ACQ_REL);
 }
 
-uint32_t AddressSpace::as_reclaim_refs() const
+u32 AddressSpace::as_reclaim_refs() const
 {
-    const uint64_t s = __atomic_load_n(&reclaim_state, __ATOMIC_ACQUIRE);
-    return static_cast<uint32_t>(s & ~kReclaimDyingBit);
+    const u64 s = __atomic_load_n(&reclaim_state, __ATOMIC_ACQUIRE);
+    return static_cast<u32>(s & ~kReclaimDyingBit);
 }
 
 bool AddressSpace::as_reclaim_dying() const
 {
-    const uint64_t s = __atomic_load_n(&reclaim_state, __ATOMIC_ACQUIRE);
+    const u64 s = __atomic_load_n(&reclaim_state, __ATOMIC_ACQUIRE);
     return (s & kReclaimDyingBit) != 0;
 }
 
@@ -231,13 +232,13 @@ bool AddressSpace::as_reclaim_dying() const
 bool AddressSpace::tlb_on_set()
 {
     interrupt_guard irq_guard;
-    uint32_t id = fast_get_processor_id();
+    u32 id = fast_get_processor_id();
     if (id >= MAX_PROCESSORS_COUNT) return false;
-    uint32_t w = id / 64;
-    uint64_t b = 1ULL << (id % 64);
+    u32 w = id / 64;
+    u64 b = 1ULL << (id % 64);
     /* 恒用 seq_cst RMW：即使位已置 1 也保留全序语义（与 epoch 递增/
      * 快照配对；见 AddresSpace.h tlb_epoch 注释）。 */
-    uint64_t old = __atomic_fetch_or(&tlb_holding_bitmap[w], b,
+    u64 old = __atomic_fetch_or(&tlb_holding_bitmap[w], b,
                                      __ATOMIC_SEQ_CST);
     return (old & b) == 0;
 }
@@ -245,11 +246,11 @@ bool AddressSpace::tlb_on_set()
 bool AddressSpace::tlb_on_clear()
 {
     interrupt_guard irq_guard;
-    uint32_t id = fast_get_processor_id();
+    u32 id = fast_get_processor_id();
     if (id >= MAX_PROCESSORS_COUNT) return false;
-    uint32_t w = id / 64;
-    uint64_t b = 1ULL << (id % 64);
-    uint64_t old = __atomic_fetch_and(&tlb_holding_bitmap[w], ~b,
+    u32 w = id / 64;
+    u64 b = 1ULL << (id % 64);
+    u64 old = __atomic_fetch_and(&tlb_holding_bitmap[w], ~b,
                                       __ATOMIC_SEQ_CST);
     return (old & b) != 0;
 }
@@ -261,16 +262,16 @@ int AddressSpace::peek_low_half_va(vaddr_t vaddr, vm_peek_result_t* out)
     if (pglv_4_or_5 != PAGE_TBALE_LV::LV_4) return -EOPNOTSUPP;
     if (vaddr >= PAGE_LV4_USERSPACE_SIZE) return -EINVAL;
 
-    const uint16_t pml4_idx  = (uint16_t)((vaddr >> 39) & 0x1FF);
-    const uint16_t pdpte_idx = (uint16_t)((vaddr >> 30) & 0x1FF);
-    const uint16_t pde_idx   = (uint16_t)((vaddr >> 21) & 0x1FF);
-    const uint16_t pte_idx   = (uint16_t)((vaddr >> 12) & 0x1FF);
+    const u16 pml4_idx  = (u16)((vaddr >> 39) & 0x1FF);
+    const u16 pdpte_idx = (u16)((vaddr >> 30) & 0x1FF);
+    const u16 pde_idx   = (u16)((vaddr >> 21) & 0x1FF);
+    const u16 pte_idx   = (u16)((vaddr >> 12) & 0x1FF);
 
     spinrwlock_interrupt_about_read_guard lock_guard(lock);
 
-    const uint64_t win_lo = Kspace_phyaddr_access_window.pbase();
-    const uint64_t win_bytes = Kspace_phyaddr_access_window.byte_cnt();
-    auto safe_read = [&](uint64_t pa, uint64_t* raw_out) -> bool {
+    const u64 win_lo = Kspace_phyaddr_access_window.pbase();
+    const u64 win_bytes = Kspace_phyaddr_access_window.byte_cnt();
+    auto safe_read = [&](u64 pa, u64* raw_out) -> bool {
         if (main_window_vbase == 0 || win_bytes < 8 ||
             pa < win_lo || pa > win_lo + win_bytes - 8) {
             return false;
@@ -283,9 +284,9 @@ int AddressSpace::peek_low_half_va(vaddr_t vaddr, vm_peek_result_t* out)
         return true;
     };
 
-    uint64_t pml4_raw = 0;
+    u64 pml4_raw = 0;
     if (!safe_read(pml4_phybase +
-                       (uint64_t)pml4_idx * sizeof(PageTableEntryUnion),
+                       (u64)pml4_idx * sizeof(PageTableEntryUnion),
                    &pml4_raw)) {
         out->bad_table = 1;
         return 0;
@@ -295,9 +296,9 @@ int AddressSpace::peek_low_half_va(vaddr_t vaddr, vm_peek_result_t* out)
     if ((pml4_raw & PageTableEntry::P_MASK) == 0) return 0;
 
     const phyaddr_t pdpt_base = pml4_raw & PML4E::ADDR_MASK;
-    uint64_t pdpte_raw = 0;
+    u64 pdpte_raw = 0;
     if (!safe_read(pdpt_base +
-                       (uint64_t)pdpte_idx * sizeof(PageTableEntryUnion),
+                       (u64)pdpte_idx * sizeof(PageTableEntryUnion),
                    &pdpte_raw)) {
         out->bad_table = 1;
         return 0;
@@ -315,9 +316,9 @@ int AddressSpace::peek_low_half_va(vaddr_t vaddr, vm_peek_result_t* out)
     }
 
     const phyaddr_t pd_base = pdpte_raw & PDPTE::ADDR_PD_MASK;
-    uint64_t pde_raw = 0;
+    u64 pde_raw = 0;
     if (!safe_read(pd_base +
-                       (uint64_t)pde_idx * sizeof(PageTableEntryUnion),
+                       (u64)pde_idx * sizeof(PageTableEntryUnion),
                    &pde_raw)) {
         out->bad_table = 1;
         return 0;
@@ -335,9 +336,9 @@ int AddressSpace::peek_low_half_va(vaddr_t vaddr, vm_peek_result_t* out)
     }
 
     const phyaddr_t pt_base = pde_raw & PDE::ADDR_PT_MASK;
-    uint64_t pte_raw = 0;
+    u64 pte_raw = 0;
     if (!safe_read(pt_base +
-                       (uint64_t)pte_idx * sizeof(PageTableEntryUnion),
+                       (u64)pte_idx * sizeof(PageTableEntryUnion),
                    &pte_raw)) {
         out->bad_table = 1;
         return 0;
@@ -357,48 +358,48 @@ int AddressSpace::vaddr_to_paddr(vaddr_t vaddr, phyaddr_t* out_paddr)
 {
     if (out_paddr == nullptr) return -EINVAL;
     *out_paddr = 0;
-    uint16_t pml5_idx = (vaddr >> 48)&511;
-    uint16_t pml4_idx = (vaddr >> 39)&511;
-    uint16_t pdpte_idx = (vaddr >> 30)&511;
-    uint16_t pde_idx = (vaddr >> 21)&511;
-    uint16_t pte_idx = (vaddr >> 12)&511;
+    u16 pml5_idx = (vaddr >> 48)&511;
+    u16 pml4_idx = (vaddr >> 39)&511;
+    u16 pdpte_idx = (vaddr >> 30)&511;
+    u16 pde_idx = (vaddr >> 21)&511;
+    u16 pte_idx = (vaddr >> 12)&511;
     spinrwlock_interrupt_about_read_guard lock_guard(lock);
     if(pglv_4_or_5 == PAGE_TBALE_LV::LV_4){
         if(pml4_idx>255) return -EINVAL;// 高一半是内核空间,这里无权限访问
         
         // 使用pml4_phybase访问PML4表项
-        uint64_t pml4_offset = sizeof(PageTableEntryUnion) * pml4_idx;
-        uint64_t pml4_addr = pml4_phybase + pml4_offset;
-        uint64_t pml4_raw = PHYACC_READU64(pml4_addr);
+        u64 pml4_offset = sizeof(PageTableEntryUnion) * pml4_idx;
+        u64 pml4_addr = pml4_phybase + pml4_offset;
+        u64 pml4_raw = PHYACC_READU64(pml4_addr);
         PageTableEntryUnion pml4e_union;
         pml4e_union.raw = pml4_raw;
         PML4Entry pml4_entry = pml4e_union.pml4;
         
         if(!pml4_entry.present) return -ENOENT;
         phyaddr_t pdpte_base_phyaddr = pml4_entry.pdpte_addr << 12;
-        uint64_t pdpte_raw = PHYACC_READU64(pdpte_base_phyaddr + pdpte_idx * sizeof(PageTableEntryUnion));
+        u64 pdpte_raw = PHYACC_READU64(pdpte_base_phyaddr + pdpte_idx * sizeof(PageTableEntryUnion));
         PageTableEntryUnion pdpte;
         pdpte.raw = pdpte_raw;
         if(!pdpte.pdpte.present) return -ENOENT;
         if(pdpte.pdpte.large) {
-            *out_paddr = (uint64_t(pml5_idx)<<48)+(uint64_t(pml4_idx)<<39)+(uint64_t(pdpte_idx)<<30)+(vaddr&(_1GB_SIZE-1));
+            *out_paddr = (u64(pml5_idx)<<48)+(u64(pml4_idx)<<39)+(u64(pdpte_idx)<<30)+(vaddr&(_1GB_SIZE-1));
             return 0;
         }
         
         phyaddr_t pde_base_phyaddr = pdpte.pdpte.PD_addr << 12;
-        uint64_t pde_raw = PHYACC_READU64(pde_base_phyaddr + pde_idx * sizeof(PageTableEntryUnion));
+        u64 pde_raw = PHYACC_READU64(pde_base_phyaddr + pde_idx * sizeof(PageTableEntryUnion));
         PageTableEntryUnion pde;
         pde.raw = pde_raw;
         if(!pde.pde.present) return -ENOENT;
         if(pde.raw&PDE::PS_MASK) {
-            *out_paddr = (uint64_t(pml5_idx)<<48)+(uint64_t(pml4_idx)<<39)+(uint64_t(pde_idx)<<21)+(vaddr&(_2MB_SIZE-1));
+            *out_paddr = (u64(pml5_idx)<<48)+(u64(pml4_idx)<<39)+(u64(pde_idx)<<21)+(vaddr&(_2MB_SIZE-1));
             return 0;
         }
         phyaddr_t pte_base_phyaddr = pde.pde.pt_addr << 12;
-        uint64_t pte_raw = PHYACC_READU64(pte_base_phyaddr + pte_idx * sizeof(PageTableEntryUnion));
+        u64 pte_raw = PHYACC_READU64(pte_base_phyaddr + pte_idx * sizeof(PageTableEntryUnion));
         PageTableEntryUnion pte;
         pte.raw = pte_raw;
-        *out_paddr = (uint64_t(pml5_idx)<<48)+(uint64_t(pml4_idx)<<39)+(uint64_t(pde_idx)<<21)+(uint64_t(pte_idx)<<12)+(vaddr&(_4KB_SIZE-1));
+        *out_paddr = (u64(pml5_idx)<<48)+(u64(pml4_idx)<<39)+(u64(pde_idx)<<21)+(u64(pte_idx)<<12)+(vaddr&(_4KB_SIZE-1));
         return 0;
     }else{
         return -EOPNOTSUPP;
@@ -415,9 +416,9 @@ int VM_desc_cmp(const kernel_vm_desc &a, const kernel_vm_desc &b)
     if(ae<=bs)return -1;
     return 0;
 }
-void AddressSpace::unsafe_load_pml4_to_cr3(uint16_t pcid)
+void AddressSpace::unsafe_load_pml4_to_cr3(u16 pcid)
 {
-    uint64_t cr3_value=pml4_phybase|pcid;
+    u64 cr3_value=pml4_phybase|pcid;
     asm volatile("mov %0, %%cr3"::"r"(cr3_value));
 }
 
@@ -437,23 +438,23 @@ AddressSpace::~AddressSpace()//深度优先搜索折构低一半的页表
      * 已被 disable 释放的表在父项里已清零，DFS 自然跳过，不会 double free。
      * gKernelSpace 的根表不在这里回收（全局对象，生命周期到关机）。 */
     if (pml4_phybase != 0 && this != gKernelSpace) {
-        constexpr uint64_t kPageMask = ~(uint64_t(_4KB_SIZE) - 1);
-        for (uint16_t i = 0; i < 256; ++i) {
-            const uint64_t pml4e_raw = PHYACC_READU64(
+        constexpr u64 kPageMask = ~(u64(_4KB_SIZE) - 1);
+        for (u16 i = 0; i < 256; ++i) {
+            const u64 pml4e_raw = PHYACC_READU64(
                 pml4_phybase + i * sizeof(PageTableEntryUnion));
             if ((pml4e_raw & PageTableEntry::P_MASK) == 0) continue;
             if (pml4e_raw & PML4E::PS_MASK) continue;
             const phyaddr_t pdpt =
                 (pml4e_raw & kPageMask) & PHYS_ADDR_MASK;
-            for (uint16_t j = 0; j < 512; ++j) {
-                const uint64_t pdpte_raw = PHYACC_READU64(
+            for (u16 j = 0; j < 512; ++j) {
+                const u64 pdpte_raw = PHYACC_READU64(
                     pdpt + j * sizeof(PageTableEntryUnion));
                 if ((pdpte_raw & PageTableEntry::P_MASK) == 0) continue;
                 if (pdpte_raw & PDPTE::PS_MASK) continue;   // 1GB 叶子
                 const phyaddr_t pd =
                     (pdpte_raw & kPageMask) & PHYS_ADDR_MASK;
-                for (uint16_t k = 0; k < 512; ++k) {
-                    const uint64_t pde_raw = PHYACC_READU64(
+                for (u16 k = 0; k < 512; ++k) {
+                    const u64 pde_raw = PHYACC_READU64(
                         pd + k * sizeof(PageTableEntryUnion));
                     if ((pde_raw & PageTableEntry::P_MASK) == 0) continue;
                     if (pde_raw & PDE::PS_MASK) continue;   // 2MB 叶子
@@ -484,9 +485,9 @@ int AddressSpace::second_stage_init()
     PageTableEntryUnion Up_pml4e_template=KspacePageTable::high_half_template;
     // 高半区填充（主窗口基址提升后数组遍历）
     PageTableEntryUnion* pml4_arr = (PageTableEntryUnion*)PHYACC_VA(pml4_phybase);
-    for(uint16_t i=0;i<256;i++)
+    for(u16 i=0;i<256;i++)
     {
-        uint64_t raw=Up_pml4e_template.raw;
+        u64 raw=Up_pml4e_template.raw;
         raw|=(kspacUPpdpt_phybase+i*4096)&PHYS_ADDR_MASK;
         pml4_arr[i+256].raw = raw;
     }
@@ -501,9 +502,9 @@ void shift_addresSpace(AddressSpace *new_address_space)
      * 这里（典型症状是 task/uctx 已损坏的悬空指针），早停给出 AS/返回地址，
      * 比落进 tlb_on_set 写只读 text 的 #PF 更好定位。 */
     {
-        const uint64_t p = reinterpret_cast<uint64_t>(new_address_space);
-        if (p >= reinterpret_cast<uint64_t>(&text_begin) &&
-            p < reinterpret_cast<uint64_t>(&_bss_end)) {
+        const u64 p = reinterpret_cast<u64>(new_address_space);
+        if (p >= reinterpret_cast<u64>(&text_begin) &&
+            p < reinterpret_cast<u64>(&_bss_end)) {
             panic_v2(nullptr,
                      "shift_addresSpace: bad AS=%p ret=%p",
                      static_cast<void*>(new_address_space),
@@ -522,11 +523,11 @@ void shift_addresSpace(AddressSpace *new_address_space)
 
     // ── 取本核 pcid_complex ──
     pcid_entry_t* entries = pcc->entries;
-    uint64_t now = ktime::get_microsecond_stamp();
-    int8_t cached_idx = -1;
-    int8_t free_idx  = -1;
-    int8_t victim_idx = -1;
-    uint64_t victim_oldest = UINT64_MAX;
+    u64 now = ktime::get_microsecond_stamp();
+    i8 cached_idx = -1;
+    i8 free_idx  = -1;
+    i8 victim_idx = -1;
+    u64 victim_oldest = UINT64_MAX;
 
     // ── 扫描 slots[1..5]：查缓存命中 + 找空闲/最久 ──
     for (int i = 1; i <= 5; i++) {
@@ -535,7 +536,7 @@ void shift_addresSpace(AddressSpace *new_address_space)
         } else if (entries[i].addrSpace == nullptr) {
             if (free_idx < 0) free_idx = i;         // 空闲槽
         } else {
-            uint64_t age = entries[i].last_accees_microsecond_timestamp;
+            u64 age = entries[i].last_accees_microsecond_timestamp;
             if (age < victim_oldest) {
                 victim_oldest = age;
                 victim_idx = i;                     // 最久未用
@@ -548,11 +549,11 @@ void shift_addresSpace(AddressSpace *new_address_space)
         entries[cached_idx].last_accees_microsecond_timestamp = now;
         pcc->now_using_pcid_idx = cached_idx;
         new_address_space->tlb_on_set();
-        const uint64_t cur_epoch = new_address_space->tlb_epoch_read();
+        const u64 cur_epoch = new_address_space->tlb_epoch_read();
         if (entries[cached_idx].tlb_epoch < cur_epoch) {
             /* 该缓存 TLB 可能含旧映射：先整刷本核该 PCID（无 INVPCID 时
              * 单核 all-context 兜底），再加载 CR3。 */
-            x86_flush_local_pcid(static_cast<uint16_t>(cached_idx));
+            x86_flush_local_pcid(static_cast<u16>(cached_idx));
             entries[cached_idx].tlb_epoch = cur_epoch;
         }
         new_address_space->unsafe_load_pml4_to_cr3(cached_idx);
@@ -561,7 +562,7 @@ void shift_addresSpace(AddressSpace *new_address_space)
     }
 
     // ── offline → online：需要分配 PCID 槽 ──
-    int8_t slot;
+    i8 slot;
     if (free_idx >= 0) {
         slot = free_idx;
     } else {
@@ -570,7 +571,7 @@ void shift_addresSpace(AddressSpace *new_address_space)
         AddressSpace* victim_as = static_cast<AddressSpace*>(entries[slot].addrSpace);
 
         // 清除此 PCID 的 TLB（无 INVPCID 时单核 all-context 兜底，绝不 #UD）
-        x86_flush_local_pcid(static_cast<uint16_t>(slot));
+        x86_flush_local_pcid(static_cast<u16>(slot));
         victim_as->tlb_on_clear();
         entries[slot].addrSpace = nullptr;
         entries[slot].last_accees_microsecond_timestamp = 0;
@@ -584,7 +585,7 @@ void shift_addresSpace(AddressSpace *new_address_space)
     entries[slot].tlb_epoch = 0;
     pcc->now_using_pcid_idx = slot;
     new_address_space->tlb_on_set();
-    const uint64_t cur_epoch = new_address_space->tlb_epoch_read();
+    const u64 cur_epoch = new_address_space->tlb_epoch_read();
     entries[slot].tlb_epoch = cur_epoch;
     new_address_space->unsafe_load_pml4_to_cr3(slot);
 }
@@ -592,15 +593,15 @@ void shift_addresSpace(AddressSpace *new_address_space)
 /* ─── AS 销毁前置：定向清空各核 PCID 槽中的该 AS 指针并失效 TLB ───
  * 执行在目标核 IPI handler（IF=0，叶子：无锁/无分配/不等待）。
  * 返回 1=找到并清理，0=该核无此 AS（位图与槽短暂竞态时仍 ACK）。 */
-extern "C" uint64_t utlb_purge_as_handler(AddressSpace* as)
+extern "C" u64 utlb_purge_as_handler(AddressSpace* as)
 {
     if (as == nullptr) return 0;
     gs_complex_t* gs = get_gs_base();
     pcid_entry_t* entries = gs->pcid_complex.entries;
-    uint64_t found = 0;
+    u64 found = 0;
     for (int i = 1; i <= 5; i++) {
         if (entries[i].addrSpace != as) continue;
-        x86_flush_local_pcid(static_cast<uint16_t>(i));
+        x86_flush_local_pcid(static_cast<u16>(i));
         entries[i].addrSpace = nullptr;
         entries[i].last_accees_microsecond_timestamp = 0;
         entries[i].tlb_epoch = 0;
@@ -612,11 +613,11 @@ extern "C" uint64_t utlb_purge_as_handler(AddressSpace* as)
 void AddressSpace::purge_pcid_caches_before_destroy()
 {
     if (this == gKernelSpace) return;
-    const uint32_t words = (MAX_PROCESSORS_COUNT + 63) / 64;
-    const uint32_t nproc = logical_processor_count;
-    const uint32_t self = fast_get_processor_id();
-    uint64_t pending[words];
-    for (uint32_t w = 0; w < words; ++w) {
+    const u32 words = (MAX_PROCESSORS_COUNT + 63) / 64;
+    const u32 nproc = logical_processor_count;
+    const u32 self = fast_get_processor_id();
+    u64 pending[words];
+    for (u32 w = 0; w < words; ++w) {
         pending[w] = __atomic_load_n(&tlb_holding_bitmap[w], __ATOMIC_SEQ_CST);
     }
     /* 本核先直接清理（不给自己发 IPI）。 */
@@ -626,14 +627,14 @@ void AddressSpace::purge_pcid_caches_before_destroy()
     utlb_purge_as_handler(this);
 
     auto any_pending = [&]() -> bool {
-        for (uint32_t w = 0; w < words; ++w)
+        for (u32 w = 0; w < words; ++w)
             if (pending[w] != 0) return true;
         return false;
     };
 
     if (any_pending()) {
-        uint64_t deadline = ktime::get_microsecond_stamp() +
-                            500000ULL + static_cast<uint64_t>(nproc) * 1000ULL;
+        u64 deadline = ktime::get_microsecond_stamp() +
+                            500000ULL + static_cast<u64>(nproc) * 1000ULL;
         while (any_pending()) {
             if (ktime::get_microsecond_stamp() >= deadline) {
                 panic_v2(nullptr,
@@ -642,19 +643,19 @@ void AddressSpace::purge_pcid_caches_before_destroy()
                          static_cast<unsigned long long>(pending[0]));
             }
             bool progress = false;
-            for (uint32_t pid = 0; pid < nproc; ++pid) {
+            for (u32 pid = 0; pid < nproc; ++pid) {
                 if (pid == self || pid >= MAX_PROCESSORS_COUNT) continue;
-                uint32_t w = pid / 64;
-                uint64_t b = 1ULL << (pid % 64);
+                u32 w = pid / 64;
+                u64 b = 1ULL << (pid % 64);
                 if (!(pending[w] & b)) continue;
                 ipi_package_t ipi{};
                 ipi.arg = this;
-                ipi.func = reinterpret_cast<uint64_t>(&utlb_purge_as_handler);
+                ipi.func = reinterpret_cast<u64>(&utlb_purge_as_handler);
                 ipi.id = pid;
                 ipi.is_apicid = false;
                 ipi.is_returnable = true;
                 __uint128_t res = returnable_ipi_send(&ipi);
-                uint64_t lo = static_cast<uint64_t>(res);
+                u64 lo = static_cast<u64>(res);
                 if (lo == 1 || lo == 4) {
                     pending[w] &= ~b;
                     progress = true;
@@ -668,7 +669,7 @@ void AddressSpace::purge_pcid_caches_before_destroy()
     }
 
     /* 所有 CPU 槽已清空：位图归零，避免残留位在后续被误当持有者。 */
-    for (uint32_t w = 0; w < words; ++w) {
+    for (u32 w = 0; w < words; ++w) {
         __atomic_store_n(&tlb_holding_bitmap[w], 0, __ATOMIC_SEQ_CST);
     }
 }
@@ -693,11 +694,11 @@ void AddressSpace::purge_pcid_caches_before_destroy()
 
 namespace {
 
-constexpr uint64_t kUtlbPreciseFlushPageLimit = 4096;
+constexpr u64 kUtlbPreciseFlushPageLimit = 4096;
 
 /* 本核对 as 的范围失效：返回 true=命中 PCID 槽并执行失效，false=无槽（脱靶）。 */
-bool utlb_apply_local(AddressSpace* as, uint64_t vpn, uint64_t npages,
-                      uint64_t epoch, bool from_ipi)
+bool utlb_apply_local(AddressSpace* as, u64 vpn, u64 npages,
+                      u64 epoch, bool from_ipi)
 {
     if (as == nullptr) return false;
     gs_complex_t* gs = get_gs_base();
@@ -712,17 +713,17 @@ bool utlb_apply_local(AddressSpace* as, uint64_t vpn, uint64_t npages,
         if (npages > kUtlbPreciseFlushPageLimit) {
             /* 大范围：整 PCID 失效（当前/缓存槽通用；无 INVPCID 允许
              * 目标核单核 all-context 兜底）。 */
-            x86_flush_local_pcid(static_cast<uint16_t>(i));
+            x86_flush_local_pcid(static_cast<u16>(i));
         } else if (is_current) {
             /* 当前 CR3：精确逐页 invlpg（不依赖 INVPCID）。 */
-            for (uint64_t j = 0; j < npages; ++j) {
-                const uint64_t va = (vpn + j) << 12;
+            for (u64 j = 0; j < npages; ++j) {
+                const u64 va = (vpn + j) << 12;
                 asm volatile("invlpg (%0)" : : "r"(va) : "memory");
             }
         } else if (has_invpcid) {
             /* cached 槽：INVPCID type 0 按 (PCID, VA) 精确失效。 */
-            for (uint64_t j = 0; j < npages; ++j) {
-                x86_invpcid_invalidate_addr(static_cast<uint16_t>(i),
+            for (u64 j = 0; j < npages; ++j) {
+                x86_invpcid_invalidate_addr(static_cast<u16>(i),
                                             (vpn + j) << 12);
             }
         } else {
@@ -745,78 +746,78 @@ bool utlb_apply_local(AddressSpace* as, uint64_t vpn, uint64_t npages,
 
 /* ── WP9B-2：deadline 诊断快照（无锁只读；不改 shootdown 语义）── */
 struct utlb_try_diag_t {
-    uint32_t attempts;
-    uint32_t ack;      /* lo==1 */
-    uint32_t busy;     /* lo==2 */
-    uint32_t timeout;  /* lo==3 */
-    uint32_t missing;  /* lo==4 */
-    uint32_t other;
-    uint32_t start_irq253;
-    uint32_t start_handled;
-    uint32_t start_miss;
-    uint8_t  last_lo;
-    uint8_t  pad[3];
+    u32 attempts;
+    u32 ack;      /* lo==1 */
+    u32 busy;     /* lo==2 */
+    u32 timeout;  /* lo==3 */
+    u32 missing;  /* lo==4 */
+    u32 other;
+    u32 start_irq253;
+    u32 start_handled;
+    u32 start_miss;
+    u8  last_lo;
+    u8  pad[3];
 };
 
-static inline bool utlb_kptr_ok(uint64_t p)
+static inline bool utlb_kptr_ok(u64 p)
 {
     return p >= 0xFFFF800000000000ULL;
 }
 
-static void utlb_diag_appendf(char* buf, uint32_t cap, uint32_t* off,
+static void utlb_diag_appendf(char* buf, u32 cap, u32* off,
                               const char* fmt, ...)
 {
     if (*off + 1 >= cap) return;
     va_list ap;
     va_start(ap, fmt);
-    const uint64_t packed =
+    const u64 packed =
         klog::vprintkv2(fmt, ap, buf + *off, cap - *off);
     va_end(ap);
-    const uint32_t n = static_cast<uint32_t>(packed & 0xFFFFFFFFu);
+    const u32 n = static_cast<u32>(packed & 0xFFFFFFFFu);
     if (*off + n >= cap) *off = cap - 1;
     else *off += n;
 }
 
-static void utlb_diag_append_target(char* buf, uint32_t cap, uint32_t* off,
-                                    AddressSpace* self, uint32_t pid,
-                                    uint64_t epoch,
-                                    uint64_t expected_func,
-                                    uint64_t expected_arg,
+static void utlb_diag_append_target(char* buf, u32 cap, u32* off,
+                                    AddressSpace* self, u32 pid,
+                                    u64 epoch,
+                                    u64 expected_func,
+                                    u64 expected_arg,
                                     const utlb_try_diag_t* d,
-                                    uint32_t held)
+                                    u32 held)
 {
-    const uint32_t ncpu = logical_processor_count;
+    const u32 ncpu = logical_processor_count;
     if (pid >= MAX_PROCESSORS_COUNT || pid >= ncpu) {
         utlb_diag_appendf(buf, cap, off, " | c%u:out-of-range", pid);
         return;
     }
     gs_complex_t* cx = reinterpret_cast<gs_complex_t*>(
-        conjucnt_GSs.vbase() + static_cast<uint64_t>(pid) * GS_COMPLEX_STRIDE);
+        conjucnt_GSs.vbase() + static_cast<u64>(pid) * GS_COMPLEX_STRIDE);
 
     const __uint128_t slot = cx->local_ipi_complex;
-    const uint64_t slo = static_cast<uint64_t>(slot);
-    const uint64_t shi = static_cast<uint64_t>(slot >> 64);
+    const u64 slo = static_cast<u64>(slot);
+    const u64 shi = static_cast<u64>(slot >> 64);
     const __uint128_t expected =
         static_cast<__uint128_t>(expected_func) |
         (static_cast<__uint128_t>(expected_arg) << 64);
-    uint32_t slot_state = 3;  /* 3=other/nonzero */
+    u32 slot_state = 3;  /* 3=other/nonzero */
     if (slot == 0) slot_state = 0;
     else if (slot == expected) slot_state = 1;
     else if (slo == 1) slot_state = 2;
 
-    const uint64_t irq253 =
+    const u64 irq253 =
         __atomic_load_n(&cx->out_interrupt_count[ipi_vecs::IPI_RETURNABLE],
                         __ATOMIC_RELAXED);
-    const uint64_t handled =
+    const u64 handled =
         __atomic_load_n(&cx->utlb_ipi_handled, __ATOMIC_RELAXED);
-    const uint64_t miss =
+    const u64 miss =
         __atomic_load_n(&cx->utlb_ipi_miss, __ATOMIC_RELAXED);
-    const uint32_t d_irq = static_cast<uint32_t>(irq253) - d->start_irq253;
-    const uint32_t d_h = static_cast<uint32_t>(handled) - d->start_handled;
-    const uint32_t d_m = static_cast<uint32_t>(miss) - d->start_miss;
+    const u32 d_irq = static_cast<u32>(irq253) - d->start_irq253;
+    const u32 d_h = static_cast<u32>(handled) - d->start_handled;
+    const u32 d_m = static_cast<u32>(miss) - d->start_miss;
 
     int pcid_idx = -1;
-    uint64_t pcid_ep = 0;
+    u64 pcid_ep = 0;
     for (int i = 1; i <= 5; ++i) {
         if (cx->pcid_complex.entries[i].addrSpace == self) {
             pcid_idx = i;
@@ -824,17 +825,17 @@ static void utlb_diag_append_target(char* buf, uint32_t cap, uint32_t* off,
             break;
         }
     }
-    const uint32_t now_pcid = cx->pcid_complex.now_using_pcid_idx;
+    const u32 now_pcid = cx->pcid_complex.now_using_pcid_idx;
 
-    uint64_t run = 0, leaving = 0, in_sched = 0, idle = 0, slock = 0;
-    uint64_t tid = 0;
-    uint32_t tst = 0xFF;
-    const uint64_t sc_raw = cx->slots[EACH_CPU_SCHED_CMPLX_GS_INDEX];
+    u64 run = 0, leaving = 0, in_sched = 0, idle = 0, slock = 0;
+    u64 tid = 0;
+    u32 tst = 0xFF;
+    const u64 sc_raw = cx->slots[EACH_CPU_SCHED_CMPLX_GS_INDEX];
     if (utlb_kptr_ok(sc_raw)) {
         each_cpu_sched_cmplx* sc =
             reinterpret_cast<each_cpu_sched_cmplx*>(sc_raw);
-        run = reinterpret_cast<uint64_t>(sc->running);
-        leaving = reinterpret_cast<uint64_t>(sc->leaving);
+        run = reinterpret_cast<u64>(sc->running);
+        leaving = reinterpret_cast<u64>(sc->leaving);
         in_sched = sc->in_sched ? 1u : 0u;
         idle = sc->sched.is_idle ? 1u : 0u;
         slock = sc->sched.sched_lock.is_locked() ? 1u : 0u;
@@ -842,7 +843,7 @@ static void utlb_diag_append_target(char* buf, uint32_t cap, uint32_t* off,
     task* t = reinterpret_cast<task*>(run);
     if (utlb_kptr_ok(run) && t != nullptr) {
         tid = t->get_tid();
-        tst = static_cast<uint32_t>(t->get_state());
+        tst = static_cast<u32>(t->get_state());
     }
 
     utlb_diag_appendf(buf, cap, off,
@@ -863,19 +864,19 @@ static void utlb_diag_append_target(char* buf, uint32_t cap, uint32_t* off,
 
 /* WP9B-2：扫描目标核运行任务的内核栈，抓候选返回地址（仅文本段区间），
  * 用于在 deadline 现场反查目标核卡在哪条内核路径（只读、无锁、panic 前一次）。 */
-static void utlb_diag_scan_stack_range(char* buf, uint32_t cap, uint32_t* off,
-                                       const char* tag, uint64_t base,
-                                       uint64_t top, uint32_t max_shown)
+static void utlb_diag_scan_stack_range(char* buf, u32 cap, u32* off,
+                                       const char* tag, u64 base,
+                                       u64 top, u32 max_shown)
 {
     if (!utlb_kptr_ok(base) || top <= base || (top - base) > (64ULL << 12))
         return;
-    const uint64_t tb = reinterpret_cast<uint64_t>(&text_begin);
-    const uint64_t te = reinterpret_cast<uint64_t>(&text_end);
+    const u64 tb = reinterpret_cast<u64>(&text_begin);
+    const u64 te = reinterpret_cast<u64>(&text_end);
     utlb_diag_appendf(buf, cap, off, " | stk_%s[", tag);
-    uint32_t shown = 0;
-    for (uint64_t a = (top & ~7ULL) - 8; a >= base + 8 && shown < max_shown; a -= 8) {
-        const uint64_t v =
-            *reinterpret_cast<const volatile uint64_t*>(a);
+    u32 shown = 0;
+    for (u64 a = (top & ~7ULL) - 8; a >= base + 8 && shown < max_shown; a -= 8) {
+        const u64 v =
+            *reinterpret_cast<const volatile u64*>(a);
         if (v >= tb && v < te) {
             utlb_diag_appendf(buf, cap, off, "%s%llx", shown ? "," : "",
                               (unsigned long long)v);
@@ -885,34 +886,34 @@ static void utlb_diag_scan_stack_range(char* buf, uint32_t cap, uint32_t* off,
     utlb_diag_appendf(buf, cap, off, "]");
 }
 
-static void utlb_diag_append_target_stacks(char* buf, uint32_t cap,
-                                           uint32_t* off, uint32_t pid)
+static void utlb_diag_append_target_stacks(char* buf, u32 cap,
+                                           u32* off, u32 pid)
 {
     if (pid >= logical_processor_count || pid >= MAX_PROCESSORS_COUNT) return;
     gs_complex_t* cx = reinterpret_cast<gs_complex_t*>(
-        conjucnt_GSs.vbase() + static_cast<uint64_t>(pid) * GS_COMPLEX_STRIDE);
-    const uint64_t sc_raw = cx->slots[EACH_CPU_SCHED_CMPLX_GS_INDEX];
-    uint64_t run = 0;
+        conjucnt_GSs.vbase() + static_cast<u64>(pid) * GS_COMPLEX_STRIDE);
+    const u64 sc_raw = cx->slots[EACH_CPU_SCHED_CMPLX_GS_INDEX];
+    u64 run = 0;
     if (utlb_kptr_ok(sc_raw)) {
         each_cpu_sched_cmplx* sc =
             reinterpret_cast<each_cpu_sched_cmplx*>(sc_raw);
-        run = reinterpret_cast<uint64_t>(sc->running);
+        run = reinterpret_cast<u64>(sc->running);
     }
     if (utlb_kptr_ok(run)) {
         task* t = reinterpret_cast<task*>(run);
-        const uint64_t base = t->priv_stack_base;
-        const uint32_t pages = t->priv_stack_pages;
+        const u64 base = t->priv_stack_base;
+        const u32 pages = t->priv_stack_pages;
         if (utlb_kptr_ok(base) && pages > 0 && pages <= 64) {
             utlb_diag_scan_stack_range(buf, cap, off, "priv", base,
-                                       base + (static_cast<uint64_t>(pages) << 12),
+                                       base + (static_cast<u64>(pages) << 12),
                                        32);
         }
     }
-    const uint64_t sp_raw = reinterpret_cast<uint64_t>(cx->stacks_ptr);
+    const u64 sp_raw = reinterpret_cast<u64>(cx->stacks_ptr);
     if (utlb_kptr_ok(sp_raw)) {
         const per_processor_hardware_stack_t* sp =
             reinterpret_cast<const per_processor_hardware_stack_t*>(sp_raw);
-        const uint64_t r0 = reinterpret_cast<uint64_t>(sp->stack_rsp0);
+        const u64 r0 = reinterpret_cast<u64>(sp->stack_rsp0);
         if (utlb_kptr_ok(r0)) {
             utlb_diag_scan_stack_range(buf, cap, off, "rsp0", r0,
                                        r0 + RSP0_STACKSIZE, 16);
@@ -922,45 +923,45 @@ static void utlb_diag_append_target_stacks(char* buf, uint32_t cap,
 
 }  // namespace
 
-extern "C" uint64_t utlb_invalidate(uspace_tlb_shutdown_infopak* pak)
+extern "C" u64 utlb_invalidate(uspace_tlb_shutdown_infopak* pak)
 {
     if (pak == nullptr || pak->target_space == nullptr) return 0;
     return utlb_apply_local(pak->target_space, pak->vpn, pak->npages,
                             pak->epoch, true) ? 1 : 0;
 }
 
-uint64_t AddressSpace::tlb_invalidate_prepare(uint64_t* target_mask_out)
+u64 AddressSpace::tlb_invalidate_prepare(u64* target_mask_out)
 {
     /* 调用方持本 AS 写锁；先递增 epoch（seq_cst，release 语义把前面 PTE
      * 修改发布出去），再 seq_cst 快照持有位图。与加载侧「置位 → 读 epoch」
      * 形成顺序：新加载核要么出现在快照里被点名，要么读到新 epoch 自刷。 */
-    const uint64_t epoch =
+    const u64 epoch =
         __atomic_add_fetch(&tlb_epoch, 1, __ATOMIC_SEQ_CST);
-    for (uint32_t w = 0; w < TLB_CPU_MASK_WORDS; ++w) {
+    for (u32 w = 0; w < TLB_CPU_MASK_WORDS; ++w) {
         target_mask_out[w] =
             __atomic_load_n(&tlb_holding_bitmap[w], __ATOMIC_SEQ_CST);
     }
     return epoch;
 }
 
-void AddressSpace::tlb_invalidate_execute(uint64_t vpn, uint64_t npages,
-                                          uint64_t epoch,
-                                          const uint64_t* target_mask)
+void AddressSpace::tlb_invalidate_execute(u64 vpn, u64 npages,
+                                          u64 epoch,
+                                          const u64* target_mask)
 {
     if (npages == 0) return;
-    const uint32_t words = TLB_CPU_MASK_WORDS;
-    const uint32_t self = fast_get_processor_id();
-    const uint32_t nproc = logical_processor_count;
+    const u32 words = TLB_CPU_MASK_WORDS;
+    const u32 self = fast_get_processor_id();
+    const u32 nproc = logical_processor_count;
 
-    uint64_t pending[words];
-    for (uint32_t w = 0; w < words; ++w) {
+    u64 pending[words];
+    for (u32 w = 0; w < words; ++w) {
         pending[w] = target_mask[w];
         /* 超出 nproc 的位（含未上电逻辑核）不投递。 */
-        const uint32_t base = w * 64;
+        const u32 base = w * 64;
         if (nproc <= base) {
             pending[w] = 0;
         } else if (nproc < base + 64) {
-            const uint32_t keep = nproc - base;
+            const u32 keep = nproc - base;
             pending[w] &= (keep == 64) ? ~0ULL : ((1ULL << keep) - 1);
         }
     }
@@ -977,7 +978,7 @@ void AddressSpace::tlb_invalidate_execute(uint64_t vpn, uint64_t npages,
     utlb_stats_publish(pending[0], npages, epoch);
 
     auto any_pending = [&]() -> bool {
-        for (uint32_t w = 0; w < words; ++w)
+        for (u32 w = 0; w < words; ++w)
             if (pending[w] != 0) return true;
         return false;
     };
@@ -993,14 +994,14 @@ void AddressSpace::tlb_invalidate_execute(uint64_t vpn, uint64_t npages,
     /* WP9B-2：本次 shootdown 的按目标尝试统计（仅 pending 目标惰性初始化；
      * 无锁、无全局原子，成功路径只多几条本地自增）。 */
     utlb_try_diag_t diag[MAX_PROCESSORS_COUNT];
-    uint64_t diag_inited = 0;
+    u64 diag_inited = 0;
 
-    uint64_t deadline = ktime::get_microsecond_stamp() +
-                        500000ULL + static_cast<uint64_t>(nproc) * 1000ULL;
+    u64 deadline = ktime::get_microsecond_stamp() +
+                        500000ULL + static_cast<u64>(nproc) * 1000ULL;
     while (any_pending()) {
         if (ktime::get_microsecond_stamp() >= deadline) {
             char dbuf[512];
-            uint32_t off = 0;
+            u32 off = 0;
             utlb_diag_appendf(
                 dbuf, sizeof dbuf, &off,
                 "utlb_invalidate: deadline exceeded as=%p vpn=0x%llx "
@@ -1010,12 +1011,12 @@ void AddressSpace::tlb_invalidate_execute(uint64_t vpn, uint64_t npages,
                 static_cast<unsigned long long>(npages),
                 static_cast<unsigned long long>(epoch),
                 static_cast<unsigned long long>(pending[0]));
-            for (uint32_t w = 0; w < words; ++w) {
-                uint64_t m = pending[w];
+            for (u32 w = 0; w < words; ++w) {
+                u64 m = pending[w];
                 while (m != 0) {
-                    const uint32_t bit = static_cast<uint32_t>(
+                    const u32 bit = static_cast<u32>(
                         __builtin_ctzll(m));
-                    const uint32_t pid = w * 64 + bit;
+                    const u32 pid = w * 64 + bit;
                     m &= m - 1;
                     if (pid >= MAX_PROCESSORS_COUNT || pid >= nproc) continue;
                     if ((diag_inited & (1ULL << pid)) == 0) {
@@ -1023,13 +1024,13 @@ void AddressSpace::tlb_invalidate_execute(uint64_t vpn, uint64_t npages,
                                           " | c%u:no-attempt", pid);
                         continue;
                     }
-                    const uint64_t bm = __atomic_load_n(
+                    const u64 bm = __atomic_load_n(
                         &tlb_holding_bitmap[w], __ATOMIC_RELAXED);
-                    const uint32_t held = (bm & (1ULL << bit)) ? 1u : 0u;
+                    const u32 held = (bm & (1ULL << bit)) ? 1u : 0u;
                     utlb_diag_append_target(
                         dbuf, sizeof dbuf, &off, this, pid, epoch,
-                        reinterpret_cast<uint64_t>(&utlb_invalidate),
-                        reinterpret_cast<uint64_t>(&pak),
+                        reinterpret_cast<u64>(&utlb_invalidate),
+                        reinterpret_cast<u64>(&pak),
                         &diag[pid], held);
                 }
             }
@@ -1053,15 +1054,15 @@ void AddressSpace::tlb_invalidate_execute(uint64_t vpn, uint64_t npages,
              * 目标核内核栈候选返回地址（供离线 addr2line 反查卡住路径）。 */
             {
                 char sbuf[2048];
-                uint32_t soff = 0;
+                u32 soff = 0;
                 utlb_diag_appendf(sbuf, sizeof sbuf, &soff,
                                   "\r\n[utlb-diag] %s", dbuf);
-                for (uint32_t w = 0; w < words; ++w) {
-                    uint64_t m = pending[w];
+                for (u32 w = 0; w < words; ++w) {
+                    u64 m = pending[w];
                     while (m != 0) {
-                        const uint32_t bit = static_cast<uint32_t>(
+                        const u32 bit = static_cast<u32>(
                             __builtin_ctzll(m));
-                        const uint32_t pid = w * 64 + bit;
+                        const u32 pid = w * 64 + bit;
                         m &= m - 1;
                         utlb_diag_append_target_stacks(
                             sbuf, sizeof sbuf, &soff, pid);
@@ -1073,10 +1074,10 @@ void AddressSpace::tlb_invalidate_execute(uint64_t vpn, uint64_t npages,
             panic_v2(nullptr, "%s", dbuf);
         }
         bool made_progress = false;
-        for (uint32_t pid = 0; pid < nproc; ++pid) {
+        for (u32 pid = 0; pid < nproc; ++pid) {
             if (pid == self || pid >= MAX_PROCESSORS_COUNT) continue;
-            const uint32_t w = pid / 64;
-            const uint64_t b = 1ULL << (pid % 64);
+            const u32 w = pid / 64;
+            const u64 b = 1ULL << (pid % 64);
             if (!(pending[w] & b)) continue;
 
             if ((diag_inited & (1ULL << pid)) == 0) {
@@ -1086,27 +1087,27 @@ void AddressSpace::tlb_invalidate_execute(uint64_t vpn, uint64_t npages,
                 const gs_complex_t* tcx =
                     reinterpret_cast<const gs_complex_t*>(
                         conjucnt_GSs.vbase() +
-                        static_cast<uint64_t>(pid) * GS_COMPLEX_STRIDE);
-                dd.start_irq253 = static_cast<uint32_t>(__atomic_load_n(
+                        static_cast<u64>(pid) * GS_COMPLEX_STRIDE);
+                dd.start_irq253 = static_cast<u32>(__atomic_load_n(
                     &tcx->out_interrupt_count[ipi_vecs::IPI_RETURNABLE],
                     __ATOMIC_RELAXED));
-                dd.start_handled = static_cast<uint32_t>(__atomic_load_n(
+                dd.start_handled = static_cast<u32>(__atomic_load_n(
                     &tcx->utlb_ipi_handled, __ATOMIC_RELAXED));
-                dd.start_miss = static_cast<uint32_t>(__atomic_load_n(
+                dd.start_miss = static_cast<u32>(__atomic_load_n(
                     &tcx->utlb_ipi_miss, __ATOMIC_RELAXED));
             }
             utlb_try_diag_t& dd = diag[pid];
 
             ipi_package_t ipi{};
             ipi.arg = &pak;
-            ipi.func = (uint64_t)utlb_invalidate;
+            ipi.func = (u64)utlb_invalidate;
             ipi.id = pid;
             ipi.is_apicid = false;
             ipi.is_returnable = true;
             __uint128_t result = returnable_ipi_send(&ipi);
-            const uint64_t lo = static_cast<uint64_t>(result);
+            const u64 lo = static_cast<u64>(result);
             ++dd.attempts;
-            dd.last_lo = static_cast<uint8_t>(lo);
+            dd.last_lo = static_cast<u8>(lo);
             if (lo == 1) ++dd.ack;
             else if (lo == 2) ++dd.busy;
             else if (lo == 3) ++dd.timeout;

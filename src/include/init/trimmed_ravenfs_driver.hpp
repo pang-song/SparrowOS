@@ -72,7 +72,7 @@
  *   · 盘面 FS_block 恒 4096B；设备逻辑块 512e/4Kn 由实现按
  *     `world_base_lba × lba_size == 4096` 自行换算。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "core_hardwares/block_device.h"
 #include "init/ravenfs/rfs_env.h"
 #include "lib/Ktemplats.h"
@@ -160,24 +160,24 @@ public:
     int close(living_file_t file);
 
     /** 顺序读写：推进 cursor；成功返回实际字节数（EOF 短读），失败负数。 */
-    int64_t read(living_file_t file, void* buf, uint64_t len);
-    int64_t write(living_file_t file, const void* buf, uint64_t len);
+    i64 read(living_file_t file, void* buf, u64 len);
+    i64 write(living_file_t file, const void* buf, u64 len);
 
     /** 定位读写：不动 cursor。 */
-    int64_t pread(living_file_t file, void* buf, uint64_t len, uint64_t offset);
-    int64_t pwrite(living_file_t file, const void* buf, uint64_t len, uint64_t offset);
+    i64 pread(living_file_t file, void* buf, u64 len, u64 offset);
+    i64 pwrite(living_file_t file, const void* buf, u64 len, u64 offset);
 
     /**
      * 打洞：[offset, offset + len) 变为空洞（读为零、归还物理块）。
      * 越过 EOF 的部分自动裁剪；部分块按字节处理（RMW）。
      */
-    int punch_hole(living_file_t file, uint64_t offset, uint64_t len);
+    int punch_hole(living_file_t file, u64 offset, u64 len);
 
     /**
      * 改大小：扩容在 extent 态只推进 size（空洞），inline/direct 态零垫底；
      * 缩容释放尾部块，必要时回落 direct / inline。
      */
-    int truncate(living_file_t file, uint64_t new_size);
+    int truncate(living_file_t file, u64 new_size);
 
     enum seek_whence : int {
         seek_set = 0,
@@ -189,7 +189,7 @@ public:
      * 移动 cursor：成功返回新游标（允许越过 EOF，后续写形成空洞）；
      * 失败（负偏移 / 非法 whence）返回 -RC_ERR_STATE。
      */
-    int64_t lseek(living_file_t file, int64_t offset, int whence);
+    i64 lseek(living_file_t file, i64 offset, int whence);
 
     /**
      * 全卷落盘：位图 → 映射树节点 → inode 数据面 fr 快照 → flush →
@@ -222,10 +222,10 @@ public:
     /// 与写路径的分配器同口径；直接读常驻位图派生账，不做 I/O。
     /// @return 0 = 成功；负数 = -RC_ERR_*
     struct space_info_t {
-        uint64_t data_start;   ///< 可分配区首块（含）
-        uint64_t data_end;     ///< 可分配区尾块（开）
-        uint64_t free_blocks;  ///< 空闲块数
-        uint64_t largest_run;  ///< 最长连续空闲 run（块）
+        u64 data_start;   ///< 可分配区首块（含）
+        u64 data_end;     ///< 可分配区尾块（开）
+        u64 free_blocks;  ///< 空闲块数
+        u64 largest_run;  ///< 最长连续空闲 run（块）
     };
     int space_info(space_info_t* out);
 
@@ -238,19 +238,19 @@ private:
      * 换 run 的次数极少（每次追加尾贴成功都不产生替换）；溢出走即时释放兜底，
      * 语义退化为“提前 free”，只影响极端崩溃窗口，不泄漏。
      */
-    static constexpr uint32_t delayed_run_capacity = 32;
+    static constexpr u32 delayed_run_capacity = 32;
     struct delayed_run {
-        uint64_t base   = 0;
-        uint64_t blocks = 0;
+        u64 base   = 0;
+        u64 blocks = 0;
     };
 
     /** “已打开文件表”的节点；d_ino 是 RBTree 的排序键（比较只看 d_ino）。 */
     struct file_t {
-        uint64_t d_ino;        /* RBTree key：同一 inode 只允许一个句柄 */
-        uint64_t cursor;       /* 顺序读写游标 */
+        u64 d_ino;        /* RBTree key：同一 inode 只允许一个句柄 */
+        u64 cursor;       /* 顺序读写游标 */
         raven_Inode_t disk_data; /* 本句柄的 inode 映像；close 写回，无全局缓存 */
         delayed_run delayed[delayed_run_capacity]; /* W5：待旧 run 释放账本 */
-        uint32_t    delayed_count = 0;
+        u32    delayed_count = 0;
     };
 
     static int file_ino_cmp(const file_t& a, const file_t& b)
@@ -265,10 +265,10 @@ private:
 };
 
 struct living_file_t {
-    static constexpr uint64_t invalid_ino = ~0ULL;
+    static constexpr u64 invalid_ino = ~0ULL;
 
     ravenfs_entity_t* fs    = nullptr;
-    uint64_t          d_ino = invalid_ino;
+    u64          d_ino = invalid_ino;
     int               err   = 0;   /* 0 或 -RC_ERR_* */
 
     bool valid() const

@@ -23,31 +23,31 @@
  * entry 起始页号换算为字节偏移 (key << 12) 一并交出。
  *
  * 锁：本层不自带锁；调用方必须持 content_host_t::lock。
- * 遍历：回调参数 (uint64_t off, chunk&)；返回 bool，false = 提前停止。
+ * 遍历：回调参数 (u64 off, chunk&)；返回 bool，false = 提前停止。
  *       遍历期间不得 insert/erase。
  * ──────────────────────────────────────────────────────────────────────── */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "lib/xarray.h"
 #include "ummu/chunk.h"
 
 struct page_index_t {
     /* 返回覆盖 off（4K 对齐字节偏移）的 chunk；没有返回 nullptr。 */
-    chunk* find(uint64_t off) { return find_with_key(off, nullptr); }
-    const chunk* find(uint64_t off) const { return find_with_key(off, nullptr); }
+    chunk* find(u64 off) { return find_with_key(off, nullptr); }
+    const chunk* find(u64 off) const { return find_with_key(off, nullptr); }
 
     /* 返回覆盖 off 的 chunk，并把该 entry 的实际起始字节偏移写入 *out_off。
      * off 参数与 out_off 均为字节偏移；out_off 指向 chunk 基址（4K 对齐）。 */
-    chunk* find_with_key(uint64_t off, uint64_t* out_off)
+    chunk* find_with_key(u64 off, u64* out_off)
     {
-        uint64_t key = 0;
+        u64 key = 0;
         chunk* c = impl_.find_with_key(off >> 12, &key);
         if (c != nullptr && out_off != nullptr) *out_off = key << 12;
         return c;
     }
-    const chunk* find_with_key(uint64_t off, uint64_t* out_off) const
+    const chunk* find_with_key(u64 off, u64* out_off) const
     {
-        uint64_t key = 0;
+        u64 key = 0;
         const chunk* c = impl_.find_with_key(off >> 12, &key);
         if (c != nullptr && out_off != nullptr) *out_off = key << 12;
         return c;
@@ -56,7 +56,7 @@ struct page_index_t {
     /* 插入：off 必须是 4K 对齐的 chunk 基址；c->order() 参与多 index 覆盖。
      * 本层**不拥有** entry：只存指针；失败（键冲突/分配失败/非法对齐）
      * 返回 false，树不变。多 order 由调用方保证 off 按 2^order 页对齐。 */
-    bool insert(uint64_t off, chunk* c)
+    bool insert(u64 off, chunk* c)
     {
         if (c == nullptr || (off & 0xFFFull) != 0) return false;
         return impl_.insert(c, off >> 12, c->order());
@@ -64,38 +64,38 @@ struct page_index_t {
 
     /* [off, off + 2^order 页) 内是否已有 entry（含邻块相交）。
      * 供按需分配选 order 用：调用方在分配物理页前先探路。 */
-    bool has_conflict(uint64_t off, unsigned order) const
+    bool has_conflict(u64 off, unsigned order) const
     {
         return impl_.find_conflict(off >> 12, order);
     }
 
     /* 摘掉覆盖 off 的整块，**返回被摘下的 chunk***（调用方负责回收）。
      * 没有匹配返回 nullptr。 */
-    chunk* erase(uint64_t off) { return impl_.erase(off >> 12); }
+    chunk* erase(u64 off) { return impl_.erase(off >> 12); }
 
     /* 只清树、不 delete chunk：entry 生命周期归调用方。 */
     void clear() { impl_.clear(); }
 
-    uint64_t nr_entries() const { return impl_.nr_entries(); }
+    u64 nr_entries() const { return impl_.nr_entries(); }
 
-    /* 按 entry 起始偏移升序；回调参数 (uint64_t off, chunk&)，
+    /* 按 entry 起始偏移升序；回调参数 (u64 off, chunk&)，
      * 返回 false 提前停止。off 为 chunk 起始字节偏移（key << 12）。 */
     template <typename Fn>
     void for_each(Fn fn)
     {
-        impl_.for_each([&](uint64_t key, chunk& c) {
+        impl_.for_each([&](u64 key, chunk& c) {
             return fn(key << 12, c);
         });
     }
 
     /* 访问与 [start, start+len) 相交的 entry；回调返回 false 提前停止。 */
     template <typename Fn>
-    void for_each_range(uint64_t start, uint64_t len, Fn fn)
+    void for_each_range(u64 start, u64 len, Fn fn)
     {
         if (len == 0) return;
-        const uint64_t first = start >> 12;
-        const uint64_t pages = ((len + 0xFFFull) >> 12);
-        impl_.for_each_range(first, pages, [&](uint64_t key, chunk& c) {
+        const u64 first = start >> 12;
+        const u64 pages = ((len + 0xFFFull) >> 12);
+        impl_.for_each_range(first, pages, [&](u64 key, chunk& c) {
             return fn(key << 12, c);
         });
     }

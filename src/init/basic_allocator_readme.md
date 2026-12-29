@@ -24,7 +24,7 @@
 ```cpp
 class basic_allocator { 
 public:
-    static int Init(EFI_MEMORY_DESCRIPTORX64* memory_map_ptr, uint16_t entry_count);
+    static int Init(EFI_MEMORY_DESCRIPTORX64* memory_map_ptr, u16 entry_count);
 };
 ```
 
@@ -33,7 +33,7 @@ public:
 | 参数 | 类型 | 说明 |
 |------|------|------|
 | `memory_map_ptr` | `EFI_MEMORY_DESCRIPTORX64*` | UEFI 提供的内存描述符表指针 |
-| `entry_count` | `uint16_t` | 描述符条目数量 |
+| `entry_count` | `u16` | 描述符条目数量 |
 
 ### 返回值
 
@@ -279,9 +279,9 @@ if (start < desc_end && end > desc_start) {
 
 **段分裂算法**:
 ```cpp
-const uint64_t offset_start = start - desc_start;  // 相对偏移
-const uint64_t offset_end = offset_start + size;   // 结束偏移
-const uint64_t seg_size = desc.NumberOfPages * 0x1000;
+const u64 offset_start = start - desc_start;  // 相对偏移
+const u64 offset_end = offset_start + size;   // 结束偏移
+const u64 seg_size = desc.NumberOfPages * 0x1000;
 
 // 根据 offset_start 和 offset_end 判断覆盖场景
 if (offset_start == 0 && offset_end == seg_size) {
@@ -298,7 +298,7 @@ if (offset_start == 0 && offset_end == seg_size) {
 **属性继承**:
 ```
 // 保存原始属性用于新建段
-const uint64_t orig_attr = desc.Attribute;
+const u64 orig_attr = desc.Attribute;
 const PHY_MEM_TYPE orig_type = desc.Type;
 
 // 新建段时继承原属性
@@ -380,7 +380,7 @@ void setup_memory_layout()
 ### 6. pages_alloc()
 
 ```cpp
-static phyaddr_t pages_alloc(uint64_t size);
+static phyaddr_t pages_alloc(u64 size);
 ```
 
 **功能**: 分配指定大小的物理连续内存
@@ -390,7 +390,7 @@ static phyaddr_t pages_alloc(uint64_t size);
 **参数说明**:
 | 参数 | 类型 | 说明 |
 |------|------|------|
-| `size` | `uint64_t` | 请求的大小 (字节) |
+| `size` | `u64` | 请求的大小 (字节) |
 
 **返回值**:
 | 返回值 | 含义 |
@@ -452,7 +452,7 @@ void init_memory_management(BootInfoHeader* header)
     }
     
     // 2. 分配内核栈
-    constexpr uint64_t STACK_SIZE = 0x4000; // 16KB
+    constexpr u64 STACK_SIZE = 0x4000; // 16KB
     phyaddr_t kernel_stack = basic_allocator::pages_alloc(STACK_SIZE);
     if (kernel_stack == 0) {
         // 分配失败
@@ -464,7 +464,7 @@ void init_memory_management(BootInfoHeader* header)
     basic_allocator::pages_set(stack_interval, OS_KERNEL_STACK);
     
     // 4. 分配内核数据段
-    constexpr uint64_t DATA_SIZE = 0x10000; // 64KB
+    constexpr u64 DATA_SIZE = 0x10000; // 64KB
     phyaddr_t kernel_data = basic_allocator::pages_alloc(DATA_SIZE);
     if (kernel_data != 0) {
         mem_interval data_interval = {kernel_data, DATA_SIZE};
@@ -484,7 +484,7 @@ void init_memory_management(BootInfoHeader* header)
 ```cpp
 typedef struct {
     UINT32     Type;              // 内存类型
-    uint32_t   ReservedA;         // 保留
+    u32   ReservedA;         // 保留
     
     EFI_PHYSICAL_ADDRESS  PhysicalStart;  // 物理起始地址
     EFI_VIRTUAL_ADDRESS   VirtualStart;   // 虚拟起始地址
@@ -497,7 +497,7 @@ typedef struct {
 ### PHY_MEM_TYPE 枚举
 
 ```cpp
-typedef enum : uint32_t {
+typedef enum : u32 {
     EFI_RESERVED_MEMORY_TYPE = 0,
     EFI_LOADER_CODE = 1,
     EFI_LOADER_DATA = 2,
@@ -523,7 +523,7 @@ typedef enum : uint32_t {
 
 extern "C" void KernelMain(
     EFI_MEMORY_DESCRIPTORX64* memory_map,
-    uint16_t entry_count
+    u16 entry_count
 ) {
     int result = basic_allocator::Init(memory_map, entry_count);
     if (result != 0) {
@@ -593,7 +593,7 @@ UEFI 内存图 (原始)
 ## 后续扩展
 
 当前只实现了 `Init()` 方法，预留接口待实现:
-- `static void* alloc(uint64_t size)` - 分配内存
+- `static void* alloc(u64 size)` - 分配内存
 - `static void free(void* ptr)` - 释放内存
 
 这些方法将基于整理后的内存描述符表实现简单的页分配器。

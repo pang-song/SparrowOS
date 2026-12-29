@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "abi/boot_cfg_blob.h"
 
@@ -56,7 +56,7 @@
 
 /// RavenFS volume UUID 的二进制形态（16 字节，小端/网络序由使用方约定）。
 struct blob_uuid {
-    uint8_t bytes[16];
+    u8 bytes[16];
 };
 
 class blob_parser {
@@ -92,18 +92,18 @@ public:
     /// 范围。长度按 file_bytes 有界扫描，不依赖 NUL（blob 里的 value 不以
     /// NUL 结束）。成功时写 value / value_len（各自可为 nullptr）；
     /// 未找到 / 校验失败返回 false，输出参数不动。
-    bool find(const char* key, const char** value, uint32_t* value_len) const;
+    bool find(const char* key, const char** value, u32* value_len) const;
 
     /// 记录总数（构造校验失败时为 0）。
-    uint32_t count() const;
+    u32 count() const;
 
     /// 顺序取第 index 条记录（按 key 升序 —— 也就是偏移表顺序）。
     /// key/value 都指向 fvbase 内部，value 不以 NUL 结束，长度到 '\n' 为止。
     /// 用于“按 schema 遍历”的消费者（如 /boot.cfg）；按 key 取值请用
     /// find_by_key()。失败（对象未通过校验 / index 越界）返回 false，
     /// 输出参数不动。
-    bool entry_at(uint32_t index, const char** key, uint32_t* key_len,
-                  const char** value, uint32_t* value_len) const;
+    bool entry_at(u32 index, const char** key, u32* key_len,
+                  const char** value, u32* value_len) const;
 
     /// 校验结果 → 稳定短名（日志用；未知值返回 "err_unknown"）。
     static const char* status_name(int status);
@@ -124,22 +124,22 @@ private:
     // ── 构造期校验 ────────────────────────────────────────────────
     // 全部只读：实参 const 化，让「不改 blob」成为编译期保证（R2）。
     static int validate(const boot_cfg_blob_header* base,
-                        uint32_t* out_file_bytes);
-    static int validate_text(const uint8_t* file,
+                        u32* out_file_bytes);
+    static int validate_text(const u8* file,
                              const boot_cfg_blob_header& h);
-    static int validate_key_records(const uint8_t* file,
+    static int validate_key_records(const u8* file,
                                     const boot_cfg_blob_header& h);
 
     // ── 查找辅助 ──────────────────────────────────────────────────
-    const uint8_t* key_record_at(uint32_t index) const;
-    const char* key_record_begin(uint32_t index) const;
-    const char* value_begin(uint32_t index) const;
+    const u8* key_record_at(u32 index) const;
+    const char* key_record_begin(u32 index) const;
+    const char* value_begin(u32 index) const;
     static const char* value_begin_of_record(const char* key_record);
 
-    static uint32_t cstr_len(const char* s);
-    static int key_compare(const char* a, uint32_t a_len,
-                           const char* b, uint32_t b_len);
-    static uint32_t key_len_until_equal(const char* key_record,
+    static u32 cstr_len(const char* s);
+    static int key_compare(const char* a, u32 a_len,
+                           const char* b, u32 b_len);
+    static u32 key_len_until_equal(const char* key_record,
                                         const char* limit);
 
     // ── 值转换辅助（实现放 .cpp） ─────────────────────────────────
@@ -150,13 +150,13 @@ private:
 private:
     // ── 只持有指向 blob 的 const 指针（R2）：连误写都做不到 ──────
     const boot_cfg_blob_header* base;    ///< 调用方给出的 blob 起点
-    const uint8_t* file;                 ///< 同 base，按字节视图保存
-    uint32_t file_bytes;           ///< header.file_bytes 校验后的值
-    uint32_t key_count;            ///< header.key_count
-    uint32_t table_off;            ///< header.key_off_table_off
-    uint32_t table_bytes;          ///< header.key_off_table_bytes
-    uint32_t text_off;             ///< header.text_off
-    uint32_t text_bytes;           ///< file_bytes - text_off
+    const u8* file;                 ///< 同 base，按字节视图保存
+    u32 file_bytes;           ///< header.file_bytes 校验后的值
+    u32 key_count;            ///< header.key_count
+    u32 table_off;            ///< header.key_off_table_off
+    u32 table_bytes;          ///< header.key_off_table_bytes
+    u32 text_off;             ///< header.text_off
+    u32 text_bytes;           ///< file_bytes - text_off
 
     // 必须是**最后一个**成员（R3）：构造函数体的最后一句才写它，所以读者
     // 一旦见到 ok，就一定已经见到了上面全部成员。配合「构造在单线程 boot 点、

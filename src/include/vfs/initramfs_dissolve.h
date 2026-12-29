@@ -24,7 +24,7 @@
  * 直接 init_fatal::halt，不带着半棵树进入 kshell）。
  * ──────────────────────────────────────────────────────────────────────── */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 struct vfs_view_t;
 
@@ -34,14 +34,14 @@ inline constexpr const char* kInitramfsNoDissolvePaths[] = {
     "/boot.cfg.blob",
     "/ksym_kernel.ksym",
 };
-inline constexpr uint32_t kInitramfsNoDissolvePathCount =
+inline constexpr u32 kInitramfsNoDissolvePathCount =
     sizeof(kInitramfsNoDissolvePaths) / sizeof(kInitramfsNoDissolvePaths[0]);
 
 /* 精确路径比较（不用 libc strcmp；空指针返回 false）。 */
 inline bool initramfs_path_is_no_dissolve(const char* path)
 {
     if (path == nullptr) return false;
-    for (uint32_t i = 0; i < kInitramfsNoDissolvePathCount; ++i) {
+    for (u32 i = 0; i < kInitramfsNoDissolvePathCount; ++i) {
         const char* a = path;
         const char* b = kInitramfsNoDissolvePaths[i];
         while (*a != '\0' && *a == *b) {

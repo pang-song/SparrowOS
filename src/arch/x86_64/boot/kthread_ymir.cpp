@@ -8,6 +8,7 @@
 // 2026-09-18：本文件恢复为「仅业务初始化」——原 MMU/WRAITH 压测分支已摘除
 // （代码在 git 历史里兜底；设计/实测记录见 Docs/Memory/MMU压测落地设计.md）。
 // ════════════════════════════════════════════════════════════════
+#include "abi/base_types.h"
 #include "boot/kthread_ymir.h"
 
 #include "log/printk.h"                                      // printk / pr_*
@@ -42,7 +43,7 @@
 static void* panic_probe_thread(void*)
 {
     kthread_sleep_hres(200000);                       // 200ms（该接口单位 µs）
-    volatile uint64_t* p = (volatile uint64_t*)0;
+    volatile u64* p = (volatile u64*)0;
     *p = 0xdeadbeef;                             // 写地址 0 → #PF，errcode 存在
     return nullptr;
 }
@@ -66,8 +67,8 @@ static void spawn_kshell_frontend()
     const kshell_v2_frontend* fe = kshell_v2_frontend_for(fid);
     if (fe) {
         kthread_creating_package kp = {};
-        kp.func_raw   = (uint64_t)kshell_v2::main_loop;
-        kp.args[0]    = (uint64_t)fe;              // 仅用 arg0：前端结构体指针
+        kp.func_raw   = (u64)kshell_v2::main_loop;
+        kp.args[0]    = (u64)fe;              // 仅用 arg0：前端结构体指针
         kp.launch_pid = 0;
         // 任务名表达的是「kshell 主体引擎」：它自己按 boot_cfg 选前端并跑主循环，
         // 不是某个具体前端（SCREEN/SCRIPT/SPDB 只是它的输入输出手法）。
@@ -78,7 +79,7 @@ static void spawn_kshell_frontend()
         // 将来若再遇到栈触底，先查是不是新代码把大缓冲放回了栈上，
         // 不要先用“加大栈”掩盖。
         int spawn_rc = 0;
-        uint64_t tid = creat_kthread(&kp, &spawn_rc);
+        u64 tid = creat_kthread(&kp, &spawn_rc);
         (void)tid;
         if (spawn_rc < 0)
             pr_err("[KSHELL-V2] frontend spawn failed rc=%d\n", spawn_rc);
@@ -114,7 +115,7 @@ void*kthread_ymir(void*null){//所有内核线程的始祖之"尤米尔线程"�
         // ── 业务初始化 ──
         // i8042 业务初始化后移为一次性 kthread：与 NVMe 并行，zombie 后收尸再起 shell。
         // 失败只降级（[i8042] bringup failed; degraded），不 fatal。
-        uint64_t i8042_tid = i8042_spawn_bringup();
+        u64 i8042_tid = i8042_spawn_bringup();
         // 并行初始化所有 NVMe 控制器（每控制器一线程，共享 u64 汇报画板，≤5s 轮询提前退出）
         nvme_parallel_init_all();
         i8042_wait_bringup(i8042_tid);
@@ -138,11 +139,11 @@ void*kthread_ymir(void*null){//所有内核线程的始祖之"尤米尔线程"�
         // ── panic 冒烟探针按场景 spawn（3=线程中 / 4=AP 线程中）──
         if (panic_mvp >= 3) {
             kthread_creating_package kp = {};
-            kp.func_raw   = (uint64_t)panic_probe_thread;
+            kp.func_raw   = (u64)panic_probe_thread;
             kp.launch_pid = (panic_mvp == 4 && logical_processor_count > 1) ? 1 : 0;
             kp.name       = "panic_probe";
             int probe_rc = 0;
-            uint64_t probe_tid = creat_kthread(&kp, &probe_rc);
+            u64 probe_tid = creat_kthread(&kp, &probe_rc);
             if (probe_rc < 0)
                 pr_err("[panic.mvp] probe thread spawn failed rc=%d\n", probe_rc);
             else
@@ -154,7 +155,7 @@ void*kthread_ymir(void*null){//所有内核线程的始祖之"尤米尔线程"�
         // 先让 NVMe 就绪（dump 需要块设备）；目标卷来自 boot.cfg 的
         // panic.dump.target_volume_uuid，与日志卷硬隔离（见 memdump_boot_test）。
         pr_info("[YMIR] mode=TEST_MEMDUMP (boot-time full-RAM dump)\n");
-        uint64_t i8042_tid = i8042_spawn_bringup();
+        u64 i8042_tid = i8042_spawn_bringup();
         nvme_parallel_init_all();
         i8042_wait_bringup(i8042_tid);
         memdump_boot_test();
@@ -171,7 +172,7 @@ void*kthread_ymir(void*null){//所有内核线程的始祖之"尤米尔线程"�
         // 测试分支（TEST_MMU / TEST_WRAITH）：代码由 git 历史兜底（见 kthread_ymir.h），
         // 当前仅跳过业务初始化，作为后续测试场景的落点。
         pr_info("[YMIR] mode=%u (test branch reserved; business init skipped)\n",
-                (uint32_t)mode);
+                (u32)mode);
     }
 
     while (true)

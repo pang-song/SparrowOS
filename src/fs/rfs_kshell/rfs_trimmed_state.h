@@ -9,7 +9,7 @@
  *
  * 本头只暴露命令层需要的最小面：挂载/卸载、卷表只读遍历、窗口占用查询。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "block_device.hpp"
 #include "init/trimmed_ravenfs_driver.hpp"
@@ -19,18 +19,18 @@ class NVMe_Controller;
 
 namespace rfs_trimmed {
 
-enum class vol_state : uint8_t {
+enum class vol_state : u8 {
     free = 0,
     mounted,
     dead,
 };
 
-constexpr uint32_t kMaxLetters = 26;
-constexpr uint32_t kMaxMountedVolumes = 4;
+constexpr u32 kMaxLetters = 26;
+constexpr u32 kMaxMountedVolumes = 4;
 
 /// 外部租约持有者（草案 v2.2 D13）。0 = 无租约；新增消费者必须在此登记，
 /// 不允许在调用点写魔数。`vol` / `handles` 输出用 hold_owner_name()。
-enum class hold_owner : uint8_t {
+enum class hold_owner : u8 {
     none = 0,
     kshell_log = 1,
     kshell_dump = 2,
@@ -56,20 +56,20 @@ struct volume_slot {
     char       letter;              ///< 'A'..'Z'；free 时为 0
     char       win_name[32];        ///< 窗口名（块层 name_ 指向它，生命周期=槽）
     char       disk_name[16];       ///< "nvme2n1"（整盘名，诊断口径）
-    int32_t    part_index;          ///< -1 = 整盘；>0 = GPT 项序号
-    uint32_t   ctrl_idx;            ///< node_array 下标（仅诊断）
-    uint16_t   pcie_seg;
-    uint8_t    pcie_bus;
-    uint8_t    pcie_dev;
-    uint8_t    pcie_func;
+    i32    part_index;          ///< -1 = 整盘；>0 = GPT 项序号
+    u32   ctrl_idx;            ///< node_array 下标（仅诊断）
+    u16   pcie_seg;
+    u8    pcie_bus;
+    u8    pcie_dev;
+    u8    pcie_func;
 
     kblk::block_device win;         ///< 挂载目标（值拷贝）
-    uint64_t   capacity_lbas;       ///< 窗口容量（LBA）
-    uint32_t   lbs;                 ///< 窗口逻辑块大小
-    uint32_t   fs_version;          ///< SB version（probe 读出）
+    u64   capacity_lbas;       ///< 窗口容量（LBA）
+    u32   lbs;                 ///< 窗口逻辑块大小
+    u32   fs_version;          ///< SB version（probe 读出）
     char       label[49];           ///< SB volume_name（截断）
     char       uuid[37];            ///< SB uuid 规范文本 8-4-4-4-12
-    uint32_t   open_handles;        ///< 该卷当前打开的句柄数（umount 门禁）
+    u32   open_handles;        ///< 该卷当前打开的句柄数（umount 门禁）
     hold_owner hold;                ///< 外部租约；非 none 时 umount（含 --force）拒绝
 
     /**
@@ -93,18 +93,18 @@ static_assert(alignof(ravenfs_entity_t) <= 16,
 static_assert(alignof(rfs_kshell::kfs_blkdev) <= 16,
               "kfs_blkdev over-aligned for volume_slot::dev_storage");
 
-constexpr uint32_t kSlotCount = kMaxLetters;
+constexpr u32 kSlotCount = kMaxLetters;
 
 /// 只读卷表（命令层遍历用）。
 const volume_slot* slot_table();
-uint32_t mounted_count();
+u32 mounted_count();
 const volume_slot* slot_for_letter(char letter);
 
 /// 可变访问：盘符存在（mounted/dead）时写 *out 并返回 true；free/非法返回 false。
 bool volume_by_letter(char letter, volume_slot** out);
 
 /// 按槽下标取可变卷槽（句柄里的 vol 字段用）；越界返回 nullptr。
-volume_slot* volume_by_index(uint32_t index);
+volume_slot* volume_by_index(u32 index);
 
 /**
  * 动词前的控制器存活复查（草案 §1.3 / TR-11）：`ctrl` 为空或状态不是 READY
@@ -117,8 +117,8 @@ const char* rc_name(int rc);
 
 /// 窗口是否已被某个卷占用（同一 gendisk + 区间相交）。返回占用者盘符，
 /// 未占用返回 0。整盘窗口与任何分区窗口天然相交。
-char mounted_letter_for(const char* disk_name, uint64_t start_lba,
-                        uint64_t nr_lbas);
+char mounted_letter_for(const char* disk_name, u64 start_lba,
+                        u64 nr_lbas);
 
 const char* vol_state_name(vol_state s);
 
@@ -127,7 +127,7 @@ struct mount_result {
     char letter = 0;        ///< 成功时的盘符
     char reason[40] = {};   ///< 草案 §7.2 的具名 reason
     char detail[128] = {};  ///< 可选细节（冲突盘符 / 读到的 magic 等）
-    uint32_t candidates = 0;///< mount_volume_by_uuid：只读 probe 过的候选窗口数
+    u32 candidates = 0;///< mount_volume_by_uuid：只读 probe 过的候选窗口数
 };
 
 struct umount_result {
@@ -136,8 +136,8 @@ struct umount_result {
     char win_name[32] = {}; ///< 成功时被回收的窗口名
     char reason[40] = {};
     char detail[128] = {};
-    uint32_t closed_handles = 0; ///< --force 成功 close 的句柄数
-    uint32_t failed_closes  = 0; ///< --force 中 close 失败条数（entity 析构兜底提交）
+    u32 closed_handles = 0; ///< --force 成功 close 的句柄数
+    u32 failed_closes  = 0; ///< --force 中 close 失败条数（entity 析构兜底提交）
 };
 
 /// 卷租约操作结果（v2.2 D13）。失败 reason：bad_owner / volume_gone /

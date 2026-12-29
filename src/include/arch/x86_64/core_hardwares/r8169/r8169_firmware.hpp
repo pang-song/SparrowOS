@@ -37,28 +37,28 @@
  *   通道（GPHY vs MAC MCU）只能由 `PHY_MDIO_CHG` 显式切换
  *   （data==1 → MAC MCU；data==0 → GPHY），不能靠 page 值猜。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <stddef.h>
 
 namespace r8169_abi {
 namespace fw {
 
-inline constexpr uint32_t RTL_VER_SIZE = 32;
-inline constexpr uint32_t ACTION_BYTES = 4;
+inline constexpr u32 RTL_VER_SIZE = 32;
+inline constexpr u32 ACTION_BYTES = 4;
 
 /// 带头的固件信息（magic==0 时使用）。`__packed`：文件布局，不能有填充。
 struct fw_info {
-    uint32_t magic;
+    u32 magic;
     char     version[RTL_VER_SIZE];
-    uint32_t fw_start;   // action 数组在文件内的字节偏移
-    uint32_t fw_len;     // action 个数（不是字节数）
-    uint8_t  chksum;     // 全文件字节累加和 == 0
+    u32 fw_start;   // action 数组在文件内的字节偏移
+    u32 fw_len;     // action 个数（不是字节数）
+    u8  chksum;     // 全文件字节累加和 == 0
 } __attribute__((packed));
 
 // ════════════════════════════════════════════════════════════════
 // opcode（enum rtl_fw_opcode）
 // ════════════════════════════════════════════════════════════════
-enum class opcode : uint8_t {
+enum class opcode : u8 {
     PHY_READ            = 0x0, // 读 regno → predata，count++
     PHY_DATA_OR         = 0x1, // predata |= data
     PHY_DATA_AND        = 0x2, // predata &= data
@@ -75,26 +75,26 @@ enum class opcode : uint8_t {
 };
 
 /// action 字位域提取。
-constexpr uint8_t  action_opcode(uint32_t action) { return (uint8_t)(action >> 28); }
-constexpr uint32_t action_regno(uint32_t action)  { return (action >> 16) & 0x0fffu; }
-constexpr uint32_t action_data(uint32_t action)   { return action & 0xffffu; }
+constexpr u8  action_opcode(u32 action) { return (u8)(action >> 28); }
+constexpr u32 action_regno(u32 action)  { return (action >> 16) & 0x0fffu; }
+constexpr u32 action_data(u32 action)   { return action & 0xffffu; }
 
 // ════════════════════════════════════════════════════════════════
 // 校验规则（照 rtl_fw_format_ok / rtl_fw_data_ok）
 // ════════════════════════════════════════════════════════════════
 
 /// 是否走“带头”形态（magic==0 即带头）。
-constexpr bool has_header(uint32_t magic) { return magic == 0u; }
+constexpr bool has_header(u32 magic) { return magic == 0u; }
 
 /// 带头形态的区间是否自洽（只做形状判断，不读文件内容）。
-constexpr bool header_range_ok(uint32_t file_size, uint32_t start, uint32_t count)
+constexpr bool header_range_ok(u32 file_size, u32 start, u32 count)
 {
     if (start > file_size) return false;
     return count <= (file_size - start) / ACTION_BYTES;
 }
 
 /// 无头形态要求文件长度是 4 的倍数。
-constexpr bool raw_size_ok(uint32_t file_size)
+constexpr bool raw_size_ok(u32 file_size)
 {
     return (file_size % ACTION_BYTES) == 0u;
 }

@@ -1,5 +1,6 @@
 /* fs/bdev/bdev_nodes.cpp — S4 /dev 节点命名与 GPT 分区窗口范围纯 helper */
 
+#include "abi/base_types.h"
 #include "fs/bdev/bdev_nodes.h"
 
 namespace {
@@ -14,10 +15,10 @@ bool append_str(char* out, size_t cap, size_t* pos, const char* s)
     return true;
 }
 
-bool append_dec(char* out, size_t cap, size_t* pos, uint32_t v)
+bool append_dec(char* out, size_t cap, size_t* pos, u32 v)
 {
     char tmp[10];
-    uint32_t n = 0;
+    u32 n = 0;
     if (v == 0) {
         tmp[n++] = '0';
     } else {
@@ -52,7 +53,7 @@ int bdev_devnode_path(const char* dev_name, char* out, size_t cap)
     return 0;
 }
 
-int bdev_partition_name(const char* base_name, uint32_t part_index,
+int bdev_partition_name(const char* base_name, u32 part_index,
                         char* out, size_t cap)
 {
     if (base_name == nullptr || base_name[0] == '\0' || part_index == 0 ||
@@ -67,13 +68,13 @@ int bdev_partition_name(const char* base_name, uint32_t part_index,
     return 0;
 }
 
-bool bdev_gpt_partition_span(uint64_t disk_capacity_lbas,
-                             uint64_t first_lba, uint64_t last_lba,
-                             uint32_t index, bdev_part_span_t* out)
+bool bdev_gpt_partition_span(u64 disk_capacity_lbas,
+                             u64 first_lba, u64 last_lba,
+                             u32 index, bdev_part_span_t* out)
 {
     if (out == nullptr || index == 0 || disk_capacity_lbas == 0) return false;
     if (first_lba > last_lba || last_lba >= disk_capacity_lbas) return false;
-    const uint64_t nr = last_lba - first_lba + 1ull;
+    const u64 nr = last_lba - first_lba + 1ull;
     if (nr == 0) return false;
     out->index = index;
     out->start_lba = first_lba;

@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "arch/x86_64/core_hardwares/tsc.h"
 #include "arch/x86_64/cpuid_intel.h"
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
@@ -12,7 +13,7 @@
 #include "util/OS_utils.h"
 #include "abi/boot.h"
 #include "exec_env_detect.h"
-uint32_t tsc_fs_per_cycle;
+u32 tsc_fs_per_cycle;
 bool is_tsc_ddline_avaliabe;
 bool is_tsc_reliable;
 
@@ -29,10 +30,10 @@ static void tsc_panic_hlt(void)
         asm volatile("hlt");
 }
 
-static inline void wrmsr(uint32_t msr, uint64_t val)
+static inline void wrmsr(u32 msr, u64 val)
 {
-    uint32_t lo = (uint32_t)(val);
-    uint32_t hi = (uint32_t)(val >> 32);
+    u32 lo = (u32)(val);
+    u32 hi = (u32)(val >> 32);
     asm volatile("wrmsr" : : "c"(msr), "a"(lo), "d"(hi));
 }
 
@@ -86,19 +87,19 @@ static void kvm_calc_tsc_fs_per_cycle(void)
      * 操作强制同步后再读。
      * 暂时直接读。
      */
-    uint32_t tsc_to_system_mul;
-    int8_t   tsc_shift;
+    u32 tsc_to_system_mul;
+    i8   tsc_shift;
 
     // 确保读到一致的数据：检查 version 奇偶
-    volatile uint32_t *ver   = (volatile uint32_t *)pvclock_va;
-    volatile uint32_t *mul_p = (volatile uint32_t *)(pvclock_va + PVCLOCK_OFFSET_TSC_TO_SYSTEM_MUL);
-    volatile uint8_t  *sft_p = (volatile uint8_t  *)(pvclock_va + PVCLOCK_OFFSET_TSC_SHIFT);
+    volatile u32 *ver   = (volatile u32 *)pvclock_va;
+    volatile u32 *mul_p = (volatile u32 *)(pvclock_va + PVCLOCK_OFFSET_TSC_TO_SYSTEM_MUL);
+    volatile u8  *sft_p = (volatile u8  *)(pvclock_va + PVCLOCK_OFFSET_TSC_SHIFT);
 
-    uint32_t version;
+    u32 version;
     do {
         version   = *ver;
         tsc_to_system_mul = *mul_p;
-        tsc_shift = *(volatile int8_t *)sft_p;
+        tsc_shift = *(volatile i8 *)sft_p;
         asm volatile("mfence");
     } while ((*ver & 1) || *ver != version);
 
@@ -114,20 +115,20 @@ static void kvm_calc_tsc_fs_per_cycle(void)
      *   if (tsc_shift < 0) pv_tsc_khz <<= -tsc_shift
      *   else               pv_tsc_khz >>=  tsc_shift
      */
-    uint64_t pv_tsc_khz = (1000000ULL << 32) / tsc_to_system_mul;
+    u64 pv_tsc_khz = (1000000ULL << 32) / tsc_to_system_mul;
     if (tsc_shift < 0)
         pv_tsc_khz <<= -tsc_shift;
     else
         pv_tsc_khz >>=  tsc_shift;
 
-    uint64_t tsc_frequency = pv_tsc_khz * 1000;
+    u64 tsc_frequency = pv_tsc_khz * 1000;
     tsc_fs_per_cycle = ((__uint128_t)1000000 * FS_per_mius) / tsc_frequency;
 }
 
 void tsc_regist()
 {
     time_complex *complex = new time_complex;
-    gs_u64_write(TIME_COMPLEX_GS_INDEX, (uint64_t)complex);
+    gs_u64_write(TIME_COMPLEX_GS_INDEX, (u64)complex);
     complex->lapic_fs_per_cycle = 0;
     // 不再打印 KVM 探测用的 CPUID(0x40000000) 调试四元组与 g_env 预探针行：
     // 前者与 init 的 bsp 身份重复，后者在下面的 registration 汇总里已有一份。
@@ -157,14 +158,14 @@ void tsc_regist()
         // ENV_BARE_METAL
         querier.update(0x15, 0);
         if (querier.eax) {
-            uint64_t tsc_frequency = (uint64_t)querier.ecx * querier.ebx / querier.eax;
+            u64 tsc_frequency = (u64)querier.ecx * querier.ebx / querier.eax;
             tsc_fs_per_cycle = ((__uint128_t)1000000 * FS_per_mius) / tsc_frequency;
         } else {
             // HPET 校准 fallback
-            uint64_t tsc_stamp1 = rdtsc();
+            u64 tsc_stamp1 = rdtsc();
             ktime::microsecond_polling(10000);
-            uint64_t tsc_stamp2 = rdtsc();
-            tsc_fs_per_cycle = ((uint64_t)10000 * FS_per_mius) / (tsc_stamp2 - tsc_stamp1);
+            u64 tsc_stamp2 = rdtsc();
+            tsc_fs_per_cycle = ((u64)10000 * FS_per_mius) / (tsc_stamp2 - tsc_stamp1);
         }
     }
 
@@ -191,10 +192,10 @@ void tsc_regist()
              */
             init_printk("[tsc] WAITPKG unavailable: UMWAIT idle disabled (pause spin)");
         } else {
-            uint64_t cycles_50us = 50ULL * FS_per_mius / tsc_fs_per_cycle;
+            u64 cycles_50us = 50ULL * FS_per_mius / tsc_fs_per_cycle;
             if (cycles_50us > (1ULL << 32)) cycles_50us = (1ULL << 32) - 1;
             // [31:2] = cycles_50us >> 2, [0] = 1 (allow C0.2)
-            g_umwait_control_value = ((uint32_t)(cycles_50us >> 2) << 2) | 1;
+            g_umwait_control_value = ((u32)(cycles_50us >> 2) << 2) | 1;
             apply_umwait_control();
             init_printk("[tsc] UMWAIT: %lu (50us=%lu cycles)",
                         (unsigned long)g_umwait_control_value, (unsigned long)cycles_50us);
@@ -202,7 +203,7 @@ void tsc_regist()
     }
 }
 
-uint32_t g_umwait_control_value = 0;
+u32 g_umwait_control_value = 0;
 
 void apply_umwait_control(void)
 {

@@ -12,6 +12,7 @@
 //     btree_validation。
 // ════════════════════════════════════════════════════════════════
 
+#include "abi/base_types.h"
 #include "memory/BCB_fnd_V5.h"
 #include "abi/src_loc.h"
 
@@ -19,20 +20,20 @@ namespace {
 
 // 统计 [bit_off, bit_off+bit_cnt) 内的置位数（u64 字 + 首尾掩码）
 // 统计 [bit_off, bit_off+bit_cnt) 内的置位数（u64 字 + 首尾掩码）
-uint64_t count_set_bits_range(const uint64_t* words,
-                              uint64_t bit_off, uint64_t bit_cnt)
+u64 count_set_bits_range(const u64* words,
+                              u64 bit_off, u64 bit_cnt)
 {
     if (bit_cnt == 0) return 0;
-    const uint64_t w0 = bit_off >> 6;
-    const uint64_t w1 = (bit_off + bit_cnt - 1) >> 6;
-    uint64_t total = 0;
-    for (uint64_t w = w0; w <= w1; ++w) {
-        uint64_t word = words[w];
+    const u64 w0 = bit_off >> 6;
+    const u64 w1 = (bit_off + bit_cnt - 1) >> 6;
+    u64 total = 0;
+    for (u64 w = w0; w <= w1; ++w) {
+        u64 word = words[w];
         if (w == w0 && (bit_off & 63))
             word &= ~0ull << (bit_off & 63);
         if (w == w1 && ((bit_off + bit_cnt) & 63))
             word &= (1ull << ((bit_off + bit_cnt) & 63)) - 1;
-        total += (uint64_t)__builtin_popcountll(word);
+        total += (u64)__builtin_popcountll(word);
     }
     return total;
 }
@@ -43,15 +44,15 @@ uint64_t count_set_bits_range(const uint64_t* words,
 // 初始化
 // ================================================================
 
-void BCB_fnd_V5::pure_init(vaddr_t bitmap_va, uint8_t max_order_val)
+void BCB_fnd_V5::pure_init(vaddr_t bitmap_va, u8 max_order_val)
 {
     max_order = max_order_val;
-    bitmap    = reinterpret_cast<uint64_t*>(bitmap_va);
+    bitmap    = reinterpret_cast<u64*>(bitmap_va);
 
-    const uint64_t total_bits = 2ull << max_order;   // 2^(N+1)
+    const u64 total_bits = 2ull << max_order;   // 2^(N+1)
     __builtin_memset(bitmap, 0, (total_bits >> 3));
 
-    for (uint8_t i = 0; i < ORDER_COUNT; ++i) {
+    for (u8 i = 0; i < ORDER_COUNT; ++i) {
         free_count[i] = 0;
         scan_hint[i]  = 0;
     }
@@ -60,21 +61,21 @@ void BCB_fnd_V5::pure_init(vaddr_t bitmap_va, uint8_t max_order_val)
     state = STATE_ADULT;
 }
 
-void BCB_fnd_V5::inherit_init(vaddr_t bitmap_va, uint8_t max_order_val)
+void BCB_fnd_V5::inherit_init(vaddr_t bitmap_va, u8 max_order_val)
 {
     max_order = max_order_val;
-    bitmap    = reinterpret_cast<uint64_t*>(bitmap_va);
+    bitmap    = reinterpret_cast<u64*>(bitmap_va);
 
-    for (uint8_t i = 0; i < ORDER_COUNT; ++i) {
+    for (u8 i = 0; i < ORDER_COUNT; ++i) {
         free_count[i] = 0;
         scan_hint[i]  = 0;
     }
-    const uint64_t leaf_base = 1ull << max_order;
+    const u64 leaf_base = 1ull << max_order;
     free_count[0] = count_set_bits_range(bitmap, leaf_base, leaf_base);
     state = STATE_JUVENILE;
 }
 
-void BCB_fnd_V5::init_from_leaves(vaddr_t bitmap_va, uint8_t max_order_val)
+void BCB_fnd_V5::init_from_leaves(vaddr_t bitmap_va, u8 max_order_val)
 {
     inherit_init(bitmap_va, max_order_val);
 }
@@ -108,7 +109,7 @@ loc_code_t BCB_fnd_V5::fold_up_from_leaves()
 
     // 非叶半区：bit [0, 2^N)。N>=3 时是整字节，直接 memset；
     // N<3 时与叶区共用一个字节，只能按位清。
-    const uint64_t internal_bits = 1ull << max_order;
+    const u64 internal_bits = 1ull << max_order;
     if (max_order >= 3) {
         __builtin_memset(bitmap, 0, internal_bits >> 3);
     } else {
@@ -117,10 +118,10 @@ loc_code_t BCB_fnd_V5::fold_up_from_leaves()
 
     // inherit_init 已经扫过一遍 order-0，free_count[0] 就是空闲叶子数。
     // 全空闲 / 全占用两张极端图不必再扫第二遍：直接一步成型（继承这份遗产）。
-    const uint64_t leaf_total = 1ull << max_order;
-    const uint64_t leaf_free  = free_count[0];
+    const u64 leaf_total = 1ull << max_order;
+    const u64 leaf_free  = free_count[0];
 
-    for (uint8_t i = 0; i < ORDER_COUNT; ++i) {
+    for (u8 i = 0; i < ORDER_COUNT; ++i) {
         free_count[i] = 0;
         scan_hint[i]  = 0;
     }
@@ -128,7 +129,7 @@ loc_code_t BCB_fnd_V5::fold_up_from_leaves()
     if (leaf_free == leaf_total) {          // 整块全空闲 → root
         // 规范态父 1 ⇒ 子 0：整片叶子也要清掉，不能只置 root。
         if (max_order >= 3) {
-            __builtin_memset(reinterpret_cast<uint8_t*>(bitmap) + (leaf_total >> 3),
+            __builtin_memset(reinterpret_cast<u8*>(bitmap) + (leaf_total >> 3),
                              0, leaf_total >> 3);
         } else {
             bitmap[0] &= ~(((1ull << leaf_total) - 1ull) << leaf_total);
@@ -145,17 +146,17 @@ loc_code_t BCB_fnd_V5::fold_up_from_leaves()
 
     // 把 src_level 层的一个 u64 字（64 个节点）做 6 轮单级合并。
     // 合并只会把"同父且都=1"的兄弟清掉、把父置 1；落单的 1 留在原层。
-    auto fold_six_rounds = [this](uint8_t src_level, uint64_t w) {
-        for (uint8_t o = 1; o <= 6; ++o) {
-            const uint64_t cnt = 1ull << (6 - o);
-            for (uint64_t j = 0; j < cnt; ++j) {
-                const uint64_t off = (w << (6 - o)) + j;
-                const uint64_t l   = idx_of((uint8_t)(src_level + o - 1), off << 1);
-                const uint64_t r   = l + 1;
+    auto fold_six_rounds = [this](u8 src_level, u64 w) {
+        for (u8 o = 1; o <= 6; ++o) {
+            const u64 cnt = 1ull << (6 - o);
+            for (u64 j = 0; j < cnt; ++j) {
+                const u64 off = (w << (6 - o)) + j;
+                const u64 l   = idx_of((u8)(src_level + o - 1), off << 1);
+                const u64 r   = l + 1;
                 if (bit_get(l) && bit_get(r)) {
                     bit_set(l, false);
                     bit_set(r, false);
-                    bit_set(idx_of((uint8_t)(src_level + o), off), true);
+                    bit_set(idx_of((u8)(src_level + o), off), true);
                     free_count[src_level + o - 1] -= 2;
                     free_count[src_level + o]     += 1;
                 }
@@ -164,14 +165,14 @@ loc_code_t BCB_fnd_V5::fold_up_from_leaves()
     };
 
     // 单级折叠：src_level 层两两合并到 src_level+1（顶部不足 64 节点时用）。
-    auto fold_one_level = [this](uint8_t src_level, uint64_t pair_cnt) {
-        for (uint64_t j = 0; j < pair_cnt; ++j) {
-            const uint64_t l = idx_of(src_level, j << 1);
-            const uint64_t r = l + 1;
+    auto fold_one_level = [this](u8 src_level, u64 pair_cnt) {
+        for (u64 j = 0; j < pair_cnt; ++j) {
+            const u64 l = idx_of(src_level, j << 1);
+            const u64 r = l + 1;
             if (bit_get(l) && bit_get(r)) {
                 bit_set(l, false);
                 bit_set(r, false);
-                bit_set(idx_of((uint8_t)(src_level + 1), j), true);
+                bit_set(idx_of((u8)(src_level + 1), j), true);
                 free_count[src_level]     -= 2;
                 free_count[src_level + 1] += 1;
             }
@@ -182,40 +183,40 @@ loc_code_t BCB_fnd_V5::fold_up_from_leaves()
     // 叶字 w 就是 order-6 块 offset w；连续 cnt 个全 1 叶字可以按
     // 对齐的 2^k 叶字块直接落成 order (6+k) 节点，跳过中间层的逐级写读。
     // run 被非全 1 字打断时，已经落下的块全部保留（继承部分遗产）。
-    auto emit_full_word_run = [this](uint64_t start, uint64_t cnt) {
+    auto emit_full_word_run = [this](u64 start, u64 cnt) {
         if (cnt == 1) {   // 最常见的孤立满字：不必走对齐分解
             bit_set(idx_of(6, start), true);
             free_count[6] += 1;
             return;
         }
-        uint64_t w = start, rem = cnt;
+        u64 w = start, rem = cnt;
         while (rem) {
-            const uint64_t hp = 1ull << (63 - __builtin_clzll(rem));
-            const uint64_t align = (w == 0) ? hp : (w & (~w + 1ull));
-            const uint64_t sz = (align < hp) ? align : hp;   // 2^k
-            const uint8_t  k  = (uint8_t)(63 - __builtin_clzll(sz));
-            bit_set(idx_of((uint8_t)(6 + k), w >> k), true);
+            const u64 hp = 1ull << (63 - __builtin_clzll(rem));
+            const u64 align = (w == 0) ? hp : (w & (~w + 1ull));
+            const u64 sz = (align < hp) ? align : hp;   // 2^k
+            const u8  k  = (u8)(63 - __builtin_clzll(sz));
+            bit_set(idx_of((u8)(6 + k), w >> k), true);
             free_count[6 + k] += 1;
             w   += sz;
             rem -= sz;
         }
     };
 
-    const uint64_t leaf_base_bit = 1ull << max_order;
-    const uint64_t leaf_cnt      = 1ull << max_order;
+    const u64 leaf_base_bit = 1ull << max_order;
+    const u64 leaf_cnt      = 1ull << max_order;
 
     if (max_order >= 6) {
         // ── 叶区：每 64 页一个 u64 字 ──
         // 全 1 字不立刻写成 order-6，而是先攒成 run；run 结束时按对齐大块
         // 一次性落到尽量高的 order。全 1 字自身仍然清 0（规范态父 1 子 0）。
-        const uint64_t leaf_word_base = leaf_base_bit >> 6;
-        const uint64_t leaf_word_cnt  = leaf_cnt >> 6;
+        const u64 leaf_word_base = leaf_base_bit >> 6;
+        const u64 leaf_word_cnt  = leaf_cnt >> 6;
 
         // 主扫描：全 0 / 混合字走老路；遇到全 1 字时把它后面连续的满字
         // 一起吃掉，flushing 成对齐大块。run 中断时已 emit 的块保留。
-        uint64_t w = 0;
+        u64 w = 0;
         while (w < leaf_word_cnt) {
-            const uint64_t word = bitmap[leaf_word_base + w];
+            const u64 word = bitmap[leaf_word_base + w];
             if (word == 0) {
                 ++w;
                 continue;
@@ -225,12 +226,12 @@ loc_code_t BCB_fnd_V5::fold_up_from_leaves()
                 // 混合字不可能产生 order-6（那要求 64 叶全 1），所以它产生的
                 // 1..5 阶节点天然不会跨 64 页叶字边界（边界与 order-6 对齐），
                 // 不需要再走内部层合并。
-                free_count[0] += (uint64_t)__builtin_popcountll(word);
+                free_count[0] += (u64)__builtin_popcountll(word);
                 fold_six_rounds(0, w);
                 ++w;
                 continue;
             }
-            const uint64_t run_start = w;
+            const u64 run_start = w;
             do {
                 bitmap[leaf_word_base + w] = 0;   // 折到父块后叶子清 0
                 ++w;
@@ -241,8 +242,8 @@ loc_code_t BCB_fnd_V5::fold_up_from_leaves()
     } else {
         // max_order < 6：叶区不足一个 u64 字，全部单级折叠。
         free_count[0] = count_set_bits_range(bitmap, leaf_base_bit, leaf_cnt);
-        for (uint8_t o = 1; o <= max_order; ++o) {
-            fold_one_level((uint8_t)(o - 1), 1ull << (max_order - o));
+        for (u8 o = 1; o <= max_order; ++o) {
+            fold_one_level((u8)(o - 1), 1ull << (max_order - o));
         }
     }
 
@@ -254,24 +255,24 @@ loc_code_t BCB_fnd_V5::fold_up_from_leaves()
 // 查询
 // ================================================================
 
-bool BCB_fnd_V5::is_free(uint8_t order, uint64_t offset) const
+bool BCB_fnd_V5::is_free(u8 order, u64 offset) const
 {
     if (order > max_order) return false;
-    const uint64_t cnt = 1ull << (max_order - order);
+    const u64 cnt = 1ull << (max_order - order);
     if (offset >= cnt) return false;
     return bit_get(idx_of(order, offset));
 }
 
-bool BCB_fnd_V5::can_return_block(uint8_t order, uint64_t offset) const
+bool BCB_fnd_V5::can_return_block(u8 order, u64 offset) const
 {
     if (order > max_order) return false;
-    const uint64_t cnt = 1ull << (max_order - order);
+    const u64 cnt = 1ull << (max_order - order);
     if (offset >= cnt) return false;
     if (bitmap == nullptr) return false;
 
     // 1) 目标与所有祖先都不得已是 FREE（否则重复释放/落入更大空闲块）。
-    uint64_t off = offset;
-    for (uint8_t a = order; a <= max_order; ++a) {
+    u64 off = offset;
+    for (u8 a = order; a <= max_order; ++a) {
         if (is_free(a, off)) return false;
         if (a < max_order) off >>= 1;
     }
@@ -280,13 +281,13 @@ bool BCB_fnd_V5::can_return_block(uint8_t order, uint64_t offset) const
     //    (order, offset) 节点的全部后裔落在位图下标
     //    [idx<<order, (idx+1)<<order)。order==0 时无后裔（目标已由上一步检查）。
     if (order > 0) {
-        const uint64_t node = idx_of(order, offset);
-        const uint64_t lo = node << order;
-        const uint64_t hi = (node + 1) << order;
-        const uint64_t w0 = lo >> 6;
-        const uint64_t w1 = (hi - 1) >> 6;
-        for (uint64_t w = w0; w <= w1; ++w) {
-            uint64_t word = bitmap[w];
+        const u64 node = idx_of(order, offset);
+        const u64 lo = node << order;
+        const u64 hi = (node + 1) << order;
+        const u64 w0 = lo >> 6;
+        const u64 w1 = (hi - 1) >> 6;
+        for (u64 w = w0; w <= w1; ++w) {
+            u64 word = bitmap[w];
             if (w == w0 && (lo & 63)) word &= ~0ull << (lo & 63);
             if (w == w1 && (hi & 63)) word &= (1ull << (hi & 63)) - 1;
             if (word) return false;
@@ -299,10 +300,10 @@ bool BCB_fnd_V5::can_return_block(uint8_t order, uint64_t offset) const
 // 分配：选阶 + 目标层扫描（word 并行 + next-fit 游标）
 // ================================================================
 
-int BCB_fnd_V5::find_candidate(uint8_t& base_order, uint64_t& out_offset)
+int BCB_fnd_V5::find_candidate(u8& base_order, u64& out_offset)
 {
     out_offset = INVALID_OFFSET;
-    uint8_t start_order = base_order;
+    u8 start_order = base_order;
     while (start_order <= max_order && free_count[start_order] == 0)
         start_order++;
 
@@ -311,29 +312,29 @@ int BCB_fnd_V5::find_candidate(uint8_t& base_order, uint64_t& out_offset)
         return -ENOMEM;
     }
 
-    const uint64_t level_cnt = 1ull << (max_order - start_order);
-    const uint64_t basebit   = 1ull << (max_order - start_order);
-    uint64_t hint = scan_hint[start_order];
+    const u64 level_cnt = 1ull << (max_order - start_order);
+    const u64 basebit   = 1ull << (max_order - start_order);
+    u64 hint = scan_hint[start_order];
     if (hint >= level_cnt) hint = 0;
 
-    uint64_t found = INVALID_OFFSET;
+    u64 found = INVALID_OFFSET;
 
     if (level_cnt >= 64) {
         // basebit 是 64 的倍数（N-start>=6），可字对齐扫描
-        auto scan = [&](uint64_t b, uint64_t e) -> uint64_t {
+        auto scan = [&](u64 b, u64 e) -> u64 {
             if (b >= e) return INVALID_OFFSET;
-            const uint64_t w0 = (basebit + b) >> 6;
-            const uint64_t w1 = (basebit + e - 1) >> 6;
-            for (uint64_t wi = w0; wi <= w1; ++wi) {
-                uint64_t word = bitmap[wi];
+            const u64 w0 = (basebit + b) >> 6;
+            const u64 w1 = (basebit + e - 1) >> 6;
+            for (u64 wi = w0; wi <= w1; ++wi) {
+                u64 word = bitmap[wi];
                 if (wi == w0) word &= ~0ull << ((basebit + b) & 63);
                 if (wi == w1) {
-                    const uint64_t sh = (basebit + e) & 63;
+                    const u64 sh = (basebit + e) & 63;
                     if (sh) word &= (1ull << sh) - 1;
                 }
                 if (word) {
-                    const uint64_t bit = (wi << 6) +
-                                         (uint64_t)__builtin_ctzll(word) -
+                    const u64 bit = (wi << 6) +
+                                         (u64)__builtin_ctzll(word) -
                                          basebit;
                     if (bit >= b && bit < e) return bit;
                 }
@@ -344,8 +345,8 @@ int BCB_fnd_V5::find_candidate(uint8_t& base_order, uint64_t& out_offset)
         if (found == INVALID_OFFSET && hint != 0)
             found = scan(0, hint);
     } else {
-        auto scan = [&](uint64_t b, uint64_t e) -> uint64_t {
-            for (uint64_t x = b; x < e; ++x)
+        auto scan = [&](u64 b, u64 e) -> u64 {
+            for (u64 x = b; x < e; ++x)
                 if (bit_get(basebit + x)) return x;
             return INVALID_OFFSET;
         };
@@ -371,8 +372,8 @@ int BCB_fnd_V5::find_candidate(uint8_t& base_order, uint64_t& out_offset)
 // 左端 target 块保持 FREE（由调用方 occupy），每级右兄弟 FREE。
 // ================================================================
 
-int BCB_fnd_V5::split(uint8_t order, uint64_t offset,
-                      uint8_t target_order)
+int BCB_fnd_V5::split(u8 order, u64 offset,
+                      u8 target_order)
 {
     if (order > max_order || target_order > order)
         return -EINVAL;
@@ -383,12 +384,12 @@ int BCB_fnd_V5::split(uint8_t order, uint64_t offset,
     if (order == target_order)
         return 0;
 
-    uint64_t off = offset;
-    for (uint8_t L = order; L > target_order; --L) {
+    u64 off = offset;
+    for (u8 L = order; L > target_order; --L) {
         bit_set(idx_of(L, off), false);
         --free_count[L];
 
-        const uint64_t loff = off << 1;
+        const u64 loff = off << 1;
         bit_set(idx_of(L - 1, loff),     true);
         bit_set(idx_of(L - 1, loff + 1), true);
         free_count[L - 1] += 2;
@@ -403,7 +404,7 @@ int BCB_fnd_V5::split(uint8_t order, uint64_t offset,
 // occupy：只接受最大空闲块（bit=1）
 // ================================================================
 
-int BCB_fnd_V5::order_occupy_try(uint8_t order, uint64_t offset)
+int BCB_fnd_V5::order_occupy_try(u8 order, u64 offset)
 {
     if (order > max_order)
         return -EINVAL;
@@ -421,7 +422,7 @@ int BCB_fnd_V5::order_occupy_try(uint8_t order, uint64_t offset)
 // return：置 FREE + 向上合并；返回最终合并到的 order
 // ================================================================
 
-int BCB_fnd_V5::order_return(uint8_t order, uint64_t offset)
+int BCB_fnd_V5::order_return(u8 order, u64 offset)
 {
     if (order > max_order)
         return -EINVAL;
@@ -430,13 +431,13 @@ int BCB_fnd_V5::order_return(uint8_t order, uint64_t offset)
     if (is_free(order, offset))
         return -EINVAL;
     // 释放到更大的空闲块里
-    for (uint8_t a = order + 1; a <= max_order; ++a) {
+    for (u8 a = order + 1; a <= max_order; ++a) {
         if (is_free(a, offset >> (a - order)))
             return -EINVAL;
     }
     // 释放一个已分裂节点（子位有 FREE）
     if (order > 0) {
-        const uint64_t c = idx_of(order - 1, offset << 1);
+        const u64 c = idx_of(order - 1, offset << 1);
         if (bit_get(c) || bit_get(c + 1))
             return -EINVAL;
     }
@@ -444,10 +445,10 @@ int BCB_fnd_V5::order_return(uint8_t order, uint64_t offset)
     bit_set(idx_of(order, offset), true);
     ++free_count[order];
 
-    uint8_t  co = order;
-    uint64_t cf = offset;
+    u8  co = order;
+    u64 cf = offset;
     while (co < max_order) {
-        const uint64_t buddy = cf ^ 1;
+        const u64 buddy = cf ^ 1;
         if (!bit_get(idx_of(co, buddy)))
             break;
         bit_set(idx_of(co, cf),    false);
@@ -472,22 +473,22 @@ int BCB_fnd_V5::order_return(uint8_t order, uint64_t offset)
 
 int BCB_fnd_V5::btree_validation()
 {
-    uint64_t cnt[ORDER_COUNT] = {};
-    const uint64_t total_bits = 2ull << max_order;
-    const uint64_t word_cnt   = (total_bits + 63) >> 6;
+    u64 cnt[ORDER_COUNT] = {};
+    const u64 total_bits = 2ull << max_order;
+    const u64 word_cnt   = (total_bits + 63) >> 6;
 
-    for (uint64_t wi = 0; wi < word_cnt; ++wi) {
-        uint64_t word = bitmap[wi];
+    for (u64 wi = 0; wi < word_cnt; ++wi) {
+        u64 word = bitmap[wi];
         if (wi == 0) word &= ~1ull;     // bit 0 保留
         while (word) {
-            const uint64_t b   = (uint64_t)__builtin_ctzll(word);
-            const uint64_t idx = (wi << 6) + b;
+            const u64 b   = (u64)__builtin_ctzll(word);
+            const u64 idx = (wi << 6) + b;
             word &= word - 1;
 
-            const uint8_t lvl = (uint8_t)(63 - __builtin_clzll(idx));
+            const u8 lvl = (u8)(63 - __builtin_clzll(idx));
             if (lvl > max_order)
                 return -EIO;
-            const uint8_t o = (uint8_t)(max_order - lvl);
+            const u8 o = (u8)(max_order - lvl);
             ++cnt[o];
 
             if (idx > 1) {
@@ -499,7 +500,7 @@ int BCB_fnd_V5::btree_validation()
         }
     }
 
-    for (uint8_t o = 0; o <= max_order; ++o)
+    for (u8 o = 0; o <= max_order; ++o)
         if (cnt[o] != free_count[o])
             return -EIO;
 
@@ -510,8 +511,8 @@ int BCB_fnd_V5::btree_validation()
 // 幼年态 order-0 连续页
 // ================================================================
 
-uint64_t BCB_fnd_V5::juvenile_alloc_order0(loc_code_t& err_loc,
-                                           uint64_t acquire_count)
+u64 BCB_fnd_V5::juvenile_alloc_order0(loc_code_t& err_loc,
+                                           u64 acquire_count)
 {
     err_loc = 0;
     if (state != STATE_JUVENILE) { err_loc = SRC_LOC(); return INVALID_OFFSET; }
@@ -524,10 +525,10 @@ uint64_t BCB_fnd_V5::juvenile_alloc_order0(loc_code_t& err_loc,
         return INVALID_OFFSET;
     }
 
-    const uint64_t leaf_base = 1ull << max_order;
-    const uint64_t leaf_cnt  = 1ull << max_order;
-    uint64_t run = 0, start = 0;
-    for (uint64_t o = 0; o < leaf_cnt; ++o) {
+    const u64 leaf_base = 1ull << max_order;
+    const u64 leaf_cnt  = 1ull << max_order;
+    u64 run = 0, start = 0;
+    for (u64 o = 0; o < leaf_cnt; ++o) {
         if (bit_get(leaf_base + o)) {
             if (run == 0) start = o;
             if (++run >= acquire_count) break;
@@ -540,23 +541,23 @@ uint64_t BCB_fnd_V5::juvenile_alloc_order0(loc_code_t& err_loc,
         return INVALID_OFFSET;
     }
 
-    for (uint64_t o = start; o < start + acquire_count; ++o)
+    for (u64 o = start; o < start + acquire_count; ++o)
         bit_set(leaf_base + o, false);
     free_count[0] -= acquire_count;
     return start;
 }
 
-loc_code_t BCB_fnd_V5::juvenile_free_order0(uint64_t offset,
-                                            uint64_t return_count)
+loc_code_t BCB_fnd_V5::juvenile_free_order0(u64 offset,
+                                            u64 return_count)
 {
     if (state != STATE_JUVENILE) return SRC_LOC();
     if (return_count == 0) return SRC_LOC();
     if (offset + return_count > (1ull << max_order)) return SRC_LOC();
 
-    const uint64_t leaf_base = 1ull << max_order;
-    for (uint64_t o = offset; o < offset + return_count; ++o)
+    const u64 leaf_base = 1ull << max_order;
+    for (u64 o = offset; o < offset + return_count; ++o)
         if (bit_get(leaf_base + o)) return SRC_LOC();   // 已空闲 → 重复释放
-    for (uint64_t o = offset; o < offset + return_count; ++o)
+    for (u64 o = offset; o < offset + return_count; ++o)
         bit_set(leaf_base + o, true);
     free_count[0] += return_count;
     return 0;

@@ -17,6 +17,7 @@
  * 不打印、不分配、不碰用户指针。
  * ──────────────────────────────────────────────────────────────────────── */
 
+#include "abi/base_types.h"
 #include <cerrno>
 #include "vfs/readdir.h"
 
@@ -30,22 +31,22 @@
 
 namespace {
 
-inline int vfs_err(int64_t code) { return -static_cast<int>(code); }
+inline int vfs_err(i64 code) { return -static_cast<int>(code); }
 
 /* 扫描 staging 的 dirent 记录，取最后一个 d_off。
  * n 是本层刚拿到的字节数，记录由后端按 d_reclen 连续排布：
  *   · d_reclen == 0 → 记录链损坏，停止扫描（防御；不越界）；
  *   · off + d_reclen 超过 n → 同上（不读半条）。 */
-bool last_dirent_off(const void* kbuf, int n, int64_t* out)
+bool last_dirent_off(const void* kbuf, int n, i64* out)
 {
-    const uint8_t* base = static_cast<const uint8_t*>(kbuf);
+    const u8* base = static_cast<const u8*>(kbuf);
     int  off  = 0;
     bool seen = false;
 
     while (off + static_cast<int>(offsetof(sparrow_linux_dirent64, d_name)) <= n) {
         const sparrow_linux_dirent64* de =
             reinterpret_cast<const sparrow_linux_dirent64*>(base + off);
-        const uint16_t reclen = de->d_reclen;
+        const u16 reclen = de->d_reclen;
         if (reclen == 0 || off + static_cast<int>(reclen) > n) break;
 
         *out = de->d_off;
@@ -57,7 +58,7 @@ bool last_dirent_off(const void* kbuf, int n, int64_t* out)
 
 } // namespace
 
-int vfs_getdents(file_t* file, void* kbuf, uint32_t cap)
+int vfs_getdents(file_t* file, void* kbuf, u32 cap)
 {
     if (!file || !file->f_inode) return vfs_err(EINVAL);
 
@@ -79,10 +80,10 @@ int vfs_getdents(file_t* file, void* kbuf, uint32_t cap)
     if (n <= 0) return n;   /* 0 = EOF（f_pos 不动）/ < 0 = -errno 透传 */
 
     /* 推进 f_pos 到最后一个已交付条目的 d_off（cookie 语义，§5.2）。 */
-    int64_t last = 0;
+    i64 last = 0;
     if (last_dirent_off(kbuf, n, &last)) {
         spinlock_interrupt_about_guard g(file->f_lock);
-        file->f_pos = static_cast<uint64_t>(last);
+        file->f_pos = static_cast<u64>(last);
     }
     return n;
 }

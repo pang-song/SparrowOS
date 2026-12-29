@@ -1,4 +1,5 @@
 #pragma once
+#include "abi/base_types.h"
 // ════════════════════════════════════════════════════════════════
 // init_fatal — boot 阶段的"收尸者"概念（init.elf + kernel 启动期共用）
 //

@@ -1,4 +1,5 @@
 #pragma once
+#include "abi/base_types.h"
 #include "abi/bl_to_init_abi.h"    // BootInfoHeader_v2（loader ↔ init 唯一事实源）
 #include "abi/src_loc.h"
 #include "init/init_asset_registry.h"
@@ -22,7 +23,7 @@
 // entry_vaddr_out（可空）接收 kernel.elf 入口点（init 内部 phase_4.5 消费，不进资产树）。
 // kernel_vaddr_top_out（可空）接收四段最高 VA（2MB 对齐，即 P3 arena 起点）。
 loc_code_t phase_3a_load_kernel(mmu_partition* kernel_partition, const ctx_early_mem* em,
-                                const BootInfoHeader_v2* header, uint64_t* entry_vaddr_out,
+                                const BootInfoHeader_v2* header, u64* entry_vaddr_out,
                                 vaddr_t* kernel_vaddr_top_out);
 
 // Phase 3b (串行): 高半资产（kernel_partition=P3）+ 架构信息收集 → 产出进资产容器

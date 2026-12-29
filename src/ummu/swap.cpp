@@ -33,10 +33,10 @@
 #endif
 
 #include <cerrno>
-#include <cstdint>
+#include "abi/base_types.h"
 #include <new>
 
-static_assert(alignof(kblk::bio) <= alignof(uint64_t),
+static_assert(alignof(kblk::bio) <= alignof(u64),
               "kblk::bio raw pool must remain 8-byte aligned");
 static_assert(sizeof(ummu::swap_detail::interval_desc_t) > 0,
               "swap internal header must be visible");
@@ -48,7 +48,7 @@ spinlock_cpp_t global_swap_storages_lock;
 /* 全局表 lookup 保活：swap_storage_t 私有 friend（见 swap.hpp）。
  * lookup_refs_ 只在本锁内增/减；Phase6 摘表后等待归零再置 inactive。 */
 struct swap_storage_lookup_access {
-    static swap_storage_t* pin(uint8_t area_id)
+    static swap_storage_t* pin(u8 area_id)
     {
         if (area_id >= SWAP_MAX_STORAGES) return nullptr;
         spinlock_interrupt_about_guard g(global_swap_storages_lock);
@@ -64,18 +64,18 @@ struct swap_storage_lookup_access {
         if (st->lookup_refs_ > 0) --st->lookup_refs_;
     }
 
-    static uint32_t refs(swap_storage_t* st)
+    static u32 refs(swap_storage_t* st)
     {
         if (st == nullptr) return 0;
         spinlock_interrupt_about_guard g(global_swap_storages_lock);
         return st->lookup_refs_;
     }
 
-    static uint32_t pin_all(swap_storage_t** out)
+    static u32 pin_all(swap_storage_t** out)
     {
-        uint32_t n = 0;
+        u32 n = 0;
         spinlock_interrupt_about_guard g(global_swap_storages_lock);
-        for (uint32_t i = 0; i < SWAP_MAX_STORAGES; ++i) {
+        for (u32 i = 0; i < SWAP_MAX_STORAGES; ++i) {
             swap_storage_t* st = global_swap_storages[i];
             if (st != nullptr) {
                 ++st->lookup_refs_;
@@ -102,14 +102,14 @@ struct swap_storage_lookup_access {
 
 namespace {
 
-constexpr uint64_t kSlotBytes = SWAP_SLOT_BYTES; /* 4096 */
+constexpr u64 kSlotBytes = SWAP_SLOT_BYTES; /* 4096 */
 
-inline uint64_t order_bytes(uint8_t order)
+inline u64 order_bytes(u8 order)
 {
     return kSlotBytes << order;
 }
 
-inline bool valid_order(uint8_t order)
+inline bool valid_order(u8 order)
 {
     return order < 52; /* 2^51 * 4K 仍可放进 uint64；实际受 FPA/BCB 限制 */
 }
@@ -120,30 +120,30 @@ inline int kblk_errno(kblk::status st)
     return -EIO;
 }
 
-inline uint64_t pool_words_for_slots(uint32_t slots)
+inline u64 pool_words_for_slots(u32 slots)
 {
-    return (static_cast<uint64_t>(slots) + 7ull) >> 3;
+    return (static_cast<u64>(slots) + 7ull) >> 3;
 }
 
-inline bool pool_bit_get(const uint8_t* bm, uint64_t i)
+inline bool pool_bit_get(const u8* bm, u64 i)
 {
     return ((bm[i >> 3] >> (i & 7)) & 1u) != 0;
 }
 
-inline void pool_bit_set(uint8_t* bm, uint64_t i, bool on)
+inline void pool_bit_set(u8* bm, u64 i, bool on)
 {
-    const uint8_t mask = static_cast<uint8_t>(1u << (i & 7));
+    const u8 mask = static_cast<u8>(1u << (i & 7));
     if (on)
-        bm[i >> 3] = static_cast<uint8_t>(bm[i >> 3] | mask);
+        bm[i >> 3] = static_cast<u8>(bm[i >> 3] | mask);
     else
-        bm[i >> 3] = static_cast<uint8_t>(bm[i >> 3] & ~mask);
+        bm[i >> 3] = static_cast<u8>(bm[i >> 3] & ~mask);
 }
 
-inline uint8_t free_area_id_locked()
+inline u8 free_area_id_locked()
 {
-    for (uint32_t i = 0; i < SWAP_MAX_STORAGES; ++i) {
+    for (u32 i = 0; i < SWAP_MAX_STORAGES; ++i) {
         if (global_swap_storages[i] == nullptr)
-            return static_cast<uint8_t>(i);
+            return static_cast<u8>(i);
     }
     return 0xFF;
 }
@@ -158,7 +158,7 @@ int prepare_slot0_header(const ummu::swap_detail::interval_desc_t& first)
         kSlotBytes, BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, &page);
     if (arc < 0 || page == 0) return -ENOMEM;
 
-    uint8_t* buf = reinterpret_cast<uint8_t*>(
+    u8* buf = reinterpret_cast<u8*>(
         static_cast<uintptr_t>(PHYACC_VA(page)));
     kblk::pbuf_t pbuf{page, kSlotBytes};
 
@@ -195,30 +195,30 @@ done:
  * 全部一次性堆分配，不进入 storage io_pool；不改变回收热路径零分配前提。 */
 struct swapoff_plan_item {
     swap_bio bio{};
-    uint64_t tree_off = 0;   /* chunk 在 content_tree.pages 中的起始字节偏移 */
-    uint64_t slots = 0;      /* 1ull << order */
-    uint8_t  stage = 0;      /* 0=empty 1=latched 2=frames_ready 3=io_done 4=committed */
+    u64 tree_off = 0;   /* chunk 在 content_tree.pages 中的起始字节偏移 */
+    u64 slots = 0;      /* 1ull << order */
+    u8  stage = 0;      /* 0=empty 1=latched 2=frames_ready 3=io_done 4=committed */
 };
 
 struct swapoff_batch_ctx {
-    uint64_t*   raw_words = nullptr; /* 私有 bio 原始存储（uint64_t 数组） */
+    u64*   raw_words = nullptr; /* 私有 bio 原始存储（u64 数组） */
     kblk::bio*  raw_bios = nullptr;  /* 指向 raw_words 的 bio 存储视图 */
     kblk::bio** bio_ptrs = nullptr;  /* 单批 bio 指针表 */
-    uint32_t    bio_cap = 0;         /* 单批最大 bio 数 */
+    u32    bio_cap = 0;         /* 单批最大 bio 数 */
 };
 
-constexpr uint32_t kSwapoffDrainMaxAttempts = 200000;
-constexpr uint32_t kSwapoffMaxStablePasses = 8;
-constexpr uint32_t kSwapoffBatchTargetBios = 64;
-constexpr uint32_t kSwapoffFpaBusyRetries = 8;
-constexpr uint64_t kSwapoffFreeMarginBytes = 1ull << 20;
+constexpr u32 kSwapoffDrainMaxAttempts = 200000;
+constexpr u32 kSwapoffMaxStablePasses = 8;
+constexpr u32 kSwapoffBatchTargetBios = 64;
+constexpr u32 kSwapoffFpaBusyRetries = 8;
+constexpr u64 kSwapoffFreeMarginBytes = 1ull << 20;
 
 /* swapoff Phase1/Phase2 元数据分配：必须是可失败返回 nullptr 的非 panic 路径。
  *   · 内核：直接走 __wrapped_heap_alloc（kpoolmemmgr 失败返负 errno，不 panic；
  *     全局 operator new 在 OOM 时 panic，无法支撑 -ENOMEM 回滚契约）；
  *   · 宿主测试：直接标量 ::operator new(bytes)（测试替换全局 operator new
  *     注入 nullptr），配对 ::operator delete。 */
-void* swapoff_meta_alloc(uint64_t bytes)
+void* swapoff_meta_alloc(u64 bytes)
 {
     if (bytes == 0) return nullptr;
 #ifdef KERNEL_MODE
@@ -266,12 +266,12 @@ swap_storage_t::~swap_storage_t()
 int swap_storage_t::build_alloc_engine()
 {
     if (pages_count_ == 0) return -EINVAL;
-    const uint8_t m = ummu::swap_detail::calc_model_order(pages_count_);
+    const u8 m = ummu::swap_detail::calc_model_order(pages_count_);
     if (m >= 63) return -EINVAL;
-    const uint64_t words = ummu::swap_detail::alloc_bitmap_words(m);
+    const u64 words = ummu::swap_detail::alloc_bitmap_words(m);
     if (words == 0) return -EINVAL;
 
-    uint64_t* bm = new uint64_t[words];
+    u64* bm = new u64[words];
     if (bm == nullptr) return -ENOMEM;
     if (!ummu::swap_detail::init_alloc_bitmap(bm, words, m, pages_count_)) {
         delete[] bm;
@@ -286,7 +286,7 @@ int swap_storage_t::build_alloc_engine()
         return -EIO;
     }
 
-    alloc_engine.bitmap = reinterpret_cast<uint8_t*>(bm);
+    alloc_engine.bitmap = reinterpret_cast<u8*>(bm);
     alloc_engine.model_order = m;
     alloc_engine.usable_lo = 1; /* 逻辑槽 0 保留 */
     alloc_engine.usable_hi = pages_count_;
@@ -296,7 +296,7 @@ int swap_storage_t::build_alloc_engine()
 void swap_storage_t::destroy_alloc_engine()
 {
     if (alloc_engine.bitmap != nullptr) {
-        delete[] reinterpret_cast<uint64_t*>(alloc_engine.bitmap);
+        delete[] reinterpret_cast<u64*>(alloc_engine.bitmap);
         alloc_engine.bitmap = nullptr;
     }
     alloc_engine.fnd = BCB_fnd_V5{};
@@ -305,7 +305,7 @@ void swap_storage_t::destroy_alloc_engine()
     alloc_engine.usable_hi = 0;
 }
 
-int swap_storage_t::alloc_slot(uint8_t order, uint64_t* out_base_slot)
+int swap_storage_t::alloc_slot(u8 order, u64* out_base_slot)
 {
     /* 调用方持 storage.lock；free_slots_ 与分配器同临界区更新。 */
     const int rc = ummu::swap_detail::alloc_slot(alloc_engine.fnd,
@@ -314,7 +314,7 @@ int swap_storage_t::alloc_slot(uint8_t order, uint64_t* out_base_slot)
                                                  alloc_engine.usable_hi,
                                                  order, out_base_slot);
     if (rc != 0) return rc;
-    const uint64_t slots = 1ull << order;
+    const u64 slots = 1ull << order;
     if (free_slots_ < slots) {
         (void)ummu::swap_detail::free_slot(alloc_engine.fnd,
                                            alloc_engine.model_order,
@@ -329,7 +329,7 @@ int swap_storage_t::alloc_slot(uint8_t order, uint64_t* out_base_slot)
     return 0;
 }
 
-int swap_storage_t::free_slot(uint8_t order, uint64_t base_slot)
+int swap_storage_t::free_slot(u8 order, u64 base_slot)
 {
     const int rc = ummu::swap_detail::free_slot(alloc_engine.fnd,
                                                 alloc_engine.model_order,
@@ -343,7 +343,7 @@ int swap_storage_t::free_slot(uint8_t order, uint64_t base_slot)
 }
 
 /* 0.2.3 阶段 4：统一释放分派（SWAPPED 记录）归还槽。调用方不得持本锁。 */
-int swap_storage_t::release_swapped_slot(uint8_t order, uint64_t base_slot)
+int swap_storage_t::release_swapped_slot(u8 order, u64 base_slot)
 {
     spinlock_interrupt_about_guard g(lock);
     if (!active_) return -EINVAL;
@@ -356,8 +356,8 @@ int swap_storage_t::release_swapped_slot(uint8_t order, uint64_t base_slot)
 
 /* chunk_release.cpp 的弱桥接目标：先 global 查表（叶锁）→ 放锁 → storage
  * lock 归还；两把叶锁不嵌套，也不与 host.lock 嵌套。 */
-extern "C" int swap_engine_release_slot_for_area(uint8_t area_id, uint8_t order,
-                                                 uint64_t base_slot)
+extern "C" int swap_engine_release_slot_for_area(u8 area_id, u8 order,
+                                                 u64 base_slot)
 {
     if (area_id >= SWAP_MAX_STORAGES) return -EINVAL;
     swap_storage_t* st = swap_storage_lookup_access::pin(area_id);
@@ -396,23 +396,23 @@ int swap_storage_t::reconcile(swap_storage_reconcile* out)
     out->swap_out_pages = swap_out_pages_;
     out->inflight = inflight_count_;
 
-    uint64_t calc = 0;
-    const uint8_t max_ord = alloc_engine.fnd.get_max_order();
-    for (uint8_t o = 0; o <= max_ord && o < 65; ++o) {
+    u64 calc = 0;
+    const u8 max_ord = alloc_engine.fnd.get_max_order();
+    for (u8 o = 0; o <= max_ord && o < 65; ++o) {
         calc += alloc_engine.fnd.get_free_count(o) << o;
     }
     out->bcb_free_slots = calc;
     out->bcb_valid = (alloc_engine.fnd.btree_validation() == 0);
 
-    uint64_t used_pool = 0;
+    u64 used_pool = 0;
     if (io_pool.slot_bitmap != nullptr) {
-        for (uint32_t i = 0; i < io_pool.bio_pool_size; ++i) {
+        for (u32 i = 0; i < io_pool.bio_pool_size; ++i) {
             if (pool_bit_get(io_pool.slot_bitmap, i)) ++used_pool;
         }
     }
     out->io_pool_used = used_pool;
 
-    const uint64_t used_slots =
+    const u64 used_slots =
         out->usable_slots >= out->free_slots
             ? out->usable_slots - out->free_slots : 0;
     bool ok = out->bcb_valid && (out->free_slots == out->bcb_free_slots) &&
@@ -430,11 +430,11 @@ int swap_global_reconcile(swap_reconcile_result* out)
     *out = swap_reconcile_result{};
 
     swap_storage_t* ptrs[SWAP_MAX_STORAGES] = {};
-    const uint32_t total = swap_storage_lookup_access::pin_all(ptrs);
+    const u32 total = swap_storage_lookup_access::pin_all(ptrs);
 
     bool all_slot_ok = true;
     bool all_bcb_ok = true;
-    for (uint32_t i = 0; i < total; ++i) {
+    for (u32 i = 0; i < total; ++i) {
         swap_storage_reconcile sr{};
         const int rc = ptrs[i]->reconcile(&sr);
         swap_storage_lookup_access::unpin(ptrs[i]);
@@ -475,23 +475,23 @@ int swap_global_reconcile(swap_reconcile_result* out)
     return out->ok ? 0 : -EIO;
 }
 
-int swap_global_status_snapshot(swap_storage_status_t* out, uint32_t cap,
-                                uint32_t* out_count)
+int swap_global_status_snapshot(swap_storage_status_t* out, u32 cap,
+                                u32* out_count)
 {
     if (out == nullptr || out_count == nullptr || cap == 0) return -EINVAL;
     *out_count = 0;
 
     swap_storage_t* ptrs[SWAP_MAX_STORAGES] = {};
-    const uint32_t total = swap_storage_lookup_access::pin_all(ptrs);
+    const u32 total = swap_storage_lookup_access::pin_all(ptrs);
 
-    uint32_t written = 0;
-    for (uint32_t i = 0; i < total; ++i) {
+    u32 written = 0;
+    for (u32 i = 0; i < total; ++i) {
         swap_storage_status_t st{};
         ptrs[i]->status_snapshot(&st);
         swap_storage_lookup_access::unpin(ptrs[i]);
         if (!st.active) continue;
         if (written >= cap) {
-            for (uint32_t j = i + 1; j < total; ++j)
+            for (u32 j = i + 1; j < total; ++j)
                 swap_storage_lookup_access::unpin(ptrs[j]);
             *out_count = written;
             return -ENOSPC;
@@ -502,10 +502,10 @@ int swap_global_status_snapshot(swap_storage_status_t* out, uint32_t cap,
     return 0;
 }
 
-int swap_storage_t::resolve_interval(uint64_t slot,
+int swap_storage_t::resolve_interval(u64 slot,
                                      kblk::block_device** out_blk,
-                                     uint64_t* out_lba,
-                                     uint64_t* out_max_lba)
+                                     u64* out_lba,
+                                     u64* out_max_lba)
 {
     return ummu::swap_detail::resolve_slot(intervals, intervals_count, slot,
                                            out_blk, out_lba, out_max_lba);
@@ -515,12 +515,12 @@ int swap_storage_t::resolve_interval(uint64_t slot,
 
 int swap_storage_t::init_io_pool()
 {
-    const uint32_t n = io_pool.bio_pool_size;
+    const u32 n = io_pool.bio_pool_size;
     if (n == 0) return -EINVAL;
 
-    const uint64_t bytes = static_cast<uint64_t>(n) * sizeof(kblk::bio);
-    const uint64_t words = (bytes + 7ull) >> 3;
-    uint64_t* raw = new uint64_t[words];
+    const u64 bytes = static_cast<u64>(n) * sizeof(kblk::bio);
+    const u64 words = (bytes + 7ull) >> 3;
+    u64* raw = new u64[words];
     if (raw == nullptr) return -ENOMEM;
 
     kblk::bio** ptrs = new kblk::bio*[n];
@@ -528,8 +528,8 @@ int swap_storage_t::init_io_pool()
         delete[] raw;
         return -ENOMEM;
     }
-    const uint64_t bm_bytes = pool_words_for_slots(n);
-    uint8_t* bm = new uint8_t[bm_bytes];
+    const u64 bm_bytes = pool_words_for_slots(n);
+    u8* bm = new u8[bm_bytes];
     if (bm == nullptr) {
         delete[] ptrs;
         delete[] raw;
@@ -540,7 +540,7 @@ int swap_storage_t::init_io_pool()
     io_pool.bio_pool = reinterpret_cast<kblk::bio*>(raw);
     io_pool.bio_ptrs_pool = ptrs;
     io_pool.slot_bitmap = bm;
-    for (uint32_t i = 0; i < n; ++i)
+    for (u32 i = 0; i < n; ++i)
         io_pool.bio_ptrs_pool[i] = &io_pool.bio_pool[i];
     return 0;
 }
@@ -548,7 +548,7 @@ int swap_storage_t::init_io_pool()
 void swap_storage_t::destroy_io_pool()
 {
     if (io_pool.bio_pool != nullptr) {
-        delete[] reinterpret_cast<uint64_t*>(io_pool.bio_pool);
+        delete[] reinterpret_cast<u64*>(io_pool.bio_pool);
         io_pool.bio_pool = nullptr;
     }
     if (io_pool.bio_ptrs_pool != nullptr) {
@@ -568,20 +568,20 @@ void* swap_storage_t::acquire_io_slot(swap_bio* bio)
     if (bio == nullptr || io_pool.slot_bitmap == nullptr ||
         io_pool.bio_ptrs_pool == nullptr || io_pool.bio_pool == nullptr)
         return nullptr;
-    const uint64_t need = bio->bio_count;
-    const uint64_t cap = io_pool.bio_pool_size;
+    const u64 need = bio->bio_count;
+    const u64 cap = io_pool.bio_pool_size;
     if (need == 0 || need > cap) return nullptr;
 
-    for (uint64_t start = 0; start + need <= cap; ++start) {
+    for (u64 start = 0; start + need <= cap; ++start) {
         bool free = true;
-        for (uint64_t k = 0; k < need; ++k) {
+        for (u64 k = 0; k < need; ++k) {
             if (pool_bit_get(io_pool.slot_bitmap, start + k)) {
                 free = false;
                 break;
             }
         }
         if (!free) continue;
-        for (uint64_t k = 0; k < need; ++k)
+        for (u64 k = 0; k < need; ++k)
             pool_bit_set(io_pool.slot_bitmap, start + k, true);
         bio->bios = &io_pool.bio_ptrs_pool[start];
         const uintptr_t tok =
@@ -598,11 +598,11 @@ void swap_storage_t::release_io_slot(void* slot)
 {
     if (slot == nullptr || io_pool.slot_bitmap == nullptr) return;
     const uintptr_t tok = reinterpret_cast<uintptr_t>(slot);
-    const uint64_t start = static_cast<uint64_t>(tok >> 32);
-    const uint64_t count = static_cast<uint64_t>(tok & 0xFFFFFFFFull);
-    const uint64_t cap = io_pool.bio_pool_size;
+    const u64 start = static_cast<u64>(tok >> 32);
+    const u64 count = static_cast<u64>(tok & 0xFFFFFFFFull);
+    const u64 cap = io_pool.bio_pool_size;
     if (count == 0 || start > cap || count > cap - start) return;
-    for (uint64_t k = 0; k < count; ++k)
+    for (u64 k = 0; k < count; ++k)
         pool_bit_set(io_pool.slot_bitmap, start + k, false);
 }
 
@@ -610,7 +610,7 @@ void swap_storage_t::destroy_bios_(swap_bio* bio)
 {
     if (bio == nullptr) return;
     if (bio->bios != nullptr) {
-        for (uint32_t i = 0; i < bio->bio_count; ++i) {
+        for (u32 i = 0; i < bio->bio_count; ++i) {
             if (bio->bios[i] != nullptr)
                 bio->bios[i]->~bio();
         }
@@ -642,7 +642,7 @@ int swap_storage_t::submit_all_(swap_bio* bio)
 
     const kblk::op op = (bio->dir == swap_bio_dir::out) ? kblk::op::write
                                                         : kblk::op::read;
-    uint32_t built = 0;
+    u32 built = 0;
     for (;;) {
         if (built >= bio->bio_count) break;
         ummu::swap_detail::bio_segment_t seg{};
@@ -666,7 +666,7 @@ int swap_storage_t::submit_all_(swap_bio* bio)
     }
 
     bio->submitted = 0;
-    for (uint32_t i = 0; i < bio->bio_count; ++i) {
+    for (u32 i = 0; i < bio->bio_count; ++i) {
         const kblk::status st = bio->bios[i]->submit();
         if (st == kblk::status::ok) {
             ++bio->submitted;
@@ -674,7 +674,7 @@ int swap_storage_t::submit_all_(swap_bio* bio)
         }
         /* 排干：当前失败 bio 可能仍有已投出的片；之前已提交的也全部 wait。 */
         (void)bio->bios[i]->wait();
-        for (uint32_t j = 0; j < i; ++j)
+        for (u32 j = 0; j < i; ++j)
             (void)bio->bios[j]->wait();
         return kblk_errno(st);
     }
@@ -685,7 +685,7 @@ int swap_storage_t::wait_all_(swap_bio* bio)
 {
     if (bio == nullptr || bio->bios == nullptr) return -EINVAL;
     int first = 0;
-    for (uint32_t i = 0; i < bio->bio_count; ++i) {
+    for (u32 i = 0; i < bio->bio_count; ++i) {
         const kblk::status st = bio->bios[i]->wait();
         if (st != kblk::status::ok && first == 0)
             first = kblk_errno(st);
@@ -697,7 +697,7 @@ int swap_storage_t::wait_all_(swap_bio* bio)
 /* ── swapon ──────────────────────────────────────────────────────────── */
 
 int swap_storage_t::swapon(const Ktemplats::list_doubly<swap_interval_t>& swap_intervals,
-                           uint32_t bio_pool_size)
+                           u32 bio_pool_size)
 {
     if (bio_pool_size == 0) return -EINVAL;
     {
@@ -708,7 +708,7 @@ int swap_storage_t::swapon(const Ktemplats::list_doubly<swap_interval_t>& swap_i
     /* list_doubly 仅提供非 const begin/end；这里只做只读遍历。 */
     Ktemplats::list_doubly<swap_interval_t>& l =
         const_cast<Ktemplats::list_doubly<swap_interval_t>&>(swap_intervals);
-    uint32_t n = 0;
+    u32 n = 0;
     for (auto it = l.begin(); it != l.end(); ++it) {
         if (n == 0xFFFFFFFFu) return -EINVAL;
         ++n;
@@ -718,7 +718,7 @@ int swap_storage_t::swapon(const Ktemplats::list_doubly<swap_interval_t>& swap_i
     ummu::swap_detail::interval_desc_t* ivs =
         new ummu::swap_detail::interval_desc_t[n];
     if (ivs == nullptr) return -ENOMEM;
-    uint32_t i = 0;
+    u32 i = 0;
     int rc = 0;
     for (auto it = l.begin(); it != l.end(); ++it, ++i) {
         rc = ummu::swap_detail::validate_interval(
@@ -730,7 +730,7 @@ int swap_storage_t::swapon(const Ktemplats::list_doubly<swap_interval_t>& swap_i
     }
 
     ummu::swap_detail::sort_intervals(ivs, n);
-    uint64_t total_pages = 0;
+    u64 total_pages = 0;
     rc = ummu::swap_detail::finalize_intervals(ivs, n, &total_pages);
     if (rc != 0) {
         delete[] ivs;
@@ -755,7 +755,7 @@ int swap_storage_t::swapon(const Ktemplats::list_doubly<swap_interval_t>& swap_i
     io_pool.bio_pool_size = bio_pool_size;
 
     auto cleanup_partial = [this]() {
-        for (uint32_t k = 0; k < registered_windows_; ++k) {
+        for (u32 k = 0; k < registered_windows_; ++k) {
             if (intervals != nullptr && window_regs != nullptr &&
                 intervals[k].blk != nullptr &&
                 intervals[k].blk->disk() != nullptr) {
@@ -787,7 +787,7 @@ int swap_storage_t::swapon(const Ktemplats::list_doubly<swap_interval_t>& swap_i
         cleanup_partial();
         return -ENOMEM;
     }
-    for (uint32_t k = 0; k < n; ++k) {
+    for (u32 k = 0; k < n; ++k) {
         window_regs[k].start_lba = intervals[k].disk_start_lba;
         window_regs[k].nr_lbas = intervals[k].disk_nr_lbas;
         window_regs[k].kind = kblk::gendisk_window_kind::swap;
@@ -806,7 +806,7 @@ int swap_storage_t::swapon(const Ktemplats::list_doubly<swap_interval_t>& swap_i
     }
 
     /* 先对全部 interval 做一次无插入的重叠预检（含已有 claim 与输入间冲突）。 */
-    for (uint32_t k = 0; k < n; ++k) {
+    for (u32 k = 0; k < n; ++k) {
         kblk::gendisk* disk = intervals[k].blk->disk();
         rc = disk->window_check(window_regs[k].start_lba,
                                 window_regs[k].nr_lbas);
@@ -816,7 +816,7 @@ int swap_storage_t::swapon(const Ktemplats::list_doubly<swap_interval_t>& swap_i
         }
     }
     /* 原子登记：任一失败撤销已登记项。 */
-    for (uint32_t k = 0; k < n; ++k) {
+    for (u32 k = 0; k < n; ++k) {
         kblk::gendisk* disk = intervals[k].blk->disk();
         rc = disk->window_register(window_regs[k]);
         if (rc != 0) {
@@ -829,7 +829,7 @@ int swap_storage_t::swapon(const Ktemplats::list_doubly<swap_interval_t>& swap_i
     /* 分配 area_id 并发布；并发抢同一个 id 时重试有限次。 */
     bool published = false;
     for (int tries = 0; tries < 4 && !published; ++tries) {
-        uint8_t id = 0xFF;
+        u8 id = 0xFF;
         {
             spinlock_interrupt_about_guard g(global_swap_storages_lock);
             id = free_area_id_locked();
@@ -889,17 +889,17 @@ int swap_storage_t::swapoff()
     swapoff_plan_item* plan = nullptr;
     content_host_t** held = nullptr;
     swapoff_batch_ctx batch{};
-    uint32_t count = 0;
-    uint32_t held_count = 0;
-    uint32_t plan_cap = 0;
-    uint64_t snapshot = 0;
-    uint8_t area = 0xFF;
-    uint64_t total_pages = 0;
-    uint64_t usable = 0;
+    u32 count = 0;
+    u32 held_count = 0;
+    u32 plan_cap = 0;
+    u64 snapshot = 0;
+    u8 area = 0xFF;
+    u64 total_pages = 0;
+    u64 usable = 0;
 
     auto free_meta = [&]() {
         if (plan != nullptr) {
-            for (uint32_t i = 0; i < plan_cap; ++i)
+            for (u32 i = 0; i < plan_cap; ++i)
                 plan[i].~swapoff_plan_item();
         }
         swapoff_meta_free(plan);
@@ -916,20 +916,20 @@ int swap_storage_t::swapoff()
     };
 
     auto wake_live_excluding = [&](content_host_t* const* exclude,
-                                   uint32_t exclude_count) {
+                                   u32 exclude_count) {
         ummu_tree_cursor cur{};
         ummu_tree_cursor_reset(&cur);
         for (;;) {
             content_host_t* hs[8];
-            uint32_t n = 0;
+            u32 n = 0;
             bool done = false;
             const int src = ummu_tree_registry_scan(&cur, hs, 8, &n, &done);
             if (src < 0) break;
-            for (uint32_t i = 0; i < n; ++i) {
+            for (u32 i = 0; i < n; ++i) {
                 content_host_t* h = hs[i];
                 bool skip = false;
                 if (exclude != nullptr) {
-                    for (uint32_t k = 0; k < exclude_count; ++k) {
+                    for (u32 k = 0; k < exclude_count; ++k) {
                         if (exclude[k] == h) { skip = true; break; }
                     }
                 }
@@ -945,7 +945,7 @@ int swap_storage_t::swapoff()
      * → 逆序释放未提交换入帧 → 归还 held 引用 → 释放 plan/held/batch。
      * stage==4 的已提交项（理论不可达）不释放帧。 */
     auto rollback_all = [&](bool collection_complete) {
-        for (uint32_t i = 0; i < count; ++i) {
+        for (u32 i = 0; i < count; ++i) {
             swapoff_plan_item& it = plan[i];
             if (it.stage >= 1 && it.stage < 4 && it.bio.c != nullptr &&
                 it.bio.host != nullptr) {
@@ -961,11 +961,11 @@ int swap_storage_t::swapoff()
             spinlock_interrupt_about_guard g(lock);
             swapoff_in_progress = false;
         }
-        for (uint32_t i = 0; i < held_count; ++i)
+        for (u32 i = 0; i < held_count; ++i)
             content_page_wake_all(content_host_tree(held[i]));
         if (!collection_complete)
             wake_live_excluding(held, held_count);
-        for (int32_t i = static_cast<int32_t>(count) - 1; i >= 0; --i) {
+        for (i32 i = static_cast<i32>(count) - 1; i >= 0; --i) {
             swapoff_plan_item& it = plan[i];
             if (it.stage >= 2 && it.stage < 4 && it.bio.paddr != 0) {
                 (void)FreePagesAllocator::free(it.bio.paddr,
@@ -974,7 +974,7 @@ int swap_storage_t::swapoff()
                 it.bio.paddr = 0;
             }
         }
-        for (uint32_t i = 0; i < held_count; ++i) {
+        for (u32 i = 0; i < held_count; ++i) {
             (void)ummu_host_put(held[i]);
             held[i] = nullptr;
         }
@@ -993,22 +993,22 @@ int swap_storage_t::swapoff()
         out->swap_out_pages = swap_out_pages_;
         out->inflight = inflight_count_;
 
-        uint64_t calc = 0;
-        const uint8_t max_ord = alloc_engine.fnd.get_max_order();
-        for (uint8_t o = 0; o <= max_ord && o < 65; ++o)
+        u64 calc = 0;
+        const u8 max_ord = alloc_engine.fnd.get_max_order();
+        for (u8 o = 0; o <= max_ord && o < 65; ++o)
             calc += alloc_engine.fnd.get_free_count(o) << o;
         out->bcb_free_slots = calc;
         out->bcb_valid = (alloc_engine.fnd.btree_validation() == 0);
 
-        uint64_t used_pool = 0;
+        u64 used_pool = 0;
         if (io_pool.slot_bitmap != nullptr) {
-            for (uint32_t i = 0; i < io_pool.bio_pool_size; ++i) {
+            for (u32 i = 0; i < io_pool.bio_pool_size; ++i) {
                 if (pool_bit_get(io_pool.slot_bitmap, i)) ++used_pool;
             }
         }
         out->io_pool_used = used_pool;
 
-        const uint64_t used_slots =
+        const u64 used_slots =
             out->usable_slots >= out->free_slots
                 ? out->usable_slots - out->free_slots : 0;
         bool ok = out->bcb_valid && (out->free_slots == out->bcb_free_slots) &&
@@ -1030,8 +1030,8 @@ int swap_storage_t::swapoff()
         usable = pages_count_ > 0 ? pages_count_ - 1 : 0;
     }
 
-    for (uint32_t i = 0;; ++i) {
-        uint32_t inflight = 0;
+    for (u32 i = 0;; ++i) {
+        u32 inflight = 0;
         {
             spinlock_interrupt_about_guard g(lock);
             inflight = inflight_count_;
@@ -1054,12 +1054,12 @@ int swap_storage_t::swapoff()
             rollback_all(false);
             return -EBUSY;
         }
-        const uint32_t cap = static_cast<uint32_t>(snapshot);
+        const u32 cap = static_cast<u32>(snapshot);
         void* const plan_raw = swapoff_meta_alloc(
-            static_cast<uint64_t>(cap) * sizeof(swapoff_plan_item));
+            static_cast<u64>(cap) * sizeof(swapoff_plan_item));
         void* const held_raw =
             plan_raw != nullptr
-                ? swapoff_meta_alloc(static_cast<uint64_t>(cap) *
+                ? swapoff_meta_alloc(static_cast<u64>(cap) *
                                      sizeof(content_host_t*))
                 : nullptr;
         if (plan_raw == nullptr || held_raw == nullptr) {
@@ -1070,43 +1070,43 @@ int swap_storage_t::swapoff()
         }
         plan = static_cast<swapoff_plan_item*>(plan_raw);
         plan_cap = cap;
-        for (uint32_t i = 0; i < cap; ++i)
+        for (u32 i = 0; i < cap; ++i)
             new (&plan[i]) swapoff_plan_item();
         held = static_cast<content_host_t**>(held_raw);
-        for (uint32_t i = 0; i < cap; ++i)
+        for (u32 i = 0; i < cap; ++i)
             held[i] = nullptr;
     }
 
     auto plan_contains = [&](const chunk* c) -> bool {
-        for (uint32_t i = 0; i < count; ++i) {
+        for (u32 i = 0; i < count; ++i) {
             if (plan[i].bio.c == c) return true;
         }
         return false;
     };
 
     bool stable = false;
-    for (uint32_t pass = 0; pass < kSwapoffMaxStablePasses; ++pass) {
-        uint32_t added = 0;
+    for (u32 pass = 0; pass < kSwapoffMaxStablePasses; ++pass) {
+        u32 added = 0;
         bool pending_busy = false;
         int plan_error = 0;
         ummu_tree_cursor cur{};
         ummu_tree_cursor_reset(&cur);
         for (;;) {
             content_host_t* hosts[8];
-            uint32_t n = 0;
+            u32 n = 0;
             bool done = false;
             const int src = ummu_tree_registry_scan(&cur, hosts, 8, &n, &done);
             if (src < 0) {
                 plan_error = -EIO;
                 break;
             }
-            for (uint32_t i = 0; i < n; ++i) {
+            for (u32 i = 0; i < n; ++i) {
                 content_host_t* h = hosts[i];
                 bool took_any = false;
                 if (plan_error == 0) {
                     content_tree* tree = content_host_tree(h);
                     spinlock_interrupt_about_guard g(h->lock);
-                    tree->pages.for_each([&](uint64_t off, chunk& c) -> bool {
+                    tree->pages.for_each([&](u64 off, chunk& c) -> bool {
                         if (c.state() != ummu::chunk_state::swapped) return true;
                         if (swap_decode_area(c.real_address) != area) return true;
                         if (plan_contains(&c)) return true;
@@ -1120,13 +1120,13 @@ int swap_storage_t::swapoff()
                             plan_error = -EBUSY;
                             return false;
                         }
-                        const uint8_t ord = c.order();
+                        const u8 ord = c.order();
                         if (!valid_order(ord) || c.real_address == 0) {
                             plan_error = -EIO;
                             return false;
                         }
-                        const uint64_t base = swap_decode_base_slot(c.real_address);
-                        const uint64_t slots = 1ull << ord;
+                        const u64 base = swap_decode_base_slot(c.real_address);
+                        const u64 slots = 1ull << ord;
                         if (base == 0 || base > total_pages ||
                             slots > total_pages - base ||
                             (base & (slots - 1)) != 0 ||
@@ -1134,7 +1134,7 @@ int swap_storage_t::swapoff()
                             plan_error = -EIO;
                             return false;
                         }
-                        uint32_t gen = 0;
+                        u32 gen = 0;
                         if (!chunk_dma_begin(&c, ummu::chunk_state::swapped,
                                              &gen)) {
                             pending_busy = true;
@@ -1166,7 +1166,7 @@ int swap_storage_t::swapoff()
                 }
                 if (took_any) {
                     bool dup = false;
-                    for (uint32_t k = 0; k < held_count; ++k) {
+                    for (u32 k = 0; k < held_count; ++k) {
                         if (held[k] == h) { dup = true; break; }
                     }
                     if (!dup) held[held_count++] = h;
@@ -1175,7 +1175,7 @@ int swap_storage_t::swapoff()
                     (void)ummu_host_put(h);
                 }
                 if (plan_error != 0) {
-                    for (uint32_t k = i + 1; k < n; ++k)
+                    for (u32 k = i + 1; k < n; ++k)
                         (void)ummu_host_put(hosts[k]);
                     break;
                 }
@@ -1211,8 +1211,8 @@ int swap_storage_t::swapoff()
     }
 
     /* 计数/槽账/BCB 对账 */
-    uint64_t plan_slots = 0;
-    for (uint32_t i = 0; i < count; ++i) {
+    u64 plan_slots = 0;
+    for (u32 i = 0; i < count; ++i) {
         if (plan_slots > UINT64_MAX - plan[i].slots) {
             rollback_all(true);
             return -EIO;
@@ -1242,23 +1242,23 @@ int swap_storage_t::swapoff()
 
     /* latch 建立后按 host 去重、锁外 IF=1 唤醒：让已在等待的 fault/释放
      * 重新检查 SWAPPED+kOnDma（序数法不丢唤醒；提交/回滚还会再次 wake）。 */
-    for (uint32_t i = 0; i < held_count; ++i)
+    for (u32 i = 0; i < held_count; ++i)
         content_page_wake_all(content_host_tree(held[i]));
 
     /* ── Phase 2：预算 / early reject / order 降序 / 私有 batch 存储 ── */
     if (count > 0) {
-        uint64_t need_bytes = 0;
-        uint32_t max_bio = 0;
+        u64 need_bytes = 0;
+        u32 max_bio = 0;
         int prep_rc = 0;
-        for (uint32_t i = 0; i < count; ++i) {
+        for (u32 i = 0; i < count; ++i) {
             swapoff_plan_item& it = plan[i];
-            const uint64_t bytes = order_bytes(it.bio.order);
+            const u64 bytes = order_bytes(it.bio.order);
             if (need_bytes > UINT64_MAX - bytes) {
                 prep_rc = -ENOMEM;
                 break;
             }
             need_bytes += bytes;
-            uint32_t nb = 0;
+            u32 nb = 0;
             const int crc = ummu::swap_detail::count_bios(
                 intervals, intervals_count, it.bio.base_slot, it.bio.order, &nb);
             if (crc != 0 || nb == 0) {
@@ -1272,7 +1272,7 @@ int swap_storage_t::swapoff()
             rollback_all(true);
             return prep_rc;
         }
-        uint64_t required = need_bytes;
+        u64 required = need_bytes;
         if (required > UINT64_MAX - kSwapoffFreeMarginBytes)
             required = UINT64_MAX;
         else
@@ -1285,15 +1285,15 @@ int swap_storage_t::swapoff()
         /* 原地 heapsort（min-heap + 尾部提取）：按 order 降序（O(n log n)，
          * 零额外分配）。min-heap 每次把最小 order 换到尾部，最终 plan[0]
          * 为最大 order（order3 → order0）。 */
-        auto swap_item = [&](uint32_t a, uint32_t b) {
+        auto swap_item = [&](u32 a, u32 b) {
             if (a == b) return;
             swapoff_plan_item tmp = plan[a];
             plan[a] = plan[b];
             plan[b] = tmp;
         };
-        auto sift_down = [&](uint32_t root, uint32_t end) {
+        auto sift_down = [&](u32 root, u32 end) {
             for (;;) {
-                uint32_t child = root * 2u + 1u;
+                u32 child = root * 2u + 1u;
                 if (child >= end) break;
                 if (child + 1u < end &&
                     plan[child].bio.order > plan[child + 1u].bio.order)
@@ -1303,29 +1303,29 @@ int swap_storage_t::swapoff()
                 root = child;
             }
         };
-        for (int32_t start = static_cast<int32_t>(count / 2) - 1;
+        for (i32 start = static_cast<i32>(count / 2) - 1;
              start >= 0; --start)
-            sift_down(static_cast<uint32_t>(start), count);
-        for (uint32_t end = count; end > 1; --end) {
+            sift_down(static_cast<u32>(start), count);
+        for (u32 end = count; end > 1; --end) {
             swap_item(0, end - 1);
             sift_down(0, end - 1);
         }
 
-        uint32_t batch_cap = max_bio > kSwapoffBatchTargetBios
+        u32 batch_cap = max_bio > kSwapoffBatchTargetBios
                                  ? max_bio : kSwapoffBatchTargetBios;
-        uint64_t raw_bytes =
-            static_cast<uint64_t>(batch_cap) * sizeof(kblk::bio);
+        u64 raw_bytes =
+            static_cast<u64>(batch_cap) * sizeof(kblk::bio);
         if (raw_bytes == 0 || raw_bytes > UINT64_MAX - 7ull) {
             rollback_all(true);
             return -ENOMEM;
         }
-        const uint64_t words = (raw_bytes + 7ull) >> 3;
+        const u64 words = (raw_bytes + 7ull) >> 3;
         batch.bio_cap = batch_cap;
         void* const raw_words_raw =
-            swapoff_meta_alloc(words * sizeof(uint64_t));
+            swapoff_meta_alloc(words * sizeof(u64));
         void* const bio_ptrs_raw =
             raw_words_raw != nullptr
-                ? swapoff_meta_alloc(static_cast<uint64_t>(batch_cap) *
+                ? swapoff_meta_alloc(static_cast<u64>(batch_cap) *
                                      sizeof(kblk::bio*))
                 : nullptr;
         if (raw_words_raw == nullptr || bio_ptrs_raw == nullptr) {
@@ -1334,19 +1334,19 @@ int swap_storage_t::swapoff()
             rollback_all(true);
             return -ENOMEM;
         }
-        batch.raw_words = static_cast<uint64_t*>(raw_words_raw);
+        batch.raw_words = static_cast<u64*>(raw_words_raw);
         batch.raw_bios = reinterpret_cast<kblk::bio*>(batch.raw_words);
         batch.bio_ptrs = static_cast<kblk::bio**>(bio_ptrs_raw);
-        for (uint32_t i = 0; i < batch_cap; ++i)
+        for (u32 i = 0; i < batch_cap; ++i)
             batch.bio_ptrs[i] = nullptr;
     }
 
     /* ── Phase 3：FPA exact 全量预分配（order 降序）────────────────── */
-    for (uint32_t i = 0; i < count; ++i) {
+    for (u32 i = 0; i < count; ++i) {
         swapoff_plan_item& it = plan[i];
-        const uint64_t bytes = order_bytes(it.bio.order);
+        const u64 bytes = order_bytes(it.bio.order);
         int arc = -EBUSY;
-        for (uint32_t t = 0; t < kSwapoffFpaBusyRetries; ++t) {
+        for (u32 t = 0; t < kSwapoffFpaBusyRetries; ++t) {
             phyaddr_t pa = 0;
             arc = FreePagesAllocator::alloc(bytes, BUDDY_ALLOC_EXACT,
                                             it.bio.page_state, &pa);
@@ -1368,10 +1368,10 @@ int swap_storage_t::swapoff()
 
     /* ── Phase 4：私有 batch bio 分批 submit/wait（不占 io_pool）───── */
     {
-        uint32_t idx = 0;
+        u32 idx = 0;
         while (idx < count) {
-            uint32_t b_end = idx;
-            uint32_t used_bios = 0;
+            u32 b_end = idx;
+            u32 used_bios = 0;
             while (b_end < count &&
                    used_bios + plan[b_end].bio.bio_count <= batch.bio_cap) {
                 used_bios += plan[b_end].bio.bio_count;
@@ -1382,13 +1382,13 @@ int swap_storage_t::swapoff()
                 return -EIO;
             }
 
-            uint32_t slot_cursor = 0;
-            uint32_t submitted_end = idx;
+            u32 slot_cursor = 0;
+            u32 submitted_end = idx;
             int first_err = 0;
-            for (uint32_t j = idx; j < b_end; ++j) {
+            for (u32 j = idx; j < b_end; ++j) {
                 swapoff_plan_item& it = plan[j];
-                const uint32_t orig_count = it.bio.bio_count;
-                for (uint32_t k = 0; k < orig_count; ++k)
+                const u32 orig_count = it.bio.bio_count;
+                for (u32 k = 0; k < orig_count; ++k)
                     batch.bio_ptrs[slot_cursor + k] =
                         &batch.raw_bios[slot_cursor + k];
                 it.bio.bios = &batch.bio_ptrs[slot_cursor];
@@ -1411,7 +1411,7 @@ int swap_storage_t::swapoff()
                 slot_cursor += orig_count;
             }
 
-            for (uint32_t j = idx; j < submitted_end; ++j) {
+            for (u32 j = idx; j < submitted_end; ++j) {
                 swapoff_plan_item& it = plan[j];
                 const int w = wait_all_(&it.bio);
                 destroy_bios_(&it.bio);
@@ -1442,10 +1442,10 @@ int swap_storage_t::swapoff()
         } else if (free_slots_ > usable || usable - free_slots_ != plan_slots) {
             pre_rc = -EIO;
         } else {
-            for (uint32_t i = 0; i < count; ++i) {
+            for (u32 i = 0; i < count; ++i) {
                 const swapoff_plan_item& it = plan[i];
-                const uint8_t ord = it.bio.order;
-                const uint64_t base = it.bio.base_slot;
+                const u8 ord = it.bio.order;
+                const u64 base = it.bio.base_slot;
                 if (ord > alloc_engine.model_order || base == 0 ||
                     base > pages_count_ || it.slots > pages_count_ - base ||
                     (base & (it.slots - 1)) != 0 ||
@@ -1464,7 +1464,7 @@ int swap_storage_t::swapoff()
         }
     }
     if (pre_rc == 0) {
-        for (uint32_t i = 0; i < count; ++i) {
+        for (u32 i = 0; i < count; ++i) {
             const swapoff_plan_item& it = plan[i];
             content_host_t* h = it.bio.host;
             chunk* c = it.bio.c;
@@ -1472,7 +1472,7 @@ int swap_storage_t::swapoff()
             {
                 spinlock_interrupt_about_guard g(h->lock);
                 content_tree* tree = content_host_tree(h);
-                uint64_t found_off = 0;
+                u64 found_off = 0;
                 chunk* found = tree->pages.find_with_key(it.tree_off,
                                                          &found_off);
                 if (found == c && found_off == it.tree_off &&
@@ -1497,7 +1497,7 @@ int swap_storage_t::swapoff()
     }
 
     int commit_rc = 0;
-    for (uint32_t i = 0; i < count; ++i) {
+    for (u32 i = 0; i < count; ++i) {
         swapoff_plan_item& it = plan[i];
         content_host_t* h = it.bio.host;
         chunk* c = it.bio.c;
@@ -1548,7 +1548,7 @@ int swap_storage_t::swapoff()
     }
 
     /* 提交成功后按 host 去重（held[] 已去重）、锁外 IF=1 唤醒等待者。 */
-    for (uint32_t i = 0; i < held_count; ++i)
+    for (u32 i = 0; i < held_count; ++i)
         content_page_wake_all(content_host_tree(held[i]));
 
     /* ── Phase 6：对账 + 摘表 + 等 lookup pin 归零 + 注销/释放 ─────── */
@@ -1570,9 +1570,9 @@ int swap_storage_t::swapoff()
             spinlock_interrupt_about_guard g(lock);
             swapoff_in_progress = false;
         }
-        for (uint32_t i = 0; i < held_count; ++i)
+        for (u32 i = 0; i < held_count; ++i)
             content_page_wake_all(content_host_tree(held[i]));
-        for (uint32_t i = 0; i < held_count; ++i) {
+        for (u32 i = 0; i < held_count; ++i) {
             (void)ummu_host_put(held[i]);
             held[i] = nullptr;
         }
@@ -1581,10 +1581,10 @@ int swap_storage_t::swapoff()
         return -EIO;
     }
 
-    const uint8_t id = area;
-    uint64_t off_usable = pages_count_ > 0 ? pages_count_ - 1 : 0;
-    uint64_t off_free = 0;
-    uint32_t iv_count = 0;
+    const u8 id = area;
+    u64 off_usable = pages_count_ > 0 ? pages_count_ - 1 : 0;
+    u64 off_free = 0;
+    u32 iv_count = 0;
     ummu::swap_detail::interval_desc_t* ivs = nullptr;
     kblk::gendisk_window_reg* wins = nullptr;
     {
@@ -1623,7 +1623,7 @@ int swap_storage_t::swapoff()
     }
 
     int urc = 0;
-    for (uint32_t k = 0; k < iv_count; ++k) {
+    for (u32 k = 0; k < iv_count; ++k) {
         if (ivs != nullptr && wins != nullptr && ivs[k].blk != nullptr &&
             ivs[k].blk->disk() != nullptr) {
             const int r = ivs[k].blk->disk()->window_unregister(wins[k]);
@@ -1631,7 +1631,7 @@ int swap_storage_t::swapoff()
         }
     }
 
-    for (uint32_t i = 0; i < held_count; ++i) {
+    for (u32 i = 0; i < held_count; ++i) {
         (void)ummu_host_put(held[i]);
         held[i] = nullptr;
     }
@@ -1666,8 +1666,8 @@ extern "C" int swap_engine_swapin_sync(chunk* c, content_host_t* h,
 {
     if (c == nullptr || h == nullptr) return -EINVAL;
 
-    uint8_t area = 0xFF;
-    uint8_t order = 0;
+    u8 area = 0xFF;
+    u8 order = 0;
     {
         spinlock_interrupt_about_guard g(h->lock);
         if (c->state() != ummu::chunk_state::swapped) return -EINVAL;
@@ -1697,7 +1697,7 @@ extern "C" int swap_engine_swapout_sync(chunk* c, content_host_t* h,
 {
     if (c == nullptr || h == nullptr) return -EINVAL;
 
-    uint8_t order = 0;
+    u8 order = 0;
     {
         spinlock_interrupt_about_guard g(h->lock);
         if (c->state() != ummu::chunk_state::resident) return -EINVAL;
@@ -1709,9 +1709,9 @@ extern "C" int swap_engine_swapout_sync(chunk* c, content_host_t* h,
     /* 全局表 pin 快照（叶锁内只增 ref），放锁后逐个查 storage.lock：
      * 跳过 swapoff 冻结项；单 area 全部冻结返回 -EBUSY。多 area 轮转留后继。 */
     swap_storage_t* cand[SWAP_MAX_STORAGES] = {};
-    const uint32_t ncand = swap_storage_lookup_access::pin_all(cand);
+    const u32 ncand = swap_storage_lookup_access::pin_all(cand);
     swap_storage_t* st = nullptr;
-    for (uint32_t i = 0; i < ncand; ++i) {
+    for (u32 i = 0; i < ncand; ++i) {
         if (st == nullptr &&
             swap_storage_lookup_access::active_unfrozen(cand[i])) {
             st = cand[i];
@@ -1737,7 +1737,7 @@ extern "C" int swap_engine_swapout_sync(chunk* c, content_host_t* h,
  * 失败路径保证清 latch + wake_all（含参数/查找失败），成功后引擎提交并唤醒。
  * chunk/base_slot 校验在 *_async_latched 内复核；本层不重复 begin。 */
 namespace {
-bool swap_force_clear_latch(chunk* c, content_host_t* h, uint32_t gen)
+bool swap_force_clear_latch(chunk* c, content_host_t* h, u32 gen)
 {
     if (c == nullptr || h == nullptr || gen == 0) return false;
     bool cleared = false;
@@ -1753,12 +1753,12 @@ bool swap_force_clear_latch(chunk* c, content_host_t* h, uint32_t gen)
 } // namespace
 
 extern "C" int swap_engine_swapin_latched_sync(chunk* c, content_host_t* h,
-                                               page_state_t ps, uint32_t gen)
+                                               page_state_t ps, u32 gen)
 {
     if (c == nullptr || h == nullptr || gen == 0) return -EINVAL;
 
-    uint8_t area = 0xFF;
-    uint8_t order = 0;
+    u8 area = 0xFF;
+    u8 order = 0;
     {
         spinlock_interrupt_about_guard g(h->lock);
         if (c->state() != ummu::chunk_state::swapped ||
@@ -1799,11 +1799,11 @@ extern "C" int swap_engine_swapin_latched_sync(chunk* c, content_host_t* h,
 }
 
 extern "C" int swap_engine_swapout_latched_sync(chunk* c, content_host_t* h,
-                                                page_state_t ps, uint32_t gen)
+                                                page_state_t ps, u32 gen)
 {
     if (c == nullptr || h == nullptr || gen == 0) return -EINVAL;
 
-    uint8_t order = 0;
+    u8 order = 0;
     {
         spinlock_interrupt_about_guard g(h->lock);
         if (c->state() != ummu::chunk_state::resident ||
@@ -1816,9 +1816,9 @@ extern "C" int swap_engine_swapout_latched_sync(chunk* c, content_host_t* h,
     }
 
     swap_storage_t* cand[SWAP_MAX_STORAGES] = {};
-    const uint32_t ncand = swap_storage_lookup_access::pin_all(cand);
+    const u32 ncand = swap_storage_lookup_access::pin_all(cand);
     swap_storage_t* st = nullptr;
-    for (uint32_t i = 0; i < ncand; ++i) {
+    for (u32 i = 0; i < ncand; ++i) {
         if (st == nullptr &&
             swap_storage_lookup_access::active_unfrozen(cand[i])) {
             st = cand[i];
@@ -1850,7 +1850,7 @@ extern "C" int swap_engine_swapout_latched_sync(chunk* c, content_host_t* h,
 }
 
 /* 0.2.3 swapoff 冻结查询桥（ummu.cpp 等待/故障路径弱声明；两把叶锁不嵌套）。 */
-extern "C" int swap_engine_area_swapping_off(uint8_t area_id, bool* out_swapping)
+extern "C" int swap_engine_area_swapping_off(u8 area_id, bool* out_swapping)
 {
     if (area_id >= SWAP_MAX_STORAGES || out_swapping == nullptr) return -EINVAL;
     *out_swapping = false;
@@ -1879,8 +1879,8 @@ int swap_storage_t::swapout_async(swap_bio* bio)
         if (swapoff_in_progress) return -EBUSY;
     }
 
-    uint32_t gen = 0;
-    uint64_t old_paddr = 0;
+    u32 gen = 0;
+    u64 old_paddr = 0;
     {
         spinlock_interrupt_about_guard g(h->lock);
         if (c->order() != bio->order) return -EINVAL;
@@ -1928,7 +1928,7 @@ int swap_storage_t::swapout_async_latched(swap_bio* bio)
         if (swapoff_in_progress) return -EBUSY;
     }
 
-    uint64_t old_paddr = 0;
+    u64 old_paddr = 0;
     {
         spinlock_interrupt_about_guard g(h->lock);
         if (c->order() != bio->order) return -EINVAL;
@@ -1961,8 +1961,8 @@ int swap_storage_t::swapout_launch_(swap_bio* bio)
 {
     chunk* c = bio->c;
     content_host_t* h = bio->host;
-    const uint32_t gen = bio->dma_gen;
-    uint64_t base_slot = 0;
+    const u32 gen = bio->dma_gen;
+    u64 base_slot = 0;
     int rc = 0;
     {
         spinlock_interrupt_about_guard g(lock);
@@ -1985,7 +1985,7 @@ int swap_storage_t::swapout_launch_(swap_bio* bio)
     }
     bio->base_slot = base_slot;
 
-    uint32_t bio_count = 0;
+    u32 bio_count = 0;
     rc = ummu::swap_detail::count_bios(intervals, intervals_count,
                                        base_slot, bio->order, &bio_count);
     if (rc != 0 || bio_count == 0 ||
@@ -2085,8 +2085,8 @@ int swap_storage_t::swapout_wait(swap_bio* bio)
         return wr;
     }
 
-    const uint64_t slots = 1ull << bio->order;
-    const uint64_t bytes = order_bytes(bio->order);
+    const u64 slots = 1ull << bio->order;
+    const u64 bytes = order_bytes(bio->order);
     /* 延迟提交（deferred commit）：全部 I/O 成功后才在 host.lock 内改
      * real_address/state 并清 latch；之前 chunk 保持 RESIDENT。 */
     bool committed = false;
@@ -2152,8 +2152,8 @@ int swap_storage_t::swapin_async(swap_bio* bio)
     chunk* c = bio->c;
     content_host_t* h = bio->host;
 
-    uint8_t area = 0xFF;
-    uint64_t total_slots = 0;
+    u8 area = 0xFF;
+    u64 total_slots = 0;
     {
         spinlock_interrupt_about_guard g(lock);
         if (!active_) return -EINVAL;
@@ -2162,8 +2162,8 @@ int swap_storage_t::swapin_async(swap_bio* bio)
         total_slots = pages_count_;
     }
 
-    uint32_t gen = 0;
-    uint64_t base_slot = 0;
+    u32 gen = 0;
+    u64 base_slot = 0;
     {
         spinlock_interrupt_about_guard g(h->lock);
         if (c->order() != bio->order) return -EINVAL;
@@ -2171,7 +2171,7 @@ int swap_storage_t::swapin_async(swap_bio* bio)
         if (c->has_flag(ummu::chunk_flags::kOnDma)) return -EBUSY;
         if (swap_decode_area(c->real_address) != area) return -EINVAL;
         base_slot = swap_decode_base_slot(c->real_address);
-        const uint64_t slots = 1ull << bio->order;
+        const u64 slots = 1ull << bio->order;
         if (base_slot == 0 || base_slot > total_slots ||
             slots > total_slots - base_slot ||
             (base_slot & (slots - 1)) != 0)
@@ -2206,8 +2206,8 @@ int swap_storage_t::swapin_async_latched(swap_bio* bio)
     chunk* c = bio->c;
     content_host_t* h = bio->host;
 
-    uint8_t area = 0xFF;
-    uint64_t total_slots = 0;
+    u8 area = 0xFF;
+    u64 total_slots = 0;
     {
         spinlock_interrupt_about_guard g(lock);
         if (!active_) return -EINVAL;
@@ -2216,7 +2216,7 @@ int swap_storage_t::swapin_async_latched(swap_bio* bio)
         total_slots = pages_count_;
     }
 
-    uint64_t base_slot = 0;
+    u64 base_slot = 0;
     {
         spinlock_interrupt_about_guard g(h->lock);
         if (c->order() != bio->order) return -EINVAL;
@@ -2230,7 +2230,7 @@ int swap_storage_t::swapin_async_latched(swap_bio* bio)
             return -EINVAL;
         }
         base_slot = swap_decode_base_slot(c->real_address);
-        const uint64_t slots = 1ull << bio->order;
+        const u64 slots = 1ull << bio->order;
         if (base_slot == 0 || base_slot > total_slots ||
             slots > total_slots - base_slot ||
             (base_slot & (slots - 1)) != 0)
@@ -2254,8 +2254,8 @@ int swap_storage_t::swapin_launch_(swap_bio* bio)
 {
     chunk* c = bio->c;
     content_host_t* h = bio->host;
-    const uint32_t gen = bio->dma_gen;
-    const uint64_t base_slot = bio->base_slot;
+    const u32 gen = bio->dma_gen;
+    const u64 base_slot = bio->base_slot;
     int rc = 0;
     {
         spinlock_interrupt_about_guard g(lock);
@@ -2279,7 +2279,7 @@ int swap_storage_t::swapin_launch_(swap_bio* bio)
         return rc;
     }
 
-    uint32_t bio_count = 0;
+    u32 bio_count = 0;
     rc = ummu::swap_detail::count_bios(intervals, intervals_count,
                                        base_slot, bio->order, &bio_count);
     if (rc != 0 || bio_count == 0 ||
@@ -2381,11 +2381,11 @@ int swap_storage_t::swapin_wait(swap_bio* bio)
     const int wr = wait_all_(bio);
     chunk* c = bio->c;
     content_host_t* h = bio->host;
-    const uint64_t slots = 1ull << bio->order;
-    const uint64_t bytes = order_bytes(bio->order);
+    const u64 slots = 1ull << bio->order;
+    const u64 bytes = order_bytes(bio->order);
 
     if (wr == 0) {
-        const uint8_t area = area_id_;
+        const u8 area = area_id_;
         bool committed = false;
         {
             spinlock_interrupt_about_guard g(h->lock);

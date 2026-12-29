@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "arch/x86_64/core_hardwares/HPET.h"
 #include "memory/all_pages_arr.h"
 #include "ktime.h"
@@ -42,9 +43,9 @@ int HPET_driver::Init(vm_interval* entry) {
 
 
     pr_info("[HPET] rev=0x%x timers=%u counter=%s vendor=0x%x period=%llu fs\n",
-            (uint32_t)gcap.rev_id, (uint32_t)(gcap.num_tim_cap + 1),
+            (u32)gcap.rev_id, (u32)(gcap.num_tim_cap + 1),
             (gcap.count_size_cap ? "64-bit" : "32-bit"),
-            (uint32_t)gcap.vendor_id, (unsigned long long)(uint64_t)hpet_timer_period_fs);
+            (u32)gcap.vendor_id, (unsigned long long)(u64)hpet_timer_period_fs);
 
     // ── 2/3. 主计数器：init.elf 的 hpet_early 已经配置并启动过它，kernel 只是
     //       收养同一块 MMIO 映射。若计数器已在跑就保持继续计数——在这里清零重来
@@ -61,7 +62,7 @@ int HPET_driver::Init(vm_interval* entry) {
     }
 
     // ── 4. 禁用所有定时器的中断（仅计数，不产生中断） ────────────────
-    uint32_t timer_count = gcap.num_tim_cap + 1;
+    u32 timer_count = gcap.num_tim_cap + 1;
     if (timer_count >= 1) {
         HPET::reg_layout::TIMER_CONFIG_CAP tc;
         tc.raw = regs->timer0_config_cap;
@@ -97,7 +98,7 @@ int HPET_driver::Init(vm_interval* entry) {
  * 主计数器为 64-bit，周期为 32-bit，乘积 < 2^64 × 2^32 = 2^96，
  * 128-bit 运算足够。
  * ═══════════════════════════════════════════════════════════════════ */
-uint64_t HPET_driver::get_time_stamp_in_us() {
+u64 HPET_driver::get_time_stamp_in_us() {
     if (!regs) return 0;
 
     // WRAITH 取证（廉价、仅异常时写环）：regs 被踩 = 即将访问野地址。
@@ -105,15 +106,15 @@ uint64_t HPET_driver::get_time_stamp_in_us() {
     if (!wraith::kernel_va_ok(regs))
         WRAITH_LOG("H1 HPET-BAD-REGS pid=%u this=%llx regs=%llx rsp=%llx gs=%llx ra=%llx\n",
             (unsigned)fast_get_processor_id(),
-            (unsigned long long)(uint64_t)this,
-            (unsigned long long)(uint64_t)regs,
+            (unsigned long long)(u64)this,
+            (unsigned long long)(u64)regs,
             (unsigned long long)wraith::rsp_now(),
             (unsigned long long)wraith::gs_now(),
-            (unsigned long long)(uint64_t)__builtin_return_address(0));
+            (unsigned long long)(u64)__builtin_return_address(0));
 
-    uint64_t count = regs->main_counter_value;
+    u64 count = regs->main_counter_value;
     __uint128_t fs = __uint128_t(count) * hpet_timer_period_fs;
-    return uint64_t(fs / FS_per_mius);
+    return u64(fs / FS_per_mius);
 }
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -128,11 +129,11 @@ void HPET_driver::dump_regs() {
     cfg.raw = regs->general_config;
 
     pr_info("[HPET] GCAP_ID  = 0x%llx (period=%llufs)\n",
-            (unsigned long long)(uint64_t)gcap.raw,
-            (unsigned long long)(uint64_t)gcap.counter_clk_period);
+            (unsigned long long)(u64)gcap.raw,
+            (unsigned long long)(u64)gcap.counter_clk_period);
     pr_info("[HPET] CFG      = 0x%llx (enable=%u)\n",
-            (unsigned long long)(uint64_t)cfg.raw, (uint32_t)cfg.enable_cnf);
+            (unsigned long long)(u64)cfg.raw, (u32)cfg.enable_cnf);
     pr_info("[HPET] MAIN_CNT = 0x%llx (~%llu us)\n",
-            (unsigned long long)(uint64_t)regs->main_counter_value,
+            (unsigned long long)(u64)regs->main_counter_value,
             (unsigned long long)get_time_stamp_in_us());
 }

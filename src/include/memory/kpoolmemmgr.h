@@ -9,14 +9,14 @@
 // 只有 multi_heap_enable()（= kemalloc::enable()）之后才可分配；更早的
 // new/kalloc 以 REASON_CODE_HEAP_NOT_ONLINE 失败（operator new → panic）。
 
-#include "stdint.h"
+#include "abi/base_types.h"
 #include <cerrno>
 #include "abi/boot.h"
 #include "memory/memory_base.h"
 
-typedef uint64_t size_t;
-typedef uint64_t phyaddr_t;
-typedef uint64_t vaddr_t;
+typedef u64 size_t;
+typedef u64 phyaddr_t;
+typedef u64 vaddr_t;
 
 /// 堆分配器的只读汇总快照（kshell `meminfo` 用）。
 ///
@@ -25,32 +25,32 @@ typedef uint64_t vaddr_t;
 ///   · heap_online = slab 数（无旧 HCB 逐堆概念）；
 ///   · stat_* 来自 kemalloc 原子计数，读取不加锁、为近似快照。
 struct kpool_usage_t {
-    uint32_t heap_capacity;
-    uint32_t heap_online;
-    uint64_t used_bytes;
-    uint64_t total_bytes;
-    uint64_t stat_alloc;
-    uint64_t stat_free;
-    uint64_t stat_alloc_fail;
-    uint64_t stat_oom;
+    u32 heap_capacity;
+    u32 heap_online;
+    u64 used_bytes;
+    u64 total_bytes;
+    u64 stat_alloc;
+    u64 stat_free;
+    u64 stat_alloc_fail;
+    u64 stat_oom;
 };
 
 /// 保留类型（`meminfo -v` 路径）；kemalloc 无逐堆视图，明细返回 0。
 struct kpool_heap_info_t {
-    uint32_t idx;
-    uint64_t used_bytes;
-    uint64_t total_bytes;
-    uint64_t stat_alloc;
-    uint64_t stat_free;
-    uint64_t stat_alloc_fail;
-    uint64_t stat_oom;
+    u32 idx;
+    u64 used_bytes;
+    u64 total_bytes;
+    u64 stat_alloc;
+    u64 stat_free;
+    u64 stat_alloc_fail;
+    u64 stat_oom;
 };
 
 class kpoolmemmgr_t {
 public:
     static kpool_usage_t get_usage();
     /// 无逐堆视图：返回 0（meminfo -v 不再打印明细）。
-    static uint32_t get_usage_detail(kpool_heap_info_t* out, uint32_t cap);
+    static u32 get_usage_detail(kpool_heap_info_t* out, u32 cap);
 
     /*
      * 内核堆分配（kemalloc）。
@@ -61,7 +61,7 @@ public:
      *   -ENOMEM  内存不足
      * 失败副作用：无（*out 置 nullptr）。
      */
-    static int kalloc(uint64_t size, void** out,
+    static int kalloc(u64 size, void** out,
                       alloc_flags_t flags = default_flags);
     /*
      * 堆重分配。ptr 为空等价 kalloc；size==0 等价释放并成功返回 *out=nullptr。
@@ -73,7 +73,7 @@ public:
      * 失败副作用：无（原 ptr 未被修改）；force_new 路径分配失败同样保持 ptr。
      */
     static int realloc(void* ptr, void** out,
-                       uint64_t size, alloc_flags_t flags = default_flags);
+                       u64 size, alloc_flags_t flags = default_flags);
     static void  clear(void* ptr);
     /*
      * 上线内核堆（一次性初始化）。
@@ -93,12 +93,12 @@ public:
 
 extern "C" {
     /* 中断安全包装（内部关中断）：契约同 kpoolmemmgr_t::kalloc。 */
-    int   __wrapped_heap_alloc(uint64_t size, void** out,
+    int   __wrapped_heap_alloc(u64 size, void** out,
                                alloc_flags_t flags = default_flags);
     void  __wrapped_heap_free(void* addr);
     /* 中断安全包装（内部关中断）：契约同 kpoolmemmgr_t::realloc。 */
     int   __wrapped_heap_realloc(void* addr, void** out,
-                                 uint64_t size, alloc_flags_t flags);
+                                 u64 size, alloc_flags_t flags);
 }
 
 // ── new/delete ──

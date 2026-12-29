@@ -28,11 +28,11 @@
  *   · EOF（没有更多条目可填）→ 0，且 **不动 f_pos**。
  * ──────────────────────────────────────────────────────────────────────── */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 struct file_t;
 
 /* `kbuf` 是内核 staging（调用者分配并保活整个调用）；不碰用户指针。
  * 成功且 n > 0 时由本层把 `file->f_pos` 推进到最后一个 linux_dirent64 的
  * d_off；后端不写 f_pos。n == 0 时 f_pos 保持不变。 */
-int vfs_getdents(file_t* file, void* kbuf, uint32_t cap);
+int vfs_getdents(file_t* file, void* kbuf, u32 cap);

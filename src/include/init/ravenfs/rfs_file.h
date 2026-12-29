@@ -41,16 +41,16 @@
  *   · 被替换/回收的物理区间（direct 旧 run / extent 数据块 / 树节点块）：
  *     按 inode 挂到 mount.pending_，entity 在 inode 写回成功后才 flush（§5.1）。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "init/ravenfs/rfs_internal.h"
 
 namespace rfs {
 
 /// inline 容量（raven_Inode_t.inline_data 的大小；与 god INLINE_MAX 同值）
-inline constexpr uint64_t file_inline_capacity = 160;
+inline constexpr u64 file_inline_capacity = 160;
 
 /// 文件数据组织形态（判据见文件头注释；不是盘上枚举）
-enum class file_shape : uint8_t {
+enum class file_shape : u8 {
     inline_file,
     direct,
     extent,
@@ -58,8 +58,8 @@ enum class file_shape : uint8_t {
 
 /// 一个被替换/回收的物理 run（direct 坐标：base = FS_block 基块，blocks = 块数）
 struct run_ref {
-    uint64_t base   = 0;
-    uint64_t blocks = 0;
+    u64 base   = 0;
+    u64 blocks = 0;
 };
 
 /// 按 inode 的 size / word1.direct 判定形态（god `ftype` 对位）。
@@ -69,7 +69,7 @@ file_shape file_shape_of(const raven_Inode_t& in);
  * direct 态的物理 run 描述：[data_root, data_root + ceil(size/4096))。
  * @return false = 非 direct 形态 / data_root 无效（不猜、不返回伪造区间）
  */
-bool file_direct_run(const raven_Inode_t& in, uint64_t* base, uint64_t* blocks);
+bool file_direct_run(const raven_Inode_t& in, u64* base, u64* blocks);
 
 /**
  * 定位写（offset 绝对、不动任何游标）。
@@ -89,9 +89,9 @@ bool file_direct_run(const raven_Inode_t& in, uint64_t* base, uint64_t* blocks);
  *   · 所有分配路径都拿不到块 → -RC_ERR_NO_BLOCK（inode 映像与树均回滚）
  *   · io 失败 → -RC_ERR_IO（本次分配的块/映射已回滚）
  */
-int64_t file_pwrite(mount& m, raven_Inode_t& in, uint64_t offset,
-                    const void* buf, uint64_t len, run_ref* superseded,
-                    uint64_t owner_ino = 0);
+i64 file_pwrite(mount& m, raven_Inode_t& in, u64 offset,
+                    const void* buf, u64 len, run_ref* superseded,
+                    u64 owner_ino = 0);
 
 /**
  * 定位读（offset 绝对、不动任何游标；纯读、零副作用）。
@@ -99,8 +99,8 @@ int64_t file_pwrite(mount& m, raven_Inode_t& in, uint64_t offset,
  * @return 实际读到的字节数（EOF 短读，不超过 size-offset）；负数 = -RC_ERR_*。
  *   · inline：inode 内直拷；direct：基块 + 逻辑块号；extent：树查找 + 洞读零。
  */
-int64_t file_pread(mount& m, const raven_Inode_t& in, uint64_t offset,
-                   void* buf, uint64_t len);
+i64 file_pread(mount& m, const raven_Inode_t& in, u64 offset,
+                   void* buf, u64 len);
 
 /**
  * 打洞 [offset, offset+len)（KEEP_SIZE；越过 EOF 自动裁剪；部分块 RMW）。
@@ -110,8 +110,8 @@ int64_t file_pread(mount& m, const raven_Inode_t& in, uint64_t offset,
  *   · extent：残块清零 + 逐记录 unmap（head/tail/mid 三分支），释放块挂 pending。
  * @return 0 / 负数 -RC_ERR_*（部分生效的失败按 god 语义原码上抛）
  */
-int file_punch_hole(mount& m, raven_Inode_t& in, uint64_t offset, uint64_t len,
-                    uint64_t owner_ino = 0);
+int file_punch_hole(mount& m, raven_Inode_t& in, u64 offset, u64 len,
+                    u64 owner_ino = 0);
 
 /**
  * 截断到 new_size（POSIX：扩容零填充 / 缩容释放尾部块并允许回落 direct / inline）。
@@ -122,7 +122,7 @@ int file_punch_hole(mount& m, raven_Inode_t& in, uint64_t offset, uint64_t len,
  *     ≤160 强制回迁 inline；extent 出口单条整域覆盖时坍缩回 direct。
  * @return 0 / 负数 -RC_ERR_*
  */
-int file_truncate(mount& m, raven_Inode_t& in, uint64_t new_size,
-                  uint64_t owner_ino = 0);
+int file_truncate(mount& m, raven_Inode_t& in, u64 new_size,
+                  u64 owner_ino = 0);
 
 } // namespace rfs

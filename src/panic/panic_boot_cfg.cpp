@@ -10,6 +10,7 @@
 // 具体旋钮由访问器现场取；不再有统一落地结构。
 // 全程无堆、无输出、无异常；失败只回默认，不 halt。
 // ════════════════════════════════════════════════════════════════
+#include "abi/base_types.h"
 #include "panic/panic_boot_cfg.h"
 
 #include "abi/boot_cfg_blob.h"   // BOOT_CFG_BLOB_MAX_BYTES
@@ -23,7 +24,7 @@ namespace {
 
 // 已校验只读视图的对象存储（.bss 生内存；宪法 §3.4 禁全局 C++ 构造函数）。
 // 构造在单线程 boot 点、发布在构造之后——见 boot_blob_parser.hpp 并发契约。
-alignas(blob_parser) uint8_t g_cfg_store[sizeof(blob_parser)];
+alignas(blob_parser) u8 g_cfg_store[sizeof(blob_parser)];
 const blob_parser*          g_cfg_view = nullptr;
 
 }  // namespace
@@ -33,7 +34,7 @@ const blob_parser* panic_boot_cfg_view()
     return g_cfg_view;
 }
 
-uint32_t panic_boot_cfg_load(const panic_bbs_t* bbs, uint64_t vbase)
+u32 panic_boot_cfg_load(const panic_bbs_t* bbs, u64 vbase)
 {
     if (bbs == nullptr) return 0;
 
@@ -41,17 +42,17 @@ uint32_t panic_boot_cfg_load(const panic_bbs_t* bbs, uint64_t vbase)
     if ((bbs->mem_view_flags & PANIC_MEM_VIEW_LOW_WINDOW) == 0) return 0;
     if (bbs->panic_img_paddr_access_window.vbase() == 0) return 0;
 
-    const uint64_t pa = bbs->boot_cfg_pa;
-    const uint32_t sz = bbs->boot_cfg_size;
+    const u64 pa = bbs->boot_cfg_pa;
+    const u32 sz = bbs->boot_cfg_size;
     if (pa == 0 || sz == 0) return 0;
     if (sz > BOOT_CFG_BLOB_MAX_BYTES) return 0;
 
     const vm_interval& win = bbs->panic_img_paddr_access_window;
     if (!win.paddr_belong(pa)) return 0;
-    const uint64_t end = pa + sz;
+    const u64 end = pa + sz;
     if (end < pa || !win.paddr_belong(end - 1)) return 0;
 
-    const uint8_t* const blob = reinterpret_cast<const uint8_t*>(vbase + pa);
+    const u8* const blob = reinterpret_cast<const u8*>(vbase + pa);
 
     // 构造常驻只读视图（构造在这个单线程 boot 点，趟雷 #PF 落在这里）。
     // 先做 file_bytes 越界检查，避免构造期越界读。
@@ -67,7 +68,7 @@ uint32_t panic_boot_cfg_load(const panic_bbs_t* bbs, uint64_t vbase)
     return (g_cfg_view != nullptr && g_cfg_view->ok()) ? 1u : 0u;
 }
 
-bool panic_boot_cfg_target_uuid(uint8_t out[16])
+bool panic_boot_cfg_target_uuid(u8 out[16])
 {
     if (out == nullptr) return false;
 
@@ -75,24 +76,24 @@ bool panic_boot_cfg_target_uuid(uint8_t out[16])
     // 再交给 uuid::parse_text（它要 NUL 串，blob 里的 value 不是 NUL 结尾）。
     const blob_parser* const cfg = panic_boot_cfg_view();
     const char* v = nullptr;
-    uint32_t    n = 0;
+    u32    n = 0;
     if (cfg == nullptr ||
         !cfg->find("panic.dump.target_volume_uuid", &v, &n) || n == 0)
         return false;
     if (n > BOOT_CFG_UUID_STR_MAX) return false;
 
     char text[BOOT_CFG_UUID_STR_MAX + 1];
-    for (uint32_t i = 0; i < n; ++i) text[i] = v[i];
+    for (u32 i = 0; i < n; ++i) text[i] = v[i];
     text[n] = '\0';
     return uuid::parse_text(text, out);
 }
 
-uint8_t panic_boot_cfg_dump_mode()
+u8 panic_boot_cfg_dump_mode()
 {
     // 现场取 panic.dump：0 = 不转储（默认），1 = 全量；>1 视为非法、保持默认。
     int mode = 0;
     (void)knob_int(panic_boot_cfg_view(), "panic.dump", 0, 1, &mode);
-    return (uint8_t)mode;
+    return (u8)mode;
 }
 
 panic_finish_t panic_boot_cfg_finish()
@@ -100,8 +101,8 @@ panic_finish_t panic_boot_cfg_finish()
     // 现场取 panic.finish（HALT / RESET，ASCII 大小写不敏感由 knob_token 负责）。
     // 未命中 / 非法 / 视图不可用 → 保持 HALT（与旧版「dump 完永久停机」一致）。
     static const char* const allowed[] = { "HALT", "RESET" };
-    uint32_t idx = 0;
+    u32 idx = 0;
     if (!knob_token(panic_boot_cfg_view(), "panic.finish", allowed, 2, &idx))
         return panic_finish_t::HALT;
-    return (panic_finish_t)(uint8_t)idx;
+    return (panic_finish_t)(u8)idx;
 }

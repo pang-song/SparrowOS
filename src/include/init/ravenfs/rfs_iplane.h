@@ -24,7 +24,7 @@
  *   abort()   丢弃新结构（SB 未换 ⇒ 旧态必须完好）；
  *   finalize() 在 SB 成功换根之后调用：旧树节点挂 mount.pending_（延迟释放）。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "init/ravenfs/rfs_env.h"
 #include "ravenfs/disk_struct_v2.0.h"   /* RFS_IDP_* 坐标宏（唯一真相源） */
 
@@ -33,13 +33,13 @@ namespace rfs {
 struct mount;
 
 /// 52 位指针域的 INVALID（与 W6 `is_invalid52` 同口径；不是 PTR_INVALID 整字）
-inline constexpr uint64_t ip_ptr_invalid = (1ULL << 52) - 1;
+inline constexpr u64 ip_ptr_invalid = (1ULL << 52) - 1;
 
 /// 一条映射（god `fs_inode_extent_t` 对位；单位 = 4K 块）
 struct ip_extent {
-    uint64_t lblk;    ///< 逻辑 4K 块起点（偶）
-    uint64_t phys;    ///< 物理 FS_block 起点（偶，8K 片基）
-    uint64_t length;  ///< 块数（偶且 > 0）
+    u64 lblk;    ///< 逻辑 4K 块起点（偶）
+    u64 phys;    ///< 物理 FS_block 起点（偶，8K 片基）
+    u64 length;  ///< 块数（偶且 > 0）
 };
 
 /**
@@ -63,7 +63,7 @@ public:
      * inum → (8K 片首块, 片内字节偏移)。越界 / 逻辑洞 / 未挂载 → false。
      * 片首块恒偶（8K 片可 read_piece/write_piece）。
      */
-    bool locate(const mount& m, uint64_t ino, uint64_t* piece_blk, uint64_t* off) const;
+    bool locate(const mount& m, u64 ino, u64* piece_blk, u64* off) const;
 
     /**
      * fr 用尽时增片（god `inode_data_plane_t::grow_locked` 对位）：
@@ -74,7 +74,7 @@ public:
      *   · 任一步失败退片（块归还位图 + 映射/片数/fr 全复原）。
      * @return RC_OK / RC_ERR_NO_BLOCK / RC_ERR_STATE / RC_ERR_IO
      */
-    int grow(mount& m, uint32_t batch_pieces);
+    int grow(mount& m, u32 batch_pieces);
 
     /// 提交第一阶段：按需**重建**映射树（tree 态）或算出 direct ctl；只写节点。
     int prepare(mount& m);
@@ -87,35 +87,35 @@ public:
 
     /* ── 观察口（自测 / 调试；不构成盘面契约）── */
     bool     dirty() const { return dirty_; }
-    uint32_t extent_count() const { return n_; }
-    const ip_extent* extent_at(uint32_t i) const { return (i < n_) ? &ext_[i] : nullptr; }
-    uint64_t pieces() const { return pieces_; }
-    uint64_t committed_pieces() const { return committed_pieces_; }
+    u32 extent_count() const { return n_; }
+    const ip_extent* extent_at(u32 i) const { return (i < n_) ? &ext_[i] : nullptr; }
+    u64 pieces() const { return pieces_; }
+    u64 committed_pieces() const { return committed_pieces_; }
     bool     disk_is_direct() const { return disk_direct_; }
-    uint64_t disk_ptr() const { return disk_direct_ ? disk_base_ : disk_root_; }
-    uint64_t built_ctl() const { return new_ctl_; }
+    u64 disk_ptr() const { return disk_direct_ ? disk_base_ : disk_root_; }
+    u64 built_ctl() const { return new_ctl_; }
     bool     prepared() const { return prepared_; }
 
 private:
-    bool push(uint64_t lblk, uint64_t phys, uint64_t length);
+    bool push(u64 lblk, u64 phys, u64 length);
     void clear();
 
     const heap_env_t* heap_ = nullptr;  ///< 堆能力（init 时取自 mount；nullptr = 迁移期旧路径）
     ip_extent* ext_ = nullptr;      ///< lblk 升序映射表（堆，append-only）
-    uint32_t   n_   = 0;
-    uint32_t   cap_ = 0;
+    u32   n_   = 0;
+    u32   cap_ = 0;
 
-    uint64_t pieces_           = 0;  ///< 内存片数（= SB.pieces 的内存真值）
-    uint64_t committed_pieces_ = 0;  ///< 上次成功换 SB 的片数
+    u64 pieces_           = 0;  ///< 内存片数（= SB.pieces 的内存真值）
+    u64 committed_pieces_ = 0;  ///< 上次成功换 SB 的片数
 
     bool     disk_direct_ = true;    ///< 盘上当前态（boot 读 / finalize 采纳）
-    uint64_t disk_base_   = 0;       ///< direct 态物理首块
-    uint64_t disk_root_   = ip_ptr_invalid;  ///< tree 态根块（INVALID = 无）
+    u64 disk_base_   = 0;       ///< direct 态物理首块
+    u64 disk_root_   = ip_ptr_invalid;  ///< tree 态根块（INVALID = 无）
 
     bool     dirty_    = false;      ///< 映射或片数变更，等下一次 sync 提交
     bool     prepared_ = false;      ///< prepare() 已建好新结构（未换 SB）
-    uint64_t new_ctl_  = 0;          ///< prepare() 算出的新 ctl
-    uint64_t new_tree_root_ = ip_ptr_invalid; ///< prepare() 新建的树根（direct 态 = INVALID）
+    u64 new_ctl_  = 0;          ///< prepare() 算出的新 ctl
+    u64 new_tree_root_ = ip_ptr_invalid; ///< prepare() 新建的树根（direct 态 = INVALID）
 };
 
 } // namespace rfs

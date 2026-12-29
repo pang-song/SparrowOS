@@ -1,6 +1,6 @@
 #pragma once
 #include <stddef.h>
-#include <stdint.h>
+#include "abi/base_types.h"
 
 // ════════════════════════════════════════════════════════════════
 // boot_cfg_blob — /boot.cfg 的磁盘/镜像内封装格式（ABI 层）
@@ -54,26 +54,26 @@
 
 // ── 版本与尺寸常量 ───────────────────────────────────────────────
 // magic 按文件字节序读出来是 ASCII "BOOTCFG1"（小端机器上的 u64 值）。
-inline constexpr uint64_t BOOT_CFG_BLOB_MAGIC   = 0x31474643544F4F42ULL;
-inline constexpr uint16_t BOOT_CFG_BLOB_VERSION = 1;
-inline constexpr uint16_t BOOT_CFG_BLOB_HEADER_BYTES = 64;
+inline constexpr u64 BOOT_CFG_BLOB_MAGIC   = 0x31474643544F4F42ULL;
+inline constexpr u16 BOOT_CFG_BLOB_VERSION = 1;
+inline constexpr u16 BOOT_CFG_BLOB_HEADER_BYTES = 64;
 
 // 偏移表元素类型：绝对文件偏移（u32）。版本 1 固定 4 字节。
-using boot_cfg_blob_key_off_t = uint32_t;
-inline constexpr uint32_t BOOT_CFG_BLOB_KEY_OFF_BYTES =
+using boot_cfg_blob_key_off_t = u32;
+inline constexpr u32 BOOT_CFG_BLOB_KEY_OFF_BYTES =
     sizeof(boot_cfg_blob_key_off_t);
 
 // 校验算法参数（FNV-1a 64）。
-inline constexpr uint64_t BOOT_CFG_BLOB_CHECKSUM_OFFSET_BASIS =
+inline constexpr u64 BOOT_CFG_BLOB_CHECKSUM_OFFSET_BASIS =
     0xCBF29CE484222325ULL;
-inline constexpr uint64_t BOOT_CFG_BLOB_CHECKSUM_PRIME =
+inline constexpr u64 BOOT_CFG_BLOB_CHECKSUM_PRIME =
     0x00000100000001B3ULL;
 
 // 读取端接受的 blob 字节上限（结构上限，不是分配建议）：
 //   64B 头 + 64 条偏移表 + 64 条记录的文本上限
 //   （key <= 64、value <= 256、每条至少 "key=value\n"）
 // 用于宿主 / init 在解析前挡掉明显异常的文件；真实长度仍以头部为准。
-inline constexpr uint32_t BOOT_CFG_BLOB_MAX_BYTES =
+inline constexpr u32 BOOT_CFG_BLOB_MAX_BYTES =
     BOOT_CFG_BLOB_HEADER_BYTES +
     64u * BOOT_CFG_BLOB_KEY_OFF_BYTES +
     64u * (64u + 1u + 256u + 1u);   // 64 + 256 + 20608 = 20928
@@ -82,18 +82,18 @@ inline constexpr uint32_t BOOT_CFG_BLOB_MAX_BYTES =
 // 字段顺序即文件字节顺序；自然对齐后总长恰为 64，不需要 packed。
 // 任何字段增删/换序都必须 version +1，并同步下方 offsetof 断言。
 struct boot_cfg_blob_header {
-    uint64_t magic;                 // 0x00  BOOT_CFG_BLOB_MAGIC
-    uint16_t version;               // 0x08  BOOT_CFG_BLOB_VERSION
-    uint16_t header_bytes;          // 0x0A  = sizeof(boot_cfg_blob_header) = 64
-    uint32_t flags;                 // 0x0C  v1 必须为 0（保留）
-    uint64_t file_bytes;            // 0x10  整个 blob 的字节数（含头/表/文本）
-    uint32_t key_count;             // 0x18  canonical text 内的 key 条数
-    uint32_t key_off_table_off;     // 0x1C  偏移表起始（v1 = 64）
-    uint32_t key_off_table_bytes;   // 0x20  = key_count * 4（显式冗余，便于校验）
-    uint32_t text_off;              // 0x24  canonical text 起始（v1 = 头 + 表）
-    uint64_t key_off_table_checksum;// 0x28  FNV-1a 64(偏移表原始字节)
-    uint64_t file_checksum;         // 0x30  FNV-1a 64(整个文件，两个校验字段置 0)
-    uint64_t reserved;              // 0x38  v1 必须为 0
+    u64 magic;                 // 0x00  BOOT_CFG_BLOB_MAGIC
+    u16 version;               // 0x08  BOOT_CFG_BLOB_VERSION
+    u16 header_bytes;          // 0x0A  = sizeof(boot_cfg_blob_header) = 64
+    u32 flags;                 // 0x0C  v1 必须为 0（保留）
+    u64 file_bytes;            // 0x10  整个 blob 的字节数（含头/表/文本）
+    u32 key_count;             // 0x18  canonical text 内的 key 条数
+    u32 key_off_table_off;     // 0x1C  偏移表起始（v1 = 64）
+    u32 key_off_table_bytes;   // 0x20  = key_count * 4（显式冗余，便于校验）
+    u32 text_off;              // 0x24  canonical text 起始（v1 = 头 + 表）
+    u64 key_off_table_checksum;// 0x28  FNV-1a 64(偏移表原始字节)
+    u64 file_checksum;         // 0x30  FNV-1a 64(整个文件，两个校验字段置 0)
+    u64 reserved;              // 0x38  v1 必须为 0
 };
 
 static_assert(sizeof(boot_cfg_blob_header) == BOOT_CFG_BLOB_HEADER_BYTES,

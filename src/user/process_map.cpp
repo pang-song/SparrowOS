@@ -16,7 +16,7 @@
 
 #include "user/process_map.h"
 
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <cerrno>
 #include <elf.h>
 
@@ -36,15 +36,15 @@
 
 namespace {
 
-constexpr uint64_t PAGE_SIZE_4K   = 0x1000ull;
-constexpr uint64_t PAGE_MASK_4K   = PAGE_SIZE_4K - 1;
+constexpr u64 PAGE_SIZE_4K   = 0x1000ull;
+constexpr u64 PAGE_MASK_4K   = PAGE_SIZE_4K - 1;
 /* 用户栈区间上限：8 MiB（2048 × 4K）。这是 VMA 的尺寸，不是驻留页数——
  * 页由 #PF 懒补（见 process_map_stack）。 */
-constexpr uint64_t USER_STACK_PGS = 2048;
-constexpr uint64_t USER_STACK_SZ  = USER_STACK_PGS * PAGE_SIZE_4K;
+constexpr u64 USER_STACK_PGS = 2048;
+constexpr u64 USER_STACK_SZ  = USER_STACK_PGS * PAGE_SIZE_4K;
 
 /* PF_* → AddressSpace 的 pgaccess（用户页、非 global、WB）。 */
-pgaccess prot_from_flags(uint32_t flags)
+pgaccess prot_from_flags(u32 flags)
 {
     pgaccess a{};
     a.is_kernel      = 0;
@@ -59,7 +59,7 @@ pgaccess prot_from_flags(uint32_t flags)
 /* bind 一个「装载期创建的宿主」：成功后放弃创建引用（绑定引用由 ummu_bind
  * +1）；失败先 ummu_host_put 放弃创建引用再返回错误（不泄漏）。 */
 int bind_created_host(ummu_interval_t* iv, content_host_t* h,
-                      uint64_t vbase, uint64_t bytes, uint64_t host_off,
+                      u64 vbase, u64 bytes, u64 host_off,
                       const char* what)
 {
     const int brc = ummu_bind(iv, h, vbase, bytes, host_off);
@@ -106,14 +106,14 @@ int bind_created_host(ummu_interval_t* iv, content_host_t* h,
  * 本函数只负责把「尚未绑定成功的创建引用」put 掉。 */
 int map_one_segment(process* p, const load_seg& s, inode_t* image_inode)
 {
-    const uint64_t delta      = s.vaddr & PAGE_MASK_4K;
-    const uint64_t map_start  = s.vaddr - delta;
-    const uint64_t map_off    = s.offset - delta;   /* congruence ⇒ 不下溢 */
-    const uint64_t span_file  = (s.filesz == 0) ? 0 : delta + s.filesz;
-    const uint64_t full_file  = span_file & ~PAGE_MASK_4K;
-    const uint64_t partial    = span_file - full_file;
-    const uint64_t pages      = (delta + s.memsz + PAGE_MASK_4K) >> 12;
-    const uint64_t seg_bytes  = pages * PAGE_SIZE_4K;
+    const u64 delta      = s.vaddr & PAGE_MASK_4K;
+    const u64 map_start  = s.vaddr - delta;
+    const u64 map_off    = s.offset - delta;   /* congruence ⇒ 不下溢 */
+    const u64 span_file  = (s.filesz == 0) ? 0 : delta + s.filesz;
+    const u64 full_file  = span_file & ~PAGE_MASK_4K;
+    const u64 partial    = span_file - full_file;
+    const u64 pages      = (delta + s.memsz + PAGE_MASK_4K) >> 12;
+    const u64 seg_bytes  = pages * PAGE_SIZE_4K;
     const pgaccess prot = prot_from_flags(s.flags);
 
     pr_info("[uproc] load vaddr=0x%llx off=0x%llx filesz=0x%llx memsz=0x%llx "
@@ -154,7 +154,7 @@ int map_one_segment(process* p, const load_seg& s, inode_t* image_inode)
     }
 
     private_file_t* premap_pf = nullptr;
-    uint64_t premap_bytes = 0;
+    u64 premap_bytes = 0;
 
     if (s.filesz == 0) {
         /* 纯 BSS：单窗口纯匿名懒零页。 */
@@ -174,7 +174,7 @@ int map_one_segment(process* p, const load_seg& s, inode_t* image_inode)
                 static_cast<unsigned long long>(seg_bytes >> 12));
     } else if ((s.flags & PF_W) == 0) {
         /* ── 只读文件段：文件部分 private_file_t + 纯 BSS 尾巴 zero ── */
-        const uint64_t used =
+        const u64 used =
             full_file + ((partial > 0) ? PAGE_SIZE_4K : 0);
         content_host_t* hp = nullptr;
         const int hpc = vfs_private_file_create(
@@ -199,7 +199,7 @@ int map_one_segment(process* p, const load_seg& s, inode_t* image_inode)
                 static_cast<unsigned long long>(used >> 12));
 
         if (seg_bytes > used) {
-            const uint64_t tail_bytes = seg_bytes - used;
+            const u64 tail_bytes = seg_bytes - used;
             content_host_t* hz = nullptr;
             const int zc = ummu_host_zero_create(tail_bytes, &hz);
             if (zc < 0 || hz == nullptr) {
@@ -256,13 +256,13 @@ int map_one_segment(process* p, const load_seg& s, inode_t* image_inode)
 
 }  // namespace
 
-int process_map_segments(process* p, const load_seg* segs, uint32_t nload,
+int process_map_segments(process* p, const load_seg* segs, u32 nload,
                          inode_t* image_inode)
 {
     if (p == nullptr || p->vm == nullptr || p->as == nullptr || segs == nullptr)
         return -EINVAL;
 
-    for (uint32_t i = 0; i < nload; ++i) {
+    for (u32 i = 0; i < nload; ++i) {
         const int lk = map_one_segment(p, segs[i], image_inode);
         if (lk < 0) {
             pr_err("[uproc] load segment[%u] failed rc=%d -> rollback\n",
@@ -278,11 +278,11 @@ int process_map_segments(process* p, const load_seg* segs, uint32_t nload,
      * 用与 map_one_segment 相同的页对齐公式（delta 吸收 + pages*4K），
      * 而不是原始 p_vaddr+p_memsz：heap 必须从「VMA 实际映射上界」开始，
      * 否则会和段尾不足一页的 anon 边界页重叠。 */
-    uint64_t max_vend = 0;
-    for (uint32_t i = 0; i < nload; ++i) {
-        const uint64_t delta = segs[i].vaddr & PAGE_MASK_4K;
-        const uint64_t pages = (delta + segs[i].memsz + PAGE_MASK_4K) >> 12;
-        const uint64_t vend  = (segs[i].vaddr - delta) + pages * PAGE_SIZE_4K;
+    u64 max_vend = 0;
+    for (u32 i = 0; i < nload; ++i) {
+        const u64 delta = segs[i].vaddr & PAGE_MASK_4K;
+        const u64 pages = (delta + segs[i].memsz + PAGE_MASK_4K) >> 12;
+        const u64 vend  = (segs[i].vaddr - delta) + pages * PAGE_SIZE_4K;
         if (vend > max_vend) max_vend = vend;
     }
     if (max_vend == 0) {
@@ -298,7 +298,7 @@ int process_map_segments(process* p, const load_seg* segs, uint32_t nload,
     return 0;
 }
 
-int process_map_stack(process* p, uint64_t* vma_top)
+int process_map_stack(process* p, u64* vma_top)
 {
     if (p == nullptr || p->vm == nullptr || p->as == nullptr || vma_top == nullptr)
         return -EINVAL;
@@ -311,7 +311,7 @@ int process_map_stack(process* p, uint64_t* vma_top)
     prot.is_global      = 0;
     prot.cache_strategy = WB;
 
-    uint64_t vbase = 0;
+    u64 vbase = 0;
     ummu_interval_t* iv = nullptr;
 
     /* ── 栈放在用户 VA 窗口顶部（0.0.2 起）──
@@ -399,25 +399,25 @@ int process_map_stack(process* p, uint64_t* vma_top)
 
 namespace {
 
-constexpr uint64_t INIT_RANDOM_BYTES  = 16;
+constexpr u64 INIT_RANDOM_BYTES  = 16;
 constexpr char     INIT_PLATFORM_STR[] = "x86_64";
-constexpr uint32_t INIT_PLATFORM_LEN  = sizeof(INIT_PLATFORM_STR);  /* 含 NUL = 7 */
-constexpr uint64_t INIT_AT_PAGESZ     = 4096;
-constexpr uint64_t INIT_AT_CLKTCK     = 100;
+constexpr u32 INIT_PLATFORM_LEN  = sizeof(INIT_PLATFORM_STR);  /* 含 NUL = 7 */
+constexpr u64 INIT_AT_PAGESZ     = 4096;
+constexpr u64 INIT_AT_CLKTCK     = 100;
 
 /* auxv 词表条数（§6.2 的 18 项 + AT_NULL 结束项）。 */
-constexpr uint32_t INIT_AUXV_COUNT = 19;
+constexpr u32 INIT_AUXV_COUNT = 19;
 
 struct init_auxv_entry {
-    uint64_t type;
-    uint64_t val;
+    u64 type;
+    u64 val;
 };
 
 /* 进程创建期间的全局序号（仅作无 RDRAND 时的熵混合输入之一）。 */
-uint64_t g_init_stack_rng_seq = 0;
+u64 g_init_stack_rng_seq = 0;
 
 /* AT_RANDOM 混合函数（与 splitmix64 同族；非密码学强度，0.1 单用户可接受）。 */
-uint64_t init_mix64(uint64_t x)
+u64 init_mix64(u64 x)
 {
     x += 0x9e3779b97f4a7c15ull;
     x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
@@ -426,11 +426,11 @@ uint64_t init_mix64(uint64_t x)
 }
 
 /* GPR-only 有序 TSC 读取（lfence; rdtsc，禁止向量/FPU 指令）。 */
-uint64_t init_tsc_ordered()
+u64 init_tsc_ordered()
 {
-    uint32_t lo = 0, hi = 0;
+    u32 lo = 0, hi = 0;
     asm volatile("lfence\n\trdtsc" : "=a"(lo), "=d"(hi) :: "memory");
-    return (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+    return (static_cast<u64>(hi) << 32) | static_cast<u64>(lo);
 }
 
 /* CPUID.01H:ECX[30] = RDRAND。 */
@@ -442,11 +442,11 @@ bool init_cpu_has_rdrand()
 
 /* RDRAND 单次 64 位；CF=0（硬件熵暂不可用）时有限重试，最终失败交回 TSC 回退。
  * rdrand 只写通用寄存器，满足 kernel 的 -mgeneral-regs-only 纪律。 */
-bool init_rdrand64(uint64_t* out)
+bool init_rdrand64(u64* out)
 {
-    for (uint32_t i = 0; i < 8; ++i) {
-        uint64_t v = 0;
-        uint64_t ok = 0;
+    for (u32 i = 0; i < 8; ++i) {
+        u64 v = 0;
+        u64 ok = 0;
         asm volatile("rdrand %0\n\tsetc %b1"
                      : "=r"(v), "=r"(ok)
                      :
@@ -462,19 +462,19 @@ bool init_rdrand64(uint64_t* out)
 /* 16 字节随机副本：RDRAND（可用时）⊕ 有序 TSC ⊕ pid ⊕ 单调序号，再经
  * splitmix64 扩散。无 RDRAND 时自动回退到 TSC + pid + 序号混合（同一进程
  * 必不相同、连续创建可区分）。 */
-void init_fill_random16(process* p, uint64_t out[2])
+void init_fill_random16(process* p, u64 out[2])
 {
     const bool have_rdrand = init_cpu_has_rdrand();
-    uint64_t h0 = 0, h1 = 0;
+    u64 h0 = 0, h1 = 0;
     if (have_rdrand) {
         (void)init_rdrand64(&h0);
         (void)init_rdrand64(&h1);
     }
-    const uint64_t t0 = init_tsc_ordered();
-    const uint64_t t1 = init_tsc_ordered();
-    const uint64_t seq =
+    const u64 t0 = init_tsc_ordered();
+    const u64 t1 = init_tsc_ordered();
+    const u64 seq =
         __atomic_fetch_add(&g_init_stack_rng_seq, 1ull, __ATOMIC_RELAXED);
-    const uint64_t pid = (p != nullptr) ? p->pid : 0;
+    const u64 pid = (p != nullptr) ? p->pid : 0;
 
     out[0] = init_mix64(t0 ^ h0 ^ init_mix64(pid ^ (seq << 1) ^
                                             0x243f6a8885a308d3ull));
@@ -486,10 +486,10 @@ void init_fill_random16(process* p, uint64_t out[2])
 }
 
 /* 校验 C 字符串长度（含 NUL）≤ 256 B；不越界扫描超过上限。 */
-bool init_str_len(const char* s, uint32_t* out_len)
+bool init_str_len(const char* s, u32* out_len)
 {
     if (s == nullptr || out_len == nullptr) return false;
-    for (uint32_t i = 0; i < INIT_STACK_MAX_STRING_BYTES; ++i) {
+    for (u32 i = 0; i < INIT_STACK_MAX_STRING_BYTES; ++i) {
         if (s[i] == '\0') {
             *out_len = i + 1;
             return true;
@@ -501,19 +501,19 @@ bool init_str_len(const char* s, uint32_t* out_len)
 bool init_same_string(const char* a, const char* b)
 {
     if (a == nullptr || b == nullptr) return false;
-    for (uint32_t i = 0; i < INIT_STACK_MAX_STRING_BYTES; ++i) {
+    for (u32 i = 0; i < INIT_STACK_MAX_STRING_BYTES; ++i) {
         if (a[i] != b[i]) return false;
         if (a[i] == '\0') return true;
     }
     return false;
 }
 
-bool init_in_stack(uint64_t addr, uint64_t lo, uint64_t hi)
+bool init_in_stack(u64 addr, u64 lo, u64 hi)
 {
     return addr >= lo && addr < hi;
 }
 
-int init_write_bytes(process* p, uint64_t va, const void* src, uint64_t n)
+int init_write_bytes(process* p, u64 va, const void* src, u64 n)
 {
     if (n == 0) return 0;
     const int k = user_mem::write_span(p, va, src, n);
@@ -526,7 +526,7 @@ int init_write_bytes(process* p, uint64_t va, const void* src, uint64_t n)
     return 0;
 }
 
-bool init_read_bytes(process* p, uint64_t va, void* dst, uint64_t n)
+bool init_read_bytes(process* p, u64 va, void* dst, u64 n)
 {
     return user_mem::read_span(p, va, dst, n) == 0;
 }
@@ -535,7 +535,7 @@ bool init_read_bytes(process* p, uint64_t va, void* dst, uint64_t n)
 
 int process_build_initial_stack(process* p, const elf_image* img,
                                 const initial_stack_spec& spec,
-                                uint64_t* rsp_out)
+                                u64* rsp_out)
 {
     if (p == nullptr || img == nullptr || rsp_out == nullptr ||
         spec.path == nullptr) {
@@ -545,20 +545,20 @@ int process_build_initial_stack(process* p, const elf_image* img,
         pr_err("[uproc] init_stack: stack VMA not mapped\n");
         return -EINVAL;
     }
-    const uint64_t vma_base = p->stack_vbase;
-    const uint64_t vma_top  = vma_base + p->stack_pages * PAGE_SIZE_4K;
+    const u64 vma_base = p->stack_vbase;
+    const u64 vma_top  = vma_base + p->stack_pages * PAGE_SIZE_4K;
 
     /* ── 1. 校验 path / argv / envp 上限与长度（写任何用户栈页之前）── */
-    uint32_t path_len = 0;
+    u32 path_len = 0;
     if (!init_str_len(spec.path, &path_len)) {
         pr_err("[uproc] init_stack: path string too long (>%u)\n",
                static_cast<unsigned>(INIT_STACK_MAX_STRING_BYTES));
         return -EINVAL;
     }
 
-    uint32_t argc = 0;
+    u32 argc = 0;
     const char* argv_src[INIT_STACK_MAX_ARGV];
-    uint32_t argv_len[INIT_STACK_MAX_ARGV];
+    u32 argv_len[INIT_STACK_MAX_ARGV];
     if (spec.argv != nullptr && spec.argc > 0) {
         if (spec.argc > INIT_STACK_MAX_ARGV) {
             pr_err("[uproc] init_stack: argc=%u exceeds max %u\n",
@@ -567,7 +567,7 @@ int process_build_initial_stack(process* p, const elf_image* img,
             return -EINVAL;
         }
         argc = spec.argc;
-        for (uint32_t i = 0; i < argc; ++i) {
+        for (u32 i = 0; i < argc; ++i) {
             argv_src[i] = spec.argv[i];
             if (!init_str_len(argv_src[i], &argv_len[i])) {
                 pr_err("[uproc] init_stack: argv[%u] null/too long\n",
@@ -582,9 +582,9 @@ int process_build_initial_stack(process* p, const elf_image* img,
         argv_len[0] = path_len;
     }
 
-    uint32_t envc = 0;
+    u32 envc = 0;
     const char* envp_src[INIT_STACK_MAX_ENVP];
-    uint32_t envp_len[INIT_STACK_MAX_ENVP];
+    u32 envp_len[INIT_STACK_MAX_ENVP];
     if (spec.envp != nullptr && spec.envc > 0) {
         if (spec.envc > INIT_STACK_MAX_ENVP) {
             pr_err("[uproc] init_stack: envc=%u exceeds max %u\n",
@@ -593,7 +593,7 @@ int process_build_initial_stack(process* p, const elf_image* img,
             return -EINVAL;
         }
         envc = spec.envc;
-        for (uint32_t i = 0; i < envc; ++i) {
+        for (u32 i = 0; i < envc; ++i) {
             envp_src[i] = spec.envp[i];
             if (!init_str_len(envp_src[i], &envp_len[i])) {
                 pr_err("[uproc] init_stack: envp[%u] null/too long\n",
@@ -604,9 +604,9 @@ int process_build_initial_stack(process* p, const elf_image* img,
     }
 
     /* argv 与 envp 共享总字节预算 ≤ 16 KiB（含 NUL）。 */
-    uint64_t str_budget = 0;
-    for (uint32_t i = 0; i < argc; ++i) str_budget += argv_len[i];
-    for (uint32_t i = 0; i < envc; ++i) str_budget += envp_len[i];
+    u64 str_budget = 0;
+    for (u32 i = 0; i < argc; ++i) str_budget += argv_len[i];
+    for (u32 i = 0; i < envc; ++i) str_budget += envp_len[i];
     if (str_budget > INIT_STACK_ARG_ENV_BUDGET) {
         pr_err("[uproc] init_stack: argv+envp bytes=%llu exceeds budget %llu\n",
                static_cast<unsigned long long>(str_budget),
@@ -615,8 +615,8 @@ int process_build_initial_stack(process* p, const elf_image* img,
     }
 
     /* ── 2. 纯算术布局（从 vma_top 向下退；尚不写栈页）── */
-    uint64_t sp = vma_top;
-    auto reserve_down = [&](uint64_t n, uint64_t* out) -> bool {
+    u64 sp = vma_top;
+    auto reserve_down = [&](u64 n, u64* out) -> bool {
         if (n == 0 || n > sp - vma_base) return false;
         sp -= n;
         if (out != nullptr) *out = sp;
@@ -625,7 +625,7 @@ int process_build_initial_stack(process* p, const elf_image* img,
 
     /* AT_EXECFN 与 argv[0] 同串时复用同一份栈上副本。 */
     const bool execfn_reuse = (argc > 0 && init_same_string(spec.path, argv_src[0]));
-    uint64_t path_addr = 0;
+    u64 path_addr = 0;
     if (!execfn_reuse) {
         if (!reserve_down(path_len, &path_addr)) {
             pr_err("[uproc] init_stack: path does not fit stack VMA\n");
@@ -633,23 +633,23 @@ int process_build_initial_stack(process* p, const elf_image* img,
         }
     }
 
-    uint64_t argv_addr[INIT_STACK_MAX_ARGV];
-    for (uint32_t i = 0; i < argc; ++i) {
+    u64 argv_addr[INIT_STACK_MAX_ARGV];
+    for (u32 i = 0; i < argc; ++i) {
         if (!reserve_down(argv_len[i], &argv_addr[i])) {
             pr_err("[uproc] init_stack: argv strings do not fit stack VMA\n");
             return -ENOMEM;
         }
     }
 
-    uint64_t envp_addr[INIT_STACK_MAX_ENVP];
-    for (uint32_t i = 0; i < envc; ++i) {
+    u64 envp_addr[INIT_STACK_MAX_ENVP];
+    for (u32 i = 0; i < envc; ++i) {
         if (!reserve_down(envp_len[i], &envp_addr[i])) {
             pr_err("[uproc] init_stack: envp strings do not fit stack VMA\n");
             return -ENOMEM;
         }
     }
 
-    uint64_t platform_addr = 0;
+    u64 platform_addr = 0;
     if (!reserve_down(INIT_PLATFORM_LEN, &platform_addr)) {
         pr_err("[uproc] init_stack: platform string does not fit stack VMA\n");
         return -ENOMEM;
@@ -662,7 +662,7 @@ int process_build_initial_stack(process* p, const elf_image* img,
         pr_err("[uproc] init_stack: no room for AT_RANDOM\n");
         return -ENOMEM;
     }
-    const uint64_t random_addr = (sp - INIT_RANDOM_BYTES) & ~15ull;
+    const u64 random_addr = (sp - INIT_RANDOM_BYTES) & ~15ull;
     if (random_addr < vma_base) {
         pr_err("[uproc] init_stack: AT_RANDOM crosses stack base\n");
         return -ENOMEM;
@@ -670,34 +670,34 @@ int process_build_initial_stack(process* p, const elf_image* img,
 
     /* 低位块：argc + argv[] + NULL + envp[] + NULL，紧接着 auxv[]（含
      * AT_NULL）。auxv 必须直接贴在 envp NULL 之后，不留对齐空洞。 */
-    const uint64_t block_bytes = 8ull * (static_cast<uint64_t>(argc) + envc + 3ull);
-    const uint64_t auxv_bytes  = static_cast<uint64_t>(INIT_AUXV_COUNT) * 16ull;
-    const uint64_t low_bytes   = block_bytes + auxv_bytes;
+    const u64 block_bytes = 8ull * (static_cast<u64>(argc) + envc + 3ull);
+    const u64 auxv_bytes  = static_cast<u64>(INIT_AUXV_COUNT) * 16ull;
+    const u64 low_bytes   = block_bytes + auxv_bytes;
     if (low_bytes > random_addr - vma_base) {
         pr_err("[uproc] init_stack: low block does not fit stack VMA\n");
         return -ENOMEM;
     }
-    const uint64_t rsp = (random_addr - low_bytes) & ~15ull;
+    const u64 rsp = (random_addr - low_bytes) & ~15ull;
     if (rsp < vma_base || (rsp & 15ull) != 0) {
         pr_err("[uproc] init_stack: bad rsp=0x%llx\n",
                static_cast<unsigned long long>(rsp));
         return -ENOMEM;
     }
-    const uint64_t auxv_addr = rsp + block_bytes;
+    const u64 auxv_addr = rsp + block_bytes;
     if (auxv_addr + auxv_bytes > random_addr) {   /* 防御：对齐下取整后仍成立 */
         pr_err("[uproc] init_stack: layout overlap auxv/random\n");
         return -EINVAL;
     }
 
     /* ── 3. 生成随机副本与辅助向量内容（纯内存，不碰用户栈）── */
-    uint64_t random16[INIT_RANDOM_BYTES / sizeof(uint64_t)];
+    u64 random16[INIT_RANDOM_BYTES / sizeof(u64)];
     init_fill_random16(p, random16);
 
     init_auxv_entry aux[INIT_AUXV_COUNT];
-    uint32_t ai = 0;
+    u32 ai = 0;
     aux[ai++] = {AT_PHDR,     img->phdr_addr};
-    aux[ai++] = {AT_PHENT,    static_cast<uint64_t>(img->e_phentsize)};
-    aux[ai++] = {AT_PHNUM,    static_cast<uint64_t>(img->e_phnum)};
+    aux[ai++] = {AT_PHENT,    static_cast<u64>(img->e_phentsize)};
+    aux[ai++] = {AT_PHNUM,    static_cast<u64>(img->e_phnum)};
     aux[ai++] = {AT_PAGESZ,   INIT_AT_PAGESZ};
     aux[ai++] = {AT_BASE,     0};
     aux[ai++] = {AT_FLAGS,    0};
@@ -718,14 +718,14 @@ int process_build_initial_stack(process* p, const elf_image* img,
         return -EINVAL;
     }
 
-    uint64_t block[1 + INIT_STACK_MAX_ARGV + 1 + INIT_STACK_MAX_ENVP + 1];
-    uint32_t bi = 0;
+    u64 block[1 + INIT_STACK_MAX_ARGV + 1 + INIT_STACK_MAX_ENVP + 1];
+    u32 bi = 0;
     block[bi++] = argc;
-    for (uint32_t i = 0; i < argc; ++i) block[bi++] = argv_addr[i];
+    for (u32 i = 0; i < argc; ++i) block[bi++] = argv_addr[i];
     block[bi++] = 0;
-    for (uint32_t i = 0; i < envc; ++i) block[bi++] = envp_addr[i];
+    for (u32 i = 0; i < envc; ++i) block[bi++] = envp_addr[i];
     block[bi++] = 0;
-    if (static_cast<uint64_t>(bi) * 8ull != block_bytes) {
+    if (static_cast<u64>(bi) * 8ull != block_bytes) {
         return -EINVAL;
     }
 
@@ -734,11 +734,11 @@ int process_build_initial_stack(process* p, const elf_image* img,
         const int wk = init_write_bytes(p, path_addr, spec.path, path_len);
         if (wk < 0) return wk;
     }
-    for (uint32_t i = 0; i < argc; ++i) {
+    for (u32 i = 0; i < argc; ++i) {
         const int wk = init_write_bytes(p, argv_addr[i], argv_src[i], argv_len[i]);
         if (wk < 0) return wk;
     }
-    for (uint32_t i = 0; i < envc; ++i) {
+    for (u32 i = 0; i < envc; ++i) {
         const int wk = init_write_bytes(p, envp_addr[i], envp_src[i], envp_len[i]);
         if (wk < 0) return wk;
     }
@@ -770,39 +770,39 @@ int process_build_initial_stack(process* p, const elf_image* img,
     if ((rsp & 15ull) != 0) return self_fail("rsp % 16 != 0");
     if (!init_in_stack(rsp, vma_base, vma_top)) return self_fail("rsp outside VMA");
 
-    uint64_t argc_read = 0;
+    u64 argc_read = 0;
     if (!init_read_bytes(p, rsp, &argc_read, sizeof(argc_read)))
         return self_fail("read argc");
     if (argc_read != argc) return self_fail("argc mismatch");
 
-    const uint64_t argv_base = rsp + 8;
-    for (uint32_t i = 0; i < argc; ++i) {
-        uint64_t ptr = 0;
-        if (!init_read_bytes(p, argv_base + static_cast<uint64_t>(i) * 8ull,
+    const u64 argv_base = rsp + 8;
+    for (u32 i = 0; i < argc; ++i) {
+        u64 ptr = 0;
+        if (!init_read_bytes(p, argv_base + static_cast<u64>(i) * 8ull,
                              &ptr, sizeof(ptr)))
             return self_fail("read argv slot");
         if (!init_in_stack(ptr, rsp, vma_top))
             return self_fail("argv pointer outside stack");
         if (ptr != argv_addr[i]) return self_fail("argv pointer mismatch");
     }
-    uint64_t argv_null = 1;
-    if (!init_read_bytes(p, argv_base + static_cast<uint64_t>(argc) * 8ull,
+    u64 argv_null = 1;
+    if (!init_read_bytes(p, argv_base + static_cast<u64>(argc) * 8ull,
                          &argv_null, sizeof(argv_null)) ||
         argv_null != 0)
         return self_fail("argv NULL missing");
 
-    const uint64_t envp_base = rsp + 8ull * (static_cast<uint64_t>(argc) + 2ull);
-    for (uint32_t i = 0; i < envc; ++i) {
-        uint64_t ptr = 0;
-        if (!init_read_bytes(p, envp_base + static_cast<uint64_t>(i) * 8ull,
+    const u64 envp_base = rsp + 8ull * (static_cast<u64>(argc) + 2ull);
+    for (u32 i = 0; i < envc; ++i) {
+        u64 ptr = 0;
+        if (!init_read_bytes(p, envp_base + static_cast<u64>(i) * 8ull,
                              &ptr, sizeof(ptr)))
             return self_fail("read envp slot");
         if (!init_in_stack(ptr, rsp, vma_top))
             return self_fail("envp pointer outside stack");
         if (ptr != envp_addr[i]) return self_fail("envp pointer mismatch");
     }
-    uint64_t envp_null = 1;
-    if (!init_read_bytes(p, envp_base + static_cast<uint64_t>(envc) * 8ull,
+    u64 envp_null = 1;
+    if (!init_read_bytes(p, envp_base + static_cast<u64>(envc) * 8ull,
                          &envp_null, sizeof(envp_null)) ||
         envp_null != 0)
         return self_fail("envp NULL missing");
@@ -815,9 +815,9 @@ int process_build_initial_stack(process* p, const elf_image* img,
     bool saw_phdr = false, saw_phent = false, saw_phnum = false;
     bool saw_pagesz = false, saw_entry = false, saw_random = false;
     bool saw_execfn = false, saw_platform = false;
-    for (uint32_t i = 0; i < INIT_AUXV_COUNT; ++i) {
-        const uint64_t t = aux[i].type;
-        const uint64_t v = aux[i].val;
+    for (u32 i = 0; i < INIT_AUXV_COUNT; ++i) {
+        const u64 t = aux[i].type;
+        const u64 v = aux[i].val;
         if (t == AT_NULL) {
             if (i != INIT_AUXV_COUNT - 1) return self_fail("AT_NULL not last");
             saw_null = true;

@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "arch/x86_64/abi/pt_regs.h"
 
 class task;
@@ -10,7 +10,7 @@ class task;
 extern "C" {
 // 用户 task 的 class-2 nanosleep：传用户帧，按 CS.RPL 分流保存到 uctx；
 // 永不返回（返回 = 调度器在 blocked 路径上折返，就地 panic）。
-[[noreturn]] void user_task_sleep_hres(task* t, x64_standard_context_v2* frame, uint64_t us);
+[[noreturn]] void user_task_sleep_hres(task* t, x64_standard_context_v2* frame, u64 us);
 // [FIX-F3 / MS-2/14] 取消 [[noreturn]]：每核调度门命中时 resched 会直接返回。
 void resched(x64_standard_context_v2* frame);
 // raw #PF body → uctx：把已冻结的 ring3 现场存进 task->uctx 并切换 choose。

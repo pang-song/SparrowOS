@@ -13,7 +13,7 @@
  * 本包边界：只做分配 / 释放。view/mount 表、s_dev 分配、s_root 钉引用归 M1-3。
  * ──────────────────────────────────────────────────────────────────────── */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <stddef.h>
 
 #include "vfs/vfs_types.h"
@@ -24,12 +24,12 @@
 #include "util/lock.h"
 
 struct superblock_t {
-    uint64_t              s_dev;          /* [冻] stat.st_dev；每个 sb 唯一 */
-    uint64_t              s_magic;        /* [软] 文件系统类型 magic（调试/statfs.f_type） */
-    uint32_t              s_flags;        /* [软] SB_RDONLY 等；0.2.0 恒 0 */
-    uint32_t              s_max_name_len; /* [冻] 后端最大名字字节数；tmpfs=255, RavenFS=552 */
-    uint32_t              s_mount_count;  /* [软] 有多少个 vfsmount 引用本 sb；归零才销毁 */
-    uint32_t              _pad;
+    u64              s_dev;          /* [冻] stat.st_dev；每个 sb 唯一 */
+    u64              s_magic;        /* [软] 文件系统类型 magic（调试/statfs.f_type） */
+    u32              s_flags;        /* [软] SB_RDONLY 等；0.2.0 恒 0 */
+    u32              s_max_name_len; /* [冻] 后端最大名字字节数；tmpfs=255, RavenFS=552 */
+    u32              s_mount_count;  /* [软] 有多少个 vfsmount 引用本 sb；归零才销毁 */
+    u32              _pad;
     const super_ops*      s_op;           /* [实验] alloc_inode/destroy_inode/statfs */
     struct dentry_t*      s_root;         /* [冻] 根 dentry，mount 期间恒钉住 */
     struct tmpfs_sb_info* s_fs_info;      /* [软] 后端私有；VFS 不解释 */
@@ -46,9 +46,9 @@ struct superblock_t {
  * 置初值：s_dev = 0（mount 时才分配）、s_mount_count = 0、s_root = nullptr、
  * s_fs_info = nullptr、s_flags = 0。
  * vfs_sb_free 前置：s_mount_count == 0 且 s_dentries / s_inodes 为空。 */
-superblock_t* vfs_sb_alloc(const super_ops* op, uint64_t magic, uint32_t max_name_len);
+superblock_t* vfs_sb_alloc(const super_ops* op, u64 magic, u32 max_name_len);
 void          vfs_sb_free(superblock_t* sb);
 
 /* 0.2.2.5 S2：从全局单调 s_dev 序列取一个非 0 编号。真实挂载在
  * vfs_mount 内使用；伪 sb（bdevfs）不挂载也需要稳定 st_dev 来源。 */
-uint64_t      vfs_sb_dev_alloc();
+u64      vfs_sb_dev_alloc();

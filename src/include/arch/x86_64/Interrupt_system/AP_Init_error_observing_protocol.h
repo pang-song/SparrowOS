@@ -1,156 +1,156 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 namespace AP_Init_error_observing_protocol{ 
     struct realmode_final_stack_frame {
-    uint16_t magic;      // 最后入栈
-    uint16_t cr0;
-    uint16_t gs;         // ...
-    uint16_t fs;
-    uint16_t ss;
-    uint16_t ds;
-    uint16_t es;
-    uint16_t di;         // 这些是pushad保存的
-    uint16_t si;
-    uint16_t bp;
-    uint16_t sp;         // 这是pushad前的栈顶
-    uint16_t dx;
-    uint16_t cx;
-    uint16_t bx;
-    uint16_t ax;
-    uint16_t cs;         // CPU自动保存
-    uint16_t ip;
-    uint32_t eflags;
+    u16 magic;      // 最后入栈
+    u16 cr0;
+    u16 gs;         // ...
+    u16 fs;
+    u16 ss;
+    u16 ds;
+    u16 es;
+    u16 di;         // 这些是pushad保存的
+    u16 si;
+    u16 bp;
+    u16 sp;         // 这是pushad前的栈顶
+    u16 dx;
+    u16 cx;
+    u16 bx;
+    u16 ax;
+    u16 cs;         // CPU自动保存
+    u16 ip;
+    u32 eflags;
 };
 struct pemode_final_stack_frame {
-    uint32_t magic;      // 最后入栈
-    uint32_t IA32_EFER;
-    uint32_t cr4;
-    uint32_t cr3;
-    uint32_t cr2;
-    uint32_t cr0;
-    uint32_t gs;         // ...
-    uint32_t fs;
-    uint32_t ss;
-    uint32_t ds;
-    uint32_t es;
-    uint32_t edi;       // pushad保存
-    uint32_t esi;
-    uint32_t ebp;
-    uint32_t esp;       // 这是pushad前的esp
-    uint32_t edx;
-    uint32_t ecx;
-    uint32_t ebx;
-    uint32_t eax;
-    uint32_t cs;        // CPU自动保存
-    uint32_t eip;
-    uint32_t eflags;
+    u32 magic;      // 最后入栈
+    u32 IA32_EFER;
+    u32 cr4;
+    u32 cr3;
+    u32 cr2;
+    u32 cr0;
+    u32 gs;         // ...
+    u32 fs;
+    u32 ss;
+    u32 ds;
+    u32 es;
+    u32 edi;       // pushad保存
+    u32 esi;
+    u32 ebp;
+    u32 esp;       // 这是pushad前的esp
+    u32 edx;
+    u32 ecx;
+    u32 ebx;
+    u32 eax;
+    u32 cs;        // CPU自动保存
+    u32 eip;
+    u32 eflags;
 };
 struct pemode_final_stack_frame_with_errcode{ 
-    uint32_t magic;      // 最后入栈
-    uint32_t IA32_EFER;
-    uint32_t cr4;
-    uint32_t cr3;
-    uint32_t cr2;
-    uint32_t cr0;
-    uint32_t gs;         // ...
-    uint32_t fs;
-    uint32_t ss;
-    uint32_t ds;
-    uint32_t es;
-    uint32_t edi;       // pushad保存
-    uint32_t esi;
-    uint32_t ebp;
-    uint32_t esp;       // 这是pushad前的esp
-    uint32_t edx;
-    uint32_t ecx;
-    uint32_t ebx;
-    uint32_t eax;
-    uint32_t errcode;
-    uint32_t cs;        // CPU自动保存
-    uint32_t eip;
-    uint32_t eflags;
+    u32 magic;      // 最后入栈
+    u32 IA32_EFER;
+    u32 cr4;
+    u32 cr3;
+    u32 cr2;
+    u32 cr0;
+    u32 gs;         // ...
+    u32 fs;
+    u32 ss;
+    u32 ds;
+    u32 es;
+    u32 edi;       // pushad保存
+    u32 esi;
+    u32 ebp;
+    u32 esp;       // 这是pushad前的esp
+    u32 edx;
+    u32 ecx;
+    u32 ebx;
+    u32 eax;
+    u32 errcode;
+    u32 cs;        // CPU自动保存
+    u32 eip;
+    u32 eflags;
 };
 struct longmode_final_stack_frame {
-    uint64_t magic;      // 最后入栈
-    uint64_t IA32_EFER;
-    uint64_t gs;         // ...
-    uint64_t fs;
-    uint64_t ss;
-    uint64_t ds;
-    uint64_t es;
-    uint64_t cr4;
-    uint64_t cr3;
-    uint64_t cr2;
-    uint64_t cr0;
-    uint64_t r15;        // 通用寄存器
-    uint64_t r14;
-    uint64_t r13;
-    uint64_t r12;
-    uint64_t r11;
-    uint64_t r10;
-    uint64_t r9;
-    uint64_t r8;
-    uint64_t rdi;
-    uint64_t rsi;
-    uint64_t rbp;
-    uint64_t rdx;
-    uint64_t rcx;
-    uint64_t rbx;
-    uint64_t rax;
-    uint64_t cs;        // CPU自动保存
-    uint64_t rip;
-    uint64_t rflags;
+    u64 magic;      // 最后入栈
+    u64 IA32_EFER;
+    u64 gs;         // ...
+    u64 fs;
+    u64 ss;
+    u64 ds;
+    u64 es;
+    u64 cr4;
+    u64 cr3;
+    u64 cr2;
+    u64 cr0;
+    u64 r15;        // 通用寄存器
+    u64 r14;
+    u64 r13;
+    u64 r12;
+    u64 r11;
+    u64 r10;
+    u64 r9;
+    u64 r8;
+    u64 rdi;
+    u64 rsi;
+    u64 rbp;
+    u64 rdx;
+    u64 rcx;
+    u64 rbx;
+    u64 rax;
+    u64 cs;        // CPU自动保存
+    u64 rip;
+    u64 rflags;
 };
 struct longmode_final_stack_frame_with_errcode{ 
-    uint64_t magic;      // 最后入栈
-    uint64_t IA32_EFER;
-    uint64_t gs;         // ...
-    uint64_t fs;
-    uint64_t ss;
-    uint64_t ds;
-    uint64_t es;
-    uint64_t cr4;
-    uint64_t cr3;
-    uint64_t cr2;
-    uint64_t cr0;
-    uint64_t r15;        // 通用寄存器
-    uint64_t r14;
-    uint64_t r13;
-    uint64_t r12;
-    uint64_t r11;
-    uint64_t r10;
-    uint64_t r9;
-    uint64_t r8;
-    uint64_t rdi;
-    uint64_t rsi;
-    uint64_t rbp;
-    uint64_t rdx;
-    uint64_t rcx;
-    uint64_t rbx;
-    uint64_t rax;
-    uint64_t errcode;
-    uint64_t cs;        // CPU自动保存
-    uint64_t rip;
-    uint64_t rflags;
+    u64 magic;      // 最后入栈
+    u64 IA32_EFER;
+    u64 gs;         // ...
+    u64 fs;
+    u64 ss;
+    u64 ds;
+    u64 es;
+    u64 cr4;
+    u64 cr3;
+    u64 cr2;
+    u64 cr0;
+    u64 r15;        // 通用寄存器
+    u64 r14;
+    u64 r13;
+    u64 r12;
+    u64 r11;
+    u64 r10;
+    u64 r9;
+    u64 r8;
+    u64 rdi;
+    u64 rsi;
+    u64 rbp;
+    u64 rdx;
+    u64 rcx;
+    u64 rbx;
+    u64 rax;
+    u64 errcode;
+    u64 cs;        // CPU自动保存
+    u64 rip;
+    u64 rflags;
 };
-constexpr uint16_t realmode_magic=0x15;
-constexpr uint32_t PE_FINAL_STACK_NO_ERRCODE_TOP_MAGIC=0x11;
-constexpr uint32_t PE_FINAL_STACK_WITH_ERRCODE_TOP_MAGIC=0x12;
-constexpr uint64_t LONG_FINAL_STACK_NO_ERRCODE_TOP_MAGIC=0x13;
-constexpr uint64_t LONG_FINAL_STACK_WITH_ERRCODE_TOP_MAGIC=0x14;
+constexpr u16 realmode_magic=0x15;
+constexpr u32 PE_FINAL_STACK_NO_ERRCODE_TOP_MAGIC=0x11;
+constexpr u32 PE_FINAL_STACK_WITH_ERRCODE_TOP_MAGIC=0x12;
+constexpr u64 LONG_FINAL_STACK_NO_ERRCODE_TOP_MAGIC=0x13;
+constexpr u64 LONG_FINAL_STACK_WITH_ERRCODE_TOP_MAGIC=0x14;
 }
 struct check_point{//不论长模式/保护模式/实模式都使用这个检查点结构
-    uint32_t success_word;//ap和bsp约定成功的标志，不同的ap设计上此值必须不同，且必须不能为0，0xFFFFFFFF,推荐同一个ap不同检查点也不要只使用一个值
-    uint8_t failure_flags;//[0]位标志是否失败，[1]标志是否触发异常，
-    uint8_t failure_caused_excption_num;//触发异常的vector
-    uint16_t failure_final_stack_top;//在停机前的栈顶
-    uint16_t check_point_id;
-    uint16_t reserved[3];
+    u32 success_word;//ap和bsp约定成功的标志，不同的ap设计上此值必须不同，且必须不能为0，0xFFFFFFFF,推荐同一个ap不同检查点也不要只使用一个值
+    u8 failure_flags;//[0]位标志是否失败，[1]标志是否触发异常，
+    u8 failure_caused_excption_num;//触发异常的vector
+    u16 failure_final_stack_top;//在停机前的栈顶
+    u16 check_point_id;
+    u16 reserved[3];
 };
 extern "C" check_point realmode_enter_checkpoint;
 extern "C" check_point pemode_enter_checkpoint;
 extern "C" char AP_realmode_start;
-extern "C" uint32_t assigned_processor_id;
+extern "C" u32 assigned_processor_id;
 extern  check_point longmode_enter_checkpoint;
 extern  check_point init_finish_checkpoint;
 

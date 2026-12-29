@@ -10,6 +10,7 @@
 //
 // 失败一律【静默】（无 HPET / period==0）：now_ts_us() 返回 0。
 // ════════════════════════════════════════════════════════════════
+#include "abi/base_types.h"
 #include "init/util/hpet_early.h"
 
 #include "firmware/gSTResloveAPIs.h"          // XSDT_Table / ACPI_Table_Header / HPET_SIGNATURE_UINT32
@@ -20,10 +21,10 @@
 namespace
 {
 
-constexpr uint64_t FS_PER_US = 1000000000ull;   // 1 µs = 1e9 fs
+constexpr u64 FS_PER_US = 1000000000ull;   // 1 µs = 1e9 fs
 
 HPET::reg_layout::head_regs_t* g_hpet_regs = nullptr;
-uint64_t                       g_hpet_period_fs = 0;
+u64                       g_hpet_period_fs = 0;
 
 // 摸黑找 HPET 表：XSDT（全局已定格，经窗口访问）→ 签名 "HPET" → Base_Address
 phyaddr_t acpi_find_hpet_pa()
@@ -31,12 +32,12 @@ phyaddr_t acpi_find_hpet_pa()
     if (!g_init_xsdt_pbase) return 0;
 
     auto* xsdt = (const XSDT_Table*)(uintptr_t)PHYACC_VA(g_init_xsdt_pbase);
-    uint64_t ec = (xsdt->Header.Length - sizeof(ACPI_Table_Header)) / sizeof(uint64_t);
-    for (uint64_t i = 0; i < ec; ++i)
+    u64 ec = (xsdt->Header.Length - sizeof(ACPI_Table_Header)) / sizeof(u64);
+    for (u64 i = 0; i < ec; ++i)
     {
         auto* hdr = (const ACPI_Table_Header*)(uintptr_t)PHYACC_VA(xsdt->Entry[i]);
         if (!hdr) continue;
-        if (*(const uint32_t*)hdr->Signature == HPET_SIGNATURE_UINT32)
+        if (*(const u32*)hdr->Signature == HPET_SIGNATURE_UINT32)
             return ((const HPET::ACPItb::HPET_Table*)hdr)->Base_Address;
     }
     return 0;
@@ -63,7 +64,7 @@ void init_hpet_early(vaddr_t regs_va)
     // 1) GCAP_ID：取 counter_clk_period（fs/tick）
     HPET::reg_layout::GCAP_ID gcap;
     gcap.raw = regs->capabilities_id;
-    uint64_t period = gcap.counter_clk_period;
+    u64 period = gcap.counter_clk_period;
     if (period == 0) return;                             // 静默失败：不可用
 
     // 2) 停计数 → 清零主计数器 → 启计数（Spec §2.3.7：仅停机时可写 MAIN_CNT）
@@ -81,7 +82,7 @@ void init_hpet_early(vaddr_t regs_va)
     asm volatile("mfence" ::: "memory");
 
     // 3) 关 timer0..2 中断（只计数）。head_regs_t 是 packed，不能取字段引用 —— 用宏原地读改写。
-    uint32_t timer_count = (uint32_t)gcap.num_tim_cap + 1;
+    u32 timer_count = (u32)gcap.num_tim_cap + 1;
 #define HPET_DISABLE_TIMER(REG)                        \
     do {                                               \
         HPET::reg_layout::TIMER_CONFIG_CAP _tc;        \
@@ -103,11 +104,11 @@ void init_hpet_early(vaddr_t regs_va)
 // 不用 __uint128_t 除法（会引 __udivti3 / libgcc）：拆成 64 位运算。
 //   us = (count / 1e9) * period + (count % 1e9) * period / 1e9
 // 第二项 < 1e9 * period ≤ 1e9 * 2^32 < 2^63 安全；实际 period ~7e7（~14.3MHz）时首项亦远不溢出。
-extern "C" uint64_t now_ts_us()
+extern "C" u64 now_ts_us()
 {
     if (!g_hpet_regs) return 0;
-    uint64_t count = g_hpet_regs->main_counter_value;
-    uint64_t q = count / FS_PER_US;
-    uint64_t r = count % FS_PER_US;
+    u64 count = g_hpet_regs->main_counter_value;
+    u64 q = count / FS_PER_US;
+    u64 r = count % FS_PER_US;
     return q * g_hpet_period_fs + (r * g_hpet_period_fs) / FS_PER_US;
 }

@@ -13,7 +13,7 @@
  *   · FS_block 恒 4096B；设备 LBS 可以是 512/4096，按
  *     `world_base_lba * lbs == 4096` 换算。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "util/crc32.h"
 #include "abi/env_page_space.h"
 #include "init/core_hardwares/block_device.h"
@@ -28,23 +28,23 @@
 
 namespace rfs {
 
-inline constexpr uint64_t fs_block_bytes  = 4096;   ///< FS_block 恒 4K
-inline constexpr uint64_t piece_bytes     = 8192;   ///< inode/B+tree 片 8K
-inline constexpr uint32_t inodes_per_piece = 32;    ///< 每 8K 片 32 个 256B inode
-inline constexpr uint64_t inode_bytes     = 256;    ///< raven_Inode_t
+inline constexpr u64 fs_block_bytes  = 4096;   ///< FS_block 恒 4K
+inline constexpr u64 piece_bytes     = 8192;   ///< inode/B+tree 片 8K
+inline constexpr u32 inodes_per_piece = 32;    ///< 每 8K 片 32 个 256B inode
+inline constexpr u64 inode_bytes     = 256;    ///< raven_Inode_t
 /* DMA scratch 目标 1 MiB：设备单命令上限由 PRP/MDTS 决定（本机 PRP ≈ 2 MiB），
  * 大请求才能摊薄小命令延迟（真盘 64K 单条 ~0.4ms，1 MiB 单条 ~0.37ms@2.9GB/s）。
  * 分配要物理连续：拿不到按 512K/256K/64K 阶梯回退（见 rfs_io.cpp::init）。 */
-inline constexpr uint64_t scratch_bytes     = 1 * 1024 * 1024;
-inline constexpr uint64_t scratch_min_bytes = 64 * 1024;
+inline constexpr u64 scratch_bytes     = 1 * 1024 * 1024;
+inline constexpr u64 scratch_min_bytes = 64 * 1024;
 
 /* ── 位图粒度：1 个盘上位图块 = 4K × 8bit = 32768 bit（128MiB 数据区）──
  * mkfs v2.0 的几何（每 32768 块一个位图块）与 blk_group 单分片的片下限
  * 都用这一对常量；`bitmap_block_bytes` 必须等于 fs_block_bytes（下面有
  * static_assert 锁死）。名字从 W2 的 bitmap_window_* 改来——窗口分配器已在
  * W4 换芯时删除，这个常量现在描述的是「一个位图块的粒度」，不再是内存窗口。 */
-inline constexpr uint64_t bitmap_block_bytes = 4096;
-inline constexpr uint64_t bitmap_block_bits  = bitmap_block_bytes * 8;  ///< 32768 bit
+inline constexpr u64 bitmap_block_bytes = 4096;
+inline constexpr u64 bitmap_block_bits  = bitmap_block_bytes * 8;  ///< 32768 bit
 
 struct mount;
 
@@ -74,11 +74,11 @@ struct mount;
  * 也不可用于非 GCC 编译器；本项目内核/宿主自测均为 g++，符合宪法 §1.2。
  */
 inline __attribute__((always_inline)) void
-rfs_log(const rfs_env_t* env, uint8_t level, const char* fmt, ...)
+rfs_log(const rfs_env_t* env, u8 level, const char* fmt, ...)
     __attribute__((format(printf, 3, 4)));
 
 inline __attribute__((always_inline)) void
-rfs_log(const rfs_env_t* env, uint8_t level, const char* fmt, ...)
+rfs_log(const rfs_env_t* env, u8 level, const char* fmt, ...)
 {
     if (env != nullptr && env->log != nullptr && env->log->log != nullptr) {
         env->log->log(env->log->ctx, level, fmt, __builtin_va_arg_pack());
@@ -90,8 +90,8 @@ rfs_log(const rfs_env_t* env, uint8_t level, const char* fmt, ...)
 /**
  * 墙钟分派。env->clock->now 与 platform_time_now 同一契约（一次调用 = 一个
  * 相干瞬间；posix_s == 0 = 本世界无墙钟），见 util/wall_clock.h。
- * 类型对齐已静态确认：wall_clock_point_t::nanoseconds 是 uint32_t，
- * wall_clock_env_t::now 的第三个入参正是 uint32_t*。
+ * 类型对齐已静态确认：wall_clock_point_t::nanoseconds 是 u32，
+ * wall_clock_env_t::now 的第三个入参正是 u32*。
  */
 inline void rfs_time_now(const rfs_env_t* env, wall_clock_point_t* out)
 {
@@ -134,7 +134,7 @@ inline bool rfs_dma_env_usable(const rfs_env_t* env)
  * 页框大小守卫见 rfs_dma_env_usable：page_space_4k 的 to_pa / page_count 是
  * 编译期常量口径，世界若给的不是 4K 页框，换算会整段错位 —— 退回旧路径。
  */
-inline bool rfs_dma_alloc(const rfs_env_t* env, uint64_t bytes, uint32_t align,
+inline bool rfs_dma_alloc(const rfs_env_t* env, u64 bytes, u32 align,
                           dma_mem* out)
 {
     if (out == nullptr) return false;
@@ -145,17 +145,17 @@ inline bool rfs_dma_alloc(const rfs_env_t* env, uint64_t bytes, uint32_t align,
     }
     if (bytes == 0) return false;
 
-    const uint64_t pages     = page_space_4k::page_count(bytes);
-    const uint8_t  align_ppn = page_space_4k::align_ppn_log2(align);
+    const u64 pages     = page_space_4k::page_count(bytes);
+    const u8  align_ppn = page_space_4k::align_ppn_log2(align);
     if (pages == 0) return false;
 
-    const uint64_t ppn = (align_ppn == 0)
+    const u64 ppn = (align_ppn == 0)
                              ? env->page->calloc(env->page->ctx, pages)
                              : env->page->calloc_alignlog2(env->page->ctx, pages,
                                                            align_ppn);
     if (!page_space_4k::valid(ppn)) return false;
 
-    const uint64_t pa = page_space_4k::to_pa(ppn);
+    const u64 pa = page_space_4k::to_pa(ppn);
     void* va = env->window->ram_va(env->window->ctx, pa);
     if (va == nullptr) {
         /* 拿不到 VA 的页框无人能用：立刻归还，别把它记成一次泄漏 */
@@ -181,22 +181,22 @@ inline void rfs_dma_free(const rfs_env_t* env, dma_mem m)
         return;
     }
 
-    const uint64_t pages = m.bytes >> page_space_4k::pg_size_log2;
+    const u64 pages = m.bytes >> page_space_4k::pg_size_log2;
     if (pages == 0) return;
     env->page->free(env->page->ctx, m.pa >> page_space_4k::pg_size_log2, pages);
 }
 
 /// 从 SB 推导出的几何。所有块号都是 FS_block 坐标（0 = SB 之后第一块）。
 struct geom {
-    uint32_t lbs            = 4096;
-    uint64_t world_base_lba = 1;   ///< FS_block[0] 在设备 LBA 空间的起点（mkfs 契约：1×4Kn）
-    uint64_t total_blocks   = 0;
-    uint64_t bitmap_start   = 0;
-    uint64_t bitmap_blocks  = 0;
-    uint64_t inode_plane_base = 0; ///< inode 数据面**首个**物理片基（日志/观察用）
-    uint64_t inode_plane_end  = 0; ///< 数据面物理上界（max phys+length；结构区推导）
-    uint64_t inode_pieces     = 0; ///< 8K 片数（inode 上限 = pieces × 32）
-    uint64_t root_dentry_blk  = 0; ///< root inode.data_root（dentry 树根）
+    u32 lbs            = 4096;
+    u64 world_base_lba = 1;   ///< FS_block[0] 在设备 LBA 空间的起点（mkfs 契约：1×4Kn）
+    u64 total_blocks   = 0;
+    u64 bitmap_start   = 0;
+    u64 bitmap_blocks  = 0;
+    u64 inode_plane_base = 0; ///< inode 数据面**首个**物理片基（日志/观察用）
+    u64 inode_plane_end  = 0; ///< 数据面物理上界（max phys+length；结构区推导）
+    u64 inode_pieces     = 0; ///< 8K 片数（inode 上限 = pieces × 32）
+    u64 root_dentry_blk  = 0; ///< root inode.data_root（dentry 树根）
 };
 
 /**
@@ -238,56 +238,56 @@ public:
      * @param dev 借入的块设备；失败时内部已回滚并把 dev_ 置空。
      * @param lbs 设备逻辑块大小；0 按 4096 处理。
      */
-    bool init(mount& m, blk::device* dev, uint32_t lbs);
+    bool init(mount& m, blk::device* dev, u32 lbs);
     void shutdown();
 
     /// 挂载读 SB 后才知道 world_base_lba；之前只允许 read_sb / read_lba。
-    void set_world_base_lba(uint64_t v) { world_base_lba_ = v; }
+    void set_world_base_lba(u64 v) { world_base_lba_ = v; }
 
     /// 设备 LBA 0 起读 4K（Primary Superblock）。
     bool read_sb(void* dst);
 
     /// 设备 LBA 原语（count 单位 = 设备逻辑块）。
-    bool read_lba(uint64_t lba, uint64_t count, void* dst);
-    bool write_lba(uint64_t lba, uint64_t count, const void* src);
+    bool read_lba(u64 lba, u64 count, void* dst);
+    bool write_lba(u64 lba, u64 count, const void* src);
 
     /// FS_block 原语（4K；自动换算 world_base_lba / LBS）。
-    bool read_block(uint64_t blk, void* dst);
-    bool write_block(uint64_t blk, const void* src);
+    bool read_block(u64 blk, void* dst);
+    bool write_block(u64 blk, const void* src);
 
     /// 8K 片原语（blk 必须偶；B+tree 节点 / inode 数据面片）。
-    bool read_piece(uint64_t blk, void* dst);
-    bool write_piece(uint64_t blk, const void* src);
+    bool read_piece(u64 blk, void* dst);
+    bool write_piece(u64 blk, const void* src);
 
     /// 批量 FS_block（n 无上限，内部按 scratch 分片）。
-    bool read_blocks(uint64_t blk, uint64_t n, void* dst);
-    bool write_blocks(uint64_t blk, uint64_t n, const void* src);
+    bool read_blocks(u64 blk, u64 n, void* dst);
+    bool write_blocks(u64 blk, u64 n, const void* src);
 
     bool flush();
 
     blk::device* dev() const { return dev_; }
-    uint32_t lbs() const { return lbs_; }
-    uint64_t world_base_lba() const { return world_base_lba_; }
+    u32 lbs() const { return lbs_; }
+    u64 world_base_lba() const { return world_base_lba_; }
     void* scratch_va() const { return scratch_.va; }
-    uint64_t scratch_pa() const { return scratch_.pa; }
-    uint64_t scratch_size() const { return scratch_.bytes; }
+    u64 scratch_pa() const { return scratch_.pa; }
+    u64 scratch_size() const { return scratch_.bytes; }
 
     /// 4K 单块暂存页（DMA）。成功时 *out 指向 page_ 的 CPU 地址。
-    bool read_block_dma(uint64_t blk, uint8_t** out);
-    uint8_t* page_va() const { return static_cast<uint8_t*>(page_.va); }
+    bool read_block_dma(u64 blk, u8** out);
+    u8* page_va() const { return static_cast<u8*>(page_.va); }
 
     /// 8K 片暂存（DMA）：直接对设备读/写，不经 scratch、无 memcpy。
-    bool read_piece_dma(uint64_t blk);
-    bool write_piece_dma(uint64_t blk);
-    uint8_t* piece_va() const { return static_cast<uint8_t*>(piece_.va); }
+    bool read_piece_dma(u64 blk);
+    bool write_piece_dma(u64 blk);
+    u8* piece_va() const { return static_cast<u8*>(piece_.va); }
 
 private:
     blk::device* dev_ = nullptr;
     dma_mem      scratch_{};
     dma_mem      page_{};     ///< 4K 单块暂存（DMA）
     dma_mem      piece_{};    ///< 8K inode 片暂存（DMA）
-    uint32_t     lbs_ = 4096;
-    uint64_t     world_base_lba_ = 1;
+    u32     lbs_ = 4096;
+    u64     world_base_lba_ = 1;
 
     /** 分配这三块缓冲的那个世界的 env（init 时从 mount 取，shutdown 归还时用）。
      *  必须与分配时同一份，否则会把 init 页框池的页还给别的池子。 */
@@ -306,9 +306,9 @@ private:
  * 本账本是动态的（extent 缩容可能涉及成百上千条记录），按 ino 分桶。
  */
 struct pending_free {
-    uint64_t ino    = 0;   ///< 归属 inode（提交点分组）
-    uint64_t base   = 0;   ///< FS_block 基块
-    uint64_t blocks = 0;   ///< 块数
+    u64 ino    = 0;   ///< 归属 inode（提交点分组）
+    u64 base   = 0;   ///< FS_block 基块
+    u64 blocks = 0;   ///< 块数
 };
 
 class pending_frees {
@@ -319,14 +319,14 @@ public:
     pending_frees& operator=(const pending_frees&) = delete;
 
     /// 挂账一条区间（base/blocks 非零）。返回 false = 堆耗尽（区间未挂上）。
-    bool add(uint64_t ino, uint64_t base, uint64_t blocks);
+    bool add(u64 ino, u64 base, u64 blocks);
     /// 释放 ino 名下全部挂账（**调用前该 inode 必须已成功写回盘面**）。
-    void flush(mount& m, uint64_t ino);
+    void flush(mount& m, u64 ino);
     /// 丢弃全部挂账（只泄漏，不提前 free）。
     void drop();
     /// 观察口（自测）：条目数 / 某 inode 的挂账块数
-    uint32_t count() const { return n_; }
-    uint64_t blocks_for(uint64_t ino) const;
+    u32 count() const { return n_; }
+    u64 blocks_for(u64 ino) const;
 
     /// 堆能力注入（mount::boot 调用一次，必须早于任何 add）。
     void set_heap(const heap_env_t* h) { heap_ = h; }
@@ -335,8 +335,8 @@ private:
     bool grow();
     const heap_env_t* heap_ = nullptr;  ///< 由 mount::boot 注入；nullptr = 迁移期旧路径
     pending_free* v_ = nullptr;
-    uint32_t n_   = 0;
-    uint32_t cap_ = 0;
+    u32 n_   = 0;
+    u32 cap_ = 0;
 };
 
 /**
@@ -381,12 +381,12 @@ struct mount {
      *   · blk_alloc 的落点守卫只剩两头：落进 [0, floor) 或 ≥ data_end = 位图
      *     漏标（命中 = 回滚树 + RC_ERR_STATE）。
      */
-    uint8_t* bitmap_ = nullptr;             ///< 常驻；4K 对齐；大小 = bitmap_blocks × 4K
-    uint64_t bitmap_bytes_ = 0;
-    uint64_t meta_floor_ = 0;               ///< = 1（拍板 2026-11-18：只保块 0 SB 区；根 dentry 归 §5.4 断言③）
-    uint64_t data_start_ = 0;               ///< = meta_floor_
-    uint64_t data_end_   = 0;               ///< = g.bitmap_start
-    uint64_t blk_free_overlap_ = 0;         ///< 幂等释放吞掉的重叠次数（诊断）
+    u8* bitmap_ = nullptr;             ///< 常驻；4K 对齐；大小 = bitmap_blocks × 4K
+    u64 bitmap_bytes_ = 0;
+    u64 meta_floor_ = 0;               ///< = 1（拍板 2026-11-18：只保块 0 SB 区；根 dentry 归 §5.4 断言③）
+    u64 data_start_ = 0;               ///< = meta_floor_
+    u64 data_end_   = 0;               ///< = g.bitmap_start
+    u64 blk_free_overlap_ = 0;         ///< 幂等释放吞掉的重叠次数（诊断）
     blk_group blocks_;                      ///< 块组（单分片）：区间树 + 位图两份账
 
     fr_allocator  fr_alloc_;     ///< inode 数据面 fr（快照 load / sync 仍在本类）
@@ -395,7 +395,7 @@ struct mount {
     pending_frees pending_;      ///< W6：inode 提交后再释放的物理区间
     bool     mounted = false;
     bool     unclean_prev_ = false;  ///< 上次会话没有干净卸载收据（write_lifecycle(true) 判定）
-    uint64_t mount_start_s = 0;  ///< 本次挂载的墙钟秒（system_mount_time_accumulate 用）
+    u64 mount_start_s = 0;  ///< 本次挂载的墙钟秒（system_mount_time_accumulate 用）
 
     /* ── 块操作的全部入口（调用点只允许走这里，不直接碰 blocks_）──
      *
@@ -406,25 +406,25 @@ struct mount {
     /// 硬分配：best-fit + 2^align_log2 对齐。成功后校验落点不越出
     /// [meta_floor_, data_end_)；越界 = 位图漏标 → 回滚树并 RC_ERR_STATE。
     /// @return RC_OK / RC_ERR_NO_BLOCK / RC_ERR_STATE
-    int blk_alloc(uint64_t count, uint8_t align_log2, uint64_t* base);
+    int blk_alloc(u64 count, u8 align_log2, u64* base);
 
     /// 软分配（hint 起扫、允许部分交付），语义对位 blk_group::alloc_soft。
     /// @return RC_OK（*got ∈ [1, want]）/ RC_ERR_NO_BLOCK / RC_ERR_STATE
-    int blk_alloc_soft(uint64_t want, uint64_t* base, uint64_t* got);
+    int blk_alloc_soft(u64 want, u64* base, u64* got);
 
     /// 物理尾锚定认领：从 after_base 的紧邻块起认领 ≤ count 的连续空闲前缀。
     /// @return RC_OK（*got ≥ 1，可能 < count）/ RC_ERR_NO_BLOCK（*got = 0）/
     ///         RC_ERR_STATE（参数非法 / 落在不可搬迁结构区）
-    int blk_occupy_tail(uint64_t after_base, uint64_t count, uint64_t* got);
+    int blk_occupy_tail(u64 after_base, u64 count, u64* got);
 
     /// 释放 [base, base+count)。**幂等**：整段已空闲（RC_ERR_OVERLAP）按成功
     /// 返回并累加 blk_free_overlap_ ——既有 46 处调用点依赖重复释放不报错。
     /// 部分重叠时 blk_group 不会释放任何一段（只泄漏，不误放他人块）。
     /// @return RC_OK / RC_ERR_STATE（越出数据区）
-    int blk_free(uint64_t base, uint64_t count);
+    int blk_free(u64 base, u64 count);
 
     /// 某块是否已占用（越界 false）。
-    bool blk_test(uint64_t blk) const;
+    bool blk_test(u64 blk) const;
 
     /**
      * 把一段已归属但盘面位图漏标的块重新钉成 used（崩溃恢复专用）。
@@ -433,7 +433,7 @@ struct mount {
      * 发放（mkfs 的根 dentry 叶可能在块 0），视为已受保护；越出数据区 /
      * 占块失败 → RC_ERR_STATE。只供 reconcile_inode_free_set 用，热路径不用。
      */
-    int blk_mark_used(uint64_t base, uint64_t count);
+    int blk_mark_used(u64 base, u64 count);
 
     /// 常驻位图整幅写回盘面（无 dirty 概念）。@return RC_OK / RC_ERR_IO
     int blk_bitmap_flush();
@@ -452,10 +452,10 @@ struct mount {
 
     /// 可分配区空间账（只读；字段与旧 blk_allocator::space 同口径）。
     struct space_info {
-        uint64_t data_start;
-        uint64_t data_end;
-        uint64_t free_blocks;
-        uint64_t largest_run;
+        u64 data_start;
+        u64 data_end;
+        u64 free_blocks;
+        u64 largest_run;
     };
     /// @return RC_OK / RC_ERR_STATE（未挂载）
     int space_scan(space_info* out);
@@ -491,7 +491,7 @@ struct mount {
     /// 析构即卸载（RAII）：避免持有者只 delete 不 shutdown 时漏掉窗口/scratch。
     ~mount() { shutdown(); }
 
-    uint64_t inode_count() const { return g.inode_pieces * inodes_per_piece; }
+    u64 inode_count() const { return g.inode_pieces * inodes_per_piece; }
 
     /**
      * 分配一个 inode 槽（W7.5）：fr best-fit；用尽 → **grow** 增片后重试。
@@ -499,7 +499,7 @@ struct mount {
      * @return RC_OK / RC_ERR_NO_INODE / RC_ERR_NO_BLOCK（卷满增片失败）/
      *         RC_ERR_STATE / RC_ERR_IO
      */
-    int alloc_inode(uint64_t* ino);
+    int alloc_inode(u64* ino);
 
     /// 上次会话是否缺干净卸载收据（由 write_lifecycle(true) 在 boot 末尾判定）。
     /// 只表达「盘上 fr 可能落后于 inode 写入」这一事实，不代表本次挂载已修复。
@@ -533,7 +533,7 @@ struct mount {
  * `rfs::crc32_compute` 这个名字只是让既有调用点与宿主测试不改名；
  * 新代码直接包含 util/crc32.h，不要再从这里借道。
  */
-inline uint32_t crc32_compute(const void* data, uint64_t len)
+inline u32 crc32_compute(const void* data, u64 len)
 {
     return crc32::compute(data, len);
 }
@@ -542,8 +542,8 @@ inline uint32_t crc32_compute(const void* data, uint64_t len)
  * inode 访问（W7.5：direct + tree 两态统一走 iplane::locate，不再做 direct 算术）。
  * inode_write 做 8K 片 RMW，不维护任何缓存。
  */
-bool inode_read(mount& m, uint64_t ino, raven_Inode_t* out);
-bool inode_write(mount& m, uint64_t ino, const raven_Inode_t& in);
+bool inode_read(mount& m, u64 ino, raven_Inode_t* out);
+bool inode_write(mount& m, u64 ino, const raven_Inode_t& in);
 
 /* ════════════════════════════════════════════════════════════════
  * inode 时间戳 —— 建/改文件时必须落盘的东西

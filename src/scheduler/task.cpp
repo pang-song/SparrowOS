@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "Scheduler/task.h"
 #include "Scheduler/task_pool.h"
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"
@@ -24,7 +25,7 @@ task::~task()
     delete[] name;
 }
 
-bool task::usage_of_search_set_tid(uint64_t new_tid)
+bool task::usage_of_search_set_tid(u64 new_tid)
 {
     if (this->current_event_start_stamp)
         return false;
@@ -86,7 +87,7 @@ void task::task_event_shift(event_type_t new_event)
     if (new_event == this->current_event) {
     } else {
         miusecond_time_stamp_t now_stamp = ktime::get_microsecond_stamp();
-        uint64_t elapse = now_stamp - this->current_event_start_stamp;
+        u64 elapse = now_stamp - this->current_event_start_stamp;
         this->accumulates_time_bank[this->current_event] += elapse;
         this->accumulates_counters_bank[this->current_event]++;
         this->current_event_start_stamp = now_stamp;
@@ -97,10 +98,10 @@ void task::task_event_shift(event_type_t new_event)
 static char* task_name_dup(const char* name)
 {
     if (name == nullptr) return nullptr;
-    const uint64_t len = (uint64_t)strlen_in_kernel(name);
+    const u64 len = (u64)strlen_in_kernel(name);
     char* copy = new char[len + 1];
     if (copy == nullptr) return nullptr;
-    for (uint64_t i = 0; i <= len; ++i)
+    for (u64 i = 0; i <= len; ++i)
         copy[i] = name[i];
     return copy;
 }
@@ -120,7 +121,7 @@ char* task::name_deep_copy(const char* name)
     return task_name_dup(name);
 }
 
-void task::idle_specified_constructor(task* task_ptr, uint32_t processor_id)
+void task::idle_specified_constructor(task* task_ptr, u32 processor_id)
 {
     task_ptr->task_state = task_state_t::init;
     task_ptr->current_event = event_type_t::init;
@@ -132,7 +133,7 @@ void task::idle_specified_constructor(task* task_ptr, uint32_t processor_id)
     // ps / panic 事后分析只能看到 "(unnamed)"，且无法与池内任务区分。
     char buf[24];
     static constexpr char PREFIX[] = "idle_";
-    uint64_t n = 0;
+    u64 n = 0;
     while (PREFIX[n] != '\0' && n + 1 < sizeof(buf)) {
         buf[n] = PREFIX[n];
         ++n;
@@ -215,7 +216,7 @@ bool task::resurrect()
 {
     if (this->task_state != zombie) return false;
     task_event_shift(event_type_t::init);
-    for (uint32_t i = 1; i < event_type_COUNT; ++i) {
+    for (u32 i = 1; i < event_type_COUNT; ++i) {
         accumulates_time_bank[i] = 0;
         accumulates_counters_bank[i] = 0;
     }
@@ -223,7 +224,7 @@ bool task::resurrect()
     return true;
 }
 
-uint64_t task::get_tid() const
+u64 task::get_tid() const
 {
     return this->tid;
 }

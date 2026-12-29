@@ -14,6 +14,7 @@
  * 长度正好是 scratch 的整数块倍数，天然满足设备“长度按 dma_alignment 整倍”
  * 的硬契约。不做地址合法性校验（与 blk::device 同约定：越界由设备报错）。
  */
+#include "abi/base_types.h"
 #include "init/ravenfs/rfs_internal.h"
 
 namespace rfs {
@@ -23,7 +24,7 @@ io::~io()
     shutdown();
 }
 
-bool io::init(mount& m, blk::device* dev, uint32_t lbs)
+bool io::init(mount& m, blk::device* dev, u32 lbs)
 {
     if (dev == nullptr) return false;
 
@@ -35,12 +36,12 @@ bool io::init(mount& m, blk::device* dev, uint32_t lbs)
     world_base_lba_ = 1;   /* 挂载读 SB 后由 set_world_base_lba 覆盖 */
     env_ = m.env;          /* 三块缓冲的归属世界（nullptr = 旧平台自由函数） */
 
-    uint32_t align = dev->dma_alignment();
+    u32 align = dev->dma_alignment();
     if (align < 4096) align = 4096;
 
     /* 阶梯分配：1 MiB → 512K → 256K → 64K。free_ram_explore 要求物理连续，
      * 启动早期不一定拿得到 1 MiB；拿不到就退，绝不因此挂载失败。 */
-    uint64_t want = scratch_bytes;
+    u64 want = scratch_bytes;
     while (!rfs_dma_alloc(env_, want, align, &scratch_)) {
         if (want <= scratch_min_bytes) {
             dev_ = nullptr;
@@ -88,24 +89,24 @@ void io::shutdown()
 bool io::read_sb(void* dst)
 {
     if (lbs_ == 0) return false;
-    const uint64_t count = fs_block_bytes / lbs_;
+    const u64 count = fs_block_bytes / lbs_;
     if (count == 0) return false;      /* lbs > 4K：本裁剪版不支持 */
     return read_lba(0, count, dst);
 }
 
-bool io::read_lba(uint64_t lba, uint64_t count, void* dst)
+bool io::read_lba(u64 lba, u64 count, void* dst)
 {
     if (dev_ == nullptr || !scratch_.valid() || dst == nullptr) return false;
     if (lbs_ == 0) return false;
     if (count == 0) return true;       /* 空操作 */
 
-    const uint64_t per_chunk = scratch_.bytes / lbs_;
+    const u64 per_chunk = scratch_.bytes / lbs_;
     if (per_chunk == 0) return false;
 
-    auto* out = static_cast<uint8_t*>(dst);
-    uint64_t done = 0;
+    auto* out = static_cast<u8*>(dst);
+    u64 done = 0;
     while (done < count) {
-        uint64_t chunk = count - done;
+        u64 chunk = count - done;
         if (chunk > per_chunk) chunk = per_chunk;
 
         if (!dev_->read(lba + done, chunk, scratch_.pa).ok()) {
@@ -117,19 +118,19 @@ bool io::read_lba(uint64_t lba, uint64_t count, void* dst)
     return true;
 }
 
-bool io::write_lba(uint64_t lba, uint64_t count, const void* src)
+bool io::write_lba(u64 lba, u64 count, const void* src)
 {
     if (dev_ == nullptr || !scratch_.valid() || src == nullptr) return false;
     if (lbs_ == 0) return false;
     if (count == 0) return true;
 
-    const uint64_t per_chunk = scratch_.bytes / lbs_;
+    const u64 per_chunk = scratch_.bytes / lbs_;
     if (per_chunk == 0) return false;
 
-    const auto* in = static_cast<const uint8_t*>(src);
-    uint64_t done = 0;
+    const auto* in = static_cast<const u8*>(src);
+    u64 done = 0;
     while (done < count) {
-        uint64_t chunk = count - done;
+        u64 chunk = count - done;
         if (chunk > per_chunk) chunk = per_chunk;
 
         __builtin_memcpy(scratch_.va, in + done * lbs_, chunk * lbs_);
@@ -141,55 +142,55 @@ bool io::write_lba(uint64_t lba, uint64_t count, const void* src)
     return true;
 }
 
-bool io::read_block(uint64_t blk, void* dst)
+bool io::read_block(u64 blk, void* dst)
 {
-    const uint64_t per_block = fs_block_bytes / lbs_;
+    const u64 per_block = fs_block_bytes / lbs_;
     if (per_block == 0) return false;
     return read_lba(world_base_lba_ + blk * per_block, per_block, dst);
 }
 
-bool io::write_block(uint64_t blk, const void* src)
+bool io::write_block(u64 blk, const void* src)
 {
-    const uint64_t per_block = fs_block_bytes / lbs_;
+    const u64 per_block = fs_block_bytes / lbs_;
     if (per_block == 0) return false;
     return write_lba(world_base_lba_ + blk * per_block, per_block, src);
 }
 
-bool io::read_piece(uint64_t blk, void* dst)
+bool io::read_piece(u64 blk, void* dst)
 {
     if ((blk & 1ULL) != 0) return false;   /* 8K 片起点必须 2 块对齐 */
-    const uint64_t per_block = fs_block_bytes / lbs_;
+    const u64 per_block = fs_block_bytes / lbs_;
     if (per_block == 0) return false;
     return read_lba(world_base_lba_ + blk * per_block, 2 * per_block, dst);
 }
 
-bool io::write_piece(uint64_t blk, const void* src)
+bool io::write_piece(u64 blk, const void* src)
 {
     if ((blk & 1ULL) != 0) return false;
-    const uint64_t per_block = fs_block_bytes / lbs_;
+    const u64 per_block = fs_block_bytes / lbs_;
     if (per_block == 0) return false;
     return write_lba(world_base_lba_ + blk * per_block, 2 * per_block, src);
 }
 
-bool io::read_blocks(uint64_t blk, uint64_t n, void* dst)
+bool io::read_blocks(u64 blk, u64 n, void* dst)
 {
     if (dst == nullptr) return false;
     if (n == 0) return true;
 
-    const uint64_t per_block = fs_block_bytes / lbs_;
+    const u64 per_block = fs_block_bytes / lbs_;
     if (per_block == 0) return false;
 
     /* 一次最多搬 scratch 能装的块数；read_lba 内部还会再按它分片，两层同尺 */
-    const uint64_t blocks_per_chunk = scratch_.bytes / fs_block_bytes;
+    const u64 blocks_per_chunk = scratch_.bytes / fs_block_bytes;
     if (blocks_per_chunk == 0) return false;
 
-    auto* out = static_cast<uint8_t*>(dst);
-    uint64_t done = 0;
+    auto* out = static_cast<u8*>(dst);
+    u64 done = 0;
     while (done < n) {
-        uint64_t chunk = n - done;
+        u64 chunk = n - done;
         if (chunk > blocks_per_chunk) chunk = blocks_per_chunk;
 
-        const uint64_t lba = world_base_lba_ + (blk + done) * per_block;
+        const u64 lba = world_base_lba_ + (blk + done) * per_block;
         if (!read_lba(lba, chunk * per_block, out + done * fs_block_bytes)) {
             return false;
         }
@@ -198,24 +199,24 @@ bool io::read_blocks(uint64_t blk, uint64_t n, void* dst)
     return true;
 }
 
-bool io::write_blocks(uint64_t blk, uint64_t n, const void* src)
+bool io::write_blocks(u64 blk, u64 n, const void* src)
 {
     if (src == nullptr) return false;
     if (n == 0) return true;
 
-    const uint64_t per_block = fs_block_bytes / lbs_;
+    const u64 per_block = fs_block_bytes / lbs_;
     if (per_block == 0) return false;
 
-    const uint64_t blocks_per_chunk = scratch_.bytes / fs_block_bytes;
+    const u64 blocks_per_chunk = scratch_.bytes / fs_block_bytes;
     if (blocks_per_chunk == 0) return false;
 
-    const auto* in = static_cast<const uint8_t*>(src);
-    uint64_t done = 0;
+    const auto* in = static_cast<const u8*>(src);
+    u64 done = 0;
     while (done < n) {
-        uint64_t chunk = n - done;
+        u64 chunk = n - done;
         if (chunk > blocks_per_chunk) chunk = blocks_per_chunk;
 
-        const uint64_t lba = world_base_lba_ + (blk + done) * per_block;
+        const u64 lba = world_base_lba_ + (blk + done) * per_block;
         if (!write_lba(lba, chunk * per_block, in + done * fs_block_bytes)) {
             return false;
         }
@@ -235,35 +236,35 @@ bool io::flush()
  * 也不做 CPU 侧 memcpy。调用方拿到的是 page_/piece_ 的 CPU 地址，用完即弃。
  * 单线程 + 每卷一份，调用方不得跨调用持有（见 io 类注释）。
  */
-bool io::read_block_dma(uint64_t blk, uint8_t** out)
+bool io::read_block_dma(u64 blk, u8** out)
 {
     if (out != nullptr) *out = nullptr;
     if (dev_ == nullptr || !page_.valid() || out == nullptr) return false;
-    const uint64_t per_block = fs_block_bytes / lbs_;
+    const u64 per_block = fs_block_bytes / lbs_;
     if (per_block == 0) return false;
 
     if (!dev_->read(world_base_lba_ + blk * per_block, per_block, page_.pa).ok()) {
         return false;
     }
-    *out = static_cast<uint8_t*>(page_.va);
+    *out = static_cast<u8*>(page_.va);
     return true;
 }
 
-bool io::read_piece_dma(uint64_t blk)
+bool io::read_piece_dma(u64 blk)
 {
     if (dev_ == nullptr || !piece_.valid()) return false;
     if ((blk & 1ULL) != 0) return false;   /* 8K 片起点必须 2 块对齐 */
-    const uint64_t per_block = fs_block_bytes / lbs_;
+    const u64 per_block = fs_block_bytes / lbs_;
     if (per_block == 0) return false;
     return dev_->read(world_base_lba_ + blk * per_block, 2 * per_block,
                       piece_.pa).ok();
 }
 
-bool io::write_piece_dma(uint64_t blk)
+bool io::write_piece_dma(u64 blk)
 {
     if (dev_ == nullptr || !piece_.valid()) return false;
     if ((blk & 1ULL) != 0) return false;
-    const uint64_t per_block = fs_block_bytes / lbs_;
+    const u64 per_block = fs_block_bytes / lbs_;
     if (per_block == 0) return false;
     return dev_->write(world_base_lba_ + blk * per_block, 2 * per_block,
                        piece_.pa).ok();

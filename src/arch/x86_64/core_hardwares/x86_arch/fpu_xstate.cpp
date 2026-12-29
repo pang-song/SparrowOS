@@ -14,6 +14,7 @@
 // 每任务分配 / 切换 / #NM 不在本文件（WP2-WP4）。
 // ════════════════════════════════════════════════════════════════════════
 
+#include "abi/base_types.h"
 #include "arch/x86_64/core_hardwares/fpu_xstate.h"
 
 #include "arch/x86_64/cpuid_intel.h"                  // fast_get_processor_id
@@ -32,19 +33,19 @@ namespace {
 // ── 常量 ────────────────────────────────────────────────────────────────
 // IA32_XSS 未收进 msr:: 命名空间（目前只有这里用，避免为单点扩共享头）。
 // 语义：监督态组件列表；0.1.0 一律置 0（PT/CET/UINTR 不进用户任务区）。
-constexpr uint32_t IA32_XSS_MSR = 0xDA0;
+constexpr u32 IA32_XSS_MSR = 0xDA0;
 
 // XCR0 用户组件位的全集（本代允许的比特）：x87/SSE/AVX + AVX-512 三件套。
-constexpr uint64_t XCR0_CORE_BITS  = (1ull << 0) | (1ull << 1) | (1ull << 2);
-constexpr uint64_t XCR0_AVX512_BITS = (1ull << 5) | (1ull << 6) | (1ull << 7);
+constexpr u64 XCR0_CORE_BITS  = (1ull << 0) | (1ull << 1) | (1ull << 2);
+constexpr u64 XCR0_AVX512_BITS = (1ull << 5) | (1ull << 6) | (1ull << 7);
 
 // 标准格式 legacy 区（512 B FXSAVE 区 + 64 B XSAVE header）。压缩格式同样
 // 以此为起点累加各组件大小（SDM XSAVES Operation：NEXT_FEATURE_OFFSET := 576）。
-constexpr uint32_t XSAVE_LEGACY_BYTES = 576;
+constexpr u32 XSAVE_LEGACY_BYTES = 576;
 
 // 模板区容量。P3（AVX-512）标准格式 2688 B 是当前上限；AMX 未开，不会更大。
 // 这里取 4 KiB 整，留出下一代的余量，同时不浪费太多 .bss。
-constexpr uint32_t TEMPLATE_CAPACITY = 4096;
+constexpr u32 TEMPLATE_CAPACITY = 4096;
 
 // 模板本体：64 B 对齐（XSAVE 区硬要求，未对齐 #GP），.bss 静态分配。
 //
@@ -52,67 +53,67 @@ constexpr uint32_t TEMPLATE_CAPACITY = 4096;
 //   · 它生命周期 = 内核，大小固定且可静态断言，没有"分配失败怎么办"的路径；
 //   · 不依赖 FPA/PHYACC 就绪，boot_probe_bsp 的插入位置更自由；
 //   · 4 KiB 的 .bss 对内核镜像可忽略，换来一条更短的失败面。
-alignas(64) uint8_t g_template_area[TEMPLATE_CAPACITY];
+alignas(64) u8 g_template_area[TEMPLATE_CAPACITY];
 
 // MXCSR 初始值：0x1F80 = 所有异常屏蔽 + 默认舍入 + FTZ/DAZ 关（SDM 复位值）。
-constexpr uint32_t MXCSR_INIT = 0x1F80u;
-const uint32_t g_mxcsr_init = MXCSR_INIT;
+constexpr u32 MXCSR_INIT = 0x1F80u;
+const u32 g_mxcsr_init = MXCSR_INIT;
 
 // ── CPUID / 控制寄存器薄封装（GPR-only）────────────────────────────────
-inline void cpuid_raw(uint32_t leaf, uint32_t sub,
-                      uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d)
+inline void cpuid_raw(u32 leaf, u32 sub,
+                      u32& a, u32& b, u32& c, u32& d)
 {
     a = leaf;
     c = sub;
     asm volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
 }
 
-inline uint64_t read_cr0()
+inline u64 read_cr0()
 {
-    uint64_t v;
+    u64 v;
     asm volatile("mov %%cr0, %0" : "=r"(v));
     return v;
 }
 
-inline void write_cr0(uint64_t v)
+inline void write_cr0(u64 v)
 {
     asm volatile("mov %0, %%cr0" : : "r"(v) : "memory");
 }
 
-inline uint64_t read_cr4()
+inline u64 read_cr4()
 {
-    uint64_t v;
+    u64 v;
     asm volatile("mov %%cr4, %0" : "=r"(v));
     return v;
 }
 
-inline uint64_t read_xcr0()
+inline u64 read_xcr0()
 {
-    uint32_t lo, hi;
+    u32 lo, hi;
     asm volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
-    return ((uint64_t)hi << 32) | lo;
+    return ((u64)hi << 32) | lo;
 }
 
-inline void write_xcr0(uint64_t v)
+inline void write_xcr0(u64 v)
 {
     asm volatile("xsetbv"
-                 : : "c"(0), "a"((uint32_t)v), "d"((uint32_t)(v >> 32))
+                 : : "c"(0), "a"((u32)v), "d"((u32)(v >> 32))
                  : "memory");
 }
 
 // 模板生成用的保存指令。mask 必须是 RFBM = XCR0（IA32_XSS=0）。
 // XSAVES 的 RFBM = (XCR0|IA32_XSS) AND EDX:EAX，传 0 会什么都不存。
-inline void insn_xsave(void* area, uint64_t mask)
+inline void insn_xsave(void* area, u64 mask)
 {
     asm volatile("xsave (%0)"
-                 : : "r"(area), "a"((uint32_t)mask), "d"((uint32_t)(mask >> 32))
+                 : : "r"(area), "a"((u32)mask), "d"((u32)(mask >> 32))
                  : "memory");
 }
 
-inline void insn_xsaves(void* area, uint64_t mask)
+inline void insn_xsaves(void* area, u64 mask)
 {
     asm volatile("xsaves (%0)"
-                 : : "r"(area), "a"((uint32_t)mask), "d"((uint32_t)(mask >> 32))
+                 : : "r"(area), "a"((u32)mask), "d"((u32)(mask >> 32))
                  : "memory");
 }
 
@@ -123,7 +124,7 @@ inline void insn_xsaves(void* area, uint64_t mask)
     init_fatal::halt(SRC_LOC());
 }
 
-const char* save_kind_name(uint32_t k)
+const char* save_kind_name(u32 k)
 {
     switch (static_cast<save_kind>(k)) {
     case save_kind::XSAVES:   return "XSAVES";
@@ -133,7 +134,7 @@ const char* save_kind_name(uint32_t k)
     return "?";
 }
 
-uint64_t align_up_64(uint64_t v) { return (v + 63ull) & ~63ull; }
+u64 align_up_64(u64 v) { return (v + 63ull) & ~63ull; }
 
 // 由 CPUID.0D.0:EAX（用户态支持位）推出本代的 XCR0 剪枝掩码。
 //
@@ -143,10 +144,10 @@ uint64_t align_up_64(uint64_t v) { return (v + 63ull) & ~63ull; }
 // 设计方口径（roadmap §5.0）：AVX-512 是「有就三个一起开、没有就停在 P2」的
 // 动态档，不是门槛；所以 EBX[16]=0 时不允许开这三位。若 0D.0:EAX 报了它们
 // 却没有 AVX512F，属于 CPUID 自相矛盾 → 由 *inconsistent 报告，调用方 fatal。
-uint64_t prune_xcr0(uint32_t supported_low, bool avx512f, bool* inconsistent)
+u64 prune_xcr0(u32 supported_low, bool avx512f, bool* inconsistent)
 {
-    uint64_t m = XCR0_CORE_BITS;
-    uint64_t avx512 = (uint64_t)supported_low & XCR0_AVX512_BITS;
+    u64 m = XCR0_CORE_BITS;
+    u64 avx512 = (u64)supported_low & XCR0_AVX512_BITS;
     const bool all_three = (avx512 == XCR0_AVX512_BITS);
     const bool enable    = all_three && avx512f;
     if (inconsistent) *inconsistent = (avx512 != 0) && !enable;
@@ -155,30 +156,30 @@ uint64_t prune_xcr0(uint32_t supported_low, bool avx512f, bool* inconsistent)
 }
 
 // 按剪枝掩码逐组件累加压缩格式容量（SDM：不能拿标准偏移当压缩偏移）。
-uint32_t compute_cmp_size(uint64_t xcr0)
+u32 compute_cmp_size(u64 xcr0)
 {
-    uint64_t cmp = XSAVE_LEGACY_BYTES;
-    for (uint32_t i = 2; i < 64; ++i) {
+    u64 cmp = XSAVE_LEGACY_BYTES;
+    for (u32 i = 2; i < 64; ++i) {
         if (((xcr0 >> i) & 1ull) == 0) continue;
-        uint32_t a, b, c, d;
+        u32 a, b, c, d;
         cpuid_raw(0x0D, i, a, b, c, d);   // EAX=size, EBX=标准偏移, ECX[1]=64B 对齐
-        uint64_t sz = a;
+        u64 sz = a;
         if (c & (1u << 1)) cmp = align_up_64(cmp);
         cmp += sz;
     }
-    return (uint32_t)cmp;
+    return (u32)cmp;
 }
 
 // 由组件标准偏移/大小推算标准格式总量，用于自检 CPUID.0D.0:EBX。
 // 只算 i>=2；legacy 区（含 header）固定 576 B。
-uint64_t compute_std_size(uint64_t xcr0)
+u64 compute_std_size(u64 xcr0)
 {
-    uint64_t std = XSAVE_LEGACY_BYTES;
-    for (uint32_t i = 2; i < 64; ++i) {
+    u64 std = XSAVE_LEGACY_BYTES;
+    for (u32 i = 2; i < 64; ++i) {
         if (((xcr0 >> i) & 1ull) == 0) continue;
-        uint32_t a, b, c, d;
+        u32 a, b, c, d;
         cpuid_raw(0x0D, i, a, b, c, d);   // EBX = 标准格式偏移
-        uint64_t end = (uint64_t)b + a;
+        u64 end = (u64)b + a;
         if (end > std) std = end;
     }
     return std;
@@ -190,14 +191,14 @@ uint64_t compute_std_size(uint64_t xcr0)
 void boot_probe_bsp()
 {
     // 1. 硬门槛 —— kernel 侧再断言一次（不能假设 init 已经查过）─────────
-    uint32_t a1, b1, c1, d1;
+    u32 a1, b1, c1, d1;
     cpuid_raw(0x01, 0, a1, b1, c1, d1);
     if ((d1 & (1u << 24)) == 0) fatal("FXSR absent (CPUID.1:EDX[24])");
     if ((d1 & (1u << 26)) == 0) fatal("SSE2 absent (CPUID.1:EDX[26])");
     if ((c1 & (1u << 26)) == 0) fatal("XSAVE absent (CPUID.1:ECX[26])");
     if ((c1 & (1u << 28)) == 0) fatal("AVX absent (CPUID.1:ECX[28])");
 
-    uint32_t a7, b7, c7, d7;
+    u32 a7, b7, c7, d7;
     cpuid_raw(0x07, 0, a7, b7, c7, d7);
     if ((b7 & (1u << 5)) == 0)  fatal("AVX2 absent (CPUID.7.0:EBX[5])");
     if ((b7 & (1u << 7)) == 0)  fatal("SMEP absent (CPUID.7.0:EBX[7])");
@@ -208,18 +209,18 @@ void boot_probe_bsp()
     if ((read_cr4() & (1ull << 22)) != 0) fatal("CR4.PKE set — PKRU should be pruned");
 
     // 2. XCR0 剪枝 ──────────────────────────────────────────────────────
-    uint32_t a0d, b0d, c0d, d0d;
+    u32 a0d, b0d, c0d, d0d;
     cpuid_raw(0x0D, 0, a0d, b0d, c0d, d0d);
-    if ((a0d & (uint32_t)XCR0_CORE_BITS) != (uint32_t)XCR0_CORE_BITS)
+    if ((a0d & (u32)XCR0_CORE_BITS) != (u32)XCR0_CORE_BITS)
         fatal("CPUID.0D.0:EAX lacks x87/SSE/AVX supported bits");
     bool avx512_inconsistent = false;
     const bool avx512f = (b7 & (1u << 16)) != 0;   // CPUID.7.0:EBX[16] = AVX512F
-    uint64_t xcr0 = prune_xcr0(a0d, avx512f, &avx512_inconsistent);
+    u64 xcr0 = prune_xcr0(a0d, avx512f, &avx512_inconsistent);
     if (avx512_inconsistent)
         fatal("AVX-512 XCR0 bits 5/6/7 without AVX512F, or only partially reported");
 
     // 3. IA32_XSS = 0（仅当 XSAVES 存在时该 MSR 影响保存格式）──────────────
-    uint32_t a0d1, b0d1, c0d1, d0d1;
+    u32 a0d1, b0d1, c0d1, d0d1;
     cpuid_raw(0x0D, 1, a0d1, b0d1, c0d1, d0d1);
     const bool has_xsaves   = (a0d1 & (1u << 3)) != 0;
     const bool has_xsaveopt = (a0d1 & (1u << 0)) != 0;
@@ -234,10 +235,10 @@ void boot_probe_bsp()
 
     // 5. 尺寸：std_size 必须在 XSETBV 之后读（CPUID.0D.0:EBX 反映当前 XCR0）─
     cpuid_raw(0x0D, 0, a0d, b0d, c0d, d0d);
-    uint32_t std_size = b0d;
-    uint32_t cmp_size = compute_cmp_size(xcr0);
-    uint64_t expect_std = compute_std_size(xcr0);
-    if ((uint64_t)std_size != expect_std) {
+    u32 std_size = b0d;
+    u32 cmp_size = compute_cmp_size(xcr0);
+    u64 expect_std = compute_std_size(xcr0);
+    if ((u64)std_size != expect_std) {
         init_printk("[fpu] std_size mismatch: cpuid=%u expected=%lu xcr0=0x%llx",
                     std_size, (unsigned long)expect_std,
                     (unsigned long long)xcr0);
@@ -249,7 +250,7 @@ void boot_probe_bsp()
     if (has_xsaves)        kind = save_kind::XSAVES;
     else if (has_xsaveopt) kind = save_kind::XSAVEOPT;
 
-    uint32_t area_size = (kind == save_kind::XSAVES) ? cmp_size : std_size;
+    u32 area_size = (kind == save_kind::XSAVES) ? cmp_size : std_size;
     if (area_size > TEMPLATE_CAPACITY) {
         init_printk("[fpu] area_size=%u exceeds template capacity %u",
                     area_size, TEMPLATE_CAPACITY);
@@ -259,7 +260,7 @@ void boot_probe_bsp()
     // 7. 生成模板 ───────────────────────────────────────────────────────
     //   先清 TS（单线程、boot 窗口内），FNINIT + LDMXCSR(0x1F80)，再用与
     //   热路径同族的指令写出；XSAVEOPT 依赖 modified 状态，不用于模板。
-    uint64_t cr0 = read_cr0();
+    u64 cr0 = read_cr0();
     write_cr0(cr0 & ~(1ull << 3));            // CR0.TS = 0
     asm volatile("fninit" : : : "memory");
     asm volatile("ldmxcsr %0" : : "m"(g_mxcsr_init) : "memory");
@@ -285,19 +286,19 @@ void boot_probe_bsp()
     // 8. 发布 g_fpu（release）───────────────────────────────────────────
     // 每核快照：BSP 只写自己的槽（AP 各自写自己的，见 boot_load_ap）。
     {
-        uint32_t self = fast_get_processor_id();
+        u32 self = fast_get_processor_id();
         if (self < 64) g_fpu.cpu_xcr0[self] = xcr0;
     }
     g_fpu.xcr0          = xcr0;
     g_fpu.area_size     = area_size;
     g_fpu.std_size      = std_size;
     g_fpu.cmp_size      = cmp_size;
-    g_fpu.save_kind     = static_cast<uint32_t>(kind);
+    g_fpu.save_kind     = static_cast<u32>(kind);
     g_fpu.template_area = g_template_area;
     // xcr0 也用原子写，避免「plain store / atomic load」混用；
     // 真正的发布闸门是 ready 的 release store。
     __atomic_store_n(&g_fpu.xcr0, xcr0, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_fpu.ready, (uint8_t)1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_fpu.ready, (u8)1, __ATOMIC_RELEASE);
 
     init_printk("[fpu] xcr0=0x%llx area=%u std=%u cmp=%u save=%s xstate=on",
                 (unsigned long long)xcr0, area_size, std_size, cmp_size,
@@ -309,7 +310,7 @@ void boot_load_ap()
 {
     if (__atomic_load_n(&g_fpu.ready, __ATOMIC_ACQUIRE) == 0)
         fatal("AP: fpu template not published by BSP");
-    uint64_t want = __atomic_load_n(&g_fpu.xcr0, __ATOMIC_ACQUIRE);
+    u64 want = __atomic_load_n(&g_fpu.xcr0, __ATOMIC_ACQUIRE);
     if (want == 0) fatal("AP: published xcr0 == 0");
 
     if ((read_cr4() & (1ull << 18)) == 0) fatal("AP: CR4.OSXSAVE clear");
@@ -319,17 +320,17 @@ void boot_load_ap()
 
     // 同型号异构核的掩护：本核 CPUID 剪枝后必须与 BSP 相等。
     // AVX-512 的取舍规则与 BSP 完全一致（0D.0:EAX bits 5/6/7 + 7.0:EBX[16]）。
-    uint32_t a0d, b0d, c0d, d0d;
+    u32 a0d, b0d, c0d, d0d;
     cpuid_raw(0x0D, 0, a0d, b0d, c0d, d0d);
-    uint32_t a7, b7, c7, d7;
+    u32 a7, b7, c7, d7;
     cpuid_raw(0x07, 0, a7, b7, c7, d7);
     bool avx512_inconsistent = false;
-    uint64_t mask = prune_xcr0(a0d, (b7 & (1u << 16)) != 0, &avx512_inconsistent);
+    u64 mask = prune_xcr0(a0d, (b7 & (1u << 16)) != 0, &avx512_inconsistent);
     if (avx512_inconsistent)
         fatal("AP: AVX-512 XCR0 bits reported without AVX512F");
-    if (((uint64_t)a0d & mask) != want) {
+    if (((u64)a0d & mask) != want) {
         init_printk("[fpu] AP: xcr0 mismatch cpuid&mask=0x%llx bsp=0x%llx",
-                    (unsigned long long)((uint64_t)a0d & mask),
+                    (unsigned long long)((u64)a0d & mask),
                     (unsigned long long)want);
         fatal("AP: CPUID mask inconsistent with BSP");
     }
@@ -337,12 +338,12 @@ void boot_load_ap()
     // 收回内核绊线：AP 起的是内核线程，CR0.TS=1 是 I3 不变量（内核任何时刻
     // 不得静默碰 FPU，除非正在运行一个已装入状态的用户任务）。BSP 在模板
     // 生成后已置 1，AP 不能漏；首个 switch_in 会按任务状态重新设定 TS。
-    uint64_t cr0 = read_cr0();
+    u64 cr0 = read_cr0();
     write_cr0(cr0 | (1ull << 3));     // CR0.TS = 1（读-改-写，保留其他位）
 
     // 每核快照：只写自己的槽，供 kshell `fpu` 命令事后核对（只读）。
     {
-        uint32_t self = fast_get_processor_id();
+        u32 self = fast_get_processor_id();
         if (self < 64) g_fpu.cpu_xcr0[self] = read_xcr0();
     }
 

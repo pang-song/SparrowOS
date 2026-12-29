@@ -11,6 +11,7 @@
  *   · 业务层直接 panic_v2(nullptr, ...)：panic 采样调用瞬间的调用栈即可。
  * ════════════════════════════════════════════════════════════════════════ */
 
+#include "abi/base_types.h"
 #include "Scheduler/kthread_core.h"
 #include "Scheduler/per_processor_scheduler.h"
 #include "Scheduler/wait_queue.h"
@@ -90,10 +91,10 @@ void kthread_yield_core(kthread_ctx_ops& ctx)
 //   2. 无超时兜底：判谓词 + 入队与唤醒侧严格互斥；
 //   3. 返回值 0 = 谓词已翻、没等；1 = 阻塞后被唤醒（唤醒者按既有约定覆盖）。
 void block_if_equal_core(task_wait_queue* q,
-                         uint64_t* check_address,
-                         uint64_t block_token,
+                         u64* check_address,
+                         u64 block_token,
                          task::event_type_t wait_type,
-                         uint8_t wait_kind,
+                         u8 wait_kind,
                          kthread_ctx_ops& ctx)
 {
     task* blocked_task = kthread_current_task();
@@ -158,8 +159,8 @@ void block_if_equal_core(task_wait_queue* q,
 // 等待者（槽位复用/记账错误）→ 就地 panic。返回值 0/1 同 7 号。
 void block_if_equal_slot_core(spinlock_cpp_t* lk,
                               task** slot,
-                              uint64_t* check_address,
-                              uint64_t block_token,
+                              u64* check_address,
+                              u64 block_token,
                               task::event_type_t wait_type,
                               kthread_ctx_ops& ctx)
 {
@@ -193,7 +194,7 @@ void block_if_equal_slot_core(spinlock_cpp_t* lk,
                         panic_state_failed("block_if_equal_slot");
                     blocked_task->task_event_shift(wait_type);
                     blocked_task->on_blockers_queue_bit = true;
-                    blocked_task->wait_kind = (uint8_t)sync_wait_kind_t::wait_generic;
+                    blocked_task->wait_kind = (u8)sync_wait_kind_t::wait_generic;
                 }
             }
             if (!killed) {
@@ -221,8 +222,8 @@ void block_if_equal_slot_core(spinlock_cpp_t* lk,
 // save_current 整字保存。保存与挂 timer/置 blocked 在同一 task_lock 临界区内，
 // 保证任务被唤醒者认领前现场已完整。
 [[noreturn]] void sleep_hres_core(task* sleeper_task,
-                                   uint64_t us,
-                                   uint64_t default_ret,
+                                   u64 us,
+                                   u64 default_ret,
                                    kthread_ctx_ops& ctx)
 {
     ktime::per_cpu_timer_base& base = ktime::timer_base();
@@ -248,7 +249,7 @@ void block_if_equal_slot_core(spinlock_cpp_t* lk,
             // 属主核：本任务节点是直接 insert 的，不经过 timer_register，
             // 必须在这里自己盖戳。timer_cancel_sync 靠它判断「同核直摘 / 跨核
             // returnable IPI」；漏写会退化成「都以为是 cpu0」。
-            n.owner_cpu = (uint8_t)kthread_current_cpu();
+            n.owner_cpu = (u8)kthread_current_cpu();
             n.next_due  = nullptr;
             if (!sleeper_task->set_blocked())
                 panic_state_failed("hres sleep");

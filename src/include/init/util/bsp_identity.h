@@ -26,7 +26,7 @@
  *   · 必须在 serial_port_init() + init_ring_bind() 之后调用（要同时写串口与环）。
  */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 /**
  * @brief 打印 BSP 身份事实（vendor / brand / 签名 / APIC ID / 混合核类型 / L3）。
@@ -35,7 +35,7 @@
  *        用来说明「BSP 是从多少颗里选出来的」——单核机器上这个字段不影响结论，
  *        混合核机器上它是判断"选到 P 还是 E"的分母。
  */
-void bsp_identity_report(uint32_t logical_processor_count);
+void bsp_identity_report(u32 logical_processor_count);
 
 /**
  * @brief 取 L3 统一缓存字节数（CPUID.04H 遍历，level==3）。
@@ -44,4 +44,4 @@ void bsp_identity_report(uint32_t logical_processor_count);
  * 每条 64B 行是否自逐出）。留这一个入口，避免两处各自遍历 CPUID.04H
  * 得到两份可能不一致的缓存尺寸。取不到返回 0（调用方按未知处理）。
  */
-uint64_t bsp_l3_bytes();
+u64 bsp_l3_bytes();

@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "memory/memory_base.h"
 #include "abi/boot.h"
 //
@@ -21,30 +21,30 @@ struct RSDP_struct{
     // ACPI 1.0 基本字段 (前20字节)
     //
     char     Signature[8];          // 签名: "RSD PTR " (包含末尾空格)
-    uint8_t     Checksum;              // 前20字节的校验和 (字节0-19，包含本字段，总和必须为0)
+    u8     Checksum;              // 前20字节的校验和 (字节0-19，包含本字段，总和必须为0)
     char     OemId[6];              // OEM提供的厂商识别字符串
-    uint8_t     Revision;              // 结构版本号 (ACPI 1.0为0，当前为2)
-    uint32_t    RsdtAddress;           // RSDT的32位物理地址
+    u8     Revision;              // 结构版本号 (ACPI 1.0为0，当前为2)
+    u32    RsdtAddress;           // RSDT的32位物理地址
     
     //
     // ACPI 2.0+ 扩展字段
     //
-    uint32_t    Length;                // 整个RSDP表的长度(字节)，从偏移0开始
-    uint64_t    XsdtAddress;           // XSDT的64位物理地址
-    uint8_t     ExtendedChecksum;      // 整个表的校验和(包含两个校验和字段)
-    uint8_t     Reserved[3];           // 保留字段
+    u32    Length;                // 整个RSDP表的长度(字节)，从偏移0开始
+    u64    XsdtAddress;           // XSDT的64位物理地址
+    u8     ExtendedChecksum;      // 整个表的校验和(包含两个校验和字段)
+    u8     Reserved[3];           // 保留字段
 } __attribute__((packed));
 
 struct ACPI_Table_Header {
     char        Signature[4];        // 4字节 @偏移0: 表标识符的ASCII字符串表示
-    uint32_t Length;            // 4字节 @偏移4: 整个表的长度（包含表头）
-    uint8_t  Revision;          // 1字节 @偏移8: 对应签名字段的结构版本号
-    uint8_t  Checksum;          // 1字节 @偏移9: 整个表的校验和（包含本字段，总和必须为0）
+    u32 Length;            // 4字节 @偏移4: 整个表的长度（包含表头）
+    u8  Revision;          // 1字节 @偏移8: 对应签名字段的结构版本号
+    u8  Checksum;          // 1字节 @偏移9: 整个表的校验和（包含本字段，总和必须为0）
     char        OEMID[6];            // 6字节 @偏移10: OEM提供的厂商标识字符串
     char        OEM_Table_ID[8];     // 8字节 @偏移16: OEM提供的特定数据表标识字符串
-    uint32_t OEM_Revision;      // 4字节 @偏移24: OEM提供的版本号
+    u32 OEM_Revision;      // 4字节 @偏移24: OEM提供的版本号
     char        Creator_ID[4];       // 4字节 @偏移28: 创建此表的工具厂商ID
-    uint32_t Creator_Revision;  // 4字节 @偏移32: 创建此表的工具版本号
+    u32 Creator_Revision;  // 4字节 @偏移32: 创建此表的工具版本号
 
 } __attribute__((packed));
 
@@ -53,7 +53,7 @@ struct ACPI_Table_Header {
 //
 struct XSDT_Table {
     struct ACPI_Table_Header Header;
-    uint64_t Entry[/* 可变数量 */];
+    u64 Entry[/* 可变数量 */];
 } __attribute__((packed));
 
 //
@@ -61,13 +61,13 @@ struct XSDT_Table {
 //
 struct FADT_Table {
     struct ACPI_Table_Header Header;
-    uint32_t FirmwareCtrl;              // 32位FACS地址
-    uint32_t Dsdt;                      // 32位DSDT地址
+    u32 FirmwareCtrl;              // 32位FACS地址
+    u32 Dsdt;                      // 32位DSDT地址
     
     // 其他字段省略，这里只保留关键字段用于演示
-    uint8_t  Reserved0[12];             // 保留字段
+    u8  Reserved0[12];             // 保留字段
     
-    uint32_t SMI_CommandPort;           // SMI命令I/O端口
+    u32 SMI_CommandPort;           // SMI命令I/O端口
 
 } __attribute__((packed));
 
@@ -76,14 +76,14 @@ struct FADT_Table {
 //
 struct FACS_Table {
     char     Signature[4];              // "FACS"
-    uint32_t Length;                    // 表长度
-    uint32_t HardwareSignature;         // 硬件配置签名
-    uint32_t FirmwareWakingVector;      // 32位唤醒向量
-    uint32_t GlobalLock;                // 全局锁
-    uint32_t Flags;                     // 标志位
-    uint64_t XFirmwareWakingVector;     // 64位唤醒向量
-    uint8_t  Version;                   // 版本
-    uint8_t  Reserved[31];              // 保留字段
+    u32 Length;                    // 表长度
+    u32 HardwareSignature;         // 硬件配置签名
+    u32 FirmwareWakingVector;      // 32位唤醒向量
+    u32 GlobalLock;                // 全局锁
+    u32 Flags;                     // 标志位
+    u64 XFirmwareWakingVector;     // 64位唤醒向量
+    u8  Version;                   // 版本
+    u8  Reserved[31];              // 保留字段
 } __attribute__((packed));
 
 //
@@ -91,8 +91,8 @@ struct FACS_Table {
 //
 struct MADT_Table {
     struct ACPI_Table_Header Header;
-    uint32_t LocalApicAddress;          // 本地APIC地址
-    uint32_t Flags;                     // 多种标志
+    u32 LocalApicAddress;          // 本地APIC地址
+    u32 Flags;                     // 多种标志
     // 后续是可变长度的APIC结构数组
 } __attribute__((packed));
 
@@ -119,51 +119,51 @@ struct SSDT_Table {
 //
 struct MCFG_Table {
     struct ACPI_Table_Header Header;
-    uint8_t  Reserved[8];               // 保留字段
+    u8  Reserved[8];               // 保留字段
     // 后续是设备配置空间描述符数组
 } __attribute__((packed));
 struct HPET_Table {
         struct ACPI_Table_Header Header;
-        uint32_t  Hardware_Rev_ID;         // 硬件修订ID
-        uint32_t  reserved;
+        u32  Hardware_Rev_ID;         // 硬件修订ID
+        u32  reserved;
         phyaddr_t Base_Address;            // HPET寄存器的物理基地址
-        uint32_t reserved2;
+        u32 reserved2;
     }__attribute__((packed));
 // 将4字符ACPI签名转换为uint32（小端序）
-constexpr uint32_t make_acpi_signature(const char* str) {
-    return static_cast<uint32_t>(str[0]) |
-           static_cast<uint32_t>(str[1]) << 8 |
-           static_cast<uint32_t>(str[2]) << 16 |
-           static_cast<uint32_t>(str[3]) << 24;
+constexpr u32 make_acpi_signature(const char* str) {
+    return static_cast<u32>(str[0]) |
+           static_cast<u32>(str[1]) << 8 |
+           static_cast<u32>(str[2]) << 16 |
+           static_cast<u32>(str[3]) << 24;
 }
 
 // 条件编译支持C和C++
-static constexpr uint32_t XSDT_SIGNATURE_UINT32 = make_acpi_signature(ACPI_XSDT_SIGNATURE); // 'XSDT'
-static constexpr uint32_t FADT_SIGNATURE_UINT32 = make_acpi_signature(ACPI_FADT_SIGNATURE); // 'FACP'
-static constexpr uint32_t FACS_SIGNATURE_UINT32 = make_acpi_signature(ACPI_FACS_SIGNATURE); // 'FACS'
-static constexpr uint32_t MADT_SIGNATURE_UINT32 = make_acpi_signature(ACPI_MADT_SIGNATURE); // 'APIC'
-static constexpr uint32_t DSDT_SIGNATURE_UINT32 = make_acpi_signature(ACPI_DSDT_SIGNATURE); // 'DSDT'
-static constexpr uint32_t SSDT_SIGNATURE_UINT32 = make_acpi_signature(ACPI_SSDT_SIGNATURE); // 'SSDT'
-static constexpr uint32_t MCFG_SIGNATURE_UINT32 = make_acpi_signature(ACPI_MCFG_SIGNATURE); // 'MCFG'
-static constexpr uint32_t HPET_SIGNATURE_UINT32 = make_acpi_signature(ACPI_HPET_SIGNATURE);
-static constexpr uint32_t DMAR_SIGNATURE_UINT32 = make_acpi_signature(ACPI_DMAR_SIGNATURE);
+static constexpr u32 XSDT_SIGNATURE_UINT32 = make_acpi_signature(ACPI_XSDT_SIGNATURE); // 'XSDT'
+static constexpr u32 FADT_SIGNATURE_UINT32 = make_acpi_signature(ACPI_FADT_SIGNATURE); // 'FACP'
+static constexpr u32 FACS_SIGNATURE_UINT32 = make_acpi_signature(ACPI_FACS_SIGNATURE); // 'FACS'
+static constexpr u32 MADT_SIGNATURE_UINT32 = make_acpi_signature(ACPI_MADT_SIGNATURE); // 'APIC'
+static constexpr u32 DSDT_SIGNATURE_UINT32 = make_acpi_signature(ACPI_DSDT_SIGNATURE); // 'DSDT'
+static constexpr u32 SSDT_SIGNATURE_UINT32 = make_acpi_signature(ACPI_SSDT_SIGNATURE); // 'SSDT'
+static constexpr u32 MCFG_SIGNATURE_UINT32 = make_acpi_signature(ACPI_MCFG_SIGNATURE); // 'MCFG'
+static constexpr u32 HPET_SIGNATURE_UINT32 = make_acpi_signature(ACPI_HPET_SIGNATURE);
+static constexpr u32 DMAR_SIGNATURE_UINT32 = make_acpi_signature(ACPI_DMAR_SIGNATURE);
 class acpimgr_t {
 private:
-    uint32_t vSSDT_OFFSET[40];
+    u32 vSSDT_OFFSET[40];
     // 对应的uint32_t类型常量
 
-    uint16_t xsdt_entry_count;    
-    uint32_t RSDP_OFFSET;
-    uint32_t XSDT_OFFSET;
-    uint32_t FADT_OFFSET;
-    uint32_t FACS_OFFSET;
-    uint32_t MADT_OFFSET;
-    uint32_t DSDT_OFFSET;
-    uint32_t MCFG_OFFSET;
-    uint32_t HPET_OFFSET;
-    uint32_t DMAR_OFFSET;
+    u16 xsdt_entry_count;    
+    u32 RSDP_OFFSET;
+    u32 XSDT_OFFSET;
+    u32 FADT_OFFSET;
+    u32 FACS_OFFSET;
+    u32 MADT_OFFSET;
+    u32 DSDT_OFFSET;
+    u32 MCFG_OFFSET;
+    u32 HPET_OFFSET;
+    u32 DMAR_OFFSET;
     vaddr_t acpi_seg_vbase;
-    uint64_t acpi_seg_size;
+    u64 acpi_seg_size;
     phyaddr_t acpi_seg_pbase;   
 public:
 

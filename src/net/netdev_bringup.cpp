@@ -14,6 +14,7 @@
  *     一致）；构造后不重复构造，避免把在跑的数据面换掉；
  *   · ready 才返回指针；失败原因落 kout（前端只看到 nullptr）。
  */
+#include "abi/base_types.h"
 #include "net/netdev_bringup.h"
 
 #include "abi/usercall_abi.h"                                // O_RDONLY / sparrow_stat
@@ -41,7 +42,7 @@ bool streq(const char* a, const char* b)
 {
     if (a == nullptr || b == nullptr)
         return false;
-    uint32_t i = 0;
+    u32 i = 0;
     while (a[i] != '\0' && b[i] != '\0') {
         if (a[i] != b[i])
             return false;
@@ -50,7 +51,7 @@ bool streq(const char* a, const char* b)
     return a[i] == '\0' && b[i] == '\0';
 }
 
-bool is_e1000e_82574_family(uint16_t device_id)
+bool is_e1000e_82574_family(u16 device_id)
 {
     using namespace e1000e_abi::device::id;
     return device_id == E82574L || device_id == E82574LA ||
@@ -60,7 +61,7 @@ bool is_e1000e_82574_family(uint16_t device_id)
 // ── PCIe 扫描上下文（两个驱动各一份，避免用 void* 猜类型）──────────
 struct scan_ctx {
     pcie_cfg::bdf_t first{};
-    uint32_t        count;
+    u32        count;
 };
 
 void scan_e1000e_cb(const pcie_cfg::bdf_t& bdf, void* ud)
@@ -96,8 +97,8 @@ void scan_r8169_cb(const pcie_cfg::bdf_t& bdf, void* ud)
 }
 
 // ── 静态设备实例（每驱动一份；永不 delete）─────────────────────────
-alignas(64) uint8_t g_e1000e_storage[sizeof(e1000e_device_v1_t)];
-alignas(64) uint8_t g_r8169_storage[sizeof(r8169_device_v1_t)];
+alignas(64) u8 g_e1000e_storage[sizeof(e1000e_device_v1_t)];
+alignas(64) u8 g_r8169_storage[sizeof(r8169_device_v1_t)];
 e1000e_device_v1_t* g_e1000e = nullptr;
 r8169_device_v1_t*  g_r8169  = nullptr;
 bool g_e1000e_built = false;
@@ -115,7 +116,7 @@ const char*  g_claimed_driver = nullptr;
  * 失败路径（含 profile 未打包固件时的 -ENOENT）不 panic、不找 initramfs 兜底。
  */
 bool r8169_lookup_firmware(r8169_blob_desc* out, phyaddr_t* out_pa,
-                           uint64_t* out_alloc_bytes)
+                           u64* out_alloc_bytes)
 {
     if (out == nullptr || out_pa == nullptr || out_alloc_bytes == nullptr)
         return false;
@@ -143,14 +144,14 @@ bool r8169_lookup_firmware(r8169_blob_desc* out, phyaddr_t* out_pa,
 
     sparrow_stat st{};
     if (vfs_fstat(f, &st) != 0 || !SPARROW_S_ISREG(st.st_mode) ||
-        st.st_size <= 0 || static_cast<uint64_t>(st.st_size) > 0xFFFFFFFFull) {
+        st.st_size <= 0 || static_cast<u64>(st.st_size) > 0xFFFFFFFFull) {
         pr_err("[netdev] r8169 fw: not a regular file or bad size\n");
         vfs_file_put(f);
         vfs_view_put(view);
         return false;
     }
-    const uint64_t size = static_cast<uint64_t>(st.st_size);
-    const uint64_t alloc_bytes = (size + 4095ull) & ~4095ull;
+    const u64 size = static_cast<u64>(st.st_size);
+    const u64 alloc_bytes = (size + 4095ull) & ~4095ull;
 
     phyaddr_t pa = 0;
     int alloc_rc = FreePagesAllocator::alloc(alloc_bytes, BUDDY_ALLOC_EXACT, page_state_t::kernel_pinned, &pa);
@@ -161,11 +162,11 @@ bool r8169_lookup_firmware(r8169_blob_desc* out, phyaddr_t* out_pa,
         return false;
     }
 
-    auto* buf = reinterpret_cast<uint8_t*>(
+    auto* buf = reinterpret_cast<u8*>(
         static_cast<uintptr_t>(PHYACC_VA(pa)));
-    uint64_t got = 0;
+    u64 got = 0;
     while (got < size) {
-        const int64_t n = vfs_read(f, buf + got, size - got);
+        const i64 n = vfs_read(f, buf + got, size - got);
         if (n <= 0) {
             pr_err("[netdev] r8169 fw: read failed at %lu/%lu rc=%ld\n",
                    static_cast<unsigned long>(got),
@@ -176,20 +177,20 @@ bool r8169_lookup_firmware(r8169_blob_desc* out, phyaddr_t* out_pa,
             vfs_view_put(view);
             return false;
         }
-        got += static_cast<uint64_t>(n);
+        got += static_cast<u64>(n);
     }
     vfs_file_put(f);
     vfs_view_put(view);
 
     out->data = buf;
-    out->bytes = static_cast<uint32_t>(size);
+    out->bytes = static_cast<u32>(size);
     *out_pa = pa;
     *out_alloc_bytes = alloc_bytes;
     pr_info("[netdev] r8169 fw: bytes=%u\n", static_cast<unsigned>(out->bytes));
     return true;
 }
 
-void r8169_free_firmware(phyaddr_t pa, uint64_t alloc_bytes)
+void r8169_free_firmware(phyaddr_t pa, u64 alloc_bytes)
 {
     if (pa != 0 && alloc_bytes != 0)
         (void)FreePagesAllocator::free(pa, alloc_bytes, true);
@@ -249,7 +250,7 @@ net::device* bring_up_r8169()
 
     r8169_blob_desc fw{};
     phyaddr_t fw_pa = 0;
-    uint64_t fw_alloc_bytes = 0;
+    u64 fw_alloc_bytes = 0;
     if (!r8169_lookup_firmware(&fw, &fw_pa, &fw_alloc_bytes))
         return nullptr;
 

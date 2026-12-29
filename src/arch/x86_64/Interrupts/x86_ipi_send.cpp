@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "arch/x86_64/Interrupt_system/x86_vecs_deliver_mgr.h"
 #include "arch/x86_64/Interrupt_system/loacl_processor.h"
 #include "arch/x86_64/Interrupt_system/fixed_interrupt_vectors.h"
@@ -15,7 +16,7 @@
 
 #include <cerrno>
 extern "C" bool cmpxchg16b(void* ptr, void* expected, const void* desired);
-extern uint32_t logical_processor_count;
+extern u32 logical_processor_count;
 extern vm_interval conjucnt_GSs;
 
 // ── WP9B-2 诊断计数（无锁 relaxed 原子；只在非成功/异常分支累加）──
@@ -39,14 +40,14 @@ static inline void ret_ipi_diag_record_bad(const gs_complex_t* complex,
                                            const ipi_package_t* package,
                                            __uint128_t slot)
 {
-    __atomic_store_n(&g_ret_ipi_diag.last_unexpected_lo, (uint64_t)slot,
+    __atomic_store_n(&g_ret_ipi_diag.last_unexpected_lo, (u64)slot,
                      __ATOMIC_RELAXED);
     __atomic_store_n(&g_ret_ipi_diag.last_unexpected_hi,
-                     (uint64_t)(slot >> 64), __ATOMIC_RELAXED);
+                     (u64)(slot >> 64), __ATOMIC_RELAXED);
     __atomic_store_n(&g_ret_ipi_diag.last_unexpected_id, package->id,
                      __ATOMIC_RELAXED);
     __atomic_store_n(&g_ret_ipi_diag.last_unexpected_apic,
-                     (uint32_t)(package->is_apicid ? 1u : 0u),
+                     (u32)(package->is_apicid ? 1u : 0u),
                      __ATOMIC_RELAXED);
     (void)complex;
 }
@@ -91,7 +92,7 @@ extern "C" void returnable_ipi_diag_reset()
 }
 
 // ── 辅助：id → gs_complex_t* 解析 ─────────────────────────────────
-static gs_complex_t* resolve_target(uint32_t id, bool is_apicid)
+static gs_complex_t* resolve_target(u32 id, bool is_apicid)
 {
     if (is_apicid)
         return g_gs_by_apicid[id];
@@ -102,13 +103,13 @@ static gs_complex_t* resolve_target(uint32_t id, bool is_apicid)
 }
 
 // ── 辅助：取目标的 x2APIC ID（从 slot[1] 编码提取） ──────────────
-static uint32_t target_x2apicid(gs_complex_t* cx)
+static u32 target_x2apicid(gs_complex_t* cx)
 {
-    return (uint32_t)(cx->slots[PROCESSOR_ID_GS_INDEX] >> 32);
+    return (u32)(cx->slots[PROCESSOR_ID_GS_INDEX] >> 32);
 }
 
 // ── 辅助：构建定向 ICR ────────────────────────────────────────────
-static x2apic::x2apic_icr_t make_ipi_icr(uint8_t vec, uint32_t dest_apicid)
+static x2apic::x2apic_icr_t make_ipi_icr(u8 vec, u32 dest_apicid)
 {
     x2apic::x2apic_icr_t icr = {};
     icr.raw=0;
@@ -126,11 +127,11 @@ static x2apic::x2apic_icr_t make_ipi_icr(uint8_t vec, uint32_t dest_apicid)
 // 只写 ICR，不等待结果，因此可在中断上下文调用（RX/TX 完成路径）。
 // 目标核的 IPI_RESCHED 处理体是 resched()，它自带「正在调度」门，
 // 重复投递是幂等的。
-extern "C" void send_resched_ipi(uint32_t processor_id)
+extern "C" void send_resched_ipi(u32 processor_id)
 {
     if (processor_id >= logical_processor_count)
         return;
-    const uint32_t apicid = tran_get_x2apic_id(processor_id);
+    const u32 apicid = tran_get_x2apic_id(processor_id);
     if (apicid == 0xFFFFFFFFu)
         return;
     x2apic::x2apic_driver::raw_send_ipi(
@@ -142,7 +143,7 @@ extern "C" bool cacheline_wait(void* addr);// false=store 唤醒, true=超时/�
 // KVM/BARE_METAL + WAITPKG → UMONITOR + cacheline_wait
 // TCG / 无 WAITPKG         → pause() spin
 // 返回 true=预期值到达, false=超时
-static bool ipi_wait_lo(volatile __uint128_t* slot, uint64_t deadline_us)
+static bool ipi_wait_lo(volatile __uint128_t* slot, u64 deadline_us)
 {
     /* 单次 WAITPKG 探测 (CPUID leaf 0x07, subleaf 0, ECX bit 5) */
     static bool waitpkg_checked = false;
@@ -154,7 +155,7 @@ static bool ipi_wait_lo(volatile __uint128_t* slot, uint64_t deadline_us)
     }
 
     /* 只读 lo64，避免编译器生成 __uint128_t 分裂读 */
-    volatile uint64_t* lo = (volatile uint64_t*)slot;
+    volatile u64* lo = (volatile u64*)slot;
 
     if (g_env == ENV_TCG || !has_waitpkg) {
         /* TCG / 无 WAITPKG → pause 自旋 */
@@ -217,20 +218,20 @@ __uint128_t returnable_ipi_send(ipi_package_t *package)
     /* 抢占 slot */
     __uint128_t expected = 0;
     __uint128_t desired  = package->func
-                         | ((__uint128_t)(uint64_t)package->arg << 64);
+                         | ((__uint128_t)(u64)package->arg << 64);
     if (!cmpxchg16b(&complex->local_ipi_complex, &expected, &desired)) {
         __atomic_add_fetch(&g_ret_ipi_diag.arm_busy, 1, __ATOMIC_RELAXED);
         return (__uint128_t)0 << 64 | 2;   // BUSY
     }
 
     /* 发 IPI */
-    uint32_t dest_apicid = package->is_apicid
+    u32 dest_apicid = package->is_apicid
         ? package->id
         : target_x2apicid(complex);
     x2apic::x2apic_driver::raw_send_ipi(make_ipi_icr(ipi_vecs::IPI_RETURNABLE, dest_apicid));
 
     /* 轮询结果：lo64 == 1 → target 已消费并写回 result_box */
-    uint64_t deadline = ktime::get_microsecond_stamp() + 100000;  // 100ms (真机 10ms 太紧)
+    u64 deadline = ktime::get_microsecond_stamp() + 100000;  // 100ms (真机 10ms 太紧)
     if (!ipi_wait_lo(&complex->local_ipi_complex, deadline)) {
         __atomic_add_fetch(&g_ret_ipi_diag.timeout_total, 1, __ATOMIC_RELAXED);
         // R6 迟到消费重检：
@@ -240,12 +241,12 @@ __uint128_t returnable_ipi_send(ipi_package_t *package)
         //  (d) 其它非零态（并发/异常残留）：记账并原子清槽，避免后续恒 BUSY；
         //      CAS 失败说明槽在快照后被改写，一律循环重读重试。
         bool late_have = false;
-        uint64_t late_result = 0;
+        u64 late_result = 0;
         bool unexpected_recorded = false;
         for (;;) {
             __uint128_t cur = slot_atomic_load(&complex->local_ipi_complex);
-            const uint64_t lo = static_cast<uint64_t>(cur);
-            const uint64_t hi = static_cast<uint64_t>(cur >> 64);
+            const u64 lo = static_cast<u64>(cur);
+            const u64 hi = static_cast<u64>(cur >> 64);
 
             if (lo == 1) {                                  // (a) 已回写结果
                 late_have = true;
@@ -309,12 +310,12 @@ __uint128_t returnable_ipi_send(ipi_package_t *package)
 
     /* 正常成功路径：atomic 快照取 result_box 并 CAS 清槽；若 CAS 失败
      * （槽在快照后被改写），循环重读重试，绝不留下 result_box 残留。 */
-    uint64_t result = 0;
+    u64 result = 0;
     bool have_result = false;
     for (;;) {
         __uint128_t cur = slot_atomic_load(&complex->local_ipi_complex);
-        const uint64_t lo = static_cast<uint64_t>(cur);
-        const uint64_t hi = static_cast<uint64_t>(cur >> 64);
+        const u64 lo = static_cast<u64>(cur);
+        const u64 hi = static_cast<u64>(cur >> 64);
         if (lo == 1) {
             result = hi;
             have_result = true;
@@ -356,11 +357,11 @@ __uint128_t returnable_ipi_send(ipi_package_t *package)
  * 抢占目标 slot → 发送 IPI_RUNAWAY → 立即返回
  * 返回值: lo64=结果码（1=成功, 2=抢占失败, 4=目标不存在）
  */
-uint64_t fly_ipi_send(ipi_package_t *package)
+u64 fly_ipi_send(ipi_package_t *package)
 {
     gs_complex_t* complex = resolve_target(package->id, package->is_apicid);
     if (!complex) {
-        pr_err("[DBG] fly_ipi_send: resolve_target(%u) = nullptr\n", (uint32_t)package->id);
+        pr_err("[DBG] fly_ipi_send: resolve_target(%u) = nullptr\n", (u32)package->id);
         return 4;
     }
     ipi_rpc_context_assert("fly_ipi_send: RPC called with IF=0 (must be thread ctx, no IF=0 critical section)");
@@ -369,27 +370,27 @@ uint64_t fly_ipi_send(ipi_package_t *package)
 
     __uint128_t expected = 0;
     __uint128_t desired  = package->func
-                         | ((__uint128_t)(uint64_t)package->arg << 64);
+                         | ((__uint128_t)(u64)package->arg << 64);
     if (!cmpxchg16b(&complex->local_ipi_complex, &expected, &desired)) {
         return 2;   // BUSY
     }
 
-    uint32_t dest_apicid = package->is_apicid
+    u32 dest_apicid = package->is_apicid
         ? package->id
         : target_x2apicid(complex);
 
     pr_info("[DBG] fly_ipi_send: dest_apicid=0x%llx (from slot[1]>>32)\n",
-            (unsigned long long)(uint32_t)dest_apicid);
+            (unsigned long long)(u32)dest_apicid);
 
     x2apic::x2apic_icr_t icr = make_ipi_icr(ipi_vecs::IPI_RUNAWAY, dest_apicid);
     x2apic::x2apic_driver::raw_send_ipi(icr);
 
     /* 轮询确认：target 将 lo64 置 1 表示已消费 */
-    uint64_t deadline = ktime::get_microsecond_stamp() + 100000;  // 100ms (真机 10ms 太紧)
+    u64 deadline = ktime::get_microsecond_stamp() + 100000;  // 100ms (真机 10ms 太紧)
     __uint128_t release_zero=0;
     if (!ipi_wait_lo(&complex->local_ipi_complex, deadline)) {
         pr_err("[DBG] fly_ipi_send: TIMEOUT, slot lo=0x%llx\n",
-               (unsigned long long)(uint64_t)complex->local_ipi_complex);
+               (unsigned long long)(u64)complex->local_ipi_complex);
         cmpxchg16b(&complex->local_ipi_complex, &desired, &release_zero);
         return 3;                         // 超时
     }
@@ -415,9 +416,9 @@ extern "C" void broadcast_halt()
 /* ===================================================================
  * halt_on — 定向停机（不碰 slot）
  * =================================================================== */
-extern "C" void halt_on(uint32_t id, bool is_apicid)
+extern "C" void halt_on(u32 id, bool is_apicid)
 {
-    uint32_t apicid = is_apicid ? id : target_x2apicid(
+    u32 apicid = is_apicid ? id : target_x2apicid(
         (gs_complex_t*)(conjucnt_GSs.vbase() + id * GS_COMPLEX_STRIDE));
     x2apic::x2apic_driver::raw_send_ipi(make_ipi_icr(ipi_vecs::IPI_HALT, apicid));
 }

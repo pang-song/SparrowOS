@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "memory/FreePagesAllocator.h"
 #include <cerrno>
 #include "memory/all_pages_arr.h"
@@ -18,37 +19,37 @@
 #include <stdlib.h>
 #endif
 namespace {
-static uint64_t fpa_get_cpu_count()
+static u64 fpa_get_cpu_count()
 {
 return logical_processor_count;
 }
 /* 原子空闲页计数（4K 页）：唯一 free 水位真值。Init 末尾按 BCB 实测赋值；
  * alloc/free/free_range 成功路径与 BCB 占用/归还页数严格配对更新。 */
-uint64_t g_fpa_free_pages = 0;
+u64 g_fpa_free_pages = 0;
 
-uint64_t fpa_scan_free_bytes_no_lock()
+u64 fpa_scan_free_bytes_no_lock()
 {
-    uint64_t bytes = 0;
-    for (uint64_t i = 0; i < FreePagesAllocator::BCB_count; ++i)
+    u64 bytes = 0;
+    for (u64 i = 0; i < FreePagesAllocator::BCB_count; ++i)
         bytes += FreePagesAllocator::BCBS[i].free_bytes();
     return bytes;
 }
 }
-uint64_t FreePagesAllocator::BCB_count;
+u64 FreePagesAllocator::BCB_count;
 FreePagesAllocator::BuddyControlBlock*FreePagesAllocator::BCBS;
 fpa_stats* FreePagesAllocator::statistics_arr;
-uint64_t*FreePagesAllocator::processors_preffered_bcb_idx;
+u64*FreePagesAllocator::processors_preffered_bcb_idx;
 namespace {
     struct BCB_plan_entry{
         phyaddr_t base;
-        uint8_t order;
+        u8 order;
     };
-    constexpr uint8_t min_bcb_order = 10;//4mb
+    constexpr u8 min_bcb_order = 10;//4mb
     // 初始化期定容计划数组的上限（栈上，16B/项）。
     //   cand 收集候选桶、plan 承载策略拆分后的构造计划；超限 fail-closed。
     //   256 项 = 4KB/数组，两个数组 8KB；RSP0 为 32KB，留足余量。
-    constexpr uint64_t FPA_MAX_PLAN_ENTRIES = 256;
-    uint64_t g_all_avaliable_mem_accumulate = 0;
+    constexpr u64 FPA_MAX_PLAN_ENTRIES = 256;
+    u64 g_all_avaliable_mem_accumulate = 0;
 }
 int FreePagesAllocator::Init(strategy_t strategy)
 {
@@ -57,10 +58,10 @@ int FreePagesAllocator::Init(strategy_t strategy)
     // 定容栈数组：不碰 new，计划规模在编译期有界；超限即失败（-ENOMEM）。
     BCB_plan_entry cand[FPA_MAX_PLAN_ENTRIES];
     BCB_plan_entry plan[FPA_MAX_PLAN_ENTRIES];
-    uint64_t cand_count = 0;
-    uint64_t plan_count = 0;
+    u64 cand_count = 0;
+    u64 plan_count = 0;
 
-    auto fail_capacity = [&](const char* stage, uint64_t need) -> int {
+    auto fail_capacity = [&](const char* stage, u64 need) -> int {
         init_printk("[FPA::Init] plan capacity exceeded: stage=%s need=%lu cap=%lu",
                     stage, (unsigned long)need, (unsigned long)FPA_MAX_PLAN_ENTRIES);
         return -ENOMEM;
@@ -70,7 +71,7 @@ int FreePagesAllocator::Init(strategy_t strategy)
     // interval_at() 每次从信息包内的 free_segs + phymem_segments 现解析，
     // 不按状态/光标过滤——分桶在整区间上进行，BCB 构造函数会逐页查账本写
     // order-0 叶子位图（允许内部肮脏）。
-    const uint64_t iv_count = page_frame_state_mgr::intervals_count_get();
+    const u64 iv_count = page_frame_state_mgr::intervals_count_get();
     if (iv_count == 0) {
         return -ENOMEM;
     }
@@ -79,27 +80,27 @@ int FreePagesAllocator::Init(strategy_t strategy)
     // 不再单独记账。候选集只收 order >= min_bcb_order 的桶。
 
     init_printk("[FPA::Init] intervals (from page_frame_state_mgr): %lu", (unsigned long)iv_count);
-    for (uint64_t i = 0; i < iv_count; ++i) {
+    for (u64 i = 0; i < iv_count; ++i) {
         page_frame_state_mgr::interval_view_t iv{};
         if (!page_frame_state_mgr::interval_at(i, &iv))
             return -EIO;
         const phyaddr_t seg_base = iv.base;
-        const uint64_t  seg_size = iv.numof4kbpgs << 12;
+        const u64  seg_size = iv.numof4kbpgs << 12;
         init_printk("  iv[%lu] base=0x%lx size=0x%lx end=0x%lx",
                     (unsigned long)i, (unsigned long)seg_base,
                     (unsigned long)seg_size, (unsigned long)(seg_base + seg_size));
         g_all_avaliable_mem_accumulate += seg_size;
 
-        uint64_t order_max = 0;
+        u64 order_max = 0;
         phyaddr_t base = seg_base;
         if (seg_base != 0) {
-            uint64_t tz = __builtin_ctzll(seg_base);
+            u64 tz = __builtin_ctzll(seg_base);
             order_max = (tz > 12) ? (tz - 12) : 0;
         }
         const phyaddr_t end = seg_base + seg_size;
 
         while (true) {
-            uint8_t order = static_cast<uint8_t>(order_max);
+            u8 order = static_cast<u8>(order_max);
             phyaddr_t top = base + (1ull << (order + 12));
             while (top > end) {
                 if (order == 0) break;
@@ -122,7 +123,7 @@ int FreePagesAllocator::Init(strategy_t strategy)
             if (base == 0) {
                 order_max = 0;
             } else {
-                uint64_t tz = __builtin_ctzll(base);
+                u64 tz = __builtin_ctzll(base);
                 order_max = (tz > 12) ? (tz - 12) : 0;
             }
         }
@@ -136,14 +137,14 @@ int FreePagesAllocator::Init(strategy_t strategy)
 
     // strategy 变换：cand → plan（原地数组，不建中间链表）。
     if (strategy.strategy == INIT_STRATEGY_MATCH_THREAD) {
-        uint64_t cpu_count = fpa_get_cpu_count();
+        u64 cpu_count = fpa_get_cpu_count();
         if (cpu_count == 0) {
             cpu_count = 1;
         }
-        uint64_t per_thread_bytes = g_all_avaliable_mem_accumulate / cpu_count;
-        uint8_t thread_fit_order = 0;
+        u64 per_thread_bytes = g_all_avaliable_mem_accumulate / cpu_count;
+        u8 thread_fit_order = 0;
         if (per_thread_bytes >= (1ull << 12)) {
-            thread_fit_order = static_cast<uint8_t>((63 - __builtin_clzll(per_thread_bytes)) - 12);
+            thread_fit_order = static_cast<u8>((63 - __builtin_clzll(per_thread_bytes)) - 12);
         }
         if (thread_fit_order < min_bcb_order) {
             thread_fit_order = min_bcb_order;
@@ -152,7 +153,7 @@ int FreePagesAllocator::Init(strategy_t strategy)
                     (unsigned long)cpu_count, (unsigned long)per_thread_bytes,
                     (unsigned long)thread_fit_order);
 
-        for (uint64_t ci = 0; ci < cand_count; ++ci) {
+        for (u64 ci = 0; ci < cand_count; ++ci) {
             const BCB_plan_entry e = cand[ci];
             if (e.order <= thread_fit_order) {
                 if (plan_count >= FPA_MAX_PLAN_ENTRIES)
@@ -160,9 +161,9 @@ int FreePagesAllocator::Init(strategy_t strategy)
                 plan[plan_count++] = e;
                 continue;
             }
-            const uint64_t split_count = 1ull << (e.order - thread_fit_order);
-            const uint64_t split_size = 1ull << (thread_fit_order + 12);
-            for (uint64_t i = 0; i < split_count; ++i) {
+            const u64 split_count = 1ull << (e.order - thread_fit_order);
+            const u64 split_size = 1ull << (thread_fit_order + 12);
+            for (u64 i = 0; i < split_count; ++i) {
                 if (plan_count >= FPA_MAX_PLAN_ENTRIES)
                     return fail_capacity("plan(split)", plan_count + 1);
                 plan[plan_count++] = BCB_plan_entry{
@@ -173,7 +174,7 @@ int FreePagesAllocator::Init(strategy_t strategy)
         }
     } else if (strategy.strategy == INIT_STRATEGY_BEST_ALIGN_FIT) {
         init_printk("[FPA::Init] strategy=BEST_ALIGN_FIT (no split)");
-        for (uint64_t ci = 0; ci < cand_count; ++ci) {
+        for (u64 ci = 0; ci < cand_count; ++ci) {
             if (plan_count >= FPA_MAX_PLAN_ENTRIES)
                 return fail_capacity("plan(best_fit)", plan_count + 1);
             plan[plan_count++] = cand[ci];
@@ -188,9 +189,9 @@ int FreePagesAllocator::Init(strategy_t strategy)
     }
 
     // 原地插入排序：保证 BCBS 数组按 base 单调递增。
-    for (uint64_t i = 1; i < plan_count; ++i) {
+    for (u64 i = 1; i < plan_count; ++i) {
         BCB_plan_entry key = plan[i];
-        uint64_t j = i;
+        u64 j = i;
         while (j > 0 && plan[j - 1].base > key.base) {
             plan[j] = plan[j - 1];
             --j;
@@ -202,12 +203,12 @@ int FreePagesAllocator::Init(strategy_t strategy)
     // V5 全布局 = 2·2^N bits / 2^N 页 = 精确 2bit/页（BCB v2 曾上调到 3bit/页，
     // V5 回到 2bit/页）。按最终 plan 精确求和，外加每个 BCB 区 8B 对齐的零头。
     // 必须先于 BCB 构造 early_alloc：构造时逐页查账本，池页才会是非空闲叶子。
-    uint64_t bitmap_pool_bytes = 0;
-    for (uint64_t i = 0; i < plan_count; ++i) {
-        const uint64_t region = (((2ull << plan[i].order) >> 3) + 7) & ~7ULL;
+    u64 bitmap_pool_bytes = 0;
+    for (u64 i = 0; i < plan_count; ++i) {
+        const u64 region = (((2ull << plan[i].order) >> 3) + 7) & ~7ULL;
         bitmap_pool_bytes += region;
     }
-    const uint64_t bitmap_pool_pages =
+    const u64 bitmap_pool_pages =
         ((bitmap_pool_bytes + 0xFFF) & ~0xFFFULL) >> 12;
     const phyaddr_t bitmap_pool_pa = page_frame_state_mgr::early_alloc(
         bitmap_pool_pages, 12, page_state_t::kernel_persisit);
@@ -216,8 +217,8 @@ int FreePagesAllocator::Init(strategy_t strategy)
                     (unsigned long)bitmap_pool_bytes);
         return -ENOMEM;
     }
-    const uint64_t bitmap_pool_base = PHYACC_VA(bitmap_pool_pa);
-    const uint64_t bitmap_pool_size = bitmap_pool_bytes;
+    const u64 bitmap_pool_base = PHYACC_VA(bitmap_pool_pa);
+    const u64 bitmap_pool_size = bitmap_pool_bytes;
     init_printk("[FPA::Init] bitmap pool: pa=0x%lx va=0x%lx size=0x%lx (2bit/page)",
                 (unsigned long)bitmap_pool_pa, (unsigned long)bitmap_pool_base,
                 (unsigned long)bitmap_pool_size);
@@ -227,8 +228,8 @@ int FreePagesAllocator::Init(strategy_t strategy)
     // 不走 kpool：此处早于 multi_heap_enable，且大内存机器 plan_count ×
     // sizeof(BCB) 也不适合塞进固定堆。
     {
-        const uint64_t bcb_storage_bytes = plan_count * sizeof(BuddyControlBlock);
-        const uint64_t bcb_storage_pages = ((bcb_storage_bytes + 0xFFF) & ~0xFFFULL) >> 12;
+        const u64 bcb_storage_bytes = plan_count * sizeof(BuddyControlBlock);
+        const u64 bcb_storage_pages = ((bcb_storage_bytes + 0xFFF) & ~0xFFFULL) >> 12;
         const phyaddr_t bcb_storage_pa = page_frame_state_mgr::early_alloc(
             bcb_storage_pages, 12, page_state_t::kernel_persisit);
         if (bcb_storage_pa == 0) {
@@ -244,13 +245,13 @@ int FreePagesAllocator::Init(strategy_t strategy)
     // Per-CPU 统计 / 偏好索引：纯数据结构，由 page_frame_state_mgr 分配持久页。
     // 关键次序：必须在 BCB 构造之前完成 early_alloc——构造时按账本快照叶子位图，
     // 之后才分配会让 BCB 误以为这些页仍是 free，从而被二次发出去。
-    const uint64_t processor_count = fpa_get_cpu_count();
+    const u64 processor_count = fpa_get_cpu_count();
     if (processor_count == 0) {
         return -EINVAL;
     }
     {
-        const uint64_t stats_bytes = processor_count * sizeof(fpa_stats);
-        const uint64_t stats_pages = ((stats_bytes + 0xFFF) & ~0xFFFULL) >> 12;
+        const u64 stats_bytes = processor_count * sizeof(fpa_stats);
+        const u64 stats_pages = ((stats_bytes + 0xFFF) & ~0xFFFULL) >> 12;
         const phyaddr_t stats_pa = page_frame_state_mgr::early_alloc(
             stats_pages, 12, page_state_t::kernel_persisit);
         if (stats_pa == 0) {
@@ -262,8 +263,8 @@ int FreePagesAllocator::Init(strategy_t strategy)
         __builtin_memset(statistics_arr, 0, stats_bytes);
     }
     {
-        const uint64_t pref_bytes = processor_count * sizeof(uint64_t);
-        const uint64_t pref_pages = ((pref_bytes + 0xFFF) & ~0xFFFULL) >> 12;
+        const u64 pref_bytes = processor_count * sizeof(u64);
+        const u64 pref_pages = ((pref_bytes + 0xFFF) & ~0xFFFULL) >> 12;
         const phyaddr_t pref_pa = page_frame_state_mgr::early_alloc(
             pref_pages, 12, page_state_t::kernel_persisit);
         if (pref_pa == 0) {
@@ -271,24 +272,24 @@ int FreePagesAllocator::Init(strategy_t strategy)
                         (unsigned long)pref_bytes);
             return -ENOMEM;
         }
-        processors_preffered_bcb_idx = reinterpret_cast<uint64_t*>(PHYACC_VA(pref_pa));
+        processors_preffered_bcb_idx = reinterpret_cast<u64*>(PHYACC_VA(pref_pa));
         ksetmem_64(processors_preffered_bcb_idx, ~0ULL, pref_bytes);
     }
 
-    uint64_t bitmap_cursor = bitmap_pool_base;
-    uint64_t bitmap_end = bitmap_pool_base + bitmap_pool_size;
+    u64 bitmap_cursor = bitmap_pool_base;
+    u64 bitmap_end = bitmap_pool_base + bitmap_pool_size;
 
-    auto align_up_u64 = [](uint64_t x, uint64_t a) -> uint64_t {
+    auto align_up_u64 = [](u64 x, u64 a) -> u64 {
         if (a == 0) return x;
         return (x + (a - 1)) & ~(a - 1);
     };
 
-    uint64_t constructed = 0;
-    for (uint64_t pi = 0; pi < plan_count; ++pi) {
+    u64 constructed = 0;
+    for (u64 pi = 0; pi < plan_count; ++pi) {
         const BCB_plan_entry e = plan[pi];
         // 位图全布局 2·2^N bits（V5：1-bit/节点；见 bcb_handoff.h）
-        const uint64_t need_bytes = (2ull << e.order) >> 3;
-        uint64_t alloc_base = align_up_u64(bitmap_cursor, 8);
+        const u64 need_bytes = (2ull << e.order) >> 3;
+        u64 alloc_base = align_up_u64(bitmap_cursor, 8);
 
         bool enough_bitmap = false;
         if (need_bytes == 0) {
@@ -318,12 +319,12 @@ int FreePagesAllocator::Init(strategy_t strategy)
         return -ENOMEM;
     }
 
-    uint64_t bcb_total_span = 0;
+    u64 bcb_total_span = 0;
     init_printk("[FPA::Init] BCB count=%lu", (unsigned long)BCB_count);
-    for (uint64_t bcb_i = 0; bcb_i < BCB_count; bcb_i++) {
+    for (u64 bcb_i = 0; bcb_i < BCB_count; bcb_i++) {
         BuddyControlBlock& b = BCBS[bcb_i];
-        uint8_t  order = b.get_max_order();
-        uint64_t span = (order < 52) ? (1ULL << (order + 12)) : 0;
+        u8  order = b.get_max_order();
+        u64 span = (order < 52) ? (1ULL << (order + 12)) : 0;
         phyaddr_t end  = (span > 0) ? (b.get_base() + span - 1) : b.get_base();
         bcb_total_span += span;
         init_printk("  BCB[%lu] base=0x%lx order=%lu (0x%lxbytes) end=0x%lx",
@@ -342,17 +343,17 @@ int FreePagesAllocator::Init(strategy_t strategy)
     g_fpa_free_pages = fpa_scan_free_bytes_no_lock() >> 12;
     return 0;
 }
-uint8_t size_to_order(uint64_t size)
+u8 size_to_order(u64 size)
 {
     if (size == 0) {
         return 0;
     }
     
     // 计算需要多少个4KB页面（向上取整）
-    uint64_t numof_4kbpgs = (size + 4095) / 4096;
+    u64 numof_4kbpgs = (size + 4095) / 4096;
     
     // 使用匿名函数计算向上取整的2的幂
-    auto next_pow2 = [](uint64_t n) -> uint64_t {
+    auto next_pow2 = [](u64 n) -> u64 {
         n--;
         n |= n >> 1;
         n |= n >> 2;
@@ -365,7 +366,7 @@ uint8_t size_to_order(uint64_t size)
     };
     
     // 将页面数向上取整到2的幂
-    uint64_t np2 = next_pow2(numof_4kbpgs);
+    u64 np2 = next_pow2(numof_4kbpgs);
     
     // 用__builtin_clzll取log2
     // 注意：np2 保证是2的幂且不为0
@@ -374,7 +375,7 @@ uint8_t size_to_order(uint64_t size)
 
 int FreePagesAllocator::alloc
     (
-    uint64_t size,
+    u64 size,
     buddy_alloc_params params,
     page_state_t interval_type,
     phyaddr_t* out_base
@@ -383,20 +384,20 @@ int FreePagesAllocator::alloc
     if (out_base == nullptr) return -EINVAL;
     *out_base = 0;
 
-    constexpr uint16_t try_fail_max = 0x40;
-    uint16_t retry_rounds = 0;
+    constexpr u16 try_fail_max = 0x40;
+    u16 retry_rounds = 0;
 
-    uint64_t processor_count = fpa_get_cpu_count();
+    u64 processor_count = fpa_get_cpu_count();
     if (processor_count == 0) {
         processor_count = 1;
     }
-    uint64_t pid = fast_get_processor_id();
+    u64 pid = fast_get_processor_id();
     if (pid >= processor_count) {
         pid = pid % processor_count;
     }
     fpa_stats* stat_ptr = (statistics_arr != nullptr) ? &statistics_arr[pid] : nullptr;
-    uint64_t* preferred_idx_ptr = (processors_preffered_bcb_idx != nullptr) ? &processors_preffered_bcb_idx[pid] : nullptr;
-    uint64_t scan_this_alloc = 0;
+    u64* preferred_idx_ptr = (processors_preffered_bcb_idx != nullptr) ? &processors_preffered_bcb_idx[pid] : nullptr;
+    u64 scan_this_alloc = 0;
 
     auto finalize_stats = [&]() {
         if (!stat_ptr) {
@@ -433,10 +434,10 @@ int FreePagesAllocator::alloc
         stat_ptr->alloc_count++;
     }
 
-    const uint8_t need_order = size_to_order(size);
-    const uint64_t page_count = (size + 4095) >> 12;
+    const u8 need_order = size_to_order(size);
+    const u64 page_count = (size + 4095) >> 12;
     /* 实际占用的 4K 页数：exact 为向上取整 N 页；buddy 为整块 2^order 页。 */
-    const uint64_t alloc_pages = params.exact_alloc
+    const u64 alloc_pages = params.exact_alloc
                                      ? page_count
                                      : (1ull << need_order);
     auto account_alloc = [&]() {
@@ -444,19 +445,19 @@ int FreePagesAllocator::alloc
         /* 离开 bcb.lock 后再通知（attempt_one_bcb 返回时 guard 已析构）。 */
         vm_pressure_notify_if_low();
     };
-    uint8_t* permanant_fail_map = reinterpret_cast<uint8_t*>(__builtin_alloca(BCB_count));
+    u8* permanant_fail_map = reinterpret_cast<u8*>(__builtin_alloca(BCB_count));
     ksetmem_8(permanant_fail_map, 0, BCB_count);
-    uint64_t permanent_fail_count = 0;
+    u64 permanent_fail_count = 0;
     bool saw_busy_candidate = false;
     int last_err = -ENOMEM;
 
-    auto make_session_level_permenant_fail = [&](uint64_t idx) {
+    auto make_session_level_permenant_fail = [&](u64 idx) {
         if (!permanant_fail_map[idx]) {
             permanant_fail_map[idx] = 1;
             ++permanent_fail_count;
         }
     };
-    auto attempt_one_bcb = [&](uint64_t idx) -> int {
+    auto attempt_one_bcb = [&](u64 idx) -> int {
         if (idx >= BCB_count || permanant_fail_map[idx]) {
             return -ENOMEM;
         }
@@ -466,8 +467,8 @@ int FreePagesAllocator::alloc
 
         // must_down_4gb 时跳过 BCB 范围超出 4GB 的
         if (params.must_down_4gb) {
-            const uint64_t bcb_base = bcb.get_base();
-            const uint64_t bcb_span = 1ULL << (bcb.get_max_order() + 12);
+            const u64 bcb_base = bcb.get_base();
+            const u64 bcb_span = 1ULL << (bcb.get_max_order() + 12);
             if (bcb_base + bcb_span > 0x100000000ULL) {
                 make_session_level_permenant_fail(idx);
                 return -ENOMEM;
@@ -501,8 +502,8 @@ int FreePagesAllocator::alloc
         // 账本同步：idx_base_* 直写（O(1)，免区间二分）。pages_arr_base_idx 为 BCB
         // 页基址在 pages_arr 中的下标，offset_pages = 本 BCB 内页偏移。
         {
-            const uint64_t offset_pages = (alloc_base - bcb.get_base()) >> 12;
-            const uint64_t base_idx     = bcb.get_pages_arr_base_idx();
+            const u64 offset_pages = (alloc_base - bcb.get_base()) >> 12;
+            const u64 base_idx     = bcb.get_pages_arr_base_idx();
             if (base_idx == ~0ULL) {
                 make_session_level_permenant_fail(idx);
                 last_err = -EIO;
@@ -539,7 +540,7 @@ int FreePagesAllocator::alloc
         saw_busy_candidate = false;
 
         if (preferred_idx_ptr) {
-            const uint64_t preferred_idx = *preferred_idx_ptr;
+            const u64 preferred_idx = *preferred_idx_ptr;
             if (preferred_idx < BCB_count && !permanant_fail_map[preferred_idx]) {
                 int rc = attempt_one_bcb(preferred_idx);
                 if (rc == 0) {
@@ -549,7 +550,7 @@ int FreePagesAllocator::alloc
             }
         }
 
-        for (uint64_t i = 0; i < BCB_count; ++i) {
+        for (u64 i = 0; i < BCB_count; ++i) {
             if (permanant_fail_map[i]) {
                 continue;
             }
@@ -595,7 +596,7 @@ int FreePagesAllocator::alloc
         return -EBUSY;
     }
 }
-int FreePagesAllocator::free(phyaddr_t base, uint64_t size, bool exact)
+int FreePagesAllocator::free(phyaddr_t base, u64 size, bool exact)
 {
     if (size == 0) {
         return -EINVAL;
@@ -605,10 +606,10 @@ int FreePagesAllocator::free(phyaddr_t base, uint64_t size, bool exact)
     }
 
     // BCBS 按 base 单调递增：先二分找最后一个 base <= addr 的 BCB。
-    uint64_t lo = 0;
-    uint64_t hi = BCB_count;
+    u64 lo = 0;
+    u64 hi = BCB_count;
     while (lo < hi) {
-        uint64_t mid = lo + ((hi - lo) >> 1);
+        u64 mid = lo + ((hi - lo) >> 1);
         phyaddr_t mid_base = BCBS[mid].get_base();
         if (mid_base <= base) {
             lo = mid + 1;
@@ -619,12 +620,12 @@ int FreePagesAllocator::free(phyaddr_t base, uint64_t size, bool exact)
     if (lo == 0) {
         return -ERANGE;
     }
-    const uint64_t bcb_idx = lo - 1;
+    const u64 bcb_idx = lo - 1;
     BuddyControlBlock& bcb = BCBS[bcb_idx];
 
     const phyaddr_t bcb_base = bcb.get_base();
-    const uint8_t bcb_order = bcb.get_max_order();
-    const uint64_t bcb_span = (bcb_order < 52) ? (1ULL << (bcb_order + 12)) : 0;
+    const u8 bcb_order = bcb.get_max_order();
+    const u64 bcb_span = (bcb_order < 52) ? (1ULL << (bcb_order + 12)) : 0;
     if (bcb_span == 0) {
         return -ERANGE;
     }
@@ -645,8 +646,8 @@ int FreePagesAllocator::free(phyaddr_t base, uint64_t size, bool exact)
 
     // 账本归还：idx_base_* 直写翻回 free（O(1)，免区间二分）
     {
-        const uint64_t offset_pages = (base - bcb_base) >> 12;
-        const uint64_t base_idx     = bcb.get_pages_arr_base_idx();
+        const u64 offset_pages = (base - bcb_base) >> 12;
+        const u64 base_idx     = bcb.get_pages_arr_base_idx();
         if (base_idx == ~0ULL) {
             return -EIO;
         }
@@ -657,11 +658,11 @@ int FreePagesAllocator::free(phyaddr_t base, uint64_t size, bool exact)
         }
     }
 
-    uint64_t cpu_count = fpa_get_cpu_count();
+    u64 cpu_count = fpa_get_cpu_count();
     if (cpu_count == 0) {
         cpu_count = 1;
     }
-    uint64_t pid = fast_get_processor_id();
+    u64 pid = fast_get_processor_id();
     if (pid >= cpu_count) {
         pid %= cpu_count;
     }
@@ -669,7 +670,7 @@ int FreePagesAllocator::free(phyaddr_t base, uint64_t size, bool exact)
         statistics_arr[pid].free_count++;
     }
     {
-        const uint64_t freed_pages =
+        const u64 freed_pages =
             exact ? ((size + 4095) >> 12) : (1ull << size_to_order(size));
         __atomic_add_fetch(&g_fpa_free_pages, freed_pages, __ATOMIC_ACQ_REL);
     }
@@ -687,7 +688,7 @@ int FreePagesAllocator::free(phyaddr_t base, uint64_t size, bool exact)
 //      free_count++、preferred BCB 指向最后一段。
 //   4) 调用前提：boot 期单线程（B4 位于 kernel_start 早期，AP 未启、IF=0）；
 //      若未来运行期并发使用需额外全局串行化。
-int FreePagesAllocator::free_range(phyaddr_t base, uint64_t size,
+int FreePagesAllocator::free_range(phyaddr_t base, u64 size,
                                    page_state_t expected_state)
 {
     if (size == 0 || (base & 0xFFF) != 0 || (size & 0xFFF) != 0) {
@@ -705,21 +706,21 @@ int FreePagesAllocator::free_range(phyaddr_t base, uint64_t size,
     }
 
     // 二分找包含 addr 的 BCB：最后一个 base <= addr。
-    auto locate_bcb = [&](phyaddr_t addr, uint64_t* out_idx,
-                          phyaddr_t* out_base, uint64_t* out_span) -> bool {
-        uint64_t lo = 0, hi = BCB_count;
+    auto locate_bcb = [&](phyaddr_t addr, u64* out_idx,
+                          phyaddr_t* out_base, u64* out_span) -> bool {
+        u64 lo = 0, hi = BCB_count;
         while (lo < hi) {
-            uint64_t mid = lo + ((hi - lo) >> 1);
+            u64 mid = lo + ((hi - lo) >> 1);
             if (BCBS[mid].get_base() <= addr) lo = mid + 1;
             else hi = mid;
         }
         if (lo == 0) return false;
-        const uint64_t idx = lo - 1;
+        const u64 idx = lo - 1;
         BuddyControlBlock& b = BCBS[idx];
         const phyaddr_t bbase = b.get_base();
-        const uint8_t order = b.get_max_order();
+        const u8 order = b.get_max_order();
         if (order >= 52) return false;
-        const uint64_t span = 1ull << (order + 12);
+        const u64 span = 1ull << (order + 12);
         if (addr < bbase || addr - bbase >= span) return false;
         *out_idx = idx; *out_base = bbase; *out_span = span;
         return true;
@@ -729,7 +730,7 @@ int FreePagesAllocator::free_range(phyaddr_t base, uint64_t size,
     {
         phyaddr_t cur = base;
         while (cur < end) {
-            uint64_t idx = 0; phyaddr_t bbase = 0; uint64_t span = 0;
+            u64 idx = 0; phyaddr_t bbase = 0; u64 span = 0;
             if (!locate_bcb(cur, &idx, &bbase, &span)) {
                 init_printk("[FPA] free_range precheck: no BCB covers pa=0x%lx "
                             "(range base=0x%lx len=0x%lx)\n",
@@ -739,23 +740,23 @@ int FreePagesAllocator::free_range(phyaddr_t base, uint64_t size,
             }
             const phyaddr_t piece_hi =
                 (end < bbase + span) ? end : (bbase + span);
-            const uint64_t piece_len = piece_hi - cur;
+            const u64 piece_len = piece_hi - cur;
             BuddyControlBlock& bcb = BCBS[idx];
-            const uint64_t base_idx = bcb.get_pages_arr_base_idx();
+            const u64 base_idx = bcb.get_pages_arr_base_idx();
             if (base_idx == ~0ULL) {
                 init_printk("[FPA] free_range precheck: BCB[%lu] pages_arr_base_idx invalid\n",
                             (unsigned long)idx);
                 return -EIO;
             }
-            const uint64_t offset_pages = (cur - bbase) >> 12;
-            const uint64_t pages = piece_len >> 12;
+            const u64 offset_pages = (cur - bbase) >> 12;
+            const u64 pages = piece_len >> 12;
             if (!page_frame_state_mgr::idx_base_kind_check(
                     base_idx + offset_pages, pages, expected_state)) {
                 // 打印具体第一处不符页（期望/实际/失败原因），不静默泄漏。
                 phyaddr_t bad_pa = cur;
                 bool found_bad = false;
-                uint32_t actual = 0xFFFFFFFFu;
-                for (uint64_t p = 0; p < pages; ++p) {
+                u32 actual = 0xFFFFFFFFu;
+                for (u64 p = 0; p < pages; ++p) {
                     page_state_t st{};
                     if (page_frame_state_mgr::idx_base_state_query(
                             base_idx + offset_pages + p, &st) != 0) {
@@ -765,7 +766,7 @@ int FreePagesAllocator::free_range(phyaddr_t base, uint64_t size,
                     }
                     if (st != expected_state) {
                         bad_pa = cur + (p << 12);
-                        actual = static_cast<uint32_t>(st);
+                        actual = static_cast<u32>(st);
                         found_bad = true;
                         break;
                     }
@@ -793,15 +794,15 @@ int FreePagesAllocator::free_range(phyaddr_t base, uint64_t size,
     }
 
     // ── Pass 2：逐段提交（BCB 锁内归还 → 出锁账本翻 free） ──
-    uint64_t last_bcb_idx = 0;
+    u64 last_bcb_idx = 0;
     {
         phyaddr_t cur = base;
         while (cur < end) {
-            uint64_t idx = 0; phyaddr_t bbase = 0; uint64_t span = 0;
+            u64 idx = 0; phyaddr_t bbase = 0; u64 span = 0;
             if (!locate_bcb(cur, &idx, &bbase, &span)) return -ERANGE;
             const phyaddr_t piece_hi =
                 (end < bbase + span) ? end : (bbase + span);
-            const uint64_t piece_len = piece_hi - cur;
+            const u64 piece_len = piece_hi - cur;
             BuddyControlBlock& bcb = BCBS[idx];
             int bcb_rc = 0;
             {
@@ -815,9 +816,9 @@ int FreePagesAllocator::free_range(phyaddr_t base, uint64_t size,
                     return bcb_rc;
                 }
             }
-            const uint64_t base_idx = bcb.get_pages_arr_base_idx();
-            const uint64_t offset_pages = (cur - bbase) >> 12;
-            const uint64_t pages = piece_len >> 12;
+            const u64 base_idx = bcb.get_pages_arr_base_idx();
+            const u64 offset_pages = (cur - bbase) >> 12;
+            const u64 pages = piece_len >> 12;
             if (base_idx == ~0ULL ||
                 page_frame_state_mgr::idx_base_state_set(
                     base_idx + offset_pages, pages, page_state_t::free) != 0) {
@@ -832,15 +833,15 @@ int FreePagesAllocator::free_range(phyaddr_t base, uint64_t size,
     }
 
     if (processors_preffered_bcb_idx != nullptr) {
-        uint64_t cpu_count = fpa_get_cpu_count();
+        u64 cpu_count = fpa_get_cpu_count();
         if (cpu_count == 0) cpu_count = 1;
-        uint64_t pid = fast_get_processor_id();
+        u64 pid = fast_get_processor_id();
         if (pid >= cpu_count) pid %= cpu_count;
         processors_preffered_bcb_idx[pid] = last_bcb_idx;
     }
-    uint64_t cpu_count = fpa_get_cpu_count();
+    u64 cpu_count = fpa_get_cpu_count();
     if (cpu_count == 0) cpu_count = 1;
-    uint64_t pid = fast_get_processor_id();
+    u64 pid = fast_get_processor_id();
     if (pid >= cpu_count) pid %= cpu_count;
     if (statistics_arr != nullptr) statistics_arr[pid].free_count++;
     return 0;
@@ -852,28 +853,28 @@ fpa_stats FreePagesAllocator::get_fpa_stats()
 }
 
 // 总 FPA 预算（匿名 namespace 里 g_all_avaliable_mem_accumulate 的对外窗口）。
-uint64_t FreePagesAllocator::get_total_budget_bytes()
+u64 FreePagesAllocator::get_total_budget_bytes()
 {
     return g_all_avaliable_mem_accumulate;
 }
 
-uint64_t FreePagesAllocator::get_total_pages()
+u64 FreePagesAllocator::get_total_pages()
 {
     return g_all_avaliable_mem_accumulate >> 12;
 }
 
-uint64_t FreePagesAllocator::get_free_pages()
+u64 FreePagesAllocator::get_free_pages()
 {
     return __atomic_load_n(&g_fpa_free_pages, __ATOMIC_ACQUIRE);
 }
 
 // 当前空闲字节数：与水位同源的原子 free_pages 折算。
-uint64_t FreePagesAllocator::get_free_bytes()
+u64 FreePagesAllocator::get_free_bytes()
 {
     return __atomic_load_n(&g_fpa_free_pages, __ATOMIC_ACQUIRE) << 12;
 }
 
-fpa_stats FreePagesAllocator::get_fpa_stats(uint64_t pid)
+fpa_stats FreePagesAllocator::get_fpa_stats(u64 pid)
 {
     return statistics_arr[pid];
 }
@@ -881,14 +882,14 @@ fpa_stats FreePagesAllocator::get_fpa_stats(uint64_t pid)
 fpa_stats FreePagesAllocator::get_fpa_stats_all()
 {
     fpa_stats total = {};
-    uint64_t processor_count = 1;
+    u64 processor_count = 1;
         processor_count = fpa_get_cpu_count();
         if (processor_count == 0) {
             processor_count = 1;
         }
     
 
-    for (uint64_t pid = 0; pid < processor_count; ++pid) {
+    for (u64 pid = 0; pid < processor_count; ++pid) {
         const fpa_stats& current = statistics_arr[pid];
         total.alloc_count += current.alloc_count;
         if (total.bcb_scan_max < current.bcb_scan_max) {

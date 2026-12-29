@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "memory/kpoolmemmgr.h"
 #include "memory/all_pages_arr.h"
 #include "memory/AddresSpace.h"
@@ -15,7 +16,7 @@
 #include <cerrno>
 
 // 远端 TLB 失效函数，实现在 KspacMapMgr_pagediretct_operate.cpp
-extern "C" uint64_t remote_invalidate_seg(void* ptr);
+extern "C" u64 remote_invalidate_seg(void* ptr);
 #ifdef USER_MODE
 #include <sys/mman.h>
 #include <sys/types.h>
@@ -31,14 +32,14 @@ int g_userspace_devmem_fd = -1;
 struct userspace_direct_map_record_t {
     void* user_vbase;
     void* mmap_base;
-    uint64_t mmap_len;
+    u64 mmap_len;
 };
-static constexpr uint32_t USERSPACE_DIRECT_MAP_MAX = 1024;
+static constexpr u32 USERSPACE_DIRECT_MAP_MAX = 1024;
 userspace_direct_map_record_t g_userspace_direct_maps[USERSPACE_DIRECT_MAP_MAX] = {};
 
-int userspace_direct_map_record_add(void* user_vbase, void* mmap_base, uint64_t mmap_len)
+int userspace_direct_map_record_add(void* user_vbase, void* mmap_base, u64 mmap_len)
 {
-    for (uint32_t i = 0; i < USERSPACE_DIRECT_MAP_MAX; ++i) {
+    for (u32 i = 0; i < USERSPACE_DIRECT_MAP_MAX; ++i) {
         if (g_userspace_direct_maps[i].user_vbase == nullptr) {
             g_userspace_direct_maps[i].user_vbase = user_vbase;
             g_userspace_direct_maps[i].mmap_base = mmap_base;
@@ -51,7 +52,7 @@ int userspace_direct_map_record_add(void* user_vbase, void* mmap_base, uint64_t 
 
 userspace_direct_map_record_t* userspace_direct_map_record_find(void* user_vbase)
 {
-    for (uint32_t i = 0; i < USERSPACE_DIRECT_MAP_MAX; ++i) {
+    for (u32 i = 0; i < USERSPACE_DIRECT_MAP_MAX; ++i) {
         if (g_userspace_direct_maps[i].user_vbase == user_vbase) {
             return &g_userspace_direct_maps[i];
         }
@@ -85,7 +86,7 @@ extern "C" int userspace_compatible_phymem_direct_map_enable()
 extern "C" int userspace_compatible_phymem_direct_map_disable()
 {
 #ifdef USER_MODE
-    for (uint32_t i = 0; i < USERSPACE_DIRECT_MAP_MAX; ++i) {
+    for (u32 i = 0; i < USERSPACE_DIRECT_MAP_MAX; ++i) {
         if (g_userspace_direct_maps[i].user_vbase != nullptr &&
             g_userspace_direct_maps[i].mmap_base != nullptr &&
             g_userspace_direct_maps[i].mmap_len != 0) {
@@ -183,11 +184,11 @@ extern "C" int Kspace_phyaddr_direct_unmap(vm_interval interval)
 // ── TLB 广播分块（v4 规范 R5）──────────────────────────────────
 // 单个 entry 页数上限：超出则拆成多个子包逐包广播，
 // 以界住 IPI handler（目标核 IF=0）内的单次执行时延。
-static constexpr uint64_t TLB_BROADCAST_CHUNK_PAGES = 4096;
+static constexpr u64 TLB_BROADCAST_CHUNK_PAGES = 4096;
 
-static uint64_t tlb_broadcast_chunk_count(const seg_to_pages_info_pakage_t* pak)
+static u64 tlb_broadcast_chunk_count(const seg_to_pages_info_pakage_t* pak)
 {
-    uint64_t total = 0;
+    u64 total = 0;
     for (int i = 0; i < 5; ++i) {
         const auto& e = pak->entryies[i];
         if (e.page_size_in_byte == 0 || e.num_of_pages == 0) continue;
@@ -197,7 +198,7 @@ static uint64_t tlb_broadcast_chunk_count(const seg_to_pages_info_pakage_t* pak)
 }
 
 // 取第 idx 个分块（entry-major 顺序），输出为「单 entry」子包
-static bool tlb_broadcast_chunk_at(const seg_to_pages_info_pakage_t* pak, uint64_t idx,
+static bool tlb_broadcast_chunk_at(const seg_to_pages_info_pakage_t* pak, u64 idx,
                                    seg_to_pages_info_pakage_t* out)
 {
     out->clear();
@@ -205,10 +206,10 @@ static bool tlb_broadcast_chunk_at(const seg_to_pages_info_pakage_t* pak, uint64
     for (int i = 0; i < 5; ++i) {
         const auto& e = pak->entryies[i];
         if (e.page_size_in_byte == 0 || e.num_of_pages == 0) continue;
-        uint64_t chunks = (e.num_of_pages + TLB_BROADCAST_CHUNK_PAGES - 1) / TLB_BROADCAST_CHUNK_PAGES;
+        u64 chunks = (e.num_of_pages + TLB_BROADCAST_CHUNK_PAGES - 1) / TLB_BROADCAST_CHUNK_PAGES;
         if (idx >= chunks) { idx -= chunks; continue; }
-        uint64_t off = idx * TLB_BROADCAST_CHUNK_PAGES;
-        uint64_t n   = e.num_of_pages - off;
+        u64 off = idx * TLB_BROADCAST_CHUNK_PAGES;
+        u64 n   = e.num_of_pages - off;
         if (n > TLB_BROADCAST_CHUNK_PAGES) n = TLB_BROADCAST_CHUNK_PAGES;
         out->entryies[0].vbase             = e.vbase + off * e.page_size_in_byte;
         out->entryies[0].phybase           = e.phybase ? (e.phybase + off * e.page_size_in_byte) : 0;
@@ -228,27 +229,27 @@ int broadcast_invalidate_tlb(seg_to_pages_info_pakage_t *pak)
     // 调用方可能仍处 IF=0，此处强制开出可中断等待窗口；出作用域按原 IF 还原。
     enable_interrupt_guard eg;
 
-    uint32_t self  = fast_get_processor_id();
-    uint32_t nproc = logical_processor_count;
+    u32 self  = fast_get_processor_id();
+    u32 nproc = logical_processor_count;
 
     // DEADLINE 重标：轮内每次 returnable_ipi_send 最多阻塞 ~100ms（单次 RPC 超时），
     // 故总 deadline 必须显著 > 100ms，并随 nproc 伸缩（v4 规范 §5.3）。
-    uint64_t deadline = ktime::get_microsecond_stamp()
-                      + 500000ULL + (uint64_t)nproc * 1000ULL;
+    u64 deadline = ktime::get_microsecond_stamp()
+                      + 500000ULL + (u64)nproc * 1000ULL;
 
     // 大 packet 分块：界住单次 handler 在目标核（IF=0）上的执行时延（v4 规范 R5）。
-    uint64_t nchunks = tlb_broadcast_chunk_count(pak);
-    for (uint64_t c = 0; c < nchunks; ++c) {
+    u64 nchunks = tlb_broadcast_chunk_count(pak);
+    for (u64 c = 0; c < nchunks; ++c) {
         seg_to_pages_info_pakage_t sub;
         if (!tlb_broadcast_chunk_at(pak, c, &sub)) break;
 
         remote_invalidate_seg(&sub);            // 本核直调
         if (nproc <= 1) continue;
 
-        uint8_t done_bitmap[512];
+        u8 done_bitmap[512];
         ksetmem_8(done_bitmap, 0, sizeof(done_bitmap));
         done_bitmap[self / 8] |= (1 << (self % 8));
-        uint32_t confirmed = 1;
+        u32 confirmed = 1;
 
         while (confirmed < nproc) {
             if (ktime::get_microsecond_stamp() >= deadline) {
@@ -259,21 +260,21 @@ int broadcast_invalidate_tlb(seg_to_pages_info_pakage_t *pak)
 
             bool made_progress = false;
 
-            for (uint32_t pid = 0; pid < nproc; pid++) {
-                uint32_t byte_idx = pid / 8;
-                uint8_t  bit_mask = 1 << (pid % 8);
+            for (u32 pid = 0; pid < nproc; pid++) {
+                u32 byte_idx = pid / 8;
+                u8  bit_mask = 1 << (pid % 8);
                 if (done_bitmap[byte_idx] & bit_mask)
                     continue;
 
                 ipi_package_t ipi;
                 ipi.arg         = &sub;         // 本分块的在栈地址；RPC 返回即已确认消费
-                ipi.func        = (uint64_t)remote_invalidate_seg;
+                ipi.func        = (u64)remote_invalidate_seg;
                 ipi.id          = pid;
                 ipi.is_apicid   = false;
                 ipi.is_returnable = true;
 
                 __uint128_t result = returnable_ipi_send(&ipi);
-                uint64_t ipi_status = (uint64_t)result;
+                u64 ipi_status = (u64)result;
 
                 if (ipi_status == 1) {
                     done_bitmap[byte_idx] |= bit_mask;
@@ -299,9 +300,9 @@ int broadcast_invalidate_tlb(seg_to_pages_info_pakage_t *pak)
 // 诊断计数器：只服务 `meminfo` 的 MMU 段，不参与任何分配决策。
 // early 阶段分配的页表页永驻（free 为 no-op），因此 free 只在真正归还时
 // 递减 → 计数天然包含早期驻留页，语义是“本映像当前持有的页表页”。
-static uint64_t g_pgtable_live = 0;
+static u64 g_pgtable_live = 0;
 
-uint64_t pgtable_page_live_count()
+u64 pgtable_page_live_count()
 {
     return __atomic_load_n(&g_pgtable_live, __ATOMIC_RELAXED);
 }
@@ -310,7 +311,7 @@ int pgtable_page_alloc(buddy_alloc_params params, phyaddr_t* out_phyaddr)
 {
     if (out_phyaddr == nullptr) return -EINVAL;
     *out_phyaddr = 0;
-    constexpr uint64_t _4KB_SIZE = 0x1000;
+    constexpr u64 _4KB_SIZE = 0x1000;
 #ifdef USER_MODE
     (void)params;
     void* p = mmap(nullptr, _4KB_SIZE, PROT_READ | PROT_WRITE,
@@ -346,7 +347,7 @@ int pgtable_page_alloc(buddy_alloc_params params, phyaddr_t* out_phyaddr)
 
 int pgtable_page_free(phyaddr_t base)
 {
-    constexpr uint64_t _4KB_SIZE = 0x1000;
+    constexpr u64 _4KB_SIZE = 0x1000;
 #ifdef USER_MODE
     if (munmap((void*)base, _4KB_SIZE) != 0) {
         return -errno;
@@ -366,8 +367,8 @@ int pgtable_page_free(phyaddr_t base)
 #endif
 }
 
-int __wrapped_pgs_valloc(void** out_va, uint64_t _4kbpgscount, page_state_t TYPE,
-                         uint8_t alignment_log2, const char* interval_name)
+int __wrapped_pgs_valloc(void** out_va, u64 _4kbpgscount, page_state_t TYPE,
+                         u8 alignment_log2, const char* interval_name)
 {
     if (out_va == nullptr) return -EINVAL;
     *out_va = nullptr;
@@ -379,7 +380,7 @@ int __wrapped_pgs_valloc(void** out_va, uint64_t _4kbpgscount, page_state_t TYPE
         return -EINVAL;
     }
 
-    const uint64_t size = _4kbpgscount * 0x1000;
+    const u64 size = _4kbpgscount * 0x1000;
     void* p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) {
         return (errno == ENOMEM) ? -ENOMEM : -EIO;
@@ -442,7 +443,7 @@ int __wrapped_pgs_valloc(void** out_va, uint64_t _4kbpgscount, page_state_t TYPE
 //   [base - 4K, base)                    — guard page（未映射，#PF not-present）
 //   [base, base + 4K * _4kbpgscount)     — 可用栈空间（RSP 向下增长到 base）
 //   base + 4K * _4kbpgscount - 64        — 初始 RSP
-int stack_alloc(vaddr_t* out_base, uint64_t _4kbpgscount, const char* interval_name)
+int stack_alloc(vaddr_t* out_base, u64 _4kbpgscount, const char* interval_name)
 {
     if (out_base == nullptr) return -EINVAL;
     *out_base = 0;
@@ -452,7 +453,7 @@ int stack_alloc(vaddr_t* out_base, uint64_t _4kbpgscount, const char* interval_n
 #ifdef USER_MODE
     (void)interval_name;
     // 总页数 = 1 guard + _4kbpgscount 可用
-    const uint64_t total_pages = _4kbpgscount + 1;
+    const u64 total_pages = _4kbpgscount + 1;
     void* raw = mmap(nullptr, total_pages * 0x1000,
                      PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -485,7 +486,7 @@ int stack_alloc(vaddr_t* out_base, uint64_t _4kbpgscount, const char* interval_n
 
     spinlock_interrupt_about_guard guard(kspace_pagetable_modify_lock);
 
-    uint64_t total_virt_pages = _4kbpgscount + 1;
+    u64 total_virt_pages = _4kbpgscount + 1;
     vaddr_t vaddr = kspace_vm_table->alloc_available_space(
         total_virt_pages * 0x1000, phys_base % 0x40000000);
     if (vaddr == 0) {
@@ -525,13 +526,13 @@ int stack_alloc(vaddr_t* out_base, uint64_t _4kbpgscount, const char* interval_n
 #endif
 }
 
-int __wrapped_pgs_vfree(void* vbase, uint64_t _4kbpgscount)
+int __wrapped_pgs_vfree(void* vbase, u64 _4kbpgscount)
 {
     if (vbase == nullptr || _4kbpgscount == 0) {
         return -EINVAL;
     }
 #ifdef USER_MODE
-    const uint64_t size = _4kbpgscount * 0x1000;
+    const u64 size = _4kbpgscount * 0x1000;
     if (munmap(vbase, size) != 0) {
         return -errno;
     }
@@ -571,7 +572,7 @@ int __wrapped_pgs_vfree(void* vbase, uint64_t _4kbpgscount)
 #endif
 }
 #ifdef KERNEL_MODE
-int __wrapped_heap_alloc(uint64_t size, void** out, alloc_flags_t flags) {
+int __wrapped_heap_alloc(u64 size, void** out, alloc_flags_t flags) {
     interrupt_guard g;
     return kpoolmemmgr_t::kalloc(size, out, flags);
 }
@@ -579,7 +580,7 @@ void __wrapped_heap_free(void*addr){
     interrupt_guard g;
     kpoolmemmgr_t::kfree(addr);
 }
-int __wrapped_heap_realloc(void*addr, void** out, uint64_t size, alloc_flags_t flags) {
+int __wrapped_heap_realloc(void*addr, void** out, u64 size, alloc_flags_t flags) {
     interrupt_guard g;
     return kpoolmemmgr_t::realloc(addr, out, size, flags);
 }

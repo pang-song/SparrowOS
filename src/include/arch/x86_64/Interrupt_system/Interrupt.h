@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "fixed_interrupt_vectors.h"
 #include "arch/x86_64/abi/pt_regs.h"
 #include "abi/arch_code.h"
@@ -9,11 +9,11 @@ struct ipi_descrioptor_t{
     soft_interrupt_func_t func;
     bool is_no_return;
 };
-constexpr uint64_t TOKEN_FLAG_MASK_TOKEN_SCHEDULE=0x1;
+constexpr u64 TOKEN_FLAG_MASK_TOKEN_SCHEDULE=0x1;
 struct interrupt_token_t{
     __uint128_t token_private;
-    uint64_t flags;
-    uint64_t (*func)(interrupt_token_t*token);
+    u64 flags;
+    u64 (*func)(interrupt_token_t*token);
 };
 /**
  * 中断管理器，管理着每个cpu的中断描述符表和本地apic
@@ -49,5 +49,5 @@ extern "C" char machine_check_bare_enter;
 extern "C" char invalid_tss_bare_enter;
 extern "C" char simd_floating_point_bare_enter;
 extern "C" char virtualization_bare_enter;
-extern uint32_t logical_processor_count;
-extern uint32_t legacy_rotate_interrupt_alloc_id;
+extern u32 logical_processor_count;
+extern u32 legacy_rotate_interrupt_alloc_id;

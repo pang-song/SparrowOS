@@ -5,6 +5,7 @@
  * Docs/r8169/interrupt_test_draft.md §10.3。
  */
 
+#include "abi/base_types.h"
 #include "log/aux_text_log.h"
 
 #include "rfs_log_backend.h"      // rfs_log::status()
@@ -20,10 +21,10 @@ struct paths {
     char full[kPathMax] = {};
 };
 
-void copy_str(char* dst, uint32_t cap, const char* src)
+void copy_str(char* dst, u32 cap, const char* src)
 {
     if (dst == nullptr || cap == 0) return;
-    uint32_t i = 0;
+    u32 i = 0;
     if (src != nullptr) {
         for (; src[i] != '\0' && i + 1 < cap; ++i)
             dst[i] = src[i];
@@ -31,9 +32,9 @@ void copy_str(char* dst, uint32_t cap, const char* src)
     dst[i] = '\0';
 }
 
-uint32_t len_of(const char* s)
+u32 len_of(const char* s)
 {
-    uint32_t n = 0;
+    u32 n = 0;
     while (s != nullptr && s[n] != '\0') ++n;
     return n;
 }
@@ -62,19 +63,19 @@ bool build_paths(const char* stem, paths* out, result* err)
         return false;
     }
 
-    const uint32_t stem_len = len_of(stem);
+    const u32 stem_len = len_of(stem);
     if (stem_len + 4u > 60u) {   // 留出 ".txt"，并保证 rel[96] 不溢
         if (err) err->code = result_code::bad_name;
         return false;
     }
 
     // rel = <dir>/<stem>.txt；dir 为 "/" 时避免 "//"。
-    uint32_t n = 0;
+    u32 n = 0;
     const char* dir = s.dir;
     if (dir == nullptr || dir[0] == '\0')
         dir = "/";
 
-    for (uint32_t i = 0; dir[i] != '\0' && n + 1 < sizeof(out->rel); ++i)
+    for (u32 i = 0; dir[i] != '\0' && n + 1 < sizeof(out->rel); ++i)
         out->rel[n++] = dir[i];
     if (n == 0 || out->rel[n - 1] != '/') {
         if (n + 1 >= sizeof(out->rel)) {
@@ -83,10 +84,10 @@ bool build_paths(const char* stem, paths* out, result* err)
         }
         out->rel[n++] = '/';
     }
-    for (uint32_t i = 0; i < stem_len && n + 1 < sizeof(out->rel); ++i)
+    for (u32 i = 0; i < stem_len && n + 1 < sizeof(out->rel); ++i)
         out->rel[n++] = stem[i];
     static const char kExt[] = ".txt";
-    for (uint32_t i = 0; i + 1 < sizeof(kExt) && n + 1 < sizeof(out->rel); ++i)
+    for (u32 i = 0; i + 1 < sizeof(kExt) && n + 1 < sizeof(out->rel); ++i)
         out->rel[n++] = kExt[i];
     out->rel[n] = '\0';
 
@@ -97,14 +98,14 @@ bool build_paths(const char* stem, paths* out, result* err)
     }
     out->full[0] = s.letter;
     out->full[1] = ':';
-    for (uint32_t i = 0; i <= n; ++i)
+    for (u32 i = 0; i <= n; ++i)
         out->full[i + 2] = out->rel[i];
     return true;
 }
 
 }  // namespace
 
-bool available(char* dir, uint32_t dir_cap, char* salt, uint32_t salt_cap)
+bool available(char* dir, u32 dir_cap, char* salt, u32 salt_cap)
 {
     const rfs_log::status_view& s = rfs_log::status();
     if (s.state != rfs_log::log_state::ready || s.letter == '\0')
@@ -114,7 +115,7 @@ bool available(char* dir, uint32_t dir_cap, char* salt, uint32_t salt_cap)
     return true;
 }
 
-result compose_path(const char* stem, char* out, uint32_t cap)
+result compose_path(const char* stem, char* out, u32 cap)
 {
     result r{};
     paths p{};
@@ -126,7 +127,7 @@ result compose_path(const char* stem, char* out, uint32_t cap)
     return r;
 }
 
-result append(const char* stem, const char* text, uint32_t len)
+result append(const char* stem, const char* text, u32 len)
 {
     result r{};
     if (text == nullptr || len == 0) {
@@ -159,7 +160,7 @@ result append(const char* stem, const char* text, uint32_t len)
         return r;
     }
 
-    const int64_t end = vs->fs->lseek(f, 0, ravenfs_entity_t::seek_end);
+    const i64 end = vs->fs->lseek(f, 0, ravenfs_entity_t::seek_end);
     if (end < 0) {
         vs->fs->close(f);
         r.code = result_code::write_failed;
@@ -167,8 +168,8 @@ result append(const char* stem, const char* text, uint32_t len)
         return r;
     }
 
-    const int64_t w = vs->fs->write(f, text, len);
-    if (w < 0 || (uint64_t)w != len) {
+    const i64 w = vs->fs->write(f, text, len);
+    if (w < 0 || (u64)w != len) {
         vs->fs->close(f);
         r.code = result_code::write_failed;
         copy_str(r.detail, sizeof(r.detail),

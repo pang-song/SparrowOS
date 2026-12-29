@@ -21,6 +21,7 @@
  * 构造一次；offline / online 复用同一对象（BAR 映射与 generation 保留）。
  */
 
+#include "abi/base_types.h"
 #include "arch/x86_64/core_hardwares/r8169/r8169_device_v1.hpp"
 #include "r8169_kshell_internal.hpp"                   // 后台 TX 作业（burst / job）
 
@@ -60,7 +61,7 @@ bool refuse_if_job_busy(exec_log_slice& out, const char* what)
     return true;
 }
 
-alignas(64) uint8_t g_dev_storage[sizeof(r8169_v1)];
+alignas(64) u8 g_dev_storage[sizeof(r8169_v1)];
 r8169_v1* g_dev = nullptr;
 pcie_cfg::bdf_t g_bdf{};
 
@@ -82,17 +83,17 @@ bool tok_is(const token_t& t, const char* s)
     return true;
 }
 
-bool parse_hex_span(const char* s, size_t n, uint32_t* out)
+bool parse_hex_span(const char* s, size_t n, u32* out)
 {
     if (s == nullptr || out == nullptr || n == 0 || n > 8)
         return false;
-    uint32_t v = 0;
+    u32 v = 0;
     for (size_t i = 0; i < n; ++i) {
         const char c = s[i];
-        uint32_t d = 0;
-        if (c >= '0' && c <= '9')       d = (uint32_t)(c - '0');
-        else if (c >= 'a' && c <= 'f')  d = (uint32_t)(c - 'a' + 10);
-        else if (c >= 'A' && c <= 'F')  d = (uint32_t)(c - 'A' + 10);
+        u32 d = 0;
+        if (c >= '0' && c <= '9')       d = (u32)(c - '0');
+        else if (c >= 'a' && c <= 'f')  d = (u32)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F')  d = (u32)(c - 'A' + 10);
         else                            return false;
         v = (v << 4) | d;
     }
@@ -127,12 +128,12 @@ bool parse_bdf(const token_t& t, pcie_cfg::bdf_t* out)
 
     const char* bus_s = parts[0];
     size_t bus_n = lens[0];
-    uint16_t seg = 0;
+    u16 seg = 0;
     if (np == 3) {
-        uint32_t v = 0;
+        u32 v = 0;
         if (!parse_hex_span(parts[0], lens[0], &v) || v > 0xFFFFu)
             return false;
-        seg = (uint16_t)v;
+        seg = (u16)v;
         bus_s = parts[1];
         bus_n = lens[1];
     }
@@ -150,7 +151,7 @@ bool parse_bdf(const token_t& t, pcie_cfg::bdf_t* out)
         }
     }
 
-    uint32_t bus = 0, dev = 0, func = 0;
+    u32 bus = 0, dev = 0, func = 0;
     if (!parse_hex_span(bus_s, bus_n, &bus) || bus > 0xFFu)
         return false;
     if (!parse_hex_span(dev_s, dev_n, &dev) || dev > 31u)
@@ -160,9 +161,9 @@ bool parse_bdf(const token_t& t, pcie_cfg::bdf_t* out)
         return false;
 
     out->seg = seg;
-    out->bus = (uint8_t)bus;
-    out->dev = (uint8_t)dev;
-    out->func = (uint8_t)func;
+    out->bus = (u8)bus;
+    out->dev = (u8)dev;
+    out->func = (u8)func;
     return true;
 }
 
@@ -179,7 +180,7 @@ bool bdf_equal(const pcie_cfg::bdf_t& a, const pcie_cfg::bdf_t& b)
  * 失败路径（含 profile 未打包固件时的 -ENOENT）释放全部引用并返回 false。
  */
 bool load_fw(r8169_blob_desc* out, phyaddr_t* out_pa,
-             uint64_t* out_alloc_bytes, exec_log_slice& log)
+             u64* out_alloc_bytes, exec_log_slice& log)
 {
     if (out == nullptr || out_pa == nullptr || out_alloc_bytes == nullptr)
         return false;
@@ -208,15 +209,15 @@ bool load_fw(r8169_blob_desc* out, phyaddr_t* out_pa,
 
     sparrow_stat st{};
     if (vfs_fstat(f, &st) != 0 || !SPARROW_S_ISREG(st.st_mode) ||
-        st.st_size <= 0 || static_cast<uint64_t>(st.st_size) > 0xFFFFFFFFull) {
+        st.st_size <= 0 || static_cast<u64>(st.st_size) > 0xFFFFFFFFull) {
         log.print(klog::level::ERROR,
                   "[r8169] fw: %s not a regular file or bad size\n", kFwPath);
         vfs_file_put(f);
         vfs_view_put(view);
         return false;
     }
-    const uint64_t size = static_cast<uint64_t>(st.st_size);
-    const uint64_t alloc_bytes = (size + 4095ull) & ~4095ull;
+    const u64 size = static_cast<u64>(st.st_size);
+    const u64 alloc_bytes = (size + 4095ull) & ~4095ull;
 
     phyaddr_t pa = 0;
     int alloc_rc = FreePagesAllocator::alloc(
@@ -229,11 +230,11 @@ bool load_fw(r8169_blob_desc* out, phyaddr_t* out_pa,
         return false;
     }
 
-    auto* buf = reinterpret_cast<uint8_t*>(
+    auto* buf = reinterpret_cast<u8*>(
         static_cast<uintptr_t>(PHYACC_VA(pa)));
-    uint64_t got = 0;
+    u64 got = 0;
     while (got < size) {
-        const int64_t n = vfs_read(f, buf + got, size - got);
+        const i64 n = vfs_read(f, buf + got, size - got);
         if (n <= 0) {
             log.print(klog::level::ERROR,
                       "[r8169] fw: read failed at %lu/%lu rc=%ld\n",
@@ -245,13 +246,13 @@ bool load_fw(r8169_blob_desc* out, phyaddr_t* out_pa,
             vfs_view_put(view);
             return false;
         }
-        got += static_cast<uint64_t>(n);
+        got += static_cast<u64>(n);
     }
     vfs_file_put(f);
     vfs_view_put(view);
 
     out->data = buf;
-    out->bytes = static_cast<uint32_t>(size);
+    out->bytes = static_cast<u32>(size);
     *out_pa = pa;
     *out_alloc_bytes = alloc_bytes;
     log.print(klog::level::INFO,
@@ -386,7 +387,7 @@ int do_online(const line_t& line, exec_log_slice& out)
     }
     r8169_blob_desc fw{};
     phyaddr_t fw_pa = 0;
-    uint64_t fw_alloc_bytes = 0;
+    u64 fw_alloc_bytes = 0;
     if (!load_fw(&fw, &fw_pa, &fw_alloc_bytes, out)) {
         out.print(klog::level::ERROR, "[r8169] online: firmware lookup failed\n");
         return 0;
@@ -446,9 +447,9 @@ int do_tx(const line_t& line, exec_log_slice& out)
         return 0;
     }
 
-    uint64_t cycles = 3;
+    u64 cycles = 3;
     if (line.token_count >= 3) {
-        uint64_t v = 0;
+        u64 v = 0;
         if (!token_to_uint64(line.tokens[2], &v) || v == 0 || v > 32) {
             out.print(klog::level::ERROR,
                       "[r8169] tx: count must be 1..32\n");
@@ -457,13 +458,13 @@ int do_tx(const line_t& line, exec_log_slice& out)
         cycles = v;
     }
 
-    uint8_t mac[6] = {0};
+    u8 mac[6] = {0};
     if (!g_dev->station_mac(mac)) {
         out.print(klog::level::ERROR, "[r8169] tx: station MAC unknown\n");
         return 0;
     }
 
-    constexpr uint64_t kFrameBytes = 16384;   // 4 页，容得下 9014 B
+    constexpr u64 kFrameBytes = 16384;   // 4 页，容得下 9014 B
     buddy_alloc_params params = BUDDY_ALLOC_DEFAULT_FLAG;
     params.align_log2 = 12;
     phyaddr_t pa = 0;
@@ -474,28 +475,28 @@ int do_tx(const line_t& line, exec_log_slice& out)
         return 0;
     }
 
-    auto* buf = reinterpret_cast<uint8_t*>(
+    auto* buf = reinterpret_cast<u8*>(
         static_cast<uintptr_t>(PHYACC_VA(pa)));
 
-    uint64_t ok = 0;
-    uint64_t fail = 0;
-    for (uint64_t c = 0; c < cycles; ++c) {
-        const uint16_t len = (c & 1u) ? 9014u : 60u;
+    u64 ok = 0;
+    u64 fail = 0;
+    for (u64 c = 0; c < cycles; ++c) {
+        const u16 len = (c & 1u) ? 9014u : 60u;
         __builtin_memset(buf, 0, kFrameBytes);
 
         buf[0] = 0xFF; buf[1] = 0xFF; buf[2] = 0xFF;
         buf[3] = 0xFF; buf[4] = 0xFF; buf[5] = 0xFF;
-        for (uint32_t i = 0; i < 6; ++i)
+        for (u32 i = 0; i < 6; ++i)
             buf[6 + i] = mac[i];
         buf[12] = 0x88; buf[13] = 0xB5;      // 实验 EtherType
-        for (uint16_t i = 14; i < len; ++i)
-            buf[i] = static_cast<uint8_t>(i + c);
+        for (u16 i = 14; i < len; ++i)
+            buf[i] = static_cast<u8>(i + c);
 
         r8169_frame_descriptor_t fd{};
         fd.frame_base = pa;
         fd.len = len;
 
-        uint64_t token = 0;
+        u64 token = 0;
         const loc_code_t src = g_dev->send_frame_async(&fd, 1, &token);
         if (src != 0) {
             ++fail;
@@ -577,9 +578,9 @@ int do_txpoll(const line_t& line, exec_log_slice& out)
         return 0;
     }
 
-    uint64_t timeout_ms = 2000;
+    u64 timeout_ms = 2000;
     if (line.token_count >= 3) {
-        uint64_t v = 0;
+        u64 v = 0;
         if (!token_to_uint64(line.tokens[2], &v) || v == 0 || v > 30000) {
             out.print(klog::level::ERROR,
                       "[r8169] txpoll: timeout_ms must be 1..30000\n");
@@ -588,13 +589,13 @@ int do_txpoll(const line_t& line, exec_log_slice& out)
         timeout_ms = v;
     }
 
-    uint8_t mac[6] = {0};
+    u8 mac[6] = {0};
     if (!g_dev->station_mac(mac)) {
         out.print(klog::level::ERROR, "[r8169] txpoll: station MAC unknown\n");
         return 0;
     }
 
-    constexpr uint64_t kFrameBytes = 4096;
+    constexpr u64 kFrameBytes = 4096;
     buddy_alloc_params params = BUDDY_ALLOC_DEFAULT_FLAG;
     params.align_log2 = 12;
     phyaddr_t pa = 0;
@@ -605,23 +606,23 @@ int do_txpoll(const line_t& line, exec_log_slice& out)
         return 0;
     }
 
-    auto* buf = reinterpret_cast<uint8_t*>(
+    auto* buf = reinterpret_cast<u8*>(
         static_cast<uintptr_t>(PHYACC_VA(pa)));
     __builtin_memset(buf, 0, kFrameBytes);
     buf[0] = 0xFF; buf[1] = 0xFF; buf[2] = 0xFF;
     buf[3] = 0xFF; buf[4] = 0xFF; buf[5] = 0xFF;
-    for (uint32_t i = 0; i < 6; ++i)
+    for (u32 i = 0; i < 6; ++i)
         buf[6 + i] = mac[i];
     buf[12] = 0x88; buf[13] = 0xB5;
-    for (uint16_t i = 14; i < 60; ++i)
-        buf[i] = static_cast<uint8_t>(i);
+    for (u16 i = 14; i < 60; ++i)
+        buf[i] = static_cast<u8>(i);
 
     print_msix_line(*g_dev, "txpoll-pre:", out);
 
     r8169_frame_descriptor_t fd{};
     fd.frame_base = pa;
     fd.len = 60;
-    uint64_t token = 0;
+    u64 token = 0;
     const loc_code_t src = g_dev->send_frame_async(&fd, 1, &token);
     if (src != 0) {
         (void)FreePagesAllocator::free(pa, kFrameBytes);
@@ -631,12 +632,12 @@ int do_txpoll(const line_t& line, exec_log_slice& out)
         return 0;
     }
 
-    uint32_t waited_ms = 0;
-    const loc_code_t rc = g_dev->tx_wait_on_poll(token, static_cast<uint32_t>(timeout_ms),
+    u32 waited_ms = 0;
+    const loc_code_t rc = g_dev->tx_wait_on_poll(token, static_cast<u32>(timeout_ms),
                                                  &waited_ms);
     (void)FreePagesAllocator::free(pa, kFrameBytes);
 
-    const uint32_t head = g_dev->tx_head_opts1();
+    const u32 head = g_dev->tx_head_opts1();
     out.print(rc == 0 ? klog::level::NOTICE : klog::level::ERROR,
               "[r8169] txpoll: %s waited=%u ms head_opts1=0x%08x own=%u "
               "batches=%lu/%lu irqs=%lu entries=%lu\n",
@@ -665,9 +666,9 @@ int do_txb(const line_t& line, exec_log_slice& out)
         return 0;
     }
 
-    uint64_t cycles = 1;
+    u64 cycles = 1;
     if (line.token_count >= 3) {
-        uint64_t v = 0;
+        u64 v = 0;
         if (!token_to_uint64(line.tokens[2], &v) || v == 0 || v > 8) {
             out.print(klog::level::ERROR, "[r8169] txb: count must be 1..8\n");
             return 0;
@@ -675,13 +676,13 @@ int do_txb(const line_t& line, exec_log_slice& out)
         cycles = v;
     }
 
-    uint8_t mac[6] = {0};
+    u8 mac[6] = {0};
     if (!g_dev->station_mac(mac)) {
         out.print(klog::level::ERROR, "[r8169] txb: station MAC unknown\n");
         return 0;
     }
 
-    constexpr uint64_t kFrameBytes = 4096;
+    constexpr u64 kFrameBytes = 4096;
     buddy_alloc_params params = BUDDY_ALLOC_DEFAULT_FLAG;
     params.align_log2 = 12;
     phyaddr_t pa = 0;
@@ -692,21 +693,21 @@ int do_txb(const line_t& line, exec_log_slice& out)
         return 0;
     }
 
-    auto* buf = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(PHYACC_VA(pa)));
+    auto* buf = reinterpret_cast<u8*>(static_cast<uintptr_t>(PHYACC_VA(pa)));
     __builtin_memset(buf, 0, kFrameBytes);
     buf[0] = 0xFF; buf[1] = 0xFF; buf[2] = 0xFF;
     buf[3] = 0xFF; buf[4] = 0xFF; buf[5] = 0xFF;
-    for (uint32_t i = 0; i < 6; ++i)
+    for (u32 i = 0; i < 6; ++i)
         buf[6 + i] = mac[i];
     buf[12] = 0x88; buf[13] = 0xB5;
 
-    uint64_t ok = 0;
-    uint64_t fail = 0;
-    for (uint64_t c = 0; c < cycles; ++c) {
+    u64 ok = 0;
+    u64 fail = 0;
+    for (u64 c = 0; c < cycles; ++c) {
         r8169_frame_descriptor_t fd{};
         fd.frame_base = pa;
         fd.len = 60;
-        uint64_t token = 0;
+        u64 token = 0;
         const loc_code_t src = g_dev->send_frame_async(&fd, 1, &token);
         if (src != 0) {
             ++fail;

@@ -1,4 +1,5 @@
 #pragma once
+#include "abi/base_types.h"
 #include "Scheduler/task.h"
 #include "Scheduler/wait_queue.h"  // task_wait_queue（侵入式等待队列）
 
@@ -20,7 +21,7 @@
  */
 
 struct blocked_tasks_clamps_t {
-    uint8_t batch_count;
+    u8 batch_count;
     bool is_queue_empty;
     task* arr[64];
     blocked_tasks_clamps_t();
@@ -40,8 +41,8 @@ void bq_pop_all(task_wait_queue* q, blocked_tasks_clamps_t* clamp);
  * 睡眠锁（kmutex/ksemaphore/krwlock）只醒该醒的人，不惊群。
  */
 bool bq_pop_head(task_wait_queue* q, blocked_tasks_clamps_t* clamp);
-uint32_t bq_pop_head_n(task_wait_queue* q,
-                       blocked_tasks_clamps_t* clamp, uint32_t n);
+u32 bq_pop_head_n(task_wait_queue* q,
+                       blocked_tasks_clamps_t* clamp, u32 n);
 
 /*
  * 批量唤醒：对 clamp 里的每个 task 做「blocked → ready」并跨核入就绪队列。

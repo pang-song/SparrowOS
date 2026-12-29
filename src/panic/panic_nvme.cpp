@@ -16,6 +16,7 @@
 //
 // 时序前提（main.cpp 里保证）：MMU 重建 + 时间源就绪之后再调 probe()。
 // ════════════════════════════════════════════════════════════════════
+#include "abi/base_types.h"
 #include "panic/panic_nvme.h"
 
 #include "panic/panic_heap.h"       // 128MiB 堆（controller 对象 + 台账节点）
@@ -38,7 +39,7 @@ void* operator new(size_t, void* p) noexcept;
 
 namespace {
 
-constexpr uint64_t kPageBytes = 0x1000;
+constexpr u64 kPageBytes = 0x1000;
 
 // ── 全局状态（单线程、无锁；construction 一律在 probe() 里显式做）──
 nvme::scan_result g_scan = {};      // POD：不用构造
@@ -46,8 +47,8 @@ nvme::scan_result g_scan = {};      // POD：不用构造
 // 上限（8 控 / 16 ns）远超取证机器上真正会有的盘数。
 nvme::controller* g_ctrls[panic_nvme::max_controllers] = {};
 blk::device*      g_ns[panic_nvme::max_namespaces] = {};
-uint32_t          g_ctrl_count = 0;
-uint32_t          g_ns_count   = 0;
+u32          g_ctrl_count = 0;
+u32          g_ns_count   = 0;
 panic_nvme::report g_report = {};
 bool g_ready = false;
 
@@ -62,25 +63,25 @@ public:
     explicit panic_platform(const panic_bbs_t* bbs) : bbs_(bbs) {}
 
     // ── nvme::platform ───────────────────────────────────────
-    nvme::dma_buffer dma_alloc(uint64_t bytes, uint32_t align) override;
+    nvme::dma_buffer dma_alloc(u64 bytes, u32 align) override;
     void dma_free(nvme::dma_buffer buffer) override;
 
-    volatile void* map_mmio(uint64_t pa, uint64_t bytes) override;
-    void unmap_mmio(volatile void* va, uint64_t bytes) override;
+    volatile void* map_mmio(u64 pa, u64 bytes) override;
+    void unmap_mmio(volatile void* va, u64 bytes) override;
 
-    uint64_t now_us() override;
-    void delay_us(uint64_t us) override;
+    u64 now_us() override;
+    void delay_us(u64 us) override;
 
     void log(nvme::log_level level, const char* fmt, ...) override;
 
     // ── nvme::scan_platform ──────────────────────────────────
-    uint64_t map_region(uint64_t pa, uint64_t bytes,
-                        uint64_t* base_out) override;
-    void unmap_region(uint64_t base) override;
-    void* ram_va(uint64_t pa) override;
+    u64 map_region(u64 pa, u64 bytes,
+                        u64* base_out) override;
+    void unmap_region(u64 base) override;
+    void* ram_va(u64 pa) override;
 
 private:
-    bool pa_in_ram(uint64_t pa) const;
+    bool pa_in_ram(u64 pa) const;
 
     const panic_bbs_t* bbs_;
 };
@@ -91,20 +92,20 @@ alignas(16) unsigned char g_plat_storage[256];
 static_assert(sizeof(panic_platform) <= sizeof(g_plat_storage),
               "panic_platform 超过预留静态存储，改 g_plat_storage 尺寸");
 
-nvme::dma_buffer panic_platform::dma_alloc(uint64_t bytes, uint32_t align)
+nvme::dma_buffer panic_platform::dma_alloc(u64 bytes, u32 align)
 {
     nvme::dma_buffer out{};
     if (bytes == 0) return out;
 
-    const uint64_t pages = (bytes + (kPageBytes - 1)) >> 12;
+    const u64 pages = (bytes + (kPageBytes - 1)) >> 12;
 
     // 2^align_log2 >= align（panic_pmem_alloc 会把 <12 的抬回 4096）
-    uint32_t align_log2 = 12;
-    while (((1ull << align_log2) < (uint64_t)align) && align_log2 < 30)
+    u32 align_log2 = 12;
+    while (((1ull << align_log2) < (u64)align) && align_log2 < 30)
         ++align_log2;
 
     // 只接受 panic_property（页表页才用 kernel_pgtable）；拿不到就降级。
-    const phyaddr_t pa = panic_pmem_alloc(pages, (uint8_t)align_log2,
+    const phyaddr_t pa = panic_pmem_alloc(pages, (u8)align_log2,
                                           page_state_t::panic_property);
     if (pa == 0) {
         log(nvme::log_level::error,
@@ -115,11 +116,11 @@ nvme::dma_buffer panic_platform::dma_alloc(uint64_t bytes, uint32_t align)
 
     // 零填充：驱动契约要求全零（SQ/CQ 的 phase tag 从 1 开始，
     // 残留的旧数据会让轮询误判完成）。
-    volatile uint8_t* z = reinterpret_cast<volatile uint8_t*>(
+    volatile u8* z = reinterpret_cast<volatile u8*>(
         g_pa_window_vbase + pa);
-    for (uint64_t i = 0; i < pages * kPageBytes; ++i) z[i] = 0;
+    for (u64 i = 0; i < pages * kPageBytes; ++i) z[i] = 0;
 
-    out.va    = const_cast<uint8_t*>(z);
+    out.va    = const_cast<u8*>(z);
     out.pa    = pa;
     out.bytes = pages * kPageBytes;
     return out;
@@ -134,33 +135,33 @@ void panic_platform::dma_free(nvme::dma_buffer buffer)
         (unsigned long)buffer.pa, (unsigned long)buffer.bytes);
 }
 
-volatile void* panic_platform::map_mmio(uint64_t pa, uint64_t bytes)
+volatile void* panic_platform::map_mmio(u64 pa, u64 bytes)
 {
     vaddr_t va = 0;
     if (!panic_mmu_map_mmio(pa, bytes, &va)) return nullptr;
     return reinterpret_cast<volatile void*>(va);
 }
 
-void panic_platform::unmap_mmio(volatile void* va, uint64_t bytes)
+void panic_platform::unmap_mmio(volatile void* va, u64 bytes)
 {
     (void)bytes;
     (void)panic_mmu_unmap_mmio(reinterpret_cast<vaddr_t>(
         const_cast<void*>(reinterpret_cast<const volatile void*>(va))));
 }
 
-uint64_t panic_platform::now_us()
+u64 panic_platform::now_us()
 {
     // 时间源在 MMU 之后初始化，probe() 的调用点保证了这一点；拿到 0 说明
     // 连 RTC 都没有（panic_time 会打 clock=none），此时退化成一个每次 +1000
     // 的假时钟：只保证驱动的超时能触发，不假装是真实微秒。
-    const uint64_t t = panic_time_now_us();
+    const u64 t = panic_time_now_us();
     if (t != 0) return t;
-    static uint64_t fake = 0;
+    static u64 fake = 0;
     fake += 1000;
     return fake;
 }
 
-void panic_platform::delay_us(uint64_t us)
+void panic_platform::delay_us(u64 us)
 {
     // 没有可走字的时基时 panic_time_spin_us 直接返回：驱动的"等 100ms 再
     // 看 CSTS"在这种机器上退化成连续轮询，仍由 now_us 的超时窗口兜住。
@@ -173,7 +174,7 @@ void panic_platform::log(nvme::log_level level, const char* fmt, ...)
     char buf[256];
     va_list ap;
     va_start(ap, fmt);
-    uint64_t n = klog::vprintkv2(fmt, ap, buf, sizeof(buf) - 1u);
+    u64 n = klog::vprintkv2(fmt, ap, buf, sizeof(buf) - 1u);
     va_end(ap);
     if (n >= sizeof(buf)) n = sizeof(buf) - 1u;
     buf[n] = '\0';
@@ -184,12 +185,12 @@ void panic_platform::log(nvme::log_level level, const char* fmt, ...)
 // ── scan_platform ────────────────────────────────────────────────
 // pa 可能不是 4K 对齐（DMAR 的 register_base 按规范是页对齐的，但这里
 // 不假设）：向下取整映射，返回值再加回 delta。
-uint64_t panic_platform::map_region(uint64_t pa, uint64_t bytes,
-                                    uint64_t* base_out)
+u64 panic_platform::map_region(u64 pa, u64 bytes,
+                                    u64* base_out)
 {
     if (bytes == 0) return 0;
-    const uint64_t pa_lo = pa & ~(kPageBytes - 1);
-    const uint64_t delta = pa - pa_lo;
+    const u64 pa_lo = pa & ~(kPageBytes - 1);
+    const u64 delta = pa - pa_lo;
 
     vaddr_t va = 0;
     if (!panic_mmu_map_mmio(pa_lo, delta + bytes, &va)) return 0;
@@ -197,14 +198,14 @@ uint64_t panic_platform::map_region(uint64_t pa, uint64_t bytes,
     return va + delta;
 }
 
-void panic_platform::unmap_region(uint64_t base)
+void panic_platform::unmap_region(u64 base)
 {
     if (base != 0) (void)panic_mmu_unmap_mmio(base);
 }
 
 // ACPI 表是 RAM：必须在 bbs 交接的物理访问窗里，否则返回 nullptr（当作
 // "表不存在"降级），绝不拿一个窗外的 PA 去解引用 —— 那就是第二次 #PF。
-void* panic_platform::ram_va(uint64_t pa)
+void* panic_platform::ram_va(u64 pa)
 {
     if (pa == 0 || g_pa_window_vbase == 0) return nullptr;
     if (!pa_in_ram(pa)) return nullptr;
@@ -213,7 +214,7 @@ void* panic_platform::ram_va(uint64_t pa)
 
 // 用 bbs 页尾的纯物理视图（全部 RAM 段，逐字拷贝）判定，而不是"pa < dram_top"：
 // dram_top 以下有大量 MMIO 空洞（ECAM/APIC/FB…），落在空洞里的地址窗里没映射。
-bool panic_platform::pa_in_ram(uint64_t pa) const
+bool panic_platform::pa_in_ram(u64 pa) const
 {
     if (bbs_ == nullptr) return false;
 
@@ -225,8 +226,8 @@ bool panic_platform::pa_in_ram(uint64_t pa) const
     }
 
     const auto* view = reinterpret_cast<const phymem_segment*>(
-        reinterpret_cast<const uint8_t*>(bbs_) + bbs_->phymem_segments_off);
-    for (uint32_t i = 0; i < bbs_->phymem_segments_count; ++i) {
+        reinterpret_cast<const u8*>(bbs_) + bbs_->phymem_segments_off);
+    for (u32 i = 0; i < bbs_->phymem_segments_count; ++i) {
         const phymem_segment& s = view[i];
         if (pa >= s.start && pa - s.start < s.size) return true;
     }
@@ -243,14 +244,14 @@ namespace panic_nvme {
 
 void shutdown()
 {
-    for (uint32_t i = 0; i < g_ctrl_count; ++i) {
+    for (u32 i = 0; i < g_ctrl_count; ++i) {
         if (g_ctrls[i] == nullptr) continue;
         (void)g_ctrls[i]->shutdown();
         delete g_ctrls[i];
         g_ctrls[i] = nullptr;
     }
     g_ctrl_count = 0;
-    for (uint32_t i = 0; i < g_ns_count; ++i) g_ns[i] = nullptr;
+    for (u32 i = 0; i < g_ns_count; ++i) g_ns[i] = nullptr;
     g_ns_count = 0;
     g_ready = false;
 }
@@ -284,13 +285,13 @@ bool probe(const panic_bbs_t* bbs)
         return false;
     }
     g_report.device_count =
-        (uint8_t)(g_scan.device_count > 0xFFu ? 0xFFu : g_scan.device_count);
+        (u8)(g_scan.device_count > 0xFFu ? 0xFFu : g_scan.device_count);
 
     // ③ 逐台起来，收集每台的裸命名空间。
     //    为什么不再"第一台就走人"：找 RavenFS 卷靠的是 SB.uuid 比对，
     //    而卷落在哪台控制器/哪个 namespace 是机器相关的事实（TCG 实验盘
     //    就挂在第 3 台）。NVMe 层只提供"有哪些裸 NS"，选哪一个归上层。
-    for (uint32_t i = 0; i < g_scan.device_count; ++i) {
+    for (u32 i = 0; i < g_scan.device_count; ++i) {
         if (g_ctrl_count >= max_controllers || g_ns_count >= max_namespaces)
             break;
 
@@ -322,9 +323,9 @@ bool probe(const panic_bbs_t* bbs)
 
         // 先记账再收集：controller 已被接管，失败路径由 shutdown() 统一拆。
         g_ctrls[g_ctrl_count++] = c;
-        g_report.ctrl_ready = (uint8_t)g_ctrl_count;
+        g_report.ctrl_ready = (u8)g_ctrl_count;
 
-        for (uint32_t ni = 0; ni < c->namespace_count(); ++ni) {
+        for (u32 ni = 0; ni < c->namespace_count(); ++ni) {
             if (g_ns_count >= max_namespaces) break;
             blk::device* ns = c->namespace_at(ni);
             if (ns == nullptr) continue;
@@ -336,7 +337,7 @@ bool probe(const panic_bbs_t* bbs)
         plat->log(nvme::log_level::error, "no usable NVMe namespace");
         return false;
     }
-    g_report.ns_total = (uint8_t)g_ns_count;
+    g_report.ns_total = (u8)g_ns_count;
 
     // 取证面里的"第一台"只用于日志基线：真正选哪个卷归 panic_rfs。
     blk::device* first = g_ns[0];
@@ -369,12 +370,12 @@ blk::device* device()
     return g_ready ? g_ns[0] : nullptr;
 }
 
-uint32_t namespace_count()
+u32 namespace_count()
 {
     return g_ready ? g_ns_count : 0;
 }
 
-blk::device* namespace_at(uint32_t index)
+blk::device* namespace_at(u32 index)
 {
     if (!g_ready || index >= g_ns_count) return nullptr;
     return g_ns[index];

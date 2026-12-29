@@ -17,6 +17,7 @@
  * 参数化档（节点布局与文件区段树逐字节同构，仅魔数不同）——**没有**第二份
  * 树实现。
  */
+#include "abi/base_types.h"
 #include "init/ravenfs/rfs_iplane.h"
 #include "init/ravenfs/rfs_internal.h"
 #include "init/ravenfs/rfs_extent.h"
@@ -25,13 +26,13 @@ namespace rfs {
 namespace {
 
 /* 树节点指针域（52 位）的 INVALID 判定，与 rfs_extent.cpp 的 is_invalid52 同口径 */
-inline bool node_ptr_invalid(uint64_t v) { return v == ip_ptr_invalid; }
+inline bool node_ptr_invalid(u64 v) { return v == ip_ptr_invalid; }
 
 /* 逻辑 4K 块坐标：映射树 / extent_t 的唯一坐标（inode 坐标 = lblk << 4）。 */
-inline uint64_t lblk_of(uint64_t ino) { return ino >> RFS_IDP_SHIFT_INODE_BLOCK; }
+inline u64 lblk_of(u64 ino) { return ino >> RFS_IDP_SHIFT_INODE_BLOCK; }
 
 /* 物理区间上界检查：块世界 [0, bitmap_start) 之外是位图区，绝不能指过去。 */
-inline bool phys_range_ok(uint64_t phys, uint64_t length, const geom& g)
+inline bool phys_range_ok(u64 phys, u64 length, const geom& g)
 {
     if (phys > g.bitmap_start) return false;
     if (length > g.bitmap_start - phys) return false;
@@ -68,14 +69,14 @@ void iplane::shutdown()
     new_tree_root_    = ip_ptr_invalid;
 }
 
-bool iplane::push(uint64_t lblk, uint64_t phys, uint64_t length)
+bool iplane::push(u64 lblk, u64 phys, u64 length)
 {
     if (n_ == cap_) {
-        const uint32_t nc = (cap_ == 0) ? 8 : (cap_ * 2);
+        const u32 nc = (cap_ == 0) ? 8 : (cap_ * 2);
         ip_extent* nv = static_cast<ip_extent*>(
-            rfs_heap_alloc(heap_, (uint64_t)nc * sizeof(ip_extent)));
+            rfs_heap_alloc(heap_, (u64)nc * sizeof(ip_extent)));
         if (nv == nullptr) return false;
-        for (uint32_t i = 0; i < n_; ++i) nv[i] = ext_[i];
+        for (u32 i = 0; i < n_; ++i) nv[i] = ext_[i];
         rfs_heap_free(heap_, ext_);
         ext_ = nv;
         cap_ = nc;
@@ -93,12 +94,12 @@ int iplane::init(mount& m)
 
     heap_ = m.heap();
 
-    const uint64_t ctl = m.sb.inode_data_ctl;
-    const uint64_t ptr = RFS_IDP_CTL_PTR(ctl);
+    const u64 ctl = m.sb.inode_data_ctl;
+    const u64 ptr = RFS_IDP_CTL_PTR(ctl);
     if (RFS_IDP_CTL_RSV(ctl) != 0) return RC_ERR_STATE;
     if (ptr == RFS_IDP_CTL_PTR_INVALID) return RC_ERR_STATE;
 
-    const uint64_t pieces = RFS_IDP_PIECE_COUNT(m.sb.inode_data_plane_pieces_count);
+    const u64 pieces = RFS_IDP_PIECE_COUNT(m.sb.inode_data_plane_pieces_count);
     if (pieces == 0 || pieces > (1ULL << 32)) return RC_ERR_STATE;
 
     disk_direct_ = RFS_IDP_CTL_IS_DIRECT(ctl) != 0;
@@ -117,14 +118,14 @@ int iplane::init(mount& m)
         int rc = sc.begin(m, ptr, 0, bptree_kind::inode_data);
         if (rc != RC_OK) return rc;
 
-        uint64_t expect = 0;
+        u64 expect = 0;
         for (;;) {
             extent_t e{};
             rc = sc.next(m, &e);
             if (rc < 0) return -rc;
             if (rc == 0) break;
 
-            const uint64_t phys = RFS_PTR_ADDR(e.block_base);
+            const u64 phys = RFS_PTR_ADDR(e.block_base);
             /* 不变量：偶对齐 / length 偶且 > 0 / 逻辑稠密（无洞、不重叠、有序） */
             if (e.length == 0 || (e.length & 1ULL) != 0) {
                 rfs_log(m.env, LOG_LEVEL_ERROR,
@@ -172,10 +173,10 @@ int iplane::init(mount& m)
         }
 
         /* 物理区间两两不重叠（条数很小；不排序，直接 O(n²)） */
-        for (uint32_t i = 0; i < n_; ++i) {
-            for (uint32_t j = i + 1; j < n_; ++j) {
-                const uint64_t a0 = ext_[i].phys, a1 = a0 + ext_[i].length;
-                const uint64_t b0 = ext_[j].phys, b1 = b0 + ext_[j].length;
+        for (u32 i = 0; i < n_; ++i) {
+            for (u32 j = i + 1; j < n_; ++j) {
+                const u64 a0 = ext_[i].phys, a1 = a0 + ext_[i].length;
+                const u64 b0 = ext_[j].phys, b1 = b0 + ext_[j].length;
                 if (a0 < b1 && b0 < a1) return RC_ERR_STATE;
             }
         }
@@ -189,26 +190,26 @@ int iplane::init(mount& m)
     /* 几何回填：pieces 是 inode 上限的唯一真值；物理上界用于分配器结构区推导 */
     m.g.inode_pieces    = pieces;
     m.g.inode_plane_base = ext_[0].phys;
-    uint64_t end = 0;
-    for (uint32_t i = 0; i < n_; ++i) {
-        const uint64_t e = ext_[i].phys + ext_[i].length;
+    u64 end = 0;
+    for (u32 i = 0; i < n_; ++i) {
+        const u64 e = ext_[i].phys + ext_[i].length;
         if (e > end) end = e;
     }
     m.g.inode_plane_end = end;
     return RC_OK;
 }
 
-bool iplane::locate(const mount& m, uint64_t ino, uint64_t* piece_blk, uint64_t* off) const
+bool iplane::locate(const mount& m, u64 ino, u64* piece_blk, u64* off) const
 {
     if (piece_blk == nullptr || off == nullptr) return false;
     if (n_ == 0 || ino >= m.inode_count()) return false;
 
-    const uint64_t lblk = lblk_of(ino);
+    const u64 lblk = lblk_of(ino);
 
     /* 最后一个 ext.lblk <= lblk（映射稠密 ⇒ 覆盖判定只看 ext 尾） */
-    uint32_t lo = 0, hi = n_;
+    u32 lo = 0, hi = n_;
     while (lo < hi) {
-        const uint32_t mid = lo + (hi - lo) / 2;
+        const u32 mid = lo + (hi - lo) / 2;
         if (ext_[mid].lblk <= lblk) lo = mid + 1;
         else                        hi = mid;
     }
@@ -225,18 +226,18 @@ bool iplane::locate(const mount& m, uint64_t ino, uint64_t* piece_blk, uint64_t*
 /* ════════════════════════════════════════════════════════════════
  * grow —— fr 用尽时增片
  * ════════════════════════════════════════════════════════════════ */
-int iplane::grow(mount& m, uint32_t batch_pieces)
+int iplane::grow(mount& m, u32 batch_pieces)
 {
     if (n_ == 0) return RC_ERR_STATE;
     if (pieces_ > (~0ULL >> 1)) return RC_ERR_STATE;
 
-    uint32_t k = (batch_pieces != 0) ? batch_pieces : 1;
-    uint64_t blk = 0;
+    u32 k = (batch_pieces != 0) ? batch_pieces : 1;
+    u64 blk = 0;
 
-    const uint64_t tail_phys = ext_[n_ - 1].phys + ext_[n_ - 1].length;
+    const u64 tail_phys = ext_[n_ - 1].phys + ext_[n_ - 1].length;
 
     for (;;) {
-        const uint64_t want = (uint64_t)k * 2ULL;
+        const u64 want = (u64)k * 2ULL;
 
         /* ① 物理尾优先：god 的「邻接 → 扩尾」分支要真正可达。纯靠 alloc_aligned
          *    的 hint 扫描，在 fr 快照区 / 对齐留白之后经常落不到尾块，于是
@@ -244,7 +245,7 @@ int iplane::grow(mount& m, uint32_t batch_pieces)
          *    尾块认下来；只认到一部分则原样退回（零副作用）。 */
         if (tail_phys >= m.meta_floor_ &&
             tail_phys < m.data_end_) {
-            uint64_t got = 0;
+            u64 got = 0;
             const int trc = m.blk_occupy_tail(tail_phys - 1, want, &got);
             if (trc == RC_ERR_IO) return trc;
             if (trc == RC_OK && got == want) { blk = tail_phys; break; }
@@ -260,8 +261,8 @@ int iplane::grow(mount& m, uint32_t batch_pieces)
         k >>= 1;                                            /* god：k 折半重试 */
     }
 
-    const uint64_t add_len  = (uint64_t)k * 2ULL;
-    const uint64_t new_lblk = pieces_ * 2ULL;               /* 逻辑尾（稠密无洞） */
+    const u64 add_len  = (u64)k * 2ULL;
+    const u64 new_lblk = pieces_ * 2ULL;               /* 逻辑尾（稠密无洞） */
 
     /* ② 映射：与最后一条逻辑/物理都紧邻 → 扩尾；否则插入新 extent */
     bool merged = false;
@@ -282,11 +283,11 @@ int iplane::grow(mount& m, uint32_t batch_pieces)
     /* ③ fr：**先推进 pieces 再计入** [old_pieces×32, k×32)——god grow_locked
      *    的顺序（`pieces_ += k` 在 insert_both 之前），否则新区间会被
      *    「base ≥ inode_count」的范围校验拒绝。 */
-    const uint64_t old_pieces = pieces_;
+    const u64 old_pieces = pieces_;
     pieces_ += k;
     m.g.inode_pieces = pieces_;
     const int frc = m.fr_alloc_.add_free_range(old_pieces * RFS_IDP_INODES_PER_PIECE,
-                                               (uint64_t)k * RFS_IDP_INODES_PER_PIECE);
+                                               (u64)k * RFS_IDP_INODES_PER_PIECE);
     if (frc != RC_OK) {
         pieces_ -= k;
         m.g.inode_pieces = pieces_;
@@ -321,11 +322,11 @@ int iplane::prepare(mount& m)
     /* 否则**整棵重建**映射 B+tree（god bulk build，非增量补丁）：
      * 新根叶 → 逐 extent 插入（逻辑升序 → 纯插/末项扩尾）→ 换 ctl。
      * 失败原子：新树建成前旧树只读；失败把新树节点归还，旧树无损。 */
-    uint64_t root = 0;
+    u64 root = 0;
     int rc = extent_new_root_leaf(m, RFS_ROOT_INODE_IDX, &root, bptree_kind::inode_data);
     if (rc != RC_OK) return rc;
 
-    for (uint32_t i = 0; i < n_; ++i) {
+    for (u32 i = 0; i < n_; ++i) {
         extent_t e{};
         e.fblkbase = ext_[i].lblk;
         e.length   = ext_[i].length;

@@ -17,11 +17,11 @@
  * `rfs_log` 的自动 drain 被推迟（`rfs_log_ring_guard/slice_done`），保证日志卷
  * 在整个转储窗口零写。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 
 namespace rfs_trimmed {
 
-enum class dump_phase : uint32_t {
+enum class dump_phase : u32 {
     idle    = 0,
     spawned = 1,
     running = 2,
@@ -34,34 +34,34 @@ const char* dump_phase_name(dump_phase p);
 
 struct dump_stats_view {
     bool        active;        ///< spawn 过且尚未收尸
-    uint64_t    tid;
+    u64    tid;
     dump_phase  phase;
     int         rc;            ///< fullmemdump 的返回码（未完成时 0）
-    uint64_t    done_bytes;
-    uint64_t    total_bytes;
-    uint64_t    segs;
-    uint64_t    age_ms;        ///< 距上次进度心跳（或 spawn）的毫秒数
+    u64    done_bytes;
+    u64    total_bytes;
+    u64    segs;
+    u64    age_ms;        ///< 距上次进度心跳（或 spawn）的毫秒数
     char        letter;        ///< 0 = 没有
-    uint64_t    free_before;   ///< 块
-    uint64_t    free_after;    ///< 块（完成/失败后由线程回填）
+    u64    free_before;   ///< 块
+    u64    free_after;    ///< 块（完成/失败后由线程回填）
     char        name[48];
 
     /// 该卷控制器（spawn 时钉住）的累计计数快照；base = spawn 时基线。
-    uint64_t    nvme_submit;
-    uint64_t    nvme_processed;
-    uint64_t    nvme_irq;
-    uint64_t    nvme_submit_base;
-    uint64_t    nvme_processed_base;
-    uint64_t    nvme_irq_base;
+    u64    nvme_submit;
+    u64    nvme_processed;
+    u64    nvme_irq;
+    u64    nvme_submit_base;
+    u64    nvme_processed_base;
+    u64    nvme_irq_base;
 };
 
 struct dump_start_result {
     bool     ok;
     char     reason[112];      ///< 失败原因（含 no_space 的 free/need 文本）
-    uint64_t tid;
-    uint64_t free_blocks;
-    uint64_t need_blocks;
-    uint32_t segs;
+    u64 tid;
+    u64 free_blocks;
+    u64 need_blocks;
+    u32 segs;
 };
 
 /**
@@ -79,8 +79,8 @@ void dump_stats(dump_stats_view* out);
  * @param skipped 非空时回填「因环被覆盖而永久丢失」的行数。
  * @return 本次交付的行数。
  */
-uint32_t dump_log_drain(void (*fn)(void* ctx, const char* line), void* ctx,
-                        uint32_t* skipped);
+u32 dump_log_drain(void (*fn)(void* ctx, const char* line), void* ctx,
+                        u32* skipped);
 
 /// 若线程已是 zombie：release_kthread + 释放租约 + 清 busy。
 /// @return true = 本次收尸完成；false = 线程仍在跑 / 本来就没有。
@@ -88,7 +88,7 @@ bool dump_reap_if_finished();
 
 /// 置停止旗标并等待 ≤2s；成功收尸返回 true 并释放租约/清 busy。
 /// 失败时 reason 写「仍在跑，保留现场」，不释放任何东西。
-bool dump_stop(char* reason, uint32_t cap);
+bool dump_stop(char* reason, u32 cap);
 
 bool dump_active();
 char dump_letter();

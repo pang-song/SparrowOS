@@ -27,7 +27,7 @@
  *   · 一次 scan 保留 ECAM 映射（pci_device_info::config 指向其中），
  *     用完必须 release_ecam，否则映射泄漏在分区 arena 里。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "init/core_hardwares/nvme/nvme_platform.h"
 
@@ -51,15 +51,15 @@ public:
     /// [pa, pa+bytes) → 可直接访问的 UC VA（整段连续）；返回 0 = 失败。
     /// 返回值是 pa 对应的 VA（pa 未按页对齐时可能不等于映射起点），
     /// base_out 回传映射起点（unmap_region 的入参）。
-    virtual uint64_t map_region(uint64_t pa, uint64_t bytes,
-                                uint64_t* base_out) = 0;
+    virtual u64 map_region(u64 pa, u64 bytes,
+                                u64* base_out) = 0;
 
     /// 释放 map_region 的整段映射（base 必须是它回传的起点）。
-    virtual void unmap_region(uint64_t base) = 0;
+    virtual void unmap_region(u64 base) = 0;
 
     /// RAM 物理地址 → 已在物理访问窗内的 VA（ACPI 表就是 RAM）。
     /// 窗不覆盖该地址时返回 nullptr。
-    virtual void* ram_va(uint64_t pa) = 0;
+    virtual void* ram_va(u64 pa) = 0;
 
     virtual void log(log_level level, const char* fmt, ...)
         NVME_SCAN_PRINTF_LIKE(3, 4) = 0;
@@ -67,13 +67,13 @@ public:
 
 /// 一次 scan 的产物。POD：调用方负责零初始化（scan 内部会先清空）。
 struct scan_result {
-    static constexpr uint32_t MAX_DEVICES = 8;
-    static constexpr uint32_t MAX_ECAM    = 4;
+    static constexpr u32 MAX_DEVICES = 8;
+    static constexpr u32 MAX_ECAM    = 4;
 
     pci_device_info devices[MAX_DEVICES];
-    uint32_t        device_count;
-    uint64_t        ecam_bases[MAX_ECAM];   ///< 保留的映射起点（release_ecam 用）
-    uint32_t        ecam_count;
+    u32        device_count;
+    u64        ecam_bases[MAX_ECAM];   ///< 保留的映射起点（release_ecam 用）
+    u32        ecam_count;
 };
 
 /**
@@ -86,10 +86,10 @@ struct scan_result {
  *   · bar0_fallback_bytes 只在 BAR0 尺寸探测失败时兜底（NVMe 16K，I219 128K）。
  */
 struct pci_scan_filter {
-    uint8_t     base_class;
-    uint8_t     sub_class;
-    uint16_t    vendor_id;
-    uint64_t    bar0_fallback_bytes;
+    u8     base_class;
+    u8     sub_class;
+    u16    vendor_id;
+    u64    bar0_fallback_bytes;
     const char* tag;
     /**
      * BAR0 探测失败（例如 BAR0 是 I/O 窗口而非内存窗口）时，是否仍把设备
@@ -111,7 +111,7 @@ struct pci_scan_filter {
  * 返回 true = 至少找到一个（out->device_count > 0）。
  * ECAM 映射在 out->ecam_bases 里保留；调用方用完调 release_ecam。
  */
-bool scan_pcie_class(scan_platform& host, uint64_t xsdt_pa,
+bool scan_pcie_class(scan_platform& host, u64 xsdt_pa,
                      const pci_scan_filter& filter, scan_result* out);
 
 /**
@@ -120,7 +120,7 @@ bool scan_pcie_class(scan_platform& host, uint64_t xsdt_pa,
  * 判据只看 ACPI 表：没有 DMAR 表 = 没有 IOMMU 描述 = 直接成功。
  * 返回 false 只表示"表坏了或某个 unit 映射失败"，调用方可以继续（可能 DMA 失败）。
  */
-bool dmar_disable(scan_platform& host, uint64_t xsdt_pa);
+bool dmar_disable(scan_platform& host, u64 xsdt_pa);
 
 /**
  * 遍历 MCFG 描述的全部段/总线，找出 class=01/08（Mass Storage / NVM）的设备，
@@ -129,7 +129,7 @@ bool dmar_disable(scan_platform& host, uint64_t xsdt_pa);
  * 返回 true = 至少找到一颗（out->device_count > 0）。
  * ECAM 映射在 out->ecam_bases 里保留；调用方用完调 release_ecam。
  */
-bool scan_pcie_nvme(scan_platform& host, uint64_t xsdt_pa, scan_result* out);
+bool scan_pcie_nvme(scan_platform& host, u64 xsdt_pa, scan_result* out);
 
 /// 释放 scan_pcie_nvme 保留的 ECAM 映射，并把 out 清空。
 void release_ecam(scan_platform& host, scan_result* out);

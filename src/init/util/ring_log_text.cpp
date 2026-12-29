@@ -17,83 +17,84 @@
  * （两个方括号 + 空格 + level 列 + 换行）约 30B，加上 body 字节数不超过环，
  * 总输出 < valid * 2.8。2MiB 环最多约 5.7MiB 文本，流式写出，不占额外内存。
  */
+#include "abi/base_types.h"
 #include "init/util/ring_log_text.h"
 
 namespace ringtext {
 
 namespace {
 
-constexpr uint32_t rec_hdr_bytes = 17;      ///< log_record_head_t（packed）
-constexpr uint8_t  rec_magic1    = 0xA5;
-constexpr uint8_t  rec_magic2    = 0x5A;
-constexpr uint32_t sync_scan_slots = 256;   ///< 同步阶段最多跳多少个 8B 槽
+constexpr u32 rec_hdr_bytes = 17;      ///< log_record_head_t（packed）
+constexpr u8  rec_magic1    = 0xA5;
+constexpr u8  rec_magic2    = 0x5A;
+constexpr u32 sync_scan_slots = 256;   ///< 同步阶段最多跳多少个 8B 槽
 
 constexpr const char* level_names[6] = {
     "INVALID", "INFO", "NOTICE", "WARNING", "ERROR", "FATAL"
 };
 
-inline uint64_t align8(uint64_t v) { return (v + 7) & ~(uint64_t)7; }
+inline u64 align8(u64 v) { return (v + 7) & ~(u64)7; }
 
 /// 环内第 i 个字节（size != 0 由调用方保证）
-inline uint8_t at(const uint8_t* buf, uint64_t size, uint64_t off)
+inline u8 at(const u8* buf, u64 size, u64 off)
 {
     return buf[off % size];
 }
 
 /// 一次 read_record 的结果
 struct hit {
-    uint64_t mile;        ///< 实际读头的里程（头贴环尾时被推到圈首）
-    uint64_t seq;
-    uint64_t ts;
-    uint8_t  level;
+    u64 mile;        ///< 实际读头的里程（头贴环尾时被推到圈首）
+    u64 seq;
+    u64 ts;
+    u8  level;
     bool     truncated;
-    const uint8_t* b1;
-    uint32_t n1;
-    const uint8_t* b2;
-    uint32_t n2;
-    uint64_t next;        ///< 下一条记录的里程
+    const u8* b1;
+    u32 n1;
+    const u8* b2;
+    u32 n2;
+    u64 next;        ///< 下一条记录的里程
 };
 
 /**
  * 在里程 mile 处尝试读一条记录。语义与 logtext.py 的 read_record 一致。
  * @return true = 读到了完整头；false = 这里没有记录（调用方决定同步/断开）
  */
-bool read_record(const uint8_t* buf, uint64_t size, uint64_t mile,
-                 uint64_t mileage, hit* out)
+bool read_record(const u8* buf, u64 size, u64 mile,
+                 u64 mileage, hit* out)
 {
     if (mile + rec_hdr_bytes > mileage) return false;
 
-    uint64_t pos = mile % size;
+    u64 pos = mile % size;
     if (pos + rec_hdr_bytes > size) {          /* 头放不下 → 整条挪到圈首 */
         mile += size - pos;
         if (mile + rec_hdr_bytes > mileage) return false;
         pos = 0;
     }
 
-    uint8_t hb[rec_hdr_bytes];
-    for (uint32_t i = 0; i < rec_hdr_bytes; ++i) hb[i] = at(buf, size, pos + i);
+    u8 hb[rec_hdr_bytes];
+    for (u32 i = 0; i < rec_hdr_bytes; ++i) hb[i] = at(buf, size, pos + i);
 
-    const uint16_t len   = (uint16_t)((uint16_t)hb[0] | ((uint16_t)hb[1] << 8));
-    const uint8_t  magic1 = hb[3];
-    const uint8_t  magic2 = hb[16];
-    const uint8_t  level  = hb[2];
+    const u16 len   = (u16)((u16)hb[0] | ((u16)hb[1] << 8));
+    const u8  magic1 = hb[3];
+    const u8  magic2 = hb[16];
+    const u8  level  = hb[2];
 
     if (magic1 != rec_magic1 || magic2 != rec_magic2) return false;
     if (level > 5) return false;
-    if ((uint64_t)len > size) return false;
+    if ((u64)len > size) return false;
 
-    uint64_t seq = (uint64_t)hb[4] | ((uint64_t)hb[5] << 8) |
-                   ((uint64_t)hb[6] << 16) | ((uint64_t)hb[7] << 24);
-    uint64_t ts = 0;
-    for (int i = 15; i >= 8; --i) ts = (ts << 8) | (uint64_t)hb[i];
+    u64 seq = (u64)hb[4] | ((u64)hb[5] << 8) |
+                   ((u64)hb[6] << 16) | ((u64)hb[7] << 24);
+    u64 ts = 0;
+    for (int i = 15; i >= 8; --i) ts = (ts << 8) | (u64)hb[i];
 
-    const uint64_t avail = mileage - (mile + rec_hdr_bytes);
-    const bool truncated = (uint64_t)len > avail;
-    const uint64_t take  = truncated ? avail : (uint64_t)len;
+    const u64 avail = mileage - (mile + rec_hdr_bytes);
+    const bool truncated = (u64)len > avail;
+    const u64 take  = truncated ? avail : (u64)len;
     if (take > 0xFFFFFFFFull) return false;   /* 本移植的环远小于 4G，防御 */
 
-    const uint64_t boff  = (mile + rec_hdr_bytes) % size;
-    const uint64_t first = (boff + take <= size) ? take : (size - boff);
+    const u64 boff  = (mile + rec_hdr_bytes) % size;
+    const u64 first = (boff + take <= size) ? take : (size - boff);
 
     out->mile      = mile;
     out->seq       = seq;
@@ -101,10 +102,10 @@ bool read_record(const uint8_t* buf, uint64_t size, uint64_t mile,
     out->level     = level;
     out->truncated = truncated;
     out->b1        = buf + boff;
-    out->n1        = (uint32_t)first;
+    out->n1        = (u32)first;
     out->b2        = buf;
-    out->n2        = (uint32_t)(take - first);
-    out->next      = mile + rec_hdr_bytes + (uint64_t)len;
+    out->n2        = (u32)(take - first);
+    out->next      = mile + rec_hdr_bytes + (u64)len;
     return true;
 }
 
@@ -113,7 +114,7 @@ struct out_buf {
     emit_fn emit;
     void*   ctx;
     char    buf[2048];
-    uint32_t n;
+    u32 n;
     int     rc;
 };
 
@@ -124,9 +125,9 @@ void flush(out_buf& o)
     o.n = 0;
 }
 
-void put(out_buf& o, const char* p, uint64_t n)
+void put(out_buf& o, const char* p, u64 n)
 {
-    for (uint64_t i = 0; i < n && o.rc == 0; ++i) {
+    for (u64 i = 0; i < n && o.rc == 0; ++i) {
         if (o.n == sizeof(o.buf)) flush(o);
         if (o.rc != 0) return;
         o.buf[o.n++] = p[i];
@@ -137,12 +138,12 @@ void putc(out_buf& o, char c) { put(o, &c, 1); }
 
 void puts(out_buf& o, const char* s)
 {
-    uint64_t n = 0;
+    u64 n = 0;
     while (s[n] != '\0') ++n;
     put(o, s, n);
 }
 
-void put_u64(out_buf& o, uint64_t v)
+void put_u64(out_buf& o, u64 v)
 {
     char t[24];
     int k = 0;
@@ -152,22 +153,22 @@ void put_u64(out_buf& o, uint64_t v)
 }
 
 /// level 名字左对齐到 7 列（等价 printf 的 %-7s）
-void put_level(out_buf& o, uint8_t level)
+void put_level(out_buf& o, u8 level)
 {
     const char* s = (level < 6) ? level_names[level] : "UNKNOWN";
-    uint32_t n = 0;
+    u32 n = 0;
     while (s[n] != '\0') ++n;
     put(o, s, n);
-    for (uint32_t i = n; i < 7; ++i) putc(o, ' ');
+    for (u32 i = n; i < 7; ++i) putc(o, ' ');
 }
 
 void put_body(out_buf& o, const record& r)
 {
-    for (uint32_t seg = 0; seg < 2; ++seg) {
-        const uint8_t* p = (seg == 0) ? r.b1 : r.b2;
-        const uint32_t n = (seg == 0) ? r.n1 : r.n2;
-        for (uint32_t i = 0; i < n; ++i) {
-            const uint8_t c = p[i];
+    for (u32 seg = 0; seg < 2; ++seg) {
+        const u8* p = (seg == 0) ? r.b1 : r.b2;
+        const u32 n = (seg == 0) ? r.n1 : r.n2;
+        for (u32 i = 0; i < n; ++i) {
+            const u8 c = p[i];
             if (c == '\r') continue;            /* 与 logtext.py 一样丢掉 CR */
             if (c == 0) { put(o, "\\0", 2); continue; }  /* 脏 NUL 显式可见 */
             putc(o, (char)c);                    /* body 是 UTF-8，原样透传 */
@@ -191,32 +192,32 @@ void render_record(void* ctx, const record& r)
 
 } // namespace
 
-int walk(const leave_with_log_header* hdr, const void* ring, uint64_t ring_bytes,
+int walk(const leave_with_log_header* hdr, const void* ring, u64 ring_bytes,
          void (*visit)(void* ctx, const record& r), void* ctx, stats* out)
 {
     if (hdr == nullptr || ring == nullptr || out == nullptr) return -1;
 
     stats st{};
-    st.broken_at = ~(uint64_t)0;
+    st.broken_at = ~(u64)0;
 
-    uint64_t size = ring_bytes;
+    u64 size = ring_bytes;
     if (hdr->buff_size != 0 && hdr->buff_size < size) size = hdr->buff_size;
     if (size == 0) { *out = st; return 0; }
 
-    const uint64_t mileage = hdr->mileage;
-    const uint64_t valid   = (mileage < size) ? mileage : size;
-    const uint64_t start   = mileage - valid;
+    const u64 mileage = hdr->mileage;
+    const u64 valid   = (mileage < size) ? mileage : size;
+    const u64 start   = mileage - valid;
     st.valid_bytes   = valid;
     st.start_mileage = start;
     st.wrap          = mileage / size;
 
-    const uint8_t* buf = static_cast<const uint8_t*>(ring);
+    const u8* buf = static_cast<const u8*>(ring);
 
     /* ── 同步：按 8B 步长找第一个完整记录头 ── */
-    uint64_t mile = align8(start);
+    u64 mile = align8(start);
     hit h{};
     bool found = false;
-    for (uint32_t i = 0; i < sync_scan_slots; ++i) {
+    for (u32 i = 0; i < sync_scan_slots; ++i) {
         if (mile + rec_hdr_bytes > mileage) break;
         if (read_record(buf, size, mile, mileage, &h)) { found = true; break; }
         mile += 8;
@@ -226,7 +227,7 @@ int walk(const leave_with_log_header* hdr, const void* ring, uint64_t ring_bytes
 
     /* ── 连续走链 ── */
     bool have_prev = false;
-    uint64_t prev_seq = 0;
+    u64 prev_seq = 0;
     while (mile < mileage) {
         if (!read_record(buf, size, mile, mileage, &h)) {
             st.broken = true;
@@ -270,13 +271,13 @@ int walk(const leave_with_log_header* hdr, const void* ring, uint64_t ring_bytes
     return 0;
 }
 
-int scan(const leave_with_log_header* hdr, const void* ring, uint64_t ring_bytes,
+int scan(const leave_with_log_header* hdr, const void* ring, u64 ring_bytes,
          stats* out)
 {
     return walk(hdr, ring, ring_bytes, nullptr, nullptr, out);
 }
 
-int render(const leave_with_log_header* hdr, const void* ring, uint64_t ring_bytes,
+int render(const leave_with_log_header* hdr, const void* ring, u64 ring_bytes,
            emit_fn emit, void* ctx, stats* out)
 {
     if (hdr == nullptr || emit == nullptr) return -1;
@@ -305,7 +306,7 @@ int render(const leave_with_log_header* hdr, const void* ring, uint64_t ring_byt
     puts(o, " uuid=");
     {
         char uuid[BOOT_CFG_UUID_STR_MAX + 1];
-        uint32_t i = 0;
+        u32 i = 0;
         for (; i < BOOT_CFG_UUID_STR_MAX && hdr->target_uuid[i] != '\0'; ++i)
             uuid[i] = hdr->target_uuid[i];
         uuid[i] = '\0';

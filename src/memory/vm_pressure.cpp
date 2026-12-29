@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "memory/vm_pressure.h"
 
 #include <cerrno>
@@ -19,12 +20,12 @@ namespace {
 
 struct vm_pressure_state {
     task_wait_queue q;
-    uint64_t seq;
-    uint64_t total_pages;
-    uint64_t low_pages;
-    uint64_t high_pages;
-    uint32_t low_pct;
-    uint32_t high_pct;
+    u64 seq;
+    u64 total_pages;
+    u64 low_pages;
+    u64 high_pages;
+    u32 low_pct;
+    u32 high_pct;
     bool ready;
 
     vm_pressure_state()
@@ -35,7 +36,7 @@ struct vm_pressure_state {
 };
 
 /* 禁止全局 C++ 构造：对象存储放 .bss，由 vm_pressure_init 首次 placement new。 */
-alignas(vm_pressure_state) uint8_t g_pressure_storage[sizeof(vm_pressure_state)];
+alignas(vm_pressure_state) u8 g_pressure_storage[sizeof(vm_pressure_state)];
 vm_pressure_state* g_pressure = nullptr;
 spinlock_cpp_t g_pressure_init_lock;
 
@@ -49,7 +50,7 @@ void state_publish(vm_pressure_state* s)
     __atomic_store_n(&g_pressure, s, __ATOMIC_RELEASE);
 }
 
-uint64_t mul_pct_safe(uint64_t total, uint32_t pct)
+u64 mul_pct_safe(u64 total, u32 pct)
 {
     /* pct <= 99，total 为物理页数（远小于 2^64/100）；仍用商余避免溢出。 */
     return (total / 100ull) * pct + ((total % 100ull) * pct) / 100ull;
@@ -60,7 +61,7 @@ void warn_invalid_knob(const char* key, int def)
 #ifdef KERNEL_MODE
     const blob_parser* cfg = boot_cfg_view();
     const char* val = nullptr;
-    uint32_t len = 0;
+    u32 len = 0;
     if (cfg != nullptr && cfg->find(key, &val, &len)) {
         pr_warn("[vm] %s invalid -> fallback %d\n", key, def);
     }
@@ -72,18 +73,18 @@ void warn_invalid_knob(const char* key, int def)
 
 } // namespace
 
-int vm_watermark_compute(uint64_t total_pages, uint32_t low_pct,
-                         uint32_t high_pct, uint64_t* out_low_pages,
-                         uint64_t* out_high_pages)
+int vm_watermark_compute(u64 total_pages, u32 low_pct,
+                         u32 high_pct, u64* out_low_pages,
+                         u64* out_high_pages)
 {
     if (out_low_pages == nullptr || out_high_pages == nullptr) return -EINVAL;
     if (low_pct < 1 || low_pct > 99 || high_pct < 1 || high_pct > 99)
         return -EINVAL;
     if (low_pct >= high_pct) return -EINVAL;
 
-    uint64_t low = mul_pct_safe(total_pages, low_pct);
+    u64 low = mul_pct_safe(total_pages, low_pct);
     if (low < 1) low = 1;
-    uint64_t high = mul_pct_safe(total_pages, high_pct);
+    u64 high = mul_pct_safe(total_pages, high_pct);
     if (high <= low) high = low + 1;
     *out_low_pages = low;
     *out_high_pages = high;
@@ -95,18 +96,18 @@ void vm_pressure_init()
     spinlock_interrupt_about_guard g(g_pressure_init_lock);
     if (state_acquire() != nullptr) return;
 
-    uint32_t low_pct = 10;
-    uint32_t high_pct = 20;
+    u32 low_pct = 10;
+    u32 high_pct = 20;
     const blob_parser* cfg = boot_cfg_view();
 
     int v = 0;
     if (knob_int(cfg, "vm.watermark.low_pct", 1, 99, &v)) {
-        low_pct = static_cast<uint32_t>(v);
+        low_pct = static_cast<u32>(v);
     } else {
         warn_invalid_knob("vm.watermark.low_pct", 10);
     }
     if (knob_int(cfg, "vm.watermark.high_pct", 1, 99, &v)) {
-        high_pct = static_cast<uint32_t>(v);
+        high_pct = static_cast<u32>(v);
     } else {
         warn_invalid_knob("vm.watermark.high_pct", 20);
     }
@@ -120,9 +121,9 @@ void vm_pressure_init()
         high_pct = 20;
     }
 
-    const uint64_t total = FreePagesAllocator::get_total_pages();
-    uint64_t low_pages = 0;
-    uint64_t high_pages = 0;
+    const u64 total = FreePagesAllocator::get_total_pages();
+    u64 low_pages = 0;
+    u64 high_pages = 0;
     if (vm_watermark_compute(total, low_pct, high_pct, &low_pages,
                              &high_pages) != 0) {
         low_pct = 10;
@@ -162,14 +163,14 @@ void vm_pressure_get(struct vm_watermark_config* out)
     out->high_pct = __atomic_load_n(&s->high_pct, __ATOMIC_ACQUIRE);
 }
 
-uint64_t vm_pressure_low_pages()
+u64 vm_pressure_low_pages()
 {
     vm_pressure_state* s = state_acquire();
     if (s == nullptr) return 0;
     return __atomic_load_n(&s->low_pages, __ATOMIC_ACQUIRE);
 }
 
-uint64_t vm_pressure_high_pages()
+u64 vm_pressure_high_pages()
 {
     vm_pressure_state* s = state_acquire();
     if (s == nullptr) return 0;
@@ -181,7 +182,7 @@ void vm_pressure_notify_if_low()
     vm_pressure_state* s = state_acquire();
     if (s == nullptr) return;
 
-    const uint64_t low = __atomic_load_n(&s->low_pages, __ATOMIC_ACQUIRE);
+    const u64 low = __atomic_load_n(&s->low_pages, __ATOMIC_ACQUIRE);
     if (FreePagesAllocator::get_free_pages() > low) return;
 
     blocked_tasks_clamps_t batch;
@@ -211,10 +212,10 @@ void vm_pressure_wait_low()
     if (s == nullptr) return;
 
     for (;;) {
-        uint64_t snap = 0;
+        u64 snap = 0;
         {
             spinlock_interrupt_about_guard g(s->q.lock);
-            const uint64_t low =
+            const u64 low =
                 __atomic_load_n(&s->low_pages, __ATOMIC_ACQUIRE);
             if (FreePagesAllocator::get_free_pages() <= low) return;
             snap = __atomic_load_n(&s->seq, __ATOMIC_ACQUIRE);
@@ -224,7 +225,7 @@ void vm_pressure_wait_low()
     }
 }
 
-uint64_t vm_pressure_seq_snapshot()
+u64 vm_pressure_seq_snapshot()
 {
     vm_pressure_state* s = state_acquire();
     if (s == nullptr) return 0;
@@ -232,7 +233,7 @@ uint64_t vm_pressure_seq_snapshot()
     return __atomic_load_n(&s->seq, __ATOMIC_ACQUIRE);
 }
 
-void vm_pressure_wait_seq_change(uint64_t seen_seq)
+void vm_pressure_wait_seq_change(u64 seen_seq)
 {
     vm_pressure_state* s = state_acquire();
     if (s == nullptr) return;
@@ -240,7 +241,7 @@ void vm_pressure_wait_seq_change(uint64_t seen_seq)
                          task::event_type_t::wait_other);
 }
 
-void vm_pressure_test_set_watermarks(uint64_t low_pages, uint64_t high_pages)
+void vm_pressure_test_set_watermarks(u64 low_pages, u64 high_pages)
 {
     vm_pressure_state* s = state_acquire();
     if (s == nullptr) return;

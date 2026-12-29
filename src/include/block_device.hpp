@@ -109,7 +109,7 @@
  *   两者不得嵌套（见 Docs/LockDiscipline.md 与 NVMe_interrupts.cpp 头注）。
  *   另外：piece 数组的分配发生在任何锁之外（禁止 IF=0 进堆）。
  */
-#include <cstdint>
+#include "abi/base_types.h"
 #include <cstddef>
 #include "lib/Ktemplats.h"
 #include "util/lock.h"
@@ -121,12 +121,12 @@ class block_device;
 class bio;
 
 /// 驱动侧「无此句柄」的统一值（NVMe cid 是 16 位，取不到这么大）。
-inline constexpr uint32_t CID_INVALID = 0xFFFFFFFFu;
+inline constexpr u32 CID_INVALID = 0xFFFFFFFFu;
 
 // ══════════════════════════════════════════════════════════════════════════
 // 单次返回值（F5 决策：先用平铺枚举，块设备实体多起来再评估收敛）
 // ══════════════════════════════════════════════════════════════════════════
-enum class status : uint8_t {
+enum class status : u8 {
     ok = 0,
     bad_param,      ///< 契约非法：窗口未绑定、bio 不属于本窗口、缓冲对齐或
                     ///< 容量不足、重复 submit、bio 已析构在飞
@@ -142,7 +142,7 @@ enum class status : uint8_t {
 const char* status_name(status s);
 
 // ══════════════════════════════════════════════════════════════════════════
-enum class op : uint8_t {
+enum class op : u8 {
     read,
     write,
     flush,          ///< 无数据命令（piece::count == 0）
@@ -154,23 +154,23 @@ enum class op : uint8_t {
 /// 物理连续缓冲区。pbase 必须按 limits.dma_alignment 对齐（NVMe: MPS）。
 /// 单段而非 bvec 数组（v0 决策：与 NVMe PRP 天然一致，不预留半成品字段）。
 struct pbuf_t {
-    uint64_t pbase = 0;  ///< 设备 DMA 直接可见的物理地址
-    uint64_t size  = 0;  ///< 字节；必须 >= count * logical_block_size
+    u64 pbase = 0;  ///< 设备 DMA 直接可见的物理地址
+    u64 size  = 0;  ///< 字节；必须 >= count * logical_block_size
 };
 
 // ══════════════════════════════════════════════════════════════════════════
 /// 队列能力。由 gendisk 填充；块层只认这几个数，不认识任何驱动细节。
 struct limits {
     /// 字节。**同时是本文件所有 LBA 的单位**（与 Linux 的 512B 恒定单位不同）。
-    uint32_t logical_block_size = 0;
+    u32 logical_block_size = 0;
     /// 缓冲区起点的对齐要求（字节，2 的幂；NVMe = MPS）。0 = 不要求。
-    uint32_t dma_alignment = 0;
+    u32 dma_alignment = 0;
     /// 单条命令的字节上限。驱动必须把「MDTS、PRP/SGL 容量、单命令块数上限、
     /// 边界」取小后折叠进这一个数。== 0 表示该设备不能做数据 IO。
-    uint64_t max_hw_bytes = 0;
+    u64 max_hw_bytes = 0;
     /// 单条提交队列的在飞上限（NVMe: SQ 深度）。诊断/预估用，块层不依赖它
     /// 判满——判满由 try_queue_one 返回 issue_result::full 负责。
-    uint32_t max_inflight = 0;
+    u32 max_inflight = 0;
     bool flush_supported = false;
     bool discard_supported = false;
     bool write_zeroes_supported = false;
@@ -186,26 +186,26 @@ struct limits {
 /// piece 的数据缓冲区不单独存：第 i 片的数据段 =
 ///   (lba_i - bio::disk_lba()) * logical_block_size 起、长度 count_i * logical_block_size。
 struct piece {
-    uint64_t lba = 0;    ///< gendisk 坐标系（已由 block_device 加过 start_lba）
-    uint32_t count = 0;  ///< 逻辑块数；flush 可为 0
+    u64 lba = 0;    ///< gendisk 坐标系（已由 block_device 加过 start_lba）
+    u32 count = 0;  ///< 逻辑块数；flush 可为 0
     /// 驱动私有句柄，投出后回填。**队列身份也由驱动编码在这里**（NVMe 约定：
     /// 高 16 位 = qid、低 16 位 = SQ 槽号），块层不解释、只原样回传给 wait_one。
-    uint32_t cid = CID_INVALID;
-    uint16_t detail = 0;         ///< 设备原生完成状态（NVMe: 15-bit），诊断用
+    u32 cid = CID_INVALID;
+    u16 detail = 0;         ///< 设备原生完成状态（NVMe: 15-bit），诊断用
     status st = status::ok;      ///< 本片结果（首错保留到 bio::result）
     bool inflight = false;       ///< 已投出、尚未结案
 };
 
 // ══════════════════════════════════════════════════════════════════════════
 /// bio 生命周期：一次 IO 只走一遍，不可回退、不可复用。
-enum class bio_state : uint8_t {
+enum class bio_state : u8 {
     fresh,    ///< 尚未提交（可以被 block_device::submit 接受）
     issued,   ///< 已开始投递：**必须 wait() 才能析构**
     drained,  ///< 全部结案，可以安全销毁
 };
 
 /// try_queue_one 的返回。full 不是错误，是背压信号。
-enum class issue_result : uint8_t {
+enum class issue_result : u8 {
     ok,        ///< 已投出（p.cid 有效，块层随即置 p.inflight）
     full,      ///< 提交队列满：本片未投，调用方应 wait_one 再重试
     rejected,  ///< 驱动拒绝（队列不可用 / 该 op 不支持）：整个 IO 到此为止
@@ -217,9 +217,9 @@ enum class issue_result : uint8_t {
 class bio {
 public:
     /// 数据类操作（read / write）：带缓冲区。
-    bio(block_device& dev, op o, uint64_t lba, uint64_t count, pbuf_t buf);
+    bio(block_device& dev, op o, u64 lba, u64 count, pbuf_t buf);
     /// 无数据命令（flush / discard / write_zeroes）。
-    bio(block_device& dev, op o, uint64_t lba, uint64_t count);
+    bio(block_device& dev, op o, u64 lba, u64 count);
     /// 见「生命周期」：析构前必须 wait() 到底，否则提交槽位泄漏。
     ~bio();
 
@@ -235,16 +235,16 @@ public:
     block_device* dev() const { return dev_; }
     op operation() const { return op_; }
     /// 调用方坐标（窗口内 LBA）。
-    uint64_t lba() const { return lba_; }
+    u64 lba() const { return lba_; }
     /// gendisk 坐标（submit() 之后才有效，未提交时等于 lba_）。
-    uint64_t disk_lba() const { return disk_lba_; }
-    uint64_t count() const { return count_; }
+    u64 disk_lba() const { return disk_lba_; }
+    u64 count() const { return count_; }
     const pbuf_t& buffer() const { return buf_; }
     bio_state state() const { return state_; }
     /// 聚合结果：submit()/wait() 的返回值也会被记在这里（首错保留）。
     status result() const { return result_; }
     /// 切出来的片数。未提交为 0。
-    uint32_t piece_count() const { return piece_count_; }
+    u32 piece_count() const { return piece_count_; }
     /// 片数组：未提交 / 未分片时为 nullptr（未分片时内部用单片内联，不外露）。
     const piece* pieces() const { return pieces_; }
 
@@ -254,11 +254,11 @@ private:
 
     block_device* dev_ = nullptr;
     op op_;
-    uint64_t lba_ = 0;
-    uint64_t disk_lba_ = 0;
-    uint64_t count_ = 0;
+    u64 lba_ = 0;
+    u64 disk_lba_ = 0;
+    u64 count_ = 0;
     pbuf_t buf_{};
-    uint32_t piece_count_ = 0;
+    u32 piece_count_ = 0;
     piece single_{};          ///< 单片内联：未分片时 pieces_ 指向它，零分配
     piece* pieces_ = nullptr; ///< 分片时指向堆数组（owns_pieces_ = true）
     bool owns_pieces_ = false;
@@ -278,9 +278,9 @@ public:
     gendisk* disk() const { return disk_; }
     bool bound() const { return disk_ != nullptr; }
     /// 窗口起点（gendisk 坐标系）。整盘窗口恒为 0。
-    uint64_t start_lba() const { return start_; }
+    u64 start_lba() const { return start_; }
     /// 窗口长度（gendisk 坐标系）。**不是盘的容量**。
-    uint64_t nr_lbas() const { return nr_; }
+    u64 nr_lbas() const { return nr_; }
     const char* name() const { return name_ ? name_ : "(unbound)"; }
 
     /// 整盘窗口（Linux `part0` 的等价物）：{this, 0, capacity}。未绑定时返回未绑定窗口。
@@ -288,11 +288,11 @@ public:
 
     // ── 同步语法糖：内部构造 bio + submit + wait ─────────────────────────
     // 存在理由：kshell 的读写测试只想要一次调用。真接口是 bio，这里只是糖。
-    status read(uint64_t lba, uint64_t count, pbuf_t buf);
-    status write(uint64_t lba, uint64_t count, pbuf_t buf);
+    status read(u64 lba, u64 count, pbuf_t buf);
+    status write(u64 lba, u64 count, pbuf_t buf);
     status flush();
-    status discard(uint64_t lba, uint64_t count);
-    status write_zeroes(uint64_t lba, uint64_t count);
+    status discard(u64 lba, u64 count);
+    status write_zeroes(u64 lba, u64 count);
 
     // ── 完整入口（bio::submit / bio::wait 转发到这里）────────────────────
     /// 范围校验 + 缓冲校验 + 坐标平移（lba + start_lba），再交给 gendisk。
@@ -303,12 +303,12 @@ public:
 
 private:
     friend class gendisk;
-    block_device(gendisk& d, uint64_t start, uint64_t nr, const char* nm)
+    block_device(gendisk& d, u64 start, u64 nr, const char* nm)
         : disk_(&d), start_(start), nr_(nr), name_(nm) {}
 
     gendisk* disk_ = nullptr;
-    uint64_t start_ = 0;
-    uint64_t nr_ = 0;
+    u64 start_ = 0;
+    u64 nr_ = 0;
     const char* name_ = nullptr;  ///< 仅诊断：须指向生命周期覆盖窗口使用者的字面量
 };
 
@@ -333,7 +333,7 @@ struct gendisk_link_base {
  * 查询/查重：**不合并相邻区间**（不同 claim 的归属与生命周期不同）。
  * 坐标 = gendisk LBA（limits.logical_block_size 单位），区间半开
  * [start_lba, start_lba + nr_lbas)。锁 gendisk::window_lock 为叶锁。 */
-enum class gendisk_window_kind : uint8_t {
+enum class gendisk_window_kind : u8 {
     bdev_cache = 0,
     ravenfs    = 1,
     swap       = 2,
@@ -341,8 +341,8 @@ enum class gendisk_window_kind : uint8_t {
 
 struct gendisk_window_reg {
     Ktemplats::RBIntrusiveNode node{};
-    uint64_t start_lba = 0;
-    uint64_t nr_lbas   = 0;
+    u64 start_lba = 0;
+    u64 nr_lbas   = 0;
     gendisk_window_kind kind = gendisk_window_kind::swap;
     void* owner = nullptr;
 };
@@ -375,29 +375,29 @@ public:
     virtual const limits& get_limits() const = 0;
     /// 容量权威值（单位：logical_block_size 字节）。这是**契约值**不是测量值：
     /// 由驱动上报、可被 set_capacity 截断，不保证与物理介质一一对应。
-    virtual uint64_t capacity_lbas() const = 0;
+    virtual u64 capacity_lbas() const = 0;
 
     // ── 窗口（F7：分区是外部造的代理，不注册进 gendisk）──────────────────
     /// 在本盘坐标系上开一个窗口，写进 out。
     /// 校验：nr_lbas > 0 且 start_lba + nr_lbas <= capacity_lbas()。
     /// 调用方负责 out 的生命周期；窗口之间**不允许嵌套**（v0 不做多层平移）。
     /// 非 const：窗口会记住本盘并在 submit 时回写队列，语义上不是只读操作。
-    status open_window(block_device& out, uint64_t start_lba,
-                       uint64_t nr_lbas, const char* name);
+    status open_window(block_device& out, u64 start_lba,
+                       u64 nr_lbas, const char* name);
     /// 整盘窗口，等价 open_window(out, 0, capacity, name())。
     block_device whole();
 
     // ── 数据占用区间登记树（R7.3；锁 = window_lock，叶锁）───────────────
     /// 只查重叠，不插入。返回：0 无重叠；-EINVAL 参数非法；-EEXIST 完全同
     /// (start,nr) 已登记；-EBUSY 其它重叠。树不合并相邻区间。
-    int window_check(uint64_t start_lba, uint64_t nr_lbas);
+    int window_check(u64 start_lba, u64 nr_lbas);
     /// 原子查重 + 插入；成功 0；重叠/非法返回负 errno（见 window_check）。
     /// 调用方持有 reg 存储（节点嵌在其中，生命周期 >= 在树期间）；失败不改树。
     int window_register(gendisk_window_reg& reg);
     /// 摘除已登记项（幂等失败返回负 errno：-EINVAL 非法/未在树）。
     int window_unregister(gendisk_window_reg& reg);
-    bool window_overlaps(uint64_t start_lba, uint64_t nr_lbas);
-    uint32_t window_count();
+    bool window_overlaps(u64 start_lba, u64 nr_lbas);
+    u32 window_count();
 
     // ── 入口（bio::submit / bio::wait 经 block_device 转发到这里）────────
     /// 分片（唯一分片点）+ 启动泵循环。分片失败时一片都没投。
@@ -419,7 +419,7 @@ protected:
 
     /// 阻塞到 cid 结案（队列身份由驱动从 cid 解）。醒来后调用方**必须重判**：
     /// 唤醒是按 SQ 广播的，本片可能还没回来。返回只代表「至少有一片结案了」。
-    virtual void wait_one(bio& b, uint32_t cid) = 0;
+    virtual void wait_one(bio& b, u32 cid) = 0;
 
 private:
     /// 按 limits 切片：算出 piece_count_ 并分配片数组（单片走内联，零分配）。

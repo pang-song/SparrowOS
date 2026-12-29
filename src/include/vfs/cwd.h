@@ -22,7 +22,7 @@
  
  * ──────────────────────────────────────────────────────────────────────── */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #include "vfs/path.h"
 
@@ -36,8 +36,8 @@ int vfs_chdir(vfs_view_t* view, const path_t* base, const char* path, path_t* ou
 /* 路径拼串缓冲描述：data/size 为调用方缓冲与容量，len 为输出。 */
 struct vfs_path_buf {
     char*    data;  /* 调用方缓冲 */
-    uint64_t size;  /* 输入：容量（字节，含 NUL） */
-    uint64_t len;   /* 输出：成功=写入字节数（含 NUL）；-ERANGE=所需字节数 */
+    u64 size;  /* 输入：容量（字节，含 NUL） */
+    u64 len;   /* 输出：成功=写入字节数（含 NUL）；-ERANGE=所需字节数 */
 };
 
 /* 从 cwd 拼绝对路径（含结尾 NUL）写进 out->data。

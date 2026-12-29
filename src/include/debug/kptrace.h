@@ -1,5 +1,5 @@
 #pragma once
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "abi/boot.h"
 #include "abi/ksym_file.h"
 #include "memory/memory_base.h"
@@ -31,10 +31,10 @@
 // 一次查表命中：vaddr 是符号入口，name 在 name_blob 内以 '\0' 结尾。
 struct ksym_hit {
     const char* name;
-    uint64_t vaddr;
-    uint32_t size;       // ELF st_size；0 表示大小未知
-    uint8_t type;        // KSYM_TYPE_BIND 编码（低 4 bit type，高 4 bit bind）
-    uint8_t visibility;
+    u64 vaddr;
+    u32 size;       // ELF st_size；0 表示大小未知
+    u8 type;        // KSYM_TYPE_BIND 编码（低 4 bit type，高 4 bit bind）
+    u8 visibility;
 };
 
 class ksymmanager {//表项在当前页表下只有读权限，写操作会触发页错误
@@ -42,30 +42,30 @@ class ksymmanager {//表项在当前页表下只有读权限，写操作会触�
     static vaddr_t virtbase;
     static const ksym_file_head_t* head;
     static const main_table_entry_t* table;//虚拟地址；按 entry_vaddr 升序
-    static const uint64_t* name_offsets;
-    static uint32_t entry_count;
+    static const u64* name_offsets;
+    static u32 entry_count;
     // 校验文件头/区间并把静态指针指向 vbase。
     // mapped_bytes = 私有区间页对齐后的字节数；
     // exact_bytes  = 实际拷入的原始文件字节数（header.file_size 不得超过它）。
     // 0 = 成功，-1 = 格式不符。
-    static int bind(vaddr_t vbase, uint64_t mapped_bytes, uint64_t exact_bytes);
+    static int bind(vaddr_t vbase, u64 mapped_bytes, u64 exact_bytes);
     public:
     // 私有区间初始化：pbase/vbase 指向 kernel_persisit 的连续私有页，
     // exact_bytes 是原始文件大小，mapped_bytes 是 4K 对齐后的总字节数。
     // 校验通过后 get_phybase/get_virtbase 返回这里的私有值。
     static int init_private(phyaddr_t pbase, vaddr_t vbase,
-                            uint64_t exact_bytes, uint64_t mapped_bytes);
+                            u64 exact_bytes, u64 mapped_bytes);
     // 找到引索为 n 的符号使 (table[n].entry_vaddr <= addr) && (下一个 > addr)。
     // 成功时填 out 并返回 true；地址低于主表首条时返回 false。
     static bool lookup_near(vaddr_t addr, ksym_hit& out);
     // 仅当 addr 正好等于某个符号入口时返回其名字，否则 nullptr。
     static const char* name_at(vaddr_t addr);
     static const ksym_file_head_t* get_header();
-    static const main_table_entry_t* get_entry(uint32_t index);
-    static const char* name_of_name_id(uint64_t name_id);
+    static const main_table_entry_t* get_entry(u32 index);
+    static const char* name_of_name_id(u64 name_id);
     static phyaddr_t get_phybase();
     static vaddr_t get_virtbase();
-    static uint32_t get_entry_count();
+    static u32 get_entry_count();
 };
 
 // kernel 侧私有符号表初始化：mem_init() 返回后立即调用，从原始 initramfs

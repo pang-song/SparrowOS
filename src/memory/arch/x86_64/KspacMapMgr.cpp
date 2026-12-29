@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "memory/AddresSpace.h"
 #include "memory/memory_base.h"
 #include "memory/kpoolmemmgr.h"
@@ -31,7 +32,7 @@ static inline KspacePageTableStatisitcs* kpt_stat_for_current_cpu()
     if (kspace_pagetable_statistics == nullptr || logical_processor_count == 0) {
         return nullptr;
     }
-    uint32_t pid = fast_get_processor_id();
+    u32 pid = fast_get_processor_id();
     if (pid >= logical_processor_count) {
         pid = pid % logical_processor_count;
     }
@@ -41,20 +42,20 @@ static inline KspacePageTableStatisitcs* kpt_stat_for_current_cpu()
 bool pglv_4_or_5=PAGE_TBALE_LV::LV_4;//true代表4级页表，false代表5级页表
 cache_table_idx_struct_t cache_strategy_to_idx(cache_strategy_t cache_strategy)
 {   
-    uint8_t i=0;
+    u8 i=0;
     for(;i<8;i++){
         if(cache_strategy==DEFAULT_PAT_CONFIG.mapped_entry[i])break;
     }
     cache_table_idx_struct_t result={
-        .PWT=(uint8_t)(i&1),
-        .PCD=(uint8_t)((i>>1)&1),
-        .PAT=(uint8_t)((i>>2)&1)
+        .PWT=(u8)(i&1),
+        .PCD=(u8)((i>>1)&1),
+        .PAT=(u8)((i>>2)&1)
     };
     return result;
 }
-constexpr uint32_t _1GB_SIZE=0x40000000;
-constexpr uint32_t _4KB_SIZE=0x1000;
-constexpr uint32_t _2MB_SIZE=0x200000;
+constexpr u32 _1GB_SIZE=0x40000000;
+constexpr u32 _4KB_SIZE=0x1000;
+constexpr u32 _2MB_SIZE=0x200000;
 kspace_vm_table_t::kspace_vm_table_t() = default;
 
 namespace {
@@ -118,7 +119,7 @@ void kspace_vm_table_t::all_node_print()
         bool           is_red;
         char           name[40];
     };
-    constexpr uint32_t kBatch = 8;
+    constexpr u32 kBatch = 8;
     row_t rows[kBatch];
 
     pr_info("[KSPACE_VM_TABLE] inorder traversal:\n");
@@ -126,7 +127,7 @@ void kspace_vm_table_t::all_node_print()
     vaddr_t after_start = 0;
     bool first = true;
     for (;;) {
-        uint32_t n = 0;
+        u32 n = 0;
         {
             spinlock_interrupt_about_guard g(lock);
             Node* cur = first ? subtree_min(root)
@@ -135,7 +136,7 @@ void kspace_vm_table_t::all_node_print()
                 row_t& r = rows[n++];
                 r.desc   = cur->data;          // 值拷贝（含 interval_name 指针，下面另存名）
                 r.is_red = cur->is_red;
-                uint32_t k = 0;
+                u32 k = 0;
                 if (cur->data.interval_name) {
                     for (; cur->data.interval_name[k] && k + 1 < sizeof r.name; ++k)
                         r.name[k] = cur->data.interval_name[k];
@@ -143,7 +144,7 @@ void kspace_vm_table_t::all_node_print()
                 r.name[k] = '\0';
             }
         }
-        for (uint32_t i = 0; i < n; ++i) {
+        for (u32 i = 0; i < n; ++i) {
             const kernel_vm_desc& d = rows[i].desc;
             vaddr_t d_start = d.core_map.vbase();
             vaddr_t d_end   = d_start + d.core_map.byte_cnt();
@@ -154,14 +155,14 @@ void kspace_vm_table_t::all_node_print()
                     (unsigned long long)d_end,
                     (unsigned long long)d.core_map.pbase(),
                     rows[i].name[0] ? rows[i].name : "-",
-                    static_cast<uint32_t>(d.is_pinterval_alloced),
-                    static_cast<uint32_t>(d.committed_full),
-                    static_cast<uint32_t>(d.core_map.access.is_kernel),
-                    static_cast<uint32_t>(d.core_map.access.is_writeable),
-                    static_cast<uint32_t>(d.core_map.access.is_readable),
-                    static_cast<uint32_t>(d.core_map.access.is_executable),
-                    static_cast<uint32_t>(d.core_map.access.is_global),
-                    static_cast<uint32_t>(d.core_map.access.cache_strategy),
+                    static_cast<u32>(d.is_pinterval_alloced),
+                    static_cast<u32>(d.committed_full),
+                    static_cast<u32>(d.core_map.access.is_kernel),
+                    static_cast<u32>(d.core_map.access.is_writeable),
+                    static_cast<u32>(d.core_map.access.is_readable),
+                    static_cast<u32>(d.core_map.access.is_executable),
+                    static_cast<u32>(d.core_map.access.is_global),
+                    static_cast<u32>(d.core_map.access.cache_strategy),
                     rows[i].is_red ? "R" : "B");
         }
         if (n < kBatch) break;
@@ -172,8 +173,8 @@ void kspace_vm_table_t::all_node_print()
 
 // 快照式枚举（供 kshell 调试打印）：见 AddresSpace.h 的契约注释。
 // 关键：关中断 + 表锁的小临界区内【只拷贝】，绝不换出/堆分配；副本出临界区再打印。
-uint32_t kspace_vm_table_t::snapshot_after(vaddr_t after_start, bool first,
-                                          kernel_vm_desc* out, uint32_t max_count)
+u32 kspace_vm_table_t::snapshot_after(vaddr_t after_start, bool first,
+                                          kernel_vm_desc* out, u32 max_count)
 {
     if (out == nullptr || max_count == 0) return 0;
     spinlock_interrupt_about_guard g(lock);      // 关中断 + 树锁（IF=0 的按需映射路径也会增删此树）
@@ -190,7 +191,7 @@ uint32_t kspace_vm_table_t::snapshot_after(vaddr_t after_start, bool first,
         }
     }
 
-    uint32_t count = 0;
+    u32 count = 0;
     while (cur && count < max_count) {
         out[count++] = cur->data;
         cur = successor(cur);
@@ -249,14 +250,14 @@ bool kspace_vm_table_t::insert(bool is_pinterval_alloced, bool committed_full,
     // 先在树锁外复制字符串：分配可能进 kpool 的 hcb_lock，不在表锁内叠加。
     char* name_copy = nullptr;
     if (interval_name) {
-        uint64_t len = 0;
+        u64 len = 0;
         while (interval_name[len]) ++len;
         void* heap_p = nullptr;
         int heap_rc = __wrapped_heap_alloc(len + 1, &heap_p, default_flags);
         if (heap_rc < 0 || heap_p == nullptr)
             return false;
         name_copy = static_cast<char*>(heap_p);
-        for (uint64_t i = 0; i <= len; ++i)
+        for (u64 i = 0; i <= len; ++i)
             name_copy[i] = interval_name[i];
     }
 
@@ -337,15 +338,15 @@ int KspacePageTable::enable_VMentry(const vm_interval& interval)
     // 这里与 congruence_level_4kb 分支同法：按 PT 边界切成 <= 512 页的块。
     // ------------------------------------------------------------------
     auto set_4k_run = [&](seg_to_pages_info_pakage_t::pages_info_t& e) -> int {
-        uint64_t remaining = e.num_of_pages;
-        uint64_t vaddr = e.vbase;
-        uint64_t phyaddr = e.phybase;
+        u64 remaining = e.num_of_pages;
+        u64 vaddr = e.vbase;
+        u64 phyaddr = e.phybase;
         while (remaining > 0) {
             // 每个 PT 覆盖 2MB（512 个 PTE），在 PT 边界处切割
-            uint64_t pt_end = (vaddr / _2MB_SIZE + 1) * _2MB_SIZE;
-            uint64_t max_pages_in_chunk = (pt_end - vaddr) / _4KB_SIZE;
-            uint64_t chunk = (remaining < max_pages_in_chunk) ? remaining : max_pages_in_chunk;
-            int rc = _4lv_pte_4KB_entries_set(phyaddr, vaddr, (uint16_t)chunk, interval.access);
+            u64 pt_end = (vaddr / _2MB_SIZE + 1) * _2MB_SIZE;
+            u64 max_pages_in_chunk = (pt_end - vaddr) / _4KB_SIZE;
+            u64 chunk = (remaining < max_pages_in_chunk) ? remaining : max_pages_in_chunk;
+            int rc = _4lv_pte_4KB_entries_set(phyaddr, vaddr, (u16)chunk, interval.access);
             if (rc < 0) return rc;
             vaddr += chunk * _4KB_SIZE;
             phyaddr += chunk * _4KB_SIZE;
@@ -361,7 +362,7 @@ int KspacePageTable::enable_VMentry(const vm_interval& interval)
             auto &e = pkg.entryies[i];
             if (e.num_of_pages == 0) continue;
 
-            uint64_t psize = e.page_size_in_byte;
+            u64 psize = e.page_size_in_byte;
             // sanity check: vbase and base should be aligned to page size
             if ((e.vbase % psize) != 0 || (e.phybase % psize) != 0) {
                 return -EINVAL;
@@ -369,12 +370,12 @@ int KspacePageTable::enable_VMentry(const vm_interval& interval)
 
             switch(e.page_size_in_byte) {
                 case _1GB_SIZE: {
-                    uint64_t count = e.num_of_pages;
+                    u64 count = e.num_of_pages;
                     rc = _4lv_pdpte_1GB_entries_set(e.phybase, e.vbase, count, interval.access);
                     break;
                 }
                 case _2MB_SIZE: {
-                    uint16_t count = static_cast<uint16_t>(e.num_of_pages);
+                    u16 count = static_cast<u16>(e.num_of_pages);
                     rc = _4lv_pde_2MB_entries_set(e.phybase, e.vbase, count, interval.access);
                     break;
                 }
@@ -399,7 +400,7 @@ int KspacePageTable::enable_VMentry(const vm_interval& interval)
             auto &e = pkg.entryies[i];
             if (e.num_of_pages == 0) continue;
 
-            uint64_t psize = e.page_size_in_byte;
+            u64 psize = e.page_size_in_byte;
             // sanity check: vbase and base should be aligned to page size
             if ((e.vbase % psize) != 0 || (e.phybase % psize) != 0) {
                 /* 不手工 GMlock.unlock()：guard 析构会解锁。此前「手工解锁 +
@@ -410,15 +411,15 @@ int KspacePageTable::enable_VMentry(const vm_interval& interval)
 
             switch(e.page_size_in_byte) {
                 case _2MB_SIZE: {
-                    uint64_t remaining = e.num_of_pages;
-                    uint64_t vaddr = e.vbase;
-                    uint64_t phyaddr = e.phybase;
+                    u64 remaining = e.num_of_pages;
+                    u64 vaddr = e.vbase;
+                    u64 phyaddr = e.phybase;
                     while (remaining > 0) {
                         // 每个 PD 覆盖 1GB（512 个 2MB 大页），在 PD 边界处切割
-                        uint64_t pd_end = (vaddr / _1GB_SIZE + 1) * _1GB_SIZE;
-                        uint64_t max_pages_in_chunk = (pd_end - vaddr) / _2MB_SIZE;
-                        uint64_t chunk = (remaining < max_pages_in_chunk) ? remaining : max_pages_in_chunk;
-                        rc = _4lv_pde_2MB_entries_set(phyaddr, vaddr, (uint16_t)chunk, interval.access);
+                        u64 pd_end = (vaddr / _1GB_SIZE + 1) * _1GB_SIZE;
+                        u64 max_pages_in_chunk = (pd_end - vaddr) / _2MB_SIZE;
+                        u64 chunk = (remaining < max_pages_in_chunk) ? remaining : max_pages_in_chunk;
+                        rc = _4lv_pde_2MB_entries_set(phyaddr, vaddr, (u16)chunk, interval.access);
                         if(rc < 0) return rc;
                         vaddr  += chunk * _2MB_SIZE;
                         phyaddr += chunk * _2MB_SIZE;
@@ -489,14 +490,14 @@ int KspacePageTable::disable_VMentry(const vm_interval& interval,
     // 因此这里与 congruence_level_4kb 分支同法，按 PT 边界切块后再调 clear。
     // ------------------------------------------------------------------
     auto clear_4k_run = [&](seg_to_pages_info_pakage_t::pages_info_t& e, int& rc_out) -> bool {
-        uint64_t remaining = e.num_of_pages;
-        uint64_t vaddr = e.vbase;
+        u64 remaining = e.num_of_pages;
+        u64 vaddr = e.vbase;
         while (remaining > 0) {
             // 每个 PT 覆盖 2MB（512 个 PTE），在 PT 边界处切割
-            uint64_t pt_end = (vaddr / _2MB_SIZE + 1) * _2MB_SIZE;
-            uint64_t max_pages_in_chunk = (pt_end - vaddr) / _4KB_SIZE;
-            uint64_t chunk = (remaining < max_pages_in_chunk) ? remaining : max_pages_in_chunk;
-            rc_out = _4lv_pte_4KB_entries_clear(vaddr, (uint16_t)chunk);
+            u64 pt_end = (vaddr / _2MB_SIZE + 1) * _2MB_SIZE;
+            u64 max_pages_in_chunk = (pt_end - vaddr) / _4KB_SIZE;
+            u64 chunk = (remaining < max_pages_in_chunk) ? remaining : max_pages_in_chunk;
+            rc_out = _4lv_pte_4KB_entries_clear(vaddr, (u16)chunk);
             if (rc_out < 0) return false;
             vaddr += chunk * _4KB_SIZE;
             remaining -= chunk;
@@ -512,7 +513,7 @@ int KspacePageTable::disable_VMentry(const vm_interval& interval,
                 auto &e = pkg.entryies[i];
                if (e.num_of_pages == 0) continue;
 
-               uint64_t psize = e.page_size_in_byte;
+               u64 psize = e.page_size_in_byte;
                 // sanity check: vbase and base should be aligned to page size
                if ((e.vbase % psize) != 0 || (e.phybase % psize) != 0) {
                    return -EINVAL;
@@ -520,12 +521,12 @@ int KspacePageTable::disable_VMentry(const vm_interval& interval,
 
                 switch(e.page_size_in_byte) {
                     case _1GB_SIZE: {
-                       uint64_t count = e.num_of_pages;
-                        rc = _4lv_pdpte_1GB_entries_clear(e.vbase, static_cast<uint16_t>(count));
+                       u64 count = e.num_of_pages;
+                        rc = _4lv_pdpte_1GB_entries_clear(e.vbase, static_cast<u16>(count));
                         break;
                     }
                     case _2MB_SIZE: {
-                       uint16_t count = static_cast<uint16_t>(e.num_of_pages);
+                       u16 count = static_cast<u16>(e.num_of_pages);
                         rc = _4lv_pde_2MB_entries_clear(e.vbase, count);
                         break;
                     }
@@ -551,7 +552,7 @@ int KspacePageTable::disable_VMentry(const vm_interval& interval,
                 auto &e = pkg.entryies[i];
                if (e.num_of_pages == 0) continue;
 
-               uint64_t psize = e.page_size_in_byte;
+               u64 psize = e.page_size_in_byte;
                 // sanity check: vbase and base should be aligned to page size
                if ((e.vbase % psize) != 0 || (e.phybase % psize) != 0) {
                    return -EINVAL;
@@ -559,8 +560,8 @@ int KspacePageTable::disable_VMentry(const vm_interval& interval,
 
                 switch(e.page_size_in_byte) {
                     case _2MB_SIZE: {
-                       uint64_t count = e.num_of_pages;
-                        for(uint64_t j=0; j<count; j++){
+                       u64 count = e.num_of_pages;
+                        for(u64 j=0; j<count; j++){
                             rc = _4lv_pde_2MB_entries_clear(e.vbase+j*_2MB_SIZE, 1);
                            if(rc < 0){
                                return rc;
@@ -591,7 +592,7 @@ int KspacePageTable::disable_VMentry(const vm_interval& interval,
                if(e.page_size_in_byte != _4KB_SIZE){
                     continue;
                 } else {
-                    for(uint64_t j=0; j<e.num_of_pages; j++){
+                    for(u64 j=0; j<e.num_of_pages; j++){
                         rc = _4lv_pte_4KB_entries_clear(e.vbase+j*_4KB_SIZE, 1);
                        if(rc < 0){
                            return rc;
@@ -614,7 +615,7 @@ int KspacePageTable::v_to_phyaddrtraslation(vaddr_t vaddr, phyaddr_t &result)
         stat->tran_to_phy_entry_count++;
     }
     PageTableEntryUnion result_entry = {0};
-    uint32_t page_size;
+    u32 page_size;
     int rc = v_to_phyaddrtraslation_entry(vaddr, result_entry, page_size);
     if(rc < 0) return rc;
     switch (page_size)
@@ -641,10 +642,10 @@ int KspacePageTable::v_to_phyaddrtraslation(vaddr_t vaddr, phyaddr_t &result)
 
 int KspacePageTable::v_to_phyaddrtraslation_full(vaddr_t vaddr,
                                                    phyaddr_t& result,
-                                                   uint32_t& page_size)
+                                                   u32& page_size)
 {
     PageTableEntryUnion entry = {0};
-    uint32_t ps = 0;
+    u32 ps = 0;
     int rc = v_to_phyaddrtraslation_entry(vaddr, entry, ps);
     if (rc < 0) return rc;
 
@@ -677,7 +678,7 @@ int KspacePageTable::v_to_phyaddrtraslation_full(vaddr_t vaddr,
  * kernel_va_to_phys_contiguous — 高半内核 VA 区间 → 物理地址（要求连续）。
  * 契约见 AddresSpace.h 的声明处；这里只写判定口径。
  */
-extern "C" bool kernel_va_to_phys_contiguous(vaddr_t va, uint64_t len,
+extern "C" bool kernel_va_to_phys_contiguous(vaddr_t va, u64 len,
                                              phyaddr_t* out_pa)
 {
     if (out_pa == nullptr || len == 0) return false;
@@ -687,7 +688,7 @@ extern "C" bool kernel_va_to_phys_contiguous(vaddr_t va, uint64_t len,
 
     // ① 直映射窗内免检：[0, dram_top) 按定义恒等，窗口 VA 连续 ⇔ PA 连续。
     const vaddr_t wbase = Kspace_phyaddr_access_window.vbase();
-    const uint64_t wbytes = Kspace_phyaddr_access_window.byte_cnt();
+    const u64 wbytes = Kspace_phyaddr_access_window.byte_cnt();
     if (wbytes != 0 && va >= wbase && (va - wbase) <= wbytes &&
         len <= wbytes - (va - wbase)) {
         *out_pa = Kspace_phyaddr_access_window.pbase() + (va - wbase);
@@ -697,15 +698,15 @@ extern "C" bool kernel_va_to_phys_contiguous(vaddr_t va, uint64_t len,
     // ② 窗外逐 4 KiB 边界取样。只采边界：一页内部天然连续，断点只可能
     //    落在页边界上；采满整段既慢又证明不了更多。
     phyaddr_t base = 0;
-    uint32_t ps = 0;
+    u32 ps = 0;
     if (KspacePageTable::v_to_phyaddrtraslation_full(va, base, ps) < 0)
         return false;
 
-    const uint64_t delta = base - va;          // 期望的「PA - VA」常量
+    const u64 delta = base - va;          // 期望的「PA - VA」常量
     const vaddr_t end = va + len;
     for (vaddr_t v = (va & ~0xFFFull) + 0x1000; v < end; v += 0x1000) {
         phyaddr_t p = 0;
-        uint32_t ps_i = 0;
+        u32 ps_i = 0;
         if (KspacePageTable::v_to_phyaddrtraslation_full(v, p, ps_i) < 0)
             return false;
         if ((p - v) != delta) return false;
@@ -732,7 +733,7 @@ extern "C" bool kernel_va_to_phys_contiguous(vaddr_t va, uint64_t len,
 /**
  * 所以需要把起始虚拟地址向上调整操作，鉴定物理段使用的大页操作这些拿出来做成函数
  */
-vaddr_t kspace_vm_table_t::alloc_available_space(uint64_t size,uint32_t target_vaddroffset)
+vaddr_t kspace_vm_table_t::alloc_available_space(u64 size,u32 target_vaddroffset)
 {
     /* 参数校验只读形参，放到锁外：既缩短临界区，也避免「guard 已上锁 →
      * 手工 unlock → guard 析构再 unlock」的双重解锁。 */
@@ -755,7 +756,7 @@ vaddr_t kspace_vm_table_t::alloc_available_space(uint64_t size,uint32_t target_v
         }
         return nullptr;
     };
-    enum PHY_SEG_MAX_PAGE:uint8_t{
+    enum PHY_SEG_MAX_PAGE:u8{
         PHY_SEG_MAX_PAGE_4KB=0,
         PHY_SEG_MAX_PAGE_2MB,
         PHY_SEG_MAX_PAGE_1GB
@@ -764,13 +765,13 @@ vaddr_t kspace_vm_table_t::alloc_available_space(uint64_t size,uint32_t target_v
         phyaddr_t phybase=target_vaddroffset;
         phyaddr_t phyend=phybase+size;
 
-       uint64_t base_1GB=align_up(phybase,_1GB_SIZE);
-       uint64_t end_1GB=align_down(phyend,_1GB_SIZE);
+       u64 base_1GB=align_up(phybase,_1GB_SIZE);
+       u64 end_1GB=align_down(phyend,_1GB_SIZE);
         if(base_1GB<end_1GB){
             return PHY_SEG_MAX_PAGE_1GB;
         }
-       uint64_t base_2MB=align_up(phybase,_2MB_SIZE);
-       uint64_t end_2MB=align_down(phyend,_2MB_SIZE);
+       u64 base_2MB=align_up(phybase,_2MB_SIZE);
+       u64 end_2MB=align_down(phyend,_2MB_SIZE);
         if(base_2MB<end_2MB){
             return PHY_SEG_MAX_PAGE_2MB;
         }
@@ -784,17 +785,17 @@ vaddr_t kspace_vm_table_t::alloc_available_space(uint64_t size,uint32_t target_v
                 return base;
             case PHY_SEG_MAX_PAGE_2MB:
                 {
-                   uint32_t lower_offset=base%_2MB_SIZE;
-                   uint64_t basebase=base-lower_offset;
-                   uint32_t upper_offset=target_vaddroffset%_2MB_SIZE;
+                   u32 lower_offset=base%_2MB_SIZE;
+                   u64 basebase=base-lower_offset;
+                   u32 upper_offset=target_vaddroffset%_2MB_SIZE;
                     if(upper_offset<lower_offset)return basebase+upper_offset+_2MB_SIZE;
                     else return basebase+upper_offset;
                 }
             case PHY_SEG_MAX_PAGE_1GB:
                 {
-                   uint32_t lower_offset=base%_1GB_SIZE;
-                   uint64_t basebase=base-lower_offset;
-                   uint32_t upper_offset=target_vaddroffset%_1GB_SIZE;
+                   u32 lower_offset=base%_1GB_SIZE;
+                   u64 basebase=base-lower_offset;
+                   u32 upper_offset=target_vaddroffset%_1GB_SIZE;
                     if(upper_offset<lower_offset)return basebase+upper_offset+_1GB_SIZE;
                     else return basebase+upper_offset;
                 }
@@ -826,7 +827,7 @@ vaddr_t kspace_vm_table_t::alloc_available_space(uint64_t size,uint32_t target_v
         kernel_vm_desc* maxentry=&maxnode->data;
         vaddr_t max_end = maxentry->core_map.vbase() + maxentry->core_map.byte_cnt();
       vaddr_t upper_alloc_base=base_addr_modifier(max_end);
-      uint64_t upper_top_avaliable=~upper_alloc_base+1;
+      u64 upper_top_avaliable=~upper_alloc_base+1;
         if(upper_top_avaliable>size){
             this->last_alloc_end=upper_alloc_base+size;  // 更新缓存
 

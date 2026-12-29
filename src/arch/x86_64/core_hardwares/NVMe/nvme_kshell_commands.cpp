@@ -16,6 +16,7 @@
  *   · OFF LINING / SHUTTING_DOWN 是瞬态：允许读，但先打印软件状态并提示“值可能
  *     处于迁移中间态”，不替硬件猜。
  */
+#include "abi/base_types.h"
 #include "shell/kshell_v2.h"
 #include "shell/kshell_commands.h"
 #include "log/exec_log_slice.h"
@@ -29,7 +30,7 @@ namespace {
 bool tok_is(const token_t& t, const char* s)
 {
     const size_t n = (size_t)strlen_in_kernel(s);
-    return t.len == n && strcmp_in_kernel(t.str, s, (uint32_t)n) == 0;
+    return t.len == n && strcmp_in_kernel(t.str, s, (u32)n) == 0;
 }
 
 const char* state_name(NVMe::ctrl_state_t s)
@@ -47,18 +48,18 @@ const char* state_name(NVMe::ctrl_state_t s)
 }
 
 // Identify 字符串是空格填充的定长数组，不保证 NUL 结尾。
-void copy_trim(const uint8_t* src, uint32_t n, char* dst, uint32_t cap)
+void copy_trim(const u8* src, u32 n, char* dst, u32 cap)
 {
-    uint32_t len = n;
+    u32 len = n;
     while (len > 0 && (src[len - 1] == ' ' || src[len - 1] == '\0'))
         --len;
     if (len >= cap) len = cap - 1;
-    for (uint32_t i = 0; i < len; ++i)
+    for (u32 i = 0; i < len; ++i)
         dst[i] = (char)src[i];
     dst[len] = '\0';
 }
 
-NVMe_Controller* ctrl_at(uint32_t idx)
+NVMe_Controller* ctrl_at(u32 idx)
 {
     if (NVMe_Controller::node_array == nullptr ||
         idx >= NVMe_Controller::controllers_count)
@@ -79,7 +80,7 @@ void nvme_list(exec_log_slice& out)
     out.print(klog::level::INFO,
               "idx  BDF               state         sq/cq  ns  pin  bar0(pa)           bar0(va)\n");
 
-    for (uint32_t i = 0; i < NVMe_Controller::controllers_count; ++i) {
+    for (u32 i = 0; i < NVMe_Controller::controllers_count; ++i) {
         const auto& node = NVMe_Controller::node_array[i];
         NVMe_Controller* c = node.controller;
         if (c == nullptr) {
@@ -112,7 +113,7 @@ void nvme_list(exec_log_slice& out)
                   (unsigned)id.vid, (unsigned)id.did, (unsigned)id.cntlid,
                   model, serial);
 
-        for (uint32_t j = 0; j < c->get_ns_count(); ++j) {
+        for (u32 j = 0; j < c->get_ns_count(); ++j) {
             kblk::gendisk* d = c->get_gendisk(j);
             if (d == nullptr) {
                 out.print(klog::level::WARNING, "      ns[%u] gendisk=null\n",
@@ -128,7 +129,7 @@ void nvme_list(exec_log_slice& out)
 
 // ── regs ────────────────────────────────────────────────────────
 
-bool regs_guard(NVMe_Controller* c, uint32_t idx, exec_log_slice& out)
+bool regs_guard(NVMe_Controller* c, u32 idx, exec_log_slice& out)
 {
     const NVMe::ctrl_state_t st = c->get_state();
     out.print(klog::level::INFO, "nvme%u state=%s\n", (unsigned)idx,
@@ -152,7 +153,7 @@ bool regs_guard(NVMe_Controller* c, uint32_t idx, exec_log_slice& out)
     return true;
 }
 
-void nvme_regs(uint32_t idx, exec_log_slice& out)
+void nvme_regs(u32 idx, exec_log_slice& out)
 {
     NVMe_Controller* c = ctrl_at(idx);
     if (c == nullptr) {
@@ -166,12 +167,12 @@ void nvme_regs(uint32_t idx, exec_log_slice& out)
     const volatile NVMe::head_regs_t* r = c->get_head_regs();
     const vm_interval bar0 = c->get_bar_interval(0);
 
-    const uint64_t cap_raw = r->cap;
+    const u64 cap_raw = r->cap;
     NVMe::cap_reg_t cap{ .value = cap_raw };
-    const uint32_t cc_raw = r->controller_configuration;
+    const u32 cc_raw = r->controller_configuration;
     NVMe::controler_ctrl_t cc{ .value = cc_raw };
-    const uint32_t csts = r->controller_status;
-    const uint32_t aqa = r->admin_queue_attributes;
+    const u32 csts = r->controller_status;
+    const u32 aqa = r->admin_queue_attributes;
 
     out.print(klog::level::INFO, "BAR0: pa=0x%llx va=0x%llx size=%llu\n",
               (unsigned long long)bar0.pbase(),
@@ -220,8 +221,8 @@ void nvme_regs(uint32_t idx, exec_log_slice& out)
               (unsigned long long)r->admin_submission_queue_base,
               (unsigned long long)r->admin_completion_queue_base);
 
-    const uint32_t cmbloc = r->controller_memory_buffer_location;
-    const uint32_t cmbsz  = r->controller_memory_buffer_size;
+    const u32 cmbloc = r->controller_memory_buffer_location;
+    const u32 cmbsz  = r->controller_memory_buffer_size;
     out.print(klog::level::INFO,
               "CMBLOC= 0x%08x  BIR=%u OFST=0x%x\n",
               (unsigned)cmbloc, (unsigned)(cmbloc & 0x7u),
@@ -249,7 +250,7 @@ void nvme_regs(uint32_t idx, exec_log_slice& out)
               (unsigned)c->get_ns_count(), (unsigned)c->get_shutdown_timeout_us());
 }
 
-void nvme_regs_raw(uint32_t idx, uint32_t off, uint32_t count, exec_log_slice& out)
+void nvme_regs_raw(u32 idx, u32 off, u32 count, exec_log_slice& out)
 {
     NVMe_Controller* c = ctrl_at(idx);
     if (c == nullptr) {
@@ -260,7 +261,7 @@ void nvme_regs_raw(uint32_t idx, uint32_t off, uint32_t count, exec_log_slice& o
     if (!regs_guard(c, idx, out))
         return;
 
-    constexpr uint32_t kDwords = 0x1000 / 4;
+    constexpr u32 kDwords = 0x1000 / 4;
     if (off >= kDwords || count == 0 || count > 256 || off + count > kDwords) {
         out.print(klog::level::ERROR,
                   "[nvme] raw range invalid: off=%u count=%u (off<1024, count<=256)\n",
@@ -268,8 +269,8 @@ void nvme_regs_raw(uint32_t idx, uint32_t off, uint32_t count, exec_log_slice& o
         return;
     }
 
-    const volatile uint32_t* p = (const volatile uint32_t*)c->get_head_regs();
-    for (uint32_t i = 0; i < count; ++i) {
+    const volatile u32* p = (const volatile u32*)c->get_head_regs();
+    for (u32 i = 0; i < count; ++i) {
         out.print(klog::level::INFO, "  %04x: %08x\n",
                   (unsigned)((off + i) * 4), (unsigned)p[off + i]);
     }
@@ -288,7 +289,7 @@ void nvme_regs_raw(uint32_t idx, uint32_t off, uint32_t count, exec_log_slice& o
 //   · shutdown 是不可逆 latch（本映像内），同样确认；
 //   · online 只是重建资源，不写 SHN，不需要确认——它正是 offline 的复位手段。
 
-enum class lifecycle_op_t : uint8_t { online, offline, shutdown };
+enum class lifecycle_op_t : u8 { online, offline, shutdown };
 
 const char* lifecycle_op_name(lifecycle_op_t op)
 {
@@ -308,25 +309,25 @@ int hex_nibble(char c)
     return -1;
 }
 
-bool parse_hex_span_u32(const char* p, size_t n, uint32_t* out)
+bool parse_hex_span_u32(const char* p, size_t n, u32* out)
 {
     if (n == 0 || n > 8)
         return false;
-    uint32_t v = 0;
+    u32 v = 0;
     for (size_t i = 0; i < n; ++i) {
         const int d = hex_nibble(p[i]);
         if (d < 0) return false;
-        v = (v << 4) | (uint32_t)d;
+        v = (v << 4) | (u32)d;
     }
     *out = v;
     return true;
 }
 
 struct target_bdf_t {
-    uint16_t seg;
-    uint8_t  bus;
-    uint8_t  dev;
-    uint8_t  func;
+    u16 seg;
+    u8  bus;
+    u8  dev;
+    u8  func;
     bool     has_seg;
 };
 
@@ -363,7 +364,7 @@ bool parse_target_bdf(const token_t& t, target_bdf_t* out)
     }
     func_n = t.len - dot - 1;
 
-    uint32_t seg = 0, bus = 0, dev = 0, func = 0;
+    u32 seg = 0, bus = 0, dev = 0, func = 0;
     if (nc == 2) {
         if (!parse_hex_span_u32(seg_p, seg_n, &seg) || seg > 0xFFFF) return false;
     }
@@ -372,19 +373,19 @@ bool parse_target_bdf(const token_t& t, target_bdf_t* out)
     if (!parse_hex_span_u32(t.str + dot - dev_n, dev_n, &dev) || dev > 0x1F) return false;
     if (!parse_hex_span_u32(t.str + dot + 1, func_n, &func) || func > 0x7) return false;
 
-    out->seg = (uint16_t)seg;
-    out->bus = (uint8_t)bus;
-    out->dev = (uint8_t)dev;
-    out->func = (uint8_t)func;
+    out->seg = (u16)seg;
+    out->bus = (u8)bus;
+    out->dev = (u8)dev;
+    out->func = (u8)func;
     out->has_seg = (nc == 2);
     return true;
 }
 
-constexpr uint32_t kMaxTargets = 64;
+constexpr u32 kMaxTargets = 64;
 
 // 目标解析：all | <idx> | [seg:]bus:dev.func。失败时已打印原因。
-bool collect_targets(const line_t* line, lifecycle_op_t op, uint32_t* idxs,
-                     uint32_t* count, exec_log_slice& out)
+bool collect_targets(const line_t* line, lifecycle_op_t op, u32* idxs,
+                     u32* count, exec_log_slice& out)
 {
     *count = 0;
     if (NVMe_Controller::node_array == nullptr ||
@@ -395,7 +396,7 @@ bool collect_targets(const line_t* line, lifecycle_op_t op, uint32_t* idxs,
 
     const token_t& t = line->tokens[2];
     if (tok_is(t, "all")) {
-        for (uint32_t i = 0; i < NVMe_Controller::controllers_count; ++i) {
+        for (u32 i = 0; i < NVMe_Controller::controllers_count; ++i) {
             if (NVMe_Controller::node_array[i].controller == nullptr) {
                 out.print(klog::level::WARNING,
                           "[nvme] skip idx %u: detached (controller=null)\n",
@@ -412,7 +413,7 @@ bool collect_targets(const line_t* line, lifecycle_op_t op, uint32_t* idxs,
         return true;
     }
 
-    uint64_t v = 0;
+    u64 v = 0;
     if (token_to_uint64(t, &v)) {
         if (v >= NVMe_Controller::controllers_count) {
             out.print(klog::level::ERROR,
@@ -427,7 +428,7 @@ bool collect_targets(const line_t* line, lifecycle_op_t op, uint32_t* idxs,
                       (unsigned long long)v);
             return false;
         }
-        idxs[0] = (uint32_t)v;
+        idxs[0] = (u32)v;
         *count = 1;
         return true;
     }
@@ -440,8 +441,8 @@ bool collect_targets(const line_t* line, lifecycle_op_t op, uint32_t* idxs,
         return false;
     }
 
-    uint32_t matched = 0;
-    for (uint32_t i = 0; i < NVMe_Controller::controllers_count; ++i) {
+    u32 matched = 0;
+    for (u32 i = 0; i < NVMe_Controller::controllers_count; ++i) {
         const auto& node = NVMe_Controller::node_array[i];
         if (node.controller == nullptr) continue;
         if (node.pcie_bus != want.bus || node.pcie_dev != want.dev ||
@@ -478,8 +479,8 @@ void print_cc_csts(NVMe_Controller* c, exec_log_slice& out)
                   "(use `lspci -f parse -s <BDF>`)\n");
         return;
     }
-    const uint32_t cc = r->controller_configuration;
-    const uint32_t csts = r->controller_status;
+    const u32 cc = r->controller_configuration;
+    const u32 csts = r->controller_status;
     out.print(klog::level::INFO,
               "      hw: CC=0x%08x EN=%u SHN=%u | CSTS=0x%08x RDY=%u CFS=%u "
               "SHST=%u ST=%u\n",
@@ -489,7 +490,7 @@ void print_cc_csts(NVMe_Controller* c, exec_log_slice& out)
               (unsigned)((csts >> 6) & 0x1u));
 }
 
-void report_errno(const char* verb, uint32_t idx, int rc, exec_log_slice& out)
+void report_errno(const char* verb, u32 idx, int rc, exec_log_slice& out)
 {
     out.print(klog::level::ERROR,
               "[nvme] %s nvme%u FAILED rc=%d (%s)\n",
@@ -497,7 +498,7 @@ void report_errno(const char* verb, uint32_t idx, int rc, exec_log_slice& out)
 }
 
 // 返回 true = 到达目标终态且 rc==0（幂等 NOOP 也算 true）。
-bool do_lifecycle_one(lifecycle_op_t op, uint32_t idx, exec_log_slice& out)
+bool do_lifecycle_one(lifecycle_op_t op, u32 idx, exec_log_slice& out)
 {
     NVMe_Controller* c = NVMe_Controller::node_array[idx].controller;
     if (c == nullptr) {
@@ -634,8 +635,8 @@ bool do_lifecycle_one(lifecycle_op_t op, uint32_t idx, exec_log_slice& out)
 
 void nvme_lifecycle(lifecycle_op_t op, const line_t* line, exec_log_slice& out)
 {
-    uint32_t idxs[kMaxTargets];
-    uint32_t count = 0;
+    u32 idxs[kMaxTargets];
+    u32 count = 0;
     if (!collect_targets(line, op, idxs, &count, out))
         return;
 
@@ -648,8 +649,8 @@ void nvme_lifecycle(lifecycle_op_t op, const line_t* line, exec_log_slice& out)
             return;
     }
 
-    uint32_t ok = 0, failed = 0;
-    for (uint32_t i = 0; i < count; ++i) {
+    u32 ok = 0, failed = 0;
+    for (u32 i = 0; i < count; ++i) {
         // 计数口径：rc==0 且终态到达才算 ok（幂等 NOOP 也算）。
         if (do_lifecycle_one(op, idxs[i], out)) ++ok; else ++failed;
     }
@@ -673,7 +674,7 @@ void nvme_lifecycle(lifecycle_op_t op, const line_t* line, exec_log_slice& out)
 void nvme_pin(const line_t* line, bool want_pin, exec_log_slice& out)
 {
     const char* verb = want_pin ? "pin" : "unpin";
-    uint64_t v = 0;
+    u64 v = 0;
     if (line->token_count < 3 || !token_to_uint64(line->tokens[2], &v) ||
         v >= NVMe_Controller::controllers_count) {
         out.print(klog::level::ERROR,
@@ -719,15 +720,15 @@ int cmd_nvme(const line_t* line, exec_log_slice& out)
     }
 
     if (tok_is(line->tokens[1], "regs")) {
-        uint32_t idx = 0;
+        u32 idx = 0;
         size_t   next = 2;
         if (line->token_count >= 3 && !tok_is(line->tokens[2], "raw")) {
-            uint64_t v = 0;
+            u64 v = 0;
             if (!token_to_uint64(line->tokens[2], &v) || v > 0xFFFF) {
                 out.print(klog::level::ERROR, "[ERROR] nvme regs: bad controller index\n");
                 return 0;
             }
-            idx = (uint32_t)v;
+            idx = (u32)v;
             next = 3;
         }
 
@@ -737,13 +738,13 @@ int cmd_nvme(const line_t* line, exec_log_slice& out)
                           "[ERROR] Usage: nvme regs <idx> raw <off_dword> <count>\n");
                 return 0;
             }
-            uint64_t off = 0, cnt = 0;
+            u64 off = 0, cnt = 0;
             if (!token_to_uint64(line->tokens[next + 1], &off) ||
                 !token_to_uint64(line->tokens[next + 2], &cnt)) {
                 out.print(klog::level::ERROR, "[ERROR] nvme regs raw: bad number\n");
                 return 0;
             }
-            nvme_regs_raw(idx, (uint32_t)off, (uint32_t)cnt, out);
+            nvme_regs_raw(idx, (u32)off, (u32)cnt, out);
         } else {
             nvme_regs(idx, out);
         }

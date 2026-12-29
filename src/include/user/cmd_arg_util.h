@@ -12,7 +12,7 @@
  * ──────────────────────────────────────────────────────────────────────── */
 
 #include <stddef.h>
-#include <stdint.h>
+#include "abi/base_types.h"
 
 namespace usys_cmd {
 
@@ -30,7 +30,7 @@ inline int hex_digit(char c)
 }
 
 /* 严格 0x/0X 前缀 + 1..16 个十六进制数字。 */
-inline bool parse_hex_mask(const char* s, size_t len, uint64_t* out)
+inline bool parse_hex_mask(const char* s, size_t len, u64* out)
 {
     if (s == nullptr || out == nullptr) return false;
     if (len < 3) return false;                    /* "0x" + >=1 digit */
@@ -38,11 +38,11 @@ inline bool parse_hex_mask(const char* s, size_t len, uint64_t* out)
     const size_t digits = len - 2;
     if (digits == 0 || digits > 16) return false;
 
-    uint64_t v = 0;
+    u64 v = 0;
     for (size_t i = 2; i < len; ++i) {
         const int d = hex_digit(s[i]);
         if (d < 0) return false;
-        v = (v << 4) | (uint64_t)d;
+        v = (v << 4) | (u64)d;
     }
     *out = v;
     return true;

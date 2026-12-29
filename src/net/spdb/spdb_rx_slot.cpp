@@ -10,6 +10,7 @@
  *
  * 唤醒纪律：锁内只取 task*，出锁后 bq_flush_pending；不在 ISR 里分配 / 打印。
  */
+#include "abi/base_types.h"
 #include "net/spdb/spdb_rx_slot.h"
 
 #include "Scheduler/bq_system.h"
@@ -19,13 +20,13 @@
 
 namespace {
 
-constexpr uint16_t kExpectNone = 0xFFFFu;
+constexpr u16 kExpectNone = 0xFFFFu;
 
 struct spdb_rx_slot_t {
-    uint8_t  frame[kSpdbMaxL2];
-    uint16_t len;
-    uint16_t expect;      ///< 0xFFFF = 不收
-    uint64_t filled;      ///< block_if_equal_slot 的谓词（0/1）
+    u8  frame[kSpdbMaxL2];
+    u16 len;
+    u16 expect;      ///< 0xFFFF = 不收
+    u64 filled;      ///< block_if_equal_slot 的谓词（0/1）
     bool     cmd_in_flight;
     task*    consumer;
     spdb_rx_slot_stats_t stats;
@@ -38,7 +39,7 @@ spdb_rx_slot_t g_slot{};
 bool           g_ready = false;
 net::device*   g_dev = nullptr;
 
-uint32_t deliver(void* ctx, const net::rx_frame_view_t* f);
+u32 deliver(void* ctx, const net::rx_frame_view_t* f);
 void     quiesce(void* ctx);
 
 const net::rx_sink_ops g_spdb_ops = {deliver, quiesce};
@@ -53,7 +54,7 @@ void wake(task* t)
     bq_flush_pending(&clamp);
 }
 
-uint32_t deliver(void* ctx, const net::rx_frame_view_t* f)
+u32 deliver(void* ctx, const net::rx_frame_view_t* f)
 {
     auto* s = static_cast<spdb_rx_slot_t*>(ctx);
     if (s == nullptr || f == nullptr || f->data == nullptr)
@@ -170,7 +171,7 @@ bool spdb_rx_slot_ready()
     return g_ready;
 }
 
-void spdb_rx_slot_expect(uint16_t subtype)
+void spdb_rx_slot_expect(u16 subtype)
 {
     spinlock_interrupt_about_guard g(g_slot.lock);
     g_slot.expect = subtype;
@@ -181,7 +182,7 @@ bool spdb_rx_slot_wait()
     if (!g_ready)
         return false;
 
-    uint64_t token = 0;
+    u64 token = 0;
     {
         spinlock_interrupt_about_guard g(g_slot.lock);
         if (g_slot.filled != 0)
@@ -216,10 +217,10 @@ bool spdb_rx_slot_take(spdb_frame_view_t* out)
     return ok;
 }
 
-uint32_t spdb_rx_slot_take_busy()
+u32 spdb_rx_slot_take_busy()
 {
     spinlock_interrupt_about_guard g(g_slot.lock);
-    const uint32_t v = static_cast<uint32_t>(g_slot.stats.busy_cmd);
+    const u32 v = static_cast<u32>(g_slot.stats.busy_cmd);
     g_slot.stats.busy_cmd = 0;
     return v;
 }

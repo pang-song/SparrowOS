@@ -12,6 +12,7 @@
  *   保持同一口径，避免两份"环境决定 TSC 命运"分叉。差别只有一条：kernel
  *   缺能力就 panic（调度器没时基活不了），init 缺能力只降级 + 如实记账。
  */
+#include "abi/base_types.h"
 #include "init/util/init_time.h"
 #include "init/util/printk.h"       // [tsc] 自述横幅
 #include "init/util/hpet_early.h"   // g_init_hpet_settled
@@ -20,20 +21,20 @@
 /* 时基契约在 log/printk.h（extern "C"）：init 世界由 hpet_early.cpp 提供
  * （无 HPET 时恒 0），kernel 世界由 init_printk.cpp 接 ktime。这里只取声明，
  * 不引 printk 的整套 sink 基础设施。 */
-extern "C" uint64_t now_ts_us();
+extern "C" u64 now_ts_us();
 
 namespace {
 
 /* ── 秒内纳秒上限 ── */
-constexpr uint64_t NS_PER_S = 1000000000ULL;
+constexpr u64 NS_PER_S = 1000000000ULL;
 
 /* ── 全局状态（单线程 init 世界，静态足够；首次调用懒初始化）── */
 bool     g_ready        = false;
 bool     g_use_tsc      = false;   ///< false = 只有 RTC 秒（TSC/HPET 均不可用）
-uint64_t g_fs_per_cycle = 0;       ///< TSC 每 tick 的飞秒；0 = 不可用
-uint64_t g_anchor_posix_s = 0;     ///< RTC 锚点：epoch 秒
-uint64_t g_anchor_tsc     = 0;     ///< RTC 锚点处的 TSC
-uint64_t g_anchor_hpet_us = 0;     ///< RTC 锚点处的 HPET 微秒
+u64 g_fs_per_cycle = 0;       ///< TSC 每 tick 的飞秒；0 = 不可用
+u64 g_anchor_posix_s = 0;     ///< RTC 锚点：epoch 秒
+u64 g_anchor_tsc     = 0;     ///< RTC 锚点处的 TSC
+u64 g_anchor_hpet_us = 0;     ///< RTC 锚点处的 HPET 微秒
 
 /* ── TSC 能力探测（tsc-invariant 驱动的 init 侧状态）── */
 bool g_tsc_probed = false;         ///< 探测只做一次
@@ -43,16 +44,16 @@ init_tsc_caps g_tsc_caps{};        ///< 首次探测后冻结；source 指向 ro
  * 与 util/ns_timer.h 的 tsc_counter 同一手法 —— 那边是策略对象，这边是
  * "本模块只此一份"的原始读数，两者不互相调用（避免 init 侧引入虚表开销与
  * 对象生命周期问题）。 */
-uint64_t rdtsc_now()
+u64 rdtsc_now()
 {
-    uint32_t lo = 0, hi = 0;
+    u32 lo = 0, hi = 0;
     asm volatile("lfence\n\trdtsc" : "=a"(lo), "=d"(hi) : : "memory");
-    return ((uint64_t)hi << 32) | lo;
+    return ((u64)hi << 32) | lo;
 }
 
 /* ── CMOS RTC：读取归 src/arch/x86_64/core_hardwares/x86_arch/cmos_rtc.cpp（init/panic 共用一份，
  *    只写地址锁存端口；这里只做"失败不锚定"的策略判断）── */
-bool rtc_read_posix_s(uint64_t* out)
+bool rtc_read_posix_s(u64* out)
 {
     cmos_datetime t{};
     if (!cmos_read_datetime(&t)) return false;
@@ -62,19 +63,19 @@ bool rtc_read_posix_s(uint64_t* out)
 
 
 /* ── 环境探测（照搬 kernel exec_env_detect 的判据）── */
-enum : uint8_t { ENV_BARE_METAL = 0, ENV_KVM = 1, ENV_TCG = 2 };
+enum : u8 { ENV_BARE_METAL = 0, ENV_KVM = 1, ENV_TCG = 2 };
 
-void cpuid_leaf(uint32_t leaf, uint32_t sub,
-                uint32_t* eax, uint32_t* ebx, uint32_t* ecx, uint32_t* edx)
+void cpuid_leaf(u32 leaf, u32 sub,
+                u32* eax, u32* ebx, u32* ecx, u32* edx)
 {
     asm volatile("cpuid"
                  : "=a"(*eax), "=b"(*ebx), "=c"(*ecx), "=d"(*edx)
                  : "a"(leaf), "c"(sub));
 }
 
-uint8_t probe_env()
+u8 probe_env()
 {
-    uint32_t a, b, c, d;
+    u32 a, b, c, d;
     cpuid_leaf(0x40000000u, 0, &a, &b, &c, &d);
     if (b == 0x4B4D564B && c == 0x564B4D56 && d == 0x0000004D)
         return ENV_KVM;
@@ -90,7 +91,7 @@ uint8_t probe_env()
  * 读到别的内容（低叶回绕），必须挡掉。 */
 bool probe_tsc_invariant()
 {
-    uint32_t a, b, c, d;
+    u32 a, b, c, d;
     cpuid_leaf(0x80000000u, 0, &a, &b, &c, &d);   // 扩展叶最大值
     if (a < 0x80000007u) return false;
     cpuid_leaf(0x80000007u, 0, &a, &b, &c, &d);
@@ -101,23 +102,23 @@ bool probe_tsc_invariant()
  * 但记下来：这是 kernel 侧 tsc_regist() 的同一条硬前提，跨世界对账要用。 */
 bool probe_tsc_deadline()
 {
-    uint32_t a, b, c, d;
+    u32 a, b, c, d;
     cpuid_leaf(1u, 0, &a, &b, &c, &d);
     return (c & (1u << 24)) != 0;
 }
 
 /* ── 频率标定：CPUID.15H 优先，HPET 校准兜底 ── */
-bool probe_tsc_fs_per_cycle(uint8_t env, uint64_t* fs_per_cycle,
-                            uint64_t* hz_out, const char** source)
+bool probe_tsc_fs_per_cycle(u8 env, u64* fs_per_cycle,
+                            u64* hz_out, const char** source)
 {
     if (env == ENV_TCG) return false;   // TCG：TSC 不靠谱（与 kernel 一致）
 
     /* CPUID.15H：freq = ecx * ebx / eax（Hz）。ecx = 晶振频率，很多平台上
      * 直接给 0 → 本路作废，落到 HPET 实测。 */
-    uint32_t a, b, c, d;
+    u32 a, b, c, d;
     cpuid_leaf(0x15u, 0, &a, &b, &c, &d);
     if (a != 0 && b != 0 && c != 0) {
-        const uint64_t tsc_hz = (uint64_t)c * b / a;
+        const u64 tsc_hz = (u64)c * b / a;
         if (tsc_hz >= 100000000ULL && tsc_hz <= 100000000000ULL) {
             *fs_per_cycle = 1000000000000000ULL / tsc_hz;   // 1e15 / Hz
             if (*fs_per_cycle != 0) {
@@ -134,12 +135,12 @@ bool probe_tsc_fs_per_cycle(uint8_t env, uint64_t* fs_per_cycle,
      * 拿缩放系数，init 侧没有 pvclock —— 所以 KVM 下这段 HPET 实测比
      * CPUID.15 更接近真相，但目前仍按"CPUID.15 优先"的原顺序跑，留待
      * 有 KVM 实机需求时再调换（改了要在这里写理由）。 */
-    const uint64_t us0 = now_ts_us();
+    const u64 us0 = now_ts_us();
     if (us0 == 0) return false;
-    const uint64_t t0 = rdtsc_now();
+    const u64 t0 = rdtsc_now();
     while (now_ts_us() - us0 < 10000ULL) asm volatile("pause");   // 10ms
-    const uint64_t t1 = rdtsc_now();
-    const uint64_t ticks = t1 - t0;
+    const u64 t1 = rdtsc_now();
+    const u64 ticks = t1 - t0;
     if (ticks == 0) return false;
 
     /* fs/tick = 10ms * 1e9 ns/ms 换算成飞秒 / ticks = 1e13 / ticks */
@@ -157,12 +158,12 @@ void probe_tsc_once()
     if (g_tsc_probed) return;
     g_tsc_probed = true;
 
-    const uint8_t env       = probe_env();
+    const u8 env       = probe_env();
     const bool    invariant = probe_tsc_invariant();
     const bool    deadline  = probe_tsc_deadline();
 
-    uint64_t    fs     = 0;
-    uint64_t    hz     = 0;
+    u64    fs     = 0;
+    u64    hz     = 0;
     const char* source = "none";
     const bool  calibrated = probe_tsc_fs_per_cycle(env, &fs, &hz, &source);
 
@@ -210,7 +211,7 @@ void ensure_anchored()
     if (g_ready) return;
     g_ready = true;   // 先置位：RTC 失败也不重试（每次重试仍是同一个坏 CMOS）
 
-    uint64_t rtc_s = 0;
+    u64 rtc_s = 0;
     if (rtc_read_posix_s(&rtc_s)) g_anchor_posix_s = rtc_s;
 
     probe_tsc_once();   // 幂等；init_main 通常已经在 HPET 之后调过一次
@@ -221,10 +222,10 @@ void ensure_anchored()
 }
 
 /// TSC ticks → 纳秒（两段式，避免 __uint128_t 除法拖 libgcc 的 __udivti3）
-uint64_t tsc_to_ns(uint64_t ticks)
+u64 tsc_to_ns(u64 ticks)
 {
-    const uint64_t q = ticks / 1000000ULL;
-    const uint64_t r = ticks % 1000000ULL;
+    const u64 q = ticks / 1000000ULL;
+    const u64 r = ticks % 1000000ULL;
     return q * g_fs_per_cycle + (r * g_fs_per_cycle) / 1000000ULL;
 }
 
@@ -249,50 +250,50 @@ void init_time_now(wall_clock_point_t* out)
     if (out == nullptr) return;
     ensure_anchored();
 
-    uint64_t elapsed_ns = 0;
+    u64 elapsed_ns = 0;
     if (g_use_tsc && g_fs_per_cycle != 0) {
         elapsed_ns = tsc_to_ns(rdtsc_now() - g_anchor_tsc);
     } else {
-        const uint64_t us = now_ts_us();
+        const u64 us = now_ts_us();
         if (us > g_anchor_hpet_us)
             elapsed_ns = (us - g_anchor_hpet_us) * 1000ULL;
     }
 
-    const uint64_t total_ns = g_anchor_posix_s * NS_PER_S + elapsed_ns;
+    const u64 total_ns = g_anchor_posix_s * NS_PER_S + elapsed_ns;
     out->posix_s     = total_ns / NS_PER_S;
-    out->nanoseconds = (uint32_t)(total_ns % NS_PER_S);
+    out->nanoseconds = (u32)(total_ns % NS_PER_S);
 }
 
-uint32_t init_time_x2apic_id()
+u32 init_time_x2apic_id()
 {
-    uint32_t lo, hi;
+    u32 lo, hi;
     /* IA32_APIC_BASE[10] = x2APIC enable */
     asm volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0x1Bu));
-    const uint64_t apic_base = ((uint64_t)hi << 32) | lo;
+    const u64 apic_base = ((u64)hi << 32) | lo;
     if (apic_base & (1ULL << 10)) {
         asm volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0x802u));
         return lo;
     }
     /* xAPIC 模式：CPUID.1H.EBX[31:24] = 初始 APIC ID（不碰 MMIO） */
-    uint32_t a, b, c, d;
+    u32 a, b, c, d;
     cpuid_leaf(1u, 0, &a, &b, &c, &d);
     return b >> 24;
 }
 
 /* ── 原始 TSC 口径（声明与纪律见 init_time.h）── */
 
-uint64_t init_tsc_now()
+u64 init_tsc_now()
 {
     return rdtsc_now();      // 定序读（lfence;rdtsc）；不锚定、不换算
 }
 
-uint64_t init_tsc_fs_per_tick()
+u64 init_tsc_fs_per_tick()
 {
     probe_tsc_once();        // 幂等；HPET 之后调用才拿得到 HPET 校准
     return g_use_tsc ? g_fs_per_cycle : 0;
 }
 
-uint64_t init_tsc_to_ns(uint64_t ticks)
+u64 init_tsc_to_ns(u64 ticks)
 {
     probe_tsc_once();
     if (!g_use_tsc || g_fs_per_cycle == 0) return 0;

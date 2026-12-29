@@ -18,7 +18,7 @@
  *   · 禁止 memset（宪法 §3.4.1）。
  * ──────────────────────────────────────────────────────────────────────── */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <stddef.h>
 
 #include "fs/tmpfs/tmpfs.h"
@@ -31,12 +31,12 @@
  * superblock.h 的既有标签），故真实类型名用 `tmpfs_sb_info`，对外仍以
  * `tmpfs_sb_info_t` 别名使用（形状与 §3.2 一致）。 */
 struct tmpfs_sb_info {
-    uint64_t ino_next;       /* [软] 下一个 inode 号；root=1，首次分配=2，不回卷 */
-    uint64_t nr_inodes;      /* [软] 当前 inode 数 */
-    uint64_t max_inodes;     /* [冻] mount 参数；不传 → -EINVAL */
-    uint64_t nr_pages;       /* [软] 逻辑 4K 页容量占用（D11：驻留 + 已换出） */
-    uint64_t max_pages;      /* [冻] mount 参数；该 sb 所有普通文件逻辑页上限 */
-    uint64_t mount_time_s;   /* [实验] 时间戳；M2 不取时钟，恒 0 */
+    u64 ino_next;       /* [软] 下一个 inode 号；root=1，首次分配=2，不回卷 */
+    u64 nr_inodes;      /* [软] 当前 inode 数 */
+    u64 max_inodes;     /* [冻] mount 参数；不传 → -EINVAL */
+    u64 nr_pages;       /* [软] 逻辑 4K 页容量占用（D11：驻留 + 已换出） */
+    u64 max_pages;      /* [冻] mount 参数；该 sb 所有普通文件逻辑页上限 */
+    u64 mount_time_s;   /* [实验] 时间戳；M2 不取时钟，恒 0 */
 };
 using tmpfs_sb_info_t = tmpfs_sb_info;
 
@@ -44,7 +44,7 @@ using tmpfs_sb_info_t = tmpfs_sb_info;
 struct tmpfs_inode_t {
     inode_t inode;           /* ⚠️ 偏移 0：容器模式，inode → tmpfs_inode 只做 reinterpret */
 
-    enum class kind : uint8_t { none = 0, dir = 1 };
+    enum class kind : u8 { none = 0, dir = 1 };
     kind k;                  /* 当前 union 的有效成员；none = 无后端私有数据 */
 
     /* 只有目录用；REG/LNK/设备的内容走 inode.tree（M2-2）。 */
@@ -78,4 +78,4 @@ int tmpfs_inode_init_dir(inode_t* ino);
  * 号源（`ino_next`）与 `nr_inodes` 在 `sb->s_lock` 内改写；销毁路径由
  * `destroy_inode` 回落 `nr_inodes`，两边配平。执行模型见
  * `Docs/vfs/vfs_0_2_0_tmpfs_struct_draft.md` §3.2 / §3.3。 */
-int tmpfs_inode_new(superblock_t* sb, uint32_t mode, inode_t** out);
+int tmpfs_inode_new(superblock_t* sb, u32 mode, inode_t** out);

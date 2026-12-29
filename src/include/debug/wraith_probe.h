@@ -17,7 +17,7 @@
  *
  * 纪律：本头【只读】现场，不写任何内核状态（除环本身）。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 #include "log/debug_tmp_ring_buff.h"                        // interrupt_log_ring / spinlock guard
 #include "arch/x86_64/abi/GS_complex.h"                      // get_gs_base / gs_base_is_sane
 #include "arch/x86_64/abi/GS_Slots_index_definitions.h"      // PROCESSOR_NOW_RUNNING_TASK_GS_INDEX
@@ -28,52 +28,52 @@ namespace wraith {
 
 // 面包屑总开关（定义在 src/log/debug_tmp_ring_buff.cpp，默认 1）。
 // 置 0 ⇒ 只保留「命中即 panic」的断言，消除面包屑的环锁/带宽观测效应。
-extern uint32_t probe_verbose;
+extern u32 probe_verbose;
 
 // ── 当前 RSP（本函数调用点的栈指针）──
-static inline uint64_t rsp_now()
+static inline u64 rsp_now()
 {
-    uint64_t v;
+    u64 v;
     asm volatile("mov %%rsp, %0" : "=r"(v));
     return v;
 }
 
 // ── 当前 GS_BASE（本核 gs_complex_t 基址；损坏时是关键指纹）──
-static inline uint64_t gs_now()
+static inline u64 gs_now()
 {
-    return (uint64_t)get_gs_base();
+    return (u64)get_gs_base();
 }
 
 // ── GDTR（limit+base）；GDT 被踩时 base 会失真 ──
 // 用 10 字节裸缓冲搬运，回避 packed-struct 的"sized memory operand"歧义。
-static inline void gdtr_now(uint16_t* out_limit, uint64_t* out_base)
+static inline void gdtr_now(u16* out_limit, u64* out_base)
 {
-    uint8_t buf[10];
+    u8 buf[10];
     asm volatile("sgdt %0" : "=m"(buf));
-    uint8_t* lb = (uint8_t*)out_limit;
+    u8* lb = (u8*)out_limit;
     lb[0] = buf[0]; lb[1] = buf[1];
-    uint8_t* bb = (uint8_t*)out_base;
+    u8* bb = (u8*)out_base;
     for (int i = 0; i < 8; ++i) bb[i] = buf[2 + i];
 }
 
 // ── 当前 GS 槽里的「正在运行 task」指针 ──
-static inline uint64_t now_running_task()
+static inline u64 now_running_task()
 {
     return read_gs_u64(PROCESSOR_NOW_RUNNING_TASK_GS_INDEX);
 }
 
 // ── 「rsp 是否落在给定区间 [base, base+pages*4K)」自证 ──
-static inline bool in_range(uint64_t rsp, uint64_t base, uint32_t pages)
+static inline bool in_range(u64 rsp, u64 base, u32 pages)
 {
     if (!base || !pages) return false;
-    return rsp >= base && rsp < (base + ((uint64_t)pages << 12));
+    return rsp >= base && rsp < (base + ((u64)pages << 12));
 }
 
 // ── 内核高半区规范地址判定（廉价；“指针是否被踩”的自证）──
 // 合法内核指针必落在 0xFFFF8000… 高半区；低半/野值（如 wh02 的取时值 0x75fbf40）判否。
 static inline bool kernel_va_ok(const void* p)
 {
-    return ((uint64_t)p >> 48) == 0xFFFFULL;
+    return ((u64)p >> 48) == 0xFFFFULL;
 }
 
 // ── 异常帧留证：一行写尽「帧 + 现场自证指纹」──
@@ -81,17 +81,17 @@ static inline bool kernel_va_ok(const void* p)
 // frame  : 标准异常帧（其 core_ctx.idtctx.iret 即被踩目标）
 // errcode: 硬件错误码；linear : #PF 的线性地址（CR2/入参）
 static inline void log_exc_frame(const char* tag, const x64_standard_context_v2* frame,
-                                 uint64_t errcode, uint64_t linear)
+                                 u64 errcode, u64 linear)
 {
     if (!interrupt_log_ring) return;
-    uint16_t gdt_limit = 0;
-    uint64_t gdt_base  = 0;
+    u16 gdt_limit = 0;
+    u64 gdt_base  = 0;
     gdtr_now(&gdt_limit, &gdt_base);
-    const uint64_t cs   = frame->core_ctx.idtctx.iret.cs;
-    const uint64_t rip  = frame->core_ctx.idtctx.iret.rip;
-    const uint64_t irsp = frame->core_ctx.idtctx.iret.rsp;
-    const uint64_t rfl  = frame->core_ctx.idtctx.iret.rflags;
-    const uint64_t tsk  = now_running_task();
+    const u64 cs   = frame->core_ctx.idtctx.iret.cs;
+    const u64 rip  = frame->core_ctx.idtctx.iret.rip;
+    const u64 irsp = frame->core_ctx.idtctx.iret.rsp;
+    const u64 rfl  = frame->core_ctx.idtctx.iret.rflags;
+    const u64 tsk  = now_running_task();
     spinlock_interrupt_about_guard g(interrupt_log_ring->lock);
     interrupt_log_ring->print(
         "%s pid=%u cs=%llx lo=%llx rip=%llx irsp=%llx rfl=%llx err=%llx lin=%llx "

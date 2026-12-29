@@ -19,6 +19,7 @@
  * 任何一步成功都不会执行到下一行；全部失败则 cli/hlt 永久停住 —— 绝不返回
  * kshell（日志卷已卸载，回去只会产生"看似在跑、实际没落盘"的假象）。
  */
+#include "abi/base_types.h"
 #include "arch/x86_64/core_hardwares/shutdown_x86.h"
 
 #include "arch/x86_64/core_hardwares/primitive_gop.h"
@@ -26,18 +27,18 @@
 
 namespace {
 
-constexpr uint32_t kFgColor = 0x00E6E6E6;   // 0xAARRGGBB（BGRR 下直接可用）
-constexpr uint32_t kBgColor = 0x00101820;
-constexpr uint32_t kMargin  = 8;
+constexpr u32 kFgColor = 0x00E6E6E6;   // 0xAARRGGBB（BGRR 下直接可用）
+constexpr u32 kBgColor = 0x00101820;
+constexpr u32 kMargin  = 8;
 
-inline void outb(uint16_t port, uint8_t value)
+inline void outb(u16 port, u8 value)
 {
     asm volatile("outb %0, %1" : : "a"(value), "Nd"(port));
 }
 
-inline uint8_t inb(uint16_t port)
+inline u8 inb(u16 port)
 {
-    uint8_t v;
+    u8 v;
     asm volatile("inb %1, %0" : "=a"(v) : "Nd"(port));
     return v;
 }
@@ -45,7 +46,7 @@ inline uint8_t inb(uint16_t port)
 inline void io_wait() { outb(0x80, 0); }
 
 /// 颜色通道顺序适配（与 panic 的 GOP 后端同一口径）。
-uint32_t adapt_color(uint32_t c, uint32_t format)
+u32 adapt_color(u32 c, u32 format)
 {
     if (format == 0) {   // PixelRedGreenBlueReserved8BitPerColor
         return (c & 0xFF00FF00u) | ((c & 0x000000FFu) << 16) |
@@ -54,51 +55,51 @@ uint32_t adapt_color(uint32_t c, uint32_t format)
     return c;
 }
 
-bool is_wide(uint32_t cp)
+bool is_wide(u32 cp)
 {
     if (cp >= 0x10000u) return true;
     return ((unifont_width[cp >> 3] >> (7 - (cp & 7))) & 1u) != 0;
 }
 
 /// 最小 UTF-8 解码：返回码点并推进 *p；非法字节按 '?' 处理。
-uint32_t next_cp(const char** p)
+u32 next_cp(const char** p)
 {
-    const uint8_t* s = reinterpret_cast<const uint8_t*>(*p);
-    const uint8_t c = s[0];
+    const u8* s = reinterpret_cast<const u8*>(*p);
+    const u8 c = s[0];
     if (c < 0x80u) { *p += 1; return c; }
     if ((c & 0xE0u) == 0xC0u && (s[1] & 0xC0u) == 0x80u) {
         *p += 2;
-        return ((uint32_t)(c & 0x1Fu) << 6) | (uint32_t)(s[1] & 0x3Fu);
+        return ((u32)(c & 0x1Fu) << 6) | (u32)(s[1] & 0x3Fu);
     }
     if ((c & 0xF0u) == 0xE0u && (s[1] & 0xC0u) == 0x80u &&
         (s[2] & 0xC0u) == 0x80u) {
         *p += 3;
-        return ((uint32_t)(c & 0x0Fu) << 12) |
-               ((uint32_t)(s[1] & 0x3Fu) << 6) |
-               (uint32_t)(s[2] & 0x3Fu);
+        return ((u32)(c & 0x0Fu) << 12) |
+               ((u32)(s[1] & 0x3Fu) << 6) |
+               (u32)(s[2] & 0x3Fu);
     }
     if ((c & 0xF8u) == 0xF0u && (s[1] & 0xC0u) == 0x80u &&
         (s[2] & 0xC0u) == 0x80u && (s[3] & 0xC0u) == 0x80u) {
         *p += 4;
-        return ((uint32_t)(c & 0x07u) << 18) |
-               ((uint32_t)(s[1] & 0x3Fu) << 12) |
-               ((uint32_t)(s[2] & 0x3Fu) << 6) |
-               (uint32_t)(s[3] & 0x3Fu);
+        return ((u32)(c & 0x07u) << 18) |
+               ((u32)(s[1] & 0x3Fu) << 12) |
+               ((u32)(s[2] & 0x3Fu) << 6) |
+               (u32)(s[3] & 0x3Fu);
     }
     *p += 1;
     return '?';
 }
 
-void draw_glyph(RawFB_t* fb, int x, int y, uint32_t cp, uint32_t scale,
-                uint32_t fg)
+void draw_glyph(RawFB_t* fb, int x, int y, u32 cp, u32 scale,
+                u32 fg)
 {
-    const uint8_t* g = unifont_plane0 + (uint64_t)cp * UNIFONT_CELL_BYTES;
-    const uint32_t cols = is_wide(cp) ? 16u : 8u;
-    for (uint32_t ry = 0; ry < UNIFONT_CELL_H; ++ry) {
-        const uint16_t row = (uint16_t)((uint16_t)g[ry * UNIFONT_ROW_BYTES] << 8) |
-                             (uint16_t)g[ry * UNIFONT_ROW_BYTES + 1];
-        for (uint32_t rx = 0; rx < cols; ++rx) {
-            if ((row & (uint16_t)(0x8000u >> rx)) == 0) continue;
+    const u8* g = unifont_plane0 + (u64)cp * UNIFONT_CELL_BYTES;
+    const u32 cols = is_wide(cp) ? 16u : 8u;
+    for (u32 ry = 0; ry < UNIFONT_CELL_H; ++ry) {
+        const u16 row = (u16)((u16)g[ry * UNIFONT_ROW_BYTES] << 8) |
+                             (u16)g[ry * UNIFONT_ROW_BYTES + 1];
+        for (u32 rx = 0; rx < cols; ++rx) {
+            if ((row & (u16)(0x8000u >> rx)) == 0) continue;
             fb->FillRect(Vec2i{ x + (int)(rx * scale),
                                 y + (int)(ry * scale) },
                          Vec2i{ (int)scale, (int)scale }, fg);
@@ -108,8 +109,8 @@ void draw_glyph(RawFB_t* fb, int x, int y, uint32_t cp, uint32_t scale,
 
 }  // namespace
 
-void shutdown_x86_banner(const char* const* lines, uint32_t count,
-                         uint32_t scale)
+void shutdown_x86_banner(const char* const* lines, u32 count,
+                         u32 scale)
 {
     if (UEFI_inherited_gop_fb == nullptr || lines == nullptr || count == 0) {
         return;
@@ -120,22 +121,22 @@ void shutdown_x86_banner(const char* const* lines, uint32_t count,
     const RawFB_t::Info info = fb->GetInfo();
     if (info.fb_vaddr == 0 || info.width == 0 || info.height == 0) return;
 
-    const uint32_t fg = adapt_color(kFgColor, info.format);
-    const uint32_t bg = adapt_color(kBgColor, info.format);
+    const u32 fg = adapt_color(kFgColor, info.format);
+    const u32 bg = adapt_color(kBgColor, info.format);
 
     // 「抢占」：先把左上角整块刷成自己的底色，避免盖在 kshell 旧内容上看不清。
-    const uint32_t line_px = UNIFONT_CELL_H * scale + 4 * scale;
+    const u32 line_px = UNIFONT_CELL_H * scale + 4 * scale;
     int band_h = (int)(count * line_px) + (int)(2 * kMargin);
     if (band_h > (int)info.height) band_h = (int)info.height;
     fb->FillRect(Vec2i{ 0, 0 }, Vec2i{ (int)info.width, band_h }, bg);
 
     int y = (int)kMargin;
-    for (uint32_t i = 0; i < count; ++i) {
+    for (u32 i = 0; i < count; ++i) {
         const char* p = lines[i];
         if (p == nullptr) { y += (int)line_px; continue; }
         int x = (int)kMargin;
         while (*p != '\0') {
-            uint32_t cp = next_cp(&p);
+            u32 cp = next_cp(&p);
             if (cp == '\n') {
                 x = (int)kMargin;
                 y += (int)line_px;
@@ -162,15 +163,15 @@ void shutdown_x86_reset()
     io_wait();
 
     // ② i8042：等输入缓冲空，再发 0xFE（脉冲 RESET#）。
-    for (uint32_t i = 0; i < 100000u; ++i) {
+    for (u32 i = 0; i < 100000u; ++i) {
         if ((inb(0x64) & 0x02u) == 0) break;
     }
     outb(0x64, 0xFE);
 
     // ③ 三重故障：空 IDT + int3（不依赖任何外设，最后兜底）。
     struct __attribute__((packed)) idtr_t {
-        uint16_t limit;
-        uint64_t base;
+        u16 limit;
+        u64 base;
     } idtr = { 0, 0 };
     asm volatile("lidt %0" : : "m"(idtr));
     asm volatile("int3");

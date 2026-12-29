@@ -7,6 +7,7 @@
  *      nullptr，不能覆盖已取到的 task*）；
  *   2. drain 末尾若「有帧 + 仍有 consumer 登记」则补一次安全唤醒。
  */
+#include "abi/base_types.h"
 #include "net/spdb/spdb_rx.h"
 
 #include "net/net_device.h"
@@ -20,22 +21,22 @@
 namespace {
 
 struct spdb_rx_ring_t {
-    uint16_t*      len;
-    uint8_t*       buf;
+    u16*      len;
+    u8*       buf;
     phyaddr_t      len_pa;
     phyaddr_t      buf_pa;
-    uint32_t       depth;
-    uint32_t       stride;
-    uint64_t       head;
-    uint64_t       tail;
-    uint64_t       enqueued;
-    uint64_t       consumed;
-    uint64_t       dropped;
-    uint64_t       oversize;
-    uint64_t       wait_calls;
-    uint64_t       wait_wakes;
-    uint64_t       wake_calls;
-    uint64_t       wake_safety;
+    u32       depth;
+    u32       stride;
+    u64       head;
+    u64       tail;
+    u64       enqueued;
+    u64       consumed;
+    u64       dropped;
+    u64       oversize;
+    u64       wait_calls;
+    u64       wait_wakes;
+    u64       wake_calls;
+    u64       wake_safety;
     task*          consumer;
     spinlock_cpp_t lock;
 };
@@ -44,7 +45,7 @@ spdb_rx_ring_t g_ring;
 bool           g_ready = false;
 net::device*   g_dev = nullptr;   ///< 注册方；stop 时用它注销
 
-bool alloc_region(uint64_t bytes, phyaddr_t* pa_out, uint8_t** va_out)
+bool alloc_region(u64 bytes, phyaddr_t* pa_out, u8** va_out)
 {
     if (pa_out == nullptr || va_out == nullptr || bytes == 0)
         return false;
@@ -55,11 +56,11 @@ bool alloc_region(uint64_t bytes, phyaddr_t* pa_out, uint8_t** va_out)
     if (pa == 0 || alloc_rc < 0)
         return false;
     *pa_out = pa;
-    *va_out = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(PHYACC_VA(pa)));
+    *va_out = reinterpret_cast<u8*>(static_cast<uintptr_t>(PHYACC_VA(pa)));
     return true;
 }
 
-uint32_t deliver(void* ctx, const net::rx_frame_view_t* f)
+u32 deliver(void* ctx, const net::rx_frame_view_t* f)
 {
     auto* r = static_cast<spdb_rx_ring_t*>(ctx);
     if (r == nullptr || f == nullptr)
@@ -73,9 +74,9 @@ uint32_t deliver(void* ctx, const net::rx_frame_view_t* f)
         } else if (r->head - r->tail >= r->depth) {
             ++r->dropped;
         } else {
-            const uint32_t slot = static_cast<uint32_t>(r->head % r->depth);
+            const u32 slot = static_cast<u32>(r->head % r->depth);
             r->len[slot] = f->len;
-            __builtin_memcpy(r->buf + static_cast<uint64_t>(slot) * r->stride,
+            __builtin_memcpy(r->buf + static_cast<u64>(slot) * r->stride,
                              f->data, f->len);
             ++r->head;
             ++r->enqueued;
@@ -119,7 +120,7 @@ const net::rx_sink_ops g_spdb_ops{deliver, quiesce};
 
 }  // namespace
 
-loc_code_t spdb_rx_start(net::device* dev, uint32_t depth, uint32_t stride)
+loc_code_t spdb_rx_start(net::device* dev, u32 depth, u32 stride)
 {
     if (g_ready || dev == nullptr)
         return SRC_LOC();
@@ -128,14 +129,14 @@ loc_code_t spdb_rx_start(net::device* dev, uint32_t depth, uint32_t stride)
     if (stride < 64 || stride > kSpdbRxStrideMax)
         return SRC_LOC();
 
-    const uint64_t len_bytes  = uint64_t(depth) * sizeof(uint16_t);
-    const uint64_t buf_bytes  = uint64_t(depth) * uint64_t(stride);
+    const u64 len_bytes  = u64(depth) * sizeof(u16);
+    const u64 buf_bytes  = u64(depth) * u64(stride);
     if (buf_bytes / stride != depth)
         return SRC_LOC();
 
     phyaddr_t len_pa = 0, buf_pa = 0;
-    uint8_t* len_va = nullptr;
-    uint8_t* buf_va = nullptr;
+    u8* len_va = nullptr;
+    u8* buf_va = nullptr;
     if (!alloc_region(len_bytes, &len_pa, &len_va)) {
         return SRC_LOC();
     }
@@ -147,7 +148,7 @@ loc_code_t spdb_rx_start(net::device* dev, uint32_t depth, uint32_t stride)
     __builtin_memset(static_cast<void*>(len_va), 0, len_bytes);
     __builtin_memset(static_cast<void*>(buf_va), 0, buf_bytes);
 
-    g_ring.len       = reinterpret_cast<uint16_t*>(len_va);
+    g_ring.len       = reinterpret_cast<u16*>(len_va);
     g_ring.buf       = buf_va;
     g_ring.len_pa    = len_pa;
     g_ring.buf_pa    = buf_pa;
@@ -194,8 +195,8 @@ loc_code_t spdb_rx_stop()
     if (rc != 0)
         return rc;
 
-    const uint64_t len_bytes = uint64_t(g_ring.depth) * sizeof(uint16_t);
-    const uint64_t buf_bytes = uint64_t(g_ring.depth) * uint64_t(g_ring.stride);
+    const u64 len_bytes = u64(g_ring.depth) * sizeof(u16);
+    const u64 buf_bytes = u64(g_ring.depth) * u64(g_ring.stride);
     const phyaddr_t len_pa = g_ring.len_pa;
     const phyaddr_t buf_pa = g_ring.buf_pa;
 
@@ -219,7 +220,7 @@ bool spdb_rx_ready()
     return g_ready;
 }
 
-bool spdb_rx_take(uint8_t* dst, uint32_t cap, uint16_t* len_out)
+bool spdb_rx_take(u8* dst, u32 cap, u16* len_out)
 {
     if (!g_ready || dst == nullptr || len_out == nullptr)
         return false;
@@ -228,14 +229,14 @@ bool spdb_rx_take(uint8_t* dst, uint32_t cap, uint16_t* len_out)
     if (g_ring.tail == g_ring.head)
         return false;
 
-    const uint32_t slot = static_cast<uint32_t>(g_ring.tail % g_ring.depth);
-    const uint16_t len = g_ring.len[slot];
+    const u32 slot = static_cast<u32>(g_ring.tail % g_ring.depth);
+    const u16 len = g_ring.len[slot];
     *len_out = len;
 
-    uint32_t copy = len;
+    u32 copy = len;
     if (copy > cap)
         copy = cap;
-    __builtin_memcpy(dst, g_ring.buf + static_cast<uint64_t>(slot) * g_ring.stride,
+    __builtin_memcpy(dst, g_ring.buf + static_cast<u64>(slot) * g_ring.stride,
                      copy);
 
     ++g_ring.tail;
@@ -248,7 +249,7 @@ void spdb_rx_wait()
     if (!g_ready)
         return;
 
-    uint64_t empty_token = 0;
+    u64 empty_token = 0;
     {
         spinlock_interrupt_about_guard g(g_ring.lock);
         if (g_ring.head != g_ring.tail)

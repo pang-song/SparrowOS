@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "kintrin.h"
 #ifdef KERNEL_MODE
 #if defined(__clang__)
@@ -8,7 +9,7 @@
 // Older GCC needs this manual implementation.
  int  __builtin_ctzll(long long unsigned x)
 {
-    uint64_t result;
+    u64 result;
     asm volatile(
         "tzcnt %1, %0"
         : "=r"(result)

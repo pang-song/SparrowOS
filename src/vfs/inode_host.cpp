@@ -25,7 +25,7 @@
  * ──────────────────────────────────────────────────────────────────────── */
 
 #include <new>   /* ::operator new / ::operator delete（chunk 记录） */
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <cerrno>
 
 #include "vfs/inode.h"
@@ -39,8 +39,8 @@
 
 namespace {
 
-constexpr uint64_t kPageSize = 4096;
-constexpr uint64_t kPageMask = kPageSize - 1;
+constexpr u64 kPageSize = 4096;
+constexpr u64 kPageMask = kPageSize - 1;
 
 inline inode_t* host_as_inode(content_host_t* h)
 {
@@ -49,9 +49,9 @@ inline inode_t* host_as_inode(content_host_t* h)
 }
 
 /* i_size 快照（i_lock）。调用方不得持 host.lock 进入本函数。 */
-inline uint64_t inode_size_snapshot(inode_t* ino)
+inline u64 inode_size_snapshot(inode_t* ino)
 {
-    uint64_t size;
+    u64 size;
     spinlock_interrupt_about_guard g(ino->i_lock);
     size = ino->i_size;
     return size;
@@ -66,18 +66,18 @@ void free_frame(phyaddr_t pa)
 } // namespace
 
 /* ── D10：inode host 窗口唯一权威是 inode.i_size，忽略 host.window_size ── */
-bool inode_host_range_ok(content_host_t* h, uint64_t off, uint64_t len)
+bool inode_host_range_ok(content_host_t* h, u64 off, u64 len)
 {
     if (h == nullptr) return false;
     inode_t* ino = host_as_inode(h);
-    const uint64_t size = inode_size_snapshot(ino);
+    const u64 size = inode_size_snapshot(ino);
     return off <= size && len <= size - off;
 }
 
 /* ── D1 / R-01：页粒度窗口校验（ummu_bind 的 range_ok 失败后回退）──
  * 只校验页对齐与 off+len 无溢出，**不按 i_size 截断**（D7：允许映射最后
  * 部分页/超过文件最后页；越 EOF 页由 chunk_load_or_found 在缺页时拒绝）。 */
-bool inode_host_range_page_ok(content_host_t* h, uint64_t off, uint64_t len)
+bool inode_host_range_page_ok(content_host_t* h, u64 off, u64 len)
 {
     if (h == nullptr) return false;
     if ((off & kPageMask) != 0) return false;
@@ -91,7 +91,7 @@ bool inode_host_range_page_ok(content_host_t* h, uint64_t off, uint64_t len)
  * page_miss_alloc 优先、readpage_paddr、kUptodate 置位），bdev host
  * 以 CONTENT_BLOCK 复用同一 helper。 */
 chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
-                                         uint64_t off,
+                                         u64 off,
                                          vfs_page_load_result* out)
 {
     if (out == nullptr) return nullptr;
@@ -208,7 +208,7 @@ chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
             out->rc = -ENOMEM;
             return nullptr;
         }
-        nc->real_address  = static_cast<uint64_t>(pa);
+        nc->real_address  = static_cast<u64>(pa);
         nc->set_order(0);
         nc->set_state(ummu::chunk_state::resident);
         /* 成功插入后页内容已就绪；未能插入的 nc 随之 delete，不影响树。 */
@@ -278,7 +278,7 @@ chunk* vfs_inode_host_page_load_or_found(content_host_t* h, inode_t* ino,
  *
  * 返回 0 成功（*out 为已 pin 的 RESIDENT chunk）；失败返回负 errno
  * （-EINVAL / -EFAULT / -ENOMEM / -EOPNOTSUPP / -EIO）且不产生 pin。 */
-int inode_host_chunk_load_or_found(content_host_t* h, uint64_t off,
+int inode_host_chunk_load_or_found(content_host_t* h, u64 off,
                                    chunk** out)
 {
     if (out == nullptr) return -EINVAL;
@@ -297,7 +297,7 @@ int inode_host_chunk_load_or_found(content_host_t* h, uint64_t off,
  * i_size 与 host.lock 按既有锁序 `i_lock > host.lock` 复核；仅
  * `RESIDENT && real_address != 0` 返回并 pin，洞 / 非驻留 / BORROWED 返回
  * nullptr + PAGE_NOT_BACKED；越 i_size 返回 BAD_OFFSET。失败不产生 pin。 */
-int inode_host_chunk_lookup_resident(content_host_t* h, uint64_t off,
+int inode_host_chunk_lookup_resident(content_host_t* h, u64 off,
                                     chunk** out)
 {
     if (out == nullptr) return -EINVAL;
@@ -332,9 +332,9 @@ int vfs_inode_premap_resident(const vfs_inode_premap_req& req, pgaccess prot)
     AddressSpace* const as = req.as;
     ummu_interval_t* const iv = req.iv;
     content_host_t* const host = req.host;
-    const uint64_t host_off = req.host_off;
-    const uint64_t bytes = req.bytes;
-    const uint64_t vend = req.vend;
+    const u64 host_off = req.host_off;
+    const u64 bytes = req.bytes;
+    const u64 vend = req.vend;
     /* S5：MAP_SHARED 提前映射同路径适用于 CONTENT_BLOCK（bdev 页缓存与
      * inode 页缓存共用 inode_t/host，只是 ops/klass 不同）。 */
     if (as == nullptr || iv == nullptr || host == nullptr ||
@@ -358,36 +358,36 @@ int vfs_inode_premap_resident(const vfs_inode_premap_req& req, pgaccess prot)
         return -EINVAL;
     }
 
-    const uint64_t b_va_lo = binding->vbase;
-    uint64_t b_va_hi = binding->vbase + binding->bytes;
+    const u64 b_va_lo = binding->vbase;
+    u64 b_va_hi = binding->vbase + binding->bytes;
     if (vend < b_va_hi) b_va_hi = vend;
     if (b_va_hi <= b_va_lo) {
         return 0;
     }
-    uint64_t eff_bytes = b_va_hi - b_va_lo;
+    u64 eff_bytes = b_va_hi - b_va_lo;
     if (eff_bytes > bytes) eff_bytes = bytes;
 
     inode_t* ino = host_as_inode(host);
-    uint64_t size_snap = 0;
+    u64 size_snap = 0;
     {
         spinlock_interrupt_about_guard ig(ino->i_lock);
         size_snap = ino->i_size;
     }
-    const uint64_t size_pages_end =
+    const u64 size_pages_end =
         (size_snap > UINT64_MAX - kPageMask)
             ? UINT64_MAX
             : ((size_snap + kPageMask) & ~kPageMask);
 
-    const uint64_t host_map_lo = host_off;
-    const uint64_t host_map_hi = host_off + eff_bytes;
-    uint64_t scan_hi = host_map_hi < size_pages_end ? host_map_hi : size_pages_end;
+    const u64 host_map_lo = host_off;
+    const u64 host_map_hi = host_off + eff_bytes;
+    u64 scan_hi = host_map_hi < size_pages_end ? host_map_hi : size_pages_end;
     if (scan_hi <= host_map_lo) {
         return 0;
     }
 
-    constexpr uint32_t kBatch = 32;
+    constexpr u32 kBatch = 32;
     ummu_resident_snap snaps[kBatch];
-    uint64_t cursor = host_map_lo;
+    u64 cursor = host_map_lo;
 
     for (;;) {
         const int n = ummu_host_scan_resident(
@@ -395,28 +395,28 @@ int vfs_inode_premap_resident(const vfs_inode_premap_req& req, pgaccess prot)
         if (n < 0) return n;
         if (n == 0) break;
 
-        for (uint32_t i = 0; i < static_cast<uint32_t>(n); ++i) {
+        for (u32 i = 0; i < static_cast<u32>(n); ++i) {
             chunk* c = snaps[i].c;   /* 已 pin，本路径必须消费一次 */
             if (c->state() != ummu::chunk_state::resident || c->real_address == 0 ||
                 c->order() > 18) {
                 ummu_chunk_put(host, c, 0);
                 continue;
             }
-            const uint64_t cbytes = 4096ull << c->order();
-            const uint64_t c_lo = snaps[i].off;
-            const uint64_t c_hi =
+            const u64 cbytes = 4096ull << c->order();
+            const u64 c_lo = snaps[i].off;
+            const u64 c_hi =
                 (c_lo > UINT64_MAX - cbytes) ? UINT64_MAX : c_lo + cbytes;
 
-            uint64_t lo = c_lo > host_map_lo ? c_lo : host_map_lo;
-            uint64_t hi = c_hi < host_map_hi ? c_hi : host_map_hi;
+            u64 lo = c_lo > host_map_lo ? c_lo : host_map_lo;
+            u64 hi = c_hi < host_map_hi ? c_hi : host_map_hi;
 
             /* 映射前复核当前 i_size（truncate 边缘；不持 i_lock 调 AS）。 */
-            uint64_t cur_size = 0;
+            u64 cur_size = 0;
             {
                 spinlock_interrupt_about_guard ig(ino->i_lock);
                 cur_size = ino->i_size;
             }
-            const uint64_t cur_pages_end =
+            const u64 cur_pages_end =
                 (cur_size > UINT64_MAX - kPageMask)
                     ? UINT64_MAX
                     : ((cur_size + kPageMask) & ~kPageMask);
@@ -426,13 +426,13 @@ int vfs_inode_premap_resident(const vfs_inode_premap_req& req, pgaccess prot)
                 continue;
             }
 
-            const uint64_t va = b_va_lo + (lo - host_map_lo);
+            const u64 va = b_va_lo + (lo - host_map_lo);
             if (va < b_va_lo || va + (hi - lo) > b_va_hi) {
                 ummu_chunk_put(host, c, 0);
                 continue;
             }
-            const uint64_t cphys = c->real_address & ~(cbytes - 1);
-            const uint64_t phys = cphys + (lo - c_lo);
+            const u64 cphys = c->real_address & ~(cbytes - 1);
+            const u64 phys = cphys + (lo - c_lo);
 
             ummu_chunk_map_req req{};
             req.as        = as;
@@ -469,7 +469,7 @@ void inode_host_release(content_host_t* h)
 
 /* 0.2.3 阶段5：inode 宿主树级回收入口（tmpfs swapout / RavenFS writeback_drop
  * 由 tree.reclaim_policy 决定；公共 CLOCK/unmap-first/swapout 在 ummu helper）。 */
-int inode_host_mem_wiring(content_host_t* h, uint32_t budget_pages,
+int inode_host_mem_wiring(content_host_t* h, u32 budget_pages,
                           content_mem_wiring_result* out)
 {
     if (h == nullptr || h->klass != CONTENT_INODE) return -EINVAL;
@@ -486,8 +486,8 @@ int inode_host_mem_wiring(content_host_t* h, uint32_t budget_pages,
  *   · 若 orphan alias pin 未清导致 borrow_count>0 / chunk 已不适用：返回
  *     -EBUSY 且不遗留 latch（本轮安全跳过，源页保持 RESIDENT）。
  * 调用方不持 host.lock，线程态 IF=1。 */
-int inode_host_reclaim_unborrow(content_host_t* h, uint64_t off_lo,
-                                uint64_t off_hi, uint32_t* out_dma_gen)
+int inode_host_reclaim_unborrow(content_host_t* h, u64 off_lo,
+                                u64 off_hi, u32* out_dma_gen)
 {
     if (out_dma_gen == nullptr) return -EINVAL;
     *out_dma_gen = 0;
@@ -503,10 +503,10 @@ int inode_host_reclaim_unborrow(content_host_t* h, uint64_t off_lo,
     const int rc = vfs_private_invalidate_borrowed_range(ino, off_lo, off_hi);
 
     bool latched = false;
-    uint32_t gen = 0;
+    u32 gen = 0;
     if (rc == 0) {
         spinlock_interrupt_about_guard sg(ino->host.lock);
-        uint64_t found_off = 0;
+        u64 found_off = 0;
         chunk* c = ino->tree.pages.find_with_key(off_lo, &found_off);
         if (c != nullptr && found_off == off_lo &&
             c->state() == ummu::chunk_state::resident &&
@@ -521,7 +521,7 @@ int inode_host_reclaim_unborrow(content_host_t* h, uint64_t off_lo,
 
     {
         spinlock_interrupt_about_guard ig(ino->i_lock);
-        uint32_t cur = __atomic_load_n(&ino->i_borrow_hold, __ATOMIC_ACQUIRE);
+        u32 cur = __atomic_load_n(&ino->i_borrow_hold, __ATOMIC_ACQUIRE);
         while (cur > 0 &&
                !__atomic_compare_exchange_n(&ino->i_borrow_hold, &cur,
                                             cur - 1u, false,

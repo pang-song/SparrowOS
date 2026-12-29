@@ -1,3 +1,4 @@
+#include "abi/base_types.h"
 #include "boot/panic_v2.h"
 #include "abi/boot.h"
 #include "abi/panic_v2.h"
@@ -23,7 +24,7 @@ extern "C" void broadcast_halt();
 // 遗言落盘（2026-12-07 实机事故后补）：由 src/fs/rfs_kshell/rfs_log_backend.cpp
 // 提供。语义见那里的注释 —— 只在「没有任何核在日志路径里」时才真写盘，
 // 返回 false 一律当作「跳过」，panic 侧不做任何补救。
-extern "C" bool rfs_log_panic_flush_best_effort(uint64_t* out_bytes);
+extern "C" bool rfs_log_panic_flush_best_effort(u64* out_bytes);
 
 // 全局（常量初始化，无动态构造）
 panic_cpu_slot* g_panic_slots = nullptr;
@@ -31,14 +32,14 @@ panic_cpu_slot* g_panic_slots = nullptr;
 // panic 槽必须在 multi_heap_enable 之前就可用（第一条可能 panic 的路径），
 // 因此不能依赖堆。共 < 64 × sizeof(panic_cpu_slot) 的 BSS 预算。
 alignas(panic_cpu_slot) static panic_cpu_slot g_panic_slots_storage[MAX_PROCESSORS_COUNT];
-uint32_t        g_panic_ncpu  = 0;
-volatile uint32_t g_panic_owner = 0;
+u32        g_panic_ncpu  = 0;
+volatile u32 g_panic_owner = 0;
 // 「已经有一个停车者」的全局锁存（NMI 快捷停车用，见 header 说明）。
-volatile uint8_t g_panic_park_latched = 0;
+volatile u8 g_panic_park_latched = 0;
 // 见头文件注释：false = 其余核还在固件里，广播 NMI 会替我们把整机复位。
 bool g_panic_aps_launched = false;
 // NMI 快捷路命中次数：>0 就证明「自锁存」真的把后续 NMI 拦在了压帧之前。
-volatile uint32_t g_panic_nmi_fast_count = 0;
+volatile u32 g_panic_nmi_fast_count = 0;
 // gKernelSpace 根表 PA：mem_init 建好后写一次。panic 跳蹦床前用它强制切表
 // （用户 AddressSpace / 其它 CR3 下低半没有蹦床映射）。
 phyaddr_t g_kernel_space_root_pa = 0;
@@ -48,7 +49,7 @@ phyaddr_t g_kernel_space_root_pa = 0;
 // 注：这两条声明放在匿名 namespace 之外 —— 匿名 namespace 会给名字内部链接，
 //     与 APs_bringup.cpp 的外部定义对不上（链接期未定义引用）。
 extern gs_complex_t** g_gs_by_apicid;
-extern uint32_t       g_gs_by_apicid_count;
+extern u32       g_gs_by_apicid_count;
 
 extern "C" void panic_trampoline(void);   // .panic_trampoline 段（低半恒等，0x80000）
 
@@ -59,22 +60,22 @@ vaddr_t   g_kernel_phyacc = 0;
 // 只信 rdmsr + 静态表，绝不读 GS。
 // 门闩在用户态出错时也可能被调用（此刻 GS 可能还是用户的），
 // 以及 panic 现场 GS 本身就可能被毁 —— 两条都要求这条路不碰 GS。
-bool lookup_pid_no_gs(uint32_t* out)
+bool lookup_pid_no_gs(u32* out)
 {
-    const uint32_t apic = query_x2apicid();
+    const u32 apic = query_x2apicid();
     if (g_gs_by_apicid == nullptr || apic >= g_gs_by_apicid_count) return false;
     gs_complex_t* cx = g_gs_by_apicid[apic];
     if (cx == nullptr) return false;
-    *out = (uint32_t)(cx->slots[PROCESSOR_ID_GS_INDEX] & 0xFFFFFFFFu);
+    *out = (u32)(cx->slots[PROCESSOR_ID_GS_INDEX] & 0xFFFFFFFFu);
     return true;
 }
 
 // 槽索引不能依赖 GS：GS 正是 panic 现场最可能被毁的东西。
 // x2APIC ID 走 rdmsr，是唯一可信来源；再由 g_gs_by_apicid 换 processor_id。
 // 表未就绪（APs_bringup 之前）才退回 GS —— 那时一定是内核上下文。
-uint32_t self_pid_robust()
+u32 self_pid_robust()
 {
-    uint32_t p = 0;
+    u32 p = 0;
     if (lookup_pid_no_gs(&p)) return p;
     return fast_get_processor_id();
 }
@@ -101,48 +102,48 @@ bool ctx_is_plausible(const x64_standard_context_v2* c)
     // 旁观核：确认停车 = 冻结本核的 PT 环。放在最前面，后面只剩写槽和 cli;hlt。
     // 用 pid 版本（不读 GS）：走到这里说明已 panic，GS 可能是坏的。
     __atomic_store_n(&g_panic_park_latched, 1, __ATOMIC_RELEASE);
-    uint32_t me = 0;
+    u32 me = 0;
     const bool have_me = lookup_pid_no_gs(&me);
     if (have_me) pt_blackbox_disable_pid(me);
     if (have_me && g_panic_slots != nullptr && me < g_panic_ncpu) {
         // 只给「还没挂过牌」的核贴 GATED。已经 HALTED 的核是败犬（它先挂牌
         // 再写遗言），若此刻被 NMI 打断，它仍应被记成「败犬中途而死」，
         // 而不是伪装成被门闩叫停的旁观核 —— 那是两种不同的证据。
-        const uint8_t prev = __atomic_load_n(&g_panic_slots[me].flags, __ATOMIC_ACQUIRE);
+        const u8 prev = __atomic_load_n(&g_panic_slots[me].flags, __ATOMIC_ACQUIRE);
         if (!(prev & PANIC_SLOT_HALTED))
             __atomic_fetch_or(&g_panic_slots[me].flags,
-                              (uint8_t)(PANIC_SLOT_HALTED | PANIC_SLOT_GATED),
+                              (u8)(PANIC_SLOT_HALTED | PANIC_SLOT_GATED),
                               __ATOMIC_ACQ_REL);
     }
     for (;;) asm volatile("cli; hlt");
 }
 
 // panic 打印：只走串口轮询（无锁、无后端、无日志环），CRLF 自己补。
-uint32_t cstr_len(const char* s, uint32_t cap)
+u32 cstr_len(const char* s, u32 cap)
 {
-    uint32_t n = 0;
+    u32 n = 0;
     while (n < cap && s[n] != '\0') ++n;
     return n;
 }
 void pp_puts(const char* s) { polling_puts(s, cstr_len(s, 4096)); }
 // 定长版本：槽里的 will 只有 512 字节，越界读会把相邻槽一起拖进串口。
-void pp_puts_n(const char* s, uint32_t cap) { polling_puts(s, cstr_len(s, cap)); }
+void pp_puts_n(const char* s, u32 cap) { polling_puts(s, cstr_len(s, cap)); }
 
 void pp_printf(const char* fmt, ...)
 {
     char buf[256];
     va_list ap;
     va_start(ap, fmt);
-    klog::vprintkv2(fmt, ap, buf, (uint32_t)sizeof(buf));
+    klog::vprintkv2(fmt, ap, buf, (u32)sizeof(buf));
     va_end(ap);
     pp_puts(buf);
 }
 
-void report_slots(uint32_t me)
+void report_slots(u32 me)
 {
-    for (uint32_t i = 0; i < g_panic_ncpu; ++i) {
+    for (u32 i = 0; i < g_panic_ncpu; ++i) {
         const panic_cpu_slot* s = &g_panic_slots[i];
-        const uint8_t f = __atomic_load_n(&s->flags, __ATOMIC_ACQUIRE);
+        const u8 f = __atomic_load_n(&s->flags, __ATOMIC_ACQUIRE);
         if (f == 0 && i != me) continue;
         if (f & PANIC_SLOT_FILLED) {
             // 有现场：打完整一行（nmi_latched 让「锁存生效」在串口上可观测）
@@ -156,7 +157,7 @@ void report_slots(uint32_t me)
                       (unsigned long long)s->ctx.cr2,
                       (unsigned long long)s->ctx.cr3);
             pp_puts("[panic]   will: ");
-            pp_puts_n(s->will, (uint32_t)sizeof(s->will));
+            pp_puts_n(s->will, (u32)sizeof(s->will));
             pp_puts("\r\n");
             if (s->call_pc != 0)
                 pp_printf("[panic]   call_pc=0x%llx call_rsp=0x%llx\r\n",
@@ -177,23 +178,23 @@ void report_slots(uint32_t me)
 // 否则自旋期间别的核会把 sleeper 唤醒、开始改调度器状态 —— 那正好和"冻结证据"
 // 的目的相反。实测败犬写完 512B 遗言只需 <10µs，5ms 已是 500 倍冗余；
 // 两段上限合计 10ms，仍稳稳落在 20ms 以内。
-constexpr uint32_t PANIC_WAIT_FILLED_US = 5000;   // 等败犬交遗言
-constexpr uint32_t PANIC_WAIT_HALTED_US = 5000;   // 等旁观核被停住（TCG 下 2ms 曾漏过 1/6）
+constexpr u32 PANIC_WAIT_FILLED_US = 5000;   // 等败犬交遗言
+constexpr u32 PANIC_WAIT_HALTED_US = 5000;   // 等旁观核被停住（TCG 下 2ms 曾漏过 1/6）
 
-uint32_t count_mask(uint8_t mask, uint32_t exclude)
+u32 count_mask(u8 mask, u32 exclude)
 {
-    uint32_t n = 0;
-    for (uint32_t i = 0; i < g_panic_ncpu; ++i) {
+    u32 n = 0;
+    for (u32 i = 0; i < g_panic_ncpu; ++i) {
         if (i == exclude) continue;
         if (__atomic_load_n(&g_panic_slots[i].flags, __ATOMIC_ACQUIRE) & mask) ++n;
     }
     return n;
 }
 
-void wait_mask(uint8_t mask, uint32_t want, uint32_t me, uint32_t budget_us)
+void wait_mask(u8 mask, u32 want, u32 me, u32 budget_us)
 {
     if (want == 0) return;
-    const uint64_t deadline = ktime::get_microsecond_stamp() + budget_us;
+    const u64 deadline = ktime::get_microsecond_stamp() + budget_us;
     while (count_mask(mask, me) < want &&
            ktime::get_microsecond_stamp() < deadline)
         asm volatile("pause");
@@ -214,11 +215,11 @@ void broadcast_nmi_allbutself()
 
 // 只报被门闩停住的旁观核（第二次点卯）。与第一次的"败犬遗言"分开打，
 // 免得同一条信息出现两遍。
-void report_gated(uint32_t me)
+void report_gated(u32 me)
 {
-    for (uint32_t i = 0; i < g_panic_ncpu; ++i) {
+    for (u32 i = 0; i < g_panic_ncpu; ++i) {
         if (i == me) continue;
-        const uint8_t f = __atomic_load_n(&g_panic_slots[i].flags, __ATOMIC_ACQUIRE);
+        const u8 f = __atomic_load_n(&g_panic_slots[i].flags, __ATOMIC_ACQUIRE);
         if (!(f & PANIC_SLOT_GATED)) continue;
         pp_printf("[panic] cpu=%u GATED (stopped by panic gate)\r\n", (unsigned)i);
     }
@@ -232,9 +233,9 @@ void report_gated(uint32_t me)
 // 这里不打印、不加锁、不 EOI —— 世界已死，任何副作用都可能踩到赢家的证据。
 extern "C" [[gnu::noinline]] void panic_gate()
 {
-    const uint32_t o = __atomic_load_n(&g_panic_owner, __ATOMIC_ACQUIRE);
+    const u32 o = __atomic_load_n(&g_panic_owner, __ATOMIC_ACQUIRE);
     if (o == 0) return;
-    uint32_t me = 0;
+    u32 me = 0;
     if (lookup_pid_no_gs(&me) && o == me + 1) return;   // 赢家自己不许被自己停掉
     park_self_slot();
 }
@@ -249,7 +250,7 @@ extern "C" [[noreturn]] void panic_nmi_park_fast()
     park_self_slot();
 }
 
-bool panic_slots_init(uint32_t ncpu)
+bool panic_slots_init(u32 ncpu)
 {
     if (g_panic_slots != nullptr) return true;
     if (ncpu == 0 || ncpu > MAX_PROCESSORS_COUNT) return false;
@@ -272,7 +273,7 @@ bool panic_slots_init(uint32_t ncpu)
 // vbase 由 panic.elf 从 bbs->panic_img_paddr_access_window 自指推导。
 // ============================================================================
 
-extern "C" void panic_v2_prepare(void* pkg_raw, uint64_t window_vbase)
+extern "C" void panic_v2_prepare(void* pkg_raw, u64 window_vbase)
 {
     auto* pkg = reinterpret_cast<init_to_kernel_header_v2*>(pkg_raw);
     if (pkg == nullptr || pkg->magic != INFO_PKG_V2_MAGIC) {
@@ -317,18 +318,18 @@ extern "C" [[noreturn]] void panic_v2(x64_standard_context_v2* ctx, const char* 
     // 两个值写进本核槽；全量内存转储之后可在 dump 里以 call_rsp 为起点
     // 回溯调用者栈。ctx 合法（异常/中断帧）时保持 0，现场看 ctx。
     const bool     call_frame = !ctx_is_plausible(ctx);
-    const uint64_t call_rbp   = (uint64_t)__builtin_frame_address(0);
-    const uint64_t call_pc    = call_frame ? (uint64_t)__builtin_return_address(0) : 0;
-    const uint64_t call_rsp   = call_frame ? (call_rbp + 8) : 0;
+    const u64 call_rbp   = (u64)__builtin_frame_address(0);
+    const u64 call_pc    = call_frame ? (u64)__builtin_return_address(0) : 0;
+    const u64 call_rsp   = call_frame ? (call_rbp + 8) : 0;
 
-    const uint32_t me = self_pid_robust();
+    const u32 me = self_pid_robust();
     if (g_panic_slots == nullptr || me >= g_panic_ncpu)
         park_forever();                        // 槽未就绪：不跳（跳过去也读不到）
 
     panic_cpu_slot* mine = &g_panic_slots[me];
 
     // ── 抢赢家：唯一真相源 ──
-    uint32_t expect = 0;
+    u32 expect = 0;
     const bool winner =
         __atomic_compare_exchange_n(&g_panic_owner, &expect, me + 1,
                                     false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
@@ -347,13 +348,13 @@ extern "C" [[noreturn]] void panic_v2(x64_standard_context_v2* ctx, const char* 
         if (ctx_is_plausible(ctx)) panic_frame(ctx, &mine->ctx);
         if (fmt) {
             va_list ap; va_start(ap, fmt);
-            klog::vprintkv2(fmt, ap, mine->will, (uint32_t)sizeof(mine->will));
+            klog::vprintkv2(fmt, ap, mine->will, (u32)sizeof(mine->will));
             va_end(ap);
         } else {
             mine->will[0] = '\0';
         }
         __atomic_store_n(&mine->flags,
-                         (uint8_t)(mine->flags | PANIC_SLOT_FILLED), __ATOMIC_RELEASE);
+                         (u8)(mine->flags | PANIC_SLOT_FILLED), __ATOMIC_RELEASE);
         park_forever();
     }
 
@@ -375,16 +376,16 @@ extern "C" [[noreturn]] void panic_v2(x64_standard_context_v2* ctx, const char* 
 
     if (fmt) {
         va_list ap; va_start(ap, fmt);
-        klog::vprintkv2(fmt, ap, bbs->will, (uint32_t)sizeof(bbs->will));
+        klog::vprintkv2(fmt, ap, bbs->will, (u32)sizeof(bbs->will));
         va_end(ap);
     } else {
         bbs->will[0] = '\0';
     }
-    for (uint32_t i = 0; i < sizeof(mine->will); ++i) mine->will[i] = bbs->will[i];
+    for (u32 i = 0; i < sizeof(mine->will); ++i) mine->will[i] = bbs->will[i];
     // 把"发动 panic 的那颗核"写进 bbs；panic_dump 原样搬进 note.executor_x2apic_id。
     bbs->whistle_blowser_x2apic_id = query_x2apicid();
     __atomic_store_n(&mine->flags,
-                     (uint8_t)(mine->flags | PANIC_SLOT_FILLED), __ATOMIC_RELEASE);
+                     (u8)(mine->flags | PANIC_SLOT_FILLED), __ATOMIC_RELEASE);
 
     // ── 世界是否已经被我们放出去？──
     // g_panic_aps_launched == false（EARLY_BOOT..APs_INFLIGHT）：其余核还停在
@@ -427,7 +428,7 @@ extern "C" [[noreturn]] void panic_v2(x64_standard_context_v2* ctx, const char* 
     //   边界。这里在「世界已经安静、尚未跳蹦床」的唯一窗口做一次 drain + commit，
     //   让卷上的 kshell_log_*.txt 带着崩溃前的尾巴。守卫条件在 backend 侧：
     //   任何核在日志/NVMe 路径上就跳过 —— 宁可少一段文本，不能丢转储。
-    uint64_t witness_bytes = 0;
+    u64 witness_bytes = 0;
     const bool witness_ok = rfs_log_panic_flush_best_effort(&witness_bytes);
     pp_printf("[panic] witness-log: %s bytes=%llu\r\n",
               witness_ok ? "committed" : "skipped",
@@ -440,24 +441,24 @@ extern "C" [[noreturn]] void panic_v2(x64_standard_context_v2* ctx, const char* 
     //   nested panic。跳之前强制把 CR3 切回 gKernelSpace（若已经在，无操作）。
     //   栈/代码都在高半，gKernelSpace 照常映射；bbs 已读完，不依赖旧 CR3。
     if (g_kernel_space_root_pa != 0) {
-        uint64_t cr3 = 0;
+        u64 cr3 = 0;
         asm volatile("mov %%cr3, %0" : "=r"(cr3));
         if ((cr3 & ~0xFFFull) != g_kernel_space_root_pa) {
             asm volatile("mov %0, %%cr3" ::"r"(g_kernel_space_root_pa) : "memory");
         }
     }
 
-    const uint64_t root  = bbs->panic_table_root;
-    const uint64_t entry = bbs->panic_img_entry_addr;
+    const u64 root  = bbs->panic_table_root;
+    const u64 entry = bbs->panic_img_entry_addr;
     if (root == 0 || entry == 0) park_forever();
 
     // ── 入口唯一参数（自指）：arg0 = bbs_pa + panic 物理窗 vbase ──
     //   窗口基址只能从 bbs 里读；panic.elf 拿到 arg0 后先解引用出 bbs，再从
     //   bbs->panic_img_paddr_access_window.vbase() 反推窗基址与 bbs_pa。
     //   bbs 页本身在窗里（init 用 window_covers 校验过），所以这个 VA 一定有映射。
-    const uint64_t bbs_va = g_bbs_pa + bbs->panic_img_paddr_access_window.vbase();
+    const u64 bbs_va = g_bbs_pa + bbs->panic_img_paddr_access_window.vbase();
 
-    const uint64_t tramp = reinterpret_cast<uint64_t>(&panic_trampoline);
+    const u64 tramp = reinterpret_cast<u64>(&panic_trampoline);
     // 入口只传 arg0：vbase 由 panic.elf 从 bbs 的窗口描述自指推导。
     asm volatile(
         "mov %0, %%rdi\n"

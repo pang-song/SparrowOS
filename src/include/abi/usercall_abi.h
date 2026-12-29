@@ -30,17 +30,17 @@
  * rax 编码（int 227 入口）：
  *     rax[63:0] = 完整调用号 nr（不携带 class 位）
  * 调用类型由本文件末尾的 rodata 调用类型表按 nr 索引绑定（每个 nr 唯一 class）；
- * 表项 uint8_t：bits[1:0]=class、bits[7:2] 保留全 0，未使用槽位填 3（RSVD）。
+ * 表项 u8：bits[1:0]=class、bits[7:2] 保留全 0，未使用槽位填 3（RSVD）。
  * 参数：SysV 六寄存器 rdi/rsi/rdx/rcx/r8/r9；返回：rax（非负 / -errno）。
  * ════════════════════════════════════════════════════════════════════════ */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 
 /* ── class 取值（direct_syscall_abi_draft.md §1.1；表项 bits[1:0]）── */
-inline constexpr uint64_t SPARROW_SC_FAST   = 0;   // 特权上下文有界快路径
-inline constexpr uint64_t SPARROW_SC_SHADOW = 1;   // 特权影子上下文（v0.0.0 暂不切）
-inline constexpr uint64_t SPARROW_SC_BLOCK  = 2;   // 直接调度器操作（exit / yield / sleep）
-inline constexpr uint64_t SPARROW_SC_RSVD   = 3;   // 保留 → -ENOSYS
+inline constexpr u64 SPARROW_SC_FAST   = 0;   // 特权上下文有界快路径
+inline constexpr u64 SPARROW_SC_SHADOW = 1;   // 特权影子上下文（v0.0.0 暂不切）
+inline constexpr u64 SPARROW_SC_BLOCK  = 2;   // 直接调度器操作（exit / yield / sleep）
+inline constexpr u64 SPARROW_SC_RSVD   = 3;   // 保留 → -ENOSYS
 
 /* ── 0.1 write（class 1 SHADOW，见
  *    Docs/SparrowOS_user_call/console_ring_0_1_draft.md）
@@ -48,20 +48,20 @@ inline constexpr uint64_t SPARROW_SC_RSVD   = 3;   // 保留 → -ENOSYS
  * 参数：rdi = fd（1=stdout / 2=stderr），rsi = 用户缓冲 VA，rdx = 字节数。
  * 返回：接受的字节数（可能 < rdx = short write）/ -EBADF / -EFAULT。
  * 编号沿用 Linux x86_64（1）。 */
-inline constexpr uint64_t LINUX_NR_WRITE    = 1;  // class 1 SHADOW
+inline constexpr u64 LINUX_NR_WRITE    = 1;  // class 1 SHADOW
 
 /* ── v0.0.0 调用号（已实现；编号沿用 Linux x86_64）── */
-inline constexpr uint64_t LINUX_NR_MMAP     = 9;  // class 1 SHADOW
-inline constexpr uint64_t LINUX_NR_MPROTECT = 10; // class 1 SHADOW（0.0.2 预留）
-inline constexpr uint64_t LINUX_NR_MUNMAP   = 11; // class 1 SHADOW
-inline constexpr uint64_t LINUX_NR_BRK      = 12; // class 1 SHADOW（0.0.2 预留）
-inline constexpr uint64_t LINUX_NR_NANOSLEEP = 35; // class 2 BLOCK
-inline constexpr uint64_t LINUX_NR_EXIT     = 60; // class 2 BLOCK
+inline constexpr u64 LINUX_NR_MMAP     = 9;  // class 1 SHADOW
+inline constexpr u64 LINUX_NR_MPROTECT = 10; // class 1 SHADOW（0.0.2 预留）
+inline constexpr u64 LINUX_NR_MUNMAP   = 11; // class 1 SHADOW
+inline constexpr u64 LINUX_NR_BRK      = 12; // class 1 SHADOW（0.0.2 预留）
+inline constexpr u64 LINUX_NR_NANOSLEEP = 35; // class 2 BLOCK
+inline constexpr u64 LINUX_NR_EXIT     = 60; // class 2 BLOCK
 /* ── 0.1 exit_group（class 2 BLOCK，见 console_ring_0_1_draft.md §8/§16）
  *
  * 单进程 / 单线程模型下与 exit(60) 语义相同：都复用 do_exit。
  * 编号沿用 Linux x86_64（231）；真实 musl 程序用它收尾。 */
-inline constexpr uint64_t LINUX_NR_EXIT_GROUP = 231; // class 2 BLOCK
+inline constexpr u64 LINUX_NR_EXIT_GROUP = 231; // class 2 BLOCK
 
 /* ── 0.1 thread_spawn（class 1 SHADOW，nr 0x1020，见
  *    Docs/SparrowOS_user_call/spawn_thread_process_draft.md §2/§3）
@@ -69,16 +69,16 @@ inline constexpr uint64_t LINUX_NR_EXIT_GROUP = 231; // class 2 BLOCK
  * 参数：rdi = const struct sparrow_thread_ctx*，rsi = flags。
  * 返回：新线程 tid（>0）/ -errno。
  * FPU 不在结构里：新线程首次触碰 FPU 由内核交付「架构复位态」（§4）。 */
-inline constexpr uint64_t SPARROW_NR_THREAD_SPAWN = 0x1020; // class 1 SHADOW
+inline constexpr u64 SPARROW_NR_THREAD_SPAWN = 0x1020; // class 1 SHADOW
 
-inline constexpr uint32_t SPARROW_SPAWN_DETACHED = 0x1u;
+inline constexpr u32 SPARROW_SPAWN_DETACHED = 0x1u;
 /* 0x2 = 入队后立刻启动：内核把新线程挂上目标核 ready_queue 之后，对那颗核补一发
  * 定向 resched IPI，让它从 idle/hlt 或长任务里立刻进调度器。
  * 缺省（0）= 只入队，等目标核下一个调度点认领 —— 与 0.1 之前的行为一致。
  * 与落点正交：线程仍发布到 launch_pid（mask==0 时 CPU0；mask!=0 时掩码内
  * 当前核或最低置位核），本标志只改"是否马上叫醒"。
  * 版本归属：patch 级增补（新 flag，既有语义不变）。 */
-inline constexpr uint32_t SPARROW_SPAWN_IMMEDIATE = 0x2u;
+inline constexpr u32 SPARROW_SPAWN_IMMEDIATE = 0x2u;
 
 /* ── futex 0.1（私有段，见 Docs/SparrowOS_user_call/futex_0_1_draft.md）──
  *
@@ -89,8 +89,8 @@ inline constexpr uint32_t SPARROW_SPAWN_IMMEDIATE = 0x2u;
  * futex_wake（class 1 SHADOW，nr 0x1003）：
  *   rdi = uaddr，rsi = n（~0ull = 全部）
  */
-inline constexpr uint64_t SPARROW_NR_FUTEX_WAIT = 0x1002;  // class 2 BLOCK
-inline constexpr uint64_t SPARROW_NR_FUTEX_WAKE = 0x1003;  // class 1 SHADOW
+inline constexpr u64 SPARROW_NR_FUTEX_WAIT = 0x1002;  // class 2 BLOCK
+inline constexpr u64 SPARROW_NR_FUTEX_WAKE = 0x1003;  // class 1 SHADOW
 
 /* 线程创建上下文。字段只追加不改；reserved 必须为 0。
  * rflags 不在 ABI：入口恒为 0x202。
@@ -100,18 +100,18 @@ inline constexpr uint64_t SPARROW_NR_FUTEX_WAKE = 0x1003;  // class 1 SHADOW
  *           leader 掩码）；高位出 [0, logical_processor_count) → -EINVAL。
  *           追加在末尾（偏移 168），字段只追加不改；reserved 仍必须为 0。 */
 struct sparrow_thread_ctx {
-    uint64_t rip;
-    uint64_t rsp;
-    uint64_t fs_base;
-    uint64_t gs_base;
-    uint64_t clear_child_tid;
-    uint64_t rax, rbx, rcx, rdx, rsi, rdi, rbp;
-    uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
-    uint32_t flags;
-    uint32_t reserved;
-    uint64_t cpu_mask;
+    u64 rip;
+    u64 rsp;
+    u64 fs_base;
+    u64 gs_base;
+    u64 clear_child_tid;
+    u64 rax, rbx, rcx, rdx, rsi, rdi, rbp;
+    u64 r8, r9, r10, r11, r12, r13, r14, r15;
+    u32 flags;
+    u32 reserved;
+    u64 cpu_mask;
 };
-static_assert(sizeof(sparrow_thread_ctx) == 22 * sizeof(uint64_t),
+static_assert(sizeof(sparrow_thread_ctx) == 22 * sizeof(u64),
               "sparrow_thread_ctx layout is ABI");
 static_assert(__builtin_offsetof(sparrow_thread_ctx, cpu_mask) == 168,
               "sparrow_thread_ctx.cpu_mask offset is ABI");
@@ -123,13 +123,13 @@ static_assert(__builtin_offsetof(sparrow_thread_ctx, cpu_mask) == 168,
  * 返回：0 / -EINVAL（code 不支持 / base 非规范）/ -EFAULT（GET_* 指针不可写）。
  * 编号沿用 Linux x86_64（158），但**只实现 FS/GS 四个 code**：
  * ARCH_SET_CPUID 明确不支持（-EINVAL），其余 code 一律 -EINVAL。 */
-inline constexpr uint64_t LINUX_NR_ARCH_PRCTL = 158; // class 0 FAST
+inline constexpr u64 LINUX_NR_ARCH_PRCTL = 158; // class 0 FAST
 
-inline constexpr uint64_t SPARROW_ARCH_SET_GS   = 0x1001;
-inline constexpr uint64_t SPARROW_ARCH_SET_FS   = 0x1002;
-inline constexpr uint64_t SPARROW_ARCH_GET_FS   = 0x1003;
-inline constexpr uint64_t SPARROW_ARCH_GET_GS   = 0x1004;
-inline constexpr uint64_t SPARROW_ARCH_SET_CPUID = 0x1011;  // 不支持 → -EINVAL
+inline constexpr u64 SPARROW_ARCH_SET_GS   = 0x1001;
+inline constexpr u64 SPARROW_ARCH_SET_FS   = 0x1002;
+inline constexpr u64 SPARROW_ARCH_GET_FS   = 0x1003;
+inline constexpr u64 SPARROW_ARCH_GET_GS   = 0x1004;
+inline constexpr u64 SPARROW_ARCH_SET_CPUID = 0x1011;  // 不支持 → -EINVAL
 
 /* ── v0.0.0.1 nanosleep（class 2 BLOCK，见
  *    Docs/SparrowOS_user_call/nanosleep_v0.0.0.1_draft.md）
@@ -138,78 +138,78 @@ inline constexpr uint64_t SPARROW_ARCH_SET_CPUID = 0x1011;  // 不支持 → -EI
  * 返回：0 = 睡满醒来；-EINVAL = 超上限。
  * 上限 1 小时：v0.0.0.1 的 deadline 直接加在 uint64 µs 上，只是防呆，
  * 不是 POSIX 语义的一部分。 */
-inline constexpr uint64_t SPARROW_NANOSLEEP_MAX_NS =
+inline constexpr u64 SPARROW_NANOSLEEP_MAX_NS =
     3600ull * 1000ull * 1000ull * 1000ull;
-inline constexpr uint64_t SPARROW_NS_PER_US = 1000ull;
+inline constexpr u64 SPARROW_NS_PER_US = 1000ull;
 
 /* ── errno（照抄 asm-generic/errno-base.h + errno.h）── */
-inline constexpr int64_t EINVAL_V      = 22;
-inline constexpr int64_t EFAULT_V      = 14;
-inline constexpr int64_t EBADF_V       = 9;
-inline constexpr int64_t EAGAIN_V      = 11;
-inline constexpr int64_t ENOMEM_V      = 12;
-inline constexpr int64_t EOPNOTSUPP_V  = 95;
-inline constexpr int64_t ENOSYS_V      = 38;
-inline constexpr int64_t ETIMEDOUT_V   = 110;
+inline constexpr i64 EINVAL_V      = 22;
+inline constexpr i64 EFAULT_V      = 14;
+inline constexpr i64 EBADF_V       = 9;
+inline constexpr i64 EAGAIN_V      = 11;
+inline constexpr i64 ENOMEM_V      = 12;
+inline constexpr i64 EOPNOTSUPP_V  = 95;
+inline constexpr i64 ENOSYS_V      = 38;
+inline constexpr i64 ETIMEDOUT_V   = 110;
 
 /* ── VFS errno（0.2.0 冻结，见 vfs_0_2_0_tmpfs_struct_draft.md §5.1/§5.2）
  *
  * 数值 = Linux x86_64 原值；进程返回值仍是「负数 = -errno」，
  * 用户侧按 -ret 取本表比对。新增调用只允许在末尾追加，不复用已有数值。 */
-inline constexpr int64_t EPERM_V        = 1;
-inline constexpr int64_t ENOENT_V       = 2;
-inline constexpr int64_t EINTR_V        = 4;
-inline constexpr int64_t EIO_V          = 5;
-inline constexpr int64_t ENXIO_V        = 6;
-inline constexpr int64_t ENOEXEC_V      = 8;
-inline constexpr int64_t EACCES_V       = 13;
-inline constexpr int64_t EBUSY_V        = 16;
-inline constexpr int64_t EEXIST_V       = 17;
-inline constexpr int64_t EXDEV_V        = 18;
-inline constexpr int64_t ENODEV_V       = 19;
-inline constexpr int64_t ENOTDIR_V      = 20;
-inline constexpr int64_t EISDIR_V       = 21;
-inline constexpr int64_t ENFILE_V       = 23;
-inline constexpr int64_t EMFILE_V       = 24;
-inline constexpr int64_t ENOTTY_V       = 25;
-inline constexpr int64_t EFBIG_V        = 27;
-inline constexpr int64_t ENOSPC_V       = 28;
-inline constexpr int64_t EROFS_V        = 30;
-inline constexpr int64_t EMLINK_V       = 31;
-inline constexpr int64_t EPIPE_V        = 32;
-inline constexpr int64_t ERANGE_V       = 34;
-inline constexpr int64_t ENAMETOOLONG_V = 36;
-inline constexpr int64_t ENOTEMPTY_V    = 39;
-inline constexpr int64_t ELOOP_V        = 40;
-inline constexpr int64_t EOVERFLOW_V    = 75;
+inline constexpr i64 EPERM_V        = 1;
+inline constexpr i64 ENOENT_V       = 2;
+inline constexpr i64 EINTR_V        = 4;
+inline constexpr i64 EIO_V          = 5;
+inline constexpr i64 ENXIO_V        = 6;
+inline constexpr i64 ENOEXEC_V      = 8;
+inline constexpr i64 EACCES_V       = 13;
+inline constexpr i64 EBUSY_V        = 16;
+inline constexpr i64 EEXIST_V       = 17;
+inline constexpr i64 EXDEV_V        = 18;
+inline constexpr i64 ENODEV_V       = 19;
+inline constexpr i64 ENOTDIR_V      = 20;
+inline constexpr i64 EISDIR_V       = 21;
+inline constexpr i64 ENFILE_V       = 23;
+inline constexpr i64 EMFILE_V       = 24;
+inline constexpr i64 ENOTTY_V       = 25;
+inline constexpr i64 EFBIG_V        = 27;
+inline constexpr i64 ENOSPC_V       = 28;
+inline constexpr i64 EROFS_V        = 30;
+inline constexpr i64 EMLINK_V       = 31;
+inline constexpr i64 EPIPE_V        = 32;
+inline constexpr i64 ERANGE_V       = 34;
+inline constexpr i64 ENAMETOOLONG_V = 36;
+inline constexpr i64 ENOTEMPTY_V    = 39;
+inline constexpr i64 ELOOP_V        = 40;
+inline constexpr i64 EOVERFLOW_V    = 75;
 
 /* ── mmap 用户态常量（Linux 值）── */
-inline constexpr uint64_t USER_PROT_NONE  = 0x0;
-inline constexpr uint64_t USER_PROT_READ  = 0x1;
-inline constexpr uint64_t USER_PROT_WRITE = 0x2;
-inline constexpr uint64_t USER_PROT_EXEC  = 0x4;
+inline constexpr u64 USER_PROT_NONE  = 0x0;
+inline constexpr u64 USER_PROT_READ  = 0x1;
+inline constexpr u64 USER_PROT_WRITE = 0x2;
+inline constexpr u64 USER_PROT_EXEC  = 0x4;
 
-inline constexpr uint64_t USER_MAP_SHARED    = 0x01;
-inline constexpr uint64_t USER_MAP_PRIVATE   = 0x02;
-inline constexpr uint64_t USER_MAP_FIXED     = 0x10;
-inline constexpr uint64_t USER_MAP_ANONYMOUS = 0x20;
+inline constexpr u64 USER_MAP_SHARED    = 0x01;
+inline constexpr u64 USER_MAP_PRIVATE   = 0x02;
+inline constexpr u64 USER_MAP_FIXED     = 0x10;
+inline constexpr u64 USER_MAP_ANONYMOUS = 0x20;
 /* 0.2.2.5 兼容增补（Linux 值 0x4000）：无 overcommit 记账，接受但无实际操作。 */
-inline constexpr uint64_t USER_MAP_NORESERVE = 0x4000;
+inline constexpr u64 USER_MAP_NORESERVE = 0x4000;
 
 /* ── msync flags（Linux 值，0.2.2.5 S3）── */
-inline constexpr uint64_t MS_ASYNC      = 1;
-inline constexpr uint64_t MS_INVALIDATE = 2;
-inline constexpr uint64_t MS_SYNC       = 4;
+inline constexpr u64 MS_ASYNC      = 1;
+inline constexpr u64 MS_INVALIDATE = 2;
+inline constexpr u64 MS_SYNC       = 4;
 
 /* ── 块设备 ioctl 白名单命令（Linux x86_64 值，0.2.2.5 D0-3）──
  * BLKSSZGET    = _IO(0x12,104)          = 0x1268 -> int lbs
  * BLKGETSIZE64 = _IOR(0x12,114,size_t)  = 0x80081272 -> uint64 capacity_bytes */
-inline constexpr uint32_t BLKSSZGET    = 0x1268u;
-inline constexpr uint32_t BLKGETSIZE64 = 0x80081272u;
+inline constexpr u32 BLKSSZGET    = 0x1268u;
+inline constexpr u32 BLKGETSIZE64 = 0x80081272u;
 
 /* ── 基本页大小（v0.0.0 只用 4K）── */
-inline constexpr uint64_t SPARROW_PAGE_SIZE = 4096ULL;
-inline constexpr uint64_t SPARROW_PAGE_MASK = SPARROW_PAGE_SIZE - 1;
+inline constexpr u64 SPARROW_PAGE_SIZE = 4096ULL;
+inline constexpr u64 SPARROW_PAGE_MASK = SPARROW_PAGE_SIZE - 1;
 
 /* ── 编码后的入口 rax（用户 shim 直接用）── */
 
@@ -232,8 +232,8 @@ inline constexpr uint64_t SPARROW_PAGE_MASK = SPARROW_PAGE_SIZE - 1;
 /* ── 时间戳：与 Linux x86_64 struct timespec 同布局（两个有符号 64 位）──
  * 只在 st_atim/st_mtim/st_ctim 里出现；秒/纳秒都按用户可见字节布局冻结。 */
 struct sparrow_timespec {
-    int64_t tv_sec;
-    int64_t tv_nsec;
+    i64 tv_sec;
+    i64 tv_nsec;
 };
 static_assert(sizeof(sparrow_timespec) == 16, "sparrow_timespec layout is ABI");
 
@@ -242,21 +242,21 @@ static_assert(sizeof(sparrow_timespec) == 16, "sparrow_timespec layout is ABI");
  * 字段顺序/宽度/__pad0/__unused 全部与 glibc x86_64 对齐，
  * 布局改动按 uabi_versioning_draft.md §1 属破坏性变更。 */
 struct sparrow_stat {
-    uint64_t          st_dev;
-    uint64_t          st_ino;
-    uint64_t          st_nlink;
-    uint32_t          st_mode;
-    uint32_t          st_uid;
-    uint32_t          st_gid;
-    uint32_t          __pad0;
-    uint64_t          st_rdev;
-    int64_t           st_size;
-    int64_t           st_blksize;
-    int64_t           st_blocks;
+    u64          st_dev;
+    u64          st_ino;
+    u64          st_nlink;
+    u32          st_mode;
+    u32          st_uid;
+    u32          st_gid;
+    u32          __pad0;
+    u64          st_rdev;
+    i64           st_size;
+    i64           st_blksize;
+    i64           st_blocks;
     sparrow_timespec  st_atim;
     sparrow_timespec  st_mtim;
     sparrow_timespec  st_ctim;
-    int64_t           __unused[3];
+    i64           __unused[3];
 };
 static_assert(sizeof(sparrow_stat) == 144, "sparrow_stat layout is ABI");
 static_assert(SPARROW_ABI_OFFSETOF(sparrow_stat, st_dev)     == 0,   "st_dev 偏移漂移");
@@ -277,20 +277,20 @@ static_assert(SPARROW_ABI_OFFSETOF(sparrow_stat, st_ctim)    == 104, "st_ctim �
  * f_fsid 是两个 int32（__fsid_t），不是单个 64 位值——即使内核把 s_dev
  * 直接塞进去，用户侧仍按两个 int32 读，布局不得改成 int64。 */
 struct sparrow_statfs {
-    int64_t  f_type;
-    int64_t  f_bsize;
-    uint64_t f_blocks;
-    uint64_t f_bfree;
-    uint64_t f_bavail;
-    uint64_t f_files;
-    uint64_t f_ffree;
+    i64  f_type;
+    i64  f_bsize;
+    u64 f_blocks;
+    u64 f_bfree;
+    u64 f_bavail;
+    u64 f_files;
+    u64 f_ffree;
     struct {
-        int32_t val[2];
+        i32 val[2];
     }        f_fsid;
-    int64_t  f_namelen;
-    int64_t  f_frsize;
-    int64_t  f_flags;
-    int64_t  f_spare[4];
+    i64  f_namelen;
+    i64  f_frsize;
+    i64  f_flags;
+    i64  f_spare[4];
 };
 static_assert(sizeof(sparrow_statfs) == 120, "sparrow_statfs layout is ABI");
 static_assert(SPARROW_ABI_OFFSETOF(sparrow_statfs, f_type)    == 0,  "f_type 偏移漂移");
@@ -312,10 +312,10 @@ static_assert(SPARROW_ABI_OFFSETOF(sparrow_statfs, f_spare)   == 88, "f_spare �
  * 绝不按 sizeof(sparrow_linux_dirent64) 只搬 24 字节。
  * 名字不保证 NUL 结尾，读名字请用 d_reclen 算长度。 */
 struct sparrow_linux_dirent64 {
-    uint64_t d_ino;
-    int64_t  d_off;
-    uint16_t d_reclen;
-    uint8_t  d_type;
+    u64 d_ino;
+    i64  d_off;
+    u16 d_reclen;
+    u8  d_type;
     char     d_name[1];
 };
 static_assert(SPARROW_ABI_OFFSETOF(sparrow_linux_dirent64, d_name) == 19,
@@ -324,98 +324,98 @@ static_assert(sizeof(sparrow_linux_dirent64) == 24,
               "sparrow_linux_dirent64 头 19 B + 对齐到 24 B（软尾数组只占位）");
 
 /* ── 文件类型 / 权限位（Linux x86_64 原值）── */
-inline constexpr uint32_t S_IFMT   = 0170000;
-inline constexpr uint32_t S_IFSOCK = 0140000;
-inline constexpr uint32_t S_IFLNK  = 0120000;
-inline constexpr uint32_t S_IFREG  = 0100000;
-inline constexpr uint32_t S_IFBLK  = 0060000;
-inline constexpr uint32_t S_IFDIR  = 0040000;
-inline constexpr uint32_t S_IFCHR  = 0020000;
-inline constexpr uint32_t S_IFIFO  = 0010000;
+inline constexpr u32 S_IFMT   = 0170000;
+inline constexpr u32 S_IFSOCK = 0140000;
+inline constexpr u32 S_IFLNK  = 0120000;
+inline constexpr u32 S_IFREG  = 0100000;
+inline constexpr u32 S_IFBLK  = 0060000;
+inline constexpr u32 S_IFDIR  = 0040000;
+inline constexpr u32 S_IFCHR  = 0020000;
+inline constexpr u32 S_IFIFO  = 0010000;
 
-inline constexpr uint32_t S_ISUID = 0004000;
-inline constexpr uint32_t S_ISGID = 0002000;
-inline constexpr uint32_t S_ISVTX = 0001000;
+inline constexpr u32 S_ISUID = 0004000;
+inline constexpr u32 S_ISGID = 0002000;
+inline constexpr u32 S_ISVTX = 0001000;
 
-inline constexpr uint32_t S_IRWXU = 00700;
-inline constexpr uint32_t S_IRUSR = 00400;
-inline constexpr uint32_t S_IWUSR = 00200;
-inline constexpr uint32_t S_IXUSR = 00100;
+inline constexpr u32 S_IRWXU = 00700;
+inline constexpr u32 S_IRUSR = 00400;
+inline constexpr u32 S_IWUSR = 00200;
+inline constexpr u32 S_IXUSR = 00100;
 
-inline constexpr uint32_t S_IRWXG = 00070;
-inline constexpr uint32_t S_IRGRP = 00040;
-inline constexpr uint32_t S_IWGRP = 00020;
-inline constexpr uint32_t S_IXGRP = 00010;
+inline constexpr u32 S_IRWXG = 00070;
+inline constexpr u32 S_IRGRP = 00040;
+inline constexpr u32 S_IWGRP = 00020;
+inline constexpr u32 S_IXGRP = 00010;
 
-inline constexpr uint32_t S_IRWXO = 00007;
-inline constexpr uint32_t S_IROTH = 00004;
-inline constexpr uint32_t S_IWOTH = 00002;
-inline constexpr uint32_t S_IXOTH = 00001;
+inline constexpr u32 S_IRWXO = 00007;
+inline constexpr u32 S_IROTH = 00004;
+inline constexpr u32 S_IWOTH = 00002;
+inline constexpr u32 S_IXOTH = 00001;
 
 /* 类型判据只加 VFS 真会用到的几个（0.2.0 的 openat/getdents64/link 判定 +
  * 0.2.2.5 的 S_IFBLK 打开/mmap 判定）；不做 S_ISCHR 这类无调用接口投资。 */
-inline constexpr bool SPARROW_S_ISDIR(uint32_t mode) { return (mode & S_IFMT) == S_IFDIR; }
-inline constexpr bool SPARROW_S_ISREG(uint32_t mode) { return (mode & S_IFMT) == S_IFREG; }
-inline constexpr bool SPARROW_S_ISLNK(uint32_t mode) { return (mode & S_IFMT) == S_IFLNK; }
+inline constexpr bool SPARROW_S_ISDIR(u32 mode) { return (mode & S_IFMT) == S_IFDIR; }
+inline constexpr bool SPARROW_S_ISREG(u32 mode) { return (mode & S_IFMT) == S_IFREG; }
+inline constexpr bool SPARROW_S_ISLNK(u32 mode) { return (mode & S_IFMT) == S_IFLNK; }
 /* 0.2.2.5：S_IFBLK 节点/打开/mmap 判定辅助（不新增 syscall）。 */
-inline constexpr bool SPARROW_S_ISBLK(uint32_t mode) { return (mode & S_IFMT) == S_IFBLK; }
+inline constexpr bool SPARROW_S_ISBLK(u32 mode) { return (mode & S_IFMT) == S_IFBLK; }
 
 /* ── openat flags（Linux x86_64 原值；白名单见 struct 草案 §5.2）──
  * 0.2.0 支持 O_RDONLY/O_WRONLY/O_RDWR/O_CREAT/O_EXCL/O_TRUNC/O_APPEND/
  * O_DIRECTORY/O_NOFOLLOW/O_CLOEXEC；其余（O_TMPFILE/O_DIRECT/O_PATH）要能
  * **认得出来并给 -EOPNOTSUPP**，所以值也必须稳在 ABI 里。 */
-inline constexpr uint32_t O_ACCMODE   = 0003;      /* 0x3 */
-inline constexpr uint32_t O_RDONLY    = 0000;      /* 0x0 */
-inline constexpr uint32_t O_WRONLY    = 0001;      /* 0x1 */
-inline constexpr uint32_t O_RDWR      = 0002;      /* 0x2 */
-inline constexpr uint32_t O_CREAT     = 00100;     /* 0x40 */
-inline constexpr uint32_t O_EXCL      = 00200;     /* 0x80 */
-inline constexpr uint32_t O_NOCTTY    = 00400;     /* 0x100 */
-inline constexpr uint32_t O_TRUNC     = 01000;     /* 0x200 */
-inline constexpr uint32_t O_APPEND    = 02000;     /* 0x400 */
-inline constexpr uint32_t O_NONBLOCK  = 04000;     /* 0x800 */
-inline constexpr uint32_t O_DIRECT    = 040000;    /* 0x4000（0.2.0 不实现）*/
-inline constexpr uint32_t O_DIRECTORY = 0200000;   /* 0x10000 */
-inline constexpr uint32_t O_NOFOLLOW  = 0400000;   /* 0x20000 */
-inline constexpr uint32_t O_CLOEXEC   = 02000000;  /* 0x80000 */
-inline constexpr uint32_t O_PATH      = 010000000; /* 0x200000（0.2.0 不实现）*/
+inline constexpr u32 O_ACCMODE   = 0003;      /* 0x3 */
+inline constexpr u32 O_RDONLY    = 0000;      /* 0x0 */
+inline constexpr u32 O_WRONLY    = 0001;      /* 0x1 */
+inline constexpr u32 O_RDWR      = 0002;      /* 0x2 */
+inline constexpr u32 O_CREAT     = 00100;     /* 0x40 */
+inline constexpr u32 O_EXCL      = 00200;     /* 0x80 */
+inline constexpr u32 O_NOCTTY    = 00400;     /* 0x100 */
+inline constexpr u32 O_TRUNC     = 01000;     /* 0x200 */
+inline constexpr u32 O_APPEND    = 02000;     /* 0x400 */
+inline constexpr u32 O_NONBLOCK  = 04000;     /* 0x800 */
+inline constexpr u32 O_DIRECT    = 040000;    /* 0x4000（0.2.0 不实现）*/
+inline constexpr u32 O_DIRECTORY = 0200000;   /* 0x10000 */
+inline constexpr u32 O_NOFOLLOW  = 0400000;   /* 0x20000 */
+inline constexpr u32 O_CLOEXEC   = 02000000;  /* 0x80000 */
+inline constexpr u32 O_PATH      = 010000000; /* 0x200000（0.2.0 不实现）*/
 /* __O_TMPFILE = 0x400000；O_TMPFILE = __O_TMPFILE | O_DIRECTORY */
-inline constexpr uint32_t O_TMPFILE   = 020200000; /* 0x410000（0.2.0 不实现）*/
+inline constexpr u32 O_TMPFILE   = 020200000; /* 0x410000（0.2.0 不实现）*/
 
 /* ── *at 家族（openat / newfstatat / unlinkat 等）── */
-inline constexpr int64_t  AT_FDCWD            = -100;   /* 相对 cwd 的哨兵 */
-inline constexpr uint32_t AT_SYMLINK_NOFOLLOW = 0x100;
-inline constexpr uint32_t AT_REMOVEDIR        = 0x200;
-inline constexpr uint32_t AT_NO_AUTOMOUNT     = 0x800;
-inline constexpr uint32_t AT_EMPTY_PATH       = 0x1000;
+inline constexpr i64  AT_FDCWD            = -100;   /* 相对 cwd 的哨兵 */
+inline constexpr u32 AT_SYMLINK_NOFOLLOW = 0x100;
+inline constexpr u32 AT_REMOVEDIR        = 0x200;
+inline constexpr u32 AT_NO_AUTOMOUNT     = 0x800;
+inline constexpr u32 AT_EMPTY_PATH       = 0x1000;
 
 /* ── rename 的 flags：0.2.0 只支持 0 与 RENAME_NOREPLACE ── */
-inline constexpr uint32_t RENAME_NOREPLACE = 1;
-inline constexpr uint32_t RENAME_EXCHANGE  = 2;
-inline constexpr uint32_t RENAME_WHITEOUT  = 4;
+inline constexpr u32 RENAME_NOREPLACE = 1;
+inline constexpr u32 RENAME_EXCHANGE  = 2;
+inline constexpr u32 RENAME_WHITEOUT  = 4;
 
 /* ── fallocate 的 mode：0.2.0 只支持 0 / KEEP_SIZE / PUNCH_HOLE|KEEP_SIZE ── */
-inline constexpr uint32_t FALLOC_FL_KEEP_SIZE      = 1;
-inline constexpr uint32_t FALLOC_FL_PUNCH_HOLE     = 2;
-inline constexpr uint32_t FALLOC_FL_COLLAPSE_RANGE = 8;
-inline constexpr uint32_t FALLOC_FL_ZERO_RANGE     = 0x10;
-inline constexpr uint32_t FALLOC_FL_INSERT_RANGE   = 0x20;
+inline constexpr u32 FALLOC_FL_KEEP_SIZE      = 1;
+inline constexpr u32 FALLOC_FL_PUNCH_HOLE     = 2;
+inline constexpr u32 FALLOC_FL_COLLAPSE_RANGE = 8;
+inline constexpr u32 FALLOC_FL_ZERO_RANGE     = 0x10;
+inline constexpr u32 FALLOC_FL_INSERT_RANGE   = 0x20;
 
 /* ── lseek 的 whence ── */
-inline constexpr int32_t SEEK_SET = 0;
-inline constexpr int32_t SEEK_CUR = 1;
-inline constexpr int32_t SEEK_END = 2;
+inline constexpr i32 SEEK_SET = 0;
+inline constexpr i32 SEEK_CUR = 1;
+inline constexpr i32 SEEK_END = 2;
 
 /* ── getdents64 的 d_type（= i_mode >> 12；未识别类型给 DT_UNKNOWN）──
  * 注意 DT_* 与 S_IF* 数值不同：DT_* 是「去掉 0 高位的类型号」。 */
-inline constexpr uint8_t DT_UNKNOWN = 0;
-inline constexpr uint8_t DT_FIFO    = 1;
-inline constexpr uint8_t DT_CHR     = 2;
-inline constexpr uint8_t DT_DIR     = 4;
-inline constexpr uint8_t DT_BLK     = 6;
-inline constexpr uint8_t DT_REG     = 8;
-inline constexpr uint8_t DT_LNK     = 10;
-inline constexpr uint8_t DT_SOCK    = 12;
+inline constexpr u8 DT_UNKNOWN = 0;
+inline constexpr u8 DT_FIFO    = 1;
+inline constexpr u8 DT_CHR     = 2;
+inline constexpr u8 DT_DIR     = 4;
+inline constexpr u8 DT_BLK     = 6;
+inline constexpr u8 DT_REG     = 8;
+inline constexpr u8 DT_LNK     = 10;
+inline constexpr u8 DT_SOCK    = 12;
 
 /* ════════════════════════════════════════════════════════════════════════
  * 0.2.0.1 VFS syscall 号（六个最小接线；全部 class 1 SHADOW）
@@ -431,27 +431,27 @@ inline constexpr uint8_t DT_SOCK    = 12;
  * ════════════════════════════════════════════════════════════════════════ */
 
 /* read(fd, buf, len)：rdi=fd(>=3), rsi=用户 buf VA, rdx=len。 */
-inline constexpr uint64_t LINUX_NR_READ   = 0;    // class 1 SHADOW
+inline constexpr u64 LINUX_NR_READ   = 0;    // class 1 SHADOW
 /* close(fd)：rdi=fd(>=3)。 */
-inline constexpr uint64_t LINUX_NR_CLOSE  = 3;    // class 1 SHADOW
+inline constexpr u64 LINUX_NR_CLOSE  = 3;    // class 1 SHADOW
 /* fstat(fd, statbuf)：rdi=fd(>=3), rsi=用户 sparrow_stat*。 */
-inline constexpr uint64_t LINUX_NR_FSTAT  = 5;    // class 1 SHADOW
+inline constexpr u64 LINUX_NR_FSTAT  = 5;    // class 1 SHADOW
 /* lseek(fd, off, whence)：rdi=fd(>=3), rsi=off(int64 有符号), rdx=whence。 */
-inline constexpr uint64_t LINUX_NR_LSEEK  = 8;    // class 1 SHADOW
+inline constexpr u64 LINUX_NR_LSEEK  = 8;    // class 1 SHADOW
 /* openat(dirfd, path, flags, mode)：rdi=dirfd(只认 AT_FDCWD),
  * rsi=用户路径 VA（绝对路径）, rdx=flags, rcx=mode。 */
-inline constexpr uint64_t LINUX_NR_OPENAT = 257;  // class 1 SHADOW
+inline constexpr u64 LINUX_NR_OPENAT = 257;  // class 1 SHADOW
 /* ioctl(fd, cmd, arg)：rdi=fd(>=3), rsi=cmd(低 32 位), rdx=arg（用户指针）。
  * 0.2.2.5 接线（S3）：class 1 SHADOW（VFS/块设备可能睡眠）。
  * 白名单命令只由具体后端 f_op->ioctl 判定；未知/无回调 -> -ENOTTY。 */
-inline constexpr uint64_t LINUX_NR_IOCTL  = 16;   // class 1 SHADOW
+inline constexpr u64 LINUX_NR_IOCTL  = 16;   // class 1 SHADOW
 
 
 /* ── 0.2.0.x D-1：进程 cwd（class 1 SHADOW；只追加、不复用）──
  * chdir(path)  ：rdi=用户路径 VA（绝对或相对 cwd）。
  * getcwd(buf, size)：rdi=用户 buf VA, rsi=size；成功返回含 NUL 的字节数。 */
-inline constexpr uint64_t LINUX_NR_CHDIR  = 80;   // class 1 SHADOW
-inline constexpr uint64_t LINUX_NR_GETCWD = 79;   // class 1 SHADOW
+inline constexpr u64 LINUX_NR_CHDIR  = 80;   // class 1 SHADOW
+inline constexpr u64 LINUX_NR_GETCWD = 79;   // class 1 SHADOW
 
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -475,44 +475,44 @@ inline constexpr uint64_t LINUX_NR_GETCWD = 79;   // class 1 SHADOW
 
 /* read/write 的偏移版（不推进 f_pos）：rdi=fd(>=3), rsi=用户 buf VA,
  * rdx=count, rcx=off(int64, 有符号；负 → -EINVAL)。 */
-inline constexpr uint64_t LINUX_NR_PREAD      = 17;   // class 1 SHADOW
-inline constexpr uint64_t LINUX_NR_PWRITE     = 18;   // class 1 SHADOW
+inline constexpr u64 LINUX_NR_PREAD      = 17;   // class 1 SHADOW
+inline constexpr u64 LINUX_NR_PWRITE     = 18;   // class 1 SHADOW
 /* fsync(fd)：rdi=fd(>=3)；tmpfs 恒 0。 */
-inline constexpr uint64_t LINUX_NR_FSYNC      = 74;   // class 1 SHADOW
+inline constexpr u64 LINUX_NR_FSYNC      = 74;   // class 1 SHADOW
 /* msync(addr, length, flags)：rdi=addr, rsi=length, rdx=flags。
  * 0.2.2.5 新增（S3）：class 1 SHADOW（回写要等块 I/O，必须 IF=1 线程态；
  * 覆盖旧版 BLOCK 建议，见 vfs_0.2.2.5_bdev_inode_draft.md §0.4）。 */
-inline constexpr uint64_t LINUX_NR_MSYNC      = 26;   // class 1 SHADOW
+inline constexpr u64 LINUX_NR_MSYNC      = 26;   // class 1 SHADOW
 /* truncate(path, len)：rdi=用户路径 VA, rsi=新长度。 */
-inline constexpr uint64_t LINUX_NR_TRUNCATE   = 76;   // class 1 SHADOW
+inline constexpr u64 LINUX_NR_TRUNCATE   = 76;   // class 1 SHADOW
 /* ftruncate(fd, len)：rdi=fd(>=3), rsi=新长度。 */
-inline constexpr uint64_t LINUX_NR_FTRUNCATE  = 77;   // class 1 SHADOW
+inline constexpr u64 LINUX_NR_FTRUNCATE  = 77;   // class 1 SHADOW
 /* rename(oldpath, newpath)：rdi=老路径 VA, rsi=新路径 VA。 */
-inline constexpr uint64_t LINUX_NR_RENAME     = 82;   // class 1 SHADOW
+inline constexpr u64 LINUX_NR_RENAME     = 82;   // class 1 SHADOW
 /* mkdir(path, mode)：rdi=用户路径 VA, rsi=mode（不判权限）。 */
 /* mknod(path, mode, dev)：rdi=用户路径 VA, rsi=mode, rdx=dev（32-bit
  * new_encode_dev 风格；超 32 位 -EINVAL）。0.2.2.5 接线（S3），class 1
  * SHADOW（open 时按 i_rdev 解析 bdev inode，VFS 路径可睡眠）。 */
-inline constexpr uint64_t LINUX_NR_MKDIR      = 83;   // class 1 SHADOW
-inline constexpr uint64_t LINUX_NR_MKNOD      = 133;  // class 1 SHADOW
+inline constexpr u64 LINUX_NR_MKDIR      = 83;   // class 1 SHADOW
+inline constexpr u64 LINUX_NR_MKNOD      = 133;  // class 1 SHADOW
 /* rmdir(path)：rdi=用户路径 VA。 */
-inline constexpr uint64_t LINUX_NR_RMDIR      = 84;   // class 1 SHADOW
+inline constexpr u64 LINUX_NR_RMDIR      = 84;   // class 1 SHADOW
 /* link(oldpath, newpath)：rdi=老路径 VA, rsi=新路径 VA。 */
-inline constexpr uint64_t LINUX_NR_LINK       = 86;   // class 1 SHADOW
+inline constexpr u64 LINUX_NR_LINK       = 86;   // class 1 SHADOW
 /* unlink(path)：rdi=用户路径 VA。 */
-inline constexpr uint64_t LINUX_NR_UNLINK     = 87;   // class 1 SHADOW
+inline constexpr u64 LINUX_NR_UNLINK     = 87;   // class 1 SHADOW
 /* symlink(target, linkpath)：rdi=目标串 VA, rsi=链接路径 VA（顺序同 Linux）。 */
-inline constexpr uint64_t LINUX_NR_SYMLINK    = 88;   // class 1 SHADOW
+inline constexpr u64 LINUX_NR_SYMLINK    = 88;   // class 1 SHADOW
 /* readlink(path, buf, bufsiz)：rdi=路径 VA, rsi=用户 buf VA, rdx=bufsiz；
  * 返回目标字节数（不追加 NUL）。 */
-inline constexpr uint64_t LINUX_NR_READLINK   = 89;   // class 1 SHADOW
+inline constexpr u64 LINUX_NR_READLINK   = 89;   // class 1 SHADOW
 /* statfs(path, buf)：rdi=用户路径 VA, rsi=用户 sparrow_statfs*。 */
-inline constexpr uint64_t LINUX_NR_STATFS     = 137;  // class 1 SHADOW
+inline constexpr u64 LINUX_NR_STATFS     = 137;  // class 1 SHADOW
 /* getdents64(fd, buf, count)：rdi=fd(>=3), rsi=用户 buf VA, rdx=count；
  * 返回写入字节数。 */
-inline constexpr uint64_t LINUX_NR_GETDENTS64 = 217;  // class 1 SHADOW
+inline constexpr u64 LINUX_NR_GETDENTS64 = 217;  // class 1 SHADOW
 /* fallocate(fd, mode, off, len)：rdi=fd(>=3), rsi=mode, rdx=off, rcx=len。 */
-inline constexpr uint64_t LINUX_NR_FALLOCATE  = 285;  // class 1 SHADOW
+inline constexpr u64 LINUX_NR_FALLOCATE  = 285;  // class 1 SHADOW
 /* newfstatat(dirfd, path, buf, flags)：rdi=dirfd(AT_FDCWD 或有效 fd),
  * rsi=用户路径 VA, rdx=用户 sparrow_stat*, rcx=flags（白名单见 D-f）。 */
-inline constexpr uint64_t LINUX_NR_NEWFSTATAT = 262;  // class 1 SHADOW
+inline constexpr u64 LINUX_NR_NEWFSTATAT = 262;  // class 1 SHADOW

@@ -45,7 +45,7 @@
  *     （「先备后用」；释放类不可逆的路径除外，逐条注明）。
  */
 
-#include <stdint.h>
+#include "abi/base_types.h"
 #include <stddef.h>
 #include <new>          /* placement new：主树节点就地构造 */
 
@@ -69,10 +69,10 @@ namespace rfs {
  *
  * prepare 失败 → 返回 false，调用方放弃本次操作（树一位不动，先备后用）。
  * ════════════════════════════════════════════════════════════════════════ */
-inline constexpr uint8_t rfs_align_log2(uint64_t alignment)
+inline constexpr u8 rfs_align_log2(u64 alignment)
 {
-    uint8_t n = 0;
-    uint64_t p = 1;
+    u8 n = 0;
+    u64 p = 1;
     while (p < alignment) {
         p <<= 1;
         ++n;
@@ -108,7 +108,7 @@ public:
 
     /// 预备 n 个待用节点：保证接下来 n 次 insert 不再触碰 heap。
     /// 失败返回 false（已备到的节点留给 trim 清理），树不动。
-    bool prepare(uint64_t n)
+    bool prepare(u64 n)
     {
         if (heap_ == nullptr) return false;
         while (spare_ < n) {
@@ -125,11 +125,11 @@ public:
     void trim() { release_spare(); }
 
     /// 树里当前的元素数（O(1)；对比 RBTree::size() 的 O(n)）。
-    uint64_t live() const { return live_; }
+    u64 live() const { return live_; }
     /// 当前待用节点数（只可能出现在一次操作的窗口内）。
-    uint64_t spare() const { return spare_; }
+    u64 spare() const { return spare_; }
     /// 历史最大同时存活元素数。
-    uint64_t peak() const { return peak_; }
+    u64 peak() const { return peak_; }
 
     /// 首个「key ≥ probe」的元素；无 → nullptr。
     T* lower_bound_probe(const T& key)
@@ -258,9 +258,9 @@ private:
 
     const heap_env_t* heap_ = nullptr;
     Node*    spare_head_ = nullptr;
-    uint64_t spare_ = 0;
-    uint64_t live_ = 0;
-    uint64_t peak_ = 0;
+    u64 spare_ = 0;
+    u64 live_ = 0;
+    u64 peak_ = 0;
 };
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -276,13 +276,13 @@ private:
  *   · 元素 = 主树节点里的 `data`：从树指针只在元素存活期间有效。
  * ════════════════════════════════════════════════════════════════════════ */
 struct rfs_fr_range {
-    uint64_t base;
-    uint64_t len;
+    u64 base;
+    u64 len;
 };
 
 struct rfs_fr_elem {
-    uint64_t base;
-    uint64_t len;
+    u64 base;
+    u64 len;
     Ktemplats::RBIntrusiveNode by_size;      ///< 从树钩子（嵌在元素里）
 };
 
@@ -305,8 +305,8 @@ using rfs_fr_size_tree = Ktemplats::RBTreeIntrusive<rfs_fr_elem, rfs_fr_size_hoo
 
 struct rfs_fr_cfg {
     const rfs_fr_range* ranges = nullptr;  ///< 初始空闲段（可空，count=0）
-    uint64_t count = 0;                     ///< 初始空闲段条数
-    uint64_t total_inodes = 0;              ///< 合法 inode 空间 [0, total)
+    u64 count = 0;                     ///< 初始空闲段条数
+    u64 total_inodes = 0;              ///< 合法 inode 空间 [0, total)
 };
 
 class fr_space {
@@ -324,14 +324,14 @@ public:
     void clear();
 
     /// best-fit 取 1 个 inode（头部下挖）。空 → RC_ERR_NO_INODE。
-    int alloc(uint64_t* out_inum);
+    int alloc(u64* out_inum);
 
     /// 单槽释放：inum==0/越界 → RC_OK（忽略）；已空闲 → RC_OK（幂等）；
     /// OOM → RC_ERR_STATE（树不动）。
-    int free_inode(uint64_t inum);
+    int free_inode(u64 inum);
 
     /// grow 注入一段新空闲 inode（纯插入，不合并）。OOM → RC_ERR_STATE。
-    int add_range(uint64_t base, uint64_t len);
+    int add_range(u64 base, u64 len);
 
     /// 预取一个节点（grow「先备后用」：extent 变更前先占住，变更后 add_range
     /// 必有节点，失败面归零）。已预取 → true。
@@ -339,37 +339,37 @@ public:
     void unreserve();
 
     /// 增长合法空间上界（只由 grow 在 extent 落位后调用）。
-    void set_total(uint64_t total_inodes) { total_inodes_ = total_inodes; }
+    void set_total(u64 total_inodes) { total_inodes_ = total_inodes; }
 
-    bool contains(uint64_t inum) const;
+    bool contains(u64 inum) const;
 
-    uint64_t entry_count() const { return count_; }
-    uint64_t free_count() const { return free_; }
+    u64 entry_count() const { return count_; }
+    u64 free_count() const { return free_; }
     /// 当前在树里的元素数（= entry_count）。
-    uint64_t node_live() const { return pos_.live(); }
+    u64 node_live() const { return pos_.live(); }
     /// 当前待用节点数（正常操作窗口之外恒为 0）。
-    uint64_t node_spare() const { return pos_.spare(); }
+    u64 node_spare() const { return pos_.spare(); }
     /// 历史最大同时元素数。
-    uint64_t node_peak() const { return pos_.peak(); }
+    u64 node_peak() const { return pos_.peak(); }
     bool     inited() const { return inited_; }
 
     /// 按 base 升序导出（最多 cap 条）；返回实际条数。
-    uint64_t dump(rfs_fr_range* out, uint64_t cap) const;
+    u64 dump(rfs_fr_range* out, u64 cap) const;
 
     /// 双树一致性自检（O(n)，调试/单测用）：从 ⊆ 主、计数字段对账。
     bool check() const;
 
 private:
     /// 插一段（主树先、从树后）。false = 等键或 OOM，树不动。
-    bool link(uint64_t base, uint64_t len);
+    bool link(u64 base, u64 len);
     /// 摘一段（从树先、主树后）。未命中返回 false。
-    bool unlink(uint64_t base, uint64_t len);
+    bool unlink(u64 base, u64 len);
 
     rfs_fr_pos_tree  pos_;      ///< 主树（owning，节点来自 heap）
     rfs_fr_size_tree size_;     ///< 副树（侵入式，指向 pos_ 里的元素）
-    uint64_t count_ = 0;
-    uint64_t free_ = 0;
-    uint64_t total_inodes_ = 0;
+    u64 count_ = 0;
+    u64 free_ = 0;
+    u64 total_inodes_ = 0;
     bool     inited_ = false;
 };
 
@@ -377,9 +377,9 @@ private:
  * inode 翻译面 — extent 树（key = lblk，容器拥有节点，节点来自 heap）
  * ════════════════════════════════════════════════════════════════════════ */
 struct rfs_inode_extent {
-    uint64_t lblk;      ///< 逻辑 4K 块起点（偶、稠密无洞）
-    uint64_t phys;      ///< 物理 FS_block 起点（偶、8K 片基）
-    uint64_t length;    ///< 逻辑块数（偶且 > 0）
+    u64 lblk;      ///< 逻辑 4K 块起点（偶、稠密无洞）
+    u64 phys;      ///< 物理 FS_block 起点（偶、8K 片基）
+    u64 length;    ///< 逻辑块数（偶且 > 0）
 };
 int rfs_ip_cmp(const rfs_inode_extent& a, const rfs_inode_extent& b);
 
@@ -392,11 +392,11 @@ public:
     /// @return RC_OK / RC_ERR_STATE（heap 回调缺失）
     int init(const heap_env_t* heap);
     void reset() { Base::reset(); }               ///< clear + 节点全部还 heap
-    uint64_t in_use() const { return live(); }
-    uint64_t node_peak() const { return peak(); }
+    u64 in_use() const { return live(); }
+    u64 node_peak() const { return peak(); }
 
     /// 按 lblk 取覆盖该逻辑块的映射；未命中 nullptr（调用方在锁内用）。
-    const rfs_inode_extent* find_cover(uint64_t lblk) const;
+    const rfs_inode_extent* find_cover(u64 lblk) const;
 };
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -409,13 +409,13 @@ public:
  * 位极性：1 = 已占用、0 = 空闲（与 god / 盘上位图一致）。
  * ════════════════════════════════════════════════════════════════════════ */
 struct rfs_blk_run {
-    uint64_t base;
-    uint64_t len;
+    u64 base;
+    u64 len;
 };
 
 struct rfs_blk_elem {
-    uint64_t base;
-    uint64_t len;
+    u64 base;
+    u64 len;
     Ktemplats::RBIntrusiveNode by_size;      ///< 从树钩子（嵌在元素里）
 };
 struct rfs_blk_size_hooks {
@@ -434,9 +434,9 @@ using rfs_blk_size_tree = Ktemplats::RBTreeIntrusive<rfs_blk_elem, rfs_blk_size_
                                                     rfs_blk_cmp_size>;
 
 struct rfs_blk_slice_cfg {
-    const uint8_t* bits = nullptr;   ///< 本片位图源（1=占用）；调用返回后不再引用
-    uint64_t origin = 0;             ///< 本片在全局位号系的起点
-    uint64_t count = 0;              ///< 本片位数
+    const u8* bits = nullptr;   ///< 本片位图源（1=占用）；调用返回后不再引用
+    u64 origin = 0;             ///< 本片在全局位号系的起点
+    u64 count = 0;              ///< 本片位数
 };
 
 class blk_slice {
@@ -454,7 +454,7 @@ public:
 
     /// 硬分配：片内 best-fit + 头部上挖 + 2^align_log2 对齐；不部分分配。
     /// OOM（需要劈出新余段且备不出节点）→ RC_ERR_STATE，树不动。
-    int alloc_hard(uint8_t align_log2, uint64_t need, uint64_t* out_base);
+    int alloc_hard(u8 align_log2, u64 need, u64* out_base);
 
     /**
      * 软分配（**驱动专用**，不是 god 的 `block_alloc_soft`）：从 hint_ 起
@@ -466,35 +466,35 @@ public:
      * @return RC_OK / RC_ERR_NO_BLOCK（整片无空闲位）/ RC_ERR_STATE（参数非法，
      *         或切两段余量时备不出节点；后者树一位不动）。
      */
-    int alloc_soft(uint64_t want, uint64_t* out_base, uint64_t* got);
+    int alloc_soft(u64 want, u64* out_base, u64* got);
 
     /// 释放 + 邻接融合；重叠 → RC_ERR_OVERLAP，越界 → RC_ERR_STATE。
     /// 纯插入且 OOM → RC_ERR_STATE，树不动。
-    int free_interval(uint64_t base, uint64_t len);
+    int free_interval(u64 base, u64 len);
 
     /// 锚定软占领：从 base 起认领连续空闲前缀，≤ len - *rest。
     /// **rest 入 = 已满足量**（god 口径）；出 = 总缺口。
-    int soft_occupy(uint64_t base, uint64_t len, uint64_t* rest);
+    int soft_occupy(u64 base, u64 len, u64* rest);
 
     /// val=false 断言全空闲；val=true 断言全占用。
-    int test_interval(bool val, uint64_t base, uint64_t len) const;
+    int test_interval(bool val, u64 base, u64 len) const;
 
     /// 按 base 升序导出全部空闲区间；返回实际条数（cap 不足只导出 cap 条）。
-    uint64_t dump(rfs_blk_run* out, uint64_t cap) const;
+    u64 dump(rfs_blk_run* out, u64 cap) const;
 
-    uint64_t free_count() const { return free_count_; }
-    uint64_t origin() const { return origin_; }
-    uint64_t bits() const { return bits_; }
+    u64 free_count() const { return free_count_; }
+    u64 origin() const { return origin_; }
+    u64 bits() const { return bits_; }
     /// 当前最大空闲区间长度（空片 = 0）；size 树末元素，O(log n)。
-    uint64_t largest_run() const;
+    u64 largest_run() const;
     /// 软分配的内部游标（只进不退；诊断/自测用，不构成契约）。
-    uint64_t hint() const { return hint_; }
+    u64 hint() const { return hint_; }
     /// 当前空闲区间元素数。
-    uint64_t elem_live() const { return pos_.live(); }
+    u64 elem_live() const { return pos_.live(); }
     /// 当前待用节点数（正常操作窗口之外恒为 0）。
-    uint64_t node_spare() const { return pos_.spare(); }
+    u64 node_spare() const { return pos_.spare(); }
     /// 历史最大同时元素数。
-    uint64_t elem_peak() const { return pos_.peak(); }
+    u64 elem_peak() const { return pos_.peak(); }
     bool     workable() const { return workable_; }
     /// 双树一致性 + 空闲总量自检（O(n)，调试/单测用）。
     bool check() const;
@@ -503,15 +503,15 @@ public:
     mutable rfs_mutex lock;
 
 private:
-    bool link(uint64_t base, uint64_t len);
-    bool unlink(uint64_t base, uint64_t len);
+    bool link(u64 base, u64 len);
+    bool unlink(u64 base, u64 len);
 
     rfs_blk_pos_tree  pos_;
     rfs_blk_size_tree size_;
-    uint64_t origin_ = 0;
-    uint64_t bits_ = 0;
-    uint64_t free_count_ = 0;
-    uint64_t hint_ = 0;      ///< 只进不退（保留 god 字段；分配结果不依赖它）
+    u64 origin_ = 0;
+    u64 bits_ = 0;
+    u64 free_count_ = 0;
+    u64 hint_ = 0;      ///< 只进不退（保留 god 字段；分配结果不依赖它）
     bool     workable_ = false;
     bool     lock_inited_ = false;   ///< rfs_mutex_init 已调过（shutdown 对位 destroy）
 };
@@ -525,11 +525,11 @@ private:
  * 片数组 / preferred 数组由本组从 heap 申请，shutdown 归还。
  * ════════════════════════════════════════════════════════════════════════ */
 struct rfs_blk_group_cfg {
-    const uint8_t* bitmap = nullptr;  ///< 整卷位图（1=占用）；4K 对齐；只读
-    uint64_t nbits = 0;               ///< 位数
-    uint32_t cpu_slots = 1;           ///< per-CPU preferred 槽数（≥1）
-    uint64_t min_slice_bits = 32768;  ///< 片下限（位）；生产 = 1 个位图块
-    uint32_t (*cpu_id)() = nullptr;   ///< 取当前 CPU；nullptr → 恒 0（宿主单测）
+    const u8* bitmap = nullptr;  ///< 整卷位图（1=占用）；4K 对齐；只读
+    u64 nbits = 0;               ///< 位数
+    u32 cpu_slots = 1;           ///< per-CPU preferred 槽数（≥1）
+    u64 min_slice_bits = 32768;  ///< 片下限（位）；生产 = 1 个位图块
+    u32 (*cpu_id)() = nullptr;   ///< 取当前 CPU；nullptr → 恒 0（宿主单测）
 };
 
 class blk_group {
@@ -547,45 +547,45 @@ public:
     /// 硬分配（单片完成、不跨片）。
     /// @return RC_OK / RC_ERR_NO_BLOCK（全片无空间）/ RC_ERR_STATE（参数非法或
     ///         某片 OOM；*out 均不动）
-    int alloc_hard(uint64_t count, uint8_t align_log2, uint64_t* out_base);
+    int alloc_hard(u64 count, u8 align_log2, u64* out_base);
 
     /// 软分配（hint 起扫、允许部分交付；逐片按 preferred 顺序尝试）。
     /// 单分片世界（trimmed）与片内语义等价。
-    int alloc_soft(uint64_t want, uint64_t* out_base, uint64_t* got);
+    int alloc_soft(u64 want, u64* out_base, u64* got);
 
     /// 跨片区间释放（物理连续 run 可跨片）。释放不可逆：已处理段不回滚。
-    int free_run(uint64_t base, uint64_t count);
+    int free_run(u64 base, u64 count);
 
     /// 跨片锚定占领（god block_occupy_soft）：返回 RC_OK（≥1 块）/
     /// RC_ERR_NO_BLOCK（一块未占）；*rest 出 = 缺口。
-    int occupy_soft(uint64_t base, uint64_t count, uint64_t* rest);
+    int occupy_soft(u64 base, u64 count, u64* rest);
 
     /// 某块是否已占用（越界 false）。
-    bool test_block(uint64_t blk) const;
+    bool test_block(u64 blk) const;
 
-    uint64_t free_total() const;
+    u64 free_total() const;
     /// 全组最大连续空闲块数（逐片取 max；单分片 = 片内最大 run）。
-    uint64_t largest_run() const;
-    uint32_t slice_count() const { return slice_count_; }
-    uint64_t per_slice_bits() const { return per_slice_bits_; }
-    uint32_t cpu_slots() const { return cpu_slots_; }
-    uint32_t preferred_of(uint32_t cpu) const;
+    u64 largest_run() const;
+    u32 slice_count() const { return slice_count_; }
+    u64 per_slice_bits() const { return per_slice_bits_; }
+    u32 cpu_slots() const { return cpu_slots_; }
+    u32 preferred_of(u32 cpu) const;
     /// 各片当前空闲元素数 / 历史峰值（heap 用量标定用）。
-    uint64_t elem_used() const;
-    uint64_t elem_peak() const;
-    blk_slice* slice(uint32_t i) { return (i < slice_count_) ? &slices_[i] : nullptr; }
-    const blk_slice* slice(uint32_t i) const
+    u64 elem_used() const;
+    u64 elem_peak() const;
+    blk_slice* slice(u32 i) { return (i < slice_count_) ? &slices_[i] : nullptr; }
+    const blk_slice* slice(u32 i) const
     {
         return (i < slice_count_) ? &slices_[i] : nullptr;
     }
 
 private:
     blk_slice* slices_ = nullptr;
-    uint32_t*  preferred_ = nullptr;
-    uint32_t   slice_count_ = 0;
-    uint32_t   cpu_slots_ = 0;
-    uint64_t   per_slice_bits_ = 0;
-    uint32_t (*cpu_id_)() = nullptr;
+    u32*  preferred_ = nullptr;
+    u32   slice_count_ = 0;
+    u32   cpu_slots_ = 0;
+    u64   per_slice_bits_ = 0;
+    u32 (*cpu_id_)() = nullptr;
     const heap_env_t* heap_ = nullptr;
 };
 
@@ -599,17 +599,17 @@ private:
  * fr_ 与 ext_ 的节点全部来自注入的 heap（动态分配，无容量上限）。
  * ════════════════════════════════════════════════════════════════════════ */
 struct rfs_inode_space_cfg {
-    uint64_t pieces = 0;
+    u64 pieces = 0;
     const rfs_inode_extent* extents = nullptr;
-    uint64_t extent_count = 0;
+    u64 extent_count = 0;
     const rfs_fr_range* fr = nullptr;
-    uint64_t fr_count = 0;
-    uint32_t grow_batch_pieces = 1;
+    u64 fr_count = 0;
+    u32 grow_batch_pieces = 1;
 };
 
 struct rfs_inode_loc {
-    uint64_t blkbase;      ///< 8K 片起始物理 FS_block（偶）
-    uint16_t inblk_offset;  ///< 片内字节偏移 = (inum & 31) × 256
+    u64 blkbase;      ///< 8K 片起始物理 FS_block（偶）
+    u16 inblk_offset;  ///< 片内字节偏移 = (inum & 31) × 256
 };
 
 class inode_space {
@@ -624,38 +624,38 @@ public:
              blk_group* owner = nullptr);
     void shutdown();
 
-    int locate(uint64_t inum, rfs_inode_loc* out) const;
-    int alloc(uint64_t* out_inum);
-    int free_inode(uint64_t inum);
-    bool test_inode(uint64_t inum) const;
+    int locate(u64 inum, rfs_inode_loc* out) const;
+    int alloc(u64* out_inum);
+    int free_inode(u64 inum);
+    bool test_inode(u64 inum) const;
 
     /// 外部注入空闲 inode 区间（增片失败回滚 / 挂载装载用）。
-    int add_free_range(uint64_t base, uint64_t len);
+    int add_free_range(u64 base, u64 len);
 
     /// 用尽时增片（god grow_locked 对位）。通常由 alloc 内部调用。
     int grow();
 
-    uint64_t pieces() const;
-    uint64_t free_total() const;
-    uint64_t extent_count() const;
-    uint64_t fr_entry_count() const;
-    uint64_t fr_node_live() const;
-    uint64_t fr_node_spare() const;
-    uint64_t fr_node_peak() const;
-    uint64_t ext_node_peak() const;
-    uint64_t dump_fr(rfs_fr_range* out, uint64_t cap) const;
-    uint64_t dump_extents(rfs_inode_extent* out, uint64_t cap) const;
+    u64 pieces() const;
+    u64 free_total() const;
+    u64 extent_count() const;
+    u64 fr_entry_count() const;
+    u64 fr_node_live() const;
+    u64 fr_node_spare() const;
+    u64 fr_node_peak() const;
+    u64 ext_node_peak() const;
+    u64 dump_fr(rfs_fr_range* out, u64 cap) const;
+    u64 dump_extents(rfs_inode_extent* out, u64 cap) const;
     bool fr_check() const;      ///< 单测：fr 双树一致性
     bool extent_ok() const;     ///< 单测：extent 覆盖 [0, pieces*2)
     const fr_space& fr() const { return fr_; }
 
 private:
     int grow_locked();
-    int alloc_locked(uint64_t* out_inum);
+    int alloc_locked(u64* out_inum);
 
     blk_group* owner_ = nullptr;
-    uint64_t   pieces_ = 0;
-    uint32_t   grow_batch_ = 1;
+    u64   pieces_ = 0;
+    u32   grow_batch_ = 1;
 
     fr_space fr_;
     rfs_extent_tree ext_;

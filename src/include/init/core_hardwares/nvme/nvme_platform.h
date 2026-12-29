@@ -16,7 +16,7 @@
  * panic.elf 可以绑到预冻结的 UC 恒等窗 + 预留 DMA 区，
  * 宿主侧也可以绑一套 malloc/mmap 做协议级单测。
  */
-#include <stdint.h>
+#include "abi/base_types.h"
 
 #if defined(__GNUC__) || defined(__clang__)
 #  define NVME_PRINTF_LIKE(fmt_idx, arg_idx) \
@@ -39,13 +39,13 @@ namespace nvme {
  */
 struct dma_buffer {
     void*    va = nullptr;   ///< CPU 虚拟地址
-    uint64_t pa = 0;         ///< 设备看到的物理地址
-    uint64_t bytes = 0;      ///< 实际分配字节数
+    u64 pa = 0;         ///< 设备看到的物理地址
+    u64 bytes = 0;      ///< 实际分配字节数
 
     constexpr bool valid() const { return va != nullptr; }
 };
 
-enum class log_level : uint8_t {
+enum class log_level : u8 {
     error = 0,
     warn,
     info,
@@ -54,10 +54,10 @@ enum class log_level : uint8_t {
 
 /// PCIe 定位（仅用于日志与平台侧匹配；驱动本身不枚举总线）。
 struct pci_location {
-    uint16_t segment = 0;
-    uint8_t  bus = 0;
-    uint8_t  device = 0;
-    uint8_t  function = 0;
+    u16 segment = 0;
+    u8  bus = 0;
+    u8  device = 0;
+    u8  function = 0;
 };
 
 /**
@@ -73,9 +73,9 @@ struct pci_location {
  */
 struct pci_device_info {
     pci_location      location{};
-    volatile uint8_t* config = nullptr;
-    uint64_t          bar0_pa = 0;
-    uint64_t          bar0_bytes = 0;
+    volatile u8* config = nullptr;
+    u64          bar0_pa = 0;
+    u64          bar0_bytes = 0;
 };
 
 /**
@@ -91,7 +91,7 @@ public:
 
     // ── DMA 内存 ─────────────────────────────────────────────
     /// 分配物理连续、全零、CPU 可访问的缓冲；失败返回 {nullptr,0,0}。
-    virtual dma_buffer dma_alloc(uint64_t bytes, uint32_t align) = 0;
+    virtual dma_buffer dma_alloc(u64 bytes, u32 align) = 0;
 
     /// 归还 dma_alloc 的缓冲；不得用于部分释放。
     virtual void dma_free(dma_buffer buffer) = 0;
@@ -106,17 +106,17 @@ public:
     // ── MMIO ─────────────────────────────────────────────────
     /// 把 [pa, pa+bytes) 映射为 UC 的设备内存并返回可直接访问的指针。
     /// 失败返回 nullptr。若平台已把该区间恒等映射为 UC，可直接返回地址。
-    virtual volatile void* map_mmio(uint64_t pa, uint64_t bytes) = 0;
+    virtual volatile void* map_mmio(u64 pa, u64 bytes) = 0;
 
     /// 配对释放 map_mmio 的映射；实现可为空操作。
-    virtual void unmap_mmio(volatile void* va, uint64_t bytes) = 0;
+    virtual void unmap_mmio(volatile void* va, u64 bytes) = 0;
 
     // ── 时间 ─────────────────────────────────────────────────
     /// 单调递增微秒计数（只用于超时判定，不要求墙钟语义）。
-    virtual uint64_t now_us() = 0;
+    virtual u64 now_us() = 0;
 
     /// 忙等至少 us 微秒（不得睡眠）。
-    virtual void delay_us(uint64_t us) = 0;
+    virtual void delay_us(u64 us) = 0;
 
     // ── 日志 ─────────────────────────────────────────────────
     /// 早期世界的日志出口。实现不得分配内存、不得递归调用驱动。
